@@ -9,15 +9,17 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 if os.environ.get('PS5WL_BUILD_ENV') != '1':
-    os.execv(ROOT / 'env/run', [str(ROOT / 'env/run'), 'python3', __file__])
+    os.execv(ROOT / 'env/run', [str(ROOT / 'env/run'), 'python3', __file__, *sys.argv[1:]])
 OUT = ROOT / 'build/host/vulkan-test'
 prefix = ROOT / 'build/host/sysroot'
 source = OUT / 'sources/wlroots'
+direct_scanout = '--direct-scanout' in sys.argv[1:]
 env = dict(os.environ, PKG_CONFIG_PATH='',
            PKG_CONFIG_LIBDIR=f'{OUT}/sysroot/lib/pkgconfig:{OUT}/pkgconfig:{prefix}/lib/pkgconfig:{prefix}/share/pkgconfig',
            LD_LIBRARY_PATH=str(prefix / 'lib'), PS5WL_NO_EXTERNAL_FD='true',
@@ -25,7 +27,7 @@ env = dict(os.environ, PKG_CONFIG_PATH='',
            ASAN_OPTIONS='detect_leaks=1:abort_on_error=1',
            UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1',
            WLR_BACKENDS='headless', WLR_RENDERER='vulkan', WLR_HEADLESS_OUTPUTS='1',
-           WLR_SCENE_DISABLE_DIRECT_SCANOUT='1')
+           WLR_SCENE_DISABLE_DIRECT_SCANOUT='0' if direct_scanout else '1')
 env.pop('PKG_CONFIG_SYSROOT_DIR', None)
 flags = shlex.split(subprocess.check_output(['pkg-config', '--static', '--cflags', '--libs',
                                            'wlroots-0.20', 'xkbcommon'], env=env, text=True))
@@ -70,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix='ps5wl-e3-') as runtime:
 log = (OUT / 'compositor-first-client.log').read_text()
 assert 'client-exit frames=120 failed=0' in log
 assert 'client-exit frames=90 failed=0' in log
-assert 'Direct scan-out enabled' not in log
+assert ('Direct scan-out enabled' in log) == direct_scanout
 from collections import Counter
 image = (OUT / 'compositor-demo.ppm').read_bytes()
 header, pixels = image.split(b'\n255\n', 1)

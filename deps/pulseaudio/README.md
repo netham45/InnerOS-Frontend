@@ -53,6 +53,10 @@ native clients share that identity. Console hostname lookup is unavailable
 in the tested build, and there is no `gethostid` last resort. Optional
 `pa_uname_string()` returns NULL when uname is absent, rather than falling
 off a non-void function and freeing an undefined pointer at daemon startup.
+Credential ancillary messages are sent only on AF_UNIX. The unmodified BSD
+credential writer caused TCP authentication to disconnect before its reply;
+checking transport capability preserves unix SCM_CREDS while TCP uses plain
+IO. The hardware run below verifies both paths.
 
 The payload has no command-line/environment configuration. Its compiled
 `audio/default.pa` opens TCP `0.0.0.0:4713` and unix
@@ -115,3 +119,28 @@ operations if process listing fails. A clean normal daemon stop is native
 `pactl exit`. Bounded profiles have separate build/output directories and
 never replace the persistent `build/ps5/pulseaudio` launcher asset.
 LKL clients later use `PULSE_SERVER=tcp:10.0.2.2:4713`.
+
+## Automated console verdict
+
+`build/ps5/evidence/audio/20261017T220755Z-pulse/` contains the bounded pixman
+run, with an unchanged resident installation:
+
+- `tcp-info-9.log`: PC native protocol35, PA17.0, default sink `ps5`.
+- `daemon-9.log:85,122`: accepted the PC60-second stereo WAV and native
+  ten-second660Hz input. Both drains acknowledged; `:189` records `EXIT 0`
+  after `pactl exit`.
+- `native.log:8-13`: SHM negotiated **yes**, type **shared posix-shm**, playback
+  completed successfully and `EXIT 0`. Optional SRB-channel setup failed, but
+  named-SHM playback remained operational; it was not forced to copy mode.
+- `foreground.log:4848,5040`: successful sceAudioOutOutput counters11250 and
+  final11834 grains, both with **zero ring underruns** (about63.1seconds).
+  `:5680-5686` records VideoOut close0, direct-memory release0 and compositor
+  clean shutdown. This older diagnostic binary predates the common native
+  `EXIT` marker; the driver confirms child disappearance and result0.
+- `after-acceptance.log`: only expected resident keepalive105, installer88,
+  Payload Manager84 and elfldr82 remain; the owned demo was stopped first.
+
+This proves automated TCP/unix playback through the foreground AudioOut
+consumer, not sound at the speakers. Listening, focus/rest, compositor-restart
+reconnection and installed-app autostart acceptance remain separate checks.
+

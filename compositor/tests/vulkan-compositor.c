@@ -1,6 +1,14 @@
 /* Exercise the real compositor/scene with the no-DRM host-memory renderer.
- * Only renderer/allocator construction is substituted; client protocol,
- * xdg-shell mapping, scene commits and output frame callbacks are production. */
+ * Renderer/allocator construction and fullscreen configure size are adapted;
+ * client protocol, scene commits and output frame callbacks are production. */
+#include <wlr/backend.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_xdg_shell.h>
+struct wlr_renderer *test_renderer_create(struct wlr_backend *);
+struct wlr_allocator *test_allocator_create(struct wlr_backend *, struct wlr_renderer *);
+static uint32_t fullscreen_size(struct wlr_xdg_toplevel *, int32_t, int32_t);
+#define wlr_xdg_toplevel_set_size fullscreen_size
 #define main embedded_main
 #define wlr_renderer_autocreate test_renderer_create
 #define wlr_allocator_autocreate test_allocator_create
@@ -8,6 +16,7 @@
 #undef main
 #undef wlr_renderer_autocreate
 #undef wlr_allocator_autocreate
+#undef wlr_xdg_toplevel_set_size
 #include <assert.h>
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
@@ -15,6 +24,7 @@
 #include <wlr/render/drm_format_set.h>
 #include <wlr/render/vulkan.h>
 #include <ps5wl_vulkan.h>
+#include <wlr/backend/headless.h>
 
 static VkInstance instance;
 static PFN_vkGetInstanceProcAddr icd_proc;
@@ -68,7 +78,35 @@ struct wlr_renderer *test_renderer_create(struct wlr_backend *backend) {
  assert(vkEnumeratePhysicalDevices(instance, &count, &physical) == VK_SUCCESS && count == 1);
  return wlr_vk_renderer_create_with_instance(instance, physical);
 }
+static uint32_t fullscreen_size(struct wlr_xdg_toplevel *toplevel, int32_t width, int32_t height) {
+ (void)width; (void)height;
+ return wlr_xdg_toplevel_set_size(toplevel, 1280, 720);
+}
+static void idle_flip_contract(void) {
+ struct wl_display *display = wl_display_create();
+ struct wl_event_loop *loop = wl_display_get_event_loop(display);
+ struct wlr_backend *backend = wlr_headless_backend_create(loop);
+ struct wlr_output *output = wlr_headless_add_output(backend, 1280, 720);
+ /* The PS5 backend previously left frame_pending false during idle reflip.
+  * Real wlroots then accepts a client-triggered idle render too early. */
+ output->frame_pending = false;
+ wlr_output_schedule_frame(output);
+ assert(output->idle_frame != NULL);
+ puts("REPRO idle flip: unmarked pending hardware allows a scheduled frame");
+ wl_event_loop_dispatch_idle(loop);
+ output->frame_pending = true;
+ wlr_output_schedule_frame(output);
+ assert(output->idle_frame == NULL);
+ wlr_output_send_frame(output);
+ assert(!output->frame_pending);
+ wlr_output_schedule_frame(output);
+ assert(output->idle_frame != NULL);
+ wl_event_loop_dispatch_idle(loop);
+ wlr_backend_destroy(backend); wl_display_destroy(display);
+ puts("PASS idle flip: frame_pending defers client rendering until completion");
+}
 int main(int argc, char **argv) {
+ idle_flip_contract();
  assert(getenv("PS5WL_NO_EXTERNAL_FD") && strcmp(getenv("PS5WL_NO_EXTERNAL_FD"), "true") == 0);
  void *library = dlopen(getenv("PS5WL_VULKAN_LIBRARY"), RTLD_NOW | RTLD_LOCAL);
  assert(library);

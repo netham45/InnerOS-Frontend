@@ -63,6 +63,26 @@ Only the PS5 lavapipe cube defaults to 600 frames, using
 Explicit `--c` still overrides that default. Other variants keep their
 interactive default; host acceptance keeps its explicit 120-frame limit.
 
+For a bounded GPU-compositor experiment, the build accepts
+`PS5WL_VKCUBE_DEFAULT_FRAMES=600` and `PS5WL_VKCUBE_LOG_PORT=9654`:
+
+```sh
+env/run env PS5WL_VKCUBE_DEFAULT_FRAMES=600 PS5WL_VKCUBE_LOG_PORT=9654 \
+  clients/vkcube/build.sh ps5 --driver venus
+# Restore the user-facing interactive, port9590 build after the experiment:
+env/run clients/vkcube/build.sh ps5 --driver venus
+```
+
+These overrides are build-time only; elfldr does not supply an environment.
+Correlate the existing `client-init ... pid=N` message on the client's own log
+port with a newly present process-list PID. A managed upload can appear as
+generic `payload.elf`; that name also belongs to the keepalive and is never
+sufficient ownership evidence. Recheck the exact owned PID before a forced
+kill. The cube's completion log follows Vulkan cleanup but precedes its
+30-second log-observer grace: acceptance runs that kill during that grace must
+not claim a naturally returned process exit status.
+
+
 ### Accepted PS5 interactive path
 
 The final installed app passed separate-binary Venus600 presents plus600

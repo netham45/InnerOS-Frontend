@@ -4,7 +4,7 @@ option('videoout_only', type: 'boolean', value: false,
   description: 'Isolate VideoOut scanout/flips without compositor clients or input')
 option('power', type: 'boolean', value: true,
   description: 'Enable PS5 compositor PowerTick, remaining-seconds queries and idle timer')
-option('ps5_renderer', type: 'combo', choices: ['pixman', 'vulkan'], value: 'pixman',
-  description: 'PS5 renderer default; Vulkan becomes shipping default only after E3 passes')
+option('ps5_renderer', type: 'combo', choices: ['pixman', 'vulkan'], value: 'vulkan',
+  description: 'PS5 renderer default; pixman is an explicit recovery option')
 option('console_log_port', type: 'integer', value: 9530, min: 1, max: 65535,
   description: 'Compositor pull-log port; GPU ladder uses 9652–9679')

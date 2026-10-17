@@ -75,6 +75,7 @@ int main(void) {
  ps5log("diagnostic child=%d still present after%d seconds; coordinator cleanup required",child,PS5WL_DIAGNOSTIC_SECONDS);
 done:
  ps5log("diagnostic result=%d child=%d",result,child);
+ ps5log("EXIT %d",result);
  ps5log_flush_wait(3000);
  /* This is a plain background driver, never the native BigApp body. */
  _exit(result);

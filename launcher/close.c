@@ -62,6 +62,7 @@ int main(void) {
  ps5log("sceUserServiceInitialize rc=0x%x",rc);
  if(!rc) rc=close_owned_title();
  ps5log("close helper complete rc=%d",rc);
+ ps5log("EXIT %d",rc ? 1 : 0);
  ps5log_flush_wait(10000);
  _exit(rc ? 1 : 0);
 }

@@ -150,7 +150,10 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  struct ps5_backend *b = from_output(output);
  if (!output_test(output, s)) return false;
  if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
- if (b->pending) return false;
+ if (b->pending) {
+  ps5log("output commit rejected: hardware flip pending index=%u", b->pending_index);
+  return false;
+ }
  if (s->buffer->impl == &render_buffer_impl) {
   struct ps5_render_buffer *buffer = from_buffer(s->buffer);
   if (buffer->backend != b || s->buffer == b->current_buffer) return false;
@@ -269,7 +272,12 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  if (!b->pending && b->output.enabled) {
   int rc = sceVideoOutSubmitFlip(b->video, b->displayed, 1, b->flips + 1);
   b->pending_index = b->displayed;
-  if (rc == 0) b->pending = true;
+  if (rc == 0) {
+   b->pending = true;
+   /* A hardware flip is pending even without a new wlr_output commit.
+    * Prevent client damage from scheduling an idle render before completion. */
+   b->output.frame_pending = true;
+  }
   else ps5log("VideoOut idle SubmitFlip rc=%#x", rc);
  }
  return 0;

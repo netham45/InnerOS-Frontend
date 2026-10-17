@@ -659,12 +659,24 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	bool cpu_clock_valid = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_begin) == 0;
 #endif
 #ifdef PS5WL_PS5
-	if (!wlr_scene_output_commit(scene_output, NULL) &&
-			wlr_renderer_is_vk(output->server->renderer)) {
+	/* Same build/commit sequence as wlr_scene_output_commit, but retain the
+	 * failing phase for bounded console diagnostics. */
+	bool built = true, committed = true;
+	if (wlr_scene_output_needs_frame(scene_output)) {
+		struct wlr_output_state state;
+		wlr_output_state_init(&state);
+		built = wlr_scene_output_build_state(scene_output, &state, NULL);
+		committed = built && wlr_output_commit_state(output->wlr_output, &state);
+		wlr_output_state_finish(&state);
+	}
+	if (!committed && wlr_renderer_is_vk(output->server->renderer)) {
 		/* A failed host-memory submit may still be in flight. Do not release
 		 * renderer imports or direct mappings on the normal teardown path. */
-		static const char stopped[] = "STOP Vulkan scene commit failed; preserving GPU mappings\n";
-		ps5log_emergency_write(stopped, sizeof(stopped) - 1);
+		static const char build_failed[] = "STOP Vulkan scene build failed; preserving GPU mappings\n";
+		static const char commit_failed[] = "STOP Vulkan output commit failed; preserving GPU mappings\n";
+		ps5log_emergency_write(built ? commit_failed : build_failed,
+			built ? sizeof(commit_failed) - 1 : sizeof(build_failed) - 1);
+		ps5log_flush_wait(250);
 		ps5_process_exit(2);
 	}
 #else
@@ -1278,6 +1290,14 @@ static int compositor_main(int argc, char *argv[]) {
 	 * positions and then call wlr_scene_output_commit() to render a frame if
 	 * necessary.
 	 */
+#ifdef PS5WL_PS5
+	/* SHM client scanout cannot bypass the renderer: composition is the
+	 * Vulkan path, into our backend-owned registered host-memory targets. */
+	if (gpu_renderer && setenv("WLR_SCENE_DISABLE_DIRECT_SCANOUT", "1", true) < 0) {
+		ps5log("failed to require GPU composition errno=%d", errno);
+		return 1;
+	}
+#endif
 	server.scene = wlr_scene_create();
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.output_layout);
 

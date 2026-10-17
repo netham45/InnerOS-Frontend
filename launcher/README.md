@@ -2,8 +2,8 @@
 
 **Console recovery:** the coordinator restored a fresh boot and removed both
 unsafe managed uploads from the isolated fork experiment. That experiment must
-not be repeated automatically. Native compositor/demo installation uses no
-fork, GPU, or direct-memory-budget experiment.
+not be repeated automatically. Normal installation and launch never fork or
+change application budgets.
 
 The installer registers a **PS5 Wayland** icon (`PSWL00001`), writes the bundled
 ELF to `/data/ps5wl/bin/ps5wl-compositor.elf`, and stays resident to handle its
@@ -47,6 +47,21 @@ helper. Only installer97 and keepalive86 remain among owned payloads.
 `gpu-server/probes/RESULTS.md` records exact final hashes and all run evidence.
 The refreshed app is left **not running**, ready for the final human icon/TV
 check; the older85/87/88 preflight above is historical.
+
+The GPU-composition cutover preflight subsequently installed resident183 and
+the no-timeout Vulkan-default compositor185, bundling native RADV and the real
+PulseAudio ELF. The normal loopback icon handler automatically started demo186.
+Independent simple-shm187 rendered before and after65.09seconds; Venus188
+completed600 presents with validation_error0 and an inspected textured-cube
+scanout. Clients were killed by their own logged/rechecked PIDs before close.
+Shipping helper189 returned0 from SuspendApp, owned SIGKILL and KillApp, logged
+`EXIT 0`, and left no foreground/client/helper. Resident183, PulseAudio168 and
+keepalive105 survived. This forced shipping close is not a claim of native
+compositor teardown; the bounded E3/E4 runs separately prove clean teardown.
+Evidence and exact PNG comparisons:
+[`../compositor/GPU-RENDER-RESULTS.md`](../compositor/GPU-RENDER-RESULTS.md).
+Physical icon selection, TV/input and speaker confirmation remain human checks.
+
 
 ## Build and install
 

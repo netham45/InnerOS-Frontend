@@ -3,16 +3,16 @@
 `backend.c` implements wlroots 0.20 backend/output interfaces. It opens VideoOut
 as SYSTEM (`0xff`), registers three type-12 direct-memory scanouts with
 RegisterBuffers2, and exposes 1920x1080 at 60 Hz. `PS5WL_RENDERER=vulkan`
-selects the patched wlroots Vulkan renderer and a private host-memory allocator:
-the renderer writes directly into registered scanouts and CPU-waits its render
-timeline before the backend submits the flip. The displayed buffer stays locked
-until a replacement flip completes. `PS5WL_RENDERER=pixman` keeps linear buffers
-and the SDL 64KB_R_X damage tile copy as a recovery path. The compiled shipping
-default remains pixman until console E3 passes; elfldr has no environment, so
-`env/run env PS5WL_RENDERER=vulkan compositor/build.sh ps5` bakes the diagnostic
-selection. Scanout format is the SDL attribute `0x8000000022000000`, pending the
-GPU/HDMI E2 check. Source words use wlroots XRGB/ARGB (B,G,R,A bytes);
-prospero-win's matching VideoOut presenter documents its scanout as B,G,R.
+is the PS5 shipping default after the E0–E4 acceptance ladder: the patched
+wlroots renderer writes directly into registered scanouts and CPU-waits its
+render timeline before the backend submits the flip. The displayed buffer
+stays locked until a replacement flip completes. `PS5WL_RENDERER=pixman`
+explicitly selects linear buffers and the SDL 64KB_R_X damage tile copy as
+a recovery path. elfldr has no environment: bake that recovery selection with
+`env/run env PS5WL_RENDERER=pixman compositor/build.sh ps5`.
+Scanout attribute `0x8000000022000000` passed GPU-written E2 pixel/flip checks;
+physical HDMI visibility remains a human check. Source words use wlroots
+XRGB/ARGB (B,G,R,A bytes); prospero-win documents the same byte order.
 
 Three 10 MiB buffers hold the actual tiled 1080p extent, rounded to 2 MiB
 boundaries (30 MiB total). Allocation searches the full direct-memory pool, as in the PS5
@@ -22,6 +22,12 @@ returned `0x80020023` for SDL's 64 MiB main allocation, but the full-pool
 20 MiB allocation, mapping and RegisterBuffers2 all returned zero. The optional
 availability query returned `0x8002000c` despite the successful allocation and
 is therefore diagnostic, not an allocation gate.
+
+Idle hardware reflips also set wlroots' `output.frame_pending`. Completion
+clears it through `wlr_output_send_frame`, preventing client damage from
+scheduling an idle render while VideoOut already has a pending flip. Vulkan
+scenes disable direct scanout: a full-output SHM surface must still pass through
+GPU composition rather than bypassing the renderer.
 
 The Vulkan entry-point trampolines and embedded gpud use one process-lifetime
 RADV handle. Renderer and imported images are destroyed before VideoOut is

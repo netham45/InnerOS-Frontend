@@ -44,7 +44,7 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dconsole_test_seconds=${PS5WL_TEST_SECONDS:-0}")
     args+=("-Dvideoout_only=${PS5WL_VIDEOOUT_ONLY:-false}")
     args+=("-Dpower=${PS5WL_POWER:-true}")
-    args+=("-Dps5_renderer=${PS5WL_RENDERER:-pixman}")
+    args+=("-Dps5_renderer=${PS5WL_RENDERER:-vulkan}")
     args+=("-Dconsole_log_port=${PS5WL_LOG_PORT:-9530}")
 else
     export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib

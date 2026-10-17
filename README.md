@@ -1,19 +1,28 @@
 # ps5_wayland
 
 A Wayland compositor that runs on a jailbroken PlayStation 5 as a normal
-foreground app, launched from a home-screen icon. Separate client programs
-connect to it over `wl_shm`. GPU-accelerated Vulkan clients go through a Venus
-GPU server embedded in the compositor.
+foreground app, launched from a home-screen icon. The compositor composites
+on the PS5 GPU (RADV, patched wlroots Vulkan renderer) straight into the
+VideoOut scanout buffers. Separate client programs connect over `wl_shm`;
+GPU-accelerated Vulkan clients go through a Venus GPU server embedded in the
+compositor. A bundled PulseAudio server (`ps5wl-pulse.elf`) listens on TCP 4713
+and `/system_tmp/pulse/native`.
 
 Status (firmware 10.60):
 - **Working on hardware:**
   - the home-screen icon launches the compositor;
-  - 1080p60 output;
+  - GPU composition (pixman is a recovery fallback);
+  - 1080p at 59.94 Hz;
   - keyboard, mouse and DualSense input;
-  - CPU-rendered clients;
+  - shm clients;
   - a separate `vkcube` payload rendering on the PS5 GPU through Venus;
-  - lavapipe (CPU Vulkan).
-- **Not yet:** GPU composition, audio, LKL integration.
+  - lavapipe (CPU Vulkan);
+  - PulseAudio playback over TCP and the unix socket into the console's audio
+    output, with no underruns (automated check only).
+- **Not yet:**
+  - audio confirmed by ear on the speakers;
+  - zero-copy presentation for Venus clients (they still copy into `wl_shm`);
+  - LKL integration.
 
 ```mermaid
 flowchart LR
@@ -105,7 +114,9 @@ The native socket is `/system_tmp/pulse/native`; remote clients use
 The daemon mixes/resamples to 48 kHz stereo and sends an SHM ring to a dedicated
 foreground compositor audio thread. Background API success was inaudible in
 the initial user check, so direct background output is not the default.
-Final speaker confirmation remains pending the bounded console playback tests.
+Bounded console playback passed TCP and native shared-posix-SHM inputs:
+11834 AudioOut grains completed with zero ring underruns. Physical speaker
+confirmation, focus/rest behavior and installed-app acceptance remain pending.
 
 Both listeners intentionally allow anonymous access: use a trusted LAN only.
 Daemon logs: port 9639. Native `ps5wl-pacat.elf` test logs: port 9640, including

@@ -173,21 +173,117 @@ frames, zero reported sanitizer findings and clean compositor exit. The actual
 `compositor-first-client.log` and`compositor-demo.ppm` are retained.
 
 The original safety handler already covered SEGV/BUS/ILL/ABRT/FPE/SYS and used
-the measured native context+64 adapter. It did not cover SIGPIPE. A separate
-non-signal exit path was found: `first_frame` emitted while the initial GPU
-clear's flip was pending; another commit could be rejected, invoking immediate
-LoadExec before the queued STOP message drained. That cause is a source-based
-candidate, not a captured crash claim. First-frame dispatch now waits for the
-pending flip's completion. STOP/EXIT use emergency writes, SIGPIPE is contained
-as fatal, and bounded diagnostics include the Vulkan client's extended
-register/stack/module collector. The coordinator authorized one capture rerun
-after AudioProbes/PulseBuild returns the console baton.
+the measured native context+64 adapter. SIGPIPE is now also fatal. First-frame
+dispatch was corrected to wait for an initial pending flip; that source-based
+candidate alone did not cure the next capture. STOP/EXIT use emergency writes,
+and bounded diagnostics include the client's register/stack/module collector.
+
+## E3 — instrumented capture and idle-flip fix (2026-10-17)
+
+Driver161/child162 stopped with a captured **scene commit failure, EXIT2**, not
+a captured native fault. The first1920×1080 demo commit arrived at20344435ms,
+between idle flip18 at20344433ms and its expected completion at20344450ms.
+The backend had marked its own hardware flip pending but not the wlroots
+`output.frame_pending` flag. Client damage could therefore queue an idle render
+while the hardware flip was pending; backend commit then correctly rejected it.
+Evidence remains in`e3-capture.log:94-98`; the first silent failure remains
+historical rather than being relabeled as a proven native crash.
+
+Idle reflips now set both pending flags. Real wlroots scheduler assertions in
+`tests/vulkan-compositor.c` reproduce the unmarked-idle scheduling condition,
+then prove marked pending work waits for frame completion. Full-output1280×720
+direct-scanout-ON and forced-GPU host controls both completed demo120 and
+simple-shm90 frames under ASan/UBSan. Neither reproduced the console rejection.
+The direct-scanout control logged staging-allocation teardown warnings; the
+forced-GPU control and accepted PS5 run did not. PS5 Vulkan disables scene
+direct scanout so a full-output SHM surface is still GPU-composed.
+
+**Authorized retry PASS**, driver166/child167,60-second foreground timer.
+`e3-idle-fix/e3-capture.log` records more than2400 Vulkan compositions with
+`no_cpu_tile_copy=1`, steady120-flip windows of2.002s (**59.940Hz**), and
+VideoOutClose/Munmap/Release/DeleteEqueue0 followed by clean`EXIT0`. Two
+synchronous screenshot requests add visible capture stalls; uninterrupted
+whole-run59.94Hz is not claimed. The demo was killed before the timer ended.
+Child/driver disappeared; keepalive105 and resident installer88 stayed healthy.
+
+Both1920×1080 PNGs independently decoded with valid CRCs, the exact source
+checkerboard colors at64,160 and96,160, and3496 cyan title pixels. Their decoded
+RGB hashes differ, proving changing content; the first image was also opened
+and inspected. Files and measured counts are in`e3-idle-fix/acceptance.json`.
+Physical TV visibility remains unverified.
+
+At composition frame1440, main-thread CPU averaged**291034ns/frame Vulkan**
+versus**4530314ns/frame pixman** for the same fullscreen SHM demo,93.6% lower.
+The pixman baseline is the separate accepted audio run
+`build/ps5/evidence/audio/20261017T220755Z-pulse/foreground.log`; this is not a
+fully controlled simultaneous A/B benchmark. After the demo is killed, idle
+frames are excluded from that chosen comparison.
 
 ## E4 and shipping default
 
-**Not run.** E3 has not passed. There is no E4 Venus acceptance, GPU-default
-installation, automated normal-app launch or shipping-close claim. The
-resident installation was not replaced. Pixman remains the shipping default.
+The first E4 harness stopped because a successfully launched Venus client
+appeared as generic`payload.elf` PID174, not the assumed filename. It did submit
+a1920×1080 vkcube surface; the compositor survived and cleanly exited0, and174
+was already gone in the final healthy process list. No600-present, PNG or
+kill/relaunch acceptance is claimed from that incomplete observation.
+Evidence is preserved in`e4/`. The coordinator authorized one corrected retry:
+identify by the client's own logged PID plus a new process-list entry, never
+by the generic name. At that point the shipping pixman default and resident
+installation remained unchanged.
+
+**Authorized retry PASS**, driver176/child177. `e4-pid-fix/clients.json`
+records own-port PID179 completing600 presents with validation_error0, PID180
+killed while active after120 presents, and relaunched PID181 completing600
+with validation_error0. Both600-frame clients were killed after Vulkan cleanup
+during their existing30-second observer grace, not claimed as naturally
+returned process exits. Every PID was new, correlated with its own log and
+rechecked before forced kill; keepalive105 was never touched.
+
+The two1920×1080 PNGs show the textured LunarG cube and contain6294 RGB colors.
+Independent clients captured at the same120-frame orientation produced
+identical pixels, as expected. The first image was opened and inspected.
+The compositor logged1320 GPU compositions with`no_cpu_tile_copy=1`, completed
+3554 flips, and ended with gpud stop0, VideoOutClose/Munmap/Release/DeleteEqueue0,
+clean`EXIT0`, then driver`EXIT0`. Clients and foreground/driver disappeared;
+only expected baseline processes, including PulseAudio168, remained.
+Evidence: `e4-pid-fix/{compositor.log,clients.json,acceptance.json,*.png}`.
+
+## GPU-default normal bundle cutover
+
+The PS5 Meson option and build wrapper now default to Vulkan. An explicit
+`PS5WL_RENDERER=pixman` build/runtime selection remains available; renderer
+initialization errors do not silently fall back to CPU composition.
+`env/run compositor/build.sh ps5 && env/run make -C launcher all` built the
+normal no-timeout9530 bundle with the real PulseAudio asset, not a placeholder.
+
+Installer183 replaced receipt-owned installer88 and registered the icon with
+result0. The normal loopback icon handler launched compositor185 and automatic
+demo186. Independent native simple-shm187 rendered, Venus188 completed600
+presents/validation_error0 with an inspected cube PNG, and simple-shm resumed
+after its removal. The app remained alive for**65.09seconds** after readiness.
+PulseAudio168 was reused (`daemon already listening`) across these restarts.
+
+The installed GPU demo and accepted pixman `clients/demo.png` match
+**byte-exactly at2,042,880 pixels**, including text/checkerboard/cursor: only the
+16 status rows containing the changing time/frame counters were excluded.
+Both pre/post65-second simple-shm captures and the accepted pixman reference
+match the original CPU paint formula at**2,072,448 pixels each, maximum RGB
+delta0**. Only the32×36 software-cursor overlay was excluded; each image's
+animation phases were recovered from three sample pixels and checked for
+coherent time divisors before comparing the remaining full image.
+Evidence: `shipping/{demo-pixman-comparison,simple-shm-source-comparison}.json`.
+
+Clients were removed before shipping close189. SuspendApp, owned SIGKILL and
+KillApp returned0; no BigApp remained (`0xffffffff`) and the helper logged
+`EXIT0`. This forced shipping-close path is **not** a native compositor teardown
+claim; clean native teardown is separately observed in E3/E4. Final`ps` contained
+installer183, PulseAudio168 and unchanged keepalive105, with no app/client/helper.
+`shipping/` contains installer/trigger/compositor/client/close logs, four PNGs,
+acceptance JSON and artifact hashes. `artifacts.sha256` records the bounded
+600/9654 acceptance-client build; after acceptance, the user-facing Venus cube
+was rebuilt interactive/unbounded on9590. Its final hash is separately recorded
+in`interactive-client.sha256`; that rebuild was not run on the console.
+Physical icon selection, HDMI/input and speaker confirmation remain pending.
 
 Diagnostics `ps5wl-scanout-e1/e2` have an independent55-second watchdog and
 exit via`LoadExec("exit")`; E2 serves scanout capture on9531. The renderer's
@@ -199,8 +295,8 @@ renderer-host work observed one-LSB conversion rounding. Coarse-coordinate
 blue values are spaced four levels apart to distinguish 256-pixel bands.
 This rendering tolerance does not weaken E0's byte-exact image-layout oracle.
 
-These are the exact commands used/prepared, not permission to bypass the
-stopped E2 gate; obtain the console baton and coordinator authorization first:
+These commands reproduce the ordered diagnostics; obtain the console baton
+and coordinator authorization before console access, and stop on any surprise:
 
 ```sh
 # E1: no VideoOut. Stop on any failure, mismatch or missing EXIT 0.
@@ -218,6 +314,6 @@ env/run env PS5WL_RENDERER=vulkan PS5WL_LOG_PORT=9652 PS5WL_TEST_SECONDS=60 \
 require killing clients before the timer ends. Capture CPU-per-frame values
 from `composition_cpu` under the same client workload for Vulkan and pixman.
 Human TV checks are recorded in `local://need-user.md`; a port9531 CPU capture
-alone does not establish correct HDMI scanout. Installing a normal Vulkan
-default and rebuilding the launcher (including the real PulseAudio asset)
-remain gated on E4, rather than being silently shipped without console proof.
+alone does not establish correct HDMI scanout. E4 and the installed normal
+GPU-default preflight above passed automated acceptance; they do not replace
+the outstanding physical TV/audio/input checks.

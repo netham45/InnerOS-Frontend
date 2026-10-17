@@ -260,10 +260,10 @@ The guest side is fully stock:
 
 | Event | Behaviour |
 |---|---|
-| Start | `ps5wl_gpud_start` runs before the Wayland socket opens. If RADV fails, front ends still listen and answer CREATE_RENDERER with an error; the compositor continues on pixman. |
+| Start | `ps5wl_gpud_start` runs before the Wayland socket opens. If its RADV loader fails, front ends answer CREATE_RENDERER with an error. Composition independently initializes its explicitly selected renderer: PS5 defaults to Vulkan after E0–E4 acceptance, and a Vulkan renderer initialization failure is fatal rather than silently selecting pixman. |
 | Client exit or crash | Socket EOF → `vkr_renderer_destroy_context` (device idle wait bounded to 2 s) → unmap/close SHM, free device memory. A client's still-mapped SHM pages stay valid for that client. |
 | Compositor shutdown | Stop accepting → shut down all client sockets (Venus watchdog → DEVICE_LOST) → destroy contexts with a 5 s drain. The process-owned Vulkan DSO stays loaded: composition and vkr use one shared loader handle, so context teardown must not unload its code. Destroy the composition renderer before backend teardown and `LoadExec("exit")` (H5). |
-| GPU wedged (fence stalled > 5 s or submit error) | Mark wedged: refuse new contexts and submits, keep all memory mapped, keep compositing on pixman, log `gpud wedged`. Recovery after a GPU hang is **[UNVERIFIED]**; never provoked deliberately. |
+| GPU wedged (fence stalled > 5 s or submit error) | Mark wedged: refuse new contexts and submits, keep all memory mapped, log `gpud wedged`. There is no automatic CPU-renderer fallback when Vulkan composition is selected. Recovery after a GPU hang is **[UNVERIFIED]**; never provoked deliberately. |
 | LKL supervisor dies | Same as a client EOF for every context it owned. |
 
 ### 4.6 Failure isolation
