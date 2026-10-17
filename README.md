@@ -54,10 +54,11 @@ make deps-host      # host tools (wayland-scanner etc.) into build/host/sysroot
 make deps-ps5       # libffi, epoll-shim, wayland, pixman, xkbcommon, libdrm, wlroots → build/ps5/sysroot
 make mesa-ps5       # PS5 RADV + Venus ICD
 make gpud-ps5       # Venus GPU server library
+make pulse-ps5      # ps5wl-pulse.elf + native unix tone client
 make compositor-ps5 # build/ps5/compositor/ps5wl
 make clients-ps5    # ps5wl-demo, ps5wl-simple-shm
 make vkcube-ps5     # ps5wl-vkcube-venus
-make launcher       # launcher/ps5wl-install.elf (bundles compositor, demo, RADV)
+make launcher       # launcher/ps5wl-install.elf (bundles compositor, demo, RADV, PulseAudio)
 ```
 
 Host build, for development and CI without a console:
@@ -92,12 +93,33 @@ Logs are pulled from the console, since payloads listen on TCP:
 The resident launcher doesn't survive a reboot. After rebooting and rerunning
 the jailbreak, run the installer again (the icon itself persists).
 
+## Audio
+
+`make pulse-host pulse-test` builds pinned PulseAudio 17.0 and exercises
+`pactl info` / `paplay` over unix and TCP, the builtin module table, and the
+foreground audio ring under ASan/UBSan. `make pulse-ps5` builds the separate
+daemon payload; the compositor autostarts the installed daemon without fork.
+
+The native socket is `/system_tmp/pulse/native`; remote clients use
+`PULSE_SERVER=tcp:<ps5>:4713` (later LKL: `tcp:10.0.2.2:4713`).
+The daemon mixes/resamples to 48 kHz stereo and sends an SHM ring to a dedicated
+foreground compositor audio thread. Background API success was inaudible in
+the initial user check, so direct background output is not the default.
+Final speaker confirmation remains pending the bounded console playback tests.
+
+Both listeners intentionally allow anonymous access: use a trusted LAN only.
+Daemon logs: port 9639. Native `ps5wl-pacat.elf` test logs: port 9640, including
+the actual negotiated SHM result. See
+[`deps/pulseaudio/README.md`](deps/pulseaudio/README.md) for builds, bounded
+console steps, clean `pactl exit`, and the output/lifecycle contract.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `compositor/` | wlroots-based compositor `ps5wl`; `src/backend/ps5/` is the VideoOut/input backend |
 | `gpu-server/` | `ps5wl-gpud`: Venus (virglrenderer vkr) GPU server with vtest and render-protocol front ends |
+| `audio/` | PulseAudio PS5 sink, builtin modules/defaults, native tone client, host acceptance |
 | `clients/` | Test clients: `demo`, `simple-shm`, and `vkcube` variants (RADV / Venus / lavapipe) |
 | `launcher/` | Home-screen installer and foreground-app launcher (hbldr technique), plus the close helper |
 | `common/` | `ps5log` (pull-model TCP logger) and the `ps5wl-client` helper |

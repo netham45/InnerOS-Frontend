@@ -1,0 +1,15 @@
+--- a/src/pulsecore/log.c
++++ b/src/pulsecore/log.c
+@@ -461,6 +461,12 @@
+ 
+         extern void ps5log(const char *, ...);
+         ps5log("%s%s", location, t);
++        if (level == PA_LOG_ERROR) {
++            /* An assertion may abort before the async logger drains. */
++            extern void ps5log_emergency_write(const char *, size_t);
++            ps5log_emergency_write(t, strlen(t));
++            ps5log_emergency_write("\n", 1);
++        }
+         switch (_target) {
+ 
+             case PA_LOG_STDERR: {

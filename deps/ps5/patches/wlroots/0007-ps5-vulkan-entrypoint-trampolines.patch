@@ -1,0 +1,18 @@
+--- a/render/vulkan/meson.build
++++ b/render/vulkan/meson.build
+@@ -5,7 +5,14 @@
+ 	msg += 'Required for vulkan renderer support.'
+ endif
+ 
+-dep_vulkan = dependency('vulkan',
++# PS5 resolves vk* through the compositor's process-owned RADV trampolines.
++# Do not propagate the ICD's -lvulkan into wlroots.pc: that would load another
++# driver via DT_NEEDED in addition to the process-owned dlopen handle.
++vulkan_dep_name = 'vulkan'
++if host_machine.system() == 'freebsd'
++	vulkan_dep_name = 'vulkan-headers'
++endif
++dep_vulkan = dependency(vulkan_dep_name,
+ 	version: '>=1.2.182',
+ 	required: 'vulkan' in renderers,
+ 	not_found_message: '\n'.join(msg).format('vulkan')

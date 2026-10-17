@@ -1,0 +1,11 @@
+--- a/meson.build
++++ b/meson.build
+@@ -146,7 +146,7 @@
+ cdata.set('PA_MINOR', pa_version_minor)
+ cdata.set('PA_API_VERSION', pa_api_version)
+ cdata.set('PA_PROTOCOL_VERSION', pa_protocol_version)
+-cdata.set_quoted('PA_MACHINE_ID', join_paths(sysconfdir, 'machine-id'))
++cdata.set_quoted('PA_MACHINE_ID', '/data/ps5wl/pulse/machine-id')
+ cdata.set_quoted('PA_MACHINE_ID_FALLBACK', join_paths(localstatedir, 'lib', 'dbus', 'machine-id'))
+ cdata.set_quoted('PA_SRCDIR', join_paths(meson.current_source_dir(), 'src'))
+ cdata.set_quoted('PA_BUILDDIR', meson.current_build_dir())

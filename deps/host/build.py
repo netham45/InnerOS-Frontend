@@ -47,14 +47,18 @@ def main():
         if actual != pin['sha256']:
             raise SystemExit(f'SHA256 mismatch for {archive}: expected {pin["sha256"]}, got {actual}')
         dest = BUILD / 'sources' / pin['source_dir']
+        patches = sorted((ROOT / 'deps/ps5/patches' / name).glob('*.patch')) if name == 'wlroots' else []
+        identity = hashlib.sha256(archive.read_bytes() + b''.join(p.read_bytes() for p in patches)).hexdigest()
         marker = dest / '.ps5wl-source-sha256'
-        if not marker.exists() or marker.read_text() != actual:
+        if not marker.exists() or marker.read_text() != identity:
             if dest.exists():
                 shutil.rmtree(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             with tarfile.open(archive) as tar:
                 tar.extractall(dest.parent, filter='data')
-            marker.write_text(actual)
+            for patch in patches:
+                run('patch', '-p1', '-i', patch, cwd=dest)
+            marker.write_text(identity)
         return dest
 
     def meson(name, options):
@@ -97,8 +101,8 @@ def main():
                           '-Dxkb-config-root=' + str(PREFIX / 'share/X11/xkb'),
                           '-Dxkb-config-extra-path=' + str(PREFIX / 'etc/xkb')])
     meson('libdrm', ['-Dtests=false', '-Dman-pages=disabled'])
-    # Headless, Wayland and Pixman are unconditional upstream components; empty
-    # arrays disable all optional DRM/libinput/X11 backends and GPU renderers.
+    # GPU renderer/ASan coverage has an isolated loaderless build in
+    # compositor/tests/vulkan-host.py; the ordinary host sysroot stays CPU-only.
     meson('wlroots', ['-Dbackends=[]', '-Drenderers=[]', '-Dallocators=[]',
                      '-Dsession=disabled', '-Dxwayland=disabled', '-Dexamples=false',
                      '-Dcolor-management=disabled', '-Dlibliftoff=disabled', '-Dxcb-errors=disabled'])

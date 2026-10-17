@@ -16,15 +16,15 @@ static _Atomic int video = -1;
 static _Atomic long heartbeat, deadline, grace_until;
 static atomic_bool armed;
 static atomic_bool foreground_owned;
-static unsigned char signal_stacks[3][65536];
+static unsigned char signal_stacks[4][65536];
 static struct wl_event_source *heartbeat_timer;
 static long milliseconds(void) {
  struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
  return now.tv_sec * 1000L + now.tv_nsec / 1000000L;
 }
-static void close_video(void) {
+static int close_video(void) {
  int handle = atomic_exchange_explicit(&video, -1, memory_order_relaxed);
- if (handle >= 0) sceVideoOutClose(handle);
+ return handle >= 0 ? sceVideoOutClose(handle) : 0;
 }
 static void fatal_signal(int sig, siginfo_t *info, void *context) {
  char text[384]; size_t n = 0;
@@ -51,10 +51,13 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
   }
  }
  text[n++] = '\n'; ps5log_emergency_write(text, n);
+#if PS5WL_TEST_SECONDS > 0
+ ps5_fault_capture(mc, sig);
+#endif
  close_video(); ps5_process_exit(128 + sig);
 }
 int ps5_safety_thread_stack(unsigned slot) {
- if (slot >= 3) return -1;
+ if (slot >= 4) return -1;
  stack_t stack = { .ss_sp = signal_stacks[slot], .ss_size = sizeof(signal_stacks[slot]) };
  return sigaltstack(&stack, NULL);
 }
@@ -79,6 +82,9 @@ static int tick(void *data) {
 }
 int ps5_safety_init(struct wl_event_loop *loop) {
  if (ps5_safety_thread_stack(0)) return -1;
+#if PS5WL_TEST_SECONDS > 0
+ if (ps5_fault_init()) return -1;
+#endif
  extern const unsigned char __image_start[];
  ps5log("native image base=%p fatal_handler=%p", __image_start, fatal_signal);
  intptr_t kernel_base = kernel_dynlib_mapbase_addr(-1, 1);
@@ -88,9 +94,10 @@ int ps5_safety_init(struct wl_event_loop *loop) {
   (void *)kernel_dynlib_mapbase_addr(-1, 2));
  struct sigaction action = { .sa_sigaction = fatal_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK };
  sigemptyset(&action.sa_mask);
- const int signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGSYS };
+ const int signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGSYS, SIGPIPE };
  for (unsigned i = 0; i < sizeof(signals)/sizeof(signals[0]); ++i)
   if (sigaction(signals[i], &action, NULL)) return -1;
+ ps5log("fatal handlers installed SEGV BUS ILL ABRT FPE SYS PIPE; native mcontext offset=64");
  heartbeat_timer = wl_event_loop_add_timer(loop, tick, NULL);
  if (!heartbeat_timer) return -1;
  atomic_store(&heartbeat, milliseconds());
@@ -112,7 +119,7 @@ void ps5_safety_video(int handle) {
  atomic_store(&grace_until, 0);
  atomic_store(&video, handle); atomic_store(&armed, true);
 }
-void ps5_safety_close(void) { close_video(); }
+int ps5_safety_close(void) { return close_video(); }
 void ps5_safety_identify(void) {
  struct ps5_app_info app = {0};
  int big = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -120,6 +127,12 @@ void ps5_safety_identify(void) {
   big > 0 && app.app_id == (uint32_t)big);
 }
 _Noreturn void ps5_process_exit(int status) {
+ char terminal[16] = "EXIT ", digits[10]; size_t n = 5, count = 0;
+ unsigned value = status < 0 ? 255 : (unsigned)status;
+ do { digits[count++] = '0' + value % 10; value /= 10; } while (value);
+ while (count) terminal[n++] = digits[--count];
+ terminal[n++] = '\n';
+ ps5log_emergency_write(terminal, n);
  if (atomic_load_explicit(&foreground_owned, memory_order_relaxed)) {
   /* Shipping SDL src/main/ps5/SDL_ps5_main.c exits a BigApp through this
    * lifecycle request, not raw process _exit. Best effort in fatal context. */

@@ -161,7 +161,7 @@ def main():
         ('libxkbcommon', lambda: meson('libxkbcommon', ['-Denable-x11=false', '-Denable-tools=false', '-Denable-docs=false', '-Denable-xkbregistry=false', '-Denable-wayland=false', '-Denable-bash-completion=false', '-Dxkb-config-root=/system_tmp/ps5wl/share/X11/xkb'])),
         ('libdrm', lambda: meson('libdrm', ['-Dtests=false', '-Dudev=false', '-Dinstall-test-programs=false'])),
         # Pixman, headless/Wayland backends and shm allocator are unconditional in 0.20.
-        ('wlroots', lambda: meson('wlroots', ['-Dbackends=[]', '-Drenderers=[]', '-Dallocators=[]', '-Dsession=disabled', '-Dxwayland=disabled', '-Dexamples=false'])),
+        ('wlroots', lambda: meson('wlroots', ['-Dbackends=[]', '-Drenderers=vulkan', '-Dallocators=[]', '-Dsession=disabled', '-Dxwayland=disabled', '-Dexamples=false'])),
     ]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--only', choices=[name for name, _ in tasks],

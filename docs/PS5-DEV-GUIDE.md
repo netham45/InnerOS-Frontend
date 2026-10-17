@@ -306,7 +306,38 @@ Evidence lands in `build/ps5/evidence/lkl/`.
 - Wayland: the compositor socket is `/system_tmp/wayland-0`, and clients use
   wl_shm.
 
-## 9. References
+## 9. Audio
+
+PulseAudio 17.0 is a separate payload (`make pulse-ps5`), with its native
+protocol on TCP 4713 and `/system_tmp/pulse/native`. The icon installer bundles
+the daemon; the compositor probes its socket and requests elfldr loopback
+autostart, never fork. Stop the daemon cleanly with native `pactl exit`.
+Anonymous access is intentional; restrict console reachability to a trusted LAN.
+For an LKL client later: `PULSE_SERVER=tcp:10.0.2.2:4713`.
+
+**Audio API success is not sound proof.** The first background P1 probe opened
+an sceAudioOut port and submitted 1,878 grains without errors, but the user
+heard nothing. The default PA sink therefore passes an SHM_ANON ring over
+AF_UNIX to a dedicated foreground compositor audio thread. It must not run in
+the Wayland event loop: GPU fences may block that loop. The consumer submits
+S16 stereo at 48 kHz, grain 256, outputs silence on underrun and closes the port
+on disconnect/suspend. PA controls software volume. Shutdown waits at most
+500 ms for the thread before allowing LoadExec.
+
+Probe sources/results: `probes/audio/main.c` P1–P3. Format 1 (S16 stereo),
+grain 256 and 48 kHz are accepted. `sceAudioOutOutput` returning positive 256
+is success, not an error. The P3 2,000-call timing mean was 5.316 ms with an
+injected 100 ms underrun recovered; its initial three rapid calls suggest a
+three-grain hardware prequeue **[INFERENCE]**. P5 passed SCM_CREDS between two
+independent payloads. P6 passed named SHM coherence after the temporary
+forced-SHM_ANON wrapper was removed; no PA named-SHM replacement is needed.
+
+Speaker acceptance, app-focus and rest-mode behaviour are not implied by
+these API results. Use the coordinated bounded playback checks documented in
+[`../deps/pulseaudio/README.md`](../deps/pulseaudio/README.md). Logs: daemon
+9639; native unix tone client 9640, including PA's negotiated SHM verdict.
+
+## 10. References
 
 **In this repo**
 - `PLAN.md`: decisions and console facts.

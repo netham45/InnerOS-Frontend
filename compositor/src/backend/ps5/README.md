@@ -1,22 +1,33 @@
 # PS5 wlroots backend
 
 `backend.c` implements wlroots 0.20 backend/output interfaces. It opens VideoOut
-as SYSTEM (`0xff`), registers two direct-memory scanouts with RegisterBuffers2,
-and exposes 1920x1080 at 60 Hz. Pixman buffers are read through wlroots data-ptr
-access and copied into the SDL 64KB_R_X tiling layout. Damage is accumulated per
-scanout, including damage from intervening flips; no full-frame copy is needed
-when only a small region changes. Scanout format is the SDL attribute
-`0x8000000022000000`. Source words use wlroots XRGB/ARGB (B,G,R,A bytes);
+as SYSTEM (`0xff`), registers three type-12 direct-memory scanouts with
+RegisterBuffers2, and exposes 1920x1080 at 60 Hz. `PS5WL_RENDERER=vulkan`
+selects the patched wlroots Vulkan renderer and a private host-memory allocator:
+the renderer writes directly into registered scanouts and CPU-waits its render
+timeline before the backend submits the flip. The displayed buffer stays locked
+until a replacement flip completes. `PS5WL_RENDERER=pixman` keeps linear buffers
+and the SDL 64KB_R_X damage tile copy as a recovery path. The compiled shipping
+default remains pixman until console E3 passes; elfldr has no environment, so
+`env/run env PS5WL_RENDERER=vulkan compositor/build.sh ps5` bakes the diagnostic
+selection. Scanout format is the SDL attribute `0x8000000022000000`, pending the
+GPU/HDMI E2 check. Source words use wlroots XRGB/ARGB (B,G,R,A bytes);
 prospero-win's matching VideoOut presenter documents its scanout as B,G,R.
 
-Two 10 MiB buffers hold the actual tiled 1080p extent, rounded to 2 MiB
-boundaries. Allocation searches the full direct-memory pool, as in the PS5
+Three 10 MiB buffers hold the actual tiled 1080p extent, rounded to 2 MiB
+boundaries (30 MiB total). Allocation searches the full direct-memory pool, as in the PS5
 RADV winsys and prospero-win, rather than SDL's application-only
 `AllocateMainDirectMemory` subrange. On firmware 10.60 a plain elfldr payload
 returned `0x80020023` for SDL's 64 MiB main allocation, but the full-pool
 20 MiB allocation, mapping and RegisterBuffers2 all returned zero. The optional
 availability query returned `0x8002000c` despite the successful allocation and
 is therefore diagnostic, not an allocation gate.
+
+The Vulkan entry-point trampolines and embedded gpud use one process-lifetime
+RADV handle. Renderer and imported images are destroyed before VideoOut is
+closed, then direct memory is unmapped/released before equeue deletion.
+The byte-exact RADV host oracle and ordered hardware gate results are in
+[`../../../GPU-RENDER-RESULTS.md`](../../../GPU-RENDER-RESULTS.md).
 
 VideoOut requires the process's app ID to match the running foreground BigApp.
 The earlier plain elfldr PID 147 submitted one flip before the console's system
@@ -115,15 +126,23 @@ startup instead has a bounded 30-second phase, and shutdown an eight-second
 phase around its five-second drain; VideoOut activation clears the startup
 deadline and restores ordinary heartbeat/validation monitoring. Fatal text is
 sent without allocation or locks to stderr
-and connected nonblocking log sockets. Normal teardown unregisters buffers,
-closes VideoOut, joins the bounded waiter, deletes the equeue, unmaps and releases
-memory, following the source presenters' close-before-equeue-delete order.
+and connected nonblocking log sockets. Normal teardown closes VideoOut, joins
+the bounded waiter, unmaps/releases memory and deletes the equeue. Registration
+ownership follows SDL_ps5video.c@ee4c47d's close-only contract; explicit
+unregister of the currently displayed buffers is not required.
 These are best-effort userspace safeguards, not recovery from a kernel deadlock.
 Owned foreground applications terminate through shipping SDL's
 `sceSystemServiceLoadExec("exit", NULL)`, not raw `_exit`: PS5_RetroArch's native
 entry point documents raw kernel exit raising SIGSYS. SIGSYS is also contained
 and logged. If LoadExec returns, its result is logged and the process waits for
 app-manager termination instead of executing the forbidden raw BigApp exit.
+
+Bounded diagnostic builds additionally include `fault.c`, adapted from the
+Vulkan client collector: module maps, all GPRs, RIP bytes, stack words and a
+bounded frame chain are collected by a separate thread. Native signal context
+uses the firmware-measured64-byte prefix from `probes/lkl/faults.c`.
+SIGPIPE is contained as a fatal error too, not ignored. STOP and EXIT markers
+use the emergency writer so immediate app-manager exit cannot discard them.
 
 Regular builds link `ps5wl-gpud` and start it before backend initialization and
 Wayland socket creation, using the PS5 defaults of 128 MiB host memory per

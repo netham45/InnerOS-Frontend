@@ -262,7 +262,7 @@ The guest side is fully stock:
 |---|---|
 | Start | `ps5wl_gpud_start` runs before the Wayland socket opens. If RADV fails, front ends still listen and answer CREATE_RENDERER with an error; the compositor continues on pixman. |
 | Client exit or crash | Socket EOF → `vkr_renderer_destroy_context` (device idle wait bounded to 2 s) → unmap/close SHM, free device memory. A client's still-mapped SHM pages stay valid for that client. |
-| Compositor shutdown | Stop accepting → shut down all client sockets (Venus watchdog → DEVICE_LOST) → destroy contexts with a 5 s drain → unload. Then backend teardown and `LoadExec("exit")` (H5). |
+| Compositor shutdown | Stop accepting → shut down all client sockets (Venus watchdog → DEVICE_LOST) → destroy contexts with a 5 s drain. The process-owned Vulkan DSO stays loaded: composition and vkr use one shared loader handle, so context teardown must not unload its code. Destroy the composition renderer before backend teardown and `LoadExec("exit")` (H5). |
 | GPU wedged (fence stalled > 5 s or submit error) | Mark wedged: refuse new contexts and submits, keep all memory mapped, keep compositing on pixman, log `gpud wedged`. Recovery after a GPU hang is **[UNVERIFIED]**; never provoked deliberately. |
 | LKL supervisor dies | Same as a client EOF for every context it owned. |
 

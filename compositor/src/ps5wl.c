@@ -33,8 +33,11 @@
 #include <xkbcommon/xkbcommon.h>
 #include <stdarg.h>
 #include <wlr/types/wlr_screencopy_v1.h>
+#include "audio/audio.h"
 #ifdef PS5WL_PS5
 #include "backend/ps5/ps5.h"
+#include <wlr/render/vulkan.h>
+#include "ps5wl_vulkan.h"
 #include "ps5log.h"
 #include "ps5wl-keymap.h"
 #if !PS5WL_VIDEOOUT_ONLY
@@ -651,7 +654,36 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		scene, output->wlr_output);
 
 	/* Render the scene if needed and commit the output */
+#if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
+	struct timespec cpu_begin, cpu_end;
+	bool cpu_clock_valid = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_begin) == 0;
+#endif
+#ifdef PS5WL_PS5
+	if (!wlr_scene_output_commit(scene_output, NULL) &&
+			wlr_renderer_is_vk(output->server->renderer)) {
+		/* A failed host-memory submit may still be in flight. Do not release
+		 * renderer imports or direct mappings on the normal teardown path. */
+		static const char stopped[] = "STOP Vulkan scene commit failed; preserving GPU mappings\n";
+		ps5log_emergency_write(stopped, sizeof(stopped) - 1);
+		ps5_process_exit(2);
+	}
+#else
 	wlr_scene_output_commit(scene_output, NULL);
+#endif
+#if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
+	cpu_clock_valid &= clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end) == 0;
+	static uint64_t cpu_ns, frames;
+	static bool clock_failure_logged;
+	if (cpu_clock_valid) {
+		cpu_ns += (cpu_end.tv_sec - cpu_begin.tv_sec) * UINT64_C(1000000000) +
+			cpu_end.tv_nsec - cpu_begin.tv_nsec;
+		if (++frames % 120 == 0) ps5log("composition_cpu frames=%llu ns_per_frame=%llu",
+			(unsigned long long)frames, (unsigned long long)(cpu_ns / frames));
+	} else if (!clock_failure_logged) {
+		clock_failure_logged = true;
+		ps5log("composition_cpu unavailable clock_gettime errno=%d", errno);
+	}
+#endif
 
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1046,6 +1078,9 @@ static void virtual_pointer_created(struct wl_listener *listener, void *data) {
 }
 #endif
 static void destroy_backend(struct wlr_backend *backend) {
+#ifdef PS5WL_PS5
+	ps5wl_audio_stop();
+#endif
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	stop_gpu_daemon();
 #endif
@@ -1053,7 +1088,7 @@ static void destroy_backend(struct wlr_backend *backend) {
 }
 static int compositor_main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
-	if (ps5log_init("ps5wl-compositor", 9530)) return 1;
+	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
 	ps5log_flush_wait(500);
 	wlr_log_init(WLR_INFO, payload_log);
@@ -1143,7 +1178,7 @@ static int compositor_main(int argc, char *argv[]) {
 	ps5_safety_grace(30000);
 	int gpu_result = ps5wl_gpud_start(NULL);
 	gpud_started = gpu_result == 0;
-	ps5log("gpud start result=%d; compositor renderer remains pixman", gpu_result);
+	ps5log("gpud start result=%d; renderer selected separately", gpu_result);
 #endif
 #ifdef PS5WL_PS5
 	server.backend = ps5_backend_create(server.wl_display);
@@ -1176,29 +1211,40 @@ static int compositor_main(int argc, char *argv[]) {
 	return 0;
 #endif
 
-	/* Autocreates a renderer, either Pixman, GLES2 or Vulkan for us. The user
-	 * can also specify a renderer using the WLR_RENDERER env var.
-	 * The renderer is responsible for defining the various pixel formats it
-	 * supports for shared memory, this configures that for clients. */
+	/* PS5 has no DRM fd: construct Vulkan over the process-shared RADV.
+	 * Host builds retain wlroots' existing renderer selection. */
+#ifdef PS5WL_PS5
+	bool gpu_renderer = false;
+	server.renderer = ps5_renderer_create(&gpu_renderer);
+#else
 	server.renderer = wlr_renderer_autocreate(server.backend);
+#endif
 	if (server.renderer == NULL) {
 		wlr_log(WLR_ERROR, "failed to create wlr_renderer");
 		destroy_backend(server.backend);
 		wl_display_destroy(server.wl_display);
 		return 1;
 	}
+#if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
+	if (gpu_renderer) ps5_fault_modules(ps5wl_vulkan_library());
+#endif
 
 	wlr_renderer_init_wl_display(server.renderer, server.wl_display);
 
-	/* Autocreates an allocator for us.
-	 * The allocator is the bridge between the renderer and the backend. It
-	 * handles the buffer creation, allowing wlroots to render onto the
-	 * screen */
-	server.allocator = wlr_allocator_autocreate(server.backend,
-		server.renderer);
+	/* Vulkan targets are the three registered VideoOut buffers themselves.
+	 * Pixman retains linear SHM buffers and the backend's damage tile copy. */
+#ifdef PS5WL_PS5
+	server.allocator = gpu_renderer ? ps5_allocator_create(server.backend) :
+		wlr_allocator_autocreate(server.backend, server.renderer);
+#else
+	server.allocator = wlr_allocator_autocreate(server.backend, server.renderer);
+#endif
 	if (server.allocator == NULL) {
 		wlr_log(WLR_ERROR, "failed to create wlr_allocator");
 		wlr_renderer_destroy(server.renderer);
+#ifdef PS5WL_PS5
+		ps5_renderer_finish();
+#endif
 		destroy_backend(server.backend);
 		wl_display_destroy(server.wl_display);
 		return 1;
@@ -1333,6 +1379,14 @@ static int compositor_main(int argc, char *argv[]) {
 		wl_display_destroy(server.wl_display);
 		return 1;
 	}
+#ifdef PS5WL_PS5
+	if (ps5wl_audio_start() < 0) {
+		ps5log("audio consumer failed to start; compositor remains available");
+	}
+	if (ps5wl_pulse_autostart() < 0) {
+		ps5log("PulseAudio autostart unavailable; deploy ps5wl-pulse.elf");
+	}
+#endif
 	wlr_cursor_set_xcursor(server.cursor, server.cursor_mgr, "default");
 #ifdef PS5WL_PS5
 	wlr_cursor_warp_closest(server.cursor, NULL, 960, 540);
@@ -1402,6 +1456,9 @@ static int compositor_main(int argc, char *argv[]) {
 	wlr_cursor_destroy(server.cursor);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
+#ifdef PS5WL_PS5
+	ps5_renderer_finish();
+#endif
 	destroy_backend(server.backend);
 	wl_display_destroy(server.wl_display);
 #ifdef PS5WL_PS5

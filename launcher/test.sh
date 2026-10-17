@@ -15,6 +15,7 @@ elif [[ $# -gt 1 || ( "$MODE" != compositor && "$MODE" != --probe ) ]]; then
 fi
 processes=$("$ROOT/tools/ps5ctl" ps)
 if [[ "$MODE" == --diagnostic-elf ]]; then
+    diagnostic_seconds=${PS5WL_DIAGNOSTIC_SECONDS:-75}
     case "$processes" in
         *ps5wl-uninstall.elf*|*ps5wl-launch-probe*|*ps5wl-launch-diag*)
             echo "Existing cleanup/probe/diagnostic process detected; coordinator cleanup is required." >&2
@@ -22,10 +23,10 @@ if [[ "$MODE" == --diagnostic-elf ]]; then
             ;;
     esac
     # Build only the isolated driver; never rebuild/install assets or signal the resident installer.
-    "$ROOT/env/run" make -C "$ROOT/launcher" ps5wl-launch-diag.elf DIAGNOSTIC="$PAYLOAD"
+    "$ROOT/env/run" make -C "$ROOT/launcher" ps5wl-launch-diag.elf DIAGNOSTIC="$PAYLOAD" DIAGNOSTIC_SECONDS="$diagnostic_seconds"
     "$ROOT/tools/ps5ctl" run "$ROOT/launcher/ps5wl-launch-diag.elf"
     driver_log=$(mktemp)
-    timeout 95 "$ROOT/tools/ps5ctl" logs --port 9586 --retry 15 > "$driver_log" &
+    timeout "$((diagnostic_seconds + 20))" "$ROOT/tools/ps5ctl" logs --port 9586 --retry 15 > "$driver_log" &
     observer=$!
     cleanup_diagnostic() {
         if [[ -n "${observer:-}" ]]; then
@@ -36,7 +37,7 @@ if [[ "$MODE" == --diagnostic-elf ]]; then
     }
     trap cleanup_diagnostic EXIT
     set +e
-    timeout 75 "$ROOT/tools/ps5ctl" logs --port 9530 --retry 30
+    timeout "$diagnostic_seconds" "$ROOT/tools/ps5ctl" logs --port "${PS5WL_DIAGNOSTIC_LOG_PORT:-9530}" --retry 30
     result=$?
     wait "$observer"
     driver_result=$?

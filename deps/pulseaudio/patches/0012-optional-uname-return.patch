@@ -1,0 +1,10 @@
+--- a/src/pulsecore/core-util.c
++++ b/src/pulsecore/core-util.c
+@@ -3285,6 +3285,7 @@
+ 
+     return pa_sprintf_malloc("Windows %lu.%lu (%lu) %s", i.dwMajorVersion, i.dwMinorVersion, i.dwBuildNumber, i.szCSDVersion);
+ #endif
++    return NULL; /* uname is optional; callers may free this result. */
+ }
+ 
+ #ifdef HAVE_VALGRIND_MEMCHECK_H

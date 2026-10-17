@@ -1,0 +1,13 @@
+--- a/src/daemon/main.c
++++ b/src/daemon/main.c
+@@ -627,6 +627,10 @@
+     pa_xfree(passed_fds);
+     pa_reset_sigs(-1);
+     pa_unblock_sigs(-1);
++#if PS5WL_PULSE_TEST_SECONDS > 0
++    extern void ps5wl_pulse_faults(void);
++    ps5wl_pulse_faults();
++#endif
+     pa_reset_priority();
+ 
+     /* Load locale from the environment. */

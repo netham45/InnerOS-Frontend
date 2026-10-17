@@ -84,7 +84,7 @@ def run(build, mode, logs):
                 else:
                     until(lambda: 'context destroyed' in server_log.read_text(), [server], 5, 'idle context was not destroyed')
                     assert not mappings(server.pid), 'idle context retained SHM'
-                    assert not driver_loaded(server.pid), 'verified idle context retained its Vulkan DSO'
+                    assert driver_loaded(server.pid), 'process-owned Vulkan DSO was unloaded'
                     text = server_log.read_text()
                     assert 'DeviceWaitIdle result=0' in text and 'idle verified' in text
                     assert 'gpud wedged:' not in text

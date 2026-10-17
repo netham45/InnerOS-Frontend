@@ -1,6 +1,10 @@
 {
   "schema": 1,
   "dependencies": [
+    {"name":"pulseaudio","version":"17.0","url":"https://freedesktop.org/software/pulseaudio/releases/pulseaudio-17.0.tar.xz","tag":"v17.0","sha256":"053794d6671a3e397d849e478a80b82a63cb9d8ca296bd35b73317bb5ceb87b5","archive":"pulseaudio-17.0.tar.xz","source_dir":"pulseaudio-17.0"},
+    {"name":"libsndfile","version":"1.2.2","url":"https://github.com/libsndfile/libsndfile/releases/download/1.2.2/libsndfile-1.2.2.tar.xz","tag":"1.2.2","sha256":"3799ca9924d3125038880367bf1468e53a1b7e3686a934f098b7e1d286cdb80e","archive":"libsndfile-1.2.2.tar.xz","source_dir":"libsndfile-1.2.2"},
+    {"name":"libltdl","version":"2.4.7","url":"https://ftp.gnu.org/gnu/libtool/libtool-2.4.7.tar.xz","tag":"v2.4.7","sha256":"4f7f217f057ce655ff22559ad221a0fd8ef84ad1fc5fcb6990cecc333aa1635d","archive":"libtool-2.4.7.tar.xz","source_dir":"libtool-2.4.7"},
+    {"name":"speexdsp","version":"1.2.1","url":"https://downloads.xiph.org/releases/speex/speexdsp-1.2.1.tar.gz","tag":"SpeexDSP-1.2.1","sha256":"8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d","archive":"speexdsp-1.2.1.tar.gz","source_dir":"speexdsp-1.2.1"},
     {"name":"libffi","version":"3.4.8","url":"https://github.com/libffi/libffi/releases/download/v3.4.8/libffi-3.4.8.tar.gz","tag":"v3.4.8","sha256":"bc9842a18898bfacb0ed1252c4febcc7e78fa139fd27fdc7a3e30d9d9356119b","archive":"libffi-3.4.8.tar.gz","source_dir":"libffi-3.4.8"},
     {"name":"epoll-shim","version":"20240608","url":"https://github.com/jiixyj/epoll-shim/archive/refs/tags/v0.0.20240608.tar.gz","tag":"v0.0.20240608","sha256":"8f5125217e4a0eeb96ab01f9dfd56c38f85ac3e8f26ef2578e538e72e87862cb","archive":"epoll-shim-20240608.tar.gz","source_dir":"epoll-shim-0.0.20240608"},
     {"name":"wayland","version":"1.24.0","url":"https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.24.0/downloads/wayland-1.24.0.tar.xz","tag":"1.24.0","sha256":"82892487a01ad67b334eca83b54317a7c86a03a89cfadacfef5211f11a5d0536","archive":"wayland-1.24.0.tar.xz","source_dir":"wayland-1.24.0"},

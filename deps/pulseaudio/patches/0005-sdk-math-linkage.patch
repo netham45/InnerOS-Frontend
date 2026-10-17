@@ -1,0 +1,12 @@
+--- a/meson.build
++++ b/meson.build
+@@ -439,7 +439,8 @@
+ 
+ # Core Dependencies
+ 
+-libm_dep = cc.find_library('m', required : true)
++# The payload SDK exports the math functions from its normal libc imports.
++libm_dep = declare_dependency()
+ 
+ thread_dep = dependency('threads')
+ foreach f : [

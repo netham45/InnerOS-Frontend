@@ -32,6 +32,9 @@ static int stage(char *path) {
  return 0;
 }
 
+#ifndef PS5WL_DIAGNOSTIC_SECONDS
+#define PS5WL_DIAGNOSTIC_SECONDS 75
+#endif
 int main(void) {
  syscall(SYS_thr_set_name,-1,"ps5wl-launch-diag");
  if(ps5log_init("ps5wl-launch-diag",9586)) _exit(1);
@@ -61,7 +64,7 @@ int main(void) {
  if(child<0 || unlink_rc) goto done;
  /* SceSysCore, not this driver, owns the signed child: waitpid is not valid.
   * Do not signal or terminate an application on timeout; coordinator owns it. */
- for(int tick=0;tick<750;tick++) {
+ for(int tick=0;tick<PS5WL_DIAGNOSTIC_SECONDS*10;tick++) {
   if(kill(child,0)<0) {
    if(errno==ESRCH) { result=0; ps5log("diagnostic child=%d disappeared",child); }
    else ps5log("diagnostic child status failed errno=%d",errno);
@@ -69,7 +72,7 @@ int main(void) {
   }
   usleep(100000);
  }
- ps5log("diagnostic child=%d still present after75 seconds; coordinator cleanup required",child);
+ ps5log("diagnostic child=%d still present after%d seconds; coordinator cleanup required",child,PS5WL_DIAGNOSTIC_SECONDS);
 done:
  ps5log("diagnostic result=%d child=%d",result,child);
  ps5log_flush_wait(3000);

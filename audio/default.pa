@@ -1,0 +1,6 @@
+.fail
+load-module module-ps5-sink transport=ring
+load-module module-native-protocol-unix socket=/system_tmp/pulse/native auth-anonymous=1 auth-cookie=/data/ps5wl/pulse/cookie
+load-module module-native-protocol-tcp listen=0.0.0.0 port=4713 auth-ip-acl=127.0.0.1;10.0.0.0/8;172.16.0.0/12;192.168.0.0/16 auth-anonymous=1 auth-cookie=/data/ps5wl/pulse/cookie
+load-module module-suspend-on-idle timeout=3
+set-default-sink ps5

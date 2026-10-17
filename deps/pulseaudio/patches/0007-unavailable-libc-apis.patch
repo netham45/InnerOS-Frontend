@@ -1,0 +1,33 @@
+--- a/src/pulsecore/core-util.c
++++ b/src/pulsecore/core-util.c
+@@ -3249,7 +3249,7 @@
+     if ((h = pa_get_host_name_malloc()))
+         return h;
+ 
+-#if !defined(OS_IS_WIN32) && !defined(__ANDROID__)
++#if !defined(OS_IS_WIN32) && !defined(__ANDROID__) && !defined(__PS5__)
+     /* If no hostname was set we use the POSIX hostid. It's usually
+      * the IPv4 address.  Might not be that stable. */
+     return pa_sprintf_malloc("%08lx", (unsigned long) gethostid());
+--- a/src/daemon/main.c
++++ b/src/daemon/main.c
+@@ -250,7 +250,7 @@
+     return 0;
+ }
+ 
+-#elif defined(HAVE_PWD_H) && defined(HAVE_GRP_H)
++#elif defined(HAVE_PWD_H) && defined(HAVE_GRP_H) && !defined(__PS5__)
+ 
+ static int change_user(void) {
+     struct passwd *pw;
+--- a/src/modules/rtp/meson.build
++++ b/src/modules/rtp/meson.build
+@@ -20,7 +20,7 @@
+   librtp_sources += 'rtp-native.c'
+ endif
+ 
+-librtp = shared_library('rtp',
++librtp = library('rtp',
+   librtp_sources,
+   librtp_headers,
+   c_args : [pa_c_args, server_c_args],

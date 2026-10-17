@@ -29,9 +29,8 @@ int sceKernelCreateEqueue(struct kevent **, const char *);
 int sceKernelWaitEqueue(struct kevent *, struct kevent *, int, int *, unsigned *);
 int sceKernelDeleteEqueue(struct kevent *);
 int sceVideoOutOpen(int, int, int, const void *);
-void sceVideoOutClose(int);
+int sceVideoOutClose(int);
 int sceVideoOutAddFlipEvent(struct kevent *, int, void *);
-int sceVideoOutUnregisterBuffers(int, int);
 int sceVideoOutSetFlipRate(int, int);
 int sceVideoOutSubmitFlip(int, int, uint32_t, int64_t);
 /* PS5_Vulkan driver/ps5vk_private.h:1718-1721,1998ff: 16 u64 words,
@@ -67,6 +66,11 @@ int scePadOpen(int, int, int, void *);
 int scePadClose(int);
 int scePadReadState(int, struct ps5_pad_data *);
 struct wlr_backend *ps5_backend_create(struct wl_display *display);
+struct wlr_allocator;
+struct wlr_renderer;
+struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);
+struct wlr_renderer *ps5_renderer_create(bool *gpu);
+void ps5_renderer_finish(void);
 struct ps5_input;
 struct ps5_input *ps5_input_create(struct wlr_backend *, struct wl_display *);
 void ps5_input_start(struct ps5_input *);
@@ -80,7 +84,12 @@ int ps5_safety_init(struct wl_event_loop *);
 int ps5_safety_thread_stack(unsigned);
 void ps5_safety_grace(unsigned timeout_ms);
 void ps5_safety_video(int);
-void ps5_safety_close(void);
+int ps5_safety_close(void);
+#if PS5WL_TEST_SECONDS > 0
+int ps5_fault_init(void);
+void ps5_fault_capture(const void *machine, int signal);
+void ps5_fault_modules(void *driver);
+#endif
 void ps5_safety_identify(void);
 _Noreturn void ps5_process_exit(int);
 #endif

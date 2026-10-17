@@ -1,0 +1,22 @@
+--- a/src/daemon/ltdl-bind-now.c
++++ b/src/daemon/ltdl-bind-now.c
+@@ -48,7 +48,7 @@
+ #undef PA_BIND_NOW
+ #endif
+ 
+-#ifdef OS_IS_WIN32
++#if defined(OS_IS_WIN32) || defined(__PS5__)
+ #undef PA_BIND_NOW
+ #endif
+ 
+--- a/src/pulsecore/module.c
++++ b/src/pulsecore/module.c
+@@ -48,6 +48,8 @@
+ #define PA_SYMBOL_GET_VERSION "pa__get_version"
+ 
+ bool pa_module_exists(const char *name) {
++    extern bool ps5_builtin_module_exists(const char *);
++    return ps5_builtin_module_exists(name);
+     const char *paths, *state = NULL;
+     char *n, *p, *pathname;
+     bool result;

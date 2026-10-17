@@ -1,0 +1,24 @@
+From: ps5wl contributors
+Subject: [PATCH] build: only link SDK compatibility on FreeBSD
+
+The host test uses the identical patch set but has a native POSIX libc.
+--- a/meson.build
++++ b/meson.build
+@@ -131,7 +131,6 @@
+ 
+ wlr_files = []
+ wlr_deps = [
+-	dependency('ps5compat'),
+ 	wayland_server,
+ 	drm,
+ 	xkbcommon,
+@@ -139,6 +138,9 @@
+ 	math,
+ 	rt,
+ ]
++if host_machine.system() == 'freebsd'
++	wlr_deps += dependency('ps5compat')
++endif
+ 
+ subdir('protocol')
+ subdir('render')

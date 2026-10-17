@@ -1,0 +1,729 @@
+From: ps5wl contributors
+Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
+
+--- a/include/wlr/render/vulkan.h
++++ b/include/wlr/render/vulkan.h
+@@ -20,6 +20,14 @@
+ 
+ struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd);
+ 
++/**
++ * Create a renderer with its own VkDevice and no DRM node. The caller retains
++ * the instance and must keep it alive until after destroying the renderer.
++ * The physical device must belong to the instance (Vulkan 1.1 or newer).
++ */
++struct wlr_renderer *wlr_vk_renderer_create_with_instance(VkInstance instance,
++	VkPhysicalDevice physical_device);
++
+ VkInstance wlr_vk_renderer_get_instance(struct wlr_renderer *renderer);
+ VkPhysicalDevice wlr_vk_renderer_get_physical_device(struct wlr_renderer *renderer);
+ VkDevice wlr_vk_renderer_get_device(struct wlr_renderer *renderer);
+--- a/include/wlr/interfaces/wlr_buffer.h
++++ b/include/wlr/interfaces/wlr_buffer.h
+@@ -20,6 +20,8 @@
+ 	bool (*begin_data_ptr_access)(struct wlr_buffer *buffer, uint32_t flags,
+ 		void **data, uint32_t *format, size_t *stride);
+ 	void (*end_data_ptr_access)(struct wlr_buffer *buffer);
++	bool (*get_host_memory)(struct wlr_buffer *buffer,
++		struct wlr_host_memory_attributes *attribs);
+ };
+ 
+ struct wlr_buffer_resource_interface {
+--- a/include/wlr/types/wlr_buffer.h
++++ b/include/wlr/types/wlr_buffer.h
+@@ -29,6 +29,20 @@
+ };
+ 
+ /**
++ * Private ps5wl host-image ABI. The allocation must remain valid until buffer
++ * destruction (including renderer addons), and must meet the Vulkan external
++ * host pointer alignment and image memory requirements. Contents use optimal
++ * image tiling, not a CPU pixel stride. scanout requests Mesa's private WSI
++ * scanout layout; it must only be used with the pinned Mesa driver.
++ */
++struct wlr_host_memory_attributes {
++	void *data;
++	size_t size;
++	uint32_t format;
++	bool scanout;
++};
++
++/**
+  * Buffer capabilities.
+  *
+  * These bits indicate the features supported by a struct wlr_buffer. There is
+@@ -38,6 +52,7 @@
+ 	WLR_BUFFER_CAP_DATA_PTR = 1 << 0,
+ 	WLR_BUFFER_CAP_DMABUF = 1 << 1,
+ 	WLR_BUFFER_CAP_SHM = 1 << 2,
++	WLR_BUFFER_CAP_HOST_MEMORY = 1 << 3,
+ };
+ 
+ /**
+@@ -101,6 +116,10 @@
+  */
+ bool wlr_buffer_get_shm(struct wlr_buffer *buffer,
+ 	struct wlr_shm_attributes *attribs);
++
++/** Borrow host image attributes for the lifetime of the buffer. */
++bool wlr_buffer_get_host_memory(struct wlr_buffer *buffer,
++	struct wlr_host_memory_attributes *attribs);
+ /**
+  * Transforms a struct wl_resource into a struct wlr_buffer and locks it. Once
+  * the caller is done with the buffer, they must call wlr_buffer_unlock().
+--- a/include/render/vulkan.h
++++ b/include/render/vulkan.h
+@@ -19,6 +19,7 @@
+ struct wlr_vk_instance {
+ 	VkInstance instance;
+ 	VkDebugUtilsMessengerEXT messenger;
++	bool borrowed;
+ 
+ 	struct {
+ 		PFN_vkCreateDebugUtilsMessengerEXT createDebugUtilsMessengerEXT;
+@@ -44,6 +45,9 @@
+ 	bool sync_file_import_export;
+ 	bool implicit_sync_interop;
+ 	bool sampler_ycbcr_conversion;
++	bool dmabuf;
++	bool external_host;
++	VkDeviceSize host_pointer_alignment;
+ 
+ 	// we only ever need one queue for rendering and transfer commands
+ 	uint32_t queue_family;
+@@ -56,6 +60,7 @@
+ 		PFN_vkGetSemaphoreFdKHR vkGetSemaphoreFdKHR;
+ 		PFN_vkImportSemaphoreFdKHR vkImportSemaphoreFdKHR;
+ 		PFN_vkQueueSubmit2KHR vkQueueSubmit2KHR;
++		PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
+ 	} api;
+ 
+ 	uint32_t format_prop_count;
+@@ -63,6 +68,7 @@
+ 	struct wlr_drm_format_set dmabuf_render_formats;
+ 	struct wlr_drm_format_set dmabuf_texture_formats;
+ 	struct wlr_drm_format_set shm_texture_formats;
++	struct wlr_drm_format_set host_render_formats;
+ };
+ 
+ // Tries to find the VkPhysicalDevice for the given drm fd.
+@@ -234,6 +240,8 @@
+ 	VkDeviceMemory memories[WLR_DMABUF_MAX_PLANES];
+ 	uint32_t mem_count;
+ 	VkImage image;
++	bool host_memory;
++	uint32_t drm_format;
+ 
+ 	// Framebuffer and image view for rendering directly onto the buffer image,
+ 	// without any color transform.
+@@ -265,6 +273,9 @@
+ 		bool blend_transitioned;
+ 	} two_pass;
+ };
++
++struct wlr_vk_render_buffer *vulkan_get_render_buffer(
++	struct wlr_vk_renderer *renderer, struct wlr_buffer *buffer);
+ 
+ bool vulkan_setup_one_pass_framebuffer(struct wlr_vk_render_buffer *buffer,
+ 	const struct wlr_dmabuf_attributes *dmabuf, bool srgb);
+@@ -496,6 +507,7 @@
+ 	const struct wlr_vk_format *format;
+ 	struct wlr_vk_command_buffer *last_used_cb; // to track when it can be destroyed
+ 	bool dmabuf_imported;
++	bool host_target; // borrowed image; retain buffer until commands complete
+ 	bool owned; // if dmabuf_imported: whether we have ownership of the image
+ 	bool transitioned; // if dma_imported: whether we transitioned it away from preinit
+ 	bool has_alpha; // whether the image is has alpha channel
+--- a/render/vulkan/vulkan.c
++++ b/render/vulkan/vulkan.c
+@@ -216,7 +216,7 @@
+ 			ini->messenger, NULL);
+ 	}
+ 
+-	if (ini->instance) {
++	if (ini->instance && !ini->borrowed) {
+ 		vkDestroyInstance(ini->instance, NULL);
+ 	}
+ 
+@@ -460,18 +460,12 @@
+ 	dev->instance = ini;
+ 	dev->drm_fd = -1;
+ 
+-	// For dmabuf import we require at least the external_memory_fd,
+-	// external_memory_dma_buf, queue_family_foreign,
+-	// image_drm_format_modifier, and image_format_list extensions.
++	// DMA-BUF interop is optional: host-memory targets need none of it.
+ 	// The size is set to a large number to allow for other conditional
+ 	// extensions before the device is created
+ 	const char *extensions[32] = {0};
+ 	size_t extensions_len = 0;
+-	extensions[extensions_len++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+-	extensions[extensions_len++] = VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME; // or vulkan 1.2
+-	extensions[extensions_len++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+-	extensions[extensions_len++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+-	extensions[extensions_len++] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
++	extensions[extensions_len++] = VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME;
+ 	extensions[extensions_len++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME; // or vulkan 1.2
+ 	extensions[extensions_len++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME; // or vulkan 1.3
+ 
+@@ -481,6 +475,36 @@
+ 				extensions[i]);
+ 			goto error;
+ 		}
++	}
++
++	const char *dmabuf_extensions[] = {
++		VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
++		VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++		VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
++		VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
++	};
++	dev->dmabuf = true;
++	for (size_t i = 0; i < sizeof(dmabuf_extensions) / sizeof(dmabuf_extensions[0]); i++) {
++		dev->dmabuf &= check_extension(avail_ext_props, avail_extc, dmabuf_extensions[i]);
++	}
++	if (dev->dmabuf) {
++		for (size_t i = 0; i < sizeof(dmabuf_extensions) / sizeof(dmabuf_extensions[0]); i++) {
++			extensions[extensions_len++] = dmabuf_extensions[i];
++		}
++	}
++	dev->external_host = check_extension(avail_ext_props, avail_extc,
++		VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
++	if (dev->external_host) {
++		extensions[extensions_len++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
++		VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
++		};
++		VkPhysicalDeviceProperties2 props = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++			.pNext = &host,
++		};
++		vkGetPhysicalDeviceProperties2(phdev, &props);
++		dev->host_pointer_alignment = host.minImportedHostPointerAlignment;
+ 	}
+ 
+ 	{
+@@ -528,14 +552,14 @@
+ 		wlr_log(WLR_DEBUG, "VkSemaphore is not importable from a sync_file");
+ 	}
+ 
+-	bool dmabuf_sync_file_import_export = dmabuf_check_sync_file_import_export();
++	bool dmabuf_sync_file_import_export = dev->dmabuf && dmabuf_check_sync_file_import_export();
+ 	if (!dmabuf_sync_file_import_export) {
+ 		wlr_log(WLR_DEBUG, "DMA-BUF sync_file import/export not supported");
+ 	}
+ 
+ 	dev->sync_file_import_export = exportable_semaphore && importable_semaphore;
+ 	dev->implicit_sync_interop =
+-		exportable_semaphore && importable_semaphore && dmabuf_sync_file_import_export;
++		dev->dmabuf && exportable_semaphore && importable_semaphore && dmabuf_sync_file_import_export;
+ 	if (dev->implicit_sync_interop) {
+ 		wlr_log(WLR_DEBUG, "Implicit sync interop supported");
+ 	} else {
+@@ -624,8 +648,14 @@
+ 
+ 	vkGetDeviceQueue(dev->dev, dev->queue_family, 0, &dev->queue);
+ 
+-	load_device_proc(dev, "vkGetMemoryFdPropertiesKHR",
+-		&dev->api.vkGetMemoryFdPropertiesKHR);
++	if (dev->dmabuf) {
++		load_device_proc(dev, "vkGetMemoryFdPropertiesKHR",
++			&dev->api.vkGetMemoryFdPropertiesKHR);
++	}
++	if (dev->external_host) {
++		load_device_proc(dev, "vkGetMemoryHostPointerPropertiesEXT",
++			&dev->api.vkGetMemoryHostPointerPropertiesEXT);
++	}
+ 	load_device_proc(dev, "vkWaitSemaphoresKHR", &dev->api.vkWaitSemaphoresKHR);
+ 	load_device_proc(dev, "vkGetSemaphoreCounterValueKHR",
+ 		&dev->api.vkGetSemaphoreCounterValueKHR);
+@@ -672,6 +702,7 @@
+ 	wlr_drm_format_set_finish(&dev->dmabuf_render_formats);
+ 	wlr_drm_format_set_finish(&dev->dmabuf_texture_formats);
+ 	wlr_drm_format_set_finish(&dev->shm_texture_formats);
++	wlr_drm_format_set_finish(&dev->host_render_formats);
+ 
+ 	for (unsigned i = 0u; i < dev->format_prop_count; ++i) {
+ 		vulkan_format_props_finish(&dev->format_props[i]);
+--- a/render/vulkan/renderer.c
++++ b/render/vulkan/renderer.c
+@@ -898,6 +898,111 @@
+ 	return false;
+ }
+ 
++/* Mesa 26.2 src/vulkan/util/vk_internal_exts.h. Private, pinned driver ABI. */
++struct ps5wl_wsi_image_create_info {
++	VkStructureType sType;
++	const void *pNext;
++	bool scanout;
++	bool blit_src;
++};
++
++static bool import_host_render_buffer(struct wlr_vk_render_buffer *buffer,
++		const struct wlr_host_memory_attributes *host, bool *mutable_srgb) {
++	struct wlr_vk_device *dev = buffer->renderer->dev;
++	const struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(dev, host->format);
++	if (!dev->external_host || !fmt || !host->data || !host->size ||
++			!dev->host_pointer_alignment ||
++			(uintptr_t)host->data % dev->host_pointer_alignment != 0 ||
++			host->size % dev->host_pointer_alignment != 0) {
++		wlr_log(WLR_ERROR, "Invalid or unsupported host render allocation");
++		return false;
++	}
++	*mutable_srgb = fmt->format.vk_srgb && fmt->shm.has_mutable_srgb;
++	VkFormat formats[] = { fmt->format.vk, fmt->format.vk_srgb };
++	VkImageFormatListCreateInfo list = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++		.viewFormatCount = *mutable_srgb ? 2 : 1,
++		.pViewFormats = formats,
++	};
++	struct ps5wl_wsi_image_create_info wsi = {
++		.sType = (VkStructureType)1000001002,
++		.pNext = &list,
++		.scanout = true,
++	};
++	VkExternalMemoryImageCreateInfo external = {
++		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++		.pNext = host->scanout ? (const void *)&wsi : (const void *)&list,
++		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++	};
++	VkImageCreateInfo info = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++		.pNext = &external,
++		.flags = *mutable_srgb ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
++		.imageType = VK_IMAGE_TYPE_2D,
++		.format = fmt->format.vk,
++		.extent = { buffer->wlr_buffer->width, buffer->wlr_buffer->height, 1 },
++		.mipLevels = 1,
++		.arrayLayers = 1,
++		.samples = VK_SAMPLE_COUNT_1_BIT,
++		.tiling = VK_IMAGE_TILING_OPTIMAL,
++		.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++			VK_IMAGE_USAGE_SAMPLED_BIT,
++		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++	};
++	VkResult res = vkCreateImage(dev->dev, &info, NULL, &buffer->image);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkCreateImage (host target)", res);
++		return false;
++	}
++	VkMemoryRequirements req;
++	vkGetImageMemoryRequirements(dev->dev, buffer->image, &req);
++	VkMemoryHostPointerPropertiesEXT props = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++	};
++	res = dev->api.vkGetMemoryHostPointerPropertiesEXT(dev->dev,
++		VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host->data, &props);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkGetMemoryHostPointerPropertiesEXT", res);
++		return false;
++	}
++	int type = vulkan_find_mem_type(dev, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++		req.memoryTypeBits & props.memoryTypeBits);
++	if (type < 0 || host->size < req.size || (uintptr_t)host->data % req.alignment) {
++		wlr_log(WLR_ERROR, "Host allocation does not meet image memory requirements");
++		return false;
++	}
++	VkMemoryDedicatedAllocateInfo dedicated = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++		.image = buffer->image,
++	};
++	VkImportMemoryHostPointerInfoEXT import = {
++		.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++		.pNext = &dedicated,
++		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++		.pHostPointer = host->data,
++	};
++	VkMemoryAllocateInfo alloc = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++		.pNext = &import,
++		.allocationSize = host->size,
++		.memoryTypeIndex = type,
++	};
++	res = vkAllocateMemory(dev->dev, &alloc, NULL, &buffer->memories[0]);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkAllocateMemory (host target)", res);
++		return false;
++	}
++	buffer->mem_count = 1;
++	res = vkBindImageMemory(dev->dev, buffer->image, buffer->memories[0], 0);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkBindImageMemory (host target)", res);
++		return false;
++	}
++	buffer->host_memory = true;
++	return true;
++}
++
+ static struct wlr_vk_render_buffer *create_render_buffer(
+ 		struct wlr_vk_renderer *renderer, struct wlr_buffer *wlr_buffer) {
+ 	struct wlr_vk_render_buffer *buffer = calloc(1, sizeof(*buffer));
+@@ -912,19 +1017,26 @@
+ 	wl_list_insert(&renderer->render_buffers, &buffer->link);
+ 
+ 	struct wlr_dmabuf_attributes dmabuf = {0};
+-	if (!wlr_buffer_get_dmabuf(wlr_buffer, &dmabuf)) {
+-		goto error;
+-	}
+-
+-	wlr_log(WLR_DEBUG, "vulkan create_render_buffer: %.4s, %dx%d",
+-		(const char*) &dmabuf.format, dmabuf.width, dmabuf.height);
+-
++	struct wlr_host_memory_attributes host;
+ 	bool using_mutable_srgb = false;
+-	buffer->image = vulkan_import_dmabuf(renderer, &dmabuf,
+-		buffer->memories, &buffer->mem_count, true, &using_mutable_srgb);
+-	if (!buffer->image) {
+-		goto error;
+-	}
++	if (wlr_buffer_get_host_memory(wlr_buffer, &host)) {
++		dmabuf.width = wlr_buffer->width;
++		dmabuf.height = wlr_buffer->height;
++		dmabuf.format = host.format;
++		if (!import_host_render_buffer(buffer, &host, &using_mutable_srgb)) {
++			goto error;
++		}
++	} else {
++		if (!renderer->dev->dmabuf || !wlr_buffer_get_dmabuf(wlr_buffer, &dmabuf)) {
++			goto error;
++		}
++		buffer->image = vulkan_import_dmabuf(renderer, &dmabuf,
++			buffer->memories, &buffer->mem_count, true, &using_mutable_srgb);
++		if (!buffer->image) {
++			goto error;
++		}
++	}
++	buffer->drm_format = dmabuf.format;
+ 
+ 	const struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(
+ 		renderer->dev, dmabuf.format);
+@@ -952,11 +1064,10 @@
+ 		destroy_render_buffer(buffer);
+ 	}
+ 
+-	wlr_dmabuf_attributes_finish(&dmabuf);
+ 	return NULL;
+ }
+ 
+-static struct wlr_vk_render_buffer *get_render_buffer(
++struct wlr_vk_render_buffer *vulkan_get_render_buffer(
+ 		struct wlr_vk_renderer *renderer, struct wlr_buffer *wlr_buffer) {
+ 	struct wlr_addon *addon =
+ 		wlr_addon_find(&wlr_buffer->addons, renderer, &render_buffer_addon_impl);
+@@ -1018,6 +1129,9 @@
+ 
+ bool vulkan_sync_render_buffer_acquire(struct wlr_vk_render_buffer *render_buffer,
+ 		int sync_file_fds[static WLR_DMABUF_MAX_PLANES]) {
++	if (render_buffer->host_memory) {
++		return true;
++	}
+ 	return buffer_export_sync_file(render_buffer->renderer, render_buffer->wlr_buffer,
+ 		DMA_BUF_SYNC_WRITE, sync_file_fds);
+ }
+@@ -1043,6 +1157,25 @@
+ 		struct wlr_vk_render_pass *pass) {
+ 	VkResult res;
+ 	struct wlr_vk_command_buffer *cb = pass->command_buffer;
++
++	if (pass->render_buffer->host_memory) {
++		// No sync_file: complete before flip/release. Bound PS5 GPU experiments
++		// to two seconds. On failure the caller must retain the allocation and
++		// stop using the device instead of freeing memory still in flight.
++		VkSemaphoreWaitInfoKHR wait = {
++			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR,
++			.semaphoreCount = 1,
++			.pSemaphores = &renderer->timeline_semaphore,
++			.pValues = &cb->timeline_point,
++		};
++		res = renderer->dev->api.vkWaitSemaphoresKHR(renderer->dev->dev,
++			&wait, 2000000000);
++		if (res != VK_SUCCESS) {
++			wlr_vk_error("Host render submit wait", res);
++			return false;
++		}
++		return true;
++	}
+ 
+ 	if (!renderer->dev->implicit_sync_interop && pass->signal_timeline == NULL) {
+ 		// We have no choice but to block here sadly
+@@ -1106,7 +1239,8 @@
+ static const struct wlr_drm_format_set *vulkan_get_render_formats(
+ 		struct wlr_renderer *wlr_renderer) {
+ 	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+-	return &renderer->dev->dmabuf_render_formats;
++	return renderer->dev->drm_fd < 0 && renderer->dev->external_host ?
++		&renderer->dev->host_render_formats : &renderer->dev->dmabuf_render_formats;
+ }
+ 
+ static void vulkan_destroy(struct wlr_renderer *wlr_renderer) {
+@@ -1469,12 +1603,16 @@
+ 		struct wlr_buffer *buffer, const struct wlr_buffer_pass_options *options) {
+ 	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+ 
+-	struct wlr_vk_render_buffer *render_buffer = get_render_buffer(renderer, buffer);
++	struct wlr_vk_render_buffer *render_buffer = vulkan_get_render_buffer(renderer, buffer);
+ 	if (!render_buffer) {
+ 		render_buffer = create_render_buffer(renderer, buffer);
+ 		if (!render_buffer) {
+ 			return NULL;
+ 		}
++	}
++	if (render_buffer->host_memory && options && options->signal_timeline) {
++		wlr_log(WLR_ERROR, "Host render targets do not support sync_file timelines");
++		return NULL;
+ 	}
+ 
+ 	struct wlr_vk_render_pass *render_pass = vulkan_begin_render_pass(
+@@ -2528,7 +2666,9 @@
+ 	}
+ 
+ 	renderer->dev = dev;
+-	wlr_renderer_init(&renderer->wlr_renderer, &renderer_impl, WLR_BUFFER_CAP_DMABUF);
++	uint32_t caps = (dev->dmabuf ? WLR_BUFFER_CAP_DMABUF : 0) |
++		(dev->external_host ? WLR_BUFFER_CAP_HOST_MEMORY : 0);
++	wlr_renderer_init(&renderer->wlr_renderer, &renderer_impl, caps);
+ 	renderer->wlr_renderer.features.input_color_transform = true;
+ 	renderer->wlr_renderer.features.output_color_transform = true;
+ 	wl_list_init(&renderer->stage.buffers);
+@@ -2590,6 +2730,25 @@
+ 	return NULL;
+ }
+ 
++struct wlr_renderer *wlr_vk_renderer_create_with_instance(VkInstance instance,
++		VkPhysicalDevice physical_device) {
++	if (!instance || !physical_device) {
++		return NULL;
++	}
++	struct wlr_vk_instance *ini = calloc(1, sizeof(*ini));
++	if (!ini) {
++		return NULL;
++	}
++	ini->instance = instance;
++	ini->borrowed = true;
++	struct wlr_vk_device *dev = vulkan_device_create(ini, physical_device);
++	if (!dev) {
++		vulkan_instance_destroy(ini);
++		return NULL;
++	}
++	return vulkan_renderer_create_for_device(dev);
++}
++
+ struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd) {
+ 	wlr_log(WLR_INFO, "The vulkan renderer is only experimental and "
+ 		"not expected to be ready for daily use");
+--- a/render/vulkan/pass.c
++++ b/render/vulkan/pass.c
+@@ -454,7 +454,8 @@
+ 	// also add acquire/release barriers for the current render buffer
+ 	VkImageLayout src_layout = VK_IMAGE_LAYOUT_GENERAL;
+ 	if (!pass->render_buffer_out->transitioned) {
+-		src_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
++		src_layout = render_buffer->host_memory ?
++			VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PREINITIALIZED;
+ 		pass->render_buffer_out->transitioned = true;
+ 	}
+ 
+@@ -491,8 +492,10 @@
+ 	// acquire render buffer before rendering
+ 	acquire_barriers[idx] = (VkImageMemoryBarrier){
+ 		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+-		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+-		.dstQueueFamilyIndex = renderer->dev->queue_family,
++		.srcQueueFamilyIndex = render_buffer->host_memory ?
++			VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
++		.dstQueueFamilyIndex = render_buffer->host_memory ?
++			VK_QUEUE_FAMILY_IGNORED : renderer->dev->queue_family,
+ 		.image = render_buffer->image,
+ 		.oldLayout = src_layout,
+ 		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+@@ -507,8 +510,10 @@
+ 	// release render buffer after rendering
+ 	release_barriers[idx] = (VkImageMemoryBarrier){
+ 		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+-		.srcQueueFamilyIndex = renderer->dev->queue_family,
+-		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
++		.srcQueueFamilyIndex = render_buffer->host_memory ?
++			VK_QUEUE_FAMILY_IGNORED : renderer->dev->queue_family,
++		.dstQueueFamilyIndex = render_buffer->host_memory ?
++			VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
+ 		.image = render_buffer->image,
+ 		.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+ 		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+@@ -586,7 +591,8 @@
+ 		.semaphore = renderer->timeline_semaphore,
+ 		.value = render_timeline_point,
+ 	};
+-	if (renderer->dev->implicit_sync_interop || pass->signal_timeline != NULL) {
++	if ((!render_buffer->host_memory && renderer->dev->implicit_sync_interop) ||
++			pass->signal_timeline != NULL) {
+ 		if (render_cb->binary_semaphore == VK_NULL_HANDLE) {
+ 			VkExportSemaphoreCreateInfo export_info = {
+ 				.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+@@ -1218,6 +1224,11 @@
+ 
+ struct wlr_vk_render_pass *vulkan_begin_render_pass(struct wlr_vk_renderer *renderer,
+ 		struct wlr_vk_render_buffer *buffer, const struct wlr_buffer_pass_options *options) {
++	struct wlr_dmabuf_attributes attribs = {
++		.width = buffer->wlr_buffer->width,
++		.height = buffer->wlr_buffer->height,
++		.format = buffer->drm_format,
++	};
+ 	uint32_t inv_eotf;
+ 	if (options != NULL && options->color_transform != NULL) {
+ 		if (options->color_transform->type == COLOR_TRANSFORM_INVERSE_EOTF) {
+@@ -1239,8 +1250,6 @@
+ 	bool using_two_pass_pathway = !using_linear_pathway && !using_srgb_pathway;
+ 
+ 	if (using_linear_pathway && !buffer->linear.out.image_view) {
+-		struct wlr_dmabuf_attributes attribs;
+-		wlr_buffer_get_dmabuf(buffer->wlr_buffer, &attribs);
+ 		if (!vulkan_setup_one_pass_framebuffer(buffer, &attribs, false)) {
+ 			wlr_log(WLR_ERROR, "Failed to set up blend image");
+ 			return NULL;
+@@ -1258,8 +1267,6 @@
+ 		}
+ 
+ 		if (!buffer->two_pass.out.image_view) {
+-			struct wlr_dmabuf_attributes attribs;
+-			wlr_buffer_get_dmabuf(buffer->wlr_buffer, &attribs);
+ 			if (!vulkan_setup_two_pass_framebuffer(buffer, &attribs)) {
+ 				wlr_log(WLR_ERROR, "Failed to set up blend image");
+ 				return NULL;
+--- a/render/vulkan/pixel_format.c
++++ b/render/vulkan/pixel_format.c
+@@ -524,7 +524,7 @@
+ 	};
+ 	VkFormatProperties2 fmtp = {
+ 		.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+-		.pNext = &modp,
++		.pNext = dev->dmabuf ? &modp : NULL,
+ 	};
+ 
+ 	vkGetPhysicalDeviceFormatProperties2(dev->phdev, format->vk, &fmtp);
+@@ -533,6 +533,12 @@
+ 	struct wlr_vk_format_props props = {0};
+ 	props.format = *format;
+ 
++	if (dev->external_host && !vulkan_format_is_ycbcr(format) &&
++			(fmtp.formatProperties.optimalTilingFeatures & render_features) == render_features) {
++		wlr_drm_format_set_add(&dev->host_render_formats, format->drm,
++			DRM_FORMAT_MOD_INVALID);
++		add_fmt_props = true;
++	}
+ 	const struct wlr_pixel_format_info *format_info = drm_get_pixel_format_info(format->drm);
+ 
+ 	// shm texture properties
+--- a/types/buffer/buffer.c
++++ b/types/buffer/buffer.c
+@@ -80,6 +80,12 @@
+ 	return buffer->impl->get_dmabuf(buffer, attribs);
+ }
+ 
++bool wlr_buffer_get_host_memory(struct wlr_buffer *buffer,
++		struct wlr_host_memory_attributes *attribs) {
++	return buffer->impl->get_host_memory &&
++		buffer->impl->get_host_memory(buffer, attribs);
++}
++
+ bool wlr_buffer_begin_data_ptr_access(struct wlr_buffer *buffer, uint32_t flags,
+ 		void **data, uint32_t *format, size_t *stride) {
+ 	assert(!buffer->accessing_data_ptr);
+@@ -137,10 +143,13 @@
+ 	uint32_t format = DRM_FORMAT_INVALID;
+ 	struct wlr_dmabuf_attributes dmabuf;
+ 	struct wlr_shm_attributes shm;
++	struct wlr_host_memory_attributes host;
+ 	if (wlr_buffer_get_dmabuf(buffer, &dmabuf)) {
+ 		format = dmabuf.format;
+ 	} else if (wlr_buffer_get_shm(buffer, &shm)) {
+ 		format = shm.format;
++	} else if (wlr_buffer_get_host_memory(buffer, &host)) {
++		format = host.format;
+ 	}
+ 	return format;
+ }
+--- a/backend/headless/backend.c
++++ b/backend/headless/backend.c
+@@ -68,7 +68,8 @@
+ 	wlr_backend_init(&backend->backend, &backend_impl);
+ 
+ 	backend->backend.buffer_caps =
+-		WLR_BUFFER_CAP_DATA_PTR | WLR_BUFFER_CAP_DMABUF | WLR_BUFFER_CAP_SHM;
++		WLR_BUFFER_CAP_DATA_PTR | WLR_BUFFER_CAP_DMABUF | WLR_BUFFER_CAP_SHM |
++		WLR_BUFFER_CAP_HOST_MEMORY;
+ 
+ 	backend->event_loop = loop;
+ 	wl_list_init(&backend->outputs);
+--- a/render/vulkan/texture.c
++++ b/render/vulkan/texture.c
+@@ -181,7 +181,7 @@
+ }
+ 
+ void vulkan_texture_destroy(struct wlr_vk_texture *texture) {
+-	if (texture->buffer != NULL) {
++	if (texture->buffer != NULL && !texture->host_target) {
+ 		wlr_addon_finish(&texture->buffer_addon);
+ 		texture->buffer = NULL;
+ 	}
+@@ -208,18 +208,23 @@
+ 		free(view);
+ 	}
+ 
+-	vkDestroyImage(dev, texture->image, NULL);
++	if (!texture->host_target) {
++		vkDestroyImage(dev, texture->image, NULL);
++	}
+ 
+ 	for (unsigned i = 0u; i < texture->mem_count; ++i) {
+ 		vkFreeMemory(dev, texture->memories[i], NULL);
+ 	}
++	if (texture->host_target) {
++		wlr_buffer_unlock(texture->buffer);
++	}
+ 
+ 	free(texture);
+ }
+ 
+ static void vulkan_texture_unref(struct wlr_texture *wlr_texture) {
+ 	struct wlr_vk_texture *texture = vulkan_get_texture(wlr_texture);
+-	if (texture->buffer != NULL) {
++	if (texture->buffer != NULL && !texture->host_target) {
+ 		// Keep the texture around, in case the buffer is re-used later. We're
+ 		// still listening to the buffer's destroy event.
+ 		wlr_buffer_unlock(texture->buffer);
+@@ -336,7 +341,8 @@
+ 
+ 	VkDescriptorImageInfo ds_img_info = {
+ 		.imageView = view->image_view,
+-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		.imageLayout = texture->host_target ?
++			VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+ 	};
+ 
+ 	VkWriteDescriptorSet ds_write = {
+@@ -808,6 +814,24 @@
+ 		struct wlr_buffer *buffer) {
+ 	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+ 
++	struct wlr_host_memory_attributes host;
++	if (wlr_buffer_get_host_memory(buffer, &host)) {
++		struct wlr_vk_render_buffer *target = vulkan_get_render_buffer(renderer, buffer);
++		if (!target) {
++			return NULL; // Host images may only be sampled after rendering.
++		}
++		struct wlr_vk_texture *texture = vulkan_texture_create(renderer,
++			buffer->width, buffer->height);
++		if (!texture) {
++			return NULL;
++		}
++		texture_set_format(texture, vulkan_get_format_from_drm(host.format),
++			target->srgb.render_setup != NULL);
++		texture->image = target->image;
++		texture->host_target = true;
++		texture->buffer = wlr_buffer_lock(buffer);
++		return &texture->wlr_texture;
++	}
+ 	void *data;
+ 	uint32_t format;
+ 	size_t stride;

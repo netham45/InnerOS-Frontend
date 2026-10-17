@@ -54,9 +54,9 @@ if meson.is_cross_build()
   inc = [inc, include_directories('../common/ps5log')]
   sources += '../common/ps5log/ps5log.c'
 endif
-lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
+lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
 gpud_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'), dependencies: deps)
-install_headers('include/ps5wl_gpud.h')
+install_headers('include/ps5wl_gpud.h', 'include/ps5wl_vulkan.h')
 pkg = import('pkgconfig')
 private_libs = ['-pthread']
 if host_machine.system() == 'linux'

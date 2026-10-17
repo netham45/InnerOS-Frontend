@@ -7,43 +7,62 @@ wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c']
-deps = [wlroots, wayland_server, xkbcommon]
-includes = []
+sources = ['src/ps5wl.c', 'src/audio/audio.c', 'src/audio/launch.c']
+deps = [wlroots, wayland_server, xkbcommon, dependency('threads')]
+includes = [include_directories('../audio')]
 if meson.is_cross_build()
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
   endif
   add_project_arguments('-DPS5WL_PS5', '-D__BSD_VISIBLE=1', language: 'c')
   add_project_arguments('-DPS5WL_TEST_SECONDS=' + get_option('console_test_seconds').to_string(), language: 'c')
+  add_project_arguments('-DPS5WL_LOG_PORT=' + get_option('console_log_port').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_VIDEOOUT_ONLY=' + (get_option('videoout_only') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_POWER=' + (get_option('power') ? '1' : '0'), language: 'c')
-  sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/input.c',
+  add_project_arguments('-DPS5WL_RENDERER_DEFAULT="' + get_option('ps5_renderer') + '"', language: 'c')
+  sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c']
+  if get_option('console_test_seconds') > 0
+    sources += ['src/backend/ps5/fault.c']
+    add_project_arguments('-fno-omit-frame-pointer', language: 'c')
+  endif
   if get_option('power')
     sources += ['src/backend/ps5/power.c']
   endif
   includes += include_directories('../common/ps5log')
   cc = meson.get_compiler('c')
-  if not get_option('videoout_only')
-    deps += dependency('ps5wl-gpud', static: true)
-    foreach lib : ['SceAgc', 'SceAgcDriver']
-      deps += cc.find_library(lib)
-    endforeach
-  endif
+  deps += dependency('ps5wl-gpud', static: true)
+  vulkan_registry = meson.project_source_root() / '../build/mesa/sources/mesa-26.2.0/src/vulkan/registry/vk.xml'
+  vulkan_trampolines = custom_target('vulkan-trampolines', input: vulkan_registry,
+    output: 'vulkan-trampolines.c', capture: true,
+    command: [find_program('python3'), files('tools/vulkan-trampolines.py'), '@INPUT@'])
+  sources += vulkan_trampolines
+  includes += include_directories('../build/mesa/sources/mesa-26.2.0/include')
+  foreach lib : ['SceAgc', 'SceAgcDriver']
+    deps += cc.find_library(lib)
+  endforeach
   mouse_import = shared_library('SceMouse', 'src/backend/ps5/mouse-stub.c',
     c_args: ['-ffreestanding', '-fno-builtin'],
     link_args: ['-nostdlib', '-nodefaultlibs', '-nostartfiles',
       '-Wl,-soname,libSceMouse.sprx'], install: false)
   deps += declare_dependency(link_with: mouse_import)
-  foreach lib : ['SceVideoOut', 'SceSystemService', 'SceUserService', 'SceKeyboard', 'ScePad']
+  foreach lib : ['SceVideoOut', 'SceSystemService', 'SceUserService', 'SceKeyboard', 'ScePad', 'SceAudioOut']
     deps += cc.find_library(lib)
   endforeach
-  deps += dependency('threads')
 endif
 executable('ps5wl', sources, include_directories: includes,
   dependencies: deps, install: true)
+if meson.is_cross_build()
+  foreach stage : [1, 2]
+    executable('ps5wl-scanout-e' + stage.to_string(),
+      ['tests/scanout-gpu.c', 'src/backend/ps5/renderer.c',
+       'src/backend/ps5/capture.c', '../common/ps5log/ps5log.c', vulkan_trampolines],
+      c_args: ['-DSCANOUT_STAGE=' + stage.to_string()],
+      include_directories: includes + [include_directories('src/backend/ps5')],
+      dependencies: deps)
+  endforeach
+endif
 if not meson.is_cross_build()
   executable('registry-dump', 'tests/registry-dump.c',
     dependencies: dependency('wayland-client', version: '>=1.24.0'))

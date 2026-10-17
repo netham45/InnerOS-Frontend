@@ -1,0 +1,12 @@
+--- a/meson.build
++++ b/meson.build
+@@ -655,7 +655,8 @@
+ 
+ if get_option('daemon')
+   # FIXME: make sure it's >= 2.2
+-  ltdl_dep = cc.find_library('ltdl', required : true)
++  # Never prefer the container's unpinned loader to our installed archive.
++  ltdl_dep = cc.find_library('ltdl', dirs : [libdir], static : true, required : true)
+ 
+   # FIXME: can meson support libtool -dlopen/-dlpreopen things?
+   #        and do we still want to support this at all?

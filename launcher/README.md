@@ -169,8 +169,11 @@ Those restrictions belong to the probe artifact; the generic driver does not
 claim to enforce arbitrary executable behavior.
 
 Driver logs9586 report the child PID, staging unlink result and final status.
-The driver observes disappearance for at most75 seconds; it never kills the
-child on timeout. The harness captures both body and driver logs, waits for
+The driver observes disappearance for75 seconds by default; it never kills the
+child on timeout. `PS5WL_DIAGNOSTIC_SECONDS` overrides that observation/body-log
+capture deadline (for example110 for an explicitly authorized90-second body);
+the direct make equivalent is `DIAGNOSTIC_SECONDS=110`. Defaults are unchanged.
+The harness captures both body and driver logs, waits for
 driver EOF, and requires an explicit successful disappearance result. A closed
 log stream alone does not prove the diagnostic's native assertions passed.
 Failure requires coordinator-directed cleanup, not automatic retries. The

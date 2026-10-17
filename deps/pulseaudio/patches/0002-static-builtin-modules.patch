@@ -1,0 +1,189 @@
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -199,7 +199,7 @@
+   libpulse_dep = dependency('libpulse', required : true)
+   libpulse_simple_dep = dependency('libpulse-simple', required : true)
+ else
+-  libpulsecommon = shared_library('pulsecommon-' + pa_version_major_minor,
++  libpulsecommon = library('pulsecommon-' + pa_version_major_minor,
+     libpulsecommon_sources,
+     libpulsecommon_headers,
+     include_directories : [configinc, topinc],
+@@ -222,8 +222,8 @@
+ 
+ if get_option('daemon')
+   subdir('pulsecore')
++  subdir('modules')
+   subdir('daemon')
+-  subdir('modules')
+ endif
+ if get_option('tests')
+   subdir('tests')
+--- a/src/pulse/meson.build
++++ b/src/pulse/meson.build
+@@ -80,7 +80,7 @@
+   versioning_link_args = []
+ endif
+ 
+-libpulse = shared_library('pulse',
++libpulse = library('pulse',
+   libpulse_sources,
+   libpulse_headers,
+   version : libpulse_version,
+@@ -101,7 +101,7 @@
+   subdir : 'pulse'
+ )
+ 
+-libpulse_simple = shared_library('pulse-simple',
++libpulse_simple = library('pulse-simple',
+   'simple.c',
+   'simple.h',
+   version : libpulse_simple_version,
+@@ -116,7 +116,7 @@
+ libpulse_simple_dep = declare_dependency(link_with: libpulse_simple)
+ 
+ if glib_dep.found()
+-  libpulse_mainloop_glib = shared_library('pulse-mainloop-glib',
++  libpulse_mainloop_glib = library('pulse-mainloop-glib',
+     'glib-mainloop.c',
+     'glib-mainloop.h',
+     version : libpulse_mainloop_glib_version,
+--- a/src/pulsecore/meson.build
++++ b/src/pulsecore/meson.build
+@@ -214,7 +214,7 @@
+   ]
+ endif
+ 
+-libpulsecore = shared_library('pulsecore-' + pa_version_major_minor,
++libpulsecore = library('pulsecore-' + pa_version_major_minor,
+   libpulsecore_sources, libpulsecore_headers,
+   orc_sources, orc_headers,
+   include_directories : [configinc, topinc],
+@@ -232,7 +232,7 @@
+ # Internal libraries for modules
+ # TODO: understand 'c_args' and 'dependencies' better, maybe we can remove some
+ 
+-libavahi_wrap = shared_library('avahi-wrap',
++libavahi_wrap = library('avahi-wrap',
+   'avahi-wrap.c',
+   'avahi-wrap.h',
+   c_args : [pa_c_args, server_c_args, database_c_args],
+@@ -245,7 +245,7 @@
+   install_dir : modlibexecdir,
+ )
+ 
+-libcli = shared_library('cli',
++libcli = library('cli',
+   'cli.c',
+   'cli.h',
+   c_args : [pa_c_args, server_c_args, database_c_args],
+@@ -262,7 +262,7 @@
+ # FIXME: meson doesn't support multiple RPATH arguments currently
+ rpath_dirs = join_paths(privlibdir) + ':' + join_paths(modlibexecdir)
+ 
+-libprotocol_cli = shared_library('protocol-cli',
++libprotocol_cli = library('protocol-cli',
+   'protocol-cli.c',
+   'protocol-cli.h',
+   c_args : [pa_c_args, server_c_args, database_c_args],
+@@ -274,7 +274,7 @@
+   install_dir : modlibexecdir,
+ )
+ 
+-libprotocol_http = shared_library('protocol-http',
++libprotocol_http = library('protocol-http',
+   ['protocol-http.c', 'mime-type.c'],
+   ['protocol-http.h', 'mime-type.h'],
+   c_args : [pa_c_args, server_c_args, database_c_args],
+@@ -286,7 +286,7 @@
+   install_dir : modlibexecdir,
+ )
+ 
+-libprotocol_native = shared_library('protocol-native',
++libprotocol_native = library('protocol-native',
+   'protocol-native.c',
+   ['protocol-native.h', 'native-common.h'],
+   c_args : [pa_c_args, server_c_args, database_c_args],
+@@ -298,7 +298,7 @@
+   install_dir : modlibexecdir,
+ )
+ 
+-libprotocol_simple = shared_library('protocol-simple',
++libprotocol_simple = library('protocol-simple',
+   'protocol-simple.c',
+   'protocol-simple.h',
+   c_args : [pa_c_args, server_c_args, database_c_args],
+--- a/src/modules/meson.build
++++ b/src/modules/meson.build
+@@ -301,7 +301,7 @@
+ 
+ # Keep only the payload's native protocol, output and idle-suspend modules.
+ all_modules = [
+-  ['module-ps5-sink', 'module-ps5-sink.c'],
++  ['module-ps5-sink', 'module-ps5-sink.c', [], [], [cc.find_library('SceAudioOut')]],
+   ['module-suspend-on-idle', 'module-suspend-on-idle.c'],
+   ['module-native-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_TCP_SOCKETS'], [], libprotocol_native],
+   ['module-native-protocol-unix', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_UNIX_SOCKETS'], [], libprotocol_native],
+@@ -318,6 +318,7 @@
+   no_undefined_args = []
+ endif
+ 
++ps5_builtin_modules = []
+ foreach m : all_modules
+   name = m[0]
+   sources = m[1]
+@@ -326,7 +327,7 @@
+   extra_deps = m.get(4, [])
+   extra_libs = m.get(5, [])
+ 
+-  mod = shared_module(name,
++  mod = library(name,
+     sources,
+     headers,
+     include_directories : [configinc, topinc, include_directories('.')],
+@@ -339,4 +340,5 @@
+     link_with : extra_libs,
+     name_prefix : '',
+     implicit_include_directories : false)
++  ps5_builtin_modules += mod
+ endforeach
+--- a/src/daemon/meson.build
++++ b/src/daemon/meson.build
+@@ -7,6 +7,7 @@
+   'ltdl-bind-now.c',
+   'main.c',
+   'ps5-payload.c',
++  'ps5-builtins.c',
+ ]
+ 
+ pulseaudio_headers = [
+@@ -32,6 +33,7 @@
+   include_directories : [configinc, topinc],
+   link_args : ['-ffast-math'],
+   link_with : [libpulsecore],
++  link_whole : ps5_builtin_modules,
+   dependencies : [ltdl_dep, cap_dep, dbus_dep, libsystemd_dep, dl_dep, libintl_dep, platform_dep, platform_socket_dep, libpulsecommon_dep, libpulse_dep],
+   c_args : pa_c_args,
+ )
+--- a/src/daemon/main.c
++++ b/src/daemon/main.c
+@@ -694,6 +694,8 @@
+ 
+     LTDL_SET_PRELOADED_SYMBOLS();
+     pa_ltdl_init();
++    extern int ps5_register_modules(void);
++    if (ps5_register_modules() < 0) goto finish;
+     ltdl_init = true;
+ 
+     if (conf->dl_search_path)
+--- a/src/utils/meson.build
++++ b/src/utils/meson.build
+@@ -123,3 +123,8 @@
+ 
+   install_data('pa-info', install_dir : bindir)
+ endif
++
++executable('ps5wl-pacat.elf', 'ps5wl-pacat.c',
++  include_directories: [configinc, topinc],
++  dependencies: [libpulse_simple_dep, libpulse_dep, libpulsecommon_dep, libm_dep],
++  install: false)

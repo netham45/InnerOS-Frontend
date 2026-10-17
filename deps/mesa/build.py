@@ -105,7 +105,7 @@ def configure(name, src, options, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['tools', 'host', 'ps5', 'prepare'])
+    parser.add_argument('target', choices=['tools', 'host', 'host-model', 'ps5', 'prepare'])
     parser.add_argument('--driver', choices=['radv', 'venus', 'lavapipe'], default='radv')
     args = parser.parse_args()
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
@@ -131,9 +131,10 @@ def main():
         run(['meson', 'compile', '-C', binary, '-j', JOBS,
              'src/compiler/clc/mesa_clc', 'src/compiler/spirv/vtn_bindgen2'], env=env)
         return
-    target = args.target
+    target = 'host' if args.target == 'host-model' else args.target
     dependencies = ROOT / 'build' / target / 'sysroot'
-    prefix = ROOT / 'build' / target / 'venus' if args.driver == 'venus' else dependencies
+    prefix = (BASE / 'host-model/sysroot' if args.target == 'host-model' else
+              ROOT / 'build' / target / 'venus' if args.driver == 'venus' else dependencies)
     env.update(PKG_CONFIG_PATH='', PKG_CONFIG_DIR='', PKG_CONFIG_LIBDIR=os.pathsep.join(
         [str(dependencies / 'lib/pkgconfig'), str(dependencies / 'share/pkgconfig')]))
     env.pop('PKG_CONFIG_SYSROOT_DIR', None)
@@ -143,7 +144,12 @@ def main():
     options = [x for x in common if x != '-Dplatforms='] + ['-Dplatforms=wayland',
                '--prefix=' + str(prefix), '--default-library=shared', '-Dmesa-clc=system',
                '-Dshader-cache=disabled', '-Dzlib=disabled']
-    if target == 'ps5':
+    if args.target == 'host-model':
+        if args.driver != 'radv':
+            parser.error('host-model requires --driver=radv')
+        options += ['-Dvulkan-drivers=amd', '-Dradv-winsys=ps5', '-Dllvm=disabled',
+                    '-Dradv-build-id=' + digest[:40]]
+    elif target == 'ps5':
         options += ['--cross-file', ROOT / 'build/ps5/cross.ini', '--native-file',
                     ROOT / 'build/ps5/native.ini', '-Dllvm=disabled',
                     '-Dcpp_args=-I' + str(dependencies / 'include')]
@@ -155,14 +161,26 @@ def main():
     else:
         drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
-    name = target + '-venus' if args.driver == 'venus' else target
+    name = 'host-model' if args.target == 'host-model' else target + '-venus' if args.driver == 'venus' else target
     binary = configure(name, src, options, env)
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':
+        # Mesa's ICD target emits vulkan.pc but does not install the Vulkan
+        # headers. Keep header ABI tied to the checksum-verified Mesa source.
+        for directory in ('vulkan', 'vk_video'):
+            shutil.copytree(src / 'include' / directory,
+                            prefix / 'include' / directory, dirs_exist_ok=True)
         metadata = prefix / 'libdata/pkgconfig/vulkan.pc'
         if metadata.exists():
             metadata.replace(prefix / 'lib/pkgconfig/vulkan.pc')
+        if args.driver == 'radv':
+            version = next(line for line in (prefix / 'lib/pkgconfig/vulkan.pc').read_text().splitlines()
+                           if line.startswith('Version:'))
+            (prefix / 'lib/pkgconfig/vulkan-headers.pc').write_text(
+                f'prefix={prefix}\nincludedir=${{prefix}}/include\n\n'
+                'Name: vulkan-headers\nDescription: Pinned Mesa Vulkan headers (no loader)\n'
+                f'{version}\nCflags: -I${{includedir}}\n')
 
 
 if __name__ == '__main__':

@@ -5,7 +5,7 @@ export PS5_HOST ?= 192.168.3.211
 export PLDMGR_PORT ?= 8084
 
 .PHONY: sdk hello deps-host deps-ps5 compositor-host compositor-ps5 deploy logs \
-	mesa-ps5 gpud-ps5 clients-ps5 vkcube-ps5 launcher ps5-app
+	mesa-ps5 gpud-ps5 pulse-host pulse-ps5 pulse-test clients-ps5 vkcube-ps5 launcher ps5-app
 
 sdk:
 	$(REPO)/toolchain/install-sdk.sh
@@ -34,6 +34,15 @@ mesa-ps5:
 gpud-ps5:
 	$(REPO)/env/run python3 $(REPO)/gpu-server/build.py ps5
 
+pulse-host:
+	$(REPO)/env/run python3 $(REPO)/deps/pulseaudio/build.py host
+
+pulse-ps5:
+	$(REPO)/env/run python3 $(REPO)/deps/pulseaudio/build.py ps5
+
+pulse-test:
+	$(REPO)/env/run python3 $(REPO)/audio/test-host.py
+
 clients-ps5:
 	$(REPO)/clients/build.sh ps5
 
@@ -44,7 +53,7 @@ launcher:
 	$(REPO)/env/run $(MAKE) -C $(REPO)/launcher all
 
 # Everything needed for the installable PS5 app, in dependency order.
-ps5-app: sdk deps-host deps-ps5 mesa-ps5 gpud-ps5
+ps5-app: sdk deps-host deps-ps5 mesa-ps5 gpud-ps5 pulse-ps5
 	$(MAKE) compositor-ps5 clients-ps5 vkcube-ps5 launcher
 
 # make deploy ELF=path/to/payload.elf

@@ -1,0 +1,10 @@
+--- a/meson.build
++++ b/meson.build
+@@ -249,7 +249,6 @@
+   'sched.h',
+   'stdint.h',
+   'sys/atomic.h',
+-  'sys/capability.h',
+   'sys/conf.h',
+   'sys/dl.h',
+   'sys/eventfd.h',

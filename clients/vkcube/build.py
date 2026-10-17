@@ -77,7 +77,7 @@ def main():
               '-I' + str(ROOT / 'common/ps5log'), '-I' + str(ROOT / 'common/ps5wl-client')]
     common += ['-DPS5WL_VULKAN_DEFAULT_LIBRARY="' + runtime_library + '"',
                '-DPS5WL_DRIVER_NAME="' + driver + '"',
-               '-DPS5WL_VKCUBE_LOG_PORT=' + ('9590' if target == 'ps5' else '0'),
+               '-DPS5WL_VKCUBE_LOG_PORT=' + os.environ.get('PS5WL_VKCUBE_LOG_PORT', '9590' if target == 'ps5' else '0'),
                '-DPS5WL_VKTEST_LOG_PORT=' + ('9591' if target == 'ps5' else '0')]
     if driver == 'venus':
         common += ['-DPS5WL_VENUS=1']
@@ -85,8 +85,9 @@ def main():
         common += ['-DPS5WL_SYNC_TRACE=1']
     if args.fault_trace:
         common += ['-DPS5WL_FAULT_TRACE=1', '-fno-omit-frame-pointer']
-    if target == 'ps5' and driver == 'lavapipe':
-        common += ['-DPS5WL_VKCUBE_DEFAULT_FRAMES=600']
+    default_frames = os.environ.get('PS5WL_VKCUBE_DEFAULT_FRAMES')
+    if default_frames or (target == 'ps5' and driver == 'lavapipe'):
+        common += ['-DPS5WL_VKCUBE_DEFAULT_FRAMES=' + (default_frames or '600')]
     libs = ['-pthread']
     if target == 'ps5':
         # Manual payload links consume the same toolchain contract as Mesa.

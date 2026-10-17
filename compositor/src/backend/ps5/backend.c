@@ -17,6 +17,9 @@
 #include <unistd.h>
 #include <wlr/backend/interface.h>
 #include <wlr/interfaces/wlr_output.h>
+#include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/drm_format_set.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output_layer.h>
 #define WIDTH 1920
@@ -24,9 +27,20 @@
 /* SDL Tilemap_BufferSize: last 128-row band + final 512x128 tile.
  * Round each real 1080p scanout to 2 MiB; no unused 64 MiB allocation. */
 #define BUFFER_BYTES ((PS5_TILE_EXTENT(WIDTH, HEIGHT) + 0x1fffff) & ~0x1fffff)
-#define MEMORY_SIZE (2 * BUFFER_BYTES)
+#define BUFFER_COUNT 3
+#define MEMORY_SIZE (BUFFER_COUNT * BUFFER_BYTES)
 _Static_assert(PS5_TILE_EXTENT(WIDTH, HEIGHT) == 8912896, "SDL exact 1080p tile extent");
 _Static_assert(BUFFER_BYTES == 10485760, "scanout rounded to 2 MiB boundary");
+struct ps5_render_buffer {
+ struct wlr_buffer base;
+ struct ps5_backend *backend;
+ unsigned index;
+ bool created;
+};
+struct ps5_allocator {
+ struct wlr_allocator base;
+ struct ps5_backend *backend;
+};
 struct ps5_backend {
  struct wlr_backend base;
  struct wlr_output output;
@@ -36,9 +50,11 @@ struct ps5_backend {
  struct ps5_capture *capture;
  int video, pipefd[2];
  intptr_t physical;
- bool allocated, registered, thread_started, pending;
+ bool allocated, thread_started, pending, gpu;
  void *mapping;
- struct ps5_video_buffer buffers[2];
+ struct ps5_video_buffer buffers[BUFFER_COUNT];
+ struct ps5_render_buffer render_buffers[BUFFER_COUNT];
+ struct wlr_buffer *current_buffer, *pending_buffer;
  struct kevent *queue;
  struct wl_event_source *flip_source;
 #if PS5WL_POWER
@@ -49,14 +65,70 @@ struct ps5_backend {
  unsigned next, pending_index, displayed, commit_seq;
  uint64_t flips, composites;
  struct timespec first_flip;
- pixman_region32_t stale[2];
+ pixman_region32_t stale[BUFFER_COUNT];
  uint32_t xoff[WIDTH], yoff[128];
 };
 static struct ps5_backend *from_output(struct wlr_output *output) {
  struct ps5_backend *b = wl_container_of(output, b, output); return b;
 }
+static struct ps5_render_buffer *from_buffer(struct wlr_buffer *base) {
+ struct ps5_render_buffer *buffer = wl_container_of(base, buffer, base);
+ return buffer;
+}
+static void render_buffer_destroy(struct wlr_buffer *base) {
+ struct ps5_render_buffer *buffer = from_buffer(base);
+ wlr_buffer_finish(base);
+ buffer->created = false;
+}
+static bool render_buffer_host(struct wlr_buffer *base,
+ struct wlr_host_memory_attributes *attributes) {
+ struct ps5_render_buffer *buffer = from_buffer(base);
+ *attributes = (struct wlr_host_memory_attributes){
+  .data = buffer->backend->buffers[buffer->index].data,
+  .size = BUFFER_BYTES, .format = DRM_FORMAT_XRGB8888, .scanout = true,
+ };
+ return true;
+}
+static const struct wlr_buffer_impl render_buffer_impl = {
+ .destroy = render_buffer_destroy, .get_host_memory = render_buffer_host,
+};
+static struct wlr_buffer *allocator_create_buffer(struct wlr_allocator *base,
+ int width, int height, const struct wlr_drm_format *format) {
+ struct ps5_allocator *allocator = wl_container_of(base, allocator, base);
+ if (width != WIDTH || height != HEIGHT || format->format != DRM_FORMAT_XRGB8888)
+  return NULL;
+ bool implicit = false;
+ for (size_t i = 0; i < format->len; ++i)
+  implicit |= format->modifiers[i] == DRM_FORMAT_MOD_INVALID;
+ if (!implicit) return NULL;
+ for (unsigned i = 0; i < BUFFER_COUNT; ++i) {
+  struct ps5_render_buffer *buffer = &allocator->backend->render_buffers[i];
+  if (buffer->created) continue;
+  buffer->backend = allocator->backend; buffer->index = i; buffer->created = true;
+  wlr_buffer_init(&buffer->base, &render_buffer_impl, WIDTH, HEIGHT);
+  return &buffer->base;
+ }
+ ps5log("VideoOut allocator exhausted three registered scanouts");
+ return NULL;
+}
+static void allocator_destroy(struct wlr_allocator *base) {
+ struct ps5_allocator *allocator = wl_container_of(base, allocator, base);
+ free(allocator);
+}
+static const struct wlr_allocator_interface allocator_impl = {
+ .create_buffer = allocator_create_buffer, .destroy = allocator_destroy,
+};
+struct wlr_allocator *ps5_allocator_create(struct wlr_backend *base) {
+ struct ps5_backend *b = wl_container_of(base, b, base);
+ struct ps5_allocator *allocator = calloc(1, sizeof(*allocator));
+ if (!allocator) return NULL;
+ allocator->backend = b;
+ b->gpu = true;
+ wlr_allocator_init(&allocator->base, &allocator_impl, WLR_BUFFER_CAP_HOST_MEMORY);
+ return &allocator->base;
+}
 static bool output_test(struct wlr_output *output, const struct wlr_output_state *s) {
- (void)output;
+ struct ps5_backend *b = from_output(output);
  uint32_t allowed = WLR_OUTPUT_STATE_BACKEND_OPTIONAL | WLR_OUTPUT_STATE_BUFFER |
  WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE;
  if (s->committed & ~allowed) return false;
@@ -65,6 +137,10 @@ static bool output_test(struct wlr_output *output, const struct wlr_output_state
  s->custom_mode.height != HEIGHT || s->custom_mode.refresh != 60000)) return false;
  if ((s->committed & WLR_OUTPUT_STATE_BUFFER) &&
  (s->buffer->width != WIDTH || s->buffer->height != HEIGHT)) return false;
+ /* Never let a fullscreen wl_shm client bypass Vulkan composition through
+  * the CPU tile-copy fallback. Only our registered render targets scan out. */
+ if ((s->committed & WLR_OUTPUT_STATE_BUFFER) && b->gpu &&
+  s->buffer->impl != &render_buffer_impl) return false;
  if (s->committed & WLR_OUTPUT_STATE_LAYERS) {
   for (size_t i = 0; i < s->layers_len; ++i) s->layers[i].accepted = false;
  }
@@ -75,6 +151,22 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  if (!output_test(output, s)) return false;
  if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
  if (b->pending) return false;
+ if (s->buffer->impl == &render_buffer_impl) {
+  struct ps5_render_buffer *buffer = from_buffer(s->buffer);
+  if (buffer->backend != b || s->buffer == b->current_buffer) return false;
+  /* wlroots' host-memory render pass CPU-waits its timeline before commit.
+   * Holding the buffer through the flip keeps the on-screen image immutable. */
+  struct wlr_buffer *locked = wlr_buffer_lock(s->buffer);
+  int rc = sceVideoOutSubmitFlip(b->video, buffer->index, 1, b->flips + 1);
+  if (rc) { wlr_buffer_unlock(locked); ps5log("GPU SubmitFlip rc=%#x", rc); return false; }
+  b->pending_buffer = locked;
+  b->pending_index = buffer->index; b->pending = true;
+  b->commit_seq = output->commit_seq + 1;
+  if (++b->composites == 1 || b->composites % 120 == 0)
+   ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
+    (unsigned long long)b->composites, buffer->index);
+  return true;
+ }
  void *pixels; uint32_t format; size_t stride;
  if (!wlr_buffer_begin_data_ptr_access(s->buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
  &pixels, &format, &stride)) return false;
@@ -88,8 +180,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  else pixman_region32_union_rect(&damage, &damage, 0, 0, WIDTH, HEIGHT);
  pixman_region32_intersect_rect(&damage, &damage, 0, 0, WIDTH, HEIGHT);
  /* Each scanout has its own history: preserve damage from the intervening flip. */
- pixman_region32_union(&b->stale[0], &b->stale[0], &damage);
- pixman_region32_union(&b->stale[1], &b->stale[1], &damage);
+ for (unsigned i = 0; i < BUFFER_COUNT; ++i)
+  pixman_region32_union(&b->stale[i], &b->stale[i], &damage);
  int n; pixman_box32_t *rects = pixman_region32_rectangles(&b->stale[b->next], &n);
  uint32_t *dst = b->buffers[b->next].data;
  for (int r = 0; r < n; ++r) {
@@ -107,8 +199,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  int rc = sceVideoOutSubmitFlip(b->video, b->next, 1, b->flips + 1);
  if (rc) { ps5log("SubmitFlip rc=%#x", rc); return false; }
  pixman_region32_clear(&b->stale[b->next]);
- b->next ^= 1;
- b->pending_index = b->next ^ 1;
+ b->pending_index = b->next;
+ b->next = (b->next + 1) % BUFFER_COUNT;
  b->pending = true;
  b->commit_seq = output->commit_seq + 1;
  if (++b->composites == 1 || b->composites % 120 == 0)
@@ -145,6 +237,11 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  if (!b->pending) return 0;
  b->pending = false;
  b->displayed = b->pending_index;
+ if (b->pending_buffer) {
+  wlr_buffer_unlock(b->current_buffer);
+  b->current_buffer = b->pending_buffer;
+  b->pending_buffer = NULL;
+ }
  ++b->flips;
 #if PS5WL_TEST_SECONDS > 0
  ps5log("flip-event seq=%llu index=%u monotonic=%lld.%09ld",
@@ -170,8 +267,8 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  /* Keep the hardware clock alive even when the scene has no damage. Re-flip
   * the current scanout without copying pixels or inventing a presentation. */
  if (!b->pending && b->output.enabled) {
-  int rc = sceVideoOutSubmitFlip(b->video, b->next ^ 1, 1, b->flips + 1);
-  b->pending_index = b->next ^ 1;
+  int rc = sceVideoOutSubmitFlip(b->video, b->displayed, 1, b->flips + 1);
+  b->pending_index = b->displayed;
   if (rc == 0) b->pending = true;
   else ps5log("VideoOut idle SubmitFlip rc=%#x", rc);
  }
@@ -179,7 +276,9 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
 }
 static void first_frame(void *data) {
  struct ps5_backend *b = data;
- wlr_output_send_frame(&b->output);
+ /* Initial output setup can already have submitted a GPU clear. Its flip
+  * completion emits the first renderable frame; don't render while pending. */
+ if (!b->pending) wlr_output_send_frame(&b->output);
 }
 #if PS5WL_POWER
 static int refresh_power(void *data) {
@@ -218,22 +317,38 @@ static void backend_destroy(struct wlr_backend *base) {
 #if PS5WL_POWER
  if (b->power_source) wl_event_source_remove(b->power_source);
 #endif
- /* Close before joining: cancellation of VideoOut must not depend on the
-  * waiter returning. This follows SDL close-before-equeue-delete ordering. */
- if (b->registered) ps5log("UnregisterBuffers rc=%#x", sceVideoOutUnregisterBuffers(b->video, 0));
- if (b->video >= 0) { ps5log("closing VideoOut handle=%#x", b->video); ps5_safety_close(); ps5log("VideoOut closed"); }
+ /* SDL_ps5video.c@ee4c47d closes the handle to release registrations; no
+  * explicit unregister of a currently scanned-out buffer is attempted.
+  * Close before joining so cancellation cannot depend on the waiter. */
+ if (b->video >= 0) {
+  ps5log("VideoOut close-only teardown (SDL_ps5video.c@ee4c47d)");
+  int rc = ps5_safety_close();
+  ps5log("VideoOut close rc=%#x", rc);
+  if (rc) ps5_process_exit(1); /* Never release still-owned scanout memory. */
+ }
  if (b->thread_started) { ps5log("joining flip waiter"); pthread_join(b->thread, NULL); }
  if (b->flip_source) wl_event_source_remove(b->flip_source);
  ps5_capture_destroy(b->capture);
  ps5_input_destroy(b->input);
+ wlr_buffer_unlock(b->current_buffer);
+ wlr_buffer_unlock(b->pending_buffer);
  wlr_output_finish(&b->output);
  wlr_backend_finish(base);
- if (b->queue) ps5log("DeleteEqueue rc=%#x", sceKernelDeleteEqueue(b->queue));
- if (b->mapping) ps5log("direct munmap rc=%#x", sceKernelMunmap(b->mapping, MEMORY_SIZE));
- if (b->allocated) ps5log("direct release rc=%#x", sceKernelReleaseDirectMemory(b->physical, MEMORY_SIZE));
+ if (b->mapping) {
+  int rc = sceKernelMunmap(b->mapping, MEMORY_SIZE);
+  ps5log("direct munmap rc=%#x", rc); if (rc) ps5_process_exit(1);
+ }
+ if (b->allocated) {
+  int rc = sceKernelReleaseDirectMemory(b->physical, MEMORY_SIZE);
+  ps5log("direct release rc=%#x", rc); if (rc) ps5_process_exit(1);
+ }
+ if (b->queue) {
+  int rc = sceKernelDeleteEqueue(b->queue);
+  ps5log("DeleteEqueue rc=%#x", rc); if (rc) ps5_process_exit(1);
+ }
+ for (unsigned i = 0; i < BUFFER_COUNT; ++i) pixman_region32_fini(&b->stale[i]);
  for (int i = 0; i < 2; ++i) {
   if (b->pipefd[i] >= 0) close(b->pipefd[i]);
-  pixman_region32_fini(&b->stale[i]);
  }
  ps5log("PS5 backend released VideoOut flips=%llu", (unsigned long long)b->flips);
  free(b);
@@ -263,8 +378,9 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  b->display = display; b->loop = wl_display_get_event_loop(display);
  b->video = -1; b->pipefd[0] = b->pipefd[1] = -1;
  wlr_backend_init(&b->base, &backend_impl);
- b->base.buffer_caps = WLR_BUFFER_CAP_DATA_PTR | WLR_BUFFER_CAP_SHM;
- for (int i = 0; i < 2; ++i) pixman_region32_init_rect(&b->stale[i], 0, 0, WIDTH, HEIGHT);
+ b->base.buffer_caps = WLR_BUFFER_CAP_DATA_PTR | WLR_BUFFER_CAP_SHM | WLR_BUFFER_CAP_HOST_MEMORY;
+ for (unsigned i = 0; i < BUFFER_COUNT; ++i)
+  pixman_region32_init_rect(&b->stale[i], 0, 0, WIDTH, HEIGHT);
  for (unsigned x = 0; x < WIDTH; ++x) b->xoff[x] = (x / 512) * 65536 + tile_offset(x % 512, 0);
  for (unsigned y = 0; y < 128; ++y) b->yoff[y] = tile_offset(0, y);
  struct wlr_output_state state; wlr_output_state_init(&state);
@@ -293,7 +409,7 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
   (long long)pool, rc, (unsigned long long)available_start, available, MEMORY_SIZE);
  /* Full pool rather than MainDirectMemory's application-budget subrange,
   * as in prospero-win pw_videoout_ps5.c and Mesa RADV's PS5 winsys. */
- rc = sceKernelAllocateDirectMemory(0, pool, MEMORY_SIZE, 0x200000, 3, &b->physical);
+ rc = sceKernelAllocateDirectMemory(0, pool, MEMORY_SIZE, 0x200000, 12, &b->physical);
  ps5log("VideoOut direct allocate rc=%#x physical=%#lx bytes=%u", rc, (unsigned long)b->physical, MEMORY_SIZE);
  if (rc) goto fail;
  b->allocated = true;
@@ -301,8 +417,8 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  ps5log("VideoOut direct map rc=%#x address=%p", rc, b->mapping);
  if (rc) goto fail;
  memset(b->mapping, 0, MEMORY_SIZE);
- b->buffers[0].data = b->mapping;
- b->buffers[1].data = (char *)b->mapping + BUFFER_BYTES;
+ for (unsigned i = 0; i < BUFFER_COUNT; ++i)
+  b->buffers[i].data = (char *)b->mapping + i * BUFFER_BYTES;
  rc = sceKernelCreateEqueue(&b->queue, "ps5wl flips");
  ps5log("CreateEqueue rc=%#x queue=%p", rc, (void *)b->queue);
  if (rc) goto fail;
@@ -314,10 +430,9 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  if (rc) goto fail;
  struct ps5_video_attr attr = {0};
  sceVideoOutSetBufferAttribute2(&attr, 0x8000000022000000ULL, 0, WIDTH, HEIGHT, 0, 0, 0);
- rc = sceVideoOutRegisterBuffers2(b->video, 0, 0, b->buffers, 2, &attr, 0, NULL);
+ rc = sceVideoOutRegisterBuffers2(b->video, 0, 0, b->buffers, BUFFER_COUNT, &attr, 0, NULL);
  ps5log("VideoOut RegisterBuffers2 rc=%#x format=0x8000000022000000 1920x1080", rc);
  if (rc) goto fail;
- b->registered = true;
  if (pipe(b->pipefd)) goto fail;
  if (fcntl(b->pipefd[0], F_SETFD, FD_CLOEXEC) ||
   fcntl(b->pipefd[1], F_SETFD, FD_CLOEXEC)) goto fail;

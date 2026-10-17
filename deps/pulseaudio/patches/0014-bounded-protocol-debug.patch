@@ -1,0 +1,11 @@
+--- a/src/daemon/main.c
++++ b/src/daemon/main.c
+@@ -651,7 +651,7 @@
+     conf->realtime_scheduling = false;
+     conf->exit_idle_time = -1;
+     conf->load_default_script_file = false;
+-    conf->log_level = PA_LOG_INFO;
++    conf->log_level = PS5WL_PULSE_TEST_SECONDS > 0 ? PA_LOG_DEBUG : PA_LOG_INFO;
+     conf->default_sample_spec.rate = 48000;
+     conf->alternate_sample_rate = 48000;
+     conf->script_commands = pa_xstrdup(PS5_DEFAULT_PA);

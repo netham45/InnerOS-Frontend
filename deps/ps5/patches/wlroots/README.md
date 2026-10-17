@@ -1,0 +1,114 @@
+# wlroots PS5 Vulkan interop
+
+The patches apply in numeric order to the checksum-pinned wlroots **0.20.2**.
+Patch 0005 makes DMA-BUF memory/fd/modifier/foreign-queue interop an optional
+bundle and adds host-pointer render targets. Patch 0006 restricts the existing
+SDK libc compatibility dependency to FreeBSD so the **same patches** build on
+Linux. Patch 0007 selects the pinned `vulkan-headers.pc` on PS5, rather than
+propagating an ICD `-lvulkan` dependency into the executable; entry points come
+from the compositor's generated trampolines over the process-owned RADV handle.
+Pixman, shm textures and normal Linux DMA-BUF rendering remain available.
+
+## Instance ownership
+
+```c
+#include <wlr/render/vulkan.h>
+struct wlr_renderer *wlr_vk_renderer_create_with_instance(
+    VkInstance instance, VkPhysicalDevice physical_device);
+```
+
+The physical device belongs to the supplied Vulkan 1.1-or-newer instance. The
+renderer creates and owns a separate logical device and graphics queue. It never
+opens a DRM node and reports DRM fd `-1`. The caller **owns the instance** and
+must keep it alive through renderer destruction. All entry points must resolve
+to the same driver that created that instance; the compositor's generated
+trampolines and GPU-server loader provide this on PS5.
+
+## Allocator/buffer ABI (private ps5wl extension)
+
+`<wlr/types/wlr_buffer.h>` defines `WLR_BUFFER_CAP_HOST_MEMORY = 1 << 3` and:
+
+```c
+struct wlr_host_memory_attributes {
+    void *data;
+    size_t size;
+    uint32_t format; /* DRM FourCC */
+    bool scanout;
+};
+bool wlr_buffer_get_host_memory(struct wlr_buffer *,
+    struct wlr_host_memory_attributes *);
+```
+
+An allocator advertises this capability and returns buffers implementing
+`wlr_buffer_impl.get_host_memory` from `<wlr/interfaces/wlr_buffer.h>`. The
+attributes are borrowed, immutable and valid until buffer destruction. Buffer
+`destroy` must call `wlr_buffer_finish()` **before freeing/unmapping the
+allocation**, allowing renderer addons to release imported Vulkan memory first.
+
+The memory contains an **optimal-tiled Vulkan image**, not a linear pixel
+array. Do not expose it through `begin_data_ptr_access`. `data` and `size` must
+meet `minImportedHostPointerAlignment`; the address must also satisfy the
+image's memory alignment and `size` must cover its full memory requirements.
+The renderer intersects image and host-pointer memory-type masks and selects
+host-coherent memory. Undersized, misaligned and incompatible allocations fail
+rather than allocating a hidden replacement. Host-capable renderer construction
+advertises renderable formats with `DRM_FORMAT_MOD_INVALID` (implicit tiling).
+
+`scanout=true` chains Mesa's **private** `wsi_image_create_info` (sType
+1000001002, `scanout=true`, `blit_src=false`). Its ABI is copied from the pinned
+Mesa 26.2.0 `src/vulkan/util/vk_internal_exts.h:35-42`; RADV consumes it in
+`src/amd/vulkan/radv_image.c:1789-1791`. This is not a public Vulkan extension
+and must not be used with arbitrary drivers. The host test leaves it false.
+
+The image uses `VK_EXT_external_memory_host` and is imported once per buffer,
+with framebuffers cached as renderer addons. Host targets skip sync_file
+acquire/export, use `VK_QUEUE_FAMILY_IGNORED`, and **CPU-wait the submitted
+renderer timeline before returning**. The host-target wait is bounded to two
+seconds for the GPU experiment ladder. A failed submit/wait means the caller
+must stop using the device and retain all possibly in-flight allocations;
+PS5 diagnostics exit via `LoadExec("exit")` without tearing them down.
+Timeline-fd signaling is not supported for host targets. A texture created from
+a rendered host buffer borrows its image, retains the buffer and supports both
+sampling and the screencopy readback API without copying through a CPU target.
+
+Teardown order is renderer idle/destroyed, VideoOut unregister/close, then
+allocation release. Never free memory while the GPU or VideoOut can access it.
+
+## Builds and host regression
+
+PS5 wlroots uses `-Drenderers=vulkan` in `deps/ps5/build.py`. Native shader
+compilation uses the container's existing glslang package (observed version
+16.6.0); no environment package change is needed. Vulkan metadata on PS5 comes
+from the pinned RADV install. Build dependencies and the shader compiler only
+through `env/run`.
+
+```sh
+env/run deps/ps5/build.sh --only wlroots
+env/run python3 compositor/tests/vulkan-host.py
+```
+
+The regression creates an isolated **static, ASan/UBSan-instrumented** wlroots
+build under `build/host/vulkan-test`, from the verified source archive and all
+PS5 patches. It uses the pinned Mesa headers/registry and generated compositor
+trampolines to load `build/host/venus/lib/libvulkan_lvp.so`, never a system
+Vulkan loader or ICD. Prerequisites are the pinned host dependency sysroot and
+`env/run deps/mesa/build.sh host --driver venus`.
+
+`PS5WL_NO_EXTERNAL_FD=true` is mandatory: the test checks that exactly the
+expected missing memory/fence/semaphore-fd and modifier extensions are absent.
+The fake allocator uses 16-KiB-aligned malloc allocations. It compares 32
+headless frames (XRGB/ARGB, eight transforms, disjoint clipping, opaque shm
+pattern textures and premultiplied blending) with pixman at RGB tolerance 2/255.
+Integer texture scaling avoids ambiguous nearest-filter half-texel tie breaks.
+Linear-light blending cases use saturated premultiplied colors: pixman does
+not implement general Vulkan color-management semantics. A separate real
+Wayland client captures both renderer servers through wlr-screencopy and
+compares PPM output with the same tolerance. Images and server logs remain in
+`build/host/vulkan-test/`. This is host coverage, not proof of PS5 GPU layout,
+VideoOut behavior or audible output.
+
+Observed host run (2026-10-17): `env/run python3
+compositor/tests/vulkan-host.py` exited 0 with ASan leak detection and UBSan
+enabled. The 32-frame comparison reported maximum RGB error **1/255**; the
+real Wayland screencopy comparison reported **0/255**. The renderer has no DRM
+fd and the five masked fd/modifier extensions were absent in that run.
