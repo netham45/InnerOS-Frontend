@@ -157,20 +157,37 @@ pt_await_child(pid_t pid) {
 
 int
 pt_await_exec(pid_t pid) {
-  struct ptrace_lwpinfo lwpinfo;
+  for(;;) {
+    struct ptrace_lwpinfo lwpinfo = {0};
+    int status;
+    pid_t result;
 
-  memset(&lwpinfo, 0, sizeof(lwpinfo));
-  while(!(lwpinfo.pl_flags & PL_FLAG_EXEC)) {
-    if(waitpid(pid, NULL, 0) == -1) {
+    do {
+      result = waitpid(pid, &status, 0);
+    } while(result == -1 && errno == EINTR);
+    if(result == -1) {
+      return -1;
+    }
+    if(!WIFSTOPPED(status)) {
+      errno = ECHILD;
       return -1;
     }
 
     if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)&lwpinfo, sizeof(lwpinfo)) == -1) {
       return -1;
     }
+    if(lwpinfo.pl_flags & PL_FLAG_EXEC) {
+      return 0; /* Leave the exec stop in place for ELF replacement. */
+    }
+
+    /* PT_LWP_EVENTS also reports thread birth/exit before exec. Waiting again
+     * without resuming that stop deadlocks both the tracee and LaunchApp. */
+    int sig = WSTOPSIG(status);
+    if(pt_continue(pid, sig == SIGTRAP ? 0 : sig)) {
+      return -1;
+    }
   }
 
-  return 0;
 }
 
 

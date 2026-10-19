@@ -796,3 +796,47 @@ or establish focus/rest or arbitrary-uptime safety for the embedded cutover.
 - AF_UNIX/cmsgcred ABI: SDKv0.44`sys/socket.h`; previous payload IPC patterns:
   `probes/ipc/main.c:71-97,115-143`. Console safety/LoadExec rules:
   `docs/PS5-DEV-GUIDE.md:130-162,164-181`.
+
+## Embedded foreground listening attempt —2026-10-19
+
+**Blocked before playback; audibility not tested.** The user was listening and
+authorized installation and launch of the foreground Wayland app. Baseline
+`tools/ps5ctl ps` succeeded with only pldmgr84 and elfldr82 as payload
+infrastructure; ShellUI58 was present, with no other owned audio/foreground
+payload. No keepalive or diagnostic launcher was used.
+
+The assigned installer upload succeeded. Its log9580 recorded installer97,
+`register ... rc=0x0`, `install result=0`, and `ready` at2986684ms. It installed
+the15460624-byte compositor,1179336-byte demo and21202376-byte Vulkan driver.
+The assigned `ps5wl-launch-test.elf` upload then succeeded. Installer9580
+recorded the normal icon-handler request at2998175ms:
+
+```text
+ps5wl-launcher: launch HTTP request; foreground launch target=/data/ps5wl/bin/ps5wl-compositor.elf
+```
+
+No further installer line, child PID/result, or compositor startup was observed.
+`tools/ps5ctl logs --port 9530 --retry 30` failed with connection refused.
+An immediate `ps` still succeeded: installer97 remained, and a new
+`SceSysCore.elf`99 used14.3MiB; ShellUI58 remained listed. No compositor or demo
+was listed. The identity and execution/ptrace state of99 are **not established**;
+`ps5ctl ps` exposes only PID, name, memory and daemon status.
+The trigger log9583 also failed with connection refused after a5s retry.
+
+Main explicitly prohibited the close helper pending inspection, requested the
+full installer log and one additional process snapshot, and prohibited other
+console actions. Re-reading the full installer observer showed only the
+installation/readiness lines and the request above; its host log stream then
+closed with exit0. The requested subsequent `tools/ps5ctl ps` produced no output
+and timed out after30seconds. **All console actions stopped immediately**, and
+Main was notified with the last observed logs. No cleanup payload was launched.
+
+Neither embedded PA readiness nor either listener was observed. `pactl info`
+and the60-second440Hz `paplay` were **not started**; there are no direct-sink
+Open/grain/error results and no human audibility verdict. The shipping close
+step was not performed because Main withheld it and the later process health
+check failed. The last successful process snapshot is not proof of current
+console health or safe foreground-app cleanup. No crash cause is established.
+
+Command results and exact observed installer lines are recorded in
+`build/ps5/evidence/audio/embedded-foreground-20261019-attempt.log`.

@@ -2,8 +2,8 @@
 
 **Console recovery:** the coordinator restored a fresh boot and removed both
 unsafe managed uploads from the isolated fork experiment. That experiment must
-not be repeated automatically. Normal installation and launch never fork or
-change application budgets.
+not be repeated automatically. Normal installation does not run that experiment.
+The inherited foreground loader still makes the budget call described below.
 
 The installer registers a **PS5 Wayland** icon (`PSWL00001`), writes the bundled
 ELF to `/data/ps5wl/bin/ps5wl-compositor.elf`, and stays resident to handle its
@@ -281,8 +281,75 @@ system launch services. It logs the prior authid and effective UID.
 `vendor/{elfldr,pt}.{c,h}`, `hbldr.{c,h}` derive from that pinned websrv revision,
 Copyright John Törnblom, GPL-3.0-or-later; see `COPYING`. The local hbldr changes
 use project-specific IDs, refuse to kill another app,
-bound child-event waiting, log launch results, fix failed-launch allocations,
-and provide explicit cleanup. Other launcher code is GPL-3.0-or-later too.
+bound child-event waiting, log launch stages/results, reject ambiguous parent
+names and unexpected child identities, resume intermediate ptrace stops,
+fix failed-launch allocations, and provide explicit cleanup.
+
+## Offline launch-crash investigation (2026-10-19)
+
+**Console crash attribution remains unproven.** No console request, reboot,
+cleanup helper or commit was made during this investigation. The available
+logs have no ptrace stop status or kernel panic backtrace. The observed new
+`SceSysCore.elf`99, while the original54 remains, is consistent with a signed
+child stalled before exec, not proof that the original system service was
+replaced. No compositor readiness was observed.
+
+Compared with successful Oct17 shipping revision `1e1e47a`, commit `58b81ea`
+did not change `hbldr.c`, `vendor/{pt,elfldr}.c`, compiler proxies, launcher
+optimization flags (`-O2 -g -pthread`), fake-app metadata, or the launch trigger.
+It removed the separate PulseAudio installer asset and linked PA into the
+compositor. Shipping/current compositor sizes are **11,925,640 / 15,460,624**
+bytes (+3,534,984); demo1,179,336 and RADV21,202,376 bytes are unchanged in
+the installer logs. RADV's SHA256 is unchanged
+(`421c931feb68733def2ccf38930c88cbeafa8367143a4300fe25fbf2943bbca8`).
+Removing PA's4,082,648-byte asset makes the total bundled executable/driver
+assets548kB smaller, despite the larger foreground ELF. The current compositor
+ELF has a rounded mapped span of0x5ac000 bytes; its file size is not a BigApp
+memory-budget measurement. Vulkan was already the successful shipping default.
+
+Shipping launch took493ms from HTTP request to injected child185; the launch
+API returned8ms later. Current installation took397ms versus374ms shipping;
+its launch request followed readiness by11,491ms versus50,544ms shipping.
+These are observed timings, not a demonstrated timing regression.
+`build/ps5/evidence/audio/listen-20261019T063346-01-t1.log` also stops inside
+the same loader with a **169,032-byte** diagnostic, before embedded PA existed.
+Large PA/Vulkan payload size is therefore not necessary for this failure.
+See that log, `audio/embedded-foreground-20261019-attempt.log`, and
+`gpu-render/shipping/{installer.log,artifacts.sha256,launch-before-ps.log}`.
+
+The offline-reproduced defect is in `pt_await_exec`: `PT_LWP_EVENTS` enables
+intermediate thread stops, but the old loop called `waitpid` again without
+continuing a non-EXEC stop. A stopped tracee cannot reach exec. It now resumes
+intermediate stops, preserves non-TRAP signals, handles interrupted waits and
+process exit, and leaves the final exec stop held for injection. This explains
+a possible pre-exec stall; it does **not** prove the PS5 panic's cause.
+The real-host ptrace regression hung until SIGALRM before the fix and passes
+afterward. Run `python3 launcher/test-host.py` (Linux host; no console access);
+it also checks unique/ambiguous/missing/truncated PS5 process-list fixtures.
+
+`find_pid` previously selected the last matching name. It now refuses multiple
+distinct matches rather than guessing between the service and an unexec'd
+child; NOTE_CHILD must identify a different positive PID with the expected
+parent. Both recorded prelaunch lists had only SceSysCore54, so name ambiguity
+is a retry hazard, not established as the cause of either initial failure.
+Stage logs now distinguish child attachment, exec, signed initialization,
+budget transition and ELF injection.
+
+The inherited `pt_syscall(pid,0x23b,0)` remains a firmware risk: upstream warns
+of restart panics, and the `>0x10000000` guard includes10.60. It was also present
+in the successful Oct17 launches. It runs after exec and process renaming,
+before injection; no log proves it was reached in the crashes. It is deliberately
+not removed speculatively because upstream uses it for relative filesystem
+access. The separate `elfldr_spawn` budget call is not on this foreground path.
+The signed-entry `+58` breakpoint likewise remains firmware-dependent.
+
+Fake-app files survive reboot and are reused if present; the last recorded
+state found the copied signed eboot3,788,603 bytes and param.json290 bytes.
+There is no post-crash file-content evidence, so corruption/stale app-manager
+state cannot be excluded offline. The launch files/metadata were unchanged
+since the successes; do not delete/rewrite them or relaunch automatically.
+Only separately authorized console evidence can establish firmware recovery
+and whether this reproduced deadlock was the actual outage trigger.
 
 ## Hardware evidence
 

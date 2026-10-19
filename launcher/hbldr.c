@@ -162,7 +162,7 @@ fakeapp_create_if_missing(void) {
 
 
 /**
- * Get the pid of a process with the given name.
+ * Get a unique process by name; a not-yet-exec'd child shares its parent's name.
  **/
 static pid_t
 find_pid(const char* name) {
@@ -189,20 +189,34 @@ find_pid(const char* name) {
   }
 
   for(uint8_t *ptr=buf; ptr<(buf+buf_size);) {
+    if((size_t)(buf + buf_size - ptr) < sizeof(int)) {
+      free(buf);
+      errno = EINVAL;
+      return -1;
+    }
     int ki_structsize = *(int*)ptr;
     if(ki_structsize < 480 || (size_t)ki_structsize > (size_t)(buf + buf_size - ptr)) {
-      break;
+      free(buf);
+      errno = EINVAL;
+      return -1;
     }
     pid_t ki_pid = *(pid_t*)&ptr[72];
     char *ki_tdname = (char*)&ptr[447];
 
     ptr += ki_structsize;
-    if(!strcmp(name, ki_tdname) && mypid != ki_pid) {
+    if(!strncmp(name, ki_tdname, 33) && mypid != ki_pid) {
+      if(pid != -1 && pid != ki_pid) {
+        ps5log("Refusing ambiguous parent name=%s pids=%d,%d", name, pid, ki_pid);
+        free(buf);
+        errno = EBUSY;
+        return -1;
+      }
       pid = ki_pid;
     }
   }
 
   free(buf);
+  if(pid == -1) errno = ESRCH;
 
   return pid;
 }
@@ -246,6 +260,7 @@ bigapp_launch(char** argv) {
     return -1;
   }
 
+  ps5log("BigApp tracking parent=%d", parent);
   if((kq=kqueue()) < 0) {
     perror("kqueue");
     return -1;
@@ -281,12 +296,20 @@ bigapp_launch(char** argv) {
   }
 
   child = evt.ident;
+  if(child <= 0 || child == parent || evt.data != parent) {
+    ps5log("Refusing unexpected BigApp event ident=%llu parent=%lld flags=0x%x",
+           (unsigned long long)evt.ident, (long long)evt.data, evt.fflags);
+    errno = EINVAL;
+    return -1;
+  }
+  ps5log("BigApp child=%d parent=%d; attaching before exec", child, parent);
 
   if(pt_attach(child)) {
     perror("pt_attach");
     return -1;
   }
 
+  ps5log("BigApp child=%d attached; following exec", child);
   if(pt_follow_exec(child) < 0) {
     perror("pt_follow_exec");
     pt_detach(child, SIGKILL);
@@ -304,6 +327,7 @@ bigapp_launch(char** argv) {
     pt_detach(child, SIGKILL);
     return -1;
   }
+  ps5log("BigApp child=%d stopped at exec", child);
 
   return child;
 }
@@ -354,6 +378,7 @@ bigapp_replace(pid_t pid, uint8_t* elf, const char* progname, int stdio,
   uint8_t orginstr;
 
   // Let the kernel assign process parameters accessed via sceKernelGetProcParam()
+  ps5log("BigApp child=%d initializing signed entry", pid);
   if(pt_syscall(pid, 599)) {
     puts("sys_dynlib_process_needed_and_relocate failed");
     //return -1;
@@ -412,10 +437,12 @@ bigapp_replace(pid_t pid, uint8_t* elf, const char* progname, int stdio,
   // causes a kernel panic when the bigapp is restarted. Figure out what
   // firmwares this issue affect, and how to address it.
   if(kernel_get_fw_version() > 0x10000000) {
+    ps5log("BigApp child=%d invoking inherited budget syscall 0x23b", pid);
     pt_syscall(pid, 0x23b, 0);
   }
 
   // Execute the ELF
+  ps5log("BigApp child=%d injecting ELF", pid);
   if(elfldr_exec(pid, elf)) {
     return -1;
   }
