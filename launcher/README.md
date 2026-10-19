@@ -13,6 +13,13 @@ with the compositor. It does not install an unsigned executable title or need
 kstuff. It refuses to terminate an existing BigApp; close a running game/app
 manually before launching Wayland.
 
+PulseAudio 17.0 is now statically embedded in the compositor ELF. The installer
+does not package or autostart a separate audio server. PA and its direct
+sceAudioOut sink run as threads in the foreground app; see
+[`../deps/pulseaudio/README.md`](../deps/pulseaudio/README.md) for host evidence and
+the remaining console acceptance checklist. The older installed-bundle results
+below describe historical artifacts, not console verification of this cutover.
+
 The bundle also installs the separate `ps5wl-demo.elf` client and an owned
 `/data/ps5wl/autostart.txt` which starts that demo on every compositor launch.
 The default is **demo only**, so the interactive window has unambiguous focus.

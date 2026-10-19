@@ -1,0 +1,39 @@
+--- a/src/pulsecore/core-util.c
++++ b/src/pulsecore/core-util.c
+@@ -1502,6 +1502,7 @@
+ }
+ 
+ char *pa_get_state_dir(void) {
++    return pa_xstrdup("/data/ps5wl/pulse");
+     char *d;
+ 
+     /* The state directory shall contain dynamic data that should be
+@@ -1757,6 +1758,7 @@
+ }
+ 
+ char *pa_get_runtime_dir(void) {
++    return pa_xstrdup("/system_tmp/pulse");
+     char *d, *k = NULL, *p = NULL, *t = NULL, *mid;
+     mode_t m;
+ 
+--- a/src/pulsecore/log.c
++++ b/src/pulsecore/log.c
+@@ -459,6 +459,8 @@
+         if (t[strspn(t, "\t ")] == 0)
+             continue;
+ 
++        extern void ps5log(const char *, ...);
++        ps5log("%s%s", location, t);
+         switch (_target) {
+ 
+             case PA_LOG_STDERR: {
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -33,6 +33,7 @@
+   'pulsecore/json.c',
+   'pulsecore/lock-autospawn.c',
+   'pulsecore/log.c',
++  'embedded/ps5log.c',
+   'pulsecore/ratelimit.c',
+   'pulsecore/mcalign.c',
+   'pulsecore/memblock.c',

@@ -51,3 +51,9 @@ $(OUT)/module-absolute.so: module.c Makefile $(OUT)/dependency-absolute.so
 	$(CC) -O2 -fPIC -shared -Wl,--dynamic-list=$(REPO)/cross/public-loader.dyn $< $(OUT)/dependency-absolute.so -o $@
 $(OUT)/ps5wl-audio-p8-absolute.elf: capabilities.c Makefile $(COMMON) $(OUT)/module-absolute.so $(OUT)/dependency-absolute.so $(OUT)/standalone.so
 	cd $(REPO) && $(CC) $(CFLAGS) -Wno-unused-function -DPROBE=8 -DABSOLUTE_NEEDED=1 probes/audio/capabilities.c $(COMMON) -lSceAudioOut -o $@
+.PHONY: background
+background: $(addprefix $(OUT)/ps5wl-audio-b,$(addsuffix .elf,1 3 4 5 6))
+$(OUT)/ps5wl-audio-b%.elf: background.c Makefile $(COMMON)
+	@test "$(PS5WL_BUILD_ENV)" = 1 || (echo 'Use env/run make -C probes/audio background' >&2; exit 1)
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -DBACKGROUND_TEST=$* background.c $(COMMON) -lSceAudioOut -lSceUserService -o $@

@@ -7,7 +7,7 @@
 #include <pulse/simple.h>
 #include <pulse/error.h>
 #include <pulsecore/log.h>
-#include "../daemon/ps5log.h"
+#include "ps5log.h"
 
 static void deadline(int sig) {
     (void)sig;

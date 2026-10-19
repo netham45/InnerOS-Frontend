@@ -41,6 +41,16 @@ the headless compositor for three seconds and connects the in-tree
 globals and fails unless `wl_shm`, `xdg_wm_base` and `wl_compositor` are present;
 then it requests graceful SIGTERM shutdown. Neither `wayland-info` nor any system
 Wayland client is needed.
+
+PulseAudio 17.0 is statically embedded in this process on host and PS5. Host
+output is a null sink named `ps5`; the unix socket follows PA's normal runtime
+path (`PULSE_RUNTIME_PATH/native` when set), and TCP listens on `0.0.0.0:4713`.
+`make compositor-host` builds the PA dependency first. Only one host compositor
+should own port 4713. Audio startup never blocks Wayland; stop is bounded to
+approximately 500 ms, including a stuck platform call. See
+[`../deps/pulseaudio/README.md`](../deps/pulseaudio/README.md) for real-client,
+ASan/UBSan and active-stream teardown checks.
+
 The PNG readback encoder has a separate host regression test:
 `env/run meson test -C build/host/compositor capture-png --print-errorlogs`.
 

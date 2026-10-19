@@ -1,5 +1,13 @@
 # Audio console probes — firmware10.60
 
+**Current implementation (2026-10-19):** PulseAudio now runs as threads inside
+the foreground compositor with a direct sceAudioOut sink. The standalone daemon,
+SHM audio ring, consumer and autostart described in the historical results below
+have been removed. Those measurements and crash observations are preserved as
+history, not evidence for the new implementation. Current build/host evidence
+and the separately authorized console checklist are in
+[`../../deps/pulseaudio/README.md`](../../deps/pulseaudio/README.md).
+
 Date:2026-10-17. Context: separate elfldr payloads unless explicitly stated.
 Raw logs/process snapshots/runner status JSON are under
 `build/ps5/evidence/audio/`. Each ordinary probe has a50/55s alarm,
@@ -88,8 +96,8 @@ The requested repeated T1→T2→T3 window is implemented in `listen.py`, with a
 the60s compositor timer, and `loop.log` start/end timestamps. Creating
 `build/ps5/evidence/audio/stop-loop` stops it between bounded tests.
 
-**No T1–T3 payload has run yet.** The first T1 attempt at15:39:13-06:00
-failed during the mandatory diagnostic driver's build, before launch:
+**No completed T1–T3 body run has been observed.** The first T1 attempt on
+2026-10-17 at15:39:13-06:00 failed during the diagnostic driver's build:
 
 ```text
 launcher/vendor/elfldr.c:621: return __syscall(0x23b, budget);
@@ -101,8 +109,180 @@ Evidence: `listen-01-t1.log`, `loop.log`. This was the other session's in-flight
 overlay, not an audio failure. No shared files were edited to suppress it.
 After the coordinator cleaned it up and authorized builds, all T1–T3 payloads
 were rebuilt and the diagnostic driver rebuilt successfully (two existing
-signedness warnings only). Listening tests await the coordinator's next
-human-listening authorization.
+signedness warnings only).
+
+### Authorized listening attempt —2026-10-19
+
+The coordinator confirmed the user was listening and explicitly assigned the
+console baton. Preflight `ps5ctl ps` succeeded with production PulseAudio168,
+installer183 and keepalive105 resident, and no foreground homebrew app.
+Those three resident processes were left untouched.
+
+The loop recorded `START T1 foreground20s 440Hz2beeps` at
+**2026-10-19T06:33:46.714254-06:00**. The diagnostic driver rebuilt and
+uploaded successfully. No T1 body logger became reachable; the launcher
+failed with body log status1 and driver log status124. Last console log lines:
+
+```text
+[157699700 ms] ps5wl-launch-diag: isolated driver pid=196 auth_rc=0 bytes=169032
+[157699701 ms] ps5wl-launch-diag: sceUserServiceInitialize rc=0x0
+Diagnostic failed: body log status=1 driver log status=124; review results and obtain coordinator cleanup.
+```
+
+The loop stopped on this first unexpected result; **T2 and T3 were not
+started**. The required subsequent `tools/ps5ctl ps` failed with exit1:
+
+```text
+ps5ctl: [Errno 111] Connection refused
+```
+
+**All console actions stopped immediately**, Main was notified, and the baton
+was returned to Main. No child pid, successful body output, natural `EXIT`,
+or foreground-app disappearance was observed; do not infer that the tone
+played or that the diagnostic exited safely. Console unreachability is
+observed; its cause is not established.
+
+Evidence: `listen-20261019T063346-01.before.log`,
+`listen-20261019T063346-01-t1.log`,
+`listen-20261019T063346-01.after-error.log`, and `loop.log`. Further console
+work requires coordinator/user recovery and a new explicit authorization.
+
+### Offline background-only B1/B2/B3 variants —2026-10-19
+
+**At preparation: BUILT, NOT RUN.** Main prohibited console actions during
+preparation. The later authorized runs and failures are recorded below.
+
+`env/run make -C probes/audio background` succeeded with no compiler warnings.
+`background.c` builds two plain payloads, with no foreground application,
+hbldr, VideoOut, focus, attachment, budget, or child-process API calls:
+
+| Test | Payload | Port type / user | Distinct 5-second pattern | Log / graceful stop TCP |
+|---|---|---|---|---|
+|B1|`ps5wl-audio-b1.elf`|BGM1 /`0xff`|440Hz; two500ms beeps, starting at0s and1s|9643 /9644|
+|B2|**SKIP**, no payload|MAIN after verified focus/attachment ABI|Not run or guessed|None|
+|B3|`ps5wl-audio-b3.elf`|AUX127 /`0xff`|880Hz; three250ms beeps, starting at0s,0.5s,1s|9645 /9646|
+
+Both variants use48kHz S16 stereo, grain256,20-second playback, then close
+AudioOut and emit `EXIT 0`; failures emit `EXIT 1`. A35-second process alarm
+emits `EXIT 124` if an API blocks. Every AudioOut return is logged; consecutive
+Output returns are packed16 per record to avoid the earlier logger overflow.
+
+BGM1 and AUX127 come from
+[shadPS4@d615b3887ba29025a59242e1a26f5b68bb176158 `audioout.h`](https://github.com/shadps4-emu/shadPS4/blob/d615b3887ba29025a59242e1a26f5b68bb176158/src/core/libraries/audio/audioout.h#L47-L55).
+These are PS4 public enum evidence, **not proof of PS5 routing or audibility**.
+The normal Open/Output/SetVolume signatures remain the previously cited
+SDL/prospero implementations. B2 is intentionally skipped because no verified
+argument/return prototypes were found:
+
+- [OpenOrbis@0a1aaf9dd4a92695538bdeb09fb056d06dd11725 `AudioOut.h`](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/0a1aaf9dd4a92695538bdeb09fb056d06dd11725/include/orbis/AudioOut.h#L40-L54)
+  places both APIs under “needs reversing,” declares unspecified arguments,
+  and gives neither a useful return type nor call contract.
+- [shadPS4@d615b3887ba29025a59242e1a26f5b68bb176158 `audioout.cpp`](https://github.com/shadps4-emu/shadPS4/blob/d615b3887ba29025a59242e1a26f5b68bb176158/src/core/libraries/audio/audioout.cpp#L862-L865)
+  implements AttachToApplicationByPid as a zero-argument, success-returning
+  **STUB**; [GetFocusEnablePid is likewise a stub](https://github.com/shadps4-emu/shadPS4/blob/d615b3887ba29025a59242e1a26f5b68bb176158/src/core/libraries/audio/audioout.cpp#L907-L910).
+  These cannot establish the real console ABI. SDK exports alone do not either.
+
+`background.py` loops B1→B2(SKIP)→B3 only after a newly authorized listening
+window and console baton:
+
+```sh
+python3 probes/audio/background.py --ack-listening
+```
+
+It exclusively deploys with `ps5ctl run` and pulls logs with `ps5ctl logs`,
+checks `ps` before and after each run, and stops all console actions on a failed
+`ps`. It never signals resident payloads or launches/closes a foreground app.
+The loop has a20-minute ceiling and reserves150seconds for each last run,
+including bounded process snapshots/deployment, the payload alarm, and teardown.
+SIGINT/SIGTERM to the **host runner**, or creating
+`build/ps5/evidence/audio/stop-background-loop`, requests a graceful active-tone
+stop via the dedicated TCP listener, followed by AudioOutClose and final EXIT.
+Remove that stop file before any later authorized loop.
+
+Offline `env/run python3 probes/audio/background.py --help` succeeded.
+`env/run llvm-nm -u` on both payloads showed the five expected AudioOut imports
+and no foreground/focus/attachment/budget/fork/exec imports. Those offline
+checks did not establish hardware return codes, graceful stop, or audibility.
+
+### Authorized background listening and logged-user tests —2026-10-19
+
+**No audible background configuration was found. PulseAudio TCP listening
+acceptance is NOT met.** Main relayed that B1 and B3 were both inaudible;
+the user heard only dashboard ambience during B1. No foreground app,
+installer, diagnostic launcher, keepalive or PA daemon was launched in this
+window. All launches used plain `ps5ctl run`.
+
+Evidence names below are relative to `build/ps5/evidence/audio/`.
+
+| Case | Measured result | Evidence |
+|---|---|---|
+|B1: BGM1, user `0xff`,440Hz/two500ms beeps per5s|Five bounded runs; every Close0/EXIT0; user **not audible**|`background-20261019T072041-01-b1.log` through `-05-b1.log`|
+|B3: AUX127, user `0xff`,880Hz/three250ms beeps per5s|Two bounded runs; every Close0/EXIT0; user **not audible**|`background-20261019T072234-01-b3.log`, `-02-b3.log`|
+|B4 run1: MAIN0, logged-in user|Init0; Open rejected `0x80260011`; EXIT1|`background-20261019T072346-01-b4.log:1-11`|
+|B4 run2|Init rejected `0x80260002`; no Open; EXIT1|`background-20261019T072346-02-b4.log:9-10`|
+|B4 run3|No Init return before35s watchdog; EXIT124; no observed Open|`background-20261019T072346-03-b4.log:1-9`|
+|B5: logged-in user, BGM1, **one launch**|No Init return before35s watchdog; EXIT124; no observed BGM Open|`background-20261019T072517-01-b5.log:1-9`|
+|B6: logged-in user, AUX127|Built, **not run**: Main stopped further launches after B5 watchdog|No console evidence|
+
+The final B1/B3 iterations were stopped through the control TCP listener,
+between Output calls, not by killing a console process. Their logs record
+`stopped=1`, Close0 and EXIT0 (`-05-b1.log:237-240`,
+`-02-b3.log:211-214`). All seven B1/B3 before/after snapshots succeeded;
+the final snapshots contain only pldmgr84 and elfldr82 as payload
+infrastructure, no owned tone/daemon; ShellUI remains58.
+
+B4/B5 initialize UserService before resolving a user and log all three routes:
+ForegroundUser succeeds with `0x1a106df6`; InitialUser fails `0x80940004`;
+GetLoginUserIdList succeeds with
+`{0x1a106df6,-1,-1,-1}`. The code prefers a valid foreground user, then
+initial user, then a valid login-list entry, never silently substituting
+system user `0xff`. ABI sources:
+[OpenOrbis UserService.h](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/UserService.h)
+and [four-int32 login-list structure](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/_types/user.h).
+`env/run make -C probes/audio background` built B1/B3/B4/B5/B6 without warnings.
+
+The original selected-test loop retried B4 after EXIT1. This exposed the
+Init failure/hang sequence above; it is not a successful listening test.
+The runner now stops on **any** nonzero payload exit and supports
+`--test N --once` (used for B5). A finished log collection now gets an
+after-process snapshot even on watchdog/error before the runner raises.
+The latter snapshot-order change has not been exercised on the console.
+B4's watchdog stopped the original runner before an after snapshot;
+Main subsequently reported a healthy process list and authorized B5.
+After B5's watchdog, Main requested one final `tools/ps5ctl ps`: it succeeded,
+with no ps5wl/payload.elf/probe/PA process, only pldmgr84 and elfldr82;
+ShellUI remained58. All later work was offline.
+
+#### Offline teardown audit after the Init hangs
+
+The probes do **not** guarantee Close on every exit path:
+
+- `background.c:55-58` exits directly from SIGALRM, without Close or waiting
+  for an AudioOut operation to finish. It can interrupt Output/Open/Close
+  in principle. The **observed** B4/B5 watchdogs occurred before Init returned,
+  before any observed successful Open; they did not log an Output call.
+- Background normal duration, TCP stop, control-poll error and negative Output
+  all converge on Close (`background.c:100-115`). Volume rejection also closes
+  the successfully opened port (`:97`). Init/Open rejection has no acquired
+  port to close. All seven successful B1/B3 opens have observed Close0.
+- `main.c:34-40`, `audibility.c:28-31` and `capabilities.c:36` also terminate
+  at the watchdog without port cleanup; foreground variants request LoadExec
+  instead of `_exit`. Their ordinary output paths close ports. Additionally,
+  P3's formatting-error early return (`capabilities.c:75`) bypasses Close.
+- The legacy, **not used in this window**, `listen.py:87-92` has a force-kill
+  fallback after it sees EXIT0 and a still-present PID. Its normal ordering
+  places Close before EXIT0, but forced termination is not graceful ownership.
+  `background.py` has no console kill call; its `.terminate()` only stops the
+  PC log-reader process. Host SIGINT requests a control connection.
+
+No Init/termination-resource API teardown is performed by these probes.
+The observed Close0 results do not establish complete firmware cleanup.
+An AudioOut subsystem/resource problem is a hypothesis, **not a proven leak
+or crash cause**. No audible port/user pair exists to justify changing the
+production sink to direct mode, so `audio/default.pa` and module defaults
+are intentionally unchanged. No PA rebuild, plain-PA launch or TCP paplay
+acceptance was attempted after these failures.
+
 
 ## P2 — formats, grain, sample rate, multiple ports
 
@@ -346,6 +526,246 @@ No built-in module table is required by this probe. The positive search-path
 case follows the failed preload case in the same process; the absolute-path
 case independently proves automatic dependency loading without a preload.
 
+
+## 2026-10-19 crashes
+
+**Verdict: the available evidence does not establish the console-level root
+cause of either crash. One real AudioOut shutdown race was reproduced and
+fixed offline. The suspected accumulating ring-retry fd/mapping leak was not
+reproduced, including two days' worth of accelerated attempts. This is not a
+claim that either console crash is fixed or that another launch is safe.**
+
+No console connection, deployment, process query, signal or launch was made
+during this investigation. No kernel panic dump, crash backtrace or retained
+second-crash compositor/daemon log is available in the supplied evidence.
+
+### Observed crash windows and the Oct17 control
+
+- **Crash1:** `listen-20261019T063346-01-t1.log:13-18` records successful
+  diagnostic upload, refused body logger, driver196 and successful
+  `sceUserServiceInitialize`, followed by the driver timeout. There is no
+  observed child PID, body entry, AudioOut call or normal exit.
+  `listen-20261019T063346-01.after-error.log:1-4` records the subsequent failed
+  process query and immediate stop. `loop.log:3-4` brackets the attempt from
+  06:33:46 to06:35:35; T2/T3 did not run.
+- `listen-20261019T063346-01.before.log:4-9` shows ShellUI190, installer183,
+  production PA168 at6.7MiB and keepalive105. The user reports that PA had
+  been resident since Oct17, retrying the ring connection about once a second.
+  ShellUI had already restarted before T1; this is pre-existing instability,
+  not proof that PA caused it. There is no historical PA fd count or memory
+  time series with which to measure console growth.
+- **Crash2:** the user reports reboot, reinstall, then a crash shortly after
+  launching the installed GPU compositor, which starts its audio consumer
+  and PA autostart. This observation is accepted; there is no retained
+  second-crash log identifying which startup operation was reached.
+- **Control:** `20261017T220755Z-pulse/daemon-9.log:74-75,142-158,189` shows a
+  bounded ring daemon, successful playback, idle suspension and `EXIT0`.
+  `native.log:8-13` confirms actual shared-posix-SHM client negotiation.
+  `foreground.log:4848,5040,5680-5686` records11250/final11834 output grains,
+  zero underruns and clean pixman compositor teardown. Crucially, the audio
+  session had already disconnected at5040, before compositor teardown. That
+  control did not exercise stopping during active AudioOutOutput, two-day
+  kernel residency, or the installed GPU/autostart startup combination.
+  Successful calls still do not prove speaker audibility.
+
+### Executed-path audit
+
+1. **Idle PA producer and retry allocation ownership.**
+   `audio/default.pa:2,5` selects ring output and idle suspension after3s.
+   `audio/module-ps5-sink.c:91-120` creates one nonblocking unix socket per
+   attempt; failed connect closes it **before any SHM allocation**. After a
+   successful connect it creates one anonymous fd, truncates/maps32KiB,
+   initializes the header and atomic sequences, and transfers the fd with
+   SCM_RIGHTS. Successful send closes the producer's fd; only its mapping
+   and session socket remain. Every subsequent failure unmaps/closes all
+   locally acquired resources. `:55-61` releases the retained session.
+   The received/queued descriptor independently keeps SHM alive when the
+   producer closes its fd or unmaps.
+2. **Long idle versus an open PA sink.**
+   `module-ps5-sink.c:146-156,191-193` retries at1Hz only in an opened sink;
+   the timer is disabled once suspended. `:124-128` disconnects on suspension.
+   Upstream `module-suspend-on-idle.c:61-71,308-355` schedules/checks the
+   no-input timeout. The Oct17 daemon actually suspended after3s
+   (`daemon-9.log:40,52-58`) and after playback (`:145-158`).
+   The host production-module test also observed `SUSPENDED` after3.3s.
+   Thus continuous retries for two days are **not** the expected no-client
+   state; an open stream or other failure to suspend could keep retries
+   active. That historical distinction cannot be resolved without the
+   resident daemon's missing logs/state. The accelerated test deliberately
+   covers continuous retries anyway.
+3. **Logging.** Failed ring attempts emit no per-attempt log
+   (`module-ps5-sink.c:117-121`); successful sessions and every11250grains
+   do (`:115,185-186`). `common/ps5log/ps5log.c:20-32,70-99,105-139,202-237`
+   has a fixed256×1024-byte line ring and at most16clients, not an unbounded
+   queue. Slow readers are disconnected when overwritten. The prior probe
+   log overflow was lost capture, not evidence of accumulating daemon memory.
+4. **Listener appearance/disappearance.** A successful producer connects,
+   initializes SHM and sends exactly one fd. The consumer
+   (`compositor/src/audio/audio.c:77-108`) waits at most20×100ms for that fd,
+   checks its size, maps it, closes the received fd and validates the header.
+   The normal valid-single-fd path has one owner per mapping. The producer
+   notices socket EOF/readiness before accessing the ring
+   (`module-ps5-sink.c:151-154`), disconnects and retries; the consumer
+   similarly detects EOF (`audio.c:116-118,127-128`), closes output,
+   unmaps and closes the client (`:145-160`). Indices are unsigned32-bit
+   grain sequences with acquire/release publication; the consumer copies
+   samples to its own buffer before releasing a slot (`:129-140`).
+   A listener can appear while the sink is initially IDLE (the3s grace
+   period), so silent AudioOut startup during app startup is possible even
+   before playback. A fully suspended sink does not reconnect merely
+   because a listener appears.
+5. **Foreground AudioOut.** `audio.c:47-75,109-147` initializes once on the
+   worker, opens user0xff/main0 at48kHz/S16stereo/grain256, sets unity
+   hardware volume, prequeues up to four grains, then calls blocking Output.
+   Volume failure closes the just-opened port; negative Output ends the
+   session; a positive grain result is success. Empty rings produce paced
+   silence. Init/Open/SetVolume/Output are not called by the ring-mode PA
+   daemon (`module-ps5-sink.c:65-81,218-223`); direct background output is
+   an explicit nondefault mode. Neither driver/API success nor the host
+   consumer's clock substitution establishes console focus/routing safety.
+6. **Shutdown defect and fix.** Before this change, `ps5wl_audio_stop` called
+   Close on the main thread while the worker could still be in Open or
+   blocking Output. Atomic exchange of the handle prevented duplicate
+   ownership claims but did **not** serialize the API calls. The regression
+   enters a scripted40ms Output, then requests stop: before the fix it
+   observed `opens=1 outputs=1 closes=1 concurrent_closes=1` and failed its
+   assertion. Now only the worker accesses the port or calls Close
+   (`audio.c:33,38-45,64,69,145,163-166,189-205`). Listener close/reset also
+   belongs to the worker, avoiding concurrent descriptor teardown/reuse
+   after a shutdown deadline. Main requests stop and waits at most500ms;
+   a stuck worker retains static state/ring/listener until it exits or
+   LoadExec. The deadline is still not a firmware-safety guarantee.
+7. **Autostart.** `compositor/src/ps5wl.c:1395-1408` starts the backend,
+   audio listener/thread, then probes/requests PA. `audio/launch.c:19-61`
+   makes one native-socket probe; ENOENT/ECONNREFUSED select the installed
+   or Payload Manager ELF. It sends one `file:<path>` request over loopback
+  9021, checks connect completion with a500ms poll/SO_ERROR, shuts down
+   writing and closes. It neither forks nor injects/executes the daemon
+   in the foreground process, has no retry launch loop, and does not wait
+   for proof that elfldr launched it. All socket success/error paths close
+   their fd. The initial native probe is blocking; it could stall on a
+   pathological full backlog, but no evidence links that to a console reset.
+8. **Other PA lifetime paths.** `audio/payload.c:15-43,91-118` creates
+   persistent identity/directories once and enters a non-daemonizing PA
+   main; only bounded builds create the watchdog. `audio/builtins.c:17-28,
+   87-102` registers static libltdl preopen metadata once, with upstream
+   load/unload semantics rather than allocation on each reconnect.
+   `module-ps5-sink.c:259-272` unlinks the sink, sends shutdown, joins its
+   PA worker and then frees queues/poll/userdata. No retry-owned resource
+   is carried into a new attempt after failure.
+
+### Ranked candidates, not a fabricated crash attribution
+
+| Priority | Candidate | Evidence and limit |
+|---|---|---|
+|1|Foreground startup/system/loader failure, especially for crash1|The last observed operation is the diagnostic driver's user-service initialization, not a T1 or PA AudioOut call. ShellUI had already restarted. The next failing kernel/system operation is unknown. **Hypothesis; no precise root cause established.**|
+|2|PS5-specific foreground AudioOut initialization/routing or overlap with GPU/elfldr startup, especially for crash2|Those paths can overlap in installed-app startup; the passing control used bounded PA plus pixman. Host tests cannot model PS5 AudioOut, GPU, process budgets or focus. No second-crash trace proves which path ran. **Hypothesis.**|
+|3|Cross-thread AudioOut Close racing Open/Output|**Proven source defect and deterministic host reproduction; fixed.** It would matter during teardown/error exit. Neither crash log demonstrates that shutdown ran, so it cannot honestly be named the cause of either reported startup crash.|
+|4|Accumulating retry sockets/SHM/mappings or unbounded TCP logging|Disfavored by cleanup audit, bounded logging,172800absent-listener attempts,4096successful transfers and fault injection with unchanged fd/map counts. Normal idle suspension further reduces exposure. This does not exclude a PS5 kernel-only leak or corruption during long residency.|
+
+### Minimal fix diff and host proof
+
+The production behavioral change is confined to
+`compositor/src/audio/audio.c` and its ownership contract in `audio.h`:
+
+Condensed behavioral diff (shutdown comments are also updated):
+
+```diff
+@@ worker-owned port
+-    _Atomic int port;
++    int port;
+-    int port = atomic_exchange_explicit(&audio.port, -1, memory_order_acq_rel);
++    int port = audio.port;
++    audio.port = -1;
+-    atomic_store_explicit(&audio.port, port, memory_order_release);
++    audio.port = port;
+-    int port = atomic_load_explicit(&audio.port, memory_order_acquire);
++    int port = audio.port;
+@@ audio_thread exit
+     close_port();
++    close(audio.listener);
++    audio.listener = -1;
+@@ ps5wl_audio_stop
+     atomic_store_explicit(&audio.stop, true, memory_order_release);
+-    close_port();
+@@ after bounded wait/join
+-    close(audio.listener);
+     unlink(PS5WL_AUDIO_SOCKET);
+-    audio.listener = -1;
+```
+
+The port publication/load are correspondingly ordinary worker-local accesses;
+only stop/done remain atomic. No daemon transport/default, routing, fork,
+autostart-disable workaround, API-error suppression or GPU change was added.
+
+**Passing checks, all through `env/run`:**
+
+```sh
+env/run python3 audio/test-host.py
+env/run python3 audio/test-lifecycle.py
+```
+
+The full suite passed real upstream and builtin `pactl info`/`paplay` over
+unix/TCP, the49-grain wrap/reconnect/silence test (10.171ms stop), and the
+new regressions. The final focused run additionally compares an
+uninstrumented production-transport executable to the sanitizer run.
+Evidence: `build/host/pulseaudio/acceptance-lifecycle.log`,
+`acceptance-ring-daemon.log`, `acceptance-ring-consumer.log`,
+`acceptance-upstream.log` and `acceptance-builtins.log`.
+
+| Final focused-run measurement | Result |
+|---|---|
+|172800absent-listener attempts, ASan/UBSan|fd4→4; mappings114→114; RSS9568→10732KiB|
+|4096stale-socket attempts and4096successful fd/map/EOF cycles, ASan/UBSan|fd5→5; mappings146→146; successful-cycle RSS12436→13040KiB|
+|4096injected failures **each** at shm creation/ftruncate/mmap/sendmsg|fd5→5 and mappings146→146 after every failure stage; no retained producer ring/socket|
+|Same accelerated tests without sanitizer instrumentation|absent: fd4→4, maps50→50, RSS3060→3060KiB; successful cycles: fd5→5, maps50→50, RSS3620→3620KiB; every failure stage fd5/maps50 unchanged|
+|Scripted PS5 AudioOut shutdown regression, ASan/UBSan|opens1, outputs1, closes1, concurrent_closes**0**; previously**1** and assertion failure|
+|Real production PA ring module plus idle-suspend module|SUSPENDED after3.3s; two idle snapshots identical:13fds,191maps,0ring mappings,13492KiBRSS|
+|Real PA playback plus12independent foreground-listener up/down lifetimes|Every consumer exited0; after each disconnect0ring mappings; post-warmup14fds/199maps throughout; RSS14668→15244KiB across the last9samples|
+
+Sanitizer runs reported no ASan/UBSan error or exit-time leak. They instrument
+the production sink/consumer and host drivers, **not all upstream PA
+libraries**. FreeBSD SHM_ANON is represented by a real unlinked Linux file
+with MAP_SHARED and real SCM_RIGHTS; the PA ring thread never calls the
+scripted AudioOut functions. Only the separate shutdown test models the
+PS5 API. RSS was **not flat under ASan**; the table records that growth
+rather than calling it zero. Uninstrumented accelerated transport RSS was
+flat. The limited real-daemon RSS samples do not prove arbitrary-duration
+memory boundedness or exclude firmware-only behavior.
+
+### Historical console specification — superseded, not run
+
+The old specification used a bounded standalone daemon, elfldr autostart and
+the foreground ring. Those paths no longer exist. Use the **embedded PA console
+acceptance checklist** in `deps/pulseaudio/README.md` instead. It requires one
+foreground compositor PID, both native listeners, audible unix/TCP playback,
+direct Output counters, active-stream graceful teardown and healthy before/after
+process/ShellUI baselines. No console action was performed for the cutover.
+
+### Embedded foreground cutover — host evidence
+
+The actual headless compositor passed unix and TCP `pactl info`/`paplay`, with
+the embedded readiness PID equal to the compositor PID and no child processes.
+A continuous stream was active when normal-host shutdown completed in 0.031 s
+(0.064 s under ASan/UBSan).
+Its PA worker exited cleanly and removed the native socket. Three immediate
+startup/stop cycles also passed.
+
+An isolated ASan/UBSan build instruments PA core/common/native modules and the
+compositor, not just an ABI test driver. It reproduced a signed `1 << 31` in
+upstream PA's CPUID feature probe; the shared patch now uses an unsigned mask.
+After that source fix, protocol playback and clean active-stream shutdown
+passed without ASan/UBSan/leak diagnostics.
+
+The production direct sink also runs in a real host PA core with a scripted
+blocking AudioOut ABI. Normal sanitizer stop took 0.131 s; holding Output through
+the deadline returned compositor stop at 0.502 s. After release, the sink IO thread
+performed exactly one Close and PA cleanup completed. Every hardware API in the
+fixture is checked for same-thread ownership. This is not console API proof.
+
+Commands and logs are listed in `deps/pulseaudio/README.md`. These results do
+not identify the historical startup crash cause, prove actual speaker output,
+or establish focus/rest or arbitrary-uptime safety for the embedded cutover.
 
 ## Platform API sources
 

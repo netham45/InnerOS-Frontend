@@ -1090,9 +1090,7 @@ static void virtual_pointer_created(struct wl_listener *listener, void *data) {
 }
 #endif
 static void destroy_backend(struct wlr_backend *backend) {
-#ifdef PS5WL_PS5
 	ps5wl_audio_stop();
-#endif
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	stop_gpu_daemon();
 #endif
@@ -1399,14 +1397,9 @@ static int compositor_main(int argc, char *argv[]) {
 		wl_display_destroy(server.wl_display);
 		return 1;
 	}
-#ifdef PS5WL_PS5
 	if (ps5wl_audio_start() < 0) {
-		ps5log("audio consumer failed to start; compositor remains available");
+		wlr_log(WLR_ERROR, "embedded PulseAudio worker failed to start; compositor remains available");
 	}
-	if (ps5wl_pulse_autostart() < 0) {
-		ps5log("PulseAudio autostart unavailable; deploy ps5wl-pulse.elf");
-	}
-#endif
 	wlr_cursor_set_xcursor(server.cursor, server.cursor_mgr, "default");
 #ifdef PS5WL_PS5
 	wlr_cursor_warp_closest(server.cursor, NULL, 960, 540);

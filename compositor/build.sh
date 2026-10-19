@@ -15,11 +15,20 @@ if [[ $# -gt 1 || ( $MODE != host && $MODE != ps5 ) ]]; then
 fi
 PREFIX="$ROOT/build/$MODE/sysroot"
 OUT="$ROOT/build/$MODE/compositor"
+if [[ ${PS5WL_SANITIZE:-false} == true ]]; then
+    [[ $MODE == host ]] || { echo 'PS5WL_SANITIZE is host-only' >&2; exit 2; }
+    OUT="$ROOT/build/host/compositor-sanitize"
+    export PKG_CONFIG_PATH="$ROOT/build/host/pulse-sanitize/sysroot/lib/pkgconfig"
+else
+    export PKG_CONFIG_PATH=
+fi
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
-export PKG_CONFIG_PATH=
 export PKG_CONFIG_SYSROOT_DIR=
 export PATH="$ROOT/build/host/sysroot/bin:$PATH"
 args=(--prefix="$PREFIX" --libdir=lib --buildtype=debugoptimized --wrap-mode=nodownload)
+if [[ ${PS5WL_SANITIZE:-false} == true ]]; then
+    args+=(-Db_sanitize=address,undefined -Db_lundef=false)
+fi
 cross_signature=
 if [[ ! -f "$PREFIX/lib/pkgconfig/wlroots-0.20.pc" ]]; then
     echo "Missing pinned $MODE wlroots sysroot ($PREFIX); run make deps-$MODE first." >&2

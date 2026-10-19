@@ -5,8 +5,8 @@ foreground app, launched from a home-screen icon. The compositor composites
 on the PS5 GPU (RADV, patched wlroots Vulkan renderer) straight into the
 VideoOut scanout buffers. Separate client programs connect over `wl_shm`;
 GPU-accelerated Vulkan clients go through a Venus GPU server embedded in the
-compositor. A bundled PulseAudio server (`ps5wl-pulse.elf`) listens on TCP 4713
-and `/system_tmp/pulse/native`.
+compositor. PulseAudio 17.0 also runs inside the compositor process, listening
+on TCP 4713 and `/system_tmp/pulse/native`.
 
 Status (firmware 10.60):
 - **Working on hardware:**
@@ -17,10 +17,10 @@ Status (firmware 10.60):
   - shm clients;
   - a separate `vkcube` payload rendering on the PS5 GPU through Venus;
   - lavapipe (CPU Vulkan);
-  - PulseAudio playback over TCP and the unix socket into the console's audio
-    output, with no underruns (automated check only).
+  - PulseAudio unix/TCP protocol and AudioOut API checks in the historical
+    separate-server architecture (not proof of sound or the embedded cutover).
 - **Not yet:**
-  - audio confirmed by ear on the speakers;
+  - embedded foreground audio accepted on console and confirmed by ear;
   - zero-copy presentation for Venus clients (they still copy into `wl_shm`);
   - LKL integration.
 
@@ -63,7 +63,7 @@ make deps-host      # host tools (wayland-scanner etc.) into build/host/sysroot
 make deps-ps5       # libffi, epoll-shim, wayland, pixman, xkbcommon, libdrm, wlroots → build/ps5/sysroot
 make mesa-ps5       # PS5 RADV + Venus ICD
 make gpud-ps5       # Venus GPU server library
-make pulse-ps5      # ps5wl-pulse.elf + native unix tone client
+make pulse-ps5      # embedded static PA + native unix tone client
 make compositor-ps5 # build/ps5/compositor/ps5wl
 make clients-ps5    # ps5wl-demo, ps5wl-simple-shm
 make vkcube-ps5     # ps5wl-vkcube-venus
@@ -104,19 +104,26 @@ the jailbreak, run the installer again (the icon itself persists).
 
 ## Audio
 
-`make pulse-host pulse-test` builds pinned PulseAudio 17.0 and exercises
-`pactl info` / `paplay` over unix and TCP, the builtin module table, and the
-foreground audio ring under ASan/UBSan. `make pulse-ps5` builds the separate
-daemon payload; the compositor autostarts the installed daemon without fork.
+`make pulse-test` runs the headless compositor with embedded PulseAudio 17.0
+and exercises real `pactl info` / `paplay` over unix and TCP, including shutdown
+with an active stream. `make pulse-ps5` builds the static library linked into
+the compositor; there is no separate server payload or audio autostart.
 
 The native socket is `/system_tmp/pulse/native`; remote clients use
 `PULSE_SERVER=tcp:<ps5>:4713` (later LKL: `tcp:10.0.2.2:4713`).
-The daemon mixes/resamples to 48 kHz stereo and sends an SHM ring to a dedicated
-foreground compositor audio thread. Background API success was inaudible in
-the initial user check, so direct background output is not the default.
-Bounded console playback passed TCP and native shared-posix-SHM inputs:
-11834 AudioOut grains completed with zero ring underruns. Physical speaker
-confirmation, focus/rest behavior and installed-app acceptance remain pending.
+The PA sink IO thread directly owns sceAudioOut inside the foreground app:
+48 kHz S16 stereo, grain 256, PA software mixing/resampling/volume. No SHM ring
+or separate consumer remains. The Wayland thread never waits for audio startup
+and bounds shutdown to approximately 500 ms; only the IO thread closes its port.
+Host output uses the upstream null sink.
+
+Fully instrumented PA/compositor ASan/UBSan checks passed both protocols,
+early-startup shutdown and active-stream teardown. The direct-sink ownership
+fixture also holds Output across the shutdown deadline before requiring
+same-thread Close. This is not console sound proof: physical speaker output,
+focus/rest behaviour and installed-app acceptance remain unverified for this
+new embedded architecture. Historical crash/ring evidence remains in
+[`probes/audio/RESULTS.md`](probes/audio/RESULTS.md).
 
 Both listeners intentionally allow anonymous access: use a trusted LAN only.
 Daemon logs: port 9639. Native `ps5wl-pacat.elf` test logs: port 9640, including

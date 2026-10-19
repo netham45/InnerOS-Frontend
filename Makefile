@@ -19,10 +19,10 @@ deps-host:
 deps-ps5:
 	$(REPO)/deps/ps5/build.sh
 
-compositor-host:
+compositor-host: pulse-host
 	$(REPO)/compositor/build.sh host
 
-compositor-ps5:
+compositor-ps5: pulse-ps5
 	$(REPO)/compositor/build.sh ps5
 
 # PS5 RADV (bundled by the launcher) and the Venus client driver.
@@ -40,7 +40,7 @@ pulse-host:
 pulse-ps5:
 	$(REPO)/env/run python3 $(REPO)/deps/pulseaudio/build.py ps5
 
-pulse-test:
+pulse-test: compositor-host
 	$(REPO)/env/run python3 $(REPO)/audio/test-host.py
 
 clients-ps5:
@@ -53,7 +53,7 @@ launcher:
 	$(REPO)/env/run $(MAKE) -C $(REPO)/launcher all
 
 # Everything needed for the installable PS5 app, in dependency order.
-ps5-app: sdk deps-host deps-ps5 mesa-ps5 gpud-ps5 pulse-ps5
+ps5-app: sdk deps-host deps-ps5 mesa-ps5 gpud-ps5
 	$(MAKE) compositor-ps5 clients-ps5 vkcube-ps5 launcher
 
 # make deploy ELF=path/to/payload.elf

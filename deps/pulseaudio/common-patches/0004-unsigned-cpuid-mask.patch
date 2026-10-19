@@ -1,0 +1,11 @@
+--- a/src/pulsecore/cpu-x86.c
++++ b/src/pulsecore/cpu-x86.c
+@@ -89,7 +89,7 @@
+         if (edx & (1<<30))
+           *flags |= PA_CPU_X86_3DNOWEXT;
+ 
+-        if (edx & (1<<31))
++        if (edx & (1U<<31))
+           *flags |= PA_CPU_X86_3DNOW;
+     }
+ 

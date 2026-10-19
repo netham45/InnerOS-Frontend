@@ -1,6 +1,6 @@
 --- a/src/meson.build
 +++ b/src/meson.build
-@@ -199,7 +199,7 @@
+@@ -198,7 +198,7 @@
    libpulse_dep = dependency('libpulse', required : true)
    libpulse_simple_dep = dependency('libpulse-simple', required : true)
  else
@@ -9,13 +9,13 @@
      libpulsecommon_sources,
      libpulsecommon_headers,
      include_directories : [configinc, topinc],
-@@ -222,8 +222,8 @@
+@@ -221,8 +221,8 @@
  
  if get_option('daemon')
    subdir('pulsecore')
-+  subdir('modules')
-   subdir('daemon')
--  subdir('modules')
+-  subdir('daemon')
+   subdir('modules')
++  subdir('embedded')
  endif
  if get_option('tests')
    subdir('tests')
@@ -115,75 +115,35 @@
    c_args : [pa_c_args, server_c_args, database_c_args],
 --- a/src/modules/meson.build
 +++ b/src/modules/meson.build
-@@ -301,7 +301,7 @@
+@@ -299,7 +299,21 @@
+   ]
+ ]
  
- # Keep only the payload's native protocol, output and idle-suspend modules.
- all_modules = [
--  ['module-ps5-sink', 'module-ps5-sink.c'],
-+  ['module-ps5-sink', 'module-ps5-sink.c', [], [], [cc.find_library('SceAudioOut')]],
-   ['module-suspend-on-idle', 'module-suspend-on-idle.c'],
-   ['module-native-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_TCP_SOCKETS'], [], libprotocol_native],
-   ['module-native-protocol-unix', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_UNIX_SOCKETS'], [], libprotocol_native],
-@@ -318,6 +318,7 @@
-   no_undefined_args = []
- endif
+-# Generate a shared module object for each modules
++# The compositor only needs native protocol, output and idle suspend.
++if cc.get_define('__PS5__') != ''
++  sink_source = 'module-ps5-sink.c'
++  sink_deps = [cc.find_library('SceAudioOut')]
++else
++  sink_source = 'module-null-sink.c'
++  sink_deps = []
++endif
++all_modules = [
++  ['module-ps5-sink', sink_source, [], [], sink_deps],
++  ['module-suspend-on-idle', 'module-suspend-on-idle.c'],
++  ['module-native-protocol-tcp', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_TCP_SOCKETS'], [], libprotocol_native],
++  ['module-native-protocol-unix', 'module-protocol-stub.c', [], ['-DUSE_PROTOCOL_NATIVE', '-DUSE_UNIX_SOCKETS'], [], libprotocol_native],
++]
++# Build preopened modules as static archives.
  
-+ps5_builtin_modules = []
- foreach m : all_modules
-   name = m[0]
-   sources = m[1]
-@@ -326,7 +327,7 @@
+ # FIXME: Not all modules actually have a dep in modlibexecdir
+ # FIXME: meson doesn't support multiple RPATH arguments currently
+@@ -319,7 +333,7 @@
    extra_deps = m.get(4, [])
    extra_libs = m.get(5, [])
  
 -  mod = shared_module(name,
-+  mod = library(name,
++  mod = static_library(name,
      sources,
      headers,
      include_directories : [configinc, topinc, include_directories('.')],
-@@ -339,4 +340,5 @@
-     link_with : extra_libs,
-     name_prefix : '',
-     implicit_include_directories : false)
-+  ps5_builtin_modules += mod
- endforeach
---- a/src/daemon/meson.build
-+++ b/src/daemon/meson.build
-@@ -7,6 +7,7 @@
-   'ltdl-bind-now.c',
-   'main.c',
-   'ps5-payload.c',
-+  'ps5-builtins.c',
- ]
- 
- pulseaudio_headers = [
-@@ -32,6 +33,7 @@
-   include_directories : [configinc, topinc],
-   link_args : ['-ffast-math'],
-   link_with : [libpulsecore],
-+  link_whole : ps5_builtin_modules,
-   dependencies : [ltdl_dep, cap_dep, dbus_dep, libsystemd_dep, dl_dep, libintl_dep, platform_dep, platform_socket_dep, libpulsecommon_dep, libpulse_dep],
-   c_args : pa_c_args,
- )
---- a/src/daemon/main.c
-+++ b/src/daemon/main.c
-@@ -694,6 +694,8 @@
- 
-     LTDL_SET_PRELOADED_SYMBOLS();
-     pa_ltdl_init();
-+    extern int ps5_register_modules(void);
-+    if (ps5_register_modules() < 0) goto finish;
-     ltdl_init = true;
- 
-     if (conf->dl_search_path)
---- a/src/utils/meson.build
-+++ b/src/utils/meson.build
-@@ -123,3 +123,8 @@
- 
-   install_data('pa-info', install_dir : bindir)
- endif
-+
-+executable('ps5wl-pacat.elf', 'ps5wl-pacat.c',
-+  include_directories: [configinc, topinc],
-+  dependencies: [libpulse_simple_dep, libpulse_dep, libpulsecommon_dep, libm_dep],
-+  install: false)

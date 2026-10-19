@@ -161,6 +161,12 @@ the GPU must go through the foreground compositor's GPU server (§8).
 8. **Watch for user activity.** The user may launch the app from the icon. If a
    foreground app you didn't start appears, don't close it; ask.
 
+Embedded PulseAudio follows rule 1 by constructing a PA core directly, never
+calling daemon main or a client autospawn path. Its sink IO thread owns every
+AudioOut call, including Close; the Wayland thread must not close a port to
+interrupt Output. Audio startup is asynchronous and teardown waits only about
+500 ms before leaving worker-owned state alive for worker exit or LoadExec.
+
 ## 6. libc / ABI gotchas (all observed)
 
 | Issue | Handling |
@@ -308,34 +314,43 @@ Evidence lands in `build/ps5/evidence/lkl/`.
 
 ## 9. Audio
 
-PulseAudio 17.0 is a separate payload (`make pulse-ps5`), with its native
-protocol on TCP 4713 and `/system_tmp/pulse/native`. The icon installer bundles
-the daemon; the compositor probes its socket and requests elfldr loopback
-autostart, never fork. Stop the daemon cleanly with native `pactl exit`.
-Anonymous access is intentional; restrict console reachability to a trusted LAN.
-For an LKL client later: `PULSE_SERVER=tcp:10.0.2.2:4713`.
+PulseAudio 17.0 is statically embedded in the foreground compositor
+(`make pulse-ps5 compositor-ps5`). Its PA mainloop and direct sink run on threads
+inside that process; there is no separate server payload, SHM ring, consumer
+or elfldr audio autostart. The unix listener remains `/system_tmp/pulse/native`
+and TCP is `0.0.0.0:4713`. Anonymous access is intentional: use a trusted LAN.
+Later LKL clients use `PULSE_SERVER=tcp:10.0.2.2:4713`.
 
-**Audio API success is not sound proof.** The first background P1 probe opened
-an sceAudioOut port and submitted 1,878 grains without errors, but the user
-heard nothing. The default PA sink therefore passes an SHM_ANON ring over
-AF_UNIX to a dedicated foreground compositor audio thread. It must not run in
-the Wayland event loop: GPU fences may block that loop. The consumer submits
-S16 stereo at 48 kHz, grain 256, outputs silence on underrun and closes the port
-on disconnect/suspend. PA controls software volume. Shutdown waits at most
-500 ms for the thread before allowing LoadExec.
+**Audio API success is not sound proof.** The background P1 probe submitted
+1,878 grains without errors but the user heard nothing. The direct sink now
+calls sceAudioOut from the foreground compositor process. It renders S16 stereo
+at 48 kHz, grain 256, with PA mixing/resampling/software volume. Only the sink
+IO thread calls Init/Open/SetVolume/Output/Close. Suspend closes the port on that
+same thread; playback reopens it. The Wayland thread never waits for PA startup
+and bounds stop to approximately 500 ms, without racing Close against Output.
 
-Probe sources/results: `probes/audio/main.c` P1–P3. Format 1 (S16 stereo),
-grain 256 and 48 kHz are accepted. `sceAudioOutOutput` returning positive 256
-is success, not an error. The P3 2,000-call timing mean was 5.316 ms with an
-injected 100 ms underrun recovered; its initial three rapid calls suggest a
-three-grain hardware prequeue **[INFERENCE]**. P5 passed SCM_CREDS between two
-independent payloads. P6 passed named SHM coherence after the temporary
-forced-SHM_ANON wrapper was removed; no PA named-SHM replacement is needed.
+PA is built with its builtin preopen module table. The daemon entry point is
+not built or called; no fork, exec, autospawn, daemonize, privilege drop or
+process-global PA signal handlers are used. A native `pactl exit` stops audio,
+not Wayland. Normal compositor teardown stops audio automatically. On host the
+same table uses upstream null output; `PULSE_RUNTIME_PATH` can isolate its unix
+socket and otherwise PA follows its normal XDG runtime-path rules.
 
-Speaker acceptance, app-focus and rest-mode behaviour are not implied by
-these API results. Use the coordinated bounded playback checks documented in
-[`../deps/pulseaudio/README.md`](../deps/pulseaudio/README.md). Logs: daemon
-9639; native unix tone client 9640, including PA's negotiated SHM verdict.
+The actual headless compositor passed real unix/TCP `pactl info` and `paplay`,
+active-stream and early-startup shutdown with fully instrumented PA/compositor
+ASan/UBSan. The production direct sink also passed a scripted blocking-Output
+ownership/deadline test. These host checks do not prove physical sound,
+focus/rest behaviour or safety on the console.
+
+Probe sources/results: `probes/audio/main.c` P1–P3 and `RESULTS.md`. Positive
+Output 256 is success. P3's initial three rapid calls suggest a three-grain
+hardware prequeue **[INFERENCE]**. P5/P6 establish native credential and named
+SHM transport separately from the removed interprocess audio ring.
+
+For host commands and the exact separately authorized bounded console
+acceptance checklist, see
+[`../deps/pulseaudio/README.md`](../deps/pulseaudio/README.md).
+PA logs now share compositor port 9530; native unix tone client logs use 9640.
 
 ## 10. References
 

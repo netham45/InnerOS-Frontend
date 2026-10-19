@@ -1,146 +1,146 @@
-# PulseAudio on PS5
+# Embedded PulseAudio on PS5
+
+PulseAudio **17.0** runs as threads inside the foreground `ps5wl` compositor.
+A background payload can return successful AudioOut calls without producing
+sound; running the mixer and the direct sink in the foreground app is the
+required placement. There is no separate PA payload, ring transport, consumer,
+elfldr autostart, fork, exec, daemonize or autospawn path.
+
+## Build
 
 Sources are checksum-verified against `../versions.lock.json`: PulseAudio 17.0,
-libsndfile 1.2.2 (no external codecs), libltdl 2.4.7 and speexdsp 1.2.1. Every
-build and test runs in the pinned container:
+libsndfile 1.2.2 (no external codecs), libltdl 2.4.7 and speexdsp 1.2.1.
+Every build and check runs in the pinned container:
 
 ```sh
-make pulse-host
+make pulse-host compositor-host
 make pulse-test
-make pulse-ps5
+make pulse-ps5 compositor-ps5 launcher
 ```
 
-Outputs: `build/ps5/pulseaudio/ps5wl-pulse.elf` and
-`build/ps5/pulseaudio/ps5wl-pacat.elf`. The launcher bundles the daemon into
-`/data/ps5wl/ps5wl-pulse.elf`. The compositor probes the native socket before
-requesting an elfldr loopback launch; it does not fork, own or kill the daemon.
-A deployed Payload Manager copy is also found at its normal managed path.
+`make compositor-host` and `make compositor-ps5` build their PA dependency first.
+`deps/pulseaudio/build.py host|ps5` produces `ps5wl-pulse.pc` in the corresponding
+sysroot. It names static PA core/client/common, native protocol, four builtin
+module archives and the pinned static dependencies. The compositor links those
+archives into its own ELF; no PA DSOs or additional server ELF are deployed.
+The PS5 build also retains the real native unix tone client
+`build/ps5/pulseaudio/ps5wl-pacat.elf`.
 
-## Build and defaults
+`audio/builtins.c` uses libltdl's existing **preopen** loader, preserving normal
+module metadata, version checks and unload paths. Archive keys use sanitized
+names ending in `.a`, as required by libtool 2.4.7's loader. The four modules are
+`module-ps5-sink`, `module-native-protocol-unix`,
+`module-native-protocol-tcp` and `module-suspend-on-idle`. On host the first
+module builds upstream `module-null-sink.c` under that builtin name.
 
-The generated `build/ps5/cross.ini` must use `system = 'freebsd'` (inherited
-from the SDK by `cross/setup.sh`); the build asserts this. All PS5 compilation
-uses `cross/bin/prospero-clang`. The PS5 PA libraries and four modules are
-static, producing one payload ELF with no separately deployed PA DSOs.
-`audio/builtins.c` uses libltdl's existing **preopen** loader, preserving PA's
-normal module metadata, version checks and unload paths. The preload archive
-keys must be sanitized names ending in `.a` (libtool 2.4.7 `libltdl/ltdl.c`,
-`try_dlopen`, lines 1284–1316), not the user-facing hyphenated module names.
-P8 found that a standalone DSO loads and absolute-path `DT_NEEDED` works.
-Relative `DT_NEEDED` requires an explicit `LD_LIBRARY_PATH=/data/ps5wl`
-set inside the payload; RUNPATH and explicit preload alone failed. The
-approved single-ELF table avoids deployment/linkage edges without changing
-the loader environment. P5/P6 passed native credentials and
-named SHM across independent payloads after the temporary forced-anonymous
-shim was removed. Keep upstream named-SHM negotiation; no memfd replacement
-is required by those probe results.
+The PA `daemon` Meson option enables the core sources, but its daemon directory
+and daemon main are **not built**. `audio/embedded.c` creates the PA core directly;
+it never invokes the upstream daemon entry point, installs process-global
+signal handlers, changes privileges or reads daemon configuration. SIGPIPE is
+blocked only on the PA worker and inherited sink threads. Optional integrations
+are disabled; speex resampling and the simple database remain enabled.
 
-`build.py` disables optional integrations, tests and documentation, selects
-the simple database, and retains speex resampling. The host build uses the same
-pins and upstream null output. `make pulse-test` exercises real `pactl info`
-and `paplay` over both unix and TCP against upstream PA **and** the production
-builtin table with a real upstream null sink. Its separate ASan/UBSan ring test
-covers SCM_RIGHTS mapping, wrap, EOF/reconnect, silence on underrun and bounded
-shutdown. Host evidence is in `build/host/pulseaudio/acceptance-*.log`.
+Common patches provide the static build, builtin discovery, pinned ltdl and an
+unsigned CPUID bit-31 mask. The last fixes an actual UBSan signed-shift failure
+found by the fully instrumented PA build. PS5 patches retain the measured libc,
+identity and native credential fixes. Patch-set
+changes regenerate only the checksum-verified generated PA source tree.
 
-Both targets link the checksum-pinned static libltdl, not the host distro's
-loader. PS5-only patches disable gettext (no libintl), use SDK libc's math
-exports, and avoid the unusable SDK `sys/capability.h`/missing Capsicum header.
-PA's system-account transition is excluded on PS5; the configured non-system
-daemon never needs `initgroups`. The payload creates a persistent random
-`/data/ps5wl/pulse/machine-id` once using PA's entropy source; the server and
-native clients share that identity. Console hostname lookup is unavailable
-in the tested build, and there is no `gethostid` last resort. Optional
-`pa_uname_string()` returns NULL when uname is absent, rather than falling
-off a non-void function and freeing an undefined pointer at daemon startup.
-Credential ancillary messages are sent only on AF_UNIX. The unmodified BSD
-credential writer caused TCP authentication to disconnect before its reply;
-checking transport capability preserves unix SCM_CREDS while TCP uses plain
-IO. The hardware run below verifies both paths.
+## Runtime and ownership
 
-The payload has no command-line/environment configuration. Its compiled
-`audio/default.pa` opens TCP `0.0.0.0:4713` and unix
-`/system_tmp/pulse/native`. Runtime state belongs in `/system_tmp/pulse`; the
-cookie/state directory is `/data/ps5wl/pulse`. It never enters PA system mode,
-drops privileges to a nonexistent `pulse` user, daemonizes or autospawns.
-**Both listeners allow anonymous access**; the TCP configuration additionally
-lists localhost and private LAN ranges. Anonymous mode is intentionally not a
-security boundary: deploy only on a trusted network, never expose port 4713
-to the Internet.
+The compositor starts one PA worker with `pthread_create` and immediately
+continues Wayland startup. Initialization, module loading, protocol handling
+and cleanup all run on that worker. PA's sink has its own IO thread, independent
+of GPU fences and the Wayland event loop. Both threads are in the foreground
+compositor process.
 
-## Output ownership
+The listeners are TCP **`0.0.0.0:4713`** and unix
+**`/system_tmp/pulse/native`**. State and persistent random machine identity live
+in `/data/ps5wl/pulse`; the server and native client share that identity. Both
+listeners intentionally allow anonymous access: use a trusted LAN only.
+Later LKL guests use `PULSE_SERVER=tcp:10.0.2.2:4713`.
 
-The user's initial background 1 kHz probe was **inaudible** despite successful
-sceAudioOut calls. Therefore `transport=ring` is the compiled default. PA's IO
-thread renders S16 stereo, 48 kHz, grain 256, with PA software volume. It sends
-an SHM_ANON fd over `/system_tmp/ps5wl-audio` to a **dedicated compositor audio
-thread**, independent of GPU/event-loop fences. `audio/ps5-audio-ring.h` is the
-SPSC acquire/release protocol. The consumer paces with blocking
-`sceAudioOutOutput` and outputs silence on underrun. Suspend disconnects the
-ring and closes the audio port; playback reconnects after a compositor restart.
-Shutdown closes the port and waits at most 500 ms before allowing LoadExec.
-P3 observed three immediately accepted grains before hardware pacing starts.
-The consumer prequeues four grains (three hardware slots plus the first
-blocking output); reported latency includes the three hardware grains.
+The direct sink renders **S16 stereo, 48 kHz, 256-frame grains**. PA handles
+mixing, resampling and software volume; AudioOut hardware volume stays at unity.
+Only the sink IO thread calls **Init/Open/SetVolume/Output/Close**. Output supplies
+the clock; a positive return of 256 means success. Suspending after three idle
+seconds closes the port on the same thread; new playback reopens it. Transient
+AudioOut failures are logged and retried on an interruptible timer.
 
-`transport=direct` remains an explicit module option for the background-context
-experiments, not the shipping default. ABI evidence: `probes/audio/main.c`
-(P1–P3); grain 256/S16 stereo at 48 kHz is accepted; positive Output return 256
-is success; other sample rates tested were rejected. Do not mistake successful
-API calls or a CPU-side ring log for sound from the speakers. App-focus/rest
-behaviour and final listening acceptance require separate user confirmation.
+Compositor stop sets an atomic request. A PA mainloop timer checks it at 20 ms
+intervals and unloads modules, disconnects streams and removes listeners. The
+Wayland thread waits at most 50 ten-millisecond intervals (approximately
+500 ms), then detaches a stuck PA worker rather than blocking teardown. Live
+PA state is never freed by the Wayland thread. A blocked AudioOut call keeps
+its port until the sink IO thread returns and closes it; no cross-thread Close
+or cancellation is used. The worker is once-per-process, including after a
+deadline. A native `pactl exit` stops embedded audio only, not the compositor.
+Normal compositor shutdown stops audio automatically.
 
-## Bounded hardware acceptance
+On host, set `PULSE_RUNTIME_PATH` to an existing private directory to place the
+unix socket at `$PULSE_RUNTIME_PATH/native`; otherwise PA follows its normal
+XDG runtime-path rules. TCP stays on 4713; only one test instance should own
+that port. The output is an upstream null sink named `ps5`.
 
-Obtain the console baton before any deployment. Build a bounded daemon:
+## Host evidence and regression checks
 
 ```sh
-env/run python3 deps/pulseaudio/build.py ps5 --test-seconds 120
-tools/ps5ctl ps
-tools/ps5ctl run build/ps5/pulseaudio-test-120/ps5wl-pulse.elf
-tools/ps5ctl logs --port 9639 --retry 30
+env/run python3 audio/test-host.py
+# Isolated prefix: all PA sources and the compositor instrumented, not just tests.
+env/run python3 deps/pulseaudio/build.py host --sanitize
+env/run env PS5WL_SANITIZE=true compositor/build.sh host
+env/run python3 audio/test-host.py --sanitize
 ```
 
-The normal compositor must be foreground for the ring output. From the PC,
-use pinned `paplay` with `PULSE_SERVER=tcp:192.168.3.211:4713` and the host PA
-library directories on `LD_LIBRARY_PATH`. Then run the native unix tone:
+The harness starts the **actual headless compositor**, checks PA readiness has
+the same PID and no child process, and runs real `pactl info` and `paplay` over
+both unix and TCP. It then stops the compositor with a continuous native stream
+active, requiring exit below one second, a clean worker and a removed unix
+socket. Three early-startup stop cycles cover initialization/stop overlap.
 
-```sh
-tools/ps5ctl run build/ps5/pulseaudio-test-120/ps5wl-pacat.elf
-tools/ps5ctl logs --port 9640 --retry 30
-```
+`audio/test-audio-lifecycle.c` also loads the **production direct sink** into a
+real PA core with an explicitly scripted host AudioOut ABI. It asserts all API
+calls use one IO thread and Close never overlaps Output. One run returns from
+Output normally; another holds Output through the shutdown deadline, then
+releases it and requires exactly one same-thread Close and clean PA cleanup.
+This model is not console AudioOut or firmware-safety proof.
 
-The client logs PA's actual `Negotiated SHM` / `Negotiated SHM type` verdict
-rather than assuming that a unix connection uses SHM. The native client is
-bounded to 30 seconds, and the daemon's acceptance watchdog requests graceful
-SIGTERM then has a last-resort payload `_exit`. Every payload logs `EXIT`.
-Recheck `ps5ctl ps` after the run; keep keepalive running and stop console
-operations if process listing fails. A clean normal daemon stop is native
-`pactl exit`. Bounded profiles have separate build/output directories and
-never replace the persistent `build/ps5/pulseaudio` launcher asset.
-LKL clients later use `PULSE_SERVER=tcp:10.0.2.2:4713`.
+The final ASan/UBSan run passed unix/TCP playback and active-stream shutdown in
+0.064 s (the normal host build took 0.031 s). The direct-sink fixture observed
+normal stop 0.131 s and held-Output stop 0.502 s, then clean same-thread Close.
+Logs:
 
-## Automated console verdict
+- `build/host/compositor[-sanitize]/acceptance-embedded-audio.log`
+- `build/host/compositor[-sanitize]/acceptance-early-stop-{0,1,2}.log`
+- `build/host/pulseaudio[-sanitize]/acceptance-direct-lifecycle.log`
 
-`build/ps5/evidence/audio/20261017T220755Z-pulse/` contains the bounded pixman
-run, with an unchanged resident installation:
+## Console acceptance — not run by this change
 
-- `tcp-info-9.log`: PC native protocol35, PA17.0, default sink `ps5`.
-- `daemon-9.log:85,122`: accepted the PC60-second stereo WAV and native
-  ten-second660Hz input. Both drains acknowledged; `:189` records `EXIT 0`
-  after `pactl exit`.
-- `native.log:8-13`: SHM negotiated **yes**, type **shared posix-shm**, playback
-  completed successfully and `EXIT 0`. Optional SRB-channel setup failed, but
-  named-SHM playback remained operational; it was not forced to copy mode.
-- `foreground.log:4848,5040`: successful sceAudioOutOutput counters11250 and
-  final11834 grains, both with **zero ring underruns** (about63.1seconds).
-  `:5680-5686` records VideoOut close0, direct-memory release0 and compositor
-  clean shutdown. This older diagnostic binary predates the common native
-  `EXIT` marker; the driver confirms child disappearance and result0.
-- `after-acceptance.log`: only expected resident keepalive105, installer88,
-  Payload Manager84 and elfldr82 remain; the owned demo was stopped first.
+No console action is part of host verification. A separately authorized,
+bounded check must follow `docs/PS5-DEV-GUIDE.md` §5:
 
-This proves automated TCP/unix playback through the foreground AudioOut
-consumer, not sound at the speakers. Listening, focus/rest, compositor-restart
-reconnection and installed-app autostart acceptance remain separate checks.
+1. Require healthy process/ShellUI baselines and no other AudioOut probe or
+   old standalone PA instance. Stop any receipt-owned old server gracefully;
+   never kill unrelated payloads. Build a compositor with a nonzero safety
+   deadline (`PS5WL_TEST_SECONDS=90 compositor/build.sh ps5`) and package that
+   exact artifact using the launcher. Do not deploy a separate PA server.
+2. Launch the foreground app once. Require successful GPU/Wayland startup and
+   `embedded PulseAudio 17.0 ready pid=...` on compositor log port 9530 with the
+   compositor PID. There must be no PA child/server payload or elfldr request.
+3. Require `pactl info` over TCP, then audible playback for at least 60 seconds
+   from a known tone while the same app stays foreground. Require successful
+   direct AudioOut Open and increasing `PS5 sink playing direct grains=...`
+   counters without API errors. A human must confirm actual speaker output;
+   API success is not sound proof.
+4. Run the native unix tone client and require successful protocol/SHM
+   negotiation (or its explicitly logged copy result) and audible output.
+   Native client logs remain on 9640; PA logs are now on 9530, not 9639.
+5. Arrange graceful compositor exit with a stream still active. Require
+   `audio: embedded PulseAudio exited rc=0`, no shutdown deadline, clean backend
+   teardown and LoadExec exit, disappearance of both listeners and no remaining
+   PA process. Check healthy process/ShellUI state afterward. Stop further
+   actions on any reset, missing log, health failure or AudioOut error.
 
+A passing bounded run does not establish focus/rest behaviour, arbitrary
+uptime safety, or the root cause of the historical crashes. Historical ring
+results in `probes/audio/RESULTS.md` are not evidence for this new architecture.

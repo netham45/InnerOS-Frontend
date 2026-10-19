@@ -30,12 +30,13 @@ env = dict(os.environ, PKG_CONFIG_PATH='',
            WLR_SCENE_DISABLE_DIRECT_SCANOUT='0' if direct_scanout else '1')
 env.pop('PKG_CONFIG_SYSROOT_DIR', None)
 flags = shlex.split(subprocess.check_output(['pkg-config', '--static', '--cflags', '--libs',
-                                           'wlroots-0.20', 'xkbcommon'], env=env, text=True))
+                                           'wlroots-0.20', 'xkbcommon', 'ps5wl-pulse'], env=env, text=True))
 command = ['clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefined',
            '-D_POSIX_C_SOURCE=200809L', '-DWLR_USE_UNSTABLE',
            '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(source / 'include'),
            str(ROOT / 'compositor/tests/vulkan-compositor.c'), str(OUT / 'vulkan-trampolines.c'),
-           '-o', str(OUT / 'vulkan-compositor'), *flags, '-ldl', '-lm',
+           str(ROOT / 'compositor/src/audio/audio.c'),
+           '-o', str(OUT / 'vulkan-compositor'), '-Wl,--start-group', *flags, '-Wl,--end-group', '-ldl', '-lm',
            '-Wl,-rpath,' + str(prefix / 'lib')]
 print('+', shlex.join(command), flush=True)
 subprocess.run(command, env=env, check=True)

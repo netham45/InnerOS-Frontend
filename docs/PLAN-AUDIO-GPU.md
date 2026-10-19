@@ -1,9 +1,9 @@
 # Plan: PulseAudio server and GPU rendering
 
-Status: proposal, 2026-10-17. Builds on `PLAN.md`, `gpu-server/PLAN.md` and
-`docs/PS5-DEV-GUIDE.md`. Research inputs (cited sources, inline below):
-agents `AudioResearch` and `GpuCompositionResearch`. Labels: **[UNVERIFIED]**
-means it needs a probe; **[INFERENCE]** means it is reasoning.
+Status: GPU proposal from 2026-10-17; audio placement updated 2026-10-19 to the
+embedded foreground implementation. Builds on `PLAN.md`, `gpu-server/PLAN.md`
+and `docs/PS5-DEV-GUIDE.md`. Research inputs: `AudioResearch` and
+`GpuCompositionResearch`. **[UNVERIFIED]** requires a probe; **[INFERENCE]** is reasoning.
 
 ## Goals
 
@@ -28,10 +28,10 @@ means it needs a probe; **[INFERENCE]** means it is reasoning.
 | Decision | Choice | Why |
 |---|---|---|
 | Server | **Upstream PulseAudio 17.0** (meson), minimal options | Full libpulse protocol compatibility (introspection, latency, stream flags). PipeWire's pulse layer offers no SHM and ignores cookies, and PipeWire passes eventfds between processes, which epoll-shim can't do on PS5. pulseaudio-rs is a Rust library with no shm and no PS5 Rust target. |
-| Process | **Separate plain payload `ps5wl-pulse.elf`**, autostarted by the compositor through elfldr (loopback 9021, no fork) | A crash can't take down the foreground app. PA code paths include fork (daemonize/autospawn), which is crash-class inside the app. |
-| Output | **New `module-ps5-sink`** (modelled on `module-null-sink`) | IO thread: `pa_rtpoll_run` (non-blocking) → `pa_sink_render_full(grain)` → blocking `sceAudioOutOutput`, which provides pacing. 48 kHz stereo, float or s16, grain 256 (5.3 ms). Port volume stays at 0 dB; PA does software volume. Close the port when the sink is suspended. |
-| Listeners | `module-native-protocol-unix socket=/system_tmp/pulse/native` and `module-native-protocol-tcp port=4713 auth-ip-acl=127.0.0.1;<LAN ranges>` with `auth-anonymous=1` (or a cookie in `/data/ps5wl/pulse/`) | As requested. TCP copies audio through the socket; unix can use SHM. |
-| Fallback | If `sceAudioOut` refuses a background payload: the sink pushes audio into an SHM_ANON ring passed over AF_UNIX to a small audio thread in the compositor, which owns `sceAudioOut`. | Keeps PA out of the app process either way. |
+| Process | **PA core and sink IO threads inside the foreground compositor** | Background API success was inaudible. The daemon entry point is not built or called: no fork, exec, autospawn or daemonize. |
+| Output | **`module-ps5-sink`**, modelled on `module-null-sink` | The sink IO thread owns Init/Open/SetVolume/Output/Close. S16 stereo at 48 kHz, grain 256. Blocking Output clocks playback; PA handles software volume. |
+| Listeners | Unix `/system_tmp/pulse/native` and TCP `0.0.0.0:4713`, anonymous access | Same native protocol, with unix SHM negotiation. Trusted LAN only. |
+| Lifecycle | Asynchronous startup; approximately 500 ms compositor stop deadline | A stuck worker retains its own state until return or LoadExec. The Wayland thread never closes its port. No interprocess audio ring, consumer or separate PA payload remains. |
 | LKL guests (later) | Guest `PULSE_SERVER=tcp:10.0.2.2:4713` through LKL's in-process libslirp | Needs no LKL changes (they're deferred). The supervisor connects from 127.0.0.1, which is already in the ACL. |
 
 Sources:
@@ -53,14 +53,16 @@ Sources:
   docs and every optional integration disabled (alsa, avahi, bluez, dbus, glib,
   gtk, systemd, udev, x11, orc, openssl, soxr, webrtc-aec, jack, lirc, oss,
   tcpwrap). Keep `-Dspeex=enabled`.
-- PS5 patches, under `deps/pulseaudio/patches/`:
-  1. Compiled-in defaults: no argv/env from elfldr, runtime dir `/system_tmp/pulse`, state/cookie dir `/data/ps5wl/pulse`, built-in `default.pa`.
-  2. User handling: skip `pa_drop_root`/`getpwnam` (no `pulse` user); never use system mode, which disables SHM.
-  3. `memfd` replaced by `shm_open(SHM_ANON)` with fd passing, the path proven on PS5 (only if probe P6 shows named shm doesn't work).
-  4. Either dlopen modules (`.so` linked through `cross/public-loader.dyn`) or a built-in module table for a single ELF. Probe P8 decides.
-  5. Relevant FreeBSD-port patches (`core-util`, `thread-posix`, `proplist-util`).
-- The `module-ps5-sink` source lives in `audio/module-ps5-sink.c`, built into the PA tree by patch.
-- Host build of the same pins: the sink is swapped for `module-null-sink`, for protocol and CI tests.
+- Common patches build static archives and the existing builtin preopen module
+  table. `audio/embedded.c` creates the PA core directly instead of entering
+  daemon main. PS5 patches retain measured libc/identity/native-credential fixes.
+- `audio/module-ps5-sink.c` is the only hardware output owner. The host builds
+  upstream `module-null-sink.c` under the same builtin module name.
+- `ps5wl-pulse.pc` exposes the static dependency to the compositor. The launcher
+  bundles only the compositor, not a second audio server.
+- Host acceptance runs the actual headless compositor and real unix/TCP clients;
+  an isolated fully instrumented PA/compositor build supplies ASan/UBSan coverage.
+  See `deps/pulseaudio/README.md` for the commands and remaining console checklist.
 
 ### A.3 Console probes (bounded plain payloads; low risk; in order)
 
@@ -75,8 +77,8 @@ Sources:
 | P7 | TCP listen on `0.0.0.0:4713` from a payload; reachable from the LAN PC. | `nc` from the PC connects. |
 | P8 | `dlopen` of a module `.so` stored under `/data` from a payload. | Symbol resolves and runs. |
 
-If P1 fails in the background case, use the A.1 fallback (audio thread in the
-compositor). Probe it inside the foreground app the same bounded way.
+The background P1 user report was inaudible despite successful API calls.
+The current implementation therefore places PA itself in the foreground app.
 
 ### A.4 Milestones
 
@@ -84,9 +86,9 @@ compositor). Probe it inside the foreground app the same bounded way.
 |---|---|---|
 | A0 | Probes P1–P8 | `probes/audio/RESULTS.md` with verdicts |
 | A1 | PA + deps build for host and PS5 (`make pulse-ps5`) | Clean builds; host PA with null sink passes `pactl info` and `paplay` over unix and TCP |
-| A2 | `module-ps5-sink` | On the console, `ps5wl-pulse.elf` plays a tone from the PC: `PULSE_SERVER=tcp:<ps5>:4713 paplay test.wav` audible, no underruns logged over 60 s |
-| A3 | Local unix socket and a native client | `ps5wl-pacat` / tone client payload plays through `/system_tmp/pulse/native`; logs show SHM in use (or the documented copy fallback) |
-| A4 | Lifecycle | The compositor autostarts the PA payload if it isn't already running (socket probe). PA survives app restarts. A clean stop path exists. Audio pauses or recovers across app suspend and rest mode per P4. |
+| A2 | `module-ps5-sink` | Foreground compositor plays a PC tone audibly with increasing direct Output counters and no AudioOut errors; console acceptance pending |
+| A3 | Local unix socket and a native client | `ps5wl-pacat` plays through `/system_tmp/pulse/native`; logs show negotiated SHM or an explicit copy result |
+| A4 | Lifecycle | No server process/autostart. Async startup; bounded shutdown with active playback; IO-thread Close. Host checks pass; focus/rest and console acceptance remain pending |
 | A5 | Docs | README and `docs/PS5-DEV-GUIDE.md` sections on audio. LKL instructions: `PULSE_SERVER=tcp:10.0.2.2:4713`. |
 
 ## Part B — GPU rendering

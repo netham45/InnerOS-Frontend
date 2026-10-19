@@ -7,9 +7,9 @@ wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c', 'src/audio/audio.c', 'src/audio/launch.c']
+sources = ['src/ps5wl.c', 'src/audio/audio.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('threads')]
-includes = [include_directories('../audio')]
+includes = []
 if meson.is_cross_build()
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
@@ -52,7 +52,7 @@ if meson.is_cross_build()
   endforeach
 endif
 executable('ps5wl', sources, include_directories: includes,
-  dependencies: deps, install: true)
+  dependencies: deps + [dependency('ps5wl-pulse', static: true)], install: true)
 if meson.is_cross_build()
   foreach stage : [1, 2]
     executable('ps5wl-scanout-e' + stage.to_string(),
