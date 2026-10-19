@@ -840,3 +840,80 @@ console health or safe foreground-app cleanup. No crash cause is established.
 
 Command results and exact observed installer lines are recorded in
 `build/ps5/evidence/audio/embedded-foreground-20261019-attempt.log`.
+
+## Embedded foreground listening retry —2026-10-19: audible PASS
+
+**The user heard both tones:440Hz/60s over TCP and660Hz/10s through the native
+unix client.** Main relayed each human listening verdict while the foreground
+Wayland app remained running. This is positive speaker-output evidence for
+PulseAudio embedded in the foreground compositor, not merely AudioOut API
+success. It does not retroactively validate the historical background daemon.
+
+After the preceding blocked attempt, Main reported console reboot/recovery and
+launcher rebuild at64b90a1 (pre-exec ptrace deadlock fix, unique SceSysCore match,
+and stage logging). Main explicitly renewed launch authorization with the user
+listening. The baseline `ps` succeeded with only pldmgr84 and elfldr82 as payload
+infrastructure; ShellUI59 was present. The rebuilt shipping installer and
+`ps5wl-launch-test.elf` were the only initial deployments; no keepalive,
+diagnostic launcher or standalone PA server was launched.
+
+Installer86 reached register0/install0/ready. Full9580 stage logs show parent54,
+child88 attached before exec, exec stop, signed-entry initialization, inherited
+budget syscall, ELF injection, launch return0x19, and foreground result pid88.
+Compositor9530 showed successful VideoOut/Vulkan/Wayland startup, demo89
+autostart, and:
+
+```text
+[136270 ms] ps5wl-compositor: embedded PulseAudio 17.0 ready pid=88 unix=/system_tmp/pulse/native TCP=0.0.0.0:4713
+```
+
+Both native protocol modules loaded in that same compositor PID. Host clients
+ran through `env/run` with `LD_LIBRARY_PATH=build/host/sysroot/lib`:
+
+```sh
+env/run env LD_LIBRARY_PATH=build/host/sysroot/lib \
+  build/host/sysroot/bin/pactl --server=tcp:192.168.3.211:4713 info
+env/run env LD_LIBRARY_PATH=build/host/sysroot/lib \
+  build/host/sysroot/bin/paplay --server=tcp:192.168.3.211:4713 \
+  build/ps5/evidence/audio/pulse-440hz-60s.wav
+```
+
+`pactl` exited0: PA17.0, protocol35, default sink`ps5`,
+S16LE/stereo/48kHz. `paplay` completed successfully without output. Its server
+input existed from146391ms to206470ms (60.079s); the host job tool reported
+55.61s wall time. Main received the playing cue immediately after launch and
+relayed that the user **heard the440Hz tone**.
+
+The direct sink opened port`0x20000000` at48kHz with256-frame grains, suspended
+after initial idle, and reopened for playback. Its successful Output counters
+increased from`grains=1 output=256` to`grains=11250 output=256`. No AudioOut API
+error was observed in the captured compositor log. The Open result is the
+positive returned handle, not a separately logged numeric zero return.
+
+Main then authorized one native client run. A fresh `ps` succeeded before
+`tools/ps5ctl run build/ps5/pulseaudio/ps5wl-pacat.elf`. Its9640 log explicitly
+recorded remote/local protocol35, `Negotiated SHM: no`, and
+`Negotiated SHM type: private`: **copy-path success, not SHM success**.
+Home-directory/cookie lookup warnings preceded the successful anonymous
+connection. Native660Hz playback started at233133ms and ended at245517ms with
+`result=0 error=none` and `EXIT 0`. Main received its playing cue and relayed
+that the user **heard the660Hz unix-socket tone too**.
+
+Main then explicitly superseded the planned shipping close: **leave the app
+running for the user**. No close helper was run. Final `ps` succeeded with
+compositor88 (300.3MiB), demo89 (12.8MiB), installer86 (61.2MiB),
+pldmgr84/elfldr82 and unchanged ShellUI59. Native client and trigger were absent;
+no standalone PA or keepalive remained. Host log observers were stopped after
+capture without stopping the console app. Graceful active-stream teardown,
+listener removal, focus/rest behavior and arbitrary-uptime safety were **not
+tested** by this listening run.
+
+Evidence under `build/ps5/evidence/audio/`:
+
+- `embedded-foreground-20261019-retry-installer.log`: full9580 launch stages.
+- `embedded-foreground-20261019-retry-compositor.log`:9530 startup, TCP/unix
+  streams, direct sink Open/reopen and increasing Output counters.
+- `embedded-foreground-20261019-retry-pactl.log`: exact protocol/server info.
+- `embedded-foreground-20261019-retry-native.log`:9640 negotiation and EXIT0.
+- `embedded-foreground-20261019-retry-summary.log`: commands, human verdicts,
+  successful before/after process snapshots and leave-running instruction.
