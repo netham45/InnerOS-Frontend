@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run one wakecheck case on the PS5 through ps5/console.py only (never ps5ctl upload/run/launch).
 
-usage: run.py {state|sys|big} EVIDENCE_DIR  (state = read-only stat check of /data/ps5wl and /system_ex/app/PSWL00002)
+usage: run.py {state|sys|big|bigsend} EVIDENCE_DIR  (state = read-only stat check of /data/ps5wl and /system_ex/app/PSWL00002)
   sys : S->S control. waiter-sys payload, then sender payload.
+  bigsend : BigApp->S (case B): driverb injects the BigApp sender (creates the shm, listens), then the system waiter payload connects.
   big : S->BigApp. driver payload (launcher diagnostic driver; hbldr_launch injects the BigApp waiter), then sender payload.
 Refuses unless `console.py ps` shows the idle baseline (80/81 processes, no payload). Prints the final ps.
 Both sides bound themselves (watchdog 110 s); this script never kills anything. If the BigApp is still present at the end it
@@ -65,21 +66,27 @@ def main():
         p = baseline('after')
         print('FINAL ps count', len(p), 'BASELINE' if len(p) in IDLE else 'NOT BASELINE')
         return
-    waiter = 'lklfb-wakecheck-driver.elf' if case == 'big' else 'lklfb-wakecheck-waiter-sys.elf'
-    for name in (waiter, 'lklfb-wakecheck-sender.elf'):
+    # (first ELF, its log port/file, driver log?, second ELF, its log port/file)
+    plan = {
+        'sys':     ('lklfb-wakecheck-waiter-sys.elf', 9541, 'waiter.log', False, 'lklfb-wakecheck-sender.elf', 9542, 'sender.log'),
+        'big':     ('lklfb-wakecheck-driver.elf',     9541, 'waiter.log', True,  'lklfb-wakecheck-sender.elf', 9542, 'sender.log'),
+        'bigsend': ('lklfb-wakecheck-driverb.elf',    9542, 'sender.log', True,  'lklfb-wakecheck-waiter-sysc.elf', 9541, 'waiter.log'),
+    }
+    first, p1, f1, driver, second, p2, f2 = plan[case]
+    for name in (first, second):
         con('upload', str(BUILD / name), '--name', name)
     host = subprocess.run(['python3', '-c', 'import console;print(console.Client().host)'], capture_output=True, text=True,
                           cwd=CONSOLE.parent).stdout.strip()
     logs = []
-    if case == 'big':
+    if driver:
         logs.append(collector(9586, ev / 'driver.log', 200))
-    logs.append(collector(9541, ev / 'waiter.log', 200))
-    con('launch', waiter)
-    if not wait_for(ev / 'waiter.log', 'READY', 120):
-        print('waiter never reported READY; leaving everything to its own watchdog (110 s)')
+    logs.append(collector(p1, ev / f1, 200))
+    con('launch', first)
+    if not wait_for(ev / f1, 'READY', 120):
+        print('first side never reported READY; leaving everything to its own watchdog')
         sys.exit(2)
-    logs.append(collector(9542, ev / 'sender.log', 200))
-    con('launch', 'lklfb-wakecheck-sender.elf')
+    logs.append(collector(p2, ev / f2, 200))
+    con('launch', second)
     r = subprocess.run(['python3', str(REPORT), 'pull', host, str(ev)], capture_output=True, text=True)
     print(r.stdout, r.stderr)
     for l in logs:

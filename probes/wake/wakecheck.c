@@ -51,18 +51,30 @@ static const char wc_marker[] __attribute__((used)) = "lklfb-wakecheck";
 #define WC_RENDEZVOUS_S 45
 #define WC_STOP UINT64_MAX
 
+/* Wake direction (WC_SENDER wakes, WC_WAITER sleeps) is independent of who creates the shm object and listens on the socket
+ * (the listener, default = the waiter).  Case B (BigApp wakes a system thread) keeps the BigApp as the shm creator, the
+ * direction proven on the console: -DWC_SENDER -DWC_LISTENER -DWC_BIGAPP, with the system waiter -DWC_CONNECTOR. */
+#if (defined(WC_WAITER) && !defined(WC_CONNECTOR)) || (defined(WC_SENDER) && defined(WC_LISTENER))
+#define WC_IS_LISTENER 1
+#endif
 #ifdef WC_SENDER
-#define WC_ROLE "sender"
 #define WC_LOGPORT 9542
 #define WC_DUMPPORT 9544
-#elif defined(WC_BIGAPP)
-#define WC_ROLE "waiter-big"
+#ifdef WC_BIGAPP
+#define WC_ROLE "sender-big"
+#else
+#define WC_ROLE "sender"
+#endif
+#else
 #define WC_LOGPORT 9541
 #define WC_DUMPPORT 9543
+#ifdef WC_BIGAPP
+#define WC_ROLE "waiter-big"
+#elif defined(WC_CONNECTOR)
+#define WC_ROLE "waiter-sysc"
 #else
 #define WC_ROLE "waiter-sys"
-#define WC_LOGPORT 9541
-#define WC_DUMPPORT 9543
+#endif
 #endif
 
 struct ps5_app_info { uint32_t app_id; uint64_t unknown1; char title_id[14]; char unknown2[0x3c]; };
@@ -152,7 +164,7 @@ static int full(int fd, void *p, size_t n, int sending) {
     }
     return 0;
 }
-#ifdef WC_WAITER
+#ifdef WC_IS_LISTENER
 static int sendfd(int s, int fd, uint64_t magic) {
     char control[CMSG_SPACE(sizeof(int))] = {0};
     struct iovec i = { &magic, sizeof(magic) };
@@ -163,7 +175,7 @@ static int sendfd(int s, int fd, uint64_t magic) {
     return sendmsg(s, &m, 0) == (ssize_t)sizeof(magic) ? 0 : -1;
 }
 #endif
-#ifdef WC_SENDER
+#ifndef WC_IS_LISTENER
 static int recvfd(int s) {
     char control[CMSG_SPACE(sizeof(int))] = {0};
     uint64_t magic = 0;
@@ -226,20 +238,20 @@ static int dump(const char *summary_name, size_t phase_bytes[2], size_t rec_size
     return c >= 0 ? 0 : -1;
 }
 
-#ifdef WC_WAITER
-static int setup_waiter(void) {
+#ifdef WC_IS_LISTENER
+static int setup_listener(void) {
     int fd = shm_open(SHM_ANON, O_RDWR, 0600);
     if (fd < 0 || ftruncate(fd, WC_PAGE)) { ps5log("FAIL shm create errno=%d", errno); return -1; }
     sh = mmap(NULL, WC_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (sh == MAP_FAILED) { ps5log("FAIL shm map errno=%d", errno); return -1; }
     memset(sh, 0, sizeof(*sh));
-    ps5log("SHM waiter size=%lu fd=%d map=%p prot=RW flags=MAP_SHARED struct=%zu", WC_PAGE, fd, (void *)sh, sizeof(*sh));
+    ps5log("SHM listener size=%lu fd=%d map=%p prot=RW flags=MAP_SHARED struct=%zu", WC_PAGE, fd, (void *)sh, sizeof(*sh));
     unlink(WC_SOCK);
     int l = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un a = { .sun_len = sizeof(a), .sun_family = AF_UNIX };
     strcpy(a.sun_path, WC_SOCK);
     if (l < 0 || bind(l, (void *)&a, sizeof(a)) || listen(l, 1)) { ps5log("FAIL listen errno=%d", errno); return -1; }
-    ps5log("READY waiting for sender on %s (%d s kernel timeout)", WC_SOCK, WC_RENDEZVOUS_S);
+    ps5log("READY waiting for peer on %s (%d s kernel timeout)", WC_SOCK, WC_RENDEZVOUS_S);
     set_timeout(l, SO_RCVTIMEO, (long)WC_RENDEZVOUS_S * 1000000000L);
     sock = accept(l, NULL, NULL);
     close(l);
@@ -247,10 +259,29 @@ static int setup_waiter(void) {
     if (sock < 0) { ps5log("FAIL accept errno=%d", errno); return -1; }
     if (sendfd(sock, fd, 0x77616b6563686b31ULL)) { ps5log("FAIL sendfd errno=%d", errno); return -1; }
     close(fd);
-    ps5log("CONNECTED sender fd sent");
+    ps5log("CONNECTED peer, fd sent");
     return dump_open();
 }
 
+#else
+static int setup_connector(void) {
+    sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = { .sun_len = sizeof(a), .sun_family = AF_UNIX };
+    strcpy(a.sun_path, WC_SOCK);
+    if (sock < 0 || connect(sock, (void *)&a, sizeof(a))) { ps5log("FAIL connect %s errno=%d", WC_SOCK, errno); return -1; }
+    set_timeout(sock, SO_RCVTIMEO, (long)WC_RENDEZVOUS_S * 1000000000L);
+    int fd = recvfd(sock);
+    if (fd < 0) { ps5log("FAIL recvfd errno=%d", errno); return -1; }
+    sh = mmap(NULL, WC_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (sh == MAP_FAILED) { ps5log("FAIL shm map errno=%d", errno); return -1; }
+    ps5log("SHM connector size=%lu fd=%d map=%p prot=RW flags=MAP_SHARED", WC_PAGE, fd, (void *)sh);
+    close(fd);
+    return dump_open();
+}
+
+#endif
+
+#ifdef WC_WAITER
 static int run_waiter(void) {
     size_t iters = WC_ITERS;
     struct wrec *w[2] = { calloc(iters, sizeof(**w)), calloc(iters, sizeof(**w)) };
@@ -336,21 +367,6 @@ phase1_end:
 #endif
 
 #ifdef WC_SENDER
-static int setup_sender(void) {
-    sock = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un a = { .sun_len = sizeof(a), .sun_family = AF_UNIX };
-    strcpy(a.sun_path, WC_SOCK);
-    if (sock < 0 || connect(sock, (void *)&a, sizeof(a))) { ps5log("FAIL connect %s errno=%d", WC_SOCK, errno); return -1; }
-    set_timeout(sock, SO_RCVTIMEO, (long)WC_RENDEZVOUS_S * 1000000000L);
-    int fd = recvfd(sock);
-    if (fd < 0) { ps5log("FAIL recvfd errno=%d", errno); return -1; }
-    sh = mmap(NULL, WC_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (sh == MAP_FAILED) { ps5log("FAIL shm map errno=%d", errno); return -1; }
-    ps5log("SHM sender size=%lu fd=%d map=%p prot=RW flags=MAP_SHARED", WC_PAGE, fd, (void *)sh);
-    close(fd);
-    return dump_open();
-}
-
 static void pace(void) { struct timespec t = { 0, WC_PACE_NS }; nanosleep(&t, NULL); }
 
 static int run_sender(void) {
@@ -446,10 +462,15 @@ int main(void) {
     uint64_t t0 = tsc(), m0 = mono_ns();
     ps5log("CLOCK tsc0=%llu mono0_ns=%llu", (unsigned long long)t0, (unsigned long long)m0);
     int rc;
-#ifdef WC_WAITER
-    rc = setup_waiter() ? -1 : run_waiter();
+#ifdef WC_IS_LISTENER
+    int setup = setup_listener();
 #else
-    rc = setup_sender() ? -1 : run_sender();
+    int setup = setup_connector();
+#endif
+#ifdef WC_WAITER
+    rc = setup ? -1 : run_waiter();
+#else
+    rc = setup ? -1 : run_sender();
 #endif
     uint64_t t1 = tsc(), m1 = mono_ns();
     ps5log("CLOCK tsc1=%llu mono1_ns=%llu tsc_hz_est=%.0f", (unsigned long long)t1, (unsigned long long)m1,
