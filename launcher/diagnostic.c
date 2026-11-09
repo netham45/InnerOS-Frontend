@@ -3,6 +3,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <ps5/kernel.h>
@@ -17,6 +18,8 @@ extern const unsigned char diagnostic_payload[], diagnostic_payload_end[];
 int sceUserServiceInitialize(void *param);
 
 static int stage(char *path) {
+ /* /data/ps5wl is created by the installer; a console without the installed launcher lacks it (mkstemp ENOENT). */
+ if(mkdir("/data/ps5wl",0755) && errno!=EEXIST) return -1;
  int fd=mkstemp(path);
  if(fd<0) return -1;
  const unsigned char *data=diagnostic_payload;
