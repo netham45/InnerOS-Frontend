@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one wakecheck case on the PS5 through ps5/console.py only (never ps5ctl upload/run/launch).
 
-usage: run.py {sys|big} EVIDENCE_DIR
+usage: run.py {state|sys|big} EVIDENCE_DIR  (state = read-only stat check of /data/ps5wl and /system_ex/app/PSWL00002)
   sys : S->S control. waiter-sys payload, then sender payload.
   big : S->BigApp. driver payload (launcher diagnostic driver; hbldr_launch injects the BigApp waiter), then sender payload.
 Refuses unless `console.py ps` shows the idle baseline (80/81 processes, no payload). Prints the final ps.
@@ -54,6 +54,17 @@ def main():
     p = baseline('before')
     if len(p) not in IDLE or any(x['name'].startswith(('lklfb', 'linux-', 'ps5wl')) or x['name'] == 'payload.elf' for x in p):
         raise SystemExit('refusing: console is not at the idle baseline')
+    if case == 'state':
+        # Read-only stat() of /data/ps5wl and the fake BigApp title dir (launcher/state.c); decides whether 'big' would write /system_ex.
+        con('upload', str(BUILD / 'lklfb-wakecheck-state.elf'), '--name', 'lklfb-wakecheck-state.elf')
+        l = collector(9584, ev / 'state.log', 60)
+        con('launch', 'lklfb-wakecheck-state.elf')
+        l.wait(timeout=70)
+        print((ev / 'state.log').read_text())
+        time.sleep(12)
+        p = baseline('after')
+        print('FINAL ps count', len(p), 'BASELINE' if len(p) in IDLE else 'NOT BASELINE')
+        return
     waiter = 'lklfb-wakecheck-driver.elf' if case == 'big' else 'lklfb-wakecheck-waiter-sys.elf'
     for name in (waiter, 'lklfb-wakecheck-sender.elf'):
         con('upload', str(BUILD / name), '--name', name)
