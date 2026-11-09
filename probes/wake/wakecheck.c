@@ -46,7 +46,8 @@ static const char wc_marker[] __attribute__((used)) = "lklfb-wakecheck";
 #define WC_PACE_NS 2000000L       /* sender sleeps 2 ms between iterations: waiter is truly blocked */
 #define WC_WAITER_TIMEOUT_NS 50000000L
 #define WC_REPLY_TIMEOUT_NS 200000000L
-#define WC_WATCHDOG_S 110
+#define WC_WATCHDOG_S 85
+#define WC_HARD_S 25
 #define WC_RENDEZVOUS_S 45
 #define WC_STOP UINT64_MAX
 
@@ -103,6 +104,13 @@ static long umtx_op(void *addr, int op, unsigned long val, long timeout_ns) {
     return bad ? -r : r;
 }
 
+/* Direct (non-ring) breadcrumbs: written by write()/send() on the log sockets, so they survive a stuck ps5log. */
+static volatile size_t progress_phase, progress_iter;
+static void crumb(const char *fmt, size_t a, size_t b) {
+    char line[96];
+    int n = snprintf(line, sizeof(line), fmt, a, b);
+    if (n > 0) ps5log_emergency_write(line, (size_t)n);
+}
 static void terminate(int status) {
     char line[32];
     int n = snprintf(line, sizeof(line), "EXIT %d\n", status);
@@ -116,7 +124,20 @@ static void terminate(int status) {
     _exit(status);
 #endif
 }
-static void watchdog(int sig) { (void)sig; terminate(124); }
+static volatile sig_atomic_t abort_run;
+/* Soft stop first (loops see abort_run within one bounded wait, partial records are still served), hard exit later. */
+static void watchdog(int sig) {
+    (void)sig;
+    if (!abort_run) {
+        static const char line[] = "WATCHDOG soft stop: aborting the run, serving partial records\n";
+        abort_run = 1;
+        ps5log_emergency_write(line, sizeof(line) - 1);
+        crumb("WATCHDOG progress phase=%zu iter=%zu\n", progress_phase, progress_iter);
+        alarm(WC_HARD_S);
+        return;
+    }
+    terminate(124);
+}
 
 static void set_timeout(int fd, int which, long ns) {
     struct timeval tv = { ns / 1000000000L, (ns % 1000000000L) / 1000 };
@@ -171,17 +192,24 @@ static void describe(void) {
     ps5log("INFO thread priority/policy not read (no rtprio call by design): UNKNOWN");
 }
 
-static int dump(const char *summary_name, size_t phase_bytes[2], size_t rec_size) {
-    /* One TCP pull of the raw records, then exit: blocking accept with a kernel timeout, no loop. */
+static int dump_listener = -1;
+/* Bound before the run so a pull can connect early (kernel backlog); records are served once at the end. */
+static int dump_open(void) {
     int l = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = { .sin_len = sizeof(a), .sin_family = AF_INET, .sin_port = htons(WC_DUMPPORT),
         .sin_addr.s_addr = htonl(INADDR_ANY) };
     int one = 1;
     if (l < 0) return -1;
     setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (bind(l, (void *)&a, sizeof(a)) || listen(l, 1)) { close(l); return -1; }
-    ps5log("DUMP %s listening tcp port %d record_size=%zu phase1_bytes=%zu phase2_bytes=%zu",
-        summary_name, WC_DUMPPORT, rec_size, phase_bytes[0], phase_bytes[1]);
+    if (bind(l, (void *)&a, sizeof(a)) || listen(l, 1)) { ps5log("FAIL dump listen errno=%d", errno); close(l); return -1; }
+    dump_listener = l;
+    ps5log("DUMP listening tcp port %d", WC_DUMPPORT);
+    return 0;
+}
+static int dump(const char *summary_name, size_t phase_bytes[2], size_t rec_size) {
+    int l = dump_listener;
+    if (l < 0) return -1;
+    ps5log("DUMP %s record_size=%zu phase1_bytes=%zu phase2_bytes=%zu", summary_name, rec_size, phase_bytes[0], phase_bytes[1]);
     set_timeout(l, SO_RCVTIMEO, (long)WC_RENDEZVOUS_S * 1000000000L);
     int c = accept(l, NULL, NULL);
     if (c >= 0) {
@@ -220,7 +248,7 @@ static int setup_waiter(void) {
     if (sendfd(sock, fd, 0x77616b6563686b31ULL)) { ps5log("FAIL sendfd errno=%d", errno); return -1; }
     close(fd);
     ps5log("CONNECTED sender fd sent");
-    return 0;
+    return dump_open();
 }
 
 static int run_waiter(void) {
@@ -231,8 +259,11 @@ static int run_waiter(void) {
     size_t done[2] = {0, 0}, lost = 0, late = 0;
     uint64_t deadline = mono_ns() + 90ULL * 1000000000ULL;
     /* Phase 1: shared-umtx wakes. */
-    for (size_t i = 0; i < iters; i++) {
+    progress_phase = 1;
+    for (size_t i = 0; i < iters && !abort_run; i++) {
         struct wrec *r = &w[0][i];
+        progress_iter = i;
+        if (i % 500 == 0) crumb("W p1 i=%zu (%zu)\n", i, 0);
         for (;;) {
             r->seq0 = atomic_load_explicit(&sh->fwd_seq, memory_order_acquire);
             atomic_fetch_add_explicit(&sh->fwd_sleepers, 1, memory_order_seq_cst);
@@ -249,7 +280,7 @@ static int run_waiter(void) {
             r->cpu = cpu_now();
             if (r->seq1 != r->seq0) break;
             r->timeouts++;
-            if (mono_ns() > deadline) { ps5log("FAIL waiter deadline in phase 1 iter %zu", i); return -1; }
+            if (abort_run || mono_ns() > deadline) { crumb("W p1 stopped at i=%zu (%zu)\n", i, 0); goto phase1_end; }
         }
         r->sender_iter = (uint32_t)sh->m_iter;
         if (sh->m_iter == WC_STOP) { iters = i; break; }
@@ -264,12 +295,17 @@ static int run_waiter(void) {
         r->t_rep_ret = tsc();
         done[0] = i + 1;
     }
+phase1_end:
+    crumb("W p1 done observed=%zu (%zu)\n", done[0], 0);
     ps5log("PHASE1 umtx waiter observed=%zu timeout_wakes(candidate lost)=%zu late_or_retried=%zu", done[0], lost, late);
     /* Phase 2: socket wake. */
     set_timeout(sock, SO_RCVTIMEO, WC_REPLY_TIMEOUT_NS);
     size_t got = 0;
-    for (size_t i = 0; i < (size_t)WC_ITERS; i++) {
+    progress_phase = 2;
+    for (size_t i = 0; i < (size_t)WC_ITERS && !abort_run; i++) {
         struct wrec *r = &w[1][i];
+        progress_iter = i;
+        if (i % 500 == 0) crumb("W p2 i=%zu (%zu)\n", i, 0);
         struct msg m;
         r->t_arm = tsc();
         r->t_entry = r->t_arm;
@@ -312,7 +348,7 @@ static int setup_sender(void) {
     if (sh == MAP_FAILED) { ps5log("FAIL shm map errno=%d", errno); return -1; }
     ps5log("SHM sender size=%lu fd=%d map=%p prot=RW flags=MAP_SHARED", WC_PAGE, fd, (void *)sh);
     close(fd);
-    return 0;
+    return dump_open();
 }
 
 static void pace(void) { struct timespec t = { 0, WC_PACE_NS }; nanosleep(&t, NULL); }
@@ -324,8 +360,11 @@ static int run_sender(void) {
     records[0] = (void *)s[0]; records[1] = (void *)s[1];
     size_t sent[2] = {0, 0}, replied[2] = {0, 0}, wakes_issued = 0;
     /* Phase 1. */
-    for (size_t i = 0; i < iters; i++) {
+    progress_phase = 1;
+    for (size_t i = 0; i < iters && !abort_run; i++) {
         struct srec *r = &s[0][i];
+        progress_iter = i;
+        if (i % 500 == 0) crumb("S p1 i=%zu (%zu)\n", i, 0);
         pace();
         uint32_t rseq = atomic_load_explicit(&sh->rev_seq, memory_order_acquire);
         r->wake_n = (i & 1) ? (uint32_t)INT_MAX : 1u;
@@ -349,12 +388,13 @@ static int run_sender(void) {
                 continue;
             }
             uint64_t now = mono_ns();
-            if (now >= end) { r->reply_timeouts++; break; }
+            if (abort_run || now >= end) { r->reply_timeouts++; break; }
             r->reply_wait_rc = (int32_t)umtx_op((void *)&sh->rev_seq, UMTX_OP_WAIT_UINT, rseq, (long)(end - now));
         }
         atomic_fetch_sub_explicit(&sh->rev_sleepers, 1, memory_order_seq_cst);
         if (r->reply_ok) replied[0]++;
     }
+    crumb("S p1 done sent=%zu replied=%zu\n", sent[0], replied[0]);
     ps5log("PHASE1 umtx sender sent=%zu wakes_issued=%zu replied=%zu", sent[0], wakes_issued, replied[0]);
     /* Stop marker for the waiter's umtx phase. */
     pace();
@@ -364,8 +404,11 @@ static int run_sender(void) {
     if (atomic_load_explicit(&sh->fwd_sleepers, memory_order_relaxed)) (void)umtx_op((void *)&sh->fwd_seq, UMTX_OP_WAKE, INT_MAX, 0);
     /* Phase 2: socket. */
     set_timeout(sock, SO_RCVTIMEO, WC_REPLY_TIMEOUT_NS);
-    for (size_t i = 0; i < iters; i++) {
+    progress_phase = 2;
+    for (size_t i = 0; i < iters && !abort_run; i++) {
         struct srec *r = &s[1][i];
+        progress_iter = i;
+        if (i % 500 == 0) crumb("S p2 i=%zu (%zu)\n", i, 0);
         pace();
         struct msg m = { i, 0 };
         r->t_pub = tsc();

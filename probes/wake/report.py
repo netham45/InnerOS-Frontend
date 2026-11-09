@@ -27,7 +27,7 @@ def pull(host, port, out, tries=60):
     else:
         raise SystemExit(f'cannot connect {host}:{port}: {last}')
     data = bytearray()
-    s.settimeout(60)
+    s.settimeout(150)
     while True:
         b = s.recv(65536)
         if not b:
