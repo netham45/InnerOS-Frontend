@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,10 +28,12 @@ struct sync { uint64_t value; bool live; };
 struct point { uint32_t id; uint64_t value; };
 struct pending { struct pending *next; uint64_t fence; unsigned count; struct point points[]; };
 struct waiting { struct waiting *next; int readfd, writefd; uint64_t deadline; bool any; unsigned count; struct point points[]; };
+/* The shared-memory object behind a resource of this connection (an own blob or an import), by identity: the compositor resolves a linux-dmabuf descriptor with it (S2). */
+struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
 struct client {
     struct client *next;
     int fd;
-    uint32_t ctx, resource, sync_count;
+    uint32_t ctx, resources, sync_count;       /* resources: live resources of this connection (own blobs + imports), bounded by LIMIT */
     uint64_t fence;
     char name[256];
     bool created, version;
@@ -38,6 +41,7 @@ struct client {
     struct sync syncs[LIMIT];
     struct pending *pending;
     struct waiting *waiting;
+    struct owned *owned;                       /* guarded by c->mutex */
     unsigned pending_count, waiting_count;
 };
 static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -95,6 +99,31 @@ static bool send_fd(struct client *c, int fd)
     return n == 1;
 }
 static uint64_t u64(const uint32_t *p) { return p[0] | ((uint64_t)p[1] << 32); }
+/* The descriptor message of S1's RESOURCE_IMPORT: ONE data byte in its own message carrying ONE SCM_RIGHTS descriptor.  Returns the descriptor or -1; every other descriptor that
+ * arrives with it is closed.  Waits at most 3 s (the client sends it right behind the command). */
+static int recv_fd(struct client *c)
+{
+    struct pollfd pfd = {c->fd, POLLIN, 0};
+    int ready;
+    do { ready = poll(&pfd, 1, 3000); } while (ready < 0 && errno == EINTR);
+    if (ready <= 0) return -1;
+    char byte, control[CMSG_SPACE(sizeof(int) * 8)];
+    struct iovec iov = { &byte, 1 };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
+    ssize_t n;
+    do { n = recvmsg(c->fd, &msg, 0); } while (n < 0 && errno == EINTR);
+    int fd = -1;
+    if (n == 1 && !(msg.msg_flags & MSG_CTRUNC))
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+            size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t i = 0; i < count; i++) {
+                int got; memcpy(&got, CMSG_DATA(cm) + i * sizeof(int), sizeof(got));
+                if (fd < 0) { fd = got; fcntl(fd, F_SETFD, FD_CLOEXEC); } else close(got);
+            }
+        }
+    return fd;
+}
 static bool valid_sync(struct client *c, uint32_t id) { return id && id < c->sync_count && c->syncs[id].live; }
 static void check_waits(struct client *c)
 {
@@ -169,6 +198,24 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
     }
     return true;
 }
+static void owned_add(struct client *c, uint32_t id, int fd)
+{
+    struct stat st;
+    struct owned *o = fstat(fd, &st) ? NULL : calloc(1, sizeof(*o));
+    if (!o) return;                            /* without an entry the resource is simply not waited for */
+    o->id = id; o->dev = st.st_dev; o->ino = st.st_ino;
+    pthread_mutex_lock(&c->mutex);
+    o->next = c->owned; c->owned = o;
+    pthread_mutex_unlock(&c->mutex);
+}
+static void owned_remove(struct client *c, uint32_t id)
+{
+    pthread_mutex_lock(&c->mutex);
+    struct owned **p = &c->owned;
+    while (*p && (*p)->id != id) p = &(*p)->next;
+    if (*p) { struct owned *o = *p; *p = o->next; free(o); }
+    pthread_mutex_unlock(&c->mutex);
+}
 static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 {
     uint32_t r[2] = {0};
@@ -185,8 +232,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         c->version = true; return reply(c, cmd, p, 1);
     case VCMD_GET_PARAM:
         if (n != 1 || !c->version) return false;
-        r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT;
-        r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : 0;
+        r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT || p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT;
+        r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT ? 1 : 0;
         return reply(c, cmd, r, 2);
     case VCMD_GET_CAPSET: {
         if (n != 2) return false;
@@ -202,16 +249,39 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (n != 1 || p[0] != 4 || c->ctx || !c->version) return false;
         c->ctx = gpud_core_context_create(c->name, retire, c); return c->ctx != 0;
     case VCMD_RESOURCE_CREATE_BLOB: {
-        if (n != 6 || !c->ctx || p[0] != VCMD_BLOB_TYPE_HOST3D || c->resource == LIMIT) return false;
-        uint32_t id = ++c->resource, map;
+        if (n != 6 || !c->ctx || p[0] != VCMD_BLOB_TYPE_HOST3D || c->resources >= LIMIT) return false;
+        uint32_t id = gpud_core_new_resource_id(), map;      /* S1: unique across all connections */
+        if (!id) return false;
         int fd = gpud_core_blob(c->ctx, id, u64(p+4), u64(p+2), p[1], &map);
         if (fd < 0) return false;
+        c->resources++;
+        owned_add(c, id, fd);
         bool ok = reply(c, cmd, &id, 1) && send_fd(c, fd);
         close(fd); return ok;
     }
+    case GPUD_VCMD_RESOURCE_IMPORT: {
+        if (n != 4 || !c->ctx || !c->version) return false;
+        /* The descriptor message always follows: consume it before answering, whatever the verdict. */
+        int fd = recv_fd(c);
+        if (fd < 0) return false;                             /* the protocol is broken (no descriptor): disconnect */
+        uint64_t size = u64(p+1);
+        struct stat st;
+        r[0] = EINVAL;
+        if (p[0] && size && !p[3] && c->resources < LIMIT && !fstat(fd, &st) && (uint64_t)st.st_size >= size) {
+            int identity = dup(fd);                           /* the core consumes fd; the identity of the object is recorded from this copy */
+            r[0] = gpud_core_import(c->ctx, p[0], fd, (uint64_t)st.st_size);    /* the whole object: the importer maps what exists; the descriptor is consumed */
+            fd = -1;
+            if (!r[0]) { c->resources++; if (identity >= 0) owned_add(c, p[0], identity); }
+            if (identity >= 0) close(identity);
+        }
+        if (fd >= 0) close(fd);
+        return reply(c, cmd, r, 1);
+    }
     case VCMD_RESOURCE_UNREF:
-        if (n != 1 || !c->ctx || !p[0] || p[0] > c->resource) return false;
-        gpud_core_unref(c->ctx, p[0]); return true;
+        if (n != 1 || !c->ctx || !p[0] || !gpud_core_unref(c->ctx, p[0])) return false;
+        if (c->resources) c->resources--;
+        owned_remove(c, p[0]);
+        return true;
     case VCMD_SUBMIT_CMD2: return submit(c, p, n);
     case VCMD_SYNC_CREATE:
         if (n != 2 || c->sync_count == LIMIT) return false;
@@ -296,6 +366,7 @@ static void *client_main(void *opaque)
     free(payload);
     if (c->ctx) gpud_core_context_destroy(c->ctx);
     while (c->pending) { struct pending *p = c->pending; c->pending = p->next; free(p); }
+    while (c->owned) { struct owned *o = c->owned; c->owned = o->next; free(o); }
     while (c->waiting) { struct waiting *w = c->waiting; c->waiting = w->next; close(w->readfd); close(w->writefd); free(w); }
     pthread_mutex_lock(&clients_lock);
     struct client **p = &clients; while (*p != c) p = &(*p)->next;
@@ -340,6 +411,48 @@ static void *accept_main(void *unused)
         pthread_mutex_unlock(&clients_lock);
     }
     return NULL;
+}
+/* S2: see ps5wl_gpud.h.  Snapshot, per connection that holds the object, the last fence submitted so far, then wait until none of those fences is pending.  A connection that
+ * goes away meanwhile is idle by definition (its context is destroyed, which drains the device). */
+struct idle_mark { uint32_t ctx; uint64_t fence; };
+static bool idle_mark_pending(const struct idle_mark *m)
+{
+    bool pending = false;
+    pthread_mutex_lock(&clients_lock);
+    for (struct client *c = clients; c; c = c->next) {
+        if (c->ctx != m->ctx) continue;
+        pthread_mutex_lock(&c->mutex);
+        for (struct pending *p = c->pending; p; p = p->next)
+            if (p->fence <= m->fence) { pending = true; break; }
+        pthread_mutex_unlock(&c->mutex);
+        break;
+    }
+    pthread_mutex_unlock(&clients_lock);
+    return pending;
+}
+int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms)
+{
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) return -EBADF;
+    struct idle_mark marks[64];
+    unsigned count = 0;
+    pthread_mutex_lock(&clients_lock);
+    for (struct client *c = clients; c && count < 64; c = c->next) {
+        pthread_mutex_lock(&c->mutex);
+        for (struct owned *o = c->owned; o; o = o->next)
+            if (o->dev == st.st_dev && o->ino == st.st_ino) { marks[count++] = (struct idle_mark){c->ctx, c->fence}; break; }
+        pthread_mutex_unlock(&c->mutex);
+    }
+    pthread_mutex_unlock(&clients_lock);
+    uint64_t deadline = now_ms() + timeout_ms;
+    for (;;) {
+        bool pending = false;
+        for (unsigned i = 0; i < count && !pending; i++) pending = idle_mark_pending(&marks[i]);
+        if (!pending) return 0;
+        if (now_ms() >= deadline) return -ETIMEDOUT;
+        struct timespec nap = {0, 500000};
+        nanosleep(&nap, NULL);
+    }
 }
 int gpud_vtest_start(const char *path)
 {

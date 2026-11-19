@@ -112,3 +112,29 @@ compositor/tests/vulkan-host.py` exited 0 with ASan leak detection and UBSan
 enabled. The 32-frame comparison reported maximum RGB error **1/255**; the
 real Wayland screencopy comparison reported **0/255**. The renderer has no DRM
 fd and the five masked fd/modifier extensions were absent in that run.
+
+## linux-dmabuf over host memory (patch 0008)
+
+A Linux guest (the LKL kernel) reaches this compositor only through
+`zwp_linux_dmabuf_v1`, and it has neither a DRM device nor DMA-BUF import. The
+guest's "dma-bufs" are FreeBSD shared-memory objects (the blobs of its GPU
+allocations; `docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md` 3.11). Patch 0008 adds
+
+```c
+struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_host_memory(
+    struct wl_display *, uint32_t version, dev_t main_device,
+    const struct wlr_drm_format_set *formats,
+    int (*wait_idle)(int fd, void *data), void *data);
+```
+
+The global needs no DRM node (`main_device` is only reported to clients).
+Single-plane LINEAR buffers are accepted; every other buffer is answered with
+`failed`. They are read through the buffer's data pointer access, exactly like
+`wl_shm` pixels (a Vulkan renderer that cannot import DMA-BUF now takes a dmabuf
+buffer as pixels), and `wait_idle` runs before each read: ps5wl passes
+`ps5wl_gpud_wait_resource_idle()`, which returns once the GPU work the guest
+had submitted on that object has retired. `PS5WL_NO_LINUX_DMABUF=1` keeps the
+global off. Tests: `clients/tests/dmabuf.py` (headless pixman ps5wl, two plane
+offsets, repaint, negative cases) and the linux-dmabuf step of
+`compositor/tests/vulkan-compositor.py` (ASan, host-memory Vulkan renderer).
+

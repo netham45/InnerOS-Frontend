@@ -66,6 +66,18 @@ at research time. The research did not edit that shared Mesa tree.
   `VCMD_RESOURCE_CREATE_BLOB` with type, flags, 64-bit size and 64-bit blob ID;
   it reads a resource ID and **receives an fd from the server**. There is no
   client-provided fd in this request.
+- **S1 (dma-buf over SHM, `core/patches/0007-dmabuf-over-shm.patch`, `vtest/vtest.c`).** The upstream
+  vtest has no import. gpud adds, outside the range virglrenderer uses:
+  `GET_PARAM(0x100)` -> `[valid=1, value=1]` and `VCMD 0x100 RESOURCE_IMPORT [res_id, size_lo, size_hi, 0]`
+  followed by ONE data byte in a separate message that carries ONE `SCM_RIGHTS` descriptor (the exporter's blob
+  object); the reply is `[errno]` and a failure never disconnects. Resource ids are gpud-wide (one counter): the
+  importer registers the object under the exporter's id, which is the id the exporter's Venus embeds in its command
+  stream. vkr maps an imported SHM resource at the host-pointer alignment and imports it with
+  `VkImportMemoryHostPointerInfoEXT`; an import is never exported again. Test: `tests/vtest-import.py`
+  (`--standin` runs the same wire contract against virglrenderer's `virgl_test_server --no-fork --multi-clients` with
+  the stand-in's `0008` patch). `ps5wl_gpud_wait_resource_idle(fd, timeout_ms)` is the compositor's side of the
+  ordering (S2): it resolves the descriptor to the connections holding that object by `(st_dev, st_ino)` and waits
+  for the fences they had submitted before the call.
 - `V:vtest/vtest_protocol.h:179-191` defines `GUEST=1`, `HOST3D=2`,
   `HOST3D_GUEST=3`; `MAPPABLE=1<<0`, `SHAREABLE=1<<1`, `CROSS_DEVICE=1<<2`.
 - `M:src/virtio/vulkan/vn_renderer_vtest.c:691-725` maps Vulkan host-visible

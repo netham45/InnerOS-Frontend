@@ -64,6 +64,25 @@ with tempfile.TemporaryDirectory(prefix='ps5wl-e3-') as runtime:
             subprocess.run([str(ROOT / 'build/host/clients/ps5wl-simple-shm'), '--frames', '90'],
                            env=env, check=True, timeout=15, stdout=log, stderr=log)
             assert server.poll() is None, 'compositor exited after wl_shm surface composition'
+            # S2: a linux-dmabuf client (a memfd as the guest's "dma-buf") through the host-memory renderer, which has no DMA-BUF import: pixels are read through the buffer's
+            # data pointer. The test's capture tool shows what the renderer drew.
+            dmabuf = subprocess.Popen([str(ROOT / 'build/host/clients/tests/client-dmabuf')], env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                lines = []
+                while not lines or not lines[-1].startswith('dmabuf-ready'):
+                    line = dmabuf.stdout.readline()
+                    assert line, f'dmabuf client ended early: {lines}'
+                    lines.append(line.rstrip())
+                    assert 'FAIL' not in line, lines
+                time.sleep(1)
+                subprocess.run([str(OUT / 'capture'), str(OUT / 'compositor-dmabuf.ppm')], env=env, check=True, timeout=15)
+                dmabuf.stdin.write('quit\n'); dmabuf.stdin.flush()
+                assert dmabuf.wait(timeout=10) == 0
+            finally:
+                if dmabuf.poll() is None:
+                    dmabuf.kill(); dmabuf.wait()
+            assert server.poll() is None, 'compositor exited after the linux-dmabuf client'
             server.send_signal(signal.SIGTERM)
             assert server.wait(timeout=10) == 0
         finally:
@@ -82,4 +101,8 @@ colors = Counter(zip(pixels[0::3], pixels[1::3], pixels[2::3]))
 # Demo paint()'s two checkerboard colors and title glyphs must reach output.
 assert colors[(24, 36, 50)] > 1000 and colors[(28, 41, 56)] > 1000
 assert colors[(118, 214, 255)] > 500
-print('PASS actual compositor ASan: demo autostart120frames, first wl_shm capture, simple-shm90frames, clean shutdown')
+image = (OUT / 'compositor-dmabuf.ppm').read_bytes()
+header, pixels = image.split(b'\n255\n', 1)
+colors = Counter(zip(pixels[0::3], pixels[1::3], pixels[2::3]))
+assert colors[(200, 40, 40)] == 256 * 192 // 2 and colors[(40, 200, 90)] == 256 * 192 // 2, (colors[(200, 40, 40)], colors[(40, 200, 90)])
+print('PASS actual compositor ASan: demo autostart120frames, first wl_shm capture, simple-shm90frames, linux-dmabuf (host memory) client, clean shutdown')

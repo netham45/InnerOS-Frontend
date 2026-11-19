@@ -13,5 +13,21 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
 /* Returns an owned ordinary SHM descriptor, or -1. flags use virgl blob bits. */
 int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
                    uint32_t flags, uint32_t *map_info);
-void gpud_core_unref(uint32_t ctx, uint32_t res);
+/* false when the context has no such resource (an owned blob or an import). */
+bool gpud_core_unref(uint32_t ctx, uint32_t res);
+
+/* S1 (dma-buf over SHM, docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11).
+ * Resource ids are unique across ALL contexts of the server (one counter): a context that imports another context's blob registers it under the SAME id, which is the id
+ * the exporter's Venus embeds in its command stream (VkImportMemoryResourceInfoMESA.resourceId). */
+uint32_t gpud_core_new_resource_id(void);          /* 0 = exhausted */
+/* Registers the shared-memory object `fd` (at least `size` bytes; the descriptor is CONSUMED, closed on every path) as resource `res` of `ctx`.  Returns 0 or an errno:
+ * EINVAL (bad arguments or a mapping failure), EEXIST (the context has `res` already), ENOENT (unknown context), EBUSY (the server is stopping). */
+int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size);
+
+/* vtest additions of S1 (private numbers, outside the range virglrenderer's vtest_protocol.h uses):
+ *   GET_PARAM(GPUD_VCMD_PARAM_RESOURCE_IMPORT) -> [valid=1, value=1]  (every other server answers valid=0)
+ *   GPUD_VCMD_RESOURCE_IMPORT [res_id, size_lo, size_hi, 0] + ONE data byte in a SEPARATE message carrying ONE SCM_RIGHTS descriptor -> reply [errno] (0 = ok);
+ *   a failure never disconnects. */
+#define GPUD_VCMD_RESOURCE_IMPORT       0x100u
+#define GPUD_VCMD_PARAM_RESOURCE_IMPORT 0x100u
 #endif

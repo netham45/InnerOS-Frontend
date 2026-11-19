@@ -19,6 +19,11 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config);
 /* Stops accepting and disconnects clients. Returns -EBUSY if drain_ms expires;
  * in that case keep the GPU library and backing memory alive until app exit. */
 int ps5wl_gpud_stop(unsigned drain_ms);
+/* S2 (linux-dmabuf over shared memory): returns once the GPU work that every connection holding the shared-memory object `fd` (its creator and the importers,
+ * resolved by object identity) had submitted BEFORE this call has retired, so the pages are final for what was drawn so far.  0 = idle, or `fd` is not a resource of
+ * this server (nothing to wait for); -ETIMEDOUT after timeout_ms; -EBADF.  Never waits for work submitted afterwards.  Call from the compositor thread before it reads
+ * the buffer the guest committed. */
+int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms);
 #ifdef __cplusplus
 }
 #endif

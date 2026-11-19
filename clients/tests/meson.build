@@ -10,3 +10,9 @@ endforeach
 executable('client-exercise', ['exercise.c', test_protocols,
   '../../common/ps5wl-client/ps5wl-client.c', '../../common/ps5log/ps5log.c'],
   dependencies: [wayland, xkb, threads])
+dmabuf_xml = protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/linux-dmabuf/linux-dmabuf-v1.xml'
+dmabuf_header = custom_target('linux-dmabuf-header', input: dmabuf_xml,
+  output: 'linux-dmabuf-v1-client-protocol.h', command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+dmabuf_code = custom_target('linux-dmabuf-code', input: dmabuf_xml,
+  output: 'linux-dmabuf-v1-protocol.c', command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+executable('client-dmabuf', ['dmabuf.c', dmabuf_header, dmabuf_code, xdg_header, xdg_code], dependencies: [wayland])

@@ -20,6 +20,7 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_input_device.h>
+#include <wlr/types/wlr_linux_dmabuf_v1.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
@@ -1062,6 +1063,14 @@ static void payload_log(enum wlr_log_importance importance, const char *fmt, va_
 	ps5log("%s", line);
 }
 #if !PS5WL_VIDEOOUT_ONLY
+#ifdef PS5WL_PS5
+/* wlr_linux_dmabuf_v1_create_host_memory() callback: the guest's GPU work on this object must be finished before its pages are read. */
+static int ps5_dmabuf_wait_idle(int fd, void *data) {
+	(void)data;
+	int result = ps5wl_gpud_wait_resource_idle(fd, 200);
+	return result == -ETIMEDOUT ? -1 : 0;   /* not a gpud resource (EBADF is a bad descriptor, not a failure of the wait) */
+}
+#endif
 static bool gpud_started;
 static void stop_gpu_daemon(void) {
 	if (!gpud_started) return;
@@ -1240,6 +1249,25 @@ static int compositor_main(int argc, char *argv[]) {
 #endif
 
 	wlr_renderer_init_wl_display(server.renderer, server.wl_display);
+
+	/* A Linux guest (LKL) draws with Venus and presents through zwp_linux_dmabuf_v1. Its "dma-bufs" are shared-memory objects (the guest GPU's blobs, plan 3.11),
+	 * this compositor has no DRM device, and a renderer that can import DMA-BUF already got the stock global above: offer the global without one. The buffers
+	 * are read like wl_shm pixels; on the PS5 each read first waits for the GPU work the guest submitted (they share the process). main_device is the number a
+	 * Linux guest gives its first render node (makedev(226, 128) in Linux's encoding), only reported to clients. */
+	if (wlr_renderer_get_drm_fd(server.renderer) < 0 && !getenv("PS5WL_NO_LINUX_DMABUF")) {
+		const struct wlr_drm_format_set *pixels =
+			wlr_renderer_get_texture_formats(server.renderer, WLR_BUFFER_CAP_DATA_PTR);
+		struct wlr_linux_dmabuf_v1 *dmabuf = pixels == NULL ? NULL :
+			wlr_linux_dmabuf_v1_create_host_memory(server.wl_display, 4, (dev_t)0xE280, pixels,
+#ifdef PS5WL_PS5
+				ps5_dmabuf_wait_idle, NULL);
+#else
+				NULL, NULL);
+#endif
+		if (dmabuf == NULL) {
+			wlr_log(WLR_ERROR, "linux-dmabuf (host memory) unavailable");
+		}
+	}
 
 	/* Vulkan targets are the three registered VideoOut buffers themselves.
 	 * Pixman retains linear SHM buffers and the backend's damage tile copy. */

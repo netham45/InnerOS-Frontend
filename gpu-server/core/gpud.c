@@ -18,13 +18,14 @@
 #include "ps5log.h"
 #endif
 
-struct resource { uint32_t id; uint64_t blob, shm_bytes; struct resource *next; };
+struct resource { uint32_t id; uint64_t blob, shm_bytes; bool imported; struct resource *next; };
 struct context { uint32_t id; uint64_t host_bytes, device_bytes; unsigned allocations, callbacks; struct resource *resources; gpud_retire_fn retire; void *opaque; struct context *next; };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t callbacks_idle = PTHREAD_COND_INITIALIZER;
 static struct context *contexts;
 static uint32_t next_id = 1;
+static atomic_uint_fast32_t next_resource = 1;   /* S1: one counter for every context, ids are never reused */
 static unsigned context_count, max_contexts;
 #ifdef PS5WL_PS5
 #define GPUD_DEFAULT_CONTEXTS 2
@@ -41,6 +42,11 @@ static void logger(enum virgl_log_level_flags level, const char *message, void *
 void gpud_record_fd_export(void) { atomic_fetch_add(&fd_exports, 1); }
 uint64_t gpud_fd_export_count(void) { return atomic_load(&fd_exports); }
 bool gpud_is_wedged(void) { return atomic_load(&wedged); }
+uint32_t gpud_core_new_resource_id(void)
+{
+    uint_fast32_t id = atomic_fetch_add(&next_resource, 1);
+    return id && id < UINT32_MAX ? (uint32_t)id : 0;
+}
 void gpud_mark_wedged(uint32_t ctx, const char *reason)
 {
     atomic_store(&wedged, true);
@@ -204,7 +210,8 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
 int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
                    uint32_t flags, uint32_t *map_info)
 {
-    if (!res || !size || size > UINT64_MAX - 16383 || (flags & ~1u)) return -1;
+    /* flags: MAPPABLE | SHAREABLE | CROSS_DEVICE (S1: a shareable blob is the ordinary SHM object; vkr refuses it unless the memory was allocated as external) */
+    if (!res || !size || size > UINT64_MAX - 16383 || (flags & ~7u)) return -1;
     size = (size + 16383) & ~UINT64_C(16383);
     enum virgl_resource_fd_type type;
     struct virgl_resource_vulkan_info info;
@@ -236,10 +243,39 @@ out:
     pthread_mutex_unlock(&lock);
     return ok ? fd : -1;
 }
-void gpud_core_unref(uint32_t ctx, uint32_t res)
+int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
+{
+    if (fd < 0) return EINVAL;
+    if (!res || !size || size > SIZE_MAX) { close(fd); return EINVAL; }
+    int error = ENOENT;
+    pthread_mutex_lock(&lock);
+    struct context *c = contexts;
+    while (c && c->id != ctx) c = c->next;
+    if (atomic_load(&stopping)) { error = EBUSY; goto out; }
+    if (!c) goto out;
+    struct resource *entry = c->resources;
+    while (entry && entry->id != res) entry = entry->next;
+    if (entry) { error = EEXIST; goto out; }
+    entry = calloc(1, sizeof(*entry));
+    if (!entry) { error = ENOMEM; goto out; }
+    if (!vkr_renderer_import_resource(ctx, res, VIRGL_RESOURCE_FD_SHM, fd, size)) {
+        free(entry); fd = -1; error = EINVAL; goto out;      /* vkr consumed the descriptor */
+    }
+    fd = -1;
+    entry->id = res; entry->imported = true;
+    pthread_mutex_lock(&cb_lock);
+    entry->next = c->resources; c->resources = entry;
+    pthread_mutex_unlock(&cb_lock);
+    error = 0;
+out:
+    pthread_mutex_unlock(&lock);
+    if (fd >= 0) close(fd);                                  /* not handed to vkr */
+    return error;
+}
+bool gpud_core_unref(uint32_t ctx, uint32_t res)
 {
     pthread_mutex_lock(&lock);
-    if (gpud_is_wedged()) { pthread_mutex_unlock(&lock); return; }
+    if (gpud_is_wedged()) { pthread_mutex_unlock(&lock); return true; }
     vkr_renderer_destroy_resource(ctx, res);
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
@@ -249,11 +285,13 @@ void gpud_core_unref(uint32_t ctx, uint32_t res)
     struct resource *entry = p ? *p : NULL;
     if (entry) *p = entry->next;
     pthread_mutex_unlock(&cb_lock);
+    const bool found = entry != NULL;
     if (entry) {
         if (entry->shm_bytes) gpud_memory_release(ctx, true, entry->shm_bytes);
         free(entry);
     }
     pthread_mutex_unlock(&lock);
+    return found;
 }
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
 {
