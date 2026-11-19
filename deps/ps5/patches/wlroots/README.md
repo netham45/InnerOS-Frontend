@@ -138,3 +138,10 @@ global off. Tests: `clients/tests/dmabuf.py` (headless pixman ps5wl, two plane
 offsets, repaint, negative cases) and the linux-dmabuf step of
 `compositor/tests/vulkan-compositor.py` (ASan, host-memory Vulkan renderer).
 
+Patch 0009 sends the linux-dmabuf device numbers (feedback `main_device` and the
+tranche `target_device`) as 64-bit values whatever the compositor's own `dev_t`
+is: the clients are Linux processes that assert an 8-byte array, and the PS5
+(FreeBSD 11) has a 4-byte `dev_t`. The FreeBSD build recipe of the VM gates
+(`fixtures/ps5wl_freebsd/build.sh` in the LKL repository) builds ps5wl with the
+same patch set natively and runs it as the outer compositor.
+

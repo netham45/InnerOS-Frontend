@@ -1,0 +1,31 @@
+Rationale: the linux-dmabuf feedback carries device numbers as wl_arrays of the compositor's sizeof(dev_t). A Linux client (Mesa wsi_wl, KWin, wlroots) asserts the array is 8 bytes; PS5 (FreeBSD 11) has a 4 byte dev_t, so the global of patch 0008 (main_device 0xE280 = Linux makedev(226,128)) would be rejected or misread. Send 64-bit Linux dev_t values on the wire. No change on hosts whose dev_t is 64 bit.
+--- a/types/wlr_linux_dmabuf_v1.c
++++ b/types/wlr_linux_dmabuf_v1.c
+@@ -698,9 +698,12 @@
+ static void feedback_tranche_send(
+ 		const struct wlr_linux_dmabuf_feedback_v1_compiled_tranche *tranche,
+ 		struct wl_resource *resource) {
++	// The wire carries a Linux dev_t (64 bit) whatever this host's dev_t is: the
++	// clients are Linux processes and assert the array is sizeof(their dev_t).
++	uint64_t target_device = (uint64_t)tranche->target_device;
+ 	struct wl_array dev_array = {
+-		.size = sizeof(tranche->target_device),
+-		.data = (void *)&tranche->target_device,
++		.size = sizeof(target_device),
++		.data = &target_device,
+ 	};
+ 	zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(resource, &dev_array);
+ 	zwp_linux_dmabuf_feedback_v1_send_tranche_flags(resource, tranche->flags);
+@@ -711,9 +714,10 @@
+ 
+ static void feedback_send(const struct wlr_linux_dmabuf_feedback_v1_compiled *feedback,
+ 		struct wl_resource *resource) {
++	uint64_t main_device = (uint64_t)feedback->main_device;
+ 	struct wl_array dev_array = {
+-		.size = sizeof(feedback->main_device),
+-		.data = (void *)&feedback->main_device,
++		.size = sizeof(main_device),
++		.data = &main_device,
+ 	};
+ 	zwp_linux_dmabuf_feedback_v1_send_main_device(resource, &dev_array);
+ 

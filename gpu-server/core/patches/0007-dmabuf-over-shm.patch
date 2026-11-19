@@ -299,7 +299,7 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
  {
     struct vkr_physical_device *physical = dev->physical_device;
     uint64_t alignment = MAX2(physical->min_imported_host_pointer_alignment,
-@@ -37,7 +41,15 @@
+@@ -37,7 +41,17 @@
         info->allocationSize > SIZE_MAX - alignment * 2)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
     *size = (info->allocationSize + alignment - 1) & ~(alignment - 1);
@@ -307,8 +307,10 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
 +   if (import_fd >= 0) {
 +      /* the object, not the blob size the exporter's guest asked for: the exporter's memory is rounded to the host-pointer alignment, and so is this allocation */
 +      struct stat st;
-+      if (fstat(import_fd, &st) || st.st_size <= 0 || (uint64_t)st.st_size < import_size || *size > (uint64_t)st.st_size)
++      if (fstat(import_fd, &st) || st.st_size <= 0 || (uint64_t)st.st_size < import_size || *size > (uint64_t)st.st_size) {
++         vkr_log("vkAllocateMemory: imported object is %lld bytes, the allocation needs %" PRIu64 " (resource size %" PRIu64 ")", (long long)st.st_size, *size, import_size);
 +         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      }
 +      *fd = os_dupfd_cloexec(import_fd);
 +   } else {
 +      *fd = os_create_anonymous_file(*size, "vkr-host-memory");
@@ -316,7 +318,7 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
     if (*fd < 0)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
  
-@@ -330,21 +342,34 @@
+@@ -330,21 +344,37 @@
     VkImportMemoryResourceInfoMESA *res_info = NULL;
     VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
        alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
@@ -332,6 +334,9 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
 +         import_shm_size = res->size;
 +         prev_of_res_info->pNext = res_info->pNext;
 +      } else if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
++         if (physical_dev->dmabuf_emulated)
++            vkr_log("vkAllocateMemory: import of resource %u refused (%s)", res_info->resourceId,
++                    !res ? "this context has no such resource: not attached/imported" : "not a shared-memory resource");
           args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
           return;
 +      } else {
@@ -359,7 +364,7 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
  
     /* Host-visible allocations import server-owned shared pages. Like the
      * upstream fd transport, binding imported memory to ordinary non-external
-@@ -358,11 +383,16 @@
+@@ -358,11 +388,17 @@
     void *shmem_ptr = NULL;
     uint64_t shmem_size = 0;
     VkImportMemoryHostPointerInfoEXT host_import;
@@ -371,13 +376,14 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
     const bool host_visible = property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
 +   /* external memory is host memory: a device-local type cannot be shared */
 +   if ((might_export || import_shm_fd >= 0) && !host_visible) {
++      vkr_log("vkAllocateMemory: external memory in memory type %u, which is not host visible (type flags 0x%x)", mem_type_index, property_flags);
 +      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +      return;
 +   }
     if (host_visible) {
        uint64_t alignment = MAX2(UINT64_C(16384),
                                 physical_dev->min_imported_host_pointer_alignment);
-@@ -374,16 +404,20 @@
+@@ -374,16 +410,22 @@
        alloc_info->allocationSize = (alloc_info->allocationSize + alignment - 1) &
                                    ~(alignment - 1);
     }
@@ -396,12 +402,14 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
 +                                   import_shm_fd, import_shm_size);
        if (args->ret != VK_SUCCESS) {
 -         gpud_memory_release(ctx->ctx_id, host_visible, quota_bytes);
++         vkr_log("vkAllocateMemory: %s of %" PRIu64 " bytes failed (VkResult %d, memory type %u)", import_shm_fd >= 0 ? "import" : "host-pointer allocation",
++                 (uint64_t)alloc_info->allocationSize, args->ret, mem_type_index);
 +         if (quota_ctx)
 +            gpud_memory_release(ctx->ctx_id, host_visible, quota_bytes);
           return;
        }
     }
-@@ -396,7 +430,8 @@
+@@ -396,7 +438,8 @@
        if (gbm_bo)
           vkr_gbm_bo_destroy(gbm_bo);
        vkr_shmem_release(shmem_fd, shmem_ptr, shmem_size);
@@ -411,7 +419,7 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
        return;
     }
  
-@@ -411,7 +446,8 @@
+@@ -411,7 +454,8 @@
     mem->shmem_size = shmem_size;
     mem->allocation_size = alloc_info->allocationSize;
     mem->memory_type_index = mem_type_index;
@@ -421,7 +429,7 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
  }
  
  static void
-@@ -470,6 +506,19 @@
+@@ -470,6 +514,19 @@
        return;
     }
  
@@ -441,7 +449,7 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
     if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
        args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
        return;
-@@ -561,8 +610,10 @@
+@@ -561,8 +618,10 @@
     }
  
     if (mem->shmem_ptr) {
