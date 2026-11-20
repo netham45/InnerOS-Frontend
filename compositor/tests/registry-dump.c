@@ -8,6 +8,7 @@ struct globals {
     bool shm;
     bool xdg_shell;
     bool compositor;
+    bool viewporter;       /* Wine's Wayland driver refuses to start without wp_viewporter */
 };
 
 static void global(void *data, struct wl_registry *registry, uint32_t name,
@@ -18,6 +19,7 @@ static void global(void *data, struct wl_registry *registry, uint32_t name,
     globals->shm |= strcmp(interface, "wl_shm") == 0;
     globals->xdg_shell |= strcmp(interface, "xdg_wm_base") == 0;
     globals->compositor |= strcmp(interface, "wl_compositor") == 0;
+    globals->viewporter |= strcmp(interface, "wp_viewporter") == 0;
 }
 
 static void global_remove(void *data, struct wl_registry *registry, uint32_t name) {
@@ -39,7 +41,7 @@ int main(void) {
     int result = wl_display_roundtrip(display);
     wl_registry_destroy(registry);
     wl_display_disconnect(display);
-    if (result < 0 || !globals.shm || !globals.xdg_shell || !globals.compositor) {
+    if (result < 0 || !globals.shm || !globals.xdg_shell || !globals.compositor || !globals.viewporter) {
         fprintf(stderr, "Registry roundtrip failed or required globals missing\n");
         return 1;
     }
