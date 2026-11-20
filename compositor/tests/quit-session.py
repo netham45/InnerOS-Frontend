@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""End-to-end Quit path of a headless compositor with a fake guest session (host tier).
+
+Keys are typed through a virtual keyboard (keys-client); the "guest" is a set of shell commands that write a trace file
+(src/session_cmd.c).  Scenarios: cancel, confirm, Ctrl+Alt+Backspace, SIGTERM, forced second SIGTERM, and no session.
+"""
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+BUILD = ROOT / 'build/host'
+if os.environ.get('PS5WL_BUILD_ENV') != '1':
+    raise SystemExit('Run compositor/tests/quit-session.sh through env/run')
+
+EVDEV_ESC, EVDEV_ENTER, EVDEV_BACKSPACE = 1, 28, 14
+ALT, CTRL = 8, 4
+
+failures = []
+
+
+def check(cond, what):
+    print(('PASS ' if cond else 'FAIL ') + what)
+    if not cond:
+        failures.append(what)
+
+
+class Compositor:
+    def __init__(self, name, session, never_stops=False):
+        self.dir = tempfile.mkdtemp(prefix='quit-', dir=BUILD)
+        self.trace = Path(self.dir) / 'trace'
+        self.name = name
+        self.env = dict(os.environ, XDG_RUNTIME_DIR=self.dir, WAYLAND_DISPLAY=name, WLR_RENDERER='pixman',
+                        LD_LIBRARY_PATH=str(BUILD / 'sysroot/lib'),
+                        XKB_CONFIG_ROOT=str(BUILD / 'sysroot/share/xkeyboard-config-2'))
+        for key in [k for k in self.env if k.startswith('PS5WL_SESSION_')]:
+            del self.env[key]
+        t = self.trace
+        if session:
+            stop = Path(self.dir) / 'stopped'
+            self.env.update({
+                'PS5WL_SESSION_ATTACH_CMD': f'echo attach >> {t}',
+                'PS5WL_SESSION_BOOT_CMD': f'echo boot >> {t}',
+                'PS5WL_SESSION_POWER_CMD': f'echo power >> {t}' + ('' if never_stops else f'; (sleep 0.3; touch {stop}) &'),
+                'PS5WL_SESSION_STATE_CMD': f'[ -e {stop} ] && exit 1 || exit 0',
+                'PS5WL_SESSION_HALT_CMD': f'echo halt:$PS5WL_HALT_TIMEOUT_MS >> {t}',
+                'PS5WL_SESSION_DETACH_CMD': f'echo detach >> {t}',
+            })
+        self.log = tempfile.TemporaryFile(mode='w+')
+        self.proc = subprocess.Popen([str(BUILD / 'compositor/ps5wl'), '-b', 'headless', '-d', name], env=self.env,
+                                     stdout=self.log, stderr=self.log)
+        deadline = time.monotonic() + 10
+        while not (Path(self.dir) / name).exists():
+            if self.proc.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError('compositor did not start: ' + self.logtext())
+            time.sleep(0.05)
+
+    def keys(self, *steps):
+        subprocess.run([str(BUILD / 'compositor/keys-client'), *steps], env=self.env, check=True, timeout=20)
+
+    def logtext(self):
+        self.log.seek(0)
+        return self.log.read()
+
+    def trace_lines(self):
+        return self.trace.read_text().split() if self.trace.exists() else []
+
+    def wait_exit(self, timeout):
+        try:
+            return self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def wait_for(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
+def alt_esc():
+    return ['mods:%d' % ALT, 'sleep:50', 'tap:%d' % EVDEV_ESC, 'sleep:50', 'mods:0', 'sleep:100']
+
+
+# 1. Alt+Esc shows the prompt; Escape cancels it: nothing happens, the compositor keeps running.
+c = Compositor('qs-cancel', session=True)
+try:
+    c.keys(*alt_esc())
+    check(wait_for(lambda: 'quit prompt shown' in c.logtext()), 'cancel: Alt+Esc shows the prompt')
+    check(c.wait_exit(0.5) is None, 'cancel: the compositor is still running while the prompt is up')
+    c.keys('tap:%d' % EVDEV_ESC, 'sleep:100')
+    check(wait_for(lambda: 'quit prompt cancelled' in c.logtext()), 'cancel: Escape cancels')
+    check(c.wait_exit(1.0) is None, 'cancel: the compositor is still running')
+    check(c.trace_lines() == ['attach', 'boot'], 'cancel: the guest was not touched (%s)' % c.trace_lines())
+    # a key that is neither answer does nothing and the prompt stays modal
+    c.keys(*alt_esc())
+    check(wait_for(lambda: c.logtext().count('quit prompt shown') == 2), 'cancel: Alt+Esc shows the prompt again')
+    c.keys('tap:30', 'sleep:100')       # 'a'
+    check('quit prompt cancelled' in c.logtext() and c.logtext().count('quit prompt cancelled') == 1, "cancel: 'a' answers nothing")
+    check(c.wait_exit(0.5) is None and c.trace_lines() == ['attach', 'boot'], "cancel: 'a' leaves everything as it was")
+finally:
+    c.stop()
+
+# 2. Alt+Esc then Enter: the orderly session end (power button, guest stops, HALT, DETACH), then the compositor exits 0.
+c = Compositor('qs-confirm', session=True)
+try:
+    c.keys(*alt_esc())
+    check(wait_for(lambda: 'quit prompt shown' in c.logtext()), 'confirm: Alt+Esc shows the prompt')
+    c.keys('tap:%d' % EVDEV_ENTER, 'sleep:100')
+    status = c.wait_exit(15)
+    check(status == 0, 'confirm: the compositor exits 0 (status %r)' % status)
+    check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'],
+          'confirm: guest order attach,boot,power,halt,detach (%s)' % c.trace_lines())
+    check('guest session ended (clean)' in c.logtext(), 'confirm: the session ended clean')
+finally:
+    c.stop()
+
+# 3. Ctrl+Alt+Backspace is the same Quit, also through the prompt.
+c = Compositor('qs-cab', session=True)
+try:
+    c.keys('mods:%d' % (CTRL | ALT), 'sleep:50', 'tap:%d' % EVDEV_BACKSPACE, 'sleep:50', 'mods:0', 'sleep:100')
+    check(wait_for(lambda: 'quit prompt shown' in c.logtext()), 'ctrl+alt+backspace shows the prompt')
+    check(c.wait_exit(0.5) is None, 'ctrl+alt+backspace: no quit before the answer')
+    c.keys('tap:21', 'sleep:100')       # 'y'
+    check(c.wait_exit(15) == 0, "ctrl+alt+backspace: 'y' confirms and the compositor exits 0")
+    check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'], 'ctrl+alt+backspace: orderly session end')
+finally:
+    c.stop()
+
+# 4. SIGTERM is a deliberate request from outside: no prompt, the same orderly end.
+c = Compositor('qs-term', session=True)
+try:
+    c.proc.send_signal(signal.SIGTERM)
+    check(c.wait_exit(15) == 0, 'SIGTERM: the compositor exits 0')
+    check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'], 'SIGTERM: orderly session end (%s)' % c.trace_lines())
+finally:
+    c.stop()
+
+# 5. A guest that never powers off: a second SIGTERM forces the HALT at once.
+c = Compositor('qs-force', session=True, never_stops=True)
+try:
+    c.proc.send_signal(signal.SIGTERM)
+    check(wait_for(lambda: 'power' in c.trace_lines()), 'force: the first SIGTERM sends the power button')
+    check(c.wait_exit(1.0) is None, 'force: the compositor waits for the guest')
+    c.proc.send_signal(signal.SIGTERM)
+    check(c.wait_exit(10) == 0, 'force: the second SIGTERM ends it')
+    check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'], 'force: HALT then DETACH (%s)' % c.trace_lines())
+finally:
+    c.stop()
+
+# 6. No session configured: a plain compositor; the prompt asks about exiting and Enter ends it.
+c = Compositor('qs-plain', session=False)
+try:
+    c.keys(*alt_esc())
+    check(wait_for(lambda: 'quit prompt shown' in c.logtext()), 'plain: Alt+Esc shows the prompt')
+    c.keys('tap:%d' % EVDEV_ENTER, 'sleep:100')
+    check(c.wait_exit(10) == 0, 'plain: Enter exits the compositor with status 0')
+    check(not c.trace.exists(), 'plain: no guest ops')
+finally:
+    c.stop()
+
+if failures:
+    raise SystemExit('%d failures: %s' % (len(failures), '; '.join(failures)))
+print('Quit path passed')

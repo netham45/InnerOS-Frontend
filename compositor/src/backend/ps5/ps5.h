@@ -2,6 +2,7 @@
  * SDL_ps5video.h and SDL_ps5joystick.h; mouse ABI from prospero-win pw_hid_ps5.c. */
 #ifndef PS5WL_PS5_H
 #define PS5WL_PS5_H
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <sys/types.h>
@@ -72,6 +73,12 @@ struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);
 struct wlr_renderer *ps5_renderer_create(bool *gpu);
 void ps5_renderer_finish(void);
 struct ps5_input;
+struct ps5_input_hooks {
+ void (*quit_request)(void *data);   /* Options+Share (edge): ask the compositor to Quit; NULL terminates the display */
+ bool (*modal)(void *data);          /* true while a compositor prompt is open: Cross = Enter, Circle = Escape */
+ void *data;
+};
+void ps5_input_set_hooks(const struct ps5_input_hooks *);
 struct ps5_input *ps5_input_create(struct wlr_backend *, struct wl_display *);
 void ps5_input_start(struct ps5_input *);
 void ps5_input_destroy(struct ps5_input *);

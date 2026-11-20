@@ -92,8 +92,9 @@ tools/ps5ctl logs --port 9580 --retry 30        # installer log
    tools/ps5ctl run build/ps5/vkcube-venus/ps5wl-vkcube-venus.elf
    ```
 
-3. Exit the whole app with **Ctrl+Alt+Backspace**, or by holding **Options +
-   Create** on the DualSense. Escape closes only the focused client.
+3. Exit the whole app with **Ctrl+Alt+Backspace** (or Alt+Escape), or by pressing **Options +
+   Create** on the DualSense; each asks "Are you sure?" first (Enter/Cross confirm, Escape/Circle cancel).
+   Escape alone closes only the focused client.
 
 Logs are pulled from the console, since payloads listen on TCP:
 - `tools/ps5ctl logs --port 9530` for the compositor;

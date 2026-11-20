@@ -3,8 +3,10 @@
 `ps5wl` starts from `tinywl/tinywl.c` in the locked wlroots 0.20.2 release.
 The upstream MIT license and attribution are preserved in `LICENSE`. The source
 retains tinywl's scene graph, xdg-shell, seat, input and move/resize handling.
-Super+Tab (or DualSense Options) cycles windows. Ctrl+Alt+Backspace exits;
-Alt+Escape and Alt+F1 remain available on the host.
+Super+Tab (or DualSense Options) cycles windows; Alt+F1/Alt+Tab cycle too, except
+while the Linux guest's display surface has focus (they then belong to the guest).
+Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share ask to quit
+(see "Guest session and Quit" below).
 
 All builds enter the pinned rootless build container through `env/run`; Ubuntu
 compiler tools, development libraries, scanner and XKB data are not used.
@@ -82,7 +84,8 @@ The pinned evdev/pc105/us XKB keymap is compiled on the build host and embedded;
 no console XKB files or shell are required. New PS5 windows are maximized to
 1920x1080. Keyboard/mouse and DualSense poll at 250 Hz. Left stick/touchpad moves
 the pointer, Cross/R2 and Circle/L2 click, right stick scrolls, and Options
-cycles focus. Ctrl+Alt+Backspace or Options+Create (Share) requests clean shutdown.
+cycles focus. Ctrl+Alt+Backspace or Options+Create (Share) asks to quit; with the
+prompt open Cross confirms and Circle cancels.
 
 Regular PS5 builds start the in-process GPU server before creating the VideoOut
 backend or Wayland socket. It uses the GPU-server defaults (128 MiB of host
@@ -189,3 +192,32 @@ each refresh. Evidence is `build/ps5/evidence/keepalive.log` and
 These samples establish successful calls and residency, not a positive countdown
 being reset or prevention through the console's full auto-rest timeout.
 
+
+## Guest session and Quit
+
+The Linux guest lives and dies with this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2), so the keys that used to
+terminate the compositor now go through an "Are you sure?" prompt drawn by the compositor (a built-in 5x7 font; no text
+library): Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share. While it is open it is modal: Enter, `y`
+or Cross confirm; Escape, `n`, BackSpace or Circle cancel; every other key does nothing. SIGINT/SIGTERM are a deliberate
+request from outside and skip the prompt; a second signal while the guest is powering off forces the HALT.
+
+Confirming ends the guest session first (`src/session.c`): power button into the guest, wait up to 60 s for it to stop,
+HALT whatever is left (3 s bound), return donated RAM, DETACH, then the compositor exits. Without a session the prompt
+asks about exiting and Enter simply ends the compositor.
+
+Key routing is `src/keyroute.c` (pure, table-tested). Alt+F1/Alt+Tab pass to the focused client when it is the guest's
+display surface (`PS5WL_CORE_APP_ID`, default `org.lkl.display`, set by core/dev/dev_gpu_wl.c); with fewer than two
+toplevels nothing is swallowed.
+
+The ops that talk to the core are a table (`src/session.h`):
+- PS5, `-Dsession=true -Dml_lib_dir=... -Dcore_abi_dir=... -Dml_lib_objects=... -Dsession_boot_c=...`: `src/session_ps5.c`
+  (loader `ml_attach` + `syscall 210`). The BOOT recipe is the core owner's `ps5/app/ps5wl_boot_core.c` in the lkl-kernel tree
+  (`session_boot_c`; it needs the payload to have run `core:2:prepare`, and the gpud/PulseAudio sockets listening in
+  `PS5WL_SOCK_DIR` before BOOT). Optional RAM donation (Ps5Mem's `ps5/app/ps5wl_donate.c`): `-Ddonate_mib=N -Ddonate_c=<file>`
+  donates N MiB of the app's direct memory before BOOT (the recipe's `PS5WL_LKL_RAM_MIB` must be <= N) and returns it after HALT; off by
+  default (gated by the exit-handler milestone F5). Default PS5 builds have no session.
+- Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
+  STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
+
+Tests (host): `meson test` (keyroute, quitprompt, session) and `compositor/tests/quit-session.sh` (headless compositor, keys
+typed through a virtual keyboard, a fake guest: cancel, confirm, Ctrl+Alt+Backspace, SIGTERM, forced second SIGTERM, no session).

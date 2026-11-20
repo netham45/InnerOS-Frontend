@@ -1,15 +1,17 @@
 project('ps5wl', 'c', version: '0.1.0', license: 'MIT',
   meson_version: '>=1.3', default_options: ['c_std=c11', 'warning_level=2', 'wrap_mode=nodownload'])
 
+fs = import('fs')
 add_project_arguments('-D_POSIX_C_SOURCE=200809L', '-DWLR_USE_UNSTABLE', language: 'c')
 static_deps = meson.is_cross_build()
 wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c', 'src/audio/audio.c']
+sources = ['src/ps5wl.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('threads')]
 includes = []
+session_link_args = []
 if meson.is_cross_build()
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
@@ -31,6 +33,28 @@ if meson.is_cross_build()
     sources += ['src/backend/ps5/power.c']
   endif
   includes += include_directories('../common/ps5log')
+  if get_option('session')
+    foreach name : ['ml_lib_dir', 'core_abi_dir', 'session_boot_c']
+      if get_option(name) == ''
+        error('-Dsession=true needs -D' + name)
+      endif
+    endforeach
+    add_project_arguments('-DPS5WL_SESSION=1', language: 'c')
+    sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', get_option('session_boot_c')]
+    includes += include_directories(get_option('ml_lib_dir'), get_option('core_abi_dir'))
+    session_link_args += get_option('ml_lib_objects')
+    if get_option('donate_mib') > 0
+      if get_option('donate_c') == ''
+        error('-Ddonate_mib needs -Ddonate_c (ps5wl_donate.c)')
+      endif
+      add_project_arguments('-DPS5WL_DONATE_MIB=' + get_option('donate_mib').to_string(),
+        '-DPS5WL_DONATE_EXTENT_MIB=' + get_option('donate_extent_mib').to_string(), language: 'c')
+      sources += [get_option('donate_c')]
+      includes += include_directories(fs.parent(get_option('donate_c')))
+    endif
+  else
+    sources += ['src/session_none.c']
+  endif
   cc = meson.get_compiler('c')
   deps += dependency('ps5wl-gpud', static: true)
   vulkan_registry = meson.project_source_root() / '../build/mesa/sources/mesa-26.2.0/src/vulkan/registry/vk.xml'
@@ -51,7 +75,10 @@ if meson.is_cross_build()
     deps += cc.find_library(lib)
   endforeach
 endif
-executable('ps5wl', sources, include_directories: includes,
+if not meson.is_cross_build()
+  sources += ['src/session_cmd.c']
+endif
+executable('ps5wl', sources, include_directories: includes, link_args: session_link_args,
   dependencies: deps + [dependency('ps5wl-pulse', static: true)], install: true)
 if meson.is_cross_build()
   foreach stage : [1, 2]
@@ -73,6 +100,21 @@ if not meson.is_cross_build()
   tiling_test = executable('tiling-test', 'tests/tiling.c',
     include_directories: include_directories('src/backend/ps5'))
   test('tiling-bounds', tiling_test)
+  keyroute_test = executable('keyroute-test', ['tests/keyroute.c', 'src/keyroute.c'], dependencies: [xkbcommon])
+  test('keyroute', keyroute_test)
+  prompt_test = executable('quitprompt-test', ['tests/quitprompt.c', 'src/quitprompt.c'],
+    dependencies: [wlroots, wayland_server, xkbcommon])
+  test('quitprompt', prompt_test)
+  session_test = executable('session-test', ['tests/session.c', 'src/session.c'], dependencies: [wlroots, wayland_server])
+  test('session', session_test, timeout: 30)
+  vk_xml = meson.project_source_root() / '../build/host/sources/wlroots-0.20.2/protocol/virtual-keyboard-unstable-v1.xml'
+  scanner = find_program('wayland-scanner')
+  vk_header = custom_target('vk-client-header', input: vk_xml, output: 'virtual-keyboard-unstable-v1-client-protocol.h',
+    command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+  vk_code = custom_target('vk-code', input: vk_xml, output: 'virtual-keyboard-unstable-v1-protocol.c',
+    command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+  keys_client = executable('keys-client', ['tests/keys-client.c', vk_header, vk_code],
+    dependencies: [dependency('wayland-client', version: '>=1.24.0'), xkbcommon])
   test('capture-png', find_program('python3'),
     args: [files('tests/capture.py'), capture_test], timeout: 15)
 endif

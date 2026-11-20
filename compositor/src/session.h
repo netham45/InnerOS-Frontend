@@ -1,0 +1,83 @@
+/*
+ * The Linux guest session owned by this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).
+ *
+ * ps5wl starts the compositor, gpud and PulseAudio, then attaches to the core, optionally donates guest RAM, boots the
+ * guest and presents it.  The guest's lifetime is this process's lifetime, so leaving the compositor means ending the guest:
+ *
+ *   Quit:   power button -> wait (bounded) for the guest to stop -> HALT what is left -> RAM_RETURN -> DETACH -> done
+ *
+ * The ops table is the only thing that knows about the core (on the PS5: the loader's ml_attach/ml_dispatch and the control
+ * ops of core/include/lkl_core_abi.h; see session_ps5.c).  The state machine here is plain C over a wl_event_loop, so a
+ * host test can drive it with a fake guest (tests/session.c).
+ *
+ * Threading: everything runs on the compositor's event-loop thread.  The teardown ops (HALT up to a few seconds,
+ * DETACH) run synchronously on it: the compositor is going away and its clients have already lost the guest.
+ */
+#ifndef PS5WL_SESSION_H
+#define PS5WL_SESSION_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+struct wl_event_loop;
+
+/* What guest_state() reports. */
+enum ps5wl_guest_state {
+	PS5WL_GUEST_RUNNING = 1,    /* booting or running: it can still be asked to power off */
+	PS5WL_GUEST_STOPPED = 0,    /* halted, dead or sealed: nothing more to wait for */
+};
+
+/*
+ * Every op returns 0 on success and a negative errno on failure, except guest_state().  Optional ops may be NULL:
+ * donate_ram/ram_return (bring-up boots from VM domain 0, which HALT itself returns) and power_button (no virtual keyboard:
+ * Quit falls back to HALT immediately).
+ */
+struct ps5wl_session_ops {
+	void *ctx;
+	const char *name;
+	int (*attach)(void *ctx);           /* take control of the core as its controller (keep mode, BIND = lifetime-bound) */
+	int (*donate_ram)(void *ctx);       /* optional: donate the foreground app's direct memory (gated by the safety rules) */
+	int (*boot)(void *ctx);             /* INIT/BOOT the guest */
+	int (*power_button)(void *ctx);     /* optional: KEY_POWER press+release into the guest's virtio-input keyboard */
+	int (*guest_state)(void *ctx);      /* enum ps5wl_guest_state, or a negative errno when the core cannot be read */
+	int (*halt)(void *ctx, unsigned timeout_ms);    /* bounded HALT; fine to call on an already stopped guest */
+	int (*ram_return)(void *ctx);       /* optional: give a donation back (after HALT) */
+	int (*detach)(void *ctx);           /* hand the control vector back; the last op of every session */
+};
+
+struct ps5wl_session_config {
+	unsigned poll_ms;                   /* guest_state() poll period while powering off (default 250) */
+	unsigned power_off_timeout_ms;      /* wait for the guest's own poweroff before HALT (default 60000) */
+	unsigned halt_timeout_ms;           /* bound handed to the HALT op (default 3000) */
+};
+
+enum ps5wl_session_state {
+	PS5WL_SESSION_IDLE,         /* created, not started (or start failed and rolled back) */
+	PS5WL_SESSION_RUNNING,
+	PS5WL_SESSION_POWERING_OFF, /* power button sent; waiting for the guest to stop */
+	PS5WL_SESSION_DONE,         /* torn down; the done callback has run */
+};
+
+struct ps5wl_session;
+
+/* done(data, clean) runs exactly once, after the last teardown op; clean is false if any teardown op failed. */
+typedef void (*ps5wl_session_done_fn)(void *data, bool clean);
+
+struct ps5wl_session *ps5wl_session_create(struct wl_event_loop *loop, const struct ps5wl_session_ops *ops,
+		const struct ps5wl_session_config *config, ps5wl_session_done_fn done, void *data);
+void ps5wl_session_destroy(struct ps5wl_session *session);
+
+/* attach -> donate -> boot.  On failure the steps already taken are undone (HALT, ram_return, detach), the state stays IDLE
+ * and the first failing step's negative errno is returned. */
+int ps5wl_session_start(struct ps5wl_session *session);
+
+/*
+ * Ask the session to end.  From RUNNING: power button, then wait for the guest to stop (up to power_off_timeout_ms) before the
+ * teardown.  A second request while POWERING_OFF (force=true) skips the wait.  From IDLE: tears down whatever was attached
+ * (nothing), so done() runs at once.  Calls after DONE are ignored.
+ */
+void ps5wl_session_quit(struct ps5wl_session *session, bool force);
+
+enum ps5wl_session_state ps5wl_session_state(const struct ps5wl_session *session);
+
+#endif

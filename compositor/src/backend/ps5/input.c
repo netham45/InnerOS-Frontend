@@ -25,6 +25,10 @@ struct ps5_input {
  struct ps5_pad_data previous_pad;
  unsigned polls;
 };
+/* Compositor hooks (set once, before the backend starts): the exit chord asks the compositor to Quit instead of terminating it,
+ * and while a compositor prompt is open the pad answers it (Cross = Enter, Circle = Escape) and moves nothing else. */
+static struct ps5_input_hooks hooks;
+void ps5_input_set_hooks(const struct ps5_input_hooks *h) { hooks = *h; }
 static const struct wlr_keyboard_impl keyboard_impl = { .name = "ps5" };
 static const struct wlr_pointer_impl pointer_impl = { .name = "ps5" };
 /* USB HID keyboard usage -> Linux evdev, not XKB (+8 is applied by compositor). */
@@ -157,6 +161,14 @@ static int poll_input(void *data) {
   struct ps5_pad_data pad = {0};
   if (scePadReadState(in->pad_fd, &pad) == 0) {
    if (!pad.connected) { pad.buttons = 0; pad.lx = pad.ly = pad.rx = pad.ry = 128; }
+   if (hooks.modal && hooks.modal(hooks.data)) {
+    uint32_t edge = pad.buttons & ~in->previous_pad.buttons;
+    if (edge & 0x4000) { key(&in->pad_keyboard, 28, true); key(&in->pad_keyboard, 28, false); }   /* Cross: Enter */
+    if (edge & 0x2000) { key(&in->pad_keyboard, 1, true); key(&in->pad_keyboard, 1, false); }     /* Circle: Escape */
+    in->previous_pad = pad;
+    wl_event_source_timer_update(in->timer, 4);
+    return 0;
+   }
    double dx = stick(pad.lx), dy = stick(pad.ly);
    if (pad.touch.fingers && in->previous_pad.touch.fingers &&
     pad.touch.touch[0].finger == in->previous_pad.touch.touch[0].finger) {
@@ -170,9 +182,12 @@ static int poll_input(void *data) {
     ((pad.buttons & (0x2000 | 0x0100)) || pad.l2 > 127 ? 2 : 0);
    buttons(&in->pad_pointer, in->pad_buttons, next); in->pad_buttons = next;
    bool options = pad.buttons & 8, previous = in->previous_pad.buttons & 8;
-   if (options != previous) { key(&in->pad_keyboard, 125, options); if (options) { key(&in->pad_keyboard, 15, true); key(&in->pad_keyboard, 15, false); } }
+   if (options != previous && !(pad.buttons & 1)) { key(&in->pad_keyboard, 125, options); if (options) { key(&in->pad_keyboard, 15, true); key(&in->pad_keyboard, 15, false); } }
    /* Share is bit zero in the ScePad button mask; Options+Share exits. */
-   if ((pad.buttons & 9) == 9) { ps5log("Options+Share shutdown"); wl_display_terminate(in->display); }
+   if ((pad.buttons & 9) == 9 && (in->previous_pad.buttons & 9) != 9) {
+    ps5log("Options+Share: quit requested");
+    if (hooks.quit_request) hooks.quit_request(hooks.data); else wl_display_terminate(in->display);
+   }
    if ((dx || dy) && in->polls % 25 == 0) ps5log("input DualSense dx=%.2f dy=%.2f", dx, dy);
    in->previous_pad = pad;
    wl_signal_emit_mutable(&in->pad_pointer.events.frame, &in->pad_pointer);

@@ -36,6 +36,10 @@
 #include <stdarg.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include "audio/audio.h"
+#include "keyroute.h"
+#include "quitprompt.h"
+#include "session.h"
+#include "session_ops.h"
 #ifdef PS5WL_PS5
 #include "backend/ps5/ps5.h"
 #include <wlr/render/vulkan.h>
@@ -93,6 +97,11 @@ struct tinywl_server {
 	struct wlr_output_layout *output_layout;
 	struct wl_list outputs;
 	struct wl_listener new_output;
+
+	/* The Linux guest session this process owns (NULL: plain compositor) and the modal Quit prompt. */
+	struct ps5wl_session *session;
+	struct ps5wl_quit_prompt *quit_prompt;
+	const char *core_app_id;    /* xdg app_id of the guest's display surface */
 	#ifndef PS5WL_PS5
 	struct wl_listener virtual_keyboard;
 	struct wl_listener virtual_pointer;
@@ -203,32 +212,67 @@ static void keyboard_handle_modifiers(
 		&keyboard->wlr_keyboard->modifiers);
 }
 
-static bool handle_keybinding(struct tinywl_server *server, xkb_keysym_t sym) {
-	/*
-	 * Here we handle compositor keybindings. This is when the compositor is
-	 * processing keys, rather than passing them on to the client for its own
-	 * processing.
-	 *
-	 * This function assumes Alt is held down.
-	 */
-	switch (sym) {
-	case XKB_KEY_Escape:
+/* Quit means ending the guest session first (power button, bounded wait, HALT, detach) and only then the compositor.  Without
+ * a session (host runs, no guest) there is nothing to end. */
+static void server_quit(struct tinywl_server *server, bool force) {
+	if (server->session != NULL) {
+		ps5wl_session_quit(server->session, force);
+	} else {
 		wl_display_terminate(server->wl_display);
-		break;
-	case XKB_KEY_F1:
-	case XKB_KEY_Tab:
-		/* Cycle to the next toplevel */
-		if (wl_list_length(&server->toplevels) < 2) {
-			break;
-		}
-		struct tinywl_toplevel *next_toplevel =
-			wl_container_of(server->toplevels.prev, next_toplevel, link);
-		focus_toplevel(next_toplevel);
-		break;
-	default:
+	}
+}
+
+static void session_done(void *data, bool clean) {
+	struct tinywl_server *server = data;
+
+	wlr_log(WLR_INFO, "guest session ended (%s); leaving the compositor", clean ? "clean" : "with errors");
+	wl_display_terminate(server->wl_display);
+}
+
+static void server_show_quit_prompt(struct tinywl_server *server) {
+	if (server->quit_prompt == NULL) {
+		server_quit(server, false);     /* no overlay available: do not strand the user */
+		return;
+	}
+	wlr_log(WLR_INFO, "quit prompt shown");
+	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL);
+}
+
+#ifdef PS5WL_PS5   /* the DualSense hooks (backend/ps5/input.c) */
+static bool quit_prompt_modal(void *data) {
+	struct tinywl_server *server = data;
+
+	return server->quit_prompt != NULL && ps5wl_quit_prompt_visible(server->quit_prompt);
+}
+
+static void quit_prompt_request(void *data) {
+	struct tinywl_server *server = data;
+
+	/* Options+Share while the prompt is open is the same as confirming it; while powering off it forces the HALT. */
+	if (quit_prompt_modal(server)) {
+		ps5wl_quit_prompt_hide(server->quit_prompt);
+		server_quit(server, true);
+		return;
+	}
+	server_show_quit_prompt(server);
+}
+#endif
+
+static bool focused_is_core(struct tinywl_server *server) {
+	struct wlr_surface *focused = server->seat->keyboard_state.focused_surface;
+	struct wlr_xdg_toplevel *toplevel;
+
+	if (focused == NULL || server->core_app_id == NULL) {
 		return false;
 	}
-	return true;
+	toplevel = wlr_xdg_toplevel_try_from_wlr_surface(focused);
+	return toplevel != NULL && toplevel->app_id != NULL && strcmp(toplevel->app_id, server->core_app_id) == 0;
+}
+
+static uint32_t key_mods(uint32_t wlr_modifiers) {
+	return ((wlr_modifiers & WLR_MODIFIER_CTRL) ? KR_MOD_CTRL : 0) |
+		((wlr_modifiers & WLR_MODIFIER_ALT) ? KR_MOD_ALT : 0) |
+		((wlr_modifiers & WLR_MODIFIER_LOGO) ? KR_MOD_LOGO : 0);
 }
 
 static void keyboard_handle_key(
@@ -249,20 +293,53 @@ static void keyboard_handle_key(
 
 	bool handled = false;
 	uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
-	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED &&
-			((modifiers & WLR_MODIFIER_LOGO) || (modifiers & WLR_MODIFIER_ALT))) {
-		/* If alt is held down and this button was _pressed_, we attempt to
-		 * process it as a compositor keybinding. */
-		for (int i = 0; i < nsyms; i++) {
-			handled = handle_keybinding(server, syms[i]);
+
+	if (server->quit_prompt != NULL && ps5wl_quit_prompt_visible(server->quit_prompt)) {
+		/* Modal: the prompt owns the keyboard until it is answered; presses answer it, releases are dropped. */
+		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+			enum ps5wl_prompt_key answer = PS5WL_PROMPT_NONE;
+
+			for (int i = 0; i < nsyms && answer == PS5WL_PROMPT_NONE; i++) {
+				answer = ps5wl_prompt_key(syms[i]);
+			}
+			if (answer == PS5WL_PROMPT_CONFIRM) {
+				wlr_log(WLR_INFO, "quit prompt confirmed");
+				ps5wl_quit_prompt_hide(server->quit_prompt);
+				server_quit(server, false);
+			} else if (answer == PS5WL_PROMPT_CANCEL) {
+				wlr_log(WLR_INFO, "quit prompt cancelled");
+				ps5wl_quit_prompt_hide(server->quit_prompt);
+			}
 		}
+		return;
 	}
-	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED &&
-			(modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT)) ==
-				(WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT) &&
-			event->keycode == 14) {
-		wl_display_terminate(server->wl_display);
-		handled = true;
+	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		for (int i = 0; i < nsyms && !handled; i++) {
+			struct ps5wl_key_event route = {
+				.mods = key_mods(modifiers),
+				.keysym = syms[i],
+				.keycode = event->keycode,
+				.toplevels = wl_list_length(&server->toplevels),
+				.core_focused = focused_is_core(server),
+			};
+
+			switch (ps5wl_key_route(&route)) {
+			case PS5WL_KEY_QUIT_PROMPT:
+				server_show_quit_prompt(server);
+				handled = true;
+				break;
+			case PS5WL_KEY_CYCLE_FOCUS: {
+				/* Cycle to the next toplevel */
+				struct tinywl_toplevel *next_toplevel =
+					wl_container_of(server->toplevels.prev, next_toplevel, link);
+				focus_toplevel(next_toplevel);
+				handled = true;
+				break;
+			}
+			case PS5WL_KEY_PASS:
+				break;
+			}
+		}
 	}
 
 	if (!handled) {
@@ -1043,9 +1120,13 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 	wl_signal_add(&xdg_popup->events.destroy, &popup->destroy);
 }
 
+/* SIGINT/SIGTERM are a deliberate request from outside (no prompt): end the guest session first, and a second signal while it
+ * is powering off forces the HALT. */
 static int terminate_display(int signal_number, void *data) {
+	struct tinywl_server *server = data;
+
 	(void)signal_number;
-	wl_display_terminate(data);
+	server_quit(server, true);
 	return 0;
 }
 
@@ -1187,9 +1268,9 @@ static int compositor_main(int argc, char *argv[]) {
 	}
 #endif
 	struct wl_event_source *sigint = wl_event_loop_add_signal(loop, SIGINT,
-		terminate_display, server.wl_display);
+		terminate_display, &server);
 	struct wl_event_source *sigterm = wl_event_loop_add_signal(loop, SIGTERM,
-		terminate_display, server.wl_display);
+		terminate_display, &server);
 	if (sigint == NULL || sigterm == NULL) {
 		wl_display_destroy(server.wl_display);
 		return 1;
@@ -1201,6 +1282,10 @@ static int compositor_main(int argc, char *argv[]) {
 	ps5log("gpud start result=%d; renderer selected separately", gpu_result);
 #endif
 #ifdef PS5WL_PS5
+	{
+		struct ps5_input_hooks hooks = { .quit_request = quit_prompt_request, .modal = quit_prompt_modal, .data = &server };
+		ps5_input_set_hooks(&hooks);
+	}
 	server.backend = ps5_backend_create(server.wl_display);
 #else
 	server.backend = wlr_backend_autocreate(wl_display_get_event_loop(server.wl_display), NULL);
@@ -1330,6 +1415,14 @@ static int compositor_main(int argc, char *argv[]) {
 #endif
 	server.scene = wlr_scene_create();
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene, server.output_layout);
+	server.core_app_id = getenv("PS5WL_CORE_APP_ID");
+	if (server.core_app_id == NULL) {
+		server.core_app_id = "org.lkl.display";     /* core/dev/dev_gpu_wl.c: the guest's display surface */
+	}
+	server.quit_prompt = ps5wl_quit_prompt_create(server.scene, server.output_layout);
+	if (server.quit_prompt == NULL) {
+		wlr_log(WLR_ERROR, "quit prompt unavailable; the quit keys will quit without asking");
+	}
 
 	/* Set up xdg-shell version 3. The xdg-shell is a Wayland protocol which is
 	 * used for application windows. For more detail on shells, refer to
@@ -1455,6 +1548,18 @@ static int compositor_main(int argc, char *argv[]) {
 		_exit(127);
 	}
 #endif
+	/* The guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect).  No ops configured =
+	 * a plain compositor. */
+	const struct ps5wl_session_ops *session_ops = ps5wl_session_ops_default();
+	if (session_ops != NULL) {
+		server.session = ps5wl_session_create(loop, session_ops, NULL, session_done, &server);
+		if (server.session == NULL || ps5wl_session_start(server.session) < 0) {
+			wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
+			ps5wl_session_destroy(server.session);
+			server.session = NULL;
+		}
+	}
+
 	/* Run the Wayland event loop. This does not return until you exit the
 	 * compositor. Starting the backend rigged up all of the necessary event
 	 * loop configuration to listen to libinput events, DRM events, generate
@@ -1462,6 +1567,10 @@ static int compositor_main(int argc, char *argv[]) {
 	wlr_log(WLR_INFO, "Running Wayland compositor on WAYLAND_DISPLAY=%s",
 			socket);
 	wl_display_run(server.wl_display);
+	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */
+	server.session = NULL;
+	ps5wl_quit_prompt_destroy(server.quit_prompt);
+	server.quit_prompt = NULL;
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	stop_gpu_daemon();
 #endif
