@@ -530,7 +530,7 @@
                           const void *id_handle)
  {
 +   mtx_lock(&ctx->object_mutex);
-+   const bool full = ctx->object_table->entries >= 65536;
++   const bool full = ctx->object_table->entries >= 524288;
 +   mtx_unlock(&ctx->object_mutex);
 +   if (full)
 +      return NULL;

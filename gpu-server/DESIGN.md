@@ -452,7 +452,11 @@ PS5 logger messages use the compositor's ps5log path. Following the C1 measured
 memory per context and two contexts** (256 MiB total GPU SHM ceiling, excluding
 driver/compositor metadata); host defaults remain 512 MiB and 32 contexts.
 Device-memory defaults are 1 GiB per context. Allocation accounting includes
-blob-zero transport SHM, and Vulkan object creation has a 65,536-object limit.
+blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
+context, rather than 65,536: a stock D3D12 descriptor workload retains two
+sets of 65,536 image views and two sets of 65,536 buffer views concurrently,
+in addition to readback resources. The enlarged limit remains finite to
+bound server object metadata independently of Vulkan allocation quotas.
 These host/build results do not establish PS5 shared-memory GPU import or
 coherence; those remain subject to the console experiment gates in PLAN.md.
 
