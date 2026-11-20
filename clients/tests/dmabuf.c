@@ -49,7 +49,7 @@ struct app {
     size_t size, offset;
     bool configured, feedback_done, have_main_device, have_target_device, have_argb, have_xrgb, released;
     uint64_t main_device, target_device;
-    unsigned created, failed;
+    unsigned created, failed, negative_failures;
     uint32_t table_size;
     int table_fd;
     unsigned tranche_formats;
@@ -142,14 +142,20 @@ static void expect_failed(struct app *a, const char *what, uint32_t format, uint
     if (second_plane) zwp_linux_buffer_params_v1_add(p, a->fd, 1, a->offset, STRIDE, modifier >> 32, modifier & 0xffffffffu);
     zwp_linux_buffer_params_v1_create(p, W, H, format, 0);
     wl_display_roundtrip(a->display);
-    printf("%s %s\n", a->failed == before + 1 ? "negative-ok" : "negative-FAIL", what);
+    bool ok = a->failed == before + 1;
+    printf("%s %s\n", ok ? "negative-ok" : "negative-FAIL", what);
+    if (!ok) a->negative_failures++;
     zwp_linux_buffer_params_v1_destroy(p);
 }
 
 int main(int argc, char **argv) {
     struct app a = { .table_fd = -1, .offset = argc > 1 ? strtoul(argv[1], NULL, 0) : 0 };
 #ifdef PS5WL_PS5
+#ifdef PS5WL_DMABUF_FEEDBACK_ONLY
+    if (ps5wl_client_init("ps5wl-feedback", 9684) < 0) return 1;
+#else
     if (ps5wl_client_init("ps5wl-dmabuf", 9681) < 0) return 1;
+#endif
     a.display = ps5wl_client_connect(15000);
 #else
     a.display = wl_display_connect(NULL);
@@ -168,6 +174,25 @@ int main(int argc, char **argv) {
            a.main_device, a.target_device, a.tranche_formats, a.have_argb, a.have_xrgb);
     if (!a.have_main_device || !a.have_target_device || a.main_device != 0xE280 || a.target_device != 0xE280 ||
         !a.have_argb || !a.have_xrgb) { printf("feedback-FAIL\n"); return 1; }
+
+#ifdef PS5WL_DMABUF_FEEDBACK_ONLY
+    /* The painted-pixels row has already passed on the console.  Isolate the
+     * missing v4 feedback and negative-buffer evidence without replaying it. */
+    a.size = (size_t)STRIDE * H;
+    a.fd = ps5wl_client_shm(a.size);
+    if (a.fd < 0) {
+        printf("feedback-FAIL shared memory errno=%d\n", errno);
+        ps5log_flush_wait(1500);
+        return 1;
+    }
+    expect_failed(&a, "tiled-modifier", FORMAT_ARGB8888, MOD_I915_X_TILED, false);
+    expect_failed(&a, "two-planes", FORMAT_ARGB8888, MOD_LINEAR, true);
+    expect_failed(&a, "unoffered-format", FORMAT_NV12, MOD_LINEAR, false);
+    printf("RESULT feedback-only failures=%u\n", a.negative_failures);
+    ps5log_flush_wait(1500);
+    sleep(25); /* Keep port 9684 open until the console log observer attaches. */
+    return a.negative_failures ? 1 : 0;
+#endif
 
     a.size = a.offset + (size_t)STRIDE * H;
 #ifdef PS5WL_PS5
@@ -223,5 +248,5 @@ int main(int argc, char **argv) {
 #ifdef PS5WL_PS5
     ps5log_flush_wait(1500);
 #endif
-    return 0;
+    return a.negative_failures ? 1 : 0;
 }

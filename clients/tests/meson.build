@@ -24,6 +24,11 @@ if ps5
 endif
 executable(ps5 ? 'ps5wl-dmabuf-console' : 'client-dmabuf', dmabuf_sources,
   dependencies: [wayland, threads], kwargs: output_options)
+if ps5
+  executable('ps5wl-dmabuf-feedback', dmabuf_sources,
+    c_args: ['-DPS5WL_DMABUF_FEEDBACK_ONLY=1'],
+    dependencies: [wayland, threads], kwargs: output_options)
+endif
 
 if ps5
   gs_xmls = [protocols.get_variable(pkgconfig: 'pkgdatadir') / 'stable/xdg-shell/xdg-shell.xml',

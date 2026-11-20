@@ -89,14 +89,15 @@ prompt open Cross confirms and Circle cancels.
 
 Regular PS5 builds start the in-process GPU server before creating the VideoOut
 backend or Wayland socket. It uses the GPU-server defaults (128 MiB of host
-memory per context, at most two contexts); pixman remains the compositor
-renderer. Shutdown drains the GPU server for up to five seconds before backend
-teardown. A busy drain retains GPU mappings until native application exit.
-GPU startup and shutdown have bounded 30-second/eight-second watchdog phases;
-arming VideoOut restores the ordinary three-second heartbeat. The isolated
+memory per context, at most two contexts); the PS5 compositor selects the
+process-shared native RADV Vulkan renderer by default (`-Dps5_renderer=vulkan`).
+Shutdown drains the GPU server for up to five seconds before backend teardown.
+A busy drain retains GPU mappings until native application exit. GPU startup
+and shutdown have bounded 30-second/eight-second watchdog phases; arming
+VideoOut restores the ordinary three-second heartbeat. The isolated
 `PS5WL_VIDEOOUT_ONLY=true` build does not link or start the GPU server.
-Hardware Vulkan acceptance is gated by `../gpu-server/PLAN.md`; linking this
-library alone does not establish successful Vulkan client presentation.
+The input-free native-RADV B17 results below prove dma-buf pixels and feedback,
+not an entire stock Linux guest/game path (see `../gpu-server/PLAN.md`).
 
 For unattended hardware validation, build with
 `PS5WL_TEST_SECONDS=60 make compositor-ps5` (accepted range 0–90, default 0).
@@ -262,7 +263,7 @@ nested gamescope still lacks an i386 gamescope Vulkan WSI layer for PE32 Proton-
 
 ### Autonomous PS5 console queue (firmware 10.60)
 
-These rows are **pending console execution**, not hardware passes. Ps5Runner-2
+The session ladder is **pending**; the input-free B17 row below passed on PS5. Ps5Runner-2
 owns the console lock. Launch all payloads through `~/lkl-kernel/ps5/console.py
 run ABSOLUTE_ELF --name lklfb-unique-name.elf`, never through `ps5ctl run`.
 Read-only `~/ps5_wayland/tools/ps5ctl screenshot --port 9531 --output
@@ -286,21 +287,27 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    256/16, 1024/64 and 3072/256 `ps5wl-install-kleaves*-bounded90.elf`
    artifacts, stopping at the first failure. Return the console to its
    ownership-checked idle baseline between rungs.
-2. **Input-free PS5 B17, no LKL core required**:
-   `build/ps5/session-elfs/ps5wl-install-nosession-b17-bounded90.elf`,
-   then the same launcher trigger. While its demo runs with native RADV,
-   launch `build/ps5/clients/tests/ps5wl-dmabuf-console.elf` through console.py;
-   TCP 9681 must show v4 feedback with `main_device=0xe280`,
-   `target_device=0xe280`, LINEAR ARGB/XRGB, `dmabuf-committed` and three
-   `negative-ok` lines. Its 15-second painted window must have red left and
-   green right in the TCP 9531 scanout PNG. Then launch
-   `build/ps5/clients/tests/ps5wl-gamescope-protocols.elf`; TCP 9682 must
-   show the three required globals, presentation feedback `presented`, legal
-   relative-pointer/lock/confine requests and `RESULT failures=0` with the
-   explicit `pointer motion not tested` qualifier. Capture its mapped window
-   during the 10-second hold. These clients exercise native RADV's dma-buf
-   feedback and the PS5 compositor's protocol path, not actual nested
-   gamescope/Proton rendering.
+2. **Input-free PS5 B17, no LKL core required: passed**.
+   `build/ps5/session-elfs/ps5wl-install-nosession-b17-bounded90.elf`
+   ran through the launcher/hbldr on native RADV. The completed scanout
+   `build/ps5/evidence/winevenus/b17-dmabuf.png` shows painted dma-buf pixels
+   red-left/green-right. Initial client TCP 9681 closed before log capture;
+   no feedback verdict was inferred from the PNG. The focused, input-free
+   `build/ps5/clients/tests/ps5wl-dmabuf-feedback.elf` subsequently logged
+   v4 feedback with `main_device=0xe280 target_device=0xe280`, 31 LINEAR
+   formats (ARGB/XRGB both present), all three `negative-ok` rejections and
+   `RESULT feedback-only failures=0` on TCP 9684:
+   `build/ps5/evidence/winevenus/b17-feedback-client.log`. Separately,
+   `build/ps5/clients/tests/ps5wl-gamescope-protocols.elf` logged all three
+   required globals, `wp_presentation` feedback `presented`, accepted
+   relative-pointer/lock/unlock/confine requests, and `RESULT failures=0`;
+   capture: `build/ps5/evidence/winevenus/b17-protocols.png`. Its explicit
+   `pointer motion not tested` qualification remains binding. The continuously
+   captured `build/ps5/evidence/winevenus/b17-feedback-compositor.log`
+   (lines 5669–5700) records the 90-second timeout, VideoOut release after
+   5395 flips, clean shutdown and exit status 0. This tests native RADV's
+   S2 feedback, painted pixels and gamescope-required globals/requests,
+   **not** nested gamescope/Proton rendering or physical pointer motion.
 
 **Needs user, not scheduled for autonomous console runs:** physical DualSense/
 keyboard Quit-prompt confirm/cancel and focused-demo key routing, and real
