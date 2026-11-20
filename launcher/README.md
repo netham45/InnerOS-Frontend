@@ -72,6 +72,15 @@ Physical icon selection, TV/input and speaker confirmation remain human checks.
 
 ## Build and install
 
+**Current shared-console rule:** the historical `tools/ps5ctl run` and
+`launcher/test.sh` deployment commands below are **not permitted** for console
+runs alongside `~/lkl-kernel`. Upload/launch each bundle and the existing
+`ps5wl-launch-test.elf` trigger through `python3 ~/lkl-kernel/ps5/console.py
+run /absolute/path/to/artifact.elf --name lklfb-unique-name.elf` under the
+console owner's run lock. See `../compositor/README.md` (autonomous PS5 console
+queue) for the bounded-session and B17 test order; `ps5ctl screenshot` is
+read-only and does not deploy a payload.
+
 Run from the repository root. All compilation uses the pinned container/SDK.
 The default bundle is the real compositor built at `build/ps5/compositor/ps5wl`
 (logs9530). The optional sixty-second launch-only diagnostic deliberately

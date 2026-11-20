@@ -18,6 +18,11 @@
 #include <wayland-client.h>
 #include "linux-dmabuf-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#ifdef PS5WL_PS5
+#include "../../common/ps5wl-client/ps5wl-client.h"
+#include "../../common/ps5log/ps5log.h"
+#define printf(...) ps5log(__VA_ARGS__)
+#endif
 
 #define W 256
 #define H 192
@@ -143,7 +148,12 @@ static void expect_failed(struct app *a, const char *what, uint32_t format, uint
 
 int main(int argc, char **argv) {
     struct app a = { .table_fd = -1, .offset = argc > 1 ? strtoul(argv[1], NULL, 0) : 0 };
+#ifdef PS5WL_PS5
+    if (ps5wl_client_init("ps5wl-dmabuf", 9681) < 0) return 1;
+    a.display = ps5wl_client_connect(15000);
+#else
     a.display = wl_display_connect(NULL);
+#endif
     if (!a.display) { fprintf(stderr, "no display\n"); return 1; }
     struct wl_registry *registry = wl_display_get_registry(a.display);
     wl_registry_add_listener(registry, &registry_listener, &a);
@@ -160,7 +170,11 @@ int main(int argc, char **argv) {
         !a.have_argb || !a.have_xrgb) { printf("feedback-FAIL\n"); return 1; }
 
     a.size = a.offset + (size_t)STRIDE * H;
+#ifdef PS5WL_PS5
+    a.fd = ps5wl_client_shm(a.size);
+#else
     a.fd = memfd_create("guest-blob", MFD_CLOEXEC);
+#endif
     if (a.fd < 0 || ftruncate(a.fd, (a.size + 4095) & ~(size_t)4095)) { perror("memfd"); return 1; }
     a.pixels = mmap(NULL, a.size, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0);
     assert(a.pixels != MAP_FAILED);
@@ -190,6 +204,10 @@ int main(int argc, char **argv) {
     printf("dmabuf-ready\n");
     fflush(stdout);
 
+#ifdef PS5WL_PS5
+    /* Keep the painted buffer visible while the console runner captures VideoOut. */
+    sleep(15);
+#else
     char line[64];
     while (fgets(line, sizeof(line), stdin)) {
         if (!strncmp(line, "swap", 4)) {
@@ -200,6 +218,10 @@ int main(int argc, char **argv) {
             fflush(stdout);
         } else if (!strncmp(line, "quit", 4)) break;
     }
+#endif
     printf("dmabuf-exit\n");
+#ifdef PS5WL_PS5
+    ps5log_flush_wait(1500);
+#endif
     return 0;
 }

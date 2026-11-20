@@ -22,6 +22,4 @@ foreach name : ['simple-shm', 'demo']
   executable('ps5wl-' + name, ['src/' + name + '.c', xdg_header],
     dependencies: [wayland, xkb, threads], link_with: common, kwargs: output_options)
 endforeach
-if not ps5
-  subdir('tests')
-endif
+subdir('tests')

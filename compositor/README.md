@@ -219,9 +219,10 @@ The ops that talk to the core are a table (`src/session.h`):
   and must not supply RAM; old `LKL_RAM_F_LEAVES` is refused. BOOT defaults to the compiled donation size N MiB;
   an explicit native-app `PS5WL_LKL_RAM_MIB` may ask for less (never more). A donation/BOOT failure rolls back
   without starting a smaller guest. RAM_RETURN and direct-memory release follow HALT before DETACH.
-  This build is **not** cleared for a console donation until F5 passes the donor-crash/arena-revocation gate.
-  The staged size ladder is 64/16 MiB (donation/extent; KLEAVES D1-f4 already passed), 256/16, 1024/64,
-  then 3072/256; at most 16 extents per call. Rebuild for each rung, only after the preceding rung passes.
+  The F5 D3-f4/D2-f4 donor-crash/arena-revocation gate passed on the console;
+  this permits (but does not prove) the session experiment. Build the size ladder
+  as 64/16 MiB (donation/extent), 256/16, 1024/64, then 3072/256, at most
+  16 extents per call. Run each rung only after its predecessor passes.
   Default PS5 builds have neither a guest session nor donation.
 - Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
   STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
@@ -258,3 +259,52 @@ and its separate Steam first-run update gate; do not count a nested desktop run 
 Stock GL on a Venus-only card is llvmpipe parity, not an expected zink/KWin-GPU-GL B17 result. Arch's packaged
 nested gamescope still lacks an i386 gamescope Vulkan WSI layer for PE32 Proton-GE Valley; see the strict
 `artifacts/wine-venus/gamescope-nested/README.md` verdict in lkl-kernel rather than marking that row passed.
+
+### Autonomous PS5 console queue (firmware 10.60)
+
+These rows are **pending console execution**, not hardware passes. Ps5Runner-2
+owns the console lock. Launch all payloads through `~/lkl-kernel/ps5/console.py
+run ABSOLUTE_ELF --name lklfb-unique-name.elf`, never through `ps5ctl run`.
+Read-only `~/ps5_wayland/tools/ps5ctl screenshot --port 9531 --output
+ABSOLUTE_PNG` is permitted. Capture real exits, TCP logs and completed scanout
+under `build/ps5/evidence/winevenus/`; stop only receipt-identified exact PIDs.
+The diagnostic compositor builds use a **PS5-only** 90-second shutdown timer,
+not Linux guest configuration. Each foreground app must log `bounded hardware
+validation timeout; releasing VideoOut` and `compositor clean shutdown`.
+
+1. **First, F5-unblocked guest session 64/16**:
+   `build/ps5/session-elfs/ps5wl-install-kleaves64-bounded90.elf`, then
+   `launcher/ps5wl-launch-test.elf` through the installed icon/hbldr handler.
+   Require the core INIT+PREPARE and `/data/lkl/root.img` beforehand; otherwise
+   wait on this row and use an idle console gap for row 2. Expect installer
+   `register ... rc=0x0`, `install result=0`, `ready`; compositor
+   `ps5wl_donate: ... 64 MiB ...`, `LKL_CTL_RAM DONATE rc=0`,
+   `session: guest booted`, then `LKL_CTL_RAM RETURN rc=0` before clean exit.
+   No HALT/RAM_RETURN/DETACH errors or outstanding donation. Timer teardown
+   does not emit `session: done, clean`.
+   **Only after this passes**, the same steps and checks apply to bundled
+   256/16, 1024/64 and 3072/256 `ps5wl-install-kleaves*-bounded90.elf`
+   artifacts, stopping at the first failure. Return the console to its
+   ownership-checked idle baseline between rungs.
+2. **Input-free PS5 B17, no LKL core required**:
+   `build/ps5/session-elfs/ps5wl-install-nosession-b17-bounded90.elf`,
+   then the same launcher trigger. While its demo runs with native RADV,
+   launch `build/ps5/clients/tests/ps5wl-dmabuf-console.elf` through console.py;
+   TCP 9681 must show v4 feedback with `main_device=0xe280`,
+   `target_device=0xe280`, LINEAR ARGB/XRGB, `dmabuf-committed` and three
+   `negative-ok` lines. Its 15-second painted window must have red left and
+   green right in the TCP 9531 scanout PNG. Then launch
+   `build/ps5/clients/tests/ps5wl-gamescope-protocols.elf`; TCP 9682 must
+   show the three required globals, presentation feedback `presented`, legal
+   relative-pointer/lock/confine requests and `RESULT failures=0` with the
+   explicit `pointer motion not tested` qualifier. Capture its mapped window
+   during the 10-second hold. These clients exercise native RADV's dma-buf
+   feedback and the PS5 compositor's protocol path, not actual nested
+   gamescope/Proton rendering.
+
+**Needs user, not scheduled for autonomous console runs:** physical DualSense/
+keyboard Quit-prompt confirm/cancel and focused-demo key routing, and real
+pointer motion under lock/confine. The production PS5 compositor deliberately
+does not expose virtual-keyboard or virtual-pointer injection globals; host
+headless tests cover the injected path, not these hardware-input rows.
+

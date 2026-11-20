@@ -1,7 +1,11 @@
 /*
- * Client for the globals nested gamescope (its Wayland backend) requires of the outer compositor: wp_presentation, zwp_relative_pointer_manager_v1 and
- * zwp_pointer_constraints_v1 (plus wl_compositor/xdg_wm_base/wl_shm/wl_seat).  The pointer is driven with zwlr_virtual_pointer_v1, so a headless compositor is enough.
- * Prints "OK <what>" / "FAIL <what>" lines; the exit status is the number of FAIL lines.
+ * Client for the globals nested gamescope's Wayland backend needs:
+ * wp_presentation, zwp_relative_pointer_manager_v1 and
+ * zwp_pointer_constraints_v1 (plus wl_compositor/xdg_wm_base/wl_shm/wl_seat).
+ * Host tests drive pointer events with virtual pointer; PS5 intentionally does
+ * not expose input-injection globals, so its console row checks advertisement,
+ * object requests and presentation only, never claims pointer-motion coverage.
+ * Prints "OK <what>" / "FAIL <what>" lines; exit status counts FAIL lines.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,7 +23,20 @@
 #include "presentation-time-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
+#ifndef PS5WL_PS5
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#endif
+#ifdef PS5WL_PS5
+#include "../../common/ps5wl-client/ps5wl-client.h"
+#include "../../common/ps5log/ps5log.h"
+#define printf(...) ps5log(__VA_ARGS__)
+#define puts(message) ps5log("%s", message)
+#define DISPLAY_WIDTH 1920
+#define DISPLAY_HEIGHT 1080
+#else
+#define DISPLAY_WIDTH 1280
+#define DISPLAY_HEIGHT 720
+#endif
 
 #define W 640
 #define H 360
@@ -31,13 +48,18 @@ static struct wl_seat *seat;
 static struct wp_presentation *presentation;
 static struct zwp_relative_pointer_manager_v1 *rel_mgr;
 static struct zwp_pointer_constraints_v1 *constraints;
+#ifndef PS5WL_PS5
 static struct zwlr_virtual_pointer_manager_v1 *vp_mgr;
+#endif
 static struct wl_pointer *pointer;
 static struct wl_display *display;
 
 static int failures;
-static int configured, entered, locked_ev, unlocked_ev, confined_ev, presented_ev, discarded_ev, motion_count, rel_count;
+static int configured, presented_ev, discarded_ev;
+#ifndef PS5WL_PS5
+static int entered, locked_ev, unlocked_ev, confined_ev, motion_count, rel_count;
 static double rel_dx, rel_dy, last_sx, last_sy;
+#endif
 
 static void check(int ok, const char *what) { printf("%s %s\n", ok ? "OK" : "FAIL", what); if (!ok) failures++; }
 
@@ -50,7 +72,9 @@ static void reg(void *d, struct wl_registry *r, uint32_t name, const char *iface
 	else if (!strcmp(iface, "wp_presentation")) presentation = wl_registry_bind(r, name, &wp_presentation_interface, 1);
 	else if (!strcmp(iface, "zwp_relative_pointer_manager_v1")) rel_mgr = wl_registry_bind(r, name, &zwp_relative_pointer_manager_v1_interface, 1);
 	else if (!strcmp(iface, "zwp_pointer_constraints_v1")) constraints = wl_registry_bind(r, name, &zwp_pointer_constraints_v1_interface, 1);
+#ifndef PS5WL_PS5
 	else if (!strcmp(iface, "zwlr_virtual_pointer_manager_v1")) vp_mgr = wl_registry_bind(r, name, &zwlr_virtual_pointer_manager_v1_interface, 1);
+#endif
 }
 static void reg_rm(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
 
@@ -62,6 +86,7 @@ static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, 
 static void tl_close(void *d, struct xdg_toplevel *t) { (void)d; (void)t; }
 static const struct xdg_toplevel_listener tl_listener = { tl_configure, tl_close, NULL, NULL };
 
+#ifndef PS5WL_PS5
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) { (void)d; (void)p; (void)s; (void)sf; entered = 1; last_sx = wl_fixed_to_double(x); last_sy = wl_fixed_to_double(y); }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) { (void)d; (void)p; (void)s; (void)sf; entered = 0; }
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) { (void)d; (void)p; (void)t; motion_count++; last_sx = wl_fixed_to_double(x); last_sy = wl_fixed_to_double(y); }
@@ -82,6 +107,7 @@ static const struct zwp_locked_pointer_v1_listener lk_listener = { lk_locked, lk
 static void cf_confined(void *d, struct zwp_confined_pointer_v1 *c) { (void)d; (void)c; confined_ev = 1; }
 static void cf_unconfined(void *d, struct zwp_confined_pointer_v1 *c) { (void)d; (void)c; confined_ev = 0; }
 static const struct zwp_confined_pointer_v1_listener cf_listener = { cf_confined, cf_unconfined };
+#endif
 
 static void fb_sync(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)d; (void)f; (void)o; }
 static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t a, uint32_t b, uint32_t c, uint32_t r, uint32_t sh, uint32_t sl, uint32_t fl) {
@@ -105,11 +131,13 @@ static void pump_poll(int ms) {
 	} while ((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000 < ms);
 }
 
+#ifndef PS5WL_PS5
 static void move(struct zwlr_virtual_pointer_v1 *vp, double dx, double dy) {
 	zwlr_virtual_pointer_v1_motion(vp, 0, wl_fixed_from_double(dx), wl_fixed_from_double(dy));
 	zwlr_virtual_pointer_v1_frame(vp);
 	pump_poll(150);
 }
+#endif
 
 int main(void) {
 	struct wl_registry *registry;
@@ -117,7 +145,9 @@ int main(void) {
 	struct wl_surface *surface;
 	struct xdg_surface *xs;
 	struct xdg_toplevel *tl;
+#ifndef PS5WL_PS5
 	struct zwlr_virtual_pointer_v1 *vp;
+#endif
 	struct zwp_relative_pointer_v1 *rel;
 	struct zwp_locked_pointer_v1 *lock;
 	struct zwp_confined_pointer_v1 *conf;
@@ -128,7 +158,12 @@ int main(void) {
 	int fd;
 	void *map;
 
+#ifdef PS5WL_PS5
+	if (ps5wl_client_init("ps5wl-gsp", 9682) < 0) return 1;
+	display = ps5wl_client_connect(15000);
+#else
 	display = wl_display_connect(NULL);
+#endif
 	if (display == NULL) { puts("FAIL connect"); return 1; }
 	registry = wl_display_get_registry(display);
 	wl_registry_add_listener(registry, &rl, NULL);
@@ -138,15 +173,28 @@ int main(void) {
 	check(presentation != NULL, "wp_presentation global");
 	check(rel_mgr != NULL, "zwp_relative_pointer_manager_v1 global");
 	check(constraints != NULL, "zwp_pointer_constraints_v1 global");
+#ifdef PS5WL_PS5
+	if (!compositor || !shm || !wm_base || !seat || !presentation || !rel_mgr || !constraints) {
+		ps5log_flush_wait(1500);
+		return 1;
+	}
+#else
 	if (!compositor || !shm || !wm_base || !seat || !presentation || !rel_mgr || !constraints || !vp_mgr) return 1;
+#endif
 	xdg_wm_base_add_listener(wm_base, &wm_listener, NULL);
 
+#ifndef PS5WL_PS5
 	vp = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vp_mgr, seat);
 	wl_display_roundtrip(display);
+#endif
 	pointer = wl_seat_get_pointer(seat);
+#ifndef PS5WL_PS5
 	wl_pointer_add_listener(pointer, &p_listener, NULL);
+#endif
 	rel = zwp_relative_pointer_manager_v1_get_relative_pointer(rel_mgr, pointer);
+#ifndef PS5WL_PS5
 	zwp_relative_pointer_v1_add_listener(rel, &rel_listener, NULL);
+#endif
 
 	surface = wl_compositor_create_surface(compositor);
 	xs = xdg_wm_base_get_xdg_surface(wm_base, surface);
@@ -156,7 +204,11 @@ int main(void) {
 	wl_surface_commit(surface);
 	wl_display_roundtrip(display);
 	check(configured, "xdg toplevel configured");
+#ifdef PS5WL_PS5
+	fd = ps5wl_client_shm(W * H * 4);
+#else
 	fd = memfd_create("buf", 0);
+#endif
 	if (fd < 0 || ftruncate(fd, W * H * 4) != 0) { puts("FAIL memfd"); return 1; }
 	map = mmap(NULL, W * H * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	memset(map, 0x80, W * H * 4);
@@ -171,8 +223,27 @@ int main(void) {
 	check(presented_ev || discarded_ev, "wp_presentation feedback answered (presented or discarded)");
 	check(presented_ev, "wp_presentation feedback: presented");
 
+#ifdef PS5WL_PS5
+	/* No virtual pointer exists on the production PS5 backend.  Exercise
+	 * relative/constraint object requests, not activation or pointer motion. */
+	lock = zwp_pointer_constraints_v1_lock_pointer(constraints, surface, pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+	check(wl_display_roundtrip(display) >= 0, "pointer lock request accepted");
+	zwp_locked_pointer_v1_destroy(lock);
+	check(wl_display_roundtrip(display) >= 0, "pointer unlock request accepted");
+	region = wl_compositor_create_region(compositor);
+	wl_region_add(region, 100, 100, 200, 200);
+	conf = zwp_pointer_constraints_v1_confine_pointer(constraints, surface, pointer, region, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+	check(wl_display_roundtrip(display) >= 0, "pointer confine request accepted");
+	zwp_confined_pointer_v1_destroy(conf);
+	zwp_relative_pointer_v1_destroy(rel);
+	check(wl_display_roundtrip(display) >= 0, "relative pointer request accepted");
+	printf("RESULT failures=%d globals/presentation/objects; pointer motion not tested (physical input required)\n", failures);
+	/* Keep the mapped surface present for an external VideoOut capture. */
+	sleep(10);
+	ps5log_flush_wait(1500);
+#else
 	/* put the pointer in the window: the virtual pointer is absolute-positioned, then everything else is relative */
-	zwlr_virtual_pointer_v1_motion_absolute(vp, 0, 150, 120, 1280, 720);
+	zwlr_virtual_pointer_v1_motion_absolute(vp, 0, 150, 120, DISPLAY_WIDTH, DISPLAY_HEIGHT);
 	zwlr_virtual_pointer_v1_frame(vp);
 	pump_poll(300);
 	check(entered, "pointer entered the window");
@@ -193,7 +264,7 @@ int main(void) {
 	move(vp, 7, -3);
 	check(rel_count == 2 && fabs(rel_dx - 14) < 0.01 && fabs(rel_dy + 6) < 0.01, "locked: relative motion still delivered (14,-6)");
 	check(motion_count == 0, "locked: no wl_pointer.motion");
-	zwlr_virtual_pointer_v1_motion_absolute(vp, 0, 900, 600, 1280, 720);
+	zwlr_virtual_pointer_v1_motion_absolute(vp, 0, 900, 600, DISPLAY_WIDTH, DISPLAY_HEIGHT);
 	zwlr_virtual_pointer_v1_frame(vp);
 	pump_poll(200);
 	check(motion_count == 0, "locked: absolute motion ignored");
@@ -219,7 +290,8 @@ int main(void) {
 	zwp_confined_pointer_v1_destroy(conf);
 	pump_poll(200);
 
-	wl_display_disconnect(display);
 	printf("RESULT failures=%d\n", failures);
+#endif
+	wl_display_disconnect(display);
 	return failures;
 }
