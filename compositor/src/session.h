@@ -10,8 +10,11 @@
  * ops of core/include/lkl_core_abi.h; see session_ps5.c).  The state machine here is plain C over a wl_event_loop, so a
  * host test can drive it with a fake guest (tests/session.c).
  *
- * Threading: everything runs on the compositor's event-loop thread.  The teardown ops (HALT up to a few seconds,
- * DETACH) run synchronously on it: the compositor is going away and its clients have already lost the guest.
+ * Threading: on the PS5 only session_start_async.c owns attach/donate/boot
+ * on a worker; the main loop never touches session state until that worker
+ * completes. Quit/teardown then run on the compositor's event-loop thread;
+ * HALT/DETACH are synchronous only while leaving the compositor. Host and
+ * command-backed sessions start synchronously on the event-loop thread.
  */
 #ifndef PS5WL_SESSION_H
 #define PS5WL_SESSION_H

@@ -1,5 +1,6 @@
 /* Best-effort userspace containment; no handler can recover a kernel deadlock. */
 #define _XOPEN_SOURCE 700
+#include "safety_phase.h"
 #include "ps5.h"
 #include "ps5log.h"
 #include <pthread.h>
@@ -111,6 +112,24 @@ void ps5_safety_grace(unsigned timeout_ms) {
  atomic_store(&grace_until, end);
  atomic_store(&deadline, end);
  atomic_store(&armed, true);
+}
+long ps5_safety_phase_begin(unsigned timeout_ms) {
+ long normal_deadline = atomic_load_explicit(&deadline, memory_order_relaxed);
+ long now = milliseconds();
+ long end = ps5wl_safety_phase_until(now, timeout_ms, normal_deadline);
+ /* Attach/donate/boot run on a worker while the compositor's event loop
+  * continues heartbeating. Cap startup independently of the normal
+  * validation deadline, without disabling the watchdog. */
+ atomic_store_explicit(&heartbeat, now, memory_order_relaxed);
+ atomic_store_explicit(&grace_until, end, memory_order_relaxed);
+ atomic_store_explicit(&deadline, end, memory_order_relaxed);
+ return normal_deadline;
+}
+void ps5_safety_phase_end(long normal_deadline) {
+ /* Restore the live heartbeat before lifting the grace period. */
+ atomic_store_explicit(&heartbeat, milliseconds(), memory_order_relaxed);
+ atomic_store_explicit(&deadline, normal_deadline, memory_order_relaxed);
+ atomic_store_explicit(&grace_until, 0, memory_order_relaxed);
 }
 void ps5_safety_video(int handle) {
  atomic_store(&heartbeat, milliseconds());

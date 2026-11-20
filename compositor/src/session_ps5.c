@@ -52,11 +52,13 @@ static int ps5_attach(void *ctx) {
 	int rc;
 
 	(void)ctx;
+	wlr_log(WLR_INFO, "session: ml_attach begin pid=%d uid=%u", getpid(), (unsigned)getuid());
 	rc = ml_attach();
 	if (rc != 0) {
 		wlr_log(WLR_ERROR, "session: ml_attach failed, step %d (nothing changed)", rc);
 		return -EIO;
 	}
+	wlr_log(WLR_INFO, "session: ml_attach complete; binding core to pid=%d", getpid());
 	rax = ml_dispatch(2 /* hello */, (uint64_t)KERNEL_ADDRESS_TEXT_BASE,
 			STAGE_CONTROL | ((uint64_t)(STAGE_FLAG_ATTACH | STAGE_FLAG_BIND) << 20), (uint64_t)KERNEL_ADDRESS_DATA_BASE,
 			(uint64_t)getpid(), CORE_ARG_MAGIC, &rdx, &carry);
@@ -66,6 +68,7 @@ static int ps5_attach(void *ctx) {
 		(void)ml_detach();      /* the core did not take the vector: the library's own attachment goes */
 		return -EIO;
 	}
+	wlr_log(WLR_INFO, "session: core attached; RAM donation is next");
 	return 0;
 }
 
@@ -96,16 +99,6 @@ static int sce_map(void **va, size_t len, int64_t phys, size_t align) {
 }
 static int sce_unmap(void *va, size_t len) { return sceKernelMunmap(va, len); }
 static int sce_release(int64_t phys, size_t len) { return sceKernelReleaseDirectMemory(phys, len); }
-static int64_t sce_available(void) {
-	int64_t start = 0;
-	size_t avail = 0;
-	const int64_t pool = sceKernelGetDirectMemorySize();
-
-	if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, 0x4000, &start, &avail) != 0) {
-		return -1;
-	}
-	return (int64_t)avail;
-}
 static void donate_log(const char *fmt, ...) {
 	char line[512];
 	va_list ap;
@@ -116,13 +109,15 @@ static void donate_log(const char *fmt, ...) {
 	wlr_log(WLR_INFO, "donate: %s", line);
 }
 
-static const struct ps5wl_dmem_ops donate_ops = { sce_alloc, sce_map, sce_unmap, sce_release, sce_available, ps5wl_core_ctl, donate_log };
+static const struct ps5wl_dmem_ops donate_ops = { sce_alloc, sce_map, sce_unmap, sce_release, ps5wl_core_ctl, donate_log };
 static struct ps5wl_donation donation;
 
 static int ps5_donate_ram(void *ctx) {
 	int rc;
 
 	(void)ctx;
+	wlr_log(WLR_INFO, "session: allocating %u MiB donation in %u MiB extents",
+			(unsigned)PS5WL_DONATE_MIB, (unsigned)PS5WL_DONATE_EXTENT_MIB);
 	rc = ps5wl_donation_alloc(&donate_ops, &donation, PS5WL_DONATE_MIB, PS5WL_DONATE_EXTENT_MIB);
 	if (rc < 0) {
 		return rc;
@@ -144,6 +139,7 @@ static int ps5_ram_return(void *ctx) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
+	wlr_log(WLR_INFO, "session: BOOT begin");
 	return ps5wl_session_boot_core();
 }
 

@@ -46,6 +46,10 @@
 #include "session_ops.h"
 #ifdef PS5WL_PS5
 #include "backend/ps5/ps5.h"
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+#include "session_start_async.h"
+#include "kernel_copy_sync.h"
+#endif
 #include <wlr/render/vulkan.h>
 #include "ps5wl_vulkan.h"
 #include "ps5log.h"
@@ -113,6 +117,11 @@ struct tinywl_server {
 
 	/* The Linux guest session this process owns (NULL: plain compositor) and the modal Quit prompt. */
 	struct ps5wl_session *session;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	struct ps5wl_session_start_job *session_start_job;
+	long session_start_normal_deadline;
+	bool session_quit_pending, session_quit_force;
+#endif
 	struct ps5wl_quit_prompt *quit_prompt;
 	const char *core_app_id;    /* xdg app_id of the guest's display surface */
 	#ifndef PS5WL_PS5
@@ -228,6 +237,13 @@ static void keyboard_handle_modifiers(
 /* Quit means ending the guest session first (power button, bounded wait, HALT, detach) and only then the compositor.  Without
  * a session (host runs, no guest) there is nothing to end. */
 static void server_quit(struct tinywl_server *server, bool force) {
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (server->session_start_job != NULL) {
+		server->session_quit_pending = true;
+		server->session_quit_force |= force;
+		return; /* the worker alone owns session state until startup completes */
+	}
+#endif
 	if (server->session != NULL) {
 		ps5wl_session_quit(server->session, force);
 	} else {
@@ -241,6 +257,27 @@ static void session_done(void *data, bool clean) {
 	wlr_log(WLR_INFO, "guest session ended (%s); leaving the compositor", clean ? "clean" : "with errors");
 	wl_display_terminate(server->wl_display);
 }
+
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+static void session_start_finished(void *data, int result) {
+	struct tinywl_server *server = data;
+	struct ps5wl_session_start_job *job = server->session_start_job;
+	server->session_start_job = NULL;
+	ps5wl_session_start_job_destroy(job); /* worker completed before callback */
+	ps5_safety_phase_end(server->session_start_normal_deadline);
+	if (result < 0) {
+		wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
+		ps5wl_session_destroy(server->session);
+		server->session = NULL;
+	}
+	if (server->session_quit_pending) {
+		server_quit(server, server->session_quit_force);
+		return;
+	}
+	/* No native client autostart races the loader's stock-vector snapshot. */
+	ps5_autostart();
+}
+#endif
 
 static void server_show_quit_prompt(struct tinywl_server *server) {
 	if (server->quit_prompt == NULL) {
@@ -1007,6 +1044,8 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	wl_list_remove(&toplevel->link);
 }
 
+static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel);
+
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	/* Called when a new surface state is committed. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
@@ -1018,6 +1057,11 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 #else
 		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, 0, 0);
 #endif
+		/* xdg_toplevel.set_fullscreen may precede the first empty surface
+		 * commit. Defer its configure until wlroots marks the role initialized. */
+		if (toplevel->xdg_toplevel->requested.fullscreen) {
+			apply_xdg_toplevel_fullscreen(toplevel);
+		}
 		wlr_log(WLR_INFO, "xdg toplevel initial commit app_id=%s",
 			toplevel->xdg_toplevel->app_id ? toplevel->xdg_toplevel->app_id : "(unset)");
 	} else if (toplevel->xdg_toplevel->base->surface->current.buffer) {
@@ -1118,10 +1162,7 @@ static void xdg_toplevel_request_maximize(
 	}
 }
 
-static void xdg_toplevel_request_fullscreen(
-		struct wl_listener *listener, void *data) {
-	struct tinywl_toplevel *toplevel =
-		wl_container_of(listener, toplevel, request_fullscreen);
+static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel) {
 	bool fullscreen = toplevel->xdg_toplevel->requested.fullscreen;
 	if (fullscreen && !toplevel->fullscreen) {
 		toplevel->restore_geometry = toplevel->xdg_toplevel->base->geometry;
@@ -1147,6 +1188,17 @@ static void xdg_toplevel_request_fullscreen(
 	}
 	toplevel->fullscreen = fullscreen;
 	wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, fullscreen);
+}
+
+static void xdg_toplevel_request_fullscreen(
+		struct wl_listener *listener, void *data) {
+	struct tinywl_toplevel *toplevel =
+		wl_container_of(listener, toplevel, request_fullscreen);
+	(void)data;
+	if (!toplevel->xdg_toplevel->base->initialized) {
+		return; /* The initial empty commit will apply the requested state. */
+	}
+	apply_xdg_toplevel_fullscreen(toplevel);
 }
 
 static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
@@ -1304,6 +1356,22 @@ static int compositor_main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && PS5WL_TEST_SECONDS > 0
+	/* Only the foreground BigApp has a usable direct-memory pool. Check
+	 * before creating the GPU daemon, VideoOut or the guest session, so a
+	 * previous rung's retained allocation cannot be hidden by ours. */
+	int64_t pool = sceKernelGetDirectMemorySize(), first = 0;
+	size_t available = 0;
+	int pool_rc = pool > 0 ?
+		sceKernelAvailableDirectMemorySize(0, pool, 0x4000, &first, &available) : -1;
+	ps5log("foreground direct memory pool %lld bytes, available %lld bytes rc=%d",
+			(long long)pool, pool_rc == 0 ? (long long)available : -1LL, pool_rc);
+	if (pool_rc != 0 || pool <= 0 || available != (uint64_t)pool) {
+		ps5log("foreground direct memory not fully available; refusing guest startup before attach");
+		ps5log_flush_wait(500);
+		return 1;
+	}
+#endif
 	ps5log_flush_wait(500);
 	wlr_log_init(WLR_INFO, payload_log);
 	ps5log("wlroots logger initialized");
@@ -1662,10 +1730,10 @@ static int compositor_main(int argc, char *argv[]) {
 
 	/* Set the WAYLAND_DISPLAY environment variable to our socket and run the
 	 * startup command if requested. */
-	setenv("WAYLAND_DISPLAY", socket, true);
-#ifdef PS5WL_PS5
+setenv("WAYLAND_DISPLAY", socket, true);
+#if defined(PS5WL_PS5) && (!defined(PS5WL_SESSION) || !PS5WL_SESSION)
 	ps5_autostart();
-#else
+#elif !defined(PS5WL_PS5)
 	if (startup_cmd && fork() == 0) {
 		execl("/bin/sh", "/bin/sh", "-c", startup_cmd, (void *)NULL);
 		perror("exec startup command");
@@ -1677,12 +1745,34 @@ static int compositor_main(int argc, char *argv[]) {
 	const struct ps5wl_session_ops *session_ops = ps5wl_session_ops_default();
 	if (session_ops != NULL) {
 		server.session = ps5wl_session_create(loop, session_ops, NULL, session_done, &server);
-		if (server.session == NULL || ps5wl_session_start(server.session) < 0) {
-			wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
-			ps5wl_session_destroy(server.session);
-			server.session = NULL;
+		if (server.session == NULL) {
+			wlr_log(WLR_ERROR, "guest session unavailable; running as a plain compositor");
+		} else {
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+			/* The worker alone touches session state until completion; the
+			 * Wayland loop starts immediately and keeps VideoOut heartbeating.
+			 * A 60s hard startup phase still terminates a wedged worker. */
+			server.session_start_normal_deadline = ps5_safety_phase_begin(60000);
+			server.session_start_job = ps5wl_session_start_async(loop, server.session,
+					session_start_finished, &server);
+			if (server.session_start_job == NULL) {
+				ps5_safety_phase_end(server.session_start_normal_deadline);
+				wlr_log(WLR_ERROR, "guest session worker unavailable; running as a plain compositor");
+				ps5wl_session_destroy(server.session);
+				server.session = NULL;
+			}
+#else
+			if (ps5wl_session_start(server.session) < 0) {
+				wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
+				ps5wl_session_destroy(server.session);
+				server.session = NULL;
+			}
+#endif
 		}
 	}
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (server.session_start_job == NULL) ps5_autostart();
+#endif
 
 	/* Run the Wayland event loop. This does not return until you exit the
 	 * compositor. Starting the backend rigged up all of the necessary event
@@ -1691,6 +1781,15 @@ static int compositor_main(int argc, char *argv[]) {
 	wlr_log(WLR_INFO, "Running Wayland compositor on WAYLAND_DISPLAY=%s",
 			socket);
 	wl_display_run(server.wl_display);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (server.session_start_job != NULL) {
+		/* A Quit or validation deadline ended the loop during startup.
+		 * Join before touching the session or GPU/audio resources. */
+		ps5wl_session_start_job_destroy(server.session_start_job);
+		server.session_start_job = NULL;
+		ps5_safety_phase_end(server.session_start_normal_deadline);
+	}
+#endif
 	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */
 	server.session = NULL;
 	ps5wl_quit_prompt_destroy(server.quit_prompt);
@@ -1753,6 +1852,9 @@ static int compositor_main(int argc, char *argv[]) {
 
 int main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+	ps5wl_kernel_copy_sync_enable();
+#endif
 	ps5_safety_identify();
 #endif
 	int status = compositor_main(argc, argv);

@@ -1,0 +1,11 @@
+[2228809 ms] ps5wl-compositor: sceAudioOut opened port=0x20000000 rate=48000 grain=256 software volume
+[2228809 ms] ps5wl-compositor: PS5 sink playing direct grains=1 output=256
+[2228809 ms] ps5wl-compositor: default_source: (unset) -> ps5.monitor
+[2228809 ms] ps5wl-compositor: default_sink: (unset) -> ps5
+[2228809 ms] ps5wl-compositor: Loaded "module-ps5-sink" (index: #0; argument: "").
+[2228809 ms] ps5wl-compositor: Loaded "module-native-protocol-unix" (index: #1; argument: "socket=/system_tmp/pulse/native auth-anonymous=1 auth-cookie=/data/ps5wl/pulse/cookie").
+[2228810 ms] ps5wl-compositor: Loaded "module-native-protocol-tcp" (index: #2; argument: "listen=0.0.0.0 port=4713 auth-anonymous=1 auth-cookie=/data/ps5wl/pulse/cookie").
+[2228810 ms] ps5wl-compositor: Loaded "module-suspend-on-idle" (index: #3; argument: "timeout=3").
+[2228810 ms] ps5wl-compositor: embedded PulseAudio 17.0 ready pid=125 unix=/system_tmp/pulse/native TCP=0.0.0.0:4713
+[2231810 ms] ps5wl-compositor: Sink ps5 idle for too long, suspending ...
+[2233802 ms] ps5wl-compositor: [../../../compositor/src/ps5wl.c:1690] session: audio modules did not become ready; refusing guest attach

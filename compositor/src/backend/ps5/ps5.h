@@ -90,6 +90,10 @@ void ps5_autostart(void);
 int ps5_safety_init(struct wl_event_loop *);
 int ps5_safety_thread_stack(unsigned);
 void ps5_safety_grace(unsigned timeout_ms);
+/* Bound the asynchronous session worker's startup phase without extending
+ * an existing validation deadline; restore that deadline at completion. */
+long ps5_safety_phase_begin(unsigned timeout_ms);
+void ps5_safety_phase_end(long normal_deadline);
 void ps5_safety_video(int);
 int ps5_safety_close(void);
 #if PS5WL_TEST_SECONDS > 0

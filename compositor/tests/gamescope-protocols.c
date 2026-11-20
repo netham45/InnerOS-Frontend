@@ -55,7 +55,7 @@ static struct wl_pointer *pointer;
 static struct wl_display *display;
 
 static int failures;
-static int configured, presented_ev, discarded_ev;
+static int configured, fullscreen_configured, presented_ev, discarded_ev;
 #ifndef PS5WL_PS5
 static int entered, locked_ev, unlocked_ev, confined_ev, motion_count, rel_count;
 static double rel_dx, rel_dy, last_sx, last_sy;
@@ -82,7 +82,13 @@ static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t s) { (void)d; xdg_w
 static const struct xdg_wm_base_listener wm_listener = { wm_ping };
 static void xs_configure(void *d, struct xdg_surface *s, uint32_t serial) { (void)d; xdg_surface_ack_configure(s, serial); configured = 1; }
 static const struct xdg_surface_listener xs_listener = { xs_configure };
-static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *s) { (void)d; (void)t; (void)w; (void)h; (void)s; }
+static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states) {
+	(void)d; (void)t; (void)w; (void)h;
+	uint32_t *state;
+	wl_array_for_each(state, states) {
+		if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN) fullscreen_configured = 1;
+	}
+}
 static void tl_close(void *d, struct xdg_toplevel *t) { (void)d; (void)t; }
 static const struct xdg_toplevel_listener tl_listener = { tl_configure, tl_close, NULL, NULL };
 
@@ -201,9 +207,13 @@ int main(void) {
 	xdg_surface_add_listener(xs, &xs_listener, NULL);
 	tl = xdg_surface_get_toplevel(xs);
 	xdg_toplevel_add_listener(tl, &tl_listener, NULL);
+	/* The in-kernel guest scanout presenter does this before its first empty
+	 * commit. The compositor must defer configure until the xdg role exists. */
+	xdg_toplevel_set_fullscreen(tl, NULL);
 	wl_surface_commit(surface);
 	wl_display_roundtrip(display);
 	check(configured, "xdg toplevel configured");
+	check(fullscreen_configured, "pre-initial-commit fullscreen configure");
 #ifdef PS5WL_PS5
 	fd = ps5wl_client_shm(W * H * 4);
 #else

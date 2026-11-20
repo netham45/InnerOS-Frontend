@@ -1,0 +1,9 @@
+[1366677 ms] ps5wl-compositor: sceAudioOut opened port=0x20000000 rate=48000 grain=256 software volume
+[1366677 ms] ps5wl-compositor: PS5 sink playing direct grains=1 output=256
+[1366677 ms] ps5wl-compositor: default_source: (unset) -> ps5.monitor
+[1366677 ms] ps5wl-compositor: default_sink: (unset) -> ps5
+[1366677 ms] ps5wl-compositor: Loaded "module-ps5-sink" (index: #0; argument: "").
+[1366677 ms] ps5wl-compositor: [/home/netham45/ps5_wayland/build/ps5/session-inputs/loader/phase3_runtime1060.c:259] ml_attach clone sysent slot=362 field=sysent-other off=0x0 expected=0xf8 live=0x00 word_expected=0xffffffffc48267f8 word_live=0x0000000000000000 orig=0xffffffffc53e1500 clone=0xffffff80112da3e0
+[1366677 ms] ps5wl-compositor: [/home/netham45/ps5_wayland/build/ps5/session-inputs/loader/ml_lib1060.c:92] ml_attach step16 stage=clone pid=113 uid=0 proc=0xffffe60f2ff526b8 stock_vector=0xffffffffc5fea6d8 stock_table=0xffffffffc53dd120 clone_vector=0xffffff80112d5000 clone_table=0xffffff80112d6000 hello_thunk=0xffffffffc4825d20
+[1366678 ms] ps5wl-compositor: [../../../compositor/src/session_ps5.c:57] session: ml_attach failed, step 16 (nothing changed)
+[1366678 ms] ps5wl-compositor: [../../../compositor/src/session.c:172] session: attach failed: -5

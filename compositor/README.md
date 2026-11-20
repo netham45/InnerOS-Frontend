@@ -213,7 +213,12 @@ toplevels nothing is swallowed.
 The ops that talk to the core are a table (`src/session.h`):
 - PS5, `-Dsession=true -Dloader_src_dir=... -Dcore_abi_dir=... -Dsession_boot_c=...`: `src/session_ps5.c`
   (loader `ml_attach` + `syscall 210`). The BOOT recipe is `ps5/app/ps5wl_boot_core.c` from the lkl-kernel tree;
-  it requires `core:2:prepare` first and live gpud/PulseAudio sockets in `PS5WL_SOCK_DIR`.
+  it requires `core:2:prepare` and `/data/lkl/root.img`. Native socket defaults are
+  gpud vtest `/system_tmp/ps5wl-gpu-0`, PulseAudio `/system_tmp/pulse/native`
+  and Wayland `/system_tmp/wayland-0`; PS5WL_GPU_DIR, PS5WL_SND_DIR and
+  PS5WL_WL_DIR override the directories separately. Legacy PS5WL_SOCK_DIR
+  selects the old common-directory layout for host fixtures, not native
+  acceptance.
   Optional app-owned RAM donation uses Ps5Mem's `ps5/app/ps5wl_donate.c`, `-Ddonate_mib=N`,
   `-Ddonate_extent_mib=E`, `-Ddonate_c=<file>`. The app donates before BOOT with **`LKL_RAM_F_KLEAVES`**:
   write-back 2 MiB kernel-arena leaves removed by the core after HALT. Sony's direct-memory DMAP alias is uncached
@@ -263,8 +268,11 @@ nested gamescope still lacks an i386 gamescope Vulkan WSI layer for PE32 Proton-
 
 ### Autonomous PS5 console queue (firmware 10.60)
 
-The session ladder is **pending**; the input-free B17 row below passed on PS5. Ps5Runner-2
-owns the console lock. Launch all payloads through `~/lkl-kernel/ps5/console.py
+The g18 resident-loader session ladder qualified **64/16, 256/16 and
+1024/64 MiB**, but **3072/256 MiB is NOT QUALIFIED**: its guest could not
+run or halt normally under native page-table-page pressure. Ps5Runner-2
+owns the console lock; no row is retried without a relevant fix.
+Launch all payloads through `~/lkl-kernel/ps5/console.py
 run ABSOLUTE_ELF --name lklfb-unique-name.elf`, never through `ps5ctl run`.
 Read-only `~/ps5_wayland/tools/ps5ctl screenshot --port 9531 --output
 ABSOLUTE_PNG` is permitted. Capture real exits, TCP logs and completed scanout
@@ -273,20 +281,191 @@ The diagnostic compositor builds use a **PS5-only** 90-second shutdown timer,
 not Linux guest configuration. Each foreground app must log `bounded hardware
 validation timeout; releasing VideoOut` and `compositor clean shutdown`.
 
-1. **First, F5-unblocked guest session 64/16**:
-   `build/ps5/session-elfs/ps5wl-install-kleaves64-bounded90.elf`, then
-   `launcher/ps5wl-launch-test.elf` through the installed icon/hbldr handler.
-   Require the core INIT+PREPARE and `/data/lkl/root.img` beforehand; otherwise
-   wait on this row and use an idle console gap for row 2. Expect installer
-   `register ... rc=0x0`, `install result=0`, `ready`; compositor
-   `ps5wl_donate: ... 64 MiB ...`, `LKL_CTL_RAM DONATE rc=0`,
-   `session: guest booted`, then `LKL_CTL_RAM RETURN rc=0` before clean exit.
-   No HALT/RAM_RETURN/DETACH errors or outstanding donation. Timer teardown
-   does not emit `session: done, clean`.
-   **Only after this passes**, the same steps and checks apply to bundled
-   256/16, 1024/64 and 3072/256 `ps5wl-install-kleaves*-bounded90.elf`
-   artifacts, stopping at the first failure. Return the console to its
-   ownership-checked idle baseline between rungs.
+1. **KLEAVES session ladder: 64/256/1024 passed, 3072 failed**:
+   g18's `ps5wl-install-kleaves64-precommit-fullscreen-bounded90.elf`
+   attached and bound, donated four 16 MiB extents, then logged
+   `session: guest booted` (`g18-k64-fullscreen-compositor.log:86-99`).
+   After its 90-second bound, `RAM_RETURN rc=0 donated=0 taken=0 nruns=0`,
+   compositor EXIT 0, core ring `process_exit` DEAD + bounded HALT errno 0,
+   table returned errno 0 and audit CLEAN, FINI PASS. Client TCP 9681
+   did not open, so no Wayland/Windows guest-client verdict follows.
+   The `direct memory available ... DIFFERS` line is measured before
+   gpud, Pulse and VideoOut finish releasing their live buffers, not
+   after app exit; the read-only g18 kernel-dmem survey after exit matched
+   its initial free unit0 (0x5400000), but it is NOT a snapshot of the
+   app's separate 12 GiB direct-memory pool.
+   An initial 256/16 *installer only* reported `direct memory pool 0`,
+   available -1, rc=-1 (`g18-k256-installer.log:9`): background installers
+   cannot query the foreground BigApp's direct-memory budget. No 256 MiB
+   app was launched or RAM donated; PREPARE and FINI passed. The failed
+   installer-side check was removed. The ladder's replacement installers
+   under `build/ps5/session-elfs/` match
+   `ps5wl-install-kleaves*-foregroundgate-bounded90.elf` for 256, 1024
+   and 3072 MiB. Each bounded foreground app logs before wl_display,
+   gpud or VideoOut allocates and before attach:
+   `foreground direct memory pool 12884901888 bytes, available 12884901888 bytes rc=0`.
+   If the foreground pool isn't fully available, that validation app
+   refuses guest startup before attach and exits; stop the ladder.
+   Each successful app must pass attach/BIND, its 16/16/12 extents'
+   DONATE, `guest booted`, bounded EXIT 0, empty RAM_RETURN, core
+   process-exit HALT and audit CLEAN, then guarded FINI. Stop at the first
+   failure; do not confuse the compositor's in-flight teardown snapshot
+   with its early foreground snapshot. Reinitialize core with
+   `core:2:prepare=1` before each rung and `core:2` FINI afterward;
+   never run a second resident loader on this boot.
+   The corrected 256/16 installer SHA `f9be875b…` and 1024/64 installer
+   SHA `f05cdebe…` each logged a full 12884901888-byte foreground pool
+   (the latter confirms the previous app's release), attached and bound,
+   donated 16 extents, BOOTed a guest, ran until bounded EXIT 0, returned
+   the donation empty, and passed core HALT/table return/audit CLEAN and
+   guarded FINI. Receipts: `g18-k256-fg-compositor.log` and
+   `g18-k1024-fg-compositor.log`; previous=True FINI rings under
+   `artifacts/ps5/20261120T170822824356Z-loader-g18-k256-fg-f/` and
+   `artifacts/ps5/20261120T171234820797Z-loader-g18-k1024-fg-f/`.
+   The 3072/256 installer SHA `99adb48e…` also had a full foreground
+   pool, attached and bound, donated 12 extents, received `guest booted`,
+   and exited at the 90-second bound with empty RAM_RETURN and FINI. But
+   its previous=True ring
+   `artifacts/ps5/20261120T171641847361Z-loader-g18-k3072-fg-f/`
+   reports `core_halt result=0 linux_halted=0`, ptpool free 676/8241
+   below floor 1024, refused 4459/4860, lowest 643; 2443 ring entries
+   were overwritten by refusal logs. Ps5Core traced denied guest
+   page-table allocations (-EAGAIN/SIGBUS), so guest processes could
+   not complete cooperative shutdown. Core's bounded forced DEAD drain
+   succeeded, then returned the donated table and audited CLEAN;
+   cleanup is safe but the guest row **failed**, not a usable 3 GiB
+   session. A read-only post-exit survey found ptpool free 4568, versus
+   4628 on the initial g18 survey: this is transient pressure while the
+   compositor and guest run, not a cumulative leak. A fresh reboot
+   alone is not an established fix; reduce concurrent PT-page demand
+   before any changed 3072 MiB row. Do not repeat passed lower rungs.
+   g16's first 64/16 attempt **failed before donation**: root image,
+   INIT+PREPARE and installer passed, but `ml_attach` returned step 16 and
+   ps5wl fell back to a plain compositor. It exited cleanly at the bounded
+   timeout; that is not a guest-session pass. A suspected race in the loader's
+   whole-table `sysent` comparison (`sy_thrcnt` accounting on live threads)
+   led to a ps5wl-staged fix that excludes only that word; its host regression
+   passed, but **g17 still failed at the identical attach step 16** before
+   donation. The race was not the established cause. g17's resident loader
+   completed normal FINI, and its orphaned installer was stopped by exact PID.
+   A changed diagnostic ELF on the same resident loader (then FINI)
+   identified the actual failure point, not merely the return code:
+   the **second** `verify_p3_clone` compared syscall slot 362 offset 0;
+   stock word `0xffffffffc48267f8`, clone word zero. The first complete
+   clone verification had passed, as did the module/hello-route writes.
+   See `artifacts/ps5-loader-review/g17-k64-diag-compositor.log:75-78`.
+   The 256+ rows remain unrun.
+   Offline comparison: successful G1/G2 probe apps (`artifacts/ps5/`
+   `20261120T070012649063Z-app-m1-g1app/body.log` and
+   `20261120T070124952687Z-app-m1-g2app/body.log`) had PID 127/131,
+   UID 0, and `ml_attach rc=0` after roughly 15/16 ms. g17's installed
+   ps5wl BigApp was PID 107, UID 0, and failed at step 16. `ml_attach()`
+   takes **no arguments** in any of them: it obtains the calling process
+   and requires the same firmware stock vector/table addresses. The G1
+   `0x80` ATTACH and G2 `0x180` ATTACH|BIND flags occur **after** a successful
+   `ml_attach`, exactly as ps5wl's `0x180`; they cannot explain step 16.
+   Unlike the probes, g17's ps5wl had already started gpud, a flip-waiter
+   thread, native RADV, 250 Hz input, and embedded PulseAudio at attach;
+   native demo autostart is now deferred until after session startup.
+   The offline stock kernel image
+   `~/ps5_kernel/kernel_1060.bin`
+   (SHA256 `fc93309f12ec9c271ee9284d69761514aa4790fea48ad6913a924543185eee01`)
+   names **syscall slot 362 `kqueue`**: the syscall-name pointer array
+   at raw `0x2424fa0` indexes `kqueue` at 362; the static sysent at raw
+   `0xe71500` has `sy_narg=0` and `sy_call=0xffffffff9bf067f8`.
+   The g17 logged original word equals that `sy_call` relocated by
+   `0x28920000`, although the diagnostic reported the difference at
+   slot offset zero. Neither a Pulse module's ownership of the slot nor
+   the cause of the shifted original/zero clone is established; do not
+   mask slot 362 or infer a writer without evidence.
+   A second g17 K64 ELF logged four PA modules and
+   `embedded PulseAudio 17.0 ready`, then the compositor watchdog fired
+   `main-loop heartbeat stalled >3s` / EXIT 124 before attach/donation
+   (`artifacts/ps5-loader-review/g17-k64-audio-compositor.log:73-79`).
+   Its guarded resident-loader FINI passed with attachments and
+   router/module inflight all zero; installer PID 118 was stopped by
+   exact PID. A bounded-startup-phase ELF then logged all four modules
+   and `ready` yet refused attach after five seconds, reporting
+   `audio modules did not become ready`
+   (`artifacts/ps5-loader-review/g17-k64-safe-compositor.log:76-82`).
+   Its guarded FINI passed with zero attachments/inflight; installer
+   PID 123 was stopped by exact PID. A fourth g17 K64 run with the
+   asynchronous start and atomic readiness flag likewise logged all four
+   modules and `ready`, then falsely refused attachment after five seconds
+   (`artifacts/ps5-loader-review/g17-k64-replay-compositor.log:81-85,392`).
+   The compositor continued flipping and exited cleanly at its bound;
+   guarded FINI passed with zero attachments/inflight and installer PID
+   2930 was stopped by exact PID. None of these runs attached, donated,
+   or booted. The earlier host log replay **synthesized** readiness by
+   calling `ps5wl_audio_signal_ready()` on seeing a line of text; it did
+   not exercise the live embedded audio worker's publication and could
+   not establish whether the live gate would accept it.
+   Syscall 362 is stock `kqueue`, so the unproved audio gate and its
+   publisher have been removed entirely. The potentially blocking
+   attach/donate/BOOT still runs on a worker while the Wayland main loop
+   heartbeats, under a bounded 60-second startup lease. The real g17
+   diagnostic, watchdog and false-refusal excerpts are archived under
+   `~/lkl-kernel/artifacts/ps5-loader-review/`; the host replay of those
+   sequences covers asynchronous startup but cannot prove live audio
+   readiness. A gate-free g17 run reached `ml_attach` but failed the
+   **first** clone verifier at stock syscall slot 664 offset zero: expected
+   argument count 3, observed a process-looking kernel pointer
+   (`artifacts/ps5-loader-review/g17-k64-nogate-compositor.log:55-79`).
+   The 10.60 firmware profile in the G1/G2 probes and ps5wl is byte-identical;
+   their table addresses and the compiled `copy_kernel_region` are the same,
+   and the loader reserves all 64 KiB for a 35 KiB cloned sysent table.
+   The SDK's `crt1.o` instead shares one process-global kernel-copy pipe
+   across threads, and its `kernel_copyin/out` report success for any
+   nonnegative raw read/write, even a short transfer. The first attempted
+   process-wide wrapping build, SHA `9fdf4905…`, started an installer child
+   but never opened compositor port 9530; the loader PREPARE and FINI passed,
+   but there was **no ml_attach verdict** (`g17-k64-kcopy-*.log`). Offline
+   disassembly identified a startup regression in that build:
+   `_start->__crt_start` invokes CRT `__kernel_init` and `__patch_init`,
+   which call the wrapped kernel-copy functions before imported pthread
+   symbols are resolved. The corrected session passes these early,
+   single-threaded CRT copies through unchanged, then enables one
+   process-wide kernel-copy mutex at the start of ps5wl's `main()` before
+   any compositor threads run. From then on every linked CRT kernel-copy
+   call is serialized and raw pipe transfers complete exactly or fail on
+   EOF. The host regression covers pre-main pass-through plus eight
+   concurrent fake-pipe callers, forced short transfers, EOF and errors.
+   The source-fixed g17 K64 session now completed `ml_attach` and core BIND,
+   donated four 16 MiB extents (64 MiB) successfully, then returned `-ENOENT`
+   from the app's BOOT recipe before any core BOOT entry
+   (`g17-k64-kcopyready-compositor.log:77-85`; FINI had no attachments/inflight).
+   The `/data/lkl/root.img` image was verified by FTP; the recipe instead
+   opened a single default directory `/system_tmp/ps5wl` that the live
+   compositor never creates. gpud, PulseAudio and Wayland use the three
+   distinct socket locations above. The corrected BOOT recipe opens their
+   actual directories and passes their real basenames to GPU, audio, scanout
+   and bridge; host tests cover each dirfd/name and donor/no-donor variants.
+   The next g17 native-paths run passed attach/BIND and DONATE64, entered
+   BOOT and aborted in libc `__assert` (EXIT 134,
+   `g17-k64-nativepaths-compositor.log:86-141`); the network became
+   unreachable before guarded FINI. A user reboot restored the console
+   but destroyed g17's in-RAM core ring; its exit cleanup is unverified.
+   Symbolizing the seven logged frames against the exact built ELF maps the
+   abort to wlroots `wlr_xdg_surface_schedule_configure`'s
+   `assert(surface->initialized)` via ps5wl's fullscreen callback. The
+   kernel guest presenter sends `xdg_toplevel.set_fullscreen` BEFORE its
+   first empty `wl_surface.commit` (`core/dev/dev_gpu_wl.c:517-520`);
+   ps5wl now defers configure until the role's initial commit. A real
+   Wayland host client sends the exact order and verifies a fullscreen
+   configure, presentation and pointer protocols without an assert.
+   Ps5Core/Ps5Mem audited the controller `process_exit` handler: on app
+   death with BIND+DONATE the core should DEAD/HALT and return the donation
+   table before native direct-memory release; D3/D2/D4 console runs cover
+   pre-BOOT, running and signal-killed donors. Main accepts this source
+   audit before the corrected run on a fresh g18 resident loader.
+   That g18 run passed BOOT and post-exit cleanup as recorded above; the
+   cause of g17's network loss remains unknown. The random clone
+   mismatches ceased with serialized kernel copies, consistent with
+   SDK pipe contention but not proof of a particular concurrent writer.
+   Temporary clone-verifier masks and verbose attach diagnostics were
+   removed from the staged production loader; they are not part of the
+   subsequent KLEAVES ladder installers.
+
 2. **Input-free PS5 B17, no LKL core required: passed**.
    `build/ps5/session-elfs/ps5wl-install-nosession-b17-bounded90.elf`
    ran through the launcher/hbldr on native RADV. The completed scanout

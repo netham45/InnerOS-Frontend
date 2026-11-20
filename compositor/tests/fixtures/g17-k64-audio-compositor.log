@@ -1,0 +1,11 @@
+[1870181 ms] ps5wl-compositor: sceAudioOut opened port=0x20000000 rate=48000 grain=256 software volume
+[1870181 ms] ps5wl-compositor: PS5 sink playing direct grains=1 output=256
+[1870181 ms] ps5wl-compositor: default_source: (unset) -> ps5.monitor
+[1870181 ms] ps5wl-compositor: default_sink: (unset) -> ps5
+[1870181 ms] ps5wl-compositor: Loaded "module-ps5-sink" (index: #0; argument: "").
+[1870182 ms] ps5wl-compositor: Loaded "module-native-protocol-unix" (index: #1; argument: "socket=/system_tmp/pulse/native auth-anonymous=1 auth-cookie=/data/ps5wl/pulse/cookie").
+[1870182 ms] ps5wl-compositor: Loaded "module-native-protocol-tcp" (index: #2; argument: "listen=0.0.0.0 port=4713 auth-anonymous=1 auth-cookie=/data/ps5wl/pulse/cookie").
+[1870182 ms] ps5wl-compositor: Loaded "module-suspend-on-idle" (index: #3; argument: "timeout=3").
+[1870182 ms] ps5wl-compositor: embedded PulseAudio 17.0 ready pid=120 unix=/system_tmp/pulse/native TCP=0.0.0.0:4713
+ps5wl WATCHDOG main-loop heartbeat stalled >3s; closing VideoOut
+EXIT 124

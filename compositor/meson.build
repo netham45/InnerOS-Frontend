@@ -10,6 +10,7 @@ xkbcommon = dependency('xkbcommon', static: static_deps)
 
 sources = ['src/ps5wl.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
+kernel_copy_link_args = []
 includes = []
 if meson.is_cross_build()
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
@@ -40,7 +41,10 @@ if meson.is_cross_build()
       endif
     endforeach
     add_project_arguments('-DPS5WL_SESSION=1', language: 'c')
-    sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', get_option('session_boot_c')]
+    sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', 'src/kernel_copy_sync.c',
+      get_option('session_boot_c')]
+    kernel_copy_link_args = ['-Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=__crt_syscall']
+    sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
     foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c']
       sources += [loader / f]
@@ -83,7 +87,8 @@ if not meson.is_cross_build()
   sources += ['src/session_cmd.c']
 endif
 executable('ps5wl', sources, include_directories: includes,
-  dependencies: deps + [dependency('ps5wl-pulse', static: true)], install: true)
+  dependencies: deps + [dependency('ps5wl-pulse', static: true)],
+  link_args: kernel_copy_link_args, install: true)
 if meson.is_cross_build()
   foreach stage : [1, 2]
     executable('ps5wl-scanout-e' + stage.to_string(),
@@ -111,6 +116,22 @@ if not meson.is_cross_build()
   test('quitprompt', prompt_test)
   session_test = executable('session-test', ['tests/session.c', 'src/session.c'], dependencies: [wlroots, wayland_server])
   test('session', session_test, timeout: 30)
+  kernel_copy_test = executable('kernel-copy-sync-test',
+    ['tests/kernel-copy-sync.c', 'src/kernel_copy_sync.c'],
+    dependencies: [dependency('threads')])
+  test('kernel-copy-sync', kernel_copy_test)
+  safety_phase_test = executable('safety-phase-test', 'tests/safety-phase.c')
+  test('safety-session-phase', safety_phase_test)
+  g17_replay = executable('session-g17-replay',
+    ['tests/session-g17-replay.c', 'src/session.c', 'src/session_start_async.c'],
+    dependencies: [wlroots, wayland_server, dependency('threads')])
+  g17_logs = meson.project_source_root() / 'tests/fixtures'
+  test('session-g17-diag-replay', g17_replay,
+    args: [g17_logs / 'g17-k64-diag-compositor.log', 'diag'], timeout: 15)
+  test('session-g17-audio-replay', g17_replay,
+    args: [g17_logs / 'g17-k64-audio-compositor.log', 'audio'], timeout: 15)
+  test('session-g17-safe-replay', g17_replay,
+    args: [g17_logs / 'g17-k64-safe-compositor.log', 'safe'], timeout: 15)
   vk_xml = meson.project_source_root() / '../build/host/sources/wlroots-0.20.2/protocol/virtual-keyboard-unstable-v1.xml'
   scanner = find_program('wayland-scanner')
   vk_header = custom_target('vk-client-header', input: vk_xml, output: 'virtual-keyboard-unstable-v1-client-protocol.h',
