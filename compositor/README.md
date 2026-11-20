@@ -292,8 +292,12 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    ran through the launcher/hbldr on native RADV. The completed scanout
    `build/ps5/evidence/winevenus/b17-dmabuf.png` shows painted dma-buf pixels
    red-left/green-right. Initial client TCP 9681 closed before log capture;
-   no feedback verdict was inferred from the PNG. The focused, input-free
-   `build/ps5/clients/tests/ps5wl-dmabuf-feedback.elf` subsequently logged
+   no feedback verdict was inferred from the PNG. The console-tested painted
+   probe SHA256 was
+   `8402d040848cd1b111f653799cc167560d4596729ddc0e43c8a72f3cf976edf8`.
+   The later feedback-only source change rebuilt its local ELF without rerunning
+   the passed pixels.
+   The focused `build/ps5/clients/tests/ps5wl-dmabuf-feedback.elf` subsequently logged
    v4 feedback with `main_device=0xe280 target_device=0xe280`, 31 LINEAR
    formats (ARGB/XRGB both present), all three `negative-ok` rejections and
    `RESULT feedback-only failures=0` on TCP 9684:
