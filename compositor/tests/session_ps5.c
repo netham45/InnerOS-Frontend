@@ -73,6 +73,7 @@ int32_t sceKernelMunmap(void *address, size_t len) { (void)len; free(address); m
 static enum lkl_state core_state;
 static uint64_t donated_bytes;
 static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc;
+static unsigned donated_flags;
 static unsigned boot_ram_mib_seen;
 int ps5wl_core_ctl(unsigned op, void *args) {
 	switch (op) {
@@ -84,6 +85,8 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			unsigned i;
 
 			note("RAM_DONATE");
+			donated_flags = a->flags;
+			if (a->flags != LKL_RAM_F_KLEAVES) return -EINVAL;
 			if (donate_rc) { a->why = 7; return donate_rc; }
 			if (core_state == LKL_STATE_RUNNING) return -EBUSY;
 			for (i = 0; i < a->count; i++) donated_bytes += a->ext[i].len;
@@ -160,7 +163,7 @@ static void done(void *data, bool clean) { (void)data; done_called = true; done_
 static void reset(void) {
 	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; allocated_extents = 0; mapped_views = 0; alloc_fail = 0;
 	(void)mapped_views;
-	core_state = LKL_STATE_NONE; donated_bytes = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
+	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
 	done_called = false; done_clean = false; boot_ram_mib_seen = 0;
 }
 
@@ -212,6 +215,7 @@ int main(void) {
 	CHECK(core_state == LKL_STATE_RUNNING, "guest running");
 #ifdef PS5WL_DONATE_MIB
 	CHECK(mapped_views == 0 && allocated_extents == 4 && donated_bytes == (64ull << 20), "donated 64 MiB in 4 extents, the app's views dropped");
+	CHECK(donated_flags == LKL_RAM_F_KLEAVES, "session requested the console-proven write-back leaf arena, not DMAP");
 #endif
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
@@ -295,6 +299,20 @@ int main(void) {
 	CHECK(ps5wl_session_start(s) == 0, "start 3");
 	ps5wl_session_destroy(s);
 	CHECK(core_state == LKL_STATE_HALTED && allocated_extents == 0 && strstr(trace, "DETACH,ml_detach,") != NULL, "destroy of a live session: HALT, release, DETACH");
+	/* Without an app-side RAM override, a compiled donor BOOTs on exactly its donation; plain stays at 192 MiB. */
+	unsetenv("PS5WL_LKL_RAM_MIB");
+	reset();
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(ps5wl_session_start(s) == 0, "default RAM session starts");
+#ifdef PS5WL_DONATE_MIB
+	CHECK(boot_ram_mib_seen == PS5WL_DONATE_MIB && donated_flags == LKL_RAM_F_KLEAVES,
+			"compiled donated RAM is the BOOT default with KLEAVES");
+#else
+	CHECK(donated_flags == 0, "plain session never requested donation");
+	CHECK(boot_ram_mib_seen == 192, "plain BOOT default stays 192 MiB");
+#endif
+	ps5wl_session_destroy(s);
+	CHECK(core_state == LKL_STATE_HALTED && allocated_extents == 0, "default RAM session teardown");
 
 	unlink(img); rmdir(dir);
 	wl_event_loop_destroy(loop);

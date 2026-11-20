@@ -71,10 +71,11 @@ static int ps5_attach(void *ctx) {
 
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 /*
- * RAM donation (Ps5Mem's foreground-app library, ps5/app/ps5wl_donate.c; docs/PS5_FULL_SYSTEM_RAM_DESIGN.md): the app allocates PS5WL_DONATE_MIB of
- * direct memory with the normal API, donates it to the core BEFORE BOOT (BOOT then takes its ram_bytes from the donation: the recipe's
- * PS5WL_LKL_RAM_MIB must be <= PS5WL_DONATE_MIB), and gives it back after HALT.  Off by default (-Ddonate_mib=0: bring-up RAM from VM domain 0):
- * donating is gated by the process_exit handler milestone F5 (PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.1 S2).
+ * RAM donation (Ps5Mem's ps5/app/ps5wl_donate.c): allocate PS5WL_DONATE_MIB of normal direct memory, then donate it
+ * with LKL_RAM_F_KLEAVES before BOOT.  The core maps write-back 2 MiB arena leaves and removes them itself; the
+ * recipe's BOOT RAM must not exceed the donation.  Return the RAM after HALT, before releasing the app's extents.
+ * Sony's direct-memory DMAP alias is uncached, and old LKL_RAM_F_LEAVES cannot be removed by Sony's pmap_remove.
+ * Console process-exit safety milestone F5 gates enabling donation in a shipping session.
  */
 #ifndef PS5WL_DONATE_EXTENT_MIB
 #define PS5WL_DONATE_EXTENT_MIB 16
@@ -126,7 +127,7 @@ static int ps5_donate_ram(void *ctx) {
 	if (rc < 0) {
 		return rc;
 	}
-	return ps5wl_donation_donate(&donate_ops, &donation);   /* on failure the library has released everything */
+	return ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_KLEAVES); /* on failure the library releases all extents */
 }
 
 static int ps5_ram_return(void *ctx) {

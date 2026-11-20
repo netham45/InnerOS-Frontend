@@ -210,12 +210,19 @@ display surface (`PS5WL_CORE_APP_ID`, default `org.lkl.display`, set by core/dev
 toplevels nothing is swallowed.
 
 The ops that talk to the core are a table (`src/session.h`):
-- PS5, `-Dsession=true -Dml_lib_dir=... -Dcore_abi_dir=... -Dml_lib_objects=... -Dsession_boot_c=...`: `src/session_ps5.c`
-  (loader `ml_attach` + `syscall 210`). The BOOT recipe is the core owner's `ps5/app/ps5wl_boot_core.c` in the lkl-kernel tree
-  (`session_boot_c`; it needs the payload to have run `core:2:prepare`, and the gpud/PulseAudio sockets listening in
-  `PS5WL_SOCK_DIR` before BOOT). Optional RAM donation (Ps5Mem's `ps5/app/ps5wl_donate.c`): `-Ddonate_mib=N -Ddonate_c=<file>`
-  donates N MiB of the app's direct memory before BOOT (the recipe's `PS5WL_LKL_RAM_MIB` must be <= N) and returns it after HALT; off by
-  default (gated by the exit-handler milestone F5). Default PS5 builds have no session.
+- PS5, `-Dsession=true -Dloader_src_dir=... -Dcore_abi_dir=... -Dsession_boot_c=...`: `src/session_ps5.c`
+  (loader `ml_attach` + `syscall 210`). The BOOT recipe is `ps5/app/ps5wl_boot_core.c` from the lkl-kernel tree;
+  it requires `core:2:prepare` first and live gpud/PulseAudio sockets in `PS5WL_SOCK_DIR`.
+  Optional app-owned RAM donation uses Ps5Mem's `ps5/app/ps5wl_donate.c`, `-Ddonate_mib=N`,
+  `-Ddonate_extent_mib=E`, `-Ddonate_c=<file>`. The app donates before BOOT with **`LKL_RAM_F_KLEAVES`**:
+  write-back 2 MiB kernel-arena leaves removed by the core after HALT. Sony's direct-memory DMAP alias is uncached
+  and must not supply RAM; old `LKL_RAM_F_LEAVES` is refused. BOOT defaults to the compiled donation size N MiB;
+  an explicit native-app `PS5WL_LKL_RAM_MIB` may ask for less (never more). A donation/BOOT failure rolls back
+  without starting a smaller guest. RAM_RETURN and direct-memory release follow HALT before DETACH.
+  This build is **not** cleared for a console donation until F5 passes the donor-crash/arena-revocation gate.
+  The staged size ladder is 64/16 MiB (donation/extent; KLEAVES D1-f4 already passed), 256/16, 1024/64,
+  then 3072/256; at most 16 extents per call. Rebuild for each rung, only after the preceding rung passes.
+  Default PS5 builds have neither a guest session nor donation.
 - Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
   STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
 
