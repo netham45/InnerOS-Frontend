@@ -55,6 +55,21 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dpower=${PS5WL_POWER:-true}")
     args+=("-Dps5_renderer=${PS5WL_RENDERER:-vulkan}")
     args+=("-Dconsole_log_port=${PS5WL_LOG_PORT:-9530}")
+    if [[ ${PS5WL_SESSION:-false} == true ]]; then
+        # Guest-session build (ps5wl owns the Linux guest; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).  Inputs come from the lkl-kernel tree and the patched loader
+        # tree; compositor/tools/stage-session.sh copies them into build/ps5/session-inputs (the build container only mounts this repository).
+        IN="$ROOT/build/ps5/session-inputs"
+        for f in loader/ml_lib1060.c loader/include/ml_lib.h abi/lkl_core_abi.h app/ps5wl_boot_core.c; do
+            [[ -f $IN/$f ]] || { echo "Missing $IN/$f; run compositor/tools/stage-session.sh first." >&2; exit 1; }
+        done
+        args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi" "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c")
+        args+=(-Ddonate_mib=0)      # explicit: meson keeps the previous value of an option that is not passed again
+        if [[ ${PS5WL_DONATE_MIB:-0} -gt 0 ]]; then
+            [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
+            args+=("-Ddonate_mib=$PS5WL_DONATE_MIB" "-Ddonate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}" "-Ddonate_c=$IN/app/ps5wl_donate.c")
+        fi
+        OUT="$ROOT/build/ps5/compositor-session"
+    fi
 else
     export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib
     export LDFLAGS="-fuse-ld=lld -Wl,-rpath,$PREFIX/lib"

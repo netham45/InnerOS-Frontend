@@ -219,5 +219,14 @@ The ops that talk to the core are a table (`src/session.h`):
 - Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
   STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
 
-Tests (host): `meson test` (keyroute, quitprompt, session) and `compositor/tests/quit-session.sh` (headless compositor, keys
+Tests (host): `meson test` (keyroute, quitprompt, session), `compositor/tests/session_ps5.sh` (the real PS5 path: session.c + session_ps5.c + the donation library + the BOOT recipe against fakes of the loader library, direct memory and the core; with and without donation; stages sources from the lkl-kernel tree, `LKL_TREE`/`ML_LIB_DIR`) and `compositor/tests/quit-session.sh` (headless compositor, keys
 typed through a virtual keyboard, a fake guest: cancel, confirm, Ctrl+Alt+Backspace, SIGTERM, forced second SIGTERM, no session).
+
+## Nested gamescope
+
+gamescope's Wayland backend (`src/Backends/WaylandBackend.cpp`, `Init()`) refuses to start unless the outer compositor offers wl_compositor, wl_subcompositor,
+xdg_wm_base, zwp_linux_dmabuf_v1 (v3+), wp_viewporter, **wp_presentation**, **zwp_relative_pointer_manager_v1**, **zwp_pointer_constraints_v1** and wl_shm.
+ps5wl lacked the three in bold: they are added (`wlr_presentation_create`, relative-pointer manager, pointer constraints). Constraints follow pointer focus
+(one active constraint): a locked pointer does not move and gets relative motion only, a confined pointer is kept inside its region, absolute motion is ignored
+while locked. `compositor/tests/gamescope-protocols.sh` drives it end to end on a headless ps5wl through a virtual pointer (presentation feedback, relative motion,
+lock/unlock, confine at the region edge); `registry-dump` (the smoke test) now requires the three globals.

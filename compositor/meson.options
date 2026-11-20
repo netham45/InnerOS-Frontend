@@ -9,15 +9,13 @@ option('ps5_renderer', type: 'combo', choices: ['pixman', 'vulkan'], value: 'vul
 option('console_log_port', type: 'integer', value: 9530, min: 1, max: 65535,
   description: 'Compositor pull-log port; GPU ladder uses 9652–9679')
 option('session', type: 'boolean', value: false,
-  description: 'PS5: own the Linux guest session (ml_attach + core control ops; needs -Dml_lib_dir, -Dcore_abi_dir, -Dsession_boot_c)')
-option('ml_lib_dir', type: 'string', value: '',
-  description: 'PS5 session: directory with ml_lib.h and the built loader objects (the generic loader client library)')
+  description: 'PS5: own the Linux guest session (ml_attach + core control ops; needs -Dloader_src_dir, -Dcore_abi_dir, -Dsession_boot_c; compositor/tools/stage-session.sh stages them)')
+option('loader_src_dir', type: 'string', value: '',
+  description: 'PS5 session: the patched loader source tree (patch standalone-89-ml-lib applied: ml_lib1060.c, phase2/phase3, firmware_profile, kdlsym, paging, util, include/ml_lib.h) compiled into ps5wl')
 option('core_abi_dir', type: 'string', value: '',
   description: 'PS5 session: directory with lkl_core_abi.h and lkl_bridge_abi.h (core/include of the lkl-kernel tree)')
 option('session_boot_c', type: 'string', value: '',
   description: 'PS5 session: C file defining ps5wl_session_boot_core() (the core owner BOOT recipe)')
-option('ml_lib_objects', type: 'array', value: [],
-  description: 'PS5 session: built objects of the loader client library (ml_lib1060.c and the loader sources it needs)')
 option('donate_mib', type: 'integer', value: 0, min: 0, max: 4096,
   description: 'PS5 session: donate this many MiB of the app direct memory as guest RAM before BOOT (0 = bring-up RAM from VM domain 0; gated by the exit-handler milestone F5)')
 option('donate_extent_mib', type: 'integer', value: 16, min: 2, max: 256,

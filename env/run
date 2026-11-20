@@ -35,5 +35,9 @@ args=(run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
       --env "PS5_PAYLOAD_SDK=${PS5_PAYLOAD_SDK:-$repo/.sdk}"
       --env "PS5_HOST=${PS5_HOST:-192.168.3.211}"
       --env "PLDMGR_PORT=${PLDMGR_PORT:-8084}")
+# Build knobs (PS5WL_SESSION, PS5WL_DONATE_MIB, PS5WL_TEST_SECONDS, ...) pass through; PS5WL_BUILD_ENV stays fixed.
+while IFS= read -r name; do
+    [[ $name == PS5WL_BUILD_ENV ]] || args+=(--env "$name")
+done < <(compgen -e PS5WL_)
 if [[ -t 0 && -t 1 ]]; then args+=(-it); fi
 exec podman "${args[@]}" "$image" "$@"

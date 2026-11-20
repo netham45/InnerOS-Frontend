@@ -9,9 +9,8 @@ wayland_server = dependency('wayland-server', version: '>=1.24.0', static: stati
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
 sources = ['src/ps5wl.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
-deps = [wlroots, wayland_server, xkbcommon, dependency('threads')]
+deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
 includes = []
-session_link_args = []
 if meson.is_cross_build()
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
@@ -33,16 +32,21 @@ if meson.is_cross_build()
     sources += ['src/backend/ps5/power.c']
   endif
   includes += include_directories('../common/ps5log')
+  cc_session = meson.get_compiler('c')
   if get_option('session')
-    foreach name : ['ml_lib_dir', 'core_abi_dir', 'session_boot_c']
+    foreach name : ['loader_src_dir', 'core_abi_dir', 'session_boot_c']
       if get_option(name) == ''
         error('-Dsession=true needs -D' + name)
       endif
     endforeach
     add_project_arguments('-DPS5WL_SESSION=1', language: 'c')
     sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', get_option('session_boot_c')]
-    includes += include_directories(get_option('ml_lib_dir'), get_option('core_abi_dir'))
-    session_link_args += get_option('ml_lib_objects')
+    loader = get_option('loader_src_dir')
+    foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c']
+      sources += [loader / f]
+    endforeach
+    includes += include_directories(loader / 'include', loader, get_option('core_abi_dir'))
+    deps += cc_session.find_library('kernel_sys')
     if get_option('donate_mib') > 0
       if get_option('donate_c') == ''
         error('-Ddonate_mib needs -Ddonate_c (ps5wl_donate.c)')
@@ -78,7 +82,7 @@ endif
 if not meson.is_cross_build()
   sources += ['src/session_cmd.c']
 endif
-executable('ps5wl', sources, include_directories: includes, link_args: session_link_args,
+executable('ps5wl', sources, include_directories: includes,
   dependencies: deps + [dependency('ps5wl-pulse', static: true)], install: true)
 if meson.is_cross_build()
   foreach stage : [1, 2]
@@ -115,6 +119,21 @@ if not meson.is_cross_build()
     command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
   keys_client = executable('keys-client', ['tests/keys-client.c', vk_header, vk_code],
     dependencies: [dependency('wayland-client', version: '>=1.24.0'), xkbcommon])
+  wp_dir = meson.project_source_root() / '../build/host/sources/wayland-protocols-1.47'
+  wlr_dir = meson.project_source_root() / '../build/host/sources/wlroots-0.20.2/protocol'
+  gs_xmls = [wp_dir / 'stable/xdg-shell/xdg-shell.xml', wp_dir / 'stable/presentation-time/presentation-time.xml',
+    wp_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml', wp_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
+    wlr_dir / 'wlr-virtual-pointer-unstable-v1.xml']
+  gs_sources = ['tests/gamescope-protocols.c']
+  foreach xml : gs_xmls
+    base = fs.stem(xml)
+    gs_sources += custom_target(base + '-client-header', input: xml, output: base + '-client-protocol.h',
+      command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+    gs_sources += custom_target(base + '-code', input: xml, output: base + '-protocol.c',
+      command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+  endforeach
+  gs_client = executable('gamescope-protocols', gs_sources,
+    dependencies: [dependency('wayland-client', version: '>=1.24.0'), meson.get_compiler('c').find_library('m')])
   test('capture-png', find_program('python3'),
     args: [files('tests/capture.py'), capture_test], timeout: 15)
 endif

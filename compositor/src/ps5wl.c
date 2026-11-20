@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <getopt.h>
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -29,6 +30,9 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_presentation_time.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
@@ -97,6 +101,15 @@ struct tinywl_server {
 	struct wlr_output_layout *output_layout;
 	struct wl_list outputs;
 	struct wl_listener new_output;
+
+	/* Protocols nested gamescope (its Wayland backend) requires: wp_presentation (pacing), zwp_relative_pointer_manager_v1 and zwp_pointer_constraints_v1
+	 * (mouse look).  It refuses to start when any of them is missing (gamescope src/Backends/WaylandBackend.cpp, Init()). */
+	struct wlr_presentation *presentation;
+	struct wlr_relative_pointer_manager_v1 *relative_pointer;
+	struct wlr_pointer_constraints_v1 *pointer_constraints;
+	struct wl_listener new_constraint;
+	struct wl_listener constraint_destroy;
+	struct wlr_pointer_constraint_v1 *active_constraint;
 
 	/* The Linux guest session this process owns (NULL: plain compositor) and the modal Quit prompt. */
 	struct ps5wl_session *session;
@@ -487,6 +500,95 @@ static void seat_request_cursor(struct wl_listener *listener, void *data) {
 	}
 }
 
+/* ---- pointer constraints: at most one active constraint, the one of the surface that has pointer focus ---- */
+
+static void constraint_destroyed(struct wl_listener *listener, void *data) {
+	struct tinywl_server *server = wl_container_of(listener, server, constraint_destroy);
+
+	(void)data;
+	wl_list_remove(&server->constraint_destroy.link);
+	wl_list_init(&server->constraint_destroy.link);
+	server->active_constraint = NULL;
+}
+
+static void set_active_constraint(struct tinywl_server *server, struct wlr_pointer_constraint_v1 *constraint) {
+	struct wlr_pointer_constraint_v1 *old = server->active_constraint;
+
+	if (old == constraint) {
+		return;
+	}
+	if (old != NULL) {
+		wl_list_remove(&server->constraint_destroy.link);       /* deactivating a one-shot constraint destroys it: we must not hear about that */
+		wl_list_init(&server->constraint_destroy.link);
+		server->active_constraint = NULL;
+		wlr_pointer_constraint_v1_send_deactivated(old);
+	}
+	if (constraint != NULL) {
+		server->active_constraint = constraint;
+		server->constraint_destroy.notify = constraint_destroyed;
+		wl_signal_add(&constraint->events.destroy, &server->constraint_destroy);
+		wlr_pointer_constraint_v1_send_activated(constraint);
+	}
+}
+
+static void constraint_follow_focus(struct tinywl_server *server, struct wlr_surface *focused) {
+	struct wlr_pointer_constraint_v1 *constraint = focused == NULL ? NULL :
+		wlr_pointer_constraints_v1_constraint_for_surface(server->pointer_constraints, focused, server->seat);
+
+	set_active_constraint(server, constraint);
+}
+
+static void server_new_constraint(struct wl_listener *listener, void *data) {
+	struct tinywl_server *server = wl_container_of(listener, server, new_constraint);
+	struct wlr_pointer_constraint_v1 *constraint = data;
+
+	if (constraint->surface == server->seat->pointer_state.focused_surface) {
+		set_active_constraint(server, constraint);
+	}
+}
+
+/* The surface-local position of a layout point on the constrained surface (the surface origin is its xdg toplevel's scene node). */
+static bool constraint_surface_coords(struct wlr_pointer_constraint_v1 *constraint, double lx, double ly, double *sx, double *sy) {
+	struct wlr_xdg_surface *xdg = wlr_xdg_surface_try_from_wlr_surface(constraint->surface);
+	struct wlr_scene_tree *tree = xdg != NULL ? xdg->data : NULL;
+	int ox, oy;
+
+	if (tree == NULL || !wlr_scene_node_coords(&tree->node, &ox, &oy)) {
+		return false;
+	}
+	*sx = lx - ox;
+	*sy = ly - oy;
+	return true;
+}
+
+/* The pointer delta to apply to the cursor given the active constraint: locked = none; confined = the part that keeps it inside the region. */
+static void constrain_delta(struct tinywl_server *server, double *dx, double *dy) {
+	struct wlr_pointer_constraint_v1 *constraint = server->active_constraint;
+	double sx, sy;
+
+	if (constraint == NULL) {
+		return;
+	}
+	if (constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+		*dx = 0;
+		*dy = 0;
+		return;
+	}
+	if (!constraint_surface_coords(constraint, server->cursor->x, server->cursor->y, &sx, &sy)) {
+		return;
+	}
+	if (!pixman_region32_contains_point(&constraint->region, (int)floor(sx + *dx), (int)floor(sy + *dy), NULL)) {
+		if (pixman_region32_contains_point(&constraint->region, (int)floor(sx + *dx), (int)floor(sy), NULL)) {
+			*dy = 0;
+		} else if (pixman_region32_contains_point(&constraint->region, (int)floor(sx), (int)floor(sy + *dy), NULL)) {
+			*dx = 0;
+		} else {
+			*dx = 0;
+			*dy = 0;
+		}
+	}
+}
+
 static void seat_pointer_focus_change(struct wl_listener *listener, void *data) {
 	struct tinywl_server *server = wl_container_of(
 			listener, server, pointer_focus_change);
@@ -497,6 +599,7 @@ static void seat_pointer_focus_change(struct wl_listener *listener, void *data) 
 	if (event->new_surface == NULL) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	}
+	constraint_follow_focus(server, event->new_surface);
 }
 
 static void seat_request_set_selection(struct wl_listener *listener, void *data) {
@@ -657,8 +760,15 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 	 * special configuration applied for the specific input device which
 	 * generated the event. You can pass NULL for the device if you want to move
 	 * the cursor around without any input. */
-	wlr_cursor_move(server->cursor, &event->pointer->base,
-			event->delta_x, event->delta_y);
+	double dx = event->delta_x, dy = event->delta_y;
+
+	wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer, server->seat,
+			(uint64_t)event->time_msec * 1000, dx, dy, event->unaccel_dx, event->unaccel_dy);
+	constrain_delta(server, &dx, &dy);
+	if (dx == 0 && dy == 0 && server->active_constraint != NULL) {
+		return;         /* locked, or pinned at the edge of the confinement region: the cursor and the client's motion stay where they are */
+	}
+	wlr_cursor_move(server->cursor, &event->pointer->base, dx, dy);
 	process_cursor_motion(server, event->time_msec);
 }
 
@@ -673,6 +783,9 @@ static void server_cursor_motion_absolute(
 	struct tinywl_server *server =
 		wl_container_of(listener, server, cursor_motion_absolute);
 	struct wlr_pointer_motion_absolute_event *event = data;
+	if (server->active_constraint != NULL && server->active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+		return;         /* a locked pointer does not move (absolute devices have no relative motion to report) */
+	}
 	wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x,
 		event->y);
 	process_cursor_motion(server, event->time_msec);
@@ -1388,6 +1501,17 @@ static int compositor_main(int argc, char *argv[]) {
 	/* wp_viewporter: Wine's Wayland driver refuses to start without it ("Wayland compositor doesn't support wp_viewporter"); the scene graph
 	 * already honours the viewport of a committed surface. */
 	wlr_viewporter_create(server.wl_display);
+	/* nested gamescope needs wp_presentation + relative pointer + pointer constraints (see struct tinywl_server) */
+	server.presentation = wlr_presentation_create(server.wl_display, server.backend, 2);
+	server.relative_pointer = wlr_relative_pointer_manager_v1_create(server.wl_display);
+	server.pointer_constraints = wlr_pointer_constraints_v1_create(server.wl_display);
+	if (server.presentation == NULL || server.relative_pointer == NULL || server.pointer_constraints == NULL) {
+		wlr_log(WLR_ERROR, "presentation/relative-pointer/pointer-constraints globals unavailable");
+		return 1;
+	}
+	wl_list_init(&server.constraint_destroy.link);
+	server.new_constraint.notify = server_new_constraint;
+	wl_signal_add(&server.pointer_constraints->events.new_constraint, &server.new_constraint);
 
 	/* Creates an output layout, which a wlroots utility for working with an
 	 * arrangement of screens in a physical layout. */
@@ -1592,6 +1716,10 @@ static int compositor_main(int argc, char *argv[]) {
 	wl_list_remove(&server.new_input.link);
 	wl_list_remove(&server.request_cursor.link);
 	wl_list_remove(&server.pointer_focus_change.link);
+	wl_list_remove(&server.new_constraint.link);
+	if (server.active_constraint != NULL) {
+		wl_list_remove(&server.constraint_destroy.link);
+	}
 	wl_list_remove(&server.request_set_selection.link);
 #ifndef PS5WL_PS5
 	wl_list_remove(&server.virtual_keyboard.link);
