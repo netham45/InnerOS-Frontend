@@ -237,3 +237,24 @@ ps5wl lacked the three in bold: they are added (`wlr_presentation_create`, relat
 (one active constraint): a locked pointer does not move and gets relative motion only, a confined pointer is kept inside its region, absolute motion is ignored
 while locked. `compositor/tests/gamescope-protocols.sh` drives it end to end on a headless ps5wl through a virtual pointer (presentation feedback, relative motion,
 lock/unlock, confine at the region edge); `registry-dump` (the smoke test) now requires the three globals.
+
+For B17's **PS5 S1+S2** path, the default PS5 build selects process-shared RADV (not pixman).
+`wlr_renderer_init_wl_display` and the host-memory `zwp_linux_dmabuf_v1` v4 fallback on a renderer without a DRM fd
+offer Linux render-node feedback (`main_device` and tranche target, each 8 bytes, `0xe280`) and LINEAR ARGB/XRGB
+data-pointer import; `ps5_dmabuf_wait_idle` orders reads after gpud's guest work. This uses the guest's shared blob
+memfd, not a host DRM fd.
+
+`compositor/tests/gamescope-s2-host.py` builds an ASan/UBSan Vulkan ps5wl analogue with lavapipe and opens the
+S2 dma-buf client **concurrently** with the nested-gamescope protocol client. It checks v4 feedback, both device
+encodings, LINEAR formats, rejected invalid buffers, the three gamescope globals, presentation, relative/locked/
+confined pointer behavior and captured GPU-composited dma-buf pixels. The runner's Vulkan library and
+no-external-fd settings apply **only to the host fixture**, never as Linux guest acceptance settings. This proves
+the ps5wl protocol/composition path offline, **not** real PS5 RADV/Venus or stock gamescope/Proton pixels.
+The hardware row still requires those pixels, the input behavior and cleanup under load before it passes.
+
+Per C24 revision 6, nested desktop sessions are Ubuntu 24.04 Plasma 5.27/QPainter and weston/pixman; KWin 6
+distributions use B18 KMS first. Stock SteamOS/Bazzite gaming-mode `gamescope-session` also needs B18+S1 KMS
+and its separate Steam first-run update gate; do not count a nested desktop run as that shipped gaming mode.
+Stock GL on a Venus-only card is llvmpipe parity, not an expected zink/KWin-GPU-GL B17 result. Arch's packaged
+nested gamescope still lacks an i386 gamescope Vulkan WSI layer for PE32 Proton-GE Valley; see the strict
+`artifacts/wine-venus/gamescope-nested/README.md` verdict in lkl-kernel rather than marking that row passed.

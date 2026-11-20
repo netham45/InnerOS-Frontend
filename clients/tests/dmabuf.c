@@ -1,8 +1,8 @@
 /* linux-dmabuf over shared memory (S2): a client that stands in for a Linux guest's Wayland client. Its "dma-buf" is a memfd (the compositor never imports DMA-BUF: it maps the
  * descriptor, like a guest's blob that the LKL bridge sends as its shared-memory object). Prints one marker per step; stdin lines drive it ("swap", "quit").
  *   dmabuf-client [offset_bytes]
- * Checks: feedback names main_device 0xE280 and offers ARGB8888/XRGB8888 LINEAR; create_immed of a LINEAR buffer is shown (left half color A, right half color B; after "swap"
- * the halves exchange); `create` with a tiled modifier, with a second plane, and with an unoffered format each answer `failed`. */
+ * Checks: feedback names 64-bit main and tranche target devices 0xE280 and offers ARGB8888/XRGB8888 LINEAR; create_immed of a LINEAR buffer is shown
+ * (left half color A, right half color B; after "swap" the halves exchange); `create` with a tiled modifier, with a second plane, and with an unoffered format each answer `failed`. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
@@ -42,8 +42,8 @@ struct app {
     int fd;
     uint8_t *pixels;
     size_t size, offset;
-    bool configured, feedback_done, have_main_device, have_argb, have_xrgb, released;
-    uint64_t main_device;
+    bool configured, feedback_done, have_main_device, have_target_device, have_argb, have_xrgb, released;
+    uint64_t main_device, target_device;
     unsigned created, failed;
     uint32_t table_size;
     int table_fd;
@@ -75,7 +75,12 @@ static void fb_main_device(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, 
     a->have_main_device = true;
 }
 static void fb_tranche_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *fb) { (void)d; (void)fb; }
-static void fb_tranche_target_device(void *d, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *device) { (void)d; (void)fb; (void)device; }
+static void fb_tranche_target_device(void *d, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *device) {
+    (void)fb; struct app *a = d;
+    assert(device->size == sizeof(uint64_t));
+    memcpy(&a->target_device, device->data, sizeof(uint64_t));
+    a->have_target_device = true;
+}
 static void fb_tranche_formats(void *data, struct zwp_linux_dmabuf_feedback_v1 *fb, struct wl_array *indices) {
     (void)fb; struct app *a = data;
     const uint16_t *idx = indices->data;
@@ -149,8 +154,10 @@ int main(int argc, char **argv) {
     struct zwp_linux_dmabuf_feedback_v1 *fb = zwp_linux_dmabuf_v1_get_default_feedback(a.dmabuf);
     zwp_linux_dmabuf_feedback_v1_add_listener(fb, &fb_listener, &a);
     while (!a.feedback_done) if (wl_display_roundtrip(a.display) < 0) return 1;
-    printf("feedback main_device=0x%" PRIx64 " linear_formats=%u argb=%d xrgb=%d\n", a.main_device, a.tranche_formats, a.have_argb, a.have_xrgb);
-    if (!a.have_main_device || a.main_device != 0xE280 || !a.have_argb || !a.have_xrgb) { printf("feedback-FAIL\n"); return 1; }
+    printf("feedback main_device=0x%" PRIx64 " target_device=0x%" PRIx64 " linear_formats=%u argb=%d xrgb=%d\n",
+           a.main_device, a.target_device, a.tranche_formats, a.have_argb, a.have_xrgb);
+    if (!a.have_main_device || !a.have_target_device || a.main_device != 0xE280 || a.target_device != 0xE280 ||
+        !a.have_argb || !a.have_xrgb) { printf("feedback-FAIL\n"); return 1; }
 
     a.size = a.offset + (size_t)STRIDE * H;
     a.fd = memfd_create("guest-blob", MFD_CLOEXEC);
