@@ -57,7 +57,7 @@ static int console_sent, gpu_stats_messages;
 static int profile_census_calls, profile_ext_calls, profile_perf_calls, profile_top_group;
 static int core_origin_reads, core_origin_delay;
 static uint64_t core_origin_ns;
-static int profile_tail_calls, profile_trace_calls, profile_trace_waits;
+static int profile_tail_calls, profile_graphics_tail_calls, profile_trace_calls, profile_trace_waits;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
 static int probe_during_boot, log_during_boot, journal_during_boot;
 void ps5_safety_guest_printk(void) {}
@@ -269,6 +269,13 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 					memcmp(a->argv_buf, argv, sizeof(argv) - 1) != 0)
 				return -EINVAL;
 			profile_tail_calls++;
+		} else if (strcmp(a->path, "/usr/bin/tail") == 0 && a->argc == 5) {
+			static const char argv[] = "/usr/bin/tail\0--follow=name\0--retry\0"
+				"--lines=0\0/home/ps5bench/ps5wl-graphics.log\0";
+			if (a->argv_len != sizeof(argv) - 1 ||
+					memcmp(a->argv_buf, argv, sizeof(argv) - 1) != 0)
+				return -EINVAL;
+			profile_graphics_tail_calls++;
 		} else if (strcmp(a->path, "/usr/local/bin/ps5wl-trace") == 0 && a->argc == 1) {
 			static const char argv[] = "/usr/local/bin/ps5wl-trace\0";
 			if (core_state != LKL_STATE_RUNNING ||
@@ -796,6 +803,8 @@ int main(void) {
 	ps5wl_session_log_poll();
 	CHECK(guest_log_messages == 1 && strstr(guest_log_line, "Ubuntu 24.04 boot") != NULL,
 			"guest console ring streams into the compositor log");
+	CHECK(profile_graphics_tail_calls == 1,
+			"graphics probes stream directly from current-boot X11 log, independently of benchmark service");
 	ps5wl_session_log_poll();
 	CHECK(guest_log_messages == 1, "the guest ring cursor does not duplicate lines");
 	for (int i = 0; i < 8; i++) ps5wl_session_log_poll();
@@ -817,8 +826,8 @@ int main(void) {
 			memory_sample_messages == 18 &&
 			plasma_log_messages == 1 && net_spawn_calls == 1 && net_wait_calls == 1,
 			"30-second sampler and lossless fbdev diagnostic precede followers; network probe starts without waiting");
-	CHECK(profile_tail_calls == 1,
-			"benchmark image read-only follower streams microbench and bounded guest trace");
+	CHECK(profile_tail_calls == 1 && profile_graphics_tail_calls == 1,
+			"benchmark and graphics followers each stream their own guest logs");
 	ps5wl_session_log_poll();
 	const char *first_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&

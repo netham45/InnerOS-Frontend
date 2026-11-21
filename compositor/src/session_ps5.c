@@ -514,6 +514,29 @@ void ps5wl_session_log_poll(void) {
 	}
 	if (atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
 		++guest_log_polls;
+#if PS5WL_PROFILE
+			/* Bench service stdout can stop relaying the X11 user's private log
+			 * while graphics keeps running. Follow it directly, before Plasma
+			 * autostart, so current-boot Vulkan probes cannot be mistaken for
+			 * stale copies from an earlier boot. */
+			if (guest_log_polls == 1 && profile_guest) {
+				static const char graphics_argv[] = "/usr/bin/tail\0--follow=name\0--retry\0"
+					"--lines=0\0/home/ps5bench/ps5wl-graphics.log\0";
+				struct lkl_ctl_spawn_args graphics = {
+					.size = sizeof(graphics), .flags = LKL_SPAWN_F_CONSOLE,
+					.path = "/usr/bin/tail", .argv_buf = graphics_argv,
+					.argv_len = sizeof(graphics_argv) - 1, .argc = 5,
+				};
+				int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &graphics);
+				if (!rc && !graphics.out_linux_errno && graphics.out_pid > 0) {
+					guest_output_active = 1;
+					wlr_log(WLR_INFO, "guest-profile: read-only current-boot graphics log follower pid=%d",
+						graphics.out_pid);
+				} else
+					wlr_log(WLR_ERROR, "guest-profile: graphics log follower ctl=%d linux_errno=%d",
+						rc, graphics.out_linux_errno);
+			}
+#endif
 		if (guest_log_polls % 10 == 0 && !sampler_disabled)
 			guest_sample();
 #if PS5WL_PROFILE

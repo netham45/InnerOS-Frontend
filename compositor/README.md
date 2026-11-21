@@ -831,9 +831,16 @@ The profiling installer is built with `PS5WL_PROFILE=1` for the PS5
 compositor, GPU server and Pulse sink, plus `PROFILE_BENCH_ROOT=1` and
 `DESKTOP_SESSION=1` for its launcher; the launcher selects the separate
 root and sets `PS5WL_PROFILE_GUEST=1` only in this build. Guest profiling
-is compiled out of normal builds. Its guest log follower streams
-the benchmark and trace files, while the compositor prints every kernel
-ring update once per second, a 60-second typed census (top 15 blocked
+is compiled out of normal builds. Its guest log followers independently stream
+the benchmark and trace files and, from the first post-BOOT poll, the X11
+user's own `/home/ps5bench/ps5wl-graphics.log` from its current write
+position. This avoids a stopped benchmark service hiding a live desktop's
+`vulkaninfo`/`vkcube` results or replaying a previous boot's results.
+The GPU server separately logs the actually queried SYNC_FD external
+**semaphore** import/export features and whether it advertises that extension
+to Venus; its older `sync-trace bind sync_fd=` counter measures external
+**fence** support, not these semaphore features. The compositor prints every
+kernel ring update once per second, a 60-second typed census (top 15 blocked
 groups by command, syscall and sleep stack, plus EXT_USER/PERF), and
 15-second frame/scene/input-to-presentation histograms. A committed
 hardware frame delayed over 100 ms starts at most one 10-second guest
