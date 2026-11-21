@@ -1,6 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
+# Session recipe lives in lkl-kernel, outside env/run's repository mount.
+# Refresh it before entering the container: an older staged copy builds cleanly
+# but silently drops newly selected BOOT flags.
+if [[ ${PS5WL_BUILD_ENV:-} != 1 && ${1:-host} == ps5 && ${PS5WL_SESSION:-false} == true ]]; then
+    recipe=${LKL_TREE:-$HOME/lkl-kernel}/ps5/app/ps5wl_boot_core.c
+    [[ -f $recipe ]] || { echo "Missing PS5 BOOT recipe: $recipe" >&2; exit 1; }
+    mkdir -p "$ROOT/build/ps5/session-inputs/app"
+    if ! cmp -s "$recipe" "$ROOT/build/ps5/session-inputs/app/ps5wl_boot_core.c"; then
+        cp "$recipe" "$ROOT/build/ps5/session-inputs/app/ps5wl_boot_core.c"
+        echo "Staged PS5 BOOT recipe from $recipe ($(sha256sum "$recipe"))"
+    fi
+fi
 if [[ ${PS5WL_BUILD_ENV:-} != 1 ]]; then
     if [[ ! -x "$ROOT/env/run" ]]; then
         echo "Missing build container entrypoint: $ROOT/env/run" >&2
