@@ -51,9 +51,12 @@ def source(name):
 def prepare(driver='radv'):
     recipe = source('pacbrew-mesa') / 'mesa'
     patches = sorted(recipe.glob('*.patch')) + sorted((ROOT / 'deps/mesa/patches').glob('*.patch'))
+    syncfd_files = ([ROOT / 'deps/mesa/ps5_syncfd.c',
+                     ROOT / 'deps/mesa/ps5_syncfd.h'] if driver == 'radv' else [])
     if driver == 'venus':
         patches += sorted((ROOT / 'deps/mesa/venus-patches').glob('*.patch'))
-    digest = hashlib.sha256(fetch('mesa').read_bytes() + b''.join(p.read_bytes() for p in patches)).hexdigest()
+    digest = hashlib.sha256(fetch('mesa').read_bytes() +
+                            b''.join(p.read_bytes() for p in patches + syncfd_files)).hexdigest()
     suffix = '-venus' if driver == 'venus' else ''
     destination = BASE / 'sources' / (PINS['mesa']['source_dir'] + suffix)
     stamp = destination / '.ps5wl-mesa-source'
@@ -73,6 +76,8 @@ def prepare(driver='radv'):
             destination = source('mesa')
         for patch in patches:
             run(['patch', '--batch', '-p1', '-i', patch], cwd=destination)
+        for file in syncfd_files:
+            shutil.copyfile(file, destination / 'src/amd/vulkan/winsys/ps5' / file.name)
         stamp.write_text(digest)
     return destination, digest
 

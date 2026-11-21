@@ -1,0 +1,133 @@
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -231,0 +232 @@
++    'winsys/ps5/ps5_syncfd.c',
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -776 +776,3 @@
+-      .KHR_external_semaphore_fd = pdev->has_external_fd,
++      .KHR_external_semaphore_fd = pdev->has_external_fd ||
++                                   (pdev->syncobj_sync_type.import_sync_file &&
++                                    pdev->syncobj_sync_type.export_sync_file),
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -7,0 +8,4 @@
++#include "ps5_syncfd.h"
++#include <errno.h>
++#include <poll.h>
++#include <unistd.h>
+@@ -25,0 +30,2 @@
++   /* Owns a duplicate of a pollable imported sync payload, if any. */
++   int imported_fd;
+@@ -46,0 +53 @@
++   sync->imported_fd = -1;
+@@ -54 +61,7 @@
+-   (void)vk_sync;
++   struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
++   mtx_lock(&queue->sync_lock);
++   struct radv_ps5_sync *const sync = radv_ps5_sync(vk_sync);
++   if (sync->imported_fd >= 0)
++      close(sync->imported_fd);
++   sync->imported_fd = -1;
++   mtx_unlock(&queue->sync_lock);
+@@ -61,0 +75,3 @@
++   if (sync->imported_fd >= 0)
++      close(sync->imported_fd);
++   sync->imported_fd = -1;
+@@ -92,0 +109,4 @@
++   if (d->imported_fd >= 0)
++      close(d->imported_fd);
++   d->imported_fd = s->imported_fd;
++   s->imported_fd = -1;
+@@ -111,0 +132,4 @@
++   if (sync->imported_fd >= 0) {
++      struct pollfd p = {.fd = sync->imported_fd, .events = POLLIN};
++      return poll(&p, 1, 0) > 0 && (p.revents & POLLIN);
++   }
+@@ -168,0 +193,59 @@
++static uint64_t
++radv_ps5_export_completed(void *opaque)
++{
++   return radv_ps5_queue_poll(opaque);
++}
++
++static VkResult
++radv_ps5_sync_import_file(struct vk_device *device, struct vk_sync *vk_sync, int fd)
++{
++   (void)device;
++   if (fd < 0)
++      return radv_ps5_sync_signal(device, vk_sync, 0);
++   int held = dup(fd);
++   if (held < 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
++   struct radv_ps5_sync *const sync = radv_ps5_sync(vk_sync);
++   mtx_lock(&queue->sync_lock);
++   if (sync->imported_fd >= 0)
++      close(sync->imported_fd);
++   sync->imported_fd = held;
++   sync->pending = true;
++   sync->seq = 0;
++   cnd_broadcast(&queue->sync_cond);
++   mtx_unlock(&queue->sync_lock);
++   return VK_SUCCESS;
++}
++
++static VkResult
++radv_ps5_sync_export_file(struct vk_device *device, struct vk_sync *vk_sync, int *fd)
++{
++   (void)device;
++   struct vk_sync_wait wait = {.sync = vk_sync};
++   VkResult result = radv_ps5_sync_wait_many(NULL, 1, &wait, VK_SYNC_WAIT_PENDING, OS_TIMEOUT_INFINITE);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
++   struct radv_ps5_sync *const sync = radv_ps5_sync(vk_sync);
++   mtx_lock(&queue->sync_lock);
++   const uint64_t seq = sync->seq;
++   const bool was_imported = sync->imported_fd >= 0;
++   const int imported = was_imported ? dup(sync->imported_fd) : -1;
++   mtx_unlock(&queue->sync_lock);
++   if (was_imported && imported < 0)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (imported >= 0) {
++      int rc = ps5wl_ps5_syncfd_forward(imported, fd);
++      close(imported);
++      return rc ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
++   }
++   if (!seq) {
++      *fd = -1; /* already signaled, as Vulkan specifies */
++      return VK_SUCCESS;
++   }
++   return ps5wl_ps5_syncfd_export(seq, radv_ps5_export_completed, queue, fd) ?
++          VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
++}
++
+@@ -179,0 +263,2 @@
++   .import_sync_file = radv_ps5_sync_import_file,
++   .export_sync_file = radv_ps5_sync_export_file,
+@@ -190,0 +276,19 @@
++   /* An imported FD has no native queue sequence.  It must be signaled
++    * before submitting GPU work which consumes the payload. */
++   for (uint32_t i = 0; i < wait_count; i++) {
++      struct radv_ps5_queue *const q = radv_ps5_sync_queue();
++      mtx_lock(&q->sync_lock);
++      int imported = radv_ps5_sync(waits[i].sync)->imported_fd;
++      int held = imported < 0 ? -1 : dup(imported);
++      mtx_unlock(&q->sync_lock);
++      if (imported >= 0 && held < 0)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (held >= 0) {
++         struct pollfd p = {.fd = held, .events = POLLIN};
++         int ready;
++         do { ready = poll(&p, 1, -1); } while (ready < 0 && errno == EINTR);
++         close(held);
++         if (ready != 1 || !(p.revents & POLLIN))
++            return VK_ERROR_DEVICE_LOST;
++      }
++   }
+@@ -207,0 +312,3 @@
++      if (sync->imported_fd >= 0)
++         close(sync->imported_fd);
++      sync->imported_fd = -1;

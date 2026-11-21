@@ -140,6 +140,26 @@ in the pull log on a fatal assertion. This also captures Mesa errors when
 its `MESA_LOG_FILE` credential check would reject a separate destination;
 neither error nor assertion is suppressed.
 
+## PS5 Venus external semaphore payload
+
+The PS5 RADV winsys has no Linux `sync_file` device. `0006-ps5-venus-syncfd.patch`
+adds a real process-local, pollable semaphore payload to its `vk_sync` type:
+an exported socket becomes readable when the snapshotted GPU queue sequence
+finishes; importing a payload makes subsequent GPU submissions wait for it.
+An already-signaled export is fd `-1`, as Vulkan requires. The completion worker
+sleeps between checks and stops on driver unload; closing a reader cancels its
+pending export. `VK_KHR_external_semaphore_fd` and SYNC_FD import/export are
+advertised only with those callbacks. External memory and fence fds remain
+disabled: neither DMA-BUF nor Linux `sync_file` ioctls are claimed.
+
+The GPU server's vkr code exports semaphore fds for capability checks and
+closes them within the renderer process; this payload does not cross the guest
+transport. The transport's host tests run with
+`env/run clang -std=c11 -pthread deps/mesa/ps5_syncfd.c
+deps/mesa/tests/ps5_syncfd.c -o build/host/ps5-syncfd-unit &&
+build/host/ps5-syncfd-unit`. This is a prerequisite for testing guest Venus
+swapchain availability on the PS5, not proof that a real console frame presents.
+
 Hardware and host acceptance results belong in `clients/vkcube/README.md`;
 none are implied by this design description.
 

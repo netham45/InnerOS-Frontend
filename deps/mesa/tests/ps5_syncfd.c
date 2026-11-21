@@ -1,0 +1,52 @@
+/* SPDX-License-Identifier: MIT */
+#include "../ps5_syncfd.h"
+#include <assert.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static atomic_uint_fast64_t completed_seq;
+static uint64_t completed(void *opaque) {
+   assert(opaque == &completed_seq);
+   return atomic_load_explicit(&completed_seq, memory_order_acquire);
+}
+static int readable(int fd, int millis) {
+   struct pollfd p = {.fd = fd, .events = POLLIN};
+   int rc = poll(&p, 1, millis);
+   return rc == 1 && (p.revents & POLLIN);
+}
+int main(void) {
+   int first = -1, second = -1, abandoned = -1;
+   assert(ps5wl_ps5_syncfd_export(3, completed, &completed_seq, &first) == 0);
+   assert(ps5wl_ps5_syncfd_export(5, completed, &completed_seq, &second) == 0);
+   assert(ps5wl_ps5_syncfd_export(100, completed, &completed_seq, &abandoned) == 0);
+   close(abandoned); /* Venus vkr closes unused fd without reading it. */
+   assert(!readable(first, 20) && !readable(second, 20));
+   atomic_store_explicit(&completed_seq, 3, memory_order_release);
+   assert(readable(first, 300) && !readable(second, 20));
+   char byte = 0;
+   int chained = -1;
+   assert(ps5wl_ps5_syncfd_forward(second, &chained) == 0);
+   assert(!readable(chained, 20));
+   assert(read(first, &byte, 1) == 1 && byte == 1);
+   int feed[2], forwarded = -1;
+   assert(pipe(feed) == 0);
+   assert(ps5wl_ps5_syncfd_forward(feed[0], &forwarded) == 0);
+   close(feed[0]); /* export keeps its own snapshot of the imported fd */
+   assert(!readable(forwarded, 20));
+   assert(write(feed[1], &byte, 1) == 1);
+   assert(readable(forwarded, 300));
+   close(feed[1]);
+   close(forwarded);
+   atomic_store_explicit(&completed_seq, 5, memory_order_release);
+   assert(readable(second, 300));
+   assert(readable(chained, 300));
+   assert(read(chained, &byte, 1) == 1 && byte == 1);
+   close(chained);
+   close(first);
+   close(second);
+   puts("ps5_syncfd: completion snapshots, waiting, and closed-reader cleanup passed");
+   return 0;
+}
