@@ -339,6 +339,145 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    compositor and guest run, not a cumulative leak. A fresh reboot
    alone is not an established fix; reduce concurrent PT-page demand
    before any changed 3072 MiB row. Do not repeat passed lower rungs.
+   The changed 3072/256 candidate keeps the 12 physical extents but
+   DONATEs one mapped 256 MiB extent per call, reserving the same exact
+   virtual address over its own previous mapping before the next call.
+   This caps simultaneous donor-view page tables at one 256 MiB window
+   rather than twelve. Every batch uses KLEAVES; QUERY checks cumulative
+   bytes and runs, and a rejected batch returns the full table before
+   releasing physical memory. If reserve/unmap fails, the next mapping
+   receives a fresh VA; an unmap failure never licenses fixed reuse.
+   The fake-PT-pmap host test (which retains PT pages after unmap) and
+   the actual PS5 session-ops host test passed. **This candidate is
+   host-tested, not PS5-qualified** until the changed 3072 row boots
+   a usable guest, halts normally, and audits clean. Do not rerun 64,
+   256 or 1024 merely to reach it.
+   The window experiment is paused: a corrected read of the core's PT
+   free-list showed earlier boot-session depletion, not isolated donor-view
+   cost. The next live target instead uses the core's **console-proven
+   guest-lifetime write-back DMAP switch**: a 4096 MiB session requests
+   four whole, physically 1 GiB-aligned 1 GiB direct-memory extents and
+   DONATE with `LKL_RAM_F_DMAP`; the bound core switches their 1 GiB DMAP
+   leaves WB only until HALT/RETURN. The app maps its views only for DONATE
+   and unmaps them before BOOT; the root recipe defaults to its compiled
+   4096 MiB, `/data/lkl/root.img`, `/sbin/init`, native Venus/Pulse sockets
+   and a fullscreen scanout on ps5wl's Wayland socket. The changed fake
+   allocator and real session-ops host tests passed. The first g20
+   desktop900 console run donated all 4 GiB (one coalesced physical run),
+   then entered BOOT without returning; its independent **60-second
+   startup watchdog** closed VideoOut long before the configured 900-second
+   validation and no guest log was collected. The row is **inconclusive**,
+   not a guest failure or success (`artifacts/ps5-loader-review/
+   g20-desktop900-compositor.log:78-83,3626-3628`). In g21 the corrected
+   900-second startup phase kept the worker alive and streamed kernel printk,
+   showing guest Linux reached virtio-gpu but logged `timed out waiting for
+   cap set 0` at boot +5 seconds (`g21-desktop900-safe-compositor.log:96-408`).
+   No further guest printk or BOOT return appeared before the 900-second
+   validation deadline; the old safe watchdog closed VideoOut and deferred
+   exit, leaving the bound app resident (`:52787-52789`). This is a **stuck
+   BOOT / GPU timeout**, not a guest desktop or clean-return verdict.
+   ps5wl's in-process gpud vtest accept and per-client threads are
+   independent of the blocking BOOT syscall, and the kernel GPU worker's
+   Wayland presenter committed its initial toplevel 9 ms after BOOT entry.
+   g23's diagnostic run established gpud's vtest handshake and GET_CAPSET
+   succeeded in 0 ms (160 bytes), and the core cached that capset, but its
+   GPU worker received zero control-queue requests through at least the
+   first 105 seconds. The guest timed out waiting for cap set 0 at +5.127 s,
+   continued to enumerate virtio-gpu and virtio-blk by +10.169 s, and
+   emitted no later mount/init printk in that interval
+   (`artifacts/ps5-loader-review/g23-gpu-diagnostic-compositor.log:98-102,
+   478-479,791-796,6633`). The cause was core queue validation against
+   `resv_base` instead of the donated DMAP's `ram_kva`: it silently left
+   virtqueue `ready=0` and dropped the GPU and block requests. m3ao used
+   Ps5Core's corrected RAM base and got through BOOT with GPU requests and
+   root mount / PID 1; that is the changed-row test of this defect, not a
+   desktop acceptance pass.
+   At +190.9 seconds the 180-second silent-printk bound fired, HALT returned,
+   BOOT unwound with rc=-96, RAM_RETURN restored DMAP, all 4 GiB extents were
+   released, and the compositor exited cleanly (`g23-gpu-diagnostic-
+   compositor.log:11454-11498`). This proves the bounded BOOT safety path,
+   **not** a Linux guest desktop pass.
+   In m3ao the stock Ubuntu systemd and cloud-init reached SDDM; it started
+   Xorg on VT2, but Xorg repeatedly aborted with SIGABRT, and the greeter
+   aborted when Qt's xcb platform plugin could not initialize. The compositor
+   screenshot showed the separate *native demo*, which the ordinary installer
+   autostarted above the guest's presenter; it did not show the guest. Guest
+   `flip_done` / KMS commit timeouts followed, with just three presenter
+   frames (`g23-m3ao-gpu-snd-compositor.log:1187-1191,1404-1405,1468-1478,
+   1574-1577,4139-4140`). Identical 0x1200 CTX_CREATE/0x1204 attach
+   refusals occur on FreeBSD when Mesa probes virgl on a Venus-only device,
+   so those errors alone do not establish Xorg's abort cause. The next
+   desktop installer empties the native demo autostart, keeps the guest
+   presenter fullscreen/frontmost, and streams Xorg and SDDM's stock logs
+   for a specific `(EE)`/fatal cause. It does not alter guest configuration.
+   m3ap did not exercise that new installer: resident **old** installer PID 100
+   still held port 9581, and its log shows
+   `autostart=/data/ps5wl/bin/ps5wl-demo.elf`; the HTTP request launched its
+   old compositor. The new installer ELF had been uploaded but did not install.
+   The screenshot therefore still showed the native demo; no verdict on the
+   no-demo code is possible. Independently, m3ap's changed *core* trace
+   established a presenter flip stall: for each of indices 0, 1 and 2 the
+   actual `wl_buffer.release` arrived **before** `wl_callback.done`. Core
+   `gpu_sc_buf_release` dropped releases for an in-flight index instead of
+   remembering them; once all three indices were busy, scanout stopped
+   presenting (`g23-m3ap-xorgtrace-compositor.log:9096-9106,9511-9513`).
+   The core now latches an in-flight buffer's early release and applies it
+   after its frame callback (also after the 200 ms callback timeout), rather
+   than reclaiming any buffer without a real release. Its mocked-compositor
+   host regression sends release before done on six consecutive flushes and
+   passed; removing the latch makes that regression fail. In m3ar on PS5 the
+   guest scanout advanced past 24 frames, so the three-buffer deadlock is
+   resolved; Xorg still aborts for an independent reason.
+   m3ar verified the updated no-demo installer/compositor, and the guest's
+   read-only Xorg log showed it opened virtio-gpu as `/dev/dri/card1`, while
+   Linux's unused VKMS oracle occupied `/dev/dri/card0`. Xorg initialized
+   `modeset(0)` for virtio and an extra `modeset(G0)` for VKMS before aborting
+   while the libinput tablet's cursor was initialized (stack includes
+   `xf86DestroyCursorInfoRec`, `miPointerUpdateSprite` and
+   `WindowHasNewCursor`, `g23-m3ar-xorgtrace-compositor.log:223,249-257,
+   2668-2671,2731-2750`). FreeBSD Route K's passing stock Ubuntu guest
+   instead uses `--no-oracle`, which appends `vkms.disable=1
+   snd_aloop.enable=0` and enumerates only virtio `/dev/dri/card0`. The PS5
+   BOOT recipe now supplies the same kernel command-line flags; the fake-core
+   DMAP session host test asserts them. This is kernel/core-side parity, not
+   a stock distro setting. m3ar proved `vkms.disable=1` leaves only virtio
+   card0 in the current Xorg log; apparent card1/vkms card0 entries were
+   replayed from the previous boot's `Xorg.0.log.old`. Xorg still dies of
+   SIGBUS, not a proven dual-card cursor assertion. The desktop remains
+   unqualified until a PS5 row reaches Xorg/SDDM's greeter, shuts down
+   cleanly, returns donated RAM and passes the audit.
+   BOOT now requests an app-owned HALT after 180 seconds without new guest
+   printk or 900 seconds total (whichever is first); if HALT returns EBUSY,
+   ps5wl retains the donated RAM and retries before DETACH or process exit.
+   The independent three-second main-loop heartbeat watchdog still closes
+   VideoOut on a stall but defers exit while the startup worker runs.
+   After successful BOOT it starts read-only stock `journalctl --follow`
+   and `tail -F` of `/var/log/Xorg.0.log`, its `.old` file and
+   `/var/log/sddm.log` after 30 seconds. Both stream through the core's
+   console ring into the compositor log; the latter follows Xorg restarts.
+   For PS5 quartet diagnostics it also spawns a read-only `/bin/sh -c` that
+   runs `/usr/bin/cat /proc/lkl_quartet 2>&1`, prints `quartet-cat status=N`,
+   and exits with that status, once after the journal reports Xorg's death
+   (the Apport executable line, matched across console reads), and once
+   before KEY_POWER/HALT ends the session. Both processes get a bounded
+   one-second nonblocking WAIT while stdout/stderr is drained; a failed child
+   or incomplete snapshot is reported, never mistaken for a zeroed report.
+   m3as spawned bare cat successfully (pid 679) but streamed no quartet line.
+   m3au's shell reported the full proc snapshot, `quartet-cat status=0` and
+   WAIT status 0 (`artifacts/ps5-loader-review/g23-m3au-quartet-status-compositor.log:
+   9031,9192-9209`). Xorg's fault was `SIGBUS -EOPNOTSUPP`, quartet
+   rehome refusal why 6, VA slot 1 versus PFN colour 0 in a
+   `VM_PFNMAP|VM_DONTEXPAND|VM_DONTDUMP` DRM GEM shmem VMA. Ps5Mem corrected
+   the kernel's DRM fake-offset placement; the changed core blob and PS5
+   desktop row still need separate qualification. No guest files, package
+   settings or ps5wl-side mapping workaround are changed.
+   The console owner captures screenshots at 30-second intervals
+   on TCP 9531. The 4 GiB Ubuntu desktop remains **unqualified** until a
+   receipt shows Plasma displayed, guest shutdown, RAM_RETURN and audit
+   CLEAN. This is a new 4 GiB row, not a retry of K3072.
+   The RAM-base queue defect is corrected in the core and m3ao BOOTed;
+   the remaining Xorg/greeter and presenter-flip failures require their own
+   changed-row verdict, not a guest desktop acceptance pass.
    g16's first 64/16 attempt **failed before donation**: root image,
    INIT+PREPARE and installer passed, but `ml_attach` returned step 16 and
    ps5wl fell back to a plain compositor. It exited cleanly at the bounded

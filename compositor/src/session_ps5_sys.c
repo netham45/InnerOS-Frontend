@@ -2,6 +2,9 @@
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
 #include <stdint.h>
+#include "lkl_core_abi.h"
+#include "backend/ps5/ps5.h"
+#include <wlr/util/log.h>
 
 #define CTL_SYSCALL 210
 
@@ -12,9 +15,21 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 	register uint64_t rsi __asm__("rsi") = (uint64_t)(uintptr_t)args;
 	register uint64_t rdx __asm__("rdx") = 0;
 	unsigned char carry;
+	if (op == LKL_CTL_BOOT) {
+		const struct lkl_ctl_boot_args *boot = args;
+		wlr_log(WLR_INFO, "session: entering core BOOT syscall root_size=%llu ram=%llu",
+				(unsigned long long)boot->disks[0].size,
+				(unsigned long long)boot->ram_bytes);
+		ps5_safety_boot_begin();
+	}
 
 	__asm__ volatile("syscall\n\tsetc %[cf]" : "+a"(rax), "+D"(rdi), "+S"(rsi), "+d"(rdx), [cf] "=qm"(carry)
 			: : "rcx", "r8", "r9", "r10", "r11", "memory", "cc");
+	if (op == LKL_CTL_BOOT) {
+		ps5_safety_boot_end();
+		wlr_log(WLR_INFO, "session: core BOOT syscall returned rc=%d",
+				carry ? -(int)rax : 0);
+	}
 	return carry ? -(int)rax : 0;
 }
 

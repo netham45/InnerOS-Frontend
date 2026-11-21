@@ -3,6 +3,9 @@
 #include "safety_phase.h"
 #include "ps5.h"
 #include "ps5log.h"
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+#include "../../session_ops.h"
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -17,6 +20,10 @@ static _Atomic int video = -1;
 static _Atomic long heartbeat, deadline, grace_until;
 static atomic_bool armed;
 static atomic_bool foreground_owned;
+static _Atomic int startup_state;
+static _Atomic long boot_begin_ms, last_guest_printk_ms;
+static atomic_bool boot_inflight;
+static _Atomic int boot_abort_state; /* 0 idle, 1 HALT running, 2 HALT finished */
 static unsigned char signal_stacks[4][65536];
 static struct wl_event_source *heartbeat_timer;
 static long milliseconds(void) {
@@ -66,11 +73,53 @@ static void *watchdog(void *unused) {
  (void)unused; ps5_safety_thread_stack(2);
  for (;;) {
   struct timespec pause = { .tv_nsec = 100000000 }; nanosleep(&pause, NULL);
+  if (!atomic_load_explicit(&armed, memory_order_relaxed) &&
+      !atomic_load_explicit(&boot_inflight, memory_order_acquire)) continue;
+  long now = milliseconds();
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+  if (atomic_load_explicit(&boot_inflight, memory_order_acquire) &&
+      ps5wl_safety_boot_abort_due(
+          now, atomic_load_explicit(&boot_begin_ms, memory_order_relaxed),
+          atomic_load_explicit(&last_guest_printk_ms, memory_order_relaxed))) {
+   int idle = 0;
+   if (atomic_compare_exchange_strong_explicit(&boot_abort_state, &idle, 1,
+                                               memory_order_acq_rel, memory_order_acquire)) {
+    if (ps5wl_safety_defer_exit(&startup_state)) {
+     static const char abort_msg[] =
+      "ps5wl WATCHDOG BOOT age 900s / printk silence 180s: closing VideoOut, HALT before exit\n";
+     ps5log_emergency_write(abort_msg, sizeof(abort_msg)-1);
+     close_video();
+     atomic_store_explicit(&armed, false, memory_order_release);
+     for (unsigned tries = 0;; tries++) {
+      int rc = ps5wl_session_halt_boot_once();
+      if (rc == 0) {
+       static const char done[] = "ps5wl WATCHDOG BOOT HALT complete; normal session teardown may proceed\n";
+       ps5log_emergency_write(done, sizeof(done)-1);
+       break;
+      }
+      if (tries % 10 == 0)
+       ps5log("ps5wl WATCHDOG BOOT HALT rc=%d; retaining donor, retrying", rc);
+      nanosleep(&pause, NULL);
+     }
+    }
+    atomic_store_explicit(&boot_abort_state, 2, memory_order_release);
+   }
+   continue;
+  }
+#endif
   if (!atomic_load_explicit(&armed, memory_order_relaxed)) continue;
-  long now = milliseconds(), end = atomic_load_explicit(&deadline, memory_order_relaxed);
+  long end = atomic_load_explicit(&deadline, memory_order_relaxed);
   if (now < atomic_load_explicit(&grace_until, memory_order_relaxed)) continue;
   int stalled = now - atomic_load_explicit(&heartbeat, memory_order_relaxed) > 3000;
   if (!stalled && (!end || now < end)) continue;
+  if (ps5wl_safety_defer_exit(&startup_state)) {
+   static const char pending[] =
+    "ps5wl WATCHDOG startup deadline/stall: closing VideoOut; deferring exit until BOOT worker returns\n";
+   ps5log_emergency_write(pending, sizeof(pending)-1);
+   close_video();
+   atomic_store_explicit(&armed, false, memory_order_release);
+   continue;
+  }
   static const char stall[] = "ps5wl WATCHDOG main-loop heartbeat stalled >3s; closing VideoOut\n";
   static const char limit[] = "ps5wl WATCHDOG phase/validation hard deadline; closing VideoOut\n";
   ps5log_emergency_write(stalled ? stall : limit, stalled ? sizeof(stall)-1 : sizeof(limit)-1);
@@ -116,20 +165,46 @@ void ps5_safety_grace(unsigned timeout_ms) {
 long ps5_safety_phase_begin(unsigned timeout_ms) {
  long normal_deadline = atomic_load_explicit(&deadline, memory_order_relaxed);
  long now = milliseconds();
+ atomic_store_explicit(&startup_state, PS5WL_STARTUP_ACTIVE, memory_order_release);
+ atomic_store_explicit(&boot_abort_state, 0, memory_order_release);
  long end = ps5wl_safety_phase_until(now, timeout_ms, normal_deadline);
- /* Attach/donate/boot run on a worker while the compositor's event loop
-  * continues heartbeating. Cap startup independently of the normal
-  * validation deadline, without disabling the watchdog. */
+ /* Attach/donate/boot run on a worker while the event loop heartbeats.
+  * Bound cold startup without masking the independent three-second
+  * main-loop stall watchdog: grace is only for synchronous pre-loop work. */
  atomic_store_explicit(&heartbeat, now, memory_order_relaxed);
- atomic_store_explicit(&grace_until, end, memory_order_relaxed);
+ atomic_store_explicit(&grace_until, 0, memory_order_relaxed);
  atomic_store_explicit(&deadline, end, memory_order_relaxed);
  return normal_deadline;
 }
-void ps5_safety_phase_end(long normal_deadline) {
- /* Restore the live heartbeat before lifting the grace period. */
+void ps5_safety_wait_boot_halt(void) {
+ while (atomic_load_explicit(&boot_abort_state, memory_order_acquire) == 1) {
+  const struct timespec pause = { .tv_nsec = 100000000 };
+  nanosleep(&pause, NULL); /* never detach or release donation while HALT is pending */
+ }
+}
+bool ps5_safety_phase_end(long normal_deadline) {
+ /* The worker has completed: a deferred watchdog can now request the
+  * compositor's normal session teardown instead of killing the process. */
+ ps5_safety_wait_boot_halt();
+ bool deferred = atomic_exchange_explicit(&startup_state, PS5WL_STARTUP_IDLE,
+                                           memory_order_acq_rel) == PS5WL_STARTUP_DEFERRED;
  atomic_store_explicit(&heartbeat, milliseconds(), memory_order_relaxed);
  atomic_store_explicit(&deadline, normal_deadline, memory_order_relaxed);
  atomic_store_explicit(&grace_until, 0, memory_order_relaxed);
+ return deferred;
+}
+void ps5_safety_boot_begin(void) {
+ long now = milliseconds();
+ atomic_store_explicit(&boot_begin_ms, now, memory_order_relaxed);
+ atomic_store_explicit(&last_guest_printk_ms, now, memory_order_relaxed);
+ atomic_store_explicit(&boot_inflight, true, memory_order_release);
+}
+void ps5_safety_boot_end(void) {
+ atomic_store_explicit(&boot_inflight, false, memory_order_release);
+}
+void ps5_safety_guest_printk(void) {
+ if (atomic_load_explicit(&boot_inflight, memory_order_acquire))
+  atomic_store_explicit(&last_guest_printk_ms, milliseconds(), memory_order_relaxed);
 }
 void ps5_safety_video(int handle) {
  atomic_store(&heartbeat, milliseconds());

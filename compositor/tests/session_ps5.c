@@ -3,7 +3,7 @@
  * (ps5/app/ps5wl_boot_core.c), against fakes of everything below them: the loader's ml_attach/ml_dispatch/ml_detach, the sce* direct-memory calls and the core's
  * syscall-210 control ops (a small model of the core: states, RAM table, BOOT/HALT/DETACH, the KEY_POWER virtio-input event).
  *
- * Built twice by session_ps5.sh: with the donation (-DPS5WL_DONATE_MIB=64) and without (bring-up RAM from VM domain 0).
+ * Built for 64 MiB, 3072 MiB (one fixed VA window), and no RAM donation by session_ps5.sh.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +23,14 @@
 
 static int failures;
 #define CHECK(cond, what) do { if (!(cond)) { fprintf(stderr, "FAIL %s (line %d)\n", what, __LINE__); failures++; } } while (0)
+#define QUARTET_REPORT(addr) \
+	"recolour_refused why 6 slot 2 pfn 0 order 0 index 0 flags 0\n" \
+	"range 0\nrehome_failed 0\nretry_exhausted 0\n" \
+	"shared_unaligned_mmap 0\nshared_mixed 0\n" \
+	"quartet_cache_orphans 0\ncache_alloc_fallback 0\n" \
+	"recoloured 0\nsigbus_erange 0\nsigbus_eopnotsupp 0\n" \
+	"sigbus_enomem 0\nsigbus_eio 0\nsigbus_vm_fault 1\n" \
+	"sigbus_last_addr " addr "\nsigbus_last_cause 4\n"
 
 /* ---- the trace every fake appends to ---- */
 static char trace[1024];
@@ -32,7 +40,40 @@ static void note(const char *what) {
 }
 
 /* ---- wlroots log stand-in ---- */
-void _wlr_log(int importance, const char *fmt, ...) { (void)importance; (void)fmt; }
+static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls;
+static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
+static int console_sent, gpu_stats_messages;
+static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
+static int probe_during_boot, log_during_boot, journal_during_boot;
+void ps5_safety_guest_printk(void) {}
+void ps5_safety_wait_boot_halt(void) {}
+void _wlr_log(int importance, const char *fmt, ...) {
+	(void)importance;
+	if (strstr(fmt, "guest-console:") == NULL &&
+			strstr(fmt, "guest-process:") == NULL &&
+			strstr(fmt, "guest-gpu:") == NULL) return;
+	va_list ap;
+	va_start(ap, fmt);
+	if (strstr(fmt, "guest-console:")) {
+		vsnprintf(guest_log_line, sizeof(guest_log_line), fmt, ap);
+		guest_log_messages++;
+	} else if (strstr(fmt, "guest-gpu:")) {
+		vsnprintf(gpu_stats_line, sizeof(gpu_stats_line), fmt, ap);
+		gpu_stats_messages++;
+	} else {
+		vsnprintf(journal_log_line, sizeof(journal_log_line), fmt, ap);
+		journal_log_messages++;
+		if (strstr(journal_log_line, "Plasma Wayland started"))
+			plasma_log_messages++;
+		if (strstr(journal_log_line, "recolour_refused")) {
+			quartet_log_messages++;
+			memcpy(quartet_last_line, journal_log_line, sizeof(quartet_last_line));
+		}
+		if (strstr(journal_log_line, "quartet-cat status=0"))
+			quartet_status_messages++;
+	}
+	va_end(ap);
+}
 
 /* ---- loader library fake ---- */
 static int ml_attached, ml_attach_rc, ml_hello_bad;
@@ -52,27 +93,65 @@ int ml_detach(void) { note("ml_detach"); ml_attached = 0; return 0; }
 static int64_t next_phys = 0x100000000LL;
 static int allocated_extents, mapped_views;
 static int alloc_fail;
+static int window_reservations, donated_runs;
 int32_t sceKernelAllocateDirectMemory(int64_t s, int64_t e, size_t len, size_t align, int type, int64_t *phys) {
-	(void)s; (void)e; (void)align;
+	(void)s; (void)e;
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
+	if (align != (1ull << 30) || len != (1ull << 30)) return -1;
+#else
+	(void)align;
+#endif
 	if (alloc_fail || type != 12) return -1;
 	*phys = next_phys; next_phys += (int64_t)len; allocated_extents++; note("sce_alloc");
 	return 0;
 }
 int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) { (void)start; (void)len; allocated_extents--; note("sce_release"); return 0; }
 int32_t sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags, int64_t phys, size_t align) {
-	(void)prot; (void)flags; (void)phys; (void)align;
-	*address = aligned_alloc(16384, len); mapped_views++; return *address ? 0 : -1;
+	(void)prot; (void)phys;
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
+	(void)len;
+	if (align != (2ull << 20)) return -1; /* physical GiB alignment does not imply VA alignment */
+#else
+	(void)align;
+#endif
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 256 && PS5WL_DONATE_MIB != 4096
+	(void)len;
+	if (flags == 0x10) {
+		if (mapped_views || window_reservations == 0 || *address == NULL) return -1;
+		mapped_views++;
+		return 0; /* replace our last reservation, preserving this VA */
+	}
+	if (flags) return -1;
+	*address = aligned_alloc(16384, 16384); /* fake window, not 256 MiB of real host RAM */
+#else
+	if (flags) return -1;
+	*address = aligned_alloc(16384,
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
+			16384);
+#else
+			len);
+#endif
+#endif
+	mapped_views++;
+	return *address ? 0 : -1;
 }
 int64_t sceKernelGetDirectMemorySize(void) { return 12ll << 30; }
 int32_t sceKernelAvailableDirectMemorySize(int64_t s, int64_t e, size_t align, int64_t *start, size_t *avail) {
 	(void)s; (void)e; (void)align; *start = 0; *avail = (size_t)((12ll << 30) - (int64_t)allocated_extents * (16ll << 20)); return 0;
 }
 int32_t sceKernelMunmap(void *address, size_t len) { (void)len; free(address); mapped_views--; return 0; }
+int32_t sceKernelReserveVirtualRange(void **address, size_t len, int flags, size_t align) {
+	(void)len; (void)align;
+	if (flags != 0x10 || *address == NULL || mapped_views != 1) return -1;
+	mapped_views = 0;
+	window_reservations++;
+	return 0;
+}
 
 /* ---- the core ---- */
 static enum lkl_state core_state;
 static uint64_t donated_bytes;
-static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc;
+static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc, halt_busy_remaining;
 static unsigned donated_flags;
 static unsigned boot_ram_mib_seen;
 int ps5wl_core_ctl(unsigned op, void *args) {
@@ -86,26 +165,117 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 
 			note("RAM_DONATE");
 			donated_flags = a->flags;
-			if (a->flags != LKL_RAM_F_KLEAVES) return -EINVAL;
+			if (a->flags != LKL_RAM_F_KLEAVES && a->flags != LKL_RAM_F_DMAP) return -EINVAL;
 			if (donate_rc) { a->why = 7; return donate_rc; }
 			if (core_state == LKL_STATE_RUNNING) return -EBUSY;
 			for (i = 0; i < a->count; i++) donated_bytes += a->ext[i].len;
-			a->donated = donated_bytes; a->nruns = a->count;
+			a->donated = donated_bytes; a->nruns = (donated_runs += (int)a->count);
 			return 0;
 		}
 		if (a->cmd == LKL_RAM_RETURN) {
 			note("RAM_RETURN");
 			if (core_state == LKL_STATE_RUNNING || core_state == LKL_STATE_HALTING) return -EBUSY;   /* never while a guest runs on it */
 			donated_bytes = 0;
+			donated_runs = 0;
 			return 0;
 		}
-		if (a->cmd == LKL_RAM_QUERY) { a->donated = donated_bytes; a->nruns = donated_bytes ? 1 : 0; return 0; }
+		if (a->cmd == LKL_RAM_QUERY) { a->donated = donated_bytes; a->nruns = donated_runs; return 0; }
 		return -EINVAL;
+	}
+	case LKL_CTL_LOG_READ: {
+		static const char line[] = "systemd[1]: Ubuntu 24.04 boot\n";
+		struct lkl_ctl_log_read_args *a = args;
+		if (a->size != sizeof(*a) || a->buf_len < sizeof(line) - 1)
+			return -EINVAL;
+		if (a->cursor == 0) {
+			memcpy(a->buf, line, sizeof(line) - 1);
+			a->out_len = sizeof(line) - 1;
+			a->cursor = sizeof(line) - 1;
+		}
+		return 0;
+	}
+	case LKL_CTL_SPAWN: {
+		struct lkl_ctl_spawn_args *a = args;
+		if (a->size != sizeof(*a) || a->flags != LKL_SPAWN_F_CONSOLE)
+			return -EINVAL;
+		if (strcmp(a->path, "/usr/bin/journalctl") == 0 && a->argc == 5 &&
+				a->argv_len >= 30) {
+			journal_spawn_calls++;
+		} else if (strcmp(a->path, "/usr/bin/tail") == 0 && a->argc == 7) {
+			const char *argv = a->argv_buf;
+			const char *expected[] = {
+				"/usr/bin/tail", "--follow=name", "--retry", "--lines=+1",
+				"/var/log/Xorg.0.log", "/var/log/Xorg.0.log.old",
+				"/var/log/sddm.log",
+			};
+			size_t at = 0;
+			for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+				size_t len = strlen(expected[i]) + 1;
+				if (at + len > a->argv_len || memcmp(argv + at, expected[i], len) != 0)
+					return -EINVAL;
+				at += len;
+			}
+			if (at != a->argv_len)
+				return -EINVAL;
+			xorg_spawn_calls++;
+		} else if (strcmp(a->path, "/bin/sh") == 0 && a->argc == 3) {
+			static const char expected[] = "/bin/sh\0-c\0"
+				"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
+				"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
+			if (a->argv_len != sizeof(expected) - 1 ||
+					memcmp(a->argv_buf, expected, sizeof(expected) - 1) != 0)
+				return -EINVAL;
+			quartet_spawn_calls++;
+		} else {
+			return -EINVAL;
+		}
+		a->out_pid = 42;
+		return 0;
+	}
+	case LKL_CTL_WAIT: {
+		struct lkl_ctl_wait_args *a = args;
+		if (a->size != sizeof(*a) || a->pid != 42 || a->options != 1)
+			return -EINVAL;
+		a->out_pid = 42;
+		quartet_wait_calls++;
+		return 0;
+	}
+	case LKL_CTL_CONSOLE: {
+		static const char *const lines[] = {
+			"sddm: Plasma Wayland started\napport: execu",
+			"table: /usr/lib/xorg/Xorg\n",
+			QUARTET_REPORT("1000"),
+			"quartet-cat status=0\n",
+			QUARTET_REPORT("2000"),
+			"quartet-cat status=0\n",
+		};
+		struct lkl_ctl_console_args *a = args;
+		if (a->size != sizeof(*a) || a->timeout_ms != 0) return -EINVAL;
+		if (a->flags == LKL_CONSOLE_READ_OUT && console_sent < 6 &&
+				(console_sent < 2 || quartet_spawn_calls >= (console_sent - 2) / 2 + 1)) {
+			size_t n = strlen(lines[console_sent]);
+			if (a->buf_len < n) return -EINVAL;
+			memcpy(a->buf, lines[console_sent], n);
+			a->out_len = n;
+			console_sent++;
+		}
+		return 0;
 	}
 	case LKL_CTL_BOOT: {
 		struct lkl_ctl_boot_args *a = args;
 
 		note("BOOT");
+		if (probe_during_boot) {
+			if (ps5wl_session_log_ready())
+				ps5wl_session_log_poll();
+			log_during_boot = guest_log_messages;
+			journal_during_boot = journal_spawn_calls;
+		}
+		if (a->cmdline == NULL || strcmp(a->cmdline,
+				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0") != 0) {
+			note("BOOT_BAD_CMDLINE");
+			return -EINVAL;
+		}
 		boot_ram_mib_seen = (unsigned)(a->ram_bytes >> 20);
 		if (boot_rc) return boot_rc;
 		if (donated_bytes && a->ram_bytes > donated_bytes) return -ENOMEM;     /* BOOT takes its RAM from the donation */
@@ -116,6 +286,16 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 	case LKL_CTL_BRIDGE: {
 		struct lkl_ctl_bridge_args *a = args;
 
+		if (a->action == LKL_BRIDGE_A_STATS) {
+			a->stats.gpu.capset_size = 128;
+			a->stats.gpu.requests = 1;
+			a->stats.gpu.resp_ok = 1;
+			a->stats.gpu.nthreads = 2;
+			a->stats.snd.ctl_requests = 3;
+			a->stats.snd.ctl_errors = 1;
+			a->stats.snd.tx_buffers = 2;
+			return 0;
+		}
 		if (a->action == LKL_BRIDGE_A_ADD) { note("BRIDGE_ADD"); return 0; }
 		if (a->action == LKL_BRIDGE_A_INPUT) {
 			if (core_state != LKL_STATE_RUNNING || a->input_kind != LKL_INPUT_KEYBOARD || a->input_n != 2 || a->input[0].type != 1 ||
@@ -141,6 +321,8 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 
 		if (a->size < sizeof(*a)) return -EINVAL;
 		note(a->flags & LKL_HALT_F_BOUND_BODY ? "HALT(bound)" : "HALT");
+		if (halt_busy_remaining-- > 0)
+			return -EBUSY;
 		core_state = LKL_STATE_HALTED;
 		return 0;
 	}
@@ -162,8 +344,14 @@ static void done(void *data, bool clean) { (void)data; done_called = true; done_
 
 static void reset(void) {
 	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; allocated_extents = 0; mapped_views = 0; alloc_fail = 0;
-	(void)mapped_views;
+	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
+	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
+	console_sent = gpu_stats_messages = 0;
+	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
+	window_reservations = donated_runs = 0;
+	probe_during_boot = log_during_boot = journal_during_boot = 0;
 	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
+	halt_busy_remaining = 0;
 	done_called = false; done_clean = false; boot_ram_mib_seen = 0;
 }
 
@@ -205,6 +393,85 @@ int main(void) {
 	setenv("PS5WL_SOCK_DIR", dir, 1);
 	setenv("PS5WL_LKL_RAM_MIB", "48", 1);       /* <= the 64 MiB donation */
 
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 3072
+	/* Actual 3 GiB session ops: 12 additive DONATE/QUERY calls at one
+	 * reserved VA, then BOOT and full RETURN/release on orderly Quit. */
+	reset();
+	unsetenv("PS5WL_LKL_RAM_MIB");
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "windowed 3 GiB starts");
+	CHECK(donated_bytes == (3072ull << 20) && donated_runs == 12 &&
+			window_reservations == 11 && allocated_extents == 12 &&
+			mapped_views == 0 && boot_ram_mib_seen == 3072 &&
+			donated_flags == LKL_RAM_F_KLEAVES,
+			"12 additive extents share a VA, donation survives the window unmap and BOOT");
+	ps5wl_session_quit(s, false);
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED &&
+			donated_bytes == 0 && donated_runs == 0 && allocated_extents == 0 &&
+			mapped_views == 0 && strstr(trace, "RAM_RETURN,sce_release,") != NULL,
+			"windowed Quit returns ALL physical runs before releasing them");
+	ps5wl_session_destroy(s);
+#elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
+	/* The production 4 GiB profile requests four physically 1 GiB-aligned,
+	 * whole 1 GiB extents and the core's WB-switched DMAP route. */
+	reset();
+	unsetenv("PS5WL_LKL_RAM_MIB");
+	probe_during_boot = 1;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && !ps5wl_session_log_ready(), "ring polling disabled before core attach");
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "4 GiB DMAP guest starts");
+	CHECK(log_during_boot == 1 && journal_during_boot == 0 &&
+			ps5wl_session_log_ready(),
+			"event loop drains the kernel ring during blocking BOOT, before journalctl");
+	CHECK(donated_bytes == (4096ull << 20) && donated_runs == 4 &&
+			allocated_extents == 4 && mapped_views == 0 &&
+			boot_ram_mib_seen == 4096 && donated_flags == LKL_RAM_F_DMAP &&
+			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT 4 GiB");
+	CHECK(gpu_stats_messages >= 1 && strstr(gpu_stats_line, "capset=128 threads=2") != NULL &&
+			strstr(gpu_stats_line, "snd_ctl=3 snd_err=1 snd_tx=2") != NULL,
+			"GPU capset and PCI sound-queue counters polled during blocking BOOT");
+	ps5wl_session_log_booted();
+	ps5wl_session_log_poll();
+	CHECK(guest_log_messages == 1 && strstr(guest_log_line, "Ubuntu 24.04 boot") != NULL,
+			"guest console ring streams into the compositor log");
+	ps5wl_session_log_poll();
+	CHECK(guest_log_messages == 1, "the guest ring cursor does not duplicate lines");
+	for (int i = 0; i < 28; i++) ps5wl_session_log_poll();
+	CHECK(journal_spawn_calls == 1 && xorg_spawn_calls == 1 && quartet_spawn_calls == 1 &&
+			plasma_log_messages == 1,
+			"stock journalctl and Xorg/SDDM tail detect split Xorg exit and snapshot quartet");
+	ps5wl_session_log_poll();
+	const char *first_report = strstr(quartet_last_line, "guest-process: ");
+	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&
+			quartet_wait_calls == 1 && first_report != NULL &&
+			strcmp(first_report, "guest-process: " QUARTET_REPORT("1000")) == 0,
+			"first /proc/lkl_quartet report and shell status are awaited after Xorg exit");
+	ps5wl_session_quit(s, false);
+	const char *last_report = strstr(quartet_last_line, "guest-process: ");
+	CHECK(quartet_spawn_calls == 2 && quartet_wait_calls == 2 &&
+			quartet_log_messages == 2 && quartet_status_messages == 2 &&
+			last_report != NULL &&
+			strcmp(last_report, "guest-process: " QUARTET_REPORT("2000")) == 0,
+			"second full quartet report and shell status are awaited before guest poweroff");
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean && donated_bytes == 0 &&
+			allocated_extents == 0 && mapped_views == 0 && !ml_attached &&
+			!ps5wl_session_log_ready(),
+			"4 GiB DMAP returns all RAM, detaches, stops ring polling");
+	ps5wl_session_destroy(s);
+	/* BOOT's kernel-map precheck may refuse a large guest; the app must
+	 * return the accepted donation before releasing any GiB extent. */
+	reset(); boot_rc = -ENOMEM; halt_busy_remaining = 1;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == -ENOMEM,
+			"DMAP BOOT precheck refusal is reported");
+	CHECK(strstr(trace, "BOOT,HALT(bound),HALT(bound),RAM_RETURN,sce_release,") != NULL &&
+			donated_bytes == 0 && allocated_extents == 0 && mapped_views == 0 &&
+			!ml_attached, "HALT EBUSY retains all GiB extents until retry succeeds, then returns/releases");
+	ps5wl_session_destroy(s);
+#endif
+#if !defined(PS5WL_DONATE_MIB) || PS5WL_DONATE_MIB <= 256
 	/* orderly session: attach -> [donate] -> BOOT (+ bridge) -> Quit: power button, the guest powers off, HALT, [RAM_RETURN + release], DETACH */
 	reset();
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
@@ -305,8 +572,9 @@ int main(void) {
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(ps5wl_session_start(s) == 0, "default RAM session starts");
 #ifdef PS5WL_DONATE_MIB
-	CHECK(boot_ram_mib_seen == PS5WL_DONATE_MIB && donated_flags == LKL_RAM_F_KLEAVES,
-			"compiled donated RAM is the BOOT default with KLEAVES");
+	CHECK(boot_ram_mib_seen == PS5WL_DONATE_MIB &&
+			donated_flags == (PS5WL_DONATE_MIB == 4096 ? LKL_RAM_F_DMAP : LKL_RAM_F_KLEAVES),
+			"compiled donated RAM is the BOOT default with selected donation mode");
 #else
 	CHECK(donated_flags == 0, "plain session never requested donation");
 	CHECK(boot_ram_mib_seen == 192, "plain BOOT default stays 192 MiB");
@@ -314,6 +582,7 @@ int main(void) {
 	ps5wl_session_destroy(s);
 	CHECK(core_state == LKL_STATE_HALTED && allocated_extents == 0, "default RAM session teardown");
 
+#endif
 	unlink(img); rmdir(dir);
 	wl_event_loop_destroy(loop);
 	if (failures) { fprintf(stderr, "%d failures\n", failures); return 1; }

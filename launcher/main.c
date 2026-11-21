@@ -25,11 +25,21 @@
  __asm__(".section .rodata\n.global " #name "\n.global " #name "_end\n" \
  #name ":\n.incbin \"" file "\"\n" #name "_end:\n.previous\n"); \
  extern const unsigned char name[], name##_end[]
+#ifndef PS5WL_DESKTOP_SESSION
+#define PS5WL_DESKTOP_SESSION 0
+#endif
 #ifndef UNINSTALL
 ASSET(payload, "payload.elf");
 ASSET(demo_payload, "demo.elf");
 ASSET(vulkan_payload, "vulkan.so");
+#if PS5WL_DESKTOP_SESSION
+/* Replace a previous demo-only manifest too: an absent file leaves its
+ * autostart in place across installer upgrades. Empty is accepted by the
+ * compositor's line-oriented parser and launches no native demo. */
+static const char autostart[] = "";
+#else
 static const char autostart[] = ROOT "/bin/ps5wl-demo.elf\n";
+#endif
 ASSET(icon, "icon0.png");
 static const char param[] = "{\"titleId\":\"" TITLE "\",\"applicationCategoryType\":65536,"
  "\"deeplinkUri\":\"http://127.0.0.1:9581/launch\",\"localizedParameters\":{"
@@ -81,7 +91,7 @@ static int install(void) {
      save(APP "/sce_sys/param.json", param, sizeof(param)-1) ||
      save(APP "/sce_sys/icon0.png", icon, icon_end-icon)) return -1;
  ps5log("installed demo bytes=%zu autostart=%s", (size_t)(demo_payload_end-demo_payload),
-        ROOT "/bin/ps5wl-demo.elf");
+        PS5WL_DESKTOP_SESSION ? "disabled (guest desktop only)" : ROOT "/bin/ps5wl-demo.elf");
  ps5log("installed Vulkan driver bytes=%zu path=%s", (size_t)(vulkan_payload_end-vulkan_payload),
         ROOT "/libvulkan.so.1");
  uint32_t handle;

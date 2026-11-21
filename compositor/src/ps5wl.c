@@ -17,6 +17,7 @@
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_data_device.h>
@@ -120,6 +121,7 @@ struct tinywl_server {
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	struct ps5wl_session_start_job *session_start_job;
 	long session_start_normal_deadline;
+	struct wl_event_source *guest_log_timer; /* drains the guest's core ring without blocking BOOT's worker */
 	bool session_quit_pending, session_quit_force;
 #endif
 	struct ps5wl_quit_prompt *quit_prompt;
@@ -173,12 +175,35 @@ struct tinywl_keyboard {
 	struct wl_listener destroy;
 };
 
+static bool is_core_toplevel(const struct tinywl_toplevel *toplevel) {
+	const char *app_id = toplevel->xdg_toplevel->app_id;
+	const char *core_app_id = toplevel->server->core_app_id;
+	return app_id != NULL && core_app_id != NULL && strcmp(app_id, core_app_id) == 0;
+}
+
 static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 	/* Note: this function only deals with keyboard focus. */
 	if (toplevel == NULL) {
 		return;
 	}
 	struct tinywl_server *server = toplevel->server;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	/* The guest owns the desktop in a session: a later native diagnostic
+	 * window must not cover its presenter or take its keyboard focus. */
+	if (server->session != NULL && !is_core_toplevel(toplevel)) {
+		struct tinywl_toplevel *core;
+		wl_list_for_each(core, &server->toplevels, link)
+			if (is_core_toplevel(core)) {
+				toplevel = core;
+				break;
+			}
+	}
+	bool raise_scene = server->session == NULL || !is_core_toplevel(toplevel) ||
+		server->quit_prompt == NULL ||
+		!ps5wl_quit_prompt_visible(server->quit_prompt);
+	if (server->session != NULL && is_core_toplevel(toplevel) && raise_scene)
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+#endif
 	struct wlr_seat *seat = server->seat;
 	struct wlr_surface *prev_surface = seat->keyboard_state.focused_surface;
 	struct wlr_surface *surface = toplevel->xdg_toplevel->base->surface;
@@ -199,8 +224,11 @@ static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 		}
 	}
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
-	/* Move the toplevel to the front */
-	wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+	/* Keep a visible Quit prompt above the fullscreen guest surface. */
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (raise_scene)
+#endif
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 	wl_list_remove(&toplevel->link);
 	wl_list_insert(&server->toplevels, &toplevel->link);
 	/* Activate the new surface */
@@ -251,9 +279,25 @@ static void server_quit(struct tinywl_server *server, bool force) {
 	}
 }
 
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+static int guest_log_tick(void *data) {
+	struct tinywl_server *server = data;
+	if (server->session != NULL && ps5wl_session_log_ready())
+		ps5wl_session_log_poll();
+	if (server->guest_log_timer != NULL)
+		wl_event_source_timer_update(server->guest_log_timer, 1000);
+	return 0;
+}
+#endif
 static void session_done(void *data, bool clean) {
 	struct tinywl_server *server = data;
 
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (server->guest_log_timer != NULL) {
+		wl_event_source_remove(server->guest_log_timer);
+		server->guest_log_timer = NULL;
+	}
+#endif
 	wlr_log(WLR_INFO, "guest session ended (%s); leaving the compositor", clean ? "clean" : "with errors");
 	wl_display_terminate(server->wl_display);
 }
@@ -264,11 +308,21 @@ static void session_start_finished(void *data, int result) {
 	struct ps5wl_session_start_job *job = server->session_start_job;
 	server->session_start_job = NULL;
 	ps5wl_session_start_job_destroy(job); /* worker completed before callback */
-	ps5_safety_phase_end(server->session_start_normal_deadline);
+	bool deferred_exit = ps5_safety_phase_end(server->session_start_normal_deadline);
 	if (result < 0) {
 		wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
 		ps5wl_session_destroy(server->session);
 		server->session = NULL;
+	}
+	if (result == 0 && server->session != NULL)
+		ps5wl_session_log_booted();
+	if (deferred_exit) {
+		wlr_log(WLR_ERROR, "guest session startup deadline reached; halting after BOOT worker returned");
+		if (server->session != NULL)
+			server_quit(server, true);
+		else
+			wl_display_terminate(server->wl_display);
+		return;
 	}
 	if (server->session_quit_pending) {
 		server_quit(server, server->session_quit_force);
@@ -1023,12 +1077,17 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	wlr_scene_output_layout_add_output(server->scene_layout, l_output, scene_output);
 }
 
+static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel);
+
 static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	/* Called when the surface is mapped, or ready to display on-screen. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, map);
 
 	wl_list_insert(&toplevel->server->toplevels, &toplevel->link);
-
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (toplevel->server->session != NULL && is_core_toplevel(toplevel))
+		apply_xdg_toplevel_fullscreen(toplevel);
+#endif
 	focus_toplevel(toplevel);
 }
 
@@ -1043,8 +1102,6 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 
 	wl_list_remove(&toplevel->link);
 }
-
-static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel);
 
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	/* Called when a new surface state is committed. */
@@ -1073,6 +1130,18 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 				toplevel->xdg_toplevel->app_id : "(unset)",
 				toplevel->xdg_toplevel->title ? toplevel->xdg_toplevel->title : "(unset)");
 		}
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+		if (toplevel->server->session != NULL && is_core_toplevel(toplevel)) {
+			struct wlr_surface *surface = toplevel->xdg_toplevel->base->surface;
+			struct wlr_buffer *buffer = surface->buffer ? &surface->buffer->base : NULL;
+			wlr_log(WLR_INFO, "guest-presenter applied commit=%u buffer=%p locks=%zu "
+					"size=%dx%d fullscreen=%u scene=%d,%d",
+					toplevel->commits, (void *)buffer, buffer ? buffer->n_locks : 0,
+					surface->current.width, surface->current.height,
+					toplevel->fullscreen, toplevel->scene_tree->node.x,
+					toplevel->scene_tree->node.y);
+		}
+#endif
 	}
 }
 
@@ -1164,6 +1233,10 @@ static void xdg_toplevel_request_maximize(
 
 static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel) {
 	bool fullscreen = toplevel->xdg_toplevel->requested.fullscreen;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (toplevel->server->session != NULL && is_core_toplevel(toplevel))
+		fullscreen = true;
+#endif
 	if (fullscreen && !toplevel->fullscreen) {
 		toplevel->restore_geometry = toplevel->xdg_toplevel->base->geometry;
 		toplevel->restore_geometry.x = toplevel->scene_tree->node.x;
@@ -1751,15 +1824,30 @@ setenv("WAYLAND_DISPLAY", socket, true);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 			/* The worker alone touches session state until completion; the
 			 * Wayland loop starts immediately and keeps VideoOut heartbeating.
-			 * A 60s hard startup phase still terminates a wedged worker. */
-			server.session_start_normal_deadline = ps5_safety_phase_begin(60000);
-			server.session_start_job = ps5wl_session_start_async(loop, server.session,
-					session_start_finished, &server);
-			if (server.session_start_job == NULL) {
-				ps5_safety_phase_end(server.session_start_normal_deadline);
-				wlr_log(WLR_ERROR, "guest session worker unavailable; running as a plain compositor");
+			 * The cold-boot lease covers the 15-minute desktop validation;
+			 * the independent 3-second main-loop stall watchdog stays live. */
+			server.guest_log_timer = wl_event_loop_add_timer(loop, guest_log_tick, &server);
+			if (server.guest_log_timer == NULL ||
+					wl_event_source_timer_update(server.guest_log_timer, 1000) < 0) {
+				wlr_log(WLR_ERROR, "guest-console: cannot start pre-BOOT ring drain");
+				if (server.guest_log_timer != NULL) {
+					wl_event_source_remove(server.guest_log_timer);
+					server.guest_log_timer = NULL;
+				}
 				ps5wl_session_destroy(server.session);
 				server.session = NULL;
+			} else {
+				server.session_start_normal_deadline = ps5_safety_phase_begin(900000);
+				server.session_start_job = ps5wl_session_start_async(loop, server.session,
+						session_start_finished, &server);
+				if (server.session_start_job == NULL) {
+					ps5_safety_phase_end(server.session_start_normal_deadline);
+					wlr_log(WLR_ERROR, "guest session worker unavailable; running as a plain compositor");
+					wl_event_source_remove(server.guest_log_timer);
+					server.guest_log_timer = NULL;
+					ps5wl_session_destroy(server.session);
+					server.session = NULL;
+				}
 			}
 #else
 			if (ps5wl_session_start(server.session) < 0) {
@@ -1788,6 +1876,12 @@ setenv("WAYLAND_DISPLAY", socket, true);
 		ps5wl_session_start_job_destroy(server.session_start_job);
 		server.session_start_job = NULL;
 		ps5_safety_phase_end(server.session_start_normal_deadline);
+	}
+#endif
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (server.guest_log_timer != NULL) {
+		wl_event_source_remove(server.guest_log_timer);
+		server.guest_log_timer = NULL;
 	}
 #endif
 	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */

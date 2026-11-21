@@ -76,9 +76,10 @@ else
 fi
 if [[ -f "$OUT/meson-private/coredata.dat" ]]; then
     if [[ $MODE == ps5 && ( ! -f "$OUT/.ps5wl-toolchain" ||
-            $(<"$OUT/.ps5wl-toolchain") != "$cross_signature" ) ]]; then
-        # Meson caches compiler paths; reconfigure alone cannot migrate to the
-        # compatibility proxy or track libraries injected by that proxy.
+            $(<"$OUT/.ps5wl-toolchain") != "$cross_signature" ||
+            ! -f "$OUT/.ps5wl-options-schema" ||
+            $(<"$OUT/.ps5wl-options-schema") != "$(sha256sum "$ROOT/compositor/meson.options")" ) ]]; then
+        # Meson caches option bounds as well as compiler paths; wipe on either change.
         args+=(--wipe)
     else
         args+=(--reconfigure --clearcache)
@@ -87,6 +88,7 @@ fi
 meson setup "$OUT" "$ROOT/compositor" "${args[@]}"
 if [[ $MODE == ps5 ]]; then
     printf '%s\n' "$cross_signature" >"$OUT/.ps5wl-toolchain"
+    sha256sum "$ROOT/compositor/meson.options" >"$OUT/.ps5wl-options-schema"
     clang "$ROOT/compositor/src/backend/ps5/keymap-gen.c" \
         -I"$ROOT/build/host/sysroot/include" -L"$ROOT/build/host/sysroot/lib" \
         -Wl,-rpath,"$ROOT/build/host/sysroot/lib" -lxkbcommon -o "$OUT/keymap-gen"

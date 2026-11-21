@@ -11,5 +11,15 @@
 #include "session.h"
 
 const struct ps5wl_session_ops *ps5wl_session_ops_default(void);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+/* The startup worker publishes attach/BIND before the event-loop thread
+ * reads the core's printk ring; only spawn journalctl after BOOT returns. */
+bool ps5wl_session_log_ready(void);
+void ps5wl_session_log_booted(void);
+void ps5wl_session_log_poll(void);
+/* The independent watchdog asks the attached app's own vector to halt a
+ * stalled BOOT; it retries EBUSY before any donation can be returned. */
+int ps5wl_session_halt_boot_once(void);
+#endif
 
 #endif

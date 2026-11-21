@@ -26,6 +26,14 @@ The default is **demo only**, so the interactive window has unambiguous focus.
 It runs without a frame limit; normal SHM animation, typing, pointer trails and
 fullscreen controls are available without separately launching a client.
 Reinstalling replaces this manifest with the bundled demo-only configuration.
+For a PS5 guest-desktop session, build the installer with
+`DESKTOP_SESSION=1` (e.g.
+`./env/run make -C launcher ps5wl-install.elf DESKTOP_SESSION=1 PAYLOAD=/absolute/path/to/ps5wl`).
+That build atomically replaces the installer-owned manifest with an **empty**
+file, clearing an older demo autostart as well; it retains the demo ELF for
+manual native-client checks. The guest's presenter is the only automatic
+display client. Omit the flag to retain the normal demo-only installer.
+
 
 The final no-timeout bundle was installed and automatically exercised on
 firmware 10.60: installer PID 85 registered the icon (`rc=0`), its normal
@@ -170,6 +178,21 @@ Payload Manager config/autoload or replace its payload. No new always-on service
 can survive reboot using only those already-running payloads without such a
 startup integration.
 
+On an **in-place** upgrade, the earlier installer can remain resident on
+loopback port 9581 even after uploading or launching a newer installer ELF.
+`tools/ps5ctl run` accepting the upload is not an installation receipt: the
+new process refuses the occupied port *before writing any files*, and the old
+HTTP handler still launches the unchanged `/data/ps5wl/bin/ps5wl-compositor.elf`.
+First let any guest session HALT/RETURN and exit; never kill its compositor
+while RAM is donated. Confirm the old installer's exact PID and name in the
+Payload Manager process list, stop that installer alone, then launch the
+new installer. Before the HTTP foreground request, require a **fresh** launcher
+log with `install result=0` and, for a guest desktop,
+`autostart=disabled (guest desktop only)`; read back the installed compositor
+SHA-256 and the empty (zero-byte) `/data/ps5wl/autostart.txt` over the
+console's read-only file route. A stale port-9580 log or upload-success
+response alone does not prove deployment.
+
 ## Isolated diagnostics without reinstalling
 
 The existing `--elf` mode above is an **installation test**: it replaces the
@@ -217,7 +240,8 @@ harness cleans up only its own host log observer and temporary host log.
 - `/data/ps5wl/bin/ps5wl-demo.elf`: bundled, separate interactive SHM client.
 - `/data/ps5wl/libvulkan.so.1`: bundled native RADV DSO for the compositor GPUD
   loader and same-build native Vulkan clients.
-- `/data/ps5wl/autostart.txt`: installer-owned demo-only startup manifest.
+- `/data/ps5wl/autostart.txt`: installer-owned demo manifest by default;
+  empty in a `DESKTOP_SESSION=1` installer to leave the guest presenter visible.
 - `/system_ex/app/PSWL00002/{eboot.bin,sce_sys/param.json}`: unique signed BigApp
   launch container, created on first launch. `eboot.bin` is copied locally from
   `/system_ex/app/NPXS40106/eboot.bin`; no Sony binary is distributed here.

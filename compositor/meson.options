@@ -1,5 +1,5 @@
-option('console_test_seconds', type: 'integer', value: 0, min: 0, max: 90,
-  description: 'Terminate PS5 hardware validation after this many seconds (0 disables)')
+option('console_test_seconds', type: 'integer', value: 0, min: 0, max: 900,
+  description: 'Terminate PS5 hardware validation after this many seconds (0 disables; 900 allows a cold Ubuntu desktop boot)')
 option('videoout_only', type: 'boolean', value: false,
   description: 'Isolate VideoOut scanout/flips without compositor clients or input')
 option('power', type: 'boolean', value: true,
@@ -17,8 +17,8 @@ option('core_abi_dir', type: 'string', value: '',
 option('session_boot_c', type: 'string', value: '',
   description: 'PS5 session: C file defining ps5wl_session_boot_core() (the core owner BOOT recipe)')
 option('donate_mib', type: 'integer', value: 0, min: 0, max: 4096,
-  description: 'PS5 session: donate this many MiB of app direct memory with core-removed 2 MiB arena leaves before BOOT (0 = domain-0 bring-up RAM; gated by F5)')
-option('donate_extent_mib', type: 'integer', value: 16, min: 2, max: 256,
-  description: 'PS5 session: size of each aligned direct-memory extent (at most 16 extents per donation)')
+  description: 'PS5 session: donate this many MiB of app direct memory before BOOT (KLEAVES below 1 GiB, aligned WB-switched DMAP for GiB extents; 0 = domain-0 bring-up RAM)')
+option('donate_extent_mib', type: 'integer', value: 16, min: 2, max: 1024,
+  description: 'PS5 session: size of each direct-memory extent (up to 16 extents per donation; 1 GiB extents request 1 GiB physical alignment)')
 option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')

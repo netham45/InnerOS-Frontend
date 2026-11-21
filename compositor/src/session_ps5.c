@@ -21,8 +21,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <ps5/kernel.h>
+#include <stdatomic.h>
 #include <wlr/util/log.h>
 
 #include "lkl_core_abi.h"
@@ -44,7 +46,189 @@ int ps5wl_session_boot_core(void);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
+void ps5_safety_guest_printk(void);
+void ps5_safety_wait_boot_halt(void);
 
+/* LOG_READ has a per-reader cursor; polling does not consume the loader's
+ * copy. Read-only journalctl and tail followers share LKL's CONSOLE ring;
+ * the tail follows Xorg/SDDM log names across the display-manager's
+ * restart loop without modifying stock guest configuration or packages.
+ * Every compositor callback is bounded to 16 KiB from each channel. */
+static uint64_t guest_log_cursor;
+static unsigned guest_log_polls;
+static unsigned gpu_stats_polls;
+static int guest_output_active;
+static atomic_bool core_log_ready;
+static atomic_bool core_log_booted;
+static unsigned xorg_exit_match;
+static bool xorg_exit_seen, quartet_after_xorg, quartet_at_end;
+/* Apport emits this only after Xorg dies; match across CONSOLE read boundaries. */
+static const char xorg_exit_marker[] = "executable: /usr/lib/xorg/Xorg";
+bool ps5wl_session_log_ready(void) {
+	return atomic_load_explicit(&core_log_ready, memory_order_acquire);
+}
+void ps5wl_session_log_booted(void) {
+	atomic_store_explicit(&core_log_booted, true, memory_order_release);
+}
+static void guest_process_drain(void) {
+	if (!guest_output_active)
+		return;
+	for (unsigned which = LKL_CONSOLE_READ_OUT; which <= LKL_CONSOLE_READ_ERR; which <<= 1)
+		for (unsigned batch = 0; batch < 8; batch++) {
+			char buf[2048];
+			struct lkl_ctl_console_args a = {
+				.size = sizeof(a), .flags = which, .buf = buf,
+				.buf_len = sizeof(buf), .timeout_ms = 0,
+			};
+			int rc = ps5wl_core_ctl(LKL_CTL_CONSOLE, &a);
+			if (rc < 0 || a.out_len > sizeof(buf)) {
+				wlr_log(WLR_ERROR, "guest-process: CONSOLE rc=%d len=%u", rc, a.out_len);
+				break;
+			}
+			if (a.out_len == 0)
+				break;
+			wlr_log(WLR_INFO, "guest-process: %.*s", (int)a.out_len, buf);
+			if (!xorg_exit_seen) {
+				for (unsigned i = 0; i < a.out_len; i++) {
+					if (buf[i] == xorg_exit_marker[xorg_exit_match])
+						xorg_exit_match++;
+					else
+						xorg_exit_match = buf[i] == xorg_exit_marker[0] ? 1 : 0;
+					if (xorg_exit_match == sizeof(xorg_exit_marker) - 1) {
+						xorg_exit_seen = true;
+						break;
+					}
+				}
+			}
+		}
+}
+
+/* Read-only shell reports cat's exit code even if cat itself fails before it
+ * can print a proc report. The explicit WAIT below distinguishes that from a
+ * failed shell/console relay; neither case is silently treated as a snapshot. */
+static void quartet_snapshot(const char *phase) {
+	static const char argv[] = "/bin/sh\0-c\0"
+		"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
+		"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
+	struct lkl_ctl_spawn_args s = {
+		.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
+		.path = "/bin/sh", .argv_buf = argv,
+		.argv_len = sizeof(argv) - 1, .argc = 3,
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &s);
+	if (rc < 0 || s.out_linux_errno || s.out_pid <= 0) {
+		wlr_log(WLR_ERROR, "guest-process: quartet snapshot %s unavailable ctl=%d linux_errno=%d pid=%d",
+			phase, rc, s.out_linux_errno, s.out_pid);
+		return;
+	}
+	guest_output_active = 1;
+	wlr_log(WLR_INFO, "guest-process: quartet snapshot %s pid=%d", phase, s.out_pid);
+	/* This proc report only reads atomic counters; wait at most one second
+	 * while draining the console. On timeout retain the running guest. */
+	bool complete = false;
+	for (unsigned i = 0; i < 100; i++) {
+		struct lkl_ctl_wait_args w = {
+			.size = sizeof(w), .pid = s.out_pid, .options = 1, /* Linux WNOHANG */
+		};
+		guest_process_drain();
+		rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
+		if (rc < 0 || w.out_linux_errno || w.out_pid == s.out_pid) {
+			complete = rc == 0 && w.out_linux_errno == 0 &&
+				w.out_pid == s.out_pid && w.out_status == 0;
+			wlr_log(complete ? WLR_INFO : WLR_ERROR,
+				"guest-process: quartet snapshot %s wait ctl=%d linux_errno=%d pid=%d status=%d",
+				phase, rc, w.out_linux_errno, w.out_pid, w.out_status);
+			break;
+		}
+		const struct timespec pause = { .tv_nsec = 10000000 };
+		nanosleep(&pause, NULL);
+	}
+	if (!complete)
+		wlr_log(WLR_ERROR, "guest-process: quartet snapshot %s not complete before shutdown", phase);
+	guest_process_drain();
+}
+void ps5wl_session_log_poll(void) {
+	for (unsigned batch = 0; batch < 8; batch++) {
+		char buf[2048];
+		struct lkl_ctl_log_read_args a = {
+			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf),
+			.cursor = guest_log_cursor,
+		};
+		int rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &a);
+		if (rc < 0 || a.out_len > sizeof(buf)) {
+			wlr_log(WLR_ERROR, "guest-console: LOG_READ rc=%d len=%u", rc, a.out_len);
+			break;
+		}
+		guest_log_cursor = a.cursor;
+		if (a.out_lost_bytes)
+			wlr_log(WLR_ERROR, "guest-console: %u ring bytes overwritten", a.out_lost_bytes);
+		if (a.out_len == 0)
+			break;
+		ps5_safety_guest_printk();
+		wlr_log(WLR_INFO, "guest-console: %.*s", (int)a.out_len, buf);
+	}
+	if (++gpu_stats_polls <= 12 || gpu_stats_polls % 5 == 0) {
+		struct lkl_ctl_bridge_args a = {
+			.size = sizeof(a), .action = LKL_BRIDGE_A_STATS,
+		};
+		int rc = ps5wl_core_ctl(LKL_CTL_BRIDGE, &a);
+		const struct lkl_gpu_stats *g = &a.stats.gpu;
+		wlr_log(WLR_INFO, "guest-gpu: poll=%u rc=%d req=%llu ok=%llu err=%llu malformed=%llu "
+				"conn=%llu conn_err=%llu io_err=%llu io_to=%llu capset=%u threads=%u fds=%u "
+				"frames=%u pending=%u snd_ctl=%llu snd_err=%llu snd_tx=%llu",
+				gpu_stats_polls, rc,
+				(unsigned long long)g->requests, (unsigned long long)g->resp_ok,
+				(unsigned long long)g->resp_err, (unsigned long long)g->malformed,
+				(unsigned long long)g->connects, (unsigned long long)g->connect_failures,
+				(unsigned long long)g->io_errors, (unsigned long long)g->io_timeouts,
+				g->capset_size, g->nthreads, g->native_fds, g->sc_frames,
+				g->fences_pending,
+				(unsigned long long)a.stats.snd.ctl_requests,
+				(unsigned long long)a.stats.snd.ctl_errors,
+				(unsigned long long)a.stats.snd.tx_buffers);
+	}
+	if (atomic_load_explicit(&core_log_booted, memory_order_acquire) &&
+			++guest_log_polls == 30) {
+		static const char argv[] = "/usr/bin/journalctl\0--follow\0--no-pager\0"
+			"--lines=50\0--output=short-monotonic\0";
+		struct lkl_ctl_spawn_args s = {
+			.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
+			.path = "/usr/bin/journalctl", .argv_buf = argv,
+			.argv_len = sizeof(argv) - 1, .argc = 5,
+		};
+		int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &s);
+		if (rc == 0 && s.out_linux_errno == 0 && s.out_pid > 0) {
+			guest_output_active = 1;
+			wlr_log(WLR_INFO, "guest-process: read-only journalctl follower pid=%d", s.out_pid);
+		} else {
+			wlr_log(WLR_ERROR, "guest-process: journalctl unavailable ctl=%d linux_errno=%d pid=%d",
+					rc, s.out_linux_errno, s.out_pid);
+		}
+		/* `tail -F` retries paths not created yet and reopens Xorg.0.log
+		 * after each SDDM restart; no shell, guest config, or write. */
+		static const char xorg_argv[] = "/usr/bin/tail\0--follow=name\0--retry\0"
+			"--lines=+1\0/var/log/Xorg.0.log\0/var/log/Xorg.0.log.old\0"
+			"/var/log/sddm.log\0";
+		struct lkl_ctl_spawn_args xorg = {
+			.size = sizeof(xorg), .flags = LKL_SPAWN_F_CONSOLE,
+			.path = "/usr/bin/tail", .argv_buf = xorg_argv,
+			.argv_len = sizeof(xorg_argv) - 1, .argc = 7,
+		};
+		rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &xorg);
+		if (rc == 0 && xorg.out_linux_errno == 0 && xorg.out_pid > 0) {
+			guest_output_active = 1;
+			wlr_log(WLR_INFO, "guest-process: read-only Xorg/SDDM tail pid=%d", xorg.out_pid);
+		} else {
+			wlr_log(WLR_ERROR, "guest-process: Xorg/SDDM tail unavailable ctl=%d linux_errno=%d pid=%d",
+					rc, xorg.out_linux_errno, xorg.out_pid);
+		}
+	}
+	guest_process_drain();
+	if (xorg_exit_seen && !quartet_after_xorg) {
+		quartet_after_xorg = true;
+		quartet_snapshot("after-xorg-exit");
+	}
+}
 static int ps5_attach(void *ctx) {
 	uint64_t rdx = 0;
 	unsigned char carry = 0;
@@ -52,6 +236,14 @@ static int ps5_attach(void *ctx) {
 	int rc;
 
 	(void)ctx;
+	guest_log_cursor = 0;
+	guest_log_polls = 0;
+	gpu_stats_polls = 0;
+	xorg_exit_match = 0;
+	xorg_exit_seen = quartet_after_xorg = quartet_at_end = false;
+	guest_output_active = 0;
+	atomic_store_explicit(&core_log_ready, false, memory_order_release);
+	atomic_store_explicit(&core_log_booted, false, memory_order_release);
 	wlr_log(WLR_INFO, "session: ml_attach begin pid=%d uid=%u", getpid(), (unsigned)getuid());
 	rc = ml_attach();
 	if (rc != 0) {
@@ -68,20 +260,27 @@ static int ps5_attach(void *ctx) {
 		(void)ml_detach();      /* the core did not take the vector: the library's own attachment goes */
 		return -EIO;
 	}
+	atomic_store_explicit(&core_log_ready, true, memory_order_release);
 	wlr_log(WLR_INFO, "session: core attached; RAM donation is next");
 	return 0;
 }
 
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 /*
- * RAM donation (Ps5Mem's ps5/app/ps5wl_donate.c): allocate PS5WL_DONATE_MIB of normal direct memory, then donate it
- * with LKL_RAM_F_KLEAVES before BOOT.  The core maps write-back 2 MiB arena leaves and removes them itself; the
- * recipe's BOOT RAM must not exceed the donation.  Return the RAM after HALT, before releasing the app's extents.
- * Sony's direct-memory DMAP alias is uncached, and old LKL_RAM_F_LEAVES cannot be removed by Sony's pmap_remove.
+ * RAM donation: small sessions use KLEAVES in the kernel's write-back 2 MiB
+ * arena. A whole 1 GiB-aligned GiB extent uses DMAP: the core changes those
+ * direct-map leaves from uncached to write-back only while the guest owns them,
+ * restoring the original memory type before RAM_RETURN/release. BOOT RAM must
+ * not exceed the donation; HALT precedes RAM_RETURN.
  * Console process-exit safety milestone F5 gates enabling donation in a shipping session.
  */
 #ifndef PS5WL_DONATE_EXTENT_MIB
 #define PS5WL_DONATE_EXTENT_MIB 16
+#endif
+#if PS5WL_DONATE_MIB >= 1024 && PS5WL_DONATE_EXTENT_MIB == 1024
+#define PS5WL_DONATION_DMAP 1
+#elif PS5WL_DONATE_MIB > 256
+#define PS5WL_DONATION_WINDOWED 1
 #endif
 
 int32_t sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t length, size_t alignment, int memory_type, int64_t *physical_start);
@@ -90,6 +289,10 @@ int32_t sceKernelMapDirectMemory(void **address, size_t length, int protection, 
 int64_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end, size_t alignment, int64_t *physical_start, size_t *available);
 int32_t sceKernelMunmap(void *address, size_t length);
+#if defined(PS5WL_DONATION_WINDOWED)
+int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment);
+#define PS5WL_MAP_FIXED 0x10
+#endif
 
 static int sce_alloc(size_t len, size_t align, int64_t *phys) {
 	return sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), len, align, PS5WL_DMEM_TYPE_CPU, phys);
@@ -97,6 +300,16 @@ static int sce_alloc(size_t len, size_t align, int64_t *phys) {
 static int sce_map(void **va, size_t len, int64_t phys, size_t align) {
 	return sceKernelMapDirectMemory(va, len, PS5WL_PROT_CPU_RW, 0, phys, align);
 }
+#if defined(PS5WL_DONATION_WINDOWED)
+/* Only replace the exact VA just reserved by our own previous mapping.
+ * RADV's PS5 backend uses this reserve/map pair for its replay windows. */
+static int sce_reserve_window(void **va, size_t len, size_t align) {
+	return sceKernelReserveVirtualRange(va, len, PS5WL_MAP_FIXED, align);
+}
+static int sce_map_fixed(void **va, size_t len, int64_t phys, size_t align) {
+	return sceKernelMapDirectMemory(va, len, PS5WL_PROT_CPU_RW, PS5WL_MAP_FIXED, phys, align);
+}
+#endif
 static int sce_unmap(void *va, size_t len) { return sceKernelMunmap(va, len); }
 static int sce_release(int64_t phys, size_t len) { return sceKernelReleaseDirectMemory(phys, len); }
 static void donate_log(const char *fmt, ...) {
@@ -109,20 +322,35 @@ static void donate_log(const char *fmt, ...) {
 	wlr_log(WLR_INFO, "donate: %s", line);
 }
 
-static const struct ps5wl_dmem_ops donate_ops = { sce_alloc, sce_map, sce_unmap, sce_release, ps5wl_core_ctl, donate_log };
+static const struct ps5wl_dmem_ops donate_ops = {
+	.alloc = sce_alloc, .map = sce_map, .unmap = sce_unmap, .release = sce_release,
+	.ctl = ps5wl_core_ctl, .log = donate_log,
+#if defined(PS5WL_DONATION_WINDOWED)
+	.reserve = sce_reserve_window, .map_fixed = sce_map_fixed,
+#endif
+};
 static struct ps5wl_donation donation;
 
 static int ps5_donate_ram(void *ctx) {
 	int rc;
 
 	(void)ctx;
-	wlr_log(WLR_INFO, "session: allocating %u MiB donation in %u MiB extents",
-			(unsigned)PS5WL_DONATE_MIB, (unsigned)PS5WL_DONATE_EXTENT_MIB);
+	wlr_log(WLR_INFO, "session: allocating %u MiB donation in %u MiB extents (%s VA)",
+			(unsigned)PS5WL_DONATE_MIB, (unsigned)PS5WL_DONATE_EXTENT_MIB,
+#if defined(PS5WL_DONATION_WINDOWED)
+			"reused window");
+	rc = ps5wl_donation_alloc_window(&donate_ops, &donation, PS5WL_DONATE_MIB, PS5WL_DONATE_EXTENT_MIB);
+#else
+			"mapped extents");
 	rc = ps5wl_donation_alloc(&donate_ops, &donation, PS5WL_DONATE_MIB, PS5WL_DONATE_EXTENT_MIB);
-	if (rc < 0) {
+#endif
+	if (rc < 0)
 		return rc;
-	}
-	return ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_KLEAVES); /* on failure the library releases all extents */
+#if defined(PS5WL_DONATION_DMAP)
+	return ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_DMAP);
+#else
+	return ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_KLEAVES);
+#endif
 }
 
 static int ps5_ram_return(void *ctx) {
@@ -148,6 +376,10 @@ static int ps5_power_button(void *ctx) {
 	int rc;
 
 	(void)ctx;
+	if (!quartet_at_end && atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
+		quartet_at_end = true;
+		quartet_snapshot("session-end-before-power");
+	}
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
 	args.action = LKL_BRIDGE_A_INPUT;
@@ -187,15 +419,35 @@ static int ps5_guest_state(void *ctx) {
 	}
 }
 
-static int ps5_halt(void *ctx, unsigned timeout_ms) {
+static int ps5_halt_once(unsigned timeout_ms) {
 	struct lkl_ctl_halt_args args;
-
-	(void)ctx;
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
 	args.flags = LKL_HALT_F_BOUND_BODY;
 	args.timeout_ms = timeout_ms;
-	return ps5wl_core_ctl(LKL_CTL_HALT, &args);     /* fine on an already halted or dead core (the core answers, nothing runs) */
+	return ps5wl_core_ctl(LKL_CTL_HALT, &args);
+}
+
+static int ps5_halt(void *ctx, unsigned timeout_ms) {
+	(void)ctx;
+	ps5_safety_wait_boot_halt();
+	if (!quartet_at_end && atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
+		quartet_at_end = true;
+		quartet_snapshot("session-end-before-halt");
+	}
+	for (unsigned tries = 0;; tries++) {
+		int rc = ps5_halt_once(timeout_ms);
+		if (rc == 0)
+			return 0;
+		if (tries % 10 == 0)
+			wlr_log(WLR_ERROR, "session: HALT not yet quiescent rc=%d; retaining donated RAM and retrying", rc);
+		const struct timespec pause = { .tv_nsec = 100000000 };
+		nanosleep(&pause, NULL);
+	}
+}
+
+int ps5wl_session_halt_boot_once(void) {
+	return ps5_halt_once(3000);
 }
 
 static int ps5_detach(void *ctx) {
@@ -205,10 +457,13 @@ static int ps5_detach(void *ctx) {
 	(void)ctx;
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
+	if (guest_log_polls < 30)
+		guest_log_polls = 30; /* a short-lived guest cannot start journalctl after HALT */
+	ps5wl_session_log_poll(); /* capture shutdown printk before DETACH restores native syscalls */
+	atomic_store_explicit(&core_log_ready, false, memory_order_release);
 	rc = ps5wl_core_ctl(LKL_CTL_DETACH, &args);     /* the core hands the loader's clone vector back */
-	if (rc < 0) {
+	if (rc < 0)
 		return rc;
-	}
 	return ml_detach() == 0 ? 0 : -EIO;
 }
 

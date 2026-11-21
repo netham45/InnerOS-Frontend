@@ -221,7 +221,11 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     uint32_t r[2] = {0};
     if (cmd == VCMD_CREATE_RENDERER) {
         if (c->created || !n || n > sizeof(c->name) || ((char *)p)[n-1]) return false;
-        memcpy(c->name, p, n); c->created = true; return true;
+        memcpy(c->name, p, n); c->created = true;
+#ifdef PS5WL_PS5
+        ps5log("gpud vtest CREATE_RENDERER client=%s", c->name);
+#endif
+        return true;
     }
     if (!c->created) return false;
     switch (cmd) {
@@ -229,7 +233,11 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_RESOURCE_BUSY_WAIT: return n == 2 && !p[0] && !p[1] && reply(c, cmd, r, 1);
     case VCMD_PROTOCOL_VERSION:
         if (n != 1 || p[0] != 4) return false;
-        c->version = true; return reply(c, cmd, p, 1);
+        c->version = true;
+#ifdef PS5WL_PS5
+        ps5log("gpud vtest PROTOCOL_VERSION client=%s", c->name);
+#endif
+        return reply(c, cmd, p, 1);
     case VCMD_GET_PARAM:
         if (n != 1 || !c->version) return false;
         r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT || p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT;
@@ -237,13 +245,23 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return reply(c, cmd, r, 2);
     case VCMD_GET_CAPSET: {
         if (n != 2) return false;
+#ifdef PS5WL_PS5
+        uint64_t begin = now_ms();
+        ps5log("gpud vtest GET_CAPSET begin client=%s id=%u version=%u",
+               c->name, p[0], p[1]);
+#endif
         size_t bytes = gpud_core_capset(NULL);
         uint32_t *caps = calloc(1, bytes + 4);
         if (!caps) return false;
         caps[0] = p[0] == 4 && p[1] == 0;
         if (caps[0]) gpud_core_capset(caps + 1);
         bool ok = reply(c, cmd, caps, caps[0] ? 1 + bytes / 4 : 1);
-        free(caps); return ok;
+        free(caps);
+#ifdef PS5WL_PS5
+        ps5log("gpud vtest GET_CAPSET end client=%s bytes=%zu ok=%u elapsed_ms=%llu",
+               c->name, bytes, ok, (unsigned long long)(now_ms() - begin));
+#endif
+        return ok;
     }
     case VCMD_CONTEXT_INIT:
         if (n != 1 || p[0] != 4 || c->ctx || !c->version) return false;
@@ -385,6 +403,9 @@ static void *accept_main(void *unused)
         if (!(fds[0].revents & POLLIN)) break;
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
+#ifdef PS5WL_PS5
+        ps5log("gpud vtest accepted fd=%d", fd);
+#endif
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         int flags = fcntl(fd, F_GETFL);
         if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
