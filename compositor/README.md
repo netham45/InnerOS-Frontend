@@ -566,11 +566,52 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    a live SDDM user-login PAM marker, and before HALT. The journal follower
    uses `--lines=0` so old journal entries cannot fake a current login;
    snapshot lines longer than 400 bytes are split rather than truncated.
-   The PS5 BOOT recipe sets `netdev=0`: the m3be console log showed
-   networkd enumerating only `lo`, then waiting ~120 seconds for a NIC that
-   cannot appear. The recipe's own kernel cmdline masks only
-   `systemd-networkd-wait-online.service`; the stock Ubuntu image and
-   all other network units are unchanged.
+   Before m3bh the PS5 BOOT recipe set `netdev=0`: the m3be guest saw only
+   `lo`, so networkd waited ~120 seconds for a NIC that could not appear.
+   The m3bh core implements a PS5 host-socket NIC with NAT gateway
+   `10.0.2.2`, guest DHCP address `10.0.2.15`, and DNS `1.1.1.1`/`8.8.8.8`.
+   The corresponding recipe now sets `netdev=1`, provides the guest's
+   `netdev_ipv4`, and removes its temporary kernel-cmdline mask of
+   `systemd-networkd-wait-online.service`; the replacement stock Kubuntu
+   image contains NetworkManager and the installer-provided
+   `01-network-manager-all.yaml` netplan renderer instead. A one-shot,
+   asynchronous guest process waits up to 180 seconds for the D-Bus system
+   socket, active NetworkManager and an IPv4 address on eth0. On readiness,
+   it prints the address, routes, resolver, NetworkManager status, DNS lookup,
+   gateway ping and bounded Ubuntu archive HTTP result to the existing
+   read-only console stream. On timeout it prints the missing prerequisites
+   and pertinent systemd/NetworkManager journal before the same probe.
+   Neither path blocks ps5wl's heartbeat or edits the guest.
+   The previous 4 GiB image omitted `kwin-x11`, NetworkManager and Firefox
+   because its desktop install suppressed APT Recommends. Its package list
+   contained 1225 entries, missing 980 names from Kubuntu's official 24.04.4
+   ISO manifest. The replacement root is built from `kubuntu-desktop` with
+   Recommends, contains 2057 packages, and differs from the 2112-package ISO
+   manifest on 143 names (including the live installer, kernel/bootloader,
+   firmware, locale and input-method extras). All requested desktop paths
+   are present: `kwin-x11`, NetworkManager, `plasma-workspace`, SDDM,
+   `vulkan-tools` (`vkcube`), `mesa-utils` (`glxgears`) and Ubuntu's stock
+   `firefox` snap shim. On an offline Xvfb display the stock container
+   launched `kwin_x11 --version` (5.27.11), rendered a `vkcube --c 1`
+   frame on llvmpipe, and launched `glxgears -info` on llvmpipe. Canonical's
+   `snap prepare-image --classic` seeded signed stable Firefox, its bare
+   and core26 bases, and gnome-core26, mesa-2604 and gtk-common-themes
+   content snaps; snapd installs them on first boot. The snap launcher
+   cannot be run before first-boot seeding and remains unqualified on
+   the guest. The clean 8,371,830,784-byte replacement image is
+   `lkl-kernel/build/winevenus-kubuntu-24.04/root-kubuntu-stock.img`
+   (SHA256 `c24735a2c2de03e5a59d863de5ee751e621994bc185aad333d2c8902c8ccea53`);
+   it retains the former root's ext4 UUID. The console owner backs up the
+   live root before atomic replacement; no guest packages or settings
+   were changed in place.
+   The build recipe at
+   `lkl-kernel/build/winevenus-kubuntu-24.04/build-image.sh` imports the
+   approved Ubuntu base tarball
+   `lkl-kernel/build/ps5core-desktop/ubuntu-root.tar.xz` (SHA256
+   `820311e238ea34d76a8ca2643d6c01065212e9417109e7397d70472a236df261`);
+   the ISO package comparison uses
+   `https://cdimage.ubuntu.com/kubuntu/releases/24.04/release/kubuntu-24.04.4-desktop-amd64.manifest`
+   (SHA256 `f2a1bb1b8dca01eb8b81713a27700801f3f4e845f7ea07c4c937d5e822c495ec`).
    The fixed 12 GiB run on m3bf failed at the twelfth
    `AllocateDirectMemory(1 GiB)` with `0x80020023` after eleven physically
    contiguous GiB had been mapped; all eleven were released without DONATE
@@ -578,6 +619,20 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    74-88`). The adaptive donor is the changed next row: its fake-core
    eleven-of-twelve host regression covers full release before retry,
    one 11 GiB DMAP donation, BOOT 11072 MiB and complete RAM_RETURN.
+
+   m3bk loaded this replacement root (`root_size=8371830784`), donated
+   eleven contiguous GiB, and BOOTed 11072 MiB with a 192 MiB page-table
+   reserve (`artifacts/ps5-loader-review/g24-m3bk-kubuntu-netready-compositor.log:
+   72-89`). The new readiness-gated probe found NetworkManager and DHCP on
+   its first poll: eth0 `10.0.2.15/24`, default gateway `10.0.2.2`, DNS
+   lookup and gateway ping succeeded, and the Ubuntu archive returned
+   HTTP 200 (same log:1038-1078). SDDM authenticated the user's manual
+   Plasma **X11** selection on VT2; `plasma-kwin_x11.service` started and
+   `plasma-workspace-x11.target` and `graphical-session.target` became
+   active (same log:1217-1228,1395,1543-1545). The console owner confirmed
+   the greeter and logged-in desktop on screen. Firefox snap installation
+   and browser launch remain unverified, as do HALT and RAM_RETURN for this
+   still-live session; the desktop result does not imply those passes.
 
    g16's first 64/16 attempt **failed before donation**: root image,
    INIT+PREPARE and installer passed, but `ml_attach` returned step 16 and
