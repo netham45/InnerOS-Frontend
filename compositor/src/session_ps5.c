@@ -221,9 +221,9 @@ static void fbdev_snapshot(void) {
 
 static void guest_sample(void) {
 	/* One read-only awk process samples ten proc files every 10 seconds.
-	 * Preserve the old 420-byte limits for core counters. Memory families
-	 * are emitted in complete 180-byte chunks, never silently clipped;
-	 * each PS5 compositor line remains below the 268-byte relay limit. */
+	 * Split quartet counters on key/family boundaries instead of clipping
+	 * them at 420 bytes. Keep every emitted line under the 268-byte relay
+	 * limit, including the guest-sample label. */
 	static const char argv[] = "/usr/bin/awk\0"
 		"function chunk(t) { if (length(line)+length(t)+1 > 180) { "
 			"printf(\"guest-sample %s %s\\n\", name, line); line=\"\" } "
@@ -231,7 +231,7 @@ static void guest_sample(void) {
 		"function emit( i) { if (name == \"\") return; "
 			"if (name ~ /slabinfo$/) for (i=1; i<=10 && slab_name[i]!=\"\"; i++) "
 				"chunk(slab_name[i] \"=\" int(slab_bytes[i]/1024) \"k\"); "
-			"if (name ~ /(meminfo|vmstat|buddyinfo|slabinfo)$/) { "
+			"if (name ~ /(meminfo|vmstat|buddyinfo|slabinfo)$/ || name ~ /lkl_quartet\\//) { "
 				"if (line!=\"\") printf(\"guest-sample %s %s\\n\", name, line); "
 			"} else printf(\"guest-sample %s %s%s\\n\", name, line, clipped ? \" [truncated]\" : \"\") } "
 		"function slab_rank(label, bytes, i, j) { for (i=1; i<=10; i++) "
@@ -239,7 +239,20 @@ static void guest_sample(void) {
 			"for (j=10; j>i; j--) { slab_bytes[j]=slab_bytes[j-1]; slab_name[j]=slab_name[j-1] } "
 			"slab_bytes[i]=bytes; slab_name[i]=substr(label,1,18); break } } "
 		"FNR == 1 { emit(); name=FILENAME; line=\"\"; clipped=0 } "
-		"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemFree:|MemAvailable:|Cached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|Slab:|SUnreclaim:|KernelStack:|PageTables:|Shmem:)$/) "
+		"FILENAME ~ /lkl_quartet$/ { "
+			"key=$1; group=key ~ /^fault_/ ? \"fault\" : "
+				"key ~ /^pq_/ ? \"pq\" : "
+				"key ~ /^map2m_/ ? \"map2m\" : "
+				"key ~ /^recolour_large_/ ? \"recolour_large\" : "
+				"key ~ /^recolour/ ? \"recolour\" : "
+				"key ~ /^sigbus_/ ? \"sigbus\" : "
+				"key ~ /^rehome_/ ? \"rehome\" : \"general\"; "
+			"label=FILENAME \"/\" group; "
+			"if (name != label) { if (line != \"\") emit(); name=label; line=\"\" } "
+			"if (group == \"pq\" && line != \"\") { emit(); line=\"\" } "
+			"if (NF > 1) chunk($1 \"=\" $2); "
+			"for (i=3; i<=NF; i++) chunk($i); next } "
+		"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemFree:|MemAvailable:|Cached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|AnonHugePages:|ShmemHugePages:|Slab:|SUnreclaim:|KernelStack:|PageTables:|Shmem:)$/) "
 			"{ sub(/:$/, \"\", $1); chunk($1 \"=\" $2 \"k\") } next } "
 		"FILENAME ~ /vmstat$/ { if ($1 ~ /^(pgscan_|pgsteal_|allocstall_|workingset_refault|thp_|nr_(dirty|writeback|file_pages|shmem|free_pages)$)/ || "
 			"$1 == \"pgfault\" || $1 == \"pgmajfault\" || "

@@ -362,11 +362,15 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			size_t n = strnlen(script, a->argv_len - at);
 			if (n == a->argv_len - at || !strstr(script, "guest-sample %s %s%s") ||
 					!strstr(script, "FNR > 1") || !strstr(script, "> 420") ||
-					!strstr(script, "> 180") || !strstr(script, "MemAvailable:") ||
-					!strstr(script, "SUnreclaim:") || !strstr(script, "pgscan_") ||
-					!strstr(script, "pgsteal_") || !strstr(script, "allocstall_") ||
-					!strstr(script, "workingset_refault") || !strstr(script, "thp_") ||
-					!strstr(script, "slab_bytes[j]=slab_bytes[j-1]"))
+					!strstr(script, "> 180") || !strstr(script, "/lkl_quartet$/") ||
+					!strstr(script, "/lkl_quartet\\//") ||
+					!strstr(script, "key ~ /^pq_/") ||
+					!strstr(script, "map2m_") || !strstr(script, "recolour_large_") ||
+					!strstr(script, "AnonHugePages:") || !strstr(script, "ShmemHugePages:") ||
+					!strstr(script, "MemAvailable:") || !strstr(script, "SUnreclaim:") ||
+					!strstr(script, "pgscan_") || !strstr(script, "pgsteal_") ||
+					!strstr(script, "allocstall_") || !strstr(script, "workingset_refault") ||
+					!strstr(script, "thp_") || !strstr(script, "slab_bytes[j]=slab_bytes[j-1]"))
 				return -EINVAL;
 			at += n + 1;
 			for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -419,10 +423,19 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			"guest-sample /proc/pressure/cpu some=avg10=1.0 full=avg10=0.0\n",
 			"guest-sample /proc/pressure/memory some=avg10=0.0 full=avg10=0.0\n",
 			"guest-sample /proc/stat cpu=100=20=30\n",
-			"guest-sample /proc/lkl_quartet retry_exhausted=0\n",
+			"guest-sample /proc/lkl_quartet/general retry_exhausted=0\n",
+			"guest-sample /proc/lkl_quartet/fault fault_calls=10 fault_anon_w=3 fault_file_x=2 fault_anon_w_2m=1\n",
+			"guest-sample /proc/lkl_quartet/pq pq_anon_w=n=8 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_quartet/pq pq_anon_r=n=7 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_quartet/pq pq_file_x=n=6 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_quartet/pq pq_file_r=n=5 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_quartet/pq pq_file_w=n=4 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_quartet/pq pq_shared=n=3 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_quartet/map2m map2m_capable_attaches=1 map2m_sent=1 map2m_ineligible_native=0\n",
+			"guest-sample /proc/lkl_quartet/recolour_large recolour_large_split_ok=1 recolour_large_split_fail=0\n",
 			"guest-sample /proc/lkl_shmem alloc_folio=0\n",
 			"guest-sample /proc/meminfo MemFree=800000k MemAvailable=1600000k Cached=240000k Active(file)=60000k Inactive(file)=90000k\n",
-			"guest-sample /proc/meminfo AnonPages=990000k Slab=75000k SUnreclaim=31000k KernelStack=15000k PageTables=6700k Shmem=5000k\n",
+			"guest-sample /proc/meminfo AnonPages=990000k AnonHugePages=2048k ShmemHugePages=0k Slab=75000k SUnreclaim=31000k\n",
 			"guest-sample /proc/vmstat pgscan_kswapd=1200 pgsteal_kswapd=1000 allocstall_normal=0 pgmajfault=46 workingset_refault_file=2\n",
 			"guest-sample /proc/vmstat compact_stall=0 thp_fault_alloc=8 thp_fault_fallback=1 thp_split_pmd=0\n",
 			"guest-sample /proc/buddyinfo node0:DMA32=3,4,5,6,7,8,9,10,11,12,13\n",
@@ -748,7 +761,7 @@ int main(void) {
 	for (int i = 0; i < 30; ++i)
 		ps5wl_session_log_poll();
 	CHECK(input_spawn_calls == 1 && input_wait_calls == 1 &&
-			sampler_spawn_calls == 3 && sampler_report_messages == 36 &&
+			sampler_spawn_calls == 3 && sampler_report_messages == 63 &&
 			memory_sample_messages == 18,
 			"production-size session captures stock SysRq and bounded memory pressure metrics every 10 seconds");
 	ps5wl_session_quit(s, false);
@@ -787,12 +800,12 @@ int main(void) {
 	CHECK(guest_log_messages == 1, "the guest ring cursor does not duplicate lines");
 	for (int i = 0; i < 8; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 1 && sampler_wait_calls == 1 &&
-			sampler_report_messages == 12 && sampler_lines_sent == 12 &&
+			sampler_report_messages == 21 && sampler_lines_sent == 21 &&
 			memory_sample_messages == 6 && journal_spawn_calls == 0 && xorg_spawn_calls == 0,
 			"first 10-second read-only sampler emits bounded memory metrics before followers");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 2 && sampler_wait_calls == 2 &&
-			sampler_report_messages == 24 && memory_sample_messages == 12 &&
+			sampler_report_messages == 42 && memory_sample_messages == 12 &&
 			journal_spawn_calls == 0,
 			"second sampler at 20 seconds, not at every 1-second poll");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
@@ -800,7 +813,7 @@ int main(void) {
 			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
 			input_spawn_calls == 1 && input_wait_calls == 1 &&
 			sampler_spawn_calls == 3 && sampler_wait_calls == 3 &&
-			sampler_report_messages == 36 && sampler_lines_sent == 36 &&
+			sampler_report_messages == 63 && sampler_lines_sent == 63 &&
 			memory_sample_messages == 18 &&
 			plasma_log_messages == 1 && net_spawn_calls == 1 && net_wait_calls == 1,
 			"30-second sampler and lossless fbdev diagnostic precede followers; network probe starts without waiting");

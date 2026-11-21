@@ -556,17 +556,22 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    remains. Every 10 seconds after BOOT, one read-only guest `awk` process
    samples `/proc/loadavg`, `/proc/pressure/{cpu,memory}`, the first
    `/proc/stat` line, `/proc/lkl_{quartet,shmem}`, `/proc/meminfo`
-   (free/available/cache/file/anon/slab/shmem/page-table counters),
-   `/proc/vmstat` (reclaim, major faults, compaction, refault, THP and
-   dirty/writeback/file/free-page counters), and `/proc/buddyinfo`.
+   (including MemFree, AnonPages, AnonHugePages and ShmemHugePages),
+   `/proc/vmstat` (including thp_fault_alloc, thp_fault_fallback,
+   thp_split_page and thp_collapse_alloc), and `/proc/buddyinfo`.
    It attempts `/proc/slabinfo` for the top ten slabs by active bytes;
    unreadable slabinfo is reported but does not disable the other samples.
-   The original core-counter records retain their explicit 420-byte
-   clipping marker; memory counters split into complete labelled lines
-   below 240 bytes, rather than silently discarding a metric. A failed
-   sample disables subsequent samples rather than accumulating children.
-   The production-size fake-core host test covers sampler cadence and
-   bounded memory lines; the next console row must establish live values.
+   The small non-quartet core-counter records retain their explicit
+   420-byte clipping marker; quartet counters are grouped by key family
+   (fault, map2m, recolour, sigbus, rehome, projection-queue and other)
+   and split only on complete key/value boundaries. Each `pq_*` record
+   occupies its own line so lock, flush, lookup and project stay attributable.
+   Memory and THP counters likewise split
+   into complete labelled lines below 240 bytes. A failed sample disables
+   subsequent samples rather than accumulating children. Host replay
+   checks the real awk script against a full quartet and THP fixture,
+   including late map2m and recolour_large counters; production-size
+   fake-core tests cover the ten-second cadence.
    On m3bd R0-v3, the PS5 page-table reserve served pages with zero refusals.
    It only activates when the BOOT RAM length leaves donated slack, hence the
    desktop profile above donates all four 1 GiB extents but BOOTs 4032 MiB;
