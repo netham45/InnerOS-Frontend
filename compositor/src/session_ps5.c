@@ -59,6 +59,7 @@ static uint64_t guest_log_cursor;
 static unsigned guest_log_polls;
 static unsigned gpu_stats_polls;
 static int guest_output_active;
+static int net_probe_pid;
 static atomic_bool core_log_ready;
 static atomic_bool core_log_booted;
 static unsigned xorg_exit_match, sigbus_match, login_match;
@@ -211,6 +212,54 @@ static void guest_sample(void) {
 	if (!guest_snapshot("sample", "periodic", "/usr/bin/awk", argv, sizeof(argv) - 1, 8))
 		sampler_disabled = true; /* no accumulating timed-out guest processes */
 }
+static void guest_net_probe_start(void) {
+	/* Never block the compositor while DHCP, DNS or the guest system bus
+	 * comes up. The guest process has a bounded 180-second readiness phase;
+	 * it reports absent services if that expires, then gathers evidence
+	 * regardless. Every console line is split below the 400-byte limit. */
+	static const char argv[] = "/bin/sh\0-c\0"
+		"{ i=0; ready=0; while [ \"$i\" -lt 90 ]; do "
+		"if test -S /run/dbus/system_bus_socket && "
+		"/usr/bin/systemctl is-active --quiet NetworkManager && "
+		"/usr/sbin/ip -4 -o addr show dev eth0 | /usr/bin/grep -q ' inet '; "
+		"then ready=1; break; fi; /usr/bin/sleep 2; i=$((i+1)); done; "
+		"if [ \"$ready\" -eq 1 ]; then printf 'net-ready after %d s\\n' \"$((i*2))\"; "
+		"else printf 'net-ready TIMEOUT after 180 s\\n'; "
+		"printf 'guest-net bus='; test -S /run/dbus/system_bus_socket && echo ready || echo missing; "
+		"printf 'guest-net NetworkManager='; /usr/bin/systemctl is-active NetworkManager; "
+		"printf 'guest-net eth0-ipv4='; /usr/sbin/ip -4 -o addr show dev eth0; "
+		"/usr/bin/systemctl is-system-running; "
+		"/usr/bin/systemctl --failed --no-legend | /usr/bin/head -15; "
+		"/usr/bin/timeout 10 /usr/bin/journalctl -u NetworkManager -u systemd-resolved -n 40 --no-pager; fi; "
+		"printf 'guest-net address\\n'; /usr/sbin/ip -br a; "
+		"printf 'guest-net routes\\n'; /usr/sbin/ip r; "
+		"printf 'guest-net resolver\\n'; /usr/bin/resolvectl status | /usr/bin/head -30; "
+		"printf 'guest-net nm-devices\\n'; /usr/bin/nmcli -t device status; "
+		"printf 'guest-net nm-state\\n'; /usr/bin/nmcli -t -f STATE,CONNECTIVITY general; "
+		"printf 'guest-net lookup\\n'; /usr/bin/timeout 10 /usr/bin/getent hosts archive.ubuntu.com; "
+		"rc=$?; printf 'guest-net lookup rc=%d\\n' \"$rc\"; "
+		"printf 'guest-net gateway\\n'; /usr/bin/ping -c1 -W2 10.0.2.2; "
+		"rc=$?; printf 'guest-net gateway rc=%d\\n' \"$rc\"; "
+		"if [ -x /usr/bin/curl ]; then /usr/bin/curl -sS -m10 -o /dev/null "
+		"-w 'guest-net HTTP code=%{http_code}\\n' "
+		"http://archive.ubuntu.com/ubuntu/dists/noble/Release; "
+		"rc=$?; printf 'guest-net HTTP rc=%d\\n' \"$rc\"; "
+		"else printf 'guest-net HTTP skipped: curl missing\\n'; fi; "
+		"} 2>&1 | /usr/bin/awk '{ for (i=1; i<=length($0); i+=350) print substr($0,i,350) }'\0";
+	struct lkl_ctl_spawn_args s = {
+		.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
+		.path = "/bin/sh", .argv_buf = argv, .argv_len = sizeof(argv) - 1, .argc = 3,
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &s);
+	if (rc == 0 && s.out_linux_errno == 0 && s.out_pid > 0) {
+		net_probe_pid = s.out_pid;
+		guest_output_active = 1;
+		wlr_log(WLR_INFO, "guest-process: network-ready probe running pid=%d", s.out_pid);
+	} else {
+		wlr_log(WLR_ERROR, "guest-process: network-ready probe unavailable ctl=%d linux_errno=%d pid=%d",
+				rc, s.out_linux_errno, s.out_pid);
+	}
+}
 void ps5wl_session_log_poll(void) {
 	for (unsigned batch = 0; batch < 32; batch++) {
 		char buf[512];
@@ -315,8 +364,21 @@ void ps5wl_session_log_poll(void) {
 			wlr_log(WLR_ERROR, "guest-process: Xorg/SDDM tail unavailable ctl=%d linux_errno=%d pid=%d",
 					rc, xorg.out_linux_errno, xorg.out_pid);
 		}
+		guest_net_probe_start();
 	}
 	guest_process_drain();
+	if (net_probe_pid > 0) {
+		struct lkl_ctl_wait_args w = {
+			.size = sizeof(w), .pid = net_probe_pid, .options = 1,
+		};
+		int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
+		if (rc < 0 || w.out_linux_errno != 0 || w.out_pid == net_probe_pid) {
+			wlr_log(rc == 0 && w.out_linux_errno == 0 && w.out_status == 0 ? WLR_INFO : WLR_ERROR,
+					"guest-process: network-ready probe done ctl=%d linux_errno=%d pid=%d status=%d",
+					rc, w.out_linux_errno, w.out_pid, w.out_status);
+			net_probe_pid = 0;
+		}
+	}
 	if (xorg_exit_seen && !quartet_after_xorg) {
 		quartet_after_xorg = true;
 		quartet_snapshot("after-xorg-exit");
@@ -332,6 +394,7 @@ static int ps5_attach(void *ctx) {
 	guest_log_cursor = 0;
 	guest_log_polls = 0;
 	gpu_stats_polls = 0;
+	net_probe_pid = 0;
 	xorg_exit_match = sigbus_match = login_match = 0;
 	xorg_exit_seen = quartet_after_xorg = quartet_at_end = false;
 	sigbus_seen = quartet_after_sigbus = login_seen = quartet_after_login = false;

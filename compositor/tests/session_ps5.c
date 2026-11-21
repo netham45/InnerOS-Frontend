@@ -47,6 +47,7 @@ static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_s
 static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
 static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sent, last_snapshot_fbdev;
 static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, last_snapshot_sampler;
+static int net_spawn_calls, net_wait_calls, net_pending_waits;
 static int sigbus_log_enabled, sigbus_chunks_sent, login_log_enabled, login_chunks_sent;
 static int console_sent, gpu_stats_messages;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
@@ -258,6 +259,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				"/usr/bin/ls -la /sys/class/graphics/ /dev/fb* 2>&1; gfxrc=$?; "
 				"printf 'fbdev-diagnostics status=%d vmalloc=%d graphics=%d\\n' \"$memrc\" \"$vmrc\" \"$gfxrc\"; "
 				"test \"$memrc\" -eq 0 && test \"$vmrc\" -eq 0\0";
+			static const char net_prefix[] = "/bin/sh\0-c\0";
 			if (a->argv_len == sizeof(quartet) - 1 &&
 					memcmp(a->argv_buf, quartet, sizeof(quartet) - 1) == 0) {
 				quartet_spawn_calls++;
@@ -269,6 +271,28 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				fbdev_spawn_calls++;
 				last_snapshot_fbdev = 1;
 				last_snapshot_sampler = 0;
+			} else if (a->argv_len > sizeof(net_prefix) &&
+					memcmp(a->argv_buf, net_prefix, sizeof(net_prefix) - 1) == 0) {
+				const char *script = a->argv_buf + sizeof(net_prefix) - 1;
+				size_t n = a->argv_len - sizeof(net_prefix) + 1;
+				if (core_state != LKL_STATE_RUNNING || !journal_spawn_calls ||
+						strnlen(script, n) != n - 1 ||
+						!strstr(script, "while [ \"$i\" -lt 90 ]") ||
+						!strstr(script, "test -S /run/dbus/system_bus_socket") ||
+						!strstr(script, "systemctl is-active --quiet NetworkManager") ||
+						!strstr(script, "ip -4 -o addr show dev eth0") ||
+						!strstr(script, "net-ready TIMEOUT after 180 s") ||
+						!strstr(script, "resolvectl status") ||
+						!strstr(script, "nmcli -t -f STATE,CONNECTIVITY general") ||
+						!strstr(script, "getent hosts archive.ubuntu.com") ||
+						!strstr(script, "ping -c1 -W2 10.0.2.2") ||
+						!strstr(script, "curl -sS -m10") ||
+						!strstr(script, "i+=350"))
+					return -EINVAL;
+				net_spawn_calls++;
+				net_pending_waits = 2; /* WNOHANG must leave the main loop running. */
+				a->out_pid = 43;
+				return 0;
 			} else return -EINVAL;
 		} else if (strcmp(a->path, "/usr/bin/awk") == 0 && a->argc == 8) {
 			static const char *const files[] = {
@@ -304,8 +328,14 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 	}
 	case LKL_CTL_WAIT: {
 		struct lkl_ctl_wait_args *a = args;
-		if (a->size != sizeof(*a) || a->pid != 42 || a->options != 1)
+		if (a->size != sizeof(*a) || a->options != 1 ||
+				(a->pid != 42 && a->pid != 43))
 			return -EINVAL;
+		if (a->pid == 43) {
+			net_wait_calls++;
+			a->out_pid = net_pending_waits-- > 0 ? 0 : 43;
+			return 0;
+		}
 		a->out_pid = 42;
 		if (last_snapshot_sampler)
 			sampler_wait_calls++;
@@ -383,9 +413,12 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			log_during_boot = guest_log_messages;
 			journal_during_boot = journal_spawn_calls;
 		}
+		static const uint8_t guest_ipv4[] = { 10, 0, 2, 15 };
 		if (a->cmdline == NULL || strcmp(a->cmdline,
-				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0 systemd.mask=systemd-networkd-wait-online.service") != 0) {
-			note("BOOT_BAD_CMDLINE");
+				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0") != 0 ||
+				a->netdev != 1 ||
+				memcmp(a->netdev_ipv4, guest_ipv4, sizeof(guest_ipv4)) != 0) {
+			note("BOOT_BAD_NETWORK");
 			return -EINVAL;
 		}
 		boot_ram_mib_seen = (unsigned)(a->ram_bytes >> 20);
@@ -461,6 +494,7 @@ static void reset(void) {
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
 	fbdev_spawn_calls = fbdev_wait_calls = fbdev_status_messages = fbdev_sent = last_snapshot_fbdev = 0;
 	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = last_snapshot_sampler = 0;
+	net_spawn_calls = net_wait_calls = net_pending_waits = 0;
 	sigbus_log_enabled = sigbus_chunks_sent = login_log_enabled = login_chunks_sent = 0;
 	console_sent = gpu_stats_messages = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
@@ -600,8 +634,8 @@ int main(void) {
 			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
 			sampler_spawn_calls == 3 && sampler_wait_calls == 3 &&
 			sampler_report_messages == 18 && sampler_lines_sent == 18 &&
-			plasma_log_messages == 1,
-			"30-second sampler and lossless fbdev diagnostic precede verbose Xorg/SDDM followers");
+			plasma_log_messages == 1 && net_spawn_calls == 1 && net_wait_calls == 1,
+			"30-second sampler and lossless fbdev diagnostic precede followers; network probe starts without waiting");
 	ps5wl_session_log_poll();
 	const char *first_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&
@@ -625,6 +659,8 @@ int main(void) {
 	for (int i = 0; i < 59; i++) ps5wl_session_log_poll();
 	CHECK(quartet_spawn_calls == 2, "login+59 polls does not take the delayed snapshot");
 	ps5wl_session_log_poll();
+	CHECK(net_spawn_calls == 1 && net_wait_calls == 3,
+			"network readiness waits across main-loop polls and reports once per boot");
 	CHECK(quartet_spawn_calls == 3 && quartet_wait_calls == 3 &&
 			strstr(quartet_last_line, QUARTET_SHMEM_REPORT("3000")) != NULL,
 			"login+60 polls snapshots both unabridged proc files once");
