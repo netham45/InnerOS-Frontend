@@ -10,6 +10,10 @@ conf.set('HAVE_STRTOK_R', 1)
 foreach h : ['pthread_np.h', 'sys/eventfd.h']
   if cc.has_header(h)
     conf.set('HAVE_' + h.to_upper().replace('/', '_').replace('.', '_'), 1)
+    if h == 'sys/eventfd.h'
+      # virgl_util.c checks the upstream Meson name, not HAVE_SYS_EVENTFD_H.
+      conf.set('HAVE_EVENTFD_H', 1)
+    endif
   endif
 endforeach
 foreach f : ['memfd_create', 'posix_fallocate']
@@ -52,8 +56,11 @@ endforeach
 sources += [src/'src/virgl_resource.c', src/'src/virgl_util.c']
 gen = custom_target('venus_objects', input: [src/'src/venus/vkr_device_object.py', src/'src/venus/vkr_device_object.json'], output: ['vkr_buffer_gen.h', 'vkr_command_buffer_gen.h', 'vkr_descriptor_set_gen.h', 'vkr_device_memory_gen.h', 'vkr_image_gen.h', 'vkr_pipeline_gen.h', 'vkr_query_pool_gen.h', 'vkr_queue_gen.h', 'vkr_render_pass_gen.h'], command: [find_program('python3'), '@INPUT0@', '-o', '@OUTDIR@', '@INPUT1@'])
 deps = [threads]
+if not meson.is_cross_build() or host_machine.system() == 'linux'
+  deps += cc.find_library('m')
+endif
 if host_machine.system() == 'linux'
-  deps += [cc.find_library('m'), cc.find_library('dl')]
+  deps += cc.find_library('dl')
 endif
 if meson.is_cross_build()
   add_project_arguments('-DPS5WL_PS5=1', '-D__BSD_VISIBLE=1', language: 'c')
@@ -113,8 +120,11 @@ if get_option('virgl_gl')
   private_requires += ['epoxy', 'egl', 'gl']
 endif
 private_libs = ['-pthread']
+if not meson.is_cross_build() or host_machine.system() == 'linux'
+  private_libs += '-lm'
+endif
 if host_machine.system() == 'linux'
-  private_libs += ['-lm', '-ldl']
+  private_libs += '-ldl'
 endif
 pkg.generate(lib, name: 'ps5wl-gpud',
              description: get_option('virgl_gl') ? 'In-process Venus and virgl GPU server' : 'In-process Venus GPU server',

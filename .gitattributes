@@ -3,3 +3,4 @@ deps/mesa/patches/0007-ps5-syncfd-export-order-trace.patch whitespace=-blank-at-
 gpu-server/core/patches/0011-allow-gbm-free-surfaceless-egl.patch whitespace=-blank-at-eol
 gpu-server/core/patches/0012-embed-vrend-no-proxy.patch whitespace=-blank-at-eol
 gpu-server/core/patches/0015-ps5-vrend-pipe-sync-wake.patch whitespace=-blank-at-eol
+gpu-server/core/patches/0017-vrend-bind-egl-api-per-thread.patch whitespace=-blank-at-eol

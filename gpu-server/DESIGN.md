@@ -549,6 +549,14 @@ until the last context reference drops and never aliases guest RAM directly.
 The patched renderer exports an EGL fence only for ctx0 implicit fences, not
 for per-context timeline fences, which otherwise deadlocked Zink.
 
-Until the real gpud and guest driver pass the native host stream/fence test,
-PS5 builds do **not** expose virgl capsets or contexts. A native gpud host test
-may opt in with `PS5WL_GPUD_TEST_VIRGL=1`; the PS5 build ignores this setting.
+EGL client API selection is thread-local: the initializing thread's desktop-GL
+`eglBindAPI` does not carry to gpud's other client workers. Each renderer
+context creator rebinds the configured API before `eglCreateContext`, including
+externally provided displays. On native FreeBSD, this eliminated the second
+worker's GLES-versus-GL `EGL_BAD_MATCH`; the mixed virgl1/virgl2/Venus probe
+then passed both stream-transfer directions and two timeline fences.
+
+Native FreeBSD gpud passed the mixed-capset stream/fence probe. PS5 builds
+still do **not** expose virgl capsets or contexts until the integrated guest
+driver and real PS5 GPU path pass their gates. A native gpud host test may opt
+in with `PS5WL_GPUD_TEST_VIRGL=1`; the PS5 build ignores this setting.
