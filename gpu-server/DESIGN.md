@@ -506,3 +506,35 @@ guard, ASan/LSan/UBSan passed: idle teardown took 41 ms and released all five
 SHM mappings and the lavapipe DSO; pending teardown took 2.010 s and retained
 all five mappings and the DSO, refused a new context, and returned the expected
 wedged stop status. No console execution is part of this regression.
+
+## PS5 host-side hardware GL
+
+The guest's virgl1/virgl2 contexts are backed by **host** virglrenderer 1.2.0,
+whose EGL surfaceless OpenGL driver is Mesa Zink over the PS5 RADV. The PS5
+build pins Mesa's RADV, Zink, EGL, desktop GL and libepoxy; it neither installs
+guest Zink nor advertises virgl when `virgl_renderer_init`/the actual capset
+fails. The Venus Vulkan context and virgl GL contexts use one gpud archive,
+sharing the pinned renderer's global tables, not a proxy or a second renderer
+with colliding object IDs. Venus-generated blobs use the upper half of the
+32-bit resource-ID range, leaving lower-half IDs to the guest virgl device.
+
+Each virgl vtest socket holds its own renderer context and references to
+device-owned resources: private `0x102` creates the resource with the guest
+ID and **flags**, `0x101` attaches it to a second context, and either socket
+may unref/exit first without releasing the surviving context's resource.
+`0x103` checks the touched-row transfer size before inline `GET`/`PUT`;
+`PUT` sends exactly the declared byte count, with no alignment padding.
+Nonzero virgl ring indexes are refused; `SUBMIT_CMD2` ring zero creates
+real renderer context fences, whose completion signals the vtest timeline.
+No software GL/Vulkan renderer is an acceptance fallback.
+
+On PS5, the virgl renderer's blocking GLsync completion thread uses a
+nonblocking pipe rather than unavailable eventfd to wake the gpud socket
+thread. The latter invokes `virgl_renderer_poll()` on its read-FD event,
+or after a **sleeping** 20 ms timeout only while fences remain outstanding
+in case a wake is lost. Monotonic `sync-wait-return` and `fence-retire`
+records identify a fence's GPU signal-to-guest-notification latency.
+Guest `vkcube-wayland` first-present diagnostics are confined to the
+separate benchmark image: an explicit Vulkan layer logs create/acquire/
+submit/present entry and exit; RADV-PS5 logs the export's actual pending
+and sequence state before and after the blocking semaphore wait.

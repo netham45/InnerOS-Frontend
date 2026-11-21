@@ -17,6 +17,10 @@ if meson.is_cross_build()
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
   endif
   add_project_arguments('-DPS5WL_PS5', '-D__BSD_VISIBLE=1', language: 'c')
+  # The statically linked gpud also needs Mesa's GL SONAME at process load;
+  # the launcher installs this pinned driver next to the compositor. Do not
+  # rely on a shell environment or on the cross-build sysroot on the console.
+  kernel_copy_link_args += '-Wl,-rpath,/data/ps5wl'
   add_project_arguments('-DPS5WL_TEST_SECONDS=' + get_option('console_test_seconds').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_LOG_PORT=' + get_option('console_log_port').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_VIDEOOUT_ONLY=' + (get_option('videoout_only') ? '1' : '0'), language: 'c')

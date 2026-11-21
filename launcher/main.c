@@ -34,10 +34,16 @@
 #ifndef PS5WL_PROFILE_BENCH_IMAGE
 #define PS5WL_PROFILE_BENCH_IMAGE "/data/lkl/bench-root.img"
 #endif
+#ifndef PS5WL_PROFILE_BENCH_UNDERLYING
+#define PS5WL_PROFILE_BENCH_UNDERLYING 0
+#endif
 #ifndef UNINSTALL
 ASSET(payload, "payload.elf");
 ASSET(demo_payload, "demo.elf");
 ASSET(vulkan_payload, "vulkan.so");
+ASSET(egl_payload, "egl.so");
+ASSET(gl_payload, "gl.so");
+ASSET(gallium_payload, "gallium.so");
 #if PS5WL_DESKTOP_SESSION
 /* Replace a previous demo-only manifest too: an absent file leaves its
  * autostart in place across installer upgrades. Empty is accepted by the
@@ -90,9 +96,12 @@ static int save(const char *path, const void *data, size_t size) {
 
 static int install(void) {
  if (directory(ROOT) || directory(ROOT "/bin") || directory(APP) || directory(APP "/sce_sys")) return -1;
- if (save(TARGET, payload, payload_end-payload) ||
+ if (save(ROOT "/libvulkan.so.1", vulkan_payload, vulkan_payload_end-vulkan_payload) ||
+     save(ROOT "/libgallium-26.2.0.so", gallium_payload, gallium_payload_end-gallium_payload) ||
+     save(ROOT "/libEGL.so.1", egl_payload, egl_payload_end-egl_payload) ||
+     save(ROOT "/libGL.so.1", gl_payload, gl_payload_end-gl_payload) ||
      save(ROOT "/bin/ps5wl-demo.elf", demo_payload, demo_payload_end-demo_payload) ||
-     save(ROOT "/libvulkan.so.1", vulkan_payload, vulkan_payload_end-vulkan_payload) ||
+     save(TARGET, payload, payload_end-payload) ||
      save(ROOT "/autostart.txt", autostart, sizeof(autostart)-1) ||
      save(APP "/sce_sys/param.json", param, sizeof(param)-1) ||
      save(APP "/sce_sys/icon0.png", icon, icon_end-icon)) return -1;
@@ -100,6 +109,10 @@ static int install(void) {
         PS5WL_DESKTOP_SESSION ? "disabled (guest desktop only)" : ROOT "/bin/ps5wl-demo.elf");
  ps5log("installed Vulkan driver bytes=%zu path=%s", (size_t)(vulkan_payload_end-vulkan_payload),
         ROOT "/libvulkan.so.1");
+ ps5log("installed hardware GL libraries gallium=%zu EGL=%zu GL=%zu path=%s",
+        (size_t)(gallium_payload_end-gallium_payload),
+        (size_t)(egl_payload_end-egl_payload),
+        (size_t)(gl_payload_end-gl_payload), ROOT);
  uint32_t handle;
  int (*install_dir)(const char *, const char *, void *) = NULL;
  if (!kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle))
@@ -126,6 +139,9 @@ static int serve(int sock) {
   "WAYLAND_DISPLAY=wayland-0",
 #if PS5WL_PROFILE_BENCH_ROOT
   "PS5WL_LKL_ROOT_IMG=" PS5WL_PROFILE_BENCH_IMAGE, "PS5WL_PROFILE_GUEST=1",
+#endif
+#if PS5WL_PROFILE_BENCH_UNDERLYING
+  "PS5WL_LKL_TRY_UNDERLYING=1",
 #endif
   NULL};
  while (running) {
@@ -196,6 +212,9 @@ int main(void) {
   const char *files[]={APP "/sce_sys/icon0.png", APP "/sce_sys/param.json", TARGET, TARGET ".new",
    ROOT "/bin/ps5wl-demo.elf", ROOT "/bin/ps5wl-demo.elf.new",
    ROOT "/libvulkan.so.1", ROOT "/libvulkan.so.1.new",
+   ROOT "/libgallium-26.2.0.so", ROOT "/libgallium-26.2.0.so.new",
+   ROOT "/libEGL.so.1", ROOT "/libEGL.so.1.new",
+   ROOT "/libGL.so.1", ROOT "/libGL.so.1.new",
    ROOT "/autostart.txt", ROOT "/autostart.txt.new"};
   for(size_t i=0;i<sizeof(files)/sizeof(files[0]);i++) if(unlink(files[i]) && errno!=ENOENT) { ps5log("unlink %s errno=%d",files[i],errno); rc=-1; }
   const char *dirs[]={APP "/sce_sys",APP,ROOT "/bin",ROOT};

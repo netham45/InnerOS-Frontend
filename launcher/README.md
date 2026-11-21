@@ -153,11 +153,14 @@ tools/ps5ctl logs --port 9530 --retry 30
 An installer built with the compositor replaces the diagnostic ELF atomically;
 the installed destination and icon stay the same. The bundle embeds the
 compositor, `build/ps5/clients/ps5wl-demo.elf` (override with `DEMO=/absolute/path`),
-and native RADV `build/ps5/sysroot/lib/libvulkan.so.1` (override with
-`VULKAN_LIBRARY=/absolute/path/to/libvulkan.so.1`). The existing atomic save
-routine stages the library at `/data/ps5wl/libvulkan.so.1.new` and renames it to
-`/data/ps5wl/libvulkan.so.1` before writing the autostart manifest and registering
-the icon. Installer logs report the driver byte count and final path.
+native RADV `libvulkan.so.1`, Mesa Zink's `libgallium-26.2.0.so`, `libEGL.so.1`
+and `libGL.so.1` (override each source with `VULKAN_LIBRARY`, `GALLIUM_LIBRARY`,
+`EGL_LIBRARY` or `GL_LIBRARY`). Pinned libepoxy is statically linked into the
+compositor's gpud; its PS5 dispatch loads GL/EGL via absolute
+`/data/ps5wl/` paths, and Mesa's GL/EGL/Gallium DSOs carry the matching ELF
+RUNPATH for their RADV/Gallium dependencies. The installer stages and renames
+each DSO, then the compositor ELF; an incomplete library write cannot replace
+the previous payload. Installer logs report every driver's byte count.
 
 Build native Mesa tools and the PS5 driver first using the commands above;
 [the Mesa build notes](../deps/mesa/README.md) document the pinned prerequisites.
@@ -240,6 +243,9 @@ harness cleans up only its own host log observer and temporary host log.
 - `/data/ps5wl/bin/ps5wl-demo.elf`: bundled, separate interactive SHM client.
 - `/data/ps5wl/libvulkan.so.1`: bundled native RADV DSO for the compositor GPUD
   loader and same-build native Vulkan clients.
+- `/data/ps5wl/{libgallium-26.2.0.so,libEGL.so.1,libGL.so.1}`: the
+  pinned hardware GL renderer, Zink on native RADV; all three must match the
+  bundled Vulkan driver and are removed by the uninstaller.
 - `/data/ps5wl/autostart.txt`: installer-owned demo manifest by default;
   empty in a `DESKTOP_SESSION=1` installer to leave the guest presenter visible.
 - `/system_ex/app/PSWL00002/{eboot.bin,sce_sys/param.json}`: unique signed BigApp

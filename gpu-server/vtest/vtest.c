@@ -4,10 +4,21 @@
 #include "gpud_core.h"
 #include "unix_listener.h"
 #include "vtest_protocol.h"
+#ifdef PS5WL_GPUD
+#include "virglrenderer.h"
+#include "virgl_hw.h"
+#include "vrend/vrend_winsys.h"
+#include "pipe/p_state.h"
+#include "util/u_format.h"
+#include "util/u_hash_table.h"
+#include "util/u_math.h"
+#include "util/u_pointer.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -19,6 +30,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/uio.h>
 #ifdef PS5WL_PS5
 #include "ps5log.h"
 #endif
@@ -27,10 +39,17 @@
 #define MAX_WORDS (4u * 1024u * 1024u)
 struct sync { uint64_t value; bool live; };
 struct point { uint32_t id; uint64_t value; };
-struct pending { struct pending *next; uint64_t fence; unsigned count; struct point points[]; };
+struct pending { struct pending *next; uint64_t fence, submitted_ms; uint32_t ring; unsigned count; struct point points[]; };
 struct waiting { struct waiting *next; int readfd, writefd; uint64_t deadline; bool any; unsigned count; struct point points[]; };
 /* The shared-memory object behind a resource of this connection (an own blob or an import), by identity: the compositor resolves a linux-dmabuf descriptor with it (S2). */
 struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
+#ifdef PS5WL_GPUD
+struct virgl_resource {
+    uint32_t id, target, format, width, height, depth, array_size, last_level;
+    unsigned references;
+};
+struct virgl_ref { struct virgl_ref *next; struct virgl_resource *resource; };
+#endif
 struct client {
     struct client *next;
     int fd;
@@ -43,6 +62,11 @@ struct client {
     struct pending *pending;
     struct waiting *waiting;
     struct owned *owned;                       /* guarded by c->mutex */
+#ifdef PS5WL_GPUD
+    uint32_t virgl_ctx, virgl_capset;
+    struct util_hash_table *virgl_owned;
+    struct virgl_ref *virgl_refs;
+#endif
     unsigned pending_count, waiting_count;
 };
 static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -53,6 +77,16 @@ static int listener_wake[2] = {-1, -1};
 static pthread_t accept_thread;
 static bool accepting;
 static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+#ifdef PS5WL_GPUD
+/* One real vrend instance owns all virgl contexts; all GL/EGL calls are
+ * serialized and each client detaches its context's references on close. */
+static pthread_mutex_t virgl_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct util_hash_table *virgl_resources;
+static uint32_t virgl_next_ctx = 1;
+static bool virgl_attempted, virgl_ready;
+static atomic_int virgl_poll_fd = -1;
+static atomic_uint virgl_pending_fences;
+#endif
 static void sync_trace(const char *format, ...)
 {
     char message[512];
@@ -71,6 +105,13 @@ static uint64_t now_ms(void)
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+#ifdef PS5WL_GPUD
+static uint64_t virgl_now_ns(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+#endif
 static bool output(int fd, const void *buf, size_t size)
 {
     while (size) {
@@ -171,8 +212,303 @@ static void retire(void *opaque, uint32_t ring, uint64_t fence)
     }
     pthread_mutex_unlock(&c->mutex);
 }
+#ifdef PS5WL_GPUD
+static uint32_t virgl_id_hash(const void *key)
+{
+    return (uint32_t)(uintptr_t)key * 2654435761u;
+}
+static bool virgl_id_equal(const void *a, const void *b) { return a == b; }
+static void virgl_weak_destroy(void *value) { (void)value; }
+static void *virgl_key(uint32_t id) { return (void *)(uintptr_t)id; }
+
+static void virgl_write_fence(void *cookie, uint32_t fence)
+{
+    (void)cookie;
+    sync_trace("virgl implicit-fence time_ns=%llu id=%u",
+               (unsigned long long)virgl_now_ns(), fence);
+}
+static void virgl_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring, uint64_t fence)
+{
+    (void)cookie;
+    uint64_t retired_ns = virgl_now_ns();
+    pthread_mutex_lock(&clients_lock);
+    for (struct client *c = clients; c; c = c->next) {
+        if (c->virgl_ctx != ctx) continue;
+        pthread_mutex_lock(&c->mutex);
+        struct pending **at = &c->pending;
+        while (*at) {
+            struct pending *p = *at;
+            if (p->ring != ring || p->fence > fence) { at = &p->next; continue; }
+            for (unsigned i = 0; i < p->count; i++) {
+                struct sync *s = &c->syncs[p->points[i].id];
+                if (s->value < p->points[i].value) s->value = p->points[i].value;
+            }
+            sync_trace("virgl fence-retire time_ns=%llu ctx=%u ring=%u fence=%llu submitted_ms=%llu",
+                       (unsigned long long)retired_ns, ctx, ring,
+                       (unsigned long long)p->fence, (unsigned long long)p->submitted_ms);
+            *at = p->next; free(p); c->pending_count--;
+            atomic_fetch_sub(&virgl_pending_fences, 1);
+        }
+        check_waits(c);
+        pthread_mutex_unlock(&c->mutex);
+        break;
+    }
+    pthread_mutex_unlock(&clients_lock);
+}
+static struct virgl_renderer_callbacks virgl_callbacks = {
+    .version = VIRGL_RENDERER_CALLBACKS_VERSION,
+    .write_fence = virgl_write_fence,
+    .write_context_fence = virgl_write_context_fence,
+};
+
+/* vrend tracks its current GL context process-wide, whereas EGL binds it to
+ * a thread. Rebind ctx0 on every client entry and release before another
+ * socket's worker can enter; the sync worker owns its separate shared ctx. */
+static void virgl_begin(void)
+{
+    pthread_mutex_lock(&virgl_lock);
+    virgl_renderer_force_ctx_0();
+}
+static void virgl_end(void)
+{
+    vrend_winsys_make_context_current(NULL);
+    pthread_mutex_unlock(&virgl_lock);
+}
+static bool virgl_initialize(void)
+{
+    pthread_mutex_lock(&virgl_lock);
+    if (!virgl_attempted) {
+        virgl_attempted = true;
+        virgl_resources = util_hash_table_create(virgl_id_hash, virgl_id_equal, virgl_weak_destroy);
+        if (virgl_resources) {
+            int rc = virgl_renderer_init(&virgl_resources,
+                                         VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS |
+                                         VIRGL_RENDERER_THREAD_SYNC,
+                                         &virgl_callbacks);
+            if (!rc) {
+                atomic_store(&virgl_poll_fd, virgl_renderer_get_poll_fd());
+                virgl_ready = atomic_load(&virgl_poll_fd) >= 0;
+                if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
+                else vrend_winsys_make_context_current(NULL);
+            }
+            if (!virgl_ready) {
+                util_hash_table_destroy(virgl_resources);
+                virgl_resources = NULL;
+            }
+            sync_trace("virgl init rc=%d poll_fd=%d ready=%u", rc, atomic_load(&virgl_poll_fd), virgl_ready);
+        }
+    }
+    bool ready = virgl_ready;
+    pthread_mutex_unlock(&virgl_lock);
+    return ready;
+}
+static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
+{
+    return c->virgl_owned ? util_hash_table_get(c->virgl_owned, virgl_key(id)) : NULL;
+}
+static void virgl_drop_ref(struct client *c, struct virgl_ref *ref)
+{
+    struct virgl_resource *resource = ref->resource;
+    struct virgl_ref **at = &c->virgl_refs;
+    while (*at != ref) at = &(*at)->next;
+    *at = ref->next;
+    util_hash_table_remove(c->virgl_owned, virgl_key(resource->id));
+    virgl_renderer_ctx_detach_resource(c->virgl_ctx, resource->id);
+    if (!--resource->references) {
+        util_hash_table_remove(virgl_resources, virgl_key(resource->id));
+        virgl_renderer_resource_unref(resource->id);
+        free(resource);
+    }
+    c->resources--;
+    free(ref);
+}
+static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
+{
+    struct virgl_ref *ref = malloc(sizeof(*ref));
+    if (!ref) return ENOMEM;
+    ref->resource = resource;
+    if (util_hash_table_set(c->virgl_owned, virgl_key(resource->id), resource) != PIPE_OK) {
+        free(ref); return ENOMEM;
+    }
+    ref->next = c->virgl_refs;
+    c->virgl_refs = ref;
+    resource->references++;
+    c->resources++;
+    virgl_renderer_ctx_attach_resource(c->virgl_ctx, resource->id);
+    return 0;
+}
+#endif
+#ifdef PS5WL_GPUD
+#define VCMD_RESOURCE_ATTACH_GLOBAL 0x101u
+#define VCMD_RESOURCE_CREATE_GLOBAL 0x102u
+#define VCMD_RESOURCE_TRANSFER_LAYOUT 0x103u
+
+/* Inputs: id,level,x,y,z,width,height,depth,stride,layer_stride. */
+static void virgl_layout_locked(struct client *c, const uint32_t *p, uint32_t *out)
+{
+    out[0] = EINVAL;
+    struct virgl_resource *res = virgl_owned(c, p[0]);
+    if (!res || p[1] > res->last_level || !p[5] || !p[6] || !p[7] ||
+        res->format >= PIPE_FORMAT_COUNT) return;
+    enum pipe_format format = (enum pipe_format)res->format;
+    const struct util_format_description *desc = util_format_description(format);
+    if (!desc->block.width || !desc->block.height || !desc->block.bits) return;
+    uint64_t width = u_minify(res->width, p[1]);
+    uint64_t height = u_minify(res->height, p[1]);
+    uint64_t depth = res->target == PIPE_TEXTURE_3D ? u_minify(res->depth, p[1]) :
+                     res->array_size > 1 ? res->array_size : res->depth;
+    if ((uint64_t)p[2] + p[5] > width || (uint64_t)p[3] + p[6] > height ||
+        (uint64_t)p[4] + p[7] > depth || p[2] % desc->block.width ||
+        p[3] % desc->block.height) return;
+    uint64_t row_bytes = util_format_get_stride(format, p[5]);
+    uint64_t rows = util_format_get_nblocksy(format, p[6]);
+    uint64_t stride = p[8] ? p[8] : util_format_get_stride(format, width);
+    uint64_t layer = p[9] ? p[9] : util_format_get_2d_size(format, stride, height);
+    if (!row_bytes || !rows || stride < row_bytes || layer < stride * rows) return;
+    uint64_t needed = (uint64_t)(p[7] - 1) * layer;
+    if (__builtin_add_overflow(needed, (rows - 1) * stride, &needed) ||
+        __builtin_add_overflow(needed, row_bytes, &needed) ||
+        needed > UINT32_MAX || row_bytes > UINT32_MAX || rows > UINT32_MAX ||
+        stride > UINT32_MAX || layer > UINT32_MAX) { out[0] = EOVERFLOW; return; }
+    out[0] = 0;
+    out[1] = (uint32_t)needed;
+    out[2] = (uint32_t)row_bytes;
+    out[3] = (uint32_t)rows;
+    out[4] = (uint32_t)stride;
+    out[5] = (uint32_t)layer;
+}
+
+static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
+{
+    if (!c->virgl_ctx || !p[0] || p[0] >= 0x80000000u ||
+        c->resources >= LIMIT || !p[4] || !p[5] || !p[6] || !p[7])
+        return EINVAL;
+    virgl_begin();
+    if (util_hash_table_get(virgl_resources, virgl_key(p[0]))) {
+        virgl_end(); return EEXIST;
+    }
+    struct virgl_resource *res = calloc(1, sizeof(*res));
+    if (!res) { virgl_end(); return ENOMEM; }
+    struct virgl_renderer_resource_create_args args = {
+        .handle = p[0], .target = p[1], .format = p[2], .bind = p[3],
+        .width = p[4], .height = p[5], .depth = p[6], .array_size = p[7],
+        .last_level = p[8], .nr_samples = p[9], .flags = p[10],
+    };
+    int rc = virgl_renderer_resource_create(&args, NULL, 0);
+    if (!rc) {
+        res->id = p[0]; res->target = p[1]; res->format = p[2];
+        res->width = p[4]; res->height = p[5]; res->depth = p[6];
+        res->array_size = p[7]; res->last_level = p[8];
+        if (util_hash_table_set(virgl_resources, virgl_key(res->id), res) != PIPE_OK) {
+            rc = ENOMEM;
+        } else {
+            rc = virgl_attach_ref(c, res);
+            if (rc) util_hash_table_remove(virgl_resources, virgl_key(res->id));
+        }
+        if (rc) virgl_renderer_resource_unref(res->id);
+    }
+    if (rc) free(res);
+    virgl_end();
+    return rc < 0 ? (uint32_t)-rc : (uint32_t)rc;
+}
+
+static uint32_t virgl_attach_global(struct client *c, uint32_t id)
+{
+    if (!c->virgl_ctx || !id || id >= 0x80000000u || c->resources >= LIMIT)
+        return EINVAL;
+    virgl_begin();
+    struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
+    uint32_t rc = virgl_owned(c, id) ? EEXIST : res ? virgl_attach_ref(c, res) : ENOENT;
+    virgl_end();
+    return rc;
+}
+
+static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
+{
+    if (!c->virgl_ctx || n < 11 || (cmd == VCMD_TRANSFER_GET && n != 11)) return false;
+    uint32_t bytes = p[10];
+    if (!bytes || bytes > MAX_WORDS * 4 ||
+        (cmd == VCMD_TRANSFER_PUT && n != 11 + (bytes + 3u) / 4u)) return false;
+    void *buffer = cmd == VCMD_TRANSFER_PUT ? (void *)(p + 11) : malloc(bytes);
+    if (!buffer) return false;
+    struct iovec iov = {.iov_base = buffer, .iov_len = bytes};
+    uint32_t layout[] = {p[0], p[1], p[4], p[5], p[6], p[7], p[8], p[9], p[2], p[3]};
+    uint32_t size[6] = {0};
+    struct virgl_box box = {
+        .x = p[4], .y = p[5], .z = p[6], .w = p[7], .h = p[8], .d = p[9],
+    };
+    virgl_begin();
+    virgl_layout_locked(c, layout, size);
+    bool ok = !size[0] && bytes == size[1];
+    if (ok) {
+        int rc = cmd == VCMD_TRANSFER_GET ?
+            virgl_renderer_transfer_read_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1) :
+            virgl_renderer_transfer_write_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1);
+        ok = rc == 0;
+    }
+    virgl_end();
+    if (ok && cmd == VCMD_TRANSFER_GET) ok = output(c->fd, buffer, bytes);
+    if (cmd == VCMD_TRANSFER_GET) free(buffer);
+    return ok;
+}
+#endif
+#ifdef PS5WL_GPUD
+static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
+{
+    if (!c->virgl_ctx || !n || p[0] > (n - 1) / 8) return false;
+    for (uint32_t i = 0; i < p[0]; i++) {
+        uint32_t *b = &p[1 + i * 8];
+        if (b[0] != VCMD_SUBMIT_CMD2_FLAG_RING_IDX || b[5] || b[6] || b[7] ||
+            b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 ||
+            b[4] > LIMIT) return false;
+        pthread_mutex_lock(&c->mutex);
+        bool can_submit = c->pending_count < LIMIT && c->fence != UINT64_MAX;
+        for (uint32_t j = 0; j < b[4] && can_submit; j++)
+            can_submit = valid_sync(c, p[b[3] + j * 3]);
+        pthread_mutex_unlock(&c->mutex);
+        if (!can_submit) return false;
+        virgl_begin();
+        bool ok = !b[2] || !virgl_renderer_submit_cmd(&p[b[1]], c->virgl_ctx, b[2]);
+        if (ok && b[4]) {
+            struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
+            if (!pending) ok = false;
+            else {
+                pending->count = b[4];
+                pending->ring = 0;
+                pending->fence = ++c->fence;
+                pending->submitted_ms = now_ms();
+                for (uint32_t j = 0; j < b[4]; j++) {
+                    uint32_t *s = &p[b[3] + j * 3];
+                    pending->points[j] = (struct point){s[0], u64(s + 1)};
+                }
+                pthread_mutex_lock(&c->mutex);
+                pending->next = c->pending;
+                c->pending = pending;
+                c->pending_count++;
+                atomic_fetch_add(&virgl_pending_fences, 1);
+                pthread_mutex_unlock(&c->mutex);
+                ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
+                if (!ok) {
+                    pthread_mutex_lock(&c->mutex);
+                    c->pending = pending->next;
+                    c->pending_count--;
+                    atomic_fetch_sub(&virgl_pending_fences, 1);
+                    pthread_mutex_unlock(&c->mutex);
+                    free(pending);
+                }
+            }
+        }
+        virgl_end();
+        if (!ok) return false;
+    }
+    return true;
+}
+#endif
 static bool submit(struct client *c, uint32_t *p, uint32_t n)
 {
+#ifdef PS5WL_GPUD
+    if (c->virgl_ctx) return virgl_submit(c, p, n);
+#endif
     if (!c->ctx || !n || p[0] > (n - 1) / 8) return false;
     for (uint32_t i = 0; i < p[0]; i++) {
         uint32_t *b = &p[1 + i * 8];
@@ -231,7 +567,20 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     if (!c->created) return false;
     switch (cmd) {
     case VCMD_PING_PROTOCOL_VERSION: return !n && reply(c, cmd, NULL, 0);
-    case VCMD_RESOURCE_BUSY_WAIT: return n == 2 && !p[0] && !p[1] && reply(c, cmd, r, 1);
+    case VCMD_RESOURCE_BUSY_WAIT:
+#ifdef PS5WL_GPUD
+        if (c->virgl_ctx) {
+            if (n != 2 || p[0] || p[1] > 1) return false;
+            virgl_begin();
+            virgl_renderer_poll();
+            virgl_end();
+            pthread_mutex_lock(&c->mutex);
+            r[0] = c->pending_count != 0;
+            pthread_mutex_unlock(&c->mutex);
+            return reply(c, cmd, r, 1);
+        }
+#endif
+        return n == 2 && !p[0] && !p[1] && reply(c, cmd, r, 1);
     case VCMD_PROTOCOL_VERSION:
         if (n != 1 || p[0] != 4) return false;
         c->version = true;
@@ -246,6 +595,25 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return reply(c, cmd, r, 2);
     case VCMD_GET_CAPSET: {
         if (n != 2) return false;
+#ifdef PS5WL_GPUD
+        if ((p[0] == 1 || p[0] == 2) && p[1] == 0 && virgl_initialize()) {
+            uint32_t max_version = 0, max_size = 0;
+            virgl_begin();
+            virgl_renderer_get_cap_set(p[0], &max_version, &max_size);
+            if (max_version && max_size && !(max_size % 4) && max_size <= 65536) {
+                uint32_t *caps = calloc(1, max_size + sizeof(uint32_t));
+                if (caps) {
+                    caps[0] = 1;
+                    virgl_renderer_fill_caps(p[0], p[1], caps + 1);
+                    virgl_end();
+                    bool ok = reply(c, cmd, caps, 1 + max_size / 4);
+                    free(caps);
+                    return ok;
+                }
+            }
+            virgl_end();
+        }
+#endif
 #ifdef PS5WL_PS5
         uint64_t begin = now_ms();
         ps5log("gpud vtest GET_CAPSET begin client=%s id=%u version=%u",
@@ -265,7 +633,29 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return ok;
     }
     case VCMD_CONTEXT_INIT:
-        if (n != 1 || p[0] != 4 || c->ctx || !c->version) return false;
+        if (n != 1 || c->ctx || !c->version) return false;
+#ifdef PS5WL_GPUD
+        if (c->virgl_ctx) return false;
+        if (p[0] == 1 || p[0] == 2) {
+            if (!virgl_initialize()) return false;
+            c->virgl_owned = util_hash_table_create(virgl_id_hash, virgl_id_equal, virgl_weak_destroy);
+            if (!c->virgl_owned) return false;
+            virgl_begin();
+            uint32_t id = virgl_next_ctx++;
+            if (!id || id >= 0x80000000u ||
+                virgl_renderer_context_create_with_flags(id, p[0], strlen(c->name), c->name)) {
+                virgl_end();
+                util_hash_table_destroy(c->virgl_owned);
+                c->virgl_owned = NULL;
+                return false;
+            }
+            c->virgl_ctx = id;
+            c->virgl_capset = p[0];
+            virgl_end();
+            return true;
+        }
+#endif
+        if (p[0] != 4) return false;
         c->ctx = gpud_core_context_create(c->name, retire, c); return c->ctx != 0;
     case VCMD_RESOURCE_CREATE_BLOB: {
         if (n != 6 || !c->ctx || p[0] != VCMD_BLOB_TYPE_HOST3D || c->resources >= LIMIT) return false;
@@ -296,7 +686,54 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (fd >= 0) close(fd);
         return reply(c, cmd, r, 1);
     }
+#ifdef PS5WL_GPUD
+    case VCMD_RESOURCE_CREATE_GLOBAL:
+        if (n != 11) return false;
+        r[0] = virgl_create_global(c, p);
+        return reply(c, cmd, r, 1);
+    case VCMD_RESOURCE_ATTACH_GLOBAL:
+        if (n != 1) return false;
+        r[0] = virgl_attach_global(c, p[0]);
+        return reply(c, cmd, r, 1);
+    case VCMD_RESOURCE_TRANSFER_LAYOUT: {
+        if (n != 10 || !c->virgl_ctx) return false;
+        uint32_t layout[6] = {0};
+        virgl_begin();
+        virgl_layout_locked(c, p, layout);
+        virgl_end();
+        return reply(c, cmd, layout, 6);
+    }
+#endif
+    case VCMD_TRANSFER_GET:
+    case VCMD_TRANSFER_PUT:
+#ifdef PS5WL_GPUD
+        if (c->virgl_ctx) return virgl_transfer(c, cmd, p, n);
+#endif
+        return false;
+    case VCMD_SUBMIT_CMD:
+#ifdef PS5WL_GPUD
+        if (c->virgl_ctx && n > 0) {
+            virgl_begin();
+            int rc = virgl_renderer_submit_cmd(p, c->virgl_ctx, n);
+            virgl_end();
+            return !rc;
+        }
+#endif
+        return false;
     case VCMD_RESOURCE_UNREF:
+#ifdef PS5WL_GPUD
+        if (c->virgl_ctx) {
+            if (n != 1 || !virgl_owned(c, p[0])) return false;
+            virgl_begin();
+            for (struct virgl_ref *ref = c->virgl_refs; ref; ref = ref->next)
+                if (ref->resource->id == p[0]) {
+                    virgl_drop_ref(c, ref);
+                    break;
+                }
+            virgl_end();
+            return true;
+        }
+#endif
         if (n != 1 || !c->ctx || !p[0] || !gpud_core_unref(c->ctx, p[0])) return false;
         if (c->resources) c->resources--;
         owned_remove(c, p[0]);
@@ -362,6 +799,9 @@ static void *client_main(void *opaque)
     uint32_t h[2], *payload = NULL;
     size_t got = 0, needed = sizeof(h);
     bool header = true;
+#ifdef PS5WL_GPUD
+    bool put_header = false;
+#endif
     for (;;) {
         struct pollfd pfd = {c->fd, POLLIN, 0};
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
@@ -390,12 +830,30 @@ static void *client_main(void *opaque)
         if (got < needed) continue;
         if (header) {
             if (h[0] > MAX_WORDS) break;
-            needed = h[1] == VCMD_CREATE_RENDERER ? h[0] : (size_t)h[0] * 4;
-            payload = needed ? malloc(needed) : NULL;
-            if (needed && !payload) break;
+#ifdef PS5WL_GPUD
+            if (h[1] == VCMD_TRANSFER_PUT && h[0] < 11) break;
+            put_header = h[1] == VCMD_TRANSFER_PUT;
+#endif
+            size_t alloc = h[1] == VCMD_CREATE_RENDERER ? h[0] : (size_t)h[0] * 4;
+            needed = alloc;
+#ifdef PS5WL_GPUD
+            if (put_header) needed = 11u * sizeof(uint32_t);
+#endif
+            payload = alloc ? malloc(alloc) : NULL;
+            if (alloc && !payload) break;
             got = 0; header = false;
             if (needed) continue;
         }
+#ifdef PS5WL_GPUD
+        if (put_header) {
+            uint32_t bytes = payload[10];
+            if (bytes > (size_t)(h[0] - 11) * 4 || h[0] != 11u + ((uint64_t)bytes + 3) / 4)
+                break;
+            needed = 11u * sizeof(uint32_t) + bytes;
+            put_header = false;
+            if (got < needed) continue;
+        }
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         start = gpud_profile_now();
 #endif
@@ -411,6 +869,18 @@ static void *client_main(void *opaque)
 #endif
     free(payload);
     if (c->ctx) gpud_core_context_destroy(c->ctx);
+#ifdef PS5WL_GPUD
+    if (c->virgl_ctx) {
+        virgl_begin();
+        while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs);
+        virgl_renderer_context_destroy(c->virgl_ctx);
+        virgl_end();
+        util_hash_table_destroy(c->virgl_owned);
+        c->virgl_owned = NULL;
+        c->virgl_ctx = 0;
+    }
+    if (c->virgl_capset) atomic_fetch_sub(&virgl_pending_fences, c->pending_count);
+#endif
     while (c->pending) { struct pending *p = c->pending; c->pending = p->next; free(p); }
     while (c->owned) { struct owned *o = c->owned; c->owned = o->next; free(o); }
     while (c->waiting) { struct waiting *w = c->waiting; c->waiting = w->next; close(w->readfd); close(w->writefd); free(w); }
@@ -428,19 +898,52 @@ static void *accept_main(void *unused)
     gpud_profile_init(&profile, "gpud-vtest-accept");
 #endif
     for (;;) {
-        struct pollfd fds[] = {{listener, POLLIN, 0}, {listener_wake[0], POLLIN, 0}};
+        struct pollfd fds[] = {
+            {listener, POLLIN, 0}, {listener_wake[0], POLLIN, 0},
+#ifdef PS5WL_GPUD
+            {atomic_load(&virgl_poll_fd), POLLIN, 0},
+#endif
+        };
+#ifdef PS5WL_GPUD
+        /* Pipe wake is primary; 20 ms only guards discovery and lost wakes.
+         * poll() sleeps even before the first virgl context opens. */
+        int fallback_ms = 20;
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         struct gpud_profile_stamp start = gpud_profile_now();
-        int ready = poll(fds, 2, 15000);
+        int ready = poll(fds, sizeof(fds) / sizeof(fds[0]),
+#ifdef PS5WL_GPUD
+                         fallback_ms
+#else
+                         15000
+#endif
+        );
         gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
-        if (!ready) continue;
+        if (!ready
+#ifdef PS5WL_GPUD
+            && !atomic_load(&virgl_pending_fences)
+#endif
+        ) continue;
 #else
-        int ready = poll(fds, 2, -1);
+        int ready = poll(fds, sizeof(fds) / sizeof(fds[0]),
+#ifdef PS5WL_GPUD
+                         fallback_ms
+#else
+                         -1
+#endif
+        );
 #endif
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0 || fds[1].revents) break;
-        if (!(fds[0].revents & POLLIN)) break;
+#ifdef PS5WL_GPUD
+        if ((fds[2].revents & POLLIN) || (!ready && atomic_load(&virgl_pending_fences))) {
+            virgl_begin();
+            virgl_renderer_poll();
+            virgl_end();
+        }
+#endif
+        if (!(fds[0].revents & POLLIN)) continue;
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
 #ifdef PS5WL_PS5
@@ -561,5 +1064,18 @@ int gpud_vtest_drain(unsigned ms)
     int error = 0;
     while (clients && !error) error = pthread_cond_timedwait(&clients_cond, &clients_lock, &until);
     bool done = !clients; pthread_mutex_unlock(&clients_lock);
+#ifdef PS5WL_GPUD
+    if (done && virgl_attempted) {
+        pthread_mutex_lock(&virgl_lock);
+        if (virgl_ready) virgl_renderer_cleanup(&virgl_resources);
+        if (virgl_resources) util_hash_table_destroy(virgl_resources);
+        virgl_resources = NULL;
+        virgl_ready = false;
+        virgl_attempted = false;
+        atomic_store(&virgl_poll_fd, -1);
+        virgl_next_ctx = 1;
+        pthread_mutex_unlock(&virgl_lock);
+    }
+#endif
     return done ? 0 : -EBUSY;
 }

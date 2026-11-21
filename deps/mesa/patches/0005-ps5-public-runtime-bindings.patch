@@ -1,21 +1,16 @@
 From: ps5wl contributors
-Subject: [PATCH] ps5: keep public SDK runtime bindings interposable in ICDs
+Subject: [PATCH] ps5: keep the defined dladdr runtime binding interposable
 
 The canonical compiler dynamic list cannot override a version-script local:*
-rule. Keep these public entries global so the shared-link exceptions reach the
-initialized payload CRT; all other non-Vulkan implementation symbols stay local.
+rule for the ICD's own dladdr definition. Other public SDK runtime functions
+are imported, not defined by RADV; listing them as version-script exports makes
+lld reject the shared library. They remain bound by the payload CRT.
 
 --- a/src/amd/vulkan/vulkan_ps5.sym
 +++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -2,4 +2,11 @@
+@@ -2,4 +2,5 @@
  	global:
  		vk[A-Z]*;
  		vk_icd*;
-+		dlopen;
-+		dlsym;
 +		dladdr;
-+		dlclose;
-+		dlerror;
-+		mmap;
-+		mprotect;
  	local:

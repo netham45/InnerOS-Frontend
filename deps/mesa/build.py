@@ -158,10 +158,28 @@ def main():
         options += ['--cross-file', ROOT / 'build/ps5/cross.ini', '--native-file',
                     ROOT / 'build/ps5/native.ini', '-Dllvm=disabled',
                     '-Dcpp_args=-I' + str(dependencies / 'include')]
+        # ELF dependencies of libEGL/libGL (libgallium) and of libgallium
+        # (RADV) live beside the installed compositor under /data/ps5wl.
+        # Use a real ELF RUNPATH: the console's loader does not inherit the
+        # build sysroot, and user-side LD_LIBRARY_PATH is not an acceptance
+        # setting.
+        options += ['-Dc_link_args=-Wl,-rpath,/data/ps5wl',
+                    '-Dcpp_link_args=-Wl,-rpath,/data/ps5wl']
         if args.driver == 'venus':
             options += ['-Dvulkan-drivers=virtio', '-Dvenus-ps5=true']
         else:
-            options += ['-Dvulkan-drivers=amd', '-Dradv-winsys=ps5',
+            # The console needs the host virgl OpenGL renderer through Mesa
+            # Zink on this same RADV, not a software rasterizer. Mesa's
+            # surfaceless EGL platform is added automatically when EGL is
+            # enabled; it is not a selectable -Dplatforms value.
+            replaced = ('-Dgallium-drivers=', '-Dplatforms=', '-Degl=',
+                        '-Dopengl=', '-Dgles1=', '-Dgles2=')
+            options = [x for x in options
+                       if not isinstance(x, str) or not x.startswith(replaced)]
+            options += ['-Dgallium-drivers=zink', '-Dplatforms=',
+                        '-Degl-native-platform=surfaceless', '-Degl=enabled',
+                        '-Dopengl=true', '-Dgles1=enabled', '-Dgles2=enabled',
+                        '-Dvulkan-drivers=amd', '-Dradv-winsys=ps5',
                         '-Dradv-build-id=' + digest[:40]]
     else:
         drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
@@ -176,9 +194,14 @@ def main():
         for directory in ('vulkan', 'vk_video'):
             shutil.copytree(src / 'include' / directory,
                             prefix / 'include' / directory, dirs_exist_ok=True)
-        metadata = prefix / 'libdata/pkgconfig/vulkan.pc'
-        if metadata.exists():
-            metadata.replace(prefix / 'lib/pkgconfig/vulkan.pc')
+        # The console SDK's default libdir is libdata, while every other
+        # cross dependency looks in lib/pkgconfig. Relocate all installed
+        # Mesa metadata, not just Vulkan: gpud needs real EGL and GL here.
+        metadata_dir = prefix / 'libdata/pkgconfig'
+        pkgconfig = prefix / 'lib/pkgconfig'
+        pkgconfig.mkdir(parents=True, exist_ok=True)
+        for metadata in metadata_dir.glob('*.pc'):
+            metadata.replace(pkgconfig / metadata.name)
         if args.driver == 'radv':
             version = next(line for line in (prefix / 'lib/pkgconfig/vulkan.pc').read_text().splitlines()
                            if line.startswith('Version:'))

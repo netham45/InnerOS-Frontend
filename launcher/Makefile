@@ -2,10 +2,14 @@ REPO := $(abspath ..)
 PAYLOAD ?= $(REPO)/build/ps5/compositor/ps5wl
 DEMO ?= $(REPO)/build/ps5/clients/ps5wl-demo.elf
 VULKAN_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libvulkan.so.1
+EGL_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libEGL.so.1.0.0
+GL_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libGL.so.1.2.0
+GALLIUM_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libgallium-26.2.0.so
 DIAGNOSTIC_SECONDS ?= 75
 DESKTOP_SESSION ?= 0
 PROFILE_BENCH_ROOT ?= 0
 PROFILE_BENCH_IMAGE ?= /data/lkl/bench-root.img
+PROFILE_BENCH_UNDERLYING ?= 0
 .PHONY: all clean FORCE
 all: ps5wl-install.elf ps5wl-uninstall.elf ps5wl-launch-test.elf ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-probe.elf
 ifeq ($(PS5WL_BUILD_ENV),1)
@@ -30,19 +34,25 @@ demo.elf: $(DEMO) FORCE
 	cp $(DEMO) $@
 vulkan.so: $(VULKAN_LIBRARY) FORCE
 	cp "$(VULKAN_LIBRARY)" $@
+egl.so: $(EGL_LIBRARY) FORCE
+	cp "$(EGL_LIBRARY)" $@
+gl.so: $(GL_LIBRARY) FORCE
+	cp "$(GL_LIBRARY)" $@
+gallium.so: $(GALLIUM_LIBRARY) FORCE
+	cp "$(GALLIUM_LIBRARY)" $@
 ps5wl-launch-test.elf: trigger.c $(REPO)/common/ps5log/ps5log.c Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
 ps5wl-launch-state.elf: state.c $(REPO)/common/ps5log/ps5log.c Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
 icon0.png: icon.py
 	python3 $< $@
-ps5wl-install.elf: $(SOURCES) hbldr.h fs.h payload.elf demo.elf vulkan.so icon0.png Makefile $(CC)
-	$(CC) $(CPPFLAGS) -DPS5WL_DESKTOP_SESSION=$(DESKTOP_SESSION) -DPS5WL_PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) -DPS5WL_PROFILE_BENCH_IMAGE=\"$(PROFILE_BENCH_IMAGE)\" $(CFLAGS) $(LDFLAGS) $(SOURCES) $(LDLIBS) -o $@
+ps5wl-install.elf: $(SOURCES) hbldr.h fs.h payload.elf demo.elf vulkan.so egl.so gl.so gallium.so icon0.png Makefile $(CC)
+	$(CC) $(CPPFLAGS) -DPS5WL_DESKTOP_SESSION=$(DESKTOP_SESSION) -DPS5WL_PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) -DPS5WL_PROFILE_BENCH_IMAGE=\"$(PROFILE_BENCH_IMAGE)\" -DPS5WL_PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING) $(CFLAGS) $(LDFLAGS) $(SOURCES) $(LDLIBS) -o $@
 ps5wl-uninstall.elf: $(SOURCES) hbldr.h fs.h Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -DUNINSTALL $(SOURCES) $(LDLIBS) -o $@
 else
-ps5wl-install.elf ps5wl-uninstall.elf:
-	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) DESKTOP_SESSION=$(DESKTOP_SESSION) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE)
+ps5wl-install.elf ps5wl-uninstall.elf: FORCE
+	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GL_LIBRARY=$(GL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) DESKTOP_SESSION=$(DESKTOP_SESSION) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE) PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING)
 
 # Explicit desktop profile: unlike the plain installer target, this compiles
 # the session payload with matched donation/BOOT sizes before packaging it.
@@ -75,4 +85,4 @@ ps5wl-install-desktop.elf:
 	cp ps5wl-install.elf $@
 endif
 clean:
-	rm -f ps5wl-install.elf ps5wl-uninstall.elf ps5wl-launch-probe.elf ps5wl-launch-test.elf ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf demo.elf vulkan.so icon0.png
+	rm -f ps5wl-install.elf ps5wl-uninstall.elf ps5wl-launch-probe.elf ps5wl-launch-test.elf ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf demo.elf vulkan.so egl.so gl.so gallium.so icon0.png

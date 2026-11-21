@@ -27,6 +27,11 @@ conf.set('HAVE_STRUCT_TIMESPEC', 1)
 conf.set('PACKAGE_VERSION', '"0.1"')
 conf.set('UTIL_ARCH_LITTLE_ENDIAN', host_machine.endian() == 'little' ? 1 : 0)
 conf.set('UTIL_ARCH_BIG_ENDIAN', host_machine.endian() == 'big' ? 1 : 0)
+if get_option('virgl_gl')
+  conf.set('ENABLE_EGL', 1)
+  conf.set('HAVE_EPOXY_EGL_H', 1)
+  add_project_arguments('-DPS5WL_GPUD=1', language: 'c')
+endif
 configure_file(output: 'config.h', configuration: conf)
 add_project_arguments('-imacros', meson.current_build_dir() / 'config.h', '-DHAVE_CONFIG_H=1', language: 'c')
 ver = configuration_data()
@@ -34,7 +39,7 @@ ver.set('VIRGL_MAJOR_VERSION', 1)
 ver.set('VIRGL_MINOR_VERSION', 2)
 ver.set('VIRGL_MICRO_VERSION', 0)
 configure_file(input: src/'src/virgl-version.h.meson', output: 'virgl-version.h', configuration: ver)
-inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/drm/drm-uapi', src/'vtest', src/'server')
+inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/gallium/auxiliary/util', src/'src/drm/drm-uapi', src/'vtest', src/'server')
 inc = [inc, include_directories('../common/ps5log')]
 venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'transport']
 sources = []
@@ -57,15 +62,64 @@ if meson.is_cross_build()
   endif
   sources += '../common/ps5log/ps5log.c'
 endif
+if get_option('virgl_gl')
+  # Keep virgl and Venus in one archive: both share the virgl resource table
+  # and Mesa utility objects, so a second full libvirglrenderer would duplicate
+  # mutable global state. This is the pinned 1.2.0 vrend + Gallium source set.
+  deps += [dependency('epoxy', version: '>=1.5.4', static: true),
+           dependency('egl'), dependency('gl')]
+  sources += src/'src/venus/vkr_allocator.c'
+  foreach file : [
+    'virgl_context.c', 'virgl_fence.c', 'virglrenderer.c',
+    'vrend/iov.c', 'vrend/vrend_blitter.c', 'vrend/vrend_debug.c',
+    'vrend/vrend_decode.c', 'vrend/vrend_formats.c', 'vrend/vrend_object.c',
+    'vrend/vrend_renderer.c', 'vrend/vrend_shader.c', 'vrend/vrend_tweaks.c',
+    'vrend/vrend_winsys.c', 'vrend/vrend_winsys_egl.c',
+  ]
+    sources += src/'src/' + file
+  endforeach
+  foreach file : [
+    'auxiliary/util/u_format.c', 'auxiliary/util/u_texture.c',
+    'auxiliary/util/u_hash_table.c', 'auxiliary/util/u_debug_describe.c',
+    'auxiliary/cso_cache/cso_cache.c', 'auxiliary/cso_cache/cso_hash.c',
+    'auxiliary/tgsi/tgsi_dump.c', 'auxiliary/tgsi/tgsi_build.c',
+    'auxiliary/tgsi/tgsi_scan.c', 'auxiliary/tgsi/tgsi_parse.c',
+    'auxiliary/tgsi/tgsi_info.c', 'auxiliary/tgsi/tgsi_text.c',
+    'auxiliary/tgsi/tgsi_strings.c', 'auxiliary/tgsi/tgsi_sanity.c',
+    'auxiliary/tgsi/tgsi_iterate.c', 'auxiliary/tgsi/tgsi_util.c',
+  ]
+    sources += src/'src/gallium/' + file
+  endforeach
+  format_script = src/'src/gallium/auxiliary/util/u_format_table.py'
+  format_yaml = src/'src/gallium/auxiliary/util/u_format.yaml'
+  format_parser = src/'src/gallium/auxiliary/util/u_format_parse.py'
+  sources += custom_target('u_format_gen.h',
+                           input: [format_script, format_yaml],
+                           output: 'u_format_gen.h',
+                           command: [find_program('python3'), '@INPUT0@', '@INPUT1@', '--enums'],
+                           depend_files: format_parser, capture: true)
+  sources += custom_target('u_format_table.c',
+                           input: [format_script, format_yaml],
+                           output: 'u_format_table.c',
+                           command: [find_program('python3'), '@INPUT0@', '@INPUT1@'],
+                           depend_files: format_parser, capture: true)
+endif
 lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
 gpud_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'), dependencies: deps)
 install_headers('include/ps5wl_gpud.h', 'include/ps5wl_vulkan.h')
 pkg = import('pkgconfig')
+private_requires = []
+if get_option('virgl_gl')
+  private_requires += ['epoxy', 'egl', 'gl']
+endif
 private_libs = ['-pthread']
 if host_machine.system() == 'linux'
   private_libs += ['-lm', '-ldl']
 endif
-pkg.generate(lib, name: 'ps5wl-gpud', description: 'In-process Venus GPU server', extra_cflags: ['-pthread'], libraries_private: private_libs, install_dir: get_option('libdir') / 'pkgconfig')
+pkg.generate(lib, name: 'ps5wl-gpud',
+             description: get_option('virgl_gl') ? 'In-process Venus and virgl GPU server' : 'In-process Venus GPU server',
+             extra_cflags: ['-pthread'], libraries_private: private_libs,
+             requires_private: private_requires, install_dir: get_option('libdir') / 'pkgconfig')
 executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, install: true)
 if not meson.is_cross_build()
   mask = executable('memory-mask', 'tests/memory-mask.c', include_directories: inc)

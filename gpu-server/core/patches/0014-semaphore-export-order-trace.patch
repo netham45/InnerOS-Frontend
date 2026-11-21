@@ -1,0 +1,18 @@
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -615,7 +615,15 @@
+       .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    gpud_record_fd_export();
++#ifdef PS5WL_PS5
++   vkr_log("sync-trace GetSemaphoreFd-begin ctx=%u sem=%p",
++           ctx->ctx_id, (void *)info.semaphore);
++#endif
+    VkResult result = vk->GetSemaphoreFdKHR(args->device, &info, &fd);
++#ifdef PS5WL_PS5
++   vkr_log("sync-trace GetSemaphoreFd-end ctx=%u sem=%p result=%d fd=%d",
++           ctx->ctx_id, (void *)info.semaphore, result, fd);
++#endif
+    if (result != VK_SUCCESS) {
+       vkr_context_set_fatal(ctx);
+       return;

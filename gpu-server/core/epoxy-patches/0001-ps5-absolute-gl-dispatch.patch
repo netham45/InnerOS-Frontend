@@ -1,0 +1,20 @@
+--- a/src/dispatch_common.c
++++ b/src/dispatch_common.c
+@@ -303,6 +303,17 @@ get_dlopen_handle(void **handle, const char *lib_name, bool exit_on_fail, bool load)
+ #ifdef _WIN32
+     *handle = LoadLibraryA(lib_name);
+ #else
++#if defined(__PROSPERO__)
++    /* Match the compositor's pinned /data/ps5wl/libvulkan.so.1 location. */
++    if (strcmp(lib_name, GLX_LIB) == 0)
++        lib_name = "/data/ps5wl/libGL.so.1";
++    else if (strcmp(lib_name, EGL_LIB) == 0)
++        lib_name = "/data/ps5wl/libEGL.so.1";
++    else if (strcmp(lib_name, GLES1_LIB) == 0)
++        lib_name = "/data/ps5wl/libGLESv1_CM.so.1";
++    else if (strcmp(lib_name, GLES2_LIB) == 0)
++        lib_name = "/data/ps5wl/libGLESv2.so.2";
++#endif
+     pthread_mutex_lock(&api.mutex);
+     if (!*handle) {
+         int flags = RTLD_LAZY | RTLD_LOCAL;

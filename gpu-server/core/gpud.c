@@ -25,7 +25,7 @@ static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t callbacks_idle = PTHREAD_COND_INITIALIZER;
 static struct context *contexts;
 static uint32_t next_id = 1;
-static atomic_uint_fast32_t next_resource = 1;   /* S1: one counter for every context, ids are never reused */
+static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs stay above virgl's guest-owned low-half IDs. */
 static unsigned context_count, max_contexts;
 #ifdef PS5WL_PS5
 #define GPUD_DEFAULT_CONTEXTS 2
@@ -45,7 +45,7 @@ bool gpud_is_wedged(void) { return atomic_load(&wedged); }
 uint32_t gpud_core_new_resource_id(void)
 {
     uint_fast32_t id = atomic_fetch_add(&next_resource, 1);
-    return id && id < UINT32_MAX ? (uint32_t)id : 0;
+    return id >= 0x80000000u && id <= UINT32_MAX ? (uint32_t)id : 0;
 }
 void gpud_mark_wedged(uint32_t ctx, const char *reason)
 {
