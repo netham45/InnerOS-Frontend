@@ -538,3 +538,17 @@ Guest `vkcube-wayland` first-present diagnostics are confined to the
 separate benchmark image: an explicit Vulkan layer logs create/acquire/
 submit/present entry and exit; RADV-PS5 logs the export's actual pending
 and sequence state before and after the blocking semaphore wait.
+
+Stream TRANSFER3D cannot use the inline GET/PUT socket buffers as persistent
+renderer backing. Private `0x104` attaches up to 256 MiB process-wide of
+per-resource staging, `0x105` detaches it, and `0x106` mirrors exact (unpadded)
+guest bytes to that staging before TO_HOST. After an asynchronous FROM_HOST,
+the guest must wait on an explicit SUBMIT_CMD2 sync point before `0x107` copies
+the completed staging back; each PUSH/PULL is capped at 64 MiB. Staging lasts
+until the last context reference drops and never aliases guest RAM directly.
+The patched renderer exports an EGL fence only for ctx0 implicit fences, not
+for per-context timeline fences, which otherwise deadlocked Zink.
+
+Until the real gpud and guest driver pass the native host stream/fence test,
+PS5 builds do **not** expose virgl capsets or contexts. A native gpud host test
+may opt in with `PS5WL_GPUD_TEST_VIRGL=1`; the PS5 build ignores this setting.

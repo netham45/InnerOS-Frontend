@@ -31,6 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
 #ifdef PS5WL_PS5
 #include "ps5log.h"
 #endif
@@ -47,6 +48,8 @@ struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
 struct virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
     unsigned references;
+    struct iovec staging;
+    bool backing_attached;
 };
 struct virgl_ref { struct virgl_ref *next; struct virgl_resource *resource; };
 #endif
@@ -86,6 +89,22 @@ static uint32_t virgl_next_ctx = 1;
 static bool virgl_attempted, virgl_ready;
 static atomic_int virgl_poll_fd = -1;
 static atomic_uint virgl_pending_fences;
+/* Stream TRANSFER3D needs a stable renderer iov for the entire resource lifetime,
+ * not the temporary socket payload of VCMD_TRANSFER_PUT/GET. All access and
+ * quota changes are serialized by virgl_lock. */
+#define VIRGL_BACKING_LIMIT (256u * 1024u * 1024u)
+#define VIRGL_STAGING_MAX (64u * 1024u * 1024u)
+static size_t virgl_backing_bytes;
+/* Host test opt-in only. A PS5 build never advertises virgl until the real
+ * gpud + guest stream-transfer path has passed the offline gate. */
+static bool virgl_exposed(void)
+{
+#ifdef PS5WL_PS5
+    return false;
+#else
+    return getenv("PS5WL_GPUD_TEST_VIRGL") != NULL;
+#endif
+}
 #endif
 static void sync_trace(const char *format, ...)
 {
@@ -302,6 +321,16 @@ static bool virgl_initialize(void)
     pthread_mutex_unlock(&virgl_lock);
     return ready;
 }
+static void virgl_detach_backing(struct virgl_resource *resource)
+{
+    if (!resource->backing_attached) return;
+    virgl_renderer_resource_detach_iov(resource->id, NULL, NULL);
+    munmap(resource->staging.iov_base, resource->staging.iov_len);
+    virgl_backing_bytes -= resource->staging.iov_len;
+    resource->staging = (struct iovec){0};
+    resource->backing_attached = false;
+}
+
 static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
 {
     return c->virgl_owned ? util_hash_table_get(c->virgl_owned, virgl_key(id)) : NULL;
@@ -316,6 +345,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref)
     virgl_renderer_ctx_detach_resource(c->virgl_ctx, resource->id);
     if (!--resource->references) {
         util_hash_table_remove(virgl_resources, virgl_key(resource->id));
+        virgl_detach_backing(resource);
         virgl_renderer_resource_unref(resource->id);
         free(resource);
     }
@@ -342,6 +372,10 @@ static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
 #define VCMD_RESOURCE_ATTACH_GLOBAL 0x101u
 #define VCMD_RESOURCE_CREATE_GLOBAL 0x102u
 #define VCMD_RESOURCE_TRANSFER_LAYOUT 0x103u
+#define VCMD_RESOURCE_ATTACH_BACKING 0x104u
+#define VCMD_RESOURCE_DETACH_BACKING 0x105u
+#define VCMD_RESOURCE_STAGING_PUSH 0x106u
+#define VCMD_RESOURCE_STAGING_PULL 0x107u
 
 /* Inputs: id,level,x,y,z,width,height,depth,stride,layer_stride. */
 static void virgl_layout_locked(struct client *c, const uint32_t *p, uint32_t *out)
@@ -421,6 +455,84 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
     uint32_t rc = virgl_owned(c, id) ? EEXIST : res ? virgl_attach_ref(c, res) : ENOENT;
     virgl_end();
     return rc;
+}
+
+static uint32_t virgl_attach_backing(struct client *c, uint32_t id, uint64_t size)
+{
+    if (!c->virgl_ctx || !size || size > VIRGL_BACKING_LIMIT) return EINVAL;
+    virgl_begin();
+    struct virgl_resource *res = virgl_owned(c, id);
+    uint32_t rc = !res ? ENOENT : res->backing_attached ? EEXIST :
+                  virgl_backing_bytes > VIRGL_BACKING_LIMIT - size ? ENOMEM : 0;
+    if (!rc) {
+        void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (memory == MAP_FAILED) rc = ENOMEM;
+        else {
+            res->staging = (struct iovec){.iov_base = memory, .iov_len = size};
+            rc = virgl_renderer_resource_attach_iov(id, &res->staging, 1);
+            if (rc) {
+                munmap(memory, size);
+                res->staging = (struct iovec){0};
+            } else {
+                res->backing_attached = true;
+                virgl_backing_bytes += size;
+            }
+        }
+    }
+    virgl_end();
+    return rc < 0 ? -rc : rc;
+}
+
+static uint32_t virgl_detach_owned_backing(struct client *c, uint32_t id)
+{
+    if (!c->virgl_ctx) return EINVAL;
+    virgl_begin();
+    struct virgl_resource *res = virgl_owned(c, id);
+    uint32_t rc = !res ? ENOENT : !res->backing_attached ? EINVAL : 0;
+    if (!rc) virgl_detach_backing(res);
+    virgl_end();
+    return rc;
+}
+
+/* The core/guest stream driver must PUSH before TO_HOST and PULL after the
+ * FROM_HOST fence. Never expose an attached iov as if it mapped guest RAM. */
+static uint32_t virgl_staging_push(struct client *c, const uint32_t *p)
+{
+    if (!c->virgl_ctx) return EINVAL;
+    const uint64_t offset = u64(p + 1);
+    const uint32_t bytes = p[3];
+    virgl_begin();
+    struct virgl_resource *res = virgl_owned(c, p[0]);
+    uint32_t rc = !res || !res->backing_attached ? ENOENT :
+                  offset > res->staging.iov_len ||
+                  bytes > res->staging.iov_len - offset ? EINVAL : 0;
+    if (!rc && bytes) memcpy((char *)res->staging.iov_base + offset, p + 4, bytes);
+    virgl_end();
+    return rc;
+}
+
+static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p)
+{
+    if (!c->virgl_ctx) return false;
+    const uint64_t offset = u64(p + 1);
+    const uint32_t bytes = p[3];
+    uint8_t *copy = NULL;
+    virgl_begin();
+    struct virgl_resource *res = virgl_owned(c, p[0]);
+    uint32_t rc = !res || !res->backing_attached ? ENOENT :
+                  bytes > VIRGL_STAGING_MAX || offset > res->staging.iov_len ||
+                  bytes > res->staging.iov_len - offset ? EINVAL : 0;
+    if (!rc && bytes) {
+        copy = malloc(bytes); /* Snapshot outside the global GL lock: a slow guest cannot stall all contexts. */
+        if (copy) memcpy(copy, (char *)res->staging.iov_base + offset, bytes);
+        else rc = ENOMEM;
+    }
+    virgl_end();
+    uint32_t h[3] = {1 + (!rc ? (bytes + 3u) / 4u : 0), cmd, rc};
+    bool ok = output(c->fd, h, sizeof(h)) &&
+              (rc || !bytes || output(c->fd, copy, bytes));
+    free(copy);
+    return ok;
 }
 
 static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
@@ -596,7 +708,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_GET_CAPSET: {
         if (n != 2) return false;
 #ifdef PS5WL_GPUD
-        if ((p[0] == 1 || p[0] == 2) && p[1] == 0 && virgl_initialize()) {
+        if (virgl_exposed() && (p[0] == 1 || p[0] == 2) && p[1] == 0 && virgl_initialize()) {
             uint32_t max_version = 0, max_size = 0;
             virgl_begin();
             virgl_renderer_get_cap_set(p[0], &max_version, &max_size);
@@ -636,7 +748,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (n != 1 || c->ctx || !c->version) return false;
 #ifdef PS5WL_GPUD
         if (c->virgl_ctx) return false;
-        if (p[0] == 1 || p[0] == 2) {
+        if (virgl_exposed() && (p[0] == 1 || p[0] == 2)) {
             if (!virgl_initialize()) return false;
             c->virgl_owned = util_hash_table_create(virgl_id_hash, virgl_id_equal, virgl_weak_destroy);
             if (!c->virgl_owned) return false;
@@ -703,6 +815,23 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         virgl_end();
         return reply(c, cmd, layout, 6);
     }
+    case VCMD_RESOURCE_ATTACH_BACKING:
+        if (n != 3) return false;
+        r[0] = virgl_attach_backing(c, p[0], u64(p + 1));
+        return reply(c, cmd, r, 1);
+    case VCMD_RESOURCE_DETACH_BACKING:
+        if (n != 1) return false;
+        r[0] = virgl_detach_owned_backing(c, p[0]);
+        return reply(c, cmd, r, 1);
+    case VCMD_RESOURCE_STAGING_PUSH:
+        if (n < 4 || p[3] > VIRGL_STAGING_MAX ||
+            (uint64_t)(n - 4) * 4 < p[3] ||
+            (uint64_t)(n - 4) * 4 >= (uint64_t)p[3] + 4) return false;
+        r[0] = virgl_staging_push(c, p);
+        return reply(c, cmd, r, 1);
+    case VCMD_RESOURCE_STAGING_PULL:
+        if (n != 4) return false;
+        return virgl_staging_pull(c, cmd, p);
 #endif
     case VCMD_TRANSFER_GET:
     case VCMD_TRANSFER_PUT:
@@ -800,7 +929,7 @@ static void *client_main(void *opaque)
     size_t got = 0, needed = sizeof(h);
     bool header = true;
 #ifdef PS5WL_GPUD
-    bool put_header = false;
+    bool put_header = false, push_header = false;
 #endif
     for (;;) {
         struct pollfd pfd = {c->fd, POLLIN, 0};
@@ -829,15 +958,22 @@ static void *client_main(void *opaque)
         got += size;
         if (got < needed) continue;
         if (header) {
-            if (h[0] > MAX_WORDS) break;
 #ifdef PS5WL_GPUD
+            if (h[0] > MAX_WORDS &&
+                !(h[1] == VCMD_RESOURCE_STAGING_PUSH &&
+                  h[0] <= 4u + VIRGL_STAGING_MAX / 4u)) break;
             if (h[1] == VCMD_TRANSFER_PUT && h[0] < 11) break;
+            if (h[1] == VCMD_RESOURCE_STAGING_PUSH && h[0] < 4) break;
             put_header = h[1] == VCMD_TRANSFER_PUT;
+            push_header = h[1] == VCMD_RESOURCE_STAGING_PUSH;
+#else
+            if (h[0] > MAX_WORDS) break;
 #endif
             size_t alloc = h[1] == VCMD_CREATE_RENDERER ? h[0] : (size_t)h[0] * 4;
             needed = alloc;
 #ifdef PS5WL_GPUD
             if (put_header) needed = 11u * sizeof(uint32_t);
+            if (push_header) needed = 4u * sizeof(uint32_t);
 #endif
             payload = alloc ? malloc(alloc) : NULL;
             if (alloc && !payload) break;
@@ -851,6 +987,15 @@ static void *client_main(void *opaque)
                 break;
             needed = 11u * sizeof(uint32_t) + bytes;
             put_header = false;
+            if (got < needed) continue;
+        }
+        if (push_header) {
+            uint32_t bytes = payload[3];
+            if (bytes > VIRGL_STAGING_MAX || (uint64_t)(h[0] - 4) * 4 < bytes ||
+                (uint64_t)(h[0] - 4) * 4 >= (uint64_t)bytes + 4)
+                break;
+            needed = 4u * sizeof(uint32_t) + bytes;
+            push_header = false;
             if (got < needed) continue;
         }
 #endif
