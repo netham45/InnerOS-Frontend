@@ -1,0 +1,29 @@
+From: ps5wl contributors
+Subject: [PATCH] vkr: report real SYNC_FD semaphore properties and guest advertisement
+
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -340,0 +341,23 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
++
++   bool semaphore_fd_advertised = false;
++   for (uint32_t i = 0; i < advertised_count; i++) {
++      if (!strcmp(physical_dev->extensions[i].extensionName,
++                  VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME)) {
++         semaphore_fd_advertised = true;
++         break;
++      }
++   }
++   const VkPhysicalDeviceExternalSemaphoreInfo info = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
++      .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
++   };
++   VkExternalSemaphoreProperties props = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
++   };
++   vk->GetPhysicalDeviceExternalSemaphoreProperties(handle, &info, &props);
++   vkr_log("syncfd-semaphore guest-advertised=%u features=%#x compatible=%#x "
++           "export-from-imported=%#x importable=%u exportable=%u",
++           semaphore_fd_advertised, props.externalSemaphoreFeatures,
++           props.compatibleHandleTypes, props.exportFromImportedHandleTypes,
++           !!(props.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT),
++           !!(props.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT));
