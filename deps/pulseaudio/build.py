@@ -30,6 +30,11 @@ def main():
     if args.sanitize and args.target != 'host':
         parser.error('--sanitize is host-only')
     ps5 = args.target == 'ps5'
+    profile = os.environ.get('PS5WL_PROFILE', '0')
+    if profile not in ('0', '1'):
+        parser.error('PS5WL_PROFILE must be 0 or 1')
+    if profile == '1' and not ps5:
+        parser.error('PS5WL_PROFILE=1 requires the ps5 target')
     base = ROOT / 'build' / args.target
     prefix = base / ('pulse-sanitize/sysroot' if args.sanitize else 'sysroot')
     cache = ROOT / '.cache/deps'
@@ -103,6 +108,10 @@ def main():
             run('patch', '-p1', '-i', patch, cwd=src)
         stamp.write_text(digest)
     shutil.copy2(ROOT / 'audio/module-ps5-sink.c', src / 'src/modules/module-ps5-sink.c')
+    if ps5 and profile == '1':
+        shutil.copy2(ROOT / 'deps/pulseaudio/ps5wl-sink-profile.h',
+                     src / 'src/modules/ps5wl-sink-profile.h')
+        run('patch', '-p1', '-i', ROOT / 'deps/pulseaudio/ps5wl-sink-profile.diff', cwd=src)
     embedded = src / 'src/embedded'
     embedded.mkdir(exist_ok=True)
     for filename in ['embedded.c', 'builtins.c', 'meson.build', 'tone-client.c']:

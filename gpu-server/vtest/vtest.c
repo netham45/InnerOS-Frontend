@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "vtest.h"
+#include "thread_profile.h"
 #include "gpud_core.h"
 #include "unix_listener.h"
 #include "vtest_protocol.h"
@@ -354,18 +355,35 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 static void *client_main(void *opaque)
 {
     struct client *c = opaque;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    struct gpud_profile profile;
+    gpud_profile_init(&profile, "gpud-vtest-client");
+#endif
     uint32_t h[2], *payload = NULL;
     size_t got = 0, needed = sizeof(h);
     bool header = true;
     for (;;) {
         struct pollfd pfd = {c->fd, POLLIN, 0};
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        struct gpud_profile_stamp start = gpud_profile_now();
+#endif
         int ready = poll(&pfd, 1, 20);
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
+        gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
+#endif
         pthread_mutex_lock(&c->mutex); check_waits(c); pthread_mutex_unlock(&c->mutex);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0 || (pfd.revents & (POLLERR|POLLHUP|POLLNVAL))) break;
         if (!ready) continue;
         char *dst = header ? (char *)h : (char *)payload;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        start = gpud_profile_now();
+#endif
         ssize_t size = recv(c->fd, dst + got, needed - got, 0);
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        gpud_profile_add(&profile, GPUD_RECV, start, gpud_profile_now());
+#endif
         if (size < 0 && errno == EINTR) continue;
         if (size <= 0) break;
         got += size;
@@ -378,9 +396,19 @@ static void *client_main(void *opaque)
             got = 0; header = false;
             if (needed) continue;
         }
-        if (!command(c, h[1], payload, h[0])) { fprintf(stderr, "gpud vtest disconnect: command=%u length=%u\n", h[1], h[0]); break; }
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        start = gpud_profile_now();
+#endif
+        bool ok = command(c, h[1], payload, h[0]);
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        gpud_profile_add(&profile, GPUD_WORK, start, gpud_profile_now());
+#endif
+        if (!ok) { fprintf(stderr, "gpud vtest disconnect: command=%u length=%u\n", h[1], h[0]); break; }
         free(payload); payload = NULL; header = true; got = 0; needed = sizeof(h);
     }
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
+#endif
     free(payload);
     if (c->ctx) gpud_core_context_destroy(c->ctx);
     while (c->pending) { struct pending *p = c->pending; c->pending = p->next; free(p); }
@@ -395,9 +423,21 @@ static void *client_main(void *opaque)
 static void *accept_main(void *unused)
 {
     (void)unused;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    struct gpud_profile profile;
+    gpud_profile_init(&profile, "gpud-vtest-accept");
+#endif
     for (;;) {
         struct pollfd fds[] = {{listener, POLLIN, 0}, {listener_wake[0], POLLIN, 0}};
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        struct gpud_profile_stamp start = gpud_profile_now();
+        int ready = poll(fds, 2, 15000);
+        gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
+        gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
+        if (!ready) continue;
+#else
         int ready = poll(fds, 2, -1);
+#endif
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0 || fds[1].revents) break;
         if (!(fds[0].revents & POLLIN)) break;
@@ -431,6 +471,9 @@ static void *accept_main(void *unused)
         else pthread_detach(thread);
         pthread_mutex_unlock(&clients_lock);
     }
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
+#endif
     return NULL;
 }
 /* S2: see ps5wl_gpud.h.  Snapshot, per connection that holds the object, the last fence submitted so far, then wait until none of those fences is pending.  A connection that

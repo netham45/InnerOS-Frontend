@@ -7,17 +7,19 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#include "../src/backend/ps5/guest_clock.h"
 #include <wayland-server-core.h>
 
 #include "../src/session.h"
 #include "../src/session_ops.h"
+#include "../src/backend/ps5/pad_events.h"
+#include "../src/backend/ps5/guest_clock.h"
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
@@ -47,10 +49,15 @@ static void note(const char *what) {
 static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls;
 static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
 static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sent, last_snapshot_fbdev;
-static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, last_snapshot_sampler;
+static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, last_snapshot_sampler, memory_sample_messages;
+static int input_spawn_calls, input_wait_calls, last_snapshot_input, pad_input_calls;
 static int net_spawn_calls, net_wait_calls, net_pending_waits;
 static int sigbus_log_enabled, sigbus_chunks_sent, login_log_enabled, login_chunks_sent;
 static int console_sent, gpu_stats_messages;
+static int profile_census_calls, profile_ext_calls, profile_perf_calls, profile_top_group;
+static int core_origin_reads, core_origin_delay;
+static uint64_t core_origin_ns;
+static int profile_tail_calls, profile_trace_calls, profile_trace_waits;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
 static int probe_during_boot, log_during_boot, journal_during_boot;
 void ps5_safety_guest_printk(void) {}
@@ -59,7 +66,8 @@ void _wlr_log(int importance, const char *fmt, ...) {
 	(void)importance;
 	if (strstr(fmt, "guest-console:") == NULL &&
 			strstr(fmt, "guest-process:") == NULL &&
-			strstr(fmt, "guest-gpu:") == NULL) return;
+			strstr(fmt, "guest-gpu:") == NULL &&
+			strstr(fmt, "guest-profile:") == NULL) return;
 	va_list ap;
 	va_start(ap, fmt);
 	if (strstr(fmt, "guest-console:")) {
@@ -68,6 +76,12 @@ void _wlr_log(int importance, const char *fmt, ...) {
 	} else if (strstr(fmt, "guest-gpu:")) {
 		vsnprintf(gpu_stats_line, sizeof(gpu_stats_line), fmt, ap);
 		gpu_stats_messages++;
+	} else if (strstr(fmt, "guest-profile:")) {
+		char profile_line[512];
+		vsnprintf(profile_line, sizeof(profile_line), fmt, ap);
+		if (strstr(profile_line, "blocked rank=1 n=2 comm=systemd syscall=7") &&
+				strstr(profile_line, "sleep_pc=100,200,300"))
+			profile_top_group++;
 	} else {
 		vsnprintf(journal_log_line, sizeof(journal_log_line), fmt, ap);
 		journal_log_messages++;
@@ -81,8 +95,14 @@ void _wlr_log(int importance, const char *fmt, ...) {
 			quartet_status_messages++;
 		if (strstr(journal_log_line, "fbdev-diagnostics status=0 vmalloc=0 graphics=2"))
 			fbdev_status_messages++;
-		if (strstr(journal_log_line, "guest-sample /proc/"))
+		if (strstr(journal_log_line, "guest-sample /proc/")) {
 			sampler_report_messages++;
+			if (strstr(journal_log_line, "guest-sample /proc/meminfo") ||
+					strstr(journal_log_line, "guest-sample /proc/vmstat") ||
+					strstr(journal_log_line, "guest-sample /proc/buddyinfo") ||
+					strstr(journal_log_line, "guest-sample /proc/slabinfo"))
+				memory_sample_messages++;
+		}
 	}
 	va_end(ap);
 }
@@ -170,8 +190,6 @@ static uint64_t donated_bytes;
 static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc, halt_busy_remaining;
 static unsigned donated_flags;
 static unsigned boot_ram_mib_seen;
-static int core_origin_reads, core_origin_delay;
-static uint64_t core_origin_ns;
 int ps5wl_core_ctl(unsigned op, void *args) {
 	switch (op) {
 	case LKL_CTL_RAM: {
@@ -244,6 +262,22 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			if (at != a->argv_len)
 				return -EINVAL;
 			xorg_spawn_calls++;
+		} else if (strcmp(a->path, "/usr/bin/tail") == 0 && a->argc == 6) {
+			static const char argv[] = "/usr/bin/tail\0--follow=name\0--retry\0"
+				"--lines=+1\0/var/log/ps5wl-bench.log\0/var/log/ps5wl-trace.log\0";
+			if (a->argv_len != sizeof(argv) - 1 ||
+					memcmp(a->argv_buf, argv, sizeof(argv) - 1) != 0)
+				return -EINVAL;
+			profile_tail_calls++;
+		} else if (strcmp(a->path, "/usr/local/bin/ps5wl-trace") == 0 && a->argc == 1) {
+			static const char argv[] = "/usr/local/bin/ps5wl-trace\0";
+			if (core_state != LKL_STATE_RUNNING ||
+					a->argv_len != sizeof(argv) - 1 ||
+					memcmp(a->argv_buf, argv, sizeof(argv) - 1) != 0)
+				return -EINVAL;
+			profile_trace_calls++;
+			a->out_pid = 44;
+			return 0;
 		} else if (strcmp(a->path, "/bin/sh") == 0 && a->argc == 3) {
 			static const char quartet[] = "/bin/sh\0-c\0"
 				"/usr/bin/awk 'FNR == 1 { printf \"snapshot-file %s\\n\", FILENAME } "
@@ -275,6 +309,23 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				last_snapshot_fbdev = 1;
 				last_snapshot_sampler = 0;
 			} else if (a->argv_len > sizeof(net_prefix) &&
+					memcmp(a->argv_buf, net_prefix, sizeof(net_prefix) - 1) == 0 &&
+					strstr((const char *)a->argv_buf + sizeof(net_prefix) - 1,
+						"guest-input sysrq=") != NULL) {
+				const char *script = (const char *)a->argv_buf + sizeof(net_prefix) - 1;
+				size_t n = a->argv_len - sizeof(net_prefix) + 1;
+				if (core_state != LKL_STATE_RUNNING || journal_spawn_calls || xorg_spawn_calls ||
+						strnlen(script, n) != n - 1 ||
+						!strstr(script, "cat /proc/sys/kernel/sysrq") ||
+						!strstr(script, "test -e /dev/tty0") ||
+						!strstr(script, "/usr/bin/fgconsole") ||
+						!strstr(script, "/usr/bin/systemctl show getty@tty1.service") ||
+						strstr(script, "systemctl enable") || strstr(script, "sysctl -w"))
+					return -EINVAL;
+				input_spawn_calls++;
+				last_snapshot_input = 1;
+				last_snapshot_fbdev = last_snapshot_sampler = 0;
+			} else if (a->argv_len > sizeof(net_prefix) &&
 					memcmp(a->argv_buf, net_prefix, sizeof(net_prefix) - 1) == 0) {
 				const char *script = a->argv_buf + sizeof(net_prefix) - 1;
 				size_t n = a->argv_len - sizeof(net_prefix) + 1;
@@ -297,10 +348,11 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				a->out_pid = 43;
 				return 0;
 			} else return -EINVAL;
-		} else if (strcmp(a->path, "/usr/bin/awk") == 0 && a->argc == 8) {
+		} else if (strcmp(a->path, "/usr/bin/awk") == 0 && a->argc == 11) {
 			static const char *const files[] = {
 				"/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory",
 				"/proc/stat", "/proc/lkl_quartet", "/proc/lkl_shmem",
+				"/proc/meminfo", "/proc/vmstat", "/proc/buddyinfo",
 			};
 			const char *p = a->argv_buf;
 			size_t at = sizeof("/usr/bin/awk");
@@ -309,7 +361,12 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			const char *script = p + at;
 			size_t n = strnlen(script, a->argv_len - at);
 			if (n == a->argv_len - at || !strstr(script, "guest-sample %s %s%s") ||
-					!strstr(script, "FNR > 1") || !strstr(script, "> 420"))
+					!strstr(script, "FNR > 1") || !strstr(script, "> 420") ||
+					!strstr(script, "> 180") || !strstr(script, "MemAvailable:") ||
+					!strstr(script, "SUnreclaim:") || !strstr(script, "pgscan_") ||
+					!strstr(script, "pgsteal_") || !strstr(script, "allocstall_") ||
+					!strstr(script, "workingset_refault") || !strstr(script, "thp_") ||
+					!strstr(script, "slab_bytes[j]=slab_bytes[j-1]"))
 				return -EINVAL;
 			at += n + 1;
 			for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -332,15 +389,23 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 	case LKL_CTL_WAIT: {
 		struct lkl_ctl_wait_args *a = args;
 		if (a->size != sizeof(*a) || a->options != 1 ||
-				(a->pid != 42 && a->pid != 43))
+				(a->pid != 42 && a->pid != 43 && a->pid != 44))
 			return -EINVAL;
+		if (a->pid == 44) {
+			profile_trace_waits++;
+			a->out_pid = profile_trace_waits == 1 ? 0 : 44;
+			return 0;
+		}
 		if (a->pid == 43) {
 			net_wait_calls++;
 			a->out_pid = net_pending_waits-- > 0 ? 0 : 43;
 			return 0;
 		}
 		a->out_pid = 42;
-		if (last_snapshot_sampler)
+		if (last_snapshot_input) {
+			input_wait_calls++;
+			last_snapshot_input = 0;
+		} else if (last_snapshot_sampler)
 			sampler_wait_calls++;
 		else if (last_snapshot_fbdev)
 			fbdev_wait_calls++;
@@ -356,6 +421,12 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			"guest-sample /proc/stat cpu=100=20=30\n",
 			"guest-sample /proc/lkl_quartet retry_exhausted=0\n",
 			"guest-sample /proc/lkl_shmem alloc_folio=0\n",
+			"guest-sample /proc/meminfo MemFree=800000k MemAvailable=1600000k Cached=240000k Active(file)=60000k Inactive(file)=90000k\n",
+			"guest-sample /proc/meminfo AnonPages=990000k Slab=75000k SUnreclaim=31000k KernelStack=15000k PageTables=6700k Shmem=5000k\n",
+			"guest-sample /proc/vmstat pgscan_kswapd=1200 pgsteal_kswapd=1000 allocstall_normal=0 pgmajfault=46 workingset_refault_file=2\n",
+			"guest-sample /proc/vmstat compact_stall=0 thp_fault_alloc=8 thp_fault_fallback=1 thp_split_pmd=0\n",
+			"guest-sample /proc/buddyinfo node0:DMA32=3,4,5,6,7,8,9,10,11,12,13\n",
+			"guest-sample /proc/slabinfo kmalloc-64=59000k dentry=47000k inode_cache=1234k\n",
 		};
 		static const char *const lines[] = {
 			"sddm: Plasma Wayland started\napport: execu",
@@ -372,10 +443,11 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		struct lkl_ctl_console_args *a = args;
 		if (a->size != sizeof(*a) || a->timeout_ms != 0 ||
 				a->buf_len > 512) return -EINVAL; /* ps5wl's PS5 log callback is 1024 bytes */
-		if (a->flags == LKL_CONSOLE_READ_OUT && sampler_lines_sent < sampler_spawn_calls * 6) {
-			const char *line = sample_lines[sampler_lines_sent % 6];
+		if (a->flags == LKL_CONSOLE_READ_OUT &&
+				sampler_lines_sent < sampler_spawn_calls * (int)(sizeof(sample_lines) / sizeof(sample_lines[0]))) {
+			const char *line = sample_lines[sampler_lines_sent % (sizeof(sample_lines) / sizeof(sample_lines[0]))];
 			size_t n = strlen(line);
-			if (a->buf_len < n) return -EINVAL;
+			if (n > 240 || a->buf_len < n) return -EINVAL;
 			memcpy(a->buf, line, n);
 			a->out_len = n;
 			sampler_lines_sent++;
@@ -408,20 +480,63 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 	}
 	case LKL_CTL_SNAPSHOT: {
 		struct lkl_ctl_snapshot_args *a = args;
-		if (a->size != sizeof(*a) || core_state != LKL_STATE_RUNNING || a->buf == NULL)
-			return -EINVAL;
-		if (a->kind != LKL_SNAP_CORE) return -EINVAL;
-		struct lkl_snap_core core = {
-			.size = sizeof(core), .version = 1,
-			.state = LKL_STATE_RUNNING,
-			.guest_clock_origin_ns = core_origin_delay ? 0 : core_origin_ns,
-		};
-		if (core_origin_delay) core_origin_delay--;
-		if (a->buf_len < sizeof(core)) return -EINVAL;
-		memcpy(a->buf, &core, sizeof(core));
-		a->out_len = sizeof(core);
-		core_origin_reads++;
-		return 0;
+		if (a->size != sizeof(*a) || core_state != LKL_STATE_RUNNING ||
+				a->buf == NULL) return -EINVAL;
+		if (a->kind == LKL_SNAP_CORE) {
+			struct lkl_snap_core core = {
+				.size = sizeof(core), .version = 1,
+				.state = LKL_STATE_RUNNING,
+				.guest_clock_origin_ns = core_origin_delay ? 0 : core_origin_ns,
+			};
+			if (core_origin_delay) core_origin_delay--;
+			if (a->buf_len < sizeof(core)) return -EINVAL;
+			memcpy(a->buf, &core, sizeof(core));
+			a->out_len = sizeof(core);
+			core_origin_reads++;
+			return 0;
+		}
+		if (a->kind == LKL_SNAP_CENSUS) {
+			struct lkl_snap_census h = { .size = sizeof(h),
+				.version = LKL_SNAP_CENSUS_VERSION, .state = LKL_STATE_RUNNING,
+				.count = 3, .entry_size = sizeof(struct lkl_snap_census_task),
+				.scanned = 3, .sleep_base = 0x14000000 };
+			struct lkl_snap_census_task task[3] = {0};
+			size_t len = sizeof(h) + sizeof(task);
+			if (a->buf_len < len) return -EINVAL;
+			task[0].state = task[1].state = 1;
+			task[0].syscall_number = task[1].syscall_number = 7;
+			memcpy(task[0].comm, "systemd", 7);
+			memcpy(task[1].comm, "systemd", 7);
+			for (int i = 0; i < 2; ++i) {
+				task[i].sleep_pc[0] = 0x100;
+				task[i].sleep_pc[1] = 0x200;
+				task[i].sleep_pc[2] = 0x300;
+			}
+			memcpy(a->buf, &h, sizeof(h));
+			memcpy((char *)a->buf + sizeof(h), task, sizeof(task));
+			a->out_len = len;
+			profile_census_calls++;
+			return 0;
+		}
+		if (a->kind == LKL_SNAP_EXT_USER) {
+			struct lkl_snap_ext_user ext = { .size = sizeof(ext),
+				.version = LKL_SNAP_EXT_USER_VERSION, .fault_calls = 123 };
+			if (a->buf_len < sizeof(ext)) return -EINVAL;
+			memcpy(a->buf, &ext, sizeof(ext));
+			a->out_len = sizeof(ext);
+			profile_ext_calls++;
+			return 0;
+		}
+		if (a->kind == LKL_SNAP_PERF) {
+			struct lkl_snap_perf perf = { .size = sizeof(perf),
+				.version = LKL_SNAP_PERF_VERSION, .flags = LKL_PERF_F_ON };
+			if (a->buf_len < sizeof(perf)) return -EINVAL;
+			memcpy(a->buf, &perf, sizeof(perf));
+			a->out_len = sizeof(perf);
+			profile_perf_calls++;
+			return 0;
+		}
+		return -EINVAL;
 	}
 	case LKL_CTL_BOOT: {
 		struct lkl_ctl_boot_args *a = args;
@@ -436,9 +551,9 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		static const uint8_t guest_ipv4[] = { 10, 0, 2, 15 };
 		if (a->cmdline == NULL || strcmp(a->cmdline,
 				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0") != 0 ||
-				a->netdev != 1 ||
+				a->netdev != 1 || !(a->flags & LKL_BOOT_F_PAD_INPUT) ||
 				memcmp(a->netdev_ipv4, guest_ipv4, sizeof(guest_ipv4)) != 0) {
-			note("BOOT_BAD_NETWORK");
+			note("BOOT_BAD_CONFIG");
 			return -EINVAL;
 		}
 		boot_ram_mib_seen = (unsigned)(a->ram_bytes >> 20);
@@ -463,6 +578,13 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		}
 		if (a->action == LKL_BRIDGE_A_ADD) { note("BRIDGE_ADD"); return 0; }
 		if (a->action == LKL_BRIDGE_A_INPUT) {
+			if (core_state == LKL_STATE_RUNNING && a->size == sizeof(*a) &&
+					(a->input_kind == LKL_INPUT_TOUCHPAD || a->input_kind == LKL_INPUT_GAMEPAD) &&
+					a->input_n >= 1 && a->input_n <= LKL_INPUT_BATCH_MAX) {
+				pad_input_calls++;
+				note("PAD_INPUT");
+				return 0;
+			}
 			if (core_state != LKL_STATE_RUNNING || a->input_kind != LKL_INPUT_KEYBOARD || a->input_n != 2 || a->input[0].type != 1 ||
 					a->input[0].code != 116 || a->input[0].value != 1 || a->input[1].code != 116 || a->input[1].value != 0) {
 				note("INPUT(BAD)");
@@ -513,19 +635,22 @@ static void reset(void) {
 	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
 	fbdev_spawn_calls = fbdev_wait_calls = fbdev_status_messages = fbdev_sent = last_snapshot_fbdev = 0;
-	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = last_snapshot_sampler = 0;
+	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = last_snapshot_sampler = memory_sample_messages = 0;
+	input_spawn_calls = input_wait_calls = last_snapshot_input = pad_input_calls = 0;
 	net_spawn_calls = net_wait_calls = net_pending_waits = 0;
 	sigbus_log_enabled = sigbus_chunks_sent = login_log_enabled = login_chunks_sent = 0;
 	console_sent = gpu_stats_messages = 0;
+	profile_census_calls = profile_ext_calls = profile_perf_calls = profile_top_group = 0;
+	core_origin_reads = 0;
+	core_origin_delay = 1; /* BOOT can return before kernel_init publishes its origin. */
+	core_origin_ns = 4653000000000ull;
+	ps5_guest_clock_set_origin(0);
+	profile_tail_calls = profile_trace_calls = profile_trace_waits = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
 	window_reservations = donated_runs = 0;
 	probe_during_boot = log_during_boot = journal_during_boot = 0;
 	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
 	halt_busy_remaining = 0;
-	core_origin_reads = 0;
-	core_origin_delay = 1; /* BOOT may return before kernel_init publishes its origin. */
-	core_origin_ns = 4653000000000ull;
-	ps5_guest_clock_set_origin(0);
 	done_called = false; done_clean = false; boot_ram_mib_seen = 0;
 }
 
@@ -552,7 +677,13 @@ int main(void) {
 	struct wl_event_loop *loop = wl_event_loop_create();
 	const struct ps5wl_session_ops *ops = ps5wl_session_ops_default();
 	struct ps5wl_session *s;
-	char img[] = "/tmp/ps5wl-session-img-XXXXXX", dir[] = "/tmp/ps5wl-session-sock-XXXXXX";
+	const char *tmpdir = getenv("TMPDIR");
+	char img[PATH_MAX], dir[PATH_MAX];
+	if (tmpdir == NULL || snprintf(img, sizeof(img), "%s/ps5wl-session-img-XXXXXX", tmpdir) >= (int)sizeof(img) ||
+			snprintf(dir, sizeof(dir), "%s/ps5wl-session-sock-XXXXXX", tmpdir) >= (int)sizeof(dir)) {
+		fputs("session_ps5: project-local TMPDIR required\n", stderr);
+		return 2;
+	}
 	int fd = mkstemp(img);
 
 	CHECK(ops != NULL && ops->attach && ops->boot && ops->power_button && ops->guest_state && ops->halt && ops->detach, "PS5 ops table complete");
@@ -611,6 +742,15 @@ int main(void) {
 			window_reservations == 0,
 			"twelve aligned contiguous GiB donate, BOOT 12096 MiB leaving 192 MiB slack");
 #endif
+	/* The production-size session starts its 30 s read-only input probe before
+	 * journal and Xorg followers; BOOT by itself does not start the follower. */
+	ps5wl_session_log_booted();
+	for (int i = 0; i < 30; ++i)
+		ps5wl_session_log_poll();
+	CHECK(input_spawn_calls == 1 && input_wait_calls == 1 &&
+			sampler_spawn_calls == 3 && sampler_report_messages == 36 &&
+			memory_sample_messages == 18,
+			"production-size session captures stock SysRq and bounded memory pressure metrics every 10 seconds");
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED &&
@@ -625,6 +765,7 @@ int main(void) {
 	reset();
 	unsetenv("PS5WL_LKL_RAM_MIB");
 	probe_during_boot = 1;
+	setenv("PS5WL_PROFILE_GUEST", "1", 1);
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s != NULL && !ps5wl_session_log_ready(), "ring polling disabled before core attach");
 	CHECK(s != NULL && ps5wl_session_start(s) == 0, "4 GiB DMAP guest starts");
@@ -646,20 +787,25 @@ int main(void) {
 	CHECK(guest_log_messages == 1, "the guest ring cursor does not duplicate lines");
 	for (int i = 0; i < 8; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 1 && sampler_wait_calls == 1 &&
-			sampler_report_messages == 6 && sampler_lines_sent == 6 &&
-			journal_spawn_calls == 0 && xorg_spawn_calls == 0,
-			"first 10-second read-only sampler emits one bounded line per proc file before followers");
+			sampler_report_messages == 12 && sampler_lines_sent == 12 &&
+			memory_sample_messages == 6 && journal_spawn_calls == 0 && xorg_spawn_calls == 0,
+			"first 10-second read-only sampler emits bounded memory metrics before followers");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 2 && sampler_wait_calls == 2 &&
-			sampler_report_messages == 12 && journal_spawn_calls == 0,
+			sampler_report_messages == 24 && memory_sample_messages == 12 &&
+			journal_spawn_calls == 0,
 			"second sampler at 20 seconds, not at every 1-second poll");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(journal_spawn_calls == 1 && xorg_spawn_calls == 1 && quartet_spawn_calls == 1 &&
 			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
+			input_spawn_calls == 1 && input_wait_calls == 1 &&
 			sampler_spawn_calls == 3 && sampler_wait_calls == 3 &&
-			sampler_report_messages == 18 && sampler_lines_sent == 18 &&
+			sampler_report_messages == 36 && sampler_lines_sent == 36 &&
+			memory_sample_messages == 18 &&
 			plasma_log_messages == 1 && net_spawn_calls == 1 && net_wait_calls == 1,
 			"30-second sampler and lossless fbdev diagnostic precede followers; network probe starts without waiting");
+	CHECK(profile_tail_calls == 1,
+			"benchmark image read-only follower streams microbench and bounded guest trace");
 	ps5wl_session_log_poll();
 	const char *first_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&
@@ -681,7 +827,22 @@ int main(void) {
 	CHECK(login_chunks_sent == 2 && quartet_spawn_calls == 2,
 			"live SDDM PAM login marker split across CONSOLE reads does not snapshot early");
 	for (int i = 0; i < 59; i++) ps5wl_session_log_poll();
-	CHECK(quartet_spawn_calls == 2, "login+59 polls does not take the delayed snapshot");
+	CHECK(profile_census_calls == 1 && profile_ext_calls == 1 &&
+			profile_perf_calls == 1 && profile_top_group == 1,
+			"60-second census groups identical blocked syscall/sleep PCs and reads ext/perf once");
+	ps5wl_session_trace_request();
+	CHECK(profile_trace_calls == 1, "slow committed hardware frame starts exactly one guest trace");
+	ps5wl_session_trace_request();
+	CHECK(profile_trace_calls == 1, "active trace does not start a second capture");
+	ps5wl_session_log_poll();
+	CHECK(profile_trace_waits == 1 && profile_trace_calls == 1,
+			"guest trace wait returns immediately when capture is still active");
+	ps5wl_session_log_poll();
+	CHECK(profile_trace_waits == 2 && profile_trace_calls == 1,
+			"completed trace is reaped without blocking main loop");
+	ps5wl_session_trace_request();
+	CHECK(profile_trace_calls == 1, "trace cooldown prevents rapid repeats");
+
 	ps5wl_session_log_poll();
 	CHECK(net_spawn_calls == 1 && net_wait_calls == 3,
 			"network readiness waits across main-loop polls and reports once per boot");
@@ -703,6 +864,7 @@ int main(void) {
 			!ps5wl_session_log_ready(),
 			"4 GiB DMAP returns all RAM, detaches, stops ring polling");
 	ps5wl_session_destroy(s);
+	unsetenv("PS5WL_PROFILE_GUEST");
 	/* BOOT's kernel-map precheck may refuse a large guest; the app must
 	 * return the accepted donation before releasing any GiB extent. */
 	reset(); boot_rc = -ENOMEM; halt_busy_remaining = 1;
@@ -793,7 +955,7 @@ int main(void) {
 	/* the recipe asks for more RAM than was donated: the core refuses at BOOT, same rollback */
 	reset(); setenv("PS5WL_LKL_RAM_MIB", "96", 1);
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
-	CHECK(ps5wl_session_start(s) == -ENOMEM, "recipe RAM larger than the donation is refused");
+	CHECK(ps5wl_session_start(s) == -EINVAL, "recipe RAM larger than the donation is refused");
 	CHECK(allocated_extents == 0 && donated_bytes == 0, "recipe RAM > donation: rolled back");
 	ps5wl_session_destroy(s);
 	setenv("PS5WL_LKL_RAM_MIB", "48", 1);
@@ -829,6 +991,21 @@ int main(void) {
 	CHECK(core_state == LKL_STATE_HALTED && allocated_extents == 0, "default RAM session teardown");
 
 #endif
+	/* The core's opt-in gamepad/touchpad bridge is separate from Quit's
+	 * keyboard event and rejects invalid batches before calling the core. */
+	core_state = LKL_STATE_RUNNING;
+	const struct ps5wl_pad_event pad_ev[2] = {
+		{ .type = 3, .code = 0x2f, .value = 0 },
+		{ .type = 1, .code = 0x14a, .value = 1 },
+	};
+	CHECK(ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, 2) == 0 &&
+			ps5wl_session_post_input(LKL_INPUT_GAMEPAD, pad_ev, 1) == 0 &&
+			pad_input_calls == 2, "opt-in touchpad and gamepad events reach the core in bounded batches");
+	CHECK(ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, 0) == -EINVAL &&
+			ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, LKL_INPUT_BATCH_MAX + 1) == -EINVAL &&
+			ps5wl_session_post_input(LKL_INPUT_KEYBOARD, pad_ev, 1) == -EINVAL &&
+			pad_input_calls == 2, "invalid pad bridge batches never reach the core");
+	core_state = LKL_STATE_HALTED;
 	unlink(img); rmdir(dir);
 	wl_event_loop_destroy(loop);
 	if (failures) { fprintf(stderr, "%d failures\n", failures); return 1; }

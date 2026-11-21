@@ -10,9 +10,14 @@ stays locked until a replacement flip completes. `PS5WL_RENDERER=pixman`
 explicitly selects linear buffers and the SDL 64KB_R_X damage tile copy as
 a recovery path. elfldr has no environment: bake that recovery selection with
 `env/run env PS5WL_RENDERER=pixman compositor/build.sh ps5`.
-Scanout attribute `0x8000000022000000` passed GPU-written E2 pixel/flip checks;
-physical HDMI visibility remains a human check. Source words use wlroots
-XRGB/ARGB (B,G,R,A bytes); prospero-win documents the same byte order.
+Scanout attribute `0x8000000022000000` passed GPU-written E2 pixel/flip checks,
+but m3be's physical HDMI showed blue and red swapped relative to its debug
+PNG (user's `badcolor.png` versus PS5 capture). The registered VideoOut format
+expects R,G,B,X bytes; wlroots' little-endian XRGB8888 target writes B,G,R,X.
+The backend now requests XBGR8888 for its Vulkan/pixman render target,
+converts any CPU XRGB tile-copy source, and converts XBGR scanout words back
+to canonical XRGB before encoding debug PNG. The physical fix needs a
+subsequent console check; host pixel-word tests cover both directions.
 
 Three 10 MiB buffers hold the actual tiled 1080p extent, rounded to 2 MiB
 boundaries (30 MiB total). Allocation searches the full direct-memory pool, as in the PS5

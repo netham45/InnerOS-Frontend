@@ -1,0 +1,52 @@
+--- a/src/modules/module-ps5-sink.c
++++ b/src/modules/module-ps5-sink.c
+@@ -12,3 +12,4 @@
+ #include <pulsecore/thread-mq.h>
+ #include <pulsecore/rtpoll.h>
++#include "ps5wl-sink-profile.h"
+ 
+@@ -44,2 +45,3 @@
+     uint64_t grains;
++    struct ps5_sink_profile profile;
+ };
+@@ -87,4 +89,5 @@
+ static void thread_func(void *data) {
+     struct userdata *u = data;
+     pa_thread_mq_install(&u->mq);
++    u->profile.window = ps5_sink_clock(CLOCK_MONOTONIC);
+     for (;;) {
+@@ -96,8 +99,13 @@
+             if (u->port >= 0) {
+                 pa_memchunk chunk;
++                struct ps5_sink_stamp render_start = ps5_sink_now();
+                 pa_sink_render_full(u->sink, AUDIO_BYTES, &chunk);
++                ps5_sink_sample(&u->profile, PS5_SINK_RENDER, render_start);
++                ps5_sink_check_underruns(&u->profile, u->sink);
+                 const char *samples = pa_memblock_acquire(chunk.memblock);
++                struct ps5_sink_stamp submit_start = ps5_sink_now();
+                 int rc = sceAudioOutOutput(u->port, samples + chunk.index);
++                ps5_sink_sample(&u->profile, PS5_SINK_SUBMIT, submit_start);
+                 pa_memblock_release(chunk.memblock);
+                 pa_memblock_unref(chunk.memblock);
+                 if (rc < 0) {
+@@ -104,3 +112,4 @@
++                    u->profile.submit_errors++;
+                     pa_log_error("sceAudioOutOutput failed 0x%x", rc);
+                     close_output(u);
+                     u->retry_at = now + PA_USEC_PER_SEC;
+@@ -112,6 +121,9 @@
+             pa_rtpoll_set_timer_relative(u->rtpoll, u->port >= 0 ? 0 :
+                                         AUDIO_GRAIN * PA_USEC_PER_SEC / AUDIO_RATE);
+-        } else pa_rtpoll_set_timer_disabled(u->rtpoll);
++        } else pa_rtpoll_set_timer_relative(u->rtpoll, 15 * PA_USEC_PER_SEC);
++        struct ps5_sink_stamp poll_start = ps5_sink_now();
+         int ret = pa_rtpoll_run(u->rtpoll);
++        ps5_sink_sample(&u->profile, PS5_SINK_POLL, poll_start);
++        ps5_sink_report(&u->profile, false);
+         if (ret == 0) break;
+         if (ret < 0) {
+@@ -121,3 +133,4 @@
+         }
+     }
++    ps5_sink_report(&u->profile, true);
+     close_output(u);

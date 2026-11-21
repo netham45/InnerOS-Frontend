@@ -16,12 +16,14 @@
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
 #include "session_ops.h"
+#include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
-#include <stddef.h>
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -62,6 +64,11 @@ static unsigned guest_log_polls;
 static unsigned gpu_stats_polls;
 static int guest_output_active;
 static int net_probe_pid;
+#if PS5WL_PROFILE
+static int trace_pid;
+static bool profile_guest;
+static uint64_t last_trace_ns;
+#endif
 static atomic_bool core_log_ready;
 static atomic_bool core_log_booted;
 static unsigned xorg_exit_match, sigbus_match, login_match;
@@ -69,6 +76,21 @@ static bool xorg_exit_seen, quartet_after_xorg, quartet_at_end;
 static bool sigbus_seen, quartet_after_sigbus, login_seen, quartet_after_login;
 static unsigned login_poll;
 static bool sampler_disabled;
+#if PS5WL_PROFILE
+/* Running capture counters are owned by the compositor main loop only. */
+static unsigned profile_polls;
+static union {
+	struct lkl_snap_census hdr;
+	unsigned char bytes[sizeof(struct lkl_snap_census) +
+		sizeof(struct lkl_snap_census_task) * LKL_SNAP_CENSUS_MAX];
+} census_snapshot;
+struct census_group {
+	const struct lkl_snap_census_task *first;
+	unsigned count;
+};
+static struct census_group census_groups[LKL_SNAP_CENSUS_MAX];
+static unsigned census_group_slots[2048]; /* open-addressed, index + 1 */
+#endif
 /* Apport emits this only after Xorg dies; match across CONSOLE read boundaries.
  * The SDDM PAM marker is not emitted by the greeter's sddm-greeter:session. */
 static const char xorg_exit_marker[] = "executable: /usr/lib/xorg/Xorg";
@@ -198,20 +220,50 @@ static void fbdev_snapshot(void) {
 }
 
 static void guest_sample(void) {
-	/* One awk process reads six proc files without writes or guest settings.
-	 * Compact each file to one line; 420 bytes plus logger prefixes stays
-	 * below the 512-byte CONSOLE read and the PS5 1024-byte log buffer.
-	 * Mark overflow explicitly rather than silently dropping counters. */
+	/* One read-only awk process samples ten proc files every 10 seconds.
+	 * Preserve the old 420-byte limits for core counters. Memory families
+	 * are emitted in complete 180-byte chunks, never silently clipped;
+	 * each PS5 compositor line remains below the 268-byte relay limit. */
 	static const char argv[] = "/usr/bin/awk\0"
-		"function emit() { if (name != \"\") printf(\"guest-sample %s %s%s\\n\", name, line, clipped ? \" [truncated]\" : \"\") } "
+		"function chunk(t) { if (length(line)+length(t)+1 > 180) { "
+			"printf(\"guest-sample %s %s\\n\", name, line); line=\"\" } "
+			"line=line (line == \"\" ? \"\" : \" \") t } "
+		"function emit( i) { if (name == \"\") return; "
+			"if (name ~ /slabinfo$/) for (i=1; i<=10 && slab_name[i]!=\"\"; i++) "
+				"chunk(slab_name[i] \"=\" int(slab_bytes[i]/1024) \"k\"); "
+			"if (name ~ /(meminfo|vmstat|buddyinfo|slabinfo)$/) { "
+				"if (line!=\"\") printf(\"guest-sample %s %s\\n\", name, line); "
+			"} else printf(\"guest-sample %s %s%s\\n\", name, line, clipped ? \" [truncated]\" : \"\") } "
+		"function slab_rank(label, bytes, i, j) { for (i=1; i<=10; i++) "
+			"if (bytes > slab_bytes[i]) { "
+			"for (j=10; j>i; j--) { slab_bytes[j]=slab_bytes[j-1]; slab_name[j]=slab_name[j-1] } "
+			"slab_bytes[i]=bytes; slab_name[i]=substr(label,1,18); break } } "
 		"FNR == 1 { emit(); name=FILENAME; line=\"\"; clipped=0 } "
+		"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemFree:|MemAvailable:|Cached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|Slab:|SUnreclaim:|KernelStack:|PageTables:|Shmem:)$/) "
+			"{ sub(/:$/, \"\", $1); chunk($1 \"=\" $2 \"k\") } next } "
+		"FILENAME ~ /vmstat$/ { if ($1 ~ /^(pgscan_|pgsteal_|allocstall_|workingset_refault|thp_|nr_(dirty|writeback|file_pages|shmem|free_pages)$)/ || "
+			"$1 == \"pgfault\" || $1 == \"pgmajfault\" || "
+			"$1 == \"workingset_activate_file\" || "
+			"$1 == \"compact_stall\" || $1 == \"compact_fail\" || $1 == \"compact_success\") "
+			"chunk($1 \"=\" $2); next } "
+		"FILENAME ~ /buddyinfo$/ { if (FNR > 0) { "
+			"zone=\"node\" $2 \":\" $4 \"=\"; sub(/,/, \"\", zone); "
+			"for (i=5; i<=NF; i++) zone=zone (i==5 ? \"\" : \",\") $i; chunk(zone) } next } "
 		"FILENAME == \"/proc/stat\" && FNR > 1 { next } "
 		"{ text=$0; gsub(/[[:space:]]+/, \"=\", text); "
-		"if (length(line)+length(text)+1 > 420) { clipped=1; next } "
-		"line=line (line == \"\" ? \"\" : \" \") text } END { emit() }\0"
+			"if (length(line)+length(text)+1 > 420) { clipped=1; next } "
+			"line=line (line == \"\" ? \"\" : \" \") text } "
+		"END { emit(); name=\"/proc/slabinfo\"; line=\"\"; "
+			"if ((getline slab_record < name) < 0) line=\"unreadable\"; "
+			"else while ((getline slab_record < name) > 0) { "
+			"split(slab_record, fields, /[[:space:]]+/); "
+			"if (fields[1] == \"#\" || fields[2] !~ /^[0-9]+$/) continue; "
+			"slab_rank(fields[1], fields[2]*fields[4]) } "
+			"emit(); close(name) }\0"
 		"/proc/loadavg\0/proc/pressure/cpu\0/proc/pressure/memory\0"
-		"/proc/stat\0/proc/lkl_quartet\0/proc/lkl_shmem\0";
-	if (!guest_snapshot("sample", "periodic", "/usr/bin/awk", argv, sizeof(argv) - 1, 8))
+		"/proc/stat\0/proc/lkl_quartet\0/proc/lkl_shmem\0"
+		"/proc/meminfo\0/proc/vmstat\0/proc/buddyinfo\0";
+	if (!guest_snapshot("sample", "periodic", "/usr/bin/awk", argv, sizeof(argv) - 1, 11))
 		sampler_disabled = true; /* no accumulating timed-out guest processes */
 }
 static void guest_net_probe_start(void) {
@@ -262,6 +314,133 @@ static void guest_net_probe_start(void) {
 				rc, s.out_linux_errno, s.out_pid);
 	}
 }
+#if PS5WL_PROFILE
+void ps5wl_session_trace_request(void) {
+	if (!profile_guest || !atomic_load_explicit(&core_log_booted, memory_order_acquire) || trace_pid)
+		return;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	uint64_t ns = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+	if (last_trace_ns && ns - last_trace_ns < 300000000000ull)
+		return; /* one bounded trace in a five-minute interval */
+	last_trace_ns = ns;
+	static const char argv[] = "/usr/local/bin/ps5wl-trace\0";
+	struct lkl_ctl_spawn_args a = {
+		.size = sizeof(a), .flags = LKL_SPAWN_F_CONSOLE,
+		.path = "/usr/local/bin/ps5wl-trace", .argv_buf = argv,
+		.argv_len = sizeof(argv) - 1, .argc = 1,
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &a);
+	if (rc < 0 || a.out_linux_errno || a.out_pid <= 0) {
+		wlr_log(WLR_ERROR, "guest-profile: trace unavailable ctl=%d linux_errno=%d pid=%d",
+				rc, a.out_linux_errno, a.out_pid);
+		return;
+	}
+	trace_pid = a.out_pid;
+	guest_output_active = 1;
+	wlr_log(WLR_INFO, "guest-profile: >100ms committed hardware frame; 10s trace pid=%d", trace_pid);
+}
+static void profile_snapshot(void) {
+	struct lkl_ctl_snapshot_args a = {
+		.size = sizeof(a), .kind = LKL_SNAP_CENSUS,
+		.buf = &census_snapshot, .buf_len = sizeof(census_snapshot),
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+	if (rc < 0 || a.out_len < sizeof(census_snapshot.hdr) ||
+			a.out_len > sizeof(census_snapshot) ||
+			census_snapshot.hdr.version != LKL_SNAP_CENSUS_VERSION ||
+			census_snapshot.hdr.entry_size != sizeof(struct lkl_snap_census_task) ||
+			census_snapshot.hdr.count > LKL_SNAP_CENSUS_MAX ||
+			a.out_len < sizeof(census_snapshot.hdr) +
+				census_snapshot.hdr.count * sizeof(struct lkl_snap_census_task)) {
+		wlr_log(WLR_ERROR, "guest-profile: census rc=%d out=%u (bounded; no retry in this poll)", rc, a.out_len);
+		goto other_snapshots; /* PERF and EXT_USER still work if census lease is busy. */
+	}
+	memset(census_group_slots, 0, sizeof(census_group_slots));
+	unsigned groups = 0, blocked = 0, runnable = 0;
+	for (unsigned i = 0; i < census_snapshot.hdr.count; ++i) {
+		const struct lkl_snap_census_task *t = &census_snapshot.hdr.entries[i];
+		if (!t->state) {
+			runnable++;
+			continue;
+		}
+		blocked++;
+		/* Kernel PCs are relative to sleep_base, and zero means not sampled.
+		 * Hash only the three innermost PCs plus exact comm/syscall fields. */
+		unsigned h = (unsigned)t->syscall_number * 2654435761u;
+		for (unsigned c = 0; c < sizeof(t->comm); ++c)
+			h = (h ^ (uint8_t)t->comm[c]) * 16777619u;
+		for (unsigned p = 0; p < 3; ++p)
+			h = (h ^ (uint32_t)t->sleep_pc[p] ^
+				(uint32_t)((uint64_t)t->sleep_pc[p] >> 32)) * 16777619u;
+		for (unsigned probe = 0; probe < 2048; ++probe) {
+			unsigned slot = (h + probe) & 2047;
+			unsigned ref = census_group_slots[slot];
+			if (!ref) {
+				census_group_slots[slot] = ++groups;
+				census_groups[groups - 1] = (struct census_group){ .first = t, .count = 1 };
+				break;
+			}
+			const struct lkl_snap_census_task *k = census_groups[ref - 1].first;
+			if (k->syscall_number == t->syscall_number &&
+					!memcmp(k->comm, t->comm, sizeof(t->comm)) &&
+					!memcmp(k->sleep_pc, t->sleep_pc, 3 * sizeof(t->sleep_pc[0]))) {
+				census_groups[ref - 1].count++;
+				break;
+			}
+		}
+	}
+	wlr_log(WLR_INFO, "guest-profile: census count=%u scanned=%llu overflow=%llu valid=%#x sleep_base=%#llx runnable=%u blocked=%u groups=%u",
+			census_snapshot.hdr.count, (unsigned long long)census_snapshot.hdr.scanned,
+			(unsigned long long)census_snapshot.hdr.overflow, census_snapshot.hdr.valid,
+			(unsigned long long)census_snapshot.hdr.sleep_base, runnable, blocked, groups);
+	for (unsigned rank = 0; rank < 15 && rank < groups; ++rank) {
+		unsigned top = groups;
+		for (unsigned g = 0; g < groups; ++g)
+			if (census_groups[g].count &&
+					(top == groups || census_groups[g].count > census_groups[top].count))
+				top = g;
+		const struct census_group *group = &census_groups[top];
+		const struct lkl_snap_census_task *t = group->first;
+		wlr_log(WLR_INFO, "guest-profile: blocked rank=%u n=%u comm=%.*s syscall=%d state=%#x sleep_pc=%llx,%llx,%llx",
+				rank + 1, group->count, 16, t->comm, t->syscall_number, t->state,
+				(unsigned long long)t->sleep_pc[0], (unsigned long long)t->sleep_pc[1],
+				(unsigned long long)t->sleep_pc[2]);
+		census_groups[top].count = 0;
+	}
+other_snapshots:
+	;
+	struct lkl_snap_ext_user ext = {0};
+	a = (struct lkl_ctl_snapshot_args){
+		.size = sizeof(a), .kind = LKL_SNAP_EXT_USER,
+		.buf = &ext, .buf_len = sizeof(ext),
+	};
+	rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+	if (!rc && a.out_len == sizeof(ext) && ext.version == LKL_SNAP_EXT_USER_VERSION)
+		wlr_log(WLR_INFO, "guest-profile: ext valid=%#x fault_calls=%llu major=%llu wait_tsc=%llu native_ready=%llu/%llu",
+				ext.valid, (unsigned long long)ext.fault_calls,
+				(unsigned long long)ext.fault_major_calls,
+				(unsigned long long)ext.fault_wait_cycles,
+				(unsigned long long)ext.native_ready_hits,
+				(unsigned long long)ext.native_ready_misses);
+	else wlr_log(WLR_ERROR, "guest-profile: ext rc=%d out=%u", rc, a.out_len);
+	struct lkl_snap_perf perf = {0};
+	a = (struct lkl_ctl_snapshot_args){
+		.size = sizeof(a), .kind = LKL_SNAP_PERF,
+		.buf = &perf, .buf_len = sizeof(perf),
+	};
+	rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+	if (!rc && a.out_len == sizeof(perf) && perf.version == LKL_SNAP_PERF_VERSION)
+		wlr_log(WLR_INFO, "guest-profile: perf flags=%#x entries=%llu/%llu/%llu phase_ext_tsc=%llu lease_wait_tsc=%llu linux_tsc=%llu",
+				perf.flags, (unsigned long long)perf.entries[0],
+				(unsigned long long)perf.entries[1], (unsigned long long)perf.entries[2],
+				(unsigned long long)perf.phase_sum[LKL_PERF_EXT],
+				(unsigned long long)perf.phase_sum[LKL_PERF_LEASE_WAIT],
+				(unsigned long long)perf.phase_sum[LKL_PERF_LINUX]);
+	else wlr_log(WLR_ERROR, "guest-profile: perf rc=%d out=%u", rc, a.out_len);
+}
+#endif
+
 void ps5wl_session_log_poll(void) {
 	for (unsigned batch = 0; batch < 32; batch++) {
 		char buf[512];
@@ -324,6 +503,10 @@ void ps5wl_session_log_poll(void) {
 		++guest_log_polls;
 		if (guest_log_polls % 10 == 0 && !sampler_disabled)
 			guest_sample();
+#if PS5WL_PROFILE
+		if (++profile_polls % 60 == 0)
+			profile_snapshot();
+#endif
 		if (login_seen && !quartet_after_login && guest_log_polls - login_poll >= 60) {
 			quartet_after_login = true;
 			quartet_snapshot("login-plus-60s");
@@ -333,6 +516,16 @@ void ps5wl_session_log_poll(void) {
 		/* Capture small proc reports before journalctl and `tail -F` replay
 		 * previous boots into the same destructive stdout console ring. */
 		fbdev_snapshot();
+		/* An installed getty@tty1 link is not proof the VT keyboard works:
+		 * record the live unit, active VT and stock SysRq mask read-only. */
+		static const char input_argv[] = "/bin/sh\0-c\0"
+			"printf 'guest-input sysrq='; cat /proc/sys/kernel/sysrq; "
+			"printf 'guest-input tty0='; test -e /dev/tty0 && echo present || echo missing; "
+			"printf 'guest-input active-vt='; /usr/bin/fgconsole 2>&1; "
+			"printf 'guest-input getty='; /usr/bin/systemctl show getty@tty1.service "
+			"-p LoadState -p UnitFileState -p ActiveState -p SubState -p Result --no-pager; "
+			"/usr/bin/journalctl -b -u getty@tty1.service -n 8 --no-pager\0";
+		guest_snapshot("input", "boot", "/bin/sh", input_argv, sizeof(input_argv) - 1, 3);
 		static const char argv[] = "/usr/bin/journalctl\0--follow\0--no-pager\0"
 			"--lines=0\0--output=short-monotonic\0";
 		struct lkl_ctl_spawn_args s = {
@@ -366,6 +559,22 @@ void ps5wl_session_log_poll(void) {
 			wlr_log(WLR_ERROR, "guest-process: Xorg/SDDM tail unavailable ctl=%d linux_errno=%d pid=%d",
 					rc, xorg.out_linux_errno, xorg.out_pid);
 		}
+#if PS5WL_PROFILE
+		if (profile_guest) {
+			static const char argv[] = "/usr/bin/tail\0--follow=name\0--retry\0"
+				"--lines=+1\0/var/log/ps5wl-bench.log\0/var/log/ps5wl-trace.log\0";
+			struct lkl_ctl_spawn_args bench = {
+				.size = sizeof(bench), .flags = LKL_SPAWN_F_CONSOLE,
+				.path = "/usr/bin/tail", .argv_buf = argv,
+				.argv_len = sizeof(argv) - 1, .argc = 6,
+			};
+			rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &bench);
+			if (!rc && !bench.out_linux_errno && bench.out_pid > 0) {
+				guest_output_active = 1;
+				wlr_log(WLR_INFO, "guest-profile: read-only benchmark/trace log follower pid=%d", bench.out_pid);
+			} else wlr_log(WLR_ERROR, "guest-profile: benchmark log follower ctl=%d linux_errno=%d", rc, bench.out_linux_errno);
+		}
+#endif
 		guest_net_probe_start();
 	}
 	guest_process_drain();
@@ -381,6 +590,20 @@ void ps5wl_session_log_poll(void) {
 			net_probe_pid = 0;
 		}
 	}
+#if PS5WL_PROFILE
+	if (trace_pid > 0) {
+		struct lkl_ctl_wait_args w = {
+			.size = sizeof(w), .pid = trace_pid, .options = 1,
+		};
+		int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
+		if (rc < 0 || w.out_linux_errno || w.out_pid == trace_pid) {
+			wlr_log(rc == 0 && !w.out_linux_errno && !w.out_status ? WLR_INFO : WLR_ERROR,
+				"guest-profile: 10s trace complete ctl=%d linux_errno=%d pid=%d status=%d",
+				rc, w.out_linux_errno, w.out_pid, w.out_status);
+			trace_pid = 0;
+		}
+	}
+#endif
 	if (xorg_exit_seen && !quartet_after_xorg) {
 		quartet_after_xorg = true;
 		quartet_snapshot("after-xorg-exit");
@@ -397,6 +620,12 @@ static int ps5_attach(void *ctx) {
 	guest_log_polls = 0;
 	gpu_stats_polls = 0;
 	net_probe_pid = 0;
+#if PS5WL_PROFILE
+	profile_polls = 0;
+	trace_pid = 0;
+	last_trace_ns = 0;
+	profile_guest = getenv("PS5WL_PROFILE_GUEST") != NULL;
+#endif
 	xorg_exit_match = sigbus_match = login_match = 0;
 	xorg_exit_seen = quartet_after_xorg = quartet_at_end = false;
 	sigbus_seen = quartet_after_sigbus = login_seen = quartet_after_login = false;
@@ -639,6 +868,24 @@ static int ps5_power_button(void *ctx) {
 	return rc;
 }
 
+int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count) {
+	struct lkl_ctl_bridge_args args = {0};
+
+	if ((kind != LKL_INPUT_TOUCHPAD && kind != LKL_INPUT_GAMEPAD) ||
+			events == NULL || count == 0 || count > LKL_INPUT_BATCH_MAX)
+		return -EINVAL;
+	args.size = sizeof(args);
+	args.action = LKL_BRIDGE_A_INPUT;
+	args.input_kind = kind;
+	args.input_n = count;
+	for (unsigned i = 0; i < count; ++i) {
+		args.input[i].type = events[i].type;
+		args.input[i].code = events[i].code;
+		args.input[i].value = events[i].value;
+	}
+	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
+}
+
 static int ps5_guest_state(void *ctx) {
 	struct lkl_ctl_state_args args;
 	int rc;
@@ -692,7 +939,6 @@ int ps5wl_session_halt_boot_once(void) {
 }
 
 static int ps5_detach(void *ctx) {
-	ps5_guest_clock_set_origin(0);
 	struct lkl_ctl_detach_args args;
 	int rc;
 
@@ -704,6 +950,7 @@ static int ps5_detach(void *ctx) {
 	ps5wl_session_log_poll(); /* capture shutdown printk before DETACH restores native syscalls */
 	atomic_store_explicit(&core_log_ready, false, memory_order_release);
 	rc = ps5wl_core_ctl(LKL_CTL_DETACH, &args);     /* the core hands the loader's clone vector back */
+	ps5_guest_clock_set_origin(0);
 	if (rc < 0)
 		return rc;
 	return ml_detach() == 0 ? 0 : -EIO;

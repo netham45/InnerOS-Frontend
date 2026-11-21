@@ -32,7 +32,7 @@ struct ps5wl_key_event {
 	bool core_focused;      /* the focused toplevel is the Linux guest's display surface */
 };
 
-/* Called for PRESSES only; releases are always delivered to the client. */
+/* Called for presses only; paired release filtering belongs to the compositor. */
 enum ps5wl_key_action ps5wl_key_route(const struct ps5wl_key_event *event);
 
 #endif

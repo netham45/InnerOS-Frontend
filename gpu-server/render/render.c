@@ -2,6 +2,7 @@
 #include "wire.h"
 #include "gpud_core.h"
 #include "unix_listener.h"
+#include "thread_profile.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -50,6 +51,19 @@ static struct {
     atomic_bool accept_done;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 } server = { .lock = PTHREAD_MUTEX_INITIALIZER, .listener = -1, .wake = { -1, -1 } };
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+static ssize_t profiled_recv(struct gpud_profile *profile, struct gpud_wire *wire,
+                             void *buf, size_t size, int *fds, unsigned *count)
+{
+    struct gpud_profile_stamp start = gpud_profile_now();
+    ssize_t n = gpud_wire_recv(wire, buf, size, fds, count);
+    struct gpud_profile_stamp end = gpud_profile_now();
+    gpud_profile_add(profile, GPUD_RECV, start, end);
+    profile->read_wall_ns += end.wall_ns - start.wall_ns;
+    profile->read_cpu_ns += end.cpu_ns - start.cpu_ns;
+    return n;
+}
+#endif
 
 static void retire(void *opaque, uint32_t ring, uint64_t fence)
 {
@@ -74,12 +88,16 @@ static bool context_init(struct context *ctx, const struct render_context_op_ini
     return ctx->core_id != 0;
 }
 
-static bool context_dispatch(struct context *ctx)
+static bool context_dispatch(struct context *ctx, struct gpud_profile *profile)
 {
     union render_context_op_request req;
     int fds[GPUD_RENDER_MAX_FDS];
     unsigned count;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    ssize_t n = profiled_recv(profile, &ctx->wire, &req, sizeof(req), fds, &count);
+#else
     ssize_t n = gpud_wire_recv(&ctx->wire, &req, sizeof(req), fds, &count);
+#endif
     if (n < (ssize_t)sizeof(req.header)) {
         for (unsigned i = 0; i < count; i++) close(fds[i]);
         return false;
@@ -138,8 +156,13 @@ static bool context_dispatch(struct context *ctx)
                 if (!cmd) break;
                 memcpy(cmd, req.submit_cmd.cmd, sizeof(req.submit_cmd.cmd));
                 unsigned extra_count;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+                ssize_t extra = profiled_recv(profile, &ctx->wire, (char *)cmd + sizeof(req.submit_cmd.cmd),
+                                              req.submit_cmd.size - sizeof(req.submit_cmd.cmd), fds, &extra_count);
+#else
                 ssize_t extra = gpud_wire_recv(&ctx->wire, (char *)cmd + sizeof(req.submit_cmd.cmd),
                                                req.submit_cmd.size - sizeof(req.submit_cmd.cmd), fds, &extra_count);
+#endif
                 for (unsigned i = 0; i < extra_count; i++) close(fds[i]);
                 if (extra != (ssize_t)(req.submit_cmd.size - sizeof(req.submit_cmd.cmd)) || extra_count) {
                     free(cmd);
@@ -160,7 +183,27 @@ static bool context_dispatch(struct context *ctx)
 static void *context_run(void *arg)
 {
     struct context *ctx = arg;
-    while (context_dispatch(ctx)) {}
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    struct gpud_profile profile;
+    gpud_profile_init(&profile, "gpud-context");
+    for (;;) {
+        struct pollfd ready = { .fd = ctx->wire.fd, .events = POLLIN };
+        struct gpud_profile_stamp begin = gpud_profile_now();
+        int rc = poll(&ready, 1, 15000);
+        gpud_profile_add(&profile, GPUD_POLL, begin, gpud_profile_now());
+        gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) { if (!rc) continue; break; }
+        begin = gpud_profile_now();
+        uint64_t read_wall = profile.read_wall_ns, read_cpu = profile.read_cpu_ns;
+        bool ok = context_dispatch(ctx, &profile);
+        gpud_profile_work(&profile, begin, gpud_profile_now(), read_wall, read_cpu);
+        if (!ok) break;
+    }
+    gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
+#else
+    while (context_dispatch(ctx, NULL)) {}
+#endif
     if (ctx->core_id) gpud_core_context_destroy(ctx->core_id);
     if (ctx->timelines) munmap(ctx->timelines, ctx->timeline_size);
     while (ctx->resources) {
@@ -215,12 +258,16 @@ fail:
     return gpud_wire_send(&client->wire, &reply, sizeof(reply), NULL, 0);
 }
 
-static bool client_dispatch(struct client *client)
+static bool client_dispatch(struct client *client, struct gpud_profile *profile)
 {
     union { union render_client_op_request upstream; struct gpud_render_capset_request capset; } req;
     int fds[GPUD_RENDER_MAX_FDS];
     unsigned count;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    ssize_t n = profiled_recv(profile, &client->wire, &req, sizeof(req), fds, &count);
+#else
     ssize_t n = gpud_wire_recv(&client->wire, &req, sizeof(req), fds, &count);
+#endif
     for (unsigned i = 0; i < count; i++) close(fds[i]);
     if (n < (ssize_t)sizeof(req.upstream.header) || count) return false;
     if (req.upstream.header.op == RENDER_CLIENT_OP_INIT) {
@@ -263,7 +310,27 @@ static bool client_dispatch(struct client *client)
 static void *client_run(void *arg)
 {
     struct client *client = arg;
-    while (client_dispatch(client)) {}
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    struct gpud_profile profile;
+    gpud_profile_init(&profile, "gpud-control");
+    for (;;) {
+        struct pollfd ready = { .fd = client->wire.fd, .events = POLLIN };
+        struct gpud_profile_stamp begin = gpud_profile_now();
+        int rc = poll(&ready, 1, 15000);
+        gpud_profile_add(&profile, GPUD_POLL, begin, gpud_profile_now());
+        gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) { if (!rc) continue; break; }
+        begin = gpud_profile_now();
+        uint64_t read_wall = profile.read_wall_ns, read_cpu = profile.read_cpu_ns;
+        bool ok = client_dispatch(client, &profile);
+        gpud_profile_work(&profile, begin, gpud_profile_now(), read_wall, read_cpu);
+        if (!ok) break;
+    }
+    gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
+#else
+    while (client_dispatch(client, NULL)) {}
+#endif
     while (client->contexts) destroy_context(&client->contexts);
     shutdown(client->wire.fd, SHUT_RDWR);
     atomic_store(&client->done, true);
@@ -286,12 +353,24 @@ static void reap_clients(bool all)
 static void *accept_run(void *unused)
 {
     (void)unused;
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    struct gpud_profile profile;
+    gpud_profile_init(&profile, "gpud-accept");
+#endif
     for (;;) {
         struct pollfd ready[2] = {
             { .fd = server.listener, .events = POLLIN },
             { .fd = server.wake[0], .events = POLLIN },
         };
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+        struct gpud_profile_stamp begin = gpud_profile_now();
+        int result = poll(ready, 2, 15000);
+        gpud_profile_add(&profile, GPUD_POLL, begin, gpud_profile_now());
+        gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
+        if (!result) continue;
+#else
         int result = poll(ready, 2, -1);
+#endif
         if (result < 0) { if (errno == EINTR) continue; break; }
         if (ready[1].revents || (ready[0].revents & (POLLERR | POLLHUP | POLLNVAL))) break;
         if (!(ready[0].revents & POLLIN)) continue;
@@ -316,6 +395,9 @@ static void *accept_run(void *unused)
         server.clients = client;
         pthread_mutex_unlock(&server.lock);
     }
+#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
+    gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
+#endif
     atomic_store(&server.accept_done, true);
     return NULL;
 }

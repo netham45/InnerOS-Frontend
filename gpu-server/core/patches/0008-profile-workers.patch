@@ -1,0 +1,165 @@
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -12,6 +12,7 @@
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+ 
+ #include "vkr_context.h"
++#include "thread_profile.h"
+ 
+ static inline void *
+ get_resource_pointer(const struct vkr_resource *res, size_t offset)
+@@ -249,6 +250,11 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++   struct gpud_profile profile;
++   static const char *const labels[] = { "cond", "spin", "dispatch" };
++   gpud_profile_init_reasons(&profile, thread_name, labels);
++#endif
+    if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
+ #ifdef DEBUG
+       /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
+@@ -263,6 +269,10 @@
+    uint32_t relax_iter = 0;
+    int ret = 0;
+    while (ring->started) {
++      uint64_t loop_now = vkr_ring_now();
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++      gpud_profile_report(&profile, loop_now, 0);
++#endif
+       bool wait = false;
+-      if (vkr_ring_now() >= last_submit + ring->idle_timeout) {
++      if (loop_now >= last_submit + ring->idle_timeout) {
+          ring->pending_notify = false;
+@@ -276,8 +285,20 @@
+          TRACE_SCOPE("ring idle");
+ 
+          mtx_lock(&ring->mutex);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         struct gpud_profile_stamp idle_start = gpud_profile_now();
++         if (ring->started && !ring->pending_notify) {
++            struct timespec deadline;
++            clock_gettime(CLOCK_REALTIME, &deadline);
++            deadline.tv_sec += 15;
++            cnd_timedwait(&ring->cond, &ring->mutex, &deadline);
++         }
++         gpud_profile_add(&profile, GPUD_POLL, idle_start, gpud_profile_now());
++         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
++#else
+          if (ring->started && !ring->pending_notify)
+             cnd_wait(&ring->cond, &ring->mutex);
++#endif
+          vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          mtx_unlock(&ring->mutex);
+ 
+@@ -300,7 +321,14 @@
+          const uint32_t ring_head = ring->buffer.cur;
+          vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
+ 
+-         if (!vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         struct gpud_profile_stamp dispatch_start = gpud_profile_now();
++#endif
++         bool submitted = vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         gpud_profile_add(&profile, GPUD_WORK, dispatch_start, gpud_profile_now());
++#endif
++         if (!submitted) {
+             ret = -EINVAL;
+             break;
+          }
+@@ -324,10 +352,19 @@
+             }
+          }
+ 
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         struct gpud_profile_stamp spin_start = gpud_profile_now();
++#endif
+          vkr_ring_relax(&relax_iter);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         gpud_profile_add(&profile, GPUD_RECV, spin_start, gpud_profile_now());
++#endif
+       }
+    }
+ 
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++   gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
++#endif
+    if (ret < 0) {
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
+       vkr_context_on_ring_fatal(ctx);
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -11,6 +11,7 @@
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
+ #include "gpud_limits.h"
++#include "thread_profile.h"
+ 
+ static struct vkr_queue_sync *
+ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+@@ -167,11 +168,27 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++   struct gpud_profile profile;
++   static const char *const labels[] = { "cond", "fence", "retire" };
++   gpud_profile_init_reasons(&profile, thread_name, labels);
++#endif
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+-      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join)
++      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join) {
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         struct timespec deadline;
++         clock_gettime(CLOCK_REALTIME, &deadline);
++         deadline.tv_sec += 15;
++         struct gpud_profile_stamp idle_start = gpud_profile_now();
++         cnd_timedwait(&queue->sync_thread.cond, &queue->sync_thread.mutex, &deadline);
++         gpud_profile_add(&profile, GPUD_POLL, idle_start, gpud_profile_now());
++         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
++#else
+          cnd_wait(&queue->sync_thread.cond, &queue->sync_thread.mutex);
++#endif
++      }
+ 
+       if (queue->sync_thread.join)
+          break;
+@@ -187,8 +204,15 @@
+       } else {
+          vkr_log("sync-trace wait-begin ctx=%u ring=%u fence=%" PRIu64,
+                  ctx->ctx_id, sync->ring_idx, sync->fence_id);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         struct gpud_profile_stamp fence_start = gpud_profile_now();
++#endif
+          result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
+                                     ns_per_sec * 3);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         gpud_profile_add(&profile, GPUD_RECV, fence_start, gpud_profile_now());
++         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
++#endif
+       }
+       vkr_log("sync-trace wait-end ctx=%u ring=%u fence=%" PRIu64
+               " result=%d", ctx->ctx_id, sync->ring_idx, sync->fence_id, result);
+@@ -200,9 +224,18 @@
+ 
+       list_del(&sync->head);
+ 
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++      struct gpud_profile_stamp retire_start = gpud_profile_now();
++#endif
+       vkr_queue_sync_retire(queue, sync);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++      gpud_profile_add(&profile, GPUD_WORK, retire_start, gpud_profile_now());
++#endif
+    }
+    mtx_unlock(&queue->sync_thread.mutex);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++   gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
++#endif
+ 
+    return 0;
+ }

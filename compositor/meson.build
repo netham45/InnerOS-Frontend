@@ -21,10 +21,15 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_LOG_PORT=' + get_option('console_log_port').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_VIDEOOUT_ONLY=' + (get_option('videoout_only') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_POWER=' + (get_option('power') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_PROFILE=' + (get_option('profile') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_RENDERER_DEFAULT="' + get_option('ps5_renderer') + '"', language: 'c')
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
+    'src/backend/ps5/pad_events.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c']
+  if get_option('profile')
+    sources += ['src/backend/ps5/profile_stats.c']
+  endif
   if get_option('console_test_seconds') > 0
     sources += ['src/backend/ps5/fault.c']
     add_project_arguments('-fno-omit-frame-pointer', language: 'c')
@@ -126,6 +131,17 @@ if not meson.is_cross_build()
   guest_clock_test = executable('guest-clock-test',
     ['tests/guest_clock.c', 'src/backend/ps5/guest_clock.c'])
   test('guest-clock', guest_clock_test)
+  pad_events_test = executable('pad-events-test',
+    ['tests/pad_events.c', 'src/backend/ps5/pad_events.c'])
+  test('ps5-pad-events', pad_events_test)
+  profile_stats_test = executable('profile-stats-test',
+    ['tests/profile_stats.c', 'src/backend/ps5/profile_stats.c'])
+  test('ps5-profile-stats', profile_stats_test)
+  thread_profile_test = executable('thread-profile-test', 'tests/profile_thread.c',
+    include_directories: include_directories('../common/ps5log'))
+  test('ps5-profile-thread', thread_profile_test)
+  keyboard_state_test = executable('keyboard-state-test', 'tests/keyboard-state.c')
+  test('keyboard-state', keyboard_state_test)
   prompt_test = executable('quitprompt-test', ['tests/quitprompt.c', 'src/quitprompt.c'],
     dependencies: [wlroots, wayland_server, xkbcommon])
   test('quitprompt', prompt_test)

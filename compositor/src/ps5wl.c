@@ -41,6 +41,7 @@
 #include <stdarg.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include "audio/audio.h"
+#include "backend/ps5/keyboard_state.h"
 #include "keyroute.h"
 #include "quitprompt.h"
 #include "session.h"
@@ -48,6 +49,8 @@
 #ifdef PS5WL_PS5
 #include "backend/ps5/ps5.h"
 #include "backend/ps5/guest_clock.h"
+#include "backend/ps5/pad_events.h"
+#include <drm_fourcc.h>
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
 #include "kernel_copy_sync.h"
@@ -95,6 +98,7 @@ struct tinywl_server {
 	struct wlr_seat *seat;
 	struct wl_listener new_input;
 	struct wl_listener request_cursor;
+	struct wl_listener keyboard_focus_change;
 	struct wl_listener pointer_focus_change;
 	struct wl_listener request_set_selection;
 	struct wl_list keyboards;
@@ -124,6 +128,7 @@ struct tinywl_server {
 	long session_start_normal_deadline;
 	struct wl_event_source *guest_log_timer; /* drains the guest's core ring without blocking BOOT's worker */
 	bool session_quit_pending, session_quit_force;
+	bool pad_input_booted; /* set only by the main-loop completion of async BOOT */
 #endif
 	struct ps5wl_quit_prompt *quit_prompt;
 	const char *core_app_id;    /* xdg app_id of the guest's display surface */
@@ -170,6 +175,8 @@ struct tinywl_keyboard {
 	struct wl_list link;
 	struct tinywl_server *server;
 	struct wlr_keyboard *wlr_keyboard;
+	struct ps5wl_key_state delivered;
+	struct xkb_state *delivered_xkb;
 
 	struct wl_listener modifiers;
 	struct wl_listener key;
@@ -180,6 +187,58 @@ static bool is_core_toplevel(const struct tinywl_toplevel *toplevel) {
 	const char *app_id = toplevel->xdg_toplevel->app_id;
 	const char *core_app_id = toplevel->server->core_app_id;
 	return app_id != NULL && core_app_id != NULL && strcmp(app_id, core_app_id) == 0;
+}
+
+static struct wlr_keyboard_modifiers delivered_modifiers(struct tinywl_keyboard *keyboard) {
+	struct wlr_keyboard_modifiers mods = {0};
+	if (keyboard->delivered_xkb == NULL) return mods;
+	mods.depressed = xkb_state_serialize_mods(keyboard->delivered_xkb, XKB_STATE_MODS_DEPRESSED);
+	mods.latched = xkb_state_serialize_mods(keyboard->delivered_xkb, XKB_STATE_MODS_LATCHED);
+	mods.locked = xkb_state_serialize_mods(keyboard->delivered_xkb, XKB_STATE_MODS_LOCKED);
+	mods.group = xkb_state_serialize_layout(keyboard->delivered_xkb, XKB_STATE_LAYOUT_EFFECTIVE);
+	return mods;
+}
+
+static void keyboard_deliver_release(void *data, uint32_t code) {
+	struct tinywl_keyboard *keyboard = data;
+	struct wlr_seat *seat = keyboard->server->seat;
+	wlr_seat_set_keyboard(seat, keyboard->wlr_keyboard);
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+#ifdef PS5WL_PS5
+	ps5_guest_clock_from_host_timespec(&ts);
+#endif
+	uint32_t time_ms = (uint32_t)((uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+	wlr_seat_keyboard_notify_key(seat, time_ms, code, WL_KEYBOARD_KEY_STATE_RELEASED);
+	if (keyboard->delivered_xkb)
+		xkb_state_update_key(keyboard->delivered_xkb, code + 8, XKB_KEY_UP);
+}
+
+static void keyboard_release_all(struct tinywl_server *server) {
+	struct tinywl_keyboard *keyboard;
+	wl_list_for_each(keyboard, &server->keyboards, link) {
+		ps5wl_key_state_release_all(&keyboard->delivered, keyboard_deliver_release, keyboard);
+		struct wlr_keyboard_modifiers mods = delivered_modifiers(keyboard);
+		if (server->seat->keyboard_state.keyboard == keyboard->wlr_keyboard)
+			wlr_seat_keyboard_notify_modifiers(server->seat, &mods);
+	}
+}
+
+static void keyboard_discard_release(void *data, uint32_t code) {
+	struct tinywl_keyboard *keyboard = data;
+	if (keyboard->delivered_xkb)
+		xkb_state_update_key(keyboard->delivered_xkb, code + 8, XKB_KEY_UP);
+}
+
+static void keyboard_focus_changed(struct wl_listener *listener, void *data) {
+	struct tinywl_server *server = wl_container_of(listener, server, keyboard_focus_change);
+	struct wlr_seat_keyboard_focus_change_event *event = data;
+	if (event->old_surface == event->new_surface) return;
+	/* An unmap can clear focus outside focus_toplevel. The old client has
+	 * already received leave; never send its releases to the new client. */
+	struct tinywl_keyboard *keyboard;
+	wl_list_for_each(keyboard, &server->keyboards, link)
+		ps5wl_key_state_release_all(&keyboard->delivered, keyboard_discard_release, keyboard);
 }
 
 static void focus_toplevel(struct tinywl_toplevel *toplevel) {
@@ -212,6 +271,7 @@ static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 		/* Don't re-focus an already focused surface. */
 		return;
 	}
+	if (prev_surface) keyboard_release_all(server);
 	if (prev_surface) {
 		/*
 		 * Deactivate the previously focused surface. This lets the client know
@@ -240,8 +300,14 @@ static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 	 * clients without additional work on your part.
 	 */
 	if (keyboard != NULL) {
-		wlr_seat_keyboard_notify_enter(seat, surface,
-			keyboard->keycodes, keyboard->num_keycodes, &keyboard->modifiers);
+		/* The new client must not inherit an old client's physical downs. */
+		struct tinywl_keyboard *entry;
+		struct wlr_keyboard_modifiers mods = keyboard->modifiers;
+		wl_list_for_each(entry, &server->keyboards, link)
+			if (entry->wlr_keyboard == keyboard &&
+					ps5wl_key_state_suppressed(&entry->delivered))
+				mods = delivered_modifiers(entry);
+		wlr_seat_keyboard_notify_enter(seat, surface, NULL, 0, &mods);
 	}
 }
 
@@ -258,9 +324,13 @@ static void keyboard_handle_modifiers(
 	 * wlr_seat handles this transparently.
 	 */
 	wlr_seat_set_keyboard(keyboard->server->seat, keyboard->wlr_keyboard);
-	/* Send modifiers to the client. */
+	/* wlroots also updates XKB for swallowed keys after their event. */
+	struct wlr_keyboard_modifiers mods = delivered_modifiers(keyboard);
+	bool modal = keyboard->server->quit_prompt &&
+		ps5wl_quit_prompt_visible(keyboard->server->quit_prompt);
 	wlr_seat_keyboard_notify_modifiers(keyboard->server->seat,
-		&keyboard->wlr_keyboard->modifiers);
+		modal || ps5wl_key_state_suppressed(&keyboard->delivered) ?
+			&mods : &keyboard->wlr_keyboard->modifiers);
 }
 
 /* Quit means ending the guest session first (power button, bounded wait, HALT, detach) and only then the compositor.  Without
@@ -294,6 +364,7 @@ static void session_done(void *data, bool clean) {
 	struct tinywl_server *server = data;
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	server->pad_input_booted = false;
 	if (server->guest_log_timer != NULL) {
 		wl_event_source_remove(server->guest_log_timer);
 		server->guest_log_timer = NULL;
@@ -315,6 +386,8 @@ static void session_start_finished(void *data, int result) {
 		ps5wl_session_destroy(server->session);
 		server->session = NULL;
 	}
+	if (result == 0 && server->session != NULL)
+		server->pad_input_booted = true;
 	if (result == 0 && server->session != NULL)
 		ps5wl_session_log_booted();
 	if (deferred_exit) {
@@ -340,6 +413,7 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 		return;
 	}
 	wlr_log(WLR_INFO, "quit prompt shown");
+	keyboard_release_all(server);
 	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL);
 }
 
@@ -374,10 +448,35 @@ static bool focused_is_core(struct tinywl_server *server) {
 	return toplevel != NULL && toplevel->app_id != NULL && strcmp(toplevel->app_id, server->core_app_id) == 0;
 }
 
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+static bool ps5_pad_guest_ready(void *data) {
+	struct tinywl_server *server = data;
+	return server->pad_input_booted && server->session != NULL &&
+		ps5wl_session_state(server->session) == PS5WL_SESSION_RUNNING &&
+		!quit_prompt_modal(server) && focused_is_core(server);
+}
+
+static int ps5_pad_guest_input(void *data, unsigned kind,
+		const struct ps5wl_pad_event *events, unsigned count) {
+	struct tinywl_server *server = data;
+	if (!server->pad_input_booted || server->session == NULL ||
+			ps5wl_session_state(server->session) != PS5WL_SESSION_RUNNING)
+		return -ENXIO;
+	return ps5wl_session_post_input(kind, events, count);
+}
+#endif
+
 static uint32_t key_mods(uint32_t wlr_modifiers) {
 	return ((wlr_modifiers & WLR_MODIFIER_CTRL) ? KR_MOD_CTRL : 0) |
 		((wlr_modifiers & WLR_MODIFIER_ALT) ? KR_MOD_ALT : 0) |
 		((wlr_modifiers & WLR_MODIFIER_LOGO) ? KR_MOD_LOGO : 0);
+}
+
+static uint32_t delivered_key_mods(struct tinywl_keyboard *keyboard) {
+	struct xkb_state *state = keyboard->delivered_xkb;
+	return (xkb_state_mod_name_is_active(state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0 ? KR_MOD_CTRL : 0) |
+		(xkb_state_mod_name_is_active(state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0 ? KR_MOD_ALT : 0) |
+		(xkb_state_mod_name_is_active(state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0 ? KR_MOD_LOGO : 0);
 }
 
 static void keyboard_handle_key(
@@ -400,7 +499,8 @@ static void keyboard_handle_key(
 	uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
 
 	if (server->quit_prompt != NULL && ps5wl_quit_prompt_visible(server->quit_prompt)) {
-		/* Modal: the prompt owns the keyboard until it is answered; presses answer it, releases are dropped. */
+		/* Modal presses answer the prompt; a client down still requires its
+		 * paired release even if the prompt became visible mid-event. */
 		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 			enum ps5wl_prompt_key answer = PS5WL_PROMPT_NONE;
 
@@ -416,12 +516,17 @@ static void keyboard_handle_key(
 				ps5wl_quit_prompt_hide(server->quit_prompt);
 			}
 		}
+		/* An answer may hide the modal; its key still belongs to the prompt. */
+		if (ps5wl_key_state_route(&keyboard->delivered, event->keycode,
+				event->state == WL_KEYBOARD_KEY_STATE_PRESSED, true))
+			keyboard_deliver_release(keyboard, event->keycode);
 		return;
 	}
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		for (int i = 0; i < nsyms && !handled; i++) {
 			struct ps5wl_key_event route = {
-				.mods = key_mods(modifiers),
+				.mods = ps5wl_key_state_suppressed(&keyboard->delivered) ?
+					delivered_key_mods(keyboard) : key_mods(modifiers),
 				.keysym = syms[i],
 				.keycode = event->keycode,
 				.toplevels = wl_list_length(&server->toplevels),
@@ -446,12 +551,23 @@ static void keyboard_handle_key(
 			}
 		}
 	}
+#ifdef PS5WL_PS5
+	if ((event->keycode == 60 || event->keycode == 99) &&
+			(modifiers & WLR_MODIFIER_ALT))
+		ps5log("input route Alt+%s evdev=%u state=%u handled=%u guest_focus=%u",
+			event->keycode == 99 ? "SysRq" : "F2", event->keycode,
+			event->state, handled, focused_is_core(server));
+#endif
 
-	if (!handled) {
-		/* Otherwise, we pass it along to the client. */
+	if (ps5wl_key_state_route(&keyboard->delivered, event->keycode,
+			event->state == WL_KEYBOARD_KEY_STATE_PRESSED,
+			handled || seat->keyboard_state.focused_surface == NULL)) {
 		wlr_seat_set_keyboard(seat, keyboard->wlr_keyboard);
 		wlr_seat_keyboard_notify_key(seat, event->time_msec,
 			event->keycode, event->state);
+		if (keyboard->delivered_xkb)
+			xkb_state_update_key(keyboard->delivered_xkb, keycode,
+				event->state == WL_KEYBOARD_KEY_STATE_PRESSED ? XKB_KEY_DOWN : XKB_KEY_UP);
 	}
 }
 
@@ -462,10 +578,16 @@ static void keyboard_handle_destroy(struct wl_listener *listener, void *data) {
 	 */
 	struct tinywl_keyboard *keyboard =
 		wl_container_of(listener, keyboard, destroy);
+	ps5wl_key_state_release_all(&keyboard->delivered, keyboard_deliver_release, keyboard);
+	if (keyboard->server->seat->keyboard_state.keyboard == keyboard->wlr_keyboard) {
+		struct wlr_keyboard_modifiers mods = delivered_modifiers(keyboard);
+		wlr_seat_keyboard_notify_modifiers(keyboard->server->seat, &mods);
+	}
 	wl_list_remove(&keyboard->modifiers.link);
 	wl_list_remove(&keyboard->key.link);
 	wl_list_remove(&keyboard->destroy.link);
 	wl_list_remove(&keyboard->link);
+	xkb_state_unref(keyboard->delivered_xkb);
 	free(keyboard);
 }
 
@@ -512,6 +634,16 @@ static void server_new_keyboard(struct tinywl_server *server,
 #endif
 	if (!keymap || !wlr_keyboard_set_keymap(wlr_keyboard, keymap)) {
 		wlr_log(WLR_ERROR, "Failed to initialize keyboard keymap");
+#ifdef PS5WL_PS5
+		ps5_safety_close();
+		ps5_process_exit(1);
+#else
+		exit(EXIT_FAILURE);
+#endif
+	}
+	keyboard->delivered_xkb = xkb_state_new(wlr_keyboard->keymap);
+	if (!keyboard->delivered_xkb) {
+		wlr_log(WLR_ERROR, "Failed to initialize delivered keyboard XKB state");
 #ifdef PS5WL_PS5
 		ps5_safety_close();
 		ps5_process_exit(1);
@@ -1023,6 +1155,12 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
 	wlr_output_state_set_enabled(&state, true);
+#ifdef PS5WL_PS5
+	/* VideoOut's registered format scans out R,G,B,X bytes: request XBGR
+	 * rather than wlroots' XRGB default (B,G,R,X bytes) for both RADV
+	 * host-memory render targets and the pixman fallback. */
+	wlr_output_state_set_render_format(&state, DRM_FORMAT_XBGR8888);
+#endif
 
 	/* Some backends don't have modes. DRM+KMS does, and we need to set a mode
 	 * before we can use the output. The mode is a tuple of (width, height,
@@ -1542,6 +1680,10 @@ static int compositor_main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
 	{
 		struct ps5_input_hooks hooks = { .quit_request = quit_prompt_request, .modal = quit_prompt_modal, .data = &server };
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+		hooks.guest_ready = ps5_pad_guest_ready;
+		hooks.guest_input = ps5_pad_guest_input;
+#endif
 		ps5_input_set_hooks(&hooks);
 	}
 	server.backend = ps5_backend_create(server.wl_display);
@@ -1750,6 +1892,9 @@ static int compositor_main(int argc, char *argv[]) {
 	server.new_input.notify = server_new_input;
 	wl_signal_add(&server.backend->events.new_input, &server.new_input);
 	server.seat = wlr_seat_create(server.wl_display, "seat0");
+	server.keyboard_focus_change.notify = keyboard_focus_changed;
+	wl_signal_add(&server.seat->keyboard_state.events.focus_change,
+		&server.keyboard_focus_change);
 	server.request_cursor.notify = seat_request_cursor;
 	wl_signal_add(&server.seat->events.request_set_cursor,
 			&server.request_cursor);
@@ -1912,6 +2057,7 @@ setenv("WAYLAND_DISPLAY", socket, true);
 
 	wl_list_remove(&server.new_input.link);
 	wl_list_remove(&server.request_cursor.link);
+	wl_list_remove(&server.keyboard_focus_change.link);
 	wl_list_remove(&server.pointer_focus_change.link);
 	wl_list_remove(&server.new_constraint.link);
 	if (server.active_constraint != NULL) {

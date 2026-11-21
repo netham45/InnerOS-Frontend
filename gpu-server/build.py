@@ -21,6 +21,11 @@ def main():
     p.add_argument('target', choices=['host', 'ps5'])
     p.add_argument('--sanitize', action='store_true')
     a = p.parse_args()
+    profile = os.environ.get('PS5WL_PROFILE', '0')
+    if profile not in ('0', '1'):
+        p.error('PS5WL_PROFILE must be 0 or 1')
+    if profile == '1' and a.target != 'ps5':
+        p.error('PS5WL_PROFILE=1 requires the ps5 target')
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
         p.error('run through env/run')
     pin = next(x for x in json.loads((ROOT/'deps/versions.lock.json').read_text())['dependencies'] if x['name']=='virglrenderer')
@@ -47,12 +52,20 @@ def main():
     build = BASE/(a.target + ('-sanitize' if a.sanitize else ''))
     prefix = ROOT/'build/ps5/sysroot' if a.target == 'ps5' else build/'install'
     options = ['-Dvkr_source='+str(src), '--prefix='+str(prefix)]
+    options += ['-Dps5_profile=' + ('true' if profile == '1' else 'false')]
     if a.sanitize:
         options += ['-Db_sanitize=address,undefined','-Db_lundef=false']
     if a.target == 'ps5':
         run(ROOT/'cross/bootstrap-compat.sh')
         options += ['--cross-file='+str(ROOT/'build/ps5/cross.ini')]
-    run('meson','setup',build,ROOT/'gpu-server',*(['--reconfigure'] if (build/'build.ninja').exists() else []),*options)
+    option_schema = hashlib.sha256((ROOT/'gpu-server/meson_options.txt').read_bytes()).hexdigest()
+    option_stamp = build/'.ps5wl-option-schema'
+    if (build/'build.ninja').exists():
+        setup_mode = ['--reconfigure', '--clearcache'] if option_stamp.exists() and option_stamp.read_text() == option_schema else ['--wipe']
+    else:
+        setup_mode = []
+    run('meson','setup',build,ROOT/'gpu-server',*setup_mode,*options)
+    option_stamp.write_text(option_schema)
     run('meson','compile','-C',build,'-j',os.environ.get('JOBS','8'))
     run('meson','install','-C',build,'--no-rebuild')
 

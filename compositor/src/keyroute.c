@@ -16,9 +16,9 @@ enum ps5wl_key_action ps5wl_key_route(const struct ps5wl_key_event *event) {
 	}
 
 	if (event->keysym == XKB_KEY_F1 || event->keysym == XKB_KEY_Tab) {
-		/* Logo+Tab is what the DualSense Options key sends; it is the only focus switch a pad has, so it stays the
-		 * compositor's.  Alt+F1/Alt+Tab belong to the guest (Linux VT switching, window managers) while its surface has
-		 * focus. */
+		/* The keyboard's Logo+Tab changes compositor focus; the pad's
+		 * Options is BTN_START on the guest's gamepad, never a keyboard
+		 * shortcut. Alt+F1/Alt+Tab belong to the guest while it is focused. */
 		const bool compositor_combo = logo || (alt && !event->core_focused);
 		if (compositor_combo && event->toplevels >= 2) {
 			return PS5WL_KEY_CYCLE_FOCUS;

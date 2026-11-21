@@ -1,10 +1,18 @@
 /* VideoOut backend. Tile addressing is an altered scalar implementation of
  * SDL release-2.30.x-ps5 src/video/ps5/SDL_ps5tilemap.c:45-70,
  * Copyright (C) 2026 John Törnblom. See LICENSE.SDL. */
+#if PS5WL_PROFILE
+#include "profile_stats.h"
+#include "thread_profile.h"
+#endif
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+#include "../../session_ops.h"
+#endif
 #include "ps5.h"
 #include "guest_clock.h"
 #include "ps5log.h"
 #include "power.h"
+#include "color.h"
 #include <drm_fourcc.h>
 #include <sys/event.h>
 #include "tiling.h"
@@ -65,10 +73,51 @@ struct ps5_backend {
  atomic_bool stopping;
  unsigned next, pending_index, displayed, commit_seq;
  uint64_t flips, composites;
+#if PS5WL_PROFILE
+ uint64_t profile_prev_flip_ns, profile_prev_scene_ns, profile_window_ns;
+ struct ps5wl_profile_stats profile_flips, profile_scenes, profile_input;
+ struct gpud_profile profile_main;
+ struct gpud_profile_stamp profile_last_main;
+#endif
  struct timespec first_flip;
  pixman_region32_t stale[BUFFER_COUNT];
  uint32_t xoff[WIDTH], yoff[128];
 };
+#if PS5WL_PROFILE
+/* The first input edge since the last committed frame waits for its
+ * presentation. Idle re-flips do not claim to display a new input result. */
+static atomic_uint_fast64_t input_first_ms_plus1;
+void ps5_profile_input_event(uint32_t event_ms) {
+ uint64_t expected = 0;
+ atomic_compare_exchange_strong_explicit(&input_first_ms_plus1, &expected,
+  (uint64_t)event_ms + 1, memory_order_relaxed, memory_order_relaxed);
+}
+static uint64_t profile_time_ns(struct timespec t) {
+ return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+static void profile_report(struct ps5_backend *b, uint64_t when_ns) {
+ if (!b->profile_window_ns) b->profile_window_ns = when_ns;
+ if (when_ns - b->profile_window_ns < 15000000000ull) return;
+ const struct ps5wl_profile_summary f = ps5wl_profile_summarize(&b->profile_flips);
+ const struct ps5wl_profile_summary s = ps5wl_profile_summarize(&b->profile_scenes);
+ const struct ps5wl_profile_summary in = ps5wl_profile_summarize(&b->profile_input);
+ ps5log("profile frame interval_ns=%llu flips=%llu mean_us=%llu p50_us=%llu p99_us=%llu max_us=%llu over20ms=%llu",
+  (unsigned long long)(when_ns - b->profile_window_ns), (unsigned long long)f.count,
+  (unsigned long long)f.mean_us, (unsigned long long)f.p50_us,
+  (unsigned long long)f.p99_us, (unsigned long long)f.max_us, (unsigned long long)f.over_20ms);
+ ps5log("profile scene commits=%llu mean_us=%llu p50_us=%llu p99_us=%llu max_us=%llu over20ms=%llu",
+  (unsigned long long)s.count, (unsigned long long)s.mean_us,
+  (unsigned long long)s.p50_us, (unsigned long long)s.p99_us,
+  (unsigned long long)s.max_us, (unsigned long long)s.over_20ms);
+ ps5log("profile input-to-next-commit count=%llu mean_us=%llu p50_us=%llu p99_us=%llu max_us=%llu",
+  (unsigned long long)in.count, (unsigned long long)in.mean_us,
+  (unsigned long long)in.p50_us, (unsigned long long)in.p99_us, (unsigned long long)in.max_us);
+ memset(&b->profile_flips, 0, sizeof(b->profile_flips));
+ memset(&b->profile_scenes, 0, sizeof(b->profile_scenes));
+ memset(&b->profile_input, 0, sizeof(b->profile_input));
+ b->profile_window_ns = when_ns;
+}
+#endif
 static struct ps5_backend *from_output(struct wlr_output *output) {
  struct ps5_backend *b = wl_container_of(output, b, output); return b;
 }
@@ -86,7 +135,7 @@ static bool render_buffer_host(struct wlr_buffer *base,
  struct ps5_render_buffer *buffer = from_buffer(base);
  *attributes = (struct wlr_host_memory_attributes){
   .data = buffer->backend->buffers[buffer->index].data,
-  .size = BUFFER_BYTES, .format = DRM_FORMAT_XRGB8888, .scanout = true,
+  .size = BUFFER_BYTES, .format = DRM_FORMAT_XBGR8888, .scanout = true,
  };
  return true;
 }
@@ -96,7 +145,7 @@ static const struct wlr_buffer_impl render_buffer_impl = {
 static struct wlr_buffer *allocator_create_buffer(struct wlr_allocator *base,
  int width, int height, const struct wlr_drm_format *format) {
  struct ps5_allocator *allocator = wl_container_of(base, allocator, base);
- if (width != WIDTH || height != HEIGHT || format->format != DRM_FORMAT_XRGB8888)
+ if (width != WIDTH || height != HEIGHT || format->format != DRM_FORMAT_XBGR8888)
   return NULL;
  bool implicit = false;
  for (size_t i = 0; i < format->len; ++i)
@@ -131,7 +180,7 @@ struct wlr_allocator *ps5_allocator_create(struct wlr_backend *base) {
 static bool output_test(struct wlr_output *output, const struct wlr_output_state *s) {
  struct ps5_backend *b = from_output(output);
  uint32_t allowed = WLR_OUTPUT_STATE_BACKEND_OPTIONAL | WLR_OUTPUT_STATE_BUFFER |
- WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE;
+ WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_RENDER_FORMAT;
  if (s->committed & ~allowed) return false;
  if ((s->committed & WLR_OUTPUT_STATE_MODE) &&
  (s->mode_type != WLR_OUTPUT_STATE_MODE_CUSTOM || s->custom_mode.width != WIDTH ||
@@ -174,7 +223,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  void *pixels; uint32_t format; size_t stride;
  if (!wlr_buffer_begin_data_ptr_access(s->buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
  &pixels, &format, &stride)) return false;
- if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888) {
+ if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888 &&
+  format != DRM_FORMAT_XBGR8888 && format != DRM_FORMAT_ABGR8888) {
   ps5log("unsupported scanout source format=%08x", format);
   wlr_buffer_end_data_ptr_access(s->buffer); return false;
  }
@@ -193,7 +243,9 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
    const uint32_t *src = (const uint32_t *)((const char *)pixels + y * stride);
    uint32_t band = (y / 128) * (128 * WIDTH), yo = b->yoff[y % 128];
    for (int x = rects[r].x1; x < rects[r].x2; ++x)
-    dst[band + (b->xoff[x] ^ yo)] = src[x];
+    dst[band + (b->xoff[x] ^ yo)] =
+     (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888) ?
+      ps5_videoout_swap_red_blue(src[x]) : src[x];
   }
  }
  /* WC scanout stores must be globally visible before the flip ioctl. */
@@ -222,16 +274,39 @@ struct flip_message { struct timespec when; int error; };
 static void *flip_thread(void *data) {
  struct ps5_backend *b = data;
  if (ps5_safety_thread_stack(1)) { ps5log("flip thread sigaltstack failed errno=%d", errno); return NULL; }
+#if PS5WL_PROFILE
+ struct gpud_profile profile;
+ static const char *const reasons[] = { "videoout-wait", "flip-pipe", "other" };
+ gpud_profile_init_reasons(&profile, "ps5wl-videoout", reasons);
+#endif
  ps5log("flip waiter thread started kevent_bytes=%zu", sizeof(struct kevent));
  while (!atomic_load(&b->stopping)) {
   struct kevent event; int count = 0; unsigned timeout = 100000;
+#if PS5WL_PROFILE
+  const struct gpud_profile_stamp wait_start = gpud_profile_now();
+#endif
   int rc = sceKernelWaitEqueue(b->queue, &event, 1, &count, &timeout);
+#if PS5WL_PROFILE
+  const struct gpud_profile_stamp wait_end = gpud_profile_now();
+  gpud_profile_add(&profile, GPUD_POLL, wait_start, wait_end);
+  gpud_profile_report(&profile, wait_end.wall_ns, 0);
+#endif
   if (atomic_load(&b->stopping)) break;
   if (rc || count == 0) continue;
+#if PS5WL_PROFILE
+  const struct gpud_profile_stamp pipe_start = gpud_profile_now();
+#endif
   struct flip_message msg = {0}; clock_gettime(CLOCK_MONOTONIC, &msg.when);
   /* At most one outstanding flip, so this small blocking write cannot fill the pipe. */
-  if (write(b->pipefd[1], &msg, sizeof(msg)) != sizeof(msg)) break;
+  ssize_t wrote = write(b->pipefd[1], &msg, sizeof(msg));
+#if PS5WL_PROFILE
+  gpud_profile_add(&profile, GPUD_RECV, pipe_start, gpud_profile_now());
+#endif
+  if (wrote != sizeof(msg)) break;
  }
+#if PS5WL_PROFILE
+ gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
+#endif
  return NULL;
 }
 static int flip_ready(int fd, uint32_t mask, void *data) {
@@ -239,6 +314,13 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  struct ps5_backend *b = data; struct flip_message msg;
  if (read(fd, &msg, sizeof(msg)) != sizeof(msg)) return 0;
  if (!b->pending) return 0;
+#if PS5WL_PROFILE
+ const struct gpud_profile_stamp profile_now = gpud_profile_now();
+ if (b->profile_last_main.wall_ns)
+  gpud_profile_add(&b->profile_main, GPUD_POLL, b->profile_last_main, profile_now);
+ b->profile_last_main = profile_now;
+ gpud_profile_report(&b->profile_main, profile_now.wall_ns, 0);
+#endif
  b->pending = false;
  b->displayed = b->pending_index;
  if (b->pending_buffer) {
@@ -252,6 +334,34 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   (unsigned long long)b->flips, b->displayed, (long long)msg.when.tv_sec, msg.when.tv_nsec);
 #endif
  if (b->flips == 1) b->first_flip = msg.when;
+#if PS5WL_PROFILE
+ const uint64_t when_ns = profile_time_ns(msg.when);
+ const uint64_t flip_gap_ns = b->profile_prev_flip_ns && when_ns >= b->profile_prev_flip_ns ?
+  when_ns - b->profile_prev_flip_ns : 0;
+ if (flip_gap_ns)
+  ps5wl_profile_add(&b->profile_flips, flip_gap_ns);
+ b->profile_prev_flip_ns = when_ns;
+ if (b->commit_seq) {
+  if (b->profile_prev_scene_ns && when_ns >= b->profile_prev_scene_ns) {
+   const uint64_t scene_gap_ns = when_ns - b->profile_prev_scene_ns;
+   ps5wl_profile_add(&b->profile_scenes, scene_gap_ns);
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+   /* Idle re-flips keep the display alive; a >100 ms hardware gap on
+    * an actual new commit is a real compositor/output stall. */
+   if (flip_gap_ns > 100000000)
+    ps5wl_session_trace_request();
+#endif
+  }
+  b->profile_prev_scene_ns = when_ns;
+  const uint64_t input_ms_plus1 = atomic_exchange_explicit(&input_first_ms_plus1, 0, memory_order_relaxed);
+  if (input_ms_plus1) {
+   const uint32_t input_age_ms = (uint32_t)(when_ns / 1000000) - (uint32_t)(input_ms_plus1 - 1);
+   if (input_age_ms < 60000)
+    ps5wl_profile_add(&b->profile_input, (uint64_t)input_age_ms * 1000000);
+  }
+ }
+ profile_report(b, when_ns);
+#endif
  struct timespec guest_when = msg.when;
  ps5_guest_clock_from_host_timespec(&guest_when);
  struct wlr_output_event_present event = { .commit_seq = b->commit_seq,
@@ -368,7 +478,8 @@ static const struct wlr_backend_impl backend_impl = { .start = backend_start, .d
 static uint32_t scanout_pixel(void *data, unsigned x, unsigned y) {
  struct ps5_backend *b = data;
  const uint32_t *pixels = b->buffers[b->displayed].data;
- return pixels[(y / 128) * (128 * WIDTH) + (b->xoff[x] ^ b->yoff[y % 128])];
+ return ps5_videoout_swap_red_blue(
+  pixels[(y / 128) * (128 * WIDTH) + (b->xoff[x] ^ b->yoff[y % 128])]);
 }
 struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  /* Reference: SDL release-2.30.x-ps5 src/video/ps5/SDL_ps5video.c:188-242
@@ -388,6 +499,11 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  atomic_init(&b->stopping, false);
  b->display = display; b->loop = wl_display_get_event_loop(display);
  b->video = -1; b->pipefd[0] = b->pipefd[1] = -1;
+#if PS5WL_PROFILE
+ static const char *const profile_reasons[] = { "event-loop", "input", "render" };
+ gpud_profile_init_reasons(&b->profile_main, "ps5wl-main", profile_reasons);
+ b->profile_last_main = gpud_profile_now();
+#endif
  wlr_backend_init(&b->base, &backend_impl);
  b->base.buffer_caps = WLR_BUFFER_CAP_DATA_PTR | WLR_BUFFER_CAP_SHM | WLR_BUFFER_CAP_HOST_MEMORY;
  for (unsigned i = 0; i < BUFFER_COUNT; ++i)

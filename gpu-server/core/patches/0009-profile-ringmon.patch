@@ -1,0 +1,62 @@
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -9,6 +9,7 @@
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include "gpud_limits.h"
++#include "thread_profile.h"
+ 
+ #include "util/anon_file.h"
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+@@ -550,6 +551,11 @@
+    char thread_name[16];
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ringmon-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++   struct gpud_profile profile;
++   static const char *const labels[] = { "timedwait", "unused", "status" };
++   gpud_profile_init_reasons(&profile, thread_name, labels);
++#endif
+ 
+    struct timespec ts;
+    int ret = thrd_busy;
+@@ -557,12 +563,18 @@
+    while (ctx->ring_monitor.started) {
+       /* only notify at the configured rate, not faster. */
+       if (ret == thrd_busy) {
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         struct gpud_profile_stamp status_start = gpud_profile_now();
++#endif
+          mtx_lock(&ctx->ring_mutex);
+          list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
+             if (ring->monitor)
+                vkr_ring_set_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+          }
+          mtx_unlock(&ctx->ring_mutex);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++         gpud_profile_add(&profile, GPUD_WORK, status_start, gpud_profile_now());
++#endif
+          ret = 0;
+       } else if (ret)
+          break;
+@@ -576,10 +588,20 @@
+       const uint32_t period_us = ctx->ring_monitor.report_period_us;
+       ts = timespec_add(
+          ts, (struct timespec){ period_us / 1000000, (period_us % 1000000) * 1000 });
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++      struct gpud_profile_stamp wait_start = gpud_profile_now();
++#endif
+       ret = cnd_timedwait(&ctx->ring_monitor.cond, &ctx->ring_monitor.mutex, &ts);
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++      gpud_profile_add(&profile, GPUD_POLL, wait_start, gpud_profile_now());
++      gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
++#endif
+       mtx_unlock(&ctx->ring_monitor.mutex);
+    }
+ 
++#if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
++   gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
++#endif
+    return ret;
+ }
+ 

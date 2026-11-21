@@ -35,6 +35,7 @@ ver.set('VIRGL_MINOR_VERSION', 2)
 ver.set('VIRGL_MICRO_VERSION', 0)
 configure_file(input: src/'src/virgl-version.h.meson', output: 'virgl-version.h', configuration: ver)
 inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/drm/drm-uapi', src/'vtest', src/'server')
+inc = [inc, include_directories('../common/ps5log')]
 venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'transport']
 sources = []
 foreach name : venus
@@ -51,7 +52,9 @@ if host_machine.system() == 'linux'
 endif
 if meson.is_cross_build()
   add_project_arguments('-DPS5WL_PS5=1', '-D__BSD_VISIBLE=1', language: 'c')
-  inc = [inc, include_directories('../common/ps5log')]
+  if get_option('ps5_profile')
+    add_project_arguments('-DPS5WL_PROFILE=1', language: 'c')
+  endif
   sources += '../common/ps5log/ps5log.c'
 endif
 lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)

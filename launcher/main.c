@@ -28,6 +28,12 @@
 #ifndef PS5WL_DESKTOP_SESSION
 #define PS5WL_DESKTOP_SESSION 0
 #endif
+#ifndef PS5WL_PROFILE_BENCH_ROOT
+#define PS5WL_PROFILE_BENCH_ROOT 0
+#endif
+#ifndef PS5WL_PROFILE_BENCH_IMAGE
+#define PS5WL_PROFILE_BENCH_IMAGE "/data/lkl/bench-root.img"
+#endif
 #ifndef UNINSTALL
 ASSET(payload, "payload.elf");
 ASSET(demo_payload, "demo.elf");
@@ -116,7 +122,12 @@ static void reply(int fd, const char *status, const char *body) {
 static int serve(int sock) {
  pid_t child = -1;
  static char *argv[] = {TARGET, NULL};
- static char *envp[] = {"HOME=" ROOT, "XDG_RUNTIME_DIR=/system_tmp", "WAYLAND_DISPLAY=wayland-0", NULL};
+ static char *envp[] = {"HOME=" ROOT, "XDG_RUNTIME_DIR=/system_tmp",
+  "WAYLAND_DISPLAY=wayland-0",
+#if PS5WL_PROFILE_BENCH_ROOT
+  "PS5WL_LKL_ROOT_IMG=" PS5WL_PROFILE_BENCH_IMAGE, "PS5WL_PROFILE_GUEST=1",
+#endif
+  NULL};
  while (running) {
   int fd = accept(sock, NULL, NULL);
   if (fd < 0) { if(errno == EINTR) continue; return -1; }
@@ -158,6 +169,9 @@ int main(void) {
 #endif
  );
  if (ps5log_init("ps5wl-launcher", 9580)) return 1;
+#if PS5WL_PROFILE_BENCH_ROOT
+ ps5log("profile guest image=%s (user root.img untouched)", PS5WL_PROFILE_BENCH_IMAGE);
+#endif
  ps5log("started pid=%d uid=%u firmware=0x%08x mode=%s", getpid(), getuid(), kernel_get_fw_version(),
 #ifdef UNINSTALL
  "uninstall"

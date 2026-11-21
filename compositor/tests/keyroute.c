@@ -40,8 +40,11 @@ int main(void) {
 	expect("alt+f1 guest focused (Linux VT switch)", A, XKB_KEY_F1, 59, 3, true, PS5WL_KEY_PASS);
 	expect("ctrl+alt+f1 guest focused", C | A, XKB_KEY_F1, 59, 3, true, PS5WL_KEY_PASS);
 	expect("ctrl+alt+f2 guest focused", C | A, XKB_KEY_F2, 60, 3, true, PS5WL_KEY_PASS);
+	expect("alt+f2 guest focused", A, XKB_KEY_F2, 60, 2, true, PS5WL_KEY_PASS);
+	expect("alt+sysrq guest focused", A, XKB_KEY_Sys_Req, 99, 2, true, PS5WL_KEY_PASS);
 
-	/* Logo+Tab is what the DualSense Options key sends: still the compositor's focus switch, even over the guest. */
+	/* Physical Logo+Tab remains a compositor focus switch; DualSense Options
+	 * is BTN_START on the guest gamepad and never synthesizes keyboard keys. */
 	expect("logo+tab 2 toplevels guest focused", L, XKB_KEY_Tab, 15, 2, true, PS5WL_KEY_CYCLE_FOCUS);
 	expect("logo+tab 1 toplevel", L, XKB_KEY_Tab, 15, 1, true, PS5WL_KEY_PASS);
 

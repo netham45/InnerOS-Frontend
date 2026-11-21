@@ -20,6 +20,7 @@ fi
 B=$ROOT/build/host
 T=$(mktemp -d -p "$B")
 trap 'rm -rf "$T"' EXIT
+export TMPDIR=$T
 INC="-I$ROOT/compositor/tests/session_ps5_fakes -I$IN -I$B/sysroot/include -I$B/sysroot/include/wlroots-0.20"
 COMMON="-O1 -g -std=gnu11 -Wall -Wextra -DPS5WL_PS5 -DPS5WL_SESSION=1 -D_GNU_SOURCE -DWLR_USE_UNSTABLE $INC"
 SRC="$ROOT/compositor/tests/session_ps5.c $ROOT/compositor/src/session.c $ROOT/compositor/src/session_ps5.c $ROOT/compositor/src/backend/ps5/guest_clock.c $IN/ps5wl_boot_core.c"
@@ -35,7 +36,7 @@ if [ "${PS5WL_SESSION_CASE:-both}" = window ]; then
     echo "== with 3072 MiB windowed donation"; "$T/window"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = dmap ]; then
-    clang $COMMON -DPS5WL_DONATE_MIB=4096 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=64 $SRC $IN/ps5wl_donate.c -o "$T/dmap" $LIBS
+    clang $COMMON -DPS5WL_PROFILE=1 -DPS5WL_DONATE_MIB=4096 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=64 $SRC $IN/ps5wl_donate.c -o "$T/dmap" $LIBS
     echo "== with 4096 MiB aligned DMAP donation"; "$T/dmap"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = dmap12 ]; then

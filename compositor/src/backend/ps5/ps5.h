@@ -66,6 +66,9 @@ int scePadInit(void);
 int scePadOpen(int, int, int, void *);
 int scePadClose(int);
 int scePadReadState(int, struct ps5_pad_data *);
+/* First physical input event -> next newly committed VideoOut frame.
+ * The backend does not count idle re-flips as new input presentation. */
+void ps5_profile_input_event(uint32_t event_ms);
 struct wlr_backend *ps5_backend_create(struct wl_display *display);
 struct wlr_allocator;
 struct wlr_renderer;
@@ -73,8 +76,13 @@ struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);
 struct wlr_renderer *ps5_renderer_create(bool *gpu);
 void ps5_renderer_finish(void);
 struct ps5_input;
+struct ps5wl_pad_event;
 struct ps5_input_hooks {
  void (*quit_request)(void *data);   /* Options+Share (edge): ask the compositor to Quit; NULL terminates the display */
+ /* Called from the compositor event loop only after BOOT; no gamepad events
+  * become mouse/keyboard shortcuts while a guest is focused. */
+ bool (*guest_ready)(void *data);
+ int (*guest_input)(void *data, unsigned kind, const struct ps5wl_pad_event *, unsigned count);
  bool (*modal)(void *data);          /* true while a compositor prompt is open: Cross = Enter, Circle = Escape */
  void *data;
 };

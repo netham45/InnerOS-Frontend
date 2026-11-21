@@ -20,6 +20,13 @@ void ps5wl_session_log_poll(void);
 /* The independent watchdog asks the attached app's own vector to halt a
  * stalled BOOT; it retries EBUSY before any donation can be returned. */
 int ps5wl_session_halt_boot_once(void);
+struct ps5wl_pad_event;
+/* Main-loop-only DualSense batches, directly into the opt-in virtio-input
+ * devices; the core appends the EV_SYN/SYN_REPORT for each <=8-event batch. */
+int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count);
+/* Once per long scene gap, profile image only: spawn bounded 10s tracefs
+ * capture asynchronously; never block the compositor or touch user root. */
+void ps5wl_session_trace_request(void);
 #endif
 
 #endif

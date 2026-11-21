@@ -4,6 +4,8 @@ DEMO ?= $(REPO)/build/ps5/clients/ps5wl-demo.elf
 VULKAN_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libvulkan.so.1
 DIAGNOSTIC_SECONDS ?= 75
 DESKTOP_SESSION ?= 0
+PROFILE_BENCH_ROOT ?= 0
+PROFILE_BENCH_IMAGE ?= /data/lkl/bench-root.img
 .PHONY: all clean FORCE
 all: ps5wl-install.elf ps5wl-uninstall.elf ps5wl-launch-test.elf ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-probe.elf
 ifeq ($(PS5WL_BUILD_ENV),1)
@@ -35,12 +37,12 @@ ps5wl-launch-state.elf: state.c $(REPO)/common/ps5log/ps5log.c Makefile $(CC)
 icon0.png: icon.py
 	python3 $< $@
 ps5wl-install.elf: $(SOURCES) hbldr.h fs.h payload.elf demo.elf vulkan.so icon0.png Makefile $(CC)
-	$(CC) $(CPPFLAGS) -DPS5WL_DESKTOP_SESSION=$(DESKTOP_SESSION) $(CFLAGS) $(LDFLAGS) $(SOURCES) $(LDLIBS) -o $@
+	$(CC) $(CPPFLAGS) -DPS5WL_DESKTOP_SESSION=$(DESKTOP_SESSION) -DPS5WL_PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) -DPS5WL_PROFILE_BENCH_IMAGE=\"$(PROFILE_BENCH_IMAGE)\" $(CFLAGS) $(LDFLAGS) $(SOURCES) $(LDLIBS) -o $@
 ps5wl-uninstall.elf: $(SOURCES) hbldr.h fs.h Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -DUNINSTALL $(SOURCES) $(LDLIBS) -o $@
 else
 ps5wl-install.elf ps5wl-uninstall.elf:
-	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) DESKTOP_SESSION=$(DESKTOP_SESSION)
+	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) DESKTOP_SESSION=$(DESKTOP_SESSION) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE)
 
 # Explicit desktop profile: unlike the plain installer target, this compiles
 # the session payload with matched donation/BOOT sizes before packaging it.

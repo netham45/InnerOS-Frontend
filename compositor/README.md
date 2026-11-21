@@ -3,7 +3,7 @@
 `ps5wl` starts from `tinywl/tinywl.c` in the locked wlroots 0.20.2 release.
 The upstream MIT license and attribution are preserved in `LICENSE`. The source
 retains tinywl's scene graph, xdg-shell, seat, input and move/resize handling.
-Super+Tab (or DualSense Options) cycles windows; Alt+F1/Alt+Tab cycle too, except
+Super+Tab cycles compositor windows; Alt+F1/Alt+Tab cycle too, except
 while the Linux guest's display surface has focus (they then belong to the guest).
 Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share ask to quit
 (see "Guest session and Quit" below).
@@ -82,10 +82,16 @@ wipe Meson's cached compiler identity before rebuilding; incremental reconfigure
 compiler that bypasses the PS5 descriptor compatibility layer.
 The pinned evdev/pc105/us XKB keymap is compiled on the build host and embedded;
 no console XKB files or shell are required. New PS5 windows are maximized to
-1920x1080. Keyboard/mouse and DualSense poll at 250 Hz. Left stick/touchpad moves
-the pointer, Cross/R2 and Circle/L2 click, right stick scrolls, and Options
-cycles focus. Ctrl+Alt+Backspace or Options+Create (Share) asks to quit; with the
-prompt open Cross confirms and Circle cancels.
+1920x1080. Keyboard/mouse and DualSense poll at 250 Hz. The PS5 guest sees
+the DualSense as separate standard virtio-input gamepad and two-slot multitouch
+touchpad (`BTN_TOUCH`, tool count, buttonpad click); Linux libinput supplies
+tap-to-click and two-finger scrolling. Sticks, Cross and triggers are **not**
+mouse actions. In a standalone compositor without a guest, only the
+touchpad's movement/physical press provide a pointer fallback.
+Ctrl+Alt+Backspace or Options+Create (Share) asks to quit; with the
+prompt open Cross confirms and Circle cancels. The physical keyboard's raw
+USB HID usages and modifier bits are logged on transitions to diagnose VT
+SysRq key translations without remapping the stock guest keymap.
 
 Regular PS5 builds start the in-process GPU server before creating the VideoOut
 backend or Wayland socket. It uses the GPU-server defaults (128 MiB of host
@@ -548,19 +554,24 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    bounded read-only `/proc/lkl_quartet` snapshot immediately rather than
    waiting for Xorg's Apport exit marker; the existing session-end snapshot
    remains. Every 10 seconds after BOOT, one read-only guest `awk` process
-   samples `/proc/loadavg`, `/proc/pressure/cpu`,
-   `/proc/pressure/memory`, the first `/proc/stat` line,
-   `/proc/lkl_quartet` and `/proc/lkl_shmem`: exactly one labelled line
-   per file, compacted to 420 bytes and explicitly marked if truncated.
-   A failed/unfinished sample disables subsequent samples rather than
-   accumulating child processes. The changed 4 GiB fake-core host test
-   covers sampler cadence, six lines and all three quartet snapshots;
-   the next changed console row must establish the live proc fields.
+   samples `/proc/loadavg`, `/proc/pressure/{cpu,memory}`, the first
+   `/proc/stat` line, `/proc/lkl_{quartet,shmem}`, `/proc/meminfo`
+   (free/available/cache/file/anon/slab/shmem/page-table counters),
+   `/proc/vmstat` (reclaim, major faults, compaction, refault, THP and
+   dirty/writeback/file/free-page counters), and `/proc/buddyinfo`.
+   It attempts `/proc/slabinfo` for the top ten slabs by active bytes;
+   unreadable slabinfo is reported but does not disable the other samples.
+   The original core-counter records retain their explicit 420-byte
+   clipping marker; memory counters split into complete labelled lines
+   below 240 bytes, rather than silently discarding a metric. A failed
+   sample disables subsequent samples rather than accumulating children.
+   The production-size fake-core host test covers sampler cadence and
+   bounded memory lines; the next console row must establish live values.
    On m3bd R0-v3, the PS5 page-table reserve served pages with zero refusals.
    It only activates when the BOOT RAM length leaves donated slack, hence the
    desktop profile above donates all four 1 GiB extents but BOOTs 4032 MiB;
    the 10-second sampler remains enabled.
-   The 12 GiB desktop profile retains the six-line 10-second guest sampler
+   The 12 GiB desktop profile retains the 10-second guest sampler
    and takes read-only, complete `/proc/lkl_quartet` plus `/proc/lkl_shmem`
    reports after the first kernel `LKL SIGBUS`, 60 one-second polls after
    a live SDDM user-login PAM marker, and before HALT. The journal follower
@@ -793,6 +804,40 @@ pointer motion under lock/confine. The production PS5 compositor deliberately
 does not expose virtual-keyboard or virtual-pointer injection globals; host
 headless tests cover the injected path, not these hardware-input rows.
 
+For the opt-in m3br performance investigation, a separate stock-derived
+benchmark guest image (`/data/lkl/bench-root.img`) carries two one-shot
+systemd timers at 5 and 60 minutes. Their guest C benchmark records
+`getpid`, pipe round trips, `mmap`/touch/`munmap` across 16 KiB–4 MiB,
+fork/exec, and two-thread futex round trips in `/var/log/ps5wl-bench.log`.
+It does not replace or configure the user's `/data/lkl/root.img`.
+For sustained-load profiling, `~/lkl-kernel/build/winevenus-bench-24.04/build-bench-load-image.sh`
+derives a second 12 GiB image with benchmark-only Plasma X11 autologin and
+local-APT/compile/copy plus Firefox/glxgears/vkcube workloads. The root
+service and desktop autostart timestamp each action in the benchmark follower
+log. Build its profiled installer with `PROFILE_BENCH_ROOT=1` and
+`PROFILE_BENCH_IMAGE=/data/lkl/bench-root.load.img`; the normal profiling
+installer still defaults to `/data/lkl/bench-root.img`. Upload the new image
+under a distinct staging path with one linear STOR and its final tail byte;
+multi-span REST+STOR truncates files on the PS5 FTP server. Require the
+full logical on-console SHA-256 match (not FTP SIZE or a prefix hash) before
+the atomic rename. Neither image touches the user's root.
+
+The profiling installer is built with `PS5WL_PROFILE=1` for the PS5
+compositor, GPU server and Pulse sink, plus `PROFILE_BENCH_ROOT=1` and
+`DESKTOP_SESSION=1` for its launcher; the launcher selects the separate
+root and sets `PS5WL_PROFILE_GUEST=1` only in this build. Guest profiling
+is compiled out of normal builds. Its guest log follower streams
+the benchmark and trace files, while the compositor prints every kernel
+ring update once per second, a 60-second typed census (top 15 blocked
+groups by command, syscall and sleep stack, plus EXT_USER/PERF), and
+15-second frame/scene/input-to-presentation histograms. A committed
+hardware frame delayed over 100 ms starts at most one 10-second guest
+tracefs capture per five minutes; the trace writer restores tracing state
+on completion. Separate native gpud/Pulse summaries account for service
+thread on/off-CPU time and wait reasons. These are measurements, not a
+desktop acceptance setting: normal installers leave the user image and
+guest profiling option untouched.
+
 When the PS5 core starts a guest with `CLOCK_MONOTONIC` at zero, the
 compositor reads the appended `LKL_SNAP_CORE.guest_clock_origin_ns` after
 BOOT (waiting for its nonzero value). Only timestamps sent to Wayland
@@ -801,3 +846,4 @@ feedback, surface frame callbacks, and PS5 input events. Host-side flip
 profiling, watchdog deadlines, and standalone compositor sessions retain
 host time. An older core lacking the snapshot field is refused rather than
 presenting timestamps from a different clock domain.
+

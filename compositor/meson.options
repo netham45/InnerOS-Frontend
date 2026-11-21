@@ -26,3 +26,5 @@ option('donate_adaptive', type: 'boolean', value: false,
   description: 'PS5 session GiB DMAP donor: probe available direct memory and retry smaller contiguous whole-GiB allocations down to one GiB; preserve compiled BOOT reserve')
 option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')
+option('profile', type: 'boolean', value: false,
+  description: 'Opt-in PS5 native compositor frame/input latency diagnostics; compiled out by default')
