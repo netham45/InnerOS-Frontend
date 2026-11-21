@@ -2,6 +2,7 @@
  * SDL release-2.30.x-ps5 src/video/ps5/SDL_ps5tilemap.c:45-70,
  * Copyright (C) 2026 John Törnblom. See LICENSE.SDL. */
 #include "ps5.h"
+#include "guest_clock.h"
 #include "ps5log.h"
 #include "power.h"
 #include <drm_fourcc.h>
@@ -251,8 +252,10 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   (unsigned long long)b->flips, b->displayed, (long long)msg.when.tv_sec, msg.when.tv_nsec);
 #endif
  if (b->flips == 1) b->first_flip = msg.when;
+ struct timespec guest_when = msg.when;
+ ps5_guest_clock_from_host_timespec(&guest_when);
  struct wlr_output_event_present event = { .commit_seq = b->commit_seq,
- .presented = true, .when = msg.when, .seq = b->flips, .refresh = 16666667,
+ .presented = true, .when = guest_when, .seq = b->flips, .refresh = 16666667,
  .flags = WLR_OUTPUT_PRESENT_VSYNC | WLR_OUTPUT_PRESENT_HW_COMPLETION };
  if (b->commit_seq) wlr_output_send_present(&b->output, &event);
  b->commit_seq = 0;

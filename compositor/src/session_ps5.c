@@ -16,6 +16,8 @@
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
 #include "session_ops.h"
+#include "backend/ps5/guest_clock.h"
+#include <stddef.h>
 
 #include <errno.h>
 #include <stdarg.h>
@@ -567,14 +569,47 @@ static int ps5_ram_return(void *ctx) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
+	ps5_guest_clock_set_origin(0);
 	wlr_log(WLR_INFO, "session: BOOT begin%s",
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 			" with donated RAM");
-	return ps5wl_session_boot_core((unsigned)(donation.total >> 20));
+	int rc = ps5wl_session_boot_core((unsigned)(donation.total >> 20));
 #else
 			" without donation");
-	return ps5wl_session_boot_core(0);
+	int rc = ps5wl_session_boot_core(0);
 #endif
+	if (rc)
+		return rc;
+	struct lkl_snap_core core = {0};
+	const size_t origin_end = offsetof(struct lkl_snap_core, guest_clock_origin_ns) +
+		sizeof(core.guest_clock_origin_ns);
+	int snapshot_rc = 0;
+	for (unsigned attempt = 0; attempt < 300; attempt++) {
+		memset(&core, 0, sizeof(core));
+		struct lkl_ctl_snapshot_args snapshot = {
+			.size = sizeof(snapshot), .kind = LKL_SNAP_CORE,
+			.buf = &core, .buf_len = sizeof(core),
+		};
+		snapshot_rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &snapshot);
+		if (snapshot_rc == 0) {
+			if (snapshot.out_len < origin_end || core.size < origin_end) {
+				wlr_log(WLR_ERROR, "session: core snapshot predates guest clock origin out=%u size=%u needed=%zu",
+						snapshot.out_len, core.size, origin_end);
+				return -EPROTO;
+			}
+			if (core.state == LKL_STATE_RUNNING && core.guest_clock_origin_ns) {
+				ps5_guest_clock_set_origin(core.guest_clock_origin_ns);
+				wlr_log(WLR_INFO, "session: guest clock origin=%llu ns (host CLOCK_MONOTONIC)",
+						(unsigned long long)core.guest_clock_origin_ns);
+				return 0;
+			}
+		}
+		const struct timespec pause = { .tv_nsec = 100000000 };
+		nanosleep(&pause, NULL);
+	}
+	wlr_log(WLR_ERROR, "session: guest clock origin not ready 30s after BOOT rc=%d state=%u origin=%llu",
+			snapshot_rc, core.state, (unsigned long long)core.guest_clock_origin_ns);
+	return -ETIMEDOUT;
 }
 
 static int ps5_power_button(void *ctx) {
@@ -657,6 +692,7 @@ int ps5wl_session_halt_boot_once(void) {
 }
 
 static int ps5_detach(void *ctx) {
+	ps5_guest_clock_set_origin(0);
 	struct lkl_ctl_detach_args args;
 	int rc;
 

@@ -47,6 +47,7 @@
 #include "session_ops.h"
 #ifdef PS5WL_PS5
 #include "backend/ps5/ps5.h"
+#include "backend/ps5/guest_clock.h"
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
 #include "kernel_copy_sync.h"
@@ -982,6 +983,9 @@ static void output_frame(struct wl_listener *listener, void *data) {
 
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
+#ifdef PS5WL_PS5
+	ps5_guest_clock_from_host_timespec(&now);
+#endif
 	wlr_scene_output_send_frame_done(scene_output, &now);
 }
 

@@ -5,6 +5,7 @@
  * (mouse open parameters, record layout in pw_hid_ps5.h:17-24).
  * HID set differencing here deliberately avoids SDL's slot-order assumption. */
 #include "ps5.h"
+#include "guest_clock.h"
 #include "ps5log.h"
 #include "power.h"
 #include <dlfcn.h>
@@ -50,7 +51,8 @@ static const uint16_t hid_to_evdev[256] = {
 };
 static uint32_t now_ms(void) {
  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
- return (uint32_t)((uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
+ const uint64_t host_ns = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+ return (uint32_t)(ps5_guest_clock_from_host_ns(host_ns) / 1000000ull);
 }
 static void key(struct wlr_keyboard *keyboard, uint32_t code, bool down) {
  struct wlr_keyboard_key_event event = { .time_msec = now_ms(), .keycode = code,

@@ -22,7 +22,7 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_VIDEOOUT_ONLY=' + (get_option('videoout_only') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_POWER=' + (get_option('power') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_RENDERER_DEFAULT="' + get_option('ps5_renderer') + '"', language: 'c')
-  sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
+  sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c']
   if get_option('console_test_seconds') > 0
@@ -123,6 +123,9 @@ if not meson.is_cross_build()
   test('tiling-bounds', tiling_test)
   keyroute_test = executable('keyroute-test', ['tests/keyroute.c', 'src/keyroute.c'], dependencies: [xkbcommon])
   test('keyroute', keyroute_test)
+  guest_clock_test = executable('guest-clock-test',
+    ['tests/guest_clock.c', 'src/backend/ps5/guest_clock.c'])
+  test('guest-clock', guest_clock_test)
   prompt_test = executable('quitprompt-test', ['tests/quitprompt.c', 'src/quitprompt.c'],
     dependencies: [wlroots, wayland_server, xkbcommon])
   test('quitprompt', prompt_test)

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "../src/backend/ps5/guest_clock.h"
 #include <wayland-server-core.h>
 
 #include "../src/session.h"
@@ -169,6 +170,8 @@ static uint64_t donated_bytes;
 static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc, halt_busy_remaining;
 static unsigned donated_flags;
 static unsigned boot_ram_mib_seen;
+static int core_origin_reads, core_origin_delay;
+static uint64_t core_origin_ns;
 int ps5wl_core_ctl(unsigned op, void *args) {
 	switch (op) {
 	case LKL_CTL_RAM: {
@@ -403,6 +406,23 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		}
 		return 0;
 	}
+	case LKL_CTL_SNAPSHOT: {
+		struct lkl_ctl_snapshot_args *a = args;
+		if (a->size != sizeof(*a) || core_state != LKL_STATE_RUNNING || a->buf == NULL)
+			return -EINVAL;
+		if (a->kind != LKL_SNAP_CORE) return -EINVAL;
+		struct lkl_snap_core core = {
+			.size = sizeof(core), .version = 1,
+			.state = LKL_STATE_RUNNING,
+			.guest_clock_origin_ns = core_origin_delay ? 0 : core_origin_ns,
+		};
+		if (core_origin_delay) core_origin_delay--;
+		if (a->buf_len < sizeof(core)) return -EINVAL;
+		memcpy(a->buf, &core, sizeof(core));
+		a->out_len = sizeof(core);
+		core_origin_reads++;
+		return 0;
+	}
 	case LKL_CTL_BOOT: {
 		struct lkl_ctl_boot_args *a = args;
 
@@ -502,6 +522,10 @@ static void reset(void) {
 	probe_during_boot = log_during_boot = journal_during_boot = 0;
 	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
 	halt_busy_remaining = 0;
+	core_origin_reads = 0;
+	core_origin_delay = 1; /* BOOT may return before kernel_init publishes its origin. */
+	core_origin_ns = 4653000000000ull;
+	ps5_guest_clock_set_origin(0);
 	done_called = false; done_clean = false; boot_ram_mib_seen = 0;
 }
 
@@ -699,6 +723,9 @@ int main(void) {
 	CHECK(strcmp(trace, "ml_attach,hello(CONTROL|ATTACH|BIND)," DON("sce_alloc,sce_alloc,sce_alloc,sce_alloc,RAM_DONATE,") "BOOT,BRIDGE_ADD,") == 0, "start order");
 	CHECK(boot_ram_mib_seen == 48, "BOOT asked for the recipe's RAM");
 	CHECK(core_state == LKL_STATE_RUNNING, "guest running");
+	CHECK(core_origin_reads == 2 &&
+			ps5_guest_clock_from_host_ns(core_origin_ns + 1234567890ull) == 1234567890ull,
+			"BOOT waits until this guest clock origin is published and converts host timestamps");
 #ifdef PS5WL_DONATE_MIB
 	CHECK(mapped_views == 0 && allocated_extents == 4 && donated_bytes == (64ull << 20), "donated 64 MiB in 4 extents, the app's views dropped");
 	CHECK(donated_flags == LKL_RAM_F_KLEAVES, "session requested the console-proven write-back leaf arena, not DMAP");

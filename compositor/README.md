@@ -793,3 +793,11 @@ pointer motion under lock/confine. The production PS5 compositor deliberately
 does not expose virtual-keyboard or virtual-pointer injection globals; host
 headless tests cover the injected path, not these hardware-input rows.
 
+When the PS5 core starts a guest with `CLOCK_MONOTONIC` at zero, the
+compositor reads the appended `LKL_SNAP_CORE.guest_clock_origin_ns` after
+BOOT (waiting for its nonzero value). Only timestamps sent to Wayland
+guest clients are rebased by that host monotonic origin: presentation
+feedback, surface frame callbacks, and PS5 input events. Host-side flip
+profiling, watchdog deadlines, and standalone compositor sessions retain
+host time. An older core lacking the snapshot field is refused rather than
+presenting timestamps from a different clock domain.
