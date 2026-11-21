@@ -43,6 +43,8 @@ static void note(const char *what) {
 static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls;
 static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
 static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sent, last_snapshot_fbdev;
+static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, last_snapshot_sampler;
+static int sigbus_log_enabled, sigbus_chunks_sent;
 static int console_sent, gpu_stats_messages;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
 static int probe_during_boot, log_during_boot, journal_during_boot;
@@ -74,6 +76,8 @@ void _wlr_log(int importance, const char *fmt, ...) {
 			quartet_status_messages++;
 		if (strstr(journal_log_line, "fbdev-diagnostics status=0 vmalloc=0 graphics=2"))
 			fbdev_status_messages++;
+		if (strstr(journal_log_line, "guest-sample /proc/"))
+			sampler_report_messages++;
 	}
 	va_end(ap);
 }
@@ -187,13 +191,21 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 	}
 	case LKL_CTL_LOG_READ: {
 		static const char line[] = "systemd[1]: Ubuntu 24.04 boot\n";
+		static const char *const sigbus_chunks[] = {
+			"[ 31.0] LKL SIG", "BUS: journalctl addr 0x1000 cause -5\n",
+		};
 		struct lkl_ctl_log_read_args *a = args;
-		if (a->size != sizeof(*a) || a->buf_len < sizeof(line) - 1)
-			return -EINVAL;
+		if (a->size != sizeof(*a) || a->buf_len != 512)
+			return -EINVAL; /* PS5 wlroots logger has a 1024-byte limit */
 		if (a->cursor == 0) {
 			memcpy(a->buf, line, sizeof(line) - 1);
 			a->out_len = sizeof(line) - 1;
 			a->cursor = sizeof(line) - 1;
+		} else if (sigbus_log_enabled && sigbus_chunks_sent < 2) {
+			size_t n = strlen(sigbus_chunks[sigbus_chunks_sent]);
+			memcpy(a->buf, sigbus_chunks[sigbus_chunks_sent++], n);
+			a->out_len = n;
+			a->cursor += n;
 		}
 		return 0;
 	}
@@ -226,8 +238,8 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
 				"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
 			static const char fbdev[] = "/bin/sh\0-c\0"
-				"printf '\\nfbdev: meminfo buddyinfo quartet\\n'; "
-				"/usr/bin/cat /proc/meminfo /proc/buddyinfo /proc/lkl_quartet 2>&1; memrc=$?; "
+				"printf '\\nfbdev: cmdline meminfo buddyinfo quartet shmem\\n'; "
+				"/usr/bin/cat /proc/cmdline /proc/meminfo /proc/buddyinfo /proc/lkl_quartet /proc/lkl_shmem 2>&1; memrc=$?; "
 				"printf '\\nfbdev: vmallocinfo first 50\\n'; "
 				"/usr/bin/head -50 /proc/vmallocinfo 2>&1; vmrc=$?; "
 				"printf '\\nfbdev: warn/err dmesg first 50\\n'; "
@@ -239,12 +251,41 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			if (a->argv_len == sizeof(quartet) - 1 &&
 					memcmp(a->argv_buf, quartet, sizeof(quartet) - 1) == 0) {
 				quartet_spawn_calls++;
-				last_snapshot_fbdev = 0;
+				last_snapshot_fbdev = last_snapshot_sampler = 0;
 			} else if (a->argv_len == sizeof(fbdev) - 1 &&
 					memcmp(a->argv_buf, fbdev, sizeof(fbdev) - 1) == 0) {
+				if (journal_spawn_calls || xorg_spawn_calls)
+					return -EINVAL; /* diagnostic must precede verbose followers */
 				fbdev_spawn_calls++;
 				last_snapshot_fbdev = 1;
+				last_snapshot_sampler = 0;
 			} else return -EINVAL;
+		} else if (strcmp(a->path, "/usr/bin/awk") == 0 && a->argc == 8) {
+			static const char *const files[] = {
+				"/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory",
+				"/proc/stat", "/proc/lkl_quartet", "/proc/lkl_shmem",
+			};
+			const char *p = a->argv_buf;
+			size_t at = sizeof("/usr/bin/awk");
+			if (!p || a->argv_len < at + 1 ||
+					memcmp(p, "/usr/bin/awk", at) != 0) return -EINVAL;
+			const char *script = p + at;
+			size_t n = strnlen(script, a->argv_len - at);
+			if (n == a->argv_len - at || !strstr(script, "guest-sample %s %s%s") ||
+					!strstr(script, "FNR > 1") || !strstr(script, "> 420"))
+				return -EINVAL;
+			at += n + 1;
+			for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+				n = strlen(files[i]) + 1;
+				if (at + n > a->argv_len || memcmp(p + at, files[i], n) != 0)
+					return -EINVAL;
+				at += n;
+			}
+			if (at != a->argv_len || core_state != LKL_STATE_RUNNING)
+				return -EINVAL;
+			sampler_spawn_calls++;
+			last_snapshot_sampler = 1;
+			last_snapshot_fbdev = 0;
 		} else {
 			return -EINVAL;
 		}
@@ -256,13 +297,23 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		if (a->size != sizeof(*a) || a->pid != 42 || a->options != 1)
 			return -EINVAL;
 		a->out_pid = 42;
-		if (last_snapshot_fbdev)
+		if (last_snapshot_sampler)
+			sampler_wait_calls++;
+		else if (last_snapshot_fbdev)
 			fbdev_wait_calls++;
 		else
 			quartet_wait_calls++;
 		return 0;
 	}
 	case LKL_CTL_CONSOLE: {
+		static const char *const sample_lines[] = {
+			"guest-sample /proc/loadavg 0.12=0.13=0.14\n",
+			"guest-sample /proc/pressure/cpu some=avg10=1.0 full=avg10=0.0\n",
+			"guest-sample /proc/pressure/memory some=avg10=0.0 full=avg10=0.0\n",
+			"guest-sample /proc/stat cpu=100=20=30\n",
+			"guest-sample /proc/lkl_quartet retry_exhausted=0\n",
+			"guest-sample /proc/lkl_shmem alloc_folio=0\n",
+		};
 		static const char *const lines[] = {
 			"sddm: Plasma Wayland started\napport: execu",
 			"table: /usr/lib/xorg/Xorg\n",
@@ -270,17 +321,28 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			"quartet-cat status=0\n",
 			QUARTET_REPORT("2000"),
 			"quartet-cat status=0\n",
+			QUARTET_REPORT("3000"),
+			"quartet-cat status=0\n",
 		};
 		struct lkl_ctl_console_args *a = args;
-		if (a->size != sizeof(*a) || a->timeout_ms != 0) return -EINVAL;
-		if (a->flags == LKL_CONSOLE_READ_OUT && fbdev_spawn_calls && !fbdev_sent) {
+		if (a->size != sizeof(*a) || a->timeout_ms != 0 ||
+				a->buf_len > 512) return -EINVAL; /* ps5wl's PS5 log callback is 1024 bytes */
+		if (a->flags == LKL_CONSOLE_READ_OUT && sampler_lines_sent < sampler_spawn_calls * 6) {
+			const char *line = sample_lines[sampler_lines_sent % 6];
+			size_t n = strlen(line);
+			if (a->buf_len < n) return -EINVAL;
+			memcpy(a->buf, line, n);
+			a->out_len = n;
+			sampler_lines_sent++;
+		} else if (a->flags == LKL_CONSOLE_READ_OUT && fbdev_spawn_calls && !fbdev_sent) {
 			static const char report[] = "MemTotal: 4000000 kB\nfbdev-diagnostics status=0 vmalloc=0 graphics=2\n";
 			if (a->buf_len < sizeof(report) - 1) return -EINVAL;
 			memcpy(a->buf, report, sizeof(report) - 1);
 			a->out_len = sizeof(report) - 1;
 			fbdev_sent = 1;
-		} else if (a->flags == LKL_CONSOLE_READ_OUT && console_sent < 6 &&
-				(console_sent < 2 || quartet_spawn_calls >= (console_sent - 2) / 2 + 1)) {
+		} else if (a->flags == LKL_CONSOLE_READ_OUT && console_sent < 8 &&
+				((console_sent < 2 && xorg_spawn_calls > 0) ||
+				 (console_sent >= 2 && quartet_spawn_calls >= (console_sent - 2) / 2 + 1))) {
 			size_t n = strlen(lines[console_sent]);
 			if (a->buf_len < n) return -EINVAL;
 			memcpy(a->buf, lines[console_sent], n);
@@ -375,6 +437,8 @@ static void reset(void) {
 	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
 	fbdev_spawn_calls = fbdev_wait_calls = fbdev_status_messages = fbdev_sent = last_snapshot_fbdev = 0;
+	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = last_snapshot_sampler = 0;
+	sigbus_log_enabled = sigbus_chunks_sent = 0;
 	console_sent = gpu_stats_messages = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
 	window_reservations = donated_runs = 0;
@@ -466,24 +530,45 @@ int main(void) {
 			"guest console ring streams into the compositor log");
 	ps5wl_session_log_poll();
 	CHECK(guest_log_messages == 1, "the guest ring cursor does not duplicate lines");
-	for (int i = 0; i < 28; i++) ps5wl_session_log_poll();
+	for (int i = 0; i < 8; i++) ps5wl_session_log_poll();
+	CHECK(sampler_spawn_calls == 1 && sampler_wait_calls == 1 &&
+			sampler_report_messages == 6 && sampler_lines_sent == 6 &&
+			journal_spawn_calls == 0 && xorg_spawn_calls == 0,
+			"first 10-second read-only sampler emits one bounded line per proc file before followers");
+	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
+	CHECK(sampler_spawn_calls == 2 && sampler_wait_calls == 2 &&
+			sampler_report_messages == 12 && journal_spawn_calls == 0,
+			"second sampler at 20 seconds, not at every 1-second poll");
+	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(journal_spawn_calls == 1 && xorg_spawn_calls == 1 && quartet_spawn_calls == 1 &&
 			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
+			sampler_spawn_calls == 3 && sampler_wait_calls == 3 &&
+			sampler_report_messages == 18 && sampler_lines_sent == 18 &&
 			plasma_log_messages == 1,
-			"read-only journal, Xorg/SDDM and one bounded post-boot fbdev diagnostic precede quartet");
+			"30-second sampler and lossless fbdev diagnostic precede verbose Xorg/SDDM followers");
 	ps5wl_session_log_poll();
 	const char *first_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&
 			quartet_wait_calls == 1 && first_report != NULL &&
 			strcmp(first_report, "guest-process: " QUARTET_REPORT("1000")) == 0,
 			"first /proc/lkl_quartet report and shell status are awaited after Xorg exit");
+	sigbus_log_enabled = 1;
+	ps5wl_session_log_poll();
+	CHECK(guest_log_messages == 3 && sigbus_chunks_sent == 2 &&
+			strstr(guest_log_line, "BUS: journalctl") != NULL &&
+			quartet_spawn_calls == 2 && quartet_wait_calls == 2 &&
+			quartet_log_messages == 2 && quartet_status_messages == 2 &&
+			strstr(quartet_last_line, QUARTET_REPORT("2000")) != NULL,
+			"first LKL SIGBUS split across kernel-ring reads triggers immediate complete quartet snapshot");
+	ps5wl_session_log_poll();
+	CHECK(quartet_spawn_calls == 2, "later kernel ring polls cannot repeat first-SIGBUS snapshot");
 	ps5wl_session_quit(s, false);
 	const char *last_report = strstr(quartet_last_line, "guest-process: ");
-	CHECK(quartet_spawn_calls == 2 && quartet_wait_calls == 2 &&
-			quartet_log_messages == 2 && quartet_status_messages == 2 &&
+	CHECK(quartet_spawn_calls == 3 && quartet_wait_calls == 3 &&
+			quartet_log_messages == 3 && quartet_status_messages == 3 &&
 			last_report != NULL &&
-			strcmp(last_report, "guest-process: " QUARTET_REPORT("2000")) == 0,
-			"second full quartet report and shell status are awaited before guest poweroff");
+			strcmp(last_report, "guest-process: " QUARTET_REPORT("3000")) == 0,
+			"third full quartet report and shell status are awaited before guest poweroff");
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean && donated_bytes == 0 &&
 			allocated_extents == 0 && mapped_views == 0 && !ml_attached &&

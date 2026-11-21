@@ -50,20 +50,23 @@ void ps5_safety_guest_printk(void);
 void ps5_safety_wait_boot_halt(void);
 
 /* LOG_READ has a per-reader cursor; polling does not consume the loader's
- * copy. Read-only journalctl and tail followers share LKL's CONSOLE ring;
- * the tail follows Xorg/SDDM log names across the display-manager's
- * restart loop without modifying stock guest configuration or packages.
- * Every compositor callback is bounded to 16 KiB from each channel. */
+ * copy. Read-only journalctl and tail followers share LKL's CONSOLE ring.
+ * Drain at most 16 KiB per channel per callback in 512-byte records: the PS5
+ * wlroots log callback formats into only 1024 bytes, so larger reads silently
+ * discard the tail (including unrelated snapshot output). */
 static uint64_t guest_log_cursor;
 static unsigned guest_log_polls;
 static unsigned gpu_stats_polls;
 static int guest_output_active;
 static atomic_bool core_log_ready;
 static atomic_bool core_log_booted;
-static unsigned xorg_exit_match;
+static unsigned xorg_exit_match, sigbus_match;
 static bool xorg_exit_seen, quartet_after_xorg, quartet_at_end;
+static bool sigbus_seen, quartet_after_sigbus;
+static bool sampler_disabled;
 /* Apport emits this only after Xorg dies; match across CONSOLE read boundaries. */
 static const char xorg_exit_marker[] = "executable: /usr/lib/xorg/Xorg";
+static const char sigbus_marker[] = "LKL SIGBUS";
 bool ps5wl_session_log_ready(void) {
 	return atomic_load_explicit(&core_log_ready, memory_order_acquire);
 }
@@ -74,8 +77,8 @@ static void guest_process_drain(void) {
 	if (!guest_output_active)
 		return;
 	for (unsigned which = LKL_CONSOLE_READ_OUT; which <= LKL_CONSOLE_READ_ERR; which <<= 1)
-		for (unsigned batch = 0; batch < 8; batch++) {
-			char buf[2048];
+		for (unsigned batch = 0; batch < 32; batch++) {
+			char buf[512];
 			struct lkl_ctl_console_args a = {
 				.size = sizeof(a), .flags = which, .buf = buf,
 				.buf_len = sizeof(buf), .timeout_ms = 0,
@@ -103,20 +106,21 @@ static void guest_process_drain(void) {
 		}
 }
 
-/* A bounded read-only guest snapshot: the caller supplies one shell command
- * and the CONSOLE ring carries its output. WAIT reports command failure rather
- * than treating a missing or partial diagnostic as a successful snapshot. */
-static void guest_snapshot(const char *kind, const char *phase, const char *argv, size_t argv_len) {
+/* A bounded read-only guest process routed through the shared CONSOLE ring.
+ * WAIT reports command failure rather than treating a missing or partial
+ * diagnostic as a successful snapshot. */
+static bool guest_snapshot(const char *kind, const char *phase, const char *path,
+		const char *argv, size_t argv_len, unsigned argc) {
 	struct lkl_ctl_spawn_args s = {
 		.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
-		.path = "/bin/sh", .argv_buf = argv,
-		.argv_len = argv_len, .argc = 3,
+		.path = path, .argv_buf = argv,
+		.argv_len = argv_len, .argc = argc,
 	};
 	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &s);
 	if (rc < 0 || s.out_linux_errno || s.out_pid <= 0) {
 		wlr_log(WLR_ERROR, "guest-process: %s snapshot %s unavailable ctl=%d linux_errno=%d pid=%d",
 			kind, phase, rc, s.out_linux_errno, s.out_pid);
-		return;
+		return false;
 	}
 	guest_output_active = 1;
 	wlr_log(WLR_INFO, "guest-process: %s snapshot %s pid=%d", kind, phase, s.out_pid);
@@ -142,19 +146,20 @@ static void guest_snapshot(const char *kind, const char *phase, const char *argv
 	if (!complete)
 		wlr_log(WLR_ERROR, "guest-process: %s snapshot %s not complete before shutdown", kind, phase);
 	guest_process_drain();
+	return complete;
 }
 
 static void quartet_snapshot(const char *phase) {
 	static const char argv[] = "/bin/sh\0-c\0"
 		"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
 		"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
-	guest_snapshot("quartet", phase, argv, sizeof(argv) - 1);
+	(void)guest_snapshot("quartet", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 
 static void fbdev_snapshot(void) {
 	static const char argv[] = "/bin/sh\0-c\0"
-		"printf '\\nfbdev: meminfo buddyinfo quartet\\n'; "
-		"/usr/bin/cat /proc/meminfo /proc/buddyinfo /proc/lkl_quartet 2>&1; memrc=$?; "
+		"printf '\\nfbdev: cmdline meminfo buddyinfo quartet shmem\\n'; "
+		"/usr/bin/cat /proc/cmdline /proc/meminfo /proc/buddyinfo /proc/lkl_quartet /proc/lkl_shmem 2>&1; memrc=$?; "
 		"printf '\\nfbdev: vmallocinfo first 50\\n'; "
 		"/usr/bin/head -50 /proc/vmallocinfo 2>&1; vmrc=$?; "
 		"printf '\\nfbdev: warn/err dmesg first 50\\n'; "
@@ -163,11 +168,29 @@ static void fbdev_snapshot(void) {
 		"/usr/bin/ls -la /sys/class/graphics/ /dev/fb* 2>&1; gfxrc=$?; "
 		"printf 'fbdev-diagnostics status=%d vmalloc=%d graphics=%d\\n' \"$memrc\" \"$vmrc\" \"$gfxrc\"; "
 		"test \"$memrc\" -eq 0 && test \"$vmrc\" -eq 0\0";
-	guest_snapshot("fbdev", "after-boot", argv, sizeof(argv) - 1);
+	(void)guest_snapshot("fbdev", "after-boot", "/bin/sh", argv, sizeof(argv) - 1, 3);
+}
+
+static void guest_sample(void) {
+	/* One awk process reads six proc files without writes or guest settings.
+	 * Compact each file to one line; 420 bytes plus logger prefixes stays
+	 * below the 512-byte CONSOLE read and the PS5 1024-byte log buffer.
+	 * Mark overflow explicitly rather than silently dropping counters. */
+	static const char argv[] = "/usr/bin/awk\0"
+		"function emit() { if (name != \"\") printf(\"guest-sample %s %s%s\\n\", name, line, clipped ? \" [truncated]\" : \"\") } "
+		"FNR == 1 { emit(); name=FILENAME; line=\"\"; clipped=0 } "
+		"FILENAME == \"/proc/stat\" && FNR > 1 { next } "
+		"{ text=$0; gsub(/[[:space:]]+/, \"=\", text); "
+		"if (length(line)+length(text)+1 > 420) { clipped=1; next } "
+		"line=line (line == \"\" ? \"\" : \" \") text } END { emit() }\0"
+		"/proc/loadavg\0/proc/pressure/cpu\0/proc/pressure/memory\0"
+		"/proc/stat\0/proc/lkl_quartet\0/proc/lkl_shmem\0";
+	if (!guest_snapshot("sample", "periodic", "/usr/bin/awk", argv, sizeof(argv) - 1, 8))
+		sampler_disabled = true; /* no accumulating timed-out guest processes */
 }
 void ps5wl_session_log_poll(void) {
-	for (unsigned batch = 0; batch < 8; batch++) {
-		char buf[2048];
+	for (unsigned batch = 0; batch < 32; batch++) {
+		char buf[512];
 		struct lkl_ctl_log_read_args a = {
 			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf),
 			.cursor = guest_log_cursor,
@@ -184,6 +207,24 @@ void ps5wl_session_log_poll(void) {
 			break;
 		ps5_safety_guest_printk();
 		wlr_log(WLR_INFO, "guest-console: %.*s", (int)a.out_len, buf);
+		/* Kernel SIGBUS printk may straddle LOG_READ batches. Do not rely on
+		 * journalctl, whose stdout can lag or be crowded by Xorg replay. */
+		if (!sigbus_seen)
+			for (unsigned i = 0; i < a.out_len; i++) {
+				if (buf[i] == sigbus_marker[sigbus_match])
+					sigbus_match++;
+				else
+					sigbus_match = buf[i] == sigbus_marker[0] ? 1 : 0;
+				if (sigbus_match == sizeof(sigbus_marker) - 1) {
+					sigbus_seen = true;
+					break;
+				}
+			}
+	}
+	if (sigbus_seen && !quartet_after_sigbus &&
+			atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
+		quartet_after_sigbus = true;
+		quartet_snapshot("after-first-sigbus");
 	}
 	if (++gpu_stats_polls <= 12 || gpu_stats_polls % 5 == 0) {
 		struct lkl_ctl_bridge_args a = {
@@ -205,8 +246,15 @@ void ps5wl_session_log_poll(void) {
 				(unsigned long long)a.stats.snd.ctl_errors,
 				(unsigned long long)a.stats.snd.tx_buffers);
 	}
-	if (atomic_load_explicit(&core_log_booted, memory_order_acquire) &&
-			++guest_log_polls == 30) {
+	if (atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
+		++guest_log_polls;
+		if (guest_log_polls % 10 == 0 && !sampler_disabled)
+			guest_sample();
+	}
+	if (guest_log_polls == 30) {
+		/* Capture small proc reports before journalctl and `tail -F` replay
+		 * previous boots into the same destructive stdout console ring. */
+		fbdev_snapshot();
 		static const char argv[] = "/usr/bin/journalctl\0--follow\0--no-pager\0"
 			"--lines=50\0--output=short-monotonic\0";
 		struct lkl_ctl_spawn_args s = {
@@ -240,7 +288,6 @@ void ps5wl_session_log_poll(void) {
 			wlr_log(WLR_ERROR, "guest-process: Xorg/SDDM tail unavailable ctl=%d linux_errno=%d pid=%d",
 					rc, xorg.out_linux_errno, xorg.out_pid);
 		}
-		fbdev_snapshot(); /* one read-only bounded report after the guest's procfs exists */
 	}
 	guest_process_drain();
 	if (xorg_exit_seen && !quartet_after_xorg) {

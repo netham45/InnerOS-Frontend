@@ -1,14 +1,14 @@
 #!/bin/sh
 # Builds/runs PS5 session host tests with 64 MiB KLEAVES, 3072 MiB windowed KLEAVES, 4096 MiB aligned DMAP, or no RAM donation.
-# against fakes of the loader library, the sce* direct-memory calls and the core.  The sources that live in the lkl-kernel tree (ABI headers, ml_lib.h, ps5/app/*.c) are
-# staged into build/host/session-ps5-inputs first, because the build container only mounts this repository.
-# Env: LKL_TREE (default $HOME/lkl-kernel), ML_LIB_DIR (ml_lib.h location), PS5WL_SESSION_CASE=both|donate|window|dmap|plain (default both).
+# against fakes of the loader library, the sce* direct-memory calls and the core. The sources that live in lkl-kernel (ABI headers, ml_lib.h, ps5/app/*.c)
+# are staged into build/host/session-ps5-inputs first. The default loader header is the one staged for the PS5 session ELF by compositor/tools/stage-session.sh.
+# Env: LKL_TREE (default $HOME/lkl-kernel), ML_LIB_DIR (override staged ml_lib.h location), PS5WL_SESSION_CASE=both|donate|window|dmap|plain (default both).
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 IN=$ROOT/build/host/session-ps5-inputs
 if [ "${PS5WL_BUILD_ENV:-}" != 1 ]; then
     LKL=${LKL_TREE:-$HOME/lkl-kernel}
-    ML=${ML_LIB_DIR:-$LKL/build/ps5loader-session-loop-core6/src/include}
+    ML=${ML_LIB_DIR:-$ROOT/build/ps5/session-inputs/loader/include}
     for f in "$LKL/core/include/lkl_core_abi.h" "$LKL/core/include/lkl_bridge_abi.h" "$LKL/ps5/app/ps5wl_donate.c" "$LKL/ps5/app/ps5wl_donate.h" \
              "$LKL/ps5/app/ps5wl_boot_core.c" "$ML/ml_lib.h"; do
         [ -f "$f" ] || { echo "missing $f (set LKL_TREE / ML_LIB_DIR)" >&2; exit 2; }

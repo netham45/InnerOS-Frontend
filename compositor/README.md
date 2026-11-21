@@ -494,17 +494,47 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    Permission denied` messages are under investigation as a possible
    kernel hostshm memfd `VM_MAYEXEC` restriction; do not call a JIT-degraded
    desktop a passing row without isolating the mapping and cause.
-   For the next VT_CONSOLE-enabled desktop blob, the PS5 BOOT recipe retains
+   For VT_CONSOLE-enabled desktop blobs, the PS5 BOOT recipe retains
    `vkms.disable=1 snd_aloop.enable=0` and adds `console=tty0
-   console=ttyLKL0` in that order: printk is mirrored on the framebuffer's
-   VT1, while the last console keeps `/dev/console` attached to the core ring.
-   Once, 30 seconds after BOOT, the existing guest console follower also
-   runs a bounded, read-only snapshot of `/proc/meminfo`,
-   `/proc/buddyinfo`, `/proc/lkl_quartet`, the first 50 lines of
-   `/proc/vmallocinfo` and `dmesg -l warn,err`, and the graphics device
-   nodes. The snapshot reports its command/WAIT status; no guest files or
-   settings are altered. The changed 4 GiB fake-core session host test passed;
-   this diagnostic is not a PS5 result until the next desktop run.
+   console=ttyLKL0` in that order: the intent is to mirror printk on the
+   framebuffer's VT1 while leaving `/dev/console` on the core ring. Once,
+   30 seconds after BOOT, the guest console follower runs a bounded, read-only
+   snapshot of `/proc/cmdline`, `/proc/meminfo`, `/proc/buddyinfo`,
+   `/proc/lkl_quartet`, `/proc/lkl_shmem` (m3ay and later), the first 50
+   lines of `/proc/vmallocinfo`, `dmesg -l warn,err` (first 50 lines), and
+   the graphics device nodes. The snapshot reports its command/WAIT status;
+   no guest files or settings are altered. m3ax's
+   first build lacked the `/proc/cmdline` addition but proved the other
+   snapshots: `fbdev-shmem` setup failed `-ENOMEM` by guest time 0.066 s,
+   `/sys/class/graphics` was empty, `/dev/fb*` absent, and the snapshot WAIT
+   completed status 0 (`artifacts/ps5-loader-review/g23-m3ax-vt-fbdev-compositor.log:
+   461-477`). Its line 275 showing `console=lkl_console` came from
+   `/var/log/Xorg.0.log` with guest monotonic 7118.346, **before** m3ax boot
+   at 9173: it is a prior-boot Xorg replay, not evidence of m3ax's live
+   cmdline. m3ay's replay of **m3ax** `Xorg.0.log` does show `console=tty0
+   console=ttyLKL0` (`artifacts/ps5-loader-review/g23-m3ay-vt-shmem-compositor.log:
+   261-266`). m3ay narrowed the remaining fbdev failure to
+   `drm_client_buffer_vmap failed ret=-12`; `/dev/fb*` remained absent
+   (same log:567-583). Its `/proc/cmdline` and `/proc/lkl_shmem` snapshot
+   content was lost **after reading**: `guest_process_drain` read 2048-byte
+   chunks into PS5 wlroots' 1024-byte logger, so the long prior-boot
+   Xorg tail replay clipped the following report. The shell exited and
+   the shared stdout ring cannot be rewound. The session now takes the
+   read-only snapshot **before** spawning journal/Xorg followers and
+   drains 512-byte chunks from both stdout and the kernel printk ring
+   (still at most 16 KiB/channel/callback). On the first `LKL SIGBUS`
+   printk, even when its marker straddles ring reads, it takes a separate
+   bounded read-only `/proc/lkl_quartet` snapshot immediately rather than
+   waiting for Xorg's Apport exit marker; the existing session-end snapshot
+   remains. Every 10 seconds after BOOT, one read-only guest `awk` process
+   samples `/proc/loadavg`, `/proc/pressure/cpu`,
+   `/proc/pressure/memory`, the first `/proc/stat` line,
+   `/proc/lkl_quartet` and `/proc/lkl_shmem`: exactly one labelled line
+   per file, compacted to 420 bytes and explicitly marked if truncated.
+   A failed/unfinished sample disables subsequent samples rather than
+   accumulating child processes. The changed 4 GiB fake-core host test
+   covers sampler cadence, six lines and all three quartet snapshots;
+   the next changed console row must establish the live proc fields.
 
    g16's first 64/16 attempt **failed before donation**: root image,
    INIT+PREPARE and installer passed, but `ml_attach` returned step 16 and
