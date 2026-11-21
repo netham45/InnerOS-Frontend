@@ -473,17 +473,19 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    disassembled `modesetting_drv.so+0xecfb` as the hardware-cursor upload into
    a NULL `cursor_bo->ptr`: the cursor dumb buffer's shared mmap had failed.
    `shared_unaligned_mmap 1` identifies the remaining `file ? pgoff : 0`
-   colour check in `kernel/mm/mmap.c`; Ps5Mem owns the follow-up kernel fix.
+   colour check in `kernel/mm/mmap.c`; Ps5Mem fixed that check for m3aw.
    `CONFIG_VT=y` already serves Xorg's VT2: the PS5-only `VT_CONSOLE=n`
-   controls console registration, not this cursor fault. No guest files,
-   package settings or ps5wl-side mapping workaround are changed.
-   The console owner captures screenshots at 30-second intervals
-   on TCP 9531. The 4 GiB Ubuntu desktop remains **unqualified** until a
-   receipt shows Plasma displayed, guest shutdown, RAM_RETURN and audit
-   CLEAN. This is a new 4 GiB row, not a retry of K3072.
-   The RAM-base queue defect is corrected in the core and m3ao BOOTed;
-   the remaining Xorg/greeter and presenter-flip failures require their own
-   changed-row verdict, not a guest desktop acceptance pass.
+   controls console registration, not this cursor fault. The changed m3aw
+   core BOOTed and showed the stock Ubuntu SDDM greeter, login prompt and
+   `Desktop Session: Plasma (X11)` on the PS5
+   (`build/ps5/evidence/winevenus/g23-m3aw-mmapcheck-greeter.png`;
+   `artifacts/ps5-loader-review/g23-m3aw-mmapcheck-compositor.log:8853-8859,
+   8958-8963,9131`). No SIGBUS appeared before that capture. The user, not
+   an automated guest input script, performs any login. No guest files,
+   package settings or ps5wl-side mapping workaround changed. Screenshots
+   continue at 30-second intervals on TCP 9531. The 4 GiB desktop remains
+   **unqualified** until Plasma is displayed and guest shutdown, RAM_RETURN
+   and audit CLEAN complete; the greeter is a narrower proved result.
    g16's first 64/16 attempt **failed before donation**: root image,
    INIT+PREPARE and installer passed, but `ml_attach` returned step 16 and
    ps5wl fell back to a plain compositor. It exited cleanly at the bounded
