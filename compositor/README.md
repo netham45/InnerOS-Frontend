@@ -480,12 +480,32 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    `Desktop Session: Plasma (X11)` on the PS5
    (`build/ps5/evidence/winevenus/g23-m3aw-mmapcheck-greeter.png`;
    `artifacts/ps5-loader-review/g23-m3aw-mmapcheck-compositor.log:8853-8859,
-   8958-8963,9131`). No SIGBUS appeared before that capture. The user, not
-   an automated guest input script, performs any login. No guest files,
-   package settings or ps5wl-side mapping workaround changed. Screenshots
-   continue at 30-second intervals on TCP 9531. The 4 GiB desktop remains
-   **unqualified** until Plasma is displayed and guest shutdown, RAM_RETURN
-   and audit CLEAN complete; the greeter is a narrower proved result.
+   8958-8963,9131`). After the user's manual login, the PS5 screenshot
+   `build/ps5/evidence/winevenus/g23-m3aw-plasma-login.png` visibly showed
+   the stock Plasma X11 wallpaper, panel and clock at 1920x1080; the guest
+   reached `graphical-session.target` with `plasmashell` pid 1028
+   (`artifacts/ps5-loader-review/g23-m3aw-mmapcheck-compositor.log:
+   33318-33323,33647-33651`). No SIGBUS appeared before either capture.
+   No guest files, package settings or ps5wl-side mapping workaround changed.
+   Screenshots continue at 30-second intervals on TCP 9531. The 4 GiB desktop
+   remains **unqualified** pending guest shutdown, RAM_RETURN and audit CLEAN;
+   the logged-in screenshot proves presentation but not completion. Repeated
+   stock `plasmashell` `mprotect failed in ExecutableAllocator::makeExecutable:
+   Permission denied` messages are under investigation as a possible
+   kernel hostshm memfd `VM_MAYEXEC` restriction; do not call a JIT-degraded
+   desktop a passing row without isolating the mapping and cause.
+   For the next VT_CONSOLE-enabled desktop blob, the PS5 BOOT recipe retains
+   `vkms.disable=1 snd_aloop.enable=0` and adds `console=tty0
+   console=ttyLKL0` in that order: printk is mirrored on the framebuffer's
+   VT1, while the last console keeps `/dev/console` attached to the core ring.
+   Once, 30 seconds after BOOT, the existing guest console follower also
+   runs a bounded, read-only snapshot of `/proc/meminfo`,
+   `/proc/buddyinfo`, `/proc/lkl_quartet`, the first 50 lines of
+   `/proc/vmallocinfo` and `dmesg -l warn,err`, and the graphics device
+   nodes. The snapshot reports its command/WAIT status; no guest files or
+   settings are altered. The changed 4 GiB fake-core session host test passed;
+   this diagnostic is not a PS5 result until the next desktop run.
+
    g16's first 64/16 attempt **failed before donation**: root image,
    INIT+PREPARE and installer passed, but `ml_attach` returned step 16 and
    ps5wl fell back to a plain compositor. It exited cleanly at the bounded

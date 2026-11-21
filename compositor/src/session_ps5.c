@@ -103,28 +103,24 @@ static void guest_process_drain(void) {
 		}
 }
 
-/* Read-only shell reports cat's exit code even if cat itself fails before it
- * can print a proc report. The explicit WAIT below distinguishes that from a
- * failed shell/console relay; neither case is silently treated as a snapshot. */
-static void quartet_snapshot(const char *phase) {
-	static const char argv[] = "/bin/sh\0-c\0"
-		"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
-		"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
+/* A bounded read-only guest snapshot: the caller supplies one shell command
+ * and the CONSOLE ring carries its output. WAIT reports command failure rather
+ * than treating a missing or partial diagnostic as a successful snapshot. */
+static void guest_snapshot(const char *kind, const char *phase, const char *argv, size_t argv_len) {
 	struct lkl_ctl_spawn_args s = {
 		.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
 		.path = "/bin/sh", .argv_buf = argv,
-		.argv_len = sizeof(argv) - 1, .argc = 3,
+		.argv_len = argv_len, .argc = 3,
 	};
 	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &s);
 	if (rc < 0 || s.out_linux_errno || s.out_pid <= 0) {
-		wlr_log(WLR_ERROR, "guest-process: quartet snapshot %s unavailable ctl=%d linux_errno=%d pid=%d",
-			phase, rc, s.out_linux_errno, s.out_pid);
+		wlr_log(WLR_ERROR, "guest-process: %s snapshot %s unavailable ctl=%d linux_errno=%d pid=%d",
+			kind, phase, rc, s.out_linux_errno, s.out_pid);
 		return;
 	}
 	guest_output_active = 1;
-	wlr_log(WLR_INFO, "guest-process: quartet snapshot %s pid=%d", phase, s.out_pid);
-	/* This proc report only reads atomic counters; wait at most one second
-	 * while draining the console. On timeout retain the running guest. */
+	wlr_log(WLR_INFO, "guest-process: %s snapshot %s pid=%d", kind, phase, s.out_pid);
+	/* WAIT is nonblocking; the bounded console drain runs on every attempt. */
 	bool complete = false;
 	for (unsigned i = 0; i < 100; i++) {
 		struct lkl_ctl_wait_args w = {
@@ -136,16 +132,38 @@ static void quartet_snapshot(const char *phase) {
 			complete = rc == 0 && w.out_linux_errno == 0 &&
 				w.out_pid == s.out_pid && w.out_status == 0;
 			wlr_log(complete ? WLR_INFO : WLR_ERROR,
-				"guest-process: quartet snapshot %s wait ctl=%d linux_errno=%d pid=%d status=%d",
-				phase, rc, w.out_linux_errno, w.out_pid, w.out_status);
+				"guest-process: %s snapshot %s wait ctl=%d linux_errno=%d pid=%d status=%d",
+				kind, phase, rc, w.out_linux_errno, w.out_pid, w.out_status);
 			break;
 		}
 		const struct timespec pause = { .tv_nsec = 10000000 };
 		nanosleep(&pause, NULL);
 	}
 	if (!complete)
-		wlr_log(WLR_ERROR, "guest-process: quartet snapshot %s not complete before shutdown", phase);
+		wlr_log(WLR_ERROR, "guest-process: %s snapshot %s not complete before shutdown", kind, phase);
 	guest_process_drain();
+}
+
+static void quartet_snapshot(const char *phase) {
+	static const char argv[] = "/bin/sh\0-c\0"
+		"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
+		"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
+	guest_snapshot("quartet", phase, argv, sizeof(argv) - 1);
+}
+
+static void fbdev_snapshot(void) {
+	static const char argv[] = "/bin/sh\0-c\0"
+		"printf '\\nfbdev: meminfo buddyinfo quartet\\n'; "
+		"/usr/bin/cat /proc/meminfo /proc/buddyinfo /proc/lkl_quartet 2>&1; memrc=$?; "
+		"printf '\\nfbdev: vmallocinfo first 50\\n'; "
+		"/usr/bin/head -50 /proc/vmallocinfo 2>&1; vmrc=$?; "
+		"printf '\\nfbdev: warn/err dmesg first 50\\n'; "
+		"/usr/bin/dmesg -l warn,err 2>&1 | /usr/bin/head -50; "
+		"printf '\\nfbdev: graphics nodes\\n'; "
+		"/usr/bin/ls -la /sys/class/graphics/ /dev/fb* 2>&1; gfxrc=$?; "
+		"printf 'fbdev-diagnostics status=%d vmalloc=%d graphics=%d\\n' \"$memrc\" \"$vmrc\" \"$gfxrc\"; "
+		"test \"$memrc\" -eq 0 && test \"$vmrc\" -eq 0\0";
+	guest_snapshot("fbdev", "after-boot", argv, sizeof(argv) - 1);
 }
 void ps5wl_session_log_poll(void) {
 	for (unsigned batch = 0; batch < 8; batch++) {
@@ -222,6 +240,7 @@ void ps5wl_session_log_poll(void) {
 			wlr_log(WLR_ERROR, "guest-process: Xorg/SDDM tail unavailable ctl=%d linux_errno=%d pid=%d",
 					rc, xorg.out_linux_errno, xorg.out_pid);
 		}
+		fbdev_snapshot(); /* one read-only bounded report after the guest's procfs exists */
 	}
 	guest_process_drain();
 	if (xorg_exit_seen && !quartet_after_xorg) {

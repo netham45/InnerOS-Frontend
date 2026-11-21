@@ -42,6 +42,7 @@ static void note(const char *what) {
 /* ---- wlroots log stand-in ---- */
 static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls;
 static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
+static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sent, last_snapshot_fbdev;
 static int console_sent, gpu_stats_messages;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
 static int probe_during_boot, log_during_boot, journal_during_boot;
@@ -71,6 +72,8 @@ void _wlr_log(int importance, const char *fmt, ...) {
 		}
 		if (strstr(journal_log_line, "quartet-cat status=0"))
 			quartet_status_messages++;
+		if (strstr(journal_log_line, "fbdev-diagnostics status=0 vmalloc=0 graphics=2"))
+			fbdev_status_messages++;
 	}
 	va_end(ap);
 }
@@ -219,13 +222,29 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				return -EINVAL;
 			xorg_spawn_calls++;
 		} else if (strcmp(a->path, "/bin/sh") == 0 && a->argc == 3) {
-			static const char expected[] = "/bin/sh\0-c\0"
+			static const char quartet[] = "/bin/sh\0-c\0"
 				"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
 				"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
-			if (a->argv_len != sizeof(expected) - 1 ||
-					memcmp(a->argv_buf, expected, sizeof(expected) - 1) != 0)
-				return -EINVAL;
-			quartet_spawn_calls++;
+			static const char fbdev[] = "/bin/sh\0-c\0"
+				"printf '\\nfbdev: meminfo buddyinfo quartet\\n'; "
+				"/usr/bin/cat /proc/meminfo /proc/buddyinfo /proc/lkl_quartet 2>&1; memrc=$?; "
+				"printf '\\nfbdev: vmallocinfo first 50\\n'; "
+				"/usr/bin/head -50 /proc/vmallocinfo 2>&1; vmrc=$?; "
+				"printf '\\nfbdev: warn/err dmesg first 50\\n'; "
+				"/usr/bin/dmesg -l warn,err 2>&1 | /usr/bin/head -50; "
+				"printf '\\nfbdev: graphics nodes\\n'; "
+				"/usr/bin/ls -la /sys/class/graphics/ /dev/fb* 2>&1; gfxrc=$?; "
+				"printf 'fbdev-diagnostics status=%d vmalloc=%d graphics=%d\\n' \"$memrc\" \"$vmrc\" \"$gfxrc\"; "
+				"test \"$memrc\" -eq 0 && test \"$vmrc\" -eq 0\0";
+			if (a->argv_len == sizeof(quartet) - 1 &&
+					memcmp(a->argv_buf, quartet, sizeof(quartet) - 1) == 0) {
+				quartet_spawn_calls++;
+				last_snapshot_fbdev = 0;
+			} else if (a->argv_len == sizeof(fbdev) - 1 &&
+					memcmp(a->argv_buf, fbdev, sizeof(fbdev) - 1) == 0) {
+				fbdev_spawn_calls++;
+				last_snapshot_fbdev = 1;
+			} else return -EINVAL;
 		} else {
 			return -EINVAL;
 		}
@@ -237,7 +256,10 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		if (a->size != sizeof(*a) || a->pid != 42 || a->options != 1)
 			return -EINVAL;
 		a->out_pid = 42;
-		quartet_wait_calls++;
+		if (last_snapshot_fbdev)
+			fbdev_wait_calls++;
+		else
+			quartet_wait_calls++;
 		return 0;
 	}
 	case LKL_CTL_CONSOLE: {
@@ -251,7 +273,13 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		};
 		struct lkl_ctl_console_args *a = args;
 		if (a->size != sizeof(*a) || a->timeout_ms != 0) return -EINVAL;
-		if (a->flags == LKL_CONSOLE_READ_OUT && console_sent < 6 &&
+		if (a->flags == LKL_CONSOLE_READ_OUT && fbdev_spawn_calls && !fbdev_sent) {
+			static const char report[] = "MemTotal: 4000000 kB\nfbdev-diagnostics status=0 vmalloc=0 graphics=2\n";
+			if (a->buf_len < sizeof(report) - 1) return -EINVAL;
+			memcpy(a->buf, report, sizeof(report) - 1);
+			a->out_len = sizeof(report) - 1;
+			fbdev_sent = 1;
+		} else if (a->flags == LKL_CONSOLE_READ_OUT && console_sent < 6 &&
 				(console_sent < 2 || quartet_spawn_calls >= (console_sent - 2) / 2 + 1)) {
 			size_t n = strlen(lines[console_sent]);
 			if (a->buf_len < n) return -EINVAL;
@@ -272,7 +300,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			journal_during_boot = journal_spawn_calls;
 		}
 		if (a->cmdline == NULL || strcmp(a->cmdline,
-				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0") != 0) {
+				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0") != 0) {
 			note("BOOT_BAD_CMDLINE");
 			return -EINVAL;
 		}
@@ -346,6 +374,7 @@ static void reset(void) {
 	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; allocated_extents = 0; mapped_views = 0; alloc_fail = 0;
 	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
+	fbdev_spawn_calls = fbdev_wait_calls = fbdev_status_messages = fbdev_sent = last_snapshot_fbdev = 0;
 	console_sent = gpu_stats_messages = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
 	window_reservations = donated_runs = 0;
@@ -439,8 +468,9 @@ int main(void) {
 	CHECK(guest_log_messages == 1, "the guest ring cursor does not duplicate lines");
 	for (int i = 0; i < 28; i++) ps5wl_session_log_poll();
 	CHECK(journal_spawn_calls == 1 && xorg_spawn_calls == 1 && quartet_spawn_calls == 1 &&
+			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
 			plasma_log_messages == 1,
-			"stock journalctl and Xorg/SDDM tail detect split Xorg exit and snapshot quartet");
+			"read-only journal, Xorg/SDDM and one bounded post-boot fbdev diagnostic precede quartet");
 	ps5wl_session_log_poll();
 	const char *first_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&
