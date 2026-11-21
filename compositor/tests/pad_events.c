@@ -30,6 +30,41 @@ static int events(const struct ps5wl_pad_batches *out, unsigned kind)
 	return n;
 }
 
+/* The core adds SYN_REPORT at each batch boundary. libinput must never see
+ * a fresh tracking ID at its previous slot's old position before fresh X/Y
+ * arrive in the following frame: that produces its touch-jump rejection. */
+static void complete_contacts(const struct ps5wl_pad_batches *out)
+{
+	for (unsigned i = 0; i < out->count; ++i) {
+		const struct ps5wl_pad_batch *b = &out->batch[i];
+		if (b->kind != PS5WL_PAD_TOUCHPAD)
+			continue;
+		for (unsigned j = 0; j < b->count; ++j) {
+			if (b->event[j].type != EV_ABS ||
+				b->event[j].code != 0x39 || b->event[j].value < 0)
+				continue;
+			int x = 0, y = 0;
+			for (unsigned k = j + 1; k < b->count &&
+				!(b->event[k].type == EV_ABS && b->event[k].code == 0x2f); ++k) {
+				x |= b->event[k].type == EV_ABS && b->event[k].code == 0x35;
+				y |= b->event[k].type == EV_ABS && b->event[k].code == 0x36;
+			}
+			assert(x && y);
+		}
+	}
+}
+
+static int key_frame(const struct ps5wl_pad_batches *out, unsigned code)
+{
+	for (unsigned i = 0; i < out->count; ++i)
+		for (unsigned j = 0; j < out->batch[i].count; ++j)
+			if (out->batch[i].kind == PS5WL_PAD_TOUCHPAD &&
+				out->batch[i].event[j].type == EV_KEY &&
+				out->batch[i].event[j].code == code)
+				return (int)i;
+	return -1;
+}
+
 int main(void)
 {
 	struct ps5wl_pad_state state = {0};
@@ -61,10 +96,22 @@ int main(void)
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x39, 42) == 1);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x35, 100) == 1);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x36, 200) == 1);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0, 100) == 1);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 1, 200) == 1);
+	complete_contacts(&out);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x14a, 1) == 1);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x145, 1) == 1);
+	assert(key_frame(&out, 0x14a) == key_frame(&out, 0x145));
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x110, 1) == 1);
 	assert(has(&out, PS5WL_PAD_GAMEPAD, EV_KEY, 0x130, 0) == 1);
+	pad.touch[0].x = 120;
+	pad.touch[0].y = 230;
+	ps5wl_pad_events(&state, &pad, &out);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x39, 42) == 0);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x35, 120) == 1);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0, 120) == 1);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 1, 230) == 1);
+	complete_contacts(&out);
 
 	pad.buttons = 0;
 	pad.fingers = 2;
@@ -74,6 +121,7 @@ int main(void)
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x39, 87) == 1);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x14d, 1) == 1);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x145, 0) == 1);
+	assert(key_frame(&out, 0x145) == key_frame(&out, 0x14d));
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x110, 0) == 1);
 
 	struct ps5wl_pad_finger swap = pad.touch[0];
@@ -92,6 +140,7 @@ int main(void)
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x39, -1) == 2);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x14a, 0) == 1);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x14d, 0) == 1);
+	assert(key_frame(&out, 0x14a) == key_frame(&out, 0x14d));
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_KEY, 0x110, 1) == 0); /* no synthetic tap */
 
 	memset(&state, 0, sizeof(state));
@@ -104,6 +153,17 @@ int main(void)
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x35, 1919) == 1);
 	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x36, 1079) == 1);
 	assert(has(&out, PS5WL_PAD_GAMEPAD, EV_KEY, 0x13b, 1) == 1);
+	complete_contacts(&out);
+	/* Two simultaneous replacement contacts exceed eight events. Splitting
+	 * either contact's ID from its X/Y made libinput treat stale coordinates
+	 * as a new finger, then discard the next frame as a >20mm touch jump. */
+	pad.touch[0] = (struct ps5wl_pad_finger){ .id = 3, .x = 30, .y = 60 };
+	pad.touch[1] = (struct ps5wl_pad_finger){ .id = 4, .x = 1880, .y = 1000 };
+	ps5wl_pad_events(&state, &pad, &out);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x39, -1) == 2);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x39, 3) == 1);
+	assert(has(&out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0x39, 4) == 1);
+	complete_contacts(&out);
 	puts("PASS: DualSense MT touchpad, real click, slots, 2-finger, gamepad, bounded batches");
 	return 0;
 }

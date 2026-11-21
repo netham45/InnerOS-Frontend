@@ -96,6 +96,11 @@ tools/ps5ctl logs --port 9580 --retry 30        # installer log
    Create** on the DualSense; each asks "Are you sure?" first (Enter/Cross confirm, Escape/Circle cancel).
    Escape alone closes only the focused client.
 
+When PAD_INPUT is enabled for a Linux guest, the DualSense touchpad appears as a
+two-contact virtio-input touchpad. Its click is BTN_LEFT; each new contact's
+tracking ID and coordinates share one SYN_REPORT frame, and the primary contact
+also updates ABS_X/Y for pointer emulation.
+
 Logs are pulled from the console, since payloads listen on TCP:
 - `tools/ps5ctl logs --port 9530` for the compositor;
 - `tools/ps5ctl screenshot --port 9531 --output shot.png` for a screenshot.

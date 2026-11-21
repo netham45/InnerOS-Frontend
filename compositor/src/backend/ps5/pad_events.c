@@ -18,8 +18,8 @@ static void emit(struct ps5wl_pad_batches *out, unsigned kind, uint16_t type,
 {
 	struct ps5wl_pad_batch *batch = out->count ? &out->batch[out->count - 1] : NULL;
 	if (batch == NULL || batch->kind != kind || batch->count == PS5WL_PAD_BATCH_MAX) {
-		/* At most 17 buttons, 8 axes (including hats), two 5-event
-		 * replacement contacts and 4 tools/clicks: 39 events < 8 * 8. */
+		/* At most 17 buttons, 8 axes (including hats), two 7-event
+		 * replacement contacts and 4 tools/clicks: 43 events < 8 * 8. */
 		batch = &out->batch[out->count++];
 		batch->kind = kind;
 	}
@@ -60,6 +60,20 @@ static void gamepad(struct ps5wl_pad_state *state, const struct ps5wl_pad_sample
 	state->hat_x = hat_x;
 	state->hat_y = hat_y;
 }
+/* The core emits SYN_REPORT after every <=8-event batch. A new tracking ID
+ * must never reach libinput in one frame with the preceding contact's X/Y:
+ * that looks like a >20mm jump on the very next frame. */
+static void touch_reserve(struct ps5wl_pad_batches *out, unsigned need)
+{
+	if (!out->count)
+		return;
+	struct ps5wl_pad_batch *batch = &out->batch[out->count - 1];
+	if (batch->kind == PS5WL_PAD_TOUCHPAD &&
+		batch->count + need > PS5WL_PAD_BATCH_MAX) {
+		batch = &out->batch[out->count++];
+		batch->kind = PS5WL_PAD_TOUCHPAD;
+	}
+}
 
 static void touchpad(struct ps5wl_pad_state *state, const struct ps5wl_pad_sample *sample,
 		struct ps5wl_pad_batches *out)
@@ -90,6 +104,8 @@ static void touchpad(struct ps5wl_pad_state *state, const struct ps5wl_pad_sampl
 					break;
 				}
 	}
+	const int primary = assignment[0] >= 0 ? 0 : assignment[1] >= 0 ? 1 : -1;
+	const int old_primary = state->active[0] ? 0 : state->active[1] ? 1 : -1;
 	for (unsigned slot = 0; slot < 2; ++slot) {
 		const int which = assignment[slot];
 		const bool now = which >= 0;
@@ -98,9 +114,16 @@ static void touchpad(struct ps5wl_pad_state *state, const struct ps5wl_pad_sampl
 		const uint16_t x = now ? (sample->touch[which].x > 1919 ? 1919 : sample->touch[which].x) : 0;
 		const uint16_t y = now ? (sample->touch[which].y > 1079 ? 1079 : sample->touch[which].y) : 0;
 		const bool moved = now && (new_contact || state->x[slot] != x || state->y[slot] != y);
-		if ((state->active[slot] && (!now || new_contact)) || new_contact || moved) {
+		const bool pointer_changed = now && (int)slot == primary &&
+			(moved || old_primary != primary);
+		const bool release = state->active[slot] && (!now || new_contact);
+		const unsigned slot_events = (release || new_contact || moved || pointer_changed) +
+			release + new_contact + (moved ? 2u : 0u) +
+			(pointer_changed ? 2u : 0u);
+		if (slot_events) {
+			touch_reserve(out, slot_events);
 			emit(out, PS5WL_PAD_TOUCHPAD, EV_ABS, ABS_MT_SLOT, slot);
-			if (state->active[slot] && (!now || new_contact))
+			if (release)
 				emit(out, PS5WL_PAD_TOUCHPAD, EV_ABS, ABS_MT_TRACKING_ID, -1);
 			if (new_contact)
 				emit(out, PS5WL_PAD_TOUCHPAD, EV_ABS, ABS_MT_TRACKING_ID,
@@ -108,6 +131,10 @@ static void touchpad(struct ps5wl_pad_state *state, const struct ps5wl_pad_sampl
 			if (moved) {
 				emit(out, PS5WL_PAD_TOUCHPAD, EV_ABS, ABS_MT_POSITION_X, x);
 				emit(out, PS5WL_PAD_TOUCHPAD, EV_ABS, ABS_MT_POSITION_Y, y);
+			}
+			if (pointer_changed) {
+				emit(out, PS5WL_PAD_TOUCHPAD, EV_ABS, 0, x); /* ABS_X: INPUT_MT_POINTER */
+				emit(out, PS5WL_PAD_TOUCHPAD, EV_ABS, 1, y); /* ABS_Y */
 			}
 		}
 		state->active[slot] = now;
@@ -117,13 +144,20 @@ static void touchpad(struct ps5wl_pad_state *state, const struct ps5wl_pad_sampl
 			state->y[slot] = y;
 		}
 	}
+	const bool pressed = !!(sample->buttons & PS5WL_PAD_TOUCH_PRESS);
+	const unsigned key_events =
+		(!!state->fingers != !!fingers) +
+		((state->fingers == 1) != (fingers == 1)) +
+		((state->fingers == 2) != (fingers == 2)) +
+		(pressed != state->pressed);
+	if (key_events)
+		touch_reserve(out, key_events);
 	if (!!state->fingers != !!fingers)
 		emit(out, PS5WL_PAD_TOUCHPAD, EV_KEY, BTN_TOUCH, fingers != 0);
 	if ((state->fingers == 1) != (fingers == 1))
 		emit(out, PS5WL_PAD_TOUCHPAD, EV_KEY, BTN_TOOL_FINGER, fingers == 1);
 	if ((state->fingers == 2) != (fingers == 2))
 		emit(out, PS5WL_PAD_TOUCHPAD, EV_KEY, BTN_TOOL_DOUBLETAP, fingers == 2);
-	const bool pressed = !!(sample->buttons & PS5WL_PAD_TOUCH_PRESS);
 	if (pressed != state->pressed)
 		emit(out, PS5WL_PAD_TOUCHPAD, EV_KEY, BTN_LEFT, pressed);
 	state->fingers = fingers;
