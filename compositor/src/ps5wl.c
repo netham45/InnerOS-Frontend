@@ -1568,6 +1568,7 @@ static void destroy_backend(struct wlr_backend *backend) {
 	wlr_backend_destroy(backend);
 }
 static int compositor_main(int argc, char *argv[]) {
+	int exit_status = 0;
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
@@ -1962,6 +1963,20 @@ setenv("WAYLAND_DISPLAY", socket, true);
 		_exit(127);
 	}
 #endif
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
+	/* Probe after the native GPU and VideoOut are ready, but before any core
+	 * attach/donation/BOOT. A stock guest must not fall back to llvmpipe. */
+	const char *require_virgl = getenv("PS5WL_GPU_VIRGL");
+	if (require_virgl != NULL && strcmp(require_virgl, "1") == 0) {
+		int virgl_rc = gpu_result ? gpu_result : ps5wl_gpud_require_virgl();
+		if (virgl_rc) {
+			ps5log("fatal: hardware GL preflight failed rc=%d; refusing guest BOOT", virgl_rc);
+			exit_status = 1;
+			goto native_virgl_refusal;
+		}
+		ps5log("hardware GL preflight passed; guest BOOT permitted");
+	}
+#endif
 	/* The guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect).  No ops configured =
 	 * a plain compositor. */
 	const struct ps5wl_session_ops *session_ops = ps5wl_session_ops_default();
@@ -2018,6 +2033,14 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	wlr_log(WLR_INFO, "Running Wayland compositor on WAYLAND_DISPLAY=%s",
 			socket);
 	wl_display_run(server.wl_display);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
+	goto native_virgl_continue;
+native_virgl_refusal:
+	/* The session was never created, attached, or BOOTed. Use the normal
+	 * VideoOut/gpud teardown path, not an early process exit. */
+	ps5log_flush_wait(1000);
+native_virgl_continue:
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (server.session_start_job != NULL) {
 		/* A Quit or validation deadline ended the loop during startup.
@@ -2089,9 +2112,9 @@ setenv("WAYLAND_DISPLAY", socket, true);
 #ifdef PS5WL_PS5
 	ps5log("compositor clean shutdown");
 	ps5log_flush_wait(1000);
-	ps5_process_exit(0);
+	ps5_process_exit(exit_status);
 #endif
-	return 0;
+	return exit_status;
 }
 
 int main(int argc, char *argv[]) {

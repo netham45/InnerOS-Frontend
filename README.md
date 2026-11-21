@@ -54,20 +54,23 @@ flowchart LR
 make ps5-app        # SDK, dependencies, Mesa (RADV + Venus), GPU server, compositor, clients, installer
 ```
 
-Or step by step. Every step runs inside `env/run`, which builds the container
-on first use:
+Or use incremental targets. Prerequisite edges keep this order even under
+parallel `make`: SDK and native tools, checksum-pinned Mesa Vulkan **headers
+only** (needed by wlroots), PS5 dependencies, then the full Mesa/RADV build.
+`make deps-ps5`, `make mesa-ps5` and `make gpud-ps5` pull their prerequisites:
 
 ```sh
-make sdk            # ps5-payload-sdk v0.44 into .sdk/ (checksum-pinned)
-make deps-host      # host tools (wayland-scanner etc.) into build/host/sysroot
-make deps-ps5       # libffi, epoll-shim, wayland, pixman, xkbcommon, libdrm, wlroots → build/ps5/sysroot
-make mesa-ps5       # PS5 RADV + Venus ICD
-make gpud-ps5       # Venus GPU server library
-make pulse-ps5      # embedded static PA + native unix tone client
-make compositor-ps5 # build/ps5/compositor/ps5wl
-make clients-ps5    # ps5wl-demo, ps5wl-simple-shm
-make vkcube-ps5     # ps5wl-vkcube-venus
-make launcher       # launcher/ps5wl-install.elf (bundles compositor, demo, RADV, PulseAudio)
+make sdk
+make deps-host
+make mesa-headers-ps5 # pinned headers and vulkan-headers.pc, no Mesa compilation
+make deps-ps5         # wayland, pixman, xkbcommon, libdrm, wlroots
+make mesa-ps5         # PS5 RADV/Zink plus Venus ICD
+make gpud-ps5         # hardware virgl/Zink and Venus GPU server
+make pulse-ps5        # embedded static PA + native unix tone client
+make compositor-ps5   # build/ps5/compositor/ps5wl
+make clients-ps5      # ps5wl-demo, ps5wl-simple-shm
+make vkcube-ps5       # ps5wl-vkcube-venus
+make launcher         # installable launcher and compositor libraries
 ```
 
 Host build, for development and CI without a console:
@@ -142,7 +145,7 @@ console steps, clean `pactl exit`, and the output/lifecycle contract.
 | Path | Contents |
 |---|---|
 | `compositor/` | wlroots-based compositor `ps5wl`; `src/backend/ps5/` is the VideoOut/input backend |
-| `gpu-server/` | `ps5wl-gpud`: Venus (virglrenderer vkr) GPU server with vtest and render-protocol front ends |
+| `gpu-server/` | `ps5wl-gpud`: Venus and hardware virgl/Zink GPU server with vtest and render-protocol front ends |
 | `audio/` | PulseAudio PS5 sink, builtin modules/defaults, native tone client, host acceptance |
 | `clients/` | Test clients: `demo`, `simple-shm`, and `vkcube` variants (RADV / Venus / lavapipe) |
 | `launcher/` | Home-screen installer and foreground-app launcher (hbldr technique), plus the close helper |

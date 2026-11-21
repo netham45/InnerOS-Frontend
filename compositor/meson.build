@@ -85,6 +85,12 @@ if meson.is_cross_build()
     sources += ['src/session_none.c']
   endif
   cc = meson.get_compiler('c')
+  # Load Gallium as a first-level payload dependency before gpud's libGL:
+  # the PS5 SDK loader otherwise reaches it recursively from libGL's
+  # DT_NEEDED while libGL is still being loaded. Keep the library even though
+  # gpud accesses the DRI entry through libGL rather than a direct symbol.
+  kernel_copy_link_args += ['-Wl,--no-as-needed', '-lgallium-26.2.0',
+                            '-Wl,--as-needed']
   deps += dependency('ps5wl-gpud', static: true)
   vulkan_registry = meson.project_source_root() / '../build/mesa/sources/mesa-26.2.0/src/vulkan/registry/vk.xml'
   vulkan_trampolines = custom_target('vulkan-trampolines', input: vulkan_registry,

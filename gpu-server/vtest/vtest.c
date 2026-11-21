@@ -564,6 +564,41 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
     return ok;
 }
 #endif
+int ps5wl_gpud_require_virgl(void)
+{
+#ifdef PS5WL_GPUD
+    if (!virgl_exposed() || !virgl_initialize())
+        return -ENODEV;
+    virgl_begin();
+    int result = 0;
+    for (uint32_t id = 1; id <= 2; id++) {
+        uint32_t version = 0, size = 0;
+        virgl_renderer_get_cap_set(id, &version, &size);
+        if (!version || size < sizeof(uint32_t) || size % sizeof(uint32_t) || size > 65536) {
+            sync_trace("virgl preflight capset id=%u invalid version=%u bytes=%u", id, version, size);
+            result = -ENODEV;
+            break;
+        }
+        uint32_t *caps = calloc(1, size);
+        if (!caps) {
+            result = -ENOMEM;
+            break;
+        }
+        virgl_renderer_fill_caps(id, 0, caps);
+        sync_trace("virgl preflight capset id=%u version=%u bytes=%u reported_version=%u",
+                   id, version, size, caps[0]);
+        if (caps[0] != version)
+            result = -ENODEV;
+        free(caps);
+        if (result)
+            break;
+    }
+    virgl_end();
+    return result;
+#else
+    return -ENODEV;
+#endif
+}
 #ifdef PS5WL_GPUD
 static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 {

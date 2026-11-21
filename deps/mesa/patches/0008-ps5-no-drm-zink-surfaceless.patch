@@ -1,0 +1,29 @@
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -103,6 +103,9 @@
+     'drivers/dri2/platform_device.c',
+     'drivers/dri2/platform_surfaceless.c',
+   )
++  if with_ps5_zink
++    c_args_for_egl += '-DPS5WL_PS5_ZINK_NO_DRM'
++  endif
+ 
+   if with_platform_x11
+     files_egl += files('drivers/dri2/platform_x11.c')
+--- a/src/egl/drivers/dri2/platform_surfaceless.c
++++ b/src/egl/drivers/dri2/platform_surfaceless.c
+@@ -389,6 +389,14 @@
+     */
+    driver_loaded = surfaceless_probe_device(disp, disp->Options.ForceSoftware,
+                                             disp->Options.Zink);
++#ifdef PS5WL_PS5_ZINK_NO_DRM
++   /* PS5 has no DRM render node. Mesa's normal retry sets Options.Zink,
++    * but the surfaceless path previously required ForceSoftware to try a
++    * no-fd driver. Zink's no-fd DRI screen renders on native RADV, not CPU.
++    * Reuse its pbuffer loader before the final software fallback. */
++   if (!driver_loaded && disp->Options.Zink)
++      driver_loaded = surfaceless_probe_device_sw(disp);
++#endif
+    if (!driver_loaded && disp->Options.ForceSoftware) {
+       _eglLog(_EGL_DEBUG, "Falling back to surfaceless swrast without DRM.");
+       driver_loaded = surfaceless_probe_device_sw(disp);

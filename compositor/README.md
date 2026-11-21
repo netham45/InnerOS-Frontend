@@ -251,6 +251,39 @@ The ops that talk to the core are a table (`src/session.h`):
   options without adaptive fallback. An explicit native-app
   `PS5WL_LKL_RAM_MIB` may request less than the computed default, but cannot
   consume the reserved slack. Failure rolls back without a smaller guest.
+  The native PS5 Zink/Gallium renderer is a default-off guest feature until
+  **every** stock desktop GL process uses hardware. In the diagnostic
+  hardware-GL build, the compositor initializes vrend/Zink and verifies both
+  real virgl capsets before guest attach or BOOT. If the native renderer fails,
+  it logs the EGL stage/error and stops without booting a software-only
+  guest. This preflight cannot guarantee that later guest GL contexts succeed.
+  Mesa's surfaceless EGL normally retries a no-DRM DRI screen only after
+  setting `ForceSoftware`, even when its automatic Zink retry is requested.
+  PS5 has no DRM node and builds Zink (over its real RADV), not swrast:
+  `deps/mesa/patches/0008-ps5-no-drm-zink-surfaceless.patch` retries the
+  existing no-fd Zink screen without setting any software-rendering flag.
+  In the PS5 R4f diagnostic run, native vrend initialized OpenGL 4.6 and
+  served virgl capsets 1/2; Xorg's glamor accelerated on virgl/Zink/RADV.
+  After login, KWin's CONTEXT_INIT failed ENODEV and it used llvmpipe:
+  **whole-session hardware GL has not passed**. No guest environment or
+  distro settings are used as a workaround.
+  Never call `ps5_safety_grace()` after VideoOut arms a normal user session:
+  it sets a hard deadline as well as a heartbeat grace. R4e's extra
+  30-second preflight grace survived BOOT's phase restore and exited a
+  healthy guest. R4f leaves the interactive deadline at zero, retaining
+  the independent heartbeat and BOOT bounds.
+  The diagnostic launcher passes `LD_LIBRARY_PATH=/data/ps5wl` only to the
+  native compositor: PS5 SDK rtld ignores RUNPATH for nested GL → Gallium →
+  RADV dependencies. This path is never exported to the guest.
+  Gallium links SDK libc as the console-proven lavapipe ICD does: its public
+  `dlsym`/`dlclose`/`mmap` wrappers remain interposable through GOT slots
+  and the SDK-private weak hooks remain uncalled. `deps/mesa/build.py`
+  audits these bindings in Gallium/libGL. The compositor links Gallium
+  directly before libGL; the SDK loader uses the same executable protection
+  for both dependency paths, so this only changes load order. The
+  side-effect-free first-page Gallium renderer-string query runs before BOOT
+  and before vrend initialization to distinguish loader faults from
+  protection changes; neither query alone proves guest hardware GL.
   RAM_RETURN and direct-memory release follow HALT before DETACH.
   The F5 D3-f4/D2-f4 donor-crash/arena-revocation gate passed on the console;
   this permits (but does not prove) the session experiment. Build the size ladder

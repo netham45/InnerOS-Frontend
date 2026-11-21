@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -82,6 +83,20 @@ def prepare(driver='radv'):
     return destination, digest
 
 
+def install_ps5_headers(src, prefix):
+    # wlroots' Vulkan renderer needs headers before Mesa/RADV can be built.
+    # The pinned Mesa archive and patch inputs were SHA-verified by prepare().
+    for directory in ('vulkan', 'vk_video'):
+        shutil.copytree(src / 'include' / directory,
+                        prefix / 'include' / directory, dirs_exist_ok=True)
+    pkgconfig = prefix / 'lib/pkgconfig'
+    pkgconfig.mkdir(parents=True, exist_ok=True)
+    (pkgconfig / 'vulkan-headers.pc').write_text(
+        f'prefix={prefix}\nincludedir=${{prefix}}/include\n\n'
+        'Name: vulkan-headers\nDescription: Pinned Mesa Vulkan headers (no loader)\n'
+        f'Version: {PINS["mesa"]["version"]}\nCflags: -I${{includedir}}\n')
+
+
 def configure(name, src, options, env):
     binary = BASE / name
     cross_signature = None
@@ -110,7 +125,7 @@ def configure(name, src, options, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['tools', 'host', 'host-model', 'ps5', 'prepare'])
+    parser.add_argument('target', choices=['tools', 'host', 'host-model', 'ps5', 'prepare', 'headers-ps5'])
     parser.add_argument('--driver', choices=['radv', 'venus', 'lavapipe'], default='radv')
     args = parser.parse_args()
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
@@ -120,6 +135,9 @@ def main():
         return
     src, digest = prepare(args.driver)
     if args.target == 'prepare':
+        return
+    if args.target == 'headers-ps5':
+        install_ps5_headers(src, ROOT / 'build/ps5/sysroot')
         return
     env = os.environ.copy()
     env.setdefault('CC', 'clang')
@@ -159,10 +177,10 @@ def main():
                     ROOT / 'build/ps5/native.ini', '-Dllvm=disabled',
                     '-Dcpp_args=-I' + str(dependencies / 'include')]
         # ELF dependencies of libEGL/libGL (libgallium) and of libgallium
-        # (RADV) live beside the installed compositor under /data/ps5wl.
-        # Use a real ELF RUNPATH: the console's loader does not inherit the
-        # build sysroot, and user-side LD_LIBRARY_PATH is not an acceptance
-        # setting.
+        # (RADV) live beside the compositor under /data/ps5wl. RUNPATH is
+        # useful to other ELF loaders, but PS5 SDK rtld ignores it for nested
+        # DT_NEEDED (probes/audio P8). The native virgl launcher therefore
+        # supplies LD_LIBRARY_PATH=/data/ps5wl; no guest setting is needed.
         options += ['-Dc_link_args=-Wl,-rpath,/data/ps5wl',
                     '-Dcpp_link_args=-Wl,-rpath,/data/ps5wl']
         if args.driver == 'venus':
@@ -189,11 +207,7 @@ def main():
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':
-        # Mesa's ICD target emits vulkan.pc but does not install the Vulkan
-        # headers. Keep header ABI tied to the checksum-verified Mesa source.
-        for directory in ('vulkan', 'vk_video'):
-            shutil.copytree(src / 'include' / directory,
-                            prefix / 'include' / directory, dirs_exist_ok=True)
+        install_ps5_headers(src, prefix)
         # The console SDK's default libdir is libdata, while every other
         # cross dependency looks in lib/pkgconfig. Relocate all installed
         # Mesa metadata, not just Vulkan: gpud needs real EGL and GL here.
@@ -203,12 +217,36 @@ def main():
         for metadata in metadata_dir.glob('*.pc'):
             metadata.replace(pkgconfig / metadata.name)
         if args.driver == 'radv':
-            version = next(line for line in (prefix / 'lib/pkgconfig/vulkan.pc').read_text().splitlines()
-                           if line.startswith('Version:'))
-            (prefix / 'lib/pkgconfig/vulkan-headers.pc').write_text(
-                f'prefix={prefix}\nincludedir=${{prefix}}/include\n\n'
-                'Name: vulkan-headers\nDescription: Pinned Mesa Vulkan headers (no loader)\n'
-                f'{version}\nCflags: -I${{includedir}}\n')
+            # The console-proven lavapipe ICD also defines SDK public
+            # dl*/mmap wrappers with weak private hooks. They work because
+            # public calls have interposable GOT/PLT bindings: the native
+            # payload's initialized wrappers take precedence at runtime.
+            gallium_files = list((prefix / 'lib').glob('libgallium-*.so'))
+            if len(gallium_files) != 1:
+                raise RuntimeError(f'expected one Gallium DSO, found {gallium_files}')
+            public = {'dlopen', 'dlsym', 'dladdr', 'dlclose', 'dlerror', 'mmap', 'mprotect'}
+            private = {'__dlopen', '__dlsym', '__dladdr', '__dlclose',
+                       '__dlerror', 'kernel_mprotect'}
+            for library, required in (
+                    (gallium_files[0], ('dlsym', 'dlclose', 'mmap')),
+                    (prefix / 'lib/libGL.so.1.2.0', ('dlopen', 'dlsym'))):
+                symbols = subprocess.check_output(
+                    ['readelf', '--dyn-syms', '-W', str(library)], text=True)
+                relocations = subprocess.check_output(
+                    ['readelf', '-rW', str(library)], text=True)
+                for line in symbols.splitlines():
+                    fields = line.split()
+                    if len(fields) < 8 or not fields[0].endswith(':'):
+                        continue
+                    name = fields[7].split('@', 1)[0]
+                    if name in private and fields[4:7] != ['WEAK', 'DEFAULT', 'UND']:
+                        raise RuntimeError(f'{library}: private SDK hook defined: {line.strip()}')
+                    if name in public and fields[4:6] != ['GLOBAL', 'DEFAULT']:
+                        raise RuntimeError(f'{library}: public SDK binding hidden: {line.strip()}')
+                for symbol in required:
+                    if not re.search(r'R_X86_64_(?:GLOB_DAT|JUMP_SLOT)\s+\S+\s+'
+                                     + re.escape(symbol) + r'(?:\s|$)', relocations):
+                        raise RuntimeError(f'{library}: public {symbol} has no interposable GOT/PLT relocation')
 
 
 if __name__ == '__main__':

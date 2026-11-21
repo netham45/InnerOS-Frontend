@@ -6,6 +6,7 @@
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "../../session_ops.h"
 #endif
+#include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -35,7 +36,7 @@ static int close_video(void) {
  return handle >= 0 ? sceVideoOutClose(handle) : 0;
 }
 static void fatal_signal(int sig, siginfo_t *info, void *context) {
- char text[384]; size_t n = 0;
+ char text[704]; size_t n = 0;
  const char prefix[] = "ps5wl FATAL signal=0x";
  for (size_t i = 0; i < sizeof(prefix) - 1; ++i) text[n++] = prefix[i];
  static const char digits[] = "0123456789abcdef";
@@ -44,6 +45,10 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
  for (size_t i = 0; i < sizeof(middle) - 1; ++i) text[n++] = middle[i];
  uintptr_t address = (uintptr_t)info->si_addr;
  for (int shift = 60; shift >= 0; shift -= 4) text[n++] = digits[(address >> shift) & 15];
+ const char code_label[] = " code=0x";
+ for (size_t i = 0; i < sizeof(code_label) - 1; ++i) text[n++] = code_label[i];
+ for (int shift = 28; shift >= 0; shift -= 4)
+  text[n++] = digits[((unsigned)info->si_code >> shift) & 15];
  /* Firmware-measured prefix, also used by the Vulkan fault collector. */
  const mcontext_t *mc = &((const struct {
   unsigned char native_prefix[64]; mcontext_t machine;
@@ -56,6 +61,23 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
    for (const char *label = labels[r]; *label; ++label) text[n++] = *label;
    for (int shift = 60; shift >= 0; shift -= 4)
     text[n++] = digits[(values[r] >> shift) & 15];
+  }
+  /* Follow only the interrupted stack's current 16-KiB page: a corrupt
+   * saved frame must not send this fatal handler into a guard page. */
+  uintptr_t frame = (uintptr_t)mc->mc_rbp;
+  uintptr_t rsp = (uintptr_t)mc->mc_rsp;
+  uintptr_t page_end = (rsp & ~(uintptr_t)0x3fff) + 0x4000;
+  for (unsigned depth = 0; depth < 6; depth++) {
+   if ((frame & 7) || frame < rsp || frame > page_end - 16) break;
+   const uintptr_t *fp = (const uintptr_t *)frame;
+   uintptr_t next = fp[0], pc = fp[1];
+   const char frame_label[] = " frame0=0x";
+   for (size_t i = 0; i < sizeof(frame_label) - 1; ++i)
+    text[n++] = frame_label[i] == '0' ? digits[depth] : frame_label[i];
+   for (int shift = 60; shift >= 0; shift -= 4)
+    text[n++] = digits[(pc >> shift) & 15];
+   if (next <= frame) break;
+   frame = next;
   }
  }
  text[n++] = '\n'; ps5log_emergency_write(text, n);
@@ -148,6 +170,32 @@ int ps5_safety_init(struct wl_event_loop *loop) {
  for (unsigned i = 0; i < sizeof(signals)/sizeof(signals[0]); ++i)
   if (sigaction(signals[i], &action, NULL)) return -1;
  ps5log("fatal handlers installed SEGV BUS ILL ABRT FPE SYS PIPE; native mcontext offset=64");
+ /* PS5's dladdr can fail on custom-loaded DSOs; the symbol address is still
+  * useful when matched against a fatal RIP and the bundled Gallium ELF. */
+ void *dri_screen = dlsym(RTLD_DEFAULT, "driCreateNewScreen3");
+ Dl_info dri_module = {0};
+ int dri_mapped = dri_screen != NULL && dladdr(dri_screen, &dri_module);
+ ps5log("native GL DRI screen=%p dladdr=%d module=%s base=%p thread=%p stack=%p",
+  dri_screen, dri_mapped,
+  dri_mapped && dri_module.dli_fname ? dri_module.dli_fname : "(unavailable)",
+  dri_mapped ? dri_module.dli_fbase : NULL,
+  (void *)(uintptr_t)pthread_self(), (void *)&dri_screen);
+ /* This Gallium query's default case returns -1 without reading either
+  * pointer. It is on the SAME 16 KiB RX page as driCreateNewScreen3 (+0x3f90).
+  * Execute it before the first donation or BOOT to identify loader faults. */
+ void *gl_probe = dlsym(RTLD_DEFAULT, "dri_query_renderer_string");
+ ps5log("native GL execute pre-BOOT begin entry=%p thread=%p",
+  gl_probe, (void *)(uintptr_t)pthread_self());
+ if (!gl_probe) {
+  const char *gl_error = dlerror();
+  ps5log("native GL execute pre-BOOT unavailable: %s",
+   gl_error ? gl_error : "(no loader error)");
+  return -1;
+ }
+ int (*query_renderer_string)(void *, int, const char **) = gl_probe;
+ int gl_result = query_renderer_string(NULL, -1, NULL);
+ ps5log("native GL execute pre-BOOT end rc=%d expected=-1", gl_result);
+ if (gl_result != -1) return -1;
  heartbeat_timer = wl_event_loop_add_timer(loop, tick, NULL);
  if (!heartbeat_timer) return -1;
  atomic_store(&heartbeat, milliseconds());

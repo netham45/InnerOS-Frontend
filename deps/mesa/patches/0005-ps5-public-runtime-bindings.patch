@@ -1,10 +1,11 @@
 From: ps5wl contributors
-Subject: [PATCH] ps5: keep the defined dladdr runtime binding interposable
+Subject: [PATCH] ps5: keep used SDK public loader bindings interposable
 
-The canonical compiler dynamic list cannot override a version-script local:*
-rule for the ICD's own dladdr definition. Other public SDK runtime functions
-are imported, not defined by RADV; listing them as version-script exports makes
-lld reject the shared library. They remain bound by the payload CRT.
+The compiler dynamic list cannot override a version-script local:* rule.
+RADV's own dladdr and Gallium's SDK dlsym, dlclose and mmap definitions
+must remain global to bind calls through the native payload's interposable
+GOT slots. Other public functions are imported, not defined by these
+drivers; exporting undefined symbols makes lld reject the shared library.
 
 --- a/src/amd/vulkan/vulkan_ps5.sym
 +++ b/src/amd/vulkan/vulkan_ps5.sym
@@ -14,3 +15,16 @@ lld reject the shared library. They remain bound by the payload CRT.
  		vk_icd*;
 +		dladdr;
  	local:
+
+
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -77,5 +77,8 @@
+ 		@fd_drm_screen_create_renderonly@
+ 		@ac_init_shared_llvm_once@
+ 		@va_driver_init@
++		dlsym;
++		dlclose;
++		mmap;
+ 	local:
+ 		*;

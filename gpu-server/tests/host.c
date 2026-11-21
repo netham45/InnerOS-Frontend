@@ -2,6 +2,7 @@
 #include "ps5wl_gpud.h"
 #include <errno.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,16 +42,29 @@ static void *idle_probe(void *path)
 }
 int main(int argc, char **argv)
 {
-    if (argc != 3 && argc != 4) { fprintf(stderr, "usage: gpud-host VTEST_PATH RENDER_PATH [--ps5-limits]\n"); return 2; }
+    if (argc != 3 && argc != 4) { fprintf(stderr, "usage: gpud-host VTEST_PATH RENDER_PATH [--ps5-limits|--require-virgl]\n"); return 2; }
     signal(SIGTERM, handler); signal(SIGINT, handler);
     struct ps5wl_gpud_config config = {.vtest_path = argv[1], .render_path = argv[2]};
-    if (argc == 4) {
+    bool check_virgl = argc == 4 && !strcmp(argv[3], "--require-virgl");
+    if (argc == 4 && !check_virgl) {
         if (strcmp(argv[3], "--ps5-limits")) return 2;
         config.host_bytes_per_ctx = UINT64_C(128) * 1024 * 1024;
         config.max_ctx = 2;
     }
     int result = ps5wl_gpud_start(&config);
     if (result) { fprintf(stderr, "gpud start: %d\n", result); return 1; }
+    if (check_virgl) {
+        /* A native host built without hardware GL must reject the guest
+         * profile before it can connect and fall back to software. */
+        int preflight = ps5wl_gpud_require_virgl();
+        if (preflight != -ENODEV) {
+            fprintf(stderr, "virgl preflight unexpectedly accepted: %d\n", preflight);
+            ps5wl_gpud_stop(5000);
+            return 1;
+        }
+        fprintf(stderr, "virgl preflight refused unsupported renderer: %d\n", preflight);
+        stop = 1;
+    }
     if (getenv("GPUD_HOST_IDLE_PROBE")) { pthread_t t; pthread_create(&t, NULL, idle_probe, getenv("GPUD_HOST_IDLE_PROBE")); pthread_detach(t); }
     fprintf(stderr, "gpud ready pid=%ld in-process threads\n", (long)getpid());
     while (!stop) usleep(10000);

@@ -4,7 +4,7 @@ export PS5_PAYLOAD_SDK ?= $(REPO)/.sdk
 export PS5_HOST ?= 192.168.3.211
 export PLDMGR_PORT ?= 8084
 
-.PHONY: sdk hello deps-host deps-ps5 compositor-host compositor-ps5 deploy logs \
+.PHONY: sdk hello deps-host deps-ps5 mesa-headers-ps5 compositor-host compositor-ps5 deploy logs \
 	mesa-ps5 gpud-ps5 pulse-host pulse-ps5 pulse-test clients-ps5 vkcube-ps5 launcher ps5-app
 
 sdk:
@@ -16,22 +16,27 @@ hello:
 deps-host:
 	$(REPO)/deps/host/build.sh
 
-deps-ps5:
+# wlroots needs the Vulkan headers before the full Mesa/RADV build, but that
+# build itself needs libdrm from deps-ps5. Stage only pinned Mesa's headers first.
+mesa-headers-ps5:
+	$(REPO)/env/run $(REPO)/deps/mesa/build.sh headers-ps5
+
+deps-ps5: sdk deps-host mesa-headers-ps5
 	$(REPO)/deps/ps5/build.sh
 
 compositor-host: pulse-host
 	$(REPO)/compositor/build.sh host
 
-compositor-ps5: pulse-ps5
+compositor-ps5: pulse-ps5 gpud-ps5
 	$(REPO)/compositor/build.sh ps5
 
 # PS5 RADV (bundled by the launcher) and the Venus client driver.
-mesa-ps5:
+mesa-ps5: deps-ps5
 	$(REPO)/env/run $(REPO)/deps/mesa/build.sh tools
 	$(REPO)/env/run $(REPO)/deps/mesa/build.sh ps5
 	$(REPO)/env/run $(REPO)/deps/mesa/build.sh ps5 --driver venus
 
-gpud-ps5:
+gpud-ps5: mesa-ps5
 	$(REPO)/env/run python3 $(REPO)/gpu-server/build.py ps5
 
 pulse-host:
@@ -43,18 +48,18 @@ pulse-ps5:
 pulse-test: compositor-host
 	$(REPO)/env/run python3 $(REPO)/audio/test-host.py
 
-clients-ps5:
+clients-ps5: mesa-ps5
 	$(REPO)/clients/build.sh ps5
 
-vkcube-ps5:
+vkcube-ps5: mesa-ps5
 	$(REPO)/env/run $(REPO)/clients/vkcube/build.sh ps5 --driver venus
 
-launcher:
+launcher: compositor-ps5 clients-ps5 vkcube-ps5
 	$(REPO)/env/run $(MAKE) -C $(REPO)/launcher all
 
-# Everything needed for the installable PS5 app, in dependency order.
-ps5-app: sdk deps-host deps-ps5 mesa-ps5 gpud-ps5
-	$(MAKE) compositor-ps5 clients-ps5 vkcube-ps5 launcher
+# The launcher must package only completed gpud, compositor and clients,
+# including when make is invoked with -j.
+ps5-app: launcher
 
 # make deploy ELF=path/to/payload.elf
 deploy:

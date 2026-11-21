@@ -16,6 +16,10 @@ struct ps5wl_gpud_config {
  * device quota1GiB/context. VTEST_SOCKET_NAME overrides the compiled vtest
  * path, not an explicit path. Returns0 or negative errno; no process creation. */
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config);
+/* PS5 hardware-GL sessions call this before guest BOOT. Initialize the real
+ * Zink/vrend renderer and require both virgl capsets; never boot a stock guest
+ * when it would silently fall back to software GL. Returns 0 or -ENODEV. */
+int ps5wl_gpud_require_virgl(void);
 /* Stops accepting and disconnects clients. Returns -EBUSY if drain_ms expires;
  * in that case keep the GPU library and backing memory alive until app exit. */
 int ps5wl_gpud_stop(unsigned drain_ms);
