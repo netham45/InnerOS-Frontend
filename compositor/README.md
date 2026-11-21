@@ -816,23 +816,38 @@ systemd timers at 5 and 60 minutes. Their guest C benchmark records
 fork/exec, and two-thread futex round trips in `/var/log/ps5wl-bench.log`.
 It does not replace or configure the user's `/data/lkl/root.img`.
 For sustained-load profiling, `~/lkl-kernel/build/winevenus-bench-24.04/build-bench-load-image.sh`
-derives a second 12 GiB image with benchmark-only Plasma X11 autologin and
+derives a separate 12 GiB image with benchmark-only Plasma X11 autologin and
 local-APT/compile/copy plus Firefox/glxgears/vkcube workloads. The root
 service and desktop autostart timestamp each action in the benchmark follower
-log. Build its profiled installer with `PROFILE_BENCH_ROOT=1` and
-`PROFILE_BENCH_IMAGE=/data/lkl/bench-root.load.img`; the normal profiling
-installer still defaults to `/data/lkl/bench-root.img`. Upload the new image
-under a distinct staging path with one linear STOR and its final tail byte;
-multi-span REST+STOR truncates files on the PS5 FTP server. Require the
-full logical on-console SHA-256 match (not FTP SIZE or a prefix hash) before
-the atomic rename. Neither image touches the user's root.
+log. `BENCH_WAYLAND_SESSION=1` instead builds a **distinct** Wayland-session
+variant, installing Ubuntu's official `plasma-workspace-wayland` package and
+SDDM `plasmawayland.desktop` autologin in that benchmark image only. The
+Kubuntu 24.04.4 live ISO manifest does not include that optional package;
+neither the user's root image nor its distro settings change.
+Build its profiled installer with `PROFILE_BENCH_ROOT=1` and
+`PROFILE_BENCH_IMAGE=/data/lkl/bench-root.load.wayland.img`; the normal profiling
+installer still defaults to `/data/lkl/bench-root.img`. Upload each compact
+12 GiB image under a distinct staging path with one linear STOR; multi-span
+REST+STOR truncates files on the PS5 FTP server. Require the full logical
+on-console SHA-256 match (not FTP SIZE or a prefix hash) before the atomic
+rename. Only a deliberate 256 GiB extension uses the single final tail byte.
+
+The benchmark desktop relays up to 80 lines of `vulkaninfo --summary`,
+one bounded `vkcube --c 60` X11 or `vkcube-wayland --c 60` Wayland probe
+with `VK_LOADER_DEBUG=error,warn`, and up to 40 lines of each cycle's
+isolated Vulkan stdout/stderr. `--wsi` is **not** accepted by Ubuntu 24.04's
+vkcube CLI. The debug setting is scoped to that one measurement, never the
+user's distro or a production Linux acceptance setting. Its APT load
+reinstalls the explicit local benchmark `.deb`, so a concurrent stock
+PackageKit list refresh cannot make APT lose the package filename; brief
+APT list-lock contention is reported rather than disabling PackageKit.
 
 The profiling installer is built with `PS5WL_PROFILE=1` for the PS5
 compositor, GPU server and Pulse sink, plus `PROFILE_BENCH_ROOT=1` and
 `DESKTOP_SESSION=1` for its launcher; the launcher selects the separate
 root and sets `PS5WL_PROFILE_GUEST=1` only in this build. Guest profiling
 is compiled out of normal builds. Its guest log followers independently stream
-the benchmark and trace files and, from the first post-BOOT poll, the X11
+the benchmark and trace files and, from the first post-BOOT poll, the desktop
 user's own `/home/ps5bench/ps5wl-graphics.log` from its current write
 position. This avoids a stopped benchmark service hiding a live desktop's
 `vulkaninfo`/`vkcube` results or replaying a previous boot's results.
