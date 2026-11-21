@@ -620,10 +620,21 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    it retains the former root's ext4 UUID. The console owner backs up the
    live root before atomic replacement; no guest packages or settings
    were changed in place.
-   The build recipe at
-   `lkl-kernel/build/winevenus-kubuntu-24.04/build-image.sh` imports the
-   approved Ubuntu base tarball
-   `lkl-kernel/build/ps5core-desktop/ubuntu-root.tar.xz` (SHA256
+
+   For future stock image builds, subtract the ISO's
+   `casper/filesystem.manifest-remove` from its live `filesystem.manifest`
+   before comparing installed packages: the current root is missing
+   `ubuntu-kernel-accessories` and its 16 stock userland
+   dependencies/recommendations. `tools/kubuntu-image/build-stock.sh`
+   now installs that real Ubuntu meta-package (including BPF tools, C/Clang
+   development dependencies, `ieee-data` and `python3-netaddr`) before exporting
+   the next root. It does not add a generic kernel, kernel modules, firmware,
+   microcode or GRUB; LKL supplies the kernel. This does not alter the already
+   deployed user's root.
+
+   The tracked build recipe `lkl-kernel/tools/kubuntu-image/build-stock.sh`
+   obtains the approved Ubuntu base tarball from the dated Canonical URL pinned
+   in `sources.lock.json` (SHA256
    `820311e238ea34d76a8ca2643d6c01065212e9417109e7397d70472a236df261`);
    the ISO package comparison uses
    `https://cdimage.ubuntu.com/kubuntu/releases/24.04/release/kubuntu-24.04.4-desktop-amd64.manifest`
@@ -815,12 +826,14 @@ systemd timers at 5 and 60 minutes. Their guest C benchmark records
 `getpid`, pipe round trips, `mmap`/touch/`munmap` across 16 KiB–4 MiB,
 fork/exec, and two-thread futex round trips in `/var/log/ps5wl-bench.log`.
 It does not replace or configure the user's `/data/lkl/root.img`.
-For sustained-load profiling, `~/lkl-kernel/build/winevenus-bench-24.04/build-bench-load-image.sh`
-derives a separate 12 GiB image with benchmark-only Plasma X11 autologin and
-local-APT/compile/copy plus Firefox/glxgears/vkcube workloads. The root
+For sustained-load profiling, run the tracked `tools/kubuntu-image/build-stock.sh`
+followed by `tools/kubuntu-image/build-bench.sh --variant load-x11`, which
+derives a separate 12 GiB image from stock with benchmark-only Plasma X11 autologin
+and local-APT/compile/copy plus Firefox/glxgears/vkcube workloads. The root
 service and desktop autostart timestamp each action in the benchmark follower
-log. `BENCH_WAYLAND_SESSION=1` instead builds a **distinct** Wayland-session
-variant, installing Ubuntu's official `plasma-workspace-wayland` package and
+log. `tools/kubuntu-image/build-bench.sh --variant load-wayland` instead builds
+a **distinct** Wayland-session variant, installing Ubuntu's official
+`plasma-workspace-wayland` package and
 SDDM `plasmawayland.desktop` autologin in that benchmark image only. The
 Kubuntu 24.04.4 live ISO manifest does not include that optional package;
 neither the user's root image nor its distro settings change.
@@ -832,13 +845,33 @@ REST+STOR truncates files on the PS5 FTP server. Require the full logical
 on-console SHA-256 match (not FTP SIZE or a prefix hash) before the atomic
 rename. Only a deliberate 256 GiB extension uses the single final tail byte.
 
+Each benchmark image also contains `ps5wl-syslat`, a single-threaded 100,000
+sample-per-operation syscall benchmark. It uses `rdtsc`/`rdtscp` to print one
+bounded `syslat` line per operation with p50, p99 and mean cycles: raw `getpid`,
+a one-byte pipe write/read pair, `FUTEX_WAKE_PRIVATE` without a waiter, raw
+`SYS_clock_gettime`, and a 16 KiB `mmap`/`munmap` pair. In load variants, the
+idle one-shot finishes before display manager or sustained load starts; another
+one-shot runs 60 seconds after the load service starts. Both append to
+`/var/log/ps5wl-bench.log`, already relayed by the guest profiler follower.
+The identical x86-64 ELF also serves as the native Linux and FreeBSD-tier LKL
+reference; only the benchmark image carries the automatic services.
+The benchmark-only minute timer also logs one bounded `bench_softrender` line
+per guest process with `llvmpipe-*`/lavapipe threads or `swrast_dri.so`,
+`kms_swrast_dri.so`, or `libvulkan_lvp.so` mapped; the summary line reports
+the number scanned and found so an empty census is distinguishable from a
+missing sampler. Software rendering is a defect, not a benchmark setting.
+
 The benchmark desktop relays up to 80 lines of `vulkaninfo --summary`,
 one bounded `vkcube --c 60` X11 or `vkcube-wayland --c 60` Wayland probe
 with `VK_LOADER_DEBUG=error,warn`, and up to 40 lines of each cycle's
-isolated Vulkan stdout/stderr. `--wsi` is **not** accepted by Ubuntu 24.04's
-vkcube CLI. The debug setting is scoped to that one measurement, never the
-user's distro or a production Linux acceptance setting. Its APT load
-reinstalls the explicit local benchmark `.deb`, so a concurrent stock
+isolated Vulkan stdout/stderr. The bounded probe alone enables the
+benchmark-only `VK_LAYER_PS5WL_wsi_trace` explicit layer and `WAYLAND_DEBUG=client`:
+its `bench_wsi` begin/end lines trace swapchain create, image acquire,
+queue submit and present; up to 120 matching WSI/Wayland lines are relayed
+to identify an unfinished first-present call without relaying the full socket
+dump. `--wsi` is **not** accepted by Ubuntu 24.04's vkcube CLI. These debug
+settings never enter the user's distro or production Linux acceptance.
+Its APT load reinstalls the explicit local benchmark `.deb`, so a concurrent stock
 PackageKit list refresh cannot make APT lose the package filename; brief
 APT list-lock contention is reported rather than disabling PackageKit.
 
