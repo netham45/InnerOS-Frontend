@@ -1,17 +1,28 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
-# Session recipe lives in lkl-kernel, outside env/run's repository mount.
-# Refresh it before entering the container: an older staged copy builds cleanly
-# but silently drops newly selected BOOT flags.
+# The BOOT recipe and ABI headers live in lkl-kernel, outside env/run's
+# repository mount. Refresh both before entering the container: a stale recipe
+# silently drops newly selected flags; a stale ABI cannot even name new flags.
+# The pinned loader sources stay untouched (their resident build is separate).
 if [[ ${PS5WL_BUILD_ENV:-} != 1 && ${1:-host} == ps5 && ${PS5WL_SESSION:-false} == true ]]; then
-    recipe=${LKL_TREE:-$HOME/lkl-kernel}/ps5/app/ps5wl_boot_core.c
+    lkl=${LKL_TREE:-$HOME/lkl-kernel}
+    recipe=$lkl/ps5/app/ps5wl_boot_core.c
     [[ -f $recipe ]] || { echo "Missing PS5 BOOT recipe: $recipe" >&2; exit 1; }
-    mkdir -p "$ROOT/build/ps5/session-inputs/app"
-    if ! cmp -s "$recipe" "$ROOT/build/ps5/session-inputs/app/ps5wl_boot_core.c"; then
-        cp "$recipe" "$ROOT/build/ps5/session-inputs/app/ps5wl_boot_core.c"
+    in=$ROOT/build/ps5/session-inputs
+    mkdir -p "$in/app" "$in/abi"
+    if ! cmp -s "$recipe" "$in/app/ps5wl_boot_core.c"; then
+        cp "$recipe" "$in/app/ps5wl_boot_core.c"
         echo "Staged PS5 BOOT recipe from $recipe ($(sha256sum "$recipe"))"
     fi
+    for abi in "$lkl"/core/include/lkl_*.h; do
+        [[ -f $abi ]] || { echo "Missing PS5 core ABI headers under $lkl/core/include" >&2; exit 1; }
+        target=$in/abi/${abi##*/}
+        if ! cmp -s "$abi" "$target"; then
+            cp "$abi" "$target"
+            echo "Staged PS5 ABI ${abi##*/} ($(sha256sum "$abi"))"
+        fi
+    done
 fi
 if [[ ${PS5WL_BUILD_ENV:-} != 1 ]]; then
     if [[ ! -x "$ROOT/env/run" ]]; then
