@@ -31,6 +31,9 @@ static int failures;
 	"recoloured 0\nsigbus_erange 0\nsigbus_eopnotsupp 0\n" \
 	"sigbus_enomem 0\nsigbus_eio 0\nsigbus_vm_fault 1\n" \
 	"sigbus_last_addr " addr "\nsigbus_last_cause 4\n"
+#define QUARTET_SHMEM_REPORT(addr) \
+	"snapshot-file /proc/lkl_quartet\n" QUARTET_REPORT(addr) \
+	"snapshot-file /proc/lkl_shmem\nshmem_alloc_pages 7\n"
 
 /* ---- the trace every fake appends to ---- */
 static char trace[1024];
@@ -44,7 +47,7 @@ static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_s
 static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
 static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sent, last_snapshot_fbdev;
 static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, last_snapshot_sampler;
-static int sigbus_log_enabled, sigbus_chunks_sent;
+static int sigbus_log_enabled, sigbus_chunks_sent, login_log_enabled, login_chunks_sent;
 static int console_sent, gpu_stats_messages;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
 static int probe_during_boot, log_during_boot, journal_during_boot;
@@ -72,7 +75,7 @@ void _wlr_log(int importance, const char *fmt, ...) {
 			quartet_log_messages++;
 			memcpy(quartet_last_line, journal_log_line, sizeof(quartet_last_line));
 		}
-		if (strstr(journal_log_line, "quartet-cat status=0"))
+		if (strstr(journal_log_line, "quartet-shmem status=0"))
 			quartet_status_messages++;
 		if (strstr(journal_log_line, "fbdev-diagnostics status=0 vmalloc=0 graphics=2"))
 			fbdev_status_messages++;
@@ -99,29 +102,33 @@ int ml_detach(void) { note("ml_detach"); ml_attached = 0; return 0; }
 /* ---- sce direct memory fake ---- */
 static int64_t next_phys = 0x100000000LL;
 static int allocated_extents, mapped_views;
-static int alloc_fail;
+static int alloc_fail, alloc_ceiling, alloc_calls, failed_allocs, pre_donate_releases;
 static int window_reservations, donated_runs;
 int32_t sceKernelAllocateDirectMemory(int64_t s, int64_t e, size_t len, size_t align, int type, int64_t *phys) {
 	(void)s; (void)e;
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
+	alloc_calls++;
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_EXTENT_MIB == 1024
 	if (align != (1ull << 30) || len != (1ull << 30)) return -1;
 #else
 	(void)align;
 #endif
-	if (alloc_fail || type != 12) return -1;
+	if (alloc_fail || type != 12 || (alloc_ceiling && allocated_extents >= alloc_ceiling)) {
+		failed_allocs++;
+		return -1;
+	}
 	*phys = next_phys; next_phys += (int64_t)len; allocated_extents++; note("sce_alloc");
 	return 0;
 }
-int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) { (void)start; (void)len; allocated_extents--; note("sce_release"); return 0; }
+int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) { (void)start; (void)len; if (failed_allocs && !donated_runs) pre_donate_releases++; allocated_extents--; note("sce_release"); return 0; }
 int32_t sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags, int64_t phys, size_t align) {
 	(void)prot; (void)phys;
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_EXTENT_MIB == 1024
 	(void)len;
 	if (align != (2ull << 20)) return -1; /* physical GiB alignment does not imply VA alignment */
 #else
 	(void)align;
 #endif
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 256 && PS5WL_DONATE_MIB != 4096
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 256 && PS5WL_DONATE_EXTENT_MIB != 1024
 	(void)len;
 	if (flags == 0x10) {
 		if (mapped_views || window_reservations == 0 || *address == NULL) return -1;
@@ -133,7 +140,7 @@ int32_t sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags
 #else
 	if (flags) return -1;
 	*address = aligned_alloc(16384,
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_EXTENT_MIB == 1024
 			16384);
 #else
 			len);
@@ -235,8 +242,11 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			xorg_spawn_calls++;
 		} else if (strcmp(a->path, "/bin/sh") == 0 && a->argc == 3) {
 			static const char quartet[] = "/bin/sh\0-c\0"
-				"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
-				"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
+				"/usr/bin/awk 'FNR == 1 { printf \"snapshot-file %s\\n\", FILENAME } "
+				"{ if (length($0) == 0) { print \"\"; next } "
+				"for (i = 1; i <= length($0); i += 400) print substr($0, i, 400) }' "
+				"/proc/lkl_quartet /proc/lkl_shmem 2>&1; rc=$?; "
+				"printf 'quartet-shmem status=%d\\n' \"$rc\"; exit \"$rc\"\0";
 			static const char fbdev[] = "/bin/sh\0-c\0"
 				"printf '\\nfbdev: cmdline meminfo buddyinfo quartet shmem\\n'; "
 				"/usr/bin/cat /proc/cmdline /proc/meminfo /proc/buddyinfo /proc/lkl_quartet /proc/lkl_shmem 2>&1; memrc=$?; "
@@ -317,12 +327,14 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		static const char *const lines[] = {
 			"sddm: Plasma Wayland started\napport: execu",
 			"table: /usr/lib/xorg/Xorg\n",
-			QUARTET_REPORT("1000"),
-			"quartet-cat status=0\n",
-			QUARTET_REPORT("2000"),
-			"quartet-cat status=0\n",
-			QUARTET_REPORT("3000"),
-			"quartet-cat status=0\n",
+			QUARTET_SHMEM_REPORT("1000"),
+			"quartet-shmem status=0\n",
+			QUARTET_SHMEM_REPORT("2000"),
+			"quartet-shmem status=0\n",
+			QUARTET_SHMEM_REPORT("3000"),
+			"quartet-shmem status=0\n",
+			QUARTET_SHMEM_REPORT("4000"),
+			"quartet-shmem status=0\n",
 		};
 		struct lkl_ctl_console_args *a = args;
 		if (a->size != sizeof(*a) || a->timeout_ms != 0 ||
@@ -340,7 +352,17 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			memcpy(a->buf, report, sizeof(report) - 1);
 			a->out_len = sizeof(report) - 1;
 			fbdev_sent = 1;
-		} else if (a->flags == LKL_CONSOLE_READ_OUT && console_sent < 8 &&
+		} else if (a->flags == LKL_CONSOLE_READ_OUT && login_log_enabled && login_chunks_sent < 2 &&
+				console_sent >= 6) {
+			static const char *const login_chunks[] = {
+				"pam_unix(sddm:session): session ope",
+				"ned for user ubuntu(uid=1000) by ubuntu(uid=0)\n",
+			};
+			size_t n = strlen(login_chunks[login_chunks_sent]);
+			if (a->buf_len < n) return -EINVAL;
+			memcpy(a->buf, login_chunks[login_chunks_sent++], n);
+			a->out_len = n;
+		} else if (a->flags == LKL_CONSOLE_READ_OUT && console_sent < 10 &&
 				((console_sent < 2 && xorg_spawn_calls > 0) ||
 				 (console_sent >= 2 && quartet_spawn_calls >= (console_sent - 2) / 2 + 1))) {
 			size_t n = strlen(lines[console_sent]);
@@ -362,7 +384,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			journal_during_boot = journal_spawn_calls;
 		}
 		if (a->cmdline == NULL || strcmp(a->cmdline,
-				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0") != 0) {
+				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0 systemd.mask=systemd-networkd-wait-online.service") != 0) {
 			note("BOOT_BAD_CMDLINE");
 			return -EINVAL;
 		}
@@ -433,12 +455,13 @@ static bool done_called, done_clean;
 static void done(void *data, bool clean) { (void)data; done_called = true; done_clean = clean; }
 
 static void reset(void) {
-	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; allocated_extents = 0; mapped_views = 0; alloc_fail = 0;
+	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; allocated_extents = 0; mapped_views = 0; alloc_fail = alloc_ceiling = alloc_calls = failed_allocs = pre_donate_releases = 0;
+	next_phys = 0x100000000LL;
 	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
 	fbdev_spawn_calls = fbdev_wait_calls = fbdev_status_messages = fbdev_sent = last_snapshot_fbdev = 0;
 	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = last_snapshot_sampler = 0;
-	sigbus_log_enabled = sigbus_chunks_sent = 0;
+	sigbus_log_enabled = sigbus_chunks_sent = login_log_enabled = login_chunks_sent = 0;
 	console_sent = gpu_stats_messages = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
 	window_reservations = donated_runs = 0;
@@ -505,9 +528,42 @@ int main(void) {
 			mapped_views == 0 && strstr(trace, "RAM_RETURN,sce_release,") != NULL,
 			"windowed Quit returns ALL physical runs before releasing them");
 	ps5wl_session_destroy(s);
+#elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 12288
+	/* Adaptive 12 GiB target: the console can allocate only eleven contiguous
+	 * whole GiB; the failed first attempt must release all eleven before
+	 * retrying, and only the final eleven reach RAM_DONATE/BOOT. */
+	reset();
+	unsetenv("PS5WL_LKL_RAM_MIB");
+#if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
+	alloc_ceiling = 11;
+#endif
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "12 GiB target DMAP guest starts");
+#if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
+	CHECK(donated_bytes == (11264ull << 20) && donated_runs == 11 &&
+			allocated_extents == 11 && mapped_views == 0 &&
+			boot_ram_mib_seen == 11072 && donated_flags == LKL_RAM_F_DMAP &&
+			window_reservations == 0 && alloc_calls == 23 &&
+			failed_allocs == 1 && pre_donate_releases == 11,
+			"failed 12th GiB releases eleven BEFORE retry; DONATE eleven contiguous GiB, BOOT 11072 MiB with 192 MiB reserve");
+#else
+	CHECK(donated_bytes == (12288ull << 20) && donated_runs == 12 &&
+			allocated_extents == 12 && mapped_views == 0 &&
+			boot_ram_mib_seen == 12096 && donated_flags == LKL_RAM_F_DMAP &&
+			window_reservations == 0,
+			"twelve aligned contiguous GiB donate, BOOT 12096 MiB leaving 192 MiB slack");
+#endif
+	ps5wl_session_quit(s, false);
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED &&
+			donated_bytes == 0 && donated_runs == 0 && allocated_extents == 0 &&
+			mapped_views == 0 && strstr(trace, "RAM_RETURN,sce_release,") != NULL,
+			"DMAP Quit returns all accepted physical GiB before release");
+	ps5wl_session_destroy(s);
 #elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
-	/* The production 4 GiB profile requests four physically 1 GiB-aligned,
-	 * whole 1 GiB extents and the core's WB-switched DMAP route. */
+	/* The production 4 GiB profile requests four physically 1 GiB-aligned
+	 * whole 1 GiB extents and the core's WB-switched DMAP route; BOOT gets
+	 * 4032 MiB, leaving 64 MiB donated but outside the guest for PT reserve. */
 	reset();
 	unsetenv("PS5WL_LKL_RAM_MIB");
 	probe_during_boot = 1;
@@ -519,8 +575,8 @@ int main(void) {
 			"event loop drains the kernel ring during blocking BOOT, before journalctl");
 	CHECK(donated_bytes == (4096ull << 20) && donated_runs == 4 &&
 			allocated_extents == 4 && mapped_views == 0 &&
-			boot_ram_mib_seen == 4096 && donated_flags == LKL_RAM_F_DMAP &&
-			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT 4 GiB");
+			boot_ram_mib_seen == 4032 && donated_flags == LKL_RAM_F_DMAP &&
+			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT 4032 MiB with 64 MiB donated reserve");
 	CHECK(gpu_stats_messages >= 1 && strstr(gpu_stats_line, "capset=128 threads=2") != NULL &&
 			strstr(gpu_stats_line, "snd_ctl=3 snd_err=1 snd_tx=2") != NULL,
 			"GPU capset and PCI sound-queue counters polled during blocking BOOT");
@@ -550,25 +606,37 @@ int main(void) {
 	const char *first_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&
 			quartet_wait_calls == 1 && first_report != NULL &&
-			strcmp(first_report, "guest-process: " QUARTET_REPORT("1000")) == 0,
-			"first /proc/lkl_quartet report and shell status are awaited after Xorg exit");
+			strcmp(first_report, "guest-process: " QUARTET_SHMEM_REPORT("1000")) == 0,
+			"first paired quartet/shmem report and shell status are awaited after Xorg exit");
 	sigbus_log_enabled = 1;
 	ps5wl_session_log_poll();
 	CHECK(guest_log_messages == 3 && sigbus_chunks_sent == 2 &&
 			strstr(guest_log_line, "BUS: journalctl") != NULL &&
 			quartet_spawn_calls == 2 && quartet_wait_calls == 2 &&
 			quartet_log_messages == 2 && quartet_status_messages == 2 &&
-			strstr(quartet_last_line, QUARTET_REPORT("2000")) != NULL,
-			"first LKL SIGBUS split across kernel-ring reads triggers immediate complete quartet snapshot");
+			strstr(quartet_last_line, QUARTET_SHMEM_REPORT("2000")) != NULL,
+			"first LKL SIGBUS split across kernel-ring reads triggers immediate full quartet/shmem snapshot");
 	ps5wl_session_log_poll();
 	CHECK(quartet_spawn_calls == 2, "later kernel ring polls cannot repeat first-SIGBUS snapshot");
+	login_log_enabled = 1;
+	ps5wl_session_log_poll();
+	CHECK(login_chunks_sent == 2 && quartet_spawn_calls == 2,
+			"live SDDM PAM login marker split across CONSOLE reads does not snapshot early");
+	for (int i = 0; i < 59; i++) ps5wl_session_log_poll();
+	CHECK(quartet_spawn_calls == 2, "login+59 polls does not take the delayed snapshot");
+	ps5wl_session_log_poll();
+	CHECK(quartet_spawn_calls == 3 && quartet_wait_calls == 3 &&
+			strstr(quartet_last_line, QUARTET_SHMEM_REPORT("3000")) != NULL,
+			"login+60 polls snapshots both unabridged proc files once");
+	ps5wl_session_log_poll();
+	CHECK(quartet_spawn_calls == 3, "login+60 snapshot does not repeat");
 	ps5wl_session_quit(s, false);
 	const char *last_report = strstr(quartet_last_line, "guest-process: ");
-	CHECK(quartet_spawn_calls == 3 && quartet_wait_calls == 3 &&
-			quartet_log_messages == 3 && quartet_status_messages == 3 &&
+	CHECK(quartet_spawn_calls == 4 && quartet_wait_calls == 4 &&
+			quartet_log_messages == 4 && quartet_status_messages == 4 &&
 			last_report != NULL &&
-			strcmp(last_report, "guest-process: " QUARTET_REPORT("3000")) == 0,
-			"third full quartet report and shell status are awaited before guest poweroff");
+			strcmp(last_report, "guest-process: " QUARTET_SHMEM_REPORT("4000")) == 0,
+			"final paired quartet/shmem report and shell status are awaited before guest poweroff");
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean && donated_bytes == 0 &&
 			allocated_extents == 0 && mapped_views == 0 && !ml_attached &&

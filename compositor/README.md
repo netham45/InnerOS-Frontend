@@ -220,11 +220,32 @@ The ops that talk to the core are a table (`src/session.h`):
   selects the old common-directory layout for host fixtures, not native
   acceptance.
   Optional app-owned RAM donation uses Ps5Mem's `ps5/app/ps5wl_donate.c`, `-Ddonate_mib=N`,
-  `-Ddonate_extent_mib=E`, `-Ddonate_c=<file>`. The app donates before BOOT with **`LKL_RAM_F_KLEAVES`**:
-  write-back 2 MiB kernel-arena leaves removed by the core after HALT. Sony's direct-memory DMAP alias is uncached
-  and must not supply RAM; old `LKL_RAM_F_LEAVES` is refused. BOOT defaults to the compiled donation size N MiB;
-  an explicit native-app `PS5WL_LKL_RAM_MIB` may ask for less (never more). A donation/BOOT failure rolls back
-  without starting a smaller guest. RAM_RETURN and direct-memory release follow HALT before DETACH.
+  `-Ddonate_extent_mib=E`, `-Ddonate_c=<file>`. Extents smaller than 1 GiB use
+  `LKL_RAM_F_KLEAVES` (write-back 2 MiB arena leaves); physically aligned whole
+  1 GiB extents use `LKL_RAM_F_DMAP` after the core switches their initially
+  uncached DMAP leaves to write-back. Old `LKL_RAM_F_LEAVES` is refused.
+  The BOOT default is `N - R` MiB with `-Dboot_reserve_mib=R` (`R=0` by default,
+  nonzero `R` at least 4 MiB and smaller than N); the donated slack backs the
+  PS5 core's private page-table reserve. The desktop installer has explicit
+  `DESKTOP_DONATE_MIB`/`DESKTOP_BOOT_MIB` options, defaulting to 4096/4096
+  (unchanged zero-slack behavior): `make -C launcher ps5wl-install-desktop.elf
+  DESKTOP_DONATE_MIB=12288 DESKTOP_BOOT_MIB=12096 DESKTOP_ADAPTIVE=1`
+  targets up to twelve physically contiguous, 1 GiB-aligned GiB extents
+  under `LKL_RAM_F_DMAP`. It queries available direct memory, then retries
+  from the largest attainable whole-GiB count after releasing every extent
+  of a failed allocation before any DONATE; fewer than two GiB is refused.
+  BOOT takes the **actual** accepted MiB minus 192 MiB (e.g. 11 GiB donation
+  gives 11072 MiB guest RAM, with a ~173 MiB private reserve). This leaves
+  the hosted 32 GiB page-table floor even when the physical pool is smaller.
+  Without `DESKTOP_ADAPTIVE=1`, 12288/12096 remains a strict fixed-size
+  profile. Any physical discontinuity/misalignment fails before DONATE.
+  The installer refuses a nonzero slack smaller than 4 MiB or BOOT larger
+  than donation; adaptive profiles require at least 192 MiB reserve and a
+  2..12 GiB target. The earlier 4096/4032 reserve64 profile uses the same
+  options without adaptive fallback. An explicit native-app
+  `PS5WL_LKL_RAM_MIB` may request less than the computed default, but cannot
+  consume the reserved slack. Failure rolls back without a smaller guest.
+  RAM_RETURN and direct-memory release follow HALT before DETACH.
   The F5 D3-f4/D2-f4 donor-crash/arena-revocation gate passed on the console;
   this permits (but does not prove) the session experiment. Build the size ladder
   as 64/16 MiB (donation/extent), 256/16, 1024/64, then 3072/256, at most
@@ -535,6 +556,28 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    accumulating child processes. The changed 4 GiB fake-core host test
    covers sampler cadence, six lines and all three quartet snapshots;
    the next changed console row must establish the live proc fields.
+   On m3bd R0-v3, the PS5 page-table reserve served pages with zero refusals.
+   It only activates when the BOOT RAM length leaves donated slack, hence the
+   desktop profile above donates all four 1 GiB extents but BOOTs 4032 MiB;
+   the 10-second sampler remains enabled.
+   The 12 GiB desktop profile retains the six-line 10-second guest sampler
+   and takes read-only, complete `/proc/lkl_quartet` plus `/proc/lkl_shmem`
+   reports after the first kernel `LKL SIGBUS`, 60 one-second polls after
+   a live SDDM user-login PAM marker, and before HALT. The journal follower
+   uses `--lines=0` so old journal entries cannot fake a current login;
+   snapshot lines longer than 400 bytes are split rather than truncated.
+   The PS5 BOOT recipe sets `netdev=0`: the m3be console log showed
+   networkd enumerating only `lo`, then waiting ~120 seconds for a NIC that
+   cannot appear. The recipe's own kernel cmdline masks only
+   `systemd-networkd-wait-online.service`; the stock Ubuntu image and
+   all other network units are unchanged.
+   The fixed 12 GiB run on m3bf failed at the twelfth
+   `AllocateDirectMemory(1 GiB)` with `0x80020023` after eleven physically
+   contiguous GiB had been mapped; all eleven were released without DONATE
+   or BOOT (`artifacts/ps5-loader-review/g24-m3bf-reserve192-compositor.log:
+   74-88`). The adaptive donor is the changed next row: its fake-core
+   eleven-of-twelve host regression covers full release before retry,
+   one 11 GiB DMAP donation, BOOT 11072 MiB and complete RAM_RETURN.
 
    g16's first 64/16 attempt **failed before donation**: root image,
    INIT+PREPARE and installer passed, but `ml_attach` returned step 16 and

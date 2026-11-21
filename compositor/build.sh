@@ -63,7 +63,7 @@ if [[ $MODE == ps5 ]]; then
             [[ -f $IN/$f ]] || { echo "Missing $IN/$f; run compositor/tools/stage-session.sh first." >&2; exit 1; }
         done
         args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi" "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c")
-        args+=(-Ddonate_mib=0)      # explicit: meson keeps the previous value of an option that is not passed again
+        args+=(-Ddonate_mib=0 "-Dboot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}" "-Ddonate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}") # explicit: Meson retains omitted prior options
         if [[ ${PS5WL_DONATE_MIB:-0} -gt 0 ]]; then
             [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
             args+=("-Ddonate_mib=$PS5WL_DONATE_MIB" "-Ddonate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}" "-Ddonate_c=$IN/app/ps5wl_donate.c")

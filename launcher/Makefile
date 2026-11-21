@@ -41,6 +41,36 @@ ps5wl-uninstall.elf: $(SOURCES) hbldr.h fs.h Makefile $(CC)
 else
 ps5wl-install.elf ps5wl-uninstall.elf:
 	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) DESKTOP_SESSION=$(DESKTOP_SESSION)
+
+# Explicit desktop profile: unlike the plain installer target, this compiles
+# the session payload with matched donation/BOOT sizes before packaging it.
+# Zero slack retains the previously used 4096/4096 baseline; nonzero slack
+# must leave at least 4 MiB for the core's private page-table reserve.
+DESKTOP_DONATE_MIB ?= 4096
+DESKTOP_BOOT_MIB ?= 4096
+DESKTOP_ADAPTIVE ?= 0
+.PHONY: ps5wl-install-desktop.elf
+ps5wl-install-desktop.elf:
+	@set -eu; donate='$(DESKTOP_DONATE_MIB)'; boot='$(DESKTOP_BOOT_MIB)'; \
+	case "$$donate:$$boot" in *[!0-9:]*|:*|*:) echo "desktop RAM sizes must be positive integer MiB" >&2; exit 2;; esac; \
+	if [ "$$donate" -lt 1024 ] || [ "$$donate" -gt 16384 ] || [ $$((donate % 1024)) -ne 0 ] || \
+	   [ "$$boot" -lt 16 ] || [ "$$boot" -gt "$$donate" ]; then \
+		echo "desktop RAM: require 1..16 whole GiB donated and BOOT between 16 MiB and donation" >&2; exit 2; \
+	fi; \
+	reserve=$$((donate - boot)); \
+	if [ "$$reserve" -ne 0 ] && { [ "$$reserve" -lt 4 ] || [ "$$reserve" -gt 1024 ]; }; then \
+		echo "desktop RAM: donation minus BOOT must be 0 or 4..1024 MiB (L0 reserve)" >&2; exit 2; \
+	fi; \
+	if [ '$(DESKTOP_ADAPTIVE)' != 0 ] && [ '$(DESKTOP_ADAPTIVE)' != 1 ]; then \
+		echo "desktop adaptive donor must be 0 or 1" >&2; exit 2; \
+	fi; \
+	if [ '$(DESKTOP_ADAPTIVE)' = 1 ] && { [ "$$donate" -lt 2048 ] || [ "$$donate" -gt 12288 ] || [ "$$reserve" -lt 192 ]; }; then \
+		echo "desktop adaptive donor needs 2..12 GiB target and at least 192 MiB reserved" >&2; exit 2; \
+	fi; \
+	echo "desktop RAM: donate $$donate MiB as 1 GiB extents, BOOT $$boot MiB, reserve $$reserve MiB"; \
+	PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
+	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
+	cp ps5wl-install.elf $@
 endif
 clean:
 	rm -f ps5wl-install.elf ps5wl-uninstall.elf ps5wl-launch-probe.elf ps5wl-launch-test.elf ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf demo.elf vulkan.so icon0.png

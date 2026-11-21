@@ -16,9 +16,13 @@ option('core_abi_dir', type: 'string', value: '',
   description: 'PS5 session: directory with lkl_core_abi.h and lkl_bridge_abi.h (core/include of the lkl-kernel tree)')
 option('session_boot_c', type: 'string', value: '',
   description: 'PS5 session: C file defining ps5wl_session_boot_core() (the core owner BOOT recipe)')
-option('donate_mib', type: 'integer', value: 0, min: 0, max: 4096,
-  description: 'PS5 session: donate this many MiB of app direct memory before BOOT (KLEAVES below 1 GiB, aligned WB-switched DMAP for GiB extents; 0 = domain-0 bring-up RAM)')
+option('donate_mib', type: 'integer', value: 0, min: 0, max: 16384,
+  description: 'PS5 session: donate this many MiB of app direct memory before BOOT (KLEAVES below 1 GiB, aligned WB-switched DMAP for GiB extents; max 16 aligned 1 GiB extents; 0 = domain-0 bring-up RAM)')
 option('donate_extent_mib', type: 'integer', value: 16, min: 2, max: 1024,
   description: 'PS5 session: size of each direct-memory extent (up to 16 extents per donation; 1 GiB extents request 1 GiB physical alignment)')
+option('boot_reserve_mib', type: 'integer', value: 0, min: 0, max: 1024,
+  description: 'PS5 session: MiB to keep donated but outside guest BOOT for the hosted page-table reserve; must be zero or at least 4 and less than donate_mib (0 = original BOOT size)')
+option('donate_adaptive', type: 'boolean', value: false,
+  description: 'PS5 session GiB DMAP donor: probe available direct memory and retry smaller contiguous whole-GiB allocations down to one GiB; preserve compiled BOOT reserve')
 option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')

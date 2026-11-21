@@ -51,6 +51,18 @@ if meson.is_cross_build()
     endforeach
     includes += include_directories(loader / 'include', loader, get_option('core_abi_dir'))
     deps += cc_session.find_library('kernel_sys')
+    if get_option('boot_reserve_mib') > 0
+      if get_option('donate_mib') <= get_option('boot_reserve_mib') or get_option('boot_reserve_mib') < 4
+        error('-Dboot_reserve_mib needs a donation larger than the reserve and at least 4 MiB slack')
+      endif
+      add_project_arguments('-DPS5WL_BOOT_RESERVE_MIB=' + get_option('boot_reserve_mib').to_string(), language: 'c')
+    endif
+    if get_option('donate_adaptive')
+      if get_option('donate_extent_mib') != 1024 or get_option('donate_mib') < 2048 or get_option('boot_reserve_mib') < 192
+        error('-Ddonate_adaptive needs whole 1 GiB DMAP extents and at least 192 MiB BOOT reserve')
+      endif
+      add_project_arguments('-DPS5WL_DONATE_ADAPTIVE=1', language: 'c')
+    endif
     if get_option('donate_mib') > 0
       if get_option('donate_c') == ''
         error('-Ddonate_mib needs -Ddonate_c (ps5wl_donate.c)')

@@ -9,8 +9,9 @@
  * ABI: core/include/lkl_core_abi.h (STATE, HALT, DETACH, BRIDGE) and lkl_bridge_abi.h (KEY_POWER through the virtio-input
  * keyboard); loader library: ml_lib.h.  Every control struct starts with its own size (too small = EINVAL).
  *
- * BOOT is not here: its arguments (root disk, command line, RAM, scanout) are the core owner's recipe.  The build links a
- * function ps5wl_session_boot_core() supplied with -Dsession_boot_c=<file>; it calls ps5wl_core_ctl(LKL_CTL_BOOT, ...).
+ * BOOT arguments (root disk, command line, scanout) belong to the core owner's recipe. The build links
+ * ps5wl_session_boot_core(donated_mib) supplied with -Dsession_boot_c=<file>; it sizes BOOT from the
+ * donation actually accepted and calls ps5wl_core_ctl(LKL_CTL_BOOT, ...).
  */
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
@@ -41,8 +42,8 @@
 #define KEY_POWER_CODE 116
 #define EV_KEY_TYPE 1
 
-/* Supplied by the core owner's boot recipe (-Dsession_boot_c); returns 0 or a negative errno. */
-int ps5wl_session_boot_core(void);
+/* Supplied by the core owner's boot recipe; returns 0 or a negative errno. */
+int ps5wl_session_boot_core(unsigned donated_mib);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
@@ -60,13 +61,16 @@ static unsigned gpu_stats_polls;
 static int guest_output_active;
 static atomic_bool core_log_ready;
 static atomic_bool core_log_booted;
-static unsigned xorg_exit_match, sigbus_match;
+static unsigned xorg_exit_match, sigbus_match, login_match;
 static bool xorg_exit_seen, quartet_after_xorg, quartet_at_end;
-static bool sigbus_seen, quartet_after_sigbus;
+static bool sigbus_seen, quartet_after_sigbus, login_seen, quartet_after_login;
+static unsigned login_poll;
 static bool sampler_disabled;
-/* Apport emits this only after Xorg dies; match across CONSOLE read boundaries. */
+/* Apport emits this only after Xorg dies; match across CONSOLE read boundaries.
+ * The SDDM PAM marker is not emitted by the greeter's sddm-greeter:session. */
 static const char xorg_exit_marker[] = "executable: /usr/lib/xorg/Xorg";
 static const char sigbus_marker[] = "LKL SIGBUS";
+static const char login_marker[] = "pam_unix(sddm:session): session opened for user ";
 bool ps5wl_session_log_ready(void) {
 	return atomic_load_explicit(&core_log_ready, memory_order_acquire);
 }
@@ -103,6 +107,19 @@ static void guest_process_drain(void) {
 					}
 				}
 			}
+			if (!login_seen && atomic_load_explicit(&core_log_booted, memory_order_acquire))
+				for (unsigned i = 0; i < a.out_len; i++) {
+					if (buf[i] == login_marker[login_match])
+						login_match++;
+					else
+						login_match = buf[i] == login_marker[0] ? 1 : 0;
+					if (login_match == sizeof(login_marker) - 1) {
+						login_seen = true;
+						login_poll = guest_log_polls;
+						wlr_log(WLR_INFO, "guest-process: SDDM user login detected; paired proc snapshot in 60 polls");
+						break;
+					}
+				}
 		}
 }
 
@@ -150,10 +167,16 @@ static bool guest_snapshot(const char *kind, const char *phase, const char *path
 }
 
 static void quartet_snapshot(const char *phase) {
+	/* Both proc files, read-only and unabridged. Split individual long lines
+	 * rather than passing >512-byte records through PS5's bounded CONSOLE
+	 * reader/logger, which would silently discard diagnostic suffixes. */
 	static const char argv[] = "/bin/sh\0-c\0"
-		"/usr/bin/cat /proc/lkl_quartet 2>&1; rc=$?; "
-		"printf 'quartet-cat status=%d\\n' \"$rc\"; exit \"$rc\"\0";
-	(void)guest_snapshot("quartet", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
+		"/usr/bin/awk 'FNR == 1 { printf \"snapshot-file %s\\n\", FILENAME } "
+		"{ if (length($0) == 0) { print \"\"; next } "
+		"for (i = 1; i <= length($0); i += 400) print substr($0, i, 400) }' "
+		"/proc/lkl_quartet /proc/lkl_shmem 2>&1; rc=$?; "
+		"printf 'quartet-shmem status=%d\\n' \"$rc\"; exit \"$rc\"\0";
+	(void)guest_snapshot("quartet-shmem", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 
 static void fbdev_snapshot(void) {
@@ -250,13 +273,17 @@ void ps5wl_session_log_poll(void) {
 		++guest_log_polls;
 		if (guest_log_polls % 10 == 0 && !sampler_disabled)
 			guest_sample();
+		if (login_seen && !quartet_after_login && guest_log_polls - login_poll >= 60) {
+			quartet_after_login = true;
+			quartet_snapshot("login-plus-60s");
+		}
 	}
 	if (guest_log_polls == 30) {
 		/* Capture small proc reports before journalctl and `tail -F` replay
 		 * previous boots into the same destructive stdout console ring. */
 		fbdev_snapshot();
 		static const char argv[] = "/usr/bin/journalctl\0--follow\0--no-pager\0"
-			"--lines=50\0--output=short-monotonic\0";
+			"--lines=0\0--output=short-monotonic\0";
 		struct lkl_ctl_spawn_args s = {
 			.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
 			.path = "/usr/bin/journalctl", .argv_buf = argv,
@@ -305,8 +332,10 @@ static int ps5_attach(void *ctx) {
 	guest_log_cursor = 0;
 	guest_log_polls = 0;
 	gpu_stats_polls = 0;
-	xorg_exit_match = 0;
+	xorg_exit_match = sigbus_match = login_match = 0;
 	xorg_exit_seen = quartet_after_xorg = quartet_at_end = false;
+	sigbus_seen = quartet_after_sigbus = login_seen = quartet_after_login = false;
+	login_poll = 0;
 	guest_output_active = 0;
 	atomic_store_explicit(&core_log_ready, false, memory_order_release);
 	atomic_store_explicit(&core_log_booted, false, memory_order_release);
@@ -401,11 +430,53 @@ static int ps5_donate_ram(void *ctx) {
 	int rc;
 
 	(void)ctx;
-	wlr_log(WLR_INFO, "session: allocating %u MiB donation in %u MiB extents (%s VA)",
+	wlr_log(WLR_INFO, "session: allocating up to %u MiB donation in %u MiB extents (%s VA)",
 			(unsigned)PS5WL_DONATE_MIB, (unsigned)PS5WL_DONATE_EXTENT_MIB,
 #if defined(PS5WL_DONATION_WINDOWED)
 			"reused window");
 	rc = ps5wl_donation_alloc_window(&donate_ops, &donation, PS5WL_DONATE_MIB, PS5WL_DONATE_EXTENT_MIB);
+#elif defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
+			"mapped extents; adaptive whole GiB");
+	size_t available = 0;
+	int64_t start = -1;
+	unsigned target = PS5WL_DONATE_MIB / 1024;
+	const int query_rc = sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(),
+			1ull << 30, &start, &available);
+	if (query_rc == 0) {
+		unsigned n = available / (1ull << 30);
+		if (n < target)
+			target = n;
+	}
+	wlr_log(WLR_INFO, "session: whole-GiB direct-memory query rc=0x%x start=0x%llx available=%zu MiB; target=%u GiB",
+			(unsigned)query_rc, (unsigned long long)(uint64_t)start,
+			available >> 20, target);
+	if (target < 2) {
+		wlr_log(WLR_ERROR, "session: adaptive donor needs at least two whole contiguous GiB and 192 MiB reserve");
+		return -ENOMEM;
+	}
+	for (; target >= 2; target--) {
+		rc = ps5wl_donation_alloc(&donate_ops, &donation, target * 1024, 1024);
+		if (rc == 0)
+			break; /* each GiB is aligned/contiguous; nothing donated yet */
+		if (rc != -ENOMEM)
+			return rc;
+		if (target > 2)
+			wlr_log(WLR_INFO, "session: %u GiB allocation failed before DONATE; all extents released, retrying %u GiB",
+					target, target - 1);
+	}
+	if (rc != 0) {
+		wlr_log(WLR_ERROR, "session: cannot retain two contiguous whole GiB; refusing guest BOOT");
+		return rc;
+	}
+	if (donation.total <= (uint64_t)(PS5WL_BOOT_RESERVE_MIB + 16) << 20) {
+		wlr_log(WLR_ERROR, "session: donated RAM cannot leave %u MiB BOOT reserve; releasing all extents",
+				(unsigned)PS5WL_BOOT_RESERVE_MIB);
+		(void)ps5wl_donation_release(&donate_ops, &donation);
+		return -ENOMEM;
+	}
+	wlr_log(WLR_INFO, "session: adaptive donor retained %u contiguous whole GiB; BOOT %llu MiB with %u MiB hosted PT reserve",
+			donation.n, (unsigned long long)(donation.total >> 20) - PS5WL_BOOT_RESERVE_MIB,
+			(unsigned)PS5WL_BOOT_RESERVE_MIB);
 #else
 			"mapped extents");
 	rc = ps5wl_donation_alloc(&donate_ops, &donation, PS5WL_DONATE_MIB, PS5WL_DONATE_EXTENT_MIB);
@@ -433,8 +504,14 @@ static int ps5_ram_return(void *ctx) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
-	wlr_log(WLR_INFO, "session: BOOT begin");
-	return ps5wl_session_boot_core();
+	wlr_log(WLR_INFO, "session: BOOT begin%s",
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
+			" with donated RAM");
+	return ps5wl_session_boot_core((unsigned)(donation.total >> 20));
+#else
+			" without donation");
+	return ps5wl_session_boot_core(0);
+#endif
 }
 
 static int ps5_power_button(void *ctx) {
