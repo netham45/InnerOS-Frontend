@@ -468,9 +468,15 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    9031,9192-9209`). Xorg's fault was `SIGBUS -EOPNOTSUPP`, quartet
    rehome refusal why 6, VA slot 1 versus PFN colour 0 in a
    `VM_PFNMAP|VM_DONTEXPAND|VM_DONTDUMP` DRM GEM shmem VMA. Ps5Mem corrected
-   the kernel's DRM fake-offset placement; the changed core blob and PS5
-   desktop row still need separate qualification. No guest files, package
-   settings or ps5wl-side mapping workaround are changed.
+   the kernel's DRM fake-offset placement; m3av confirmed zero SIGBUS counters
+   but Xorg still failed, this time with SIGSEGV at address 0. Ps5Core
+   disassembled `modesetting_drv.so+0xecfb` as the hardware-cursor upload into
+   a NULL `cursor_bo->ptr`: the cursor dumb buffer's shared mmap had failed.
+   `shared_unaligned_mmap 1` identifies the remaining `file ? pgoff : 0`
+   colour check in `kernel/mm/mmap.c`; Ps5Mem owns the follow-up kernel fix.
+   `CONFIG_VT=y` already serves Xorg's VT2: the PS5-only `VT_CONSOLE=n`
+   controls console registration, not this cursor fault. No guest files,
+   package settings or ps5wl-side mapping workaround are changed.
    The console owner captures screenshots at 30-second intervals
    on TCP 9531. The 4 GiB Ubuntu desktop remains **unqualified** until a
    receipt shows Plasma displayed, guest shutdown, RAM_RETURN and audit
