@@ -151,6 +151,17 @@ sleeps between checks and stops on driver unload; closing a reader cancels its
 pending export. `VK_KHR_external_semaphore_fd` and SYNC_FD import/export are
 advertised only with those callbacks. External memory and fence fds remain
 disabled: neither DMA-BUF nor Linux `sync_file` ioctls are claimed.
+`0009-ps5-syncfd-deferred-export.patch` avoids an infinite host vkr/RADV
+wait if a binary sync-file export reaches the renderer before its signal
+submission. The export returns an unreadable socket immediately; a separate
+ticket survives Vulkan's reset of the source semaphore. On subsequent queue
+signal, the completion worker binds the ticket to that submission's GPU
+marker (or an imported fd) and signals the socket only after completion.
+Destroying the source cancels an unsignaled ticket; an abandoned reader
+releases the worker reference. An export still waiting for submission after
+two seconds logs its timestamp and ticket without blocking the submitting
+thread. A never-submitted signal leaves its payload unsignaled rather than
+inventing GPU completion. No distro-side settings or alternate ICD are used.
 
 The GPU server's vkr code exports semaphore fds for capability checks and
 closes them within the renderer process; this payload does not cross the guest

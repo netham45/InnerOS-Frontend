@@ -12,5 +12,18 @@ int ps5wl_ps5_syncfd_export(uint64_t sequence, uint64_t (*completed)(void *opaqu
 /* Forward an imported pollable payload through a fresh fd.  Its read
  * readiness is snapshotted independently of the source's lifetime. */
 int ps5wl_ps5_syncfd_forward(int source_fd, int *fd);
+/* The binary semaphore has not been submitted yet. Return an unreadable fd
+ * immediately and retain an independent ticket: a later signal submission
+ * supplies its GPU sequence (or an imported pollable fd). The producer holds
+ * one ticket reference until signal or cancellation; the worker holds another
+ * until completion or reader close. reset() does not cancel an exported
+ * payload, per Vulkan SYNC_FD copy-transference semantics. */
+struct ps5wl_ps5_syncfd_ticket;
+int ps5wl_ps5_syncfd_export_pending(uint64_t (*completed)(void *opaque),
+                                   void *opaque, int *fd,
+                                   struct ps5wl_ps5_syncfd_ticket **ticket);
+void ps5wl_ps5_syncfd_ticket_signal(struct ps5wl_ps5_syncfd_ticket *ticket,
+                                   uint64_t sequence, int imported_fd);
+void ps5wl_ps5_syncfd_ticket_cancel(struct ps5wl_ps5_syncfd_ticket *ticket);
 
 #endif

@@ -3,6 +3,8 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <threads.h>
@@ -16,6 +18,12 @@ struct exported_sync {
    void *opaque;
    int source_fd; /* -1: native queue marker; >=0: imported pollable payload */
    int writer;
+   unsigned refs; /* worker, plus owner until the pending submission is known */
+   bool pending, cancelled, warned;
+   uint64_t started_ns;
+};
+struct ps5wl_ps5_syncfd_ticket {
+   struct exported_sync *item;
 };
 
 static once_flag export_once = ONCE_FLAG_INIT;
@@ -39,6 +47,14 @@ init_exports(void)
    export_initialized = 1;
 }
 
+static uint64_t
+monotonic_ns(void)
+{
+   struct timespec now;
+   clock_gettime(CLOCK_MONOTONIC, &now);
+   return (uint64_t)now.tv_sec * 1000000000u + now.tv_nsec;
+}
+
 static int
 export_worker(void *unused)
 {
@@ -56,11 +72,22 @@ export_worker(void *unused)
          int dead = poll(&peer, 1, 0) > 0 &&
                     (peer.revents & (POLLHUP | POLLERR | POLLNVAL));
          int ready = 0;
-         if (!dead && item->source_fd >= 0) {
+         if (!dead && item->cancelled)
+            dead = 1;
+         if (!dead && item->pending) {
+            uint64_t now = monotonic_ns();
+            if (!item->warned && now - item->started_ns >= 2000000000ull) {
+               fprintf(stderr, "radv/ps5 syncfd pending-export >2s ticket=%p"
+                               " submit-not-received t_ns=%llu\n",
+                       (void *)item, (unsigned long long)now);
+               item->warned = true;
+            }
+         } else if (!dead && item->source_fd >= 0) {
             struct pollfd source = {.fd = item->source_fd, .events = POLLIN};
             ready = poll(&source, 1, 0) > 0 && (source.revents & POLLIN);
          } else if (!dead) {
-            ready = item->completed(item->opaque) >= item->sequence;
+            ready = !item->sequence ||
+                    item->completed(item->opaque) >= item->sequence;
          }
          if (ready) {
             /* A disconnected reader is not a fatal SIGPIPE.  The byte becomes
@@ -74,7 +101,8 @@ export_worker(void *unused)
             if (item->source_fd >= 0)
                close(item->source_fd);
             close(item->writer);
-            free(item);
+            if (--item->refs == 0)
+               free(item);
          } else {
             link = &item->next;
          }
@@ -96,9 +124,11 @@ export_worker(void *unused)
 
 static int
 export_payload(uint64_t sequence, uint64_t (*completed)(void *opaque),
-               void *opaque, int source_fd, int *fd)
+               void *opaque, int source_fd, int *fd,
+               struct ps5wl_ps5_syncfd_ticket **ticket)
 {
-   if (!fd || (source_fd < 0 && (!sequence || !completed)))
+   if (!fd || (source_fd < 0 && !completed) ||
+       (source_fd < 0 && !sequence && !ticket))
       return -EINVAL;
    call_once(&export_once, init_exports);
    if (!export_initialized)
@@ -113,15 +143,29 @@ export_payload(uint64_t sequence, uint64_t (*completed)(void *opaque),
       close(pair[1]);
       return -ENOMEM;
    }
+   struct ps5wl_ps5_syncfd_ticket *hold = NULL;
+   if (ticket) {
+      hold = malloc(sizeof(*hold));
+      if (!hold) {
+         free(item);
+         close(pair[0]);
+         close(pair[1]);
+         return -ENOMEM;
+      }
+      hold->item = item;
+   }
    *item = (struct exported_sync){.sequence = sequence, .completed = completed,
                                   .opaque = opaque, .writer = pair[1],
-                                  .source_fd = source_fd};
+                                  .source_fd = source_fd, .refs = ticket ? 2 : 1,
+                                  .pending = ticket != NULL,
+                                  .started_ns = monotonic_ns()};
 
    mtx_lock(&export_lock);
    if (!worker_started) {
       if (thrd_create(&export_thread, export_worker, NULL) != thrd_success) {
          mtx_unlock(&export_lock);
          free(item);
+         free(hold);
          close(pair[0]);
          close(pair[1]);
          return -ENOMEM;
@@ -133,6 +177,7 @@ export_payload(uint64_t sequence, uint64_t (*completed)(void *opaque),
    cnd_signal(&export_changed);
    mtx_unlock(&export_lock);
    *fd = pair[0];
+   if (ticket) *ticket = hold;
    return 0;
 }
 
@@ -155,7 +200,8 @@ finish_exports(void)
       if (item->source_fd >= 0)
          close(item->source_fd);
       close(item->writer);
-      free(item);
+      if (--item->refs == 0)
+         free(item);
    }
    cnd_destroy(&export_changed);
    mtx_destroy(&export_lock);
@@ -165,7 +211,7 @@ int
 ps5wl_ps5_syncfd_export(uint64_t sequence, uint64_t (*completed)(void *opaque),
                          void *opaque, int *fd)
 {
-   return export_payload(sequence, completed, opaque, -1, fd);
+   return export_payload(sequence, completed, opaque, -1, fd, NULL);
 }
 
 int
@@ -176,8 +222,49 @@ ps5wl_ps5_syncfd_forward(int source_fd, int *fd)
    int held = dup(source_fd);
    if (held < 0)
       return -errno;
-   int rc = export_payload(0, NULL, NULL, held, fd);
+   int rc = export_payload(0, NULL, NULL, held, fd, NULL);
    if (rc)
       close(held);
    return rc;
+}
+
+int
+ps5wl_ps5_syncfd_export_pending(uint64_t (*completed)(void *opaque),
+                                void *opaque, int *fd,
+                                struct ps5wl_ps5_syncfd_ticket **ticket)
+{
+   if (!ticket) return -EINVAL;
+   *ticket = NULL;
+   return export_payload(0, completed, opaque, -1, fd, ticket);
+}
+
+static void
+ticket_release(struct ps5wl_ps5_syncfd_ticket *ticket, bool cancel,
+               uint64_t sequence, int imported_fd)
+{
+   if (!ticket) return;
+   struct exported_sync *item = ticket->item;
+   int held = imported_fd >= 0 ? dup(imported_fd) : -1;
+   mtx_lock(&export_lock);
+   item->cancelled = cancel || (imported_fd >= 0 && held < 0);
+   item->source_fd = held;
+   item->sequence = sequence;
+   item->pending = false;
+   cnd_signal(&export_changed);
+   if (--item->refs == 0) free(item);
+   mtx_unlock(&export_lock);
+   free(ticket);
+}
+
+void
+ps5wl_ps5_syncfd_ticket_signal(struct ps5wl_ps5_syncfd_ticket *ticket,
+                                uint64_t sequence, int imported_fd)
+{
+   ticket_release(ticket, false, sequence, imported_fd);
+}
+
+void
+ps5wl_ps5_syncfd_ticket_cancel(struct ps5wl_ps5_syncfd_ticket *ticket)
+{
+   ticket_release(ticket, true, 0, -1);
 }

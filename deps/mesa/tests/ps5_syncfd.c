@@ -47,6 +47,43 @@ int main(void) {
    close(chained);
    close(first);
    close(second);
-   puts("ps5_syncfd: completion snapshots, waiting, and closed-reader cleanup passed");
+   /* Export-before-submit must return immediately with an unreadable fd.
+    * A Vulkan binary export resets the semaphore's state; the ticket must
+    * nonetheless survive until the later queue submission owns its marker. */
+   struct ps5wl_ps5_syncfd_ticket *pending = NULL, *cancelled = NULL;
+   int delayed = -1, dropped = -1, killed = -1;
+   assert(ps5wl_ps5_syncfd_export_pending(completed, &completed_seq,
+                                          &delayed, &pending) == 0);
+   assert(pending && !readable(delayed, 20));
+   ps5wl_ps5_syncfd_ticket_signal(pending, 7, -1);
+   assert(!readable(delayed, 20));
+   atomic_store_explicit(&completed_seq, 7, memory_order_release);
+   assert(readable(delayed, 300));
+   assert(read(delayed, &byte, 1) == 1 && byte == 1);
+   close(delayed);
+   assert(ps5wl_ps5_syncfd_export_pending(completed, &completed_seq,
+                                          &dropped, &pending) == 0);
+   close(dropped); /* worker may drop its ref before the submitter's ref */
+   poll(NULL, 0, 30);
+   ps5wl_ps5_syncfd_ticket_signal(pending, 9, -1);
+   assert(ps5wl_ps5_syncfd_export_pending(completed, &completed_seq,
+                                          &killed, &cancelled) == 0);
+   ps5wl_ps5_syncfd_ticket_cancel(cancelled);
+   struct pollfd cancelled_poll = {.fd = killed, .events = POLLIN};
+   assert(poll(&cancelled_poll, 1, 300) == 1);
+   assert(cancelled_poll.revents & POLLHUP);
+   close(killed);
+   int imported[2], imported_export = -1;
+   assert(pipe(imported) == 0);
+   assert(ps5wl_ps5_syncfd_export_pending(completed, &completed_seq,
+                                          &imported_export, &pending) == 0);
+   ps5wl_ps5_syncfd_ticket_signal(pending, 0, imported[0]);
+   close(imported[0]);
+   assert(!readable(imported_export, 20));
+   assert(write(imported[1], &byte, 1) == 1);
+   assert(readable(imported_export, 300));
+   close(imported[1]);
+   close(imported_export);
+   puts("ps5_syncfd: completion snapshots, deferred submit, imported payload, and closed-reader cleanup passed");
    return 0;
 }
