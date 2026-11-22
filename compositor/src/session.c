@@ -3,14 +3,15 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wayland-server-core.h>
 #include <wlr/util/log.h>
 
 #ifdef PS5WL_PS5
-/* The native title owns a BINDed core: when HALT refuses to quiesce, only
- * process-exit cleanup may reclaim its RAM. Host session tests do not link
- * the native title lifecycle and instead retain the failed session. */
-extern _Noreturn void ps5_process_exit(int status) __attribute__((weak));
+/* A refused RAMMAP quiesce keeps live guest pages mapped in gpud. The
+ * compositor must retry HALT rather than forcing process_exit to revoke
+ * mappings underneath still-running GPU workers. */
+extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
 #endif
 
 struct ps5wl_session {
@@ -25,6 +26,7 @@ struct ps5wl_session {
 	bool booted;
 #ifdef PS5WL_PS5
 	bool startup_in_progress; /* BOOT worker still owns session; defer native exit */
+	struct wl_event_source *halt_retry; /* retry EBUSY with guest pages intact */
 #endif
 	struct wl_event_source *poll;       /* guest_state() poll while powering off */
 	struct wl_event_source *deadline;   /* end of the wait for the guest's own poweroff */
@@ -34,7 +36,11 @@ struct ps5wl_session {
 static const struct ps5wl_session_config defaults = {
 	.poll_ms = 250,
 	.power_off_timeout_ms = 60000,
+#ifdef PS5WL_PS5
+	.halt_timeout_ms = 12000, /* core's RAMMAP barrier alone may need 5 s */
+#else
 	.halt_timeout_ms = 3000,
+#endif
 };
 
 static void stop_timers(struct ps5wl_session *s) {
@@ -50,6 +56,12 @@ static void stop_timers(struct ps5wl_session *s) {
 		wl_event_source_remove(s->start_quit);
 		s->start_quit = NULL;
 	}
+#ifdef PS5WL_PS5
+	if (s->halt_retry != NULL) {
+		wl_event_source_remove(s->halt_retry);
+		s->halt_retry = NULL;
+	}
+#endif
 }
 
 /* Return 1 for clean teardown, 0 for other teardown errors, -EBUSY if the
@@ -66,9 +78,7 @@ static int teardown(struct ps5wl_session *s) {
 		if (rc < 0) {
 			wlr_log(WLR_ERROR, "session: HALT failed rc=%d", rc);
 #ifdef PS5WL_PS5
-			wlr_log(WLR_ERROR, "session: refusing RAM_RETURN/DETACH with live core; retaining ownership for process-exit cleanup");
-			if (!s->startup_in_progress && ps5_process_exit != NULL)
-				ps5_process_exit(1);
+			wlr_log(WLR_ERROR, "session: refusing RAM_RETURN/DETACH/process-exit with live guest pages; retaining ownership for a later HALT");
 			return -EBUSY;
 #else
 			/* Non-native sessions keep their existing best-effort cleanup. */
@@ -98,10 +108,27 @@ static int teardown(struct ps5wl_session *s) {
 	return clean ? 1 : 0;
 }
 
+#ifdef PS5WL_PS5
+static void finish(struct ps5wl_session *s);
+static int halt_retry_tick(void *data)
+{
+	finish(data);
+	return 0;
+}
+#endif
 static void finish(struct ps5wl_session *s) {
 	int result = teardown(s);
-	if (result < 0)
-		return; /* neither callback nor display exit with core ownership live */
+	if (result < 0) {
+#ifdef PS5WL_PS5
+		/* An in-flight vrend submit can outlive the core's 5 s barrier.
+		 * The next HALT re-requests quiesce; never tear down gpud/VideoOut
+		 * or return donated memory while the guest pages remain mapped. */
+		s->halt_retry = wl_event_loop_add_timer(s->loop, halt_retry_tick, s);
+		if (s->halt_retry)
+			wl_event_source_timer_update(s->halt_retry, 1000);
+#endif
+		return;
+	}
 
 	s->state = PS5WL_SESSION_DONE;
 	wlr_log(WLR_INFO, "session: done, %s", result ? "clean" : "with teardown errors");
@@ -179,8 +206,20 @@ void ps5wl_session_destroy(struct ps5wl_session *s) {
 	}
 	stop_timers(s);
 	if (s->state != PS5WL_SESSION_DONE && (s->attached || s->donated || s->booted)) {
+#ifdef PS5WL_PS5
+		/* The display loop has already stopped: there is no timer to retry
+		 * from. Keep the bound process alive (sleeping between attempts)
+		 * until the core reports HALT 0; never release live guest pages. */
+		while (teardown(s) < 0) {
+			if (ps5_safety_grace)
+				ps5_safety_grace(s->config.halt_timeout_ms + 3000);
+			const struct timespec retry = {.tv_sec = 1};
+			nanosleep(&retry, NULL);
+		}
+#else
 		if (teardown(s) < 0)
-			return; /* retain the session and all native ownership */
+			return;
+#endif
 	}
 	free(s);
 }

@@ -80,6 +80,8 @@ static int core_origin_reads, core_origin_delay, fastpath_lines, disk_fs_logs, d
 static uint64_t core_origin_ns;
 static int profile_tail_calls, profile_graphics_tail_calls, profile_trace_calls, profile_trace_waits;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
+static atomic_int ledger_test_mode, ledger_boot_ready, ledger_host_records, ledger_first_ms;
+static struct timespec ledger_boot_at;
 static int probe_during_boot, log_during_boot, journal_during_boot;
 void ps5_safety_guest_printk(void) {}
 void ps5_safety_wait_boot_halt(void) {}
@@ -96,6 +98,8 @@ void _wlr_log(int importance, const char *fmt, ...) {
 	if (strstr(fmt, "guest-console:")) {
 		vsnprintf(guest_log_line, sizeof(guest_log_line), fmt, ap);
 		guest_log_messages++;
+		if (atomic_load(&ledger_test_mode))
+			atomic_fetch_add(&ledger_host_records, 1);
 	} else if (strstr(fmt, "guest-gpu:")) {
 		vsnprintf(gpu_stats_line, sizeof(gpu_stats_line), fmt, ap);
 		gpu_stats_messages++;
@@ -289,6 +293,24 @@ static uint64_t donated_bytes;
 static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc, halt_busy_remaining;
 static unsigned donated_flags;
 static unsigned boot_ram_mib_seen, boot_gpu_flags_seen;
+/* Fake BOOT publishes guest frame availability then checks the gpud capability
+ * before entering the guest. The real RAMMAP worker is tested separately. */
+static int fake_rammap_arm_rc, rammap_begin_calls, rammap_arm_calls;
+int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes) {
+	rammap_begin_calls++;
+	CHECK(guest_ram_bytes && guest_ram_bytes <= donated_bytes &&
+			core_state != LKL_STATE_RUNNING,
+			"RAMMAP preflight starts after donation and before BOOT");
+	note("RAMMAP_BEGIN");
+	return 0;
+}
+int ps5wl_session_rammap_finish(bool boot_failed) {
+	CHECK(rammap_begin_calls == 1 &&
+			boot_failed == (fake_rammap_arm_rc != 0),
+			"RAMMAP worker joined after the core BOOT gate");
+	note("RAMMAP_JOIN");
+	return fake_rammap_arm_rc;
+}
 static atomic_int slow_guest_spawn_ms, slow_guest_spawn_entered;
 int ps5wl_core_ctl(unsigned op, void *args) {
 	switch (op) {
@@ -354,6 +376,29 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		struct lkl_ctl_log_read_args *a = args;
 		if (a->size != sizeof(*a) || a->buf_len != 512)
 			return -EINVAL; /* PS5 wlroots logger has a 1024-byte limit */
+		if (atomic_load(&ledger_test_mode)) {
+			static const char *const lines[] = {
+				"ps5: ledger start period=50ms window=3000ms\n",
+				"ps5: ledger tick=0\n", "ps5: ledger tick=1\n",
+				"ps5: ledger end ticks=", "2\n",
+			};
+			if (!atomic_load(&ledger_boot_ready) ||
+					a->cursor >= sizeof(lines) / sizeof(lines[0]))
+				return 0;
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			long elapsed_ms = (now.tv_sec - ledger_boot_at.tv_sec) * 1000 +
+				(now.tv_nsec - ledger_boot_at.tv_nsec) / 1000000;
+			if (a->cursor == 0)
+				atomic_store(&ledger_first_ms, (int)elapsed_ms);
+			if (elapsed_ms < (long)a->cursor * 50)
+				return 0; /* one bounded ledger record per 50 ms tick */
+			size_t len = strlen(lines[a->cursor]);
+			memcpy(a->buf, lines[a->cursor], len);
+			a->out_len = len;
+			a->cursor++;
+			return 0;
+		}
 		if (a->cursor == 0) {
 			memcpy(a->buf, line, sizeof(line) - 1);
 			a->out_len = sizeof(line) - 1;
@@ -795,6 +840,13 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		}
 		boot_ram_mib_seen = (unsigned)(a->ram_bytes >> 20);
 		boot_gpu_flags_seen = a->gpu_flags;
+		if ((a->gpu_flags & LKL_BOOT_GPU_F_VIRGL) && donated_bytes) {
+			CHECK(rammap_begin_calls == 1,
+				"guest GPU probe requires concurrent RAMMAP preflight");
+			rammap_arm_calls++;
+			note("RAMMAP_ARM");
+			if (fake_rammap_arm_rc) return -ENODEV;
+		}
 		if (boot_rc) return boot_rc;
 		if (donated_bytes && a->ram_bytes > donated_bytes) return -ENOMEM;     /* BOOT takes its RAM from the donation */
 		if (a->gpu_scanout_w == 0) return -EINVAL;                              /* the scanout brings the virtio-input keyboard */
@@ -802,6 +854,10 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 		fake_pool_booted = 1;
 #endif
+		if (atomic_load(&ledger_test_mode)) {
+			clock_gettime(CLOCK_MONOTONIC, &ledger_boot_at);
+			atomic_store(&ledger_boot_ready, 1);
+		}
 		return 0;
 	}
 	case LKL_CTL_BRIDGE: {
@@ -912,10 +968,15 @@ static void reset(void) {
 	ps5_guest_clock_set_origin(0);
 	profile_tail_calls = profile_graphics_tail_calls = profile_trace_calls = profile_trace_waits = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
+	atomic_store(&ledger_test_mode, 0);
+	atomic_store(&ledger_boot_ready, 0);
+	atomic_store(&ledger_host_records, 0);
+	atomic_store(&ledger_first_ms, -1);
 	window_reservations = donated_runs = 0;
 	probe_during_boot = log_during_boot = journal_during_boot = 0;
 	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
 	halt_busy_remaining = 0;
+	fake_rammap_arm_rc = rammap_begin_calls = rammap_arm_calls = 0;
 	done_called = false; done_clean = false; boot_ram_mib_seen = boot_gpu_flags_seen = 0;
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 	fake_pool_prepared = fake_pool_registered = fake_pool_exported = 0;
@@ -1260,6 +1321,33 @@ int main(void) {
 			!ml_attached, "HALT EBUSY retains all GiB extents until retry succeeds, then returns/releases");
 	ps5wl_session_destroy(s);
 #endif
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 64
+	/* The core's BOOT reserves frames, then gates its FIRST virgl probe on
+	 * the concurrent RAMMAP selftest; failure refuses BOOT, not just Xorg. */
+	reset();
+	setenv("PS5WL_GPU_VIRGL", "1", 1);
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "virgl RAMMAP guest starts");
+	CHECK(rammap_begin_calls == 1 && rammap_arm_calls == 1 &&
+			strstr(trace, "RAM_DONATE,RAMMAP_BEGIN,BOOT,RAMMAP_ARM,") != NULL &&
+			strstr(trace, "BRIDGE_ADD,RAMMAP_JOIN,") != NULL,
+			"BOOT reserves guest frames then RAMMAP arms before guest virgl");
+	ps5wl_session_quit(s, true);
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean, "virgl RAMMAP session HALTs normally");
+	ps5wl_session_destroy(s);
+	reset();
+	fake_rammap_arm_rc = -EIO;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == -ENODEV,
+			"RAMMAP self-test refusal aborts BOOT before guest GPU probes");
+	CHECK(rammap_begin_calls == 1 && rammap_arm_calls == 1 &&
+			strstr(trace, "RAM_DONATE,RAMMAP_BEGIN,BOOT,RAMMAP_ARM,RAMMAP_JOIN,HALT(bound),") != NULL &&
+			core_state != LKL_STATE_RUNNING,
+			"BOOT gate rejects missing zero-copy capability; no degraded guest");
+	ps5wl_session_destroy(s);
+	unsetenv("PS5WL_GPU_VIRGL");
+#endif
 #if !defined(PS5WL_DONATE_MIB) || PS5WL_DONATE_MIB <= 256
 	/* orderly session: attach -> [donate] -> BOOT (+ bridge) -> Quit: power button, the guest powers off, HALT, [RAM_RETURN + release], DETACH */
 	reset();
@@ -1361,10 +1449,19 @@ int main(void) {
 	setenv("PS5WL_GPU_VIRGL", "1", 1);
 	reset();
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
-	CHECK(ps5wl_session_start(s) == 0, "start 3");
-	CHECK(boot_gpu_flags_seen == LKL_BOOT_GPU_F_VIRGL, "native virgl opt-in reaches the core's separate GPU flags");
+#ifdef PS5WL_DONATE_MIB
+	CHECK(ps5wl_session_start(s) == 0, "donated virgl RAMMAP guest starts");
+	CHECK(boot_gpu_flags_seen == LKL_BOOT_GPU_F_VIRGL &&
+			rammap_begin_calls == 1 && rammap_arm_calls == 1,
+			"native virgl opt-in reaches gated core GPU flags");
+#else
+	CHECK(ps5wl_session_start(s) == -EOPNOTSUPP &&
+			rammap_begin_calls == 0, "no donated guest RAM cannot enable virgl");
+#endif
 	ps5wl_session_destroy(s);
-	CHECK(core_state == LKL_STATE_HALTED && allocated_extents == 0 && strstr(trace, "DETACH,ml_detach,") != NULL, "destroy of a live session: HALT, release, DETACH");
+	CHECK(core_state == LKL_STATE_HALTED && allocated_extents == 0 &&
+			strstr(trace, "DETACH,ml_detach,") != NULL,
+			"destroy after virgl gate HALTs, releases and detaches");
 	unsetenv("PS5WL_GPU_VIRGL");
 	/* Without an app-side RAM override, a compiled donor BOOTs on exactly its donation; plain stays at 192 MiB. */
 	unsetenv("PS5WL_LKL_RAM_MIB");
@@ -1615,6 +1712,35 @@ int main(void) {
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean, "diagnostics worker guest tears down cleanly");
+	ps5wl_session_destroy(s);
+	/* BOOT prints a five-record ledger while its caller is still inside the
+	 * recipe. A dedicated worker must forward the split end marker and return
+	 * to the legacy tick queue before the four-second fallback. */
+	reset();
+	atomic_store(&ledger_test_mode, 1);
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_diag_start(loop) == 0,
+			"ledger reader starts before BOOT");
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "ledger guest starts");
+	ps5wl_session_log_booted();
+	for (int i = 0; i < 35 && atomic_load(&ledger_host_records) < 5; i++)
+		wl_event_loop_dispatch(loop, 10);
+	CHECK(atomic_load(&ledger_host_records) == 5 &&
+			atomic_load(&ledger_first_ms) >= 0 &&
+			atomic_load(&ledger_first_ms) < 250,
+			"all five ledger records forwarded from BOOT without waiting for the 1s timer");
+	for (int i = 0; i < 30; ++i) {
+		ps5wl_session_diag_request();
+		wl_event_loop_dispatch(loop, 10);
+	}
+	CHECK(ps5wl_session_diag_stop() == 0, "ledger worker stops");
+	CHECK(disk_journal_spawn_calls == 1,
+			"split ledger end returns worker to normal diagnostics before 4s");
+	ps5wl_session_diag_cleanup();
+	atomic_store(&ledger_test_mode, 0);
+	ps5wl_session_quit(s, false);
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean, "ledger guest tears down cleanly");
 	ps5wl_session_destroy(s);
 	unlink(img); rmdir(dir);
 	wl_event_loop_destroy(loop);

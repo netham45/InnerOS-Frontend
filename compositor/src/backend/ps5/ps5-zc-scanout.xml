@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="ps5_zc_scanout">
+  <copyright>
+    Copyright 2026 ps5wl contributors.
+    SPDX-License-Identifier: MIT
+  </copyright>
+  <interface name="ps5_zc_scanout" version="1">
+    <description summary="Private in-process GPU scanout image import">
+      The handle and description are issued by gpud; a compositor MUST validate
+      both against a live exported image before mapping any physical address.
+    </description>
+    <request name="create_image">
+      <arg name="image" type="new_id" interface="ps5_zc_image"/>
+      <arg name="handle_lo" type="uint"/>
+      <arg name="handle_hi" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="desc" type="array"/>
+    </request>
+  </interface>
+  <interface name="ps5_zc_image" version="1">
+    <description summary="An immutable exported resource with one frame in flight">
+      The core sends present after the guest's render fence retires. The
+      compositor answers done only after a real VideoOut flip completes.
+      A failed image is terminal, never silently replaced with a copy.
+    </description>
+    <request name="present">
+      <arg name="seq" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <event name="done">
+      <arg name="seq" type="uint"/>
+    </event>
+    <event name="failed">
+      <arg name="reason" type="uint"/>
+    </event>
+  </interface>
+</protocol>

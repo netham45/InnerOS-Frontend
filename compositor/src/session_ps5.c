@@ -68,12 +68,24 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
+#ifndef PS5WL_BOOT_RECIPE_TEST
+#include "ps5wl_gpu_budget.h"
+#if PS5WL_ALLOC_SITE_PROFILE
+/* Compiled only into the opt-in native idle-audit installer. */
+int gpud_vtest_virgl_context_census(char *out, size_t capacity);
+#endif
+#endif
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 #include "ps5wl_donate.h"
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 #include "ps5wl_venus_direct.h"
 #include "ps5wl_gpud.h"
+#include "ps5wl_gpu_budget.h"
 #endif
+#endif
+#ifndef PS5WL_BOOT_RESERVE_MIB
+/* A session without a configured hosted page-table reserve boots all donated RAM. */
+#define PS5WL_BOOT_RESERVE_MIB 0
 #endif
 
 #define CORE_ARG_MAGIC 0x3145524f434c4b4cULL    /* "LKLCORE1" */
@@ -92,6 +104,13 @@ static void session_end_snapshot(const char *phase);
 
 /* Supplied by the core owner's boot recipe; returns 0 or a negative errno. */
 int ps5wl_session_boot_core(unsigned donated_mib);
+/* Same sealed recipe calculates BOOT's actual RAM length after the hosted
+ * reserve and an optional native-app override; never validate frame offsets
+ * against the larger donor allocation by mistake. */
+int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes);
+int ps5wl_session_virgl_enabled(void);
+int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
+int ps5wl_session_rammap_finish(bool boot_failed);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
@@ -144,7 +163,7 @@ static struct {
 	pthread_t thread;
 	struct wl_event_source *completed_source;
 	int completed_fds[2];
-	bool running, pending, busy, stop, ledger_pending;
+	bool running, pending, busy, stop, ledger_pending, initial_sample_complete;
 	bool ledger_returned, ledger_cancelled;
 	unsigned end_snapshot; /* 0 none, 1 power-button, 2 pre-HALT */
 	struct timespec ledger_started; /* CLOCK_MONOTONIC, captured at BOOT return */
@@ -955,7 +974,33 @@ static unsigned host_memory_kind(const struct kinfo_vmentry *entry, size_t size)
 
 static void host_memory_sample(void) {
 #if PS5WL_ALLOC_SITE_PROFILE
-	ps5wl_alloc_site_report();
+	/* Stop before benchmarks: Runner waits for this one-time native marker
+	 * before launching any GPU workload. The early BOOT sample is included. */
+	static uint64_t audit_started_ns;
+	static bool audit_ended;
+	struct timespec audit_now;
+	if (!audit_ended && clock_gettime(CLOCK_MONOTONIC, &audit_now) == 0) {
+		uint64_t ns = (uint64_t)audit_now.tv_sec * 1000000000ull + (uint64_t)audit_now.tv_nsec;
+		if (!audit_started_ns) audit_started_ns = ns;
+		if (ns - audit_started_ns < 90000000000ull) {
+			ps5wl_alloc_site_report();
+			static char census[32768];
+			int census_rc = gpud_vtest_virgl_context_census(census, sizeof(census));
+			if (!census_rc) {
+				for (char *line = census; line && *line;) {
+					char *end = strchr(line, '\n');
+					if (end) *end = '\0';
+					wlr_log(WLR_INFO, "gpu-idle-context: %s", line);
+					line = end ? end + 1 : NULL;
+				}
+			} else if (census_rc != -EAGAIN && census_rc != -EBUSY) {
+				wlr_log(WLR_INFO, "gpu-idle-context: unavailable rc=%d", census_rc);
+			}
+		} else {
+			audit_ended = true;
+			wlr_log(WLR_INFO, "gpu-idle-audit: completed window_ms=90000 scope=executable_and_instrumented_DSOs_only; GPU workloads may start");
+		}
+	}
 #endif
 	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
 	size_t length = sizeof(epoch);
@@ -981,6 +1026,8 @@ static void host_memory_sample(void) {
 			(unsigned long long)resident, (unsigned long long)mapped);
 	uint64_t bo_total = 0, bo_vram = 0, bo_gtt = 0;
 	ps5wl_radv_memory_snapshot(&bo_total, &bo_vram, &bo_gtt);
+	struct ps5wl_gpu_budget_snapshot direct_before = {0};
+	ps5wl_gpu_budget_snapshot(&direct_before);
 	const int64_t pool = sceKernelGetDirectMemorySize();
 	int64_t physical = -1;
 	size_t largest = 0;
@@ -990,24 +1037,51 @@ static void host_memory_sample(void) {
 			(unsigned long long)bo_total, (unsigned long long)bo_vram,
 			(unsigned long long)bo_gtt, (long long)pool, largest,
 			(unsigned long long)physical, direct_rc);
+	/* Own-process SDK query runs only here on the diagnostics worker; account
+	 * for gpud allocations racing it before refreshing admission capacity. */
+	int direct_budget_rc = ps5wl_gpu_budget_direct_free(
+			direct_rc ? 0 : largest, direct_before.direct_live_bytes);
+	if (direct_rc || direct_budget_rc)
+		wlr_log(WLR_ERROR, "host-memory: direct budget sample refused sdk_rc=0x%x budget_rc=%d largest=%zu",
+				direct_rc, direct_budget_rc, largest);
+	/* A low-rate own-PID sample on the diagnostics worker distinguishes
+	 * failed Venus ring-thread creation from a stalled, existing worker. */
+	const pid_t pid = getpid();
+	int proc_mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+	struct kinfo_proc proc = {0};
+	size_t proc_size = sizeof(proc);
+	int proc_rc = sysctl(proc_mib, 4, &proc, &proc_size, NULL, 0);
+	const size_t thread_min_size = offsetof(struct kinfo_proc, ki_numthreads) +
+			sizeof(proc.ki_numthreads);
+	bool thread_valid = proc_rc == 0 && proc_size >= thread_min_size &&
+			proc.ki_structsize >= (int)thread_min_size &&
+			proc.ki_pid == pid && proc.ki_numthreads >= 0;
+	wlr_log(WLR_INFO, "host-memory: own-threads status=%d pid=%d live=%d returned=%zu",
+			thread_valid ? 0 : proc_rc ? errno : EPROTO, pid,
+			thread_valid ? proc.ki_numthreads : -1, proc_size);
 
 	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
+	const uint64_t tracked_before = ps5wl_gpu_budget_flexible_live();
 	size_t size = 0;
 	int map_rc = sysctl(mib, 4, NULL, &size, NULL, 0);
 	if (map_rc != 0 || size == 0 || size > HOST_MEMORY_MAP_MAX / 2) {
+		int error = map_rc ? errno : E2BIG;
+		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
 		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu cap=%u",
-				map_rc ? errno : E2BIG, size, HOST_MEMORY_MAP_MAX);
+				error, size, HOST_MEMORY_MAP_MAX);
 		return;
 	}
 	size += size / 2;
 	char *entries = malloc(size);
 	if (!entries) {
+		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
 		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", ENOMEM, size);
 		return;
 	}
 	if (sysctl(mib, 4, entries, &size, NULL, 0) != 0) {
 		int error = errno;
 		free(entries);
+		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
 		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", error, size);
 		return;
 	}
@@ -1032,6 +1106,10 @@ static void host_memory_sample(void) {
 		unsigned kind = host_memory_kind(entry, (size_t)entry->kve_structsize);
 		uint64_t span = entry->kve_end - entry->kve_start;
 		uint64_t pages = entry->kve_resident > 0 ? (uint64_t)entry->kve_resident : 0;
+		if (virtual_bytes[kind] > UINT64_MAX - span ||
+				pages > UINT64_MAX / page_size ||
+				resident_bytes[kind] > UINT64_MAX - pages * page_size)
+			break;
 		uint64_t bytes = pages * page_size;
 		virtual_bytes[kind] += span;
 		resident_bytes[kind] += bytes;
@@ -1058,6 +1136,7 @@ static void host_memory_sample(void) {
 	free(entries);
 	if (offset != size) {
 		host_memory_previous_count = 0;
+		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
 		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d regions=%zu offset=%zu size=%zu",
 				count == HOST_MEMORY_REGIONS_MAX ? E2BIG : EPROTO, count, offset, size);
 		return;
@@ -1066,6 +1145,15 @@ static void host_memory_sample(void) {
 	host_memory_previous_count = count;
 	qsort(host_memory_previous, count, sizeof(host_memory_previous[0]),
 			host_memory_compare_region);
+	/* Publish only after the complete self-map passes structural checks.
+	 * Sampled mappings plus post-sample tracked deltas catch bursts without
+	 * repeating sysctl at each native allocation. */
+	struct rusage peak = {0};
+	uint64_t rss_peak = getrusage(RUSAGE_SELF, &peak) == 0 && peak.ru_maxrss >= 0 &&
+			(uint64_t)peak.ru_maxrss <= UINT64_MAX / 1024 ?
+			(uint64_t)peak.ru_maxrss * 1024 : 0;
+	ps5wl_gpu_budget_flexible_sample(true, virtual_bytes[0], virtual_bytes[1],
+			tracked_before, rss_peak);
 	wlr_log(WLR_INFO, "host-memory: own-vmmap status=0 regions=%zu page_size=%zu default_virtual=%llu default_resident=%llu shm_virtual=%llu shm_resident=%llu direct_virtual=%llu direct_resident=%llu file_virtual=%llu file_resident=%llu other_virtual=%llu other_resident=%llu",
 			count, page_size,
 			(unsigned long long)virtual_bytes[0], (unsigned long long)resident_bytes[0],
@@ -1185,6 +1273,16 @@ static void guest_ledger_follow(void) {
 
 static void *guest_diag_run(void *data) {
 	(void)data;
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	/* Establish own-PID VMMAP baseline on this worker before guest BOOT.
+	 * If this first map fails, pre-baseline tracked allocations remain
+	 * bounded and the next diagnostics tick may establish the baseline. */
+	host_memory_tick();
+#endif
+	pthread_mutex_lock(&guest_diag.mutex);
+	guest_diag.initial_sample_complete = true;
+	pthread_cond_broadcast(&guest_diag.ready);
+	pthread_mutex_unlock(&guest_diag.mutex);
 	for (;;) {
 		pthread_mutex_lock(&guest_diag.mutex);
 		while (!guest_diag.pending && !guest_diag.ledger_pending && !guest_diag.stop)
@@ -1249,12 +1347,17 @@ int ps5wl_session_diag_start(struct wl_event_loop *loop) {
 	guest_diag.ledger_returned = guest_diag.ledger_cancelled = false;
 	guest_diag.end_snapshot = 0;
 	guest_diag.dropped = 0;
+	guest_diag.initial_sample_complete = false;
 	int rc = pthread_create(&guest_diag.thread, NULL, guest_diag_run, NULL);
 	if (rc) {
 		errno = rc;
 		goto fail;
 	}
 	guest_diag.running = true;
+	pthread_mutex_lock(&guest_diag.mutex);
+	while (!guest_diag.initial_sample_complete)
+		pthread_cond_wait(&guest_diag.ready, &guest_diag.mutex);
+	pthread_mutex_unlock(&guest_diag.mutex);
 	wlr_log(WLR_INFO, "guest-console: asynchronous diagnostics worker ready queue_depth=1");
 	return 0;
 fail:;
@@ -1319,6 +1422,11 @@ int ps5wl_session_diag_stop(void) {
 	pthread_mutex_unlock(&guest_diag.mutex);
 	int rc = pthread_join(guest_diag.thread, NULL);
 	if (rc) return -rc; /* do not DETACH while guest diagnostics still run */
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	/* Once the sampler stops, an established mapping baseline cannot be
+	 * trusted for future native allocations in a plain compositor. */
+	ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
+#endif
 	pthread_mutex_lock(&guest_diag.mutex);
 	guest_diag.running = false;
 	wlr_log(WLR_INFO, "guest-console: diagnostics worker stopped skipped_ticks=%u",
@@ -1455,6 +1563,7 @@ static const struct ps5wl_dmem_ops donate_ops = {
 static struct ps5wl_donation donation;
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 static uint64_t venus_pool_handle;
+static size_t venus_pool_budget_bytes;
 static bool venus_pool_registered, venus_guest_halted;
 
 static void venus_pool_log(const char *fmt, ...) {
@@ -1485,8 +1594,20 @@ static int venus_pool_export(void) {
 	 * unmap/release failure MUST NOT boot with physical pages still owned
 	 * but unregistered. A top-end 512 MiB pool leaves the 8 GiB donor whole,
 	 * keeps at least a GiB of high direct memory and the low RADV floor. */
+	/* Charge physical pool capacity before its SDK allocation, not when a
+	 * guest later suballocates already-owned direct pages. */
+	const size_t pool_budget = 512u << 20;
+	int admission = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_POOL, pool_budget);
+	if (admission) {
+		venus_pool_log("native GPU budget refused Venus direct pool size=%zu status=%d fallback=shm",
+				pool_budget, admission);
+		return 0;
+	}
+	venus_pool_budget_bytes = pool_budget;
 	rc = ps5wl_venus_prepare(512u << 20, donation_bytes, venus_pool_log);
 	if (rc == -ENOMEM) {
+		ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, venus_pool_budget_bytes);
+		venus_pool_budget_bytes = 0;
 		venus_pool_log("pool reservation refused without retained pages; using existing SHM path");
 		return 0;
 	}
@@ -1495,6 +1616,12 @@ static int venus_pool_export(void) {
 	size_t length = 0;
 	rc = ps5wl_venus_mapping(&address, &length);
 	if (rc) return rc;
+	if (length > venus_pool_budget_bytes) return -EPROTO;
+	if (length < venus_pool_budget_bytes) {
+		ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL,
+				venus_pool_budget_bytes - length);
+		venus_pool_budget_bytes = length;
+	}
 	struct lkl_ctl_dmempool_args pool = {
 		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_EXPORT,
 		.va = (lkl_u64)(uintptr_t)address, .len = length
@@ -1542,6 +1669,10 @@ int ps5wl_session_venus_release(void) {
 	}
 	int rc = ps5wl_venus_release(true);
 	if (!rc) {
+		if (venus_pool_budget_bytes) {
+			ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, venus_pool_budget_bytes);
+			venus_pool_budget_bytes = 0;
+		}
 		venus_pool_handle = 0;
 		venus_guest_halted = false;
 	}
@@ -1620,6 +1751,10 @@ static int ps5_donate_ram(void *ctx) {
 #endif
 	if (!rc) {
 		int64_t free_start = -1;
+#if !defined(PS5WL_BOOT_RECIPE_TEST) && !PS5WL_VIDEOOUT_ONLY
+		struct ps5wl_gpu_budget_snapshot direct_before = {0};
+		ps5wl_gpu_budget_snapshot(&direct_before);
+#endif
 		size_t largest_free = 0;
 		int64_t pool = sceKernelGetDirectMemorySize();
 		int free_rc = sceKernelAvailableDirectMemorySize(0, pool, 16384,
@@ -1628,6 +1763,21 @@ static int ps5_donate_ram(void *ctx) {
 				free_rc, (unsigned long long)free_start, largest_free,
 				largest_free >> 20, (unsigned long long)(donation.total >> 20),
 				(unsigned long long)(donation.total >> 20) - PS5WL_BOOT_RESERVE_MIB);
+#if !defined(PS5WL_BOOT_RECIPE_TEST) && !PS5WL_VIDEOOUT_ONLY
+		/* The largest measured free extent is a conservative available
+		 * capacity; subtract the system reserve and add tracked live once. */
+		if (free_rc || largest_free <= ((size_t)PS5WL_GPU_DIRECT_RESERVE_MIB << 20)) {
+			wlr_log(WLR_ERROR, "session: cannot establish post-donation GPU direct reserve rc=0x%x free=%zu reserve_mib=%u",
+					free_rc, largest_free, (unsigned)PS5WL_GPU_DIRECT_RESERVE_MIB);
+			return -ENOMEM;
+		}
+		int budget_rc = ps5wl_gpu_budget_direct_free(
+				largest_free, direct_before.direct_live_bytes);
+		if (budget_rc) {
+			wlr_log(WLR_ERROR, "session: post-donation GPU direct budget unavailable rc=%d", budget_rc);
+			return -budget_rc;
+		}
+#endif
 	}
 	return rc;
 }
@@ -1677,6 +1827,31 @@ static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
+	/* BOOT reserves the guest frame table INSIDE the blocking syscall, so
+	 * pre-BOOT MAP always returns ENXIO. Run QUERY -> one-frame selftest ->
+	 * QUIESCE_ARM on another thread concurrently with BOOT. The core waits
+	 * for gpud GET_PARAM(0x10A1) BEFORE exposing virgl to the guest; there
+	 * is never a software-GL fallback or a preflight on the main loop. */
+	bool rammap_started = false;
+	if (ps5wl_session_virgl_enabled()) {
+		uint64_t guest_ram_bytes = 0;
+		int preflight_rc = ps5wl_session_guest_ram_bytes(
+			(unsigned)(donation.total >> 20), &guest_ram_bytes);
+		if (!preflight_rc)
+			preflight_rc = ps5wl_session_rammap_begin(guest_ram_bytes);
+		if (preflight_rc) {
+			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight could not start rc=%d; refusing guest BOOT",
+				preflight_rc);
+			return preflight_rc;
+		}
+		rammap_started = true;
+	}
+#else
+	/* No donated guest pages means no in-place virgl backing. */
+	if (ps5wl_session_virgl_enabled()) return -EOPNOTSUPP;
+	bool rammap_started = false;
+#endif
 	ps5_guest_clock_set_origin(0);
 	/* Arm on the diagnostics worker before the BOOT syscall can emit its
 	 * first ledger line. This worker already owns the LOG_READ cursor. */
@@ -1695,6 +1870,13 @@ static int ps5_boot(void *ctx) {
 			" without donation");
 	int rc = ps5wl_session_boot_core(0);
 #endif
+	if (rammap_started) {
+		int preflight_rc = ps5wl_session_rammap_finish(rc != 0);
+		if (preflight_rc && !rc) rc = preflight_rc;
+		if (preflight_rc)
+			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight failed rc=%d BOOT_rc=%d",
+				preflight_rc, rc);
+	}
 	/* The recipe also performs BRIDGE ADD after BOOT. The follower was
 	 * already active throughout that gap; wake it for an immediate read. */
 	pthread_mutex_lock(&guest_diag.mutex);

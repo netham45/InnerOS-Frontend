@@ -4,6 +4,7 @@
  */
 #include <assert.h>
 #include <getopt.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
@@ -13,6 +14,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
@@ -51,15 +54,18 @@
 #ifdef PS5WL_PS5
 #include "backend/ps5/ps5.h"
 #include "backend/ps5/guest_clock.h"
+#include "backend/ps5/zc_scanout.h"
 #include "backend/ps5/pad_events.h"
 #include <drm_fourcc.h>
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
 #include "kernel_copy_sync.h"
+int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #endif
 #include <wlr/render/vulkan.h>
 #include "ps5wl_vulkan.h"
 #include "ps5log.h"
+#include "ps5wl_gpu_budget.h"
 #include "ps5wl-keymap.h"
 #if !PS5WL_VIDEOOUT_ONLY
 #include <ps5wl_gpud.h>
@@ -88,6 +94,9 @@ struct tinywl_server {
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
 	struct wlr_scene_output_layout *scene_layout;
+#ifdef PS5WL_PS5
+	struct ps5_zc_scanout *zc_scanout;
+#endif
 
 	struct wlr_xdg_shell *xdg_shell;
 	struct wl_listener new_xdg_toplevel;
@@ -392,6 +401,7 @@ static void server_quit(struct tinywl_server *server, bool force) {
 static int guest_log_tick(void *data) {
 	struct ps5_safety_marker marker = ps5_safety_marker_enter("guest_log_tick");
 	struct tinywl_server *server = data;
+	ps5wl_gpu_budget_tick(); /* timer-only stale mark; no kernel query */
 	if (server->session != NULL && ps5wl_session_log_ready())
 		ps5wl_session_diag_request();
 	if (server->guest_log_timer != NULL)
@@ -435,7 +445,12 @@ static void session_start_finished(void *data, int result) {
 	ps5wl_session_start_job_destroy(job); /* worker completed before callback */
 	bool deferred_exit = ps5_safety_phase_end(server->session_start_normal_deadline);
 	if (result < 0) {
-		wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
+		/* The PS5 session has no software fallback (zero-copy route, no
+		 * llvmpipe guest, no plain compositor standing in for the guest): a
+		 * refused BOOT (RAMMAP self-test, zero-copy gate, ...) ends the run
+		 * after the session has HALTed and returned its memory. */
+		wlr_log(WLR_ERROR, "guest session did not start (result=%d): failing closed, leaving the compositor", result);
+		ps5log("session start FAILED result=%d: failing closed; wl_display_terminate", result);
 		ps5wl_session_destroy(server->session);
 		server->session = NULL;
 		if (server->guest_log_timer != NULL) {
@@ -443,6 +458,7 @@ static void session_start_finished(void *data, int result) {
 			server->guest_log_timer = NULL;
 		}
 		ps5wl_session_diag_cleanup();
+		wl_display_terminate(server->wl_display);
 	}
 	if (result == 0 && server->session != NULL)
 		server->pad_input_booted = true;
@@ -1872,19 +1888,182 @@ static void destroy_backend(struct wlr_backend *backend) {
 #endif
 	wlr_backend_destroy(backend);
 }
+#if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
+/* The installed native compositor and gpud share one process. Set the cache
+ * path before either RADV or Zink is loaded, never in the Linux guest. Mesa's
+ * PS5 winsys has a fallback outside our app tree when this variable is unset.
+ * Its default database cache is unnecessary here: multi-file uses checked
+ * file creation, advisory locks, rename and a shared mmap index. */
+/* Mesa allocates a shared 2 MiB index before caching any shader. The SDK
+ * file service can support ordinary writes yet reject posix_fallocate with
+ * a nonstandard unsupported-operation code. Probe that exact sequence once
+ * on our existing throwaway file, before loading Zink/RADV. Never touch the
+ * mapping: an unsupported filesystem must not SIGBUS the compositor. */
+static void probe_native_cache_index(int fd) {
+	const off_t bytes = 8 + 65536 * 32;
+	errno = 0;
+	const int allocate_rc = posix_fallocate(fd, 0, bytes);
+	const int allocate_errno = errno;
+	errno = 0;
+	const int truncate_rc = ftruncate(fd, bytes);
+	const int truncate_errno = errno;
+	void *view = MAP_FAILED;
+	int map_errno = 0, unmap_rc = 0;
+	if (!truncate_rc) {
+		errno = 0;
+		view = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE,
+				MAP_SHARED, fd, 0);
+		map_errno = errno;
+		if (view != MAP_FAILED) unmap_rc = munmap(view, (size_t)bytes);
+	}
+	ps5log("native Mesa cache index preflight bytes=%lld fallocate_rc=%d fallocate_errno=%d ftruncate_rc=%d ftruncate_errno=%d shared_mmap=%s mmap_errno=%d munmap_rc=%d",
+			(long long)bytes, allocate_rc, allocate_errno, truncate_rc,
+			truncate_errno, view == MAP_FAILED ? "failed" : "ok",
+			map_errno, unmap_rc);
+}
+
+static int configure_native_mesa_cache(void) {
+	static const char root[] = "/data/ps5wl";
+	static const char cache[] = "/data/ps5wl/cache";
+	const char *reason = NULL;
+	int error = 0;
+	struct stat st;
+	char probe[] = "/data/ps5wl/cache/.write-check-XXXXXX";
+	int fd = -1;
+	char value = 0;
+
+	if (getuid() != geteuid() || getgid() != getegid()) {
+		reason = "Mesa disables disk cache for mismatched real/effective credentials";
+		goto refuse;
+	}
+	if (lstat(root, &st)) {
+		error = errno;
+		reason = "app root is missing or inaccessible";
+		goto refuse;
+	}
+	if (!S_ISDIR(st.st_mode) ||
+			(st.st_uid != geteuid() && st.st_uid != 0) ||
+			(st.st_mode & 0022)) {
+		error = EPERM;
+		reason = "app root is symlinked or not owned/protected";
+		goto refuse;
+	}
+	if (mkdir(cache, 0700) && errno != EEXIST) {
+		error = errno;
+		reason = "cannot create app cache directory";
+		goto refuse;
+	}
+	if (lstat(cache, &st)) {
+		error = errno;
+		reason = "cannot inspect app cache directory";
+		goto refuse;
+	}
+	if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+			(st.st_mode & 0077) || (st.st_mode & 0700) != 0700) {
+		error = EPERM;
+		reason = "app cache directory is not private and owned by this user";
+		goto refuse;
+	}
+	fd = mkstemp(probe);
+	if (fd < 0) {
+		error = errno;
+		reason = "app cache directory cannot create files";
+		goto refuse;
+	}
+	if (fstat(fd, &st)) {
+		error = errno;
+		reason = "app cache file metadata could not be read";
+		close(fd);
+		unlink(probe);
+		goto refuse;
+	}
+	if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+		error = EPERM;
+		reason = "app cache file is not a regular owned file";
+		close(fd);
+		unlink(probe);
+		goto refuse;
+	}
+	probe_native_cache_index(fd);
+	if (write(fd, "C", 1) != 1 || fsync(fd)) {
+		error = errno ? errno : EIO;
+		reason = "app cache file could not be durably written";
+		close(fd);
+		unlink(probe);
+		goto refuse;
+	}
+	if (close(fd)) {
+		error = errno;
+		reason = "app cache file close failed";
+		unlink(probe);
+		goto refuse;
+	}
+	fd = open(probe, O_RDONLY | O_NOFOLLOW);
+	if (fd < 0) {
+		error = errno;
+		reason = "app cache file could not be reopened";
+		unlink(probe);
+		goto refuse;
+	}
+	if (read(fd, &value, 1) != 1 || value != 'C') {
+		error = EIO;
+		reason = "app cache file could not be read back";
+		close(fd);
+		unlink(probe);
+		goto refuse;
+	}
+	int close_rc = close(fd);
+	int close_error = errno;
+	int unlink_rc = unlink(probe);
+	if (close_rc || unlink_rc) {
+		error = close_rc ? close_error : errno;
+		reason = "app cache probe cleanup failed";
+		goto refuse;
+	}
+	if (setenv("MESA_SHADER_CACHE_DIR", cache, 1) ||
+			setenv("XDG_CACHE_HOME", cache, 1) ||
+			setenv("MESA_DISK_CACHE_DATABASE", "0", 1) ||
+			setenv("MESA_DISK_CACHE_MULTI_FILE", "1", 1) ||
+			setenv("MESA_SHADER_CACHE_SHOW_STATS", PS5WL_MESA_CACHE_STATS ? "1" : "0", 1) ||
+			setenv("MESA_SHADER_CACHE_DISABLE", "0", 1)) {
+		error = errno;
+		reason = "could not configure native Mesa cache environment";
+		goto refuse;
+	}
+	/* A writable path does not establish a hit. Mesa reports real hits and
+	 * misses when each native disk cache is destroyed, not at startup. */
+	ps5log("native Mesa cache Zink+RADV requested path=%s private writable fsync=ok stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
+			cache, PS5WL_MESA_CACHE_STATS ? "enabled" : "disabled");
+	return 0;
+
+refuse:
+	/* The RADV PS5 winsys otherwise chooses /data/radv-shader-cache. A
+	 * refusal must not silently redirect writes outside this app tree. */
+	if (setenv("MESA_SHADER_CACHE_DISABLE", "1", 1)) {
+		ps5log("native Mesa cache refused reason=%s errno=%d; cannot disable fallback errno=%d",
+				reason, error, errno);
+		return -1;
+	}
+	ps5log("native Mesa cache Zink+RADV refused reason=%s errno=%d; shader cache disabled",
+			reason, error);
+	return 0;
+}
+#endif
+
 static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
-#if defined(PS5WL_SESSION) && PS5WL_SESSION && PS5WL_TEST_SECONDS > 0
-	/* Only the foreground BigApp has a usable direct-memory pool. Check
-	 * before creating the GPU daemon, VideoOut or the guest session, so a
-	 * previous rung's retained allocation cannot be hidden by ours. */
-	int64_t pool = sceKernelGetDirectMemorySize(), first = 0;
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
+	/* The startup measurement is provisional until the donor has returned
+	 * its post-donation physical free extent. No SDK query occurs in reserve. */
+	int64_t pool = sceKernelGetDirectMemorySize(), first = -1;
 	size_t available = 0;
 	int pool_rc = pool > 0 ?
-		sceKernelAvailableDirectMemorySize(0, pool, 0x4000, &first, &available) : -1;
+			sceKernelAvailableDirectMemorySize(0, pool, 0x4000, &first, &available) : -1;
+#if PS5WL_TEST_SECONDS > 0
+	/* Hardware validation refuses a title with old allocations still owned. */
 	ps5log("foreground direct memory pool %lld bytes, available %lld bytes rc=%d",
 			(long long)pool, pool_rc == 0 ? (long long)available : -1LL, pool_rc);
 	if (pool_rc != 0 || pool <= 0 || available != (uint64_t)pool) {
@@ -1893,10 +2072,32 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 #endif
+	int budget_rc = pool_rc ? EINVAL : ps5wl_gpu_budget_configure(
+			(uint64_t)PS5WL_GPU_FLEXIBLE_DELTA_MIB << 20,
+			available, (uint64_t)PS5WL_GPU_DIRECT_RESERVE_MIB << 20);
+	if (budget_rc) {
+		ps5log("native GPU memory governor unavailable query=0x%x pool=%lld free=%zu reserve_mib=%u rc=%d; refusing guest startup",
+				pool_rc, (long long)pool, available,
+				(unsigned)PS5WL_GPU_DIRECT_RESERVE_MIB, budget_rc);
+		ps5log_flush_wait(500);
+		return 1;
+	}
+#endif
 	ps5log_flush_wait(500);
 	wlr_log_init(WLR_INFO, payload_log);
 	ps5log("wlroots logger initialized");
 	setenv("XDG_RUNTIME_DIR", "/system_tmp", true);
+#if !PS5WL_VIDEOOUT_ONLY
+	/* Mesa's DRI path reads this exact lowercase option at context creation.
+	 * Do not stall native virgl workers in egl unbind/GLthread drain. */
+	if (setenv("mesa_glthread", "false", 1)) {
+		ps5log("cannot disable native Mesa GLthread errno=%d", errno);
+		return 1;
+	}
+	ps5log("native Mesa GLthread disabled (mesa_glthread=false)");
+	if (configure_native_mesa_cache() < 0)
+		return 1;
+#endif
 #else
 	wlr_log_init(WLR_DEBUG, NULL);
 #endif
@@ -1978,6 +2179,13 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
+#if PS5WL_ALLOC_SITE_PROFILE
+	/* Test-installer idle audit only; never a guest Linux setting. */
+	if (setenv("PS5WL_GPUD_CTX_CENSUS", "1", 1)) {
+		ps5log("native idle context census unavailable errno=%d", errno);
+		return 1;
+	}
+#endif
 	ps5_safety_grace(30000);
 	int gpu_result = ps5wl_gpud_start(NULL);
 	gpud_started = gpu_result == 0;
@@ -2041,6 +2249,16 @@ static int compositor_main(int argc, char *argv[]) {
 		wl_display_destroy(server.wl_display);
 		return 1;
 	}
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (!gpu_renderer) {
+		ps5log("zero-copy PS5 session requires Vulkan; refusing CPU renderer before BOOT");
+		wlr_renderer_destroy(server.renderer);
+		ps5_renderer_finish();
+		destroy_backend(server.backend);
+		wl_display_destroy(server.wl_display);
+		return 1;
+	}
+#endif
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
 	if (gpu_renderer) ps5_fault_modules(ps5wl_vulkan_library());
 #endif
@@ -2141,6 +2359,17 @@ static int compositor_main(int argc, char *argv[]) {
 	if (server.core_app_id == NULL) {
 		server.core_app_id = "org.lkl.display";     /* core/dev/dev_gpu_wl.c: the guest's display surface */
 	}
+#ifdef PS5WL_PS5
+	/* A private import of the already-rendered RADV image, not the old
+	 * readback/SHM presenter. No unvalidated guest physical address is mapped:
+	 * gpud must vouch for the descriptor and retain its export first. */
+	server.zc_scanout = ps5_zc_scanout_create(server.wl_display,
+		server.backend, server.renderer, server.scene);
+	if (server.zc_scanout == NULL) {
+		ps5log("zero-copy scanout global unavailable; refusing PS5 compositor");
+		return 1;
+	}
+#endif
 	server.quit_prompt = ps5wl_quit_prompt_create(server.scene, server.output_layout);
 	if (server.quit_prompt == NULL) {
 		wlr_log(WLR_ERROR, "quit prompt unavailable; the quit keys will quit without asking");
@@ -2288,22 +2517,14 @@ setenv("WAYLAND_DISPLAY", socket, true);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
 	/* Probe after the native GPU and VideoOut are ready, but before any core
 	 * attach/donation/BOOT. A stock guest must not fall back to llvmpipe. */
-	const char *require_virgl = getenv("PS5WL_GPU_VIRGL");
-	if (require_virgl != NULL && strcmp(require_virgl, "1") == 0) {
+	if (ps5wl_session_virgl_enabled()) {
 		int virgl_rc = gpu_result ? gpu_result : ps5wl_gpud_require_virgl();
 		if (virgl_rc) {
 			ps5log("fatal: hardware GL preflight failed rc=%d; refusing guest BOOT", virgl_rc);
 			exit_status = 1;
 			goto native_virgl_refusal;
 		}
-		int pool_rc = ps5wl_gpud_prepare_virgl_staging_pool();
-		if (pool_rc) {
-			ps5log("fatal: stage=virgl_staging_pool errno=%d rc=%d; refusing guest BOOT before attach/donation",
-				-pool_rc, pool_rc);
-			exit_status = 1;
-			goto native_virgl_refusal;
-		}
-		ps5log("hardware GL preflight passed; virgl staging pool prepared before session attach/donation; guest BOOT permitted");
+		ps5log("hardware GL preflight passed; RAMMAP self-test and HALT quiesce run after donation, before guest BOOT");
 	}
 #endif
 	/* The guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect).  No ops configured =
@@ -2312,7 +2533,12 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	if (session_ops != NULL) {
 		server.session = ps5wl_session_create(loop, session_ops, NULL, session_done, &server);
 		if (server.session == NULL) {
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+			wlr_log(WLR_ERROR, "guest session unavailable; failing closed (no plain-compositor fallback)");
+			wl_display_terminate(server.wl_display);
+#else
 			wlr_log(WLR_ERROR, "guest session unavailable; running as a plain compositor");
+#endif
 		} else {
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 			/* Attach/donate/BOOT own the session on one worker; a second,
@@ -2322,6 +2548,7 @@ setenv("WAYLAND_DISPLAY", socket, true);
 			int diag_rc = ps5wl_session_diag_start(loop);
 			if (diag_rc) {
 				wlr_log(WLR_ERROR, "guest-console: worker unavailable rc=%d; refusing session start", diag_rc);
+				wl_display_terminate(server.wl_display);
 				ps5wl_session_destroy(server.session);
 				server.session = NULL;
 			} else {
@@ -2329,6 +2556,7 @@ setenv("WAYLAND_DISPLAY", socket, true);
 				if (server.guest_log_timer == NULL ||
 						wl_event_source_timer_update(server.guest_log_timer, 1000) < 0) {
 					wlr_log(WLR_ERROR, "guest-console: cannot start pre-BOOT ring drain");
+					wl_display_terminate(server.wl_display);
 					if (server.guest_log_timer != NULL) {
 						wl_event_source_remove(server.guest_log_timer);
 						server.guest_log_timer = NULL;
@@ -2342,7 +2570,8 @@ setenv("WAYLAND_DISPLAY", socket, true);
 							session_start_finished, &server);
 					if (server.session_start_job == NULL) {
 						ps5_safety_phase_end(server.session_start_normal_deadline);
-						wlr_log(WLR_ERROR, "guest session worker unavailable; running as a plain compositor");
+						wlr_log(WLR_ERROR, "guest session worker unavailable; failing closed (no plain-compositor fallback)");
+					wl_display_terminate(server.wl_display);
 						wl_event_source_remove(server.guest_log_timer);
 						server.guest_log_timer = NULL;
 						ps5wl_session_diag_cleanup();
@@ -2421,9 +2650,6 @@ native_virgl_continue:
 	server.session = NULL;
 	ps5wl_quit_prompt_destroy(server.quit_prompt);
 	server.quit_prompt = NULL;
-#if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
-	stop_gpu_daemon();
-#endif
 
 
 	/* Once wl_display_run returns, we destroy all clients then shut down the
@@ -2434,6 +2660,10 @@ native_virgl_continue:
 	wl_display_destroy_clients(server.wl_display);
 #ifdef PS5WL_PS5
 	ps5log("Wayland clients teardown end");
+#endif
+#ifdef PS5WL_PS5
+	ps5_zc_scanout_destroy(server.zc_scanout);
+	server.zc_scanout = NULL;
 #endif
 
 	wl_list_remove(&server.new_xdg_toplevel.link);
@@ -2481,6 +2711,9 @@ native_virgl_continue:
 	wlr_cursor_destroy(server.cursor);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
+#if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
+	stop_gpu_daemon();
+#endif
 #ifdef PS5WL_PS5
 	ps5_renderer_finish();
 #endif

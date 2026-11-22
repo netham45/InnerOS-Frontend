@@ -31,6 +31,65 @@ Sources: pinned Mesa 26.2.0 + pacbrew pin in `deps/versions.lock.json`,
 `src/amd/vulkan/radv_host_image_copy.c:92-112` (CPU image-copy implementation).
 Oracle source: `tests/scanout-oracle.c`.
 
+## E1 — native two-device direct-image alias (PS5 diagnostic)
+
+The first signed foreground oracle entered with matching AppId/BigApp and a
+12 GiB direct-memory query, but SDK `dlopen("/data/ps5wl/libvulkan.so.1")`
+returned `error_code=0xffffffff` before allocation, Vulkan device creation,
+image import, or VideoOut. Its BigApp exited through the app manager; the
+console subsequently became unreachable. Evidence:
+`~/lkl-kernel/artifacts/ps5-loader-review/g27-zero-copy-e1-foreground-wrapper-e8435c66-{driver-9586,body-9651}.log`.
+That diagnostic wrapper must not be reused. The native oracle now links
+`libvulkan.so.1` as a root `DT_NEEDED` DSO (as the already-working compositor
+does) rather than calling `dlopen`. It links the compositor's own `safety.c`
+and calls `ps5_safety_identify`, then after `ps5log_flush_wait(1000)` calls
+that same `ps5_process_exit` on all signed foreground exits; it does not
+duplicate Sony title-exit logic. The corrected signed-foreground E1 on g28
+passed: PlayStation 5 RADV NAVI21, one 10 MiB direct-memory extent imported
+as a B8G8R8A8 image in two Vulkan devices, GPU-produced image clear visible
+through the second device (2,073,600 pixels, zero mismatches), direct unmap
+and release both rc 0, wrapper and child EXIT 0; the console remained idle
+and reachable afterward. Evidence:
+`~/lkl-kernel/artifacts/ps5-loader-review/g28-zero-copy-e1-foreground-wrapper-1f157101-{body-9651,driver-9586}.log`.
+This proves native cross-device aliasing of a deliberately allocated image,
+not export of an actual virgl/Zink guest-rendered resource, 2D scattered
+guest pages, or VideoOut composition. None of those may silently use a
+copy-based fallback on the PS5 route.
+
+## E2 — real gpud/Zink export + the compositor's importer (PS5 diagnostic)
+
+`ps5wl-zink-export` (`tests/zink-export-oracle.c`, foreground wrapper
+`ps5wl-launch-diag.elf`, log port 9651) runs the production path without a guest:
+in-process gpud (vrend over Zink over RADV) with a Venus direct pool; a vtest
+client creates a SCANOUT-bound and a plain 1920x1080 virgl resource and renders
+into both with a real virgl CLEAR stream (GPU fence retired through the vrend
+fence callback); `SCANOUT_EXPORT` must refuse the plain resource and export the
+live GL texture of the other; `ps5wl_gpud_scanout_acquire` must refuse a forged
+descriptor; a separate VkDevice must read the GPU-written pixels through the
+exported memory (E2a); then the compositor's own code (`ps5_zc_buffer_create`
++ wlroots patch 0010 + a render pass into a host-memory target) must sample
+the same image, a second frame through the same import, and keep it after the
+core release and the guest's UNREF until the compositor ticket is dropped
+(E2b); finally both references leave, the pool slice returns and gpud drains.
+It needs the installed Mesa/gpud DSO set (`/data/ps5wl`) from the installer of
+the same build.
+
+**PASS on the console (g33, `5ebc11f3`, 47 `E2 ok`, `E2 RESULT PASS failures=0`,
+installer `10ee7504`)**: the guest-style CLEAR into the SCANOUT-bound resource
+exported (1920x1080 R8G8B8A8 optimal, ALIAS|MUTABLE, phys on the direct pool),
+the plain resource was refused, a forged descriptor was refused, a separate
+RADV VkDevice and the compositor's own `ps5_zc_buffer_create` + wlroots patch
+0010 import sampled the GPU-written frames with 0 mismatches (2,073,600 pixels
+each, three frames through one import, including after the core release and
+the guest's UNREF), and every reference left returned the pool slice. Failed
+iterations that found the causes (all fixed and re-proven): g29 hint cleared
+before Zink's lazy image creation; g31 exporter modifier word 0 instead of
+DRM_FORMAT_MOD_INVALID; g32 the oracle's own expected XRGB words. Host
+reproductions: `gpu-server/tests/zink-scanout-export-host.sh` and
+`compositor/tests/zc-import-host.py` (Zink over lavapipe as a host test driver
+only). Still unproven: 2D (dumb) scanouts (fail closed), VideoOut flip of the
+imported image, the full guest session.
+
 ## Shared Vulkan runtime — host regression (2026-10-17)
 
 The compositor's generated core `vk*` trampolines and vkr acquire the same

@@ -72,9 +72,14 @@ if [[ $MODE == ps5 ]]; then
     fi
     [[ ${PS5WL_GPUD_HOST3D:-0} == 0 || ${PS5WL_GPUD_HOST3D:-0} == 1 ]] ||
         { echo 'PS5WL_GPUD_HOST3D must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_SUBMIT_PC_PROFILE:-0} == 0 || ${PS5WL_GPUD_SUBMIT_PC_PROFILE:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_SUBMIT_PC_PROFILE must be 0 or 1' >&2; exit 2; }
     gpud_verify_flags=()
     if [[ ${PS5WL_GPUD_HOST3D:-0} == 1 ]]; then
         gpud_verify_flags+=(--host3d)
+    fi
+    if [[ ${PS5WL_GPUD_SUBMIT_PC_PROFILE:-0} == 1 ]]; then
+        gpud_verify_flags+=(--submit-pc-profile)
     fi
     if [[ ${PS5WL_VIDEOOUT_ONLY:-false} != true ]]; then
         # The gpud archive may be from an older installer even when Meson sees
@@ -95,20 +100,33 @@ if [[ $MODE == ps5 ]]; then
     [[ ${PS5WL_PROFILE:-0} == 0 || ${PS5WL_PROFILE:-0} == 1 ]] ||
         { echo 'PS5WL_PROFILE must be 0 or 1' >&2; exit 2; }
     args+=("-Dprofile=$([[ ${PS5WL_PROFILE:-0} == 1 ]] && echo true || echo false)")
+    [[ ${PS5WL_MESA_CACHE_STATS:-false} == false || ${PS5WL_MESA_CACHE_STATS:-false} == true ]] ||
+        { echo 'PS5WL_MESA_CACHE_STATS must be false or true' >&2; exit 2; }
+    args+=("-Dmesa_cache_stats=${PS5WL_MESA_CACHE_STATS:-false}")
     [[ ${PS5WL_ALLOC_SITE_PROFILE:-false} == false || ${PS5WL_ALLOC_SITE_PROFILE:-false} == true ]] ||
         { echo 'PS5WL_ALLOC_SITE_PROFILE must be false or true' >&2; exit 2; }
     args+=("-Dalloc_site_profile=${PS5WL_ALLOC_SITE_PROFILE:-false}")
     args+=("-Dinput_correlation=${PS5WL_INPUT_CORRELATION:-false}")
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
+    args+=("-Dgpu_flexible_delta_mib=${PS5WL_GPU_FLEXIBLE_DELTA_MIB:-409}"
+           "-Dgpu_direct_reserve_mib=${PS5WL_GPU_DIRECT_RESERVE_MIB:-512}")
     if [[ ${PS5WL_SESSION:-false} == true ]]; then
         # Guest-session build (ps5wl owns the Linux guest; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).  Inputs come from the lkl-kernel tree and the patched loader
         # tree; compositor/tools/stage-session.sh copies them into build/ps5/session-inputs (the build container only mounts this repository).
         IN="$ROOT/build/ps5/session-inputs"
-        for f in loader/ml_lib1060.c loader/include/ml_lib.h abi/lkl_core_abi.h app/ps5wl_boot_core.c; do
+        for f in loader/ml_lib1060.c loader/include/ml_lib.h abi/lkl_core_abi.h app/ps5wl_boot_core.c app/ps5wl_rammap.c app/ps5wl_rammap.h; do
             [[ -f $IN/$f ]] || { echo "Missing $IN/$f; run compositor/tools/stage-session.sh first." >&2; exit 1; }
         done
-        args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi" "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c")
-        args+=(-Ddonate_mib=0 "-Dboot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}" "-Ddonate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}" "-Dvenus_direct_pool=${PS5WL_VENUS_DIRECT_POOL:-false}") # explicit: Meson retains omitted prior options
+        args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi"
+               "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c" "-Drammap_c=$IN/app/ps5wl_rammap.c")
+        # Adaptive desktop sessions need a Venus direct-memory pool; without
+        # this explicit default a manually staged payload silently falls back
+        # to flexible SHM and loses Vulkan contexts under benchmark load.
+        venus_pool_default=false
+        if [[ ${PS5WL_DONATE_ADAPTIVE:-false} == true && ${PS5WL_DONATE_MIB:-0} -ge 2048 ]]; then
+            venus_pool_default=true
+        fi
+        args+=(-Ddonate_mib=0 "-Dboot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}" "-Ddonate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}" "-Dvenus_direct_pool=${PS5WL_VENUS_DIRECT_POOL:-$venus_pool_default}") # explicit: Meson retains omitted prior options
         if [[ ${PS5WL_DONATE_MIB:-0} -gt 0 ]]; then
             [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
             args+=("-Ddonate_mib=$PS5WL_DONATE_MIB" "-Ddonate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}" "-Ddonate_c=$IN/app/ps5wl_donate.c")
