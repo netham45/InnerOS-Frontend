@@ -133,6 +133,26 @@ def run_many(path):
             s.close()
     print('vtest-many: 64 live connections, 15 Venus contexts, restart, 65th rejection PASS')
 
+def run_venus_blob_refusal(path):
+    """A failed six-word Venus blob must preserve its live GPU context."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect(str(path))
+        name = b'venus-blob-refusal\0'
+        s.sendall(struct.pack('=II', len(name), 8) + name)
+        s.sendall(struct.pack('=III', 1, 11, 4))
+        assert s.recv(12, socket.MSG_WAITALL) == struct.pack('=III', 1, 11, 4)
+        s.sendall(struct.pack('=III', 1, 17, 4))
+        for size, expected in ((0x80000000, 12), (0, 22)):
+            # 2 GiB exceeds native gpud's per-context quota without ever
+            # reserving the guest size. Zero bytes tests parameter refusal.
+            s.sendall(struct.pack('=8I', 6, 18, 2, 1, size, 0, 0, 0))
+            reply = s.recv(16, socket.MSG_WAITALL)
+            assert reply == struct.pack('=4I', 2, 18, 0, expected), reply
+            s.sendall(struct.pack('=II', 0, 10))
+            assert s.recv(8, socket.MSG_WAITALL) == struct.pack('=II', 0, 10)
+    print('vtest-venus-blob-refusal: ENOMEM/EINVAL replies and context reuse PASS')
+
 
 def run_burst(path):
     """A 64-client login burst must fit the listener backlog before any PING."""

@@ -459,6 +459,17 @@ and exposes OpenGL 4.3, not 4.6. The compositor records its linked GPUD
 archive SHA beside the payload, and the installer rejects a payload built
 against any other archive. The installer retains the source manifest and its
 SHA-256 next to its ELF.
+
+The adaptive desktop profile now enables `venus_direct_pool` by default
+(`PS5WL_VENUS_DIRECT_POOL=true`); an omitted build flag must not silently turn
+off its pre-donation `LKL_DMEMPOOL_EXPORT`. Confirm the startup log records
+`venus-pool: core export rc=0` and `ps5: dmem pool … exported` before BOOT.
+`PS5WL_MESA_CACHE_STATS=true` enables native-only Mesa disk-cache hit/miss
+reporting at cache destruction; `gpu-server/build.py ps5 --submit-pc-profile`
+enables bounded (32 samples/request) SIGUSR1 PC histograms for >1 s virgl
+submits in a diagnostic build. Both diagnostics are off by default; neither
+sets a Linux guest environment option.
+
 The PS5 Vulkan library default is `/data/ps5wl/libvulkan.so.1`, overridable with
 `PS5WL_VULKAN_LIBRARY`; no environment is needed in the hbldr-launched app.
 PS5 logger messages use the compositor's ps5log path. The console defaults to
@@ -478,6 +489,13 @@ general a synchronous error returned to the stock guest. The native
 `tests/gpud-quota.c` fixture exercises 160 device-local 8 MiB reservations
 (1,280 MiB), 128 host-visible 8 MiB reservations, overrides, release and
 overflow without allocating Vulkan/physical memory.
+On the six-word Venus `RESOURCE_CREATE_BLOB` wire, a refused individual blob
+returns `[0, ENOMEM]` or `[0, EINVAL]` rather than closing the connection.
+The core must support this refusal reply (hwgl13n or newer); an older core
+interprets it as a protocol error. `tests/vtest_protocol.py` verifies the
+native socket remains alive for subsequent requests, and
+`tests/ps5-venus-pool.c` exercises GravityMark's three 32 MiB HOST_VISIBLE
+buffers in a registered 512 MiB pool.
 
 Allocation accounting includes blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
 context, rather than 65,536: a stock D3D12 descriptor workload retains two
@@ -610,8 +628,9 @@ measuring the largest contiguous available run. `0x108` acknowledges the
 validated completed transfer but cannot discard those physical pages while
 vrend owns the iov: direct memory is released on DETACH/UNREF, or after
 the PULL has transmitted every byte for its short-lived snapshot. The pool
-has only about 1 GiB left after an 11 GiB donated guest; errors log the SDK
-phase/result and the measured largest run, not just the logical quota.
+keeps about 4 GiB of direct memory free when the PS5 launcher donates 8 GiB
+to the guest; each refusal logs the SDK phase/result and measured largest
+run, not just the logical quota.
 Owner, type and range errors do not disconnect the vtest client.
 The compositor's synchronous gpud fence wait includes acquisition of both
 gpud locks in its 200 ms deadline; contention returns `-ETIMEDOUT`, never
@@ -632,6 +651,12 @@ subsequent valid submit on that *same* context still fails until the guest
 recreates it. The native real-renderer `vtest-submit-status.py` tests both
 the positive error and an independent client's successful next submit.
 
+The native `0x109` handler replies with a positive `EPROTO` rather than
+disconnecting on a malformed status query; reply send failures log the
+header/body phase and socket errno. A socket whose peer already closed cannot
+be kept alive. Core 13l waits up to 120 seconds while a gpud connection is
+live; it no longer mistakes a long Zink submit for a dead peer.
+
 Virgl capsets 1 and 2 are generated and validated once immediately after
 renderer initialization, before any guest GL context exists. Subsequent
 `GET_CAPSET` replies use immutable cached bytes; there is no per-client GL
@@ -640,6 +665,23 @@ support by temporarily binding an FBO and then incorrectly binding FBO zero:
 regenerating capset 2 while another client's draw context is current would
 invalidate its next `CLEAR`/draw. Cache failure keeps virgl fail-closed; the
 cached storage is released only after all client workers drain at shutdown.
+
+Each gpud client has its own native worker. EGL's current context is
+thread-local, so a fresh worker cannot use `eglGetCurrentContext()` as the
+share group for a new virgl guest context: that would silently create a
+separate Zink/RADV device. Vrend anchors every new shared guest context to
+the lifetime-owned ctx0 EGL context when the worker has no current context.
+Native gpud disables Mesa glthread (context unbind otherwise drains a queued
+GL worker), and the PS5 RADV/Zink build enables its persistent disk shader
+cache through the private, writable `/data/ps5wl/cache` directory; if that
+directory is unavailable, disk caching is disabled without changing guest
+settings. Guest GL fence waits use shared GLsync in vrend's sleeping sync
+thread; ctx0 retains EGL native-fd fences for Venus. The Venus ring and
+monitor start transactionally before publication, log failed thread starts
+with requested 512 KiB stack and errno, and never join an unstarted worker.
+Native per-client gpud workers reserve bounded 2 MiB stacks. Per-fence vtest
+traces require an explicit verbose diagnostic build; status errors, context
+failures, slow (>1 s) requests and 15-second summaries remain visible.
 
 The Zink host's renderer string can name its Vulkan driver `MESA` in
 uppercase. Pinned vrend's case-sensitive Mesa renderer heuristic would then
@@ -729,80 +771,56 @@ whole context. In the native Plasma Wayland VM, WaylandBridge measured eight
 more imports, zero import errors/context losses, and 1174/1174 completed
 fences; PS5 hardware behavior still needs its own run.
 
-## R4r pre-donation virgl staging pool
+## PS5 in-place virgl backing (no staging)
 
-The PS5 compositor calls `ps5wl_gpud_prepare_virgl_staging_pool()` on its main
-thread **after** native VideoOut, Zink/vrend initialization and virgl capset
-preflight, but **before** asynchronous guest attachment, 11 GiB donation and
-BOOT. A failure returns negative errno and the hardware-virgl session must not
-BOOT. Native host gpud and the separately frozen no-direct-memory A/B binary
-retain their prior behavior.
+The PS5 GPU server borrows donated guest frames directly with the core's
+`LKL_CTL_RAMMAP` and attaches the resulting iovs to vrend. The native FreeBSD
+VM keeps its separate socket/staging protocol; PS5 does not compile the
+`RESOURCE_ATTACH_BACKING` or `STAGING_PUSH/PULL/RELEASE` handlers and answers
+legacy copy-based commands `EOPNOTSUPP`. No anonymous, direct, or Venus-pool
+staging allocation is a PS5 fallback.
 
-Preparation queries the largest 2 MiB-aligned direct-memory run in physical
-**offsets** `[0,1 GiB)`; donor offsets `[1 GiB,12 GiB)` remain untouched.
-It selects `min(256 MiB, largest_low_run - 512 MiB - 64 MiB)`, rounded down to
-2 MiB, and refuses less than 64 MiB. The 512 MiB term is a contiguous low
-RADV floor, the additional 64 MiB is a VideoOut margin; neither is a measured
-free page-table-node count. The allocation uses SDK direct type 12, CPU
-read/write protection `0x03`, flags zero, a single 2 MiB-aligned physical
-extent and a single lifetime mapping. Startup logs each SDK query, allocation
-and map **before and after** the call (including calling thread, offset, size,
-VA/physical alignment); it queries again after mapping and refuses less than
-512 MiB largest contiguous low remainder. A 256 MiB 2 MiB-leaf mapping has
-at most 128 leaf pages, not a measured page-table-node consumption. No
-partial `mprotect`, unmap, remap or MADV_FREE touches this mapping.
+The BOOT-time preflight waits for the core's guest-RAM frame table (RAMMAP
+QUERY returns `ENXIO` until BOOT reserves it), then probes exactly one 16 KiB
+group with read-only and read-write aliases in the gpud process, unmaps both,
+and arms the HALT quiesce barrier. `GET_PARAM(0x10A1)` returns valid=1 only
+after this succeeds. The core gates its first virgl GPU probe on that
+capability, with a bounded BOOT refusal rather than silently booting software
+GL if it is unavailable. The compositor's BOOT recipe and preflight use the
+same accepted donation and guest-RAM length.
 
-Virgl staging prefers the mutex-protected, coalescing 16 KiB-granularity direct
-pool for resources at least 8 MiB; smaller resources prefer anonymous `mmap`.
-The 160 MiB aggregate anonymous limit applies to every anonymous fallback,
-including large resources. An anonymous quota refusal or `mmap` ENOMEM tries
-the direct pool even below 8 MiB; pool exhaustion tries anonymous memory
-subject to its quota and the actual mapping result. No client worker invokes
-an SDK direct-memory function. Direct allocation spans are rounded up to 16
-KiB, but only the requested bytes are attached to vrend. Quota charges occur
-only after attach succeeds; detach or last-reference teardown returns the
-charge to the actual allocation route exactly once. Anonymous backing alone
-may use page-aligned MADV_FREE; direct backing remains pinned until teardown.
-PULL sends its original single reply in chunks using at most 2 MiB scratch
-from the pool. If a full 256 MiB guest backing occupies the entire pool,
-only this bounded scratch falls back to the same 160 MiB small-anonymous quota;
-it is freed after the reply. Each chunk is copied under the renderer lock
-and sent outside it, never another 64 MiB snapshot.
-The `gpu-server/tests/ps5-staging-pool.c` fixture supplies the
-fake SDK with low-range verification, one map per preparation, concurrency,
-66,355,200-byte backing, pool-full anonymous readback scratch, exhaustion,
-coalescing and retained-on-unmap-failure assertions; the focused fake-SDK
-host fixture passed.
+Each `RESOURCE_ATTACH_RUNS(0x10A)` chunk carries the global resource ID,
+total run count, start index, count (at most 128) and 64-bit guest-frame
+offset/32-bit byte length per run. The final chunk maps all runs via bounded
+16 KiB-granule windows packed in a 2 GiB virtual arena and attaches them to
+vrend as borrowed iovs. The library caps live mappings at 1 GiB / 4,000
+calls / 512 page-table pages and validates every guest offset against the
+BOOT length; refusals return a positive errno for that resource only.
+Failed UNMAP keeps the guest pages pinned and a token for retry; peer EOF
+cannot recycle them. HALT requests quiescence off the Wayland main thread:
+stop accepting attaches, detach/reap every borrowed window, then notify
+the core `QUIESCE_DONE` only when the live map count is zero. A refused HALT
+does not RAM_RETURN, DETACH or exit while a gpud thread may still touch a
+guest mapping; it retries without a spinning loop.
 
-The pool remains mapped after unsuccessful GPUD drain (`-EBUSY`), including
-vrend's asynchronous cleanup. Only after all vtest workers, vrend, renderer
-clients and vkr have fully drained does gpud unmap and release the **whole**
-extent; a failed unmap retains its physical allocation for a later shutdown
-retry. The large-resource pool does not replace the separate planned
-zero-staging `ATTACH_RUNS` work.
+HOST3D blobs and Venus shareable images are distinct resources and still
+retain their own mirror/import ownership until their producer/consumer
+lifetime contract is implemented; the in-place change removes only virgl's
+guest-backed staging duplication. Native host coverage includes an actual
+fake-core memfd mapping and failed-UNMAP retention in
+`compositor/tests/session-rammap-adapter.c`, plus the BOOT-before-first-virgl
+gate in the PS5 session host fixture.
 
 ## R4s4 backing refusal and memory accounting
 
-Backing allocation reports the successful route and both attempted route
-statuses (`-1` means not tried); if neither route works, one positive errno
-reply rejects only that resource while the vtest socket and its vrend contexts
-remain live. vrend's `virgl_resource_attach_iov` returns EINVAL only when an
-iov was already attached, and does not mark any GL context in error; an
-unbacked resource later used in an invalid guest command can still make vrend
-mark that guest context `in_error`. The core frontend must not turn the attach
-errno into a context-wide loss or retry the refused resource as though it was
-attached.
-
-At each backing refusal GPUD logs current tracked anonymous staging bytes,
-pool free/largest span, mirror SHM and Venus owned/imported SHM mapping views.
-It also samples **only its own pid's** `KERN_PROC_VMMAP` on refusal, no more
-than once per second. The summed DEFAULT/SWAP virtual mapped spans include
-anonymous and SHM mappings but exclude direct PHYS mappings; this is not an
-SDK quota-remaining value. Cached samples carry their age, and failed or
-malformed queries log `unavailable` plus errno instead of a fabricated zero.
-The SDK `sceKernelAvailableFlexibleMemorySize` cannot substitute: a touched
-1 GiB SHM allocation left its value unchanged (`probes/RESULTS.md:144-162`).
-GPUD does not query VM maps on a periodic path or at context destruction.
+On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final
+`ps5wl_rammap_attach` maps the guest pages or refuses only that resource
+with a positive errno. The vtest socket and unrelated renderer contexts
+survive a refused backing. An UNMAP failure retains its mapping token and
+guest-page pin across UNREF/peer EOF until the watchdog reaps it. The
+`backing_live` diagnostic counts borrowed guest RAM, not an extra copy.
+Native FreeBSD staging refusals retain their separate per-resource error
+behavior; the PS5 has no staging allocation to retry.
 
 The PS5 GPU-test compositor can opt in to `-Dalloc_site_profile=true`
 (default off). Its existing 15 s diagnostics worker reports the ten fastest
@@ -814,18 +832,12 @@ the main loop. Linker `--wrap` covers executable and static-archive references,
 leave stale tracked pointers. The own-pid VMMAP sample also logs top-three
 growing start/end ranges, so unexplained anonymous growth remains visible.
 
-At virgl context destruction the remaining exact GPUD backing anonymous
-charge, direct-pool occupancy and mirror SHM bytes are logged after dropping
-all resource references. At Venus context destruction the remaining host
-allocation charge, owned/imported mapped SHM views and their process-lifetime
-high-water marks are logged separately; imported views can alias an owned
-object and must not be added to physical consumption. These tracked counters
-do not measure unrelated compositor allocations. The fake-SDK staging fixture
-exercises both fallback directions,
-quota denial and pool-lifetime invariants; the real host vrend wire fixture
-forces a host `mmap` ENOMEM, checks both contexts stay usable and then
-reattaches/detaches that same resource after restoring the host address-space
-limit.
+At virgl context destruction gpud reports the remaining borrowed guest-RAM
+window bytes and mirror SHM/direct bytes separately. At Venus context
+destruction its host allocation charge, owned/imported mapped SHM views and
+process-lifetime high-water marks are logged; imported views can alias an
+owned object and must not be added to physical consumption. These counters
+do not measure unrelated compositor allocations.
 
 The vtest worker marks socket poll, recv, renderer command and teardown with
 an atomic phase and monotonic timestamp. A dedicated watchdog thread sleeps
@@ -837,3 +849,137 @@ deadline. Normal/error/peer-EOF exits report fd, context, command and reason.
 Process-fatal signals cannot safely invoke C cleanup or logging;
 a blocked worker is observable through its last watchdog phase, but a
 process-wide fatal signal requires the external supervisor's process record.
+
+## R4s4Q2 native GPU allocation admission
+
+P's 2,560 MiB **RSS high-water** governor was unsafe: the PS5 charges the
+8 GiB donated guest RAM mapping to the compositor process, so even a
+16 KiB Zink allocation was refused during guest boot. An earlier glmark2
+run scored 275 but native GPU allocations were refused and the renderer
+reported an incomplete framebuffer; that score does not constitute a pass.
+Q records RSS only for diagnostics, never as an admission input.
+
+Before gpud starts, configure a process-wide, PS5-native governor. The
+diagnostics worker takes a structurally checked own-PID VMMAP baseline before
+guest BOOT, then refreshes it every 15 s. Native anonymous/SHM *virtual*
+growth above that baseline is capped at 409 MiB; tracked SHM and anonymous
+backings also count between samples. Missing or stale samples fail new
+flexible allocations closed without blocking the compositor loop. Separately,
+after RAM donation, the largest actually free PS5 direct-memory extent sets
+the physical direct budget. Q/13n's 1,408 MiB fixed floor was too high:
+Superposition received repeated `GL_OUT_OF_MEMORY` when RADV BO allocations
+were refused at 2,156,642,304 B tracked direct-live, although the adjacent
+SDK query still reported a 1,971,978,240 B largest-free physical run; the
+renderer later SIGSEGV'd. Q/13n is withdrawn. Q2 keeps a 512 MiB
+**largest-free-run** system floor, reviewed by Ps5Mem (the core draws no
+post-donation direct memory; VideoOut's flip buffers were allocated before
+donation). The diagnostics worker refreshes capacity every 15 s from the
+SDK's actual largest-free query, subtracting tracked direct allocations
+racing that query. If the query fails or free falls below the floor, new
+direct allocations fail closed until a successful sample; the previous cap
+must never remain usable. The 8 GiB donor's initially measured 2,560 MiB
+largest extent leaves at most 2,048 MiB GPU growth before the next sample;
+at Q's first refusal, the measured free run left ~1,460 MiB above the
+reviewed floor. No Sony service demand after BOOT has been measured, so
+the 512 MiB safety margin is conservative rather than a proved maximum.
+Both limits are native build settings, not guest environment variables,
+distro settings or package pins.
+
+RADV BOs and preallocated Venus/virgl pools reserve their physical pages
+once; Venus slices suballocated from a reserved pool do not charge them a
+second time. Anonymous virgl backing and Venus SHM reserve the flexible
+growth window before mapping and release it on destruction. Each refusal
+names its class, request size, tracked live bytes, sample age, measured
+remaining direct extent, and the current RADV BO VRAM/GTT split where
+available. Repeated refusals are logged at power-of-two counts rather than
+one line per failed allocation. `tests/ps5-gpu-budget.c` exercises Q's actual
+2,560 MiB post-donation extent, 221,069,312 B GravityMark request, the
+1,971,978,240 B free extent at the first Superposition refusal, a 128 MiB
+allocation racing the SDK query, fail-closed query failure, sample staleness,
+and 40 concurrent flexible allocations; the host BOOT fixture covers the
+post-donation wiring. O's burst mapping class remains unobserved, so its
+specific prevention on the PS5 is not yet proven. A refusal remains an
+allocation failure, not permission to poison a Venus context or close a
+virgl connection.
+
+Q2/13q reached the PS5, and its direct-free sampler kept the physical
+limit above the measured live GPU allocations; there were no direct-budget
+refusals at the first failure. A user-launched Superposition instance instead
+hit `vrend_decode_create_surface_common: context 21 Illegal resource 2570`
+after that resource was backed through the anchor vrend context 2. Four
+`SUBMIT_CMD2` EINVAL statuses caused the core to quarantine its guest context
+15, followed by guest `0x1205` submit errors. The 4 KiB flexible-budget
+refusals at the same time had successfully used the direct staging fallback.
+This is **not** a Q2 benchmark pass or evidence that the 512 MiB floor caused
+the renderer fault. Core-side attach-before-submit ordering on the first
+13q async-status run is under investigation; Q/13n did not log an illegal
+resource, but failed independently on its older direct ceiling.
+
+The PS5 Mesa disk cache uses private `/data/ps5wl/cache`. Sony's `posix_fallocate`
+returns `ENOSYS` for its index; `0012-ps5-cache-index-fallocate.patch` retries
+with `ftruncate` before `MAP_SHARED`, rather than silently leaving the index
+empty. The cache's existing opt-in destruction summary reports hits/misses
+for repeated GL workloads. This is a native driver cache only; stock guest
+Mesa, its packages and configuration are not altered.
+
+## PS5 guest-rendered scanout image export
+
+Private vtest GET_PARAM `0x10A4` (value 1 = 3D images; 2D dumb scanouts stay
+fail-closed) is answered on any connection, with or without a virgl context
+(the core's BOOT gate and anchor probe ask before one exists), once vrend is
+initialized, the Venus direct pool is registered and Mesa exports
+`ps5wl_mesa_scanout_release`.
+
+Which images become aliasable is decided at birth. `virgl_create_global` sets
+`ps5wl_scanout_wanted()` (an executable-exported symbol Zink resolves by
+dlsym, like the pool's `ps5wl_venus_alloc/free/ready`) only while it creates a
+guest resource whose bind carries `VIRGL_BIND_SCANOUT`. Zink then allocates
+that image's memory from the direct pool at VkImage creation (host-pointer
+import, `VK_IMAGE_CREATE_ALIAS_BIT`, sampled + the RADV scanout hint so there
+is no DCC) and `general_layout` is forced so the image only ever holds
+UNDEFINED/GENERAL. Every other image is an ordinary Zink image and takes
+nothing from the pool. vrend stores guest B8G8R8A8/B8G8R8X8 in `GL_RGBA8`, so
+the Zink image is `VK_FORMAT_R8G8B8A8_UNORM` (B8G8R8A8 is also accepted); the
+compositor samples it as the opaque XBGR8888/XRGB8888 view.
+
+`0x10B [global resource id]` resolves the virgl resource's *existing* GL
+texture through Mesa GL interop (never a fresh image, transfer or staging
+buffer) and answers `[status, 25, handle lo, handle hi, 23 descriptor words]`.
+Export refuses images that were not created with the pool slice, non-2D,
+mipped/layered/multisampled, non-optimal, non-sampled images; a failure answers
+`[positive errno, 0]` and there is no alternate PS5 presentation path.
+`0x10C [handle lo, hi]` drops the core reference; socket loss drops its
+outstanding references.
+
+An untrusted Wayland physical address is never accepted as authority:
+`ps5wl_gpud_scanout_acquire(handle, desc, 23, &ticket)` checks every descriptor
+word against the live gpud export under a trylocked registry, then adds an
+independent compositor reference. The compositor must acquire before mapping
+the direct range and release after destroying its imported VkImage and
+unmapping the range. GL/Vulkan destruction and direct-slice reuse occur only
+on gpud's reaper thread after **both** references leave; drain waits for it,
+otherwise returns `-EBUSY`. Writer GPU completion and compositor flip
+completion are separate core/presenter fence obligations, not implied by
+export.
+
+Native proof of this exact path is `compositor/tests/zink-export-oracle.c`
+(`ps5wl-zink-export`, E2): a real vrend CLEAR stream into a SCANOUT-bound and a
+plain resource, export refusal for the plain one, descriptor authentication,
+a separate VkDevice importing the compositor's mapping and reading the
+GPU-written pixels in place (and a second frame through the same import),
+release ordering and pool return.
+
+Zink creates a GL texture's VkImage *lazily* (first use), long after
+`glTexStorage2D` returns, so the creation-time hint alone never reaches it.
+`virgl_scanout_prepare` therefore runs inside the hint window of
+`virgl_create_global` for SCANOUT-bound resources: Mesa's GL interop lookup
+finalizes the texture (the image is born on a pool slice) and the returned
+ticket is dropped at once. This was reproduced and fixed natively with
+`gpu-server/tests/zink-scanout-export-host.c`: the pinned, patched Mesa built
+for the host (Zink over lavapipe, `-DPS5WL_PS5_SCANOUT -DPS5WL_PS5_ZINK_NO_DRM`,
+a minimal Vulkan loader shim, a fake direct pool) driven like vrend drives it.
+It asserts that only the hinted image takes a pool slice, that a plain texture
+is refused with a reason, that the hinted one exports (R8G8B8A8_UNORM, optimal,
+ALIAS|MUTABLE|EXTENDED_USAGE, sampled), that the slice stays pinned by the
+Mesa ticket after the GL texture is deleted and returns when the ticket and
+context are gone. Refusals carry their reason words to gpud's log.

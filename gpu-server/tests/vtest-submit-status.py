@@ -4,6 +4,7 @@
 usage: vtest-submit-status.py build/gpud/host-virgl/gpud-host
 Host software GL is only the native fixture renderer, never guest acceptance.
 """
+import errno
 import importlib.util
 import os
 from pathlib import Path
@@ -89,8 +90,9 @@ def run(exe):
             malformed = wire.Conn(path / 'vtest', 'malformed-status', capset=2)
             clients.append(malformed)
             malformed.send(GET_STATUS, [0])
-            check('malformed status query disconnects only its sender',
-                  not malformed.alive() and a.alive() and b.alive())
+            check('malformed status query returns EPROTO and preserves all peers',
+                  malformed.recv(GET_STATUS, 1) == (errno.EPROTO,) and
+                  malformed.alive() and a.alive() and b.alive())
             unknown = wire.Conn(path / 'vtest', 'unknown-command', capset=2)
             clients.append(unknown)
             unknown.send(GET_STATUS + 1)

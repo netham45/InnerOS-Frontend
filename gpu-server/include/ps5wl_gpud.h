@@ -17,7 +17,9 @@ struct ps5wl_gpud_config {
  * aliases overlap their owners physically but each distinct mapping can
  * consume a separate portion of the process's flexible VA budget.
  * mirror_shm_live and mirror_shadow_anon_live are only SHM-route HOST3D
- * mirrors; direct-pool mirror pages appear in mirror_pool_live instead. */
+ * mirrors; direct-pool mirror pages appear in mirror_pool_live instead.
+ * PS5 backing_live describes borrowed guest RAM, not extra compositor
+ * memory; zero-staging leaves pool_* and anon_live at zero. */
 struct ps5wl_gpud_memory_usage {
     uint64_t anon_live, mirror_shm_live, mirror_shadow_anon_live, mirror_pool_live;
     uint64_t venus_host_charged, venus_owned_shm_mapped, venus_imported_shm_mapped;
@@ -33,6 +35,40 @@ int ps5wl_gpud_virgl_pool_reap(
     int (*busy)(uint64_t handle, uint64_t offset, size_t bytes, unsigned *slots),
     unsigned max_queries);
 void ps5wl_gpud_virgl_pool_release_after_halt(void);
+/* An untrusted Wayland descriptor is NOT permission to map direct memory.
+ * Compare all 23 words against the live export before calling the SDK.
+ * Acquire does no GL/Vulkan work, uses a bounded trylock (EAGAIN on
+ * contention), and returns a positive errno on refusal. The returned ticket
+ * pins the image independently of the core's SCANOUT_RELEASE/anchor loss.
+ * Release schedules destruction away from the Wayland main thread, after
+ * the imported VkImage/scene addon and physical mapping are gone. */
+struct ps5wl_gpud_scanout_ticket;
+int ps5wl_gpud_scanout_acquire(uint64_t handle, const uint32_t *desc,
+                              size_t words, struct ps5wl_gpud_scanout_ticket **ticket);
+void ps5wl_gpud_scanout_release(struct ps5wl_gpud_scanout_ticket *ticket);
+/* PS5 virgl in-place guest backing. The compositor binds these callbacks
+ * after RAM donation and the RAMMAP self-test, before guest BOOT; gpud is
+ * built independently and must never include an unsealed core ABI header.
+ * attach returns addresses of every run and an opaque lifetime token.
+ * detach returns negative errno and RETAINS that token on failed UNMAP.
+ * reap retries failed rollback windows; live counts every still-mapped call.
+ * The existing sleeping gpud watchdog handles core HALT quiescence off the
+ * Wayland main loop. No anonymous/direct staging is a PS5 fallback. */
+struct ps5wl_gpud_rammap_run {
+    uint64_t offset, length;
+};
+struct ps5wl_gpud_rammap_ops {
+    int (*attach)(void *opaque, const struct ps5wl_gpud_rammap_run *runs,
+                  unsigned nruns, void **addresses, void **token);
+    int (*detach)(void *opaque, void *token);
+    int (*query)(void *opaque, unsigned *state);
+    int (*done)(void *opaque);
+    int (*fail)(void *opaque);
+    unsigned (*reap)(void *opaque);
+    unsigned (*live)(void *opaque);
+};
+int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
+                             void *opaque, uint64_t guest_ram_bytes);
 #endif
 int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out);
 /* Call before backend initialization. NULL config or NULL/zero members select
@@ -48,14 +84,9 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config);
  * Zink/vrend renderer and require both virgl capsets; never boot a stock guest
  * when it would silently fall back to software GL. Returns 0 or -ENODEV. */
 int ps5wl_gpud_require_virgl(void);
-/* PS5: call on the compositor main thread after successful virgl preflight,
- * before guest donation/BOOT. Reserves one low-physical direct-memory pool;
- * 0 on success, negative errno on failure. Gpud owns its full lifetime. */
-int ps5wl_gpud_prepare_virgl_staging_pool(void);
-/* Stops accepting and disconnects clients. Returns -EBUSY if drain_ms expires
- * or the whole pool cannot be unmapped; retain a still-mapped pool and its
- * physical allocation. A failed physical release returns -EIO with its
- * descriptor retained for a later shutdown retry. */
+/* Stops accepting and disconnects clients. Returns -EBUSY if worker/vrend
+ * drain expires; native process retains renderer and guest windows until
+ * the core HALT quiesce succeeds. */
 int ps5wl_gpud_stop(unsigned drain_ms);
 /* S2 (linux-dmabuf over shared memory): returns once the GPU work that every connection holding the shared-memory object `fd` (its creator and the importers,
  * resolved by object identity) had submitted BEFORE this call has retired, so the pages are final for what was drawn so far.  0 = idle, or `fd` is not a resource of

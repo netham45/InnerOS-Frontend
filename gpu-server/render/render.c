@@ -16,6 +16,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <time.h>
+#ifdef PS5WL_PS5
+#include "ps5log.h"
+#endif
 
 #define VENUS_CAPSET 4u
 #define TIMELINE_BYTES 16384u
@@ -51,6 +54,26 @@ static struct {
     atomic_bool accept_done;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 } server = { .lock = PTHREAD_MUTEX_INITIALIZER, .listener = -1, .wake = { -1, -1 } };
+/* Native render control/context workers scale with guest GPU clients. Avoid
+ * reserving an unknown SDK-default stack for each of the 64 allowed contexts. */
+static int render_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg)
+{
+#ifdef PS5WL_PS5
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (error) return error;
+    error = pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
+    if (!error) error = pthread_create(thread, &attr, entry, arg);
+    pthread_attr_destroy(&attr);
+    if (error)
+        ps5log("gpud render worker thread-create refused rc=%d stack_bytes=%u",
+               error, 2u * 1024u * 1024u);
+    return error;
+#else
+    return pthread_create(thread, NULL, entry, arg);
+#endif
+}
+
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
 static ssize_t profiled_recv(struct gpud_profile *profile, struct gpud_wire *wire,
                              void *buf, size_t size, int *fds, unsigned *count)
@@ -244,7 +267,7 @@ static bool create_context(struct client *client, const struct render_client_op_
     ctx->wire = (struct gpud_wire){ pair[0], client->wire.stream };
     ctx->guest_id = req->ctx_id;
     memcpy(ctx->name, req->ctx_name, sizeof(req->ctx_name));
-    if (pthread_create(&ctx->thread, NULL, context_run, ctx)) goto fail;
+    if (render_thread_create(&ctx->thread, context_run, ctx)) goto fail;
     ctx->next = client->contexts;
     client->contexts = ctx;
     reply.ok = true;
@@ -400,7 +423,7 @@ static void *accept_run(void *unused)
         atomic_init(&client->done, false);
         reap_clients(false);
         pthread_mutex_lock(&server.lock);
-        if (!server.running || pthread_create(&client->thread, NULL, client_run, client)) {
+        if (!server.running || render_thread_create(&client->thread, client_run, client)) {
             pthread_mutex_unlock(&server.lock);
             close(fd);
             free(client);
@@ -447,7 +470,7 @@ int gpud_render_start(const char *path)
     strcpy(server.path, path);
     server.running = true;
     atomic_init(&server.accept_done, false);
-    int error = pthread_create(&server.accept_thread, NULL, accept_run, NULL);
+    int error = render_thread_create(&server.accept_thread, accept_run, NULL);
     if (error) {
         close(fd); unlink(path);
         close(server.wake[0]); close(server.wake[1]);

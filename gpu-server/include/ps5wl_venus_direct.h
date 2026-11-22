@@ -17,6 +17,7 @@ struct ps5wl_venus_allocation {
     uint64_t offset;        /* 16 KiB-aligned byte offset from pool base. */
     uint64_t pool_handle;   /* Core-exported opaque handle, never a physical address. */
     uintptr_t allocation_id; /* Generation-checked internal slice identity. */
+    uint64_t physical;       /* Exact direct-memory byte address; never a pool handle. */
 };
 
 /* Controller main thread, BEFORE guest RAM donation/BOOT: reserve up to

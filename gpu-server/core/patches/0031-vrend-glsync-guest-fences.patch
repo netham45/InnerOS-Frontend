@@ -1,0 +1,65 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -116,5 +116,8 @@ struct vrend_fence {
+    struct vrend_context *ctx;
+    uint32_t flags;
+    uint64_t fence_id;
++#ifdef HAVE_EPOXY_EGL_H
++   bool use_egl_fence;
++#endif
+ 
+    union {
+@@ -7414,6 +7417,6 @@ static void free_fence_locked(struct vrend_fence *fence)
+ {
+    list_del(&fence->fences);
+ #ifdef HAVE_EPOXY_EGL_H
+-   if (vrend_state.use_egl_fence) {
++   if (fence->use_egl_fence) {
+       virgl_egl_fence_destroy(egl, fence->eglsyncobj);
+    } else
+@@ -7464,5 +7467,14 @@ static bool do_wait(struct vrend_fence *fence, bool can_block)
+ {
+ #ifdef HAVE_EPOXY_EGL_H
+-   if (vrend_state.use_egl_fence)
++   if (fence->use_egl_fence)
+       return virgl_egl_client_wait_fence(egl, fence->eglsyncobj, can_block);
+ #endif
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   /* Native regression only: a blocking GPU fence must not hold vtest's
++    * global vrend lock while an unrelated client creates a resource. */
++   if (can_block) {
++      struct timespec delay = {2, 0};
++      virgl_warn("synthetic guest GL fence wait begin\n");
++      thrd_sleep(&delay, NULL);
++   }
++#endif
+@@ -11655,8 +11667,19 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
+    fence->flags = flags;
+    fence->fence_id = fence_id;
+ 
+ #ifdef HAVE_EPOXY_EGL_H
+-   if (vrend_state.use_egl_fence) {
++   /* Only ctx0 needs a native fence fd for Venus export.  Guest virgl
++    * contexts use shared GLsync instead: waiting on EGLSync from vrend-sync
++    * can hold Mesa's display lock across GPU waits and block eglMakeCurrent
++    * (including the vtest worker's context unbind).  Keep the fence type on
++    * the fence itself: context destruction can null fence->ctx while the
++    * sync thread is waiting. */
++#if defined(PS5WL_PS5) || defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE)
++   fence->use_egl_fence = vrend_state.use_egl_fence && ctx == vrend_state.ctx0;
++#else
++   fence->use_egl_fence = vrend_state.use_egl_fence;
++#endif
++   if (fence->use_egl_fence) {
+       fence->eglsyncobj = virgl_egl_fence_create(egl);
+    } else
+ #endif
+@@ -14172,6 +14195,7 @@ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd) {
+    if (found) {
+       if (fence)
+-         ret = virgl_egl_export_fence(egl, fence->eglsyncobj, out_fd) ? 0 : -EINVAL;
++         ret = fence->use_egl_fence &&
++               virgl_egl_export_fence(egl, fence->eglsyncobj, out_fd) ? 0 : -EINVAL;
+       else
+          ret = virgl_egl_export_signaled_fence(egl, out_fd) ? 0 : -EINVAL;
+    }

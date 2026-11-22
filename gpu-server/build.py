@@ -116,6 +116,7 @@ def main():
     p.add_argument('--sanitize', action='store_true')
     p.add_argument('--host3d', action='store_true', help='enable tested persistent HOST3D GL blobs (off by default)')
     p.add_argument('--vtest-trace', action='store_true', help='PS5 diagnostic: log the last Venus vtest command after five idle seconds (off by default)')
+    p.add_argument('--submit-pc-profile', action='store_true', help='PS5 diagnostic: bound sampled virgl submit worker PCs (off by default)')
     p.add_argument('--verify', action='store_true', help='refuse a stale installed PS5 GPUD archive')
     a = p.parse_args()
     profile = os.environ.get('PS5WL_PROFILE', '0')
@@ -125,6 +126,8 @@ def main():
         p.error('--host3d requires the ps5 target')
     if a.vtest_trace and a.target != 'ps5':
         p.error('--vtest-trace requires the ps5 target')
+    if a.submit_pc_profile and a.target != 'ps5':
+        p.error('--submit-pc-profile requires the ps5 target')
     if profile == '1' and a.target != 'ps5':
         p.error('PS5WL_PROFILE=1 requires the ps5 target')
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
@@ -142,7 +145,8 @@ def main():
             p.error('--verify requires an installed non-sanitized PS5 GPUD')
         verify_receipt(receipt, src, archive, installed,
                        {'target': 'ps5', 'profile': profile,
-                        'host3d': a.host3d, 'vtest_trace': a.vtest_trace})
+                        'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
+                        'submit_pc_profile': a.submit_pc_profile})
         return
     if not archive.exists():
         archive.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +169,8 @@ def main():
     options = ['-Dvkr_source='+str(src), '--prefix='+str(prefix)]
     options += ['-Dps5_profile=' + ('true' if profile == '1' else 'false')]
     options += ['-Dc_args=-DPS5WL_GPUD_HOST3D=' + ('1' if a.host3d else '0') +
-                ' -DPS5WL_GPUD_VTEST_TRACE=' + ('1' if a.vtest_trace else '0')]
+                ' -DPS5WL_GPUD_VTEST_TRACE=' + ('1' if a.vtest_trace else '0') +
+                ' -DPS5WL_GPUD_SUBMIT_PC_PROFILE=' + ('1' if a.submit_pc_profile else '0')]
     if a.sanitize:
         options += ['-Db_sanitize=address,undefined','-Db_lundef=false']
     if a.target == 'ps5':
@@ -180,7 +185,9 @@ def main():
     option_schema = hashlib.sha256((ROOT/'gpu-server/meson_options.txt').read_bytes()).hexdigest()
     option_stamp = build/'.ps5wl-option-schema'
     if (build/'build.ninja').exists():
-        setup_mode = ['--reconfigure', '--clearcache'] if option_stamp.exists() and option_stamp.read_text() == option_schema else ['--wipe']
+        # Meson incorporates added options on reconfigure; wiping this shared
+        # build would delete other agents' generated outputs and is unnecessary.
+        setup_mode = ['--reconfigure'] if option_stamp.exists() and option_stamp.read_text() == option_schema else ['--reconfigure', '--clearcache']
     else:
         setup_mode = []
     run('meson','setup',build,ROOT/'gpu-server',*setup_mode,*options)
@@ -191,7 +198,8 @@ def main():
         raise RuntimeError('GPU sources changed during compile/install; archive source receipt refused')
     if a.target == 'ps5' and not a.sanitize:
         settings = {'target': 'ps5', 'profile': profile,
-                    'host3d': a.host3d, 'vtest_trace': a.vtest_trace}
+                    'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
+                    'submit_pc_profile': a.submit_pc_profile}
         provenance = source_receipt(src, archive, installed, settings)
         receipt.write_text(json.dumps(provenance, indent=2, sort_keys=True) + '\n')
         print(f'GPUD archive built sha256={provenance["archive_sha256"]} '

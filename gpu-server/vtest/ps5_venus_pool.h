@@ -5,6 +5,7 @@
 #define PS5WL_VENUS_POOL_H
 
 #include "../include/ps5wl_venus_direct.h"
+#include "../include/ps5wl_gpu_budget.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -364,7 +365,8 @@ int ps5wl_venus_alloc(size_t bytes, size_t alignment, struct ps5wl_venus_allocat
         *out = (struct ps5wl_venus_allocation){
             .address = (char *)ps5wl_venus_pool.address + offset,
             .span = span, .offset = offset,
-            .pool_handle = ps5wl_venus_pool.handle, .allocation_id = b->serial
+            .pool_handle = ps5wl_venus_pool.handle, .allocation_id = b->serial,
+            .physical = (uint64_t)ps5wl_venus_pool.physical + offset
         };
     }
     /* Per-blob success/free logging would flood ps5log under Mesa buffer
@@ -422,6 +424,35 @@ void ps5wl_venus_free(struct ps5wl_venus_allocation *allocation)
     }
     *allocation = (struct ps5wl_venus_allocation){0};
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+}
+
+/* Virgl can borrow unused Venus physical pages when its separate low pool
+ * and bounded anonymous staging are full. The pool is mapped before guest
+ * BOOT: no SDK direct-memory calls or extra page-table mappings occur on
+ * vtest workers. A slice is already covered by VENUS_POOL's physical charge;
+ * VENUS_SLICE records ownership without charging those pages twice. */
+static int ps5wl_venus_staging_alloc(size_t bytes,
+                                     struct ps5wl_venus_allocation *out)
+{
+    if (!bytes || bytes > SIZE_MAX - (PS5WL_VENUS_GRANULE - 1))
+        return -ENOMEM;
+    size_t span = (bytes + PS5WL_VENUS_GRANULE - 1) &
+                  ~(size_t)(PS5WL_VENUS_GRANULE - 1);
+    int rc = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SLICE, span);
+    if (rc) return rc;
+    rc = ps5wl_venus_alloc(bytes, PS5WL_VENUS_GRANULE, out);
+    if (rc) ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SLICE, span);
+    return rc;
+}
+
+static void ps5wl_venus_staging_free(struct ps5wl_venus_allocation *allocation)
+{
+    if (!allocation || !allocation->address) return;
+    size_t span = allocation->span;
+    ps5wl_venus_free(allocation);
+    /* A stale/refused free keeps the slice and its budget charged. */
+    if (!allocation->address)
+        ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SLICE, span);
 }
 
 int ps5wl_venus_release(bool guest_halted)

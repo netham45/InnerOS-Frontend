@@ -36,6 +36,12 @@ if get_option('virgl_gl')
   conf.set('HAVE_EPOXY_EGL_H', 1)
   add_project_arguments('-DPS5WL_GPUD=1', language: 'c')
 endif
+if get_option('wire_replay')
+  if not get_option('virgl_gl')
+    error('wire_replay needs the real virgl OpenGL renderer')
+  endif
+  add_project_arguments('-DPS5WL_GPUD_REPLAY_TIMING=1', language: 'c')
+endif
 configure_file(output: 'config.h', configuration: conf)
 add_project_arguments('-imacros', meson.current_build_dir() / 'config.h', '-DHAVE_CONFIG_H=1', language: 'c')
 ver = configuration_data()
@@ -111,10 +117,11 @@ if get_option('virgl_gl')
                            command: [find_program('python3'), '@INPUT0@', '@INPUT1@'],
                            depend_files: format_parser, capture: true)
 endif
-lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
+lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/gpu_budget.c', 'core/gpu_wire_trace.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
 gpud_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'), dependencies: deps)
 install_headers('include/ps5wl_gpud.h', 'include/ps5wl_vulkan.h')
 install_headers('include/ps5wl_venus_direct.h')
+install_headers('include/ps5wl_gpu_budget.h')
 pkg = import('pkgconfig')
 private_requires = []
 if get_option('virgl_gl')
@@ -132,14 +139,24 @@ pkg.generate(lib, name: 'ps5wl-gpud',
              extra_cflags: ['-pthread'], libraries_private: private_libs,
              requires_private: private_requires, install_dir: get_option('libdir') / 'pkgconfig')
 executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, install: true)
+if get_option('wire_replay')
+  executable('ps5-wire-replay', 'tests/ps5-wire-replay.c',
+             dependencies: gpud_dep, install: true)
+endif
 if not meson.is_cross_build()
   mask = executable('memory-mask', 'tests/memory-mask.c', include_directories: inc)
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
-  staging_pool_test = executable('ps5-staging-pool-test', 'tests/ps5-staging-pool.c', include_directories: inc, dependencies: threads)
-  test('ps5-staging-pool', staging_pool_test)
+  budget_test = executable('ps5-gpu-budget-test', 'tests/ps5-gpu-budget.c', 'core/gpu_budget.c',
+    include_directories: inc, dependencies: threads)
+  test('ps5-gpu-budget', budget_test)
   test('memory-mask', mask)
   listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c', include_directories: inc)
   test('unix-listener', listener_test)
+  if host_machine.system() == 'linux'
+    trace_test = executable('ps5-wire-trace-test', 'tests/ps5-wire-trace.c',
+      'core/gpu_wire_trace.c', include_directories: inc, dependencies: threads)
+    test('ps5-wire-trace', trace_test)
+  endif
   executable('render-client', 'render/client.c', 'render/wire.c', include_directories: inc, dependencies: gpud_dep)
   wire_test = executable('render-wire-test', 'render/wire-test.c', 'render/wire.c', include_directories: inc, dependencies: threads)
   test('render-wire', wire_test)

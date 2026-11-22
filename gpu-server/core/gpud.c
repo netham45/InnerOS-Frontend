@@ -2,6 +2,7 @@
 #include "ps5wl_gpud.h"
 #include "gpud_core.h"
 #include "gpud_limits.h"
+#include "ps5wl_gpu_budget.h"
 #include <inttypes.h>
 #include <stdatomic.h>
 #include "../vtest/vtest.h"
@@ -103,6 +104,15 @@ void gpud_mark_wedged(uint32_t ctx, const char *reason)
 }
 bool gpud_memory_reserve(uint32_t id, bool host, uint64_t bytes)
 {
+#ifdef PS5WL_PS5
+    /* vkr calls this before creating either a private HOST_VISIBLE allocation
+     * or an exported blob. Charge it once at allocation time; the direct-pool
+     * slice is already included in the pool's 512 MiB reservation, so this
+     * additional conservative admission bounds process RSS, not physical
+     * direct usage. The existing vkr failure path returns Vulkan OOM. */
+    if (host && ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, bytes))
+        return false;
+#endif
     bool ok = false;
     pthread_mutex_lock(&cb_lock);
     for (struct context *c = contexts; c; c = c->next) if (c->id == id) {
@@ -127,10 +137,15 @@ bool gpud_memory_reserve(uint32_t id, bool host, uint64_t bytes)
         break;
     }
     pthread_mutex_unlock(&cb_lock);
+#ifdef PS5WL_PS5
+    if (host && !ok)
+        ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, bytes);
+#endif
     return ok;
 }
 void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes)
 {
+    bool release_budget = false;
     pthread_mutex_lock(&cb_lock);
     for (struct context *c = contexts; c; c = c->next) if (c->id == id) {
         /* An exported resource keeps the same SHM pages alive after vkFreeMemory.
@@ -150,10 +165,15 @@ void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes)
         }
         uint64_t *used = host ? &c->host_bytes : &c->device_bytes;
         *used -= bytes; c->allocations--;
+        release_budget = host;
         if (host) memory_totals.host_charged -= bytes;
         break;
     }
     pthread_mutex_unlock(&cb_lock);
+#ifdef PS5WL_PS5
+    if (release_budget)
+        ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, bytes);
+#endif
 }
 void gpud_memory_release(uint32_t id, bool host, uint64_t bytes)
 {
@@ -257,6 +277,9 @@ void gpud_core_context_destroy(uint32_t id)
             resources++;
         }
         memory_totals.host_charged -= c->host_bytes;
+#ifdef PS5WL_PS5
+        uint64_t release_host_budget = c->host_bytes;
+#endif
         struct gpud_core_memory_snapshot remaining = memory_totals;
         char message[512];
         snprintf(message, sizeof(message),
@@ -270,6 +293,10 @@ void gpud_core_context_destroy(uint32_t id)
                  remaining.imported_shm_mapped, remaining.host_peak,
                  remaining.owned_shm_peak, remaining.imported_shm_peak);
         *p = c->next; free(c); context_count--;
+#ifdef PS5WL_PS5
+        if (release_host_budget)
+            ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, release_host_budget);
+#endif
         logger(VIRGL_LOG_LEVEL_INFO, message, NULL);
     }
     pthread_mutex_unlock(&cb_lock);
@@ -300,6 +327,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     struct virgl_resource_vulkan_info info;
     int fd = -1;
     uint64_t direct_handle = 0, direct_offset = 0;
+    const char *failure = "missing-context/duplicate-resource/stopping";
     pthread_mutex_lock(&lock);
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
@@ -307,9 +335,12 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     while (entry && entry->id != res) entry = entry->next;
     bool ok = false;
     if (!c || entry || atomic_load(&stopping)) goto out;
+    failure = "resource-record";
     entry = calloc(1, sizeof(*entry));
     if (!entry) goto out;
+    failure = "host-quota";
     if (!blob && !gpud_memory_reserve(ctx, true, size)) { free(entry); goto out; }
+    failure = "vkr-resource-create";
     ok = vkr_renderer_create_resource(ctx, res, blob, size, flags, &type, &fd, map_info, &info,
                                       pool_handle ? &direct_handle : NULL,
                                       pool_offset ? &direct_offset : NULL);
@@ -321,6 +352,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
                         VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
 #endif
         ) {
+        failure = "renderer-fd-type";
         if (fd >= 0) close(fd);
         fd = -1;
         vkr_renderer_destroy_resource(ctx, res);
@@ -340,7 +372,16 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     }
 out:
     pthread_mutex_unlock(&lock);
-    if (!ok) return -1;
+    if (!ok) {
+#ifdef PS5WL_PS5
+        ps5log("gpud Venus blob refuse ctx=%u res=%u blob=%llu size=%llu flags=0x%x stage=%s",
+               ctx, res, (unsigned long long)blob, (unsigned long long)size,
+               flags, failure);
+#else
+        (void)failure;
+#endif
+        return -1;
+    }
 #ifdef PS5WL_PS5
     if (type == VIRGL_RESOURCE_FD_DMEM) {
         *pool_handle = direct_handle;
@@ -479,8 +520,6 @@ int ps5wl_gpud_stop(unsigned drain_ms)
         logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: renderer fini end", NULL);
     }
     if (gpud_is_wedged()) return -EBUSY;
-    result = gpud_vtest_release_staging_pool();
-    if (result) return result;
     started = false;
     char message[96];
     snprintf(message, sizeof(message), "gpud stopped: Vulkan fd-export calls=%" PRIu64, gpud_fd_export_count());
