@@ -12,7 +12,7 @@ if os.environ.get('PS5WL_BUILD_ENV') != '1':
 logs = ROOT/'build/gpud/logs/quota'
 logs.mkdir(parents=True, exist_ok=True)
 client = logs/'vtest-quota'
-subprocess.run(['clang', '-g', '-I'+str(ROOT/'build/mesa/sources/mesa-26.2.0-venus/include'),
+subprocess.run(['clang', '-g', '-I'+str(ROOT/'build/gpu-server/mesa/sources/mesa-26.2.0/include'),
                 str(ROOT/'deps/mesa/tests/vtest-quota.c'), '-ldl', '-o', str(client)], check=True)
 with tempfile.TemporaryDirectory(prefix='quota-', dir=ROOT/'build') as directory:
     vtest = Path(directory)/'vtest'

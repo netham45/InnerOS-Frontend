@@ -54,10 +54,13 @@ def prepare(driver='radv'):
     patches = sorted(recipe.glob('*.patch')) + sorted((ROOT / 'deps/mesa/patches').glob('*.patch'))
     syncfd_files = ([ROOT / 'deps/mesa/ps5_syncfd.c',
                      ROOT / 'deps/mesa/ps5_syncfd.h'] if driver == 'radv' else [])
+    scanout_headers = ([ROOT / 'gpu-server/include/ps5wl_venus_direct.h']
+                       if driver == 'radv' else [])
     if driver == 'venus':
         patches += sorted((ROOT / 'deps/mesa/venus-patches').glob('*.patch'))
     digest = hashlib.sha256(fetch('mesa').read_bytes() +
-                            b''.join(p.read_bytes() for p in patches + syncfd_files)).hexdigest()
+                            b''.join(p.read_bytes() for p in patches + syncfd_files +
+                                     scanout_headers)).hexdigest()
     suffix = '-venus' if driver == 'venus' else ''
     destination = BASE / 'sources' / (PINS['mesa']['source_dir'] + suffix)
     stamp = destination / '.ps5wl-mesa-source'
@@ -208,6 +211,14 @@ def main():
         run(['python3', ROOT / 'deps/mesa/lavapipe.py', args.target])
         return
     src, digest = prepare(args.driver)
+    if args.target == 'ps5' and args.driver == 'radv':
+        # The in-process GL producer resolves the gpud direct-pool allocator
+        # at runtime; the SDK cannot link Mesa back against the gpud archive.
+        # -iquote wins over the stale header installed in the sysroot by an
+        # earlier gpud install; Mesa must see the source tree's allocation ABI.
+        options_scanout = '-DPS5WL_PS5_SCANOUT=1 -iquote ' + str(ROOT / 'gpu-server/include')
+    else:
+        options_scanout = None
     if args.target == 'prepare':
         return
     if args.target == 'headers-ps5':
@@ -244,6 +255,12 @@ def main():
     options = [x for x in common if x != '-Dplatforms='] + ['-Dplatforms=wayland',
                '--prefix=' + str(prefix), '--default-library=shared', '-Dmesa-clc=system',
                '-Dshader-cache=disabled', '-Dzlib=disabled']
+    if target == 'ps5' and args.driver == 'radv':
+        # Both Zink's VkPipelineCache and RADV's internal pipeline/shader
+        # caches require Mesa's on-disk cache and a real compressor. The PS5
+        # dependency build provides zlib in the native sysroot; never fall
+        # back to an uncompressed or unpinned build.
+        options[-2:] = ['-Dshader-cache=enabled', '-Dzlib=enabled']
     if args.target == 'host-model':
         if args.driver != 'radv':
             parser.error('host-model requires --driver=radv')
@@ -282,6 +299,12 @@ def main():
                         '-Dopengl=true', '-Dgles1=enabled', '-Dgles2=enabled',
                         '-Dvulkan-drivers=amd', '-Dradv-winsys=ps5',
                         '-Dradv-build-id=' + digest[:40]]
+            options = [x for x in options if not isinstance(x, str) or
+                       not x.startswith(('-Dc_args=', '-Dcpp_args='))]
+            options += ['-Dc_args=' + (frame.strip() + ' ' if args.profile_dso_alloc else '') +
+                        options_scanout,
+                        '-Dcpp_args=-I' + str(dependencies / 'include') +
+                        (frame if args.profile_dso_alloc else '') + ' ' + options_scanout]
     else:
         drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
@@ -303,6 +326,10 @@ def main():
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':
         install_ps5_headers(src, prefix)
+        # Exported GL interop API is needed by the in-process virgl producer.
+        if args.driver == 'radv':
+            shutil.copyfile(src / 'include/GL/mesa_glinterop.h',
+                            prefix / 'include/GL/mesa_glinterop.h')
         # The console SDK's default libdir is libdata, while every other
         # cross dependency looks in lib/pkgconfig. Relocate all installed
         # Mesa metadata, not just Vulkan: gpud needs real EGL and GL here.

@@ -1,0 +1,334 @@
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1234,6 +1234,15 @@
+    bool exportable;
+    bool exportable_dmabuf;
+ 
++#ifdef PS5WL_PS5_SCANOUT
++   /* The same direct-memory slice imported by this VkImage, not a copy. */
++   struct ps5wl_venus_allocation *ps5_scanout;
++   VkFormat ps5_format;
++   VkImageTiling ps5_tiling;
++   uint32_t ps5_why; /* creation-time reasons an image is not pool backed */
++   uint32_t ps5_seen_format, ps5_seen_usage, ps5_seen_flags;
++#endif
++
+    /* TODO: this should be a union */
+    int handle;
+    struct zink_bo *bo;
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -48,6 +48,32 @@
+ #include "util/os_file.h"
+ #include "frontend/winsys_handle.h"
+ 
++#ifdef PS5WL_PS5_SCANOUT
++#include "ps5wl_venus_direct.h"
++#include "vulkan/util/vk_internal_exts.h"
++#include "util/macros.h"
++#include <dlfcn.h>
++#include "c11/threads.h"
++#endif
++
++#ifdef PS5WL_PS5_SCANOUT
++/* Mesa's GL DSO predates gpud; resolve only inside the PS5 process which
++ * owns the pool. Never link the gallium DSO back against its caller. */
++static once_flag ps5_scanout_once = ONCE_FLAG_INIT;
++static int (*ps5_scanout_alloc)(size_t, size_t, struct ps5wl_venus_allocation *);
++static void (*ps5_scanout_free)(struct ps5wl_venus_allocation *);
++static int (*ps5_scanout_ready)(void);
++static int (*ps5_scanout_wanted)(void);
++static void
++ps5_scanout_resolve(void)
++{
++   ps5_scanout_alloc = dlsym(RTLD_DEFAULT, "ps5wl_venus_alloc");
++   ps5_scanout_free = dlsym(RTLD_DEFAULT, "ps5wl_venus_free");
++   ps5_scanout_ready = dlsym(RTLD_DEFAULT, "ps5wl_venus_ready");
++   ps5_scanout_wanted = dlsym(RTLD_DEFAULT, "ps5wl_scanout_wanted");
++}
++#endif
++
+ #if !defined(__APPLE__)
+ #define ZINK_USE_DMABUF
+ #endif
+@@ -243,6 +269,13 @@
+       FREE(obj->bo); //this is a dummy struct
+    } else
+       zink_bo_unref(screen, obj->bo);
++#ifdef PS5WL_PS5_SCANOUT
++   /* vkFreeMemory has returned before the direct pool can reuse the slice. */
++   if (obj->ps5_scanout) {
++      ps5_scanout_free(obj->ps5_scanout);
++      FREE(obj->ps5_scanout);
++   }
++#endif
+    FREE(obj);
+ }
+ 
+@@ -1634,8 +1667,61 @@
+          return roc_fail_and_free_object;
+    }
+    struct image_pnext_state pnext_state;
++#ifdef PS5WL_PS5_SCANOUT
++   call_once(&ps5_scanout_once, ps5_scanout_resolve);
++   /* Only the guest resource gpud is creating right now with the virgl
++    * SCANOUT bind (ps5wl_scanout_wanted, set under gpud's renderer lock
++    * around virgl_renderer_resource_create) becomes a direct-pool aliasable
++    * image. vrend stores the guest's B8G8R8A8/X8 resources as GL_RGBA8, so the
++    * Vulkan format is R8G8B8A8 (B8G8R8A8 accepted too). Every other image
++    * stays an ordinary Zink image and never draws on the direct pool. */
++   const bool ps5_wanted = ps5_scanout_wanted && ps5_scanout_wanted();
++   uint32_t ps5_why = 0;
++   ps5_why |= (!screen->info.have_EXT_external_memory_host) << 0;
++   ps5_why |= (alloc_info->user_mem != NULL) << 1;
++   ps5_why |= (alloc_info->whandle != NULL) << 2;
++   ps5_why |= (alloc_info->external != 0) << 3;
++   ps5_why |= (!ps5_scanout_alloc || !ps5_scanout_free) << 4;
++   ps5_why |= (!ps5_scanout_ready) << 5;
++   ps5_why |= (!ps5_scanout_wanted) << 6;
++   ps5_why |= (!ps5_wanted) << 7;
++   ps5_why |= (ps5_scanout_ready && !ps5_scanout_ready()) << 8;
++   ps5_why |= (ici.format != VK_FORMAT_R8G8B8A8_UNORM &&
++               ici.format != VK_FORMAT_B8G8R8A8_UNORM) << 9;
++   ps5_why |= (ici.imageType != VK_IMAGE_TYPE_2D) << 10;
++   ps5_why |= (ici.tiling != VK_IMAGE_TILING_OPTIMAL) << 11;
++   ps5_why |= (ici.mipLevels != 1 || ici.arrayLayers != 1) << 12;
++   ps5_why |= (ici.samples != VK_SAMPLE_COUNT_1_BIT) << 13;
++   ps5_why |= (!(ici.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) << 14;
++   ps5_why |= ((ici.flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_DISJOINT_BIT)) != 0) << 15;
++   const bool ps5_scanout = ps5_why == 0;
++   if (ps5_wanted) {
++      obj->ps5_why = ps5_why;
++      obj->ps5_seen_format = ici.format;
++      obj->ps5_seen_usage = ici.usage;
++      obj->ps5_seen_flags = ici.flags;
++   }
++   if (ps5_scanout) {
++      /* setup_image_pnext selects the existing EXT_host_image creation path;
++       * the real mapped address is installed after memory requirements. */
++      alloc_info->shared = false;
++      alloc_info->user_mem = (void *)(uintptr_t)1;
++      ici.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
++      ici.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++   }
++#endif
+    setup_image_pnext(screen, templ, obj, alloc_info, &ici, mod, winsys_modifier,
+                      modifiers, modifiers_count, &pnext_state);
++#ifdef PS5WL_PS5_SCANOUT
++   struct wsi_image_create_info scanout_info = {
++      .sType = VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
++      .scanout = true,
++   };
++   if (ps5_scanout) {
++      scanout_info.pNext = ici.pNext;
++      ici.pNext = &scanout_info;
++   }
++#endif
+ 
+    if (linear)
+       *linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
+@@ -1695,6 +1781,22 @@
+    }
+ 
+    alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs);
++#ifdef PS5WL_PS5_SCANOUT
++   if (ps5_scanout) {
++      /* A pool slice is mapped once for both devices. A refused allocation
++       * never silently becomes a non-exportable image of the same resource. */
++      const size_t min_align = screen->info.ext_host_mem_props.minImportedHostPointerAlignment;
++      const size_t alignment = MAX3((size_t)reqs.alignment, min_align,
++                                    (size_t)screen->info.props.limits.minMemoryMapAlignment);
++      if (!alignment || (alignment & (alignment - 1)) || reqs.size > SIZE_MAX ||
++          !(obj->ps5_scanout = CALLOC_STRUCT(ps5wl_venus_allocation)) ||
++          ps5_scanout_alloc(reqs.size, alignment, obj->ps5_scanout))
++         return roc_fail_and_cleanup_object;
++      alloc_info->user_mem = obj->ps5_scanout->address;
++      obj->ps5_format = ici.format;
++      obj->ps5_tiling = ici.tiling;
++   }
++#endif
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    else
+@@ -1790,6 +1892,13 @@
+          VKSCR(DestroyImage)(screen->dev, obj->image, NULL);
+       FALLTHROUGH;
+    case roc_fail_and_free_object:
++#ifdef PS5WL_PS5_SCANOUT
++      if (obj->ps5_scanout) {
++         if (obj->ps5_scanout->address)
++            ps5_scanout_free(obj->ps5_scanout);
++         FREE(obj->ps5_scanout);
++      }
++#endif
+       FREE(obj);
+       return NULL;
+    default:
+@@ -3567,6 +3676,114 @@
+    .get_stencil           = zink_resource_get_separate_stencil,
+ };
+ 
++#ifdef PS5WL_PS5_SCANOUT
++/* Private in-process Mesa interop payload: 23 compositor descriptor words
++ * followed by one Mesa-owned lifetime ticket. No fd or CPU pixel data. */
++struct ps5wl_mesa_scanout_export {
++   uint32_t words[23];
++   void *ticket;
++};
++
++struct ps5wl_mesa_scanout_ticket {
++   struct zink_screen *screen;
++   struct zink_resource_object *object;
++};
++
++/* Called only through Mesa's existing GL interop object lookup: the resource
++ * is precisely the live GL texture's Gallium/Zink storage. An object reference
++ * pins both the VkImage and the direct-memory pool slice until release. */
++static uint32_t
++zink_ps5_scanout_interop_export(struct pipe_screen *pscreen,
++                                struct pipe_resource *pres,
++                                uint32_t bytes, void *data, bool *need_fd)
++{
++   if (bytes != sizeof(struct ps5wl_mesa_scanout_export) || !data)
++      return 0;
++   struct ps5wl_mesa_scanout_export *refusal = data;
++   struct zink_resource *res = zink_resource(pres);
++   struct zink_resource_object *obj = res->obj;
++   struct ps5wl_venus_allocation *allocation = obj->ps5_scanout;
++   /* One bit per rejected condition. A refusal is still answered with the
++    * payload size and no ticket: the Mesa log never reaches the console's
++    * collector, gpud logs these words instead. */
++   uint32_t why = 0;
++   why |= (pres->target != PIPE_TEXTURE_2D) << 0;
++   why |= (!allocation) << 1;
++   why |= (allocation && (!allocation->address || !allocation->physical || !allocation->span)) << 2;
++   why |= (obj->offset != 0) << 3;
++   why |= (obj->ps5_format != VK_FORMAT_R8G8B8A8_UNORM &&
++           obj->ps5_format != VK_FORMAT_B8G8R8A8_UNORM) << 4;
++   why |= (obj->ps5_tiling != VK_IMAGE_TILING_OPTIMAL) << 5;
++   why |= (obj->plane_count != 1 || pres->depth0 != 1 || pres->last_level ||
++           pres->array_size != 1) << 6;
++   /* general_layout is forced: the only layouts a Zink image ever holds are
++    * UNDEFINED (never used yet) and GENERAL. Neither carries compression
++    * state (scanout hint => no DCC, single sample). */
++   why |= (res->layout != VK_IMAGE_LAYOUT_GENERAL &&
++           res->layout != VK_IMAGE_LAYOUT_UNDEFINED) << 7;
++   why |= (obj->alignment > UINT32_MAX) << 8;
++   why |= (!(obj->vkusage & VK_IMAGE_USAGE_SAMPLED_BIT)) << 9;
++   why |= (!(obj->vkflags & VK_IMAGE_CREATE_ALIAS_BIT)) << 10;
++   why |= ((obj->vkusage | obj->vkflags) > UINT32_MAX) << 11;
++   if (why) {
++      memset(refusal, 0, sizeof(*refusal));
++      refusal->words[1] = why;
++      refusal->words[2] = (uint32_t)pres->target;
++      refusal->words[3] = (uint32_t)obj->ps5_format;
++      refusal->words[4] = (uint32_t)obj->ps5_tiling;
++      refusal->words[5] = (uint32_t)res->layout;
++      refusal->words[6] = (uint32_t)obj->vkusage;
++      refusal->words[7] = (uint32_t)obj->vkflags;
++      refusal->words[8] = (uint32_t)obj->alignment;
++      refusal->words[9] = (uint32_t)obj->plane_count;
++      refusal->words[10] = pres->width0;
++      refusal->words[11] = pres->height0;
++      refusal->words[12] = (uint32_t)(uintptr_t)(allocation ? allocation->address : NULL);
++      refusal->words[13] = obj->ps5_why;
++      refusal->words[14] = obj->ps5_seen_format;
++      refusal->words[15] = obj->ps5_seen_usage;
++      refusal->words[16] = obj->ps5_seen_flags;
++      *need_fd = false;
++      return sizeof(*refusal);
++   }
++
++   struct ps5wl_mesa_scanout_ticket *ticket = CALLOC_STRUCT(ps5wl_mesa_scanout_ticket);
++   if (!ticket)
++      return 0;
++   ticket->screen = zink_screen(pscreen);
++   zink_resource_object_reference(ticket->screen, &ticket->object, obj);
++   const uint64_t phys = allocation->physical;
++   const uint64_t extent = allocation->span;
++   const uint32_t words[23] = {
++      (uint32_t)phys, (uint32_t)(phys >> 32),
++      (uint32_t)extent, (uint32_t)(extent >> 32),
++      (uint32_t)obj->alignment,
++      pres->width0, pres->height0, pres->depth0,
++      pres->last_level + 1, pres->array_size, VK_SAMPLE_COUNT_1_BIT,
++      obj->ps5_format, (uint32_t)obj->vkusage, (uint32_t)obj->vkflags,
++      obj->ps5_tiling, 0xffffffffu, 0x00ffffffu /* DRM_FORMAT_MOD_INVALID */, 1, 0, 0, 0, 0, 1,
++   };
++   struct ps5wl_mesa_scanout_export *out = data;
++   memcpy(out->words, words, sizeof(words));
++   out->ticket = ticket;
++   *need_fd = false;
++   return sizeof(*out);
++}
++
++/* ps5wl-gpud calls this before it forgets an exported image. The token never
++ * crosses the Wayland socket; compositor tickets are generated by gpud. */
++PUBLIC void ps5wl_mesa_scanout_release(void *opaque);
++PUBLIC void
++ps5wl_mesa_scanout_release(void *opaque)
++{
++   struct ps5wl_mesa_scanout_ticket *ticket = opaque;
++   if (!ticket)
++      return;
++   zink_resource_object_reference(ticket->screen, &ticket->object, NULL);
++   FREE(ticket);
++}
++#endif
++
+ bool
+ zink_screen_resource_init(struct pipe_screen *pscreen)
+ {
+@@ -3588,6 +3805,10 @@
+    if (screen->info.have_EXT_external_memory_host) {
+       pscreen->resource_from_user_memory = zink_resource_from_user_memory;
+    }
++#ifdef PS5WL_PS5_SCANOUT
++   if (screen->info.have_EXT_external_memory_host)
++      pscreen->interop_export_object = zink_ps5_scanout_interop_export;
++#endif
+    if (screen->instance_info->have_KHR_external_memory_capabilities) {
+       pscreen->memobj_create_from_handle = zink_memobj_create_from_handle;
+       pscreen->memobj_destroy = zink_memobj_destroy;
+--- a/src/mesa/state_tracker/st_interop.c
++++ b/src/mesa/state_tracker/st_interop.c
+@@ -319,6 +319,12 @@
+    memset(&whandle, 0, sizeof(whandle));
+ 
+    if (need_export_dmabuf) {
++      /* Zink's in-process scanout hook rejects ordinary/non-importable
++       * images with zero bytes. Do not call a missing fd exporter. */
++      if (!screen->resource_get_handle) {
++         simple_mtx_unlock(&ctx->Shared->Mutex);
++         return MESA_GLINTEROP_UNSUPPORTED;
++      }
+       whandle.type = WINSYS_HANDLE_TYPE_FD;
+ 
+       /* OpenCL requires explicit flushes. */
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3193,8 +3193,14 @@
+       break;
+    }
+ 
++#ifdef PS5WL_PS5_SCANOUT
++   /* The compositor's cross-device alias must see GENERAL after every
++    * completed writer fence, including clears and renderpass writes. */
++   screen->driver_workarounds.general_layout = true;
++#else
+    if (zink_debug & ZINK_DEBUG_NOGENERAL)
+       screen->driver_workarounds.general_layout = false;
++#endif
+ 
+    if (!screen->info.have_EXT_vertex_input_dynamic_state || !screen->info.have_EXT_transform_feedback)
+       screen->info.have_KHR_device_address_commands = false;
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -35,6 +35,7 @@
+ 		dri_interop_query_device_info;
+ 		dri_interop_export_object;
+ 		dri_interop_flush_objects;
++		ps5wl_mesa_scanout_release;
+ 		dri_create_image_with_modifiers;
+ 		dri_create_image_from_renderbuffer;
+ 		dri2_set_in_fence_fd;

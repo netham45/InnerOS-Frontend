@@ -136,6 +136,19 @@ def ffi():
     run(['make', 'install'], binary)
 
 
+def zlib():
+    src = source('zlib')
+    binary = BUILD / 'deps/zlib'
+    binary.mkdir(parents=True, exist_ok=True)
+    if not (binary / 'Makefile').exists():
+        run(['env', 'CC=prospero-clang', 'AR=prospero-ar',
+             'RANLIB=prospero-ranlib', 'CFLAGS=-O2 -fPIC',
+             src / 'configure', '--static', f'--prefix={PREFIX}',
+             '--libdir=' + str(PREFIX / 'lib')], binary)
+    run(['make', '-j', JOBS], binary)
+    run(['make', 'install'], binary)
+
+
 def epoll():
     src = source('epoll-shim')
     binary = BUILD / 'deps/epoll-shim'
@@ -153,6 +166,7 @@ def main():
         ('ps5compat', compat),
         ('linux-input-event-codes', input_codes),
         ('libffi', ffi),
+        ('zlib', zlib),
         ('epoll-shim', epoll),
         ('wayland', lambda: meson('wayland', ['-Dscanner=false', '-Dtests=false', '-Ddocumentation=false', '-Dlibraries=true'])),
         ('wayland-protocols', lambda: meson('wayland-protocols', ['-Dtests=false'])),

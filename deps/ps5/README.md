@@ -13,8 +13,10 @@ All dependency libraries are **static, position-independent** and install into
 `build/ps5/sysroot/lib`; pkg-config metadata lives in `lib/pkgconfig`. No system
 pkg-config directories are searched. The SDK itself still supplies the console
 ABI, libc and kernel imports. Expat is needed only by the native scanner, not
-by the target Wayland libraries. xkeyboard-config data comes from the shared pin;
-libxkbcommon's console search root is `/system_tmp/ps5wl/share/X11/xkb` (deploy
+by the target Wayland libraries. The SHA-pinned static zlib 1.3.1 dependency
+provides compression for Mesa's PS5 shader cache; it is installed before Mesa.
+xkeyboard-config data comes from the shared pin; libxkbcommon's console search
+root is `/system_tmp/ps5wl/share/X11/xkb` (deploy
 `build/ps5/sysroot/share/X11/xkb` there before using keyboard layouts).
 
 `cross/setup.sh` derives `build/ps5/cross.ini` from the SDK's `prospero.ini`, then

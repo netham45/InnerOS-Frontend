@@ -21,8 +21,12 @@ env/run clients/vkcube/build.sh ps5
 container's LLVM/Clang and SPIR-V build tools. `host` builds lavapipe from the
 same patched Mesa source and uses only the project's host Wayland sysroot.
 `ps5` uses the SDK cross toolchain and project's PS5 Wayland static libraries.
-Shader caches and compression dependencies are disabled for these payloads.
-The build does not enable EGL, OpenGL, X11, GBM, or the VideoOut platform.
+The PS5 RADV/Zink builds enable Mesa's shader cache with SHA-pinned static zlib
+compression; the host-model and guest Mesa build options remain independent.
+The native compositor selects a private `/data/ps5wl/cache` before initializing
+gpud; it never changes a Linux guest setting. Actual cache writes and reuse on
+the console still require a first-run/second-run check. The build does not
+enable X11, GBM, or the VideoOut platform inside Mesa.
 
 ## Venus and lavapipe variants
 
@@ -139,6 +143,9 @@ call. The client captures stderr in a per-process file and includes its tail
 in the pull log on a fatal assertion. This also captures Mesa errors when
 its `MESA_LOG_FILE` credential check would reject a separate destination;
 neither error nor assertion is suppressed.
+`0010-ps5-userptr-grant-result.patch` logs the address, size and native SDK
+`sceKernelMprotect` result when GPU access to imported host-pointer memory is
+denied; the original Vulkan error return is unchanged.
 
 ## PS5 Venus external semaphore payload
 
@@ -298,3 +305,20 @@ The diagnostic payload requires its matching callback-enabled ICD rather than
 silently dropping live logs. Existing driver paths, separate payloads, and
 9590/9591 log ports are unchanged. The host driver still uses Mesa's normal
 stderr logging; set `MESA_LOG_LEVEL=debug` when collecting those trace messages.
+
+## PS5 scanout image export (Zink)
+
+`0014-ps5-zink-scanout-image.patch` (built only with `-DPS5WL_PS5_SCANOUT=1`,
+PS5 RADV/Zink) makes the guest's scanout resource aliasable by the compositor's
+separate Vulkan device without a copy. gpud flags the one resource it is
+creating with the virgl SCANOUT bind (`ps5wl_scanout_wanted`, an executable
+export resolved with `dlsym`); Zink then creates that RGBA8/BGRA8 optimal
+2D image on a slice of gpud's direct-memory pool (`ps5wl_venus_alloc`) imported
+as host memory with `VK_IMAGE_CREATE_ALIAS_BIT`, sampled usage and RADV's WSI
+scanout hint, and forces Zink's `general_layout` so the image only ever holds
+UNDEFINED/GENERAL. `interop_export_object` (reached through Mesa GL interop
+`MesaGLInteropEGLExportObject` on the live GL texture) answers the exact image
+description and a Mesa-owned lifetime ticket; `ps5wl_mesa_scanout_release` drops
+it. Anything else is an ordinary Zink image and refuses the export. gpud's
+header `gpu-server/include/ps5wl_venus_direct.h` is taken with `-iquote` from
+the source tree, never from the sysroot copy.

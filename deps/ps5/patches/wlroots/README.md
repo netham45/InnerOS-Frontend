@@ -145,3 +145,15 @@ is: the clients are Linux processes that assert an 8-byte array, and the PS5
 (`fixtures/ps5wl_freebsd/build.sh` in the LKL repository) builds ps5wl with the
 same patch set natively and runs it as the outer compositor.
 
+
+Patch 0010 adds the PS5 zero-copy presentation importer. A
+`wlr_host_memory_attributes` with `sampled_image` set does not describe packed
+CPU pixels but the *same* optimal-tiled GPU image another RADV device already
+rendered (the Wayland global `ps5_zc_scanout` hands in a gpud-validated, pinned
+direct-memory mapping of the guest's scanout resource together with its exact
+`VkImageCreateInfo` words). `vulkan_texture_from_buffer` then creates the image
+with the exported flags/usage/tiling plus the RADV scanout hint, binds a
+host-pointer import of the mapped extent (`VK_EXT_external_memory_host`,
+dedicated to the image) and samples it. No staging buffer, upload or readback
+exists on this route; a descriptor that does not meet the image requirements is
+refused (the compositor then fails the image, never copies it).

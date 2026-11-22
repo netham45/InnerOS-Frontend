@@ -1,0 +1,51 @@
+--- a/meson.build
++++ b/meson.build
+@@ -372,4 +372,7 @@
+ # The PS5 console: no DRM, zink on RADV, which is the console's libvulkan.
+ with_ps5_zink = with_gallium_zink and get_option('vulkan-drivers').contains('amd') and get_option('radv-winsys') == 'ps5' and host_machine.system() != 'linux'
++if with_ps5_zink
++  pre_args += '-DPS5WL_PS5_DISK_CACHE'
++endif
+ 
+ with_dri = false
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1158,7 +1158,24 @@
+        */
+       int ret = posix_fallocate(fd, 0, size);
+       if (ret != 0) {
+-         if (ret == EOPNOTSUPP) {
++#ifdef PS5WL_PS5_DISK_CACHE
++         /* Sony's /data file service may reject posix_fallocate even when
++          * ftruncate and MAP_SHARED work. The default upstream branch only
++          * accepts EOPNOTSUPP, leaving a zero-byte index and silently
++          * disabling the shader cache for every native RADV/Zink context.
++          * Restrict the extra unsupported-operation codes to our native
++          * build; never turn real I/O or ENOSPC failures into lazy writes. */
++         const int unsupported = ret == EOPNOTSUPP || ret == ENOSYS ||
++                                 ret == EINVAL || ret == ENOTSUP ||
++                                 (ret == -1 && (errno == EOPNOTSUPP ||
++                                               errno == ENOSYS || errno == EINVAL ||
++                                               errno == ENOTSUP));
++         if (unsupported) {
++            fprintf(stderr, "Mesa PS5 cache index: posix_fallocate unsupported rc=%d errno=%d; trying ftruncate size=%zu\n",
++                    ret, errno, size);
++#else
++         if (ret == EOPNOTSUPP) {
++#endif
+             if (ftruncate(fd, size) == -1)
+                goto path_fail;
+          } else {
+@@ -1192,6 +1209,11 @@
+     */
+    cache->index_mmap = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                             MAP_SHARED, fd, 0);
+-   if (cache->index_mmap == MAP_FAILED)
++   if (cache->index_mmap == MAP_FAILED) {
++#ifdef PS5WL_PS5_DISK_CACHE
++      fprintf(stderr, "Mesa PS5 cache index: MAP_SHARED mmap failed errno=%d size=%zu\n",
++              errno, size);
++#endif
+       goto path_fail;
++   }
+    cache->index_mmap_size = size;

@@ -1,0 +1,220 @@
+--- a/include/wlr/types/wlr_buffer.h
++++ b/include/wlr/types/wlr_buffer.h
+@@ -40,6 +40,15 @@
+ 	size_t size;
+ 	uint32_t format;
+ 	bool scanout;
++	/* PS5-only: a source image already rendered by a different RADV device.
++	 * data is a mapped direct-memory view of the SAME GPU image allocation,
++	 * not packed CPU pixels; never upload it through a staging buffer.
++	 * The original producer owns its allocation until this buffer is gone. */
++	bool sampled_image;
++	uint32_t vk_format, vk_usage, vk_flags, vk_tiling;
++	uint32_t depth, mip_levels, array_layers, samples;
++	uint64_t modifier;
++	uint32_t planes, plane0_stride, plane0_offset;
+ };
+ 
+ /**
+--- a/include/render/vulkan.h
++++ b/include/render/vulkan.h
+@@ -508,6 +508,7 @@
+ 	struct wlr_vk_command_buffer *last_used_cb; // to track when it can be destroyed
+ 	bool dmabuf_imported;
+ 	bool host_target; // borrowed image; retain buffer until commands complete
++	bool host_image; // PS5 zero-copy guest image: same-queue GENERAL<->SHADER_READ barriers, no DMA-BUF fence
+ 	bool owned; // if dmabuf_imported: whether we have ownership of the image
+ 	bool transitioned; // if dma_imported: whether we transitioned it away from preinit
+ 	bool has_alpha; // whether the image is has alpha channel
+--- a/render/vulkan/texture.c
++++ b/render/vulkan/texture.c
+@@ -785,7 +785,139 @@
+ 	.name = "wlr_vk_texture",
+ 	.destroy = texture_handle_buffer_destroy,
+ };
++/* Pinned Mesa 26.2 private WSI ABI (src/vulkan/util/vk_internal_exts.h).
++ * The native E1 oracle used this scanout hint on BOTH aliased VkImages. */
++struct ps5wl_wsi_texture_image_info {
++	VkStructureType sType;
++	const void *pNext;
++	bool scanout;
++	bool blit_src;
++};
++/* Import the guest's existing, GPU-rendered direct-memory image as a sampled
++ * texture. Unlike the data-pointer path below this neither reads pixels on the
++ * CPU nor allocates an upload buffer. The producer retains its allocation
++ * until this buffer's addon has released the imported VkImage and VkMemory. */
+ 
++static struct wlr_texture *vulkan_texture_from_host_image(
++		struct wlr_vk_renderer *renderer, struct wlr_buffer *buffer,
++		const struct wlr_host_memory_attributes *host) {
++	struct wlr_vk_device *dev = renderer->dev;
++	const struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(dev, host->format);
++	if (!dev->external_host || !fmt || !host->data || !host->size ||
++			!dev->host_pointer_alignment ||
++			(uintptr_t)host->data % dev->host_pointer_alignment ||
++			host->size % dev->host_pointer_alignment ||
++			host->vk_format != fmt->format.vk ||
++			host->vk_tiling != VK_IMAGE_TILING_OPTIMAL ||
++			!(host->vk_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
++			!(host->vk_usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
++			host->depth != 1 || host->mip_levels != 1 ||
++			host->array_layers != 1 || host->samples != VK_SAMPLE_COUNT_1_BIT ||
++			host->planes != 1 || host->modifier != DRM_FORMAT_MOD_INVALID) {
++		wlr_log(WLR_ERROR, "Unsupported guest scanout image descriptor");
++		return NULL;
++	}
++
++	struct wlr_addon *addon = wlr_addon_find(&buffer->addons, renderer, &buffer_addon_impl);
++	if (addon != NULL) {
++		struct wlr_vk_texture *texture = wl_container_of(addon, texture, buffer_addon);
++		wlr_buffer_lock(texture->buffer);
++		return &texture->wlr_texture;
++	}
++
++	struct wlr_vk_texture *texture = vulkan_texture_create(renderer,
++		buffer->width, buffer->height);
++	if (!texture) {
++		return NULL;
++	}
++	VkExternalMemoryImageCreateInfo external = {
++		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++	};
++	struct ps5wl_wsi_texture_image_info wsi = {
++		.sType = (VkStructureType)1000001002,
++		.pNext = &external,
++		.scanout = true,
++	};
++	VkImageCreateInfo create = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++		.pNext = &wsi,
++		.flags = host->vk_flags,
++		.imageType = VK_IMAGE_TYPE_2D,
++		.format = host->vk_format,
++		.extent = {buffer->width, buffer->height, 1},
++		.mipLevels = host->mip_levels,
++		.arrayLayers = host->array_layers,
++		.samples = host->samples,
++		.tiling = host->vk_tiling,
++		.usage = host->vk_usage,
++		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++	};
++	VkResult res = vkCreateImage(dev->dev, &create, NULL, &texture->image);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkCreateImage (guest scanout)", res);
++		goto error;
++	}
++	VkMemoryRequirements req;
++	vkGetImageMemoryRequirements(dev->dev, texture->image, &req);
++	VkMemoryHostPointerPropertiesEXT props = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++	};
++	res = dev->api.vkGetMemoryHostPointerPropertiesEXT(dev->dev,
++		VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host->data, &props);
++	if (res != VK_SUCCESS || req.size > host->size ||
++			(uintptr_t)host->data % req.alignment) {
++		wlr_log(WLR_ERROR, "Guest scanout physical allocation does not meet image requirements");
++		goto error;
++	}
++	int type = vulkan_find_mem_type(dev, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++		req.memoryTypeBits & props.memoryTypeBits);
++	if (type < 0) {
++		wlr_log(WLR_ERROR, "Guest scanout has no host-importable coherent memory type");
++		goto error;
++	}
++	VkMemoryDedicatedAllocateInfo dedicated = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++		.image = texture->image,
++	};
++	VkImportMemoryHostPointerInfoEXT import = {
++		.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++		.pNext = &dedicated,
++		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++		.pHostPointer = host->data,
++	};
++	VkMemoryAllocateInfo alloc = {
++		.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++		.pNext = &import,
++		.allocationSize = host->size,
++		.memoryTypeIndex = type,
++	};
++	res = vkAllocateMemory(dev->dev, &alloc, NULL, &texture->memories[0]);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkAllocateMemory (guest scanout)", res);
++		goto error;
++	}
++	texture->mem_count = 1;
++	res = vkBindImageMemory(dev->dev, texture->image, texture->memories[0], 0);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("vkBindImageMemory (guest scanout)", res);
++		goto error;
++	}
++	texture_set_format(texture, &fmt->format, false);
++	/* dmabuf_imported selects the acquire/release barrier pair around its use;
++	 * host_image makes them same-queue layout transitions with no DMA-BUF fence. */
++	texture->dmabuf_imported = true;
++	texture->host_image = true;
++	texture->buffer = wlr_buffer_lock(buffer);
++	wlr_addon_init(&texture->buffer_addon, &buffer->addons, renderer, &buffer_addon_impl);
++	return &texture->wlr_texture;
++
++error:
++	vulkan_texture_destroy(texture);
++	return NULL;
++}
++
++
+ static struct wlr_texture *vulkan_texture_from_dmabuf_buffer(
+ 		struct wlr_vk_renderer *renderer, struct wlr_buffer *buffer,
+ 		struct wlr_dmabuf_attributes *dmabuf) {
+@@ -816,6 +948,9 @@
+ 
+ 	struct wlr_host_memory_attributes host;
+ 	if (wlr_buffer_get_host_memory(buffer, &host)) {
++		if (host.sampled_image) {
++			return vulkan_texture_from_host_image(renderer, buffer, &host);
++		}
+ 		struct wlr_vk_render_buffer *target = vulkan_get_render_buffer(renderer, buffer);
+ 		if (!target) {
+ 			return NULL; // Host images may only be sampled after rendering.
+--- a/render/vulkan/pass.c
++++ b/render/vulkan/pass.c
+@@ -369,8 +369,10 @@
+ 		// acquire
+ 		acquire_barriers[idx] = (VkImageMemoryBarrier){
+ 			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+-			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+-			.dstQueueFamilyIndex = renderer->dev->queue_family,
++			.srcQueueFamilyIndex = texture->host_image ?
++				VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
++			.dstQueueFamilyIndex = texture->host_image ?
++				VK_QUEUE_FAMILY_IGNORED : renderer->dev->queue_family,
+ 			.image = texture->image,
+ 			.oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+ 			.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+@@ -384,8 +386,10 @@
+ 		// release
+ 		release_barriers[idx] = (VkImageMemoryBarrier){
+ 			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+-			.srcQueueFamilyIndex = renderer->dev->queue_family,
+-			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
++			.srcQueueFamilyIndex = texture->host_image ?
++				VK_QUEUE_FAMILY_IGNORED : renderer->dev->queue_family,
++			.dstQueueFamilyIndex = texture->host_image ?
++				VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
+ 			.image = texture->image,
+ 			.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+ 			.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+@@ -420,6 +424,11 @@
+ 			sync_file_fds[0] = sync_file_fd;
+ 		} else {
+ 			struct wlr_vk_texture *texture = pass_texture->texture;
++			if (texture->host_image) {
++				// The guest image was completed by its producer's fence before
++				// the core presented it: nothing to wait for, no DMA-BUF.
++				continue;
++			}
+ 			if (!vulkan_sync_foreign_texture_acquire(texture, sync_file_fds)) {
+ 				wlr_log(WLR_ERROR, "Failed to wait for foreign texture DMA-BUF fence");
+ 				continue;
