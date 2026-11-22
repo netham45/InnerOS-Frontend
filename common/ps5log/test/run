@@ -38,6 +38,9 @@ with (BUILD / "stderr.log").open("w+") as stderr:
     readers = []
     try:
         assert server.stdout.readline() == "ready\n"
+        server.stdin.write("wait-timeout\n")
+        server.stdin.flush()
+        assert server.stdout.readline() == "wait-timeout\n"
         for _ in range(2):
             client = socket.create_connection(("127.0.0.1", port), timeout=3)
             clients.append(client)
@@ -46,6 +49,9 @@ with (BUILD / "stderr.log").open("w+") as stderr:
             backlog = [line(reader) for _ in range(256)]
             assert [text for _, text in backlog] == [f"backlog-{i:03}" for i in range(44, 300)]
             print(f"client {_ + 1}: 256 backlog lines; {backlog[0][0]} ... {backlog[-1][0]}")
+        server.stdin.write("wait-ready\n")
+        server.stdin.flush()
+        assert server.stdout.readline() == "wait-ready\n"
         server.stdin.write("live\n")
         server.stdin.flush()
         for index, reader in enumerate(readers):

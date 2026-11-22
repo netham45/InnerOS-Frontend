@@ -23,7 +23,15 @@ int main(int argc, char **argv) {
     fflush(stdout);
     char command[32];
     while (fgets(command, sizeof(command), stdin)) {
-        if (!strcmp(command, "live\n")) ps5log("live-one\nlive-two\n");
+        if (!strcmp(command, "wait-timeout\n")) {
+            if (ps5log_wait_client(0) != -1 || errno != ETIMEDOUT) return 5;
+            puts("wait-timeout");
+            fflush(stdout);
+        } else if (!strcmp(command, "wait-ready\n")) {
+            if (ps5log_wait_client(50) != 0) return 6;
+            puts("wait-ready");
+            fflush(stdout);
+        } else if (!strcmp(command, "live\n")) ps5log("live-one\nlive-two\n");
         else if (!strcmp(command, "emergency\n")) raise(SIGUSR1);
         else if (!strcmp(command, "quit\n")) break;
     }
