@@ -858,6 +858,9 @@ static uint32_t scanout_dumb_runs(struct client *c, const uint32_t *p, unsigned 
                 (void)scanout_dumb_ops.unmap(scanout_dumb_opaque, token);
             } else {
                 image = NULL; /* registered */
+                ps5log("gpud dumb scanout exported handle=%llu %ux%u stride=%u virtio_format=%u runs=%u bytes=%llu window=%p (zero copy)",
+                       (unsigned long long)pd->handle, pd->begin.width, pd->begin.height, pd->begin.stride,
+                       pd->begin.format, pd->begin.total, (unsigned long long)total_bytes, base);
             }
         }
     }
