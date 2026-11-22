@@ -537,6 +537,15 @@ Nonzero virgl ring indexes are refused; `SUBMIT_CMD2` ring zero creates
 real renderer context fences, whose completion signals the vtest timeline.
 No software GL/Vulkan renderer is an acceptance fallback.
 
+Virgl capsets 1 and 2 are generated and validated once immediately after
+renderer initialization, before any guest GL context exists. Subsequent
+`GET_CAPSET` replies use immutable cached bytes; there is no per-client GL
+work or allocation. This matters because pinned vrend 1.2.0 queries MSAA
+support by temporarily binding an FBO and then incorrectly binding FBO zero:
+regenerating capset 2 while another client's draw context is current would
+invalidate its next `CLEAR`/draw. Cache failure keeps virgl fail-closed; the
+cached storage is released only after all client workers drain at shutdown.
+
 On PS5, the virgl renderer's blocking GLsync completion thread uses a
 nonblocking pipe rather than unavailable eventfd to wake the gpud socket
 thread. The latter invokes `virgl_renderer_poll()` on its read-FD event,
@@ -565,7 +574,10 @@ externally provided displays. On native FreeBSD, this eliminated the second
 worker's GLES-versus-GL `EGL_BAD_MATCH`; the mixed virgl1/virgl2/Venus probe
 then passed both stream-transfer directions and two timeline fences.
 
-Native FreeBSD gpud passed the mixed-capset stream/fence probe. PS5 builds
-still do **not** expose virgl capsets or contexts until the integrated guest
-driver and real PS5 GPU path pass their gates. A native gpud host test may opt
-in with `PS5WL_GPUD_TEST_VIRGL=1`; the PS5 build ignores this setting.
+FreeBSD VM regressions exercised native 2D scanout textures under exact
+`SCANOUT|SHARED|SAMPLER_VIEW|RENDER_TARGET` bind flags for six stock formats:
+sampler-view creation, render-target FBO completeness, and writer/reader
+transfer and fencing passed. The PS5 has admitted virgl contexts and drawn
+Xorg glamor through Zink over RADV, but whole-session hardware GL still
+requires the core to mirror dumb 2D buffers to the renderer (Xorg's missing
+resource 2 caused ctx loss); no software GL/Vulkan fallback qualifies.

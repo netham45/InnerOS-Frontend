@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <wayland-server-core.h>
 
 #include "../src/session.h"
@@ -23,6 +24,8 @@
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
+int ps5wl_session_boot_core(unsigned donated_mib);
+int ps5wl_boot_test_edges(int first, int second, off_t size);
 
 static int failures;
 #define CHECK(cond, what) do { if (!(cond)) { fprintf(stderr, "FAIL %s (line %d)\n", what, __LINE__); failures++; } } while (0)
@@ -49,13 +52,19 @@ static void note(const char *what) {
 static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls;
 static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
 static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sent, last_snapshot_fbdev;
+static int disk_journal_spawn_calls, disk_journal_wait_calls, last_snapshot_disk_journal;
+static int disk_underlying_selected, disk_selected_original, disk_identity_mismatch, disk_open_failed;
+static int disk_nullfs_selected, disk_content_matches;
 static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, last_snapshot_sampler, memory_sample_messages;
+static int gpu_stall_spawn_calls, gpu_stall_wait_calls, last_snapshot_gpu_stall;
+static uint64_t fake_gpu_requests = 1;
+static uint32_t fake_gpu_frames;
 static int input_spawn_calls, input_wait_calls, last_snapshot_input, pad_input_calls;
 static int net_spawn_calls, net_wait_calls, net_pending_waits;
 static int sigbus_log_enabled, sigbus_chunks_sent, login_log_enabled, login_chunks_sent;
 static int console_sent, gpu_stats_messages;
 static int profile_census_calls, profile_ext_calls, profile_perf_calls, profile_top_group;
-static int core_origin_reads, core_origin_delay;
+static int core_origin_reads, core_origin_delay, fastpath_lines, disk_fs_logs, disk_fd_logs;
 static uint64_t core_origin_ns;
 static int profile_tail_calls, profile_graphics_tail_calls, profile_trace_calls, profile_trace_waits;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
@@ -67,7 +76,9 @@ void _wlr_log(int importance, const char *fmt, ...) {
 	if (strstr(fmt, "guest-console:") == NULL &&
 			strstr(fmt, "guest-process:") == NULL &&
 			strstr(fmt, "guest-gpu:") == NULL &&
-			strstr(fmt, "guest-profile:") == NULL) return;
+			strstr(fmt, "guest-profile:") == NULL &&
+			strstr(fmt, "session-fastpath:") == NULL &&
+			strstr(fmt, "host-disk:") == NULL) return;
 	va_list ap;
 	va_start(ap, fmt);
 	if (strstr(fmt, "guest-console:")) {
@@ -82,6 +93,33 @@ void _wlr_log(int importance, const char *fmt, ...) {
 		if (strstr(profile_line, "blocked rank=1 n=2 comm=systemd syscall=7") &&
 				strstr(profile_line, "sleep_pc=100,200,300"))
 			profile_top_group++;
+	} else if (strstr(fmt, "session-fastpath:")) {
+		char line[512];
+		vsnprintf(line, sizeof(line), fmt, ap);
+		if (strstr(line, "flags=0x653 raw_enabled=1 hits=17") ||
+				strstr(line, "ident_enabled=1 ident_calls=41,"))
+			fastpath_lines++;
+	} else if (strstr(fmt, "host-disk:")) {
+		char line[512];
+		vsnprintf(line, sizeof(line), fmt, ap);
+		if (strstr(line, "host-disk: file fs type="))
+			disk_fs_logs++;
+		if (strstr(line, "host-disk: file open_flags=") && strstr(line, " blocks512="))
+			disk_fd_logs++;
+		if (strstr(line, "host-disk: selected path=")) {
+			if (strstr(line, "underlying=1"))
+				disk_underlying_selected++;
+			else
+				disk_selected_original++;
+		}
+		if (strstr(line, "host-disk: underlying identity rejected"))
+			disk_identity_mismatch++;
+		if (strstr(line, "host-disk: underlying read-only open failed"))
+			disk_open_failed++;
+		if (strstr(line, "host-disk: underlying identity accepted route=verified-nullfs"))
+			disk_nullfs_selected++;
+		if (strstr(line, "host-disk: underlying content match first="))
+			disk_content_matches++;
 	} else {
 		vsnprintf(journal_log_line, sizeof(journal_log_line), fmt, ap);
 		journal_log_messages++;
@@ -189,7 +227,7 @@ static enum lkl_state core_state;
 static uint64_t donated_bytes;
 static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc, halt_busy_remaining;
 static unsigned donated_flags;
-static unsigned boot_ram_mib_seen;
+static unsigned boot_ram_mib_seen, boot_gpu_flags_seen;
 int ps5wl_core_ctl(unsigned op, void *args) {
 	switch (op) {
 	case LKL_CTL_RAM: {
@@ -304,7 +342,39 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				"printf 'fbdev-diagnostics status=%d vmalloc=%d graphics=%d\\n' \"$memrc\" \"$vmrc\" \"$gfxrc\"; "
 				"test \"$memrc\" -eq 0 && test \"$vmrc\" -eq 0\0";
 			static const char net_prefix[] = "/bin/sh\0-c\0";
-			if (a->argv_len == sizeof(quartet) - 1 &&
+			static const char disk_journal[] = "/bin/sh\0-c\0"
+				"/usr/bin/dmesg 2>&1 | "
+				"/usr/bin/grep -iE 'EXT4-fs|journal|recovery|I/O error|permission denied' | "
+				"/usr/bin/head -80 | "
+				"/usr/bin/awk '{ if (length($0) == 0) { print \"\"; next } "
+				"for (i = 1; i <= length($0); i += 350) print substr($0, i, 350) }'\0";
+			static const char gpu_stall_prefix[] = "/bin/sh\0-c\0";
+			if (a->argv_len > sizeof(gpu_stall_prefix) &&
+					memcmp(a->argv_buf, gpu_stall_prefix, sizeof(gpu_stall_prefix) - 1) == 0 &&
+					strstr((const char *)a->argv_buf + sizeof(gpu_stall_prefix) - 1,
+						"guest-gpu-stall pid=") != NULL) {
+				const char *script = (const char *)a->argv_buf + sizeof(gpu_stall_prefix) - 1;
+				size_t n = a->argv_len - sizeof(gpu_stall_prefix) + 1;
+				if (strnlen(script, n) != n - 1 ||
+						!strstr(script, "/proc/[0-9]*/comm") ||
+						!strstr(script, "/proc/$p/wchan") ||
+						!strstr(script, "|| [ -n \"$w\" ] || w=unavailable") ||
+						!strstr(script, "/proc/$p/stack") ||
+						!strstr(script, "ps -eo pid=") ||
+						strstr(script, "sysrq-trigger"))
+					return -EINVAL;
+				gpu_stall_spawn_calls++;
+				last_snapshot_gpu_stall = 1;
+				last_snapshot_fbdev = last_snapshot_sampler = last_snapshot_disk_journal = 0;
+				a->out_pid = 42;
+				return 0;
+			}
+			if (a->argv_len == sizeof(disk_journal) - 1 &&
+					memcmp(a->argv_buf, disk_journal, sizeof(disk_journal) - 1) == 0) {
+				disk_journal_spawn_calls++;
+				last_snapshot_disk_journal = 1;
+				last_snapshot_fbdev = last_snapshot_sampler = 0;
+			} else if (a->argv_len == sizeof(quartet) - 1 &&
 					memcmp(a->argv_buf, quartet, sizeof(quartet) - 1) == 0) {
 				quartet_spawn_calls++;
 				last_snapshot_fbdev = last_snapshot_sampler = 0;
@@ -413,7 +483,15 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			return 0;
 		}
 		a->out_pid = 42;
-		if (last_snapshot_input) {
+		if (last_snapshot_gpu_stall) {
+			gpu_stall_wait_calls++;
+			last_snapshot_gpu_stall = 0;
+			return 0;
+		}
+		if (last_snapshot_disk_journal) {
+			disk_journal_wait_calls++;
+			last_snapshot_disk_journal = 0;
+		} else if (last_snapshot_input) {
 			input_wait_calls++;
 			last_snapshot_input = 0;
 		} else if (last_snapshot_sampler)
@@ -506,6 +584,11 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			struct lkl_snap_core core = {
 				.size = sizeof(core), .version = 1,
 				.state = LKL_STATE_RUNNING,
+				.boot_flags = LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS |
+					LKL_BOOT_F_PAD_INPUT | LKL_BOOT_F_FASTIDENT |
+					LKL_BOOT_F_FASTCALL | LKL_BOOT_F_FASTFUTEX,
+				.fast_enabled = 1, .fast_hits = 17, .fast_per_call = {2, 3, 4, 5, 3},
+				.fast_ident_enabled = 1, .fast_ident_per_call = {41, 2, 3, 4, 5, 6, 7},
 				.guest_clock_origin_ns = core_origin_delay ? 0 : core_origin_ns,
 			};
 			if (core_origin_delay) core_origin_delay--;
@@ -569,14 +652,26 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			journal_during_boot = journal_spawn_calls;
 		}
 		static const uint8_t guest_ipv4[] = { 10, 0, 2, 15 };
+		const char *ssh_forward = getenv("PS5WL_SSH_FORWARD");
+		const int expect_forward = ssh_forward && strcmp(ssh_forward, "1") == 0;
 		if (a->cmdline == NULL || strcmp(a->cmdline,
 				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0") != 0 ||
-				a->netdev != 1 || !(a->flags & LKL_BOOT_F_PAD_INPUT) ||
-				memcmp(a->netdev_ipv4, guest_ipv4, sizeof(guest_ipv4)) != 0) {
+				a->netdev != 1 || a->flags != (LKL_BOOT_F_MOUNT_ROOT |
+					LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PAD_INPUT |
+					LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTCALL |
+					LKL_BOOT_F_FASTFUTEX) ||
+				memcmp(a->netdev_ipv4, guest_ipv4, sizeof(guest_ipv4)) != 0 ||
+				a->nfwd != (unsigned)expect_forward ||
+				(expect_forward && (a->fwd[0].proto != 6 ||
+					a->fwd[0].host_addr != 0 || a->fwd[0].host_port != 2222 ||
+					a->fwd[0].guest_port != 22)) ||
+				(!expect_forward && (a->fwd[0].proto != 0 ||
+					a->fwd[0].host_port != 0 || a->fwd[0].guest_port != 0))) {
 			note("BOOT_BAD_CONFIG");
 			return -EINVAL;
 		}
 		boot_ram_mib_seen = (unsigned)(a->ram_bytes >> 20);
+		boot_gpu_flags_seen = a->gpu_flags;
 		if (boot_rc) return boot_rc;
 		if (donated_bytes && a->ram_bytes > donated_bytes) return -ENOMEM;     /* BOOT takes its RAM from the donation */
 		if (a->gpu_scanout_w == 0) return -EINVAL;                              /* the scanout brings the virtio-input keyboard */
@@ -588,7 +683,8 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 
 		if (a->action == LKL_BRIDGE_A_STATS) {
 			a->stats.gpu.capset_size = 128;
-			a->stats.gpu.requests = 1;
+			a->stats.gpu.requests = fake_gpu_requests;
+			a->stats.gpu.sc_frames = fake_gpu_frames;
 			a->stats.gpu.resp_ok = 1;
 			a->stats.gpu.nthreads = 2;
 			a->stats.snd.ctl_requests = 3;
@@ -654,24 +750,29 @@ static void reset(void) {
 	next_phys = 0x100000000LL;
 	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
+	disk_journal_spawn_calls = disk_journal_wait_calls = last_snapshot_disk_journal = 0;
+	disk_nullfs_selected = disk_content_matches = 0;
+	disk_underlying_selected = disk_selected_original = disk_identity_mismatch = disk_open_failed = 0;
 	fbdev_spawn_calls = fbdev_wait_calls = fbdev_status_messages = fbdev_sent = last_snapshot_fbdev = 0;
 	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = last_snapshot_sampler = memory_sample_messages = 0;
+	gpu_stall_spawn_calls = gpu_stall_wait_calls = last_snapshot_gpu_stall = fake_gpu_frames = 0;
+	fake_gpu_requests = 1;
 	input_spawn_calls = input_wait_calls = last_snapshot_input = pad_input_calls = 0;
 	net_spawn_calls = net_wait_calls = net_pending_waits = 0;
 	sigbus_log_enabled = sigbus_chunks_sent = login_log_enabled = login_chunks_sent = 0;
 	console_sent = gpu_stats_messages = 0;
 	profile_census_calls = profile_ext_calls = profile_perf_calls = profile_top_group = 0;
-	core_origin_reads = 0;
+	core_origin_reads = fastpath_lines = disk_fs_logs = disk_fd_logs = 0;
 	core_origin_delay = 1; /* BOOT can return before kernel_init publishes its origin. */
 	core_origin_ns = 4653000000000ull;
 	ps5_guest_clock_set_origin(0);
-	profile_tail_calls = profile_trace_calls = profile_trace_waits = 0;
+	profile_tail_calls = profile_graphics_tail_calls = profile_trace_calls = profile_trace_waits = 0;
 	guest_log_line[0] = journal_log_line[0] = quartet_last_line[0] = gpu_stats_line[0] = 0;
 	window_reservations = donated_runs = 0;
 	probe_during_boot = log_during_boot = journal_during_boot = 0;
 	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
 	halt_busy_remaining = 0;
-	done_called = false; done_clean = false; boot_ram_mib_seen = 0;
+	done_called = false; done_clean = false; boot_ram_mib_seen = boot_gpu_flags_seen = 0;
 }
 
 static void run_until_done(struct wl_event_loop *loop, int max_ms) {
@@ -771,6 +872,8 @@ int main(void) {
 			sampler_spawn_calls == 3 && sampler_report_messages == 63 &&
 			memory_sample_messages == 18,
 			"production-size session captures stock SysRq and bounded memory pressure metrics every 10 seconds");
+	CHECK(gpu_stall_spawn_calls == 0,
+			"steady GPU request count at the greeter cannot trigger post-login stall diagnostics");
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED &&
@@ -803,6 +906,8 @@ int main(void) {
 	ps5wl_session_log_poll();
 	CHECK(guest_log_messages == 1 && strstr(guest_log_line, "Ubuntu 24.04 boot") != NULL,
 			"guest console ring streams into the compositor log");
+	CHECK(disk_journal_spawn_calls == 1 && disk_journal_wait_calls == 1,
+			"session-start read-only EXT4/journal diagnostic is bounded and awaited once");
 	CHECK(profile_graphics_tail_calls == 1,
 			"graphics probes stream directly from current-boot X11 log, independently of benchmark service");
 	ps5wl_session_log_poll();
@@ -845,6 +950,8 @@ int main(void) {
 	ps5wl_session_log_poll();
 	CHECK(quartet_spawn_calls == 2, "later kernel ring polls cannot repeat first-SIGBUS snapshot");
 	login_log_enabled = 1;
+	fake_gpu_requests = 120;
+	fake_gpu_frames = 20;
 	ps5wl_session_log_poll();
 	CHECK(login_chunks_sent == 2 && quartet_spawn_calls == 2,
 			"live SDDM PAM login marker split across CONSOLE reads does not snapshot early");
@@ -872,8 +979,25 @@ int main(void) {
 			strstr(quartet_last_line, QUARTET_SHMEM_REPORT("3000")) != NULL,
 			"login+60 polls snapshots both unabridged proc files once");
 	ps5wl_session_log_poll();
+	CHECK(gpu_stall_spawn_calls == 1 && gpu_stall_wait_calls == 1,
+			"after login and ten flat-GPU seconds, snapshot reads bounded proc wchan/stack once");
+	fake_gpu_requests++;
+	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
+	CHECK(gpu_stall_spawn_calls == 1,
+			"fresh GPU requests reset the stuck deadline without a repeated snapshot");
+	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
+	CHECK(gpu_stall_spawn_calls == 2 && gpu_stall_wait_calls == 2,
+			"ten seconds without guest GPU progress after resumption capture a new snapshot");
+	for (int i = 0; i < 50; i++) ps5wl_session_log_poll();
+	CHECK(gpu_stall_spawn_calls == 2,
+			"ongoing flat requests cannot flood the guest console before the minute boundary");
+	for (int i = 0; i < 15; i++) ps5wl_session_log_poll();
+	CHECK(gpu_stall_spawn_calls == 3 && gpu_stall_wait_calls == 3,
+			"persistent post-login stall repeats at most once per minute");
 	CHECK(quartet_spawn_calls == 3, "login+60 snapshot does not repeat");
 	ps5wl_session_quit(s, false);
+	CHECK(disk_journal_spawn_calls == 2 && disk_journal_wait_calls == 2,
+			"session-end read-only EXT4/journal diagnostic precedes guest shutdown once");
 	const char *last_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_spawn_calls == 4 && quartet_wait_calls == 4 &&
 			quartet_log_messages == 4 && quartet_status_messages == 4 &&
@@ -910,6 +1034,9 @@ int main(void) {
 	CHECK(core_origin_reads == 2 &&
 			ps5_guest_clock_from_host_ns(core_origin_ns + 1234567890ull) == 1234567890ull,
 			"BOOT waits until this guest clock origin is published and converts host timestamps");
+	CHECK(fastpath_lines == 2, "BOOT reports raw and identity fastpath flags and counters from core snapshot");
+	CHECK(disk_fs_logs == 1 && disk_fd_logs == 1,
+			"read-only host image fstatfs, F_GETFL and fstat metadata logged before BOOT");
 #ifdef PS5WL_DONATE_MIB
 	CHECK(mapped_views == 0 && allocated_extents == 4 && donated_bytes == (64ull << 20), "donated 64 MiB in 4 extents, the app's views dropped");
 	CHECK(donated_flags == LKL_RAM_F_KLEAVES, "session requested the console-proven write-back leaf arena, not DMAP");
@@ -991,16 +1118,22 @@ int main(void) {
 #endif
 
 	/* the app dying or the compositor ending without a Quit: destroy() never leaves the guest running */
+	/* This native-app opt-in enables real virgl while keeping global BOOT
+	 * flags unchanged; an ordinary desktop still boots Venus-only. */
+	setenv("PS5WL_GPU_VIRGL", "1", 1);
 	reset();
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(ps5wl_session_start(s) == 0, "start 3");
+	CHECK(boot_gpu_flags_seen == LKL_BOOT_GPU_F_VIRGL, "native virgl opt-in reaches the core's separate GPU flags");
 	ps5wl_session_destroy(s);
 	CHECK(core_state == LKL_STATE_HALTED && allocated_extents == 0 && strstr(trace, "DETACH,ml_detach,") != NULL, "destroy of a live session: HALT, release, DETACH");
+	unsetenv("PS5WL_GPU_VIRGL");
 	/* Without an app-side RAM override, a compiled donor BOOTs on exactly its donation; plain stays at 192 MiB. */
 	unsetenv("PS5WL_LKL_RAM_MIB");
 	reset();
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(ps5wl_session_start(s) == 0, "default RAM session starts");
+	CHECK(boot_gpu_flags_seen == 0, "default native BOOT keeps virgl disabled");
 #ifdef PS5WL_DONATE_MIB
 	CHECK(boot_ram_mib_seen == PS5WL_DONATE_MIB &&
 			donated_flags == (PS5WL_DONATE_MIB == 4096 ? LKL_RAM_F_DMAP : LKL_RAM_F_KLEAVES),
@@ -1028,6 +1161,71 @@ int main(void) {
 			ps5wl_session_post_input(LKL_INPUT_KEYBOARD, pad_ev, 1) == -EINVAL &&
 			pad_input_calls == 2, "invalid pad bridge batches never reach the core");
 	core_state = LKL_STATE_HALTED;
+#ifdef PS5WL_BOOT_RECIPE_TEST
+	/* Match, mismatch, and inaccessible underlay remain project-local:
+	 * tests never modify production /data or /user/data mounts. */
+	char data_prefix[PATH_MAX], under_dir[PATH_MAX], under_prefix[PATH_MAX], under_img[PATH_MAX];
+	const char *basename = strrchr(img, '/');
+	CHECK(basename != NULL, "host image name has a parent");
+	CHECK(snprintf(data_prefix, sizeof(data_prefix), "%s/", tmpdir) < (int)sizeof(data_prefix) &&
+			snprintf(under_dir, sizeof(under_dir), "%s/underlying", tmpdir) < (int)sizeof(under_dir) &&
+			snprintf(under_prefix, sizeof(under_prefix), "%s/underlying/", tmpdir) < (int)sizeof(under_prefix) &&
+			snprintf(under_img, sizeof(under_img), "%s/underlying/%s", tmpdir, basename + 1) < (int)sizeof(under_img),
+			"host data and underlay paths bounded");
+	CHECK(mkdir(under_dir, 0700) == 0 && link(img, under_img) == 0, "hardlinked underlay aliases original image");
+	setenv("PS5WL_TEST_DATA_PREFIX", data_prefix, 1);
+	setenv("PS5WL_TEST_UNDERLYING_PREFIX", under_prefix, 1);
+	setenv("PS5WL_LKL_TRY_UNDERLYING", "1", 1);
+	reset();
+	CHECK(ps5wl_session_boot_core(0) == 0 && disk_underlying_selected == 1 &&
+			disk_selected_original == 0 && disk_identity_mismatch == 0,
+			"identical st_dev and st_ino select underlying image");
+	setenv("PS5WL_TEST_FAKE_DEV_MISMATCH", "1", 1);
+	setenv("PS5WL_TEST_NULLFS", "1", 1);
+	reset();
+	CHECK(ps5wl_session_boot_core(0) == 0 && disk_underlying_selected == 1 &&
+			disk_nullfs_selected == 1 && disk_content_matches == 1,
+			"verified /data nullfs accepts matching inode/type/size/mtime/content despite differing device numbers");
+	unsetenv("PS5WL_TEST_NULLFS");
+	reset();
+	CHECK(ps5wl_session_boot_core(0) == 0 && disk_underlying_selected == 0 &&
+			disk_selected_original == 1 && disk_identity_mismatch == 1,
+			"wrong mount rejects cross-device underlay despite matching inode and content");
+	unsetenv("PS5WL_TEST_FAKE_DEV_MISMATCH");
+	setenv("PS5WL_TEST_NULLFS", "1", 1);
+	CHECK(unlink(under_img) == 0, "remove hardlinked underlay");
+	fd = open(under_img, O_CREAT | O_RDWR | O_EXCL, 0600);
+	CHECK(fd >= 0 && ftruncate(fd, 1 << 20) == 0, "create a different underlay image");
+	if (fd >= 0) close(fd);
+	/* Both edge windows must be consulted; unchanged sizes or a matching
+	 * first block must not conceal corruption at the end of a sparse image. */
+	int original_fd = open(img, O_RDONLY);
+	fd = open(under_img, O_RDWR);
+	const char bad = 'X', zero = '\0';
+	CHECK(original_fd >= 0 && fd >= 0 && pwrite(fd, &bad, 1, 0) == 1 &&
+			ps5wl_boot_test_edges(original_fd, fd, 1 << 20) == -EILSEQ,
+			"first 64 KiB mismatch rejects underlying content");
+	CHECK(pwrite(fd, &zero, 1, 0) == 1 &&
+			pwrite(fd, &bad, 1, (1 << 20) - 1) == 1 &&
+			ps5wl_boot_test_edges(original_fd, fd, 1 << 20) == -EILSEQ,
+			"last 64 KiB mismatch rejects underlying content");
+	if (original_fd >= 0) close(original_fd);
+	if (fd >= 0) close(fd);
+	reset();
+	CHECK(ps5wl_session_boot_core(0) == 0 && disk_underlying_selected == 0 &&
+			disk_selected_original == 1 && disk_identity_mismatch == 1,
+			"different inode preserves original /data image");
+	CHECK(unlink(under_img) == 0, "remove different underlay");
+	reset();
+	CHECK(ps5wl_session_boot_core(0) == 0 && disk_underlying_selected == 0 &&
+			disk_selected_original == 1 && disk_open_failed == 1,
+			"inaccessible underlying path preserves original /data image");
+	unsetenv("PS5WL_LKL_TRY_UNDERLYING");
+	unsetenv("PS5WL_TEST_DATA_PREFIX");
+	unsetenv("PS5WL_TEST_UNDERLYING_PREFIX");
+	unsetenv("PS5WL_TEST_NULLFS");
+	rmdir(under_dir);
+#endif
 	unlink(img); rmdir(dir);
 	wl_event_loop_destroy(loop);
 	if (failures) { fprintf(stderr, "%d failures\n", failures); return 1; }

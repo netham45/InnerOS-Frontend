@@ -92,6 +92,14 @@ static pthread_mutex_t virgl_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct util_hash_table *virgl_resources;
 static uint32_t virgl_next_ctx = 1;
 static bool virgl_attempted, virgl_ready;
+/* fill_caps mutates the current GL framebuffer binding in vrend 1.2. Build
+ * both immutable replies before any guest context exists; never call it from
+ * a client's GET_CAPSET (or preflight) while another context is drawing. */
+static struct {
+    uint32_t *reply;
+    uint32_t words;
+    uint32_t version;
+} virgl_caps[2];
 static atomic_int virgl_poll_fd = -1;
 static atomic_uint virgl_pending_fences;
 /* Stream TRANSFER3D needs a stable renderer iov for the entire resource lifetime,
@@ -322,6 +330,34 @@ static void virgl_end(void)
     vrend_winsys_make_context_current(NULL);
     pthread_mutex_unlock(&virgl_lock);
 }
+/* Caller holds virgl_lock, immediately after renderer_init and before any
+ * guest context. A failed cache build keeps virgl fail-closed. */
+static bool virgl_cache_capsets(void)
+{
+    for (uint32_t id = 1; id <= 2; id++) {
+        uint32_t version = 0, bytes = 0;
+        virgl_renderer_get_cap_set(id, &version, &bytes);
+        if (!version || bytes < sizeof(uint32_t) || bytes % sizeof(uint32_t) || bytes > 65536) {
+            sync_trace("virgl capset cache id=%u invalid version=%u bytes=%u", id, version, bytes);
+            return false;
+        }
+        uint32_t *reply = calloc(1, bytes + sizeof(uint32_t));
+        if (!reply) return false;
+        reply[0] = 1;
+        virgl_renderer_fill_caps(id, 0, reply + 1);
+        if (reply[1] != version) {
+            sync_trace("virgl capset cache id=%u version=%u reported_version=%u", id, version, reply[1]);
+            free(reply);
+            return false;
+        }
+        virgl_caps[id - 1].reply = reply;
+        virgl_caps[id - 1].words = 1 + bytes / sizeof(uint32_t);
+        virgl_caps[id - 1].version = version;
+        sync_trace("virgl capset cache id=%u version=%u bytes=%u ready", id, version, bytes);
+    }
+    return true;
+}
+
 static bool virgl_initialize(void)
 {
     unsigned char stack_mark;
@@ -354,12 +390,17 @@ static bool virgl_initialize(void)
                                          &virgl_callbacks);
             if (!rc) {
                 atomic_store(&virgl_poll_fd, virgl_renderer_get_poll_fd());
-                virgl_ready = atomic_load(&virgl_poll_fd) >= 0;
+                virgl_ready = atomic_load(&virgl_poll_fd) >= 0 && virgl_cache_capsets();
                 if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
                 else vrend_winsys_make_context_current(NULL);
             }
             if (!virgl_ready) {
                 util_hash_table_destroy(virgl_resources);
+                for (unsigned i = 0; i < 2; i++) {
+                    free(virgl_caps[i].reply);
+                    virgl_caps[i].reply = NULL;
+                    virgl_caps[i].words = virgl_caps[i].version = 0;
+                }
                 virgl_resources = NULL;
             }
             sync_trace("virgl init rc=%d poll_fd=%d ready=%u", rc, atomic_load(&virgl_poll_fd), virgl_ready);
@@ -618,32 +659,12 @@ int ps5wl_gpud_require_virgl(void)
 #ifdef PS5WL_GPUD
     if (!virgl_exposed() || !virgl_initialize())
         return -ENODEV;
-    virgl_begin();
-    int result = 0;
-    for (uint32_t id = 1; id <= 2; id++) {
-        uint32_t version = 0, size = 0;
-        virgl_renderer_get_cap_set(id, &version, &size);
-        if (!version || size < sizeof(uint32_t) || size % sizeof(uint32_t) || size > 65536) {
-            sync_trace("virgl preflight capset id=%u invalid version=%u bytes=%u", id, version, size);
-            result = -ENODEV;
-            break;
-        }
-        uint32_t *caps = calloc(1, size);
-        if (!caps) {
-            result = -ENOMEM;
-            break;
-        }
-        virgl_renderer_fill_caps(id, 0, caps);
-        sync_trace("virgl preflight capset id=%u version=%u bytes=%u reported_version=%u",
-                   id, version, size, caps[0]);
-        if (caps[0] != version)
-            result = -ENODEV;
-        free(caps);
-        if (result)
-            break;
-    }
-    virgl_end();
-    return result;
+    for (uint32_t id = 1; id <= 2; id++)
+        sync_trace("virgl preflight capset id=%u version=%u bytes=%u reported_version=%u cached=1",
+                   id, virgl_caps[id - 1].version,
+                   (virgl_caps[id - 1].words - 1) * (uint32_t)sizeof(uint32_t),
+                   virgl_caps[id - 1].reply[1]);
+    return 0;
 #else
     return -ENODEV;
 #endif
@@ -798,21 +819,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
 #ifdef PS5WL_GPUD
         if (virgl_exposed() && (p[0] == 1 || p[0] == 2) && p[1] == 0 && virgl_initialize()) {
-            uint32_t max_version = 0, max_size = 0;
-            virgl_begin();
-            virgl_renderer_get_cap_set(p[0], &max_version, &max_size);
-            if (max_version && max_size && !(max_size % 4) && max_size <= 65536) {
-                uint32_t *caps = calloc(1, max_size + sizeof(uint32_t));
-                if (caps) {
-                    caps[0] = 1;
-                    virgl_renderer_fill_caps(p[0], p[1], caps + 1);
-                    virgl_end();
-                    bool ok = reply(c, cmd, caps, 1 + max_size / 4);
-                    free(caps);
-                    return ok;
-                }
-            }
-            virgl_end();
+            const unsigned index = p[0] - 1;
+            return reply(c, cmd, virgl_caps[index].reply, virgl_caps[index].words);
         }
 #endif
 #ifdef PS5WL_PS5
@@ -1448,6 +1456,11 @@ static void *virgl_cleanup_main(void *unused)
     pthread_mutex_lock(&virgl_lock);
     if (virgl_ready) virgl_renderer_cleanup(&virgl_resources);
     if (virgl_resources) util_hash_table_destroy(virgl_resources);
+    for (unsigned i = 0; i < 2; i++) {
+        free(virgl_caps[i].reply);
+        virgl_caps[i].reply = NULL;
+        virgl_caps[i].words = virgl_caps[i].version = 0;
+    }
     virgl_resources = NULL;
     virgl_ready = false;
     virgl_attempted = false;

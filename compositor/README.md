@@ -58,9 +58,8 @@ The PNG readback encoder has a separate host regression test:
 
 
 ```sh
-make deps-ps5
-env/run python3 gpu-server/build.py ps5
-make compositor-ps5
+make gpud-ps5       # pulls SDK, host tools, pinned Vulkan headers, PS5 deps, Mesa and gpud
+make compositor-ps5 # builds the PS5 app with the matching GPU server
 ```
 
 The PS5 build requires `build/ps5/sysroot/lib/pkgconfig/wlroots-0.20.pc`,
@@ -225,6 +224,36 @@ The ops that talk to the core are a table (`src/session.h`):
   PS5WL_WL_DIR override the directories separately. Legacy PS5WL_SOCK_DIR
   selects the old common-directory layout for host fixtures, not native
   acceptance.
+  The BOOT recipe forwards PS5 TCP port 2222 to the stock guest's sshd TCP
+  port 22 through the explicit host-socket NAT forward table. From a trusted
+  LAN, `ssh -p 2222 <guest-user>@<ps5-ip>` reaches the running guest if its
+  unchanged sshd and credentials allow it; the forward is removed on HALT.
+  The native listener binds all PS5 interfaces, so do not expose the console
+  to an untrusted network.
+  The PS5 boot recipe opts into `LKL_BOOT_F_FASTIDENT`,
+  `LKL_BOOT_F_FASTCALL` and `LKL_BOOT_F_FASTFUTEX` without changing the guest
+  image: identity syscalls, raw-syscall time queries and private futex wakes
+  with no waiters may be answered without the guest CPU lease. glibc's vDSO
+  time calls do not use FASTCALL. The core logs `ps5: fastfx` attempts/hits
+  every 15 seconds; the compositor logs `session-fastpath` boot flags and
+  identity/time hit and refusal counters after BOOT and once a minute during
+  opt-in profiling. These PS5 opt-ins require a console run to qualify.
+  The session's native read-only disk metadata probe logs image mount type,
+  source, flags and block counts, `F_GETFL` and sparse-file `st_blocks`, plus
+  the parent mount if different; it neither writes the image nor changes the
+  guest's mount options. Compare this with the core's host pwritev timings when
+  diagnosing a slow virtio-blk write.
+  An opt-in native benchmark installer (`PROFILE_BENCH_UNDERLYING=1`) also
+  tests the underlying `/user/data/lkl/...` path. Normally it requires the
+  same device and inode as `/data/lkl/...`. The PS5's `/data` nullfs has a
+  different device number, so this exception requires `fstatfs` to identify
+  exactly a nullfs mount `/data` sourced from `/user/data`; inode, file type,
+  size, mtime and the first and last 64 KiB must then match before opening
+  the underlying file read-write. Any mismatch retains `/data`. The compared
+  fields, mount provenance, selected path and fallback reason appear in
+  `host-disk` logs. The guest image and distro settings are unchanged.
+  Bounded, read-only guest `dmesg` snapshots of EXT4, journal, recovery and
+  I/O errors run once after BOOT and once before powering off or HALT.
   Optional app-owned RAM donation uses Ps5Mem's `ps5/app/ps5wl_donate.c`, `-Ddonate_mib=N`,
   `-Ddonate_extent_mib=E`, `-Ddonate_c=<file>`. Extents smaller than 1 GiB use
   `LKL_RAM_F_KLEAVES` (write-back 2 MiB arena leaves); physically aligned whole
@@ -893,6 +922,27 @@ per guest process with `llvmpipe-*`/lavapipe threads or `swrast_dri.so`,
 `kms_swrast_dri.so`, or `libvulkan_lvp.so` mapped; the summary line reports
 the number scanned and found so an empty census is distinguishable from a
 missing sampler. Software rendering is a defect, not a benchmark setting.
+Stock PS5 guest sessions independently run a read-only `/proc` census through
+the native CONSOLE follower once per minute. `guest-soft-render pid=...` names
+each process with those same software drivers/threads; `guest-soft-render
+summary scanned=... offenders=...` prints even when no offender was found.
+The stock guest image and its environment are unchanged.
+After a real SDDM user login and at least one presented guest frame, if guest
+GPU requests stop for ten one-second polls, ps5wl also takes a bounded
+read-only `/proc` snapshot of Xorg, KWin, Plasma and Konsole states,
+wait channels and first four kernel-stack lines, plus up to 16 D-state tasks.
+`guest-gpu-stall summary matched=...` distinguishes no matching processes
+from missing diagnostics. It repeats no faster than once per 60 seconds while
+requests remain stalled, and resets the deadline when requests resume;
+the greeter's normal idle does not trigger it. No SysRq writes are issued.
+
+The native GPU server now admits at most 64 simultaneous vtest sockets
+(including anchors and short-lived probes) and 64 active Venus contexts;
+virgl contexts are per socket and destroyed before that slot is released.
+Idle client threads sleep until socket input or their exact sync-wait deadline,
+instead of waking every 20 ms. PS5 logs the native fd limit, per-client heap
+and default thread stack at server startup and logs each connection refusal
+and failed CONTEXT_INIT. The new whole-session PS5 GL verdict is pending.
 
 The benchmark desktop relays up to 80 lines of `vulkaninfo --summary`,
 one bounded `vkcube --c 60` X11 or `vkcube-wayland --c 60` Wayland probe

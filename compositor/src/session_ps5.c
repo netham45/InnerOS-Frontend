@@ -75,6 +75,9 @@ extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
 static uint64_t guest_log_cursor;
 static unsigned guest_log_polls;
 static unsigned gpu_stats_polls;
+static uint64_t gpu_last_requests;
+static unsigned gpu_last_request_poll, gpu_last_stall_snapshot_poll;
+static bool gpu_last_requests_valid;
 static int guest_output_active;
 static int net_probe_pid;
 #if PS5WL_PROFILE
@@ -113,6 +116,8 @@ bool ps5wl_session_log_ready(void) {
 	return atomic_load_explicit(&core_log_ready, memory_order_acquire);
 }
 void ps5wl_session_log_booted(void) {
+	gpu_last_requests_valid = false;
+	gpu_last_stall_snapshot_poll = 0;
 	atomic_store_explicit(&core_log_booted, true, memory_order_release);
 }
 static void guest_process_drain(void) {
@@ -302,6 +307,26 @@ static void guest_sample(void) {
 		"/proc/meminfo\0/proc/vmstat\0/proc/buddyinfo\0";
 	if (!guest_snapshot("sample", "periodic", "/usr/bin/awk", argv, sizeof(argv) - 1, 11))
 		sampler_disabled = true; /* no accumulating timed-out guest processes */
+}
+static void guest_gpu_stall_snapshot(void) {
+	/* Read-only procfs; cap stack lines before the fixed-size CONSOLE relay. */
+	static const char argv[] = "/bin/sh\0-c\0"
+		"n=0; for f in /proc/[0-9]*/comm; do "
+		"IFS= read -r comm < \"$f\" || continue; "
+		"case \"$comm\" in Xorg|kwin_x11|plasmashell|konsole) ;; *) continue;; esac; "
+		"p=${f#/proc/}; p=${p%/comm}; "
+		"w=; IFS= read -r w < \"/proc/$p/wchan\" || [ -n \"$w\" ] || w=unavailable; "
+		"s=$(/usr/bin/awk '$1==\"State:\" {print $2;exit}' \"/proc/$p/status\" 2>/dev/null); "
+		"printf 'guest-gpu-stall pid=%s comm=%s state=%s wchan=%.70s\\n' \"$p\" \"$comm\" \"$s\" \"$w\"; "
+		"/usr/bin/head -4 \"/proc/$p/stack\" 2>/dev/null | "
+		"/usr/bin/awk '{print \"guest-gpu-stall stack \" substr($0,1,250)}'; "
+		"n=$((n+1)); [ \"$n\" -lt 12 ] || break; done; "
+		"printf 'guest-gpu-stall summary matched=%s\\n' \"$n\"; "
+		"/usr/bin/ps -eo pid=,stat=,wchan:30=,comm= | "
+		"/usr/bin/awk '$2 ~ /^D/ && ++n<=16 "
+		"{printf \"guest-gpu-stall blocked pid=%s state=%s wchan=%s comm=%s\\n\",$1,$2,$3,$4}'\0";
+	(void)guest_snapshot("gpu-stall", "no-guest-requests", "/bin/sh",
+		argv, sizeof(argv) - 1, 3);
 }
 
 static void guest_soft_renderer_sample(void) {
@@ -581,6 +606,27 @@ void ps5wl_session_log_poll(void) {
 				(unsigned long long)a.stats.snd.ctl_errors,
 				(unsigned long long)a.stats.snd.tx_buffers,
 				(unsigned long long)a.gpu_handshake_refused);
+		/* A steady greeter is normal. Diagnose only after user login, when
+		 * scanout has already presented frames and GPU requests stop for
+		 * ten poll-seconds; repeat at most once per minute until progress. */
+		if (rc == 0 && login_seen && g->requests && g->sc_frames) {
+			if (!gpu_last_requests_valid || gpu_last_requests != g->requests) {
+				gpu_last_requests = g->requests;
+				gpu_last_request_poll = gpu_stats_polls;
+				gpu_last_stall_snapshot_poll = 0;
+				gpu_last_requests_valid = true;
+			} else if (gpu_stats_polls - gpu_last_request_poll >= 10 &&
+					(!gpu_last_stall_snapshot_poll ||
+					 gpu_stats_polls - gpu_last_stall_snapshot_poll >= 60)) {
+				gpu_last_stall_snapshot_poll = gpu_stats_polls;
+				wlr_log(WLR_ERROR, "guest-gpu: requests stalled req=%llu frames=%u for %u polls; read-only task snapshot",
+					(unsigned long long)g->requests, g->sc_frames,
+					gpu_stats_polls - gpu_last_request_poll);
+				guest_gpu_stall_snapshot();
+			}
+		} else {
+			gpu_last_requests_valid = false;
+		}
 	}
 	if (atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
 		++guest_log_polls;
