@@ -75,6 +75,9 @@ if meson.is_cross_build()
   endif
   sources += '../common/ps5log/ps5log.c'
 endif
+if get_option('inplace_test')
+  add_project_arguments('-DPS5WL_GPUD_INPLACE_TEST=1', language: 'c')
+endif
 if get_option('virgl_gl')
   # Keep virgl and Venus in one archive: both share the virgl resource table
   # and Mesa utility objects, so a second full libvirglrenderer would duplicate
@@ -160,4 +163,15 @@ if not meson.is_cross_build()
   executable('render-client', 'render/client.c', 'render/wire.c', include_directories: inc, dependencies: gpud_dep)
   wire_test = executable('render-wire-test', 'render/wire-test.c', 'render/wire.c', include_directories: inc, dependencies: threads)
   test('render-wire', wire_test)
+endif
+if get_option('inplace_test')
+  app = get_option('inplace_app')
+  rammap_inc = include_directories(app / 'app', app / 'abi', '../build/host/sysroot/include/wlroots-0.20', '../compositor/src', '../compositor/tests')
+  rammap = static_library('ps5wl-rammap-host',
+                          [app / 'app/ps5wl_rammap.c', '../compositor/src/session_ps5_rammap.c'],
+                          c_args: ['-DPS5WL_PS5=1', '-DPS5WL_SESSION=1', '-DWLR_USE_UNSTABLE'],
+                          include_directories: [rammap_inc, inc], dependencies: [threads])
+  executable('gpud-host-inplace', 'tests/host-inplace.c',
+             c_args: ['-DWLR_USE_UNSTABLE'], include_directories: [rammap_inc, inc],
+             link_with: rammap, dependencies: gpud_dep)
 endif

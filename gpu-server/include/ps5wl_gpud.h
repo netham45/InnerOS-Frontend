@@ -46,6 +46,8 @@ struct ps5wl_gpud_scanout_ticket;
 int ps5wl_gpud_scanout_acquire(uint64_t handle, const uint32_t *desc,
                               size_t words, struct ps5wl_gpud_scanout_ticket **ticket);
 void ps5wl_gpud_scanout_release(struct ps5wl_gpud_scanout_ticket *ticket);
+#endif
+#if defined(PS5WL_PS5) || defined(PS5WL_GPUD_INPLACE_TEST)
 /* PS5 virgl in-place guest backing. The compositor binds these callbacks
  * after RAM donation and the RAMMAP self-test, before guest BOOT; gpud is
  * built independently and must never include an unsealed core ABI header.

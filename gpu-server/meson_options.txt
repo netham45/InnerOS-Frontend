@@ -4,3 +4,7 @@ option('virgl_gl', type: 'boolean', value: false,
        description: 'Build the real in-process virgl OpenGL renderer on EGL/Zink')
 option('wire_replay', type: 'boolean', value: false,
        description: 'Build no-core native GPU wire replay with gpud worker timings (diagnostic only)')
+option('inplace_test', type: 'boolean', value: false,
+       description: 'Native host test of the PS5 in-place guest backing path against a fake core (needs virgl_gl and inplace_app)')
+option('inplace_app', type: 'string',
+       description: 'Directory holding the sealed ps5wl_rammap.{c,h} and the core ABI headers (build/ps5/session-inputs)')

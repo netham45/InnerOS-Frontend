@@ -20,7 +20,6 @@
 #include "ps5wl_gpu_trace_writer.h"
 #ifdef PS5WL_PS5
 #include "ps5_venus_pool.h"
-#include "ps5_attach_runs_wire.h"
 #include "ps5wl_gpu_budget.h"
 #endif
 #include "unix_listener.h"
@@ -63,6 +62,26 @@
 #include <sys/mman.h>
 #if PS5WL_GPUD_SLOW_REQUEST && !defined(PS5WL_PS5)
 #include <sys/resource.h>
+#endif
+/* In-place guest backing (RAMMAP windows lent to vrend as borrowed iovs) is
+ * the PS5 route; the host test build (-DPS5WL_GPUD_INPLACE_TEST) compiles the
+ * identical code against a fake core so its wire and vrend behavior are
+ * tested natively. */
+#if defined(PS5WL_PS5) || defined(PS5WL_GPUD_INPLACE_TEST)
+#define PS5WL_GPUD_INPLACE 1
+#include "ps5_attach_runs_wire.h"
+#endif
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+#include <stdarg.h>
+static void ps5log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ps5log(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
 #endif
 #ifdef PS5WL_PS5
 #include <sys/resource.h>
@@ -290,7 +309,11 @@ struct virgl_resource {
     struct ps5wl_venus_allocation blob_direct; /* guest slice + private shadow */
     struct virgl_resource *pool_quarantine_next;
     bool blob_exposed; /* reply may have exposed this direct slice to core */
-    /* PS5-only: the renderer iovs point directly at donated guest pages.
+    size_t budget_blob_bytes;
+    unsigned budget_blob_kind;
+#endif
+#ifdef PS5WL_GPUD_INPLACE
+    /* The renderer iovs point directly at donated guest pages.
      * The RAMMAP token remains live through DETACH, UNREF and peer EOF until
      * every underlying window has actually been unmapped. */
     struct ps5wl_gpud_rammap_run *inplace_runs;
@@ -301,8 +324,6 @@ struct virgl_resource {
     struct virgl_resource *inplace_next, *inplace_prev;
     bool inplace_linked;
     bool inplace_renderer_attached, inplace_orphaned;
-    size_t budget_blob_bytes;
-    unsigned budget_blob_kind;
 #endif
     bool blob_counted;
     bool backing_attached;
@@ -485,6 +506,8 @@ static size_t virgl_mirror_shadow_anon_bytes, virgl_mirror_pool_bytes;
  * until core BUSY proves no window slot overlaps the physical slice. */
 static struct virgl_resource *virgl_pool_quarantine, *virgl_pool_quarantine_tail;
 static size_t virgl_pool_quarantined;
+#endif
+#ifdef PS5WL_GPUD_INPLACE
 /* Installed only after the sealed self-test and QUIESCE_ARM. Run tables and
  * quarantine are serialized by virgl_lock; readiness uses acquire/release. */
 static struct ps5wl_gpud_rammap_ops virgl_rammap_ops;
@@ -701,6 +724,8 @@ no_space:
     pthread_mutex_unlock(&virgl_lock);
     return -ENOSPC;
 }
+#endif
+#ifdef PS5WL_GPUD_INPLACE
 int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
                              void *opaque, uint64_t guest_ram_bytes)
 {
@@ -1517,7 +1542,7 @@ static bool virgl_initialize(void)
 static int virgl_detach_backing(struct virgl_resource *resource)
 {
     if (!resource->backing_attached) return 0;
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_INPLACE
     if (resource->inplace_token) {
         if (resource->inplace_renderer_attached) {
             virgl_renderer_resource_detach_iov(resource->id, NULL, NULL);
@@ -1544,10 +1569,13 @@ static int virgl_detach_backing(struct virgl_resource *resource)
         resource->backing_attached = resource->inplace_linked = false;
         return 0;
     }
+#ifdef PS5WL_PS5
     /* The PS5 route must never free or copy a backing lacking its RAMMAP
      * token. Preserve the resource and guest-page ownership on corruption. */
     return EIO;
-#else
+#endif
+#endif
+#ifndef PS5WL_PS5
     virgl_renderer_resource_detach_iov(resource->id, NULL, NULL);
     munmap(resource->staging.iov_base, resource->staging.iov_len);
     virgl_backing_bytes -= resource->staging.iov_len;
@@ -1603,7 +1631,7 @@ static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
 {
     return c->virgl_owned ? util_hash_table_get(c->virgl_owned, virgl_key(id)) : NULL;
 }
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_INPLACE
 /* Called with virgl_lock. Partial chunks consume only bounded metadata, not
  * guest pages; the final chunk atomically maps every run and attaches vrend. */
 static void virgl_inplace_discard_partial(struct virgl_resource *res)
@@ -1737,7 +1765,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
     virgl_renderer_ctx_detach_resource(c->virgl_ctx, resource->id);
     if (last) {
         util_hash_table_remove(virgl_resources, virgl_key(resource->id));
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_INPLACE
         if (resource->inplace_runs) {
             virgl_inplace_partial_bytes -=
                 (size_t)resource->inplace_total * sizeof(*resource->inplace_runs);
@@ -1746,18 +1774,21 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
         }
 #endif
         int backing_rc = virgl_detach_backing(resource);
-#ifndef PS5WL_PS5
+#ifndef PS5WL_GPUD_INPLACE
         (void)backing_rc;
 #endif
         const bool quarantine = virgl_release_blob(resource, core_unmapped);
         virgl_renderer_resource_unref(resource->id);
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_INPLACE
         if (backing_rc) {
             /* Core's peer-EOF/UNREF pin prevents reusing the donated pages.
              * Keep the resource reachable until a later unmap or HALT. */
             resource->inplace_orphaned = true;
             ps5log("gpud virgl RAMMAP quarantine id=%u rc=%d", resource->id, backing_rc);
-        } else if (quarantine) {
+        } else
+#endif
+#ifdef PS5WL_PS5
+        if (quarantine) {
             pthread_mutex_lock(&virgl_mirror_lock);
             resource->pool_quarantine_next = NULL;
             if (virgl_pool_quarantine_tail)
@@ -2987,10 +3018,12 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT || p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT;
 #ifdef PS5WL_GPUD
         r[0] |= p[0] == VCMD_PARAM_SUBMIT_STATUS;
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_INPLACE
         if (p[0] == VCMD_PARAM_ATTACH_RUNS)
             r[0] = atomic_load_explicit(&virgl_rammap_ready, memory_order_acquire) &&
                    !atomic_load(&virgl_rammap_quiescing);
+#endif
+#ifdef PS5WL_PS5
         if (p[0] == VCMD_PARAM_SCANOUT_EXPORT) {
             if (!scanout_mesa_release)
                 scanout_mesa_release = dlsym(RTLD_DEFAULT, "ps5wl_mesa_scanout_release");
@@ -3249,12 +3282,14 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         virgl_end();
         return reply(c, cmd, layout, 6);
     }
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_INPLACE
     case VCMD_RESOURCE_ATTACH_RUNS:
         /* A rejected resource does NOT close the connection. Core returns a
          * guest error for this resource; it never retries through staging. */
         r[0] = virgl_attach_runs(c, p, n);
         return reply(c, cmd, r, 1);
+#endif
+#ifdef PS5WL_PS5
     case VCMD_RESOURCE_ATTACH_BACKING:
     case VCMD_RESOURCE_DETACH_BACKING:
     case VCMD_RESOURCE_STAGING_PUSH:

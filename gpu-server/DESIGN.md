@@ -822,6 +822,21 @@ guest-page pin across UNREF/peer EOF until the watchdog reaps it. The
 Native FreeBSD staging refusals retain their separate per-resource error
 behavior; the PS5 has no staging allocation to retry.
 
+The request shape is `[id, TOTAL, START, n]` + n runs (decoded once in
+`vtest/ps5_attach_runs_wire.h`; gpud read START/TOTAL swapped in g37 and
+refused every resource silently). Native test of the whole path, with the
+console's `vtest.c` (`-Dinplace_test=true` compiles the in-place code on the
+host), the real compositor RAMMAP adapter and library over a fake core
+(`compositor/tests/rammap-fake-core.h`, raw-PTE model with reservations) and a
+real vrend: `meson setup build/gpud/host-virgl-inplace gpu-server -Dvkr_source=…
+-Dvirgl_gl=true -Dinplace_test=true -Dinplace_app=build/ps5/session-inputs`,
+then `python3 gpu-server/tests/vtest-attach-runs.py
+build/gpud/host-virgl-inplace/gpud-host-inplace`. It lends guest-RAM-file
+windows to vrend (1 run, 3 chunked scattered runs, GL texture + staging buffer
+for COPY_TRANSFER3D) and checks vrend's TO_HOST reads and FROM_HOST writes hit
+the guest file through the borrowed iovs, the g37 swapped words and other
+refusals are resource-scoped, and UNREF unmaps every window.
+
 The PS5 GPU-test compositor can opt in to `-Dalloc_site_profile=true`
 (default off). Its existing 15 s diagnostics worker reports the ten fastest
 growing live requested-byte buckets, grouped by malloc/calloc/realloc and
