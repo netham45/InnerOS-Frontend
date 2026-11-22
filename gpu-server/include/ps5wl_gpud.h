@@ -36,9 +36,13 @@ void ps5wl_gpud_virgl_pool_release_after_halt(void);
 #endif
 int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out);
 /* Call before backend initialization. NULL config or NULL/zero members select
- * defaults: PS5 host quota128MiB/max_ctx2; host quota512MiB/max_ctx32;
- * device quota1GiB/context. VTEST_SOCKET_NAME overrides the compiled vtest
- * path, not an explicit path. Returns0 or negative errno; no process creation. */
+ * defaults: PS5 host 1 GiB/context (512 MiB direct pool + 512 MiB flexible
+ * SHM admission budget), device 3 GiB/context, max_ctx 64; native host host
+ * 512 MiB/context, device 1 GiB/context, max_ctx 32. These are accounting
+ * ceilings, not physical reservations or guarantees that backing is available.
+ * Explicit nonzero byte limits override either default. VTEST_SOCKET_NAME
+ * overrides the compiled vtest path, not an explicit path. Returns 0 or
+ * negative errno; no process creation. */
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config);
 /* PS5 hardware-GL sessions call this before guest BOOT. Initialize the real
  * Zink/vrend renderer and require both virgl capsets; never boot a stock guest

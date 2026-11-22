@@ -1,4 +1,4 @@
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #include "ps5wl_gpud.h"
 #include "gpud_core.h"
 #include "gpud_limits.h"
@@ -41,15 +41,31 @@ static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs sta
 static unsigned context_count, max_contexts;
 #ifdef PS5WL_PS5
 #define GPUD_DEFAULT_CONTEXTS 64
-#define GPUD_DEFAULT_HOST_MIB 128
+/* The 512 MiB pinned HOST_VISIBLE pool can spill into flexible SHM. A second
+ * 512 MiB is an admission budget, not a promise of available flexible pages. */
+#define GPUD_DEFAULT_HOST_MIB 1024
+/* 12 GiB direct total - 8 GiB guest donation - 512 MiB Venus pool leaves
+ * 3.5 GiB before RADV, VideoOut and virgl staging. Keep 512 MiB uncommitted. */
+#define GPUD_DEFAULT_DEVICE_MIB 3072
 #else
 #define GPUD_DEFAULT_CONTEXTS 32
 #define GPUD_DEFAULT_HOST_MIB 512
+#define GPUD_DEFAULT_DEVICE_MIB 1024
 #endif
 static bool started;
 static bool renderer_fini_done;
 static atomic_bool stopping, wedged;
 static uint64_t host_limit, device_limit;
+static uint64_t gpud_host_limit(const struct ps5wl_gpud_config *config)
+{
+    return config->host_bytes_per_ctx ? config->host_bytes_per_ctx :
+           (uint64_t)GPUD_DEFAULT_HOST_MIB * 1024 * 1024;
+}
+static uint64_t gpud_device_limit(const struct ps5wl_gpud_config *config)
+{
+    return config->device_bytes_per_ctx ? config->device_bytes_per_ctx :
+           (uint64_t)GPUD_DEFAULT_DEVICE_MIB * 1024 * 1024;
+}
 static atomic_uint_fast64_t fd_exports;
 static void logger(enum virgl_log_level_flags level, const char *message, void *opaque);
 void gpud_record_fd_export(void) { atomic_fetch_add(&fd_exports, 1); }
@@ -92,7 +108,9 @@ bool gpud_memory_reserve(uint32_t id, bool host, uint64_t bytes)
     for (struct context *c = contexts; c; c = c->next) if (c->id == id) {
         uint64_t *used = host ? &c->host_bytes : &c->device_bytes;
         uint64_t limit = host ? host_limit : device_limit;
-        if (bytes <= limit - *used && c->allocations < 65536) {
+        if (*used <= limit && bytes <= limit - *used &&
+            (!host || bytes <= UINT64_MAX - memory_totals.host_charged) &&
+            c->allocations < 65536) {
             *used += bytes; c->allocations++; ok = true;
             if (host) {
                 memory_totals.host_charged += bytes;
@@ -397,8 +415,8 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     if (!config) config = &zero;
     if (started) return -EALREADY;
     max_contexts = config->max_ctx ? config->max_ctx : GPUD_DEFAULT_CONTEXTS;
-    host_limit = config->host_bytes_per_ctx ? config->host_bytes_per_ctx : (uint64_t)GPUD_DEFAULT_HOST_MIB * 1024 * 1024;
-    device_limit = config->device_bytes_per_ctx ? config->device_bytes_per_ctx : UINT64_C(1024) * 1024 * 1024;
+    host_limit = gpud_host_limit(config);
+    device_limit = gpud_device_limit(config);
     pthread_mutex_lock(&cb_lock);
     memory_totals = (struct gpud_core_memory_snapshot){0};
     pthread_mutex_unlock(&cb_lock);

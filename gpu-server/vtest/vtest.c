@@ -64,6 +64,14 @@
 #ifndef PS5WL_GPUD_VTEST_TRACE
 #define PS5WL_GPUD_VTEST_TRACE 0
 #endif
+/* PS5 production trace; native tests may opt in without enabling the watchdog. */
+#ifndef PS5WL_GPUD_SLOW_REQUEST
+#ifdef PS5WL_PS5
+#define PS5WL_GPUD_SLOW_REQUEST 1
+#else
+#define PS5WL_GPUD_SLOW_REQUEST 0
+#endif
+#endif
 
 #define LIMIT 4096u
 #define MAX_CLIENTS 64u /* Includes the guest's anchor socket and transient GL probes. */
@@ -295,6 +303,179 @@ static uint64_t now_ms(void)
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+#if PS5WL_GPUD_SLOW_REQUEST
+enum slow_stage {
+    SLOW_RECV, SLOW_SOCKET_WAIT, SLOW_DISPATCH, SLOW_VIRGL_LOCK,
+    SLOW_VREND_BIND, SLOW_VREND, SLOW_VREND_SUBMIT, SLOW_VREND_FENCE,
+    SLOW_VREND_UNBIND, SLOW_CORE_SUBMIT, SLOW_CORE_FENCE, SLOW_STAGE_COUNT
+};
+static const char *const slow_stage_name[] = {
+    "recv", "partial-request-socket-wait", "dispatch/unknown",
+    "virgl-lock-queue-wait", "vrend-context-bind",
+    "vrend/Zink-or-RADV-unknown", "vrend-submit/Zink-or-RADV-unknown",
+    "vrend-fence/Zink-or-RADV-unknown", "vrend-context-unbind",
+    "venus-core-submit/unknown", "venus-core-fence/unknown"
+};
+struct slow_request {
+    uint64_t start_ns, stage_ns, cpu_ns;
+    uint64_t spent[SLOW_STAGE_COUNT];
+    enum slow_stage stage, deepest;
+    bool active;
+};
+/* Worker-local, not a global counter: no additional lock or allocation. */
+static _Thread_local struct slow_request *slow_current;
+static uint64_t slow_clock(clockid_t clock)
+{
+    struct timespec ts;
+    if (clock_gettime(clock, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+static void slow_stage_set(enum slow_stage stage)
+{
+    struct slow_request *s = slow_current;
+    if (!s || !s->active) return;
+    uint64_t now = slow_clock(CLOCK_MONOTONIC);
+    s->spent[s->stage] += now - s->stage_ns;
+    s->stage = stage;
+    s->stage_ns = now;
+    if (stage > s->deepest) s->deepest = stage;
+}
+static void slow_start(struct slow_request *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->start_ns = s->stage_ns = slow_clock(CLOCK_MONOTONIC);
+    s->cpu_ns = slow_clock(CLOCK_THREAD_CPUTIME_ID);
+    s->active = true;
+}
+static const char *slow_command_name(uint32_t cmd);
+static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
+                             uint32_t *resource);
+static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
+                        const uint32_t *p, uint32_t n)
+{
+    if (!s->active) return;
+    uint64_t end = slow_clock(CLOCK_MONOTONIC);
+    s->spent[s->stage] += end - s->stage_ns;
+    s->active = false;
+    uint64_t wall = end - s->start_ns;
+    if (wall <= 1000000000ull) return;
+    uint64_t cpu_end = slow_clock(CLOCK_THREAD_CPUTIME_ID);
+    bool cpu_valid = s->cpu_ns && cpu_end >= s->cpu_ns;
+    uint64_t cpu = cpu_valid ? cpu_end - s->cpu_ns : 0;
+    enum slow_stage longest = SLOW_DISPATCH;
+    for (unsigned i = 0; i < SLOW_STAGE_COUNT; i++)
+        if (s->spent[i] > s->spent[longest]) longest = i;
+    uint32_t resource = 0;
+    char resource_name[32];
+    if (slow_resource_id(cmd, p, n, &resource))
+        snprintf(resource_name, sizeof(resource_name), "%u", resource);
+    else
+        strcpy(resource_name, "unknown");
+    uint32_t ctx = c->ctx;
+#ifdef PS5WL_GPUD
+    if (c->virgl_ctx) ctx = c->virgl_ctx;
+#endif
+#ifdef PS5WL_PS5
+#define SLOW_LOG(...) ps5log(__VA_ARGS__)
+#else
+#define SLOW_LOG(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#endif
+    SLOW_LOG("gpud vtest slow-request cmd=%u/%s ctx=%u resource=%s wall_ns=%llu cpu_ns=%llu cpu_clock=%s phase=%s phase_ns=%llu deepest=%s recv_ns=%llu socket_wait_ns=%llu queue_ns=%llu vrend_ns=%llu submit_ns=%llu fence_ns=%llu core_submit_ns=%llu core_fence_ns=%llu radv_submit_fence=unknown",
+             cmd, slow_command_name(cmd), ctx, resource_name,
+             (unsigned long long)wall, (unsigned long long)cpu,
+             cpu_valid ? "ok" : "unavailable",
+             slow_stage_name[longest], (unsigned long long)s->spent[longest],
+             slow_stage_name[s->deepest],
+             (unsigned long long)s->spent[SLOW_RECV],
+             (unsigned long long)s->spent[SLOW_SOCKET_WAIT],
+             (unsigned long long)s->spent[SLOW_VIRGL_LOCK],
+             (unsigned long long)s->spent[SLOW_VREND],
+             (unsigned long long)s->spent[SLOW_VREND_SUBMIT],
+             (unsigned long long)s->spent[SLOW_VREND_FENCE],
+             (unsigned long long)s->spent[SLOW_CORE_SUBMIT],
+             (unsigned long long)s->spent[SLOW_CORE_FENCE]);
+#undef SLOW_LOG
+}
+#endif
+#ifdef PS5WL_GPUD
+#define VCMD_RESOURCE_ATTACH_GLOBAL 0x101u
+#define VCMD_RESOURCE_CREATE_GLOBAL 0x102u
+#define VCMD_RESOURCE_TRANSFER_LAYOUT 0x103u
+#define VCMD_RESOURCE_ATTACH_BACKING 0x104u
+#define VCMD_RESOURCE_DETACH_BACKING 0x105u
+#define VCMD_RESOURCE_STAGING_PUSH 0x106u
+#define VCMD_RESOURCE_STAGING_PULL 0x107u
+#define VCMD_RESOURCE_STAGING_RELEASE 0x108u
+#define VCMD_GET_LAST_SUBMIT_STATUS 0x109u
+#define VCMD_PARAM_SUBMIT_STATUS 0x10a2u
+#endif
+#if PS5WL_GPUD_SLOW_REQUEST
+static const char *slow_command_name(uint32_t cmd)
+{
+    switch (cmd) {
+    case VCMD_RESOURCE_UNREF: return "RESOURCE_UNREF";
+    case VCMD_TRANSFER_GET: return "TRANSFER_GET";
+    case VCMD_TRANSFER_PUT: return "TRANSFER_PUT";
+    case VCMD_SUBMIT_CMD: return "SUBMIT_CMD";
+    case VCMD_RESOURCE_BUSY_WAIT: return "RESOURCE_BUSY_WAIT";
+    case VCMD_CREATE_RENDERER: return "CREATE_RENDERER";
+    case VCMD_PING_PROTOCOL_VERSION: return "PING_PROTOCOL_VERSION";
+    case VCMD_PROTOCOL_VERSION: return "PROTOCOL_VERSION";
+    case VCMD_GET_PARAM: return "GET_PARAM";
+    case VCMD_GET_CAPSET: return "GET_CAPSET";
+    case VCMD_CONTEXT_INIT: return "CONTEXT_INIT";
+    case VCMD_RESOURCE_CREATE_BLOB: return "RESOURCE_CREATE_BLOB";
+    case VCMD_SYNC_CREATE: return "SYNC_CREATE";
+    case VCMD_SYNC_UNREF: return "SYNC_UNREF";
+    case VCMD_SYNC_READ: return "SYNC_READ";
+    case VCMD_SYNC_WRITE: return "SYNC_WRITE";
+    case VCMD_SYNC_WAIT: return "SYNC_WAIT";
+    case VCMD_SUBMIT_CMD2: return "SUBMIT_CMD2";
+    case GPUD_VCMD_RESOURCE_IMPORT: return "RESOURCE_IMPORT";
+#ifdef PS5WL_GPUD
+    case VCMD_RESOURCE_ATTACH_GLOBAL: return "RESOURCE_ATTACH_GLOBAL";
+    case VCMD_RESOURCE_CREATE_GLOBAL: return "RESOURCE_CREATE_GLOBAL";
+    case VCMD_RESOURCE_TRANSFER_LAYOUT: return "RESOURCE_TRANSFER_LAYOUT";
+    case VCMD_RESOURCE_ATTACH_BACKING: return "RESOURCE_ATTACH_BACKING";
+    case VCMD_RESOURCE_DETACH_BACKING: return "RESOURCE_DETACH_BACKING";
+    case VCMD_RESOURCE_STAGING_PUSH: return "RESOURCE_STAGING_PUSH";
+    case VCMD_RESOURCE_STAGING_PULL: return "RESOURCE_STAGING_PULL";
+    case VCMD_RESOURCE_STAGING_RELEASE: return "RESOURCE_STAGING_RELEASE";
+    case VCMD_GET_LAST_SUBMIT_STATUS: return "GET_LAST_SUBMIT_STATUS";
+#endif
+    default: return "unknown";
+    }
+}
+static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
+                             uint32_t *resource)
+{
+    if (!n || !p) return false;
+    switch (cmd) {
+    case VCMD_RESOURCE_CREATE_BLOB:
+        /* Host3D request supplies its ID; Venus allocates one in the reply. */
+        if (n != 7) return false;
+        *resource = p[6];
+        return true;
+    case VCMD_RESOURCE_UNREF:
+    case VCMD_TRANSFER_GET:
+    case VCMD_TRANSFER_PUT:
+    case GPUD_VCMD_RESOURCE_IMPORT:
+#ifdef PS5WL_GPUD
+    case VCMD_RESOURCE_ATTACH_GLOBAL:
+    case VCMD_RESOURCE_CREATE_GLOBAL:
+    case VCMD_RESOURCE_TRANSFER_LAYOUT:
+    case VCMD_RESOURCE_ATTACH_BACKING:
+    case VCMD_RESOURCE_DETACH_BACKING:
+    case VCMD_RESOURCE_STAGING_PUSH:
+    case VCMD_RESOURCE_STAGING_PULL:
+    case VCMD_RESOURCE_STAGING_RELEASE:
+#endif
+        *resource = p[0];
+        return true;
+    default: return false;
+    }
+}
+#endif
 #ifdef PS5WL_PS5
 enum { GPUD_WORKER_POLL = 1, GPUD_WORKER_RECV, GPUD_WORKER_COMMAND,
        GPUD_WORKER_TEARDOWN };
@@ -392,10 +573,18 @@ static uint64_t u64(const uint32_t *p) { return p[0] | ((uint64_t)p[1] << 32); }
  * arrives with it is closed.  Waits at most 3 s (the client sends it right behind the command). */
 static int recv_fd(struct client *c)
 {
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_stage_set(SLOW_SOCKET_WAIT);
+#endif
     struct pollfd pfd = {c->fd, POLLIN, 0};
     int ready;
     do { ready = poll(&pfd, 1, 3000); } while (ready < 0 && errno == EINTR);
-    if (ready <= 0) return -1;
+    if (ready <= 0) {
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_stage_set(SLOW_DISPATCH);
+#endif
+        return -1;
+    }
     char byte, control[CMSG_SPACE(sizeof(int) * 8)];
     struct iovec iov = { &byte, 1 };
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control) };
@@ -411,6 +600,9 @@ static int recv_fd(struct client *c)
                 if (fd < 0) { fd = got; fcntl(fd, F_SETFD, FD_CLOEXEC); } else close(got);
             }
         }
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_stage_set(SLOW_DISPATCH);
+#endif
     return fd;
 }
 static bool valid_sync(struct client *c, uint32_t id) { return id && id < c->sync_count && c->syncs[id].live; }
@@ -608,13 +800,28 @@ static struct virgl_renderer_callbacks virgl_callbacks = {
  * socket's worker can enter; the sync worker owns its separate shared ctx. */
 static void virgl_begin(void)
 {
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_stage_set(SLOW_VIRGL_LOCK);
+#endif
     pthread_mutex_lock(&virgl_lock);
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_stage_set(SLOW_VREND_BIND);
+#endif
     virgl_renderer_force_ctx_0();
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_stage_set(SLOW_VREND);
+#endif
 }
 static void virgl_end(void)
 {
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_stage_set(SLOW_VREND_UNBIND);
+#endif
     vrend_winsys_make_context_current(NULL);
     pthread_mutex_unlock(&virgl_lock);
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_stage_set(SLOW_DISPATCH);
+#endif
 }
 /* Caller holds virgl_lock, immediately after renderer_init and before any
  * guest context. A failed cache build keeps virgl fail-closed. */
@@ -1138,18 +1345,8 @@ out:
 #endif
 
 #endif
-#ifdef PS5WL_GPUD
-#define VCMD_RESOURCE_ATTACH_GLOBAL 0x101u
-#define VCMD_RESOURCE_CREATE_GLOBAL 0x102u
-#define VCMD_RESOURCE_TRANSFER_LAYOUT 0x103u
-#define VCMD_RESOURCE_ATTACH_BACKING 0x104u
-#define VCMD_RESOURCE_DETACH_BACKING 0x105u
-#define VCMD_RESOURCE_STAGING_PUSH 0x106u
-#define VCMD_RESOURCE_STAGING_PULL 0x107u
-#define VCMD_RESOURCE_STAGING_RELEASE 0x108u
-#define VCMD_GET_LAST_SUBMIT_STATUS 0x109u
-#define VCMD_PARAM_SUBMIT_STATUS 0x10a2u
 
+#ifdef PS5WL_GPUD
 /* Inputs: id,level,x,y,z,width,height,depth,stride,layer_stride. */
 static void virgl_layout_locked(struct client *c, const uint32_t *p, uint32_t *out)
 {
@@ -1665,7 +1862,13 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_HOST3D
         virgl_mirror_submit(c);
 #endif
+#if PS5WL_GPUD_SLOW_REQUEST
+        if (b[2]) slow_stage_set(SLOW_VREND_SUBMIT);
+#endif
         int renderer_rc = b[2] ? virgl_renderer_submit_cmd(&p[b[1]], c->virgl_ctx, b[2]) : 0;
+#if PS5WL_GPUD_SLOW_REQUEST
+        if (b[2]) slow_stage_set(SLOW_VREND);
+#endif
         c->last_submit_words = b[2];
         c->last_submit_command = b[2] ? p[b[1]] : 0;
         c->last_submit_renderer_rc = renderer_rc;
@@ -1696,7 +1899,13 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                 c->pending_count++;
                 atomic_fetch_add(&virgl_pending_fences, 1);
                 pthread_mutex_unlock(&c->mutex);
+#if PS5WL_GPUD_SLOW_REQUEST
+                slow_stage_set(SLOW_VREND_FENCE);
+#endif
                 ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
+#if PS5WL_GPUD_SLOW_REQUEST
+                slow_stage_set(SLOW_VREND);
+#endif
                 if (!ok) {
                     pthread_mutex_lock(&c->mutex);
                     c->pending = pending->next;
@@ -1723,7 +1932,16 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
         uint32_t *b = &p[1 + i * 8];
         if (b[0] != VCMD_SUBMIT_CMD2_FLAG_RING_IDX || b[5] >= 64 || b[6] || b[7] ||
             b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 || b[4] > LIMIT) return false;
-        if (b[2] && !gpud_core_submit(c->ctx, &p[b[1]], b[2] * 4)) return false;
+        if (b[2]) {
+#if PS5WL_GPUD_SLOW_REQUEST
+            slow_stage_set(SLOW_CORE_SUBMIT);
+#endif
+            bool submitted = gpud_core_submit(c->ctx, &p[b[1]], b[2] * 4);
+#if PS5WL_GPUD_SLOW_REQUEST
+            slow_stage_set(SLOW_DISPATCH);
+#endif
+            if (!submitted) return false;
+        }
         if (!b[4]) continue;
         struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
         if (!pending) return false;
@@ -1740,7 +1958,14 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
         if (!ok) { free(pending); return false; }
         sync_trace("submit ctx=%u ring=%u fence=%llu points=%u", c->ctx, b[5],
                    (unsigned long long)pending->fence, b[4]);
-        if (!gpud_core_fence(c->ctx, 0, b[5], pending->fence)) return false;
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_stage_set(SLOW_CORE_FENCE);
+#endif
+        bool fenced = gpud_core_fence(c->ctx, 0, b[5], pending->fence);
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_stage_set(SLOW_DISPATCH);
+#endif
+        if (!fenced) return false;
     }
     return true;
 }
@@ -2040,7 +2265,13 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_HOST3D
             virgl_mirror_submit(c);
 #endif
+#if PS5WL_GPUD_SLOW_REQUEST
+            slow_stage_set(SLOW_VREND_SUBMIT);
+#endif
             int rc = virgl_renderer_submit_cmd(p, c->virgl_ctx, n);
+#if PS5WL_GPUD_SLOW_REQUEST
+            slow_stage_set(SLOW_VREND);
+#endif
             virgl_end();
             return !rc;
         }
@@ -2133,6 +2364,11 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 static void *client_main(void *opaque)
 {
     struct client *c = opaque;
+#if PS5WL_GPUD_SLOW_REQUEST
+    struct slow_request slow = {0};
+    uint32_t request_cmd = 0;
+    slow_current = &slow;
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     struct gpud_profile profile;
     gpud_profile_init(&profile, "gpud-vtest-client");
@@ -2159,7 +2395,13 @@ static void *client_main(void *opaque)
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         struct gpud_profile_stamp start = gpud_profile_now();
 #endif
+#if PS5WL_GPUD_SLOW_REQUEST
+        if (slow.active) slow_stage_set(SLOW_SOCKET_WAIT);
+#endif
         int ready = poll(&pfd, 1, wait_timeout(c));
+#if PS5WL_GPUD_SLOW_REQUEST
+        if (slow.active) slow_stage_set(SLOW_DISPATCH);
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
@@ -2193,6 +2435,12 @@ static void *client_main(void *opaque)
 #endif
             continue;
         }
+#if PS5WL_GPUD_SLOW_REQUEST
+        if (!slow.active) {
+            slow_start(&slow); /* First available header byte, not idle poll. */
+            request_cmd = 0;
+        }
+#endif
         char *dst = header ? (char *)h : (char *)payload;
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         start = gpud_profile_now();
@@ -2200,7 +2448,13 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_PS5
         gpud_worker_phase(c, GPUD_WORKER_RECV, last_cmd);
 #endif
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_stage_set(SLOW_RECV);
+#endif
         ssize_t size = recv(c->fd, dst + got, needed - got, 0);
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_stage_set(SLOW_DISPATCH);
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         gpud_profile_add(&profile, GPUD_RECV, start, gpud_profile_now());
 #endif
@@ -2215,6 +2469,9 @@ static void *client_main(void *opaque)
         if (got < needed) continue;
         if (header) {
             last_cmd = h[1]; last_words = h[0];
+#if PS5WL_GPUD_SLOW_REQUEST
+            request_cmd = h[1];
+#endif
 #ifdef PS5WL_GPUD
             if (h[0] > MAX_WORDS &&
                 !(h[1] == VCMD_RESOURCE_STAGING_PUSH &&
@@ -2279,7 +2536,13 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_PS5
         gpud_worker_phase(c, GPUD_WORKER_COMMAND, h[1]);
 #endif
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_stage_set(SLOW_DISPATCH);
+#endif
         bool ok = command(c, h[1], payload, h[0]);
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_finish(&slow, c, request_cmd, payload, h[0]);
+#endif
 #if PS5WL_GPUD_VTEST_TRACE
         last_ended_ms = now_ms();
         idle_reported = false;
@@ -2307,6 +2570,10 @@ static void *client_main(void *opaque)
         commands++;
         free(payload); payload = NULL; header = true; got = 0; needed = sizeof(h);
     }
+#if PS5WL_GPUD_SLOW_REQUEST
+    slow_finish(&slow, c, request_cmd, NULL, 0); /* Incomplete or aborted wire request. */
+    slow_current = NULL;
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
 #endif

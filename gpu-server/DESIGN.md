@@ -461,14 +461,25 @@ against any other archive. The installer retains the source manifest and its
 SHA-256 next to its ELF.
 The PS5 Vulkan library default is `/data/ps5wl/libvulkan.so.1`, overridable with
 `PS5WL_VULKAN_LIBRARY`; no environment is needed in the hbldr-launched app.
-PS5 logger messages use the compositor's ps5log path. The console defaults
-to **128 MiB host memory per context and 64 concurrent GPU contexts**;
-128 MiB is a per-context allocation ceiling, not a 64 × 128 MiB reservation.
-The guest opens separate Venus and virgl contexts for Xorg, KWin and clients;
-restricting the server to two contexts prevented stock desktop hardware GL.
-Host defaults remain 512 MiB and 32 contexts.
-Device-memory defaults are 1 GiB per context. Allocation accounting includes
-blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
+PS5 logger messages use the compositor's ps5log path. The console defaults to
+**1 GiB charged HOST_VISIBLE bytes per context**, 3 GiB device-local bytes per
+context and 64 concurrent GPU contexts; neither byte limit reserves backing.
+The 1 GiB host admission limit budgets the 512 MiB pinned Venus direct pool
+plus up to 512 MiB flexible-SHM fallback; the latter is a policy ceiling, not
+a measured free-flexible-memory guarantee. The 3 GiB device-local limit reflects
+the 12 GiB direct range after the 8 GiB guest donation and 512 MiB Venus pool,
+leaving 512 MiB for RADV/VideoOut/virgl and other direct allocations. Actual
+pool exhaustion, SHM mapping and RADV allocation may fail below these limits;
+quota acceptance never fabricates Vulkan backing. Both explicit per-context
+byte overrides remain authoritative. Host defaults remain 512 MiB host,
+1 GiB device-local and 32 contexts. Venus normally submits vkAllocateMemory
+asynchronously (`vn_device_memory.c`); a vkr allocation refusal is not in
+general a synchronous error returned to the stock guest. The native
+`tests/gpud-quota.c` fixture exercises 160 device-local 8 MiB reservations
+(1,280 MiB), 128 host-visible 8 MiB reservations, overrides, release and
+overflow without allocating Vulkan/physical memory.
+
+Allocation accounting includes blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
 context, rather than 65,536: a stock D3D12 descriptor workload retains two
 sets of 65,536 image views and two sets of 65,536 buffer views concurrently,
 in addition to readback resources. The enlarged limit remains finite to
@@ -583,8 +594,9 @@ may unref/exit first without releasing the surviving context's resource.
 `0x103` checks the touched-row transfer size before inline `GET`/`PUT`;
 `PUT` sends exactly the declared byte count, with no alignment padding.
 Private virgl backing (`0x104`) permits up to 1 GiB per resource and 4 GiB
-of mapped staging across gpud, separately from the 128 MiB HOST3D mirror
-quota. Transfers remain bounded to 64 MiB per wire command. The core sends
+of mapped staging across gpud, separately from the 256 MiB per-blob / 1 GiB
+total HOST3D mirror limits. Transfers remain bounded to 64 MiB per wire
+command. The core sends
 `0x108 RESOURCE_STAGING_RELEASE` with `[id, offset_lo, offset_hi, bytes]`
 only after the TO_HOST/transfer GPU fence retires; gpud returns
 `[1, 0x108, positive_errno]`. Native FreeBSD backing is anonymous and uses
@@ -647,8 +659,11 @@ Guest 4.5 additionally requires a real host-visible,
 coherent HOST3D buffer: the core sends the guest's resource ID as a seventh
 `RESOURCE_CREATE_BLOB` word, and gpud returns a SHM descriptor for that ID.
 The gpud holds vrend's persistently mapped GL buffer, a SHM mapping and a
-bytewise changed-value shadow (128 MiB per blob, 512 MiB total across all
-three copies). The GL buffer is zeroed once after mapping so its initially
+bytewise changed-value shadow (256 MiB per blob, 1 GiB total across all
+three copies, matching the core's 256 MiB resource cap). A 192 MiB buffer
+and a second smaller live buffer therefore fit; a refusal logs size, context,
+live mirror charge and the failed stage. The GL buffer is zeroed once after
+mapping so its initially
 undefined contents match SHM and shadow. Gpud merges guest writes before
 submit and completed GPU writes back into SHM before retiring the fence.
 The guest never maps a fake dma-buf
@@ -787,7 +802,17 @@ SDK quota-remaining value. Cached samples carry their age, and failed or
 malformed queries log `unavailable` plus errno instead of a fabricated zero.
 The SDK `sceKernelAvailableFlexibleMemorySize` cannot substitute: a touched
 1 GiB SHM allocation left its value unchanged (`probes/RESULTS.md:144-162`).
-No VM-map sysctl runs on a periodic path or at context destruction.
+GPUD does not query VM maps on a periodic path or at context destruction.
+
+The PS5 GPU-test compositor can opt in to `-Dalloc_site_profile=true`
+(default off). Its existing 15 s diagnostics worker reports the ten fastest
+growing live requested-byte buckets, grouped by malloc/calloc/realloc and
+anonymous mmap caller/parent PCs, with module offsets where `dladdr` resolves
+them. Fixed-capacity, trylock tables report missed updates instead of holding
+the main loop. Linker `--wrap` covers executable and static-archive references,
+**not** allocations internal to Gallium/RADV DSOs or libc; cross-DSO frees can
+leave stale tracked pointers. The own-pid VMMAP sample also logs top-three
+growing start/end ranges, so unexplained anonymous growth remains visible.
 
 At virgl context destruction the remaining exact GPUD backing anonymous
 charge, direct-pool occupancy and mirror SHM bytes are logged after dropping
