@@ -23,6 +23,7 @@ PROFILE_BENCH_UNDERLYING ?= 0
 all: ps5wl-install.elf ps5wl-uninstall.elf ps5wl-launch-test.elf ps5wl-launch-input.elf ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-probe.elf
 ifeq ($(PS5WL_BUILD_ENV),1)
 CC := $(REPO)/cross/bin/prospero-clang
+override LDFLAGS += -Wl,--build-id=md5
 CPPFLAGS += -I$(REPO)/common/ps5log -Ivendor
 CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wextra -pthread
@@ -57,14 +58,15 @@ ps5wl-launch-state.elf: state.c $(REPO)/common/ps5log/ps5log.c Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
 icon0.png: icon.py
 	python3 $< $@
-ps5wl-install.elf: $(SOURCES) hbldr.h fs.h payload.elf demo.elf vulkan.so egl.so gl.so gallium.so icon0.png Makefile $(CC)
+ps5wl-install.elf: $(SOURCES) hbldr.h fs.h payload.elf demo.elf vulkan.so egl.so gl.so gallium.so icon0.png Makefile $(REPO)/launcher/toolchain.py $(CC)
 	@case '$(GPU_HOST3D)' in 0|1) ;; *) echo 'GPU_HOST3D must be 0 or 1' >&2; exit 2;; esac
 	python3 $(REPO)/gpu-server/build.py ps5 --verify $(if $(filter 1,$(GPU_HOST3D)),--host3d,)
 	@test -r "$(PAYLOAD).gpud-archive-sha256" || { echo "Missing payload GPUD archive seal: $(PAYLOAD).gpud-archive-sha256; rebuild compositor" >&2; exit 1; }
 	sha256sum -c "$(PAYLOAD).gpud-archive-sha256"
+	python3 $(REPO)/launcher/toolchain.py --output $@.toolchain.json
 	$(CC) $(CPPFLAGS) -DPS5WL_DESKTOP_SESSION=$(DESKTOP_SESSION) -DPS5WL_SCRIPTED_INPUT=$(SCRIPTED_INPUT) -DPS5WL_INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) -DPS5WL_GPU_VIRGL=$(GPU_VIRGL) -DPS5WL_GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) -DPS5WL_SSH_FORWARD=$(SSH_FORWARD) -DPS5WL_GPU_TEST_ROOT=$(GPU_TEST_ROOT) -DPS5WL_GPU_TEST_ROOT_IMAGE=\"$(GPU_TEST_ROOT_IMAGE)\" -DPS5WL_PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) -DPS5WL_PROFILE_BENCH_IMAGE=\"$(PROFILE_BENCH_IMAGE)\" -DPS5WL_PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING) $(CFLAGS) $(LDFLAGS) $(SOURCES) $(LDLIBS) -o $@
 	cp $(REPO)/build/ps5/sysroot/lib/libps5wl-gpud.a.source-receipt.json $@.gpud-source-receipt.json
-	sha256sum $@ $@.gpud-source-receipt.json >$@.sha256
+	sha256sum $@ $@.gpud-source-receipt.json $@.toolchain.json >$@.sha256
 ps5wl-uninstall.elf: $(SOURCES) hbldr.h fs.h Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -DUNINSTALL $(SOURCES) $(LDLIBS) -o $@
 else
@@ -73,8 +75,10 @@ ps5wl-install.elf ps5wl-uninstall.elf: FORCE
 
 # Explicit desktop profile: unlike the plain installer target, this compiles
 # the session payload with matched donation/BOOT sizes before packaging it.
-# Zero slack retains the previously used 4096/4096 baseline; nonzero slack
-# must leave at least 4 MiB for the core's private page-table reserve.
+# The PS5 host RADV, Zink, virgl staging and Venus share the direct-memory
+# pool with guest RAM. Keep a 192 MiB core page-table reserve inside the guest
+# donation and leave roughly 4 GiB of direct memory for host GPU allocations.
+# Override BOTH sizes for a deliberate alternative desktop RAM profile.
 DESKTOP_DONATE_MIB ?= 8192
 DESKTOP_BOOT_MIB ?= 8000
 DESKTOP_ADAPTIVE ?= 1
@@ -101,11 +105,12 @@ ps5wl-install-desktop.elf:
 	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
 	cp ps5wl-install.elf $@
 	cp ps5wl-install.elf.gpud-source-receipt.json $@.gpud-source-receipt.json
-	sha256sum $@ $@.gpud-source-receipt.json >$@.sha256
+	cp ps5wl-install.elf.toolchain.json $@.toolchain.json
+	sha256sum $@ $@.gpud-source-receipt.json $@.toolchain.json >$@.sha256
 endif
 clean:
-	rm -f ps5wl-install.elf ps5wl-install.elf.gpud-source-receipt.json ps5wl-install.elf.sha256 \
-		ps5wl-install-desktop.elf ps5wl-install-desktop.elf.gpud-source-receipt.json ps5wl-install-desktop.elf.sha256 \
+	rm -f ps5wl-install.elf ps5wl-install.elf.gpud-source-receipt.json ps5wl-install.elf.toolchain.json ps5wl-install.elf.sha256 \
+		ps5wl-install-desktop.elf ps5wl-install-desktop.elf.gpud-source-receipt.json ps5wl-install-desktop.elf.toolchain.json ps5wl-install-desktop.elf.sha256 \
 		ps5wl-uninstall.elf ps5wl-launch-probe.elf ps5wl-launch-test.elf ps5wl-launch-input.elf \
 		ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf \
 		demo.elf vulkan.so egl.so gl.so gallium.so icon0.png

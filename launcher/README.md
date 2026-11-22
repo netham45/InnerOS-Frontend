@@ -638,6 +638,18 @@ does not maintain a second list of wrapped symbols. Standard `LDFLAGS` are also
 honored. All six payload targets depend on the proxy and Makefile so this
 toolchain migration relinks the diagnostic helpers as well as the installer.
 
+Installers run through `env/run` and require LLVM/LLD 23.1.1 in its pinned
+Podman image. `launcher/toolchain.py` checks the actual compiler, linker, SDK
+LLVM configuration, container marker, environment-lock hash and immutable image
+digest before linking. Each installer carries a `.toolchain.json` receipt with
+those values; its `.sha256` lists the ELF, GPUD source receipt and toolchain
+receipt. The explicit `-Wl,--build-id=md5` matches the console-proven 16-byte
+GNU build ID. `PS5WL_BUILD_ENV=1` by itself does not authorize a host build:
+an incompatible toolchain fails closed. Only
+`PS5WL_ALLOW_UNPINNED_TOOLCHAIN=1` permits an exception, recorded as
+`explicit_unpinned_override` in the receipt; it does not make that build
+equivalent to a pinned console installer.
+
 The launcher audit found no `F_DUPFD_CLOEXEC`, `dup3`, `accept4`,
 `SOCK_CLOEXEC`, `SOCK_NONBLOCK`, `MSG_CMSG_CLOEXEC`, or `O_CLOEXEC` requests.
 Its ordinary files and sockets need no per-call workaround. The imported
