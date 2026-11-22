@@ -110,26 +110,59 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
         return -EBUSY;
     }
     ps5wl_venus_pool.log = log;
-    int64_t pool_end = sceKernelGetDirectMemorySize();
+    const int64_t pool_end = sceKernelGetDirectMemorySize();
     int64_t low_start = -1;
     size_t available = 0;
     int rc = pool_end > PS5WL_VENUS_LOW_END ?
-        sceKernelAvailableDirectMemorySize(0, PS5WL_VENUS_LOW_END, PS5WL_VENUS_LEAF,
-                                           &low_start, &available) : -1;
+        sceKernelAvailableDirectMemorySize(0, PS5WL_VENUS_LOW_END,
+                                           PS5WL_VENUS_LEAF, &low_start, &available) : -1;
     log("venus direct low budget query rc=0x%x start=0x%llx largest=%zu requested=%zu pool_end=0x%llx",
         rc, (unsigned long long)low_start, available, requested_bytes,
         (unsigned long long)pool_end);
-    if (rc || low_start < 0 || low_start >= PS5WL_VENUS_LOW_END ||
-        (low_start & (PS5WL_VENUS_LEAF - 1))) goto no_budget;
-    size_t bounded = available;
-    if (bounded > (size_t)(PS5WL_VENUS_LOW_END - low_start))
-        bounded = (size_t)(PS5WL_VENUS_LOW_END - low_start);
-    bounded &= ~(size_t)(PS5WL_VENUS_LEAF - 1);
     const size_t preserved = PS5WL_VENUS_RADV_FLOOR + PS5WL_VENUS_VIDEO_MARGIN;
-    if (bounded <= preserved) goto no_budget;
-    size_t wanted = requested_bytes & ~(size_t)(PS5WL_VENUS_LEAF - 1);
-    size_t length = bounded - preserved;
-    if (length > wanted) length = wanted;
+    const size_t wanted = requested_bytes & ~(size_t)(PS5WL_VENUS_LEAF - 1);
+    size_t length = 0;
+    int64_t selected = -1;
+    bool high = false;
+    /* The 8 GiB donor occupies [1,9) GiB of the 12 GiB pool. Reserve at
+     * the TOP of the remaining physical range, never in its middle: leave
+     * both the entire guest run and one contiguous GiB for RADV. The old low
+     * allocation remains a fallback for the 11 GiB donor/older builds. */
+    if (pool_end > PS5WL_VENUS_LOW_END &&
+        guest_donation_bytes <= (uint64_t)(pool_end - PS5WL_VENUS_LOW_END)) {
+        const int64_t guest_end = PS5WL_VENUS_LOW_END + (int64_t)guest_donation_bytes;
+        if (wanted <= (uint64_t)(pool_end - guest_end) &&
+            (uint64_t)(pool_end - guest_end) - wanted >= PS5WL_VENUS_GUEST_LEAF) {
+            int64_t exact = (pool_end - (int64_t)wanted) &
+                            ~(int64_t)(PS5WL_VENUS_LEAF - 1);
+            int64_t found = -1;
+            size_t span = 0;
+            int probe = sceKernelAvailableDirectMemorySize(exact, exact + (int64_t)wanted,
+                                                            PS5WL_VENUS_LEAF, &found, &span);
+            log("venus direct top exact query rc=0x%x start=0x%llx found=0x%llx available=%zu requested=%zu guest_end=0x%llx",
+                probe, (unsigned long long)exact, (unsigned long long)found,
+                span, wanted, (unsigned long long)guest_end);
+            if (!probe && found == exact && span >= wanted &&
+                low_start >= 0 && available >= preserved &&
+                !ps5wl_venus_guest_budget_locked(pool_end, guest_donation_bytes)) {
+                selected = exact;
+                length = wanted;
+                high = true;
+            }
+        }
+    }
+    if (!high) {
+        if (rc || low_start < 0 || low_start >= PS5WL_VENUS_LOW_END ||
+            (low_start & (PS5WL_VENUS_LEAF - 1))) goto no_budget;
+        size_t bounded = available;
+        if (bounded > (size_t)(PS5WL_VENUS_LOW_END - low_start))
+            bounded = (size_t)(PS5WL_VENUS_LOW_END - low_start);
+        bounded &= ~(size_t)(PS5WL_VENUS_LEAF - 1);
+        if (bounded <= preserved) goto no_budget;
+        length = bounded - preserved;
+        if (length > wanted) length = wanted;
+        selected = low_start + (int64_t)bounded - (int64_t)length;
+    }
     if (length < PS5WL_VENUS_LEAF ||
         ps5wl_venus_guest_budget_locked(pool_end, guest_donation_bytes)) goto no_budget;
 
@@ -141,13 +174,13 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
     size_t nodes = 2 * pages + 2; /* slot zero is the list sentinel */
     struct ps5wl_venus_block *blocks = calloc(nodes, sizeof(*blocks));
     if (!blocks) goto no_budget;
-    int64_t selected = low_start + (int64_t)bounded - (int64_t)length;
     int64_t physical = -1;
     rc = sceKernelAllocateDirectMemory(selected, selected + (int64_t)length,
                                        length, PS5WL_VENUS_LEAF, 12, &physical);
-    log("venus direct SDK alloc range=[0x%llx,0x%llx) size=%zu type=12 rc=0x%x pa=0x%llx retained_low=%zu",
-        (unsigned long long)selected, (unsigned long long)(selected + (int64_t)length),
-        length, rc, (unsigned long long)physical, bounded - length);
+    log("venus direct SDK alloc site=%s range=[0x%llx,0x%llx) size=%zu type=12 rc=0x%x pa=0x%llx",
+        high ? "top" : "low", (unsigned long long)selected,
+        (unsigned long long)(selected + (int64_t)length),
+        length, rc, (unsigned long long)physical);
     if (rc) { free(blocks); goto no_budget; }
     ps5wl_venus_pool.physical = physical;
     ps5wl_venus_pool.length = length;
@@ -162,8 +195,9 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
     if (mapping) ps5wl_venus_pool.address = mapping;
     if (rc || !mapping || ((uintptr_t)mapping & (PS5WL_VENUS_LEAF - 1)))
         goto bad_reservation;
-    /* Verify the RADV contiguous floor and the guest's whole GiB run again,
-     * using actual post-SDK availability, not the queried pre-allocation size. */
+    /* Verify both the untouched low RADV floor and the contiguous high
+     * remainder. The exact top-window reservation must not split the host
+     * GPU's largest allocatable run or reduce the eight donor GiB. */
     int64_t remaining_start = -1;
     size_t remaining = 0;
     rc = sceKernelAvailableDirectMemorySize(0, PS5WL_VENUS_LOW_END,
@@ -175,12 +209,25 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
         remaining < preserved ||
         ps5wl_venus_guest_budget_locked(pool_end, guest_donation_bytes))
         goto bad_reservation;
+    if (high) {
+        const int64_t guest_end = PS5WL_VENUS_LOW_END + (int64_t)guest_donation_bytes;
+        int64_t high_start = -1;
+        size_t high_available = 0;
+        rc = sceKernelAvailableDirectMemorySize(guest_end, pool_end,
+                                                PS5WL_VENUS_LEAF, &high_start, &high_available);
+        log("venus direct post-map high query rc=0x%x start=0x%llx largest=%zu minimum=%llu",
+            rc, (unsigned long long)high_start, high_available,
+            (unsigned long long)PS5WL_VENUS_GUEST_LEAF);
+        if (rc || high_start != guest_end || high_available < PS5WL_VENUS_GUEST_LEAF)
+            goto bad_reservation;
+    }
     ps5wl_venus_pool.free_bytes = length;
     ps5wl_venus_pool.first = 1;
     ps5wl_venus_pool.unused = 2;
     blocks[1].span = length;
-    log("venus direct reserved pa=0x%llx va=%p capacity=%zu retained_low=%zu guest_donation=%zu",
-        (unsigned long long)physical, mapping, length, remaining, guest_donation_bytes);
+    log("venus direct reserved site=%s pa=0x%llx va=%p capacity=%zu retained_low=%zu guest_donation=%zu",
+        high ? "top" : "low", (unsigned long long)physical, mapping, length,
+        remaining, guest_donation_bytes);
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return 0;
 bad_reservation:
@@ -320,10 +367,12 @@ int ps5wl_venus_alloc(size_t bytes, size_t alignment, struct ps5wl_venus_allocat
             .pool_handle = ps5wl_venus_pool.handle, .allocation_id = b->serial
         };
     }
-    ps5wl_venus_pool.log("venus direct alloc id=%llu requested=%zu alignment=%zu offset=%zu span=%zu status=%d free=%zu largest=%zu",
-                         (unsigned long long)(choice ? out->allocation_id : 0),
-                         bytes, alignment, offset, span, choice ? 0 : ENOMEM,
-                         ps5wl_venus_pool.free_bytes, ps5wl_venus_largest_locked());
+    /* Per-blob success/free logging would flood ps5log under Mesa buffer
+     * churn; the 15 s pool summary reports occupancy. Keep refusals. */
+    if (!choice)
+        ps5wl_venus_pool.log("venus direct alloc refused requested=%zu alignment=%zu free=%zu largest=%zu",
+                             bytes, alignment, ps5wl_venus_pool.free_bytes,
+                             ps5wl_venus_largest_locked());
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return choice ? 0 : -ENOMEM;
 }
@@ -371,9 +420,6 @@ void ps5wl_venus_free(struct ps5wl_venus_allocation *allocation)
         n->next = ps5wl_venus_pool.recycled;
         ps5wl_venus_pool.recycled = next;
     }
-    ps5wl_venus_pool.log("venus direct free id=%llu span=%zu free=%zu largest=%zu",
-                         (unsigned long long)allocation->allocation_id, allocation->span,
-                         ps5wl_venus_pool.free_bytes, ps5wl_venus_largest_locked());
     *allocation = (struct ps5wl_venus_allocation){0};
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
 }

@@ -26,7 +26,7 @@ CC := $(REPO)/cross/bin/prospero-clang
 override LDFLAGS += -Wl,--build-id=md5
 CPPFLAGS += -I$(REPO)/common/ps5log -Ivendor
 CFLAGS ?= -O2 -g
-CFLAGS += -Wall -Wextra -pthread
+CFLAGS += -Wall -Wextra -pthread -ffile-prefix-map=$(REPO)=.
 LDLIBS += -pthread -lkernel_sys -lSceSystemService -lSceUserService -lSceAppInstUtil
 LOADER_SOURCES := hbldr.c fs.c vendor/elfldr.c vendor/pt.c $(REPO)/common/ps5log/ps5log.c
 SOURCES := main.c $(LOADER_SOURCES)

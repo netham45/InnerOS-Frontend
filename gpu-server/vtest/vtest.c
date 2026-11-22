@@ -87,6 +87,11 @@ struct virgl_resource {
      * CPU and GPU writes without overwriting disjoint concurrent changes. */
     uint8_t *blob_gpu, *blob_shm, *blob_shadow;
     size_t blob_size;
+#ifdef PS5WL_PS5
+    struct ps5wl_venus_allocation blob_direct; /* guest slice + private shadow */
+    struct virgl_resource *pool_quarantine_next;
+    bool blob_exposed; /* reply may have exposed this direct slice to core */
+#endif
     bool blob_counted;
     bool backing_attached;
     /* A high-bit Venus resource imported into vrend owns its own SHM fd;
@@ -99,6 +104,12 @@ struct virgl_resource {
 struct virgl_ref { struct virgl_ref *next; struct virgl_resource *resource; };
 #endif
 #ifdef PS5WL_PS5
+struct ps5wl_dmem_blob_reply {
+    uint32_t kind, reserved;
+    uint64_t pool_handle, pool_offset;
+};
+_Static_assert(sizeof(struct ps5wl_dmem_blob_reply) == 24,
+               "PS5 core direct blob metadata");
 struct gpud_worker_watch {
     atomic_bool active;
     atomic_int fd;
@@ -184,11 +195,19 @@ static struct ps5wl_staging_pool virgl_staging_pool = {
     .mutex = PTHREAD_MUTEX_INITIALIZER, .log = ps5log,
 };
 #endif
-#define VIRGL_MIRROR_BLOB_MAX (128u * 1024u * 1024u)
-#define VIRGL_MIRROR_TOTAL_MAX (512u * 1024u * 1024u)
-/* Includes the GL buffer, SHM mapping and changed-byte shadow (three copies).
- * Creation/destruction and quota accounting run under virgl_lock. */
-static size_t virgl_mirror_bytes;
+#define VIRGL_MIRROR_BLOB_MAX (256u * 1024u * 1024u)
+#define VIRGL_MIRROR_TOTAL_MAX (1024u * 1024u * 1024u)
+/* Includes the GPU buffer, guest mapping and changed-byte shadow (three
+ * copies), regardless of whether the guest mapping is SHM or direct memory.
+ * Distinct flexible-map counters below exclude direct-pool pages. */
+static size_t virgl_mirror_bytes, virgl_mirror_shm_bytes;
+static size_t virgl_mirror_shadow_anon_bytes, virgl_mirror_pool_bytes;
+#ifdef PS5WL_PS5
+/* Peer EOF can leave the guest's direct-backed blob mapped. Keep its owner
+ * until core BUSY proves no window slot overlaps the physical slice. */
+static struct virgl_resource *virgl_pool_quarantine, *virgl_pool_quarantine_tail;
+static size_t virgl_pool_quarantined;
+#endif
 static uint64_t virgl_mirror_scanned, virgl_mirror_to_gpu, virgl_mirror_to_guest;
 static uint64_t virgl_mirror_report_ms;
 static size_t virgl_backing_bytes;
@@ -216,13 +235,22 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out)
 #if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     int rc = pthread_mutex_trylock(&virgl_lock);
     if (rc) return -rc;
+    rc = pthread_mutex_trylock(&virgl_mirror_lock);
+    if (rc) {
+        pthread_mutex_unlock(&virgl_lock);
+        return -rc;
+    }
     struct ps5wl_gpud_memory_usage usage = {
         .backing_live = virgl_backing_bytes,
-        .mirror_shm_live = virgl_mirror_bytes / 3,
+        .mirror_shm_live = virgl_mirror_shm_bytes,
+        .mirror_shadow_anon_live = virgl_mirror_shadow_anon_bytes,
+        .mirror_pool_live = virgl_mirror_pool_bytes,
+        .virgl_pool_quarantined = virgl_pool_quarantined,
         .virgl_contexts_created = virgl_contexts_created,
         .virgl_contexts_destroyed = virgl_contexts_destroyed,
         .virgl_contexts_live = virgl_contexts_created - virgl_contexts_destroyed,
     };
+    pthread_mutex_unlock(&virgl_mirror_lock);
 #if PS5WL_GPUD_DIRECT_STAGING
     rc = pthread_mutex_trylock(&virgl_staging_pool.mutex);
     if (rc) {
@@ -702,28 +730,49 @@ static void virgl_detach_backing(struct virgl_resource *resource)
     resource->backing_attached = false;
 }
 
-/* The core retains its own SHM fd after receiving it; unlinking this
- * renderer-side mapping must never revoke an already guest-mapped window. */
-static void virgl_release_blob(struct virgl_resource *resource)
+/* Core UNREF normally unmaps guest slots first. An abrupt peer EOF can leave
+ * a guest mapping behind, so return true to quarantine an exposed direct
+ * slice until BUSY or HALT proves its physical pages are unreferenced. */
+static bool virgl_release_blob(struct virgl_resource *resource, bool core_unmapped)
 {
     if (resource->blob_gpu) {
         int rc = virgl_renderer_resource_unmap(resource->id);
         if (rc) sync_trace("virgl blob unmap id=%u rc=%d", resource->id, rc);
     }
-    if (resource->blob_shm) munmap(resource->blob_shm, resource->blob_size);
-    free(resource->blob_shadow);
+#ifdef PS5WL_PS5
+    const size_t direct_span = resource->blob_direct.span;
+    const bool quarantine = direct_span && resource->blob_exposed && !core_unmapped;
+    if (direct_span && !quarantine) ps5wl_venus_free(&resource->blob_direct);
+    if (!direct_span)
+#else
+    const bool quarantine = false;
+#endif
+    {
+        if (resource->blob_shm) munmap(resource->blob_shm, resource->blob_size);
+        free(resource->blob_shadow);
+    }
     if (resource->blob_counted) {
         pthread_mutex_lock(&virgl_mirror_lock);
         virgl_mirror_bytes -= resource->blob_size * 3;
+#ifdef PS5WL_PS5
+        if (direct_span) {
+            if (!quarantine) virgl_mirror_pool_bytes -= direct_span;
+        } else
+#endif
+        {
+            virgl_mirror_shm_bytes -= resource->blob_size;
+            virgl_mirror_shadow_anon_bytes -= resource->blob_size;
+        }
         pthread_mutex_unlock(&virgl_mirror_lock);
     }
+    return quarantine;
 }
 
 static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
 {
     return c->virgl_owned ? util_hash_table_get(c->virgl_owned, virgl_key(id)) : NULL;
 }
-static void virgl_drop_ref(struct client *c, struct virgl_ref *ref)
+static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_unmapped)
 {
     struct virgl_resource *resource = ref->resource;
     pthread_mutex_lock(&virgl_mirror_lock);
@@ -737,13 +786,98 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref)
     if (last) {
         util_hash_table_remove(virgl_resources, virgl_key(resource->id));
         virgl_detach_backing(resource);
-        virgl_release_blob(resource);
+        const bool quarantine = virgl_release_blob(resource, core_unmapped);
         virgl_renderer_resource_unref(resource->id);
-        free(resource);
+#ifdef PS5WL_PS5
+        if (quarantine) {
+            pthread_mutex_lock(&virgl_mirror_lock);
+            resource->pool_quarantine_next = NULL;
+            if (virgl_pool_quarantine_tail)
+                virgl_pool_quarantine_tail->pool_quarantine_next = resource;
+            else virgl_pool_quarantine = resource;
+            virgl_pool_quarantine_tail = resource;
+            virgl_pool_quarantined++;
+            pthread_mutex_unlock(&virgl_mirror_lock);
+        } else
+#endif
+            free(resource);
     }
     c->resources--;
     free(ref);
 }
+#ifdef PS5WL_PS5
+/* Run only on the diagnostics worker: BUSY may cross into the core; never
+ * hold the gpud GL/client lock (or a compositor main-loop lock) across it. */
+static pthread_mutex_t virgl_pool_reaper_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int ps5wl_gpud_virgl_pool_reap(
+    int (*busy)(uint64_t handle, uint64_t offset, size_t bytes, unsigned *slots),
+    unsigned max_queries)
+{
+    if (!busy) return -EINVAL;
+    if (max_queries > 4) max_queries = 4;
+    int freed = 0;
+    pthread_mutex_lock(&virgl_pool_reaper_lock);
+    for (unsigned i = 0; i < max_queries; ++i) {
+        pthread_mutex_lock(&virgl_mirror_lock);
+        struct virgl_resource *resource = virgl_pool_quarantine;
+        if (resource) {
+            virgl_pool_quarantine = resource->pool_quarantine_next;
+            if (!virgl_pool_quarantine) virgl_pool_quarantine_tail = NULL;
+            resource->pool_quarantine_next = NULL;
+        }
+        pthread_mutex_unlock(&virgl_mirror_lock);
+        if (!resource) break;
+        unsigned slots = 1;
+        int rc = busy(resource->blob_direct.pool_handle, resource->blob_direct.offset,
+                      resource->blob_direct.span, &slots);
+        if (!rc && !slots) {
+            size_t span = resource->blob_direct.span;
+            ps5wl_venus_free(&resource->blob_direct);
+            pthread_mutex_lock(&virgl_mirror_lock);
+            virgl_mirror_pool_bytes -= span;
+            virgl_pool_quarantined--;
+            pthread_mutex_unlock(&virgl_mirror_lock);
+            free(resource);
+            ++freed;
+        } else {
+            pthread_mutex_lock(&virgl_mirror_lock);
+            if (virgl_pool_quarantine_tail)
+                virgl_pool_quarantine_tail->pool_quarantine_next = resource;
+            else virgl_pool_quarantine = resource;
+            virgl_pool_quarantine_tail = resource;
+            pthread_mutex_unlock(&virgl_mirror_lock);
+            if (rc) sync_trace("virgl direct quarantine BUSY handle=%llu offset=%llu span=%zu rc=%d",
+                               (unsigned long long)resource->blob_direct.pool_handle,
+                               (unsigned long long)resource->blob_direct.offset,
+                               resource->blob_direct.span, rc);
+        }
+    }
+    pthread_mutex_unlock(&virgl_pool_reaper_lock);
+    return freed;
+}
+
+void ps5wl_gpud_virgl_pool_release_after_halt(void)
+{
+    pthread_mutex_lock(&virgl_pool_reaper_lock);
+    pthread_mutex_lock(&virgl_mirror_lock);
+    struct virgl_resource *resource = virgl_pool_quarantine;
+    virgl_pool_quarantine = virgl_pool_quarantine_tail = NULL;
+    virgl_pool_quarantined = 0;
+    pthread_mutex_unlock(&virgl_mirror_lock);
+    while (resource) {
+        struct virgl_resource *next = resource->pool_quarantine_next;
+        size_t span = resource->blob_direct.span;
+        ps5wl_venus_free(&resource->blob_direct);
+        pthread_mutex_lock(&virgl_mirror_lock);
+        virgl_mirror_pool_bytes -= span;
+        pthread_mutex_unlock(&virgl_mirror_lock);
+        free(resource);
+        resource = next;
+    }
+    pthread_mutex_unlock(&virgl_pool_reaper_lock);
+}
+#endif
 static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
 {
     struct virgl_ref *ref = malloc(sizeof(*ref));
@@ -825,8 +959,10 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
 /* Core's virgl-only seventh word is the virtio resource ID used verbatim in
  * the guest's virgl stream.  blob_id instead names vrend's pending GL buffer;
  * it is usually zero and is NOT a virgl resource handle. */
-static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_fd)
+static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_fd,
+                                  uint64_t *out_pool_handle, uint64_t *out_pool_offset)
 {
+    *out_pool_handle = *out_pool_offset = 0;
     const uint64_t size = u64(p + 2);
     const uint32_t id = p[6], flags = p[1];
     if (!c->virgl_ctx || !id || id >= 0x80000000u || !size ||
@@ -836,7 +972,14 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
                    VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE |
                    VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
         return EINVAL;
-    if (size > VIRGL_MIRROR_BLOB_MAX || c->resources >= LIMIT) return ENOMEM;
+    if (size > VIRGL_MIRROR_BLOB_MAX || c->resources >= LIMIT) {
+        sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu flags=%u reason=%s max_blob=%u live_resources=%u max_resources=%u mirror_limit=%u",
+                   c->virgl_ctx, id, (unsigned long long)size, flags,
+                   size > VIRGL_MIRROR_BLOB_MAX ? "per-blob-cap" : "resource-count",
+                   VIRGL_MIRROR_BLOB_MAX, c->resources, LIMIT,
+                   VIRGL_MIRROR_TOTAL_MAX);
+        return ENOMEM;
+    }
     virgl_begin();
     int rc = 0, fd = -1;
     struct virgl_resource *res = NULL;
@@ -846,11 +989,17 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
     }
     if (virgl_mirror_bytes > VIRGL_MIRROR_TOTAL_MAX - size * 3) {
         rc = ENOMEM;
+        sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu flags=%u reason=mirror-quota mirror_live=%zu mirror_need=%llu mirror_limit=%u",
+                   c->virgl_ctx, id, (unsigned long long)size, flags,
+                   virgl_mirror_bytes, (unsigned long long)(size * 3),
+                   VIRGL_MIRROR_TOTAL_MAX);
         goto out;
     }
     res = calloc(1, sizeof(*res));
     if (!res) {
         rc = ENOMEM;
+        sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=resource-alloc errno=%d",
+                   c->virgl_ctx, id, (unsigned long long)size, errno);
         goto out;
     }
     res->id = id;
@@ -878,32 +1027,75 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
     res->blob_gpu = gpu;
     res->blob_size = size;
     /* vrend allocates glBufferStorage(NULL): its mapped bytes are undefined.
-     * Guest SHM and the shadow begin zeroed, so P must match before any CPU
-     * write; otherwise a zero-valued guest byte never looks dirty and the
-     * first GPU draw can consume uninitialized buffer contents. */
+     * Guest memory and the shadow must start zeroed, otherwise a zero guest
+     * byte can look clean while the GL buffer contains undefined data.
+     * Pool slices hold BOTH the guest-facing bytes and their private shadow:
+     * no SHM map or anonymous shadow consumes the PS5 flexible budget. */
     memset(gpu, 0, size);
-    fd = os_create_anonymous_file(size, "virgl-host3d");
-    if (fd < 0) {
-        rc = ENOMEM;
-        goto unref;
+#ifdef PS5WL_PS5
+    if (c->dmem_reply && !(flags & (VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE |
+                                    VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE))) {
+        const size_t guest_span = (size + PS5WL_VENUS_GRANULE - 1) &
+                                  ~(size_t)(PS5WL_VENUS_GRANULE - 1);
+        const int pool_rc = ps5wl_venus_alloc(guest_span + size, PS5WL_VENUS_GRANULE,
+                                              &res->blob_direct);
+        if (!pool_rc) {
+            res->blob_shm = res->blob_direct.address;
+            res->blob_shadow = (uint8_t *)res->blob_direct.address + guest_span;
+            memset(res->blob_shm, 0, size);
+            memset(res->blob_shadow, 0, size);
+        } else if (pool_rc == -ENOMEM || pool_rc == -ENODEV) {
+            sync_trace("gpud virgl blob pool refusal ctx=%u id=%u size=%llu flags=%u status=%d fallback=shm",
+                       c->virgl_ctx, id, (unsigned long long)size, flags, -pool_rc);
+        } else {
+            rc = -pool_rc;
+            sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=direct-pool-error status=%d",
+                       c->virgl_ctx, id, (unsigned long long)size, rc);
+            goto unref;
+        }
     }
-    void *shm = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (shm == MAP_FAILED) {
-        rc = ENOMEM;
-        goto unref;
-    }
-    res->blob_shm = shm;
-    res->blob_shadow = calloc(1, size);
-    if (!res->blob_shadow) {
-        rc = ENOMEM;
-        goto unref;
+    if (!res->blob_direct.address)
+#endif
+    {
+        fd = os_create_anonymous_file(size, "virgl-host3d");
+        if (fd < 0) {
+            rc = ENOMEM;
+            sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shm-create errno=%d",
+                       c->virgl_ctx, id, (unsigned long long)size, errno);
+            goto unref;
+        }
+        void *shm = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (shm == MAP_FAILED) {
+            rc = ENOMEM;
+            sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shm-map errno=%d",
+                       c->virgl_ctx, id, (unsigned long long)size, errno);
+            goto unref;
+        }
+        res->blob_shm = shm;
+        res->blob_shadow = calloc(1, size);
+        if (!res->blob_shadow) {
+            rc = ENOMEM;
+            sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shadow-alloc errno=%d",
+                       c->virgl_ctx, id, (unsigned long long)size, errno);
+            goto unref;
+        }
     }
     res->blob_counted = true;
     pthread_mutex_lock(&virgl_mirror_lock);
     virgl_mirror_bytes += size * 3;
+#ifdef PS5WL_PS5
+    if (res->blob_direct.span) virgl_mirror_pool_bytes += res->blob_direct.span;
+    else
+#endif
+    {
+        virgl_mirror_shm_bytes += size;
+        virgl_mirror_shadow_anon_bytes += size;
+    }
     pthread_mutex_unlock(&virgl_mirror_lock);
     if (util_hash_table_set(virgl_resources, virgl_key(id), res) != PIPE_OK) {
         rc = ENOMEM;
+        sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=resource-table",
+                   c->virgl_ctx, id, (unsigned long long)size);
         goto unref;
     }
     rc = virgl_attach_ref(c, res);
@@ -911,13 +1103,30 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
         util_hash_table_remove(virgl_resources, virgl_key(id));
         goto unref;
     }
+#ifdef PS5WL_PS5
+    res->blob_exposed = res->blob_direct.span != 0;
+#endif
     *out_fd = fd;
-    sync_trace("virgl blob create id=%u ctx=%u size=%llu flags=%u mapped=%llu quota=%zu",
+#ifdef PS5WL_PS5
+    if (res->blob_direct.span) {
+        *out_pool_handle = res->blob_direct.pool_handle;
+        *out_pool_offset = res->blob_direct.offset;
+    }
+#endif
+#if PS5WL_GPUD_VTEST_TRACE
+    sync_trace("virgl blob create id=%u ctx=%u size=%llu flags=%u mapped=%llu quota=%zu route=%s pool_span=%zu",
                id, c->virgl_ctx, (unsigned long long)size, flags,
-               (unsigned long long)mapped, virgl_mirror_bytes);
+               (unsigned long long)mapped, virgl_mirror_bytes,
+#ifdef PS5WL_PS5
+               res->blob_direct.span ? "direct" : "shm", res->blob_direct.span
+#else
+               "shm", (size_t)0
+#endif
+              );
+#endif
     goto out;
 unref:
-    virgl_release_blob(res);
+    (void)virgl_release_blob(res, false); /* failed before any core reply */
     virgl_renderer_resource_unref(id);
 cleanup:
     free(res);
@@ -1696,13 +1905,24 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (c->virgl_ctx) {
             if (n != 7) return false;
             int fd = -1;
-            uint32_t status = virgl_create_blob(c, p, &fd);
+            uint64_t pool_handle = 0, pool_offset = 0;
+            uint32_t status = virgl_create_blob(c, p, &fd, &pool_handle, &pool_offset);
             if (status) {
                 uint32_t error[2] = {0, status};
-                return reply(c, cmd, error, 2); /* No fd; context stays live. */
+                return reply(c, cmd, error, 2); /* No record/fd; context stays live. */
             }
-            bool ok = reply(c, cmd, &p[6], 1) && send_fd(c, fd);
-            close(fd);
+            bool ok = reply(c, cmd, &p[6], 1);
+#ifdef PS5WL_PS5
+            if (ok && c->dmem_reply) {
+                const struct ps5wl_dmem_blob_reply metadata = {
+                    .kind = pool_handle ? 1u : 0u,
+                    .pool_handle = pool_handle, .pool_offset = pool_offset,
+                };
+                ok = output(c->fd, &metadata, sizeof(metadata));
+            }
+#endif
+            if (ok && fd >= 0) ok = send_fd(c, fd);
+            if (fd >= 0) close(fd);
             return ok;
         }
 #endif
@@ -1722,12 +1942,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         bool ok = reply(c, cmd, &id, 1);
 #ifdef PS5WL_PS5
         if (ok && c->dmem_reply) {
-            struct {
-                uint32_t kind, reserved;
-                uint64_t pool_handle, pool_offset;
-            } metadata = { .kind = fd == GPUD_BLOB_DIRECT ? 1u : 0u,
-                            .pool_handle = pool_handle, .pool_offset = pool_offset };
-            _Static_assert(sizeof(metadata) == 24, "PS5 core direct blob metadata");
+            const struct ps5wl_dmem_blob_reply metadata = {
+                .kind = fd == GPUD_BLOB_DIRECT ? 1u : 0u,
+                .pool_handle = pool_handle, .pool_offset = pool_offset,
+            };
             ok = output(c->fd, &metadata, sizeof(metadata));
         }
 #endif
@@ -1850,7 +2068,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             virgl_begin();
             for (struct virgl_ref *ref = c->virgl_refs; ref; ref = ref->next)
                 if (ref->resource->id == p[0]) {
-                    virgl_drop_ref(c, ref);
+                    virgl_drop_ref(c, ref, true); /* core unmaps before UNREF */
                     break;
                 }
             virgl_end();
@@ -2138,7 +2356,7 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
     if (c->virgl_ctx) {
         virgl_begin();
-        while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs);
+        while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs, false); /* peer EOF: guest may remain mapped */
         virgl_renderer_context_destroy(c->virgl_ctx);
         virgl_contexts_destroyed++;
 #if !defined(PS5WL_PS5)

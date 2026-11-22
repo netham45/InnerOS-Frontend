@@ -18,6 +18,9 @@
 #include "session_ops.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
+#if PS5WL_ALLOC_SITE_PROFILE
+#include "backend/ps5/alloc_site.h"
+#endif
 
 #include <errno.h>
 #include <pthread.h>
@@ -31,6 +34,7 @@
 #include <limits.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -68,6 +72,7 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #include "ps5wl_donate.h"
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 #include "ps5wl_venus_direct.h"
+#include "ps5wl_gpud.h"
 #endif
 #endif
 
@@ -131,16 +136,18 @@ static bool sigbus_seen, quartet_after_sigbus, login_seen, quartet_after_login;
 static unsigned login_poll;
 static bool sampler_disabled;
 /* Only the diagnostics worker calls log_poll while a native compositor is
- * running. Queue depth is one: missed seconds are skipped, not replayed into
- * a backlog of blocking guest syscalls on the Wayland main thread. */
+ * running. The separate post-BOOT ledger follower drains the same ring on
+ * that worker without routing its 50 ms reads through the 1 s tick queue. */
 static struct {
 	pthread_mutex_t mutex;
 	pthread_cond_t ready;
 	pthread_t thread;
 	struct wl_event_source *completed_source;
 	int completed_fds[2];
-	bool running, pending, busy, stop;
+	bool running, pending, busy, stop, ledger_pending;
+	bool ledger_returned, ledger_cancelled;
 	unsigned end_snapshot; /* 0 none, 1 power-button, 2 pre-HALT */
+	struct timespec ledger_started; /* CLOCK_MONOTONIC, captured at BOOT return */
 	unsigned dropped;
 } guest_diag = {
 	.mutex = PTHREAD_MUTEX_INITIALIZER,
@@ -623,7 +630,24 @@ other_snapshots:
 }
 #endif
 
-static void guest_log_ring_drain(void) {
+/* Match the core's complete ledger-end line across LOG_READ boundaries. */
+static bool ledger_end_byte(unsigned char byte, unsigned *matched) {
+	static const char marker[] = "ps5: ledger end ticks=";
+	if (*matched < sizeof(marker) - 1) {
+		*matched = byte == (unsigned char)marker[*matched] ?
+			*matched + 1 : byte == (unsigned char)marker[0] ? 1 : 0;
+	} else if (byte >= '0' && byte <= '9') {
+		*matched = sizeof(marker);
+	} else if (*matched == sizeof(marker) && byte == '\n') {
+		return true;
+	} else {
+		*matched = byte == (unsigned char)marker[0] ? 1 : 0;
+	}
+	return false;
+}
+
+static bool guest_log_ring_drain(unsigned *ledger_match) {
+	bool ended = false;
 	for (unsigned batch = 0; batch < 32; batch++) {
 		char buf[512];
 		struct lkl_ctl_log_read_args a = {
@@ -641,7 +665,13 @@ static void guest_log_ring_drain(void) {
 		if (a.out_len == 0)
 			break;
 		ps5_safety_guest_printk();
+		/* wlroots forwards this directly to ps5log; do not queue ledger
+		 * records behind ordinary, potentially blocking guest snapshots. */
 		wlr_log(WLR_INFO, "guest-console: %.*s", (int)a.out_len, buf);
+		if (ledger_match)
+			for (unsigned i = 0; i < a.out_len; i++)
+				if (ledger_end_byte((unsigned char)buf[i], ledger_match))
+					ended = true;
 		/* Kernel SIGBUS printk may straddle LOG_READ batches. Do not rely on
 		 * journalctl, whose stdout can lag or be crowded by Xorg replay. */
 		if (!sigbus_seen)
@@ -656,6 +686,7 @@ static void guest_log_ring_drain(void) {
 				}
 			}
 	}
+	return ended;
 }
 
 void ps5wl_session_log_poll(void) {
@@ -664,7 +695,7 @@ void ps5wl_session_log_poll(void) {
 		gpu_last_stall_snapshot_poll = 0;
 		script_open();
 	}
-	guest_log_ring_drain();
+	(void)guest_log_ring_drain(NULL);
 	if (sigbus_seen && !quartet_after_sigbus &&
 			atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
 		quartet_after_sigbus = true;
@@ -894,7 +925,7 @@ struct host_memory_region {
 static struct host_memory_region host_memory_previous[HOST_MEMORY_REGIONS_MAX];
 static struct host_memory_region host_memory_current[HOST_MEMORY_REGIONS_MAX];
 static size_t host_memory_previous_count;
-static uint64_t host_memory_last_ns;
+static uint64_t host_memory_last_ns, host_rss_last_ns, host_rss_error_last_ns;
 
 static int host_memory_compare_region(const void *left, const void *right) {
 	const struct host_memory_region *a = left, *b = right;
@@ -923,6 +954,9 @@ static unsigned host_memory_kind(const struct kinfo_vmentry *entry, size_t size)
 }
 
 static void host_memory_sample(void) {
+#if PS5WL_ALLOC_SITE_PROFILE
+	ps5wl_alloc_site_report();
+#endif
 	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
 	size_t length = sizeof(epoch);
 	int malloc_rc = mallctl ? mallctl("epoch", &epoch, &length, &epoch, sizeof(epoch)) : ENOSYS;
@@ -1040,9 +1074,22 @@ static void host_memory_sample(void) {
 			(unsigned long long)virtual_bytes[3], (unsigned long long)resident_bytes[3],
 			(unsigned long long)virtual_bytes[4], (unsigned long long)resident_bytes[4]);
 	for (unsigned i = 0; i < 3 && top[i].delta; ++i)
-		wlr_log(WLR_INFO, "host-memory: own-vmmap growth rank=%u start=0x%llx kind=%s resident_delta=%llu virtual_span=%llu",
-				i + 1, (unsigned long long)top[i].start, kinds[top[i].kind],
+		wlr_log(WLR_INFO, "host-memory: own-vmmap growth rank=%u start=0x%llx end=0x%llx kind=%s resident_delta=%llu virtual_span=%llu",
+				i + 1, (unsigned long long)top[i].start,
+				(unsigned long long)(top[i].start + top[i].span), kinds[top[i].kind],
 				(unsigned long long)top[i].delta, (unsigned long long)top[i].span);
+}
+#endif
+
+#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+static int virgl_pool_busy(uint64_t handle, uint64_t offset, size_t bytes, unsigned *slots) {
+	struct lkl_ctl_dmempool_args args = {
+		.size = sizeof(args), .cmd = LKL_DMEMPOOL_BUSY,
+		.handle = handle, .va = offset, .len = bytes
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &args);
+	if (rc == 0) *slots = args.nslots;
+	return rc;
 }
 #endif
 
@@ -1050,7 +1097,42 @@ static void host_memory_tick(void) {
 #ifndef PS5WL_BOOT_RECIPE_TEST
 	struct timespec now = {0};
 	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
-	uint64_t ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+	const uint64_t ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+	/* The compositor's ru_maxrss is a high-water mark. Only after it reaches
+	 * the pressure threshold do we query current RSS for this PID; both the
+	 * syscall and logging run on this worker, never the Wayland event loop. */
+	if (!host_rss_last_ns || ns - host_rss_last_ns >= 1000000000ull) {
+		host_rss_last_ns = ns;
+#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+		(void)ps5wl_gpud_virgl_pool_reap(virgl_pool_busy, 4);
+#endif
+		struct rusage peak = {0};
+		if (getrusage(RUSAGE_SELF, &peak) == 0 &&
+				peak.ru_maxrss >= 1536L * 1024L) {
+			const pid_t pid = getpid();
+			int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+			struct kinfo_proc proc = {0};
+			size_t size = sizeof(proc);
+			const int rc = sysctl(mib, 4, &proc, &size, NULL, 0);
+			const size_t min_size = offsetof(struct kinfo_proc, ki_rssize) +
+					sizeof(proc.ki_rssize);
+			if (rc == 0 && size >= min_size && proc.ki_structsize >= (int)min_size &&
+					proc.ki_pid == pid && proc.ki_rssize >= 0) {
+				const uint64_t current_kb = (uint64_t)proc.ki_rssize *
+						(uint64_t)getpagesize() / 1024u;
+				if (current_kb >= 1536u * 1024u)
+					wlr_log(WLR_INFO, "host-memory: own-rss pid=%d current_kb=%llu peak_kb=%lld pages=%lld source=kern.proc.pid",
+							pid, (unsigned long long)current_kb,
+							(long long)peak.ru_maxrss, (long long)proc.ki_rssize);
+			} else if (!host_rss_error_last_ns ||
+					ns - host_rss_error_last_ns >= 15000000000ull) {
+				host_rss_error_last_ns = ns;
+				wlr_log(WLR_INFO, "host-memory: own-rss status=%d pid=%d returned=%zu structsize=%d observed_pid=%d",
+						rc ? errno : EPROTO, pid, size,
+						proc.ki_structsize, proc.ki_pid);
+			}
+		}
+	}
 	if (host_memory_last_ns && ns - host_memory_last_ns < 15000000000ull)
 		return;
 	host_memory_last_ns = ns;
@@ -1058,30 +1140,81 @@ static void host_memory_tick(void) {
 #endif
 }
 
+static bool ledger_window_expired(struct timespec now, struct timespec started) {
+	return now.tv_sec - started.tv_sec > 4 ||
+		(now.tv_sec - started.tv_sec == 4 && now.tv_nsec >= started.tv_nsec);
+}
+
+/* BOOT arms this before entering the recipe, so a ledger printed inside
+ * LKL_CTL_BOOT is followed even if the recipe's BRIDGE ADD or clock-origin
+ * snapshot delays the session completion callback. */
+static void guest_ledger_follow(void) {
+	unsigned ledger_match = 0;
+	for (;;) {
+		if (guest_log_ring_drain(&ledger_match))
+			return;
+		pthread_mutex_lock(&guest_diag.mutex);
+		if (guest_diag.stop || guest_diag.ledger_cancelled) {
+			pthread_mutex_unlock(&guest_diag.mutex);
+			return;
+		}
+		struct timespec now, wake;
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+				clock_gettime(CLOCK_REALTIME, &wake) != 0) {
+			int saved = errno;
+			pthread_mutex_unlock(&guest_diag.mutex);
+			wlr_log(WLR_ERROR, "guest-console: ledger clock unavailable errno=%d", saved);
+			return;
+		}
+		if (guest_diag.ledger_returned &&
+				ledger_window_expired(now, guest_diag.ledger_started)) {
+			pthread_mutex_unlock(&guest_diag.mutex);
+			return;
+		}
+		wake.tv_nsec += 50000000;
+		if (wake.tv_nsec >= 1000000000) {
+			wake.tv_sec++;
+			wake.tv_nsec -= 1000000000;
+		}
+		/* BOOT completion signals this condition: read at its return
+		 * rather than waiting for the next 50 ms interval. */
+		pthread_cond_timedwait(&guest_diag.ready, &guest_diag.mutex, &wake);
+		pthread_mutex_unlock(&guest_diag.mutex);
+	}
+}
+
 static void *guest_diag_run(void *data) {
 	(void)data;
 	for (;;) {
 		pthread_mutex_lock(&guest_diag.mutex);
-		while (!guest_diag.pending && !guest_diag.stop)
+		while (!guest_diag.pending && !guest_diag.ledger_pending && !guest_diag.stop)
 			pthread_cond_wait(&guest_diag.ready, &guest_diag.mutex);
 		if (guest_diag.stop) {
 			pthread_mutex_unlock(&guest_diag.mutex);
 			break;
 		}
-		guest_diag.pending = false;
+		bool ledger = guest_diag.ledger_pending;
+		guest_diag.ledger_pending = false;
+		if (!ledger)
+			guest_diag.pending = false;
 		guest_diag.busy = true;
-		unsigned end_snapshot = guest_diag.end_snapshot;
-		guest_diag.end_snapshot = 0;
+		unsigned end_snapshot = ledger ? 0 : guest_diag.end_snapshot;
+		if (!ledger)
+			guest_diag.end_snapshot = 0;
 		pthread_mutex_unlock(&guest_diag.mutex);
 
-		if (atomic_exchange_explicit(&guest_script_stop_pending, false, memory_order_acq_rel))
-			script_close();
-		if (end_snapshot)
-			session_end_snapshot(end_snapshot == 1 ?
-					"session-end-before-power" : "session-end-before-halt");
-		else
-			ps5wl_session_log_poll();
-		host_memory_tick();
+		if (ledger)
+			guest_ledger_follow();
+		else {
+			if (atomic_exchange_explicit(&guest_script_stop_pending, false, memory_order_acq_rel))
+				script_close();
+			if (end_snapshot)
+				session_end_snapshot(end_snapshot == 1 ?
+						"session-end-before-power" : "session-end-before-halt");
+			else
+				ps5wl_session_log_poll();
+			host_memory_tick();
+		}
 		pthread_mutex_lock(&guest_diag.mutex);
 		guest_diag.busy = false;
 		pthread_mutex_unlock(&guest_diag.mutex);
@@ -1093,7 +1226,7 @@ static void *guest_diag_run(void *data) {
 	/* HALT has returned and the core is still attached. Preserve its final
 	 * printk without starting guest processes after HALT. */
 	if (ps5wl_session_log_ready())
-		guest_log_ring_drain();
+		(void)guest_log_ring_drain(NULL);
 	return NULL;
 }
 
@@ -1112,6 +1245,8 @@ int ps5wl_session_diag_start(struct wl_event_loop *loop) {
 	if (!guest_diag.completed_source)
 		goto fail;
 	guest_diag.pending = guest_diag.busy = guest_diag.stop = false;
+	guest_diag.ledger_pending = false;
+	guest_diag.ledger_returned = guest_diag.ledger_cancelled = false;
 	guest_diag.end_snapshot = 0;
 	guest_diag.dropped = 0;
 	int rc = pthread_create(&guest_diag.thread, NULL, guest_diag_run, NULL);
@@ -1179,6 +1314,7 @@ int ps5wl_session_diag_stop(void) {
 	}
 	guest_diag.stop = true;
 	guest_diag.pending = false;
+	guest_diag.ledger_pending = false;
 	pthread_cond_signal(&guest_diag.ready);
 	pthread_mutex_unlock(&guest_diag.mutex);
 	int rc = pthread_join(guest_diag.thread, NULL);
@@ -1345,10 +1481,11 @@ static int venus_pool_export(void) {
 			rc, (unsigned long long)start, available, donation_bytes);
 	if (rc || start < (int64_t)gib || donation_bytes < 2 * gib)
 		return -ENOMEM;
-	/* A clean low-memory refusal keeps the previous SHM route; a failed
-	 * SDK unmap/release returns -EBUSY/-EIO and MUST NOT boot with physical
-	 * pages still owned but not registered with the core. */
-	rc = ps5wl_venus_prepare(256u << 20, donation_bytes, venus_pool_log);
+	/* A clean pool refusal keeps the existing SHM route; an SDK
+	 * unmap/release failure MUST NOT boot with physical pages still owned
+	 * but unregistered. A top-end 512 MiB pool leaves the 8 GiB donor whole,
+	 * keeps at least a GiB of high direct memory and the low RADV floor. */
+	rc = ps5wl_venus_prepare(512u << 20, donation_bytes, venus_pool_log);
 	if (rc == -ENOMEM) {
 		venus_pool_log("pool reservation refused without retained pages; using existing SHM path");
 		return 0;
@@ -1394,6 +1531,10 @@ int ps5wl_session_venus_release(void) {
 	if (ps5wl_venus_capacity(&length, &free_bytes) == -ENODEV)
 		return 0;
 	if (!venus_guest_halted) return -EBUSY;
+	/* Called only after successful guest HALT and a completed GPUD worker
+	 * drain: the core has removed every guest slot, including stale peer-EOF
+	 * mappings. Return quarantined slices before unregistering the pool. */
+	ps5wl_gpud_virgl_pool_release_after_halt();
 	if (venus_pool_registered) {
 		int rc = ps5wl_venus_unregister(venus_pool_handle);
 		if (rc) return rc;
@@ -1537,6 +1678,15 @@ static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
 static int ps5_boot(void *ctx) {
 	(void)ctx;
 	ps5_guest_clock_set_origin(0);
+	/* Arm on the diagnostics worker before the BOOT syscall can emit its
+	 * first ledger line. This worker already owns the LOG_READ cursor. */
+	pthread_mutex_lock(&guest_diag.mutex);
+	if (guest_diag.running) {
+		guest_diag.ledger_pending = true;
+		guest_diag.ledger_returned = guest_diag.ledger_cancelled = false;
+		pthread_cond_signal(&guest_diag.ready);
+	}
+	pthread_mutex_unlock(&guest_diag.mutex);
 	wlr_log(WLR_INFO, "session: BOOT begin%s",
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 			" with donated RAM");
@@ -1545,6 +1695,20 @@ static int ps5_boot(void *ctx) {
 			" without donation");
 	int rc = ps5wl_session_boot_core(0);
 #endif
+	/* The recipe also performs BRIDGE ADD after BOOT. The follower was
+	 * already active throughout that gap; wake it for an immediate read. */
+	pthread_mutex_lock(&guest_diag.mutex);
+	if (guest_diag.running) {
+		guest_diag.ledger_cancelled = rc != 0;
+		if (!rc) {
+			if (clock_gettime(CLOCK_MONOTONIC, &guest_diag.ledger_started) == 0)
+				guest_diag.ledger_returned = true;
+			else
+				guest_diag.ledger_cancelled = true;
+		}
+		pthread_cond_signal(&guest_diag.ready);
+	}
+	pthread_mutex_unlock(&guest_diag.mutex);
 	if (rc)
 		return rc;
 	struct lkl_snap_core core = {0};

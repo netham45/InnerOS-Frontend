@@ -12,6 +12,9 @@ sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/audio/audio.c', 'src/keyro
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
 kernel_copy_link_args = []
 includes = []
+if get_option('alloc_site_profile') and not meson.is_cross_build()
+  error('-Dalloc_site_profile=true is PS5-only')
+endif
 if meson.is_cross_build()
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
@@ -26,6 +29,7 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_VIDEOOUT_ONLY=' + (get_option('videoout_only') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_POWER=' + (get_option('power') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_PROFILE=' + (get_option('profile') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_ALLOC_SITE_PROFILE=' + (get_option('alloc_site_profile') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_INPUT_CORRELATION=' + (get_option('input_correlation') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_LOG_VERBOSE=' + (get_option('log_verbose') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_RENDERER_DEFAULT="' + get_option('ps5_renderer') + '"', language: 'c')
@@ -54,7 +58,21 @@ if meson.is_cross_build()
     add_project_arguments('-DPS5WL_SESSION=1', language: 'c')
     sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', 'src/kernel_copy_sync.c',
       get_option('session_boot_c')]
+    if get_option('alloc_site_profile')
+      # --wrap rewrites only references linked into this executable, never
+      # relocations already bound inside Gallium/RADV/libc shared objects.
+      sources += ['src/backend/ps5/alloc_site.c']
+      add_project_arguments('-fno-omit-frame-pointer', language: 'c')
+    endif
     kernel_copy_link_args = ['-Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=__crt_syscall']
+    if get_option('alloc_site_profile')
+      kernel_copy_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc',
+        '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=mmap',
+        '-Wl,--wrap=munmap']
+      # Publish exactly the DSO event ABI in the executable's .dynsym.
+      # --wrap alone affects only executable/static relocation sites.
+      kernel_copy_link_args += '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event'
+    endif
     sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
     foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c']
@@ -91,6 +109,9 @@ if meson.is_cross_build()
     endif
   else
     sources += ['src/session_none.c']
+  endif
+  if get_option('alloc_site_profile') and not get_option('session')
+    error('-Dalloc_site_profile=true needs -Dsession=true for the diagnostics worker')
   endif
   cc = meson.get_compiler('c')
   # Load Gallium as a first-level payload dependency before gpud's libGL:
@@ -168,6 +189,16 @@ if not meson.is_cross_build()
   profile_stats_test = executable('profile-stats-test',
     ['tests/profile_stats.c', 'src/backend/ps5/profile_stats.c'])
   test('ps5-profile-stats', profile_stats_test)
+  alloc_site_dso = shared_module('alloc-site-dso', 'tests/alloc-site-dso.c')
+  alloc_site_dso_host = executable('alloc-site-dso-host',
+    ['tests/alloc-site-dso-host.c', 'src/backend/ps5/alloc_site.c'],
+    c_args: ['-D_GNU_SOURCE'],
+    dependencies: [wlroots, dependency('threads')],
+    link_args: ['-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event',
+      '-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc',
+      '-Wl,--wrap=free', '-Wl,--wrap=mmap', '-Wl,--wrap=munmap'])
+  test('ps5-alloc-site-dso-host', alloc_site_dso_host,
+    args: [alloc_site_dso], timeout: 30)
   thread_profile_test = executable('thread-profile-test', 'tests/profile_thread.c',
     include_directories: include_directories('../common/ps5log'))
   test('ps5-profile-thread', thread_profile_test)

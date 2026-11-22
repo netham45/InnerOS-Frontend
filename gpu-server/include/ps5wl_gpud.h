@@ -1,5 +1,6 @@
 #ifndef PS5WL_GPUD_H
 #define PS5WL_GPUD_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -13,13 +14,26 @@ struct ps5wl_gpud_config {
 };
 /* Best-effort, nonblocking compositor summary of this process's GPU memory.
  * A busy GPUD lock returns -EBUSY without writing *out. Venus imported SHM
- * aliases overlap their owners and must not be added to physical usage. */
+ * aliases overlap their owners physically but each distinct mapping can
+ * consume a separate portion of the process's flexible VA budget.
+ * mirror_shm_live and mirror_shadow_anon_live are only SHM-route HOST3D
+ * mirrors; direct-pool mirror pages appear in mirror_pool_live instead. */
 struct ps5wl_gpud_memory_usage {
-    uint64_t anon_live, mirror_shm_live, venus_host_charged;
-    uint64_t venus_owned_shm_mapped, venus_imported_shm_mapped;
-    uint64_t pool_live, pool_bytes, backing_live;
+    uint64_t anon_live, mirror_shm_live, mirror_shadow_anon_live, mirror_pool_live;
+    uint64_t venus_host_charged, venus_owned_shm_mapped, venus_imported_shm_mapped;
+    uint64_t pool_live, pool_bytes, backing_live, virgl_pool_quarantined;
     uint64_t virgl_contexts_created, virgl_contexts_destroyed, virgl_contexts_live;
 };
+#ifdef PS5WL_PS5
+/* Only the compositor's 1 Hz diagnostics worker calls BUSY for up to four
+ * quarantined HOST3D slices per tick. An EOF cannot revoke a guest mapping.
+ * On successful HALT and GPUD drain, all guest slots are gone; release the
+ * remaining quarantine before unregistering/unmapping the direct pool. */
+int ps5wl_gpud_virgl_pool_reap(
+    int (*busy)(uint64_t handle, uint64_t offset, size_t bytes, unsigned *slots),
+    unsigned max_queries);
+void ps5wl_gpud_virgl_pool_release_after_halt(void);
+#endif
 int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out);
 /* Call before backend initialization. NULL config or NULL/zero members select
  * defaults: PS5 host quota128MiB/max_ctx2; host quota512MiB/max_ctx32;

@@ -123,11 +123,85 @@ def configure(name, src, options, env):
     return binary
 
 
+def audit_profile_dso(library, soname, heap_bindings, needed, mmap_binding=False):
+    """Fail closed if the shipped DSO cannot deliver the root's site events."""
+    symbols = subprocess.check_output(['readelf', '-WsW', str(library)], text=True)
+    dynamic = subprocess.check_output(['readelf', '--dyn-syms', '-W', str(library)], text=True)
+    relocations = subprocess.check_output(['readelf', '-rW', str(library)], text=True)
+    elf_dynamic = subprocess.check_output(['readelf', '-dW', str(library)], text=True)
+    event = 'ps5wl_alloc_site_dso_event'
+    # LLD garbage-collects wrappers for APIs absent from this DSO. RADV
+    # imports the heap functions but never mmap/munmap; Gallium and libGL
+    # really do use both and MUST retain their wrappers.
+    wrappers = ('malloc', 'calloc', 'realloc', 'free') + tuple(
+        name for name in ('mmap', 'munmap')
+        if re.search(r'\s' + name + r'(?:@|\s|$)', dynamic))
+    for name in wrappers:
+        if not re.search(r'\b(?:LOCAL|GLOBAL)\s+DEFAULT\s+\d+\s+__wrap_'
+                         + name + r'(?:\s|$)', symbols):
+            raise RuntimeError(f'{library}: missing linked __wrap_{name}')
+    if not re.search(r'\bGLOBAL\s+DEFAULT\s+UND\s+' + event + r'(?:\s|$)', dynamic):
+        raise RuntimeError(f'{library}: root event must be strong GLOBAL UND in .dynsym')
+    if not re.search(r'R_X86_64_(?:GLOB_DAT|JUMP_SLOT)\s+\S+\s+'
+                     + event + r'(?:\s|$)', relocations):
+        raise RuntimeError(f'{library}: root event has no dynamic binding relocation')
+    if not re.search(r'\(SONAME\)\s+Library soname: \[' + re.escape(soname) + r'\]', elf_dynamic):
+        raise RuntimeError(f'{library}: unexpected SONAME (expected {soname})')
+    actual_needed = re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', elf_dynamic)
+    if actual_needed != needed:
+        raise RuntimeError(f'{library}: DT_NEEDED changed: {actual_needed}, expected {needed}')
+    for name in heap_bindings:
+        if not re.search(r'\bGLOBAL\s+DEFAULT\s+UND\s+' + name + r'(?:\s|$)', dynamic):
+            raise RuntimeError(f'{library}: missing SDK allocator import {name}')
+        if not re.search(r'R_X86_64_(?:GLOB_DAT|JUMP_SLOT)\s+\S+\s+'
+                         + name + r'(?:\s|$)', relocations):
+            raise RuntimeError(f'{library}: allocator {name} has no interposable binding')
+    if mmap_binding:
+        # Gallium's mmap is DEFINED, not UND. It must still use an
+        # interposable GLOB_DAT: __real_mmap then reaches the host's public
+        # binding rather than Gallium's SDK-private NULL-hook stub.
+        if not re.search(r'\bGLOBAL\s+DEFAULT\s+\d+\s+mmap(?:\s|$)', dynamic):
+            raise RuntimeError(f'{library}: Gallium mmap is not public')
+        if not re.search(r'R_X86_64_GLOB_DAT\s+\S+\s+mmap(?:\s|$)', relocations):
+            raise RuntimeError(f'{library}: Gallium mmap is not interposable')
+        # A defined public mmap and a GOT slot alone do not establish that
+        # Gallium's callers reach the profiling wrapper. Require a caller in
+        # the linked output, not merely the object pulled into every DSO.
+        with subprocess.Popen(['objdump', '-dW', str(library)],
+                              stdout=subprocess.PIPE, text=True) as disassembly:
+            wrapped_calls = sum(bool(re.search(r'\bcallq?\s+.*<__wrap_mmap(?:\+0x[0-9a-f]+)?>', line))
+                                for line in disassembly.stdout)
+            if disassembly.wait():
+                raise RuntimeError(f'{library}: objdump disassembly failed')
+        if not wrapped_calls:
+            raise RuntimeError(f'{library}: no linked Gallium call to __wrap_mmap')
+        print(f'Gallium mmap wrapper caller sites: {wrapped_calls}', flush=True)
+    print(f'profile DSO link audit: {library}', flush=True)
+    for line in elf_dynamic.splitlines():
+        if '(SONAME)' in line or '(NEEDED)' in line:
+            print(line, flush=True)
+    for line in dynamic.splitlines():
+        if any(re.search(r'\s' + re.escape(name) + r'(?:\s|$)', line)
+               for name in (event, *heap_bindings, *(['mmap'] if mmap_binding else []))):
+            print(line, flush=True)
+    for line in relocations.splitlines():
+        if any(re.search(r'\s' + re.escape(name) + r'(?:\s|$)', line)
+               for name in (event, *heap_bindings, *(['mmap'] if mmap_binding else []))):
+            print(line, flush=True)
+    for line in symbols.splitlines():
+        if re.search(r'\s__wrap_(?:malloc|calloc|realloc|free|mmap|munmap)(?:\s|$)', line):
+            print(line, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('target', choices=['tools', 'host', 'host-model', 'ps5', 'prepare', 'headers-ps5'])
     parser.add_argument('--driver', choices=['radv', 'venus', 'lavapipe'], default='radv')
+    parser.add_argument('--profile-dso-alloc', action='store_true',
+                        help='PS5 RADV/Zink only: isolated Mesa DSO allocation-site build')
     args = parser.parse_args()
+    if args.profile_dso_alloc and (args.target != 'ps5' or args.driver != 'radv'):
+        parser.error('--profile-dso-alloc requires ps5 --driver=radv')
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
         raise SystemExit('Run through env/run deps/mesa/build.sh TARGET')
     if args.driver == 'lavapipe':
@@ -140,6 +214,8 @@ def main():
         install_ps5_headers(src, ROOT / 'build/ps5/sysroot')
         return
     env = os.environ.copy()
+    # A caller's inherited environment must not opt production into wrapping.
+    env.pop('PS5WL_MESA_ALLOC_DSO_WRAP', None)
     env.setdefault('CC', 'clang')
     env.setdefault('CXX', 'clang++')
     common = ['-Dgallium-drivers=', '-Dplatforms=', '-Dglx=disabled', '-Degl=disabled',
@@ -156,7 +232,8 @@ def main():
         return
     target = 'host' if args.target == 'host-model' else args.target
     dependencies = ROOT / 'build' / target / 'sysroot'
-    prefix = (BASE / 'host-model/sysroot' if args.target == 'host-model' else
+    prefix = (BASE / 'ps5-alloc-site/sysroot' if args.profile_dso_alloc else
+              BASE / 'host-model/sysroot' if args.target == 'host-model' else
               ROOT / 'build' / target / 'venus' if args.driver == 'venus' else dependencies)
     env.update(PKG_CONFIG_PATH='', PKG_CONFIG_DIR='', PKG_CONFIG_LIBDIR=os.pathsep.join(
         [str(dependencies / 'lib/pkgconfig'), str(dependencies / 'share/pkgconfig')]))
@@ -176,6 +253,12 @@ def main():
         options += ['--cross-file', ROOT / 'build/ps5/cross.ini', '--native-file',
                     ROOT / 'build/ps5/native.ini', '-Dllvm=disabled',
                     '-Dcpp_args=-I' + str(dependencies / 'include')]
+        if args.profile_dso_alloc:
+            # return_address(1) in the linked wrapper needs Mesa callers to
+            # keep a frame chain; no production build option changes.
+            frame = ' -fno-omit-frame-pointer -fno-optimize-sibling-calls'
+            options[-1] += frame
+            options += ['-Dc_args=' + frame.strip()]
         # ELF dependencies of libEGL/libGL (libgallium) and of libgallium
         # (RADV) live beside the compositor under /data/ps5wl. RUNPATH is
         # useful to other ELF loaders, but PS5 SDK rtld ignores it for nested
@@ -202,8 +285,20 @@ def main():
     else:
         drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
-    name = 'host-model' if args.target == 'host-model' else target + '-venus' if args.driver == 'venus' else target
+    name = ('ps5-alloc-site' if args.profile_dso_alloc else
+            'host-model' if args.target == 'host-model' else
+            target + '-venus' if args.driver == 'venus' else target)
     binary = configure(name, src, options, env)
+    if args.profile_dso_alloc:
+        # Do not apply --wrap to the compositor executable or to Meson's
+        # native compiler checks. Inject a PIC object into shared Mesa links
+        # alone. The event remains a strong UND until the root loader binds it.
+        wrapper = binary / 'ps5_alloc_dso_wrap.o'
+        sdk = Path(env.get('PS5_PAYLOAD_SDK', ROOT / '.sdk'))
+        run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC',
+             '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
+             ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
+        env['PS5WL_MESA_ALLOC_DSO_WRAP'] = str(wrapper)
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':
@@ -247,6 +342,22 @@ def main():
                     if not re.search(r'R_X86_64_(?:GLOB_DAT|JUMP_SLOT)\s+\S+\s+'
                                      + re.escape(symbol) + r'(?:\s|$)', relocations):
                         raise RuntimeError(f'{library}: public {symbol} has no interposable GOT/PLT relocation')
+        if args.profile_dso_alloc:
+            sdk_needed = ['libkernel_web.sprx', 'libSceLibcInternal.sprx']
+            gallium_name = gallium_files[0].name
+            heap = ('malloc', 'calloc', 'realloc', 'free')
+            audit_profile_dso(prefix / 'lib/libvulkan.so.1.4.354', 'libvulkan.so.1',
+                              heap, ['libSceAgc.sprx', 'libSceAgcDriver.sprx',
+                                     'libSceVideoOut.sprx', *sdk_needed])
+            audit_profile_dso(gallium_files[0], gallium_name, heap,
+                              ['libvulkan.so.1', *sdk_needed], mmap_binding=True)
+            for file, soname in (
+                    ('libEGL.so.1.0.0', 'libEGL.so.1'),
+                    ('libGL.so.1.2.0', 'libGL.so.1'),
+                    ('libGLESv1_CM.so.1.1.0', 'libGLESv1_CM.so.1'),
+                    ('libGLESv2.so.2.0.0', 'libGLESv2.so.2')):
+                audit_profile_dso(prefix / 'lib' / file, soname, heap,
+                                  [gallium_name, *sdk_needed])
 
 
 if __name__ == '__main__':

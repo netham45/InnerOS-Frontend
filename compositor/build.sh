@@ -95,6 +95,9 @@ if [[ $MODE == ps5 ]]; then
     [[ ${PS5WL_PROFILE:-0} == 0 || ${PS5WL_PROFILE:-0} == 1 ]] ||
         { echo 'PS5WL_PROFILE must be 0 or 1' >&2; exit 2; }
     args+=("-Dprofile=$([[ ${PS5WL_PROFILE:-0} == 1 ]] && echo true || echo false)")
+    [[ ${PS5WL_ALLOC_SITE_PROFILE:-false} == false || ${PS5WL_ALLOC_SITE_PROFILE:-false} == true ]] ||
+        { echo 'PS5WL_ALLOC_SITE_PROFILE must be false or true' >&2; exit 2; }
+    args+=("-Dalloc_site_profile=${PS5WL_ALLOC_SITE_PROFILE:-false}")
     args+=("-Dinput_correlation=${PS5WL_INPUT_CORRELATION:-false}")
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
     if [[ ${PS5WL_SESSION:-false} == true ]]; then

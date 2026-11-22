@@ -385,6 +385,15 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  .flags = WLR_OUTPUT_PRESENT_VSYNC | WLR_OUTPUT_PRESENT_HW_COMPLETION };
  if (b->commit_seq) wlr_output_send_present(&b->output, &event);
  b->commit_seq = 0;
+ /* One cheap process-local peak sample per ~second only after the PS5's
+  * measured ~1.5 GiB pressure threshold. This does not query gpud or VMMAP
+  * on the hot flip path; the full breakdown remains on the 15 s cadence. */
+ if (b->flips % 60 == 0 && b->flips % (60 * 15) != 0) {
+  struct rusage usage = {0};
+  if (getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss >= 1536L * 1024L)
+   ps5log("VideoOut pressure count=%llu rss_peak_kb=%lld",
+    (unsigned long long)b->flips, (long long)usage.ru_maxrss);
+ }
  if (b->flips == 1 || b->flips % (60 * 15) == 0) {
   double elapsed = msg.when.tv_sec - b->first_flip.tv_sec +
    (msg.when.tv_nsec - b->first_flip.tv_nsec) / 1e9;
@@ -394,18 +403,30 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   int gpu_mem_rc = ps5wl_gpud_memory_try_snapshot(&gpu_memory);
   ps5log("VideoOut flip complete count=%llu elapsed=%.3f rate=%.2fHz"
    " rss_rc=%d rss_peak_kb=%lld gpu_mem_rc=%d anon_live=%llu"
-   " mirror_shm_live=%llu venus_host_charged=%llu venus_owned_shm_mapped=%llu"
-   " venus_imported_shm_mapped=%llu pool_live=%llu pool_bytes=%llu backing_live=%llu",
+   " mirror_shm_live=%llu mirror_shadow_anon_live=%llu mirror_pool_live=%llu"
+   " venus_host_charged=%llu venus_owned_shm_mapped=%llu"
+   " venus_imported_shm_mapped=%llu tracked_flexible_map=%llu"
+   " virgl_pool_quarantined=%llu pool_live=%llu pool_bytes=%llu backing_live=%llu"
+   " virgl_ctx_created=%llu virgl_ctx_destroyed=%llu virgl_ctx_live=%llu",
    (unsigned long long)b->flips, elapsed, elapsed > 0 ? (b->flips - 1) / elapsed : 0,
    rss_rc, rss_rc ? -1LL : (long long)usage.ru_maxrss, gpu_mem_rc,
    (unsigned long long)gpu_memory.anon_live,
    (unsigned long long)gpu_memory.mirror_shm_live,
+   (unsigned long long)gpu_memory.mirror_shadow_anon_live,
+   (unsigned long long)gpu_memory.mirror_pool_live,
    (unsigned long long)gpu_memory.venus_host_charged,
    (unsigned long long)gpu_memory.venus_owned_shm_mapped,
    (unsigned long long)gpu_memory.venus_imported_shm_mapped,
+   (unsigned long long)(gpu_memory.anon_live + gpu_memory.mirror_shm_live +
+    gpu_memory.mirror_shadow_anon_live + gpu_memory.venus_owned_shm_mapped +
+    gpu_memory.venus_imported_shm_mapped),
+   (unsigned long long)gpu_memory.virgl_pool_quarantined,
    (unsigned long long)gpu_memory.pool_live,
    (unsigned long long)gpu_memory.pool_bytes,
-   (unsigned long long)gpu_memory.backing_live);
+   (unsigned long long)gpu_memory.backing_live,
+   (unsigned long long)gpu_memory.virgl_contexts_created,
+   (unsigned long long)gpu_memory.virgl_contexts_destroyed,
+   (unsigned long long)gpu_memory.virgl_contexts_live);
   uint64_t status[16] = {0};
   int rc = sceVideoOutGetFlipStatus(b->video, status);
   ps5log("VideoOut GetFlipStatus rc=%#x displayed_marker=%llu expected=%llu",

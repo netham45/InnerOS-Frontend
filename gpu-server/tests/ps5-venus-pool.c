@@ -1,6 +1,6 @@
 /* Host-only fake SDK for the PS5 Venus direct physical pool.
  * Parent verification: cc -std=c11 -Wall -Wextra -Werror -pthread
- *   gpu-server/tests/ps5-venus-pool.c -o /tmp/ps5-venus-pool && /tmp/ps5-venus-pool
+ *   gpu-server/tests/ps5-venus-pool.c -o ~/lkl-kernel/build/winevenus-r4s4l-venus-pool-test && ~/lkl-kernel/build/winevenus-r4s4l-venus-pool-test
  */
 #define _POSIX_C_SOURCE 200809L
 #include "../vtest/ps5_venus_pool.h"
@@ -20,20 +20,12 @@ static int64_t physical;
 static void *mapped;
 static unsigned queries, sdk_allocs, sdk_maps, sdk_unmaps, sdk_releases;
 static int fail_map, fail_unmap, fail_release;
-static unsigned log_allocs, log_exhaustions;
+static unsigned log_exhaustions;
 
 static void test_log(const char *format, ...)
 {
-    if (strstr(format, "venus direct alloc id=")) {
-        log_allocs++;
-        va_list ap;
-        va_start(ap, format);
-        /* A failed allocation must be distinguishable in the log. */
-        char text[256];
-        vsnprintf(text, sizeof(text), format, ap);
-        va_end(ap);
-        if (strstr(text, "status=12")) log_exhaustions++;
-    }
+    if (strstr(format, "venus direct alloc refused"))
+        log_exhaustions++;
 }
 
 int64_t sceKernelGetDirectMemorySize(void) { return 12 * (int64_t)GIB; }
@@ -46,12 +38,15 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t begin, int64_t end, size_t al
     if (begin == 0) {
         assert(end == PS5WL_VENUS_LOW_END && align == PS5WL_VENUS_LEAF);
         *start = 0;
-        *available = low_available - allocated;
+        *available = low_available - (allocated && physical < end ? allocated : 0);
     } else {
-        assert(begin == PS5WL_VENUS_LOW_END && end == 12 * (int64_t)GIB);
-        assert(align == PS5WL_VENUS_GUEST_LEAF);
-        *start = PS5WL_VENUS_LOW_END;
-        *available = upper_available;
+        assert(begin >= PS5WL_VENUS_LOW_END && end == 12 * (int64_t)GIB);
+        assert(align == PS5WL_VENUS_GUEST_LEAF || align == PS5WL_VENUS_LEAF);
+        *start = begin;
+        *available = (size_t)(end - begin) < upper_available ?
+                     (size_t)(end - begin) : upper_available;
+        if (allocated && physical >= begin && physical < end)
+            *available = (size_t)(physical - begin);
     }
     return 0;
 }
@@ -61,8 +56,13 @@ int32_t sceKernelAllocateDirectMemory(int64_t begin, int64_t end, size_t bytes,
 {
     assert(pthread_equal(pthread_self(), owner));
     assert(!allocated && !mapped && type == 12 && align == PS5WL_VENUS_LEAF);
-    assert((size_t)end == low_available && begin == end - (int64_t)bytes);
-    assert(bytes <= low_available - PS5WL_VENUS_RADV_FLOOR - PS5WL_VENUS_VIDEO_MARGIN);
+    assert(begin == end - (int64_t)bytes);
+    if (begin < PS5WL_VENUS_LOW_END) {
+        assert((size_t)end == low_available);
+        assert(bytes <= low_available - PS5WL_VENUS_RADV_FLOOR - PS5WL_VENUS_VIDEO_MARGIN);
+    } else {
+        assert(end == 12 * (int64_t)GIB && begin >= 10 * (int64_t)GIB);
+    }
     sdk_allocs++;
     physical = begin;
     allocated = bytes;
@@ -154,7 +154,7 @@ int main(void)
     struct ps5wl_venus_allocation exhausted = {0};
     assert(ps5wl_venus_alloc(1, 1, &exhausted) == -ENOMEM);
     ps5wl_venus_free(&impossible);
-    assert(log_allocs >= 5 && log_exhaustions >= 1);
+    assert(log_exhaustions >= 1);
     assert(ps5wl_venus_release(true) == -EBUSY);
     assert(ps5wl_venus_unregister(0x1234) == -EBUSY);
     struct ps5wl_venus_allocation stale = b;
@@ -222,6 +222,56 @@ int main(void)
     assert(!allocated && !mapped && !ps5wl_venus_ready());
     fail_map = 0;
     assert(!ps5wl_venus_prepare(64 * MIB, 11 * GIB, test_log));
+    assert(!ps5wl_venus_release(true));
+    /* 8 GiB donor: reserve 512 MiB at the exact TOP, leaving the full
+     * [1,9) GiB guest and [9,11.5) GiB host run. The 512 MiB host map is
+     * sparse; this test touches only 32 MiB for 2048 16 KiB blobs. */
+    assert(!ps5wl_venus_prepare(512 * MIB, 8 * GIB, test_log));
+    assert(physical == 12 * (int64_t)GIB - 512 * MIB);
+    assert(!ps5wl_venus_register(0x89ab));
+    struct ps5wl_venus_allocation blobs[2048] = {{0}};
+    for (size_t i = 0; i < 2048; ++i) {
+        assert(!ps5wl_venus_alloc(PS5WL_VENUS_GRANULE, PS5WL_VENUS_GRANULE,
+                                 &blobs[i]));
+        memset(blobs[i].address, (int)(i & 0xff), PS5WL_VENUS_GRANULE);
+    }
+    assert(!ps5wl_venus_capacity(&length, &free_bytes));
+    assert(length == 512 * MIB &&
+           free_bytes == length - 2048 * PS5WL_VENUS_GRANULE);
+    for (size_t i = 0; i < 2048; i += 2) ps5wl_venus_free(&blobs[i]);
+    for (size_t i = 0; i < 2048; i += 2)
+        assert(!ps5wl_venus_alloc(PS5WL_VENUS_GRANULE, PS5WL_VENUS_GRANULE,
+                                 &blobs[i]));
+    for (size_t i = 0; i < 2048; ++i) ps5wl_venus_free(&blobs[i]);
+    assert(!ps5wl_venus_capacity(&length, &free_bytes) && length == free_bytes);
+    /* Superposition's failing 180 KiB private HOST3D blob needs two
+     * distinct pool ranges: 16 KiB-aligned guest bytes and a private shadow.
+     * 1024 live + 2048 create/unref cycles exercise fragmentation and reuse
+     * without faulting in the 384 MiB reserved VA on this host. */
+    const size_t guest_bytes = 184320;
+    const size_t guest_span = (guest_bytes + PS5WL_VENUS_GRANULE - 1) &
+                              ~(size_t)(PS5WL_VENUS_GRANULE - 1);
+    const size_t physical_span = (guest_span + guest_bytes + PS5WL_VENUS_GRANULE - 1) &
+                                  ~(size_t)(PS5WL_VENUS_GRANULE - 1);
+    struct ps5wl_venus_allocation scene[1024] = {{0}};
+    for (size_t i = 0; i < 1024; ++i) {
+        assert(!ps5wl_venus_alloc(guest_span + guest_bytes, PS5WL_VENUS_GRANULE,
+                                 &scene[i]));
+        assert(scene[i].span == physical_span);
+        *(volatile unsigned char *)scene[i].address = (unsigned char)i;
+        *(volatile unsigned char *)((char *)scene[i].address + guest_span) = (unsigned char)i;
+    }
+    assert(!ps5wl_venus_capacity(&length, &free_bytes));
+    assert(free_bytes == length - 1024 * physical_span);
+    for (size_t i = 0; i < 2048; ++i) {
+        const size_t index = i % 1024;
+        ps5wl_venus_free(&scene[index]);
+        assert(!ps5wl_venus_alloc(guest_span + guest_bytes, PS5WL_VENUS_GRANULE,
+                                 &scene[index]));
+    }
+    for (size_t i = 0; i < 1024; ++i) ps5wl_venus_free(&scene[i]);
+    assert(!ps5wl_venus_capacity(&length, &free_bytes) && length == free_bytes);
+    assert(!ps5wl_venus_unregister(0x89ab));
     assert(!ps5wl_venus_release(true));
     puts("ps5 Venus direct pool fake SDK: PASS");
     return 0;

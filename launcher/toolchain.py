@@ -61,6 +61,7 @@ def main():
         'pinned': pinned,
         'explicit_unpinned_override': override and not pinned,
         'link_build_id': 'md5',
+        'file_prefix_map': '<source-root>=.',
     }
     temporary = args.output.with_name(args.output.name + '.pending')
     temporary.write_text(json.dumps(receipt, sort_keys=True, indent=2) + '\n')

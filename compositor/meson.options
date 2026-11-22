@@ -30,6 +30,8 @@ option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')
 option('profile', type: 'boolean', value: false,
   description: 'Opt-in PS5 native compositor frame/input latency diagnostics; compiled out by default')
+option('alloc_site_profile', type: 'boolean', value: false,
+  description: 'PS5 diagnostic installer only: bounded allocation-site accounting for executable/static relocations; does not cover native DSOs')
 option('input_correlation', type: 'boolean', value: false,
   description: 'PS5 GPU-test session only: log DualSense touch frames and SDK merged-mouse events with a common monotonic poll timestamp')
 option('log_verbose', type: 'boolean', value: false,
