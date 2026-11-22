@@ -51,7 +51,7 @@ flags = subprocess.check_output(['pkg-config', '--static', '--cflags', '--libs',
 libdrm = ROOT / 'build/host/deps/libdrm'
 exe = OUT / 'zc-import-host'
 run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefined', '-DWLR_USE_UNSTABLE',
-    '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(ROOT / 'compositor/src/backend/ps5'),
+    '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(ROOT / 'gpu-server/vtest'), '-I' + str(ROOT / 'compositor/src/backend/ps5'),
     '-I' + str(src / 'include'), '-I' + str(zink / 'include'), '-I' + str(mesa / 'include'),
     ROOT / 'compositor/tests/zc-import-host.c', trampolines, '-o', exe, *shlex.split(flags),
     '-L' + str(zink / 'lib'), '-L' + str(libdrm), '-lEGL', '-lGL', '-ldl', '-lm',

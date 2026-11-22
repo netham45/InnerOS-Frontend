@@ -50,6 +50,7 @@ struct ps5_zc_buffer {
     struct wlr_host_memory_attributes host;
     struct ps5wl_gpud_scanout_ticket *ticket;
     uint64_t handle;
+    bool dumb; /* host.data is gpud's window over guest RAM: gpud owns its mapping */
 };
 
 struct ps5_zc_image {
@@ -83,7 +84,7 @@ static bool zc_buffer_get_host_memory(struct wlr_buffer *base,
 static void zc_buffer_destroy(struct wlr_buffer *base) {
     struct ps5_zc_buffer *buffer = zc_buffer_from(base);
     wlr_buffer_finish(base); /* renderer addons free VkImage/VkMemory first */
-    if (buffer->host.data) {
+    if (buffer->host.data && !buffer->dumb) {
         int rc = sceKernelMunmap(buffer->host.data, buffer->host.size);
         if (rc) {
             /* A live GPU import may still reference these physical pages.
@@ -120,6 +121,40 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
         *error = rc ? rc : EPROTO;
         free(buffer);
         return NULL;
+    }
+    if (ps5_zc_desc_is_dumb(desc)) {
+        /* A dumb (2D) scanout: gpud already mapped the guest's own pixels; the
+         * live ticket must name exactly that window before we sample it. The
+         * ticket (held until our VkImage is gone) keeps the mapping alive. */
+        size_t window_bytes = 0;
+        const void *window = ps5wl_gpud_scanout_window(buffer->ticket, &window_bytes);
+        unsigned dumb_bad = ps5_zc_desc_check_dumb(desc, width, height);
+        if (!dumb_bad && (!window || (uintptr_t)window != (uintptr_t)words64(desc + DESC_PHYS) ||
+                window_bytes != (size_t)words64(desc + DESC_EXTENT)))
+            dumb_bad = 20;
+        if (dumb_bad) {
+            ps5log("zero-copy dumb descriptor refused handle=%llu reason=%u", (unsigned long long)handle, dumb_bad);
+            *error = EINVAL;
+            ps5wl_gpud_scanout_release(buffer->ticket);
+            free(buffer);
+            return NULL;
+        }
+        buffer->dumb = true;
+        /* X variants and alpha variants alike are shown opaque (a scanout). */
+        buffer->host = (struct wlr_host_memory_attributes){
+            .data = (void *)window, .size = window_bytes,
+            .format = desc[DESC_FORMAT] == VK_FORMAT_R8G8B8A8_UNORM ?
+                DRM_FORMAT_XBGR8888 : DRM_FORMAT_XRGB8888,
+            .sampled_image = true,
+            .vk_format = desc[DESC_FORMAT], .vk_usage = desc[DESC_USAGE],
+            .vk_flags = desc[DESC_FLAGS], .vk_tiling = desc[DESC_TILING],
+            .depth = 1, .mip_levels = 1, .array_layers = 1, .samples = 1,
+            .modifier = words64(desc + DESC_MODIFIER),
+            .planes = 1, .plane0_stride = desc[DESC_PLANE0_STRIDE],
+            .plane0_offset = desc[DESC_PLANE0_OFFSET],
+        };
+        wlr_buffer_init(&buffer->base, &zc_buffer_impl, width, height);
+        return &buffer->base;
     }
     unsigned bad = ps5_zc_desc_check(desc, width, height);
     if (bad) {

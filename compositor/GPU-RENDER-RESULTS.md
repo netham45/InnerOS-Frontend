@@ -376,3 +376,13 @@ Human TV checks are recorded in `local://need-user.md`; a port9531 CPU capture
 alone does not establish correct HDMI scanout. E4 and the installed normal
 GPU-default preflight above passed automated acceptance; they do not replace
 the outstanding physical TV/audio/input checks.
+
+## 2D window access (g41, g42)
+
+Windows from RAMMAP (reservation + raw PTEs) cannot be imported by RADV: the SDK's
+GPU grant `sceKernelMprotect(CPU+GPU RW)` returns 0x8002000d (g42 path A) and
+vkAllocateMemory fails with VK_ERROR_INVALID_EXTERNAL_HANDLE (g41). Ordinary SDK
+direct-memory views of the donated runs (g42 path B, hwgl13x, no guest): three
+physically non-adjacent runs back to back, 4 KiB write-back PTEs, mprotect rc 0,
+LINEAR 1920x1080 B8G8R8A8 import with rowPitch 7680 = guest stride, GPU read and
+GPU write of 2,073,600 pixels with 0 mismatches. This is the 2D scanout window.

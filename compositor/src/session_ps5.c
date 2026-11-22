@@ -111,6 +111,7 @@ int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes);
 int ps5wl_session_virgl_enabled(void);
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
 int ps5wl_session_rammap_finish(bool boot_failed);
+int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
@@ -1840,6 +1841,13 @@ static int ps5_boot(void *ctx) {
 			(unsigned)(donation.total >> 20), &guest_ram_bytes);
 		if (!preflight_rc)
 			preflight_rc = ps5wl_session_rammap_begin(guest_ram_bytes);
+		if (!preflight_rc) {
+			/* 2D (dumb) scanouts: SDK views of the donated pages. A refusal
+			 * leaves 0x10A4 at 1 (3D only): 2D shows no output, never a copy. */
+			int dumb_rc = ps5wl_session_dumb_begin(&donation, guest_ram_bytes);
+			if (dumb_rc)
+				wlr_log(WLR_ERROR, "session: 2D scanout windows unavailable rc=%d; 2D clients show no output", dumb_rc);
+		}
 		if (preflight_rc) {
 			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight could not start rc=%d; refusing guest BOOT",
 				preflight_rc);

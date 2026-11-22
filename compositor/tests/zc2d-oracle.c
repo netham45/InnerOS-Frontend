@@ -65,6 +65,9 @@ int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, size_t);
 int64_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelAvailableDirectMemorySize(int64_t, int64_t, size_t, int64_t *, size_t *);
 int32_t sceKernelMunmap(void *, size_t);
+int32_t sceKernelMprotect(void *, size_t, int);
+#define PROT_CPU_GPU_RW 0x33
+#define MAP_FIXED_SDK 0x10
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; LOG("E3 FAIL: " __VA_ARGS__); } \
@@ -97,6 +100,24 @@ static void chunk_free(struct chunk *c) {
         LOG("E3 release phys=%#llx len=%zu rc=%#x", (unsigned long long)c->phys, c->len, rc);
         if (!rc) c->allocated = false;
     }
+}
+
+/* LKL_RAM_PROBE (read-only): how the caller's own VA is mapped: lvl 12 = 4 KiB
+ * PTEs, 21 = 2 MiB leaf, 30 = 1 GiB leaf, 0 = unmapped; pte = the raw entry
+ * (cache bits PWT/PCD/PAT, managed 0x400, NX); phys = the frame it maps. */
+static void probe(const char *tag, void *const *vas, unsigned n) {
+    struct lkl_ctl_ram_args a;
+    memset(&a, 0, sizeof(a));
+    a.size = sizeof(a);
+    a.cmd = LKL_RAM_PROBE;
+    a.count = n;
+    for (unsigned i = 0; i < n; i++) a.ext[i].va = (uint64_t)(uintptr_t)vas[i];
+    int rc = ps5wl_core_ctl(LKL_CTL_RAM, &a);
+    LOG("E3 PROBE %s rc=%d", tag, rc);
+    if (rc) return;
+    for (unsigned i = 0; i < n; i++)
+        LOG("E3 PROBE %s[%u] va=%p lvl=%u pte=%#llx phys=%#llx", tag, i, vas[i], a.lvl[i],
+            (unsigned long long)a.pte[i], (unsigned long long)a.ext[i].len);
 }
 
 static uint32_t pattern(size_t pixel) { return 0xff000000u | (uint32_t)(pixel * 2654435761u >> 8); }
@@ -366,6 +387,10 @@ int main(void) {
     CHECK(run[1].phys != run[0].phys + (int64_t)run[0].len && run[2].phys != run[1].phys + (int64_t)run[1].len,
           "runs are physically non-adjacent");
 
+    {
+        void *vas[3] = {run[0].va, run[1].va, run[2].va};
+        probe("original-direct-memory-view", vas, 3);
+    }
     struct lkl_ctl_ram_args ram;
     memset(&ram, 0, sizeof(ram));
     ram.size = sizeof(ram);
@@ -389,13 +414,14 @@ int main(void) {
     /* Window: a real direct-memory vm entry whose pages the core replaces. */
     const size_t pitch_guess = GUEST_STRIDE;
     const size_t window_len = (pitch_guess * H + GROUP - 1) & ~(size_t)(GROUP - 1);
+    const size_t window_resv = run_len[0] + run_len[1] + run_len[2]; /* experiment B maps all three whole runs */
     /* A RESERVED range (sceKernelReserveVirtualRange, what RADV and the
      * session's RAMMAP windows use): a vm entry with no backing and no PTEs, so
      * strict MAP accepts it and nothing else can land on it. (An anonymous
      * RW mmap is NOT empty on the PS5: it is populated at mmap time, and g39
      * got EEXIST from the core.) */
     void *anon = NULL;
-    int rsv = sceKernelReserveVirtualRange(&anon, window_len, 0, GROUP);
+    int rsv = sceKernelReserveVirtualRange(&anon, window_resv, 0, GROUP);
     CHECK(rsv == 0 && anon && !((uintptr_t)anon & (GROUP - 1)), "reserved window rc=%d %p len=%zu", rsv, anon, window_len);
     if (rsv || !anon) goto done;
     window.va = anon; window.len = window_len; window.mapped = false; window.allocated = false;
@@ -458,7 +484,68 @@ int main(void) {
         if (bad2) goto done;
     }
 
-    if (gpu_test(window.va, window_len)) failures++;
+    {
+        void *vas[3] = {window.va, (uint8_t *)window.va + run_len[0], (uint8_t *)window.va + run_len[0] + run_len[1]};
+        probe("A-rammap-window", vas, 3);
+    }
+    /* A: RAMMAP raw-PTE window. g41: RADV's host-pointer import failed with
+     * INVALID_EXTERNAL_HANDLE, i.e. the GPU grant (sceKernelMprotect GPU RW)
+     * in radv_ps5_memory_grant_gpu refused it (its stderr never reaches the
+     * log). Do the grant here and log the SDK's own rc before RADV repeats it. */
+    {
+        int grc = sceKernelMprotect(window.va, window_len, PROT_CPU_GPU_RW);
+        LOG("E3 A: sceKernelMprotect(window, %zu, CPU+GPU RW) on the RAMMAP window rc=%#x", window_len, grc);
+        int a_fail = gpu_test(window.va, window_len);
+        LOG("E3 A: RADV host-pointer import of the RAMMAP window %s", a_fail ? "FAILED" : "PASSED");
+        if (a_fail) failures++;
+    }
+    {
+        struct lkl_ctl_rammap_args un;
+        memset(&un, 0, sizeof(un));
+        un.size = sizeof(un); un.cmd = LKL_RAMMAP_UNMAP; un.va = (uint64_t)(uintptr_t)window.va;
+        int urc = ps5wl_core_ctl(LKL_CTL_RAMMAP, &un);
+        CHECK(urc == 0, "A: RAMMAP UNMAP rc=%d", urc);
+        if (urc) goto done;
+        mapped_window = false;
+    }
+    /* B: the same donated direct-memory runs as ordinary SDK direct-memory
+     * mappings (the process allocated them; the SDK has their physical
+     * offsets), placed back to back inside the reservation. These are real vm
+     * objects, the kind RADV and the 3D scanout import already use. */
+    {
+        size_t off = 0;
+        unsigned mapped_runs = 0;
+        for (unsigned i = 0; i < 3; i++) {
+            void *at = (uint8_t *)window.va + off;
+            int mrc = sceKernelMapDirectMemory(&at, run_len[i], PROT_CPU_GPU_RW, MAP_FIXED_SDK, run[i].phys, 2u * MIB);
+            LOG("E3 B: SDK MapDirectMemory run%u phys=%#llx len=%zu at=%p rc=%#x", i, (unsigned long long)run[i].phys, run_len[i], at, mrc);
+            CHECK(!mrc && at == (uint8_t *)window.va + off, "B: run %u mapped into the reservation", i);
+            if (mrc || at != (uint8_t *)window.va + off) break;
+            mapped_runs++;
+            off += run_len[i];
+        }
+        if (mapped_runs == 3) {
+            void *vas[3] = {window.va, (uint8_t *)window.va + run_len[0], (uint8_t *)window.va + run_len[0] + run_len[1]};
+            probe("B-sdk-views", vas, 3);
+            volatile uint8_t *w = window.va;
+            size_t marks[] = {0, run_len[0] - 4, run_len[0], run_len[0] + run_len[1] - 4,
+                              run_len[0] + run_len[1], window_len - 4};
+            unsigned bad = 0;
+            for (unsigned i = 0; i < 6; i++) *(volatile uint32_t *)(w + marks[i]) = 0xc3c30000u + i;
+            for (unsigned i = 0; i < 6; i++) if (*(volatile uint32_t *)(w + marks[i]) != 0xc3c30000u + i) bad++;
+            CHECK(bad == 0, "B: CPU markers across the three SDK views (bad=%u)", bad);
+            int grc = sceKernelMprotect(window.va, window_len, PROT_CPU_GPU_RW);
+            LOG("E3 B: sceKernelMprotect(window, %zu, CPU+GPU RW) on the SDK views rc=%#x", window_len, grc);
+            if (!bad && gpu_test(window.va, window_len)) failures++;
+        }
+        size_t at_off = 0;
+        for (unsigned i = 0; i < mapped_runs; i++) {
+            int urc = sceKernelMunmap((uint8_t *)window.va + at_off, run_len[i]);
+            LOG("E3 B: unmap SDK view run%u rc=%#x", i, urc);
+            if (urc) failures++;
+            at_off += run_len[i];
+        }
+    }
 
 done:
     if (mapped_window) {

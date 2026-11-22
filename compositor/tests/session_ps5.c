@@ -27,6 +27,7 @@
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
+#include "ps5wl_donate.h"
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 #include "ps5wl_venus_direct.h"
 int ps5wl_session_venus_release(void);
@@ -178,7 +179,7 @@ int ml_detach(void) { note("ml_detach"); ml_attached = 0; return 0; }
 static int fake_pool_prepared, fake_pool_registered, fake_pool_exported;
 static int fake_pool_booted, fake_pool_drained, fake_pool_core_drop, fake_pool_refuse;
 int ps5wl_venus_prepare(size_t wanted, size_t donation, void (*log)(const char *, ...)) {
-	CHECK(wanted == 256u << 20 && donation == 11ull << 30 && log != NULL &&
+	CHECK(wanted == 512u << 20 && donation == 11ull << 30 && log != NULL &&
 			!fake_pool_prepared, "direct pool prepared before donation from bounded upper GiB budget");
 	if (fake_pool_refuse) { note("VENUS_REFUSED"); return -ENOMEM; }
 	fake_pool_prepared = 1;
@@ -188,7 +189,7 @@ int ps5wl_venus_prepare(size_t wanted, size_t donation, void (*log)(const char *
 int ps5wl_venus_mapping(void **address, size_t *length) {
 	CHECK(fake_pool_prepared, "direct pool mapping follows prepare");
 	*address = (void *)(uintptr_t)0x200000000ull;
-	*length = 256u << 20;
+	*length = 512u << 20;
 	return 0;
 }
 int ps5wl_venus_register(uint64_t handle) {
@@ -205,9 +206,19 @@ int ps5wl_venus_unregister(uint64_t handle) {
 	note("VENUS_UNREGISTER");
 	return 0;
 }
+/* The session's GPU admission ledger and the gpud pool drain it calls (their
+ * real implementations are tested in gpu-server/tests/ps5-gpu-budget.c). */
+static uint64_t fake_budget_held;
+int ps5wl_gpu_budget_reserve(unsigned kind, uint64_t bytes) { (void)kind; fake_budget_held += bytes; return 0; }
+void ps5wl_gpu_budget_release(unsigned kind, uint64_t bytes) {
+	(void)kind;
+	CHECK(bytes <= fake_budget_held, "budget release never exceeds what the session reserved");
+	fake_budget_held -= bytes;
+}
+void ps5wl_gpud_virgl_pool_release_after_halt(void) { }
 int ps5wl_venus_capacity(size_t *length, size_t *free_bytes) {
 	if (!fake_pool_prepared) return -ENODEV;
-	*length = *free_bytes = 256u << 20;
+	*length = *free_bytes = 512u << 20;
 	return 0;
 }
 int ps5wl_venus_release(bool halted) {
@@ -296,6 +307,14 @@ static unsigned boot_ram_mib_seen, boot_gpu_flags_seen;
 /* Fake BOOT publishes guest frame availability then checks the gpud capability
  * before entering the guest. The real RAMMAP worker is tested separately. */
 static int fake_rammap_arm_rc, rammap_begin_calls, rammap_arm_calls;
+static int dumb_begin_calls;
+/* 2D scanout windows: bound with the donation table after the RAMMAP preflight starts, before BOOT. */
+int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes) {
+	dumb_begin_calls++;
+	CHECK(d && d->n && d->donated && guest_ram_bytes && guest_ram_bytes <= d->total &&
+			core_state != LKL_STATE_RUNNING, "2D window adapter bound with the donated extents before BOOT");
+	return 0;
+}
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes) {
 	rammap_begin_calls++;
 	CHECK(guest_ram_bytes && guest_ram_bytes <= donated_bytes &&
@@ -347,7 +366,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				"DMEMPOOL ctl matches core ABI and bound controller");
 		if (a->cmd == LKL_DMEMPOOL_EXPORT) {
 			CHECK(fake_pool_prepared && !fake_pool_exported &&
-					a->va == 0x200000000ull && a->len == 256u << 20 &&
+					a->va == 0x200000000ull && a->len == 512u << 20 &&
 					strstr(trace, "hello(CONTROL|ATTACH|BIND),VENUS_PREPARE,") != NULL &&
 					strstr(trace, "RAM_DONATE") == NULL,
 					"only bound controller exports mapped pool before DONATE/BOOT");

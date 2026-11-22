@@ -35,6 +35,7 @@
 #include <ps5wl_vulkan.h>
 #include "ps5wl_venus_direct.h"
 #include "zc_desc.h"
+#include "ps5_dumb_scanout_wire.h"
 
 #define W 1920u
 #define H 1080u
@@ -132,6 +133,7 @@ static GLuint clear_texture_with_hint(float r, float g, float b, EGLDisplay dpy,
 	return tex;
 }
 
+static const unsigned char *expect_exact; /* when set: every XRGB readback pixel must equal this image */
 static void render_and_check(struct wlr_renderer *gpu, struct wlr_texture *texture,
 		struct wlr_buffer *target, unsigned char expect[3], const char *what) {
 	struct wlr_color_transform *linear = wlr_color_transform_init_linear_to_inverse_eotf(
@@ -154,6 +156,14 @@ static void render_and_check(struct wlr_renderer *gpu, struct wlr_texture *textu
 		.data = pixels, .format = DRM_FORMAT_XRGB8888, .stride = W * 4}));
 	wlr_texture_destroy(readback);
 	size_t bad = 0;
+	if (expect_exact) {
+		for (size_t i = 0; i < (size_t)W * H; i++)
+			for (unsigned c = 0; c < 3; c++)
+				if (pixels[i * 4 + c] != expect_exact[i * 4 + c]) {
+					if (bad < 4) fprintf(stderr, "pixel %zu ch %u got %u want %u\n", i, c, pixels[i * 4 + c], expect_exact[i * 4 + c]);
+					bad++;
+				}
+	} else
 	for (size_t i = 0; i < (size_t)W * H; i++)
 		for (unsigned c = 0; c < 3; c++) {
 			/* XRGB memory order: B, G, R. */
@@ -249,6 +259,79 @@ int main(void) {
 
 	wlr_texture_destroy(texture);
 	wlr_buffer_drop(&buffer->base);
+
+	/* Dumb (2D) scanout: the guest CPU's pixels in a window gpud mapped over guest
+	 * RAM, shown as a LINEAR host-memory image at the guest's stride. The
+	 * descriptor is the one gpud builds (ps5wl_dumb_desc_fill); the host
+	 * attributes are zc_scanout.c's dumb branch; the window address is a plain
+	 * aligned allocation. A non-uniform picture proves the stride, not just a fill. */
+	{
+		const uint32_t stride = W * 4;
+		const size_t window = ((size_t)stride * H + 0x3fff) & ~(size_t)0x3fff;
+		unsigned char *win = NULL, *want = malloc((size_t)W * H * 4);
+		assert(want && posix_memalign((void **)&win, 16384, window) == 0);
+		memset(win, 0x5a, window);
+		for (uint32_t y = 0; y < H; y++)
+			for (uint32_t x = 0; x < W; x++) {
+				unsigned char *px = win + (size_t)y * stride + (size_t)x * 4;
+				px[0] = x & 255; px[1] = y & 255; px[2] = (x + y) & 255; px[3] = 255;
+				memcpy(want + ((size_t)y * W + x) * 4, px, 4);
+			}
+		uint32_t dd[PS5_ZC_DESC_WORDS];
+		ps5wl_dumb_desc_fill(dd, (uint64_t)(uintptr_t)win, window, W, H, stride, 1);
+		unsigned dbad = ps5_zc_desc_check_dumb(dd, W, H);
+		printf("dumb descriptor check reason=%u\n", dbad);
+		assert(dbad == 0 && ps5_zc_desc_is_dumb(dd) && ps5_zc_desc_check(dd, W, H) != 0);
+		uint32_t short_stride[PS5_ZC_DESC_WORDS];
+		memcpy(short_stride, dd, sizeof(dd));
+		short_stride[PS5_ZC_PLANE0_STRIDE] = W * 4 - 4;
+		assert(ps5_zc_desc_check_dumb(short_stride, W, H) != 0);       /* stride below width*4 refused */
+		uint32_t tiny_extent[PS5_ZC_DESC_WORDS];
+		memcpy(tiny_extent, dd, sizeof(dd));
+		tiny_extent[PS5_ZC_EXTENT] = 0x4000; tiny_extent[PS5_ZC_EXTENT + 1] = 0;
+		assert(ps5_zc_desc_check_dumb(tiny_extent, W, H) != 0);        /* window shorter than the picture refused */
+		struct zc_buffer *db = calloc(1, sizeof(*db));
+		assert(db);
+		db->host = (struct wlr_host_memory_attributes){
+			.data = win, .size = window,
+			.format = DRM_FORMAT_XRGB8888, .sampled_image = true,
+			.vk_format = dd[PS5_ZC_FORMAT], .vk_usage = dd[PS5_ZC_USAGE],
+			.vk_flags = dd[PS5_ZC_FLAGS], .vk_tiling = dd[PS5_ZC_TILING],
+			.depth = 1, .mip_levels = 1, .array_layers = 1, .samples = 1,
+			.modifier = ps5_zc_words64(dd + PS5_ZC_MODIFIER), .planes = 1,
+			.plane0_stride = dd[PS5_ZC_PLANE0_STRIDE], .plane0_offset = dd[PS5_ZC_PLANE0_OFFSET],
+		};
+		wlr_buffer_init(&db->base, &zc_impl, W, H);
+		struct wlr_texture *dtex = wlr_texture_from_buffer(gpu, &db->base);
+		printf("wlroots import of the LINEAR dumb window: %s\n", dtex ? "OK" : "REFUSED");
+		assert(dtex);
+		unsigned char *saved = (unsigned char *)expect_exact;
+		expect_exact = want;
+		render_and_check(gpu, dtex, &target->base, NULL, "wlroots samples the guest's CPU-drawn pixels at its stride");
+		/* The guest redraws in place: the same import shows the new frame (no copy, no re-import). */
+		for (uint32_t y = 0; y < H; y++)
+			for (uint32_t x = 0; x < W; x++) {
+				unsigned char *px = win + (size_t)y * stride + (size_t)x * 4;
+				px[0] = (x * 3) & 255; px[1] = (y * 5) & 255; px[2] = (x ^ y) & 255;
+				memcpy(want + ((size_t)y * W + x) * 4, px, 4);
+			}
+		render_and_check(gpu, dtex, &target->base, NULL, "same import shows the guest's next frame");
+		expect_exact = saved;
+		/* A stride the GPU's linear row pitch cannot honor is refused, never repacked. */
+		struct zc_buffer *wrong = calloc(1, sizeof(*wrong));
+		assert(wrong);
+		wrong->host = db->host;
+		wrong->host.plane0_stride = stride + 4;
+		wlr_buffer_init(&wrong->base, &zc_impl, W, H);
+		struct wlr_texture *wtex = wlr_texture_from_buffer(gpu, &wrong->base);
+		printf("wlroots import with a mismatched stride: %s\n", wtex ? "ACCEPTED" : "REFUSED");
+		assert(!wtex);
+		wlr_buffer_drop(&wrong->base);
+		wlr_texture_destroy(dtex);
+		wlr_buffer_drop(&db->base);
+		free(win);
+		free(want);
+	}
 	wlr_buffer_drop(&target->base);
 	void (*release)(void *) = dlsym(RTLD_DEFAULT, "ps5wl_mesa_scanout_release");
 	release(payload.ticket);

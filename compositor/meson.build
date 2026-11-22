@@ -76,7 +76,7 @@ if meson.is_cross_build()
     if get_option('rammap_c') == ''
       error('-Dsession=true needs -Drammap_c from the sealed core stage')
     endif
-    sources += ['src/session_ps5_rammap.c', get_option('rammap_c')]
+    sources += ['src/session_ps5_rammap.c', 'src/session_ps5_dumb.c', get_option('rammap_c')]
     includes += include_directories(fs.parent(get_option('rammap_c')))
     if get_option('alloc_site_profile')
       # --wrap rewrites only references linked into this executable, never

@@ -2,19 +2,23 @@
 # Builds/runs PS5 session host tests with 64 MiB KLEAVES, 3072 MiB windowed KLEAVES, 4096 MiB aligned DMAP (64 MiB reserved), 8192 MiB adaptive DMAP (192 MiB reserved), 12288 MiB aligned DMAP (192 MiB reserved), adaptive 11-of-12 GiB, or no RAM donation.
 # against fakes of the loader library, the sce* direct-memory calls and the core. The sources that live in lkl-kernel (ABI headers, ml_lib.h, ps5/app/*.c)
 # are staged into build/host/session-ps5-inputs first. The default loader header is the one staged for the PS5 session ELF by compositor/tools/stage-session.sh.
-# Env: LKL_TREE (default $HOME/lkl-kernel), ML_LIB_DIR (override staged ml_lib.h location), PS5WL_SESSION_CASE=both|donate|window|dmap|dmap12|adaptive|adaptive8|venus|plain (default both).
+# Env: LKL_TREE (default: the sealed build/ps5/session-inputs; set to use a live lkl-kernel worktree), ML_LIB_DIR (override staged ml_lib.h location), PS5WL_SESSION_CASE=both|donate|window|dmap|dmap12|adaptive|adaptive8|venus|plain (default both).
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 IN=$ROOT/build/host/session-ps5-inputs
 if [ "${PS5WL_BUILD_ENV:-}" != 1 ]; then
-    LKL=${LKL_TREE:-$HOME/lkl-kernel}
     ML=${ML_LIB_DIR:-$ROOT/build/ps5/session-inputs/loader/include}
-    for f in "$LKL/core/include/lkl_core_abi.h" "$LKL/core/include/lkl_bridge_abi.h" "$LKL/ps5/app/ps5wl_donate.c" "$LKL/ps5/app/ps5wl_donate.h" \
-             "$LKL/ps5/app/ps5wl_boot_core.c" "$ML/ml_lib.h"; do
-        [ -f "$f" ] || { echo "missing $f (set LKL_TREE / ML_LIB_DIR)" >&2; exit 2; }
+    # The sealed inputs the session ELF is built from (build/ps5/session-inputs:
+    # core ABI headers of the sealed blob + ps5/app sources), never the live
+    # lkl-kernel worktree, unless LKL_TREE explicitly selects it.
+    if [ -n "${LKL_TREE:-}" ]; then ABI=$LKL_TREE/core/include; APP=$LKL_TREE/ps5/app
+    else ABI=$ROOT/build/ps5/session-inputs/abi; APP=$ROOT/build/ps5/session-inputs/app; fi
+    for f in "$ABI/lkl_core_abi.h" "$ABI/lkl_bridge_abi.h" "$APP/ps5wl_donate.c" "$APP/ps5wl_donate.h" \
+             "$APP/ps5wl_boot_core.c" "$ML/ml_lib.h"; do
+        [ -f "$f" ] || { echo "missing $f (run the session build first, or set LKL_TREE / ML_LIB_DIR)" >&2; exit 2; }
     done
     rm -rf "$IN" && mkdir -p "$IN"
-    cp "$LKL"/core/include/*.h "$LKL"/ps5/app/ps5wl_donate.[ch] "$LKL"/ps5/app/ps5wl_boot_core.c "$ML/ml_lib.h" "$IN/"
+    cp "$ABI"/*.h "$APP"/ps5wl_donate.[ch] "$APP"/ps5wl_boot_core.c "$ML/ml_lib.h" "$IN/"
     exec "$ROOT/env/run" "$0" "$@"
 fi
 B=$ROOT/build/host
