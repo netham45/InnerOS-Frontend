@@ -1,0 +1,74 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -21,7 +21,22 @@
+  * 32-bit buffer lies in the shaders' address window; any other anywhere below
+  * 2^47 (R86-R88). */
+ 
+ uint64_t radv_ps5_allocated_bytes;
++/* Process-wide, across compositor and gpud/Zink VkDevices.  The per-winsys
++ * values used for VK_EXT_memory_budget cannot account for other VkDevices. */
++static uint64_t radv_ps5_allocated_vram_bytes;
++static uint64_t radv_ps5_allocated_gtt_bytes;
++
++void
++ps5wl_radv_memory_snapshot(uint64_t *total, uint64_t *vram, uint64_t *gtt)
++{
++   if (total)
++      *total = p_atomic_read(&radv_ps5_allocated_bytes);
++   if (vram)
++      *vram = p_atomic_read(&radv_ps5_allocated_vram_bytes);
++   if (gtt)
++      *gtt = p_atomic_read(&radv_ps5_allocated_gtt_bytes);
++}
+ 
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+@@ -98,8 +113,11 @@
+    p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+-   if (domain & RADEON_DOMAIN_VRAM)
++   if (domain & RADEON_DOMAIN_VRAM) {
+       p_atomic_add(&ws->allocated_vram, bo->memory.bytes);
+-   else
++      p_atomic_add(&radv_ps5_allocated_vram_bytes, bo->memory.bytes);
++   } else {
+       p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
++      p_atomic_add(&radv_ps5_allocated_gtt_bytes, bo->memory.bytes);
++   }
+ 
+    *out_bo = &bo->base;
+    return VK_SUCCESS;
+@@ -125,8 +143,11 @@
+    p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bo->memory.bytes);
+-   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM)
++   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+-   else
++      p_atomic_add(&radv_ps5_allocated_vram_bytes, -(int64_t)bo->memory.bytes);
++   } else {
+       p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
++      p_atomic_add(&radv_ps5_allocated_gtt_bytes, -(int64_t)bo->memory.bytes);
++   }
+    if (bo->placed)
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+    radv_ps5_memory_free(&bo->memory);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+@@ -31,5 +31,8 @@
+ /* The direct-memory pool, what it has left, and what this driver holds of it,
+  * for VK_EXT_memory_budget. */
+ void radv_ps5_winsys_heap_usage(uint64_t *pool_bytes, uint64_t *available_bytes, uint64_t *driver_bytes);
++/* Low-rate process-wide diagnostic: sum live private BOs across every
++ * VkDevice (the compositor's and gpud/Zink's separate winsyses). */
++void ps5wl_radv_memory_snapshot(uint64_t *total, uint64_t *vram, uint64_t *gtt);
+ 
+ #endif /* RADV_PS5_WINSYS_PUBLIC_H */
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -3,6 +3,7 @@
+ 		vk[A-Z]*;
+ 		vk_icd*;
+ 		dladdr;
++		ps5wl_radv_memory_snapshot;
+ 	local:
+ 		*;
+ };

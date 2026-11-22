@@ -2,6 +2,7 @@
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
 #include <stdint.h>
+#include <pthread.h>
 #include "lkl_core_abi.h"
 #include "backend/ps5/ps5.h"
 #include <wlr/util/log.h>
@@ -17,9 +18,10 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 	unsigned char carry;
 	if (op == LKL_CTL_BOOT) {
 		const struct lkl_ctl_boot_args *boot = args;
-		wlr_log(WLR_INFO, "session: entering core BOOT syscall root_size=%llu ram=%llu",
+		wlr_log(WLR_INFO, "session: entering core BOOT syscall root_size=%llu ram=%llu gpu_flags=%#x thread=%p stack=%p",
 				(unsigned long long)boot->disks[0].size,
-				(unsigned long long)boot->ram_bytes);
+				(unsigned long long)boot->ram_bytes, boot->gpu_flags,
+				(void *)(uintptr_t)pthread_self(), (void *)&boot);
 		ps5_safety_boot_begin();
 	}
 

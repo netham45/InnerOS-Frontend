@@ -34,6 +34,7 @@
 #include <wlr/types/wlr_presentation_time.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
 #include <wlr/types/wlr_relative_pointer_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
@@ -44,6 +45,7 @@
 #include "backend/ps5/keyboard_state.h"
 #include "keyroute.h"
 #include "quitprompt.h"
+#include "guest_pointer.h"
 #include "session.h"
 #include "session_ops.h"
 #ifdef PS5WL_PS5
@@ -64,7 +66,12 @@
 #endif
 #else
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
-#include <wlr/types/wlr_virtual_pointer_v1.h>
+#endif
+
+#ifdef PS5WL_PS5
+#define PS5WL_MARK_CALLBACK(name) PS5_SAFETY_MARK_CALLBACK(name)
+#else
+#define PS5WL_MARK_CALLBACK(name) ((void)0)
 #endif
 
 /* For brevity's sake, struct members are annotated where they are used. */
@@ -129,6 +136,9 @@ struct tinywl_server {
 	struct wl_event_source *guest_log_timer; /* drains the guest's core ring without blocking BOOT's worker */
 	bool session_quit_pending, session_quit_force;
 	bool pad_input_booted; /* set only by the main-loop completion of async BOOT */
+	struct ps5wl_guest_pointer guest_input;
+	struct wl_listener guest_cursor_virtual_pointer;
+	struct wl_list guest_cursor_devices;
 #endif
 	struct ps5wl_quit_prompt *quit_prompt;
 	const char *core_app_id;    /* xdg app_id of the guest's display surface */
@@ -164,6 +174,17 @@ struct tinywl_toplevel {
 	bool fullscreen;
 	struct wlr_box restore_geometry;
 };
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+struct guest_cursor_device {
+	struct wl_list link;
+	struct tinywl_server *server;
+	struct wl_client *client;
+	double x, y; /* last core position, including before its toplevel maps */
+	bool have_position;
+	struct wl_listener motion_absolute;
+	struct wl_listener destroy;
+};
+#endif
 
 struct tinywl_popup {
 	struct wlr_xdg_popup *xdg_popup;
@@ -183,11 +204,13 @@ struct tinywl_keyboard {
 	struct wl_listener destroy;
 };
 
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 static bool is_core_toplevel(const struct tinywl_toplevel *toplevel) {
 	const char *app_id = toplevel->xdg_toplevel->app_id;
 	const char *core_app_id = toplevel->server->core_app_id;
 	return app_id != NULL && core_app_id != NULL && strcmp(app_id, core_app_id) == 0;
 }
+#endif
 
 static struct wlr_keyboard_modifiers delivered_modifiers(struct tinywl_keyboard *keyboard) {
 	struct wlr_keyboard_modifiers mods = {0};
@@ -231,6 +254,7 @@ static void keyboard_discard_release(void *data, uint32_t code) {
 }
 
 static void keyboard_focus_changed(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("keyboard_focus");
 	struct tinywl_server *server = wl_container_of(listener, server, keyboard_focus_change);
 	struct wlr_seat_keyboard_focus_change_event *event = data;
 	if (event->old_surface == event->new_surface) return;
@@ -313,6 +337,7 @@ static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 
 static void keyboard_handle_modifiers(
 		struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("keyboard_modifiers");
 	/* This event is raised when a modifier key, such as shift or alt, is
 	 * pressed. We simply communicate this to the client. */
 	struct tinywl_keyboard *keyboard =
@@ -365,15 +390,18 @@ static void server_quit(struct tinywl_server *server, bool force) {
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 static int guest_log_tick(void *data) {
+	struct ps5_safety_marker marker = ps5_safety_marker_enter("guest_log_tick");
 	struct tinywl_server *server = data;
 	if (server->session != NULL && ps5wl_session_log_ready())
-		ps5wl_session_log_poll();
+		ps5wl_session_diag_request();
 	if (server->guest_log_timer != NULL)
 		wl_event_source_timer_update(server->guest_log_timer, 1000);
+	ps5_safety_marker_leave(marker);
 	return 0;
 }
 #endif
 static void session_done(void *data, bool clean) {
+	PS5WL_MARK_CALLBACK("session_done");
 	struct tinywl_server *server = data;
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -382,6 +410,7 @@ static void session_done(void *data, bool clean) {
 		wl_event_source_remove(server->guest_log_timer);
 		server->guest_log_timer = NULL;
 	}
+	ps5wl_session_diag_cleanup();
 #endif
 	wlr_log(WLR_INFO, "guest session ended (%s); leaving the compositor", clean ? "clean" : "with errors");
 #ifdef PS5WL_PS5
@@ -394,7 +423,12 @@ static void session_done(void *data, bool clean) {
 }
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+static void guest_cursor_reenter(struct tinywl_server *server);
+#endif
+
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 static void session_start_finished(void *data, int result) {
+	struct ps5_safety_marker marker = ps5_safety_marker_enter("session_start_finished");
 	struct tinywl_server *server = data;
 	struct ps5wl_session_start_job *job = server->session_start_job;
 	server->session_start_job = NULL;
@@ -404,11 +438,18 @@ static void session_start_finished(void *data, int result) {
 		wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
 		ps5wl_session_destroy(server->session);
 		server->session = NULL;
+		if (server->guest_log_timer != NULL) {
+			wl_event_source_remove(server->guest_log_timer);
+			server->guest_log_timer = NULL;
+		}
+		ps5wl_session_diag_cleanup();
 	}
 	if (result == 0 && server->session != NULL)
 		server->pad_input_booted = true;
 	if (result == 0 && server->session != NULL)
 		ps5wl_session_log_booted();
+	if (result == 0 && server->session != NULL)
+		guest_cursor_reenter(server);
 	if (deferred_exit) {
 		wlr_log(WLR_ERROR, "guest session startup deadline reached; halting after BOOT worker returned");
 		if (server->session != NULL)
@@ -418,14 +459,17 @@ static void session_start_finished(void *data, int result) {
 			wl_display_terminate(server->wl_display);
 			ps5log("wl_display_terminate request returned (deferred BOOT deadline)");
 		}
+		ps5_safety_marker_leave(marker);
 		return;
 	}
 	if (server->session_quit_pending) {
 		server_quit(server, server->session_quit_force);
+		ps5_safety_marker_leave(marker);
 		return;
 	}
 	/* No native client autostart races the loader's stock-vector snapshot. */
 	ps5_autostart();
+	ps5_safety_marker_leave(marker);
 }
 #endif
 
@@ -437,6 +481,10 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 	wlr_log(WLR_INFO, "quit prompt shown");
 	keyboard_release_all(server);
 	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	wlr_seat_pointer_clear_focus(server->seat); /* the prompt, not the guest, owns pointer focus */
+	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+#endif
 }
 
 #ifdef PS5WL_PS5   /* the DualSense hooks (backend/ps5/input.c) */
@@ -447,6 +495,7 @@ static bool quit_prompt_modal(void *data) {
 }
 
 static void quit_prompt_request(void *data) {
+	PS5WL_MARK_CALLBACK("quit_prompt_request");
 	struct tinywl_server *server = data;
 
 	/* Options+Share while the prompt is open is the same as confirming it; while powering off it forces the HALT. */
@@ -469,6 +518,23 @@ static bool focused_is_core(struct tinywl_server *server) {
 	toplevel = wlr_xdg_toplevel_try_from_wlr_surface(focused);
 	return toplevel != NULL && toplevel->app_id != NULL && strcmp(toplevel->app_id, server->core_app_id) == 0;
 }
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+static struct tinywl_toplevel *guest_core_toplevel(struct tinywl_server *server) {
+	struct tinywl_toplevel *toplevel;
+	wl_list_for_each(toplevel, &server->toplevels, link)
+		if (is_core_toplevel(toplevel))
+			return toplevel;
+	return NULL;
+}
+
+static bool guest_cursor_owned(struct tinywl_server *server) {
+	return server->pad_input_booted && server->session != NULL &&
+		ps5wl_session_state(server->session) == PS5WL_SESSION_RUNNING &&
+		!quit_prompt_modal(server) && focused_is_core(server) &&
+		guest_core_toplevel(server) != NULL;
+}
+
+#endif
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 static bool ps5_pad_guest_ready(void *data) {
@@ -480,6 +546,7 @@ static bool ps5_pad_guest_ready(void *data) {
 
 static int ps5_pad_guest_input(void *data, unsigned kind,
 		const struct ps5wl_pad_event *events, unsigned count) {
+	PS5WL_MARK_CALLBACK("pad_guest_input");
 	struct tinywl_server *server = data;
 	if (!server->pad_input_booted || server->session == NULL ||
 			ps5wl_session_state(server->session) != PS5WL_SESSION_RUNNING)
@@ -503,6 +570,7 @@ static uint32_t delivered_key_mods(struct tinywl_keyboard *keyboard) {
 
 static void keyboard_handle_key(
 		struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("keyboard_key");
 	/* This event is raised when a key is pressed or released. */
 	struct tinywl_keyboard *keyboard =
 		wl_container_of(listener, keyboard, key);
@@ -536,6 +604,9 @@ static void keyboard_handle_key(
 			} else if (answer == PS5WL_PROMPT_CANCEL) {
 				wlr_log(WLR_INFO, "quit prompt cancelled");
 				ps5wl_quit_prompt_hide(server->quit_prompt);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+				guest_cursor_reenter(server);
+#endif
 			}
 		}
 		/* An answer may hide the modal; its key still belongs to the prompt. */
@@ -573,7 +644,7 @@ static void keyboard_handle_key(
 			}
 		}
 	}
-#ifdef PS5WL_PS5
+#if defined(PS5WL_PS5) && PS5WL_LOG_VERBOSE
 	if ((event->keycode == 60 || event->keycode == 99) &&
 			(modifiers & WLR_MODIFIER_ALT))
 		ps5log("input route Alt+%s evdev=%u state=%u handled=%u guest_focus=%u",
@@ -594,6 +665,7 @@ static void keyboard_handle_key(
 }
 
 static void keyboard_handle_destroy(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("keyboard_destroy");
 	/* This event is raised by the keyboard base wlr_input_device to signal
 	 * the destruction of the wlr_keyboard. It will no longer receive events
 	 * and should be destroyed.
@@ -701,6 +773,7 @@ static void server_new_pointer(struct tinywl_server *server,
 }
 
 static void server_new_input(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("new_input");
 	(void)data;
 	/* This event is raised by the backend when a new input device becomes
 	 * available. */
@@ -728,6 +801,7 @@ static void server_new_input(struct wl_listener *listener, void *data) {
 }
 
 static void seat_request_cursor(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("seat_set_cursor");
 	struct tinywl_server *server = wl_container_of(
 			listener, server, request_cursor);
 	/* This event is raised by the seat when a client provides a cursor image */
@@ -749,6 +823,7 @@ static void seat_request_cursor(struct wl_listener *listener, void *data) {
 /* ---- pointer constraints: at most one active constraint, the one of the surface that has pointer focus ---- */
 
 static void constraint_destroyed(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("constraint_destroy");
 	struct tinywl_server *server = wl_container_of(listener, server, constraint_destroy);
 
 	(void)data;
@@ -785,6 +860,7 @@ static void constraint_follow_focus(struct tinywl_server *server, struct wlr_sur
 }
 
 static void server_new_constraint(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("new_constraint");
 	struct tinywl_server *server = wl_container_of(listener, server, new_constraint);
 	struct wlr_pointer_constraint_v1 *constraint = data;
 
@@ -836,6 +912,7 @@ static void constrain_delta(struct tinywl_server *server, double *dx, double *dy
 }
 
 static void seat_pointer_focus_change(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("pointer_focus");
 	struct tinywl_server *server = wl_container_of(
 			listener, server, pointer_focus_change);
 	/* This event is raised when the pointer focus is changed, including when the
@@ -843,12 +920,18 @@ static void seat_pointer_focus_change(struct wl_listener *listener, void *data) 
 	 * is NULL */
 	struct wlr_seat_pointer_focus_change_event *event = data;
 	if (event->new_surface == NULL) {
-		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+		if (guest_cursor_owned(server))
+			wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
+		else
+#endif
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	}
 	constraint_follow_focus(server, event->new_surface);
 }
 
 static void seat_request_set_selection(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("seat_selection");
 	/* This event is raised by the seat when a client wants to set the selection,
 	 * usually when the user copies something. wlroots allows compositors to
 	 * ignore such requests if they so choose, but in tinywl we always honor
@@ -995,7 +1078,54 @@ static void process_cursor_motion(struct tinywl_server *server, uint32_t time) {
 	}
 }
 
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+/* Native input goes to the guest's wl_pointer; only the guest's virtual
+ * pointer moves the visible cursor. Neither direction echoes into the other. */
+static void guest_native_pointer_motion(struct tinywl_server *server, uint32_t time) {
+	struct tinywl_toplevel *guest = guest_core_toplevel(server);
+	int left, top;
+	if (guest == NULL || !server->guest_input.initialized ||
+			!wlr_scene_node_coords(&guest->scene_tree->node, &left, &top))
+		return;
+	double sx = server->guest_input.x - left;
+	double sy = server->guest_input.y - top;
+	struct wlr_surface *surface = guest->xdg_toplevel->base->surface;
+	wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
+	wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+}
+
+static void guest_cursor_reenter(struct tinywl_server *server) {
+	if (!guest_cursor_owned(server))
+		return;
+	struct wlr_box box;
+	wlr_output_layout_get_box(server->output_layout, NULL, &box);
+	/* The core can send its initial position before the xdg surface maps. */
+	struct tinywl_toplevel *guest = guest_core_toplevel(server);
+	struct guest_cursor_device *device;
+	wl_list_for_each(device, &server->guest_cursor_devices, link) {
+		if (device->have_position && wl_resource_get_client(
+				guest->xdg_toplevel->base->surface->resource) == device->client) {
+			wlr_cursor_warp_absolute(server->cursor, NULL, device->x, device->y);
+			ps5wl_guest_pointer_set(&server->guest_input, server->cursor->x,
+				server->cursor->y, box.x, box.y, box.width, box.height);
+			break;
+		}
+	}
+	if (!server->guest_input.initialized)
+		ps5wl_guest_pointer_set(&server->guest_input, server->cursor->x,
+			server->cursor->y, box.x, box.y, box.width, box.height);
+	/* The core needs wl_pointer.enter's serial to set its ARGB cursor image.
+	 * Never synthesize a motion event from its own virtual cursor position. */
+	wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
+	int left, top;
+	if (wlr_scene_node_coords(&guest->scene_tree->node, &left, &top))
+		wlr_seat_pointer_notify_enter(server->seat, guest->xdg_toplevel->base->surface,
+			server->guest_input.x - left, server->guest_input.y - top);
+}
+#endif
+
 static void server_cursor_motion(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("cursor_motion");
 	/* This event is forwarded by the cursor when a pointer emits a _relative_
 	 * pointer motion event (i.e. a delta) */
 	struct tinywl_server *server =
@@ -1010,6 +1140,19 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 
 	wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer, server->seat,
 			(uint64_t)event->time_msec * 1000, dx, dy, event->unaccel_dx, event->unaccel_dy);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (guest_cursor_owned(server)) {
+		struct wlr_box box;
+		wlr_output_layout_get_box(server->output_layout, NULL, &box);
+		if (!server->guest_input.initialized)
+			ps5wl_guest_pointer_set(&server->guest_input, server->cursor->x,
+				server->cursor->y, box.x, box.y, box.width, box.height);
+		ps5wl_guest_pointer_move(&server->guest_input, dx, dy,
+			box.x, box.y, box.width, box.height);
+		guest_native_pointer_motion(server, event->time_msec);
+		return;
+	}
+#endif
 	constrain_delta(server, &dx, &dy);
 	if (dx == 0 && dy == 0 && server->active_constraint != NULL) {
 		return;         /* locked, or pinned at the edge of the confinement region: the cursor and the client's motion stay where they are */
@@ -1020,6 +1163,7 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 
 static void server_cursor_motion_absolute(
 		struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("cursor_motion_absolute");
 	/* This event is forwarded by the cursor when a pointer emits an _absolute_
 	 * motion event, from 0..1 on each axis. This happens, for example, when
 	 * wlroots is running under a Wayland window rather than KMS+DRM, and you
@@ -1032,12 +1176,24 @@ static void server_cursor_motion_absolute(
 	if (server->active_constraint != NULL && server->active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
 		return;         /* a locked pointer does not move (absolute devices have no relative motion to report) */
 	}
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (guest_cursor_owned(server)) {
+		struct wlr_box box;
+		wlr_output_layout_get_box(server->output_layout, NULL, &box);
+		ps5wl_guest_pointer_set(&server->guest_input,
+			box.x + event->x * box.width, box.y + event->y * box.height,
+			box.x, box.y, box.width, box.height);
+		guest_native_pointer_motion(server, event->time_msec);
+		return;
+	}
+#endif
 	wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x,
 		event->y);
 	process_cursor_motion(server, event->time_msec);
 }
 
 static void server_cursor_button(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("cursor_button");
 	/* This event is forwarded by the cursor when a pointer emits a button
 	 * event. */
 	struct tinywl_server *server =
@@ -1060,6 +1216,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 }
 
 static void server_cursor_axis(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("cursor_axis");
 	/* This event is forwarded by the cursor when a pointer emits an axis event,
 	 * for example when you move the scroll wheel. */
 	struct tinywl_server *server =
@@ -1072,6 +1229,7 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 }
 
 static void server_cursor_frame(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("cursor_frame");
 	/* This event is forwarded by the cursor when a pointer emits an frame
 	 * event. Frame events are sent after regular pointer events to group
 	 * multiple events together. For instance, two axis events may happen at the
@@ -1083,6 +1241,9 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
 }
 
 static void output_frame(struct wl_listener *listener, void *data) {
+#ifdef PS5WL_PS5
+	struct ps5_safety_marker marker = ps5_safety_marker_enter("output_frame");
+#endif
 	/* This function is called every time an output is ready to display a frame,
 	 * generally at the output's refresh rate (e.g. 60Hz). */
 	struct tinywl_output *output = wl_container_of(listener, output, frame);
@@ -1127,7 +1288,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	if (cpu_clock_valid) {
 		cpu_ns += (cpu_end.tv_sec - cpu_begin.tv_sec) * UINT64_C(1000000000) +
 			cpu_end.tv_nsec - cpu_begin.tv_nsec;
-		if (++frames % 120 == 0) ps5log("composition_cpu frames=%llu ns_per_frame=%llu",
+		if (++frames % (60 * 15) == 0) ps5log("composition_cpu frames=%llu ns_per_frame=%llu",
 			(unsigned long long)frames, (unsigned long long)(cpu_ns / frames));
 	} else if (!clock_failure_logged) {
 		clock_failure_logged = true;
@@ -1141,9 +1302,13 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	ps5_guest_clock_from_host_timespec(&now);
 #endif
 	wlr_scene_output_send_frame_done(scene_output, &now);
+#ifdef PS5WL_PS5
+	ps5_safety_marker_leave(marker);
+#endif
 }
 
 static void output_request_state(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("output_request_state");
 	/* This function is called when the backend requests a new state for
 	 * the output. For example, Wayland and X11 backends request a new mode
 	 * when the output window is resized. */
@@ -1153,6 +1318,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 }
 
 static void output_destroy(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("output_destroy");
 	struct tinywl_output *output = wl_container_of(listener, output, destroy);
 
 	wl_list_remove(&output->frame.link);
@@ -1163,6 +1329,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 }
 
 static void server_new_output(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("new_output");
 	/* This event is raised by the backend when a new output (aka a display or
 	 * monitor) becomes available. */
 	struct tinywl_server *server =
@@ -1244,6 +1411,9 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel);
 
 static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
+#ifdef PS5WL_PS5
+	struct ps5_safety_marker marker = ps5_safety_marker_enter("xdg_toplevel_map");
+#endif
 	/* Called when the surface is mapped, or ready to display on-screen. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, map);
 
@@ -1253,9 +1423,17 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		apply_xdg_toplevel_fullscreen(toplevel);
 #endif
 	focus_toplevel(toplevel);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (is_core_toplevel(toplevel))
+		guest_cursor_reenter(toplevel->server);
+#endif
+#ifdef PS5WL_PS5
+	ps5_safety_marker_leave(marker);
+#endif
 }
 
 static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_toplevel_unmap");
 	/* Called when the surface is unmapped, and should no longer be shown. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, unmap);
 
@@ -1264,10 +1442,20 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 		reset_cursor_mode(toplevel->server);
 	}
 
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (is_core_toplevel(toplevel)) {
+		toplevel->server->guest_input.initialized = false;
+		wlr_cursor_set_xcursor(toplevel->server->cursor,
+			toplevel->server->cursor_mgr, "default");
+	}
+#endif
 	wl_list_remove(&toplevel->link);
 }
 
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
+#ifdef PS5WL_PS5
+	struct ps5_safety_marker marker = ps5_safety_marker_enter("xdg_toplevel_commit");
+#endif
 	/* Called when a new surface state is committed. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
 
@@ -1286,7 +1474,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		wlr_log(WLR_INFO, "xdg toplevel initial commit app_id=%s",
 			toplevel->xdg_toplevel->app_id ? toplevel->xdg_toplevel->app_id : "(unset)");
 	} else if (toplevel->xdg_toplevel->base->surface->current.buffer) {
-		if (++toplevel->commits == 1 || toplevel->commits % 120 == 0) {
+		if (++toplevel->commits == 1 || toplevel->commits % (60 * 15) == 0) {
 			wlr_log(WLR_INFO, "client surface committed %dx%d count=%u app_id=%s title=%s",
 				toplevel->xdg_toplevel->base->surface->current.width,
 				toplevel->xdg_toplevel->base->surface->current.height,
@@ -1307,9 +1495,13 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		}
 #endif
 	}
+#ifdef PS5WL_PS5
+	ps5_safety_marker_leave(marker);
+#endif
 }
 
 static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_toplevel_destroy");
 	/* Called when the xdg_toplevel is destroyed. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, destroy);
 
@@ -1358,6 +1550,7 @@ static void begin_interactive(struct tinywl_toplevel *toplevel,
 
 static void xdg_toplevel_request_move(
 		struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_request_move");
 	/* This event is raised when a client would like to begin an interactive
 	 * move, typically because the user clicked on their client-side
 	 * decorations. Note that a more sophisticated compositor should check the
@@ -1369,6 +1562,7 @@ static void xdg_toplevel_request_move(
 
 static void xdg_toplevel_request_resize(
 		struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_request_resize");
 	/* This event is raised when a client would like to begin an interactive
 	 * resize, typically because the user clicked on their client-side
 	 * decorations. Note that a more sophisticated compositor should check the
@@ -1381,6 +1575,7 @@ static void xdg_toplevel_request_resize(
 
 static void xdg_toplevel_request_maximize(
 		struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_request_maximize");
 	/* This event is raised when a client would like to maximize itself,
 	 * typically because the user clicked on the maximize button on client-side
 	 * decorations. tinywl doesn't support maximization, but to conform to
@@ -1429,6 +1624,7 @@ static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel) {
 
 static void xdg_toplevel_request_fullscreen(
 		struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_request_fullscreen");
 	struct tinywl_toplevel *toplevel =
 		wl_container_of(listener, toplevel, request_fullscreen);
 	(void)data;
@@ -1439,6 +1635,7 @@ static void xdg_toplevel_request_fullscreen(
 }
 
 static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("new_xdg_toplevel");
 	/* This event is raised when a client creates a new toplevel (application window). */
 	struct tinywl_server *server = wl_container_of(listener, server, new_xdg_toplevel);
 	struct wlr_xdg_toplevel *xdg_toplevel = data;
@@ -1475,6 +1672,7 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 }
 
 static void xdg_popup_commit(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_popup_commit");
 	/* Called when a new surface state is committed. */
 	struct tinywl_popup *popup = wl_container_of(listener, popup, commit);
 
@@ -1489,6 +1687,7 @@ static void xdg_popup_commit(struct wl_listener *listener, void *data) {
 }
 
 static void xdg_popup_destroy(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("xdg_popup_destroy");
 	/* Called when the xdg_popup is destroyed. */
 	struct tinywl_popup *popup = wl_container_of(listener, popup, destroy);
 
@@ -1499,6 +1698,7 @@ static void xdg_popup_destroy(struct wl_listener *listener, void *data) {
 }
 
 static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("new_xdg_popup");
 	/* This event is raised when a client creates a new popup. */
 	struct wlr_xdg_popup *xdg_popup = data;
 
@@ -1525,6 +1725,7 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 /* SIGINT/SIGTERM are a deliberate request from outside (no prompt): end the guest session first, and a second signal while it
  * is powering off forces the HALT. */
 static int terminate_display(int signal_number, void *data) {
+	PS5WL_MARK_CALLBACK("terminate_signal");
 	struct tinywl_server *server = data;
 
 #ifdef PS5WL_PS5
@@ -1539,6 +1740,7 @@ static int terminate_display(int signal_number, void *data) {
 #ifdef PS5WL_PS5
 #if PS5WL_TEST_SECONDS > 0
 static int terminate_validation(void *data) {
+	PS5WL_MARK_CALLBACK("terminate_validation");
 	ps5log("bounded hardware validation timeout; wl_display_terminate request begin");
 	wl_display_terminate(data);
 	ps5log("wl_display_terminate request returned (validation)");
@@ -1555,12 +1757,16 @@ static void payload_log(enum wlr_log_importance importance, const char *fmt, va_
 #ifdef PS5WL_PS5
 /* wlr_linux_dmabuf_v1_create_host_memory() callback: the guest's GPU work on this object must be finished before its pages are read. */
 static int ps5_dmabuf_wait_idle(int fd, void *data) {
+	PS5WL_MARK_CALLBACK("dmabuf_wait_idle");
 	(void)data;
 	int result = ps5wl_gpud_wait_resource_idle(fd, 200);
 	return result == -ETIMEDOUT ? -1 : 0;   /* not a gpud resource (EBADF is a bad descriptor, not a failure of the wait) */
 }
 #endif
 static bool gpud_started;
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+extern int ps5wl_session_venus_release(void);
+#endif
 static void stop_gpu_daemon(void) {
 	if (!gpud_started) return;
 	gpud_started = false;
@@ -1578,6 +1784,69 @@ static void stop_gpu_daemon(void) {
 		ps5log_flush_wait(250);
 		ps5_process_exit(1);
 	}
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+	if (result != 0) {
+		ps5log("gpud drain failed rc=%d: preserving Venus direct pool until native exit", result);
+		ps5log_flush_wait(250);
+		ps5_process_exit(1);
+	}
+	int pool_rc = ps5wl_session_venus_release();
+	ps5log("venus direct pool release after HALT and gpud drain rc=%d", pool_rc);
+	if (pool_rc) {
+		ps5log_flush_wait(250);
+		ps5_process_exit(1);
+	}
+#endif
+}
+#endif
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+static void guest_cursor_device_destroy(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("guest_vptr_destroy");
+	struct guest_cursor_device *device = wl_container_of(listener, device, destroy);
+	(void)data;
+	wl_list_remove(&device->motion_absolute.link);
+	wl_list_remove(&device->destroy.link);
+	wl_list_remove(&device->link);
+	free(device);
+}
+
+static void guest_cursor_device_motion_absolute(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("guest_vptr_motion");
+	struct guest_cursor_device *device = wl_container_of(listener, device, motion_absolute);
+	struct wlr_pointer_motion_absolute_event *event = data;
+	struct tinywl_server *server = device->server;
+	device->x = event->x;
+	device->y = event->y;
+	device->have_position = true;
+	struct tinywl_toplevel *guest = guest_core_toplevel(server);
+	if (!guest_cursor_owned(server) || guest == NULL ||
+			wl_resource_get_client(guest->xdg_toplevel->base->surface->resource) != device->client)
+		return;
+	/* Guest cursor feedback is visual only. Its MOVE_CURSOR can lag several
+	 * native mouse samples; copying that old position into guest_input would
+	 * discard their accumulated deltas and resist fast mouse movement. */
+	wlr_cursor_warp_absolute(server->cursor, NULL, event->x, event->y);
+}
+
+static void guest_cursor_virtual_pointer_created(struct wl_listener *listener, void *data) {
+	PS5WL_MARK_CALLBACK("guest_vptr_create");
+	struct tinywl_server *server = wl_container_of(listener, server, guest_cursor_virtual_pointer);
+	struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+	if (event->suggested_seat != NULL && event->suggested_seat != server->seat)
+		return;
+	struct guest_cursor_device *device = calloc(1, sizeof(*device));
+	if (device == NULL)
+		return;
+	device->server = server;
+	device->client = wl_resource_get_client(event->new_pointer->resource);
+	device->motion_absolute.notify = guest_cursor_device_motion_absolute;
+	wl_signal_add(&event->new_pointer->pointer.events.motion_absolute,
+		&device->motion_absolute);
+	device->destroy.notify = guest_cursor_device_destroy;
+	wl_signal_add(&event->new_pointer->pointer.base.events.destroy, &device->destroy);
+	wl_list_insert(&server->guest_cursor_devices, &device->link);
+	ps5log("guest-cursor: virtual pointer registered client=%p seat=%p",
+		(void *)device->client, (void *)event->suggested_seat);
 }
 #endif
 #else
@@ -1745,7 +2014,9 @@ static int compositor_main(int argc, char *argv[]) {
 	}
 	ps5log("VIDEOOUT_ONLY running %ds; no clients, input or renderer", PS5WL_TEST_SECONDS);
 	ps5log("VIDEOOUT_ONLY wl_display_run begin");
+	struct ps5_safety_marker validation_eventloop_marker = ps5_safety_marker_enter("wl_display_dispatch");
 	wl_display_run(server.wl_display);
+	ps5_safety_marker_leave(validation_eventloop_marker);
 	ps5log("VIDEOOUT_ONLY wl_display_run returned; VideoOut teardown begin");
 	destroy_backend(server.backend);
 	ps5log("VIDEOOUT_ONLY VideoOut teardown end");
@@ -1953,6 +2224,18 @@ static int compositor_main(int argc, char *argv[]) {
 	wl_signal_add(&vkeyboard->events.new_virtual_keyboard, &server.virtual_keyboard);
 	server.virtual_pointer.notify = virtual_pointer_created;
 	wl_signal_add(&vpointer->events.new_virtual_pointer, &server.virtual_pointer);
+#elif defined(PS5WL_SESSION) && PS5WL_SESSION
+	wl_list_init(&server.guest_cursor_devices);
+	struct wlr_virtual_pointer_manager_v1 *guest_vpointer =
+		wlr_virtual_pointer_manager_v1_create(server.wl_display);
+	if (guest_vpointer == NULL) {
+		ps5log("guest-cursor: cannot advertise virtual pointer manager");
+		destroy_backend(server.backend);
+		return 1;
+	}
+	server.guest_cursor_virtual_pointer.notify = guest_cursor_virtual_pointer_created;
+	wl_signal_add(&guest_vpointer->events.new_virtual_pointer,
+		&server.guest_cursor_virtual_pointer);
 #endif
 
 	/* Add a Unix socket to the Wayland display. */
@@ -2013,7 +2296,14 @@ setenv("WAYLAND_DISPLAY", socket, true);
 			exit_status = 1;
 			goto native_virgl_refusal;
 		}
-		ps5log("hardware GL preflight passed; guest BOOT permitted");
+		int pool_rc = ps5wl_gpud_prepare_virgl_staging_pool();
+		if (pool_rc) {
+			ps5log("fatal: stage=virgl_staging_pool errno=%d rc=%d; refusing guest BOOT before attach/donation",
+				-pool_rc, pool_rc);
+			exit_status = 1;
+			goto native_virgl_refusal;
+		}
+		ps5log("hardware GL preflight passed; virgl staging pool prepared before session attach/donation; guest BOOT permitted");
 	}
 #endif
 	/* The guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect).  No ops configured =
@@ -2025,31 +2315,40 @@ setenv("WAYLAND_DISPLAY", socket, true);
 			wlr_log(WLR_ERROR, "guest session unavailable; running as a plain compositor");
 		} else {
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-			/* The worker alone touches session state until completion; the
-			 * Wayland loop starts immediately and keeps VideoOut heartbeating.
-			 * The cold-boot lease covers the 15-minute desktop validation;
-			 * the independent 3-second main-loop stall watchdog stays live. */
-			server.guest_log_timer = wl_event_loop_add_timer(loop, guest_log_tick, &server);
-			if (server.guest_log_timer == NULL ||
-					wl_event_source_timer_update(server.guest_log_timer, 1000) < 0) {
-				wlr_log(WLR_ERROR, "guest-console: cannot start pre-BOOT ring drain");
-				if (server.guest_log_timer != NULL) {
-					wl_event_source_remove(server.guest_log_timer);
-					server.guest_log_timer = NULL;
-				}
+			/* Attach/donate/BOOT own the session on one worker; a second,
+			 * depth-one diagnostics worker handles all guest ring reads,
+			 * snapshots and SPAWN/WAIT operations. The Wayland timer only
+			 * enqueues a tick and keeps the heartbeat independent. */
+			int diag_rc = ps5wl_session_diag_start(loop);
+			if (diag_rc) {
+				wlr_log(WLR_ERROR, "guest-console: worker unavailable rc=%d; refusing session start", diag_rc);
 				ps5wl_session_destroy(server.session);
 				server.session = NULL;
 			} else {
-				server.session_start_normal_deadline = ps5_safety_phase_begin(900000);
-				server.session_start_job = ps5wl_session_start_async(loop, server.session,
-						session_start_finished, &server);
-				if (server.session_start_job == NULL) {
-					ps5_safety_phase_end(server.session_start_normal_deadline);
-					wlr_log(WLR_ERROR, "guest session worker unavailable; running as a plain compositor");
-					wl_event_source_remove(server.guest_log_timer);
-					server.guest_log_timer = NULL;
+				server.guest_log_timer = wl_event_loop_add_timer(loop, guest_log_tick, &server);
+				if (server.guest_log_timer == NULL ||
+						wl_event_source_timer_update(server.guest_log_timer, 1000) < 0) {
+					wlr_log(WLR_ERROR, "guest-console: cannot start pre-BOOT ring drain");
+					if (server.guest_log_timer != NULL) {
+						wl_event_source_remove(server.guest_log_timer);
+						server.guest_log_timer = NULL;
+					}
+					ps5wl_session_diag_cleanup();
 					ps5wl_session_destroy(server.session);
 					server.session = NULL;
+				} else {
+					server.session_start_normal_deadline = ps5_safety_phase_begin(900000);
+					server.session_start_job = ps5wl_session_start_async(loop, server.session,
+							session_start_finished, &server);
+					if (server.session_start_job == NULL) {
+						ps5_safety_phase_end(server.session_start_normal_deadline);
+						wlr_log(WLR_ERROR, "guest session worker unavailable; running as a plain compositor");
+						wl_event_source_remove(server.guest_log_timer);
+						server.guest_log_timer = NULL;
+						ps5wl_session_diag_cleanup();
+						ps5wl_session_destroy(server.session);
+						server.session = NULL;
+					}
 				}
 			}
 #else
@@ -2073,8 +2372,12 @@ setenv("WAYLAND_DISPLAY", socket, true);
 			socket);
 #ifdef PS5WL_PS5
 	ps5log("wl_display_run begin");
+	struct ps5_safety_marker eventloop_marker = ps5_safety_marker_enter("wl_display_dispatch");
 #endif
 	wl_display_run(server.wl_display);
+#ifdef PS5WL_PS5
+	ps5_safety_marker_leave(eventloop_marker);
+#endif
 #ifdef PS5WL_PS5
 	ps5log("wl_display_run returned; guest/core teardown pending");
 #endif
@@ -2109,6 +2412,9 @@ native_virgl_continue:
 	ps5log("guest/core session teardown begin");
 #endif
 	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	ps5wl_session_diag_cleanup();
+#endif
 #ifdef PS5WL_PS5
 	ps5log("guest/core session teardown end");
 #endif
@@ -2151,6 +2457,13 @@ native_virgl_continue:
 #ifndef PS5WL_PS5
 	wl_list_remove(&server.virtual_keyboard.link);
 	wl_list_remove(&server.virtual_pointer.link);
+#elif defined(PS5WL_SESSION) && PS5WL_SESSION
+	while (!wl_list_empty(&server.guest_cursor_devices)) {
+		struct guest_cursor_device *device = wl_container_of(
+			server.guest_cursor_devices.next, device, link);
+		guest_cursor_device_destroy(&device->destroy, NULL);
+	}
+	wl_list_remove(&server.guest_cursor_virtual_pointer.link);
 #endif
 
 	wl_list_remove(&server.new_output.link);

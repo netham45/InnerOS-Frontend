@@ -1,28 +1,31 @@
 #!/bin/bash
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
-# The BOOT recipe and ABI headers live in lkl-kernel, outside env/run's
-# repository mount. Refresh both before entering the container: a stale recipe
-# silently drops newly selected flags; a stale ABI cannot even name new flags.
-# The pinned loader sources stay untouched (their resident build is separate).
+# The compositor runs against a specific frozen core blob, not whatever ABI
+# happens to be checked out in lkl-kernel today. Require its own receipt and
+# stage ONLY the blob-sealed ABI headers; a mismatch must stop the build.
 if [[ ${PS5WL_BUILD_ENV:-} != 1 && ${1:-host} == ps5 && ${PS5WL_SESSION:-false} == true ]]; then
+    [[ -n ${PS5WL_CORE_ABI_SEAL:-} && -n ${PS5WL_CORE_BLOB:-} ]] ||
+        { echo "PS5 session requires PS5WL_CORE_ABI_SEAL and PS5WL_CORE_BLOB from the same frozen blob" >&2; exit 2; }
+    in=$ROOT/build/ps5/session-inputs
+    python3 "$ROOT/compositor/tools/stage-core-abi.py" \
+        "$PS5WL_CORE_ABI_SEAL" "$PS5WL_CORE_BLOB" "$in/abi"
+    PS5WL_CORE_BLOB_SHA=$(sha256sum "$PS5WL_CORE_BLOB")
+    export PS5WL_CORE_BLOB_SHA=${PS5WL_CORE_BLOB_SHA%% *}
     lkl=${LKL_TREE:-$HOME/lkl-kernel}
     recipe=$lkl/ps5/app/ps5wl_boot_core.c
     [[ -f $recipe ]] || { echo "Missing PS5 BOOT recipe: $recipe" >&2; exit 1; }
-    in=$ROOT/build/ps5/session-inputs
-    mkdir -p "$in/app" "$in/abi"
+    mkdir -p "$in/app"
     if ! cmp -s "$recipe" "$in/app/ps5wl_boot_core.c"; then
         cp "$recipe" "$in/app/ps5wl_boot_core.c"
         echo "Staged PS5 BOOT recipe from $recipe ($(sha256sum "$recipe"))"
     fi
-    for abi in "$lkl"/core/include/lkl_*.h; do
-        [[ -f $abi ]] || { echo "Missing PS5 core ABI headers under $lkl/core/include" >&2; exit 1; }
-        target=$in/abi/${abi##*/}
-        if ! cmp -s "$abi" "$target"; then
-            cp "$abi" "$target"
-            echo "Staged PS5 ABI ${abi##*/} ($(sha256sum "$abi"))"
-        fi
-    done
+fi
+if [[ ${PS5WL_BUILD_ENV:-} == 1 && ${1:-host} == ps5 && ${PS5WL_SESSION:-false} == true ]]; then
+    [[ -n ${PS5WL_CORE_BLOB_SHA:-} ]] ||
+        { echo "PS5 session build refused without verified target blob SHA" >&2; exit 2; }
+    python3 "$ROOT/compositor/tools/stage-core-abi.py" --verify-staged \
+        "$ROOT/build/ps5/session-inputs/abi" "$PS5WL_CORE_BLOB_SHA"
 fi
 if [[ ${PS5WL_BUILD_ENV:-} != 1 ]]; then
     if [[ ! -x "$ROOT/env/run" ]]; then
@@ -67,6 +70,17 @@ if [[ $MODE == ps5 ]]; then
         echo "Missing PS5 GPU server; run env/run python3 gpu-server/build.py ps5 first." >&2
         exit 1
     fi
+    [[ ${PS5WL_GPUD_HOST3D:-0} == 0 || ${PS5WL_GPUD_HOST3D:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_HOST3D must be 0 or 1' >&2; exit 2; }
+    gpud_verify_flags=()
+    if [[ ${PS5WL_GPUD_HOST3D:-0} == 1 ]]; then
+        gpud_verify_flags+=(--host3d)
+    fi
+    if [[ ${PS5WL_VIDEOOUT_ONLY:-false} != true ]]; then
+        # The gpud archive may be from an older installer even when Meson sees
+        # a valid pkg-config file. Refuse mismatched sources or patched vrend.
+        python3 "$ROOT/gpu-server/build.py" ps5 --verify "${gpud_verify_flags[@]}"
+    fi
     source "$ROOT/toolchain/env.sh"
     "$ROOT/cross/bootstrap-compat.sh"
     cross_signature=$(sha256sum "$ROOT/build/ps5/cross.ini" "$ROOT/build/ps5/native.ini" \
@@ -81,6 +95,8 @@ if [[ $MODE == ps5 ]]; then
     [[ ${PS5WL_PROFILE:-0} == 0 || ${PS5WL_PROFILE:-0} == 1 ]] ||
         { echo 'PS5WL_PROFILE must be 0 or 1' >&2; exit 2; }
     args+=("-Dprofile=$([[ ${PS5WL_PROFILE:-0} == 1 ]] && echo true || echo false)")
+    args+=("-Dinput_correlation=${PS5WL_INPUT_CORRELATION:-false}")
+    args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
     if [[ ${PS5WL_SESSION:-false} == true ]]; then
         # Guest-session build (ps5wl owns the Linux guest; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).  Inputs come from the lkl-kernel tree and the patched loader
         # tree; compositor/tools/stage-session.sh copies them into build/ps5/session-inputs (the build container only mounts this repository).
@@ -89,7 +105,7 @@ if [[ $MODE == ps5 ]]; then
             [[ -f $IN/$f ]] || { echo "Missing $IN/$f; run compositor/tools/stage-session.sh first." >&2; exit 1; }
         done
         args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi" "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c")
-        args+=(-Ddonate_mib=0 "-Dboot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}" "-Ddonate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}") # explicit: Meson retains omitted prior options
+        args+=(-Ddonate_mib=0 "-Dboot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}" "-Ddonate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}" "-Dvenus_direct_pool=${PS5WL_VENUS_DIRECT_POOL:-false}") # explicit: Meson retains omitted prior options
         if [[ ${PS5WL_DONATE_MIB:-0} -gt 0 ]]; then
             [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
             args+=("-Ddonate_mib=$PS5WL_DONATE_MIB" "-Ddonate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}" "-Ddonate_c=$IN/app/ps5wl_donate.c")
@@ -121,4 +137,10 @@ if [[ $MODE == ps5 ]]; then
     "$OUT/keymap-gen" "$ROOT/build/host/sysroot/share/X11/xkb" "$OUT/ps5wl-keymap.h"
 fi
 meson compile -C "$OUT" -j "${JOBS:-$(getconf _NPROCESSORS_ONLN)}"
+if [[ $MODE == ps5 && ${PS5WL_VIDEOOUT_ONLY:-false} != true ]]; then
+    python3 "$ROOT/gpu-server/build.py" ps5 --verify "${gpud_verify_flags[@]}"
+    # Packaging must prove this payload was linked against the verified
+    # archive, not merely that the sysroot happens to be fresh today.
+    sha256sum "$PREFIX/lib/libps5wl-gpud.a" >"$OUT/ps5wl.gpud-archive-sha256"
+fi
 echo "Built $OUT/ps5wl"

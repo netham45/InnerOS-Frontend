@@ -11,6 +11,7 @@
 #include "ps5.h"
 #include "guest_clock.h"
 #include "ps5log.h"
+#include "ps5wl_gpud.h"
 #include "power.h"
 #include "color.h"
 #include <drm_fourcc.h>
@@ -22,6 +23,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #include <wlr/backend/interface.h>
@@ -126,12 +128,14 @@ static struct ps5_render_buffer *from_buffer(struct wlr_buffer *base) {
  return buffer;
 }
 static void render_buffer_destroy(struct wlr_buffer *base) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_buffer_destroy");
  struct ps5_render_buffer *buffer = from_buffer(base);
  wlr_buffer_finish(base);
  buffer->created = false;
 }
 static bool render_buffer_host(struct wlr_buffer *base,
  struct wlr_host_memory_attributes *attributes) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_buffer_host");
  struct ps5_render_buffer *buffer = from_buffer(base);
  *attributes = (struct wlr_host_memory_attributes){
   .data = buffer->backend->buffers[buffer->index].data,
@@ -144,6 +148,7 @@ static const struct wlr_buffer_impl render_buffer_impl = {
 };
 static struct wlr_buffer *allocator_create_buffer(struct wlr_allocator *base,
  int width, int height, const struct wlr_drm_format *format) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_allocator_create_buffer");
  struct ps5_allocator *allocator = wl_container_of(base, allocator, base);
  if (width != WIDTH || height != HEIGHT || format->format != DRM_FORMAT_XBGR8888)
   return NULL;
@@ -162,6 +167,7 @@ static struct wlr_buffer *allocator_create_buffer(struct wlr_allocator *base,
  return NULL;
 }
 static void allocator_destroy(struct wlr_allocator *base) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_allocator_destroy");
  struct ps5_allocator *allocator = wl_container_of(base, allocator, base);
  free(allocator);
 }
@@ -178,6 +184,7 @@ struct wlr_allocator *ps5_allocator_create(struct wlr_backend *base) {
  return &allocator->base;
 }
 static bool output_test(struct wlr_output *output, const struct wlr_output_state *s) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_output_test");
  struct ps5_backend *b = from_output(output);
  uint32_t allowed = WLR_OUTPUT_STATE_BACKEND_OPTIONAL | WLR_OUTPUT_STATE_BUFFER |
  WLR_OUTPUT_STATE_ENABLED | WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_RENDER_FORMAT;
@@ -197,6 +204,7 @@ static bool output_test(struct wlr_output *output, const struct wlr_output_state
  return true;
 }
 static bool output_commit(struct wlr_output *output, const struct wlr_output_state *s) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_output_commit");
  struct ps5_backend *b = from_output(output);
  if (!output_test(output, s)) return false;
  if (!(s->committed & WLR_OUTPUT_STATE_BUFFER)) return true;
@@ -215,7 +223,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   b->pending_buffer = locked;
   b->pending_index = buffer->index; b->pending = true;
   b->commit_seq = output->commit_seq + 1;
-  if (++b->composites == 1 || b->composites % 120 == 0)
+  if (++b->composites == 1 || b->composites % (60 * 15) == 0)
    ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
     (unsigned long long)b->composites, buffer->index);
   return true;
@@ -259,12 +267,13 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  b->next = (b->next + 1) % BUFFER_COUNT;
  b->pending = true;
  b->commit_seq = output->commit_seq + 1;
- if (++b->composites == 1 || b->composites % 120 == 0)
+ if (++b->composites == 1 || b->composites % (60 * 15) == 0)
   ps5log("pixman composed buffer count=%llu damaged_rects=%d stride=%zu format=%08x",
    (unsigned long long)b->composites, n, stride, format);
  return true;
 }
 static void output_destroy(struct wlr_output *output) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_output_destroy");
  wlr_backend_destroy(&from_output(output)->base);
 }
 static const struct wlr_output_impl output_impl = {
@@ -310,10 +319,17 @@ static void *flip_thread(void *data) {
  return NULL;
 }
 static int flip_ready(int fd, uint32_t mask, void *data) {
+ struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_flip_ready");
  (void)mask;
  struct ps5_backend *b = data; struct flip_message msg;
- if (read(fd, &msg, sizeof(msg)) != sizeof(msg)) return 0;
- if (!b->pending) return 0;
+ if (read(fd, &msg, sizeof(msg)) != sizeof(msg)) {
+  ps5_safety_marker_leave(marker);
+  return 0;
+ }
+ if (!b->pending) {
+  ps5_safety_marker_leave(marker);
+  return 0;
+ }
 #if PS5WL_PROFILE
  const struct gpud_profile_stamp profile_now = gpud_profile_now();
  if (b->profile_last_main.wall_ns)
@@ -329,7 +345,7 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   b->pending_buffer = NULL;
  }
  ++b->flips;
-#if PS5WL_TEST_SECONDS > 0
+#if PS5WL_TEST_SECONDS > 0 && PS5WL_LOG_VERBOSE
  ps5log("flip-event seq=%llu index=%u monotonic=%lld.%09ld",
   (unsigned long long)b->flips, b->displayed, (long long)msg.when.tv_sec, msg.when.tv_nsec);
 #endif
@@ -369,11 +385,27 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  .flags = WLR_OUTPUT_PRESENT_VSYNC | WLR_OUTPUT_PRESENT_HW_COMPLETION };
  if (b->commit_seq) wlr_output_send_present(&b->output, &event);
  b->commit_seq = 0;
- if (b->flips == 1 || b->flips % 120 == 0) {
+ if (b->flips == 1 || b->flips % (60 * 15) == 0) {
   double elapsed = msg.when.tv_sec - b->first_flip.tv_sec +
    (msg.when.tv_nsec - b->first_flip.tv_nsec) / 1e9;
-  ps5log("VideoOut flip complete count=%llu elapsed=%.3f rate=%.2fHz", 
-   (unsigned long long)b->flips, elapsed, elapsed > 0 ? (b->flips - 1) / elapsed : 0);
+  struct rusage usage = {0};
+  int rss_rc = getrusage(RUSAGE_SELF, &usage);
+  struct ps5wl_gpud_memory_usage gpu_memory = {0};
+  int gpu_mem_rc = ps5wl_gpud_memory_try_snapshot(&gpu_memory);
+  ps5log("VideoOut flip complete count=%llu elapsed=%.3f rate=%.2fHz"
+   " rss_rc=%d rss_peak_kb=%lld gpu_mem_rc=%d anon_live=%llu"
+   " mirror_shm_live=%llu venus_host_charged=%llu venus_owned_shm_mapped=%llu"
+   " venus_imported_shm_mapped=%llu pool_live=%llu pool_bytes=%llu backing_live=%llu",
+   (unsigned long long)b->flips, elapsed, elapsed > 0 ? (b->flips - 1) / elapsed : 0,
+   rss_rc, rss_rc ? -1LL : (long long)usage.ru_maxrss, gpu_mem_rc,
+   (unsigned long long)gpu_memory.anon_live,
+   (unsigned long long)gpu_memory.mirror_shm_live,
+   (unsigned long long)gpu_memory.venus_host_charged,
+   (unsigned long long)gpu_memory.venus_owned_shm_mapped,
+   (unsigned long long)gpu_memory.venus_imported_shm_mapped,
+   (unsigned long long)gpu_memory.pool_live,
+   (unsigned long long)gpu_memory.pool_bytes,
+   (unsigned long long)gpu_memory.backing_live);
   uint64_t status[16] = {0};
   int rc = sceVideoOutGetFlipStatus(b->video, status);
   ps5log("VideoOut GetFlipStatus rc=%#x displayed_marker=%llu expected=%llu",
@@ -393,22 +425,27 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   }
   else ps5log("VideoOut idle SubmitFlip rc=%#x", rc);
  }
+ ps5_safety_marker_leave(marker);
  return 0;
 }
 static void first_frame(void *data) {
+ struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_first_frame");
  struct ps5_backend *b = data;
  /* Initial output setup can already have submitted a GPU clear. Its flip
   * completion emits the first renderable frame; don't render while pending. */
  if (!b->pending) wlr_output_send_frame(&b->output);
+ ps5_safety_marker_leave(marker);
 }
 #if PS5WL_POWER
 static int refresh_power(void *data) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_refresh_power");
  struct ps5_backend *b = data;
  ps5_power_refresh("periodic");
  return wl_event_source_timer_update(b->power_source, 10000);
 }
 #endif
 static bool backend_start(struct wlr_backend *base) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_backend_start");
  struct ps5_backend *b = wl_container_of(base, b, base);
  if (pthread_create(&b->thread, NULL, flip_thread, b)) return false;
  b->thread_started = true;
@@ -433,6 +470,7 @@ static bool backend_start(struct wlr_backend *base) {
  return true;
 }
 static void backend_destroy(struct wlr_backend *base) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_backend_destroy");
  struct ps5_backend *b = wl_container_of(base, b, base);
  atomic_store(&b->stopping, true);
 #if PS5WL_POWER

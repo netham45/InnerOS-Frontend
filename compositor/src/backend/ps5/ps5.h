@@ -97,6 +97,18 @@ void ps5_capture_destroy(struct ps5_capture *);
 void ps5_autostart(void);
 int ps5_safety_init(struct wl_event_loop *);
 int ps5_safety_thread_stack(unsigned);
+/* Main-thread callbacks only. Restore the saved marker on exit so a nested
+ * frame/Wayland callback cannot hide its caller. NULL denotes unmarked work. */
+struct ps5_safety_marker { const char *phase; long entered_ms; };
+struct ps5_safety_marker ps5_safety_marker_enter(const char *phase);
+void ps5_safety_marker_leave(struct ps5_safety_marker previous);
+/* Callback exits (including early returns) must restore the enclosing phase. */
+static inline void ps5_safety_marker_cleanup(struct ps5_safety_marker *marker) {
+ ps5_safety_marker_leave(*marker);
+}
+#define PS5_SAFETY_MARK_CALLBACK(name) \
+ struct ps5_safety_marker ps5_callback_marker \
+ __attribute__((cleanup(ps5_safety_marker_cleanup))) = ps5_safety_marker_enter(name)
 void ps5_safety_grace(unsigned timeout_ms);
 /* Bound the asynchronous session worker's startup phase without extending
  * an existing validation deadline; restore that deadline at completion. */

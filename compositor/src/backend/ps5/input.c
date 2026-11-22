@@ -18,6 +18,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef PS5WL_INPUT_CORRELATION
+#define PS5WL_INPUT_CORRELATION 0
+#endif
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
 struct ps5_input {
@@ -77,7 +80,9 @@ static uint32_t now_ms(void) {
 static void key(struct wlr_keyboard *keyboard, uint32_t code, bool down) {
  struct wlr_keyboard_key_event event = { .time_msec = now_ms(), .keycode = code,
  .update_state = true, .state = down ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED };
+#if PS5WL_LOG_VERBOSE
  ps5log("input key device=%s evdev=%u state=%u", keyboard->base.name, code, down);
+#endif
 #if PS5WL_POWER
  ps5_power_activity();
 #endif
@@ -97,7 +102,9 @@ static void buttons(struct wlr_pointer *pointer, uint32_t old, uint32_t next) {
  for (unsigned i = 0; i < 3; ++i) if ((old ^ next) & (1u << i)) {
   struct wlr_pointer_button_event event = { .pointer = pointer, .time_msec = now_ms(),
   .button = codes[i], .state = next & (1u << i) ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED };
+#if PS5WL_LOG_VERBOSE
   ps5log("input pointer=%s button=%u state=%u", pointer->base.name, event.button, event.state);
+#endif
 #if PS5WL_POWER
   ps5_power_activity();
 #endif
@@ -164,14 +171,22 @@ struct hid_log {
 };
 static void hid_edge(void *data, unsigned usage, uint16_t code, bool down, bool send) {
  struct hid_log *log = data;
+#if PS5WL_LOG_VERBOSE
  ps5log("input HID usage=%u evdev=%u state=%u mods=%#x count=%d source=%s",
   usage, code, down, log->mods, log->count, log->source);
+#endif
  if (send) key(&log->in->keyboard, code, down);
 }
 static int poll_input(void *data) {
+ PS5_SAFETY_MARK_CALLBACK("ps5_input_poll");
  struct ps5_input *in = data;
 #if PS5WL_PROFILE
  const struct gpud_profile_stamp profile_start = gpud_profile_now();
+#endif
+#if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
+ /* One host clock sample labels both SDK reads in this poll. SDK timestamps
+  * are logged separately: their units/epoch need not match this clock. */
+ const uint64_t trace_poll_ns = host_now_ns();
 #endif
  if (in->polls % 250 == 0 && in->own_app_id) {
   int big_app = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -226,6 +241,21 @@ static int poll_input(void *data) {
   int count = sceMouseRead(in->mouse_fd, records, 64);
   if (count > 64) count = 64;
   int dx = 0, dy = 0, wheel = 0, tilt = 0; uint32_t next = in->mouse_buttons; uint64_t newest = 0;
+#if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
+  uint32_t trace_buttons = in->mouse_buttons;
+  for (int i = 0; i < count; ++i) {
+   const unsigned char *r = records + i * 40;
+   if (!r[8]) continue;
+   const int32_t mx = i32(r + 16), my = i32(r + 20);
+   const int32_t mw = i32(r + 24), mt = i32(r + 28);
+   const uint32_t mb = u32(r + 12) & 7;
+   if (mx || my || mw || mt || mb != trace_buttons)
+    ps5log("input-corr mouse poll_ns=%llu sdk_ts=%llu record=%d/%d dx=%d dy=%d wheel=%d tilt=%d buttons=%#x",
+     (unsigned long long)trace_poll_ns, (unsigned long long)u64(r),
+     i, count, mx, my, mw, mt, mb);
+   trace_buttons = mb;
+  }
+#endif
   for (int i = 0; i < count; ++i) {
    const unsigned char *r = records + i * 40;
    if (!r[8]) { if (u64(r) >= newest) { newest = u64(r); next = 0; } continue; }
@@ -235,7 +265,9 @@ static int poll_input(void *data) {
   motion(&in->mouse, dx, dy); axis(&in->mouse, -wheel * 15, false, true);
   axis(&in->mouse, tilt * 15, true, true);
   buttons(&in->mouse, in->mouse_buttons, next); in->mouse_buttons = next;
+#if PS5WL_LOG_VERBOSE
   if (dx || dy || wheel || tilt) ps5log("input mouse dx=%d dy=%d wheel=%d tilt=%d", dx, dy, wheel, tilt);
+#endif
   wl_signal_emit_mutable(&in->mouse.events.frame, &in->mouse);
  }
  if (in->pad_fd >= 0) {
@@ -258,6 +290,14 @@ static int poll_input(void *data) {
    }
    const bool modal = hooks.modal && hooks.modal(hooks.data);
    const bool guest = !modal && hooks.guest_ready && hooks.guest_ready(hooks.data);
+#if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
+   if (pad.touch.fingers || in->previous_pad.touch.fingers)
+    ps5log("input-corr pad poll_ns=%llu sdk_ts=%llu connected=%u guest=%u modal=%u fingers=%u t0=%u,%u,%u t1=%u,%u,%u",
+     (unsigned long long)trace_poll_ns, (unsigned long long)pad.timestamp,
+     pad.connected, guest, modal, pad.touch.fingers,
+     pad.touch.touch[0].finger, pad.touch.touch[0].x, pad.touch.touch[0].y,
+     pad.touch.touch[1].finger, pad.touch.touch[1].x, pad.touch.touch[1].y);
+#endif
    if (in->guest_active && !guest) {
     const struct ps5wl_pad_sample released = { .lx = 128, .ly = 128, .rx = 128, .ry = 128 };
     post_pad(in, &released);

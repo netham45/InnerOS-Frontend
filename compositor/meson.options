@@ -24,7 +24,13 @@ option('boot_reserve_mib', type: 'integer', value: 0, min: 0, max: 1024,
   description: 'PS5 session: MiB to keep donated but outside guest BOOT for the hosted page-table reserve; must be zero or at least 4 and less than donate_mib (0 = original BOOT size)')
 option('donate_adaptive', type: 'boolean', value: false,
   description: 'PS5 session GiB DMAP donor: probe available direct memory and retry smaller contiguous whole-GiB allocations down to one GiB; preserve compiled BOOT reserve')
+option('venus_direct_pool', type: 'boolean', value: false,
+  description: 'PS5 session only: require core DMEMPOOL ABI and export a pre-donation physical pool for Venus host-visible allocations')
 option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')
 option('profile', type: 'boolean', value: false,
   description: 'Opt-in PS5 native compositor frame/input latency diagnostics; compiled out by default')
+option('input_correlation', type: 'boolean', value: false,
+  description: 'PS5 GPU-test session only: log DualSense touch frames and SDK merged-mouse events with a common monotonic poll timestamp')
+option('log_verbose', type: 'boolean', value: false,
+  description: 'Opt-in per-input, per-flip and per-client diagnostics; normal sessions log state changes, errors and periodic summaries')

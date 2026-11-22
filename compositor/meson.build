@@ -8,7 +8,7 @@ wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
+sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
 kernel_copy_link_args = []
 includes = []
@@ -26,6 +26,8 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_VIDEOOUT_ONLY=' + (get_option('videoout_only') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_POWER=' + (get_option('power') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_PROFILE=' + (get_option('profile') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_INPUT_CORRELATION=' + (get_option('input_correlation') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_LOG_VERBOSE=' + (get_option('log_verbose') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_RENDERER_DEFAULT="' + get_option('ps5_renderer') + '"', language: 'c')
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
     'src/backend/ps5/pad_events.c',
@@ -72,6 +74,12 @@ if meson.is_cross_build()
       endif
       add_project_arguments('-DPS5WL_DONATE_ADAPTIVE=1', language: 'c')
     endif
+    if get_option('venus_direct_pool')
+      if not get_option('donate_adaptive') or get_option('donate_mib') < 2048
+        error('-Dvenus_direct_pool needs adaptive whole-GiB RAM donation')
+      endif
+      add_project_arguments('-DPS5WL_VENUS_DIRECT_POOL=1', language: 'c')
+    endif
     if get_option('donate_mib') > 0
       if get_option('donate_c') == ''
         error('-Ddonate_mib needs -Ddonate_c (ps5wl_donate.c)')
@@ -91,6 +99,12 @@ if meson.is_cross_build()
   # gpud accesses the DRI entry through libGL rather than a direct symbol.
   kernel_copy_link_args += ['-Wl,--no-as-needed', '-lgallium-26.2.0',
                             '-Wl,--as-needed']
+  # The low-rate host-memory sampler reads process-wide BO accounting from
+  # RADV itself; make this a direct, first-level DSO dependency and fail the
+  # build rather than silently shipping a sampler with no hardware data.
+  if get_option('session')
+    kernel_copy_link_args += '-lvulkan'
+  endif
   deps += dependency('ps5wl-gpud', static: true)
   vulkan_registry = meson.project_source_root() / '../build/mesa/sources/mesa-26.2.0/src/vulkan/registry/vk.xml'
   vulkan_trampolines = custom_target('vulkan-trampolines', input: vulkan_registry,
@@ -141,6 +155,13 @@ if not meson.is_cross_build()
   guest_clock_test = executable('guest-clock-test',
     ['tests/guest_clock.c', 'src/backend/ps5/guest_clock.c'])
   test('guest-clock', guest_clock_test)
+  guest_pointer_test = executable('guest-pointer-test',
+    ['tests/guest_pointer.c', 'src/guest_pointer.c'])
+  test('guest-pointer', guest_pointer_test)
+  safety_marker_test = executable('ps5-safety-marker-test',
+    ['tests/safety-marker.c'], include_directories: include_directories('src/backend/ps5'),
+    dependencies: [wlroots, wayland_server])
+  test('ps5-safety-marker', safety_marker_test)
   pad_events_test = executable('pad-events-test',
     ['tests/pad_events.c', 'src/backend/ps5/pad_events.c'])
   test('ps5-pad-events', pad_events_test)

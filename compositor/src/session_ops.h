@@ -8,6 +8,7 @@
 #ifndef PS5WL_SESSION_OPS_H
 #define PS5WL_SESSION_OPS_H
 
+#include <stddef.h>
 #include "session.h"
 
 const struct ps5wl_session_ops *ps5wl_session_ops_default(void);
@@ -17,6 +18,13 @@ const struct ps5wl_session_ops *ps5wl_session_ops_default(void);
 bool ps5wl_session_log_ready(void);
 void ps5wl_session_log_booted(void);
 void ps5wl_session_log_poll(void);
+/* The Wayland timer only queues one diagnostic tick. Core console reads,
+ * guest snapshots and their SPAWN/WAIT calls run on this separate worker;
+ * completion is reported through a nonblocking fd event. */
+int ps5wl_session_diag_start(struct wl_event_loop *loop);
+void ps5wl_session_diag_request(void);
+int ps5wl_session_diag_stop(void);
+void ps5wl_session_diag_cleanup(void);
 /* The independent watchdog asks the attached app's own vector to halt a
  * stalled BOOT; it retries EBUSY before any donation can be returned. */
 int ps5wl_session_halt_boot_once(void);
@@ -24,6 +32,16 @@ struct ps5wl_pad_event;
 /* Main-loop-only DualSense batches, directly into the opt-in virtio-input
  * devices; the core appends the EV_SYN/SYN_REPORT for each <=8-event batch. */
 int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count);
+/* The installer sends a single fully preflighted fixed-path recipe over a
+ * private native socket only when PS5WL_SCRIPTED_INPUT=1. */
+int ps5wl_session_script_submit(const char *data, size_t len);
+#ifdef PS5WL_BOOT_RECIPE_TEST
+void ps5wl_session_script_test_tick(void);
+void ps5wl_session_script_test_expire(void);
+void ps5wl_session_script_test_skip_delay(void);
+bool ps5wl_session_script_test_at_delay(void);
+void ps5wl_session_script_test_close(void);
+#endif
 /* Once per long scene gap, profile image only: spawn bounded 10s tracefs
  * capture asynchronously; never block the compositor or touch user root. */
 void ps5wl_session_trace_request(void);

@@ -19,3 +19,4 @@ gpu-server/core/patches/0026-vkr-alloc-failure-reason.patch whitespace=-blank-at
 gpu-server/core/patches/0027-vrend-retain-untyped-on-soft-fail.patch whitespace=-blank-at-eol,-blank-at-eof
 gpu-server/core/patches/0028-venus-direct-host-visible.patch whitespace=-blank-at-eol,-blank-at-eof
 gpu-server/core/patches/0030-vrend-ps5-buffer-map-error.patch whitespace=-blank-at-eol,-blank-at-eof
+deps/mesa/patches/0011-ps5-radv-memory-snapshot.patch whitespace=-blank-at-eol,-space-before-tab

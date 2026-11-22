@@ -20,6 +20,7 @@
 #include "backend/ps5/guest_clock.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -29,15 +30,45 @@
 #include <time.h>
 #include <limits.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <ps5/kernel.h>
 #include <stdatomic.h>
 #include <wlr/util/log.h>
+#ifndef PS5WL_BOOT_RECIPE_TEST
+#include <malloc_np.h>
+#include <signal.h>
+/* Sony's sys/proc.h uses stack_t even when this build's SDK signal.h
+ * hides its typedef behind __XSI_VISIBLE. Its struct remains defined. */
+#if !__XSI_VISIBLE
+typedef struct __stack_t stack_t;
+#endif
+#include <sys/sysctl.h>
+#include <sys/user.h>
+/* This SDK ships the FreeBSD header but its Sony libc import library does
+ * not export mallctl. Never require a missing symbol just for diagnostics. */
+extern int mallctl(const char *, void *, size_t *, void *, size_t)
+		__attribute__((weak));
+/* PS5 RADV's process-wide BO accounting is in the bundled Vulkan DSO:
+ * require this export at link time rather than silently shipping no BO data. */
+void ps5wl_radv_memory_snapshot(uint64_t *total, uint64_t *vram, uint64_t *gtt);
+int64_t sceKernelGetDirectMemorySize(void);
+int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end,
+		size_t alignment, int64_t *physical_start, size_t *available);
+#endif
+#include <wayland-server-core.h>
 
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 #include "ps5wl_donate.h"
+#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+#include "ps5wl_venus_direct.h"
+#endif
 #endif
 
 #define CORE_ARG_MAGIC 0x3145524f434c4b4cULL    /* "LKLCORE1" */
@@ -46,6 +77,13 @@
 #define STAGE_FLAG_BIND 0x100u                  /* the core stops the guest when this process exits */
 #define KEY_POWER_CODE 116
 #define EV_KEY_TYPE 1
+/* Only the opt-in installer opens this native AF_UNIX channel. */
+#define SCRIPT_SOCKET "/data/ps5wl/script-input.sock"
+#define SCRIPT_MAX 2048
+static void script_open(void);
+static void script_tick(void);
+static void script_close(void);
+static void session_end_snapshot(const char *phase);
 
 /* Supplied by the core owner's boot recipe; returns 0 or a negative errno. */
 int ps5wl_session_boot_core(unsigned donated_mib);
@@ -92,8 +130,27 @@ static bool xorg_exit_seen, quartet_after_xorg, quartet_at_end;
 static bool sigbus_seen, quartet_after_sigbus, login_seen, quartet_after_login;
 static unsigned login_poll;
 static bool sampler_disabled;
+/* Only the diagnostics worker calls log_poll while a native compositor is
+ * running. Queue depth is one: missed seconds are skipped, not replayed into
+ * a backlog of blocking guest syscalls on the Wayland main thread. */
+static struct {
+	pthread_mutex_t mutex;
+	pthread_cond_t ready;
+	pthread_t thread;
+	struct wl_event_source *completed_source;
+	int completed_fds[2];
+	bool running, pending, busy, stop;
+	unsigned end_snapshot; /* 0 none, 1 power-button, 2 pre-HALT */
+	unsigned dropped;
+} guest_diag = {
+	.mutex = PTHREAD_MUTEX_INITIALIZER,
+	.ready = PTHREAD_COND_INITIALIZER,
+	.completed_fds = { -1, -1 },
+};
+static atomic_bool guest_boot_setup_pending;
+static atomic_bool guest_script_stop_pending;
 #if PS5WL_PROFILE
-/* Running capture counters are owned by the compositor main loop only. */
+/* Running capture counters belong to the diagnostics worker. */
 static unsigned profile_polls;
 static union {
 	struct lkl_snap_census hdr;
@@ -116,8 +173,10 @@ bool ps5wl_session_log_ready(void) {
 	return atomic_load_explicit(&core_log_ready, memory_order_acquire);
 }
 void ps5wl_session_log_booted(void) {
-	gpu_last_requests_valid = false;
-	gpu_last_stall_snapshot_poll = 0;
+	/* The event-loop thread publishes this without waiting for a guest
+	 * syscall already in progress on the diagnostics worker. The worker
+	 * opens the optional recipe socket before its next script tick. */
+	atomic_store_explicit(&guest_boot_setup_pending, true, memory_order_release);
 	atomic_store_explicit(&core_log_booted, true, memory_order_release);
 }
 static void guest_process_drain(void) {
@@ -313,18 +372,26 @@ static void guest_gpu_stall_snapshot(void) {
 	static const char argv[] = "/bin/sh\0-c\0"
 		"n=0; for f in /proc/[0-9]*/comm; do "
 		"IFS= read -r comm < \"$f\" || continue; "
-		"case \"$comm\" in Xorg|kwin_x11|plasmashell|konsole) ;; *) continue;; esac; "
+		"case \"$comm\" in Xorg|kwin_x11|plasmashell|konsole|vkcube) ;; *) continue;; esac; "
 		"p=${f#/proc/}; p=${p%/comm}; "
 		"w=; IFS= read -r w < \"/proc/$p/wchan\" || [ -n \"$w\" ] || w=unavailable; "
 		"s=$(/usr/bin/awk '$1==\"State:\" {print $2;exit}' \"/proc/$p/status\" 2>/dev/null); "
 		"printf 'guest-gpu-stall pid=%s comm=%s state=%s wchan=%.70s\\n' \"$p\" \"$comm\" \"$s\" \"$w\"; "
+		"sys=$(/usr/bin/head -c 180 \"/proc/$p/syscall\" 2>/dev/null); "
+		"printf 'guest-gpu-stall syscall pid=%s values=%.180s\\n' \"$p\" \"$sys\"; "
 		"/usr/bin/head -4 \"/proc/$p/stack\" 2>/dev/null | "
 		"/usr/bin/awk '{print \"guest-gpu-stall stack \" substr($0,1,250)}'; "
 		"n=$((n+1)); [ \"$n\" -lt 12 ] || break; done; "
 		"printf 'guest-gpu-stall summary matched=%s\\n' \"$n\"; "
-		"/usr/bin/ps -eo pid=,stat=,wchan:30=,comm= | "
-		"/usr/bin/awk '$2 ~ /^D/ && ++n<=16 "
-		"{printf \"guest-gpu-stall blocked pid=%s state=%s wchan=%s comm=%s\\n\",$1,$2,$3,$4}'\0";
+		"/usr/bin/ps -eLo tid=,stat= | "
+		"/usr/bin/awk '$2 ~ /^D/ {print $1}' | "
+		"while IFS= read -r p; do "
+		"IFS= read -r comm < \"/proc/$p/comm\" || comm=?; "
+		"sys=$(/usr/bin/head -c 180 \"/proc/$p/syscall\" 2>/dev/null); "
+		"printf 'guest-gpu-stall blocked tid=%s comm=%s syscall=%.180s\\n' \"$p\" \"$comm\" \"$sys\"; "
+		"/usr/bin/head -4 \"/proc/$p/stack\" 2>/dev/null | "
+		"/usr/bin/awk '{print \"guest-gpu-stall blocked-stack \" substr($0,1,250)}'; "
+		"done\0";
 	(void)guest_snapshot("gpu-stall", "no-guest-requests", "/bin/sh",
 		argv, sizeof(argv) - 1, 3);
 }
@@ -334,6 +401,7 @@ static void guest_soft_renderer_sample(void) {
 	 * thread); the summary makes zero offenders distinguishable from a
 	 * sampler that never ran. Keep each line within the console relay. */
 	static const char argv[] = "/bin/sh\0-c\0"
+		"scan=0; mapped=0; offenders=0; "
 		"/usr/bin/awk '"
 		"function pid(path,a,n,i) { n=split(path,a,\"/\"); "
 			"for (i=1; i<n; i++) if (a[i]==\"proc\") return a[i+1]; return \"\" } "
@@ -344,14 +412,25 @@ static void guest_soft_renderer_sample(void) {
 		"FILENAME ~ /\\/comm$/ { p=pid(FILENAME); "
 			"if ($0 ~ /^llvmpipe-/) ll[p]++; "
 			"if ($0 ~ /^(lavapipe|lvp-)/) lv[p]++ } "
-		"END { for (p in seen) { scanned++; "
-			"if (!(ll[p] || lv[p] || sw[p] || kms[p] || lvp[p])) continue; "
+		"END { for (p in seen) { "
 			"name=\"?\"; file=\"/proc/\" p \"/comm\"; "
 			"if ((getline value < file)>0) name=substr(value,1,16); close(file); "
-			"printf \"guest-soft-render pid=%s comm=%s llvmpipe=%u lavapipe=%u swrast=%u kms_swrast=%u lvp=%u\\n\", "
-			"p,name,ll[p],lv[p],sw[p],kms[p],lvp[p]; offenders++ } "
-			"printf \"guest-soft-render summary scanned=%u offenders=%u\\n\", scanned, offenders }' "
-		"/proc/[0-9]*/maps /proc/[0-9]*/task/[0-9]*/comm 2>/dev/null\0";
+			"printf \"%s|%s|%u|%u|%u|%u|%u\\n\", "
+			"p,name,ll[p],lv[p],sw[p],kms[p],lvp[p] } }' "
+		"/proc/[0-9]*/maps /proc/[0-9]*/task/[0-9]*/comm 2>/dev/null | { "
+		"while IFS='|' read -r p name ll lv sw kms lvp; do "
+		"scan=$((scan+1)); [ $((ll+lv+sw+kms+lvp)) -ne 0 ] || continue; "
+		"hardware=0; for f in /proc/$p/fd/*; do "
+		"dest=$(/usr/bin/readlink \"$f\" 2>/dev/null) || continue; "
+		"case \"$dest\" in /dev/dri/*) hardware=1; break;; esac; done; "
+		"software=0; if [ $((ll+lv)) -gt 0 ] || "
+		"{ [ $((sw+kms+lvp)) -gt 0 ] && [ \"$hardware\" -eq 0 ]; }; then "
+		"software=1; offenders=$((offenders+1)); else mapped=$((mapped+1)); fi; "
+		"printf 'guest-soft-render pid=%s comm=%s llvmpipe=%s lavapipe=%s "
+		"swrast=%s kms_swrast=%s lvp=%s hardware_fd=%s selected=%s\\n' "
+		"\"$p\" \"$name\" \"$ll\" \"$lv\" \"$sw\" \"$kms\" \"$lvp\" \"$hardware\" \"$software\"; "
+		"done; printf 'guest-soft-render summary scanned=%s mapped_only=%s offenders=%s\\n' "
+		"\"$scan\" \"$mapped\" \"$offenders\"; }\0";
 	(void)guest_snapshot("soft-renderers", "minute", "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 static void guest_net_probe_start(void) {
@@ -544,7 +623,7 @@ other_snapshots:
 }
 #endif
 
-void ps5wl_session_log_poll(void) {
+static void guest_log_ring_drain(void) {
 	for (unsigned batch = 0; batch < 32; batch++) {
 		char buf[512];
 		struct lkl_ctl_log_read_args a = {
@@ -577,6 +656,15 @@ void ps5wl_session_log_poll(void) {
 				}
 			}
 	}
+}
+
+void ps5wl_session_log_poll(void) {
+	if (atomic_exchange_explicit(&guest_boot_setup_pending, false, memory_order_acq_rel)) {
+		gpu_last_requests_valid = false;
+		gpu_last_stall_snapshot_poll = 0;
+		script_open();
+	}
+	guest_log_ring_drain();
 	if (sigbus_seen && !quartet_after_sigbus &&
 			atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
 		quartet_after_sigbus = true;
@@ -591,7 +679,9 @@ void ps5wl_session_log_poll(void) {
 		wlr_log(WLR_INFO, "guest-gpu: poll=%u rc=%d req=%llu ok=%llu err=%llu malformed=%llu "
 				"conn=%llu conn_err=%llu io_err=%llu io_to=%llu socket_eof=%llu "
 				"ctx_lost=%llu ctx_lost_live=%u stale_events=%llu fences_failed=%llu ctx_destroyed=%llu "
-				"capset=%u threads=%u fds=%u frames=%u pending=%u snd_ctl=%llu snd_err=%llu snd_tx=%llu handshake_refused=%llu",
+				"fences_submitted=%llu fences_completed=%llu waits_armed=%llu "
+				"doorbells_fired=%llu doorbell_eof=%llu "
+				"capset=%u threads=%u fds=%u frames=%u pending=%u snd_ctl=%llu snd_err=%llu snd_tx=%llu",
 				gpu_stats_polls, rc,
 				(unsigned long long)g->requests, (unsigned long long)g->resp_ok,
 				(unsigned long long)g->resp_err, (unsigned long long)g->malformed,
@@ -600,12 +690,21 @@ void ps5wl_session_log_poll(void) {
 				(unsigned long long)g->socket_eof, (unsigned long long)g->ctx_lost,
 				g->ctx_lost_live, (unsigned long long)g->stale_events,
 				(unsigned long long)g->fences_failed, (unsigned long long)g->ctx_destroyed,
+				(unsigned long long)g->fences_submitted,
+				(unsigned long long)g->fences_completed,
+				(unsigned long long)g->waits_armed,
+				(unsigned long long)g->doorbells_fired,
+				(unsigned long long)g->doorbell_eof,
 				g->capset_size, g->nthreads, g->native_fds, g->sc_frames,
 				g->fences_pending,
 				(unsigned long long)a.stats.snd.ctl_requests,
 				(unsigned long long)a.stats.snd.ctl_errors,
-				(unsigned long long)a.stats.snd.tx_buffers,
-				(unsigned long long)a.gpu_handshake_refused);
+				(unsigned long long)a.stats.snd.tx_buffers);
+#if !defined(PS5WL_BOOT_RECIPE_TEST)
+		/* The sealed bridge ABI and running core both carry this counter. */
+		wlr_log(WLR_INFO, "guest-gpu: gpu_handshake_refused=%llu",
+			(unsigned long long)a.gpu_handshake_refused);
+#endif
 		/* A steady greeter is normal. Diagnose only after user login, when
 		 * scanout has already presented frames and GPU requests stop for
 		 * ten poll-seconds; repeat at most once per minute until progress. */
@@ -765,6 +864,346 @@ void ps5wl_session_log_poll(void) {
 		quartet_after_xorg = true;
 		quartet_snapshot("after-xorg-exit");
 	}
+	if (atomic_exchange_explicit(&guest_script_stop_pending, false, memory_order_acq_rel))
+		script_close();
+	script_tick();
+}
+
+/* The only Wayland-loop work here is a nonblocking completion notification.
+ * The worker owns every LOG_READ, CONSOLE, SPAWN, WAIT and scripted guest
+ * action in log_poll; none may hold the compositor's heartbeat hostage. */
+static int guest_diag_completed(int fd, uint32_t mask, void *data) {
+	(void)mask;
+	(void)data;
+	char completions[32];
+	while (recv(fd, completions, sizeof(completions), 0) > 0) {}
+	return 0;
+}
+
+#ifndef PS5WL_BOOT_RECIPE_TEST
+/* The PS5 libc is FreeBSD/jemalloc (not glibc: mallinfo2 does not exist).
+ * Sample the equivalent allocator totals and only our own VM map on the
+ * diagnostics worker, never from the Wayland loop or a GPU worker. VM map
+ * spans are virtual; resident pages and RSS are distinct measurements. */
+#define HOST_MEMORY_MAP_MAX (4u * 1024u * 1024u)
+#define HOST_MEMORY_REGIONS_MAX 4096u
+struct host_memory_region {
+	uint64_t start, span, resident;
+	int type;
+};
+static struct host_memory_region host_memory_previous[HOST_MEMORY_REGIONS_MAX];
+static struct host_memory_region host_memory_current[HOST_MEMORY_REGIONS_MAX];
+static size_t host_memory_previous_count;
+static uint64_t host_memory_last_ns;
+
+static int host_memory_compare_region(const void *left, const void *right) {
+	const struct host_memory_region *a = left, *b = right;
+	return (a->start > b->start) - (a->start < b->start);
+}
+
+static unsigned host_memory_kind(const struct kinfo_vmentry *entry, size_t size) {
+	if (entry->kve_type == KVME_TYPE_PHYS || entry->kve_type == KVME_TYPE_DEVICE ||
+			entry->kve_type == KVME_TYPE_MGTDEVICE)
+		return 2; /* direct/device */
+	if (entry->kve_type == KVME_TYPE_VNODE)
+		return 3; /* file */
+	if (entry->kve_type == KVME_TYPE_DEFAULT || entry->kve_type == KVME_TYPE_SWAP) {
+		const size_t path_at = offsetof(struct kinfo_vmentry, kve_path);
+		const size_t path_size = size > path_at ?
+				(size - path_at < sizeof(entry->kve_path) ?
+				 size - path_at : sizeof(entry->kve_path)) : 0;
+		if (path_size &&
+				memchr(entry->kve_path, '\0', path_size) != NULL &&
+				(strstr(entry->kve_path, "shm") != NULL ||
+				 strstr(entry->kve_path, "SHM") != NULL))
+			return 1; /* path-identified SHM */
+		return 0; /* default/swap: anonymous OR unlabelled SHM */
+	}
+	return 4; /* other */
+}
+
+static void host_memory_sample(void) {
+	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
+	size_t length = sizeof(epoch);
+	int malloc_rc = mallctl ? mallctl("epoch", &epoch, &length, &epoch, sizeof(epoch)) : ENOSYS;
+	if (!malloc_rc) {
+		length = sizeof(allocated);
+		malloc_rc = mallctl("stats.allocated", &allocated, &length, NULL, 0);
+	}
+	if (!malloc_rc) {
+		length = sizeof(active);
+		malloc_rc = mallctl("stats.active", &active, &length, NULL, 0);
+	}
+	if (!malloc_rc) {
+		length = sizeof(resident);
+		malloc_rc = mallctl("stats.resident", &resident, &length, NULL, 0);
+	}
+	if (!malloc_rc) {
+		length = sizeof(mapped);
+		malloc_rc = mallctl("stats.mapped", &mapped, &length, NULL, 0);
+	}
+	wlr_log(WLR_INFO, "host-memory: allocator=mallctl_optional mallctl_rc=%d allocated=%llu active=%llu resident=%llu mapped=%llu",
+			malloc_rc, (unsigned long long)allocated, (unsigned long long)active,
+			(unsigned long long)resident, (unsigned long long)mapped);
+	uint64_t bo_total = 0, bo_vram = 0, bo_gtt = 0;
+	ps5wl_radv_memory_snapshot(&bo_total, &bo_vram, &bo_gtt);
+	const int64_t pool = sceKernelGetDirectMemorySize();
+	int64_t physical = -1;
+	size_t largest = 0;
+	int direct_rc = pool > 0 ?
+			sceKernelAvailableDirectMemorySize(0, pool, 16384, &physical, &largest) : EINVAL;
+	wlr_log(WLR_INFO, "host-memory: radv_bo_total=%llu radv_bo_vram=%llu radv_bo_gtt=%llu direct_pool_bytes=%lld direct_largest_free=%zu direct_largest_start=0x%llx direct_query_rc=0x%x",
+			(unsigned long long)bo_total, (unsigned long long)bo_vram,
+			(unsigned long long)bo_gtt, (long long)pool, largest,
+			(unsigned long long)physical, direct_rc);
+
+	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
+	size_t size = 0;
+	int map_rc = sysctl(mib, 4, NULL, &size, NULL, 0);
+	if (map_rc != 0 || size == 0 || size > HOST_MEMORY_MAP_MAX / 2) {
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu cap=%u",
+				map_rc ? errno : E2BIG, size, HOST_MEMORY_MAP_MAX);
+		return;
+	}
+	size += size / 2;
+	char *entries = malloc(size);
+	if (!entries) {
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", ENOMEM, size);
+		return;
+	}
+	if (sysctl(mib, 4, entries, &size, NULL, 0) != 0) {
+		int error = errno;
+		free(entries);
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", error, size);
+		return;
+	}
+	static const char *const kinds[] = {"default_anon_or_shm", "identified_shm",
+			"direct", "file", "other"};
+	uint64_t virtual_bytes[5] = {0}, resident_bytes[5] = {0};
+	struct {
+		uint64_t start, span, delta;
+		unsigned kind;
+	} top[3] = {{0}};
+	const size_t page_size = (size_t)getpagesize();
+	size_t offset = 0, count = 0;
+	while (offset < size) {
+		const size_t minimum = offsetof(struct kinfo_vmentry, kve_path);
+		if (size - offset < minimum) break;
+		const struct kinfo_vmentry *entry = (const void *)(entries + offset);
+		if (entry->kve_structsize < (int)minimum ||
+				(size_t)entry->kve_structsize > size - offset ||
+				entry->kve_end < entry->kve_start ||
+				count >= HOST_MEMORY_REGIONS_MAX)
+			break;
+		unsigned kind = host_memory_kind(entry, (size_t)entry->kve_structsize);
+		uint64_t span = entry->kve_end - entry->kve_start;
+		uint64_t pages = entry->kve_resident > 0 ? (uint64_t)entry->kve_resident : 0;
+		uint64_t bytes = pages * page_size;
+		virtual_bytes[kind] += span;
+		resident_bytes[kind] += bytes;
+		struct host_memory_region next = {entry->kve_start, span, bytes, entry->kve_type};
+		const struct host_memory_region *old = bsearch(&next, host_memory_previous,
+				host_memory_previous_count, sizeof(host_memory_previous[0]),
+				host_memory_compare_region);
+		uint64_t delta = bytes;
+		if (old && old->type == entry->kve_type && bytes >= old->resident)
+			delta -= old->resident;
+		else if (old && old->type == entry->kve_type)
+			delta = 0;
+		if (host_memory_previous_count && delta > top[2].delta) {
+			unsigned rank = delta > top[0].delta ? 0 : delta > top[1].delta ? 1 : 2;
+			for (unsigned i = 2; i > rank; --i) top[i] = top[i - 1];
+			top[rank].start = next.start;
+			top[rank].span = span;
+			top[rank].delta = delta;
+			top[rank].kind = kind;
+		}
+		host_memory_current[count++] = next;
+		offset += entry->kve_structsize;
+	}
+	free(entries);
+	if (offset != size) {
+		host_memory_previous_count = 0;
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d regions=%zu offset=%zu size=%zu",
+				count == HOST_MEMORY_REGIONS_MAX ? E2BIG : EPROTO, count, offset, size);
+		return;
+	}
+	memcpy(host_memory_previous, host_memory_current, count * sizeof(host_memory_previous[0]));
+	host_memory_previous_count = count;
+	qsort(host_memory_previous, count, sizeof(host_memory_previous[0]),
+			host_memory_compare_region);
+	wlr_log(WLR_INFO, "host-memory: own-vmmap status=0 regions=%zu page_size=%zu default_virtual=%llu default_resident=%llu shm_virtual=%llu shm_resident=%llu direct_virtual=%llu direct_resident=%llu file_virtual=%llu file_resident=%llu other_virtual=%llu other_resident=%llu",
+			count, page_size,
+			(unsigned long long)virtual_bytes[0], (unsigned long long)resident_bytes[0],
+			(unsigned long long)virtual_bytes[1], (unsigned long long)resident_bytes[1],
+			(unsigned long long)virtual_bytes[2], (unsigned long long)resident_bytes[2],
+			(unsigned long long)virtual_bytes[3], (unsigned long long)resident_bytes[3],
+			(unsigned long long)virtual_bytes[4], (unsigned long long)resident_bytes[4]);
+	for (unsigned i = 0; i < 3 && top[i].delta; ++i)
+		wlr_log(WLR_INFO, "host-memory: own-vmmap growth rank=%u start=0x%llx kind=%s resident_delta=%llu virtual_span=%llu",
+				i + 1, (unsigned long long)top[i].start, kinds[top[i].kind],
+				(unsigned long long)top[i].delta, (unsigned long long)top[i].span);
+}
+#endif
+
+static void host_memory_tick(void) {
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	struct timespec now = {0};
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
+	uint64_t ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+	if (host_memory_last_ns && ns - host_memory_last_ns < 15000000000ull)
+		return;
+	host_memory_last_ns = ns;
+	host_memory_sample();
+#endif
+}
+
+static void *guest_diag_run(void *data) {
+	(void)data;
+	for (;;) {
+		pthread_mutex_lock(&guest_diag.mutex);
+		while (!guest_diag.pending && !guest_diag.stop)
+			pthread_cond_wait(&guest_diag.ready, &guest_diag.mutex);
+		if (guest_diag.stop) {
+			pthread_mutex_unlock(&guest_diag.mutex);
+			break;
+		}
+		guest_diag.pending = false;
+		guest_diag.busy = true;
+		unsigned end_snapshot = guest_diag.end_snapshot;
+		guest_diag.end_snapshot = 0;
+		pthread_mutex_unlock(&guest_diag.mutex);
+
+		if (atomic_exchange_explicit(&guest_script_stop_pending, false, memory_order_acq_rel))
+			script_close();
+		if (end_snapshot)
+			session_end_snapshot(end_snapshot == 1 ?
+					"session-end-before-power" : "session-end-before-halt");
+		else
+			ps5wl_session_log_poll();
+		host_memory_tick();
+		pthread_mutex_lock(&guest_diag.mutex);
+		guest_diag.busy = false;
+		pthread_mutex_unlock(&guest_diag.mutex);
+		const char completed = 1;
+		/* The main-loop socket is nonblocking; a slow reader cannot delay
+		 * this worker or pile up more than one outstanding guest poll. */
+		(void)send(guest_diag.completed_fds[1], &completed, 1, 0);
+	}
+	/* HALT has returned and the core is still attached. Preserve its final
+	 * printk without starting guest processes after HALT. */
+	if (ps5wl_session_log_ready())
+		guest_log_ring_drain();
+	return NULL;
+}
+
+int ps5wl_session_diag_start(struct wl_event_loop *loop) {
+	if (guest_diag.running || guest_diag.completed_source)
+		return -EALREADY;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, guest_diag.completed_fds))
+		return -errno;
+	for (unsigned i = 0; i < 2; ++i) {
+		int flags = fcntl(guest_diag.completed_fds[i], F_GETFL, 0);
+		if (flags < 0 || fcntl(guest_diag.completed_fds[i], F_SETFL, flags | O_NONBLOCK) < 0)
+			goto fail;
+	}
+	guest_diag.completed_source = wl_event_loop_add_fd(loop, guest_diag.completed_fds[0],
+			WL_EVENT_READABLE, guest_diag_completed, NULL);
+	if (!guest_diag.completed_source)
+		goto fail;
+	guest_diag.pending = guest_diag.busy = guest_diag.stop = false;
+	guest_diag.end_snapshot = 0;
+	guest_diag.dropped = 0;
+	int rc = pthread_create(&guest_diag.thread, NULL, guest_diag_run, NULL);
+	if (rc) {
+		errno = rc;
+		goto fail;
+	}
+	guest_diag.running = true;
+	wlr_log(WLR_INFO, "guest-console: asynchronous diagnostics worker ready queue_depth=1");
+	return 0;
+fail:;
+	int saved = errno;
+	if (guest_diag.completed_source) {
+		wl_event_source_remove(guest_diag.completed_source);
+		guest_diag.completed_source = NULL;
+	}
+	for (unsigned i = 0; i < 2; ++i) {
+		if (guest_diag.completed_fds[i] >= 0) close(guest_diag.completed_fds[i]);
+		guest_diag.completed_fds[i] = -1;
+	}
+	return -saved;
+}
+
+void ps5wl_session_diag_request(void) {
+	/* A contended producer drops this tick rather than waiting on a
+	 * diagnostics mutex in the compositor's event loop. */
+	if (pthread_mutex_trylock(&guest_diag.mutex) != 0)
+		return;
+	if (guest_diag.running && !guest_diag.stop && !guest_diag.busy &&
+			!guest_diag.pending && ps5wl_session_log_ready()) {
+		guest_diag.pending = true;
+		pthread_cond_signal(&guest_diag.ready);
+	} else {
+		guest_diag.dropped++;
+	}
+	pthread_mutex_unlock(&guest_diag.mutex);
+}
+
+static void guest_diag_end_snapshot(unsigned kind) {
+	if (pthread_mutex_trylock(&guest_diag.mutex) != 0) {
+		wlr_log(WLR_INFO, "guest-process: end snapshot skipped (diagnostics queue contended)");
+		return;
+	}
+	if (!guest_diag.running) {
+		pthread_mutex_unlock(&guest_diag.mutex);
+		/* Host fake: direct session tests intentionally have no worker. */
+		session_end_snapshot(kind == 1 ? "session-end-before-power" : "session-end-before-halt");
+		return;
+	}
+	if (!guest_diag.stop && !guest_diag.busy && !guest_diag.pending && !guest_diag.end_snapshot) {
+		guest_diag.end_snapshot = kind;
+		guest_diag.pending = true;
+		pthread_cond_signal(&guest_diag.ready);
+	} else {
+		wlr_log(WLR_INFO, "guest-process: end snapshot skipped (diagnostics worker busy)");
+	}
+	pthread_mutex_unlock(&guest_diag.mutex);
+}
+
+int ps5wl_session_diag_stop(void) {
+	pthread_mutex_lock(&guest_diag.mutex);
+	if (!guest_diag.running) {
+		pthread_mutex_unlock(&guest_diag.mutex);
+		return 0;
+	}
+	guest_diag.stop = true;
+	guest_diag.pending = false;
+	pthread_cond_signal(&guest_diag.ready);
+	pthread_mutex_unlock(&guest_diag.mutex);
+	int rc = pthread_join(guest_diag.thread, NULL);
+	if (rc) return -rc; /* do not DETACH while guest diagnostics still run */
+	pthread_mutex_lock(&guest_diag.mutex);
+	guest_diag.running = false;
+	wlr_log(WLR_INFO, "guest-console: diagnostics worker stopped skipped_ticks=%u",
+			guest_diag.dropped);
+	pthread_mutex_unlock(&guest_diag.mutex);
+	return 0;
+}
+
+void ps5wl_session_diag_cleanup(void) {
+	/* Main-loop-only: remove its fd source after the session worker has
+	 * stopped the diagnostic thread, or on a pre-attach failure. */
+	if (ps5wl_session_diag_stop())
+		return;
+	if (guest_diag.completed_source) {
+		wl_event_source_remove(guest_diag.completed_source);
+		guest_diag.completed_source = NULL;
+	}
+	for (unsigned i = 0; i < 2; ++i) {
+		if (guest_diag.completed_fds[i] >= 0) close(guest_diag.completed_fds[i]);
+		guest_diag.completed_fds[i] = -1;
+	}
 }
 static int ps5_attach(void *ctx) {
 	uint64_t rdx = 0;
@@ -790,6 +1229,8 @@ static int ps5_attach(void *ctx) {
 	guest_output_active = 0;
 	atomic_store_explicit(&core_log_ready, false, memory_order_release);
 	atomic_store_explicit(&core_log_booted, false, memory_order_release);
+	atomic_store_explicit(&guest_boot_setup_pending, false, memory_order_release);
+	atomic_store_explicit(&guest_script_stop_pending, false, memory_order_release);
 	wlr_log(WLR_INFO, "session: ml_attach begin pid=%d uid=%u", getpid(), (unsigned)getuid());
 	rc = ml_attach();
 	if (rc != 0) {
@@ -876,10 +1317,107 @@ static const struct ps5wl_dmem_ops donate_ops = {
 #endif
 };
 static struct ps5wl_donation donation;
+#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+static uint64_t venus_pool_handle;
+static bool venus_pool_registered, venus_guest_halted;
+
+static void venus_pool_log(const char *fmt, ...) {
+	char line[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	wlr_log(WLR_INFO, "venus-pool: %s", line);
+}
+
+static int venus_pool_export(void) {
+	int64_t start = -1;
+	size_t available = 0;
+	const int64_t end = sceKernelGetDirectMemorySize();
+	const uint64_t gib = UINT64_C(1) << 30;
+	int rc = end > (int64_t)gib ?
+		sceKernelAvailableDirectMemorySize((int64_t)gib, end, (size_t)gib,
+				&start, &available) : -1;
+	size_t donation_bytes = (size_t)PS5WL_DONATE_MIB << 20;
+	if (donation_bytes > available)
+		donation_bytes = available & ~((size_t)gib - 1);
+	venus_pool_log("upper guest budget rc=0x%x start=0x%llx largest=%zu requested_donation=%zu",
+			rc, (unsigned long long)start, available, donation_bytes);
+	if (rc || start < (int64_t)gib || donation_bytes < 2 * gib)
+		return -ENOMEM;
+	/* A clean low-memory refusal keeps the previous SHM route; a failed
+	 * SDK unmap/release returns -EBUSY/-EIO and MUST NOT boot with physical
+	 * pages still owned but not registered with the core. */
+	rc = ps5wl_venus_prepare(256u << 20, donation_bytes, venus_pool_log);
+	if (rc == -ENOMEM) {
+		venus_pool_log("pool reservation refused without retained pages; using existing SHM path");
+		return 0;
+	}
+	if (rc) return rc;
+	void *address = NULL;
+	size_t length = 0;
+	rc = ps5wl_venus_mapping(&address, &length);
+	if (rc) return rc;
+	struct lkl_ctl_dmempool_args pool = {
+		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_EXPORT,
+		.va = (lkl_u64)(uintptr_t)address, .len = length
+	};
+	rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
+	venus_pool_log("core export rc=%d va=%p size=%zu handle=0x%llx runs=%u pool_bytes=%llu why=%u why_va=0x%llx",
+			rc, address, length, (unsigned long long)pool.handle,
+			pool.nruns, (unsigned long long)pool.pool_bytes, pool.why,
+			(unsigned long long)pool.why_va);
+	if (rc) return rc;
+	venus_pool_handle = pool.handle; /* Keep a successful export for HALT rollback. */
+	if (!venus_pool_handle) return -EPROTO;
+	rc = ps5wl_venus_register(venus_pool_handle);
+	if (!rc) venus_pool_registered = true;
+	return rc;
+}
+
+static int venus_pool_release_core(void) {
+	if (!venus_pool_handle) return 0;
+	struct lkl_ctl_dmempool_args pool = {
+		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_RELEASE,
+		.handle = venus_pool_handle
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
+	/* HALT of a booted core already drops every pool; an unbooted core
+	 * instead keeps it until this explicit RELEASE. Both are successful. */
+	venus_pool_log("core release after HALT rc=%d handle=0x%llx slots=%u pools=%u",
+			rc, (unsigned long long)venus_pool_handle, pool.nslots, pool.npools);
+	return rc == -ENOENT ? 0 : rc;
+}
+
+int ps5wl_session_venus_release(void) {
+	size_t length = 0, free_bytes = 0;
+	if (ps5wl_venus_capacity(&length, &free_bytes) == -ENODEV)
+		return 0;
+	if (!venus_guest_halted) return -EBUSY;
+	if (venus_pool_registered) {
+		int rc = ps5wl_venus_unregister(venus_pool_handle);
+		if (rc) return rc;
+		venus_pool_registered = false;
+	}
+	int rc = ps5wl_venus_release(true);
+	if (!rc) {
+		venus_pool_handle = 0;
+		venus_guest_halted = false;
+	}
+	return rc;
+}
+#endif
+
 
 static int ps5_donate_ram(void *ctx) {
 	int rc;
 
+#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+	/* BIND completed in attach; export the physical pool before allocating
+	 * or donating guest RAM so no GPUD worker calls an SDK memory allocator. */
+	rc = venus_pool_export();
+	if (rc) return rc;
+#endif
 	(void)ctx;
 	wlr_log(WLR_INFO, "session: allocating up to %u MiB donation in %u MiB extents (%s VA)",
 			(unsigned)PS5WL_DONATE_MIB, (unsigned)PS5WL_DONATE_EXTENT_MIB,
@@ -935,10 +1473,22 @@ static int ps5_donate_ram(void *ctx) {
 	if (rc < 0)
 		return rc;
 #if defined(PS5WL_DONATION_DMAP)
-	return ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_DMAP);
+	rc = ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_DMAP);
 #else
-	return ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_KLEAVES);
+	rc = ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_KLEAVES);
 #endif
+	if (!rc) {
+		int64_t free_start = -1;
+		size_t largest_free = 0;
+		int64_t pool = sceKernelGetDirectMemorySize();
+		int free_rc = sceKernelAvailableDirectMemorySize(0, pool, 16384,
+				&free_start, &largest_free);
+		wlr_log(WLR_INFO, "session: post-donation direct largest-free rc=0x%x start=0x%llx bytes=%zu MiB=%zu donor_mib=%llu boot_mib=%llu",
+				free_rc, (unsigned long long)free_start, largest_free,
+				largest_free >> 20, (unsigned long long)(donation.total >> 20),
+				(unsigned long long)(donation.total >> 20) - PS5WL_BOOT_RESERVE_MIB);
+	}
+	return rc;
 }
 
 static int ps5_ram_return(void *ctx) {
@@ -1037,12 +1587,369 @@ static void session_end_snapshot(const char *phase) {
 	quartet_snapshot(phase);
 }
 
+enum script_op { SCRIPT_GREETER, SCRIPT_LOGIN, SCRIPT_KEY, SCRIPT_TEXT,
+	SCRIPT_KWIN, SCRIPT_CLICK, SCRIPT_VKCUBE, SCRIPT_DELAY, SCRIPT_LOGOUT };
+struct script_step { enum script_op op; char *arg; unsigned x, y; };
+static struct {
+	char data[SCRIPT_MAX + 1];
+	struct script_step steps[32];
+	unsigned count, next, probe;
+	uint64_t wait_requests_before, deadline, wait_deadline;
+	int probe_pid, fd;
+	bool active, logout_confirm;
+} script = { .fd = -1 };
+
+static uint64_t script_now(void) {
+	struct timespec now;
+	return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? (uint64_t)now.tv_sec : 0;
+}
+
+static void script_finish(int rc) {
+	if (script.active)
+		wlr_log(rc ? WLR_ERROR : WLR_INFO, "script-input: %s step=%u rc=%d",
+			rc ? "stopped" : "finished", script.next + (rc != 0), rc);
+	memset(script.data, 0, sizeof(script.data)); /* never retain the password after execution */
+	script.active = false;
+	script.logout_confirm = false;
+	script.probe_pid = 0;
+	script.count = script.next = script.probe = 0;
+}
+
+/* Preflight the entire recipe before sending even the first key. There are
+ * no shell commands, arbitrary keys or unbounded waits in this language. */
+int ps5wl_session_script_submit(const char *data, size_t len) {
+	if (!data || !len || len > SCRIPT_MAX || script.active ||
+			!getenv("PS5WL_SCRIPTED_INPUT") ||
+			strcmp(getenv("PS5WL_SCRIPTED_INPUT"), "1") ||
+			!atomic_load_explicit(&core_log_booted, memory_order_acquire))
+		return -EINVAL;
+	char lines[SCRIPT_MAX + 1];
+	memcpy(lines, data, len);
+	lines[len] = 0;
+	if (memchr(lines, 0, len)) return -EINVAL;
+	struct script_step steps[32] = {0};
+	unsigned count = 0, phase = 0, command = 0;
+	bool launched_cube = false, cube_ready = false, launched_info = false, delayed = false;
+	for (char *p = lines; *p;) {
+		char *end = strchr(p, '\n');
+		if (!end) return -EINVAL;
+		*end = 0;
+		if (count == 32 || end == p || memchr(p, '\r', (size_t)(end - p))) return -EINVAL;
+		struct script_step *s = &steps[count++];
+		if (!strcmp(p, "wait greeter") && phase == 0) {
+			s->op = SCRIPT_GREETER; phase = 1;
+		} else if (!strncmp(p, "login ubuntu/", 13) && phase == 1 &&
+				p[13] && strlen(p + 13) <= 63) {
+			s->op = SCRIPT_LOGIN; s->arg = p + 13; phase = 2;
+			for (char *q = s->arg; *q; ++q)
+				if (!strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", *q))
+					return -EINVAL;
+		} else if (!strcmp(p, "key Enter") && phase == 2) {
+			s->op = SCRIPT_KEY; s->arg = p + 4; phase = 3;
+		} else if (!strcmp(p, "wait kwin") && phase == 3) {
+			s->op = SCRIPT_KWIN; phase = 4;
+		} else if (!strcmp(p, "key Alt+Space") && phase == 4 && command == 0) {
+			s->op = SCRIPT_KEY; s->arg = p + 4; command = 1;
+		} else if (!strncmp(p, "text ", 5) && phase == 4 && command == 1 &&
+				(!strcmp(p + 5, "glxgears") || !strcmp(p + 5, "vkcube") ||
+				 !strcmp(p + 5, "konsole --hold -e glxinfo"))) {
+			s->op = SCRIPT_TEXT; s->arg = p + 5; command = 2;
+			if (!strcmp(s->arg, "vkcube")) launched_cube = true;
+			if (!strcmp(s->arg, "konsole --hold -e glxinfo") && cube_ready)
+				launched_info = true;
+		} else if (!strcmp(p, "key Enter") && phase == 4 && command == 2) {
+			s->op = SCRIPT_KEY; s->arg = p + 4; command = 0;
+		} else if (!strcmp(p, "wait vkcube") && phase == 4 &&
+				command == 0 && launched_cube && !cube_ready) {
+			s->op = SCRIPT_VKCUBE; cube_ready = true;
+		} else if (!strcmp(p, "delay 90") && phase == 4 &&
+				command == 0 && launched_info && !delayed) {
+			s->op = SCRIPT_DELAY; delayed = true;
+		} else if (!strncmp(p, "click ", 6) && (phase == 1 || phase == 4) &&
+				command == 0) {
+			char extra;
+			if (sscanf(p + 6, "%u %u%c", &s->x, &s->y, &extra) != 2 ||
+					s->x > 1919 || s->y > 1079) return -EINVAL;
+			s->op = SCRIPT_CLICK;
+		} else if (!strcmp(p, "logout") && phase == 4 &&
+				command == 0 && delayed) {
+			s->op = SCRIPT_LOGOUT; phase = 5;
+		} else if (!strcmp(p, "wait greeter") && phase == 5) {
+			s->op = SCRIPT_GREETER; phase = 6;
+		} else return -EINVAL;
+		p = end + 1;
+	}
+	if (phase != 6 || command != 0) return -EINVAL;
+	memcpy(script.data, data, len);
+	script.data[len] = 0;
+	for (unsigned i = 0; i < count; i++) {
+		script.steps[i] = steps[i];
+		if (steps[i].arg)
+			script.steps[i].arg = script.data + (steps[i].arg - lines);
+	}
+	for (size_t i = 0; i < len; i++)
+		if (script.data[i] == '\n') script.data[i] = 0;
+	script.count = count;
+	script.next = script.probe = 0;
+	script.probe_pid = 0;
+	script.wait_requests_before = 0;
+	uint64_t now = script_now();
+	if (!now) { memset(script.data, 0, sizeof(script.data)); return -EIO; }
+	script.deadline = now + 600;
+	script.wait_deadline = now + 180;
+	script.active = true;
+	return 0;
+}
+
+static int script_events(unsigned kind, const struct lkl_input_event *ev, unsigned n) {
+	struct lkl_ctl_bridge_args a = { .size = sizeof(a), .action = LKL_BRIDGE_A_INPUT,
+		.input_kind = kind, .input_n = n };
+	if (!n || n > LKL_INPUT_BATCH_MAX) return -EINVAL;
+	memcpy(a.input, ev, n * sizeof(*ev));
+	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &a);
+}
+
+static int script_key(unsigned code, unsigned mod) {
+	struct lkl_input_event ev[4];
+	unsigned n = 0;
+	if (mod) ev[n++] = (struct lkl_input_event){ 1, mod, 1 };
+	ev[n++] = (struct lkl_input_event){ 1, code, 1 };
+	ev[n++] = (struct lkl_input_event){ 1, code, 0 };
+	if (mod) ev[n++] = (struct lkl_input_event){ 1, mod, 0 };
+	int rc = script_events(LKL_INPUT_KEYBOARD, ev, n);
+	/* A failed batch might have reached the device before returning error. */
+	if (rc && mod) {
+		struct lkl_input_event release = { 1, mod, 0 };
+		(void)script_events(LKL_INPUT_KEYBOARD, &release, 1);
+	}
+	return rc;
+}
+static int script_text(const char *text) {
+	static const char *const rows[] = {
+		"1234567890-=", "qwertyuiop[]", "asdfghjkl;'", "zxcvbnm,./" };
+	static const unsigned first[] = { 2, 16, 30, 44 };
+	for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+		unsigned code = 0, mod = 0;
+		if (*p == ' ') code = 57;
+		else if (*p == '_') { code = 12; mod = 42; }
+		else {
+			char c = *p;
+			if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; mod = 42; }
+			for (unsigned row = 0; row < 4 && !code; row++) {
+				const char *found = strchr(rows[row], c);
+				if (found) code = first[row] + (unsigned)(found - rows[row]);
+			}
+		}
+		if (!code) return -EINVAL;
+		int rc = script_key(code, mod);
+		if (rc) return rc;
+	}
+	return 0;
+}
+static int script_click(unsigned x, unsigned y) {
+	const struct lkl_input_event down[] = {
+		{ 3, 0x2f, 0 }, { 3, 0x39, 1 }, { 3, 0x35, x }, { 3, 0x36, y },
+		{ 3, 0, x }, { 3, 1, y }, { 1, 0x14a, 1 }, { 1, 0x145, 1 }
+	};
+	const struct lkl_input_event press = { 1, 0x110, 1 };
+	const struct lkl_input_event up[] = {
+		{ 1, 0x110, 0 }, { 1, 0x14a, 0 }, { 1, 0x145, 0 },
+		{ 3, 0x2f, 0 }, { 3, 0x39, -1 }
+	};
+	int rc = script_events(LKL_INPUT_TOUCHPAD, down, 8);
+	if (!rc) rc = script_events(LKL_INPUT_TOUCHPAD, &press, 1);
+	int release = script_events(LKL_INPUT_TOUCHPAD, up, 5);
+	return rc ? rc : release;
+}
+
+static int script_wait(const struct script_step *s) {
+	const char *name = s->op == SCRIPT_GREETER ? "sddm-greeter" :
+		s->op == SCRIPT_VKCUBE ? "vkcube" :
+		script.probe == 0 ? "kwin_wayland" :
+		script.probe == 1 ? "kwin_x11" : "plasmashell";
+	if (script.probe_pid) {
+		struct lkl_ctl_wait_args w = { .size = sizeof(w), .pid = script.probe_pid,
+			.options = 1 };
+		int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
+		if (rc || w.out_linux_errno) return rc ? rc : -EIO;
+		if (!w.out_pid) return 1;
+		script.probe_pid = 0;
+		if (w.out_status != 0) {
+			if (s->op == SCRIPT_KWIN && script.probe == 0) script.probe = 1;
+			else script.probe = 0; /* poll for the preferred KWin again */
+			return 1;
+		}
+		if (s->op == SCRIPT_KWIN && script.probe != 2) {
+			script.probe = 2; /* either KWin plus Plasma shell */
+			return 1;
+		}
+		script.probe = 0;
+		/* Process existence alone does not imply a rendered greeter/desktop. */
+		struct lkl_ctl_bridge_args stats = {
+			.size = sizeof(stats), .action = LKL_BRIDGE_A_STATS };
+		if (ps5wl_core_ctl(LKL_CTL_BRIDGE, &stats) ||
+				!stats.stats.gpu.sc_frames ||
+				((s->op == SCRIPT_KWIN || s->op == SCRIPT_VKCUBE) &&
+				 stats.stats.gpu.requests <= script.wait_requests_before))
+			return 1;
+		return 0;
+	}
+	char argv[64];
+	size_t n = strlen(name);
+	memcpy(argv, "/usr/bin/pgrep\0-x\0", sizeof("/usr/bin/pgrep\0-x\0") - 1);
+	memcpy(argv + sizeof("/usr/bin/pgrep\0-x\0") - 1, name, n + 1);
+	struct lkl_ctl_spawn_args a = { .size = sizeof(a), .flags = LKL_SPAWN_F_CONSOLE,
+		.path = "/usr/bin/pgrep", .argv_buf = argv,
+		.argv_len = sizeof("/usr/bin/pgrep\0-x\0") - 1 + n + 1, .argc = 3 };
+	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &a);
+	if (rc || a.out_linux_errno || a.out_pid <= 0) return rc ? rc : -EIO;
+	script.probe_pid = a.out_pid;
+	return 1;
+}
+
+static void script_open(void) {
+	if (script.fd >= 0 || !getenv("PS5WL_SCRIPTED_INPUT") ||
+			strcmp(getenv("PS5WL_SCRIPTED_INPUT"), "1")) return;
+	const char *path = SCRIPT_SOCKET;
+#ifdef PS5WL_BOOT_RECIPE_TEST
+	if (getenv("PS5WL_SCRIPT_SOCKET")) path = getenv("PS5WL_SCRIPT_SOCKET");
+#endif
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	if (strlen(path) >= sizeof(addr.sun_path)) return;
+	strcpy(addr.sun_path, path);
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return;
+	/* Never replace an existing listener or an unrelated file. */
+	struct stat st;
+	if (lstat(path, &st) == 0) {
+		if (!S_ISSOCK(st.st_mode)) { close(fd); return; }
+		int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (probe < 0 || connect(probe, (void *)&addr, sizeof(addr)) == 0 ||
+				errno != ECONNREFUSED) {
+			if (probe >= 0) close(probe);
+			close(fd); return;
+		}
+		close(probe);
+		if (unlink(path)) { close(fd); return; }
+	}
+	if (bind(fd, (void *)&addr, sizeof(addr)) || chmod(path, 0600) ||
+			listen(fd, 1) || fcntl(fd, F_SETFL, O_NONBLOCK)) {
+		close(fd); unlink(path); return;
+	}
+	script.fd = fd;
+	wlr_log(WLR_INFO, "script-input: listening on native socket");
+}
+static void script_close(void) {
+	if (script.fd >= 0) {
+		close(script.fd); script.fd = -1;
+		const char *path = SCRIPT_SOCKET;
+#ifdef PS5WL_BOOT_RECIPE_TEST
+		if (getenv("PS5WL_SCRIPT_SOCKET")) path = getenv("PS5WL_SCRIPT_SOCKET");
+#endif
+		unlink(path);
+	}
+	script_finish(-ECANCELED);
+}
+static void script_tick(void) {
+	if (script.fd >= 0) {
+		int fd = accept(script.fd, NULL, NULL);
+		if (fd >= 0) {
+			struct timeval tv = { .tv_sec = 1 };
+			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+			char data[SCRIPT_MAX + 1];
+			size_t n = 0;
+			ssize_t got;
+			while (n < sizeof(data) && (got = recv(fd, data + n, sizeof(data) - n, 0)) > 0)
+				n += (size_t)got;
+			int rc = n > SCRIPT_MAX || got != 0 ? -EINVAL :
+				ps5wl_session_script_submit(data, n);
+			(void)send(fd, rc ? "N" : "Y", 1, 0);
+			close(fd);
+		}
+	}
+	if (!script.active) return;
+	uint64_t now = script_now();
+	if (now >= script.deadline) { script_finish(-ETIMEDOUT); return; }
+	struct script_step *s = &script.steps[script.next];
+	int rc = 0;
+	if (s->op == SCRIPT_GREETER || s->op == SCRIPT_KWIN ||
+			s->op == SCRIPT_VKCUBE) {
+		if (now >= script.wait_deadline) { script_finish(-ETIMEDOUT); return; }
+		rc = script_wait(s);
+		if (rc == 1) return;
+		if (rc == 0)
+			wlr_log(WLR_INFO, "script-input: %s ready",
+				s->op == SCRIPT_GREETER ? "greeter" :
+				s->op == SCRIPT_KWIN ? "KWin/Plasma" : "vkcube");
+	} else if (s->op == SCRIPT_LOGIN) {
+		/* The stock PS5 greeter screenshot shows the Ubuntu account
+		 * preselected with only its password field at (roughly) 940,610.
+		 * Do not type a username into that password field. */
+		rc = script_click(940, 610);
+		if (!rc) rc = script_text(s->arg);
+	} else if (s->op == SCRIPT_KEY) {
+		rc = !strcmp(s->arg, "Enter") ? script_key(28, 0) : script_key(57, 56);
+	} else if (s->op == SCRIPT_TEXT) rc = script_text(s->arg);
+	else if (s->op == SCRIPT_CLICK) rc = script_click(s->x, s->y);
+	else if (s->op == SCRIPT_DELAY) {
+		if (now < script.wait_deadline) return;
+		wlr_log(WLR_INFO, "script-input: 90-second observation complete");
+	} else if (s->op == SCRIPT_LOGOUT) {
+		if (!script.logout_confirm) {
+			/* KDE's logout shortcut opens a dialog; confirm next tick. */
+			const struct lkl_input_event ev[] = {
+				{ 1, 29, 1 }, { 1, 56, 1 }, { 1, 111, 1 },
+				{ 1, 111, 0 }, { 1, 56, 0 }, { 1, 29, 0 } };
+			rc = script_events(LKL_INPUT_KEYBOARD, ev, 6);
+			if (!rc) { script.logout_confirm = true; return; }
+			const struct lkl_input_event release[] = { { 1, 56, 0 }, { 1, 29, 0 } };
+			(void)script_events(LKL_INPUT_KEYBOARD, release, 2);
+		} else rc = script_key(28, 0);
+	}
+	if (rc) { script_finish(rc); return; }
+	if (s->op == SCRIPT_KEY && !strcmp(s->arg, "Enter") && script.next > 0 &&
+			script.steps[script.next-1].op == SCRIPT_TEXT)
+		wlr_log(WLR_INFO, "script-input: launched %s",
+			script.steps[script.next-1].arg);
+	if (++script.next == script.count) script_finish(0);
+	else if (script.steps[script.next].op == SCRIPT_KWIN ||
+			script.steps[script.next].op == SCRIPT_VKCUBE) {
+		script.wait_deadline = now + 180;
+		struct lkl_ctl_bridge_args stats = {
+			.size = sizeof(stats), .action = LKL_BRIDGE_A_STATS };
+		if (!ps5wl_core_ctl(LKL_CTL_BRIDGE, &stats))
+			script.wait_requests_before = stats.stats.gpu.requests;
+		else { script_finish(-EIO); return; }
+	} else if (script.steps[script.next].op == SCRIPT_GREETER)
+		script.wait_deadline = now + 180;
+	else if (script.steps[script.next].op == SCRIPT_DELAY)
+		script.wait_deadline = now + 90;
+}
+#ifdef PS5WL_BOOT_RECIPE_TEST
+void ps5wl_session_script_test_tick(void) { script_tick(); }
+void ps5wl_session_script_test_expire(void) { script.wait_deadline = script_now() - 1; }
+void ps5wl_session_script_test_skip_delay(void) {
+	if (script.active && script.steps[script.next].op == SCRIPT_DELAY)
+		script.wait_deadline = script_now() - 1;
+}
+bool ps5wl_session_script_test_at_delay(void) {
+	return script.active && script.steps[script.next].op == SCRIPT_DELAY;
+}
+void ps5wl_session_script_test_close(void) { script_close(); }
+#endif
+
 static int ps5_power_button(void *ctx) {
 	struct lkl_ctl_bridge_args args;
 	int rc;
 
 	(void)ctx;
-	session_end_snapshot("session-end-before-power");
+	if (guest_diag.running) {
+		atomic_store_explicit(&guest_script_stop_pending, true, memory_order_release);
+		guest_diag_end_snapshot(1);
+	} else {
+		script_close();
+		session_end_snapshot("session-end-before-power");
+	}
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
 	args.action = LKL_BRIDGE_A_INPUT;
@@ -1113,9 +2020,9 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 	(void)ctx;
 	wlr_log(WLR_INFO, "session: awaiting watchdog BOOT HALT before orderly HALT");
 	ps5_safety_wait_boot_halt(); /* never exit or release donation during a BOOT worker/watchdog HALT */
-	wlr_log(WLR_INFO, "session: watchdog BOOT HALT finished; pre-HALT snapshot begin");
-	session_end_snapshot("session-end-before-halt");
-	wlr_log(WLR_INFO, "session: pre-HALT snapshot end; HALT budget=%u ms", timeout_ms);
+	wlr_log(WLR_INFO, "session: watchdog BOOT HALT finished; queuing pre-HALT diagnostic snapshot");
+	guest_diag_end_snapshot(2);
+	wlr_log(WLR_INFO, "session: pre-HALT snapshot queued/skipped; HALT budget=%u ms", timeout_ms);
 	/* A HALT body can consume the entire budget. Retrying with its original
 	 * timeout each time used to turn a bounded syscall into an infinite wait. */
 	if (ps5_safety_grace != NULL)
@@ -1137,8 +2044,14 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 		wlr_log(WLR_INFO, "session: HALT syscall begin attempt=%u timeout_ms=%u", tries + 1, remaining);
 		int rc = ps5_halt_once(remaining);
 		wlr_log(rc == 0 ? WLR_INFO : WLR_ERROR, "session: HALT syscall end attempt=%u rc=%d", ++tries, rc);
-		if (rc == 0)
+		if (rc == 0) {
+#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+			venus_guest_halted = true;
+			return venus_pool_release_core();
+#else
 			return 0;
+#endif
+		}
 		if (rc != -EBUSY && rc != -ETIMEDOUT)
 			return rc;
 		const struct timespec pause = { .tv_nsec = 100000000 };
@@ -1157,11 +2070,21 @@ static int ps5_detach(void *ctx) {
 	(void)ctx;
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
-	if (guest_log_polls < 30)
-		guest_log_polls = 30; /* a short-lived guest cannot start journalctl after HALT */
-	wlr_log(WLR_INFO, "session: post-HALT guest log drain begin");
-	ps5wl_session_log_poll(); /* capture shutdown printk before DETACH restores native syscalls */
-	wlr_log(WLR_INFO, "session: post-HALT guest log drain end; core DETACH begin");
+	if (guest_diag.running) {
+		/* This point follows a successful HALT. Diagnostic work may still
+		 * finish on its worker, but it must return before DETACH restores
+		 * native syscalls or the donor memory can be returned. */
+		wlr_log(WLR_INFO, "session: post-HALT diagnostics worker join begin");
+		if (ps5_safety_grace != NULL) ps5_safety_grace(30000);
+		int stop_rc = ps5wl_session_diag_stop();
+		if (stop_rc) return stop_rc;
+		wlr_log(WLR_INFO, "session: post-HALT diagnostics worker stopped; core DETACH begin");
+	} else {
+		/* Host fake runs without the native diagnostics worker. */
+		if (guest_log_polls < 30) guest_log_polls = 30;
+		ps5wl_session_log_poll();
+	}
+	script_close();
 	atomic_store_explicit(&core_log_ready, false, memory_order_release);
 	rc = ps5wl_core_ctl(LKL_CTL_DETACH, &args); /* the core hands the loader's clone vector back */
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: core DETACH end rc=%d", rc);

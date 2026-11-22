@@ -7,6 +7,7 @@
 #include "../../session_ops.h"
 #endif
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -15,7 +16,8 @@
 #include <ucontext.h>
 #include <ps5/kernel.h>
 #include <unistd.h>
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2,
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
+ ATOMIC_POINTER_LOCK_FREE == 2,
  "watchdog and fatal handlers require lock-free atomics");
 static _Atomic int video = -1;
 static _Atomic long heartbeat, deadline, grace_until;
@@ -27,9 +29,126 @@ static atomic_bool boot_inflight;
 static _Atomic int boot_abort_state; /* 0 idle, 1 HALT running, 2 HALT finished */
 static unsigned char signal_stacks[4][65536];
 static struct wl_event_source *heartbeat_timer;
+static pthread_t main_thread;
+/* Only the main event-loop thread writes these. The sequence brackets the
+ * pair so a watchdog sample never combines a new name with an old timestamp.
+ * A stalled writer between stores is reported as a transition, not as a
+ * stale callback. No pointer refers to a temporary or mutable string. */
+static _Atomic unsigned marker_sequence;
+static const char * _Atomic marker_phase;
+static _Atomic long marker_entered_ms;
 static long milliseconds(void) {
  struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
  return now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+}
+static void marker_publish(const char *phase, long entered_ms) {
+ atomic_fetch_add_explicit(&marker_sequence, 1, memory_order_acq_rel);
+ atomic_store_explicit(&marker_entered_ms, entered_ms, memory_order_relaxed);
+ atomic_store_explicit(&marker_phase, phase, memory_order_relaxed);
+ atomic_fetch_add_explicit(&marker_sequence, 1, memory_order_release);
+}
+struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) {
+ struct ps5_safety_marker previous = {
+  atomic_load_explicit(&marker_phase, memory_order_relaxed),
+  atomic_load_explicit(&marker_entered_ms, memory_order_relaxed)
+ };
+ marker_publish(phase, milliseconds());
+ return previous;
+}
+void ps5_safety_marker_leave(struct ps5_safety_marker previous) {
+ marker_publish(previous.phase, previous.entered_ms);
+}
+static char *marker_text(char *out, const char *text, unsigned max) {
+ while (max-- && *text) *out++ = *text++;
+ return out;
+}
+static char *marker_number(char *out, unsigned long number) {
+ char reverse[3 * sizeof(number)];
+ unsigned count = 0;
+ do { reverse[count++] = '0' + number % 10; number /= 10; } while (number);
+ while (count) *out++ = reverse[--count];
+ return out;
+}
+static void marker_warn(long now, long heartbeat_ms) {
+ const char *phase = "unmarked";
+ long entered_ms = 0;
+ bool coherent = false;
+ for (unsigned attempt = 0; attempt < 3; ++attempt) {
+  unsigned before = atomic_load_explicit(&marker_sequence, memory_order_acquire);
+  if (before & 1) continue;
+  const char *name = atomic_load_explicit(&marker_phase, memory_order_relaxed);
+  long entered = atomic_load_explicit(&marker_entered_ms, memory_order_relaxed);
+  unsigned after = atomic_load_explicit(&marker_sequence, memory_order_acquire);
+  if (before != after) continue;
+  phase = name ? name : "unmarked";
+  entered_ms = entered;
+  coherent = true;
+  break;
+ }
+ /* If the writer stopped between stores, no coherent phase/age exists. */
+ if (!coherent) phase = "transition";
+ char text[192], *at = text;
+ at = marker_text(at, "ps5wl WATCHDOG heartbeat>1s phase=", 192);
+ at = marker_text(at, phase, 48);
+ at = marker_text(at, " phase_age_ms=", 192);
+ if (coherent)
+  at = marker_number(at, entered_ms > 0 && now >= entered_ms ?
+   (unsigned long)(now - entered_ms) : 0);
+ else
+  at = marker_text(at, "unknown", 192);
+ at = marker_text(at, " phase_entered_ms=", 192);
+ if (coherent && entered_ms > 0)
+  at = marker_number(at, (unsigned long)entered_ms);
+ else
+  at = marker_text(at, "unknown", 192);
+ at = marker_text(at, " heartbeat_age_ms=", 192);
+ at = marker_number(at, now >= heartbeat_ms ?
+  (unsigned long)(now - heartbeat_ms) : 0);
+ *at++ = '\n';
+ ps5log_emergency_write(text, (size_t)(at - text));
+}
+/* The watchdog sends SIGUSR2 directly to the registered event-loop pthread.
+ * This diagnostic handler must not allocate, resolve symbols, or take a lock. */
+static char *signal_text(char *out, const char *text) {
+ while (*text) *out++ = *text++;
+ return out;
+}
+static char *signal_hex(char *out, uintptr_t value) {
+ static const char digits[] = "0123456789abcdef";
+ for (int shift = (int)(sizeof(value) * 8) - 4; shift >= 0; shift -= 4)
+  *out++ = digits[(value >> shift) & 15];
+ return out;
+}
+static void main_stack_signal(int sig, siginfo_t *info, void *context) {
+ (void)sig; (void)info;
+ char text[384], *at = signal_text(text, "ps5wl WATCHDOG interrupted main thread");
+ /* Firmware-measured native signal-context prefix; same layout as fatal_signal. */
+ const mcontext_t *mc = &((const struct {
+  unsigned char native_prefix[64]; mcontext_t machine;
+ } *)context)->machine;
+ if (mc->mc_len >= 256 && mc->mc_len <= 2048) {
+  uintptr_t rip = (uintptr_t)mc->mc_rip, rsp = (uintptr_t)mc->mc_rsp;
+  uintptr_t frame = (uintptr_t)mc->mc_rbp;
+  at = signal_hex(signal_text(at, " rip=0x"), rip);
+  at = signal_hex(signal_text(at, " rsp=0x"), rsp);
+  at = signal_hex(signal_text(at, " rbp=0x"), frame);
+  /* Never follow a saved frame outside the interrupted RSP's 16-KiB page. */
+  uintptr_t page_end = (rsp & ~(uintptr_t)0x3fff) + 0x4000;
+  for (unsigned depth = 0; depth < 6 && page_end >= 16; ++depth) {
+   if ((frame & 7) || frame < rsp || frame > page_end - 16) break;
+   const uintptr_t *fp = (const uintptr_t *)frame;
+   uintptr_t next = fp[0], pc = fp[1];
+   at = signal_text(at, " frame");
+   *at++ = '0' + depth;
+   at = signal_hex(signal_text(at, "=0x"), pc);
+   if (next <= frame) break;
+   frame = next;
+  }
+ } else {
+  at = signal_text(at, " invalid native mcontext");
+ }
+ *at++ = '\n';
+ ps5log_emergency_write(text, (size_t)(at - text));
 }
 static int close_video(void) {
  int handle = atomic_exchange_explicit(&video, -1, memory_order_relaxed);
@@ -93,6 +212,8 @@ int ps5_safety_thread_stack(unsigned slot) {
 }
 static void *watchdog(void *unused) {
  (void)unused; ps5_safety_thread_stack(2);
+ long warned_heartbeat = 0;
+ bool warned = false;
  for (;;) {
   struct timespec pause = { .tv_nsec = 100000000 }; nanosleep(&pause, NULL);
   if (!atomic_load_explicit(&armed, memory_order_relaxed) &&
@@ -132,7 +253,21 @@ static void *watchdog(void *unused) {
   if (!atomic_load_explicit(&armed, memory_order_relaxed)) continue;
   long end = atomic_load_explicit(&deadline, memory_order_relaxed);
   if (now < atomic_load_explicit(&grace_until, memory_order_relaxed)) continue;
-  int stalled = now - atomic_load_explicit(&heartbeat, memory_order_relaxed) > 3000;
+  long heartbeat_ms = atomic_load_explicit(&heartbeat, memory_order_relaxed);
+  if (heartbeat_ms != warned_heartbeat) warned = false;
+  if (!warned && now - heartbeat_ms > 1000) {
+   int signal_rc = pthread_kill(main_thread, SIGUSR2);
+   if (signal_rc) {
+    char failure[96], *at = signal_text(failure, "ps5wl WATCHDOG main thread signal failed rc=0x");
+    at = signal_hex(at, (uintptr_t)(unsigned)signal_rc);
+    *at++ = '\n';
+    ps5log_emergency_write(failure, (size_t)(at - failure));
+   }
+   marker_warn(now, heartbeat_ms);
+   warned_heartbeat = heartbeat_ms;
+   warned = true;
+  }
+  int stalled = now - heartbeat_ms > 3000;
   if (!stalled && (!end || now < end)) continue;
   if (ps5wl_safety_defer_exit(&startup_state)) {
    static const char pending[] =
@@ -142,6 +277,9 @@ static void *watchdog(void *unused) {
    atomic_store_explicit(&armed, false, memory_order_release);
    continue;
   }
+  /* The one-second marker may predate a callback transition. Snapshot the
+   * exact main-loop phase once more at the point of the fatal decision. */
+  if (stalled) marker_warn(now, heartbeat_ms);
   static const char stall[] = "ps5wl WATCHDOG main-loop heartbeat stalled >3s; closing VideoOut\n";
   static const char limit[] = "ps5wl WATCHDOG phase/validation hard deadline; closing VideoOut\n";
   ps5log_emergency_write(stalled ? stall : limit, stalled ? sizeof(stall)-1 : sizeof(limit)-1);
@@ -149,27 +287,60 @@ static void *watchdog(void *unused) {
  }
 }
 static int tick(void *data) {
+ PS5_SAFETY_MARK_CALLBACK("watchdog_heartbeat_tick");
  atomic_store_explicit(&heartbeat, milliseconds(), memory_order_relaxed);
  (void)data; wl_event_source_timer_update(heartbeat_timer, 100); return 0;
 }
 int ps5_safety_init(struct wl_event_loop *loop) {
  if (ps5_safety_thread_stack(0)) return -1;
+ main_thread = pthread_self();
+ /* Respect a preexisting SIGUSR2 consumer rather than silently replacing it. */
+ struct sigaction old_stack_action;
+ if (sigaction(SIGUSR2, NULL, &old_stack_action) ||
+     old_stack_action.sa_handler != SIG_DFL) {
+  ps5log("watchdog main-stack SIGUSR2 unavailable: existing signal consumer");
+  errno = EBUSY;
+  return -1;
+ }
+ sigset_t blocked_signals;
+ if (pthread_sigmask(SIG_SETMASK, NULL, &blocked_signals) ||
+     sigismember(&blocked_signals, SIGUSR2) != 0) {
+  ps5log("watchdog main-stack SIGUSR2 blocked on main pthread");
+  errno = EBUSY;
+  return -1;
+ }
 #if PS5WL_TEST_SECONDS > 0
  if (ps5_fault_init()) return -1;
 #endif
  extern const unsigned char __image_start[];
  ps5log("native image base=%p fatal_handler=%p", __image_start, fatal_signal);
+ ps5log("watchdog main-stack signal=SIGUSR2 main_thread=%p handler=%p image_base=%p",
+  (void *)(uintptr_t)main_thread, main_stack_signal, __image_start);
  intptr_t kernel_base = kernel_dynlib_mapbase_addr(-1, 1);
  if (!kernel_base) kernel_base = kernel_dynlib_mapbase_addr(-1, 0x2001);
  ps5log("native module bases kernel=%p libc=%p",
   (void *)kernel_base,
   (void *)kernel_dynlib_mapbase_addr(-1, 2));
+ Dl_info sdk_module = {0};
+ int sdk_mapped = dladdr((void *)sceVideoOutSubmitFlip, &sdk_module);
+ ps5log("watchdog module SceVideoOut symbol=%p base=%p path=%s",
+  (void *)sceVideoOutSubmitFlip, sdk_mapped ? sdk_module.dli_fbase : NULL,
+  sdk_mapped && sdk_module.dli_fname ? sdk_module.dli_fname : "(unavailable)");
+ sdk_module = (Dl_info){0};
+ sdk_mapped = dladdr((void *)sceMouseRead, &sdk_module);
+ ps5log("watchdog module SceMouse symbol=%p base=%p path=%s",
+  (void *)sceMouseRead, sdk_mapped ? sdk_module.dli_fbase : NULL,
+  sdk_mapped && sdk_module.dli_fname ? sdk_module.dli_fname : "(unavailable)");
  struct sigaction action = { .sa_sigaction = fatal_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK };
  sigemptyset(&action.sa_mask);
  const int signals[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGSYS, SIGPIPE };
  for (unsigned i = 0; i < sizeof(signals)/sizeof(signals[0]); ++i)
   if (sigaction(signals[i], &action, NULL)) return -1;
  ps5log("fatal handlers installed SEGV BUS ILL ABRT FPE SYS PIPE; native mcontext offset=64");
+ struct sigaction stack_action = { .sa_sigaction = main_stack_signal,
+  .sa_flags = SA_SIGINFO | SA_ONSTACK };
+ sigemptyset(&stack_action.sa_mask);
+ if (sigaction(SIGUSR2, &stack_action, NULL)) return -1;
  /* PS5's dladdr can fail on custom-loaded DSOs; the symbol address is still
   * useful when matched against a fatal RIP and the bundled Gallium ELF. */
  void *dri_screen = dlsym(RTLD_DEFAULT, "driCreateNewScreen3");

@@ -35,6 +35,9 @@ static int chunk(int fd, const char type[4], const unsigned char *data, size_t s
  return send_all(fd, header, sizeof(header)) || send_all(fd, data, size) || send_all(fd, footer, sizeof(footer));
 }
 static int capture_ready(int fd, uint32_t mask, void *data) {
+#if defined(PS5WL_PS5) && !defined(SCANOUT_STAGE)
+ PS5_SAFETY_MARK_CALLBACK("ps5_capture_ready");
+#endif
  (void)mask; struct ps5_capture *capture = data;
  int client = accept(fd, NULL, NULL); if (client < 0) return 0;
  fcntl(client, F_SETFD, FD_CLOEXEC);

@@ -299,6 +299,27 @@ int main(void) {
 	check(last_sx < 300.0 && last_sx > 250.0, "confined: pointer stopped inside the region's right edge");
 	zwp_confined_pointer_v1_destroy(conf);
 	pump_poll(200);
+	/* PS5 cursor regression: sustain pointer motion while the mapped client
+	 * repeatedly damages/commits frames, without a client/scene lifetime race. */
+	motion_count = 0;
+	for (int i = 0; i < 1024; ++i) {
+		zwlr_virtual_pointer_v1_motion_absolute(vp, 0, 150 + i % 200,
+			120 + i % 130, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+		zwlr_virtual_pointer_v1_frame(vp);
+		if (i % 32 == 31) {
+			wl_surface_damage(surface, 0, 0, W, H);
+			wl_surface_commit(surface);
+			pump_poll(30);
+		}
+	}
+	check(motion_count >= 1000, "rapid virtual-pointer motion delivered during 32 continuous frame commits");
+	presented_ev = discarded_ev = 0;
+	fb = wp_presentation_feedback(presentation, surface);
+	wp_presentation_feedback_add_listener(fb, &fb_listener, NULL);
+	wl_surface_damage(surface, 0, 0, W, H);
+	wl_surface_commit(surface);
+	pump_poll(700);
+	check(presented_ev, "presentation callback survives sustained motion and continuous commits");
 
 	printf("RESULT failures=%d\n", failures);
 #endif

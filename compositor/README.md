@@ -215,6 +215,15 @@ Key routing is `src/keyroute.c` (pure, table-tested). Alt+F1/Alt+Tab pass to the
 display surface (`PS5WL_CORE_APP_ID`, default `org.lkl.display`, set by core/dev/dev_gpu_wl.c); with fewer than two
 toplevels nothing is swallowed.
 
+When the guest owns the pointer, PS5 mouse samples are summed into one
+relative delta per 4 ms poll and accumulated in `guest_input`, which sends
+absolute Wayland pointer positions to the guest's virtio tablet. The guest's
+`MOVE_CURSOR` returns over a separate virtual-pointer connection to position
+the **visible** cursor only. Never rebase `guest_input` from that delayed
+feedback: a newer USB delta may already be pending, so the old guest position
+would erase fast mouse movement. Initialize input once on entering the guest
+surface, not for every returned guest cursor update.
+
 The ops that talk to the core are a table (`src/session.h`):
 - PS5, `-Dsession=true -Dloader_src_dir=... -Dcore_abi_dir=... -Dsession_boot_c=...`: `src/session_ps5.c`
   (loader `ml_attach` + `syscall 210`). The BOOT recipe is `ps5/app/ps5wl_boot_core.c` from the lkl-kernel tree;
@@ -261,19 +270,22 @@ The ops that talk to the core are a table (`src/session.h`):
   uncached DMAP leaves to write-back. Old `LKL_RAM_F_LEAVES` is refused.
   The BOOT default is `N - R` MiB with `-Dboot_reserve_mib=R` (`R=0` by default,
   nonzero `R` at least 4 MiB and smaller than N); the donated slack backs the
-  PS5 core's private page-table reserve. The desktop installer has explicit
-  `DESKTOP_DONATE_MIB`/`DESKTOP_BOOT_MIB` options, defaulting to 4096/4096
-  (unchanged zero-slack behavior): `make -C launcher ps5wl-install-desktop.elf
-  DESKTOP_DONATE_MIB=12288 DESKTOP_BOOT_MIB=12096 DESKTOP_ADAPTIVE=1`
-  targets up to twelve physically contiguous, 1 GiB-aligned GiB extents
-  under `LKL_RAM_F_DMAP`. It queries available direct memory, then retries
-  from the largest attainable whole-GiB count after releasing every extent
-  of a failed allocation before any DONATE; fewer than two GiB is refused.
-  BOOT takes the **actual** accepted MiB minus 192 MiB (e.g. 11 GiB donation
-  gives 11072 MiB guest RAM, with a ~173 MiB private reserve). This leaves
-  the hosted 32 GiB page-table floor even when the physical pool is smaller.
-  Without `DESKTOP_ADAPTIVE=1`, 12288/12096 remains a strict fixed-size
-  profile. Any physical discontinuity/misalignment fails before DONATE.
+  PS5 core's private page-table reserve. The desktop installer exposes
+  `DESKTOP_DONATE_MIB`/`DESKTOP_BOOT_MIB`/`DESKTOP_ADAPTIVE`, defaulting to
+  8192/8000/1: eight contiguous, 1 GiB-aligned GiB of 12 GiB direct memory
+  are donated, BOOT receives 8000 MiB, and 192 MiB remains for the core's
+  private page tables. The roughly 4 GiB not donated must also support
+  host RADV BOs, GPUD staging, Venus buffers, and the console's own
+  allocations; donating eleven GiB left too little for GL buffer mapping.
+  The adaptive donor queries available direct memory and retries from the
+  largest attainable whole-GiB count, releasing every failed attempt before
+  DONATE; fewer than two GiB is refused. BOOT uses the **actual** accepted
+  MiB minus the configured reserve if the donor accepts fewer than eight
+  GiB. The session logs the largest 16 KiB-aligned direct-memory free extent
+  immediately after donation and alongside live RADV BO bytes (VRAM/GTT)
+  in its low-rate host-memory sampler. To deliberately choose an older
+  strict fixed-size profile, set both MiB options and `DESKTOP_ADAPTIVE=0`;
+  any physical discontinuity or misalignment fails before DONATE.
   The installer refuses a nonzero slack smaller than 4 MiB or BOOT larger
   than donation; adaptive profiles require at least 192 MiB reserve and a
   2..12 GiB target. The earlier 4096/4032 reserve64 profile uses the same
@@ -319,6 +331,13 @@ The ops that talk to the core are a table (`src/session.h`):
   as 64/16 MiB (donation/extent), 256/16, 1024/64, then 3072/256, at most
   16 extents per call. Run each rung only after its predecessor passes.
   Default PS5 builds have neither a guest session nor donation.
+  A session installer must name its frozen target core blob and adjacent
+  `abi-seal.json`: set `PS5WL_CORE_BLOB` and `PS5WL_CORE_ABI_SEAL` when running
+  `PS5WL_SESSION=true compositor/build.sh ps5`. The build verifies the blob
+  SHA256 against its receipt, stages only the blob's sealed core/bridge ABI
+  headers, and verifies both staged hashes again inside `env/run`. Missing or
+  mismatched receipts fail before compiling; live worktree headers are never
+  silently substituted. Boot the installer only with the blob it names.
 - Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
   STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
 
@@ -634,6 +653,11 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    checks the real awk script against a full quartet and THP fixture,
    including late map2m and recolour_large counters; production-size
    fake-core tests cover the ten-second cadence.
+   All guest console reads and read-only SPAWN/WAIT snapshots run on a
+   dedicated diagnostics worker, not ps5wl's Wayland event loop. Its
+   single-slot request queue skips a tick if a prior guest command is still
+   running; a nonblocking socketpair signals completion. The worker stops
+   before core DETACH so guest diagnostics never use a detached core.
    On m3bd R0-v3, the PS5 page-table reserve served pages with zero refusals.
    It only activates when the BOOT RAM length leaves donated slack, hence the
    desktop profile above donates all four 1 GiB extents but BOOTs 4032 MiB;
