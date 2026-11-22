@@ -199,6 +199,22 @@ fail:;
     return -1;
 }
 
+int ps5log_wait_client(unsigned timeout_ms) {
+    unsigned waited = 0;
+    for (;;) {
+        for (size_t i = 0; i < MAX_CLIENTS; ++i)
+            if (atomic_load_explicit(&emergency_fds[i], memory_order_relaxed))
+                return 0;
+        if (waited >= timeout_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        int interval = timeout_ms - waited > 10 ? 10 : (int)(timeout_ms - waited);
+        (void)poll(NULL, 0, interval);
+        waited += (unsigned)interval;
+    }
+}
+
 void ps5log(const char *fmt, ...) {
     char message[4096];
     va_list args;

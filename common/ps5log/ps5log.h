@@ -12,6 +12,9 @@
  * with errno.
  */
 int ps5log_init(const char *name, uint16_t port);
+/* Diagnostic installers may wait for a TCP subscriber before dangerous
+ * startup steps. Returns 0 once a client is accepted, or -1/ETIMEDOUT. */
+int ps5log_wait_client(unsigned timeout_ms);
 /*
  * Thread safe, mirrors to stderr. Formats up to 4095 message bytes; every
  * physical line gets a monotonic-ms/name prefix. Oversized lines split across
