@@ -65,8 +65,16 @@ memory-accounting lock, so that sample's zero counters are **unavailable**,
 not zero usage; sampling never waits for a GPU worker. Imported SHM views
 can alias owned mappings and must not be added to physical usage. It does
 not query other processes or issue a memory sysctl.
-
-
+The native PS5 compositor configures Mesa Zink/RADV's persistent shader cache
+before starting gpud, using `/data/ps5wl/cache` (private mode 0700). It checks
+the app directory's ownership, probes a durable cache-file write/read, and
+logs `requested` or `refused`; refusal disables the cache rather than falling
+back to a writable path outside `/data/ps5wl`. Native host GL uses
+`mesa_glthread=false`: vrend's per-command EGL unbind otherwise waits for
+Gallium's GLthread drain while holding the virgl lock. These settings affect
+only the native compositor/gpud, not the stock Linux guest. A `requested` log
+does not prove reuse: check for actual cache files after the first native GPU
+run and reuse across the next session.
 
 The final no-timeout bundle was installed and automatically exercised on
 firmware 10.60: installer PID 85 registered the icon (`rc=0`), its normal
