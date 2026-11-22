@@ -8,10 +8,15 @@ GALLIUM_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libgallium-26.2.0.so
 DIAGNOSTIC_SECONDS ?= 75
 DESKTOP_SESSION ?= 0
 GPU_VIRGL ?= 0
+GPU_HOST3D ?= 0
 SSH_FORWARD ?= 0
 GPU_TEST_ROOT ?= 0
+GPU_TEST_ROOT_IMAGE ?= /data/lkl/gputest-root.img
+GPU_LOG_VERBOSE ?= 0
+INPUT_CORRELATION ?= $(GPU_TEST_ROOT)
 PROFILE_BENCH_ROOT ?= 0
 SCRIPTED_INPUT ?= 0
+INSTALL_STARTUP_TRACE ?= 0
 PROFILE_BENCH_IMAGE ?= /data/lkl/bench-root.img
 PROFILE_BENCH_UNDERLYING ?= 0
 .PHONY: all clean FORCE
@@ -53,20 +58,26 @@ ps5wl-launch-state.elf: state.c $(REPO)/common/ps5log/ps5log.c Makefile $(CC)
 icon0.png: icon.py
 	python3 $< $@
 ps5wl-install.elf: $(SOURCES) hbldr.h fs.h payload.elf demo.elf vulkan.so egl.so gl.so gallium.so icon0.png Makefile $(CC)
-	$(CC) $(CPPFLAGS) -DPS5WL_DESKTOP_SESSION=$(DESKTOP_SESSION) -DPS5WL_SCRIPTED_INPUT=$(SCRIPTED_INPUT) -DPS5WL_GPU_VIRGL=$(GPU_VIRGL) -DPS5WL_SSH_FORWARD=$(SSH_FORWARD) -DPS5WL_GPU_TEST_ROOT=$(GPU_TEST_ROOT) -DPS5WL_PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) -DPS5WL_PROFILE_BENCH_IMAGE=\"$(PROFILE_BENCH_IMAGE)\" -DPS5WL_PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING) $(CFLAGS) $(LDFLAGS) $(SOURCES) $(LDLIBS) -o $@
+	@case '$(GPU_HOST3D)' in 0|1) ;; *) echo 'GPU_HOST3D must be 0 or 1' >&2; exit 2;; esac
+	python3 $(REPO)/gpu-server/build.py ps5 --verify $(if $(filter 1,$(GPU_HOST3D)),--host3d,)
+	@test -r "$(PAYLOAD).gpud-archive-sha256" || { echo "Missing payload GPUD archive seal: $(PAYLOAD).gpud-archive-sha256; rebuild compositor" >&2; exit 1; }
+	sha256sum -c "$(PAYLOAD).gpud-archive-sha256"
+	$(CC) $(CPPFLAGS) -DPS5WL_DESKTOP_SESSION=$(DESKTOP_SESSION) -DPS5WL_SCRIPTED_INPUT=$(SCRIPTED_INPUT) -DPS5WL_INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) -DPS5WL_GPU_VIRGL=$(GPU_VIRGL) -DPS5WL_GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) -DPS5WL_SSH_FORWARD=$(SSH_FORWARD) -DPS5WL_GPU_TEST_ROOT=$(GPU_TEST_ROOT) -DPS5WL_GPU_TEST_ROOT_IMAGE=\"$(GPU_TEST_ROOT_IMAGE)\" -DPS5WL_PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) -DPS5WL_PROFILE_BENCH_IMAGE=\"$(PROFILE_BENCH_IMAGE)\" -DPS5WL_PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING) $(CFLAGS) $(LDFLAGS) $(SOURCES) $(LDLIBS) -o $@
+	cp $(REPO)/build/ps5/sysroot/lib/libps5wl-gpud.a.source-receipt.json $@.gpud-source-receipt.json
+	sha256sum $@ $@.gpud-source-receipt.json >$@.sha256
 ps5wl-uninstall.elf: $(SOURCES) hbldr.h fs.h Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -DUNINSTALL $(SOURCES) $(LDLIBS) -o $@
 else
 ps5wl-install.elf ps5wl-uninstall.elf: FORCE
-	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GL_LIBRARY=$(GL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) SCRIPTED_INPUT=$(SCRIPTED_INPUT) DESKTOP_SESSION=$(DESKTOP_SESSION) GPU_VIRGL=$(GPU_VIRGL) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE) PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING)
+	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) DESKTOP_SESSION=$(DESKTOP_SESSION) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE) PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING)
 
 # Explicit desktop profile: unlike the plain installer target, this compiles
 # the session payload with matched donation/BOOT sizes before packaging it.
 # Zero slack retains the previously used 4096/4096 baseline; nonzero slack
 # must leave at least 4 MiB for the core's private page-table reserve.
-DESKTOP_DONATE_MIB ?= 4096
-DESKTOP_BOOT_MIB ?= 4096
-DESKTOP_ADAPTIVE ?= 0
+DESKTOP_DONATE_MIB ?= 8192
+DESKTOP_BOOT_MIB ?= 8000
+DESKTOP_ADAPTIVE ?= 1
 .PHONY: ps5wl-install-desktop.elf
 ps5wl-install-desktop.elf:
 	@set -eu; donate='$(DESKTOP_DONATE_MIB)'; boot='$(DESKTOP_BOOT_MIB)'; \
@@ -86,9 +97,15 @@ ps5wl-install-desktop.elf:
 		echo "desktop adaptive donor needs 2..12 GiB target and at least 192 MiB reserved" >&2; exit 2; \
 	fi; \
 	echo "desktop RAM: donate $$donate MiB as 1 GiB extents, BOOT $$boot MiB, reserve $$reserve MiB"; \
-	PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
-	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 SCRIPTED_INPUT=$(SCRIPTED_INPUT) GPU_VIRGL=$(GPU_VIRGL) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
+	PS5WL_LOG_VERBOSE=$$( [ '$(GPU_LOG_VERBOSE)' = 1 ] && echo true || echo false ) PS5WL_INPUT_CORRELATION=$$( [ '$(INPUT_CORRELATION)' = 1 ] && echo true || echo false ) PS5WL_GPUD_HOST3D=$(GPU_HOST3D) PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
+	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
 	cp ps5wl-install.elf $@
+	cp ps5wl-install.elf.gpud-source-receipt.json $@.gpud-source-receipt.json
+	sha256sum $@ $@.gpud-source-receipt.json >$@.sha256
 endif
 clean:
-	rm -f ps5wl-install.elf ps5wl-uninstall.elf ps5wl-launch-probe.elf ps5wl-launch-test.elf ps5wl-launch-input.elf ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf demo.elf vulkan.so egl.so gl.so gallium.so icon0.png
+	rm -f ps5wl-install.elf ps5wl-install.elf.gpud-source-receipt.json ps5wl-install.elf.sha256 \
+		ps5wl-install-desktop.elf ps5wl-install-desktop.elf.gpud-source-receipt.json ps5wl-install-desktop.elf.sha256 \
+		ps5wl-uninstall.elf ps5wl-launch-probe.elf ps5wl-launch-test.elf ps5wl-launch-input.elf \
+		ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf \
+		demo.elf vulkan.so egl.so gl.so gallium.so icon0.png

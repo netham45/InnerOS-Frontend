@@ -51,6 +51,12 @@
 #if PS5WL_GPU_TEST_ROOT != 0 && PS5WL_GPU_TEST_ROOT != 1
 #error "PS5WL_GPU_TEST_ROOT must be 0 or 1"
 #endif
+#ifndef PS5WL_GPU_TEST_ROOT_IMAGE
+#define PS5WL_GPU_TEST_ROOT_IMAGE "/data/lkl/gputest-root.img"
+#endif
+#ifndef PS5WL_GPU_LOG_VERBOSE
+#define PS5WL_GPU_LOG_VERBOSE 0
+#endif
 #ifndef PS5WL_PROFILE_BENCH_ROOT
 #define PS5WL_PROFILE_BENCH_ROOT 0
 #endif
@@ -62,6 +68,17 @@
 #endif
 #ifndef PS5WL_PROFILE_BENCH_UNDERLYING
 #define PS5WL_PROFILE_BENCH_UNDERLYING 0
+#endif
+#ifndef PS5WL_INSTALL_STARTUP_TRACE
+#define PS5WL_INSTALL_STARTUP_TRACE 0
+#endif
+#if PS5WL_INSTALL_STARTUP_TRACE != 0 && PS5WL_INSTALL_STARTUP_TRACE != 1
+#error "PS5WL_INSTALL_STARTUP_TRACE must be 0 or 1"
+#endif
+#if PS5WL_INSTALL_STARTUP_TRACE
+#define INSTALL_STEP(...) ps5log(__VA_ARGS__)
+#else
+#define INSTALL_STEP(...) ((void)0)
 #endif
 #ifndef UNINSTALL
 ASSET(payload, "payload.elf");
@@ -96,6 +113,7 @@ static void stop(int sig) { (void)sig; running = 0; }
 
 #ifndef UNINSTALL
 static int directory(const char *path) {
+ INSTALL_STEP("installer startup mkdir begin path=%s", path);
  if (!mkdir(path, 0755)) return 0;
  struct stat st;
  return errno == EEXIST && !stat(path, &st) && S_ISDIR(st.st_mode) ? 0 : -1;
@@ -103,6 +121,7 @@ static int directory(const char *path) {
 static int save(const char *path, const void *data, size_t size) {
  char tmp[512];
  if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return -1;
+ INSTALL_STEP("installer startup save begin path=%s bytes=%zu", path, size);
  int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
  if (fd < 0) return -1;
  const unsigned char *p = data;
@@ -113,10 +132,13 @@ static int save(const char *path, const void *data, size_t size) {
   if (n <= 0) { close(fd); unlink(tmp); return -1; }
   p += n; left -= n;
  }
+ INSTALL_STEP("installer startup save write done path=%s", path);
  int rc = fsync(fd);
+ INSTALL_STEP("installer startup save fsync end path=%s rc=%d errno=%d", path, rc, errno);
  if (close(fd)) rc = -1;
  if (!rc) rc = rename(tmp, path);
  if (rc) unlink(tmp);
+ INSTALL_STEP("installer startup save end path=%s rc=%d errno=%d", path, rc, errno);
  return rc;
 }
 #if PS5WL_SCRIPTED_INPUT
@@ -130,6 +152,7 @@ static int install_recipe(void) {
   "key Alt+Space\ntext konsole --hold -e glxinfo\nkey Enter\n"
   "delay 90\nlogout\nwait greeter\n";
  const char *tmp=ROOT "/script-input.recipe.new";
+ INSTALL_STEP("installer startup script begin path=%s bytes=%zu", tmp, sizeof(recipe)-1);
  int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
  if(fd<0) return -1; /* never silently reuse a stale installer recipe */
  size_t at=0;
@@ -140,17 +163,21 @@ static int install_recipe(void) {
   at+=(size_t)n;
  }
  int rc=fsync(fd);
+ INSTALL_STEP("installer startup script fsync end rc=%d errno=%d", rc, errno);
  if(close(fd)) rc=-1;
  if(!rc) rc=rename(tmp,ROOT "/script-input.recipe");
  if(rc) unlink(tmp);
+ INSTALL_STEP("installer startup script end rc=%d errno=%d", rc, errno);
  return rc;
 }
 #endif
 
 static int install(void) {
  if (directory(ROOT) || directory(ROOT "/bin") || directory(APP) || directory(APP "/sce_sys")) return -1;
+ INSTALL_STEP("installer startup directories ready");
 #if PS5WL_SCRIPTED_INPUT
  if (install_recipe()) return -1;
+ INSTALL_STEP("installer startup scripted-input ready");
 #endif
  if (save(ROOT "/libvulkan.so.1", vulkan_payload, vulkan_payload_end-vulkan_payload) ||
      save(ROOT "/libgallium-26.2.0.so", gallium_payload, gallium_payload_end-gallium_payload) ||
@@ -169,6 +196,7 @@ static int install(void) {
         (size_t)(gallium_payload_end-gallium_payload),
         (size_t)(egl_payload_end-egl_payload),
         (size_t)(gl_payload_end-gl_payload), ROOT);
+ INSTALL_STEP("installer startup title registration begin title=%s", TITLE);
  uint32_t handle;
  int (*install_dir)(const char *, const char *, void *) = NULL;
  if (!kernel_dynlib_handle(-1, "libSceAppInstUtil.sprx", &handle))
@@ -244,8 +272,10 @@ static int serve(int sock) {
   /* PS5 SDK rtld ignores RUNPATH for nested Mesa DT_NEEDED entries. P8
    * proved native /data DSOs load with this path; guest env stays stock. */
   "LD_LIBRARY_PATH=" ROOT,
-  /* Native renderer diagnostics only; these never enter the stock guest. */
+  /* Native renderer diagnostics only; never enter the stock guest. */
+#if PS5WL_GPU_LOG_VERBOSE
   "MESA_DEBUG=1", "LIBGL_DEBUG=verbose", "EGL_LOG_LEVEL=debug",
+#endif
 #endif
 #if PS5WL_PROFILE_BENCH_ROOT
   "PS5WL_LKL_ROOT_IMG=" PS5WL_PROFILE_BENCH_IMAGE, "PS5WL_PROFILE_GUEST=1",
@@ -253,7 +283,7 @@ static int serve(int sock) {
 #if PS5WL_GPU_TEST_ROOT
   /* Only this native PS5 session selects the independent custom GPU test
    * image; the user's stock /data/lkl/root.img is never changed. */
-  "PS5WL_LKL_ROOT_IMG=/data/lkl/gputest-root.img",
+  "PS5WL_LKL_ROOT_IMG=" PS5WL_GPU_TEST_ROOT_IMAGE,
 #endif
 #if PS5WL_PROFILE_BENCH_UNDERLYING
   "PS5WL_LKL_TRY_UNDERLYING=1",
@@ -310,6 +340,15 @@ int main(void) {
 #endif
  );
  if (ps5log_init("ps5wl-launcher", 9580)) return 1;
+ INSTALL_STEP("installer main entered pid=%d log_port=9580", getpid());
+#if PS5WL_INSTALL_STARTUP_TRACE
+ if (ps5log_wait_client(15000)) {
+  ps5log("installer startup logger client timeout errno=%d; refusing install", errno);
+  ps5log_flush_wait(30000);
+  return 1;
+ }
+ INSTALL_STEP("installer startup logger client connected; installing only after observer attaches");
+#endif
 #if PS5WL_PROFILE_BENCH_ROOT
  ps5log("profile guest image=%s (user root.img untouched)", PS5WL_PROFILE_BENCH_IMAGE);
 #endif
@@ -321,12 +360,14 @@ int main(void) {
 #endif
  );
  signal(SIGPIPE,SIG_IGN);
+ INSTALL_STEP("installer startup authid begin");
  uint64_t old_authid=kernel_get_ucred_authid(-1);
  int credential_rc=kernel_set_ucred_authid(-1,0x4801000000000013ULL);
  ps5log("launcher authid previous=0x%llx set_rc=%d effective_uid=%u",
         (unsigned long long)old_authid,credential_rc,geteuid());
  if(credential_rc) { ps5log_flush_wait(30000); return 1; }
  signal(SIGINT,stop); signal(SIGTERM,stop);
+ INSTALL_STEP("installer startup appinst initialize begin");
  int rc=sceAppInstUtilInitialize();
  ps5log("sceAppInstUtilInitialize rc=0x%x",rc);
  if(rc) { ps5log_flush_wait(30000); return 1; }
@@ -358,6 +399,7 @@ int main(void) {
  ps5log_flush_wait(30000);
  return rc ? 1 : 0;
 #else
+ INSTALL_STEP("installer startup HTTP9581 socket/bind/listen begin");
  int sock=socket(AF_INET,SOCK_STREAM,0);
  struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(9581),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
  if(sock<0 || bind(sock,(void *)&addr,sizeof(addr)) || listen(sock,8)) {
@@ -365,10 +407,12 @@ int main(void) {
   if(sock>=0) close(sock);
   sceAppInstUtilTerminate(); ps5log_flush_wait(30000); return 1;
  }
+ INSTALL_STEP("installer startup install begin");
  rc=install();
  ps5log("install result=%d errno=%d stable_target=%s",rc,errno,TARGET);
  sceAppInstUtilTerminate();
  if(!rc) {
+  INSTALL_STEP("installer startup user-service initialize begin");
   int priority=256;
   rc=sceUserServiceInitialize(&priority);
   ps5log("sceUserServiceInitialize rc=0x%x; ready http=127.0.0.1:9581 logs=9580",rc);
