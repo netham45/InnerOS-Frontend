@@ -7,3 +7,4 @@ gpu-server/core/patches/0012-embed-vrend-no-proxy.patch whitespace=-blank-at-eol
 gpu-server/core/patches/0015-ps5-vrend-pipe-sync-wake.patch whitespace=-blank-at-eol
 gpu-server/core/patches/0017-vrend-bind-egl-api-per-thread.patch whitespace=-blank-at-eol
 gpu-server/core/patches/0018-log-native-egl-init-stages.patch whitespace=-blank-at-eol
+gpu-server/core/patches/0019-vrend-restore-current-context-on-create-destroy.patch whitespace=-blank-at-eol
