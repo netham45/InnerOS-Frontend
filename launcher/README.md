@@ -44,11 +44,27 @@ listener on an untrusted network; it closes on guest HALT.
 
 For an independent custom GPU test guest, additionally pass `GPU_TEST_ROOT=1`.
 This selects `/data/lkl/gputest-root.img` through the PS5 **native** launch
-environment, instead of changing or replacing the user's stock
-`/data/lkl/root.img`. It is incompatible with `PROFILE_BENCH_ROOT=1`, and the
-default remains the stock root. The test image carries a dedicated SSH key
-and Plasma X11 autologin; keep the private key outside the image and use the
-explicit `SSH_FORWARD=1` only on a trusted network.
+environment, without replacing the user's stock `/data/lkl/root.img`. For a
+second isolated image, set `GPU_TEST_ROOT_IMAGE=/data/lkl/gputest2-root.img`
+while building the installer; the existing GPU test image stays unchanged.
+It is incompatible with `PROFILE_BENCH_ROOT=1`, and the default remains the
+stock root. The test image carries a dedicated SSH key and Plasma X11
+autologin; keep the private key outside the image and use `SSH_FORWARD=1`
+only on a trusted network.
+
+Logging is quiet by default: native PS5 per-input/flip and GPU context-probe
+traces are compiled out; state changes, failures, and 15-second summaries
+remain. An explicit `GPU_LOG_VERBOSE=1` build enables per-event compositor and
+native Mesa diagnostics. For per-client GPUD tracing, rebuild its archive with
+`gpu-server/build.py ps5 --host3d --vtest-trace` and seal against that profile.
+The VideoOut 15-second flip summary includes `rss_peak_kb` from the
+compositor's own `getrusage`, plus the GPUD's live anonymous staging,
+host3d mirror SHM, Venus host charge and owned/imported SHM views, direct
+staging pool and backing totals. `gpu_mem_rc=-16` means a worker held a
+memory-accounting lock, so that sample's zero counters are **unavailable**,
+not zero usage; sampling never waits for a GPU worker. Imported SHM views
+can alias owned mappings and must not be added to physical usage. It does
+not query other processes or issue a memory sysctl.
 
 
 

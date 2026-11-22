@@ -177,6 +177,17 @@ compositor/   start/stop call sites only (Ps5Backend)
 common/ps5wl-client   sets VTEST_SOCKET_NAME default (Clients)
 ~/lkl-freebsd host/   virtio-gpu device model + renderer client (LKL owner)
 ```
+For a PS5-only stalled-Venus diagnosis, build gpud with
+`env/run python3 gpu-server/build.py ps5 --host3d --vtest-trace`. The trace is
+off by default. Each Venus vtest client logs its first 16 completed commands
+and one last-command snapshot after five seconds idle (command ID, payload
+words, start/end timestamps and outstanding fence/sync waits); its diagnostic
+poll sleeps for five seconds, while an ordinary idle client still sleeps until
+a socket or fence event. Vtest sync commands 19–23 are transport synchronization,
+not Vulkan `GetSemaphoreFdKHR`; that export is logged by the vkr sync-trace
+patch within the opaque Venus submit. The compositor's guest-gpu line separately
+reports submitted/completed fences and wait/doorbell counters from the core.
+
 
 Compositor API, called from `main` before backend init:
 ```c

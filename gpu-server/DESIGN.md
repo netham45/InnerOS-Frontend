@@ -445,6 +445,20 @@ through the still-live resource after freeing the Vulkan allocation.
 PS5 compile/link uses `env/run python3 gpu-server/build.py ps5`, including the
 repository `cross/bin/prospero-clang` compatibility wrappers. The static archive,
 header and `lib/pkgconfig/ps5wl-gpud.pc` install in `build/ps5/sysroot`.
+The PS5 builder writes `libps5wl-gpud.a.source-receipt.json` beside the archive:
+it records the archive SHA-256, build settings, and SHA-256 of each local GPU
+source, pinned upstream/patch input, and staged renderer source. Compositor and
+installer builds verify the complete receipt, including the requested HOST3D,
+trace and profiling switches, and refuse missing, stale or mismatched archives;
+rebuild gpud before packaging after any source or profile change. A tested
+OpenGL 4.6 desktop requires `gpu-server/build.py ps5 --host3d`, then
+`PS5WL_GPUD_HOST3D=1 compositor/build.sh ps5` and
+`make -C launcher ps5wl-install-desktop.elf GPU_HOST3D=1`. Without those
+matched settings the safe default intentionally clears guest buffer storage
+and exposes OpenGL 4.3, not 4.6. The compositor records its linked GPUD
+archive SHA beside the payload, and the installer rejects a payload built
+against any other archive. The installer retains the source manifest and its
+SHA-256 next to its ELF.
 The PS5 Vulkan library default is `/data/ps5wl/libvulkan.so.1`, overridable with
 `PS5WL_VULKAN_LIBRARY`; no environment is needed in the hbldr-launched app.
 PS5 logger messages use the compositor's ps5log path. The console defaults
@@ -526,6 +540,41 @@ fails. The Venus Vulkan context and virgl GL contexts use one gpud archive,
 sharing the pinned renderer's global tables, not a proxy or a second renderer
 with colliding object IDs. Venus-generated blobs use the upper half of the
 32-bit resource-ID range, leaving lower-half IDs to the guest virgl device.
+The cross-capset `0x100 RESOURCE_IMPORT` message brings a Venus HOST3D
+shared-memory descriptor into a virgl context under its existing high-bit
+resource ID; the renderer owns the received descriptor after import, and each
+virgl context holds a separate ref. `core/patches/0022-vrend-venus-shm-texture.patch`
+materializes a supported linear RGBA/BGRA/XRGB image as a GL texture and
+refreshes changed bytes at source use. This requires the matching core
+cross-capset import path; merely installing gpud's patch does not make a
+Venus-presented guest image visible to the compositor.
+
+On PS5, Venus' external DMA_BUF/SHM images have only the host-pointer-importable
+memory type (type 5 in the measured RADV memory table). The guest's stock Mesa
+WSI requires `DEVICE_LOCAL` for its prime image; PS5's unified GDDR6 type 5
+is GPU-accessible even though RADV labels its system heap nonlocal.
+`core/patches/0023-ps5-unified-import-device-local.patch` advertises the
+real, host-pointer-importable type 5 as `DEVICE_LOCAL|HOST_VISIBLE|COHERENT|
+HOST_CACHED`, and marks its heap device-local, without changing the host
+memory-type index used for allocation/import. The change is PS5-only; the
+renderer still imports SHM through the host-pointer path. Stock guests get no
+environment override. Venus-to-virgl texture import also accepts Mesa/Xorg's
+`DRM_FORMAT_MOD_INVALID` modifier in `0022`.
+
+`0027-vrend-retain-untyped-on-soft-fail.patch` keeps a shared-memory resource
+untyped until its GL replacement is ready. If a tiny placeholder or sampler
+view allocation fails, later sampler creation retries the type; a bounded
+64-handle, allocation-free list per subcontext skips unavailable views and
+unbinds a stale texture instead of losing the virgl context. Normal commands
+and fences remain live; the fault-injection hook is compiled out on PS5.
+
+Stock Venus can issue `vkAllocateMemory` asynchronously and bind the returned
+handle before observing a host allocation failure. `0026-vkr-alloc-failure-reason`
+logs the guest memory ID, size, type, VkResult and SHM failure stage so a missing
+object on later `vkBindImageMemory2` can be attributed to its actual failed
+allocation, not mistaken for a graphics-context lifetime bug. These logs do not
+make a rejected allocation safe for stock guests; the host must provide usable
+memory rather than relying on an asynchronous error reply.
 
 Each virgl vtest socket holds its own renderer context and references to
 device-owned resources: private `0x102` creates the resource with the guest
@@ -533,9 +582,43 @@ ID and **flags**, `0x101` attaches it to a second context, and either socket
 may unref/exit first without releasing the surviving context's resource.
 `0x103` checks the touched-row transfer size before inline `GET`/`PUT`;
 `PUT` sends exactly the declared byte count, with no alignment padding.
+Private virgl backing (`0x104`) permits up to 1 GiB per resource and 4 GiB
+of mapped staging across gpud, separately from the 128 MiB HOST3D mirror
+quota. Transfers remain bounded to 64 MiB per wire command. The core sends
+`0x108 RESOURCE_STAGING_RELEASE` with `[id, offset_lo, offset_hi, bytes]`
+only after the TO_HOST/transfer GPU fence retires; gpud returns
+`[1, 0x108, positive_errno]`. Native FreeBSD backing is anonymous and uses
+`madvise(MADV_FREE)` on whole interior pages without invalidating the stable
+renderer iov; `MADV_DONTNEED` may discard dirty data too early. On PS5 the
+foreground app's flexible memory budget is ~409 MiB for *mapped virtual
+size*, so a 63 MiB anonymous backing failed even at ~92 MiB of live virgl
+staging. The PS5 instead allocates each stable iov and each PULL snapshot
+from 2 MiB-aligned, CPU-writable **direct memory**, as VideoOut does, after
+measuring the largest contiguous available run. `0x108` acknowledges the
+validated completed transfer but cannot discard those physical pages while
+vrend owns the iov: direct memory is released on DETACH/UNREF, or after
+the PULL has transmitted every byte for its short-lived snapshot. The pool
+has only about 1 GiB left after an 11 GiB donated guest; errors log the SDK
+phase/result and the measured largest run, not just the logical quota.
+Owner, type and range errors do not disconnect the vtest client.
+The compositor's synchronous gpud fence wait includes acquisition of both
+gpud locks in its 200 ms deadline; contention returns `-ETIMEDOUT`, never
+optimistic success or an unbounded main-loop heartbeat stall.
+
 Nonzero virgl ring indexes are refused; `SUBMIT_CMD2` ring zero creates
 real renderer context fences, whose completion signals the vtest timeline.
 No software GL/Vulkan renderer is an acceptance fallback.
+
+Virgl `SUBMIT_CMD2` runs the actual vrend decoder. A structurally valid submit
+whose renderer rejects the command stream leaves the vtest socket open and
+records the positive errno on **that** client; the core immediately queries
+`0x109 GET_LAST_SUBMIT_STATUS` (`[0, 0x109]` → `[1, 0x109, errno]`).
+Reading clears the status; the core returns `INVALID_PARAMETER` for that
+submit rather than losing unrelated virgl/Venus contexts. In vrend 1.2.0 a
+malformed command can poison its own renderer context (`in_error`), so a
+subsequent valid submit on that *same* context still fails until the guest
+recreates it. The native real-renderer `vtest-submit-status.py` tests both
+the positive error and an independent client's successful next submit.
 
 Virgl capsets 1 and 2 are generated and validated once immediately after
 renderer initialization, before any guest GL context exists. Subsequent
@@ -545,6 +628,44 @@ support by temporarily binding an FBO and then incorrectly binding FBO zero:
 regenerating capset 2 while another client's draw context is current would
 invalidate its next `CLEAR`/draw. Cache failure keeps virgl fail-closed; the
 cached storage is released only after all client workers drain at shutdown.
+
+The Zink host's renderer string can name its Vulkan driver `MESA` in
+uppercase. Pinned vrend's case-sensitive Mesa renderer heuristic would then
+omit `VIRGL_CAP_ARB_BUFFER_STORAGE` despite real host `GL_ARB_buffer_storage`,
+holding the stock guest's OpenGL core and compatibility versions at 4.3.
+Patch `core/patches/0020-vrend-recognize-zink-buffer-storage.patch` recognizes
+Zink only with the Mesa GL vendor, and preserves vrend's host-extension and
+external-blob guards.
+The PS5 build defaults to `PS5WL_GPUD_HOST3D=0`: gpud omits its seven-word
+blob handler and clears the buffer-storage cap from its immutable reply,
+because the GPU server cannot serve that capability without the coherent
+HOST3D path. `gpu-server/build.py ps5 --host3d` enables both only after its
+complete renderer/core pair is proven. Ordinary Venus six-word blobs and
+hardware virgl OpenGL 4.3 work unchanged in the default build.
+
+Guest 4.5 additionally requires a real host-visible,
+coherent HOST3D buffer: the core sends the guest's resource ID as a seventh
+`RESOURCE_CREATE_BLOB` word, and gpud returns a SHM descriptor for that ID.
+The gpud holds vrend's persistently mapped GL buffer, a SHM mapping and a
+bytewise changed-value shadow (128 MiB per blob, 512 MiB total across all
+three copies). The GL buffer is zeroed once after mapping so its initially
+undefined contents match SHM and shadow. Gpud merges guest writes before
+submit and completed GPU writes back into SHM before retiring the fence.
+The guest never maps a fake dma-buf
+and failures return `[0, errno]` without dropping the other GL contexts.
+`core/patches/0021-vrend-persistent-buffer-transfer.patch` reuses the first
+GL buffer mapping during transfer PUT/GET and unmaps it only at final release;
+the pinned vrend otherwise double-maps and invalidates guest-visible memory.
+The native FreeBSD stand-in exercised GL draw, GPU copy, both transfer
+directions and resource lifetime through the seventh-word blob protocol.
+No forced guest GL version or software fallback qualifies.
+
+The PS5 gpud initializes vrend with EGL, surfaceless and thread-sync flags,
+**not** `VIRGL_RENDERER_USE_EXTERNAL_BLOB`: Venus exports ordinary SHM
+through its separate host-pointer path. Upstream `virgl_test_server` sets
+`USE_EXTERNAL_BLOB` by default, which intentionally suppresses the buffer
+storage cap even with this patch. A native VM stand-in validating the PS5
+path must omit that flag without weakening vrend's guard.
 
 On PS5, the virgl renderer's blocking GLsync completion thread uses a
 nonblocking pipe rather than unavailable eventfd to wake the gpud socket
@@ -557,9 +678,10 @@ separate benchmark image: an explicit Vulkan layer logs create/acquire/
 submit/present entry and exit; RADV-PS5 logs the export's actual pending
 and sequence state before and after the blocking semaphore wait.
 
-Stream TRANSFER3D cannot use the inline GET/PUT socket buffers as persistent
-renderer backing. Private `0x104` attaches up to 256 MiB process-wide of
-per-resource staging, `0x105` detaches it, and `0x106` mirrors exact (unpadded)
+Stream TRANSFER3D cannot use inline GET/PUT socket buffers as persistent
+renderer backing. Private `0x104` attaches per-resource staging (the PS5 core
+caps each guest resource at 256 MiB; the host's pool and small-anonymous quotas
+are tighter), `0x105` detaches it, and `0x106` mirrors exact (unpadded)
 guest bytes to that staging before TO_HOST. After an asynchronous FROM_HOST,
 the guest must wait on an explicit SUBMIT_CMD2 sync point before `0x107` copies
 the completed staging back; each PUSH/PULL is capped at 64 MiB. Staging lasts
@@ -581,3 +703,112 @@ transfer and fencing passed. The PS5 has admitted virgl contexts and drawn
 Xorg glamor through Zink over RADV, but whole-session hardware GL still
 requires the core to mirror dumb 2D buffers to the renderer (Xorg's missing
 resource 2 caused ctx loss); no software GL/Vulkan fallback qualifies.
+
+For the PS5 Wayland/KWin route, `core/patches/0022-vrend-venus-shm-texture.patch`
+imports Venus HOST3D SHM images into vrend textures by resource ID.
+`0024-vrend-wayland-r10g10b10x2-soft-layout.patch` also accepts KWin's
+plain 32-bit `R10G10B10X2_UNORM` (format 308, 500×500, stride 2048,
+`DRM_FORMAT_MOD_INVALID`). Unsupported non-linear modifiers produce a
+quota-charged cleared texture rather than reading invalid SHM or losing the
+whole context. In the native Plasma Wayland VM, WaylandBridge measured eight
+more imports, zero import errors/context losses, and 1174/1174 completed
+fences; PS5 hardware behavior still needs its own run.
+
+## R4r pre-donation virgl staging pool
+
+The PS5 compositor calls `ps5wl_gpud_prepare_virgl_staging_pool()` on its main
+thread **after** native VideoOut, Zink/vrend initialization and virgl capset
+preflight, but **before** asynchronous guest attachment, 11 GiB donation and
+BOOT. A failure returns negative errno and the hardware-virgl session must not
+BOOT. Native host gpud and the separately frozen no-direct-memory A/B binary
+retain their prior behavior.
+
+Preparation queries the largest 2 MiB-aligned direct-memory run in physical
+**offsets** `[0,1 GiB)`; donor offsets `[1 GiB,12 GiB)` remain untouched.
+It selects `min(256 MiB, largest_low_run - 512 MiB - 64 MiB)`, rounded down to
+2 MiB, and refuses less than 64 MiB. The 512 MiB term is a contiguous low
+RADV floor, the additional 64 MiB is a VideoOut margin; neither is a measured
+free page-table-node count. The allocation uses SDK direct type 12, CPU
+read/write protection `0x03`, flags zero, a single 2 MiB-aligned physical
+extent and a single lifetime mapping. Startup logs each SDK query, allocation
+and map **before and after** the call (including calling thread, offset, size,
+VA/physical alignment); it queries again after mapping and refuses less than
+512 MiB largest contiguous low remainder. A 256 MiB 2 MiB-leaf mapping has
+at most 128 leaf pages, not a measured page-table-node consumption. No
+partial `mprotect`, unmap, remap or MADV_FREE touches this mapping.
+
+Virgl staging prefers the mutex-protected, coalescing 16 KiB-granularity direct
+pool for resources at least 8 MiB; smaller resources prefer anonymous `mmap`.
+The 160 MiB aggregate anonymous limit applies to every anonymous fallback,
+including large resources. An anonymous quota refusal or `mmap` ENOMEM tries
+the direct pool even below 8 MiB; pool exhaustion tries anonymous memory
+subject to its quota and the actual mapping result. No client worker invokes
+an SDK direct-memory function. Direct allocation spans are rounded up to 16
+KiB, but only the requested bytes are attached to vrend. Quota charges occur
+only after attach succeeds; detach or last-reference teardown returns the
+charge to the actual allocation route exactly once. Anonymous backing alone
+may use page-aligned MADV_FREE; direct backing remains pinned until teardown.
+PULL sends its original single reply in chunks using at most 2 MiB scratch
+from the pool. If a full 256 MiB guest backing occupies the entire pool,
+only this bounded scratch falls back to the same 160 MiB small-anonymous quota;
+it is freed after the reply. Each chunk is copied under the renderer lock
+and sent outside it, never another 64 MiB snapshot.
+The `gpu-server/tests/ps5-staging-pool.c` fixture supplies the
+fake SDK with low-range verification, one map per preparation, concurrency,
+66,355,200-byte backing, pool-full anonymous readback scratch, exhaustion,
+coalescing and retained-on-unmap-failure assertions; the focused fake-SDK
+host fixture passed.
+
+The pool remains mapped after unsuccessful GPUD drain (`-EBUSY`), including
+vrend's asynchronous cleanup. Only after all vtest workers, vrend, renderer
+clients and vkr have fully drained does gpud unmap and release the **whole**
+extent; a failed unmap retains its physical allocation for a later shutdown
+retry. The large-resource pool does not replace the separate planned
+zero-staging `ATTACH_RUNS` work.
+
+## R4s4 backing refusal and memory accounting
+
+Backing allocation reports the successful route and both attempted route
+statuses (`-1` means not tried); if neither route works, one positive errno
+reply rejects only that resource while the vtest socket and its vrend contexts
+remain live. vrend's `virgl_resource_attach_iov` returns EINVAL only when an
+iov was already attached, and does not mark any GL context in error; an
+unbacked resource later used in an invalid guest command can still make vrend
+mark that guest context `in_error`. The core frontend must not turn the attach
+errno into a context-wide loss or retry the refused resource as though it was
+attached.
+
+At each backing refusal GPUD logs current tracked anonymous staging bytes,
+pool free/largest span, mirror SHM and Venus owned/imported SHM mapping views.
+It also samples **only its own pid's** `KERN_PROC_VMMAP` on refusal, no more
+than once per second. The summed DEFAULT/SWAP virtual mapped spans include
+anonymous and SHM mappings but exclude direct PHYS mappings; this is not an
+SDK quota-remaining value. Cached samples carry their age, and failed or
+malformed queries log `unavailable` plus errno instead of a fabricated zero.
+The SDK `sceKernelAvailableFlexibleMemorySize` cannot substitute: a touched
+1 GiB SHM allocation left its value unchanged (`probes/RESULTS.md:144-162`).
+No VM-map sysctl runs on a periodic path or at context destruction.
+
+At virgl context destruction the remaining exact GPUD backing anonymous
+charge, direct-pool occupancy and mirror SHM bytes are logged after dropping
+all resource references. At Venus context destruction the remaining host
+allocation charge, owned/imported mapped SHM views and their process-lifetime
+high-water marks are logged separately; imported views can alias an owned
+object and must not be added to physical consumption. These tracked counters
+do not measure unrelated compositor allocations. The fake-SDK staging fixture
+exercises both fallback directions,
+quota denial and pool-lifetime invariants; the real host vrend wire fixture
+forces a host `mmap` ENOMEM, checks both contexts stay usable and then
+reattaches/detaches that same resource after restoring the host address-space
+limit.
+
+The vtest worker marks socket poll, recv, renderer command and teardown with
+an atomic phase and monotonic timestamp. A dedicated watchdog thread sleeps
+on a one-second timed condition wait, inspects fixed atomic slots and reports
+non-idle phases older than two seconds. It never takes a client, registry or
+vrend lock. It remains active throughout socket teardown; after clients
+drain it is joined only after completion is signaled, within the drain
+deadline. Normal/error/peer-EOF exits report fd, context, command and reason.
+Process-fatal signals cannot safely invoke C cleanup or logging;
+a blocked worker is observable through its last watchdog phase, but a
+process-wide fatal signal requires the external supervisor's process record.

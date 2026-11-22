@@ -131,12 +131,13 @@ maximum byte end 8,830,976, below both SDL's extent and each 10 MiB allocation.
 This rules out an ordinary out-of-bounds CPU tile write, not a VideoOut fault.
 
 `safety.c` installs alternate-stack fatal handlers and an independent watchdog.
-Normal rendering closes VideoOut and exits after three seconds without a
-main-loop heartbeat or at the validation hard deadline. In-process GPU-server
-startup instead has a bounded 30-second phase, and shutdown an eight-second
-phase around its five-second drain; VideoOut activation clears the startup
-deadline and restores ordinary heartbeat/validation monitoring. Fatal text is
-sent without allocation or locks to stderr
+After one second without a main-loop heartbeat it logs the current main-loop
+callback and its age once per stall; ordinary rendering closes VideoOut after
+three seconds without a heartbeat or at the validation hard deadline. In-process
+GPU-server startup instead has a bounded 30-second phase, and shutdown an
+eight-second phase around its five-second drain; VideoOut activation clears
+the startup deadline and restores ordinary heartbeat/validation monitoring.
+Fatal text is sent without allocation or locks to stderr
 and connected nonblocking log sockets. Normal teardown closes VideoOut, joins
 the bounded waiter, unmaps/releases memory and deletes the equeue. Registration
 ownership follows SDL_ps5video.c@ee4c47d's close-only contract; explicit
@@ -156,14 +157,21 @@ SIGPIPE is contained as a fatal error too, not ignored. STOP and EXIT markers
 use the emergency writer so immediate app-manager exit cannot discard them.
 
 Regular builds link `ps5wl-gpud` and start it before backend initialization and
-Wayland socket creation, using the PS5 defaults of 128 MiB host memory per
-context and two contexts. The compositor remains pixman-rendered; GPU-server
-startup failure is logged without disabling normal Wayland rendering. Shutdown
-stops accepting GPU work and drains before backend teardown. `-EBUSY` is logged
-without retrying destruction or freeing GPU mappings before native app exit.
-The isolated `VIDEOOUT_ONLY` path excludes the GPU server entirely. These
-integration paths require the console acceptance gates in `gpu-server/PLAN.md`;
-the installed normal preflight image described above predates this integration.
+Wayland socket creation, with PS5 defaults of 128 MiB host memory per context
+and 64 contexts. The compositor selects its own Vulkan renderer independently;
+GPU-server startup failure is logged without disabling ordinary Wayland rendering.
+For a PS5 desktop session, `PS5WL_GPU_VIRGL=1` explicitly requires hardware virgl:
+after native VideoOut and PulseAudio startup, the compositor checks the
+GPU/virgl preflight and prepares one bounded direct-memory staging pool on
+the main thread before creating the session or starting attach/donation/BOOT.
+Preflight or pool failure refuses guest BOOT through native teardown; without
+this opt-in, ordinary startup behavior is unchanged. Gpud owns the pool and
+releases it only after successful GPU-worker/renderer drain at shutdown;
+`-EBUSY` retains the mapping and skips live GPU/VideoOut teardown before native
+app exit. The isolated `VIDEOOUT_ONLY` path excludes the GPU server entirely.
+These integration paths require the console acceptance gates in
+`gpu-server/PLAN.md`; the installed normal preflight image described above
+predates this integration.
 
 The later approved C-series established the host-memory prerequisites without
 deploying this integrated compositor. Native C1 measured about 409 MiB flexible
