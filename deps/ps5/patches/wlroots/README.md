@@ -157,3 +157,9 @@ host-pointer import of the mapped extent (`VK_EXT_external_memory_host`,
 dedicated to the image) and samples it. No staging buffer, upload or readback
 exists on this route; a descriptor that does not meet the image requirements is
 refused (the compositor then fails the image, never copies it).
+
+The same importer also takes `vk_tiling = LINEAR` (the 2D/dumb scanout): a
+gpud-mapped window over the guest's own CPU-written pixels. It requires no
+alias bit and no scanout hint, and the image's `rowPitch` (queried with
+`vkGetImageSubresourceLayout`) must equal the guest stride exactly; any
+mismatch is refused, never repacked or copied.

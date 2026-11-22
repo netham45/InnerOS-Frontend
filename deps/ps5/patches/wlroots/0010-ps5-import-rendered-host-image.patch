@@ -28,7 +28,7 @@
  	bool has_alpha; // whether the image is has alpha channel
 --- a/render/vulkan/texture.c
 +++ b/render/vulkan/texture.c
-@@ -785,7 +785,139 @@
+@@ -785,7 +785,155 @@
  	.name = "wlr_vk_texture",
  	.destroy = texture_handle_buffer_destroy,
  };
@@ -50,13 +50,19 @@
 +		const struct wlr_host_memory_attributes *host) {
 +	struct wlr_vk_device *dev = renderer->dev;
 +	const struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(dev, host->format);
++	// OPTIMAL: a GPU-rendered image another RADV device aliases (3D scanout).
++	// LINEAR: the guest CPU's own pixels in guest RAM (2D/dumb scanout); its
++	// row pitch must be exactly the guest's stride, never repacked.
++	const bool linear = host->vk_tiling == VK_IMAGE_TILING_LINEAR;
 +	if (!dev->external_host || !fmt || !host->data || !host->size ||
 +			!dev->host_pointer_alignment ||
 +			(uintptr_t)host->data % dev->host_pointer_alignment ||
 +			host->size % dev->host_pointer_alignment ||
 +			host->vk_format != fmt->format.vk ||
-+			host->vk_tiling != VK_IMAGE_TILING_OPTIMAL ||
-+			!(host->vk_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
++			(host->vk_tiling != VK_IMAGE_TILING_OPTIMAL && !linear) ||
++			(linear ? host->vk_flags != 0 || host->plane0_offset != 0 ||
++				host->plane0_stride < (uint32_t)buffer->width * 4 || host->plane0_stride % 4 :
++				!(host->vk_flags & VK_IMAGE_CREATE_ALIAS_BIT)) ||
 +			!(host->vk_usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
 +			host->depth != 1 || host->mip_levels != 1 ||
 +			host->array_layers != 1 || host->samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -88,7 +94,7 @@
 +	};
 +	VkImageCreateInfo create = {
 +		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-+		.pNext = &wsi,
++		.pNext = linear ? (const void *)&external : (const void *)&wsi,
 +		.flags = host->vk_flags,
 +		.imageType = VK_IMAGE_TYPE_2D,
 +		.format = host->vk_format,
@@ -104,6 +110,16 @@
 +	if (res != VK_SUCCESS) {
 +		wlr_vk_error("vkCreateImage (guest scanout)", res);
 +		goto error;
++	}
++	if (linear) {
++		const VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
++		VkSubresourceLayout layout;
++		vkGetImageSubresourceLayout(dev->dev, texture->image, &sub, &layout);
++		if (layout.offset != 0 || layout.rowPitch != host->plane0_stride) {
++			wlr_log(WLR_ERROR, "Guest dumb scanout stride %u does not match the GPU's linear row pitch %llu; refusing (never repacked)",
++				host->plane0_stride, (unsigned long long)layout.rowPitch);
++			goto error;
++		}
 +	}
 +	VkMemoryRequirements req;
 +	vkGetImageMemoryRequirements(dev->dev, texture->image, &req);
@@ -168,7 +184,7 @@
  static struct wlr_texture *vulkan_texture_from_dmabuf_buffer(
  		struct wlr_vk_renderer *renderer, struct wlr_buffer *buffer,
  		struct wlr_dmabuf_attributes *dmabuf) {
-@@ -816,6 +948,9 @@
+@@ -816,6 +964,9 @@
  
  	struct wlr_host_memory_attributes host;
  	if (wlr_buffer_get_host_memory(buffer, &host)) {
