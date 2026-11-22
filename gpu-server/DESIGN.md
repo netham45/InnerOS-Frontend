@@ -447,10 +447,12 @@ repository `cross/bin/prospero-clang` compatibility wrappers. The static archive
 header and `lib/pkgconfig/ps5wl-gpud.pc` install in `build/ps5/sysroot`.
 The PS5 Vulkan library default is `/data/ps5wl/libvulkan.so.1`, overridable with
 `PS5WL_VULKAN_LIBRARY`; no environment is needed in the hbldr-launched app.
-PS5 logger messages use the compositor's ps5log path. Following the C1 measured
-409 MiB flexible-memory baseline, PS5 zero-config defaults are **128 MiB of host
-memory per context and two contexts** (256 MiB total GPU SHM ceiling, excluding
-driver/compositor metadata); host defaults remain 512 MiB and 32 contexts.
+PS5 logger messages use the compositor's ps5log path. The console defaults
+to **128 MiB host memory per context and 64 concurrent GPU contexts**;
+128 MiB is a per-context allocation ceiling, not a 64 × 128 MiB reservation.
+The guest opens separate Venus and virgl contexts for Xorg, KWin and clients;
+restricting the server to two contexts prevented stock desktop hardware GL.
+Host defaults remain 512 MiB and 32 contexts.
 Device-memory defaults are 1 GiB per context. Allocation accounting includes
 blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
 context, rather than 65,536: a stock D3D12 descriptor workload retains two
@@ -467,15 +469,22 @@ not leaked-byte measurements. Actual SHM descriptor/mapping release remains
 independently measured by the host killed-client regression. Quota rejection
 logs identify the context, memory class, used/requested bytes, limit and object
 count without changing the rejection policy.
+PS5 client close records the socket's last command, command count, byte count,
+poll/recv/handler reason, staging quota, resources and sync/wait counts.
+`POLLHUP` with buffered readable data drains the command before EOF so its
+reply is not lost. Shutdown bounds the listener and render-client drains; a
+renderer still cleaning up at the deadline retains its owned mappings rather
+than freeing them while a GPU worker can still dereference them.
 
 `gpu-server/tests/vtest-cube --sanitize --full-hd` raises presentation coverage
 to 600 frames at 1920×1080, including the killed-client and concurrent-client
-cases, with separate `sanitize-full-hd` logs. `--ps5-constraints` additionally
-uses the PS5 limits (128 MiB host bytes/context, two contexts) and keeps separate
-`sanitize-ps5` logs. This is a diagnostic reproduction configuration: lavapipe's
-single host-visible memory type charges optimal images against the host quota
-too, unlike PS5 RADV's device-only image memory. A full-HD lavapipe cube may
-therefore correctly run out of host quota. The independent real-Venus
+cases, with separate `sanitize-full-hd` logs. The `--ps5-constraints` host
+fixture uses 128 MiB/context and a **historical two-context** admission cap
+to exercise quota rejection; production PS5 now permits 64 contexts.
+It keeps separate `sanitize-ps5` logs. This is a diagnostic reproduction
+configuration: lavapipe's single host-visible memory type charges optimal
+images against the host quota too, unlike PS5 RADV's device-only image memory.
+A full-HD lavapipe cube may therefore correctly run out of host quota.
 `deps/mesa/tests/vtest-quota.py` regression requires the OOM reply and successful
 allocation recovery on the same context, rather than hiding that difference by
 raising the console quota.

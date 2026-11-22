@@ -16,6 +16,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -33,10 +34,13 @@
 #include <sys/uio.h>
 #include <sys/mman.h>
 #ifdef PS5WL_PS5
+#include <sys/resource.h>
+#include <dlfcn.h>
 #include "ps5log.h"
 #endif
 
 #define LIMIT 4096u
+#define MAX_CLIENTS 64u /* Includes the guest's anchor socket and transient GL probes. */
 #define MAX_WORDS (4u * 1024u * 1024u)
 struct sync { uint64_t value; bool live; };
 struct point { uint32_t id; uint64_t value; };
@@ -79,6 +83,7 @@ static int listener = -1;
 static int listener_wake[2] = {-1, -1};
 static pthread_t accept_thread;
 static bool accepting;
+static bool accept_done; /* protected by clients_lock; shutdown waits, never spins */
 static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 #ifdef PS5WL_GPUD
 /* One real vrend instance owns all virgl contexts; all GL/EGL calls are
@@ -95,12 +100,19 @@ static atomic_uint virgl_pending_fences;
 #define VIRGL_BACKING_LIMIT (256u * 1024u * 1024u)
 #define VIRGL_STAGING_MAX (64u * 1024u * 1024u)
 static size_t virgl_backing_bytes;
-/* Host test opt-in only. A PS5 build never advertises virgl until the real
- * gpud + guest stream-transfer path has passed the offline gate. */
+/* vrend may join its sync worker during cleanup. Run it off the compositor's
+ * thread; an expired shutdown retains all GPU state until native app exit. */
+static pthread_mutex_t virgl_cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t virgl_cleanup_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t virgl_cleanup_thread;
+static bool virgl_cleanup_started, virgl_cleanup_done;
+/* PS5 hardware GL is a real Zink-over-RADV renderer. A capset is published
+ * only after virgl_initialize verifies vrend and its completion poll fd.
+ * Native host builds retain an opt-in for isolated test environments. */
 static bool virgl_exposed(void)
 {
 #ifdef PS5WL_PS5
-    return false;
+    return true;
 #else
     return getenv("PS5WL_GPUD_TEST_VIRGL") != NULL;
 #endif
@@ -212,6 +224,23 @@ static void check_waits(struct client *c)
         *p = w->next; free(w); c->waiting_count--;
     }
 }
+/* An idle guest connection has no timer to service: sleep until its socket
+ * receives a command or closes. Fence completions call check_waits directly;
+ * finite sync waits alone arm a poll timeout at their actual deadline. */
+static int wait_timeout(struct client *c)
+{
+    int timeout = -1;
+    uint64_t now = now_ms();
+    pthread_mutex_lock(&c->mutex);
+    for (const struct waiting *w = c->waiting; w; w = w->next) {
+        if (w->deadline == UINT64_MAX) continue;
+        uint64_t remaining = w->deadline > now ? w->deadline - now : 0;
+        if (remaining > INT_MAX) remaining = INT_MAX;
+        if (timeout < 0 || remaining < (uint64_t)timeout) timeout = (int)remaining;
+    }
+    pthread_mutex_unlock(&c->mutex);
+    return timeout;
+}
 static void retire(void *opaque, uint32_t ring, uint64_t fence)
 {
     sync_trace("retire ctx=%u ring=%u fence=%llu", ((struct client *)opaque)->ctx,
@@ -295,11 +324,30 @@ static void virgl_end(void)
 }
 static bool virgl_initialize(void)
 {
+    unsigned char stack_mark;
+    sync_trace("virgl init enter thread=%p stack=%p",
+               (void *)(uintptr_t)pthread_self(), (void *)&stack_mark);
     pthread_mutex_lock(&virgl_lock);
     if (!virgl_attempted) {
         virgl_attempted = true;
         virgl_resources = util_hash_table_create(virgl_id_hash, virgl_id_equal, virgl_weak_destroy);
         if (virgl_resources) {
+#ifdef PS5WL_PS5
+            void *gl_probe = dlsym(RTLD_DEFAULT, "dri_query_renderer_string");
+            ps5log("native GL execute pre-renderer begin entry=%p thread=%p",
+                   gl_probe, (void *)(uintptr_t)pthread_self());
+            if (gl_probe) {
+                int (*query_renderer_string)(void *, int, const char **) = gl_probe;
+                int gl_result = query_renderer_string(NULL, -1, NULL);
+                ps5log("native GL execute pre-renderer end rc=%d expected=-1", gl_result);
+            } else {
+                const char *gl_error = dlerror();
+                ps5log("native GL execute pre-renderer unavailable: %s",
+                       gl_error ? gl_error : "(no loader error)");
+            }
+#endif
+            sync_trace("virgl renderer_init begin thread=%p stack=%p",
+                       (void *)(uintptr_t)pthread_self(), (void *)&stack_mark);
             int rc = virgl_renderer_init(&virgl_resources,
                                          VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS |
                                          VIRGL_RENDERER_THREAD_SYNC,
@@ -321,6 +369,7 @@ static bool virgl_initialize(void)
     pthread_mutex_unlock(&virgl_lock);
     return ready;
 }
+
 static void virgl_detach_backing(struct virgl_resource *resource)
 {
     if (!resource->backing_attached) return;
@@ -742,6 +791,11 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return reply(c, cmd, r, 2);
     case VCMD_GET_CAPSET: {
         if (n != 2) return false;
+#ifdef PS5WL_PS5
+        if (p[0] == 1 || p[0] == 2)
+            ps5log("gpud vtest GET_CAPSET virgl request id=%u version=%u thread=%p stack=%p",
+                   p[0], p[1], (void *)(uintptr_t)pthread_self(), (void *)&p);
+#endif
 #ifdef PS5WL_GPUD
         if (virgl_exposed() && (p[0] == 1 || p[0] == 2) && p[1] == 0 && virgl_initialize()) {
             uint32_t max_version = 0, max_size = 0;
@@ -784,26 +838,52 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #ifdef PS5WL_GPUD
         if (c->virgl_ctx) return false;
         if (virgl_exposed() && (p[0] == 1 || p[0] == 2)) {
-            if (!virgl_initialize()) return false;
+            if (!virgl_initialize()) {
+#ifdef PS5WL_PS5
+                ps5log("gpud vtest CONTEXT_INIT failed fd=%d name=%s capset=%u stage=renderer-init",
+                       c->fd, c->name, p[0]);
+#endif
+                return false;
+            }
             c->virgl_owned = util_hash_table_create(virgl_id_hash, virgl_id_equal, virgl_weak_destroy);
-            if (!c->virgl_owned) return false;
+            if (!c->virgl_owned) {
+#ifdef PS5WL_PS5
+                ps5log("gpud vtest CONTEXT_INIT failed fd=%d name=%s capset=%u stage=resources errno=%d",
+                       c->fd, c->name, p[0], ENOMEM);
+#endif
+                return false;
+            }
             virgl_begin();
             uint32_t id = virgl_next_ctx++;
-            if (!id || id >= 0x80000000u ||
-                virgl_renderer_context_create_with_flags(id, p[0], strlen(c->name), c->name)) {
+            int rc = id && id < 0x80000000u ?
+                virgl_renderer_context_create_with_flags(id, p[0], strlen(c->name), c->name) : EINVAL;
+            if (rc) {
                 virgl_end();
                 util_hash_table_destroy(c->virgl_owned);
                 c->virgl_owned = NULL;
+#ifdef PS5WL_PS5
+                ps5log("gpud vtest CONTEXT_INIT failed fd=%d name=%s capset=%u ctx=%u stage=vrend-create rc=%d",
+                       c->fd, c->name, p[0], id, rc);
+#endif
                 return false;
             }
             c->virgl_ctx = id;
             c->virgl_capset = p[0];
             virgl_end();
+#ifdef PS5WL_PS5
+            ps5log("gpud vtest CONTEXT_INIT ok fd=%d name=%s capset=%u ctx=%u",
+                   c->fd, c->name, p[0], id);
+#endif
             return true;
         }
 #endif
         if (p[0] != 4) return false;
-        c->ctx = gpud_core_context_create(c->name, retire, c); return c->ctx != 0;
+        c->ctx = gpud_core_context_create(c->name, retire, c);
+#ifdef PS5WL_PS5
+        ps5log("gpud vtest CONTEXT_INIT %s fd=%d name=%s capset=4 ctx=%u",
+               c->ctx ? "ok" : "failed", c->fd, c->name, c->ctx);
+#endif
+        return c->ctx != 0;
     case VCMD_RESOURCE_CREATE_BLOB: {
         if (n != 6 || !c->ctx || p[0] != VCMD_BLOB_TYPE_HOST3D || c->resources >= LIMIT) return false;
         uint32_t id = gpud_core_new_resource_id(), map;      /* S1: unique across all connections */
@@ -961,6 +1041,10 @@ static void *client_main(void *opaque)
     gpud_profile_init(&profile, "gpud-vtest-client");
 #endif
     uint32_t h[2], *payload = NULL;
+    uint32_t last_cmd = 0, last_words = 0;
+    uint64_t commands = 0, recv_bytes = 0;
+    const char *close_reason = "unknown";
+    int close_detail = 0;
     size_t got = 0, needed = sizeof(h);
     bool header = true;
 #ifdef PS5WL_GPUD
@@ -971,14 +1055,22 @@ static void *client_main(void *opaque)
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         struct gpud_profile_stamp start = gpud_profile_now();
 #endif
-        int ready = poll(&pfd, 1, 20);
+        int ready = poll(&pfd, 1, wait_timeout(c));
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
 #endif
         pthread_mutex_lock(&c->mutex); check_waits(c); pthread_mutex_unlock(&c->mutex);
         if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0 || (pfd.revents & (POLLERR|POLLHUP|POLLNVAL))) break;
+        if (ready < 0) { close_reason = "poll-error"; close_detail = errno; break; }
+        if (pfd.revents & (POLLERR | POLLNVAL)) {
+            close_reason = "poll-error"; close_detail = pfd.revents; break;
+        }
+        /* POLLIN and POLLHUP may arrive together: drain the last command
+         * before declaring peer EOF, so an orderly half-close keeps its reply. */
+        if ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) {
+            close_reason = "peer-poll-hup"; close_detail = pfd.revents; break;
+        }
         if (!ready) continue;
         char *dst = header ? (char *)h : (char *)payload;
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
@@ -989,20 +1081,32 @@ static void *client_main(void *opaque)
         gpud_profile_add(&profile, GPUD_RECV, start, gpud_profile_now());
 #endif
         if (size < 0 && errno == EINTR) continue;
-        if (size <= 0) break;
+        if (size <= 0) {
+            close_reason = size == 0 ? "peer-recv-eof" : "recv-error";
+            close_detail = size < 0 ? errno : 0;
+            break;
+        }
+        recv_bytes += (uint64_t)size;
         got += size;
         if (got < needed) continue;
         if (header) {
+            last_cmd = h[1]; last_words = h[0];
 #ifdef PS5WL_GPUD
             if (h[0] > MAX_WORDS &&
                 !(h[1] == VCMD_RESOURCE_STAGING_PUSH &&
-                  h[0] <= 4u + VIRGL_STAGING_MAX / 4u)) break;
-            if (h[1] == VCMD_TRANSFER_PUT && h[0] < 11) break;
-            if (h[1] == VCMD_RESOURCE_STAGING_PUSH && h[0] < 4) break;
+                  h[0] <= 4u + VIRGL_STAGING_MAX / 4u)) {
+                close_reason = "header-word-limit"; close_detail = E2BIG; break;
+            }
+            if ((h[1] == VCMD_TRANSFER_PUT && h[0] < 11) ||
+                (h[1] == VCMD_RESOURCE_STAGING_PUSH && h[0] < 4)) {
+                close_reason = "header-short-transfer"; close_detail = EPROTO; break;
+            }
             put_header = h[1] == VCMD_TRANSFER_PUT;
             push_header = h[1] == VCMD_RESOURCE_STAGING_PUSH;
 #else
-            if (h[0] > MAX_WORDS) break;
+            if (h[0] > MAX_WORDS) {
+                close_reason = "header-word-limit"; close_detail = E2BIG; break;
+            }
 #endif
             size_t alloc = h[1] == VCMD_CREATE_RENDERER ? h[0] : (size_t)h[0] * 4;
             needed = alloc;
@@ -1011,15 +1115,18 @@ static void *client_main(void *opaque)
             if (push_header) needed = 4u * sizeof(uint32_t);
 #endif
             payload = alloc ? malloc(alloc) : NULL;
-            if (alloc && !payload) break;
+            if (alloc && !payload) {
+                close_reason = "payload-alloc"; close_detail = ENOMEM; break;
+            }
             got = 0; header = false;
             if (needed) continue;
         }
 #ifdef PS5WL_GPUD
         if (put_header) {
             uint32_t bytes = payload[10];
-            if (bytes > (size_t)(h[0] - 11) * 4 || h[0] != 11u + ((uint64_t)bytes + 3) / 4)
-                break;
+            if (bytes > (size_t)(h[0] - 11) * 4 || h[0] != 11u + ((uint64_t)bytes + 3) / 4) {
+                close_reason = "transfer-size"; close_detail = EPROTO; break;
+            }
             needed = 11u * sizeof(uint32_t) + bytes;
             put_header = false;
             if (got < needed) continue;
@@ -1027,8 +1134,9 @@ static void *client_main(void *opaque)
         if (push_header) {
             uint32_t bytes = payload[3];
             if (bytes > VIRGL_STAGING_MAX || (uint64_t)(h[0] - 4) * 4 < bytes ||
-                (uint64_t)(h[0] - 4) * 4 >= (uint64_t)bytes + 4)
-                break;
+                (uint64_t)(h[0] - 4) * 4 >= (uint64_t)bytes + 4) {
+                close_reason = "staging-push-size"; close_detail = EPROTO; break;
+            }
             needed = 4u * sizeof(uint32_t) + bytes;
             push_header = false;
             if (got < needed) continue;
@@ -1041,13 +1149,54 @@ static void *client_main(void *opaque)
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         gpud_profile_add(&profile, GPUD_WORK, start, gpud_profile_now());
 #endif
-        if (!ok) { fprintf(stderr, "gpud vtest disconnect: command=%u length=%u\n", h[1], h[0]); break; }
+        if (!ok) {
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+            ps5log("gpud vtest handshake/command failed fd=%d name=%s cmd=%u length=%u version=%u ctx=%u virgl=%u",
+                   c->fd, c->name, h[1], h[0], c->version, c->ctx, c->virgl_ctx);
+#elif defined(PS5WL_PS5)
+            ps5log("gpud vtest handshake/command failed fd=%d name=%s cmd=%u length=%u version=%u ctx=%u",
+                   c->fd, c->name, h[1], h[0], c->version, c->ctx);
+#else
+            fprintf(stderr, "gpud vtest disconnect: command=%u length=%u\n", h[1], h[0]);
+#endif
+            close_reason = "command-handler";
+            break;
+        }
+        commands++;
         free(payload); payload = NULL; header = true; got = 0; needed = sizeof(h);
     }
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
 #endif
     free(payload);
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+    size_t backing_live = 0, backing_total = 0;
+    virgl_begin();
+    for (struct virgl_ref *ref = c->virgl_refs; ref; ref = ref->next)
+        if (ref->resource->backing_attached)
+            backing_live += ref->resource->staging.iov_len;
+    backing_total = virgl_backing_bytes;
+    virgl_end();
+    unsigned pending_count, waiting_count;
+    pthread_mutex_lock(&c->mutex);
+    pending_count = c->pending_count;
+    waiting_count = c->waiting_count;
+    pthread_mutex_unlock(&c->mutex);
+    ps5log("gpud vtest closing fd=%d name=%s ctx=%u virgl=%u capset=%u reason=%s detail=%d cmd=%u words=%u commands=%llu recv_bytes=%llu backing_live=%zu backing_total=%zu backing_limit=%u resources=%u sync_slots=%u pending=%u waits=%u",
+           c->fd, c->name, c->ctx, c->virgl_ctx, c->virgl_capset,
+           close_reason, close_detail, last_cmd, last_words,
+           (unsigned long long)commands, (unsigned long long)recv_bytes,
+           backing_live, backing_total, VIRGL_BACKING_LIMIT, c->resources,
+           c->sync_count - 1, pending_count, waiting_count);
+#elif defined(PS5WL_PS5)
+    ps5log("gpud vtest closing fd=%d name=%s ctx=%u reason=%s detail=%d cmd=%u words=%u commands=%llu recv_bytes=%llu",
+           c->fd, c->name, c->ctx, close_reason, close_detail, last_cmd,
+           last_words, (unsigned long long)commands, (unsigned long long)recv_bytes);
+#else
+    fprintf(stderr, "gpud vtest closing fd=%d reason=%s detail=%d cmd=%u words=%u commands=%llu recv_bytes=%llu\n",
+            c->fd, close_reason, close_detail, last_cmd, last_words,
+            (unsigned long long)commands, (unsigned long long)recv_bytes);
+#endif
     if (c->ctx) gpud_core_context_destroy(c->ctx);
 #ifdef PS5WL_GPUD
     if (c->virgl_ctx) {
@@ -1132,31 +1281,50 @@ static void *accept_main(void *unused)
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         int flags = fcntl(fd, F_GETFL);
         if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-        struct client *c = calloc(1, sizeof(*c));
-        if (!c) { close(fd); continue; }
-        c->fd = fd; c->sync_count = 1; pthread_mutex_init(&c->mutex, NULL);
         pthread_mutex_lock(&clients_lock);
         unsigned peers = 0;
         for (struct client *peer = clients; peer; peer = peer->next) peers++;
+        if (peers >= MAX_CLIENTS) {
 #ifdef PS5WL_PS5
-        const unsigned connection_limit = 4;
-#else
-        const unsigned connection_limit = 64;
+            ps5log("gpud vtest rejected fd=%d reason=connections peers=%u limit=%u",
+                   fd, peers, MAX_CLIENTS);
 #endif
-        if (peers >= connection_limit) {
             pthread_mutex_unlock(&clients_lock);
-            close(fd); pthread_mutex_destroy(&c->mutex); free(c); continue;
+            close(fd); continue;
         }
+        struct client *c = calloc(1, sizeof(*c));
+        if (!c) {
+#ifdef PS5WL_PS5
+            ps5log("gpud vtest rejected fd=%d reason=client-alloc errno=%d",
+                   fd, ENOMEM);
+#endif
+            pthread_mutex_unlock(&clients_lock);
+            close(fd); continue;
+        }
+        c->fd = fd; c->sync_count = 1; pthread_mutex_init(&c->mutex, NULL);
+#ifdef PS5WL_PS5
+        ps5log("gpud vtest admitted fd=%d peers=%u limit=%u",
+               fd, peers + 1, MAX_CLIENTS);
+#endif
         c->next = clients; clients = c;
         pthread_t thread;
         int error = pthread_create(&thread, NULL, client_main, c);
-        if (error) { clients = c->next; close(fd); pthread_mutex_destroy(&c->mutex); free(c); }
-        else pthread_detach(thread);
+        if (error) {
+#ifdef PS5WL_PS5
+            ps5log("gpud vtest rejected fd=%d reason=thread-create rc=%d peers=%u",
+                   fd, error, peers + 1);
+#endif
+            clients = c->next; close(fd); pthread_mutex_destroy(&c->mutex); free(c);
+        } else pthread_detach(thread);
         pthread_mutex_unlock(&clients_lock);
     }
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
 #endif
+    pthread_mutex_lock(&clients_lock);
+    accept_done = true;
+    pthread_cond_broadcast(&clients_cond);
+    pthread_mutex_unlock(&clients_lock);
     return NULL;
 }
 /* S2: see ps5wl_gpud.h.  Snapshot, per connection that holds the object, the last fence submitted so far, then wait until none of those fences is pending.  A connection that
@@ -1203,13 +1371,29 @@ int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms)
 }
 int gpud_vtest_start(const char *path)
 {
+#ifdef PS5WL_PS5
+    struct rlimit nofile;
+    pthread_attr_t attr;
+    size_t thread_stack_bytes = 0;
+    if (!pthread_attr_init(&attr)) {
+        (void)pthread_attr_getstacksize(&attr, &thread_stack_bytes);
+        pthread_attr_destroy(&attr);
+    }
+    if (!getrlimit(RLIMIT_NOFILE, &nofile))
+        ps5log("gpud vtest budget max_clients=%u client_bytes=%zu thread_stack_bytes=%zu nofile_soft=%llu nofile_hard=%llu",
+               MAX_CLIENTS, sizeof(struct client), thread_stack_bytes,
+               (unsigned long long)nofile.rlim_cur, (unsigned long long)nofile.rlim_max);
+    else
+        ps5log("gpud vtest budget max_clients=%u client_bytes=%zu thread_stack_bytes=%zu nofile_errno=%d",
+               MAX_CLIENTS, sizeof(struct client), thread_stack_bytes, errno);
+#endif
     if (strlen(path) >= sizeof(socket_path)) return -ENAMETOOLONG;
     strcpy(socket_path, path);
     listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0) return -errno;
     fcntl(listener, F_SETFD, FD_CLOEXEC);
     fcntl(listener, F_SETFL, O_NONBLOCK);
-    if (gpud_unix_bind(listener, path, SOCK_STREAM) || listen(listener, 32)) {
+    if (gpud_unix_bind(listener, path, SOCK_STREAM) || listen(listener, MAX_CLIENTS)) {
         int error = errno; close(listener); listener = -1; return -error;
     }
     if (pipe(listener_wake)) {
@@ -1217,24 +1401,67 @@ int gpud_vtest_start(const char *path)
     }
     fcntl(listener_wake[0], F_SETFD, FD_CLOEXEC);
     fcntl(listener_wake[1], F_SETFD, FD_CLOEXEC);
+    int wake_flags = fcntl(listener_wake[1], F_GETFL);
+    if (wake_flags >= 0) fcntl(listener_wake[1], F_SETFL, wake_flags | O_NONBLOCK);
+    pthread_mutex_lock(&clients_lock);
+    accept_done = false;
+    pthread_mutex_unlock(&clients_lock);
     int error = pthread_create(&accept_thread, NULL, accept_main, NULL);
     if (error) { close(listener); listener = -1; close(listener_wake[0]); close(listener_wake[1]); unlink(path); return -error; }
     accepting = true; return 0;
 }
-void gpud_vtest_shutdown(void)
+int gpud_vtest_shutdown(unsigned timeout_ms)
 {
     if (accepting) {
-        char byte = 1;
+        const char byte = 1;
         ssize_t n;
         do { n = write(listener_wake[1], &byte, 1); } while (n < 0 && errno == EINTR);
-        pthread_join(accept_thread, NULL);
+        /* EAGAIN means a prior wake byte is already pending. */
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return -errno;
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += timeout_ms / 1000;
+        until.tv_nsec += (timeout_ms % 1000) * 1000000L;
+        if (until.tv_nsec >= 1000000000L) {
+            until.tv_sec++; until.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&clients_lock);
+        int error = 0;
+        while (!accept_done && !error)
+            error = pthread_cond_timedwait(&clients_cond, &clients_lock, &until);
+        bool done = accept_done;
+        pthread_mutex_unlock(&clients_lock);
+        if (!done) return -EBUSY; /* keep wake pipe/listener and worker valid */
+        pthread_join(accept_thread, NULL); /* worker published completion */
         close(listener_wake[0]); close(listener_wake[1]);
         close(listener); listener = -1; accepting = false; unlink(socket_path);
     }
     pthread_mutex_lock(&clients_lock);
     for (struct client *c = clients; c; c = c->next) shutdown(c->fd, SHUT_RDWR);
     pthread_mutex_unlock(&clients_lock);
+    return 0;
 }
+#ifdef PS5WL_GPUD
+static void *virgl_cleanup_main(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&virgl_lock);
+    if (virgl_ready) virgl_renderer_cleanup(&virgl_resources);
+    if (virgl_resources) util_hash_table_destroy(virgl_resources);
+    virgl_resources = NULL;
+    virgl_ready = false;
+    virgl_attempted = false;
+    atomic_store(&virgl_poll_fd, -1);
+    virgl_next_ctx = 1;
+    pthread_mutex_lock(&virgl_cleanup_lock);
+    virgl_cleanup_done = true;
+    pthread_cond_broadcast(&virgl_cleanup_cond);
+    pthread_mutex_unlock(&virgl_cleanup_lock);
+    pthread_mutex_unlock(&virgl_lock);
+    return NULL;
+}
+#endif
+
 int gpud_vtest_drain(unsigned ms)
 {
     struct timespec until; clock_gettime(CLOCK_REALTIME, &until);
@@ -1245,16 +1472,25 @@ int gpud_vtest_drain(unsigned ms)
     while (clients && !error) error = pthread_cond_timedwait(&clients_cond, &clients_lock, &until);
     bool done = !clients; pthread_mutex_unlock(&clients_lock);
 #ifdef PS5WL_GPUD
-    if (done && virgl_attempted) {
-        pthread_mutex_lock(&virgl_lock);
-        if (virgl_ready) virgl_renderer_cleanup(&virgl_resources);
-        if (virgl_resources) util_hash_table_destroy(virgl_resources);
-        virgl_resources = NULL;
-        virgl_ready = false;
-        virgl_attempted = false;
-        atomic_store(&virgl_poll_fd, -1);
-        virgl_next_ctx = 1;
-        pthread_mutex_unlock(&virgl_lock);
+    if (done && (virgl_attempted || virgl_cleanup_started)) {
+        pthread_mutex_lock(&virgl_cleanup_lock);
+        if (!virgl_cleanup_started) {
+            error = pthread_create(&virgl_cleanup_thread, NULL, virgl_cleanup_main, NULL);
+            if (error) {
+                pthread_mutex_unlock(&virgl_cleanup_lock);
+                return -EBUSY;
+            }
+            virgl_cleanup_started = true;
+        }
+        error = 0;
+        while (!virgl_cleanup_done && !error)
+            error = pthread_cond_timedwait(&virgl_cleanup_cond, &virgl_cleanup_lock, &until);
+        bool cleanup_done = virgl_cleanup_done;
+        pthread_mutex_unlock(&virgl_cleanup_lock);
+        if (!cleanup_done) return -EBUSY; /* no vkr fini; native exit owns the GPU mappings */
+        pthread_join(virgl_cleanup_thread, NULL); /* completion already published */
+        virgl_cleanup_started = false;
+        virgl_cleanup_done = false;
     }
 #endif
     return done ? 0 : -EBUSY;

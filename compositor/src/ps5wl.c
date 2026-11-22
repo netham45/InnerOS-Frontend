@@ -338,15 +338,28 @@ static void keyboard_handle_modifiers(
 static void server_quit(struct tinywl_server *server, bool force) {
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (server->session_start_job != NULL) {
+		ps5log("quit deferred: BOOT worker still in flight force=%u", (unsigned)force);
 		server->session_quit_pending = true;
 		server->session_quit_force |= force;
 		return; /* the worker alone owns session state until startup completes */
 	}
 #endif
 	if (server->session != NULL) {
+#ifdef PS5WL_PS5
+		ps5log("guest shutdown request begin force=%u", (unsigned)force);
+#endif
 		ps5wl_session_quit(server->session, force);
+#ifdef PS5WL_PS5
+		ps5log("guest shutdown request returned");
+#endif
 	} else {
+#ifdef PS5WL_PS5
+		ps5log("wl_display_terminate request begin (no session)");
+#endif
 		wl_display_terminate(server->wl_display);
+#ifdef PS5WL_PS5
+		ps5log("wl_display_terminate request returned (no session)");
+#endif
 	}
 }
 
@@ -371,7 +384,13 @@ static void session_done(void *data, bool clean) {
 	}
 #endif
 	wlr_log(WLR_INFO, "guest session ended (%s); leaving the compositor", clean ? "clean" : "with errors");
+#ifdef PS5WL_PS5
+	ps5log("guest shutdown/HALT complete clean=%u; wl_display_terminate request begin", (unsigned)clean);
+#endif
 	wl_display_terminate(server->wl_display);
+#ifdef PS5WL_PS5
+	ps5log("wl_display_terminate request returned (session)");
+#endif
 }
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -394,8 +413,11 @@ static void session_start_finished(void *data, int result) {
 		wlr_log(WLR_ERROR, "guest session startup deadline reached; halting after BOOT worker returned");
 		if (server->session != NULL)
 			server_quit(server, true);
-		else
+		else {
+			ps5log("wl_display_terminate request begin (deferred BOOT deadline)");
 			wl_display_terminate(server->wl_display);
+			ps5log("wl_display_terminate request returned (deferred BOOT deadline)");
+		}
 		return;
 	}
 	if (server->session_quit_pending) {
@@ -1505,7 +1527,11 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 static int terminate_display(int signal_number, void *data) {
 	struct tinywl_server *server = data;
 
+#ifdef PS5WL_PS5
+	ps5log("signal %s received; requesting guest shutdown", signal_number == SIGTERM ? "SIGTERM" : "SIGINT");
+#else
 	(void)signal_number;
+#endif
 	server_quit(server, true);
 	return 0;
 }
@@ -1513,8 +1539,9 @@ static int terminate_display(int signal_number, void *data) {
 #ifdef PS5WL_PS5
 #if PS5WL_TEST_SECONDS > 0
 static int terminate_validation(void *data) {
-	ps5log("bounded hardware validation timeout; releasing VideoOut");
+	ps5log("bounded hardware validation timeout; wl_display_terminate request begin");
 	wl_display_terminate(data);
+	ps5log("wl_display_terminate request returned (validation)");
 	return 0;
 }
 #endif
@@ -1539,9 +1566,18 @@ static void stop_gpu_daemon(void) {
 	gpud_started = false;
 	/* The main loop is no longer sending heartbeats during the bounded drain. */
 	ps5_safety_grace(8000);
+	ps5log("gpud stop begin deadline_ms=5000");
 	int result = ps5wl_gpud_stop(5000);
-	ps5log("gpud stop result=%d%s", result,
-		result == -EBUSY ? "; preserving GPU mappings until native app exit" : "");
+	ps5log("gpud stop end rc=%d%s", result,
+		result == -EBUSY ? "; retaining live GPU worker mappings until native app exit" : "");
+	if (result == -EBUSY) {
+		/* The renderer may still own imported scanout pages. Let the native
+		 * app-manager exit reclaim them; never tear down wlroots/VideoOut
+		 * while a gpud worker can still dereference them. */
+		ps5log("gpud drain refused: skipping live GPU/VideoOut resource teardown; native exit");
+		ps5log_flush_wait(250);
+		ps5_process_exit(1);
+	}
 }
 #endif
 #else
@@ -1708,8 +1744,11 @@ static int compositor_main(int argc, char *argv[]) {
 		destroy_backend(server.backend); return 1;
 	}
 	ps5log("VIDEOOUT_ONLY running %ds; no clients, input or renderer", PS5WL_TEST_SECONDS);
+	ps5log("VIDEOOUT_ONLY wl_display_run begin");
 	wl_display_run(server.wl_display);
+	ps5log("VIDEOOUT_ONLY wl_display_run returned; VideoOut teardown begin");
 	destroy_backend(server.backend);
+	ps5log("VIDEOOUT_ONLY VideoOut teardown end");
 	wl_event_source_remove(stage_timeout);
 	wl_event_source_remove(sigint); wl_event_source_remove(sigterm);
 	wl_display_destroy(server.wl_display);
@@ -2032,7 +2071,13 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	 * frame events at the refresh rate, and so on. */
 	wlr_log(WLR_INFO, "Running Wayland compositor on WAYLAND_DISPLAY=%s",
 			socket);
+#ifdef PS5WL_PS5
+	ps5log("wl_display_run begin");
+#endif
 	wl_display_run(server.wl_display);
+#ifdef PS5WL_PS5
+	ps5log("wl_display_run returned; guest/core teardown pending");
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
 	goto native_virgl_continue;
 native_virgl_refusal:
@@ -2044,10 +2089,14 @@ native_virgl_continue:
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (server.session_start_job != NULL) {
 		/* A Quit or validation deadline ended the loop during startup.
-		 * Join before touching the session or GPU/audio resources. */
+		 * Refuse process exit until the BOOT worker has returned. */
+		ps5log("BOOT worker join begin; retaining core/donation/VideoOut");
 		ps5wl_session_start_job_destroy(server.session_start_job);
+		ps5log("BOOT worker join end");
 		server.session_start_job = NULL;
+		ps5log("watchdog BOOT HALT wait begin");
 		ps5_safety_phase_end(server.session_start_normal_deadline);
+		ps5log("watchdog BOOT HALT wait end");
 	}
 #endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -2056,7 +2105,13 @@ native_virgl_continue:
 		server.guest_log_timer = NULL;
 	}
 #endif
+#ifdef PS5WL_PS5
+	ps5log("guest/core session teardown begin");
+#endif
 	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */
+#ifdef PS5WL_PS5
+	ps5log("guest/core session teardown end");
+#endif
 	server.session = NULL;
 	ps5wl_quit_prompt_destroy(server.quit_prompt);
 	server.quit_prompt = NULL;
@@ -2067,7 +2122,13 @@ native_virgl_continue:
 
 	/* Once wl_display_run returns, we destroy all clients then shut down the
 	 * server. */
+#ifdef PS5WL_PS5
+	ps5log("Wayland clients teardown begin");
+#endif
 	wl_display_destroy_clients(server.wl_display);
+#ifdef PS5WL_PS5
+	ps5log("Wayland clients teardown end");
+#endif
 
 	wl_list_remove(&server.new_xdg_toplevel.link);
 	wl_list_remove(&server.new_xdg_popup.link);
@@ -2099,6 +2160,9 @@ native_virgl_continue:
 	wl_event_source_remove(test_timeout);
 #endif
 
+#ifdef PS5WL_PS5
+	ps5log("wlroots renderer/allocator teardown begin");
+#endif
 	wlr_scene_node_destroy(&server.scene->tree.node);
 	wlr_xcursor_manager_destroy(server.cursor_mgr);
 	wlr_cursor_destroy(server.cursor);
@@ -2107,8 +2171,17 @@ native_virgl_continue:
 #ifdef PS5WL_PS5
 	ps5_renderer_finish();
 #endif
+#ifdef PS5WL_PS5
+	ps5log("wlroots renderer/allocator teardown end; VideoOut backend teardown begin");
+#endif
 	destroy_backend(server.backend);
+#ifdef PS5WL_PS5
+	ps5log("VideoOut backend teardown end; wl_display_destroy begin");
+#endif
 	wl_display_destroy(server.wl_display);
+#ifdef PS5WL_PS5
+	ps5log("wl_display_destroy end");
+#endif
 #ifdef PS5WL_PS5
 	ps5log("compositor clean shutdown");
 	ps5log_flush_wait(1000);

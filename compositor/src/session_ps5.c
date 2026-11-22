@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <limits.h>
 #include <unistd.h>
 #include <ps5/kernel.h>
 #include <stdatomic.h>
@@ -51,8 +52,20 @@ int ps5wl_session_boot_core(unsigned donated_mib);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
+void ps5wl_boot_disk_log(const char *fmt, ...) {
+	char line[512];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	wlr_log(WLR_INFO, "host-disk: %s", line);
+}
+
 void ps5_safety_guest_printk(void);
 void ps5_safety_wait_boot_halt(void);
+/* The standalone host fake does not run the compositor watchdog. */
+extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
 
 /* LOG_READ has a per-reader cursor; polling does not consume the loader's
  * copy. Read-only journalctl and tail followers share LKL's CONSOLE ring.
@@ -203,6 +216,17 @@ static void quartet_snapshot(const char *phase) {
 		"printf 'quartet-shmem status=%d\\n' \"$rc\"; exit \"$rc\"\0";
 	(void)guest_snapshot("quartet-shmem", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
+static void disk_journal_snapshot(const char *phase) {
+	/* Read only the guest's kernel ring. Bound both the number of records and
+	 * each record's length before they enter the PS5's fixed-size log relay. */
+	static const char argv[] = "/bin/sh\0-c\0"
+		"/usr/bin/dmesg 2>&1 | "
+		"/usr/bin/grep -iE 'EXT4-fs|journal|recovery|I/O error|permission denied' | "
+		"/usr/bin/head -80 | "
+		"/usr/bin/awk '{ if (length($0) == 0) { print \"\"; next } "
+		"for (i = 1; i <= length($0); i += 350) print substr($0, i, 350) }'\0";
+	(void)guest_snapshot("disk-journal", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
+}
 
 static void fbdev_snapshot(void) {
 	static const char argv[] = "/bin/sh\0-c\0"
@@ -279,6 +303,32 @@ static void guest_sample(void) {
 	if (!guest_snapshot("sample", "periodic", "/usr/bin/awk", argv, sizeof(argv) - 1, 11))
 		sampler_disabled = true; /* no accumulating timed-out guest processes */
 }
+
+static void guest_soft_renderer_sample(void) {
+	/* One minute, one read-only process. All matches are per-PID (not per
+	 * thread); the summary makes zero offenders distinguishable from a
+	 * sampler that never ran. Keep each line within the console relay. */
+	static const char argv[] = "/bin/sh\0-c\0"
+		"/usr/bin/awk '"
+		"function pid(path,a,n,i) { n=split(path,a,\"/\"); "
+			"for (i=1; i<n; i++) if (a[i]==\"proc\") return a[i+1]; return \"\" } "
+		"FILENAME ~ /\\/maps$/ { p=pid(FILENAME); seen[p]=1; "
+			"if (index($0,\"/swrast_dri.so\")) sw[p]=1; "
+			"if (index($0,\"/kms_swrast_dri.so\")) kms[p]=1; "
+			"if (index($0,\"libvulkan_lvp.so\")) lvp[p]=1; next } "
+		"FILENAME ~ /\\/comm$/ { p=pid(FILENAME); "
+			"if ($0 ~ /^llvmpipe-/) ll[p]++; "
+			"if ($0 ~ /^(lavapipe|lvp-)/) lv[p]++ } "
+		"END { for (p in seen) { scanned++; "
+			"if (!(ll[p] || lv[p] || sw[p] || kms[p] || lvp[p])) continue; "
+			"name=\"?\"; file=\"/proc/\" p \"/comm\"; "
+			"if ((getline value < file)>0) name=substr(value,1,16); close(file); "
+			"printf \"guest-soft-render pid=%s comm=%s llvmpipe=%u lavapipe=%u swrast=%u kms_swrast=%u lvp=%u\\n\", "
+			"p,name,ll[p],lv[p],sw[p],kms[p],lvp[p]; offenders++ } "
+			"printf \"guest-soft-render summary scanned=%u offenders=%u\\n\", scanned, offenders }' "
+		"/proc/[0-9]*/maps /proc/[0-9]*/task/[0-9]*/comm 2>/dev/null\0";
+	(void)guest_snapshot("soft-renderers", "minute", "/bin/sh", argv, sizeof(argv) - 1, 3);
+}
 static void guest_net_probe_start(void) {
 	/* Never block the compositor while DHCP, DNS or the guest system bus
 	 * comes up. The guest process has a bounded 180-second readiness phase;
@@ -353,6 +403,8 @@ void ps5wl_session_trace_request(void) {
 	guest_output_active = 1;
 	wlr_log(WLR_INFO, "guest-profile: >100ms committed hardware frame; 10s trace pid=%d", trace_pid);
 }
+static void fastpath_snapshot_log(const struct lkl_snap_core *core);
+
 static void profile_snapshot(void) {
 	struct lkl_ctl_snapshot_args a = {
 		.size = sizeof(a), .kind = LKL_SNAP_CENSUS,
@@ -451,6 +503,19 @@ other_snapshots:
 				(unsigned long long)perf.phase_sum[LKL_PERF_LEASE_WAIT],
 				(unsigned long long)perf.phase_sum[LKL_PERF_LINUX]);
 	else wlr_log(WLR_ERROR, "guest-profile: perf rc=%d out=%u", rc, a.out_len);
+	struct lkl_snap_core fast = {0};
+	a = (struct lkl_ctl_snapshot_args){
+		.size = sizeof(a), .kind = LKL_SNAP_CORE,
+		.buf = &fast, .buf_len = sizeof(fast),
+	};
+	rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+	if (!rc && a.out_len >= offsetof(struct lkl_snap_core, guest_clock_origin_ns) +
+			sizeof(fast.guest_clock_origin_ns) && fast.size >=
+			offsetof(struct lkl_snap_core, guest_clock_origin_ns) +
+			sizeof(fast.guest_clock_origin_ns))
+		fastpath_snapshot_log(&fast);
+	else
+		wlr_log(WLR_ERROR, "guest-profile: fastpath snapshot rc=%d out=%u size=%u", rc, a.out_len, fast.size);
 }
 #endif
 
@@ -499,27 +564,34 @@ void ps5wl_session_log_poll(void) {
 		int rc = ps5wl_core_ctl(LKL_CTL_BRIDGE, &a);
 		const struct lkl_gpu_stats *g = &a.stats.gpu;
 		wlr_log(WLR_INFO, "guest-gpu: poll=%u rc=%d req=%llu ok=%llu err=%llu malformed=%llu "
-				"conn=%llu conn_err=%llu io_err=%llu io_to=%llu capset=%u threads=%u fds=%u "
-				"frames=%u pending=%u snd_ctl=%llu snd_err=%llu snd_tx=%llu",
+				"conn=%llu conn_err=%llu io_err=%llu io_to=%llu socket_eof=%llu "
+				"ctx_lost=%llu ctx_lost_live=%u stale_events=%llu fences_failed=%llu ctx_destroyed=%llu "
+				"capset=%u threads=%u fds=%u frames=%u pending=%u snd_ctl=%llu snd_err=%llu snd_tx=%llu handshake_refused=%llu",
 				gpu_stats_polls, rc,
 				(unsigned long long)g->requests, (unsigned long long)g->resp_ok,
 				(unsigned long long)g->resp_err, (unsigned long long)g->malformed,
 				(unsigned long long)g->connects, (unsigned long long)g->connect_failures,
 				(unsigned long long)g->io_errors, (unsigned long long)g->io_timeouts,
+				(unsigned long long)g->socket_eof, (unsigned long long)g->ctx_lost,
+				g->ctx_lost_live, (unsigned long long)g->stale_events,
+				(unsigned long long)g->fences_failed, (unsigned long long)g->ctx_destroyed,
 				g->capset_size, g->nthreads, g->native_fds, g->sc_frames,
 				g->fences_pending,
 				(unsigned long long)a.stats.snd.ctl_requests,
 				(unsigned long long)a.stats.snd.ctl_errors,
-				(unsigned long long)a.stats.snd.tx_buffers);
+				(unsigned long long)a.stats.snd.tx_buffers,
+				(unsigned long long)a.gpu_handshake_refused);
 	}
 	if (atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
 		++guest_log_polls;
+		if (guest_log_polls == 1) {
+			disk_journal_snapshot("session-start");
 #if PS5WL_PROFILE
 			/* Bench service stdout can stop relaying the X11 user's private log
 			 * while graphics keeps running. Follow it directly, before Plasma
 			 * autostart, so current-boot Vulkan probes cannot be mistaken for
 			 * stale copies from an earlier boot. */
-			if (guest_log_polls == 1 && profile_guest) {
+			if (profile_guest) {
 				static const char graphics_argv[] = "/usr/bin/tail\0--follow=name\0--retry\0"
 					"--lines=0\0/home/ps5bench/ps5wl-graphics.log\0";
 				struct lkl_ctl_spawn_args graphics = {
@@ -537,8 +609,11 @@ void ps5wl_session_log_poll(void) {
 						rc, graphics.out_linux_errno);
 			}
 #endif
+		}
 		if (guest_log_polls % 10 == 0 && !sampler_disabled)
 			guest_sample();
+		if (guest_log_polls % 60 == 0)
+			guest_soft_renderer_sample();
 #if PS5WL_PROFILE
 		if (++profile_polls % 60 == 0)
 			profile_snapshot();
@@ -821,16 +896,47 @@ static int ps5_donate_ram(void *ctx) {
 }
 
 static int ps5_ram_return(void *ctx) {
-	int rc;
-
 	(void)ctx;
-	rc = ps5wl_donation_return(&donate_ops, &donation);     /* after HALT; -EBUSY while the core still holds the RAM: nothing released then */
-	if (rc < 0) {
+	wlr_log(WLR_INFO, "session: core RAM_RETURN begin");
+	int rc = ps5wl_donation_return(&donate_ops, &donation); /* after HALT; -EBUSY retains still-owned RAM */
+	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: core RAM_RETURN end rc=%d", rc);
+	if (rc < 0)
 		return rc;
-	}
-	return ps5wl_donation_release(&donate_ops, &donation);
+	wlr_log(WLR_INFO, "session: donated native mappings release begin");
+	rc = ps5wl_donation_release(&donate_ops, &donation);
+	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: donated native mappings release end rc=%d", rc);
+	return rc;
 }
 #endif
+
+static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
+	wlr_log(WLR_INFO, "session-fastpath: flags=%#llx raw_enabled=%llu hits=%llu refused=%llu fault=%llu policy=%llu raw_calls=%llu,%llu,%llu,%llu,%llu",
+			(unsigned long long)core->boot_flags,
+			(unsigned long long)core->fast_enabled,
+			(unsigned long long)core->fast_hits,
+			(unsigned long long)core->fast_refused,
+			(unsigned long long)core->fast_refused_fault,
+			(unsigned long long)core->fast_refused_policy,
+			(unsigned long long)core->fast_per_call[0],
+			(unsigned long long)core->fast_per_call[1],
+			(unsigned long long)core->fast_per_call[2],
+			(unsigned long long)core->fast_per_call[3],
+			(unsigned long long)core->fast_per_call[4]);
+	wlr_log(WLR_INFO, "session-fastpath: ident_enabled=%llu ident_calls=%llu,%llu,%llu,%llu,%llu,%llu,%llu refused=%llu policy=%llu busy=%llu stale=%llu acct=%llu",
+			(unsigned long long)core->fast_ident_enabled,
+			(unsigned long long)core->fast_ident_per_call[0],
+			(unsigned long long)core->fast_ident_per_call[1],
+			(unsigned long long)core->fast_ident_per_call[2],
+			(unsigned long long)core->fast_ident_per_call[3],
+			(unsigned long long)core->fast_ident_per_call[4],
+			(unsigned long long)core->fast_ident_per_call[5],
+			(unsigned long long)core->fast_ident_per_call[6],
+			(unsigned long long)core->fast_ident_refused,
+			(unsigned long long)core->fast_ident_policy,
+			(unsigned long long)core->fast_ident_busy,
+			(unsigned long long)core->fast_ident_stale,
+			(unsigned long long)core->fast_ident_acct);
+}
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
@@ -864,6 +970,7 @@ static int ps5_boot(void *ctx) {
 			}
 			if (core.state == LKL_STATE_RUNNING && core.guest_clock_origin_ns) {
 				ps5_guest_clock_set_origin(core.guest_clock_origin_ns);
+				fastpath_snapshot_log(&core);
 				wlr_log(WLR_INFO, "session: guest clock origin=%llu ns (host CLOCK_MONOTONIC)",
 						(unsigned long long)core.guest_clock_origin_ns);
 				return 0;
@@ -876,16 +983,20 @@ static int ps5_boot(void *ctx) {
 			snapshot_rc, core.state, (unsigned long long)core.guest_clock_origin_ns);
 	return -ETIMEDOUT;
 }
+static void session_end_snapshot(const char *phase) {
+	if (quartet_at_end || !atomic_load_explicit(&core_log_booted, memory_order_acquire))
+		return;
+	quartet_at_end = true;
+	disk_journal_snapshot(phase);
+	quartet_snapshot(phase);
+}
 
 static int ps5_power_button(void *ctx) {
 	struct lkl_ctl_bridge_args args;
 	int rc;
 
 	(void)ctx;
-	if (!quartet_at_end && atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
-		quartet_at_end = true;
-		quartet_snapshot("session-end-before-power");
-	}
+	session_end_snapshot("session-end-before-power");
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
 	args.action = LKL_BRIDGE_A_INPUT;
@@ -954,17 +1065,36 @@ static int ps5_halt_once(unsigned timeout_ms) {
 
 static int ps5_halt(void *ctx, unsigned timeout_ms) {
 	(void)ctx;
-	ps5_safety_wait_boot_halt();
-	if (!quartet_at_end && atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
-		quartet_at_end = true;
-		quartet_snapshot("session-end-before-halt");
-	}
-	for (unsigned tries = 0;; tries++) {
-		int rc = ps5_halt_once(timeout_ms);
+	wlr_log(WLR_INFO, "session: awaiting watchdog BOOT HALT before orderly HALT");
+	ps5_safety_wait_boot_halt(); /* never exit or release donation during a BOOT worker/watchdog HALT */
+	wlr_log(WLR_INFO, "session: watchdog BOOT HALT finished; pre-HALT snapshot begin");
+	session_end_snapshot("session-end-before-halt");
+	wlr_log(WLR_INFO, "session: pre-HALT snapshot end; HALT budget=%u ms", timeout_ms);
+	/* A HALT body can consume the entire budget. Retrying with its original
+	 * timeout each time used to turn a bounded syscall into an infinite wait. */
+	if (ps5_safety_grace != NULL)
+		ps5_safety_grace(timeout_ms > UINT_MAX - 3000 ? UINT_MAX : timeout_ms + 3000);
+	struct timespec start, now;
+	if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
+		return -errno;
+	unsigned tries = 0;
+	for (;;) {
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+			return -errno;
+		int64_t elapsed = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+			(now.tv_nsec - start.tv_nsec) / 1000000;
+		if (elapsed >= timeout_ms) {
+			wlr_log(WLR_ERROR, "session: HALT budget exhausted after %u attempts", tries);
+			return -EBUSY;
+		}
+		unsigned remaining = timeout_ms - (unsigned)elapsed;
+		wlr_log(WLR_INFO, "session: HALT syscall begin attempt=%u timeout_ms=%u", tries + 1, remaining);
+		int rc = ps5_halt_once(remaining);
+		wlr_log(rc == 0 ? WLR_INFO : WLR_ERROR, "session: HALT syscall end attempt=%u rc=%d", ++tries, rc);
 		if (rc == 0)
 			return 0;
-		if (tries % 10 == 0)
-			wlr_log(WLR_ERROR, "session: HALT not yet quiescent rc=%d; retaining donated RAM and retrying", rc);
+		if (rc != -EBUSY && rc != -ETIMEDOUT)
+			return rc;
 		const struct timespec pause = { .tv_nsec = 100000000 };
 		nanosleep(&pause, NULL);
 	}
@@ -983,13 +1113,19 @@ static int ps5_detach(void *ctx) {
 	args.size = sizeof(args);
 	if (guest_log_polls < 30)
 		guest_log_polls = 30; /* a short-lived guest cannot start journalctl after HALT */
+	wlr_log(WLR_INFO, "session: post-HALT guest log drain begin");
 	ps5wl_session_log_poll(); /* capture shutdown printk before DETACH restores native syscalls */
+	wlr_log(WLR_INFO, "session: post-HALT guest log drain end; core DETACH begin");
 	atomic_store_explicit(&core_log_ready, false, memory_order_release);
-	rc = ps5wl_core_ctl(LKL_CTL_DETACH, &args);     /* the core hands the loader's clone vector back */
+	rc = ps5wl_core_ctl(LKL_CTL_DETACH, &args); /* the core hands the loader's clone vector back */
+	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: core DETACH end rc=%d", rc);
 	ps5_guest_clock_set_origin(0);
 	if (rc < 0)
 		return rc;
-	return ml_detach() == 0 ? 0 : -EIO;
+	wlr_log(WLR_INFO, "session: loader detach begin");
+	rc = ml_detach() == 0 ? 0 : -EIO;
+	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: loader detach end rc=%d", rc);
+	return rc;
 }
 
 const struct ps5wl_session_ops *ps5wl_session_ops_default(void) {

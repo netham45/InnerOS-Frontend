@@ -157,6 +157,10 @@ if not meson.is_cross_build()
   test('quitprompt', prompt_test)
   session_test = executable('session-test', ['tests/session.c', 'src/session.c'], dependencies: [wlroots, wayland_server])
   test('session', session_test, timeout: 30)
+  session_halt_refusal = executable('session-halt-refusal-test',
+    ['tests/session-halt-refusal.c', 'src/session.c'],
+    c_args: ['-DPS5WL_PS5'], dependencies: [wlroots, wayland_server])
+  test('session-halt-refusal', session_halt_refusal)
   kernel_copy_test = executable('kernel-copy-sync-test',
     ['tests/kernel-copy-sync.c', 'src/kernel_copy_sync.c'],
     dependencies: [dependency('threads')])

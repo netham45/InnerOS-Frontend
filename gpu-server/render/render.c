@@ -337,13 +337,28 @@ static void *client_run(void *arg)
     return NULL;
 }
 
+/* Only the accept worker removes clients while it is live. Detach completed
+ * clients under the lock, but never hold the lock across pthread_join: the
+ * shutdown/drain thread must be able to observe completion at its deadline. */
 static void reap_clients(bool all)
 {
+    struct client *retired = NULL;
+    pthread_mutex_lock(&server.lock);
     struct client **link = &server.clients;
     while (*link) {
         struct client *client = *link;
-        if (!all && !atomic_load(&client->done)) { link = &client->next; continue; }
+        if (!all && !atomic_load_explicit(&client->done, memory_order_acquire)) {
+            link = &client->next;
+            continue;
+        }
         *link = client->next;
+        client->next = retired;
+        retired = client;
+    }
+    pthread_mutex_unlock(&server.lock);
+    while (retired) {
+        struct client *client = retired;
+        retired = client->next;
         pthread_join(client->thread, NULL);
         close(client->wire.fd);
         free(client);
@@ -383,8 +398,8 @@ static void *accept_run(void *unused)
         if (!client || gpud_wire_cloexec(fd)) { free(client); close(fd); continue; }
         client->wire = (struct gpud_wire){ fd, server.stream };
         atomic_init(&client->done, false);
-        pthread_mutex_lock(&server.lock);
         reap_clients(false);
+        pthread_mutex_lock(&server.lock);
         if (!server.running || pthread_create(&client->thread, NULL, client_run, client)) {
             pthread_mutex_unlock(&server.lock);
             close(fd);
@@ -461,10 +476,10 @@ int gpud_render_drain(unsigned drain_ms)
     struct timespec start, now, pause = { .tv_nsec = 1000000 };
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
-        bool done = atomic_load(&server.accept_done);
+        bool done = atomic_load_explicit(&server.accept_done, memory_order_acquire);
         pthread_mutex_lock(&server.lock);
         for (struct client *c = server.clients; c; c = c->next)
-            done = done && atomic_load(&c->done);
+            done = done && atomic_load_explicit(&c->done, memory_order_acquire);
         pthread_mutex_unlock(&server.lock);
         if (done) break;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -473,12 +488,15 @@ int gpud_render_drain(unsigned drain_ms)
         if (elapsed >= drain_ms) return -EBUSY;
         nanosleep(&pause, NULL);
     }
+    /* accept_done is published only after the accept loop leaves its last
+     * client insertion. Client done is published after all its context joins
+     * and GPU resource destruction; timeout above preserves every live owner. */
     pthread_join(server.accept_thread, NULL);
+    reap_clients(true);
     close(server.listener);
     close(server.wake[0]); close(server.wake[1]);
     server.wake[0] = server.wake[1] = -1;
     server.listener = -1;
-    reap_clients(true);
     unlink(server.path);
     return 0;
 }

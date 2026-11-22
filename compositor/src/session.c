@@ -6,6 +6,13 @@
 #include <wayland-server-core.h>
 #include <wlr/util/log.h>
 
+#ifdef PS5WL_PS5
+/* The native title owns a BINDed core: when HALT refuses to quiesce, only
+ * process-exit cleanup may reclaim its RAM. Host session tests do not link
+ * the native title lifecycle and instead retain the failed session. */
+extern _Noreturn void ps5_process_exit(int status) __attribute__((weak));
+#endif
+
 struct ps5wl_session {
 	struct wl_event_loop *loop;
 	struct ps5wl_session_ops ops;
@@ -16,6 +23,9 @@ struct ps5wl_session {
 	bool attached;
 	bool donated;
 	bool booted;
+#ifdef PS5WL_PS5
+	bool startup_in_progress; /* BOOT worker still owns session; defer native exit */
+#endif
 	struct wl_event_source *poll;       /* guest_state() poll while powering off */
 	struct wl_event_source *deadline;   /* end of the wait for the guest's own poweroff */
 	struct wl_event_source *start_quit; /* deferred teardown for a quit requested outside an event callback */
@@ -42,17 +52,28 @@ static void stop_timers(struct ps5wl_session *s) {
 	}
 }
 
-/* Undo what was taken, in reverse order.  Every op is tried even if an earlier one failed; returns true if all succeeded. */
-static bool teardown(struct ps5wl_session *s) {
+/* Return 1 for clean teardown, 0 for other teardown errors, -EBUSY if the
+ * core still owns the guest. No later op may run after a refused HALT. */
+static int teardown(struct ps5wl_session *s) {
 	bool clean = true;
 	int rc;
 
 	stop_timers(s);
 	if (s->attached) {
+		wlr_log(WLR_INFO, "session: HALT begin timeout_ms=%u", s->config.halt_timeout_ms);
 		rc = s->ops.halt(s->ops.ctx, s->config.halt_timeout_ms);
+		wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: HALT end rc=%d", rc);
 		if (rc < 0) {
-			wlr_log(WLR_ERROR, "session: HALT failed: %d", rc);
+			wlr_log(WLR_ERROR, "session: HALT failed rc=%d", rc);
+#ifdef PS5WL_PS5
+			wlr_log(WLR_ERROR, "session: refusing RAM_RETURN/DETACH with live core; retaining ownership for process-exit cleanup");
+			if (!s->startup_in_progress && ps5_process_exit != NULL)
+				ps5_process_exit(1);
+			return -EBUSY;
+#else
+			/* Non-native sessions keep their existing best-effort cleanup. */
 			clean = false;
+#endif
 		}
 	}
 	if (s->donated) {
@@ -74,16 +95,18 @@ static bool teardown(struct ps5wl_session *s) {
 		s->attached = false;
 	}
 	s->booted = false;
-	return clean;
+	return clean ? 1 : 0;
 }
 
 static void finish(struct ps5wl_session *s) {
-	bool clean = teardown(s);
+	int result = teardown(s);
+	if (result < 0)
+		return; /* neither callback nor display exit with core ownership live */
 
 	s->state = PS5WL_SESSION_DONE;
-	wlr_log(WLR_INFO, "session: done, %s", clean ? "clean" : "with teardown errors");
+	wlr_log(WLR_INFO, "session: done, %s", result ? "clean" : "with teardown errors");
 	if (s->done != NULL) {
-		s->done(s->data, clean);
+		s->done(s->data, result != 0);
 	}
 }
 
@@ -156,7 +179,8 @@ void ps5wl_session_destroy(struct ps5wl_session *s) {
 	}
 	stop_timers(s);
 	if (s->state != PS5WL_SESSION_DONE && (s->attached || s->donated || s->booted)) {
-		(void)teardown(s);      /* never leave a guest running behind a destroyed session */
+		if (teardown(s) < 0)
+			return; /* retain the session and all native ownership */
 	}
 	free(s);
 }
@@ -167,9 +191,15 @@ int ps5wl_session_start(struct ps5wl_session *s) {
 	if (s->state != PS5WL_SESSION_IDLE || s->attached) {
 		return -EALREADY;
 	}
+#ifdef PS5WL_PS5
+	s->startup_in_progress = true;
+#endif
 	rc = s->ops.attach(s->ops.ctx);
 	if (rc < 0) {
 		wlr_log(WLR_ERROR, "session: attach failed: %d", rc);
+#ifdef PS5WL_PS5
+		s->startup_in_progress = false;
+#endif
 		return rc;
 	}
 	s->attached = true;
@@ -178,6 +208,9 @@ int ps5wl_session_start(struct ps5wl_session *s) {
 		if (rc < 0) {
 			wlr_log(WLR_ERROR, "session: RAM donation failed: %d", rc);
 			(void)teardown(s);
+#ifdef PS5WL_PS5
+			s->startup_in_progress = false;
+#endif
 			return rc;
 		}
 		s->donated = true;
@@ -186,11 +219,17 @@ int ps5wl_session_start(struct ps5wl_session *s) {
 	if (rc < 0) {
 		wlr_log(WLR_ERROR, "session: boot failed: %d", rc);
 		(void)teardown(s);
+#ifdef PS5WL_PS5
+		s->startup_in_progress = false;
+#endif
 		return rc;
 	}
 	s->booted = true;
 	s->state = PS5WL_SESSION_RUNNING;
 	wlr_log(WLR_INFO, "session: guest booted (%s)", s->ops.name != NULL ? s->ops.name : "ops");
+#ifdef PS5WL_PS5
+	s->startup_in_progress = false;
+#endif
 	return 0;
 }
 

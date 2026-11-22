@@ -28,7 +28,7 @@ static uint32_t next_id = 1;
 static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs stay above virgl's guest-owned low-half IDs. */
 static unsigned context_count, max_contexts;
 #ifdef PS5WL_PS5
-#define GPUD_DEFAULT_CONTEXTS 2
+#define GPUD_DEFAULT_CONTEXTS 64
 #define GPUD_DEFAULT_HOST_MIB 128
 #else
 #define GPUD_DEFAULT_CONTEXTS 32
@@ -324,16 +324,29 @@ int ps5wl_gpud_stop(unsigned drain_ms)
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
     logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: vtest shutdown begin", NULL);
-    gpud_vtest_shutdown();
+    int shutdown_result = gpud_vtest_shutdown(drain_ms);
+    if (shutdown_result) {
+        gpud_mark_wedged(0, "vtest accept shutdown timed out; retaining native GPU resources");
+        return -EBUSY;
+    }
+    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: vtest shutdown end", NULL);
     logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: render shutdown begin", NULL);
     gpud_render_shutdown();
-    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: client drain begin", NULL);
-    int result = gpud_vtest_drain(drain_ms);
+    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: render shutdown end", NULL);
     clock_gettime(CLOCK_MONOTONIC, &end);
     int64_t elapsed = (end.tv_sec - start.tv_sec) * INT64_C(1000) +
                       (end.tv_nsec - start.tv_nsec) / 1000000;
     unsigned left = elapsed < drain_ms ? drain_ms - elapsed : 0;
+    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: vtest client drain begin", NULL);
+    int result = gpud_vtest_drain(left);
+    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: vtest client drain end", NULL);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    elapsed = (end.tv_sec - start.tv_sec) * INT64_C(1000) +
+              (end.tv_nsec - start.tv_nsec) / 1000000;
+    left = elapsed < drain_ms ? drain_ms - elapsed : 0;
+    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: render client drain begin", NULL);
     int render_result = gpud_render_drain(left);
+    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: render client drain end", NULL);
     if (result || render_result) {
         gpud_mark_wedged(0, "drain timed out");
         return -EBUSY;
