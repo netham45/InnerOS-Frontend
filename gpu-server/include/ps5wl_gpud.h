@@ -71,6 +71,23 @@ struct ps5wl_gpud_rammap_ops {
 };
 int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
                              void *opaque, uint64_t guest_ram_bytes);
+/* Dumb (2D) scanouts, zero copy: the core exports the BO's guest-RAM runs
+ * (SCANOUT_DUMB_BEGIN/RUNS, GET_PARAM 0x10A4 = 2). map places the runs (frame
+ * offsets, 16 KiB groups, all but the last a whole number of groups) back to
+ * back in ONE contiguous, GPU-importable range and returns its base and a
+ * lifetime token; unmap returns -errno and RETAINS the token on failure (the
+ * guest pages must never be returned while a view may exist). The
+ * compositor binds this after RAM donation; no staging, no copy fallback. */
+struct ps5wl_gpud_dumb_ops {
+    int (*map)(void *opaque, const struct ps5wl_gpud_rammap_run *runs, unsigned nruns,
+               void **base, void **token);
+    int (*unmap)(void *opaque, void *token);
+};
+int ps5wl_gpud_dumb_enable(const struct ps5wl_gpud_dumb_ops *ops, void *opaque,
+                           uint64_t guest_ram_bytes);
+/* Base of a dumb scanout ticket's mapped window (and its bytes); NULL for 3D. */
+struct ps5wl_gpud_scanout_ticket;
+const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *ticket, size_t *bytes);
 #endif
 int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out);
 /* Call before backend initialization. NULL config or NULL/zero members select

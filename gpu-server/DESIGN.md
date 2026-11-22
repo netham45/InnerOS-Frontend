@@ -811,6 +811,41 @@ fake-core memfd mapping and failed-UNMAP retention in
 `compositor/tests/session-rammap-adapter.c`, plus the BOOT-before-first-virgl
 gate in the PS5 session host fixture.
 
+## Zero-copy 2D (dumb) scanout export
+
+`GET_PARAM(0x10A4)` answers `[1, 2]` (3D images and dumb windows) once the
+compositor bound `ps5wl_gpud_dumb_enable` (session: `session_ps5_dumb.c`, after
+RAM donation, before BOOT); otherwise `[1, 1]` and 2D shows no output, never a
+copy. The core exports a dumb BO's guest-RAM runs: `SCANOUT_DUMB_BEGIN
+[width, height, stride, virtio format, total runs] -> [errno, handle lo, hi]`,
+then `SCANOUT_DUMB_RUNS [handle lo, hi, START, n] + runs` (note: START only; the
+total was fixed by BEGIN), the completing chunk answering `[errno, 25, handle,
+23-word descriptor]`; `SCANOUT_RELEASE` as for 3D. Decoding and the run rules
+(16 KiB-group offsets, all but the last length whole groups, inside RAM, enough
+bytes for the last row) live in `vtest/ps5_dumb_scanout_wire.h`.
+
+The window is NOT a RAMMAP window. RAMMAP windows are raw PTEs with no vm object;
+Sony's GPU grant (`sceKernelMprotect` CPU+GPU, what RADV's host-pointer import
+does) refuses them (g41, g42 path A: rc 0x8002000d, import -1000072003). The
+guest RAM is direct memory this process donated, so the compositor maps the
+same physical runs as ordinary SDK views (`sceKernelMapDirectMemory`, prot 0x33,
+FIXED, back to back in a reservation; frame offset = byte offset into the
+concatenation of the donated extents in donation order). Console proof (g42
+path B): three non-adjacent runs, write-back 4 KiB PTEs (LKL_RAM_PROBE),
+mprotect rc 0, RADV LINEAR import at the guest stride (7680 = rowPitch), GPU
+read and write of all 2,073,600 pixels, 0 mismatches. The descriptor
+(`ps5wl_dumb_desc_fill`) carries the window VA/bytes, LINEAR tiling, the stride
+and image-flags bit 1; the compositor accepts it only if the live gpud ticket
+names exactly that window (`ps5wl_gpud_scanout_window`), samples it through
+wlroots patch 0010's LINEAR host-image path (row pitch must equal the guest
+stride, else refusal, never repacked), and the window is unmapped only after
+both the core's RELEASE and the compositor's ticket are gone (a failed unmap
+retains the window and fails the gpud stop with EBUSY so RAM is never returned
+under a live view). Native tests: `tests/vtest-dumb-scanout.py` (real gpud
+code, in-process ticket probe), `tests/ps5-dumb-scanout-wire.c`,
+`compositor/tests/session-dumb-adapter.c` (fake SDK, extent-crossing runs),
+`compositor/tests/zc-import-host.c` (LINEAR import and redraw on lavapipe).
+
 ## R4s4 backing refusal and memory accounting
 
 On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final

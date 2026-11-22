@@ -69,7 +69,9 @@
  * tested natively. */
 #if defined(PS5WL_PS5) || defined(PS5WL_GPUD_INPLACE_TEST)
 #define PS5WL_GPUD_INPLACE 1
+#define PS5WL_GPUD_SCANOUT_REG 1 /* scanout handle registry (3D images on PS5, dumb windows on both) */
 #include "ps5_attach_runs_wire.h"
+#include "ps5_dumb_scanout_wire.h"
 #endif
 #if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
 #include <stdarg.h>
@@ -529,13 +531,33 @@ static pthread_mutex_t virgl_cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t virgl_cleanup_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t virgl_cleanup_thread;
 static bool virgl_cleanup_started, virgl_cleanup_done;
-#if defined(PS5WL_PS5)
+#ifdef PS5WL_GPUD_SCANOUT_REG
 #define PS5WL_SCANOUT_DESC_WORDS 23u
 #define PS5WL_SCANOUT_MAX 4096u
+#ifdef PS5WL_PS5
 struct ps5wl_mesa_scanout_export {
     uint32_t words[PS5WL_SCANOUT_DESC_WORDS];
     void *ticket;
 };
+#endif
+/* Dumb (2D) scanouts: the guest CPU's pixels in guest RAM, shown without a
+ * copy. The compositor binds the ops (PS5: SDK direct-memory views of the
+ * donated runs; host test: file mappings) after RAM donation. */
+static struct ps5wl_gpud_dumb_ops scanout_dumb_ops;
+static void *scanout_dumb_opaque;
+static uint64_t scanout_dumb_guest_bytes;
+static atomic_bool scanout_dumb_ready;
+struct scanout_dumb_pending {
+    struct scanout_dumb_pending *next;
+    struct client *owner;
+    uint64_t handle;
+    struct ps5wl_dumb_begin begin;
+    uint64_t *offset;
+    uint32_t *length;
+    uint32_t received;
+};
+static struct scanout_dumb_pending *scanout_dumb_pending_head;
+static unsigned scanout_dumb_pending_count, scanout_dumb_stuck;
 struct ps5wl_scanout_export {
     struct ps5wl_scanout_export *next;
     struct ps5wl_scanout_export *reap_next;
@@ -546,6 +568,9 @@ struct ps5wl_scanout_export {
     void *mesa_ticket;
     unsigned compositor_refs;
     bool core_ref;
+    bool dumb;
+    void *dumb_va, *dumb_token;
+    size_t dumb_bytes;
 };
 struct ps5wl_gpud_scanout_ticket {
     struct ps5wl_scanout_export *image;
@@ -559,6 +584,7 @@ static uint64_t scanout_generation;
 static unsigned scanout_count, scanout_reaping;
 static bool scanout_worker_started, scanout_worker_stop, scanout_worker_done;
 static pthread_t scanout_worker;
+#ifdef PS5WL_PS5
 static void (*scanout_mesa_release)(void *);
 static atomic_bool scanout_wanted_flag;
 /* Exported from the executable (dynamic symbol): Mesa's Zink resolves it. */
@@ -566,6 +592,7 @@ int ps5wl_scanout_wanted(void)
 {
     return atomic_load_explicit(&scanout_wanted_flag, memory_order_acquire);
 }
+#endif
 
 static void scanout_schedule_locked(struct ps5wl_scanout_export *image)
 {
@@ -591,8 +618,28 @@ static void *scanout_reap_main(void *unused)
         struct ps5wl_scanout_export *image = scanout_reap;
         scanout_reap = image->reap_next;
         pthread_mutex_unlock(&scanout_lock);
-        scanout_mesa_release(image->mesa_ticket);
-        free(image);
+        bool retained = false;
+        if (image->dumb) {
+            /* The compositor's VkImage/VkMemory import of the window is gone
+             * (its ticket was the last reference). A failed unmap keeps the
+             * window and its guest-page view pinned: never free/return RAM. */
+            int rc = scanout_dumb_ops.unmap(scanout_dumb_opaque, image->dumb_token);
+            if (rc) {
+                ps5log("gpud dumb scanout unmap failed handle=%llu rc=%d; window retained",
+                       (unsigned long long)image->handle, rc);
+                retained = true;
+            }
+        }
+#ifdef PS5WL_PS5
+        else scanout_mesa_release(image->mesa_ticket);
+#endif
+        if (retained) {
+            pthread_mutex_lock(&scanout_lock);
+            scanout_dumb_stuck++;
+            pthread_mutex_unlock(&scanout_lock);
+        } else {
+            free(image);
+        }
         pthread_mutex_lock(&scanout_lock);
         scanout_reaping--;
         pthread_cond_broadcast(&scanout_cond);
@@ -659,7 +706,181 @@ static void scanout_disown(struct client *owner)
         }
         image = next;
     }
+    /* A half-announced dumb scanout of a dropped peer owns nothing yet. */
+    struct scanout_dumb_pending **at = &scanout_dumb_pending_head;
+    while (*at) {
+        struct scanout_dumb_pending *pd = *at;
+        if (pd->owner != owner) { at = &pd->next; continue; }
+        *at = pd->next;
+        scanout_dumb_pending_count--;
+        free(pd->offset); free(pd->length); free(pd);
+    }
     pthread_mutex_unlock(&scanout_lock);
+}
+
+/* The window of a dumb scanout (gpud mapped the guest pages; the compositor
+ * shares the process). NULL for a 3D image. */
+const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *ticket, size_t *bytes)
+{
+    if (!ticket || !ticket->image->dumb) return NULL;
+    if (bytes) *bytes = ticket->image->dumb_bytes;
+    return ticket->image->dumb_va;
+}
+
+/* Caller holds scanout_lock. */
+static uint32_t scanout_worker_ensure_locked(void)
+{
+    if (scanout_worker_stop && scanout_worker_started) return EBUSY;
+    if (!scanout_worker_started) {
+        int err = pthread_create(&scanout_worker, NULL, scanout_reap_main, NULL);
+        if (err) return (uint32_t)err;
+        scanout_worker_started = true;
+    }
+    return 0;
+}
+
+/* SCANOUT_DUMB_BEGIN: the BO's shape is fixed here, the runs follow. */
+static uint32_t scanout_dumb_begin(struct client *c, const uint32_t *p, unsigned n, uint32_t reply[3])
+{
+    struct ps5wl_dumb_begin b;
+    if (!ps5wl_dumb_begin_decode(p, n, &b)) return EINVAL;
+    if (!atomic_load_explicit(&scanout_dumb_ready, memory_order_acquire) ||
+        atomic_load(&virgl_rammap_quiescing)) return ENODEV;
+    struct scanout_dumb_pending *pd = calloc(1, sizeof(*pd));
+    if (!pd) return ENOMEM;
+    pd->offset = calloc(b.total, sizeof(*pd->offset));
+    pd->length = calloc(b.total, sizeof(*pd->length));
+    if (!pd->offset || !pd->length) {
+        free(pd->offset); free(pd->length); free(pd);
+        return ENOMEM;
+    }
+    pd->owner = c;
+    pd->begin = b;
+    uint32_t status = 0;
+    pthread_mutex_lock(&scanout_lock);
+    if (scanout_dumb_pending_count >= 8 || scanout_count + scanout_dumb_pending_count >= PS5WL_SCANOUT_MAX ||
+        scanout_generation == UINT64_MAX >> 16 || (scanout_worker_stop && scanout_worker_started)) {
+        status = EBUSY;
+    } else {
+        pd->handle = (++scanout_generation << 16) | 2u;
+        pd->next = scanout_dumb_pending_head;
+        scanout_dumb_pending_head = pd;
+        scanout_dumb_pending_count++;
+        reply[0] = 0;
+        reply[1] = (uint32_t)pd->handle;
+        reply[2] = (uint32_t)(pd->handle >> 32);
+    }
+    pthread_mutex_unlock(&scanout_lock);
+    if (status) { free(pd->offset); free(pd->length); free(pd); }
+    return status;
+}
+
+/* SCANOUT_DUMB_RUNS: out[] is the final chunk's [errno, N, handle lo, hi, desc...].
+ * Any failure drops the half-built scanout (the core then fails the bind). */
+static uint32_t scanout_dumb_runs(struct client *c, const uint32_t *p, unsigned n,
+                                  uint32_t out[4 + PS5WL_SCANOUT_DESC_WORDS], bool *last)
+{
+    struct ps5wl_dumb_runs_req rq;
+    *last = false;
+    if (!ps5wl_dumb_runs_decode(p, n, &rq)) return EINVAL;
+    pthread_mutex_lock(&scanout_lock);
+    struct scanout_dumb_pending **at = &scanout_dumb_pending_head, *pd;
+    while (*at && ((*at)->handle != rq.handle || (*at)->owner != c)) at = &(*at)->next;
+    pd = *at;
+    if (!pd) { pthread_mutex_unlock(&scanout_lock); return ENOENT; }
+    uint32_t status = 0;
+    if (rq.start != pd->received || rq.count > pd->begin.total - pd->received) status = EINVAL;
+    else {
+        for (unsigned i = 0; i < rq.count; i++) {
+            pd->offset[rq.start + i] = rq.runs[i * 3u] | ((uint64_t)rq.runs[i * 3u + 1] << 32);
+            pd->length[rq.start + i] = rq.runs[i * 3u + 2];
+        }
+        pd->received += rq.count;
+        *last = pd->received == pd->begin.total;
+    }
+    if (status || !*last) {
+        if (status) {
+            *at = pd->next;
+            scanout_dumb_pending_count--;
+            free(pd->offset); free(pd->length); free(pd);
+        }
+        pthread_mutex_unlock(&scanout_lock);
+        return status;
+    }
+    *at = pd->next; /* complete: leaves the pending list, owned here now */
+    scanout_dumb_pending_count--;
+    pthread_mutex_unlock(&scanout_lock);
+
+    uint64_t total_bytes = 0;
+    bool opaque;
+    unsigned cls = ps5wl_dumb_format_class(pd->begin.format, &opaque);
+    status = ps5wl_dumb_runs_check(&pd->begin, pd->offset, pd->length, pd->begin.total,
+                                   scanout_dumb_guest_bytes, &total_bytes);
+    struct ps5wl_gpud_rammap_run *runs = status ? NULL : calloc(pd->begin.total, sizeof(*runs));
+    struct ps5wl_scanout_export *image = status ? NULL : calloc(1, sizeof(*image));
+    if (!status && (!runs || !image)) status = ENOMEM;
+    if (!status) {
+        for (unsigned i = 0; i < pd->begin.total; i++)
+            runs[i] = (struct ps5wl_gpud_rammap_run){.offset = pd->offset[i], .length = pd->length[i]};
+        void *base = NULL, *token = NULL;
+        int rc = scanout_dumb_ops.map(scanout_dumb_opaque, runs, pd->begin.total, &base, &token);
+        if (rc || !base || !token || ((uintptr_t)base & (PS5WL_DUMB_GROUP - 1))) {
+            status = rc < 0 ? (uint32_t)-rc : rc > 0 ? (uint32_t)rc : EPROTO;
+            if (token && !rc) (void)scanout_dumb_ops.unmap(scanout_dumb_opaque, token);
+            ps5log("gpud dumb scanout map refused handle=%llu %ux%u stride=%u runs=%u status=%u (never copied)",
+                   (unsigned long long)pd->handle, pd->begin.width, pd->begin.height,
+                   pd->begin.stride, pd->begin.total, status);
+        } else {
+            const uint64_t window = (total_bytes + PS5WL_DUMB_GROUP - 1) & ~(uint64_t)(PS5WL_DUMB_GROUP - 1);
+            ps5wl_dumb_desc_fill(image->desc, (uint64_t)(uintptr_t)base, window, pd->begin.width,
+                                 pd->begin.height, pd->begin.stride, cls);
+            image->owner = c;
+            image->handle = pd->handle;
+            image->core_ref = true;
+            image->dumb = true;
+            image->dumb_va = base;
+            image->dumb_token = token;
+            image->dumb_bytes = (size_t)window;
+            pthread_mutex_lock(&scanout_lock);
+            status = scanout_worker_ensure_locked();
+            if (!status) {
+                image->next = scanout_live;
+                scanout_live = image;
+                scanout_count++;
+                out[0] = 0;
+                out[1] = PS5WL_SCANOUT_DESC_WORDS + 2;
+                out[2] = (uint32_t)image->handle;
+                out[3] = (uint32_t)(image->handle >> 32);
+                memcpy(out + 4, image->desc, sizeof(image->desc));
+            }
+            pthread_mutex_unlock(&scanout_lock);
+            if (status) {
+                (void)scanout_dumb_ops.unmap(scanout_dumb_opaque, token);
+            } else {
+                image = NULL; /* registered */
+            }
+        }
+    }
+    free(runs);
+    free(image);
+    free(pd->offset); free(pd->length); free(pd);
+    return status;
+}
+
+static uint32_t scanout_release_handle(struct client *c, uint64_t handle)
+{
+    if (!handle) return EINVAL;
+    pthread_mutex_lock(&scanout_lock);
+    uint32_t status = ENOENT;
+    for (struct ps5wl_scanout_export *image = scanout_live; image; image = image->next) {
+        if (image->handle != handle || image->owner != c || !image->core_ref) continue;
+        image->core_ref = false;
+        if (!image->compositor_refs) scanout_schedule_locked(image);
+        status = 0;
+        break;
+    }
+    pthread_mutex_unlock(&scanout_lock);
+    return status;
 }
 #endif
 #ifdef PS5WL_PS5
@@ -726,6 +947,22 @@ no_space:
 }
 #endif
 #ifdef PS5WL_GPUD_INPLACE
+int ps5wl_gpud_dumb_enable(const struct ps5wl_gpud_dumb_ops *ops, void *opaque,
+                           uint64_t guest_ram_bytes)
+{
+    if (!ops || !ops->map || !ops->unmap || !guest_ram_bytes || (guest_ram_bytes & 0x3fffu))
+        return -EINVAL;
+    pthread_mutex_lock(&scanout_lock);
+    int rc = atomic_load(&scanout_dumb_ready) ? -EALREADY : 0;
+    if (!rc) {
+        scanout_dumb_ops = *ops;
+        scanout_dumb_opaque = opaque;
+        scanout_dumb_guest_bytes = guest_ram_bytes;
+        atomic_store_explicit(&scanout_dumb_ready, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&scanout_lock);
+    return rc;
+}
 int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
                              void *opaque, uint64_t guest_ram_bytes)
 {
@@ -960,6 +1197,8 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_PARAM_SCANOUT_EXPORT 0x10a4u
 #define VCMD_SCANOUT_EXPORT 0x10bu
 #define VCMD_SCANOUT_RELEASE 0x10cu
+#define VCMD_SCANOUT_DUMB_BEGIN 0x10eu
+#define VCMD_SCANOUT_DUMB_RUNS 0x10fu
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST
 static const char *slow_command_name(uint32_t cmd)
@@ -997,6 +1236,8 @@ static const char *slow_command_name(uint32_t cmd)
 #ifdef PS5WL_PS5
     case VCMD_SCANOUT_EXPORT: return "SCANOUT_EXPORT";
     case VCMD_SCANOUT_RELEASE: return "SCANOUT_RELEASE";
+    case VCMD_SCANOUT_DUMB_BEGIN: return "SCANOUT_DUMB_BEGIN";
+    case VCMD_SCANOUT_DUMB_RUNS: return "SCANOUT_DUMB_RUNS";
 #endif
 #endif
     default: return "unknown";
@@ -1779,6 +2020,9 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
 #endif
         const bool quarantine = virgl_release_blob(resource, core_unmapped);
         virgl_renderer_resource_unref(resource->id);
+#ifndef PS5WL_PS5
+        (void)quarantine;
+#endif
 #ifdef PS5WL_GPUD_INPLACE
         if (backing_rc) {
             /* Core's peer-EOF/UNREF pin prevents reusing the donated pages.
@@ -2495,21 +2739,6 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
     return status;
 }
 
-static uint32_t virgl_scanout_release(struct client *c, uint64_t handle)
-{
-    if (!handle) return EINVAL;
-    pthread_mutex_lock(&scanout_lock);
-    uint32_t status = ENOENT;
-    for (struct ps5wl_scanout_export *image = scanout_live; image; image = image->next) {
-        if (image->handle != handle || image->owner != c || !image->core_ref) continue;
-        image->core_ref = false;
-        if (!image->compositor_refs) scanout_schedule_locked(image);
-        status = 0;
-        break;
-    }
-    pthread_mutex_unlock(&scanout_lock);
-    return status;
-}
 #endif
 #ifdef PS5WL_PS5
 /* The SDK's available-flexible query did not change after touched SHM_ANON
@@ -3031,7 +3260,15 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
              * have no virgl context yet. */
             r[0] = virgl_ready && ps5wl_venus_ready() &&
                    scanout_mesa_release != NULL;
+            /* 2 = 3D images AND dumb (2D) windows: the core then exports a
+             * dumb BO's backing runs (SCANOUT_DUMB_BEGIN/RUNS). */
+            if (r[0] && atomic_load_explicit(&scanout_dumb_ready, memory_order_acquire) &&
+                !atomic_load(&virgl_rammap_quiescing)) r[0] = 2;
         }
+#endif
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+        if (p[0] == VCMD_PARAM_SCANOUT_EXPORT)
+            r[0] = atomic_load_explicit(&scanout_dumb_ready, memory_order_acquire) ? 2 : 0;
 #endif
 #endif
 #ifdef PS5WL_PS5
@@ -3041,6 +3278,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         }
 #endif
         r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : r[0];
+#ifdef PS5WL_GPUD_SCANOUT_REG
+        /* GET_PARAM(0x10A4) -> [valid, value]: value 2 = 3D images and dumb windows. */
+        if (p[0] == VCMD_PARAM_SCANOUT_EXPORT && r[0] > 1) r[0] = 1;
+#endif
         return reply(c, cmd, r, 2);
     case VCMD_GET_CAPSET: {
         if (n != 2) return false;
@@ -3371,6 +3612,32 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                        c->submit_status_errors);
         c->last_submit_status = 0;
         return reply(c, cmd, r, 1);
+#ifdef PS5WL_GPUD_SCANOUT_REG
+    case VCMD_SCANOUT_DUMB_BEGIN: {
+        uint32_t out[3] = {0};
+        uint32_t status = scanout_dumb_begin(c, p, n, out);
+        if (status) {
+            out[0] = status;
+            ps5log("gpud dumb scanout begin refused client=%s status=%u (never copied)", c->name, status);
+            return reply(c, cmd, out, 1);
+        }
+        return reply(c, cmd, out, 3);
+    }
+    case VCMD_SCANOUT_DUMB_RUNS: {
+        uint32_t out[4 + PS5WL_SCANOUT_DESC_WORDS] = {0};
+        bool last = false;
+        uint32_t status = scanout_dumb_runs(c, p, n, out, &last);
+        if (status) {
+            out[0] = status;
+            ps5log("gpud dumb scanout runs refused client=%s status=%u (never copied)", c->name, status);
+            return reply(c, cmd, out, 1);
+        }
+        return reply(c, cmd, out, last ? 2 + out[1] : 1);
+    }
+    case VCMD_SCANOUT_RELEASE:
+        r[0] = n != 2 ? EINVAL : scanout_release_handle(c, u64(p));
+        return reply(c, cmd, r, 1);
+#endif
 #ifdef PS5WL_PS5
     case VCMD_SCANOUT_EXPORT: {
         uint32_t out[4 + PS5WL_SCANOUT_DESC_WORDS] = {0};
@@ -3384,9 +3651,6 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         }
         return reply(c, cmd, out, 2 + out[1]);
     }
-    case VCMD_SCANOUT_RELEASE:
-        r[0] = n != 2 ? EINVAL : virgl_scanout_release(c, u64(p));
-        return reply(c, cmd, r, 1);
 #endif
 #endif
     case VCMD_RESOURCE_UNREF:
@@ -3784,7 +4048,7 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
     if (c->virgl_ctx) {
         virgl_begin();
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_disown(c);
 #endif
         while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs, false); /* peer EOF: guest may remain mapped */
@@ -4280,13 +4544,13 @@ int gpud_vtest_drain(unsigned ms)
         watchdog_started = false;
     }
 #endif
-#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+#if defined(PS5WL_GPUD_SCANOUT_REG) && defined(PS5WL_GPUD)
     if (done) {
         pthread_mutex_lock(&scanout_lock);
         error = 0;
         while ((scanout_count || scanout_reaping) && !error)
             error = pthread_cond_timedwait(&scanout_cond, &scanout_lock, &until);
-        if (scanout_count || scanout_reaping) {
+        if (scanout_count || scanout_reaping || scanout_dumb_stuck) {
             pthread_mutex_unlock(&scanout_lock);
             return -EBUSY; /* never destroy Mesa with a mapped compositor alias */
         }

@@ -21,6 +21,10 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <wlr/util/log.h>
 
 #include "../../compositor/tests/rammap-fake-core.h"
@@ -40,6 +44,93 @@ void _wlr_log(enum wlr_log_importance importance, const char *fmt, ...)
     va_end(ap);
 }
 
+/* Dumb (2D) scanouts: the runs of guest RAM placed back to back in one range
+ * (the PS5 compositor does this with SDK direct-memory views of the donated
+ * pages). The window IS the guest file: MAP_SHARED, no copy. */
+struct fake_window { void *base; size_t len; };
+static int fake_dumb_map(void *opaque, const struct ps5wl_gpud_rammap_run *runs, unsigned n, void **base, void **token)
+{
+    (void)opaque;
+    size_t total = 0;
+    for (unsigned i = 0; i < n; i++) total += runs[i].length;
+    total = (total + 0x3fff) & ~(size_t)0x3fff;
+    /* 16 KiB aligned, like the console's reservations. */
+    char *raw = mmap(NULL, total + 0x4000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return -ENOMEM;
+    char *range = (char *)(((uintptr_t)raw + 0x3fff) & ~(uintptr_t)0x3fff);
+    if (range > raw) munmap(raw, (size_t)(range - raw));
+    if (raw + total + 0x4000 > range + total) munmap(range + total, (size_t)(raw + total + 0x4000 - (range + total)));
+    size_t at = 0;
+    for (unsigned i = 0; i < n; i++) {
+        size_t len = (runs[i].length + 0x3fff) & ~(size_t)0x3fff;
+        if (mmap(range + at, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, guest_fd, (off_t)runs[i].offset) == MAP_FAILED) {
+            munmap(range, total);
+            return -EIO;
+        }
+        at += len;
+    }
+    struct fake_window *w = malloc(sizeof(*w));
+    if (!w) { munmap(range, total); return -ENOMEM; }
+    *w = (struct fake_window){range, total};
+    *base = range;
+    *token = w;
+    return 0;
+}
+static int fake_dumb_unmap(void *opaque, void *token)
+{
+    (void)opaque;
+    struct fake_window *w = token;
+    if (munmap(w->base, w->len)) return -errno;
+    free(w);
+    return 0;
+}
+/* GPUD_HOST_ACQUIRE_PROBE=<path>: the compositor's side of a scanout handle, in-process
+ * (ps5wl_gpud_scanout_acquire/window/release only exist in-process). A is
+ * [handle u64][23 desc words] -> [status i32][window va u64][bytes u64][ticket u32];
+ * R is [ticket u32] -> [0]. */
+struct ticket_slot { struct ps5wl_gpud_scanout_ticket *t; };
+static struct ticket_slot tickets[16];
+static void *acquire_probe(void *path)
+{
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", (const char *)path);
+    unlink(sa.sun_path);
+    if (l < 0 || bind(l, (struct sockaddr *)&sa, sizeof(sa)) || listen(l, 4)) return NULL;
+    for (;;) {
+        int c = accept(l, NULL, NULL);
+        if (c < 0) continue;
+        for (;;) {
+            unsigned char op;
+            if (recv(c, &op, 1, MSG_WAITALL) != 1) break;
+            if (op == 'A') {
+                uint64_t handle; uint32_t desc[23];
+                if (recv(c, &handle, sizeof(handle), MSG_WAITALL) != sizeof(handle) ||
+                    recv(c, desc, sizeof(desc), MSG_WAITALL) != sizeof(desc)) break;
+                struct ps5wl_gpud_scanout_ticket *t = NULL;
+                int32_t status = ps5wl_gpud_scanout_acquire(handle, desc, 23, &t);
+                uint64_t va = 0, bytes = 0; uint32_t slot = 0xffffffffu;
+                if (!status) {
+                    size_t n = 0;
+                    va = (uint64_t)(uintptr_t)ps5wl_gpud_scanout_window(t, &n);
+                    bytes = n;
+                    for (slot = 0; slot < 16 && tickets[slot].t; slot++) {}
+                    if (slot == 16) { ps5wl_gpud_scanout_release(t); status = -1; slot = 0xffffffffu; }
+                    else tickets[slot].t = t;
+                }
+                unsigned char out[4 + 8 + 8 + 4];
+                memcpy(out, &status, 4); memcpy(out + 4, &va, 8); memcpy(out + 12, &bytes, 8); memcpy(out + 20, &slot, 4);
+                if (send(c, out, sizeof(out), MSG_NOSIGNAL) != sizeof(out)) break;
+            } else if (op == 'R') {
+                uint32_t slot; int32_t status = -1;
+                if (recv(c, &slot, 4, MSG_WAITALL) != 4) break;
+                if (slot < 16 && tickets[slot].t) { ps5wl_gpud_scanout_release(tickets[slot].t); tickets[slot].t = NULL; status = 0; }
+                if (send(c, &status, 4, MSG_NOSIGNAL) != 4) break;
+            } else break;
+        }
+        close(c);
+    }
+}
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
 int ps5wl_session_rammap_finish(bool boot_failed);
 
@@ -61,6 +152,14 @@ int main(int argc, char **argv)
     result = ps5wl_session_rammap_begin(fake_ram);
     if (!result) result = ps5wl_session_rammap_finish(false);
     if (result) { fprintf(stderr, "rammap arm failed: %d\n", result); return 1; }
+    static const struct ps5wl_gpud_dumb_ops dumb = {.map = fake_dumb_map, .unmap = fake_dumb_unmap};
+    result = ps5wl_gpud_dumb_enable(&dumb, NULL, fake_ram);
+    if (result) { fprintf(stderr, "dumb enable failed: %d\n", result); return 1; }
+    if (getenv("GPUD_HOST_ACQUIRE_PROBE")) {
+        pthread_t t;
+        pthread_create(&t, NULL, acquire_probe, getenv("GPUD_HOST_ACQUIRE_PROBE"));
+        pthread_detach(t);
+    }
     fprintf(stderr, "gpud inplace ready pid=%ld guest_ram=%llu\n", (long)getpid(), (unsigned long long)fake_ram);
     while (!stop) usleep(10000);
     result = ps5wl_gpud_stop(5000);
