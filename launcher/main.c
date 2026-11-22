@@ -11,6 +11,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <ps5/kernel.h>
 #include "ps5log.h"
@@ -28,11 +30,35 @@
 #ifndef PS5WL_DESKTOP_SESSION
 #define PS5WL_DESKTOP_SESSION 0
 #endif
+#ifndef PS5WL_GPU_VIRGL
+#define PS5WL_GPU_VIRGL 0
+#endif
+#ifndef PS5WL_SSH_FORWARD
+#define PS5WL_SSH_FORWARD 0
+#endif
+#ifndef PS5WL_SCRIPTED_INPUT
+#define PS5WL_SCRIPTED_INPUT 0
+#endif
+#if PS5WL_SCRIPTED_INPUT != 0 && PS5WL_SCRIPTED_INPUT != 1
+#error "PS5WL_SCRIPTED_INPUT must be 0 or 1"
+#endif
+#if PS5WL_SSH_FORWARD != 0 && PS5WL_SSH_FORWARD != 1
+#error "PS5WL_SSH_FORWARD must be 0 or 1"
+#endif
+#ifndef PS5WL_GPU_TEST_ROOT
+#define PS5WL_GPU_TEST_ROOT 0
+#endif
+#if PS5WL_GPU_TEST_ROOT != 0 && PS5WL_GPU_TEST_ROOT != 1
+#error "PS5WL_GPU_TEST_ROOT must be 0 or 1"
+#endif
 #ifndef PS5WL_PROFILE_BENCH_ROOT
 #define PS5WL_PROFILE_BENCH_ROOT 0
 #endif
 #ifndef PS5WL_PROFILE_BENCH_IMAGE
 #define PS5WL_PROFILE_BENCH_IMAGE "/data/lkl/bench-root.img"
+#endif
+#if PS5WL_GPU_TEST_ROOT && PS5WL_PROFILE_BENCH_ROOT
+#error "GPU test and profiling bench roots are mutually exclusive"
 #endif
 #ifndef PS5WL_PROFILE_BENCH_UNDERLYING
 #define PS5WL_PROFILE_BENCH_UNDERLYING 0
@@ -93,9 +119,39 @@ static int save(const char *path, const void *data, size_t size) {
  if (rc) unlink(tmp);
  return rc;
 }
+#if PS5WL_SCRIPTED_INPUT
+/* Only an explicitly opted-in installer provisions this fixed recipe.
+ * Never write it to a log or expose it in HTTP responses. */
+static int install_recipe(void) {
+ static const char recipe[] =
+  "wait greeter\nlogin ubuntu/lkl-g-k1\nkey Enter\nwait kwin\n"
+  "key Alt+Space\ntext glxgears\nkey Enter\n"
+  "key Alt+Space\ntext vkcube\nkey Enter\nwait vkcube\n"
+  "key Alt+Space\ntext konsole --hold -e glxinfo\nkey Enter\n"
+  "delay 90\nlogout\nwait greeter\n";
+ const char *tmp=ROOT "/script-input.recipe.new";
+ int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+ if(fd<0) return -1; /* never silently reuse a stale installer recipe */
+ size_t at=0;
+ while(at<sizeof(recipe)-1) {
+  ssize_t n=write(fd,recipe+at,sizeof(recipe)-1-at);
+  if(n<0 && errno==EINTR) continue;
+  if(n<=0) {close(fd); unlink(tmp); return -1;}
+  at+=(size_t)n;
+ }
+ int rc=fsync(fd);
+ if(close(fd)) rc=-1;
+ if(!rc) rc=rename(tmp,ROOT "/script-input.recipe");
+ if(rc) unlink(tmp);
+ return rc;
+}
+#endif
 
 static int install(void) {
  if (directory(ROOT) || directory(ROOT "/bin") || directory(APP) || directory(APP "/sce_sys")) return -1;
+#if PS5WL_SCRIPTED_INPUT
+ if (install_recipe()) return -1;
+#endif
  if (save(ROOT "/libvulkan.so.1", vulkan_payload, vulkan_payload_end-vulkan_payload) ||
      save(ROOT "/libgallium-26.2.0.so", gallium_payload, gallium_payload_end-gallium_payload) ||
      save(ROOT "/libEGL.so.1", egl_payload, egl_payload_end-egl_payload) ||
@@ -132,13 +188,72 @@ static void reply(int fd, const char *status, const char *body) {
   while(left) { ssize_t sent=send(fd,p,left,0); if(sent<0 && errno==EINTR) continue; if(sent<=0) return; p+=sent; left-=sent; }
  }
 }
+#if PS5WL_SCRIPTED_INPUT
+static int forward_recipe(void) {
+ char data[2049];
+ int file=open(ROOT "/script-input.recipe",O_RDONLY|O_NOFOLLOW);
+ if(file<0) return -1;
+ struct stat st;
+ if(fstat(file,&st) || !S_ISREG(st.st_mode) || (st.st_mode & 0077) ||
+    st.st_size <= 0 || st.st_size > 2048) { close(file); return -1; }
+ size_t at=0;
+ while(at<(size_t)st.st_size) {
+  ssize_t n=read(file,data+at,(size_t)st.st_size-at);
+  if(n<0 && errno==EINTR) continue;
+  if(n<=0) {close(file); return -1;}
+  at+=(size_t)n;
+ }
+ close(file);
+ int fd=socket(AF_UNIX,SOCK_STREAM,0);
+ if(fd<0) return -1;
+ struct timeval timeout={.tv_sec=3};
+ setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+ setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+ struct sockaddr_un addr={.sun_family=AF_UNIX};
+ strcpy(addr.sun_path,ROOT "/script-input.sock");
+ if(connect(fd,(void *)&addr,sizeof(addr))) {close(fd); return -1;}
+ at=0;
+ while(at<(size_t)st.st_size) {
+  ssize_t n=send(fd,data+at,(size_t)st.st_size-at,0);
+  if(n<0 && errno==EINTR) continue;
+  if(n<=0) {close(fd); return -1;}
+  at+=(size_t)n;
+ }
+ shutdown(fd,SHUT_WR);
+ char accepted=0;
+ int rc=recv(fd,&accepted,1,0)==1 && accepted=='Y' ? 0 : -1;
+ close(fd);
+ memset(data,0,sizeof(data));
+ return rc;
+}
+#endif
 static int serve(int sock) {
  pid_t child = -1;
  static char *argv[] = {TARGET, NULL};
  static char *envp[] = {"HOME=" ROOT, "XDG_RUNTIME_DIR=/system_tmp",
   "WAYLAND_DISPLAY=wayland-0",
+#if PS5WL_SCRIPTED_INPUT
+  "PS5WL_SCRIPTED_INPUT=1",
+#endif
+#if PS5WL_SSH_FORWARD
+  /* Native app only. The BOOT recipe refuses to expose guest sshd otherwise. */
+  "PS5WL_SSH_FORWARD=1",
+#endif
+#if PS5WL_GPU_VIRGL
+  "PS5WL_GPU_VIRGL=1",
+  /* PS5 SDK rtld ignores RUNPATH for nested Mesa DT_NEEDED entries. P8
+   * proved native /data DSOs load with this path; guest env stays stock. */
+  "LD_LIBRARY_PATH=" ROOT,
+  /* Native renderer diagnostics only; these never enter the stock guest. */
+  "MESA_DEBUG=1", "LIBGL_DEBUG=verbose", "EGL_LOG_LEVEL=debug",
+#endif
 #if PS5WL_PROFILE_BENCH_ROOT
   "PS5WL_LKL_ROOT_IMG=" PS5WL_PROFILE_BENCH_IMAGE, "PS5WL_PROFILE_GUEST=1",
+#endif
+#if PS5WL_GPU_TEST_ROOT
+  /* Only this native PS5 session selects the independent custom GPU test
+   * image; the user's stock /data/lkl/root.img is never changed. */
+  "PS5WL_LKL_ROOT_IMG=/data/lkl/gputest-root.img",
 #endif
 #if PS5WL_PROFILE_BENCH_UNDERLYING
   "PS5WL_LKL_TRY_UNDERLYING=1",
@@ -168,6 +283,16 @@ static int serve(int sock) {
    close(fd);
    child=hbldr_launch(ROOT,TARGET,STDERR_FILENO,argv,envp);
    ps5log("foreground launch result pid=%d errno=%d", (int)child, errno);
+#if PS5WL_SCRIPTED_INPUT
+  } else if (!strncmp(buf,"POST /input/run HTTP/1.",sizeof("POST /input/run HTTP/1.")-1) &&
+      strstr(buf,"\r\nX-PS5WL-Input: 1\r\n") &&
+      strstr(buf,"\r\nContent-Length: 0\r\n") &&
+      child>0 && !kill(child,0)) {
+   int rc=forward_recipe();
+   reply(fd,rc ? "409 Conflict" : "202 Accepted",
+      rc ? "Script not accepted; compositor unavailable, busy or recipe invalid." :
+      "Script accepted. Follow compositor logs for completion.");
+#endif
   } else {
    reply(fd,"404 Not Found","<h1>PS5 Wayland</h1><a href='/launch'>Launch</a>"); close(fd);
   }
@@ -215,7 +340,8 @@ int main(void) {
    ROOT "/libgallium-26.2.0.so", ROOT "/libgallium-26.2.0.so.new",
    ROOT "/libEGL.so.1", ROOT "/libEGL.so.1.new",
    ROOT "/libGL.so.1", ROOT "/libGL.so.1.new",
-   ROOT "/autostart.txt", ROOT "/autostart.txt.new"};
+   ROOT "/autostart.txt", ROOT "/autostart.txt.new",
+   ROOT "/script-input.recipe", ROOT "/script-input.recipe.new", ROOT "/script-input.sock"};
   for(size_t i=0;i<sizeof(files)/sizeof(files[0]);i++) if(unlink(files[i]) && errno!=ENOENT) { ps5log("unlink %s errno=%d",files[i],errno); rc=-1; }
   const char *dirs[]={APP "/sce_sys",APP,ROOT "/bin",ROOT};
   for(size_t i=0;i<sizeof(dirs)/sizeof(dirs[0]);i++) {
