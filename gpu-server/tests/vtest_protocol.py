@@ -3,6 +3,7 @@ import array
 import os
 import select
 import socket
+import time
 import struct
 
 
@@ -70,3 +71,86 @@ def run(path):
         send(s, 0xffffffff)
         assert s.recv(1) == b''
     print('vtest-protocol: stalled-peer isolation, pipe ANY/timeout, sync read/write, malformed disconnect PASS')
+
+
+def run_many(path):
+    """One anchor plus many live Venus contexts; reject only at the real cap."""
+    live = []
+
+    def connect(name, capset=None):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        try:
+            s.connect(str(path))
+            encoded = name.encode() + b'\0'
+            s.sendall(struct.pack('=II', len(encoded), 8) + encoded)
+            s.sendall(struct.pack('=III', 1, 11, 4))
+            reply = s.recv(12, socket.MSG_WAITALL)
+            assert reply == struct.pack('=III', 1, 11, 4), (name, reply)
+            if capset is not None:
+                s.sendall(struct.pack('=III', 1, 17, capset))
+            s.sendall(struct.pack('=II', 0, 10))
+            assert s.recv(8, socket.MSG_WAITALL) == struct.pack('=II', 0, 10), name
+            return s
+        except BaseException:
+            s.close()
+            raise
+
+    try:
+        live.append(connect('guest-anchor'))
+        # Exceeds the old PS5 cap of four while real Venus contexts coexist.
+        for i in range(15):
+            live.append(connect('desktop-client-' + str(i), 4))
+        for i in range(48):
+            live.append(connect('short-lived-probe-' + str(i)))
+        assert len(live) == 64
+        with socket.socket(socket.AF_UNIX) as extra:
+            extra.settimeout(3)
+            extra.connect(str(path))
+            try:
+                extra.sendall(struct.pack('=II', 6, 8) + b'extra\0')
+                assert extra.recv(1) == b'', '65th client was not rejected'
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        # Real CONTEXT_INITs are freed on close before a new user process
+        # takes their slot; prove a restart can create the same 15 contexts.
+        for s in live[1:16]:
+            s.close()
+        del live[1:16]
+        for i in range(15):
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    live.append(connect('restarted-client-' + str(i), 4))
+                    break
+                except (AssertionError, BrokenPipeError, ConnectionResetError, TimeoutError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)  # Let the prior worker finish synchronous destroy.
+        assert len(live) == 64
+    finally:
+        for s in live:
+            s.close()
+    print('vtest-many: 64 live connections, 15 Venus contexts, restart, 65th rejection PASS')
+
+
+def run_burst(path):
+    """A 64-client login burst must fit the listener backlog before any PING."""
+    clients = []
+    try:
+        for i in range(64):
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(5)
+            s.connect(str(path))
+            name = ('burst-%d' % i).encode() + b'\0'
+            s.sendall(struct.pack('=II', len(name), 8) + name +
+                      struct.pack('=III', 1, 11, 4))
+            clients.append(s)
+        for s in clients:
+            assert s.recv(12, socket.MSG_WAITALL) == struct.pack('=III', 1, 11, 4)
+            s.sendall(struct.pack('=II', 0, 10))
+            assert s.recv(8, socket.MSG_WAITALL) == struct.pack('=II', 0, 10)
+    finally:
+        for s in clients:
+            s.close()
+    print('vtest-burst: 64 simultaneous queued handshakes and pings PASS')

@@ -13,6 +13,56 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 BASE = ROOT / 'build/gpud'
 
+def source_hashes(src):
+    """Hash both the tracked GPUD recipe and the patched private renderer."""
+    sources = {}
+    for tree in (ROOT/'gpu-server', src):
+        if not tree.is_dir():
+            raise RuntimeError(f'GPU source tree missing: {tree}')
+        for path in sorted(tree.rglob('*')):
+            if path.is_file() and (path.suffix in ('.c', '.h', '.py', '.json', '.yaml', '.patch', '.in', '.meson')
+                                   or path.name.startswith('meson')):
+                sources[str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for path in (ROOT/'deps/versions.lock.json', ROOT/'common/ps5log/ps5log.c',
+                 ROOT/'common/ps5log/ps5log.h', ROOT/'common/ps5log/thread_profile.h',
+                 ROOT/'build/ps5/cross.ini',
+                 ROOT/'build/ps5/native.ini', ROOT/'cross/compiler.sh'):
+        if not path.is_file():
+            raise RuntimeError(f'GPU build input missing: {path}')
+        sources[str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return sources
+
+def source_receipt(src, archive, built, settings):
+    """Bind the installed archive to every local and patched renderer input."""
+    sources = source_hashes(src)
+    if not archive.is_file() or not built.is_file():
+        raise RuntimeError(f'GPU archive or pinned source tar missing: {built} {archive}')
+    return {
+        'schema': 1,
+        'settings': settings,
+        'source_sha256': sources,
+        'upstream_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+        'archive_sha256': hashlib.sha256(built.read_bytes()).hexdigest(),
+    }
+
+def verify_receipt(path, src, archive, built, expected_settings):
+    if not path.is_file():
+        raise RuntimeError(f'GPU source receipt missing: {path}; rebuild gpu-server/build.py ps5')
+    recorded = json.loads(path.read_text())
+    settings = recorded.get('settings')
+    if settings != expected_settings:
+        raise RuntimeError(f'GPU archive profile mismatch: expected {expected_settings}, '
+                           f'found {settings}; rebuild gpu-server/build.py ps5')
+    current = source_receipt(src, archive, built, expected_settings)
+    if recorded != current:
+        source_diff = sorted(k for k in set(recorded['source_sha256']) | set(current['source_sha256'])
+                             if recorded['source_sha256'].get(k) != current['source_sha256'].get(k))
+        raise RuntimeError(f'GPU archive stale: source differences={source_diff[:12]}, '
+                           f'archive expected={recorded["archive_sha256"]} '
+                           f'actual={current["archive_sha256"]}; rebuild gpu-server/build.py ps5')
+    print(f'GPU archive source receipt verified sha256={current["archive_sha256"]} '
+          f'files={len(current["source_sha256"])} receipt={path}')
+
 def run(*args, env=None, cwd=None):
     subprocess.run(list(map(str, args)), check=True, env=env, cwd=cwd)
 
@@ -64,10 +114,17 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('target', choices=['host', 'ps5'])
     p.add_argument('--sanitize', action='store_true')
+    p.add_argument('--host3d', action='store_true', help='enable tested persistent HOST3D GL blobs (off by default)')
+    p.add_argument('--vtest-trace', action='store_true', help='PS5 diagnostic: log the last Venus vtest command after five idle seconds (off by default)')
+    p.add_argument('--verify', action='store_true', help='refuse a stale installed PS5 GPUD archive')
     a = p.parse_args()
     profile = os.environ.get('PS5WL_PROFILE', '0')
     if profile not in ('0', '1'):
         p.error('PS5WL_PROFILE must be 0 or 1')
+    if a.host3d and a.target != 'ps5':
+        p.error('--host3d requires the ps5 target')
+    if a.vtest_trace and a.target != 'ps5':
+        p.error('--vtest-trace requires the ps5 target')
     if profile == '1' and a.target != 'ps5':
         p.error('PS5WL_PROFILE=1 requires the ps5 target')
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
@@ -75,13 +132,24 @@ def main():
     pins = {x['name']: x for x in json.loads((ROOT/'deps/versions.lock.json').read_text())['dependencies']}
     pin = pins['virglrenderer']
     archive = ROOT/'.cache/deps'/pin['archive']
+    src = BASE/'sources'/pin['source_dir']
+    build = BASE/(a.target + ('-sanitize' if a.sanitize else ''))
+    prefix = ROOT/'build/ps5/sysroot' if a.target == 'ps5' else build/'install'
+    installed = prefix/'lib/libps5wl-gpud.a'
+    receipt = prefix/'lib/libps5wl-gpud.a.source-receipt.json'
+    if a.verify:
+        if a.target != 'ps5' or a.sanitize:
+            p.error('--verify requires an installed non-sanitized PS5 GPUD')
+        verify_receipt(receipt, src, archive, installed,
+                       {'target': 'ps5', 'profile': profile,
+                        'host3d': a.host3d, 'vtest_trace': a.vtest_trace})
+        return
     if not archive.exists():
         archive.parent.mkdir(parents=True, exist_ok=True)
         with urllib.request.urlopen(pin['url'], timeout=120) as response, archive.open('wb') as output:
             shutil.copyfileobj(response, output)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != pin['sha256']:
         raise RuntimeError('virglrenderer archive checksum mismatch')
-    src = BASE/'sources'/pin['source_dir']
     patches = sorted((ROOT/'gpu-server/core/patches').glob('*.patch'))
     digest = hashlib.sha256(b''.join(x.read_bytes() for x in patches)).hexdigest()
     stamp = src/'.ps5wl-patches'
@@ -94,10 +162,10 @@ def main():
         for patch in patches:
             subprocess.run(['patch', '--batch', '-p1', '-i', str(patch)], cwd=src, check=True)
         stamp.write_text(digest)
-    build = BASE/(a.target + ('-sanitize' if a.sanitize else ''))
-    prefix = ROOT/'build/ps5/sysroot' if a.target == 'ps5' else build/'install'
     options = ['-Dvkr_source='+str(src), '--prefix='+str(prefix)]
     options += ['-Dps5_profile=' + ('true' if profile == '1' else 'false')]
+    options += ['-Dc_args=-DPS5WL_GPUD_HOST3D=' + ('1' if a.host3d else '0') +
+                ' -DPS5WL_GPUD_VTEST_TRACE=' + ('1' if a.vtest_trace else '0')]
     if a.sanitize:
         options += ['-Db_sanitize=address,undefined','-Db_lundef=false']
     if a.target == 'ps5':
@@ -108,6 +176,7 @@ def main():
         build_ps5_epoxy(prefix, pins)
         options += ['--cross-file='+str(ROOT/'build/ps5/cross.ini')]
         options += ['-Dvirgl_gl=true']
+    inputs_before = source_hashes(src) if a.target == 'ps5' and not a.sanitize else None
     option_schema = hashlib.sha256((ROOT/'gpu-server/meson_options.txt').read_bytes()).hexdigest()
     option_stamp = build/'.ps5wl-option-schema'
     if (build/'build.ninja').exists():
@@ -118,6 +187,15 @@ def main():
     option_stamp.write_text(option_schema)
     run('meson','compile','-C',build,'-j',os.environ.get('JOBS','8'))
     run('meson','install','-C',build,'--no-rebuild')
+    if inputs_before is not None and source_hashes(src) != inputs_before:
+        raise RuntimeError('GPU sources changed during compile/install; archive source receipt refused')
+    if a.target == 'ps5' and not a.sanitize:
+        settings = {'target': 'ps5', 'profile': profile,
+                    'host3d': a.host3d, 'vtest_trace': a.vtest_trace}
+        provenance = source_receipt(src, archive, installed, settings)
+        receipt.write_text(json.dumps(provenance, indent=2, sort_keys=True) + '\n')
+        print(f'GPUD archive built sha256={provenance["archive_sha256"]} '
+              f'source_sha256_count={len(provenance["source_sha256"])} receipt={receipt}')
 
 if __name__ == '__main__':
     main()

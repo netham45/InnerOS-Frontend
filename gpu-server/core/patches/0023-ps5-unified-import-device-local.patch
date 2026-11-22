@@ -1,0 +1,14 @@
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -172,8 +172,11 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_dev)
+ 
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
+    gpud_mask_memory_types(&physical_dev->memory_properties, physical_dev->host_memory_types);
++#ifdef PS5WL_PS5
++   gpud_ps5_unified_import_types(&physical_dev->memory_properties, physical_dev->host_memory_types);
++#endif
+ 
+    /* Only host-pointer-importable types remain CPU visible to the guest.
+     * Properties2 also returns this cached, masked base property block. */
+ 

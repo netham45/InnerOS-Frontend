@@ -32,7 +32,7 @@ def check(name, ok, detail=''):
 
 
 class Conn:
-    def __init__(self, path, name):
+    def __init__(self, path, name, capset=4):
         self.s = socket.socket(socket.AF_UNIX)
         self.s.settimeout(10)
         self.s.connect(str(path))
@@ -40,7 +40,7 @@ class Conn:
         self.s.sendall(struct.pack('=II', len(raw), CREATE_RENDERER) + raw)
         self.send(PROTOCOL_VERSION, [4])
         assert self.recv(PROTOCOL_VERSION, 1) == (4,)
-        self.send(CONTEXT_INIT, [4])
+        self.send(CONTEXT_INIT, [capset])
 
     def send(self, cmd, words=()):
         self.s.sendall(struct.pack('=II', len(words), cmd) + struct.pack('=%dI' % len(words), *words))

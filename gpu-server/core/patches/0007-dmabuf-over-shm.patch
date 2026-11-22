@@ -374,7 +374,7 @@ diff -r a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
        return;
     }
     const bool host_visible = property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-+   /* external memory is host memory: a device-local type cannot be shared */
++   /* External SHM uses host-pointer memory: the chosen type must be host-visible. */
 +   if ((might_export || import_shm_fd >= 0) && !host_visible) {
 +      vkr_log("vkAllocateMemory: external memory in memory type %u, which is not host visible (type flags 0x%x)", mem_type_index, property_flags);
 +      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;

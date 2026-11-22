@@ -6,13 +6,27 @@
 /* Callbacks run on vkr queue threads, including during context destruction. */
 typedef void (*gpud_retire_fn)(void *, uint32_t ring, uint64_t fence);
 size_t gpud_core_capset(void *data);
+/* Mapped Venus SHM resource views are counted per process mapping (including
+ * imported aliases), separately from charged host allocations. */
+struct gpud_core_memory_snapshot {
+    uint64_t host_charged, owned_shm_mapped, imported_shm_mapped;
+    uint64_t host_peak, owned_shm_peak, imported_shm_peak;
+};
+struct gpud_core_memory_snapshot gpud_core_memory_snapshot(void);
+/* The compositor's periodic summary must not wait for a GPUD worker. */
+bool gpud_core_memory_try_snapshot(struct gpud_core_memory_snapshot *snapshot);
 uint32_t gpud_core_context_create(const char *name, gpud_retire_fn, void *opaque);
 void gpud_core_context_destroy(uint32_t ctx);
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t bytes);
 bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence);
-/* Returns an owned ordinary SHM descriptor, or -1. flags use virgl blob bits. */
+/* An owned SHM descriptor on legacy paths; PS5-only -2 denotes a direct-pool
+ * slice returned through pool_handle and pool_offset, never an fd. -1 means
+ * failure. Pass NULL outputs on the unchanged native render-server protocol
+ * (it cannot carry direct-memory slices). */
+#define GPUD_BLOB_DIRECT (-2)
 int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
-                   uint32_t flags, uint32_t *map_info);
+                   uint32_t flags, uint32_t *map_info,
+                   uint64_t *pool_handle, uint64_t *pool_offset);
 /* false when the context has no such resource (an owned blob or an import). */
 bool gpud_core_unref(uint32_t ctx, uint32_t res);
 
@@ -30,4 +44,9 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size);
  *   a failure never disconnects. */
 #define GPUD_VCMD_RESOURCE_IMPORT       0x100u
 #define GPUD_VCMD_PARAM_RESOURCE_IMPORT 0x100u
+/* PS5 core DMEMPOOL v1: GET_PARAM -> [valid=1, value=1], then each
+ * RESOURCE_CREATE_BLOB reply includes a 24-byte kind/handle/offset record.
+ * The value is not advertised until the bound controller has exported a
+ * real direct-memory pool; other platforms keep the old one-fd reply. */
+#define GPUD_VCMD_PARAM_DMEM_BLOB       0x10a3u
 #endif

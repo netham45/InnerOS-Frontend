@@ -18,12 +18,24 @@
 #include "ps5log.h"
 #endif
 
-struct resource { uint32_t id; uint64_t blob, shm_bytes; bool imported; struct resource *next; };
+struct resource { uint32_t id; uint64_t blob, shm_bytes, mapped_shm_bytes; bool imported; struct resource *next; };
 struct context { uint32_t id; uint64_t host_bytes, device_bytes; unsigned allocations, callbacks; struct resource *resources; gpud_retire_fn retire; void *opaque; struct context *next; };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t callbacks_idle = PTHREAD_COND_INITIALIZER;
 static struct context *contexts;
+/* Tracked mapping views are guarded by cb_lock; imported aliases are not
+ * distinct physical pages and must not be summed as memory consumption. */
+static struct gpud_core_memory_snapshot memory_totals;
+static void gpud_memory_peaks_locked(void)
+{
+    if (memory_totals.host_charged > memory_totals.host_peak)
+        memory_totals.host_peak = memory_totals.host_charged;
+    if (memory_totals.owned_shm_mapped > memory_totals.owned_shm_peak)
+        memory_totals.owned_shm_peak = memory_totals.owned_shm_mapped;
+    if (memory_totals.imported_shm_mapped > memory_totals.imported_shm_peak)
+        memory_totals.imported_shm_peak = memory_totals.imported_shm_mapped;
+}
 static uint32_t next_id = 1;
 static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs stay above virgl's guest-owned low-half IDs. */
 static unsigned context_count, max_contexts;
@@ -35,6 +47,7 @@ static unsigned context_count, max_contexts;
 #define GPUD_DEFAULT_HOST_MIB 512
 #endif
 static bool started;
+static bool renderer_fini_done;
 static atomic_bool stopping, wedged;
 static uint64_t host_limit, device_limit;
 static atomic_uint_fast64_t fd_exports;
@@ -46,6 +59,22 @@ uint32_t gpud_core_new_resource_id(void)
 {
     uint_fast32_t id = atomic_fetch_add(&next_resource, 1);
     return id >= 0x80000000u && id <= UINT32_MAX ? (uint32_t)id : 0;
+}
+struct gpud_core_memory_snapshot gpud_core_memory_snapshot(void)
+{
+    struct gpud_core_memory_snapshot snapshot = {0};
+    pthread_mutex_lock(&cb_lock);
+    snapshot = memory_totals;
+    pthread_mutex_unlock(&cb_lock);
+    return snapshot;
+}
+bool gpud_core_memory_try_snapshot(struct gpud_core_memory_snapshot *snapshot)
+{
+    if (!snapshot || pthread_mutex_trylock(&cb_lock))
+        return false;
+    *snapshot = memory_totals;
+    pthread_mutex_unlock(&cb_lock);
+    return true;
 }
 void gpud_mark_wedged(uint32_t ctx, const char *reason)
 {
@@ -65,6 +94,10 @@ bool gpud_memory_reserve(uint32_t id, bool host, uint64_t bytes)
         uint64_t limit = host ? host_limit : device_limit;
         if (bytes <= limit - *used && c->allocations < 65536) {
             *used += bytes; c->allocations++; ok = true;
+            if (host) {
+                memory_totals.host_charged += bytes;
+                gpud_memory_peaks_locked();
+            }
         } else {
             char message[192];
             snprintf(message, sizeof(message),
@@ -89,13 +122,18 @@ void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes)
             for (struct resource *r = c->resources; r; r = r->next) {
                 if (r->blob == blob && !r->shm_bytes) {
                     r->shm_bytes = bytes;
+                    r->mapped_shm_bytes = bytes;
+                    memory_totals.owned_shm_mapped += bytes;
+                    gpud_memory_peaks_locked();
                     pthread_mutex_unlock(&cb_lock);
                     return;
                 }
             }
         }
         uint64_t *used = host ? &c->host_bytes : &c->device_bytes;
-        *used -= bytes; c->allocations--; break;
+        *used -= bytes; c->allocations--;
+        if (host) memory_totals.host_charged -= bytes;
+        break;
     }
     pthread_mutex_unlock(&cb_lock);
 }
@@ -171,7 +209,21 @@ void gpud_core_context_destroy(uint32_t id)
     }
     pthread_mutex_unlock(&cb_lock);
     vkr_renderer_destroy_context(id);
-    if (gpud_is_wedged()) { pthread_mutex_unlock(&lock); return; }
+    if (gpud_is_wedged()) {
+        struct gpud_core_memory_snapshot retained = gpud_core_memory_snapshot();
+        char message[384];
+        snprintf(message, sizeof(message),
+                 "context destroy retained id=%u wedged=1 venus_host_charged_live=%" PRIu64
+                 " venus_owned_shm_mapped_live=%" PRIu64 " venus_imported_shm_mapped_live=%" PRIu64
+                 " venus_host_charge_peak=%" PRIu64 " venus_owned_shm_peak=%" PRIu64
+                 " venus_imported_shm_peak=%" PRIu64,
+                 id, retained.host_charged, retained.owned_shm_mapped,
+                 retained.imported_shm_mapped, retained.host_peak,
+                 retained.owned_shm_peak, retained.imported_shm_peak);
+        logger(VIRGL_LOG_LEVEL_ERROR, message, NULL);
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     pthread_mutex_lock(&cb_lock);
     struct context **p = &contexts;
     while (*p && (*p)->id != id) p = &(*p)->next;
@@ -179,14 +231,26 @@ void gpud_core_context_destroy(uint32_t id)
         struct context *c = *p;
         unsigned resources = 0;
         while (c->resources) {
-            struct resource *r = c->resources; c->resources = r->next; free(r);
+            struct resource *r = c->resources;
+            c->resources = r->next;
+            if (r->imported) memory_totals.imported_shm_mapped -= r->mapped_shm_bytes;
+            else memory_totals.owned_shm_mapped -= r->mapped_shm_bytes;
+            free(r);
             resources++;
         }
-        char message[256];
+        memory_totals.host_charged -= c->host_bytes;
+        struct gpud_core_memory_snapshot remaining = memory_totals;
+        char message[512];
         snprintf(message, sizeof(message),
                  "context destroyed id=%u resources_released=%u released_host_charge_bytes=%" PRIu64
-                 " released_device_charge_bytes=%" PRIu64 " contexts=%u",
-                 id, resources, c->host_bytes, c->device_bytes, context_count - 1);
+                 " released_device_charge_bytes=%" PRIu64 " contexts=%u venus_host_charged_live=%" PRIu64
+                 " venus_owned_shm_mapped_live=%" PRIu64 " venus_imported_shm_mapped_live=%" PRIu64
+                 " venus_host_charge_peak=%" PRIu64 " venus_owned_shm_peak=%" PRIu64
+                 " venus_imported_shm_peak=%" PRIu64,
+                 id, resources, c->host_bytes, c->device_bytes, context_count - 1,
+                 remaining.host_charged, remaining.owned_shm_mapped,
+                 remaining.imported_shm_mapped, remaining.host_peak,
+                 remaining.owned_shm_peak, remaining.imported_shm_peak);
         *p = c->next; free(c); context_count--;
         logger(VIRGL_LOG_LEVEL_INFO, message, NULL);
     }
@@ -208,7 +272,8 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
     pthread_mutex_unlock(&lock); return ok;
 }
 int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
-                   uint32_t flags, uint32_t *map_info)
+                   uint32_t flags, uint32_t *map_info,
+                   uint64_t *pool_handle, uint64_t *pool_offset)
 {
     /* flags: MAPPABLE | SHAREABLE | CROSS_DEVICE (S1: a shareable blob is the ordinary SHM object; vkr refuses it unless the memory was allocated as external) */
     if (!res || !size || size > UINT64_MAX - 16383 || (flags & ~7u)) return -1;
@@ -216,6 +281,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     enum virgl_resource_fd_type type;
     struct virgl_resource_vulkan_info info;
     int fd = -1;
+    uint64_t direct_handle = 0, direct_offset = 0;
     pthread_mutex_lock(&lock);
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
@@ -226,22 +292,47 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     entry = calloc(1, sizeof(*entry));
     if (!entry) goto out;
     if (!blob && !gpud_memory_reserve(ctx, true, size)) { free(entry); goto out; }
-    ok = vkr_renderer_create_resource(ctx, res, blob, size, flags, &type, &fd, map_info, &info);
-    if (ok && type != VIRGL_RESOURCE_FD_SHM) {
-        close(fd); fd = -1; vkr_renderer_destroy_resource(ctx, res); ok = false;
+    ok = vkr_renderer_create_resource(ctx, res, blob, size, flags, &type, &fd, map_info, &info,
+                                      pool_handle ? &direct_handle : NULL,
+                                      pool_offset ? &direct_offset : NULL);
+    if (ok && type != VIRGL_RESOURCE_FD_SHM
+#ifdef PS5WL_PS5
+        && !(type == VIRGL_RESOURCE_FD_DMEM && direct_handle && !(direct_offset & 16383) &&
+             (flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) &&
+             !(flags & (VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE |
+                        VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
+#endif
+        ) {
+        if (fd >= 0) close(fd);
+        fd = -1;
+        vkr_renderer_destroy_resource(ctx, res);
+        ok = false;
     }
     if (!ok) {
         if (!blob) gpud_memory_release(ctx, true, size);
         free(entry);
     } else {
-        entry->id = res; entry->blob = blob; entry->shm_bytes = blob ? 0 : size;
+        entry->id = res; entry->blob = blob;
+        entry->shm_bytes = entry->mapped_shm_bytes = blob ? 0 : size;
         pthread_mutex_lock(&cb_lock);
         entry->next = c->resources; c->resources = entry;
+        memory_totals.owned_shm_mapped += entry->mapped_shm_bytes;
+        gpud_memory_peaks_locked();
         pthread_mutex_unlock(&cb_lock);
     }
 out:
     pthread_mutex_unlock(&lock);
-    return ok ? fd : -1;
+    if (!ok) return -1;
+#ifdef PS5WL_PS5
+    if (type == VIRGL_RESOURCE_FD_DMEM) {
+        *pool_handle = direct_handle;
+        *pool_offset = direct_offset;
+        return GPUD_BLOB_DIRECT;
+    }
+#endif
+    if (pool_handle) *pool_handle = 0;
+    if (pool_offset) *pool_offset = 0;
+    return fd;
 }
 int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
 {
@@ -262,9 +353,11 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
         free(entry); fd = -1; error = EINVAL; goto out;      /* vkr consumed the descriptor */
     }
     fd = -1;
-    entry->id = res; entry->imported = true;
+    entry->id = res; entry->imported = true; entry->mapped_shm_bytes = size;
     pthread_mutex_lock(&cb_lock);
     entry->next = c->resources; c->resources = entry;
+    memory_totals.imported_shm_mapped += size;
+    gpud_memory_peaks_locked();
     pthread_mutex_unlock(&cb_lock);
     error = 0;
 out:
@@ -277,13 +370,18 @@ bool gpud_core_unref(uint32_t ctx, uint32_t res)
     pthread_mutex_lock(&lock);
     if (gpud_is_wedged()) { pthread_mutex_unlock(&lock); return true; }
     vkr_renderer_destroy_resource(ctx, res);
+    if (gpud_is_wedged()) { pthread_mutex_unlock(&lock); return true; }
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
     pthread_mutex_lock(&cb_lock);
     struct resource **p = c ? &c->resources : NULL;
     while (p && *p && (*p)->id != res) p = &(*p)->next;
     struct resource *entry = p ? *p : NULL;
-    if (entry) *p = entry->next;
+    if (entry) {
+        *p = entry->next;
+        if (entry->imported) memory_totals.imported_shm_mapped -= entry->mapped_shm_bytes;
+        else memory_totals.owned_shm_mapped -= entry->mapped_shm_bytes;
+    }
     pthread_mutex_unlock(&cb_lock);
     const bool found = entry != NULL;
     if (entry) {
@@ -301,9 +399,13 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     max_contexts = config->max_ctx ? config->max_ctx : GPUD_DEFAULT_CONTEXTS;
     host_limit = config->host_bytes_per_ctx ? config->host_bytes_per_ctx : (uint64_t)GPUD_DEFAULT_HOST_MIB * 1024 * 1024;
     device_limit = config->device_bytes_per_ctx ? config->device_bytes_per_ctx : UINT64_C(1024) * 1024 * 1024;
+    pthread_mutex_lock(&cb_lock);
+    memory_totals = (struct gpud_core_memory_snapshot){0};
+    pthread_mutex_unlock(&cb_lock);
     atomic_store(&fd_exports, 0);
     atomic_store(&stopping, false);
     atomic_store(&wedged, false);
+    renderer_fini_done = false;
     if (!vkr_renderer_init(VKR_RENDERER_THREAD_SYNC | VKR_RENDERER_ASYNC_FENCE_CB, &callbacks)) return -ENODEV;
     started = true;
     const char *path = config->vtest_path;
@@ -352,10 +454,15 @@ int ps5wl_gpud_stop(unsigned drain_ms)
         return -EBUSY;
     }
     if (gpud_is_wedged()) return -EBUSY;
-    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: renderer fini begin", NULL);
-    vkr_renderer_fini();
-    logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: renderer fini end", NULL);
+    if (!renderer_fini_done) {
+        logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: renderer fini begin", NULL);
+        vkr_renderer_fini();
+        renderer_fini_done = true;
+        logger(VIRGL_LOG_LEVEL_INFO, "gpud stop: renderer fini end", NULL);
+    }
     if (gpud_is_wedged()) return -EBUSY;
+    result = gpud_vtest_release_staging_pool();
+    if (result) return result;
     started = false;
     char message[96];
     snprintf(message, sizeof(message), "gpud stopped: Vulkan fd-export calls=%" PRIu64, gpud_fd_export_count());

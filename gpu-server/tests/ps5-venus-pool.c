@@ -1,0 +1,228 @@
+/* Host-only fake SDK for the PS5 Venus direct physical pool.
+ * Parent verification: cc -std=c11 -Wall -Wextra -Werror -pthread
+ *   gpu-server/tests/ps5-venus-pool.c -o /tmp/ps5-venus-pool && /tmp/ps5-venus-pool
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "../vtest/ps5_venus_pool.h"
+#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MIB (1024u * 1024u)
+#define GIB (UINT64_C(1024) * 1024 * 1024)
+
+static pthread_t owner;
+static size_t low_available = 992u * MIB;
+static size_t upper_available = 11u * GIB;
+static size_t allocated;
+static int64_t physical;
+static void *mapped;
+static unsigned queries, sdk_allocs, sdk_maps, sdk_unmaps, sdk_releases;
+static int fail_map, fail_unmap, fail_release;
+static unsigned log_allocs, log_exhaustions;
+
+static void test_log(const char *format, ...)
+{
+    if (strstr(format, "venus direct alloc id=")) {
+        log_allocs++;
+        va_list ap;
+        va_start(ap, format);
+        /* A failed allocation must be distinguishable in the log. */
+        char text[256];
+        vsnprintf(text, sizeof(text), format, ap);
+        va_end(ap);
+        if (strstr(text, "status=12")) log_exhaustions++;
+    }
+}
+
+int64_t sceKernelGetDirectMemorySize(void) { return 12 * (int64_t)GIB; }
+
+int32_t sceKernelAvailableDirectMemorySize(int64_t begin, int64_t end, size_t align,
+                                            int64_t *start, size_t *available)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    queries++;
+    if (begin == 0) {
+        assert(end == PS5WL_VENUS_LOW_END && align == PS5WL_VENUS_LEAF);
+        *start = 0;
+        *available = low_available - allocated;
+    } else {
+        assert(begin == PS5WL_VENUS_LOW_END && end == 12 * (int64_t)GIB);
+        assert(align == PS5WL_VENUS_GUEST_LEAF);
+        *start = PS5WL_VENUS_LOW_END;
+        *available = upper_available;
+    }
+    return 0;
+}
+
+int32_t sceKernelAllocateDirectMemory(int64_t begin, int64_t end, size_t bytes,
+                                       size_t align, int type, int64_t *out)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    assert(!allocated && !mapped && type == 12 && align == PS5WL_VENUS_LEAF);
+    assert((size_t)end == low_available && begin == end - (int64_t)bytes);
+    assert(bytes <= low_available - PS5WL_VENUS_RADV_FLOOR - PS5WL_VENUS_VIDEO_MARGIN);
+    sdk_allocs++;
+    physical = begin;
+    allocated = bytes;
+    *out = physical;
+    return 0;
+}
+
+int32_t sceKernelMapDirectMemory(void **out, size_t bytes, int prot, int flags,
+                                 int64_t start, size_t align)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    assert(allocated == bytes && start == physical && prot == 0x03);
+    assert(flags == 0 && align == PS5WL_VENUS_LEAF && !mapped);
+    sdk_maps++;
+    if (fail_map) return -1;
+    assert(!posix_memalign(&mapped, align, bytes));
+    *out = mapped;
+    return 0;
+}
+
+int32_t sceKernelMunmap(void *address, size_t bytes)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    assert(address == mapped && bytes == allocated);
+    sdk_unmaps++;
+    if (fail_unmap) return -1;
+    free(mapped);
+    mapped = NULL;
+    return 0;
+}
+
+int32_t sceKernelReleaseDirectMemory(int64_t start, size_t bytes)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    assert(start == physical && bytes == allocated && !mapped);
+    sdk_releases++;
+    if (fail_release) return -1;
+    physical = 0;
+    allocated = 0;
+    return 0;
+}
+
+static void *worker(void *opaque)
+{
+    size_t align = (uintptr_t)opaque;
+    for (unsigned i = 0; i < 200; i++) {
+        struct ps5wl_venus_allocation a = {0};
+        assert(!ps5wl_venus_alloc(PS5WL_VENUS_GRANULE + i, align, &a));
+        assert(!(a.offset & (align - 1)) && !(a.span & (PS5WL_VENUS_GRANULE - 1)));
+        assert(a.pool_handle == 0x1234);
+        memset(a.address, 0x79, a.span);
+        ps5wl_venus_free(&a);
+        assert(!a.address && !a.allocation_id);
+    }
+    return NULL;
+}
+
+int main(void)
+{
+    owner = pthread_self();
+    assert(!ps5wl_venus_ready());
+    assert(ps5wl_venus_prepare(64 * MIB, 11 * GIB, test_log) == 0);
+    size_t length = 0, free_bytes = 0;
+    void *base = NULL;
+    assert(!ps5wl_venus_mapping(&base, &length) && base == mapped && length == 64 * MIB);
+    assert(!ps5wl_venus_capacity(&length, &free_bytes) && free_bytes == length);
+    assert(!ps5wl_venus_ready());
+    struct ps5wl_venus_allocation a = {0}, b = {0}, c = {0}, d = {0};
+    assert(ps5wl_venus_alloc(1, 1, &a) == -ENODEV);
+    assert(ps5wl_venus_register(0) == -EINVAL);
+    assert(!ps5wl_venus_register(0x1234) && ps5wl_venus_ready());
+    assert(ps5wl_venus_register(0x4321) == -EBUSY);
+    const unsigned stable_queries = queries, stable_allocs = sdk_allocs;
+    const unsigned stable_maps = sdk_maps, stable_unmaps = sdk_unmaps;
+    const unsigned stable_releases = sdk_releases;
+    assert(!ps5wl_venus_alloc(PS5WL_VENUS_GRANULE, 1, &a));
+    assert(a.address == base && a.offset == 0 && a.span == PS5WL_VENUS_GRANULE);
+    assert(a.pool_handle == 0x1234 && a.allocation_id);
+    assert(!ps5wl_venus_alloc(1, 4 * PS5WL_VENUS_GRANULE, &b));
+    assert(b.offset == 4 * PS5WL_VENUS_GRANULE && b.address == (char *)base + b.offset);
+    assert(!ps5wl_venus_alloc(PS5WL_VENUS_GRANULE, 1, &c));
+    assert(c.offset == PS5WL_VENUS_GRANULE);
+    assert(!ps5wl_venus_alloc(length - 5 * PS5WL_VENUS_GRANULE, 1, &d));
+    assert(d.offset == 5 * PS5WL_VENUS_GRANULE);
+    struct ps5wl_venus_allocation impossible = {0};
+    assert(!ps5wl_venus_alloc(2 * PS5WL_VENUS_GRANULE, 1, &impossible));
+    assert(impossible.offset == 2 * PS5WL_VENUS_GRANULE);
+    assert(ps5wl_venus_alloc(1, 1, &a) == -EINVAL); /* occupied output */
+    struct ps5wl_venus_allocation exhausted = {0};
+    assert(ps5wl_venus_alloc(1, 1, &exhausted) == -ENOMEM);
+    ps5wl_venus_free(&impossible);
+    assert(log_allocs >= 5 && log_exhaustions >= 1);
+    assert(ps5wl_venus_release(true) == -EBUSY);
+    assert(ps5wl_venus_unregister(0x1234) == -EBUSY);
+    struct ps5wl_venus_allocation stale = b;
+    ps5wl_venus_free(&b);
+    assert(!ps5wl_venus_alloc(PS5WL_VENUS_GRANULE, 1, &b));
+    assert(b.offset == 2 * PS5WL_VENUS_GRANULE); /* first-fit fills hole */
+    ps5wl_venus_free(&stale);
+    assert(!ps5wl_venus_capacity(&length, &free_bytes) && free_bytes == 2 * PS5WL_VENUS_GRANULE);
+    ps5wl_venus_free(&a);
+    ps5wl_venus_free(&b);
+    ps5wl_venus_free(&c);
+    ps5wl_venus_free(&d);
+    assert(!ps5wl_venus_capacity(&length, &free_bytes) && free_bytes == length);
+    assert(!ps5wl_venus_alloc(length, PS5WL_VENUS_GRANULE, &a));
+    ps5wl_venus_free(&a); /* all fragments coalesced */
+    pthread_t threads[4];
+    for (unsigned i = 0; i < 4; i++)
+        assert(!pthread_create(&threads[i], NULL, worker,
+                               (void *)(uintptr_t)(PS5WL_VENUS_GRANULE << i)));
+    for (unsigned i = 0; i < 4; i++) assert(!pthread_join(threads[i], NULL));
+    assert(queries == stable_queries && sdk_allocs == stable_allocs && sdk_maps == stable_maps);
+    assert(sdk_unmaps == stable_unmaps && sdk_releases == stable_releases);
+    assert(ps5wl_venus_release(false) == -EBUSY);
+    assert(ps5wl_venus_release(true) == -EBUSY); /* export still registered */
+    assert(ps5wl_venus_unregister(0x4321) == -EINVAL);
+    assert(!ps5wl_venus_unregister(0x1234) && !ps5wl_venus_ready());
+    fail_unmap = 1;
+    assert(ps5wl_venus_release(true) == -EBUSY && mapped && allocated);
+    fail_unmap = 0;
+    fail_release = 1;
+    assert(ps5wl_venus_release(true) == -EIO && !mapped && allocated);
+    fail_release = 0;
+    assert(!ps5wl_venus_release(true) && !allocated && !ps5wl_venus_ready());
+    assert(ps5wl_venus_capacity(&length, &free_bytes) == -ENODEV);
+    assert(sdk_unmaps == stable_unmaps + 2 && sdk_releases == stable_releases + 2);
+
+    /* Preserve both guest's 11 whole GiB and low RADV/VideoOut floor. */
+    upper_available = 10 * GIB;
+    assert(ps5wl_venus_prepare(128 * MIB, 11 * GIB, test_log) == -ENOMEM);
+    assert(!allocated && !mapped);
+    upper_available = 11 * GIB;
+    low_available = PS5WL_VENUS_RADV_FLOOR + PS5WL_VENUS_VIDEO_MARGIN;
+    assert(ps5wl_venus_prepare(128 * MIB, 11 * GIB, test_log) == -ENOMEM);
+    low_available += 2 * PS5WL_VENUS_LEAF;
+    assert(!ps5wl_venus_prepare(128 * MIB, 11 * GIB, test_log));
+    assert(!ps5wl_venus_mapping(&base, &length) && length == 2 * PS5WL_VENUS_LEAF);
+    assert(!ps5wl_venus_register(0x5678));
+    struct ps5wl_venus_allocation fragments[4] = {0};
+    for (unsigned i = 0; i < 4; i++)
+        assert(!ps5wl_venus_alloc(MIB, PS5WL_VENUS_GRANULE, &fragments[i]));
+    ps5wl_venus_free(&fragments[0]);
+    ps5wl_venus_free(&fragments[2]);
+    assert(!ps5wl_venus_capacity(&length, &free_bytes) && free_bytes == 2 * MIB);
+    struct ps5wl_venus_allocation fragmented = {0};
+    assert(ps5wl_venus_alloc(2 * MIB, PS5WL_VENUS_GRANULE, &fragmented) == -ENOMEM);
+    ps5wl_venus_free(&fragments[1]);
+    ps5wl_venus_free(&fragments[3]);
+    assert(!ps5wl_venus_unregister(0x5678));
+    assert(!ps5wl_venus_release(true)); /* startup without BOOT; export removed */
+
+    /* A map failure releases the reservation before reporting startup failure. */
+    low_available = 992 * MIB;
+    fail_map = 1;
+    assert(ps5wl_venus_prepare(64 * MIB, 11 * GIB, test_log) == -ENOMEM);
+    assert(!allocated && !mapped && !ps5wl_venus_ready());
+    fail_map = 0;
+    assert(!ps5wl_venus_prepare(64 * MIB, 11 * GIB, test_log));
+    assert(!ps5wl_venus_release(true));
+    puts("ps5 Venus direct pool fake SDK: PASS");
+    return 0;
+}

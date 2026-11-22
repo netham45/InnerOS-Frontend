@@ -1,0 +1,34 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -9578,7 +9578,13 @@
+       glBindBufferARB(res->target, res->gl_id);
+       data = glMapBufferRange(res->target, info->box->x, info->box->width, map_flags);
+       if (data == NULL) {
+-         virgl_error("Map failed for element buffer\n");
++         GLenum map_error = glGetError();
++         GLint buffer_size = -1;
++         glGetBufferParameteriv(res->target, GL_BUFFER_SIZE, &buffer_size);
++         GLenum size_error = glGetError();
++         virgl_error("Map failed for element buffer target=0x%x id=%u offset=%d bytes=%d map_flags=0x%x buffer_size=%d gl_error=0x%x size_error=0x%x\n",
++                     res->target, res->gl_id, info->box->x, info->box->width,
++                     map_flags, buffer_size, map_error, size_error);
+          vrend_read_from_iovec_cb(iov, num_iovs, info->offset, info->box->width, &iov_buffer_upload, &d);
+       } else {
+          vrend_read_from_iovec(iov, num_iovs, info->offset, data, info->box->width);
+@@ -14069,8 +14075,15 @@
+    glBindBufferARB(res->target, res->gl_id);
+    *map = glMapBufferRange(res->target, 0, res->size, res->buffer_storage_flags);
+    if (!*map) {
++      GLenum map_error = glGetError();
++      GLint buffer_size = -1;
++      glGetBufferParameteriv(res->target, GL_BUFFER_SIZE, &buffer_size);
++      GLenum size_error = glGetError();
++      virgl_error("Unable to map immutable blob buffer target=0x%x id=%u requested=%llu storage_flags=0x%x buffer_size=%d gl_error=0x%x size_error=0x%x\n",
++                  res->target, res->gl_id, (unsigned long long)res->size,
++                  res->buffer_storage_flags, buffer_size, map_error, size_error);
+       glBindBufferARB(res->target, 0);
+-      return -EINVAL;
++      return map_error == GL_OUT_OF_MEMORY ? -ENOMEM : -EINVAL;
+    }
+ 
+    glBindBufferARB(res->target, 0);

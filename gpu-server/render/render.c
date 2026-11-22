@@ -123,7 +123,7 @@ static bool context_dispatch(struct context *ctx, struct gpud_profile *profile)
             uint64_t size = (req.create_resource.blob_size + 16383) & ~UINT64_C(16383);
             int fd = gpud_core_blob(ctx->core_id, req.create_resource.res_id,
                                    req.create_resource.blob_id, size,
-                                   req.create_resource.blob_flags, &reply.map_info);
+                                   req.create_resource.blob_flags, &reply.map_info, NULL, NULL);
             if (fd >= 0) {
                 reply.fd_type = VIRGL_RESOURCE_FD_SHM;
                 *record = (struct resource){ ctx->resources, req.create_resource.res_id };

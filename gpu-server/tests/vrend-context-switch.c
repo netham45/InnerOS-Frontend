@@ -5,8 +5,10 @@
  */
 #include <epoxy/gl.h>
 #include <EGL/egl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "virglrenderer.h"
 #include "virgl_hw.h"
 #include "virgl_protocol.h"
@@ -20,6 +22,47 @@ static void fence_done(void *cookie, uint32_t id)
     (void)cookie;
     (void)id;
     fences++;
+}
+
+static int coherent_buffer_storage(void)
+{
+    union virgl_caps caps = {0};
+    virgl_renderer_fill_caps(2, 0, &caps);
+    if (!(caps.v2.capability_bits & VIRGL_CAP_ARB_BUFFER_STORAGE)) {
+        fprintf(stderr, "host vrend does not advertise coherent buffer storage\n");
+        return 1;
+    }
+
+    GLuint buffers[2];
+    glGenBuffers(2, buffers);
+    glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]);
+    glBufferStorage(GL_COPY_READ_BUFFER, 64, NULL,
+                    GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    uint32_t *mapped = glMapBufferRange(GL_COPY_READ_BUFFER, 0, 64,
+                                       GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
+                                       GL_MAP_COHERENT_BIT);
+    if (!mapped || glGetError() != GL_NO_ERROR) {
+        fprintf(stderr, "persistent coherent buffer map failed\n");
+        return 1;
+    }
+    uint32_t expected[16];
+    for (unsigned i = 0; i < 16; i++)
+        mapped[i] = expected[i] = 0x31415926u + i;
+
+    glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]);
+    glBufferData(GL_COPY_WRITE_BUFFER, 64, NULL, GL_STATIC_DRAW);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 64);
+    glFinish();
+    uint32_t copied[16];
+    glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof(copied), copied);
+    bool ok = glGetError() == GL_NO_ERROR &&
+              memcmp(copied, expected, sizeof(copied)) == 0;
+    glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]);
+    glUnmapBuffer(GL_COPY_READ_BUFFER);
+    glDeleteBuffers(2, buffers);
+    if (!ok)
+        fprintf(stderr, "coherent mapped CPU writes did not reach the GPU copy\n");
+    return ok ? 0 : 1;
 }
 
 int main(void)
@@ -101,6 +144,7 @@ int main(void)
         virgl_renderer_resource_unref(id);
     }
     glDeleteFramebuffers(1, &fbo);
+    if (coherent_buffer_storage()) return 4;
     ret = virgl_renderer_context_create_with_flags(2, 2, 6, "second");
     if (ret) { fprintf(stderr, "context2 create: %d\n", ret); return 1; }
     after_create = eglGetCurrentContext();

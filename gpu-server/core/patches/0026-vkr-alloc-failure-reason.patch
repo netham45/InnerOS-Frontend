@@ -1,0 +1,44 @@
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -52,7 +52,9 @@ vkr_shmem_import(struct vkr_device *dev, VkMemoryAllocateInfo *info,
+    } else {
+       *fd = os_create_anonymous_file(*size, "vkr-host-memory");
+    }
+-   if (*fd < 0)
++   if (*fd < 0) {
++      vkr_log("vkAllocateMemory: shmem fd failed size=%" PRIu64 " import=%d errno=%d", *size, import_fd >= 0, errno);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+ 
+    /* Reserve then replace only our own address space to meet host-import alignment. */
+@@ -59,4 +61,5 @@ vkr_shmem_import(struct vkr_device *dev, VkMemoryAllocateInfo *info,
+    void *reserve = mmap(NULL, *size + alignment, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserve == MAP_FAILED) {
++      vkr_log("vkAllocateMemory: shmem reserve failed size=%" PRIu64 " align=%" PRIu64 " errno=%d", *size, alignment, errno);
+       vkr_shmem_release(*fd, NULL, 0);
+@@ -68,4 +71,5 @@ vkr_shmem_import(struct vkr_device *dev, VkMemoryAllocateInfo *info,
+    void *mapping = mmap((void *)aligned, *size, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_FIXED, *fd, 0);
+    if (mapping == MAP_FAILED) {
++      vkr_log("vkAllocateMemory: shmem map failed size=%" PRIu64 " align=%" PRIu64 " errno=%d", *size, alignment, errno);
+       munmap(reserve, *size + alignment);
+@@ -91,4 +95,6 @@ vkr_shmem_import(struct vkr_device *dev, VkMemoryAllocateInfo *info,
+    if (result == VK_SUCCESS && !(props.memoryTypeBits & (1u << info->memoryTypeIndex)))
+       result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (result != VK_SUCCESS) {
++      vkr_log("vkAllocateMemory: host-pointer properties failed size=%" PRIu64 " type=%u bits=%#x ptr=%p result=%d",
++              *size, info->memoryTypeIndex, props.memoryTypeBits, *ptr, result);
+       vkr_shmem_release(*fd, *ptr, *size);
+@@ -432,6 +438,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++      vkr_log("vkAllocateMemory: RADV/object allocation failed ctx=%u guest_mem=%" PRIu64
++              " size=%" PRIu64 " type=%u flags=%#x import=%d export=%d result=%d",
++              ctx->ctx_id, args->pMemory ? (uint64_t)*args->pMemory : 0,
++              quota_bytes, mem_type_index, property_flags, import_shm_fd >= 0,
++              might_export, args->ret);
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
