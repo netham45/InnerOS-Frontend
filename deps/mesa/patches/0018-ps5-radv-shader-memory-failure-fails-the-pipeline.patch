@@ -1,0 +1,100 @@
+diff -r a/src/amd/vulkan/radv_pipeline_cache.c b/src/amd/vulkan/radv_pipeline_cache.c
+--- a/src/amd/vulkan/radv_pipeline_cache.c	2026-11-23 13:49:16.222925845 -0700
++++ b/src/amd/vulkan/radv_pipeline_cache.c	2026-11-23 13:49:16.244525844 -0700
+@@ -203,6 +203,10 @@
+    if (radv_is_cache_disabled(&device->compiler_info, cache) || skip_cache || (dbg && dbg->dump_shader)) {
+       struct radv_shader *shader;
+       radv_shader_create_uncached(device, binary, false, NULL, dbg, &shader);
++      /* Out of device (or host) memory leaves no shader: the caller fails the pipeline. Parsing its debug info would write through
++       * NULL (PS5 R28: a refused shader-arena BO crashed the whole process here). */
++      if (!shader)
++         return NULL;
+       /* radv_parse_binary_debug_info() might have been done earlier by radv_shader_dump_asm(). Skip it in that case to
+        * avoid memory leaks. */
+       if (!dbg || (!dbg->statistics && !dbg->ir_string && !dbg->disasm_string && !dbg->debug_info_count))
+diff -r a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeline_compute.c
+--- a/src/amd/vulkan/radv_pipeline_compute.c	2026-11-23 13:49:16.226525844 -0700
++++ b/src/amd/vulkan/radv_pipeline_compute.c	2026-11-23 13:49:16.251725845 -0700
+@@ -212,6 +212,14 @@
+ 
+    cs_stage.feedback.duration += os_time_get_nano() - stage_start;
+ 
++   if (!pipeline->base.shaders[MESA_SHADER_COMPUTE]) {
++      /* no device memory for the shader: fail the pipeline, not the process */
++      free(cs_binary);
++      radv_pipeline_stage_finish(&cs_stage);
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto done;
++   }
++
+    if (!skip_shaders_cache) {
+       radv_pipeline_cache_insert(device, cache, &pipeline->base);
+    }
+diff -r a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+--- a/src/amd/vulkan/radv_pipeline_graphics.c	2026-11-23 13:49:16.226525844 -0700
++++ b/src/amd/vulkan/radv_pipeline_graphics.c	2026-11-23 13:49:16.251725845 -0700
+@@ -2854,19 +2854,27 @@
+    }
+ }
+ 
+-void
++VkResult
+ radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache, bool skip_shaders_cache,
+                              struct radv_shader **shaders, struct radv_shader_binary **binaries,
+                              struct radv_shader_debug_info *debug, struct radv_shader **gs_copy_shader,
+                              struct radv_shader_binary *gs_copy_binary, struct radv_shader_debug_info *gs_copy_debug)
+ {
++   VkResult result = VK_SUCCESS;
+    for (int i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i) {
+       struct radv_shader_binary *binary = binaries[i];
+-      if (binary)
++      if (binary) {
+          shaders[i] = radv_shader_create(device, cache, binary, skip_shaders_cache, &debug[i]);
++         if (!shaders[i])
++            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;      /* no shader memory: the pipeline fails, the process lives */
++      }
+    }
+-   if (gs_copy_binary)
++   if (gs_copy_binary) {
+       *gs_copy_shader = radv_shader_create(device, cache, gs_copy_binary, skip_shaders_cache, gs_copy_debug);
++      if (!*gs_copy_shader)
++         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   return result;
+ }
+ 
+ static bool
+@@ -3107,8 +3115,19 @@
+    radv_graphics_shaders_compile(compiler_info, cache, stages, &gfx_state->key.gfx_state, pipeline->base.is_internal,
+                                  retained_shaders, noop_fs, debug, binaries, &gs_copy_debug, &gs_copy_binary,
+                                  &gs_compute);
+-   radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
+-                                &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
++   result = radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
++                                         &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
++   if (result != VK_SUCCESS) {
++      /* A shader could not get device memory (a refused BO for its arena): fail this pipeline cleanly. The shaders that were
++       * made are owned by the pipeline and released with it. */
++      free(gs_copy_binary);
++      for (int i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i)
++         free(binaries[i]);
++      for (unsigned i = 0; i < RADV_GS_COMPUTE_SHADERS; i++)
++         free(gs_compute.binaries[i]);
++      free(gs_compute.vs_nir);
++      goto done;
++   }
+ 
+    if (gs_compute.used) {
+       /* Its compute shaders are not in the shaders cache: the pipeline is not
+diff -r a/src/amd/vulkan/radv_pipeline_graphics.h b/src/amd/vulkan/radv_pipeline_graphics.h
+--- a/src/amd/vulkan/radv_pipeline_graphics.h	2026-11-23 13:49:16.226525844 -0700
++++ b/src/amd/vulkan/radv_pipeline_graphics.h	2026-11-23 13:49:16.251725845 -0700
+@@ -656,7 +656,7 @@
+                                    struct radv_shader_binary **gs_copy_binary,
+                                    struct radv_gs_compute_binaries *gs_compute);
+ 
+-void radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache, bool skip_shaders_cache,
++VkResult radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache, bool skip_shaders_cache,
+                                   struct radv_shader **shaders, struct radv_shader_binary **binaries,
+                                   struct radv_shader_debug_info *debug, struct radv_shader **gs_copy_shader,
+                                   struct radv_shader_binary *gs_copy_binary,

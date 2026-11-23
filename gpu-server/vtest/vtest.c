@@ -442,7 +442,7 @@ struct client {
     /* GL (virgl) connections: the highest fence id whose vrend fence (and the glFlush it implies) has not been issued yet because the next request is
      * already queued and is another SUBMIT_CMD2: that submit's fence retires this one too (retire completes every pending fence <= its id).
      * defer_next: set by the dispatcher for the request being executed. See virgl_fence_flush_deferred. */
-    uint64_t deferred_fence;
+    _Atomic uint64_t deferred_fence;      /* atomic: another context's creation flushes it (virgl_flush_all_deferred_locked) */
     bool defer_next;
     uint64_t capture_id;
     uint64_t next_wait_slot;
@@ -3834,9 +3834,8 @@ int ps5wl_gpud_require_virgl(void)
  * not there), before the connection waits or runs anything else, so a sync point is never held back by deferral. */
 static void virgl_fence_flush_deferred(struct client *c)
 {
-    const uint64_t fence = c->deferred_fence;
+    const uint64_t fence = atomic_exchange(&c->deferred_fence, 0);
     if (!fence) return;
-    c->deferred_fence = 0;
 #if PS5WL_GPUD_PHASE_HIST
     atomic_fetch_add_explicit(&ph_fence_idle_flush, 1, memory_order_relaxed);
 #endif
@@ -3846,6 +3845,28 @@ static void virgl_fence_flush_deferred(struct client *c)
     if (rc) {          /* no fence will follow: complete what is pending, as a rejected batch does */
         sync_trace("virgl deferred fence refused ctx=%u fence=%llu rc=%d", c->virgl_ctx, (unsigned long long)fence, rc);
         virgl_write_context_fence(NULL, c->virgl_ctx, 0, UINT64_MAX);
+    }
+}
+/* Caller holds virgl_lock: a second virgl context now exists, so every fence another connection left deferred is issued (fence +
+ * glFlush) before the new context can run anything. The fences are collected under clients_lock and issued after it is dropped (the
+ * retire callback takes clients_lock). */
+static void virgl_flush_all_deferred_locked(const struct client *except)
+{
+    struct { uint32_t ctx; uint64_t fence; } todo[MAX_CLIENTS];
+    unsigned n = 0;
+    pthread_mutex_lock(&clients_lock);
+    for (struct client *o = clients; o && n < MAX_CLIENTS; o = o->next) {
+        if (o == except || !o->virgl_ctx) continue;
+        const uint64_t fence = atomic_exchange(&o->deferred_fence, 0);
+        if (fence) { todo[n].ctx = o->virgl_ctx; todo[n].fence = fence; n++; }
+    }
+    pthread_mutex_unlock(&clients_lock);
+    for (unsigned i = 0; i < n; i++) {
+        const int rc = virgl_renderer_context_create_fence(todo[i].ctx, 0, 0, todo[i].fence);
+        if (rc) {
+            sync_trace("virgl deferred fence refused ctx=%u fence=%llu rc=%d", todo[i].ctx, (unsigned long long)todo[i].fence, rc);
+            virgl_write_context_fence(NULL, todo[i].ctx, 0, UINT64_MAX);
+        }
     }
 }
 /* True when the next request of this connection is already in the socket buffer and is a SUBMIT_CMD2. */
@@ -3983,14 +4004,17 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 #endif
                 /* Every submit of a queued run but the last leaves its fence to the next one: one flush and one Vulkan submission for the run
                  * instead of one per request (a submit's fence stage was 256 us at the median, 21 submits a frame in Superposition). */
-                if (i + 1 < p[0] || c->defer_next) {
-                    c->deferred_fence = pending->fence;
+                /* Only while this is the one live virgl context: another context may sample what this one wrote, and across GL contexts
+                 * the writer's commands are visible only after its glFlush (the fence creation) ran before the reader's. The check and
+                 * the creation of a second context both hold virgl_lock, and creating one flushes what was deferred (see CONTEXT_INIT). */
+                if ((i + 1 < p[0] || c->defer_next) && virgl_contexts_created - virgl_contexts_destroyed == 1) {
+                    atomic_store(&c->deferred_fence, pending->fence);
                     ok = true;
 #if PS5WL_GPUD_PHASE_HIST
                     atomic_fetch_add_explicit(&ph_fence_deferred, 1, memory_order_relaxed);
 #endif
                 } else {
-                    c->deferred_fence = 0;
+                    atomic_store(&c->deferred_fence, 0);
 #if PS5WL_GPUD_PHASE_HIST
                     atomic_fetch_add_explicit(&ph_fence_issued, 1, memory_order_relaxed);
 #endif
@@ -4229,6 +4253,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             c->virgl_ctx = id;
             c->virgl_capset = p[0];
             virgl_contexts_created++;
+            virgl_flush_all_deferred_locked(c);
             virgl_end();
 #if defined(PS5WL_PS5) && PS5WL_GPUD_VTEST_TRACE
             ps5log("gpud vtest CONTEXT_INIT ok fd=%d name=%s capset=%u ctx=%u",
