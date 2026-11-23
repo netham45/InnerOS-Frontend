@@ -8,6 +8,7 @@
 #define PS5WL_PAD_BATCHES_MAX 8
 #define PS5WL_PAD_TOUCHPAD 2u
 #define PS5WL_PAD_GAMEPAD 3u
+#define PS5WL_PAD_MOUSE 4u         /* LKL_INPUT_MOUSE: the native mouse as the guest's relative pointer (guest_mouse.h) */
 #define PS5WL_PAD_TOUCH_PRESS 0x00100000u
 
 struct ps5wl_pad_finger {

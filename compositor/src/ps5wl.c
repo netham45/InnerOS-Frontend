@@ -50,6 +50,7 @@
 #include "quitprompt.h"
 #include "guest_pointer.h"
 #include "guest_cursor_follow.h"
+#include "guest_mouse.h"
 #include "session.h"
 #include "session_ops.h"
 #ifdef PS5WL_PS5
@@ -172,7 +173,8 @@ struct tinywl_server {
 #ifdef PS5WL_GUEST_WINDOW
 	bool pad_input_booted; /* the guest is up: set by the main-loop completion of async BOOT (PS5) / the synchronous start (host) */
 	struct ps5wl_guest_pointer guest_input;
-	struct ps5wl_cursor_follow cursor_follow;   /* native positions the visible cursor already shows (guest_cursor_follow.h) */
+	struct ps5wl_cursor_follow cursor_follow;   /* native positions the visible cursor already shows (guest_cursor_follow.h); host fixtures only */
+	struct ps5wl_guest_mouse guest_mouse;       /* PS5: the native mouse as the guest's relative pointer (guest_mouse.h) */
 #endif
 	struct ps5wl_quit_prompt *quit_prompt;
 	const char *core_app_id;    /* xdg app_id of the guest's display surface */
@@ -600,6 +602,29 @@ static int ps5_pad_guest_input(void *data, unsigned kind,
 			ps5wl_session_state(server->session) != PS5WL_SESSION_RUNNING)
 		return -ENXIO;
 	return ps5wl_session_post_input(kind, events, count);
+}
+
+/* The native mouse reaches the guest the way the touchpad does: raw counts / buttons / wheel straight into the core's virtio mouse
+ * (LKL_INPUT_MOUSE), no wl_pointer motion toward the guest toplevel and no position of ours that the guest's cursor feedback could
+ * disturb.  The visible cursor is the guest's own MOVE_CURSOR (guest_cursor_device_motion_absolute). */
+static void guest_mouse_post(struct tinywl_server *server, const struct ps5wl_pad_event *events, unsigned count) {
+	static unsigned failures;
+	int rc;
+
+	if (count == 0)
+		return;
+	rc = ps5_pad_guest_input(server, PS5WL_PAD_MOUSE, events, count);
+	if (rc < 0 && failures++ < 8)
+		wlr_log(WLR_ERROR, "guest mouse: post of %u events failed: %d", count, rc);
+}
+
+/* The pointer left the guest (focus moved, quit prompt, session ended): whatever button the guest still has down is released. */
+static void guest_mouse_release_all(struct tinywl_server *server) {
+	struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
+	unsigned n;
+
+	while (server->guest_mouse.pressed != 0 && (n = ps5wl_guest_mouse_release_one(&server->guest_mouse, ev)) != 0)
+		guest_mouse_post(server, ev, n);
 }
 #endif
 
@@ -1235,9 +1260,18 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 			(uint64_t)event->time_msec * 1000, dx, dy, event->unaccel_dx, event->unaccel_dy);
 #ifdef PS5WL_GUEST_WINDOW
 	if (guest_cursor_owned(server)) {
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+		struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
+		guest_mouse_post(server, ev, ps5wl_guest_mouse_motion(&server->guest_mouse,
+			event->unaccel_dx, event->unaccel_dy, ev));
+#else
 		guest_native_pointer_route(server, event->time_msec, false, dx, dy);
+#endif
 		return;
 	}
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	guest_mouse_release_all(server);
+#endif
 #endif
 	constrain_delta(server, &dx, &dy);
 	if (dx == 0 && dy == 0 && server->active_constraint != NULL) {
@@ -1280,6 +1314,15 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 	struct tinywl_server *server =
 		wl_container_of(listener, server, cursor_button);
 	struct wlr_pointer_button_event *event = data;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && defined(PS5WL_GUEST_WINDOW)
+	if (guest_cursor_owned(server)) {
+		struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
+		guest_mouse_post(server, ev, ps5wl_guest_mouse_button(&server->guest_mouse, event->button,
+			event->state == WL_POINTER_BUTTON_STATE_PRESSED, ev));
+		return;
+	}
+	guest_mouse_release_all(server);
+#endif
 	/* Notify the client with pointer focus that a button press has occurred */
 	wlr_seat_pointer_notify_button(server->seat,
 			event->time_msec, event->button, event->state);
@@ -1303,6 +1346,15 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 	struct tinywl_server *server =
 		wl_container_of(listener, server, cursor_axis);
 	struct wlr_pointer_axis_event *event = data;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && defined(PS5WL_GUEST_WINDOW)
+	if (guest_cursor_owned(server)) {
+		struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
+		guest_mouse_post(server, ev, ps5wl_guest_mouse_axis(&server->guest_mouse,
+			event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL, event->delta, event->delta_discrete, ev));
+		return;
+	}
+	guest_mouse_release_all(server);
+#endif
 	/* Notify the client with pointer focus of the axis event. */
 	wlr_seat_pointer_notify_axis(server->seat,
 			event->time_msec, event->orientation, event->delta,

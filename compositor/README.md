@@ -215,14 +215,16 @@ Key routing is `src/keyroute.c` (pure, table-tested). Alt+F1/Alt+Tab pass to the
 display surface (`PS5WL_CORE_APP_ID`, default `org.lkl.display`, set by core/dev/dev_gpu_wl.c); with fewer than two
 toplevels nothing is swallowed.
 
-When the guest owns the pointer, PS5 mouse samples are summed into one
-relative delta per 4 ms poll and accumulated in `guest_input`, which sends
-absolute Wayland pointer positions to the guest's virtio tablet. The guest's
-`MOVE_CURSOR` returns over a separate virtual-pointer connection to position
-the **visible** cursor only. Never rebase `guest_input` from that delayed
-feedback: a newer USB delta may already be pending, so the old guest position
-would erase fast mouse movement. Initialize input once on entering the guest
-surface, not for every returned guest cursor update.
+When the guest owns the pointer (PS5 session), the PS5 mouse is the guest's own relative pointer, exactly like the DualSense
+touchpad is its touchpad: raw device counts, buttons and wheel go to the core's virtio mouse (`LKL_INPUT_MOUSE`, EV_REL /
+EV_KEY, `src/guest_mouse.c`, host-tested in `tests/guest_mouse.c`) through `ps5wl_session_post_input`; the guest's libinput
+applies the acceleration. Nothing is sent as `wl_pointer` motion/button/axis to the guest toplevel any more, and the compositor
+keeps no pointer position of its own for the guest: the **visible** cursor is only the guest's `MOVE_CURSOR`, which returns over
+a separate virtual-pointer connection. (The old model, summed deltas accumulated in `guest_input` and sent as absolute tablet
+positions with the visible cursor predicted locally and `MOVE_CURSOR` echoes filtered by `guest_cursor_follow.h`, made the guest
+and the compositor both integrate the same motion; it remains only in the non-PS5 host fixtures.) A button still down when the
+pointer leaves the guest (focus change, quit prompt) is released in the guest on the next pointer event. The wheel is sent as
+`REL_WHEEL_HI_RES` (120 per notch) plus whole-notch `REL_WHEEL`, vertical sign inverted for evdev.
 
 The ops that talk to the core are a table (`src/session.h`):
 - PS5, `-Dsession=true -Dloader_src_dir=... -Dcore_abi_dir=... -Dsession_boot_c=...`: `src/session_ps5.c`

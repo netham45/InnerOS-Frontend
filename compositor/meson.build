@@ -8,7 +8,7 @@ wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
+sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
 kernel_copy_link_args = []
 process_alloc_deps = []
@@ -321,6 +321,9 @@ if not meson.is_cross_build()
   guest_pointer_test = executable('guest-pointer-test',
     ['tests/guest_pointer.c', 'src/guest_pointer.c'])
   test('guest-pointer', guest_pointer_test)
+  guest_mouse_test = executable('guest-mouse-test',
+    ['tests/guest_mouse.c', 'src/guest_mouse.c'], dependencies: [cc.find_library('m', required: false)])
+  test('guest-mouse', guest_mouse_test)
   safety_marker_test = executable('ps5-safety-marker-test',
     ['tests/safety-marker.c'], include_directories: include_directories('src/backend/ps5'),
     dependencies: [wlroots, wayland_server])
