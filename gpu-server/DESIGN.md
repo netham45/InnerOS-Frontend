@@ -1143,8 +1143,23 @@ behaviour, reproduced without gpud or not applicable to the console GPU:
   direct Zink + lavapipe (variant: all draws captured), passes when every draw is paused. Lavapipe's draw path with streamout.
 - GLES31 `sample_variables.sample_mask_in` multisample_rbo_1/2: lavapipe has only 1 and 4 samples, so a 1- or 2-sample renderbuffer is
   allocated with 4 while the virgl guest believes 2 (direct reports 4 to the test, virgl reports 2). RADV has 2/4/8.
-- `GL_CLAMP` (legacy wrap, piglit `texwrap ... bordercolor`, 44 cases): the host context is core profile, vrend maps `PIPE_TEX_WRAP_CLAMP` to
-  `GL_CLAMP_TO_EDGE`; the exact semantics (saturate the coordinate, then clamp-to-border) would need a shader-side lowering.
 Fixed here: 0037 (3D/array upload strides), 0038/0039 (`GL_EXT_texture_shadow_lod` is not needed for compare operands: 148 GLES31
 cases), 0040 (1D-array sub-uploads), 0042 (a tessellation control shader reading `gl_out[other invocation].gl_Position` after
-`barrier()` lost the read: the whole `tessellation` group, 437 cases, now passes).
+`barrier()` lost the read: the whole `tessellation` group, 437 cases, now passes), 0052 (legacy `GL_CLAMP` on the core-profile host: with a
+linear filter the shader saturates the coordinate (after the divide for projective lookups, in texels for RECT) and the sampler clamps to
+border; with nearest filtering it is clamp-to-edge: all 102 `texwrap` piglit cases pass).
+0043/0045/0046 (read-back honours the guest's layer stride, counts compressed layers in block rows, goes through `glGetTexImage` for
+multi-layer reads because `glReadPixels` reads one layer; the host blitter draws every destination layer of one blit: s3tc array /
+cube-array `getteximage` and `generatemipmap`), 0044 (a depth-only or stencil-only view of one combined depth-stencil texture gets its own
+texture object: `GL_DEPTH_STENCIL_TEXTURE_MODE` is a texture parameter and `glCopyPixels`/`glDrawPixels` of depth+stencil sample both in one
+draw), 0047 (an alpha-only buffer's constant blend factor is `CONSTANT_ALPHA`, not a swizzled shared blend colour), 0048 (exact Z24 <-> host
+32-bit depth conversion: a cleared 1.0 came back as 0xffff00ff), 0049 (alpha-only integer buffers and every MRT slot keep alpha in R),
+0050 (point-sprite replacement also applies to polygons drawn with `glPolygonMode(POINT)`), 0051 (a dual-source output next to
+`gl_FragColor` stays a second output of draw buffer 0 instead of becoming draw buffer 1).
+Venus (`dEQP-VK`, copy route, 16,200 sampled cases over 18 groups beyond api/memory): 0 ours-only except the sparse family. Sparse
+images (`sparse_resources.shader_intrinsics`, `image_rebind`, `image_sparse_memory_aliasing`, `glsl.texture_functions.*sparse_*`, about 15% of
+the sparse group) fail only with lavapipe as the host: every host-visible allocation is a host-pointer import (the pool / SHM design) and
+lavapipe commits sparse pages by mapping the allocation's fd, which a host-pointer allocation does not have, so residency reads as
+non-resident (`llvmpipe_resource_bind_sparse` does `mmap(.., mem->fd, ..)`; a host-pointer allocation has fd -1). `sparse_binding`,
+`sparse_residency`, `buffer`, `block_shapes` pass. This is a lavapipe limit of the test host, not applicable to RADV, which binds sparse pages
+in the GPU page table.
