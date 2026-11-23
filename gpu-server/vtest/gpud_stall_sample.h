@@ -21,6 +21,9 @@
 #include <string.h>
 #include <time.h>
 #include <ucontext.h>
+#ifndef PS5WL_GPUD_STALL_SAMPLE_TEST
+#include <sys/thr.h>      /* thr_self / thr_kill: any thread of the process can be sampled by its kernel thread id */
+#endif
 
 #define GPUD_STALL_SAMPLE_MS 3000u    /* blocked this long: sample; and again at most every 5 s */
 #define GSS_FRAMES 10u
@@ -28,6 +31,8 @@
 
 struct gss_request {
     pthread_t target;
+    long tid;                 /* when use_tid: the kernel thread id to sample instead of `target` */
+    bool use_tid;
     uintptr_t rip, rsp, rbp;
     uintptr_t frames[GSS_FRAMES];
     uintptr_t words[GSS_WORDS];
@@ -42,7 +47,14 @@ static void gss_handler(int signal_number, siginfo_t *info, void *context)
     (void)signal_number;
     (void)info;
     struct gss_request *r = atomic_load_explicit(&gss_current, memory_order_acquire);
-    if (!r || !pthread_equal(pthread_self(), r->target) || !context) return;
+    if (!r || !context) return;
+#ifndef PS5WL_GPUD_STALL_SAMPLE_TEST
+    if (r->use_tid) {
+        long me = 0;
+        if (thr_self(&me) || me != r->tid) return;
+    } else
+#endif
+    if (!pthread_equal(pthread_self(), r->target)) return;
     uintptr_t rip = 0, rsp = 0, rbp = 0;
 #ifdef PS5WL_GPUD_STALL_SAMPLE_TEST
     const ucontext_t *uc = context;
@@ -116,6 +128,25 @@ static bool gss_sample(pthread_t target, struct gss_request *r, unsigned wait_ms
      * the next sample waits for its own `done`. */
     return ok && r->done && !r->invalid;
 }
+
+#ifndef PS5WL_GPUD_STALL_SAMPLE_TEST
+/* Same as gss_sample for a thread known only by its kernel thread id (a thread nobody registered: an allocator or compositor thread). */
+static bool gss_sample_tid(long tid, struct gss_request *r, unsigned wait_ms)
+{
+    if (!gss_installed) return false;
+    memset(r, 0, sizeof(*r));
+    r->tid = tid;
+    r->use_tid = true;
+    atomic_store_explicit(&gss_current, r, memory_order_release);
+    bool ok = !thr_kill(tid, SIGUSR1);
+    for (unsigned waited = 0; ok && !r->done && waited < wait_ms; waited++) {
+        struct timespec nap = { .tv_nsec = 1000000 };
+        nanosleep(&nap, NULL);
+    }
+    atomic_store_explicit(&gss_current, NULL, memory_order_release);
+    return ok && r->done && !r->invalid;
+}
+#endif
 
 static int gss_resolve(char *out, size_t size, uintptr_t pc)
 {

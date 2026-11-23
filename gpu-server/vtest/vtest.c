@@ -1682,6 +1682,46 @@ static void stall_kernel_threads(void)
     if (n) ps5log("gpud stall-kernel threads:%s", line);
 }
 
+/* Every thread of the process, found by probing kernel thread ids around ours (thr_kill(tid, 0) succeeds only for a live thread of this
+ * process): the holder of an allocator lock, a Mesa compile thread, the compositor's own threads, whether or not anyone registered them.
+ * Threads with the same stack are listed together. */
+#define STALL_SWEEP_THREADS 96u
+static struct { long tid; char head[320]; } stall_swept[STALL_SWEEP_THREADS];
+static void stall_sweep_all_threads(void)
+{
+    long self = 0;
+    if (thr_self(&self)) return;
+    unsigned count = 0, probes = 0;
+    for (long tid = self - 4096; tid <= self + 4096 && count < STALL_SWEEP_THREADS; tid++) {
+        if (tid == self || tid <= 0 || thr_kill(tid, 0)) continue;
+        probes++;
+        char scan[400];
+        if (!gss_sample_tid(tid, &stall_request, 100)) {
+            snprintf(stall_swept[count].head, sizeof(stall_swept[count].head), "(no registers)");
+        } else {
+            char head[320];
+            gss_format(&stall_request, head, sizeof(head), scan, sizeof(scan));
+            snprintf(stall_swept[count].head, sizeof(stall_swept[count].head), "%s", head);
+        }
+        stall_swept[count].tid = tid;
+        count++;
+    }
+    ps5log("gpud stall-threads: %u live threads sampled (probed tids %ld..%ld, self=%ld)", count, self - 4096, self + 4096, self);
+    for (unsigned a = 0; a < count; a++) {
+        if (!stall_swept[a].tid) continue;
+        char tids[160];
+        size_t n = (size_t)snprintf(tids, sizeof(tids), "%ld", stall_swept[a].tid);
+        unsigned same = 1;
+        for (unsigned b = a + 1; b < count; b++)
+            if (stall_swept[b].tid && !strcmp(stall_swept[a].head, stall_swept[b].head)) {
+                if (n + 12 < sizeof(tids)) n += (size_t)snprintf(tids + n, sizeof(tids) - n, ",%ld", stall_swept[b].tid);
+                stall_swept[b].tid = 0;
+                same++;
+            }
+        ps5log("gpud stall-threads x%u tids=%s %s", same, tids, stall_swept[a].head);
+    }
+}
+
 static void gpud_stall_scan(uint64_t now)
 {
     bool triggered = false;
@@ -1733,19 +1773,7 @@ static void gpud_stall_scan(uint64_t now)
     if (triggered && (!stall_sweep_ms || now - stall_sweep_ms >= 10000)) {
         stall_sweep_ms = now;
         stall_kernel_threads();
-        for (unsigned i = 0; i < STALL_THREADS; i++) {
-            pthread_t t;
-            char name[24];
-            pthread_mutex_lock(&stall_threads_lock);
-            const bool used = stall_threads[i].used;
-            t = stall_threads[i].thread;
-            snprintf(name, sizeof(name), "%s", stall_threads[i].name);
-            pthread_mutex_unlock(&stall_threads_lock);
-            if (!used) continue;
-            char who[80];
-            snprintf(who, sizeof(who), "sweep thread=%s", name);
-            stall_log_sample(who, t);
-        }
+        stall_sweep_all_threads();
         for (unsigned i = 0; i < MAX_CLIENTS; i++) {
             struct gpud_worker_watch *w = &worker_watch[i];
             if (!atomic_load(&w->active) || !atomic_load(&w->thread_set) || w->sampled_ms == now) continue;
