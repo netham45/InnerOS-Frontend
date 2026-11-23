@@ -77,6 +77,12 @@ int gpud_vtest_virgl_context_census(char *out, size_t capacity);
 #endif
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 #include "ps5wl_donate.h"
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+#include "session_ps5_balloon.h"
+#ifndef PS5WL_BALLOON_FLOOR_MIB
+#define PS5WL_BALLOON_FLOOR_MIB 2048   /* guest free memory the core keeps while it lends to the GPU */
+#endif
+#endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 #include "ps5wl_venus_direct.h"
 #include "ps5wl_gpud.h"
@@ -1213,6 +1219,9 @@ static int virgl_pool_busy(uint64_t handle, uint64_t offset, size_t bytes, unsig
 }
 #endif
 
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0 && defined(PS5WL_BALLOON) && PS5WL_BALLOON
+static void balloon_budget_refresh(void);
+#endif
 static void host_memory_tick(void) {
 #ifndef PS5WL_BOOT_RECIPE_TEST
 	struct timespec now = {0};
@@ -1228,6 +1237,9 @@ static void host_memory_tick(void) {
 		/* Give back Venus direct chunks that grew on demand and have been idle (SDK + core calls: this worker, never a vkr
 		 * worker or the Wayland loop). */
 		if (!__atomic_load_n(&venus_guest_halted, __ATOMIC_ACQUIRE)) (void)ps5wl_venus_trim(ns / 1000000ull, false);
+#endif
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0 && defined(PS5WL_BALLOON) && PS5WL_BALLOON
+		balloon_budget_refresh();     /* the arena's live bytes and capacity, for the budget's balloon headroom */
 #endif
 		struct rusage peak = {0};
 		if (getrusage(RUSAGE_SELF, &peak) == 0 &&
@@ -1596,6 +1608,83 @@ static const struct ps5wl_dmem_ops donate_ops = {
 #endif
 };
 static struct ps5wl_donation donation;
+
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+/*
+ * GPU balloon (docs/PS5_GPU_BALLOON.md in the core tree): guest RAM the Linux guest lends back to the GPU, so there is no fixed split between the guest
+ * and gpud/RADV/Venus.  The lifecycle follows the guest's: CONFIG before BOOT (the core adds the device only when enabled), the arena starts after BOOT,
+ * stops after HALT (the core dropped every lent window; nothing is returned to it), and the donation is never released to the SDK while a consumer
+ * can still map a lent range.
+ */
+static bool balloon_configured;
+static bool balloon_started;
+static uint64_t balloon_retained_bytes;      /* arena bytes still allocated at HALT: gpud/RADV may still map them */
+
+static void balloon_log(const char *fmt, ...) {
+	char line[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	wlr_log(WLR_INFO, "%s", line);
+}
+
+/* BOOT is next: ask the core for the balloon device.  An older core (-ENOSYS) boots as before, without. */
+static void balloon_configure(void) {
+	struct ps5wl_balloon_cfg cfg = {
+		.floor_bytes = (uint64_t)PS5WL_BALLOON_FLOOR_MIB << 20, .contig = 1, .log = balloon_log, .ctl = ps5wl_core_ctl,
+	};
+	int rc = ps5wl_balloon_configure(&cfg);
+	balloon_configured = rc == 0;
+	if (rc)
+		wlr_log(WLR_INFO, "session: balloon unavailable rc=%d: the GPU keeps the SDK's direct memory only", rc);
+}
+
+static void balloon_budget_refresh(void) {
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	struct ps5wl_dmem_stats st;
+	if (!__atomic_load_n(&balloon_started, __ATOMIC_ACQUIRE)) return;
+	ps5wl_dmem_stats_get(&st);
+	ps5wl_gpu_budget_set_balloon(ps5wl_balloon_capacity(), st.used_bytes);
+#endif
+}
+
+/* BOOT succeeded: the arena over the donation's extents (guest RAM order); the budget gets its headroom. */
+static void balloon_start(void) {
+	struct ps5wl_dmem_ext ext[PS5WL_DONATE_MAX_RUNS];
+	unsigned i;
+	if (!balloon_configured || donation.n == 0 || donation.n > PS5WL_DONATE_MAX_RUNS)
+		return;
+	for (i = 0; i < donation.n; i++) {
+		ext[i].phys = (uint64_t)donation.ext[i].phys;
+		ext[i].len = donation.ext[i].len;
+	}
+	int rc = ps5wl_balloon_start(ext, donation.n, donation.total - ((uint64_t)PS5WL_BOOT_RESERVE_MIB << 20));
+	if (rc) {
+		wlr_log(WLR_ERROR, "session: balloon arena did not start rc=%d: the GPU keeps the SDK's direct memory only", rc);
+		return;
+	}
+	__atomic_store_n(&balloon_started, true, __ATOMIC_RELEASE);
+	balloon_budget_refresh();
+	wlr_log(WLR_INFO, "session: balloon %s, capacity %llu MiB over the SDK's direct memory",
+			ps5wl_balloon_active() ? "active" : "in SDK fallback", (unsigned long long)(ps5wl_balloon_capacity() >> 20));
+}
+
+/* HALT returned: the core dropped every lent window.  Remember what gpud/RADV may still map, stop the arena (nothing is PUT). */
+static void balloon_halted(void) {
+	struct ps5wl_dmem_stats st;
+	if (!balloon_started) return;
+	ps5wl_dmem_stats_get(&st);
+	balloon_retained_bytes = st.used_bytes;
+	__atomic_store_n(&balloon_started, false, __ATOMIC_RELEASE);
+	ps5wl_balloon_stop();
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	ps5wl_gpu_budget_set_balloon(0, 0);
+#endif
+	wlr_log(WLR_INFO, "session: balloon stopped after HALT; %llu KiB of lent memory still allocated to gpud",
+			(unsigned long long)(balloon_retained_bytes >> 10));
+}
+#endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 static uint64_t venus_pool_handle;
 static size_t venus_pool_budget_bytes;
@@ -1636,9 +1725,27 @@ static int venus_chunk_release(uint64_t handle) {
 	return rc == -ENOENT ? 0 : rc;
 }
 
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+/* A grown chunk is a run of guest RAM the guest lent (the arena waits up to 1.5 s for the guest to inflate). */
+static int venus_chunk_dmem_alloc(size_t length, size_t alignment, int64_t *physical) {
+	uint64_t dmem = 0;
+	int rc = ps5wl_balloon_alloc(length, alignment, 1500, &dmem);
+	if (rc) return rc;
+	*physical = (int64_t)dmem;
+	return 0;
+}
+static int venus_chunk_dmem_free(int64_t physical, size_t length) {
+	return ps5wl_balloon_free((uint64_t)physical, length);
+}
+#endif
+
 static const struct ps5wl_venus_ops venus_chunk_ops = {
 	.export_range = venus_chunk_export,
 	.release_range = venus_chunk_release,
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	.dmem_alloc = venus_chunk_dmem_alloc,
+	.dmem_free = venus_chunk_dmem_free,
+#endif
 };
 
 static int venus_pool_export(void) {
@@ -1859,6 +1966,16 @@ static int ps5_ram_return(void *ctx) {
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: core RAM_RETURN end rc=%d", rc);
 	if (rc < 0)
 		return rc;
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	if (balloon_retained_bytes) {
+		/* gpud/RADV still map lent windows (they are unmapped after the gpud drain, after this point): releasing the extents under them
+		 * would pull the pages from live mappings.  The memory is this process's until the native exit reclaims it, exactly like the
+		 * other drain-refused paths. */
+		wlr_log(WLR_INFO, "session: donated memory kept until process exit: %llu KiB of it is still allocated to gpud",
+				(unsigned long long)(balloon_retained_bytes >> 10));
+		return rc;
+	}
+#endif
 	wlr_log(WLR_INFO, "session: donated native mappings release begin");
 	rc = ps5wl_donation_release(&donate_ops, &donation);
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: donated native mappings release end rc=%d", rc);
@@ -1939,6 +2056,9 @@ static int ps5_boot(void *ctx) {
 		pthread_cond_signal(&guest_diag.ready);
 	}
 	pthread_mutex_unlock(&guest_diag.mutex);
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	balloon_configure();
+#endif
 	wlr_log(WLR_INFO, "session: BOOT begin%s",
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 			" with donated RAM");
@@ -1970,6 +2090,9 @@ static int ps5_boot(void *ctx) {
 	pthread_mutex_unlock(&guest_diag.mutex);
 	if (rc)
 		return rc;
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	balloon_start();
+#endif
 	struct lkl_snap_core core = {0};
 	const size_t origin_end = offsetof(struct lkl_snap_core, guest_clock_origin_ns) +
 		sizeof(core.guest_clock_origin_ns);
@@ -2394,7 +2517,7 @@ static int ps5_power_button(void *ctx) {
 int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count) {
 	struct lkl_ctl_bridge_args args = {0};
 
-	if ((kind != LKL_INPUT_TOUCHPAD && kind != LKL_INPUT_GAMEPAD) ||
+	if ((kind != LKL_INPUT_TOUCHPAD && kind != LKL_INPUT_GAMEPAD && kind != LKL_INPUT_MOUSE) ||
 			events == NULL || count == 0 || count > LKL_INPUT_BATCH_MAX)
 		return -EINVAL;
 	args.size = sizeof(args);
@@ -2468,6 +2591,9 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 		int rc = ps5_halt_once(remaining);
 		wlr_log(rc == 0 ? WLR_INFO : WLR_ERROR, "session: HALT syscall end attempt=%u rc=%d", ++tries, rc);
 		if (rc == 0) {
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+			balloon_halted();
+#endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 			__atomic_store_n(&venus_guest_halted, true, __ATOMIC_RELEASE);
 			return venus_pool_release_core();

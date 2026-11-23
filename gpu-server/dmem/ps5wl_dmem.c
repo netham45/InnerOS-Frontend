@@ -679,7 +679,11 @@ static void win_gone(uint32_t i)
     S.lent_bytes -= WIN;
     S.putting_bytes -= WIN;
     S.windows_putting--;
-    memset(w, 0, sizeof(*w));
+    {
+        uint16_t ext = w->ext;                       /* the window -> extent map is fixed at init: a returned window keeps it */
+        memset(w, 0, sizeof(*w));
+        w->ext = ext;
+    }
 }
 
 /* PUTTING -> LENT again after a failed put, lock held. */

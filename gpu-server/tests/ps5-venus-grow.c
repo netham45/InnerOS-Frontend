@@ -120,7 +120,7 @@ static int release_range(uint64_t handle)
     for (unsigned i = 0; i < nexports; i++) if (exports[i].handle == handle) { exports[i] = exports[--nexports]; return 0; }
     return -ENOENT;
 }
-static const struct ps5wl_venus_ops ops = { export_range, release_range };
+static const struct ps5wl_venus_ops ops = { export_range, release_range, NULL, NULL };
 
 static size_t pool_capacity(void) { size_t l, f; assert(!ps5wl_venus_capacity(&l, &f)); return l; }
 static size_t pool_free(void) { size_t l, f; assert(!ps5wl_venus_capacity(&l, &f)); return f; }

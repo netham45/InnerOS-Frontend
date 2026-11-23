@@ -47,6 +47,7 @@ struct ps5wl_venus_chunk {
     size_t first, unused, recycled, node_count;
     struct ps5wl_venus_block *blocks;
     uint64_t handle;
+    int (*arena_free)(int64_t, size_t);   /* set: the direct memory is a window run lent by the guest (ops->dmem_alloc), given back through this (kept here: the ops may be gone by the final release) */
     bool retiring;              /* being given back: no new allocation */
     uint64_t idle_since_ms;     /* fully free since (0: in use) */
 };
@@ -445,6 +446,12 @@ static int ps5wl_venus_try_alloc_locked(size_t span, size_t alignment, struct ps
     return -ENOMEM;
 }
 
+/* Give a chunk's direct memory back after it was unmapped: an arena run to the arena (which never releases to the SDK), else the SDK. */
+static int ps5wl_venus_dmem_release(int (*arena_free)(int64_t, size_t), int64_t physical, size_t len)
+{
+    return arena_free ? arena_free(physical, len) : sceKernelReleaseDirectMemory(physical, len);
+}
+
 /* Where a further chunk of `len` bytes can come from: the top of the high free run above the guest donation, else the low range
  * above the RADV floor (the same rules prepare() applies to chunk 0).  The remaining direct memory is bounded by the budget
  * (RADV keeps its reserve); the SDK is the final judge. Grow mutex held, pool mutex NOT held. */
@@ -517,8 +524,17 @@ static int ps5wl_venus_grow(size_t span, size_t alignment)
     uint64_t handle = 0;
     size_t nodes = 2 * (len / PS5WL_VENUS_GRANULE) + 2;
     struct ps5wl_venus_block *blocks = calloc(nodes, sizeof(*blocks));
-    rc = blocks ? ps5wl_venus_find_site(len, &site) : -ENOMEM;
-    if (!rc) {
+    bool arena = false;
+    rc = blocks ? 0 : -ENOMEM;
+    if (!rc && ops->dmem_alloc) {                    /* guest RAM the guest lent first: it does not shrink the console's own direct memory */
+        int64_t dm = -1;
+        int arc = ops->dmem_alloc(len, PS5WL_VENUS_LEAF, &dm);
+        ps5wl_venus_pool.log("venus direct grow arena alloc size=%zu rc=%d dmem=0x%llx", len, arc, (unsigned long long)dm);
+        if (!arc && dm >= 0 && !(dm & (int64_t)(PS5WL_VENUS_LEAF - 1))) { physical = dm; arena = true; }
+        else if (!arc) ops->dmem_free(dm, len);
+    }
+    if (!rc && !arena) rc = ps5wl_venus_find_site(len, &site);
+    if (!rc && !arena) {
         rc = sceKernelAllocateDirectMemory(site, site + (int64_t)len, len, PS5WL_VENUS_LEAF, 12, &physical);
         ps5wl_venus_pool.log("venus direct grow alloc range=[0x%llx,0x%llx) size=%zu rc=0x%x pa=0x%llx",
                              (unsigned long long)site, (unsigned long long)(site + (int64_t)len), len, rc,
@@ -530,7 +546,7 @@ static int ps5wl_venus_grow(size_t span, size_t alignment)
         int mrc = sceKernelMapDirectMemory(&mapping, len, 0x03, 0, physical, PS5WL_VENUS_LEAF);
         if (mrc || !mapping || ((uintptr_t)mapping & (PS5WL_VENUS_LEAF - 1))) {
             if (mapping) sceKernelMunmap(mapping, len);
-            sceKernelReleaseDirectMemory(physical, len);
+            ps5wl_venus_dmem_release(arena ? ops->dmem_free : NULL, physical, len);
             rc = -ENOMEM;
         }
     }
@@ -539,7 +555,7 @@ static int ps5wl_venus_grow(size_t span, size_t alignment)
         if (rc || !handle) {
             ps5wl_venus_pool.log("venus direct grow export refused rc=%d", rc);
             sceKernelMunmap(mapping, len);
-            sceKernelReleaseDirectMemory(physical, len);
+            ps5wl_venus_dmem_release(arena ? ops->dmem_free : NULL, physical, len);
             rc = -ENOMEM;
         }
     }
@@ -552,14 +568,14 @@ static int ps5wl_venus_grow(size_t span, size_t alignment)
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
     struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[slot];
     *ck = (struct ps5wl_venus_chunk){
-        .address = mapping, .physical = physical, .length = len, .free_bytes = len,
+        .address = mapping, .physical = physical, .length = len, .free_bytes = len, .arena_free = arena ? ops->dmem_free : NULL,
         .first = 1, .unused = 2, .node_count = nodes, .blocks = blocks, .handle = handle,
         .idle_since_ms = 0,
     };
     blocks[1].span = len;
     ps5wl_venus_pool.grows++;
-    ps5wl_venus_pool.log("venus direct grew chunk=%u pa=0x%llx va=%p size=%zu handle=0x%llx chunks_bytes=%zu",
-                         slot, (unsigned long long)physical, mapping, len, (unsigned long long)handle, total + len);
+    ps5wl_venus_pool.log("venus direct grew chunk=%u %s pa=0x%llx va=%p size=%zu handle=0x%llx chunks_bytes=%zu",
+                         slot, arena ? "arena" : "sdk", (unsigned long long)physical, mapping, len, (unsigned long long)handle, total + len);
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
     return 0;
@@ -677,7 +693,7 @@ int ps5wl_venus_trim(uint64_t now_ms, bool force)
             int mrc = 0, drc = 0;
             if (!rc) {
                 mrc = sceKernelMunmap(ck->address, len);
-                if (!mrc) drc = sceKernelReleaseDirectMemory(ck->physical, len);
+                if (!mrc) drc = ps5wl_venus_dmem_release(ck->arena_free, ck->physical, len);
             }
             pthread_mutex_lock(&ps5wl_venus_pool.mutex);
             if (!rc && !mrc && !drc) {
@@ -726,7 +742,7 @@ int ps5wl_venus_release(bool guest_halted)
         if (!ck->blocks) continue;
         int mrc = sceKernelMunmap(ck->address, ck->length);
         if (mrc) { pthread_mutex_unlock(&ps5wl_venus_pool.mutex); pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex); return -EBUSY; }
-        int drc = sceKernelReleaseDirectMemory(ck->physical, ck->length);
+        int drc = ps5wl_venus_dmem_release(ck->arena_free, ck->physical, ck->length);
         if (drc) { ck->address = NULL; pthread_mutex_unlock(&ps5wl_venus_pool.mutex); pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex); return -EIO; }
         ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, ck->length);
         free(ck->blocks);

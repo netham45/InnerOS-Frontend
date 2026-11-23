@@ -1,0 +1,140 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-11-23 15:20:36.431652249 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-11-23 15:20:41.835252204 -0700
+@@ -324,6 +324,46 @@
+       fprintf(stderr, "radv/ps5 slow %s bytes=%" PRIu64 " ms=%" PRIu64 "\n", what, bytes, ns / UINT64_C(1000000));
+ }
+ 
++/* Direct memory from the GPU balloon first.  gpud (the process that hosts this DSO) exports ps5wl_radv_dmem_alloc / _free over its
++ * arena of guest RAM the Linux guest lent (virtio-balloon): the range is a direct-memory offset like any other, so it is mapped and
++ * freed the same way, but it costs the console's own direct memory nothing.  Absent (not gpud, no balloon in the core), refused (the
++ * guest cannot lend, the lent windows are fragmented) or dead (the guest halted) it is the SDK exactly as before.  Free: 0 = the
++ * arena took the range back (it lies in the guest donation and is never the SDK's to release), -ENOENT = not the arena's. */
++static int (*radv_ps5_dmem_alloc)(uint64_t bytes, uint64_t alignment, uint64_t *dmem);
++static int (*radv_ps5_dmem_free)(uint64_t dmem, uint64_t bytes);
++static once_flag radv_ps5_dmem_once = ONCE_FLAG_INIT;
++
++static void
++radv_ps5_dmem_lookup(void)
++{
++   radv_ps5_dmem_alloc = (int (*)(uint64_t, uint64_t, uint64_t *))dlsym(RTLD_DEFAULT, "ps5wl_radv_dmem_alloc");
++   radv_ps5_dmem_free = (int (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "ps5wl_radv_dmem_free");
++   if (!radv_ps5_dmem_alloc || !radv_ps5_dmem_free)
++      radv_ps5_dmem_alloc = NULL, radv_ps5_dmem_free = NULL;
++}
++
++static int32_t
++radv_ps5_direct_alloc(uint64_t bytes, uint64_t alignment, int64_t *physical)
++{
++   call_once(&radv_ps5_dmem_once, radv_ps5_dmem_lookup);
++   uint64_t dmem;
++   if (radv_ps5_dmem_alloc && radv_ps5_dmem_alloc(bytes, alignment, &dmem) == 0) {
++      *physical = (int64_t)dmem;
++      return 0;
++   }
++   return sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment, RADV_PS5_DIRECT_TYPE,
++                                        physical);
++}
++
++static void
++radv_ps5_direct_release(int64_t physical, uint64_t bytes)
++{
++   call_once(&radv_ps5_dmem_once, radv_ps5_dmem_lookup);
++   if (radv_ps5_dmem_free && radv_ps5_dmem_free((uint64_t)physical, bytes) == 0)
++      return;
++   sceKernelReleaseDirectMemory(physical, bytes);
++}
++
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+@@ -336,8 +376,7 @@
+ 
+    int64_t physical = -1;
+    const uint64_t alloc_started = os_time_get_nano();
+-   const int32_t allocated = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment,
+-                                                           RADV_PS5_DIRECT_TYPE, &physical);
++   const int32_t allocated = radv_ps5_direct_alloc(bytes, alignment, &physical);
+    radv_ps5_slow_call("alloc", bytes, alloc_started);
+    if (allocated != 0) {
+       radv_ps5_memory_fail("sceKernelAllocateDirectMemory(%" PRIu64 " bytes) failed: 0x%08x (pool %" PRId64
+@@ -390,7 +429,7 @@
+       if (result == 0 && address != NULL)
+          sceKernelMunmap(address, bytes);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+-      sceKernelReleaseDirectMemory(physical, bytes);
++      radv_ps5_direct_release(physical, bytes);
+       return false;
+    }
+ 
+@@ -434,13 +473,12 @@
+    const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
+    uint8_t *const at = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_REPLAY_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+    int64_t physical = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), span, RADV_PS5_LARGE_BYTES,
+-                                     RADV_PS5_DIRECT_TYPE, &physical) != 0) {
++   if (radv_ps5_direct_alloc(span, RADV_PS5_LARGE_BYTES, &physical) != 0) {
+       radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
+       return false;
+    }
+    if (!radv_ps5_map_fixed(at, span, physical)) {
+-      sceKernelReleaseDirectMemory(physical, span);
++      radv_ps5_direct_release(physical, span);
+       radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
+       return false;
+    }
+@@ -464,8 +502,7 @@
+    if (replay_va % alignment || !radv_ps5_window_contains(replay_va, bytes))
+       return false;
+    int64_t physical = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment, RADV_PS5_DIRECT_TYPE,
+-                                     &physical) != 0)
++   if (radv_ps5_direct_alloc(bytes, alignment, &physical) != 0)
+       return false;
+    void *const hint = (void *)(uintptr_t)replay_va;
+    void *address = hint;
+@@ -473,7 +510,7 @@
+    if (result != 0 || address != hint) {
+       if (result == 0 && address != NULL)
+          sceKernelMunmap(address, bytes);
+-      sceKernelReleaseDirectMemory(physical, bytes);
++      radv_ps5_direct_release(physical, bytes);
+       return false;
+    }
+    *out = (struct radv_ps5_memory){.cpu = address, .bytes = bytes, .physical = physical};
+@@ -507,8 +544,7 @@
+    }
+ 
+    int64_t physical = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment, RADV_PS5_DIRECT_TYPE,
+-                                     &physical) != 0) {
++   if (radv_ps5_direct_alloc(bytes, alignment, &physical) != 0) {
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       return false;
+    }
+@@ -521,7 +557,7 @@
+       if (result == 0 && address != NULL)
+          sceKernelMunmap(address, bytes);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+-      sceKernelReleaseDirectMemory(physical, bytes);
++      radv_ps5_direct_release(physical, bytes);
+       return false;
+    }
+ 
+@@ -687,7 +723,7 @@
+          fprintf(stderr, "radv/ps5: the window's replay range at %p could not be reserved again\n",
+                  (void *)memory->cpu);
+       radv_ps5_granules_give(&radv_ps5_window_replay, memory->granule, memory->granules);
+-      sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
++      radv_ps5_direct_release(memory->physical, memory->bytes);
+       *memory = (struct radv_ps5_memory){.physical = -1};
+       return;
+    }
+@@ -698,7 +734,7 @@
+               memory->bytes, (unsigned)unmapped);
+    radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
+    if (memory->physical >= 0)
+-      sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
++      radv_ps5_direct_release(memory->physical, memory->bytes);
+    radv_ps5_slow_call("free", memory->bytes, free_started);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }

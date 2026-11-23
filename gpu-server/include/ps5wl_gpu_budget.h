@@ -28,6 +28,8 @@ struct ps5wl_gpu_budget_snapshot {
     uint64_t direct_free_at_limit_bytes;
     uint64_t direct_limit_bytes;
     uint64_t direct_live_bytes;
+    uint64_t balloon_capacity_bytes; /* guest RAM the GPU balloon can still lend, on top of the SDK's direct memory (0: no balloon) */
+    uint64_t balloon_in_use_bytes;   /* part of direct_live_bytes that lives in balloon memory, not in the SDK's */
     uint64_t live[PS5WL_GPU_BUDGET_KIND_COUNT];
     uint64_t refused[PS5WL_GPU_BUDGET_KIND_COUNT];
     bool flexible_sample_valid;
@@ -45,6 +47,11 @@ int ps5wl_gpu_budget_configure(uint64_t flexible_delta_bytes,
                                uint64_t direct_reserve_bytes);
 int ps5wl_gpu_budget_direct_free(uint64_t direct_free_bytes,
                                  uint64_t tracked_at_query);
+/* The GPU balloon (guest RAM lent to the GPU): `capacity` is what it can lend in total, `in_use` the part of the direct live bytes that
+ * already sits in it.  Direct admission is then live <= SDK limit + capacity, where the SDK limit covers only the live bytes that are
+ * SDK memory (a balloon-backed byte does not raise the SDK's room).  (0, 0) = no balloon (the arena is dead or never started):
+ * the budget is the SDK's alone. Any thread; the diagnostics tick refreshes it. */
+void ps5wl_gpu_budget_set_balloon(uint64_t capacity, uint64_t in_use);
 /* Capture tracked flexible live immediately before beginning a VMMAP query;
  * allocations that race the query are charged as post-sample deltas. */
 uint64_t ps5wl_gpu_budget_flexible_live(void);

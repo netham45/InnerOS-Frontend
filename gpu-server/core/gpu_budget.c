@@ -94,7 +94,9 @@ ps5wl_gpu_budget_direct_free(uint64_t direct_free_bytes,
         pthread_mutex_unlock(&budget_lock);
         return EINVAL;
     }
-    uint64_t live = budget.direct_live_bytes;
+    /* bytes that live in the balloon are not SDK memory: they neither use the SDK's room nor widen it */
+    uint64_t live = budget.direct_live_bytes > budget.balloon_in_use_bytes ?
+        budget.direct_live_bytes - budget.balloon_in_use_bytes : 0;
     uint64_t reserve = budget.direct_reserve_bytes;
     uint64_t growth = live > tracked_at_query ? live - tracked_at_query : 0;
     uint64_t available = direct_free_bytes > growth ?
@@ -120,6 +122,15 @@ ps5wl_gpu_budget_direct_free(uint64_t direct_free_bytes,
     (void)limit;
 #endif
     return rc;
+}
+
+void
+ps5wl_gpu_budget_set_balloon(uint64_t capacity, uint64_t in_use)
+{
+    pthread_mutex_lock(&budget_lock);
+    budget.balloon_capacity_bytes = capacity;
+    budget.balloon_in_use_bytes = in_use > capacity ? capacity : in_use;
+    pthread_mutex_unlock(&budget_lock);
 }
 
 uint64_t
@@ -199,8 +210,11 @@ ps5wl_gpu_budget_reserve(unsigned kind, uint64_t bytes)
             bytes > budget.live[PS5WL_GPU_BUDGET_VENUS_POOL] - budget.live[kind])
             reason = "pool-slice";
     } else if (is_direct(kind)) {
-        if (budget.direct_live_bytes > budget.direct_limit_bytes ||
-            bytes > budget.direct_limit_bytes - budget.direct_live_bytes)
+        /* SDK limit plus what the balloon can lend; the SDK's limit applies to the live bytes that are SDK memory */
+        uint64_t limit = budget.direct_limit_bytes + budget.balloon_capacity_bytes;
+        if (limit < budget.direct_limit_bytes) limit = UINT64_MAX;
+        if (budget.direct_live_bytes > limit ||
+            bytes > limit - budget.direct_live_bytes)
             reason = "direct-live";
     } else if (is_flexible(kind)) {
         /* The window bounds what THIS policy charges (Venus SHM, virgl backing): tracked live + the request against

@@ -191,5 +191,39 @@ int main(void)
     for (unsigned kind = 1; kind < PS5WL_GPU_BUDGET_KIND_COUNT; ++kind)
         assert(snapshot.live[kind] == 0);
     assert(snapshot.refused[PS5WL_GPU_BUDGET_VENUS_SHM] >= N - 3);
+
+    /* The GPU balloon widens the direct admission by what it can lend, and balloon-backed live bytes do not count against the SDK's room.
+     * SDK: 2 GiB free above a 512 MiB reserve -> limit 1536 MiB (nothing live). */
+    assert(ps5wl_gpu_budget_direct_free(2048 * MIB, 0) == 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 1600 * MIB) == ENOMEM);        /* no balloon: the SDK alone */
+    ps5wl_gpu_budget_set_balloon(4096 * MIB, 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 1600 * MIB) == 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 4096 * MIB + 1536 * MIB - 1600 * MIB) == 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 1) == ENOMEM);                  /* SDK limit + balloon capacity */
+    ps5wl_gpu_budget_snapshot(&snapshot);
+    assert(snapshot.balloon_capacity_bytes == 4096 * MIB && snapshot.direct_live_bytes == 4096 * MIB + 1536 * MIB);
+    /* a re-sample while 4096 MiB of the live bytes sit in the balloon: the SDK room is what the SDK has left, not widened by them */
+    ps5wl_gpu_budget_set_balloon(4096 * MIB, 4096 * MIB);
+    assert(ps5wl_gpu_budget_direct_free(512 * MIB, 4096 * MIB + 1536 * MIB) == ENOSPC);       /* the SDK is at its reserve */
+    ps5wl_gpu_budget_snapshot(&snapshot);
+    assert(snapshot.direct_limit_bytes == 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 1) == ENOMEM);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_RADV_BO, 1536 * MIB);
+    ps5wl_gpu_budget_set_balloon(4096 * MIB, 3072 * MIB);
+    assert(ps5wl_gpu_budget_direct_free(2048 * MIB, 4096 * MIB) == 0);
+    ps5wl_gpu_budget_snapshot(&snapshot);
+    assert(snapshot.direct_limit_bytes == 1024 * MIB + 1536 * MIB);                         /* the 1024 MiB of SDK live bytes, not all 4096 */
+    ps5wl_gpu_budget_set_balloon(UINT64_MAX, 0);                                            /* a capacity that would wrap the sum */
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 1) == 0);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_RADV_BO, 1);
+    /* in_use is clamped to the capacity; a dead balloon (0, 0) returns to the SDK alone */
+    ps5wl_gpu_budget_set_balloon(100 * MIB, 500 * MIB);
+    ps5wl_gpu_budget_snapshot(&snapshot);
+    assert(snapshot.balloon_in_use_bytes == 100 * MIB);
+    ps5wl_gpu_budget_set_balloon(0, 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 2000 * MIB) == ENOMEM);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_RADV_BO, 4096 * MIB);
+    ps5wl_gpu_budget_snapshot(&snapshot);
+    assert(snapshot.direct_live_bytes == 0);
     return 0;
 }

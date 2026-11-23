@@ -164,6 +164,8 @@ if [[ $MODE == ps5 ]]; then
             [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
             args+=("-Ddonate_mib=$PS5WL_DONATE_MIB" "-Ddonate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}" "-Ddonate_c=$IN/app/ps5wl_donate.c")
         fi
+        # GPU balloon (needs a core with LKL_CTL_BALLOON; see compositor/meson.options): PS5WL_BALLOON=true, PS5WL_BALLOON_FLOOR_MIB=<guest free floor>.
+        args+=("-Dballoon=${PS5WL_BALLOON:-false}" "-Dballoon_floor_mib=${PS5WL_BALLOON_FLOOR_MIB:-2048}")
         OUT="$ROOT/build/ps5/compositor-session"
     fi
 else

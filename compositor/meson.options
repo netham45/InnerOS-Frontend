@@ -30,6 +30,10 @@ option('donate_adaptive', type: 'boolean', value: false,
   description: 'PS5 session GiB DMAP donor: probe available direct memory and retry smaller contiguous whole-GiB allocations down to one GiB; preserve compiled BOOT reserve')
 option('venus_direct_pool', type: 'boolean', value: false,
   description: 'PS5 session only: require core DMEMPOOL ABI and export a pre-donation physical pool for Venus host-visible allocations')
+option('balloon', type: 'boolean', value: false,
+  description: 'PS5 session only: GPU balloon. The core adds a virtio-balloon device; gpud/RADV/Venus draw direct memory from guest RAM the guest lends (virtio-balloon inflate) before the SDK; needs a core with LKL_CTL_BALLOON (an older core boots without it) and a RAM donation (-Ddonate_mib; a bigger donation = a bigger pool, the guest floor stays reserved)')
+option('balloon_floor_mib', type: 'integer', value: 2048, min: 512, max: 16384,
+  description: 'PS5 session with -Dballoon: guest free memory the core keeps while lending to the GPU (inflate stops below it, pressure deflates)')
 option('gpu_flexible_delta_mib', type: 'integer', value: 409, min: 1, max: 16384,
   description: 'PS5 native GPU flexible mapping growth window in MiB above the first own-PID VMMAP baseline (default: measured foreground free floor)')
 option('venus_pool_mib', type: 'integer', value: 512, min: 64, max: 4096,

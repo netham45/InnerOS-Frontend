@@ -169,6 +169,8 @@ if not meson.is_cross_build()
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: include_directories('dmem'), dependencies: threads), timeout: 60)
     test('ps5-venus-grow', executable('ps5-venus-grow-test', 'tests/ps5-venus-grow.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
+    test('ps5-venus-balloon', executable('ps5-venus-balloon-test', 'tests/ps5-venus-balloon.c',
+      c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: [inc, include_directories('vtest')], dependencies: threads))
     if get_option('mimalloc_source') != ''

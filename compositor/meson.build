@@ -109,7 +109,10 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_venus_alloc',
       '-Wl,--export-dynamic-symbol=ps5wl_venus_free',
       '-Wl,--export-dynamic-symbol=ps5wl_venus_ready',
-      '-Wl,--export-dynamic-symbol=ps5wl_scanout_wanted']
+      '-Wl,--export-dynamic-symbol=ps5wl_scanout_wanted',
+      # The PS5 RADV DSO draws its BOs from the GPU balloon through these (dlsym); absent they fall back to the SDK.
+      '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_alloc',
+      '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_free']
     if get_option('alloc_site_profile')
       kernel_copy_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc',
         '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=mmap',
@@ -142,6 +145,14 @@ if meson.is_cross_build()
         error('-Dvenus_direct_pool needs adaptive whole-GiB RAM donation')
       endif
       add_project_arguments('-DPS5WL_VENUS_DIRECT_POOL=1', language: 'c')
+    endif
+    if get_option('balloon')
+      if get_option('donate_mib') < 2048 or get_option('donate_extent_mib') != 1024
+        error('-Dballoon lends donated guest RAM to the GPU: it needs whole 1 GiB DMAP extents (-Ddonate_mib >= 2048, -Ddonate_extent_mib=1024)')
+      endif
+      add_project_arguments('-DPS5WL_BALLOON=1', '-DPS5WL_BALLOON_FLOOR_MIB=' + get_option('balloon_floor_mib').to_string(), language: 'c')
+      sources += ['src/session_ps5_balloon.c', '../gpu-server/dmem/ps5wl_dmem.c']
+      includes += include_directories('../gpu-server/dmem')
     endif
     if get_option('donate_mib') > 0
       if get_option('donate_c') == ''

@@ -67,6 +67,13 @@ int ps5wl_venus_release(bool guest_halted);
 struct ps5wl_venus_ops {
     int (*export_range)(void *address, size_t length, uint64_t *handle);
     int (*release_range)(uint64_t handle);
+    /* Optional (NULL = direct memory comes from the SDK only): the GPU balloon's arena.  dmem_alloc returns one physically contiguous run
+     * of `length` bytes (2 MiB aligned) of guest RAM the guest lent, as a direct-memory offset (0 or -errno; the pool then maps it with
+     * sceKernelMapDirectMemory exactly as an SDK-allocated range).  dmem_free gives such a run back after the pool unmapped it: 0 = consumed,
+     * never released to the SDK (it lies in the guest donation), -ENOENT = not the arena's.  A failed dmem_alloc falls back to the SDK
+     * path; chunk 0 (reserved before BOOT) is always SDK memory. */
+    int (*dmem_alloc)(size_t length, size_t alignment, int64_t *physical);
+    int (*dmem_free)(int64_t physical, size_t length);
 };
 void ps5wl_venus_set_ops(const struct ps5wl_venus_ops *ops);
 int ps5wl_venus_trim(uint64_t now_ms, bool force);

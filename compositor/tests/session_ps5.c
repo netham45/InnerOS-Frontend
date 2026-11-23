@@ -32,6 +32,9 @@
 #include "ps5wl_venus_direct.h"
 int ps5wl_session_venus_release(void);
 #endif
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+#include "session_ps5_balloon.h"
+#endif
 int ps5wl_session_boot_core(unsigned donated_mib);
 int ps5wl_boot_test_edges(int first, int second, off_t size);
 
@@ -203,6 +206,9 @@ void ps5wl_venus_set_ops(const struct ps5wl_venus_ops *ops) {
 	/* growth ops are installed once the pool is registered and removed before it is unregistered */
 	CHECK(ops == NULL ? fake_pool_registered : fake_pool_registered && ops->export_range && ops->release_range,
 			"growth ops follow register and precede unregister");
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	CHECK(ops == NULL || (ops->dmem_alloc && ops->dmem_free), "the Venus pool grows from the balloon arena");
+#endif
 	note(ops ? "VENUS_OPS_SET" : "VENUS_OPS_CLEAR");
 }
 int ps5wl_venus_trim(uint64_t now_ms, bool force) { (void)now_ms; (void)force; return 0; }
@@ -236,6 +242,7 @@ int ps5wl_venus_release(bool halted) {
 	return 0;
 }
 #endif
+
 
 /* ---- sce direct memory fake ---- */
 static int64_t next_phys = 0x100000000LL;
@@ -338,6 +345,46 @@ int ps5wl_session_rammap_finish(bool boot_failed) {
 	return fake_rammap_arm_rc;
 }
 static atomic_int slow_guest_spawn_ms, slow_guest_spawn_entered;
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+/* ---- fake LKL_CTL_BALLOON: just enough of the core's window table for the session wiring (the wire itself is tested by session-balloon-adapter.c) ---- */
+static unsigned balloon_epoch = 1, balloon_cfg_enable;
+static int balloon_cfg_seen, balloon_cfg_at_boot, balloon_no_device;
+static uint64_t balloon_cfg_floor, balloon_lent_mask;      /* bit w: window w (2 MiB) of guest RAM is lent */
+static unsigned balloon_queries;
+static int fake_balloon(struct lkl_ctl_balloon_args *a) {
+	unsigned w, n;
+	if (a->cmd == LKL_BALLOON_CONFIG) {
+		CHECK(core_state == LKL_STATE_NONE, "balloon CONFIG arrives before BOOT");
+		if (a->cfg_mask & LKL_BALLOON_C_ENABLE) balloon_cfg_enable = a->cfg_enable;
+		if (a->cfg_mask & LKL_BALLOON_C_FLOOR) balloon_cfg_floor = a->floor_bytes;
+		balloon_cfg_seen = 1;
+		a->epoch = balloon_epoch;
+		return 0;
+	}
+	a->epoch = balloon_epoch;
+	if (balloon_no_device) return -LKL_ENXIO;
+	if (a->epoch != balloon_epoch) return -LKL_ENOENT;
+	switch (a->cmd) {
+	case LKL_BALLOON_QUERY: balloon_queries++; a->reclaim_bytes = 0; a->nruns = 0; return 0;
+	case LKL_BALLOON_GET:
+		for (w = 1, n = 0; w < 64 && n * 2u * 1024 * 1024 < a->bytes && n < 8; w++) {
+			if (balloon_lent_mask & (1ull << w)) continue;
+			balloon_lent_mask |= 1ull << w; n++;
+			if (a->nruns && a->run[a->nruns - 1].off + a->run[a->nruns - 1].len == (uint64_t)w * (2u << 20))
+				a->run[a->nruns - 1].len += 2u << 20;
+			else { a->run[a->nruns].off = (uint64_t)w * (2u << 20); a->run[a->nruns].len = 2u << 20; a->run[a->nruns].pa = 0x7000000000ull + a->run[a->nruns].off; a->nruns++; }
+		}
+		a->bytes = (uint64_t)n * (2u << 20);
+		return n ? 0 : -LKL_EAGAIN;
+	case LKL_BALLOON_PUT:
+		for (n = 0; n < a->nruns; n++)
+			for (w = 0; w < a->run[n].len / (2u << 20); w++) balloon_lent_mask &= ~(1ull << (a->run[n].off / (2u << 20) + w));
+		return 0;
+	}
+	return -LKL_EINVAL;
+}
+#endif
+
 int ps5wl_core_ctl(unsigned op, void *args) {
 	switch (op) {
 	case LKL_CTL_RAM: {
@@ -366,6 +413,10 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		if (a->cmd == LKL_RAM_QUERY) { a->donated = donated_bytes; a->nruns = donated_runs; return 0; }
 		return -EINVAL;
 	}
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	case LKL_CTL_BALLOON:
+		return fake_balloon(args);
+#endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 	case LKL_CTL_DMEMPOOL: {
 		struct lkl_ctl_dmempool_args *a = args;
@@ -839,6 +890,9 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		struct lkl_ctl_boot_args *a = args;
 
 		note("BOOT");
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+		balloon_cfg_at_boot = balloon_cfg_seen;
+#endif
 		if (probe_during_boot) {
 			if (ps5wl_session_log_ready())
 				ps5wl_session_log_poll();
@@ -915,7 +969,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				return 0;
 			}
 			if (core_state == LKL_STATE_RUNNING && a->size == sizeof(*a) &&
-					(a->input_kind == LKL_INPUT_TOUCHPAD || a->input_kind == LKL_INPUT_GAMEPAD) &&
+					(a->input_kind == LKL_INPUT_TOUCHPAD || a->input_kind == LKL_INPUT_GAMEPAD || a->input_kind == LKL_INPUT_MOUSE) &&
 					a->input_n >= 1 && a->input_n <= LKL_INPUT_BATCH_MAX) {
 				pad_input_calls++;
 				note("PAD_INPUT");
@@ -947,6 +1001,10 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		if (halt_busy_remaining-- > 0)
 			return -EBUSY;
 		core_state = LKL_STATE_HALTED;
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+		balloon_epoch += 3;                  /* HALT: the core drops every lent window and the epoch changes */
+		balloon_lent_mask = 0;
+#endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 		fake_pool_core_drop = fake_pool_booted;
 #endif
@@ -1004,6 +1062,9 @@ static void reset(void) {
 	halt_busy_remaining = 0;
 	fake_rammap_arm_rc = rammap_begin_calls = rammap_arm_calls = 0;
 	done_called = false; done_clean = false; boot_ram_mib_seen = boot_gpu_flags_seen = 0;
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	balloon_cfg_enable = 0; balloon_cfg_seen = balloon_cfg_at_boot = balloon_no_device = 0; balloon_cfg_floor = 0; balloon_lent_mask = 0; balloon_queries = 0;
+#endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 	fake_pool_prepared = fake_pool_registered = fake_pool_exported = 0;
 	fake_pool_booted = fake_pool_drained = fake_pool_core_drop = fake_pool_refuse = 0;
@@ -1120,6 +1181,56 @@ int main(void) {
 	CHECK(ps5wl_session_venus_release() == 0 &&
 			strstr(trace, "VENUS_PHYS_RELEASE,") == NULL,
 			"fallback GPUD shutdown leaves no phantom SDK physical allocation");
+#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
+	/* GPU balloon: CONFIG (enable + contiguous, floor) arrives before BOOT; the arena starts after BOOT and serves gpud's RADV hook out of the donation. */
+	reset();
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "balloon guest starts");
+	CHECK(balloon_cfg_at_boot && balloon_cfg_enable == 3u && balloon_cfg_floor == (3072ull << 20), "balloon enabled, contiguous, the configured 3 GiB floor, before BOOT");
+	CHECK(ps5wl_balloon_active() && ps5wl_balloon_capacity() == (12288ull - 192 - 3072) * (1ull << 20), "arena active; capacity = guest RAM - floor");
+	{
+		uint64_t dmem = 0;
+		CHECK(ps5wl_radv_dmem_alloc(2u << 20, 2u << 20, &dmem) == 0 && dmem >= 0x100000000ull && dmem < 0x100000000ull + (1ull << 30),
+				"RADV's hook serves a range of the donation");
+		ps5wl_session_quit(s, false);
+		run_until_done(loop, 3000);
+		CHECK(done_called && done_clean, "balloon guest HALTs");
+		CHECK(!ps5wl_balloon_active() && ps5wl_balloon_capacity() == 0, "arena stopped after HALT");
+		CHECK(strstr(trace, "RAM_RETURN,") != NULL && strstr(trace, "RAM_RETURN,sce_release") == NULL && allocated_extents == 12,
+				"RAM_RETURN with a lent range still allocated: the donation is NOT released to the SDK");
+		CHECK(ps5wl_radv_dmem_free(dmem, 2u << 20) == 0, "gpud's later free of that range is consumed, not an SDK release");
+	}
+	ps5wl_session_destroy(s);
+	fake_pool_drained = 1;
+	(void)ps5wl_session_venus_release();
+	/* nothing allocated from the arena: RAM_RETURN releases as before */
+	reset();
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "second balloon guest starts");
+	ps5wl_session_quit(s, false);
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean && strstr(trace, "RAM_RETURN,sce_release") != NULL && allocated_extents == 0,
+			"no live lent range: the donation is released at RAM_RETURN");
+	ps5wl_session_destroy(s);
+	fake_pool_drained = 1;
+	(void)ps5wl_session_venus_release();
+	/* a core without a balloon device: the session still boots; the GPU has the SDK only */
+	reset();
+	balloon_no_device = 1;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "balloonless core boots");
+	CHECK(!ps5wl_balloon_active() && ps5wl_balloon_capacity() == 0, "no device: no balloon");
+	{
+		uint64_t dmem;
+		CHECK(ps5wl_radv_dmem_alloc(2u << 20, 2u << 20, &dmem) != 0, "no device: RADV's hook refuses (it uses the SDK)");
+	}
+	ps5wl_session_quit(s, false);
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean && strstr(trace, "RAM_RETURN,sce_release") != NULL, "no device: ordinary teardown");
+	ps5wl_session_destroy(s);
+	fake_pool_drained = 1;
+	(void)ps5wl_session_venus_release();
+#endif
 	unlink(img); rmdir(dir);
 	wl_event_loop_destroy(loop);
 	if (failures) { fprintf(stderr, "%d failures\n", failures); return 1; }
@@ -1517,6 +1628,9 @@ int main(void) {
 	CHECK(ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, 2) == 0 &&
 			ps5wl_session_post_input(LKL_INPUT_GAMEPAD, pad_ev, 1) == 0 &&
 			pad_input_calls == 2, "opt-in touchpad and gamepad events reach the core in bounded batches");
+	CHECK(ps5wl_session_post_input(LKL_INPUT_MOUSE, pad_ev, 1) == 0 && pad_input_calls == 3,
+			"the relative mouse's events reach the core like the touchpad's");
+	pad_input_calls = 2;
 	CHECK(ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, 0) == -EINVAL &&
 			ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, LKL_INPUT_BATCH_MAX + 1) == -EINVAL &&
 			ps5wl_session_post_input(LKL_INPUT_KEYBOARD, pad_ev, 1) == -EINVAL &&
