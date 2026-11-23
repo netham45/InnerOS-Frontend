@@ -27,7 +27,7 @@ static _Atomic int startup_state;
 static _Atomic long boot_begin_ms, last_guest_printk_ms;
 static atomic_bool boot_inflight;
 static _Atomic int boot_abort_state; /* 0 idle, 1 HALT running, 2 HALT finished */
-static unsigned char signal_stacks[4][65536];
+static unsigned char signal_stacks[5][65536];
 static struct wl_event_source *heartbeat_timer;
 static pthread_t main_thread;
 /* Only the main event-loop thread writes these. The sequence brackets the
@@ -206,7 +206,7 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
  close_video(); ps5_process_exit(128 + sig);
 }
 int ps5_safety_thread_stack(unsigned slot) {
- if (slot >= 4) return -1;
+ if (slot >= 5) return -1;    /* 0 main, 1 flip, 2 watchdog, 3 fault, 4 input reader */
  stack_t stack = { .ss_sp = signal_stacks[slot], .ss_size = sizeof(signal_stacks[slot]) };
  return sigaltstack(&stack, NULL);
 }
@@ -214,6 +214,7 @@ static void *watchdog(void *unused) {
  (void)unused; ps5_safety_thread_stack(2);
  long warned_heartbeat = 0;
  bool warned = false;
+ struct ps5wl_stall_track stall_track = {0};
  for (;;) {
   struct timespec pause = { .tv_nsec = 100000000 }; nanosleep(&pause, NULL);
   if (!atomic_load_explicit(&armed, memory_order_relaxed) &&
@@ -267,11 +268,28 @@ static void *watchdog(void *unused) {
    warned_heartbeat = heartbeat_ms;
    warned = true;
   }
-  int stalled = now - heartbeat_ms > 3000;
-  if (!stalled && (!end || now < end)) continue;
+  /* A stalled main loop is reported, never fatal (see safety_phase.h). */
+  long stall_ms = 0;
+  switch (ps5wl_safety_stall_step(&stall_track, now, heartbeat_ms, &stall_ms)) {
+  case PS5WL_STALL_BEGIN: case PS5WL_STALL_ONGOING: {
+   char line[128], *at = signal_text(line, "ps5wl WATCHDOG main-loop heartbeat stalled ms=");
+   at = marker_number(at, (unsigned long)stall_ms);
+   at = signal_text(at, " : not exiting, not closing VideoOut\n");
+   ps5log_emergency_write(line, (size_t)(at - line));
+   marker_warn(now, heartbeat_ms);
+   break; }
+  case PS5WL_STALL_RECOVERED: {
+   char line[96], *at = signal_text(line, "ps5wl WATCHDOG main loop recovered after stall ms=");
+   at = marker_number(at, (unsigned long)stall_ms);
+   *at++ = '\n';
+   ps5log_emergency_write(line, (size_t)(at - line));
+   break; }
+  default: break;
+  }
+  if (!end || now < end) continue;
   if (ps5wl_safety_defer_exit(&startup_state)) {
    static const char pending[] =
-    "ps5wl WATCHDOG startup deadline/stall: closing VideoOut; deferring exit until BOOT worker returns\n";
+    "ps5wl WATCHDOG startup deadline: closing VideoOut; deferring exit until BOOT worker returns\n";
    ps5log_emergency_write(pending, sizeof(pending)-1);
    close_video();
    atomic_store_explicit(&armed, false, memory_order_release);
@@ -279,11 +297,9 @@ static void *watchdog(void *unused) {
   }
   /* The one-second marker may predate a callback transition. Snapshot the
    * exact main-loop phase once more at the point of the fatal decision. */
-  if (stalled) marker_warn(now, heartbeat_ms);
-  static const char stall[] = "ps5wl WATCHDOG main-loop heartbeat stalled >3s; closing VideoOut\n";
   static const char limit[] = "ps5wl WATCHDOG phase/validation hard deadline; closing VideoOut\n";
-  ps5log_emergency_write(stalled ? stall : limit, stalled ? sizeof(stall)-1 : sizeof(limit)-1);
-  close_video(); ps5_process_exit(stalled ? 124 : 0);
+  ps5log_emergency_write(limit, sizeof(limit)-1);
+  close_video(); ps5_process_exit(0);
  }
 }
 static int tick(void *data) {

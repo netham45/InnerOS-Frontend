@@ -38,4 +38,34 @@ static inline long ps5wl_safety_phase_until(long now_ms, unsigned timeout_ms,
     return until;
 }
 
+/* A stalled event-loop heartbeat (>3 s: a blocked SDK call, a long synchronous phase) is reported with its phase and
+ * duration and the run continues: the process never exits for it.  Exiting a bound controller runs the core's power-cut
+ * and HALT path, which can wait forever and once wedged the console.  begin / ongoing (every 10 s) / recovered. */
+enum ps5wl_stall_event { PS5WL_STALL_NONE, PS5WL_STALL_BEGIN, PS5WL_STALL_ONGOING, PS5WL_STALL_RECOVERED };
+struct ps5wl_stall_track {
+    bool stalled;
+    long stalled_heartbeat_ms;   /* the last heartbeat before the stall: a new value means the loop is back */
+    long next_report_ms;
+};
+static inline enum ps5wl_stall_event ps5wl_safety_stall_step(struct ps5wl_stall_track *t, long now_ms, long heartbeat_ms,
+                                                             long *duration_ms) {
+    if (!t->stalled) {
+        if (now_ms - heartbeat_ms <= 3000) return PS5WL_STALL_NONE;
+        t->stalled = true;
+        t->stalled_heartbeat_ms = heartbeat_ms;
+        t->next_report_ms = now_ms + 10000;
+        *duration_ms = now_ms - heartbeat_ms;
+        return PS5WL_STALL_BEGIN;
+    }
+    if (heartbeat_ms != t->stalled_heartbeat_ms) {
+        t->stalled = false;
+        *duration_ms = heartbeat_ms - t->stalled_heartbeat_ms;
+        return PS5WL_STALL_RECOVERED;
+    }
+    if (now_ms < t->next_report_ms) return PS5WL_STALL_NONE;
+    t->next_report_ms = now_ms + 10000;
+    *duration_ms = now_ms - heartbeat_ms;
+    return PS5WL_STALL_ONGOING;
+}
+
 #endif

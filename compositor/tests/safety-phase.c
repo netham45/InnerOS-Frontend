@@ -28,5 +28,19 @@ int main(void) {
     assert(!ps5wl_safety_defer_exit(&state));
     puts("PASS startup deadline defers process exit until worker completion");
     puts("PASS cold-boot phase cannot outlive validation deadline");
+    /* A blocked main loop (R19: Sony HID poll for >3 s) is reported and survived, never an exit. */
+    struct ps5wl_stall_track t = {0};
+    long d = -1;
+    assert(ps5wl_safety_stall_step(&t, 5000, 4000, &d) == PS5WL_STALL_NONE);          /* 1 s old: normal jitter */
+    assert(ps5wl_safety_stall_step(&t, 7000, 4000, &d) == PS5WL_STALL_NONE);          /* exactly 3 s: not yet */
+    assert(ps5wl_safety_stall_step(&t, 7100, 4000, &d) == PS5WL_STALL_BEGIN && d == 3100);
+    assert(ps5wl_safety_stall_step(&t, 8000, 4000, &d) == PS5WL_STALL_NONE);          /* quiet between reports */
+    assert(ps5wl_safety_stall_step(&t, 17100, 4000, &d) == PS5WL_STALL_ONGOING && d == 13100);
+    assert(ps5wl_safety_stall_step(&t, 18000, 4000, &d) == PS5WL_STALL_NONE);
+    assert(ps5wl_safety_stall_step(&t, 34000, 4000, &d) == PS5WL_STALL_ONGOING && d == 30000);
+    assert(ps5wl_safety_stall_step(&t, 34100, 34050, &d) == PS5WL_STALL_RECOVERED && d == 30050);   /* heartbeat advanced */
+    assert(ps5wl_safety_stall_step(&t, 34200, 34150, &d) == PS5WL_STALL_NONE);
+    assert(ps5wl_safety_stall_step(&t, 40000, 34150, &d) == PS5WL_STALL_BEGIN);       /* a second stall is reported afresh */
+    puts("PASS a stalled main-loop heartbeat is reported (begin/10 s/recovered) and never terminates the process");
     return 0;
 }

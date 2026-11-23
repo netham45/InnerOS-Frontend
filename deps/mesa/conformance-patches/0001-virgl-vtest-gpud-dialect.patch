@@ -1,0 +1,103 @@
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c	2026-08-05 15:14:26.000000000 -0600
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c	2026-11-23 05:10:14.105282251 -0700
+@@ -226,6 +226,20 @@
+    if (vws->protocol_version == 1)
+       vws->protocol_version = 0;
+ 
++   /* ps5wl gpud dialect (test client only): gpud speaks protocol 4 with
++    * CONTEXT_INIT/GET_CAPSET and its own CREATE_GLOBAL resource command, and
++    * moves every transfer over the socket (legacy TRANSFER_GET/PUT with
++    * stride).  The winsys therefore behaves as protocol 0 above this layer. */
++   if (os_get_option("VTEST_GPUD_DIALECT") && vws->protocol_version == 4) {
++      uint32_t hdr[VTEST_HDR_SIZE], capset = 2; /* VIRGL_CAPSET_VIRGL2, what the guest uses */
++      hdr[VTEST_CMD_LEN] = VCMD_CONTEXT_INIT_SIZE;
++      hdr[VTEST_CMD_ID] = VCMD_CONTEXT_INIT;
++      virgl_block_write(vws->sock_fd, hdr, sizeof(hdr));
++      virgl_block_write(vws->sock_fd, &capset, sizeof(capset));
++      vws->gpud_dialect = true;
++      vws->protocol_version = 0;
++   }
++
+    return 0;
+ }
+ 
+@@ -236,6 +250,33 @@
+    uint32_t resp_buf[VTEST_HDR_SIZE];
+    uint32_t caps_size = sizeof(struct virgl_caps_v2);
+    int ret;
++
++   if (vws->gpud_dialect) {
++      uint32_t req[VTEST_HDR_SIZE + VCMD_GET_CAPSET_SIZE], hdr[VTEST_HDR_SIZE], valid;
++      uint32_t words, want = sizeof(struct virgl_caps_v2), got;
++      req[VTEST_CMD_LEN] = VCMD_GET_CAPSET_SIZE;
++      req[VTEST_CMD_ID] = VCMD_GET_CAPSET;
++      req[2 + VCMD_GET_CAPSET_ID] = 2;
++      req[2 + VCMD_GET_CAPSET_VERSION] = 0;
++      virgl_block_write(vws->sock_fd, req, sizeof(req));
++      virgl_block_read(vws->sock_fd, hdr, sizeof(hdr));
++      assert(hdr[VTEST_CMD_ID] == VCMD_GET_CAPSET);
++      virgl_block_read(vws->sock_fd, &valid, sizeof(valid));
++      words = hdr[VTEST_CMD_LEN] - 1;
++      if (!valid)
++         return -1;
++      memset(&caps->caps, 0, sizeof(caps->caps));
++      got = words * 4 < want ? words * 4 : want;
++      virgl_block_read(vws->sock_fd, &caps->caps, got);
++      for (uint32_t left = words * 4 - got; left;) {
++         char drop[256];
++         uint32_t n = left < sizeof(drop) ? left : sizeof(drop);
++         virgl_block_read(vws->sock_fd, drop, n);
++         left -= n;
++      }
++      return 0;
++   }
++
+    get_caps_buf[VTEST_CMD_LEN] = 0;
+    get_caps_buf[VTEST_CMD_ID] = VCMD_GET_CAPS2;
+    get_caps_buf[VTEST_CMD_LEN + 2] = 0;
+@@ -355,6 +396,25 @@
+ {
+    uint32_t res_create_buf[VCMD_RES_CREATE_SIZE], vtest_hdr[VTEST_HDR_SIZE];
+ 
++   if (vws->gpud_dialect) {
++      /* CREATE_GLOBAL: [id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags] -> [status] */
++      uint32_t global[11] = { handle, target, format, bind, width, height, depth,
++                              array_size, last_level, nr_samples, 0 };
++      uint32_t status;
++      vtest_hdr[VTEST_CMD_LEN] = 11;
++      vtest_hdr[VTEST_CMD_ID] = VCMD_RESOURCE_CREATE_GLOBAL;
++      virgl_block_write(vws->sock_fd, &vtest_hdr, sizeof(vtest_hdr));
++      virgl_block_write(vws->sock_fd, global, sizeof(global));
++      virgl_block_read(vws->sock_fd, vtest_hdr, sizeof(vtest_hdr));
++      virgl_block_read(vws->sock_fd, &status, sizeof(status));
++      if (status) {
++         fprintf(stderr, "gpud CREATE_GLOBAL refused: %u (id %u target %u format %u %ux%ux%u)\n",
++                 status, handle, target, format, width, height, depth);
++         return 0;
++      }
++      return handle;
++   }
++
+    if (vws->protocol_version >= 2)
+       return virgl_vtest_send_resource_create2(vws, handle, target, format,
+                                                bind, width, height, depth,
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h	2026-08-05 15:14:26.000000000 -0600
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h	2026-11-23 04:46:04.106317858 -0700
+@@ -51,6 +51,7 @@
+ 
+    int32_t blob_id;
+    unsigned protocol_version;
++   bool gpud_dialect; /* ps5wl gpud wire (VTEST_GPUD_DIALECT) */
+ };
+ 
+ struct virgl_hw_res {
+--- a/src/virtio/vtest/vtest_protocol.h	2026-08-05 15:14:26.000000000 -0600
++++ b/src/virtio/vtest/vtest_protocol.h	2026-11-23 04:45:57.050317914 -0700
+@@ -70,6 +70,7 @@
+ #define VCMD_GET_PARAM 15
+ #define VCMD_GET_CAPSET 16
+ #define VCMD_CONTEXT_INIT 17
++#define VCMD_RESOURCE_CREATE_GLOBAL 0x102
+ #define VCMD_RESOURCE_CREATE_BLOB 18
+ #define VCMD_SYNC_CREATE 19
+ #define VCMD_SYNC_UNREF 20

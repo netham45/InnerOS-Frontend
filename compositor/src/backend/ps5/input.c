@@ -14,15 +14,36 @@
 #endif
 #include "power.h"
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+/* The Sony HID calls (sceMouseRead, sceKeyboardReadState, scePadReadState, sceUserService/SystemService queries) can block
+ * for seconds: on R19 one did, for >3 s, inside the main loop, and presentation stalled with it.  With PS5WL_INPUT_THREAD=1
+ * (the console build) a reader thread owns every SDK call and publishes snapshots; the compositor loop only ever consumes
+ * them.  PS5WL_INPUT_THREAD=0 samples inside the poll timer (the lock-step host test of the mapping logic). */
+#ifndef PS5WL_INPUT_THREAD
+#define PS5WL_INPUT_THREAD 1
+#endif
 #ifndef PS5WL_INPUT_CORRELATION
 #define PS5WL_INPUT_CORRELATION 0
 #endif
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
+/* What one SDK sampling pass observed (reader side), and what the loop consumes (see PS5WL_INPUT_THREAD). */
+struct input_snap {
+ bool valid;                     /* at least one sampling pass is folded in */
+ bool foreground;
+ bool kb_read, kb_valid;         /* keyboard read attempted / returned a trustworthy sample */
+ const char *kb_source;
+ int kb_count; uint32_t kb_mods;
+ bool kb_next[256];
+ bool mouse_have;                /* the mouse was read (even with no records) */
+ int dx, dy, wheel, tilt;
+ uint32_t mouse_next; bool mouse_next_set;
+ bool pad_have; struct ps5_pad_data pad;
+};
 struct ps5_input {
  struct wlr_backend *backend;
  struct wl_display *display;
@@ -31,14 +52,22 @@ struct ps5_input {
  struct wlr_pointer mouse, pad_pointer;
  int keyboard_fd, mouse_fd, pad_fd, user;
  uint32_t own_app_id;
- bool foreground;
+ bool foreground;       /* the loop's view */
+ bool sdk_foreground;   /* the sampler's view (reader-owned) */
  bool keys[256];
  uint32_t mouse_buttons, pad_buttons;
  struct ps5wl_pad_state pad_state;
  bool guest_active;
  int guest_error;
  struct ps5_pad_data previous_pad;
- unsigned polls;
+ unsigned polls;       /* reader-owned: foreground / open cadence */
+#if PS5WL_INPUT_THREAD
+ pthread_t thread;
+ pthread_mutex_t mu;
+ pthread_cond_t exited;
+ bool stop, thread_started, thread_exited;
+ struct input_snap shared;       /* accumulated by the reader since the loop last consumed it */
+#endif
 #if PS5WL_PROFILE
  struct gpud_profile input_profile;
 #endif
@@ -177,12 +206,10 @@ static void hid_edge(void *data, unsigned usage, uint16_t code, bool down, bool 
 #endif
  if (send) key(&log->in->keyboard, code, down);
 }
-static int poll_input(void *data) {
- PS5_SAFETY_MARK_CALLBACK("ps5_input_poll");
- struct ps5_input *in = data;
-#if PS5WL_PROFILE
- const struct gpud_profile_stamp profile_start = gpud_profile_now();
-#endif
+/* SDK side: may block for seconds; touches no wlroots object and no compositor hook. */
+static void sample_devices(struct ps5_input *in, struct input_snap *snap) {
+ memset(snap, 0, sizeof(*snap));
+ snap->valid = true;
 #if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
  /* One host clock sample labels both SDK reads in this poll. SDK timestamps
   * are logged separately: their units/epoch need not match this clock. */
@@ -191,33 +218,120 @@ static int poll_input(void *data) {
  if (in->polls % 250 == 0 && in->own_app_id) {
   int big_app = sceSystemServiceGetAppIdOfRunningBigApp();
   bool foreground = big_app > 0 && (uint32_t)big_app == in->own_app_id;
-  if (in->foreground != foreground)
+  if (in->sdk_foreground != foreground)
    ps5log("input foreground=%u big_app=%#x own_app=%#x", foreground, big_app, in->own_app_id);
-  in->foreground = foreground;
+  in->sdk_foreground = foreground;
  }
+ snap->foreground = in->sdk_foreground;
  if (in->polls++ % 1250 == 0) open_devices(in);
- bool next[256] = {0};
- struct hid_log hid = { .in = in, .source = in->foreground ? "unopened" : "background" };
- if (in->keyboard_fd >= 0 && in->foreground) {
+ snap->kb_source = snap->foreground ? "unopened" : "background";
+ if (in->keyboard_fd >= 0 && snap->foreground) {
   unsigned char state[96] = {0};
   int rc = sceKeyboardReadState(in->keyboard_fd, state);
-  hid.source = rc != 0 ? "read-error" : state[16] ? "sample" : "disconnected";
+  snap->kb_read = true;
+  snap->kb_source = rc != 0 ? "read-error" : state[16] ? "sample" : "disconnected";
   if (rc == 0 && state[16]) {
-   hid.count = i32(state + 20);
-   hid.mods = u32(state + 28);
-   int count = hid.count;
+   snap->kb_valid = true;
+   snap->kb_count = i32(state + 20);
+   snap->kb_mods = u32(state + 28);
+   int count = snap->kb_count;
    if (count < 0) count = 0;
    if (count > 16) count = 16;
    for (int i = 0; i < count; ++i) {
     uint16_t usage;
     memcpy(&usage, state + 32 + i * 2, 2);
-    if (usage < 256 && usage > 3) next[usage] = true;
+    if (usage < 256 && usage > 3) snap->kb_next[usage] = true;
    }
-   for (int i = 0; i < 8; ++i) next[224 + i] = (hid.mods & (1u << i)) != 0;
+   for (int i = 0; i < 8; ++i) snap->kb_next[224 + i] = (snap->kb_mods & (1u << i)) != 0;
   }
   /* Failed reads, disconnection, or foreground loss have no trustworthy
    * held state. Release once; a valid foreground poll restores physical keys. */
  }
+ if (!snap->foreground) return;
+ if (in->mouse_fd >= 0) {
+  unsigned char records[64 * 40] = {0};
+  int count = sceMouseRead(in->mouse_fd, records, 64);
+  if (count > 64) count = 64;
+  uint64_t newest = 0;
+  snap->mouse_have = true;
+#if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
+  uint32_t trace_buttons = 0;     /* diagnostics only: the loop owns the real button state */
+  for (int i = 0; i < count; ++i) {
+   const unsigned char *r = records + i * 40;
+   if (!r[8]) continue;
+   const int32_t mx = i32(r + 16), my = i32(r + 20);
+   const int32_t mw = i32(r + 24), mt = i32(r + 28);
+   const uint32_t mb = u32(r + 12) & 7;
+   if (mx || my || mw || mt || mb != trace_buttons)
+    ps5log("input-corr mouse poll_ns=%llu sdk_ts=%llu record=%d/%d dx=%d dy=%d wheel=%d tilt=%d buttons=%#x",
+     (unsigned long long)trace_poll_ns, (unsigned long long)u64(r),
+     i, count, mx, my, mw, mt, mb);
+   trace_buttons = mb;
+  }
+#endif
+  for (int i = 0; i < count; ++i) {
+   const unsigned char *r = records + i * 40;
+   if (!r[8]) { if (u64(r) >= newest) { newest = u64(r); snap->mouse_next = 0; snap->mouse_next_set = true; } continue; }
+   snap->dx += i32(r + 16); snap->dy += i32(r + 20); snap->wheel += i32(r + 24); snap->tilt += i32(r + 28);
+   if (u64(r) >= newest) { newest = u64(r); snap->mouse_next = u32(r + 12) & 7; snap->mouse_next_set = true; }
+  }
+ }
+ if (in->pad_fd >= 0 && scePadReadState(in->pad_fd, &snap->pad) == 0) {
+  snap->pad_have = true;
+#if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
+  ps5log("input-corr pad poll_ns=%llu sdk_ts=%llu connected=%u fingers=%u",
+   (unsigned long long)trace_poll_ns, (unsigned long long)snap->pad.timestamp, snap->pad.connected, snap->pad.touch.fingers);
+#endif
+ }
+}
+#if PS5WL_INPUT_THREAD
+/* Fold one sampling pass into what the loop has not consumed yet: mouse motion adds up, the newest button state, keyboard
+ * state and pad sample win. */
+static void snap_merge(struct input_snap *acc, const struct input_snap *n) {
+ acc->valid = true;
+ acc->foreground = n->foreground;
+ acc->kb_read = n->kb_read; acc->kb_valid = n->kb_valid; acc->kb_source = n->kb_source;
+ acc->kb_count = n->kb_count; acc->kb_mods = n->kb_mods;
+ memcpy(acc->kb_next, n->kb_next, sizeof(acc->kb_next));
+ if (n->mouse_have) {
+  acc->mouse_have = true;
+  acc->dx += n->dx; acc->dy += n->dy; acc->wheel += n->wheel; acc->tilt += n->tilt;
+  if (n->mouse_next_set) { acc->mouse_next = n->mouse_next; acc->mouse_next_set = true; }
+ }
+ if (n->pad_have) { acc->pad_have = true; acc->pad = n->pad; }
+}
+static void *reader_main(void *arg) {
+ struct ps5_input *in = arg;
+ ps5_safety_thread_stack(4);
+ for (;;) {
+  struct input_snap snap;
+  pthread_mutex_lock(&in->mu);
+  bool stop = in->stop;
+  pthread_mutex_unlock(&in->mu);
+  if (stop) break;
+  sample_devices(in, &snap);          /* the only place an SDK call can block */
+  pthread_mutex_lock(&in->mu);
+  snap_merge(&in->shared, &snap);
+  pthread_mutex_unlock(&in->mu);
+  const struct timespec pause = { .tv_nsec = 4000000 };
+  nanosleep(&pause, NULL);
+ }
+ pthread_mutex_lock(&in->mu);
+ in->thread_exited = true;
+ pthread_cond_broadcast(&in->exited);
+ pthread_mutex_unlock(&in->mu);
+ return NULL;
+}
+#endif
+/* Compositor loop side: the original per-poll processing, fed by one snapshot. */
+static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) {
+#if PS5WL_PROFILE
+ const struct gpud_profile_stamp profile_start = gpud_profile_now();
+#endif
+ in->foreground = snap->foreground;
+ bool next[256] = {0};
+ struct hid_log hid = { .in = in, .source = snap->kb_source, .count = snap->kb_count, .mods = snap->kb_mods };
+ if (snap->kb_valid) memcpy(next, snap->kb_next, sizeof(next));
  /* Preserve observed raw HID usages; invalid-sample releases are labeled
   * separately so they cannot be mistaken for physical HID release evidence.
   * PrintScreen remains usage 70 / KEY_SYSRQ. */
@@ -236,43 +350,20 @@ static int poll_input(void *data) {
   memset(&in->previous_pad, 0, sizeof(in->previous_pad));
   goto done;
  }
- if (in->mouse_fd >= 0) {
-  unsigned char records[64 * 40] = {0};
-  int count = sceMouseRead(in->mouse_fd, records, 64);
-  if (count > 64) count = 64;
-  int dx = 0, dy = 0, wheel = 0, tilt = 0; uint32_t next = in->mouse_buttons; uint64_t newest = 0;
-#if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
-  uint32_t trace_buttons = in->mouse_buttons;
-  for (int i = 0; i < count; ++i) {
-   const unsigned char *r = records + i * 40;
-   if (!r[8]) continue;
-   const int32_t mx = i32(r + 16), my = i32(r + 20);
-   const int32_t mw = i32(r + 24), mt = i32(r + 28);
-   const uint32_t mb = u32(r + 12) & 7;
-   if (mx || my || mw || mt || mb != trace_buttons)
-    ps5log("input-corr mouse poll_ns=%llu sdk_ts=%llu record=%d/%d dx=%d dy=%d wheel=%d tilt=%d buttons=%#x",
-     (unsigned long long)trace_poll_ns, (unsigned long long)u64(r),
-     i, count, mx, my, mw, mt, mb);
-   trace_buttons = mb;
-  }
-#endif
-  for (int i = 0; i < count; ++i) {
-   const unsigned char *r = records + i * 40;
-   if (!r[8]) { if (u64(r) >= newest) { newest = u64(r); next = 0; } continue; }
-   dx += i32(r + 16); dy += i32(r + 20); wheel += i32(r + 24); tilt += i32(r + 28);
-   if (u64(r) >= newest) { newest = u64(r); next = u32(r + 12) & 7; }
-  }
+ if (snap->mouse_have) {
+  const int dx = snap->dx, dy = snap->dy, wheel = snap->wheel, tilt = snap->tilt;
+  const uint32_t next_buttons = snap->mouse_next_set ? snap->mouse_next : in->mouse_buttons;
   motion(&in->mouse, dx, dy); axis(&in->mouse, -wheel * 15, false, true);
   axis(&in->mouse, tilt * 15, true, true);
-  buttons(&in->mouse, in->mouse_buttons, next); in->mouse_buttons = next;
+  buttons(&in->mouse, in->mouse_buttons, next_buttons); in->mouse_buttons = next_buttons;
 #if PS5WL_LOG_VERBOSE
   if (dx || dy || wheel || tilt) ps5log("input mouse dx=%d dy=%d wheel=%d tilt=%d", dx, dy, wheel, tilt);
 #endif
   wl_signal_emit_mutable(&in->mouse.events.frame, &in->mouse);
  }
- if (in->pad_fd >= 0) {
-  struct ps5_pad_data pad = {0};
-  if (scePadReadState(in->pad_fd, &pad) == 0) {
+ if (snap->pad_have) {
+  struct ps5_pad_data pad = snap->pad;
+  {
    if (!pad.connected) {
     pad.buttons = 0;
     pad.lx = pad.ly = pad.rx = pad.ry = 128;
@@ -292,8 +383,8 @@ static int poll_input(void *data) {
    const bool guest = !modal && hooks.guest_ready && hooks.guest_ready(hooks.data);
 #if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
    if (pad.touch.fingers || in->previous_pad.touch.fingers)
-    ps5log("input-corr pad poll_ns=%llu sdk_ts=%llu connected=%u guest=%u modal=%u fingers=%u t0=%u,%u,%u t1=%u,%u,%u",
-     (unsigned long long)trace_poll_ns, (unsigned long long)pad.timestamp,
+    ps5log("input-corr pad applied sdk_ts=%llu connected=%u guest=%u modal=%u fingers=%u t0=%u,%u,%u t1=%u,%u,%u",
+     (unsigned long long)pad.timestamp,
      pad.connected, guest, modal, pad.touch.fingers,
      pad.touch.touch[0].finger, pad.touch.touch[0].x, pad.touch.touch[0].y,
      pad.touch.touch[1].finger, pad.touch.touch[1].x, pad.touch.touch[1].y);
@@ -311,13 +402,7 @@ static int poll_input(void *data) {
     if (edge & 0x4000) { key(&in->pad_keyboard, 28, true); key(&in->pad_keyboard, 28, false); }   /* Cross: Enter */
     if (edge & 0x2000) { key(&in->pad_keyboard, 1, true); key(&in->pad_keyboard, 1, false); }     /* Circle: Escape */
     in->previous_pad = pad;
-    wl_event_source_timer_update(in->timer, 4);
-#if PS5WL_PROFILE
-    const struct gpud_profile_stamp profile_end = gpud_profile_now();
-    gpud_profile_add(&in->input_profile, GPUD_POLL, profile_start, profile_end);
-    gpud_profile_report(&in->input_profile, profile_end.wall_ns, 0);
-#endif
-    return 0;
+    goto done;
    }
    /* A no-core standalone compositor may still use the touch surface as its
     * pointer. Never synthesize mouse motion, scrolling or clicks from sticks,
@@ -359,6 +444,20 @@ done: ;
  gpud_profile_add(&in->input_profile, GPUD_POLL, profile_start, profile_end);
  gpud_profile_report(&in->input_profile, profile_end.wall_ns, 0);
 #endif
+}
+static int poll_input(void *data) {
+ PS5_SAFETY_MARK_CALLBACK("ps5_input_poll");
+ struct ps5_input *in = data;
+ struct input_snap snap;
+#if PS5WL_INPUT_THREAD
+ pthread_mutex_lock(&in->mu);
+ snap = in->shared;
+ memset(&in->shared, 0, sizeof(in->shared));
+ pthread_mutex_unlock(&in->mu);
+#else
+ sample_devices(in, &snap);
+#endif
+ if (snap.valid) apply_snapshot(in, &snap);
  wl_event_source_timer_update(in->timer, 4);
  return 0;
 }
@@ -368,7 +467,7 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
  in->keyboard_fd = in->mouse_fd = in->pad_fd = -1; in->user = 0xff;
  struct ps5_app_info app = {0};
  if (!sceKernelGetAppInfo(getpid(), &app)) in->own_app_id = app.app_id;
- in->foreground = true;
+ in->foreground = in->sdk_foreground = true;
 #if PS5WL_PROFILE
  static const char *const reasons[] = { "input-poll", "other", "other" };
  gpud_profile_init_reasons(&in->input_profile, "ps5wl-main-input", reasons);
@@ -386,6 +485,9 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
  wlr_pointer_init(&in->mouse, &pointer_impl, "PS5 USB/Bluetooth mouse");
  wlr_pointer_init(&in->pad_pointer, &pointer_impl, "PS5 DualSense pointer");
  in->timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), poll_input, in);
+#if PS5WL_INPUT_THREAD
+ pthread_mutex_init(&in->mu, NULL); pthread_cond_init(&in->exited, NULL);
+#endif
  if (!in->timer) { ps5_input_destroy(in); return NULL; }
  return in;
 }
@@ -395,11 +497,28 @@ void ps5_input_start(struct ps5_input *in) {
  wl_signal_emit_mutable(&in->backend->events.new_input, &in->mouse.base);
  wl_signal_emit_mutable(&in->backend->events.new_input, &in->pad_pointer.base);
  ps5log("input enumerated keyboard mouse DualSense-keyboard DualSense-pointer poll=250Hz");
+#if PS5WL_INPUT_THREAD
+ if (pthread_create(&in->thread, NULL, reader_main, in)) ps5log("input reader thread failed: SDK input unavailable");
+ else { in->thread_started = true; pthread_detach(in->thread); ps5log("input reader thread started (SDK HID calls off the main loop)"); }
+#endif
  wl_event_source_timer_update(in->timer, 4);
 }
 void ps5_input_destroy(struct ps5_input *in) {
  if (!in) return;
  if (in->timer) wl_event_source_remove(in->timer);
+#if PS5WL_INPUT_THREAD
+ if (in->thread_started) {
+  /* Never wait on a blocked SDK call: give the reader a second to notice the stop flag, otherwise leave it (and the
+   * state it reads) alone rather than freeing memory under it. */
+  struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 1;
+  pthread_mutex_lock(&in->mu);
+  in->stop = true;
+  while (!in->thread_exited && pthread_cond_timedwait(&in->exited, &in->mu, &until) == 0) {}
+  bool exited = in->thread_exited;
+  pthread_mutex_unlock(&in->mu);
+  if (!exited) { ps5log("input reader thread blocked in an SDK call at shutdown; leaving it"); return; }
+ }
+#endif
  if (in->keyboard_fd >= 0) sceKeyboardClose(in->keyboard_fd);
  if (in->mouse_fd >= 0) sceMouseClose(in->mouse_fd);
  if (in->pad_fd >= 0) scePadClose(in->pad_fd);

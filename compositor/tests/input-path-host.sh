@@ -7,7 +7,7 @@ P=$ROOT/build/host/sysroot
 T=$ROOT/build/host-tests/input
 mkdir -p "$T"
 export PKG_CONFIG_PATH=$P/lib/pkgconfig:$P/share/pkgconfig
-clang -g -O1 -fsanitize=address,undefined -DWLR_USE_UNSTABLE -D_GNU_SOURCE -DPS5WL_PS5=1 \
+clang -g -O1 -fsanitize=address,undefined -DWLR_USE_UNSTABLE -D_GNU_SOURCE -DPS5WL_PS5=1 -DPS5WL_INPUT_THREAD=0 \
     -I"$ROOT/compositor/src/backend/ps5" -I"$ROOT/compositor/src" -I"$ROOT/common/ps5log" \
     -I"$P/include" -I"$P/include/wlroots-0.20" $(pkg-config --cflags pixman-1 xkbcommon wayland-server) \
     "$ROOT/compositor/tests/input-path-host.c" "$ROOT/compositor/src/backend/ps5/input.c" "$ROOT/compositor/src/backend/ps5/pad_events.c" \
