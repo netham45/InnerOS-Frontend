@@ -1,0 +1,21 @@
+--- a/src/vrend/vrend_shader.c	2026-11-23 06:24:19.042397928 -0700
++++ b/src/vrend/vrend_shader.c	2026-11-23 06:24:19.042397928 -0700
+@@ -3355,11 +3355,14 @@
+    bool has_bias = strbuf_get_len (&bias_buf) != 0;
+    bool has_offset = strbuf_get_len (&offset_buf) != 0;
+    // EXT_texture_shadow_lod defines a few more functions handling bias
+-   /* On desktop GL textureGrad / textureGradOffset of the shadow array and cube samplers are core (GLSL 4.00): the extension is
+-    * needed for bias and explicit LOD only.  Requiring it for gradients made hosts without GL_EXT_texture_shadow_lod (Zink)
+-    * fail the whole shader ("extension unsupported": dead context) for ES3 textureGrad on sampler2DArrayShadow. */
++   /* The extension adds shadow-array / cube lookups with a bias or explicit LOD.  On desktop GL the compare operand of
++    * texture(samplerCubeArrayShadow), textureGather(...Shadow) and the gradients of textureGrad(...Shadow) are core
++    * (GLSL 4.00): those opcodes only fill the bias slot with the compare value / gradient and must not require the extension
++    * (Zink has none: the shader failed to compile and the context died). */
+    if (has_bias &&
+-       (ctx->cfg->use_gles || inst->Instruction.Opcode != TGSI_OPCODE_TXD) &&
++       (ctx->cfg->use_gles || inst->Instruction.Opcode == TGSI_OPCODE_TXB ||
++        inst->Instruction.Opcode == TGSI_OPCODE_TXB2 || inst->Instruction.Opcode == TGSI_OPCODE_TXL ||
++        inst->Instruction.Opcode == TGSI_OPCODE_TXL2) &&
+        (inst->Texture.Texture == TGSI_TEXTURE_SHADOW2D_ARRAY ||
+         inst->Texture.Texture == TGSI_TEXTURE_SHADOWCUBE ||
+         inst->Texture.Texture == TGSI_TEXTURE_SHADOWCUBE_ARRAY))

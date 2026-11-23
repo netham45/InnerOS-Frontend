@@ -5,6 +5,8 @@
 
 MODE   gles-direct  GLES client (deqp-gles*) on Mesa Zink over lavapipe, no gpud (baseline)
        gles-gpud    GLES client on Mesa virgl (vtest winsys, gpud dialect) -> gpud-host -> vrend -> Zink -> lavapipe
+                    (--inplace: the console's route: gpud-host-inplace, resource backing = a shared "guest RAM" file attached with
+                    ATTACH_RUNS, transfers = TRANSFER3D over that backing, no socket copies)
        vk-direct    deqp-vk on lavapipe directly (baseline)
        vk-gpud      deqp-vk on the Venus ICD over the vtest socket -> gpud-host -> vkr -> lavapipe
 SUITE  gles2 | gles3 | gles31 | egl | vk
@@ -27,6 +29,8 @@ VKLOADER = C / 'vkloader'    # a copy of the host's libvulkan.so.1: env/run's co
 LVP_ICD = ROOT / 'build/mesa/host-lavapipe/sysroot/share/vulkan/icd.d/lvp_icd.x86_64.json'
 VENUS_ICD = ROOT / 'build/host/venus/share/vulkan/icd.d/virtio_icd.x86_64.json'
 GPUD = Path(os.environ.get('GPUD_HOST', ROOT / 'build/gpud/host-virgl/gpud-host'))
+GPUD_INPLACE = Path(os.environ.get('GPUD_INPLACE', ROOT / 'build/gpud/host-virgl-inplace-logfwd/gpud-host-inplace'))
+GUEST_RAM_BYTES = 6 << 30    # sparse file: only touched pages cost anything
 
 SUITES = {
     'gles2':  (BUILD / 'modules/gles2/deqp-gles2',   CTS / 'external/openglcts/data/gl_cts/data/mustpass/gles/aosp_mustpass/main/gles2-main.txt'),
@@ -71,9 +75,10 @@ def server_env(base):
 
 class Server:
     """One gpud-host per worker (own sockets), restarted if it dies."""
-    def __init__(self, work, log):
-        self.work, self.log, self.proc = Path(work), log, None
+    def __init__(self, work, log, inplace=False):
+        self.work, self.log, self.proc, self.inplace = Path(work), log, None, inplace
         self.vt = self.work / 'vtest'
+        self.guest_ram = self.work / 'guest-ram'
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -82,19 +87,30 @@ class Server:
         self.stop()
         for p in (self.vt, self.work / 'render'):
             p.unlink(missing_ok=True)
-        self.proc = subprocess.Popen([str(GPUD), str(self.vt), str(self.work / 'render')], env=server_env(os.environ),
+        cmd = [str(GPUD), str(self.vt), str(self.work / 'render')]
+        if self.inplace:
+            with open(self.guest_ram, 'wb') as f:      # fresh zeroed "guest RAM" per server start
+                f.truncate(GUEST_RAM_BYTES)
+            cmd = [str(GPUD_INPLACE)] + cmd[1:] + [str(self.guest_ram)]
+        mark = self.log.tell()
+        self.proc = subprocess.Popen(cmd, env=server_env(os.environ),
                                      stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
         end = time.monotonic() + 30
         while time.monotonic() < end:
             if self.proc.poll() is not None:
                 raise RuntimeError('gpud-host exited at start')
             try:      # NOT a connect probe: a client that connects and leaves breaks gpud's first context
-                if stat.S_ISSOCK(os.stat(self.vt).st_mode):
+                if stat.S_ISSOCK(os.stat(self.vt).st_mode) and (not self.inplace or self.armed(mark)):
                     return
             except OSError:
                 pass
             time.sleep(.05)
-        raise RuntimeError('gpud-host did not open its socket')
+        raise RuntimeError('gpud-host did not open its socket' + (' / arm RAMMAP' if self.inplace else ''))
+
+    def armed(self, mark):
+        with open(self.log.name, 'rb') as f:
+            f.seek(mark)
+            return b'gpud inplace ready' in f.read()
 
     def stop(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -116,6 +132,8 @@ def client_env(mode, server):
         env['LD_LIBRARY_PATH'] = ':'.join(libdirs(ZINK) + [str(VKLOADER), str(SYSROOT_LIB), str(DRM_LIB)])
     elif mode == 'gles-gpud':
         env.update(LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='virpipe', VTEST_GPUD_DIALECT='1', VTEST_SOCKET_NAME=str(server.vt))
+        if server.inplace:
+            env['VTEST_GPUD_GUEST_RAM'] = str(server.guest_ram)
         env['LD_LIBRARY_PATH'] = ':'.join(libdirs(VIRGL) + [str(SYSROOT_LIB), str(DRM_LIB)])
     elif mode == 'vk-direct':
         env['VK_ICD_FILENAMES'] = str(LVP_ICD)
@@ -152,7 +170,7 @@ def parse_qpa(path):
 
 
 def deqp_args(suite, mode, caselist, qpa):
-    a = [f'--deqp-caselist-file={caselist}', f'--deqp-log-filename={qpa}', '--deqp-log-images=disable',
+    a = [f'--deqp-caselist-file={caselist}', f'--deqp-log-filename={qpa}', '--deqp-log-images=' + ('enable' if os.environ.get('DEQP_LOG_IMAGES') else 'disable'),
          '--deqp-log-shader-sources=disable', '--deqp-watchdog=disable', '--deqp-crashhandler=enable']
     if suite != 'vk':
         a += ['--deqp-surface-width=256', '--deqp-surface-height=256', '--deqp-surface-type=fbo', '--deqp-visibility=hidden',
@@ -193,7 +211,7 @@ def worker(args, wid, queue, lock, results, total):
     wdir = Path(args.out) / f'w{wid}'
     wdir.mkdir(parents=True, exist_ok=True)
     gpud = args.mode.endswith('gpud')
-    server = Server(wdir, open(wdir / 'gpud.log', 'ab')) if gpud else None
+    server = Server(wdir, open(wdir / 'gpud.log', 'ab'), args.inplace and args.mode == 'gles-gpud') if gpud else None
     idx = 0
     while True:
         with lock:
@@ -234,6 +252,7 @@ def main():
     ap.add_argument('--timeout', type=int, default=60, help='seconds a case may stay silent before it is killed as Timeout')
     ap.add_argument('--out', required=True)
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--inplace', action='store_true', help='gles-gpud on the console route (gpud-host-inplace, ATTACH_RUNS backing, TRANSFER3D)')
     ap.add_argument('--resume', action='store_true', help='skip cases already in OUT/results.jsonl')
     args = ap.parse_args()
     if (args.mode.startswith('vk')) != (args.suite == 'vk'):

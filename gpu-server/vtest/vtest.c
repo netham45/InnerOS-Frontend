@@ -129,7 +129,7 @@ static void ps5log(const char *fmt, ...)
 #endif
 #if PS5WL_GPUD_LOG_FWD
 #include "gpud_tsprobe.h"
-#if !defined(PS5WL_PS5)
+#if !defined(PS5WL_PS5) && !defined(PS5WL_GPUD_INPLACE_TEST) /* the in-place test build defines ps5log above */
 #include <stdarg.h>
 /* Native hosts have no ps5log: the log-forwarding diagnostics (refusal / transfer / post-mortem lines) print to stderr. */
 __attribute__((weak)) void ps5log(const char *fmt, ...)
@@ -391,7 +391,9 @@ struct virgl_resource {
     ino_t venus_ino;
     uint64_t venus_size;
 };
-struct virgl_ref { struct virgl_ref *next; struct virgl_resource *resource; };
+/* A connection's reference to a resource; doubly linked and found by id through the connection's hash (virgl_owned), so UNREF and
+ * teardown cost the same with one resource or thirty thousand. */
+struct virgl_ref { struct virgl_ref *next, *prev; struct virgl_resource *resource; };
 #endif
 #ifdef PS5WL_PS5
 struct ps5wl_dmem_blob_reply {
@@ -2192,9 +2194,14 @@ static bool virgl_release_blob(struct virgl_resource *resource, bool core_unmapp
     return quarantine;
 }
 
-static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
+static struct virgl_ref *virgl_owned_ref(struct client *c, uint32_t id)
 {
     return c->virgl_owned ? util_hash_table_get(c->virgl_owned, virgl_key(id)) : NULL;
+}
+static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
+{
+    struct virgl_ref *ref = virgl_owned_ref(c, id);
+    return ref ? ref->resource : NULL;
 }
 #ifdef PS5WL_GPUD_INPLACE
 /* Called with virgl_lock. Partial chunks consume only bounded metadata, not
@@ -2321,9 +2328,9 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
 {
     struct virgl_resource *resource = ref->resource;
     pthread_mutex_lock(&virgl_mirror_lock);
-    struct virgl_ref **at = &c->virgl_refs;
-    while (*at != ref) at = &(*at)->next;
-    *at = ref->next;
+    if (ref->prev) ref->prev->next = ref->next;
+    else c->virgl_refs = ref->next;
+    if (ref->next) ref->next->prev = ref->prev;
     bool last = !--resource->references;
     pthread_mutex_unlock(&virgl_mirror_lock);
 #if PS5WL_GPUD_LOG_FWD
@@ -2513,11 +2520,13 @@ static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
     struct virgl_ref *ref = malloc(sizeof(*ref));
     if (!ref) return ENOMEM;
     ref->resource = resource;
-    if (util_hash_table_set(c->virgl_owned, virgl_key(resource->id), resource) != PIPE_OK) {
+    if (util_hash_table_set(c->virgl_owned, virgl_key(resource->id), ref) != PIPE_OK) {
         free(ref); return ENOMEM;
     }
     pthread_mutex_lock(&virgl_mirror_lock);
+    ref->prev = NULL;
     ref->next = c->virgl_refs;
+    if (ref->next) ref->next->prev = ref;
     c->virgl_refs = ref;
     resource->references++;
     c->resources++;
@@ -4188,11 +4197,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (c->virgl_ctx) {
             if (n != 1 || !virgl_owned(c, p[0])) return false;
             virgl_begin();
-            for (struct virgl_ref *ref = c->virgl_refs; ref; ref = ref->next)
-                if (ref->resource->id == p[0]) {
-                    virgl_drop_ref(c, ref, true); /* core unmaps before UNREF */
-                    break;
-                }
+            struct virgl_ref *ref = virgl_owned_ref(c, p[0]);
+            if (ref) virgl_drop_ref(c, ref, true); /* core unmaps before UNREF */
             virgl_end();
             return true;
         }
