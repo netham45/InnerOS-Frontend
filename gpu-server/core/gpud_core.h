@@ -1,5 +1,6 @@
 #ifndef PS5WL_GPUD_CORE_H
 #define PS5WL_GPUD_CORE_H
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +18,8 @@ struct gpud_core_memory_snapshot gpud_core_memory_snapshot(void);
 bool gpud_core_memory_try_snapshot(struct gpud_core_memory_snapshot *snapshot);
 uint32_t gpud_core_context_create(const char *name, gpud_retire_fn, void *opaque);
 void gpud_core_context_destroy(uint32_t ctx);
+/* The thread holding the Venus core lock (vkr submits, fences, blobs, imports run under it), since when (CLOCK_MONOTONIC ms) and in which call; false when free. */
+bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what);
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t bytes);
 bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence);
 /* An owned SHM descriptor on legacy paths; PS5-only -2 denotes a direct-pool

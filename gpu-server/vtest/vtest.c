@@ -161,6 +161,15 @@ __attribute__((weak)) void ps5log(const char *fmt, ...)
 #ifndef PS5WL_GPUD_SUBMIT_PC_PROFILE
 #define PS5WL_GPUD_SUBMIT_PC_PROFILE 0
 #endif
+/* The same opt-in (GPU_SUBMIT_PC_PROFILE=1, default off) selects the stall sampler instead of the bare PC histogram: it names where a worker
+ * stalled in one request, and the holder of a global lock, are blocked (rip, frames, stack scan resolved with dladdr): gpud_stall_sample.h.
+ * Both use SIGUSR1, so only one is installed. */
+#ifndef PS5WL_GPUD_STALL_SAMPLE
+#define PS5WL_GPUD_STALL_SAMPLE PS5WL_GPUD_SUBMIT_PC_PROFILE
+#endif
+#if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+#include "gpud_stall_sample.h"
+#endif
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && ((defined(PS5WL_PS5) && defined(PS5WL_GPUD)) || defined(PS5WL_GPUD_SUBMIT_PC_PROFILE_TEST))
 #define GPUD_SUBMIT_PC_CAP 32u
 struct gpud_submit_pc_request {
@@ -408,6 +417,11 @@ struct gpud_worker_watch {
     atomic_uint phase, cmd, ctx;
     atomic_uint_fast64_t phase_ms, reported_ms;
     struct gpud_pending_watch pending;           /* watchdog thread only */
+#if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_GPUD)
+    pthread_t thread;                            /* the worker, valid while thread_set */
+    atomic_bool thread_set;
+    uint64_t sampled_ms;                         /* watchdog thread only: last stall sample of this worker */
+#endif
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && defined(PS5WL_GPUD)
     struct gpud_submit_pc_slot submit_pc;
 #endif
@@ -1568,11 +1582,150 @@ static void gpud_worker_phase(struct client *c, unsigned phase, uint32_t cmd)
     atomic_store(&watch->phase_ms, now_ms());
     atomic_store(&watch->phase, phase);
 }
+#if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+/* Called by the watchdog once a second.  A worker inside one request (receiving it or executing it) for GPUD_STALL_SAMPLE_MS, and a thread that
+ * has held virgl_lock or the Venus core lock that long, are interrupted once for their registers and stack (gpud_stall_sample.h) and logged:
+ * who holds the lock, in which request, and where in the code it is blocked.  Each target is sampled at most every 5 s. */
+static struct gss_request stall_request;     /* watchdog thread only */
+static uint64_t stall_lock_sampled_ms[2], stall_sweep_ms;
+
+/* Threads that are not request workers but can hold things up (the Venus ring workers and monitors register themselves, see gpud_thread_register). */
+#define STALL_THREADS 64u
+static struct { pthread_t thread; char name[24]; bool used; } stall_threads[STALL_THREADS];
+static pthread_mutex_t stall_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+void gpud_thread_register(const char *name)
+{
+    pthread_mutex_lock(&stall_threads_lock);
+    for (unsigned i = 0; i < STALL_THREADS; i++)
+        if (!stall_threads[i].used) {
+            stall_threads[i].used = true;
+            stall_threads[i].thread = pthread_self();
+            snprintf(stall_threads[i].name, sizeof(stall_threads[i].name), "%s", name);
+            break;
+        }
+    pthread_mutex_unlock(&stall_threads_lock);
+}
+void gpud_thread_unregister(void)
+{
+    pthread_mutex_lock(&stall_threads_lock);
+    for (unsigned i = 0; i < STALL_THREADS; i++)
+        if (stall_threads[i].used && pthread_equal(stall_threads[i].thread, pthread_self())) stall_threads[i].used = false;
+    pthread_mutex_unlock(&stall_threads_lock);
+}
+
+static const struct gpud_worker_watch *stall_worker_of(pthread_t thread)
+{
+    for (unsigned i = 0; i < MAX_CLIENTS; i++)
+        if (atomic_load(&worker_watch[i].thread_set) && pthread_equal(worker_watch[i].thread, thread))
+            return &worker_watch[i];
+    return NULL;
+}
+static void stall_log_sample(const char *who, pthread_t thread)
+{
+    if (!gss_sample(thread, &stall_request, 200)) {
+        ps5log("gpud stall-sample %s: no registers (signal not handled within 200 ms)", who);
+        return;
+    }
+    char head[720], scan[900];
+    gss_format(&stall_request, head, sizeof(head), scan, sizeof(scan));
+    ps5log("gpud stall-sample %s %s", who, head);
+    ps5log("gpud stall-sample %s %s", who, scan);
+}
+static void stall_describe(char *out, size_t size, pthread_t thread)
+{
+    const struct gpud_worker_watch *w = stall_worker_of(thread);
+    if (w)
+        snprintf(out, size, "worker fd=%d ctx=%u cmd=%u phase=%u", atomic_load(&w->fd), atomic_load(&w->ctx),
+                 atomic_load(&w->cmd), atomic_load(&w->phase));
+    else
+        snprintf(out, size, "thread that is not a request worker (retire/sync/accept/cleanup/venus)");
+}
+static void gpud_stall_scan(uint64_t now)
+{
+    bool triggered = false;
+    for (unsigned i = 0; i < MAX_CLIENTS; i++) {
+        struct gpud_worker_watch *w = &worker_watch[i];
+        if (!atomic_load(&w->active) || !atomic_load(&w->thread_set)) continue;
+        const unsigned phase = atomic_load(&w->phase);
+        if (phase != GPUD_WORKER_RECV && phase != GPUD_WORKER_COMMAND) continue;
+        const uint64_t started = atomic_load(&w->phase_ms);
+        if (!started || now < started || now - started < GPUD_STALL_SAMPLE_MS || (w->sampled_ms && now - w->sampled_ms < 5000)) continue;
+        w->sampled_ms = now;
+        triggered = true;
+        char who[160];
+        snprintf(who, sizeof(who), "worker fd=%d ctx=%u cmd=%u phase=%u age_ms=%llu", atomic_load(&w->fd), atomic_load(&w->ctx),
+                 atomic_load(&w->cmd), phase, (unsigned long long)(now - started));
+        stall_log_sample(who, w->thread);
+    }
+    pthread_t owner;
+    uint64_t since;
+    unsigned waiting;
+    const char *what;
+    char holder[160], who[320];
+    if (gpud_fair_owner(&virgl_lock, &owner, &since, &waiting) && now >= since && now - since >= GPUD_STALL_SAMPLE_MS &&
+        (!stall_lock_sampled_ms[0] || now - stall_lock_sampled_ms[0] >= 5000)) {
+        stall_lock_sampled_ms[0] = now;
+        triggered = true;
+        stall_describe(holder, sizeof(holder), owner);
+        snprintf(who, sizeof(who), "virgl_lock held_ms=%llu waiting=%u holder=%s", (unsigned long long)(now - since), waiting, holder);
+        pthread_t again;
+        uint64_t since_again;
+        unsigned w2;
+        if (gpud_fair_owner(&virgl_lock, &again, &since_again, &w2) && since_again == since && pthread_equal(again, owner))
+            stall_log_sample(who, owner);
+    }
+    if (gpud_core_lock_owner(&owner, &since, &what) && now >= since && now - since >= GPUD_STALL_SAMPLE_MS &&
+        (!stall_lock_sampled_ms[1] || now - stall_lock_sampled_ms[1] >= 5000)) {
+        stall_lock_sampled_ms[1] = now;
+        triggered = true;
+        stall_describe(holder, sizeof(holder), owner);
+        snprintf(who, sizeof(who), "venus_core_lock held_ms=%llu in=%s holder=%s", (unsigned long long)(now - since), what, holder);
+        pthread_t again;
+        uint64_t since_again;
+        const char *what_again;
+        if (gpud_core_lock_owner(&again, &since_again, &what_again) && since_again == since && pthread_equal(again, owner))
+            stall_log_sample(who, owner);
+    }
+    /* Something is stalled: look at every thread that is registered (Venus ring workers, ring monitors) and every other worker, once per 10 s,
+     * to see what the rest of gpud is doing meanwhile (a global allocator or VM lock would show them all blocked in the same call). */
+    if (triggered && (!stall_sweep_ms || now - stall_sweep_ms >= 10000)) {
+        stall_sweep_ms = now;
+        for (unsigned i = 0; i < STALL_THREADS; i++) {
+            pthread_t t;
+            char name[24];
+            pthread_mutex_lock(&stall_threads_lock);
+            const bool used = stall_threads[i].used;
+            t = stall_threads[i].thread;
+            snprintf(name, sizeof(name), "%s", stall_threads[i].name);
+            pthread_mutex_unlock(&stall_threads_lock);
+            if (!used) continue;
+            char who[80];
+            snprintf(who, sizeof(who), "sweep thread=%s", name);
+            stall_log_sample(who, t);
+        }
+        for (unsigned i = 0; i < MAX_CLIENTS; i++) {
+            struct gpud_worker_watch *w = &worker_watch[i];
+            if (!atomic_load(&w->active) || !atomic_load(&w->thread_set) || w->sampled_ms == now) continue;
+            char who[120];
+            snprintf(who, sizeof(who), "sweep worker fd=%d ctx=%u cmd=%u phase=%u", atomic_load(&w->fd), atomic_load(&w->ctx),
+                     atomic_load(&w->cmd), atomic_load(&w->phase));
+            stall_log_sample(who, w->thread);
+        }
+    }
+}
+#endif
+#if !(PS5WL_GPUD_STALL_SAMPLE) && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+void gpud_thread_register(const char *name) { (void)name; }
+void gpud_thread_unregister(void) {}
+#endif
 /* Fixed slots live for the server's lifetime. The watcher never locks a
  * client registry, a client mutex or vrend: a renderer stall stays visible. */
 static void gpud_watch_workers(void)
 {
     uint64_t now = now_ms();
+#if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+    gpud_stall_scan(now);
+#endif
     for (unsigned i = 0; i < MAX_CLIENTS; i++) {
         struct gpud_worker_watch *watch = &worker_watch[i];
         if (!atomic_load(&watch->active)) continue;
@@ -2016,6 +2169,9 @@ static bool virgl_initialize(void)
                 virgl_ready = atomic_load(&virgl_poll_fd) >= 0 && virgl_cache_capsets();
                 if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
                 else {
+#if PS5WL_GPUD_SLOW_REQUEST
+                    virgl_renderer_submit_stats_enable(1);     /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail) */
+#endif
 #if PS5WL_GPUD_LOG_FWD
                     /* what the live GPU clock does (counter bits, GL_TIMESTAMP, glQueryCounter) */
                     struct gpud_ts_result ts_probe;
@@ -3480,6 +3636,28 @@ int ps5wl_gpud_require_virgl(void)
 #endif
 }
 #ifdef PS5WL_GPUD
+#if PS5WL_GPUD_SLOW_REQUEST
+static uint64_t slow_now_ns(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+/* A SUBMIT_CMD2 that held the renderer for 250 ms or more: how much of it was shader compiles, program links, and draws (a draw is where
+ * Zink builds the pipeline it needs), so a stall can be told from one program that is slow to compile from many that are not. */
+static void slow_submit_detail(const struct client *c, uint32_t words, uint64_t wall_ns)
+{
+    struct virgl_submit_stats st;
+    virgl_renderer_submit_stats_take(&st);
+    if (wall_ns < 250000000ull) return;
+    ps5log("gpud vtest slow-submit ctx=%u words=%u wall_ms=%llu shaders=%llu/%llu ms links=%llu/%llu ms draws=%llu/%llu ms slow_draws(>=1ms)=%llu/%llu ms max_draw_ms=%llu",
+           c->ctx, words, (unsigned long long)(wall_ns / 1000000u),
+           (unsigned long long)st.shader_n, (unsigned long long)(st.shader_ns / 1000000u),
+           (unsigned long long)st.link_n, (unsigned long long)(st.link_ns / 1000000u),
+           (unsigned long long)st.draw_n, (unsigned long long)(st.draw_ns / 1000000u),
+           (unsigned long long)st.slow_draw_n, (unsigned long long)(st.slow_draw_ns / 1000000u),
+           (unsigned long long)(st.max_draw_ns / 1000000u));
+}
+#endif
 static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 {
     if (!c->virgl_ctx || !n || p[0] > (n - 1) / 8) return false;
@@ -3507,7 +3685,15 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         struct gpud_submit_pc_request pc_request;
         bool sample = b[2] && gpud_submit_pc_begin(&c->watch->submit_pc, &pc_request);
 #endif
+#if PS5WL_GPUD_SLOW_REQUEST
+        struct virgl_submit_stats stats_before;
+        virgl_renderer_submit_stats_take(&stats_before);     /* counters of earlier calls on this thread are not this submit's */
+        const uint64_t submit_t0 = slow_now_ns();
+#endif
         int renderer_rc = b[2] ? virgl_renderer_submit_cmd(&p[b[1]], c->virgl_ctx, b[2]) : 0;
+#if PS5WL_GPUD_SLOW_REQUEST
+        slow_submit_detail(c, b[2], slow_now_ns() - submit_t0);
+#endif
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && defined(PS5WL_PS5)
         if (sample) gpud_submit_pc_end(&c->watch->submit_pc, &pc_request,
                                         c->virgl_ctx, p[b[1]]);
@@ -4173,6 +4359,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 static void *client_main(void *opaque)
 {
     struct client *c = opaque;
+#if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+    c->watch->thread = pthread_self();
+    atomic_store(&c->watch->thread_set, true);
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST
     struct slow_request slow = {0};
     uint32_t request_cmd = 0;
@@ -4538,6 +4728,9 @@ static void *client_main(void *opaque)
                atomic_load(&c->watch->phase),
                (unsigned long long)atomic_load(&c->watch->phase_ms),
                close_reason, close_detail);
+#if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_GPUD)
+    atomic_store(&c->watch->thread_set, false);
+#endif
     atomic_store(&c->watch->active, false);
 #endif
     pthread_mutex_lock(&clients_lock);
@@ -4885,7 +5078,13 @@ int gpud_vtest_start(const char *path)
     pthread_mutex_lock(&clients_lock);
     accept_done = false;
     pthread_mutex_unlock(&clients_lock);
-#if PS5WL_GPUD_SUBMIT_PC_PROFILE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+#if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+    if (!gss_install())
+        ps5log("gpud stall-sample disabled: SIGUSR1 consumer, blocked mask or sigaction failure");
+    else
+        ps5log("gpud stall-sample enabled: SIGUSR1, a worker blocked >=%u ms in one request or a global lock held that long is sampled (rip, frames, stack scan)", GPUD_STALL_SAMPLE_MS);
+#endif
+#if PS5WL_GPUD_SUBMIT_PC_PROFILE && !PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     if (!gpud_submit_pc_install())
         ps5log("gpud submit-pc disabled: SIGUSR1 consumer, blocked mask or sigaction failure");
     else

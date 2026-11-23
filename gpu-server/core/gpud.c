@@ -28,6 +28,49 @@
 struct resource { uint32_t id; uint64_t blob, shm_bytes, mapped_shm_bytes, budget_bytes; bool imported; struct resource *next; };
 struct context { uint32_t id; uint64_t host_bytes, device_bytes, budget_bytes; unsigned allocations, callbacks; struct resource *resources; gpud_retire_fn retire; void *opaque; struct context *next; };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+/* Who holds `lock` and since when (read by the gpud watchdog when a thread stays blocked: gpud_core_lock_owner).  The owner fields have a
+ * mutex of their own, taken for a few stores, never across anything that blocks. */
+static pthread_mutex_t lock_owner_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t lock_owner_thread;
+static uint64_t lock_owner_since_ms;
+static const char *lock_owner_what;
+static bool lock_owned;
+static uint64_t core_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+static void core_lock(const char *what)
+{
+    pthread_mutex_lock(&lock);
+    const uint64_t now = core_now_ms();
+    pthread_mutex_lock(&lock_owner_mu);
+    lock_owner_thread = pthread_self();
+    lock_owner_since_ms = now;
+    lock_owner_what = what;
+    lock_owned = true;
+    pthread_mutex_unlock(&lock_owner_mu);
+}
+static void core_unlock(void)
+{
+    pthread_mutex_lock(&lock_owner_mu);
+    lock_owned = false;
+    pthread_mutex_unlock(&lock_owner_mu);
+    pthread_mutex_unlock(&lock);
+}
+bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what)
+{
+    pthread_mutex_lock(&lock_owner_mu);
+    const bool owned = lock_owned;
+    if (owned) {
+        *thread = lock_owner_thread;
+        *since_ms = lock_owner_since_ms;
+        *what = lock_owner_what;
+    }
+    pthread_mutex_unlock(&lock_owner_mu);
+    return owned;
+}
 static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t callbacks_idle = PTHREAD_COND_INITIALIZER;
 static struct context *contexts;
@@ -253,7 +296,7 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opa
 {
     struct context *c = calloc(1, sizeof(*c));
     if (!c || !fn || atomic_load(&stopping)) { free(c); return 0; }
-    pthread_mutex_lock(&lock);
+    core_lock("context_create");
     if (!started || atomic_load(&stopping) || context_count >= max_contexts || !next_id) goto fail;
     c->id = next_id++;
     c->retire = fn; c->opaque = opaque;
@@ -266,14 +309,14 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opa
     snprintf(message, sizeof(message), "context created id=%u name=%.160s contexts=%u",
              c->id, name, context_count);
     logger(VIRGL_LOG_LEVEL_INFO, message, NULL);
-    pthread_mutex_unlock(&lock);
+    core_unlock();
     return c->id;
 fail:
-    pthread_mutex_unlock(&lock); free(c); return 0;
+    core_unlock(); free(c); return 0;
 }
 void gpud_core_context_destroy(uint32_t id)
 {
-    pthread_mutex_lock(&lock);
+    core_lock("context_destroy");
     pthread_mutex_lock(&cb_lock);
     struct context *entry = contexts;
     while (entry && entry->id != id) entry = entry->next;
@@ -295,7 +338,7 @@ void gpud_core_context_destroy(uint32_t id)
                  retained.imported_shm_mapped, retained.host_peak,
                  retained.owned_shm_peak, retained.imported_shm_peak);
         logger(VIRGL_LOG_LEVEL_ERROR, message, NULL);
-        pthread_mutex_unlock(&lock);
+        core_unlock();
         return;
     }
     pthread_mutex_lock(&cb_lock);
@@ -336,21 +379,21 @@ void gpud_core_context_destroy(uint32_t id)
         logger(VIRGL_LOG_LEVEL_INFO, message, NULL);
     }
     pthread_mutex_unlock(&cb_lock);
-    pthread_mutex_unlock(&lock);
+    core_unlock();
 }
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t size)
 {
     if (atomic_load(&stopping)) return false;
-    pthread_mutex_lock(&lock);
+    core_lock("submit_cmd");
     bool ok = vkr_renderer_submit_cmd(ctx, data, size);
-    pthread_mutex_unlock(&lock); return ok;
+    core_unlock(); return ok;
 }
 bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence)
 {
     if (atomic_load(&stopping) || ring >= 64 || (flags & ~1u)) return false;
-    pthread_mutex_lock(&lock);
+    core_lock("submit_fence");
     bool ok = vkr_renderer_submit_fence(ctx, flags, ring, fence);
-    pthread_mutex_unlock(&lock); return ok;
+    core_unlock(); return ok;
 }
 int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
                    uint32_t flags, uint32_t *map_info,
@@ -364,7 +407,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     int fd = -1;
     uint64_t direct_handle = 0, direct_offset = 0;
     const char *failure = "missing-context/duplicate-resource/stopping";
-    pthread_mutex_lock(&lock);
+    core_lock("blob");
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
     struct resource *entry = c ? c->resources : NULL;
@@ -408,7 +451,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
         pthread_mutex_unlock(&cb_lock);
     }
 out:
-    pthread_mutex_unlock(&lock);
+    core_unlock();
     if (!ok) {
 #ifdef PS5WL_PS5
         ps5log("gpud Venus blob refuse ctx=%u res=%u blob=%llu size=%llu flags=0x%x stage=%s",
@@ -435,7 +478,7 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     if (fd < 0) return EINVAL;
     if (!res || !size || size > SIZE_MAX) { close(fd); return EINVAL; }
     int error = ENOENT;
-    pthread_mutex_lock(&lock);
+    core_lock("import");
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
     if (atomic_load(&stopping)) { error = EBUSY; goto out; }
@@ -457,16 +500,16 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     pthread_mutex_unlock(&cb_lock);
     error = 0;
 out:
-    pthread_mutex_unlock(&lock);
+    core_unlock();
     if (fd >= 0) close(fd);                                  /* not handed to vkr */
     return error;
 }
 bool gpud_core_unref(uint32_t ctx, uint32_t res)
 {
-    pthread_mutex_lock(&lock);
-    if (gpud_is_wedged()) { pthread_mutex_unlock(&lock); return true; }
+    core_lock("unref");
+    if (gpud_is_wedged()) { core_unlock(); return true; }
     vkr_renderer_destroy_resource(ctx, res);
-    if (gpud_is_wedged()) { pthread_mutex_unlock(&lock); return true; }
+    if (gpud_is_wedged()) { core_unlock(); return true; }
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
     pthread_mutex_lock(&cb_lock);
@@ -484,7 +527,7 @@ bool gpud_core_unref(uint32_t ctx, uint32_t res)
         if (entry->shm_bytes) gpud_memory_release_ex(ctx, true, entry->shm_bytes, entry->budget_bytes != 0);
         free(entry);
     }
-    pthread_mutex_unlock(&lock);
+    core_unlock();
     return found;
 }
 #if PS5WL_GPUD_LOG_FWD
