@@ -113,6 +113,7 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dalloc_site_profile=${PS5WL_ALLOC_SITE_PROFILE:-false}")
     args+=("-Dinput_correlation=${PS5WL_INPUT_CORRELATION:-false}")
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
+    args+=("-Dzc_trace=${PS5WL_ZC_TRACE:-false}")
     args+=("-Dgpu_flexible_delta_mib=${PS5WL_GPU_FLEXIBLE_DELTA_MIB:-409}"
            "-Dgpu_direct_reserve_mib=${PS5WL_GPU_DIRECT_RESERVE_MIB:-512}")
     if [[ ${PS5WL_SESSION:-false} == true ]]; then

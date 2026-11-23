@@ -58,8 +58,10 @@ void *ps5wl_vulkan_symbol(const char *name) {
 	if (strcmp(name, "vkGetInstanceProcAddr") == 0) return (void *)icd_proc;
 	return (void *)icd_proc(instance, name);
 }
+static char last_trace[1024];
 void ps5log(const char *fmt, ...) {
 	va_list ap; va_start(ap, fmt); fputs("ps5log: ", stderr); vfprintf(stderr, fmt, ap); fputc('\n', stderr); va_end(ap);
+	if (!strncmp(fmt, "%s", 2)) { va_start(ap, fmt); const char *a = va_arg(ap, const char *); if (a && !strncmp(a, "zc-trace", 8)) snprintf(last_trace, sizeof(last_trace), "%s", a); va_end(ap); }
 }
 struct ps5_safety_marker { const char *phase; long entered_ms; };
 struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (struct ps5_safety_marker){phase, 0}; }
@@ -356,6 +358,15 @@ int main(void) {
 	destroy_image(unknown);
 	puts("forged descriptor -> EACCES, unknown handle -> ENOENT (never 35)");
 
+	/* trace: the ring and counters describe the sequence the test just ran (the next field report). */
+	{
+		extern void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *);
+		last_trace[0] = 0;
+		ps5_zc_scanout_trace_report(zc);
+		assert(strstr(last_trace, "zc-trace 15s") && strstr(last_trace, "presents=") && strstr(last_trace, "/P/") &&
+			strstr(last_trace, "/D/") && strstr(last_trace, "/W/") && strstr(last_trace, "/S/") && strstr(last_trace, "/C/"));
+		printf("trace line: %.200s...\n", last_trace);
+	}
 	/* 10. tear down: every ticket released, no node left. */
 	destroy_image(retry); destroy_image(img[0]);
 	for (unsigned i = 0; i < MAX_IMAGES; i++) if (fill[i]) destroy_image(fill[i]);

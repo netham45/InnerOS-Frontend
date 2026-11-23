@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <drm_fourcc.h>
@@ -32,6 +33,30 @@ enum {
     DESC_IMAGE_FLAGS = 22, DESC_WORDS = 23,
 };
 
+/* Default-off presentation trace (PS5WL_ZC_TRACE=1, meson -Dzc_trace=true): a ring of the last events of the
+ * image protocol (create / present / done / supersede / switch / destroy / drop / fail with handle, seq, commit
+ * sequence) and per-interval counters, printed every 15 s on the main loop. No per-event logging: a flicker
+ * or a stale frame leaves the exact present/done order in one line per interval. */
+#ifndef PS5WL_ZC_TRACE
+#define PS5WL_ZC_TRACE 0
+#endif
+#if PS5WL_ZC_TRACE
+#include <time.h>
+#define ZC_TRACE_RING 48u
+enum { ZT_CREATE = 'C', ZT_PRESENT = 'P', ZT_DONE = 'D', ZT_SUPERSEDED = 'S', ZT_SWITCH = 'W', ZT_DESTROY = 'X', ZT_FAIL = 'F', ZT_DROP = 'R' };
+struct zc_trace_event { uint32_t ms; char kind; uint32_t handle, seq, commit, arg; };
+struct zc_trace {
+    struct zc_trace_event ring[ZC_TRACE_RING];
+    unsigned head, count;
+    unsigned creates, presents, dones, superseded, switches, destroys, fails, dropped_pending, max_imported, ebusy;
+    struct wl_event_source *timer;
+};
+static uint32_t zc_trace_ms(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u);
+}
+#endif
+
 struct ps5_zc_scanout {
     struct wl_display *display;
     struct wl_global *global;
@@ -42,6 +67,9 @@ struct ps5_zc_scanout {
     struct wl_list images;
     struct ps5_zc_image *active;
     unsigned imported; /* images holding a mapped, acquired buffer (bounded) */
+#if PS5WL_ZC_TRACE
+    struct zc_trace trace;
+#endif
 };
 
 /* Live imported images the core may keep at once (its scanout export cache
@@ -204,10 +232,55 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     return &buffer->base;
 }
 
+#if PS5WL_ZC_TRACE
+static void zc_trace_event(struct ps5_zc_scanout *owner, char kind, uint64_t handle, uint32_t seq, uint32_t arg) {
+    struct zc_trace *t = &owner->trace;
+    t->ring[t->head] = (struct zc_trace_event){zc_trace_ms(), kind, (uint32_t)(handle >> 16), seq,
+        owner->output ? owner->output->commit_seq : 0, arg};
+    t->head = (t->head + 1) % ZC_TRACE_RING;
+    if (t->count < ZC_TRACE_RING) t->count++;
+    switch (kind) {
+    case ZT_CREATE: t->creates++; if (owner->imported + 1 > t->max_imported) t->max_imported = owner->imported + 1; break;
+    case ZT_PRESENT: t->presents++; break;
+    case ZT_DONE: t->dones++; break;
+    case ZT_SUPERSEDED: t->superseded++; break;
+    case ZT_SWITCH: t->switches++; break;
+    case ZT_DESTROY: t->destroys++; break;
+    case ZT_FAIL: t->fails++; if (arg == EBUSY) t->ebusy++; break;
+    case ZT_DROP: t->dropped_pending++; break;
+    }
+}
+#define ZT(owner, kind, handle, seq, arg) zc_trace_event((owner), (kind), (handle), (seq), (arg))
+static int zc_trace_report(void *data) {
+    struct ps5_zc_scanout *owner = data;
+    struct zc_trace *t = &owner->trace;
+    char line[900];
+    int n = snprintf(line, sizeof(line),
+        "zc-trace 15s creates=%u presents=%u dones=%u superseded=%u switches=%u destroys=%u fails=%u(ebusy=%u) dropped_pending=%u imported=%u max_imported=%u events(last %u, ms/kind/handle/seq/commit/arg):",
+        t->creates, t->presents, t->dones, t->superseded, t->switches, t->destroys, t->fails, t->ebusy,
+        t->dropped_pending, owner->imported, t->max_imported, t->count);
+    unsigned first = (t->head + ZC_TRACE_RING - t->count) % ZC_TRACE_RING;
+    for (unsigned i = 0; i < t->count && n > 0 && n < (int)sizeof(line) - 48; i++) {
+        const struct zc_trace_event *e = &t->ring[(first + i) % ZC_TRACE_RING];
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %u/%c/%u/%u/%u/%u", e->ms % 100000u, e->kind, e->handle, e->seq, e->commit, e->arg);
+    }
+    ps5log("%s", line);
+    t->creates = t->presents = t->dones = t->superseded = t->switches = t->destroys = t->fails = t->dropped_pending = t->ebusy = 0;
+    t->max_imported = owner->imported;
+    wl_event_source_timer_update(t->timer, 15000);
+    return 0;
+}
+/* Host tests print the trace on demand. */
+void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *owner) { zc_trace_report(owner); }
+#else
+#define ZT(owner, kind, handle, seq, arg) ((void)0)
+#endif
+
 static void image_fail(struct ps5_zc_image *image, uint32_t reason) {
     if (image->failed) return;
     image->failed = true;
     image->pending = false;
+    ZT(image->owner, ZT_FAIL, image->handle, 0, reason);
     if (image->node) wlr_scene_node_set_enabled(&image->node->node, false);
     ps5log("zero-copy scanout failed handle=%llu reason=%u", (unsigned long long)image->handle, reason);
     ps5_zc_image_send_failed(image->resource, reason);
@@ -230,9 +303,14 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
      * several and flips between them); only its scene node is hidden. A frame
      * of the old image still pending was superseded, never shown: it is
      * completed by the same commit that shows this one (output_present). */
-    if (owner->active && owner->active != image && owner->active->node)
-        wlr_scene_node_set_enabled(&owner->active->node->node, false);
+    if (owner->active && owner->active != image) {
+        ZT(owner, ZT_SWITCH, image->handle, seq, (uint32_t)(owner->active->handle >> 16));
+        if (owner->active->pending) ZT(owner, ZT_SUPERSEDED, owner->active->handle, owner->active->pending_seq, 0);
+        if (owner->active->node)
+            wlr_scene_node_set_enabled(&owner->active->node->node, false);
+    }
     owner->active = image;
+    ZT(owner, ZT_PRESENT, image->handle, seq, 0);
     pixman_region32_t damage;
     pixman_region32_init_rect(&damage, x, y, width, height);
     wlr_scene_node_set_enabled(&image->node->node, true);
@@ -265,6 +343,8 @@ static void image_destroy_resource(struct wl_resource *resource) {
         wlr_scene_node_destroy(&image->node->node);
         image->node = NULL;
     }
+    ZT(image->owner, ZT_DESTROY, image->handle, 0, image->pending);
+    if (image->pending) ZT(image->owner, ZT_DROP, image->handle, image->pending_seq, 0);
     if (image->texture) wlr_texture_destroy(image->texture);
     if (image->buffer) {
         wlr_buffer_drop(image->buffer);
@@ -304,6 +384,7 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
     image->node = wlr_scene_buffer_create(&owner->scene->tree, NULL);
     if (!image->node) { image_fail(image, ENOMEM); return; }
     wlr_scene_node_set_enabled(&image->node->node, false);
+    ZT(owner, ZT_CREATE, image->handle, 0, 0);
     ps5log("zero-copy image imported handle=%llu %ux%u extent=%zu",
         (unsigned long long)image->handle, width, height,
         zc_buffer_from(image->buffer)->host.size);
@@ -332,6 +413,7 @@ static void output_present(struct wl_listener *listener, void *event_data) {
         if (image->pending &&
                 (int32_t)(event->commit_seq - image->min_commit_seq) >= 0) {
             image->pending = false;
+            ZT(owner, ZT_DONE, image->handle, image->pending_seq, event->commit_seq);
             ps5_zc_image_send_done(image->resource, image->pending_seq);
         }
     }
@@ -374,6 +456,10 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     owner->output_present.notify = output_present;
     owner->output_destroy.notify = output_destroy;
     wl_signal_add(&backend->events.new_output, &owner->new_output);
+#if PS5WL_ZC_TRACE
+    owner->trace.timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), zc_trace_report, owner);
+    if (owner->trace.timer) wl_event_source_timer_update(owner->trace.timer, 15000);
+#endif
     owner->global = wl_global_create(display, &ps5_zc_scanout_interface, 1,
         owner, bind_scanout);
     if (!owner->global) {
@@ -396,5 +482,8 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
     }
     wl_list_remove(&owner->new_output.link);
     wl_global_destroy(owner->global);
+#if PS5WL_ZC_TRACE
+    if (owner->trace.timer) wl_event_source_remove(owner->trace.timer);
+#endif
     free(owner);
 }

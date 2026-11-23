@@ -22,5 +22,8 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
 struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     size_t words, uint32_t width, uint32_t height, int *error);
 void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner);
+#if defined(PS5WL_ZC_TRACE) && PS5WL_ZC_TRACE
+void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *owner); /* host tests */
+#endif
 
 #endif

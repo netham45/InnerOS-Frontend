@@ -37,7 +37,7 @@ flags = subprocess.check_output(['pkg-config', '--static', '--cflags', '--libs',
 src = ROOT / 'build/host/vulkan-test/sources/wlroots'
 test = OUT / 'zc-scanout-host'
 run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefined', '-DWLR_USE_UNSTABLE', '-D_GNU_SOURCE',
-    '-DPS5WL_PS5=1', '-I' + str(gen), '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(ROOT / 'gpu-server/vtest'),
+    '-DPS5WL_PS5=1', '-DPS5WL_ZC_TRACE=1', '-I' + str(gen), '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(ROOT / 'gpu-server/vtest'),
     '-I' + str(ROOT / 'compositor/src/backend/ps5'), '-I' + str(ROOT / 'compositor/src'), '-I' + str(ROOT / 'common/ps5log'),
     '-I' + str(src / 'include'), '-I' + str(mesa / 'include'),
     ROOT / 'compositor/tests/zc-scanout-host.c', ROOT / 'compositor/src/backend/ps5/zc_scanout.c', gen / 'ps5-zc-scanout-protocol.c',

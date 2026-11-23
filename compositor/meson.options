@@ -44,3 +44,5 @@ option('input_correlation', type: 'boolean', value: false,
   description: 'PS5 GPU-test session only: log DualSense touch frames and SDK merged-mouse events with a common monotonic poll timestamp')
 option('log_verbose', type: 'boolean', value: false,
   description: 'Opt-in per-input, per-flip and per-client diagnostics; normal sessions log state changes, errors and periodic summaries')
+option('zc_trace', type: 'boolean', value: false,
+       description: 'Presentation trace of the ps5_zc_scanout image protocol (a 48-event ring and counters every 15 s; off by default)')
