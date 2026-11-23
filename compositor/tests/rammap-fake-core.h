@@ -10,13 +10,16 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 
 static uint64_t fake_ram;
 static int guest_fd, live, fail_map, fail_unmap, arm_count, done_count;
 static atomic_bool frame_ready;
 static unsigned barrier;
-static struct { uint64_t va, length; } mappings[16];
+#define FAKE_MAPPINGS 4096
+static struct { uint64_t va, length; } mappings[FAKE_MAPPINGS];
 /* The PS5 SDK's reservation (an entry with no backing): host stand-in. */
 int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment) {
     (void)flags; (void)alignment;
@@ -38,10 +41,31 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
     switch (a->cmd) {
     case LKL_RAMMAP_MAP: {
         if (fail_map) { fail_map--; return -EIO; }
+        /* Host fault injection for gpud tests: the file named by
+         * GPUD_HOST_FAILMAP_FILE holds "<skip> <fail>": the first <skip> MAP
+         * calls succeed, the next <fail> return -ENOMEM (a Sony page-table
+         * floor refusal), then maps work again. */
+        {
+            const char *path = getenv("GPUD_HOST_FAILMAP_FILE");
+            FILE *f = path ? fopen(path, "r+") : NULL;
+            if (f) {
+                unsigned skip = 0, fail = 0;
+                if (fscanf(f, "%u %u", &skip, &fail) == 2 && (skip || fail)) {
+                    int refuse = !skip;
+                    if (skip) skip--; else fail--;
+                    rewind(f);
+                    fprintf(f, "%u %u      \n", skip, fail);
+                    fclose(f);
+                    if (refuse) return -ENOMEM;
+                } else {
+                    fclose(f);
+                }
+            }
+        }
         if (!a->count || a->count > LKL_RAMMAP_MAX_SEGS || (a->va & 0x3fff)) return -EINVAL;
         unsigned slot = 0;
-        while (slot < 16 && mappings[slot].length) slot++;
-        if (slot == 16) return -ENOMEM;
+        while (slot < FAKE_MAPPINGS && mappings[slot].length) slot++;
+        if (slot == FAKE_MAPPINGS) return -ENOMEM;
         uint64_t at = a->va;
         for (unsigned i = 0; i < a->count; i++) {
             if (!a->seg[i].len || ((a->seg[i].len | a->seg[i].frame_off) & 0x3fff) ||
@@ -49,7 +73,7 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
                 return -EINVAL;
             /* Raw-PTE model: the core enters PTEs into the (reserved) range and
              * refuses a present group; the VM entry itself is never replaced. */
-            for (unsigned m = 0; m < 16; m++)
+            for (unsigned m = 0; m < FAKE_MAPPINGS; m++)
                 if (mappings[m].length && at < mappings[m].va + mappings[m].length &&
                     mappings[m].va < at + a->seg[i].len) {
                     if (at > a->va) mmap((void *)(uintptr_t)a->va, at - a->va, PROT_NONE,
@@ -73,7 +97,7 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
     }
     case LKL_RAMMAP_UNMAP:
         if (fail_unmap) { fail_unmap--; return -EIO; }
-        for (unsigned i = 0; i < 16; i++) if (mappings[i].length && mappings[i].va == a->va) {
+        for (unsigned i = 0; i < FAKE_MAPPINGS; i++) if (mappings[i].length && mappings[i].va == a->va) {
             /* PTEs removed; the reservation (VM entry) stays. */
             mmap((void *)(uintptr_t)a->va, mappings[i].length, PROT_NONE,
                  MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);

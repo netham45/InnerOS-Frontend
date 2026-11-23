@@ -386,3 +386,34 @@ direct-memory views of the donated runs (g42 path B, hwgl13x, no guest): three
 physically non-adjacent runs back to back, 4 KiB write-back PTEs, mprotect rc 0,
 LINEAR 1920x1080 B8G8R8A8 import with rowPitch 7680 = guest stride, GPU read and
 GPU write of 2,073,600 pixels with 0 mismatches. This is the 2D scanout window.
+
+## glmark2 run 1 vs run 2 (g40 R4s4R8, g43 R4s4R9), offline diff
+
+Inputs: `A/g40-glmark2-r8-{1,2}.txt`, `A/g43-glmark2-r9-{1,2}.txt` (33 scenes each, two sessions, two back-to-back runs per session).
+The 9530 logs do not cover either glmark2 window (g40 ends 8,130 s, g43 has the 10.515M-11.2246M ms gap and the continuous log starts at 11.4646M ms, after glmark2), so frame, fence and flip timing around the runs cannot be diffed; only the glmark2 outputs can.
+
+Per scene FPS, run 2 / run 1 (scenes in output order, 0 = build use-vbo=false, 21 = ideas, 22 = terrain, 23 = shadow):
+
+| session | scenes 0-21 | scene 22 (terrain) | scenes 23-32 |
+|---|---|---|---|
+| g40 | 0.99 falling to 0.79 (monotone-ish) | 2.25x | 7.5x to 8.1x |
+| g43 | 0.93 falling to 0.75 | 4.68x | 7.7x to 8.3x |
+
+- **The step is scene-locked, not time-locked:** both sessions flip at scene 22 (`terrain`), the 22nd of 33 scenes, ~20-30 s into a run.
+- **Before the step run 2 is 7-25 % slower than run 1**, and the gap widens scene by scene: not a warm-up gain. It looks like a cost that grows during run 2 until it disappears at `terrain`.
+- **Run 1 never leaves the plateau:** 172-186 FPS (5.4-5.8 ms) in every scene that is not geometry/fill heavy (texture, shading, bump, effect2d, pulsar, conditionals, function, loop), whatever its GPU work. Run 2 from `shadow` on is 1,376-1,447 FPS (0.70-0.73 ms) in the same scenes. 5.6 ms vs 0.7 ms = 8x, identical across both sessions.
+- A per-frame cost independent of scene content that vanishes entirely (not partly) is a fixed per-frame round trip, not GPU work, shader compilation or the host cache (host cache +8 entries; guest cache unchanged). `terrain` (248 vs 533 FPS across sessions) shows run 2 at `terrain` is already partly freed.
+- What the data cannot say: whether the round trip is in glmark2's swap (X/Present/kwin), the guest virtio-gpu path, the core's flush -> fence retire, or gpud's fence retirement. Hypotheses for G4, each tied to a counter in the default-off phase histogram below:
+  (a) fence retirement is late: `fence submit_to_retire_us` p50 near 5 ms with `timeout_pending` high (the 20 ms fallback poll rather than the vrend sync thread's pipe) or `pipe` wakes slow;
+  (b) gpud request time itself: `cmd=SUBMIT_CMD2` `vrend`/`lockq` stage p50 near 5 ms;
+  (c) none of the gpud numbers explain 5 ms: the cost is upstream of gpud (guest / core / compositor presentation).
+  (a)/(b)/(c) are separable from one run's lines.
+
+## gpud phase histograms (default off)
+
+`gpu-server/build.py ps5 --host3d --phase-hist` (host: `-Dphase_hist=true`) compiles `PS5WL_GPUD_PHASE_HIST`; the ordinary archive contains none of it. Every 15 s the watchdog prints deltas:
+
+- `gpud phase-hist interval_ms=N cmd=<SUBMIT_CMD2|SUBMIT_CMD|TRANSFER_GET|TRANSFER_PUT|RESOURCE_BUSY_WAIT|RESOURCE_UNREF|SYNC_WAIT|...> n=<count> wall_us p50 p95 p99 max avg stages(n,p50/p95/max_us): recv sockwait dispatch lockq bind vrend submit fence unbind ...` (stages that ran; `lockq` = wait for gpud's global virgl lock, `fence` = vrend fence creation).
+- `gpud phase-hist ... fence n=<fences> submit_to_retire_us p50 p95 p99 max | retire_callbacks retired | accept-poll wake pipe timeout_pending timeout_idle socket pending_now`: vrend fence submit-to-retire latency, and what ended gpud's fence poll (`pipe` = vrend sync thread wake, `timeout_pending` = the 20 ms fallback fired with fences pending, i.e. a late or lost wake).
+
+Percentiles are log2 bucket upper bounds in microseconds (never optimistic). No lock, no allocation, relaxed atomics in the worker threads and the vrend fence callback; one extra monotonic clock read per fenced submit. Tests: `tests/gpud-phase-hist.c` (arithmetic vs a sort-based reference, concurrent recorders; a mutated header makes it abort), `tests/vtest-phase-hist.py` (real gpud + vrend: 40 fenced submits give exactly 40 SUBMIT_CMD2 / SYNC_WAIT / fence-latency / retired counts, intervals are drained; a mutant that does not drain fails 3 checks; the ordinary build prints nothing).
