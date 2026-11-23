@@ -324,6 +324,7 @@ struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
 #ifdef PS5WL_GPUD
 struct virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
+    uint64_t serial;       /* creation order, never reused: a guest resource id is (the kernel recycles the lowest free one) */
     unsigned references;
     struct iovec staging;
     /* Host3d blob: vrend owns a persistently mapped GL buffer; the FreeBSD
@@ -549,6 +550,7 @@ static size_t virgl_inplace_partial_bytes;
 static uint64_t virgl_mirror_scanned, virgl_mirror_to_gpu, virgl_mirror_to_guest;
 static uint64_t virgl_mirror_report_ms;
 static size_t virgl_backing_bytes;
+static uint64_t virgl_resource_serial;           /* under virgl_lock */
 /* vrend may join its sync worker during cleanup. Run it off the compositor's
  * thread; an expired shutdown retains all GPU state until native app exit. */
 static pthread_mutex_t virgl_cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -588,6 +590,7 @@ struct ps5wl_scanout_export {
     struct client *owner;
     uint64_t handle;
     uint32_t resource_id;
+    uint64_t resource_serial; /* the exact resource this export was made from */
     uint32_t desc[PS5WL_SCANOUT_DESC_WORDS];
     void *mesa_ticket;
     unsigned compositor_refs;
@@ -748,6 +751,18 @@ static void scanout_disown(struct client *owner)
         scanout_dumb_pending_count--;
         free(pd->offset); free(pd->length); free(pd);
     }
+    pthread_mutex_unlock(&scanout_lock);
+}
+
+/* The resource an export was made from is gone (last reference dropped): the export keeps its memory
+ * alive for whoever still holds it (core / compositor reference), but it must never again be handed out
+ * for a NEW resource that the guest creates under the same recycled id. */
+static void scanout_forget_resource(uint64_t serial)
+{
+    if (!serial) return;
+    pthread_mutex_lock(&scanout_lock);
+    for (struct ps5wl_scanout_export *image = scanout_live; image; image = image->next)
+        if (image->resource_serial == serial) image->resource_serial = 0;
     pthread_mutex_unlock(&scanout_lock);
 }
 
@@ -2238,6 +2253,9 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
     virgl_renderer_ctx_detach_resource(c->virgl_ctx, resource->id);
     if (last) {
         util_hash_table_remove(virgl_resources, virgl_key(resource->id));
+#ifdef PS5WL_GPUD_SCANOUT_REG
+        scanout_forget_resource(resource->serial);
+#endif
 #ifdef PS5WL_GPUD_INPLACE
         if (resource->inplace_runs) {
             virgl_inplace_partial_bytes -=
@@ -2759,6 +2777,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 #endif
     if (!rc) {
         res->id = p[0]; res->target = p[1]; res->format = p[2];
+        res->serial = ++virgl_resource_serial;
         res->width = p[4]; res->height = p[5]; res->depth = p[6];
         res->array_size = p[7]; res->last_level = p[8];
         if (util_hash_table_set(virgl_resources, virgl_key(res->id), res) != PIPE_OK) {
@@ -2856,7 +2875,8 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
     if (!status) {
         pthread_mutex_lock(&scanout_lock);
         for (struct ps5wl_scanout_export *it = scanout_live; it; it = it->next)
-            if (it->owner == c && it->resource_id == id && it->core_ref) {
+            if (it->owner == c && it->resource_id == id && it->core_ref &&
+                it->resource_serial == res->serial) {
                 image = it;
                 break;
             }
@@ -2931,6 +2951,7 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                 } else {
                     image->owner = c;
                     image->resource_id = id;
+                    image->resource_serial = res->serial;
                     image->mesa_ticket = payload.ticket;
                     image->core_ref = true;
                     memcpy(image->desc, payload.words, sizeof(image->desc));
