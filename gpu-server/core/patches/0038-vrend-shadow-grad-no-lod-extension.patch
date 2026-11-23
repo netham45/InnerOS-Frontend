@@ -1,0 +1,14 @@
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c	2026-11-23 05:59:14.706668609 -0700
+@@ -3355,7 +3355,11 @@
+    bool has_bias = strbuf_get_len (&bias_buf) != 0;
+    bool has_offset = strbuf_get_len (&offset_buf) != 0;
+    // EXT_texture_shadow_lod defines a few more functions handling bias
++   /* On desktop GL textureGrad / textureGradOffset of the shadow array and cube samplers are core (GLSL 4.00): the extension is
++    * needed for bias and explicit LOD only.  Requiring it for gradients made hosts without GL_EXT_texture_shadow_lod (Zink)
++    * fail the whole shader ("extension unsupported": dead context) for ES3 textureGrad on sampler2DArrayShadow. */
+    if (has_bias &&
++       (ctx->cfg->use_gles || inst->Instruction.Opcode != TGSI_OPCODE_TXD) &&
+        (inst->Texture.Texture == TGSI_TEXTURE_SHADOW2D_ARRAY ||
+         inst->Texture.Texture == TGSI_TEXTURE_SHADOWCUBE ||
+         inst->Texture.Texture == TGSI_TEXTURE_SHADOWCUBE_ARRAY))
