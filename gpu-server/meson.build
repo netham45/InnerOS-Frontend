@@ -164,6 +164,8 @@ if not meson.is_cross_build()
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
     test('ps5-venus-grow', executable('ps5-venus-grow-test', 'tests/ps5-venus-grow.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
+    test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
+      c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: [inc, include_directories('vtest')], dependencies: threads))
   endif
   listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c', include_directories: inc)
   test('unix-listener', listener_test)

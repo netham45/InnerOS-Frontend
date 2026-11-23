@@ -26,6 +26,7 @@
 #endif
 #include "unix_listener.h"
 #include "vtest_protocol.h"
+#include "gpud_fair_lock.h"
 #ifdef PS5WL_GPUD
 #include "virglrenderer.h"
 #include "virgl_hw.h"
@@ -545,7 +546,7 @@ static bool watchdog_started, watchdog_stop, watchdog_done;
 #ifdef PS5WL_GPUD
 /* One real vrend instance owns all virgl contexts; all GL/EGL calls are
  * serialized and each client detaches its context's references on close. */
-static pthread_mutex_t virgl_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct gpud_fair_lock virgl_lock = GPUD_FAIR_LOCK_INIT;   /* FIFO: see gpud_fair_lock.h */
 /* The vrend completion thread can invoke fence callbacks while another
  * vtest client creates/destroys a resource under virgl_lock.  Hold this
  * second lock for list mutation and the blob accounting. */
@@ -1021,14 +1022,14 @@ int gpud_vtest_virgl_context_census(char *out, size_t capacity)
     if (!out || !capacity) return -EINVAL;
     out[0] = '\0';
     if (!virgl_census_enabled) return -ENODEV;
-    if (pthread_mutex_trylock(&virgl_lock)) return -EBUSY;
+    if (gpud_fair_trylock(&virgl_lock)) return -EBUSY;
     uint64_t now = capture_ns(CLOCK_MONOTONIC);
     if (!now || (virgl_census_last_ns && now - virgl_census_last_ns < 15000000000ull)) {
-        pthread_mutex_unlock(&virgl_lock);
+        gpud_fair_unlock(&virgl_lock);
         return -EAGAIN;
     }
     if (pthread_mutex_trylock(&clients_lock)) {
-        pthread_mutex_unlock(&virgl_lock);
+        gpud_fair_unlock(&virgl_lock);
         return -EBUSY;
     }
     size_t used = 0;
@@ -1065,12 +1066,12 @@ int gpud_vtest_virgl_context_census(char *out, size_t capacity)
     if (n < 0 || (size_t)n >= capacity - used) goto no_space;
     virgl_census_last_ns = now;
     pthread_mutex_unlock(&clients_lock);
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
     return 0;
 no_space:
     out[0] = '\0';
     pthread_mutex_unlock(&clients_lock);
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
     return -ENOSPC;
 }
 #endif
@@ -1098,7 +1099,7 @@ int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
         !ops->done || !ops->fail || !ops->reap || !ops->live ||
         !guest_ram_bytes || (guest_ram_bytes & 0x3fffu))
         return -EINVAL;
-    pthread_mutex_lock(&virgl_lock);
+    gpud_fair_lock(&virgl_lock);
     int rc = atomic_load(&virgl_rammap_ready) ? -EALREADY :
              virgl_contexts_created || virgl_backing_bytes ? -EBUSY : 0;
     if (!rc) {
@@ -1108,7 +1109,7 @@ int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
         atomic_store(&virgl_rammap_quiescing, false);
         atomic_store_explicit(&virgl_rammap_ready, true, memory_order_release);
     }
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
     return rc;
 }
 #endif
@@ -1128,11 +1129,11 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out)
 {
     if (!out) return -EINVAL;
 #if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
-    int rc = pthread_mutex_trylock(&virgl_lock);
+    int rc = gpud_fair_trylock(&virgl_lock);
     if (rc) return -rc;
     rc = pthread_mutex_trylock(&virgl_blob_lock);
     if (rc) {
-        pthread_mutex_unlock(&virgl_lock);
+        gpud_fair_unlock(&virgl_lock);
         return -rc;
     }
     struct ps5wl_gpud_memory_usage usage = {
@@ -1147,13 +1148,13 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out)
     pthread_mutex_unlock(&virgl_blob_lock);
     struct gpud_core_memory_snapshot venus;
     if (!gpud_core_memory_try_snapshot(&venus)) {
-        pthread_mutex_unlock(&virgl_lock);
+        gpud_fair_unlock(&virgl_lock);
         return -EBUSY;
     }
     usage.venus_host_charged = venus.host_charged;
     usage.venus_owned_shm_mapped = venus.owned_shm_mapped;
     usage.venus_imported_shm_mapped = venus.imported_shm_mapped;
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
     *out = usage;
     return 0;
 #else
@@ -1912,7 +1913,7 @@ static void virgl_begin(void)
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VIRGL_LOCK);
 #endif
-    pthread_mutex_lock(&virgl_lock);
+    gpud_fair_lock(&virgl_lock);
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held++;
 #endif
@@ -1933,7 +1934,7 @@ static void virgl_end(void)
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -1985,7 +1986,7 @@ static bool virgl_initialize(void)
     unsigned char stack_mark;
     sync_trace("virgl init enter thread=%p stack=%p",
                (void *)(uintptr_t)pthread_self(), (void *)&stack_mark);
-    pthread_mutex_lock(&virgl_lock);
+    gpud_fair_lock(&virgl_lock);
     if (!virgl_attempted) {
         virgl_attempted = true;
         virgl_resources = util_hash_table_create(virgl_id_hash, virgl_id_equal, virgl_weak_destroy);
@@ -2038,7 +2039,7 @@ static bool virgl_initialize(void)
         }
     }
     bool ready = virgl_ready;
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
     return ready;
 }
 
@@ -2352,7 +2353,7 @@ static void virgl_rammap_quiesce_tick(void)
         fail_reported = false;
         ps5log("gpud virgl RAMMAP HALT quiesce requested");
     }
-    if (pthread_mutex_trylock(&virgl_lock)) return;
+    if (gpud_fair_trylock(&virgl_lock)) return;
     if (virgl_ready) virgl_renderer_force_ctx_0();
     for (struct virgl_resource *res = virgl_inplace_head; res;) {
         struct virgl_resource *next = res->inplace_next;
@@ -2361,7 +2362,7 @@ static void virgl_rammap_quiesce_tick(void)
         res = next;
     }
     if (virgl_ready) vrend_winsys_make_context_current(NULL);
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
     (void)virgl_rammap_ops.reap(virgl_rammap_opaque);
     if (!virgl_rammap_ops.live(virgl_rammap_opaque)) {
         rc = virgl_rammap_ops.done(virgl_rammap_opaque);
@@ -2826,7 +2827,7 @@ void gpud_resource_postmortem(const char *message)
     if (cx) sscanf(cx + 23, "%u", &vctx);
     reported++;
     const bool held = virgl_lock_held != 0;       /* this thread is inside virgl_begin: the registry is stable */
-    if (!held && pthread_mutex_trylock(&virgl_lock)) {
+    if (!held && gpud_fair_trylock(&virgl_lock)) {
         ps5log("gpud postmortem res=%u vctx=%u: registry busy (not read)", id, vctx);
         return;
     }
@@ -2870,7 +2871,7 @@ void gpud_resource_postmortem(const char *message)
     else
         ps5log("gpud postmortem res=%u vctx=%u: NOT IN THE REGISTRY (never created here, or destroyed) holders=%u:%s | faulting conn attach count=0 (%s) | recent drops:%s",
                id, vctx, nh, holders, faulting ? "connection found" : "connection not found", dn ? drops : " none");
-    if (!held) pthread_mutex_unlock(&virgl_lock);
+    if (!held) gpud_fair_unlock(&virgl_lock);
 }
 #endif
 
@@ -4958,7 +4959,7 @@ int gpud_vtest_shutdown(unsigned timeout_ms)
 static void *virgl_cleanup_main(void *unused)
 {
     (void)unused;
-    pthread_mutex_lock(&virgl_lock);
+    gpud_fair_lock(&virgl_lock);
     if (virgl_ready) virgl_renderer_cleanup(&virgl_resources);
     if (virgl_resources) util_hash_table_destroy(virgl_resources);
     for (unsigned i = 0; i < 2; i++) {
@@ -4975,7 +4976,7 @@ static void *virgl_cleanup_main(void *unused)
     virgl_cleanup_done = true;
     pthread_cond_broadcast(&virgl_cleanup_cond);
     pthread_mutex_unlock(&virgl_cleanup_lock);
-    pthread_mutex_unlock(&virgl_lock);
+    gpud_fair_unlock(&virgl_lock);
     return NULL;
 }
 #endif
