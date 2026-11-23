@@ -1,0 +1,34 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-11-23 15:33:53.219215802 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-11-23 15:34:05.002015743 -0700
+@@ -314,12 +314,27 @@
+ 
+ /* The completion packet: one RELEASE_MEM of CACHE_FLUSH_AND_INV_TS_EVENT
+  * (event 20, index 5) that flushes the colour and depth caches, writes back and
+- * invalidates L2 and the vector caches (the GCR actions 0x30c), and only then
+- * writes the sequence number's low 32 bits -- the packet ps5vk ends every
+- * submission with (PS5_Vulkan R90), and the one the amdgpu kernel's fences are. */
++ * invalidates L2 and the vector caches, writes back and invalidates the L2
++ * metadata cache (GLM: DCC, CMASK and HTILE lines), and only then writes the
++ * sequence number's low 32 bits.  The GCR actions are the amdgpu kernel's
++ * gfx10 fence (gfx_v10_0_ring_emit_fence: GL2_WB | GLM_INV | GLM_WB | SEQ; GLM_INV
++ * must be set with GLM_WB) plus the invalidates ps5vk ends every submission
++ * with (PS5_Vulkan R90: GLV_INV | GL1_INV | GL2_INV).  RADV pairs GLM with every
++ * L2 write-back/invalidate it emits; the packet this replaced (GCR 0x30c) left
++ * the metadata cache untouched at every submission boundary. */
+ #define RADV_PS5_COMPLETION_WORDS 8
+ #define RADV_PS5_COMPLETION_EVENT 20u
+-#define RADV_PS5_COMPLETION_GCR 0x30cu
++/* Bit n of the GCR field is bit 12 + n of the RELEASE_MEM header dword. */
++#define RADV_PS5_GCR_GLM_WB (1u << 0)
++#define RADV_PS5_GCR_GLM_INV (1u << 1)
++#define RADV_PS5_GCR_GLV_INV (1u << 2)
++#define RADV_PS5_GCR_GL1_INV (1u << 3)
++#define RADV_PS5_GCR_GL2_INV (1u << 8)
++#define RADV_PS5_GCR_GL2_WB (1u << 9)
++#define RADV_PS5_GCR_SEQ_FORWARD (1u << 10)
++#define RADV_PS5_COMPLETION_GCR                                                                          \
++   (RADV_PS5_GCR_GLM_WB | RADV_PS5_GCR_GLM_INV | RADV_PS5_GCR_GLV_INV | RADV_PS5_GCR_GL1_INV |           \
++    RADV_PS5_GCR_GL2_INV | RADV_PS5_GCR_GL2_WB | RADV_PS5_GCR_SEQ_FORWARD)
+ 
+ static void
+ radv_ps5_completion_words(uint32_t *words, uint64_t marker_address, uint32_t value)
