@@ -380,6 +380,7 @@ struct virgl_resource {
 #ifdef PS5WL_PS5
     struct ps5wl_venus_allocation blob_direct; /* guest slice + private shadow */
     struct virgl_resource *pool_quarantine_next;
+    uint64_t pool_quarantine_ms;   /* CLOCK_MONOTONIC ms when it was quarantined (phase-hist pool-quarantine line) */
     bool blob_exposed; /* reply may have exposed this direct slice to core */
     size_t budget_blob_bytes;
     unsigned budget_blob_kind;
@@ -610,6 +611,16 @@ static size_t virgl_blob_pool_bytes;
  * until core BUSY proves no window slot overlaps the physical slice. */
 static struct virgl_resource *virgl_pool_quarantine, *virgl_pool_quarantine_tail;
 static size_t virgl_pool_quarantined;
+/* What the reaper last learned from the core (phase-hist 'pool-quarantine' line): the answer that keeps a blob quarantined. */
+static int virgl_pool_busy_last_rc;
+static unsigned virgl_pool_busy_last_slots;
+static uint64_t virgl_pool_reaps, virgl_pool_freed;
+static uint64_t virgl_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 #endif
 #ifdef PS5WL_GPUD_INPLACE
 /* Installed only after the sealed self-test and QUIESCE_ARM. Run tables and
@@ -1567,6 +1578,21 @@ static void ph_report(uint64_t interval_ms)
                (unsigned long long)ln, (unsigned long long)(lns / 1000000u),
                (unsigned long long)((sub_ns > dns + sns + lns ? sub_ns - dns - sns - lns : 0) / 1000000u));
     }
+#if defined(PS5WL_PS5)
+    {   /* a blob freed on peer EOF waits here until the core's BUSY says no guest window slot overlaps it: how long, and what BUSY said */
+        pthread_mutex_lock(&virgl_blob_lock);
+        const size_t quarantined = virgl_pool_quarantined;
+        const uint64_t oldest_ms = virgl_pool_quarantine ? virgl_pool_quarantine->pool_quarantine_ms : 0;
+        const int busy_rc = virgl_pool_busy_last_rc;
+        const unsigned busy_slots = virgl_pool_busy_last_slots;
+        const uint64_t reaps = virgl_pool_reaps, freed = virgl_pool_freed;
+        pthread_mutex_unlock(&virgl_blob_lock);
+        if (quarantined || freed)
+            PH_LOG("gpud phase-hist pool-quarantine: n=%zu oldest_age_ms=%llu last_busy_rc=%d last_busy_slots=%u reaps=%llu freed=%llu", quarantined,
+                   (unsigned long long)(oldest_ms ? virgl_mono_ms() - oldest_ms : 0), busy_rc, busy_slots, (unsigned long long)reaps,
+                   (unsigned long long)freed);
+    }
+#endif
     const uint64_t deferred = atomic_exchange_explicit(&ph_fence_deferred, 0, memory_order_relaxed);
     const uint64_t issued = atomic_exchange_explicit(&ph_fence_issued, 0, memory_order_relaxed);
     const uint64_t idle_flush = atomic_exchange_explicit(&ph_fence_idle_flush, 0, memory_order_relaxed);
@@ -2623,6 +2649,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
         if (quarantine) {
             pthread_mutex_lock(&virgl_blob_lock);
             resource->pool_quarantine_next = NULL;
+            resource->pool_quarantine_ms = virgl_mono_ms();
             if (virgl_pool_quarantine_tail)
                 virgl_pool_quarantine_tail->pool_quarantine_next = resource;
             else virgl_pool_quarantine = resource;
@@ -2713,6 +2740,11 @@ int ps5wl_gpud_virgl_pool_reap(
         unsigned slots = 1;
         int rc = busy(resource->blob_direct.pool_handle, resource->blob_direct.offset,
                       resource->blob_direct.span, &slots);
+        pthread_mutex_lock(&virgl_blob_lock);
+        virgl_pool_busy_last_rc = rc;
+        virgl_pool_busy_last_slots = rc ? 0 : slots;
+        virgl_pool_reaps++;
+        pthread_mutex_unlock(&virgl_blob_lock);
         if (!rc && !slots) {
             size_t span = resource->blob_direct.span;
             ps5wl_gpu_budget_release(resource->budget_blob_kind, resource->budget_blob_bytes);
@@ -2720,6 +2752,7 @@ int ps5wl_gpud_virgl_pool_reap(
             pthread_mutex_lock(&virgl_blob_lock);
             virgl_blob_pool_bytes -= span;
             virgl_pool_quarantined--;
+            virgl_pool_freed++;
             pthread_mutex_unlock(&virgl_blob_lock);
             free(resource);
             ++freed;
