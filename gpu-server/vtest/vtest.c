@@ -432,6 +432,11 @@ struct client {
     int fd;
     uint32_t ctx, resources, sync_count;       /* resources: live resources of this connection (own blobs + imports), bounded by LIMIT */
     uint64_t fence;
+    /* GL (virgl) connections: the highest fence id whose vrend fence (and the glFlush it implies) has not been issued yet because the next request is
+     * already queued and is another SUBMIT_CMD2: that submit's fence retires this one too (retire completes every pending fence <= its id).
+     * defer_next: set by the dispatcher for the request being executed. See virgl_fence_flush_deferred. */
+    uint64_t deferred_fence;
+    bool defer_next;
     uint64_t capture_id;
     uint64_t next_wait_slot;
     char name[256];
@@ -3707,6 +3712,30 @@ int ps5wl_gpud_require_virgl(void)
 #endif
 }
 #ifdef PS5WL_GPUD
+/* Issues the fence a run of queued submits left pending (virgl_submit): called whenever the request after a submit is not another SUBMIT_CMD2 (or
+ * not there), before the connection waits or runs anything else, so a sync point is never held back by deferral. */
+static void virgl_fence_flush_deferred(struct client *c)
+{
+    const uint64_t fence = c->deferred_fence;
+    if (!fence) return;
+    c->deferred_fence = 0;
+    virgl_begin();
+    const int rc = virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
+    virgl_end();
+    if (rc) {          /* no fence will follow: complete what is pending, as a rejected batch does */
+        sync_trace("virgl deferred fence refused ctx=%u fence=%llu rc=%d", c->virgl_ctx, (unsigned long long)fence, rc);
+        virgl_write_context_fence(NULL, c->virgl_ctx, 0, UINT64_MAX);
+    }
+}
+/* True when the next request of this connection is already in the socket buffer and is a SUBMIT_CMD2. */
+static bool virgl_next_request_is_submit(const struct client *c)
+{
+    uint32_t next[2];
+    const ssize_t n = recv(c->fd, next, sizeof(next), MSG_PEEK | MSG_DONTWAIT);
+    return n == (ssize_t)sizeof(next) && next[1] == VCMD_SUBMIT_CMD2;
+}
+#endif
+#ifdef PS5WL_GPUD
 #if PS5WL_GPUD_SLOW_REQUEST
 static uint64_t slow_now_ns(void)
 {
@@ -3819,7 +3848,15 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_SLOW_REQUEST
                 slow_stage_set(SLOW_VREND_FENCE);
 #endif
-                ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
+                /* Every submit of a queued run but the last leaves its fence to the next one: one flush and one Vulkan submission for the run
+                 * instead of one per request (a submit's fence stage was 256 us at the median, 21 submits a frame in Superposition). */
+                if (i + 1 < p[0] || c->defer_next) {
+                    c->deferred_fence = pending->fence;
+                    ok = true;
+                } else {
+                    c->deferred_fence = 0;
+                    ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
+                }
 #if PS5WL_GPUD_SLOW_REQUEST
                 slow_stage_set(SLOW_VREND);
 #endif
@@ -4371,7 +4408,11 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (c->resources) c->resources--;
         owned_remove(c, p[0]);
         return true;
-    case VCMD_SUBMIT_CMD2: return submit(c, p, n);
+    case VCMD_SUBMIT_CMD2:
+#ifdef PS5WL_GPUD
+        if (c->virgl_ctx) c->defer_next = virgl_next_request_is_submit(c);
+#endif
+        return submit(c, p, n);
     case VCMD_SYNC_CREATE:
         if (n != 2 || c->sync_count == LIMIT) return false;
         pthread_mutex_lock(&c->mutex);
@@ -4459,6 +4500,11 @@ static void *client_main(void *opaque)
 #endif
     for (;;) {
         struct pollfd pfd = {c->fd, POLLIN, 0};
+#ifdef PS5WL_GPUD
+        /* between requests: a fence left pending by a submit is issued unless the next request is itself a queued SUBMIT_CMD2 */
+        if (c->deferred_fence && header && !got && !virgl_next_request_is_submit(c))
+            virgl_fence_flush_deferred(c);
+#endif
 #ifdef PS5WL_PS5
         gpud_worker_phase(c, GPUD_WORKER_POLL, last_cmd);
 #endif
