@@ -334,6 +334,11 @@ struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
 struct virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
     uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
+#if PS5WL_GPUD_LOG_FWD
+    uint64_t created_ms;           /* post-mortem of a context error naming this resource */
+    uint32_t creator_ctx;
+    char creator_name[24];
+#endif
     uint64_t serial;       /* creation order, never reused: a guest resource id is (the kernel recycles the lowest free one) */
     unsigned references;
     struct iovec staging;
@@ -1935,12 +1940,28 @@ static struct virgl_renderer_callbacks virgl_callbacks = {
 /* vrend tracks its current GL context process-wide, whereas EGL binds it to
  * a thread. Rebind ctx0 on every client entry and release before another
  * socket's worker can enter; the sync worker owns its separate shared ctx. */
+#if PS5WL_GPUD_LOG_FWD
+/* Which thread holds virgl_lock (the post-mortem below runs inside vrend's logger, i.e. on the thread that holds it). */
+static _Thread_local unsigned virgl_lock_held;
+/* The last 512 reference drops (any connection): a resource that a context error names as illegal may have just
+ * lost a holder, or all of them. */
+static struct drop_rec {
+    uint32_t id, ctx;
+    uint64_t ms;
+    char name[20];
+    bool core_unmapped, last;
+} drop_ring[512];
+static unsigned drop_ring_n;
+#endif
 static void virgl_begin(void)
 {
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VIRGL_LOCK);
 #endif
     pthread_mutex_lock(&virgl_lock);
+#if PS5WL_GPUD_LOG_FWD
+    virgl_lock_held++;
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VREND_BIND);
 #endif
@@ -1955,6 +1976,9 @@ static void virgl_end(void)
     slow_stage_set(SLOW_VREND_UNBIND);
 #endif
     vrend_winsys_make_context_current(NULL);
+#if PS5WL_GPUD_LOG_FWD
+    virgl_lock_held--;
+#endif
     pthread_mutex_unlock(&virgl_lock);
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
@@ -2286,6 +2310,13 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
     *at = ref->next;
     bool last = !--resource->references;
     pthread_mutex_unlock(&virgl_mirror_lock);
+#if PS5WL_GPUD_LOG_FWD
+    {
+        struct drop_rec *d = &drop_ring[drop_ring_n++ % 512];
+        d->id = resource->id; d->ctx = c->virgl_ctx; d->ms = now_ms(); d->last = last; d->core_unmapped = core_unmapped;
+        snprintf(d->name, sizeof(d->name), "%s", c->name);
+    }
+#endif
     util_hash_table_remove(c->virgl_owned, virgl_key(resource->id));
     virgl_renderer_ctx_detach_resource(c->virgl_ctx, resource->id);
     if (last) {
@@ -2840,6 +2871,68 @@ static void gpud_refusal_note(const char *what, uint32_t rc, struct client *c, u
 }
 #endif
 
+#if PS5WL_GPUD_LOG_FWD
+/* One-shot on-error post-mortem, called from vrend's logger with the message of a context error that names a
+ * resource ('... context error reported <vctx> "<name>" Illegal resource <id>').  What gpud knew about <id>. */
+void gpud_resource_postmortem(const char *message)
+{
+    static unsigned reported;
+    const char *at = strstr(message, "Illegal resource ");
+    if (!at || reported >= 40) return;
+    unsigned id = 0, vctx = 0;
+    if (sscanf(at + 17, "%u", &id) != 1) return;
+    const char *cx = strstr(message, "context error reported ");
+    if (cx) sscanf(cx + 23, "%u", &vctx);
+    reported++;
+    const bool held = virgl_lock_held != 0;       /* this thread is inside virgl_begin: the registry is stable */
+    if (!held && pthread_mutex_trylock(&virgl_lock)) {
+        ps5log("gpud postmortem res=%u vctx=%u: registry busy (not read)", id, vctx);
+        return;
+    }
+    const uint64_t now = now_ms();
+    struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
+    char holders[400] = "";
+    size_t hn = 0;
+    unsigned nh = 0;
+    struct client *faulting = NULL;
+    if (!pthread_mutex_trylock(&clients_lock)) {
+        for (struct client *c = clients; c; c = c->next) {
+            if (c->virgl_ctx && c->virgl_ctx == vctx) faulting = c;
+            if (c->virgl_owned && util_hash_table_get(c->virgl_owned, virgl_key(id))) {
+                nh++;
+                if (hn < sizeof(holders) - 60)
+                    hn += (size_t)snprintf(holders + hn, sizeof(holders) - hn, " [vctx=%u fd=%d name=%.24s refs=1]",
+                                           c->virgl_ctx, c->fd, c->name);
+            }
+        }
+        pthread_mutex_unlock(&clients_lock);
+    } else {
+        snprintf(holders, sizeof(holders), " (client list busy)");
+    }
+    char drops[420] = "";
+    size_t dn = 0;
+    unsigned shown = 0;
+    for (unsigned i = 0; i < 512 && i < drop_ring_n && shown < 4; i++) {
+        const struct drop_rec *d = &drop_ring[(drop_ring_n - 1 - i) % 512];
+        if (d->id != id) continue;
+        shown++;
+        dn += (size_t)snprintf(drops + dn, sizeof(drops) - dn, " [%llums ago vctx=%u name=%.20s %s%s]",
+                               (unsigned long long)(now - d->ms), d->ctx, d->name,
+                               d->core_unmapped ? "UNREF" : "client-close", d->last ? " LAST-REF resource destroyed" : "");
+    }
+    if (res)
+        ps5log("gpud postmortem res=%u vctx=%u: EXISTS serial=%llu age=%llums created-by vctx=%u name=%.24s target=%u fmt=%u bind=%#x %ux%ux%u references=%u holders=%u:%s | faulting conn attach count for it=%u (%s) | recent drops:%s",
+               id, vctx, (unsigned long long)res->serial, (unsigned long long)(now - res->created_ms), res->creator_ctx,
+               res->creator_name, res->target, res->format, res->bind, res->width, res->height, res->depth, res->references,
+               nh, holders, faulting && faulting->virgl_owned && util_hash_table_get(faulting->virgl_owned, virgl_key(id)) ? 1u : 0u,
+               faulting ? "connection found" : "connection not found", dn ? drops : " none");
+    else
+        ps5log("gpud postmortem res=%u vctx=%u: NOT IN THE REGISTRY (never created here, or destroyed) holders=%u:%s | faulting conn attach count=0 (%s) | recent drops:%s",
+               id, vctx, nh, holders, faulting ? "connection found" : "connection not found", dn ? drops : " none");
+    if (!held) pthread_mutex_unlock(&virgl_lock);
+}
+#endif
+
 static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 {
     if (!c->virgl_ctx || !p[0] || p[0] >= 0x80000000u ||
@@ -2881,6 +2974,11 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         res->width = p[4]; res->height = p[5]; res->depth = p[6];
         res->array_size = p[7]; res->last_level = p[8];
         res->bind = p[3]; res->flags = p[10]; res->samples = p[9];
+#if PS5WL_GPUD_LOG_FWD
+        res->created_ms = now_ms();
+        res->creator_ctx = c->virgl_ctx;
+        snprintf(res->creator_name, sizeof(res->creator_name), "%s", c->name);
+#endif
         if (util_hash_table_set(virgl_resources, virgl_key(res->id), res) != PIPE_OK) {
             rc = ENOMEM;
         } else {

@@ -211,6 +211,9 @@ static void retire(uint32_t id, uint32_t ring, uint64_t fence)
 static void logger(enum virgl_log_level_flags level, const char *message, void *opaque)
 {
     (void)level; (void)opaque;
+#if PS5WL_GPUD_LOG_FWD
+    if (strstr(message, "Illegal resource ")) gpud_resource_postmortem(message);
+#endif
 #ifdef PS5WL_PS5
     ps5log("gpud: %s", message);
 #else

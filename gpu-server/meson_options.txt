@@ -10,3 +10,5 @@ option('inplace_app', type: 'string',
        description: 'Directory holding the sealed ps5wl_rammap.{c,h} and the core ABI headers (build/ps5/session-inputs)')
 option('phase_hist', type: 'boolean', value: false,
        description: 'Host test of the default-off gpud phase histograms (also forces the slow-request stage clock on)')
+option('log_fwd', type: 'boolean', value: false,
+       description: 'Host test of the default-off gpud diagnostics (stderr forwarder, res-share/res-shape census, post-mortem, refusal lines)')
