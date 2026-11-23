@@ -48,9 +48,10 @@ static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs sta
 static unsigned context_count, max_contexts;
 #ifdef PS5WL_PS5
 #define GPUD_DEFAULT_CONTEXTS 64
-/* The 512 MiB pinned HOST_VISIBLE pool can spill into flexible SHM. A second
- * 512 MiB is an admission budget, not a promise of available flexible pages. */
-#define GPUD_DEFAULT_HOST_MIB 1024
+/* Per-context HOST_VISIBLE admission. The direct pool grows on demand from whatever direct memory the console has left
+ * (ps5_venus_pool.h) up to the core's 4 GiB pool cap, and the gpu budget (pool charge against the direct limit, flexible window
+ * for the SHM spill) is what really bounds it: this per-context cap must not be the smaller number. */
+#define GPUD_DEFAULT_HOST_MIB 4096
 /* 12 GiB direct total - 8 GiB guest donation - 512 MiB Venus pool leaves
  * 3.5 GiB before RADV, VideoOut and virgl staging. Keep 512 MiB uncommitted. */
 #define GPUD_DEFAULT_DEVICE_MIB 3072

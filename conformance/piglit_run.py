@@ -27,8 +27,11 @@ def env_for(mode, server):
 
 def run_one(cmd, env, timeout):
     t0 = time.monotonic()
-    p = subprocess.Popen(shlex.split(cmd), cwd=PIGLIT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        p = subprocess.Popen(shlex.split(cmd), cwd=PIGLIT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except FileNotFoundError:        # a test binary this build does not have (GLX tests, no X in the harness): not a result
+        return 'skip', 'binary not built', time.monotonic() - t0
     try:
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -54,7 +57,7 @@ def run_one(cmd, env, timeout):
 def worker(args, wid, queue, lock, results):
     wdir = Path(args.out) / f'w{wid}'
     wdir.mkdir(parents=True, exist_ok=True)
-    server = run.Server(wdir, open(wdir / 'gpud.log', 'ab')) if args.mode == 'gl-gpud' else None
+    server = run.Server(wdir, open(wdir / 'gpud.log', 'ab'), args.inplace) if args.mode == 'gl-gpud' else None
     while True:
         with lock:
             if not queue:
@@ -80,6 +83,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--timeout', type=int, default=60)
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--inplace', action='store_true', help='gl-gpud on the console route (gpud-host-inplace, ATTACH_RUNS backing, TRANSFER3D)')
     args = ap.parse_args()
     args.out = str(Path(args.out).resolve())
     tests = [l.rstrip('\n').split('\t', 1) for l in Path(args.list).read_text().split('\n') if l]

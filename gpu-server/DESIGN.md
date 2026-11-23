@@ -507,6 +507,14 @@ free, so the pool charge never drops below the live slice charge. `tests/ps5-ven
 physical-range model) covers growth, trim, deferral while busy, refusal at the direct limit, RADV coexistence, the pool cap,
 concurrent growth and teardown.
 
+A virgl connection's references to resources are found by id through the connection's hash and unlinked from a doubly linked list
+(`virgl_owned_ref`, `virgl_drop_ref`): UNREF and teardown cost the same with one resource or thirty thousand (the anchor holds a
+reference to every resource of every context; the old list walk made an app's exit O(n^2) under the global lock, 15,677 UNREFs at
+3-7 ms freezing every GL client for 34 s). `tests/vtest-unref-scale.py`: 12,000 resources, mean per UNREF 98 us -> 12 us, flat.
+The persistent-buffer mirror compares guest bytes against the shadow in 1 KiB blocks with AVX2 (SSE2 without) and looks at single
+bytes only inside a block that differs (`vtest/virgl_mirror.h`, exact against the scalar reference in `tests/virgl-mirror.c`); the
+15 s `virgl blob mirror` line reports `scan_ms`.
+
 Allocation accounting includes blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
 context, rather than 65,536: a stock D3D12 descriptor workload retains two
 sets of 65,536 image views and two sets of 65,536 buffer views concurrently,
