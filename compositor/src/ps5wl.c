@@ -2210,6 +2210,13 @@ static int compositor_main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
+#ifdef PS5WL_RADV_DEBUG
+	/* Build knob (GPU_RADV_DEBUG, default empty = untouched): RADV reads it when a Vulkan instance is created, which is after this. */
+	if (PS5WL_RADV_DEBUG[0] != '\0') {
+		setenv("RADV_DEBUG", PS5WL_RADV_DEBUG, 1);
+		ps5log("RADV_DEBUG=%s (build knob GPU_RADV_DEBUG)", PS5WL_RADV_DEBUG);
+	}
+#endif
 #if defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
 	/* The startup measurement is provisional until the donor has returned
 	 * its post-donation physical free extent. No SDK query occurs in reserve. */

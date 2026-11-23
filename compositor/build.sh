@@ -139,7 +139,7 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dprocess_alloc=${PS5WL_PROCESS_ALLOC:-false}" "-Dprocess_alloc_arena_mib=${PS5WL_PROCESS_ALLOC_ARENA_MIB:-1024}")
     args+=("-Dinput_correlation=${PS5WL_INPUT_CORRELATION:-false}")
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
-    args+=("-Dzc_trace=${PS5WL_ZC_TRACE:-false}")
+    args+=("-Dzc_trace=${PS5WL_ZC_TRACE:-false}" "-Dradv_debug=${PS5WL_RADV_DEBUG:-}")
     args+=("-Dflip_timing=${PS5WL_FLIP_TIMING:-false}" "-Didle_flip_lead_us=${PS5WL_IDLE_FLIP_LEAD_US:-4000}")
     args+=("-Dgpu_flexible_delta_mib=${PS5WL_GPU_FLEXIBLE_DELTA_MIB:-409}"
            "-Dgpu_direct_reserve_mib=${PS5WL_GPU_DIRECT_RESERVE_MIB:-512}" "-Dvenus_pool_mib=${PS5WL_VENUS_POOL_MIB:-512}")

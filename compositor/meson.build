@@ -53,6 +53,7 @@ if meson.is_cross_build()
     '-DPS5WL_VENUS_POOL_MIB=' + get_option('venus_pool_mib').to_string(),
     '-DPS5WL_GPU_DIRECT_RESERVE_MIB=' + get_option('gpu_direct_reserve_mib').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_RENDERER_DEFAULT="' + get_option('ps5_renderer') + '"', language: 'c')
+  add_project_arguments('-DPS5WL_RADV_DEBUG="' + get_option('radv_debug') + '"', language: 'c')
   wayland_scanner = find_program('wayland-scanner', native: true)
   zc_protocol = files('src/backend/ps5/ps5-zc-scanout.xml')
   zc_server_header = custom_target('ps5-zc-scanout-server-header',

@@ -62,3 +62,5 @@ option('process_alloc', type: 'boolean', value: false,
   description: 'PS5 payload only: route the executable\'s malloc family through mimalloc over one pre-reserved arena (gpu-server/alloc, GNU ld --wrap); requests over 8 MiB, arena exhaustion and foreign pointers use the SDK allocator. Does not cover Mesa DSOs. Off by default')
 option('process_alloc_arena_mib', type: 'integer', value: 1024, min: 64, max: 65536,
   description: 'Virtual size of the process allocator arena in MiB (demand-committed, allocated in 32 MiB blocks, at least one block per allocating thread); only with -Dprocess_alloc=true')
+option('radv_debug', type: 'string', value: '',
+  description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (gpud/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')
