@@ -1,0 +1,45 @@
+--- a/src/venus/vkr_library.c	2026-11-23 10:45:08.419811807 -0700
++++ b/src/venus/vkr_library.c	2026-11-23 10:45:08.438145131 -0700
+@@ -48,32 +48,21 @@
+       return false;
+    }
+ 
+-   /* Clear any existing error */
+-   dlerror();
+-
++   /* vkGetInstanceProcAddr is resolved once for the process and cached (ps5wl_vulkan_instance_proc_addr): resolving it per context with dlsym
++    * failed with "Invalid argument" after a GL client had come and gone (R24), refusing every later Vulkan client, though the library was
++    * still mapped and in use. */
++   char why[400];
++   void *address = ps5wl_vulkan_instance_proc_addr(why, sizeof(why));
++   if (address == NULL) {
++      vkr_log("failed to load vkGetInstanceProcAddr: %s", why);
++      goto fail;
++   }
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wpedantic"
+    /* ISO C forbids conversion of object pointer to function pointer type */
+-   lib->GetInstanceProcAddr =
+-      (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vkGetInstanceProcAddr");
+-   if (!lib->GetInstanceProcAddr) {
+-      dlerror();
+-      lib->GetInstanceProcAddr =
+-         (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vk_icdGetInstanceProcAddr");
+-   }
++   lib->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)address;
+ #pragma GCC diagnostic pop
+ 
+-   char *error = dlerror();
+-   if (error != NULL) {
+-      vkr_log("dlerror: %s", error);
+-      goto fail;
+-   }
+-
+-   if (lib->GetInstanceProcAddr == NULL) {
+-      vkr_log("failed to load vkGetInstanceProcAddr: %s", dlerror());
+-      goto fail;
+-   }
+-
+    return true;
+ 
+ fail:
