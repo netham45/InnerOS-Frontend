@@ -113,6 +113,20 @@ static void ps5log(const char *fmt, ...)
 #endif
 #endif
 #endif /* PS5WL_GPUD_SUBMIT_PC_PROFILE_TEST */
+/* Default-off all-request phase histograms (vtest/gpud_phase_hist.h): per
+ * command wall time and per-stage time, vrend fence submit-to-retire latency
+ * and what woke the fence poll. Built with gpu-server/build.py ps5 --phase-hist
+ * (or -Dphase_hist=true on the host). It rides on the slow-request stage clock,
+ * which it therefore requires. */
+#ifndef PS5WL_GPUD_PHASE_HIST
+#define PS5WL_GPUD_PHASE_HIST 0
+#endif
+#if PS5WL_GPUD_PHASE_HIST
+#if !PS5WL_GPUD_SLOW_REQUEST
+#error PS5WL_GPUD_PHASE_HIST needs PS5WL_GPUD_SLOW_REQUEST=1
+#endif
+#include "gpud_phase_hist.h"
+#endif
 
 /* Diagnostic opt-in: no signal handler, TLS, or sampling in ordinary builds.
  * The host fixture includes this exact sampler with Linux's ucontext decoder;
@@ -293,7 +307,11 @@ static void gpud_submit_pc_end(struct gpud_submit_pc_slot *slot,
 #define MAX_WORDS (4u * 1024u * 1024u)
 struct sync { uint64_t value; bool live; };
 struct point { uint32_t id; uint64_t value; };
-struct pending { struct pending *next; uint64_t fence, submitted_ms; uint32_t ring; unsigned count; struct point points[]; };
+struct pending { struct pending *next; uint64_t fence, submitted_ms;
+#if PS5WL_GPUD_PHASE_HIST
+    uint64_t submitted_ns;
+#endif
+    uint32_t ring; unsigned count; struct point points[]; };
 struct waiting { struct waiting *next; int readfd, writefd; uint64_t deadline, capture_slot; bool any; unsigned count; struct point points[]; };
 /* The shared-memory object behind a resource of this connection (an own blob or an import), by identity: the compositor resolves a linux-dmabuf descriptor with it (S2). */
 struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
@@ -1126,6 +1144,39 @@ static void slow_start(struct slow_request *s)
 static const char *slow_command_name(uint32_t cmd);
 static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
                              uint32_t *resource);
+#if PS5WL_GPUD_PHASE_HIST
+/* One row per command class; unknown commands share the last row. */
+enum ph_cmd {
+    PH_SUBMIT_CMD2, PH_SUBMIT_CMD, PH_TRANSFER_GET, PH_TRANSFER_PUT, PH_BUSY_WAIT,
+    PH_RESOURCE_UNREF, PH_CREATE_GLOBAL, PH_ATTACH_GLOBAL, PH_ATTACH_RUNS,
+    PH_TRANSFER_LAYOUT, PH_SUBMIT_STATUS, PH_SYNC_WAIT, PH_SYNC_OTHER, PH_CONTEXT_INIT,
+    PH_BLOB, PH_SCANOUT, PH_OTHER, PH_CMD_COUNT
+};
+static const char *const ph_cmd_name[PH_CMD_COUNT] = {
+    "SUBMIT_CMD2", "SUBMIT_CMD", "TRANSFER_GET", "TRANSFER_PUT", "RESOURCE_BUSY_WAIT",
+    "RESOURCE_UNREF", "RESOURCE_CREATE_GLOBAL", "RESOURCE_ATTACH_GLOBAL", "RESOURCE_ATTACH_RUNS",
+    "RESOURCE_TRANSFER_LAYOUT", "GET_LAST_SUBMIT_STATUS", "SYNC_WAIT", "SYNC_OTHER", "CONTEXT_INIT",
+    "RESOURCE_CREATE_BLOB", "SCANOUT", "other"
+};
+static const char *const ph_stage_short[SLOW_STAGE_COUNT] = {
+    "recv", "sockwait", "dispatch", "lockq", "bind", "vrend", "submit", "fence",
+    "unbind", "coresubmit", "corefence"
+};
+static struct ph_hist ph_wall[PH_CMD_COUNT];
+static struct ph_hist ph_stage[PH_CMD_COUNT][SLOW_STAGE_COUNT];
+static struct ph_hist ph_fence_latency;                 /* vrend fence: submitted -> retired callback */
+static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeout_idle, ph_poll_other;
+static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
+static unsigned ph_cmd_slot(uint32_t cmd);
+/* The finished request's wall time and every stage it actually spent time in. */
+static void ph_request(uint32_t cmd, uint64_t wall_ns, const uint64_t *spent)
+{
+    unsigned slot = ph_cmd_slot(cmd);
+    ph_record(&ph_wall[slot], wall_ns);
+    for (unsigned i = 0; i < SLOW_STAGE_COUNT; i++)
+        if (spent[i]) ph_record(&ph_stage[slot][i], spent[i]);
+}
+#endif
 static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
                         const uint32_t *p, uint32_t n)
 {
@@ -1134,6 +1185,9 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
     s->spent[s->stage] += end - s->stage_ns;
     s->active = false;
     uint64_t wall = end - s->start_ns;
+#if PS5WL_GPUD_PHASE_HIST
+    ph_request(cmd, wall, s->spent);
+#endif
     if (wall <= 1000000000ull) return;
     uint64_t cpu_end = slow_clock(CLOCK_THREAD_CPUTIME_ID);
     bool cpu_valid = s->cpu_ns && cpu_end >= s->cpu_ns;
@@ -1202,6 +1256,34 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_SCANOUT_RELEASE 0x10cu
 #define VCMD_SCANOUT_DUMB_BEGIN 0x10eu
 #define VCMD_SCANOUT_DUMB_RUNS 0x10fu
+#endif
+#if PS5WL_GPUD_PHASE_HIST
+static unsigned ph_cmd_slot(uint32_t cmd)
+{
+    switch (cmd) {
+    case VCMD_SUBMIT_CMD2: return PH_SUBMIT_CMD2;
+    case VCMD_SUBMIT_CMD: return PH_SUBMIT_CMD;
+    case VCMD_TRANSFER_GET: return PH_TRANSFER_GET;
+    case VCMD_TRANSFER_PUT: return PH_TRANSFER_PUT;
+    case VCMD_RESOURCE_BUSY_WAIT: return PH_BUSY_WAIT;
+    case VCMD_RESOURCE_UNREF: return PH_RESOURCE_UNREF;
+    case VCMD_SYNC_WAIT: return PH_SYNC_WAIT;
+    case VCMD_SYNC_CREATE: case VCMD_SYNC_UNREF: case VCMD_SYNC_READ: case VCMD_SYNC_WRITE:
+        return PH_SYNC_OTHER;
+    case VCMD_CONTEXT_INIT: return PH_CONTEXT_INIT;
+    case VCMD_RESOURCE_CREATE_BLOB: return PH_BLOB;
+#ifdef PS5WL_GPUD
+    case VCMD_RESOURCE_CREATE_GLOBAL: return PH_CREATE_GLOBAL;
+    case VCMD_RESOURCE_ATTACH_GLOBAL: return PH_ATTACH_GLOBAL;
+    case VCMD_RESOURCE_ATTACH_RUNS: return PH_ATTACH_RUNS;
+    case VCMD_RESOURCE_TRANSFER_LAYOUT: return PH_TRANSFER_LAYOUT;
+    case VCMD_GET_LAST_SUBMIT_STATUS: return PH_SUBMIT_STATUS;
+    case VCMD_SCANOUT_EXPORT: case VCMD_SCANOUT_RELEASE:
+    case VCMD_SCANOUT_DUMB_BEGIN: case VCMD_SCANOUT_DUMB_RUNS: return PH_SCANOUT;
+#endif
+    default: return PH_OTHER;
+    }
+}
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST
 static const char *slow_command_name(uint32_t cmd)
@@ -1279,6 +1361,91 @@ static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
     }
 }
 #endif
+#if PS5WL_GPUD_PHASE_HIST
+#ifdef PS5WL_PS5
+#define PH_LOG(...) ps5log(__VA_ARGS__)
+#else
+#define PH_LOG(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#endif
+/* One drained interval (deltas): a line per command class that ran, the fence
+ * latency, and what woke the fence poll. Stage fields are p50/p95/max in us
+ * (bucket upper bounds) and are listed only for stages that ran. */
+static void ph_report(uint64_t interval_ms)
+{
+    for (unsigned c = 0; c < PH_CMD_COUNT; c++) {
+        struct ph_snapshot w;
+        ph_take(&ph_wall[c], &w);
+        struct ph_snapshot st[SLOW_STAGE_COUNT];
+        for (unsigned i = 0; i < SLOW_STAGE_COUNT; i++) ph_take(&ph_stage[c][i], &st[i]);
+        if (!w.n) continue;
+        char line[896];
+        int n = snprintf(line, sizeof(line),
+                         "gpud phase-hist interval_ms=%llu cmd=%s n=%llu wall_us p50=%llu p95=%llu p99=%llu max=%llu avg=%llu stages(n,p50/p95/max_us):",
+                         (unsigned long long)interval_ms, ph_cmd_name[c], (unsigned long long)w.n,
+                         (unsigned long long)ph_percentile_us(&w, 50), (unsigned long long)ph_percentile_us(&w, 95),
+                         (unsigned long long)ph_percentile_us(&w, 99), (unsigned long long)(w.max_ns / 1000u),
+                         (unsigned long long)(w.sum_ns / w.n / 1000u));
+        for (unsigned i = 0; i < SLOW_STAGE_COUNT && n > 0 && n < (int)sizeof(line); i++) {
+            if (!st[i].n) continue;
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " %s=%llu,%llu/%llu/%llu", ph_stage_short[i],
+                          (unsigned long long)st[i].n, (unsigned long long)ph_percentile_us(&st[i], 50),
+                          (unsigned long long)ph_percentile_us(&st[i], 95), (unsigned long long)(st[i].max_ns / 1000u));
+        }
+        PH_LOG("%s", line);
+    }
+    struct ph_snapshot f;
+    ph_take(&ph_fence_latency, &f);
+    uint64_t pipe = atomic_exchange_explicit(&ph_poll_pipe, 0, memory_order_relaxed);
+    uint64_t tmo_pending = atomic_exchange_explicit(&ph_poll_timeout_pending, 0, memory_order_relaxed);
+    uint64_t tmo_idle = atomic_exchange_explicit(&ph_poll_timeout_idle, 0, memory_order_relaxed);
+    uint64_t other = atomic_exchange_explicit(&ph_poll_other, 0, memory_order_relaxed);
+    uint64_t retired = atomic_exchange_explicit(&ph_fences_retired, 0, memory_order_relaxed);
+    uint64_t callbacks = atomic_exchange_explicit(&ph_retire_callbacks, 0, memory_order_relaxed);
+    if (f.n || pipe || tmo_pending || tmo_idle || other || callbacks)
+        PH_LOG("gpud phase-hist interval_ms=%llu fence n=%llu submit_to_retire_us p50=%llu p95=%llu p99=%llu max=%llu | retire_callbacks=%llu retired=%llu | accept-poll wake pipe=%llu timeout_pending=%llu timeout_idle=%llu socket=%llu pending_now=%u",
+               (unsigned long long)interval_ms, (unsigned long long)f.n,
+               (unsigned long long)ph_percentile_us(&f, 50), (unsigned long long)ph_percentile_us(&f, 95),
+               (unsigned long long)ph_percentile_us(&f, 99), (unsigned long long)(f.max_ns / 1000u),
+               (unsigned long long)callbacks, (unsigned long long)retired,
+               (unsigned long long)pipe, (unsigned long long)tmo_pending, (unsigned long long)tmo_idle,
+               (unsigned long long)other, atomic_load(&virgl_pending_fences));
+}
+#undef PH_LOG
+static void ph_tick(void)
+{
+    static uint64_t last_ms;
+    static uint64_t interval_ms;
+    uint64_t now = now_ms();
+    if (!interval_ms) {
+        interval_ms = 15000;
+#ifndef PS5WL_PS5
+        const char *env = getenv("GPUD_PHASE_HIST_INTERVAL_MS"); /* host tests only */
+        if (env && strtoul(env, NULL, 10) > 0) interval_ms = strtoul(env, NULL, 10);
+#endif
+        last_ms = now;
+        return;
+    }
+    if (now - last_ms < interval_ms) return;
+    ph_report(now - last_ms);
+    last_ms = now;
+}
+#endif
+#if PS5WL_GPUD_PHASE_HIST && !defined(PS5WL_PS5)
+/* Host tests have no PS5 watchdog: a sleeping reporter thread drains the
+ * histograms. Never built for the console (its 1 s watchdog calls ph_tick). */
+static pthread_t ph_host_thread;
+static atomic_bool ph_host_stop, ph_host_started;
+static void *ph_host_main(void *unused)
+{
+    (void)unused;
+    while (!atomic_load(&ph_host_stop)) {
+        const struct timespec nap = {0, 50 * 1000000};
+        nanosleep(&nap, NULL);
+        ph_tick();
+    }
+    return NULL;
+}
+#endif
 #ifdef PS5WL_PS5
 enum { GPUD_WORKER_POLL = 1, GPUD_WORKER_RECV, GPUD_WORKER_COMMAND,
        GPUD_WORKER_TEARDOWN };
@@ -1334,6 +1501,9 @@ static void *gpud_watchdog_main(void *unused)
         if (watchdog_stop) break;
         pthread_mutex_unlock(&watchdog_lock);
         gpud_watch_workers();
+#if PS5WL_GPUD_PHASE_HIST
+        ph_tick();
+#endif
 #if defined(PS5WL_GPUD) && defined(PS5WL_PS5)
         virgl_rammap_quiesce_tick();
 #endif
@@ -1343,6 +1513,13 @@ static void *gpud_watchdog_main(void *unused)
     pthread_cond_broadcast(&watchdog_cond);
     pthread_mutex_unlock(&watchdog_lock);
     return NULL;
+}
+#endif
+#if PS5WL_GPUD_PHASE_HIST
+static uint64_t ph_now_ns(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 #endif
 #if defined(PS5WL_GPUD) && (!defined(PS5WL_PS5) || PS5WL_GPUD_VTEST_TRACE)
@@ -1622,6 +1799,10 @@ static void virgl_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
 #if !defined(PS5WL_PS5) || PS5WL_GPUD_VTEST_TRACE
     uint64_t retired_ns = virgl_now_ns();
 #endif
+#if PS5WL_GPUD_PHASE_HIST
+    const uint64_t ph_retired_ns = ph_now_ns();
+    atomic_fetch_add_explicit(&ph_retire_callbacks, 1, memory_order_relaxed);
+#endif
     pthread_mutex_lock(&clients_lock);
     for (struct client *c = clients; c; c = c->next) {
         if (c->virgl_ctx != ctx) continue;
@@ -1645,6 +1826,11 @@ static void virgl_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
             sync_trace_verbose("virgl fence-retire time_ns=%llu ctx=%u ring=%u fence=%llu submitted_ms=%llu",
                        (unsigned long long)retired_ns, ctx, ring,
                        (unsigned long long)p->fence, (unsigned long long)p->submitted_ms);
+#if PS5WL_GPUD_PHASE_HIST
+            if (p->submitted_ns && ph_retired_ns >= p->submitted_ns)
+                ph_record(&ph_fence_latency, ph_retired_ns - p->submitted_ns);
+            atomic_fetch_add_explicit(&ph_fences_retired, 1, memory_order_relaxed);
+#endif
             *at = p->next; free(p); c->pending_count--;
             atomic_fetch_sub(&virgl_pending_fences, 1);
         }
@@ -3112,6 +3298,9 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                 pending->ring = 0;
                 pending->fence = ++c->fence;
                 pending->submitted_ms = now_ms();
+#if PS5WL_GPUD_PHASE_HIST
+                pending->submitted_ns = ph_now_ns();
+#endif
                 for (uint32_t j = 0; j < b[4]; j++) {
                     uint32_t *s = &p[b[3] + j * 3];
                     pending->points[j] = (struct point){s[0], u64(s + 1)};
@@ -4147,6 +4336,16 @@ static void *accept_main(void *unused)
 #endif
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0 || fds[1].revents) break;
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_GPUD)
+        /* What ended this poll: the vrend sync thread's pipe, the 20 ms
+         * fallback with fences pending (a lost/late wake), the fallback idle,
+         * or a socket event. */
+        if (fds[2].revents & POLLIN) atomic_fetch_add_explicit(&ph_poll_pipe, 1, memory_order_relaxed);
+        else if (!ready && atomic_load(&virgl_pending_fences))
+            atomic_fetch_add_explicit(&ph_poll_timeout_pending, 1, memory_order_relaxed);
+        else if (!ready) atomic_fetch_add_explicit(&ph_poll_timeout_idle, 1, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&ph_poll_other, 1, memory_order_relaxed);
+#endif
 #ifdef PS5WL_GPUD
         if ((fds[2].revents & POLLIN) || (!ready && atomic_load(&virgl_pending_fences))) {
             virgl_begin();
@@ -4452,6 +4651,9 @@ int gpud_vtest_start(const char *path)
         return -error;
     }
     accepting = true;
+#if PS5WL_GPUD_PHASE_HIST && !defined(PS5WL_PS5)
+    if (!pthread_create(&ph_host_thread, NULL, ph_host_main, NULL)) atomic_store(&ph_host_started, true);
+#endif
 #ifdef PS5WL_PS5
     pthread_mutex_lock(&watchdog_lock);
     watchdog_stop = watchdog_done = false;
@@ -4532,6 +4734,14 @@ int gpud_vtest_drain(unsigned ms)
     int error = 0;
     while (clients && !error) error = pthread_cond_timedwait(&clients_cond, &clients_lock, &until);
     bool done = !clients; pthread_mutex_unlock(&clients_lock);
+#if PS5WL_GPUD_PHASE_HIST && !defined(PS5WL_PS5)
+    if (done && atomic_load(&ph_host_started)) {
+        atomic_store(&ph_host_stop, true);
+        pthread_join(ph_host_thread, NULL);
+        atomic_store(&ph_host_started, false);
+        atomic_store(&ph_host_stop, false);
+    }
+#endif
 #ifdef PS5WL_PS5
     if (done && watchdog_started) {
         pthread_mutex_lock(&watchdog_lock);

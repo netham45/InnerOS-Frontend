@@ -846,6 +846,37 @@ code, in-process ticket probe), `tests/ps5-dumb-scanout-wire.c`,
 `compositor/tests/session-dumb-adapter.c` (fake SDK, extent-crossing runs),
 `compositor/tests/zc-import-host.c` (LINEAR import and redraw on lavapipe).
 
+## Refused backing and the poisoned guest context (G5 prep)
+
+`tests/vtest-attach-refusal.py` and `tests/vtest-attach-budget.py` (real gpud,
+real RAMMAP library, fake core with injectable MAP refusals, real vrend) pin
+down what a refused `ATTACH_RUNS` does:
+
+- gpud and the library keep the refusal inside one resource: positive ENOMEM,
+  nothing stays mapped (a resource whose second RAMMAP call is refused gives
+  back the first call's windows), the connection and every other resource keep
+  working, the same resource attaches on retry, 600 refused 2000-run attaches
+  leak no partial-run metadata, and UNREF leaves no window.
+- Superposition's 66,355,200-byte / 36-run resource and ~2364 scattered
+  entries attach in place; filling the library budget (13 x 64 MiB here)
+  ends in a clean ENOMEM for the next resource and releasing resources makes
+  room again.
+- **Hazard (virglrenderer 1.2.0, not gpud):** vrend latches `ctx->in_error`
+  on the first context error and never clears it (`vrend_renderer.c`
+  `vrend_report_context_error_internal`, `vrend_hw_switch_context_with_sub`
+  refuses an errored context). A stream that references a resource whose
+  backing was refused therefore kills that guest context for the rest of the
+  session (test: next valid stream on it fails; other contexts and new
+  connections are fine). gpud cannot repair it. The poison cascade of the old
+  Superposition runs (R1001/R1008) is this: a refused backing makes the core
+  drop a whole SUBMIT_3D stream, the dropped stream's CREATE_OBJECTs never
+  exist, and later commands reference missing handles. The test also shows the
+  remedy is feasible: the same stream with only the offending command skipped
+  (a same-length NOP) is accepted by vrend, the valid commands run and the
+  context stays healthy. That skip belongs in the core's stream walk
+  (`virgl_submit_run`: forward the commands around the unbacked transfer
+  instead of failing the stream).
+
 ## R4s4 backing refusal and memory accounting
 
 On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final

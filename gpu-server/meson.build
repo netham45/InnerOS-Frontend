@@ -78,6 +78,9 @@ endif
 if get_option('inplace_test')
   add_project_arguments('-DPS5WL_GPUD_INPLACE_TEST=1', language: 'c')
 endif
+if get_option('phase_hist')
+  add_project_arguments('-DPS5WL_GPUD_PHASE_HIST=1', '-DPS5WL_GPUD_SLOW_REQUEST=1', language: 'c')
+endif
 if get_option('virgl_gl')
   # Keep virgl and Venus in one archive: both share the virgl resource table
   # and Mesa utility objects, so a second full libvirglrenderer would duplicate
