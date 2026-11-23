@@ -148,8 +148,9 @@ def run(exe):
             check('after releasing three resources the refused shape attaches',
                   attach(a, 500 + refused_at[0], [(refused_at[0] * 0x4000 + i * 0x400000, 0x200000) for i in range(32)]) == 0)
             # 3b. The call-slot cap: every live RAMMAP call (one per attached resource of up to 64
-            # segments) holds one of the core's 4096 slots; the library stops at 4000. g44
-            # (Superposition) hit exactly this at resource id 7157 with ~309 MB live:
+            # segments) holds one of the core's slots (32768 from hwgl13y, 4096 before); the library
+            # stops at PS5WL_RAMMAP_MAX_LIVE_MAPS (32000). g44 (Superposition, 4000 cap) hit this at
+            # resource id 7157 with ~309 MB live:
             # `refuse attach: 1 segments 16384 bytes (live 309772288 bytes 4000 maps; ...)`.
             # Release everything first, then attach one-group resources until refused.
             for r in created:
@@ -157,7 +158,7 @@ def run(exe):
             created.clear()
             assert a.alive()
             small, first_refused = 0, None
-            for k in range(4100):
+            for k in range(32100):
                 rid = 1000 + k
                 if create(a, rid):
                     break
@@ -167,7 +168,7 @@ def run(exe):
                     first_refused = (k, rc)
                     break
                 small += 1
-            check('one-group resources: the library refuses at 4000 live RAMMAP calls (the peer holds one: got %d)' % small, small == 4000 - 1)
+            check('one-group resources: the library refuses at 32000 live RAMMAP calls (the peer holds one: got %d)' % small, small == 32000 - 1)
             check('and the refusal is the clean ENOMEM', first_refused is not None and first_refused[1] == errno.ENOMEM)
             check('connection alive, resource 1000 still moves data through its window',
                   a.alive() and transfer(a, 1000, ar.TO_HOST) == 0)
@@ -177,7 +178,7 @@ def run(exe):
             for r in created:
                 a.send(ar.UNREF_GLOBAL, [r])
             created.clear()
-            check('4000 resources released', a.alive())
+            check('32000 resources released', a.alive())
             # 5. Everything released: no window left.
             for r in created:
                 a.send(ar.UNREF_GLOBAL, [r])

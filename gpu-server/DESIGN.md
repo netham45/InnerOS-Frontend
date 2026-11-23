@@ -915,13 +915,16 @@ resources of one connection. gpud now has a separate `RESOURCE_LIMIT` (65536;
 a resource is a hash entry plus a struct, no array is sized by it).
 `tests/vtest-attach-scale.py` (12,000 and 30,000 concurrent small scattered
 resources of 1-5 groups, data checked, three half-churn waves, nothing left
-mapped, attach cost flat) passes on the host against a library and fake core
-WITHOUT the call cap: build `gpud-host-inplace` with `-Dinplace_app` pointing at
-a copy of `build/ps5/session-inputs` whose `ps5wl_rammap.h` has
-`PS5WL_RAMMAP_MAX_LIVE_MAPS` raised, and `-Dc_args=-DFAKE_MAPPINGS=...`
-(`compositor/tests/rammap-fake-core.h`, 65536 slots by default). The console
-core still has 4096 slots; `vtest-attach-budget.py` pins today's cap (refusal at
-exactly 4000 live calls) and must be updated together with the core change.
+mapped, attach cost flat: 30k = 2.2/1.9/2.2/2.3 s per 7.5k attaches) passes on
+the host. Capacity change (core hwgl13y: 32768 RAMMAP slots, GPU_RES_MAX 32768):
+`PS5WL_RAMMAP_MAX_LIVE_MAPS` 4000 -> 32000 in `ps5/app/ps5wl_rammap.h`, and the
+arena first-fit search starts at a lowest-free hint and skips fully-busy
+bytes (same answer as a scan from granule 0, proven against a plain scan over
+random attach/release/block sequences by `compositor/tests/rammap-arena-first-fit.c`;
+a mutant that never lowers the hint fails it). `vtest-attach-budget.py` pins the
+cap (refusal at exactly 32000 live calls); the fake core has 65536 slots
+(`compositor/tests/rammap-fake-core.h`, `-DFAKE_MAPPINGS=n`); the console core's
+table is the limit that must match the constant.
 
 ## R4s4 backing refusal and memory accounting
 
