@@ -1,0 +1,37 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 13:33:56.071334397 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 13:33:56.092934396 -0700
+@@ -6342,14 +6342,6 @@
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
+-   /* A sampler view can stay bound across submits; refreshing only at
+-    * SET_SAMPLER_VIEWS would miss a later Venus present. */
+-   for (unsigned type = 0; type < PIPE_SHADER_TYPES; type++)
+-      for (unsigned i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; i++) {
+-         struct vrend_sampler_view *view = sub_ctx->views[type].views[i];
+-         if (view && view->texture && vrend_venus_refresh(view->texture))
+-            return EINVAL;
+-      }
+    vrend_update_frontface_state(sub_ctx);
+    if (ctx->sub->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -6384,6 +6376,19 @@
+ 
+    vrend_use_program(sub_ctx->prog);
+ 
++   /* A sampler view can stay bound across submits; refreshing only at SET_SAMPLER_VIEWS would miss a later Venus present. Only
++    * the views the selected program samples are read by this draw (the same bits vrend_draw_bind_samplers_shader walks), so
++    * those are the ones to refresh: 192 slot checks per draw became a walk of the used bits. */
++   for (unsigned type = PIPE_SHADER_VERTEX; type <= (unsigned)sub_ctx->last_shader_idx; type++) {
++      uint32_t used = sub_ctx->prog->samplers_used_mask[type];
++      while (used) {
++         const unsigned i = u_bit_scan(&used);
++         struct vrend_sampler_view *view = sub_ctx->views[type].views[i];
++         if (view && view->texture && vrend_venus_refresh(view->texture))
++            return EINVAL;
++      }
++   }
++
+    if (has_feature(feat_draw_parameters) &&
+        sub_ctx->prog->reads_drawid &&
+        sub_ctx->sysvalue_data.drawid_base != (int)info->drawid) {
