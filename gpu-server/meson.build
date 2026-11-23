@@ -165,6 +165,8 @@ if not meson.is_cross_build()
   if host_machine.system() == 'linux'
     test('ps5-venus-pool', executable('ps5-venus-pool-test', 'tests/ps5-venus-pool.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
+    test('ps5wl-dmem', executable('ps5wl-dmem-test', ['tests/ps5wl-dmem.c', 'dmem/ps5wl_dmem.c'],
+      c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: include_directories('dmem'), dependencies: threads), timeout: 60)
     test('ps5-venus-grow', executable('ps5-venus-grow-test', 'tests/ps5-venus-grow.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
