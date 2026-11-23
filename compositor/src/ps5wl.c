@@ -1097,14 +1097,24 @@ static void process_cursor_motion(struct tinywl_server *server, uint32_t time) {
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 /* Native input goes to the guest's wl_pointer; only the guest's virtual
  * pointer moves the visible cursor. Neither direction echoes into the other. */
-static void guest_native_pointer_motion(struct tinywl_server *server, uint32_t time) {
+/* Routes a native delta / absolute position through the shared guest pointer
+ * arithmetic (guest_pointer.c, host tested) and notifies the guest's surface. */
+static void guest_native_pointer_route(struct tinywl_server *server, uint32_t time,
+		bool absolute, double a, double b) {
 	struct tinywl_toplevel *guest = guest_core_toplevel(server);
 	int left, top;
-	if (guest == NULL || !server->guest_input.initialized ||
-			!wlr_scene_node_coords(&guest->scene_tree->node, &left, &top))
+	if (guest == NULL || !wlr_scene_node_coords(&guest->scene_tree->node, &left, &top))
 		return;
-	double sx = server->guest_input.x - left;
-	double sy = server->guest_input.y - top;
+	struct wlr_box layout;
+	wlr_output_layout_get_box(server->output_layout, NULL, &layout);
+	const struct ps5wl_guest_box box = {layout.x, layout.y, layout.width, layout.height};
+	double sx, sy;
+	bool ok = absolute ?
+		ps5wl_guest_pointer_route_absolute(&server->guest_input, a, b, &box, left, top, &sx, &sy) :
+		ps5wl_guest_pointer_route_motion(&server->guest_input, a, b, server->cursor->x,
+			server->cursor->y, &box, left, top, &sx, &sy);
+	if (!ok)
+		return;
 	struct wlr_surface *surface = guest->xdg_toplevel->base->surface;
 	wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
 	wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
@@ -1158,14 +1168,7 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 			(uint64_t)event->time_msec * 1000, dx, dy, event->unaccel_dx, event->unaccel_dy);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (guest_cursor_owned(server)) {
-		struct wlr_box box;
-		wlr_output_layout_get_box(server->output_layout, NULL, &box);
-		if (!server->guest_input.initialized)
-			ps5wl_guest_pointer_set(&server->guest_input, server->cursor->x,
-				server->cursor->y, box.x, box.y, box.width, box.height);
-		ps5wl_guest_pointer_move(&server->guest_input, dx, dy,
-			box.x, box.y, box.width, box.height);
-		guest_native_pointer_motion(server, event->time_msec);
+		guest_native_pointer_route(server, event->time_msec, false, dx, dy);
 		return;
 	}
 #endif
@@ -1194,12 +1197,7 @@ static void server_cursor_motion_absolute(
 	}
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (guest_cursor_owned(server)) {
-		struct wlr_box box;
-		wlr_output_layout_get_box(server->output_layout, NULL, &box);
-		ps5wl_guest_pointer_set(&server->guest_input,
-			box.x + event->x * box.width, box.y + event->y * box.height,
-			box.x, box.y, box.width, box.height);
-		guest_native_pointer_motion(server, event->time_msec);
+		guest_native_pointer_route(server, event->time_msec, true, event->x, event->y);
 		return;
 	}
 #endif
