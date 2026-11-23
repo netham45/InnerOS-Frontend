@@ -1646,6 +1646,15 @@ static void balloon_budget_refresh(void) {
 	if (!__atomic_load_n(&balloon_started, __ATOMIC_ACQUIRE)) return;
 	ps5wl_dmem_stats_get(&st);
 	ps5wl_gpu_budget_set_balloon(ps5wl_balloon_capacity(), st.used_bytes);
+	/* An event log, not a poll: one line when the amount lent to the GPU moved by 128 MiB since the last line. */
+	static uint64_t logged_lent;
+	if (st.lent_bytes + (128ull << 20) <= logged_lent || st.lent_bytes >= logged_lent + (128ull << 20)) {
+		logged_lent = st.lent_bytes;
+		wlr_log(WLR_INFO, "session: balloon lent=%llu MiB used=%llu MiB idle=%llu MiB get_windows=%llu put_windows=%llu reclaim_windows=%llu get_failures=%llu dead=%d",
+				(unsigned long long)(st.lent_bytes >> 20), (unsigned long long)(st.used_bytes >> 20), (unsigned long long)(st.idle_bytes >> 20),
+				(unsigned long long)st.get_windows, (unsigned long long)st.put_windows, (unsigned long long)st.reclaim_windows,
+				(unsigned long long)st.get_failures, (int)st.dead);
+	}
 #endif
 }
 
