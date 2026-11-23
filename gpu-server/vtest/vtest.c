@@ -108,6 +108,10 @@ static void ps5log(const char *fmt, ...)
 #endif
 /* A diagnostic-only five-second idle snapshot of the last Venus vtest command.
  * Disabled in production so ordinary idle clients keep their infinite poll. */
+/* Per-section timing of every vrend draw (patch 0058): off unless the build asks for it (gpu-server/build.py --draw-sections). */
+#ifndef PS5WL_GPUD_DRAW_SECTIONS
+#define PS5WL_GPUD_DRAW_SECTIONS 0
+#endif
 #ifndef PS5WL_GPUD_VTEST_TRACE
 #define PS5WL_GPUD_VTEST_TRACE 0
 #endif
@@ -2354,7 +2358,7 @@ static bool virgl_initialize(void)
                 if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
                 else {
 #if PS5WL_GPUD_SLOW_REQUEST
-                    virgl_renderer_submit_stats_enable(PS5WL_GPUD_PHASE_HIST ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
+                    virgl_renderer_submit_stats_enable(PS5WL_GPUD_DRAW_SECTIONS ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
 #endif
 #if PS5WL_GPUD_UNLOCKED_COMPILE
                     virgl_renderer_set_blocking_hooks(virgl_blocking_release, virgl_blocking_reacquire, NULL);

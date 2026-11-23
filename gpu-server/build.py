@@ -118,6 +118,7 @@ def main():
     p.add_argument('--vtest-trace', action='store_true', help='PS5 diagnostic: log the last Venus vtest command after five idle seconds (off by default)')
     p.add_argument('--log-fwd', action='store_true', help='diagnostic: forward the process stderr (Mesa/Zink/RADV logs) to the console collector, rate limited (off by default)')
     p.add_argument('--capture', action='store_true', help='diagnostic: record the gpud wire (every request incl. virgl command streams) to /data/ps5wl/captures/gpud-<time>.p5g, 3 GiB limit (off by default)')
+    p.add_argument('--draw-sections', action='store_true', help='PS5 diagnostic (needs --phase-hist): time each section of every vrend draw (phase-hist draw-sections line); a TSC read per section, off by default')
     p.add_argument('--phase-hist', action='store_true', help='PS5 diagnostic: per-request phase, vrend fence and poll-wake histograms every 15 s (off by default)')
     p.add_argument('--submit-pc-profile', action='store_true', help='PS5 diagnostic: bound sampled virgl submit worker PCs (off by default)')
     p.add_argument('--verify', action='store_true', help='refuse a stale installed PS5 GPUD archive')
@@ -133,6 +134,8 @@ def main():
         p.error('--capture requires the ps5 target')
     if a.phase_hist and a.target != 'ps5':
         p.error('--phase-hist requires the ps5 target')
+    if a.draw_sections and not a.phase_hist:
+        p.error('--draw-sections requires --phase-hist')
     if a.submit_pc_profile and a.target != 'ps5':
         p.error('--submit-pc-profile requires the ps5 target')
     if profile == '1' and a.target != 'ps5':
@@ -153,7 +156,7 @@ def main():
         verify_receipt(receipt, src, archive, installed,
                        {'target': 'ps5', 'profile': profile,
                         'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
-                        'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})})
+                        'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})})
         return
     if not archive.exists():
         archive.parent.mkdir(parents=True, exist_ok=True)
@@ -179,6 +182,7 @@ def main():
                 ' -DPS5WL_GPUD_VTEST_TRACE=' + ('1' if a.vtest_trace else '0') +
                 ' -DPS5WL_GPUD_SUBMIT_PC_PROFILE=' + ('1' if a.submit_pc_profile else '0') +
                 ' -DPS5WL_GPUD_PHASE_HIST=' + ('1' if a.phase_hist else '0') +
+                ' -DPS5WL_GPUD_DRAW_SECTIONS=' + ('1' if a.draw_sections else '0') +
                 ' -DPS5WL_GPUD_LOG_FWD=' + ('1' if a.log_fwd else '0') +
                 ' -DPS5WL_GPUD_CAPTURE_DEFAULT=' + ('1' if a.capture else '0')]
     if a.sanitize:
@@ -209,7 +213,7 @@ def main():
     if a.target == 'ps5' and not a.sanitize:
         settings = {'target': 'ps5', 'profile': profile,
                     'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
-                    'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})}
+                    'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})}
         provenance = source_receipt(src, archive, installed, settings)
         receipt.write_text(json.dumps(provenance, indent=2, sort_keys=True) + '\n')
         print(f'GPUD archive built sha256={provenance["archive_sha256"]} '

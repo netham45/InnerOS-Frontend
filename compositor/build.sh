@@ -76,6 +76,8 @@ if [[ $MODE == ps5 ]]; then
         { echo 'PS5WL_GPUD_SUBMIT_PC_PROFILE must be 0 or 1' >&2; exit 2; }
     [[ ${PS5WL_GPUD_PHASE_HIST:-0} == 0 || ${PS5WL_GPUD_PHASE_HIST:-0} == 1 ]] ||
         { echo 'PS5WL_GPUD_PHASE_HIST must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_DRAW_SECTIONS:-0} == 0 || ${PS5WL_GPUD_DRAW_SECTIONS:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_DRAW_SECTIONS must be 0 or 1' >&2; exit 2; }
     [[ ${PS5WL_GPUD_LOG_FWD:-0} == 0 || ${PS5WL_GPUD_LOG_FWD:-0} == 1 ]] ||
         { echo 'PS5WL_GPUD_LOG_FWD must be 0 or 1' >&2; exit 2; }
     [[ ${PS5WL_GPUD_CAPTURE:-0} == 0 || ${PS5WL_GPUD_CAPTURE:-0} == 1 ]] ||
@@ -89,6 +91,9 @@ if [[ $MODE == ps5 ]]; then
     fi
     if [[ ${PS5WL_GPUD_PHASE_HIST:-0} == 1 ]]; then
         gpud_verify_flags+=(--phase-hist)
+    fi
+    if [[ ${PS5WL_GPUD_DRAW_SECTIONS:-0} == 1 ]]; then
+        gpud_verify_flags+=(--draw-sections)
     fi
     if [[ ${PS5WL_GPUD_LOG_FWD:-0} == 1 ]]; then
         gpud_verify_flags+=(--log-fwd)
