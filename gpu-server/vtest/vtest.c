@@ -1310,7 +1310,7 @@ static struct ph_hist ph_stage[PH_CMD_COUNT][SLOW_STAGE_COUNT];
 static struct ph_hist ph_fence_latency;                 /* vrend fence: submitted -> retired callback */
 static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeout_idle, ph_poll_other;
 static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
-static atomic_uint_fast64_t ph_gl_submits, ph_gl_submit_ns, ph_gl_draw_n, ph_gl_draw_ns, ph_gl_shader_n, ph_gl_shader_ns, ph_gl_link_n, ph_gl_link_ns;
+static atomic_uint_fast64_t ph_gl_submits, ph_gl_submit_ns, ph_gl_draw_n, ph_gl_draw_ns, ph_gl_gldraw_ns, ph_gl_shader_n, ph_gl_shader_ns, ph_gl_link_n, ph_gl_link_ns;
 static atomic_uint_fast64_t ph_fence_deferred, ph_fence_issued, ph_fence_idle_flush;   /* GL fence deferral: see virgl_submit */
 static unsigned ph_cmd_slot(uint32_t cmd);
 /* The finished request's wall time and every stage it actually spent time in. */
@@ -1570,11 +1570,12 @@ static void ph_report(uint64_t interval_ms)
     if (gls) {
         const uint64_t sub_ns = atomic_exchange_explicit(&ph_gl_submit_ns, 0, memory_order_relaxed);
         const uint64_t dn = atomic_exchange_explicit(&ph_gl_draw_n, 0, memory_order_relaxed), dns = atomic_exchange_explicit(&ph_gl_draw_ns, 0, memory_order_relaxed);
+        const uint64_t gldns = atomic_exchange_explicit(&ph_gl_gldraw_ns, 0, memory_order_relaxed);
         const uint64_t sn = atomic_exchange_explicit(&ph_gl_shader_n, 0, memory_order_relaxed), sns = atomic_exchange_explicit(&ph_gl_shader_ns, 0, memory_order_relaxed);
         const uint64_t ln = atomic_exchange_explicit(&ph_gl_link_n, 0, memory_order_relaxed), lns = atomic_exchange_explicit(&ph_gl_link_ns, 0, memory_order_relaxed);
-        PH_LOG("gpud phase-hist gl-submit: submits=%llu submit_ms=%llu | draws=%llu draw_ms=%llu avg_draw_us=%llu | shaders=%llu/%llu ms links=%llu/%llu ms | other_ms=%llu (decode, state, non-draw GL)",
+        PH_LOG("gpud phase-hist gl-submit: submits=%llu submit_ms=%llu | draws=%llu draw_ms=%llu avg_draw_us=%llu (glDraw call itself %llu ms = %llu ns each; the rest is vrend's state work) | shaders=%llu/%llu ms links=%llu/%llu ms | other_ms=%llu (decode, state, non-draw GL)",
                (unsigned long long)gls, (unsigned long long)(sub_ns / 1000000u), (unsigned long long)dn, (unsigned long long)(dns / 1000000u),
-               (unsigned long long)(dn ? dns / dn / 1000u : 0), (unsigned long long)sn, (unsigned long long)(sns / 1000000u),
+               (unsigned long long)(dn ? dns / dn / 1000u : 0), (unsigned long long)(gldns / 1000000u), (unsigned long long)(dn ? gldns / dn : 0), (unsigned long long)sn, (unsigned long long)(sns / 1000000u),
                (unsigned long long)ln, (unsigned long long)(lns / 1000000u),
                (unsigned long long)((sub_ns > dns + sns + lns ? sub_ns - dns - sns - lns : 0) / 1000000u));
     }
@@ -3866,6 +3867,7 @@ static void slow_submit_detail(const struct client *c, uint32_t words, uint64_t 
     atomic_fetch_add_explicit(&ph_gl_submit_ns, wall_ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_draw_n, st.draw_n, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_draw_ns, st.draw_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ph_gl_gldraw_ns, st.gl_draw_ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_shader_n, st.shader_n, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_shader_ns, st.shader_ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_link_n, st.link_n, memory_order_relaxed);
