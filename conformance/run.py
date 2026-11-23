@@ -171,7 +171,7 @@ def parse_qpa(path):
 
 def deqp_args(suite, mode, caselist, qpa):
     a = [f'--deqp-caselist-file={caselist}', f'--deqp-log-filename={qpa}', '--deqp-log-images=' + ('enable' if os.environ.get('DEQP_LOG_IMAGES') else 'disable'),
-         '--deqp-log-shader-sources=disable', '--deqp-watchdog=disable', '--deqp-crashhandler=enable']
+         '--deqp-log-shader-sources=' + ('enable' if os.environ.get('DEQP_LOG_IMAGES') else 'disable'), '--deqp-watchdog=disable', '--deqp-crashhandler=enable']
     if suite != 'vk':
         a += ['--deqp-surface-width=256', '--deqp-surface-height=256', '--deqp-surface-type=fbo', '--deqp-visibility=hidden',
               '--deqp-gl-config-name=rgba8888d24s8ms0' if suite != 'gles31' else '--deqp-gl-config-name=rgba8888d24s8ms0']

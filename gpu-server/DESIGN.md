@@ -1132,3 +1132,19 @@ is refused with a reason, that the hinted one exports (R8G8B8A8_UNORM, optimal,
 ALIAS|MUTABLE|EXTENDED_USAGE, sampled), that the slice stays pinned by the
 Mesa ticket after the GL texture is deleted and returns when the ticket and
 context are gone. Refusals carry their reason words to gpud's log.
+
+## Conformance status through gpud (VK-GL-CTS 1.4.7.1, piglit; host Zink over lavapipe, in-place route)
+
+`conformance/run.py` / `piglit_run.py` (`--inplace` = the console's route: `gpud-host-inplace`, ATTACH_RUNS backing, TRANSFER3D). A case
+that passes directly but not through gpud is "ours". GLES2 17,165: 0 ours. GLES3 44,778 and GLES31 37,802: what remains is host-renderer
+behaviour, reproduced without gpud or not applicable to the console GPU:
+- transform feedback (about 360 GLES3 cases, triangles only): one pixel differs between a TF-captured draw and a plain draw of the same
+  extreme-valued triangles. `conformance/tools/tfreplay.c` replays the dumped dEQP iteration as plain GLES3 and fails identically on
+  direct Zink + lavapipe (variant: all draws captured), passes when every draw is paused. Lavapipe's draw path with streamout.
+- GLES31 `sample_variables.sample_mask_in` multisample_rbo_1/2: lavapipe has only 1 and 4 samples, so a 1- or 2-sample renderbuffer is
+  allocated with 4 while the virgl guest believes 2 (direct reports 4 to the test, virgl reports 2). RADV has 2/4/8.
+- `GL_CLAMP` (legacy wrap, piglit `texwrap ... bordercolor`, 44 cases): the host context is core profile, vrend maps `PIPE_TEX_WRAP_CLAMP` to
+  `GL_CLAMP_TO_EDGE`; the exact semantics (saturate the coordinate, then clamp-to-border) would need a shader-side lowering.
+Fixed here: 0037 (3D/array upload strides), 0038/0039 (`GL_EXT_texture_shadow_lod` is not needed for compare operands: 148 GLES31
+cases), 0040 (1D-array sub-uploads), 0042 (a tessellation control shader reading `gl_out[other invocation].gl_Position` after
+`barrier()` lost the read: the whole `tessellation` group, 437 cases, now passes).
