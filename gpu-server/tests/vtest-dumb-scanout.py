@@ -196,7 +196,16 @@ def run(exe):
             bad_desc[5] += 1
             check('acquire with a forged descriptor refused EACCES', acquire(qh, bad_desc)[0] == errno.EACCES)
             check('acquire of an unknown handle refused ENOENT', acquire(0x99990002, qd)[0] == errno.ENOENT)
+            # The compositor's acquire must WAIT for a momentarily busy registry, never fail
+            # (g43/g44: a trylock failed with EAGAIN=35 while gpud registered/reaped scanouts,
+            # the image was failed for good, the guest's flush got 0x1200, io_err rose).
+            acq.sendall(b'H' + struct.pack('=I', 300))
+            check('registry lock held by another thread', struct.unpack('=i', acq.recv(4, socket.MSG_WAITALL)) == (0,))
+            t0 = time.monotonic()
             status, va, nbytes, slot = acquire(qh, qd)
+            waited = time.monotonic() - t0
+            check('acquire under contention waits (%.0f ms) and succeeds, never EAGAIN' % (waited * 1000),
+                  status == 0 and waited >= 0.2)
             check('acquire with the live descriptor succeeds and names gpud\'s window',
                   status == 0 and va == (qd[1] << 32 | qd[0]) and nbytes == (qd[3] << 32 | qd[2]))
             check('RELEASE by the core while the compositor holds a ticket', call(RELEASE, [qlo, qhi], 1) == (0,))

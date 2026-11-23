@@ -88,6 +88,7 @@ static int fake_dumb_unmap(void *opaque, void *token)
  * (ps5wl_gpud_scanout_acquire/window/release only exist in-process). A is
  * [handle u64][23 desc words] -> [status i32][window va u64][bytes u64][ticket u32];
  * R is [ticket u32] -> [0]. */
+int ps5wl_gpud_test_hold_scanout_lock(unsigned ms);
 struct ticket_slot { struct ps5wl_gpud_scanout_ticket *t; };
 static struct ticket_slot tickets[16];
 static void *acquire_probe(void *path)
@@ -121,6 +122,11 @@ static void *acquire_probe(void *path)
                 unsigned char out[4 + 8 + 8 + 4];
                 memcpy(out, &status, 4); memcpy(out + 4, &va, 8); memcpy(out + 12, &bytes, 8); memcpy(out + 20, &slot, 4);
                 if (send(c, out, sizeof(out), MSG_NOSIGNAL) != sizeof(out)) break;
+            } else if (op == 'H') {   /* H [ms u32] -> [status i32]: hold the registry lock for ms, return once held */
+                uint32_t ms; int32_t status;
+                if (recv(c, &ms, 4, MSG_WAITALL) != 4) break;
+                status = ps5wl_gpud_test_hold_scanout_lock(ms);
+                if (send(c, &status, 4, MSG_NOSIGNAL) != 4) break;
             } else if (op == 'R') {
                 uint32_t slot; int32_t status = -1;
                 if (recv(c, &slot, 4, MSG_WAITALL) != 4) break;

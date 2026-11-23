@@ -60,6 +60,9 @@
 #include <unistd.h>
 #include <sys/uio.h>
 #include <sys/mman.h>
+#ifdef PS5WL_GPUD_INPLACE_TEST
+#include <semaphore.h>
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST && !defined(PS5WL_PS5)
 #include <sys/resource.h>
 #endif
@@ -674,7 +677,16 @@ int ps5wl_gpud_scanout_acquire(uint64_t handle, const uint32_t *desc,
     if (!out || !desc || words != PS5WL_SCANOUT_DESC_WORDS || !handle)
         return EINVAL;
     *out = NULL;
-    if (pthread_mutex_trylock(&scanout_lock)) return EAGAIN;
+    /* A blocking lock, not a trylock: every holder of scanout_lock keeps it for
+     * a few instructions and none takes another lock or waits for the
+     * compositor while holding it, so this cannot stall the Wayland thread. A
+     * trylock turned any momentary contention (kwin recreates a scanout image
+     * ~30 times a second at session start while gpud registers and reaps
+     * others) into EAGAIN (35 on FreeBSD), which failed the image for good,
+     * answered the guest's flush with ERR_UNSPEC and showed up as
+     * `scanout import refused ... (reason 35)`, guest 0x1200 on RESOURCE_FLUSH
+     * and io_err (g43, g44). */
+    pthread_mutex_lock(&scanout_lock);
     int status = ENOENT;
     for (struct ps5wl_scanout_export *image = scanout_live; image; image = image->next) {
         if (image->handle != handle) continue;
@@ -744,6 +756,34 @@ const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *ti
     if (bytes) *bytes = ticket->image->dumb_bytes;
     return ticket->image->dumb_va;
 }
+
+#ifdef PS5WL_GPUD_INPLACE_TEST
+/* Host test hook: another thread holds the registry lock for `ms`, returning
+ * only once it holds it, so a following acquire demonstrably contends. */
+struct scanout_hold { unsigned ms; sem_t locked; };
+static void *scanout_hold_main(void *opaque)
+{
+    struct scanout_hold *h = opaque;
+    pthread_mutex_lock(&scanout_lock);
+    sem_post(&h->locked);
+    const struct timespec nap = {h->ms / 1000, (long)(h->ms % 1000) * 1000000L};
+    nanosleep(&nap, NULL);
+    pthread_mutex_unlock(&scanout_lock);
+    return NULL;
+}
+int ps5wl_gpud_test_hold_scanout_lock(unsigned ms)
+{
+    static struct scanout_hold hold;
+    pthread_t t;
+    hold.ms = ms;
+    if (sem_init(&hold.locked, 0, 0)) return -errno;
+    int rc = pthread_create(&t, NULL, scanout_hold_main, &hold);
+    if (rc) return -rc;
+    pthread_detach(t);
+    while (sem_wait(&hold.locked) && errno == EINTR) {}
+    return 0;
+}
+#endif
 
 /* Caller holds scanout_lock. */
 static uint32_t scanout_worker_ensure_locked(void)

@@ -37,8 +37,9 @@ int ps5wl_gpud_virgl_pool_reap(
 void ps5wl_gpud_virgl_pool_release_after_halt(void);
 /* An untrusted Wayland descriptor is NOT permission to map direct memory.
  * Compare all 23 words against the live export before calling the SDK.
- * Acquire does no GL/Vulkan work, uses a bounded trylock (EAGAIN on
- * contention), and returns a positive errno on refusal. The returned ticket
+ * Acquire does no GL/Vulkan work, takes only the short registry mutex (no
+ * trylock: contention must not fail an image) and returns a positive errno on
+ * refusal. The returned ticket
  * pins the image independently of the core's SCANOUT_RELEASE/anchor loss.
  * Release schedules destruction away from the Wayland main thread, after
  * the imported VkImage/scene addon and physical mapping are gone. */
