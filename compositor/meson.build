@@ -338,13 +338,19 @@ if not meson.is_cross_build()
     wp_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml', wp_dir / 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml',
     wlr_dir / 'wlr-virtual-pointer-unstable-v1.xml']
   gs_sources = ['tests/gamescope-protocols.c']
+  gs_protocols = []
   foreach xml : gs_xmls
     base = fs.stem(xml)
-    gs_sources += custom_target(base + '-client-header', input: xml, output: base + '-client-protocol.h',
+    gs_protocols += custom_target(base + '-client-header', input: xml, output: base + '-client-protocol.h',
       command: [scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
-    gs_sources += custom_target(base + '-code', input: xml, output: base + '-protocol.c',
+    gs_protocols += custom_target(base + '-code', input: xml, output: base + '-protocol.c',
       command: [scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
   endforeach
+  gs_sources += gs_protocols
+  pointer_client = executable('pointer-client', ['tests/pointer-client.c'] + gs_protocols,
+    dependencies: [dependency('wayland-client', version: '>=1.24.0')])
+  guest_window_client = executable('guest-window-client', ['tests/guest-window-client.c'] + gs_protocols,
+    dependencies: [dependency('wayland-client', version: '>=1.24.0')])
   gs_client = executable('gamescope-protocols', gs_sources,
     dependencies: [dependency('wayland-client', version: '>=1.24.0'), meson.get_compiler('c').find_library('m')])
   test('capture-png', find_program('python3'),

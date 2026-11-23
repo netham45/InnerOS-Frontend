@@ -203,18 +203,16 @@ ps5wl_gpu_budget_reserve(unsigned kind, uint64_t bytes)
             bytes > budget.direct_limit_bytes - budget.direct_live_bytes)
             reason = "direct-live";
     } else if (is_flexible(kind)) {
-        if (budget.flexible_sample_stale)
-            reason = "flexible-sample-stale";
-        else {
-            /* Before baseline, permit native BOOT but still constrain
-             * pre-sample tracked allocations to the measured delta. */
-            uint64_t ceiling = budget.flexible_sample_valid ?
-                budget.flexible_ceiling_bytes : budget.flexible_delta_bytes;
-            if (budget.flexible_estimate_bytes > ceiling ||
-                bytes > ceiling - budget.flexible_estimate_bytes)
-                reason = budget.flexible_sample_valid ?
-                    "flexible-ceiling" : "flexible-prebaseline-delta";
-        }
+        /* The window bounds what THIS policy charges (Venus SHM, virgl backing): tracked live + the request against
+         * the measured flexible delta.  The VMMAP sample is an observation, never an admission input: it also holds the
+         * compositor's own heap and every mapping that outlives its clients (malloc arenas, caches), so after a heavy
+         * client died it sat above baseline + delta with nothing charged and refused every new Venus blob, even the
+         * 144 KiB ring of vkCreateInstance.  A mapping the system really cannot back fails in vkr and is reported as
+         * out-of-memory for that allocation only. */
+        uint64_t live = flexible_live();
+        if (live > budget.flexible_delta_bytes ||
+            bytes > budget.flexible_delta_bytes - live)
+            reason = "flexible-window";
     }
     refused = reason != NULL;
     if (refused) {

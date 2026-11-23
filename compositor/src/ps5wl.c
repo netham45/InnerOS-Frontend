@@ -87,6 +87,12 @@ enum tinywl_cursor_mode {
 	TINYWL_CURSOR_RESIZE,
 };
 
+/* Builds that can own a guest session: the PS5 session build, and the host build with a session command fixture
+ * (compositor/tests/guest-window.py), which runs the same window adoption and focus code. */
+#if (defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION) || !defined(PS5WL_PS5)
+#define PS5WL_GUEST_WINDOW 1
+#endif
+
 struct tinywl_server {
 	struct wl_display *wl_display;
 	struct wlr_backend *backend;
@@ -144,10 +150,12 @@ struct tinywl_server {
 	long session_start_normal_deadline;
 	struct wl_event_source *guest_log_timer; /* drains the guest's core ring without blocking BOOT's worker */
 	bool session_quit_pending, session_quit_force;
-	bool pad_input_booted; /* set only by the main-loop completion of async BOOT */
-	struct ps5wl_guest_pointer guest_input;
 	struct wl_listener guest_cursor_virtual_pointer;
 	struct wl_list guest_cursor_devices;
+#endif
+#ifdef PS5WL_GUEST_WINDOW
+	bool pad_input_booted; /* the guest is up: set by the main-loop completion of async BOOT (PS5) / the synchronous start (host) */
+	struct ps5wl_guest_pointer guest_input;
 #endif
 	struct ps5wl_quit_prompt *quit_prompt;
 	const char *core_app_id;    /* xdg app_id of the guest's display surface */
@@ -181,6 +189,7 @@ struct tinywl_toplevel {
 	struct wl_listener request_fullscreen;
 	unsigned commits;
 	bool fullscreen;
+	bool listed; /* in server->toplevels: set at map, or at the initial commit of the guest's (never mapped) window */
 	struct wlr_box restore_geometry;
 };
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -213,7 +222,7 @@ struct tinywl_keyboard {
 	struct wl_listener destroy;
 };
 
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 static bool is_core_toplevel(const struct tinywl_toplevel *toplevel) {
 	const char *app_id = toplevel->xdg_toplevel->app_id;
 	const char *core_app_id = toplevel->server->core_app_id;
@@ -280,7 +289,7 @@ static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 		return;
 	}
 	struct tinywl_server *server = toplevel->server;
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 	/* The guest owns the desktop in a session: a later native diagnostic
 	 * window must not cover its presenter or take its keyboard focus. */
 	if (server->session != NULL && !is_core_toplevel(toplevel)) {
@@ -318,8 +327,14 @@ static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 		}
 	}
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
+	if (keyboard == NULL && !wl_list_empty(&server->keyboards)) {
+		/* The seat lost its current keyboard (destroyed) while another one exists: the new focus still needs wl_keyboard.enter. */
+		struct tinywl_keyboard *any = wl_container_of(server->keyboards.next, any, link);
+		keyboard = any->wlr_keyboard;
+		wlr_seat_set_keyboard(seat, keyboard);
+	}
 	/* Keep a visible Quit prompt above the fullscreen guest surface. */
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 	if (raise_scene)
 #endif
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
@@ -432,7 +447,7 @@ static void session_done(void *data, bool clean) {
 #endif
 }
 
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 static void guest_cursor_reenter(struct tinywl_server *server);
 #endif
 
@@ -503,13 +518,13 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 #endif
 }
 
-#ifdef PS5WL_PS5   /* the DualSense hooks (backend/ps5/input.c) */
 static bool quit_prompt_modal(void *data) {
 	struct tinywl_server *server = data;
 
 	return server->quit_prompt != NULL && ps5wl_quit_prompt_visible(server->quit_prompt);
 }
 
+#ifdef PS5WL_PS5   /* the DualSense hooks (backend/ps5/input.c) */
 static void quit_prompt_request(void *data) {
 	PS5WL_MARK_CALLBACK("quit_prompt_request");
 	struct tinywl_server *server = data;
@@ -534,7 +549,7 @@ static bool focused_is_core(struct tinywl_server *server) {
 	toplevel = wlr_xdg_toplevel_try_from_wlr_surface(focused);
 	return toplevel != NULL && toplevel->app_id != NULL && strcmp(toplevel->app_id, server->core_app_id) == 0;
 }
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 static struct tinywl_toplevel *guest_core_toplevel(struct tinywl_server *server) {
 	struct tinywl_toplevel *toplevel;
 	wl_list_for_each(toplevel, &server->toplevels, link)
@@ -620,7 +635,7 @@ static void keyboard_handle_key(
 			} else if (answer == PS5WL_PROMPT_CANCEL) {
 				wlr_log(WLR_INFO, "quit prompt cancelled");
 				ps5wl_quit_prompt_hide(server->quit_prompt);
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 				guest_cursor_reenter(server);
 #endif
 			}
@@ -777,6 +792,18 @@ static void server_new_keyboard(struct tinywl_server *server,
 
 	/* And add the keyboard to our list of keyboards */
 	wl_list_insert(&server->keyboards, &keyboard->link);
+#ifdef PS5WL_GUEST_WINDOW
+	/* A keyboard that appears after the guest window was adopted (hot-plug) must find it focused:
+	 * focus_toplevel() could not send wl_keyboard.enter without a keyboard. */
+	if (server->session != NULL && server->seat->keyboard_state.focused_surface == NULL) {
+		struct tinywl_toplevel *guest;
+		wl_list_for_each(guest, &server->toplevels, link)
+			if (is_core_toplevel(guest)) {
+				focus_toplevel(guest);
+				break;
+			}
+	}
+#endif
 }
 
 static void server_new_pointer(struct tinywl_server *server,
@@ -936,7 +963,7 @@ static void seat_pointer_focus_change(struct wl_listener *listener, void *data) 
 	 * is NULL */
 	struct wlr_seat_pointer_focus_change_event *event = data;
 	if (event->new_surface == NULL) {
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 		if (guest_cursor_owned(server))
 			wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
 		else
@@ -1094,17 +1121,27 @@ static void process_cursor_motion(struct tinywl_server *server, uint32_t time) {
 	}
 }
 
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 /* Native input goes to the guest's wl_pointer; only the guest's virtual
  * pointer moves the visible cursor. Neither direction echoes into the other. */
 /* Routes a native delta / absolute position through the shared guest pointer
  * arithmetic (guest_pointer.c, host tested) and notifies the guest's surface. */
+/* The guest window's origin in layout coordinates. It is never mapped (zero-copy presentation), so its scene tree is
+ * disabled and wlr_scene_node_coords() refuses it; the guest window is fullscreen at its parent's origin. */
+static void guest_window_origin(struct tinywl_toplevel *guest, int *left, int *top) {
+	if (!wlr_scene_node_coords(&guest->scene_tree->node, left, top)) {
+		*left = guest->scene_tree->node.x;
+		*top = guest->scene_tree->node.y;
+	}
+}
+
 static void guest_native_pointer_route(struct tinywl_server *server, uint32_t time,
 		bool absolute, double a, double b) {
 	struct tinywl_toplevel *guest = guest_core_toplevel(server);
 	int left, top;
-	if (guest == NULL || !wlr_scene_node_coords(&guest->scene_tree->node, &left, &top))
+	if (guest == NULL)
 		return;
+	guest_window_origin(guest, &left, &top);
 	struct wlr_box layout;
 	wlr_output_layout_get_box(server->output_layout, NULL, &layout);
 	const struct ps5wl_guest_box box = {layout.x, layout.y, layout.width, layout.height};
@@ -1127,6 +1164,7 @@ static void guest_cursor_reenter(struct tinywl_server *server) {
 	wlr_output_layout_get_box(server->output_layout, NULL, &box);
 	/* The core can send its initial position before the xdg surface maps. */
 	struct tinywl_toplevel *guest = guest_core_toplevel(server);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	struct guest_cursor_device *device;
 	wl_list_for_each(device, &server->guest_cursor_devices, link) {
 		if (device->have_position && wl_resource_get_client(
@@ -1137,6 +1175,7 @@ static void guest_cursor_reenter(struct tinywl_server *server) {
 			break;
 		}
 	}
+#endif
 	if (!server->guest_input.initialized)
 		ps5wl_guest_pointer_set(&server->guest_input, server->cursor->x,
 			server->cursor->y, box.x, box.y, box.width, box.height);
@@ -1144,9 +1183,9 @@ static void guest_cursor_reenter(struct tinywl_server *server) {
 	 * Never synthesize a motion event from its own virtual cursor position. */
 	wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
 	int left, top;
-	if (wlr_scene_node_coords(&guest->scene_tree->node, &left, &top))
-		wlr_seat_pointer_notify_enter(server->seat, guest->xdg_toplevel->base->surface,
-			server->guest_input.x - left, server->guest_input.y - top);
+	guest_window_origin(guest, &left, &top);
+	wlr_seat_pointer_notify_enter(server->seat, guest->xdg_toplevel->base->surface,
+		server->guest_input.x - left, server->guest_input.y - top);
 }
 #endif
 
@@ -1166,7 +1205,7 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 
 	wlr_relative_pointer_manager_v1_send_relative_motion(server->relative_pointer, server->seat,
 			(uint64_t)event->time_msec * 1000, dx, dy, event->unaccel_dx, event->unaccel_dy);
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 	if (guest_cursor_owned(server)) {
 		guest_native_pointer_route(server, event->time_msec, false, dx, dy);
 		return;
@@ -1195,7 +1234,7 @@ static void server_cursor_motion_absolute(
 	if (server->active_constraint != NULL && server->active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
 		return;         /* a locked pointer does not move (absolute devices have no relative motion to report) */
 	}
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 	if (guest_cursor_owned(server)) {
 		guest_native_pointer_route(server, event->time_msec, true, event->x, event->y);
 		return;
@@ -1424,6 +1463,20 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 
 static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel);
 
+static void toplevel_list_add(struct tinywl_toplevel *toplevel) {
+	if (!toplevel->listed) {
+		wl_list_insert(&toplevel->server->toplevels, &toplevel->link);
+		toplevel->listed = true;
+	}
+}
+
+static void toplevel_list_del(struct tinywl_toplevel *toplevel) {
+	if (toplevel->listed) {
+		wl_list_remove(&toplevel->link);
+		toplevel->listed = false;
+	}
+}
+
 static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 #ifdef PS5WL_PS5
 	struct ps5_safety_marker marker = ps5_safety_marker_enter("xdg_toplevel_map");
@@ -1431,13 +1484,13 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	/* Called when the surface is mapped, or ready to display on-screen. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, map);
 
-	wl_list_insert(&toplevel->server->toplevels, &toplevel->link);
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	toplevel_list_add(toplevel);
+#ifdef PS5WL_GUEST_WINDOW
 	if (toplevel->server->session != NULL && is_core_toplevel(toplevel))
 		apply_xdg_toplevel_fullscreen(toplevel);
 #endif
 	focus_toplevel(toplevel);
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 	if (is_core_toplevel(toplevel))
 		guest_cursor_reenter(toplevel->server);
 #endif
@@ -1456,14 +1509,14 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 		reset_cursor_mode(toplevel->server);
 	}
 
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 	if (is_core_toplevel(toplevel)) {
 		toplevel->server->guest_input.initialized = false;
 		wlr_cursor_set_xcursor(toplevel->server->cursor,
 			toplevel->server->cursor_mgr, "default");
 	}
 #endif
-	wl_list_remove(&toplevel->link);
+	toplevel_list_del(toplevel);
 }
 
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
@@ -1487,6 +1540,18 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		}
 		wlr_log(WLR_INFO, "xdg toplevel initial commit app_id=%s",
 			toplevel->xdg_toplevel->app_id ? toplevel->xdg_toplevel->app_id : "(unset)");
+#ifdef PS5WL_GUEST_WINDOW
+		/* The guest's presentation is zero-copy (ps5_zc_scanout images go to the output directly): its wl_surface
+		 * never commits a wl_buffer, so wlroots never maps it, and a mapped toplevel is what gave the guest its
+		 * keyboard and pointer focus. The guest window is a session fact, not a buffer fact: adopt it now. */
+		if (toplevel->server->session != NULL && is_core_toplevel(toplevel)) {
+			toplevel_list_add(toplevel);
+			apply_xdg_toplevel_fullscreen(toplevel);
+			focus_toplevel(toplevel);
+			guest_cursor_reenter(toplevel->server);
+			wlr_log(WLR_INFO, "guest window adopted at initial commit (no buffer needed): keyboard focus given");
+		}
+#endif
 	} else if (toplevel->xdg_toplevel->base->surface->current.buffer) {
 		if (++toplevel->commits == 1 || toplevel->commits % (60 * 15) == 0) {
 			wlr_log(WLR_INFO, "client surface committed %dx%d count=%u app_id=%s title=%s",
@@ -1519,6 +1584,11 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	/* Called when the xdg_toplevel is destroyed. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, destroy);
 
+	toplevel_list_del(toplevel);
+#ifdef PS5WL_GUEST_WINDOW
+	if (is_core_toplevel(toplevel))
+		toplevel->server->guest_input.initialized = false;
+#endif
 	wl_list_remove(&toplevel->map.link);
 	wl_list_remove(&toplevel->unmap.link);
 	wl_list_remove(&toplevel->commit.link);
@@ -1606,7 +1676,7 @@ static void xdg_toplevel_request_maximize(
 
 static void apply_xdg_toplevel_fullscreen(struct tinywl_toplevel *toplevel) {
 	bool fullscreen = toplevel->xdg_toplevel->requested.fullscreen;
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#ifdef PS5WL_GUEST_WINDOW
 	if (toplevel->server->session != NULL && is_core_toplevel(toplevel))
 		fullscreen = true;
 #endif
@@ -2583,6 +2653,8 @@ setenv("WAYLAND_DISPLAY", socket, true);
 				wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
 				ps5wl_session_destroy(server.session);
 				server.session = NULL;
+			} else {
+				server.pad_input_booted = true;   /* the host session fixture is up as soon as start returns */
 			}
 #endif
 		}

@@ -56,10 +56,13 @@ void ps5wl_gpu_budget_flexible_sample(bool valid, uint64_t default_virtual,
                                       uint64_t shm_virtual, uint64_t tracked_before,
                                       uint64_t rss_peak_bytes);
 /* Called on the 1 Hz Wayland diagnostics timer; does not query the kernel.
- * After 30 missed ticks since a valid sample, flexible admissions fail closed. */
+ * After 30 missed ticks since a valid sample the sample is flagged stale (observation only: flexible admission is
+ * tracked live + request <= flexible_delta, see ps5wl_gpu_budget_reserve). */
 void ps5wl_gpu_budget_tick(void);
 /* Reserve before allocating, release after free or failed allocation. Pool
- * slices occupy already reserved physical memory and are not charged twice. */
+ * slices occupy already reserved physical memory and are not charged twice.
+ * Flexible kinds (Venus SHM, virgl backing) are admitted while their own tracked live total stays within
+ * flexible_delta; the VMMAP sample never refuses them. */
 int ps5wl_gpu_budget_reserve(unsigned kind, uint64_t bytes);
 void ps5wl_gpu_budget_release(unsigned kind, uint64_t bytes);
 void ps5wl_gpu_budget_snapshot(struct ps5wl_gpu_budget_snapshot *out);

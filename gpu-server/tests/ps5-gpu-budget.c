@@ -118,6 +118,22 @@ int main(void)
     ps5wl_gpu_budget_flexible_sample(true, UINT64_C(546439168), 20 * MIB,
                                      ps5wl_gpu_budget_flexible_live(), 0);
 
+    /* A heavy client died (Superposition): the compositor's VMMAP sample sits far above baseline + window with nothing
+     * charged.  The next Venus instance's 144 KiB ring blob, and a normal batch of blobs, must still be admitted; the window
+     * still bounds what is charged. */
+    ps5wl_gpu_budget_flexible_sample(true, UINT64_C(546439168) + 600 * MIB, 20 * MIB,
+                                     ps5wl_gpu_budget_flexible_live(), 0);
+    for (unsigned stale = 0; stale < 40; ++stale) ps5wl_gpu_budget_tick();
+    ps5wl_gpu_budget_snapshot(&snapshot);
+    assert(snapshot.flexible_estimate_bytes > snapshot.flexible_ceiling_bytes && snapshot.flexible_sample_stale);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 147456) == 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 300 * MIB) == 0);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 110 * MIB) == ENOMEM);   /* the window still bounds charges */
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, 300 * MIB);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, 147456);
+    ps5wl_gpu_budget_flexible_sample(true, UINT64_C(546439168), 20 * MIB,
+                                     ps5wl_gpu_budget_flexible_live(), 0);
+
     /* A first idle default_virtual over 500 MiB cannot consume the flexible
      * window. The next VMMAP or tracked post-sample anon/SHM growth can. */
     assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 400 * MIB) == 0);
@@ -126,7 +142,9 @@ int main(void)
     ps5wl_gpu_budget_flexible_sample(true, UINT64_C(546439168) + 408 * MIB,
                                      20 * MIB, ps5wl_gpu_budget_flexible_live(),
                                      4 * 1024 * MIB);
-    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 2 * MIB) == ENOMEM);
+    /* untracked VMMAP growth is observed, never charged to a reservation */
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 2 * MIB) == 0);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, 2 * MIB);
     ps5wl_gpu_budget_flexible_sample(true, UINT64_C(546439168), 20 * MIB,
                                      ps5wl_gpu_budget_flexible_live(), 4 * 1024 * MIB);
     assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 409 * MIB) == 0);
@@ -135,13 +153,17 @@ int main(void)
     assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 1) == 0);
     ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, 1);
 
+    /* A failed or missing VMMAP sample (diagnostics worker stalled, 30 missed ticks) only flags the observation stale:
+     * flexible admission depends on charged bytes alone and never fails closed on the sampler. */
     ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
-    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 1) == ENOMEM);
-    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 1) == 0);
-    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_RADV_BO, 1);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 1) == 0);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, 1);
     ps5wl_gpu_budget_flexible_sample(true, UINT64_C(546439168), 20 * MIB, 0, 0);
     for (unsigned i = 0; i < 30; ++i) ps5wl_gpu_budget_tick();
-    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 1) == ENOMEM);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SHM, 1) == 0);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, 1);
+    assert(ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_RADV_BO, 1) == 0);
+    ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_RADV_BO, 1);
     ps5wl_gpu_budget_flexible_sample(true, UINT64_C(546439168), 20 * MIB, 0, 0);
 
     /* Forty competing native allocations can retain only 3 x 128 MiB under
