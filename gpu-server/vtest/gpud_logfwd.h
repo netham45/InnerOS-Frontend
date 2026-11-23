@@ -92,9 +92,24 @@ static inline void gpud_logfwd_settle(struct gpud_logfwd *f, uint64_t now_ms, bo
     }
 }
 
+/* ps5log() also writes "[<ms> ms] <app>: text" to fd 2.  Those lines already reached the console log directly; forwarding
+ * them again re-emits them as "gpud stderr: [<ms> ms] ..." and the stream feeds itself, so they are dropped here. */
+static inline bool gpud_logfwd_is_ps5log(const char *line)
+{
+    if (line[0] != '[') return false;
+    size_t i = 1;
+    while (line[i] >= '0' && line[i] <= '9') i++;
+    return i > 1 && !strncmp(line + i, " ms] ", 5);
+}
+
 static inline void gpud_logfwd_line(struct gpud_logfwd *f, uint64_t now_ms)
 {
     f->line[f->len] = '\0';
+    if (gpud_logfwd_is_ps5log(f->line)) {
+        f->len = 0;
+        f->truncated = false;
+        return;
+    }
     if (f->truncated) memcpy(f->line + GPUD_LOGFWD_LINE - 3, "...", 4);
     gpud_logfwd_refill(f, now_ms);
     if (f->emitted && !strcmp(f->line, f->last) && !f->truncated) {

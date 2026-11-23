@@ -50,6 +50,16 @@ int main(void)
 {
     struct gpud_logfwd f;
 
+    /* 0. ps5log's own "[<ms> ms] app: text" echo on fd 2 is never forwarded (it fed the forwarder back into itself) */
+    gpud_logfwd_init(&f, collect, NULL, 0);
+    {
+        const char *in = "[784160 ms] ps5wl-compositor: gpud stderr: x\n[1 ms] a: b\nreal [12 ms] message\n[abc ms] kept\n[5 ms]nokeep\n";
+        gpud_logfwd_feed(&f, in, strlen(in), 0);
+        gpud_logfwd_flush(&f, 0);
+    }
+    assert(nlines == 3 && !strcmp(lines[0], "real [12 ms] message") && !strcmp(lines[1], "[abc ms] kept") && !strcmp(lines[2], "[5 ms]nokeep"));
+    reset();
+
     /* 1. under the limit every line goes through, in order */
     gpud_logfwd_init(&f, collect, NULL, 0);
     feed_lines(&f, 30, 0, "zink: line %u");
