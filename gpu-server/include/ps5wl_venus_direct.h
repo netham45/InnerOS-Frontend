@@ -49,6 +49,10 @@ int ps5wl_venus_alloc(size_t bytes, size_t alignment,
                       struct ps5wl_venus_allocation *out);
 void ps5wl_venus_free(struct ps5wl_venus_allocation *allocation);
 
+/* The direct-memory address of [address, address + length) when it lies in one pool chunk (0), else -ENOENT. RADV looks this up (dlsym)
+ * for a host-pointer import so that a sparse resource can map the same pages at its own addresses. */
+int ps5wl_venus_physical_of(const void *address, size_t length, uint64_t *physical);
+
 /* Controller main thread ONLY after a successful guest HALT (or before BOOT
  * if startup failed), all UNREF and DMEM_RELEASE, and gpud/vkr worker drain.
  * Refuses a live slice or registered export even if guest_halted is true;

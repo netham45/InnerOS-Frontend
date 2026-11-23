@@ -75,8 +75,9 @@ def server_env(base):
 
 class Server:
     """One gpud-host per worker (own sockets), restarted if it dies."""
-    def __init__(self, work, log, inplace=False):
-        self.work, self.log, self.proc, self.inplace = Path(work), log, None, inplace
+    def __init__(self, work, log, inplace=False, arm=True):
+        # arm: wait for a GL client's RAMMAP (gpud inplace ready); a Venus client attaches no guest RAM, so the console build is just started
+        self.work, self.log, self.proc, self.inplace, self.arm = Path(work), log, None, inplace, arm
         self.vt = self.work / 'vtest'
         self.guest_ram = self.work / 'guest-ram'
 
@@ -100,7 +101,7 @@ class Server:
             if self.proc.poll() is not None:
                 raise RuntimeError('gpud-host exited at start')
             try:      # NOT a connect probe: a client that connects and leaves breaks gpud's first context
-                if stat.S_ISSOCK(os.stat(self.vt).st_mode) and (not self.inplace or self.armed(mark)):
+                if stat.S_ISSOCK(os.stat(self.vt).st_mode) and (not self.inplace or not self.arm or self.armed(mark)):
                     return
             except OSError:
                 pass
@@ -211,7 +212,7 @@ def worker(args, wid, queue, lock, results, total):
     wdir = Path(args.out) / f'w{wid}'
     wdir.mkdir(parents=True, exist_ok=True)
     gpud = args.mode.endswith('gpud')
-    server = Server(wdir, open(wdir / 'gpud.log', 'ab'), args.inplace and args.mode == 'gles-gpud') if gpud else None
+    server = Server(wdir, open(wdir / 'gpud.log', 'ab'), args.inplace and args.mode in ('gles-gpud', 'vk-gpud'), arm=args.mode == 'gles-gpud') if gpud else None
     idx = 0
     while True:
         with lock:
@@ -252,7 +253,7 @@ def main():
     ap.add_argument('--timeout', type=int, default=60, help='seconds a case may stay silent before it is killed as Timeout')
     ap.add_argument('--out', required=True)
     ap.add_argument('--limit', type=int, default=0)
-    ap.add_argument('--inplace', action='store_true', help='gles-gpud on the console route (gpud-host-inplace, ATTACH_RUNS backing, TRANSFER3D)')
+    ap.add_argument('--inplace', action='store_true', help='gles-gpud / vk-gpud on the console route (gpud-host-inplace, ATTACH_RUNS backing, TRANSFER3D; Venus attaches no guest RAM)')
     ap.add_argument('--resume', action='store_true', help='skip cases already in OUT/results.jsonl')
     args = ap.parse_args()
     if (args.mode.startswith('vk')) != (args.suite == 'vk'):

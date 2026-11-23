@@ -164,6 +164,11 @@ int main(void)
     assert(!ps5wl_venus_alloc(2 * PS5WL_VENUS_GRANULE, 1, &impossible));
     assert(impossible.offset == 2 * PS5WL_VENUS_GRANULE);
     assert(ps5wl_venus_alloc(1, 1, &a) == -EINVAL); /* occupied output */
+    uint64_t phys_of = 0;
+    assert(!ps5wl_venus_physical_of(c.address, c.span, &phys_of) && phys_of == c.physical);
+    assert(!ps5wl_venus_physical_of((char *)c.address + PS5WL_VENUS_GRANULE, 1, &phys_of) && phys_of == c.physical + PS5WL_VENUS_GRANULE);
+    assert(ps5wl_venus_physical_of((char *)c.address + length, 1, &phys_of) == -ENOENT);   /* past the chunk */
+    assert(ps5wl_venus_physical_of(&phys_of, 1, &phys_of) == -ENOENT);                      /* not pool memory */
     struct ps5wl_venus_allocation exhausted = {0};
     assert(ps5wl_venus_alloc(1, 1, &exhausted) == -ENOMEM);
     ps5wl_venus_free(&impossible);

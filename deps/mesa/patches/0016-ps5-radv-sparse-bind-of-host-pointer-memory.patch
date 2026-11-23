@@ -1,0 +1,36 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-11-23 08:49:52.748110721 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-11-23 08:49:52.773310720 -0700
+@@ -222,6 +222,24 @@
+    bo->placed = NULL;
+ }
+ 
++/* The direct memory behind a host pointer, when the process that owns it knows (gpud's Venus pool: ps5wl_venus_physical_of). A sparse
++ * resource maps pages of a buffer by that address (radv_ps5_vrange_bind), which a bare host pointer does not have; without it a bind
++ * of this memory fails and the sparse resource stays unbacked. -1: unknown. */
++static int64_t
++radv_ps5_host_pointer_physical(void *pointer, uint64_t size)
++{
++   static int (*physical_of)(const void *, size_t, uint64_t *);
++   static bool looked_up;
++   if (!looked_up) {
++      physical_of = (int (*)(const void *, size_t, uint64_t *))dlsym(RTLD_DEFAULT, "ps5wl_venus_physical_of");
++      looked_up = true;
++   }
++   uint64_t physical = 0;
++   if (!physical_of || physical_of(pointer, (size_t)size, &physical) != 0 || physical > (uint64_t)INT64_MAX)
++      return -1;
++   return (int64_t)physical;
++}
++
+ static VkResult
+ radv_ps5_buffer_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size, unsigned priority,
+                          struct radeon_winsys_bo **out_bo)
+@@ -242,7 +260,7 @@
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    bo->ws = ws;
+    bo->imported = true;
+-   bo->memory = (struct radv_ps5_memory){.cpu = pointer, .bytes = size, .physical = -1};
++   bo->memory = (struct radv_ps5_memory){.cpu = pointer, .bytes = size, .physical = radv_ps5_host_pointer_physical(pointer, size)};
+    bo->base.va = va;
+    bo->base.size = size;
+    bo->base.is_local = false;

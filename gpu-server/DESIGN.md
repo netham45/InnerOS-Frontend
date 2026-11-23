@@ -1161,5 +1161,10 @@ images (`sparse_resources.shader_intrinsics`, `image_rebind`, `image_sparse_memo
 the sparse group) fail only with lavapipe as the host: every host-visible allocation is a host-pointer import (the pool / SHM design) and
 lavapipe commits sparse pages by mapping the allocation's fd, which a host-pointer allocation does not have, so residency reads as
 non-resident (`llvmpipe_resource_bind_sparse` does `mmap(.., mem->fd, ..)`; a host-pointer allocation has fd -1). `sparse_binding`,
-`sparse_residency`, `buffer`, `block_shapes` pass. This is a lavapipe limit of the test host, not applicable to RADV, which binds sparse pages
-in the GPU page table.
+`sparse_residency`, `buffer`, `block_shapes` pass.
+The console's RADV has the same shape of problem with a different mechanism: its PS5 winsys implements a sparse bind as
+`sceKernelMapDirectMemory(at, size, physical + offset)` (`radv_ps5_vrange_bind`), which needs the bound buffer's direct-memory address, and a
+host-pointer import (`radv_ps5_buffer_from_ptr`, every Venus host-visible allocation) was created with `physical = -1`, so the bind fails
+("radv/ps5: sparse bind ... failed"). RADV has no fd import either. Fix: `ps5wl_venus_physical_of()` (the pool knows each chunk's address and
+physical base) and Mesa patch 0016, which makes `from_ptr` ask for it (dlsym, like the budget and scanout hooks) and record it. Memory that
+is not pool memory (the SHM fallback) stays unbindable. Not yet exercised on the console.

@@ -341,6 +341,26 @@ int ps5wl_venus_capacity(size_t *length, size_t *free_bytes)
     return rc;
 }
 
+/* The direct-memory address behind a pool mapping: RADV's host-pointer import (the Venus allocations) asks for it (dlsym) so that a sparse
+ * resource can later map those same pages at its own addresses. 0 and *physical when [address, address+length) lies in one chunk. */
+int ps5wl_venus_physical_of(const void *address, size_t length, uint64_t *physical)
+{
+    if (!address || !length || !physical) return -EINVAL;
+    int rc = -ENOENT;
+    pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+    for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS && rc; c++) {
+        const struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[c];
+        if (!ck->blocks || !ck->address || ck->retiring) continue;
+        const uintptr_t at = (uintptr_t)address, base = (uintptr_t)ck->address;
+        if (at >= base && at - base <= ck->length && length <= ck->length - (at - base)) {
+            *physical = (uint64_t)ck->physical + (at - base);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+    return rc;
+}
+
 void ps5wl_venus_set_ops(const struct ps5wl_venus_ops *ops)
 {
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
