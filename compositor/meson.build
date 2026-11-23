@@ -37,6 +37,8 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_ALLOC_SITE_PROFILE=' + (get_option('alloc_site_profile') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_INPUT_CORRELATION=' + (get_option('input_correlation') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_LOG_VERBOSE=' + (get_option('log_verbose') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_FLIP_TIMING=' + (get_option('flip_timing') ? '1' : '0'),
+    '-DPS5WL_IDLE_FLIP_LEAD_US=' + get_option('idle_flip_lead_us').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_ZC_TRACE=' + (get_option('zc_trace') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_GPU_FLEXIBLE_DELTA_MIB=' + get_option('gpu_flexible_delta_mib').to_string(),
     '-DPS5WL_VENUS_POOL_MIB=' + get_option('venus_pool_mib').to_string(),

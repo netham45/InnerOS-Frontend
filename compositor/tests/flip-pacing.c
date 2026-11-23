@@ -1,0 +1,84 @@
+/* The VideoOut present pacing arithmetic (src/backend/ps5/flip_pacing.h), and a replay of the two schedules it replaces/introduces
+ * on a simulated vblank clock: a guest that presents 4 ms after each `done`.
+ * cc -std=c11 -Wall -Wextra -Werror -I compositor/src/backend/ps5 compositor/tests/flip-pacing.c -o build/flip-pacing && build/flip-pacing */
+#include "flip_pacing.h"
+#include <assert.h>
+#include <stdio.h>
+
+#define MS 1000000ull
+
+int main(void)
+{
+    struct ps5_flip_pacing p;
+    ps5_flip_pacing_init(&p);
+    assert(ps5_flip_idle_delay_ms(&p, 123, 4 * MS) == 1);                       /* no flip yet: immediately */
+    ps5_flip_pacing_flip(&p, 1000 * MS);
+    /* due = last + 16.667 - 4 ms = 12.667 ms after the event; from 0.3 ms after it: 12 ms (rounded down) */
+    assert(ps5_flip_idle_delay_ms(&p, 1000 * MS + MS / 3, 4 * MS) == 12);
+    assert(ps5_flip_idle_delay_ms(&p, 1000 * MS + 12 * MS, 4 * MS) == 1);       /* 0.67 ms left: at least 1 */
+    assert(ps5_flip_idle_delay_ms(&p, 1000 * MS + 13 * MS, 4 * MS) == 1);       /* already past the deadline: now */
+    assert(ps5_flip_idle_delay_ms(&p, 1000 * MS, 20 * MS) == 1);                /* lead longer than a period degrades to "now" */
+
+    /* the period follows the hardware: 16.6 ms completions pull it down, a long gap is not a sample */
+    for (unsigned i = 1; i <= 80; i++) ps5_flip_pacing_flip(&p, 1000 * MS + i * 16600000ull);
+    assert(p.period_ns > 16590000ull && p.period_ns < 16620000ull);
+    const uint64_t period = p.period_ns, last = 1000 * MS + 80 * 16600000ull;
+    ps5_flip_pacing_flip(&p, last + 100 * MS);                                  /* idle pause */
+    assert(p.period_ns == period && p.last_flip_ns == last + 100 * MS);
+    ps5_flip_pacing_flip(&p, last + 100 * MS + 33 * MS);                        /* a missed vblank is not a sample either */
+    assert(p.period_ns == period);
+
+    /* timing buckets: submit offset -> honoured / missed */
+    struct ps5_flip_timing t;
+    ps5_flip_pacing_init(&p);
+    ps5_flip_timing_init(&t);
+    ps5_flip_pacing_flip(&p, 100 * MS);
+    ps5_flip_timing_submit(&t, &p, 100 * MS + 5 * MS, 0);                       /* frame at +5 ms */
+    ps5_flip_timing_complete(&t, &p, 16666667ull);
+    ps5_flip_pacing_flip(&p, 100 * MS + 16666667ull);
+    ps5_flip_timing_submit(&t, &p, 100 * MS + 16666667ull + 15 * MS, 1);        /* idle at +15 ms: missed the vblank */
+    ps5_flip_timing_complete(&t, &p, 33 * MS);
+    ps5_flip_timing_complete(&t, &p, 1);                                         /* nothing in flight: ignored */
+    assert(t.honored[0][2] == 1 && t.missed[1][7] == 1);
+    ps5_flip_timing_submit(&t, &p, p.last_flip_ns + 500 * MS, 1);               /* offsets beyond the last bucket clamp */
+    ps5_flip_timing_complete(&t, &p, 33 * MS);
+    assert(t.missed[1][PS5_FLIP_TIMING_BUCKETS - 1] == 1);
+
+    /* Replay.  Old: the idle flip is submitted at every completion; a presented frame waits for that flip to complete, is composed
+     * then and shown one vblank later.  New: no idle flip until `lead` before the next vblank; a frame presented earlier is
+     * composed at once and shown at the next vblank.  `done` is sent at the commit in both (zc_scanout.c output_commit). */
+    const uint64_t V = PS5_FLIP_NOMINAL_NS, arrive = 4 * MS, compose = 1 * MS;
+    uint64_t old_visible = 0, new_visible = 0, old_done_gap = 0, new_done_gap = 0;
+    {   /* old */
+        uint64_t vblank = 0, frames = 0, last_visible = 0;
+        uint64_t present = vblank + arrive;                                       /* first present, 4 ms after V0 */
+        for (int k = 0; k < 120; k++) {
+            const uint64_t commit_at = (present / V + 1) * V + compose;           /* composed at the next completion (idle flip occupies V) */
+            const uint64_t visible = (commit_at / V + 1) * V;                     /* flip takes effect at the vblank after the commit */
+            if (last_visible) old_visible += visible - last_visible, frames++;
+            old_done_gap += commit_at - present;
+            last_visible = visible;
+            present = visible + arrive;                                            /* done = the flip completing; the guest takes `arrive` to present again */
+        }
+        old_visible /= frames; old_done_gap /= 120;
+    }
+    {   /* new */
+        uint64_t frames = 0, last_visible = 0, present = arrive;
+        uint64_t hw_busy_until = 0;                                                /* a flip in flight until this vblank */
+        for (int k = 0; k < 120; k++) {
+            uint64_t commit_at = present + compose;
+            if (commit_at < hw_busy_until) commit_at = hw_busy_until + compose;    /* commits are refused while a flip is pending */
+            const uint64_t visible = (commit_at / V + 1) * V;
+            if (last_visible) new_visible += visible - last_visible, frames++;
+            new_done_gap += commit_at - present;
+            hw_busy_until = visible; last_visible = visible;
+            present = commit_at + arrive;                                          /* done at the commit */
+        }
+        new_visible /= frames; new_done_gap /= 120;
+    }
+    printf("replay (guest presents 4 ms after done): old frame interval %.1f ms present->done %.1f ms; new frame interval %.1f ms present->done %.1f ms\n",
+           (double)old_visible / 1e6, (double)old_done_gap / 1e6, (double)new_visible / 1e6, (double)new_done_gap / 1e6);
+    assert(old_visible > 30 * MS && new_visible < 17 * MS);
+    puts("flip pacing: PASS");
+    return 0;
+}

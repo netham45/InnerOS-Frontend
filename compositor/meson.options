@@ -34,6 +34,10 @@ option('gpu_flexible_delta_mib', type: 'integer', value: 409, min: 1, max: 16384
   description: 'PS5 native GPU flexible mapping growth window in MiB above the first own-PID VMMAP baseline (default: measured foreground free floor)')
 option('venus_pool_mib', type: 'integer', value: 512, min: 64, max: 4096,
   description: 'Venus direct (host-visible) pool size in MiB: the only large host-visible capacity, since flexible SHM is limited to the ~409 MiB flexible window')
+option('flip_timing', type: 'boolean', value: false,
+  description: 'Log, every 15 s, when each VideoOut flip was submitted relative to the previous flip event and whether it reached the next vblank (the latest submit time VideoOut still honours); default off')
+option('idle_flip_lead_us', type: 'integer', value: 4000, min: 0, max: 15000,
+  description: 'The idle re-flip that keeps VideoOut alive is submitted this many microseconds before the next vblank, so a guest frame arriving earlier is composed and flipped for that vblank instead of waiting a whole interval behind the idle flip')
 option('gpu_direct_reserve_mib', type: 'integer', value: 512, min: 1, max: 16384,
   description: 'PS5 native GPU physical largest-free-run floor in MiB, refreshed on the diagnostics worker (512 MiB preserves VideoOut/system headroom)')
 option('donate_c', type: 'string', value: '',

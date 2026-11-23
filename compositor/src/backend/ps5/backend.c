@@ -14,6 +14,7 @@
 #include "ps5wl_gpud.h"
 #include "power.h"
 #include "color.h"
+#include "flip_pacing.h"
 #include <drm_fourcc.h>
 #include <sys/event.h>
 #include "tiling.h"
@@ -34,6 +35,12 @@
 #include <wlr/render/drm_format_set.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output_layer.h>
+#ifndef PS5WL_FLIP_TIMING
+#define PS5WL_FLIP_TIMING 0
+#endif
+#ifndef PS5WL_IDLE_FLIP_LEAD_US
+#define PS5WL_IDLE_FLIP_LEAD_US 4000
+#endif
 #define WIDTH 1920
 #define HEIGHT 1080
 /* SDL Tilemap_BufferSize: last 128-row band + final 512x128 tile.
@@ -68,7 +75,12 @@ struct ps5_backend {
  struct ps5_render_buffer render_buffers[BUFFER_COUNT];
  struct wlr_buffer *current_buffer, *pending_buffer;
  struct kevent *queue;
- struct wl_event_source *flip_source;
+ struct wl_event_source *flip_source, *idle_flip_source;
+ struct ps5_flip_pacing pacing;
+#if PS5WL_FLIP_TIMING
+ struct ps5_flip_timing flip_timing;
+ uint64_t flip_timing_report_ns;
+#endif
 #if PS5WL_POWER
  struct wl_event_source *power_source;
 #endif
@@ -204,6 +216,18 @@ static bool output_test(struct wlr_output *output, const struct wlr_output_state
  }
  return true;
 }
+static uint64_t mono_ns(void) {
+ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+ return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+/* Every successful SubmitFlip: where in the vblank interval it was submitted (flip_timing build only). */
+static void flip_submitted(struct ps5_backend *b, int idle) {
+#if PS5WL_FLIP_TIMING
+ ps5_flip_timing_submit(&b->flip_timing, &b->pacing, mono_ns(), idle);
+#else
+ (void)b; (void)idle;
+#endif
+}
 static bool output_commit(struct wlr_output *output, const struct wlr_output_state *s) {
  PS5_SAFETY_MARK_CALLBACK("videoout_output_commit");
  struct ps5_backend *b = from_output(output);
@@ -223,6 +247,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   if (rc) { wlr_buffer_unlock(locked); ps5log("GPU SubmitFlip rc=%#x", rc); return false; }
   b->pending_buffer = locked;
   b->pending_index = buffer->index; b->pending = true;
+  flip_submitted(b, 0);
   b->commit_seq = output->commit_seq + 1;
   if (++b->composites == 1 || b->composites % (60 * 15) == 0)
    ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
@@ -264,6 +289,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  int rc = sceVideoOutSubmitFlip(b->video, b->next, 1, b->flips + 1);
  if (rc) { ps5log("SubmitFlip rc=%#x", rc); return false; }
  pixman_region32_clear(&b->stale[b->next]);
+ flip_submitted(b, 0);
  b->pending_index = b->next;
  b->next = (b->next + 1) % BUFFER_COUNT;
  b->pending = true;
@@ -319,6 +345,30 @@ static void *flip_thread(void *data) {
 #endif
  return NULL;
 }
+/* Re-flip the displayed scanout without copying pixels or inventing a presentation. */
+static int idle_flip(void *data) {
+ struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_idle_flip");
+ struct ps5_backend *b = data;
+ if (!b->pending && b->output.enabled) {
+  int rc = sceVideoOutSubmitFlip(b->video, b->displayed, 1, b->flips + 1);
+  b->pending_index = b->displayed;
+  if (rc == 0) {
+   b->pending = true;
+   flip_submitted(b, 1);
+   /* A hardware flip is pending even without a new wlr_output commit.
+    * Prevent client damage from scheduling an idle render before completion. */
+   b->output.frame_pending = true;
+  }
+  else ps5log("VideoOut idle SubmitFlip rc=%#x", rc);
+ }
+ ps5_safety_marker_leave(marker);
+ return 0;
+}
+static void idle_flip_arm(struct ps5_backend *b) {
+ if (!b->idle_flip_source) { idle_flip(b); return; }
+ const unsigned ms = ps5_flip_idle_delay_ms(&b->pacing, mono_ns(), (uint64_t)PS5WL_IDLE_FLIP_LEAD_US * 1000ull);
+ wl_event_source_timer_update(b->idle_flip_source, (int)ms);
+}
 static int flip_ready(int fd, uint32_t mask, void *data) {
  struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_flip_ready");
  (void)mask;
@@ -339,6 +389,28 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  gpud_profile_report(&b->profile_main, profile_now.wall_ns, 0);
 #endif
  b->pending = false;
+#if PS5WL_FLIP_TIMING
+ {
+  const uint64_t when_ns = (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec;
+  if (b->pacing.last_flip_ns && when_ns > b->pacing.last_flip_ns)
+   ps5_flip_timing_complete(&b->flip_timing, &b->pacing, when_ns - b->pacing.last_flip_ns);
+  if (!b->flip_timing_report_ns) b->flip_timing_report_ns = when_ns;
+  if (when_ns - b->flip_timing_report_ns >= 15000000000ull) {
+   char line[1024]; int n = snprintf(line, sizeof(line), "flip-timing period_us=%llu lead_us=%u submit offset ms honored/missed (frame|idle):",
+    (unsigned long long)(b->pacing.period_ns / 1000), (unsigned)PS5WL_IDLE_FLIP_LEAD_US);
+   for (unsigned k = 0; k < 2 && n > 0 && n < (int)sizeof(line) - 160; k++) {
+    n += snprintf(line + n, sizeof(line) - (size_t)n, " %s", k ? "idle" : "frame");
+    for (unsigned i = 0; i < PS5_FLIP_TIMING_BUCKETS && n < (int)sizeof(line) - 40; i++)
+     n += snprintf(line + n, sizeof(line) - (size_t)n, " %u:%u/%u", i * 2, b->flip_timing.honored[k][i], b->flip_timing.missed[k][i]);
+   }
+   ps5log("%s", line);
+   memset(b->flip_timing.honored, 0, sizeof(b->flip_timing.honored));
+   memset(b->flip_timing.missed, 0, sizeof(b->flip_timing.missed));
+   b->flip_timing_report_ns = when_ns;
+  }
+ }
+#endif
+ ps5_flip_pacing_flip(&b->pacing, (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec);
  b->displayed = b->pending_index;
  if (b->pending_buffer) {
   wlr_buffer_unlock(b->current_buffer);
@@ -434,19 +506,10 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
    rc, (unsigned long long)status[3], (unsigned long long)b->flips);
  }
  wlr_output_send_frame(&b->output);
- /* Keep the hardware clock alive even when the scene has no damage. Re-flip
-  * the current scanout without copying pixels or inventing a presentation. */
- if (!b->pending && b->output.enabled) {
-  int rc = sceVideoOutSubmitFlip(b->video, b->displayed, 1, b->flips + 1);
-  b->pending_index = b->displayed;
-  if (rc == 0) {
-   b->pending = true;
-   /* A hardware flip is pending even without a new wlr_output commit.
-    * Prevent client damage from scheduling an idle render before completion. */
-   b->output.frame_pending = true;
-  }
-  else ps5log("VideoOut idle SubmitFlip rc=%#x", rc);
- }
+ /* Keep the hardware clock alive even when the scene has no damage, but as LATE as the vblank allows (flip_pacing.h): a
+  * guest frame that arrives before the deadline is composed and flipped at once for the next vblank; re-flipping here would
+  * occupy VideoOut for the whole interval and push every frame back a vblank. */
+ if (!b->pending && b->output.enabled) idle_flip_arm(b);
  ps5_safety_marker_leave(marker);
  return 0;
 }
@@ -509,6 +572,7 @@ static void backend_destroy(struct wlr_backend *base) {
  }
  if (b->thread_started) { ps5log("joining flip waiter"); pthread_join(b->thread, NULL); }
  if (b->flip_source) wl_event_source_remove(b->flip_source);
+ if (b->idle_flip_source) wl_event_source_remove(b->idle_flip_source);
  ps5_capture_destroy(b->capture);
  ps5_input_destroy(b->input);
  wlr_buffer_unlock(b->current_buffer);
@@ -584,6 +648,15 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
   goto fail;
  }
 #endif
+ ps5_flip_pacing_init(&b->pacing);
+#if PS5WL_FLIP_TIMING
+ ps5_flip_timing_init(&b->flip_timing);
+#endif
+ b->idle_flip_source = wl_event_loop_add_timer(b->loop, idle_flip, b);
+ if (!b->idle_flip_source) {
+  ps5log("idle flip timer initialization failed errno=%d", errno);
+  goto fail;
+ }
  ps5log("HideSplashScreen rc=%#x", sceSystemServiceHideSplashScreen());
  b->video = sceVideoOutOpen(0xff, 0, 0, NULL);
  ps5log("VideoOut SYSTEM open=%#x", b->video);

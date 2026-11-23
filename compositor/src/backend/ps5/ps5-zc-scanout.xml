@@ -33,6 +33,11 @@
     </request>
     <request name="destroy" type="destructor"/>
     <event name="done">
+      <description summary="the frame has been read">
+        The compositor's render pass that read frame seq (or a later one) has completed: the image is no longer read and the
+        guest may render into it again. The flip of the composed buffer to the display may still be pending (it is held by the
+        backend); done paces the guest, the display clock does not.
+      </description>
       <arg name="seq" type="uint"/>
     </event>
     <event name="failed">

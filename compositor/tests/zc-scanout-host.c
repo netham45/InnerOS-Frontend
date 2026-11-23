@@ -211,8 +211,10 @@ static unsigned scene_nodes(void) {
 struct commit_arg { uint32_t seq; };
 static void emit_present(void *a) {
 	struct commit_arg *c = a;
-	struct wlr_output_event_present ev = {.output = &output, .commit_seq = c->seq, .presented = true};
-	wl_signal_emit_mutable(&output.events.present, &ev);
+	/* the backend's commit event: the render pass has completed (host-memory passes wait for their submit) */
+	struct wlr_output_state state = {.committed = WLR_OUTPUT_STATE_BUFFER};
+	struct wlr_output_event_commit ev = {.output = &output, .state = &state};
+	wl_signal_emit_mutable(&output.events.commit, &ev);
 }
 static void commit_seq(uint32_t seq) { struct commit_arg a = {seq}; on_server(emit_present, &a); sync_client(); }
 static uint32_t hw_seq;
@@ -239,7 +241,7 @@ int main(void) {
 	scene = wlr_scene_create();
 	wl_signal_init(&backend.events.new_output);
 	wl_signal_init(&backend.events.destroy);
-	wl_signal_init(&output.events.present);
+	wl_signal_init(&output.events.commit);
 	wl_signal_init(&output.events.destroy);
 	zc = ps5_zc_scanout_create(display, &backend, renderer, scene);
 	assert(zc);

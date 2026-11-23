@@ -49,6 +49,7 @@
 #include "keyroute.h"
 #include "quitprompt.h"
 #include "guest_pointer.h"
+#include "guest_cursor_follow.h"
 #include "session.h"
 #include "session_ops.h"
 #ifdef PS5WL_PS5
@@ -156,6 +157,7 @@ struct tinywl_server {
 #ifdef PS5WL_GUEST_WINDOW
 	bool pad_input_booted; /* the guest is up: set by the main-loop completion of async BOOT (PS5) / the synchronous start (host) */
 	struct ps5wl_guest_pointer guest_input;
+	struct ps5wl_cursor_follow cursor_follow;   /* native positions the visible cursor already shows (guest_cursor_follow.h) */
 #endif
 	struct ps5wl_quit_prompt *quit_prompt;
 	const char *core_app_id;    /* xdg app_id of the guest's display surface */
@@ -1135,6 +1137,12 @@ static void guest_window_origin(struct tinywl_toplevel *guest, int *left, int *t
 	}
 }
 
+static uint64_t monotonic_ms(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
 static void guest_native_pointer_route(struct tinywl_server *server, uint32_t time,
 		bool absolute, double a, double b) {
 	struct tinywl_toplevel *guest = guest_core_toplevel(server);
@@ -1155,11 +1163,16 @@ static void guest_native_pointer_route(struct tinywl_server *server, uint32_t ti
 	struct wlr_surface *surface = guest->xdg_toplevel->base->surface;
 	wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
 	wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+	/* The visible cursor follows the native pointer now, not the guest's MOVE_CURSOR round trip; what the guest reports back is
+	 * matched against what was shown (guest_cursor_device_motion_absolute). */
+	wlr_cursor_warp(server->cursor, NULL, server->guest_input.x, server->guest_input.y);
+	ps5wl_cursor_follow_sent(&server->cursor_follow, server->guest_input.x, server->guest_input.y, monotonic_ms());
 }
 
 static void guest_cursor_reenter(struct tinywl_server *server) {
 	if (!guest_cursor_owned(server))
 		return;
+	ps5wl_cursor_follow_reset(&server->cursor_follow);
 	struct wlr_box box;
 	wlr_output_layout_get_box(server->output_layout, NULL, &box);
 	/* The core can send its initial position before the xdg surface maps. */
@@ -1906,10 +1919,17 @@ static void guest_cursor_device_motion_absolute(struct wl_listener *listener, vo
 	if (!guest_cursor_owned(server) || guest == NULL ||
 			wl_resource_get_client(guest->xdg_toplevel->base->surface->resource) != device->client)
 		return;
-	/* Guest cursor feedback is visual only. Its MOVE_CURSOR can lag several
-	 * native mouse samples; copying that old position into guest_input would
-	 * discard their accumulated deltas and resist fast mouse movement. */
+	/* The visible cursor already follows the native pointer. The guest's MOVE_CURSOR lags several native samples, so an echo of
+	 * a position we showed is dropped (it must neither pull the cursor back nor rebase guest_input and discard accumulated
+	 * deltas); only a position we never sent is a guest-side warp, which the cursor and the logical pointer follow. */
+	struct wlr_box layout;
+	wlr_output_layout_get_box(server->output_layout, NULL, &layout);
+	if (!ps5wl_cursor_follow_guest_moved(&server->cursor_follow, layout.x + event->x * layout.width,
+			layout.y + event->y * layout.height, monotonic_ms()))
+		return;
 	wlr_cursor_warp_absolute(server->cursor, NULL, event->x, event->y);
+	ps5wl_guest_pointer_set(&server->guest_input, server->cursor->x, server->cursor->y,
+		layout.x, layout.y, layout.width, layout.height);
 }
 
 static void guest_cursor_virtual_pointer_created(struct wl_listener *listener, void *data) {

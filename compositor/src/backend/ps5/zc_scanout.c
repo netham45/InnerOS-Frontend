@@ -63,7 +63,7 @@ struct ps5_zc_scanout {
     struct wlr_scene *scene;
     struct wlr_renderer *renderer;
     struct wlr_output *output;
-    struct wl_listener new_output, output_present, output_destroy;
+    struct wl_listener new_output, output_commit, output_destroy;
     struct wl_list images;
     struct ps5_zc_image *active;
     unsigned imported; /* images holding a mapped, acquired buffer (bounded) */
@@ -302,7 +302,7 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     /* Another image takes the screen: the old one stays valid (the core caches
      * several and flips between them); only its scene node is hidden. A frame
      * of the old image still pending was superseded, never shown: it is
-     * completed by the same commit that shows this one (output_present). */
+     * completed by the same commit that shows this one (output_commit). */
     if (owner->active && owner->active != image) {
         ZT(owner, ZT_SWITCH, image->handle, seq, (uint32_t)(owner->active->handle >> 16));
         if (owner->active->pending) ZT(owner, ZT_SUPERSEDED, owner->active->handle, owner->active->pending_seq, 0);
@@ -403,17 +403,22 @@ static void bind_scanout(struct wl_client *client, void *data,
     wl_resource_set_implementation(resource, &scanout_impl, data, NULL);
 }
 
-static void output_present(struct wl_listener *listener, void *event_data) {
-    PS5_SAFETY_MARK_CALLBACK("zc_output_present");
-    struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_present);
-    const struct wlr_output_event_present *event = event_data;
-    if (!event->presented || event->output != owner->output) return;
+/* A frame of a guest image is READ by the render pass of the commit that shows it, and the PS5's host-memory render pass has
+ * waited for its submit to complete before the backend commits (wlroots patch 0005). The image is therefore free at the
+ * COMMIT, not when the flip reaches the display a vblank (or two) later: answering at the flip capped a guest that waits for
+ * done at ~30 Hz (present -> done 28.5 ms average). The composed buffer stays held through the flip by the backend. */
+static void output_commit(struct wl_listener *listener, void *event_data) {
+    PS5_SAFETY_MARK_CALLBACK("zc_output_commit");
+    struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_commit);
+    const struct wlr_output_event_commit *event = event_data;
+    if (event->output != owner->output || !(event->state->committed & WLR_OUTPUT_STATE_BUFFER)) return;
+    const uint32_t commit_seq = owner->output->commit_seq;
     struct ps5_zc_image *image;
     wl_list_for_each(image, &owner->images, link) {
         if (image->pending &&
-                (int32_t)(event->commit_seq - image->min_commit_seq) >= 0) {
+                (int32_t)(commit_seq - image->min_commit_seq) >= 0) {
             image->pending = false;
-            ZT(owner, ZT_DONE, image->handle, image->pending_seq, event->commit_seq);
+            ZT(owner, ZT_DONE, image->handle, image->pending_seq, commit_seq);
             ps5_zc_image_send_done(image->resource, image->pending_seq);
         }
     }
@@ -423,9 +428,9 @@ static void output_destroy(struct wl_listener *listener, void *event_data) {
     PS5_SAFETY_MARK_CALLBACK("zc_output_destroy");
     (void)event_data;
     struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_destroy);
-    wl_list_remove(&owner->output_present.link);
+    wl_list_remove(&owner->output_commit.link);
     wl_list_remove(&owner->output_destroy.link);
-    wl_list_init(&owner->output_present.link);
+    wl_list_init(&owner->output_commit.link);
     wl_list_init(&owner->output_destroy.link);
     owner->output = NULL;
     struct ps5_zc_image *image;
@@ -437,7 +442,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     struct ps5_zc_scanout *owner = wl_container_of(listener, owner, new_output);
     if (owner->output) return; /* PS5 VideoOut has exactly one output. */
     owner->output = data;
-    wl_signal_add(&owner->output->events.present, &owner->output_present);
+    wl_signal_add(&owner->output->events.commit, &owner->output_commit);
     wl_signal_add(&owner->output->events.destroy, &owner->output_destroy);
 }
 
@@ -450,10 +455,10 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     owner->scene = scene;
     owner->renderer = renderer;
     wl_list_init(&owner->images);
-    wl_list_init(&owner->output_present.link);
+    wl_list_init(&owner->output_commit.link);
     wl_list_init(&owner->output_destroy.link);
     owner->new_output.notify = new_output;
-    owner->output_present.notify = output_present;
+    owner->output_commit.notify = output_commit;
     owner->output_destroy.notify = output_destroy;
     wl_signal_add(&backend->events.new_output, &owner->new_output);
 #if PS5WL_ZC_TRACE
@@ -477,7 +482,7 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
         wl_resource_destroy(image->resource);
     }
     if (owner->output) {
-        wl_list_remove(&owner->output_present.link);
+        wl_list_remove(&owner->output_commit.link);
         wl_list_remove(&owner->output_destroy.link);
     }
     wl_list_remove(&owner->new_output.link);

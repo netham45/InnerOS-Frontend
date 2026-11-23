@@ -1,0 +1,85 @@
+/* VideoOut present pacing (pure, host-tested by compositor/tests/flip-pacing.c).
+ *
+ * A flip submitted before a vblank takes effect at that vblank; its completion event is the vblank.  The compositor used to
+ * re-flip the displayed buffer in the completion handler ("keep VideoOut alive"), occupying VideoOut for a whole interval, so a
+ * guest frame presented a few ms later waited for the next completion before it was even composed and reached the screen two
+ * vblanks after the previous one (30 Hz, present -> done 29.6 ms).  The idle re-flip is now submitted as LATE as possible:
+ * idle_delay_ms() is the time from the completion event to a point `lead` before the next vblank.  A frame that arrives earlier is
+ * composed and flipped at once for that vblank. */
+#ifndef PS5WL_FLIP_PACING_H
+#define PS5WL_FLIP_PACING_H
+
+#include <stdint.h>
+
+#define PS5_FLIP_NOMINAL_NS 16666667ull
+#define PS5_FLIP_TIMING_BUCKETS 10u       /* 2 ms wide: [0,2) ... [18,inf) */
+#define PS5_FLIP_BUCKET_NS 2000000ull
+
+struct ps5_flip_pacing {
+    uint64_t period_ns;      /* vblank interval, measured between consecutive completions */
+    uint64_t last_flip_ns;   /* completion event time of the flip that is on screen (0: none yet) */
+};
+
+static inline void ps5_flip_pacing_init(struct ps5_flip_pacing *p)
+{
+    p->period_ns = PS5_FLIP_NOMINAL_NS;
+    p->last_flip_ns = 0;
+}
+
+/* A flip completed at when_ns.  Consecutive completions one vblank apart refine the period (EMA 1/8); a longer gap (idle pause,
+ * missed vblank) is not a period sample. */
+static inline void ps5_flip_pacing_flip(struct ps5_flip_pacing *p, uint64_t when_ns)
+{
+    if (p->last_flip_ns && when_ns > p->last_flip_ns) {
+        const uint64_t interval = when_ns - p->last_flip_ns;
+        if (interval >= 14000000ull && interval <= 19000000ull)
+            p->period_ns = (p->period_ns * 7 + interval) / 8;
+    }
+    p->last_flip_ns = when_ns;
+}
+
+/* Milliseconds from now_ns until the idle re-flip is due: `lead_ns` before the vblank after the completion at last_flip_ns.
+ * At least 1 (a wl timer treats 0 as disarmed); rounded down so the flip is early rather than late. */
+static inline unsigned ps5_flip_idle_delay_ms(const struct ps5_flip_pacing *p, uint64_t now_ns, uint64_t lead_ns)
+{
+    if (!p->last_flip_ns) return 1;
+    const uint64_t period = p->period_ns > lead_ns ? p->period_ns : lead_ns + 1;
+    const uint64_t due = p->last_flip_ns + period - lead_ns;
+    if (now_ns >= due) return 1;
+    const uint64_t ms = (due - now_ns) / 1000000ull;
+    return ms ? (unsigned)ms : 1u;
+}
+
+/* Where in the interval flips were submitted and whether VideoOut still made the next vblank: the latest honoured submit offset is
+ * the data the lead is tuned from. */
+struct ps5_flip_timing {
+    uint32_t honored[2][PS5_FLIP_TIMING_BUCKETS];   /* [idle][bucket]: completed within 1.5 periods of the previous completion */
+    uint32_t missed[2][PS5_FLIP_TIMING_BUCKETS];
+    uint64_t submit_offset_ns;                      /* of the flip in flight */
+    int in_flight_idle;                             /* -1: none */
+};
+
+static inline void ps5_flip_timing_init(struct ps5_flip_timing *t)
+{
+    *t = (struct ps5_flip_timing){0};
+    t->in_flight_idle = -1;
+}
+
+static inline void ps5_flip_timing_submit(struct ps5_flip_timing *t, const struct ps5_flip_pacing *p, uint64_t now_ns, int idle)
+{
+    t->submit_offset_ns = p->last_flip_ns && now_ns > p->last_flip_ns ? now_ns - p->last_flip_ns : 0;
+    t->in_flight_idle = idle ? 1 : 0;
+}
+
+/* Call BEFORE ps5_flip_pacing_flip() updates last_flip_ns: interval_ns = completion - previous completion. */
+static inline void ps5_flip_timing_complete(struct ps5_flip_timing *t, const struct ps5_flip_pacing *p, uint64_t interval_ns)
+{
+    if (t->in_flight_idle < 0) return;
+    unsigned bucket = (unsigned)(t->submit_offset_ns / PS5_FLIP_BUCKET_NS);
+    if (bucket >= PS5_FLIP_TIMING_BUCKETS) bucket = PS5_FLIP_TIMING_BUCKETS - 1;
+    if (interval_ns <= p->period_ns + p->period_ns / 2) t->honored[t->in_flight_idle][bucket]++;
+    else t->missed[t->in_flight_idle][bucket]++;
+    t->in_flight_idle = -1;
+}
+
+#endif
