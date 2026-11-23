@@ -21,20 +21,18 @@ static void *mapped;
 static unsigned queries, sdk_allocs, sdk_maps, sdk_unmaps, sdk_releases;
 static int fail_map, fail_unmap, fail_release;
 static unsigned log_exhaustions;
-static size_t borrowed_live, borrowed_limit = 64 * MIB;
 
+/* Without ops the pool is one fixed chunk: it never charges or releases the budget (growth is ps5-venus-grow.c). */
 int ps5wl_gpu_budget_reserve(unsigned kind, uint64_t bytes)
 {
-    assert(kind == PS5WL_GPU_BUDGET_VENUS_SLICE);
-    if (bytes > borrowed_limit - borrowed_live) return -ENOMEM;
-    borrowed_live += (size_t)bytes;
-    return 0;
+    (void)kind; (void)bytes;
+    abort();
 }
 
 void ps5wl_gpu_budget_release(unsigned kind, uint64_t bytes)
 {
-    assert(kind == PS5WL_GPU_BUDGET_VENUS_SLICE && bytes <= borrowed_live);
-    borrowed_live -= (size_t)bytes;
+    (void)kind; (void)bytes;
+    abort();
 }
 
 static void test_log(const char *format, ...)
@@ -168,9 +166,6 @@ int main(void)
     assert(ps5wl_venus_alloc(1, 1, &a) == -EINVAL); /* occupied output */
     struct ps5wl_venus_allocation exhausted = {0};
     assert(ps5wl_venus_alloc(1, 1, &exhausted) == -ENOMEM);
-    struct ps5wl_venus_allocation refused = {0};
-    assert(ps5wl_venus_staging_alloc(1, &refused) == -ENOMEM);
-    assert(!refused.address && !borrowed_live);
     ps5wl_venus_free(&impossible);
     assert(log_exhaustions >= 1);
     assert(ps5wl_venus_release(true) == -EBUSY);
@@ -185,25 +180,6 @@ int main(void)
     ps5wl_venus_free(&b);
     ps5wl_venus_free(&c);
     ps5wl_venus_free(&d);
-    assert(!ps5wl_venus_capacity(&length, &free_bytes) && free_bytes == length);
-    /* A private virgl backing borrows the same already-mapped physical pool:
-     * no SDK alloc/map on its worker, no double direct charge, no leaked
-     * ownership on either pool exhaustion or a budget refusal. */
-    struct ps5wl_venus_allocation venus_guest = {0}, borrowed = {0};
-    assert(!ps5wl_venus_alloc(8 * MIB, PS5WL_VENUS_GRANULE, &venus_guest));
-    assert(!ps5wl_venus_staging_alloc(32 * MIB, &borrowed));
-    assert(venus_guest.address != borrowed.address &&
-           borrowed.span == 32 * MIB && borrowed_live == 32 * MIB);
-    assert(!ps5wl_venus_capacity(&length, &free_bytes) &&
-           free_bytes == length - 40 * MIB);
-    assert(queries == stable_queries && sdk_allocs == stable_allocs &&
-           sdk_maps == stable_maps);
-    borrowed_limit = 32 * MIB;
-    assert(ps5wl_venus_staging_alloc(1, &refused) == -ENOMEM);
-    assert(!refused.address && borrowed_live == 32 * MIB);
-    ps5wl_venus_staging_free(&borrowed);
-    assert(!borrowed.address && !borrowed_live);
-    ps5wl_venus_free(&venus_guest);
     assert(!ps5wl_venus_capacity(&length, &free_bytes) && free_bytes == length);
     assert(!ps5wl_venus_alloc(length, PS5WL_VENUS_GRANULE, &a));
     ps5wl_venus_free(&a); /* all fragments coalesced */

@@ -267,8 +267,11 @@ ps5wl_gpu_budget_release(unsigned kind, uint64_t bytes)
     pthread_mutex_lock(&budget_lock);
     bool invalid = budget.live[kind] < bytes ||
                    (is_direct(kind) && budget.direct_live_bytes < bytes) ||
+                   /* the pool that remains must still cover every live slice: a grown chunk can be given back while slices
+                    * live in the others, never capacity that slices occupy */
                    (kind == PS5WL_GPU_BUDGET_VENUS_POOL &&
-                    budget.live[PS5WL_GPU_BUDGET_VENUS_SLICE] != 0);
+                    budget.live[PS5WL_GPU_BUDGET_VENUS_POOL] - bytes <
+                    budget.live[PS5WL_GPU_BUDGET_VENUS_SLICE]);
     if (!invalid) {
         budget.live[kind] -= bytes;
         if (is_direct(kind)) budget.direct_live_bytes -= bytes;

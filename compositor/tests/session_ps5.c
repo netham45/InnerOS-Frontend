@@ -199,6 +199,13 @@ int ps5wl_venus_register(uint64_t handle) {
 	note("VENUS_REGISTER");
 	return 0;
 }
+void ps5wl_venus_set_ops(const struct ps5wl_venus_ops *ops) {
+	/* growth ops are installed once the pool is registered and removed before it is unregistered */
+	CHECK(ops == NULL ? fake_pool_registered : fake_pool_registered && ops->export_range && ops->release_range,
+			"growth ops follow register and precede unregister");
+	note(ops ? "VENUS_OPS_SET" : "VENUS_OPS_CLEAR");
+}
+int ps5wl_venus_trim(uint64_t now_ms, bool force) { (void)now_ms; (void)force; return 0; }
 int ps5wl_venus_unregister(uint64_t handle) {
 	CHECK(fake_pool_drained && fake_pool_registered && handle == 0x12340001ull &&
 			!fake_pool_exported, "unregister follows HALT/RELEASE and gpud worker drain");
@@ -1062,7 +1069,7 @@ int main(void) {
 	reset();
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s != NULL && ps5wl_session_start(s) == 0, "direct-pool 11 GiB guest starts");
-	CHECK(strstr(trace, "hello(CONTROL|ATTACH|BIND),VENUS_PREPARE,DMEM_EXPORT,VENUS_REGISTER,") != NULL &&
+	CHECK(strstr(trace, "hello(CONTROL|ATTACH|BIND),VENUS_PREPARE,DMEM_EXPORT,VENUS_REGISTER,VENUS_OPS_SET,") != NULL &&
 			strstr(trace, "RAM_DONATE,BOOT,") != NULL && fake_pool_registered,
 			"direct pool export/register precede donor and guest BOOT");
 	ps5wl_session_quit(s, false);
@@ -1073,7 +1080,7 @@ int main(void) {
 	ps5wl_session_destroy(s);
 	fake_pool_drained = 1; /* the real main calls ps5wl_gpud_stop before this */
 	CHECK(ps5wl_session_venus_release() == 0 &&
-			strstr(trace, "ml_detach,VENUS_UNREGISTER,VENUS_PHYS_RELEASE,") != NULL,
+			strstr(trace, "ml_detach,VENUS_OPS_CLEAR,VENUS_UNREGISTER,VENUS_PHYS_RELEASE,") != NULL,
 			"GPUD drain releases physical pool after HALT and core DETACH");
 
 	/* Donation refusal: no BOOT, so HALT does not auto-drop a pool; RELEASE
@@ -1083,7 +1090,7 @@ int main(void) {
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s != NULL && ps5wl_session_start(s) == -EINVAL,
 			"direct-pool donation refusal fails closed without guest BOOT");
-	CHECK(strstr(trace, "DMEM_EXPORT,VENUS_REGISTER,") != NULL &&
+	CHECK(strstr(trace, "DMEM_EXPORT,VENUS_REGISTER,VENUS_OPS_SET,") != NULL &&
 			strstr(trace, "HALT(bound),DMEM_RELEASE,") != NULL &&
 			strstr(trace, "BOOT,") == NULL && !fake_pool_exported && fake_pool_prepared,
 			"never-booted HALT releases the bound core pool explicitly");

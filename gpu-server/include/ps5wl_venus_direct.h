@@ -55,6 +55,18 @@ void ps5wl_venus_free(struct ps5wl_venus_allocation *allocation);
  * failed unmap/release retains ownership so teardown can be retried. */
 int ps5wl_venus_release(bool guest_halted);
 
+/* Growth: the controller supplies the core side of a chunk (LKL_CTL_DMEMPOOL EXPORT / RELEASE for a range this process has mapped;
+ * RELEASE is refused with -EBUSY while a guest blob maps the chunk).
+ * With ops set, a request that fits no chunk takes another chunk from the console's remaining direct memory (admitted by the
+ * VENUS_POOL budget, so RADV keeps its reserve) and ps5wl_venus_trim() gives idle grown chunks back. Without ops the pool is the
+ * single chunk reserved by prepare(). */
+struct ps5wl_venus_ops {
+    int (*export_range)(void *address, size_t length, uint64_t *handle);
+    int (*release_range)(uint64_t handle);
+};
+void ps5wl_venus_set_ops(const struct ps5wl_venus_ops *ops);
+int ps5wl_venus_trim(uint64_t now_ms, bool force);
+
 #ifdef __cplusplus
 }
 #endif

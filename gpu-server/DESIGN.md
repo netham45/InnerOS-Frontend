@@ -497,6 +497,16 @@ native socket remains alive for subsequent requests, and
 `tests/ps5-venus-pool.c` exercises GravityMark's three 32 MiB HOST_VISIBLE
 buffers in a registered 512 MiB pool.
 
+The Venus/virgl direct pool is not a fixed size: the 512 MiB (`VENUS_POOL_MIB`) reserved before guest BOOT is chunk 0, and a
+request that fits no chunk takes another chunk (at least 128 MiB, the request when larger) from the console's remaining direct
+memory, up to the core's 8 pools / 4 GiB. Growth is admitted by the `VENUS_POOL` charge, which shares the direct limit with RADV
+(the RADV reserve stays untouched), exported with `LKL_DMEMPOOL_EXPORT` by the controller's ops
+(`ps5wl_venus_set_ops`), and given back by `ps5wl_venus_trim` (1 Hz diagnostics worker) after 10 s fully idle; the core's
+RELEASE refuses while a guest blob still maps the chunk. The slice charge is taken after the allocation and returned before the
+free, so the pool charge never drops below the live slice charge. `tests/ps5-venus-grow.c` (real `gpu_budget.c`, fake SDK with a
+physical-range model) covers growth, trim, deferral while busy, refusal at the direct limit, RADV coexistence, the pool cap,
+concurrent growth and teardown.
+
 Allocation accounting includes blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
 context, rather than 65,536: a stock D3D12 descriptor workload retains two
 sets of 65,536 image views and two sets of 65,536 buffer views concurrently,

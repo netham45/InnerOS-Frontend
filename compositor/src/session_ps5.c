@@ -1201,6 +1201,7 @@ static void host_memory_sample(void) {
 #endif
 
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
+static bool venus_guest_halted;
 static int virgl_pool_busy(uint64_t handle, uint64_t offset, size_t bytes, unsigned *slots) {
 	struct lkl_ctl_dmempool_args args = {
 		.size = sizeof(args), .cmd = LKL_DMEMPOOL_BUSY,
@@ -1224,6 +1225,9 @@ static void host_memory_tick(void) {
 		host_rss_last_ns = ns;
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 		(void)ps5wl_gpud_virgl_pool_reap(virgl_pool_busy, 4);
+		/* Give back Venus direct chunks that grew on demand and have been idle (SDK + core calls: this worker, never a vkr
+		 * worker or the Wayland loop). */
+		if (!__atomic_load_n(&venus_guest_halted, __ATOMIC_ACQUIRE)) (void)ps5wl_venus_trim(ns / 1000000ull, false);
 #endif
 		struct rusage peak = {0};
 		if (getrusage(RUSAGE_SELF, &peak) == 0 &&
@@ -1595,7 +1599,7 @@ static struct ps5wl_donation donation;
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 static uint64_t venus_pool_handle;
 static size_t venus_pool_budget_bytes;
-static bool venus_pool_registered, venus_guest_halted;
+static bool venus_pool_registered;
 
 static void venus_pool_log(const char *fmt, ...) {
 	char line[512];
@@ -1605,6 +1609,37 @@ static void venus_pool_log(const char *fmt, ...) {
 	va_end(ap);
 	wlr_log(WLR_INFO, "venus-pool: %s", line);
 }
+
+/* Core side of the pool's on-demand chunks (ps5wl_venus_set_ops): EXPORT/RELEASE of a range of THIS process, any thread. */
+static int venus_chunk_export(void *address, size_t length, uint64_t *handle) {
+	struct lkl_ctl_dmempool_args pool = {
+		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_EXPORT,
+		.va = (lkl_u64)(uintptr_t)address, .len = length
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
+	venus_pool_log("core export (grow) rc=%d va=%p size=%zu handle=0x%llx runs=%u pool_bytes=%llu pools=%u why=%u why_va=0x%llx",
+			rc, address, length, (unsigned long long)pool.handle, pool.nruns,
+			(unsigned long long)pool.pool_bytes, pool.npools, pool.why, (unsigned long long)pool.why_va);
+	if (rc) return rc;
+	*handle = pool.handle;
+	return *handle ? 0 : -EPROTO;
+}
+
+static int venus_chunk_release(uint64_t handle) {
+	struct lkl_ctl_dmempool_args pool = {
+		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_RELEASE, .handle = handle
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
+	if (rc && rc != -ENOENT)
+		venus_pool_log("core release (trim) rc=%d handle=0x%llx slots=%u pools=%u",
+				rc, (unsigned long long)handle, pool.nslots, pool.npools);
+	return rc == -ENOENT ? 0 : rc;
+}
+
+static const struct ps5wl_venus_ops venus_chunk_ops = {
+	.export_range = venus_chunk_export,
+	.release_range = venus_chunk_release,
+};
 
 static int venus_pool_export(void) {
 	int64_t start = -1;
@@ -1666,7 +1701,10 @@ static int venus_pool_export(void) {
 	venus_pool_handle = pool.handle; /* Keep a successful export for HALT rollback. */
 	if (!venus_pool_handle) return -EPROTO;
 	rc = ps5wl_venus_register(venus_pool_handle);
-	if (!rc) venus_pool_registered = true;
+	if (!rc) {
+		venus_pool_registered = true;
+		ps5wl_venus_set_ops(&venus_chunk_ops);   /* from here a request that fits no chunk grows the pool */
+	}
 	return rc;
 }
 
@@ -1694,6 +1732,7 @@ int ps5wl_session_venus_release(void) {
 	 * mappings. Return quarantined slices before unregistering the pool. */
 	ps5wl_gpud_virgl_pool_release_after_halt();
 	if (venus_pool_registered) {
+		ps5wl_venus_set_ops(NULL);
 		int rc = ps5wl_venus_unregister(venus_pool_handle);
 		if (rc) return rc;
 		venus_pool_registered = false;
@@ -2430,7 +2469,7 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 		wlr_log(rc == 0 ? WLR_INFO : WLR_ERROR, "session: HALT syscall end attempt=%u rc=%d", ++tries, rc);
 		if (rc == 0) {
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
-			venus_guest_halted = true;
+			__atomic_store_n(&venus_guest_halted, true, __ATOMIC_RELEASE);
 			return venus_pool_release_core();
 #else
 			return 0;

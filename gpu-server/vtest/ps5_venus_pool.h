@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define PS5WL_VENUS_LEAF (2u * 1024u * 1024u)
 #define PS5WL_VENUS_GRANULE (16u * 1024u)
@@ -31,24 +32,49 @@ struct ps5wl_venus_block {
     bool used;
 };
 
-static struct {
-    pthread_mutex_t mutex;
-    void (*log)(const char *, ...);
+/* One physically contiguous, core-exported range with its own free list.  Chunk 0 is the pool reserved before guest BOOT; further
+ * chunks are taken from the console's remaining direct memory when a request does not fit (ps5wl_venus_set_ops) and given back by
+ * ps5wl_venus_trim() once they have been idle. */
+#define PS5WL_VENUS_MAX_CHUNKS 8u                    /* LKL_DMEMPOOL_MAX_POOLS */
+#define PS5WL_VENUS_MAX_TOTAL (4ull << 30)           /* LKL_DMEMPOOL_MAX_BYTES */
+#define PS5WL_VENUS_GROW_MIN (128u * 1024u * 1024u)
+#define PS5WL_VENUS_TRIM_IDLE_MS 10000u
+
+struct ps5wl_venus_chunk {
     void *address;
     int64_t physical;
     size_t length, free_bytes;
     size_t first, unused, recycled, node_count;
     struct ps5wl_venus_block *blocks;
     uint64_t handle;
+    bool retiring;              /* being given back: no new allocation */
+    uint64_t idle_since_ms;     /* fully free since (0: in use) */
+};
+
+static struct ps5wl_venus_chunk ps5wl_venus_chunks[PS5WL_VENUS_MAX_CHUNKS];
+
+static struct {
+    pthread_mutex_t mutex;
+    pthread_mutex_t grow_mutex;  /* one SDK growth at a time; taken before mutex */
+    void (*log)(const char *, ...);
     uintptr_t next_serial;
-} ps5wl_venus_pool = { .mutex = PTHREAD_MUTEX_INITIALIZER };
+    const struct ps5wl_venus_ops *ops;
+    int64_t guest_end, pool_end;
+    unsigned grows, trims;
+} ps5wl_venus_pool = { .mutex = PTHREAD_MUTEX_INITIALIZER, .grow_mutex = PTHREAD_MUTEX_INITIALIZER };
+/* chunk 0 under its historical names */
+#define ps5wl_venus_c0 (ps5wl_venus_chunks[0])
 
 static size_t ps5wl_venus_largest_locked(void)
 {
     size_t largest = 0;
-    for (size_t i = ps5wl_venus_pool.first; i; i = ps5wl_venus_pool.blocks[i].next)
-        if (!ps5wl_venus_pool.blocks[i].used && ps5wl_venus_pool.blocks[i].span > largest)
-            largest = ps5wl_venus_pool.blocks[i].span;
+    for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS; c++) {
+        struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[c];
+        if (!ck->blocks || ck->retiring) continue;
+        for (size_t i = ck->first; i; i = ck->blocks[i].next)
+            if (!ck->blocks[i].used && ck->blocks[i].span > largest)
+                largest = ck->blocks[i].span;
+    }
     return largest;
 }
 
@@ -77,24 +103,24 @@ static int ps5wl_venus_guest_budget_locked(int64_t pool_end, size_t guest_bytes)
 static int ps5wl_venus_unmap_release_locked(void)
 {
     int rc;
-    if (ps5wl_venus_pool.address) {
-        rc = sceKernelMunmap(ps5wl_venus_pool.address, ps5wl_venus_pool.length);
+    if (ps5wl_venus_c0.address) {
+        rc = sceKernelMunmap(ps5wl_venus_c0.address, ps5wl_venus_c0.length);
         ps5wl_venus_pool.log("venus direct SDK unmap va=%p size=%zu rc=0x%x",
-                             ps5wl_venus_pool.address, ps5wl_venus_pool.length, rc);
+                             ps5wl_venus_c0.address, ps5wl_venus_c0.length, rc);
         if (rc) return -EBUSY;
-        ps5wl_venus_pool.address = NULL;
+        ps5wl_venus_c0.address = NULL;
     }
-    rc = sceKernelReleaseDirectMemory(ps5wl_venus_pool.physical, ps5wl_venus_pool.length);
+    rc = sceKernelReleaseDirectMemory(ps5wl_venus_c0.physical, ps5wl_venus_c0.length);
     ps5wl_venus_pool.log("venus direct SDK release pa=0x%llx size=%zu rc=0x%x",
-                         (unsigned long long)ps5wl_venus_pool.physical, ps5wl_venus_pool.length, rc);
+                         (unsigned long long)ps5wl_venus_c0.physical, ps5wl_venus_c0.length, rc);
     if (rc) return -EIO;
-    free(ps5wl_venus_pool.blocks);
-    ps5wl_venus_pool.blocks = NULL;
+    free(ps5wl_venus_c0.blocks);
+    ps5wl_venus_c0.blocks = NULL;
     ps5wl_venus_pool.log = NULL;
-    ps5wl_venus_pool.physical = 0;
-    ps5wl_venus_pool.length = ps5wl_venus_pool.free_bytes = 0;
-    ps5wl_venus_pool.first = ps5wl_venus_pool.unused = 0;
-    ps5wl_venus_pool.recycled = ps5wl_venus_pool.node_count = 0;
+    ps5wl_venus_c0.physical = 0;
+    ps5wl_venus_c0.length = ps5wl_venus_c0.free_bytes = 0;
+    ps5wl_venus_c0.first = ps5wl_venus_c0.unused = 0;
+    ps5wl_venus_c0.recycled = ps5wl_venus_c0.node_count = 0;
     return 0;
 }
 
@@ -106,7 +132,7 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
         (guest_donation_bytes & (PS5WL_VENUS_GUEST_LEAF - 1)))
         return -EINVAL;
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    if (ps5wl_venus_pool.length) {
+    if (ps5wl_venus_c0.length) {
         pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
         return -EBUSY;
     }
@@ -170,7 +196,7 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
     /* Alignment gaps can each cost an extra free-list node. Preallocate all
      * metadata once, before the SDK reservation; hot paths never malloc. */
     size_t pages = length / PS5WL_VENUS_GRANULE;
-    if (pages > (SIZE_MAX / sizeof(*ps5wl_venus_pool.blocks) - 2) / 2)
+    if (pages > (SIZE_MAX / sizeof(*ps5wl_venus_c0.blocks) - 2) / 2)
         goto no_budget;
     size_t nodes = 2 * pages + 2; /* slot zero is the list sentinel */
     struct ps5wl_venus_block *blocks = calloc(nodes, sizeof(*blocks));
@@ -183,17 +209,17 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
         (unsigned long long)(selected + (int64_t)length),
         length, rc, (unsigned long long)physical);
     if (rc) { free(blocks); goto no_budget; }
-    ps5wl_venus_pool.physical = physical;
-    ps5wl_venus_pool.length = length;
-    ps5wl_venus_pool.blocks = blocks;
-    ps5wl_venus_pool.node_count = nodes;
+    ps5wl_venus_c0.physical = physical;
+    ps5wl_venus_c0.length = length;
+    ps5wl_venus_c0.blocks = blocks;
+    ps5wl_venus_c0.node_count = nodes;
     if (physical != selected || (physical & (PS5WL_VENUS_LEAF - 1))) goto bad_reservation;
     void *mapping = NULL;
     rc = sceKernelMapDirectMemory(&mapping, length, 0x03, 0,
                                   physical, PS5WL_VENUS_LEAF);
     log("venus direct SDK map pa=0x%llx size=%zu prot=0x03 flags=0 rc=0x%x va=%p",
         (unsigned long long)physical, length, rc, mapping);
-    if (mapping) ps5wl_venus_pool.address = mapping;
+    if (mapping) ps5wl_venus_c0.address = mapping;
     if (rc || !mapping || ((uintptr_t)mapping & (PS5WL_VENUS_LEAF - 1)))
         goto bad_reservation;
     /* Verify both the untouched low RADV floor and the contiguous high
@@ -222,13 +248,15 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
         if (rc || high_start != guest_end || high_available < PS5WL_VENUS_GUEST_LEAF)
             goto bad_reservation;
     }
-    ps5wl_venus_pool.free_bytes = length;
-    ps5wl_venus_pool.first = 1;
-    ps5wl_venus_pool.unused = 2;
+    ps5wl_venus_c0.free_bytes = length;
+    ps5wl_venus_c0.first = 1;
+    ps5wl_venus_c0.unused = 2;
     blocks[1].span = length;
     log("venus direct reserved site=%s pa=0x%llx va=%p capacity=%zu retained_low=%zu guest_donation=%zu",
         high ? "top" : "low", (unsigned long long)physical, mapping, length,
         remaining, guest_donation_bytes);
+    ps5wl_venus_pool.guest_end = PS5WL_VENUS_LOW_END + (int64_t)guest_donation_bytes;
+    ps5wl_venus_pool.pool_end = pool_end;
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return 0;
 bad_reservation:
@@ -244,8 +272,8 @@ int ps5wl_venus_mapping(void **address, size_t *length)
 {
     if (!address || !length) return -EINVAL;
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    int rc = ps5wl_venus_pool.first ? 0 : -ENODEV;
-    if (!rc) { *address = ps5wl_venus_pool.address; *length = ps5wl_venus_pool.length; }
+    int rc = ps5wl_venus_c0.first ? 0 : -ENODEV;
+    if (!rc) { *address = ps5wl_venus_c0.address; *length = ps5wl_venus_c0.length; }
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return rc;
 }
@@ -254,26 +282,35 @@ int ps5wl_venus_register(uint64_t pool_handle)
 {
     if (!pool_handle) return -EINVAL;
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    int rc = !ps5wl_venus_pool.first ? -ENODEV :
-             ps5wl_venus_pool.handle ? -EBUSY : 0;
+    int rc = !ps5wl_venus_c0.first ? -ENODEV :
+             ps5wl_venus_c0.handle ? -EBUSY : 0;
     if (!rc) {
-        ps5wl_venus_pool.handle = pool_handle;
+        ps5wl_venus_c0.handle = pool_handle;
         ps5wl_venus_pool.log("venus direct registered handle=0x%llx capacity=%zu",
-                             (unsigned long long)pool_handle, ps5wl_venus_pool.length);
+                             (unsigned long long)pool_handle, ps5wl_venus_c0.length);
     }
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return rc;
 }
 
+static size_t ps5wl_venus_live_locked(void)
+{
+    size_t live = 0;
+    for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS; c++)
+        if (ps5wl_venus_chunks[c].blocks)
+            live += ps5wl_venus_chunks[c].length - ps5wl_venus_chunks[c].free_bytes;
+    return live;
+}
+
 int ps5wl_venus_unregister(uint64_t pool_handle)
 {
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    int rc = !pool_handle || pool_handle != ps5wl_venus_pool.handle ? -EINVAL :
-             ps5wl_venus_pool.free_bytes != ps5wl_venus_pool.length ? -EBUSY : 0;
+    int rc = !pool_handle || pool_handle != ps5wl_venus_c0.handle ? -EINVAL :
+             ps5wl_venus_live_locked() != 0 ? -EBUSY : 0;
     if (!rc) {
         ps5wl_venus_pool.log("venus direct unregistered handle=0x%llx",
                              (unsigned long long)pool_handle);
-        ps5wl_venus_pool.handle = 0;
+        ps5wl_venus_c0.handle = 0;
     }
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return rc;
@@ -282,7 +319,7 @@ int ps5wl_venus_unregister(uint64_t pool_handle)
 int ps5wl_venus_ready(void)
 {
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    int ready = ps5wl_venus_pool.first && ps5wl_venus_pool.handle != 0;
+    int ready = ps5wl_venus_c0.first && ps5wl_venus_c0.handle != 0;
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return ready;
 }
@@ -291,10 +328,221 @@ int ps5wl_venus_capacity(size_t *length, size_t *free_bytes)
 {
     if (!length || !free_bytes) return -EINVAL;
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    int rc = ps5wl_venus_pool.first ? 0 : -ENODEV;
-    if (!rc) { *length = ps5wl_venus_pool.length; *free_bytes = ps5wl_venus_pool.free_bytes; }
+    int rc = ps5wl_venus_c0.first ? 0 : -ENODEV;
+    if (!rc) {
+        *length = *free_bytes = 0;
+        for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS; c++) {
+            if (!ps5wl_venus_chunks[c].blocks || ps5wl_venus_chunks[c].retiring) continue;
+            *length += ps5wl_venus_chunks[c].length;
+            *free_bytes += ps5wl_venus_chunks[c].free_bytes;
+        }
+    }
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return rc;
+}
+
+void ps5wl_venus_set_ops(const struct ps5wl_venus_ops *ops)
+{
+    pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+    ps5wl_venus_pool.ops = ops;
+    pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+}
+
+/* First-fit allocation inside one chunk (pool mutex held). 0 or -ENOMEM; fills out on success. */
+static int ps5wl_venus_chunk_alloc_locked(struct ps5wl_venus_chunk *ck, size_t span, size_t alignment,
+                                          struct ps5wl_venus_allocation *out)
+{
+    size_t choice = 0, offset = 0;
+    if (span <= ck->free_bytes && ps5wl_venus_pool.next_serial != UINTPTR_MAX)
+        for (size_t i = ck->first; i; i = ck->blocks[i].next) {
+            struct ps5wl_venus_block *b = &ck->blocks[i];
+            if (b->used || b->offset > SIZE_MAX - (alignment - 1)) continue;
+            size_t aligned = (b->offset + alignment - 1) & ~(alignment - 1);
+            if (aligned - b->offset > b->span || span > b->span - (aligned - b->offset))
+                continue;
+            size_t extra = (aligned != b->offset) +
+                           (span < b->span - (aligned - b->offset));
+            size_t available_nodes = ck->node_count - ck->unused;
+            for (size_t n = ck->recycled; n && available_nodes < extra;
+                 n = ck->blocks[n].next)
+                available_nodes++;
+            if (extra > available_nodes) continue;
+            choice = i;
+            offset = aligned;
+            break;
+        }
+    if (!choice) return -ENOMEM;
+    struct ps5wl_venus_block *b = &ck->blocks[choice];
+    size_t prefix = offset - b->offset, suffix = b->span - prefix - span;
+    if (prefix) {
+        size_t n;
+        if (ck->recycled) {
+            n = ck->recycled;
+            ck->recycled = ck->blocks[n].next;
+        } else n = ck->unused++;
+        ck->blocks[n] = (struct ps5wl_venus_block){
+            .offset = offset, .span = b->span - prefix, .prev = choice, .next = b->next
+        };
+        if (b->next) ck->blocks[b->next].prev = n;
+        b->span = prefix;
+        b->next = n;
+        choice = n;
+        b = &ck->blocks[n];
+    }
+    if (suffix) {
+        size_t n;
+        if (ck->recycled) {
+            n = ck->recycled;
+            ck->recycled = ck->blocks[n].next;
+        } else n = ck->unused++;
+        ck->blocks[n] = (struct ps5wl_venus_block){
+            .offset = offset + span, .span = suffix, .prev = choice, .next = b->next
+        };
+        if (b->next) ck->blocks[b->next].prev = n;
+        b->next = n;
+        b->span = span;
+    }
+    b->used = true;
+    b->serial = ++ps5wl_venus_pool.next_serial;
+    ck->free_bytes -= span;
+    ck->idle_since_ms = 0;
+    *out = (struct ps5wl_venus_allocation){
+        .address = (char *)ck->address + offset,
+        .span = span, .offset = offset,
+        .pool_handle = ck->handle, .allocation_id = b->serial,
+        .physical = (uint64_t)ck->physical + offset
+    };
+    return 0;
+}
+
+static int ps5wl_venus_try_alloc_locked(size_t span, size_t alignment, struct ps5wl_venus_allocation *out)
+{
+    for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS; c++) {
+        struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[c];
+        if (!ck->blocks || !ck->handle || ck->retiring) continue;
+        if (!ps5wl_venus_chunk_alloc_locked(ck, span, alignment, out)) return 0;
+    }
+    return -ENOMEM;
+}
+
+/* Where a further chunk of `len` bytes can come from: the top of the high free run above the guest donation, else the low range
+ * above the RADV floor (the same rules prepare() applies to chunk 0).  The remaining direct memory is bounded by the budget
+ * (RADV keeps its reserve); the SDK is the final judge. Grow mutex held, pool mutex NOT held. */
+static int ps5wl_venus_find_site(size_t len, int64_t *site)
+{
+    int64_t start = -1;
+    size_t avail = 0;
+    if (ps5wl_venus_pool.pool_end > ps5wl_venus_pool.guest_end &&
+        !sceKernelAvailableDirectMemorySize(ps5wl_venus_pool.guest_end, ps5wl_venus_pool.pool_end,
+                                            PS5WL_VENUS_LEAF, &start, &avail) &&
+        start >= ps5wl_venus_pool.guest_end && avail >= len &&
+        (uint64_t)start <= (uint64_t)ps5wl_venus_pool.pool_end &&
+        avail <= (uint64_t)ps5wl_venus_pool.pool_end - (uint64_t)start) {
+        *site = (start + (int64_t)avail - (int64_t)len) & ~(int64_t)(PS5WL_VENUS_LEAF - 1);
+        if (*site >= start) return 0;
+    }
+    int64_t low = -1;
+    size_t low_avail = 0;
+    const size_t preserved = PS5WL_VENUS_RADV_FLOOR + PS5WL_VENUS_VIDEO_MARGIN;
+    if (!sceKernelAvailableDirectMemorySize(0, PS5WL_VENUS_LOW_END, PS5WL_VENUS_LEAF, &low, &low_avail) &&
+        low >= 0 && low < PS5WL_VENUS_LOW_END && !(low & (PS5WL_VENUS_LEAF - 1))) {
+        size_t bounded = low_avail;
+        if (bounded > (size_t)(PS5WL_VENUS_LOW_END - low)) bounded = (size_t)(PS5WL_VENUS_LOW_END - low);
+        bounded &= ~(size_t)(PS5WL_VENUS_LEAF - 1);
+        if (bounded > preserved && bounded - preserved >= len) {
+            *site = low + (int64_t)bounded - (int64_t)len;
+            return 0;
+        }
+    }
+    return -ENOMEM;
+}
+
+/* Take another chunk from direct memory so that `span` fits. Called by a vkr worker when nothing fits (no SDK call otherwise ever
+ * happens on a worker). 0 = a chunk was added (retry), else -errno. */
+static int ps5wl_venus_grow(size_t span, size_t alignment)
+{
+    const struct ps5wl_venus_ops *ops = ps5wl_venus_pool.ops;
+    if (!ops || !ops->export_range || !ops->release_range) return -ENOSYS;
+    pthread_mutex_lock(&ps5wl_venus_pool.grow_mutex);
+    int rc;
+    pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+    size_t total = 0;
+    unsigned slot = PS5WL_VENUS_MAX_CHUNKS;
+    for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS; c++) {
+        if (ps5wl_venus_chunks[c].blocks) total += ps5wl_venus_chunks[c].length;
+        else if (c && slot == PS5WL_VENUS_MAX_CHUNKS) slot = c;
+    }
+    const bool ready = ps5wl_venus_c0.handle != 0;
+    pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+    if (!ready || slot == PS5WL_VENUS_MAX_CHUNKS || !ps5wl_venus_pool.pool_end) {
+        pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
+        return -ENOMEM;
+    }
+    /* chunk: the request plus alignment slack, at least GROW_MIN, in whole 2 MiB leaves; a smaller one when the budget cannot
+     * pay for the preferred size */
+    size_t need = span + alignment;
+    need = (need + PS5WL_VENUS_LEAF - 1) & ~(size_t)(PS5WL_VENUS_LEAF - 1);
+    size_t len = need > PS5WL_VENUS_GROW_MIN ? need : PS5WL_VENUS_GROW_MIN;
+    if (len > PS5WL_VENUS_MAX_TOTAL - total) len = PS5WL_VENUS_MAX_TOTAL - total;
+    if (len < need) { pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex); return -ENOMEM; }
+    rc = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_POOL, len);
+    if (rc && len > need) { len = need; rc = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_POOL, len); }
+    if (rc) {
+        ps5wl_venus_pool.log("venus direct grow refused by the direct budget: need=%zu rc=%d", need, rc);
+        pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
+        return -ENOMEM;
+    }
+    int64_t site = -1, physical = -1;
+    void *mapping = NULL;
+    uint64_t handle = 0;
+    size_t nodes = 2 * (len / PS5WL_VENUS_GRANULE) + 2;
+    struct ps5wl_venus_block *blocks = calloc(nodes, sizeof(*blocks));
+    rc = blocks ? ps5wl_venus_find_site(len, &site) : -ENOMEM;
+    if (!rc) {
+        rc = sceKernelAllocateDirectMemory(site, site + (int64_t)len, len, PS5WL_VENUS_LEAF, 12, &physical);
+        ps5wl_venus_pool.log("venus direct grow alloc range=[0x%llx,0x%llx) size=%zu rc=0x%x pa=0x%llx",
+                             (unsigned long long)site, (unsigned long long)(site + (int64_t)len), len, rc,
+                             (unsigned long long)physical);
+        if (!rc && physical != site) { sceKernelReleaseDirectMemory(physical, len); rc = -ENOMEM; }
+        else if (rc) rc = -ENOMEM;
+    }
+    if (!rc) {
+        int mrc = sceKernelMapDirectMemory(&mapping, len, 0x03, 0, physical, PS5WL_VENUS_LEAF);
+        if (mrc || !mapping || ((uintptr_t)mapping & (PS5WL_VENUS_LEAF - 1))) {
+            if (mapping) sceKernelMunmap(mapping, len);
+            sceKernelReleaseDirectMemory(physical, len);
+            rc = -ENOMEM;
+        }
+    }
+    if (!rc) {
+        rc = ops->export_range(mapping, len, &handle);
+        if (rc || !handle) {
+            ps5wl_venus_pool.log("venus direct grow export refused rc=%d", rc);
+            sceKernelMunmap(mapping, len);
+            sceKernelReleaseDirectMemory(physical, len);
+            rc = -ENOMEM;
+        }
+    }
+    if (rc) {
+        free(blocks);
+        ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, len);
+        pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
+        return -ENOMEM;
+    }
+    pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+    struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[slot];
+    *ck = (struct ps5wl_venus_chunk){
+        .address = mapping, .physical = physical, .length = len, .free_bytes = len,
+        .first = 1, .unused = 2, .node_count = nodes, .blocks = blocks, .handle = handle,
+        .idle_since_ms = 0,
+    };
+    blocks[1].span = len;
+    ps5wl_venus_pool.grows++;
+    ps5wl_venus_pool.log("venus direct grew chunk=%u pa=0x%llx va=%p size=%zu handle=0x%llx chunks_bytes=%zu",
+                         slot, (unsigned long long)physical, mapping, len, (unsigned long long)handle, total + len);
+    pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+    pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
+    return 0;
 }
 
 int ps5wl_venus_alloc(size_t bytes, size_t alignment, struct ps5wl_venus_allocation *out)
@@ -305,93 +553,46 @@ int ps5wl_venus_alloc(size_t bytes, size_t alignment, struct ps5wl_venus_allocat
     if (bytes > SIZE_MAX - (PS5WL_VENUS_GRANULE - 1)) return -ENOMEM;
     size_t span = (bytes + PS5WL_VENUS_GRANULE - 1) & ~(size_t)(PS5WL_VENUS_GRANULE - 1);
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    if (!ps5wl_venus_pool.handle || !ps5wl_venus_pool.first) {
+    if (!ps5wl_venus_c0.handle || !ps5wl_venus_c0.first) {
         pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
         return -ENODEV;
     }
-    size_t choice = 0, offset = 0;
-    if (span <= ps5wl_venus_pool.free_bytes && ps5wl_venus_pool.next_serial != UINTPTR_MAX)
-        for (size_t i = ps5wl_venus_pool.first; i; i = ps5wl_venus_pool.blocks[i].next) {
-            struct ps5wl_venus_block *b = &ps5wl_venus_pool.blocks[i];
-            if (b->used || b->offset > SIZE_MAX - (alignment - 1)) continue;
-            size_t aligned = (b->offset + alignment - 1) & ~(alignment - 1);
-            if (aligned - b->offset > b->span || span > b->span - (aligned - b->offset))
-                continue;
-            size_t extra = (aligned != b->offset) +
-                           (span < b->span - (aligned - b->offset));
-            size_t available_nodes = ps5wl_venus_pool.node_count - ps5wl_venus_pool.unused;
-            for (size_t n = ps5wl_venus_pool.recycled; n && available_nodes < extra;
-                 n = ps5wl_venus_pool.blocks[n].next)
-                available_nodes++;
-            if (extra > available_nodes) continue;
-            choice = i;
-            offset = aligned;
-            break;
-        }
-    if (choice) {
-        struct ps5wl_venus_block *b = &ps5wl_venus_pool.blocks[choice];
-        size_t prefix = offset - b->offset, suffix = b->span - prefix - span;
-        if (prefix) {
-            size_t n;
-            if (ps5wl_venus_pool.recycled) {
-                n = ps5wl_venus_pool.recycled;
-                ps5wl_venus_pool.recycled = ps5wl_venus_pool.blocks[n].next;
-            } else n = ps5wl_venus_pool.unused++;
-            ps5wl_venus_pool.blocks[n] = (struct ps5wl_venus_block){
-                .offset = offset, .span = b->span - prefix, .prev = choice, .next = b->next
-            };
-            if (b->next) ps5wl_venus_pool.blocks[b->next].prev = n;
-            b->span = prefix;
-            b->next = n;
-            choice = n;
-            b = &ps5wl_venus_pool.blocks[n];
-        }
-        if (suffix) {
-            size_t n;
-            if (ps5wl_venus_pool.recycled) {
-                n = ps5wl_venus_pool.recycled;
-                ps5wl_venus_pool.recycled = ps5wl_venus_pool.blocks[n].next;
-            } else n = ps5wl_venus_pool.unused++;
-            ps5wl_venus_pool.blocks[n] = (struct ps5wl_venus_block){
-                .offset = offset + span, .span = suffix, .prev = choice, .next = b->next
-            };
-            if (b->next) ps5wl_venus_pool.blocks[b->next].prev = n;
-            b->next = n;
-            b->span = span;
-        }
-        b->used = true;
-        b->serial = ++ps5wl_venus_pool.next_serial;
-        ps5wl_venus_pool.free_bytes -= span;
-        *out = (struct ps5wl_venus_allocation){
-            .address = (char *)ps5wl_venus_pool.address + offset,
-            .span = span, .offset = offset,
-            .pool_handle = ps5wl_venus_pool.handle, .allocation_id = b->serial,
-            .physical = (uint64_t)ps5wl_venus_pool.physical + offset
-        };
-    }
-    /* Per-blob success/free logging would flood ps5log under Mesa buffer
-     * churn; the 15 s pool summary reports occupancy. Keep refusals. */
-    if (!choice)
-        ps5wl_venus_pool.log("venus direct alloc refused requested=%zu alignment=%zu free=%zu largest=%zu",
-                             bytes, alignment, ps5wl_venus_pool.free_bytes,
-                             ps5wl_venus_largest_locked());
+    int rc = ps5wl_venus_try_alloc_locked(span, alignment, out);
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
-    return choice ? 0 : -ENOMEM;
+    if (rc && ps5wl_venus_pool.ops && !ps5wl_venus_grow(span, alignment)) {
+        pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+        rc = ps5wl_venus_try_alloc_locked(span, alignment, out);
+        pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+    }
+    /* Per-blob success/free logging would flood ps5log under Mesa buffer churn; the 15 s pool summary reports
+     * occupancy. Keep refusals. */
+    if (rc) {
+        pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+        size_t cap = 0, fr = 0;
+        for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS; c++)
+            if (ps5wl_venus_chunks[c].blocks) { cap += ps5wl_venus_chunks[c].length; fr += ps5wl_venus_chunks[c].free_bytes; }
+        ps5wl_venus_pool.log("venus direct alloc refused requested=%zu alignment=%zu free=%zu largest=%zu capacity=%zu",
+                             bytes, alignment, fr, ps5wl_venus_largest_locked(), cap);
+        pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+    }
+    return rc ? -ENOMEM : 0;
 }
 
 void ps5wl_venus_free(struct ps5wl_venus_allocation *allocation)
 {
     if (!allocation || !allocation->address) return;
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    size_t i = ps5wl_venus_pool.first;
-    for (; i; i = ps5wl_venus_pool.blocks[i].next)
-        if (ps5wl_venus_pool.blocks[i].used &&
-            ps5wl_venus_pool.blocks[i].serial == allocation->allocation_id)
-            break;
-    if (!i || allocation->pool_handle != ps5wl_venus_pool.handle ||
-        allocation->address != (char *)ps5wl_venus_pool.address + ps5wl_venus_pool.blocks[i].offset ||
-        allocation->offset != ps5wl_venus_pool.blocks[i].offset ||
-        allocation->span != ps5wl_venus_pool.blocks[i].span) {
+    struct ps5wl_venus_chunk *ck = NULL;
+    size_t i = 0;
+    for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS && !i; c++) {
+        struct ps5wl_venus_chunk *cand = &ps5wl_venus_chunks[c];
+        if (!cand->blocks || !cand->handle || cand->handle != allocation->pool_handle) continue;
+        for (size_t j = cand->first; j; j = cand->blocks[j].next)
+            if (cand->blocks[j].used && cand->blocks[j].serial == allocation->allocation_id) { ck = cand; i = j; break; }
+    }
+    if (!i || allocation->address != (char *)ck->address + ck->blocks[i].offset ||
+        allocation->offset != ck->blocks[i].offset ||
+        allocation->span != ck->blocks[i].span) {
         if (ps5wl_venus_pool.log)
             ps5wl_venus_pool.log("venus direct free refused stale id=%llu offset=%llu span=%zu",
                                  (unsigned long long)allocation->allocation_id,
@@ -399,80 +600,122 @@ void ps5wl_venus_free(struct ps5wl_venus_allocation *allocation)
         pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
         return;
     }
-    struct ps5wl_venus_block *b = &ps5wl_venus_pool.blocks[i];
+    struct ps5wl_venus_block *b = &ck->blocks[i];
     b->used = false;
-    ps5wl_venus_pool.free_bytes += b->span;
-    if (b->prev && !ps5wl_venus_pool.blocks[b->prev].used) {
+    ck->free_bytes += b->span;
+    if (b->prev && !ck->blocks[b->prev].used) {
         size_t prev = b->prev;
-        struct ps5wl_venus_block *p = &ps5wl_venus_pool.blocks[prev];
+        struct ps5wl_venus_block *p = &ck->blocks[prev];
         p->span += b->span;
         p->next = b->next;
-        if (b->next) ps5wl_venus_pool.blocks[b->next].prev = prev;
-        b->next = ps5wl_venus_pool.recycled;
-        ps5wl_venus_pool.recycled = i;
+        if (b->next) ck->blocks[b->next].prev = prev;
+        b->next = ck->recycled;
+        ck->recycled = i;
         i = prev;
         b = p;
     }
-    if (b->next && !ps5wl_venus_pool.blocks[b->next].used) {
+    if (b->next && !ck->blocks[b->next].used) {
         size_t next = b->next;
-        struct ps5wl_venus_block *n = &ps5wl_venus_pool.blocks[next];
+        struct ps5wl_venus_block *n = &ck->blocks[next];
         b->span += n->span;
         b->next = n->next;
-        if (b->next) ps5wl_venus_pool.blocks[b->next].prev = i;
-        n->next = ps5wl_venus_pool.recycled;
-        ps5wl_venus_pool.recycled = next;
+        if (b->next) ck->blocks[b->next].prev = i;
+        n->next = ck->recycled;
+        ck->recycled = next;
+    }
+    if (ck->free_bytes == ck->length) {            /* idle: ps5wl_venus_trim() may give a grown chunk back */
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ck->idle_since_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u + 1u;
     }
     *allocation = (struct ps5wl_venus_allocation){0};
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
 }
 
-/* Virgl can borrow unused Venus physical pages when its separate low pool
- * and bounded anonymous staging are full. The pool is mapped before guest
- * BOOT: no SDK direct-memory calls or extra page-table mappings occur on
- * vtest workers. A slice is already covered by VENUS_POOL's physical charge;
- * VENUS_SLICE records ownership without charging those pages twice. */
-static int ps5wl_venus_staging_alloc(size_t bytes,
-                                     struct ps5wl_venus_allocation *out)
+/* Give back grown chunks that have been idle: stop new allocations on them, drop the core export (refused while a guest blob
+ * mapping can still reach them), unmap, release the direct memory and its budget.  SDK calls: run it from the controller's
+ * periodic tick, never from a vkr worker. now_ms is CLOCK_MONOTONIC ms.  Returns the number of chunks given back. */
+int ps5wl_venus_trim(uint64_t now_ms, bool force)
 {
-    if (!bytes || bytes > SIZE_MAX - (PS5WL_VENUS_GRANULE - 1))
-        return -ENOMEM;
-    size_t span = (bytes + PS5WL_VENUS_GRANULE - 1) &
-                  ~(size_t)(PS5WL_VENUS_GRANULE - 1);
-    int rc = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SLICE, span);
-    if (rc) return rc;
-    rc = ps5wl_venus_alloc(bytes, PS5WL_VENUS_GRANULE, out);
-    if (rc) ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SLICE, span);
-    return rc;
-}
-
-static void ps5wl_venus_staging_free(struct ps5wl_venus_allocation *allocation)
-{
-    if (!allocation || !allocation->address) return;
-    size_t span = allocation->span;
-    ps5wl_venus_free(allocation);
-    /* A stale/refused free keeps the slice and its budget charged. */
-    if (!allocation->address)
-        ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SLICE, span);
+    const struct ps5wl_venus_ops *ops = ps5wl_venus_pool.ops;
+    int released = 0;
+    if (!ops || !ops->release_range) return 0;
+    for (unsigned c = 1; c < PS5WL_VENUS_MAX_CHUNKS; c++) {
+        pthread_mutex_lock(&ps5wl_venus_pool.grow_mutex);
+        pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+        struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[c];
+        bool due = ck->blocks && ck->free_bytes == ck->length && ck->idle_since_ms &&
+                   (force || now_ms + 1u >= ck->idle_since_ms + PS5WL_VENUS_TRIM_IDLE_MS);
+        if (due) ck->retiring = true;
+        uint64_t handle = ck->handle;
+        size_t len = ck->length;
+        pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+        if (due) {
+            /* The core's RELEASE is the busy check: it refuses (EBUSY) while any guest blob slot still maps the chunk and, once
+             * it succeeds, no new mapping can reference it. */
+            int rc = handle ? ops->release_range(handle) : 0;
+            int mrc = 0, drc = 0;
+            if (!rc) {
+                mrc = sceKernelMunmap(ck->address, len);
+                if (!mrc) drc = sceKernelReleaseDirectMemory(ck->physical, len);
+            }
+            pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+            if (!rc && !mrc && !drc) {
+                ps5wl_venus_pool.log("venus direct trimmed chunk=%u pa=0x%llx size=%zu handle=0x%llx", c,
+                                     (unsigned long long)ck->physical, len, (unsigned long long)handle);
+                free(ck->blocks);
+                *ck = (struct ps5wl_venus_chunk){0};
+                ps5wl_venus_pool.trims++;
+                released++;
+                pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+                ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, len);
+            } else {
+                /* a mapping may still exist, or an SDK call failed: keep the chunk, allocatable again, retry later */
+                ps5wl_venus_pool.log("venus direct trim of chunk=%u deferred rc=%d munmap=0x%x release=0x%x", c, rc, mrc, drc);
+                ck->retiring = false;
+                if (rc == 0) ck->handle = 0;     /* the export is gone: unusable (never allocatable) until its memory is returned */
+                ck->idle_since_ms = now_ms + 1u;
+                pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+            }
+        }
+        pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
+    }
+    return released;
 }
 
 int ps5wl_venus_release(bool guest_halted)
 {
     if (!guest_halted) return -EBUSY;
+    pthread_mutex_lock(&ps5wl_venus_pool.grow_mutex);        /* no growth or trim in flight */
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
-    if (!ps5wl_venus_pool.length) {
+    if (!ps5wl_venus_c0.length) {
         pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+        pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
         return 0;
     }
-    if (ps5wl_venus_pool.handle ||
-        (ps5wl_venus_pool.first && ps5wl_venus_pool.free_bytes != ps5wl_venus_pool.length)) {
+    if (ps5wl_venus_c0.handle || ps5wl_venus_live_locked()) {
         ps5wl_venus_pool.log("venus direct release refused handle=0x%llx live=%zu",
-                             (unsigned long long)ps5wl_venus_pool.handle,
-                             ps5wl_venus_pool.length - ps5wl_venus_pool.free_bytes);
+                             (unsigned long long)ps5wl_venus_c0.handle, ps5wl_venus_live_locked());
         pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+        pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
         return -EBUSY;
     }
+    /* After HALT the core has dropped every export: grown chunks only need their mapping and memory returned. */
+    for (unsigned c = 1; c < PS5WL_VENUS_MAX_CHUNKS; c++) {
+        struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[c];
+        if (!ck->blocks) continue;
+        int mrc = sceKernelMunmap(ck->address, ck->length);
+        if (mrc) { pthread_mutex_unlock(&ps5wl_venus_pool.mutex); pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex); return -EBUSY; }
+        int drc = sceKernelReleaseDirectMemory(ck->physical, ck->length);
+        if (drc) { ck->address = NULL; pthread_mutex_unlock(&ps5wl_venus_pool.mutex); pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex); return -EIO; }
+        ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, ck->length);
+        free(ck->blocks);
+        *ck = (struct ps5wl_venus_chunk){0};
+    }
     int rc = ps5wl_venus_unmap_release_locked();
+    ps5wl_venus_pool.guest_end = ps5wl_venus_pool.pool_end = 0;
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+    pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
     return rc;
 }
 #endif

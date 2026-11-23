@@ -25,6 +25,7 @@
 #include "ps5wl_gpu_budget.h"
 #endif
 #include "unix_listener.h"
+#include "virgl_mirror.h"
 #include "vtest_protocol.h"
 #ifdef PS5WL_GPUD
 #include "virglrenderer.h"
@@ -595,7 +596,7 @@ static size_t virgl_inplace_partial_bytes;
 #define VIRGL_INPLACE_MAX_RUNS 32768u /* equal core GPU_BACKING_MAX and PS5WL_RAMMAP_MAX_RUNS */
 #define VIRGL_INPLACE_PARTIAL_MAX (16u * 1024u * 1024u)
 #endif
-static uint64_t virgl_mirror_scanned, virgl_mirror_to_gpu, virgl_mirror_to_guest;
+static uint64_t virgl_mirror_scanned, virgl_mirror_to_gpu, virgl_mirror_to_guest, virgl_mirror_scan_ns;
 static uint64_t virgl_mirror_report_ms;
 static size_t virgl_backing_bytes;
 static uint64_t virgl_resource_serial;           /* under virgl_lock */
@@ -1855,33 +1856,13 @@ static void virgl_write_fence(void *cookie, uint32_t fence)
 static void virgl_mirror_merge(struct virgl_resource *res, bool to_gpu)
 {
     const size_t size = res->blob_size;
-    uint8_t *src = to_gpu ? res->blob_shm : res->blob_gpu;
-    uint8_t *dst = to_gpu ? res->blob_gpu : res->blob_shm;
-    uint8_t *shadow = res->blob_shadow;
-    uint64_t copied = 0;
-    size_t i = 0;
-    for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t)) {
-        uint64_t old_word, new_word;
-        memcpy(&old_word, shadow + i, sizeof(old_word));
-        memcpy(&new_word, src + i, sizeof(new_word));
-        if (old_word == new_word) continue;
-        for (size_t j = i; j < i + sizeof(uint64_t); j++) {
-            if (src[j] == shadow[j]) continue;
-            if (to_gpu || dst[j] == shadow[j]) {
-                dst[j] = src[j];
-                copied++;
-            }
-            shadow[j] = src[j];
-        }
-    }
-    for (; i < size; i++) {
-        if (src[i] == shadow[i]) continue;
-        if (to_gpu || dst[i] == shadow[i]) {
-            dst[i] = src[i];
-            copied++;
-        }
-        shadow[i] = src[i];
-    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const uint64_t copied = ps5wl_mirror_merge(to_gpu ? res->blob_shm : res->blob_gpu,
+                                               to_gpu ? res->blob_gpu : res->blob_shm,
+                                               res->blob_shadow, size, to_gpu);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    virgl_mirror_scan_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)t1.tv_nsec - (uint64_t)t0.tv_nsec;
     virgl_mirror_scanned += size;
     if (to_gpu) virgl_mirror_to_gpu += copied;
     else virgl_mirror_to_guest += copied;
@@ -1891,11 +1872,12 @@ static void virgl_mirror_report(void)
 {
     const uint64_t now = now_ms();
     if (now - virgl_mirror_report_ms < 15000) return;
-    sync_trace("virgl blob mirror 15s scanned=%llu to_gpu=%llu to_guest=%llu live_quota=%zu",
+    sync_trace("virgl blob mirror 15s scanned=%llu to_gpu=%llu to_guest=%llu scan_ms=%llu live_quota=%zu",
                (unsigned long long)virgl_mirror_scanned,
                (unsigned long long)virgl_mirror_to_gpu,
-               (unsigned long long)virgl_mirror_to_guest, virgl_mirror_bytes);
-    virgl_mirror_scanned = virgl_mirror_to_gpu = virgl_mirror_to_guest = 0;
+               (unsigned long long)virgl_mirror_to_guest,
+               (unsigned long long)(virgl_mirror_scan_ns / 1000000u), virgl_mirror_bytes);
+    virgl_mirror_scanned = virgl_mirror_to_gpu = virgl_mirror_to_guest = virgl_mirror_scan_ns = 0;
     virgl_mirror_report_ms = now;
 }
 
@@ -2174,6 +2156,12 @@ static bool virgl_release_blob(struct virgl_resource *resource, bool core_unmapp
 #ifdef PS5WL_PS5
     const size_t direct_span = resource->blob_direct.span;
     const bool quarantine = direct_span && resource->blob_exposed && !core_unmapped;
+    /* The slice charge goes first: a grown pool chunk may be returned the moment its last slice is free, and the pool's
+     * charge may only drop below the live slice charge never. */
+    if (direct_span && !quarantine && resource->budget_blob_bytes) {
+        ps5wl_gpu_budget_release(resource->budget_blob_kind, resource->budget_blob_bytes);
+        resource->budget_blob_bytes = 0;
+    }
     if (direct_span && !quarantine) ps5wl_venus_free(&resource->blob_direct);
     if (!direct_span)
 #else
@@ -2473,8 +2461,8 @@ int ps5wl_gpud_virgl_pool_reap(
                       resource->blob_direct.span, &slots);
         if (!rc && !slots) {
             size_t span = resource->blob_direct.span;
-            ps5wl_venus_free(&resource->blob_direct);
             ps5wl_gpu_budget_release(resource->budget_blob_kind, resource->budget_blob_bytes);
+            ps5wl_venus_free(&resource->blob_direct);
             pthread_mutex_lock(&virgl_mirror_lock);
             virgl_mirror_pool_bytes -= span;
             virgl_pool_quarantined--;
@@ -2509,8 +2497,8 @@ void ps5wl_gpud_virgl_pool_release_after_halt(void)
     while (resource) {
         struct virgl_resource *next = resource->pool_quarantine_next;
         size_t span = resource->blob_direct.span;
-        ps5wl_venus_free(&resource->blob_direct);
         ps5wl_gpu_budget_release(resource->budget_blob_kind, resource->budget_blob_bytes);
+        ps5wl_venus_free(&resource->blob_direct);
         pthread_mutex_lock(&virgl_mirror_lock);
         virgl_mirror_pool_bytes -= span;
         pthread_mutex_unlock(&virgl_mirror_lock);
@@ -2694,11 +2682,15 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
                                   ~(size_t)(PS5WL_VENUS_GRANULE - 1);
         const size_t slice_bytes = (guest_span + size + PS5WL_VENUS_GRANULE - 1) &
                                     ~(size_t)(PS5WL_VENUS_GRANULE - 1);
-        const int admitted = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SLICE, slice_bytes);
-        const int pool_rc = admitted ? -admitted :
-            ps5wl_venus_alloc(guest_span + size, PS5WL_VENUS_GRANULE, &res->blob_direct);
-        if (admitted == 0 && pool_rc)
-            ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SLICE, slice_bytes);
+        /* Allocate first: the pool may grow for this request, and the slice charge is bounded by the pool's live charge. */
+        int pool_rc = ps5wl_venus_alloc(guest_span + size, PS5WL_VENUS_GRANULE, &res->blob_direct);
+        if (!pool_rc) {
+            const int admitted = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_SLICE, slice_bytes);
+            if (admitted) {
+                ps5wl_venus_free(&res->blob_direct);
+                pool_rc = -admitted;
+            }
+        }
         if (!pool_rc) {
             res->budget_blob_bytes = slice_bytes;
             res->budget_blob_kind = PS5WL_GPU_BUDGET_VENUS_SLICE;
