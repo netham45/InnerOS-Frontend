@@ -121,6 +121,9 @@ static void ps5log(const char *fmt, ...)
  * and what woke the fence poll. Built with gpu-server/build.py ps5 --phase-hist
  * (or -Dphase_hist=true on the host). It rides on the slow-request stage clock,
  * which it therefore requires. */
+#ifndef PS5WL_GPUD_LOG_FWD
+#define PS5WL_GPUD_LOG_FWD 0
+#endif
 #ifndef PS5WL_GPUD_PHASE_HIST
 #define PS5WL_GPUD_PHASE_HIST 0
 #endif
@@ -324,6 +327,7 @@ struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
 #ifdef PS5WL_GPUD
 struct virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
+    uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
     uint64_t serial;       /* creation order, never reused: a guest resource id is (the kernel recycles the lowest free one) */
     unsigned references;
     struct iovec staging;
@@ -2437,6 +2441,19 @@ static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
     c->virgl_refs = ref;
     resource->references++;
     c->resources++;
+#if PS5WL_GPUD_LOG_FWD
+    {   /* a resource a second (third...) context attaches is shared between guest processes: the window
+         * pixmaps and swapchain buffers. Default-off census, capped. */
+        static unsigned shared_logged;
+        if (resource->references >= 2 && shared_logged < 400) {
+            shared_logged++;
+            ps5log("gpud res-share id=%u refs=%u attached-by ctx=%u name=%.40s target=%u fmt=%u bind=%#x flags=%#x samples=%u %ux%ux%u layers=%u levels=%u serial=%llu",
+                   resource->id, resource->references, c->virgl_ctx, c->name, resource->target, resource->format,
+                   resource->bind, resource->flags, resource->samples, resource->width, resource->height,
+                   resource->depth, resource->array_size, resource->last_level, (unsigned long long)resource->serial);
+        }
+    }
+#endif
     pthread_mutex_unlock(&virgl_mirror_lock);
     virgl_renderer_ctx_attach_resource(c->virgl_ctx, resource->id);
     return 0;
@@ -2743,9 +2760,6 @@ static void virgl_layout_locked(struct client *c, const uint32_t *p, uint32_t *o
 #ifdef PS5WL_PS5
 static void virgl_scanout_prepare(uint32_t id);
 #endif
-#ifndef PS5WL_GPUD_LOG_FWD
-#define PS5WL_GPUD_LOG_FWD 0
-#endif
 #if PS5WL_GPUD_LOG_FWD
 /* Default-off resource-shape census (with the stderr forwarder): one line the first time a combination of
  * target/format/bind/flags/samples/layers/levels is created, then at every power-of-two count, so a black or
@@ -2818,6 +2832,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         res->serial = ++virgl_resource_serial;
         res->width = p[4]; res->height = p[5]; res->depth = p[6];
         res->array_size = p[7]; res->last_level = p[8];
+        res->bind = p[3]; res->flags = p[10]; res->samples = p[9];
         if (util_hash_table_set(virgl_resources, virgl_key(res->id), res) != PIPE_OK) {
             rc = ENOMEM;
         } else {
