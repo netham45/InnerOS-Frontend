@@ -1293,6 +1293,7 @@ static struct ph_hist ph_stage[PH_CMD_COUNT][SLOW_STAGE_COUNT];
 static struct ph_hist ph_fence_latency;                 /* vrend fence: submitted -> retired callback */
 static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeout_idle, ph_poll_other;
 static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
+static atomic_uint_fast64_t ph_fence_deferred, ph_fence_issued, ph_fence_idle_flush;   /* GL fence deferral: see virgl_submit */
 static unsigned ph_cmd_slot(uint32_t cmd);
 /* The finished request's wall time and every stage it actually spent time in. */
 static void ph_request(uint32_t cmd, uint64_t wall_ns, const uint64_t *spent)
@@ -1535,6 +1536,12 @@ static void ph_report(uint64_t interval_ms)
                (unsigned long long)callbacks, (unsigned long long)retired,
                (unsigned long long)pipe, (unsigned long long)tmo_pending, (unsigned long long)tmo_idle,
                (unsigned long long)other, atomic_load(&virgl_pending_fences));
+    const uint64_t deferred = atomic_exchange_explicit(&ph_fence_deferred, 0, memory_order_relaxed);
+    const uint64_t issued = atomic_exchange_explicit(&ph_fence_issued, 0, memory_order_relaxed);
+    const uint64_t idle_flush = atomic_exchange_explicit(&ph_fence_idle_flush, 0, memory_order_relaxed);
+    if (deferred || issued || idle_flush)
+        PH_LOG("gpud phase-hist fence-defer deferred=%llu issued=%llu issued_when_stream_ran_dry=%llu", (unsigned long long)deferred,
+               (unsigned long long)issued, (unsigned long long)idle_flush);
 }
 #undef PH_LOG
 static void ph_tick(void)
@@ -3719,6 +3726,9 @@ static void virgl_fence_flush_deferred(struct client *c)
     const uint64_t fence = c->deferred_fence;
     if (!fence) return;
     c->deferred_fence = 0;
+#if PS5WL_GPUD_PHASE_HIST
+    atomic_fetch_add_explicit(&ph_fence_idle_flush, 1, memory_order_relaxed);
+#endif
     virgl_begin();
     const int rc = virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
     virgl_end();
@@ -3853,8 +3863,14 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                 if (i + 1 < p[0] || c->defer_next) {
                     c->deferred_fence = pending->fence;
                     ok = true;
+#if PS5WL_GPUD_PHASE_HIST
+                    atomic_fetch_add_explicit(&ph_fence_deferred, 1, memory_order_relaxed);
+#endif
                 } else {
                     c->deferred_fence = 0;
+#if PS5WL_GPUD_PHASE_HIST
+                    atomic_fetch_add_explicit(&ph_fence_issued, 1, memory_order_relaxed);
+#endif
                     ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
                 }
 #if PS5WL_GPUD_SLOW_REQUEST
@@ -5195,6 +5211,16 @@ int gpud_vtest_start(const char *path)
     pthread_mutex_lock(&clients_lock);
     accept_done = false;
     pthread_mutex_unlock(&clients_lock);
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+    {   /* the inputs Mesa's util_cpu_detect uses for nr_cpus: Zink's driver thread / threaded compile are off when it is 1 */
+        int hw_ncpu = -1;
+        size_t hw_len = sizeof(hw_ncpu);
+        int hw_mib[2] = { CTL_HW, HW_NCPU };
+        if (sysctl(hw_mib, 2, &hw_ncpu, &hw_len, NULL, 0)) hw_ncpu = -errno;
+        ps5log("gpud host cpus: sysconf(NPROCESSORS_ONLN)=%ld sysconf(NPROCESSORS_CONF)=%ld sysctl hw.ncpu=%d", sysconf(_SC_NPROCESSORS_ONLN),
+               sysconf(_SC_NPROCESSORS_CONF), hw_ncpu);
+    }
+#endif
 #if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     if (!gss_install())
         ps5log("gpud stall-sample disabled: SIGUSR1 consumer, blocked mask or sigaction failure");
