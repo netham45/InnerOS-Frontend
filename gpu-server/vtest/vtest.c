@@ -110,6 +110,11 @@ static void ps5log(const char *fmt, ...)
 #ifndef PS5WL_GPUD_VTEST_TRACE
 #define PS5WL_GPUD_VTEST_TRACE 0
 #endif
+/* vrend compiles and links GLSL with virgl_lock released (patch 0056): one big compile no longer stalls every other client. Off only
+ * for the before/after host measurement (-Dno_unlocked_compile=true). */
+#ifndef PS5WL_GPUD_UNLOCKED_COMPILE
+#define PS5WL_GPUD_UNLOCKED_COMPILE 1
+#endif
 /* PS5 production trace; native tests may opt in without enabling the watchdog. */
 #ifndef PS5WL_GPUD_SLOW_REQUEST
 #ifdef PS5WL_PS5
@@ -2188,6 +2193,42 @@ static void virgl_end(void)
     slow_stage_set(SLOW_DISPATCH);
 #endif
 }
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+/* virgl_renderer_set_blocking_hooks: vrend calls release() with virgl_lock held, only inside virgl_renderer_submit_cmd of a worker that
+ * armed this thread (the shader/program being built belongs to that worker's client). It drops the lock for the span of one
+ * glCompileShader/glLinkProgram and retakes it (FIFO) afterwards. */
+static _Thread_local bool virgl_unlock_armed;
+static int virgl_blocking_release(void *cookie)
+{
+    (void)cookie;
+    if (!virgl_unlock_armed) return 0;
+#if PS5WL_GPUD_LOG_FWD
+    virgl_lock_held--;
+#endif
+    gpud_fair_unlock(&virgl_lock);
+    return 1;
+}
+static void virgl_blocking_reacquire(void *cookie)
+{
+    (void)cookie;
+    gpud_fair_lock(&virgl_lock);
+#if PS5WL_GPUD_LOG_FWD
+    virgl_lock_held++;
+#endif
+}
+#endif
+/* virgl_renderer_submit_cmd with the lock released around shader compile/link (see above). Caller holds virgl_lock via virgl_begin(). */
+static int virgl_submit_cmd_unlocked_compile(void *buffer, int ctx_id, int ndw)
+{
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+    virgl_unlock_armed = true;
+    const int rc = virgl_renderer_submit_cmd(buffer, ctx_id, ndw);
+    virgl_unlock_armed = false;
+    return rc;
+#else
+    return virgl_renderer_submit_cmd(buffer, ctx_id, ndw);
+#endif
+}
 /* Caller holds virgl_lock, immediately after renderer_init and before any
  * guest context. A failed cache build keeps virgl fail-closed. */
 static bool virgl_cache_capsets(void)
@@ -2267,6 +2308,9 @@ static bool virgl_initialize(void)
                 else {
 #if PS5WL_GPUD_SLOW_REQUEST
                     virgl_renderer_submit_stats_enable(1);     /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail) */
+#endif
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+                    virgl_renderer_set_blocking_hooks(virgl_blocking_release, virgl_blocking_reacquire, NULL);
 #endif
 #if PS5WL_GPUD_LOG_FWD
                     /* what the live GPU clock does (counter bits, GL_TIMESTAMP, glQueryCounter) */
@@ -3823,7 +3867,7 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         virgl_renderer_submit_stats_take(&stats_before);     /* counters of earlier calls on this thread are not this submit's */
         const uint64_t submit_t0 = slow_now_ns();
 #endif
-        int renderer_rc = b[2] ? virgl_renderer_submit_cmd(&p[b[1]], c->virgl_ctx, b[2]) : 0;
+        int renderer_rc = b[2] ? virgl_submit_cmd_unlocked_compile(&p[b[1]], c->virgl_ctx, b[2]) : 0;
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_submit_detail(c, b[2], slow_now_ns() - submit_t0);
 #endif
@@ -4359,7 +4403,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_SLOW_REQUEST
             slow_stage_set(SLOW_VREND_SUBMIT);
 #endif
-            int rc = virgl_renderer_submit_cmd(p, c->virgl_ctx, n);
+            int rc = virgl_submit_cmd_unlocked_compile(p, c->virgl_ctx, n);
 #if PS5WL_GPUD_SLOW_REQUEST
             slow_stage_set(SLOW_VREND);
 #endif

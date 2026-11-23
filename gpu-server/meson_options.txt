@@ -14,3 +14,5 @@ option('log_fwd', type: 'boolean', value: false,
        description: 'Host test of the default-off gpud diagnostics (stderr forwarder, res-share/res-shape census, post-mortem, refusal lines)')
 option('mimalloc_source', type: 'string', value: '',
        description: 'Pinned mimalloc 2.1.7 source tree (build/host/sources/mimalloc-2.1.7); enables the host ps5wl-alloc tests of the default-off process allocator layer')
+option('no_unlocked_compile', type: 'boolean', value: false,
+       description: 'Host before/after measurement only: keep virgl_lock held across vrend GLSL compile/link (patch 0056 hooks not installed)')
