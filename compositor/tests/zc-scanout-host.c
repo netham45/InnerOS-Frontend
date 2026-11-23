@@ -126,8 +126,11 @@ static int run_cb(int fd, uint32_t mask, void *data) {
 	(void)mask; (void)data;
 	char b; (void)!read(fd, &b, 1);
 	pthread_mutex_lock(&server_lock);
-	pending_fn(pending_arg);
-	wl_display_flush_clients(display);
+	if (pending_fn) {                                     /* the shutdown wake carries no work */
+		pending_fn(pending_arg);
+		pending_fn = NULL;
+		wl_display_flush_clients(display);
+	}
 	fn_done = true;
 	pthread_cond_broadcast(&done_cond);
 	pthread_mutex_unlock(&server_lock);
