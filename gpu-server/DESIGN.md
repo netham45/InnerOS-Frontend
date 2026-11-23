@@ -1270,3 +1270,42 @@ No transfer exists today. A Mesa DSO still allocates with, and frees to, the SDK
   of the reservation; any refusal disables the layer (init fails closed to libc) but a crash inside start-up would not.
 - Arena sizing against the real thread count (watch `fallback_exhausted` in the two log lines); RSS never shrinks.
 - Latencies above are a host with glibc; the console's SDK allocator and kernel costs are not measured.
+
+## Unlocked shader compile/link in vrend (design only; not implemented)
+
+Gate: implement only if the console `phase-hist gl-submit:` line (`shaders=N/ms links=N/ms` against `submit_ms`) shows compile/link in steady-state
+windows, or a slow-submit line (`slow-submit ... shader/link`) shows one holding `virgl_lock` for hundreds of ms. R24 measured the whole `submit`
+stage at 1 ms p50 with no compile in steady state; a compile/link only matters as a lock-hold (it stalls every other client) not as steady cost.
+
+What runs under `virgl_lock` today (virglrenderer 1.2.0, `vrend_renderer.c`): TGSI->GLSL translation (`vrend_shader_select`, pure CPU, no GL),
+`vrend_compile_shader` (`glCompileShader`), `vrend_link` (`glLinkProgram`), separable-pipeline links. Mesa has no async GLSL link: its
+`KHR_parallel_shader_compile` only covers driver variants (`screen->is_parallel_shader_compilation_finished`), `glLinkProgram` still parses and links
+synchronously on the calling thread (that is the `_mesa_glsl_parse` stack seen in the R24 stall). So a GL-side switch cannot do this; vrend has to
+release the lock itself.
+
+Why releasing is possible: `virgl_begin()` = `gpud_fair_lock` + `virgl_renderer_force_ctx_0()`, and `force_ctx_0` zeroes `vrend_state.current_ctx`
+and `current_hw_ctx` before switching to ctx0, so no vrend state is carried between locked sections. The calling context (one client, one worker
+thread) is the only user of the shader/program being compiled; shader and program names live in the share group, so another GL context may build them.
+
+Design:
+1. virglrenderer patch 0056 adds `virgl_renderer_set_blocking_hooks(release, reacquire, cookie)` and, in `vrend_compile_shader` and `vrend_link`
+   (and the separable link), wraps only the GL calls: `release()`; GL work on a per-worker *compile* GL context (a dedicated share-group context,
+   created lazily through `vrend_clicbs->create_gl_context`, made current on this thread for the span); `reacquire()`; then
+   `vrend_hw_switch_context` back to the caller's sub context with `current_ctx = NULL; current_hw_ctx = NULL` first (the force_ctx_0 pattern) so the
+   next GL call runs in the caller's context again. Query results (`glGetShaderiv/GetProgramiv/InfoLog`) are read inside the span.
+2. The dedicated context is required, not optional: while the lock is free another worker can run `vrend_renderer_check_queries` /
+   `vrend_hw_switch_context_with_sub(query->ctx, ...)`, which makes the *caller's* GL context current on its own thread; EGL refuses a context that
+   is current on another thread (or steals it), so the caller must not be holding its sub context across the release. Program-local state set
+   before the link (`glBindAttribLocation`, `glBindFragDataLocation`, separable flag, attach) stays on the caller's context, before `release()`.
+3. gpud wires the hooks to `virgl_end()`-minus-unbind / `virgl_begin()` using the fair lock, keeping the owner/since-ms record, so the stall sampler
+   still names the holder; the hooks are recursion-free (no compile inside a compile).
+4. Safety argument to verify by test: the same client is the only mutator of its objects (client teardown runs on the same worker, after the
+   span); shutdown drains workers before renderer fini; `vrend_stats` counters are updated after `reacquire()`.
+
+Host test (to write with the patch): client A compiles+links a stream of large distinct shaders (piglit/dEQP shader tests) while client B submits
+small fenced SUBMIT_CMD2 batches; B's `lockq` stage (phase-hist) max and p99 must drop from ~the compile time to ~one small submit, and the existing
+piglit texture/FBO set plus dEQP `shaders`/`fence_sync` groups must be unchanged. Mutation check: dropping the compile context (use the caller's
+context across the release) must fail the query-switch case.
+
+Not covered: the malloc stall itself (a DSO allocator lock is process wide; releasing `virgl_lock` lets the other clients run but they hit the same
+allocator), TGSI translation cost (runs under the lock; can move into the same span since it touches no GL).
