@@ -32,6 +32,8 @@ option('venus_direct_pool', type: 'boolean', value: false,
   description: 'PS5 session only: require core DMEMPOOL ABI and export a pre-donation physical pool for Venus host-visible allocations')
 option('gpu_flexible_delta_mib', type: 'integer', value: 409, min: 1, max: 16384,
   description: 'PS5 native GPU flexible mapping growth window in MiB above the first own-PID VMMAP baseline (default: measured foreground free floor)')
+option('venus_pool_mib', type: 'integer', value: 512, min: 64, max: 4096,
+  description: 'Venus direct (host-visible) pool size in MiB: the only large host-visible capacity, since flexible SHM is limited to the ~409 MiB flexible window')
 option('gpu_direct_reserve_mib', type: 'integer', value: 512, min: 1, max: 16384,
   description: 'PS5 native GPU physical largest-free-run floor in MiB, refreshed on the diagnostics worker (512 MiB preserves VideoOut/system headroom)')
 option('donate_c', type: 'string', value: '',

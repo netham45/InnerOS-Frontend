@@ -126,7 +126,7 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
     args+=("-Dzc_trace=${PS5WL_ZC_TRACE:-false}")
     args+=("-Dgpu_flexible_delta_mib=${PS5WL_GPU_FLEXIBLE_DELTA_MIB:-409}"
-           "-Dgpu_direct_reserve_mib=${PS5WL_GPU_DIRECT_RESERVE_MIB:-512}")
+           "-Dgpu_direct_reserve_mib=${PS5WL_GPU_DIRECT_RESERVE_MIB:-512}" "-Dvenus_pool_mib=${PS5WL_VENUS_POOL_MIB:-512}")
     if [[ ${PS5WL_SESSION:-false} == true ]]; then
         # Guest-session build (ps5wl owns the Linux guest; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).  Inputs come from the lkl-kernel tree and the patched loader
         # tree; compositor/tools/stage-session.sh copies them into build/ps5/session-inputs (the build container only mounts this repository).

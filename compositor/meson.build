@@ -39,6 +39,7 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_LOG_VERBOSE=' + (get_option('log_verbose') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_ZC_TRACE=' + (get_option('zc_trace') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_GPU_FLEXIBLE_DELTA_MIB=' + get_option('gpu_flexible_delta_mib').to_string(),
+    '-DPS5WL_VENUS_POOL_MIB=' + get_option('venus_pool_mib').to_string(),
     '-DPS5WL_GPU_DIRECT_RESERVE_MIB=' + get_option('gpu_direct_reserve_mib').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_RENDERER_DEFAULT="' + get_option('ps5_renderer') + '"', language: 'c')
   wayland_scanner = find_program('wayland-scanner', native: true)

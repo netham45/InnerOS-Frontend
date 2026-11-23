@@ -1627,7 +1627,7 @@ static int venus_pool_export(void) {
 	 * keeps at least a GiB of high direct memory and the low RADV floor. */
 	/* Charge physical pool capacity before its SDK allocation, not when a
 	 * guest later suballocates already-owned direct pages. */
-	const size_t pool_budget = 512u << 20;
+	const size_t pool_budget = (size_t)PS5WL_VENUS_POOL_MIB << 20;
 	int admission = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_POOL, pool_budget);
 	if (admission) {
 		venus_pool_log("native GPU budget refused Venus direct pool size=%zu status=%d fallback=shm",
@@ -1635,7 +1635,7 @@ static int venus_pool_export(void) {
 		return 0;
 	}
 	venus_pool_budget_bytes = pool_budget;
-	rc = ps5wl_venus_prepare(512u << 20, donation_bytes, venus_pool_log);
+	rc = ps5wl_venus_prepare(pool_budget, donation_bytes, venus_pool_log);
 	if (rc == -ENOMEM) {
 		ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, venus_pool_budget_bytes);
 		venus_pool_budget_bytes = 0;
