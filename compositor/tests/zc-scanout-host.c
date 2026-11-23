@@ -1,0 +1,369 @@
+/* The compositor's ps5_zc_scanout Wayland global (zc_scanout.c, unmodified)
+ * driven by a real libwayland client over a socketpair, with the real wlroots
+ * scene and Vulkan renderer (lavapipe is only the host driver) and the gpud
+ * ticket API replaced by a table. What the core's scanout export cache needs
+ * (G: several live images, flips by present on any of them):
+ *   - up to PS5_ZC_MAX_IMAGES images live at once, present on any of them;
+ *   - switching images never fails the previous one (it stays presentable);
+ *   - one frame in flight PER IMAGE (second present before done: failed EBUSY);
+ *   - a superseded pending frame is completed by the commit showing the next;
+ *   - failed(35 = EAGAIN) happens only when MAX images are imported, before any
+ *     acquire, and a retry with the SAME handle works after a destroy;
+ *   - every other refusal keeps its real errno and is terminal;
+ *   - destroying an image with a pending present sends nothing;
+ *   - tickets balance: every acquire is released.
+ * The images are 2D dumb windows (the guest's own pixels, LINEAR): same code
+ * path the boot console takes, importable on the host without a GPU. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <assert.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <drm_fourcc.h>
+#include <vulkan/vulkan.h>
+#include <wayland-client.h>
+#include <wayland-server-core.h>
+#include <wlr/backend/interface.h>
+#include <wlr/render/vulkan.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_scene.h>
+#include <wlr/util/log.h>
+#include <ps5wl_vulkan.h>
+#include "ps5-zc-scanout-client-protocol.h"
+#include "ps5wl_gpud.h"
+#include "zc_scanout.h"
+#include "zc_desc.h"
+#include "ps5_dumb_scanout_wire.h"
+
+#define W 1920u
+#define H 1080u
+#define STRIDE (W * 4u)
+#define WINDOW (((size_t)STRIDE * H + 0x3fff) & ~(size_t)0x3fff)
+#define MAX_IMAGES 8u
+
+/* ---- host stand-ins for the PS5 pieces zc_scanout.c links against ---- */
+static PFN_vkGetInstanceProcAddr icd_proc;
+static VkInstance instance;
+void *ps5wl_vulkan_symbol(const char *name) {
+	if (strcmp(name, "vkGetInstanceProcAddr") == 0) return (void *)icd_proc;
+	return (void *)icd_proc(instance, name);
+}
+void ps5log(const char *fmt, ...) {
+	va_list ap; va_start(ap, fmt); fputs("ps5log: ", stderr); vfprintf(stderr, fmt, ap); fputc('\n', stderr); va_end(ap);
+}
+struct ps5_safety_marker { const char *phase; long entered_ms; };
+struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (struct ps5_safety_marker){phase, 0}; }
+void ps5_safety_marker_leave(struct ps5_safety_marker previous) { (void)previous; }
+int sceKernelMunmap(void *a, size_t n) { (void)a; (void)n; return 0; }
+int sceKernelMapDirectMemory(void **a, size_t n, int p, int f, intptr_t o, size_t al) { (void)a; (void)n; (void)p; (void)f; (void)o; (void)al; return -1; }  /* 3D images are not used here */
+static unsigned schedule_frames;
+void __wrap_wlr_output_schedule_frame(struct wlr_output *output) { (void)output; schedule_frames++; }
+
+/* gpud's registry: handle -> descriptor + window. acquire/release counted. */
+#define MAX_HANDLES 32
+static struct { uint64_t handle; uint32_t desc[PS5_ZC_DESC_WORDS]; void *window; size_t bytes; } table[MAX_HANDLES];
+static unsigned table_n, acquires, releases;
+struct ps5wl_gpud_scanout_ticket { unsigned slot; };
+int ps5wl_gpud_scanout_acquire(uint64_t handle, const uint32_t *desc, size_t words,
+		struct ps5wl_gpud_scanout_ticket **out) {
+	if (words != PS5_ZC_DESC_WORDS) return EINVAL;
+	for (unsigned i = 0; i < table_n; i++) {
+		if (table[i].handle != handle) continue;
+		if (memcmp(table[i].desc, desc, sizeof(table[i].desc))) return EACCES;
+		struct ps5wl_gpud_scanout_ticket *t = malloc(sizeof(*t));
+		t->slot = i;
+		*out = t;
+		acquires++;
+		return 0;
+	}
+	return ENOENT;
+}
+void ps5wl_gpud_scanout_release(struct ps5wl_gpud_scanout_ticket *t) { if (t) { releases++; free(t); } }
+const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *t, size_t *bytes) {
+	if (bytes) *bytes = table[t->slot].bytes;
+	return table[t->slot].window;
+}
+
+/* ---- server side ---- */
+static struct wl_display *display;
+static struct wlr_scene *scene;
+static struct wlr_renderer *renderer;
+static struct wlr_backend backend;
+static struct wlr_output output;
+static struct ps5_zc_scanout *zc;
+static pthread_t server_thread;
+static pthread_mutex_t server_lock = PTHREAD_MUTEX_INITIALIZER;
+static int wake_fd[2];
+static volatile bool server_stop;
+
+static void *server_main(void *unused) {
+	(void)unused;
+	struct wl_event_loop *loop = wl_display_get_event_loop(display);
+	while (!server_stop) {
+		wl_event_loop_dispatch(loop, -1);
+		wl_display_flush_clients(display);
+	}
+	return NULL;
+}
+static int wake_cb(int fd, uint32_t mask, void *data) {
+	(void)mask; (void)data;
+	char b; (void)!read(fd, &b, 1);
+	return 0;
+}
+/* Run fn on the server thread (serialized with request dispatch) and wait. */
+static void (*pending_fn)(void *); static void *pending_arg; static pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER; static bool fn_done;
+static int run_cb(int fd, uint32_t mask, void *data) {
+	(void)mask; (void)data;
+	char b; (void)!read(fd, &b, 1);
+	pthread_mutex_lock(&server_lock);
+	pending_fn(pending_arg);
+	wl_display_flush_clients(display);
+	fn_done = true;
+	pthread_cond_broadcast(&done_cond);
+	pthread_mutex_unlock(&server_lock);
+	return 0;
+}
+static int run_fd[2];
+static void on_server(void (*fn)(void *), void *arg) {
+	pthread_mutex_lock(&server_lock);
+	pending_fn = fn; pending_arg = arg; fn_done = false;
+	char b = 1; (void)!write(run_fd[1], &b, 1);
+	while (!fn_done) pthread_cond_wait(&done_cond, &server_lock);
+	pthread_mutex_unlock(&server_lock);
+}
+
+/* ---- client side ---- */
+static struct wl_display *client;
+static struct ps5_zc_scanout *zc_global;
+struct cimage {
+	struct ps5_zc_image *obj;
+	uint64_t handle;
+	unsigned done_count; uint32_t last_done;
+	bool failed; uint32_t reason;
+};
+static struct ps5_zc_scanout *bound;
+static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+	(void)d;
+	if (!strcmp(iface, "ps5_zc_scanout")) bound = wl_registry_bind(r, name, &ps5_zc_scanout_interface, ver);
+}
+static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
+static const struct wl_registry_listener reg_listener = {reg_global, reg_remove};
+static void ev_done(void *data, struct ps5_zc_image *o, uint32_t seq) { struct cimage *c = data; (void)o; c->done_count++; c->last_done = seq; }
+static void ev_failed(void *data, struct ps5_zc_image *o, uint32_t reason) { struct cimage *c = data; (void)o; c->failed = true; c->reason = reason; }
+static const struct ps5_zc_image_listener img_listener = {ev_done, ev_failed};
+
+static void sync_client(void) { assert(wl_display_roundtrip(client) >= 0); }
+
+static uint64_t next_handle = 0x10002;
+static void make_export(uint64_t *handle, uint32_t desc[PS5_ZC_DESC_WORDS]) {
+	assert(table_n < MAX_HANDLES);
+	void *win = NULL;
+	assert(posix_memalign(&win, 16384, WINDOW) == 0);
+	memset(win, 0x40, WINDOW);
+	*handle = next_handle; next_handle += 0x10000;
+	ps5wl_dumb_desc_fill(desc, (uint64_t)(uintptr_t)win, WINDOW, W, H, STRIDE, 1);
+	table[table_n].handle = *handle;
+	memcpy(table[table_n].desc, desc, sizeof(table[table_n].desc));
+	table[table_n].window = win; table[table_n].bytes = WINDOW;
+	table_n++;
+}
+static struct cimage *create_image(uint64_t handle, const uint32_t *desc) {
+	struct cimage *c = calloc(1, sizeof(*c));
+	c->handle = handle;
+	struct wl_array arr;
+	wl_array_init(&arr);
+	memcpy(wl_array_add(&arr, PS5_ZC_DESC_WORDS * 4), desc, PS5_ZC_DESC_WORDS * 4);
+	c->obj = ps5_zc_scanout_create_image(bound, (uint32_t)handle, (uint32_t)(handle >> 32), W, H, &arr);
+	wl_array_release(&arr);
+	ps5_zc_image_add_listener(c->obj, &img_listener, c);
+	sync_client();
+	return c;
+}
+static void destroy_image(struct cimage *c) { ps5_zc_image_destroy(c->obj); sync_client(); free(c); }
+
+static unsigned scene_enabled(void) {
+	unsigned n = 0;
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &scene->tree.children, link) if (node->enabled) n++;
+	return n;
+}
+static unsigned scene_nodes(void) {
+	unsigned n = 0;
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &scene->tree.children, link) n++;
+	return n;
+}
+struct commit_arg { uint32_t seq; };
+static void emit_present(void *a) {
+	struct commit_arg *c = a;
+	struct wlr_output_event_present ev = {.output = &output, .commit_seq = c->seq, .presented = true};
+	wl_signal_emit_mutable(&output.events.present, &ev);
+}
+static void commit_seq(uint32_t seq) { struct commit_arg a = {seq}; on_server(emit_present, &a); sync_client(); }
+static uint32_t hw_seq;
+static void flip(void) { hw_seq = output.commit_seq + 1; output.commit_seq = hw_seq; commit_seq(hw_seq); }
+static void present(struct cimage *c, uint32_t seq) { ps5_zc_image_present(c->obj, seq, 0, 0, W, H); sync_client(); }
+static unsigned queued_scene_calls(void) { unsigned n = 0; (void)n; return scene_enabled(); }
+
+int main(void) {
+	setvbuf(stdout, NULL, _IONBF, 0);
+	wlr_log_init(WLR_ERROR, NULL);
+	void *library = dlopen(getenv("PS5WL_VULKAN_LIBRARY"), RTLD_NOW | RTLD_LOCAL);
+	assert(library);
+	icd_proc = (PFN_vkGetInstanceProcAddr)dlsym(library, "vk_icdGetInstanceProcAddr");
+	VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
+	VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+	assert(vkCreateInstance(&info, NULL, &instance) == VK_SUCCESS);
+	uint32_t count = 1;
+	VkPhysicalDevice physical;
+	assert(vkEnumeratePhysicalDevices(instance, &count, &physical) == VK_SUCCESS && count == 1);
+	renderer = wlr_vk_renderer_create_with_instance(instance, physical);
+	assert(renderer);
+
+	display = wl_display_create();
+	scene = wlr_scene_create();
+	wl_signal_init(&backend.events.new_output);
+	wl_signal_init(&backend.events.destroy);
+	wl_signal_init(&output.events.present);
+	wl_signal_init(&output.events.destroy);
+	zc = ps5_zc_scanout_create(display, &backend, renderer, scene);
+	assert(zc);
+	wl_signal_emit_mutable(&backend.events.new_output, &output);   /* the single VideoOut output */
+	assert(!pipe(run_fd));
+	wl_event_loop_add_fd(wl_display_get_event_loop(display), run_fd[0], WL_EVENT_READABLE, run_cb, NULL);
+	(void)wake_cb; (void)wake_fd;
+	int sv[2];
+	assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv));
+	assert(wl_client_create(display, sv[0]));
+	assert(!pthread_create(&server_thread, NULL, server_main, NULL));
+	client = wl_display_connect_to_fd(sv[1]);
+	assert(client);
+	struct wl_registry *registry = wl_display_get_registry(client);
+	wl_registry_add_listener(registry, &reg_listener, NULL);
+	sync_client();
+	assert(bound);
+
+	struct cimage *img[MAX_IMAGES + 2] = {0};
+	uint64_t h[MAX_IMAGES + 2];
+	uint32_t d[MAX_IMAGES + 2][PS5_ZC_DESC_WORDS];
+	for (unsigned i = 0; i < MAX_IMAGES + 2; i++) make_export(&h[i], d[i]);
+
+	/* 1. three live images, no failure, every one imported once. */
+	for (unsigned i = 0; i < 3; i++) img[i] = create_image(h[i], d[i]);
+	assert(acquires == 3 && !img[0]->failed && !img[1]->failed && !img[2]->failed);
+	assert(scene_nodes() == 3 && scene_enabled() == 0);
+	puts("three live images imported, none shown yet");
+
+	/* 2. present A, the flip completes it. */
+	present(img[0], 1);
+	assert(scene_enabled() == 1 && img[0]->done_count == 0 && schedule_frames >= 1);
+	flip();
+	assert(img[0]->done_count == 1 && img[0]->last_done == 1 && !img[0]->failed);
+	puts("present A -> done after the flip");
+
+	/* 3. switch to B and back to A: nothing fails, nothing is re-imported. */
+	present(img[1], 2); flip();
+	assert(img[1]->done_count == 1 && !img[0]->failed && scene_enabled() == 1);
+	present(img[0], 3); flip();
+	assert(img[0]->done_count == 2 && img[0]->last_done == 3 && !img[0]->failed && !img[1]->failed);
+	present(img[2], 4); flip();
+	present(img[1], 5); flip();
+	assert(acquires == 3 && releases == 0 && scene_enabled() == 1);
+	for (unsigned i = 0; i < 3; i++) assert(!img[i]->failed);
+	puts("flips between three cached images: all stay valid, no re-import, one node shown");
+
+	/* 4. B presented while A's frame is still pending: both complete on the next commit. */
+	present(img[0], 6);
+	present(img[1], 7);
+	assert(img[0]->done_count == 2 && img[1]->done_count == 2);          /* nothing completed before the flip */
+	flip();
+	assert(img[0]->done_count == 3 && img[0]->last_done == 6 && img[1]->done_count == 3 && img[1]->last_done == 7);
+	assert(!img[0]->failed && !img[1]->failed && scene_enabled() == 1);
+	puts("superseded pending frame completes with the commit that shows the next image");
+
+	/* 5. one frame in flight PER IMAGE: a second present before done fails that image alone. */
+	present(img[2], 8);
+	present(img[2], 9);
+	assert(img[2]->failed && img[2]->reason == EBUSY && !img[0]->failed && !img[1]->failed);
+	flip();
+	present(img[0], 10); flip();
+	assert(img[0]->last_done == 10);
+	puts("second present on one image: failed(EBUSY) for that image only");
+
+	/* 6. destroy with a present pending: no done, no failed, others unaffected. */
+	present(img[1], 11);
+	unsigned before_done = img[1]->done_count;
+	ps5_zc_image_destroy(img[1]->obj); sync_client();
+	flip();
+	assert(img[1]->done_count == before_done && !img[1]->failed);
+	free(img[1]); img[1] = NULL;
+	present(img[0], 12); flip();
+	assert(img[0]->last_done == 12 && releases == 1 && scene_nodes() == 2);
+	puts("destroy with a pending present: dropped silently, ticket released, others fine");
+
+	/* 7. fill to the limit (imported: img[0], img[2](failed, still imported) + new ones). */
+	destroy_image(img[2]); img[2] = NULL;
+	assert(releases == 2);
+	unsigned live = 1;                                     /* img[0] */
+	struct cimage *fill[MAX_IMAGES] = {0};
+	unsigned nf = 0;
+	while (live < MAX_IMAGES) {
+		unsigned i = 2 + nf;
+		fill[nf] = create_image(h[i], d[i]);
+		assert(!fill[nf]->failed);
+		nf++; live++;
+	}
+	assert(live == MAX_IMAGES && acquires - releases == MAX_IMAGES);
+	unsigned acq_before = acquires;
+	uint64_t over_handle = h[MAX_IMAGES + 1];
+	struct cimage *over = create_image(over_handle, d[MAX_IMAGES + 1]);
+	assert(over->failed && over->reason == EAGAIN);
+	assert(acquires == acq_before);                                       /* raised before any acquire */
+	printf("limit %u reached: the next create_image fails with 35 (EAGAIN) before any acquire\n", MAX_IMAGES);
+	destroy_image(over);
+
+	/* 8. transient: destroy one live image, the SAME handle now imports. */
+	destroy_image(fill[0]); fill[0] = NULL;
+	struct cimage *retry = create_image(over_handle, d[MAX_IMAGES + 1]);
+	assert(!retry->failed);
+	present(retry, 13); flip();
+	assert(retry->last_done == 13);
+	puts("after a destroy the same handle imports and presents (35 is transient)");
+
+	/* 9. real refusals keep their errno and are not 35. */
+	uint32_t forged[PS5_ZC_DESC_WORDS];
+	memcpy(forged, d[2], sizeof(forged));
+	forged[PS5_ZC_WIDTH] += 1;
+	destroy_image(fill[1]); fill[1] = NULL;                                 /* room for one more */
+	struct cimage *bad = create_image(h[2], forged);
+	assert(bad->failed && bad->reason == EACCES);
+	destroy_image(bad);
+	struct cimage *unknown = create_image(0x7770002, d[2]);
+	assert(unknown->failed && unknown->reason == ENOENT);
+	destroy_image(unknown);
+	puts("forged descriptor -> EACCES, unknown handle -> ENOENT (never 35)");
+
+	/* 10. tear down: every ticket released, no node left. */
+	destroy_image(retry); destroy_image(img[0]);
+	for (unsigned i = 0; i < MAX_IMAGES; i++) if (fill[i]) destroy_image(fill[i]);
+	assert(acquires == releases);
+	assert(scene_nodes() == 0);
+	printf("tickets balanced: %u acquired, %u released; scene empty\n", acquires, releases);
+
+	wl_display_disconnect(client);
+	server_stop = true;
+	{ char b = 1; (void)!write(run_fd[1], &b, 1); }
+	pthread_join(server_thread, NULL);
+	puts("ZC_SCANOUT_HOST PASS");
+	return 0;
+}

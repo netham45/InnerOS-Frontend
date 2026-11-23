@@ -41,7 +41,15 @@ struct ps5_zc_scanout {
     struct wl_listener new_output, output_present, output_destroy;
     struct wl_list images;
     struct ps5_zc_image *active;
+    unsigned imported; /* images holding a mapped, acquired buffer (bounded) */
 };
+
+/* Live imported images the core may keep at once (its scanout export cache
+ * plus the 2D window plus an eviction overlap). create_image beyond this is
+ * answered failed(EAGAIN = 35) BEFORE anything is acquired or mapped: the
+ * only way 35 is ever returned, and transient by construction: destroy an
+ * older image, then retry the same handle. Every other failure is terminal. */
+#define PS5_ZC_MAX_IMAGES 8u
 
 /* The mapped, acquired scanout image as a wlr_buffer: the Wayland global's
  * images and the E2 console oracle share exactly this import path. */
@@ -218,8 +226,12 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
         image_fail(image, image->pending ? EBUSY : EINVAL);
         return;
     }
-    if (owner->active && owner->active != image)
-        image_fail(owner->active, ECANCELED);
+    /* Another image takes the screen: the old one stays valid (the core caches
+     * several and flips between them); only its scene node is hidden. A frame
+     * of the old image still pending was superseded, never shown: it is
+     * completed by the same commit that shows this one (output_present). */
+    if (owner->active && owner->active != image && owner->active->node)
+        wlr_scene_node_set_enabled(&owner->active->node->node, false);
     owner->active = image;
     pixman_region32_t damage;
     pixman_region32_init_rect(&damage, x, y, width, height);
@@ -254,7 +266,10 @@ static void image_destroy_resource(struct wl_resource *resource) {
         image->node = NULL;
     }
     if (image->texture) wlr_texture_destroy(image->texture);
-    if (image->buffer) wlr_buffer_drop(image->buffer);
+    if (image->buffer) {
+        wlr_buffer_drop(image->buffer);
+        image->owner->imported--;
+    }
     free(image);
 }
 
@@ -275,10 +290,15 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
     if (!raw || raw->size != DESC_WORDS * sizeof(uint32_t) || !raw->data) {
         image_fail(image, EINVAL); return;
     }
+    if (owner->imported >= PS5_ZC_MAX_IMAGES) {
+        image_fail(image, EAGAIN);
+        return;
+    }
     int error = 0;
     image->buffer = ps5_zc_buffer_create(image->handle, raw->data, DESC_WORDS,
         width, height, &error);
     if (!image->buffer) { image_fail(image, error ? (uint32_t)error : EPROTO); return; }
+    owner->imported++;
     image->texture = wlr_texture_from_buffer(owner->renderer, image->buffer);
     if (!image->texture) { image_fail(image, EINVAL); return; }
     image->node = wlr_scene_buffer_create(&owner->scene->tree, NULL);

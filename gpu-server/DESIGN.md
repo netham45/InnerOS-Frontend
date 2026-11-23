@@ -877,6 +877,34 @@ down what a refused `ATTACH_RUNS` does:
   (`virgl_submit_run`: forward the commands around the unbacked transfer
   instead of failing the stream).
 
+## ps5_zc_scanout: several live images, and when failed(35) happens
+
+The core caches up to 4 exported scanout images across SET_SCANOUT rebinds, so
+the compositor global keeps several `ps5_zc_image` objects live (at most
+`PS5_ZC_MAX_IMAGES` = 8 imported at once: the core's cache, the 2D window and
+an eviction overlap) and the core presents on any of them. Rules
+(`compositor/src/backend/ps5/zc_scanout.c`, tested by
+`compositor/tests/zc-scanout-host.py` with a real wayland client, real
+wlroots scene and renderer, lavapipe as host driver only):
+
+- presenting image B never fails image A: A's scene node is hidden, A stays
+  presentable; no re-import happens on a flip between cached images;
+- one frame in flight per image: a second present before `done` is
+  `failed(EBUSY)` for that image only; a pending frame superseded by another
+  image's present is completed by the commit that shows the next one;
+- destroying an image with a present pending drops it silently (no `done`,
+  no `failed`); every acquired gpud ticket is released;
+- `failed(35)` (EAGAIN) is returned in exactly one case: `create_image` while
+  8 images are already imported, raised before any acquire or mapping, so a
+  retry with the same handle works as soon as an older image was destroyed. It
+  is transient by construction. Every other refusal (EACCES forged descriptor,
+  ENOENT unknown handle, EINVAL shape/stride, ENOMEM/EIO mapping, ENODEV
+  output gone, EBUSY) is terminal;
+- the other source of 35 in g43/g44 was gpud's scanout registry `trylock`
+  (EAGAIN while gpud registered/reaped another image). `acquire` now takes the
+  lock (holders keep it for a few instructions and never wait on the
+  compositor).
+
 ## R4s4 backing refusal and memory accounting
 
 On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final
