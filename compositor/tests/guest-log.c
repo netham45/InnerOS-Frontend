@@ -70,6 +70,24 @@ int main(void)
     assert(nout == 1 && strstr(out[0], "hello world"));
     puts("partial line joined across two reads");
     reset();
+
+    /* 5. the core's "ps5: " diagnostics survive a storm of ordinary lines (separate priority bucket), the storm itself stays bounded */
+    guest_log_init(&g, sink, "guest-console", "guest-process", 0);
+    for (unsigned i = 0; i < 5000; i++) {
+        char line[96];
+        snprintf(line, sizeof(line), "[%10u] ps5-lkl noisy[1]: message number %u\n", i, i);
+        feed(&g, 0, line, i / 10);
+        if (i % 25 == 0) {
+            snprintf(line, sizeof(line), "ps5: prof w=%u busy=1\n", i);
+            feed(&g, 0, line, i / 10);
+            snprintf(line, sizeof(line), "[   12.000000] ps5: lease: held n=%u\n", i);
+            feed(&g, 0, line, i / 10);
+        }
+    }
+    assert(count("ps5: prof w=") == 200 && count("ps5: lease: held") == 200);
+    assert(count("noisy[1]") <= GPUD_LOGFWD_BURST + GPUD_LOGFWD_RATE + 4);
+    puts("priority: 400 core lines inside a 5000-line storm all forwarded, the storm still bounded");
+    reset();
     puts("GUEST_LOG PASS");
     return 0;
 }

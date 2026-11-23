@@ -28,11 +28,16 @@
 #define GPUD_LOGFWD_LINE 480u
 #define GPUD_LOGFWD_RATE 40u
 #define GPUD_LOGFWD_BURST 80u
+/* Lines the owner marks as priority (the guest core's own "ps5: " diagnostics on the console) draw on a separate bucket: a storm of
+ * ordinary lines cannot starve them, and they cannot starve the ordinary ones. */
+#define GPUD_LOGFWD_PRIO_RATE 200u
+#define GPUD_LOGFWD_PRIO_BURST 400u
 
 typedef void (*gpud_logfwd_emit_fn)(void *ctx, const char *text);
 
 struct gpud_logfwd {
     gpud_logfwd_emit_fn emit;
+    bool (*priority)(const char *line);   /* NULL: every line is ordinary */
     void *ctx;
     char line[GPUD_LOGFWD_LINE + 4];
     size_t len;
@@ -41,6 +46,7 @@ struct gpud_logfwd {
     unsigned repeats;      /* back-to-back copies of last not yet reported */
     uint64_t dropped;      /* lines refused by the limiter, not yet reported */
     uint64_t tokens_milli; /* token bucket, 1000 = one line */
+    uint64_t prio_tokens_milli;
     uint64_t refill_ms;
     uint64_t note_ms;      /* last drop report */
     uint64_t emitted, total_dropped;
@@ -52,6 +58,7 @@ static inline void gpud_logfwd_init(struct gpud_logfwd *f, gpud_logfwd_emit_fn e
     f->emit = emit;
     f->ctx = ctx;
     f->tokens_milli = (uint64_t)GPUD_LOGFWD_BURST * 1000u;
+    f->prio_tokens_milli = (uint64_t)GPUD_LOGFWD_PRIO_BURST * 1000u;
     f->refill_ms = now_ms;
     f->note_ms = now_ms;
 }
@@ -61,6 +68,9 @@ static inline void gpud_logfwd_refill(struct gpud_logfwd *f, uint64_t now_ms)
     if (now_ms > f->refill_ms) {
         f->tokens_milli += (now_ms - f->refill_ms) * GPUD_LOGFWD_RATE;
         if (f->tokens_milli > (uint64_t)GPUD_LOGFWD_BURST * 1000u) f->tokens_milli = (uint64_t)GPUD_LOGFWD_BURST * 1000u;
+        f->prio_tokens_milli += (now_ms - f->refill_ms) * GPUD_LOGFWD_PRIO_RATE;
+        if (f->prio_tokens_milli > (uint64_t)GPUD_LOGFWD_PRIO_BURST * 1000u)
+            f->prio_tokens_milli = (uint64_t)GPUD_LOGFWD_PRIO_BURST * 1000u;
     }
     f->refill_ms = now_ms;
 }
@@ -116,8 +126,9 @@ static inline void gpud_logfwd_line(struct gpud_logfwd *f, uint64_t now_ms)
         f->repeats++;
     } else {
         gpud_logfwd_settle(f, now_ms, false);
-        if (f->tokens_milli >= 1000u) {
-            f->tokens_milli -= 1000u;
+        uint64_t *bucket = f->priority && f->priority(f->line) ? &f->prio_tokens_milli : &f->tokens_milli;
+        if (*bucket >= 1000u) {
+            *bucket -= 1000u;
             f->emit(f->ctx, f->line);
             f->emitted++;
             memcpy(f->last, f->line, sizeof(f->last));

@@ -44,6 +44,15 @@ static inline uint64_t guest_log_key(const char *line)
     return h | 1u;
 }
 
+/* The core's own diagnostics ("ps5: prof w=", "ps5: pri ", "ps5: lease: ", "ps5: bind who", ...: about 120 lines per 15 s window) are what a
+ * run exists to capture: they draw on the engine's priority bucket, so a guest storm cannot drop them. */
+static inline bool guest_log_is_core_line(const char *line)
+{
+    if (line[0] == '[') { const char *q = strchr(line, ']'); if (q) line = q + 1; }
+    while (*line == ' ') line++;
+    return !strncmp(line, "ps5: ", 5);
+}
+
 static inline void guest_log_emit(void *ctx, const char *text)
 {
     struct guest_log *g = ctx;
@@ -70,7 +79,10 @@ static inline void guest_log_init(struct guest_log *g, guest_log_sink_fn sink, c
     g->sink = sink;
     g->name[0] = name0; g->name[1] = name1;
     pthread_mutex_init(&g->mu, NULL);
-    for (unsigned i = 0; i < GUEST_LOG_SOURCES; i++) gpud_logfwd_init(&g->src[i], guest_log_emit, g, now_ms);
+    for (unsigned i = 0; i < GUEST_LOG_SOURCES; i++) {
+        gpud_logfwd_init(&g->src[i], guest_log_emit, g, now_ms);
+        g->src[i].priority = guest_log_is_core_line;
+    }
 }
 
 /* Bytes read from one source (partial lines carry over to the next call). */
