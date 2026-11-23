@@ -1310,6 +1310,7 @@ static struct ph_hist ph_stage[PH_CMD_COUNT][SLOW_STAGE_COUNT];
 static struct ph_hist ph_fence_latency;                 /* vrend fence: submitted -> retired callback */
 static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeout_idle, ph_poll_other;
 static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
+static atomic_uint_fast64_t ph_gl_sec_ns[6];   /* vrend_draw_vbo_impl sections, see patch 0058 */
 static atomic_uint_fast64_t ph_gl_submits, ph_gl_submit_ns, ph_gl_draw_n, ph_gl_draw_ns, ph_gl_gldraw_ns, ph_gl_shader_n, ph_gl_shader_ns, ph_gl_link_n, ph_gl_link_ns;
 static atomic_uint_fast64_t ph_fence_deferred, ph_fence_issued, ph_fence_idle_flush;   /* GL fence deferral: see virgl_submit */
 static unsigned ph_cmd_slot(uint32_t cmd);
@@ -1573,6 +1574,12 @@ static void ph_report(uint64_t interval_ms)
         const uint64_t gldns = atomic_exchange_explicit(&ph_gl_gldraw_ns, 0, memory_order_relaxed);
         const uint64_t sn = atomic_exchange_explicit(&ph_gl_shader_n, 0, memory_order_relaxed), sns = atomic_exchange_explicit(&ph_gl_shader_ns, 0, memory_order_relaxed);
         const uint64_t ln = atomic_exchange_explicit(&ph_gl_link_n, 0, memory_order_relaxed), lns = atomic_exchange_explicit(&ph_gl_link_ns, 0, memory_order_relaxed);
+        uint64_t sec[6];
+        for (unsigned i = 0; i < 6; i++) sec[i] = atomic_exchange_explicit(&ph_gl_sec_ns[i], 0, memory_order_relaxed);
+        PH_LOG("gpud phase-hist draw-sections (ns per draw): validate+dirty-state=%llu program=%llu binds(ubo/const/sampler/sysval)=%llu vertex=%llu index+xfb+indirect=%llu glDraw=%llu epilogue=%llu (draws=%llu)",
+               (unsigned long long)(dn ? sec[0] / dn : 0), (unsigned long long)(dn ? sec[1] / dn : 0), (unsigned long long)(dn ? sec[2] / dn : 0),
+               (unsigned long long)(dn ? sec[3] / dn : 0), (unsigned long long)(dn ? sec[4] / dn : 0), (unsigned long long)(dn ? gldns / dn : 0),
+               (unsigned long long)(dn ? sec[5] / dn : 0), (unsigned long long)dn);
         PH_LOG("gpud phase-hist gl-submit: submits=%llu submit_ms=%llu | draws=%llu draw_ms=%llu avg_draw_us=%llu (glDraw call itself %llu ms = %llu ns each; the rest is vrend's state work) | shaders=%llu/%llu ms links=%llu/%llu ms | other_ms=%llu (decode, state, non-draw GL)",
                (unsigned long long)gls, (unsigned long long)(sub_ns / 1000000u), (unsigned long long)dn, (unsigned long long)(dns / 1000000u),
                (unsigned long long)(dn ? dns / dn / 1000u : 0), (unsigned long long)(gldns / 1000000u), (unsigned long long)(dn ? gldns / dn : 0), (unsigned long long)sn, (unsigned long long)(sns / 1000000u),
@@ -2347,7 +2354,7 @@ static bool virgl_initialize(void)
                 if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
                 else {
 #if PS5WL_GPUD_SLOW_REQUEST
-                    virgl_renderer_submit_stats_enable(1);     /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail) */
+                    virgl_renderer_submit_stats_enable(PS5WL_GPUD_PHASE_HIST ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
 #endif
 #if PS5WL_GPUD_UNLOCKED_COMPILE
                     virgl_renderer_set_blocking_hooks(virgl_blocking_release, virgl_blocking_reacquire, NULL);
@@ -3868,6 +3875,7 @@ static void slow_submit_detail(const struct client *c, uint32_t words, uint64_t 
     atomic_fetch_add_explicit(&ph_gl_draw_n, st.draw_n, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_draw_ns, st.draw_ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_gldraw_ns, st.gl_draw_ns, memory_order_relaxed);
+    for (unsigned i = 0; i < 6; i++) atomic_fetch_add_explicit(&ph_gl_sec_ns[i], st.sec_ns[i], memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_shader_n, st.shader_n, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_shader_ns, st.shader_ns, memory_order_relaxed);
     atomic_fetch_add_explicit(&ph_gl_link_n, st.link_n, memory_order_relaxed);

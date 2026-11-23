@@ -1,0 +1,89 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 13:31:43.335498479 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 13:31:43.357098481 -0700
+@@ -1567,7 +1567,7 @@
+ 
+ void virgl_renderer_submit_stats_enable(int enable)
+ {
+-   p_atomic_set(&vrend_stats_enabled, enable ? 1 : 0);
++   p_atomic_set(&vrend_stats_enabled, enable);     /* 1: totals, 2: also the per-section split of a draw (vrend_draw_vbo_impl) */
+ }
+ 
+ void virgl_renderer_submit_stats_take(struct virgl_submit_stats *out)
+@@ -6292,11 +6292,14 @@
+    return ret;
+ }
+ 
++#define VREND_SEC_START() (p_atomic_read(&vrend_stats_enabled) == 2 ? vrend_stats_now() : 0)
++#define VREND_SEC(i) do { if (sec_t) { const uint64_t sec_n = vrend_stats_now(); vrend_stats.sec_ns[i] += sec_n - sec_t; sec_t = sec_n; } } while (0)
+ static int vrend_draw_vbo_impl(struct vrend_context *ctx,
+                                const struct pipe_draw_info *info,
+                                uint32_t cso, uint32_t indirect_handle,
+                                uint32_t indirect_draw_count_handle)
+ {
++   uint64_t sec_t = VREND_SEC_START();
+    enum select_program_result program_select_result = PROGRAMM_NO_CHANGE;
+    struct vrend_resource *indirect_res = NULL;
+    struct vrend_resource *indirect_params_res = NULL;
+@@ -6369,6 +6372,7 @@
+       sub_ctx->prim_mode = (int)info->mode;
+    }
+ 
++   VREND_SEC(0);      /* checks, sampler-view refresh, dirty fixed-function state */
+    if (sub_ctx->shader_dirty || sub_ctx->swizzle_output_rgb_to_bgr ||
+        sub_ctx->needs_manual_srgb_encode_bitmask || sub_ctx->vbo_dirty)
+       program_select_result = vrend_select_program(sub_ctx, info->vertices_per_patch);
+@@ -6403,8 +6407,10 @@
+       }
+    }
+ 
++   VREND_SEC(1);      /* program selection and glUseProgram */
+    vrend_draw_bind_objects(sub_ctx, program_select_result == PROGRAMM_NEW);
+    vrend_fill_sysval_uniform_block(sub_ctx);
++   VREND_SEC(2);      /* UBO/const/sampler/image/ssbo binds and the sysval block */
+ 
+    if (has_feature(feat_gles31_vertex_attrib_binding)) {
+       if (sub_ctx->ve) {
+@@ -6422,6 +6428,7 @@
+       }
+    }
+ 
++   VREND_SEC(3);      /* vertex array / vertex buffer binds */
+    if (info->indexed) {
+       struct vrend_resource *res = (struct vrend_resource *)sub_ctx->ib.buffer;
+       if (!res) {
+@@ -6502,6 +6509,7 @@
+       glEnable(GL_BLEND);
+    }
+ 
++   VREND_SEC(4);      /* index buffer, xfb, primitive restart, indirect buffer binds, advanced blend */
+    /* set the vertex state up now on a delay */
+    const uint64_t gl_draw_t0 = vrend_stats_now();     /* stats: the glDraw* call itself, apart from vrend's state work before it */
+    if (!info->indexed) {
+@@ -6573,6 +6581,8 @@
+    }
+    if (gl_draw_t0)
+       vrend_stats.gl_draw_ns += vrend_stats_now() - gl_draw_t0;
++   if (sec_t)
++      sec_t = vrend_stats_now();     /* the glDraw time is counted separately: restart the epilogue clock after it */
+ 
+    if (info->primitive_restart) {
+       if (vrend_state.use_gles) {
+@@ -6593,6 +6603,7 @@
+ 
+    if (use_advanced_blending)
+       glDisable(GL_BLEND);
++   VREND_SEC(5);      /* epilogue: primitive restart off, xfb pause */
+    return 0;
+ }
+ 
+--- a/src/virglrenderer.h	2026-11-23 13:31:43.335498479 -0700
++++ b/src/virglrenderer.h	2026-11-23 13:31:43.357098481 -0700
+@@ -427,7 +427,7 @@
+ /* ps5wl: what one thread's vrend calls spent time on since the last take (default off): shader compiles, program links, draws (and the
+  * draws that took >= 1 ms each: a draw is where Zink builds the pipeline it needs). */
+ struct virgl_submit_stats {
+-   uint64_t shader_n, shader_ns, link_n, link_ns, draw_n, draw_ns, slow_draw_n, slow_draw_ns, max_draw_ns, gl_draw_ns;
++   uint64_t shader_n, shader_ns, link_n, link_ns, draw_n, draw_ns, slow_draw_n, slow_draw_ns, max_draw_ns, gl_draw_ns, sec_ns[6];
+ };
+ VIRGL_EXPORT void virgl_renderer_submit_stats_enable(int enable);
+ /* Returns the calling thread's counters and zeroes them. */
