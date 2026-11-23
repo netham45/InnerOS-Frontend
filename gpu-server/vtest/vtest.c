@@ -124,6 +124,9 @@ static void ps5log(const char *fmt, ...)
 #ifndef PS5WL_GPUD_LOG_FWD
 #define PS5WL_GPUD_LOG_FWD 0
 #endif
+#ifndef PS5WL_GPUD_CAPTURE_DEFAULT
+#define PS5WL_GPUD_CAPTURE_DEFAULT 0
+#endif
 #ifndef PS5WL_GPUD_PHASE_HIST
 #define PS5WL_GPUD_PHASE_HIST 0
 #endif
@@ -452,6 +455,21 @@ static void capture_notice(void *opaque, const char *message)
 static int capture_initialize(void)
 {
     const char *path = getenv("PS5WL_GPUD_TRACE_PATH");
+#if PS5WL_GPUD_CAPTURE_DEFAULT
+    /* Diagnostic build (make GPU_CAPTURE=1): the wire capture is on without launcher variables: a new file under
+     * /data/ps5wl/captures/ named by the wall clock, 3 GiB limit (the writer stops and marks the file incomplete
+     * at the limit; everything before it stays readable), the hashes are the "unverified diagnostic" marker. */
+    static char default_path[96];
+    if (!path) {
+        mkdir("/data/ps5wl", 0700);
+        mkdir("/data/ps5wl/captures", 0700);
+        snprintf(default_path, sizeof(default_path), "/data/ps5wl/captures/gpud-%lld.p5g", (long long)time(NULL));
+        path = default_path;
+        setenv("PS5WL_GPUD_TRACE_LIMIT_BYTES", "3221225472", 0);
+        setenv("PS5WL_GPUD_TRACE_SOURCE_SHA256", "1111111111111111111111111111111111111111111111111111111111111111", 0);
+        setenv("PS5WL_GPUD_TRACE_RADV_SHA256", "1111111111111111111111111111111111111111111111111111111111111111", 0);
+    }
+#endif
     if (!path) return 0;
     const char *prefix = "/data/ps5wl/captures/";
     if (strncmp(path, prefix, strlen(prefix))) return -EINVAL;
@@ -476,6 +494,9 @@ static int capture_initialize(void)
         unlink(path);
         return -error;
     }
+#if PS5WL_GPUD_CAPTURE_DEFAULT
+    ps5log("gpud wire capture on path=%s limit=%llu", path, limit);
+#endif
     return 0;
 }
 /* A GPUD worker never performs file IO; all capture bytes enter the bounded
