@@ -95,6 +95,7 @@ static void ps5log(const char *fmt, ...)
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include <sys/thr.h>      /* thr_self / thr_kill: the thread count in the phase-hist host line */
 #include <dlfcn.h>
 #include <ucontext.h>
 #include "ps5log.h"
@@ -1543,6 +1544,18 @@ static void ph_report(uint64_t interval_ms)
                (unsigned long long)pipe, (unsigned long long)tmo_pending, (unsigned long long)tmo_idle,
                (unsigned long long)other, atomic_load(&virgl_pending_fences));
     const uint64_t gls = atomic_exchange_explicit(&ph_gl_submits, 0, memory_order_relaxed);
+#if defined(PS5WL_PS5)
+    if (gls) {
+        /* Zink's threaded context / glthread / compile queues only exist when Mesa sees more than one CPU: show what it sees and how many
+         * threads the process has (every vrend GL context adds a 'gdrv' driver thread when the threaded context is on). */
+        long self = 0;
+        unsigned live = 0;
+        if (!thr_self(&self))
+            for (long tid = self - 4096; tid <= self + 4096; tid++)
+                if (tid > 0 && (tid == self || !thr_kill(tid, 0))) live++;
+        PH_LOG("gpud phase-hist host: cpus_online=%ld cpus_conf=%ld process_threads=%u", sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_NPROCESSORS_CONF), live);
+    }
+#endif
     if (gls) {
         const uint64_t sub_ns = atomic_exchange_explicit(&ph_gl_submit_ns, 0, memory_order_relaxed);
         const uint64_t dn = atomic_exchange_explicit(&ph_gl_draw_n, 0, memory_order_relaxed), dns = atomic_exchange_explicit(&ph_gl_draw_ns, 0, memory_order_relaxed);
