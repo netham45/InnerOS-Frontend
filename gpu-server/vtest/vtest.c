@@ -124,6 +124,9 @@ static void ps5log(const char *fmt, ...)
 #ifndef PS5WL_GPUD_LOG_FWD
 #define PS5WL_GPUD_LOG_FWD 0
 #endif
+#if PS5WL_GPUD_LOG_FWD
+#include "gpud_tsprobe.h"
+#endif
 #ifndef PS5WL_GPUD_CAPTURE_DEFAULT
 #define PS5WL_GPUD_CAPTURE_DEFAULT 0
 #endif
@@ -2033,7 +2036,16 @@ static bool virgl_initialize(void)
                 atomic_store(&virgl_poll_fd, virgl_renderer_get_poll_fd());
                 virgl_ready = atomic_load(&virgl_poll_fd) >= 0 && virgl_cache_capsets();
                 if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
-                else vrend_winsys_make_context_current(NULL);
+                else {
+#if PS5WL_GPUD_LOG_FWD
+                    /* what the live GPU clock does (counter bits, GL_TIMESTAMP, glQueryCounter) */
+                    struct gpud_ts_result ts_probe;
+                    virgl_renderer_force_ctx_0();
+                    gpud_timestamp_probe(&ts_probe);
+                    ps5log("%s", ts_probe.text);
+#endif
+                    vrend_winsys_make_context_current(NULL);
+                }
             }
             if (!virgl_ready) {
                 util_hash_table_destroy(virgl_resources);
