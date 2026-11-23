@@ -110,6 +110,7 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dconsole_test_seconds=${PS5WL_TEST_SECONDS:-0}")
     args+=("-Dvideoout_only=${PS5WL_VIDEOOUT_ONLY:-false}")
     args+=("-Dpower=${PS5WL_POWER:-true}")
+    args+=("-Dpower_trace=${PS5WL_POWER_TRACE:-false}")
     args+=("-Dps5_renderer=${PS5WL_RENDERER:-vulkan}")
     args+=("-Dconsole_log_port=${PS5WL_LOG_PORT:-9530}")
     [[ ${PS5WL_PROFILE:-0} == 0 || ${PS5WL_PROFILE:-0} == 1 ]] ||

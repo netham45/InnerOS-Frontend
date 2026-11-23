@@ -135,6 +135,32 @@ extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
  * Drain at most 16 KiB per channel per callback in 512-byte records: the PS5
  * wlroots log callback formats into only 1024 bytes, so larger reads silently
  * discard the tail (including unrelated snapshot output). */
+/* Guest text forwarding: rate limited, repeats collapsed, kernel-ring/journal echoes dropped (guest_log.h). */
+#include "guest_log.h"
+static struct guest_log guest_text;
+static pthread_once_t guest_text_once = PTHREAD_ONCE_INIT;
+static uint64_t guest_text_now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+static void guest_text_sink(const char *source, const char *text) {
+	if (source[6] == 'c')
+		wlr_log(WLR_INFO, "guest-console: %s", text);
+	else
+		wlr_log(WLR_INFO, "guest-process: %s", text);
+}
+static void guest_text_init(void) {
+	guest_log_init(&guest_text, guest_text_sink, "guest-console", "guest-process", guest_text_now_ms());
+}
+static void guest_text_feed(unsigned source, const char *data, size_t n) {
+	pthread_once(&guest_text_once, guest_text_init);
+	guest_log_feed(&guest_text, source, data, n, guest_text_now_ms());
+}
+static void guest_text_idle(void) {
+	pthread_once(&guest_text_once, guest_text_init);
+	guest_log_idle(&guest_text, guest_text_now_ms());
+}
 static uint64_t guest_log_cursor;
 static unsigned guest_log_polls;
 static unsigned gpu_stats_polls;
@@ -221,9 +247,11 @@ static void guest_process_drain(void) {
 				wlr_log(WLR_ERROR, "guest-process: CONSOLE rc=%d len=%u", rc, a.out_len);
 				break;
 			}
-			if (a.out_len == 0)
+			if (a.out_len == 0) {
+				guest_text_idle();
 				break;
-			wlr_log(WLR_INFO, "guest-process: %.*s", (int)a.out_len, buf);
+			}
+			guest_text_feed(1, buf, a.out_len);
 			if (!xorg_exit_seen) {
 				for (unsigned i = 0; i < a.out_len; i++) {
 					if (buf[i] == xorg_exit_marker[xorg_exit_match])
@@ -682,12 +710,14 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 		guest_log_cursor = a.cursor;
 		if (a.out_lost_bytes)
 			wlr_log(WLR_ERROR, "guest-console: %u ring bytes overwritten", a.out_lost_bytes);
-		if (a.out_len == 0)
+		if (a.out_len == 0) {
+			guest_text_idle();
 			break;
+		}
 		ps5_safety_guest_printk();
 		/* wlroots forwards this directly to ps5log; do not queue ledger
 		 * records behind ordinary, potentially blocking guest snapshots. */
-		wlr_log(WLR_INFO, "guest-console: %.*s", (int)a.out_len, buf);
+		guest_text_feed(0, buf, a.out_len);
 		if (ledger_match)
 			for (unsigned i = 0; i < a.out_len; i++)
 				if (ledger_end_byte((unsigned char)buf[i], ledger_match))

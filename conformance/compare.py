@@ -12,10 +12,18 @@ OK = {'Pass', 'QualityWarning', 'CompatibilityWarning', 'NotSupported', 'Waiver'
 
 def load(d):
     r = {}
-    for line in (Path(d) / 'results.tsv').read_text().split('\n'):
-        if line:
-            c, s, *det = line.split('\t')
-            r[c] = (s, det[0] if det else '')
+    tsv, jl = Path(d) / 'results.tsv', Path(d) / 'results.jsonl'
+    if tsv.exists():
+        for line in tsv.read_text().split('\n'):
+            if line:
+                c, s, *det = line.split('\t')
+                r[c] = (s, det[0] if det else '')
+    else:                                   # a run still in progress / interrupted
+        import json
+        for line in jl.read_text().split('\n'):
+            if line:
+                c, s, det = json.loads(line)
+                r[c] = (s, det)
     return r
 
 

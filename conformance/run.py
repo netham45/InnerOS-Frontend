@@ -12,7 +12,7 @@ Results: DIR/results.tsv (case<TAB>status<TAB>detail), DIR/summary.txt; a case t
 (conformance/compare.py).  Crashing/hanging cases are recorded as Crash/Timeout and the run resumes after them.
 Setup (pinned sources, builds): conformance/setup.sh.
 """
-import argparse, concurrent.futures, os, stat, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures, json, os, stat, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,6 +163,7 @@ def deqp_args(suite, mode, caselist, qpa):
 
 
 def run_batch(mode, suite, cases, wdir, server, tmo, idx):
+    """tmo = seconds a single case may stay silent (no new bytes in the qpa log) before the process is killed."""
     exe, _ = SUITES[suite]
     cl, qpa = wdir / f'b{idx}.txt', wdir / f'b{idx}.qpa'
     cl.write_text('\n'.join(cases) + '\n')
@@ -171,12 +172,16 @@ def run_batch(mode, suite, cases, wdir, server, tmo, idx):
     timed_out = False
     proc = subprocess.Popen([str(exe)] + deqp_args(suite, mode, cl, qpa), cwd=exe.parent, env=client_env(mode, server),
                             stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-    try:
-        proc.wait(tmo)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+    last_size, last_change = -1, time.monotonic()
+    while proc.poll() is None:
+        time.sleep(1)
+        size = qpa.stat().st_size if qpa.exists() else 0
+        if size != last_size:
+            last_size, last_change = size, time.monotonic()
+        elif time.monotonic() - last_change > tmo:
+            timed_out = True
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
     out.close()
     done, open_case = parse_qpa(qpa)
     if open_case and open_case not in done:
@@ -200,9 +205,12 @@ def worker(args, wid, queue, lock, results, total):
             if gpud and not server.alive():
                 server.start()
             idx += 1
-            done = run_batch(args.mode, args.suite, pending, wdir, server, args.timeout * len(pending), idx)
+            done = run_batch(args.mode, args.suite, pending, wdir, server, args.timeout, idx)
             with lock:
                 results.update(done)
+                with open(Path(args.out) / 'results.jsonl', 'a') as jf:
+                    for c, v in done.items():
+                        jf.write(json.dumps([c, v[0], v[1]]) + '\n')
                 print(f'[{len(results)}/{total}] w{wid} batch {idx}: {len(done)}/{len(pending)} cases'
                       + (f' (stopped at {[c for c, v in done.items() if v[0] in ("Crash", "Timeout")][-1:]})' if any(v[0] in ('Crash', 'Timeout') for v in done.values()) else ''),
                       flush=True)
@@ -223,9 +231,10 @@ def main():
     ap.add_argument('--caselist', help='file with one case per line (default: the suite mustpass list)')
     ap.add_argument('--jobs', type=int, default=4)
     ap.add_argument('--batch', type=int, default=100)
-    ap.add_argument('--timeout', type=int, default=60, help='seconds per case (batch timeout = this * batch size)')
+    ap.add_argument('--timeout', type=int, default=60, help='seconds a case may stay silent before it is killed as Timeout')
     ap.add_argument('--out', required=True)
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--resume', action='store_true', help='skip cases already in OUT/results.jsonl')
     args = ap.parse_args()
     if (args.mode.startswith('vk')) != (args.suite == 'vk'):
         ap.error('vk modes need suite vk and vice versa')
@@ -241,7 +250,15 @@ def main():
     args.out = str(Path(args.out).resolve())
     Path(args.out).mkdir(parents=True, exist_ok=True)
     print(f'{args.mode} {args.suite}: {len(cases)} cases, {args.jobs} jobs', flush=True)
-    queue, lock, results = list(cases), threading.Lock(), {}
+    results = {}
+    jl = Path(args.out) / 'results.jsonl'
+    if args.resume and jl.exists():
+        for line in jl.read_text().split('\n'):
+            if line:
+                c, st, d = json.loads(line)
+                results[c] = (st, d)
+        print(f'resuming: {len(results)} cases already have a result', flush=True)
+    queue, lock = [c for c in cases if c not in results], threading.Lock()
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
         for f in [ex.submit(worker, args, i, queue, lock, results, len(cases)) for i in range(args.jobs)]:
             f.result()

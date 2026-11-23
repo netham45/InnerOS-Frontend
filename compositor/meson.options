@@ -4,6 +4,8 @@ option('videoout_only', type: 'boolean', value: false,
   description: 'Isolate VideoOut scanout/flips without compositor clients or input')
 option('power', type: 'boolean', value: true,
   description: 'Enable PS5 compositor PowerTick, remaining-seconds queries and idle timer')
+option('power_trace', type: 'boolean', value: false,
+  description: 'Log the PS5 auto-power-down remaining seconds before/after each PowerTick once a minute (default off: the 10 s refresh is silent)')
 option('ps5_renderer', type: 'combo', choices: ['pixman', 'vulkan'], value: 'vulkan',
   description: 'PS5 renderer default; pixman is an explicit recovery option')
 option('console_log_port', type: 'integer', value: 9530, min: 1, max: 65535,
