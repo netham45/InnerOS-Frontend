@@ -306,6 +306,9 @@ static void gpud_submit_pc_end(struct gpud_submit_pc_slot *slot,
 #ifndef PS5WL_GPUD_SUBMIT_PC_PROFILE_TEST
 
 #define LIMIT 4096u
+/* Live resources of one connection. NOT tied to LIMIT (sync slots, pending fences): g44's Superposition keeps ~4000 live backed
+ * resources and more; a resource is a hash entry plus a struct, no array is sized by this. */
+#define RESOURCE_LIMIT 65536u
 #define MAX_CLIENTS 64u /* Includes the guest's anchor socket and transient GL probes. */
 #define MAX_WORDS (4u * 1024u * 1024u)
 struct sync { uint64_t value; bool live; };
@@ -2427,7 +2430,7 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
                                       uint64_t size, const struct stat *st, int *fd)
 {
     if (!c->virgl_ctx || id < 0x80000000u || !size || size > SIZE_MAX ||
-        c->resources >= LIMIT)
+        c->resources >= RESOURCE_LIMIT)
         return EINVAL;
     virgl_begin();
     uint32_t status = 0;
@@ -2497,11 +2500,11 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
                    VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE |
                    VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
         return EINVAL;
-    if (size > VIRGL_MIRROR_BLOB_MAX || c->resources >= LIMIT) {
+    if (size > VIRGL_MIRROR_BLOB_MAX || c->resources >= RESOURCE_LIMIT) {
         sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu flags=%u reason=%s max_blob=%u live_resources=%u max_resources=%u mirror_limit=%u",
                    c->virgl_ctx, id, (unsigned long long)size, flags,
                    size > VIRGL_MIRROR_BLOB_MAX ? "per-blob-cap" : "resource-count",
-                   VIRGL_MIRROR_BLOB_MAX, c->resources, LIMIT,
+                   VIRGL_MIRROR_BLOB_MAX, c->resources, RESOURCE_LIMIT,
                    VIRGL_MIRROR_TOTAL_MAX);
         return ENOMEM;
     }
@@ -2725,7 +2728,7 @@ static void virgl_scanout_prepare(uint32_t id);
 static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 {
     if (!c->virgl_ctx || !p[0] || p[0] >= 0x80000000u ||
-        c->resources >= LIMIT || !p[4] || !p[5] || !p[6] || !p[7] ||
+        c->resources >= RESOURCE_LIMIT || !p[4] || !p[5] || !p[6] || !p[7] ||
         (p[1] == 0 && p[4] > VIRGL_BACKING_RESOURCE_MAX))
         return EINVAL;
     virgl_begin();
@@ -2773,7 +2776,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 
 static uint32_t virgl_attach_global(struct client *c, uint32_t id)
 {
-    if (!c->virgl_ctx || !id || c->resources >= LIMIT)
+    if (!c->virgl_ctx || !id || c->resources >= RESOURCE_LIMIT)
         return EINVAL;
     virgl_begin();
     struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
@@ -3652,10 +3655,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                        c->ctx, n, n ? p[0] : 0, error[1]);
             return reply(c, cmd, error, 2);
         }
-        if (c->resources >= LIMIT) {
+        if (c->resources >= RESOURCE_LIMIT) {
             const uint32_t error[2] = {0, ENOMEM};
             sync_trace("venus blob refuse ctx=%u reason=resource-limit live=%u limit=%u status=%u",
-                       c->ctx, c->resources, LIMIT, error[1]);
+                       c->ctx, c->resources, RESOURCE_LIMIT, error[1]);
             return reply(c, cmd, error, 2);
         }
         uint32_t id = gpud_core_new_resource_id(), map;      /* S1: unique across all connections */
@@ -3717,7 +3720,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         uint64_t size = u64(p+1);
         struct stat st;
         r[0] = EINVAL;
-        if (p[0] && size && !p[3] && c->resources < LIMIT &&
+        if (p[0] && size && !p[3] && c->resources < RESOURCE_LIMIT &&
             !fstat(fd, &st) && st.st_size >= 0 && (uint64_t)st.st_size >= size) {
 #ifdef PS5WL_GPUD
             if (c->virgl_ctx) {

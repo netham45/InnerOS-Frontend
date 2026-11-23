@@ -18,7 +18,10 @@ static uint64_t fake_ram;
 static int guest_fd, live, fail_map, fail_unmap, arm_count, done_count;
 static atomic_bool frame_ready;
 static unsigned barrier;
-#define FAKE_MAPPINGS 4096
+#ifndef FAKE_MAPPINGS
+#define FAKE_MAPPINGS 65536   /* the console's table is 4096 slots (g44); the host fake is larger so capacity work can be tested */
+#endif
+static unsigned map_hwm;                        /* slots ever used: scans stop here */
 static struct { uint64_t va, length; } mappings[FAKE_MAPPINGS];
 /* The PS5 SDK's reservation (an entry with no backing): host stand-in. */
 int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment) {
@@ -64,8 +67,9 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
         }
         if (!a->count || a->count > LKL_RAMMAP_MAX_SEGS || (a->va & 0x3fff)) return -EINVAL;
         unsigned slot = 0;
-        while (slot < FAKE_MAPPINGS && mappings[slot].length) slot++;
+        while (slot < map_hwm && mappings[slot].length) slot++;
         if (slot == FAKE_MAPPINGS) return -ENOMEM;
+        if (slot == map_hwm) map_hwm++;
         uint64_t at = a->va;
         for (unsigned i = 0; i < a->count; i++) {
             if (!a->seg[i].len || ((a->seg[i].len | a->seg[i].frame_off) & 0x3fff) ||
@@ -73,7 +77,7 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
                 return -EINVAL;
             /* Raw-PTE model: the core enters PTEs into the (reserved) range and
              * refuses a present group; the VM entry itself is never replaced. */
-            for (unsigned m = 0; m < FAKE_MAPPINGS; m++)
+            for (unsigned m = 0; m < map_hwm; m++)
                 if (mappings[m].length && at < mappings[m].va + mappings[m].length &&
                     mappings[m].va < at + a->seg[i].len) {
                     if (at > a->va) mmap((void *)(uintptr_t)a->va, at - a->va, PROT_NONE,
@@ -97,7 +101,7 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
     }
     case LKL_RAMMAP_UNMAP:
         if (fail_unmap) { fail_unmap--; return -EIO; }
-        for (unsigned i = 0; i < FAKE_MAPPINGS; i++) if (mappings[i].length && mappings[i].va == a->va) {
+        for (unsigned i = 0; i < map_hwm; i++) if (mappings[i].length && mappings[i].va == a->va) {
             /* PTEs removed; the reservation (VM entry) stays. */
             mmap((void *)(uintptr_t)a->va, mappings[i].length, PROT_NONE,
                  MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);

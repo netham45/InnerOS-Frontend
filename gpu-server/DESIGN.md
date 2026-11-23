@@ -905,6 +905,24 @@ wlroots scene and renderer, lavapipe as host driver only):
   lock (holders keep it for a few instructions and never wait on the
   compositor).
 
+## Capacity: live resources per connection and RAMMAP call slots (g44 Superposition)
+
+g44's Superposition died on two caps that both sit at ~4000: the RAMMAP
+library's live-call cap (`PS5WL_RAMMAP_MAX_LIVE_MAPS` 4000 = the core's 4096
+slots, one per attached resource whatever its size: first refusal at resource
+id 7157, 309 MB live) and gpud's `LIMIT` of 4096, which also bounded the live
+resources of one connection. gpud now has a separate `RESOURCE_LIMIT` (65536;
+a resource is a hash entry plus a struct, no array is sized by it).
+`tests/vtest-attach-scale.py` (12,000 and 30,000 concurrent small scattered
+resources of 1-5 groups, data checked, three half-churn waves, nothing left
+mapped, attach cost flat) passes on the host against a library and fake core
+WITHOUT the call cap: build `gpud-host-inplace` with `-Dinplace_app` pointing at
+a copy of `build/ps5/session-inputs` whose `ps5wl_rammap.h` has
+`PS5WL_RAMMAP_MAX_LIVE_MAPS` raised, and `-Dc_args=-DFAKE_MAPPINGS=...`
+(`compositor/tests/rammap-fake-core.h`, 65536 slots by default). The console
+core still has 4096 slots; `vtest-attach-budget.py` pins today's cap (refusal at
+exactly 4000 live calls) and must be updated together with the core change.
+
 ## R4s4 backing refusal and memory accounting
 
 On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final
