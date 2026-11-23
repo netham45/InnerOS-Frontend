@@ -1,0 +1,21 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 08:17:42.965080394 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 08:17:42.986680393 -0700
+@@ -2848,9 +2848,16 @@
+        * view could be required for layers.
+        */
+       format = view->format;
+-      if (util_format_is_depth_or_stencil(view->texture->base.format))
++      if (util_format_is_depth_or_stencil(view->texture->base.format)) {
+          format = view->texture->base.format;
+-      else if (view->format != view->texture->base.format)
++         /* The depth-only and the stencil-only view of one combined texture select their component with GL_DEPTH_STENCIL_TEXTURE_MODE,
++          * a parameter of the texture object: with both bound in one draw (glCopyPixels / glDrawPixels of depth+stencil sample the
++          * depth with one and the stencil with the other) the last one set won and the depth sampler read stencil.  Give each
++          * partial view its own texture object: a view of the SAME internal format, which GL allows, carries its own mode. */
++         const struct util_format_description *tdesc = util_format_description(view->texture->base.format);
++         if (view->format != view->texture->base.format && util_format_has_depth(tdesc) && util_format_has_stencil(tdesc))
++            needs_view = true;
++      } else if (view->format != view->texture->base.format)
+          needs_view = true;
+ 
+       if (view->u.tex.first_layer > 0 || view->u.tex.first_level > 0)
