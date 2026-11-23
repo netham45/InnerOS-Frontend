@@ -67,6 +67,9 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #include "ps5wl_vulkan.h"
 #include "ps5log.h"
 #include "ps5wl_gpu_budget.h"
+#if PS5WL_PROCESS_ALLOC
+#include "ps5wl_alloc.h"
+#endif
 #include "ps5wl-keymap.h"
 #if !PS5WL_VIDEOOUT_ONLY
 #include <ps5wl_gpud.h>
@@ -79,6 +82,18 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #define PS5WL_MARK_CALLBACK(name) PS5_SAFETY_MARK_CALLBACK(name)
 #else
 #define PS5WL_MARK_CALLBACK(name) ((void)0)
+#endif
+
+#if defined(PS5WL_PS5) && PS5WL_PROCESS_ALLOC
+/* The default-off process allocator layer (gpu-server/alloc) counts only its
+ * cold paths; two log lines per run say whether the arena ever overflowed. */
+static void log_process_alloc(const char *when) {
+	struct ps5wl_alloc_stats st;
+	ps5wl_alloc_get_stats(&st);
+	ps5log("process allocator (%s): state=%d arena=%zu MiB fallback_size=%lu fallback_exhausted=%lu fallback_init=%lu misrouted=%lu",
+		when, st.state, st.arena_bytes >> 20, st.fallback_size, st.fallback_exhausted,
+		st.fallback_init, st.misrouted);
+}
 #endif
 
 /* For brevity's sake, struct members are annotated where they are used. */
@@ -2258,6 +2273,9 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 #endif
+#if defined(PS5WL_PS5) && PS5WL_PROCESS_ALLOC
+	log_process_alloc("start");
+#endif
 	struct wl_event_source *sigint = wl_event_loop_add_signal(loop, SIGINT,
 		terminate_display, &server);
 	struct wl_event_source *sigterm = wl_event_loop_add_signal(loop, SIGTERM,
@@ -2699,6 +2717,9 @@ setenv("WAYLAND_DISPLAY", socket, true);
 #endif
 #ifdef PS5WL_PS5
 	ps5log("wl_display_run returned; guest/core teardown pending");
+#if PS5WL_PROCESS_ALLOC
+	log_process_alloc("loop exit");
+#endif
 #endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
 	goto native_virgl_continue;

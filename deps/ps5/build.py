@@ -149,6 +149,34 @@ def zlib():
     run(['make', 'install'], binary)
 
 
+def mimalloc():
+    """Single-source static build (mimalloc's documented `static.c` recipe).
+
+    Executable-only: no mi_* symbol is exported. Only gpu-server/alloc/ps5wl_alloc.c
+    links it, and only for compositor builds with -Dprocess_alloc=true.
+    MI_TLS_PTHREAD keeps the default heap in a pthread key: the PS5 SDK uses
+    emulated TLS, whose first access per thread calls malloc, which with
+    --wrap=malloc would re-enter mimalloc before its TLS exists."""
+    src = source('mimalloc')
+    binary = BUILD / 'deps/mimalloc'
+    binary.mkdir(parents=True, exist_ok=True)
+    obj = binary / 'static.o'
+    library = PREFIX / 'lib/libmimalloc.a'
+    run(['prospero-clang', '-std=gnu11', '-O2', '-DNDEBUG', '-DMI_SECURE=0', '-DMI_TLS_PTHREAD',
+         '-DMI_SKIP_COLLECT_ON_EXIT', '-fPIC',
+         '-fvisibility=hidden', '-ftls-model=initial-exec', '-fno-builtin-malloc',
+         '-I', src / 'include', '-c', src / 'src/static.c', '-o', obj])
+    library.unlink(missing_ok=True)
+    run(['prospero-ar', 'rcs', library, obj])
+    run(['prospero-ranlib', library])
+    (PREFIX / 'include').mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src / 'include/mimalloc.h', PREFIX / 'include/mimalloc.h')
+    pc = PREFIX / 'lib/pkgconfig/mimalloc.pc'
+    pc.parent.mkdir(parents=True, exist_ok=True)
+    pc.write_text(f'prefix={PREFIX}\nName: mimalloc\nDescription: mimalloc 2.1.7 static, single-source build\n'
+                  f'Version: {PINS["mimalloc"]["version"]}\nLibs: -L${{prefix}}/lib -lmimalloc\nCflags: -I${{prefix}}/include\n')
+
+
 def epoll():
     src = source('epoll-shim')
     binary = BUILD / 'deps/epoll-shim'
@@ -167,6 +195,7 @@ def main():
         ('linux-input-event-codes', input_codes),
         ('libffi', ffi),
         ('zlib', zlib),
+        ('mimalloc', mimalloc),
         ('epoll-shim', epoll),
         ('wayland', lambda: meson('wayland', ['-Dscanner=false', '-Dtests=false', '-Ddocumentation=false', '-Dlibraries=true'])),
         ('wayland-protocols', lambda: meson('wayland-protocols', ['-Dtests=false'])),
@@ -186,7 +215,7 @@ def main():
     PREFIX.mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / 'deps/ps5/shim/include', PREFIX / 'include', dirs_exist_ok=True)
     scanner = ROOT / 'build/host/sysroot/bin/wayland-scanner'
-    if not scanner.is_file() and args.only not in ('libffi', 'epoll-shim'):
+    if not scanner.is_file() and args.only not in ('libffi', 'epoll-shim', 'mimalloc'):
         raise SystemExit('Build pinned host dependencies first: make deps-host (native wayland-scanner required)')
     ENV['PATH'] = str(scanner.parent) + os.pathsep + ENV['PATH']
     for name, build in tasks:

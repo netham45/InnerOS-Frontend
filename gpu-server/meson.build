@@ -166,6 +166,43 @@ if not meson.is_cross_build()
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: [inc, include_directories('vtest')], dependencies: threads))
+    if get_option('mimalloc_source') != ''
+      # Same single-source build and flags as deps/ps5/build.py (no mi_* export,
+      # default heap in a pthread key, no work at exit), plus the --wrap link the
+      # compositor payload uses: the test binary's malloc/free are the layer's,
+      # __real_malloc is glibc's.
+      mi_src = get_option('mimalloc_source')
+      mi_lib = static_library('mimalloc-host', mi_src / 'src/static.c',
+        c_args: ['-DNDEBUG', '-DMI_SECURE=0', '-DMI_TLS_PTHREAD', '-DMI_SKIP_COLLECT_ON_EXIT',
+                 '-fvisibility=hidden', '-ftls-model=initial-exec', '-fno-builtin-malloc'],
+        include_directories: include_directories(mi_src / 'include'),
+        override_options: ['warning_level=0'])
+      alloc_wrap = ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free',
+                    '-Wl,--wrap=memalign', '-Wl,--wrap=posix_memalign', '-Wl,--wrap=aligned_alloc',
+                    '-Wl,--wrap=malloc_usable_size']
+      alloc_test = executable('ps5wl-alloc-test',
+        ['tests/ps5wl-alloc.c', 'alloc/ps5wl_alloc.c', 'alloc/ps5wl_alloc_wrap.c'],
+        c_args: ['-fno-builtin'], include_directories: [include_directories('alloc'), include_directories(mi_src / 'include')],
+        link_with: mi_lib, link_args: alloc_wrap, dependencies: threads)
+      test('ps5wl-alloc-correct', alloc_test, args: ['correct'], timeout: 120)
+      test('ps5wl-alloc-exhaust', alloc_test, args: ['exhaust'], timeout: 120)
+      test('ps5wl-alloc-stress', alloc_test, args: ['stress', '8', '3'], timeout: 180, is_parallel: false)
+      # Same shim with its libc fallbacks redirected to a gate that a holder thread keeps
+      # locked for 1.5 s: hot-path threads must run through the stall.
+      stalled_names = ['malloc', 'calloc', 'realloc', 'free', 'memalign', 'posix_memalign',
+                       'aligned_alloc', 'malloc_usable_size']
+      stalled_args = ['-fno-builtin']
+      foreach n : stalled_names
+        stalled_args += '-D__real_' + n + '=stalled_' + n
+      endforeach
+      stalled_shim = static_library('ps5wl-alloc-stalled', 'alloc/ps5wl_alloc.c',
+        c_args: stalled_args, include_directories: [include_directories('alloc'), include_directories(mi_src / 'include')])
+      stall_test = executable('ps5wl-alloc-stall-test',
+        ['tests/ps5wl-alloc-stall.c', 'alloc/ps5wl_alloc_wrap.c'],
+        c_args: ['-fno-builtin'], include_directories: include_directories('alloc'),
+        link_with: [stalled_shim, mi_lib], link_args: alloc_wrap, dependencies: threads)
+      test('ps5wl-alloc-stall', stall_test, timeout: 60, is_parallel: false)
+    endif
   endif
   listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c', include_directories: inc)
   test('unix-listener', listener_test)

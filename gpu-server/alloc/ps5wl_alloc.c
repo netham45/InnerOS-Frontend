@@ -1,0 +1,261 @@
+/* ps5wl process allocator layer; see ps5wl_alloc.h for the contract. */
+#include "ps5wl_alloc.h"
+
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <mimalloc.h>
+
+/* Resolved by GNU ld --wrap to the libc allocator. */
+extern void *__real_malloc(size_t size);
+extern void *__real_calloc(size_t count, size_t size);
+extern void *__real_realloc(void *ptr, size_t size);
+extern void __real_free(void *ptr);
+extern void *__real_memalign(size_t alignment, size_t size);
+extern int __real_posix_memalign(void **out, size_t alignment, size_t size);
+extern void *__real_aligned_alloc(size_t alignment, size_t size);
+extern size_t __real_malloc_usable_size(void *ptr);
+
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+enum { ST_UNINIT = 0, ST_INITIALISING = 1, ST_READY = 2, ST_DISABLED = 3 };
+
+static _Atomic int state;
+static _Atomic size_t arena_request = (size_t)PS5WL_ALLOC_ARENA_MIB << 20;
+/* Written once by the initialising thread before the release store of ST_READY. */
+static uintptr_t arena_lo;
+static size_t arena_len;
+
+static _Atomic unsigned long n_fallback_size, n_fallback_exhausted, n_fallback_init, n_misrouted;
+
+static inline bool in_arena(const void *p) {
+	return (uintptr_t)p - arena_lo < arena_len;
+}
+
+static inline bool is_ready(void) {
+	return LIKELY(atomic_load_explicit(&state, memory_order_acquire) == ST_READY);
+}
+
+/* Runs on exactly one thread (the CAS winner). Nothing here calls malloc;
+ * anything libc or mimalloc allocates meanwhile is routed to the libc
+ * allocator because state is not READY yet. */
+static void init_arena(void) {
+	/* Explicit values shadow any MIMALLOC_* environment settings. */
+	mi_option_set(mi_option_purge_delay, -1);        /* never decommit/reset */
+	mi_option_set(mi_option_arena_reserve, 0);       /* never reserve a second arena */
+	mi_option_set_enabled(mi_option_limit_os_alloc, true); /* no OS memory for allocation */
+	mi_option_set(mi_option_reserve_os_memory, 0);
+	mi_option_set(mi_option_reserve_huge_os_pages, 0);
+	mi_option_set_enabled(mi_option_allow_large_os_pages, false);
+	mi_option_set(mi_option_use_numa_nodes, 1);
+	mi_option_set_enabled(mi_option_show_errors, false);
+	mi_option_set_enabled(mi_option_show_stats, false);
+	mi_option_set_enabled(mi_option_verbose, false);
+	mi_option_set_enabled(mi_option_destroy_on_exit, false);
+	mi_process_init();
+
+	mi_arena_id_t id = 0;
+	size_t bytes = atomic_load_explicit(&arena_request, memory_order_relaxed);
+	/* commit=false: the arena is address space; slices are committed on first use. */
+	size_t area = 0;
+	void *start = NULL;
+	if (mi_reserve_os_memory_ex(bytes, false, false, false, &id) == 0)
+		start = mi_arena_area(id, &area);
+	if (!start || !area) {
+		atomic_store_explicit(&state, ST_DISABLED, memory_order_release);
+		return;
+	}
+	arena_lo = (uintptr_t)start;
+	arena_len = area;
+	atomic_store_explicit(&state, ST_READY, memory_order_release);
+}
+
+/* True when the arena can be used for this call; first caller initialises. */
+static bool ready_or_init(void) {
+	int s = atomic_load_explicit(&state, memory_order_acquire);
+	if (LIKELY(s == ST_READY)) return true;
+	if (s == ST_UNINIT) {
+		int expected = ST_UNINIT;
+		if (atomic_compare_exchange_strong_explicit(&state, &expected, ST_INITIALISING,
+		        memory_order_acq_rel, memory_order_acquire)) {
+			init_arena();
+			return atomic_load_explicit(&state, memory_order_acquire) == ST_READY;
+		}
+	}
+	atomic_fetch_add_explicit(&n_fallback_init, 1, memory_order_relaxed);
+	return false;
+}
+
+static inline void *checked(void *p) {
+	if (UNLIKELY(!in_arena(p))) {
+		/* Impossible with limit_os_alloc and no extra arena; never hand out a
+		 * pointer that free() could not route back. */
+		atomic_fetch_add_explicit(&n_misrouted, 1, memory_order_relaxed);
+		mi_free(p);
+		return NULL;
+	}
+	return p;
+}
+
+static inline bool alignment_served(size_t alignment) {
+	return alignment <= PS5WL_ALLOC_MAX_ALIGN && alignment && (alignment & (alignment - 1)) == 0;
+}
+
+int ps5wl_alloc_configure(size_t arena_bytes) {
+	if (!arena_bytes || atomic_load_explicit(&state, memory_order_acquire) != ST_UNINIT)
+		return -1;
+	atomic_store_explicit(&arena_request, arena_bytes, memory_order_relaxed);
+	/* If initialisation began meanwhile it may have read the old size. */
+	return atomic_load_explicit(&state, memory_order_acquire) == ST_UNINIT ? 0 : -1;
+}
+
+int ps5wl_alloc_owns(const void *p) {
+	return is_ready() && in_arena(p);
+}
+
+void ps5wl_alloc_get_stats(struct ps5wl_alloc_stats *out) {
+	out->state = atomic_load_explicit(&state, memory_order_acquire);
+	out->arena_bytes = out->state == ST_READY ? arena_len : 0;
+	out->fallback_size = atomic_load_explicit(&n_fallback_size, memory_order_relaxed);
+	out->fallback_exhausted = atomic_load_explicit(&n_fallback_exhausted, memory_order_relaxed);
+	out->fallback_init = atomic_load_explicit(&n_fallback_init, memory_order_relaxed);
+	out->misrouted = atomic_load_explicit(&n_misrouted, memory_order_relaxed);
+}
+
+void *ps5wl_malloc(size_t size) {
+	if (LIKELY(size <= PS5WL_ALLOC_MAX_SERVED)) {
+		if (ready_or_init()) {
+			void *p = mi_malloc(size);
+			if (LIKELY(p != NULL)) {
+				p = checked(p);
+				if (LIKELY(p != NULL)) return p;
+			}
+			atomic_fetch_add_explicit(&n_fallback_exhausted, 1, memory_order_relaxed);
+		}
+	} else {
+		atomic_fetch_add_explicit(&n_fallback_size, 1, memory_order_relaxed);
+	}
+	return __real_malloc(size);
+}
+
+void *ps5wl_calloc(size_t count, size_t size) {
+	/* A product that overflows size_t is rejected by the libc calloc. */
+	if (LIKELY(count == 0 || size <= PS5WL_ALLOC_MAX_SERVED / count)) {
+		if (ready_or_init()) {
+			void *p = mi_calloc(count, size);
+			if (LIKELY(p != NULL)) {
+				p = checked(p);
+				if (LIKELY(p != NULL)) return p;
+			}
+			atomic_fetch_add_explicit(&n_fallback_exhausted, 1, memory_order_relaxed);
+		}
+	} else {
+		atomic_fetch_add_explicit(&n_fallback_size, 1, memory_order_relaxed);
+	}
+	return __real_calloc(count, size);
+}
+
+void ps5wl_free(void *ptr) {
+	if (!ptr) return;
+	if (is_ready() && in_arena(ptr)) {
+		mi_free(ptr);
+		return;
+	}
+	__real_free(ptr);
+}
+
+size_t ps5wl_malloc_usable_size(void *ptr) {
+	if (!ptr) return 0;
+	if (is_ready() && in_arena(ptr)) return mi_usable_size(ptr);
+	return __real_malloc_usable_size(ptr);
+}
+
+void *ps5wl_realloc(void *ptr, size_t size) {
+	if (!ptr) return ps5wl_malloc(size);
+	if (!(is_ready() && in_arena(ptr))) return __real_realloc(ptr, size);
+	/* realloc(ptr, 0) frees and returns NULL on this platform's libc
+	 * (compositor/src/backend/ps5/alloc_site.c relies on that); match it. */
+	if (size == 0) {
+		mi_free(ptr);
+		return NULL;
+	}
+	if (size <= PS5WL_ALLOC_MAX_SERVED) {
+		void *q = mi_realloc(ptr, size);
+		if (LIKELY(q != NULL)) {
+			if (LIKELY(in_arena(q))) return q;
+			/* Impossible (see checked()); q holds the data, move it to libc. */
+			atomic_fetch_add_explicit(&n_misrouted, 1, memory_order_relaxed);
+			void *r = __real_malloc(size);
+			if (r) memcpy(r, q, size);
+			mi_free(q);
+			return r;
+		}
+		atomic_fetch_add_explicit(&n_fallback_exhausted, 1, memory_order_relaxed);
+	} else {
+		atomic_fetch_add_explicit(&n_fallback_size, 1, memory_order_relaxed);
+	}
+	/* Move to libc; on failure ptr stays valid, as realloc requires. */
+	void *q = __real_malloc(size);
+	if (!q) return NULL;
+	size_t old = mi_usable_size(ptr);
+	memcpy(q, ptr, old < size ? old : size);
+	mi_free(ptr);
+	return q;
+}
+
+void *ps5wl_memalign(size_t alignment, size_t size) {
+	if (alignment_served(alignment) && size <= PS5WL_ALLOC_MAX_SERVED) {
+		if (ready_or_init()) {
+			void *p = mi_malloc_aligned(size, alignment);
+			if (LIKELY(p != NULL)) {
+				p = checked(p);
+				if (LIKELY(p != NULL)) return p;
+			}
+			atomic_fetch_add_explicit(&n_fallback_exhausted, 1, memory_order_relaxed);
+		}
+	} else {
+		atomic_fetch_add_explicit(&n_fallback_size, 1, memory_order_relaxed);
+	}
+	return __real_memalign(alignment, size);
+}
+
+void *ps5wl_aligned_alloc(size_t alignment, size_t size) {
+	if (alignment_served(alignment) && size <= PS5WL_ALLOC_MAX_SERVED) {
+		if (ready_or_init()) {
+			void *p = mi_malloc_aligned(size, alignment);
+			if (LIKELY(p != NULL)) {
+				p = checked(p);
+				if (LIKELY(p != NULL)) return p;
+			}
+			atomic_fetch_add_explicit(&n_fallback_exhausted, 1, memory_order_relaxed);
+		}
+	} else {
+		atomic_fetch_add_explicit(&n_fallback_size, 1, memory_order_relaxed);
+	}
+	return __real_aligned_alloc(alignment, size);
+}
+
+int ps5wl_posix_memalign(void **out, size_t alignment, size_t size) {
+	/* Argument validation (EINVAL) is the libc allocator's job. */
+	if (alignment_served(alignment) && (alignment % sizeof(void *)) == 0 &&
+	    size <= PS5WL_ALLOC_MAX_SERVED) {
+		if (ready_or_init()) {
+			void *p = mi_malloc_aligned(size, alignment);
+			if (LIKELY(p != NULL)) {
+				p = checked(p);
+				if (LIKELY(p != NULL)) {
+					*out = p;
+					return 0;
+				}
+			}
+			atomic_fetch_add_explicit(&n_fallback_exhausted, 1, memory_order_relaxed);
+		}
+	} else {
+		atomic_fetch_add_explicit(&n_fallback_size, 1, memory_order_relaxed);
+	}
+	return __real_posix_memalign(out, alignment, size);
+}

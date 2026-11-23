@@ -122,6 +122,16 @@ if [[ $MODE == ps5 ]]; then
     [[ ${PS5WL_ALLOC_SITE_PROFILE:-false} == false || ${PS5WL_ALLOC_SITE_PROFILE:-false} == true ]] ||
         { echo 'PS5WL_ALLOC_SITE_PROFILE must be false or true' >&2; exit 2; }
     args+=("-Dalloc_site_profile=${PS5WL_ALLOC_SITE_PROFILE:-false}")
+    [[ ${PS5WL_PROCESS_ALLOC:-false} == false || ${PS5WL_PROCESS_ALLOC:-false} == true ]] ||
+        { echo 'PS5WL_PROCESS_ALLOC must be false or true' >&2; exit 2; }
+    [[ ${PS5WL_PROCESS_ALLOC_ARENA_MIB:-1024} =~ ^[0-9]+$ ]] ||
+        { echo 'PS5WL_PROCESS_ALLOC_ARENA_MIB must be an integer (MiB)' >&2; exit 2; }
+    if [[ ${PS5WL_PROCESS_ALLOC:-false} == true && ! -f "$PREFIX/lib/pkgconfig/mimalloc.pc" ]]; then
+        echo "Missing pinned mimalloc ($PREFIX); run deps/ps5/build.sh --only mimalloc first." >&2
+        exit 1
+    fi
+    # explicit: Meson retains omitted prior options
+    args+=("-Dprocess_alloc=${PS5WL_PROCESS_ALLOC:-false}" "-Dprocess_alloc_arena_mib=${PS5WL_PROCESS_ALLOC_ARENA_MIB:-1024}")
     args+=("-Dinput_correlation=${PS5WL_INPUT_CORRELATION:-false}")
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
     args+=("-Dzc_trace=${PS5WL_ZC_TRACE:-false}")

@@ -1168,3 +1168,105 @@ host-pointer import (`radv_ps5_buffer_from_ptr`, every Venus host-visible alloca
 ("radv/ps5: sparse bind ... failed"). RADV has no fd import either. Fix: `ps5wl_venus_physical_of()` (the pool knows each chunk's address and
 physical base) and Mesa patch 0016, which makes `from_ptr` ask for it (dlsym, like the budget and scanout hooks) and record it. Memory that
 is not pool memory (the SHM fallback) stays unbindable. Not yet exercised on the console.
+
+## Process allocator layer (default off; `-Dprocess_alloc=true`)
+
+Motive (R24, 2625.8 s): a gpud worker held `virgl_lock` for 3.1 s blocked in a kernel wait inside the SDK allocator (jemalloc in
+libSceLibcInternal), called from libgallium (`_mesa_glsl_parse -> ralloc_size -> malloc`); the holder of the allocator lock is unknown.
+The layer makes the EXECUTABLE's malloc family independent of that allocator on hot paths. **It does not cover the Mesa DSOs**; the
+R24 blocked call site itself is inside libgallium and stays on the SDK allocator until the DSOs are routed (see "DSO side").
+
+### Design
+- `gpu-server/alloc/ps5wl_alloc.{h,c}` over mimalloc 2.1.7 (pinned in `deps/versions.lock.json`; `deps/ps5/build.py mimalloc` builds
+  mimalloc's single-source `static.c` into `build/ps5/sysroot/lib/libmimalloc.a` + `mimalloc.pc`; nothing else links it).
+- ONE arena (`mi_reserve_os_memory_ex`, default 1 GiB virtual, `commit=false`: demand-committed) with `limit_os_alloc=1`,
+  `arena_reserve=0` (no second arena), `purge_delay=-1` (no decommit/reset). A warmed process makes no mmap/munmap/madvise/mprotect
+  for allocation. Only per-thread mimalloc metadata (one page) is still mmapped, at the first allocation of a new thread.
+  Memory is never returned to the OS (RSS = high-water).
+- Served from the arena: size <= 8 MiB and alignment <= 1 MiB. Larger requests and arena exhaustion go to `__real_*` (GNU ld
+  `--wrap`, the `alloc_site.c` mechanism). `ps5wl_alloc_stats` counts those cold paths; the compositor logs them at start and at loop exit.
+- free/realloc/usable_size route by ADDRESS (`p - arena_lo < arena_len`); a pointer outside is a libc pointer (`strdup`, libc
+  internals, DSOs, over-limit blocks) and goes to the `__real_*` function. A realloc that outgrows the arena or limit moves the block
+  to libc (data preserved); a libc block never moves back. `realloc(p,0)` frees and returns NULL (what this platform's libc does).
+  `malloc(1..8)` is 8-byte aligned (mimalloc's smallest class; the SDK allocator's tiny class is too); everything larger is 16.
+- Lazy init without malloc: state UNINIT/INITIALISING/READY/DISABLED with one CAS winner. While INITIALISING (another thread, or
+  recursion from libc/mimalloc start-up) calls are served by libc, which stays correct because routing is by address. Init failure
+  disables the layer (all libc).
+- TLS: the SDK uses emulated TLS and the payload already contains the statically linked `__emutls_get_address` (weak, calls
+  `malloc`). With `--wrap` that re-enters the allocator from inside a thread's first TLS access, so mimalloc is built with
+  `MI_TLS_PTHREAD` (default heap in a pthread key; its only remaining TLS use is the message-printing guard, off). Reproduced on host
+  (clang `-femulated-tls -static-libgcc`, no `MI_TLS_PTHREAD`): the test segfaults; with it, passes.
+- Knobs: meson `process_alloc` / `process_alloc_arena_mib` (compositor), `PS5WL_PROCESS_ALLOC=true`,
+  `PS5WL_PROCESS_ALLOC_ARENA_MIB`, launcher `make ps5wl-install-desktop.elf PROCESS_ALLOC=1 [PROCESS_ALLOC_ARENA_MIB=n]`. Mutually exclusive
+  with `alloc_site_profile` (both wrap malloc/free). Not enabled in any installer. mimalloc hands the arena out in 32 MiB blocks and every
+  allocating thread owns at least one: size the arena for (threads + live large blocks) * 32 MiB; overflow only falls back to libc.
+
+### Host verification (`gpu-server/tests/ps5wl-alloc*.c`, meson option `mimalloc_source`)
+`meson setup build/gpud/host-alloc gpu-server -Dvkr_source=<virgl src> -Dmimalloc_source=build/host/sources/mimalloc-2.1.7 --buildtype=release`
+then `meson test`: `ps5wl-alloc-correct` (alignment, calloc, realloc grow/shrink/move, cross-thread free, blocks outliving their thread,
+glibc-internal foreign pointers from strdup/realpath/getline, pre-main allocation), `-exhaust` (128 MiB arena overflows to libc and
+recovers), `-stress`, `-stall` (the shim with its libc fallbacks behind a gate held 1.5 s: 8 workers ran 23 M ops with worst op 0.31 ms
+and made zero libc calls; a 9 MiB request waited the whole stall). Mutations (always-in-arena, never-in-arena, lower-bound-only, free
+ignoring range) all fail the correctness test. Stress, 8 mixed-size workers (24..8 MiB) + 1 thread looping 9-24 MiB malloc/free, 3 s per
+implementation, WSL2 24 CPUs, gcc -O3, glibc 2.39, ns, includes an ~18 ns timer pair (3 runs agree within ~10%):
+
+| | glibc malloc | layer malloc | glibc free | layer free |
+|---|---|---|---|---|
+| p50 | 64 | 37-45 | 92 | 82 |
+| p99 | 3.4 k | 0.66-0.68 k | 9.0-9.3 k | 0.35 k |
+| p99.9 | 18.2-18.8 k | 1.3-1.4 k | 58 k | 0.67 k |
+| p99.99 | 46-48 k | 12.4-12.9 k | 133 k | 12.1-12.5 k |
+| max | 0.45-0.66 ms | 0.51-0.75 ms | 0.6-2.0 ms | 0.32-0.50 ms |
+| ops/s (workers) | 16.3 M | 40-42 M | | |
+
+The maxima are host scheduling/first-commit noise, not allocator waits. The large thread: glibc run malloc max 0.1-0.3 ms, free max 1.8-2.2 ms;
+layer run 0.05-0.15 ms / 0.02-0.14 ms (it no longer shares libc arenas with the workers). 16 workers: p99.99 71 k/224 k (glibc) vs 17.5 k/16.4 k.
+
+### Cross-link
+Session cross build of the compositor (`compositor/build.sh ps5` flow, scratch output dir) links with the option off and on. On: 162/1152/392/196
+wrapped malloc/free/calloc/realloc call sites in the ELF, no `mi_*` in `.dynsym`, `ps5wl_{malloc,calloc,realloc,free,memalign,posix_memalign,
+aligned_alloc,malloc_usable_size}` exported (for the DSO wrap). New imports vs off: `aligned_alloc memalign posix_memalign malloc_usable_size
+environ wcslen`; the four allocator ones exist in the SDK's libSceLibcInternal stub. The SDK runtime in crt1 (`__rtld_*`, `so_open`, `sprx_open`)
+calls libc through its own bound pointers and is not wrapped; its allocations are internal to it.
+
+### Ownership between the executable and the Mesa DSOs
+Rule: every free/realloc/usable_size reached through the wrap is address-routed, so the only fatal case is a NON-wrapped caller
+(a Mesa DSO, libc itself, a Sony module) freeing or reallocating a pointer from the arena. Audited crossings (libgallium, libEGL, libGL,
+libvulkan/RADV are the DSOs; static in the executable: compositor, wlroots, wayland, pixman, xkbcommon, pulse, libdrm, libepoxy, gpud with
+vrend/vkr):
+- Vulkan: `pAllocator` is NULL everywhere (Venus protocol decode sets `args->pAllocator = NULL`; wlroots passes none), so no allocation
+  callback into either side. Arrays/structs the driver fills (`vkEnumerate*`, `vkGet*`, pNext chains, vkr decoder temp pool) are
+  caller-allocated by the executable and only written. Host-image-copy `pData` and `VkImportMemoryHostPointerInfoEXT` pointers are
+  loaned: shmem or the direct pool (`ps5wl_venus_alloc`), never the heap.
+- GL/EGL via epoxy: strings are static, buffers (`glGet*InfoLog`, read-back) caller-owned, `glShaderSource`/`glBufferData` copy,
+  mapped pointers belong to the driver. `glDebugMessageCallback(vrend_debug_cb)` receives driver-owned text and frees nothing.
+- Exported payload symbols called by the DSOs (`ps5wl_gpu_budget_reserve/release`, `ps5wl_venus_alloc/free/ready/physical_of`,
+  `ps5wl_scanout_wanted`) take scalars or a DSO-owned `struct ps5wl_venus_allocation` (the DSO `CALLOC_STRUCT`s it, the executable fills it).
+- DSO exports called by the executable: `ps5wl_mesa_scanout_release(ticket)`: the ticket is allocated by Mesa and only Mesa frees it;
+  the executable's own `ps5wl_gpud_scanout_ticket` is malloc/free on the executable side.
+- Strings: `strdup` in vkr (`instance_name`), `asprintf`, `realpath(NULL)` come from libc and are libc pointers; the executable frees
+  them through the wrap, which routes them to libc. `setenv` copies inside libc; `dlopen` copies its path.
+- libc functions that take a caller heap buffer and realloc/free it internally would break: `getline/getdelim` (the SDK has none; the
+  executable uses `deps/ps5/shim/getline.c`, which reallocs through the wrap), `reallocarray`/`valloc` (not wrapped: none used; a
+  grep of gpu-server, compositor and the shims finds no `posix_memalign/aligned_alloc/memalign/valloc/reallocarray` caller).
+- Sony modules imported (`sceAudioOut*, scePad*, sceKeyboard*, sceMouse*, sceNet*, sceKernel*`): handle/buffer APIs, no allocator
+  callbacks, no ownership transfer of executable memory.
+No transfer exists today. A Mesa DSO still allocates with, and frees to, the SDK allocator, so mixing never occurs.
+
+### DSO side (to route Mesa through the layer; `deps/mesa` is unchanged)
+1. A DSO set built like `--profile-dso-alloc` (separate prefix, only installed beside a matching `-Dprocess_alloc=true` payload): every
+   DSO that can free memory handed out by the layer (libgallium, libEGL, libGL, libvulkan, and any static libc++/ralloc user inside them) links
+   `-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=memalign,--wrap=posix_memalign,--wrap=aligned_alloc,--wrap=malloc_usable_size`
+   with `__wrap_X(...) { return ps5wl_X(...); }` for all eight and the extern `ps5wl_X` resolved at load from the executable's `.dynsym`
+   (the payload already exports them under the option; `ps5wl_alloc_site_dso_event` is the precedent). No `__real_*` is needed in the DSO:
+   `ps5wl_*` forwards over-limit, exhausted and foreign requests to the SDK allocator.
+2. All-or-none: once the DSOs call `ps5wl_*`, their frees are address-routed too; a DSO left unwrapped that frees a layer pointer crashes in jemalloc.
+3. The exe/DSO pair must be built together; a wrapped DSO against an executable without the exports fails to load.
+
+### Open risks (only a console run can prove)
+- Whether the stall holder is an executable thread or a DSO thread: the exe-only layer cannot help the latter. Run the stall sampler first.
+- PS5 kernel behaviour for a 1 GiB `PROT_NONE` anonymous mapping + `mprotect` commit in 64 KiB-multiple ranges at 32 MiB alignment, the
+  per-thread one-page mmap, the SDK `sysconf(_SC_PAGESIZE)`, `arc4random_buf`/pthread keys inside start-up, and flexible-memory accounting
+  of the reservation; any refusal disables the layer (init fails closed to libc) but a crash inside start-up would not.
+- Arena sizing against the real thread count (watch `fallback_exhausted` in the two log lines); RSS never shrinks.
+- Latencies above are a host with glibc; the console's SDK allocator and kernel costs are not measured.

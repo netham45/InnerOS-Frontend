@@ -12,3 +12,5 @@ option('phase_hist', type: 'boolean', value: false,
        description: 'Host test of the default-off gpud phase histograms (also forces the slow-request stage clock on)')
 option('log_fwd', type: 'boolean', value: false,
        description: 'Host test of the default-off gpud diagnostics (stderr forwarder, res-share/res-shape census, post-mortem, refusal lines)')
+option('mimalloc_source', type: 'string', value: '',
+       description: 'Pinned mimalloc 2.1.7 source tree (build/host/sources/mimalloc-2.1.7); enables the host ps5wl-alloc tests of the default-off process allocator layer')
