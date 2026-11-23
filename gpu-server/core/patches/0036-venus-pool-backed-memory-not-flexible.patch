@@ -1,0 +1,35 @@
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c	2026-11-23 05:29:14.283143241 -0700
+@@ -565,6 +565,13 @@
+    mem->memory_type_index = mem_type_index;
+    mem->quota_ctx = quota_ctx;
+    mem->imported = import_shm_fd >= 0;
++#ifdef PS5WL_PS5
++   if (quota_ctx && direct) {
++      /* Pool pages are not flexible memory: hand the window charge back, keep the context quota. */
++      gpud_memory_budget_refund(quota_ctx, quota_bytes);
++      mem->budget_refunded = true;
++   }
++#endif
+ }
+ 
+ static void
+@@ -700,7 +707,7 @@
+ #ifdef PS5WL_PS5
+                     || mem->direct != NULL
+ #endif
+-                    , mem->allocation_size);
++                    , mem->allocation_size, !mem->budget_refunded);
+ }
+ 
+ bool
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h	2026-11-23 05:29:14.283143241 -0700
+@@ -50,6 +50,7 @@
+    uint32_t memory_type_index;
+    uint32_t quota_ctx;             /* context whose host quota holds this allocation, 0 = none (an imported object is charged to its creator) */
+    bool imported;                  /* the pages belong to a resource of another context (S1): never exported again */
++   bool budget_refunded;           /* backed by the direct pool: the flexible-window charge was handed back (gpud_memory_budget_refund) */
+ 
+    bool exported;
+ };

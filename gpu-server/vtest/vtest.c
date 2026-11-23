@@ -128,6 +128,18 @@ static void ps5log(const char *fmt, ...)
 #endif
 #if PS5WL_GPUD_LOG_FWD
 #include "gpud_tsprobe.h"
+#if !defined(PS5WL_PS5)
+#include <stdarg.h>
+/* Native hosts have no ps5log: the log-forwarding diagnostics (refusal / transfer / post-mortem lines) print to stderr. */
+__attribute__((weak)) void ps5log(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+#endif
 #endif
 #ifndef PS5WL_GPUD_CAPTURE_DEFAULT
 #define PS5WL_GPUD_CAPTURE_DEFAULT 0
@@ -4514,6 +4526,10 @@ static void *client_main(void *opaque)
     free(payload);
 #ifdef PS5WL_GPUD
     size_t backing_live = 0, backing_total = 0;
+    /* Only a connection with a virgl context has anything to count; virgl_begin() binds the vrend context, which a host
+     * gpud has not created yet when a probe connected and left before the first real client (assertion "Failed to switch
+     * GL context" killed the server). */
+    if (c->virgl_ctx) {
     virgl_begin();
     for (struct virgl_ref *ref = c->virgl_refs; ref; ref = ref->next)
         if (ref->resource->backing_attached) {
@@ -4525,6 +4541,7 @@ static void *client_main(void *opaque)
         }
     backing_total = virgl_backing_bytes;
     virgl_end();
+    }
 #ifdef PS5WL_PS5
     if (backing_live) record_exit = true;
     unsigned pending_count, waiting_count;

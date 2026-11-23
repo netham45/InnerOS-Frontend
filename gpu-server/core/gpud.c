@@ -25,8 +25,8 @@
 #include "ps5log.h"
 #endif
 
-struct resource { uint32_t id; uint64_t blob, shm_bytes, mapped_shm_bytes; bool imported; struct resource *next; };
-struct context { uint32_t id; uint64_t host_bytes, device_bytes; unsigned allocations, callbacks; struct resource *resources; gpud_retire_fn retire; void *opaque; struct context *next; };
+struct resource { uint32_t id; uint64_t blob, shm_bytes, mapped_shm_bytes, budget_bytes; bool imported; struct resource *next; };
+struct context { uint32_t id; uint64_t host_bytes, device_bytes, budget_bytes; unsigned allocations, callbacks; struct resource *resources; gpud_retire_fn retire; void *opaque; struct context *next; };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t callbacks_idle = PTHREAD_COND_INITIALIZER;
@@ -130,6 +130,7 @@ bool gpud_memory_reserve(uint32_t id, bool host, uint64_t bytes)
             *used += bytes; c->allocations++; ok = true;
             if (host) {
                 memory_totals.host_charged += bytes;
+                c->budget_bytes += bytes;       /* PS5: charged to the flexible window above, until a refund */
                 gpud_memory_peaks_locked();
             }
         } else {
@@ -149,7 +150,7 @@ bool gpud_memory_reserve(uint32_t id, bool host, uint64_t bytes)
 #endif
     return ok;
 }
-void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes)
+void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes, bool budget_charged)
 {
     bool release_budget = false;
     pthread_mutex_lock(&cb_lock);
@@ -161,6 +162,7 @@ void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes)
             for (struct resource *r = c->resources; r; r = r->next) {
                 if (r->blob == blob && !r->shm_bytes) {
                     r->shm_bytes = bytes;
+                    r->budget_bytes = budget_charged ? bytes : 0;   /* the resource now holds the flexible charge, if any */
                     r->mapped_shm_bytes = bytes;
                     memory_totals.owned_shm_mapped += bytes;
                     gpud_memory_peaks_locked();
@@ -171,8 +173,9 @@ void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes)
         }
         uint64_t *used = host ? &c->host_bytes : &c->device_bytes;
         *used -= bytes; c->allocations--;
-        release_budget = host;
+        release_budget = host && budget_charged;
         if (host) memory_totals.host_charged -= bytes;
+        if (release_budget) c->budget_bytes -= bytes;
         break;
     }
     pthread_mutex_unlock(&cb_lock);
@@ -181,9 +184,32 @@ void gpud_memory_free(uint32_t id, uint64_t blob, bool host, uint64_t bytes)
         ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, bytes);
 #endif
 }
+void gpud_memory_release_ex(uint32_t id, bool host, uint64_t bytes, bool budget_charged)
+{
+    gpud_memory_free(id, 0, host, bytes, budget_charged);
+}
 void gpud_memory_release(uint32_t id, bool host, uint64_t bytes)
 {
-    gpud_memory_free(id, 0, host, bytes);
+    gpud_memory_release_ex(id, host, bytes, true);
+}
+/* A host-visible allocation that landed on the direct pool occupies memory the pool already reserved; it does not hold
+ * flexible pages.  vkAllocateMemory reserves before the backing is known, so the flexible-window charge is handed back
+ * here once the backing is the pool (the quota charge stays).  Without this the 409 MiB window capped ALL Venus
+ * host-visible memory, pool included. */
+void gpud_memory_budget_refund(uint32_t id, uint64_t bytes)
+{
+    bool refund = false;
+    pthread_mutex_lock(&cb_lock);
+    for (struct context *c = contexts; c; c = c->next) if (c->id == id) {
+        if (c->budget_bytes >= bytes) { c->budget_bytes -= bytes; refund = true; }
+        break;
+    }
+    pthread_mutex_unlock(&cb_lock);
+#ifdef PS5WL_PS5
+    if (refund) ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_SHM, bytes);
+#else
+    (void)refund;
+#endif
 }
 static void retire(uint32_t id, uint32_t ring, uint64_t fence)
 {
@@ -287,7 +313,7 @@ void gpud_core_context_destroy(uint32_t id)
         }
         memory_totals.host_charged -= c->host_bytes;
 #ifdef PS5WL_PS5
-        uint64_t release_host_budget = c->host_bytes;
+        uint64_t release_host_budget = c->budget_bytes;
 #endif
         struct gpud_core_memory_snapshot remaining = memory_totals;
         char message[512];
@@ -373,6 +399,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     } else {
         entry->id = res; entry->blob = blob;
         entry->shm_bytes = entry->mapped_shm_bytes = blob ? 0 : size;
+        entry->budget_bytes = blob ? 0 : size;       /* a guest SHM blob is flexible memory */
         pthread_mutex_lock(&cb_lock);
         entry->next = c->resources; c->resources = entry;
         memory_totals.owned_shm_mapped += entry->mapped_shm_bytes;
@@ -453,7 +480,7 @@ bool gpud_core_unref(uint32_t ctx, uint32_t res)
     pthread_mutex_unlock(&cb_lock);
     const bool found = entry != NULL;
     if (entry) {
-        if (entry->shm_bytes) gpud_memory_release(ctx, true, entry->shm_bytes);
+        if (entry->shm_bytes) gpud_memory_release_ex(ctx, true, entry->shm_bytes, entry->budget_bytes != 0);
         free(entry);
     }
     pthread_mutex_unlock(&lock);
