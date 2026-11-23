@@ -17,6 +17,8 @@
 #include "ps5wl_gpud.h"
 #include "thread_profile.h"
 #include "gpud_core.h"
+#include "gpud_worker_watch.h"
+#include <sys/ioctl.h>
 #include "ps5wl_gpu_trace_writer.h"
 #ifdef PS5WL_PS5
 #include "ps5_venus_pool.h"
@@ -390,6 +392,7 @@ struct gpud_worker_watch {
     atomic_int fd;
     atomic_uint phase, cmd, ctx;
     atomic_uint_fast64_t phase_ms, reported_ms;
+    struct gpud_pending_watch pending;           /* watchdog thread only */
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && defined(PS5WL_GPUD)
     struct gpud_submit_pc_slot submit_pc;
 #endif
@@ -1564,6 +1567,19 @@ static void gpud_watch_workers(void)
         gpud_submit_pc_tick(&watch->submit_pc, now);
 #endif
         unsigned phase = atomic_load(&watch->phase);
+        if (phase == GPUD_WORKER_POLL) {
+            /* Idle worker: bytes queued on its socket for seconds = a reader that does not read; an empty socket
+             * while the peer waits = the request never arrived (see gpud_worker_watch.h). */
+            int queued = 0, fd = atomic_load(&watch->fd);
+            if (fd < 0 || ioctl(fd, FIONREAD, &queued)) queued = 0;
+            uint64_t polled = atomic_load(&watch->phase_ms);
+            if (gpud_pending_tick(&watch->pending, now, polled, queued))
+                ps5log("gpud vtest worker not reading fd=%d ctx=%u last_cmd=%u queued_bytes=%d pending_ms=%llu poll_age_ms=%llu",
+                       fd, atomic_load(&watch->ctx), atomic_load(&watch->cmd), queued,
+                       (unsigned long long)(now - watch->pending.pending_since_ms),
+                       (unsigned long long)(now - polled));
+            continue;
+        }
         if (phase < GPUD_WORKER_RECV || phase > GPUD_WORKER_TEARDOWN) continue;
         uint64_t started = atomic_load(&watch->phase_ms);
         uint64_t reported = atomic_load(&watch->reported_ms);
