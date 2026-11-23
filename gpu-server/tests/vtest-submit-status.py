@@ -79,6 +79,20 @@ def run(exe):
             # that context. This is not a transport failure.
             submit(a, [0])
             check('poisoned renderer context reports failure, not false success', status(a) != 0)
+            # A rejected batch must not strand its waiter: a fenced SUBMIT2 that the decoder rejects signals its sync point
+            # (the context is dead after the decode error; the guest's fence for it would otherwise never complete and the app hangs forever).
+            SYNC_CREATE, SYNC_WAIT = 19, 23
+            a.send(SYNC_CREATE, [0, 0])
+            sync_id, = a.recv(SYNC_CREATE, 1)
+            words = [0]      # a legal NOP: rejected only because the context is dead
+            a.send(SUBMIT2, [1, 1, 9, len(words), 9 + len(words), 1, 0, 0, 0] + words + [sync_id, 1, 0])
+            a.send(SYNC_WAIT, [0, 0xffffffff, sync_id, 1, 0])   # no timeout: only the sync point wakes it
+            a.recv(SYNC_WAIT, 0)
+            fd = a.recv_fd()
+            import select
+            ready = select.select([fd], [], [], 3)[0]
+            os.close(fd)
+            check('a rejected fenced submit still signals its sync point (no hang)', bool(ready))
             # A fence-only (no decoder words) SUBMIT2 still starts a new
             # per-client status; it cannot replay a prior decode failure.
             submit(a, [])

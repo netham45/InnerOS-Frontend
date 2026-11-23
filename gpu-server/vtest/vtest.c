@@ -3613,6 +3613,17 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                                     (uint32_t)-(int64_t)renderer_rc : (uint32_t)renderer_rc;
             sync_trace("virgl submit2 rejected ctx=%u words=%u renderer_rc=%d status=%u",
                        c->virgl_ctx, b[2], renderer_rc, c->last_submit_status);
+            /* The rejected batch will never run, so no fence of it will ever retire: signal its sync points now.  Whoever
+             * waits on them (the guest's fence for this submission) wakes up and finds the error in the next status query
+             * instead of waiting forever on a context that is dead (a vrend context error leaves every later submission
+             * rejected; the R20 Superposition freeze and every dEQP case after a shader compile error waited exactly so). */
+            pthread_mutex_lock(&c->mutex);
+            for (uint32_t j = 0; j < b[4]; j++) {
+                const uint32_t *sp = &p[b[3] + j * 3];
+                if (valid_sync(c, sp[0]) && c->syncs[sp[0]].value < u64(sp + 1)) c->syncs[sp[0]].value = u64(sp + 1);
+            }
+            check_waits(c);
+            pthread_mutex_unlock(&c->mutex);
             return true;
         }
         bool ok = true;
