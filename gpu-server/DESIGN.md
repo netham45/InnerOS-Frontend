@@ -511,9 +511,15 @@ A virgl connection's references to resources are found by id through the connect
 (`virgl_owned_ref`, `virgl_drop_ref`): UNREF and teardown cost the same with one resource or thirty thousand (the anchor holds a
 reference to every resource of every context; the old list walk made an app's exit O(n^2) under the global lock, 15,677 UNREFs at
 3-7 ms freezing every GL client for 34 s). `tests/vtest-unref-scale.py`: 12,000 resources, mean per UNREF 98 us -> 12 us, flat.
-The persistent-buffer mirror compares guest bytes against the shadow in 1 KiB blocks with AVX2 (SSE2 without) and looks at single
-bytes only inside a block that differs (`vtest/virgl_mirror.h`, exact against the scalar reference in `tests/virgl-mirror.c`); the
-15 s `virgl blob mirror` line reports `scan_ms`.
+Persistent/coherent GL buffers (HOST3D blobs) have no mirror: the guest-visible memory (a direct-pool slice, else an SHM mapping) is
+the GL buffer's storage. vrend leaves the buffer's storage pending when the guest creates it (`pin_pending`) and gpud, after
+allocating the memory, pins it (`virgl_renderer_resource_pin`, patch 0041: `glBufferData(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD)`,
+which Zink imports as a Vulkan host pointer, the same mechanism the Venus host-visible blobs use on RADV). One copy instead of
+three (guest bytes, GL mapping, shadow), nothing compared at submit or fence, a blob is zeroed before the GPU first sees it, and
+`VIRGL_CAP_ARB_BUFFER_STORAGE` is advertised only when the host has `GL_AMD_pinned_memory`. Destroy order: vrend unref first
+(it `glFinish()`es a pinned buffer, so the GPU is idle of that memory), then the memory is freed. Host measurement
+(`conformance/tools/persistent.c`, per frame, 4/32/128 MB of live persistent buffers): the old scan 0.46/1.44/3.67 ms, pinned
+0.26/0.20/0.20 ms. The SHM fallback on the PS5 is still pinned (the flexible budget charge is one span).
 
 Allocation accounting includes blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
 context, rather than 65,536: a stock D3D12 descriptor workload retains two
@@ -631,7 +637,7 @@ may unref/exit first without releasing the surviving context's resource.
 `PUT` sends exactly the declared byte count, with no alignment padding.
 Private virgl backing (`0x104`) permits up to 1 GiB per resource and 4 GiB
 of mapped staging across gpud, separately from the 256 MiB per-blob / 1 GiB
-total HOST3D mirror limits. Transfers remain bounded to 64 MiB per wire
+total HOST3D blob limits. Transfers remain bounded to 64 MiB per wire
 command. The core sends
 `0x108 RESOURCE_STAGING_RELEASE` with `[id, offset_lo, offset_hi, bytes]`
 only after the TO_HOST/transfer GPU fence retires; gpud returns
@@ -718,15 +724,10 @@ hardware virgl OpenGL 4.3 work unchanged in the default build.
 Guest 4.5 additionally requires a real host-visible,
 coherent HOST3D buffer: the core sends the guest's resource ID as a seventh
 `RESOURCE_CREATE_BLOB` word, and gpud returns a SHM descriptor for that ID.
-The gpud holds vrend's persistently mapped GL buffer, a SHM mapping and a
-bytewise changed-value shadow (256 MiB per blob, 1 GiB total across all
-three copies, matching the core's 256 MiB resource cap). A 192 MiB buffer
-and a second smaller live buffer therefore fit; a refusal logs size, context,
-live mirror charge and the failed stage. The GL buffer is zeroed once after
-mapping so its initially
-undefined contents match SHM and shadow. Gpud merges guest writes before
-submit and completed GPU writes back into SHM before retiring the fence.
-The guest never maps a fake dma-buf
+The gpud holds one SHM (or direct-pool) mapping that is also the pinned storage of the GL buffer (256 MiB per blob, 1 GiB total,
+matching the core's 256 MiB resource cap); a refusal logs size, context, live blob charge and the failed stage. The memory is
+zeroed before the GL buffer is pinned to it. There is no merge: guest writes and GPU writes hit the same bytes (see the pinned
+persistent buffers paragraph above). The guest never maps a fake dma-buf
 and failures return `[0, errno]` without dropping the other GL contexts.
 `core/patches/0021-vrend-persistent-buffer-transfer.patch` reuses the first
 GL buffer mapping during transfer PUT/GET and unmaps it only at final release;
@@ -822,7 +823,7 @@ does not RAM_RETURN, DETACH or exit while a gpud thread may still touch a
 guest mapping; it retries without a spinning loop.
 
 HOST3D blobs and Venus shareable images are distinct resources and still
-retain their own mirror/import ownership until their producer/consumer
+retain their own import ownership until their producer/consumer
 lifetime contract is implemented; the in-place change removes only virgl's
 guest-backed staging duplication. Native host coverage includes an actual
 fake-core memfd mapping and failed-UNMAP retention in
@@ -981,7 +982,7 @@ leave stale tracked pointers. The own-pid VMMAP sample also logs top-three
 growing start/end ranges, so unexplained anonymous growth remains visible.
 
 At virgl context destruction gpud reports the remaining borrowed guest-RAM
-window bytes and mirror SHM/direct bytes separately. At Venus context
+window bytes and blob SHM/direct bytes separately. At Venus context
 destruction its host allocation charge, owned/imported mapped SHM views and
 process-lifetime high-water marks are logged; imported views can alias an
 owned object and must not be added to physical consumption. These counters

@@ -16,12 +16,12 @@ struct ps5wl_gpud_config {
  * A busy GPUD lock returns -EBUSY without writing *out. Venus imported SHM
  * aliases overlap their owners physically but each distinct mapping can
  * consume a separate portion of the process's flexible VA budget.
- * mirror_shm_live and mirror_shadow_anon_live are only SHM-route HOST3D
- * mirrors; direct-pool mirror pages appear in mirror_pool_live instead.
+ * blob_shm_live is the SHM-route HOST3D (persistent buffer) memory, one copy: the guest's
+ * pages are the GL buffer's storage. Direct-pool blob pages appear in blob_pool_live instead.
  * PS5 backing_live describes borrowed guest RAM, not extra compositor
  * memory; zero-staging leaves pool_* and anon_live at zero. */
 struct ps5wl_gpud_memory_usage {
-    uint64_t anon_live, mirror_shm_live, mirror_shadow_anon_live, mirror_pool_live;
+    uint64_t anon_live, blob_shm_live, blob_pool_live;
     uint64_t venus_host_charged, venus_owned_shm_mapped, venus_imported_shm_mapped;
     uint64_t pool_live, pool_bytes, backing_live, virgl_pool_quarantined;
     uint64_t virgl_contexts_created, virgl_contexts_destroyed, virgl_contexts_live;

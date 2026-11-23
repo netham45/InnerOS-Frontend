@@ -476,7 +476,7 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   int gpu_mem_rc = ps5wl_gpud_memory_try_snapshot(&gpu_memory);
   ps5log("VideoOut flip complete count=%llu elapsed=%.3f rate=%.2fHz"
    " rss_rc=%d rss_peak_kb=%lld gpu_mem_rc=%d anon_live=%llu"
-   " mirror_shm_live=%llu mirror_shadow_anon_live=%llu mirror_pool_live=%llu"
+   " blob_shm_live=%llu blob_pool_live=%llu"
    " venus_host_charged=%llu venus_owned_shm_mapped=%llu"
    " venus_imported_shm_mapped=%llu tracked_flexible_map=%llu"
    " virgl_pool_quarantined=%llu pool_live=%llu pool_bytes=%llu backing_live=%llu"
@@ -484,14 +484,13 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
    (unsigned long long)b->flips, elapsed, elapsed > 0 ? (b->flips - 1) / elapsed : 0,
    rss_rc, rss_rc ? -1LL : (long long)usage.ru_maxrss, gpu_mem_rc,
    (unsigned long long)gpu_memory.anon_live,
-   (unsigned long long)gpu_memory.mirror_shm_live,
-   (unsigned long long)gpu_memory.mirror_shadow_anon_live,
-   (unsigned long long)gpu_memory.mirror_pool_live,
+   (unsigned long long)gpu_memory.blob_shm_live,
+   (unsigned long long)gpu_memory.blob_pool_live,
    (unsigned long long)gpu_memory.venus_host_charged,
    (unsigned long long)gpu_memory.venus_owned_shm_mapped,
    (unsigned long long)gpu_memory.venus_imported_shm_mapped,
-   (unsigned long long)(gpu_memory.anon_live + gpu_memory.mirror_shm_live +
-    gpu_memory.mirror_shadow_anon_live + gpu_memory.venus_owned_shm_mapped +
+   (unsigned long long)(gpu_memory.anon_live + gpu_memory.blob_shm_live +
+    gpu_memory.venus_owned_shm_mapped +
     gpu_memory.venus_imported_shm_mapped),
    (unsigned long long)gpu_memory.virgl_pool_quarantined,
    (unsigned long long)gpu_memory.pool_live,

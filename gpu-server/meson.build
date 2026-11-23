@@ -160,8 +160,6 @@ if not meson.is_cross_build()
   test('ps5-gpu-budget', budget_test)
   test('memory-mask', mask)
   if host_machine.system() == 'linux'
-    test('virgl-mirror', executable('virgl-mirror-test', 'tests/virgl-mirror.c',
-      c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc))
     test('ps5-venus-pool', executable('ps5-venus-pool-test', 'tests/ps5-venus-pool.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: inc, dependencies: threads))
     test('ps5-venus-grow', executable('ps5-venus-grow-test', 'tests/ps5-venus-grow.c',
