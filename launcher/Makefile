@@ -15,6 +15,7 @@ GPU_TEST_ROOT_IMAGE ?= /data/lkl/gputest-root.img
 GPU_LOG_VERBOSE ?= 0
 GPU_SUBMIT_PC_PROFILE ?= 0
 GPU_PHASE_HIST ?= 0
+GPU_LOG_FWD ?= 0
 ZC_TRACE ?= 0
 MESA_CACHE_STATS ?= 0
 INPUT_CORRELATION ?= $(GPU_TEST_ROOT)
@@ -66,7 +67,8 @@ ps5wl-install.elf: $(SOURCES) hbldr.h fs.h payload.elf demo.elf vulkan.so egl.so
 	@case '$(GPU_HOST3D)' in 0|1) ;; *) echo 'GPU_HOST3D must be 0 or 1' >&2; exit 2;; esac
 	@case '$(GPU_SUBMIT_PC_PROFILE)' in 0|1) ;; *) echo 'GPU_SUBMIT_PC_PROFILE must be 0 or 1' >&2; exit 2;; esac
 	@case '$(GPU_PHASE_HIST)' in 0|1) ;; *) echo 'GPU_PHASE_HIST must be 0 or 1' >&2; exit 2;; esac
-	python3 $(REPO)/gpu-server/build.py ps5 --verify $(if $(filter 1,$(GPU_HOST3D)),--host3d,) $(if $(filter 1,$(GPU_SUBMIT_PC_PROFILE)),--submit-pc-profile,) $(if $(filter 1,$(GPU_PHASE_HIST)),--phase-hist,)
+	@case '$(GPU_LOG_FWD)' in 0|1) ;; *) echo 'GPU_LOG_FWD must be 0 or 1' >&2; exit 2;; esac
+	python3 $(REPO)/gpu-server/build.py ps5 --verify $(if $(filter 1,$(GPU_HOST3D)),--host3d,) $(if $(filter 1,$(GPU_SUBMIT_PC_PROFILE)),--submit-pc-profile,) $(if $(filter 1,$(GPU_PHASE_HIST)),--phase-hist,) $(if $(filter 1,$(GPU_LOG_FWD)),--log-fwd,)
 	@test -r "$(PAYLOAD).gpud-archive-sha256" || { echo "Missing payload GPUD archive seal: $(PAYLOAD).gpud-archive-sha256; rebuild compositor" >&2; exit 1; }
 	sha256sum -c "$(PAYLOAD).gpud-archive-sha256"
 	python3 $(REPO)/launcher/toolchain.py --output $@.toolchain.json
@@ -77,7 +79,7 @@ ps5wl-uninstall.elf: $(SOURCES) hbldr.h fs.h Makefile $(CC)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -DUNINSTALL $(SOURCES) $(LDLIBS) -o $@
 else
 ps5wl-install.elf ps5wl-uninstall.elf: FORCE
-	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GL_LIBRARY=$(GL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) DESKTOP_SESSION=$(DESKTOP_SESSION) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) GPU_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) GPU_PHASE_HIST=$(GPU_PHASE_HIST) ZC_TRACE=$(ZC_TRACE) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE) PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING)
+	$(REPO)/env/run $(MAKE) -C $(CURDIR) all PAYLOAD=$(PAYLOAD) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GL_LIBRARY=$(GL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) DESKTOP_SESSION=$(DESKTOP_SESSION) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) GPU_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) GPU_PHASE_HIST=$(GPU_PHASE_HIST) GPU_LOG_FWD=$(GPU_LOG_FWD) ZC_TRACE=$(ZC_TRACE) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PROFILE_BENCH_ROOT=$(PROFILE_BENCH_ROOT) PROFILE_BENCH_IMAGE=$(PROFILE_BENCH_IMAGE) PROFILE_BENCH_UNDERLYING=$(PROFILE_BENCH_UNDERLYING)
 
 # Explicit desktop profile: unlike the plain installer target, this compiles
 # the session payload with matched donation/BOOT sizes before packaging it.
@@ -114,8 +116,8 @@ ps5wl-install-desktop.elf:
 		echo "desktop adaptive donor needs 2..12 GiB target and at least 192 MiB reserved" >&2; exit 2; \
 	fi; \
 	echo "desktop RAM: donate $$donate MiB as 1 GiB extents, BOOT $$boot MiB, reserve $$reserve MiB"; \
-	PS5WL_ZC_TRACE=$$( [ '$(ZC_TRACE)' = 1 ] && echo true || echo false ) PS5WL_LOG_VERBOSE=$$( [ '$(GPU_LOG_VERBOSE)' = 1 ] && echo true || echo false ) PS5WL_MESA_CACHE_STATS=$$( [ '$(MESA_CACHE_STATS)' = 1 ] && echo true || echo false ) PS5WL_INPUT_CORRELATION=$$( [ '$(INPUT_CORRELATION)' = 1 ] && echo true || echo false ) PS5WL_GPUD_HOST3D=$(GPU_HOST3D) PS5WL_GPUD_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) PS5WL_GPUD_PHASE_HIST=$(GPU_PHASE_HIST) PS5WL_VENUS_DIRECT_POOL=$$( [ '$(VENUS_DIRECT_POOL)' = 1 ] && echo true || echo false ) PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
-	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) GPU_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) GPU_PHASE_HIST=$(GPU_PHASE_HIST) ZC_TRACE=$(ZC_TRACE) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
+	PS5WL_ZC_TRACE=$$( [ '$(ZC_TRACE)' = 1 ] && echo true || echo false ) PS5WL_LOG_VERBOSE=$$( [ '$(GPU_LOG_VERBOSE)' = 1 ] && echo true || echo false ) PS5WL_MESA_CACHE_STATS=$$( [ '$(MESA_CACHE_STATS)' = 1 ] && echo true || echo false ) PS5WL_INPUT_CORRELATION=$$( [ '$(INPUT_CORRELATION)' = 1 ] && echo true || echo false ) PS5WL_GPUD_HOST3D=$(GPU_HOST3D) PS5WL_GPUD_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) PS5WL_GPUD_PHASE_HIST=$(GPU_PHASE_HIST) PS5WL_GPUD_LOG_FWD=$(GPU_LOG_FWD) PS5WL_VENUS_DIRECT_POOL=$$( [ '$(VENUS_DIRECT_POOL)' = 1 ] && echo true || echo false ) PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
+	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) GPU_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) GPU_PHASE_HIST=$(GPU_PHASE_HIST) GPU_LOG_FWD=$(GPU_LOG_FWD) ZC_TRACE=$(ZC_TRACE) SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
 	cp ps5wl-install.elf $@
 	cp ps5wl-install.elf.gpud-source-receipt.json $@.gpud-source-receipt.json
 	cp ps5wl-install.elf.toolchain.json $@.toolchain.json

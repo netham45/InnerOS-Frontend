@@ -15,6 +15,12 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#ifndef PS5WL_GPUD_LOG_FWD
+#define PS5WL_GPUD_LOG_FWD 0
+#endif
+#if PS5WL_GPUD_LOG_FWD
+#include "../vtest/gpud_logfwd.h"
+#endif
 #ifdef PS5WL_PS5
 #include "ps5log.h"
 #endif
@@ -450,6 +456,22 @@ bool gpud_core_unref(uint32_t ctx, uint32_t res)
     pthread_mutex_unlock(&lock);
     return found;
 }
+#if PS5WL_GPUD_LOG_FWD
+/* Default-off: Mesa/Zink/RADV log to stderr, which nothing reads on the console. Forward it (rate limited,
+ * deduplicated; see gpud_logfwd.h). vrend/virgl messages already arrive through logger() above. */
+static void logfwd_emit(void *ctx, const char *text)
+{
+    (void)ctx;
+#ifdef PS5WL_PS5
+    ps5log("gpud stderr: %s", text);
+#else
+    printf("gpud stderr: %s\n", text);
+    fflush(stdout);
+#endif
+}
+static struct gpud_logfwd_pipe logfwd;
+#endif
+
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
 {
     const struct ps5wl_gpud_config zero = {0};
@@ -465,6 +487,12 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     atomic_store(&stopping, false);
     atomic_store(&wedged, false);
     renderer_fini_done = false;
+#if PS5WL_GPUD_LOG_FWD
+    {
+        int fwd = gpud_logfwd_start(&logfwd, logfwd_emit, NULL); /* -EALREADY on a restart: the capture just stays */
+        logger(VIRGL_LOG_LEVEL_INFO, fwd && fwd != -EALREADY ? "gpud log forwarding failed to start" : "gpud log forwarding of stderr on", NULL);
+    }
+#endif
     if (!vkr_renderer_init(VKR_RENDERER_THREAD_SYNC | VKR_RENDERER_ASYNC_FENCE_CB, &callbacks)) return -ENODEV;
     started = true;
     const char *path = config->vtest_path;

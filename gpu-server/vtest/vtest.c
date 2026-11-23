@@ -2743,6 +2743,41 @@ static void virgl_layout_locked(struct client *c, const uint32_t *p, uint32_t *o
 #ifdef PS5WL_PS5
 static void virgl_scanout_prepare(uint32_t id);
 #endif
+#ifndef PS5WL_GPUD_LOG_FWD
+#define PS5WL_GPUD_LOG_FWD 0
+#endif
+#if PS5WL_GPUD_LOG_FWD
+/* Default-off resource-shape census (with the stderr forwarder): one line the first time a combination of
+ * target/format/bind/flags/samples/layers/levels is created, then at every power-of-two count, so a black or
+ * stale resource can be tied to the exact shape the guest created. Under virgl_lock. */
+static struct res_shape {
+    uint32_t target, format, bind, flags, samples, layers, levels;
+    uint64_t count;
+} res_shapes[256];
+static unsigned res_shape_n;
+static void res_shape_note(const struct virgl_renderer_resource_create_args *a)
+{
+    unsigned i;
+    for (i = 0; i < res_shape_n; i++) {
+        struct res_shape *s = &res_shapes[i];
+        if (s->target == a->target && s->format == a->format && s->bind == a->bind && s->flags == a->flags &&
+            s->samples == a->nr_samples && s->layers == a->array_size && s->levels == a->last_level)
+            break;
+    }
+    if (i == res_shape_n) {
+        if (res_shape_n == 256) return;
+        res_shapes[res_shape_n++] = (struct res_shape){a->target, a->format, a->bind, a->flags, a->nr_samples,
+                                                       a->array_size, a->last_level, 0};
+    }
+    struct res_shape *s = &res_shapes[i];
+    s->count++;
+    if (!(s->count & (s->count - 1)))
+        ps5log("gpud res-shape target=%u fmt=%u bind=%#x flags=%#x samples=%u layers=%u last_level=%u depth=%u created=%llu (this one id=%u %ux%u)",
+               a->target, a->format, a->bind, a->flags, a->nr_samples, a->array_size, a->last_level, a->depth,
+               (unsigned long long)s->count, a->handle, a->width, a->height);
+}
+#endif
+
 static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 {
     if (!c->virgl_ctx || !p[0] || p[0] >= 0x80000000u ||
@@ -2768,6 +2803,9 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
                           memory_order_release);
 #endif
     int rc = virgl_renderer_resource_create(&args, NULL, 0);
+#if PS5WL_GPUD_LOG_FWD
+    if (!rc) res_shape_note(&args);
+#endif
 #ifdef PS5WL_PS5
     /* Zink creates a GL texture's VkImage lazily (at first use), long after
      * this window closes. Finalize the texture NOW, inside the window, so the

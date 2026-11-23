@@ -76,6 +76,8 @@ if [[ $MODE == ps5 ]]; then
         { echo 'PS5WL_GPUD_SUBMIT_PC_PROFILE must be 0 or 1' >&2; exit 2; }
     [[ ${PS5WL_GPUD_PHASE_HIST:-0} == 0 || ${PS5WL_GPUD_PHASE_HIST:-0} == 1 ]] ||
         { echo 'PS5WL_GPUD_PHASE_HIST must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_LOG_FWD:-0} == 0 || ${PS5WL_GPUD_LOG_FWD:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_LOG_FWD must be 0 or 1' >&2; exit 2; }
     gpud_verify_flags=()
     if [[ ${PS5WL_GPUD_HOST3D:-0} == 1 ]]; then
         gpud_verify_flags+=(--host3d)
@@ -85,6 +87,9 @@ if [[ $MODE == ps5 ]]; then
     fi
     if [[ ${PS5WL_GPUD_PHASE_HIST:-0} == 1 ]]; then
         gpud_verify_flags+=(--phase-hist)
+    fi
+    if [[ ${PS5WL_GPUD_LOG_FWD:-0} == 1 ]]; then
+        gpud_verify_flags+=(--log-fwd)
     fi
     if [[ ${PS5WL_VIDEOOUT_ONLY:-false} != true ]]; then
         # The gpud archive may be from an older installer even when Meson sees
