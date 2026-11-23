@@ -1,0 +1,39 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1944,6 +1944,19 @@
+    if (templ2.flags & PIPE_RESOURCE_FLAG_SPARSE &&
+        (util_res_sample_count(templ) == 1 || screen->info.feats.features.shaderStorageImageMultisample))
+       templ2.bind |= PIPE_BIND_SHADER_IMAGE;
++
++#ifdef PS5WL_PS5_SCANOUT
++   /* A resource gpud creates with the SCANOUT hint is exported by the address of its image and the compositor
++    * keeps sampling that image.  Zink would replace the backing object the first time the resource is used for
++    * something its image was not created for (storage image, mutable format: add_resource_bind), and the exported
++    * image would then silently stop receiving the guest's frames.  Create it with those binds from the start so
++    * the object, and the exported address, stay the resource's for its whole life. */
++   call_once(&ps5_scanout_once, ps5_scanout_resolve);
++   if (!whandle && !user_mem && templ->target == PIPE_TEXTURE_2D && ps5_scanout_wanted && ps5_scanout_wanted()) {
++      templ2.bind |= PIPE_BIND_SHADER_IMAGE | ZINK_BIND_MUTABLE;
++      res->base.b.bind |= PIPE_BIND_SHADER_IMAGE | ZINK_BIND_MUTABLE;
++   }
++#endif
+ 
+ #ifdef HAVE_LIBDRM
+    if (!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)) {
+@@ -3555,8 +3568,15 @@
+    assert(!res->obj->dt);
+    zink_fb_clears_apply(ctx, &res->base.b, 0, INT32_MAX);
+    bool ret = add_resource_bind(ctx, res, bind);
+-   if (ret)
++   if (ret) {
+       zink_resource_rebind(ctx, res);
++      /* The resource has a new backing object.  Only THIS context was rebound; every other context of the share
++       * group (kwin sampling an X window's pixmap that another context just wrote through a storage image) keeps
++       * sampling the old object until it is told: the screen's image rebind counter makes each context rebind
++       * its images and sampler views at its next draw (what the dmabuf export path already does). */
++      if (res->all_binds)
++         p_atomic_inc(&zink_screen(ctx->base.screen)->image_rebind_counter);
++   }
+ 
+    return ret;
+ }
