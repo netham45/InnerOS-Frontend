@@ -2825,6 +2825,21 @@ static void res_shape_note(const struct virgl_renderer_resource_create_args *a)
 }
 #endif
 
+#if PS5WL_GPUD_LOG_FWD
+/* Default-off: a refused resource command is answered with a status the core turns into a guest error, and
+ * nothing in gpud said so: an ATTACH_GLOBAL refused ENOENT because the CREATE_GLOBAL of another connection had
+ * not run yet leaves a context without the resource ('Illegal resource' later, a dead vrend context). */
+static void gpud_refusal_note(const char *what, uint32_t rc, struct client *c, uint32_t id,
+                              const uint32_t *p, uint32_t n)
+{
+    static unsigned logged;
+    if (logged >= 300) return;
+    logged++;
+    ps5log("gpud %s refused rc=%u id=%u ctx=%u name=%.40s words=%u w1=%u w2=%u w3=%u",
+           what, rc, id, c->virgl_ctx, c->name, n, n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0);
+}
+#endif
+
 static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 {
     if (!c->virgl_ctx || !p[0] || p[0] >= 0x80000000u ||
@@ -3337,14 +3352,40 @@ static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p
 
 #endif
 
+#if PS5WL_GPUD_LOG_FWD
+/* Default-off: a failed vtest TRANSFER_GET/PUT closes the connection (the guest context is lost) and gpud never said
+ * which check failed. One line per failure with the check, the resource and the numbers it was judged on. */
+static void gpud_transfer_note(const char *why, struct client *c, uint32_t cmd, const uint32_t *p, uint32_t n,
+                               uint32_t layout_rc, uint32_t layout_bytes, int renderer_rc)
+{
+    static unsigned logged;
+    if (logged >= 300) return;
+    logged++;
+    ps5log("gpud transfer %s failed: %s ctx=%u name=%.40s words=%u res=%u level=%u stride=%u layer_stride=%u box=%u,%u,%u %ux%ux%u bytes=%u layout_rc=%u layout_bytes=%u renderer_rc=%d",
+           cmd == VCMD_TRANSFER_GET ? "GET" : "PUT", why, c->virgl_ctx, c->name, n,
+           n > 0 ? p[0] : 0, n > 1 ? p[1] : 0, n > 2 ? p[2] : 0, n > 3 ? p[3] : 0, n > 4 ? p[4] : 0, n > 5 ? p[5] : 0,
+           n > 6 ? p[6] : 0, n > 7 ? p[7] : 0, n > 8 ? p[8] : 0, n > 9 ? p[9] : 0, n > 10 ? p[10] : 0,
+           layout_rc, layout_bytes, renderer_rc);
+}
+#define TRANSFER_NOTE(why, lrc, lbytes, rrc) gpud_transfer_note((why), c, cmd, p, n, (lrc), (lbytes), (rrc))
+#else
+#define TRANSFER_NOTE(why, lrc, lbytes, rrc) ((void)0)
+#endif
+
 static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 {
-    if (!c->virgl_ctx || n < 11 || (cmd == VCMD_TRANSFER_GET && n != 11)) return false;
+    if (!c->virgl_ctx || n < 11 || (cmd == VCMD_TRANSFER_GET && n != 11)) {
+        TRANSFER_NOTE(!c->virgl_ctx ? "connection has no virgl context" : "bad word count", 0, 0, 0);
+        return false;
+    }
     uint32_t bytes = p[10];
     if (!bytes || bytes > MAX_WORDS * 4 ||
-        (cmd == VCMD_TRANSFER_PUT && n != 11 + (bytes + 3u) / 4u)) return false;
+        (cmd == VCMD_TRANSFER_PUT && n != 11 + (bytes + 3u) / 4u)) {
+        TRANSFER_NOTE(!bytes ? "zero bytes" : bytes > MAX_WORDS * 4 ? "bytes over the wire limit" : "PUT payload size mismatch", 0, 0, 0);
+        return false;
+    }
     void *buffer = cmd == VCMD_TRANSFER_PUT ? (void *)(p + 11) : malloc(bytes);
-    if (!buffer) return false;
+    if (!buffer) { TRANSFER_NOTE("out of memory", 0, 0, 0); return false; }
     struct iovec iov = {.iov_base = buffer, .iov_len = bytes};
     uint32_t layout[] = {p[0], p[1], p[4], p[5], p[6], p[7], p[8], p[9], p[2], p[3]};
     uint32_t size[6] = {0};
@@ -3354,18 +3395,27 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
     virgl_begin();
     virgl_layout_locked(c, layout, size);
     bool ok = !size[0] && bytes == size[1];
+#if PS5WL_GPUD_LOG_FWD
+    if (!ok) TRANSFER_NOTE(size[0] ? "resource layout refused (unknown/foreign resource or bad box)" : "requested bytes differ from the layout size", size[0], size[1], 0);
+#endif
     if (ok) {
         int rc = cmd == VCMD_TRANSFER_GET ?
             virgl_renderer_transfer_read_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1) :
             virgl_renderer_transfer_write_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1);
         ok = rc == 0;
+#if PS5WL_GPUD_LOG_FWD
+        if (!ok) TRANSFER_NOTE("vrend refused the transfer (context in error / no iov / bad box)", size[0], size[1], rc);
+#endif
     }
     virgl_end();
 #ifdef PS5WL_PS5
     if (ok && cmd == VCMD_TRANSFER_GET)
         capture_reply(c, cmd, NULL, 0, buffer, bytes); /* vtest GET is raw bytes, not a framed reply. */
 #endif
-    if (ok && cmd == VCMD_TRANSFER_GET) ok = output(c->fd, buffer, bytes);
+    if (ok && cmd == VCMD_TRANSFER_GET) {
+        ok = output(c->fd, buffer, bytes);
+        if (!ok) TRANSFER_NOTE("reply write to the core failed", 0, 0, 0);
+    }
 #ifdef PS5WL_PS5
     if (!ok && cmd == VCMD_TRANSFER_GET)
         ps5wl_gpu_trace_incomplete(capture, "gpu wire capture partial unframed GET");
@@ -3852,10 +3902,16 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_RESOURCE_CREATE_GLOBAL:
         if (n != 11) return false;
         r[0] = virgl_create_global(c, p);
+#if PS5WL_GPUD_LOG_FWD
+        if (r[0]) gpud_refusal_note("CREATE_GLOBAL", r[0], c, p[0], p, n);
+#endif
         return reply(c, cmd, r, 1);
     case VCMD_RESOURCE_ATTACH_GLOBAL:
         if (n != 1) return false;
         r[0] = virgl_attach_global(c, p[0]);
+#if PS5WL_GPUD_LOG_FWD
+        if (r[0]) gpud_refusal_note("ATTACH_GLOBAL", r[0], c, p[0], p, n);
+#endif
         return reply(c, cmd, r, 1);
     case VCMD_RESOURCE_TRANSFER_LAYOUT: {
         if (n != 10 || !c->virgl_ctx) return false;
@@ -3870,6 +3926,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         /* A rejected resource does NOT close the connection. Core returns a
          * guest error for this resource; it never retries through staging. */
         r[0] = virgl_attach_runs(c, p, n);
+#if PS5WL_GPUD_LOG_FWD
+        if (r[0]) gpud_refusal_note("ATTACH_RUNS", r[0], c, n >= 1 ? p[0] : 0, p, n);
+#endif
         return reply(c, cmd, r, 1);
 #endif
 #ifdef PS5WL_PS5
