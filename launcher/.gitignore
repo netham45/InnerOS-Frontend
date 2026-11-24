@@ -1,2 +1,6 @@
 /icon0.png
 /vulkan.so
+/egl.so
+/gallium.so
+/gl.so
+/*.elf.toolchain.json

@@ -6,3 +6,5 @@
 *.elf.sha256
 *.o
 __pycache__/
+/.omp/
+/artifacts/
