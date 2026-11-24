@@ -65,6 +65,18 @@ def main():
     ap.add_argument('--out', default=os.path.expanduser('~/cts-out'))
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    # deqp dlopen()s the unversioned libEGL.so / libGLESv2.so / libGLESv1_CM.so / libGL.so; the stock guest only has the runtime .so.N (no -dev
+    # packages): link them into lib/ here and put lib/ on the loader path (nothing is installed system-wide).
+    libdir = os.path.join(HERE, 'lib')
+    os.makedirs(libdir, exist_ok=True)
+    for dev_name, rt_name in (('libEGL.so', 'libEGL.so.1'), ('libGLESv2.so', 'libGLESv2.so.2'), ('libGLESv1_CM.so', 'libGLESv1_CM.so.1'),
+                              ('libGL.so', 'libGL.so.1'), ('libdrm.so', 'libdrm.so.2')):
+        link = os.path.join(libdir, dev_name)
+        for d in ('/usr/lib/x86_64-linux-gnu', '/usr/lib64', '/usr/lib'):
+            if os.path.exists(os.path.join(d, rt_name)) and not os.path.lexists(link):
+                os.symlink(os.path.join(d, rt_name), link)
+                break
+    os.environ['LD_LIBRARY_PATH'] = libdir + (':' + os.environ['LD_LIBRARY_PATH'] if os.environ.get('LD_LIBRARY_PATH') else '')
     if a.suite == 'vk':
         dev, name = (a.device_id, 'given') if a.device_id else venus_device_id()
         print(f'device id {dev}: {name}', flush=True)
