@@ -3,6 +3,7 @@
 #include "gpud_core.h"
 #include "unix_listener.h"
 #include "thread_profile.h"
+#include "ps5wl_fpmode.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -206,6 +207,7 @@ static bool context_dispatch(struct context *ctx, struct gpud_profile *profile)
 static void *context_run(void *arg)
 {
     struct context *ctx = arg;
+    (void)ps5wl_fp_mode_default();
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     struct gpud_profile profile;
     gpud_profile_init(&profile, "gpud-context");
@@ -333,6 +335,7 @@ static bool client_dispatch(struct client *client, struct gpud_profile *profile)
 static void *client_run(void *arg)
 {
     struct client *client = arg;
+    (void)ps5wl_fp_mode_default();
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     struct gpud_profile profile;
     gpud_profile_init(&profile, "gpud-control");
@@ -391,6 +394,7 @@ static void reap_clients(bool all)
 static void *accept_run(void *unused)
 {
     (void)unused;
+    (void)ps5wl_fp_mode_default();
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     struct gpud_profile profile;
     gpud_profile_init(&profile, "gpud-accept");

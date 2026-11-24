@@ -1,0 +1,24 @@
+--- a/src/mesa/compat/c11/threads_posix.h
++++ b/src/mesa/compat/c11/threads_posix.h
+@@ -26,6 +26,9 @@
+  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++#if defined(__x86_64__) || defined(__i386__)
++#include <xmmintrin.h>
++#endif
+ #include <stdlib.h>
+ #ifndef assert
+ #include <assert.h>
+@@ -84,6 +87,11 @@
+ {
+     struct impl_thrd_param pack = *((struct impl_thrd_param *)p);
+     free(p);
++#if defined(__x86_64__) || defined(__i386__)
++    /* A thread starts with the default floating-point environment (the PS5 hands a new thread flush-to-zero/denormals-are-zero: Venus ring
++     * workers compile Vulkan pipelines, and constant folding must not turn fp32 denormal constants into zero). */
++    _mm_setcsr(0x1f80);
++#endif
+     return (void*)(intptr_t)pack.func(pack.arg);
+ }
+ 

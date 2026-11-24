@@ -27,6 +27,7 @@
 #include "unix_listener.h"
 #include "vtest_protocol.h"
 #include "gpud_fair_lock.h"
+#include "ps5wl_fpmode.h"
 #ifdef PS5WL_GPUD
 #include "virglrenderer.h"
 #include "virgl_hw.h"
@@ -4602,6 +4603,12 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 static void *client_main(void *opaque)
 {
     struct client *c = opaque;
+    {   /* the thread's MXCSR before the default environment is set: the first few are logged (the console's threads start with FTZ/DAZ) */
+        static atomic_uint fp_logged;
+        const uint32_t mxcsr_before = ps5wl_fp_mode_default();
+        if (atomic_fetch_add(&fp_logged, 1) < 6)
+            ps5log("gpud fp-mode: client thread MXCSR before=0x%x after=0x%x (FTZ=0x8000 DAZ=0x40)", mxcsr_before, (unsigned)PS5WL_MXCSR_DEFAULT);
+    }
 #if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     c->watch->thread = pthread_self();
     atomic_store(&c->watch->thread_set, true);
@@ -4989,6 +4996,7 @@ static void *client_main(void *opaque)
 }
 static void *accept_main(void *unused)
 {
+    (void)ps5wl_fp_mode_default();
     (void)unused;
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
     struct gpud_profile profile;
