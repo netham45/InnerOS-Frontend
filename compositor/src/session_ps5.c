@@ -146,7 +146,12 @@ extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
 #include "guest_log.h"
 static struct guest_log guest_text;
 static pthread_once_t guest_text_once = PTHREAD_ONCE_INIT;
+/* Test seam (weak, like ps5_safety_grace; production defines nothing): the clock of the rate-limited forwarder.  The host session test feeds hundreds of guest lines in microseconds,
+ * so on the real clock the forwarder's 80-line burst runs dry and its repeat collapse drops the sampler reports the test counts (session_ps5.sh dmap/dmap12/adaptive failed that way). */
+extern uint64_t ps5wl_session_text_clock_ms(void) __attribute__((weak));
 static uint64_t guest_text_now_ms(void) {
+	if (ps5wl_session_text_clock_ms != NULL)
+		return ps5wl_session_text_clock_ms();
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;

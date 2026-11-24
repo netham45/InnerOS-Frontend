@@ -170,9 +170,22 @@ void _wlr_log(int importance, const char *fmt, ...) {
 		journal_log_messages++;
 		if (strstr(journal_log_line, "Plasma Wayland started"))
 			plasma_log_messages++;
-		if (strstr(journal_log_line, "recolour_refused")) {
-			quartet_log_messages++;
-			memcpy(quartet_last_line, journal_log_line, sizeof(quartet_last_line));
+		{	/* The guest-text forwarder (guest_log.h) logs a snapshot report LINE BY LINE; the checks below compare the whole unabridged quartet/shmem report, so
+			 * rebuild it here: from its first line ("snapshot-file /proc/lkl_quartet") to its last ("shmem_alloc_pages"), each line newline-terminated. */
+			static int acc_active;
+			const char *body = strstr(journal_log_line, "guest-process: ");
+			if (body != NULL && strstr(body, "guest-process: snapshot-file /proc/lkl_quartet") == body) {
+				acc_active = 1;
+				quartet_last_line[0] = 0;
+			}
+			if (acc_active && body != NULL) {
+				size_t have = strlen(quartet_last_line);
+				snprintf(quartet_last_line + have, sizeof(quartet_last_line) - have, "%s%s\n", have ? body + strlen("guest-process: ") : body, "");
+				if (strstr(body, "shmem_alloc_pages"))
+					acc_active = 0;
+			}
+			if (strstr(journal_log_line, "recolour_refused"))
+				quartet_log_messages++;
 		}
 		if (strstr(journal_log_line, "quartet-shmem status=0"))
 			quartet_status_messages++;
@@ -189,6 +202,10 @@ void _wlr_log(int importance, const char *fmt, ...) {
 	}
 	va_end(ap);
 }
+
+/* The rate-limited guest text forwarder (guest_log.h: 80-line burst, 40 lines/s, repeats collapsed, 5 s echo window) runs on this clock instead of the wall clock: the test feeds
+ * hundreds of lines in microseconds, which on the real clock exhausts the burst and drops the sampler reports it counts.  One second per call: a fresh bucket every feed. */
+uint64_t ps5wl_session_text_clock_ms(void) { static uint64_t t; return t += 6000; }
 
 /* ---- loader library fake ---- */
 static int ml_attached, ml_attach_rc, ml_hello_bad;
@@ -1479,7 +1496,7 @@ int main(void) {
 			"first paired quartet/shmem report and shell status are awaited after Xorg exit");
 	sigbus_log_enabled = 1;
 	ps5wl_session_log_poll();
-	CHECK(guest_log_messages == 3 && sigbus_chunks_sent == 2 &&
+	CHECK(guest_log_messages == 2 && sigbus_chunks_sent == 2 &&         /* the forwarder joins the two chunks of the split line into ONE message (before guest_log.h each chunk was its own: 3) */
 			strstr(guest_log_line, "BUS: journalctl") != NULL &&
 			quartet_spawn_calls == 2 && quartet_wait_calls == 2 &&
 			quartet_log_messages == 2 && quartet_status_messages == 2 &&
