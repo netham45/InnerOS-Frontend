@@ -73,6 +73,7 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #include <wlr/render/vulkan.h>
 #include "ps5wl_vulkan.h"
 #include "ps5log.h"
+#include "flight.h"
 #include "ps5wl_gpu_budget.h"
 #if PS5WL_PROCESS_ALLOC
 #include "ps5wl_alloc.h"
@@ -2181,7 +2182,14 @@ static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
+	/* Persistent flight recorder (common/ps5log/flight.h): every line of this process, gpud and the drained core ring is also kept in one fixed
+	 * 16 MiB ring file, so a console hang no longer takes the log with it.  Decode: tools/flight-decode.py /data/ps5wl/log/flight.bin */
+	(void)mkdir("/data/ps5wl/log", 0755);
+	const int flight_rc = ps5log_flight_start("/data/ps5wl/log/flight.bin", 0);
+	const int flight_errno = errno;
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
+	if (flight_rc)
+		ps5log("flight recorder is OFF: /data/ps5wl/log/flight.bin errno=%d", flight_errno);
 #ifdef PS5WL_RADV_DEBUG
 	/* Build knob (GPU_RADV_DEBUG, default empty = untouched): RADV reads it when a Vulkan instance is created, which is after this. */
 	if (PS5WL_RADV_DEBUG[0] != '\0') {
@@ -2683,6 +2691,10 @@ setenv("WAYLAND_DISPLAY", socket, true);
 			 * snapshots and SPAWN/WAIT operations. The Wayland timer only
 			 * enqueues a tick and keeps the heartbeat independent. */
 			int diag_rc = ps5wl_session_diag_start(loop);
+			/* the recorder thread asks for a core-ring drain every 2 s on its own, so the core's last lines reach the file even when this
+			 * event loop is stuck (the drain itself runs on the diagnostics worker) */
+			if (!diag_rc)
+				ps5log_flight_set_tick(ps5wl_session_diag_request);
 			if (diag_rc) {
 				wlr_log(WLR_ERROR, "guest-console: worker unavailable rc=%d; refusing session start", diag_rc);
 				wl_display_terminate(server.wl_display);

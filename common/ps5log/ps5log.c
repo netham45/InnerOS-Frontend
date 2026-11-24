@@ -30,6 +30,8 @@ static size_t lengths[RING_LINES];
 static uint64_t next_line;
 static char log_name[64] = "ps5wl";
 static int listener = -1;
+static void (*_Atomic line_sink_fn)(const char *, size_t);
+static void (*_Atomic fatal_sink_fn)(const char *, size_t);
 
 struct client {
     int fd;
@@ -241,6 +243,9 @@ void ps5log(const char *fmt, ...) {
             ring[slot][lengths[slot] - 1] = '\n';
             ring[slot][lengths[slot]] = '\0';
             fwrite(ring[slot], 1, lengths[slot], stderr);
+            void (*sink)(const char *, size_t) = atomic_load_explicit(&line_sink_fn, memory_order_acquire);
+            if (sink)
+                sink(ring[slot], lengths[slot]);
             next_line++;
             start += count;
             remaining -= count;
@@ -262,6 +267,9 @@ void ps5log_flush_wait(int ms) {
 
 void ps5log_emergency_write(const char *message, size_t length) {
     (void)write(STDERR_FILENO, message, length);
+    void (*fatal)(const char *, size_t) = atomic_load_explicit(&fatal_sink_fn, memory_order_acquire);
+    if (fatal)
+        fatal(message, length);
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         int fd = atomic_load_explicit(&emergency_fds[i], memory_order_relaxed) - 1;
         if (fd < 0) continue;
@@ -271,4 +279,8 @@ void ps5log_emergency_write(const char *message, size_t length) {
 #endif
         (void)send(fd, message, length, flags);
     }
+}
+void ps5log_set_sinks(void (*line_sink)(const char *line, size_t length), void (*fatal_sink)(const char *message, size_t length)) {
+    atomic_store_explicit(&fatal_sink_fn, fatal_sink, memory_order_release);
+    atomic_store_explicit(&line_sink_fn, line_sink, memory_order_release);
 }
