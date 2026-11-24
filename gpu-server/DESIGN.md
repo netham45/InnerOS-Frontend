@@ -1346,6 +1346,7 @@ Counters (default off; `gpu-server/build.py ps5 --pmem-stats`, `compositor/build
 `ops big req_bytes heap_allocs heap_frees live live_bytes peak_bytes`; `radv` (BO create/destroy/live, direct-memory allocations, imports, GPU grants/skipped/failed/revokes,
 command stream chunks, submissions; Mesa patch 0025, always counted in the winsys, read by dlsym); the GPU budget live/refused per kind; and `vm_map` (entries, anonymous
 regions, those up to 256 KiB). The console's existing `own-vmmap` line stays the entry-count series. Nothing prints from the transfer/submit/fault paths.
+`tools/pmem-readout.py LOG` prints the series (entries, anon_le256k, per-site ops/heap_allocs/live, radv BO/grants) and the verdict from a 9530 log.
 Reading them on the console: `vm_map anon_le256k` must stay flat while `vrend-upload-temp ops` and `vtest-payload ops` climb, their `heap_allocs` stay a handful, and after
 the last client `heap_allocs == heap_frees`, `live_bytes == 0`. If the map still grows with those flat, the owner is elsewhere and the `radv` line (BO churn, grants) is next.
 
