@@ -1,0 +1,77 @@
+--- a/src/gallium/drivers/zink/zink_pipeline.c	2026-11-24 01:31:20.813456562 -0700
++++ b/src/gallium/drivers/zink/zink_pipeline.c	2026-11-24 01:31:20.835056561 -0700
+@@ -905,6 +905,14 @@
+    VkPipeline libraries[4];
+    VkPipelineLibraryCreateInfoKHR libstate = {0};
+    libstate.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
++   /* A library whose own creation failed (a refused shader/pipeline BO: PS5 R4s4ra, B2) is VK_NULL_HANDLE; the driver dereferences every
++    * handle of pLibraries, so linking with it crashed the process (address 0x118 in radv_CreateGraphicsPipelines).  No pipeline then. */
++   for (unsigned i = 0; i < libcount; i++) {
++      if (!library[i]) {
++         mesa_loge("ZINK: not linking the pipeline: library %u failed to create", i);
++         return VK_NULL_HANDLE;
++      }
++   }
+    if (input)
+       libraries[libstate.libraryCount++] = input;
+    for (unsigned i = 0; i < libcount; i++)
+--- a/src/gallium/drivers/zink/zink_program_state.hpp	2026-11-24 01:31:20.817056563 -0700
++++ b/src/gallium/drivers/zink/zink_program_state.hpp	2026-11-24 01:31:20.835056561 -0700
+@@ -258,10 +258,15 @@
+          pc_entry->gpl.ikey = ikey;
+          pc_entry->gpl.gkey = gkey;
+          pc_entry->gpl.okey = okey;
++         /* a partial pipeline whose creation failed (out of device memory) is VK_NULL_HANDLE: there is no pipeline for this state, the draw is dropped
++          * (zink_draw) instead of linking or binding a missing library */
++         const bool libs_ok = gkey && gkey->pipeline && okey && okey->pipeline && (IS_MESH || (ikey && ikey->pipeline));
++         if (!libs_ok)
++            mesa_loge("ZINK: no pipeline for this state: a pipeline library failed to create");
+          /* try to hit optimized compile cache first if possible */
+-         if (!prog->is_separable)
++         if (libs_ok && !prog->is_separable)
+             pc_entry->pipeline = zink_create_gfx_pipeline_combined(screen, prog, ikey ? ikey->pipeline : VK_NULL_HANDLE, &gkey->pipeline, 1, okey->pipeline, true, true);
+-         if (!pc_entry->pipeline) {
++         if (libs_ok && !pc_entry->pipeline) {
+             /* create the non-optimized pipeline first using fast-linking to avoid stuttering */
+             pc_entry->pipeline = zink_create_gfx_pipeline_combined(screen, prog, ikey ? ikey->pipeline : VK_NULL_HANDLE, &gkey->pipeline, 1, okey->pipeline, false, false);
+             if (!prog->is_separable)
+--- a/src/gallium/drivers/zink/zink_draw.cpp	2026-11-24 01:31:20.813456562 -0700
++++ b/src/gallium/drivers/zink/zink_draw.cpp	2026-11-24 01:31:20.838656562 -0700
+@@ -217,7 +217,7 @@
+ 
+ template <zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED>
+ static bool
+-update_gfx_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, enum mesa_prim mode)
++update_gfx_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, enum mesa_prim mode, bool *no_pipeline)
+ {
+    VkPipeline prev_pipeline = ctx->gfx_pipeline_state.pipeline;
+    const struct zink_screen *screen = zink_screen(ctx->base.screen);
+@@ -233,7 +233,13 @@
+          pipeline = zink_get_gfx_pipeline<DYNAMIC_STATE, true, false>(ctx, ctx->curr_program, &ctx->gfx_pipeline_state, mode);
+       else
+          pipeline = zink_get_gfx_pipeline<DYNAMIC_STATE, false, false>(ctx, ctx->curr_program, &ctx->gfx_pipeline_state, mode);
+-      assert(pipeline);
++      if (unlikely(!pipeline)) {
++         /* creating it failed (out of device memory, or a pipeline library it needs did): nothing to bind, the caller drops the draw; the state
++          * stays dirty so the next draw asks again */
++         ctx->gfx_pipeline_state.dirty = true;
++         *no_pipeline = true;
++         return false;
++      }
+       pipeline_changed = prev_pipeline != pipeline || ctx->shobj_draw;
+       if (BATCH_CHANGED || pipeline_changed)
+          VKCTX(CmdBindPipeline)(bs->cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+@@ -695,9 +701,12 @@
+    if (have_streamout && ctx->dirty_so_targets)
+       zink_emit_stream_output_targets(pctx);
+ 
++   bool no_pipeline = false;
+    bool pipeline_changed = ctx->gfx_pipeline_state.dirty || rp_state != ctx->gfx_pipeline_state.rp_state || ctx->gfx_dirty || ctx->dirty_gfx_stages || prim_changed || BATCH_CHANGED ?
+-                           update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode) :
++                           update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode, &no_pipeline) :
+                            false;
++   if (unlikely(no_pipeline))
++      return;
+ 
+    emit_dynamic_state<DYNAMIC_STATE, BATCH_CHANGED>(ctx, pipeline_changed, ctx->vp_state.num_viewports, ctx->curr_program->base.uses_shobj);
+ 
