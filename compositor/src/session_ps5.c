@@ -16,6 +16,7 @@
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
 #include "session_ops.h"
+#include "mmap_census.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
 #if PS5WL_ALLOC_SITE_PROFILE
@@ -1150,6 +1151,9 @@ static void host_memory_sample(void) {
 	enum { SPAN_BUCKETS = 8 };
 	static const char *const span_names[SPAN_BUCKETS] = {"<=16K", "<=64K", "<=256K", "<=1M", "<2M", "=2M", "<=8M", ">8M"};
 	uint64_t span_count[SPAN_BUCKETS] = {0}, span_resident[SPAN_BUCKETS] = {0}, no_access_regions = 0, no_access_bytes = 0;
+	/* default anonymous regions that overlap an mmap made by the executable's own code (mmap_census.c) and those that do not (libc/Mesa/RADV) */
+	uint64_t cover_regions[2] = {0}, cover_resident[2] = {0}, small_cover_regions[2] = {0}, small_cover_resident[2] = {0};
+	ps5wl_mmap_census_begin();
 	struct {
 		uint64_t start, span, delta;
 		unsigned kind;
@@ -1181,6 +1185,13 @@ static void host_memory_sample(void) {
 				span <= (8u << 20) ? 6 : 7;
 			span_count[b]++;
 			span_resident[b] += bytes;
+			const unsigned covered = ps5wl_mmap_census_cover(entry->kve_start, entry->kve_end) ? 1u : 0u;
+			cover_regions[covered]++;
+			cover_resident[covered] += bytes;
+			if (b <= 2) {
+				small_cover_regions[covered]++;
+				small_cover_resident[covered] += bytes;
+			}
 			if (entry->kve_protection == 0) {
 				no_access_regions++;
 				no_access_bytes += span;
@@ -1233,6 +1244,11 @@ static void host_memory_sample(void) {
 		for (unsigned i = 0; i < SPAN_BUCKETS && at < sizeof(line); i++)
 			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s:%llu/%lluMiB", span_names[i],
 				(unsigned long long)span_count[i], (unsigned long long)(span_resident[i] >> 20));
+		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-owner: default anonymous regions overlapping an executable-made mmap=%llu/%lluMiB, not (libc malloc, Mesa, RADV, kernel)=%llu/%lluMiB; of those <=256K: executable=%llu/%lluMiB other=%llu/%lluMiB",
+			(unsigned long long)cover_regions[1], (unsigned long long)(cover_resident[1] >> 20), (unsigned long long)cover_regions[0],
+			(unsigned long long)(cover_resident[0] >> 20), (unsigned long long)small_cover_regions[1], (unsigned long long)(small_cover_resident[1] >> 20),
+			(unsigned long long)small_cover_regions[0], (unsigned long long)(small_cover_resident[0] >> 20));
+		ps5wl_mmap_census_log();
 		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-spans (regions/resident)%s no_access=%llu/%lluKiB",
 			line, (unsigned long long)no_access_regions, (unsigned long long)(no_access_bytes >> 10));
 	}

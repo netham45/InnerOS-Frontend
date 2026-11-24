@@ -56,6 +56,9 @@
 #include "guest_mouse.h"
 #include "session.h"
 #include "session_ops.h"
+#if defined(PS5WL_PS5) && defined(PS5WL_OWN_LOOP)
+#include "ps5_loop.h"
+#endif
 #ifdef PS5WL_PS5
 #include "backend/ps5/ps5.h"
 #include "backend/ps5/guest_clock.h"
@@ -410,6 +413,9 @@ static void keyboard_handle_modifiers(
  * module + offset; a run that returns with the count still 0 was ended by something that does not call it. */
 extern void __real_wl_display_terminate(struct wl_display *display);
 static atomic_uint terminate_calls;
+#ifdef PS5WL_OWN_LOOP
+static atomic_bool loop_quit;      /* set by every terminate call; the compositor's own loop (run_event_loop) ends on it */
+#endif
 void __wrap_wl_display_terminate(struct wl_display *display) {
 	void *caller = __builtin_return_address(0);
 	Dl_info info;
@@ -419,8 +425,27 @@ void __wrap_wl_display_terminate(struct wl_display *display) {
 			(unsigned long)((char *)caller - (char *)info.dli_fbase));
 	else
 		ps5log("wl_display_terminate call #%u from %p (no module)", n, caller);
+#ifdef PS5WL_OWN_LOOP
+	atomic_store(&loop_quit, true);
+#endif
 	__real_wl_display_terminate(display);
 }
+
+#ifdef PS5WL_OWN_LOOP
+/* wl_display_run replacement (see ps5_loop.h): libwayland's loop returns silently when wl_event_loop_dispatch fails. */
+static void loop_flush(void *display) { wl_display_flush_clients(display); }
+static int loop_dispatch(void *display) { return wl_event_loop_dispatch(wl_display_get_event_loop(display), -1); }
+static bool loop_fd_alive(void *display) { return fcntl(wl_event_loop_get_fd(wl_display_get_event_loop(display)), F_GETFD) >= 0; }
+static void loop_backoff(void *display, unsigned ms) {
+	(void)display;
+	struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)ms * 1000000L };
+	nanosleep(&ts, NULL);
+}
+static enum ps5_loop_end run_event_loop(struct wl_display *display) {
+	const struct ps5_loop_ops ops = { display, loop_flush, loop_dispatch, loop_fd_alive, loop_backoff };
+	return ps5_loop_run(&ops, &loop_quit);
+}
+#endif
 #endif
 
 /* Quit means ending the guest session first (power button, bounded wait, HALT, detach) and only then the compositor.  Without
@@ -2717,7 +2742,12 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	ps5log("wl_display_run begin");
 	struct ps5_safety_marker eventloop_marker = ps5_safety_marker_enter("wl_display_dispatch");
 #endif
+#ifdef PS5WL_OWN_LOOP
+	const enum ps5_loop_end loop_end = run_event_loop(server.wl_display);
+	ps5log("event loop ended: %s", ps5_loop_end_name(loop_end));
+#else
 	wl_display_run(server.wl_display);
+#endif
 #ifdef PS5WL_PS5
 	ps5_safety_marker_leave(eventloop_marker);
 #endif
