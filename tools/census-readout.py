@@ -30,8 +30,10 @@ vm = None
 for line in open(a.log, errors='replace'):
     if 'default_resident=' in line and 'own-vmmap status=0' in line:
         anon = kv(line.split('own-vmmap')[1])
+        if samples and samples[-1]['anon'] is None:      # the census report precedes the own-vmmap line of the same 15 s sample
+            samples[-1]['anon'] = anon
     elif 'census: totals' in line:
-        cur = dict(totals=kv(line.split('census: totals')[1].split('scope=')[0]), anon=anon, sites={}, vm=None, classes='', line=line.strip()[:0])
+        cur = dict(totals=kv(line.split('census: totals')[1].split('scope=')[0]), anon=None, sites={}, vm=None, classes='', line=line.strip()[:0])
         samples.append(cur)
     elif cur is not None and 'census: live-classes' in line:
         cur['classes'] = line.split('live-classes')[1].strip()

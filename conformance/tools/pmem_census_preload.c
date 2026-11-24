@@ -201,14 +201,6 @@ static void report(const char *why)
     pthread_mutex_lock(&report_lock);
     busy = 1;
     fprintf(f, "census: report begin why=%s\n", why);
-    {   /* the process's anonymous resident bytes, in the console log's own-vmmap line format so tools/census-readout.py reads both */
-        FILE *st = fopen("/proc/self/status", "r");
-        char l[256];
-        unsigned long long kb = 0;
-        while (st && fgets(l, sizeof(l), st)) if (sscanf(l, "RssAnon: %llu kB", &kb) == 1) break;
-        if (st) fclose(st);
-        fprintf(f, "host-memory: own-vmmap status=0 default_resident=%llu\n", kb * 1024);
-    }
     const char *t = getenv("PMEM_CENSUS_TOP");
     ps5wl_census_report(emit, f, resolve, t ? (unsigned)atoi(t) : 16u);
     static struct ps5wl_vm_entry entries[PS5WL_VMCENSUS_MAX_ENTRIES];
@@ -217,6 +209,14 @@ static void report(const char *why)
     struct mallinfo2 mi = mallinfo2();
     fprintf(f, "census: glibc mallinfo2 in_use=%zu (uordblks=%zu hblkhd=%zu) arena=%zu free=%zu mmapped_chunks=%zu\n",
             mi.uordblks + mi.hblkhd, mi.uordblks, mi.hblkhd, mi.arena, mi.fordblks, mi.hblks);
+    {   /* the process's anonymous resident bytes, in the console log's own-vmmap line format so tools/census-readout.py reads both */
+        FILE *st = fopen("/proc/self/status", "r");
+        char l[256];
+        unsigned long long kb = 0;
+        while (st && fgets(l, sizeof(l), st)) if (sscanf(l, "RssAnon: %llu kB", &kb) == 1) break;
+        if (st) fclose(st);
+        fprintf(f, "host-memory: own-vmmap status=0 default_resident=%llu\n", kb * 1024);
+    }
     fprintf(f, "census: report end\n");
     busy = 0;
     pthread_mutex_unlock(&report_lock);
