@@ -67,9 +67,15 @@ can alias owned mappings and must not be added to physical usage. It does
 not query other processes or issue a memory sysctl.
 The native PS5 compositor configures Mesa Zink/RADV's persistent shader cache
 before starting gpud, using `/data/ps5wl/cache` (private mode 0700). It checks
-the app directory's ownership, probes a durable cache-file write/read, and
-logs `requested` or `refused`; refusal disables the cache rather than falling
-back to a writable path outside `/data/ps5wl`. Native host GL uses
+the app directory's ownership and writability (it writes nothing: no probe
+file, no fsync) and logs `requested` or `refused`; refusal disables the cache
+rather than falling back to a writable path outside `/data/ps5wl`. The cache
+is Mesa's database type with one part (one index and one data file), capped at
+64 MiB: the multi-file type made thousands of small file creates, renames and
+unlinks per run on the console's `/data`. The installer leaves a bundled file
+alone when the installed file already holds exactly the same bytes
+(`launcher/test-install-skip.py` checks the skip path on the host), instead of
+rewriting about 66 MB of driver libraries at every run. Native host GL uses
 `mesa_glthread=false`: vrend's per-command EGL unbind otherwise waits for
 Gallium's GLthread drain while holding the virgl lock. These settings affect
 only the native compositor/gpud, not the stock Linux guest. A `requested` log

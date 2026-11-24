@@ -2047,45 +2047,19 @@ static void destroy_backend(struct wlr_backend *backend) {
 /* The installed native compositor and gpud share one process. Set the cache
  * path before either RADV or Zink is loaded, never in the Linux guest. Mesa's
  * PS5 winsys has a fallback outside our app tree when this variable is unset.
- * Its default database cache is unnecessary here: multi-file uses checked
- * file creation, advisory locks, rename and a shared mmap index. */
-/* Mesa allocates a shared 2 MiB index before caching any shader. The SDK
- * file service can support ordinary writes yet reject posix_fallocate with
- * a nonstandard unsupported-operation code. Probe that exact sequence once
- * on our existing throwaway file, before loading Zink/RADV. Never touch the
- * mapping: an unsupported filesystem must not SIGBUS the compositor. */
-static void probe_native_cache_index(int fd) {
-	const off_t bytes = 8 + 65536 * 32;
-	errno = 0;
-	const int allocate_rc = posix_fallocate(fd, 0, bytes);
-	const int allocate_errno = errno;
-	errno = 0;
-	const int truncate_rc = ftruncate(fd, bytes);
-	const int truncate_errno = errno;
-	void *view = MAP_FAILED;
-	int map_errno = 0, unmap_rc = 0;
-	if (!truncate_rc) {
-		errno = 0;
-		view = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE,
-				MAP_SHARED, fd, 0);
-		map_errno = errno;
-		if (view != MAP_FAILED) unmap_rc = munmap(view, (size_t)bytes);
-	}
-	ps5log("native Mesa cache index preflight bytes=%lld fallocate_rc=%d fallocate_errno=%d ftruncate_rc=%d ftruncate_errno=%d shared_mmap=%s mmap_errno=%d munmap_rc=%d",
-			(long long)bytes, allocate_rc, allocate_errno, truncate_rc,
-			truncate_errno, view == MAP_FAILED ? "failed" : "ok",
-			map_errno, unmap_rc);
-}
-
+ * The cache is Mesa's database type with ONE part: a single index file and a
+ * single data file under /data/ps5wl/cache, capped at 64 MiB (Mesa compacts
+ * the data file when it is full). The multi-file type creates, renames and
+ * unlinks thousands of small files per run and the default database type
+ * spreads over 50 parts: both are metadata writes on the console's /data that
+ * a shader cache does not need. Nothing is written here at start: no probe
+ * file, no fsync; a directory Mesa cannot use just leaves the caches off. */
 static int configure_native_mesa_cache(void) {
 	static const char root[] = "/data/ps5wl";
 	static const char cache[] = "/data/ps5wl/cache";
 	const char *reason = NULL;
 	int error = 0;
 	struct stat st;
-	char probe[] = "/data/ps5wl/cache/.write-check-XXXXXX";
-	int fd = -1;
-	char value = 0;
 
 	if (getuid() != geteuid() || getgid() != getegid()) {
 		reason = "Mesa disables disk cache for mismatched real/effective credentials";
@@ -2119,66 +2093,17 @@ static int configure_native_mesa_cache(void) {
 		reason = "app cache directory is not private and owned by this user";
 		goto refuse;
 	}
-	fd = mkstemp(probe);
-	if (fd < 0) {
+	if (access(cache, W_OK | X_OK)) {
 		error = errno;
-		reason = "app cache directory cannot create files";
-		goto refuse;
-	}
-	if (fstat(fd, &st)) {
-		error = errno;
-		reason = "app cache file metadata could not be read";
-		close(fd);
-		unlink(probe);
-		goto refuse;
-	}
-	if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
-		error = EPERM;
-		reason = "app cache file is not a regular owned file";
-		close(fd);
-		unlink(probe);
-		goto refuse;
-	}
-	probe_native_cache_index(fd);
-	if (write(fd, "C", 1) != 1 || fsync(fd)) {
-		error = errno ? errno : EIO;
-		reason = "app cache file could not be durably written";
-		close(fd);
-		unlink(probe);
-		goto refuse;
-	}
-	if (close(fd)) {
-		error = errno;
-		reason = "app cache file close failed";
-		unlink(probe);
-		goto refuse;
-	}
-	fd = open(probe, O_RDONLY | O_NOFOLLOW);
-	if (fd < 0) {
-		error = errno;
-		reason = "app cache file could not be reopened";
-		unlink(probe);
-		goto refuse;
-	}
-	if (read(fd, &value, 1) != 1 || value != 'C') {
-		error = EIO;
-		reason = "app cache file could not be read back";
-		close(fd);
-		unlink(probe);
-		goto refuse;
-	}
-	int close_rc = close(fd);
-	int close_error = errno;
-	int unlink_rc = unlink(probe);
-	if (close_rc || unlink_rc) {
-		error = close_rc ? close_error : errno;
-		reason = "app cache probe cleanup failed";
+		reason = "app cache directory is not writable";
 		goto refuse;
 	}
 	if (setenv("MESA_SHADER_CACHE_DIR", cache, 1) ||
 			setenv("XDG_CACHE_HOME", cache, 1) ||
-			setenv("MESA_DISK_CACHE_DATABASE", "0", 1) ||
-			setenv("MESA_DISK_CACHE_MULTI_FILE", "1", 1) ||
+			setenv("MESA_DISK_CACHE_DATABASE", "1", 1) ||
+			setenv("MESA_DISK_CACHE_MULTI_FILE", "0", 1) ||
+			setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "1", 1) ||
+			setenv("MESA_SHADER_CACHE_MAX_SIZE", "64M", 1) ||
 			setenv("MESA_SHADER_CACHE_SHOW_STATS", PS5WL_MESA_CACHE_STATS ? "1" : "0", 1) ||
 			setenv("MESA_SHADER_CACHE_DISABLE", "0", 1)) {
 		error = errno;
@@ -2187,7 +2112,7 @@ static int configure_native_mesa_cache(void) {
 	}
 	/* A writable path does not establish a hit. Mesa reports real hits and
 	 * misses when each native disk cache is destroyed, not at startup. */
-	ps5log("native Mesa cache Zink+RADV requested path=%s private writable fsync=ok stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
+	ps5log("native Mesa cache Zink+RADV requested path=%s private writable, database type 1 part max 64M, stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
 			cache, PS5WL_MESA_CACHE_STATS ? "enabled" : "disabled");
 	return 0;
 

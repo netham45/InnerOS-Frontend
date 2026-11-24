@@ -121,6 +121,10 @@ static int directory(const char *path) {
 static int save(const char *path, const void *data, size_t size) {
  char tmp[512];
  if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return -1;
+ if (fs_file_matches(path, data, size)) {
+  INSTALL_STEP("installer startup save unchanged path=%s bytes=%zu", path, size);
+  return 0;
+ }
  INSTALL_STEP("installer startup save begin path=%s bytes=%zu", path, size);
  int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
  if (fd < 0) return -1;
@@ -151,6 +155,10 @@ static int install_recipe(void) {
   "key Alt+Space\ntext vkcube\nkey Enter\nwait vkcube\n"
   "key Alt+Space\ntext konsole --hold -e glxinfo\nkey Enter\n"
   "delay 90\nlogout\nwait greeter\n";
+ if (fs_file_matches(ROOT "/script-input.recipe", recipe, sizeof(recipe)-1)) {
+  INSTALL_STEP("installer startup script unchanged");
+  return 0;
+ }
  const char *tmp=ROOT "/script-input.recipe.new";
  INSTALL_STEP("installer startup script begin path=%s bytes=%zu", tmp, sizeof(recipe)-1);
  int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);

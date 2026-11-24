@@ -1064,7 +1064,7 @@ the renderer fault. Core-side attach-before-submit ordering on the first
 13q async-status run is under investigation; Q/13n did not log an illegal
 resource, but failed independently on its older direct ceiling.
 
-The PS5 Mesa disk cache uses private `/data/ps5wl/cache`. Sony's `posix_fallocate`
+The PS5 Mesa disk cache uses private `/data/ps5wl/cache` as Mesa's database type with one part capped at 64 MiB (a single index and data file; no start-up probe write). Sony's `posix_fallocate`
 returns `ENOSYS` for its index; `0012-ps5-cache-index-fallocate.patch` retries
 with `ftruncate` before `MAP_SHARED`, rather than silently leaving the index
 empty. The cache's existing opt-in destruction summary reports hits/misses
