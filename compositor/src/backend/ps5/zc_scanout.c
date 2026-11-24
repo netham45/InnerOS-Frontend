@@ -58,6 +58,10 @@ static uint32_t zc_trace_ms(void) {
 }
 #endif
 
+/* A scanout image destroyed while a render that may sample it is still executing: its texture and buffer are released when
+ * that render completes (the host-memory render is no longer waited for at submit). */
+struct zc_grave { struct zc_grave *next; struct wlr_texture *texture; struct wlr_buffer *buffer; };
+
 struct ps5_zc_scanout {
     struct wl_display *display;
     struct wl_global *global;
@@ -68,6 +72,8 @@ struct ps5_zc_scanout {
     struct wl_list images;
     struct ps5_zc_image *active;
     unsigned imported; /* images holding a mapped, acquired buffer (bounded) */
+    bool render_inflight;     /* a commit was made whose render has not been reported complete (ps5_zc_scanout_render_complete) */
+    struct zc_grave *graveyard;
 #if PS5WL_ZC_TRACE
     struct zc_trace trace;
 #endif
@@ -101,6 +107,8 @@ struct ps5_zc_image {
     uint32_t pending_seq;
     uint32_t min_commit_seq;
     bool pending, failed;
+    bool composed;            /* the commit listener saw this frame's commit; done waits for its render */
+    uint32_t render_seq;      /* that commit's sequence */
 };
 
 static uint64_t words64(const uint32_t *words) {
@@ -277,6 +285,14 @@ void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *owner) { zc_trace_report
 #define ZT(owner, kind, handle, seq, arg) ((void)0)
 #endif
 
+static void zc_free_image_memory(struct ps5_zc_scanout *owner, struct wlr_texture *texture, struct wlr_buffer *buffer) {
+    if (texture) wlr_texture_destroy(texture);
+    if (buffer) {
+        wlr_buffer_drop(buffer);
+        owner->imported--;
+    }
+}
+
 static void image_fail(struct ps5_zc_image *image, uint32_t reason) {
     if (image->failed) return;
     image->failed = true;
@@ -324,6 +340,7 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     image->pending_seq = seq;
     image->min_commit_seq = owner->output->commit_seq + 1;
     image->pending = true;
+    image->composed = false;
     PDISP_ZC_PRESENT(pdisp_t_recv, seq, image->handle, !zc_buffer_from(image->buffer)->dumb);
     wlr_output_schedule_frame(owner->output);
 }
@@ -352,11 +369,17 @@ static void image_destroy_resource(struct wl_resource *resource) {
     }
     ZT(image->owner, ZT_DESTROY, image->handle, 0, image->pending);
     if (image->pending) ZT(image->owner, ZT_DROP, image->handle, image->pending_seq, 0);
-    if (image->texture) wlr_texture_destroy(image->texture);
-    if (image->buffer) {
-        wlr_buffer_drop(image->buffer);
-        image->owner->imported--;
+    if (image->owner->render_inflight && (image->texture || image->buffer)) {
+        /* the render in flight may still sample this image: release it when that render completes */
+        struct zc_grave *grave = calloc(1, sizeof(*grave));
+        if (grave) {
+            grave->texture = image->texture; grave->buffer = image->buffer;
+            grave->next = image->owner->graveyard; image->owner->graveyard = grave;
+            free(image);
+            return;
+        }
     }
+    zc_free_image_memory(image->owner, image->texture, image->buffer);
     free(image);
 }
 
@@ -410,10 +433,12 @@ static void bind_scanout(struct wl_client *client, void *data,
     wl_resource_set_implementation(resource, &scanout_impl, data, NULL);
 }
 
-/* A frame of a guest image is READ by the render pass of the commit that shows it, and the PS5's host-memory render pass has
- * waited for its submit to complete before the backend commits (wlroots patch 0005). The image is therefore free at the
- * COMMIT, not when the flip reaches the display a vblank (or two) later: answering at the flip capped a guest that waits for
- * done at ~30 Hz (present -> done 28.5 ms average). The composed buffer stays held through the flip by the backend. */
+/* A frame of a guest image is READ by the render pass of the commit that shows it. The PS5's host-memory render pass is
+ * submitted without a CPU wait (wlroots patch 0005) and completes on the backend's render worker; the backend then flips and
+ * calls ps5_zc_scanout_render_complete, which answers `done`: only then may the guest rewrite the image. The image is free at
+ * the render's completion, not when the flip reaches the display a vblank (or two) later: answering at the flip capped a guest
+ * that waits for done at ~30 Hz (present -> done 28.5 ms average). The composed buffer stays held through the flip by the
+ * backend. This listener only records which frames the commit composed. */
 static void output_commit(struct wl_listener *listener, void *event_data) {
     PS5_SAFETY_MARK_CALLBACK("zc_output_commit");
     struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_commit);
@@ -421,15 +446,35 @@ static void output_commit(struct wl_listener *listener, void *event_data) {
     if (event->output != owner->output || !(event->state->committed & WLR_OUTPUT_STATE_BUFFER)) return;
     const uint32_t commit_seq = owner->output->commit_seq;
     PDISP_ZC_COMMIT_BEGIN(commit_seq);
+    owner->render_inflight = true;
     struct ps5_zc_image *image;
     wl_list_for_each(image, &owner->images, link) {
-        if (image->pending &&
+        if (image->pending && !image->composed &&
                 (int32_t)(commit_seq - image->min_commit_seq) >= 0) {
+            image->composed = true;
+            image->render_seq = commit_seq;
+        }
+    }
+}
+
+void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commit_seq) {
+    PS5_SAFETY_MARK_CALLBACK("zc_render_complete");
+    struct ps5_zc_image *image;
+    wl_list_for_each(image, &owner->images, link) {
+        if (image->pending && image->composed && (int32_t)(commit_seq - image->render_seq) >= 0) {
             image->pending = false;
+            image->composed = false;
             ZT(owner, ZT_DONE, image->handle, image->pending_seq, commit_seq);
             ps5_zc_image_send_done(image->resource, image->pending_seq);
             PDISP_ZC_DONE(image->handle, image->pending_seq);
         }
+    }
+    owner->render_inflight = false;
+    while (owner->graveyard) {
+        struct zc_grave *grave = owner->graveyard;
+        owner->graveyard = grave->next;
+        zc_free_image_memory(owner, grave->texture, grave->buffer);
+        free(grave);
     }
 }
 
@@ -489,6 +534,12 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
     while (!wl_list_empty(&owner->images)) {
         struct ps5_zc_image *image = wl_container_of(owner->images.next, image, link);
         wl_resource_destroy(image->resource);
+    }
+    while (owner->graveyard) {
+        struct zc_grave *grave = owner->graveyard;
+        owner->graveyard = grave->next;
+        zc_free_image_memory(owner, grave->texture, grave->buffer);
+        free(grave);
     }
     if (owner->output) {
         wl_list_remove(&owner->output_commit.link);

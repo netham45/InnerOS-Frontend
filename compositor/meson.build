@@ -68,7 +68,7 @@ if meson.is_cross_build()
     command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
   sources += [zc_server_header, zc_protocol_code]
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
-    'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/pad_events.c',
+    'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c', '../common/ps5log/flight.c'] + pdisp_sources
   if get_option('profile')
@@ -350,6 +350,9 @@ if not meson.is_cross_build()
   pad_events_test = executable('pad-events-test',
     ['tests/pad_events.c', 'src/backend/ps5/pad_events.c'])
   test('ps5-pad-events', pad_events_test)
+  render_wait_test = executable('render-wait-test', ['tests/render-wait-host.c', 'src/backend/ps5/render_wait.c'],
+    include_directories: include_directories('src/backend/ps5'), dependencies: [wayland_server, dependency('threads')])
+  test('ps5-render-wait', render_wait_test, timeout: 60, is_parallel: false) # timing test: needs an otherwise idle core
   profile_stats_test = executable('profile-stats-test',
     ['tests/profile_stats.c', 'src/backend/ps5/profile_stats.c'])
   test('ps5-profile-stats', profile_stats_test)

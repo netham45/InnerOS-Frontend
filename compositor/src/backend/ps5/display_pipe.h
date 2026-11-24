@@ -74,6 +74,7 @@ void pdisp_output_frame_begin_at(uint64_t t);
 void pdisp_render_start_at(uint64_t t, uint64_t cpu);
 void pdisp_render_end_at(uint64_t t, uint64_t cpu);
 void pdisp_output_frame_end_at(uint64_t t);
+void pdisp_frame_callbacks_at(uint64_t t, uint32_t commit_seq);
 void pdisp_backend_commit_at(uint64_t t, uint32_t commit_seq);
 void pdisp_flip_complete_at(uint64_t t_handled, uint64_t stamp_ns, uint32_t commit_seq);
 void pdisp_flip_complete_ts(const struct timespec *stamp, uint32_t commit_seq);
@@ -104,6 +105,7 @@ void pdisp_reset_at(uint64_t now); /* host tests */
 #define PDISP_RENDER_START() pdisp_render_start_at(pdisp_now(), pdisp_cpu_now())
 #define PDISP_RENDER_END() pdisp_render_end_at(pdisp_now(), pdisp_cpu_now())
 #define PDISP_OUTPUT_FRAME_END() pdisp_output_frame_end_at(pdisp_now())
+#define PDISP_FRAME_CALLBACKS(commit_seq) pdisp_frame_callbacks_at(pdisp_now(), (commit_seq))
 #define PDISP_BACKEND_COMMIT(commit_seq) pdisp_backend_commit_at(pdisp_now(), (commit_seq))
 #define PDISP_FLIP_COMPLETE(stamp_ptr, commit_seq) pdisp_flip_complete_ts((stamp_ptr), (commit_seq))
 #define PDISP_CURSOR_RECV() pdisp_cursor_recv()
@@ -129,6 +131,7 @@ void pdisp_reset_at(uint64_t now); /* host tests */
 #define PDISP_RENDER_START() ((void)0)
 #define PDISP_RENDER_END() ((void)0)
 #define PDISP_OUTPUT_FRAME_END() ((void)0)
+#define PDISP_FRAME_CALLBACKS(commit_seq) ((void)0)
 #define PDISP_BACKEND_COMMIT(commit_seq) ((void)0)
 #define PDISP_FLIP_COMPLETE(stamp_ptr, commit_seq) ((void)0)
 #define PDISP_CURSOR_RECV() ((void)0)

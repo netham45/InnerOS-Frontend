@@ -70,6 +70,12 @@ int scePadReadState(int, struct ps5_pad_data *);
  * The backend does not count idle re-flips as new input presentation. */
 void ps5_profile_input_event(uint32_t event_ms);
 struct wlr_backend *ps5_backend_create(struct wl_display *display);
+/* Host-memory render completion (render_wait.h). Attach the renderer and the report that runs on the dispatch thread once a
+ * commit's render completed and its flip was submitted; NULL renderer detaches (stops the waiter: call before destroying the
+ * renderer). render_done_pending: the current commit's report has not run yet. */
+struct wlr_renderer;
+void ps5_backend_set_render(struct wlr_backend *, struct wlr_renderer *, void (*render_done)(void *data, uint32_t commit_seq), void *data);
+bool ps5_backend_render_done_pending(struct wlr_backend *);
 struct wlr_allocator;
 struct wlr_renderer;
 struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);

@@ -62,11 +62,17 @@ and must not be used with arbitrary drivers. The host test leaves it false.
 
 The image uses `VK_EXT_external_memory_host` and is imported once per buffer,
 with framebuffers cached as renderer addons. Host targets skip sync_file
-acquire/export, use `VK_QUEUE_FAMILY_IGNORED`, and **CPU-wait the submitted
-renderer timeline before returning**. The host-target wait is bounded to two
-seconds for the GPU experiment ladder. A failed submit/wait means the caller
-must stop using the device and retain all possibly in-flight allocations;
-PS5 diagnostics exit via `LoadExec("exit")` without tearing them down.
+acquire/export, use `VK_QUEUE_FAMILY_IGNORED`, and are **submitted without a CPU
+wait**: `wlr_render_pass_submit` returns once the work is queued. The caller owns
+completion: `wlr_vk_renderer_host_submit_point()` is the timeline point of the
+newest host-target submit and `wlr_vk_renderer_host_wait(renderer, point,
+timeout_ns)` blocks (callable from any thread) until it completed. The buffer
+must not be flipped, read back, handed to a client or have its memory released
+before that. ps5wl waits on a worker thread (`backend/ps5/render_wait.c`, bounded
+to two seconds), so the Wayland dispatch thread never sleeps in the GPU wait.
+A failed or timed-out wait means the caller must stop using the device and retain
+all possibly in-flight allocations; PS5 diagnostics exit via `LoadExec("exit")`
+without tearing them down.
 Timeline-fd signaling is not supported for host targets. A texture created from
 a rendered host buffer borrows its image, retains the buffer and supports both
 sampling and the screencopy readback API without copying through a CPU target.

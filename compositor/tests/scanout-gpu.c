@@ -5,6 +5,7 @@
 #include "ps5log.h"
 #include "tiling.h"
 #include <drm_fourcc.h>
+#include <wlr/render/vulkan.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,7 +67,9 @@ static int draw(struct wlr_renderer *renderer, struct target *target) {
   .filter_mode = WLR_SCALE_FILTER_NEAREST, .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
   .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR});
  bool submitted = wlr_render_pass_submit(pass);
- ps5log("E%d render submit=%d (host-memory renderer CPU fence wait before return)", SCANOUT_STAGE, submitted);
+ /* the renderer submits host-memory targets without a CPU wait: complete the render before the readback below */
+ if (submitted) submitted = wlr_vk_renderer_host_wait(renderer, wlr_vk_renderer_host_submit_point(renderer), 2000000000ull);
+ ps5log("E%d render submit=%d (host-memory pass completed by the caller's timeline wait)", SCANOUT_STAGE, submitted);
  if (!submitted) finish(2); /* Never tear down potentially submitted images. */
  wlr_texture_destroy(texture);
  wlr_color_transform_unref(linear);

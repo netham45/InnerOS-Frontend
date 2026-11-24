@@ -203,6 +203,10 @@ void pdisp_output_frame_end_at(uint64_t t) {
     else if (fl.valid && fl.f.t_begin == cur.t_begin) fl.f.t_fcb = t; /* wlr_scene_output_send_frame_done just ran */
     cur.active = false;
 }
+/* The frame callbacks of commit `commit_seq` went out after its render completed (they are no longer sent inside output_frame). */
+void pdisp_frame_callbacks_at(uint64_t t, uint32_t commit_seq) {
+    if (fl.valid && fl.commit_seq == commit_seq && fl.f.rendered) fl.f.t_fcb = t;
+}
 
 /* ---------------- commit / done / flip ---------------- */
 

@@ -199,6 +199,7 @@ struct tinywl_output {
 	struct wl_listener frame;
 	struct wl_listener request_state;
 	struct wl_listener destroy;
+	bool frame_done_deferred; /* output_frame left the frame callbacks to server_render_done (PS5) */
 };
 
 struct tinywl_toplevel {
@@ -1425,6 +1426,30 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
 	wlr_seat_pointer_notify_frame(server->seat);
 }
 
+#ifdef PS5WL_PS5
+/* The render of a commit completed and the backend submitted its flip (backend.c render_ready, dispatch thread): the guest's
+ * images that commit composed are free (`done`), then the frame callbacks go out. Before the render wait moved to a worker
+ * thread both happened inside output_frame; the order is unchanged, the dispatch thread just no longer sleeps in between. */
+static void server_render_done(void *data, uint32_t commit_seq) {
+	struct tinywl_server *server = data;
+	if (server->zc_scanout != NULL)
+		ps5_zc_scanout_render_complete(server->zc_scanout, commit_seq);
+	struct tinywl_output *output;
+	wl_list_for_each(output, &server->outputs, link) {
+		if (!output->frame_done_deferred)
+			continue;
+		output->frame_done_deferred = false;
+		struct wlr_scene_output *scene_output = wlr_scene_get_scene_output(server->scene, output->wlr_output);
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		ps5_guest_clock_from_host_timespec(&now);
+		if (scene_output != NULL)
+			wlr_scene_output_send_frame_done(scene_output, &now);
+		PDISP_FRAME_CALLBACKS(commit_seq);
+	}
+}
+#endif
+
 static void output_frame(struct wl_listener *listener, void *data) {
 #ifdef PS5WL_PS5
 	struct ps5_safety_marker marker = ps5_safety_marker_enter("output_frame");
@@ -1488,6 +1513,11 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	clock_gettime(CLOCK_MONOTONIC, &now);
 #ifdef PS5WL_PS5
 	ps5_guest_clock_from_host_timespec(&now);
+#endif
+#ifdef PS5WL_PS5
+	if (ps5_backend_render_done_pending(output->server->backend))
+		output->frame_done_deferred = true; /* server_render_done sends them once the render completed */
+	else
 #endif
 	wlr_scene_output_send_frame_done(scene_output, &now);
 #ifdef PS5WL_PS5
@@ -2422,6 +2452,9 @@ static int compositor_main(int argc, char *argv[]) {
 #endif
 
 	wlr_renderer_init_wl_display(server.renderer, server.wl_display);
+#ifdef PS5WL_PS5
+	ps5_backend_set_render(server.backend, server.renderer, server_render_done, &server);
+#endif
 
 	/* A Linux guest (LKL) draws with Venus and presents through zwp_linux_dmabuf_v1. Its "dma-bufs" are shared-memory objects (the guest GPU's blobs, plan 3.11),
 	 * this compositor has no DRM device, and a renderer that can import DMA-BUF already got the stock global above: offer the global without one. The buffers
@@ -2452,6 +2485,9 @@ static int compositor_main(int argc, char *argv[]) {
 #endif
 	if (server.allocator == NULL) {
 		wlr_log(WLR_ERROR, "failed to create wlr_allocator");
+#ifdef PS5WL_PS5
+		ps5_backend_set_render(server.backend, NULL, NULL, NULL);
+#endif
 		wlr_renderer_destroy(server.renderer);
 #ifdef PS5WL_PS5
 		ps5_renderer_finish();
@@ -2886,6 +2922,9 @@ native_virgl_continue:
 	wlr_xcursor_manager_destroy(server.cursor_mgr);
 	wlr_cursor_destroy(server.cursor);
 	wlr_allocator_destroy(server.allocator);
+#ifdef PS5WL_PS5
+	ps5_backend_set_render(server.backend, NULL, NULL, NULL); /* stop the render waiter before its renderer goes */
+#endif
 	wlr_renderer_destroy(server.renderer);
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	stop_gpu_daemon();

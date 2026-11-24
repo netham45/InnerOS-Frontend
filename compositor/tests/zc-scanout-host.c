@@ -224,14 +224,29 @@ static unsigned scene_nodes(void) {
 struct commit_arg { uint32_t seq; };
 static void emit_present(void *a) {
 	struct commit_arg *c = a;
-	/* the backend's commit event: the render pass has completed (host-memory passes wait for their submit) */
+	/* the backend's commit event: the render pass is SUBMITTED, not complete; done follows ps5_zc_scanout_render_complete */
 	struct wlr_output_state state = {.committed = WLR_OUTPUT_STATE_BUFFER};
 	struct wlr_output_event_commit ev = {.output = &output, .state = &state};
 	wl_signal_emit_mutable(&output.events.commit, &ev);
 }
 static void commit_seq(uint32_t seq) { struct commit_arg a = {seq}; on_server(emit_present, &a); sync_client(); }
 static uint32_t hw_seq;
-static void flip(void) { hw_seq = output.commit_seq + 1; output.commit_seq = hw_seq; commit_seq(hw_seq); }
+/* backend.c render_ready(): the render worker saw the commit's timeline complete.
+ * Failing mutants (this test only; each must abort it):  -DZCRW_MUTANT_NO_COMPLETE  the completion is never reported;
+ *                                                         -DZCRW_MUTANT_STALE_SEQ    it is reported for the previous commit. */
+static void render_complete_cb(void *a) { ps5_zc_scanout_render_complete(zc, *(uint32_t *)a); }
+static void complete_render(uint32_t seq) {
+#if defined(ZCRW_MUTANT_NO_COMPLETE)
+	(void)seq;
+#else
+#if defined(ZCRW_MUTANT_STALE_SEQ)
+	seq -= 1;
+#endif
+	on_server(render_complete_cb, &seq); sync_client();
+#endif
+}
+static void commit_only(void) { hw_seq = output.commit_seq + 1; output.commit_seq = hw_seq; commit_seq(hw_seq); }
+static void flip(void) { commit_only(); complete_render(hw_seq); }
 static void present(struct cimage *c, uint32_t seq) { ps5_zc_image_present(c->obj, seq, 0, 0, W, H); sync_client(); }
 static unsigned queued_scene_calls(void) { unsigned n = 0; (void)n; return scene_enabled(); }
 
@@ -275,8 +290,10 @@ static void pd_frame(bool idle) {
 	pd_step(PD_RE, 0, NULL);
 	const uint32_t cs = output.commit_seq + 1;
 	pd_step(PD_BACKEND_COMMIT, 0, NULL);
-	flip();                                                   /* the commit listener in zc_scanout.c: done */
-	usleep(1000); pd_step(PD_END, 0, NULL); usleep(6000);
+	commit_only();                                            /* the commit listener in zc_scanout.c: composed, no done yet */
+	usleep(500); pd_step(PD_END, 0, NULL);                    /* output_frame returns: the render is still on the GPU */
+	usleep(1500); complete_render(hw_seq);                    /* the render worker's report: done */
+	usleep(6000);
 #ifndef PDISP_MUTANT_SWAP_STAMPS
 	clock_gettime(CLOCK_MONOTONIC, &stamp);
 #endif
@@ -426,6 +443,21 @@ int main(void) {
 	destroy_image(unknown);
 	puts("forged descriptor -> EACCES, unknown handle -> ENOENT (never 35)");
 
+	/* 10b. done waits for the render: a commit only composes; the guest image is answered, and an image destroyed while the
+	 * render may still sample it is released, when the render completes. */
+	{
+		unsigned d0 = retry->done_count;
+		present(retry, 700);
+		commit_only();
+		assert(retry->done_count == d0);                                   /* composed, render not complete: no done */
+		unsigned rel0 = releases;
+		destroy_image(fill[4]); fill[4] = NULL;                            /* destroyed while the render is in flight */
+		assert(releases == rel0);                                          /* its texture/buffer are kept until then */
+		complete_render(hw_seq);
+		assert(retry->done_count == d0 + 1 && retry->last_done == 700);
+		assert(releases == rel0 + 1);
+		puts("done is sent when the render completes, not at the commit; an image destroyed meanwhile is released then");
+	}
 	/* trace: the ring and counters describe the sequence the test just ran (the next field report). */
 	{
 		extern void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *);
@@ -457,7 +489,8 @@ int main(void) {
 			ps->render_done.n == N && ps->recv_done.n == N && ps->done_flip.n == N && ps->stamp_handled.n == N && ps->flip_lag.n == N);
 		/* every stage lasted at least the time the driver slept in it (a log2 bucket below that is a wrong stamp) */
 		assert(pd_below(&ps->recv_event, 3000) == 0 && pd_below(&ps->event_render, 500) == 0 && pd_below(&ps->render, 4000) == 0);
-		assert(pd_below(&ps->recv_done, 7500) == 0 && pd_below(&ps->done_flip, 7000) == 0 && pd_below(&ps->stamp_handled, 2000) == 0);
+		assert(pd_below(&ps->recv_done, 9000) == 0 && pd_below(&ps->done_flip, 6000) == 0 && pd_below(&ps->stamp_handled, 2000) == 0);
+		assert(pd_below(&ps->render_done, 2000) == 0);
 		assert(ps->recv_done.max_us < 5000000 && ps->render.max_us < 5000000);
 		/* two frames pending at one commit: the older image's frame is superseded and both complete */
 		present(retry, 300); present(img[0], 301);

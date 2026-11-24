@@ -109,6 +109,9 @@ static void draw(struct wlr_renderer *renderer, struct wlr_buffer *buffer,
 	});
 	pixman_region32_fini(&clip);
 	assert(wlr_render_pass_submit(pass));
+	/* The renderer submits host-memory targets without a CPU wait: complete the render before anything reads the target. */
+	if (wlr_renderer_is_vk(renderer))
+		assert(wlr_vk_renderer_host_wait(renderer, wlr_vk_renderer_host_submit_point(renderer), 2000000000ull));
 	wlr_color_transform_unref(transform);
 }
 static unsigned compare(struct wlr_renderer *gpu, struct wlr_buffer *gb,

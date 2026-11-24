@@ -16,6 +16,7 @@
 #include "color.h"
 #include "flip_pacing.h"
 #include "display_pipe.h"
+#include "render_wait.h"
 #include <drm_fourcc.h>
 #include <sys/event.h>
 #include "tiling.h"
@@ -34,6 +35,7 @@
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/drm_format_set.h>
+#include <wlr/render/vulkan.h>
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output_layer.h>
 #ifndef PS5WL_FLIP_TIMING
@@ -78,6 +80,16 @@ struct ps5_backend {
  struct kevent *queue;
  struct wl_event_source *flip_source, *idle_flip_source;
  struct ps5_flip_pacing pacing;
+ /* Host-memory render completion (render_wait.h): the dispatch thread submits, a worker waits, render_ready() flips and
+  * reports the render done. renderer/render_done are set by ps5_backend_set_render. */
+ struct ps5_render_wait *render_wait;
+ struct wl_event_source *render_source;
+ struct wlr_renderer *renderer;
+ void (*render_done)(void *data, uint32_t commit_seq);
+ void *render_done_data;
+ bool flip_deferred;      /* the commit's flip waits for its render */
+ bool done_outstanding;   /* a render-done report for the current commit has not been handled yet */
+ unsigned done_seq;       /* the commit_seq that report is for */
 #if PS5WL_FLIP_TIMING
  struct ps5_flip_timing flip_timing;
  uint64_t flip_timing_report_ns;
@@ -241,20 +253,31 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  if (s->buffer->impl == &render_buffer_impl) {
   struct ps5_render_buffer *buffer = from_buffer(s->buffer);
   if (buffer->backend != b || s->buffer == b->current_buffer) return false;
-  /* wlroots' host-memory render pass CPU-waits its timeline before commit.
-   * Holding the buffer through the flip keeps the on-screen image immutable. */
+  /* wlroots' host-memory render pass is submitted, not waited for (wlroots patch 0005): a worker waits for its timeline
+   * point off the dispatch thread and render_ready() then submits the flip and reports the render done (the guest image
+   * is free, frame callbacks go out). Holding the buffer through the flip keeps the on-screen image immutable. */
+  const uint64_t point = b->renderer && b->render_wait && wlr_renderer_is_vk(b->renderer) ?
+   wlr_vk_renderer_host_submit_point(b->renderer) : 0;
   struct wlr_buffer *locked = wlr_buffer_lock(s->buffer);
-  int rc = sceVideoOutSubmitFlip(b->video, buffer->index, 1, b->flips + 1);
-  if (rc) { wlr_buffer_unlock(locked); ps5log("GPU SubmitFlip rc=%#x", rc); return false; }
+  if (point) {
+   if (!ps5_render_wait_submit(b->render_wait, output->commit_seq + 1, point)) {
+    wlr_buffer_unlock(locked); ps5log("GPU render wait queue refused the commit"); return false;
+   }
+   b->flip_deferred = true;
+  } else {
+   int rc = sceVideoOutSubmitFlip(b->video, buffer->index, 1, b->flips + 1);
+   if (rc) { wlr_buffer_unlock(locked); ps5log("GPU SubmitFlip rc=%#x", rc); return false; }
+   flip_submitted(b, 0);
+   if (b->render_wait) ps5_render_wait_post(b->render_wait, output->commit_seq + 1);
+  }
+  b->done_outstanding = b->render_wait != NULL; b->done_seq = output->commit_seq + 1;
   b->pending_buffer = locked;
   b->pending_index = buffer->index; b->pending = true;
-  flip_submitted(b, 0);
   b->commit_seq = output->commit_seq + 1;
   PDISP_BACKEND_COMMIT(b->commit_seq);
   if (++b->composites == 1 || b->composites % (60 * 15) == 0)
    ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
     (unsigned long long)b->composites, buffer->index);
-  return true;
  }
  void *pixels; uint32_t format; size_t stride;
  if (!wlr_buffer_begin_data_ptr_access(s->buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
@@ -297,6 +320,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  b->pending = true;
  b->commit_seq = output->commit_seq + 1;
  PDISP_BACKEND_COMMIT(b->commit_seq);
+ b->done_outstanding = b->render_wait != NULL; b->done_seq = b->commit_seq;
+ if (b->render_wait) ps5_render_wait_post(b->render_wait, b->commit_seq); /* the CPU copy above is the render */
  if (++b->composites == 1 || b->composites % (60 * 15) == 0)
   ps5log("pixman composed buffer count=%llu damaged_rects=%d stride=%zu format=%08x",
    (unsigned long long)b->composites, n, stride, format);
@@ -518,6 +543,32 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  ps5_safety_marker_leave(marker);
  return 0;
 }
+/* The render of the pending commit completed (or its bounded wait failed): flip it, then report it done. Runs on the dispatch
+ * thread, so a render that takes the GPU many milliseconds no longer stalls Wayland dispatch, input or the flip pipe. */
+static int render_ready(int fd, uint32_t mask, void *data) {
+ struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_render_ready");
+ (void)fd; (void)mask;
+ struct ps5_backend *b = data; struct ps5_render_done done;
+ while (ps5_render_wait_take(b->render_wait, &done)) {
+  if (!done.ok) ps5log("render wait failed or timed out commit_seq=%u: flipping anyway", done.commit_seq);
+  if (b->flip_deferred && done.commit_seq == b->commit_seq) {
+   b->flip_deferred = false;
+   int rc = sceVideoOutSubmitFlip(b->video, b->pending_index, 1, b->flips + 1);
+   if (rc) {
+    static const char failed[] = "STOP VideoOut flip submit failed; preserving GPU mappings\n";
+    ps5log("GPU SubmitFlip rc=%#x", rc);
+    ps5log_emergency_write(failed, sizeof(failed) - 1);
+    ps5log_flush_wait(250);
+    ps5_process_exit(2);
+   }
+   flip_submitted(b, 0);
+  }
+  if (done.commit_seq == b->done_seq) b->done_outstanding = false;
+  if (b->render_done) b->render_done(b->render_done_data, done.commit_seq);
+ }
+ ps5_safety_marker_leave(marker);
+ return 0;
+}
 static void first_frame(void *data) {
  struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_first_frame");
  struct ps5_backend *b = data;
@@ -563,6 +614,30 @@ static bool backend_start(struct wlr_backend *base) {
 #endif
  return true;
 }
+/* Attach the renderer whose host-memory passes this backend flips and the render-done report (NULL renderer: detach; stops
+ * the waiter, so it must precede the renderer's destruction). */
+void ps5_backend_set_render(struct wlr_backend *base, struct wlr_renderer *renderer,
+ void (*render_done)(void *data, uint32_t commit_seq), void *data) {
+ struct ps5_backend *b = wl_container_of(base, b, base);
+ if (!renderer) {
+  if (b->render_source) { wl_event_source_remove(b->render_source); b->render_source = NULL; }
+  if (b->render_wait) { ps5_render_wait_destroy(b->render_wait); b->render_wait = NULL; }
+ }
+ b->renderer = renderer;
+ b->render_done = render_done;
+ b->render_done_data = data;
+}
+bool ps5_backend_render_done_pending(struct wlr_backend *base) {
+ struct ps5_backend *b = wl_container_of(base, b, base);
+ return b->done_outstanding;
+}
+static bool render_wait_fn(void *ctx, uint64_t point, uint64_t timeout_ns) {
+ struct ps5_backend *b = ctx;
+ return wlr_vk_renderer_host_wait(b->renderer, point, timeout_ns);
+}
+static void render_thread_init(void) {
+ if (ps5_safety_thread_stack(5)) ps5log("render wait thread sigaltstack failed errno=%d", errno);
+}
 static void backend_destroy(struct wlr_backend *base) {
  PS5_SAFETY_MARK_CALLBACK("videoout_backend_destroy");
  struct ps5_backend *b = wl_container_of(base, b, base);
@@ -580,6 +655,8 @@ static void backend_destroy(struct wlr_backend *base) {
   if (rc) ps5_process_exit(1); /* Never release still-owned scanout memory. */
  }
  if (b->thread_started) { ps5log("joining flip waiter"); pthread_join(b->thread, NULL); }
+ if (b->render_source) wl_event_source_remove(b->render_source);
+ ps5_render_wait_destroy(b->render_wait);
  if (b->flip_source) wl_event_source_remove(b->flip_source);
  if (b->idle_flip_source) wl_event_source_remove(b->idle_flip_source);
  ps5_capture_destroy(b->capture);
@@ -708,6 +785,10 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
   fcntl(b->pipefd[1], F_SETFD, FD_CLOEXEC)) goto fail;
  b->flip_source = wl_event_loop_add_fd(b->loop, b->pipefd[0], WL_EVENT_READABLE, flip_ready, b);
  if (!b->flip_source) goto fail;
+ b->render_wait = ps5_render_wait_create(render_wait_fn, b, 2000000000ull, render_thread_init);
+ if (!b->render_wait) goto fail;
+ b->render_source = wl_event_loop_add_fd(b->loop, ps5_render_wait_fd(b->render_wait), WL_EVENT_READABLE, render_ready, b);
+ if (!b->render_source) goto fail;
 #if !PS5WL_VIDEOOUT_ONLY
  b->input = ps5_input_create(&b->base, display);
  if (!b->input) goto fail;

@@ -148,6 +148,8 @@ static void render_and_check(struct wlr_renderer *gpu, struct wlr_texture *textu
 		.blend_mode = WLR_RENDER_BLEND_MODE_NONE,
 		.transfer_function = WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR});
 	assert(wlr_render_pass_submit(pass));
+	/* host-memory passes are submitted without a CPU wait: complete the render before the readback */
+	assert(wlr_vk_renderer_host_wait(gpu, wlr_vk_renderer_host_submit_point(gpu), 2000000000ull));
 	wlr_color_transform_unref(linear);
 	struct wlr_texture *readback = wlr_texture_from_buffer(gpu, target);
 	assert(readback);

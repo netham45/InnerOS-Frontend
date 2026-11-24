@@ -253,9 +253,21 @@ wl_shm route, keyed by a local counter), `cursor` / `cursor-legs` (guest virtual
 flip complete, motions coalesced per frame), `cb` (longest single main-loop callback per watchdog phase name) and `ring`
 (the last 32 frames: `[seq kind event td rf er rn rd tot df fh]` in us, kind 3 = 3D, 0 = dumb, 2 = shm; event F =
 flip_ready, I = idle callback, S = first frame, - = committed outside `output_frame`). Limits: the CPU wait of the render
-timeline is inside wlroots' Vulkan pass submit, so it is estimated (wall - thread CPU), not stamped; the shm upload
+timeline used to be inside wlroots' Vulkan pass submit (estimated as wall - thread CPU); the render is now submitted without a
+wait and `render` ends at the submit, so `render_wait_est` is ~0 and the GPU time is in `render end->done` (`done` is sent
+when the render completes). The shm upload
 (`write_pixels` memcpy) happens inside wlroots' surface commit and cannot be bracketed from this directory, so the shm `recv`
 stamp is taken after it (the xdg commit listener). Proof: `compositor/tests/display-pipe-host.py`.
+
+## Render completion (`render_wait.{h,c}`)
+
+A commit's host-memory render is submitted by `output_frame` without a CPU wait (wlroots patch 0005). The backend hands the
+timeline point to one worker thread (`render_wait.c`, bounded 2 s wait, sleeps in `vkWaitSemaphores`), which reports through a
+pipe; `render_ready()` on the dispatch thread then submits the VideoOut flip and calls the render-done report
+(`ps5_backend_set_render`): the zero-copy `done` (`ps5_zc_scanout_render_complete`, the guest may rewrite the image only then),
+then the frame callbacks (`server_render_done`). A scanout image destroyed while the render is in flight is released when it
+completes. CPU-rendered (pixman) frames post their completion through the same pipe. The dispatch thread (Wayland requests,
+input timer, flip pipe, watchdog heartbeat) no longer sleeps for the GPU. Proof: `compositor/tests/render-wait-host.py`.
 
 
 Sources:

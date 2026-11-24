@@ -3,7 +3,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
 
 --- a/include/wlr/render/vulkan.h
 +++ b/include/wlr/render/vulkan.h
-@@ -20,6 +20,14 @@
+@@ -20,11 +20,32 @@
  
  struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd);
  
@@ -18,6 +18,24 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  VkInstance wlr_vk_renderer_get_instance(struct wlr_renderer *renderer);
  VkPhysicalDevice wlr_vk_renderer_get_physical_device(struct wlr_renderer *renderer);
  VkDevice wlr_vk_renderer_get_device(struct wlr_renderer *renderer);
+ uint32_t wlr_vk_renderer_get_queue_family(struct wlr_renderer *renderer);
+ 
++/**
++ * Host-memory render targets are submitted without a CPU wait. This returns the
++ * timeline point of the newest such submit (0: none); the caller completes it
++ * with wlr_vk_renderer_host_wait before flipping/releasing the target.
++ */
++uint64_t wlr_vk_renderer_host_submit_point(struct wlr_renderer *renderer);
++/**
++ * Blocks until the timeline point completed or timeout_ns passed. Callable from
++ * any thread. Returns false (and logs) on timeout or device error.
++ */
++bool wlr_vk_renderer_host_wait(struct wlr_renderer *renderer, uint64_t point,
++	uint64_t timeout_ns);
++
+ bool wlr_renderer_is_vk(struct wlr_renderer *wlr_renderer);
+ bool wlr_texture_is_vk(struct wlr_texture *texture);
+ 
 --- a/include/wlr/interfaces/wlr_buffer.h
 +++ b/include/wlr/interfaces/wlr_buffer.h
 @@ -20,6 +20,8 @@
@@ -116,17 +134,25 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  
  	// Framebuffer and image view for rendering directly onto the buffer image,
  	// without any color transform.
-@@ -265,6 +273,9 @@
- 		bool blend_transitioned;
+@@ -266,6 +274,9 @@
  	} two_pass;
  };
-+
+ 
 +struct wlr_vk_render_buffer *vulkan_get_render_buffer(
 +	struct wlr_vk_renderer *renderer, struct wlr_buffer *buffer);
- 
++
  bool vulkan_setup_one_pass_framebuffer(struct wlr_vk_render_buffer *buffer,
  	const struct wlr_dmabuf_attributes *dmabuf, bool srgb);
-@@ -496,6 +507,7 @@
+ bool vulkan_setup_two_pass_framebuffer(struct wlr_vk_render_buffer *buffer,
+@@ -325,6 +336,7 @@
+ 
+ 	VkSemaphore timeline_semaphore;
+ 	uint64_t timeline_point;
++	uint64_t host_submit_point; // newest render pass submitted to a host-memory target
+ 
+ 	size_t last_pool_size;
+ 	struct wl_list descriptor_pools; // wlr_vk_descriptor_pool.link
+@@ -496,6 +508,7 @@
  	const struct wlr_vk_format *format;
  	struct wlr_vk_command_buffer *last_used_cb; // to track when it can be destroyed
  	bool dmabuf_imported;
@@ -166,12 +192,10 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  	extensions[extensions_len++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME; // or vulkan 1.2
  	extensions[extensions_len++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME; // or vulkan 1.3
  
-@@ -481,6 +475,36 @@
- 				extensions[i]);
- 			goto error;
+@@ -483,6 +477,36 @@
  		}
-+	}
-+
+ 	}
+ 
 +	const char *dmabuf_extensions[] = {
 +		VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
 +		VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
@@ -200,9 +224,11 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
 +		};
 +		vkGetPhysicalDeviceProperties2(phdev, &props);
 +		dev->host_pointer_alignment = host.minImportedHostPointerAlignment;
- 	}
- 
++	}
++
  	{
+ 		uint32_t qfam_count;
+ 		vkGetPhysicalDeviceQueueFamilyProperties(phdev, &qfam_count, NULL);
 @@ -528,14 +552,14 @@
  		wlr_log(WLR_DEBUG, "VkSemaphore is not importable from a sync_file");
  	}
@@ -376,7 +402,6 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
 -		buffer->memories, &buffer->mem_count, true, &using_mutable_srgb);
 -	if (!buffer->image) {
 -		goto error;
--	}
 +	if (wlr_buffer_get_host_memory(wlr_buffer, &host)) {
 +		dmabuf.width = wlr_buffer->width;
 +		dmabuf.height = wlr_buffer->height;
@@ -393,7 +418,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
 +		if (!buffer->image) {
 +			goto error;
 +		}
-+	}
+ 	}
 +	buffer->drm_format = dmabuf.format;
  
  	const struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(
@@ -421,33 +446,24 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  	return buffer_export_sync_file(render_buffer->renderer, render_buffer->wlr_buffer,
  		DMA_BUF_SYNC_WRITE, sync_file_fds);
  }
-@@ -1043,6 +1157,25 @@
- 		struct wlr_vk_render_pass *pass) {
+@@ -1044,6 +1158,16 @@
  	VkResult res;
  	struct wlr_vk_command_buffer *cb = pass->command_buffer;
-+
+ 
 +	if (pass->render_buffer->host_memory) {
-+		// No sync_file: complete before flip/release. Bound PS5 GPU experiments
-+		// to two seconds. On failure the caller must retain the allocation and
-+		// stop using the device instead of freeing memory still in flight.
-+		VkSemaphoreWaitInfoKHR wait = {
-+			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR,
-+			.semaphoreCount = 1,
-+			.pSemaphores = &renderer->timeline_semaphore,
-+			.pValues = &cb->timeline_point,
-+		};
-+		res = renderer->dev->api.vkWaitSemaphoresKHR(renderer->dev->dev,
-+			&wait, 2000000000);
-+		if (res != VK_SUCCESS) {
-+			wlr_vk_error("Host render submit wait", res);
-+			return false;
-+		}
++		// No sync_file and NO CPU wait: the submit is only recorded. The caller
++		// owns completion: it must wait for this point (on any thread, see
++		// wlr_vk_renderer_host_wait) before the buffer is flipped, handed back to
++		// a client or its memory is released. Waiting here blocked the whole
++		// compositor event loop for the duration of the GPU work.
++		renderer->host_submit_point = cb->timeline_point;
 +		return true;
 +	}
- 
++
  	if (!renderer->dev->implicit_sync_interop && pass->signal_timeline == NULL) {
  		// We have no choice but to block here sadly
-@@ -1106,7 +1239,8 @@
+ 		return vulkan_wait_command_buffer(cb, renderer);
+@@ -1106,7 +1230,8 @@
  static const struct wlr_drm_format_set *vulkan_get_render_formats(
  		struct wlr_renderer *wlr_renderer) {
  	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
@@ -457,7 +473,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  }
  
  static void vulkan_destroy(struct wlr_renderer *wlr_renderer) {
-@@ -1469,12 +1603,16 @@
+@@ -1469,13 +1594,17 @@
  		struct wlr_buffer *buffer, const struct wlr_buffer_pass_options *options) {
  	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
  
@@ -468,14 +484,15 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  		if (!render_buffer) {
  			return NULL;
  		}
-+	}
+ 	}
 +	if (render_buffer->host_memory && options && options->signal_timeline) {
 +		wlr_log(WLR_ERROR, "Host render targets do not support sync_file timelines");
 +		return NULL;
- 	}
++	}
  
  	struct wlr_vk_render_pass *render_pass = vulkan_begin_render_pass(
-@@ -2528,7 +2666,9 @@
+ 		renderer, render_buffer, options);
+@@ -2528,7 +2657,9 @@
  	}
  
  	renderer->dev = dev;
@@ -486,7 +503,7 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  	renderer->wlr_renderer.features.input_color_transform = true;
  	renderer->wlr_renderer.features.output_color_transform = true;
  	wl_list_init(&renderer->stage.buffers);
-@@ -2590,6 +2730,25 @@
+@@ -2590,6 +2721,25 @@
  	return NULL;
  }
  
@@ -512,6 +529,37 @@ Subject: [PATCH] vulkan: optional fd interop and borrowed-instance host targets
  struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd) {
  	wlr_log(WLR_INFO, "The vulkan renderer is only experimental and "
  		"not expected to be ready for daily use");
+@@ -2645,3 +2795,30 @@
+ 	struct wlr_vk_renderer *vk_renderer = vulkan_get_renderer(renderer);
+ 	return vk_renderer->dev->queue_family;
+ }
++
++uint64_t wlr_vk_renderer_host_submit_point(struct wlr_renderer *renderer) {
++	return vulkan_get_renderer(renderer)->host_submit_point;
++}
++
++bool wlr_vk_renderer_host_wait(struct wlr_renderer *renderer, uint64_t point,
++		uint64_t timeout_ns) {
++	struct wlr_vk_renderer *vk_renderer = vulkan_get_renderer(renderer);
++	if (point == 0) {
++		return true;
++	}
++	// Reads only fields that never change after creation; vkWaitSemaphores is
++	// callable from any thread.
++	VkSemaphoreWaitInfoKHR wait = {
++		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO_KHR,
++		.semaphoreCount = 1,
++		.pSemaphores = &vk_renderer->timeline_semaphore,
++		.pValues = &point,
++	};
++	VkResult res = vk_renderer->dev->api.vkWaitSemaphoresKHR(vk_renderer->dev->dev,
++		&wait, timeout_ns);
++	if (res != VK_SUCCESS) {
++		wlr_vk_error("Host render submit wait", res);
++		return false;
++	}
++	return true;
++}
 --- a/render/vulkan/pass.c
 +++ b/render/vulkan/pass.c
 @@ -454,7 +454,8 @@

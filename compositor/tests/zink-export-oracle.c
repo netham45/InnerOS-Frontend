@@ -20,6 +20,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include <wlr/render/vulkan.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
@@ -182,6 +183,8 @@ static int render_check(struct wlr_renderer *renderer, struct target *t,
         .filter_mode = WLR_SCALE_FILTER_NEAREST, .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
         .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR});
     bool submitted = wlr_render_pass_submit(pass);
+    /* the renderer submits host-memory targets without a CPU wait: complete the render before reading the target */
+    if (submitted) submitted = wlr_vk_renderer_host_wait(renderer, wlr_vk_renderer_host_submit_point(renderer), 2000000000ull);
     wlr_color_transform_unref(linear);
     if (!submitted) return 1;
     size_t bad = 0;

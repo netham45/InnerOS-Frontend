@@ -118,4 +118,7 @@ for label, defs in (('off-explicit', ['-DPS5WL_DISPLAY_PIPE=0']), ('off-undefine
     if label == 'on-control' and not hits:
         raise SystemExit('control build has no hook symbols: the nm check proves nothing')
 print(run(build_zc('zc-scanout-host-off', False), env=run_env, timeout=300).stdout, end='')
+for mutant in ('NO_COMPLETE', 'STALE_SEQ'):
+    print(f'== zc-scanout-host (knob OFF), render-completion mutant ZCRW_MUTANT_{mutant} ==', flush=True)
+    run(build_zc('zc-scanout-host-off-' + mutant.lower(), False, f'-DZCRW_MUTANT_{mutant}'), env=run_env, timeout=300, expect_fail=True)
 print('DISPLAY_PIPE_HOST PASS')
