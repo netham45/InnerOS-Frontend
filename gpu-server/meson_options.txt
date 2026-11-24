@@ -16,3 +16,5 @@ option('mimalloc_source', type: 'string', value: '',
        description: 'Pinned mimalloc 2.1.7 source tree (build/host/sources/mimalloc-2.1.7); enables the host ps5wl-alloc tests of the default-off process allocator layer')
 option('no_unlocked_compile', type: 'boolean', value: false,
        description: 'Host before/after measurement only: keep virgl_lock held across vrend GLSL compile/link (patch 0056 hooks not installed)')
+option('pmem_stats', type: 'boolean', value: false,
+       description: 'Default-off P-MEM allocation counters (include/ps5wl_pmem.h) of the per-request pools, the RADV winsys, the budget and the process map, reported every 15 s; host test build')

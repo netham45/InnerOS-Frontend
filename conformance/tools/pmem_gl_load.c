@@ -5,7 +5,8 @@
  * One "transfer" is a texture upload (256x256 RGBA8, 256 KiB), a buffer upload (64 KiB) or a readback (64x64 RGBA8); every
  * round does 2 uploads, 1 draw into an FBO and a glFlush (one SUBMIT_CMD2), every 8th round a readback, every 16th round it
  * destroys one texture and creates a replacement (a resource create/destroy).  flags: letters; 'p' pauses on stdin line at
- * the start and at the end (so a harness can sample the server between phases), 'q' no per-round flush (batched submits).
+ * the start and at the end (so a harness can sample the server between phases), 'q' no per-round flush (batched submits), 'v' varied sizes, 'b' uploads
+ * from a pixel-unpack buffer, 'd' 16 draws per round, 'D' 4000 draws per round (request streams of ~200 KiB), 'L' a 9 MiB upload every 512 rounds, 'X' a 20 MiB one.
  * Prints "pmem-gl-load done transfers=N rounds=R submits=S" on stdout. */
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/egl.h>
@@ -37,7 +38,11 @@ int main(int argc, char **argv)
 {
 	long transfers_wanted = argc > 1 ? atol(argv[1]) : 1000;
 	const char *flags = argc > 2 ? argv[2] : "";
-	int pause_io = strchr(flags, 'p') != NULL, batched = strchr(flags, 'q') != NULL;
+	int pause_io = strchr(flags, 'p') != NULL, batched = strchr(flags, 'q') != NULL, varied = strchr(flags, 'v') != NULL,
+	    use_pbo = strchr(flags, 'b') != NULL, many = strchr(flags, 'd') != NULL, huge = strchr(flags, 'D') != NULL,
+	    bigup = strchr(flags, 'L') != NULL || strchr(flags, 'X') != NULL, bigw = strchr(flags, 'X') ? 4096 : 2048, bigh = strchr(flags, 'X') ? 1280 : 1152;
+	unsigned rng = 12345;
+#define RND(n) (rng = rng * 1664525u + 1013904223u, (int)((rng >> 8) % (unsigned)(n)))
 	PFNEGLGETPLATFORMDISPLAYEXTPROC gpd = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
 	EGLDisplay dpy = gpd(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
 	if (!eglInitialize(dpy, NULL, NULL)) { fprintf(stderr, "eglInitialize failed\n"); return 2; }
@@ -82,30 +87,58 @@ int main(int argc, char **argv)
 	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
 	glViewport(0, 0, 256, 256);
 
-	uint8_t *pix = malloc((size_t)TEXW * TEXH * 4), *back = malloc(64 * 64 * 4);
+	uint8_t *pix = malloc((size_t)TEXW * TEXH * 4), *back = malloc(256 * 256 * 4);
+	GLuint pbo = 0;
+	if (use_pbo) { glGenBuffers(1, &pbo); }
+	GLuint bigtex = 0;
+	uint8_t *bigpix = NULL;
+	if (bigup) {
+		bigpix = calloc((size_t)bigw * bigh, 4);
+		glGenTextures(1, &bigtex);
+		glBindTexture(GL_TEXTURE_2D, bigtex);
+		glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, bigw, bigh);
+	}
 	uint8_t *vtx = malloc(BUFB);
 	float quad[16] = { -1,-1,0,0,  1,-1,1,0,  -1,1,0,1,  1,1,1,1 };
 	if (pause_io) { fprintf(stdout, "pmem-gl-load ready\n"); fflush(stdout); char line[16]; if (!fgets(line, sizeof(line), stdin)) return 2; }
 
-	long transfers = 0, rounds = 0, submits = 0;
+	long transfers = 0, rounds = 0, submits = 0, mark = getenv("PMEM_MARK") ? atol(getenv("PMEM_MARK")) : 0;
 	while (transfers < transfers_wanted) {
+		if (pause_io && mark && transfers >= mark) {   /* warm-up done: let the harness sample, then go on */
+			mark = 0; glFinish();
+			fprintf(stdout, "pmem-gl-load marked\n"); fflush(stdout);
+			char line[16]; if (!fgets(line, sizeof(line), stdin)) return 2;
+		}
 		int t = (int)(rounds % NTEX);
-		memset(pix, (int)(rounds & 0xff), (size_t)TEXW * TEXH * 4);
+		int uw = TEXW, uh = TEXH, bsz = BUFB, rd = 64;
+		if (varied) { uw = 16 + RND(497); uh = 16 + RND(497); if (uw > TEXW) uw = TEXW; if (uh > TEXH) uh = TEXH; bsz = 1024 * (1 + RND(64)); rd = 16 + RND(241); }
+		memset(pix, (int)(rounds & 0xff), (size_t)uw * uh * 4);
 		glBindTexture(GL_TEXTURE_2D, tex[t]);
-		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TEXW, TEXH, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+		if (use_pbo) {
+			glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+			glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)uw * uh * 4, pix, GL_STREAM_DRAW);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uw, uh, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+			glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		} else
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uw, uh, GL_RGBA, GL_UNSIGNED_BYTE, pix);
 		transfers++;
 		memcpy(vtx, quad, sizeof(quad));
 		glBindBuffer(GL_ARRAY_BUFFER, vbo);
-		glBufferSubData(GL_ARRAY_BUFFER, 0, BUFB, vtx);
+		glBufferSubData(GL_ARRAY_BUFFER, 0, bsz, vtx);
 		transfers++;
 		glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, tex[t]);
-		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+		for (int d = 0; d < (huge ? 4000 : many ? 16 : 1); d++) glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 		if (rounds % 8 == 7) {
-			glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, back);
+			glReadPixels(0, 0, rd, rd, GL_RGBA, GL_UNSIGNED_BYTE, back);
 			transfers++;
 			submits++;
+		}
+		if (bigup && rounds % 512 == 511) {   /* L: 2048x1152 RGBA8 = 9 MiB, X: 4096x1280 = 20 MiB (above the scratch limit: a one-off allocation) */
+			glBindTexture(GL_TEXTURE_2D, bigtex);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, bigw, bigh, GL_RGBA, GL_UNSIGNED_BYTE, bigpix);
+			transfers++;
 		}
 		if (rounds % 16 == 15) {
 			glDeleteTextures(1, &tex[t]);
@@ -123,8 +156,10 @@ int main(int argc, char **argv)
 	glDeleteProgram(prog);
 	glDeleteTextures(NTEX, tex);
 	glDeleteTextures(1, &rt);
+	if (bigtex) glDeleteTextures(1, &bigtex);
 	glDeleteFramebuffers(1, &fbo);
 	glDeleteBuffers(1, &vbo);
+	if (pbo) glDeleteBuffers(1, &pbo);
 	glFinish();
 	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroyContext(dpy, ctx);

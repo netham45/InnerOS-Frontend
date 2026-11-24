@@ -53,6 +53,10 @@ void ps5wl_venus_free(struct ps5wl_venus_allocation *allocation);
  * for a host-pointer import so that a sparse resource can map the same pages at its own addresses. */
 int ps5wl_venus_physical_of(const void *address, size_t length, uint64_t *physical);
 
+/* 1 when [address, address + length) lies in a pool chunk the pool granted GPU read/write access to when it mapped it (one sceKernelMprotect per
+ * chunk), else 0. RADV's host-pointer import looks this up (dlsym) and then skips its own per-allocation grant. */
+int ps5wl_venus_gpu_granted(const void *address, size_t length);
+
 /* Controller main thread ONLY after a successful guest HALT (or before BOOT
  * if startup failed), all UNREF and DMEM_RELEASE, and gpud/vkr worker drain.
  * Refuses a live slice or registered export even if guest_halted is true;

@@ -15,6 +15,8 @@
 #define _GNU_SOURCE
 #include "vtest.h"
 #include "ps5wl_gpud.h"
+#include "ps5wl_pmem.h"
+#include <stdarg.h>
 #include "thread_profile.h"
 #include "gpud_core.h"
 #include "gpud_worker_watch.h"
@@ -1661,6 +1663,56 @@ static void *ph_host_main(void *unused)
     return NULL;
 }
 #endif
+#if PS5WL_GPUD_PMEM_STATS
+/* P-MEM counters (include/ps5wl_pmem.h): one report every 15 s from the PS5 watchdog; a sleeping reporter thread on the host test build
+ * (GPUD_PMEM_INTERVAL_MS), and one more when the last client is gone (the "allocs == frees" read). Default off. */
+static void pmem_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void pmem_log(const char *fmt, ...)
+{
+    char line[1536];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+#ifdef PS5WL_PS5
+    ps5log("%s", line);
+#else
+    fprintf(stderr, "%s\n", line);
+#endif
+}
+static void pmem_tick(void)
+{
+    static uint64_t last_ms;
+    static uint64_t interval_ms;
+    uint64_t now = now_ms();
+    if (!interval_ms) {
+        interval_ms = 15000;
+#ifndef PS5WL_PS5
+        const char *env = getenv("GPUD_PMEM_INTERVAL_MS"); /* host tests only */
+        if (env && strtoul(env, NULL, 10) > 0) interval_ms = strtoul(env, NULL, 10);
+#endif
+        last_ms = now;
+        return;
+    }
+    if (now - last_ms < interval_ms) return;
+    last_ms = now;
+    ps5wl_pmem_report(pmem_log);
+}
+#ifndef PS5WL_PS5
+static pthread_t pmem_host_thread;
+static atomic_bool pmem_host_stop, pmem_host_started;
+static void *pmem_host_main(void *unused)
+{
+    (void)unused;
+    while (!atomic_load(&pmem_host_stop)) {
+        const struct timespec nap = {0, 50 * 1000000};
+        nanosleep(&nap, NULL);
+        pmem_tick();
+    }
+    return NULL;
+}
+#endif
+#endif
 #ifdef PS5WL_PS5
 enum { GPUD_WORKER_POLL = 1, GPUD_WORKER_RECV, GPUD_WORKER_COMMAND,
        GPUD_WORKER_TEARDOWN };
@@ -1905,6 +1957,9 @@ static void *gpud_watchdog_main(void *unused)
         gpud_watch_workers();
 #if PS5WL_GPUD_PHASE_HIST
         ph_tick();
+#endif
+#if PS5WL_GPUD_PMEM_STATS
+        pmem_tick();
 #endif
 #if defined(PS5WL_GPUD) && defined(PS5WL_PS5)
         virgl_rammap_quiesce_tick();
@@ -4763,6 +4818,59 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     default: return false;
     }
 }
+/* The request buffer of one connection. Every request used to malloc its payload and free it when the command returned: a SUBMIT_CMD2
+ * with a few thousand draws is hundreds of KiB, tens of times a second, and on the console's libc each of those became a region of its
+ * own (R43t: the anonymous map grew by ~0.2 region per submit/transfer and was never returned). The buffer is kept between requests,
+ * grown (never shrunk) to the largest request up to PAYLOAD_KEEP_BYTES, and freed with the connection; a request above that is a
+ * one-off allocation freed when its command returns. The buffer is lent to one command at a time: command() never keeps a pointer into
+ * the payload after it returns. */
+#define PAYLOAD_KEEP_BYTES (1u << 20)
+#define PAYLOAD_GRANULE (16u << 10)
+struct payload_pool {
+    uint32_t *buf;
+    size_t cap;
+    size_t oneoff_bytes;  /* size of the lent one-off block, 0 when the pooled buffer (or nothing) is lent */
+};
+static uint32_t *payload_get(struct payload_pool *pool, size_t bytes)
+{
+    if (!bytes) return NULL;
+    PS5WL_PMEM_OP(PS5WL_PMEM_VTEST_PAYLOAD, bytes);
+    if (bytes > PAYLOAD_KEEP_BYTES) {
+        uint32_t *one = malloc(bytes);
+        if (!one) return NULL;
+        PS5WL_PMEM_HEAP_ALLOC(PS5WL_PMEM_VTEST_PAYLOAD, bytes);
+        pool->oneoff_bytes = bytes;
+        return one;
+    }
+    if (pool->cap < bytes) {
+        size_t cap = (bytes + PAYLOAD_GRANULE - 1) & ~(size_t)(PAYLOAD_GRANULE - 1);
+        uint32_t *grown = malloc(cap);
+        if (!grown) return NULL;
+        PS5WL_PMEM_HEAP_ALLOC(PS5WL_PMEM_VTEST_PAYLOAD, cap);
+        if (pool->buf) {
+            PS5WL_PMEM_HEAP_FREE(PS5WL_PMEM_VTEST_PAYLOAD, pool->cap);
+            free(pool->buf);
+        }
+        pool->buf = grown;
+        pool->cap = cap;
+    }
+    return pool->buf;
+}
+static void payload_put(struct payload_pool *pool, uint32_t *payload)
+{
+    if (!payload || payload == pool->buf) return;
+    PS5WL_PMEM_HEAP_FREE(PS5WL_PMEM_VTEST_PAYLOAD, pool->oneoff_bytes);
+    pool->oneoff_bytes = 0;
+    free(payload);
+}
+static void payload_pool_free(struct payload_pool *pool)
+{
+    if (!pool->buf) return;
+    PS5WL_PMEM_HEAP_FREE(PS5WL_PMEM_VTEST_PAYLOAD, pool->cap);
+    free(pool->buf);
+    pool->buf = NULL;
+    pool->cap = 0;
+}
 static void *client_main(void *opaque)
 {
     struct client *c = opaque;
@@ -4786,6 +4894,7 @@ static void *client_main(void *opaque)
     gpud_profile_init(&profile, "gpud-vtest-client");
 #endif
     uint32_t h[2], *payload = NULL;
+    struct payload_pool payload_pool = {0};
     uint32_t last_cmd = 0, last_words = 0;
     uint64_t commands = 0, recv_bytes = 0;
     const char *close_reason = "unknown";
@@ -4912,7 +5021,7 @@ static void *client_main(void *opaque)
             if (put_header) needed = 11u * sizeof(uint32_t);
             if (push_header) needed = 4u * sizeof(uint32_t);
 #endif
-            payload = alloc ? malloc(alloc) : NULL;
+            payload = payload_get(&payload_pool, alloc);
             if (alloc && !payload) {
                 close_reason = "payload-alloc"; close_detail = ENOMEM; break;
             }
@@ -5030,7 +5139,7 @@ static void *client_main(void *opaque)
             break;
         }
         commands++;
-        free(payload); payload = NULL; header = true; got = 0; needed = sizeof(h);
+        payload_put(&payload_pool, payload); payload = NULL; header = true; got = 0; needed = sizeof(h);
     }
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_finish(&slow, c, request_cmd, NULL, 0); /* Incomplete or aborted wire request. */
@@ -5047,7 +5156,8 @@ static void *client_main(void *opaque)
     bool record_exit = PS5WL_GPUD_VTEST_TRACE || !routine_eof || commands >= 32;
     gpud_worker_phase(c, GPUD_WORKER_TEARDOWN, last_cmd);
 #endif
-    free(payload);
+    payload_put(&payload_pool, payload);
+    payload_pool_free(&payload_pool);
 #ifdef PS5WL_GPUD
     size_t backing_live = 0, backing_total = 0;
     /* Only a connection with a virgl context has anything to count; virgl_begin() binds the vrend context, which a host
@@ -5538,6 +5648,9 @@ int gpud_vtest_start(const char *path)
 #if PS5WL_GPUD_PHASE_HIST && !defined(PS5WL_PS5)
     if (!pthread_create(&ph_host_thread, NULL, ph_host_main, NULL)) atomic_store(&ph_host_started, true);
 #endif
+#if PS5WL_GPUD_PMEM_STATS && !defined(PS5WL_PS5)
+    if (!pthread_create(&pmem_host_thread, NULL, pmem_host_main, NULL)) atomic_store(&pmem_host_started, true);
+#endif
 #ifdef PS5WL_PS5
     pthread_mutex_lock(&watchdog_lock);
     watchdog_stop = watchdog_done = false;
@@ -5624,6 +5737,20 @@ int gpud_vtest_drain(unsigned ms)
         pthread_join(ph_host_thread, NULL);
         atomic_store(&ph_host_started, false);
         atomic_store(&ph_host_stop, false);
+    }
+#endif
+#if PS5WL_GPUD_PMEM_STATS
+    if (done) {
+#if !defined(PS5WL_PS5)
+        if (atomic_load(&pmem_host_started)) {
+            atomic_store(&pmem_host_stop, true);
+            pthread_join(pmem_host_thread, NULL);
+            atomic_store(&pmem_host_started, false);
+            atomic_store(&pmem_host_stop, false);
+        }
+#endif
+        pmem_log("gpud pmem final (no client left)");
+        ps5wl_pmem_report(pmem_log);
     }
 #endif
 #ifdef PS5WL_PS5

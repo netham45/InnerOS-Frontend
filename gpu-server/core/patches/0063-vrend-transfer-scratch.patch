@@ -1,0 +1,167 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-24 03:32:54.915379555 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-24 03:32:54.918979555 -0700
+@@ -71,6 +71,7 @@
+ #include "virgl_protocol.h"
+ #include "virgl_fence.h"
+ #include "virtgpu_drm.h"
++#include "ps5wl_pmem.h"
+ 
+ #include "tgsi/tgsi_text.h"
+ 
+@@ -86,6 +87,76 @@
+ #include <dxgi1_2.h>
+ #endif
+ 
++/* Scratch for the transfer paths that repack through a temporary buffer (an upload whose guest backing is scattered over several
++ * iovs, a compressed or BGRA upload, a read-back into scattered backing, the whole-texture read-back, the copy fallback). Every such
++ * transfer used to malloc a buffer the size of the transfer and free it on return: on the console each request of 64 KiB and up
++ * became an anonymous region of its own that the C library kept (R43t: ~0.2 new regions per transfer/submit, never returned).
++ * Transfers run one at a time under the embedder's lock, so one buffer serves them all: it grows to the largest request up to
++ * VREND_SCRATCH_KEEP, is lent to one transfer at a time (a request while it is lent, or one larger than the limit, is an ordinary
++ * malloc) and is freed when a context is destroyed and with the renderer. */
++#define VREND_SCRATCH_KEEP ((size_t)16 << 20)   /* the largest request the socket path carries (MAX_WORDS * 4); in-place uploads above it are one-off mallocs */
++#define VREND_SCRATCH_GRANULE ((size_t)64 << 10)
++static struct {
++   void *buf;
++   size_t cap;
++   unsigned site;     /* the site that grew it: its heap allocation is counted there */
++   int busy;
++} vrend_scratch;
++
++static void *vrend_scratch_get(unsigned site, size_t bytes)
++{
++   PS5WL_PMEM_OP(site, bytes);
++   if (bytes <= VREND_SCRATCH_KEEP && !__atomic_exchange_n(&vrend_scratch.busy, 1, __ATOMIC_ACQUIRE)) {
++      if (vrend_scratch.cap < bytes) {
++         const size_t cap = (bytes + VREND_SCRATCH_GRANULE - 1) & ~(VREND_SCRATCH_GRANULE - 1);
++         void *grown = malloc(cap);
++         if (!grown) {
++            __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
++            return NULL;
++         }
++         PS5WL_PMEM_HEAP_ALLOC(site, cap);
++         if (vrend_scratch.buf) {
++            PS5WL_PMEM_HEAP_FREE(vrend_scratch.site, vrend_scratch.cap);
++            free(vrend_scratch.buf);
++         }
++         vrend_scratch.buf = grown;
++         vrend_scratch.cap = cap;
++         vrend_scratch.site = site;
++      }
++      return vrend_scratch.buf;
++   }
++   void *one = malloc(bytes);
++   if (one)
++      PS5WL_PMEM_HEAP_ALLOC(site, bytes);
++   return one;
++}
++
++static void vrend_scratch_put(unsigned site, void *p, size_t bytes)
++{
++   if (!p)
++      return;
++   if (p == vrend_scratch.buf) {
++      __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
++      return;
++   }
++   PS5WL_PMEM_HEAP_FREE(site, bytes);
++   free(p);
++}
++
++static void vrend_scratch_trim(void)
++{
++   if (__atomic_exchange_n(&vrend_scratch.busy, 1, __ATOMIC_ACQUIRE))
++      return;
++   if (vrend_scratch.buf) {
++      PS5WL_PMEM_HEAP_FREE(vrend_scratch.site, vrend_scratch.cap);
++      free(vrend_scratch.buf);
++      vrend_scratch.buf = NULL;
++      vrend_scratch.cap = 0;
++   }
++   __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
++}
++
++
+ /*
+  * VIRTGPU_DRM_CAPSET_VIRGL has version 0 and 1, but they are both
+  * virgl_caps_v1 and are exactly the same.
+@@ -8529,6 +8600,7 @@
+    _mesa_hash_table_destroy(ctx->active_markers, destroy_active_markers_entry);
+ #endif
+ 
++   vrend_scratch_trim();
+    FREE(ctx);
+ 
+    if (!switch_0 && cur)
+@@ -9971,7 +10043,7 @@
+             return EINVAL;
+          }
+ 
+-         data = malloc(send_size);
++         data = vrend_scratch_get(PS5WL_PMEM_VREND_UPLOAD_TEMP, send_size);
+          if (!data) {
+             virgl_error("Memory allocation failed for %"PRIu64"\n", send_size);
+             return ENOMEM;
+@@ -10170,7 +10242,7 @@
+       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+ 
+       if (need_temp)
+-         free(data);
++         vrend_scratch_put(PS5WL_PMEM_VREND_UPLOAD_TEMP, data, send_size);
+    }
+    return 0;
+ }
+@@ -10217,7 +10289,7 @@
+       send_offset = util_format_get_nblocks(res->base.format, u_minify(res->base.width0, info->level), u_minify(res->base.height0, info->level)) * util_format_get_blocksize(res->base.format) * info->box->z;
+    }
+ 
+-   data = malloc(tex_size);
++   data = vrend_scratch_get(PS5WL_PMEM_VREND_GETTEX_TEMP, tex_size);
+    if (!data)
+       return ENOMEM;
+ 
+@@ -10266,7 +10338,7 @@
+    write_transfer_data(&res->base, iov, num_iovs, data + send_offset,
+                        info->stride, info->layer_stride, info->box, info->level, info->offset,
+                        false);
+-   free(data);
++   vrend_scratch_put(PS5WL_PMEM_VREND_GETTEX_TEMP, data, tex_size);
+    return 0;
+ }
+ 
+@@ -10402,7 +10474,7 @@
+          return EINVAL;
+       }
+ 
+-      data = malloc(send_size);
++      data = vrend_scratch_get(PS5WL_PMEM_VREND_READBACK_TEMP, send_size);
+       if (!data) {
+          virgl_error("Memory allocation failed for %"PRIu64"\n", send_size);
+          return ENOMEM;
+@@ -10486,7 +10558,7 @@
+       write_transfer_data(&res->base, iov, num_iovs, data,
+                           info->stride, info->layer_stride, info->box, info->level, info->offset,
+                           separate_invert);
+-      free(data);
++      vrend_scratch_put(PS5WL_PMEM_VREND_READBACK_TEMP, data, send_size);
+    }
+ 
+    glBindFramebuffer(GL_FRAMEBUFFER, old_fbo);
+@@ -11052,7 +11124,7 @@
+                 util_format_get_blocksize(src_res->base.format);
+    total_size = slice_size * vrend_get_texture_depth(src_res, src_level);
+ 
+-   tptr = malloc(total_size);
++   tptr = vrend_scratch_get(PS5WL_PMEM_VREND_COPY_TEMP, total_size);
+    if (!tptr)
+       return;
+ 
+@@ -11197,7 +11269,7 @@
+ 
+ cleanup:
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+-   free(tptr);
++   vrend_scratch_put(PS5WL_PMEM_VREND_COPY_TEMP, tptr, total_size);
+    glBindTexture(dst_res->target, 0);
+ }
+ 

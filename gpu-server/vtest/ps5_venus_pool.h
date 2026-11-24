@@ -24,6 +24,7 @@ int32_t sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_t, int, int
 int32_t sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, size_t);
 int32_t sceKernelMunmap(void *, size_t);
 int32_t sceKernelReleaseDirectMemory(int64_t, size_t);
+int32_t sceKernelMprotect(void *, size_t, int);
 
 struct ps5wl_venus_block {
     size_t offset, span;
@@ -50,6 +51,7 @@ struct ps5wl_venus_chunk {
     int (*arena_free)(int64_t, size_t);   /* set: the direct memory is a window run lent by the guest (ops->dmem_alloc), given back through this (kept here: the ops may be gone by the final release) */
     bool retiring;              /* being given back: no new allocation */
     uint64_t idle_since_ms;     /* fully free since (0: in use) */
+    bool gpu_granted;           /* the whole mapping took GPU read/write access when it was mapped: no per-import grant is needed inside it */
 };
 
 static struct ps5wl_venus_chunk ps5wl_venus_chunks[PS5WL_VENUS_MAX_CHUNKS];
@@ -65,6 +67,17 @@ static struct {
 } ps5wl_venus_pool = { .mutex = PTHREAD_MUTEX_INITIALIZER, .grow_mutex = PTHREAD_MUTEX_INITIALIZER };
 /* chunk 0 under its historical names */
 #define ps5wl_venus_c0 (ps5wl_venus_chunks[0])
+
+#define PS5WL_VENUS_GPU_PROT 0x33   /* CPU read/write + GPU read/write: what RADV's host-pointer import grants (PS5_KERNEL_PROT_*) */
+/* One grant over the whole mapping of a chunk, right after it is mapped. A refusal is not an error: the chunk then stays CPU-only and every import
+ * grants its own range. Runs outside the pool mutex. */
+static bool ps5wl_venus_grant_gpu(void *mapping, size_t length)
+{
+    int32_t rc = sceKernelMprotect(mapping, length, PS5WL_VENUS_GPU_PROT);
+    if (ps5wl_venus_pool.log)
+        ps5wl_venus_pool.log("venus direct gpu grant va=%p size=%zu prot=0x%x rc=0x%x", mapping, length, PS5WL_VENUS_GPU_PROT, (unsigned)rc);
+    return rc == 0;
+}
 
 static size_t ps5wl_venus_largest_locked(void)
 {
@@ -223,6 +236,7 @@ int ps5wl_venus_prepare(size_t requested_bytes, size_t guest_donation_bytes,
     if (mapping) ps5wl_venus_c0.address = mapping;
     if (rc || !mapping || ((uintptr_t)mapping & (PS5WL_VENUS_LEAF - 1)))
         goto bad_reservation;
+    ps5wl_venus_c0.gpu_granted = ps5wl_venus_grant_gpu(mapping, length);
     /* Verify both the untouched low RADV floor and the contiguous high
      * remainder. The exact top-window reservation must not split the host
      * GPU's largest allocatable run or reduce the eight donor GiB. */
@@ -340,6 +354,25 @@ int ps5wl_venus_capacity(size_t *length, size_t *free_bytes)
     }
     pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
     return rc;
+}
+
+/* 1 when [address, address+length) lies in a pool chunk that took GPU read/write access when it was mapped (ps5wl_venus_grant_gpu): RADV's
+ * host-pointer import then skips its per-allocation sceKernelMprotect, which split the chunk's map entry at every allocation boundary and
+ * was never undone. 0: not pool memory, or the chunk's grant was refused (the import grants its own range, as before). */
+int ps5wl_venus_gpu_granted(const void *address, size_t length)
+{
+    if (!address || !length) return 0;
+    int granted = 0;
+    pthread_mutex_lock(&ps5wl_venus_pool.mutex);
+    for (unsigned c = 0; c < PS5WL_VENUS_MAX_CHUNKS && !granted; c++) {
+        const struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[c];
+        if (!ck->blocks || !ck->address || ck->retiring || !ck->gpu_granted) continue;
+        const uintptr_t at = (uintptr_t)address, base = (uintptr_t)ck->address;
+        if (at >= base && at - base <= ck->length && length <= ck->length - (at - base))
+            granted = 1;
+    }
+    pthread_mutex_unlock(&ps5wl_venus_pool.mutex);
+    return granted;
 }
 
 /* The direct-memory address behind a pool mapping: RADV's host-pointer import (the Venus allocations) asks for it (dlsym) so that a sparse
@@ -565,12 +598,13 @@ static int ps5wl_venus_grow(size_t span, size_t alignment)
         pthread_mutex_unlock(&ps5wl_venus_pool.grow_mutex);
         return -ENOMEM;
     }
+    const bool gpu_granted = ps5wl_venus_grant_gpu(mapping, len);   /* before the pool mutex: a syscall over the whole chunk */
     pthread_mutex_lock(&ps5wl_venus_pool.mutex);
     struct ps5wl_venus_chunk *ck = &ps5wl_venus_chunks[slot];
     *ck = (struct ps5wl_venus_chunk){
         .address = mapping, .physical = physical, .length = len, .free_bytes = len, .arena_free = arena ? ops->dmem_free : NULL,
         .first = 1, .unused = 2, .node_count = nodes, .blocks = blocks, .handle = handle,
-        .idle_since_ms = 0,
+        .idle_since_ms = 0, .gpu_granted = gpu_granted,
     };
     blocks[1].span = len;
     ps5wl_venus_pool.grows++;

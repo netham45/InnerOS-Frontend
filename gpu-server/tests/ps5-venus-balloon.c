@@ -20,7 +20,7 @@ static unsigned nocc;
 #define DONOR_S (1 * (int64_t)GIB)
 #define DONOR_E (9 * (int64_t)GIB)
 static struct { void *map; int64_t start; size_t len; } amap[16];
-static unsigned sdk_allocs, sdk_releases, sdk_maps, sdk_unmaps;
+static unsigned sdk_allocs, sdk_releases, sdk_maps, sdk_unmaps, sdk_mprotects;
 static int fail_next_alloc, fail_next_export;
 
 static void take(int64_t s, int64_t e) { assert(nocc < 64); occ[nocc++] = (struct occ){s, e, NULL, 0}; }
@@ -85,6 +85,13 @@ int32_t sceKernelMunmap(void *address, size_t bytes)
     for (unsigned m = 0; m < 16; m++) if (amap[m].map == address) { free(address); amap[m].map = NULL; return 0; }
     for (unsigned i = 0; i < nocc; i++) if (occ[i].map == address && occ[i].mapped) { free(occ[i].map); occ[i].map = NULL; occ[i].mapped = 0; return 0; }
     return -1;
+}
+int32_t sceKernelMprotect(void *address, size_t bytes, int prot)   /* the pool's one GPU grant per mapped chunk */
+{
+    (void)address; (void)bytes;
+    assert(prot == PS5WL_VENUS_GPU_PROT);
+    sdk_mprotects++;
+    return 0;
 }
 int32_t sceKernelReleaseDirectMemory(int64_t start, size_t bytes)
 {

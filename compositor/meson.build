@@ -125,6 +125,8 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_venus_free',
       '-Wl,--export-dynamic-symbol=ps5wl_venus_ready',
       '-Wl,--export-dynamic-symbol=ps5wl_scanout_wanted',
+      # RADV's host-pointer import skips its per-allocation GPU grant inside a pool chunk the pool granted when it mapped it (dlsym; absent = grant as before).
+      '-Wl,--export-dynamic-symbol=ps5wl_venus_gpu_granted',
       # The PS5 RADV DSO draws its BOs from the GPU balloon through these (dlsym); absent they fall back to the SDK.
       '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_alloc',
       '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_free',

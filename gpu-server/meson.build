@@ -84,6 +84,9 @@ endif
 if get_option('no_unlocked_compile')
   add_project_arguments('-DPS5WL_GPUD_UNLOCKED_COMPILE=0', language: 'c')
 endif
+if get_option('pmem_stats')
+  add_project_arguments('-DPS5WL_GPUD_PMEM_STATS=1', language: 'c')
+endif
 if get_option('phase_hist')
   add_project_arguments('-DPS5WL_GPUD_PHASE_HIST=1', '-DPS5WL_GPUD_SLOW_REQUEST=1', language: 'c')
 endif
@@ -129,7 +132,7 @@ if get_option('virgl_gl')
                            command: [find_program('python3'), '@INPUT0@', '@INPUT1@'],
                            depend_files: format_parser, capture: true)
 endif
-lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/gpud_threads.c', 'core/gpu_budget.c', 'core/gpu_wire_trace.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
+lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/gpud_pmem.c', 'core/gpud_threads.c', 'core/gpu_budget.c', 'core/gpu_wire_trace.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
 gpud_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'), dependencies: deps)
 install_headers('include/ps5wl_gpud.h', 'include/ps5wl_vulkan.h')
 install_headers('include/ps5wl_venus_direct.h')

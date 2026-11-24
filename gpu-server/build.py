@@ -121,6 +121,7 @@ def main():
     p.add_argument('--draw-sections', action='store_true', help='PS5 diagnostic (needs --phase-hist): time each section of every vrend draw (phase-hist draw-sections line); a TSC read per section, off by default')
     p.add_argument('--phase-hist', action='store_true', help='PS5 diagnostic: per-request phase, vrend fence and poll-wake histograms every 15 s (off by default)')
     p.add_argument('--submit-pc-profile', action='store_true', help='PS5 diagnostic: bound sampled virgl submit worker PCs (off by default)')
+    p.add_argument('--pmem-stats', action='store_true', help='PS5 diagnostic: allocation counters of the per-request pools, the RADV winsys, the GPU budget and the process map (gpud pmem lines every 15 s, gpu-server/include/ps5wl_pmem.h); off by default')
     p.add_argument('--verify', action='store_true', help='refuse a stale installed PS5 GPUD archive')
     a = p.parse_args()
     profile = os.environ.get('PS5WL_PROFILE', '0')
@@ -138,6 +139,8 @@ def main():
         p.error('--draw-sections requires --phase-hist')
     if a.submit_pc_profile and a.target != 'ps5':
         p.error('--submit-pc-profile requires the ps5 target')
+    if a.pmem_stats and a.target != 'ps5':
+        p.error('--pmem-stats requires the ps5 target (the host test builds use meson -Dpmem_stats=true)')
     if profile == '1' and a.target != 'ps5':
         p.error('PS5WL_PROFILE=1 requires the ps5 target')
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
@@ -156,7 +159,7 @@ def main():
         verify_receipt(receipt, src, archive, installed,
                        {'target': 'ps5', 'profile': profile,
                         'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
-                        'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})})
+                        'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {}), **({'pmem_stats': True} if a.pmem_stats else {})})
         return
     if not archive.exists():
         archive.parent.mkdir(parents=True, exist_ok=True)
@@ -184,7 +187,8 @@ def main():
                 ' -DPS5WL_GPUD_PHASE_HIST=' + ('1' if a.phase_hist else '0') +
                 ' -DPS5WL_GPUD_DRAW_SECTIONS=' + ('1' if a.draw_sections else '0') +
                 ' -DPS5WL_GPUD_LOG_FWD=' + ('1' if a.log_fwd else '0') +
-                ' -DPS5WL_GPUD_CAPTURE_DEFAULT=' + ('1' if a.capture else '0')]
+                ' -DPS5WL_GPUD_CAPTURE_DEFAULT=' + ('1' if a.capture else '0') +
+                ' -DPS5WL_GPUD_PMEM_STATS=' + ('1' if a.pmem_stats else '0')]
     if a.sanitize:
         options += ['-Db_sanitize=address,undefined','-Db_lundef=false']
     if a.target == 'ps5':
@@ -213,7 +217,7 @@ def main():
     if a.target == 'ps5' and not a.sanitize:
         settings = {'target': 'ps5', 'profile': profile,
                     'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
-                    'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})}
+                    'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {}), **({'pmem_stats': True} if a.pmem_stats else {})}
         provenance = source_receipt(src, archive, installed, settings)
         receipt.write_text(json.dumps(provenance, indent=2, sort_keys=True) + '\n')
         print(f'GPUD archive built sha256={provenance["archive_sha256"]} '

@@ -1313,3 +1313,46 @@ context across the release) must fail the query-switch case.
 
 Not covered: the malloc stall itself (a DSO allocator lock is process wide; releasing `virgl_lock` lets the other clients run but they hit the same
 allocator), TGSI translation cost (runs under the lock; can move into the same span since it touches no GL).
+
+## P-MEM: per-request buffers are pooled, and the allocation counters (2026-11-24)
+
+Problem (R43t, `own-vmmap`): the compositor process's anonymous map grew by ~0.2 region of 64 KiB..1 MiB (~150 KiB on average) per GL transfer/submit,
+2955 -> 8725 entries in 107 s, and none of it came back after the client exited; 7/7 sessions that crossed ~4000 entries entered the host-wide stall regime.
+The regions are not RAMMAP windows, BOs, Venus pool or SHM (their counters were flat); the executable made none of them itself (mmap census 0).
+
+What the host shows (`conformance/pmem.py`, vrend over Zink over the RADV PS5 winsys in its host model, the console's in-place route, ATTACH_RUNS split into
+16 KiB runs because the console's guest pages are scattered; `conformance/tools/pmem_trace.c` counts every malloc/mmap/mprotect call site of the server):
+the only allocations of 64 KiB or more that happen once per operation are
+1. **vrend's repack buffer**: `vrend_renderer_transfer_write_iov` (`num_iovs > 1`, compressed, BGRA, odd strides) mallocs the transfer's size, copies the box out of the
+   iov array, hands it to GL and frees it: 0.47 per upload, plus 0.05 per read-back (`vrend_transfer_send_readpixels`, `_getteximage`, the copy fallback), sizes 64-256 KiB
+   in the host mix. Every in-place transfer on a fragmented guest backing takes this path (`vrend_decode_transfer3d` passes the resource's whole iov array).
+2. **the vtest request buffer**: `client_main` mallocs `h[0] * 4` bytes for every request (a SUBMIT_CMD2 with a few thousand draws is 200 KiB) and frees it after the command.
+The RADV command streams (80 KiB at creation, 160 KiB..1 MiB chunks on growth) are bounded per command buffer (the newest chunk survives a reset); Zink's BO
+slab arrays are ~1 allocation per 100 operations (34-371 KiB, `bo_slab_alloc_normal`; RADV BO creation 1 per 10,000 transfers): not per-operation growth, left as is (they remain in the model's residual +1 % of regions). The code frees all of the above on every path, so "never returned"
+means the console's C library keeps freed blocks of that size: an assumption (the SDK allocator's policy is nowhere in the repo), testable on the console with the counters below.
+glibc returns them at once, so on the host the old code is flat unless the allocator is replaced by `conformance/tools/pmem_retain_model.c`, a MODEL in which every
+malloc of 64 KiB or more is a region of its own that free() never returns (that is what R43t looks like). Under that model the old code grows with the load.
+
+Fix (unconditional): one pooled buffer for each.
+- vrend patch 0063: one transfer scratch (`vrend_scratch_get/put/trim`), grown to the largest request up to 16 MiB (the socket path's request limit), lent to one transfer at a time (a request while it is lent,
+  or one above the limit, is an ordinary malloc), freed when any vrend context is destroyed and with the renderer.
+- `vtest.c`: a per-connection request buffer (`payload_get/put`), grown to the largest request up to 1 MiB, one-off malloc above that, freed with the connection.
+- Venus pool: GPU read/write access is granted once for a whole chunk when it is mapped (`ps5wl_venus_grant_gpu`, at prepare and at every growth); `ps5wl_venus_gpu_granted()`
+  tells RADV's host-pointer import (Mesa patch 0025, dlsym; the session ELF exports it) to skip its per-allocation `sceKernelMprotect`, which split the chunk's map entry at every
+  allocation boundary and was never undone. A refused chunk grant leaves the chunk CPU-only and every import grants its own range as before. Not exercised on the console.
+
+Counters (default off; `gpu-server/build.py ps5 --pmem-stats`, `compositor/build.sh` `PS5WL_GPUD_PMEM_STATS=1`, `launcher` `GPU_PMEM_STATS=1`, host `meson -Dpmem_stats=true`):
+`gpud pmem ...` lines every 15 s from the PS5 watchdog (a reporter thread on the host test build) and once when the last client is gone: per site
+`ops big req_bytes heap_allocs heap_frees live live_bytes peak_bytes`; `radv` (BO create/destroy/live, direct-memory allocations, imports, GPU grants/skipped/failed/revokes,
+command stream chunks, submissions; Mesa patch 0025, always counted in the winsys, read by dlsym); the GPU budget live/refused per kind; and `vm_map` (entries, anonymous
+regions, those up to 256 KiB). The console's existing `own-vmmap` line stays the entry-count series. Nothing prints from the transfer/submit/fault paths.
+Reading them on the console: `vm_map anon_le256k` must stay flat while `vrend-upload-temp ops` and `vtest-payload ops` climb, their `heap_allocs` stay a handful, and after
+the last client `heap_allocs == heap_frees`, `live_bytes == 0`. If the map still grows with those flat, the owner is elsewhere and the `radv` line (BO churn, grants) is next.
+
+Host proof (`conformance/pmem.py`, `gpu-server/tests/pmem-mutants.py`; both run the built tree and fail on a broken fix):
+`env/run python3 conformance/pmem.py --gpud build/pmem/b-new/gpud-host-inplace [--model] --transfers 20000 --warmup 10000 --sessions 2` (build the gpud with `gpu-server/tests/pmem-build.sh NAME`);
+`gpu-server/tests/pmem-mutants.py` builds six failing mutants (scratch always malloc, scratch never trimmed, request buffer always malloc, request buffer leaked, pool grant per
+allocation, refused grant reported as granted) and requires each to break its proof.
+
+Not covered: the SDK allocator's behaviour itself, Zink's batch-state/descriptor-pool lifetime on a real GPU (completion is asynchronous there), and everything on the Venus path other
+than the grant (the Venus pool is already the in-tree pooled design).

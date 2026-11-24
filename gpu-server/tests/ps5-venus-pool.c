@@ -19,7 +19,8 @@ static size_t allocated;
 static int64_t physical;
 static void *mapped;
 static unsigned queries, sdk_allocs, sdk_maps, sdk_unmaps, sdk_releases;
-static int fail_map, fail_unmap, fail_release;
+static int fail_map, fail_unmap, fail_release, fail_mprotect;
+static unsigned sdk_mprotects;
 static unsigned log_exhaustions;
 
 /* Without ops the pool is one fixed chunk: it never charges or releases the budget (growth is ps5-venus-grow.c). */
@@ -107,6 +108,15 @@ int32_t sceKernelMunmap(void *address, size_t bytes)
     return 0;
 }
 
+/* The pool takes GPU access for a whole chunk once, right after mapping it (ps5wl_venus_grant_gpu); a refusal leaves the chunk CPU-only. */
+int32_t sceKernelMprotect(void *address, size_t bytes, int prot)
+{
+    assert(pthread_equal(pthread_self(), owner));
+    assert(address == mapped && bytes == allocated && prot == PS5WL_VENUS_GPU_PROT);
+    sdk_mprotects++;
+    return fail_mprotect ? -1 : 0;
+}
+
 int32_t sceKernelReleaseDirectMemory(int64_t start, size_t bytes)
 {
     assert(pthread_equal(pthread_self(), owner));
@@ -143,6 +153,9 @@ int main(void)
     assert(!ps5wl_venus_mapping(&base, &length) && base == mapped && length == 64 * MIB);
     assert(!ps5wl_venus_capacity(&length, &free_bytes) && free_bytes == length);
     assert(!ps5wl_venus_ready());
+    assert(sdk_mprotects == 1);                       /* one grant for the chunk, none per allocation */
+    assert(ps5wl_venus_gpu_granted(base, length) && ps5wl_venus_gpu_granted((char *)base + length - 1, 1));
+    assert(!ps5wl_venus_gpu_granted((char *)base + length, 1) && !ps5wl_venus_gpu_granted(&length, 1) && !ps5wl_venus_gpu_granted(base, length + 1));
     struct ps5wl_venus_allocation a = {0}, b = {0}, c = {0}, d = {0};
     assert(ps5wl_venus_alloc(1, 1, &a) == -ENODEV);
     assert(ps5wl_venus_register(0) == -EINVAL);
@@ -169,6 +182,7 @@ int main(void)
     assert(!ps5wl_venus_physical_of((char *)c.address + PS5WL_VENUS_GRANULE, 1, &phys_of) && phys_of == c.physical + PS5WL_VENUS_GRANULE);
     assert(ps5wl_venus_physical_of((char *)c.address + length, 1, &phys_of) == -ENOENT);   /* past the chunk */
     assert(ps5wl_venus_physical_of(&phys_of, 1, &phys_of) == -ENOENT);                      /* not pool memory */
+    assert(sdk_mprotects == 1);                       /* allocations and frees never grant again */
     struct ps5wl_venus_allocation exhausted = {0};
     assert(ps5wl_venus_alloc(1, 1, &exhausted) == -ENOMEM);
     ps5wl_venus_free(&impossible);
@@ -241,6 +255,14 @@ int main(void)
     fail_map = 0;
     assert(!ps5wl_venus_prepare(64 * MIB, 11 * GIB, test_log));
     assert(!ps5wl_venus_release(true));
+    /* a refused grant is not an error: the chunk works and reports no grant, so every import grants its own range */
+    fail_mprotect = 1;
+    const unsigned grants0 = sdk_mprotects;
+    assert(!ps5wl_venus_prepare(64 * MIB, 11 * GIB, test_log));
+    assert(sdk_mprotects == grants0 + 1);
+    assert(!ps5wl_venus_gpu_granted(mapped, 64 * MIB));
+    assert(!ps5wl_venus_release(true));
+    fail_mprotect = 0;
     /* 8 GiB donor: reserve 512 MiB at the exact TOP, leaving the full
      * [1,9) GiB guest and [9,11.5) GiB host run. The 512 MiB host map is
      * sparse; this test touches only 32 MiB for 2048 16 KiB blobs. */

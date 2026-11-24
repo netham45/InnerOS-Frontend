@@ -17,7 +17,7 @@ struct occ { int64_t start, end; void *map; int mapped; };
 static struct occ occ[64];
 static unsigned nocc;
 static pthread_t controller;
-static unsigned sdk_allocs, sdk_releases, sdk_maps, sdk_unmaps;
+static unsigned sdk_allocs, sdk_releases, sdk_maps, sdk_unmaps, sdk_mprotects;
 static int fail_next_alloc, fail_next_export;
 
 static void take(int64_t s, int64_t e) { assert(nocc < 64); occ[nocc++] = (struct occ){s, e, NULL, 0}; }
@@ -73,6 +73,13 @@ int32_t sceKernelMunmap(void *address, size_t bytes)
     sdk_unmaps++;
     for (unsigned i = 0; i < nocc; i++) if (occ[i].map == address && occ[i].mapped) { free(occ[i].map); occ[i].map = NULL; occ[i].mapped = 0; return 0; }
     return -1;
+}
+int32_t sceKernelMprotect(void *address, size_t bytes, int prot)   /* the pool's one GPU grant per mapped chunk */
+{
+    (void)address; (void)bytes;
+    assert(prot == PS5WL_VENUS_GPU_PROT);
+    sdk_mprotects++;
+    return 0;
 }
 int32_t sceKernelReleaseDirectMemory(int64_t start, size_t bytes)
 {
@@ -163,11 +170,12 @@ int main(void)
 
     /* 2. with ops it grows: 120 MiB does not fit the 112 MiB left, a chunk is added from the high run below chunk 0 */
     ps5wl_venus_set_ops(&ops);
-    unsigned allocs0 = sdk_allocs;
+    unsigned allocs0 = sdk_allocs, mprotects0 = sdk_mprotects;
     assert(!ps5wl_venus_alloc(120 * MIB, PS5WL_VENUS_GRANULE, &big[1]));
     assert(sdk_allocs == allocs0 + 1 && grew_logs == 1 && pool_capacity() == chunk0 + 128 * MIB);
     assert(big[1].pool_handle != 0x99 && big[1].pool_handle == exports[0].handle);
     assert(pool_live() == 512 * MIB + 128 * MIB);
+    assert(sdk_mprotects == mprotects0 + 1);   /* the grown chunk took GPU access once for its whole mapping; allocations inside it grant nothing */
     memset(big[1].address, 0x5a, big[1].span);
     /* the new chunk sits directly below chunk 0 inside the high run, never inside the guest's [1,9) GiB */
     assert(occ[nocc - 1].end == TOTAL - 512 * (int64_t)MIB && occ[nocc - 1].start >= 9 * (int64_t)GIB);

@@ -69,9 +69,10 @@ static size_t hp(uintptr_t p) { return (p >> 4) * 0x9e3779b97f4a7c15ull >> 43 & 
 static uint32_t site_id(uint32_t kind)
 {
 	void *f[DEPTH + 3];
-	int n = backtrace(f, DEPTH + 3), s = 3;
+	int n = backtrace(f, DEPTH + 3), s = getenv("PMEM_SKIP") ? atoi(getenv("PMEM_SKIP")) : 3;
 	if (n < s) s = n;
 	n -= s;
+	if (n > DEPTH) n = DEPTH;
 	uint64_t h = 1469598103934665603ull ^ kind;
 	for (int i = 0; i < n; i++) { h ^= (uintptr_t)f[s + i]; h *= 1099511628211ull; }
 	uint32_t i = (uint32_t)(h % STKS);

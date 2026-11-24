@@ -1,0 +1,298 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -40,6 +40,20 @@
+       *gtt = p_atomic_read(&radv_ps5_allocated_gtt_bytes);
+ }
+ 
++struct ps5wl_radv_pmem radv_ps5_pmem;
++
++void
++ps5wl_radv_pmem_stats(struct ps5wl_radv_pmem *out)
++{
++   if (!out)
++      return;
++   /* every field is a uint64_t: copy them one by one, atomically each */
++   const uint64_t *const from = (const uint64_t *)&radv_ps5_pmem;
++   uint64_t *const to = (uint64_t *)out;
++   for (unsigned i = 0; i < sizeof(*out) / sizeof(uint64_t); i++)
++      to[i] = __atomic_load_n(&from[i], __ATOMIC_RELAXED);
++}
++
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+ static uint64_t radv_ps5_next_obj_id;
+@@ -157,6 +171,10 @@
+       p_atomic_add(&radv_ps5_allocated_gtt_bytes, bo->memory.bytes);
+    }
+ 
++   RADV_PS5_PMEM_ADD(bo_creates, 1);
++   RADV_PS5_PMEM_ADD(bo_live, 1);
++   RADV_PS5_PMEM_ADD(bo_live_bytes, bo->memory.bytes);
++
+    *out_bo = &bo->base;
+    return VK_SUCCESS;
+ }
+@@ -178,6 +196,9 @@
+       free(bo);
+       return;
+    }
++   RADV_PS5_PMEM_ADD(bo_destroys, 1);
++   RADV_PS5_PMEM_SUB(bo_live, 1);
++   RADV_PS5_PMEM_SUB(bo_live_bytes, bo->memory.bytes);
+    p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bo->memory.bytes);
+    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+@@ -242,6 +263,24 @@
+    return (int64_t)physical;
+ }
+ 
++/* True when the process that owns the host pointer already granted the GPU access to the range (gpud's Venus pool maps each chunk once
++ * with CPU and GPU read/write: ps5wl_venus_gpu_granted). Absent symbol or any other answer: the grant is made here. */
++static once_flag radv_ps5_gpu_granted_once = ONCE_FLAG_INIT;
++static int (*radv_ps5_gpu_granted)(const void *, size_t);
++
++static void
++radv_ps5_gpu_granted_lookup(void)
++{
++   radv_ps5_gpu_granted = (int (*)(const void *, size_t))dlsym(RTLD_DEFAULT, "ps5wl_venus_gpu_granted");
++}
++
++static bool
++radv_ps5_pool_granted(const void *pointer, uint64_t size)
++{
++   call_once(&radv_ps5_gpu_granted_once, radv_ps5_gpu_granted_lookup);
++   return radv_ps5_gpu_granted && size <= SIZE_MAX && radv_ps5_gpu_granted(pointer, (size_t)size) == 1;
++}
++
+ static VkResult
+ radv_ps5_buffer_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size, unsigned priority,
+                          struct radeon_winsys_bo **out_bo)
+@@ -254,8 +293,13 @@
+     * has GPU access. */
+    const uint64_t va = (uint64_t)(uintptr_t)pointer;
+    if (!size || va % RADV_PS5_PAGE_BYTES || size % RADV_PS5_PAGE_BYTES || va >= RADV_PS5_GPU_ADDRESS_LIMIT ||
+-       size > RADV_PS5_GPU_ADDRESS_LIMIT - va || !radv_ps5_memory_grant_gpu(pointer, size))
++       size > RADV_PS5_GPU_ADDRESS_LIMIT - va)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   /* A Venus pool chunk is granted GPU access once, when it is mapped: its slices need no sceKernelMprotect of their own. */
++   if (radv_ps5_pool_granted(pointer, size))
++      RADV_PS5_PMEM_ADD(gpu_grants_skipped, 1);
++   else if (!radv_ps5_memory_grant_gpu(pointer, size))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
+    struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
+    if (!bo)
+@@ -269,6 +313,8 @@
+    bo->base.use_global_list = true;
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
++   RADV_PS5_PMEM_ADD(imports, 1);
++   RADV_PS5_PMEM_ADD(import_bytes, size);
+    *out_bo = &bo->base;
+    return VK_SUCCESS;
+ }
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -52,6 +52,8 @@
+    cs->base.max_dw = max_dw;
+    cs->base.cdw = 0;
+    cs->base.reserved_dw = 0;
++   RADV_PS5_PMEM_ADD(cs_chunk_allocs, 1);
++   RADV_PS5_PMEM_ADD(cs_chunk_live_bytes, (uint64_t)max_dw * sizeof(uint32_t));
+    return true;
+ }
+ 
+@@ -76,8 +78,11 @@
+ static void
+ radv_ps5_cs_free_chunks(struct radv_ps5_cs *cs)
+ {
+-   util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk)
++   util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
++      RADV_PS5_PMEM_ADD(cs_chunk_frees, 1);
++      RADV_PS5_PMEM_SUB(cs_chunk_live_bytes, (uint64_t)chunk->max_dw * sizeof(uint32_t));
+       free(chunk->words);
++   }
+    util_dynarray_clear(&cs->chunks);
+    cs->words_in_chunks = 0;
+ }
+@@ -88,6 +93,8 @@
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    radv_ps5_cs_free_chunks(cs);
+    util_dynarray_fini(&cs->chunks);
++   RADV_PS5_PMEM_ADD(cs_chunk_frees, 1);
++   RADV_PS5_PMEM_SUB(cs_chunk_live_bytes, (uint64_t)cs->base.max_dw * sizeof(uint32_t));
+    free(cs->base.buf);
+    free(cs);
+ }
+@@ -434,6 +441,7 @@
+       if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, &claim->dedicated))
+          return NULL;
+       queue->in_flight_count++;
++      RADV_PS5_PMEM_ADD(submission_dedicated, 1);
+       return (uint32_t *)claim->dedicated.cpu;
+    }
+ 
+@@ -677,6 +685,7 @@
+ 
+    const uint64_t copy_end = os_time_get_nano();
+    p_atomic_set(&queue->submitted_seq, seq);
++   RADV_PS5_PMEM_ADD(submissions, 1);
+    int submitted = 0;
+    const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "radv_ps5_platform.h"
++#include "radv_ps5_winsys.h"
+ 
+ #include <assert.h>
+ #include <dlfcn.h>
+@@ -440,6 +441,7 @@
+       .granule = granule,
+       .granules = granules,
+    };
++   RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+    return true;
+ }
+ 
+@@ -490,6 +492,7 @@
+       .granules = granules,
+       .window_replay = true,
+    };
++   RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+    return true;
+ }
+ 
+@@ -514,6 +517,7 @@
+       return false;
+    }
+    *out = (struct radv_ps5_memory){.cpu = address, .bytes = bytes, .physical = physical};
++   RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+    return true;
+ }
+ 
+@@ -568,6 +572,7 @@
+       .granule = granule,
+       .granules = granules,
+    };
++   RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+    return true;
+ }
+ 
+@@ -715,6 +720,7 @@
+ {
+    if (!memory->cpu)
+       return;
++   RADV_PS5_PMEM_ADD(dmem_frees, 1);
+    if (memory->window_replay) {
+       /* Back to a reservation, for the next capture or replay. */
+       void *at = memory->cpu;
+@@ -853,9 +859,14 @@
+                                            PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE |
+                                               PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE);
+    radv_ps5_slow_call("grant", bytes, grant_started);
+-   if (result)
++   if (result) {
++      RADV_PS5_PMEM_ADD(gpu_grant_failed, 1);
+       fprintf(stderr, "radv/ps5: userptr GPU grant failed ptr=%p bytes=%" PRIu64 " rc=0x%08x\n",
+               address, bytes, (unsigned)result);
++   } else {
++      RADV_PS5_PMEM_ADD(gpu_grants, 1);
++      RADV_PS5_PMEM_ADD(gpu_grant_bytes, bytes);
++   }
+    return result == 0;
+ }
+ 
+@@ -954,6 +965,7 @@
+          return false;
+       }
+       *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
++      RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+       return true;
+    }
+    alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_PAGE_BYTES));
+@@ -969,6 +981,7 @@
+    if (cpu + bytes < end)
+       munmap(cpu + bytes, end - (cpu + bytes));
+    *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
++   RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+    return true;
+ }
+ 
+@@ -994,6 +1007,7 @@
+          return false;
+       }
+       *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
++      RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+       return true;
+    }
+    if (replay_va % RADV_PS5_PAGE_BYTES)
+@@ -1007,6 +1021,7 @@
+       return false;
+    }
+    *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
++   RADV_PS5_PMEM_ADD(dmem_allocs, 1);
+    return true;
+ }
+ 
+@@ -1022,7 +1037,8 @@
+ {
+    /* The model runs no GPU work: the memory stays the application's. */
+    (void)address;
+-   (void)bytes;
++   RADV_PS5_PMEM_ADD(gpu_grants, 1);
++   RADV_PS5_PMEM_ADD(gpu_grant_bytes, bytes);
+    return true;
+ }
+ 
+@@ -1069,6 +1085,7 @@
+ {
+    if (!memory->cpu)
+       return;
++   RADV_PS5_PMEM_ADD(dmem_frees, 1);
+    if (radv_ps5_window_contains((uint64_t)(uintptr_t)memory->cpu, memory->bytes)) {
+       /* Back to reserved, and zero when it is handed out again. */
+       mmap(memory->cpu, memory->bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -183,6 +183,27 @@
+ /* Direct memory held by every winsys in the process. */
+ extern uint64_t radv_ps5_allocated_bytes;
+ 
++/* P-MEM counters of the winsys's address-space activity: always on, plain relaxed atomics, bumped only where memory or GPU access is
++ * obtained or returned (never per draw), and handed out by ps5wl_radv_pmem_stats() for the GPU server's report (found by dlsym).
++ * THE STRUCT MUST MATCH gpu-server/include/ps5wl_pmem.h (struct ps5wl_radv_pmem), field for field. */
++struct ps5wl_radv_pmem {
++   uint64_t bo_creates, bo_destroys, bo_live, bo_live_bytes;     /* radv_ps5_buffer_create / _destroy (not imports) */
++   uint64_t dmem_allocs, dmem_frees;                              /* the platform's direct-memory (or host-model mmap) allocations and releases */
++   uint64_t imports, import_bytes;                                /* radv_ps5_buffer_from_ptr */
++   uint64_t gpu_grants, gpu_grant_bytes, gpu_grant_failed;        /* radv_ps5_memory_grant_gpu: sceKernelMprotect(GPU read/write) calls */
++   uint64_t gpu_revokes;                                          /* GPU access given back (none exist: destroy of an import keeps the grant) */
++   uint64_t cs_chunk_allocs, cs_chunk_frees, cs_chunk_reuses;     /* command stream chunks malloc'd, freed, taken from the spare list */
++   uint64_t cs_chunk_live_bytes, cs_spare_bytes;                  /* chunk bytes held by streams / parked on spare lists */
++   uint64_t submissions, submission_dedicated;                    /* radv_ps5_cs_submit calls / those that needed a dedicated direct-memory range */
++   uint64_t gpu_grants_skipped;                                   /* imports whose range a pool had already granted GPU access (no sceKernelMprotect) */
++};
++
++extern struct ps5wl_radv_pmem radv_ps5_pmem;
++#define RADV_PS5_PMEM_ADD(field, n) __atomic_fetch_add(&radv_ps5_pmem.field, (uint64_t)(n), __ATOMIC_RELAXED)
++#define RADV_PS5_PMEM_SUB(field, n) __atomic_fetch_sub(&radv_ps5_pmem.field, (uint64_t)(n), __ATOMIC_RELAXED)
++/* Fills *out with a snapshot (each field read atomically; the set is not one transaction). Exported (vulkan_ps5.sym). */
++__attribute__((visibility("default"))) void ps5wl_radv_pmem_stats(struct ps5wl_radv_pmem *out);
++
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+ void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);
+ 
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -4,6 +4,7 @@
+ 		vk_icd*;
+ 		dladdr;
+ 		ps5wl_radv_memory_snapshot;
++		ps5wl_radv_pmem_stats;
+ 	local:
+ 		*;
+ };
