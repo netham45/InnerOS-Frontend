@@ -1327,6 +1327,9 @@ static const char *const ph_stage_short[SLOW_STAGE_COUNT] = {
 static struct ph_hist ph_wall[PH_CMD_COUNT];
 static struct ph_hist ph_stage[PH_CMD_COUNT][SLOW_STAGE_COUNT];
 static struct ph_hist ph_fence_latency;                 /* vrend fence: submitted -> retired callback */
+static struct ph_hist ph_lock_wait;                     /* virgl_lock: every acquisition's wait (the lock queue), incl. the retire poll and the reacquire after a GLSL compile */
+static struct ph_hist ph_lock_hold;                     /* virgl_lock: every hold segment (acquire -> release; a compile release ends a segment) */
+static struct ph_hist ph_poll_rt;                       /* the accept thread's fence poll: lock wait + virgl_renderer_poll + unbind (what retiring a fence costs behind other clients) */
 static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeout_idle, ph_poll_other;
 static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
 static atomic_uint_fast64_t ph_gl_sec_ns[6];   /* vrend_draw_vbo_impl sections, see patch 0058 */
@@ -1574,6 +1577,19 @@ static void ph_report(uint64_t interval_ms)
                (unsigned long long)callbacks, (unsigned long long)retired,
                (unsigned long long)pipe, (unsigned long long)tmo_pending, (unsigned long long)tmo_idle,
                (unsigned long long)other, atomic_load(&virgl_pending_fences));
+    {   /* the renderer lock: its queue, its holders, and what the retire poll pays for it */
+        struct ph_snapshot lw, lh, pr;
+        ph_take(&ph_lock_wait, &lw);
+        ph_take(&ph_lock_hold, &lh);
+        ph_take(&ph_poll_rt, &pr);
+        if (lw.n)
+            PH_LOG("gpud phase-hist interval_ms=%llu virgl-lock acquisitions=%llu wait_us p50=%llu p95=%llu p99=%llu max=%llu | hold_us p50=%llu p95=%llu p99=%llu max=%llu busy_permille=%llu | retire-poll n=%llu rt_us p50=%llu p99=%llu max=%llu",
+                   (unsigned long long)interval_ms, (unsigned long long)lw.n,
+                   (unsigned long long)ph_percentile_us(&lw, 50), (unsigned long long)ph_percentile_us(&lw, 95), (unsigned long long)ph_percentile_us(&lw, 99), (unsigned long long)(lw.max_ns / 1000u),
+                   (unsigned long long)ph_percentile_us(&lh, 50), (unsigned long long)ph_percentile_us(&lh, 95), (unsigned long long)ph_percentile_us(&lh, 99), (unsigned long long)(lh.max_ns / 1000u),
+                   (unsigned long long)(interval_ms ? lh.sum_ns / 1000u / interval_ms : 0),
+                   (unsigned long long)pr.n, (unsigned long long)ph_percentile_us(&pr, 50), (unsigned long long)ph_percentile_us(&pr, 99), (unsigned long long)(pr.max_ns / 1000u));
+    }
     const uint64_t gls = atomic_exchange_explicit(&ph_gl_submits, 0, memory_order_relaxed);
 #if defined(PS5WL_PS5)
     if (gls) {
@@ -2245,12 +2261,22 @@ static struct drop_rec {
 } drop_ring[512];
 static unsigned drop_ring_n;
 #endif
+#if PS5WL_GPUD_PHASE_HIST
+static _Thread_local uint64_t ph_lock_acquired_ns;      /* this thread's current hold segment started */
+#endif
 static void virgl_begin(void)
 {
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VIRGL_LOCK);
 #endif
+#if PS5WL_GPUD_PHASE_HIST
+    const uint64_t ph_lock_t0 = ph_now_ns();
+#endif
     gpud_fair_lock(&virgl_lock);
+#if PS5WL_GPUD_PHASE_HIST
+    ph_lock_acquired_ns = ph_now_ns();
+    ph_record(&ph_lock_wait, ph_lock_acquired_ns - ph_lock_t0);
+#endif
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held++;
 #endif
@@ -2271,6 +2297,9 @@ static void virgl_end(void)
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
+#if PS5WL_GPUD_PHASE_HIST
+    ph_record(&ph_lock_hold, ph_now_ns() - ph_lock_acquired_ns);
+#endif
     gpud_fair_unlock(&virgl_lock);
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
@@ -2288,13 +2317,23 @@ static int virgl_blocking_release(void *cookie)
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
+#if PS5WL_GPUD_PHASE_HIST
+    ph_record(&ph_lock_hold, ph_now_ns() - ph_lock_acquired_ns);
+#endif
     gpud_fair_unlock(&virgl_lock);
     return 1;
 }
 static void virgl_blocking_reacquire(void *cookie)
 {
     (void)cookie;
+#if PS5WL_GPUD_PHASE_HIST
+    const uint64_t ph_lock_t0 = ph_now_ns();
+#endif
     gpud_fair_lock(&virgl_lock);
+#if PS5WL_GPUD_PHASE_HIST
+    ph_lock_acquired_ns = ph_now_ns();
+    ph_record(&ph_lock_wait, ph_lock_acquired_ns - ph_lock_t0);
+#endif
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held++;
 #endif
@@ -5326,9 +5365,15 @@ static void *accept_main(void *unused)
 #endif
 #ifdef PS5WL_GPUD
         if ((fds[2].revents & POLLIN) || (!ready && atomic_load(&virgl_pending_fences))) {
+#if PS5WL_GPUD_PHASE_HIST
+            const uint64_t ph_poll_t0 = ph_now_ns();
+#endif
             virgl_begin();
             virgl_renderer_poll();
             virgl_end();
+#if PS5WL_GPUD_PHASE_HIST
+            ph_record(&ph_poll_rt, ph_now_ns() - ph_poll_t0);
+#endif
         }
 #endif
         if (!(fds[0].revents & POLLIN)) continue;
