@@ -26,10 +26,14 @@ def venus_device_id():
             return int(idx) + 1, name.strip()
     sys.exit('no Virtio-GPU Venus device in `vulkaninfo --summary`:\n' + out)
 
-def suite_cmd(suite, cl, qpa, dev):
+def suite_cmd(suite, cl, qpa, dev, window=False):
     if suite == 'vk':
         return ['./deqp-vk', f'--deqp-caselist-file={cl}', f'--deqp-log-filename={qpa}', '--deqp-log-images=disable',
                 '--deqp-log-shader-sources=disable', '--deqp-watchdog=disable', '--deqp-crashhandler=enable', f'--deqp-vk-device-id={dev}']
+    if window:      # the X11/EGL build (deqp-<suite>-x11): a real EGL window surface on the desktop (DISPLAY), composited by KWin
+        return [f'./deqp-{suite}-x11', f'--deqp-caselist-file={cl}', f'--deqp-log-filename={qpa}', '--deqp-log-images=disable',
+                '--deqp-log-shader-sources=disable', '--deqp-watchdog=disable', '--deqp-crashhandler=enable', '--deqp-surface-width=256',
+                '--deqp-surface-height=256', '--deqp-surface-type=window', '--deqp-visibility=windowed', '--deqp-gl-config-name=rgba8888d24s8ms0']
     return [f'./deqp-{suite}', f'--deqp-caselist-file={cl}', f'--deqp-log-filename={qpa}', '--deqp-log-images=disable',
             '--deqp-log-shader-sources=disable', '--deqp-watchdog=disable', '--deqp-crashhandler=enable', '--deqp-surface-width=256',
             '--deqp-surface-height=256', '--deqp-surface-type=fbo', '--deqp-visibility=hidden', '--deqp-gl-config-name=rgba8888d24s8ms0']
@@ -55,6 +59,7 @@ def parse(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--suite', default='vk', choices=('vk', 'gles2', 'gles3', 'gles31'))
+    ap.add_argument('--window', action='store_true', help='gles*: the X11 build (deqp-<suite>-x11), real EGL window surfaces on DISPLAY (default :0) instead of the fbo surface')
     ap.add_argument('--caselist')
     ap.add_argument('--filter')
     ap.add_argument('--sample', type=int, default=1)
@@ -82,7 +87,11 @@ def main():
         print(f'device id {dev}: {name}', flush=True)
     else:
         dev = 0
-        os.environ.setdefault('EGL_PLATFORM', 'surfaceless')    # the guest's own render node, no X needed
+        if a.window:
+            os.environ.setdefault('DISPLAY', ':0')
+            os.environ.pop('EGL_PLATFORM', None)
+        else:
+            os.environ.setdefault('EGL_PLATFORM', 'surfaceless')    # the guest's own render node, no X needed
     caselist = a.caselist or os.path.join(HERE, 'lists', a.suite + '.txt')
     todo = [l.strip() for l in open(caselist) if l.strip() and not l.startswith('#')]
     if a.filter:
@@ -114,7 +123,7 @@ def main():
             if os.path.exists(qpa):
                 os.unlink(qpa)
             log = open(os.path.join(a.out, f'b{n}.out'), 'wb')
-            proc = subprocess.Popen(suite_cmd(a.suite, cl, qpa, dev), cwd=HERE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            proc = subprocess.Popen(suite_cmd(a.suite, cl, qpa, dev, a.window), cwd=HERE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             last, changed, hung = -1, time.time(), False
             while proc.poll() is None:
                 time.sleep(1)
