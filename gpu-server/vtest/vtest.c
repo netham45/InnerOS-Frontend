@@ -2481,6 +2481,54 @@ static void virgl_inplace_unlink(struct virgl_resource *resource)
 }
 #endif
 
+/* GPU retirement proof for every release of a guest window (Main's rule: no time-based forced revoke; release only after the GPU work that may reference the pages is proven retired).
+ * The RADV PS5 winsys exports `int ps5wl_radv_gpu_retire_state(void)` (Mesa patch 0026): 0 every submission retired (completed == submitted) or no winsys, 1 work in flight,
+ * -1 device lost (sticky).  Called from the watchdog thread and the request workers: it must not wait and takes no lock a submit holds.  gpud latches -1 itself too: once lost, never released.
+ * A winsys without the symbol cannot prove anything: UNKNOWN, and the release proceeds exactly as before. */
+#ifdef PS5WL_GPUD_INPLACE
+enum { GPUD_RETIRE_RETIRED = 0, GPUD_RETIRE_BUSY = 1, GPUD_RETIRE_LOST = -1, GPUD_RETIRE_UNKNOWN = 2 };
+static atomic_int virgl_orphans;       /* quarantined resources whose window release was refused (virgl_drop_ref); reaped by virgl_orphan_reap_tick */
+static int gpud_gpu_retire_state(void)
+{
+    static int (*fn)(void);
+    static bool looked;
+    static atomic_bool lost_latched;
+    int s;
+    if (atomic_load(&lost_latched)) return GPUD_RETIRE_LOST;
+    if (!looked) {
+        fn = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_gpu_retire_state");
+        looked = true;
+    }
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+    /* host test: no winsys here; the harness states the GPU's condition in a file (one integer), re-read at every call */
+    if (!fn && getenv("GPUD_TEST_GPU_RETIRE_FILE")) {
+        if (getenv("GPUD_TEST_NO_RETIRE_GATE")) return GPUD_RETIRE_UNKNOWN;      /* test-only mutant: the pre-gate behaviour */
+        FILE *f = fopen(getenv("GPUD_TEST_GPU_RETIRE_FILE"), "r");
+        s = GPUD_RETIRE_UNKNOWN;
+        if (f) {
+            int v;
+            if (fscanf(f, "%d", &v) == 1) s = v;
+            fclose(f);
+        }
+        if (s == GPUD_RETIRE_LOST) atomic_store(&lost_latched, true);
+        return s;
+    }
+#endif
+    if (!fn) return GPUD_RETIRE_UNKNOWN;
+    s = fn();
+    if (s == GPUD_RETIRE_LOST) atomic_store(&lost_latched, true);
+    return s == GPUD_RETIRE_RETIRED || s == GPUD_RETIRE_BUSY || s == GPUD_RETIRE_LOST ? s : GPUD_RETIRE_BUSY;   /* an answer outside the contract proves nothing: not retired */
+}
+/* May a guest window be released now?  Only on a proof (0) or when the winsys cannot answer at all (unchanged behaviour). */
+static bool gpud_release_allowed(void)
+{
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+    if (getenv("GPUD_TEST_NO_RELEASE_GATE")) return true;      /* test-only mutant: no gate on the per-resource release (the pre-fix behaviour) */
+#endif
+    const int s = gpud_gpu_retire_state();
+    return s == GPUD_RETIRE_RETIRED || s == GPUD_RETIRE_UNKNOWN;
+}
+#endif
 static int virgl_detach_backing(struct virgl_resource *resource)
 {
     if (!resource->backing_attached) return 0;
@@ -2489,6 +2537,10 @@ static int virgl_detach_backing(struct virgl_resource *resource)
         if (resource->inplace_renderer_attached) {
             virgl_renderer_resource_detach_iov(resource->id, NULL, NULL);
             resource->inplace_renderer_attached = false;
+        }
+        if (!gpud_release_allowed()) {          /* the renderer's iov is detached (CPU-side bookkeeping); the window itself stays mapped */
+            ps5log("gpud virgl RAMMAP release of id=%u refused: the GPU is not proven retired; window retained (quarantined)", resource->id);
+            return EBUSY;
         }
         int rc = virgl_rammap_ops.detach(virgl_rammap_opaque, resource->inplace_token);
         if (rc) {
@@ -2513,6 +2565,33 @@ static int virgl_detach_backing(struct virgl_resource *resource)
     resource->backing_attached = false;
     return 0;
 #endif
+}
+
+/* Windows whose release a client's UNREF / exit had to refuse (the GPU was not proven retired) wait on the quarantine list.  Called from the watchdog tick: when the winsys now reports
+ * retired (or has no such answer) the windows are detached and the orphans freed; while work is in flight they stay; once the device is lost they never go (the gate in
+ * virgl_detach_backing).  trylock only: the watchdog never blocks behind a long Zink submit. */
+static void virgl_orphan_reap_tick(void)
+{
+    static unsigned logged_busy;
+    if (atomic_load(&virgl_orphans) == 0) return;
+    const int retire = gpud_gpu_retire_state();
+    if (retire == GPUD_RETIRE_LOST || retire == GPUD_RETIRE_BUSY) {
+        if (logged_busy++ % 30 == 0)
+            ps5log("gpud virgl RAMMAP: %d quarantined window(s) wait for the GPU to be proven retired (%s)", atomic_load(&virgl_orphans),
+                   retire == GPUD_RETIRE_LOST ? "device lost: never released" : "work in flight");
+        return;
+    }
+    if (gpud_fair_trylock(&virgl_lock)) return;
+    for (struct virgl_resource *res = virgl_inplace_head; res;) {
+        struct virgl_resource *next = res->inplace_next;
+        if (res->inplace_orphaned && !virgl_detach_backing(res)) {
+            atomic_fetch_sub(&virgl_orphans, 1);
+            free(res);
+        }
+        res = next;
+    }
+    gpud_fair_unlock(&virgl_lock);
+    (void)virgl_rammap_ops.reap(virgl_rammap_opaque);
 }
 
 #ifdef PS5WL_GPUD_QUIESCE
@@ -2752,6 +2831,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
             /* Core's peer-EOF/UNREF pin prevents reusing the donated pages.
              * Keep the resource reachable until a later unmap or HALT. */
             resource->inplace_orphaned = true;
+            atomic_fetch_add(&virgl_orphans, 1);
             ps5log("gpud virgl RAMMAP quarantine id=%u rc=%d", resource->id, backing_rc);
         } else
 #endif
@@ -2774,41 +2854,6 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
     free(ref);
 }
 #ifdef PS5WL_GPUD_QUIESCE
-/* GPU retirement proof for the RAMMAP release (Main's rule: no time-based forced revoke; release only after the GPU work referencing the pages is proven retired).
- * The RADV PS5 winsys exports `int ps5wl_radv_gpu_retire_state(void)` (agreed with GpuMemOwner; Mesa patch 0026): 0 every submission retired (completed == submitted) or no winsys,
- * 1 work in flight, -1 device lost (sticky).  Called from the watchdog thread: it must not wait and takes no lock a submit holds.  gpud latches -1 itself too: once lost, never released.
- * A winsys without the symbol cannot prove anything: UNKNOWN, logged, and the release proceeds as before (the symbol ships in the same libvulkan as this gpud). */
-enum { GPUD_RETIRE_RETIRED = 0, GPUD_RETIRE_BUSY = 1, GPUD_RETIRE_LOST = -1, GPUD_RETIRE_UNKNOWN = 2 };
-static int gpud_gpu_retire_state(void)
-{
-    static int (*fn)(void);
-    static bool looked, lost_latched;
-    int s;
-    if (lost_latched) return GPUD_RETIRE_LOST;
-    if (!looked) {
-        fn = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_gpu_retire_state");
-        looked = true;
-    }
-#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
-    /* host test: no winsys here; the harness states the GPU's condition in a file (one integer), re-read at every call */
-    if (!fn && getenv("GPUD_TEST_GPU_RETIRE_FILE")) {
-        if (getenv("GPUD_TEST_NO_RETIRE_GATE")) return GPUD_RETIRE_UNKNOWN;      /* test-only mutant: the pre-gate behaviour */
-        FILE *f = fopen(getenv("GPUD_TEST_GPU_RETIRE_FILE"), "r");
-        s = GPUD_RETIRE_UNKNOWN;
-        if (f) {
-            int v;
-            if (fscanf(f, "%d", &v) == 1) s = v;
-            fclose(f);
-        }
-        if (s == GPUD_RETIRE_LOST) lost_latched = true;
-        return s;
-    }
-#endif
-    if (!fn) return GPUD_RETIRE_UNKNOWN;
-    s = fn();
-    if (s == GPUD_RETIRE_LOST) lost_latched = true;
-    return s == GPUD_RETIRE_RETIRED || s == GPUD_RETIRE_BUSY || s == GPUD_RETIRE_LOST ? s : GPUD_RETIRE_BUSY;   /* an answer outside the contract proves nothing: not retired */
-}
 
 /* QUERY answered -ENXIO: the core released guest RAM (lkl_host_mem_release
  * revokes every RAMMAP export before it frees the frame table), so every
@@ -2835,7 +2880,10 @@ static bool virgl_rammap_core_released(int query_rc)
     for (struct virgl_resource *res = virgl_inplace_head; res;) {
         struct virgl_resource *next = res->inplace_next;
         if (virgl_forget_backing(res)) retained++;
-        else if (res->inplace_orphaned) free(res);
+        else if (res->inplace_orphaned) {
+            atomic_fetch_sub(&virgl_orphans, 1);
+            free(res);
+        }
         res = next;
     }
     if (virgl_ready) vrend_winsys_make_context_current(NULL);
@@ -2860,6 +2908,7 @@ static void virgl_rammap_quiesce_tick(void)
     static bool released_complete;
     if (!atomic_load_explicit(&virgl_rammap_ready, memory_order_acquire)) return;
     if (released_complete) return;
+    virgl_orphan_reap_tick();       /* windows a client's UNREF/exit could not release yet (the GPU was not proven retired) */
     unsigned state = 0;
     int rc = virgl_rammap_ops.query(virgl_rammap_opaque, &state);
     if (rc) {
@@ -2920,8 +2969,10 @@ static void virgl_rammap_quiesce_tick(void)
     if (virgl_ready) virgl_renderer_force_ctx_0();
     for (struct virgl_resource *res = virgl_inplace_head; res;) {
         struct virgl_resource *next = res->inplace_next;
-        if (!virgl_detach_backing(res) && res->inplace_orphaned)
+        if (!virgl_detach_backing(res) && res->inplace_orphaned) {
+            atomic_fetch_sub(&virgl_orphans, 1);
             free(res);
+        }
         res = next;
     }
     if (virgl_ready) vrend_winsys_make_context_current(NULL);

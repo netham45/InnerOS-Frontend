@@ -38,6 +38,35 @@ BOUND_S = 20
 OLD_OPS_WAIT_S = 6
 
 
+def release_cases(kind, a, server, retire, text, check):
+    """F/G/H: the per-resource release (a client's UNREF, or its exit) has the same proof rule as the HALT quiesce.
+    F = device lost: the window of the UNREF'd resource stays mapped, even after a later 'retired' report.  G = work in flight: retained, then released by the
+    watchdog tick once the GPU is proven retired.  H = no winsys answer (symbol absent): released at once, exactly as before the gate.
+    Mutant: GPUD_TEST_NO_RELEASE_GATE=1 in the environment (the per-resource release without the gate) -> F/G FAIL."""
+    before = ar.mappings_of(server.pid, 'guest-ram')
+    a.send(ar.UNREF_GLOBAL, [102])
+    time.sleep(3)
+    t = text()
+    now = ar.mappings_of(server.pid, 'guest-ram')
+    if kind == 'H':
+        check('H: no GPU answer: the UNREF released the window at once (mappings %d -> %d)' % (before, now), now < before)
+        check('H: no refusal logged', 'refused: the GPU is not proven retired' not in t and 'quarantine id=102' not in t)
+        return
+    check('%s: UNREF while the GPU is %s: the window stays mapped (mappings %d -> %d)' % (kind, 'lost' if kind == 'F' else 'busy', before, now), now == before)
+    check('%s: release of id=102 refused and quarantined' % kind, 'release of id=102 refused: the GPU is not proven retired' in t and 'quarantine id=102' in t)
+    retire.write_text('0')
+    if kind == 'G':
+        deadline = time.monotonic() + BOUND_S
+        while time.monotonic() < deadline and ar.mappings_of(server.pid, 'guest-ram') >= before:
+            time.sleep(0.2)
+        now = ar.mappings_of(server.pid, 'guest-ram')
+        check('G: released by the tick once the GPU is proven retired (mappings %d -> %d)' % (before, now), now < before)
+    else:
+        time.sleep(OLD_OPS_WAIT_S)
+        now = ar.mappings_of(server.pid, 'guest-ram')
+        check('F: lost stays latched: still mapped after a later retired report (mappings %d -> %d)' % (before, now), now == before)
+        check('F: the reap tick logged that a lost device never releases', 'device lost: never released' in text())
+
 def scenario(exe, kind, check):
     with tempfile.TemporaryDirectory(prefix='winevenus-quiesce-', dir=ROOT / 'build/gpud') as scratch:
         path = Path(scratch)
@@ -50,12 +79,14 @@ def scenario(exe, kind, check):
         env.setdefault('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json')
         trigger = path / ('req' if kind in 'ADE' else 'gone')
         retire = path / 'gpu-retire'
-        retire.write_text({'D': '1', 'E': '-1'}.get(kind, '0'))      # the GPU's condition as the winsys would report it: 0 retired, 1 in flight, -1 lost (D, E start busy)
+        retire.write_text({'D': '1', 'E': '-1', 'F': '-1', 'G': '1'}.get(kind, '0'))      # the GPU's condition as the winsys would report it: 0 retired, 1 in flight, -1 lost (D, E start busy)
         env['GPUD_TEST_GPU_RETIRE_FILE'] = str(retire)
         if kind == 'C':
             env['GPUD_TEST_NO_FORGET_OPS'] = '1'
-        if kind in 'DE' and os.environ.get('GPUD_TEST_NO_RETIRE_GATE'):
+        if kind in 'DEFG' and os.environ.get('GPUD_TEST_NO_RETIRE_GATE'):
             env['GPUD_TEST_NO_RETIRE_GATE'] = '1'            # mutant: the pre-gate gpud
+        if kind == 'H':
+            del env['GPUD_TEST_GPU_RETIRE_FILE']            # no winsys answer at all: UNKNOWN, behaviour identical to before the gate
         result = path / 'halt-result'
         env['GPUD_HOST_HALT_REQUEST_FILE'] = str(path / 'req')
         env['GPUD_HOST_FRAME_GONE_FILE'] = str(path / 'gone')
@@ -96,8 +127,11 @@ def scenario(exe, kind, check):
             check('%s: windows alias guest RAM in the gpud' % kind, ar.mappings_of(server.pid, 'guest-ram') > 0)
             check('%s: model HALT not complete while windows are live' % kind, not result.exists())
 
-            trigger.write_text('1')
-            if kind == 'C':
+            if kind not in 'FGH':
+                trigger.write_text('1')
+            if kind in 'FGH':
+                release_cases(kind, a, server, retire, text, check)
+            elif kind == 'C':
                 # A caller without the optional forget/released ops: the old behaviour, unchanged.
                 time.sleep(OLD_OPS_WAIT_S)
                 t = text()
@@ -186,7 +220,7 @@ def run(exe):
         if not ok:
             failures.append(name)
 
-    for kind in ('ABDE', 'C')['--old-ops' in sys.argv]:
+    for kind in ('ABDEFGH', 'C')['--old-ops' in sys.argv]:
         try:
             scenario(exe, kind, check)
         except Exception as exc:  # a harness fault is a failure, never a pass
