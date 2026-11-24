@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -58,6 +59,30 @@ static void note(const char *what) {
 	strncat(trace, what, sizeof(trace) - strlen(trace) - 1);
 	strncat(trace, ",", sizeof(trace) - strlen(trace) - 1);
 }
+
+/* ---- HALT sequence recorder: ctl calls made by the thread that armed it (the HALT thread) ---- */
+static pthread_t halt_seq_thread;
+static atomic_int halt_seq_armed;
+static char halt_seq[128];
+static size_t halt_seq_len;
+static int halt_hard_fail_remaining;
+static unsigned halt_retry_override;
+static void halt_seq_add(char what) {
+	if (!atomic_load(&halt_seq_armed) || !pthread_equal(pthread_self(), halt_seq_thread)) return;
+	if (halt_seq_len < sizeof(halt_seq) - 1) {
+		halt_seq[halt_seq_len++] = what;
+		halt_seq[halt_seq_len] = 0;
+	}
+	if (what == 'O') atomic_store(&halt_seq_armed, 0); /* HALT 0: later STATE calls belong to RAM_RETURN/DETACH */
+}
+static void halt_seq_begin(void) {
+	halt_seq_len = 0;
+	halt_seq[0] = 0;
+	halt_seq_thread = pthread_self();
+	atomic_store(&halt_seq_armed, 1);
+}
+/* session.c's weak delay seam between refused HALT rounds (default 1 s) */
+unsigned ps5wl_session_halt_retry_ms(void) { return halt_retry_override ? halt_retry_override : 1000; }
 
 /* ---- wlroots log stand-in ---- */
 static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls;
@@ -180,7 +205,7 @@ uint64_t ml_dispatch(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
 int ml_detach(void) { note("ml_detach"); ml_attached = 0; return 0; }
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 static int fake_pool_prepared, fake_pool_registered, fake_pool_exported;
-static int fake_pool_booted, fake_pool_drained, fake_pool_core_drop, fake_pool_refuse;
+static int fake_pool_booted, fake_pool_drained, fake_pool_core_drop, fake_pool_refuse, fake_pool_release_fail;
 int ps5wl_venus_prepare(size_t wanted, size_t donation, void (*log)(const char *, ...)) {
 	CHECK(wanted == 512u << 20 && donation == 11ull << 30 && log != NULL &&
 			!fake_pool_prepared, "direct pool prepared before donation from bounded upper GiB budget");
@@ -438,6 +463,11 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		if (a->cmd == LKL_DMEMPOOL_RELEASE) {
 			CHECK(core_state == LKL_STATE_HALTED && a->handle == 0x12340001ull &&
 					fake_pool_exported, "core release follows successful HALT");
+			if (fake_pool_release_fail > 0) {
+				fake_pool_release_fail--;
+				note("DMEM_RELEASE_FAIL");
+				return -EIO;
+			}
 			fake_pool_exported = 0;
 			note("DMEM_RELEASE");
 			return fake_pool_core_drop ? -ENOENT : 0;
@@ -989,6 +1019,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		struct lkl_ctl_state_args *a = args;
 
 		if (a->size < sizeof(*a)) return -EINVAL;
+		halt_seq_add('S');
 		if (power_seen && core_state == LKL_STATE_RUNNING && ++polls >= stop_after_polls) core_state = LKL_STATE_HALTED;   /* the guest's own poweroff */
 		a->state = core_state;
 		return 0;
@@ -998,8 +1029,16 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 
 		if (a->size < sizeof(*a)) return -EINVAL;
 		note(a->flags & LKL_HALT_F_BOUND_BODY ? "HALT(bound)" : "HALT");
-		if (halt_busy_remaining-- > 0)
+		if (halt_hard_fail_remaining > 0) {
+			halt_hard_fail_remaining--;
+			halt_seq_add('H');
+			return -EIO;
+		}
+		if (halt_busy_remaining-- > 0) {
+			halt_seq_add('H');
 			return -EBUSY;
+		}
+		halt_seq_add('O');
 		core_state = LKL_STATE_HALTED;
 #if defined(PS5WL_BALLOON) && PS5WL_BALLOON
 		balloon_epoch += 3;                  /* HALT: the core drops every lent window and the epoch changes */
@@ -1062,12 +1101,13 @@ static void reset(void) {
 	halt_busy_remaining = 0;
 	fake_rammap_arm_rc = rammap_begin_calls = rammap_arm_calls = 0;
 	done_called = false; done_clean = false; boot_ram_mib_seen = boot_gpu_flags_seen = 0;
+	halt_hard_fail_remaining = 0; halt_retry_override = 0; halt_seq_len = 0; halt_seq[0] = 0; atomic_store(&halt_seq_armed, 0);
 #if defined(PS5WL_BALLOON) && PS5WL_BALLOON
 	balloon_cfg_enable = 0; balloon_cfg_seen = balloon_cfg_at_boot = balloon_no_device = 0; balloon_cfg_floor = 0; balloon_lent_mask = 0; balloon_queries = 0;
 #endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 	fake_pool_prepared = fake_pool_registered = fake_pool_exported = 0;
-	fake_pool_booted = fake_pool_drained = fake_pool_core_drop = fake_pool_refuse = 0;
+	fake_pool_booted = fake_pool_drained = fake_pool_core_drop = fake_pool_refuse = fake_pool_release_fail = 0;
 #endif
 }
 
@@ -1124,6 +1164,49 @@ int main(void) {
 	setenv("PS5WL_SOCK_DIR", dir, 1);
 	setenv("PS5WL_LKL_RAM_MIB", "48", 1);       /* <= the 64 MiB donation */
 
+	/* The core's log ring is drained while HALT is refused (the diagnostics worker is gone during teardown):
+	 * before the first attempt, after every failed attempt and when the attempt budget ends. Each drain polls
+	 * the core state once on the thread that runs HALT, so halt_seq reads S = drain, H = refused HALT, O = HALT 0. */
+	{
+		static const struct ps5wl_session_config budget = { .poll_ms = 10, .power_off_timeout_ms = 300, .halt_timeout_ms = 250 };
+		reset();
+		halt_busy_remaining = 3;
+		s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+		CHECK(s != NULL && ps5wl_session_start(s) == 0, "guest for the HALT drain sequence starts");
+		halt_seq_begin();
+		ps5wl_session_destroy(s);
+		CHECK(strcmp(halt_seq, "SHSHSHSO") == 0, halt_seq);
+		CHECK(strcmp(halt_seq, "SHSHSHSO") == 0, "HALT drains the core ring before the first attempt and after each of 3 refused attempts");
+		reset();
+		halt_busy_remaining = 4;      /* more than one 250 ms budget can hold at 100 ms per retry */
+		halt_retry_override = 20;
+		s = ps5wl_session_create(loop, ops, &budget, done, NULL);
+		CHECK(s != NULL && ps5wl_session_start(s) == 0, "guest for the HALT budget drain sequence starts");
+		halt_seq_begin();
+		ps5wl_session_destroy(s);
+		size_t seq_len = strlen(halt_seq), refused = 0;
+		bool shaped = seq_len >= 2 && halt_seq[0] == 'S' && strcmp(halt_seq + seq_len - 2, "SO") == 0;
+		for (size_t i = 0; i < seq_len; i++)
+			if (halt_seq[i] == 'H') {
+				refused++;
+				shaped = shaped && halt_seq[i + 1] == 'S'; /* every refused attempt is followed by a drain */
+			}
+		CHECK(shaped && refused == 4 && strstr(halt_seq, "HSSS") != NULL, halt_seq);
+		CHECK(shaped && refused == 4 && strstr(halt_seq, "HSSS") != NULL,
+				"a drain follows every refused attempt, one more when the HALT budget is exhausted, one before each round");
+		reset();
+		halt_hard_fail_remaining = 1; /* a core rc that is neither EBUSY nor ETIMEDOUT */
+		halt_retry_override = 20;
+		s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+		CHECK(s != NULL && ps5wl_session_start(s) == 0, "guest for the non-retryable HALT rc starts");
+		halt_seq_begin();
+		ps5wl_session_destroy(s);
+		CHECK(strcmp(halt_seq, "SHSSO") == 0, halt_seq);
+		CHECK(strcmp(halt_seq, "SHSSO") == 0,
+				"a non-retryable HALT rc is drained, returned at once as a refusal, and the next round succeeds");
+		reset();
+	}
+
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 	/* One new ABI-only row; all previously passed donation cases stay untouched.
 	 * First a live guest: HALT drops the pool, RELEASE reports ENOENT. */
@@ -1143,6 +1226,25 @@ int main(void) {
 	CHECK(ps5wl_session_venus_release() == 0 &&
 			strstr(trace, "ml_detach,VENUS_OPS_CLEAR,VENUS_UNREGISTER,VENUS_PHYS_RELEASE,") != NULL,
 			"GPUD drain releases physical pool after HALT and core DETACH");
+
+	/* HALT already succeeded but the core pool RELEASE keeps failing: HALT must not turn into a refusal (the
+	 * session would retry a HALT the core has completed). Bounded: exactly 3 RELEASE attempts, logged, then
+	 * HALT reports success and the session finishes (RAM_RETURN, DETACH). */
+	reset();
+	fake_pool_release_fail = 100;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "guest for the failing core pool RELEASE starts");
+	ps5wl_session_destroy(s);
+	CHECK(strstr(trace, "HALT(bound),DMEM_RELEASE_FAIL,DMEM_RELEASE_FAIL,DMEM_RELEASE_FAIL,RAM_RETURN,") != NULL &&
+			fake_pool_release_fail == 97 && !ml_attached,
+			"a persistently failing core pool RELEASE after HALT 0 is retried exactly 3 times, then HALT still succeeds");
+	reset();
+	fake_pool_release_fail = 1;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "guest for the transient core pool RELEASE failure starts");
+	ps5wl_session_destroy(s);
+	CHECK(strstr(trace, "HALT(bound),DMEM_RELEASE_FAIL,DMEM_RELEASE,RAM_RETURN,") != NULL && !fake_pool_exported,
+			"a transient core pool RELEASE failure succeeds on the retry; only one HALT");
 
 	/* Donation refusal: no BOOT, so HALT does not auto-drop a pool; RELEASE
 	 * must return 0, and the session must still unwind without leaking it. */

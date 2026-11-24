@@ -703,8 +703,12 @@ static bool ledger_end_byte(unsigned char byte, unsigned *matched) {
 	return false;
 }
 
+/* The ring cursor, the guest text splitter and the SIGBUS matcher are shared by the diagnostics worker and the
+ * HALT drain (ps5wl_session_halt_drain): one drain at a time. */
+static pthread_mutex_t guest_log_ring_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool guest_log_ring_drain(unsigned *ledger_match) {
 	bool ended = false;
+	pthread_mutex_lock(&guest_log_ring_lock);
 	for (unsigned batch = 0; batch < 32; batch++) {
 		char buf[512];
 		struct lkl_ctl_log_read_args a = {
@@ -745,6 +749,7 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 				}
 			}
 	}
+	pthread_mutex_unlock(&guest_log_ring_lock);
 	return ended;
 }
 
@@ -1511,17 +1516,20 @@ void ps5wl_session_final_log_drain(void) {
 /* LKL_CTL_STATE once per second (the guest_log tick): every change of state, dead_reason, boot generation or flags is
  * logged with the previous values, so the first moment the core leaves RUNNING is named by itself. */
 void ps5wl_session_poll_core_state(void) {
+	static pthread_mutex_t core_state_lock = PTHREAD_MUTEX_INITIALIZER; /* the diagnostics worker and a HALT drain both poll */
 	static bool have_last;
 	static struct lkl_ctl_state_args last;
 	static int last_rc = 1;
 	struct lkl_ctl_state_args args;
 	memset(&args, 0, sizeof(args));
 	args.size = sizeof(args);
+	pthread_mutex_lock(&core_state_lock);
 	int rc = ps5wl_core_ctl(LKL_CTL_STATE, &args);
 	if (rc < 0) {
 		if (rc != last_rc)
 			wlr_log(WLR_ERROR, "core-state: LKL_CTL_STATE rc=%d", rc);
 		last_rc = rc;
+		pthread_mutex_unlock(&core_state_lock);
 		return;
 	}
 	last_rc = rc;
@@ -1534,6 +1542,17 @@ void ps5wl_session_poll_core_state(void) {
 		last = args;
 		have_last = true;
 	}
+	pthread_mutex_unlock(&core_state_lock);
+}
+
+/* HALT is being refused: nothing else reads the core's log ring (the diagnostics worker only runs on main-loop timer
+ * requests, which are gone during teardown). Drain it and poll the core state, without any guest snapshot, so the
+ * core's own teardown-refusal lines reach the log. Safe from any thread: the ring drain and the state poll serialize. */
+void ps5wl_session_halt_drain(void) {
+	if (!ps5wl_session_log_ready())
+		return;
+	(void)guest_log_ring_drain(NULL);
+	ps5wl_session_poll_core_state();
 }
 
 void ps5wl_session_diag_request(void) {
@@ -1952,6 +1971,23 @@ static int venus_pool_release_core(void) {
 	venus_pool_log("core release after HALT rc=%d handle=0x%llx slots=%u pools=%u",
 			rc, (unsigned long long)venus_pool_handle, pool.nslots, pool.npools);
 	return rc == -ENOENT ? 0 : rc;
+}
+
+/* HALT already succeeded: a failing pool RELEASE must not turn it into a refusal (the session would retry
+ * a HALT that the core has completed). Bounded: three attempts 100 ms apart, then log and report HALT's
+ * success; the gpud stop path unregisters the pool afterwards (ps5wl_session_venus_release). */
+static int venus_pool_release_core_bounded(void) {
+	const struct timespec pause = { .tv_nsec = 100000000 };
+	int rc = 0;
+	for (unsigned attempt = 1; attempt <= 3; attempt++) {
+		rc = venus_pool_release_core();
+		if (!rc) return 0;
+		wlr_log(WLR_ERROR, "session: Venus pool core release after HALT failed rc=%d attempt=%u/3", rc, attempt);
+		if (attempt < 3)
+			nanosleep(&pause, NULL);
+	}
+	wlr_log(WLR_ERROR, "session: Venus pool core release still failing rc=%d after 3 attempts; HALT itself succeeded, reporting HALT success (the gpud stop path unregisters the pool)", rc);
+	return 0;
 }
 
 int ps5wl_session_venus_release(void) {
@@ -2702,6 +2738,7 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 	if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
 		return -errno;
 	unsigned tries = 0;
+	ps5wl_session_halt_drain(); /* the core's refusal lines from before this HALT */
 	for (;;) {
 		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
 			return -errno;
@@ -2709,6 +2746,7 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 			(now.tv_nsec - start.tv_nsec) / 1000000;
 		if (elapsed >= timeout_ms) {
 			wlr_log(WLR_ERROR, "session: HALT budget exhausted after %u attempts", tries);
+			ps5wl_session_halt_drain();
 			return -EBUSY;
 		}
 		unsigned remaining = timeout_ms - (unsigned)elapsed;
@@ -2721,13 +2759,17 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 #endif
 #if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
 			__atomic_store_n(&venus_guest_halted, true, __ATOMIC_RELEASE);
-			return venus_pool_release_core();
+			return venus_pool_release_core_bounded();
 #else
 			return 0;
 #endif
 		}
-		if (rc != -EBUSY && rc != -ETIMEDOUT)
+		/* The core's own refusal lines (teardown refused ...) are in its ring: surface them now. */
+		ps5wl_session_halt_drain();
+		if (rc != -EBUSY && rc != -ETIMEDOUT) {
+			wlr_log(WLR_ERROR, "session: HALT rc=%d is not EBUSY/ETIMEDOUT: no retry here, the session treats it as a refusal and retains ownership", rc);
 			return rc;
+		}
 		const struct timespec pause = { .tv_nsec = 100000000 };
 		nanosleep(&pause, NULL);
 	}

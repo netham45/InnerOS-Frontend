@@ -121,6 +121,35 @@ int main(void) {
           (state & LKL_RAMMAP_Q_REQUESTED));
     CHECK(callbacks.reap(callback_opaque) == 0);
     CHECK(callbacks.done(callback_opaque) == 0 && done_count == 1);
+    /* The core released guest RAM (lkl_host_mem_release revokes every export, then frees the frame table): QUERY
+     * answers ENXIO and a detach/UNMAP could only answer ENOENT. forget drops each window by bookkeeping alone (no ctl
+     * call) and released resets the budget, so live() reaches zero and nothing stays "stuck". One window is first
+     * left pinned by a failed UNMAP, like a retained token. */
+    CHECK(callbacks.forget && callbacks.released);
+    void *w1[1] = {0}, *w2[1] = {0}, *w3[1] = {0}, *t1 = NULL, *t2 = NULL, *t3 = NULL;
+    const struct ps5wl_gpud_rammap_run r1[] = {{.offset = 0x20000, .length = 0x4000}};
+    const struct ps5wl_gpud_rammap_run r2[] = {{.offset = 0x24000, .length = 0x4000}};
+    const struct ps5wl_gpud_rammap_run r3[] = {{.offset = 0x28000, .length = 0x4000}};
+    CHECK(callbacks.attach(callback_opaque, r1, 1, w1, &t1) == 0 && callbacks.attach(callback_opaque, r2, 1, w2, &t2) == 0 &&
+          callbacks.attach(callback_opaque, r3, 1, w3, &t3) == 0 && live == 3 && callbacks.live(callback_opaque) == 3);
+    fail_unmap = 1;
+    CHECK(callbacks.detach(callback_opaque, t3) == -EIO && callbacks.live(callback_opaque) == 3);
+    char gone_path[64];
+    snprintf(gone_path, sizeof(gone_path), "/tmp/ps5wl-adapter-gone-%d", (int)getpid());
+    setenv("GPUD_HOST_FRAME_GONE_FILE", gone_path, 1);
+    CHECK(callbacks.query(callback_opaque, &state) == 0); /* trigger file absent: still a working core */
+    FILE *gone = fopen(gone_path, "w");
+    CHECK(gone && fclose(gone) == 0);
+    CHECK(callbacks.query(callback_opaque, &state) == -ENXIO && !live && atomic_load(&fake_gone));
+    CHECK(callbacks.live(callback_opaque) == 3 && atomic_load(&unmap_after_gone) == 0);
+    callbacks.forget(callback_opaque, t1);
+    callbacks.forget(callback_opaque, t2);
+    callbacks.forget(callback_opaque, t3);
+    CHECK(atomic_load(&unmap_after_gone) == 0); /* bookkeeping only: no UNMAP reached the core */
+    callbacks.released(callback_opaque);
+    CHECK(callbacks.live(callback_opaque) == 0 && callbacks.reap(callback_opaque) == 0 && atomic_load(&unmap_after_gone) == 0);
+    CHECK(callbacks.attach(callback_opaque, r1, 1, w1, &t1) != 0 && !t1 && callbacks.live(callback_opaque) == 0);
+    unlink(gone_path);
     close(guest_fd);
     puts("PS5 RAMMAP adapter: fail-closed selftest, 3 borrowed iovs, failed-UNMAP pin, HALT quiesce PASS");
     return 0;

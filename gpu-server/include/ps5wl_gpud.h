@@ -39,6 +39,8 @@ void ps5wl_gpud_virgl_pool_release_after_halt(void);
 void ps5wl_gpud_log_threads(void);
 /* Kernel view of this process's threads by name and wait channel (vtest/gpud_stall_kproc.h). */
 void ps5wl_gpud_log_kernel_threads(void);
+#endif
+#if defined(PS5WL_PS5) || defined(PS5WL_GPUD_INPLACE_TEST)   /* the host in-place test drives the same registry (tests/host-inplace.c) */
 /* An untrusted Wayland descriptor is NOT permission to map direct memory.
  * Compare all 23 words against the live export before calling the SDK.
  * Acquire does no GL/Vulkan work, takes only the short registry mutex (no
@@ -60,7 +62,13 @@ void ps5wl_gpud_scanout_release(struct ps5wl_gpud_scanout_ticket *ticket);
  * detach returns negative errno and RETAINS that token on failed UNMAP.
  * reap retries failed rollback windows; live counts every still-mapped call.
  * The existing sleeping gpud watchdog handles core HALT quiescence off the
- * Wayland main loop. No anonymous/direct staging is a PS5 fallback. */
+ * Wayland main loop. No anonymous/direct staging is a PS5 fallback.
+ * forget and released are OPTIONAL (NULL = the old ops set, retain on a QUERY
+ * failure). When QUERY answers -ENXIO the core has released guest RAM and has
+ * already revoked every window (a detach/UNMAP could only fail ENOENT): the
+ * watchdog then drops each in-place window with forget (bookkeeping only, NO
+ * ctl call; the callee releases the token) and calls released once (resets the
+ * adapter's window budget) before done. */
 struct ps5wl_gpud_rammap_run {
     uint64_t offset, length;
 };
@@ -73,6 +81,8 @@ struct ps5wl_gpud_rammap_ops {
     int (*fail)(void *opaque);
     unsigned (*reap)(void *opaque);
     unsigned (*live)(void *opaque);
+    void (*forget)(void *opaque, void *token);
+    void (*released)(void *opaque);
 };
 int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
                              void *opaque, uint64_t guest_ram_bytes);

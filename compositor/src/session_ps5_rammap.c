@@ -163,6 +163,27 @@ static unsigned gpud_rammap_live(void *opaque)
     return live;
 }
 
+/* The core released guest RAM (QUERY ENXIO: lkl_host_mem_release revoked every
+ * export before freeing the frame table). Bookkeeping only, never a ctl call:
+ * an UNMAP could only answer ENOENT and the library would keep the window. */
+static void gpud_rammap_forget(void *opaque, void *token)
+{
+    (void)opaque;
+    if (!token) return;
+    pthread_mutex_lock(&rammap.lock);
+    ps5wl_rammap_forget_after_halt(token);
+    pthread_mutex_unlock(&rammap.lock);
+    free(token);
+}
+
+static void gpud_rammap_released(void *opaque)
+{
+    (void)opaque;
+    pthread_mutex_lock(&rammap.lock);
+    ps5wl_rammap_budget_reset_after_halt(&rammap.budget);
+    pthread_mutex_unlock(&rammap.lock);
+}
+
 /* BOOT creates the guest frame table inside its blocking ctl call. The
  * preflight must run on another thread: QUERY is ENXIO until those frames
  * exist; the core gates virgl's FIRST kernel probe on GET_PARAM 0x10A1. */
@@ -222,6 +243,8 @@ static void *rammap_boot_worker(void *unused)
             .fail = gpud_rammap_fail,
             .reap = gpud_rammap_reap,
             .live = gpud_rammap_live,
+            .forget = gpud_rammap_forget,
+            .released = gpud_rammap_released,
         };
         rc = ps5wl_gpud_rammap_enable(&ops, &rammap,
                                        preflight.guest_ram_bytes);

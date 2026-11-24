@@ -139,6 +139,44 @@ static void *acquire_probe(void *path)
 }
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
 int ps5wl_session_rammap_finish(bool boot_failed);
+void ps5wl_gpud_test_quiesce_tick(void);
+
+/* The PS5 gpud watchdog runs the RAMMAP quiesce tick once a second; the host build has no watchdog
+ * thread, so this one drives the identical function at the same cadence. */
+static void *quiesce_tick_thread(void *unused)
+{
+    (void)unused;
+    while (!stop) {
+        ps5wl_gpud_test_quiesce_tick();
+        for (int i = 0; i < 100 && !stop; i++) usleep(10000);
+    }
+    return NULL;
+}
+
+/* Model of the core's HALT for the quiesce tests (inert unless GPUD_HOST_HALT_RESULT_FILE is set): HALT
+ * answers EBUSY until the quiesce barrier is DONE and no window is live; then it succeeds, which is
+ * recorded in the result file together with the UNMAP calls that reached the core after it released
+ * guest RAM. GPUD_HOST_HALT_REQUEST_FILE / GPUD_HOST_FRAME_GONE_FILE start HALT (see rammap-fake-core.h). */
+static void *halt_model_thread(void *path)
+{
+    char tmp[4096];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", (const char *)path);
+    while (!stop) {
+        fake_core_poll_triggers();
+        if ((barrier & LKL_RAMMAP_Q_REQUESTED) && (barrier & LKL_RAMMAP_Q_DONE) && !live) {
+            FILE *f = fopen(tmp, "w");
+            if (f) {
+                fprintf(f, "HALT 0 gone=%d unmap_after_gone=%d done_count=%d live=%d\n", (int)atomic_load(&fake_gone),
+                        atomic_load(&unmap_after_gone), done_count, live);
+                fclose(f);
+                rename(tmp, path);
+            }
+            return NULL;
+        }
+        usleep(20000);
+    }
+    return NULL;
+}
 
 int main(int argc, char **argv)
 {
@@ -166,8 +204,17 @@ int main(int argc, char **argv)
         pthread_create(&t, NULL, acquire_probe, getenv("GPUD_HOST_ACQUIRE_PROBE"));
         pthread_detach(t);
     }
+    pthread_t tick;
+    pthread_create(&tick, NULL, quiesce_tick_thread, NULL);
+    if (getenv("GPUD_HOST_HALT_RESULT_FILE")) {
+        pthread_t t;
+        pthread_create(&t, NULL, halt_model_thread, getenv("GPUD_HOST_HALT_RESULT_FILE"));
+        pthread_detach(t);
+    }
     fprintf(stderr, "gpud inplace ready pid=%ld guest_ram=%llu\n", (long)getpid(), (unsigned long long)fake_ram);
     while (!stop) usleep(10000);
+    pthread_join(tick, NULL);
     result = ps5wl_gpud_stop(5000);
+    fprintf(stderr, "fake core: unmap_after_gone=%d\n", atomic_load(&unmap_after_gone));
     return result ? 1 : 0;
 }

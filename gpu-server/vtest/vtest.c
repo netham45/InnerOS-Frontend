@@ -80,6 +80,11 @@
 #include "ps5_attach_runs_wire.h"
 #include "ps5_dumb_scanout_wire.h"
 #endif
+/* The RAMMAP HALT quiesce tick (and the post-core-release forget path) is the PS5 watchdog's job; the
+ * host in-place test build compiles the same code and its harness drives it. */
+#if defined(PS5WL_GPUD) && (defined(PS5WL_PS5) || defined(PS5WL_GPUD_INPLACE_TEST))
+#define PS5WL_GPUD_QUIESCE 1
+#endif
 #if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
 #include <stdarg.h>
 static void ps5log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -2356,6 +2361,26 @@ static bool virgl_initialize(void)
     return ready;
 }
 
+#ifdef PS5WL_GPUD_INPLACE
+/* Unlink a tokened in-place resource from the registry and release its run table. */
+static void virgl_inplace_unlink(struct virgl_resource *resource)
+{
+    if (resource->inplace_prev)
+        resource->inplace_prev->inplace_next = resource->inplace_next;
+    else
+        virgl_inplace_head = resource->inplace_next;
+    if (resource->inplace_next)
+        resource->inplace_next->inplace_prev = resource->inplace_prev;
+    virgl_backing_bytes -= resource->inplace_bytes;
+    free(resource->inplace_iovs);
+    resource->inplace_iovs = NULL;
+    resource->inplace_token = NULL;
+    resource->inplace_bytes = 0;
+    resource->inplace_next = resource->inplace_prev = NULL;
+    resource->backing_attached = resource->inplace_linked = false;
+}
+#endif
+
 static int virgl_detach_backing(struct virgl_resource *resource)
 {
     if (!resource->backing_attached) return 0;
@@ -2371,19 +2396,7 @@ static int virgl_detach_backing(struct virgl_resource *resource)
                    resource->id, rc);
             return rc < 0 ? -rc : rc;
         }
-        if (resource->inplace_prev)
-            resource->inplace_prev->inplace_next = resource->inplace_next;
-        else
-            virgl_inplace_head = resource->inplace_next;
-        if (resource->inplace_next)
-            resource->inplace_next->inplace_prev = resource->inplace_prev;
-        virgl_backing_bytes -= resource->inplace_bytes;
-        free(resource->inplace_iovs);
-        resource->inplace_iovs = NULL;
-        resource->inplace_token = NULL;
-        resource->inplace_bytes = 0;
-        resource->inplace_next = resource->inplace_prev = NULL;
-        resource->backing_attached = resource->inplace_linked = false;
+        virgl_inplace_unlink(resource);
         return 0;
     }
 #ifdef PS5WL_PS5
@@ -2401,6 +2414,25 @@ static int virgl_detach_backing(struct virgl_resource *resource)
     return 0;
 #endif
 }
+
+#ifdef PS5WL_GPUD_QUIESCE
+/* After the core released guest RAM the window is already revoked: detach the
+ * renderer iov and drop the RAMMAP token WITHOUT any ctl call (the adapter's
+ * forget releases the token), then unlink exactly as virgl_detach_backing.
+ * Returns 0, or EIO for a backing that has no RAMMAP token (kept, never freed). */
+static int virgl_forget_backing(struct virgl_resource *resource)
+{
+    if (!resource->backing_attached) return 0;
+    if (!resource->inplace_token) return EIO;
+    if (resource->inplace_renderer_attached) {
+        virgl_renderer_resource_detach_iov(resource->id, NULL, NULL);
+        resource->inplace_renderer_attached = false;
+    }
+    virgl_rammap_ops.forget(virgl_rammap_opaque, resource->inplace_token);
+    virgl_inplace_unlink(resource);
+    return 0;
+}
+#endif
 
 /* Core UNREF normally unmaps guest slots first. An abrupt peer EOF can leave
  * a guest mapping behind, so return true to quarantine an exposed direct
@@ -2641,22 +2673,74 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
     c->resources--;
     free(ref);
 }
-#ifdef PS5WL_PS5
+#ifdef PS5WL_GPUD_QUIESCE
+/* QUERY answered -ENXIO: the core released guest RAM (lkl_host_mem_release
+ * revokes every RAMMAP export before it frees the frame table), so every
+ * window gpud holds is already gone from the kernel. A detach/UNMAP could only
+ * fail ENOENT and the library would keep the window "stuck" forever, so HALT
+ * would never complete. Drop each window by bookkeeping only (no ctl call),
+ * reset the adapter budget, then answer DONE (the core may refuse it: it has
+ * reset its barrier; the rc is logged, not acted on). trylock: never block the
+ * watchdog on a long Zink submit; a busy lock retries on the next 1 s tick.
+ * Returns true once the quiesce is complete. */
+static bool virgl_rammap_core_released(int query_rc)
+{
+    static bool announced;
+    if (gpud_fair_trylock(&virgl_lock)) return false;
+    unsigned windows = 0;
+    for (struct virgl_resource *res = virgl_inplace_head; res; res = res->inplace_next) windows++;
+    if (!announced) {
+        announced = true;
+        ps5log("gpud virgl RAMMAP core released guest RAM (QUERY rc=%d): forgetting %u windows",
+               query_rc, windows);
+    }
+    if (virgl_ready) virgl_renderer_force_ctx_0();
+    unsigned retained = 0;
+    for (struct virgl_resource *res = virgl_inplace_head; res;) {
+        struct virgl_resource *next = res->inplace_next;
+        if (virgl_forget_backing(res)) retained++;
+        else if (res->inplace_orphaned) free(res);
+        res = next;
+    }
+    if (virgl_ready) vrend_winsys_make_context_current(NULL);
+    gpud_fair_unlock(&virgl_lock);
+    if (retained) {
+        ps5log("gpud virgl RAMMAP core release: %u windows have no RAMMAP token; retrying", retained);
+        return false;
+    }
+    virgl_rammap_ops.released(virgl_rammap_opaque);
+    int rc = virgl_rammap_ops.done(virgl_rammap_opaque);
+    ps5log("gpud virgl RAMMAP quiesce complete after core release (windows forgotten=%u live=%u DONE rc=%d, not acted on)",
+           windows, virgl_rammap_ops.live(virgl_rammap_opaque), rc);
+    return true;
+}
+
 /* A PS5 HALT waits for zero gpud-owned guest windows. This is deliberately
  * run on gpud's sleeping watchdog, not on Wayland's compositor main thread.
  * trylock ensures long Zink submits can make HALT fail safely, not freeze
  * shutdown or cause the core to unmap donor RAM still visible to gpud. */
 static void virgl_rammap_quiesce_tick(void)
 {
+    static bool released_complete;
     if (!atomic_load_explicit(&virgl_rammap_ready, memory_order_acquire)) return;
+    if (released_complete) return;
     unsigned state = 0;
     int rc = virgl_rammap_ops.query(virgl_rammap_opaque, &state);
     if (rc) {
         static bool query_failed;
+        atomic_store(&virgl_rammap_quiescing, true);
+        const bool released = rc == -ENXIO && virgl_rammap_ops.forget && virgl_rammap_ops.released
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+                              && !getenv("GPUD_TEST_NO_FORGET_OPS") /* test-only: behave as a caller whose ops lack forget/released (= the pre-fix retain-and-return) */
+#endif
+            ;
+        if (released) {
+            if (virgl_rammap_core_released(rc)) released_complete = true;
+            return;
+        }
         if (!query_failed)
             ps5log("gpud virgl RAMMAP quiesce QUERY failed rc=%d; retaining guest windows", rc);
         query_failed = true;
-        atomic_store(&virgl_rammap_quiescing, true);
         return;
     }
     if (!(state & 2u) || (state & 4u)) return; /* REQUESTED, not DONE */
@@ -2693,6 +2777,12 @@ static void virgl_rammap_quiesce_tick(void)
                virgl_rammap_ops.live(virgl_rammap_opaque), rc);
     }
 }
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+/* The host harness has no PS5 watchdog thread: it drives the identical tick at the watchdog's 1 s cadence. */
+void ps5wl_gpud_test_quiesce_tick(void) { virgl_rammap_quiesce_tick(); }
+#endif
+#endif
+#ifdef PS5WL_PS5
 /* Run only on the diagnostics worker: BUSY may cross into the core; never
  * hold the gpud GL/client lock (or a compositor main-loop lock) across it. */
 static pthread_mutex_t virgl_pool_reaper_lock = PTHREAD_MUTEX_INITIALIZER;

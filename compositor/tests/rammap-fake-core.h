@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <pthread.h>
+#include <unistd.h>
 
 static uint64_t fake_ram;
 static int guest_fd, live, fail_map, fail_unmap, arm_count, done_count;
@@ -36,8 +38,42 @@ int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, s
     *address = a;
     return 0;
 }
+/* Host HALT model for the gpud quiesce tests, inert unless its env is set.
+ * GPUD_HOST_HALT_REQUEST_FILE appearing = core HALT began: the barrier becomes REQUESTED.
+ * GPUD_HOST_FRAME_GONE_FILE appearing = HALT began and the core then released guest RAM
+ * exactly as lkl_host_mem_release does: REQUESTED, every mapping revoked (PTEs gone, no live
+ * window), frame_ready=false so QUERY/MAP answer -ENXIO. Done in one step under a lock, so a
+ * poller can never observe REQUESTED with the windows still live. UNMAPs that arrive after that
+ * are counted (a window the core already revoked can only answer ENOENT). */
+static atomic_bool fake_gone;
+static atomic_int unmap_after_gone;
+static pthread_mutex_t fake_gone_lock = PTHREAD_MUTEX_INITIALIZER;
+static void fake_core_poll_triggers(void) {
+    const char *request = getenv("GPUD_HOST_HALT_REQUEST_FILE");
+    const char *gone = getenv("GPUD_HOST_FRAME_GONE_FILE");
+    if (request && !(barrier & LKL_RAMMAP_Q_REQUESTED) && !access(request, F_OK))
+        barrier |= LKL_RAMMAP_Q_REQUESTED;
+    if (!gone || atomic_load(&fake_gone) || access(gone, F_OK)) return;
+    pthread_mutex_lock(&fake_gone_lock);
+    if (!atomic_load(&fake_gone)) {
+        unsigned revoked = 0;
+        barrier |= LKL_RAMMAP_Q_REQUESTED;
+        for (unsigned i = 0; i < map_hwm; i++) if (mappings[i].length) {
+            mmap((void *)(uintptr_t)mappings[i].va, mappings[i].length, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+            mappings[i].length = 0;
+            revoked++;
+        }
+        live = 0;
+        atomic_store(&frame_ready, false);
+        atomic_store(&fake_gone, true);
+        fprintf(stderr, "fake core: guest RAM released, %u windows revoked, QUERY now ENXIO\n", revoked);
+    }
+    pthread_mutex_unlock(&fake_gone_lock);
+}
 int ps5wl_core_ctl(unsigned operation, void *argument) {
     struct lkl_ctl_rammap_args *a = argument;
+    fake_core_poll_triggers();
     if (operation != LKL_CTL_RAMMAP || a->size != sizeof(*a)) return -EINVAL;
     if ((a->cmd == LKL_RAMMAP_QUERY || a->cmd == LKL_RAMMAP_MAP) &&
         !atomic_load(&frame_ready)) return -ENXIO;
@@ -100,6 +136,7 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
         break;
     }
     case LKL_RAMMAP_UNMAP:
+        if (atomic_load(&fake_gone)) atomic_fetch_add(&unmap_after_gone, 1);
         if (fail_unmap) { fail_unmap--; return -EIO; }
         for (unsigned i = 0; i < map_hwm; i++) if (mappings[i].length && mappings[i].va == a->va) {
             /* PTEs removed; the reservation (VM entry) stays. */
