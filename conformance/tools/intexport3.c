@@ -121,8 +121,7 @@ int main(void)
         snprintf(vsflat, sizeof vsflat, "#version 430 core\nflat out ivec4 f; void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); f = ivec4(%d); }\n", (int32_t)v);
         const struct target *tg[11] = { &rgba, &r32, &rgbau, &rgba, &rgba, &two, &two, &rgba, &rgba, &rgba, &rgba };
         const int which[11] = { 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
-        const int chan[11] = { 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0 };
-        printf("0x%08x", v);
+                printf("0x%08x", v);
         for (int k = 0; k < 11; k++) {
             const int fsi = k == 6 ? 5 : k;
             if (k == 6) { /* second attachment of the same draw: read after the k==5 draw, no new draw */
@@ -134,8 +133,12 @@ int main(void)
             if (!p) { printf(" %s=nocompile", names[k]); bad++; continue; }
             uint32_t out[4];
             draw_read(tg[k], p, which[k], out);
-            const int good = out[chan[k]] == v;
-            printf(" %s=%s(%08x)", names[k], good ? "ok" : "BAD", out[chan[k]]);
+            /* every channel the target has must carry the pattern (R32I has only R); on a mismatch print all four read values */
+            const int nch = tg[k]->fmt == GL_R32I ? 1 : 4;
+            int good = 1;
+            for (int c = 0; c < nch; c++) good &= out[c] == (k == 7 && c < 3 ? 0u : v);
+            if (good) printf(" %s=ok", names[k]);
+            else printf(" %s=BAD(%08x,%08x,%08x,%08x)", names[k], out[0], out[1], out[2], out[3]);
             bad += !good;
             glDeleteProgram(p);
         }
