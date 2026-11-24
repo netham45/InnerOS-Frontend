@@ -12,17 +12,23 @@ enum ps5wl_alloc_site_op {
 	PS5WL_MUNMAP = 4,
 };
 
-/* Diagnostic-only C ABI exported from the compositor executable for
- * instrumented PS5 DSOs. old_ptr is used by realloc/free/munmap, new_ptr by
- * malloc/calloc/realloc/anonymous mmap; size is bytes, flags is mmap flags.
- * Called after a successful real operation, never on failed realloc. The SDK
- * dladdr cannot resolve custom-loaded DSOs, so caller/parent PCs must be
- * supplied by the DSO and retained without symbol lookup in the hot path. */
-void ps5wl_alloc_site_dso_event(void *old_ptr, void *new_ptr, size_t size,
-		uintptr_t caller, uintptr_t parent, unsigned op, int flags);
+/* Allocation census (common/census/ps5wl_census.c): the executable's own malloc family and mmap calls are routed here by GNU ld --wrap, the
+ * instrumented Mesa/RADV/Zink DSOs (deps/mesa/ps5_alloc_dso_wrap.c, built with `deps/mesa/build.sh ps5 --profile-dso-alloc`) call the two
+ * functions below, which the executable exports in its .dynsym. Default-off: only -Dalloc_site_profile=true builds any of this.
+ *
+ * ps5wl_alloc_site_dso_event: called by a DSO wrapper AFTER the real operation succeeded. old_ptr is used by realloc/free/munmap, new_ptr by
+ * malloc/calloc/realloc/memalign/anonymous mmap; size is the requested bytes (mmap: the length), flags the mmap flags. `frame` is the wrapper's own
+ * __builtin_frame_address(0): the executable walks the frame-pointer chain from it (frame[1] = return address into the allocating function,
+ * then its callers), so a DSO built with -fno-omit-frame-pointer yields three call-site PCs per event with nothing but a pointer passed.
+ * The block's real size is read here with malloc_usable_size. Nothing is allocated or printed.
+ *
+ * ps5wl_alloc_site_dso_module: called once from a DSO constructor with &__ehdr_start; registers [base, end) and the DT_SONAME so the
+ * report prints module+offset (resolve offline with addr2line against the same DSO file; the SDK dladdr cannot see custom-loaded DSOs). */
+void ps5wl_alloc_site_dso_event(void *old_ptr, void *new_ptr, size_t size, uintptr_t frame, unsigned op, int flags);
+void ps5wl_alloc_site_dso_module(const void *ehdr);
 
-/* Called on the existing diagnostics worker every 15 seconds only when
- * -Dalloc_site_profile=true. Does not acquire a blocking allocator lock. */
+/* Called on the existing diagnostics worker every 15 seconds only when -Dalloc_site_profile=true: the census report (totals, size classes, top
+ * sites by live bytes / growth / alloc churn, with module+offset call sites). Never blocks: a concurrent report returns at once. */
 void ps5wl_alloc_site_report(void);
 
 #endif

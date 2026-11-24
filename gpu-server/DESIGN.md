@@ -1357,3 +1357,32 @@ allocation, refused grant reported as granted) and requires each to break its pr
 
 Not covered: the SDK allocator's behaviour itself, Zink's batch-state/descriptor-pool lifetime on a real GPU (completion is asynchronous there), and everything on the Venus path other
 than the grant (the Venus pool is already the in-tree pooled design).
+
+### P-MEM allocation census and vm_map entry census (diagnostic, default off)
+
+R43t and R45 (console, after the pools above) grew the compositor process's anonymous map by ~10,000 regions of ~120 KiB that no counter owned
+(`counted sites ~570 allocations against +10,418 entries`, `executable-made mmaps overlapping them: 0`). The census answers "who holds them" instead of guessing:
+
+* `common/census/ps5wl_census.{h,c}`: every heap block (`malloc`/`calloc`/`realloc`/`posix_memalign`/`aligned_alloc`/`memalign`, size = `malloc_usable_size`) and
+  anonymous `mmap` attributed to a site = three frame-pointer return addresses (module + offset); per site live count / live bytes / alloc / free and a
+  live size-class histogram; a 64-way sharded pointer table matches every free to its allocation (cross-module frees included). Nothing is allocated,
+  printed or thread-local in a hook; a busy shard lock is spun ~16k pauses, then the event is dropped and counted (`missed_lock`, `unmatched_free`,
+  `table_full`, `site_full` are all in the report: a census with drops says so).
+* `compositor/src/backend/ps5/alloc_site.c` (`-Dalloc_site_profile=true` or `-Dalloc_census=true`, `PS5WL_ALLOC_CENSUS=true` for `compositor/build.sh`): the executable's own
+  allocator calls (compositor, wlroots, libwayland, gpud, vrend, vkr, pixman: all linked statically) are routed by GNU ld `--wrap`; the Mesa DSOs
+  (libgallium, libvulkan, libEGL/GL) call the executable's exported `ps5wl_alloc_site_dso_event`/`_module` through `deps/mesa/ps5_alloc_dso_wrap.c`, linked by
+  `deps/mesa/build.sh ps5 --driver=radv --profile-dso-alloc` (separate prefix `ps5-alloc-site/sysroot`; `-fno-omit-frame-pointer`, no sibling calls). Scope line in every
+  report: libc-internal mappings and libc++/other DSOs that bind to libc directly are not attributed; the comparison below tells whether that matters.
+* `host_memory_sample()` (session_ps5.c) emits `census: totals|live-classes|top-live|top-growth|top-churn` every 15 s, all session long (the old idle audit
+  stopped after 90 s), next to `own-vmmap`. `tools/census-readout.py LOG [--from N --to M]` prints `anon_resident` against `heap_live + map_live` per sample (the
+  live-vs-retained verdict: share near 1 = live allocations with the owners listed; near 0 = freed blocks retained by the SDK allocator or memory made outside the hooked callers) and
+  the live-bytes growth per site between two samples.
+* `common/census/ps5wl_vmcensus.{h,c}` (vm_map ENTRY census, fed from the same `KERN_PROC_VMMAP` read): `vmcensus: entries=… new_since_last=… adjacent_same_attrs=…`,
+  the entry histogram by span class x protection x `kve_type` x flags x named-object, the most common adjacent (prot, type) pairs, and for the newest
+  entries (not present in the previous sample) start/end/len/prot/offset/resident/private/ref/shadow counts and the gaps to both neighbours. Entries of one allocation
+  are not adjacent siblings of alternating protection (a `PROT_NONE` guard pair or an `sceKernelMprotect` split shows as `adjacent_different_attrs` growing with `new_since_last`).
+
+Host proof (all executed): `conformance/census_test.py` (exact-count fixture over the core, an executable linked with `--wrap` plus a stand-in DSO linked with the real Mesa
+wrapper object, 11 mutants killed); `conformance/census_gpud_test.py` (real gpud under the canvas-style load with `conformance/pmem.py --census`: unmutated census growth
+0.00 MiB over the 8,000-transfer window and census live heap within 10 % of glibc's own in-use figure; the mutant that leaks the per-request buffer shows +5.7 MiB and its top
+site resolves to `payload_get`). `tools/census-readout.py` reads the host `census.log` and the console log alike.

@@ -105,6 +105,7 @@ void ps5wl_mmap_census_remove(void *addr, size_t len)
     pthread_mutex_unlock(&lock);
 }
 
+#if !PS5WL_ALLOC_CENSUS   /* with the allocation census backend/ps5/alloc_site.c owns the wrappers and feeds this table too */
 extern void *__real_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 extern int __real_munmap(void *addr, size_t len);
 
@@ -123,6 +124,7 @@ int __wrap_munmap(void *addr, size_t len)
         ps5wl_mmap_census_remove(addr, len);
     return rc;
 }
+#endif
 
 static int by_start(const void *a, const void *b)
 {

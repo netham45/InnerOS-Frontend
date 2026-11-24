@@ -15,14 +15,15 @@ ps5wl_only_link_args = []   # args for the ps5wl executable alone
 process_alloc_deps = []
 process_alloc_link_args = []
 includes = []
-if get_option('alloc_site_profile') and not meson.is_cross_build()
-  error('-Dalloc_site_profile=true is PS5-only')
+census_build = get_option('alloc_site_profile') or get_option('alloc_census')
+if census_build and not meson.is_cross_build()
+  error('-Dalloc_site_profile / -Dalloc_census are PS5-only')
 endif
 if get_option('process_alloc') and not meson.is_cross_build()
   error('-Dprocess_alloc=true is PS5-only')
 endif
-if get_option('process_alloc') and get_option('alloc_site_profile')
-  error('-Dprocess_alloc=true and -Dalloc_site_profile=true both --wrap malloc/free; enable one')
+if get_option('process_alloc') and census_build
+  error('-Dprocess_alloc=true and the allocation census (-Dalloc_site_profile/-Dalloc_census) both --wrap malloc/free; enable one')
 endif
 if get_option('mesa_cache_stats') and not meson.is_cross_build()
   error('-Dmesa_cache_stats=true is PS5-only')
@@ -44,6 +45,7 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_PROFILE=' + (get_option('profile') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_MESA_CACHE_STATS=' + (get_option('mesa_cache_stats') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_ALLOC_SITE_PROFILE=' + (get_option('alloc_site_profile') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_ALLOC_CENSUS=' + (census_build ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_PROCESS_ALLOC=' + (get_option('process_alloc') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_INPUT_CORRELATION=' + (get_option('input_correlation') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_LOG_VERBOSE=' + (get_option('log_verbose') ? '1' : '0'), language: 'c')
@@ -97,10 +99,10 @@ if meson.is_cross_build()
     endif
     sources += ['src/session_ps5_rammap.c', 'src/session_ps5_dumb.c', get_option('rammap_c')]
     includes += include_directories(fs.parent(get_option('rammap_c')))
-    if get_option('alloc_site_profile')
+    if census_build
       # --wrap rewrites only references linked into this executable, never
       # relocations already bound inside Gallium/RADV/libc shared objects.
-      sources += ['src/backend/ps5/alloc_site.c']
+      sources += ['src/backend/ps5/alloc_site.c', '../common/census/ps5wl_census.c', '../common/census/ps5wl_vmcensus.c']
       add_project_arguments('-fno-omit-frame-pointer', language: 'c')
     endif
     ps5wl_only_link_args += ['-Wl,--wrap=wl_display_terminate']   # every terminate call names its caller (ps5wl.c)
@@ -132,13 +134,13 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_free',
       # Mesa's/the core tree's thread starters report thread begin/end here (weak reference; gpud_threads.c).
       '-Wl,--export-dynamic-symbol=ps5wl_thread_event']
-    if get_option('alloc_site_profile')
+    if census_build
       kernel_copy_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc',
         '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=mmap',
-        '-Wl,--wrap=munmap']
+        '-Wl,--wrap=munmap', '-Wl,--wrap=posix_memalign', '-Wl,--wrap=aligned_alloc', '-Wl,--wrap=memalign']
       # Publish exactly the DSO event ABI in the executable's .dynsym.
       # --wrap alone affects only executable/static relocation sites.
-      kernel_copy_link_args += '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event'
+      kernel_copy_link_args += ['-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event', '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_module']
     endif
     sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
@@ -185,8 +187,8 @@ if meson.is_cross_build()
   else
     sources += ['src/session_none.c']
   endif
-  if get_option('alloc_site_profile') and not get_option('session')
-    error('-Dalloc_site_profile=true needs -Dsession=true for the diagnostics worker')
+  if census_build and not get_option('session')
+    error('the allocation census needs -Dsession=true for the diagnostics worker')
   endif
   if get_option('process_alloc')
     # Executable-only: GNU ld --wrap rewrites references linked into this

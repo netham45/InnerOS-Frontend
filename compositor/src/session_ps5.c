@@ -19,8 +19,9 @@
 #include "mmap_census.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
-#if PS5WL_ALLOC_SITE_PROFILE
+#if PS5WL_ALLOC_CENSUS
 #include "backend/ps5/alloc_site.h"
+#include "../../common/census/ps5wl_vmcensus.h"
 #endif
 
 #include <errno.h>
@@ -1039,6 +1040,13 @@ static int host_kinfo_proc(pid_t pid, struct kinfo_proc *out, size_t *size) {
 	return 0;
 }
 
+#if PS5WL_ALLOC_CENSUS
+static void host_vmcensus_emit(void *ctx, const char *line) {
+	(void)ctx;
+	wlr_log(WLR_INFO, "host-memory: %s", line);
+}
+#endif
+
 static void host_memory_sample(void) {
 #if PS5WL_ALLOC_SITE_PROFILE
 	/* Stop before benchmarks: Runner waits for this one-time native marker
@@ -1050,7 +1058,6 @@ static void host_memory_sample(void) {
 		uint64_t ns = (uint64_t)audit_now.tv_sec * 1000000000ull + (uint64_t)audit_now.tv_nsec;
 		if (!audit_started_ns) audit_started_ns = ns;
 		if (ns - audit_started_ns < 90000000000ull) {
-			ps5wl_alloc_site_report();
 			static char census[32768];
 			int census_rc = gpud_vtest_virgl_context_census(census, sizeof(census));
 			if (!census_rc) {
@@ -1068,6 +1075,10 @@ static void host_memory_sample(void) {
 			wlr_log(WLR_INFO, "gpu-idle-audit: completed window_ms=90000 scope=executable_and_instrumented_DSOs_only; GPU workloads may start");
 		}
 	}
+#endif
+#if PS5WL_ALLOC_CENSUS
+	/* Allocation census (alloc_site.c): all session long, once per diagnostics sample; never printed from an allocation path. */
+	ps5wl_alloc_site_report();
 #endif
 	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
 	size_t length = sizeof(epoch);
@@ -1163,6 +1174,9 @@ static void host_memory_sample(void) {
 	uint64_t span_count[SPAN_BUCKETS] = {0}, span_resident[SPAN_BUCKETS] = {0}, no_access_regions = 0, no_access_bytes = 0;
 	/* default anonymous regions that overlap an mmap made by the executable's own code (mmap_census.c) and those that do not (libc/Mesa/RADV) */
 	uint64_t cover_regions[2] = {0}, cover_resident[2] = {0}, small_cover_regions[2] = {0}, small_cover_resident[2] = {0};
+#if PS5WL_ALLOC_CENSUS
+	static struct ps5wl_vm_entry census_entries[HOST_MEMORY_REGIONS_MAX];
+#endif
 	ps5wl_mmap_census_begin();
 	struct {
 		uint64_t start, span, delta;
@@ -1207,6 +1221,14 @@ static void host_memory_sample(void) {
 				no_access_bytes += span;
 			}
 		}
+#if PS5WL_ALLOC_CENSUS
+		census_entries[count] = (struct ps5wl_vm_entry){entry->kve_start, entry->kve_end, entry->kve_offset,
+			(uint32_t)entry->kve_protection, (uint32_t)entry->kve_protection, (uint32_t)entry->kve_type,
+			(uint32_t)entry->kve_flags, bytes,
+			(size_t)entry->kve_structsize > minimum && entry->kve_path[0] ? 1u : 0u,
+			(uint32_t)entry->kve_ref_count, (uint32_t)entry->kve_shadow_count,
+			(uint64_t)(entry->kve_private_resident > 0 ? entry->kve_private_resident : 0) * page_size};
+#endif
 		struct host_memory_region next = {entry->kve_start, span, bytes, entry->kve_type};
 		const struct host_memory_region *old = bsearch(&next, host_memory_previous,
 				host_memory_previous_count, sizeof(host_memory_previous[0]),
@@ -1259,6 +1281,9 @@ static void host_memory_sample(void) {
 			(unsigned long long)(cover_resident[0] >> 20), (unsigned long long)small_cover_regions[1], (unsigned long long)(small_cover_resident[1] >> 20),
 			(unsigned long long)small_cover_regions[0], (unsigned long long)(small_cover_resident[0] >> 20));
 		ps5wl_mmap_census_log();
+#if PS5WL_ALLOC_CENSUS
+		ps5wl_vmcensus_report(census_entries, count, page_size, 24, host_vmcensus_emit, NULL);
+#endif
 		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-spans (regions/resident)%s no_access=%llu/%lluKiB",
 			line, (unsigned long long)no_access_regions, (unsigned long long)(no_access_bytes >> 10));
 	}

@@ -23,6 +23,7 @@ if (( shared )) && [[ -n ${PS5WL_MESA_ALLOC_DSO_WRAP:-} ]]; then
     # the compositor's exported .dynsym, and audit it after installation.
     loader_flags+=("$PS5WL_MESA_ALLOC_DSO_WRAP"
         -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free
+        -Wl,--wrap=posix_memalign,--wrap=aligned_alloc,--wrap=memalign
         -Wl,--wrap=mmap,--wrap=munmap
         -Wl,--unresolved-symbols=ignore-in-object-files)
 fi

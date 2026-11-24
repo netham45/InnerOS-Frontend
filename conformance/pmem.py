@@ -45,11 +45,14 @@ def compile_helpers():
                           f'-Wl,-rpath-link,{virgl}', '-Wl,--allow-shlib-undefined', '-lEGL', '-lGLESv2']),
         ('pmem_split_runs.so', ['gcc', '-shared', '-fPIC', '-O1', '-o', str(WORK / 'pmem_split_runs.so'), str(TOOLS / 'pmem_split_runs.c'), '-ldl']),
         ('pmem_retain_model.so', ['gcc', '-shared', '-fPIC', '-O1', '-o', str(WORK / 'pmem_retain_model.so'), str(TOOLS / 'pmem_retain_model.c'), '-ldl', '-lpthread']),
+        ('pmem_census_preload.so', ['gcc', '-shared', '-fPIC', '-O1', '-fno-omit-frame-pointer', '-o', str(WORK / 'pmem_census_preload.so'), str(TOOLS / 'pmem_census_preload.c'),
+                                    str(ROOT / 'common/census/ps5wl_census.c'), str(ROOT / 'common/census/ps5wl_vmcensus.c'), '-ldl', '-lpthread']),
+        ('pmem_trace.so', ['gcc', '-shared', '-fPIC', '-O1', '-g', '-o', str(WORK / 'pmem_trace.so'), str(TOOLS / 'pmem_trace.c'), '-ldl', '-lpthread']),
         ('pmem_host_shim.so', ['gcc', '-shared', '-fPIC', '-O1', '-o', str(WORK / 'pmem_host_shim.so'), str(TOOLS / 'pmem_host_shim.c')]),
     ]
     for name, cmd in jobs:
         out = WORK / name
-        newest = max(p.stat().st_mtime for p in TOOLS.glob('pmem_*.c'))
+        newest = max(p.stat().st_mtime for p in [*TOOLS.glob('pmem_*.c'), *(ROOT / 'common/census').glob('*')])
         if out.exists() and out.stat().st_mtime > newest:
             continue
         subprocess.run(cmd, check=True)
@@ -103,6 +106,17 @@ def latest_counters(log_path):
     return out
 
 
+def census_last(path):
+    """Totals of the newest report of the census log: live heap/map bytes, glibc's own in-use figure."""
+    last = {}
+    for line in Path(path).read_text(errors='replace').split('\n'):
+        if line.startswith('census: totals'):
+            last = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line.split('scope=')[0])}
+        elif line.startswith('census: glibc mallinfo2'):
+            last['glibc_in_use'] = int(re.search(r'in_use=(\d+)', line).group(1))
+    return last
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--gpud', required=True, help='gpud-host-inplace (built with -Dpmem_stats=true for the counter checks)')
@@ -113,6 +127,8 @@ def main():
     ap.add_argument('--flags', default='vbdL', help='pmem_gl_load flags: v varied sizes, b pixel-unpack buffer uploads, d 16 draws, D 4000 draws, L a 9 MiB upload every 512 rounds (above the scratch limit)')
     ap.add_argument('--expect', choices=['flat', 'growth'], default='flat')
     ap.add_argument('--out', default=str(WORK / 'run'))
+    ap.add_argument('--census', action='store_true', help='run the server under the allocation census preload (tools/pmem_census_preload.c over common/census) and report its live-bytes view next to RSS')
+    ap.add_argument('--trace', action='store_true', help='run the server under tools/pmem_trace.c (per call-site counts of every large malloc and of mmap/munmap/mremap/mprotect/madvise made by the libraries): a dump is written at every sample to <out>/trace.log; exclusive with --census (both use SIGUSR1)')
     ap.add_argument('--no-counters', action='store_true', help='skip the counter checks (a gpud without -Dpmem_stats)')
     ap.add_argument('--radv-lib', help='libvulkan_radeon.so of a host-model build that carries Mesa patch 0025 (default: build/mesa/host-model; without 0025 no radv counters are reported)')
     a = ap.parse_args()
@@ -142,7 +158,12 @@ def main():
         e.pop('LIBGL_ALWAYS_SOFTWARE', None)     # Zink on the RADV model is a hardware device, not the CPU one
         parts = e['LD_LIBRARY_PATH'].split(':')
         e['LD_LIBRARY_PATH'] = ':'.join([parts[0], str(zinklib)] + [x for x in parts[1:] if 'mesa-zink' not in x])
-        pre = ([str(WORK / 'pmem_retain_model.so')] if a.model else []) + [str(WORK / 'pmem_host_shim.so'), str(radv)]
+        pre = ([str(WORK / 'pmem_trace.so')] if a.trace else []) + ([str(WORK / 'pmem_census_preload.so')] if a.census else []) + ([str(WORK / 'pmem_retain_model.so')] if a.model else []) + [str(WORK / 'pmem_host_shim.so'), str(radv)]
+        if a.trace:
+            e['PMEM_TRACE_OUT'] = str(out / 'trace.log')
+        if a.census:
+            e['PMEM_CENSUS_OUT'] = str(out / 'census.log')
+            e['PMEM_CENSUS_TOP'] = '12'
         e['LD_PRELOAD'] = ':'.join(pre)           # the RADV model first in the global scope so the report finds ps5wl_radv_pmem_stats by dlsym
         e['GPUD_PMEM_INTERVAL_MS'] = '2000'
         return e
@@ -165,6 +186,17 @@ def main():
         time.sleep(0.5)
         time.sleep(0.0 if a.no_counters else 2.7)   # the server is paused: its 2 s report is fresh after this
         d = sample(pid)
+        if a.trace:
+            os.kill(pid, signal.SIGUSR1)
+            time.sleep(1.5)
+        if a.census:
+            n_before = (out / 'census.log').read_text().count('report end') if (out / 'census.log').exists() else 0
+            os.kill(pid, signal.SIGUSR1)
+            for _ in range(100):
+                time.sleep(0.1)
+                if (out / 'census.log').exists() and (out / 'census.log').read_text().count('report end') > n_before:
+                    break
+            d['census'] = census_last(out / 'census.log')
         if not a.no_counters:
             d['counters'] = latest_counters(out / 'gpud.log')
         d.update(tag=tag, session=session)

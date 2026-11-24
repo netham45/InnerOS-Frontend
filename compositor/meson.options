@@ -52,6 +52,8 @@ option('mesa_cache_stats', type: 'boolean', value: false,
   description: 'PS5 native compositor only: opt in to Mesa shader cache hit/miss diagnostics at cache destruction (not startup)')
 option('alloc_site_profile', type: 'boolean', value: false,
   description: 'PS5 diagnostic installer only: bounded allocation-site accounting for executable/static relocations; does not cover native DSOs')
+option('alloc_census', type: 'boolean', value: false,
+  description: 'PS5 diagnostic: allocation census (every malloc/mmap of the executable and of census-instrumented Mesa DSOs by call site, live bytes per site, vm_map entry census) in the 15 s diagnostics dump; off by default. Needs the DSOs of deps/mesa/build.sh ps5 --profile-dso-alloc for the Mesa side')
 option('input_correlation', type: 'boolean', value: false,
   description: 'PS5 GPU-test session only: log DualSense touch frames and SDK merged-mouse events with a common monotonic poll timestamp')
 option('log_verbose', type: 'boolean', value: false,

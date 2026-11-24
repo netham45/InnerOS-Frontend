@@ -192,7 +192,7 @@ def audit_profile_dso(library, soname, heap_bindings, needed, mmap_binding=False
                for name in (event, *heap_bindings, *(['mmap'] if mmap_binding else []))):
             print(line, flush=True)
     for line in symbols.splitlines():
-        if re.search(r'\s__wrap_(?:malloc|calloc|realloc|free|mmap|munmap)(?:\s|$)', line):
+        if re.search(r'\s__wrap_(?:malloc|calloc|realloc|free|posix_memalign|aligned_alloc|memalign|mmap|munmap)(?:\s|$)', line):
             print(line, flush=True)
 
 

@@ -132,6 +132,9 @@ if [[ $MODE == ps5 ]]; then
     [[ ${PS5WL_ALLOC_SITE_PROFILE:-false} == false || ${PS5WL_ALLOC_SITE_PROFILE:-false} == true ]] ||
         { echo 'PS5WL_ALLOC_SITE_PROFILE must be false or true' >&2; exit 2; }
     args+=("-Dalloc_site_profile=${PS5WL_ALLOC_SITE_PROFILE:-false}")
+    [[ ${PS5WL_ALLOC_CENSUS:-false} == false || ${PS5WL_ALLOC_CENSUS:-false} == true ]] ||
+        { echo 'PS5WL_ALLOC_CENSUS must be false or true' >&2; exit 2; }
+    args+=("-Dalloc_census=${PS5WL_ALLOC_CENSUS:-false}")
     [[ ${PS5WL_PROCESS_ALLOC:-false} == false || ${PS5WL_PROCESS_ALLOC:-false} == true ]] ||
         { echo 'PS5WL_PROCESS_ALLOC must be false or true' >&2; exit 2; }
     [[ ${PS5WL_PROCESS_ALLOC_ARENA_MIB:-1024} =~ ^[0-9]+$ ]] ||
