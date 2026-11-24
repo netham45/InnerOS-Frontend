@@ -101,6 +101,9 @@ if meson.is_cross_build()
       add_project_arguments('-fno-omit-frame-pointer', language: 'c')
     endif
     ps5wl_only_link_args += ['-Wl,--wrap=wl_display_terminate']   # every terminate call names its caller (ps5wl.c)
+    # libwayland ends wl_display_run silently when epoll_wait or its timerfd re-arm fails: loop_errlog.c reports those two failures with errno
+    ps5wl_only_link_args += ['-Wl,--wrap=epoll_wait', '-Wl,--wrap=timerfd_settime']
+    sources += ['src/loop_errlog.c']
     kernel_copy_link_args = ['-Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=__crt_syscall']
     # The PS5 RADV DSO resolves process-wide admission at first BO creation.
     # Without both root exports, its allocation path fails closed.
