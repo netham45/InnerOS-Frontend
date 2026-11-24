@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <drm_fourcc.h>
@@ -42,6 +43,7 @@
 #include "ps5-zc-scanout-client-protocol.h"
 #include "ps5wl_gpud.h"
 #include "zc_scanout.h"
+#include "display_pipe.h"
 #include "zc_desc.h"
 #include "ps5_dumb_scanout_wire.h"
 
@@ -59,9 +61,20 @@ void *ps5wl_vulkan_symbol(const char *name) {
 	return (void *)icd_proc(instance, name);
 }
 static char last_trace[1024];
+#if PS5WL_DISPLAY_PIPE
+static char pd_lines[128][512];
+static unsigned pd_n;
+#endif
 void ps5log(const char *fmt, ...) {
 	va_list ap; va_start(ap, fmt); fputs("ps5log: ", stderr); vfprintf(stderr, fmt, ap); fputc('\n', stderr); va_end(ap);
-	if (!strncmp(fmt, "%s", 2)) { va_start(ap, fmt); const char *a = va_arg(ap, const char *); if (a && !strncmp(a, "zc-trace", 8)) snprintf(last_trace, sizeof(last_trace), "%s", a); va_end(ap); }
+	if (!strncmp(fmt, "%s", 2)) {
+		va_start(ap, fmt); const char *a = va_arg(ap, const char *);
+		if (a && !strncmp(a, "zc-trace", 8)) snprintf(last_trace, sizeof(last_trace), "%s", a);
+#if PS5WL_DISPLAY_PIPE
+		if (a && !strncmp(a, "display-pipe", 12) && pd_n < 128) snprintf(pd_lines[pd_n++], sizeof(pd_lines[0]), "%s", a);
+#endif
+		va_end(ap);
+	}
 }
 struct ps5_safety_marker { const char *phase; long entered_ms; };
 struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (struct ps5_safety_marker){phase, 0}; }
@@ -222,6 +235,59 @@ static void flip(void) { hw_seq = output.commit_seq + 1; output.commit_seq = hw_
 static void present(struct cimage *c, uint32_t seq) { ps5_zc_image_present(c->obj, seq, 0, 0, W, H); sync_client(); }
 static unsigned queued_scene_calls(void) { unsigned n = 0; (void)n; return scene_enabled(); }
 
+#if PS5WL_DISPLAY_PIPE
+/* The hooks that backend.c / ps5wl.c fire around a frame, called on the server thread like the real ones. Failing mutants (this
+ * test only; each must abort it):  -DPDISP_MUTANT_NO_RENDER_END  the render_end hook is removed;
+ *                                  -DPDISP_MUTANT_SWAP_STAMPS    the flip stamp is taken before the present instead of after done. */
+enum { PD_EVENT, PD_BEGIN, PD_RS, PD_RE, PD_BACKEND_COMMIT, PD_END, PD_FLIP };
+struct pd_step_arg { int step; uint32_t cs; struct timespec stamp; };
+static void pd_run(void *a) {
+	struct pd_step_arg *p = a;
+	switch (p->step) {
+	case PD_EVENT: PDISP_FRAME_EVENT(PDISP_EV_FLIP_READY); break;
+	case PD_BEGIN: PDISP_OUTPUT_FRAME_BEGIN(); break;
+	case PD_RS: PDISP_RENDER_START(); break;
+	case PD_RE:
+#ifndef PDISP_MUTANT_NO_RENDER_END
+		PDISP_RENDER_END();
+#endif
+		break;
+	case PD_BACKEND_COMMIT: PDISP_BACKEND_COMMIT(output.commit_seq + 1); break;
+	case PD_END: PDISP_OUTPUT_FRAME_END(); break;
+	case PD_FLIP: PDISP_FLIP_COMPLETE(&p->stamp, p->cs); break;
+	}
+}
+static void pd_step(int step, uint32_t cs, const struct timespec *stamp) {
+	struct pd_step_arg a = {.step = step, .cs = cs};
+	if (stamp) a.stamp = *stamp;
+	on_server(pd_run, &a);
+}
+/* One composed frame after a present: [event], output_frame, render 4 ms, commit (the zc listener sends done), frame callbacks,
+ * the flip completes 6 ms later and is handled 2 ms after its stamp. */
+static void pd_frame(bool idle) {
+	struct timespec stamp;
+#ifdef PDISP_MUTANT_SWAP_STAMPS
+	clock_gettime(CLOCK_MONOTONIC, &stamp);
+#endif
+	if (!idle) pd_step(PD_EVENT, 0, NULL);
+	pd_step(PD_BEGIN, 0, NULL); usleep(500);
+	pd_step(PD_RS, 0, NULL); usleep(4000);
+	pd_step(PD_RE, 0, NULL);
+	const uint32_t cs = output.commit_seq + 1;
+	pd_step(PD_BACKEND_COMMIT, 0, NULL);
+	flip();                                                   /* the commit listener in zc_scanout.c: done */
+	usleep(1000); pd_step(PD_END, 0, NULL); usleep(6000);
+#ifndef PDISP_MUTANT_SWAP_STAMPS
+	clock_gettime(CLOCK_MONOTONIC, &stamp);
+#endif
+	usleep(2000);
+	pd_step(PD_FLIP, cs, &stamp);
+}
+static unsigned bkt_of(uint64_t us) { return us ? 64u - (unsigned)__builtin_clzll(us) : 0; }
+static unsigned pd_below(const struct pdisp_hist *h, uint64_t us) { unsigned n = 0; for (unsigned i = 0; i < bkt_of(us); i++) n += h->b[i]; return n; }
+static const char *pd_line(const char *needle) { for (unsigned i = 0; i < pd_n; i++) if (strstr(pd_lines[i], needle)) return pd_lines[i]; return NULL; }
+#endif
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	wlr_log_init(WLR_ERROR, NULL);
@@ -369,6 +435,51 @@ int main(void) {
 			strstr(last_trace, "/D/") && strstr(last_trace, "/W/") && strstr(last_trace, "/S/") && strstr(last_trace, "/C/"));
 		printf("trace line: %.200s...\n", last_trace);
 	}
+#if PS5WL_DISPLAY_PIPE
+	/* 11. display-pipe: the real hooks in zc_scanout.c (present entry, superseded/failed/dropped, commit listener, done) with the
+	 * backend/ps5wl hooks driven around them on short real sleeps; every stage must be recorded with at least its sleep. */
+	{
+		pdisp_reset_at(pdisp_now());
+		const unsigned N = 5;
+		for (unsigned i = 0; i < N; i++) {
+			usleep(2000);
+			present(i & 1 ? retry : img[0], 100 + i);
+			usleep(3000);
+			pd_frame(i == 3);                                      /* frame 103: no backend event, the idle callback */
+		}
+		const struct pdisp_stats *ps = pdisp_stats();
+		assert(ps->neg_stamps == 0 && ps->zc_done_unmatched == 0 && ps->zc_dropped == 0 && ps->flip_lost == 0 && ps->flip_mismatch == 0);
+		assert(ps->zc_present[0] == N && ps->zc_present[1] == 0 && ps->zc_done[0] == N && ps->zc_done[1] == 0);
+		assert(ps->zc_done_ev[PDISP_EV_FLIP_READY] == N - 1 && ps->zc_done_ev[PDISP_EV_IDLE] == 1);
+		assert(ps->ev[PDISP_EV_FLIP_READY] == N - 1 && ps->ev[PDISP_EV_IDLE] == 1 && ps->flips == N && ps->flips_composed == N);
+		assert(ps->composed[PDISP_EV_FLIP_READY] == N - 1 && ps->composed[PDISP_EV_IDLE] == 1 && ps->commit_outside_frame == 0);
+		assert(ps->recv_event.n == N && ps->event_render.n == N && ps->render.n == N && ps->render_cpu.n == N && ps->render_wait.n == N &&
+			ps->render_done.n == N && ps->recv_done.n == N && ps->done_flip.n == N && ps->stamp_handled.n == N && ps->flip_lag.n == N);
+		/* every stage lasted at least the time the driver slept in it (a log2 bucket below that is a wrong stamp) */
+		assert(pd_below(&ps->recv_event, 3000) == 0 && pd_below(&ps->event_render, 500) == 0 && pd_below(&ps->render, 4000) == 0);
+		assert(pd_below(&ps->recv_done, 7500) == 0 && pd_below(&ps->done_flip, 7000) == 0 && pd_below(&ps->stamp_handled, 2000) == 0);
+		assert(ps->recv_done.max_us < 5000000 && ps->render.max_us < 5000000);
+		/* two frames pending at one commit: the older image's frame is superseded and both complete */
+		present(retry, 300); present(img[0], 301);
+		pd_frame(false);
+		assert(ps->zc_superseded == 1 && ps->zc_done[0] == N + 2 && ps->flips_composed == N + 1 && ps->neg_stamps == 0);
+		/* a second present on one image fails it (EBUSY): present failed + its pending frame dropped; destroy with a pending present: dropped */
+		present(fill[2], 400); present(fill[2], 401);
+		assert(ps->zc_present_failed == 1 && ps->zc_dropped == 1);
+		present(fill[3], 500);
+		destroy_image(fill[3]); fill[3] = NULL;
+		assert(ps->zc_dropped == 2 && ps->zc_done_unmatched == 0);
+		pd_n = 0;
+		pdisp_report_at(pdisp_now(), true);
+		assert(pd_n >= 9);
+		for (unsigned i = 0; i < pd_n; i++) assert(strlen(pd_lines[i]) < 400);
+		assert(pd_line("display-pipe loop") && pd_line("display-pipe zc presents=9(3d=0 dumb=9) done=7(3d=0 dumb=7)") &&
+			pd_line("display-pipe zc-stage") && pd_line("display-pipe zc-flip") && pd_line("display-pipe ring last=7"));
+		assert(pd_line("[100 0 F ") && pd_line("[103 0 I ") && pd_line("[300 0 F ") && pd_line("[301 0 F "));
+		puts("display-pipe: stages, counts by kind/event, superseded/failed/dropped and the ring recorded through the real hooks");
+		for (unsigned i = 0; i < pd_n; i++) printf("  %s\n", pd_lines[i]);
+	}
+#endif
 	/* 10. tear down: every ticket released, no node left. */
 	destroy_image(retry); destroy_image(img[0]);
 	for (unsigned i = 0; i < MAX_IMAGES; i++) if (fill[i]) destroy_image(fill[i]);

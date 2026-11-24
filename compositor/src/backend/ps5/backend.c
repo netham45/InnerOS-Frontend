@@ -15,6 +15,7 @@
 #include "power.h"
 #include "color.h"
 #include "flip_pacing.h"
+#include "display_pipe.h"
 #include <drm_fourcc.h>
 #include <sys/event.h>
 #include "tiling.h"
@@ -249,6 +250,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   b->pending_index = buffer->index; b->pending = true;
   flip_submitted(b, 0);
   b->commit_seq = output->commit_seq + 1;
+  PDISP_BACKEND_COMMIT(b->commit_seq);
   if (++b->composites == 1 || b->composites % (60 * 15) == 0)
    ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
     (unsigned long long)b->composites, buffer->index);
@@ -294,6 +296,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  b->next = (b->next + 1) % BUFFER_COUNT;
  b->pending = true;
  b->commit_seq = output->commit_seq + 1;
+ PDISP_BACKEND_COMMIT(b->commit_seq);
  if (++b->composites == 1 || b->composites % (60 * 15) == 0)
   ps5log("pixman composed buffer count=%llu damaged_rects=%d stride=%zu format=%08x",
    (unsigned long long)b->composites, n, stride, format);
@@ -389,6 +392,7 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  gpud_profile_report(&b->profile_main, profile_now.wall_ns, 0);
 #endif
  b->pending = false;
+ PDISP_FLIP_COMPLETE(&msg.when, b->commit_seq);
 #if PS5WL_FLIP_TIMING
  {
   const uint64_t when_ns = (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec;
@@ -504,7 +508,9 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   ps5log("VideoOut GetFlipStatus rc=%#x displayed_marker=%llu expected=%llu",
    rc, (unsigned long long)status[3], (unsigned long long)b->flips);
  }
+ PDISP_FRAME_EVENT(PDISP_EV_FLIP_READY);
  wlr_output_send_frame(&b->output);
+ PDISP_FRAME_EVENT_END();
  /* Keep the hardware clock alive even when the scene has no damage, but as LATE as the vblank allows (flip_pacing.h): a
   * guest frame that arrives before the deadline is composed and flipped at once for the next vblank; re-flipping here would
   * occupy VideoOut for the whole interval and push every frame back a vblank. */
@@ -517,7 +523,11 @@ static void first_frame(void *data) {
  struct ps5_backend *b = data;
  /* Initial output setup can already have submitted a GPU clear. Its flip
   * completion emits the first renderable frame; don't render while pending. */
- if (!b->pending) wlr_output_send_frame(&b->output);
+ if (!b->pending) {
+  PDISP_FRAME_EVENT(PDISP_EV_FIRST);
+  wlr_output_send_frame(&b->output);
+  PDISP_FRAME_EVENT_END();
+ }
  ps5_safety_marker_leave(marker);
 }
 #if PS5WL_POWER
@@ -621,6 +631,7 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  if (!b) return NULL;
  atomic_init(&b->stopping, false);
  b->display = display; b->loop = wl_display_get_event_loop(display);
+ PDISP_INIT(b->loop);
  b->video = -1; b->pipefd[0] = b->pipefd[1] = -1;
 #if PS5WL_PROFILE
  static const char *const profile_reasons[] = { "event-loop", "input", "render" };

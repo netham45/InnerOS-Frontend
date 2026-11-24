@@ -20,6 +20,7 @@
 #include "ps5log.h"
 #include "ps5wl_gpud.h"
 #include "zc_desc.h"
+#include "display_pipe.h"
 
 /* desc is precisely the SCANOUT_EXPORT words after the opaque handle.
  * Never trust it to name physical memory until gpud acquires a live ticket. */
@@ -279,6 +280,7 @@ void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *owner) { zc_trace_report
 static void image_fail(struct ps5_zc_image *image, uint32_t reason) {
     if (image->failed) return;
     image->failed = true;
+    if (image->pending) PDISP_ZC_DROP(image->handle);
     image->pending = false;
     ZT(image->owner, ZT_FAIL, image->handle, 0, reason);
     if (image->node) wlr_scene_node_set_enabled(&image->node->node, false);
@@ -290,12 +292,14 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
         uint32_t seq, int32_t x, int32_t y, int32_t width, int32_t height) {
     (void)client;
     PS5_SAFETY_MARK_CALLBACK("zc_image_present");
+    PDISP_DECL_NOW(pdisp_t_recv)
     struct ps5_zc_image *image = wl_resource_get_user_data(resource);
     struct ps5_zc_scanout *owner = image->owner;
     if (image->failed || !image->buffer) return;
     if (image->pending || !owner->output || width <= 0 || height <= 0 ||
             x < 0 || y < 0 || x > image->buffer->width - width ||
             y > image->buffer->height - height) {
+        PDISP_ZC_PRESENT_FAILED();
         image_fail(image, image->pending ? EBUSY : EINVAL);
         return;
     }
@@ -306,6 +310,7 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     if (owner->active && owner->active != image) {
         ZT(owner, ZT_SWITCH, image->handle, seq, (uint32_t)(owner->active->handle >> 16));
         if (owner->active->pending) ZT(owner, ZT_SUPERSEDED, owner->active->handle, owner->active->pending_seq, 0);
+        if (owner->active->pending) PDISP_ZC_SUPERSEDED();
         if (owner->active->node)
             wlr_scene_node_set_enabled(&owner->active->node->node, false);
     }
@@ -319,6 +324,7 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     image->pending_seq = seq;
     image->min_commit_seq = owner->output->commit_seq + 1;
     image->pending = true;
+    PDISP_ZC_PRESENT(pdisp_t_recv, seq, image->handle, !zc_buffer_from(image->buffer)->dumb);
     wlr_output_schedule_frame(owner->output);
 }
 
@@ -338,6 +344,7 @@ static void image_destroy_resource(struct wl_resource *resource) {
     wl_list_remove(&image->link);
     if (image->owner->active == image) image->owner->active = NULL;
     image->resource = NULL;
+    if (image->pending) PDISP_ZC_DROP(image->handle);
     image->pending = false;
     if (image->node) {
         wlr_scene_node_destroy(&image->node->node);
@@ -413,6 +420,7 @@ static void output_commit(struct wl_listener *listener, void *event_data) {
     const struct wlr_output_event_commit *event = event_data;
     if (event->output != owner->output || !(event->state->committed & WLR_OUTPUT_STATE_BUFFER)) return;
     const uint32_t commit_seq = owner->output->commit_seq;
+    PDISP_ZC_COMMIT_BEGIN(commit_seq);
     struct ps5_zc_image *image;
     wl_list_for_each(image, &owner->images, link) {
         if (image->pending &&
@@ -420,6 +428,7 @@ static void output_commit(struct wl_listener *listener, void *event_data) {
             image->pending = false;
             ZT(owner, ZT_DONE, image->handle, image->pending_seq, commit_seq);
             ps5_zc_image_send_done(image->resource, image->pending_seq);
+            PDISP_ZC_DONE(image->handle, image->pending_seq);
         }
     }
 }

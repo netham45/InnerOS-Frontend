@@ -1,6 +1,7 @@
 /* Best-effort userspace containment; no handler can recover a kernel deadlock. */
 #define _XOPEN_SOURCE 700
 #include "safety_phase.h"
+#include "display_pipe.h"
 #include "ps5.h"
 #include "ps5log.h"
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -53,9 +54,11 @@ struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) {
   atomic_load_explicit(&marker_entered_ms, memory_order_relaxed)
  };
  marker_publish(phase, milliseconds());
+ PDISP_CB_ENTER(phase);
  return previous;
 }
 void ps5_safety_marker_leave(struct ps5_safety_marker previous) {
+ PDISP_CB_LEAVE();
  marker_publish(previous.phase, previous.entered_ms);
 }
 static char *marker_text(char *out, const char *text, unsigned max) {

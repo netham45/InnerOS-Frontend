@@ -64,6 +64,7 @@
 #include "backend/ps5/guest_clock.h"
 #include "backend/ps5/zc_scanout.h"
 #include "backend/ps5/pad_events.h"
+#include "backend/ps5/display_pipe.h"
 #include <drm_fourcc.h>
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
@@ -435,7 +436,10 @@ void __wrap_wl_display_terminate(struct wl_display *display) {
 #ifdef PS5WL_OWN_LOOP
 /* wl_display_run replacement (see ps5_loop.h): libwayland's loop returns silently when wl_event_loop_dispatch fails. */
 static void loop_flush(void *display) { wl_display_flush_clients(display); }
-static int loop_dispatch(void *display) { return wl_event_loop_dispatch(wl_display_get_event_loop(display), -1); }
+static int loop_dispatch(void *display) {
+	PDISP_LOOP_ITER();
+	return wl_event_loop_dispatch(wl_display_get_event_loop(display), -1);
+}
 static bool loop_fd_alive(void *display) { return fcntl(wl_event_loop_get_fd(wl_display_get_event_loop(display)), F_GETFD) >= 0; }
 static void loop_backoff(void *display, unsigned ms) {
 	(void)display;
@@ -1424,6 +1428,7 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
 static void output_frame(struct wl_listener *listener, void *data) {
 #ifdef PS5WL_PS5
 	struct ps5_safety_marker marker = ps5_safety_marker_enter("output_frame");
+	PDISP_OUTPUT_FRAME_BEGIN();
 #endif
 	/* This function is called every time an output is ready to display a frame,
 	 * generally at the output's refresh rate (e.g. 60Hz). */
@@ -1445,7 +1450,9 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	if (wlr_scene_output_needs_frame(scene_output)) {
 		struct wlr_output_state state;
 		wlr_output_state_init(&state);
+		PDISP_RENDER_START();
 		built = wlr_scene_output_build_state(scene_output, &state, NULL);
+		PDISP_RENDER_END();
 		committed = built && wlr_output_commit_state(output->wlr_output, &state);
 		wlr_output_state_finish(&state);
 	}
@@ -1484,6 +1491,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #endif
 	wlr_scene_output_send_frame_done(scene_output, &now);
 #ifdef PS5WL_PS5
+	PDISP_OUTPUT_FRAME_END();
 	ps5_safety_marker_leave(marker);
 #endif
 }
@@ -1681,6 +1689,9 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		}
 #endif
 	} else if (toplevel->xdg_toplevel->base->surface->current.buffer) {
+#if defined(PS5WL_PS5) && defined(PS5WL_GUEST_WINDOW)
+		PDISP_SHM_COMMIT(toplevel->server->session != NULL && is_core_toplevel(toplevel));
+#endif
 		if (++toplevel->commits == 1 || toplevel->commits % (60 * 15) == 0) {
 			wlr_log(WLR_INFO, "client surface committed %dx%d count=%u app_id=%s title=%s",
 				toplevel->xdg_toplevel->base->surface->current.width,
@@ -2024,6 +2035,7 @@ static void guest_cursor_device_destroy(struct wl_listener *listener, void *data
 
 static void guest_cursor_device_motion_absolute(struct wl_listener *listener, void *data) {
 	PS5WL_MARK_CALLBACK("guest_vptr_motion");
+	PDISP_CURSOR_RECV();
 	struct guest_cursor_device *device = wl_container_of(listener, device, motion_absolute);
 	struct wlr_pointer_motion_absolute_event *event = data;
 	struct tinywl_server *server = device->server;
@@ -2043,6 +2055,7 @@ static void guest_cursor_device_motion_absolute(struct wl_listener *listener, vo
 			layout.y + event->y * layout.height, monotonic_ms()))
 		return;
 	wlr_cursor_warp_absolute(server->cursor, NULL, event->x, event->y);
+	PDISP_CURSOR_APPLIED();
 	ps5wl_guest_pointer_set(&server->guest_input, server->cursor->x, server->cursor->y,
 		layout.x, layout.y, layout.width, layout.height);
 }

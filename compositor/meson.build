@@ -50,6 +50,9 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_FLIP_TIMING=' + (get_option('flip_timing') ? '1' : '0'),
     '-DPS5WL_IDLE_FLIP_LEAD_US=' + get_option('idle_flip_lead_us').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_ZC_TRACE=' + (get_option('zc_trace') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_DISPLAY_PIPE=' + (get_option('display_pipe') ? '1' : '0'), language: 'c')
+  # display_pipe.c exists only in -Ddisplay_pipe=true builds; every executable that links safety.c or zc_scanout.c needs it then
+  pdisp_sources = get_option('display_pipe') ? ['src/backend/ps5/display_pipe.c'] : []
   add_project_arguments('-DPS5WL_GPU_FLEXIBLE_DELTA_MIB=' + get_option('gpu_flexible_delta_mib').to_string(),
     '-DPS5WL_VENUS_POOL_MIB=' + get_option('venus_pool_mib').to_string(),
     '-DPS5WL_GPU_DIRECT_RESERVE_MIB=' + get_option('gpu_direct_reserve_mib').to_string(), language: 'c')
@@ -67,7 +70,7 @@ if meson.is_cross_build()
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
     'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/pad_events.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
-    'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c', '../common/ps5log/flight.c']
+    'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c', '../common/ps5log/flight.c'] + pdisp_sources
   if get_option('profile')
     sources += ['src/backend/ps5/profile_stats.c']
   endif
@@ -248,7 +251,7 @@ if meson.is_cross_build() and get_option('session')
   # E3: 2D zero-copy GPU-access oracle (resident core fixture, no guest).
   zc2d_loader = get_option('loader_src_dir')
   executable('ps5wl-zc2d',
-    ['tests/zc2d-oracle.c', 'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c',
+    ['tests/zc2d-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources, '../common/ps5log/ps5log.c',
      'src/session_ps5_sys.c', 'src/kernel_copy_sync.c',
      zc2d_loader / 'ml_lib1060.c', zc2d_loader / 'phase2_router1060.c',
      zc2d_loader / 'phase3_module1060.c', zc2d_loader / 'firmware_profile1060.c',
@@ -273,7 +276,7 @@ if meson.is_cross_build()
   # This target has no libGL/Gallium or guest-core dependency.
   ps5_radv_dso = meson.project_source_root() / '../build/ps5/sysroot/lib/libvulkan.so.1'
   executable('ps5wl-scanout-alias',
-    ['tests/scanout-oracle.c', 'src/backend/ps5/safety.c',
+    ['tests/scanout-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources,
       '../common/ps5log/ps5log.c', '../gpu-server/core/gpu_budget.c'],
     include_directories: includes + [
       include_directories('src/backend/ps5'),
@@ -294,7 +297,7 @@ if meson.is_cross_build()
   # E2: the real in-process gpud (vrend/Zink) exporter against a separate
   # importer device; the same Mesa/gpud DSO set and exports as the session ELF.
   executable('ps5wl-zink-export',
-    ['tests/zink-export-oracle.c', 'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c',
+    ['tests/zink-export-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources, '../common/ps5log/ps5log.c',
       'src/backend/ps5/renderer.c', 'src/backend/ps5/zc_scanout.c', zc_server_header,
       zc_protocol_code, vulkan_trampolines],
     include_directories: includes + [

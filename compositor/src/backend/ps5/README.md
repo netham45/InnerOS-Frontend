@@ -239,6 +239,24 @@ PNG chunk CRCs, DEFLATE/Adler32, dimensions and every RGB pixel of an image.
 Capture runs synchronously in the Wayland loop; a diagnostic pull can briefly
 delay frame/input processing. It is not a continuous recording interface.
 
+`display_pipe` (meson `-Ddisplay_pipe=true`, define `PS5WL_DISPLAY_PIPE`, default off, nothing compiled in when off)
+measures the compositor's share of the guest present -> done -> flip pipeline on `CLOCK_MONOTONIC`, the clock of the core's
+`gpu_now_ns`, so its lines join the core's `ps5: gpipe f id=<seq>` lines (`td` = the compositor clock in us when `done` was
+queued; the core's `t_done_us` is its own handling time of the same event). `display_pipe.{h,c}` keep static state (no
+allocation, no printing on the hot path), hooks run on the main loop thread (the flip thread's stamp travels in the flip
+pipe), and a 15 s loop timer prints the `display-pipe` families: `loop` (dispatch iterations, longest `output_frame`, frame
+events and composed frames by kind, composed/idle flips), `zc` (presents/dones by 3D/dumb, superseded/failed/dropped),
+`zc-stage` / `zc-flip` (log2-us histograms, `p50<N` is a bucket upper bound, `max` is exact: recv->frame event, event->render
+start, render, render end->done, recv->done, done->flip, flip stamp->main-thread handled, render CPU time and
+`render_wait_est` = wall - thread CPU of `wlr_scene_output_build_state`), `flip-lag` (all flips), `shm` / `shm-flip` (the
+wl_shm route, keyed by a local counter), `cursor` / `cursor-legs` (guest virtual-pointer motion -> render start -> commit ->
+flip complete, motions coalesced per frame), `cb` (longest single main-loop callback per watchdog phase name) and `ring`
+(the last 32 frames: `[seq kind event td rf er rn rd tot df fh]` in us, kind 3 = 3D, 0 = dumb, 2 = shm; event F =
+flip_ready, I = idle callback, S = first frame, - = committed outside `output_frame`). Limits: the CPU wait of the render
+timeline is inside wlroots' Vulkan pass submit, so it is estimated (wall - thread CPU), not stamped; the shm upload
+(`write_pixels` memcpy) happens inside wlroots' surface commit and cannot be bracketed from this directory, so the shm `recv`
+stamp is taken after it (the xdg commit listener). Proof: `compositor/tests/display-pipe-host.py`.
+
 
 Sources:
 - https://github.com/ps5-payload-dev/SDL/tree/release-2.30.x-ps5/src/video/ps5

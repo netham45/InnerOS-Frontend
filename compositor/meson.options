@@ -58,6 +58,8 @@ option('log_verbose', type: 'boolean', value: false,
   description: 'Opt-in per-input, per-flip and per-client diagnostics; normal sessions log state changes, errors and periodic summaries')
 option('zc_trace', type: 'boolean', value: false,
        description: 'Presentation trace of the ps5_zc_scanout image protocol (a 48-event ring and counters every 15 s; off by default)')
+option('display_pipe', type: 'boolean', value: false,
+       description: 'Opt-in guest present -> done -> flip latency instrumentation of the compositor share (per-frame stage stamps keyed by the zero-copy present seq, log2-us histograms, a 32-frame ring, shm route, guest cursor legs, main-loop figures), printed as `display-pipe ...` lines every 15 s; compiled out by default')
 option('process_alloc', type: 'boolean', value: false,
   description: 'PS5 payload only: route the executable\'s malloc family through mimalloc over one pre-reserved arena (gpu-server/alloc, GNU ld --wrap); requests over 8 MiB, arena exhaustion and foreign pointers use the SDK allocator. Does not cover Mesa DSOs. Off by default')
 option('process_alloc_arena_mib', type: 'integer', value: 1024, min: 64, max: 65536,
