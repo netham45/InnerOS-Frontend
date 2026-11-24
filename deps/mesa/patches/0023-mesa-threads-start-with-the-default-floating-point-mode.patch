@@ -1,25 +1,32 @@
 --- a/src/c11/impl/threads_posix.c
 +++ b/src/c11/impl/threads_posix.c
-@@ -2,6 +2,9 @@
+@@ -2,6 +2,11 @@
   * SPDX-License-Identifier: BSL-1.0
   * Copyright yohhoy 2012.
   */
 +#if defined(__x86_64__) || defined(__i386__)
 +#include <xmmintrin.h>
 +#endif
++/* Optional thread-accounting hook: the PS5 gpud exports it (gpu-server/core/gpud_threads.c); absent elsewhere. */
++extern void ps5wl_thread_event(int started, void *func) __attribute__((weak));
  #include <stdlib.h>
  #include <assert.h>
  #include <limits.h>
-@@ -40,6 +43,12 @@
+@@ -40,7 +45,16 @@
  {
      struct impl_thrd_param pack = *((struct impl_thrd_param *)p);
      free(p);
+-    return (void*)(intptr_t)pack.func(pack.arg);
 +#if defined(__x86_64__) || defined(__i386__)
 +    /* Every Mesa/Venus/vrend thread starts with the default floating-point environment: the PS5 hands a new thread MXCSR with flush-to-zero and
 +     * denormals-are-zero set, and the compiler's constant folding then turns fp32 denormal bit patterns (the integers 1..0x7fffff, which vrend
 +     * carries as floats) into zero in the shaders it compiles.  A thread that wants its own mode (llvmpipe's rasterizer) sets it after this. */
 +    _mm_setcsr(0x1f80);
 +#endif
-     return (void*)(intptr_t)pack.func(pack.arg);
++    if (ps5wl_thread_event) ps5wl_thread_event(1, (void *)(uintptr_t)pack.func);
++    void *result = (void*)(intptr_t)pack.func(pack.arg);
++    if (ps5wl_thread_event) ps5wl_thread_event(0, (void *)(uintptr_t)pack.func);
++    return result;
  }
+ 
  

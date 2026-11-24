@@ -11,6 +11,7 @@ xkbcommon = dependency('xkbcommon', static: static_deps)
 sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
 kernel_copy_link_args = []
+ps5wl_only_link_args = []   # args for the ps5wl executable alone
 process_alloc_deps = []
 process_alloc_link_args = []
 includes = []
@@ -99,6 +100,7 @@ if meson.is_cross_build()
       sources += ['src/backend/ps5/alloc_site.c']
       add_project_arguments('-fno-omit-frame-pointer', language: 'c')
     endif
+    ps5wl_only_link_args += ['-Wl,--wrap=wl_display_terminate']   # every terminate call names its caller (ps5wl.c)
     kernel_copy_link_args = ['-Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=__crt_syscall']
     # The PS5 RADV DSO resolves process-wide admission at first BO creation.
     # Without both root exports, its allocation path fails closed.
@@ -113,7 +115,9 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_scanout_wanted',
       # The PS5 RADV DSO draws its BOs from the GPU balloon through these (dlsym); absent they fall back to the SDK.
       '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_alloc',
-      '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_free']
+      '-Wl,--export-dynamic-symbol=ps5wl_radv_dmem_free',
+      # Mesa's/the core tree's thread starters report thread begin/end here (weak reference; gpud_threads.c).
+      '-Wl,--export-dynamic-symbol=ps5wl_thread_event']
     if get_option('alloc_site_profile')
       kernel_copy_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc',
         '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=mmap',
@@ -230,7 +234,7 @@ if not meson.is_cross_build()
 endif
 executable('ps5wl', sources, include_directories: includes,
   dependencies: deps + process_alloc_deps + [dependency('ps5wl-pulse', static: true)],
-  link_args: kernel_copy_link_args + process_alloc_link_args, install: true)
+  link_args: kernel_copy_link_args + process_alloc_link_args + ps5wl_only_link_args, install: true)
 if meson.is_cross_build() and get_option('session')
   # E3: 2D zero-copy GPU-access oracle (resident core fixture, no guest).
   zc2d_loader = get_option('loader_src_dir')

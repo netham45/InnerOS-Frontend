@@ -35,6 +35,10 @@ int ps5wl_gpud_virgl_pool_reap(
     int (*busy)(uint64_t handle, uint64_t offset, size_t bytes, unsigned *slots),
     unsigned max_queries);
 void ps5wl_gpud_virgl_pool_release_after_halt(void);
+/* Logs how many threads Mesa/Zink/RADV/vrend started (live/created/peak) by entry function (gpud_threads.c). */
+void ps5wl_gpud_log_threads(void);
+/* Kernel view of this process's threads by name and wait channel (vtest/gpud_stall_kproc.h). */
+void ps5wl_gpud_log_kernel_threads(void);
 /* An untrusted Wayland descriptor is NOT permission to map direct memory.
  * Compare all 23 words against the live export before calling the SDK.
  * Acquire does no GL/Vulkan work, takes only the short registry mutex (no

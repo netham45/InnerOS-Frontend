@@ -10,6 +10,7 @@
  * that is held.  Host-checked on FreeBSD by gpu-server/tests/gpud-stall-kproc.c. */
 #pragma once
 #include <errno.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,7 +19,7 @@
 #include <sys/user.h>
 #include <unistd.h>
 
-#define GPUD_STALL_KPROC_BUFFER (256u * 1024u)
+#define GPUD_STALL_KPROC_BUFFER (3u * 1024u * 1024u)   /* every thread of every process when the all-processes form is the one that answers */
 #define GPUD_STALL_KPROC_GROUPS 40u
 
 struct gpud_stall_kproc_group {
@@ -32,22 +33,23 @@ struct gpud_stall_kproc_group {
 static char gpud_stall_kproc_buffer[GPUD_STALL_KPROC_BUFFER];
 static struct gpud_stall_kproc_group gpud_stall_kproc_groups[GPUD_STALL_KPROC_GROUPS];
 
-/* 0 and *len filled, or the errno of the failed sysctl. */
-static inline int gpud_stall_kproc_fetch(int flavour, size_t *len)
+/* 0 and *len filled, or the errno of the failed sysctl.  arg: 0 = no argument (kern.proc.<flavour>), 1 = this pid, 2 = this process's effective uid. */
+static inline int gpud_stall_kproc_fetch_ex(int flavour, int arg, size_t *len)
 {
-    int mib[4] = { CTL_KERN, KERN_PROC, flavour, (int)getpid() };
+    int mib[4] = { CTL_KERN, KERN_PROC, flavour, arg == 2 ? (int)geteuid() : (int)getpid() };
     size_t size = sizeof(gpud_stall_kproc_buffer);
     errno = 0;
-    if (sysctl(mib, 4, gpud_stall_kproc_buffer, &size, NULL, 0)) {
+    if (sysctl(mib, arg ? 4 : 3, gpud_stall_kproc_buffer, &size, NULL, 0)) {
         *len = size;
         return errno ? errno : -1;
     }
     *len = size;
     return 0;
 }
+static inline int gpud_stall_kproc_fetch(int flavour, size_t *len) { return gpud_stall_kproc_fetch_ex(flavour, 1, len); }
 
 /* Walks the fetched records into gpud_stall_kproc_groups. Returns the number of groups; *threads is the record count. */
-static inline unsigned gpud_stall_kproc_group_records(size_t len, unsigned *threads, unsigned *blocked_total, int *first_structsize,
+static inline unsigned gpud_stall_kproc_group_records(size_t len, int only_self, unsigned *threads, unsigned *blocked_total, int *first_structsize,
                                                       unsigned *skipped, unsigned *foreign_pid, int *first_pid, int *first_tid,
                                                       char *first_name, size_t first_name_size)
 {
@@ -60,6 +62,7 @@ static inline unsigned gpud_stall_kproc_group_records(size_t len, unsigned *thre
         const struct kinfo_proc *kp = (const void *)(gpud_stall_kproc_buffer + off);
         if (kp->ki_structsize <= 0 || off + (size_t)kp->ki_structsize > len) break;
         off += (size_t)kp->ki_structsize;
+        if (only_self && (size_t)kp->ki_structsize >= offsetof(struct kinfo_proc, ki_pid) + sizeof(kp->ki_pid) && kp->ki_pid != getpid()) continue;
         if (!*threads) {
             *first_structsize = kp->ki_structsize;
             *first_pid = (int)kp->ki_pid;
@@ -98,21 +101,35 @@ static inline unsigned gpud_stall_kproc_group_records(size_t len, unsigned *thre
 
 /* One report: a header line (which sysctl answered, record count, layout facts) and the histogram lines, biggest group first. emit() gets
  * one finished line at a time. */
-static inline void gpud_stall_kproc_report_ex(void (*emit)(const char *line), int pretend_per_thread_refused)
+/* The per-thread forms, tried in order (every one is a kern.proc node with INC_THREAD set): pid_td (this pid), proc_td (every process, filtered
+ * by pid), uid_td (every process of this uid, filtered by pid), then the plain kern.proc.pid (the first thread only).  skip bit n pretends
+ * form n is refused (the host test uses it); the errno of each form is in the header line. */
+static inline void gpud_stall_kproc_report_unlocked(void (*emit)(const char *line), int skip)
 {
-    char line[600];
+    static const struct { int flavour, arg; const char *name; } forms[3] = {
+        { KERN_PROC_PID | KERN_PROC_INC_THREAD, 1, "kern.proc.pid_td" },
+        { KERN_PROC_PROC | KERN_PROC_INC_THREAD, 0, "kern.proc.proc_td filtered by pid" },
+        { KERN_PROC_UID | KERN_PROC_INC_THREAD, 2, "kern.proc.uid_td filtered by pid" },
+    };
+    char line[600], source[120];
     size_t len = 0;
-    const int e_threads = pretend_per_thread_refused ? ENOENT : gpud_stall_kproc_fetch(KERN_PROC_PID | KERN_PROC_INC_THREAD, &len);
-    const char *source = "per-thread records";
-    int e_plain = 0;
-    if (e_threads) {
+    int only_self = 0, errs[3] = { -2, -2, -2 }, e_plain = 0, got = -1;
+    for (int i = 0; i < 3 && got < 0; i++) {
+        errs[i] = (skip >> i) & 1 ? ENOENT : gpud_stall_kproc_fetch_ex(forms[i].flavour, forms[i].arg, &len);
+        if (!errs[i]) {
+            got = i;
+            only_self = forms[i].arg != 1;
+            snprintf(source, sizeof(source), "per-thread records (%s)", forms[i].name);
+        }
+    }
+    if (got < 0) {
         size_t plain_len = 0;
         e_plain = gpud_stall_kproc_fetch(KERN_PROC_PID, &plain_len);
         len = plain_len;
-        source = "ONE record (plain KERN_PROC_PID: the first thread only; per-thread query refused)";
+        snprintf(source, sizeof(source), "ONE record (plain KERN_PROC_PID: the first thread only; every per-thread form refused)");
         if (e_plain) {
-            snprintf(line, sizeof(line), "kernel threads: both sysctls failed: KERN_PROC_PID|INC_THREAD errno=%d, KERN_PROC_PID errno=%d (buffer %zu, needed %zu)",
-                     e_threads, e_plain, sizeof(gpud_stall_kproc_buffer), len);
+            snprintf(line, sizeof(line), "kernel threads: all sysctls failed: pid_td errno=%d, proc_td errno=%d, uid_td errno=%d, KERN_PROC_PID errno=%d (buffer %zu, needed %zu)",
+                     errs[0], errs[1], errs[2], e_plain, sizeof(gpud_stall_kproc_buffer), len);
             emit(line);
             return;
         }
@@ -120,12 +137,12 @@ static inline void gpud_stall_kproc_report_ex(void (*emit)(const char *line), in
     unsigned threads, blocked_total, skipped, foreign;
     int structsize, first_pid, first_tid;
     char first_name[20];
-    const unsigned groups = gpud_stall_kproc_group_records(len, &threads, &blocked_total, &structsize, &skipped, &foreign, &first_pid, &first_tid,
+    const unsigned groups = gpud_stall_kproc_group_records(len, only_self, &threads, &blocked_total, &structsize, &skipped, &foreign, &first_pid, &first_tid,
                                                            first_name, sizeof(first_name));
     snprintf(line, sizeof(line),
-             "kernel threads: %s: threads=%u lock_blocked=%u groups=%u bytes=%zu structsize=%d sdk_structsize=%zu per_thread_errno=%d plain_errno=%d "
+             "kernel threads: %s: threads=%u lock_blocked=%u groups=%u bytes=%zu structsize=%d sdk_structsize=%zu pid_td_errno=%d proc_td_errno=%d uid_td_errno=%d plain_errno=%d "
              "first=[pid=%d tid=%d name=%s] self_pid=%d foreign_pid_records=%u short_records=%u",
-             source, threads, blocked_total, groups, len, structsize, sizeof(struct kinfo_proc), e_threads, e_plain, first_pid, first_tid,
+             source, threads, blocked_total, groups, len, structsize, sizeof(struct kinfo_proc), errs[0], errs[1], errs[2], e_plain, first_pid, first_tid,
              first_name, (int)getpid(), foreign, skipped);
     emit(line);
     /* biggest group first (selection by repeated max: at most GPUD_STALL_KPROC_GROUPS) */
@@ -154,6 +171,15 @@ static inline void gpud_stall_kproc_report_ex(void (*emit)(const char *line), in
         snprintf(line, sizeof(line), "kernel threads histogram:%s", hist);
         emit(line);
     }
+}
+
+/* One shared fetch buffer: the stall sampler and the periodic thread census may report at the same time. */
+static inline void gpud_stall_kproc_report_ex(void (*emit)(const char *line), int skip)
+{
+    static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&report_lock);
+    gpud_stall_kproc_report_unlocked(emit, skip);
+    pthread_mutex_unlock(&report_lock);
 }
 
 static inline void gpud_stall_kproc_report(void (*emit)(const char *line)) { gpud_stall_kproc_report_ex(emit, 0); }

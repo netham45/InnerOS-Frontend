@@ -2,6 +2,9 @@
  * Derived from wlroots 0.20.2 tinywl/tinywl.c.
  * Upstream copyright and MIT license: ../LICENSE (relative to src/).
  */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdatomic.h>
 #include <assert.h>
 #include <getopt.h>
 #include <fcntl.h>
@@ -400,6 +403,25 @@ static void keyboard_handle_modifiers(
 		modal || ps5wl_key_state_suppressed(&keyboard->delivered) ?
 			&mods : &keyboard->wlr_keyboard->modifiers);
 }
+
+#ifdef PS5WL_PS5
+/* Every wl_display_terminate linked into this executable (ours, wlroots', libwayland's when static) goes through this wrapper
+ * (-Wl,--wrap=wl_display_terminate), so an exit of wl_display_run always names its caller.  The caller's address is shown as
+ * module + offset; a run that returns with the count still 0 was ended by something that does not call it. */
+extern void __real_wl_display_terminate(struct wl_display *display);
+static atomic_uint terminate_calls;
+void __wrap_wl_display_terminate(struct wl_display *display) {
+	void *caller = __builtin_return_address(0);
+	Dl_info info;
+	unsigned n = atomic_fetch_add(&terminate_calls, 1) + 1;
+	if (dladdr(caller, &info) && info.dli_fname)
+		ps5log("wl_display_terminate call #%u from %p (%s+0x%lx)", n, caller, info.dli_fname,
+			(unsigned long)((char *)caller - (char *)info.dli_fbase));
+	else
+		ps5log("wl_display_terminate call #%u from %p (no module)", n, caller);
+	__real_wl_display_terminate(display);
+}
+#endif
 
 /* Quit means ending the guest session first (power button, bounded wait, HALT, detach) and only then the compositor.  Without
  * a session (host runs, no guest) there is nothing to end. */
@@ -2700,7 +2722,8 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	ps5_safety_marker_leave(eventloop_marker);
 #endif
 #ifdef PS5WL_PS5
-	ps5log("wl_display_run returned; guest/core teardown pending");
+	ps5log("wl_display_run returned; guest/core teardown pending; wl_display_terminate calls seen=%u%s", atomic_load(&terminate_calls),
+		atomic_load(&terminate_calls) ? "" : " (NONE: display->run was cleared without a wrapped terminate call)");
 #if PS5WL_PROCESS_ALLOC
 	log_process_alloc("loop exit");
 #endif
@@ -2734,6 +2757,9 @@ native_virgl_continue:
 #endif
 #ifdef PS5WL_PS5
 	ps5log("guest/core session teardown begin");
+#endif
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	ps5wl_session_final_log_drain();
 #endif
 	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION

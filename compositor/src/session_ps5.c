@@ -193,6 +193,7 @@ static bool sampler_disabled;
 static struct {
 	pthread_mutex_t mutex;
 	pthread_cond_t ready;
+	pthread_cond_t idle; /* broadcast when the worker finishes a tick */
 	pthread_t thread;
 	struct wl_event_source *completed_source;
 	int completed_fds[2];
@@ -204,6 +205,7 @@ static struct {
 } guest_diag = {
 	.mutex = PTHREAD_MUTEX_INITIALIZER,
 	.ready = PTHREAD_COND_INITIALIZER,
+	.idle = PTHREAD_COND_INITIALIZER,
 	.completed_fds = { -1, -1 },
 };
 static atomic_bool guest_boot_setup_pending;
@@ -972,8 +974,8 @@ static int guest_diag_completed(int fd, uint32_t mask, void *data) {
  * Sample the equivalent allocator totals and only our own VM map on the
  * diagnostics worker, never from the Wayland loop or a GPU worker. VM map
  * spans are virtual; resident pages and RSS are distinct measurements. */
-#define HOST_MEMORY_MAP_MAX (4u * 1024u * 1024u)
-#define HOST_MEMORY_REGIONS_MAX 4096u
+#define HOST_MEMORY_MAP_MAX (32u * 1024u * 1024u)
+#define HOST_MEMORY_REGIONS_MAX 12288u
 struct host_memory_region {
 	uint64_t start, span, resident;
 	int type;
@@ -1007,6 +1009,23 @@ static unsigned host_memory_kind(const struct kinfo_vmentry *entry, size_t size)
 		return 0; /* default/swap: anonymous OR unlabelled SHM */
 	}
 	return 4; /* other */
+}
+
+/* The process's own kinfo_proc, read into a buffer sized by the KERNEL's record (the console's struct kinfo_proc is 1096 bytes, the SDK's header
+ * says 1088: a buffer of sizeof(struct kinfo_proc) made this sysctl fail with ENOMEM and hid ki_numthreads).  Copies the SDK-sized prefix into
+ * *out; *size is the length the kernel returned. 0 or an errno. */
+static int host_kinfo_proc(pid_t pid, struct kinfo_proc *out, size_t *size) {
+	static char buffer[4096];
+	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+	size_t length = sizeof(buffer);
+	errno = 0;
+	if (sysctl(mib, 4, buffer, &length, NULL, 0)) {
+		*size = length;
+		return errno ? errno : EIO;
+	}
+	*size = length;
+	memcpy(out, buffer, length < sizeof(*out) ? length : sizeof(*out));
+	return 0;
 }
 
 static void host_memory_sample(void) {
@@ -1084,18 +1103,19 @@ static void host_memory_sample(void) {
 	/* A low-rate own-PID sample on the diagnostics worker distinguishes
 	 * failed Venus ring-thread creation from a stalled, existing worker. */
 	const pid_t pid = getpid();
-	int proc_mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
 	struct kinfo_proc proc = {0};
-	size_t proc_size = sizeof(proc);
-	int proc_rc = sysctl(proc_mib, 4, &proc, &proc_size, NULL, 0);
+	size_t proc_size = 0;
+	int proc_rc = host_kinfo_proc(pid, &proc, &proc_size);
 	const size_t thread_min_size = offsetof(struct kinfo_proc, ki_numthreads) +
 			sizeof(proc.ki_numthreads);
 	bool thread_valid = proc_rc == 0 && proc_size >= thread_min_size &&
 			proc.ki_structsize >= (int)thread_min_size &&
 			proc.ki_pid == pid && proc.ki_numthreads >= 0;
 	wlr_log(WLR_INFO, "host-memory: own-threads status=%d pid=%d live=%d returned=%zu",
-			thread_valid ? 0 : proc_rc ? errno : EPROTO, pid,
+			thread_valid ? 0 : proc_rc ? proc_rc : EPROTO, pid,
 			thread_valid ? proc.ki_numthreads : -1, proc_size);
+	ps5wl_gpud_log_threads();
+	ps5wl_gpud_log_kernel_threads();
 
 	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
 	const uint64_t tracked_before = ps5wl_gpu_budget_flexible_live();
@@ -1125,6 +1145,11 @@ static void host_memory_sample(void) {
 	static const char *const kinds[] = {"default_anon_or_shm", "identified_shm",
 			"direct", "file", "other"};
 	uint64_t virtual_bytes[5] = {0}, resident_bytes[5] = {0};
+	/* default anonymous regions by size and protection: names what the region-count growth is (a thread stack is one
+	 * stack-sized region plus a guard; an allocator chunk is a fixed size; a Vulkan/GL arena is large) */
+	enum { SPAN_BUCKETS = 8 };
+	static const char *const span_names[SPAN_BUCKETS] = {"<=16K", "<=64K", "<=256K", "<=1M", "<2M", "=2M", "<=8M", ">8M"};
+	uint64_t span_count[SPAN_BUCKETS] = {0}, span_resident[SPAN_BUCKETS] = {0}, no_access_regions = 0, no_access_bytes = 0;
 	struct {
 		uint64_t start, span, delta;
 		unsigned kind;
@@ -1150,6 +1175,17 @@ static void host_memory_sample(void) {
 		uint64_t bytes = pages * page_size;
 		virtual_bytes[kind] += span;
 		resident_bytes[kind] += bytes;
+		if (kind == 0) {
+			unsigned b = span <= (16u << 10) ? 0 : span <= (64u << 10) ? 1 : span <= (256u << 10) ? 2 :
+				span <= (1u << 20) ? 3 : span < (2u << 20) ? 4 : span == (2u << 20) ? 5 :
+				span <= (8u << 20) ? 6 : 7;
+			span_count[b]++;
+			span_resident[b] += bytes;
+			if (entry->kve_protection == 0) {
+				no_access_regions++;
+				no_access_bytes += span;
+			}
+		}
 		struct host_memory_region next = {entry->kve_start, span, bytes, entry->kve_type};
 		const struct host_memory_region *old = bsearch(&next, host_memory_previous,
 				host_memory_previous_count, sizeof(host_memory_previous[0]),
@@ -1191,6 +1227,15 @@ static void host_memory_sample(void) {
 			(uint64_t)peak.ru_maxrss * 1024 : 0;
 	ps5wl_gpu_budget_flexible_sample(true, virtual_bytes[0], virtual_bytes[1],
 			tracked_before, rss_peak);
+	{
+		char line[400];
+		size_t at = 0;
+		for (unsigned i = 0; i < SPAN_BUCKETS && at < sizeof(line); i++)
+			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s:%llu/%lluMiB", span_names[i],
+				(unsigned long long)span_count[i], (unsigned long long)(span_resident[i] >> 20));
+		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-spans (regions/resident)%s no_access=%llu/%lluKiB",
+			line, (unsigned long long)no_access_regions, (unsigned long long)(no_access_bytes >> 10));
+	}
 	wlr_log(WLR_INFO, "host-memory: own-vmmap status=0 regions=%zu page_size=%zu default_virtual=%llu default_resident=%llu shm_virtual=%llu shm_resident=%llu direct_virtual=%llu direct_resident=%llu file_virtual=%llu file_resident=%llu other_virtual=%llu other_resident=%llu",
 			count, page_size,
 			(unsigned long long)virtual_bytes[0], (unsigned long long)resident_bytes[0],
@@ -1245,10 +1290,9 @@ static void host_memory_tick(void) {
 		if (getrusage(RUSAGE_SELF, &peak) == 0 &&
 				peak.ru_maxrss >= 1536L * 1024L) {
 			const pid_t pid = getpid();
-			int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
 			struct kinfo_proc proc = {0};
-			size_t size = sizeof(proc);
-			const int rc = sysctl(mib, 4, &proc, &size, NULL, 0);
+			size_t size = 0;
+			const int rc = host_kinfo_proc(pid, &proc, &size);
 			const size_t min_size = offsetof(struct kinfo_proc, ki_rssize) +
 					sizeof(proc.ki_rssize);
 			if (rc == 0 && size >= min_size && proc.ki_structsize >= (int)min_size &&
@@ -1318,6 +1362,7 @@ static void guest_ledger_follow(void) {
 	}
 }
 
+void ps5wl_session_poll_core_state(void);
 static void *guest_diag_run(void *data) {
 	(void)data;
 #ifndef PS5WL_BOOT_RECIPE_TEST
@@ -1358,10 +1403,12 @@ static void *guest_diag_run(void *data) {
 						"session-end-before-power" : "session-end-before-halt");
 			else
 				ps5wl_session_log_poll();
+			ps5wl_session_poll_core_state();
 			host_memory_tick();
 		}
 		pthread_mutex_lock(&guest_diag.mutex);
 		guest_diag.busy = false;
+		pthread_cond_broadcast(&guest_diag.idle);
 		pthread_mutex_unlock(&guest_diag.mutex);
 		const char completed = 1;
 		/* The main-loop socket is nonblocking; a slow reader cannot delay
@@ -1418,6 +1465,59 @@ fail:;
 		guest_diag.completed_fds[i] = -1;
 	}
 	return -saved;
+}
+
+/* One last ring drain on the diagnostics worker after the event loop ended and before HALT, so the core's own final
+ * lines (core: dead ...) reach the log even when HALT then fails.  Bounded by one timed condition wait: the worker owns
+ * the ring cursor, so this thread only asks and waits for the worker's completion broadcast. */
+void ps5wl_session_final_log_drain(void) {
+	if (!ps5wl_session_log_ready())
+		return;
+	pthread_mutex_lock(&guest_diag.mutex);
+	if (!guest_diag.running || guest_diag.stop) {
+		pthread_mutex_unlock(&guest_diag.mutex);
+		wlr_log(WLR_INFO, "final-drain: diagnostics worker not running; no final ring drain");
+		return;
+	}
+	struct timespec deadline;
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += 3;
+	guest_diag.pending = true;
+	pthread_cond_signal(&guest_diag.ready);
+	/* wait for the tick we requested (and any one already running) to finish */
+	int rc = 0;
+	while ((guest_diag.pending || guest_diag.busy) && rc == 0)
+		rc = pthread_cond_timedwait(&guest_diag.idle, &guest_diag.mutex, &deadline);
+	pthread_mutex_unlock(&guest_diag.mutex);
+	wlr_log(WLR_INFO, "final-drain: guest ring drained before HALT rc=%d", rc);
+}
+
+/* LKL_CTL_STATE once per second (the guest_log tick): every change of state, dead_reason, boot generation or flags is
+ * logged with the previous values, so the first moment the core leaves RUNNING is named by itself. */
+void ps5wl_session_poll_core_state(void) {
+	static bool have_last;
+	static struct lkl_ctl_state_args last;
+	static int last_rc = 1;
+	struct lkl_ctl_state_args args;
+	memset(&args, 0, sizeof(args));
+	args.size = sizeof(args);
+	int rc = ps5wl_core_ctl(LKL_CTL_STATE, &args);
+	if (rc < 0) {
+		if (rc != last_rc)
+			wlr_log(WLR_ERROR, "core-state: LKL_CTL_STATE rc=%d", rc);
+		last_rc = rc;
+		return;
+	}
+	last_rc = rc;
+	if (!have_last || args.state != last.state || args.dead_reason != last.dead_reason ||
+			args.boot_generation != last.boot_generation || args.flags != last.flags) {
+		wlr_log(WLR_INFO, "core-state: state=%u dead_reason=%u boot_generation=%llu flags=0x%x (was state=%u dead_reason=%u boot_generation=%llu flags=0x%x)",
+			args.state, args.dead_reason, (unsigned long long)args.boot_generation, args.flags,
+			have_last ? last.state : 0, have_last ? last.dead_reason : 0,
+			have_last ? (unsigned long long)last.boot_generation : 0ull, have_last ? last.flags : 0);
+		last = args;
+		have_last = true;
+	}
 }
 
 void ps5wl_session_diag_request(void) {

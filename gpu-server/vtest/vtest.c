@@ -1726,6 +1726,8 @@ static void stall_describe(char *out, size_t size, pthread_t thread)
 /* What the kernel says each thread of this process waits for, summarised as a histogram (vtest/gpud_stall_kproc.h). */
 static void stall_kernel_emit(const char *line) { ps5log("gpud stall-%s", line); }
 static void stall_kernel_threads(void) { gpud_stall_kproc_report(stall_kernel_emit); }
+/* The same census on the compositor's 15 s memory sample: the thread count by kernel thread name and wait channel. */
+void ps5wl_gpud_log_kernel_threads(void) { gpud_stall_kproc_report(stall_kernel_emit); }
 
 /* Every thread of the process, found by probing kernel thread ids around ours (thr_kill(tid, 0) succeeds only for a live thread of this
  * process): the holder of an allocator lock, a Mesa compile thread, the compositor's own threads, whether or not anyone registered them.

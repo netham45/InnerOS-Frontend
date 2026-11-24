@@ -67,12 +67,26 @@ int main(void)
     assert(len >= (size_t)kp->ki_structsize && len == (size_t)kp->ki_structsize && kp->ki_pid == getpid());
     puts("PASS plain KERN_PROC_PID returns exactly one record for this pid");
 
-    /* the console's kernel refused the per-thread sysctl (errno 2 on every call): the report must still say what it can */
+    /* the console refuses kern.proc.pid_td (errno 2): proc_td (every process) filtered by pid must still name every thread's wait */
     captured[0] = '\0';
     gpud_stall_kproc_report_ex(capture, 1);
-    assert(has("ONE record") && has("per_thread_errno=2") && has("threads=1") && has("plain_errno=0"));
+    assert(has("kern.proc.proc_td filtered by pid") && has("pid_td_errno=2") && has("proc_td_errno=0"));
+    assert(has("threads=6") && has("foreign_pid_records=0"));
+    assert(strstr(captured, "[x1 wmesg=piperd lock=- name=t-pipe") != NULL && strstr(captured, "[x1 wmesg=nanslp lock=- name=t-sleep") != NULL);
+    puts("PASS with pid_td refused, proc_td filtered by pid names every thread's wait");
+
+    /* pid_td and proc_td both refused: uid_td filtered by pid */
+    captured[0] = '\0';
+    gpud_stall_kproc_report_ex(capture, 3);
+    assert(has("kern.proc.uid_td filtered by pid") && has("threads=6") && has("uid_td_errno=0"));
+    puts("PASS with pid_td and proc_td refused, uid_td filtered by pid names every thread's wait");
+
+    /* every per-thread form refused: one record, with every errno in the header */
+    captured[0] = '\0';
+    gpud_stall_kproc_report_ex(capture, 7);
+    assert(has("ONE record") && has("pid_td_errno=2") && has("proc_td_errno=2") && has("uid_td_errno=2") && has("threads=1") && has("plain_errno=0"));
     assert(has("kernel threads histogram: [x1 wmesg="));
-    puts("PASS with the per-thread sysctl refused the report falls back to one record and says why");
+    puts("PASS with every per-thread form refused the report falls back to one record and says why");
 
     stop = 1;
     write(pipefd[1], "x", 1);

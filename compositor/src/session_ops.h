@@ -23,6 +23,8 @@ void ps5wl_session_log_poll(void);
  * completion is reported through a nonblocking fd event. */
 int ps5wl_session_diag_start(struct wl_event_loop *loop);
 void ps5wl_session_diag_request(void);
+/* After wl_display_run returned, before HALT: one bounded final ring drain on the diagnostics worker. */
+void ps5wl_session_final_log_drain(void);
 int ps5wl_session_diag_stop(void);
 void ps5wl_session_diag_cleanup(void);
 /* The independent watchdog asks the attached app's own vector to halt a
