@@ -39,33 +39,27 @@ OLD_OPS_WAIT_S = 6
 
 
 def release_cases(kind, a, server, retire, text, check):
-    """F/G/H: the per-resource release (a client's UNREF, or its exit) has the same proof rule as the HALT quiesce.
-    F = device lost: the window of the UNREF'd resource stays mapped, even after a later 'retired' report.  G = work in flight: retained, then released by the
-    watchdog tick once the GPU is proven retired.  H = no winsys answer (symbol absent): released at once, exactly as before the gate.
-    Mutant: GPUD_TEST_NO_RELEASE_GATE=1 in the environment (the per-resource release without the gate) -> F/G FAIL."""
+    """F/G/H: the per-resource release (a client's UNREF, or its exit) is refused only once the device is lost (Main's decision: UNREF runs constantly during rendering; the HALT quiesce keeps the full gate).
+    F = device lost: the window of the UNREF'd resource stays mapped, quarantined, even after a later 'retired' report.  G = work in flight: released at once, as before the gate.
+    H = no winsys answer (symbol absent): released at once, as before.
+    Mutants: GPUD_TEST_NO_RELEASE_GATE=1 (no gate on the per-resource release) -> F FAILs; GPUD_TEST_GATE_BUSY=1 (the rejected policy: in flight also defers) -> G FAILs."""
     before = ar.mappings_of(server.pid, 'guest-ram')
     a.send(ar.UNREF_GLOBAL, [102])
     time.sleep(3)
     t = text()
     now = ar.mappings_of(server.pid, 'guest-ram')
-    if kind == 'H':
-        check('H: no GPU answer: the UNREF released the window at once (mappings %d -> %d)' % (before, now), now < before)
-        check('H: no refusal logged', 'refused: the GPU is not proven retired' not in t and 'quarantine id=102' not in t)
+    if kind in 'GH':
+        check('%s: %s: the UNREF released the window at once (mappings %d -> %d)' % (kind, 'work in flight' if kind == 'G' else 'no GPU answer', before, now), now < before)
+        check('%s: no refusal logged' % kind, 'refused: the GPU device is lost' not in t and 'quarantine id=102' not in t)
         return
-    check('%s: UNREF while the GPU is %s: the window stays mapped (mappings %d -> %d)' % (kind, 'lost' if kind == 'F' else 'busy', before, now), now == before)
-    check('%s: release of id=102 refused and quarantined' % kind, 'release of id=102 refused: the GPU is not proven retired' in t and 'quarantine id=102' in t)
+    check('F: UNREF while the device is lost: the window stays mapped (mappings %d -> %d)' % (before, now), now == before)
+    check('F: release of id=102 refused and quarantined', 'release of id=102 refused: the GPU device is lost' in t and 'quarantine id=102' in t)
     retire.write_text('0')
-    if kind == 'G':
-        deadline = time.monotonic() + BOUND_S
-        while time.monotonic() < deadline and ar.mappings_of(server.pid, 'guest-ram') >= before:
-            time.sleep(0.2)
-        now = ar.mappings_of(server.pid, 'guest-ram')
-        check('G: released by the tick once the GPU is proven retired (mappings %d -> %d)' % (before, now), now < before)
-    else:
-        time.sleep(OLD_OPS_WAIT_S)
-        now = ar.mappings_of(server.pid, 'guest-ram')
-        check('F: lost stays latched: still mapped after a later retired report (mappings %d -> %d)' % (before, now), now == before)
-        check('F: the reap tick logged that a lost device never releases', 'device lost: never released' in text())
+    time.sleep(OLD_OPS_WAIT_S)
+    now = ar.mappings_of(server.pid, 'guest-ram')
+    check('F: lost stays latched: still mapped after a later retired report (mappings %d -> %d)' % (before, now), now == before)
+    check('F: the reap tick logged the quarantined window(s) of the lost device, never released', 'quarantined window(s) retained: device lost, never released' in text())
+
 
 def scenario(exe, kind, check):
     with tempfile.TemporaryDirectory(prefix='winevenus-quiesce-', dir=ROOT / 'build/gpud') as scratch:
