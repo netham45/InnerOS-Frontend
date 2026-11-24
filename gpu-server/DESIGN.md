@@ -1265,6 +1265,10 @@ No transfer exists today. A Mesa DSO still allocates with, and frees to, the SDK
 
 ### Open risks (only a console run can prove)
 - Whether the stall holder is an executable thread or a DSO thread: the exe-only layer cannot help the latter. Run the stall sampler first.
+  The sampler's kernel view (`vtest/gpud_stall_kproc.h`, host-checked on FreeBSD 11.4 and 14.4 by `tests/gpud-stall-kproc.c`) prints, per stall, a
+  histogram of (`ki_wmesg`, lock name, thread name) over all threads of the process. The console refused `kern.proc.pid|INC_THREAD` (errno 2 on every
+  call); the report then falls back to plain `KERN_PROC_PID` (the first thread) and says which sysctl answered. Plain `KERN_PROC_PID` needs a buffer
+  sized by the reply's own `ki_structsize` (the console's is 1096 bytes, the SDK's 1088).
 - PS5 kernel behaviour for a 1 GiB `PROT_NONE` anonymous mapping + `mprotect` commit in 64 KiB-multiple ranges at 32 MiB alignment, the
   per-thread one-page mmap, the SDK `sysconf(_SC_PAGESIZE)`, `arc4random_buf`/pthread keys inside start-up, and flexible-memory accounting
   of the reservation; any refusal disables the layer (init fails closed to libc) but a crash inside start-up would not.

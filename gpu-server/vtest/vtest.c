@@ -179,6 +179,7 @@ __attribute__((weak)) void ps5log(const char *fmt, ...)
 #endif
 #if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
 #include "gpud_stall_sample.h"
+#include "gpud_stall_kproc.h"
 #endif
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && ((defined(PS5WL_PS5) && defined(PS5WL_GPUD)) || defined(PS5WL_GPUD_SUBMIT_PC_PROFILE_TEST))
 #define GPUD_SUBMIT_PC_CAP 32u
@@ -1721,47 +1722,9 @@ static void stall_describe(char *out, size_t size, pthread_t thread)
     else
         snprintf(out, size, "thread that is not a request worker (retire/sync/accept/cleanup/venus)");
 }
-/* What the kernel says each thread of this process waits for: the wait message (ki_wmesg) and, when it is blocked on a lock, the lock's name
- * (ki_lockname: a vm_map lock shows as such), from sysctl KERN_PROC_PID|KERN_PROC_INC_THREAD (the same family of sysctl the compositor's
- * own-vmmap sample already uses).  A static buffer: the allocator may be the very lock that is held.  The structure layout is the SDK's; the
- * first line says what came back so a layout that differs on the console is visible. */
-static char stall_kernel_buffer[256u * 1024u];
-static void stall_kernel_threads(void)
-{
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, (int)getpid() };
-    size_t size = sizeof(stall_kernel_buffer);
-    if (sysctl(mib, 4, stall_kernel_buffer, &size, NULL, 0)) {
-        ps5log("gpud stall-kernel: sysctl KERN_PROC_PID|INC_THREAD failed errno=%d (buffer %zu)", errno, sizeof(stall_kernel_buffer));
-        return;
-    }
-    unsigned records = 0, shown = 0, blocked = 0;
-    char line[900];
-    size_t n = 0;
-    int structsize = 0;
-    for (size_t off = 0; off + sizeof(int) <= size;) {
-        const struct kinfo_proc *kp = (const void *)(stall_kernel_buffer + off);
-        if (kp->ki_structsize <= 0 || off + (size_t)kp->ki_structsize > size) break;
-        if (!records) structsize = kp->ki_structsize;
-        records++;
-        off += (size_t)kp->ki_structsize;
-        if ((size_t)kp->ki_structsize < sizeof(*kp)) continue;       /* a layout this SDK header does not describe */
-        const bool lock_block = (kp->ki_kiflag & KI_LOCKBLOCK) != 0;
-        if (lock_block) blocked++;
-        if (!kp->ki_wmesg[0] && !lock_block) continue;                /* running or not waiting on a named channel */
-        if (n + 130 > sizeof(line)) {
-            ps5log("gpud stall-kernel threads:%s", line);
-            n = 0;
-            line[0] = '\0';
-        }
-        n += (size_t)snprintf(line + n, sizeof(line) - n, " [tid=%d %.16s st=%d wmesg=%.8s lock=%.8s%s wchan=%p]", (int)kp->ki_tid,
-                              kp->ki_tdname, (int)kp->ki_stat, kp->ki_wmesg, lock_block ? kp->ki_lockname : "-",
-                              lock_block ? " BLOCKED" : "", kp->ki_wchan);
-        shown++;
-    }
-    ps5log("gpud stall-kernel: records=%u structsize=%d sdk_structsize=%zu waiting=%u lock_blocked=%u", records, structsize, sizeof(struct kinfo_proc),
-           shown, blocked);
-    if (n) ps5log("gpud stall-kernel threads:%s", line);
-}
+/* What the kernel says each thread of this process waits for, summarised as a histogram (vtest/gpud_stall_kproc.h). */
+static void stall_kernel_emit(const char *line) { ps5log("gpud stall-%s", line); }
+static void stall_kernel_threads(void) { gpud_stall_kproc_report(stall_kernel_emit); }
 
 /* Every thread of the process, found by probing kernel thread ids around ours (thr_kill(tid, 0) succeeds only for a live thread of this
  * process): the holder of an allocator lock, a Mesa compile thread, the compositor's own threads, whether or not anyone registered them.
