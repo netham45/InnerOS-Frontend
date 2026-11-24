@@ -1,3 +1,13 @@
+Mesa 0026: ps5wl_radv_gpu_retire_state() (0 retired, 1 in flight, -1 lost, sticky) for gpud's HALT quiesce, and a fix in radv_ps5_queue_poll.
+
+The fix: radv_ps5_queue_poll read submitted_seq BEFORE the marker. A submission that lands between the two reads leaves the marker one ahead of the
+stale submitted_seq, the 32-bit-extended difference wraps to ~2^64, and completed_seq (which only moves forward) jumps there for good. Every later
+radv_ps5_queue_wait_seq / sync wait then sees "completed" at once. Waits that poll without the submit lock (sync waits, the Vulkan runtime's own
+thread, now also the gpud watchdog) hit it. Symptoms it can explain on the console: a fence or semaphore that signals before the GPU finished
+(early completion: a frame presented or a buffer reused while still being written = corrupted/speckled frames, stale reads), and waits that never block
+again after the first occurrence. Whether it caused any observed corruption is unproven; the order (marker first) is correct either way.
+Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq before the marker" is killed).
+
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -37,7 +37,29 @@
