@@ -97,6 +97,12 @@ static void ps5log(const char *fmt, ...)
     va_end(ap);
 }
 #endif
+#if !defined(PS5WL_PS5) && defined(PS5WL_GPUD_INPLACE_TEST) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* RTLD_DEFAULT for the winsys retire-state lookup (host in-place test build) */
+#endif
+#if !defined(PS5WL_PS5)
+#include <dlfcn.h>
+#endif
 #ifdef PS5WL_PS5
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -2674,6 +2680,42 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
     free(ref);
 }
 #ifdef PS5WL_GPUD_QUIESCE
+/* GPU retirement proof for the RAMMAP release (Main's rule: no time-based forced revoke; release only after the GPU work referencing the pages is proven retired).
+ * The RADV PS5 winsys exports `int ps5wl_radv_gpu_retire_state(void)` (agreed with GpuMemOwner; Mesa patch 0026): 0 every submission retired (completed == submitted) or no winsys,
+ * 1 work in flight, -1 device lost (sticky).  Called from the watchdog thread: it must not wait and takes no lock a submit holds.  gpud latches -1 itself too: once lost, never released.
+ * A winsys without the symbol cannot prove anything: UNKNOWN, logged, and the release proceeds as before (the symbol ships in the same libvulkan as this gpud). */
+enum { GPUD_RETIRE_RETIRED = 0, GPUD_RETIRE_BUSY = 1, GPUD_RETIRE_LOST = -1, GPUD_RETIRE_UNKNOWN = 2 };
+static int gpud_gpu_retire_state(void)
+{
+    static int (*fn)(void);
+    static bool looked, lost_latched;
+    int s;
+    if (lost_latched) return GPUD_RETIRE_LOST;
+    if (!looked) {
+        fn = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_gpu_retire_state");
+        looked = true;
+    }
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+    /* host test: no winsys here; the harness states the GPU's condition in a file (one integer), re-read at every call */
+    if (!fn && getenv("GPUD_TEST_GPU_RETIRE_FILE")) {
+        if (getenv("GPUD_TEST_NO_RETIRE_GATE")) return GPUD_RETIRE_UNKNOWN;      /* test-only mutant: the pre-gate behaviour */
+        FILE *f = fopen(getenv("GPUD_TEST_GPU_RETIRE_FILE"), "r");
+        s = GPUD_RETIRE_UNKNOWN;
+        if (f) {
+            int v;
+            if (fscanf(f, "%d", &v) == 1) s = v;
+            fclose(f);
+        }
+        if (s == GPUD_RETIRE_LOST) lost_latched = true;
+        return s;
+    }
+#endif
+    if (!fn) return GPUD_RETIRE_UNKNOWN;
+    s = fn();
+    if (s == GPUD_RETIRE_LOST) lost_latched = true;
+    return s == GPUD_RETIRE_RETIRED || s == GPUD_RETIRE_BUSY || s == GPUD_RETIRE_LOST ? s : GPUD_RETIRE_BUSY;   /* an answer outside the contract proves nothing: not retired */
+}
+
 /* QUERY answered -ENXIO: the core released guest RAM (lkl_host_mem_release
  * revokes every RAMMAP export before it frees the frame table), so every
  * window gpud holds is already gone from the kernel. A detach/UNMAP could only
@@ -2750,6 +2792,35 @@ static void virgl_rammap_quiesce_tick(void)
         requested_ms = now_ms();
         fail_reported = false;
         ps5log("gpud virgl RAMMAP HALT quiesce requested");
+    }
+    /* The windows alias guest pages the GPU may still read or write: they are released only once the winsys proves every submission retired (completed == submitted), and never
+     * once it latched device-lost (a lost GPU can never be proven idle; the A3 hang held virgl_lock 15 minutes).  No time-based release. */
+    {
+        const int retire = gpud_gpu_retire_state();
+        static bool busy_logged;
+        static uint64_t busy_log_ms;
+        if (retire == GPUD_RETIRE_LOST || retire == GPUD_RETIRE_BUSY) {
+            const uint64_t t = now_ms();
+            if (retire == GPUD_RETIRE_LOST ? !busy_logged : (!busy_logged || t - busy_log_ms >= 10000)) {
+                ps5log(retire == GPUD_RETIRE_LOST
+                           ? "gpud virgl RAMMAP HALT quiesce: GPU device lost is latched; guest windows are retained, never released"
+                           : "gpud virgl RAMMAP HALT quiesce: GPU work still in flight (completed < submitted); guest windows retained until it retires");
+                busy_logged = true;
+                busy_log_ms = t;
+            }
+            if (!fail_reported && requested_ms && t - requested_ms >= 3500) {
+                (void)virgl_rammap_ops.fail(virgl_rammap_opaque);          /* the barrier shows the failure; the core re-requests */
+                fail_reported = true;
+            }
+            return;
+        }
+        if (retire == GPUD_RETIRE_UNKNOWN) {
+            static bool unknown_logged;
+            if (!unknown_logged) {
+                unknown_logged = true;
+                ps5log("gpud virgl RAMMAP HALT quiesce: this winsys exports no ps5wl_radv_gpu_retire_state; releasing WITHOUT a GPU-retired proof");
+            }
+        }
     }
     if (gpud_fair_trylock(&virgl_lock)) return;
     if (virgl_ready) virgl_renderer_force_ctx_0();

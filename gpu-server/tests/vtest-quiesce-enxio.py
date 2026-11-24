@@ -15,6 +15,8 @@ B. the g39/g43t failure: HALT begins and the core releases guest RAM in the same
    The pre-fix gpud (GPUD_TEST_NO_FORGET_OPS=1 in the environment: a caller whose ops lack the optional
    forget/released, which is also the pre-fix retain-and-return) retains and returns forever:
    HALT never completes and B FAILs after its 20 s bound.
+D/E. the GPU-retired gate: D = GPU work in flight when HALT asks (windows retained, no UNMAP/DONE) until the winsys reports retired, then HALT completes;
+   E = device lost latched: never released, even if a later report says retired.  Mutant: GPUD_TEST_NO_RETIRE_GATE=1 in the environment (the pre-gate gpud) -> D/E FAIL.
 C. (--old-ops) the optional ops absent: the same trigger must give the old behaviour: log once
    "retaining guest windows", admission closed, the model HALT stays refused.
 """
@@ -46,9 +48,14 @@ def scenario(exe, kind, check):
         env['PS5WL_GPUD_TEST_VIRGL'] = '1'
         env.setdefault('EGL_PLATFORM', 'surfaceless')
         env.setdefault('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json')
-        trigger = path / ('req' if kind == 'A' else 'gone')
+        trigger = path / ('req' if kind in 'ADE' else 'gone')
+        retire = path / 'gpu-retire'
+        retire.write_text({'D': '1', 'E': '-1'}.get(kind, '0'))      # the GPU's condition as the winsys would report it: 0 retired, 1 in flight, -1 lost (D, E start busy)
+        env['GPUD_TEST_GPU_RETIRE_FILE'] = str(retire)
         if kind == 'C':
             env['GPUD_TEST_NO_FORGET_OPS'] = '1'
+        if kind in 'DE' and os.environ.get('GPUD_TEST_NO_RETIRE_GATE'):
+            env['GPUD_TEST_NO_RETIRE_GATE'] = '1'            # mutant: the pre-gate gpud
         result = path / 'halt-result'
         env['GPUD_HOST_HALT_REQUEST_FILE'] = str(path / 'req')
         env['GPUD_HOST_FRAME_GONE_FILE'] = str(path / 'gone')
@@ -102,6 +109,26 @@ def scenario(exe, kind, check):
                 check('C: new resource created', ar.status(a, ar.CREATE, [rid, 0, 64, 16, 0x1000, 1, 1, 1, 0, 0, 0]) == 0)
                 check('C: admission closed after QUERY failure (ENODEV)',
                       ar.status(a, ar.ATTACH_RUNS, [rid, 1, 0, 1] + ar.run_words([(0x400000, 0x1000)])) == errno.ENODEV)
+            elif kind in 'DE':
+                # D: GPU work still in flight when HALT asks: the windows are retained (no UNMAP, no DONE) until the winsys reports retired, then HALT completes.
+                # E: a latched device-lost: never released, even after the marker later reports retired.
+                time.sleep(OLD_OPS_WAIT_S)
+                t = text()
+                check('%s: model HALT refused while the GPU is not proven retired' % kind, not result.exists())
+                check('%s: windows still mapped in gpud' % kind, ar.mappings_of(server.pid, 'guest-ram') > 0)
+                check('%s: logged the retained-until-retired reason' % kind,
+                      ('GPU work still in flight' if kind == 'D' else 'device lost is latched') in t)
+                retire.write_text('0')
+                time.sleep(OLD_OPS_WAIT_S)
+                if kind == 'D':
+                    deadline = time.monotonic() + BOUND_S
+                    while time.monotonic() < deadline and not result.exists():
+                        time.sleep(0.1)
+                    res = result.read_text().strip() if result.exists() else ''
+                    check('D: model HALT completes once the GPU is proven retired', res.startswith('HALT 0 live=0') or res.startswith('HALT 0 '))
+                else:
+                    check('E: lost stays latched: model HALT still refused after a later retired report', not result.exists())
+                    check('E: windows still mapped after the later retired report', ar.mappings_of(server.pid, 'guest-ram') > 0)
             else:
                 deadline = time.monotonic() + BOUND_S
                 while time.monotonic() < deadline and not result.exists():
@@ -159,7 +186,7 @@ def run(exe):
         if not ok:
             failures.append(name)
 
-    for kind in ('AB', 'C')['--old-ops' in sys.argv]:
+    for kind in ('ABDE', 'C')['--old-ops' in sys.argv]:
         try:
             scenario(exe, kind, check)
         except Exception as exc:  # a harness fault is a failure, never a pass
