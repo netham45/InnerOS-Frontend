@@ -59,6 +59,21 @@ typedef struct __stack_t stack_t;
  * not export mallctl. Never require a missing symbol just for diagnostics. */
 extern int mallctl(const char *, void *, size_t *, void *, size_t)
 		__attribute__((weak));
+#if PS5WL_ALLOC_CENSUS
+/* Sony libc heap totals (census builds only). The SDK import library exports malloc_stats_fast without a header; the argument is the
+ * SceLibcMallocManagedSize of the PS4/PS5 SDK convention [INFERENCE: layout from that convention, not from a header in this tree]. libc
+ * checks size/version and returns nonzero on a mismatch. */
+struct ps5wl_libc_malloc_managed_size {
+	uint16_t size;
+	uint16_t version;
+	uint32_t reserved;
+	size_t max_system;
+	size_t current_system;
+	size_t max_inuse;
+	size_t current_inuse;
+};
+extern int malloc_stats_fast(struct ps5wl_libc_malloc_managed_size *) __attribute__((weak));
+#endif
 /* PS5 RADV's process-wide BO accounting is in the bundled Vulkan DSO:
  * require this export at link time rather than silently shipping no BO data. */
 void ps5wl_radv_memory_snapshot(uint64_t *total, uint64_t *vram, uint64_t *gtt);
@@ -1086,6 +1101,31 @@ static void host_memory_sample(void) {
 		ps5log_stderr_stats(&drained_bytes, &drained_lines, drained_last, sizeof(drained_last));
 		wlr_log(WLR_INFO, "census: stderr-drain bytes=%llu lines=%llu last=%s", (unsigned long long)drained_bytes,
 				(unsigned long long)drained_lines, drained_last);
+	}
+	{   /* Sony libc's own view of its heap: system = bytes the heap holds from the kernel, inuse = bytes in live blocks. system far above inuse
+	     * = freed memory the allocator keeps (the anonymous map grows without a leak); inuse close to system = live blocks (a holder exists). */
+		struct ps5wl_libc_malloc_managed_size heap = { .size = sizeof(heap), .version = 1 };
+		const int heap_rc = malloc_stats_fast ? malloc_stats_fast(&heap) : ENOSYS;
+		wlr_log(WLR_INFO, "census: libc-heap rc=%d system=%zu system_max=%zu inuse=%zu inuse_max=%zu", heap_rc, heap.current_system,
+				heap.max_system, heap.current_inuse, heap.max_inuse);
+	}
+	{   /* The console's page pool (vm.stats.vm): free pages falling toward zero while this process grows means the whole console runs out of memory,
+	     * not only this process (pre-freeze klogs showed "LOW FMEM" / "FMEM allocation timeout"). -1 = the kernel refused the name. */
+		static const char *const names[] = { "v_page_size", "v_page_count", "v_free_count", "v_inactive_count", "v_active_count",
+				"v_wire_count", "v_cache_count", "v_swappgsout", "v_swappgsin" };
+		char line[480];
+		size_t used = 0;
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && used < sizeof(line); i++) {
+			char name[48];
+			snprintf(name, sizeof(name), "vm.stats.vm.%s", names[i]);
+			union { uint32_t u32; uint64_t u64; } value = { .u64 = 0 };
+			size_t value_length = sizeof(value);
+			const int value_rc = sysctlbyname(name, &value, &value_length, NULL, 0);
+			const long long shown = value_rc ? -1LL : value_length == sizeof(uint32_t) ? (long long)value.u32 : (long long)value.u64;
+			const int n = snprintf(line + used, sizeof(line) - used, " %s=%lld", names[i] + 2, shown);
+			used += n > 0 ? (size_t)n : 0;
+		}
+		wlr_log(WLR_INFO, "census: vm-stats%s", line);
 	}
 #endif
 	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;

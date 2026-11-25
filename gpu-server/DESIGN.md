@@ -1417,3 +1417,15 @@ tracking `xfree_bytes` while census live stays flat), and the `GALLIUM_THREAD=0`
 Host proof (executed): `conformance/drawgrowth.py --mode hl --tc on --expect growth` PASS (the R45b behaviour: 382 B/draw cross-thread) and `--tc off --expect flat` PASS
 (0.3 B/draw); the same pair under `--xmodel` PASS/PASS (386 / 0.3 B/draw retained); `conformance/census_test.py` 16/16 mutants killed (5 new for the cross-thread counters);
 `common/ps5log/test/drain-test.py` PASS, 2/2 mutants (no drain: the writer blocks on an unread descriptor 2; blocking descriptor 2).
+
+Console result (R52 run 2, `r4s4r52-evidence/analysis-run2.md`): REFUTED.  With `GALLIUM_THREAD=0` in effect (libgallium queue threads 7 instead of 50-60) the map grew
+as with the threaded context (9,880 entries / 1.67 GB anonymous at ~307 s vs 9,893 / 1.68 GB at ~283 s); descriptor 2 was drained and the stall came anyway.
+`GALLIUM_THREAD=0` stays, for another reason: all five R45b compositor SIGSEGVs were in Zink under the threaded context's `tc_batch_execute`, so it removes that
+crash class (not yet observed over enough console time to call it proven).  The
+census of the executable's code holds 31.8 MB live and 33.7 MB of cross-thread frees over the session, so the ~1.08 GB of 64-256 KiB regions belong to the Mesa DSOs,
+Sony libraries or libc's own heap.  That run's installer embedded the production Mesa (the desktop target's containerised sub-make did not receive
+`VULKAN_LIBRARY`/`GALLIUM_LIBRARY`; fixed in `launcher/Makefile`, which now also refuses a mismatching embed), so Mesa sites were not counted; the R47c census stage
+has the same defect.  The stall itself: the virgl-lock holder and the compositor's main thread were both waiting in Sony libc's heap (`calloc`/`free` ->
+`sceLibcMspaceCalloc`/`sceLibcMspaceFree` -> libkernel mutex), the holder inside GLSL linking (`gl_nir_lower_optimize_varyings`, `st_finalize_program` ->
+`nir_sweep`) with `links=0` in the submit counters.  Census builds now also print `census: libc-heap` (Sony libc `malloc_stats_fast`: heap bytes held vs in use)
+and `census: vm-stats` (the console's `vm.stats.vm` page counts) every sample.

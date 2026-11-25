@@ -202,7 +202,9 @@ the installed destination and icon stay the same. The bundle embeds the
 compositor, `build/ps5/clients/ps5wl-demo.elf` (override with `DEMO=/absolute/path`),
 native RADV `libvulkan.so.1`, Mesa Zink's `libgallium-26.2.0.so`, `libEGL.so.1`
 and `libGL.so.1` (override each source with `VULKAN_LIBRARY`, `GALLIUM_LIBRARY`,
-`EGL_LIBRARY` or `GL_LIBRARY`). Pinned libepoxy is statically linked into the
+`EGL_LIBRARY` or `GL_LIBRARY`; `ps5wl-install-desktop.elf` forwards them to its
+containerised sub-make and fails, removing its outputs, when an embedded file
+differs from the requested one). Pinned libepoxy is statically linked into the
 compositor's gpud; its PS5 dispatch loads GL/EGL via absolute
 `/data/ps5wl/` paths, and Mesa's GL/EGL/Gallium DSOs carry the matching ELF
 RUNPATH for their RADV/Gallium dependencies. The installer stages and renames
