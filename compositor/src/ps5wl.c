@@ -2289,14 +2289,12 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 	ps5log("native Mesa GLthread disabled (mesa_glthread=false)");
-	/* No gallium threaded context (u_threaded_context) for gpud's Zink contexts.  vrend binds a context and fences every request, which
-	 * drains the threaded context (R45b crash stacks: st_api_make_current -> st_glFlush and tc_flush -> _tc_sync -> tc_batch_execute), so it
-	 * buys little overlap here.  What it costs: every buffer invalidation (a guest upload over a whole busy buffer: glBufferSubData /
-	 * glMapBufferRange, immediate-mode vertices, per-frame instance data) makes a fresh buffer resource (a cache-line-aligned zink_resource,
-	 * its object and VkBuffer) on the vrend worker that the driver thread frees: host rig (conformance/drawgrowth.py, Half-Life-shaped load)
-	 * ~380 bytes of cross-thread frees per draw with it, ~0.3 without it.  The console's compositor heap grew ~200 bytes per draw, never
-	 * returned, in the workloads that upload per draw (R45 Firefox, Half-Life, Steam Big Picture; not GTA III or Half-Life's menu) until
-	 * memory pressure stalled the console.  Mesa reads GALLIUM_THREAD at every context creation. */
+	/* No gallium threaded context (u_threaded_context) for gpud's Zink contexts.  It removes a crash class: all five R45b compositor SIGSEGVs
+	 * were in Zink under the threaded context's tc_batch_execute (zink_resource_memory_barrier / zink_update_barriers,
+	 * zink_resource_image_barrier_general, zink_blit, transfer_unmap).  vrend binds a context and fences every request, which drains the
+	 * threaded context anyway (tc_flush -> _tc_sync -> tc_batch_execute), so it buys little overlap here.  It is NOT the fix for the heap
+	 * growth: R52 run 2 grew the anonymous map as fast with it off (r4s4r52-evidence/analysis-run2.md).  Mesa reads GALLIUM_THREAD at every
+	 * context creation. */
 	if (setenv("GALLIUM_THREAD", "0", 1)) {
 		ps5log("cannot disable the native gallium threaded context errno=%d", errno);
 		return 1;
