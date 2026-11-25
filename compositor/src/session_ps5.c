@@ -22,6 +22,7 @@
 #if PS5WL_ALLOC_CENSUS
 #include "backend/ps5/alloc_site.h"
 #include "../../common/census/ps5wl_vmcensus.h"
+#include "../../common/ps5log/ps5log.h"
 #endif
 
 #include <errno.h>
@@ -1079,6 +1080,13 @@ static void host_memory_sample(void) {
 #if PS5WL_ALLOC_CENSUS
 	/* Allocation census (alloc_site.c): all session long, once per diagnostics sample; never printed from an allocation path. */
 	ps5wl_alloc_site_report();
+	{   /* what the descriptor-2 drain swallowed (ps5wl.c): Mesa/RADV stderr volume, which reached the console's descriptor 2 before */
+		uint64_t drained_bytes = 0, drained_lines = 0;
+		char drained_last[160];
+		ps5log_stderr_stats(&drained_bytes, &drained_lines, drained_last, sizeof(drained_last));
+		wlr_log(WLR_INFO, "census: stderr-drain bytes=%llu lines=%llu last=%s", (unsigned long long)drained_bytes,
+				(unsigned long long)drained_lines, drained_last);
+	}
 #endif
 	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
 	size_t length = sizeof(epoch);

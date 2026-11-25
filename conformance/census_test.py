@@ -29,6 +29,11 @@ MUTANTS = [
     ('exe: site is the wrapper itself (frame walk skipped)', 'compositor/src/backend/ps5/alloc_site.c', 'note_alloc(ptr, size, (uintptr_t)__builtin_frame_address(0));\n\treturn ptr;\n}\n__attribute__((noinline)) void *__wrap_calloc', 'note_alloc(ptr, size, 0);\n\treturn ptr;\n}\n__attribute__((noinline)) void *__wrap_calloc'),
     ('vmcensus: new entries not detected', 'common/census/ps5wl_vmcensus.c', 'if (have_prev && !was_present(e[i].start)) {', 'if (0) {'),
     ('vmcensus: adjacency of same-attribute neighbours misclassified', 'common/census/ps5wl_vmcensus.c', 'if (same) adjacent_same++; else adjacent_diff++;', 'adjacent_diff++;'),
+    ('core: cross-thread frees are not counted', 'common/census/ps5wl_census.c', 'if (TAG_OF(site) != thread_tag()) {', 'if (0) {'),
+    ('core: allocations are not tagged with their thread', 'common/census/ps5wl_census.c', 'const uint32_t key = (uint32_t)si | thread_tag() << 16;', 'const uint32_t key = (uint32_t)si;'),
+    ('core: a free releases the entry under its thread tag instead of its site', 'common/census/ps5wl_census.c', 'site_sub(&sites[SITE_OF(site)], usable, cls);', 'site_sub(&sites[TAG_OF(site) % SITES], usable, cls);'),
+    ('core: top-xfree ranks by total, not since the last report', 'common/census/ps5wl_census.c', 'xb > s->prev_xfree_bytes ? xb - s->prev_xfree_bytes : 0', 'xb'),
+    ('core: cross-thread frees are not counted per size class', 'common/census/ps5wl_census.c', 'atomic_fetch_add_explicit(&xclasses[class_of(usable)].n, 1, RELAXED);', ';'),
 ]
 
 def run(cmd, **kw):

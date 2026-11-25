@@ -2,6 +2,7 @@
  * (the PS5 SDK's emulated TLS allocates on first touch: a TLS access inside a malloc hook would recurse). */
 #include "ps5wl_census.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,9 +20,11 @@
 
 struct entry {
     uintptr_t ptr;      /* 0 = empty */
-    uint32_t site;
+    uint32_t site;      /* site index (low 16 bits) | the allocating thread's tag (high 16 bits) */
     uint32_t usable;
 };
+#define SITE_OF(v) ((v) & 0xffffu)
+#define TAG_OF(v) ((v) >> 16)
 
 struct shard {
     atomic_uint lock;
@@ -34,9 +37,10 @@ struct site {
     uint32_t kind;      /* 0 heap, 1 anonymous mmap */
     uintptr_t pcs[PS5WL_CENSUS_DEPTH];
     atomic_ullong live_n, live_bytes, alloc_n, alloc_bytes, free_n, free_bytes;
+    atomic_ullong xfree_n, xfree_bytes;   /* heap frees made by another thread than the one that allocated the block */
     atomic_uint cls_live[PS5WL_CENSUS_CLASSES];
     /* report thread only */
-    uint64_t prev_live_bytes, prev_alloc_n;
+    uint64_t prev_live_bytes, prev_alloc_n, prev_xfree_bytes;
 };
 
 struct seg {
@@ -59,10 +63,11 @@ static struct site sites[SITES];
 static struct seg segs[MAP_SEGS];
 static atomic_uint seg_lock;
 static struct class_counter classes[PS5WL_CENSUS_CLASSES];
+static struct class_counter xclasses[PS5WL_CENSUS_CLASSES];   /* cross-thread frees by size class (cumulative) */
 static struct mod modules[MAX_MODULES];
 static atomic_uint module_count, module_lock;
 static atomic_flag reporting = ATOMIC_FLAG_INIT;
-static atomic_ullong missed_lock, table_full, site_full, unmatched_free, replaced;
+static atomic_ullong missed_lock, table_full, site_full, unmatched_free, replaced, xfree_n, xfree_bytes;
 
 static inline uint64_t mix(uint64_t x)
 {
@@ -72,6 +77,13 @@ static inline uint64_t mix(uint64_t x)
     x *= 0xc4ceb9fe1a85ec53ull;
     x ^= x >> 33;
     return x;
+}
+
+/* 16-bit tag of the calling thread: pthread_self() reads the thread pointer (no allocation, no thread-local variable). Two threads may
+ * share a tag; a cross-thread free between them then counts as same-thread (an undercount, never an invented cross-thread free). */
+static inline uint32_t thread_tag(void)
+{
+    return (uint32_t)(mix((uint64_t)(uintptr_t)pthread_self()) >> 48);
 }
 
 static inline void cpu_pause(void)
@@ -173,7 +185,7 @@ static inline struct shard *shard_of(uintptr_t p, uint64_t *h)
 static void release_entry(uint32_t site, uint32_t usable)
 {
     const unsigned cls = class_of(usable);
-    site_sub(&sites[site], usable, cls);
+    site_sub(&sites[SITE_OF(site)], usable, cls);
     atomic_fetch_sub_explicit(&classes[cls].n, 1, RELAXED);
     atomic_fetch_sub_explicit(&classes[cls].bytes, usable, RELAXED);
 }
@@ -188,6 +200,7 @@ void ps5wl_census_alloc(const void *ptr, size_t usable, const uintptr_t pcs[PS5W
         return;
     }
     if (usable > 0xffffffffu) usable = 0xffffffffu;
+    const uint32_t key = (uint32_t)si | thread_tag() << 16;
     uint64_t h;
     struct shard *sh = shard_of(p, &h);
     if (!trylock(&sh->lock)) {
@@ -204,7 +217,7 @@ void ps5wl_census_alloc(const void *ptr, size_t usable, const uintptr_t pcs[PS5W
         for (unsigned n = 0; n < SLOTS_PER_SHARD; ++n, i = (i + 1) & mask) {
             if (sh->slots[i].ptr == p) {
                 old_site = sh->slots[i].site; old_usable = sh->slots[i].usable; had_old = 1;
-                sh->slots[i].site = (uint32_t)si; sh->slots[i].usable = (uint32_t)usable; placed = 1;
+                sh->slots[i].site = key; sh->slots[i].usable = (uint32_t)usable; placed = 1;
                 break;
             }
             if (!sh->slots[i].ptr) break;
@@ -213,11 +226,11 @@ void ps5wl_census_alloc(const void *ptr, size_t usable, const uintptr_t pcs[PS5W
         for (unsigned n = 0; n < SLOTS_PER_SHARD; ++n, i = (i + 1) & mask) {
             if (sh->slots[i].ptr == p) {
                 old_site = sh->slots[i].site; old_usable = sh->slots[i].usable; had_old = 1;
-                sh->slots[i].site = (uint32_t)si; sh->slots[i].usable = (uint32_t)usable; placed = 1;
+                sh->slots[i].site = key; sh->slots[i].usable = (uint32_t)usable; placed = 1;
                 break;
             }
             if (!sh->slots[i].ptr) {
-                sh->slots[i] = (struct entry){p, (uint32_t)si, (uint32_t)usable};
+                sh->slots[i] = (struct entry){p, key, (uint32_t)usable};
                 sh->count++;
                 placed = 1;
                 break;
@@ -280,6 +293,15 @@ void ps5wl_census_free(const void *ptr)
     if (!found) {
         atomic_fetch_add_explicit(&unmatched_free, 1, RELAXED);
         return;
+    }
+    if (TAG_OF(site) != thread_tag()) {
+        struct site *s = &sites[SITE_OF(site)];
+        atomic_fetch_add_explicit(&s->xfree_n, 1, RELAXED);
+        atomic_fetch_add_explicit(&s->xfree_bytes, usable, RELAXED);
+        atomic_fetch_add_explicit(&xfree_n, 1, RELAXED);
+        atomic_fetch_add_explicit(&xfree_bytes, usable, RELAXED);
+        atomic_fetch_add_explicit(&xclasses[class_of(usable)].n, 1, RELAXED);
+        atomic_fetch_add_explicit(&xclasses[class_of(usable)].bytes, usable, RELAXED);
     }
     release_entry(site, usable);
 }
@@ -499,10 +521,11 @@ static void emit_site(struct line_ctx *c, const char *what, unsigned rank, uint3
     if (best < PS5WL_CENSUS_CLASSES) w = snprintf(cls, sizeof(cls), "c%u:%u", best, bn);
     if (second < PS5WL_CENSUS_CLASSES && w > 0 && (size_t)w < sizeof(cls)) snprintf(cls + w, sizeof(cls) - (size_t)w, ",c%u:%u", second, sn);
     snprintf(line, sizeof(line),
-             "census: %s rank=%u kind=%s key=%llu live_n=%llu live_bytes=%llu alloc_n=%llu free_n=%llu classes=%s pc0=%s pc1=%s pc2=%s",
+             "census: %s rank=%u kind=%s key=%llu live_n=%llu live_bytes=%llu alloc_n=%llu free_n=%llu xfree_n=%llu xfree_bytes=%llu classes=%s pc0=%s pc1=%s pc2=%s",
              what, rank, s->kind ? "mmap" : "heap", (unsigned long long)key,
              (unsigned long long)atomic_load_explicit(&s->live_n, RELAXED), (unsigned long long)atomic_load_explicit(&s->live_bytes, RELAXED),
              (unsigned long long)atomic_load_explicit(&s->alloc_n, RELAXED), (unsigned long long)atomic_load_explicit(&s->free_n, RELAXED),
+             (unsigned long long)atomic_load_explicit(&s->xfree_n, RELAXED), (unsigned long long)atomic_load_explicit(&s->xfree_bytes, RELAXED),
              cls, p0, p1, p2);
     out(c, line);
 }
@@ -531,6 +554,8 @@ void ps5wl_census_totals(struct ps5wl_census_totals *t)
     t->site_full = atomic_load_explicit(&site_full, RELAXED);
     t->unmatched_free = atomic_load_explicit(&unmatched_free, RELAXED);
     t->replaced = atomic_load_explicit(&replaced, RELAXED);
+    t->xfree_n = atomic_load_explicit(&xfree_n, RELAXED);
+    t->xfree_bytes = atomic_load_explicit(&xfree_bytes, RELAXED);
 }
 
 int ps5wl_census_site_live(const uintptr_t pcs[PS5WL_CENSUS_DEPTH], int map, uint64_t *live_n, uint64_t *live_bytes, uint64_t *alloc_n, uint64_t *free_n)
@@ -554,10 +579,11 @@ unsigned ps5wl_census_report(ps5wl_census_emit_fn emit, void *ctx, ps5wl_census_
     if (!top_n) top_n = 1;
     if (atomic_flag_test_and_set_explicit(&reporting, memory_order_acquire)) return 0;
     struct line_ctx c = {emit, ctx, resolve, 0};
-    struct pick by_live[32], by_growth[32], by_churn[32];
+    struct pick by_live[32], by_growth[32], by_churn[32], by_xfree[32];
     memset(by_live, 0, sizeof(by_live));
     memset(by_growth, 0, sizeof(by_growth));
     memset(by_churn, 0, sizeof(by_churn));
+    memset(by_xfree, 0, sizeof(by_xfree));
     struct ps5wl_census_totals t;
     ps5wl_census_totals(&t);
     unsigned heap_entries = 0;
@@ -570,19 +596,22 @@ unsigned ps5wl_census_report(ps5wl_census_emit_fn emit, void *ctx, ps5wl_census_
         pick_insert(by_live, top_n, i, lb);
         pick_insert(by_growth, top_n, i, lb > s->prev_live_bytes ? lb - s->prev_live_bytes : 0);
         pick_insert(by_churn, top_n, i, an > s->prev_alloc_n ? an - s->prev_alloc_n : 0);
+        const uint64_t xb = atomic_load_explicit(&s->xfree_bytes, RELAXED);
+        pick_insert(by_xfree, top_n, i, xb > s->prev_xfree_bytes ? xb - s->prev_xfree_bytes : 0);
         s->prev_live_bytes = lb;
         s->prev_alloc_n = an;
+        s->prev_xfree_bytes = xb;
     }
     char line[1024];
     snprintf(line, sizeof(line),
              "census: totals heap_live_n=%llu heap_live_bytes=%llu heap_alloc_n=%llu heap_alloc_bytes=%llu heap_free_n=%llu heap_free_bytes=%llu "
              "map_live_n=%llu map_live_bytes=%llu sites=%llu/%u heap_entries=%u/%u missed_lock=%llu table_full=%llu site_full=%llu unmatched_free=%llu replaced=%llu "
-             "scope=hooked_callers_only(libc_internal_mmaps_invisible) bytes=malloc_usable_size",
+             "xfree_n=%llu xfree_bytes=%llu scope=hooked_callers_only(libc_internal_mmaps_invisible) bytes=malloc_usable_size",
              (unsigned long long)t.live_n, (unsigned long long)t.live_bytes, (unsigned long long)t.alloc_n, (unsigned long long)t.alloc_bytes,
              (unsigned long long)t.free_n, (unsigned long long)t.free_bytes, (unsigned long long)t.map_live_n, (unsigned long long)t.map_live_bytes,
              (unsigned long long)t.sites_used, SITES, heap_entries, SHARDS * SHARD_FULL_AT,
              (unsigned long long)t.missed_lock, (unsigned long long)t.table_full, (unsigned long long)t.site_full,
-             (unsigned long long)t.unmatched_free, (unsigned long long)t.replaced);
+             (unsigned long long)t.unmatched_free, (unsigned long long)t.replaced, (unsigned long long)t.xfree_n, (unsigned long long)t.xfree_bytes);
     out(&c, line);
     /* live size-class histogram: class k holds usable sizes in [2^(k-1), 2^k) */
     int w = snprintf(line, sizeof(line), "census: live-classes");
@@ -592,9 +621,20 @@ unsigned ps5wl_census_report(ps5wl_census_emit_fn emit, void *ctx, ps5wl_census_
         if (n > 0) w += snprintf(line + w, sizeof(line) - (size_t)w, " c%u=%lld/%lldK", k, n, b >> 10);
     }
     out(&c, line);
+    /* cross-thread frees by size class, cumulative: count/KiB per class (same classes as live-classes) */
+    w = snprintf(line, sizeof(line), "census: xfree-classes");
+    for (unsigned k = 0; k < PS5WL_CENSUS_CLASSES && (size_t)w < sizeof(line) - 64; ++k) {
+        const unsigned long long n = atomic_load_explicit(&xclasses[k].n, RELAXED);
+        const unsigned long long b = atomic_load_explicit(&xclasses[k].bytes, RELAXED);
+        if (n > 0) w += snprintf(line + w, sizeof(line) - (size_t)w, " c%u=%llu/%lluK", k, n, b >> 10);
+    }
+    out(&c, line);
     for (unsigned r = 0; r < top_n && by_live[r].key; ++r) emit_site(&c, "top-live", r + 1, by_live[r].site, by_live[r].key);
     for (unsigned r = 0; r < top_n && by_growth[r].key; ++r) emit_site(&c, "top-growth", r + 1, by_growth[r].site, by_growth[r].key);
     for (unsigned r = 0; r < top_n && by_churn[r].key; ++r) emit_site(&c, "top-churn", r + 1, by_churn[r].site, by_churn[r].key);
+    /* cross-thread frees since the previous report (bytes): an allocator that keeps a block freed by another thread for that thread
+     * retains these */
+    for (unsigned r = 0; r < top_n && by_xfree[r].key; ++r) emit_site(&c, "top-xfree", r + 1, by_xfree[r].site, by_xfree[r].key);
     const unsigned lines = c.lines;
     atomic_flag_clear_explicit(&reporting, memory_order_release);
     return lines;
@@ -606,9 +646,12 @@ void ps5wl_census_reset(void)
     memset(sites, 0, sizeof(sites));
     memset(segs, 0, sizeof(segs));
     memset(classes, 0, sizeof(classes));
+    memset(xclasses, 0, sizeof(xclasses));
     atomic_store(&missed_lock, 0);
     atomic_store(&table_full, 0);
     atomic_store(&site_full, 0);
     atomic_store(&unmatched_free, 0);
     atomic_store(&replaced, 0);
+    atomic_store(&xfree_n, 0);
+    atomic_store(&xfree_bytes, 0);
 }

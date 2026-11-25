@@ -39,14 +39,17 @@ typedef void (*ps5wl_census_emit_fn)(void *ctx, const char *line);
 /* Optional symbolizer: write "module+0xoffset" or a symbol name for pc into out; return nonzero when it did. Default: the module table. */
 typedef int (*ps5wl_census_resolve_fn)(void *ctx, uintptr_t pc, char *out, size_t out_size);
 
-/* One report: totals, size-class histogram, then the top `top_n` (<= 32) sites by live bytes, by growth since the previous report and by alloc
- * count since the previous report. Single reporter at a time (a concurrent call returns 0 without output). Returns the number of lines. */
+/* One report: totals, size-class histogram, then the top `top_n` (<= 32) sites by live bytes, by growth since the previous report, by alloc
+ * count since the previous report and by cross-thread freed bytes since the previous report (top-xfree: heap blocks freed by another thread
+ * than the one that allocated them; an allocator that keeps such a block in the freeing thread's cache never gives it back to the allocating
+ * thread). Single reporter at a time (a concurrent call returns 0 without output). Returns the number of lines. */
 unsigned ps5wl_census_report(ps5wl_census_emit_fn emit, void *ctx, ps5wl_census_resolve_fn resolve, unsigned top_n);
 
 struct ps5wl_census_totals {
     uint64_t live_n, live_bytes, alloc_n, alloc_bytes, free_n, free_bytes;
     uint64_t map_live_n, map_live_bytes;
     uint64_t missed_lock, table_full, site_full, unmatched_free, replaced, sites_used;
+    uint64_t xfree_n, xfree_bytes;
 };
 void ps5wl_census_totals(struct ps5wl_census_totals *out);
 /* Live count/bytes of the site that holds pcs (tests). Returns 0 when no such site. */

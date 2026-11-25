@@ -31,4 +31,11 @@ void ps5log_emergency_write(const char *message, size_t length);
  * only).  The persistent flight recorder (flight.h) installs them; NULL = none. */
 void ps5log_set_sinks(void (*line_sink)(const char *line, size_t length), void (*fatal_sink)(const char *message, size_t length));
 
+/* Make descriptor 2 an in-process, non-blocking pipe that a detached thread drains and discards, counting what it saw: nothing in this
+ * process can block on, or pour into, whatever descriptor 2 was (on the console nothing reads it; Mesa/RADV and the stderr mirror of
+ * ps5log() write there).  A writer that finds the pipe full loses its bytes instead of waiting.  `was` (may be NULL) receives one word
+ * describing the old descriptor 2 ("char rdev=0x..", "socket", "fifo", "file", "closed", ...).  0, or -1 with errno (fd 2 unchanged). */
+int ps5log_drain_stderr(char *was, size_t was_size);
+/* What the drain discarded so far: bytes, newline-terminated lines, and the latest complete line (NUL-terminated, cut to last_size - 1). */
+void ps5log_stderr_stats(uint64_t *bytes, uint64_t *lines, char *last, size_t last_size);
 #endif

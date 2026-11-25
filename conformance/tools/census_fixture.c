@@ -149,6 +149,51 @@ static void test_threads(void)
     CHECK(t.missed_lock == 0, "missed_lock=%llu (lock contention dropped events)", (unsigned long long)t.missed_lock);
     CHECK(t.live_n == 8000 && t.live_bytes == expect, "threads live n=%llu b=%llu want 8000/%llu", (unsigned long long)t.live_n, (unsigned long long)t.live_bytes, (unsigned long long)expect);
     CHECK(t.alloc_n == 8u * (100000u + 1000u) && t.free_n == 8u * 100000u, "alloc/free %llu/%llu", (unsigned long long)t.alloc_n, (unsigned long long)t.free_n);
+    CHECK(t.xfree_n == 0 && t.xfree_bytes == 0, "same-thread frees counted as cross-thread: xfree n=%llu b=%llu", (unsigned long long)t.xfree_n,
+          (unsigned long long)t.xfree_bytes);
+}
+
+/* Blocks allocated by this thread, 2000 of them freed by another thread (500 before a report, 1500 after it) and 1000 by this one: exactly the 2000
+ * are cross-thread frees; the report after the second batch ranks the site in top-xfree with the 1500 frees made since the previous report. */
+static uintptr_t xbase = 0x900000000ull;
+struct xrange { unsigned lo, hi; };
+static void *xfree_main(void *arg)
+{
+    const struct xrange *r = arg;
+    for (unsigned i = r->lo; i < r->hi; ++i) ps5wl_census_free((void *)(xbase + i * 128u));
+    return NULL;
+}
+
+static void test_cross_thread(void)
+{
+    ps5wl_census_reset();
+    const uintptr_t pcs[3] = {0x4440, 0x4441, 0x4442}, other[3] = {0x5550, 0x5551, 0x5552};
+    for (unsigned i = 0; i < 3000; ++i) ps5wl_census_alloc((void *)(xbase + i * 128u), 100, pcs);
+    for (unsigned i = 0; i < 50; ++i) ps5wl_census_alloc((void *)(xbase + 0x1000000u + i * 64u), 40, other);
+    pthread_t th;
+    struct xrange first = {0, 500}, second = {500, 2000};
+    pthread_create(&th, NULL, xfree_main, &first);
+    pthread_join(th, NULL);
+    nlines = 0;
+    ps5wl_census_report(emit, NULL, NULL, 4);      /* baseline: the next report's top-xfree counts from here */
+    pthread_create(&th, NULL, xfree_main, &second);
+    pthread_join(th, NULL);
+    for (unsigned i = 2000; i < 3000; ++i) ps5wl_census_free((void *)(xbase + i * 128u));
+    for (unsigned i = 0; i < 50; ++i) ps5wl_census_free((void *)(xbase + 0x1000000u + i * 64u));
+    struct ps5wl_census_totals t;
+    ps5wl_census_totals(&t);
+    CHECK(t.xfree_n == 2000 && t.xfree_bytes == 200000, "cross-thread frees n=%llu b=%llu want 2000/200000", (unsigned long long)t.xfree_n,
+          (unsigned long long)t.xfree_bytes);
+    CHECK(t.live_n == 0 && t.free_n == 3050, "after the frees live=%llu free=%llu", (unsigned long long)t.live_n, (unsigned long long)t.free_n);
+    nlines = 0;
+    ps5wl_census_report(emit, NULL, NULL, 4);
+    const char *x = find_line("top-xfree rank=1 ");
+    CHECK(x && field(x, "key=") == 150000 && field(x, "xfree_n=") == 2000 && strstr(x, "pc0=0x4440"), "top-xfree line: %s", x ? x : "(none)");
+    CHECK(!find_line("top-xfree rank=2 "), "a same-thread site in top-xfree: %s", find_line("top-xfree rank=2 ") ? find_line("top-xfree rank=2 ") : "");
+    const char *tot = find_line("census: totals");
+    CHECK(tot && field(tot, "xfree_n=") == 2000 && field(tot, "xfree_bytes=") == 200000, "totals line: %s", tot ? tot : "(none)");
+    const char *xc = find_line("census: xfree-classes");
+    CHECK(xc && strstr(xc, " c7=2000/195K") && !strstr(xc, " c6="), "xfree-classes line (100-byte blocks are class 7): %s", xc ? xc : "(none)");
 }
 
 static void test_glibc_agreement(void)
@@ -209,6 +254,7 @@ int main(void)
     test_maps();
     test_modules_and_walk();
     test_threads();
+    test_cross_thread();
     test_glibc_agreement();
     test_vmcensus();
     printf("CENSUS_FIXTURE %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);

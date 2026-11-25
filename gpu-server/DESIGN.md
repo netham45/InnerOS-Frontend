@@ -1386,3 +1386,34 @@ Host proof (all executed): `conformance/census_test.py` (exact-count fixture ove
 wrapper object, 11 mutants killed); `conformance/census_gpud_test.py` (real gpud under the canvas-style load with `conformance/pmem.py --census`: unmutated census growth
 0.00 MiB over the 8,000-transfer window and census live heap within 10 % of glibc's own in-use figure; the mutant that leaks the per-request buffer shows +5.7 MiB and its top
 site resolves to `payload_get`). `tools/census-readout.py` reads the host `census.log` and the console log alike.
+
+## P-MEM: the per-draw growth, the threaded context, cross-thread frees and descriptor 2 (2026-11-25)
+
+What the console shows (the user's sessions on the R45b installer, collector log `r4s4r45c-evidence/9530-native-compositor-R45c.log`, and R45): the compositor's anonymous
+map grows ~200 bytes per GL draw in the workloads that upload buffer data per draw (Half-Life in game: ~1 new <=256 KiB region, ~120 KB, per 600-draw
+`SUBMIT_CMD2`, ~110 MB per 15 s; Firefox `anim.html`: ~200-240 B/draw; Steam's webhelper start-up) and not in those that do not (Half-Life's menu, 60 fps of one draw:
+`anon_le256k_bytes` constant for 16 minutes; GTA III through Wine: 21 M draws, +1,500 entries). Shader compiles are absent from the growth windows (`shaders=0/0 links=0/0`).
+The multi-second stall regime started, in 10 sessions, when the compositor's anonymous + GPU direct memory reached 2.5-2.95 GB (`gpud pmem vm_map anon_bytes` +
+`budget direct_live`); sessions that stayed below ~2.2 GB had none (the mechanism behind that ceiling, page allocation waits under memory pressure, is inferred: the
+stalled submit thread sleeps in the kernel, not interruptible, with 3-55 ms CPU in 2-33 s).
+
+What the host rig shows (`conformance/drawgrowth.py`: real gpud, vrend over Zink over the RADV PS5 winsys host model, Mesa virgl client `conformance/tools/drawstorm.c`
+in Half-Life / WebRender / shader-variant shapes, the census with cross-thread frees): with glibc nothing grows per draw (live 0.9 B/draw), but every buffer invalidation
+(a guest upload over a whole busy buffer) makes the gallium threaded context (`u_threaded_context`, `tc_invalidate_buffer`) create a fresh pipe resource on the vrend worker
+(a cache-line aligned `zink_resource`, its `zink_resource_object` and a `VkBuffer`) that the driver thread frees: 0.67 cross-thread frees and 382 bytes per draw in the
+Half-Life shape, 92 % of everything allocated in the window.  With `GALLIUM_THREAD=0`: 0.005 and 0.3 bytes per draw, the same frame time (HL 2.23 vs 2.26 s per 180k draws;
+WebRender shape 99 vs 85 s), 30 % fewer allocations.  Under `conformance/tools/pmem_xthread_model.c` (an ASSUMED console allocator that never reuses a block freed by
+another thread) the same load keeps 386 B/draw with the threaded context and 0.3 B/draw without it.  Shader compiles are a second cross-thread churn: one new GLSL program
+costs ~540 KB of cross-thread frees (NIR's GC slabs freed by Zink's compile threads; ~120 KB with `ZINK_DEBUG=nobgc`, at 1.5x the compile time); program and variant
+caches themselves are bounded (live +0.3 B/draw once the 192 fixed-function variants exist).
+
+Changes: the compositor sets `GALLIUM_THREAD=0` with `mesa_glthread=false` (vrend binds a context and fences every request, which drains the threaded context anyway), and
+drains descriptor 2 in-process (`ps5log_drain_stderr`: a non-blocking pipe and a discarding thread; RADV's PS5 winsys prints up to two lines per sync-file export to stderr
+under its queue's sync lock, ps5log mirrors every line there, and nothing reads it on the console).  The census counts cross-thread frees (`xfree_n/xfree_bytes` in
+`census: totals`, per site in `top-xfree`, per size class in `census: xfree-classes`) and, in census builds, `census: stderr-drain bytes= lines= last=` per sample;
+`tools/census-readout.py` prints `d_anon / d_xfree`.  Whether the console's libc keeps cross-thread frees is NOT measured: the census run decides it (anonymous growth
+tracking `xfree_bytes` while census live stays flat), and the `GALLIUM_THREAD=0` run decides whether the per-draw growth stops.
+
+Host proof (executed): `conformance/drawgrowth.py --mode hl --tc on --expect growth` PASS (the R45b behaviour: 382 B/draw cross-thread) and `--tc off --expect flat` PASS
+(0.3 B/draw); the same pair under `--xmodel` PASS/PASS (386 / 0.3 B/draw retained); `conformance/census_test.py` 16/16 mutants killed (5 new for the cross-thread counters);
+`common/ps5log/test/drain-test.py` PASS, 2/2 mutants (no drain: the writer blocks on an unread descriptor 2; blocking descriptor 2).

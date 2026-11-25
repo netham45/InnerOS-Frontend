@@ -2233,6 +2233,15 @@ static int compositor_main(int argc, char *argv[]) {
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
 	if (flight_rc)
 		ps5log("flight recorder is OFF: /data/ps5wl/log/flight.bin errno=%d", flight_errno);
+	/* Descriptor 2 is inherited from the launcher and nothing reads it on the console, yet every ps5log() line is mirrored into it and Mesa/RADV
+	 * write there (the PS5 winsys prints up to two lines per sync-file export, under its queue's sync lock; one export per fenced submit in the
+	 * host rig's WebRender-shaped load): drain it in-process so no thread of this process can block on it or flood the device behind it (user
+	 * report: log volume alone can freeze the console).  The log stream and the flight recorder carry everything ps5log() emits. */
+	char stderr_was[64];
+	if (ps5log_drain_stderr(stderr_was, sizeof(stderr_was)))
+		ps5log("stderr drain failed errno=%d; descriptor 2 unchanged (%s)", errno, stderr_was);
+	else
+		ps5log("stderr drained in-process (descriptor 2 was %s)", stderr_was);
 #ifdef PS5WL_RADV_DEBUG
 	/* Build knob (GPU_RADV_DEBUG, default empty = untouched): RADV reads it when a Vulkan instance is created, which is after this. */
 	if (PS5WL_RADV_DEBUG[0] != '\0') {
@@ -2280,6 +2289,19 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 	ps5log("native Mesa GLthread disabled (mesa_glthread=false)");
+	/* No gallium threaded context (u_threaded_context) for gpud's Zink contexts.  vrend binds a context and fences every request, which
+	 * drains the threaded context (R45b crash stacks: st_api_make_current -> st_glFlush and tc_flush -> _tc_sync -> tc_batch_execute), so it
+	 * buys little overlap here.  What it costs: every buffer invalidation (a guest upload over a whole busy buffer: glBufferSubData /
+	 * glMapBufferRange, immediate-mode vertices, per-frame instance data) makes a fresh buffer resource (a cache-line-aligned zink_resource,
+	 * its object and VkBuffer) on the vrend worker that the driver thread frees: host rig (conformance/drawgrowth.py, Half-Life-shaped load)
+	 * ~380 bytes of cross-thread frees per draw with it, ~0.3 without it.  The console's compositor heap grew ~200 bytes per draw, never
+	 * returned, in the workloads that upload per draw (R45 Firefox, Half-Life, Steam Big Picture; not GTA III or Half-Life's menu) until
+	 * memory pressure stalled the console.  Mesa reads GALLIUM_THREAD at every context creation. */
+	if (setenv("GALLIUM_THREAD", "0", 1)) {
+		ps5log("cannot disable the native gallium threaded context errno=%d", errno);
+		return 1;
+	}
+	ps5log("native gallium threaded context disabled (GALLIUM_THREAD=0)");
 	if (configure_native_mesa_cache() < 0)
 		return 1;
 #endif

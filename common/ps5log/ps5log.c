@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <stdatomic.h>
@@ -283,4 +284,96 @@ void ps5log_emergency_write(const char *message, size_t length) {
 void ps5log_set_sinks(void (*line_sink)(const char *line, size_t length), void (*fatal_sink)(const char *message, size_t length)) {
     atomic_store_explicit(&fatal_sink_fn, fatal_sink, memory_order_release);
     atomic_store_explicit(&line_sink_fn, line_sink, memory_order_release);
+}
+
+/* ---- descriptor 2 drain ---- */
+static atomic_ullong drain_bytes, drain_lines;
+static pthread_mutex_t drain_lock = PTHREAD_MUTEX_INITIALIZER;
+static char drain_last[256];
+
+static void *drain_main(void *arg) {
+    const int rd = (int)(intptr_t)arg;
+    char buf[4096], line[sizeof(drain_last)];
+    size_t used = 0;
+    for (;;) {
+        ssize_t n = read(rd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        atomic_fetch_add_explicit(&drain_bytes, (unsigned long long)n, memory_order_relaxed);
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                line[used] = '\0';
+                atomic_fetch_add_explicit(&drain_lines, 1, memory_order_relaxed);
+                pthread_mutex_lock(&drain_lock);
+                memcpy(drain_last, line, used + 1);
+                pthread_mutex_unlock(&drain_lock);
+                used = 0;
+            } else if (used + 1 < sizeof(line)) {
+                line[used++] = buf[i];
+            }
+        }
+    }
+    close(rd);
+    return NULL;
+}
+
+int ps5log_drain_stderr(char *was, size_t was_size) {
+    struct stat st;
+    if (was && was_size) {
+        if (fstat(STDERR_FILENO, &st))
+            snprintf(was, was_size, "closed(errno=%d)", errno);
+        else if (S_ISCHR(st.st_mode))
+            snprintf(was, was_size, "char rdev=0x%llx", (unsigned long long)st.st_rdev);
+        else if (S_ISSOCK(st.st_mode))
+            snprintf(was, was_size, "socket");
+        else if (S_ISFIFO(st.st_mode))
+            snprintf(was, was_size, "fifo");
+        else if (S_ISREG(st.st_mode))
+            snprintf(was, was_size, "file size=%lld", (long long)st.st_size);
+        else
+            snprintf(was, was_size, "mode=0%o", (unsigned)st.st_mode);
+    }
+    int fds[2];
+    if (pipe(fds))
+        return -1;
+    (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    pthread_attr_t attr;
+    pthread_t thread;
+    int rc = pthread_attr_init(&attr);
+    if (!rc)
+        rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!rc)
+        rc = pthread_create(&thread, &attr, drain_main, (void *)(intptr_t)fds[0]);
+    if (!rc)
+        pthread_attr_destroy(&attr);
+    if (rc) {
+        close(fds[0]);
+        close(fds[1]);
+        errno = rc;
+        return -1;
+    }
+    fflush(stderr);
+    if (dup2(fds[1], STDERR_FILENO) < 0) {
+        int saved = errno;
+        close(fds[1]);              /* the drain thread sees EOF and exits */
+        errno = saved;
+        return -1;
+    }
+    close(fds[1]);
+    (void)nonblocking(STDERR_FILENO);
+    return 0;
+}
+
+void ps5log_stderr_stats(uint64_t *bytes, uint64_t *lines, char *last, size_t last_size) {
+    if (bytes)
+        *bytes = atomic_load_explicit(&drain_bytes, memory_order_relaxed);
+    if (lines)
+        *lines = atomic_load_explicit(&drain_lines, memory_order_relaxed);
+    if (last && last_size) {
+        pthread_mutex_lock(&drain_lock);
+        snprintf(last, last_size, "%s", drain_last);
+        pthread_mutex_unlock(&drain_lock);
+    }
 }
