@@ -278,6 +278,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   if (++b->composites == 1 || b->composites % (60 * 15) == 0)
    ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
     (unsigned long long)b->composites, buffer->index);
+  return true;
  }
  void *pixels; uint32_t format; size_t stride;
  if (!wlr_buffer_begin_data_ptr_access(s->buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,

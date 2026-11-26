@@ -84,15 +84,16 @@ diff -r a/src/amd/vulkan/radv_formats.c b/src/amd/vulkan/radv_formats.c
  #include "util/os_time.h"
  #include "util/u_atomic.h"
  
-@@ -68,8 +72,17 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+@@ -68,8 +72,18 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
     struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
 -   if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
 -                  : !radv_ps5_memory_alloc(size, alignment, window32, &bo->memory)) {
-+   /* Memory an application may export (VkExportMemoryAllocateInfo: RADV leaves RADEON_FLAG_NO_INTERPROCESS_SHARING off,
-+    * radv_device_memory.c) is a shared-memory object, the opaque fd of VK_KHR_external_memory_fd. Everything else is direct memory. */
-+   const bool exportable = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !window32 && !replayable;
++   /* Host-visible memory an application may export (VkExportMemoryAllocateInfo: RADV leaves RADEON_FLAG_NO_INTERPROCESS_SHARING off,
++    * radv_device_memory.c) is a shared-memory object, the opaque fd of VK_KHR_external_memory_fd (Venus host-visible memory). Device-local
++    * memory, including Zink's shareable/scanout images, stays direct memory as before. */
++   const bool exportable = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && (flags & RADEON_FLAG_CPU_ACCESS) && !window32 && !replayable;
 +   if (exportable) {
 +      if (!radv_ps5_memory_alloc_shared(size, alignment, &bo->memory)) {
 +         mesa_loge("radv/ps5: exportable allocation size=%" PRIu64 ": %s", size, radv_ps5_memory_error());

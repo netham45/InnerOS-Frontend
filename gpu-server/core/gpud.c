@@ -248,7 +248,8 @@ static void *fence_thread(void *arg)
 {
     struct context *c = arg;
     for (;;) {
-        struct pollfd fds[3] = { { c->wake_r, POLLIN, 0 }, { c->sock, POLLIN, 0 }, { c->stop_r, POLLIN, 0 } };
+        /* The context socket carries CREATE_RESOURCE replies (read by gpud_core_blob): watch it for hang-up only, never read it here. */
+        struct pollfd fds[3] = { { c->wake_r, POLLIN, 0 }, { c->sock, 0, 0 }, { c->stop_r, POLLIN, 0 } };
         if (poll(fds, 3, -1) < 0) { if (errno == EINTR) continue; break; }
         if (fds[2].revents) break;
         if (fds[0].revents & POLLIN) {
@@ -256,15 +257,11 @@ static void *fence_thread(void *arg)
             while (read(c->wake_r, drain, sizeof(drain)) > 0) {}
         }
         retire_ready(c, false);
-        if (fds[1].revents & (POLLHUP | POLLERR | POLLIN)) {
-            /* The server never sends on a context socket after INIT: readable or hung up means the host context is gone. */
-            char byte;
-            if (!(fds[1].revents & POLLIN) || recv(c->sock, &byte, 1, MSG_DONTWAIT) <= 0) {
-                if (!atomic_load(&stopping)) gpud_note("venus context %u lost: render server closed its socket", c->id);
-                c->lost = true;
-                retire_ready(c, true);
-                break;
-            }
+        if (fds[1].revents & (POLLHUP | POLLERR)) {
+            if (!atomic_load(&stopping)) gpud_note("venus context %u lost: render server closed its socket", c->id);
+            c->lost = true;
+            retire_ready(c, true);
+            break;
         }
     }
     return NULL;
@@ -475,7 +472,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uin
         pthread_mutex_lock(&cb_lock);
         entry->next = c->resources; c->resources = entry;
         pthread_mutex_unlock(&cb_lock);
-        if (!atomic_exchange(&first_blob, true)) gpud_note("venus first blob ctx=%u res=%u size=%llu", ctx, res, (unsigned long long)size);
+        if (!atomic_exchange(&first_blob, true)) gpud_note("venus first blob ctx=%u res=%u blob_id=%llu size=%llu flags=0x%x", ctx, res, (unsigned long long)blob, (unsigned long long)size, flags);
     }
     if (!ok) { if (fd >= 0) close(fd); fd = -1; free(entry); }
 out:
