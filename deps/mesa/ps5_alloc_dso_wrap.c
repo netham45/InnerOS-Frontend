@@ -1,0 +1,155 @@
+/* PS5 Mesa DSO allocator wrapper, linked into every shared Mesa link by
+ * deps/mesa/build.sh ps5 --driver=radv with --profile-dso-alloc and/or
+ * --process-alloc (each a separate prefix, never the production sysroot).
+ * Link-time --wrap sends the DSO's malloc family here (SDK dladdr does not
+ * resolve custom-loaded DSOs and __dlsym rejects RTLD_NEXT, so there is no
+ * runtime interposition); the executable entry points named below are strong
+ * UND symbols bound by the root loader from the matching payload's .dynsym.
+ *
+ * PS5WL_DSO_CENSUS=1 (--profile-dso-alloc): every successful operation is
+ * reported to ps5wl_alloc_site_dso_event with this wrapper's frame address;
+ * the compositor walks the frame-pointer chain from it (the profile build
+ * keeps frame pointers and disables sibling-call elimination), so the call
+ * site is the allocating Mesa/RADV/Zink function and its callers. Install
+ * beside a census compositor (-Dalloc_census=true).
+ *
+ * PS5WL_DSO_ROUTE=1 (--process-alloc): the heap functions are the payload's
+ * process allocator layer (ps5wl_malloc & co., gpu-server/alloc) instead of
+ * the SDK allocator, so the executable and the DSOs share one allocator and
+ * pointers cross freely between them (the layer routes free/realloc by
+ * address; libc and over-limit pointers still go to the SDK allocator).
+ * Install beside a -Dprocess_alloc=true compositor. mmap/munmap are wrapped
+ * only for the census.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/types.h>
+
+#if !defined(PS5WL_DSO_CENSUS) || !defined(PS5WL_DSO_ROUTE)
+#error "define PS5WL_DSO_CENSUS and PS5WL_DSO_ROUTE (0 or 1)"
+#endif
+#if !PS5WL_DSO_CENSUS && !PS5WL_DSO_ROUTE
+#error "the wrapper needs the census, the route, or both"
+#endif
+
+#if PS5WL_DSO_ROUTE
+extern void *ps5wl_malloc(size_t);
+extern void *ps5wl_calloc(size_t, size_t);
+extern void *ps5wl_realloc(void *, size_t);
+extern void ps5wl_free(void *);
+extern int ps5wl_posix_memalign(void **, size_t, size_t);
+extern void *ps5wl_aligned_alloc(size_t, size_t);
+extern void *ps5wl_memalign(size_t, size_t);
+extern size_t ps5wl_malloc_usable_size(void *);
+#define HEAP(name) ps5wl_##name
+#else
+extern void *__real_malloc(size_t);
+extern void *__real_calloc(size_t, size_t);
+extern void *__real_realloc(void *, size_t);
+extern void __real_free(void *);
+extern int __real_posix_memalign(void **, size_t, size_t);
+extern void *__real_aligned_alloc(size_t, size_t);
+extern void *__real_memalign(size_t, size_t);
+#define HEAP(name) __real_##name
+#endif
+
+#if PS5WL_DSO_CENSUS
+extern void ps5wl_alloc_site_dso_event(void *old_ptr, void *new_ptr, size_t size, uintptr_t frame, unsigned op, int flags);
+extern void ps5wl_alloc_site_dso_module(const void *ehdr);
+extern const char __ehdr_start;
+extern void *__real_mmap(void *, size_t, int, int, int, off_t);
+extern int __real_munmap(void *, size_t);
+
+#define FRAME ((uintptr_t)__builtin_frame_address(0))
+#define EVENT(old_ptr, new_ptr, size, op, flags) ps5wl_alloc_site_dso_event(old_ptr, new_ptr, size, FRAME, op, flags)
+
+__attribute__((constructor)) static void ps5wl_alloc_dso_register(void)
+{
+    ps5wl_alloc_site_dso_module(&__ehdr_start);
+}
+#else
+#define EVENT(old_ptr, new_ptr, size, op, flags) ((void)0)
+#endif
+
+__attribute__((noinline)) void *__wrap_malloc(size_t size)
+{
+    void *result = HEAP(malloc)(size);
+    if (result)
+        EVENT(NULL, result, size, 0, 0);
+    return result;
+}
+
+__attribute__((noinline)) void *__wrap_calloc(size_t count, size_t size)
+{
+    void *result = HEAP(calloc)(count, size);
+    if (result)
+        EVENT(NULL, result, count * size, 0, 0);
+    return result;
+}
+
+__attribute__((noinline)) void *__wrap_realloc(void *ptr, size_t size)
+{
+    void *result = HEAP(realloc)(ptr, size);
+    if (result || size == 0)
+        EVENT(ptr, result, size, 1, 0);
+    return result;
+}
+
+__attribute__((noinline)) void __wrap_free(void *ptr)
+{
+    if (ptr)
+        EVENT(ptr, NULL, 0, 2, 0);
+    HEAP(free)(ptr);
+}
+
+__attribute__((noinline)) int __wrap_posix_memalign(void **out, size_t alignment, size_t size)
+{
+    int rc = HEAP(posix_memalign)(out, alignment, size);
+    if (!rc)
+        EVENT(NULL, *out, size, 0, 0);
+    return rc;
+}
+
+__attribute__((noinline)) void *__wrap_aligned_alloc(size_t alignment, size_t size)
+{
+    void *result = HEAP(aligned_alloc)(alignment, size);
+    if (result)
+        EVENT(NULL, result, size, 0, 0);
+    return result;
+}
+
+__attribute__((noinline)) void *__wrap_memalign(size_t alignment, size_t size)
+{
+    void *result = HEAP(memalign)(alignment, size);
+    if (result)
+        EVENT(NULL, result, size, 0, 0);
+    return result;
+}
+
+#if PS5WL_DSO_ROUTE
+/* A DSO that asks for a block's size must ask the allocator that owns it. */
+size_t __wrap_malloc_usable_size(void *ptr)
+{
+    return ps5wl_malloc_usable_size(ptr);
+}
+#endif
+
+#if PS5WL_DSO_CENSUS
+__attribute__((noinline)) void *__wrap_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset)
+{
+    void *result = __real_mmap(addr, size, prot, flags, fd, offset);
+    if (result != MAP_FAILED && (flags & MAP_ANON))
+        EVENT(NULL, result, size, 3, flags);
+    return result;
+}
+
+__attribute__((noinline)) int __wrap_munmap(void *ptr, size_t size)
+{
+    int result = __real_munmap(ptr, size);
+    if (!result)
+        EVENT(ptr, NULL, size, 4, 0);
+    return result;
+}
+#endif

@@ -1,0 +1,187 @@
+Mesa 0030: ps5wl_radv_memory_by_device: per-RADV-device direct memory (VRAM/GTT domain bytes, live buffers, bytes by kind: 32-bit window /
+GPU-only / CPU-visible, allocations made, age, live GPU-only buffers by size) for the compositor's periodic host-memory line. Diagnostic only.
+--- a/src/amd/vulkan/vulkan_ps5.sym	2026-11-26 04:28:35.460435981 -0700
++++ b/src/amd/vulkan/vulkan_ps5.sym	2026-11-26 04:28:35.482435978 -0700
+@@ -5,6 +5,7 @@
+ 		dladdr;
+ 		ps5wl_radv_gpu_retire_state;
+ 		ps5wl_radv_memory_direct;
++		ps5wl_radv_memory_by_device;
+ 	local:
+ 		*;
+ };
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-11-26 04:28:35.460435981 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-11-26 04:51:47.627030035 -0700
+@@ -31,6 +31,15 @@
+  * never 0 and never reused. */
+ static uint64_t radv_ps5_next_obj_id;
+ 
++static unsigned
++radv_ps5_hist_bucket(uint64_t bytes)
++{
++   unsigned b = 0;
++   for (uint64_t v = bytes >> 15; v && b < 17; v >>= 1)
++      b++;
++   return b;
++}
++
+ static VkResult
+ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+                        enum radeon_bo_flag flags, unsigned priority, uint64_t replay_address,
+@@ -110,6 +119,15 @@
+    }
+ 
+    p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
++   p_atomic_inc(&ws->live_bos);
++   p_atomic_inc(&ws->allocs_total);
++   p_atomic_add(window32 ? &ws->bytes_32bit : (flags & RADEON_FLAG_NO_CPU_ACCESS) ? &ws->bytes_gpu_only : &ws->bytes_cpu,
++                bo->memory.bytes);
++   if (!window32 && (flags & RADEON_FLAG_NO_CPU_ACCESS)) {
++      const unsigned hb = radv_ps5_hist_bucket(bo->memory.bytes);
++      p_atomic_inc(&ws->gpu_only_hist[hb]);
++      p_atomic_add(&ws->gpu_only_hist_bytes[hb], bo->memory.bytes);
++   }
+    if (domain & RADEON_DOMAIN_VRAM)
+       p_atomic_add(&ws->allocated_vram, bo->memory.bytes);
+    else
+@@ -137,6 +155,15 @@
+       return;
+    }
+    p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bo->memory.bytes);
++   p_atomic_dec(&ws->live_bos);
++   p_atomic_add((bo->flags & RADEON_FLAG_32BIT) ? &ws->bytes_32bit
++                : (bo->flags & RADEON_FLAG_NO_CPU_ACCESS) ? &ws->bytes_gpu_only : &ws->bytes_cpu,
++                -(int64_t)bo->memory.bytes);
++   if (!(bo->flags & RADEON_FLAG_32BIT) && (bo->flags & RADEON_FLAG_NO_CPU_ACCESS)) {
++      const unsigned hb = radv_ps5_hist_bucket(bo->memory.bytes);
++      p_atomic_dec(&ws->gpu_only_hist[hb]);
++      p_atomic_add(&ws->gpu_only_hist_bytes[hb], -(int64_t)bo->memory.bytes);
++   }
+    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM)
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+    else
+@@ -241,6 +268,7 @@
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
+    p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
++   p_atomic_inc(&ws->live_bos);
+    p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
+    if (alloc_size)
+       *alloc_size = bo->memory.bytes;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-11-26 04:28:35.456769314 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-11-26 04:51:47.627030035 -0700
+@@ -17,6 +17,7 @@
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
++#include "util/simple_mtx.h"
+ #include "ac_linux_drm.h"
+ #include "sid.h"
+ 
+@@ -576,12 +577,63 @@
+    return pstate == RADEON_CTX_PSTATE_NONE ? 0 : -1;
+ }
+ 
++/* Live devices, for ps5wl_radv_memory_by_device. */
++#define RADV_PS5_MAX_DEVICES 32
++static simple_mtx_t radv_ps5_devices_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_winsys *radv_ps5_devices[RADV_PS5_MAX_DEVICES];
++
+ static void
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
++   simple_mtx_lock(&radv_ps5_devices_lock);
++   for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
++      if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)
++         radv_ps5_devices[i] = NULL;
++   simple_mtx_unlock(&radv_ps5_devices_lock);
+    free(rws);
+ }
+ 
++__attribute__((visibility("default"))) int
++ps5wl_radv_memory_by_device(char *out, size_t size)
++{
++   size_t used = 0;
++   int count = 0;
++   if (size)
++      out[0] = 0;
++   const uint64_t now_ms = os_time_get_nano() / 1000000;
++   simple_mtx_lock(&radv_ps5_devices_lock);
++   for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
++      const struct radv_ps5_winsys *const ws = radv_ps5_devices[i];
++      if (!ws)
++         continue;
++      count++;
++      if (used + 1 >= size)
++         continue;
++      const int n = snprintf(out + used, size - used, "%sdev%u[age=%llus] vram=%lluM gtt=%lluM bos=%llu win32=%lluM gpuonly=%lluM cpu=%lluM allocs=%llu", used ? " | " : "", i,
++                             (unsigned long long)((now_ms - ws->created_ms) / 1000),
++                             (unsigned long long)(p_atomic_read(&ws->allocated_vram) >> 20),
++                             (unsigned long long)(p_atomic_read(&ws->allocated_gtt) >> 20),
++                             (unsigned long long)p_atomic_read(&ws->live_bos),
++                             (unsigned long long)(p_atomic_read(&ws->bytes_32bit) >> 20),
++                             (unsigned long long)(p_atomic_read(&ws->bytes_gpu_only) >> 20),
++                             (unsigned long long)(p_atomic_read(&ws->bytes_cpu) >> 20),
++                             (unsigned long long)p_atomic_read(&ws->allocs_total));
++      if (n > 0)
++         used = MIN2(size - 1, used + (size_t)n);
++      for (unsigned b = 0; b < 18 && used + 1 < size; b++) {
++         const uint32_t count = p_atomic_read(&ws->gpu_only_hist[b]);
++         if (!count)
++            continue;
++         const int m = snprintf(out + used, size - used, " %lluK:%u/%lluM", (unsigned long long)(16u << b), count,
++                                (unsigned long long)(p_atomic_read(&ws->gpu_only_hist_bytes[b]) >> 20));
++         if (m > 0)
++            used = MIN2(size - 1, used + (size_t)m);
++      }
++   }
++   simple_mtx_unlock(&radv_ps5_devices_lock);
++   return count;
++}
++
+ static int
+ radv_ps5_winsys_get_fd(struct radeon_winsys *rws)
+ {
+@@ -623,6 +675,15 @@
+    ws->debug_flags = debug_flags;
+    ws->perftest_flags = perftest_flags;
+    ws->queue = queue;
++   ws->created_ms = os_time_get_nano() / 1000000;
++   simple_mtx_lock(&radv_ps5_devices_lock);
++   for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
++      if (!radv_ps5_devices[i]) {
++         radv_ps5_devices[i] = ws;
++         break;
++      }
++   }
++   simple_mtx_unlock(&radv_ps5_devices_lock);
+ 
+    ws->base.destroy = radv_ps5_winsys_destroy;
+    ws->base.query_value = radv_ps5_winsys_query_value;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-11-26 04:28:35.456769314 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-11-26 04:51:47.627030035 -0700
+@@ -83,6 +83,13 @@
+ 
+    uint64_t allocated_vram;
+    uint64_t allocated_gtt;
++   uint64_t live_bos;
++   /* Live bytes by kind: 32-bit window (shader arenas, descriptors), GPU-only (images), CPU-visible; allocations made. */
++   uint64_t bytes_32bit, bytes_gpu_only, bytes_cpu, allocs_total;
++   /* Live GPU-only buffers by size: [i] counts sizes in [2^(i+14), 2^(i+15)) bytes (16 KiB .. 2 GiB+). */
++   uint32_t gpu_only_hist[18];
++   uint64_t gpu_only_hist_bytes[18];
++   uint64_t created_ms; /* creation time: tells the compositor, gpud Zink and Venus devices apart */
+ };
+ 
+ static inline struct radv_ps5_winsys *
+@@ -186,6 +193,10 @@
+  * sticky for the life of the process. Exported (vulkan_ps5.sym). */
+ __attribute__((visibility("default"))) int ps5wl_radv_gpu_retire_state(void);
+ 
++/* One line per live RADV device in this process: age, direct bytes (VRAM domain and GTT domain) and live buffers. Writes at most
++ * size bytes (NUL-terminated); returns the number of devices. Exported (vulkan_ps5.sym). */
++__attribute__((visibility("default"))) int ps5wl_radv_memory_by_device(char *out, size_t size);
++
+ /* The direct memory behind a VkDeviceMemory (physical address, byte size): 0, or -1 when it has none. Exported (vulkan_ps5.sym). */
+ __attribute__((visibility("default"))) int ps5wl_radv_memory_direct(VkDeviceMemory handle, uint64_t *physical, uint64_t *size);
+ 

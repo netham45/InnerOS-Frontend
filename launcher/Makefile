@@ -8,7 +8,7 @@ GALLIUM_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libgallium-26.2.0.so
 DIAGNOSTIC_SECONDS ?= 75
 DESKTOP_SESSION ?= 0
 GPU_VIRGL ?= 1
-GPU_HOST3D ?= 0
+GPU_HOST3D ?= 1
 SSH_FORWARD ?= 1
 GPU_TEST_ROOT ?= 1
 GPU_TEST_ROOT_IMAGE ?= /data/lkl/gputest3-root.img
@@ -19,8 +19,9 @@ GPU_DRAW_SECTIONS ?= 0
 GPU_LOG_FWD ?= 0
 GPU_RADV_DEBUG ?=
 GPU_CAPTURE ?= 0
-ZC_TRACE ?= 1
-DISPLAY_PIPE ?= 1
+ZC_TRACE ?= 0
+DISPLAY_PIPE ?= 0
+ALLOC_CENSUS ?= 0
 MESA_CACHE_STATS ?= 0
 POWER_TRACE ?= 0
 FLIP_TIMING ?= 0
@@ -118,7 +119,7 @@ ps5wl-install-desktop.elf:
 		echo "desktop adaptive donor needs 2..12 GiB target and at least 192 MiB reserved" >&2; exit 2; \
 	fi; \
 	echo "desktop RAM: donate $$donate MiB as 1 GiB extents, BOOT $$boot MiB, reserve $$reserve MiB"; \
-	PS5WL_RADV_DEBUG='$(GPU_RADV_DEBUG)' PS5WL_ZC_TRACE=$$( [ '$(ZC_TRACE)' = 1 ] && echo true || echo false ) PS5WL_DISPLAY_PIPE=$$( [ '$(DISPLAY_PIPE)' = 1 ] && echo true || echo false ) PS5WL_LOG_VERBOSE=$$( [ '$(GPU_LOG_VERBOSE)' = 1 ] && echo true || echo false ) PS5WL_MESA_CACHE_STATS=$$( [ '$(MESA_CACHE_STATS)' = 1 ] && echo true || echo false ) PS5WL_POWER_TRACE=$$( [ '$(POWER_TRACE)' = 1 ] && echo true || echo false ) PS5WL_FLIP_TIMING=$$( [ '$(FLIP_TIMING)' = 1 ] && echo true || echo false ) PS5WL_IDLE_FLIP_LEAD_US=$(IDLE_FLIP_LEAD_US) PS5WL_INPUT_CORRELATION=$$( [ '$(INPUT_CORRELATION)' = 1 ] && echo true || echo false ) PS5WL_GPUD_HOST3D=$(GPU_HOST3D) PS5WL_GPUD_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) PS5WL_GPUD_PHASE_HIST=$(GPU_PHASE_HIST) PS5WL_GPUD_DRAW_SECTIONS=$(GPU_DRAW_SECTIONS) PS5WL_GPUD_LOG_FWD=$(GPU_LOG_FWD) PS5WL_GPUD_CAPTURE=$(GPU_CAPTURE) PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
+	PS5WL_RADV_DEBUG='$(GPU_RADV_DEBUG)' PS5WL_ZC_TRACE=$$( [ '$(ZC_TRACE)' = 1 ] && echo true || echo false ) PS5WL_DISPLAY_PIPE=$$( [ '$(DISPLAY_PIPE)' = 1 ] && echo true || echo false ) PS5WL_ALLOC_CENSUS=$$( [ '$(ALLOC_CENSUS)' = 1 ] && echo true || echo false ) PS5WL_LOG_VERBOSE=$$( [ '$(GPU_LOG_VERBOSE)' = 1 ] && echo true || echo false ) PS5WL_MESA_CACHE_STATS=$$( [ '$(MESA_CACHE_STATS)' = 1 ] && echo true || echo false ) PS5WL_POWER_TRACE=$$( [ '$(POWER_TRACE)' = 1 ] && echo true || echo false ) PS5WL_FLIP_TIMING=$$( [ '$(FLIP_TIMING)' = 1 ] && echo true || echo false ) PS5WL_IDLE_FLIP_LEAD_US=$(IDLE_FLIP_LEAD_US) PS5WL_INPUT_CORRELATION=$$( [ '$(INPUT_CORRELATION)' = 1 ] && echo true || echo false ) PS5WL_GPUD_HOST3D=$(GPU_HOST3D) PS5WL_GPUD_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) PS5WL_GPUD_PHASE_HIST=$(GPU_PHASE_HIST) PS5WL_GPUD_DRAW_SECTIONS=$(GPU_DRAW_SECTIONS) PS5WL_GPUD_LOG_FWD=$(GPU_LOG_FWD) PS5WL_GPUD_CAPTURE=$(GPU_CAPTURE) PS5WL_SESSION=true PS5WL_DONATE_MIB=$$donate PS5WL_DONATE_EXTENT_MIB=1024 PS5WL_BOOT_RESERVE_MIB=$$reserve PS5WL_DONATE_ADAPTIVE=$$( [ '$(DESKTOP_ADAPTIVE)' = 1 ] && echo true || echo false ) $(REPO)/compositor/build.sh ps5; \
 	$(REPO)/env/run $(MAKE) -C $(CURDIR) ps5wl-install.elf DESKTOP_SESSION=1 SCRIPTED_INPUT=$(SCRIPTED_INPUT) INSTALL_STARTUP_TRACE=$(INSTALL_STARTUP_TRACE) GPU_VIRGL=$(GPU_VIRGL) GPU_HOST3D=$(GPU_HOST3D) GPU_LOG_VERBOSE=$(GPU_LOG_VERBOSE) GPU_SUBMIT_PC_PROFILE=$(GPU_SUBMIT_PC_PROFILE) GPU_PHASE_HIST=$(GPU_PHASE_HIST) GPU_DRAW_SECTIONS=$(GPU_DRAW_SECTIONS) GPU_LOG_FWD=$(GPU_LOG_FWD) GPU_CAPTURE=$(GPU_CAPTURE) ZC_TRACE=$(ZC_TRACE) DISPLAY_PIPE=$(DISPLAY_PIPE) GPU_RADV_DEBUG='$(GPU_RADV_DEBUG)' SSH_FORWARD=$(SSH_FORWARD) GPU_TEST_ROOT=$(GPU_TEST_ROOT) GPU_TEST_ROOT_IMAGE=$(GPU_TEST_ROOT_IMAGE) INPUT_CORRELATION=$(INPUT_CORRELATION) DEMO=$(DEMO) VULKAN_LIBRARY=$(VULKAN_LIBRARY) EGL_LIBRARY=$(EGL_LIBRARY) GL_LIBRARY=$(GL_LIBRARY) GALLIUM_LIBRARY=$(GALLIUM_LIBRARY) PAYLOAD=$(REPO)/build/ps5/compositor-session/ps5wl; \
 	cp ps5wl-install.elf $@
 	@# The sub-make runs in the container, where only explicit arguments arrive: refuse an installer that embeds other files than requested.

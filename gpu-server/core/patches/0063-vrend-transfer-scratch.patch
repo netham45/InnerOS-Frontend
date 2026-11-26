@@ -1,0 +1,153 @@
+vrend 0063: one reusable scratch buffer (grown to the largest request, up to 16 MiB) for the transfer paths that repacked through a malloc'd
+temporary per transfer. Each such malloc/free of 64 KiB and up became an anonymous region the console's C library kept; per-transfer churn grew the
+process without bound. Restored from main 6189d88 without the P-MEM counters.
+--- a/src/vrend/vrend_renderer.c	2026-11-26 04:40:15.421089520 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-26 04:40:15.446756184 -0700
+@@ -77,6 +77,67 @@
+ #include <dxgi1_2.h>
+ #endif
+ 
++/* Scratch for the transfer paths that repack through a temporary buffer (an upload whose guest backing is scattered over several
++ * iovs, a compressed or BGRA upload, a read-back into scattered backing, the whole-texture read-back, the copy fallback). Every such
++ * transfer used to malloc a buffer the size of the transfer and free it on return: on the console each request of 64 KiB and up
++ * became an anonymous region of its own that the C library kept (R43t: ~0.2 new regions per transfer/submit, never returned).
++ * Transfers run one at a time under the embedder's lock, so one buffer serves them all: it grows to the largest request up to
++ * VREND_SCRATCH_KEEP, is lent to one transfer at a time (a request while it is lent, or one larger than the limit, is an ordinary
++ * malloc) and is freed when a context is destroyed and with the renderer. */
++#define VREND_SCRATCH_KEEP ((size_t)16 << 20)   /* the largest request the socket path carries (MAX_WORDS * 4); in-place uploads above it are one-off mallocs */
++#define VREND_SCRATCH_GRANULE ((size_t)64 << 10)
++static struct {
++   void *buf;
++   size_t cap;
++   int busy;
++} vrend_scratch;
++
++static void *vrend_scratch_get(size_t bytes)
++{
++   if (bytes <= VREND_SCRATCH_KEEP && !__atomic_exchange_n(&vrend_scratch.busy, 1, __ATOMIC_ACQUIRE)) {
++      if (vrend_scratch.cap < bytes) {
++         const size_t cap = (bytes + VREND_SCRATCH_GRANULE - 1) & ~(VREND_SCRATCH_GRANULE - 1);
++         void *grown = malloc(cap);
++         if (!grown) {
++            __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
++            return NULL;
++         }
++         if (vrend_scratch.buf) {
++            free(vrend_scratch.buf);
++         }
++         vrend_scratch.buf = grown;
++         vrend_scratch.cap = cap;
++      }
++      return vrend_scratch.buf;
++   }
++   void *one = malloc(bytes);
++   return one;
++}
++
++static void vrend_scratch_put(void *p)
++{
++   if (!p)
++      return;
++   if (p == vrend_scratch.buf) {
++      __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
++      return;
++   }
++   free(p);
++}
++
++static void vrend_scratch_trim(void)
++{
++   if (__atomic_exchange_n(&vrend_scratch.busy, 1, __ATOMIC_ACQUIRE))
++      return;
++   if (vrend_scratch.buf) {
++      free(vrend_scratch.buf);
++      vrend_scratch.buf = NULL;
++      vrend_scratch.cap = 0;
++   }
++   __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
++}
++
++
+ /*
+  * VIRTGPU_DRM_CAPSET_VIRGL has version 0 and 1, but they are both
+  * virgl_caps_v1 and are exactly the same.
+@@ -7947,6 +8008,7 @@
+    _mesa_hash_table_destroy(ctx->active_markers, destroy_active_markers_entry);
+ #endif
+ 
++   vrend_scratch_trim();
+    FREE(ctx);
+ 
+    if (!switch_0 && cur)
+@@ -9324,7 +9386,7 @@
+             return EINVAL;
+          }
+ 
+-         data = malloc(send_size);
++         data = vrend_scratch_get(send_size);
+          if (!data) {
+             virgl_error("Memory allocation failed for %"PRIu64"\n", send_size);
+             return ENOMEM;
+@@ -9523,7 +9585,7 @@
+       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+ 
+       if (need_temp)
+-         free(data);
++         vrend_scratch_put(data);
+    }
+    return 0;
+ }
+@@ -9570,7 +9632,7 @@
+       send_offset = util_format_get_nblocks(res->base.format, u_minify(res->base.width0, info->level), u_minify(res->base.height0, info->level)) * util_format_get_blocksize(res->base.format) * info->box->z;
+    }
+ 
+-   data = malloc(tex_size);
++   data = vrend_scratch_get(tex_size);
+    if (!data)
+       return ENOMEM;
+ 
+@@ -9619,7 +9681,7 @@
+    write_transfer_data(&res->base, iov, num_iovs, data + send_offset,
+                        info->stride, info->box, info->level, info->offset,
+                        false);
+-   free(data);
++   vrend_scratch_put(data);
+    return 0;
+ }
+ 
+@@ -9755,7 +9817,7 @@
+          return EINVAL;
+       }
+ 
+-      data = malloc(send_size);
++      data = vrend_scratch_get(send_size);
+       if (!data) {
+          virgl_error("Memory allocation failed for %"PRIu64"\n", send_size);
+          return ENOMEM;
+@@ -9839,7 +9901,7 @@
+       write_transfer_data(&res->base, iov, num_iovs, data,
+                           info->stride, info->box, info->level, info->offset,
+                           separate_invert);
+-      free(data);
++      vrend_scratch_put(data);
+    }
+ 
+    glBindFramebuffer(GL_FRAMEBUFFER, old_fbo);
+@@ -10391,7 +10453,7 @@
+                 util_format_get_blocksize(src_res->base.format);
+    total_size = slice_size * vrend_get_texture_depth(src_res, src_level);
+ 
+-   tptr = malloc(total_size);
++   tptr = vrend_scratch_get(total_size);
+    if (!tptr)
+       return;
+ 
+@@ -10537,7 +10599,7 @@
+ 
+ cleanup:
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+-   free(tptr);
++   vrend_scratch_put(tptr);
+    glBindTexture(dst_res->target, 0);
+ }
+ 

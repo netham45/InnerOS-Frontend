@@ -1,0 +1,22 @@
+Mesa 0035: after a linked program's metadata is written to the shader cache, its stages' driver blobs (a second serialized copy of each
+stage's NIR) are freed instead of kept for the program's life; a program binary query serializes them again.
+--- a/src/compiler/glsl/shader_cache.cpp	2026-11-26 05:32:46.403505382 -0700
++++ b/src/compiler/glsl/shader_cache.cpp	2026-11-26 05:32:46.429172047 -0700
+@@ -128,6 +128,17 @@
+    disk_cache_put(cache, prog->data->blake3, metadata.data, metadata.size,
+                   &cache_item_metadata);
+ 
++   /* PS5: the cache has its own copy now. Each stage's driver blob (a second serialized copy of its NIR) would otherwise stay
++    * allocated for the program's whole life; a program binary query serializes it again on demand (ShaderCacheSerializeDriverBlob). */
++   for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
++      struct gl_linked_shader *sh = prog->_LinkedShaders[i];
++      if (sh && sh->Program->driver_cache_blob) {
++         ralloc_free(sh->Program->driver_cache_blob);
++         sh->Program->driver_cache_blob = NULL;
++         sh->Program->driver_cache_blob_size = 0;
++      }
++   }
++
+    char blake3_buf[BLAKE3_HEX_LEN];
+    if (ctx->_Shader->Flags & GLSL_CACHE_INFO) {
+       _mesa_blake3_format(blake3_buf, prog->data->blake3);

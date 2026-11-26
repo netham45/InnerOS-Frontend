@@ -48,3 +48,5 @@ option('display_pipe', type: 'boolean', value: false,
        description: 'Opt-in guest present -> done -> flip latency instrumentation of the compositor share (per-frame stage stamps keyed by the zero-copy present seq, log2-us histograms, a 32-frame ring, shm route, guest cursor legs, main-loop figures), printed as `display-pipe ...` lines every 15 s; compiled out by default')
 option('radv_debug', type: 'string', value: '',
   description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (gpud/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')
+option('alloc_census', type: 'boolean', value: false,
+  description: 'PS5 diagnostic: allocation census (every malloc/mmap of the executable by call site, live bytes per site) and Sony libc heap totals in the 15 s diagnostics dump; off by default')

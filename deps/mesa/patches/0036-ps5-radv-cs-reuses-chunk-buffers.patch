@@ -1,0 +1,78 @@
+Mesa 0036: the PS5 RADV command stream keeps the buffers of a recording's finished chunks and reuses them for the next recording,
+instead of malloc'ing and freeing them on every recording (80 KiB to 1 MiB each, every frame: regions the console's C library keeps).
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-11-26 05:34:57.717658623 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-11-26 05:35:05.410324292 -0700
+@@ -45,7 +45,21 @@
+ static bool
+ radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw)
+ {
+-   uint32_t *const words = malloc((size_t)max_dw * sizeof(uint32_t));
++   uint32_t *words = NULL;
++   /* the smallest spare buffer that holds max_dw */
++   struct radv_ps5_cs_chunk *best = NULL;
++   util_dynarray_foreach (&cs->spare, struct radv_ps5_cs_chunk, spare) {
++      if (spare->max_dw >= max_dw && (!best || spare->max_dw < best->max_dw))
++         best = spare;
++   }
++   if (best) {
++      words = best->words;
++      max_dw = best->max_dw;
++      *best = util_dynarray_top(&cs->spare, struct radv_ps5_cs_chunk);
++      (void)util_dynarray_pop(&cs->spare, struct radv_ps5_cs_chunk);
++   } else {
++      words = malloc((size_t)max_dw * sizeof(uint32_t));
++   }
+    if (!words)
+       return false;
+    cs->base.buf = words;
+@@ -66,6 +80,7 @@
+    cs->is_secondary = is_secondary;
+    cs->status = VK_SUCCESS;
+    util_dynarray_init(&cs->chunks, NULL);
++   util_dynarray_init(&cs->spare, NULL);
+    if (!radv_ps5_cs_alloc(cs, RADV_PS5_CS_INITIAL_DW)) {
+       free(cs);
+       return NULL;
+@@ -73,11 +88,17 @@
+    return &cs->base;
+ }
+ 
++/* The finished chunks' buffers go to the spare list for the next recording (they are not freed). */
+ static void
+ radv_ps5_cs_free_chunks(struct radv_ps5_cs *cs)
+ {
+-   util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk)
+-      free(chunk->words);
++   util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
++      struct radv_ps5_cs_chunk *const spare = util_dynarray_grow(&cs->spare, struct radv_ps5_cs_chunk, 1);
++      if (spare)
++         *spare = (struct radv_ps5_cs_chunk){.words = chunk->words, .max_dw = chunk->max_dw};
++      else
++         free(chunk->words);
++   }
+    util_dynarray_clear(&cs->chunks);
+    cs->words_in_chunks = 0;
+ }
+@@ -87,6 +108,9 @@
+ {
+    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+    radv_ps5_cs_free_chunks(cs);
++   util_dynarray_foreach (&cs->spare, struct radv_ps5_cs_chunk, spare)
++      free(spare->words);
++   util_dynarray_fini(&cs->spare);
+    util_dynarray_fini(&cs->chunks);
+    free(cs->base.buf);
+    free(cs);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-11-26 05:34:57.717658623 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-11-26 05:34:57.735991954 -0700
+@@ -141,6 +141,10 @@
+    VkResult status;
+    /* Finished chunks, oldest first; the current one is base.buf. */
+    struct util_dynarray chunks;
++   /* Word buffers of earlier recordings (struct radv_ps5_cs_chunk, cdw unused), reused by the next ones: a command buffer recorded
++    * every frame must not malloc and free its chunks every frame (each of them 80 KiB to 1 MiB, regions the console's C library
++    * keeps). Freed with the command stream. */
++   struct util_dynarray spare;
+    uint32_t words_in_chunks;
+    /* The current chunk starts at a split, and where in the stream the last
+     * split (or the start) is. */

@@ -1,0 +1,53 @@
+vrend 0068: zero the blit program cache key (prog_key_to_uint64 left the upper union bytes uninitialised, so every blit missed blit_programs and linked a new, never-freed GLSL program).
+--- a/src/vrend/vrend_blitter.c	2026-11-26 06:16:29.546377604 -0700
++++ b/src/vrend/vrend_blitter.c	2026-11-26 06:16:29.560777606 -0700
+@@ -119,6 +119,7 @@
+       struct blit_prog_key prog_key;
+       uint64_t u;
+    } pu;
++   pu.u = 0;
+    pu.prog_key = prog_key;
+    return pu.u;
+ }
+@@ -369,12 +370,12 @@
+ 
+ static GLuint blit_get_frag_tex_writedepth(struct vrend_blitter_ctx *blit_ctx, enum pipe_texture_target pipe_tex_target, unsigned nr_samples)
+ {
+-   struct blit_prog_key key = {
+-         .is_color = false,
+-         .is_msaa = nr_samples > 1,
+-         .num_samples = nr_samples,
+-         .pipe_tex_target = pipe_tex_target,
+-      };
++   struct blit_prog_key key;
++   memset(&key, 0, sizeof(key));
++   key.is_color = false;
++   key.is_msaa = nr_samples > 1;
++   key.num_samples = nr_samples;
++   key.pipe_tex_target = pipe_tex_target;
+ 
+       void *shader = _mesa_hash_table_u64_search(blit_ctx->blit_programs, prog_key_to_uint64(key));
+       GLuint prog_id;
+@@ -410,14 +411,14 @@
+       }
+    }
+ 
+-   struct blit_prog_key key = {
+-      .is_color = true,
+-      .is_msaa = nr_samples > 1,
+-      .manual_srgb_decode = has_bit(flags, BLIT_MANUAL_SRGB_DECODE),
+-      .manual_srgb_encode = has_bit(flags, BLIT_MANUAL_SRGB_ENCODE),
+-      .num_samples = nr_samples,
+-      .pipe_tex_target  = pipe_tex_target
+-   };
++   struct blit_prog_key key;
++   memset(&key, 0, sizeof(key));
++   key.is_color = true;
++   key.is_msaa = nr_samples > 1;
++   key.manual_srgb_decode = has_bit(flags, BLIT_MANUAL_SRGB_DECODE);
++   key.manual_srgb_encode = has_bit(flags, BLIT_MANUAL_SRGB_ENCODE);
++   key.num_samples = nr_samples;
++   key.pipe_tex_target = pipe_tex_target;
+ 
+    key.texcol.src_format = src_entry->format;
+    key.texcol.has_swizzle = needs_swizzle;

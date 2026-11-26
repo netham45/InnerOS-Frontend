@@ -34,6 +34,7 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_PROFILE=' + (get_option('profile') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_MESA_CACHE_STATS=' + (get_option('mesa_cache_stats') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_INPUT_CORRELATION=' + (get_option('input_correlation') ? '1' : '0'), language: 'c')
+  add_project_arguments('-DPS5WL_ALLOC_CENSUS=' + (get_option('alloc_census') ? '1' : '0'), '-DPS5WL_PROCESS_ALLOC=0', language: 'c')
   add_project_arguments('-DPS5WL_LOG_VERBOSE=' + (get_option('log_verbose') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_FLIP_TIMING=' + (get_option('flip_timing') ? '1' : '0'),
     '-DPS5WL_IDLE_FLIP_LEAD_US=' + get_option('idle_flip_lead_us').to_string(), language: 'c')
@@ -81,6 +82,16 @@ if meson.is_cross_build()
       error('-Dsession=true needs -Drammap_c from the sealed core stage')
     endif
     sources += ['src/session_ps5_rammap.c', 'src/session_ps5_dumb.c', get_option('rammap_c')]
+    if get_option('alloc_census')
+      # --wrap rewrites only references linked into this executable (compositor, wlroots, libwayland, pixman, gpud, vrend), never
+      # relocations already bound inside the Mesa shared objects or libc.
+      sources += ['src/backend/ps5/alloc_site.c', '../common/census/ps5wl_census.c', 'src/mmap_census.c']
+      includes += include_directories('../common/census')
+      add_project_arguments('-fno-omit-frame-pointer', language: 'c')
+      ps5wl_only_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free',
+        '-Wl,--wrap=mmap', '-Wl,--wrap=munmap', '-Wl,--wrap=posix_memalign', '-Wl,--wrap=aligned_alloc', '-Wl,--wrap=memalign',
+        '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event', '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_module']
+    endif
     includes += include_directories(fs.parent(get_option('rammap_c')))
     ps5wl_only_link_args += ['-Wl,--wrap=wl_display_terminate']   # every terminate call names its caller (ps5wl.c)
     # libwayland ends wl_display_run silently when epoll_wait or its timerfd re-arm fails: loop_errlog.c reports those two failures with errno

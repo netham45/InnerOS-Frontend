@@ -127,7 +127,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('target', choices=['tools', 'host', 'host-model', 'ps5', 'prepare', 'headers-ps5'])
     parser.add_argument('--driver', choices=['radv', 'venus', 'lavapipe'], default='radv')
+    parser.add_argument('--profile-dso-alloc', action='store_true',
+                        help='PS5 RADV/Zink only: isolated Mesa DSO allocation-site (census) build, beside a -Dalloc_census=true compositor')
     args = parser.parse_args()
+    if args.profile_dso_alloc and (args.target != 'ps5' or args.driver != 'radv'):
+        parser.error('--profile-dso-alloc requires ps5 --driver=radv')
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
         raise SystemExit('Run through env/run deps/mesa/build.sh TARGET')
     if args.driver == 'lavapipe':
@@ -145,6 +149,9 @@ def main():
         install_ps5_headers(src, ROOT / 'build/ps5/sysroot')
         return
     env = os.environ.copy()
+    # A caller's inherited environment must not opt production into wrapping.
+    env.pop('PS5WL_MESA_ALLOC_DSO_WRAP', None)
+    env.pop('PS5WL_MESA_ALLOC_DSO_WRAP_NAMES', None)
     env.setdefault('CC', 'clang')
     env.setdefault('CXX', 'clang++')
     common = ['-Dgallium-drivers=', '-Dplatforms=', '-Dglx=disabled', '-Degl=disabled',
@@ -161,7 +168,8 @@ def main():
         return
     target = 'host' if args.target == 'host-model' else args.target
     dependencies = ROOT / 'build' / target / 'sysroot'
-    prefix = (BASE / 'host-model/sysroot' if args.target == 'host-model' else
+    prefix = (BASE / 'ps5-alloc-site/sysroot' if args.profile_dso_alloc else
+              BASE / 'host-model/sysroot' if args.target == 'host-model' else
               ROOT / 'build' / target / 'venus' if args.driver == 'venus' else dependencies)
     env.update(PKG_CONFIG_PATH='', PKG_CONFIG_DIR='', PKG_CONFIG_LIBDIR=os.pathsep.join(
         [str(dependencies / 'lib/pkgconfig'), str(dependencies / 'share/pkgconfig')]))
@@ -212,14 +220,26 @@ def main():
                         '-Dradv-build-id=' + digest[:40]]
             options = [x for x in options if not isinstance(x, str) or
                        not x.startswith(('-Dc_args=', '-Dcpp_args='))]
-            options += ['-Dc_args=' + options_scanout,
-                        '-Dcpp_args=-I' + str(dependencies / 'include') + ' ' + options_scanout]
+            # census build: the DSO wrapper walks the frame-pointer chain of the allocating Mesa function
+            frame = ' -fno-omit-frame-pointer -fno-optimize-sibling-calls' if args.profile_dso_alloc else ''
+            options += ['-Dc_args=' + options_scanout + frame,
+                        '-Dcpp_args=-I' + str(dependencies / 'include') + ' ' + options_scanout + frame]
     else:
         drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
-    name = ('host-model' if args.target == 'host-model' else
+    name = ('ps5-alloc-site' if args.profile_dso_alloc else
+            'host-model' if args.target == 'host-model' else
             target + '-venus' if args.driver == 'venus' else target)
     binary = configure(name, src, options, env)
+    if args.profile_dso_alloc:
+        # Only the shared Mesa links get the wrapper object (cross/compiler.sh); the root entry points stay strong UND until the
+        # payload's loader binds them to the census compositor's exports.
+        wrapper = binary / 'ps5_alloc_dso_wrap.o'
+        sdk = Path(env.get('PS5_PAYLOAD_SDK', ROOT / '.sdk'))
+        run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC', '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
+             '-DPS5WL_DSO_CENSUS=1', '-DPS5WL_DSO_ROUTE=0', ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
+        env['PS5WL_MESA_ALLOC_DSO_WRAP'] = str(wrapper)
+        env['PS5WL_MESA_ALLOC_DSO_WRAP_NAMES'] = 'malloc,calloc,realloc,free,posix_memalign,aligned_alloc,memalign,mmap,munmap'
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':

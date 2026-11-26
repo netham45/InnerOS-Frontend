@@ -1,0 +1,41 @@
+Mesa 0034: the shader disk cache drops a write instead of queueing it when 16 MiB of writes are already waiting (upstream queues up to
+256 MiB per cache, held in host memory the console's C library never gives back).
+--- a/src/util/disk_cache.c	2026-11-26 05:31:41.215404647 -0700
++++ b/src/util/disk_cache.c	2026-11-26 05:31:41.270404639 -0700
+@@ -560,12 +560,26 @@
+    return data;
+ }
+ 
++/* PS5: a write queued while the writer is busy holds its own copy of the entry until the writer gets to it. The queue grows to 256 MiB
++ * before a put blocks, and the console's C library keeps the heap that held them after they are written: a shader compile burst
++ * (Zink re-serializes a program's whole pipeline cache each time a pipeline is added; RADV writes every shader) left that much host
++ * memory behind for good. A put that would take the queue over this bound is dropped instead: the entry is only missing from the cache. */
++#define DISK_CACHE_QUEUED_BYTES_MAX (16u << 20)
++static bool
++disk_cache_queue_full(struct disk_cache *cache, size_t size)
++{
++   mtx_lock(&cache->cache_queue.lock);
++   const bool full = cache->cache_queue.total_jobs_size + size > DISK_CACHE_QUEUED_BYTES_MAX;
++   mtx_unlock(&cache->cache_queue.lock);
++   return full;
++}
++
+ void
+ disk_cache_put(struct disk_cache *cache, const cache_key key,
+                const void *data, size_t size,
+                struct cache_item_metadata *cache_item_metadata)
+ {
+-   if (!util_queue_is_initialized(&cache->cache_queue))
++   if (!util_queue_is_initialized(&cache->cache_queue) || disk_cache_queue_full(cache, size))
+       return;
+ 
+    struct disk_cache_put_job *dc_job =
+@@ -583,7 +597,7 @@
+                       void *data, size_t size,
+                       struct cache_item_metadata *cache_item_metadata)
+ {
+-   if (!util_queue_is_initialized(&cache->cache_queue)) {
++   if (!util_queue_is_initialized(&cache->cache_queue) || disk_cache_queue_full(cache, size)) {
+       free(data);
+       return;
+    }

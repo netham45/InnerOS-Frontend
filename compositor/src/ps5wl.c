@@ -2161,7 +2161,7 @@ static int configure_native_mesa_cache(void) {
 			setenv("MESA_DISK_CACHE_DATABASE", "1", 1) ||
 			setenv("MESA_DISK_CACHE_MULTI_FILE", "0", 1) ||
 			setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "1", 1) ||
-			setenv("MESA_SHADER_CACHE_MAX_SIZE", "64M", 1) ||
+			setenv("MESA_SHADER_CACHE_MAX_SIZE", "8G", 1) ||
 			setenv("MESA_SHADER_CACHE_SHOW_STATS", PS5WL_MESA_CACHE_STATS ? "1" : "0", 1) ||
 			setenv("MESA_SHADER_CACHE_DISABLE", "0", 1)) {
 		error = errno;
@@ -2170,7 +2170,7 @@ static int configure_native_mesa_cache(void) {
 	}
 	/* A writable path does not establish a hit. Mesa reports real hits and
 	 * misses when each native disk cache is destroyed, not at startup. */
-	ps5log("native Mesa cache Zink+RADV requested path=%s private writable, database type 1 part max 64M, stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
+	ps5log("native Mesa cache Zink+RADV requested path=%s private writable, database type 1 part max 8G, stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
 			cache, PS5WL_MESA_CACHE_STATS ? "enabled" : "disabled");
 	return 0;
 
@@ -2234,6 +2234,13 @@ static int compositor_main(int argc, char *argv[]) {
 	wlr_log_init(WLR_INFO, payload_log);
 	ps5log("wlroots logger initialized");
 	setenv("XDG_RUNTIME_DIR", "/system_tmp", true);
+	/* VRAM is 3 GiB: RADV's device-local heap (driconf override_vram_size, MiB), which Zink, the guest's GL memory info and
+	 * Vulkan memory budgets report. Without it RADV reports the console's whole 12 GiB direct pool, most of it the guest's RAM. */
+	if (setenv("override_vram_size", "3072", 1)) {
+		ps5log("cannot set override_vram_size errno=%d", errno);
+		return 1;
+	}
+	ps5log("RADV VRAM heap 3072 MiB (override_vram_size)");
 #if !PS5WL_VIDEOOUT_ONLY
 	/* Mesa's DRI path reads this exact lowercase option at context creation.
 	 * Do not stall native virgl workers in egl unbind/GLthread drain. */

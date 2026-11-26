@@ -401,6 +401,7 @@ struct virgl_resource {
     uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
 #if PS5WL_GPUD_LOG_FWD
     uint64_t created_ms;           /* post-mortem of a context error naming this resource */
+    bool guest_res_counted;        /* in guest_res_live_bytes (LOG_FWD census) */
     uint32_t creator_ctx;
     char creator_name[24];
 #endif
@@ -434,6 +435,10 @@ struct virgl_resource {
     ino_t venus_ino;
     uint64_t venus_size;
 };
+#if PS5WL_GPUD_LOG_FWD
+static void guest_res_account(const struct virgl_resource *r, bool add);
+#endif
+
 /* A connection's reference to a resource; doubly linked and found by id through the connection's hash (virgl_owned), so UNREF and
  * teardown cost the same with one resource or thirty thousand. */
 struct virgl_ref { struct virgl_ref *next, *prev; struct virgl_resource *resource; };
@@ -2718,6 +2723,9 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
 #endif
         /* vrend first: a pinned buffer's storage is this very memory, and the destroy leaves the GPU idle of it. */
         virgl_renderer_resource_unref(resource->id);
+#if PS5WL_GPUD_LOG_FWD
+        if (resource->guest_res_counted) guest_res_account(resource, false);
+#endif
         virgl_release_blob(resource);
 #ifdef PS5WL_GPUD_INPLACE
         if (backing_rc) {
@@ -3136,9 +3144,9 @@ static void virgl_scanout_prepare(uint32_t id);
  * target/format/bind/flags/samples/layers/levels is created, then at every power-of-two count, so a black or
  * stale resource can be tied to the exact shape the guest created. Under virgl_lock. */
 static struct res_shape {
-    uint32_t target, format, bind, flags, samples, layers, levels;
+    uint32_t target, format, bind, flags, samples, layers, levels, width, height;
     uint64_t count;
-} res_shapes[256];
+} res_shapes[1024];
 static unsigned res_shape_n;
 static void res_shape_note(const struct virgl_renderer_resource_create_args *a)
 {
@@ -3146,13 +3154,14 @@ static void res_shape_note(const struct virgl_renderer_resource_create_args *a)
     for (i = 0; i < res_shape_n; i++) {
         struct res_shape *s = &res_shapes[i];
         if (s->target == a->target && s->format == a->format && s->bind == a->bind && s->flags == a->flags &&
-            s->samples == a->nr_samples && s->layers == a->array_size && s->levels == a->last_level)
+            s->samples == a->nr_samples && s->layers == a->array_size && s->levels == a->last_level &&
+            s->width == a->width && s->height == a->height)
             break;
     }
     if (i == res_shape_n) {
-        if (res_shape_n == 256) return;
+        if (res_shape_n == 1024) return;
         res_shapes[res_shape_n++] = (struct res_shape){a->target, a->format, a->bind, a->flags, a->nr_samples,
-                                                       a->array_size, a->last_level, 0};
+                                                       a->array_size, a->last_level, a->width, a->height, 0};
     }
     struct res_shape *s = &res_shapes[i];
     s->count++;
@@ -3160,6 +3169,107 @@ static void res_shape_note(const struct virgl_renderer_resource_create_args *a)
         ps5log("gpud res-shape target=%u fmt=%u bind=%#x flags=%#x samples=%u layers=%u last_level=%u depth=%u created=%llu (this one id=%u %ux%u)",
                a->target, a->format, a->bind, a->flags, a->nr_samples, a->array_size, a->last_level, a->depth,
                (unsigned long long)s->count, a->handle, a->width, a->height);
+}
+#endif
+
+#if PS5WL_GPUD_LOG_FWD
+/* Default-off: bytes the guest's live virgl resources need (estimated from their shape), so host GPU memory can be compared with
+ * what the guest asked for. One line each time the live total crosses a 128 MiB step. Under virgl_lock. */
+static uint64_t guest_res_live_bytes, guest_res_live_n, guest_res_created_n, guest_res_destroyed_n, guest_res_created_bytes;
+static uint64_t guest_res_logged_step = UINT64_MAX;
+/* Live bytes by kind: 0 buffer, 1 texture (sampler only), 2 render target / depth, 3 staging buffer (virgl bind 0x80000). */
+static uint64_t guest_res_kind_bytes[4], guest_res_kind_n[4];
+static unsigned guest_res_kind(const struct virgl_resource *r)
+{
+    if (r->target == PIPE_BUFFER) return (r->bind & 0x80000u) ? 3 : 0;
+    return (r->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) ? 2 : 1;
+}
+static uint64_t guest_res_bytes(const struct virgl_resource *r)
+{
+    if (r->format >= PIPE_FORMAT_COUNT) return 0;
+    const enum pipe_format f = (enum pipe_format)r->format;
+    uint64_t total = 0;
+    for (uint32_t l = 0; l <= r->last_level && l < 16; l++) {
+        const uint64_t w = u_minify(r->width, l), h = u_minify(r->height, l);
+        const uint64_t d = r->target == PIPE_TEXTURE_3D ? u_minify(r->depth, l) : 1;
+        total += (uint64_t)util_format_get_2d_size(f, util_format_get_stride(f, (unsigned)w), (unsigned)h) * d;
+    }
+    total *= (r->array_size ? r->array_size : 1) * (r->samples > 1 ? r->samples : 1);
+    return total;
+}
+/* At each 512 MiB step of the live total: the largest live groups (creator, kind, format, size, levels, layers, bind). */
+struct guest_res_group { char creator[24]; uint32_t kind, format, width, height, levels, layers, bind, n; uint64_t bytes; };
+struct guest_res_groups { struct guest_res_group g[512]; unsigned n; };
+static enum pipe_error guest_res_group_add(void *key, void *value, void *data)
+{
+    (void)key;
+    const struct virgl_resource *r = value;
+    struct guest_res_groups *gs = data;
+    if (!r->guest_res_counted) return PIPE_OK;
+    const unsigned k = guest_res_kind(r);
+    unsigned i;
+    for (i = 0; i < gs->n; i++) {
+        struct guest_res_group *g = &gs->g[i];
+        if (g->kind == k && g->format == r->format && g->width == r->width && g->height == r->height &&
+            g->levels == r->last_level && g->layers == r->array_size && g->bind == r->bind &&
+            !strncmp(g->creator, r->creator_name, sizeof(g->creator)))
+            break;
+    }
+    if (i == gs->n) {
+        if (gs->n == 512) return PIPE_OK;
+        struct guest_res_group *g = &gs->g[gs->n++];
+        memset(g, 0, sizeof(*g));
+        snprintf(g->creator, sizeof(g->creator), "%s", r->creator_name);
+        g->kind = k; g->format = r->format; g->width = r->width; g->height = r->height;
+        g->levels = r->last_level; g->layers = r->array_size; g->bind = r->bind;
+    }
+    gs->g[i].n++;
+    gs->g[i].bytes += guest_res_bytes(r);
+    return PIPE_OK;
+}
+static int guest_res_group_cmp(const void *a, const void *b)
+{
+    const uint64_t x = ((const struct guest_res_group *)a)->bytes, y = ((const struct guest_res_group *)b)->bytes;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void guest_res_dump(void)
+{
+    static struct guest_res_groups gs;
+    gs.n = 0;
+    util_hash_table_foreach(virgl_resources, guest_res_group_add, &gs);
+    qsort(gs.g, gs.n, sizeof(gs.g[0]), guest_res_group_cmp);
+    static const char *const kinds[4] = { "buf", "tex", "rt", "staging" };
+    for (unsigned i = 0; i < gs.n && i < 20; i++) {
+        const struct guest_res_group *g = &gs.g[i];
+        ps5log("gpud guest-res top%u %lluMiB n=%u creator=%.24s %s fmt=%u %ux%u levels=%u layers=%u bind=%#x", i,
+               (unsigned long long)(g->bytes >> 20), g->n, g->creator, kinds[g->kind], g->format, g->width, g->height,
+               g->levels + 1, g->layers, g->bind);
+    }
+}
+static void guest_res_account(const struct virgl_resource *r, bool add)
+{
+    const uint64_t b = guest_res_bytes(r);
+    const unsigned k = guest_res_kind(r);
+    if (add) { guest_res_live_bytes += b; guest_res_live_n++; guest_res_created_n++; guest_res_created_bytes += b;
+               guest_res_kind_bytes[k] += b; guest_res_kind_n[k]++; }
+    else { guest_res_live_bytes -= b; guest_res_live_n--; guest_res_destroyed_n++; guest_res_kind_bytes[k] -= b; guest_res_kind_n[k]--; }
+    const uint64_t step = guest_res_live_bytes >> 27;
+    if (step != guest_res_logged_step) {
+        guest_res_logged_step = step;
+        ps5log("gpud guest-res live=%lluMiB n=%llu created=%llu (%lluMiB) destroyed=%llu | buf=%llu/%lluMiB tex=%llu/%lluMiB rt=%llu/%lluMiB staging=%llu/%lluMiB",
+               (unsigned long long)(guest_res_live_bytes >> 20), (unsigned long long)guest_res_live_n,
+               (unsigned long long)guest_res_created_n, (unsigned long long)(guest_res_created_bytes >> 20),
+               (unsigned long long)guest_res_destroyed_n,
+               (unsigned long long)guest_res_kind_n[0], (unsigned long long)(guest_res_kind_bytes[0] >> 20),
+               (unsigned long long)guest_res_kind_n[1], (unsigned long long)(guest_res_kind_bytes[1] >> 20),
+               (unsigned long long)guest_res_kind_n[2], (unsigned long long)(guest_res_kind_bytes[2] >> 20),
+               (unsigned long long)guest_res_kind_n[3], (unsigned long long)(guest_res_kind_bytes[3] >> 20));
+        static uint64_t dumped_step;
+        if ((guest_res_live_bytes >> 29) > dumped_step) {
+            dumped_step = guest_res_live_bytes >> 29;
+            guest_res_dump();
+        }
+    }
 }
 #endif
 
@@ -3293,6 +3403,9 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
             if (rc) util_hash_table_remove(virgl_resources, virgl_key(res->id));
         }
         if (rc) virgl_renderer_resource_unref(res->id);
+#if PS5WL_GPUD_LOG_FWD
+        else res->guest_res_counted = true, guest_res_account(res, true);
+#endif
     }
     if (rc) free(res);
     virgl_end();

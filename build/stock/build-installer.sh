@@ -27,16 +27,24 @@ export PS5WL_CORE_ABI_SEAL=$R51/abi-seal.json PS5WL_CORE_BLOB=$R51/lkl-core-ps5.
 
 echo "== 2: PS5 Mesa"
 deps/mesa/build.sh ps5
+MESA_EMBED=()
+if [[ ${ALLOC_CENSUS:-false} == true ]]; then
+  # census Mesa DSOs (allocation events into the census compositor), embedded instead of the production ones
+  deps/mesa/build.sh ps5 --profile-dso-alloc
+  C=$ROOT/build/mesa/ps5-alloc-site/sysroot/lib
+  MESA_EMBED=(VULKAN_LIBRARY=$C/libvulkan.so.1 GALLIUM_LIBRARY=$C/libgallium-26.2.0.so EGL_LIBRARY=$C/libEGL.so.1.0.0 GL_LIBRARY=$C/libGL.so.1.2.0)
+fi
 L=build/ps5/sysroot/lib
 for f in libvulkan.so.1 libgallium-26.2.0.so libEGL.so.1.0.0 libGL.so.1.2.0; do sha256sum "$L/$f"; done
 [[ $STOP -ge 3 ]] || exit 0
 
-echo "== 3: session compositor"
-PS5WL_SESSION=true compositor/build.sh ps5
+echo "== 3: gpud (HOST3D: persistent/coherent GL buffers, needed for GL 4.5) and session compositor"
+env/run python3 gpu-server/build.py ps5 --host3d ${GPUD_LOG_FWD:+--log-fwd}
+PS5WL_GPUD_HOST3D=1 PS5WL_GPUD_LOG_FWD=${GPUD_LOG_FWD:-0} PS5WL_ALLOC_CENSUS=${ALLOC_CENSUS:-false} PS5WL_SESSION=true compositor/build.sh ps5
 [[ $STOP -ge 4 ]] || exit 0
 
 echo "== 4: launcher ps5wl-install-desktop.elf"
-make -C launcher ps5wl-install-desktop.elf GPU_TEST_ROOT=1 GPU_TEST_ROOT_IMAGE=/data/lkl/gputest3-root.img
+make -C launcher ps5wl-install-desktop.elf "${MESA_EMBED[@]}" ALLOC_CENSUS=$( [ "${ALLOC_CENSUS:-false}" = true ] && echo 1 || echo 0 ) GPU_LOG_FWD=${GPUD_LOG_FWD:-0} GPU_TEST_ROOT=1 GPU_TEST_ROOT_IMAGE=/data/lkl/gputest3-root.img
 [[ $STOP -ge 5 ]] || exit 0
 
 echo "== 5: embedded payloads"

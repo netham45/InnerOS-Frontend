@@ -19,6 +19,7 @@
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -53,6 +54,21 @@ typedef struct __stack_t stack_t;
  * not export mallctl. Never require a missing symbol just for diagnostics. */
 extern int mallctl(const char *, void *, size_t *, void *, size_t)
 		__attribute__((weak));
+#if PS5WL_ALLOC_CENSUS
+#include "backend/ps5/alloc_site.h"
+/* Sony libc heap totals. The SDK import library exports malloc_stats_fast without a header; the argument follows the SDK's
+ * SceLibcMallocManagedSize convention [INFERENCE: layout from that convention]. libc checks size/version and returns nonzero on a mismatch. */
+struct ps5wl_libc_malloc_managed_size {
+	uint16_t size;
+	uint16_t version;
+	uint32_t reserved;
+	size_t max_system;
+	size_t current_system;
+	size_t max_inuse;
+	size_t current_inuse;
+};
+extern int malloc_stats_fast(struct ps5wl_libc_malloc_managed_size *) __attribute__((weak));
+#endif
 int64_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end,
 		size_t alignment, int64_t *physical_start, size_t *available);
@@ -1048,6 +1064,22 @@ static void host_memory_sample(void) {
 	wlr_log(WLR_INFO, "host-memory: direct_pool_bytes=%lld direct_largest_free=%zu direct_largest_start=0x%llx direct_query_rc=0x%x",
 			(long long)pool, largest,
 			(unsigned long long)physical, direct_rc);
+	{
+		/* Which RADV device (compositor, gpud Zink for guest GL, Venus) holds the direct memory: Mesa 0030, found by dlsym. */
+		static int (*by_device)(char *, size_t);
+		static bool resolved;
+		if (!resolved) {
+			by_device = (int (*)(char *, size_t))dlsym(RTLD_DEFAULT, "ps5wl_radv_memory_by_device");
+			resolved = true;
+		}
+		if (by_device) {
+			char line[2048];
+			const int devices = by_device(line, sizeof(line));
+			wlr_log(WLR_INFO, "host-memory: radv devices=%d %s", devices, line);
+		} else {
+			wlr_log(WLR_INFO, "host-memory: radv devices=unavailable (no ps5wl_radv_memory_by_device)");
+		}
+	}
 	/* A low-rate own-PID sample on the diagnostics worker distinguishes
 	 * failed Venus ring-thread creation from a stalled, existing worker. */
 	const pid_t pid = getpid();
@@ -1168,6 +1200,15 @@ static void host_memory_sample(void) {
 		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-spans (regions/resident)%s no_access=%llu/%lluKiB",
 			line, (unsigned long long)no_access_regions, (unsigned long long)(no_access_bytes >> 10));
 	}
+#if PS5WL_ALLOC_CENSUS
+	{   /* Sony libc heap totals: inuse close to system = live blocks (someone holds them); system >> inuse = freed memory the allocator keeps. */
+		struct ps5wl_libc_malloc_managed_size heap = { .size = sizeof(heap), .version = 1 };
+		const int heap_rc = malloc_stats_fast ? malloc_stats_fast(&heap) : ENOSYS;
+		wlr_log(WLR_INFO, "census: libc-heap rc=%d system=%zu system_max=%zu inuse=%zu inuse_max=%zu", heap_rc, heap.current_system,
+				heap.max_system, heap.current_inuse, heap.max_inuse);
+	}
+	ps5wl_alloc_site_report();   /* executable allocations (compositor, wlroots, gpud, vrend) by call site */
+#endif
 	wlr_log(WLR_INFO, "host-memory: own-vmmap status=0 regions=%zu page_size=%zu default_virtual=%llu default_resident=%llu shm_virtual=%llu shm_resident=%llu direct_virtual=%llu direct_resident=%llu file_virtual=%llu file_resident=%llu other_virtual=%llu other_resident=%llu",
 			count, page_size,
 			(unsigned long long)virtual_bytes[0], (unsigned long long)resident_bytes[0],
