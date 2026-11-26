@@ -4947,6 +4947,24 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             close(fds[0]); close(fds[1]); free(w);
             return ok;
         }
+        if (ok && ready) {
+            /* Already reached: the fd must be readable when the guest receives it. The guest polls right after the reply (a zero-timeout
+             * vkWaitSemaphores/vkGetFenceStatus); writing after send_fd let that poll run first and answer VK_TIMEOUT for a signalled
+             * sync (dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_*). Upstream writes before replying too. */
+            char byte = 1;
+            ssize_t written;
+            do { written = write(fds[1], &byte, 1); } while (written < 0 && errno == EINTR);
+            sync_trace_verbose("wait-create ctx=%u points=%u any=%u timeout_ms=%u ready", c->ctx, count, w->any, p[1]);
+            ok = written == 1 && reply(c, cmd, NULL, 0) && send_fd(c, fds[0], w->capture_slot, true);
+#ifdef PS5WL_PS5
+            if (capture && ok)
+                ps5wl_gpu_trace_emit(capture, c->capture_id, PS5WL_GPU_TRACE_FD_SIGNAL, VCMD_SYNC_WAIT,
+                                     PS5WL_GPU_TRACE_TO_CLIENT | PS5WL_GPU_TRACE_FD_SYNC, w->capture_slot, 0, &byte, 1, NULL, 0);
+#endif
+            pthread_mutex_unlock(&c->mutex);
+            close(fds[0]); close(fds[1]); free(w);
+            return ok;
+        }
         if (ok) {
             /* Send before publishing: an immediate callback must not close the fd. */
             sync_trace_verbose("wait-create ctx=%u points=%u any=%u timeout_ms=%u",

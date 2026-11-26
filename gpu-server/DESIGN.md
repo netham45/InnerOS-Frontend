@@ -1497,7 +1497,7 @@ our Venus clients earlier only because it could not start its render server (`RE
 | TRANSFER_GET/PUT, SUBMIT_CMD, BUSY_WAIT (virgl) | U1469/1703/1789 | G4779/4784/4423 + ATTACH_RUNS/TRANSFER_LAYOUT/GLOBAL (gpud dialect for the core) | not differential-tested: covered by GLES2/3/31 CTS through gpud ("Conformance status") |
 | SYNC_CREATE | U1978: objects recycled (U291 free list), unbounded | G4884: was ids 1..4095 never reused, then disconnect | FIXED (DIVERGES-BUG, Mesa clients): released ids no pending submit or wait still names are reused |
 | SYNC_UNREF / READ / WRITE | U2012/2031/2076: unknown id -> error; WRITE may lower a value, wakes only on reaching | G4897 | MATCH (diff: sync-values, lowered-then-reached, read-after-unref) |
-| SYNC_WAIT | U2152: readable only when ready; expiry frees the waiter without writing | G4910 + G2130 check_waits | was DIVERGES-BUG (timed-out waits written = "signalled"), FIXED earlier (above); MATCH (diff: 11 wait cases incl. ANY/ALL, two waiters on one sync, closed waiter) |
+| SYNC_WAIT | U2152: readable only when ready; a wait already reached is written BEFORE the reply (U2205); expiry frees the waiter without writing | G4910 + G2130 check_waits | two DIVERGES-BUGs, both FIXED: timed-out waits were written ("signalled", above); an already-reached wait was written only after the fd was sent, so a guest polling at once saw VK_TIMEOUT (diff ready-at-receipt: 134 of 2000 late; dEQP timeline_semaphore.wait_for_* failed 2-3 of 4). Now MATCH (diff: 12 wait cases) |
 | SUBMIT_CMD2 | U2412: batches without RING_IDX signal at once; MERGEABLE ring fences; timeline signals every earlier submit | G4344 submit(): RING_IDX required; non-mergeable fences, each retired (G2205) | DIVERGES-BENIGN: both clients always set RING_IDX; non-mergeable retires each fence (more callbacks, same order) |
 | fence retire | U1907/1957: value set exactly (may lower) | G2205: value = max | DIVERGES-BENIGN: a ring point never lowers a sync for either client |
 
@@ -1506,6 +1506,8 @@ held), and takes only the connection mutex; command handlers never call into the
 before gpud_core_fence), so no lock cycle exists between them. A SYNC_WAIT reply
 is written under the connection mutex (the fd must be sent before a retire can close it); a client that stops reading its socket can therefore hold up
 retires for its own connection, never another's.
-Host proof of the two fixes (2026-11-25): `tests/vtest-diff.py` PASS on the fixed build (all scenarios MATCH except the documented blob dialect);
+Host proof of the fixes (2026-11-25): `tests/vtest-diff.py` PASS on the fixed build (all scenarios MATCH except the documented blob dialect);
 mutants "reuse ignores references" (named-sync-not-reused DIFF), "never reuse" (sync-churn DIFF), "second init disconnects" (context-init-twice DIFF)
-each FAIL; the pre-fix build fails context-init-twice, sync-waits and sync-churn.
+each FAIL; the build before the readiness fix fails ready-at-receipt; the pre-fix build fails context-init-twice, sync-waits and sync-churn.
+The LKL core is not exposed to either SYNC_WAIT bug: its waits are infinite and it watches the doorbell fd with kqueue, so a byte written just
+after the fd arrived still wakes it.

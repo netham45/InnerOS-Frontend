@@ -223,6 +223,20 @@ def named_sync_not_reused(side):
 
 
 @guarded
+def ready_at_receipt(side):
+    """a wait whose point is already reached must be readable the moment the fd arrives (the guest polls with timeout 0 right away)"""
+    c = side.conn()
+    c.send(SYNC_CREATE, [1, 0])
+    s, = c.recv(SYNC_CREATE, 1)
+    late = 0
+    for _ in range(2000):
+        fd = wait(c, 0, 0, [(s, 1)])
+        late += fd_state(fd, 0) != 'readable'
+        os.close(fd)
+    return [('not-readable-at-receipt', late)]
+
+
+@guarded
 def fence_submit(side):
     """a SUBMIT_CMD2 with no commands and one sync point on ring 0: the point is reached once the (empty) work retires"""
     c = side.conn()
@@ -262,6 +276,7 @@ def blob_invalid_type(side):
 
 SCENARIOS = [('handshake', handshake), ('context-init-twice', context_init_twice), ('sync-values', sync_values),
              ('sync-waits', sync_waits), ('sync-churn', sync_churn), ('named-sync-not-reused', named_sync_not_reused),
+             ('ready-at-receipt', ready_at_receipt),
              ('sync-unref-read', sync_unref_read),
              ('fence-submit', fence_submit), ('blob', blob), ('blob-invalid-type', blob_invalid_type)]
 
