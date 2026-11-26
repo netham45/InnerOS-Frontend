@@ -97,8 +97,8 @@ ps5wl-install.elf ps5wl-uninstall.elf: FORCE
 # pool with guest RAM. Keep a 192 MiB core page-table reserve inside the guest
 # donation and leave roughly 4 GiB of direct memory for host GPU allocations.
 # Override BOTH sizes for a deliberate alternative desktop RAM profile.
-DESKTOP_DONATE_MIB ?= 8192
-DESKTOP_BOOT_MIB ?= 8000
+DESKTOP_DONATE_MIB ?= 5120
+DESKTOP_BOOT_MIB ?= 4928
 DESKTOP_ADAPTIVE ?= 1
 .PHONY: ps5wl-install-desktop.elf
 ps5wl-install-desktop.elf:

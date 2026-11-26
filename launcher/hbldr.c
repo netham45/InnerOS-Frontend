@@ -55,11 +55,17 @@ along with this program; see the file COPYING. If not, see
 #define IOVEC_SIZE(x) (sizeof(x) / sizeof(struct iovec))
 
 
+/* kernel.flexibleMemorySize: the title's flexible-memory partition (default 448 MB, console maximum 1 GiB). The compositor runs
+ * in this title, and its heap, thread stacks and every SHM mapping (RADV exportable memory behind each Venus host-visible
+ * blob) are charged to that partition. */
 static const char param_json[] = "{\n"
   "  \"applicationCategoryType\": 0,\n"
   "  \"attribute\": 1,\n"
   "  \"attribute2\": 0,\n"
   "  \"attribute3\": 4,\n"
+  "  \"kernel\": {\n"
+  "    \"flexibleMemorySize\": 1073741824\n"
+  "  },\n"
   "  \"titleId\": \"PSWL00002\",\n"
   "  \"contentId\": \"IV9999-PSWL00002_00-PS5WAYLAND000000\",\n"
   "  \"localizedParameters\": {\n"
@@ -130,8 +136,8 @@ fakeapp_create_if_missing(void) {
     }
   }
 
-  if(stat(FAKE_PATH "/sce_sys/param.json", &info)) {
-    if((fd=open(FAKE_PATH "/sce_sys/param.json", O_CREAT|O_WRONLY, 0644)) < 0) {
+  if(!fs_file_matches(FAKE_PATH "/sce_sys/param.json", param_json, sizeof(param_json)-1)) {
+    if((fd=open(FAKE_PATH "/sce_sys/param.json", O_CREAT|O_WRONLY|O_TRUNC, 0644)) < 0) {
       return -1;
     }
     if(write(fd, param_json, sizeof(param_json)-1) != sizeof(param_json)-1) {

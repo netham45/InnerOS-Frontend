@@ -2234,13 +2234,23 @@ static int compositor_main(int argc, char *argv[]) {
 	wlr_log_init(WLR_INFO, payload_log);
 	ps5log("wlroots logger initialized");
 	setenv("XDG_RUNTIME_DIR", "/system_tmp", true);
-	/* VRAM is 3 GiB: RADV's device-local heap (driconf override_vram_size, MiB), which Zink, the guest's GL memory info and
+	/* VRAM is 6 GiB: RADV's device-local heap (driconf override_vram_size, MiB), which Zink, the guest's GL memory info and
 	 * Vulkan memory budgets report. Without it RADV reports the console's whole 12 GiB direct pool, most of it the guest's RAM. */
-	if (setenv("override_vram_size", "3072", 1)) {
+	if (setenv("override_vram_size", "6144", 1)) {
 		ps5log("cannot set override_vram_size errno=%d", errno);
 		return 1;
 	}
-	ps5log("RADV VRAM heap 3072 MiB (override_vram_size)");
+	ps5log("RADV VRAM heap 6144 MiB (override_vram_size)");
+	{
+		/* The title's flexible partition (param.json kernel.flexibleMemorySize): heap, stacks and RADV SHM come from it. */
+		extern int sceKernelConfiguredFlexibleMemorySize(size_t *size);
+		extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
+		size_t configured = 0, available = 0;
+		int crc = sceKernelConfiguredFlexibleMemorySize(&configured);
+		int arc = sceKernelAvailableFlexibleMemorySize(&available);
+		ps5log("flexible memory configured=%zu rc=%#x available=%zu rc=%#x", configured, (unsigned)crc, available,
+				(unsigned)arc);
+	}
 #if !PS5WL_VIDEOOUT_ONLY
 	/* Mesa's DRI path reads this exact lowercase option at context creation.
 	 * Do not stall native virgl workers in egl unbind/GLthread drain. */

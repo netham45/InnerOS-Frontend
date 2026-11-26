@@ -33,6 +33,7 @@
 #endif
 #ifdef PS5WL_PS5
 #include "ps5log.h"
+int sceKernelAvailableFlexibleMemorySize(size_t *available);
 #endif
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -435,6 +436,16 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
     }
     core_unlock(); return ok;
 }
+/* Flexible (SHM/anonymous) bytes this process can still map; Venus host-visible blobs are RADV SHM mappings charged to it. */
+static long long flexible_available(void)
+{
+#ifdef PS5WL_PS5
+    size_t available = 0;
+    return sceKernelAvailableFlexibleMemorySize(&available) == 0 ? (long long)available : -1;
+#else
+    return -1;
+#endif
+}
 int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uint32_t flags, uint32_t *map_info)
 {
     /* flags: MAPPABLE | SHAREABLE | CROSS_DEVICE */
@@ -478,8 +489,8 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uin
 out:
     core_unlock();
     if (!ok) {
-        gpud_note("venus blob refuse ctx=%u res=%u blob=%llu size=%llu flags=0x%x stage=%s",
-                  ctx, res, (unsigned long long)blob, (unsigned long long)size, flags, failure);
+        gpud_note("venus blob refuse ctx=%u res=%u blob=%llu size=%llu flags=0x%x stage=%s flexible_available=%lld",
+                  ctx, res, (unsigned long long)blob, (unsigned long long)size, flags, failure, flexible_available());
         return -1;
     }
     return fd;

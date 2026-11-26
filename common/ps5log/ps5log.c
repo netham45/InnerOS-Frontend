@@ -309,10 +309,12 @@ static void *drain_main(void *arg) {
                 pthread_mutex_lock(&drain_lock);
                 memcpy(drain_last, line, used + 1);
                 pthread_mutex_unlock(&drain_lock);
-                /* The stock render server and vkr log through syslog(LOG_PERROR) to descriptor 2: surface those lines (ps5log's own
-                 * mirror lines start with '[' and are not forwarded, so this cannot loop). */
+                /* The stock render server and vkr log through syslog(LOG_PERROR) to descriptor 2, RADV/Mesa write their errors
+                 * there too: surface those lines (ps5log's own mirror lines start with '[' and are not forwarded, so this cannot
+                 * loop). */
                 if (used && line[0] != '[' && (strstr(line, "render") || strstr(line, "vkr") || strstr(line, "virgl") ||
-                                               strstr(line, "venus") || strstr(line, "vulkan")))
+                                               strstr(line, "venus") || strstr(line, "vulkan") || strstr(line, "radv") ||
+                                               strstr(line, "MESA") || strstr(line, "Mesa")))
                     ps5log("stderr: %s", line);
                 used = 0;
             } else if (used + 1 < sizeof(line)) {
