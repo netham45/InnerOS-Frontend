@@ -22,9 +22,6 @@ endif
 if get_option('process_alloc') and not meson.is_cross_build()
   error('-Dprocess_alloc=true is PS5-only')
 endif
-if get_option('process_alloc') and census_build
-  error('-Dprocess_alloc=true and the allocation census (-Dalloc_site_profile/-Dalloc_census) both --wrap malloc/free; enable one')
-endif
 if get_option('mesa_cache_stats') and not meson.is_cross_build()
   error('-Dmesa_cache_stats=true is PS5-only')
 endif
@@ -191,23 +188,30 @@ if meson.is_cross_build()
     error('the allocation census needs -Dsession=true for the diagnostics worker')
   endif
   if get_option('process_alloc')
-    # Executable-only: GNU ld --wrap rewrites references linked into this
+    # Executable: GNU ld --wrap rewrites references linked into this
     # ELF (compositor, wlroots, gpud/virgl/vkr statics, mimalloc excluded).
-    # Mesa DSOs and libc internals keep the SDK allocator; the shim routes
-    # free/realloc by address so their pointers stay valid. See
-    # gpu-server/DESIGN.md "Process allocator layer".
+    # Mesa DSOs join only when built with deps/mesa/build.sh ps5 --process-alloc;
+    # libc internals keep the SDK allocator, and the shim routes free/realloc by
+    # address so their pointers stay valid. See gpu-server/DESIGN.md "Process allocator layer".
     add_project_arguments('-DPS5WL_ALLOC_ARENA_MIB=' + get_option('process_alloc_arena_mib').to_string(), language: 'c')
-    sources += ['../gpu-server/alloc/ps5wl_alloc.c', '../gpu-server/alloc/ps5wl_alloc_wrap.c']
+    sources += ['../gpu-server/alloc/ps5wl_alloc.c']
     includes += include_directories('../gpu-server/alloc')
     process_alloc_deps += dependency('mimalloc', static: true)
     # Only the payload executable gets the wrap; the standalone oracle
     # executables do not link the shim.
-    process_alloc_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc',
-      '-Wl,--wrap=free', '-Wl,--wrap=memalign', '-Wl,--wrap=posix_memalign',
-      '-Wl,--wrap=aligned_alloc', '-Wl,--wrap=malloc_usable_size']
-    # The same eight entry points, published in .dynsym for a later Mesa rebuild whose
-    # DSOs --wrap their allocator calls into them (deps/mesa/ps5_alloc_dso_wrap.c is the
-    # precedent). Nothing references them until then.
+    if census_build
+      # The census (alloc_site.c) already wraps the heap functions and serves them from the layer
+      # (PS5WL_PROCESS_ALLOC); malloc_usable_size must ask the layer too.
+      process_alloc_link_args += ['-Wl,--wrap=malloc_usable_size']
+    else
+      sources += ['../gpu-server/alloc/ps5wl_alloc_wrap.c']
+      process_alloc_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc',
+        '-Wl,--wrap=free', '-Wl,--wrap=memalign', '-Wl,--wrap=posix_memalign',
+        '-Wl,--wrap=aligned_alloc', '-Wl,--wrap=malloc_usable_size']
+    endif
+    # The same eight entry points, published in .dynsym for the Mesa DSOs of
+    # deps/mesa/build.sh ps5 --process-alloc, whose --wrap'd allocator calls
+    # (deps/mesa/ps5_alloc_dso_wrap.c) bind to them.
     foreach name : ['malloc', 'calloc', 'realloc', 'free', 'memalign', 'posix_memalign',
                     'aligned_alloc', 'malloc_usable_size']
       process_alloc_link_args += '-Wl,--export-dynamic-symbol=ps5wl_' + name

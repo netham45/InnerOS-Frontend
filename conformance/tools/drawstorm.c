@@ -9,6 +9,9 @@
  *            (glBufferSubData into a ring), instanced quads
  *       var  shader-variant storm: every frame draws with a fixed-function state combination it has not used before (texenv combine
  *            modes x fog x alpha test x lighting x texgen) and links one new GLSL program, then deletes the program
+ *       keep shader-set growth: every frame links one new distinct GLSL program of game-like size, draws with it and keeps it (what
+ *            long-lived guest applications do; R53: ~7,900 linked programs alive in the console's gpud)
+ *       cycle 600 such programs kept and drawn with in turn, frame after frame (a shader set larger than a server-side program cap)
  * flags 'p' pause on stdin: prints "drawstorm ready", "drawstorm marked" (after the warm-up = the first FRAMES/4 frames) and
  *       "drawstorm loaded", each time waiting for a line (so a harness samples the server between phases)
  * One glFlush per frame (= one SUBMIT_CMD2 + fence). Prints "drawstorm done frames=F draws=D". */
@@ -218,6 +221,99 @@ static void frame_var(const GLuint *tex, int f, int draws)
     glFlush();
 }
 
+/* keep: frame f links one new GLSL program (distinct sources: an application's material/effect set) of game-like size, draws DRAWS
+ * triangles with it and KEEPS it, as long-lived guest applications do (KWin, Plasma, a browser, a game's shader set): the server's linked
+ * programs accumulate one per frame.  Programs are deleted only when the context ends. */
+static GLuint keep_program(int f)
+{
+    char vs[2048], fs[4096];
+    snprintf(vs, sizeof vs,
+             "#version 120\n"
+             "uniform mat4 mvp; uniform vec4 tint[4]; uniform float k%d;\n"
+             "varying vec4 c; varying vec2 uv0; varying vec2 uv1; varying vec3 n; varying vec4 fogv; varying float depth;\n"
+             "void main(){ vec4 p = mvp * gl_Vertex; gl_Position = p; uv0 = gl_MultiTexCoord0.xy * %d.0; uv1 = gl_MultiTexCoord0.yx + tint[%d].xy;\n"
+             "  n = normalize(gl_NormalMatrix * gl_Normal); c = gl_Color * tint[0] + tint[1] * k%d; fogv = tint[2] * p.z; depth = p.z / p.w; }\n",
+             f, 1 + f % 7, f % 4, f);
+    int o = snprintf(fs, sizeof fs,
+                     "#version 120\n"
+                     "uniform sampler2D t0; uniform sampler2D t1; uniform sampler2D t2; uniform vec4 light[8]; uniform float g%d;\n"
+                     "varying vec4 c; varying vec2 uv0; varying vec2 uv1; varying vec3 n; varying vec4 fogv; varying float depth;\n"
+                     "vec3 shade(vec3 nn, int i){ vec3 l = normalize(light[i].xyz - nn); return max(dot(nn, l), 0.0) * light[i].w * vec3(1.0, 0.9, 0.8); }\n"
+                     "void main(){ vec4 a = texture2D(t0, uv0); vec4 b = texture2D(t1, uv1); vec4 d = texture2D(t2, uv0 + uv1 * 0.5);\n"
+                     "  vec3 acc = vec3(0.0);\n", f);
+    for (int i = 0; i < 8; i++)
+        o += snprintf(fs + o, sizeof fs - o, "  acc += shade(n, %d) * (a.rgb + %d.0 * b.rgb / 16.0);\n", i, (f + i) % 13);
+    snprintf(fs + o, sizeof fs - o,
+             "  vec4 r = vec4(acc, a.a) * c + d * g%d; r.rgb = mix(r.rgb, fogv.rgb, clamp(depth, 0.0, 1.0));\n"
+             "  if (r.a < 0.%d) discard; gl_FragColor = r; }\n", f, 1 + f % 9);
+    return program(vs, fs);
+}
+
+static void draw_with(GLuint p, const GLuint *tex, int f, int draws)
+{
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "t0"), 0);
+    glBindTexture(GL_TEXTURE_2D, tex[f % NTEX]);
+    glBegin(GL_TRIANGLES);
+    for (int d = 0; d < draws; d++) {
+        glNormal3f(0, 0, 1);
+        glTexCoord2f(0, 0); glVertex3f(-0.5f, -0.5f, 0);
+        glTexCoord2f(1, 0); glVertex3f(0.5f, -0.5f, 0);
+        glTexCoord2f(0, 1); glVertex3f(0, 0.5f, 0);
+    }
+    glEnd();
+    glUseProgram(0);
+    glFlush();
+}
+
+static void frame_keep(const GLuint *tex, int f, int draws)
+{
+    draw_with(keep_program(f), tex, f, draws);
+}
+
+/* cycle: the first CYCLE_N frames link and keep one program each (as keep), every later frame draws with program f % CYCLE_N again: a
+ * shader set larger than a server-side program cap is drawn with over and over, so evicted programs are linked again.  Every draw sets
+ * the program's uniforms, clears and reads the centre pixel back; a program must give the same pixel each time it is drawn with (and
+ * programs differ from each other), else exit 4 with "drawstorm pixel mismatch". */
+#define CYCLE_N 600
+static void frame_cycle(const GLuint *tex, int f, int draws)
+{
+    static GLuint progs[CYCLE_N];
+    static unsigned char seen[CYCLE_N][4];
+    static int distinct = 0;
+    const int i = f % CYCLE_N;
+    if (!progs[i])
+        progs[i] = keep_program(i);
+    const GLuint p = progs[i];
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glUseProgram(p);
+    static const float one[16] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    static const float lights[32] = { 0, 0, 1, 1, 0, 1, 0, 0.5f, 1, 0, 0, 0.25f, 0, 0, 1, 1, 0, 1, 0, 0.5f, 1, 0, 0, 0.25f, 0, 0, 1, 1, 0, 1, 0, 0.5f };
+    char name[16];
+    glUniform4fv(glGetUniformLocation(p, "tint"), 4, one);
+    glUniform4fv(glGetUniformLocation(p, "light"), 8, lights);
+    snprintf(name, sizeof name, "k%d", i);
+    glUniform1f(glGetUniformLocation(p, name), 0.25f);
+    snprintf(name, sizeof name, "g%d", i);
+    glUniform1f(glGetUniformLocation(p, name), 0.5f);
+    glUseProgram(0);
+    draw_with(p, tex, i, draws);
+    unsigned char px[4];
+    glReadPixels(320, 240, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    if (f < CYCLE_N) {
+        memcpy(seen[i], px, 4);
+        if (i && memcmp(seen[i], seen[i - 1], 4))
+            distinct++;
+    } else if (memcmp(seen[i], px, 4)) {
+        fprintf(stderr, "drawstorm pixel mismatch frame=%d program=%d first=%02x%02x%02x%02x now=%02x%02x%02x%02x\n", f, i, seen[i][0],
+                seen[i][1], seen[i][2], seen[i][3], px[0], px[1], px[2], px[3]);
+        exit(4);
+    } else if (f == CYCLE_N && distinct < CYCLE_N / 4) {
+        fprintf(stderr, "drawstorm pixel check degenerate: %d of %d programs differ from their predecessor\n", distinct, CYCLE_N);
+        exit(4);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3)
@@ -263,6 +359,8 @@ int main(int argc, char **argv)
         glEnable(GL_DEPTH_TEST);
     if (pause)
         wait_line("ready");
+    else
+        printf("drawstorm renderer=%s version=%s\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
     const int mark = frames / 4;
     long total = 0;
     for (int f = 0; f < frames; f++) {
@@ -274,6 +372,10 @@ int main(int argc, char **argv)
             frame_hl(tex, f, draws);
         else if (core)
             frame_wr(&w, tex, f, draws);
+        else if (!strcmp(mode, "keep"))
+            frame_keep(tex, f, draws);
+        else if (!strcmp(mode, "cycle"))
+            frame_cycle(tex, f, draws);
         else
             frame_var(tex, f, draws);
         total += draws;

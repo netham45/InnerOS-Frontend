@@ -18,13 +18,14 @@ if (( ! link )); then exec "$sdk/bin/$compiler" "$@"; fi
 loader_flags=()
 if (( shared )); then loader_flags+=("-Wl,--dynamic-list=$root/cross/public-loader.dyn"); fi
 if (( shared )) && [[ -n ${PS5WL_MESA_ALLOC_DSO_WRAP:-} ]]; then
-    # The profile builder alone supplies this object.  Meson links shared
-    # outputs with --no-undefined; leave the sole root event unresolved for
-    # the compositor's exported .dynsym, and audit it after installation.
+    # The allocation builds alone (deps/mesa/build.py --profile-dso-alloc /
+    # --process-alloc) supply this object and the names it wraps (comma list).
+    # Meson links shared outputs with --no-undefined; leave the root entry
+    # points unresolved for the compositor's exported .dynsym, and audit them
+    # after installation.
+    wrap_names=${PS5WL_MESA_ALLOC_DSO_WRAP_NAMES:?PS5WL_MESA_ALLOC_DSO_WRAP needs PS5WL_MESA_ALLOC_DSO_WRAP_NAMES}
     loader_flags+=("$PS5WL_MESA_ALLOC_DSO_WRAP"
-        -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free
-        -Wl,--wrap=posix_memalign,--wrap=aligned_alloc,--wrap=memalign
-        -Wl,--wrap=mmap,--wrap=munmap
+        "-Wl,--wrap=${wrap_names//,/,--wrap=}"
         -Wl,--unresolved-symbols=ignore-in-object-files)
 fi
 exec "$sdk/bin/$compiler" "$@" "${loader_flags[@]}" "$root/build/ps5/runtime/libps5wl-fd-compat.a" \

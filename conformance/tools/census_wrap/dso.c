@@ -12,3 +12,5 @@ __attribute__((noinline)) void *dso_site_realloc(void *q, size_t n) { return rea
 __attribute__((noinline)) void dso_site_free(void *p) { free(p); }
 __attribute__((noinline)) void *dso_site_map(size_t n) { return mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); }
 __attribute__((noinline)) void dso_site_unmap(void *p, size_t n) { munmap(p, n); }
+/* a libc-made block handed to the DSO (glibc's strdup allocates inside libc, past every --wrap): the DSO's free must reach libc */
+__attribute__((noinline)) void dso_site_free_foreign(void) { char *s = strdup("foreign"); free(s); }

@@ -1,0 +1,261 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-24 03:32:33.051877238 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-25 17:04:05.857110871 -0700
+@@ -585,6 +585,10 @@
+    uint32_t gles_use_query_texturelevel_mask;
+ 
+    bool reads_drawid;
++
++   /* non-separable graphics programs only: place in vrend_program_lru (most recently used first) */
++   struct list_head lru;
++   bool in_lru;
+ };
+ 
+ struct vrend_shader {
+@@ -594,7 +598,13 @@
+    struct vrend_variable_shader_info var_sinfo;
+ 
+    struct vrend_strarray glsl_strings;
++   /* GL shader object of a non-separable variant: detached from every program after its link and kept compiled only while the variant is
++    * among the most recently linked (vrend_compiled_lru); after that it is deleted and compiled again from glsl_strings when a new
++    * program needs it.  Its name therefore changes; serial is the variant's stable identity for program lookups. */
+    GLuint id;
++   uint32_t serial;
++   struct list_head compiled_lru;
++   bool in_compiled_lru;
+    GLuint program_id; /* only used for separable shaders */
+    GLuint last_pipeline_id;
+    bool is_compiled;
+@@ -1462,6 +1472,8 @@
+    virgl_debug("\n");
+ }
+ 
++static void vrend_compiled_lru_remove(struct vrend_shader *sh);
++
+ static void vrend_shader_destroy(struct vrend_shader *shader)
+ {
+    list_for_each_entry_safe(struct vrend_linked_shader_program, ent, &shader->programs, sl[shader->sel->type])
+@@ -1469,6 +1481,7 @@
+ 
+    if (shader->sel->sinfo.separable_program)
+        glDeleteProgram(shader->program_id);
++   vrend_compiled_lru_remove(shader);
+    glDeleteShader(shader->id);
+    strarray_free(&shader->glsl_strings, true);
+    free(shader);
+@@ -1679,6 +1692,18 @@
+    memset(&vrend_stats, 0, sizeof(vrend_stats));
+ }
+ 
++/* Stable identity of a shader variant (never 0): program lookups and the bound-program check key on it, not on the GL shader name, which
++ * a non-separable variant loses when its compiled object is retired (vrend_retire_linked_shaders) and gets anew when compiled again. */
++static uint32_t vrend_next_shader_serial(void)
++{
++   static uint32_t serial;
++   uint32_t s;
++   do {
++      s = p_atomic_inc_return(&serial);
++   } while (!s);
++   return s;
++}
++
+ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+                                  struct vrend_shader *shader)
+ {
+@@ -2436,7 +2461,7 @@
+ 
+    sprog->ss[PIPE_SHADER_VERTEX] = vs;
+    sprog->ss[PIPE_SHADER_FRAGMENT] = fs;
+-   sprog->vs_fs_key = (((uint64_t)fs->id) << 32) | (vs->id & ~VREND_PROGRAM_NQUEUE_MASK) |
++   sprog->vs_fs_key = (((uint64_t)fs->serial) << 32) | (vs->serial & ~VREND_PROGRAM_NQUEUE_MASK) |
+                       (sprog->dual_src_linked ? 1 : 0);
+ 
+    sprog->ss[PIPE_SHADER_GEOMETRY] = gs;
+@@ -2460,7 +2485,7 @@
+    else
+        sprog->id.program = prog_id;
+ 
+-   list_addtail(&sprog->head, &sub_ctx->gl_programs[vs->id & VREND_PROGRAM_NQUEUE_MASK]);
++   list_addtail(&sprog->head, &sub_ctx->gl_programs[vs->serial & VREND_PROGRAM_NQUEUE_MASK]);
+ 
+    sprog->virgl_block_bind = GL_INVALID_INDEX;
+    sprog->ubo_sysval_buffer_id = GL_INVALID_INDEX;
+@@ -2499,6 +2524,77 @@
+    return sprog;
+ }
+ 
++/* Compiled GL shader objects of non-separable variants, most recently linked first.  Mesa keeps a compiled shader's GLSL IR and its NIR
++ * (glsl_to_nir) for as long as the shader object exists, and vrend used to keep one per variant for the variant's whole life (R53 console
++ * census: ~1.3 GB live, mostly NIR, for ~7,900 programs).  A linked program holds its own executable, so a variant only needs its compiled
++ * object to link new programs: the most recently linked ones keep it (a game that links the same shaders into new combinations does not
++ * recompile them), older ones give it back and are compiled again from glsl_strings if a new program needs them.  Separable variants are
++ * not in it (their own program is built from the object). */
++#define VREND_COMPILED_SHADER_CAP 256
++static struct list_head vrend_compiled_lru = { &vrend_compiled_lru, &vrend_compiled_lru };
++static unsigned vrend_compiled_lru_n;
++
++static void vrend_compiled_lru_remove(struct vrend_shader *sh)
++{
++   if (sh->in_compiled_lru) {
++      list_del(&sh->compiled_lru);
++      sh->in_compiled_lru = false;
++      vrend_compiled_lru_n--;
++   }
++}
++
++/* after a non-separable link: detach the variants from the program and mark them recently linked; delete the least recent over the cap */
++static void vrend_retire_linked_shaders(struct vrend_linked_shader_program *sprog)
++{
++   for (enum pipe_shader_type t = PIPE_SHADER_VERTEX; t < PIPE_SHADER_COMPUTE; t++) {
++      struct vrend_shader *sh = sprog->ss[t];
++      if (!sh || sh->sel->sinfo.separable_program || !sh->id)
++         continue;
++      glDetachShader(sprog->id.program, sh->id);
++      vrend_compiled_lru_remove(sh);
++      list_add(&sh->compiled_lru, &vrend_compiled_lru);
++      sh->in_compiled_lru = true;
++      vrend_compiled_lru_n++;
++   }
++   while (vrend_compiled_lru_n > VREND_COMPILED_SHADER_CAP) {
++      struct vrend_shader *old = list_last_entry(&vrend_compiled_lru, struct vrend_shader, compiled_lru);
++      vrend_compiled_lru_remove(old);
++      glDeleteShader(old->id);
++      old->id = 0;
++      old->is_compiled = false;
++   }
++}
++
++/* Linked non-separable graphics programs of all contexts, most recently used first, with a hard cap: a guest keeps every shader object
++ * it ever made (KWin, Plasma, browsers, a game's shader set, Mesa's fixed-function program cache), and every vs/fs/... combination it
++ * draws with is one linked program here (R53: ~7,900 alive).  Over the cap the least recently used one is deleted; drawing with it again
++ * links it again.  All vrend GL contexts share one share group and these are plain program objects (not pipelines), so any context may
++ * delete them; a context that had it bound re-selects (ref_context->prog = NULL). */
++#define VREND_PROGRAM_LRU_CAP 2048
++static struct list_head vrend_program_lru = { &vrend_program_lru, &vrend_program_lru };
++static unsigned vrend_program_lru_n;
++
++static void vrend_program_lru_touch(struct vrend_linked_shader_program *sprog)
++{
++   if (sprog->in_lru && vrend_program_lru.next != &sprog->lru) {
++      list_del(&sprog->lru);
++      list_add(&sprog->lru, &vrend_program_lru);
++   }
++}
++
++static void vrend_program_lru_add(struct vrend_linked_shader_program *sprog)
++{
++   list_add(&sprog->lru, &vrend_program_lru);
++   sprog->in_lru = true;
++   vrend_program_lru_n++;
++   while (vrend_program_lru_n > VREND_PROGRAM_LRU_CAP) {
++      struct vrend_linked_shader_program *victim = list_last_entry(&vrend_program_lru, struct vrend_linked_shader_program, lru);
++      if (victim == sprog)
++         break;
++      vrend_destroy_program(victim);   /* takes it off the list: vrend_program_lru_n - 1 */
++   }
++}
++
+ static struct vrend_linked_shader_program *lookup_cs_shader_program(struct vrend_context *ctx,
+                                                                     GLuint cs_id)
+ {
+@@ -2528,19 +2624,20 @@
+       if (likely(ent->vs_fs_key != vs_fs_key))
+          continue;
+       if (ent->ss[PIPE_SHADER_GEOMETRY] &&
+-          ent->ss[PIPE_SHADER_GEOMETRY]->id != gs_id)
++          ent->ss[PIPE_SHADER_GEOMETRY]->serial != gs_id)
+         continue;
+       if (ent->ss[PIPE_SHADER_TESS_CTRL] &&
+-          ent->ss[PIPE_SHADER_TESS_CTRL]->id != tcs_id)
++          ent->ss[PIPE_SHADER_TESS_CTRL]->serial != tcs_id)
+          continue;
+       if (ent->ss[PIPE_SHADER_TESS_EVAL] &&
+-          ent->ss[PIPE_SHADER_TESS_EVAL]->id != tes_id)
++          ent->ss[PIPE_SHADER_TESS_EVAL]->serial != tes_id)
+          continue;
+       /* put the entry in front */
+       if (programs->next != &ent->head) {
+          list_del(&ent->head);
+          list_add(&ent->head, programs);
+       }
++      vrend_program_lru_touch(ent);
+       return ent;
+    }
+ 
+@@ -2563,6 +2660,10 @@
+        glDeleteProgram(ent->id.program);
+ 
+    list_del(&ent->head);
++   if (ent->in_lru) {
++      list_del(&ent->lru);
++      vrend_program_lru_n--;
++   }
+ 
+    for (i = PIPE_SHADER_VERTEX; i <= PIPE_SHADER_COMPUTE; i++) {
+       if (ent->ss[i]) {
+@@ -4863,6 +4964,7 @@
+    if (!shader) {
+       shader = CALLOC_STRUCT(vrend_shader);
+       shader->sel = sel;
++      shader->serial = vrend_next_shader_serial();
+       list_inithead(&shader->programs);
+       strarray_alloc(&shader->glsl_strings, SHADER_MAX_STRINGS);
+ 
+@@ -6101,6 +6203,7 @@
+    vrend_fill_shader_key(sub_ctx, sel, &shader->key);
+ 
+    shader->sel = sel;
++   shader->serial = vrend_next_shader_serial();
+    list_inithead(&shader->programs);
+    strarray_alloc(&shader->glsl_strings, SHADER_MAX_STRINGS);
+ 
+@@ -6196,7 +6299,8 @@
+          continue;
+ 
+       struct vrend_shader *shader = sel->current;
+-      if (shader && !shader->is_compiled) {
++      /* A separable variant needs its own program now; a non-separable one is compiled only when a program is linked from it (below). */
++      if (shader && !shader->is_compiled && sel->sinfo.separable_program) {
+          if (!vrend_compile_shader(sub_ctx, shader))
+             return PROGRAMM_ERROR;
+       }
+@@ -6217,11 +6321,12 @@
+    struct vrend_shader *tcs = shaders[PIPE_SHADER_TESS_CTRL] ? shaders[PIPE_SHADER_TESS_CTRL]->current : NULL;
+    struct vrend_shader *tes = shaders[PIPE_SHADER_TESS_EVAL] ? shaders[PIPE_SHADER_TESS_EVAL]->current : NULL;
+ 
+-   GLuint vs_id = vs->id;
+-   GLuint fs_id = fs->id;
+-   GLuint gs_id = !gs ? 0 : gs->id;
+-   GLuint tcs_id = !tcs ? 0 : tcs->id;
+-   GLuint tes_id = !tes ? 0 : tes->id;
++   /* program identity: the variants' serials (their GL shader names come and go, vrend_retire_linked_shaders) */
++   GLuint vs_id = vs->serial;
++   GLuint fs_id = fs->serial;
++   GLuint gs_id = !gs ? 0 : gs->serial;
++   GLuint tcs_id = !tcs ? 0 : tcs->serial;
++   GLuint tes_id = !tes ? 0 : tes->serial;
+ 
+    if (shaders[PIPE_SHADER_FRAGMENT]->current->sel->sinfo.num_outputs <= 1)
+       dual_src = false;
+@@ -6243,6 +6348,11 @@
+    if (!same_prog) {
+       prog = lookup_shader_program(sub_ctx, vs_id, fs_id, gs_id, tcs_id, tes_id, dual_src);
+       if (!prog) {
++         struct vrend_shader *const stages[] = { vs, tcs, tes, gs, fs };
++         for (unsigned s = 0; s < ARRAY_SIZE(stages); s++) {
++            if (stages[s] && !stages[s]->is_compiled && !vrend_compile_shader(sub_ctx, stages[s]))
++               return PROGRAMM_ERROR;
++         }
+          prog = add_shader_program(sub_ctx,
+                                    sub_ctx->shaders[PIPE_SHADER_VERTEX]->current,
+                                    sub_ctx->shaders[PIPE_SHADER_FRAGMENT]->current,
+@@ -6252,6 +6362,10 @@
+                                    separable);
+          if (!prog)
+             return PROGRAMM_ERROR;
++         if (!separable) {
++            vrend_retire_linked_shaders(prog);
++            vrend_program_lru_add(prog);
++         }
+          prog->gles_use_query_texturelevel_mask = gles_emulate_query_texture_levels_mask;
+       } else if (separable) {
+           /* UBO block bindings are reset to zero if the programs are

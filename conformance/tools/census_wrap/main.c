@@ -5,9 +5,13 @@
 #include <sys/mman.h>
 #include "backend/ps5/alloc_site.h"
 #include "ps5wl_census.h"
+#include <malloc.h>
+#if CENSUS_ROUTE
+#include "ps5wl_alloc.h"   /* census + process allocator: executable and DSO heaps are the layer's arena */
+#endif
 
 void *dso_site_malloc(size_t), *dso_site_calloc(size_t), *dso_site_aligned(size_t), *dso_site_realloc(void *, size_t), *dso_site_map(size_t);
-void dso_site_free(void *), dso_site_unmap(void *, size_t);
+void dso_site_free(void *), dso_site_unmap(void *, size_t), dso_site_free_foreign(void);
 
 #include <stdarg.h>
 static char capture[1 << 20];
@@ -47,34 +51,75 @@ int main(void)
         dmap[i] = dso_site_map(65536);
     }
     for (int i = 0; i < N; ++i) er[i] = exe_site3(er[i], 7000);   /* executable realloc growth, after its neighbours exist: the block moves */
+#if CENSUS_ROUTE
+    for (int i = 0; i < N; ++i) {               /* every heap block, executable or DSO, comes from the arena */
+        CHECK(ps5wl_alloc_owns(em[i]) && ps5wl_alloc_owns(ec[i]) && ps5wl_alloc_owns(er[i]), "executable block %d not from the arena", i);
+        CHECK(ps5wl_alloc_owns(dm[i]) && ps5wl_alloc_owns(dc[i]) && ps5wl_alloc_owns(da[i]) && ps5wl_alloc_owns(dr[i]), "DSO block %d not from the arena", i);
+        if (failures) break;
+    }
+    CHECK(((uintptr_t)da[1] & 63) == 0, "DSO posix_memalign(64) misaligned: %p", da[1]);
+    for (int i = 0; i < 2000; ++i) CHECK(((unsigned char *)dc[1])[i] == 0, "DSO calloc not zeroed at %d", i);
+#endif
+    /* expected live bytes = what each allocator says the live blocks hold (the census records usable sizes) */
+    uint64_t usable_live = 0, usable_em = 0, usable_dc = 0, usable_da = 0;
+    for (int i = 1; i < N; i += 2) {
+        usable_live += malloc_usable_size(em[i]) + malloc_usable_size(ec[i]) + malloc_usable_size(er[i]) + malloc_usable_size(dm[i]) +
+                       malloc_usable_size(dc[i]) + malloc_usable_size(da[i]) + malloc_usable_size(dr[i]);
+        usable_em += malloc_usable_size(em[i]);
+        usable_dc += malloc_usable_size(dc[i]);
+        usable_da += malloc_usable_size(da[i]);
+    }
     for (int i = 0; i < N; i += 2) {              /* free half of everything; the executable frees DSO blocks (cross-module) */
         free(dm[i]); dso_site_free(dc[i]); free(da[i]); free(dr[i]); dso_site_unmap(dmap[i], 65536);
         free(em[i]); free(ec[i]); free(er[i]);
     }
+    for (int i = 0; i < 50; ++i) dso_site_free(exe_site(5000));   /* the DSO frees executable blocks (Mesa frees what vrend/vkr allocated) */
     ps5wl_alloc_site_report();
     struct ps5wl_census_totals t;
     ps5wl_census_totals(&t);
     /* live: 200 of each of 7 sites (em, ec, dm, dc, da, dr(realloc), dmap) + keep */
     const uint64_t heap_live = 200ull * (3000 + 500 + 7000 + 1000 + 2000 + 4000 + 150000);
+    CHECK(usable_live >= heap_live && usable_live < heap_live * 115 / 100, "usable sizes %llu vs requested %llu", (unsigned long long)usable_live,
+          (unsigned long long)heap_live);
     CHECK(t.unmatched_free == 0, "unmatched frees %llu (a free was not matched to its allocation across module boundaries)", (unsigned long long)t.unmatched_free);
-    CHECK(t.live_n == 1400 && t.live_bytes >= heap_live && t.live_bytes < heap_live * 102 / 100,
-          "heap live n=%llu bytes=%llu want 1400 / ~%llu", (unsigned long long)t.live_n, (unsigned long long)t.live_bytes, (unsigned long long)heap_live);
+    CHECK(t.live_n == 1400 && t.live_bytes >= usable_live && t.live_bytes < usable_live + 4096,
+          "heap live n=%llu bytes=%llu want 1400 / %llu", (unsigned long long)t.live_n, (unsigned long long)t.live_bytes, (unsigned long long)usable_live);
     CHECK(t.sites_used >= 10, "only %llu sites: call sites were merged (frame walk lost the caller)", (unsigned long long)t.sites_used);
-    CHECK(t.map_live_n == 200 && t.map_live_bytes == 200ull * 65536, "map live n=%llu bytes=%llu", (unsigned long long)t.map_live_n, (unsigned long long)t.map_live_bytes);
-    CHECK(mm_add == 0 && mm_rm == 0, "exe mmap feed %d/%d (executable made no anonymous mmap)", mm_add, mm_rm);   /* DSO maps are reported, not executable ones */
+#if CENSUS_ROUTE
+    /* the one executable anonymous mapping is the layer's arena reservation (mimalloc maps it through the executable's wrapped mmap) */
+    struct ps5wl_alloc_stats arena;
+    ps5wl_alloc_get_stats(&arena);
+    const unsigned long long exe_maps = 1, exe_map_bytes = arena.arena_bytes;
+#else
+    const unsigned long long exe_maps = 0, exe_map_bytes = 0;
+#endif
+    CHECK(t.map_live_n == 200 + exe_maps && t.map_live_bytes == 200ull * 65536 + exe_map_bytes, "map live n=%llu bytes=%llu",
+          (unsigned long long)t.map_live_n, (unsigned long long)t.map_live_bytes);
+    CHECK(mm_add == (int)exe_maps && mm_rm == 0, "exe mmap feed %d/%d (executable maps: %llu)", mm_add, mm_rm, exe_maps);   /* DSO maps are reported, not executable ones */
     (void)keep;
     /* the executable's own 3000-byte site (200 live) must be attributed to a module+offset, not to nothing */
     const char *line = strstr(capture, "top-live rank=1 ");
     int exe_attributed = 0, dso_attributed = 0;
+    char exe_live[48], dso_live_c[48], dso_live_a[48];
+    snprintf(exe_live, sizeof(exe_live), "live_bytes=%llu ", (unsigned long long)usable_em);
+    snprintf(dso_live_c, sizeof(dso_live_c), "live_bytes=%llu ", (unsigned long long)usable_dc);
+    snprintf(dso_live_a, sizeof(dso_live_a), "live_bytes=%llu ", (unsigned long long)usable_da);
     for (const char *l = line; l && *l;) {
         const char *e = strchr(l, '\n');
         size_t n = e ? (size_t)(e - l) : strlen(l);
-        if (strstr(l, "top-live") && n < 600 && memmem(l, n, "live_bytes=600000 ", 18) && memmem(l, n, "pc0=ps5wl+0x", 12)) exe_attributed = 1;
-        if (strstr(l, "top-live") && memmem(l, n, "live_bytes=801600 ", 18) && memmem(l, n, "pc0=libdso.so+0x", 16)) dso_attributed = 1;
+        if (strstr(l, "top-live") && n < 600 && memmem(l, n, exe_live, strlen(exe_live)) && memmem(l, n, "pc0=ps5wl+0x", 12)) exe_attributed = 1;
+        if (strstr(l, "top-live") && (memmem(l, n, dso_live_c, strlen(dso_live_c)) || memmem(l, n, dso_live_a, strlen(dso_live_a))) && memmem(l, n, "pc0=libdso.so+0x", 16)) dso_attributed = 1;
         l = e ? e + 1 : NULL;
     }
     CHECK(exe_attributed, "executable site (3000 B x 200) is not attributed to ps5wl+offset");
     CHECK(dso_attributed, "DSO site (2000 B calloc x 200 + 4000 B aligned) is not attributed to libdso.so+offset");
+    dso_site_free_foreign();                      /* a libc block freed by the DSO: must reach libc (route: by address), not crash */
+#if CENSUS_ROUTE
+    struct ps5wl_alloc_stats st;
+    ps5wl_alloc_get_stats(&st);
+    CHECK(st.state == 2 && st.misrouted == 0 && st.fallback_exhausted == 0, "layer state=%d misrouted=%lu exhausted=%lu", st.state, st.misrouted,
+          st.fallback_exhausted);
+#endif
     printf("CENSUS_WRAP_DONE failures=%d\n", failures);
     return failures != 0;
 }

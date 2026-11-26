@@ -19,8 +19,23 @@
 
 #include "../../../../common/census/ps5wl_census.h"
 
+#if PS5WL_PROCESS_ALLOC
+/* -Dprocess_alloc=true with the census: the census wrappers are the executable's only heap wrap, and the heap itself is the process
+ * allocator layer (gpu-server/alloc), which routes foreign (libc/DSO) pointers to the SDK allocator by address. */
+#include "ps5wl_alloc.h"
+#define __real_malloc ps5wl_malloc
+#define __real_calloc ps5wl_calloc
+#define __real_realloc ps5wl_realloc
+#define __real_free ps5wl_free
+#define __real_posix_memalign ps5wl_posix_memalign
+#define __real_aligned_alloc ps5wl_aligned_alloc
+#define __real_memalign ps5wl_memalign
+#define census_usable_size ps5wl_malloc_usable_size
+size_t __wrap_malloc_usable_size(void *ptr) { return ps5wl_malloc_usable_size(ptr); }
+#else
 /* the SDK header's prototype (const or not) is irrelevant here: bind the symbol under a private name */
 extern size_t census_usable_size(void *ptr) __asm__("malloc_usable_size");
+#endif
 extern const char __ehdr_start;
 
 void *__real_malloc(size_t size);

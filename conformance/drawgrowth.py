@@ -2,8 +2,9 @@
 """Draw-growth host check: what does the real gpud (vtest -> vrend -> Zink -> RADV PS5 winsys host model) allocate and free per GL DRAW, and
 on which threads?
 
-  env/run python3 conformance/drawgrowth.py --gpud build/pmem/b-NAME/gpud-host-inplace [--mode hl|wr|var] [--frames 400] [--draws 600]
-                                            [--tc on|off] [--xmodel] [--expect flat|growth|report] [--out DIR]
+  env/run python3 conformance/drawgrowth.py --gpud build/pmem/b-NAME/gpud-host-inplace [--mode hl|wr|var|keep|cycle] [--frames 400] [--draws 600]
+                                            [--tc on|off] [--xmodel] [--expect flat|growth|report] [--max-live-per-draw BYTES] [--out DIR]
+  (keep with --draws 1: one linked program per draw, so --max-live-per-draw is the live heap per program the server may keep)
 
 Why (console, R45 Firefox anim.html and the user's sessions on the R45b installer, 9530 logs): the compositor's anonymous map grew by ~200 bytes
 per GL draw (Half-Life in game: ~1 new <=256 KiB region per 600-draw SUBMIT_CMD2) and never gave it back, while Half-Life's menu and GTA III
@@ -62,12 +63,14 @@ def report_lines(path, kinds=('top-growth', 'top-xfree'), n=6):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--gpud', required=True)
-    ap.add_argument('--mode', default='hl', choices=['hl', 'wr', 'var'])
+    ap.add_argument('--mode', default='hl', choices=['hl', 'wr', 'var', 'keep', 'cycle'])
     ap.add_argument('--frames', type=int, default=400)
     ap.add_argument('--draws', type=int, default=600)
     ap.add_argument('--tc', choices=['on', 'off', 'default'], default='default', help='gallium threaded context in the server (GALLIUM_THREAD)')
     ap.add_argument('--xmodel', action='store_true', help='run the server under the cross-thread retaining allocator model instead of the census')
     ap.add_argument('--expect', choices=['flat', 'growth', 'report'], default='report')
+    ap.add_argument('--max-live-per-draw', type=float, metavar='BYTES',
+                    help='census runs: also require window live growth <= BYTES per draw (keep mode with --draws 1: per linked program)')
     ap.add_argument('--radv-lib', help='libvulkan_radeon.so of a private host-model build')
     ap.add_argument('--out', default=str(WORK / 'drawgrowth'))
     ap.add_argument('--server-env', action='append', default=[], metavar='K=V', help='extra environment of the server (repeatable)')
@@ -198,6 +201,9 @@ def main():
         flat, growth = live_bpd < 4 and xfree_bpd < 8, live_bpd >= 32 or xfree_bpd >= 32
     (out / 'result.json').write_text(json.dumps(result, indent=1))
     ok = {'flat': flat, 'growth': growth, 'report': True}[a.expect]
+    if a.max_live_per_draw is not None and not a.xmodel:
+        ok = ok and live_bpd <= a.max_live_per_draw
+        print(f'  live ceiling {a.max_live_per_draw:.0f} B/draw: {"held" if live_bpd <= a.max_live_per_draw else "EXCEEDED"}')
     print(f'DRAWGROWTH_RESULT {"PASS" if ok else "FAIL"} expect={a.expect} mode={a.mode} tc={a.tc} xmodel={int(a.xmodel)} draws={draws}')
     sys.exit(0 if ok else 1)
 

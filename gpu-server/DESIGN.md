@@ -1173,8 +1173,8 @@ is not pool memory (the SHM fallback) stays unbindable. Not yet exercised on the
 
 Motive (R24, 2625.8 s): a gpud worker held `virgl_lock` for 3.1 s blocked in a kernel wait inside the SDK allocator (jemalloc in
 libSceLibcInternal), called from libgallium (`_mesa_glsl_parse -> ralloc_size -> malloc`); the holder of the allocator lock is unknown.
-The layer makes the EXECUTABLE's malloc family independent of that allocator on hot paths. **It does not cover the Mesa DSOs**; the
-R24 blocked call site itself is inside libgallium and stays on the SDK allocator until the DSOs are routed (see "DSO side").
+The layer makes the EXECUTABLE's malloc family independent of that allocator on hot paths. The Mesa DSOs join it only when they are the
+`deps/mesa/build.sh ps5 --process-alloc` set (see "DSO side"); production Mesa stays on the SDK allocator.
 
 ### Design
 - `gpu-server/alloc/ps5wl_alloc.{h,c}` over mimalloc 2.1.7 (pinned in `deps/versions.lock.json`; `deps/ps5/build.py mimalloc` builds
@@ -1197,8 +1197,9 @@ R24 blocked call site itself is inside libgallium and stays on the SDK allocator
   `MI_TLS_PTHREAD` (default heap in a pthread key; its only remaining TLS use is the message-printing guard, off). Reproduced on host
   (clang `-femulated-tls -static-libgcc`, no `MI_TLS_PTHREAD`): the test segfaults; with it, passes.
 - Knobs: meson `process_alloc` / `process_alloc_arena_mib` (compositor), `PS5WL_PROCESS_ALLOC=true`,
-  `PS5WL_PROCESS_ALLOC_ARENA_MIB`, launcher `make ps5wl-install-desktop.elf PROCESS_ALLOC=1 [PROCESS_ALLOC_ARENA_MIB=n]`. Mutually exclusive
-  with `alloc_site_profile` (both wrap malloc/free). Not enabled in any installer. mimalloc hands the arena out in 32 MiB blocks and every
+  `PS5WL_PROCESS_ALLOC_ARENA_MIB`, launcher `make ps5wl-install-desktop.elf PROCESS_ALLOC=1 [PROCESS_ALLOC_ARENA_MIB=n]`. Combines with
+  the census (`alloc_census`/`alloc_site_profile`): then the census wrappers (`alloc_site.c`) are the executable's only heap wrap and
+  serve from the layer, and `malloc_usable_size` is wrapped to ask the layer. Not enabled in any installer. mimalloc hands the arena out in 32 MiB blocks and every
   allocating thread owns at least one: size the arena for (threads + live large blocks) * 32 MiB; overflow only falls back to libc.
 
 ### Host verification (`gpu-server/tests/ps5wl-alloc*.c`, meson option `mimalloc_source`)
@@ -1251,17 +1252,24 @@ vrend/vkr):
   grep of gpu-server, compositor and the shims finds no `posix_memalign/aligned_alloc/memalign/valloc/reallocarray` caller).
 - Sony modules imported (`sceAudioOut*, scePad*, sceKeyboard*, sceMouse*, sceNet*, sceKernel*`): handle/buffer APIs, no allocator
   callbacks, no ownership transfer of executable memory.
-No transfer exists today. A Mesa DSO still allocates with, and frees to, the SDK allocator, so mixing never occurs.
+Without the DSO side no transfer exists: a production Mesa DSO allocates with, and frees to, the SDK allocator, so mixing never occurs.
 
-### DSO side (to route Mesa through the layer; `deps/mesa` is unchanged)
-1. A DSO set built like `--profile-dso-alloc` (separate prefix, only installed beside a matching `-Dprocess_alloc=true` payload): every
-   DSO that can free memory handed out by the layer (libgallium, libEGL, libGL, libvulkan, and any static libc++/ralloc user inside them) links
-   `-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=memalign,--wrap=posix_memalign,--wrap=aligned_alloc,--wrap=malloc_usable_size`
-   with `__wrap_X(...) { return ps5wl_X(...); }` for all eight and the extern `ps5wl_X` resolved at load from the executable's `.dynsym`
-   (the payload already exports them under the option; `ps5wl_alloc_site_dso_event` is the precedent). No `__real_*` is needed in the DSO:
-   `ps5wl_*` forwards over-limit, exhausted and foreign requests to the SDK allocator.
-2. All-or-none: once the DSOs call `ps5wl_*`, their frees are address-routed too; a DSO left unwrapped that frees a layer pointer crashes in jemalloc.
+### DSO side (`deps/mesa/build.sh ps5 --process-alloc [--profile-dso-alloc]`)
+1. A separate prefix (`build/mesa/ps5-process-alloc[-census]/sysroot`), installed only beside a matching `-Dprocess_alloc=true` payload:
+   every shared Mesa link (libgallium with RADV, libvulkan, libEGL, libGL, libGLES*) gets `deps/mesa/ps5_alloc_dso_wrap.c` compiled with
+   `PS5WL_DSO_ROUTE=1` and `--wrap` of malloc, calloc, realloc, free, posix_memalign, aligned_alloc, memalign, malloc_usable_size
+   (`cross/compiler.sh`, names from `PS5WL_MESA_ALLOC_DSO_WRAP_NAMES`); each `__wrap_X` calls the executable's exported `ps5wl_X`, bound at
+   load from the payload's `.dynsym` like the census event `ps5wl_alloc_site_dso_event` (console-proven by the R53 census). With
+   `--profile-dso-alloc` the same wrapper also reports census events and wraps mmap/munmap. The build audits every DSO: `ps5wl_malloc/
+   calloc/realloc/free` strong UND with a dynamic relocation, and no SDK heap import left.
+2. All-or-none: once the DSOs call `ps5wl_*`, their frees are address-routed too; a DSO left unwrapped that frees a layer pointer hands it to
+   the SDK allocator (host: the `conformance/census_test.py` mutant "production Mesa beside a process-allocator payload" fails the test).
 3. The exe/DSO pair must be built together; a wrapped DSO against an executable without the exports fails to load.
+4. Why not interpose `malloc` itself: the DSOs import `malloc` from libSceLibcInternal through the SDK loader; whether an executable
+   definition would win that binding is unproven on this loader, and SDK `__dlsym` rejects `RTLD_NEXT`. The `--wrap` route needs no such
+   guarantee.
+Host proof: `python3 conformance/census_test.py` builds the census executable and a stand-in DSO exactly as above in two configurations,
+census and census+route (mimalloc 2.1.7 with the console flags), and runs every mutant against each.
 
 ### Open risks (only a console run can prove)
 - Whether the stall holder is an executable thread or a DSO thread: the exe-only layer cannot help the latter. Run the stall sampler first.
@@ -1429,3 +1437,30 @@ has the same defect.  The stall itself: the virgl-lock holder and the compositor
 `sceLibcMspaceCalloc`/`sceLibcMspaceFree` -> libkernel mutex), the holder inside GLSL linking (`gl_nir_lower_optimize_varyings`, `st_finalize_program` ->
 `nir_sweep`) with `links=0` in the submit counters.  Census builds now also print `census: libc-heap` (Sony libc `malloc_stats_fast`: heap bytes held vs in use)
 and `census: vm-stats` (the console's `vm.stats.vm` page counts) every sample.
+
+## P-MEM: linked programs and compiled shader objects (2026-11-25, held patch gpu-server/core/patches/0064-…patch.held, NOT applied)
+
+R53 (stage A2, census Mesa actually instrumented, `r4s4r52-evidence/9530-native-compositor-R53.log`): Sony libc held 1.39 GB with 1.39 GB in use (a holder, not
+allocator retention); the census named it: ~7,900 linked GL programs alive in gpud (15,892 stage programs from `gl_nir_link_glsl`) and their NIR, ~790 MB of
+`gc_alloc_size` slabs plus the GLSL-to-NIR output of the compiled shaders.  Why it accumulates: guests keep their shader objects (KWin, Plasma, browsers, a game's
+shader set, Mesa's fixed-function cache), every vs/fs/... combination they draw with is one linked program in vrend, and vrend kept each variant's GL shader
+object for the variant's whole life, so Mesa kept that shader's GLSL IR and NIR (`glsl_to_nir`, freed only when the shader object goes).  Zink and st already
+drop their working NIR after the first variant (serialized copies stay).
+
+Patch 0064 (vrend; held: the `.held` suffix keeps it out of `gpu-server/build.py` and `tests/pmem-build.sh`, which apply every `core/patches/*.patch`):
+- Shader-object half (host-proven below): program lookups key on a per-variant serial instead of the GL shader name.  A non-separable variant is compiled
+  only when a program is linked from it, and after the link it is detached from the program and kept compiled only while it is among the 256 most recently
+  linked variants (`VREND_COMPILED_SHADER_CAP`); older ones are deleted (Mesa frees their IR and NIR) and compiled again from `glsl_strings` if a new
+  combination needs them.  Separable variants are unchanged.
+- Program-cap half (NOT proven, stopped): linked non-separable graphics programs in one LRU with a hard cap (`VREND_PROGRAM_LRU_CAP`).  Evicting a program
+  frees its GL objects, but the host measurement showed Zink's per-program state (zink shaders, SPIR-V, `zink_gfx_program`s) surviving the eviction; the cap
+  is not part of any build.
+The design direction instead: the second GL stack in the compositor process (vrend + Mesa GLSL + Zink) is the root problem; the process allocator layer
+with the Mesa DSOs routed ("Process allocator layer", "DSO side") removes the single SDK heap lock, and guest Zink on Venus would remove vrend.
+
+Host proof (`conformance/drawgrowth.py --mode keep`: each frame links one new game-sized program and keeps it; census live heap per program, `--draws 1`):
+R45b-equivalent vrend 992,802 B/program, RSS +271 MiB for 300 programs; with 0064 324,630 B/program, RSS +97 MiB, same time (14.4 vs 17.0 s);
+mutant m1 (compiled objects never retired) 992,885 B/program -> `--max-live-per-draw 400000` FAILS, fixed PASSES.  Shader-reuse load `--mode hl`
+(fixed-function, many combinations from shared shaders): 2.26 s vs 2.30 s (an immediate release without the compiled LRU cost 5.23 s: it recompiled shared
+shaders for every new combination); `--mode wr` 90.0 vs 92.8 s (0064), `--mode var` 21.3 vs 21.0 s (measured with the immediate-release variant), same live/xfree
+per draw, same gpud.log error counts.
