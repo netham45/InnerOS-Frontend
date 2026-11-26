@@ -1,0 +1,245 @@
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -817,7 +817,12 @@
+ #endif
+ 
+    /* VIRGL_RENDERER_THREAD_SYNC is a hint and can be silently ignored */
++#ifdef PS5WL_PS5
++   /* vrend uses a nonblocking pipe for thread wakeups on PS5. */
++   if (getenv("VIRGL_DISABLE_MT"))
++#else
+    if (!has_eventfd() || getenv("VIRGL_DISABLE_MT"))
++#endif
+       flags &= ~VIRGL_RENDERER_THREAD_SYNC;
+ 
+    if (state.client_initialized && (state.cookie != cookie ||
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -29,6 +29,9 @@
+ #include <stdatomic.h>
+ #include <stdio.h>
+ #include <errno.h>
++#ifdef PS5WL_PS5
++#include <fcntl.h>
++#endif
+ #include "pipe/p_shader_tokens.h"
+ 
+ #include "pipe/p_defines.h"
+@@ -371,6 +374,9 @@
+ 
+    float tess_factors[6];
+    int eventfd;
++#ifdef PS5WL_PS5
++   int sync_wake_write_fd;
++#endif
+ 
+    uint32_t max_draw_buffers;
+    uint32_t max_texture_buffer_size;
+@@ -414,6 +420,9 @@
+ };
+ 
+ static struct global_renderer_state vrend_state;
++#ifdef PS5WL_PS5
++static atomic_uint vrend_sync_trace_count;
++#endif
+ 
+ static inline bool has_feature(enum features_id feature_id)
+ {
+@@ -7288,11 +7297,92 @@
+    return done;
+ }
+ 
++#ifdef PS5WL_PS5
++static int vrend_create_sync_wake(void)
++{
++   int fds[2];
++   if (pipe(fds) < 0)
++      return -1;
++
++   for (unsigned int i = 0; i < 2; i++) {
++      int flags = fcntl(fds[i], F_GETFD);
++      if (flags < 0 || fcntl(fds[i], F_SETFD, flags | FD_CLOEXEC) < 0)
++         goto fail;
++      flags = fcntl(fds[i], F_GETFL);
++      if (flags < 0 || fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) < 0)
++         goto fail;
++   }
++
++   vrend_state.eventfd = fds[0];
++   vrend_state.sync_wake_write_fd = fds[1];
++   return 0;
++
++fail:
++   close(fds[0]);
++   close(fds[1]);
++   return -1;
++}
++
++static void vrend_close_sync_wake(void)
++{
++   if (vrend_state.eventfd != -1) {
++      close(vrend_state.eventfd);
++      vrend_state.eventfd = -1;
++   }
++   if (vrend_state.sync_wake_write_fd != -1) {
++      close(vrend_state.sync_wake_write_fd);
++      vrend_state.sync_wake_write_fd = -1;
++   }
++}
++
++static int vrend_notify_sync(void)
++{
++   const char byte = 1;
++   for (;;) {
++      ssize_t ret = write(vrend_state.sync_wake_write_fd, &byte, sizeof(byte));
++      if (ret == sizeof(byte) || (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
++         return 0;
++      if (ret < 0 && errno == EINTR)
++         continue;
++      return -1;
++   }
++}
++
++static void vrend_flush_sync_wake(void)
++{
++   char bytes[64];
++   for (;;) {
++      ssize_t ret = read(vrend_state.eventfd, bytes, sizeof(bytes));
++      if (ret > 0 || (ret < 0 && errno == EINTR))
++         continue;
++      break;
++   }
++}
++#else
++static void vrend_close_sync_wake(void)
++{
++   if (vrend_state.eventfd != -1) {
++      close(vrend_state.eventfd);
++      vrend_state.eventfd = -1;
++   }
++}
++
++static int vrend_notify_sync(void)
++{
++   return write_eventfd(vrend_state.eventfd, 1);
++}
++
++static void vrend_flush_sync_wake(void)
++{
++   flush_eventfd(vrend_state.eventfd);
++}
++#endif
++
+ static void vrend_renderer_check_queries(void);
+ 
+ void vrend_renderer_poll(void) {
+    if (vrend_state.use_async_fence_cb) {
+-      flush_eventfd(vrend_state.eventfd);
++      vrend_flush_sync_wake();
+       mtx_lock(&vrend_state.poll_mutex);
+ 
+       /* queries must be checked before fences are retired. */
+@@ -7310,9 +7400,22 @@
+ static void wait_sync(struct vrend_fence *fence)
+ {
+    struct vrend_context *ctx = fence->ctx;
++#ifdef PS5WL_PS5
++   uint32_t ctx_id = ctx ? ctx->ctx_id : 0;
++#endif
+ 
+    bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
+    do_wait(fence, /* can_block */ true);
++#ifdef PS5WL_PS5
++   /* Virgl contexts only accept ring zero; retain the ID across a destroyed context. */
++   if (atomic_fetch_add(&vrend_sync_trace_count, 1) < 256) {
++      struct timespec ts;
++      if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
++         virgl_warn("sync-wait-return mono_ns=%llu ctx_id=%u ring_idx=0 fence_id=%llu\n",
++                    (unsigned long long)ts.tv_sec * 1000000000ULL + ts.tv_nsec,
++                    ctx_id, (unsigned long long)fence->fence_id);
++   }
++#endif
+ 
+    mtx_lock(&vrend_state.fence_mutex);
+    if (vrend_state.use_async_fence_cb) {
+@@ -7325,8 +7428,8 @@
+    mtx_unlock(&vrend_state.fence_mutex);
+ 
+    if (!vrend_state.use_async_fence_cb) {
+-      if (write_eventfd(vrend_state.eventfd, 1))
+-         perror("failed to write to eventfd\n");
++      if (vrend_notify_sync())
++         perror("failed to write to sync wake\n");
+       return;
+    }
+ 
+@@ -7338,8 +7441,8 @@
+     * the current fence. */
+    if (signal_poll) {
+       mtx_lock(&vrend_state.poll_mutex);
+-      if (write_eventfd(vrend_state.eventfd, 1))
+-         perror("failed to write to eventfd\n");
++      if (vrend_notify_sync())
++         perror("failed to write to sync wake\n");
+ 
+       struct timespec ts;
+       int ret;
+@@ -7422,9 +7525,14 @@
+    }
+ 
+    if (vrend_state.eventfd == -1) {
++#ifdef PS5WL_PS5
++      if (vrend_create_sync_wake() < 0) {
++         virgl_error("Failed to create sync wake pipe\n");
++#else
+       vrend_state.eventfd = create_eventfd(0);
+       if (vrend_state.eventfd == -1) {
+          virgl_error("Failed to create eventfd\n");
++#endif
+          vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
+          return;
+       }
+@@ -7440,8 +7548,7 @@
+ 
+    vrend_state.sync_thread = u_thread_create(thread_sync, NULL);
+    if (!vrend_state.sync_thread) {
+-      close(vrend_state.eventfd);
+-      vrend_state.eventfd = -1;
++      vrend_close_sync_wake();
+       vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
+       cnd_destroy(&vrend_state.fence_cond);
+       mtx_destroy(&vrend_state.fence_mutex);
+@@ -7711,6 +7818,9 @@
+    }
+ 
+    vrend_state.eventfd = -1;
++#ifdef PS5WL_PS5
++   vrend_state.sync_wake_write_fd = -1;
++#endif
+    if (flags & VREND_USE_THREAD_SYNC) {
+       if (flags & VREND_USE_ASYNC_FENCE_CB)
+          vrend_state.use_async_fence_cb = true;
+@@ -7756,10 +7866,10 @@
+ {
+    vrend_state.finishing = true;
+ 
+-   if (vrend_state.eventfd != -1) {
+-      close(vrend_state.eventfd);
+-      vrend_state.eventfd = -1;
+-   }
++#ifdef PS5WL_PS5
++   vrend_free_sync_thread();
++#endif
++   vrend_close_sync_wake();
+ 
+    vrend_free_fences();
+    vrend_blitter_fini();
+@@ -11372,7 +11482,7 @@
+    list_inithead(&retired_fences);
+ 
+    if (vrend_state.sync_thread) {
+-      flush_eventfd(vrend_state.eventfd);
++      vrend_flush_sync_wake();
+       mtx_lock(&vrend_state.fence_mutex);
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+          /* vrend_free_fences_for_context might have marked the fence invalid

@@ -1,0 +1,16 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7345,8 +7345,13 @@
+       int ret;
+       vrend_state.polling = true;
+       do {
++#ifdef PS5WL_PS5
++         ret = clock_gettime(CLOCK_REALTIME, &ts);
++         assert(!ret);
++#else
+          ret = timespec_get(&ts, TIME_UTC);
+          assert(ret);
++#endif
+          ts.tv_sec += 5;
+          ret = cnd_timedwait(&vrend_state.poll_cond, &vrend_state.poll_mutex, &ts);
+          if (ret)

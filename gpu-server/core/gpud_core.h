@@ -1,0 +1,37 @@
+#ifndef PS5WL_GPUD_CORE_H
+#define PS5WL_GPUD_CORE_H
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+/* Callbacks run on vkr queue threads, including during context destruction. */
+typedef void (*gpud_retire_fn)(void *, uint32_t ring, uint64_t fence);
+size_t gpud_core_capset(void *data);
+uint32_t gpud_core_context_create(const char *name, gpud_retire_fn, void *opaque);
+void gpud_core_context_destroy(uint32_t ctx);
+/* The thread holding the Venus core lock (vkr submits, fences, blobs, imports run under it), since when (CLOCK_MONOTONIC ms) and in which call; false when free. */
+bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what);
+bool gpud_core_submit(uint32_t ctx, void *data, uint32_t bytes);
+bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence);
+/* The owned descriptor of a Venus blob (SHM, or the SHM-backed opaque fd of the driver), or -1.  map_info receives the render server's
+ * VIRGL_RENDERER_MAP_* value. */
+int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
+                   uint32_t flags, uint32_t *map_info);
+/* false when the context has no such resource (an owned blob or an import). */
+bool gpud_core_unref(uint32_t ctx, uint32_t res);
+
+/* S1 (dma-buf over SHM, docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11).
+ * Resource ids are unique across ALL contexts of the server (one counter): a context that imports another context's blob registers it under the SAME id, which is the id
+ * the exporter's Venus embeds in its command stream (VkImportMemoryResourceInfoMESA.resourceId). */
+uint32_t gpud_core_new_resource_id(void);          /* 0 = exhausted */
+/* Registers the shared-memory object `fd` (at least `size` bytes; the descriptor is CONSUMED, closed on every path) as resource `res` of `ctx`.  Returns 0 or an errno:
+ * EINVAL (bad arguments or a mapping failure), EEXIST (the context has `res` already), ENOENT (unknown context), EBUSY (the server is stopping). */
+int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size);
+
+/* vtest additions of S1 (private numbers, outside the range virglrenderer's vtest_protocol.h uses):
+ *   GET_PARAM(GPUD_VCMD_PARAM_RESOURCE_IMPORT) -> [valid=1, value=1]  (every other server answers valid=0)
+ *   GPUD_VCMD_RESOURCE_IMPORT [res_id, size_lo, size_hi, 0] + ONE data byte in a SEPARATE message carrying ONE SCM_RIGHTS descriptor -> reply [errno] (0 = ok);
+ *   a failure never disconnects. */
+#define GPUD_VCMD_RESOURCE_IMPORT       0x100u
+#define GPUD_VCMD_PARAM_RESOURCE_IMPORT 0x100u
+#endif

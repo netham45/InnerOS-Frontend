@@ -1,0 +1,1537 @@
+# Venus/vtest research — draft, not a plan
+
+**Historical research record.** The original investigation below stopped before
+any Venus presentation or PS5 build. Its frozen experiments now live under
+`venus-research/`; they are not the live server. The approved architecture is
+`PLAN.md`, and the in-process G1 implementation is described at the end of this
+document.
+
+## Finding and feasibility boundary
+
+**Unmodified virglrenderer 1.2.0 vtest is not a usable no-Vulkan-fd transport for
+PS5 RADV.** Its host-visible device-memory blob path needs Vulkan external-memory
+fd export/import. The separate command/reply/ring shared-memory path does not.
+Ordinary POSIX shared-memory fds passed with SCM_RIGHTS are not Vulkan external
+memory fds; preserving that distinction is central to this investigation.
+
+**[INFERENCE] A server-owned SHM_ANON allocation imported with
+VK_EXT_external_memory_host could replace the device-memory export path without
+changing the existing vtest client blob-create message.** This is a plausible
+adaptation, not a demonstrated feasibility result. Host execution, memory-type
+compatibility, lifetime correctness, PS5 GPU access to SHM_ANON mappings, and
+actual presentation remain unproven. Client-created SHM pages require additional
+protocol work and are not interchangeable with the server-owned proposal.
+
+The full originally requested acceptance (Venus vkcube frames to ps5wl with fd
+extensions disabled, plus PS5 compilation) was **not reached** before the stop.
+No implementation or additional builds should be inferred from these notes.
+
+## Exact source pins and citation convention
+
+`deps/versions.lock.json:14-18` contains the pins below. Ps5Deps added the two new
+entries after receiving locally measured SHA256 values; existing pins were not
+changed by this assignment.
+
+| Component | Pin | Archive SHA256 |
+| --- | --- | --- |
+| Mesa | 26.2.0, tag `mesa-26.2.0` | `efd4bb08cdb7c365a812cd4e6c9202ab55b2f22cdcd13c7d6c4f9647b799a4ef` |
+| pacbrew PS5 Mesa patch recipe | commit `722187f0ee246c0d7d57401c8a97de1c7f4e2ff0` | `26c85165813c98d372f8ce5f4aa9a5d3e0bbfd13a6c858c4e44494e7fdcdea8e` |
+| virglrenderer | 1.2.0, tag `1.2.0` | `f4f52db11297b52b35c8c2d5bf5e21b7997b52f8bfad99ea2b1c155997cff4ad` |
+| libepoxy | 1.5.10, tag `1.5.10` | `a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15` |
+| Vulkan-Tools / cube | 1.4.341, commit `48a4bcbdf619e57204783f8c1a04c76c160ddd5b` | `a7d94a95e8c4b4331ab291638b16d1ce622cee9a1e65389790af3d3fbe2f98b7` |
+
+Primary sources:
+
+- [Mesa 26.2.0 archive](https://mesa.freedesktop.org/archive/mesa-26.2.0.tar.xz)
+  and [tagged source](https://gitlab.freedesktop.org/mesa/mesa/-/tree/mesa-26.2.0).
+- [pacbrew pinned source](https://github.com/ps5-payload-dev/pacbrew-repo/tree/722187f0ee246c0d7d57401c8a97de1c7f4e2ff0/mesa).
+- [virglrenderer 1.2.0 archive](https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/1.2.0/virglrenderer-1.2.0.tar.bz2)
+  and [tagged source](https://gitlab.freedesktop.org/virgl/virglrenderer/-/tree/1.2.0).
+- [libepoxy 1.5.10 source](https://github.com/anholt/libepoxy/tree/1.5.10).
+
+Below, `V:` means a file in the **unmodified virglrenderer 1.2.0 archive**;
+line numbers do not include our experimental patches. Sources were extracted to
+`build/host/sources/virglrenderer-1.2.0` and
+`build/gpu-server/sources/virglrenderer-1.2.0`. The former has experimental source
+edits and therefore shifted line numbers. Use the pinned archive for original
+`V:` citations. `M:` means the prepared Mesa 26.2.0 tree at
+`build/mesa/sources/mesa-26.2.0`, including the existing pacbrew/repository patches
+at research time. The research did not edit that shared Mesa tree.
+
+## What vtest actually shares
+
+### Client transport and blob flags
+
+- `M:src/virtio/vulkan/vn_renderer_vtest.c:318-353` sends
+  `VCMD_RESOURCE_CREATE_BLOB` with type, flags, 64-bit size and 64-bit blob ID;
+  it reads a resource ID and **receives an fd from the server**. There is no
+  client-provided fd in this request.
+- **S1 (dma-buf over SHM, `core/patches/0007-dmabuf-over-shm.patch`, `vtest/vtest.c`).** The upstream
+  vtest has no import. gpud adds, outside the range virglrenderer uses:
+  `GET_PARAM(0x100)` -> `[valid=1, value=1]` and `VCMD 0x100 RESOURCE_IMPORT [res_id, size_lo, size_hi, 0]`
+  followed by ONE data byte in a separate message that carries ONE `SCM_RIGHTS` descriptor (the exporter's blob
+  object); the reply is `[errno]` and a failure never disconnects. Resource ids are gpud-wide (one counter): the
+  importer registers the object under the exporter's id, which is the id the exporter's Venus embeds in its command
+  stream. vkr maps an imported SHM resource at the host-pointer alignment and imports it with
+  `VkImportMemoryHostPointerInfoEXT`; an import is never exported again. Test: `tests/vtest-import.py`
+  (`--standin` runs the same wire contract against virglrenderer's `virgl_test_server --no-fork --multi-clients` with
+  the stand-in's `0008` patch). `ps5wl_gpud_wait_resource_idle(fd, timeout_ms)` is the compositor's side of the
+  ordering (S2): it resolves the descriptor to the connections holding that object by `(st_dev, st_ino)` and waits
+  for the fences they had submitted before the call.
+- `V:vtest/vtest_protocol.h:179-191` defines `GUEST=1`, `HOST3D=2`,
+  `HOST3D_GUEST=3`; `MAPPABLE=1<<0`, `SHAREABLE=1<<1`, `CROSS_DEVICE=1<<2`.
+- `M:src/virtio/vulkan/vn_renderer_vtest.c:691-725` maps Vulkan host-visible
+  memory to `MAPPABLE`, external-handle requests to `SHAREABLE`, and dma-buf
+  external-handle requests to `CROSS_DEVICE`. A nonzero device-memory object ID
+  is used as the `HOST3D` blob ID.
+- `M:src/virtio/vulkan/vn_renderer_vtest.c:628-670` maps the returned fd with
+  `MAP_SHARED`. Its comment explicitly calls treating dma-buf mmap and
+  `vkMapMemory` as equivalent a wrong assumption. Export-to-dma-buf simply
+  duplicates the saved fd for a shareable blob. A plain shm fd must never be
+  advertised as a dma-buf through that operation.
+- `V:vtest/vtest_renderer.c:439-471` implements fd transfer with `sendmsg` /
+  `SCM_RIGHTS`. `V:vtest/vtest_server.c:405-424` creates and binds an AF_UNIX
+  stream socket. The client chooses `VTEST_SOCKET_NAME` at
+  `M:src/virtio/vulkan/vn_renderer_vtest.c:980-1003`.
+
+### Command/reply/ring memory is already ordinary shared memory
+
+- `M:src/virtio/vulkan/vn_renderer_vtest.c:771-812` requests a mappable blob
+  with blob ID zero, receives its fd, mmaps it shared, then closes the fd.
+  `:1013-1015` chooses `HOST3D` for this shared-memory allocation path.
+- `V:src/venus/vkr_context.c:275-306` creates blob-zero backing with
+  `os_create_anonymous_file`, mmaps it, and returns a `VIRGL_RESOURCE_FD_SHM`
+  blob. This allocation is not a `VkDeviceMemory` export.
+- `V:src/mesa/util/anon_file.c:95-126` documents SCM_RIGHTS sharing and uses
+  `memfd_create` on Linux or `shm_open(SHM_ANON, ...)` on FreeBSD. Thus upstream
+  already has a relevant POSIX shared-memory primitive; it is not proof that
+  GPU-accessible Vulkan device memory is backed by it.
+
+### Device memory is not the same shared-memory path
+
+- `V:src/venus/vkr_device_memory.c:246-259` translates private
+  `VkImportMemoryResourceInfoMESA` into a Vulkan fd import.
+- `V:src/venus/vkr_device_memory.c:267-360` forces host-visible allocations
+  toward dma-buf/opaque-fd export, or externally allocated dma-buf import via
+  GBM/udmabuf. `:363-386` records valid fd types. The comment at `:267-276`
+  acknowledges the specification problem of binding external memory to
+  non-external buffers/images. There is **no external-memory-host import
+  alternative** in this release's allocation path.
+- `V:src/venus/vkr_physical_device.c:193-241` queries dma-buf/opaque-fd
+  exportability and selects GBM/udmabuf fallbacks. Those fallbacks still need
+  dma-buf support; they do not solve PS5's no-fd case.
+- `V:src/venus/vkr_device_memory.c:499-615` exports a device-memory blob.
+  `:530-564` chooses dma-buf or opaque-fd and otherwise reports
+  `mem is not exportable`; `:582-593` calls `vkGetMemoryFdKHR` unless GBM or
+  udmabuf already supplied a dma-buf. `CROSS_DEVICE` requires dma-buf.
+- `V:vtest/vtest_renderer.c:1349-1447` decodes the blob request and exports
+  `HOST3D` resources. At `:1415-1420` vtest accepts only DMABUF or SHM fd types,
+  **rejecting OPAQUE**. It sends the accepted fd at `:1435-1443`.
+- `V:src/virglrenderer.c:1328-1343` preserves the resource fd type when
+  exporting a blob; it does not convert opaque Vulkan fds into shm fds.
+- `V:src/venus/vkr_allocator.c:219-223` separately hard-requires
+  `VK_KHR_external_memory_fd` for its opaque-fd mapping allocator. That is not
+  an fd-free fallback for vtest; the vtest export restriction above remains.
+
+Therefore it is imprecise to say “vtest uses shmem, so it will work unchanged.”
+Blob-zero transport memory is shmem; host-visible Vulkan device-memory blobs
+are exported external GPU memory in the unmodified renderer.
+
+## Host Vulkan requirements: hard gates versus functional needs
+
+There is **not** a universal vkr instance-creation requirement for all Linux
+external-fd extensions:
+
+- `V:src/venus/vkr_instance.c:109-123` rejects guest instance extensions and
+  requires host Vulkan **1.1**; optional validation adds its own layer/debug
+  extensions at `:145-152`.
+- `M:src/virtio/vulkan/vn_instance.h:21` defines
+  `VN_MIN_RENDERER_VERSION=VK_API_VERSION_1_1`.
+  `vn_instance.c:73-107` and `vn_physical_device.c:1484-1512` enforce it for
+  renderer instance/device versions. `vn_instance.c:174-185` also checks the
+  negotiated protocol XML version.
+- `V:src/venus/venus-protocol/vulkan_core.h:72-75` pins renderer protocol
+  headers to Vulkan **1.4.307**. Mesa's newer API headers do not imply the wire
+  peer supports every newer command/extension.
+- `V:src/venus/vkr_device.c:130-155` appends
+  `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, and
+  `VK_KHR_external_fence_fd` **only when detected**. The physical-device
+  extension filtering is at `V:src/venus/vkr_physical_device.c:245-303`.
+- `V:src/venus/vkr_queue.c:31-40` attaches an export-fence create structure
+  only when external-fence-fd support exists. Ordinary Vulkan fence completion
+  is available otherwise; external fence fds are not a global hard gate.
+- `M:src/virtio/vulkan/vn_renderer_vtest.c:879-910` advertises no external
+  sync and no dma-buf import for vtest. It requires the renderer's blob-zero,
+  wait-sync and multiple-timeline protocol capabilities.
+- `V:src/venus/vkr_renderer.c:66-69` requires internal thread-sync and
+  asynchronous-fence-callback renderer flags. These are virglrenderer flags,
+  not Vulkan device extensions.
+
+The **functional memory requirement** is stricter than instance creation:
+without an exportable/importable fd path, upstream cannot expose ordinary
+host-visible application Vulkan memory to Venus. The proposed replacement
+would instead require host `VK_EXT_external_memory_host`, suitable host-visible
+memory-type bits, alignment and coherent CPU/GPU access. No implementation here
+has established that this replacement meets those constraints on PS5.
+
+## SHM_ANON + host-pointer import hypothesis
+
+The minimal protocol-preserving variant considered was **server-owned memory**:
+
+1. For host-visible allocations that would otherwise need fd export, create an
+   ordinary shared object (`memfd` on host; `SHM_ANON` on PS5), size it and map
+   it in the GPU-owning process.
+2. Meet `minImportedHostPointerAlignment`; query
+   `vkGetMemoryHostPointerPropertiesEXT` and check the requested memory type.
+   Import the server's mapped pointer with
+   `VkImportMemoryHostPointerInfoEXT` / `HOST_ALLOCATION_BIT_EXT` in the host
+   `vkAllocateMemory` call.
+3. Retain mapping and fd until the corresponding Vulkan memory is actually
+   freed, including context/device destruction and error paths.
+4. When vtest creates the associated non-shareable device-memory blob, return
+   a duplicated **SHM** fd. The existing client mmap then refers to the same
+   pages without `vkGetMemoryFdKHR`, dma-buf or client direct-memory use.
+5. Do not offer dma-buf, cross-device or general external-memory export for
+   that resource. These semantics cannot be fabricated from a shm fd.
+
+**[INFERENCE]** This could avoid a client-side wire change because the current
+blob response already transports an fd and vtest accepts SHM. It does not remove
+fds from the IPC protocol, only Vulkan external-memory fd extensions.
+
+For **client-provided** SHM_ANON pages, the existing `CREATE_BLOB` request has no
+incoming-fd slot. A real client-to-server import operation and resource identity
+would be needed, and Vulkan allocation would have to use those pages before
+binding resources. Sending a raw client virtual address would be incorrect:
+only the server's own mapping address is importable in the server Vulkan device.
+No such client-provided-memory operation was implemented here.
+
+Important unresolved constraints:
+
+- Host-import memory-type compatibility cannot be assumed merely from support
+  for `VK_EXT_external_memory_host`.
+- Import size/alignment, memory lifetime after `vkFreeMemory`, allocation
+  failure cleanup, client disconnect and whole-device destruction need review.
+- GPU/CPU coherence and visibility are not established by a CPU-only IPC test.
+  vtest's no-op flush/invalidate behavior is not a general non-coherent-memory
+  solution (`M:vn_renderer_vtest.c:619-625` for flush).
+- The upstream external/non-external resource binding specification caveat
+  remains relevant to a host-import implementation; it cannot be omitted from
+  correctness review just because upstream already has an analogous issue.
+- PS5 anonymous-private host-pointer GPU access does not prove host-pointer
+  GPU access to cross-process SHM_ANON pages. No such console GPU probe was run.
+
+Existing console IPC evidence is narrower and useful:
+`probes/RESULTS.md:14-22,34-67` records separate-payload SCM_RIGHTS and full
+bidirectional 32-MiB SHM_ANON CPU coherence. `:97-107` records the broken
+`F_DUPFD_CLOEXEC` behavior. The production descriptor shim must cover every new
+server/client binary; trusting successful CLOEXEC flags is unsafe on this PS5.
+
+## Wayland presentation: client-side WSI, not server VideoOut
+
+- `M:src/virtio/vulkan/vn_wsi.c:131-185` initializes common Mesa WSI and
+  selects its software-device transport option when the renderer lacks
+  dma-buf support. This is not a request to execute Vulkan shaders in the
+  client; Vulkan operations still go through the Venus renderer.
+- `M:src/virtio/vulkan/vn_physical_device.c:1016-1054` bases Venus external
+  memory support on the renderer's dma-buf extension.
+- Existing repository patch
+  `deps/mesa/patches/0001-wayland-hardware-shm.patch:35-65` binds `wl_shm`
+  even for hardware devices and selects shm when the compositor lacks dma-buf.
+  `:91-104` selects CPU-image transport and reserves direct shm host-pointer
+  import for the software-device case. `:105-124` waits for completion before
+  the CPU consumes mapped image data.
+- `M:src/vulkan/wsi/wsi_common.c:3588-3617` maps image-to-buffer staging
+  memory and selects the buffer-blit path unless linear-image handling is
+  requested. `:2893-2900` contains the patched CPU-consumption fence wait.
+
+**[INFERENCE]** For a no-fd Venus renderer, presentation could therefore use a
+GPU-produced image, host-visible staging backed by the proposed shared memory,
+CPU consumption/copy in client WSI, and an ordinary Wayland wl_shm buffer sent
+to ps5wl. The client and compositor may use different shared objects; zero-copy
+presentation is not established or required by the research. No Venus
+presentation run confirmed the exact path, image correctness or synchronization.
+Existing direct-lavapipe cube evidence in `clients/vkcube/README.md:74-87` is not
+Venus evidence and must not be relabelled.
+
+## Embedding issue: a worker thread alone does not stay in the BigApp
+
+The intended process-budget observation supplied by the coordinator is that
+plain elfldr clients have no direct-memory budget, while foreground compositor
+BigApp owns the usable pool. A GPU service therefore must execute Vulkan in
+that process, not simply launch an ordinary server payload.
+
+There is a significant upstream process-boundary trap:
+
+- `V:vtest/vtest_server.c:301-304` sets both VENUS and RENDER_SERVER flags.
+- `V:src/proxy/proxy_server.c:88-115` first asks for a supplied server fd;
+  without one, `:39-85` **forks and execs** `virgl_render_server`.
+- `V:server/main.c:9-25` explains that worker threads are threads of the
+  render-server process. `-Drender-server-worker=thread` does **not** embed
+  that render-server process in the compositor.
+- `V:server/render_server.c:100-171,209-220` is an argc/argv + getopt entry
+  point; embedding it naively in a second thread would also introduce global
+  getopt state and lifecycle concerns.
+
+A possible interface discussed with Ps5Backend was a compositor-linked
+`gpu-server` library with a start/stop boundary and socket
+`/system_tmp/ps5wl-vtest`. No library/header or compositor callsite was written.
+An in-process render-server endpoint supplied through the existing server-fd
+callback is a candidate, not an approved solution. It would need ownership of
+thread startup, endpoints, context workers, shutdown and failure propagation;
+using the existing fork fallback would miss the actual budget requirement.
+
+No compositor files were edited. Ps5Backend acknowledged ownership boundaries
+and required host/protocol evidence and coordinator approval before integration.
+
+## Build research and GL dependency issue
+
+- Mesa Venus build input is `-Dvulkan-drivers=virtio`, with Wayland enabled for
+  this use. `M:src/virtio/vulkan/meson.build:125-146` includes vtest on
+  non-Windows, adds virtgpu only for KMS/DRM systems, and includes Wayland WSI.
+  `:157-168` builds `libvulkan_virtio` as a shared library.
+- The client needs the Venus ICD plus Wayland/runtime support, not RADV's PS5
+  winsys or direct-memory allocator. **[INFERENCE]** Its normal vtest path can
+  run without allocating client-side GPU memory. A PS5 build was not attempted.
+- The pinned Mesa preparation and patch convention is
+  `deps/mesa/build.py:51-64`; shared sources should not be repurposed or
+  reconfigured under another agent's active build. The experimental recipe
+  uses its own `build/gpu-server/mesa` source area.
+- `V:meson.build:85` requires libepoxy unconditionally. `V:src/meson.build:34-45,
+  141-162` compiles the GL vrend sources and links epoxy even when runtime
+  `--no-virgl` will be used. That runtime switch is not a build-time Venus-only
+  configuration. `V:src/virglrenderer.c:28,46-47` includes epoxy/vrend headers.
+- libepoxy 1.5.10 was built with `-Dglx=no -Degl=no -Dx11=false -Dtests=false`.
+  This produced an epoxy dispatch library without adding host distro GL/X11
+  dependencies. It does not supply a PS5 GL implementation; vtest would still
+  run in `--no-virgl` mode.
+- `V:meson.build:337-359` enables Venus/render server, supports dynamic Vulkan
+  loading, and uses epoll-shim on FreeBSD. `:383-389` selects worker type.
+- `V:src/venus/vkr_library.c:39-69` originally dlopens `libvulkan.so.1` or
+  `libvulkan.so` and resolves `vkGetInstanceProcAddr`. Host lavapipe exports an
+  ICD resolver (`vk_icdGetInstanceProcAddr`); the experimental patch adds the
+  existing project `PS5WL_VULKAN_LIBRARY` convention and ICD-resolver fallback.
+- `build/ps5/cross.ini:2-3` selects the repository compiler wrappers.
+  `cross/pkg-config:6-10` forcibly confines lookup to the normal PS5 sysroot.
+  **[INFERENCE]** An isolated new prefix in the experimental recipe will need
+  a reviewed cross/pkg-config arrangement; environment overrides alone do not
+  change that wrapper. This was noticed but not implemented before the stop.
+
+## Observed builds and exact non-results
+
+All build attempts were inside `env/run`; no console tool was invoked here.
+
+1. Host libepoxy 1.5.10 configured, compiled and installed successfully under
+   `build/gpu-server/host/sysroot`. The completed install output is in session
+   artifact `artifact://564` and subsequent build outputs.
+2. Initial virglrenderer builds encountered real portability failures with the
+   pinned host glibc/Clang 23.1.1 combination:
+   - `artifact://564`: bundled C11 `once_flag` / `call_once` conflicted with
+     glibc declarations.
+   - `artifact://567`: native-C11 substitution exposed missing pthread
+     declarations; TGSI `memchr` assignment discarded const.
+   - `artifact://570`: `vtest/threadpool.c` lacked an explicit stdlib include.
+   - `artifact://577`: native thread substitution lacked upstream's private
+     `_MTX_INITIALIZER_NP` macro.
+3. The last build (`env/run python3 gpu-server/build.py host --upstream`,
+   job `bg_222`) **did complete the host virglrenderer/vtest links and install**
+   after the experimental portability/loader patch. Its output includes:
+   `Linking target vtest/virgl_test_server`,
+   `Linking target server/virgl_render_server`, and installation of both.
+   This invocation omitted the host-pointer-memory patch; it is not evidence
+   that the replacement memory implementation compiles.
+4. That same job was canceled immediately on the coordinator's stop message.
+   At cancellation it had applied existing Mesa patches and the experimental
+   lavapipe constraint patch, then entered Meson setup for the private
+   `virtio,swrast` Mesa build. No completed Venus ICD or constrained lavapipe
+   build was observed. Cancellation and captured output are available at
+   `proc://bg_222` in this session.
+5. `gpu-server/smoke.py` was **never executed**. There is no reproduced runtime
+   baseline failure, no no-fd presentation log, no pixel/readback result and
+   no established protocol-version compatibility run for this Mesa/vkr pair.
+6. No PS5 compilation, upload, deployment, console GPU action, fork experiment,
+   process inspection or log pull was performed by this assignment.
+
+At the subsequent coordinator console-down notice, there were **no owned
+console jobs or log pullers to cancel and no last console log lines held here**.
+The only owned active job was the host build already canceled above. The
+coordinator reported the console outage after another experiment; these notes
+have no independent console observation of its cause.
+
+## Unreviewed partial code left in place by instruction
+
+These files are **not reviewed, not accepted, and not safe deployment inputs**:
+
+| File | Partial intent / limitations |
+| --- | --- |
+| `gpu-server/build.py` | Isolated pinned epoxy/virgl/Mesa build experiment; host baseline got through virgl install only. PS5 isolation, cross dependencies and end-to-end outputs remain unproven. `--upstream` means no host-pointer patch, not pristine upstream: portability and direct-ICD loading patch still applies. |
+| `gpu-server/smoke.py` | Unexecuted host harness for private headless ps5wl, vtest, and existing cube; expects 120 frames/commits and no-fd markers. It does not yet establish rendered image correctness, and its baseline expectation has not been tested. |
+| `gpu-server/patches/0001-native-linux-threads.patch` | Experimental host portability plus direct-ICD loader changes. Compiled in the final host virgl invocation. Native mutex representation assumption and portability need review. |
+| `gpu-server/patches/0002-host-pointer-memory.patch` | Experimental server-owned shared-memory allocation/import/export path across vkr memory/physical-device/device code. **Never compiled or run.** Alignment arithmetic, lifetime on every teardown path, import restrictions and resource binding semantics remain unreviewed. No client-provided SHM operation is present. |
+| `gpu-server/mesa-patches/0001-lavapipe-no-external-fd.patch` | Experimental `PS5WL_NO_EXTERNAL_FD` host-driver extension masking. Patch application was observed; no completed constrained driver build or runtime extension enumeration was observed. |
+
+Generated source edits also remain in
+`build/host/sources/virglrenderer-1.2.0` and private generated sources/artifacts
+remain under `build/gpu-server/`. They are disposable research state, not
+additional checked-in source pins. No compositor integration, public server
+API or PS5 service binary was implemented. The coordinator requested a separate
+proper plan/review pass; this document deliberately does not prescribe one.
+
+## Approved G1 implementation
+
+The live build is `env/run python3 gpu-server/build.py host` (or `host
+--sanitize`). It verifies the pinned virglrenderer archive and applies
+`core/patches/0001-in-process-host-memory.patch` to a private generated tree
+under `build/gpud/sources/`. Patch changes invalidate that generated source
+cache. `meson.build` compiles vkr and its small Mesa utility dependencies
+directly: no vrend, libepoxy, proxy, upstream vtest server, render-server binary,
+fork or exec path is linked.
+
+`include/ps5wl_gpud.h` is the compositor boundary. The front ends share the
+renderer registry, while every accepted vtest connection has its own thread.
+Listening sockets are nonblocking and a private wake pipe stops each accept
+loop without relying on shutdown of a listening socket. vtest implements only
+the approved Venus v4 commands; other commands or malformed lengths disconnect
+that client. The actual pinned protocol has MAX_TIMELINE_COUNT=1 and
+HAS_TIMELINE_SYNCOBJ=2; there is no HOST_COHERENT_DMABUF_BLOB enum in that pin.
+The server returns zero/unsupported for unrecognised parameters and advertises
+64 pipe-backed timelines, not DRM syncobjs.
+
+Host-visible allocations import server-created ordinary shared pages, rounded
+to at least 16 KiB and aligned to the host import requirement. A temporary
+logical-device query determines the importable memory-type mask before memory
+properties are advertised. Both base memory-properties replies and Properties2
+replies use that same mask. The memory-mask unit test includes a fake second
+host-visible type that is not importable. Device-memory blob exports carry SHM,
+never a fabricated dma-buf. Each exported resource owns a separate server
+mapping, so its lifetime is independent of vkFreeMemory; the Vulkan allocation
+owns the imported mapping and SHM descriptor until Vulkan memory destruction.
+The host-memory quota follows those backing pages: freeing an exported Vulkan
+allocation transfers its existing charge to the retained resource, and the
+charge is released only when that resource is unreferenced. Reusing a guest
+Vulkan object ID cannot overwrite an earlier retained resource's charge.
+Actual Vulkan fd-export call sites are counted in the shutdown log.
+
+A sync wait's fd is readable ONLY when its points are reached: Venus' vtest renderer (`sync_wait_poll`) reads "readable" as
+VK_SUCCESS, "not readable" as VK_TIMEOUT and a hang-up without data as VK_ERROR_DEVICE_LOST.  Until 2026-11-25 gpud also wrote the byte
+when a wait timed out, so every unready `vkGetFenceStatus`/`vkWaitSemaphores` poll of every Venus app answered "signalled": Zink over Venus
+then reset command pools that lavapipe's queue thread was still walking (SIGSEGV in `lvp_execute_cmd_buffer` after ~20 submits; the
+default-off vkr instrumentation `GPUD_VKR_CMDBUF_CHECK` counted vkResetCommandPool on command buffers still pending on the host, with
+no host-side guest wait in between), and any Venus app that polls could free or rewrite memory the GPU still used.  Now: a zero-timeout
+wait that is not ready gets the read end of one per-connection pipe that is never written and never closed while the connection lives
+(no pipe or waiting entry per poll); a finite wait owns a fresh pipe pair, is written at most once and only when ready, and after its
+deadline keeps its write end open (unwritten) until its points are reached, so the guest's own poll sees VK_TIMEOUT, never a hang-up, even
+if the guest thread starts that poll late; only while more than `EXPIRED_WAIT_KEEP` (256) expired entries exist are those older than
+`EXPIRED_WAIT_GRACE_MS` (30 s) past their deadline closed.  The server keeps its
+read end until after the write so a dead client cannot raise SIGPIPE in the compositor.  Host proof: `tests/vtest-sync-wait-timeout.py`
+(pre-fix build and two mutants fail it) and `conformance/venus_gl.py` (Zink over Venus survives; pre-fix gpud dies with SIGSEGV).
+Asynchronous fence callbacks do not hold the shared core registry lock across front-end code.
+Shutdown disconnects both front ends and shares one caller-specified drain
+deadline; timeout returns -EBUSY without finalizing vkr or freeing live mappings.
+
+`env/run gpu-server/tests/vtest-cube --sanitize` orchestrates the private
+headless compositor, an independent **test host process with an embedded gpud**
+(threads only), and Venus cube clients using the host no-external-fd lavapipe
+variant from `deps/mesa`. It requires 120 Wayland shm presents, two concurrent
+clients, pipe/sync protocol regressions, malformed-client/stalled-peer
+isolation, zero measured Vulkan fd exports, and SHM fd/mapping counts returning
+to baseline after a killed client. Logs are retained under
+`build/gpud/logs/{host,sanitize}`; no console action occurs in this harness.
+Both normal and ASan/LSan/UBSan native suites have passed: single 120-frame
+client, killed-client cleanup, and two simultaneous 120-frame clients, with
+zero measured Vulkan fd exports. SHM descriptor/mapping counts were `(0, 0)`
+at baseline, `(12, 22)` with the victim active, and `(0, 0)` after its death in
+both variants. Sanitizer checking used leak detection without suppressions or
+driver preloading. The render regression separately passed a 1 MiB quota test:
+a retained 640 KiB exported resource rejects another 640 KiB blob after
+vkFreeMemory, and permits it after RESOURCE_UNREF.
+
+The sanitizer run reproduced two pinned-vkr lifetime/arithmetic defects now
+fixed by the live patch: signed `1 << 31` in extension-mask construction, and
+missing encoder/decoder finalization in `vkr_ring_destroy` (per-ring temporary
+decoder pools leaked across client teardown). The post-vkFreeMemory blob alias
+is also exercised by the render-protocol test, which writes a Venus reply
+through the still-live resource after freeing the Vulkan allocation.
+
+PS5 compile/link uses `env/run python3 gpu-server/build.py ps5`, including the
+repository `cross/bin/prospero-clang` compatibility wrappers. The static archive,
+header and `lib/pkgconfig/ps5wl-gpud.pc` install in `build/ps5/sysroot`.
+The PS5 builder writes `libps5wl-gpud.a.source-receipt.json` beside the archive:
+it records the archive SHA-256, build settings, and SHA-256 of each local GPU
+source, pinned upstream/patch input, and staged renderer source. Compositor and
+installer builds verify the complete receipt, including the requested HOST3D,
+trace and profiling switches, and refuse missing, stale or mismatched archives;
+rebuild gpud before packaging after any source or profile change. A tested
+OpenGL 4.6 desktop requires `gpu-server/build.py ps5 --host3d`, then
+`PS5WL_GPUD_HOST3D=1 compositor/build.sh ps5` and
+`make -C launcher ps5wl-install-desktop.elf GPU_HOST3D=1`. Without those
+matched settings the safe default intentionally clears guest buffer storage
+and exposes OpenGL 4.3, not 4.6. The compositor records its linked GPUD
+archive SHA beside the payload, and the installer rejects a payload built
+against any other archive. The installer retains the source manifest and its
+SHA-256 next to its ELF.
+
+The adaptive desktop profile now enables `venus_direct_pool` by default
+(`PS5WL_VENUS_DIRECT_POOL=true`); an omitted build flag must not silently turn
+off its pre-donation `LKL_DMEMPOOL_EXPORT`. Confirm the startup log records
+`venus-pool: core export rc=0` and `ps5: dmem pool … exported` before BOOT.
+`PS5WL_MESA_CACHE_STATS=true` enables native-only Mesa disk-cache hit/miss
+reporting at cache destruction; `gpu-server/build.py ps5 --submit-pc-profile`
+enables bounded (32 samples/request) SIGUSR1 PC histograms for >1 s virgl
+submits in a diagnostic build. Both diagnostics are off by default; neither
+sets a Linux guest environment option.
+
+The PS5 Vulkan library default is `/data/ps5wl/libvulkan.so.1`, overridable with
+`PS5WL_VULKAN_LIBRARY`; no environment is needed in the hbldr-launched app.
+PS5 logger messages use the compositor's ps5log path. The console defaults to
+**1 GiB charged HOST_VISIBLE bytes per context**, 3 GiB device-local bytes per
+context and 64 concurrent GPU contexts; neither byte limit reserves backing.
+The 1 GiB host admission limit budgets the 512 MiB pinned Venus direct pool
+plus up to 512 MiB flexible-SHM fallback; the latter is a policy ceiling, not
+a measured free-flexible-memory guarantee. The 3 GiB device-local limit reflects
+the 12 GiB direct range after the 8 GiB guest donation and 512 MiB Venus pool,
+leaving 512 MiB for RADV/VideoOut/virgl and other direct allocations. Actual
+pool exhaustion, SHM mapping and RADV allocation may fail below these limits;
+quota acceptance never fabricates Vulkan backing. Both explicit per-context
+byte overrides remain authoritative. Host defaults remain 512 MiB host,
+1 GiB device-local and 32 contexts. Venus normally submits vkAllocateMemory
+asynchronously (`vn_device_memory.c`); a vkr allocation refusal is not in
+general a synchronous error returned to the stock guest. The native
+`tests/gpud-quota.c` fixture exercises 160 device-local 8 MiB reservations
+(1,280 MiB), 128 host-visible 8 MiB reservations, overrides, release and
+overflow without allocating Vulkan/physical memory.
+On the six-word Venus `RESOURCE_CREATE_BLOB` wire, a refused individual blob
+returns `[0, ENOMEM]` or `[0, EINVAL]` rather than closing the connection.
+The core must support this refusal reply (hwgl13n or newer); an older core
+interprets it as a protocol error. `tests/vtest_protocol.py` verifies the
+native socket remains alive for subsequent requests, and
+`tests/ps5-venus-pool.c` exercises GravityMark's three 32 MiB HOST_VISIBLE
+buffers in a registered 512 MiB pool.
+
+The Venus/virgl direct pool is not a fixed size: the 512 MiB (`VENUS_POOL_MIB`) reserved before guest BOOT is chunk 0, and a
+request that fits no chunk takes another chunk (at least 128 MiB, the request when larger) from the console's remaining direct
+memory, up to the core's 8 pools / 4 GiB. Growth is admitted by the `VENUS_POOL` charge, which shares the direct limit with RADV
+(the RADV reserve stays untouched), exported with `LKL_DMEMPOOL_EXPORT` by the controller's ops
+(`ps5wl_venus_set_ops`), and given back by `ps5wl_venus_trim` (1 Hz diagnostics worker) after 10 s fully idle; the core's
+RELEASE refuses while a guest blob still maps the chunk. The slice charge is taken after the allocation and returned before the
+free, so the pool charge never drops below the live slice charge. `tests/ps5-venus-grow.c` (real `gpu_budget.c`, fake SDK with a
+physical-range model) covers growth, trim, deferral while busy, refusal at the direct limit, RADV coexistence, the pool cap,
+concurrent growth and teardown.
+
+A virgl connection's references to resources are found by id through the connection's hash and unlinked from a doubly linked list
+(`virgl_owned_ref`, `virgl_drop_ref`): UNREF and teardown cost the same with one resource or thirty thousand (the anchor holds a
+reference to every resource of every context; the old list walk made an app's exit O(n^2) under the global lock, 15,677 UNREFs at
+3-7 ms freezing every GL client for 34 s). `tests/vtest-unref-scale.py`: 12,000 resources, mean per UNREF 98 us -> 12 us, flat.
+Persistent/coherent GL buffers (HOST3D blobs) have no mirror: the guest-visible memory (a direct-pool slice, else an SHM mapping) is
+the GL buffer's storage. vrend leaves the buffer's storage pending when the guest creates it (`pin_pending`) and gpud, after
+allocating the memory, pins it (`virgl_renderer_resource_pin`, patch 0041: `glBufferData(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD)`,
+which Zink imports as a Vulkan host pointer, the same mechanism the Venus host-visible blobs use on RADV). One copy instead of
+three (guest bytes, GL mapping, shadow), nothing compared at submit or fence, a blob is zeroed before the GPU first sees it, and
+`VIRGL_CAP_ARB_BUFFER_STORAGE` is advertised only when the host has `GL_AMD_pinned_memory`. Destroy order: vrend unref first
+(it `glFinish()`es a pinned buffer, so the GPU is idle of that memory), then the memory is freed. Host measurement
+(`conformance/tools/persistent.c`, per frame, 4/32/128 MB of live persistent buffers): the old scan 0.46/1.44/3.67 ms, pinned
+0.26/0.20/0.20 ms. The SHM fallback on the PS5 is still pinned (the flexible budget charge is one span).
+
+Allocation accounting includes blob-zero transport SHM. The Vulkan object-table limit is 524,288 objects per
+context, rather than 65,536: a stock D3D12 descriptor workload retains two
+sets of 65,536 image views and two sets of 65,536 buffer views concurrently,
+in addition to readback resources. The enlarged limit remains finite to
+bound server object metadata independently of Vulkan allocation quotas.
+These host/build results do not establish PS5 shared-memory GPU import or
+coherence; those remain subject to the console experiment gates in PLAN.md.
+
+Context lifecycle logs include the active-context count and the resource and
+host/device quota charges discarded after vkr teardown. Those discarded charges
+include transport blobs and resources retained past `vkFreeMemory`; they are
+not leaked-byte measurements. Actual SHM descriptor/mapping release remains
+independently measured by the host killed-client regression. Quota rejection
+logs identify the context, memory class, used/requested bytes, limit and object
+count without changing the rejection policy.
+PS5 client close records the socket's last command, command count, byte count,
+poll/recv/handler reason, staging quota, resources and sync/wait counts.
+`POLLHUP` with buffered readable data drains the command before EOF so its
+reply is not lost. Shutdown bounds the listener and render-client drains; a
+renderer still cleaning up at the deadline retains its owned mappings rather
+than freeing them while a GPU worker can still dereference them.
+
+`gpu-server/tests/vtest-cube --sanitize --full-hd` raises presentation coverage
+to 600 frames at 1920×1080, including the killed-client and concurrent-client
+cases, with separate `sanitize-full-hd` logs. The `--ps5-constraints` host
+fixture uses 128 MiB/context and a **historical two-context** admission cap
+to exercise quota rejection; production PS5 now permits 64 contexts.
+It keeps separate `sanitize-ps5` logs. This is a diagnostic reproduction
+configuration: lavapipe's single host-visible memory type charges optimal
+images against the host quota too, unlike PS5 RADV's device-only image memory.
+A full-HD lavapipe cube may therefore correctly run out of host quota.
+`deps/mesa/tests/vtest-quota.py` regression requires the OOM reply and successful
+allocation recovery on the same context, rather than hiding that difference by
+raising the console quota.
+
+Forced client-EOF and server-stop teardown is guarded by
+`core/patches/0002-safe-teardown.patch`. Both generated host and PS5 configs set
+`ENABLE_RENDER_SERVER_WORKER_THREAD=1`: the previous path did call
+`vkDeviceWaitIdle`, but that call had no deadline. The guard runs it on a
+dedicated thread with a 2000 ms bound, logging entry, worker mode, result and
+duration. A sentinel fence appended to every queue must also be signalled,
+covering preceding fence-less submissions and timeline operations; outstanding
+queue-sync fences must be complete too. No imported mapping or Vulkan device
+is destroyed before these checks succeed.
+
+A timeout or non-idle result wedges gpud and roots the entire context, imported
+SHM, Vulkan objects, device and DSO until process exit/LoadExec. New contexts and
+submissions are refused, retained-resource unrefs cannot unmap those pages, and
+stop returns `-EBUSY`. Front-end callback registrations are drained and disabled
+before teardown so retained queue threads cannot touch a freed client.
+`env/run python3 gpu-server/tests/safe-teardown.py --sanitize` compares an idle
+client with a real Venus queue submission waiting on an unsignalled timeline
+semaphore. Both clients are killed without Vulkan cleanup; the pending case
+requires bounded quarantine, unchanged imported SHM mappings and refusal of a
+new context. It uses no fake driver or sanitizer suppression.
+The regression failed against the previous ASan core because pending-work EOF
+teardown did not reach a bounded wedge result within four seconds. With the
+guard, ASan/LSan/UBSan passed: idle teardown took 41 ms and released all five
+SHM mappings and the lavapipe DSO; pending teardown took 2.010 s and retained
+all five mappings and the DSO, refused a new context, and returned the expected
+wedged stop status. No console execution is part of this regression.
+
+## PS5 host-side hardware GL
+
+The guest's virgl1/virgl2 contexts are backed by **host** virglrenderer 1.2.0,
+whose EGL surfaceless OpenGL driver is Mesa Zink over the PS5 RADV. The PS5
+build pins Mesa's RADV, Zink, EGL, desktop GL and libepoxy; it neither installs
+guest Zink nor advertises virgl when `virgl_renderer_init`/the actual capset
+fails. The Venus Vulkan context and virgl GL contexts use one gpud archive,
+sharing the pinned renderer's global tables, not a proxy or a second renderer
+with colliding object IDs. Venus-generated blobs use the upper half of the
+32-bit resource-ID range, leaving lower-half IDs to the guest virgl device.
+The cross-capset `0x100 RESOURCE_IMPORT` message brings a Venus HOST3D
+shared-memory descriptor into a virgl context under its existing high-bit
+resource ID; the renderer owns the received descriptor after import, and each
+virgl context holds a separate ref. `core/patches/0022-vrend-venus-shm-texture.patch`
+materializes a supported linear RGBA/BGRA/XRGB image as a GL texture and
+refreshes changed bytes at source use. This requires the matching core
+cross-capset import path; merely installing gpud's patch does not make a
+Venus-presented guest image visible to the compositor.
+
+On PS5, Venus' external DMA_BUF/SHM images have only the host-pointer-importable
+memory type (type 5 in the measured RADV memory table). The guest's stock Mesa
+WSI requires `DEVICE_LOCAL` for its prime image; PS5's unified GDDR6 type 5
+is GPU-accessible even though RADV labels its system heap nonlocal.
+`core/patches/0023-ps5-unified-import-device-local.patch` advertises the
+real, host-pointer-importable type 5 as `DEVICE_LOCAL|HOST_VISIBLE|COHERENT|
+HOST_CACHED`, and marks its heap device-local, without changing the host
+memory-type index used for allocation/import. The change is PS5-only; the
+renderer still imports SHM through the host-pointer path. Stock guests get no
+environment override. Venus-to-virgl texture import also accepts Mesa/Xorg's
+`DRM_FORMAT_MOD_INVALID` modifier in `0022`.
+
+`0027-vrend-retain-untyped-on-soft-fail.patch` keeps a shared-memory resource
+untyped until its GL replacement is ready. If a tiny placeholder or sampler
+view allocation fails, later sampler creation retries the type; a bounded
+64-handle, allocation-free list per subcontext skips unavailable views and
+unbinds a stale texture instead of losing the virgl context. Normal commands
+and fences remain live; the fault-injection hook is compiled out on PS5.
+
+Stock Venus can issue `vkAllocateMemory` asynchronously and bind the returned
+handle before observing a host allocation failure. `0026-vkr-alloc-failure-reason`
+logs the guest memory ID, size, type, VkResult and SHM failure stage so a missing
+object on later `vkBindImageMemory2` can be attributed to its actual failed
+allocation, not mistaken for a graphics-context lifetime bug. These logs do not
+make a rejected allocation safe for stock guests; the host must provide usable
+memory rather than relying on an asynchronous error reply.
+
+Each virgl vtest socket holds its own renderer context and references to
+device-owned resources: private `0x102` creates the resource with the guest
+ID and **flags**, `0x101` attaches it to a second context, and either socket
+may unref/exit first without releasing the surviving context's resource.
+`0x103` checks the touched-row transfer size before inline `GET`/`PUT`;
+`PUT` sends exactly the declared byte count, with no alignment padding.
+Private virgl backing (`0x104`) permits up to 1 GiB per resource and 4 GiB
+of mapped staging across gpud, separately from the 256 MiB per-blob / 1 GiB
+total HOST3D blob limits. Transfers remain bounded to 64 MiB per wire
+command. The core sends
+`0x108 RESOURCE_STAGING_RELEASE` with `[id, offset_lo, offset_hi, bytes]`
+only after the TO_HOST/transfer GPU fence retires; gpud returns
+`[1, 0x108, positive_errno]`. Native FreeBSD backing is anonymous and uses
+`madvise(MADV_FREE)` on whole interior pages without invalidating the stable
+renderer iov; `MADV_DONTNEED` may discard dirty data too early. On PS5 the
+foreground app's flexible memory budget is ~409 MiB for *mapped virtual
+size*, so a 63 MiB anonymous backing failed even at ~92 MiB of live virgl
+staging. The PS5 instead allocates each stable iov and each PULL snapshot
+from 2 MiB-aligned, CPU-writable **direct memory**, as VideoOut does, after
+measuring the largest contiguous available run. `0x108` acknowledges the
+validated completed transfer but cannot discard those physical pages while
+vrend owns the iov: direct memory is released on DETACH/UNREF, or after
+the PULL has transmitted every byte for its short-lived snapshot. The pool
+keeps about 4 GiB of direct memory free when the PS5 launcher donates 8 GiB
+to the guest; each refusal logs the SDK phase/result and measured largest
+run, not just the logical quota.
+Owner, type and range errors do not disconnect the vtest client.
+The compositor's synchronous gpud fence wait includes acquisition of both
+gpud locks in its 200 ms deadline; contention returns `-ETIMEDOUT`, never
+optimistic success or an unbounded main-loop heartbeat stall.
+
+Nonzero virgl ring indexes are refused; `SUBMIT_CMD2` ring zero creates
+real renderer context fences, whose completion signals the vtest timeline.
+No software GL/Vulkan renderer is an acceptance fallback.
+
+Virgl `SUBMIT_CMD2` runs the actual vrend decoder. A structurally valid submit
+whose renderer rejects the command stream leaves the vtest socket open and
+records the positive errno on **that** client; the core immediately queries
+`0x109 GET_LAST_SUBMIT_STATUS` (`[0, 0x109]` → `[1, 0x109, errno]`).
+Reading clears the status; the core returns `INVALID_PARAMETER` for that
+submit rather than losing unrelated virgl/Venus contexts. In vrend 1.2.0 a
+malformed command can poison its own renderer context (`in_error`), so a
+subsequent valid submit on that *same* context still fails until the guest
+recreates it. The native real-renderer `vtest-submit-status.py` tests both
+the positive error and an independent client's successful next submit.
+
+The native `0x109` handler replies with a positive `EPROTO` rather than
+disconnecting on a malformed status query; reply send failures log the
+header/body phase and socket errno. A socket whose peer already closed cannot
+be kept alive. Core 13l waits up to 120 seconds while a gpud connection is
+live; it no longer mistakes a long Zink submit for a dead peer.
+
+Virgl capsets 1 and 2 are generated and validated once immediately after
+renderer initialization, before any guest GL context exists. Subsequent
+`GET_CAPSET` replies use immutable cached bytes; there is no per-client GL
+work or allocation. This matters because pinned vrend 1.2.0 queries MSAA
+support by temporarily binding an FBO and then incorrectly binding FBO zero:
+regenerating capset 2 while another client's draw context is current would
+invalidate its next `CLEAR`/draw. Cache failure keeps virgl fail-closed; the
+cached storage is released only after all client workers drain at shutdown.
+
+Each gpud client has its own native worker. EGL's current context is
+thread-local, so a fresh worker cannot use `eglGetCurrentContext()` as the
+share group for a new virgl guest context: that would silently create a
+separate Zink/RADV device. Vrend anchors every new shared guest context to
+the lifetime-owned ctx0 EGL context when the worker has no current context.
+Native gpud disables Mesa glthread (context unbind otherwise drains a queued
+GL worker), and the PS5 RADV/Zink build enables its persistent disk shader
+cache through the private, writable `/data/ps5wl/cache` directory; if that
+directory is unavailable, disk caching is disabled without changing guest
+settings. Guest GL fence waits use shared GLsync in vrend's sleeping sync
+thread; ctx0 retains EGL native-fd fences for Venus. The Venus ring and
+monitor start transactionally before publication, log failed thread starts
+with requested 512 KiB stack and errno, and never join an unstarted worker.
+Native per-client gpud workers reserve bounded 2 MiB stacks. Per-fence vtest
+traces require an explicit verbose diagnostic build; status errors, context
+failures, slow (>1 s) requests and 15-second summaries remain visible.
+
+The Zink host's renderer string can name its Vulkan driver `MESA` in
+uppercase. Pinned vrend's case-sensitive Mesa renderer heuristic would then
+omit `VIRGL_CAP_ARB_BUFFER_STORAGE` despite real host `GL_ARB_buffer_storage`,
+holding the stock guest's OpenGL core and compatibility versions at 4.3.
+Patch `core/patches/0020-vrend-recognize-zink-buffer-storage.patch` recognizes
+Zink only with the Mesa GL vendor, and preserves vrend's host-extension and
+external-blob guards.
+The PS5 build defaults to `PS5WL_GPUD_HOST3D=0`: gpud omits its seven-word
+blob handler and clears the buffer-storage cap from its immutable reply,
+because the GPU server cannot serve that capability without the coherent
+HOST3D path. `gpu-server/build.py ps5 --host3d` enables both only after its
+complete renderer/core pair is proven. Ordinary Venus six-word blobs and
+hardware virgl OpenGL 4.3 work unchanged in the default build.
+
+Guest 4.5 additionally requires a real host-visible,
+coherent HOST3D buffer: the core sends the guest's resource ID as a seventh
+`RESOURCE_CREATE_BLOB` word, and gpud returns a SHM descriptor for that ID.
+The gpud holds one SHM (or direct-pool) mapping that is also the pinned storage of the GL buffer (256 MiB per blob, 1 GiB total,
+matching the core's 256 MiB resource cap); a refusal logs size, context, live blob charge and the failed stage. The memory is
+zeroed before the GL buffer is pinned to it. There is no merge: guest writes and GPU writes hit the same bytes (see the pinned
+persistent buffers paragraph above). The guest never maps a fake dma-buf
+and failures return `[0, errno]` without dropping the other GL contexts.
+`core/patches/0021-vrend-persistent-buffer-transfer.patch` reuses the first
+GL buffer mapping during transfer PUT/GET and unmaps it only at final release;
+the pinned vrend otherwise double-maps and invalidates guest-visible memory.
+The native FreeBSD stand-in exercised GL draw, GPU copy, both transfer
+directions and resource lifetime through the seventh-word blob protocol.
+No forced guest GL version or software fallback qualifies.
+
+The PS5 gpud initializes vrend with EGL, surfaceless and thread-sync flags,
+**not** `VIRGL_RENDERER_USE_EXTERNAL_BLOB`: Venus exports ordinary SHM
+through its separate host-pointer path. Upstream `virgl_test_server` sets
+`USE_EXTERNAL_BLOB` by default, which intentionally suppresses the buffer
+storage cap even with this patch. A native VM stand-in validating the PS5
+path must omit that flag without weakening vrend's guard.
+
+On PS5, the virgl renderer's blocking GLsync completion thread uses a
+nonblocking pipe rather than unavailable eventfd to wake the gpud socket
+thread. The latter invokes `virgl_renderer_poll()` on its read-FD event,
+or after a **sleeping** 20 ms timeout only while fences remain outstanding
+in case a wake is lost. Monotonic `sync-wait-return` and `fence-retire`
+records identify a fence's GPU signal-to-guest-notification latency.
+Guest `vkcube-wayland` first-present diagnostics are confined to the
+separate benchmark image: an explicit Vulkan layer logs create/acquire/
+submit/present entry and exit; RADV-PS5 logs the export's actual pending
+and sequence state before and after the blocking semaphore wait.
+
+Stream TRANSFER3D cannot use inline GET/PUT socket buffers as persistent
+renderer backing. Private `0x104` attaches per-resource staging (the PS5 core
+caps each guest resource at 256 MiB; the host's pool and small-anonymous quotas
+are tighter), `0x105` detaches it, and `0x106` mirrors exact (unpadded)
+guest bytes to that staging before TO_HOST. After an asynchronous FROM_HOST,
+the guest must wait on an explicit SUBMIT_CMD2 sync point before `0x107` copies
+the completed staging back; each PUSH/PULL is capped at 64 MiB. Staging lasts
+until the last context reference drops and never aliases guest RAM directly.
+The patched renderer exports an EGL fence only for ctx0 implicit fences, not
+for per-context timeline fences, which otherwise deadlocked Zink.
+
+EGL client API selection is thread-local: the initializing thread's desktop-GL
+`eglBindAPI` does not carry to gpud's other client workers. Each renderer
+context creator rebinds the configured API before `eglCreateContext`, including
+externally provided displays. On native FreeBSD, this eliminated the second
+worker's GLES-versus-GL `EGL_BAD_MATCH`; the mixed virgl1/virgl2/Venus probe
+then passed both stream-transfer directions and two timeline fences.
+
+FreeBSD VM regressions exercised native 2D scanout textures under exact
+`SCANOUT|SHARED|SAMPLER_VIEW|RENDER_TARGET` bind flags for six stock formats:
+sampler-view creation, render-target FBO completeness, and writer/reader
+transfer and fencing passed. The PS5 has admitted virgl contexts and drawn
+Xorg glamor through Zink over RADV, but whole-session hardware GL still
+requires the core to mirror dumb 2D buffers to the renderer (Xorg's missing
+resource 2 caused ctx loss); no software GL/Vulkan fallback qualifies.
+
+For the PS5 Wayland/KWin route, `core/patches/0022-vrend-venus-shm-texture.patch`
+imports Venus HOST3D SHM images into vrend textures by resource ID.
+`0024-vrend-wayland-r10g10b10x2-soft-layout.patch` also accepts KWin's
+plain 32-bit `R10G10B10X2_UNORM` (format 308, 500×500, stride 2048,
+`DRM_FORMAT_MOD_INVALID`). Unsupported non-linear modifiers produce a
+quota-charged cleared texture rather than reading invalid SHM or losing the
+whole context. In the native Plasma Wayland VM, WaylandBridge measured eight
+more imports, zero import errors/context losses, and 1174/1174 completed
+fences; PS5 hardware behavior still needs its own run.
+
+## PS5 in-place virgl backing (no staging)
+
+The PS5 GPU server borrows donated guest frames directly with the core's
+`LKL_CTL_RAMMAP` and attaches the resulting iovs to vrend. The native FreeBSD
+VM keeps its separate socket/staging protocol; PS5 does not compile the
+`RESOURCE_ATTACH_BACKING` or `STAGING_PUSH/PULL/RELEASE` handlers and answers
+legacy copy-based commands `EOPNOTSUPP`. No anonymous, direct, or Venus-pool
+staging allocation is a PS5 fallback.
+
+The BOOT-time preflight waits for the core's guest-RAM frame table (RAMMAP
+QUERY returns `ENXIO` until BOOT reserves it), then probes exactly one 16 KiB
+group with read-only and read-write aliases in the gpud process, unmaps both,
+and arms the HALT quiesce barrier. `GET_PARAM(0x10A1)` returns valid=1 only
+after this succeeds. The core gates its first virgl GPU probe on that
+capability, with a bounded BOOT refusal rather than silently booting software
+GL if it is unavailable. The compositor's BOOT recipe and preflight use the
+same accepted donation and guest-RAM length.
+
+Each `RESOURCE_ATTACH_RUNS(0x10A)` chunk carries the global resource ID,
+total run count, start index, count (at most 128) and 64-bit guest-frame
+offset/32-bit byte length per run. The final chunk maps all runs via bounded
+16 KiB-granule windows packed in a 2 GiB virtual arena and attaches them to
+vrend as borrowed iovs. The library caps live mappings at 1 GiB / 4,000
+calls / 512 page-table pages and validates every guest offset against the
+BOOT length; refusals return a positive errno for that resource only.
+Failed UNMAP keeps the guest pages pinned and a token for retry; peer EOF
+cannot recycle them. HALT requests quiescence off the Wayland main thread:
+stop accepting attaches, detach/reap every borrowed window, then notify
+the core `QUIESCE_DONE` only when the live map count is zero. A refused HALT
+does not RAM_RETURN, DETACH or exit while a gpud thread may still touch a
+guest mapping; it retries without a spinning loop.
+
+HOST3D blobs and Venus shareable images are distinct resources and still
+retain their own import ownership until their producer/consumer
+lifetime contract is implemented; the in-place change removes only virgl's
+guest-backed staging duplication. Native host coverage includes an actual
+fake-core memfd mapping and failed-UNMAP retention in
+`compositor/tests/session-rammap-adapter.c`, plus the BOOT-before-first-virgl
+gate in the PS5 session host fixture.
+
+## Zero-copy 2D (dumb) scanout export
+
+`GET_PARAM(0x10A4)` answers `[1, 2]` (3D images and dumb windows) once the
+compositor bound `ps5wl_gpud_dumb_enable` (session: `session_ps5_dumb.c`, after
+RAM donation, before BOOT); otherwise `[1, 1]` and 2D shows no output, never a
+copy. The core exports a dumb BO's guest-RAM runs: `SCANOUT_DUMB_BEGIN
+[width, height, stride, virtio format, total runs] -> [errno, handle lo, hi]`,
+then `SCANOUT_DUMB_RUNS [handle lo, hi, START, n] + runs` (note: START only; the
+total was fixed by BEGIN), the completing chunk answering `[errno, 25, handle,
+23-word descriptor]`; `SCANOUT_RELEASE` as for 3D. Decoding and the run rules
+(16 KiB-group offsets, all but the last length whole groups, inside RAM, enough
+bytes for the last row) live in `vtest/ps5_dumb_scanout_wire.h`.
+
+The window is NOT a RAMMAP window. RAMMAP windows are raw PTEs with no vm object;
+Sony's GPU grant (`sceKernelMprotect` CPU+GPU, what RADV's host-pointer import
+does) refuses them (g41, g42 path A: rc 0x8002000d, import -1000072003). The
+guest RAM is direct memory this process donated, so the compositor maps the
+same physical runs as ordinary SDK views (`sceKernelMapDirectMemory`, prot 0x33,
+FIXED, back to back in a reservation; frame offset = byte offset into the
+concatenation of the donated extents in donation order). Console proof (g42
+path B): three non-adjacent runs, write-back 4 KiB PTEs (LKL_RAM_PROBE),
+mprotect rc 0, RADV LINEAR import at the guest stride (7680 = rowPitch), GPU
+read and write of all 2,073,600 pixels, 0 mismatches. The descriptor
+(`ps5wl_dumb_desc_fill`) carries the window VA/bytes, LINEAR tiling, the stride
+and image-flags bit 1; the compositor accepts it only if the live gpud ticket
+names exactly that window (`ps5wl_gpud_scanout_window`), samples it through
+wlroots patch 0010's LINEAR host-image path (row pitch must equal the guest
+stride, else refusal, never repacked), and the window is unmapped only after
+both the core's RELEASE and the compositor's ticket are gone (a failed unmap
+retains the window and fails the gpud stop with EBUSY so RAM is never returned
+under a live view). Native tests: `tests/vtest-dumb-scanout.py` (real gpud
+code, in-process ticket probe), `tests/ps5-dumb-scanout-wire.c`,
+`compositor/tests/session-dumb-adapter.c` (fake SDK, extent-crossing runs),
+`compositor/tests/zc-import-host.c` (LINEAR import and redraw on lavapipe).
+
+## Refused backing and the poisoned guest context (G5 prep)
+
+`tests/vtest-attach-refusal.py` and `tests/vtest-attach-budget.py` (real gpud,
+real RAMMAP library, fake core with injectable MAP refusals, real vrend) pin
+down what a refused `ATTACH_RUNS` does:
+
+- gpud and the library keep the refusal inside one resource: positive ENOMEM,
+  nothing stays mapped (a resource whose second RAMMAP call is refused gives
+  back the first call's windows), the connection and every other resource keep
+  working, the same resource attaches on retry, 600 refused 2000-run attaches
+  leak no partial-run metadata, and UNREF leaves no window.
+- Superposition's 66,355,200-byte / 36-run resource and ~2364 scattered
+  entries attach in place; filling the library budget (13 x 64 MiB here)
+  ends in a clean ENOMEM for the next resource and releasing resources makes
+  room again.
+- **Hazard (virglrenderer 1.2.0, not gpud):** vrend latches `ctx->in_error`
+  on the first context error and never clears it (`vrend_renderer.c`
+  `vrend_report_context_error_internal`, `vrend_hw_switch_context_with_sub`
+  refuses an errored context). A stream that references a resource whose
+  backing was refused therefore kills that guest context for the rest of the
+  session (test: next valid stream on it fails; other contexts and new
+  connections are fine). gpud cannot repair it. The poison cascade of the old
+  Superposition runs (R1001/R1008) is this: a refused backing makes the core
+  drop a whole SUBMIT_3D stream, the dropped stream's CREATE_OBJECTs never
+  exist, and later commands reference missing handles. The test also shows the
+  remedy is feasible: the same stream with only the offending command skipped
+  (a same-length NOP) is accepted by vrend, the valid commands run and the
+  context stays healthy. That skip belongs in the core's stream walk
+  (`virgl_submit_run`: forward the commands around the unbacked transfer
+  instead of failing the stream).
+
+## ps5_zc_scanout: several live images, and when failed(35) happens
+
+The core caches up to 4 exported scanout images across SET_SCANOUT rebinds, so
+the compositor global keeps several `ps5_zc_image` objects live (at most
+`PS5_ZC_MAX_IMAGES` = 8 imported at once: the core's cache, the 2D window and
+an eviction overlap) and the core presents on any of them. Rules
+(`compositor/src/backend/ps5/zc_scanout.c`, tested by
+`compositor/tests/zc-scanout-host.py` with a real wayland client, real
+wlroots scene and renderer, lavapipe as host driver only):
+
+- presenting image B never fails image A: A's scene node is hidden, A stays
+  presentable; no re-import happens on a flip between cached images;
+- one frame in flight per image: a second present before `done` is
+  `failed(EBUSY)` for that image only; a pending frame superseded by another
+  image's present is completed by the commit that shows the next one;
+- destroying an image with a present pending drops it silently (no `done`,
+  no `failed`); every acquired gpud ticket is released;
+- `failed(35)` (EAGAIN) is returned in exactly one case: `create_image` while
+  8 images are already imported, raised before any acquire or mapping, so a
+  retry with the same handle works as soon as an older image was destroyed. It
+  is transient by construction. Every other refusal (EACCES forged descriptor,
+  ENOENT unknown handle, EINVAL shape/stride, ENOMEM/EIO mapping, ENODEV
+  output gone, EBUSY) is terminal;
+- the other source of 35 in g43/g44 was gpud's scanout registry `trylock`
+  (EAGAIN while gpud registered/reaped another image). `acquire` now takes the
+  lock (holders keep it for a few instructions and never wait on the
+  compositor).
+
+## Capacity: live resources per connection and RAMMAP call slots (g44 Superposition)
+
+g44's Superposition died on two caps that both sit at ~4000: the RAMMAP
+library's live-call cap (`PS5WL_RAMMAP_MAX_LIVE_MAPS` 4000 = the core's 4096
+slots, one per attached resource whatever its size: first refusal at resource
+id 7157, 309 MB live) and gpud's `LIMIT` of 4096, which also bounded the live
+resources of one connection. gpud now has a separate `RESOURCE_LIMIT` (65536;
+a resource is a hash entry plus a struct, no array is sized by it).
+`tests/vtest-attach-scale.py` (12,000 and 30,000 concurrent small scattered
+resources of 1-5 groups, data checked, three half-churn waves, nothing left
+mapped, attach cost flat: 30k = 2.2/1.9/2.2/2.3 s per 7.5k attaches) passes on
+the host. Capacity change (core hwgl13y: 32768 RAMMAP slots, GPU_RES_MAX 32768):
+`PS5WL_RAMMAP_MAX_LIVE_MAPS` 4000 -> 32000 in `ps5/app/ps5wl_rammap.h`, and the
+arena first-fit search starts at a lowest-free hint and skips fully-busy
+bytes (same answer as a scan from granule 0, proven against a plain scan over
+random attach/release/block sequences by `compositor/tests/rammap-arena-first-fit.c`;
+a mutant that never lowers the hint fails it). `vtest-attach-budget.py` pins the
+cap (refusal at exactly 32000 live calls); the fake core has 65536 slots
+(`compositor/tests/rammap-fake-core.h`, `-DFAKE_MAPPINGS=n`); the console core's
+table is the limit that must match the constant.
+
+## R4s4 backing refusal and memory accounting
+
+On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final
+`ps5wl_rammap_attach` maps the guest pages or refuses only that resource
+with a positive errno. The vtest socket and unrelated renderer contexts
+survive a refused backing. An UNMAP failure retains its mapping token and
+guest-page pin across UNREF/peer EOF until the watchdog reaps it. The
+`backing_live` diagnostic counts borrowed guest RAM, not an extra copy.
+Native FreeBSD staging refusals retain their separate per-resource error
+behavior; the PS5 has no staging allocation to retry.
+
+The request shape is `[id, TOTAL, START, n]` + n runs (decoded once in
+`vtest/ps5_attach_runs_wire.h`; gpud read START/TOTAL swapped in g37 and
+refused every resource silently). Native test of the whole path, with the
+console's `vtest.c` (`-Dinplace_test=true` compiles the in-place code on the
+host), the real compositor RAMMAP adapter and library over a fake core
+(`compositor/tests/rammap-fake-core.h`, raw-PTE model with reservations) and a
+real vrend: `meson setup build/gpud/host-virgl-inplace gpu-server -Dvkr_source=…
+-Dvirgl_gl=true -Dinplace_test=true -Dinplace_app=build/ps5/session-inputs`,
+then `python3 gpu-server/tests/vtest-attach-runs.py
+build/gpud/host-virgl-inplace/gpud-host-inplace`. It lends guest-RAM-file
+windows to vrend (1 run, 3 chunked scattered runs, GL texture + staging buffer
+for COPY_TRANSFER3D) and checks vrend's TO_HOST reads and FROM_HOST writes hit
+the guest file through the borrowed iovs, the g37 swapped words and other
+refusals are resource-scoped, and UNREF unmaps every window.
+
+The PS5 GPU-test compositor can opt in to `-Dalloc_site_profile=true`
+(default off). Its existing 15 s diagnostics worker reports the ten fastest
+growing live requested-byte buckets, grouped by malloc/calloc/realloc and
+anonymous mmap caller/parent PCs, with module offsets where `dladdr` resolves
+them. Fixed-capacity, trylock tables report missed updates instead of holding
+the main loop. Linker `--wrap` covers executable and static-archive references,
+**not** allocations internal to Gallium/RADV DSOs or libc; cross-DSO frees can
+leave stale tracked pointers. The own-pid VMMAP sample also logs top-three
+growing start/end ranges, so unexplained anonymous growth remains visible.
+
+At virgl context destruction gpud reports the remaining borrowed guest-RAM
+window bytes and blob SHM/direct bytes separately. At Venus context
+destruction its host allocation charge, owned/imported mapped SHM views and
+process-lifetime high-water marks are logged; imported views can alias an
+owned object and must not be added to physical consumption. These counters
+do not measure unrelated compositor allocations.
+
+The vtest worker marks socket poll, recv, renderer command and teardown with
+an atomic phase and monotonic timestamp. A dedicated watchdog thread sleeps
+on a one-second timed condition wait, inspects fixed atomic slots and reports
+non-idle phases older than two seconds. It never takes a client, registry or
+vrend lock. It remains active throughout socket teardown; after clients
+drain it is joined only after completion is signaled, within the drain
+deadline. Normal/error/peer-EOF exits report fd, context, command and reason.
+Process-fatal signals cannot safely invoke C cleanup or logging;
+a blocked worker is observable through its last watchdog phase, but a
+process-wide fatal signal requires the external supervisor's process record.
+
+## R4s4Q2 native GPU allocation admission
+
+P's 2,560 MiB **RSS high-water** governor was unsafe: the PS5 charges the
+8 GiB donated guest RAM mapping to the compositor process, so even a
+16 KiB Zink allocation was refused during guest boot. An earlier glmark2
+run scored 275 but native GPU allocations were refused and the renderer
+reported an incomplete framebuffer; that score does not constitute a pass.
+Q records RSS only for diagnostics, never as an admission input.
+
+Before gpud starts, configure a process-wide, PS5-native governor. The
+diagnostics worker takes a structurally checked own-PID VMMAP baseline before
+guest BOOT, then refreshes it every 15 s. Native anonymous/SHM *virtual*
+growth above that baseline is capped at 409 MiB; tracked SHM and anonymous
+backings also count between samples. Missing or stale samples fail new
+flexible allocations closed without blocking the compositor loop. Separately,
+after RAM donation, the largest actually free PS5 direct-memory extent sets
+the physical direct budget. Q/13n's 1,408 MiB fixed floor was too high:
+Superposition received repeated `GL_OUT_OF_MEMORY` when RADV BO allocations
+were refused at 2,156,642,304 B tracked direct-live, although the adjacent
+SDK query still reported a 1,971,978,240 B largest-free physical run; the
+renderer later SIGSEGV'd. Q/13n is withdrawn. Q2 keeps a 512 MiB
+**largest-free-run** system floor, reviewed by Ps5Mem (the core draws no
+post-donation direct memory; VideoOut's flip buffers were allocated before
+donation). The diagnostics worker refreshes capacity every 15 s from the
+SDK's actual largest-free query, subtracting tracked direct allocations
+racing that query. If the query fails or free falls below the floor, new
+direct allocations fail closed until a successful sample; the previous cap
+must never remain usable. The 8 GiB donor's initially measured 2,560 MiB
+largest extent leaves at most 2,048 MiB GPU growth before the next sample;
+at Q's first refusal, the measured free run left ~1,460 MiB above the
+reviewed floor. No Sony service demand after BOOT has been measured, so
+the 512 MiB safety margin is conservative rather than a proved maximum.
+Both limits are native build settings, not guest environment variables,
+distro settings or package pins.
+
+RADV BOs and preallocated Venus/virgl pools reserve their physical pages
+once; Venus slices suballocated from a reserved pool do not charge them a
+second time. Anonymous virgl backing and Venus SHM reserve the flexible
+growth window before mapping and release it on destruction. Each refusal
+names its class, request size, tracked live bytes, sample age, measured
+remaining direct extent, and the current RADV BO VRAM/GTT split where
+available. Repeated refusals are logged at power-of-two counts rather than
+one line per failed allocation. `tests/ps5-gpu-budget.c` exercises Q's actual
+2,560 MiB post-donation extent, 221,069,312 B GravityMark request, the
+1,971,978,240 B free extent at the first Superposition refusal, a 128 MiB
+allocation racing the SDK query, fail-closed query failure, sample staleness,
+and 40 concurrent flexible allocations; the host BOOT fixture covers the
+post-donation wiring. O's burst mapping class remains unobserved, so its
+specific prevention on the PS5 is not yet proven. A refusal remains an
+allocation failure, not permission to poison a Venus context or close a
+virgl connection.
+
+Q2/13q reached the PS5, and its direct-free sampler kept the physical
+limit above the measured live GPU allocations; there were no direct-budget
+refusals at the first failure. A user-launched Superposition instance instead
+hit `vrend_decode_create_surface_common: context 21 Illegal resource 2570`
+after that resource was backed through the anchor vrend context 2. Four
+`SUBMIT_CMD2` EINVAL statuses caused the core to quarantine its guest context
+15, followed by guest `0x1205` submit errors. The 4 KiB flexible-budget
+refusals at the same time had successfully used the direct staging fallback.
+This is **not** a Q2 benchmark pass or evidence that the 512 MiB floor caused
+the renderer fault. Core-side attach-before-submit ordering on the first
+13q async-status run is under investigation; Q/13n did not log an illegal
+resource, but failed independently on its older direct ceiling.
+
+The PS5 Mesa disk cache uses private `/data/ps5wl/cache` as Mesa's database type with one part capped at 64 MiB (a single index and data file; no start-up probe write). Sony's `posix_fallocate`
+returns `ENOSYS` for its index; `0012-ps5-cache-index-fallocate.patch` retries
+with `ftruncate` before `MAP_SHARED`, rather than silently leaving the index
+empty. The cache's existing opt-in destruction summary reports hits/misses
+for repeated GL workloads. This is a native driver cache only; stock guest
+Mesa, its packages and configuration are not altered.
+
+## PS5 guest-rendered scanout image export
+
+Private vtest GET_PARAM `0x10A4` (value 1 = 3D images; 2D dumb scanouts stay
+fail-closed) is answered on any connection, with or without a virgl context
+(the core's BOOT gate and anchor probe ask before one exists), once vrend is
+initialized, the Venus direct pool is registered and Mesa exports
+`ps5wl_mesa_scanout_release`.
+
+Which images become aliasable is decided at birth. `virgl_create_global` sets
+`ps5wl_scanout_wanted()` (an executable-exported symbol Zink resolves by
+dlsym, like the pool's `ps5wl_venus_alloc/free/ready`) only while it creates a
+guest resource whose bind carries `VIRGL_BIND_SCANOUT`. Zink then allocates
+that image's memory from the direct pool at VkImage creation (host-pointer
+import, `VK_IMAGE_CREATE_ALIAS_BIT`, sampled + the RADV scanout hint so there
+is no DCC) and `general_layout` is forced so the image only ever holds
+UNDEFINED/GENERAL. Every other image is an ordinary Zink image and takes
+nothing from the pool. vrend stores guest B8G8R8A8/B8G8R8X8 in `GL_RGBA8`, so
+the Zink image is `VK_FORMAT_R8G8B8A8_UNORM` (B8G8R8A8 is also accepted); the
+compositor samples it as the opaque XBGR8888/XRGB8888 view.
+
+`0x10B [global resource id]` resolves the virgl resource's *existing* GL
+texture through Mesa GL interop (never a fresh image, transfer or staging
+buffer) and answers `[status, 25, handle lo, handle hi, 23 descriptor words]`.
+Export refuses images that were not created with the pool slice, non-2D,
+mipped/layered/multisampled, non-optimal, non-sampled images; a failure answers
+`[positive errno, 0]` and there is no alternate PS5 presentation path.
+`0x10C [handle lo, hi]` drops the core reference; socket loss drops its
+outstanding references.
+
+An untrusted Wayland physical address is never accepted as authority:
+`ps5wl_gpud_scanout_acquire(handle, desc, 23, &ticket)` checks every descriptor
+word against the live gpud export under a trylocked registry, then adds an
+independent compositor reference. The compositor must acquire before mapping
+the direct range and release after destroying its imported VkImage and
+unmapping the range. GL/Vulkan destruction and direct-slice reuse occur only
+on gpud's reaper thread after **both** references leave; drain waits for it,
+otherwise returns `-EBUSY`. Writer GPU completion and compositor flip
+completion are separate core/presenter fence obligations, not implied by
+export.
+
+Native proof of this exact path is `compositor/tests/zink-export-oracle.c`
+(`ps5wl-zink-export`, E2): a real vrend CLEAR stream into a SCANOUT-bound and a
+plain resource, export refusal for the plain one, descriptor authentication,
+a separate VkDevice importing the compositor's mapping and reading the
+GPU-written pixels in place (and a second frame through the same import),
+release ordering and pool return.
+
+Zink creates a GL texture's VkImage *lazily* (first use), long after
+`glTexStorage2D` returns, so the creation-time hint alone never reaches it.
+`virgl_scanout_prepare` therefore runs inside the hint window of
+`virgl_create_global` for SCANOUT-bound resources: Mesa's GL interop lookup
+finalizes the texture (the image is born on a pool slice) and the returned
+ticket is dropped at once. This was reproduced and fixed natively with
+`gpu-server/tests/zink-scanout-export-host.c`: the pinned, patched Mesa built
+for the host (Zink over lavapipe, `-DPS5WL_PS5_SCANOUT -DPS5WL_PS5_ZINK_NO_DRM`,
+a minimal Vulkan loader shim, a fake direct pool) driven like vrend drives it.
+It asserts that only the hinted image takes a pool slice, that a plain texture
+is refused with a reason, that the hinted one exports (R8G8B8A8_UNORM, optimal,
+ALIAS|MUTABLE|EXTENDED_USAGE, sampled), that the slice stays pinned by the
+Mesa ticket after the GL texture is deleted and returns when the ticket and
+context are gone. Refusals carry their reason words to gpud's log.
+
+## Conformance status through gpud (VK-GL-CTS 1.4.7.1, piglit; host Zink over lavapipe, in-place route)
+
+`conformance/run.py` / `piglit_run.py` (`--inplace` = the console's route: `gpud-host-inplace`, ATTACH_RUNS backing, TRANSFER3D). A case
+that passes directly but not through gpud is "ours". GLES2 17,165: 0 ours. GLES3 44,778 and GLES31 37,802: what remains is host-renderer
+behaviour, reproduced without gpud or not applicable to the console GPU:
+- transform feedback (about 360 GLES3 cases, triangles only): one pixel differs between a TF-captured draw and a plain draw of the same
+  extreme-valued triangles. `conformance/tools/tfreplay.c` replays the dumped dEQP iteration as plain GLES3 and fails identically on
+  direct Zink + lavapipe (variant: all draws captured), passes when every draw is paused. Lavapipe's draw path with streamout.
+- GLES31 `sample_variables.sample_mask_in` multisample_rbo_1/2: lavapipe has only 1 and 4 samples, so a 1- or 2-sample renderbuffer is
+  allocated with 4 while the virgl guest believes 2 (direct reports 4 to the test, virgl reports 2). RADV has 2/4/8.
+Fixed here: 0037 (3D/array upload strides), 0038/0039 (`GL_EXT_texture_shadow_lod` is not needed for compare operands: 148 GLES31
+cases), 0040 (1D-array sub-uploads), 0042 (a tessellation control shader reading `gl_out[other invocation].gl_Position` after
+`barrier()` lost the read: the whole `tessellation` group, 437 cases, now passes), 0052 (legacy `GL_CLAMP` on the core-profile host: with a
+linear filter the shader saturates the coordinate (after the divide for projective lookups, in texels for RECT) and the sampler clamps to
+border; with nearest filtering it is clamp-to-edge: all 102 `texwrap` piglit cases pass).
+0043/0045/0046 (read-back honours the guest's layer stride, counts compressed layers in block rows, goes through `glGetTexImage` for
+multi-layer reads because `glReadPixels` reads one layer; the host blitter draws every destination layer of one blit: s3tc array /
+cube-array `getteximage` and `generatemipmap`), 0044 (a depth-only or stencil-only view of one combined depth-stencil texture gets its own
+texture object: `GL_DEPTH_STENCIL_TEXTURE_MODE` is a texture parameter and `glCopyPixels`/`glDrawPixels` of depth+stencil sample both in one
+draw), 0047 (an alpha-only buffer's constant blend factor is `CONSTANT_ALPHA`, not a swizzled shared blend colour), 0048 (exact Z24 <-> host
+32-bit depth conversion: a cleared 1.0 came back as 0xffff00ff), 0049 (alpha-only integer buffers and every MRT slot keep alpha in R),
+0050 (point-sprite replacement also applies to polygons drawn with `glPolygonMode(POINT)`), 0051 (a dual-source output next to
+`gl_FragColor` stays a second output of draw buffer 0 instead of becoming draw buffer 1).
+Venus (`dEQP-VK`, copy route, 16,200 sampled cases over 18 groups beyond api/memory): 0 ours-only except the sparse family. Sparse
+images (`sparse_resources.shader_intrinsics`, `image_rebind`, `image_sparse_memory_aliasing`, `glsl.texture_functions.*sparse_*`, about 15% of
+the sparse group) fail only with lavapipe as the host: every host-visible allocation is a host-pointer import (the pool / SHM design) and
+lavapipe commits sparse pages by mapping the allocation's fd, which a host-pointer allocation does not have, so residency reads as
+non-resident (`llvmpipe_resource_bind_sparse` does `mmap(.., mem->fd, ..)`; a host-pointer allocation has fd -1). `sparse_binding`,
+`sparse_residency`, `buffer`, `block_shapes` pass.
+The console's RADV has the same shape of problem with a different mechanism: its PS5 winsys implements a sparse bind as
+`sceKernelMapDirectMemory(at, size, physical + offset)` (`radv_ps5_vrange_bind`), which needs the bound buffer's direct-memory address, and a
+host-pointer import (`radv_ps5_buffer_from_ptr`, every Venus host-visible allocation) was created with `physical = -1`, so the bind fails
+("radv/ps5: sparse bind ... failed"). RADV has no fd import either. Fix: `ps5wl_venus_physical_of()` (the pool knows each chunk's address and
+physical base) and Mesa patch 0016, which makes `from_ptr` ask for it (dlsym, like the budget and scanout hooks) and record it. Memory that
+is not pool memory (the SHM fallback) stays unbindable. Not yet exercised on the console.
+
+## Process allocator layer (default off; `-Dprocess_alloc=true`)
+
+Motive (R24, 2625.8 s): a gpud worker held `virgl_lock` for 3.1 s blocked in a kernel wait inside the SDK allocator (jemalloc in
+libSceLibcInternal), called from libgallium (`_mesa_glsl_parse -> ralloc_size -> malloc`); the holder of the allocator lock is unknown.
+The layer makes the EXECUTABLE's malloc family independent of that allocator on hot paths. The Mesa DSOs join it only when they are the
+`deps/mesa/build.sh ps5 --process-alloc` set (see "DSO side"); production Mesa stays on the SDK allocator.
+
+### Design
+- `gpu-server/alloc/ps5wl_alloc.{h,c}` over mimalloc 2.1.7 (pinned in `deps/versions.lock.json`; `deps/ps5/build.py mimalloc` builds
+  mimalloc's single-source `static.c` into `build/ps5/sysroot/lib/libmimalloc.a` + `mimalloc.pc`; nothing else links it).
+- ONE arena (`mi_reserve_os_memory_ex`, default 1 GiB virtual, `commit=false`: demand-committed) with `limit_os_alloc=1`,
+  `arena_reserve=0` (no second arena), `purge_delay=-1` (no decommit/reset). A warmed process makes no mmap/munmap/madvise/mprotect
+  for allocation. Only per-thread mimalloc metadata (one page) is still mmapped, at the first allocation of a new thread.
+  Memory is never returned to the OS (RSS = high-water).
+- Served from the arena: size <= 8 MiB and alignment <= 1 MiB. Larger requests and arena exhaustion go to `__real_*` (GNU ld
+  `--wrap`, the `alloc_site.c` mechanism). `ps5wl_alloc_stats` counts those cold paths; the compositor logs them at start and at loop exit.
+- free/realloc/usable_size route by ADDRESS (`p - arena_lo < arena_len`); a pointer outside is a libc pointer (`strdup`, libc
+  internals, DSOs, over-limit blocks) and goes to the `__real_*` function. A realloc that outgrows the arena or limit moves the block
+  to libc (data preserved); a libc block never moves back. `realloc(p,0)` frees and returns NULL (what this platform's libc does).
+  `malloc(1..8)` is 8-byte aligned (mimalloc's smallest class; the SDK allocator's tiny class is too); everything larger is 16.
+- Lazy init without malloc: state UNINIT/INITIALISING/READY/DISABLED with one CAS winner. While INITIALISING (another thread, or
+  recursion from libc/mimalloc start-up) calls are served by libc, which stays correct because routing is by address. Init failure
+  disables the layer (all libc).
+- TLS: the SDK uses emulated TLS and the payload already contains the statically linked `__emutls_get_address` (weak, calls
+  `malloc`). With `--wrap` that re-enters the allocator from inside a thread's first TLS access, so mimalloc is built with
+  `MI_TLS_PTHREAD` (default heap in a pthread key; its only remaining TLS use is the message-printing guard, off). Reproduced on host
+  (clang `-femulated-tls -static-libgcc`, no `MI_TLS_PTHREAD`): the test segfaults; with it, passes.
+- Knobs: meson `process_alloc` / `process_alloc_arena_mib` (compositor), `PS5WL_PROCESS_ALLOC=true`,
+  `PS5WL_PROCESS_ALLOC_ARENA_MIB`, launcher `make ps5wl-install-desktop.elf PROCESS_ALLOC=1 [PROCESS_ALLOC_ARENA_MIB=n]`. Combines with
+  the census (`alloc_census`/`alloc_site_profile`): then the census wrappers (`alloc_site.c`) are the executable's only heap wrap and
+  serve from the layer, and `malloc_usable_size` is wrapped to ask the layer. Enabled only in diagnostic installers (A6, A7). mimalloc hands the arena out in 32 MiB blocks and every
+  allocating thread owns at least one: size the arena for (threads + live large blocks) * 32 MiB; overflow only falls back to libc.
+- Census (with the census on): `census: process-alloc-mimalloc <label>: ...` repeats mimalloc's own `reserved`, `committed` (peak, total,
+  freed, current: arena bytes made accessible), `touched`, `segments`, `arenas`, `mmaps` and `commits` (commit calls) lines every 15 s
+  (`ps5wl_alloc_mi_stats`; `ps5wl-alloc-correct` checks the lines, a mutant that drops `committed` fails it).
+- R57 (A6, 4 GiB arena at 0x1000000000): no heap growth (libc heap 62 MB), but two Venus `RESOURCE_CREATE_BLOB`s held the core lock
+  15.5 s and 24 s with 2.8 ms CPU and the console stopped at ~387 s guest uptime with `flexible_estimate` 4.66 GB from the first sample
+  (R45/R53 stopped near 1.8 GB, much later). A7 therefore sizes the arena to R53's live heap (1.39 GB): 1536 MiB.
+
+### Host verification (`gpu-server/tests/ps5wl-alloc*.c`, meson option `mimalloc_source`)
+`meson setup build/gpud/host-alloc gpu-server -Dvkr_source=<virgl src> -Dmimalloc_source=build/host/sources/mimalloc-2.1.7 --buildtype=release`
+then `meson test`: `ps5wl-alloc-correct` (alignment, calloc, realloc grow/shrink/move, cross-thread free, blocks outliving their thread,
+glibc-internal foreign pointers from strdup/realpath/getline, pre-main allocation), `-exhaust` (128 MiB arena overflows to libc and
+recovers), `-stress`, `-stall` (the shim with its libc fallbacks behind a gate held 1.5 s: 8 workers ran 23 M ops with worst op 0.31 ms
+and made zero libc calls; a 9 MiB request waited the whole stall). Mutations (always-in-arena, never-in-arena, lower-bound-only, free
+ignoring range) all fail the correctness test. Stress, 8 mixed-size workers (24..8 MiB) + 1 thread looping 9-24 MiB malloc/free, 3 s per
+implementation, WSL2 24 CPUs, gcc -O3, glibc 2.39, ns, includes an ~18 ns timer pair (3 runs agree within ~10%):
+
+| | glibc malloc | layer malloc | glibc free | layer free |
+|---|---|---|---|---|
+| p50 | 64 | 37-45 | 92 | 82 |
+| p99 | 3.4 k | 0.66-0.68 k | 9.0-9.3 k | 0.35 k |
+| p99.9 | 18.2-18.8 k | 1.3-1.4 k | 58 k | 0.67 k |
+| p99.99 | 46-48 k | 12.4-12.9 k | 133 k | 12.1-12.5 k |
+| max | 0.45-0.66 ms | 0.51-0.75 ms | 0.6-2.0 ms | 0.32-0.50 ms |
+| ops/s (workers) | 16.3 M | 40-42 M | | |
+
+The maxima are host scheduling/first-commit noise, not allocator waits. The large thread: glibc run malloc max 0.1-0.3 ms, free max 1.8-2.2 ms;
+layer run 0.05-0.15 ms / 0.02-0.14 ms (it no longer shares libc arenas with the workers). 16 workers: p99.99 71 k/224 k (glibc) vs 17.5 k/16.4 k.
+
+### Cross-link
+Session cross build of the compositor (`compositor/build.sh ps5` flow, scratch output dir) links with the option off and on. On: 162/1152/392/196
+wrapped malloc/free/calloc/realloc call sites in the ELF, no `mi_*` in `.dynsym`, `ps5wl_{malloc,calloc,realloc,free,memalign,posix_memalign,
+aligned_alloc,malloc_usable_size}` exported (for the DSO wrap). New imports vs off: `aligned_alloc memalign posix_memalign malloc_usable_size
+environ wcslen`; the four allocator ones exist in the SDK's libSceLibcInternal stub. The SDK runtime in crt1 (`__rtld_*`, `so_open`, `sprx_open`)
+calls libc through its own bound pointers and is not wrapped; its allocations are internal to it.
+
+### Ownership between the executable and the Mesa DSOs
+Rule: every free/realloc/usable_size reached through the wrap is address-routed, so the only fatal case is a NON-wrapped caller
+(a Mesa DSO, libc itself, a Sony module) freeing or reallocating a pointer from the arena. Audited crossings (libgallium, libEGL, libGL,
+libvulkan/RADV are the DSOs; static in the executable: compositor, wlroots, wayland, pixman, xkbcommon, pulse, libdrm, libepoxy, gpud with
+vrend/vkr):
+- Vulkan: `pAllocator` is NULL everywhere (Venus protocol decode sets `args->pAllocator = NULL`; wlroots passes none), so no allocation
+  callback into either side. Arrays/structs the driver fills (`vkEnumerate*`, `vkGet*`, pNext chains, vkr decoder temp pool) are
+  caller-allocated by the executable and only written. Host-image-copy `pData` and `VkImportMemoryHostPointerInfoEXT` pointers are
+  loaned: shmem or the direct pool (`ps5wl_venus_alloc`), never the heap.
+- GL/EGL via epoxy: strings are static, buffers (`glGet*InfoLog`, read-back) caller-owned, `glShaderSource`/`glBufferData` copy,
+  mapped pointers belong to the driver. `glDebugMessageCallback(vrend_debug_cb)` receives driver-owned text and frees nothing.
+- Exported payload symbols called by the DSOs (`ps5wl_gpu_budget_reserve/release`, `ps5wl_venus_alloc/free/ready/physical_of`,
+  `ps5wl_scanout_wanted`) take scalars or a DSO-owned `struct ps5wl_venus_allocation` (the DSO `CALLOC_STRUCT`s it, the executable fills it).
+- DSO exports called by the executable: `ps5wl_mesa_scanout_release(ticket)`: the ticket is allocated by Mesa and only Mesa frees it;
+  the executable's own `ps5wl_gpud_scanout_ticket` is malloc/free on the executable side.
+- Strings: `strdup` in vkr (`instance_name`), `asprintf`, `realpath(NULL)` come from libc and are libc pointers; the executable frees
+  them through the wrap, which routes them to libc. `setenv` copies inside libc; `dlopen` copies its path.
+- libc functions that take a caller heap buffer and realloc/free it internally would break: `getline/getdelim` (the SDK has none; the
+  executable uses `deps/ps5/shim/getline.c`, which reallocs through the wrap), `reallocarray`/`valloc` (not wrapped: none used; a
+  grep of gpu-server, compositor and the shims finds no `posix_memalign/aligned_alloc/memalign/valloc/reallocarray` caller).
+- Sony modules imported (`sceAudioOut*, scePad*, sceKeyboard*, sceMouse*, sceNet*, sceKernel*`): handle/buffer APIs, no allocator
+  callbacks, no ownership transfer of executable memory.
+Without the DSO side no transfer exists: a production Mesa DSO allocates with, and frees to, the SDK allocator, so mixing never occurs.
+
+### DSO side (`deps/mesa/build.sh ps5 --process-alloc [--profile-dso-alloc]`)
+1. A separate prefix (`build/mesa/ps5-process-alloc[-census]/sysroot`), installed only beside a matching `-Dprocess_alloc=true` payload:
+   every shared Mesa link (libgallium with RADV, libvulkan, libEGL, libGL, libGLES*) gets `deps/mesa/ps5_alloc_dso_wrap.c` compiled with
+   `PS5WL_DSO_ROUTE=1` and `--wrap` of malloc, calloc, realloc, free, posix_memalign, aligned_alloc, memalign, malloc_usable_size
+   (`cross/compiler.sh`, names from `PS5WL_MESA_ALLOC_DSO_WRAP_NAMES`); each `__wrap_X` calls the executable's exported `ps5wl_X`, bound at
+   load from the payload's `.dynsym` like the census event `ps5wl_alloc_site_dso_event` (console-proven by the R53 census). With
+   `--profile-dso-alloc` the same wrapper also reports census events and wraps mmap/munmap. The build audits every DSO: `ps5wl_malloc/
+   calloc/realloc/free` strong UND with a dynamic relocation, and no SDK heap import left.
+2. All-or-none: once the DSOs call `ps5wl_*`, their frees are address-routed too; a DSO left unwrapped that frees a layer pointer hands it to
+   the SDK allocator (host: the `conformance/census_test.py` mutant "production Mesa beside a process-allocator payload" fails the test).
+3. The exe/DSO pair must be built together; a wrapped DSO against an executable without the exports fails to load.
+4. Why not interpose `malloc` itself: the DSOs import `malloc` from libSceLibcInternal through the SDK loader; whether an executable
+   definition would win that binding is unproven on this loader, and SDK `__dlsym` rejects `RTLD_NEXT`. The `--wrap` route needs no such
+   guarantee.
+Host proof: `python3 conformance/census_test.py` builds the census executable and a stand-in DSO exactly as above in two configurations,
+census and census+route (mimalloc 2.1.7 with the console flags), and runs every mutant against each.
+
+### Open risks (only a console run can prove)
+- Whether the stall holder is an executable thread or a DSO thread: the exe-only layer cannot help the latter. Run the stall sampler first.
+  The sampler's kernel view (`vtest/gpud_stall_kproc.h`, host-checked on FreeBSD 11.4 and 14.4 by `tests/gpud-stall-kproc.c`) prints, per stall, a
+  histogram of (`ki_wmesg`, lock name, thread name) over all threads of the process. The console refused `kern.proc.pid|INC_THREAD` (errno 2 on every
+  call); the report then falls back to plain `KERN_PROC_PID` (the first thread) and says which sysctl answered. Plain `KERN_PROC_PID` needs a buffer
+  sized by the reply's own `ki_structsize` (the console's is 1096 bytes, the SDK's 1088).
+- PS5 kernel behaviour for a 1 GiB `PROT_NONE` anonymous mapping + `mprotect` commit in 64 KiB-multiple ranges at 32 MiB alignment, the
+  per-thread one-page mmap, the SDK `sysconf(_SC_PAGESIZE)`, `arc4random_buf`/pthread keys inside start-up, and flexible-memory accounting
+  of the reservation; any refusal disables the layer (init fails closed to libc) but a crash inside start-up would not.
+- Arena sizing against the real thread count (watch `fallback_exhausted` in the two log lines); RSS never shrinks.
+- Latencies above are a host with glibc; the console's SDK allocator and kernel costs are not measured.
+
+## Unlocked shader compile/link in vrend (design only; not implemented)
+
+Gate: implement only if the console `phase-hist gl-submit:` line (`shaders=N/ms links=N/ms` against `submit_ms`) shows compile/link in steady-state
+windows, or a slow-submit line (`slow-submit ... shader/link`) shows one holding `virgl_lock` for hundreds of ms. R24 measured the whole `submit`
+stage at 1 ms p50 with no compile in steady state; a compile/link only matters as a lock-hold (it stalls every other client) not as steady cost.
+
+What runs under `virgl_lock` today (virglrenderer 1.2.0, `vrend_renderer.c`): TGSI->GLSL translation (`vrend_shader_select`, pure CPU, no GL),
+`vrend_compile_shader` (`glCompileShader`), `vrend_link` (`glLinkProgram`), separable-pipeline links. Mesa has no async GLSL link: its
+`KHR_parallel_shader_compile` only covers driver variants (`screen->is_parallel_shader_compilation_finished`), `glLinkProgram` still parses and links
+synchronously on the calling thread (that is the `_mesa_glsl_parse` stack seen in the R24 stall). So a GL-side switch cannot do this; vrend has to
+release the lock itself.
+
+Why releasing is possible: `virgl_begin()` = `gpud_fair_lock` + `virgl_renderer_force_ctx_0()`, and `force_ctx_0` zeroes `vrend_state.current_ctx`
+and `current_hw_ctx` before switching to ctx0, so no vrend state is carried between locked sections. The calling context (one client, one worker
+thread) is the only user of the shader/program being compiled; shader and program names live in the share group, so another GL context may build them.
+
+Design:
+1. virglrenderer patch 0056 adds `virgl_renderer_set_blocking_hooks(release, reacquire, cookie)` and, in `vrend_compile_shader` and `vrend_link`
+   (and the separable link), wraps only the GL calls: `release()`; GL work on a per-worker *compile* GL context (a dedicated share-group context,
+   created lazily through `vrend_clicbs->create_gl_context`, made current on this thread for the span); `reacquire()`; then
+   `vrend_hw_switch_context` back to the caller's sub context with `current_ctx = NULL; current_hw_ctx = NULL` first (the force_ctx_0 pattern) so the
+   next GL call runs in the caller's context again. Query results (`glGetShaderiv/GetProgramiv/InfoLog`) are read inside the span.
+2. The dedicated context is required, not optional: while the lock is free another worker can run `vrend_renderer_check_queries` /
+   `vrend_hw_switch_context_with_sub(query->ctx, ...)`, which makes the *caller's* GL context current on its own thread; EGL refuses a context that
+   is current on another thread (or steals it), so the caller must not be holding its sub context across the release. Program-local state set
+   before the link (`glBindAttribLocation`, `glBindFragDataLocation`, separable flag, attach) stays on the caller's context, before `release()`.
+3. gpud wires the hooks to `virgl_end()`-minus-unbind / `virgl_begin()` using the fair lock, keeping the owner/since-ms record, so the stall sampler
+   still names the holder; the hooks are recursion-free (no compile inside a compile).
+4. Safety argument to verify by test: the same client is the only mutator of its objects (client teardown runs on the same worker, after the
+   span); shutdown drains workers before renderer fini; `vrend_stats` counters are updated after `reacquire()`.
+
+Host test (to write with the patch): client A compiles+links a stream of large distinct shaders (piglit/dEQP shader tests) while client B submits
+small fenced SUBMIT_CMD2 batches; B's `lockq` stage (phase-hist) max and p99 must drop from ~the compile time to ~one small submit, and the existing
+piglit texture/FBO set plus dEQP `shaders`/`fence_sync` groups must be unchanged. Mutation check: dropping the compile context (use the caller's
+context across the release) must fail the query-switch case.
+
+Not covered: the malloc stall itself (a DSO allocator lock is process wide; releasing `virgl_lock` lets the other clients run but they hit the same
+allocator), TGSI translation cost (runs under the lock; can move into the same span since it touches no GL).
+
+## P-MEM: per-request buffers are pooled, and the allocation counters (2026-11-24)
+
+Problem (R43t, `own-vmmap`): the compositor process's anonymous map grew by ~0.2 region of 64 KiB..1 MiB (~150 KiB on average) per GL transfer/submit,
+2955 -> 8725 entries in 107 s, and none of it came back after the client exited; 7/7 sessions that crossed ~4000 entries entered the host-wide stall regime.
+The regions are not RAMMAP windows, BOs, Venus pool or SHM (their counters were flat); the executable made none of them itself (mmap census 0).
+
+What the host shows (`conformance/pmem.py`, vrend over Zink over the RADV PS5 winsys in its host model, the console's in-place route, ATTACH_RUNS split into
+16 KiB runs because the console's guest pages are scattered; `conformance/tools/pmem_trace.c` counts every malloc/mmap/mprotect call site of the server):
+the only allocations of 64 KiB or more that happen once per operation are
+1. **vrend's repack buffer**: `vrend_renderer_transfer_write_iov` (`num_iovs > 1`, compressed, BGRA, odd strides) mallocs the transfer's size, copies the box out of the
+   iov array, hands it to GL and frees it: 0.47 per upload, plus 0.05 per read-back (`vrend_transfer_send_readpixels`, `_getteximage`, the copy fallback), sizes 64-256 KiB
+   in the host mix. Every in-place transfer on a fragmented guest backing takes this path (`vrend_decode_transfer3d` passes the resource's whole iov array).
+2. **the vtest request buffer**: `client_main` mallocs `h[0] * 4` bytes for every request (a SUBMIT_CMD2 with a few thousand draws is 200 KiB) and frees it after the command.
+The RADV command streams (80 KiB at creation, 160 KiB..1 MiB chunks on growth) are bounded per command buffer (the newest chunk survives a reset); Zink's BO
+slab arrays are ~1 allocation per 100 operations (34-371 KiB, `bo_slab_alloc_normal`; RADV BO creation 1 per 10,000 transfers): not per-operation growth, left as is (they remain in the model's residual +1 % of regions). The code frees all of the above on every path, so "never returned"
+means the console's C library keeps freed blocks of that size: an assumption (the SDK allocator's policy is nowhere in the repo), testable on the console with the counters below.
+glibc returns them at once, so on the host the old code is flat unless the allocator is replaced by `conformance/tools/pmem_retain_model.c`, a MODEL in which every
+malloc of 64 KiB or more is a region of its own that free() never returns (that is what R43t looks like). Under that model the old code grows with the load.
+
+Fix (unconditional): one pooled buffer for each.
+- vrend patch 0063: one transfer scratch (`vrend_scratch_get/put/trim`), grown to the largest request up to 16 MiB (the socket path's request limit), lent to one transfer at a time (a request while it is lent,
+  or one above the limit, is an ordinary malloc), freed when any vrend context is destroyed and with the renderer.
+- `vtest.c`: a per-connection request buffer (`payload_get/put`), grown to the largest request up to 1 MiB, one-off malloc above that, freed with the connection.
+- Venus pool: GPU read/write access is granted once for a whole chunk when it is mapped (`ps5wl_venus_grant_gpu`, at prepare and at every growth); `ps5wl_venus_gpu_granted()`
+  tells RADV's host-pointer import (Mesa patch 0025, dlsym; the session ELF exports it) to skip its per-allocation `sceKernelMprotect`, which split the chunk's map entry at every
+  allocation boundary and was never undone. A refused chunk grant leaves the chunk CPU-only and every import grants its own range as before. Not exercised on the console.
+
+Counters (default off; `gpu-server/build.py ps5 --pmem-stats`, `compositor/build.sh` `PS5WL_GPUD_PMEM_STATS=1`, `launcher` `GPU_PMEM_STATS=1`, host `meson -Dpmem_stats=true`):
+`gpud pmem ...` lines every 15 s from the PS5 watchdog (a reporter thread on the host test build) and once when the last client is gone: per site
+`ops big req_bytes heap_allocs heap_frees live live_bytes peak_bytes`; `radv` (BO create/destroy/live, direct-memory allocations, imports, GPU grants/skipped/failed/revokes,
+command stream chunks, submissions; Mesa patch 0025, always counted in the winsys, read by dlsym); the GPU budget live/refused per kind; and `vm_map` (entries, anonymous
+regions, those up to 256 KiB). The console's existing `own-vmmap` line stays the entry-count series. Nothing prints from the transfer/submit/fault paths.
+`tools/pmem-readout.py LOG` prints the series (entries, anon_le256k, per-site ops/heap_allocs/live, radv BO/grants) and the verdict from a 9530 log.
+Reading them on the console: `vm_map anon_le256k` must stay flat while `vrend-upload-temp ops` and `vtest-payload ops` climb, their `heap_allocs` stay a handful, and after
+the last client `heap_allocs == heap_frees`, `live_bytes == 0`. If the map still grows with those flat, the owner is elsewhere and the `radv` line (BO churn, grants) is next.
+
+Host proof (`conformance/pmem.py`, `gpu-server/tests/pmem-mutants.py`; both run the built tree and fail on a broken fix):
+`env/run python3 conformance/pmem.py --gpud build/pmem/b-new/gpud-host-inplace [--model] --transfers 20000 --warmup 10000 --sessions 2` (build the gpud with `gpu-server/tests/pmem-build.sh NAME`);
+`gpu-server/tests/pmem-mutants.py` builds six failing mutants (scratch always malloc, scratch never trimmed, request buffer always malloc, request buffer leaked, pool grant per
+allocation, refused grant reported as granted) and requires each to break its proof.
+
+Not covered: the SDK allocator's behaviour itself, Zink's batch-state/descriptor-pool lifetime on a real GPU (completion is asynchronous there), and everything on the Venus path other
+than the grant (the Venus pool is already the in-tree pooled design).
+
+### P-MEM allocation census and vm_map entry census (diagnostic, default off)
+
+R43t and R45 (console, after the pools above) grew the compositor process's anonymous map by ~10,000 regions of ~120 KiB that no counter owned
+(`counted sites ~570 allocations against +10,418 entries`, `executable-made mmaps overlapping them: 0`). The census answers "who holds them" instead of guessing:
+
+* `common/census/ps5wl_census.{h,c}`: every heap block (`malloc`/`calloc`/`realloc`/`posix_memalign`/`aligned_alloc`/`memalign`, size = `malloc_usable_size`) and
+  anonymous `mmap` attributed to a site = three frame-pointer return addresses (module + offset); per site live count / live bytes / alloc / free and a
+  live size-class histogram; a 64-way sharded pointer table matches every free to its allocation (cross-module frees included). Nothing is allocated,
+  printed or thread-local in a hook; a busy shard lock is spun ~16k pauses, then the event is dropped and counted (`missed_lock`, `unmatched_free`,
+  `table_full`, `site_full` are all in the report: a census with drops says so).
+* `compositor/src/backend/ps5/alloc_site.c` (`-Dalloc_site_profile=true` or `-Dalloc_census=true`, `PS5WL_ALLOC_CENSUS=true` for `compositor/build.sh`): the executable's own
+  allocator calls (compositor, wlroots, libwayland, gpud, vrend, vkr, pixman: all linked statically) are routed by GNU ld `--wrap`; the Mesa DSOs
+  (libgallium, libvulkan, libEGL/GL) call the executable's exported `ps5wl_alloc_site_dso_event`/`_module` through `deps/mesa/ps5_alloc_dso_wrap.c`, linked by
+  `deps/mesa/build.sh ps5 --driver=radv --profile-dso-alloc` (separate prefix `ps5-alloc-site/sysroot`; `-fno-omit-frame-pointer`, no sibling calls). Scope line in every
+  report: libc-internal mappings and libc++/other DSOs that bind to libc directly are not attributed; the comparison below tells whether that matters.
+* `host_memory_sample()` (session_ps5.c) emits `census: totals|live-classes|top-live|top-growth|top-churn` every 15 s, all session long (the old idle audit
+  stopped after 90 s), next to `own-vmmap`. `tools/census-readout.py LOG [--from N --to M]` prints `anon_resident` against `heap_live + map_live` per sample (the
+  live-vs-retained verdict: share near 1 = live allocations with the owners listed; near 0 = freed blocks retained by the SDK allocator or memory made outside the hooked callers) and
+  the live-bytes growth per site between two samples.
+* `common/census/ps5wl_vmcensus.{h,c}` (vm_map ENTRY census, fed from the same `KERN_PROC_VMMAP` read): `vmcensus: entries=… new_since_last=… adjacent_same_attrs=…`,
+  the entry histogram by span class x protection x `kve_type` x flags x named-object, the most common adjacent (prot, type) pairs, and for the newest
+  entries (not present in the previous sample) start/end/len/prot/offset/resident/private/ref/shadow counts and the gaps to both neighbours. Entries of one allocation
+  are not adjacent siblings of alternating protection (a `PROT_NONE` guard pair or an `sceKernelMprotect` split shows as `adjacent_different_attrs` growing with `new_since_last`).
+
+Host proof (all executed): `conformance/census_test.py` (exact-count fixture over the core, an executable linked with `--wrap` plus a stand-in DSO linked with the real Mesa
+wrapper object, 11 mutants killed); `conformance/census_gpud_test.py` (real gpud under the canvas-style load with `conformance/pmem.py --census`: unmutated census growth
+0.00 MiB over the 8,000-transfer window and census live heap within 10 % of glibc's own in-use figure; the mutant that leaks the per-request buffer shows +5.7 MiB and its top
+site resolves to `payload_get`). `tools/census-readout.py` reads the host `census.log` and the console log alike.
+
+`gpud pmem blob n=… slow_ge100ms=… sum_us[lock_wait alloc reserve vkr publish] interval_max_us=… ctx=… steps_us[…]` (same knob, every report): `gpud_core_blob`
+(Venus `RESOURCE_CREATE_BLOB`) timed by step: waiting for the Venus core lock, the record calloc, the host quota reservation (guest SHM blobs), `vkr_renderer_create_resource`,
+publishing under `cb_lock`; totals since start and the slowest blob of the interval with its steps (reset per report). R57 had blobs that held the core lock 15.5 s/24 s
+inside the blob call with 2.8 ms CPU; the line names the step. Host proof (`gpu-server/tests/blob-timing.py GPUD_HOST_INPLACE` on a `tests/pmem-build.sh` gpud): 5 blobs give `n=5`; a mutant without
+the record gives `n=0`; a mutant sleeping 150 ms before vkr reports `slow_ge100ms=5` and `vkr=150070` us with every other step 0.
+
+## P-MEM: the per-draw growth, the threaded context, cross-thread frees and descriptor 2 (2026-11-25)
+
+What the console shows (the user's sessions on the R45b installer, collector log `r4s4r45c-evidence/9530-native-compositor-R45c.log`, and R45): the compositor's anonymous
+map grows ~200 bytes per GL draw in the workloads that upload buffer data per draw (Half-Life in game: ~1 new <=256 KiB region, ~120 KB, per 600-draw
+`SUBMIT_CMD2`, ~110 MB per 15 s; Firefox `anim.html`: ~200-240 B/draw; Steam's webhelper start-up) and not in those that do not (Half-Life's menu, 60 fps of one draw:
+`anon_le256k_bytes` constant for 16 minutes; GTA III through Wine: 21 M draws, +1,500 entries). Shader compiles are absent from the growth windows (`shaders=0/0 links=0/0`).
+The multi-second stall regime started, in 10 sessions, when the compositor's anonymous + GPU direct memory reached 2.5-2.95 GB (`gpud pmem vm_map anon_bytes` +
+`budget direct_live`); sessions that stayed below ~2.2 GB had none (the mechanism behind that ceiling, page allocation waits under memory pressure, is inferred: the
+stalled submit thread sleeps in the kernel, not interruptible, with 3-55 ms CPU in 2-33 s).
+
+What the host rig shows (`conformance/drawgrowth.py`: real gpud, vrend over Zink over the RADV PS5 winsys host model, Mesa virgl client `conformance/tools/drawstorm.c`
+in Half-Life / WebRender / shader-variant shapes, the census with cross-thread frees): with glibc nothing grows per draw (live 0.9 B/draw), but every buffer invalidation
+(a guest upload over a whole busy buffer) makes the gallium threaded context (`u_threaded_context`, `tc_invalidate_buffer`) create a fresh pipe resource on the vrend worker
+(a cache-line aligned `zink_resource`, its `zink_resource_object` and a `VkBuffer`) that the driver thread frees: 0.67 cross-thread frees and 382 bytes per draw in the
+Half-Life shape, 92 % of everything allocated in the window.  With `GALLIUM_THREAD=0`: 0.005 and 0.3 bytes per draw, the same frame time (HL 2.23 vs 2.26 s per 180k draws;
+WebRender shape 99 vs 85 s), 30 % fewer allocations.  Under `conformance/tools/pmem_xthread_model.c` (an ASSUMED console allocator that never reuses a block freed by
+another thread) the same load keeps 386 B/draw with the threaded context and 0.3 B/draw without it.  Shader compiles are a second cross-thread churn: one new GLSL program
+costs ~540 KB of cross-thread frees (NIR's GC slabs freed by Zink's compile threads; ~120 KB with `ZINK_DEBUG=nobgc`, at 1.5x the compile time); program and variant
+caches themselves are bounded (live +0.3 B/draw once the 192 fixed-function variants exist).
+
+Changes: the compositor sets `GALLIUM_THREAD=0` with `mesa_glthread=false` (vrend binds a context and fences every request, which drains the threaded context anyway), and
+drains descriptor 2 in-process (`ps5log_drain_stderr`: a non-blocking pipe and a discarding thread; RADV's PS5 winsys prints up to two lines per sync-file export to stderr
+under its queue's sync lock, ps5log mirrors every line there, and nothing reads it on the console).  The census counts cross-thread frees (`xfree_n/xfree_bytes` in
+`census: totals`, per site in `top-xfree`, per size class in `census: xfree-classes`) and, in census builds, `census: stderr-drain bytes= lines= last=` per sample;
+`tools/census-readout.py` prints `d_anon / d_xfree`.  Whether the console's libc keeps cross-thread frees is NOT measured: the census run decides it (anonymous growth
+tracking `xfree_bytes` while census live stays flat), and the `GALLIUM_THREAD=0` run decides whether the per-draw growth stops.
+
+Host proof (executed): `conformance/drawgrowth.py --mode hl --tc on --expect growth` PASS (the R45b behaviour: 382 B/draw cross-thread) and `--tc off --expect flat` PASS
+(0.3 B/draw); the same pair under `--xmodel` PASS/PASS (386 / 0.3 B/draw retained); `conformance/census_test.py` 16/16 mutants killed (5 new for the cross-thread counters);
+`common/ps5log/test/drain-test.py` PASS, 2/2 mutants (no drain: the writer blocks on an unread descriptor 2; blocking descriptor 2).
+
+Console result (R52 run 2, `r4s4r52-evidence/analysis-run2.md`): REFUTED.  With `GALLIUM_THREAD=0` in effect (libgallium queue threads 7 instead of 50-60) the map grew
+as with the threaded context (9,880 entries / 1.67 GB anonymous at ~307 s vs 9,893 / 1.68 GB at ~283 s); descriptor 2 was drained and the stall came anyway.
+`GALLIUM_THREAD=0` stays, for another reason: all five R45b compositor SIGSEGVs were in Zink under the threaded context's `tc_batch_execute`, so it removes that
+crash class (not yet observed over enough console time to call it proven).  The
+census of the executable's code holds 31.8 MB live and 33.7 MB of cross-thread frees over the session, so the ~1.08 GB of 64-256 KiB regions belong to the Mesa DSOs,
+Sony libraries or libc's own heap.  That run's installer embedded the production Mesa (the desktop target's containerised sub-make did not receive
+`VULKAN_LIBRARY`/`GALLIUM_LIBRARY`; fixed in `launcher/Makefile`, which now also refuses a mismatching embed), so Mesa sites were not counted; the R47c census stage
+has the same defect.  The stall itself: the virgl-lock holder and the compositor's main thread were both waiting in Sony libc's heap (`calloc`/`free` ->
+`sceLibcMspaceCalloc`/`sceLibcMspaceFree` -> libkernel mutex), the holder inside GLSL linking (`gl_nir_lower_optimize_varyings`, `st_finalize_program` ->
+`nir_sweep`) with `links=0` in the submit counters.  Census builds now also print `census: libc-heap` (Sony libc `malloc_stats_fast`: heap bytes held vs in use)
+and `census: vm-stats` (the console's `vm.stats.vm` page counts) every sample.
+
+## P-MEM: linked programs and compiled shader objects (2026-11-25, held patch gpu-server/core/patches/0064-…patch.held, NOT applied)
+
+R53 (stage A2, census Mesa actually instrumented, `r4s4r52-evidence/9530-native-compositor-R53.log`): Sony libc held 1.39 GB with 1.39 GB in use (a holder, not
+allocator retention); the census named it: ~7,900 linked GL programs alive in gpud (15,892 stage programs from `gl_nir_link_glsl`) and their NIR, ~790 MB of
+`gc_alloc_size` slabs plus the GLSL-to-NIR output of the compiled shaders.  Why it accumulates: guests keep their shader objects (KWin, Plasma, browsers, a game's
+shader set, Mesa's fixed-function cache), every vs/fs/... combination they draw with is one linked program in vrend, and vrend kept each variant's GL shader
+object for the variant's whole life, so Mesa kept that shader's GLSL IR and NIR (`glsl_to_nir`, freed only when the shader object goes).  Zink and st already
+drop their working NIR after the first variant (serialized copies stay).
+
+Patch 0064 (vrend; held: the `.held` suffix keeps it out of `gpu-server/build.py` and `tests/pmem-build.sh`, which apply every `core/patches/*.patch`):
+- Shader-object half (host-proven below): program lookups key on a per-variant serial instead of the GL shader name.  A non-separable variant is compiled
+  only when a program is linked from it, and after the link it is detached from the program and kept compiled only while it is among the 256 most recently
+  linked variants (`VREND_COMPILED_SHADER_CAP`); older ones are deleted (Mesa frees their IR and NIR) and compiled again from `glsl_strings` if a new
+  combination needs them.  Separable variants are unchanged.
+- Program-cap half (NOT proven, stopped): linked non-separable graphics programs in one LRU with a hard cap (`VREND_PROGRAM_LRU_CAP`).  Evicting a program
+  frees its GL objects, but the host measurement showed Zink's per-program state (zink shaders, SPIR-V, `zink_gfx_program`s) surviving the eviction; the cap
+  is not part of any build.
+The design direction instead: the second GL stack in the compositor process (vrend + Mesa GLSL + Zink) is the root problem; the process allocator layer
+with the Mesa DSOs routed ("Process allocator layer", "DSO side") removes the single SDK heap lock, and guest Zink on Venus would remove vrend.
+
+Host proof (`conformance/drawgrowth.py --mode keep`: each frame links one new game-sized program and keeps it; census live heap per program, `--draws 1`):
+R45b-equivalent vrend 992,802 B/program, RSS +271 MiB for 300 programs; with 0064 324,630 B/program, RSS +97 MiB, same time (14.4 vs 17.0 s);
+mutant m1 (compiled objects never retired) 992,885 B/program -> `--max-live-per-draw 400000` FAILS, fixed PASSES.  Shader-reuse load `--mode hl`
+(fixed-function, many combinations from shared shaders): 2.26 s vs 2.30 s (an immediate release without the compiled LRU cost 5.23 s: it recompiled shared
+shaders for every new combination); `--mode wr` 90.0 vs 92.8 s (0064), `--mode var` 21.3 vs 21.0 s (measured with the immediate-release variant), same live/xfree
+per draw, same gpud.log error counts.
+
+## vtest wire audit against upstream virglrenderer 1.2.0 (2026-11-25)
+
+Reference: the pinned `build/host/sources/virglrenderer-1.2.0/vtest/vtest_renderer.c` (U:line) against `gpu-server/vtest/vtest.c` (G:line, as of
+this section). Clients: the LKL core (`~/lkl-kernel/core/dev/dev_gpu_vtest.c`, the only client on the console: virgl contexts, Venus contexts, one
+sync per ring, SYNC_WAIT always infinite with one point) and Mesa's vtest renderer (host harness: Venus over vtest, finite and zero-timeout waits,
+syncs per VkFence/VkSemaphore). Differential test: `tests/vtest-diff.py GPUD UPSTREAM_BUILD` runs the same sequences against gpud and the upstream
+`virgl_test_server --venus --no-virgl --multi-clients` (lavapipe behind vkr) and compares what a client observes. The upstream server had refused
+our Venus clients earlier only because it could not start its render server (`RENDER_SERVER_EXEC_PATH` unset), not because of the protocol.
+
+| command | upstream | gpud | verdict |
+|---|---|---|---|
+| CREATE_RENDERER | U744: name of `len` bytes, context created | G4412: name `n` bytes, NUL-terminated, once | MATCH |
+| PING_PROTOCOL_VERSION | U868: empty reply | G4422 | MATCH (diff) |
+| PROTOCOL_VERSION | U884: replies min(client, 4); 1 -> 0 | G4437: only 4, else disconnect | DIVERGES-BENIGN: both clients send 4 |
+| GET_PARAM | U938: MAX_TIMELINE_COUNT -> [1, 64]; unknown [0, 0]; allowed before PROTOCOL_VERSION | G4444: same values; gpud params (import, submit status, attach runs, scanout, dmem); needs PROTOCOL_VERSION first | MATCH (diff) / BENIGN ordering |
+| GET_CAPSET | U1022: [0] unsupported or version > max | G4485: Venus only for (4, 0), virgl 1/2 v0 | MATCH (diff) |
+| CONTEXT_INIT | U1071: same capset again = no-op, other = error | G4521: was "any second init disconnects" | FIXED (DIVERGES-BUG, no client hit it): same capset is a no-op |
+| RESOURCE_CREATE_BLOB | U1349: [res_id] + fd; error -> client dropped | G4586: [id] + fd (+ dmem record when negotiated); a refusal is [0, errno] on a live connection | DIVERGES-BENIGN (dialect): the core relies on it; Mesa's client aborts on it as it dies on upstream's drop |
+| RESOURCE_UNREF | U1450: unknown handle ignored | G4864: unknown handle disconnects | DIVERGES-BENIGN: neither client unrefs an unknown id (fail-loud) |
+| TRANSFER_GET/PUT, SUBMIT_CMD, BUSY_WAIT (virgl) | U1469/1703/1789 | G4779/4784/4423 + ATTACH_RUNS/TRANSFER_LAYOUT/GLOBAL (gpud dialect for the core) | not differential-tested: covered by GLES2/3/31 CTS through gpud ("Conformance status") |
+| SYNC_CREATE | U1978: objects recycled (U291 free list), unbounded | G4884: was ids 1..4095 never reused, then disconnect | FIXED (DIVERGES-BUG, Mesa clients): released ids no pending submit or wait still names are reused |
+| SYNC_UNREF / READ / WRITE | U2012/2031/2076: unknown id -> error; WRITE may lower a value, wakes only on reaching | G4897 | MATCH (diff: sync-values, lowered-then-reached, read-after-unref) |
+| SYNC_WAIT | U2152: readable only when ready; a wait already reached is written BEFORE the reply (U2205); expiry frees the waiter without writing | G4910 + G2130 check_waits | two DIVERGES-BUGs, both FIXED: timed-out waits were written ("signalled", above); an already-reached wait was written only after the fd was sent, so a guest polling at once saw VK_TIMEOUT (diff ready-at-receipt: 134 of 2000 late; dEQP timeline_semaphore.wait_for_* failed 2-3 of 4). Now MATCH (diff: 12 wait cases) |
+| SUBMIT_CMD2 | U2412: batches without RING_IDX signal at once; MERGEABLE ring fences; timeline signals every earlier submit | G4344 submit(): RING_IDX required; non-mergeable fences, each retired (G2205) | DIVERGES-BENIGN: both clients always set RING_IDX; non-mergeable retires each fence (more callbacks, same order) |
+| fence retire | U1907/1957: value set exactly (may lower) | G2205: value = max | DIVERGES-BENIGN: a ring point never lowers a sync for either client |
+
+Concurrency: retire() runs on vkr's queue (sync) thread, called by `core/gpud.c` retire() after it dropped its callback lock (the core lock is not
+held), and takes only the connection mutex; command handlers never call into the core while holding the connection mutex (submit() drops it
+before gpud_core_fence), so no lock cycle exists between them. A SYNC_WAIT reply
+is written under the connection mutex (the fd must be sent before a retire can close it); a client that stops reading its socket can therefore hold up
+retires for its own connection, never another's.
+Host proof of the fixes (2026-11-25): `tests/vtest-diff.py` PASS on the fixed build (all scenarios MATCH except the documented blob dialect);
+mutants "reuse ignores references" (named-sync-not-reused DIFF), "never reuse" (sync-churn DIFF), "second init disconnects" (context-init-twice DIFF)
+each FAIL; the build before the readiness fix fails ready-at-receipt; the pre-fix build fails context-init-twice, sync-waits and sync-churn.
+The LKL core is not exposed to either SYNC_WAIT bug: its waits are infinite and it watches the doorbell fd with kqueue, so a byte written just
+after the fd arrived still wakes it.
+dEQP-VK through Venus vs lavapipe directly (same host, `conformance/run.py`, `api` + `synchronization` + `memory` complete, `pipeline` every 20th
+case: 397,357 cases each, lists in `build/shader-freeze/deqp/`): Venus Pass 136,515 / NotSupported 260,816; direct Pass 152,252 / NotSupported
+244,943 / Fail 148. Every case that passes directly and not through Venus was rerun on the build with all fixes and investigated:
+- timeline_semaphore.wait_for_*, timeline_semaphore.wait.{all,one}_signal_from_{device,host} (6): the ready-at-receipt bug above; pass after it.
+- internally_synchronized_objects.pipeline_cache_graphics, descriptor_pool.repeated_*_long: 60 s runner timeouts under load; pass alone.
+- memory.allocation.basic.percent_1.*.count_12, copy_and_blit use_after_copy 1024x1024x2 msaa (6, ResourceError OUT_OF_HOST_MEMORY): gpud's
+  per-context host quota (512 MiB, `quota rejected ... limit=536870912`) while the heap reported is the host's; a policy, not the wire.
+- api.object_management.max_concurrent.instance (Crash): 32 instances need more than `MAX_CLIENTS` (64) connections; the client aborts on the
+  refused connect. A capacity limit; the core opens one connection per guest Venus/virgl context, so the same limit bounds the guest.
+- 17,255 NotSupported-through-Venus/Pass-direct: extensions Venus does not carry (VK_EXT_shader_object 10,122, external_semaphore_fd 2,858 (no fd
+  export by design), copy_memory_indirect, device_address_commands, maintenance8, ...). The device extension list through gpud equals the one
+  through upstream `virgl_test_server` except VK_EXT_image_drm_format_modifier (gpud only; dEQP-VK.drm_format_modifiers: 210 Pass through gpud).

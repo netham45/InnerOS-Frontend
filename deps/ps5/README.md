@@ -272,8 +272,3 @@ were:
 
 These are earlier linktest results, not output from the later fork experiment.
 The separate systemic-wrapper hardware verdicts above were supplied by Probes.
-
-`deps/ps5/shim/include` is copied into the sysroot's `include/` by every `deps/ps5/build.sh` run. Besides `math.h` it holds the
-`#include_next` wrappers `stdio.h` (`dprintf`), `spawn.h`, `sys/mman.h` (`memfd_create`), `sys/event.h` (`kqueue1`) and
-`sys/syscall.h` (firmware-private syscall guard); each silences `-Wgnu-include-next` (and `-Wgcc-compat` for `diagnose_if`) so that
-consumers built with `-Werror=pedantic` (virglrenderer) compile.

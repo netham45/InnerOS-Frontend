@@ -1,0 +1,471 @@
+diff -r mesa-26.2.0/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c /home/netham45/ps5_wayland/build/conformance/mesa-src/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c	2026-08-05 15:14:26.000000000 -0600
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_socket.c	2026-11-23 06:28:04.589123301 -0700
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <sys/socket.h>
++#include <poll.h>
+ #include <errno.h>
+ #include <stdio.h>
+ #include <netinet/in.h>
+@@ -30,6 +31,7 @@
+ 
+ #include <util/format/u_format.h>
+ #include <util/u_process.h>
++#include <util/os_time.h>
+ 
+ #include "virgl_vtest_winsys.h"
+ #include "virgl_vtest_public.h"
+@@ -226,6 +228,30 @@
+    if (vws->protocol_version == 1)
+       vws->protocol_version = 0;
+ 
++   /* ps5wl gpud dialect (test client only): gpud speaks protocol 4 with
++    * CONTEXT_INIT/GET_CAPSET and its own CREATE_GLOBAL resource command, and
++    * moves every transfer over the socket (legacy TRANSFER_GET/PUT with
++    * stride).  The winsys therefore behaves as protocol 0 above this layer. */
++   if (os_get_option("VTEST_GPUD_DIALECT") && vws->protocol_version == 4) {
++      uint32_t hdr[VTEST_HDR_SIZE], capset = 2; /* VIRGL_CAPSET_VIRGL2, what the guest uses */
++      hdr[VTEST_CMD_LEN] = VCMD_CONTEXT_INIT_SIZE;
++      hdr[VTEST_CMD_ID] = VCMD_CONTEXT_INIT;
++      virgl_block_write(vws->sock_fd, hdr, sizeof(hdr));
++      virgl_block_write(vws->sock_fd, &capset, sizeof(capset));
++      vws->gpud_dialect = true;
++      vws->protocol_version = 0;
++      /* one timeline sync: every submission is fenced like the guest kernel's virtio-gpu does (SUBMIT_CMD2 + sync point) */
++      {
++         uint32_t sh[VTEST_HDR_SIZE] = { VCMD_SYNC_CREATE_SIZE, VCMD_SYNC_CREATE }, sv[2] = { 0, 0 }, id[1], rh[VTEST_HDR_SIZE];
++         virgl_block_write(vws->sock_fd, sh, sizeof(sh));
++         virgl_block_write(vws->sock_fd, sv, sizeof(sv));
++         virgl_block_read(vws->sock_fd, rh, sizeof(rh));
++         virgl_block_read(vws->sock_fd, id, sizeof(id));
++         vws->sync_id = id[0];
++         vws->fence_seq = 0;
++      }
++   }
++
+    return 0;
+ }
+ 
+@@ -236,6 +262,33 @@
+    uint32_t resp_buf[VTEST_HDR_SIZE];
+    uint32_t caps_size = sizeof(struct virgl_caps_v2);
+    int ret;
++
++   if (vws->gpud_dialect) {
++      uint32_t req[VTEST_HDR_SIZE + VCMD_GET_CAPSET_SIZE], hdr[VTEST_HDR_SIZE], valid;
++      uint32_t words, want = sizeof(struct virgl_caps_v2), got;
++      req[VTEST_CMD_LEN] = VCMD_GET_CAPSET_SIZE;
++      req[VTEST_CMD_ID] = VCMD_GET_CAPSET;
++      req[2 + VCMD_GET_CAPSET_ID] = 2;
++      req[2 + VCMD_GET_CAPSET_VERSION] = 0;
++      virgl_block_write(vws->sock_fd, req, sizeof(req));
++      virgl_block_read(vws->sock_fd, hdr, sizeof(hdr));
++      assert(hdr[VTEST_CMD_ID] == VCMD_GET_CAPSET);
++      virgl_block_read(vws->sock_fd, &valid, sizeof(valid));
++      words = hdr[VTEST_CMD_LEN] - 1;
++      if (!valid)
++         return -1;
++      memset(&caps->caps, 0, sizeof(caps->caps));
++      got = words * 4 < want ? words * 4 : want;
++      virgl_block_read(vws->sock_fd, &caps->caps, got);
++      for (uint32_t left = words * 4 - got; left;) {
++         char drop[256];
++         uint32_t n = left < sizeof(drop) ? left : sizeof(drop);
++         virgl_block_read(vws->sock_fd, drop, n);
++         left -= n;
++      }
++      return 0;
++   }
++
+    get_caps_buf[VTEST_CMD_LEN] = 0;
+    get_caps_buf[VTEST_CMD_ID] = VCMD_GET_CAPS2;
+    get_caps_buf[VTEST_CMD_LEN + 2] = 0;
+@@ -355,6 +408,26 @@
+ {
+    uint32_t res_create_buf[VCMD_RES_CREATE_SIZE], vtest_hdr[VTEST_HDR_SIZE];
+ 
++   if (vws->gpud_dialect) {
++      /* CREATE_GLOBAL: [id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags] -> [status] */
++      /* the guest kernel's virtio-gpu sends at least 1 for every extent and for the array size */
++      uint32_t global[11] = { handle, target, format, bind, width ? width : 1, height ? height : 1, depth ? depth : 1,
++                              array_size ? array_size : 1, last_level, nr_samples, 0 };
++      uint32_t status;
++      vtest_hdr[VTEST_CMD_LEN] = 11;
++      vtest_hdr[VTEST_CMD_ID] = VCMD_RESOURCE_CREATE_GLOBAL;
++      virgl_block_write(vws->sock_fd, &vtest_hdr, sizeof(vtest_hdr));
++      virgl_block_write(vws->sock_fd, global, sizeof(global));
++      virgl_block_read(vws->sock_fd, vtest_hdr, sizeof(vtest_hdr));
++      virgl_block_read(vws->sock_fd, &status, sizeof(status));
++      if (status) {
++         fprintf(stderr, "gpud CREATE_GLOBAL refused: %u (id %u target %u format %u %ux%ux%u)\n",
++                 status, handle, target, format, width, height, depth);
++         return 0;
++      }
++      return handle;
++   }
++
+    if (vws->protocol_version >= 2)
+       return virgl_vtest_send_resource_create2(vws, handle, target, format,
+                                                bind, width, height, depth,
+@@ -385,6 +458,18 @@
+                            uint32_t *buf, uint32_t buf_len)
+ {
+    uint32_t vtest_hdr[VTEST_HDR_SIZE];
++   if (vws->gpud_dialect) {
++      /* SUBMIT_CMD2: [count=1][flags=RING_IDX, cmd_off, cmd_words, sync_off, sync_count, ring_idx, 0, 0][cmd][sync id, lo, hi] */
++      uint32_t head[9] = { 1, 1, 9, buf_len, 9 + buf_len, 1, 0, 0, 0 };
++      uint32_t sync[3] = { vws->sync_id, (uint32_t)++vws->fence_seq, (uint32_t)(vws->fence_seq >> 32) };
++      vtest_hdr[VTEST_CMD_LEN] = 9 + buf_len + 3;
++      vtest_hdr[VTEST_CMD_ID] = VCMD_SUBMIT_CMD2;
++      virgl_block_write(vws->sock_fd, &vtest_hdr, sizeof(vtest_hdr));
++      virgl_block_write(vws->sock_fd, head, sizeof(head));
++      virgl_block_write(vws->sock_fd, buf, 4 * buf_len);
++      virgl_block_write(vws->sock_fd, sync, sizeof(sync));
++      return 0;
++   }
+    vtest_hdr[VTEST_CMD_LEN] = buf_len;
+    vtest_hdr[VTEST_CMD_ID] = VCMD_SUBMIT_CMD;
+ 
+@@ -517,6 +602,41 @@
+    return virgl_block_write(vws->sock_fd, data, data_size);
+ }
+ 
++/* gpud ATTACH_RUNS: the resource's backing is one run of the guest-RAM file ([id, total=1, start=0, n=1, off_lo, off_hi, len] -> [status]) */
++int virgl_vtest_gpud_attach_runs(struct virgl_vtest_winsys *vws, uint32_t handle, uint64_t off, uint32_t len)
++{
++   uint32_t hdr[VTEST_HDR_SIZE] = { 7, 0x10A /* VCMD_ATTACH_RUNS */ };
++   uint32_t w[7] = { handle, 1, 0, 1, (uint32_t)off, (uint32_t)(off >> 32), len };
++   uint32_t status;
++   virgl_block_write(vws->sock_fd, hdr, sizeof(hdr));
++   virgl_block_write(vws->sock_fd, w, sizeof(w));
++   virgl_block_read(vws->sock_fd, hdr, sizeof(hdr));
++   virgl_block_read(vws->sock_fd, &status, sizeof(status));
++   if (status)
++      fprintf(stderr, "gpud ATTACH_RUNS refused: %u (res %u off %llu len %u)\n", status, handle, (unsigned long long)off, len);
++   return status ? -1 : 0;
++}
++
++/* gpud TRANSFER_LAYOUT: bytes an exact transfer of this box moves (rows of `stride`, layers of `layer_stride`, no padding
++ * after the last row).  0 on refusal. */
++uint32_t virgl_vtest_gpud_layout(struct virgl_vtest_winsys *vws, uint32_t handle, uint32_t level,
++                                 const struct pipe_box *box, uint32_t stride, uint32_t layer_stride)
++{
++   uint32_t hdr[VTEST_HDR_SIZE] = { 10, 0x103 /* VCMD_RESOURCE_TRANSFER_LAYOUT */ };
++   uint32_t w[10] = { handle, level, box->x, box->y, box->z, box->width, box->height, box->depth, stride, layer_stride };
++   uint32_t reply[6];
++   virgl_block_write(vws->sock_fd, hdr, sizeof(hdr));
++   virgl_block_write(vws->sock_fd, w, sizeof(w));
++   virgl_block_read(vws->sock_fd, hdr, sizeof(hdr));
++   virgl_block_read(vws->sock_fd, reply, sizeof(reply));
++   if (reply[0]) {
++      fprintf(stderr, "gpud TRANSFER_LAYOUT refused: %u (res %u level %u box %d,%d,%d %ux%ux%u stride %u layer %u)\n",
++              reply[0], handle, level, box->x, box->y, box->z, box->width, box->height, box->depth, stride, layer_stride);
++      return 0;
++   }
++   return reply[1];
++}
++
+ int virgl_vtest_recv_transfer_get_data(struct virgl_vtest_winsys *vws,
+                                        void *data,
+                                        uint32_t data_size,
+@@ -528,6 +648,12 @@
+    void *ptr = data;
+    int hblocks = util_format_get_nblocksy(format, box->height);
+ 
++   if (vws->gpud_dialect) {
++      /* the layout of the data is the client's own (rows of `stride`, exact total): read it straight in */
++      virgl_block_read(vws->sock_fd, data, data_size);
++      return 0;
++   }
++
+    line = malloc(stride);
+    while (hblocks) {
+       virgl_block_read(vws->sock_fd, line, stride);
+@@ -546,18 +672,46 @@
+    uint32_t cmd[VCMD_BUSY_WAIT_SIZE];
+    uint32_t result[1];
+    ASSERTED int ret;
+-   vtest_hdr[VTEST_CMD_LEN] = VCMD_BUSY_WAIT_SIZE;
+-   vtest_hdr[VTEST_CMD_ID] = VCMD_RESOURCE_BUSY_WAIT;
++   const int wait = flags & 1;       /* VCMD_BUSY_WAIT_FLAG_WAIT */
++   if (vws->gpud_dialect) {
++      /* A connection-wide fence: busy while the last submission's sync point is not reached (the kernel tracks it per
++       * resource; every resource written by an earlier submission is covered by waiting for the last). */
++      uint32_t rh[VTEST_HDR_SIZE], value[2];
++      uint32_t h[VTEST_HDR_SIZE] = { VCMD_SYNC_READ_SIZE, VCMD_SYNC_READ };
++      uint32_t id = vws->sync_id;
++      virgl_block_write(vws->sock_fd, h, sizeof(h));
++      virgl_block_write(vws->sock_fd, &id, sizeof(id));
++      virgl_block_read(vws->sock_fd, rh, sizeof(rh));
++      virgl_block_read(vws->sock_fd, value, sizeof(value));
++      const uint64_t reached = value[0] | ((uint64_t)value[1] << 32);
++      if (reached >= vws->fence_seq)
++         return 0;
++      if (!wait)
++         return 1;
++      /* SYNC_WAIT: the reply is followed by a descriptor that becomes readable when the point is reached */
++      uint32_t wh[VTEST_HDR_SIZE] = { VCMD_SYNC_WAIT_SIZE(1), VCMD_SYNC_WAIT };
++      uint32_t wp[5] = { 0, UINT32_MAX, id, (uint32_t)vws->fence_seq, (uint32_t)(vws->fence_seq >> 32) };
++      virgl_block_write(vws->sock_fd, wh, sizeof(wh));
++      virgl_block_write(vws->sock_fd, wp, sizeof(wp));
++      virgl_block_read(vws->sock_fd, rh, sizeof(rh));
++      int fd = virgl_vtest_receive_fd(vws->sock_fd);
++      if (fd >= 0) {
++         struct pollfd pfd = { .fd = fd, .events = POLLIN };
++         while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {}
++         close(fd);
++      }
++      return 0;
++   }
+    cmd[VCMD_BUSY_WAIT_HANDLE] = handle;
+    cmd[VCMD_BUSY_WAIT_FLAGS] = flags;
+ 
+    virgl_block_write(vws->sock_fd, &vtest_hdr, sizeof(vtest_hdr));
+    virgl_block_write(vws->sock_fd, &cmd, sizeof(cmd));
+-
+    ret = virgl_block_read(vws->sock_fd, vtest_hdr, sizeof(vtest_hdr));
+    assert(ret);
+    ret = virgl_block_read(vws->sock_fd, result, sizeof(result));
+    assert(ret);
++   (void)wait;
+    return result[0];
+ }
+ 
+diff -r mesa-26.2.0/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c /home/netham45/ps5_wayland/build/conformance/mesa-src/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c	2026-08-05 15:14:26.000000000 -0600
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c	2026-11-23 06:28:14.661923255 -0700
+@@ -33,7 +33,100 @@
+ #include "virgl_vtest_winsys.h"
+ #include "virgl_vtest_public.h"
+ #include "virtio-gpu/virgl_protocol.h"
++#include <fcntl.h>
++#include <pthread.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
++/* In-place backing: every resource's memory is a range of one file the server maps as "guest RAM" (what the PS5 guest's RAMMAP
++ * windows alias).  Process-wide first-fit allocator over 16 KiB granules; the client keeps its own shared mapping. */
++#define INPLACE_GRANULE 0x4000u
++static pthread_mutex_t inplace_lock = PTHREAD_MUTEX_INITIALIZER;
++static int inplace_fd = -1;
++static uint64_t inplace_size, inplace_top;
++static struct { uint64_t off, len; } *inplace_free;
++static unsigned inplace_nfree, inplace_cap;
++
++static int inplace_open(void)
++{
++   const char *path = os_get_option("VTEST_GPUD_GUEST_RAM");
++   struct stat st;
++   pthread_mutex_lock(&inplace_lock);
++   if (inplace_fd < 0 && path) {
++      inplace_fd = open(path, O_RDWR);
++      if (inplace_fd >= 0 && fstat(inplace_fd, &st) == 0)
++         inplace_size = (uint64_t)st.st_size;
++      else if (inplace_fd >= 0) { close(inplace_fd); inplace_fd = -1; }
++   }
++   int ok = inplace_fd >= 0;
++   pthread_mutex_unlock(&inplace_lock);
++   return ok;
++}
++
++static void *inplace_alloc(uint32_t size, uint64_t *off_out, uint32_t *len_out)
++{
++   uint64_t len = ((uint64_t)size + INPLACE_GRANULE - 1) & ~(uint64_t)(INPLACE_GRANULE - 1), off = UINT64_MAX;
++   if (!len) len = INPLACE_GRANULE;
++   pthread_mutex_lock(&inplace_lock);
++   for (unsigned i = 0; i < inplace_nfree && off == UINT64_MAX; i++) {
++      if (inplace_free[i].len < len) continue;
++      off = inplace_free[i].off;
++      inplace_free[i].off += len;
++      inplace_free[i].len -= len;
++      if (!inplace_free[i].len) inplace_free[i] = inplace_free[--inplace_nfree];
++   }
++   if (off == UINT64_MAX && inplace_top + len <= inplace_size) {
++      off = inplace_top;
++      inplace_top += len;
++   }
++   pthread_mutex_unlock(&inplace_lock);
++   if (off == UINT64_MAX) {
++      fprintf(stderr, "gpud in-place guest RAM exhausted (%llu bytes)\n", (unsigned long long)inplace_size);
++      return NULL;
++   }
++   void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, inplace_fd, (off_t)off);
++   if (p == MAP_FAILED) return NULL;
++   *off_out = off;
++   *len_out = (uint32_t)len;
++   return p;
++}
++
++static void inplace_release(void *ptr, uint64_t off, uint32_t len)
++{
++   munmap(ptr, len);
++   pthread_mutex_lock(&inplace_lock);
++   /* coalesce with an adjacent free extent, else add */
++   for (unsigned i = 0; i < inplace_nfree; i++) {
++      if (inplace_free[i].off + inplace_free[i].len == off) { inplace_free[i].len += len; pthread_mutex_unlock(&inplace_lock); return; }
++      if (off + len == inplace_free[i].off) { inplace_free[i].off = off; inplace_free[i].len += len; pthread_mutex_unlock(&inplace_lock); return; }
++   }
++   if (inplace_nfree == inplace_cap) {
++      inplace_cap = inplace_cap ? inplace_cap * 2 : 256;
++      inplace_free = realloc(inplace_free, inplace_cap * sizeof(*inplace_free));
++   }
++   inplace_free[inplace_nfree].off = off;
++   inplace_free[inplace_nfree].len = len;
++   inplace_nfree++;
++   pthread_mutex_unlock(&inplace_lock);
++}
++
++/* TRANSFER3D on the resource's own backing (the command the guest kernel's TRANSFER_TO/FROM_HOST_3D becomes in the core) */
++static void inplace_transfer(struct virgl_vtest_winsys *vtws, struct virgl_hw_res *res, const struct pipe_box *box,
++                             uint32_t stride, uint32_t layer_stride, uint32_t buf_offset, uint32_t level, uint32_t direction)
++{
++   uint32_t cmd[VIRGL_TRANSFER3D_SIZE + 1] = { VIRGL_CMD0(VIRGL_CCMD_TRANSFER3D, 0, VIRGL_TRANSFER3D_SIZE) };
++   cmd[1] = res->res_handle;
++   cmd[2] = level;
++   cmd[3] = 0;
++   cmd[4] = stride;
++   cmd[5] = layer_stride;
++   cmd[6] = box->x; cmd[7] = box->y; cmd[8] = box->z;
++   cmd[9] = box->width; cmd[10] = box->height; cmd[11] = box->depth;
++   cmd[VIRGL_TRANSFER3D_DATA_OFFSET] = buf_offset;
++   cmd[VIRGL_TRANSFER3D_DIRECTION] = direction;
++   virgl_vtest_submit_cmd(vtws, cmd, VIRGL_TRANSFER3D_SIZE + 1);
++}
++
+ /* Gets a pointer to the virgl_hw_res containing the pointed to cache entry. */
+ #define cache_entry_container_res(ptr) \
+     (struct virgl_hw_res*)((char*)ptr - offsetof(struct virgl_hw_res, cache_entry))
+@@ -90,7 +183,20 @@
+ 
+    size = vtest_get_transfer_size(res, box, stride, layer_stride, level,
+                                   &valid_stride);
++   if (res->guest_len) {
++      inplace_transfer(vtws, res, box, valid_stride, size / box->depth, buf_offset, level, VIRGL_TRANSFER_TO_HOST);
++      return 0;
++   }
++   if (vtws->gpud_dialect) {
++      /* gpud sizes a transfer exactly (no padding after the last row); the core asks TRANSFER_LAYOUT first as well. */
++      uint32_t layer = size / box->depth;
++      size = virgl_vtest_gpud_layout(vtws, res->res_handle, level, box, valid_stride, layer);
++      stride = valid_stride;
++      layer_stride = layer;
++   }
+ 
++   if (vtws->gpud_dialect && getenv("VTEST_XFER_TRACE"))
++      fprintf(stderr, "PUT res=%u level=%u stride=%u layer=%u box=%d,%d,%d %ux%ux%u size=%u off=%u\n", res->res_handle, level, stride, layer_stride, box->x, box->y, box->z, box->width, box->height, box->depth, size, buf_offset);
+    virgl_vtest_send_transfer_put(vtws, res->res_handle,
+                                  level, stride, layer_stride,
+                                  box, size, buf_offset);
+@@ -119,6 +225,17 @@
+ 
+    size = vtest_get_transfer_size(res, box, stride, layer_stride, level,
+                                   &valid_stride);
++   if (res->guest_len) {
++      inplace_transfer(vtws, res, box, valid_stride, size / box->depth, buf_offset, level, VIRGL_TRANSFER_FROM_HOST);
++      virgl_vtest_busy_wait(vtws, res->res_handle, VCMD_BUSY_WAIT_FLAG_WAIT);
++      return 0;
++   }
++   if (vtws->gpud_dialect) {
++      uint32_t layer = size / box->depth;
++      size = virgl_vtest_gpud_layout(vtws, res->res_handle, level, box, valid_stride, layer);
++      stride = valid_stride;
++      layer_stride = layer;
++   }
+    virgl_vtest_send_transfer_get(vtws, res->res_handle,
+                                  level, stride, layer_stride,
+                                  box, size, buf_offset);
+@@ -182,6 +299,8 @@
+    if (vtws->protocol_version >= 2) {
+       if (res->ptr)
+          os_munmap(res->ptr, res->size);
++   } else if (res->guest_len) {
++      inplace_release(res->ptr, res->guest_off, res->guest_len);
+    } else {
+       align_free(res->ptr);
+    }
+@@ -302,7 +421,10 @@
+                                                 &res->stride);
+ 
+    } else if (vtws->protocol_version < 2) {
+-      res->ptr = align_malloc(size, 64);
++      if (vtws->inplace && !(flags & (VIRGL_RESOURCE_FLAG_MAP_PERSISTENT | VIRGL_RESOURCE_FLAG_MAP_COHERENT)))
++         res->ptr = inplace_alloc(size, &res->guest_off, &res->guest_len);
++      else
++         res->ptr = align_malloc(size, 64);
+       if (!res->ptr) {
+          FREE(res);
+          return NULL;
+@@ -323,10 +445,18 @@
+                                                     last_level, nr_samples, size, &fd);
+    }
+ 
++   if (new_handle != 0 && res->guest_len &&
++       virgl_vtest_gpud_attach_runs(vtws, new_handle, res->guest_off, res->guest_len)) {
++      virgl_vtest_send_resource_unref(vtws, new_handle);
++      new_handle = 0;
++   }
+    if (new_handle == 0) {
+       if (res->dt)
+          vtws->sws->displaytarget_destroy (vtws->sws, res->dt);
+-      align_free(res->ptr);
++      if (res->guest_len)
++         inplace_release(res->ptr, res->guest_off, res->guest_len);
++      else
++         align_free(res->ptr);
+       FREE(res);
+       return NULL;
+    }
+@@ -756,6 +886,8 @@
+       return NULL;
+ 
+    virgl_vtest_connect(vtws);
++   if (vtws->gpud_dialect && inplace_open())
++      vtws->inplace = true;
+    vtws->sws = sws;
+ 
+    virgl_resource_cache_init(&vtws->cache, CACHE_TIMEOUT_USEC,
+diff -r mesa-26.2.0/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h /home/netham45/ps5_wayland/build/conformance/mesa-src/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h	2026-08-05 15:14:26.000000000 -0600
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.h	2026-11-23 06:28:04.589123301 -0700
+@@ -51,6 +51,10 @@
+ 
+    int32_t blob_id;
+    unsigned protocol_version;
++   bool gpud_dialect; /* ps5wl gpud wire (VTEST_GPUD_DIALECT) */
++   uint32_t sync_id;  /* gpud dialect: the connection's timeline sync */
++   uint64_t fence_seq;/* last submitted point */
++   bool inplace;      /* gpud dialect + VTEST_GPUD_GUEST_RAM: resource backing is the shared guest-RAM file (ATTACH_RUNS), transfers are TRANSFER3D */
+ };
+ 
+ struct virgl_hw_res {
+@@ -68,6 +72,8 @@
+ 
+    struct sw_displaytarget *dt;
+    void *mapped;
++   uint64_t guest_off; /* in-place: the backing's offset in the guest-RAM file */
++   uint32_t guest_len; /* in-place: backing length (0: ptr is plain memory) */
+ 
+    uint32_t bind;
+    struct virgl_resource_cache_entry cache_entry;
+@@ -157,4 +163,8 @@
+ uint32_t
+ virgl_vtest_send_create_blob(struct virgl_vtest_winsys *vws,
+                              uint32_t size, uint32_t blob_id, int *fd);
++int virgl_vtest_gpud_attach_runs(struct virgl_vtest_winsys *vws, uint32_t handle, uint64_t off, uint32_t len);
++uint32_t virgl_vtest_gpud_layout(struct virgl_vtest_winsys *vws, uint32_t handle, uint32_t level,
++                                 const struct pipe_box *box, uint32_t stride, uint32_t layer_stride);
++
+ #endif
+diff -r mesa-26.2.0/src/virtio/vtest/vtest_protocol.h /home/netham45/ps5_wayland/build/conformance/mesa-src/src/virtio/vtest/vtest_protocol.h
+--- a/src/virtio/vtest/vtest_protocol.h	2026-08-05 15:14:26.000000000 -0600
++++ b/src/virtio/vtest/vtest_protocol.h	2026-11-23 04:45:57.050317914 -0700
+@@ -70,6 +70,7 @@
+ #define VCMD_GET_PARAM 15
+ #define VCMD_GET_CAPSET 16
+ #define VCMD_CONTEXT_INIT 17
++#define VCMD_RESOURCE_CREATE_GLOBAL 0x102
+ #define VCMD_RESOURCE_CREATE_BLOB 18
+ #define VCMD_SYNC_CREATE 19
+ #define VCMD_SYNC_UNREF 20

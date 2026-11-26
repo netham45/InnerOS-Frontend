@@ -26,8 +26,6 @@ if [[ ${PS5WL_BUILD_ENV:-} == 1 && ${1:-host} == ps5 && ${PS5WL_SESSION:-false} 
         { echo "PS5 session build refused without verified target blob SHA" >&2; exit 2; }
     python3 "$ROOT/compositor/tools/stage-core-abi.py" --verify-staged \
         "$ROOT/build/ps5/session-inputs/abi" "$PS5WL_CORE_BLOB_SHA"
-    python3 "$ROOT/compositor/tools/stage-core-abi.py" --verify-gpu-ops \
-        "$ROOT/build/ps5/session-inputs/abi" "$ROOT/compositor/src/lkl_gpu_host_ops.h"
 fi
 if [[ ${PS5WL_BUILD_ENV:-} != 1 ]]; then
     if [[ ! -x "$ROOT/env/run" ]]; then
@@ -67,10 +65,46 @@ if [[ $MODE == ps5 ]]; then
         echo "Missing PS5 cross/native file; run make deps-ps5 (cross/setup.sh generates these files)." >&2
         exit 1
     fi
-    if [[ ${PS5WL_VIDEOOUT_ONLY:-false} != true && ${PS5WL_SESSION:-false} == true &&
-          ! -f "$PREFIX/lib/pkgconfig/virglrenderer-embed.pc" ]]; then
-        echo "Missing PS5 virglrenderer; run deps/virglrenderer/build.sh ps5 first." >&2
+    if [[ ${PS5WL_VIDEOOUT_ONLY:-false} != true &&
+          ! -f "$PREFIX/lib/pkgconfig/ps5wl-gpud.pc" ]]; then
+        echo "Missing PS5 GPU server; run env/run python3 gpu-server/build.py ps5 first." >&2
         exit 1
+    fi
+    [[ ${PS5WL_GPUD_HOST3D:-0} == 0 || ${PS5WL_GPUD_HOST3D:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_HOST3D must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_SUBMIT_PC_PROFILE:-0} == 0 || ${PS5WL_GPUD_SUBMIT_PC_PROFILE:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_SUBMIT_PC_PROFILE must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_PHASE_HIST:-0} == 0 || ${PS5WL_GPUD_PHASE_HIST:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_PHASE_HIST must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_DRAW_SECTIONS:-0} == 0 || ${PS5WL_GPUD_DRAW_SECTIONS:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_DRAW_SECTIONS must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_LOG_FWD:-0} == 0 || ${PS5WL_GPUD_LOG_FWD:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_LOG_FWD must be 0 or 1' >&2; exit 2; }
+    [[ ${PS5WL_GPUD_CAPTURE:-0} == 0 || ${PS5WL_GPUD_CAPTURE:-0} == 1 ]] ||
+        { echo 'PS5WL_GPUD_CAPTURE must be 0 or 1' >&2; exit 2; }
+    gpud_verify_flags=()
+    if [[ ${PS5WL_GPUD_HOST3D:-0} == 1 ]]; then
+        gpud_verify_flags+=(--host3d)
+    fi
+    if [[ ${PS5WL_GPUD_SUBMIT_PC_PROFILE:-0} == 1 ]]; then
+        gpud_verify_flags+=(--submit-pc-profile)
+    fi
+    if [[ ${PS5WL_GPUD_PHASE_HIST:-0} == 1 ]]; then
+        gpud_verify_flags+=(--phase-hist)
+    fi
+    if [[ ${PS5WL_GPUD_DRAW_SECTIONS:-0} == 1 ]]; then
+        gpud_verify_flags+=(--draw-sections)
+    fi
+    if [[ ${PS5WL_GPUD_LOG_FWD:-0} == 1 ]]; then
+        gpud_verify_flags+=(--log-fwd)
+    fi
+    if [[ ${PS5WL_GPUD_CAPTURE:-0} == 1 ]]; then
+        gpud_verify_flags+=(--capture)
+    fi
+    if [[ ${PS5WL_VIDEOOUT_ONLY:-false} != true ]]; then
+        # The gpud archive may be from an older installer even when Meson sees
+        # a valid pkg-config file. Refuse mismatched sources or patched vrend.
+        python3 "$ROOT/gpu-server/build.py" ps5 --verify "${gpud_verify_flags[@]}"
     fi
     source "$ROOT/toolchain/env.sh"
     "$ROOT/cross/bootstrap-compat.sh"
@@ -99,11 +133,11 @@ if [[ $MODE == ps5 ]]; then
         # Guest-session build (ps5wl owns the Linux guest; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).  Inputs come from the lkl-kernel tree and the patched loader
         # tree; compositor/tools/stage-session.sh copies them into build/ps5/session-inputs (the build container only mounts this repository).
         IN="$ROOT/build/ps5/session-inputs"
-        for f in loader/ml_lib1060.c loader/include/ml_lib.h abi/lkl_core_abi.h app/ps5wl_boot_core.c; do
+        for f in loader/ml_lib1060.c loader/include/ml_lib.h abi/lkl_core_abi.h app/ps5wl_boot_core.c app/ps5wl_rammap.c app/ps5wl_rammap.h; do
             [[ -f $IN/$f ]] || { echo "Missing $IN/$f; run compositor/tools/stage-session.sh first." >&2; exit 1; }
         done
         args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi"
-               "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c")
+               "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c" "-Drammap_c=$IN/app/ps5wl_rammap.c")
         args+=(-Ddonate_mib=0 "-Dboot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}" "-Ddonate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}") # explicit: Meson retains omitted prior options
         if [[ ${PS5WL_DONATE_MIB:-0} -gt 0 ]]; then
             [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
@@ -136,4 +170,10 @@ if [[ $MODE == ps5 ]]; then
     "$OUT/keymap-gen" "$ROOT/build/host/sysroot/share/X11/xkb" "$OUT/ps5wl-keymap.h"
 fi
 meson compile -C "$OUT" -j "${JOBS:-$(getconf _NPROCESSORS_ONLN)}"
+if [[ $MODE == ps5 && ${PS5WL_VIDEOOUT_ONLY:-false} != true ]]; then
+    python3 "$ROOT/gpu-server/build.py" ps5 --verify "${gpud_verify_flags[@]}"
+    # Packaging must prove this payload was linked against the verified
+    # archive, not merely that the sysroot happens to be fresh today.
+    sha256sum "$PREFIX/lib/libps5wl-gpud.a" >"$OUT/ps5wl.gpud-archive-sha256"
+fi
 echo "Built $OUT/ps5wl"

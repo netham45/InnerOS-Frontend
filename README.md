@@ -28,9 +28,11 @@ Status (firmware 10.60):
 flowchart LR
   subgraph App["Foreground app (compositor)"]
     C[ps5wl: wlroots + PS5 backend<br/>VideoOut, pad/keyboard/mouse]
-    G[ps5wl: stock virglrenderer vrend + vkr, RADV]
+    G[ps5wl-gpud: virglrenderer vkr + RADV]
   end
   D[demo / simple-shm payloads] -- wl_shm --> C
+  V[vkcube payload<br/>Mesa Venus] -- vtest --> G
+  V -- wl_shm --> C
 ```
 
 ## Requirements
@@ -55,7 +57,7 @@ make ps5-app        # SDK, dependencies, Mesa (RADV + Venus), GPU server, compos
 Or use incremental targets. Prerequisite edges keep this order even under
 parallel `make`: SDK and native tools, checksum-pinned Mesa Vulkan **headers
 only** (needed by wlroots), PS5 dependencies, then the full Mesa/RADV build.
-`make deps-ps5`, `make mesa-ps5` and `make virgl-ps5` pull their prerequisites:
+`make deps-ps5`, `make mesa-ps5` and `make gpud-ps5` pull their prerequisites:
 
 ```sh
 make sdk
@@ -63,7 +65,7 @@ make deps-host
 make mesa-headers-ps5 # pinned headers and vulkan-headers.pc, no Mesa compilation
 make deps-ps5         # wayland, pixman, xkbcommon, libdrm, wlroots
 make mesa-ps5         # PS5 RADV/Zink plus Venus ICD
-make virgl-ps5        # stock virglrenderer 1.2.0 (vrend + render server) for the compositor
+make gpud-ps5         # hardware virgl/Zink and Venus GPU server
 make pulse-ps5        # embedded static PA + native unix tone client
 make compositor-ps5   # build/ps5/compositor/ps5wl
 make clients-ps5      # ps5wl-demo, ps5wl-simple-shm
@@ -143,6 +145,7 @@ console steps, clean `pactl exit`, and the output/lifecycle contract.
 | Path | Contents |
 |---|---|
 | `compositor/` | wlroots-based compositor `ps5wl`; `src/backend/ps5/` is the VideoOut/input backend |
+| `gpu-server/` | `ps5wl-gpud`: Venus and hardware virgl/Zink GPU server with vtest and render-protocol front ends |
 | `audio/` | PulseAudio PS5 sink, builtin modules/defaults, native tone client, host acceptance |
 | `clients/` | Test clients: `demo`, `simple-shm`, and `vkcube` variants (RADV / Venus / lavapipe) |
 | `launcher/` | Home-screen installer and foreground-app launcher (hbldr technique), plus the close helper |
@@ -154,7 +157,7 @@ console steps, clean `pactl exit`, and the output/lifecycle contract.
 | `tools/ps5ctl` | Deploy/launch/log/screenshot CLI for Payload Manager |
 | `probes/` | Hardware capability probes and their results |
 | `docs/PS5-DEV-GUIDE.md` | Getting started on PS5 plus everything we learned about the platform |
-| `PLAN.md`, `DESIGN-stock.md` | Design decisions and the GPU architecture |
+| `PLAN.md`, `gpu-server/PLAN.md` | Design decisions and the GPU architecture |
 
 ## Notes
 

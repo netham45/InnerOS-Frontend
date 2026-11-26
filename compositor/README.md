@@ -58,16 +58,16 @@ The PNG readback encoder has a separate host regression test:
 
 
 ```sh
-make virgl-ps5      # pulls SDK, host tools, pinned Vulkan headers, PS5 deps, Mesa and the stock virglrenderer
-make compositor-ps5 # builds the PS5 app with the embedded virglrenderer (src/gpu_host.c)
+make gpud-ps5       # pulls SDK, host tools, pinned Vulkan headers, PS5 deps, Mesa and gpud
+make compositor-ps5 # builds the PS5 app with the matching GPU server
 ```
 
 The PS5 build requires `build/ps5/sysroot/lib/pkgconfig/wlroots-0.20.pc`,
-`build/ps5/sysroot/lib/pkgconfig/ps5wl-virgl.pc` (session builds) and `build/ps5/cross.ini`.
-The dependency build produces wlroots/cross configuration; `deps/virglrenderer/build.py`
-installs the unpatched stock virglrenderer 1.2.0 and its stock render server.
+`build/ps5/sysroot/lib/pkgconfig/ps5wl-gpud.pc` and `build/ps5/cross.ini`.
+The dependency build produces wlroots/cross configuration; the GPU-server build
+installs the in-process GPU daemon archive and package metadata.
 The pinned runtime Vulkan driver is `build/ps5/sysroot/lib/libvulkan.so.1`;
-the embedded virglrenderer loads it from `/data/ps5wl/libvulkan.so.1` on the console.
+the GPU server loads it lazily from `/data/ps5wl/libvulkan.so.1` on the console.
 Regular builds also import the SDK's `SceAgc` and `SceAgcDriver` modules, matching
 the native GPU probes; the isolated VideoOut build does not add those imports.
 The PS5 build uses the SDK prospero compiler/cross configuration and static
@@ -102,7 +102,7 @@ and shutdown have bounded 30-second/eight-second watchdog phases; arming
 VideoOut restores the ordinary three-second heartbeat. The isolated
 `PS5WL_VIDEOOUT_ONLY=true` build does not link or start the GPU server.
 The input-free native-RADV B17 results below prove dma-buf pixels and feedback,
-not an entire stock Linux guest/game path (see `../DESIGN-stock.md`).
+not an entire stock Linux guest/game path (see `../gpu-server/PLAN.md`).
 
 For unattended hardware validation, build with
 `PS5WL_TEST_SECONDS=60 make compositor-ps5` (accepted range 0–90, default 0).
@@ -230,7 +230,7 @@ The ops that talk to the core are a table (`src/session.h`):
 - PS5, `-Dsession=true -Dloader_src_dir=... -Dcore_abi_dir=... -Dsession_boot_c=...`: `src/session_ps5.c`
   (loader `ml_attach` + `syscall 210`). The BOOT recipe is `ps5/app/ps5wl_boot_core.c` from the lkl-kernel tree;
   it requires `core:2:prepare` and `/data/lkl/root.img`. Native socket defaults are
-  the GPU host (in-process, `src/gpu_host.c`), PulseAudio `/system_tmp/pulse/native`
+  gpud vtest `/system_tmp/ps5wl-gpu-0`, PulseAudio `/system_tmp/pulse/native`
   and Wayland `/system_tmp/wayland-0`; PS5WL_GPU_DIR, PS5WL_SND_DIR and
   PS5WL_WL_DIR override the directories separately. Legacy PS5WL_SOCK_DIR
   selects the old common-directory layout for host fixtures, not native
@@ -277,7 +277,7 @@ The ops that talk to the core are a table (`src/session.h`):
   8192/8000/1: eight contiguous, 1 GiB-aligned GiB of 12 GiB direct memory
   are donated, BOOT receives 8000 MiB, and 192 MiB remains for the core's
   private page tables. The roughly 4 GiB not donated must also support
-  host RADV BOs, GPU host staging, Venus buffers, and the console's own
+  host RADV BOs, GPUD staging, Venus buffers, and the console's own
   allocations; donating eleven GiB left too little for GL buffer mapping.
   The adaptive donor queries available direct memory and retries from the
   largest attainable whole-GiB count, releasing every failed attempt before
@@ -343,7 +343,7 @@ The ops that talk to the core are a table (`src/session.h`):
 - Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
   STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
 
-Tests (host): `meson test` (keyroute, quitprompt, session) (the session_ps5.c harness that fed the removed GPU stack is deleted; session.c + session_ps5.c + the donation library + the BOOT recipe against fakes of the loader library, direct memory and the core; with and without donation; stages sources from the lkl-kernel tree, `LKL_TREE`/`ML_LIB_DIR`) and `compositor/tests/quit-session.sh` (headless compositor, keys
+Tests (host): `meson test` (keyroute, quitprompt, session), `compositor/tests/session_ps5.sh` (the real PS5 path: session.c + session_ps5.c + the donation library + the BOOT recipe against fakes of the loader library, direct memory and the core; with and without donation; stages sources from the lkl-kernel tree, `LKL_TREE`/`ML_LIB_DIR`) and `compositor/tests/quit-session.sh` (headless compositor, keys
 typed through a virtual keyboard, a fake guest: cancel, confirm, Ctrl+Alt+Backspace, SIGTERM, forced second SIGTERM, no session).
 
 ## Nested gamescope
@@ -358,7 +358,7 @@ lock/unlock, confine at the region edge); `registry-dump` (the smoke test) now r
 For B17's **PS5 S1+S2** path, the default PS5 build selects process-shared RADV (not pixman).
 `wlr_renderer_init_wl_display` and the host-memory `zwp_linux_dmabuf_v1` v4 fallback on a renderer without a DRM fd
 offer Linux render-node feedback (`main_device` and tranche target, each 8 bytes, `0xe280`) and LINEAR ARGB/XRGB
-data-pointer import; the core finishes the guest's GPU work before it commits. This uses the guest's shared blob
+data-pointer import; `ps5_dmabuf_wait_idle` orders reads after gpud's guest work. This uses the guest's shared blob
 memfd, not a host DRM fd.
 
 `compositor/tests/gamescope-s2-host.py` builds an ASan/UBSan Vulkan ps5wl analogue with lavapipe and opens the
@@ -400,7 +400,7 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    table returned errno 0 and audit CLEAN, FINI PASS. Client TCP 9681
    did not open, so no Wayland/Windows guest-client verdict follows.
    The `direct memory available ... DIFFERS` line is measured before
-   GPU host, Pulse and VideoOut finish releasing their live buffers, not
+   gpud, Pulse and VideoOut finish releasing their live buffers, not
    after app exit; the read-only g18 kernel-dmem survey after exit matched
    its initial free unit0 (0x5400000), but it is NOT a snapshot of the
    app's separate 12 GiB direct-memory pool.
@@ -412,7 +412,7 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    under `build/ps5/session-elfs/` match
    `ps5wl-install-kleaves*-foregroundgate-bounded90.elf` for 256, 1024
    and 3072 MiB. Each bounded foreground app logs before wl_display,
-   GPU host or VideoOut allocates and before attach:
+   gpud or VideoOut allocates and before attach:
    `foreground direct memory pool 12884901888 bytes, available 12884901888 bytes rc=0`.
    If the foreground pool isn't fully available, that validation app
    refuses guest startup before attach and exits; stop the ladder.
@@ -486,10 +486,10 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    validation deadline; the old safe watchdog closed VideoOut and deferred
    exit, leaving the bound app resident (`:52787-52789`). This is a **stuck
    BOOT / GPU timeout**, not a guest desktop or clean-return verdict.
-   ps5wl's in-process GPU host render-protocol accept and per-client threads are
+   ps5wl's in-process gpud vtest accept and per-client threads are
    independent of the blocking BOOT syscall, and the kernel GPU worker's
    Wayland presenter committed its initial toplevel 9 ms after BOOT entry.
-   g23's diagnostic run established GPU host's render-protocol handshake and GET_CAPSET
+   g23's diagnostic run established gpud's vtest handshake and GET_CAPSET
    succeeded in 0 ms (160 bytes), and the core cached that capset, but its
    GPU worker received zero control-queue requests through at least the
    first 105 seconds. The guest timed out waiting for cap set 0 at +5.127 s,
@@ -774,7 +774,7 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    and requires the same firmware stock vector/table addresses. The G1
    `0x80` ATTACH and G2 `0x180` ATTACH|BIND flags occur **after** a successful
    `ml_attach`, exactly as ps5wl's `0x180`; they cannot explain step 16.
-   Unlike the probes, g17's ps5wl had already started GPU host, a flip-waiter
+   Unlike the probes, g17's ps5wl had already started gpud, a flip-waiter
    thread, native RADV, 250 Hz input, and embedded PulseAudio at attach;
    native demo autostart is now deferred until after session startup.
    The offline stock kernel image
@@ -846,7 +846,7 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    (`g17-k64-kcopyready-compositor.log:77-85`; FINI had no attachments/inflight).
    The `/data/lkl/root.img` image was verified by FTP; the recipe instead
    opened a single default directory `/system_tmp/ps5wl` that the live
-   compositor never creates. GPU host, PulseAudio and Wayland use the three
+   compositor never creates. gpud, PulseAudio and Wayland use the three
    distinct socket locations above. The corrected BOOT recipe opens their
    actual directories and passes their real basenames to GPU, audio, scanout
    and bridge; host tests cover each dirfd/name and donor/no-donor variants.
@@ -962,7 +962,7 @@ from missing diagnostics. It repeats no faster than once per 60 seconds while
 requests remain stalled, and resets the deadline when requests resume;
 the greeter's normal idle does not trigger it. No SysRq writes are issued.
 
-The native GPU server now admits at most 64 simultaneous render-protocol sockets
+The native GPU server now admits at most 64 simultaneous vtest sockets
 (including anchors and short-lived probes) and 64 active Venus contexts;
 virgl contexts are per socket and destroyed before that slot is released.
 Idle client threads sleep until socket input or their exact sync-wait deadline,
@@ -1002,7 +1002,7 @@ groups by command, syscall and sleep stack, plus EXT_USER/PERF), and
 15-second frame/scene/input-to-presentation histograms. A committed
 hardware frame delayed over 100 ms starts at most one 10-second guest
 tracefs capture per five minutes; the trace writer restores tracing state
-on completion. Separate native GPU host/Pulse summaries account for service
+on completion. Separate native gpud/Pulse summaries account for service
 thread on/off-CPU time and wait reasons. These are measurements, not a
 desktop acceptance setting: normal installers leave the user image and
 guest profiling option untouched.
@@ -1016,32 +1016,3 @@ profiling, watchdog deadlines, and standalone compositor sessions retain
 host time. An older core lacking the snapshot field is refused rather than
 presenting timestamps from a different clock domain.
 
-
-
-## GPU host (src/gpu_host.c)
-
-The compositor embeds the unpatched stock virglrenderer 1.2.0: vrend (guest virgl GL, over PS5 Mesa/Zink through surfaceless EGL)
-and vkr (guest Venus) through stock render-server threads. `gpu_host.c` implements `struct lkl_gpu_host_ops`
-(`src/lkl_gpu_host_ops.h`, the struct block copied byte for byte from the core's ABI header; `tools/stage-core-abi.py --verify-gpu-ops`
-checks it against the sealed header at PS5 session build time). The core owner's BOOT recipe (`ps5/app/ps5wl_boot_core.c`) calls the exported
-`const struct lkl_gpu_host_ops *ps5wl_gpu_host_ops(void)` and passes it as the BOOT argument `gpu_ops`; `ps5wl_session_boot_core(donated_mib)` is unchanged. virglrenderer initialises in the first op
-that needs it, on the core's GL thread; the core's HALT calls `ops->shutdown`, and `ps5wl_gpu_host_stop()` is idempotent at exit.
-
-### Scanout images: zero copy from the app to VideoOut (ops v2: `scanout_image` / `image_release`)
-
-No scanout is read back or copied. The core asks the host for an **image** of the memory behind the guest's scanout (`struct lkl_gpu_image`: a 23-word descriptor of a window of this process
-that the GPU may read; layout in `lkl_core_abi.h` and `src/backend/ps5/zc_desc.h`), sends the descriptor over the private `ps5_zc_scanout` Wayland global (`create_image`, `present`, `done`), and `zc_scanout.c`
-imports the window as a wlroots Vulkan host-memory image (`VK_EXT_external_memory_host`, patch 0005). `gpu_host.c` builds the window per memory kind:
-
-| kind | memory | window |
-|---|---|---|
-| RAM | a 2D resource's guest pages (runs of the core's donated RAM, 16 KiB aligned) | `ram_window.c`: SDK views of the SAME physical pages (`sceKernelMapDirectMemory`, CPU+GPU, back to back in one reserved range). Raw pages of the core's RAM mapping are refused by Sony's GPU grant (g41); a view made like RADV's own allocations is not. The Linux host build uses a single 16 KiB-aligned run as it is. |
-| FD | a Venus blob's shared-memory object (RADV exportable memory, mesa patch 0027) | the object mapped here; RADV's host-pointer import grants the GPU |
-| BLOB | a vrend blob | vrend's host mapping (`virgl_renderer_resource_map`; one counted mapping shared with the guest's MAP_BLOB) |
-| TEXTURE | a vrend 3D resource | stock API only: `virgl_renderer_resource_get_info_ext` (`has_dmabuf_export`, fourcc, modifier) + `virgl_renderer_get_fd_for_texture2`, mapped; refused (`-ENOTSUP`, SET_SCANOUT fails) when vrend cannot export it |
-
-`gpu_image.c` is the table of live images. The compositor samples an address only if `ps5wl_gpu_image_acquire(handle, descriptor)` finds a live image whose descriptor is exactly the wire's; the window is
-unmapped only after the core released the image AND the compositor's VkImage is gone (`ps5wl_gpu_image_put` from the buffer destroy). HALT (`ps5wl_gpu_host_stop`) waits up to 3 s for the claims to go and logs any that remain.
-A bottom-up (non Y_0_TOP) resource carries image flag 4 and is shown with `WL_OUTPUT_TRANSFORM_FLIPPED_180`.
-Host proof: `compositor/tests/gpu-image-host.py` (table, window, descriptor checks, four mutants). Needs the console: Sony's GPU grant of the RAM views and of the Venus SHM mapping, the vrend texture export on
-RADV/Zink (and whether `platforms=[]` virglrenderer can export at all: without gbm `has_dmabuf_export` is false), and the VideoOut composition of an imported image.

@@ -3,16 +3,16 @@
 
 PS5 A3 (r4s4ra3-evidence/crash-analysis.md, gpu-hang-retire-research.md addendum): after "zink: DEVICE LOST!" the next submit of the same context ends its batch on
 zink_end_batch's device-lost early return, so usage.unflushed stays true and nothing ever broadcasts usage.flush; the guest's glReadPixels then waits in
-zink_batch_usage_unflushed_wait (mesa_cnd_wait <- batch_usage_wait <- zink_image_map) for ever, holding GPU host's virgl_lock (894874 ms, 62 waiters).
+zink_batch_usage_unflushed_wait (mesa_cnd_wait <- batch_usage_wait <- zink_image_map) for ever, holding gpud's virgl_lock (894874 ms, 62 waiters).
 
-What runs: GPU host-host-inplace (fake core, guest RAM = a shared file) with the REAL zink (the sysroot under test) over lavapipe, a libvulkan.so.1 shim (devlost.c) that makes the
+What runs: gpud-host-inplace (fake core, guest RAM = a shared file) with the REAL zink (the sysroot under test) over lavapipe, a libvulkan.so.1 shim (devlost.c) that makes the
 queue answer VK_ERROR_DEVICE_LOST after DEVLOST_AFTER submissions, and a Mesa virgl GLES client (conformance/tools/pmem_gl_load.c: uploads, draws, flushes, a readback every 8th
 round).  No GPU hang, nothing on the console.
 
-  env/run python3 deps/mesa/tests/zink-device-lost-waiter.py --GPU host build/GPU host/<dir>/GPU host-host-inplace --zink SYSROOT --expect released|blocked [--chain]
+  env/run python3 deps/mesa/tests/zink-device-lost-waiter.py --gpud build/gpud/<dir>/gpud-host-inplace --zink SYSROOT --expect released|blocked [--chain]
 
 --expect released (zink WITH 0027): the client finishes within the bound although the device was lost, the server stops cleanly.
---expect blocked  (zink WITHOUT 0027, the mutant): the client does not finish within the bound and gdb shows a GPU host worker in cnd_wait <- zink_batch_usage_unflushed_wait <- batch_usage_wait <- zink_image_map (the A3 stack).
+--expect blocked  (zink WITHOUT 0027, the mutant): the client does not finish within the bound and gdb shows a gpud worker in cnd_wait <- zink_batch_usage_unflushed_wait <- batch_usage_wait <- zink_image_map (the A3 stack).
 --chain  after the device loss, while the client is alive, HALT begins (model core) and the winsys reports lost (-1, the GPUD_TEST_GPU_RETIRE_FILE stand-in for
          ps5wl_radv_gpu_retire_state): the gated quiesce must log 'device lost is latched', the model HALT must stay refused and the guest windows stay mapped (never released).
 Exit 0 when the expectation holds."""
@@ -56,7 +56,7 @@ def gdb_stacks(pid):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--GPU host', required=True)
+    ap.add_argument('--gpud', required=True)
     ap.add_argument('--zink', required=True, help='zink sysroot (conformance mesa-zink/sysroot layout): lib/libgallium-26.2.0.so')
     ap.add_argument('--expect', choices=['released', 'blocked'], required=True)
     ap.add_argument('--chain', action='store_true')
@@ -70,7 +70,7 @@ def main():
     shutil.rmtree(WORK / 'w', ignore_errors=True)
     work = WORK / 'w'
     work.mkdir(parents=True)
-    run.GPUD_INPLACE = Path(a.GPU host).resolve()
+    run.GPUD_INPLACE = Path(a.gpud).resolve()
     run.ZINK = Path(a.zink).resolve()
     retire, req, result = work / 'gpu-retire', work / 'req', work / 'halt-result'
     retire.write_text('0')
@@ -84,7 +84,7 @@ def main():
                  GPUD_HOST_HALT_RESULT_FILE=str(result))
         return e
     run.server_env = server_env
-    log = open(work / 'GPU host.log', 'ab')
+    log = open(work / 'gpud.log', 'ab')
     server = run.Server(work, log, True, True)
     server.start()
     pid = server.proc.pid
@@ -96,13 +96,13 @@ def main():
             fails.append(name)
 
     def text():
-        return (work / 'GPU host.log').read_text(errors='replace')
+        return (work / 'gpud.log').read_text(errors='replace')
 
     def lost_seen():
         t = text()
         return 'zink: DEVICE LOST!' in t
 
-    client = subprocess.Popen([str(WORK / 'pmem_gl_load'), '4000', ''], env=run.client_env('gles-GPU host', server), stdout=subprocess.PIPE,
+    client = subprocess.Popen([str(WORK / 'pmem_gl_load'), '4000', ''], env=run.client_env('gles-gpud', server), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
     try:
         end = time.monotonic() + 120
@@ -112,7 +112,7 @@ def main():
         t_lost = time.monotonic()
         if a.chain:
             retire.write_text('-1')                      # the winsys's sticky 'lost' (stand-in for ps5wl_radv_gpu_retire_state)
-            req.write_text('1')                          # HALT begins: the core asks GPU host to quiesce
+            req.write_text('1')                          # HALT begins: the core asks gpud to quiesce
         # does the client finish although the device is lost?
         while time.monotonic() - t_lost < a.bound and client.poll() is None:
             time.sleep(0.5)
@@ -123,7 +123,7 @@ def main():
             check('chain: gated quiesce logged the latched device loss', 'GPU device lost is latched' in t)
             check('chain: model HALT stays refused (windows never released)', not result.exists())
             if not finished:
-                check('chain: guest windows still mapped in GPU host while HALT is refused', maps_of(pid, 'guest-ram') > 0)
+                check('chain: guest windows still mapped in gpud while HALT is refused', maps_of(pid, 'guest-ram') > 0)
         if a.expect == 'released':
             check(f'the client finished within {a.bound} s of the device loss (waiter released)', finished)
             st = None
@@ -131,12 +131,12 @@ def main():
                 st = client.returncode
                 print(f'     client exit status {st}')
             server.stop()
-            check('GPU host stopped (SIGTERM) within its bound', not server.alive())
+            check('gpud stopped (SIGTERM) within its bound', not server.alive())
         else:
             check(f'the client did NOT finish within {a.bound} s (worker asleep for ever, as on A3)', not finished)
             stacks = gdb_stacks(pid)
             (work / 'gdb-stacks.txt').write_text(stacks)
-            check('gdb: a GPU host thread sits in cnd_wait <- zink_batch_usage_unflushed_wait (zink_batch.c:1215) <- batch_usage_wait <- zink_image_map',
+            check('gdb: a gpud thread sits in cnd_wait <- zink_batch_usage_unflushed_wait (zink_batch.c:1215) <- batch_usage_wait <- zink_image_map',
                   'cnd_wait' in stacks and 'zink_batch_usage_unflushed_wait' in stacks and 'zink_batch.c:1215' in stacks and 'zink_image_map' in stacks)
     finally:
         if client.poll() is None:

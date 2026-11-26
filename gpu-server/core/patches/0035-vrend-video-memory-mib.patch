@@ -1,0 +1,16 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 05:12:10.186692680 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 05:12:10.233492681 -0700
+@@ -14253,8 +14253,12 @@
+ {
+    GLint video_memory = vrend_winsys_query_video_memory();
+ 
+-   if (!video_memory && has_feature(feat_nvx_gpu_memory_info))
++   if (!video_memory && has_feature(feat_nvx_gpu_memory_info)) {
++      /* NVX reports KiB; the capset's max_video_memory (GLX_RENDERER_VIDEO_MEMORY_MESA in the guest) is MiB. Handing
++       * KiB over made every guest see terabytes of video memory, which applications read back as unknown. */
+       glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &video_memory);
++      video_memory /= 1024;
++   }
+ 
+    return video_memory;
+ }

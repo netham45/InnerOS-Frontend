@@ -2,6 +2,7 @@
 /.sdk/
 /.cache/
 *.elf
+*.elf.gpud-source-receipt.json
 *.elf.sha256
 *.o
 __pycache__/

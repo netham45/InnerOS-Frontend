@@ -6,7 +6,7 @@
  * submission can never stay in flight by itself. The test makes it: the queue's marker is a 16 KiB window buffer right after the 16 MiB ring
  * (the queue's first two allocations, at RADV_PS5_WINDOW_BASE = 2<<32 in the model), and the harness writes an older sequence number into it,
  * which is exactly what the GPU not having run the submission yet looks like to radv_ps5_queue_poll. The harness checks first that the word at
- * that address holds the sequence of every submission (stats.submissions), so a layout change is caught, not trusted. The queue's completed
+ * that address holds the sequence of every submission it issued, so a layout change is caught, not trusted. The queue's completed
  * sequence only ever moves forward and the Vulkan runtime polls it from its own thread, so the older number must be in the marker from the
  * moment the model writes the new one: a spinner thread keeps writing it while the submission is made (in_flight_submit).
  *
@@ -26,8 +26,6 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-#include "ps5wl_radv_pmem.inc"
-
 static int failures;
 #define CHECK(cond, ...)                                                                           \
    do {                                                                                            \
@@ -42,7 +40,6 @@ static int failures;
    } while (0)
 
 static int (*retire_state)(void);
-static void (*stats_fn)(struct ps5wl_radv_pmem *);
 static PFN_vkVoidFunction (*gipa)(VkInstance, const char *);
 static PFN_vkGetDeviceProcAddr gdpa;
 
@@ -55,18 +52,19 @@ static PFN_vkGetDeviceProcAddr gdpa;
       }                                                                                            \
    } while (0)
 
+/* Submissions the test has issued; the model runs each one at once, so the marker (once located) holds this number when the GPU is "caught up". */
+static uint64_t issued;
 static uint64_t submissions(void)
 {
-   struct ps5wl_radv_pmem s;
-   stats_fn(&s);
-   return s.submissions;
+   return issued;
 }
+static VkResult submit_one(VkQueue q, const VkSubmitInfo *info);
 
 /* the Vulkan runtime may hand a submission to the winsys from a thread of its own: wait until it arrived (and the model has run it) */
 static volatile uint32_t *marker;
 static void wait_submitted(uint64_t count)
 {
-   for (int i = 0; i < 5000 && (submissions() < count || *marker != (uint32_t)count); i++)
+   for (int i = 0; i < 5000 && *marker != (uint32_t)count; i++)
       usleep(1000);
 }
 
@@ -102,6 +100,11 @@ static void *spinner(void *arg)
 static VkCommandBuffer cb;
 static PFN_vkQueueSubmit vkQueueSubmit;
 static VkSubmitInfo *submit_info;
+static VkResult submit_one(VkQueue q, const VkSubmitInfo *info)
+{
+   issued++;
+   return vkQueueSubmit(q, 1, info, VK_NULL_HANDLE);
+}
 /* one submission the GPU has "not run": the marker holds the previous sequence number while the model would write the new one */
 static uint64_t in_flight_submit(void)
 {
@@ -110,10 +113,8 @@ static uint64_t in_flight_submit(void)
    spin_stop = 0;
    pthread_t t;
    pthread_create(&t, NULL, spinner, NULL);
-   VKOK(vkQueueSubmit(queue, 1, submit_info, VK_NULL_HANDLE));
-   for (int i = 0; i < 5000 && submissions() < next; i++)
-      usleep(1000);
-   usleep(50000);
+   VKOK(submit_one(queue, submit_info));
+   usleep(200000);
    spin_stop = 1;
    pthread_join(t, NULL);
    *marker = (uint32_t)(next - 1);
@@ -147,9 +148,8 @@ int main(int argc, char **argv)
    }
    gipa = (PFN_vkVoidFunction(*)(VkInstance, const char *))dlsym(icd, "vk_icdGetInstanceProcAddr");
    retire_state = (int (*)(void))dlsym(icd, "ps5wl_radv_gpu_retire_state");
-   stats_fn = (void (*)(struct ps5wl_radv_pmem *))dlsym(icd, "ps5wl_radv_pmem_stats");
-   if (!gipa || !stats_fn) {
-      printf("FATAL the driver lacks vk_icdGetInstanceProcAddr / ps5wl_radv_pmem_stats\n");
+   if (!gipa) {
+      printf("FATAL the driver lacks vk_icdGetInstanceProcAddr\n");
       return 2;
    }
    if (!retire_state) {
@@ -220,7 +220,7 @@ int main(int argc, char **argv)
    CHECK(*marker == 0, "marker=%u", *marker);
 
    printf("3: a completed submission\n");
-   VKOK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+   VKOK(submit_one(queue, &si));
    wait_submitted(1);
    uint64_t s1 = submissions();
    CHECK(s1 == 1 && *marker == 1, "submissions=%llu marker=%u (the marker holds the sequence of the last submission)", (unsigned long long)s1, *marker);
@@ -238,7 +238,7 @@ int main(int argc, char **argv)
    pthread_t t;
    pthread_create(&t, NULL, reader, NULL);
    for (int i = 0; i < 300; i++)
-      VKOK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+      VKOK(submit_one(queue, &si));
    wait_submitted(s2 + 300);
    reader_stop = 1;
    pthread_join(t, NULL);

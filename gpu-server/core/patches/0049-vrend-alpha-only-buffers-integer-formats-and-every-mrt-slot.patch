@@ -1,0 +1,72 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 08:32:01.330630165 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 08:32:37.493029784 -0700
+@@ -1031,8 +1031,15 @@
+ {
+    if (vrend_state.use_gles || !vrend_state.use_core_profile)
+       return false;
++   /* the integer alpha-only formats are R8/R16 integers with the same swizzle on core profile */
+    return (format == VIRGL_FORMAT_A8_UNORM ||
+-           format == VIRGL_FORMAT_A16_UNORM);
++           format == VIRGL_FORMAT_A16_UNORM ||
++           format == VIRGL_FORMAT_A8_UINT ||
++           format == VIRGL_FORMAT_A8_SINT ||
++           format == VIRGL_FORMAT_A16_UINT ||
++           format == VIRGL_FORMAT_A16_SINT ||
++           format == VIRGL_FORMAT_A32_UINT ||
++           format == VIRGL_FORMAT_A32_SINT);
+ }
+ 
+ bool vrend_format_is_bgra(enum virgl_formats format) {
+@@ -5022,16 +5029,22 @@
+          mask = buffers >> 2;
+          while (mask) {
+             int i = u_bit_scan(&mask);
++            /* an alpha-only buffer keeps its alpha in R */
++            uint32_t clear_ui[4] = { ((uint32_t *)colorf)[0], ((uint32_t *)colorf)[1], ((uint32_t *)colorf)[2], ((uint32_t *)colorf)[3] };
++            if (i < PIPE_MAX_COLOR_BUFS && sub_ctx->surf[i] && vrend_format_is_emulated_alpha(sub_ctx->surf[i]->format)) {
++               clear_ui[0] = clear_ui[3];
++               clear_ui[1] = clear_ui[2] = clear_ui[3] = 0;
++            }
+             if (i < PIPE_MAX_COLOR_BUFS && sub_ctx->surf[i] &&
+                 util_format_is_pure_uint(sub_ctx->surf[i] &&
+                                          sub_ctx->surf[i]->format))
+-                glClearBufferuiv(GL_COLOR, i, (GLuint *)colorf);
++                glClearBufferuiv(GL_COLOR, i, clear_ui);
+             else if (i < PIPE_MAX_COLOR_BUFS && sub_ctx->surf[i] &&
+                      util_format_is_pure_sint(sub_ctx->surf[i] &&
+                                               sub_ctx->surf[i]->format))
+-                glClearBufferiv(GL_COLOR, i, (GLint *)colorf);
++                glClearBufferiv(GL_COLOR, i, (GLint *)clear_ui);
+             else
+-                glClearBufferfv(GL_COLOR, i, (GLfloat *)colorf);
++                glClearBufferfv(GL_COLOR, i, (GLfloat *)clear_ui);
+          }
+       } else
+          bits |= GL_COLOR_BUFFER_BIT;
+--- a/src/vrend/vrend_shader.c	2026-11-23 08:32:01.330630165 -0700
++++ b/src/vrend/vrend_shader.c	2026-11-23 08:32:01.348630164 -0700
+@@ -2184,9 +2184,13 @@
+    }
+ }
+ 
+-static void emit_a8_swizzle(struct vrend_glsl_strbufs *glsl_strbufs)
++static void emit_a8_swizzle(struct vrend_glsl_strbufs *glsl_strbufs, uint32_t a8_bitmask)
+ {
+-   emit_buf(glsl_strbufs, "fsout_c0.x = fsout_c0.w;\n");
++   /* every alpha-only colour buffer (not only the first) keeps its alpha in R */
++   for (uint32_t i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
++      if (a8_bitmask & (1u << i))
++         emit_buff(glsl_strbufs, "fsout_c%d.x = fsout_c%d.w;\n", i, i);
++   }
+ }
+ 
+ static const char *atests[PIPE_FUNC_ALWAYS + 1] = {
+@@ -2704,7 +2708,7 @@
+        emit_pstipple_pass(glsl_strbufs);
+ 
+     if (ctx->key->fs.cbufs_are_a8_bitmask)
+-       emit_a8_swizzle(glsl_strbufs);
++       emit_a8_swizzle(glsl_strbufs, ctx->key->fs.cbufs_are_a8_bitmask);
+ 
+     if (ctx->key->add_alpha_test)
+        emit_alpha_test(ctx, glsl_strbufs);

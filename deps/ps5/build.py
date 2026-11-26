@@ -109,13 +109,10 @@ def compat():
     library.parent.mkdir(parents=True, exist_ok=True)
     run(['prospero-clang', '-std=c11', '-O2', '-fPIC', '-c',
          ROOT / 'deps/ps5/shim/getline.c', '-o', binary / 'getline.o'])
-    run(['prospero-clang', '-std=gnu11', '-O2', '-fPIC', '-c',
-         ROOT / 'deps/ps5/shim/waitid.c', '-o', binary / 'waitid.o'])
-    library.unlink(missing_ok=True)
-    run(['prospero-ar', 'rcs', library, binary / 'getline.o', binary / 'waitid.o'])
+    run(['prospero-ar', 'rcs', library, binary / 'getline.o'])
     pc = PREFIX / 'lib/pkgconfig/ps5compat.pc'
     pc.parent.mkdir(parents=True, exist_ok=True)
-    pc.write_text(f'prefix={PREFIX}\nName: ps5compat\nDescription: PS5 POSIX getline/waitid compatibility\nVersion: 1\nLibs: -L${{prefix}}/lib -lps5compat\n')
+    pc.write_text(f'prefix={PREFIX}\nName: ps5compat\nDescription: PS5 POSIX getline compatibility\nVersion: 1\nLibs: -L${{prefix}}/lib -lps5compat\n')
 
 
 def input_codes():
@@ -152,34 +149,6 @@ def zlib():
     run(['make', 'install'], binary)
 
 
-def mimalloc():
-    """Single-source static build (mimalloc's documented `static.c` recipe).
-
-    Executable-only: no mi_* symbol is exported. Only the removed process allocator
-    links it, and only for compositor builds with a removed option.
-    MI_TLS_PTHREAD keeps the default heap in a pthread key: the PS5 SDK uses
-    emulated TLS, whose first access per thread calls malloc, which with
-    --wrap=malloc would re-enter mimalloc before its TLS exists."""
-    src = source('mimalloc')
-    binary = BUILD / 'deps/mimalloc'
-    binary.mkdir(parents=True, exist_ok=True)
-    obj = binary / 'static.o'
-    library = PREFIX / 'lib/libmimalloc.a'
-    run(['prospero-clang', '-std=gnu11', '-O2', '-DNDEBUG', '-DMI_SECURE=0', '-DMI_TLS_PTHREAD',
-         '-DMI_SKIP_COLLECT_ON_EXIT', '-fPIC',
-         '-fvisibility=hidden', '-ftls-model=initial-exec', '-fno-builtin-malloc',
-         '-I', src / 'include', '-c', src / 'src/static.c', '-o', obj])
-    library.unlink(missing_ok=True)
-    run(['prospero-ar', 'rcs', library, obj])
-    run(['prospero-ranlib', library])
-    (PREFIX / 'include').mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src / 'include/mimalloc.h', PREFIX / 'include/mimalloc.h')
-    pc = PREFIX / 'lib/pkgconfig/mimalloc.pc'
-    pc.parent.mkdir(parents=True, exist_ok=True)
-    pc.write_text(f'prefix={PREFIX}\nName: mimalloc\nDescription: mimalloc 2.1.7 static, single-source build\n'
-                  f'Version: {PINS["mimalloc"]["version"]}\nLibs: -L${{prefix}}/lib -lmimalloc\nCflags: -I${{prefix}}/include\n')
-
-
 def epoll():
     src = source('epoll-shim')
     binary = BUILD / 'deps/epoll-shim'
@@ -198,7 +167,6 @@ def main():
         ('linux-input-event-codes', input_codes),
         ('libffi', ffi),
         ('zlib', zlib),
-        ('mimalloc', mimalloc),
         ('epoll-shim', epoll),
         ('wayland', lambda: meson('wayland', ['-Dscanner=false', '-Dtests=false', '-Ddocumentation=false', '-Dlibraries=true'])),
         ('wayland-protocols', lambda: meson('wayland-protocols', ['-Dtests=false'])),
@@ -206,7 +174,6 @@ def main():
         ('xkeyboard-config', lambda: meson('xkeyboard-config', [])),
         ('libxkbcommon', lambda: meson('libxkbcommon', ['-Denable-x11=false', '-Denable-tools=false', '-Denable-docs=false', '-Denable-xkbregistry=false', '-Denable-wayland=false', '-Denable-bash-completion=false', '-Dxkb-config-root=/system_tmp/ps5wl/share/X11/xkb'])),
         ('libdrm', lambda: meson('libdrm', ['-Dtests=false', '-Dudev=false', '-Dinstall-test-programs=false'])),
-        ('libepoxy', lambda: meson('libepoxy', ['-Dglx=no', '-Degl=yes', '-Dx11=false', '-Dtests=false', '-Ddocs=false'])),
         # Pixman, headless/Wayland backends and shm allocator are unconditional in 0.20.
         ('wlroots', lambda: meson('wlroots', ['-Dbackends=[]', '-Drenderers=vulkan', '-Dallocators=[]', '-Dsession=disabled', '-Dxwayland=disabled', '-Dexamples=false'])),
     ]
@@ -219,7 +186,7 @@ def main():
     PREFIX.mkdir(parents=True, exist_ok=True)
     shutil.copytree(ROOT / 'deps/ps5/shim/include', PREFIX / 'include', dirs_exist_ok=True)
     scanner = ROOT / 'build/host/sysroot/bin/wayland-scanner'
-    if not scanner.is_file() and args.only not in ('libffi', 'epoll-shim', 'mimalloc'):
+    if not scanner.is_file() and args.only not in ('libffi', 'epoll-shim'):
         raise SystemExit('Build pinned host dependencies first: make deps-host (native wayland-scanner required)')
     ENV['PATH'] = str(scanner.parent) + os.pathsep + ENV['PATH']
     for name, build in tasks:

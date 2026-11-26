@@ -1,0 +1,125 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-11-23 09:26:43.056021364 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-11-23 09:27:48.021540178 -0700
+@@ -7,6 +7,7 @@
+ #include "radv_ps5_platform.h"
+ 
+ #include <assert.h>
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <inttypes.h>
+ #include <stdlib.h>
+@@ -305,6 +306,24 @@
+    return available;
+ }
+ 
++void
++radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns)
++{
++   const uint64_t ns = os_time_get_nano() - started_ns;
++   if (ns < UINT64_C(20000000))
++      return;
++   static void (*log)(const char *, ...);
++   static bool looked_up;
++   if (!looked_up) {
++      log = (void (*)(const char *, ...))dlsym(RTLD_DEFAULT, "ps5log");
++      looked_up = true;
++   }
++   if (log)
++      log("radv/ps5 slow %s bytes=%" PRIu64 " ms=%" PRIu64, what, bytes, ns / UINT64_C(1000000));
++   else
++      fprintf(stderr, "radv/ps5 slow %s bytes=%" PRIu64 " ms=%" PRIu64 "\n", what, bytes, ns / UINT64_C(1000000));
++}
++
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+@@ -316,8 +335,10 @@
+    alignment = util_next_power_of_two64(alignment);
+ 
+    int64_t physical = -1;
++   const uint64_t alloc_started = os_time_get_nano();
+    const int32_t allocated = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment,
+                                                            RADV_PS5_DIRECT_TYPE, &physical);
++   radv_ps5_slow_call("alloc", bytes, alloc_started);
+    if (allocated != 0) {
+       radv_ps5_memory_fail("sceKernelAllocateDirectMemory(%" PRIu64 " bytes) failed: 0x%08x (pool %" PRId64
+                            " bytes)",
+@@ -341,7 +362,9 @@
+    }
+ 
+    void *address = hint;
++   const uint64_t map_started = os_time_get_nano();
+    int32_t result = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, 0, physical, alignment);
++   radv_ps5_slow_call("map", bytes, map_started);
+    if (result != 0 && hint != NULL) {
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       granules = 0;
+@@ -668,6 +691,7 @@
+       *memory = (struct radv_ps5_memory){.physical = -1};
+       return;
+    }
++   const uint64_t free_started = os_time_get_nano();
+    const int32_t unmapped = sceKernelMunmap(memory->cpu, memory->bytes);
+    if (unmapped != 0)
+       fprintf(stderr, "radv/ps5: sceKernelMunmap(%p, %" PRIu64 ") failed: 0x%08x\n", (void *)memory->cpu,
+@@ -675,6 +699,7 @@
+    radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
+    if (memory->physical >= 0)
+       sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
++   radv_ps5_slow_call("free", memory->bytes, free_started);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
+@@ -787,9 +812,11 @@
+ {
+    /* A title's anonymous memory takes GPU access this way, and a shader then
+     * writes it through the CPU's address (HARDWARE_FINDINGS.md, 2026-09-27). */
++   const uint64_t grant_started = os_time_get_nano();
+    const int32_t result = sceKernelMprotect(address, bytes,
+                                            PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE |
+                                               PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE);
++   radv_ps5_slow_call("grant", bytes, grant_started);
+    if (result)
+       fprintf(stderr, "radv/ps5: userptr GPU grant failed ptr=%p bytes=%" PRIu64 " rc=0x%08x\n",
+               address, bytes, (unsigned)result);
+@@ -813,6 +840,14 @@
+ 
+ /* --------------------------------------------------------------- host model */
+ 
++void
++radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns)
++{
++   (void)what;
++   (void)bytes;
++   (void)started_ns;
++}
++
+ /* The window is reserved at the console's address, so 32-bit pointers carry
+  * the same high word on both; buffers outside it are ordinary mappings. */
+ static struct radv_ps5_granules radv_ps5_window;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-11-23 09:26:43.056021364 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-11-23 09:26:43.081221363 -0700
+@@ -142,8 +142,10 @@
+     * (dEQP-VK.api.command_buffers.submit_count_equal_zero read a stale 1).
+     * The GPU reads through the CPU's writes only once they are in memory. */
+    if ((flags & RADEON_FLAG_ZERO_VRAM) || (domain & RADEON_DOMAIN_GTT)) {
++      const uint64_t zero_started = os_time_get_nano();
+       memset(bo->memory.cpu, 0, size);
+       radv_ps5_cpu_flush(bo->memory.cpu, size);
++      radv_ps5_slow_call("zero+flush", size, zero_started);
+    }
+ 
+    p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-11-23 09:26:43.056021364 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-11-23 09:26:43.081221363 -0700
+@@ -52,6 +52,10 @@
+ 
+ /* Initialises AGC once per process (sceAgcInit). */
+ bool radv_ps5_platform_init(void);
++/* A winsys call that took 20 ms or more (what: "alloc", "map", "grant", "free", "zero+flush"): one line to the process log
++ * (ps5log when the host provides it, else stderr), with the sizes, so a stall of the whole process (these calls hold the kernel's map
++ * lock) can be tied to the allocation that caused it. */
++void radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns);
+ 
+ /* Why this thread's last radv_ps5_memory_alloc failed, or "" (console only). */
+ const char *radv_ps5_memory_error(void);

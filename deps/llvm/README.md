@@ -204,7 +204,7 @@ The final PS5 driver SHA256
 passed actual ICD runtime-binding audit and console acceptance: separate
 client95 rendered600 frames, compositor93 committed600 named1920x1080 cube
 buffers, and the inspected scanout PNG shows the textured cube. Both client
-cleanup and the compositor's bounded shutdown completed; GPU host stopped0.
+cleanup and the compositor's bounded shutdown completed; gpud stopped0.
 Evidence is `build/ps5/evidence/gpu/l5-final-public-runtime-*` and the final
-section of `probes/RESULTS.md`. Additional console runs still require
+section of `gpu-server/probes/RESULTS.md`. Additional console runs still require
 coordination with the console owner.

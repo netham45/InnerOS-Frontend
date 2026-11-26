@@ -35,7 +35,7 @@ flags = shlex.split(subprocess.check_output(['pkg-config', '--static', '--cflags
 server_exe = OUT / 'gamescope-s2-compositor'
 subprocess.run(['clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefined',
                 '-D_POSIX_C_SOURCE=200809L', '-DWLR_USE_UNSTABLE',
-                '-I' + str(source / 'include'),
+                '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(source / 'include'),
                 str(ROOT / 'compositor/tests/vulkan-compositor.c'), str(OUT / 'vulkan-trampolines.c'),
                 *[str(ROOT / 'compositor/src' / name) for name in
                   ('audio/audio.c', 'keyroute.c', 'session.c', 'session_cmd.c', 'quitprompt.c')],

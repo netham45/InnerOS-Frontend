@@ -5,7 +5,7 @@ export PS5_HOST ?= 192.168.3.211
 export PLDMGR_PORT ?= 8084
 
 .PHONY: sdk hello deps-host deps-ps5 mesa-headers-ps5 compositor-host compositor-ps5 deploy logs \
-	mesa-ps5 virgl-ps5 pulse-host pulse-ps5 pulse-test clients-ps5 launcher ps5-app
+	mesa-ps5 gpud-ps5 pulse-host pulse-ps5 pulse-test clients-ps5 vkcube-ps5 launcher ps5-app
 
 sdk:
 	$(REPO)/toolchain/install-sdk.sh
@@ -27,16 +27,17 @@ deps-ps5: sdk deps-host mesa-headers-ps5
 compositor-host: pulse-host
 	$(REPO)/compositor/build.sh host
 
-compositor-ps5: pulse-ps5 virgl-ps5
+compositor-ps5: pulse-ps5 gpud-ps5
 	$(REPO)/compositor/build.sh ps5
 
-# PS5 RADV (bundled by the launcher).
+# PS5 RADV (bundled by the launcher) and the Venus client driver.
 mesa-ps5: deps-ps5
 	$(REPO)/env/run $(REPO)/deps/mesa/build.sh tools
 	$(REPO)/env/run $(REPO)/deps/mesa/build.sh ps5
+	$(REPO)/env/run $(REPO)/deps/mesa/build.sh ps5 --driver venus
 
-virgl-ps5: mesa-ps5
-	$(REPO)/env/run python3 $(REPO)/deps/virglrenderer/build.py
+gpud-ps5: mesa-ps5
+	$(REPO)/env/run python3 $(REPO)/gpu-server/build.py ps5
 
 pulse-host:
 	$(REPO)/env/run python3 $(REPO)/deps/pulseaudio/build.py host
@@ -50,10 +51,13 @@ pulse-test: compositor-host
 clients-ps5: mesa-ps5
 	$(REPO)/clients/build.sh ps5
 
-launcher: compositor-ps5 clients-ps5
+vkcube-ps5: mesa-ps5
+	$(REPO)/env/run $(REPO)/clients/vkcube/build.sh ps5 --driver venus
+
+launcher: compositor-ps5 clients-ps5 vkcube-ps5
 	$(REPO)/env/run $(MAKE) -C $(REPO)/launcher all
 
-# The launcher must package only completed virglrenderer, compositor and clients,
+# The launcher must package only completed gpud, compositor and clients,
 # including when make is invoked with -j.
 ps5-app: launcher
 

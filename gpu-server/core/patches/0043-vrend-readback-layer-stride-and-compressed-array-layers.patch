@@ -1,0 +1,64 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 08:11:31.280799430 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 08:11:31.316799429 -0700
+@@ -9300,6 +9300,7 @@
+                                 unsigned num_iovs,
+                                 char *data,
+                                 uint32_t dst_stride,
++                                uint32_t dst_layer_stride,
+                                 struct pipe_box *box,
+                                 uint32_t level,
+                                 uint64_t offset,
+@@ -9313,12 +9314,16 @@
+    int32_t bh = util_format_get_nblocksy(res->format, box->height);
+    int d, h;
+    uint32_t stride = dst_stride ? dst_stride : util_format_get_nblocksx(res->format, u_minify(res->width0, level)) * blsize;
++   /* The guest's layer stride when it gave one, else the level's own: rows are counted in BLOCK rows (a compressed array level has a
++    * quarter of its texel height in rows: the old stride * texel-height put every layer after the first at four times its place). */
++   const uint32_t layer_stride = dst_layer_stride ? dst_layer_stride :
++      stride * util_format_get_nblocksy(res->format, u_minify(res->height0, level));
+ 
+    if ((send_size == size || bh == 1) && !invert && box->depth == 1) {
+       vrend_write_to_iovec(iov, num_iovs, offset, data, send_size);
+    } else if (invert) {
+       for (d = 0; d < box->depth; d++) {
+-         uint32_t myoffset = offset + d * stride * u_minify(res->height0, level);
++         uint32_t myoffset = offset + (uint64_t)d * layer_stride;
+          for (h = bh - 1; h >= 0; h--) {
+             void *ptr = data + (h * bwx) + d * (bh * bwx);
+             vrend_write_to_iovec(iov, num_iovs, myoffset, ptr, bwx);
+@@ -9327,7 +9332,7 @@
+       }
+    } else {
+       for (d = 0; d < box->depth; d++) {
+-         uint32_t myoffset = offset + d * stride * u_minify(res->height0, level);
++         uint32_t myoffset = offset + (uint64_t)d * layer_stride;
+          for (h = 0; h < bh; h++) {
+             void *ptr = data + (h * bwx) + d * (bh * bwx);
+             vrend_write_to_iovec(iov, num_iovs, myoffset, ptr, bwx);
+@@ -9983,7 +9988,7 @@
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+ 
+    write_transfer_data(&res->base, iov, num_iovs, data + send_offset,
+-                       info->stride, info->box, info->level, info->offset,
++                       info->stride, info->layer_stride, info->box, info->level, info->offset,
+                        false);
+    free(data);
+    return 0;
+@@ -10203,7 +10208,7 @@
+ 
+    if (need_temp) {
+       write_transfer_data(&res->base, iov, num_iovs, data,
+-                          info->stride, info->box, info->level, info->offset,
++                          info->stride, info->layer_stride, info->box, info->level, info->offset,
+                           separate_invert);
+       free(data);
+    }
+@@ -10801,7 +10806,7 @@
+       /* When on GLES sync the iov that backs the dst resource because
+        * we might need it in a chain copy A->B, B->C */
+       write_transfer_data(&dst_res->base, dst_res->iov, dst_res->num_iovs, tptr,
+-                          dst_stride, &box, src_level, dst_offset, false);
++                          dst_stride, 0, &box, src_level, dst_offset, false);
+       /* we get values from the guest as 24-bit scaled integers
+          but we give them to the host GL and it interprets them
+          as 32-bit scaled integers, so we need to scale them here */

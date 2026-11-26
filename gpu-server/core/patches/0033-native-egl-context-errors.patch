@@ -1,0 +1,63 @@
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -110,6 +110,7 @@
+    EGLConfig egl_conf;
+    EGLenum api;
+    EGLContext egl_ctx;
++   EGLContext guest_share_ctx; /* ctx0 share group, stable across client threads */
+    uint32_t extension_bits;
+    EGLSyncKHR signaled_fence;
+    bool different_gpu;
+@@ -685,16 +686,32 @@
+       ctx_att[5] = EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT;
+    }
+ 
+-   egl_ctx = eglCreateContext(egl->egl_display,
+-                             egl->egl_conf,
+-                             vparams->shared ? eglGetCurrentContext() : EGL_NO_CONTEXT,
+-                             ctx_att);
++   /* EGL's current context is thread-local.  gpud creates new guest clients
++    * on fresh workers, so their current context is EGL_NO_CONTEXT.  Share
++    * with ctx0 instead of silently constructing an independent Zink device. */
++   EGLContext share = EGL_NO_CONTEXT;
++   if (vparams->shared) {
++      share = eglGetCurrentContext();
++      if (share == EGL_NO_CONTEXT)
++         share = egl->guest_share_ctx;
++   }
++   egl_ctx = eglCreateContext(egl->egl_display, egl->egl_conf, share, ctx_att);
++#ifdef PS5WL_PS5
++   if (egl_ctx == EGL_NO_CONTEXT)
++      ps5log("gpud EGL client context create failed error=0x%x shared=%u share=%p version=%u.%u",
++             eglGetError(), vparams->shared, (void *)share,
++             vparams->major_ver, vparams->minor_ver);
++#endif
++   if (!vparams->shared && egl_ctx != EGL_NO_CONTEXT && egl->guest_share_ctx == EGL_NO_CONTEXT)
++      egl->guest_share_ctx = egl_ctx;
+    return (virgl_renderer_gl_context)egl_ctx;
+ }
+ 
+ void virgl_egl_destroy_context(struct virgl_egl *egl, virgl_renderer_gl_context virglctx)
+ {
+    EGLContext egl_ctx = (EGLContext)virglctx;
++   if (egl_ctx == egl->guest_share_ctx)
++      egl->guest_share_ctx = EGL_NO_CONTEXT;
+    eglDestroyContext(egl->egl_display, egl_ctx);
+ }
+ 
+@@ -702,8 +719,13 @@
+ {
+    EGLContext egl_ctx = (EGLContext)virglctx;
+ 
+-   return eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+-                         egl_ctx) ? 0 : -1;
++   int ok = eglMakeCurrent(egl->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_ctx);
++#ifdef PS5WL_PS5
++   if (!ok)
++      ps5log("gpud EGL client make-current failed error=0x%x context=%p",
++             eglGetError(), (void *)egl_ctx);
++#endif
++   return ok ? 0 : -1;
+ }
+ 
+ virgl_renderer_gl_context virgl_egl_get_current_context(UNUSED struct virgl_egl *egl)

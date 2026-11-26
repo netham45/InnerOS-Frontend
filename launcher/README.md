@@ -55,10 +55,10 @@ only on a trusted network.
 Logging is quiet by default: native PS5 per-input/flip and GPU context-probe
 traces are compiled out; state changes, failures, and 15-second summaries
 remain. An explicit `GPU_LOG_VERBOSE=1` build enables per-event compositor and
-native Mesa diagnostics. For per-client GPU host tracing, rebuild its archive with
-`the removed gpu-server tree ps5 --host3d --render-protocol-trace` and seal against that profile.
+native Mesa diagnostics. For per-client GPUD tracing, rebuild its archive with
+`gpu-server/build.py ps5 --host3d --vtest-trace` and seal against that profile.
 The VideoOut 15-second flip summary includes `rss_peak_kb` from the
-compositor's own `getrusage`, plus the GPU host's live anonymous staging,
+compositor's own `getrusage`, plus the GPUD's live anonymous staging,
 host3d mirror SHM, Venus host charge and owned/imported SHM views, direct
 staging pool and backing totals. `gpu_mem_rc=-16` means a worker held a
 memory-accounting lock, so that sample's zero counters are **unavailable**,
@@ -66,7 +66,7 @@ not zero usage; sampling never waits for a GPU worker. Imported SHM views
 can alias owned mappings and must not be added to physical usage. It does
 not query other processes or issue a memory sysctl.
 The native PS5 compositor configures Mesa Zink/RADV's persistent shader cache
-before starting GPU host, using `/data/ps5wl/cache` (private mode 0700). It checks
+before starting gpud, using `/data/ps5wl/cache` (private mode 0700). It checks
 the app directory's ownership and writability (it writes nothing: no probe
 file, no fsync) and logs `requested` or `refused`; refusal disables the cache
 rather than falling back to a writable path outside `/data/ps5wl`. The cache
@@ -78,7 +78,7 @@ alone when the installed file already holds exactly the same bytes
 rewriting about 66 MB of driver libraries at every run. Native host GL uses
 `mesa_glthread=false`: vrend's per-command EGL unbind otherwise waits for
 Gallium's GLthread drain while holding the virgl lock. These settings affect
-only the native compositor/GPU host, not the stock Linux guest. A `requested` log
+only the native compositor/gpud, not the stock Linux guest. A `requested` log
 does not prove reuse: check for actual cache files after the first native GPU
 run and reuse across the next session.
 
@@ -96,7 +96,7 @@ installer 85 remained. The installation is left **not running**, ready for
 the user's actual icon/TV/input check. Automated HTTP triggering does not
 prove that a human selected the icon or saw the HDMI output.
 
-The refreshed GPU host/native-RADV bundle is now installed and accepted on the same
+The refreshed gpud/native-RADV bundle is now installed and accepted on the same
 firmware. Resident installer97 registered the icon and installed the no-timeout,
 PowerTick/getter-only compositor plus demo and native RADV. Its normal loopback
 icon handler launched foreground99 and automatic demo100. Separate untraced
@@ -106,7 +106,7 @@ after its receipt-owned kill, relaunched client102 reached120. Actual scanout
 was inspected, including the demo still rendering beyond66s. Shipping close103
 returned0 throughout its title-checked sequence and left no app/demo/client/
 helper. Only installer97 and keepalive86 remain among owned payloads.
-`probes/RESULTS.md` records exact final hashes and all run evidence.
+`gpu-server/probes/RESULTS.md` records exact final hashes and all run evidence.
 The refreshed app is left **not running**, ready for the final human icon/TV
 check; the older85/87/88 preflight above is historical.
 
@@ -205,7 +205,7 @@ and `libGL.so.1` (override each source with `VULKAN_LIBRARY`, `GALLIUM_LIBRARY`,
 `EGL_LIBRARY` or `GL_LIBRARY`; `ps5wl-install-desktop.elf` forwards them to its
 containerised sub-make and fails, removing its outputs, when an embedded file
 differs from the requested one). Pinned libepoxy is statically linked into the
-compositor's GPU host; its PS5 dispatch loads GL/EGL via absolute
+compositor's gpud; its PS5 dispatch loads GL/EGL via absolute
 `/data/ps5wl/` paths, and Mesa's GL/EGL/Gallium DSOs carry the matching ELF
 RUNPATH for their RADV/Gallium dependencies. The installer stages and renames
 each DSO, then the compositor ELF; an incomplete library write cannot replace
@@ -216,7 +216,7 @@ Build native Mesa tools and the PS5 driver first using the commands above;
 The installing test modes run these same build prerequisites before clients
 and launcher packaging. The isolated `--diagnostic-elf` mode does not run them
 or touch the installed driver. Native Vulkan clients and the compositor's
-GPU host loader share this RADV path and must use the same driver build. The
+GPUD loader share this RADV path and must use the same driver build. The
 probe-only `/data/ps5wl/probe-radv.so.1` is a different asset and is not replaced.
 
 The demo executable is atomically written before its autostart manifest.
@@ -290,7 +290,7 @@ harness cleans up only its own host log observer and temporary host log.
 - `/user/app/PSWL00001/sce_sys/{param.json,icon0.png}`: browser icon registration.
 - `/data/ps5wl/bin/ps5wl-compositor.elf`: bundled executable.
 - `/data/ps5wl/bin/ps5wl-demo.elf`: bundled, separate interactive SHM client.
-- `/data/ps5wl/libvulkan.so.1`: bundled native RADV DSO for the compositor GPU host
+- `/data/ps5wl/libvulkan.so.1`: bundled native RADV DSO for the compositor GPUD
   loader and same-build native Vulkan clients.
 - `/data/ps5wl/{libgallium-26.2.0.so,libEGL.so.1,libGL.so.1}`: the
   pinned hardware GL renderer, Zink on native RADV; all three must match the
@@ -658,7 +658,7 @@ Installers run through `env/run` and require LLVM/LLD 23.1.1 in its pinned
 Podman image. `launcher/toolchain.py` checks the actual compiler, linker, SDK
 LLVM configuration, container marker, environment-lock hash and immutable image
 digest before linking. Each installer carries a `.toolchain.json` receipt with
-those values; its `.sha256` lists the ELF, GPU host source receipt and toolchain
+those values; its `.sha256` lists the ELF, GPUD source receipt and toolchain
 receipt. The explicit `-Wl,--build-id=md5` matches the console-proven 16-byte
 GNU build ID. `PS5WL_BUILD_ENV=1` by itself does not authorize a host build:
 an incompatible toolchain fails closed. Only

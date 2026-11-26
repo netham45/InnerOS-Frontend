@@ -1,29 +1,20 @@
-Mesa 0026: ps5wl_radv_gpu_retire_state() (0 retired, 1 in flight, -1 lost, sticky) for the compositor's HALT quiesce, and a fix in radv_ps5_queue_poll.
+Mesa 0026: ps5wl_radv_gpu_retire_state() (0 retired, 1 in flight, -1 lost, sticky) for gpud's HALT quiesce, and a fix in radv_ps5_queue_poll.
 
 The fix: radv_ps5_queue_poll read submitted_seq BEFORE the marker. A submission that lands between the two reads leaves the marker one ahead of the
 stale submitted_seq, the 32-bit-extended difference wraps to ~2^64, and completed_seq (which only moves forward) jumps there for good. Every later
 radv_ps5_queue_wait_seq / sync wait then sees "completed" at once. Waits that poll without the submit lock (sync waits, the Vulkan runtime's own
-thread, now also the compositor's HALT quiesce) hit it. Symptoms it can explain on the console: a fence or semaphore that signals before the GPU finished
+thread, now also the gpud watchdog) hit it. Symptoms it can explain on the console: a fence or semaphore that signals before the GPU finished
 (early completion: a frame presented or a buffer reused while still being written = corrupted/speckled frames, stale reads), and waits that never block
 again after the first occurrence. Whether it caused any observed corruption is unproven; the order (marker first) is correct either way.
 Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq before the marker" is killed).
---- a/src/amd/vulkan/vulkan_ps5.sym
-+++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -3,6 +3,7 @@
- 		vk[A-Z]*;
- 		vk_icd*;
- 		dladdr;
-+		ps5wl_radv_gpu_retire_state;
- 	local:
- 		*;
- };
+
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -37,6 +37,28 @@ static struct radv_ps5_queue radv_ps5_queue_storage;
+@@ -37,7 +37,29 @@
  static struct radv_ps5_queue *radv_ps5_queue_instance;
  static once_flag radv_ps5_queue_once = ONCE_FLAG_INIT;
  
-+/* The live queues, for ps5wl_radv_gpu_retire_state(): read from another thread (the compositor's HALT quiesce) without the submit lock, which a
++/* The live queues, for ps5wl_radv_gpu_retire_state(): read from another thread (the GPU server's watchdog) without the submit lock, which a
 + * submission holds across waits. A queue is registered once it is complete; the process's queue lives as long as the process, so there is no
 + * unregister. The registry has a lock of its own, held only while the marker is read. */
 +#define RADV_PS5_MAX_QUEUES 4
@@ -32,7 +23,7 @@ Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq bef
 +/* Set once a wait gave up on the GPU (the stall timeout); never cleared. */
 +static int radv_ps5_gpu_lost;
 +
-+static void
+ static void
 +radv_ps5_queue_register(struct radv_ps5_queue *queue)
 +{
 +   simple_mtx_lock(&radv_ps5_queues_lock);
@@ -45,10 +36,11 @@ Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq bef
 +   simple_mtx_unlock(&radv_ps5_queues_lock);
 +}
 +
- static void
++static void
  radv_ps5_queue_create(void)
  {
-@@ -62,6 +84,7 @@ radv_ps5_queue_create(void)
+    struct radv_ps5_queue *const queue = &radv_ps5_queue_storage;
+@@ -62,6 +84,7 @@
     simple_mtx_init(&queue->submit_lock, mtx_plain);
     mtx_init(&queue->sync_lock, mtx_plain);
     cnd_init(&queue->sync_cond);
@@ -56,7 +48,7 @@ Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq bef
     radv_ps5_queue_instance = queue;
  }
  
-@@ -75,12 +98,15 @@ radv_ps5_queue_get(void)
+@@ -75,12 +98,15 @@
  uint64_t
  radv_ps5_queue_poll(struct radv_ps5_queue *queue)
  {
@@ -73,7 +65,7 @@ Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq bef
     /* The GPU never lags the CPU by 2^32 submissions, so the newest sequence
      * with these low bits that is not past the submitted one is the one. */
     const uint64_t completed = submitted - (uint32_t)((uint32_t)submitted - marker);
-@@ -96,6 +122,25 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+@@ -96,6 +122,25 @@
     return known;
  }
  
@@ -99,7 +91,7 @@ Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq bef
  /* A marker that makes no progress for this long while work is outstanding
   * means the GPU is not running it: the device is lost (ps5vk gives up after 2 s;
   * a conformance run's heaviest cases need more). */
-@@ -125,6 +170,7 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+@@ -125,6 +170,7 @@
           last = completed;
           progress_at = now;
        } else if (now - progress_at > RADV_PS5_STALL_NS) {
@@ -109,11 +101,11 @@ Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq bef
           return false;
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
-@@ -181,6 +181,11 @@ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_cou
+@@ -181,6 +181,11 @@
  /* Direct memory held by every winsys in the process. */
  extern uint64_t radv_ps5_allocated_bytes;
  
-+/* For the compositor's HALT quiesce (any thread, no waiting, no submit lock): 0 = every submission of every queue in the process is
++/* For the GPU server's HALT quiesce (any thread, no waiting, no submit lock): 0 = every submission of every queue in the process is
 + * retired (also when there is no queue), 1 = work is in flight, -1 = a stall timeout fired (radv_ps5_queue_wait_seq gave up on the GPU):
 + * sticky for the life of the process. Exported (vulkan_ps5.sym). */
 +__attribute__((visibility("default"))) int ps5wl_radv_gpu_retire_state(void);
@@ -121,3 +113,13 @@ Test: deps/mesa/tests/radv-retire-state.py (mutant "poll reads submitted_seq bef
  void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
  void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);
  
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -3,6 +3,7 @@
+ 		vk[A-Z]*;
+ 		vk_icd*;
+ 		dladdr;
++		ps5wl_radv_gpu_retire_state;
+ 	local:
+ 		*;
+ };

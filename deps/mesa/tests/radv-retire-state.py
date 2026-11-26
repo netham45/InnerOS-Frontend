@@ -6,7 +6,7 @@ the stall is the winsys's real 10 s timeout), then rebuilds the driver with one 
 discipline of the function (registry lock held around the marker read, no submit lock) is checked on the source text as well, since a missing
 lock cannot be seen from a single reader.
 
-Needs the private host-model build of the PATCHED tree (0025 + 0026, and the host-model export hunks 0025b / the retire-state line in
+Needs the private host-model build of the PATCHED tree (the deps/mesa/patches series, and the host-model export hunks / the retire-state line in
 src/vulkan/vulkan.sym applied to that private tree only):
     env/run build/pmem/mk-host-model.sh
 usage (inside the build container; ~1 minute per run, the stall takes 10 s):
@@ -17,7 +17,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-PATCH25 = ROOT / 'deps/mesa/patches/0025-ps5-radv-memory-counters-and-pool-grant.patch'
 WINSYS = 'src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c'
 
 
@@ -72,8 +71,7 @@ def lock_discipline(text):
 
 
 def run_driver(drv, icd, tmp):
-    env = dict(os.environ, LD_PRELOAD=str(tmp / 'budget.so'))
-    r = subprocess.run([str(drv), str(icd)], text=True, capture_output=True, env=env)
+    r = subprocess.run([str(drv), str(icd)], text=True, capture_output=True)
     return r.returncode, r.stdout, r.stderr
 
 
@@ -90,10 +88,7 @@ def main():
     tmp = ROOT / 'build/pmem/t'
     tmp.mkdir(parents=True, exist_ok=True)
 
-    added = '\n'.join(l[1:] for l in PATCH25.read_text().splitlines() if l.startswith('+') and not l.startswith('+++'))
-    (tmp / 'ps5wl_radv_pmem.inc').write_text('#include <stdint.h>\n' + re.search(r'struct ps5wl_radv_pmem \{.*?\n\};', added, re.S).group(0) + '\n')
-    for cmd in (['gcc', '-O1', '-Wall', '-I', str(tmp), '-I', str(src / 'include'), str(HERE / 'radv-retire-state.c'), '-o', str(tmp / 'rdrv'), '-ldl', '-lpthread'],
-                ['gcc', '-shared', '-fPIC', str(HERE / 'radv-pmem-granted.c'), '-o', str(tmp / 'budget.so')]):
+    for cmd in (['gcc', '-O1', '-Wall', '-I', str(src / 'include'), str(HERE / 'radv-retire-state.c'), '-o', str(tmp / 'rdrv'), '-ldl', '-lpthread'],):
         r = sh(cmd)
         if r.returncode:
             sys.exit('FAIL: ' + ' '.join(cmd) + '\n' + r.stderr)

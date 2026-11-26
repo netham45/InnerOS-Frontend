@@ -1,6 +1,6 @@
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -787,9 +787,13 @@ radv_ps5_memory_grant_gpu(void *address, uint64_t bytes)
+@@ -787,7 +787,11 @@ radv_ps5_memory_grant_gpu(void *address, uint64_t bytes)
  {
     /* A title's anonymous memory takes GPU access this way, and a shader then
      * writes it through the CPU's address (HARDWARE_FINDINGS.md, 2026-09-27). */
@@ -15,5 +15,3 @@
 +              address, bytes, (unsigned)result);
 +   return result == 0;
  }
- 
- void

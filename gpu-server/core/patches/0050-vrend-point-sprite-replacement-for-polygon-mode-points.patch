@@ -1,0 +1,15 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 08:33:23.824873100 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 08:33:23.842873100 -0700
+@@ -4264,7 +4264,11 @@
+          }
+       }
+ 
+-      key->fs.prim_is_points = (fs_prim_mode == PIPE_PRIM_POINTS);
++      /* A polygon drawn with glPolygonMode(POINT) rasterizes as points and is point-sprite replaced like them. */
++      const bool polygon_as_points = fs_prim_mode >= PIPE_PRIM_TRIANGLES && fs_prim_mode <= PIPE_PRIM_POLYGON &&
++                                     sub_ctx->rs_state.fill_front == PIPE_POLYGON_MODE_POINT &&
++                                     sub_ctx->rs_state.fill_back == PIPE_POLYGON_MODE_POINT;
++      key->fs.prim_is_points = (fs_prim_mode == PIPE_PRIM_POINTS) || polygon_as_points;
+       key->fs.coord_replace = sub_ctx->rs_state.point_quad_rasterization
+          && key->fs.prim_is_points
+          ? sub_ctx->rs_state.sprite_coord_enable

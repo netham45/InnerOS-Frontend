@@ -1,0 +1,149 @@
+--- a/src/vrend/vrend_renderer.c	2026-11-23 07:45:10.757623945 -0700
++++ b/src/vrend/vrend_renderer.c	2026-11-23 07:46:05.286855903 -0700
+@@ -151,6 +151,7 @@
+    feat_arb_or_gles_ext_texture_buffer,
+    feat_arb_robustness,
+    feat_arb_buffer_storage,
++   feat_amd_pinned_memory,
+    feat_arrays_of_arrays,
+    feat_ati_meminfo,
+    feat_atomic_counters,
+@@ -264,6 +265,7 @@
+    FEAT(arb_or_gles_ext_texture_buffer, 31, UNAVAIL, "GL_ARB_texture_buffer_object", "GL_EXT_texture_buffer", NULL),
+    FEAT(arb_robustness, UNAVAIL, UNAVAIL,  "GL_ARB_robustness" ),
+    FEAT(arb_buffer_storage, 44, UNAVAIL, "GL_ARB_buffer_storage", "GL_EXT_buffer_storage"),
++   FEAT(amd_pinned_memory, UNAVAIL, UNAVAIL, "GL_AMD_pinned_memory"),
+    FEAT(arrays_of_arrays, 43, 31, "GL_ARB_arrays_of_arrays"),
+    FEAT(ati_meminfo, UNAVAIL, UNAVAIL, "GL_ATI_meminfo" ),
+    FEAT(atomic_counters, 42, 31,  "GL_ARB_shader_atomic_counters" ),
+@@ -8591,7 +8593,14 @@
+    glBindBufferARB(gr->target, gr->gl_id);
+ 
+    if (buffer_storage_flags) {
+-      if (has_feature(feat_arb_buffer_storage) && !vrend_state.use_external_blob) {
++      if (has_feature(feat_amd_pinned_memory) && !vrend_state.use_external_blob) {
++         /* The storage of a persistent/coherent buffer is the front end's own memory (the guest-visible blob):
++          * vrend_renderer_resource_pin() hands it to the GL driver (GL_AMD_pinned_memory), so the GPU and the guest
++          * share one set of bytes and nothing has to be compared or copied between two. */
++         gr->pin_pending = true;
++         gr->map_info = vrend_state.inferred_gl_caching_type;
++      }
++      else if (has_feature(feat_arb_buffer_storage) && !vrend_state.use_external_blob) {
+          glBufferStorage(gr->target, width, NULL, buffer_storage_flags);
+          gr->map_info = vrend_state.inferred_gl_caching_type;
+       }
+@@ -9174,6 +9183,10 @@
+       glDeleteTextures(1, &res->gl_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       glDeleteBuffers(1, &res->gl_id);
++      /* A pinned buffer's storage is the front end's memory, which it reuses the moment this returns: no GPU work may still
++       * read or write it. */
++      if (res->pinned)
++         glFinish();
+       if (res->tbo_tex_id)
+          glDeleteTextures(1, &res->tbo_tex_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) {
+@@ -13056,7 +13069,7 @@
+    caps->v2.capability_bits |= VIRGL_CAP_COPY_TRANSFER;
+ 
+ 
+-   if (has_feature(feat_arb_buffer_storage) && !vrend_state.use_external_blob) {
++   if (has_feature(feat_arb_buffer_storage) && has_feature(feat_amd_pinned_memory) && !vrend_state.use_external_blob) {
+       const char *vendor = (const char *)glGetString(GL_VENDOR);
+       /* Zink's Vulkan driver name may say MESA rather than Mesa.  Its GL
+        * vendor is Mesa and its GL buffer mappings obey the same coherent
+@@ -14102,9 +14115,39 @@
+    return res->map_info;
+ }
+ 
++/* Back a pending persistent buffer with the caller's memory.  ptr must stay valid and mapped until the resource is destroyed AND the
++ * GL driver has retired every use (the caller finishes the context before it reuses the memory). */
++int vrend_renderer_resource_pin(struct pipe_resource *pres, void *ptr, uint64_t size)
++{
++   struct vrend_resource *res = (struct vrend_resource *)pres;
++   if (!res->pin_pending || !ptr || size < res->size)
++      return -EINVAL;
++
++   glBindBufferARB(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, res->gl_id);
++   glBufferData(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, ptr, GL_STREAM_DRAW);
++   GLenum error = glGetError();
++   glBindBufferARB(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, 0);
++   if (error != GL_NO_ERROR) {
++      virgl_error("Unable to pin %llu bytes at %p as buffer %u gl_error=0x%x\n",
++                  (unsigned long long)size, ptr, res->gl_id, error);
++      return error == GL_OUT_OF_MEMORY ? -ENOMEM : -EINVAL;
++   }
++   res->pin_pending = false;
++   res->pinned = true;
++   res->mapped_buffer = ptr;
++   res->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
++   res->size = size;
++   return 0;
++}
++
+ int vrend_renderer_resource_map(struct pipe_resource *pres, void **map, uint64_t *out_size)
+ {
+    struct vrend_resource *res = (struct vrend_resource *)pres;
++   if (res->pinned) {
++      *map = res->mapped_buffer;
++      *out_size = res->size;
++      return 0;
++   }
+    if (!has_bits(res->storage_bits, VREND_STORAGE_GL_BUFFER | VREND_STORAGE_GL_IMMUTABLE))
+       return -EINVAL;
+    if (res->mapped_buffer)
+@@ -14133,6 +14176,8 @@
+ int vrend_renderer_resource_unmap(struct pipe_resource *pres)
+ {
+    struct vrend_resource *res = (struct vrend_resource *)pres;
++   if (res->pinned)
++      return 0;     /* the pinned memory is the front end's; there is no GL mapping to undo */
+    if (!has_bits(res->storage_bits, VREND_STORAGE_GL_BUFFER | VREND_STORAGE_GL_IMMUTABLE))
+       return -EINVAL;
+    if (!res->mapped_buffer)
+--- a/src/vrend/vrend_renderer.h	2026-11-23 07:45:10.757623945 -0700
++++ b/src/vrend/vrend_renderer.h	2026-11-23 07:45:10.790023943 -0700
+@@ -112,6 +112,7 @@
+    GLbitfield buffer_storage_flags;
+    /* Existing persistent GL map; transfers must not map/unmap this buffer again. */
+    void *mapped_buffer;
++   bool pin_pending, pinned;   /* persistent buffer whose storage is the front end's memory (vrend_renderer_resource_pin) */
+    GLuint memobj;
+ 
+    uint32_t blob_id;
+@@ -649,6 +650,7 @@
+ 
+ uint32_t vrend_renderer_resource_get_map_info(struct pipe_resource *pres);
+ 
++int vrend_renderer_resource_pin(struct pipe_resource *pres, void *ptr, uint64_t size);
+ int vrend_renderer_resource_map(struct pipe_resource *pres, void **map, uint64_t *out_size);
+ 
+ int vrend_renderer_resource_unmap(struct pipe_resource *pres);
+--- a/src/virglrenderer.c	2026-11-23 07:45:10.761223943 -0700
++++ b/src/virglrenderer.c	2026-11-23 07:45:10.790023943 -0700
+@@ -1257,6 +1257,14 @@
+    return 0;
+ }
+ 
++int virgl_renderer_resource_pin(uint32_t res_handle, void *ptr, uint64_t size)
++{
++   struct virgl_resource *res = virgl_resource_lookup(res_handle);
++   if (!res || !res->pipe_resource)
++      return -EINVAL;
++   return vrend_renderer_resource_pin(res->pipe_resource, ptr, size);
++}
++
+ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *out_size)
+ {
+    TRACE_FUNC();
+--- a/src/virglrenderer.h	2026-11-23 07:45:10.761223943 -0700
++++ b/src/virglrenderer.h	2026-11-23 07:45:10.790023943 -0700
+@@ -420,6 +420,8 @@
+ VIRGL_EXPORT int
+ virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_create_blob_args *args);
+ 
++/* ps5wl: back a persistent HOST3D buffer with the caller's memory (GL_AMD_pinned_memory). */
++VIRGL_EXPORT int virgl_renderer_resource_pin(uint32_t res_handle, void *ptr, uint64_t size);
+ VIRGL_EXPORT int virgl_renderer_resource_map(uint32_t res_handle, void **map, uint64_t *out_size);
+ 
+ VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);

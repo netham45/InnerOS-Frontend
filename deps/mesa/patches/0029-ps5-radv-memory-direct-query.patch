@@ -1,0 +1,57 @@
+Mesa 0029: ps5wl_radv_memory_direct(VkDeviceMemory, *physical, *size): the direct memory behind a RADV allocation, for the compositor's scanout alias.
+
+A scanout-bind Zink image (0014) is an ordinary dedicated RADV allocation; RADV buffers are already direct memory mapped at one address for the CPU and
+the GPU. This export gives the process's consumer that memory's physical address and size without any pool. Exported (vulkan_ps5.sym), found by dlsym.
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -14,6 +14,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include "radv_device_memory.h"
+ #include "util/log.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+@@ -354,3 +355,20 @@
+    ws->base.dump_bo_ranges = radv_ps5_dump_bo_ranges;
+    ws->base.dump_bo_log = radv_ps5_dump_bo_log;
+ }
++
++/* The direct memory behind a VkDeviceMemory: its physical address and byte size. For a consumer in the same process that aliases the memory on
++ * another device (the compositor's scanout import, via Zink's interop export). 0, or -1 when the memory has no known physical address (a
++ * host-pointer import). Exported (vulkan_ps5.sym). */
++__attribute__((visibility("default"))) int
++ps5wl_radv_memory_direct(VkDeviceMemory handle, uint64_t *physical, uint64_t *size)
++{
++   struct radv_device_memory *const memory = radv_device_memory_from_handle(handle);
++   if (!memory || !memory->bo)
++      return -1;
++   const struct radv_ps5_bo *const bo = (const struct radv_ps5_bo *)memory->bo;
++   if (bo->sparse || bo->imported || bo->memory.physical < 0)
++      return -1;
++   *physical = (uint64_t)bo->memory.physical;
++   *size = bo->memory.bytes;
++   return 0;
++}
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -186,6 +186,9 @@
+  * sticky for the life of the process. Exported (vulkan_ps5.sym). */
+ __attribute__((visibility("default"))) int ps5wl_radv_gpu_retire_state(void);
+ 
++/* The direct memory behind a VkDeviceMemory (physical address, byte size): 0, or -1 when it has none. Exported (vulkan_ps5.sym). */
++__attribute__((visibility("default"))) int ps5wl_radv_memory_direct(VkDeviceMemory handle, uint64_t *physical, uint64_t *size);
++
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+ void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);
+ 
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -4,6 +4,7 @@
+ 		vk_icd*;
+ 		dladdr;
+ 		ps5wl_radv_gpu_retire_state;
++		ps5wl_radv_memory_direct;
+ 	local:
+ 		*;
+ };

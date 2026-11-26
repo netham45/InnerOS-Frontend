@@ -40,12 +40,19 @@
 #include <stdatomic.h>
 #include <wlr/util/log.h>
 #ifndef PS5WL_BOOT_RECIPE_TEST
+#include <malloc_np.h>
 #include <signal.h>
 /* Sony's sys/proc.h uses stack_t even when this build's SDK signal.h
  * hides its typedef behind __XSI_VISIBLE. Its struct remains defined. */
 #if !__XSI_VISIBLE
 typedef struct __stack_t stack_t;
 #endif
+#include <sys/sysctl.h>
+#include <sys/user.h>
+/* This SDK ships the FreeBSD header but its Sony libc import library does
+ * not export mallctl. Never require a missing symbol just for diagnostics. */
+extern int mallctl(const char *, void *, size_t *, void *, size_t)
+		__attribute__((weak));
 int64_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end,
 		size_t alignment, int64_t *physical_start, size_t *available);
@@ -55,9 +62,11 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
+#ifndef PS5WL_BOOT_RECIPE_TEST
+#include "ps5wl_gpud.h"
+#endif
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 #include "ps5wl_donate.h"
-#include "ram_window.h"
 #endif
 #ifndef PS5WL_BOOT_RESERVE_MIB
 /* A session without a configured hosted page-table reserve boots all donated RAM. */
@@ -78,9 +87,16 @@ static void script_tick(void);
 static void script_close(void);
 static void session_end_snapshot(const char *phase);
 
-/* Supplied by the core owner's boot recipe; returns 0 or a negative errno. The recipe takes the GPU host's ops table from
- * ps5wl_gpu_host_ops() (gpu_host.c) and passes it as BOOT's gpu_ops: the core calls the stock virglrenderer of this process through it. */
+/* Supplied by the core owner's boot recipe; returns 0 or a negative errno. */
 int ps5wl_session_boot_core(unsigned donated_mib);
+/* Same sealed recipe calculates BOOT's actual RAM length after the hosted
+ * reserve and an optional native-app override; never validate frame offsets
+ * against the larger donor allocation by mistake. */
+int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes);
+int ps5wl_session_virgl_enabled(void);
+int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
+int ps5wl_session_rammap_finish(bool boot_failed);
+int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
@@ -942,6 +958,274 @@ static int guest_diag_completed(int fd, uint32_t mask, void *data) {
 	return 0;
 }
 
+#ifndef PS5WL_BOOT_RECIPE_TEST
+/* The PS5 libc is FreeBSD/jemalloc (not glibc: mallinfo2 does not exist).
+ * Sample the equivalent allocator totals and only our own VM map on the
+ * diagnostics worker, never from the Wayland loop or a GPU worker. VM map
+ * spans are virtual; resident pages and RSS are distinct measurements. */
+#define HOST_MEMORY_MAP_MAX (32u * 1024u * 1024u)
+#define HOST_MEMORY_REGIONS_MAX 12288u
+struct host_memory_region {
+	uint64_t start, span, resident;
+	int type;
+};
+static struct host_memory_region host_memory_previous[HOST_MEMORY_REGIONS_MAX];
+static struct host_memory_region host_memory_current[HOST_MEMORY_REGIONS_MAX];
+static size_t host_memory_previous_count;
+static uint64_t host_memory_last_ns, host_rss_last_ns, host_rss_error_last_ns;
+
+static int host_memory_compare_region(const void *left, const void *right) {
+	const struct host_memory_region *a = left, *b = right;
+	return (a->start > b->start) - (a->start < b->start);
+}
+
+static unsigned host_memory_kind(const struct kinfo_vmentry *entry, size_t size) {
+	if (entry->kve_type == KVME_TYPE_PHYS || entry->kve_type == KVME_TYPE_DEVICE ||
+			entry->kve_type == KVME_TYPE_MGTDEVICE)
+		return 2; /* direct/device */
+	if (entry->kve_type == KVME_TYPE_VNODE)
+		return 3; /* file */
+	if (entry->kve_type == KVME_TYPE_DEFAULT || entry->kve_type == KVME_TYPE_SWAP) {
+		const size_t path_at = offsetof(struct kinfo_vmentry, kve_path);
+		const size_t path_size = size > path_at ?
+				(size - path_at < sizeof(entry->kve_path) ?
+				 size - path_at : sizeof(entry->kve_path)) : 0;
+		if (path_size &&
+				memchr(entry->kve_path, '\0', path_size) != NULL &&
+				(strstr(entry->kve_path, "shm") != NULL ||
+				 strstr(entry->kve_path, "SHM") != NULL))
+			return 1; /* path-identified SHM */
+		return 0; /* default/swap: anonymous OR unlabelled SHM */
+	}
+	return 4; /* other */
+}
+
+/* The process's own kinfo_proc, read into a buffer sized by the KERNEL's record (the console's struct kinfo_proc is 1096 bytes, the SDK's header
+ * says 1088: a buffer of sizeof(struct kinfo_proc) made this sysctl fail with ENOMEM and hid ki_numthreads).  Copies the SDK-sized prefix into
+ * *out; *size is the length the kernel returned. 0 or an errno. */
+static int host_kinfo_proc(pid_t pid, struct kinfo_proc *out, size_t *size) {
+	static char buffer[4096];
+	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+	size_t length = sizeof(buffer);
+	errno = 0;
+	if (sysctl(mib, 4, buffer, &length, NULL, 0)) {
+		*size = length;
+		return errno ? errno : EIO;
+	}
+	*size = length;
+	memcpy(out, buffer, length < sizeof(*out) ? length : sizeof(*out));
+	return 0;
+}
+
+static void host_memory_sample(void) {
+	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
+	size_t length = sizeof(epoch);
+	int malloc_rc = mallctl ? mallctl("epoch", &epoch, &length, &epoch, sizeof(epoch)) : ENOSYS;
+	if (!malloc_rc) {
+		length = sizeof(allocated);
+		malloc_rc = mallctl("stats.allocated", &allocated, &length, NULL, 0);
+	}
+	if (!malloc_rc) {
+		length = sizeof(active);
+		malloc_rc = mallctl("stats.active", &active, &length, NULL, 0);
+	}
+	if (!malloc_rc) {
+		length = sizeof(resident);
+		malloc_rc = mallctl("stats.resident", &resident, &length, NULL, 0);
+	}
+	if (!malloc_rc) {
+		length = sizeof(mapped);
+		malloc_rc = mallctl("stats.mapped", &mapped, &length, NULL, 0);
+	}
+	wlr_log(WLR_INFO, "host-memory: allocator=mallctl_optional mallctl_rc=%d allocated=%llu active=%llu resident=%llu mapped=%llu",
+			malloc_rc, (unsigned long long)allocated, (unsigned long long)active,
+			(unsigned long long)resident, (unsigned long long)mapped);
+	const int64_t pool = sceKernelGetDirectMemorySize();
+	int64_t physical = -1;
+	size_t largest = 0;
+	int direct_rc = pool > 0 ?
+			sceKernelAvailableDirectMemorySize(0, pool, 16384, &physical, &largest) : EINVAL;
+	wlr_log(WLR_INFO, "host-memory: direct_pool_bytes=%lld direct_largest_free=%zu direct_largest_start=0x%llx direct_query_rc=0x%x",
+			(long long)pool, largest,
+			(unsigned long long)physical, direct_rc);
+	/* A low-rate own-PID sample on the diagnostics worker distinguishes
+	 * failed Venus ring-thread creation from a stalled, existing worker. */
+	const pid_t pid = getpid();
+	struct kinfo_proc proc = {0};
+	size_t proc_size = 0;
+	int proc_rc = host_kinfo_proc(pid, &proc, &proc_size);
+	const size_t thread_min_size = offsetof(struct kinfo_proc, ki_numthreads) +
+			sizeof(proc.ki_numthreads);
+	bool thread_valid = proc_rc == 0 && proc_size >= thread_min_size &&
+			proc.ki_structsize >= (int)thread_min_size &&
+			proc.ki_pid == pid && proc.ki_numthreads >= 0;
+	wlr_log(WLR_INFO, "host-memory: own-threads status=%d pid=%d live=%d returned=%zu",
+			thread_valid ? 0 : proc_rc ? proc_rc : EPROTO, pid,
+			thread_valid ? proc.ki_numthreads : -1, proc_size);
+
+	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
+	size_t size = 0;
+	int map_rc = sysctl(mib, 4, NULL, &size, NULL, 0);
+	if (map_rc != 0 || size == 0 || size > HOST_MEMORY_MAP_MAX / 2) {
+		int error = map_rc ? errno : E2BIG;
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu cap=%u",
+				error, size, HOST_MEMORY_MAP_MAX);
+		return;
+	}
+	size += size / 2;
+	char *entries = malloc(size);
+	if (!entries) {
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", ENOMEM, size);
+		return;
+	}
+	if (sysctl(mib, 4, entries, &size, NULL, 0) != 0) {
+		int error = errno;
+		free(entries);
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", error, size);
+		return;
+	}
+	static const char *const kinds[] = {"default_anon_or_shm", "identified_shm",
+			"direct", "file", "other"};
+	uint64_t virtual_bytes[5] = {0}, resident_bytes[5] = {0};
+	/* default anonymous regions by size and protection: names what the region-count growth is (a thread stack is one
+	 * stack-sized region plus a guard; an allocator chunk is a fixed size; a Vulkan/GL arena is large) */
+	enum { SPAN_BUCKETS = 8 };
+	static const char *const span_names[SPAN_BUCKETS] = {"<=16K", "<=64K", "<=256K", "<=1M", "<2M", "=2M", "<=8M", ">8M"};
+	uint64_t span_count[SPAN_BUCKETS] = {0}, span_resident[SPAN_BUCKETS] = {0}, no_access_regions = 0, no_access_bytes = 0;
+	struct {
+		uint64_t start, span, delta;
+		unsigned kind;
+	} top[3] = {{0}};
+	const size_t page_size = (size_t)getpagesize();
+	size_t offset = 0, count = 0;
+	while (offset < size) {
+		const size_t minimum = offsetof(struct kinfo_vmentry, kve_path);
+		if (size - offset < minimum) break;
+		const struct kinfo_vmentry *entry = (const void *)(entries + offset);
+		if (entry->kve_structsize < (int)minimum ||
+				(size_t)entry->kve_structsize > size - offset ||
+				entry->kve_end < entry->kve_start ||
+				count >= HOST_MEMORY_REGIONS_MAX)
+			break;
+		unsigned kind = host_memory_kind(entry, (size_t)entry->kve_structsize);
+		uint64_t span = entry->kve_end - entry->kve_start;
+		uint64_t pages = entry->kve_resident > 0 ? (uint64_t)entry->kve_resident : 0;
+		if (virtual_bytes[kind] > UINT64_MAX - span ||
+				pages > UINT64_MAX / page_size ||
+				resident_bytes[kind] > UINT64_MAX - pages * page_size)
+			break;
+		uint64_t bytes = pages * page_size;
+		virtual_bytes[kind] += span;
+		resident_bytes[kind] += bytes;
+		if (kind == 0) {
+			unsigned b = span <= (16u << 10) ? 0 : span <= (64u << 10) ? 1 : span <= (256u << 10) ? 2 :
+				span <= (1u << 20) ? 3 : span < (2u << 20) ? 4 : span == (2u << 20) ? 5 :
+				span <= (8u << 20) ? 6 : 7;
+			span_count[b]++;
+			span_resident[b] += bytes;
+			if (entry->kve_protection == 0) {
+				no_access_regions++;
+				no_access_bytes += span;
+			}
+		}
+		struct host_memory_region next = {entry->kve_start, span, bytes, entry->kve_type};
+		const struct host_memory_region *old = bsearch(&next, host_memory_previous,
+				host_memory_previous_count, sizeof(host_memory_previous[0]),
+				host_memory_compare_region);
+		uint64_t delta = bytes;
+		if (old && old->type == entry->kve_type && bytes >= old->resident)
+			delta -= old->resident;
+		else if (old && old->type == entry->kve_type)
+			delta = 0;
+		if (host_memory_previous_count && delta > top[2].delta) {
+			unsigned rank = delta > top[0].delta ? 0 : delta > top[1].delta ? 1 : 2;
+			for (unsigned i = 2; i > rank; --i) top[i] = top[i - 1];
+			top[rank].start = next.start;
+			top[rank].span = span;
+			top[rank].delta = delta;
+			top[rank].kind = kind;
+		}
+		host_memory_current[count++] = next;
+		offset += entry->kve_structsize;
+	}
+	free(entries);
+	if (offset != size) {
+		host_memory_previous_count = 0;
+		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d regions=%zu offset=%zu size=%zu",
+				count == HOST_MEMORY_REGIONS_MAX ? E2BIG : EPROTO, count, offset, size);
+		return;
+	}
+	memcpy(host_memory_previous, host_memory_current, count * sizeof(host_memory_previous[0]));
+	host_memory_previous_count = count;
+	qsort(host_memory_previous, count, sizeof(host_memory_previous[0]),
+			host_memory_compare_region);
+	{
+		char line[400];
+		size_t at = 0;
+		for (unsigned i = 0; i < SPAN_BUCKETS && at < sizeof(line); i++)
+			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s:%llu/%lluMiB", span_names[i],
+				(unsigned long long)span_count[i], (unsigned long long)(span_resident[i] >> 20));
+		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-spans (regions/resident)%s no_access=%llu/%lluKiB",
+			line, (unsigned long long)no_access_regions, (unsigned long long)(no_access_bytes >> 10));
+	}
+	wlr_log(WLR_INFO, "host-memory: own-vmmap status=0 regions=%zu page_size=%zu default_virtual=%llu default_resident=%llu shm_virtual=%llu shm_resident=%llu direct_virtual=%llu direct_resident=%llu file_virtual=%llu file_resident=%llu other_virtual=%llu other_resident=%llu",
+			count, page_size,
+			(unsigned long long)virtual_bytes[0], (unsigned long long)resident_bytes[0],
+			(unsigned long long)virtual_bytes[1], (unsigned long long)resident_bytes[1],
+			(unsigned long long)virtual_bytes[2], (unsigned long long)resident_bytes[2],
+			(unsigned long long)virtual_bytes[3], (unsigned long long)resident_bytes[3],
+			(unsigned long long)virtual_bytes[4], (unsigned long long)resident_bytes[4]);
+	for (unsigned i = 0; i < 3 && top[i].delta; ++i)
+		wlr_log(WLR_INFO, "host-memory: own-vmmap growth rank=%u start=0x%llx end=0x%llx kind=%s resident_delta=%llu virtual_span=%llu",
+				i + 1, (unsigned long long)top[i].start,
+				(unsigned long long)(top[i].start + top[i].span), kinds[top[i].kind],
+				(unsigned long long)top[i].delta, (unsigned long long)top[i].span);
+}
+#endif
+
+static void host_memory_tick(void) {
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	struct timespec now = {0};
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
+	const uint64_t ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+	/* The compositor's ru_maxrss is a high-water mark. Only after it reaches
+	 * the pressure threshold do we query current RSS for this PID; both the
+	 * syscall and logging run on this worker, never the Wayland event loop. */
+	if (!host_rss_last_ns || ns - host_rss_last_ns >= 1000000000ull) {
+		host_rss_last_ns = ns;
+		struct rusage peak = {0};
+		if (getrusage(RUSAGE_SELF, &peak) == 0 &&
+				peak.ru_maxrss >= 1536L * 1024L) {
+			const pid_t pid = getpid();
+			struct kinfo_proc proc = {0};
+			size_t size = 0;
+			const int rc = host_kinfo_proc(pid, &proc, &size);
+			const size_t min_size = offsetof(struct kinfo_proc, ki_rssize) +
+					sizeof(proc.ki_rssize);
+			if (rc == 0 && size >= min_size && proc.ki_structsize >= (int)min_size &&
+					proc.ki_pid == pid && proc.ki_rssize >= 0) {
+				const uint64_t current_kb = (uint64_t)proc.ki_rssize *
+						(uint64_t)getpagesize() / 1024u;
+				if (current_kb >= 1536u * 1024u)
+					wlr_log(WLR_INFO, "host-memory: own-rss pid=%d current_kb=%llu peak_kb=%lld pages=%lld source=kern.proc.pid",
+							pid, (unsigned long long)current_kb,
+							(long long)peak.ru_maxrss, (long long)proc.ki_rssize);
+			} else if (!host_rss_error_last_ns ||
+					ns - host_rss_error_last_ns >= 15000000000ull) {
+				host_rss_error_last_ns = ns;
+				wlr_log(WLR_INFO, "host-memory: own-rss status=%d pid=%d returned=%zu structsize=%d observed_pid=%d",
+						rc ? errno : EPROTO, pid, size,
+						proc.ki_structsize, proc.ki_pid);
+			}
+		}
+	}
+	if (host_memory_last_ns && ns - host_memory_last_ns < 15000000000ull)
+		return;
+	host_memory_last_ns = ns;
+	host_memory_sample();
+#endif
+}
+
 static bool ledger_window_expired(struct timespec now, struct timespec started) {
 	return now.tv_sec - started.tv_sec > 4 ||
 		(now.tv_sec - started.tv_sec == 4 && now.tv_nsec >= started.tv_nsec);
@@ -988,6 +1272,12 @@ static void guest_ledger_follow(void) {
 void ps5wl_session_poll_core_state(void);
 static void *guest_diag_run(void *data) {
 	(void)data;
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	/* Establish own-PID VMMAP baseline on this worker before guest BOOT.
+	 * If this first map fails, pre-baseline tracked allocations remain
+	 * bounded and the next diagnostics tick may establish the baseline. */
+	host_memory_tick();
+#endif
 	pthread_mutex_lock(&guest_diag.mutex);
 	guest_diag.initial_sample_complete = true;
 	pthread_cond_broadcast(&guest_diag.ready);
@@ -1021,6 +1311,7 @@ static void *guest_diag_run(void *data) {
 			else
 				ps5wl_session_log_poll();
 			ps5wl_session_poll_core_state();
+			host_memory_tick();
 		}
 		pthread_mutex_lock(&guest_diag.mutex);
 		guest_diag.busy = false;
@@ -1455,6 +1746,38 @@ static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
+	/* BOOT reserves the guest frame table INSIDE the blocking syscall, so
+	 * pre-BOOT MAP always returns ENXIO. Run QUERY -> one-frame selftest ->
+	 * QUIESCE_ARM on another thread concurrently with BOOT. The core waits
+	 * for gpud GET_PARAM(0x10A1) BEFORE exposing virgl to the guest; there
+	 * is never a software-GL fallback or a preflight on the main loop. */
+	bool rammap_started = false;
+	if (ps5wl_session_virgl_enabled()) {
+		uint64_t guest_ram_bytes = 0;
+		int preflight_rc = ps5wl_session_guest_ram_bytes(
+			(unsigned)(donation.total >> 20), &guest_ram_bytes);
+		if (!preflight_rc)
+			preflight_rc = ps5wl_session_rammap_begin(guest_ram_bytes);
+		if (!preflight_rc) {
+			/* 2D (dumb) scanouts: SDK views of the donated pages. A refusal
+			 * leaves 0x10A4 at 1 (3D only): 2D shows no output, never a copy. */
+			int dumb_rc = ps5wl_session_dumb_begin(&donation, guest_ram_bytes);
+			if (dumb_rc)
+				wlr_log(WLR_ERROR, "session: 2D scanout windows unavailable rc=%d; 2D clients show no output", dumb_rc);
+		}
+		if (preflight_rc) {
+			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight could not start rc=%d; refusing guest BOOT",
+				preflight_rc);
+			return preflight_rc;
+		}
+		rammap_started = true;
+	}
+#else
+	/* No donated guest pages means no in-place virgl backing. */
+	if (ps5wl_session_virgl_enabled()) return -EOPNOTSUPP;
+	bool rammap_started = false;
+#endif
 	ps5_guest_clock_set_origin(0);
 	/* Arm on the diagnostics worker before the BOOT syscall can emit its
 	 * first ledger line. This worker already owns the LOG_READ cursor. */
@@ -1468,18 +1791,18 @@ static int ps5_boot(void *ctx) {
 	wlr_log(WLR_INFO, "session: BOOT begin%s",
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 			" with donated RAM");
-	{
-		/* 2D (dumb) scanouts are shown in place: the GPU host maps SDK views of the donated pages for the GPU (ram_window.c). A refusal leaves 2D clients without
-		 * output, never with a copy. */
-		const int window_rc = ps5wl_ram_window_begin(&donation);
-		if (window_rc)
-			wlr_log(WLR_ERROR, "session: 2D scanout windows unavailable rc=%d; 2D clients show no output", window_rc);
-	}
 	int rc = ps5wl_session_boot_core((unsigned)(donation.total >> 20));
 #else
 			" without donation");
 	int rc = ps5wl_session_boot_core(0);
 #endif
+	if (rammap_started) {
+		int preflight_rc = ps5wl_session_rammap_finish(rc != 0);
+		if (preflight_rc && !rc) rc = preflight_rc;
+		if (preflight_rc)
+			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight failed rc=%d BOOT_rc=%d",
+				preflight_rc, rc);
+	}
 	/* The recipe also performs BRIDGE ADD after BOOT. The follower was
 	 * already active throughout that gap; wake it for an immediate read. */
 	pthread_mutex_lock(&guest_diag.mutex);

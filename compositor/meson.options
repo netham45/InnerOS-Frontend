@@ -18,6 +18,8 @@ option('core_abi_dir', type: 'string', value: '',
   description: 'PS5 session: directory with lkl_core_abi.h and lkl_bridge_abi.h (core/include of the lkl-kernel tree)')
 option('session_boot_c', type: 'string', value: '',
   description: 'PS5 session: C file defining ps5wl_session_boot_core() (the core owner BOOT recipe)')
+option('rammap_c', type: 'string', value: '',
+  description: 'PS5 session: ps5wl_rammap.c from the same sealed core stage as core_abi_dir; fail closed without it')
 option('donate_mib', type: 'integer', value: 0, min: 0, max: 16384,
   description: 'PS5 session: donate this many MiB of app direct memory before BOOT (KLEAVES below 1 GiB, aligned WB-switched DMAP for GiB extents; max 16 aligned 1 GiB extents; 0 = domain-0 bring-up RAM)')
 option('donate_extent_mib', type: 'integer', value: 16, min: 2, max: 1024,
@@ -45,4 +47,4 @@ option('zc_trace', type: 'boolean', value: false,
 option('display_pipe', type: 'boolean', value: false,
        description: 'Opt-in guest present -> done -> flip latency instrumentation of the compositor share (per-frame stage stamps keyed by the zero-copy present seq, log2-us histograms, a 32-frame ring, shm route, guest cursor legs, main-loop figures), printed as `display-pipe ...` lines every 15 s; compiled out by default')
 option('radv_debug', type: 'string', value: '',
-  description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (the embedded vrend/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')
+  description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (gpud/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')

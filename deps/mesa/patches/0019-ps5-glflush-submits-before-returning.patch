@@ -1,0 +1,16 @@
+--- a/src/mesa/main/context.c	2026-11-23 14:04:44.880674521 -0700
++++ b/src/mesa/main/context.c	2026-11-23 14:04:44.895074519 -0700
+@@ -1616,7 +1616,12 @@
+ void
+ _mesa_flush(struct gl_context *ctx)
+ {
+-   bool async = !ctx->Shared->HasExternallySharedImages;
++   /* PS5 (gpud runs every guest GL context in one share group on one VkQueue): glFlush must have handed the batch to the driver's
++    * submission queue before it returns. With the threaded context the async flush only queues the flush for the context's driver
++    * thread, which submits after it has recorded the whole batch, so another context that flushes later but has little to record
++    * (Xorg's blit of a game's buffer) reaches vkQueueSubmit first and reads the buffer before the writer's draws ran: one corrupted
++    * frame. The non-async flush syncs the driver thread and calls the driver flush on this thread: submission order = flush order. */
++   const bool async = false;
+    FLUSH_VERTICES(ctx, 0, 0);
+ 
+    st_glFlush(ctx, async ? PIPE_FLUSH_ASYNC : 0);

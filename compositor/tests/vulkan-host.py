@@ -52,7 +52,7 @@ with trampolines.open('w') as output:
 env['PKG_CONFIG_LIBDIR'] = f'{OUT}/sysroot/lib/pkgconfig:' + env['PKG_CONFIG_LIBDIR']
 flags = subprocess.check_output(['pkg-config', '--static', '--cflags', '--libs', 'wlroots-0.20'], env=env, text=True)
 run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefined',
-    '-DWLR_USE_UNSTABLE',
+    '-DWLR_USE_UNSTABLE', '-I' + str(ROOT / 'gpu-server/include'),
     '-I' + str(src / 'include'),
     ROOT / 'compositor/tests/vulkan-host.c', trampolines,
     '-o', OUT / 'vulkan-host', *shlex.split(flags), '-ldl', '-lm',

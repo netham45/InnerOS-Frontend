@@ -1,7 +1,7 @@
 /*
  * The Linux guest session owned by this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).
  *
- * ps5wl starts the compositor, the GPU host (stock virglrenderer) and PulseAudio, then attaches to the core, optionally donates guest RAM, boots the
+ * ps5wl starts the compositor, gpud and PulseAudio, then attaches to the core, optionally donates guest RAM, boots the
  * guest and presents it.  The guest's lifetime is this process's lifetime, so leaving the compositor means ending the guest:
  *
  *   Quit:   power button -> wait (bounded) for the guest to stop -> HALT what is left -> RAM_RETURN -> DETACH -> done

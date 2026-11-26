@@ -69,6 +69,7 @@
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
 #include "kernel_copy_sync.h"
+int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #endif
 #include <wlr/render/vulkan.h>
 #include "ps5wl_vulkan.h"
@@ -76,7 +77,7 @@
 #include "flight.h"
 #include "ps5wl-keymap.h"
 #if !PS5WL_VIDEOOUT_ONLY
-#include "gpu_host.h"
+#include <ps5wl_gpud.h>
 #endif
 #else
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
@@ -1989,13 +1990,33 @@ static void payload_log(enum wlr_log_importance importance, const char *fmt, va_
 	ps5log("%s", line);
 }
 #if !PS5WL_VIDEOOUT_ONLY
-static void stop_gpu_host(void) {
-	/* The core's HALT already ran ops->shutdown; this joins whatever a skipped or refused shutdown left. The main loop is no longer
-	 * sending heartbeats during the drain. */
+#ifdef PS5WL_PS5
+/* wlr_linux_dmabuf_v1_create_host_memory() callback: the guest's GPU work on this object must be finished before its pages are read. */
+static int ps5_dmabuf_wait_idle(int fd, void *data) {
+	PS5WL_MARK_CALLBACK("dmabuf_wait_idle");
+	(void)data;
+	int result = ps5wl_gpud_wait_resource_idle(fd, 200);
+	return result == -ETIMEDOUT ? -1 : 0;   /* not a gpud resource (EBADF is a bad descriptor, not a failure of the wait) */
+}
+#endif
+static bool gpud_started;
+static void stop_gpu_daemon(void) {
+	if (!gpud_started) return;
+	gpud_started = false;
+	/* The main loop is no longer sending heartbeats during the bounded drain. */
 	ps5_safety_grace(8000);
-	ps5log("gpu host stop begin");
-	ps5wl_gpu_host_stop();
-	ps5log("gpu host stop end");
+	ps5log("gpud stop begin deadline_ms=5000");
+	int result = ps5wl_gpud_stop(5000);
+	ps5log("gpud stop end rc=%d%s", result,
+		result == -EBUSY ? "; retaining live GPU worker mappings until native app exit" : "");
+	if (result == -EBUSY) {
+		/* The renderer may still own imported scanout pages. Let the native
+		 * app-manager exit reclaim them; never tear down wlroots/VideoOut
+		 * while a gpud worker can still dereference them. */
+		ps5log("gpud drain refused: skipping live GPU/VideoOut resource teardown; native exit");
+		ps5log_flush_wait(250);
+		ps5_process_exit(1);
+	}
 }
 #endif
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -2076,12 +2097,12 @@ static void virtual_pointer_created(struct wl_listener *listener, void *data) {
 static void destroy_backend(struct wlr_backend *backend) {
 	ps5wl_audio_stop();
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
-	stop_gpu_host();
+	stop_gpu_daemon();
 #endif
 	wlr_backend_destroy(backend);
 }
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
-/* The installed native compositor and the GPU host (stock virglrenderer) share one process. Set the cache
+/* The installed native compositor and gpud share one process. Set the cache
  * path before either RADV or Zink is loaded, never in the Linux guest. Mesa's
  * PS5 winsys has a fallback outside our app tree when this variable is unset.
  * The cache is Mesa's database type with ONE part: a single index file and a
@@ -2171,7 +2192,7 @@ static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
-	/* Persistent flight recorder (common/ps5log/flight.h): every line of this process, the guest core and the drained core ring is also kept in one fixed
+	/* Persistent flight recorder (common/ps5log/flight.h): every line of this process, gpud and the drained core ring is also kept in one fixed
 	 * 16 MiB ring file, so a console hang no longer takes the log with it.  Decode: tools/flight-decode.py /data/ps5wl/log/flight.bin */
 	(void)mkdir("/data/ps5wl/log", 0755);
 	const int flight_rc = ps5log_flight_start("/data/ps5wl/log/flight.bin", 0);
@@ -2195,6 +2216,20 @@ static int compositor_main(int argc, char *argv[]) {
 		ps5log("RADV_DEBUG=%s (build knob GPU_RADV_DEBUG)", PS5WL_RADV_DEBUG);
 	}
 #endif
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY && PS5WL_TEST_SECONDS > 0
+	int64_t pool = sceKernelGetDirectMemorySize(), first = -1;
+	size_t available = 0;
+	int pool_rc = pool > 0 ?
+			sceKernelAvailableDirectMemorySize(0, pool, 0x4000, &first, &available) : -1;
+	/* Hardware validation refuses a title with old allocations still owned. */
+	ps5log("foreground direct memory pool %lld bytes, available %lld bytes rc=%d",
+			(long long)pool, pool_rc == 0 ? (long long)available : -1LL, pool_rc);
+	if (pool_rc != 0 || pool <= 0 || available != (uint64_t)pool) {
+		ps5log("foreground direct memory not fully available; refusing guest startup before attach");
+		ps5log_flush_wait(500);
+		return 1;
+	}
+#endif
 	ps5log_flush_wait(500);
 	wlr_log_init(WLR_INFO, payload_log);
 	ps5log("wlroots logger initialized");
@@ -2207,7 +2242,7 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 	ps5log("native Mesa GLthread disabled (mesa_glthread=false)");
-	/* No gallium threaded context (u_threaded_context) for the vrend Zink contexts.  It removes a crash class: all five R45b compositor SIGSEGVs
+	/* No gallium threaded context (u_threaded_context) for gpud's Zink contexts.  It removes a crash class: all five R45b compositor SIGSEGVs
 	 * were in Zink under the threaded context's tc_batch_execute (zink_resource_memory_barrier / zink_update_barriers,
 	 * zink_resource_image_barrier_general, zink_blit, transfer_unmap).  vrend binds a context and fences every request, which drains the
 	 * threaded context anyway (tc_flush -> _tc_sync -> tc_batch_execute), so it buys little overlap here.  It is NOT the fix for the heap
@@ -2303,6 +2338,9 @@ static int compositor_main(int argc, char *argv[]) {
 	}
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	ps5_safety_grace(30000);
+	int gpu_result = ps5wl_gpud_start(NULL);
+	gpud_started = gpu_result == 0;
+	ps5log("gpud start result=%d; renderer selected separately", gpu_result);
 #endif
 #ifdef PS5WL_PS5
 	{
@@ -2383,13 +2421,18 @@ static int compositor_main(int argc, char *argv[]) {
 
 	/* A Linux guest (LKL) draws with Venus and presents through zwp_linux_dmabuf_v1. Its "dma-bufs" are shared-memory objects (the guest GPU's blobs, plan 3.11),
 	 * this compositor has no DRM device, and a renderer that can import DMA-BUF already got the stock global above: offer the global without one. The buffers
-	 * are read like wl_shm pixels. main_device is the number a
+	 * are read like wl_shm pixels; on the PS5 each read first waits for the GPU work the guest submitted (they share the process). main_device is the number a
 	 * Linux guest gives its first render node (makedev(226, 128) in Linux's encoding), only reported to clients. */
 	if (wlr_renderer_get_drm_fd(server.renderer) < 0 && !getenv("PS5WL_NO_LINUX_DMABUF")) {
 		const struct wlr_drm_format_set *pixels =
 			wlr_renderer_get_texture_formats(server.renderer, WLR_BUFFER_CAP_DATA_PTR);
 		struct wlr_linux_dmabuf_v1 *dmabuf = pixels == NULL ? NULL :
-			wlr_linux_dmabuf_v1_create_host_memory(server.wl_display, 4, (dev_t)0xE280, pixels, NULL, NULL);
+			wlr_linux_dmabuf_v1_create_host_memory(server.wl_display, 4, (dev_t)0xE280, pixels,
+#ifdef PS5WL_PS5
+				ps5_dmabuf_wait_idle, NULL);
+#else
+				NULL, NULL);
+#endif
 		if (dmabuf == NULL) {
 			wlr_log(WLR_ERROR, "linux-dmabuf (host memory) unavailable");
 		}
@@ -2476,7 +2519,7 @@ static int compositor_main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
 	/* A private import of the already-rendered RADV image, not the old
 	 * readback/SHM presenter. No unvalidated guest physical address is mapped:
-	 * the core names the window and the descriptor is checked structurally. */
+	 * gpud must vouch for the descriptor and retain its export first. */
 	server.zc_scanout = ps5_zc_scanout_create(server.wl_display,
 		server.backend, server.renderer, server.scene);
 	if (server.zc_scanout == NULL) {
@@ -2628,7 +2671,20 @@ setenv("WAYLAND_DISPLAY", socket, true);
 		_exit(127);
 	}
 #endif
-	/* The guest session (compositor, GPU host and PulseAudio are up, so the guest's devices can connect).  No ops configured =
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
+	/* Probe after the native GPU and VideoOut are ready, but before any core
+	 * attach/donation/BOOT. A stock guest must not fall back to llvmpipe. */
+	if (ps5wl_session_virgl_enabled()) {
+		int virgl_rc = gpu_result ? gpu_result : ps5wl_gpud_require_virgl();
+		if (virgl_rc) {
+			ps5log("fatal: hardware GL preflight failed rc=%d; refusing guest BOOT", virgl_rc);
+			exit_status = 1;
+			goto native_virgl_refusal;
+		}
+		ps5log("hardware GL preflight passed; RAMMAP self-test and HALT quiesce run after donation, before guest BOOT");
+	}
+#endif
+	/* The guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect).  No ops configured =
 	 * a plain compositor. */
 	const struct ps5wl_session_ops *session_ops = ps5wl_session_ops_default();
 	if (session_ops != NULL) {
@@ -2722,6 +2778,14 @@ setenv("WAYLAND_DISPLAY", socket, true);
 #ifdef PS5WL_PS5
 	ps5log("wl_display_run returned; guest/core teardown pending; wl_display_terminate calls seen=%u%s", atomic_load(&terminate_calls),
 		atomic_load(&terminate_calls) ? "" : " (NONE: display->run was cleared without a wrapped terminate call)");
+#endif
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY
+	goto native_virgl_continue;
+native_virgl_refusal:
+	/* The session was never created, attached, or BOOTed. Use the normal
+	 * VideoOut/gpud teardown path, not an early process exit. */
+	ps5log_flush_wait(1000);
+native_virgl_continue:
 #endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (server.session_start_job != NULL) {
@@ -2823,7 +2887,7 @@ setenv("WAYLAND_DISPLAY", socket, true);
 #endif
 	wlr_renderer_destroy(server.renderer);
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
-	stop_gpu_host();
+	stop_gpu_daemon();
 #endif
 #ifdef PS5WL_PS5
 	ps5_renderer_finish();
@@ -2857,7 +2921,7 @@ int main(int argc, char *argv[]) {
 	int status = compositor_main(argc, argv);
 #ifdef PS5WL_PS5
 #if !PS5WL_VIDEOOUT_ONLY
-	stop_gpu_host();
+	stop_gpu_daemon();
 #endif
 	/* BigApps require SDL's SystemServiceLoadExec("exit") lifecycle request. */
 	ps5log_flush_wait(1000);

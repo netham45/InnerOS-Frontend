@@ -54,15 +54,27 @@ def prepare(driver='radv'):
     patches = sorted(recipe.glob('*.patch')) + sorted((ROOT / 'deps/mesa/patches').glob('*.patch'))
     syncfd_files = ([ROOT / 'deps/mesa/ps5_syncfd.c',
                      ROOT / 'deps/mesa/ps5_syncfd.h'] if driver == 'radv' else [])
+    if driver == 'venus':
+        patches += sorted((ROOT / 'deps/mesa/venus-patches').glob('*.patch'))
     digest = hashlib.sha256(fetch('mesa').read_bytes() +
                             b''.join(p.read_bytes() for p in patches + syncfd_files)).hexdigest()
-    destination = BASE / 'sources' / PINS['mesa']['source_dir']
+    suffix = '-venus' if driver == 'venus' else ''
+    destination = BASE / 'sources' / (PINS['mesa']['source_dir'] + suffix)
     stamp = destination / '.ps5wl-mesa-source'
     if not stamp.exists() or stamp.read_text() != digest:
         if destination.exists():
             shutil.rmtree(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination = source('mesa')
+        if suffix:
+            with tarfile.open(fetch('mesa')) as tar:
+                members = tar.getmembers()
+                for member in members:
+                    member.name = member.name.replace(PINS['mesa']['source_dir'], destination.name, 1)
+                    if member.issym() or member.islnk():
+                        member.linkname = member.linkname.replace(PINS['mesa']['source_dir'], destination.name, 1)
+                tar.extractall(destination.parent, members=members, filter='data')
+        else:
+            destination = source('mesa')
         for patch in patches:
             run(['patch', '--batch', '-p1', '-i', patch], cwd=destination)
         for file in syncfd_files:
@@ -114,7 +126,7 @@ def configure(name, src, options, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('target', choices=['tools', 'host', 'host-model', 'ps5', 'prepare', 'headers-ps5'])
-    parser.add_argument('--driver', choices=['radv', 'lavapipe'], default='radv')
+    parser.add_argument('--driver', choices=['radv', 'venus', 'lavapipe'], default='radv')
     args = parser.parse_args()
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
         raise SystemExit('Run through env/run deps/mesa/build.sh TARGET')
@@ -122,15 +134,17 @@ def main():
         run(['python3', ROOT / 'deps/mesa/lavapipe.py', args.target])
         return
     src, digest = prepare(args.driver)
+    if args.target == 'ps5' and args.driver == 'radv':
+        # Zink's scanout-bind images (patch 0014) resolve the scanout hint and RADV's memory query at runtime.
+        options_scanout = '-DPS5WL_PS5_SCANOUT=1'
+    else:
+        options_scanout = None
     if args.target == 'prepare':
         return
     if args.target == 'headers-ps5':
         install_ps5_headers(src, ROOT / 'build/ps5/sysroot')
         return
     env = os.environ.copy()
-    # A caller's inherited environment must not opt production into wrapping.
-    env.pop('PS5WL_MESA_ALLOC_DSO_WRAP', None)
-    env.pop('PS5WL_MESA_ALLOC_DSO_WRAP_NAMES', None)
     env.setdefault('CC', 'clang')
     env.setdefault('CXX', 'clang++')
     common = ['-Dgallium-drivers=', '-Dplatforms=', '-Dglx=disabled', '-Degl=disabled',
@@ -148,7 +162,7 @@ def main():
     target = 'host' if args.target == 'host-model' else args.target
     dependencies = ROOT / 'build' / target / 'sysroot'
     prefix = (BASE / 'host-model/sysroot' if args.target == 'host-model' else
-              dependencies)
+              ROOT / 'build' / target / 'venus' if args.driver == 'venus' else dependencies)
     env.update(PKG_CONFIG_PATH='', PKG_CONFIG_DIR='', PKG_CONFIG_LIBDIR=os.pathsep.join(
         [str(dependencies / 'lib/pkgconfig'), str(dependencies / 'share/pkgconfig')]))
     env.pop('PKG_CONFIG_SYSROOT_DIR', None)
@@ -180,39 +194,43 @@ def main():
         # supplies LD_LIBRARY_PATH=/data/ps5wl; no guest setting is needed.
         options += ['-Dc_link_args=-Wl,-rpath,/data/ps5wl',
                     '-Dcpp_link_args=-Wl,-rpath,/data/ps5wl']
-        # The console needs the host virgl OpenGL renderer through Mesa
-        # Zink on this same RADV, not a software rasterizer. Mesa's
-        # surfaceless EGL platform is added automatically when EGL is
-        # enabled; it is not a selectable -Dplatforms value.
-        # libgbm (patch 0028 builds the library with -Dgbm=disabled, i.e. without the EGL drm platform): stock virglrenderer's EGL platform
-        # (deps/virglrenderer, platforms=['egl']) is only enabled by meson with epoxy EGL AND gbm. No DRM node exists on the console:
-        # virgl_gbm_init(-1) yields NULL at runtime and vrend falls through to surfaceless EGL.
-        replaced = ('-Dgallium-drivers=', '-Dplatforms=', '-Degl=',
-                    '-Dopengl=', '-Dgles1=', '-Dgles2=')
-        options = [x for x in options
-                   if not isinstance(x, str) or not x.startswith(replaced)]
-        options += ['-Dgallium-drivers=zink', '-Dplatforms=',
-                    '-Degl-native-platform=surfaceless', '-Degl=enabled',
-                    '-Dopengl=true', '-Dgles1=enabled', '-Dgles2=enabled',
-                    '-Dvulkan-drivers=amd', '-Dradv-winsys=ps5',
-                    '-Dradv-build-id=' + digest[:40]]
+        if args.driver == 'venus':
+            options += ['-Dvulkan-drivers=virtio', '-Dvenus-ps5=true']
+        else:
+            # The console needs the host virgl OpenGL renderer through Mesa
+            # Zink on this same RADV, not a software rasterizer. Mesa's
+            # surfaceless EGL platform is added automatically when EGL is
+            # enabled; it is not a selectable -Dplatforms value.
+            replaced = ('-Dgallium-drivers=', '-Dplatforms=', '-Degl=',
+                        '-Dopengl=', '-Dgles1=', '-Dgles2=')
+            options = [x for x in options
+                       if not isinstance(x, str) or not x.startswith(replaced)]
+            options += ['-Dgallium-drivers=zink', '-Dplatforms=',
+                        '-Degl-native-platform=surfaceless', '-Degl=enabled',
+                        '-Dopengl=true', '-Dgles1=enabled', '-Dgles2=enabled',
+                        '-Dvulkan-drivers=amd', '-Dradv-winsys=ps5',
+                        '-Dradv-build-id=' + digest[:40]]
+            options = [x for x in options if not isinstance(x, str) or
+                       not x.startswith(('-Dc_args=', '-Dcpp_args='))]
+            options += ['-Dc_args=' + options_scanout,
+                        '-Dcpp_args=-I' + str(dependencies / 'include') + ' ' + options_scanout]
     else:
-        drivers = 'swrast'
+        drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
     name = ('host-model' if args.target == 'host-model' else
-            target)
+            target + '-venus' if args.driver == 'venus' else target)
     binary = configure(name, src, options, env)
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':
         install_ps5_headers(src, prefix)
-        # Exported GL interop API is needed by the in-process virglrenderer.
+        # Exported GL interop API is needed by the in-process virgl producer.
         if args.driver == 'radv':
             shutil.copyfile(src / 'include/GL/mesa_glinterop.h',
                             prefix / 'include/GL/mesa_glinterop.h')
         # The console SDK's default libdir is libdata, while every other
         # cross dependency looks in lib/pkgconfig. Relocate all installed
-        # Mesa metadata, not just Vulkan: the in-process virglrenderer needs real EGL and GL here.
+        # Mesa metadata, not just Vulkan: gpud needs real EGL and GL here.
         metadata_dir = prefix / 'libdata/pkgconfig'
         pkgconfig = prefix / 'lib/pkgconfig'
         pkgconfig.mkdir(parents=True, exist_ok=True)

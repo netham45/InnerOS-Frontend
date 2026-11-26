@@ -1,7 +1,6 @@
 --- a/meson.build
 +++ b/meson.build
-@@ -372,6 +372,9 @@ with_vdrm = [
- 
+@@ -372,4 +372,7 @@
  # The PS5 console: no DRM, zink on RADV, which is the console's libvulkan.
  with_ps5_zink = with_gallium_zink and get_option('vulkan-drivers').contains('amd') and get_option('radv-winsys') == 'ps5' and host_machine.system() != 'linux'
 +if with_ps5_zink
@@ -9,13 +8,13 @@
 +endif
  
  with_dri = false
- if with_gallium and (system_has_kms_drm or (with_gallium_zink and (freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')) or with_ps5_zink)
 --- a/src/util/disk_cache_os.c
 +++ b/src/util/disk_cache_os.c
-@@ -1158,7 +1158,24 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+@@ -1158,7 +1158,24 @@
         */
        int ret = posix_fallocate(fd, 0, size);
        if (ret != 0) {
+-         if (ret == EOPNOTSUPP) {
 +#ifdef PS5WL_PS5_DISK_CACHE
 +         /* Sony's /data file service may reject posix_fallocate even when
 +          * ftruncate and MAP_SHARED work. The default upstream branch only
@@ -32,12 +31,12 @@
 +            fprintf(stderr, "Mesa PS5 cache index: posix_fallocate unsupported rc=%d errno=%d; trying ftruncate size=%zu\n",
 +                    ret, errno, size);
 +#else
-          if (ret == EOPNOTSUPP) {
++         if (ret == EOPNOTSUPP) {
 +#endif
              if (ftruncate(fd, size) == -1)
                 goto path_fail;
           } else {
-@@ -1192,8 +1209,13 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+@@ -1192,6 +1209,11 @@
      */
     cache->index_mmap = mmap(NULL, size, PROT_READ | PROT_WRITE,
                              MAP_SHARED, fd, 0);
@@ -50,5 +49,3 @@
        goto path_fail;
 +   }
     cache->index_mmap_size = size;
- 
-    cache->size = (p_atomic_uint64_t *) cache->index_mmap;

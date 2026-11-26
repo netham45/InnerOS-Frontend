@@ -4,7 +4,7 @@ PS5 R4s4ra B2: after RADV refused shader BOs, a failed library creation left VK_
 radv_CreateGraphicsPipelines dereferenced it (SIGSEGV at 0x118).  Here lavapipe stands in for RADV and failpipe.c (a libvulkan.so.1 shim) fails a burst
 of 5 consecutive library creations out of every 14 with VK_ERROR_OUT_OF_DEVICE_MEMORY (zink retries OOM 5 times, so a burst is a real failure).
 usage: env/run python3 deps/mesa/tests/zink-gpl-library-failure.py OLD_SYSROOT NEW_SYSROOT   (zink sysroots: build/conformance/mesa-zink/sysroot layout;
-OLD = without 0024, NEW = with it).  Expect: OLD loses the GPU host at least once (Crash), NEW never does and logs 'ZINK: no pipeline for this state'.
+OLD = without 0024, NEW = with it).  Expect: OLD loses the gpud at least once (Crash), NEW never does and logs 'ZINK: no pipeline for this state'.
 """
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -37,7 +37,7 @@ def one(sysroot, tmp, label, lib):
     out = tmp / label
     try:
         old_argv = sys.argv
-        sys.argv = ['run.py', 'gles-GPU host', 'gles3', '--inplace', '--filter', FILTER, '--jobs', '1', '--batch', '40', '--timeout', '120', '--out', str(out)]
+        sys.argv = ['run.py', 'gles-gpud', 'gles3', '--inplace', '--filter', FILTER, '--jobs', '1', '--batch', '40', '--timeout', '120', '--out', str(out)]
         try:
             run.main()
         except SystemExit:
@@ -45,7 +45,7 @@ def one(sysroot, tmp, label, lib):
         sys.argv = old_argv
     finally:
         run.server_env = orig
-    log = (out / 'w0/GPU host.log').read_text(errors='replace')
+    log = (out / 'w0/gpud.log').read_text(errors='replace')
     summary = (out / 'summary.txt').read_text() if (out / 'summary.txt').exists() else ''
     crashes = int(summary.split('Crash=')[1].split()[0]) if 'Crash=' in summary else 0
     return crashes, log.count('ZINK: no pipeline for this state'), log.count('injected')

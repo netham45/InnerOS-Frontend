@@ -4,7 +4,6 @@
 The live lkl-kernel worktree is deliberately not a source of build headers.
 Usage: stage-core-abi.py ABI_SEAL_JSON TARGET_BLOB STAGED_ABI_DIR
        stage-core-abi.py --verify-staged STAGED_ABI_DIR EXPECTED_BLOB_SHA256
-       stage-core-abi.py --verify-gpu-ops STAGED_ABI_DIR HOST_OPS_HEADER
 """
 import hashlib
 import json
@@ -45,20 +44,6 @@ def verify_staged(output_name, expected_blob_sha):
           f'core={hashes[HEADERS[0]]} bridge={hashes[HEADERS[1]]}')
 
 
-def gpu_ops_block(text):
-    """The struct lkl_gpu_host_ops section: from its banner to the layout assert."""
-    start = text.index('/* ---- the GPU host')
-    end_marker = '"gpu host ops layout");\n'
-    return text[start:text.index(end_marker, start) + len(end_marker)]
-
-
-def verify_gpu_ops(staged_name, header_name):
-    core = gpu_ops_block((Path(staged_name) / 'lkl_core_abi.h').read_text())
-    if core not in Path(header_name).read_text():
-        raise ValueError(f'{header_name} does not carry the sealed core ABI struct lkl_gpu_host_ops byte for byte')
-    print(f'PS5 gpu host ops ABI VERIFIED {header_name}')
-
-
 def stage(receipt_name, target_name, output_name):
     receipt = Path(receipt_name).resolve(strict=True)
     target = Path(target_name).resolve(strict=True)
@@ -97,12 +82,10 @@ def stage(receipt_name, target_name, output_name):
 
 if __name__ == '__main__':
     try:
-        if len(sys.argv) == 4 and sys.argv[1] not in ('--verify-staged', '--verify-gpu-ops'):
+        if len(sys.argv) == 4 and sys.argv[1] != '--verify-staged':
             stage(*sys.argv[1:])
         elif len(sys.argv) == 4 and sys.argv[1] == '--verify-staged':
             verify_staged(*sys.argv[2:])
-        elif len(sys.argv) == 4 and sys.argv[1] == '--verify-gpu-ops':
-            verify_gpu_ops(*sys.argv[2:])
         else:
             raise ValueError(__doc__)
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:

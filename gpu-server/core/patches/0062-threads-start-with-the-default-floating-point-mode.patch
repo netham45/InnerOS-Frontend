@@ -1,0 +1,31 @@
+--- a/src/mesa/compat/c11/threads_posix.h
++++ b/src/mesa/compat/c11/threads_posix.h
+@@ -26,6 +26,11 @@
+  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  * DEALINGS IN THE SOFTWARE.
+  */
++#if defined(__x86_64__) || defined(__i386__)
++#include <xmmintrin.h>
++#endif
++/* Optional thread-accounting hook (gpu-server/core/gpud_threads.c, linked into gpud; absent elsewhere). */
++extern void ps5wl_thread_event(int started, void *func) __attribute__((weak));
+ #include <stdlib.h>
+ #ifndef assert
+ #include <assert.h>
+@@ -84,7 +89,15 @@
+ {
+     struct impl_thrd_param pack = *((struct impl_thrd_param *)p);
+     free(p);
+-    return (void*)(intptr_t)pack.func(pack.arg);
++#if defined(__x86_64__) || defined(__i386__)
++    /* A thread starts with the default floating-point environment (the PS5 hands a new thread flush-to-zero/denormals-are-zero: Venus ring
++     * workers compile Vulkan pipelines, and constant folding must not turn fp32 denormal constants into zero). */
++    _mm_setcsr(0x1f80);
++#endif
++    if (ps5wl_thread_event) ps5wl_thread_event(1, (void *)(uintptr_t)pack.func);
++    void *result = (void*)(intptr_t)pack.func(pack.arg);
++    if (ps5wl_thread_event) ps5wl_thread_event(0, (void *)(uintptr_t)pack.func);
++    return result;
+ }
+ 
+ 
