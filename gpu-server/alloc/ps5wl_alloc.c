@@ -175,6 +175,57 @@ void ps5wl_alloc_get_stats(struct ps5wl_alloc_stats *out) {
 	out->misrouted = atomic_load_explicit(&n_misrouted, memory_order_relaxed);
 }
 
+/* mimalloc prints its statistics in pieces; whole lines are collected here and the memory ones handed out. */
+struct mi_lines {
+	void (*emit)(const char *line, void *arg);
+	void *arg;
+	char line[256];
+	size_t used;
+};
+
+static void mi_line_done(struct mi_lines *m) {
+	static const char *const keep[] = { "reserved", "committed", "touched", "segments", "arenas", "mmaps", "commits" };
+	m->line[m->used] = '\0';
+	m->used = 0;
+	const char *s = m->line;
+	while (*s == ' ')
+		s++;
+	const char *colon = strchr(s, ':');
+	if (!colon)
+		return;
+	for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
+		if ((size_t)(colon - s) != strlen(keep[i]) || strncmp(s, keep[i], (size_t)(colon - s)))
+			continue;
+		char out[256];   /* runs of blanks squeezed to one */
+		size_t n = 0;
+		for (const char *c = s; *c && n + 1 < sizeof(out); c++)
+			if (*c != ' ' || (n && out[n - 1] != ' '))
+				out[n++] = *c;
+		out[n] = '\0';
+		m->emit(out, m->arg);
+		return;
+	}
+}
+
+static void mi_line_out(const char *msg, void *arg) {
+	struct mi_lines *m = arg;
+	for (; *msg; msg++) {
+		if (*msg == '\n')
+			mi_line_done(m);
+		else if (m->used + 1 < sizeof(m->line))
+			m->line[m->used++] = *msg;
+	}
+}
+
+void ps5wl_alloc_mi_stats(void (*emit)(const char *line, void *arg), void *arg) {
+	if (!is_ready())
+		return;
+	struct mi_lines m = { .emit = emit, .arg = arg, .used = 0 };
+	mi_stats_print_out(mi_line_out, &m);
+	if (m.used)
+		mi_line_done(&m);
+}
+
 void *ps5wl_malloc(size_t size) {
 	if (LIKELY(size <= PS5WL_ALLOC_MAX_SERVED)) {
 		if (ready_or_init()) {

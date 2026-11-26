@@ -34,6 +34,18 @@ enum ps5wl_pmem_site {
     PS5WL_PMEM_SITES
 };
 
+/* Steps of gpud_core_blob (RESOURCE_CREATE_BLOB of a Venus context) timed under the knob: waiting for the Venus core lock, the
+ * resource-record calloc, the host quota reservation (guest SHM blobs only), vkr_renderer_create_resource (vkr's own lookups, its malloc
+ * and the export), and publishing the record under cb_lock. R57 had two blobs that held the core lock 15.5 s and 24 s with 2.8 ms of CPU. */
+enum ps5wl_pmem_blob_step {
+    PS5WL_PMEM_BLOB_LOCK_WAIT,
+    PS5WL_PMEM_BLOB_ALLOC,
+    PS5WL_PMEM_BLOB_RESERVE,
+    PS5WL_PMEM_BLOB_VKR,
+    PS5WL_PMEM_BLOB_PUBLISH,
+    PS5WL_PMEM_BLOB_STEPS
+};
+
 #if PS5WL_GPUD_PMEM_STATS
 void ps5wl_pmem_op(unsigned site, size_t bytes);
 void ps5wl_pmem_heap_alloc(unsigned site, size_t bytes);
@@ -43,6 +55,11 @@ struct ps5wl_pmem_site_counts {
     uint64_t ops, big, req_bytes, heap_allocs, heap_frees, live, live_bytes, peak_bytes;
 };
 void ps5wl_pmem_site_counts(unsigned site, struct ps5wl_pmem_site_counts *out);
+/* One timed blob: per-step and total wall time in ns. Counts, step sums and the slowest blob of the interval (with its steps), reported and
+ * reset by ps5wl_pmem_report as "gpud pmem blob ...". */
+void ps5wl_pmem_blob(uint32_t ctx, const uint64_t step_ns[PS5WL_PMEM_BLOB_STEPS], uint64_t total_ns);
+/* Read the counters (tests): blobs timed, of them total >= 100 ms. */
+void ps5wl_pmem_blob_counts(uint64_t *blobs, uint64_t *slow);
 void ps5wl_pmem_report(void (*log)(const char *fmt, ...));
 #define PS5WL_PMEM_OP(site, bytes) ps5wl_pmem_op((site), (bytes))
 #define PS5WL_PMEM_HEAP_ALLOC(site, bytes) ps5wl_pmem_heap_alloc((site), (bytes))

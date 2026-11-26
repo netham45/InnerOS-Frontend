@@ -1209,8 +1209,14 @@ The layer makes the EXECUTABLE's malloc family independent of that allocator on 
 - Knobs: meson `process_alloc` / `process_alloc_arena_mib` (compositor), `PS5WL_PROCESS_ALLOC=true`,
   `PS5WL_PROCESS_ALLOC_ARENA_MIB`, launcher `make ps5wl-install-desktop.elf PROCESS_ALLOC=1 [PROCESS_ALLOC_ARENA_MIB=n]`. Combines with
   the census (`alloc_census`/`alloc_site_profile`): then the census wrappers (`alloc_site.c`) are the executable's only heap wrap and
-  serve from the layer, and `malloc_usable_size` is wrapped to ask the layer. Not enabled in any installer. mimalloc hands the arena out in 32 MiB blocks and every
+  serve from the layer, and `malloc_usable_size` is wrapped to ask the layer. Enabled only in diagnostic installers (A6, A7). mimalloc hands the arena out in 32 MiB blocks and every
   allocating thread owns at least one: size the arena for (threads + live large blocks) * 32 MiB; overflow only falls back to libc.
+- Census (with the census on): `census: process-alloc-mimalloc <label>: ...` repeats mimalloc's own `reserved`, `committed` (peak, total,
+  freed, current: arena bytes made accessible), `touched`, `segments`, `arenas`, `mmaps` and `commits` (commit calls) lines every 15 s
+  (`ps5wl_alloc_mi_stats`; `ps5wl-alloc-correct` checks the lines, a mutant that drops `committed` fails it).
+- R57 (A6, 4 GiB arena at 0x1000000000): no heap growth (libc heap 62 MB), but two Venus `RESOURCE_CREATE_BLOB`s held the core lock
+  15.5 s and 24 s with 2.8 ms CPU and the console stopped at ~387 s guest uptime with `flexible_estimate` 4.66 GB from the first sample
+  (R45/R53 stopped near 1.8 GB, much later). A7 therefore sizes the arena to R53's live heap (1.39 GB): 1536 MiB.
 
 ### Host verification (`gpu-server/tests/ps5wl-alloc*.c`, meson option `mimalloc_source`)
 `meson setup build/gpud/host-alloc gpu-server -Dvkr_source=<virgl src> -Dmimalloc_source=build/host/sources/mimalloc-2.1.7 --buildtype=release`
@@ -1404,6 +1410,12 @@ Host proof (all executed): `conformance/census_test.py` (exact-count fixture ove
 wrapper object, 11 mutants killed); `conformance/census_gpud_test.py` (real gpud under the canvas-style load with `conformance/pmem.py --census`: unmutated census growth
 0.00 MiB over the 8,000-transfer window and census live heap within 10 % of glibc's own in-use figure; the mutant that leaks the per-request buffer shows +5.7 MiB and its top
 site resolves to `payload_get`). `tools/census-readout.py` reads the host `census.log` and the console log alike.
+
+`gpud pmem blob n=… slow_ge100ms=… sum_us[lock_wait alloc reserve vkr publish] interval_max_us=… ctx=… steps_us[…]` (same knob, every report): `gpud_core_blob`
+(Venus `RESOURCE_CREATE_BLOB`) timed by step: waiting for the Venus core lock, the record calloc, the host quota reservation (guest SHM blobs), `vkr_renderer_create_resource`,
+publishing under `cb_lock`; totals since start and the slowest blob of the interval with its steps (reset per report). R57 had blobs that held the core lock 15.5 s/24 s
+inside the blob call with 2.8 ms CPU; the line names the step. Host proof (`gpu-server/tests/blob-timing.py GPUD_HOST_INPLACE` on a `tests/pmem-build.sh` gpud): 5 blobs give `n=5`; a mutant without
+the record gives `n=0`; a mutant sleeping 150 ms before vkr reports `slow_ge100ms=5` and `vkr=150070` us with every other step 0.
 
 ## P-MEM: the per-draw growth, the threaded context, cross-thread frees and descriptor 2 (2026-11-25)
 

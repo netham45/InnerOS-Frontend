@@ -1066,6 +1066,13 @@ static void host_vmcensus_emit(void *ctx, const char *line) {
 }
 #endif
 
+#if PS5WL_ALLOC_CENSUS && PS5WL_PROCESS_ALLOC
+static void census_mi_line(const char *line, void *arg) {
+	(void)arg;
+	wlr_log(WLR_INFO, "census: process-alloc-mimalloc %s", line);
+}
+#endif
+
 static void host_memory_sample(void) {
 #if PS5WL_ALLOC_SITE_PROFILE
 	/* Stop before benchmarks: Runner waits for this one-time native marker
@@ -1119,6 +1126,8 @@ static void host_memory_sample(void) {
 		wlr_log(WLR_INFO, "census: process-alloc state=%d arena=%zu MiB base=%#lx fallback_size=%lu fallback_exhausted=%lu fallback_init=%lu misrouted=%lu",
 				st.state, st.arena_bytes >> 20, (unsigned long)st.arena_base, st.fallback_size, st.fallback_exhausted, st.fallback_init,
 				st.misrouted);
+		/* mimalloc's own counters: committed current/peak = arena bytes made accessible (mprotect), commits = commit calls */
+		ps5wl_alloc_mi_stats(census_mi_line, NULL);
 	}
 #endif
 	{   /* The console's page pool (vm.stats.vm): free pages falling toward zero while this process grows means the whole console runs out of memory,

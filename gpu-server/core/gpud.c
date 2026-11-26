@@ -3,6 +3,7 @@
 #include "gpud_core.h"
 #include "gpud_limits.h"
 #include "ps5wl_gpu_budget.h"
+#include "ps5wl_pmem.h"
 #include <inttypes.h>
 #include <stdatomic.h>
 #include "../vtest/vtest.h"
@@ -395,6 +396,20 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
     bool ok = vkr_renderer_submit_fence(ctx, flags, ring, fence);
     core_unlock(); return ok;
 }
+#if PS5WL_GPUD_PMEM_STATS
+static uint64_t blob_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+/* BLOB_MARK starts a step, BLOB_STEP(i) adds the time since the mark to step i (see enum ps5wl_pmem_blob_step). */
+#define BLOB_MARK() (blob_mark = blob_now_ns())
+#define BLOB_STEP(i) (blob_step[(i)] += blob_now_ns() - blob_mark)
+#else
+#define BLOB_MARK() ((void)0)
+#define BLOB_STEP(i) ((void)0)
+#endif
 int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
                    uint32_t flags, uint32_t *map_info,
                    uint64_t *pool_handle, uint64_t *pool_offset)
@@ -407,7 +422,13 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     int fd = -1;
     uint64_t direct_handle = 0, direct_offset = 0;
     const char *failure = "missing-context/duplicate-resource/stopping";
+#if PS5WL_GPUD_PMEM_STATS
+    uint64_t blob_step[PS5WL_PMEM_BLOB_STEPS] = { 0 };
+    const uint64_t blob_start = blob_now_ns();
+    uint64_t blob_mark = blob_start;
+#endif
     core_lock("blob");
+    BLOB_STEP(PS5WL_PMEM_BLOB_LOCK_WAIT);
     struct context *c = contexts;
     while (c && c->id != ctx) c = c->next;
     struct resource *entry = c ? c->resources : NULL;
@@ -415,14 +436,20 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
     bool ok = false;
     if (!c || entry || atomic_load(&stopping)) goto out;
     failure = "resource-record";
+    BLOB_MARK();
     entry = calloc(1, sizeof(*entry));
+    BLOB_STEP(PS5WL_PMEM_BLOB_ALLOC);
     if (!entry) goto out;
     failure = "host-quota";
+    BLOB_MARK();
     if (!blob && !gpud_memory_reserve(ctx, true, size)) { free(entry); goto out; }
+    BLOB_STEP(PS5WL_PMEM_BLOB_RESERVE);
     failure = "vkr-resource-create";
+    BLOB_MARK();
     ok = vkr_renderer_create_resource(ctx, res, blob, size, flags, &type, &fd, map_info, &info,
                                       pool_handle ? &direct_handle : NULL,
                                       pool_offset ? &direct_offset : NULL);
+    BLOB_STEP(PS5WL_PMEM_BLOB_VKR);
     if (ok && type != VIRGL_RESOURCE_FD_SHM
 #ifdef PS5WL_PS5
         && !(type == VIRGL_RESOURCE_FD_DMEM && direct_handle && !(direct_offset & 16383) &&
@@ -441,6 +468,7 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
         if (!blob) gpud_memory_release(ctx, true, size);
         free(entry);
     } else {
+        BLOB_MARK();
         entry->id = res; entry->blob = blob;
         entry->shm_bytes = entry->mapped_shm_bytes = blob ? 0 : size;
         entry->budget_bytes = blob ? 0 : size;       /* a guest SHM blob is flexible memory */
@@ -449,9 +477,13 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
         memory_totals.owned_shm_mapped += entry->mapped_shm_bytes;
         gpud_memory_peaks_locked();
         pthread_mutex_unlock(&cb_lock);
+        BLOB_STEP(PS5WL_PMEM_BLOB_PUBLISH);
     }
 out:
     core_unlock();
+#if PS5WL_GPUD_PMEM_STATS
+    ps5wl_pmem_blob(ctx, blob_step, blob_now_ns() - blob_start);
+#endif
     if (!ok) {
 #ifdef PS5WL_PS5
         ps5log("gpud Venus blob refuse ctx=%u res=%u blob=%llu size=%llu flags=0x%x stage=%s",
@@ -473,6 +505,8 @@ out:
     if (pool_offset) *pool_offset = 0;
     return fd;
 }
+#undef BLOB_MARK
+#undef BLOB_STEP
 int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
 {
     if (fd < 0) return EINVAL;

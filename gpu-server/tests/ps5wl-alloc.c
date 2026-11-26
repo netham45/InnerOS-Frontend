@@ -339,6 +339,25 @@ static void test_threads(void) {
 	CHECK(st.misrouted == 0);
 }
 
+/* ps5wl_alloc_mi_stats: the census gets mimalloc's reserved/committed/commits lines, labels first, blanks squeezed */
+struct mi_seen { int reserved, committed, commits, other; };
+static void mi_seen_line(const char *line, void *arg) {
+	struct mi_seen *s = arg;
+	if (!strncmp(line, "reserved: ", 10)) s->reserved++;
+	else if (!strncmp(line, "committed: ", 11)) s->committed++;
+	else if (!strncmp(line, "commits: ", 9)) s->commits++;
+	else if (strncmp(line, "touched: ", 9) && strncmp(line, "segments: ", 10) && strncmp(line, "arenas: ", 8) &&
+	         strncmp(line, "mmaps: ", 7)) s->other++;
+	if (strstr(line, "  ")) s->other++;
+	printf("mi-stats: %s\n", line);
+}
+
+static void test_mi_stats(void) {
+	struct mi_seen s = { 0 };
+	ps5wl_alloc_mi_stats(mi_seen_line, &s);
+	CHECK(s.reserved == 1 && s.committed == 1 && s.commits == 1 && s.other == 0);
+}
+
 static int run_correct(void) {
 	struct ps5wl_alloc_stats st;
 	ps5wl_alloc_get_stats(&st);
@@ -355,6 +374,7 @@ static int run_correct(void) {
 	test_realloc();
 	test_foreign();
 	test_threads();
+	test_mi_stats();
 	ps5wl_alloc_get_stats(&st);
 	CHECK(st.misrouted == 0);
 	CHECK(st.fallback_exhausted == 0);

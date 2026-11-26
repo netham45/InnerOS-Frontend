@@ -65,6 +65,10 @@ int ps5wl_alloc_configure(size_t arena_bytes);
 /* 1 when p lies in the arena (i.e. was returned by this layer's arena). */
 int ps5wl_alloc_owns(const void *p);
 void ps5wl_alloc_get_stats(struct ps5wl_alloc_stats *out);
+/* Cold path (the census tick): mimalloc's own memory statistics, one call of emit per line of its stats report whose label is reserved,
+ * committed (current = arena bytes made accessible; mimalloc never decommits here), touched, segments, arenas, mmaps or commits (commit
+ * calls = mprotect of arena ranges), blanks squeezed. Nothing before the arena is ready. */
+void ps5wl_alloc_mi_stats(void (*emit)(const char *line, void *arg), void *arg);
 
 void *ps5wl_malloc(size_t size);
 void *ps5wl_calloc(size_t count, size_t size);

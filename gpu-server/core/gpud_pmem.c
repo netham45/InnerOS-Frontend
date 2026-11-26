@@ -7,6 +7,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +70,64 @@ void ps5wl_pmem_site_counts(unsigned site, struct ps5wl_pmem_site_counts *out)
     out->live = atomic_load_explicit(&s->live, RELAXED);
     out->live_bytes = atomic_load_explicit(&s->live_bytes, RELAXED);
     out->peak_bytes = atomic_load_explicit(&s->peak_bytes, RELAXED);
+}
+
+/* gpud_core_blob timing: totals since start, the slowest blob since the last report. One mutex per blob (tens per second at most). */
+static const char *const blob_step_names[PS5WL_PMEM_BLOB_STEPS] = { "lock_wait", "alloc", "reserve", "vkr", "publish" };
+static pthread_mutex_t blob_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t blob_n, blob_slow, blob_step_sum[PS5WL_PMEM_BLOB_STEPS];
+static uint64_t blob_max_total, blob_max_step[PS5WL_PMEM_BLOB_STEPS];
+static uint32_t blob_max_ctx;
+
+void ps5wl_pmem_blob(uint32_t ctx, const uint64_t step_ns[PS5WL_PMEM_BLOB_STEPS], uint64_t total_ns)
+{
+    pthread_mutex_lock(&blob_mu);
+    blob_n++;
+    if (total_ns >= 100000000u)
+        blob_slow++;
+    for (unsigned i = 0; i < PS5WL_PMEM_BLOB_STEPS; i++)
+        blob_step_sum[i] += step_ns[i];
+    if (total_ns > blob_max_total) {
+        blob_max_total = total_ns;
+        blob_max_ctx = ctx;
+        memcpy(blob_max_step, step_ns, sizeof(blob_max_step));
+    }
+    pthread_mutex_unlock(&blob_mu);
+}
+
+void ps5wl_pmem_blob_counts(uint64_t *blobs, uint64_t *slow)
+{
+    pthread_mutex_lock(&blob_mu);
+    *blobs = blob_n;
+    *slow = blob_slow;
+    pthread_mutex_unlock(&blob_mu);
+}
+
+static void report_blob(void (*log)(const char *fmt, ...))
+{
+    uint64_t n, slow, sum[PS5WL_PMEM_BLOB_STEPS], max_total, max_step[PS5WL_PMEM_BLOB_STEPS];
+    uint32_t max_ctx;
+    pthread_mutex_lock(&blob_mu);
+    n = blob_n;
+    slow = blob_slow;
+    memcpy(sum, blob_step_sum, sizeof(sum));
+    max_total = blob_max_total;
+    max_ctx = blob_max_ctx;
+    memcpy(max_step, blob_max_step, sizeof(max_step));
+    blob_max_total = 0;
+    blob_max_ctx = 0;
+    memset(blob_max_step, 0, sizeof(blob_max_step));
+    pthread_mutex_unlock(&blob_mu);
+    char sums[160], steps[160];
+    size_t a = 0, b = 0;
+    for (unsigned i = 0; i < PS5WL_PMEM_BLOB_STEPS; i++) {
+        a += (size_t)snprintf(sums + a, sizeof(sums) - a, "%s%s=%llu", i ? " " : "", blob_step_names[i],
+                              (unsigned long long)(sum[i] / 1000));
+        b += (size_t)snprintf(steps + b, sizeof(steps) - b, "%s%s=%llu", i ? " " : "", blob_step_names[i],
+                              (unsigned long long)(max_step[i] / 1000));
+    }
+    log("gpud pmem blob n=%llu slow_ge100ms=%llu sum_us[%s] interval_max_us=%llu ctx=%u steps_us[%s]", (unsigned long long)n,
+        (unsigned long long)slow, sums, (unsigned long long)(max_total / 1000), max_ctx, steps);
 }
 
 /* The process's address-space map: entries, and of the anonymous ones those up to 256 KiB (the never-returned class of R43t). */
@@ -183,6 +242,7 @@ void ps5wl_pmem_report(void (*log)(const char *fmt, ...))
             (unsigned long long)r.cs_chunk_live_bytes, (unsigned long long)r.cs_spare_bytes);
     }
     report_budget(log);
+    report_blob(log);
     struct vm_counts v;
     vm_count(&v);
     log("gpud pmem vm_map status=%d entries=%llu anon=%llu anon_bytes=%llu anon_le256k=%llu anon_le256k_bytes=%llu",
