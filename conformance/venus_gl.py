@@ -59,16 +59,23 @@ def main():
                 p = subprocess.run([str(WORK / 'drawstorm'), mode, str(frames), str(draws)], env=env, capture_output=True, text=True,
                                    timeout=1200)
                 secs = time.monotonic() - t0
-                after = pmem.sample(server.proc.pid)
+                time.sleep(0.3)
+                died = server.proc.poll()
                 renderer = next((l for l in p.stdout.split('\n') if l.startswith('drawstorm renderer=')), 'no renderer line')
                 done = any(l.startswith('drawstorm done') for l in p.stdout.split('\n'))
-                good = p.returncode == 0 and done and (setup != 'zink-venus' or 'zink' in renderer.lower())
+                good = died is None and p.returncode == 0 and done and (setup != 'zink-venus' or 'zink' in renderer.lower())
                 ok &= good
-                grow = (after['rss_kib'] - before['rss_kib']) * 1024
-                per = f' server RSS {grow / 2**20:+.1f} MiB = {grow / frames:.0f} B/program' if mode == 'keep' else ''
+                per = ''
+                if died is not None:
+                    per = f' GPUD DIED (exit {died})'
+                elif mode == 'keep':
+                    grow = (pmem.sample(server.proc.pid)['rss_kib'] - before['rss_kib']) * 1024
+                    per = f' server RSS {grow / 2**20:+.1f} MiB = {grow / frames:.0f} B/program'
                 print(f'{setup} {mode}: rc={p.returncode} {secs:.1f} s{per} {renderer[:110]} {"OK" if good else "FAIL"}', flush=True)
                 if not good:
                     print('   stderr:', p.stderr.strip()[-800:])
+                if died is not None:
+                    break
         finally:
             server.stop()
     print(f'VENUS_GL_RESULT {"PASS" if ok else "FAIL"}')

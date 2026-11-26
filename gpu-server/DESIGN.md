@@ -411,10 +411,20 @@ charge is released only when that resource is unreferenced. Reusing a guest
 Vulkan object ID cannot overwrite an earlier retained resource's charge.
 Actual Vulkan fd-export call sites are counted in the shutdown log.
 
-Every sync wait owns a fresh pipe pair. Callback signalling and timeout handling
-write at most one byte, retaining the server read end until after the write so
-a dead client cannot raise SIGPIPE in the compositor. Asynchronous fence
-callbacks do not hold the shared core registry lock across front-end code.
+A sync wait's fd is readable ONLY when its points are reached: Venus' vtest renderer (`sync_wait_poll`) reads "readable" as
+VK_SUCCESS, "not readable" as VK_TIMEOUT and a hang-up without data as VK_ERROR_DEVICE_LOST.  Until 2026-11-25 gpud also wrote the byte
+when a wait timed out, so every unready `vkGetFenceStatus`/`vkWaitSemaphores` poll of every Venus app answered "signalled": Zink over Venus
+then reset command pools that lavapipe's queue thread was still walking (SIGSEGV in `lvp_execute_cmd_buffer` after ~20 submits; the
+default-off vkr instrumentation `GPUD_VKR_CMDBUF_CHECK` counted vkResetCommandPool on command buffers still pending on the host, with
+no host-side guest wait in between), and any Venus app that polls could free or rewrite memory the GPU still used.  Now: a zero-timeout
+wait that is not ready gets the read end of one per-connection pipe that is never written and never closed while the connection lives
+(no pipe or waiting entry per poll); a finite wait owns a fresh pipe pair, is written at most once and only when ready, and after its
+deadline keeps its write end open (unwritten) until its points are reached, so the guest's own poll sees VK_TIMEOUT, never a hang-up, even
+if the guest thread starts that poll late; only while more than `EXPIRED_WAIT_KEEP` (256) expired entries exist are those older than
+`EXPIRED_WAIT_GRACE_MS` (30 s) past their deadline closed.  The server keeps its
+read end until after the write so a dead client cannot raise SIGPIPE in the compositor.  Host proof: `tests/vtest-sync-wait-timeout.py`
+(pre-fix build and two mutants fail it) and `conformance/venus_gl.py` (Zink over Venus survives; pre-fix gpud dies with SIGSEGV).
+Asynchronous fence callbacks do not hold the shared core registry lock across front-end code.
 Shutdown disconnects both front ends and shares one caller-specified drain
 deadline; timeout returns -EBUSY without finalizing vkr or freeing live mappings.
 

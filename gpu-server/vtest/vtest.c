@@ -364,6 +364,11 @@ static void gpud_submit_pc_end(struct gpud_submit_pc_slot *slot,
 #ifndef PS5WL_GPUD_SUBMIT_PC_PROFILE_TEST
 
 #define LIMIT 4096u
+/* An unsignalled SYNC_WAIT past its deadline keeps its pipe (never written) until its points are reached; only while more than
+ * EXPIRED_WAIT_KEEP such entries exist are those older than EXPIRED_WAIT_GRACE_MS past their deadline closed (check_waits): the guest
+ * polls its copy for the same timeout and must see "not readable", never a hang-up, even if its thread starts that poll late. */
+#define EXPIRED_WAIT_KEEP 256u
+#define EXPIRED_WAIT_GRACE_MS 30000u
 /* Live resources of one connection. NOT tied to LIMIT (sync slots, pending fences): g44's Superposition keeps ~4000 live backed
  * resources and more; a resource is a hash entry plus a struct, no array is sized by this. */
 #define RESOURCE_LIMIT 65536u
@@ -480,6 +485,10 @@ struct client {
     struct virgl_ref *virgl_refs;
 #endif
     unsigned pending_count, waiting_count;
+    /* the read end of a pipe nobody ever writes and whose write end stays open: the answer to a zero-timeout SYNC_WAIT that is not
+     * ready (a guest's vkGetFenceStatus/vkWaitSemaphores poll), so polls cost no pipe and no waiting entry */
+    int never_fds[2];
+    bool never_open;
 #ifdef PS5WL_PS5
     struct gpud_worker_watch *watch;
 #endif
@@ -2108,6 +2117,9 @@ static void check_waits(struct client *c)
 {
     struct waiting **p = &c->waiting;
     uint64_t now = now_ms();
+    unsigned expired = 0;
+    for (const struct waiting *w = c->waiting; w; w = w->next)
+        expired += w->deadline != UINT64_MAX && now >= w->deadline;
     while (*p) {
         struct waiting *w = *p;
         bool done = !w->any;
@@ -2115,7 +2127,16 @@ static void check_waits(struct client *c)
             bool ready = c->syncs[w->points[i].id].value >= w->points[i].value;
             if (w->any) done |= ready; else done &= ready;
         }
-        if (!done && now < w->deadline) { p = &w->next; continue; }
+        /* A wait that timed out must NOT become readable: Venus' vtest renderer (sync_wait_poll) treats a readable fd as "the syncs
+         * signalled" and the guest then recycles command buffers and memory the host is still executing (Zink over Venus reset its
+         * pools under lavapipe's queue thread: SIGSEGV in lvp_execute_cmd_buffer).  So nothing is written on timeout, and the write end
+         * stays open past the deadline: a hang-up without data is VK_ERROR_DEVICE_LOST to the guest's poll, and a guest thread can start
+         * that poll late (descheduled, a console stall).  An expired entry is closed once its points are reached (written then: still the
+         * truth), or, only while more than EXPIRED_WAIT_KEEP expired entries pile up, EXPIRED_WAIT_GRACE_MS after its deadline. */
+        const bool keep = w->deadline == UINT64_MAX || now < w->deadline ||
+                          expired <= EXPIRED_WAIT_KEEP || now < w->deadline + EXPIRED_WAIT_GRACE_MS;
+        if (!done && keep) { p = &w->next; continue; }
+        if (!done) expired--;
         sync_trace_verbose("wait-ready ctx=%u points=%u complete=%u timeout=%u",
                    c->ctx, w->count, done, !done);
         for (unsigned i = 0; i < w->count; i++)
@@ -2124,8 +2145,8 @@ static void check_waits(struct client *c)
                        (unsigned long long)w->points[i].value,
                        (unsigned long long)c->syncs[w->points[i].id].value);
         /* Keep our read end until after writing, so a dead client cannot raise
-         * SIGPIPE in the compositor. Exactly one byte is ever written. */
-        {
+         * SIGPIPE in the compositor. At most one byte is ever written. */
+        if (done) {
             char byte = 1;
             ssize_t n;
             do { n = write(w->writefd, &byte, 1); } while (n < 0 && errno == EINTR);
@@ -2146,16 +2167,18 @@ static void check_waits(struct client *c)
 }
 /* An idle guest connection has no timer to service unless the explicit
  * diagnostic trace is enabled: sleep until its socket receives a command or
- * closes. Fence completions call check_waits directly; finite sync waits
- * alone arm a poll timeout at their actual deadline. */
+ * closes. Fence completions call check_waits directly; a finite sync wait arms
+ * one wake-up EXPIRED_WAIT_GRACE_MS after its deadline (the pressure rule of
+ * check_waits), never again after that. */
 static int wait_timeout(struct client *c)
 {
     int timeout = -1;
     uint64_t now = now_ms();
     pthread_mutex_lock(&c->mutex);
     for (const struct waiting *w = c->waiting; w; w = w->next) {
-        if (w->deadline == UINT64_MAX) continue;
-        uint64_t remaining = w->deadline > now ? w->deadline - now : 0;
+        if (w->deadline == UINT64_MAX || now >= w->deadline + EXPIRED_WAIT_GRACE_MS) continue;
+        const uint64_t at = w->deadline + EXPIRED_WAIT_GRACE_MS;
+        uint64_t remaining = at > now ? at - now : 0;
         if (remaining > INT_MAX) remaining = INT_MAX;
         if (timeout < 0 || remaining < (uint64_t)timeout) timeout = (int)remaining;
     }
@@ -4883,6 +4906,23 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             if (!valid_sync(c, s[0])) { ok = false; break; }
             w->points[i] = (struct point){s[0], u64(s+1)};
         }
+        bool ready = !w->any;
+        for (unsigned i = 0; ok && i < count; i++) {
+            bool point_ready = c->syncs[w->points[i].id].value >= w->points[i].value;
+            if (w->any) ready |= point_ready; else ready &= point_ready;
+        }
+        if (ok && !ready && p[1] == 0) {
+            /* a poll that is not ready: an fd that never becomes readable and never hangs up (VK_TIMEOUT in the guest) */
+            if (!c->never_open && !pipe(c->never_fds)) {
+                fcntl(c->never_fds[0], F_SETFD, FD_CLOEXEC); fcntl(c->never_fds[1], F_SETFD, FD_CLOEXEC);
+                c->never_open = true;
+            }
+            sync_trace_verbose("wait-create ctx=%u points=%u any=%u timeout_ms=0 not-ready", c->ctx, count, w->any);
+            ok = c->never_open && reply(c, cmd, NULL, 0) && send_fd(c, c->never_fds[0], w->capture_slot, true);
+            pthread_mutex_unlock(&c->mutex);
+            close(fds[0]); close(fds[1]); free(w);
+            return ok;
+        }
         if (ok) {
             /* Send before publishing: an immediate callback must not close the fd. */
             sync_trace_verbose("wait-create ctx=%u points=%u any=%u timeout_ms=%u",
@@ -5328,6 +5368,7 @@ static void *client_main(void *opaque)
     while (c->pending) { struct pending *p = c->pending; c->pending = p->next; free(p); }
     while (c->owned) { struct owned *o = c->owned; c->owned = o->next; free(o); }
     while (c->waiting) { struct waiting *w = c->waiting; c->waiting = w->next; close(w->readfd); close(w->writefd); free(w); }
+    if (c->never_open) { close(c->never_fds[0]); close(c->never_fds[1]); c->never_open = false; }
 #ifdef PS5WL_PS5
     if (record_exit)
         ps5log("gpud vtest worker exit fd=%d ctx=%u cmd=%u phase=%u phase_started_ms=%llu reason=%s detail=%d",
