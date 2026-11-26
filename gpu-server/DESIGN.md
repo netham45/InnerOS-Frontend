@@ -1511,3 +1511,15 @@ mutants "reuse ignores references" (named-sync-not-reused DIFF), "never reuse" (
 each FAIL; the build before the readiness fix fails ready-at-receipt; the pre-fix build fails context-init-twice, sync-waits and sync-churn.
 The LKL core is not exposed to either SYNC_WAIT bug: its waits are infinite and it watches the doorbell fd with kqueue, so a byte written just
 after the fd arrived still wakes it.
+dEQP-VK through Venus vs lavapipe directly (same host, `conformance/run.py`, `api` + `synchronization` + `memory` complete, `pipeline` every 20th
+case: 397,357 cases each, lists in `build/shader-freeze/deqp/`): Venus Pass 136,515 / NotSupported 260,816; direct Pass 152,252 / NotSupported
+244,943 / Fail 148. Every case that passes directly and not through Venus was rerun on the build with all fixes and investigated:
+- timeline_semaphore.wait_for_*, timeline_semaphore.wait.{all,one}_signal_from_{device,host} (6): the ready-at-receipt bug above; pass after it.
+- internally_synchronized_objects.pipeline_cache_graphics, descriptor_pool.repeated_*_long: 60 s runner timeouts under load; pass alone.
+- memory.allocation.basic.percent_1.*.count_12, copy_and_blit use_after_copy 1024x1024x2 msaa (6, ResourceError OUT_OF_HOST_MEMORY): gpud's
+  per-context host quota (512 MiB, `quota rejected ... limit=536870912`) while the heap reported is the host's; a policy, not the wire.
+- api.object_management.max_concurrent.instance (Crash): 32 instances need more than `MAX_CLIENTS` (64) connections; the client aborts on the
+  refused connect. A capacity limit; the core opens one connection per guest Venus/virgl context, so the same limit bounds the guest.
+- 17,255 NotSupported-through-Venus/Pass-direct: extensions Venus does not carry (VK_EXT_shader_object 10,122, external_semaphore_fd 2,858 (no fd
+  export by design), copy_memory_indirect, device_address_commands, maintenance8, ...). The device extension list through gpud equals the one
+  through upstream `virgl_test_server` except VK_EXT_image_drm_format_modifier (gpud only; dEQP-VK.drm_format_modifiers: 210 Pass through gpud).
