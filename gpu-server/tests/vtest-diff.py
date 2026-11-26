@@ -28,9 +28,12 @@ import run as harness  # noqa: E402
 PING, PROTOCOL_VERSION, GET_PARAM, GET_CAPSET, CONTEXT_INIT, CREATE_BLOB, RES_UNREF = 10, 11, 15, 16, 17, 18, 3
 SYNC_CREATE, SYNC_UNREF, SYNC_READ, SYNC_WRITE, SYNC_WAIT, SUBMIT2 = 19, 20, 21, 22, 23, 24
 ANY, INF = 1, 0xffffffff
-# gpud dialect, by design (see gpu-server/DESIGN.md): a refused blob is a [0, errno] reply on a live connection (the LKL core relies on it);
-# upstream drops the client.
-EXPECTED = {'blob-invalid-type'}
+# gpud dialect, by design (see gpu-server/DESIGN.md):
+# - blob-invalid-type: a refused blob is a [0, errno] reply on a live connection (the LKL core relies on it); upstream drops the client.
+# - close-with-pending: gpud's wait fds are pipes (no eventfd on the PS5), so the waits of a dropped connection hang up; upstream's eventfd stays
+#   silently pending. The client that owned them is gone; the LKL core treats a doorbell that hangs up without data as the context's loss
+#   (dev_gpu.c "event/doorbell-EOF"), never as a signal.
+EXPECTED = {'blob-invalid-type', 'close-with-pending'}
 
 
 def fd_state(fd, wait_s=0.0):
@@ -237,6 +240,42 @@ def ready_at_receipt(side):
 
 
 @guarded
+def two_clients_isolated(side):
+    """one client's sync writes never wake another client's waits, whatever ids each got"""
+    a, b = side.conn('a'), side.conn('b')
+    a.send(SYNC_CREATE, [0, 0])
+    sa, = a.recv(SYNC_CREATE, 1)
+    b.send(SYNC_CREATE, [0, 0])
+    sb, = b.recv(SYNC_CREATE, 1)
+    w = wait(b, 0, INF, [(sb, 1)])
+    a.send(SYNC_WRITE, [sa, 1, 0])
+    a.send(PING)
+    a.recv(PING, 0)
+    other = fd_state(w, 0.2)
+    b.send(SYNC_WRITE, [sb, 1, 0])
+    own = fd_state(w, 1.0)
+    os.close(w)
+    return [('woken-by-other-client', other), ('woken-by-own-write', own)]
+
+
+@guarded
+def close_with_pending(side):
+    """a client that disconnects with a pending wait and a pending submit leaves the server serving others"""
+    a = side.conn('a')
+    a.send(SYNC_CREATE, [0, 0])
+    s, = a.recv(SYNC_CREATE, 1)
+    w = wait(a, 0, INF, [(s, 5)])
+    hdr = 1 + 8
+    a.send(SUBMIT2, [1, 1, hdr, 0, hdr, 1, 0, 0, 0] + [s, 1, 0])
+    a.s.close()
+    state = fd_state(w, 1.0)                              # the server drops the waiter with the connection: a hang-up, never "signalled"
+    os.close(w)
+    time.sleep(0.2)
+    b = side.conn('b')
+    return [('orphaned-wait', state), ('server-serves-next-client', alive(b))]
+
+
+@guarded
 def fence_submit(side):
     """a SUBMIT_CMD2 with no commands and one sync point on ring 0: the point is reached once the (empty) work retires"""
     c = side.conn()
@@ -276,7 +315,8 @@ def blob_invalid_type(side):
 
 SCENARIOS = [('handshake', handshake), ('context-init-twice', context_init_twice), ('sync-values', sync_values),
              ('sync-waits', sync_waits), ('sync-churn', sync_churn), ('named-sync-not-reused', named_sync_not_reused),
-             ('ready-at-receipt', ready_at_receipt),
+             ('ready-at-receipt', ready_at_receipt), ('two-clients-isolated', two_clients_isolated),
+             ('close-with-pending', close_with_pending),
              ('sync-unref-read', sync_unref_read),
              ('fence-submit', fence_submit), ('blob', blob), ('blob-invalid-type', blob_invalid_type)]
 
