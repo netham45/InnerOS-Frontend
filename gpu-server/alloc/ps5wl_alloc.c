@@ -6,8 +6,22 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include <mimalloc.h>
+
+/* Where the arena goes. RADV's PS5 winsys (Mesa src/amd/vulkan/winsys/ps5) takes its 32-bit-address buffers from wherever the kernel places a
+ * mapping that names no address -- the window [0x200000000, 0x300000000) (radv_ps5_platform.h RADV_PS5_WINDOW_BASE/BYTES) -- and maps its
+ * device memory at fixed addresses in [0x4000000000, 0x8000000000) (RADV_PS5_REGION_BASE/BYTES). mimalloc reserves an arena over 1 GiB with no
+ * address hint, so the kernel put it in the window: R55 (A4, 4 GiB arena) had heap pointers at 0x208xxxxxx, and wlroots' Vulkan renderer and the
+ * Zink screen failed to create RADV devices. The arena is therefore reserved here, at an address hint below RADV's region and far above the
+ * window, and refused (the layer stays off, everything on libc) if the kernel puts it anywhere that overlaps either range. */
+#define ARENA_HINT ((uintptr_t)0x1000000000u)              /* 64 GiB */
+#define RADV_WINDOW_LO ((uintptr_t)0x200000000u)
+#define RADV_WINDOW_HI ((uintptr_t)0x300000000u)
+#define RADV_REGION_LO ((uintptr_t)0x4000000000u)
+#define RADV_REGION_HI ((uintptr_t)0x8000000000u)
+#define ARENA_ALIGN ((uintptr_t)32 << 20)                  /* mimalloc's segment/arena block alignment */
 
 /* Resolved by GNU ld --wrap to the libc allocator. */
 extern void *__real_malloc(size_t size);
@@ -29,6 +43,32 @@ static _Atomic size_t arena_request = (size_t)PS5WL_ALLOC_ARENA_MIB << 20;
 /* Written once by the initialising thread before the release store of ST_READY. */
 static uintptr_t arena_lo;
 static size_t arena_len;
+
+static bool overlaps(uintptr_t lo, size_t len, uintptr_t a, uintptr_t b) { return lo < b && a < lo + len; }
+
+/* Address space for the arena: PROT_NONE, committed by mimalloc (mprotect) on first use, never in RADV's ranges. NULL if refused. */
+static void *reserve_arena(size_t bytes) {
+	/* the hint is ARENA_ALIGN-aligned: a kernel that honours it gives exactly one mapping */
+	void *p = mmap((void *)ARENA_HINT, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (p == MAP_FAILED) return NULL;
+	size_t span = bytes;
+	uintptr_t raw = (uintptr_t)p;
+	if (raw & (ARENA_ALIGN - 1)) {    /* placed elsewhere, unaligned: take room to align the start */
+		munmap(p, bytes);
+		span = bytes + ARENA_ALIGN;
+		p = mmap((void *)ARENA_HINT, span, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+		if (p == MAP_FAILED) return NULL;
+		raw = (uintptr_t)p;
+	}
+	if (overlaps(raw, span, RADV_WINDOW_LO, RADV_WINDOW_HI) || overlaps(raw, span, RADV_REGION_LO, RADV_REGION_HI)) {
+		munmap(p, span);
+		return NULL;
+	}
+	const uintptr_t lo = (raw + ARENA_ALIGN - 1) & ~(ARENA_ALIGN - 1);
+	if (lo > raw) munmap(p, lo - raw);
+	if (raw + span > lo + bytes) munmap((void *)(lo + bytes), raw + span - (lo + bytes));
+	return (void *)lo;
+}
 
 static _Atomic unsigned long n_fallback_size, n_fallback_exhausted, n_fallback_init, n_misrouted;
 
@@ -60,12 +100,20 @@ static void init_arena(void) {
 
 	mi_arena_id_t id = 0;
 	size_t bytes = atomic_load_explicit(&arena_request, memory_order_relaxed);
-	/* commit=false: the arena is address space; slices are committed on first use. */
+	bytes = (bytes + ARENA_ALIGN - 1) & ~(ARENA_ALIGN - 1);
+	/* not committed: the arena is address space; slices are committed (mprotect) on first use */
+	void *start = reserve_arena(bytes);
+	if (!start) {
+		atomic_store_explicit(&state, ST_DISABLED, memory_order_release);
+		return;
+	}
+	if (!mi_manage_os_memory_ex(start, bytes, false, false, true, -1, false, &id)) {
+		munmap(start, bytes);
+		atomic_store_explicit(&state, ST_DISABLED, memory_order_release);
+		return;
+	}
 	size_t area = 0;
-	void *start = NULL;
-	if (mi_reserve_os_memory_ex(bytes, false, false, false, &id) == 0)
-		start = mi_arena_area(id, &area);
-	if (!start || !area) {
+	if (mi_arena_area(id, &area) != start || area != bytes) {
 		atomic_store_explicit(&state, ST_DISABLED, memory_order_release);
 		return;
 	}
@@ -120,6 +168,7 @@ int ps5wl_alloc_owns(const void *p) {
 void ps5wl_alloc_get_stats(struct ps5wl_alloc_stats *out) {
 	out->state = atomic_load_explicit(&state, memory_order_acquire);
 	out->arena_bytes = out->state == ST_READY ? arena_len : 0;
+	out->arena_base = out->state == ST_READY ? arena_lo : 0;
 	out->fallback_size = atomic_load_explicit(&n_fallback_size, memory_order_relaxed);
 	out->fallback_exhausted = atomic_load_explicit(&n_fallback_exhausted, memory_order_relaxed);
 	out->fallback_init = atomic_load_explicit(&n_fallback_init, memory_order_relaxed);

@@ -344,6 +344,11 @@ static int run_correct(void) {
 	ps5wl_alloc_get_stats(&st);
 	CHECK(st.state == 2);
 	CHECK(st.arena_bytes == ((size_t)PS5WL_ALLOC_ARENA_MIB << 20));
+	/* placed at the hint, never in RADV's PS5 32-bit window [0x200000000, 0x300000000) or device-memory region [0x4000000000, 0x8000000000):
+	 * a no-hint reservation landed in the window on the console (R55) and RADV could not create devices */
+	CHECK(st.arena_base == 0x1000000000u);
+	CHECK(!(st.arena_base < 0x300000000u && 0x200000000u < st.arena_base + st.arena_bytes));
+	CHECK(!(st.arena_base < 0x8000000000u && 0x4000000000u < st.arena_base + st.arena_bytes));
 	CHECK(ps5wl_alloc_configure(1 << 26) == -1);   /* too late: already initialised */
 	test_basic();
 	test_aligned();

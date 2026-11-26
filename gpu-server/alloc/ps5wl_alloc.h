@@ -30,6 +30,7 @@
 #define PS5WL_ALLOC_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,7 @@ extern "C" {
 struct ps5wl_alloc_stats {
 	int           state;               /* 0 uninitialised, 1 initialising, 2 ready, 3 disabled (init failed) */
 	size_t        arena_bytes;         /* reserved virtual size, 0 until ready */
+	uintptr_t     arena_base;          /* its address (never in RADV's PS5 window or region; see ps5wl_alloc.c), 0 until ready */
 	unsigned long fallback_size;       /* request over the served limits -> libc */
 	unsigned long fallback_exhausted;  /* arena could not serve -> libc */
 	unsigned long fallback_init;       /* served by libc while not ready */

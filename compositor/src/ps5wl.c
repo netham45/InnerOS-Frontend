@@ -99,8 +99,8 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 static void log_process_alloc(const char *when) {
 	struct ps5wl_alloc_stats st;
 	ps5wl_alloc_get_stats(&st);
-	ps5log("process allocator (%s): state=%d arena=%zu MiB fallback_size=%lu fallback_exhausted=%lu fallback_init=%lu misrouted=%lu",
-		when, st.state, st.arena_bytes >> 20, st.fallback_size, st.fallback_exhausted,
+	ps5log("process allocator (%s): state=%d arena=%zu MiB base=%#lx fallback_size=%lu fallback_exhausted=%lu fallback_init=%lu misrouted=%lu",
+		when, st.state, st.arena_bytes >> 20, (unsigned long)st.arena_base, st.fallback_size, st.fallback_exhausted,
 		st.fallback_init, st.misrouted);
 }
 #endif

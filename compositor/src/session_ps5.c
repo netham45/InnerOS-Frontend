@@ -1116,8 +1116,9 @@ static void host_memory_sample(void) {
 	{   /* the process allocator layer (gpu-server/alloc): fallback_exhausted rising = the arena is full and requests went back to libc */
 		struct ps5wl_alloc_stats st;
 		ps5wl_alloc_get_stats(&st);
-		wlr_log(WLR_INFO, "census: process-alloc state=%d arena=%zu MiB fallback_size=%lu fallback_exhausted=%lu fallback_init=%lu misrouted=%lu",
-				st.state, st.arena_bytes >> 20, st.fallback_size, st.fallback_exhausted, st.fallback_init, st.misrouted);
+		wlr_log(WLR_INFO, "census: process-alloc state=%d arena=%zu MiB base=%#lx fallback_size=%lu fallback_exhausted=%lu fallback_init=%lu misrouted=%lu",
+				st.state, st.arena_bytes >> 20, (unsigned long)st.arena_base, st.fallback_size, st.fallback_exhausted, st.fallback_init,
+				st.misrouted);
 	}
 #endif
 	{   /* The console's page pool (vm.stats.vm): free pages falling toward zero while this process grows means the whole console runs out of memory,
