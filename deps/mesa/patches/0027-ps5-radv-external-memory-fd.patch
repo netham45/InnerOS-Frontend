@@ -1,0 +1,407 @@
+PS5 RADV: VK_KHR_external_memory_fd (opaque fd). Exportable memory (an allocation with VkExportMemoryAllocateInfo; RADV leaves
+RADEON_FLAG_NO_INTERPROCESS_SHARING off) is an anonymous shared-memory object mapped in the device-memory region with GPU access;
+buffer_get_fd hands out a duplicate of it and buffer_from_fd maps one. Stock virglrenderer Venus (vkr) exports mappable memory only
+through such an fd. Fences, semaphores and dma-buf are unchanged (has_external_fd stays false).
+
+diff -r a/src/amd/vulkan/radv_formats.c b/src/amd/vulkan/radv_formats.c
+--- a/src/amd/vulkan/radv_formats.c
++++ b/src/amd/vulkan/radv_formats.c
+@@ -1201,7 +1201,7 @@ get_external_image_format_properties(struct radv_physical_device *pdev,
+          break;
+       FALLTHROUGH;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+-      if (!pdev->has_external_fd)
++      if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ? !pdev->has_external_memory_fd : !pdev->has_external_fd)
+          break;
+       flags = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+       if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
+@@ -1579,6 +1579,14 @@ radv_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
+    VkExternalMemoryHandleTypeFlags compat_flags = 0;
+    switch (pExternalBufferInfo->handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
++      if (!pdev->has_external_memory_fd)
++         break;
++      flags = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      compat_flags = export_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++      if (pdev->has_external_fd)
++         compat_flags = export_flags =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      break;
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+       if (!pdev->has_external_fd)
+          break;
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -771,7 +771,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .KHR_external_fence = true,
+       .KHR_external_fence_fd = pdev->has_external_fd,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = pdev->has_external_fd,
++      .KHR_external_memory_fd = pdev->has_external_memory_fd,
+       .KHR_external_semaphore = true,
+       .KHR_external_semaphore_fd = pdev->has_external_fd ||
+                                    (pdev->syncobj_sync_type.import_sync_file &&
+@@ -2667,6 +2667,11 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    memcpy(&pdev->info, &winsys_info.base, sizeof(pdev->info));
+    memcpy(&pdev->syncobj_sync_type, &winsys_info.syncobj_sync_type, sizeof(pdev->syncobj_sync_type));
+    pdev->has_external_fd = winsys_info.has_external_fd;
++#ifdef RADV_PS5
++   pdev->has_external_memory_fd = winsys_info.has_external_memory_fd;
++#else
++   pdev->has_external_memory_fd = winsys_info.has_external_fd;
++#endif
+ 
+    for (uint32_t p = RADEON_CTX_PRIORITY_LOW; p <= RADEON_CTX_PRIORITY_REALTIME; p++) {
+       if (winsys_info.global_priority_mask & BITFIELD_BIT(p))
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -135,6 +135,10 @@ struct radv_physical_device {
+     * (opaque fd, sync fd, dma-buf): the winsys's has_external_fd. */
+    bool has_external_fd;
+ 
++   /* Whether memory can be shared as an opaque fd (VK_KHR_external_memory_fd): has_external_fd, or on the PS5 the winsys's
++    * has_external_memory_fd (exportable memory is a shared-memory object; no dma-buf, no fence fds). */
++   bool has_external_memory_fd;
++
+    /* Whether to emulate ETC2 image support on HW without support. */
+    bool emulate_etc2;
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -6,11 +6,15 @@
+ 
+ #include "radv_ps5_winsys.h"
+ 
++#include <errno.h>
++#include <fcntl.h>
+ #include <inttypes.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
++#include "util/log.h"
+ #include "util/os_time.h"
+ #include "util/u_atomic.h"
+ 
+@@ -68,8 +72,17 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
+    if (!bo)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+-                  : !radv_ps5_memory_alloc(size, alignment, window32, &bo->memory)) {
++   /* Memory an application may export (VkExportMemoryAllocateInfo: RADV leaves RADEON_FLAG_NO_INTERPROCESS_SHARING off,
++    * radv_device_memory.c) is a shared-memory object, the opaque fd of VK_KHR_external_memory_fd. Everything else is direct memory. */
++   const bool exportable = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !window32 && !replayable;
++   if (exportable) {
++      if (!radv_ps5_memory_alloc_shared(size, alignment, &bo->memory)) {
++         mesa_loge("radv/ps5: exportable allocation size=%" PRIu64 ": %s", size, radv_ps5_memory_error());
++         free(bo);
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
++   } else if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
++                         : !radv_ps5_memory_alloc(size, alignment, window32, &bo->memory)) {
+       free(bo);
+       return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+@@ -192,25 +205,59 @@ radv_ps5_buffer_from_ptr(struct radeon_winsys *rws, void *pointer, uint64_t size
+    return VK_SUCCESS;
+ }
+ 
++/* VK_KHR_external_memory_fd import of an opaque fd: the shared-memory object radv_ps5_buffer_get_fd gave out, mapped again with GPU
++ * access. RADV closes fd once the import succeeds (the application's ownership passes to the driver), so the BO keeps a duplicate. */
+ static VkResult
+ radv_ps5_buffer_from_fd(struct radeon_winsys *rws, int fd, unsigned priority, struct radeon_winsys_bo **out_bo,
+                         uint64_t *alloc_size)
+ {
+-   (void)rws;
+-   (void)fd;
+    (void)priority;
+-   (void)alloc_size;
++   struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
+    *out_bo = NULL;
+-   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   const int own = fcntl(fd, F_DUPFD, 3);
++   if (own < 0)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   (void)fcntl(own, F_SETFD, FD_CLOEXEC);
++   struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
++   if (!bo) {
++      close(own);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   if (!radv_ps5_memory_map_shared(own, &bo->memory)) {
++      mesa_loge("radv/ps5: opaque fd import: %s", radv_ps5_memory_error());
++      close(own);
++      free(bo);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   bo->ws = ws;
++   bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
++   bo->base.size = bo->memory.bytes;
++   bo->base.is_local = false;
++   bo->base.use_global_list = true;
++   bo->base.initial_domain = RADEON_DOMAIN_GTT;
++   bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
++   p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
++   p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
++   if (alloc_size)
++      *alloc_size = bo->memory.bytes;
++   *out_bo = &bo->base;
++   return VK_SUCCESS;
+ }
+ 
++/* VK_KHR_external_memory_fd export: a new descriptor of the BO's shared-memory object. Direct memory has none. */
+ static bool
+-radv_ps5_buffer_get_fd(struct radeon_winsys *rws, struct radeon_winsys_bo *bo, int *fd)
++radv_ps5_buffer_get_fd(struct radeon_winsys *rws, struct radeon_winsys_bo *base, int *fd)
+ {
+    (void)rws;
+-   (void)bo;
+-   (void)fd;
+-   return false;
++   const struct radv_ps5_bo *const bo = radv_ps5_bo(base);
++   if (!bo || !bo->memory.shared)
++      return false;
++   const int dup_fd = fcntl(bo->memory.shm_fd, F_DUPFD, 3);
++   if (dup_fd < 0)
++      return false;
++   (void)fcntl(dup_fd, F_SETFD, FD_CLOEXEC);
++   *fd = dup_fd;
++   return true;
+ }
+ 
+ static bool
+@@ -219,9 +266,9 @@ radv_ps5_buffer_get_flags_from_fd(struct radeon_winsys *rws, int fd, enum radeon
+ {
+    (void)rws;
+    (void)fd;
+-   (void)domains;
+-   (void)flags;
+-   return false;
++   *domains = RADEON_DOMAIN_GTT;
++   *flags = 0;
++   return true;
+ }
+ 
+ static void
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -21,11 +21,13 @@
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ 
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ #if defined(__PROSPERO__)
+ #include "ps5_sce.h"
+-#include <unistd.h>
+-#else
+-#include <sys/mman.h>
+ #endif
+ 
+ /* A first-fit allocator over a range of fixed-size granules, one bit each. The
+@@ -214,6 +216,105 @@ radv_ps5_memory_error(void)
+ #define radv_ps5_memory_fail(...)                                                                  \
+    snprintf(radv_ps5_memory_error_text, sizeof(radv_ps5_memory_error_text), __VA_ARGS__)
+ 
++/* ------------------------------------------------- exportable memory */
++
++/* A new anonymous shared-memory object. The console's libc ignores *_CLOEXEC flags (probes/RESULTS.md), so close-on-exec is set
++ * with fcntl. */
++static int
++radv_ps5_shm_create(uint64_t bytes)
++{
++#if defined(__PROSPERO__) || defined(__FreeBSD__)
++   const int fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
++#else
++   const int fd = memfd_create("radv-ps5-shared", 0);
++#endif
++   if (fd < 0)
++      return -1;
++   if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || ftruncate(fd, (off_t)bytes) != 0) {
++      close(fd);
++      return -1;
++   }
++   return fd;
++}
++
++/* Maps fd's bytes in the device-memory region, at the granules taken for it, with CPU and GPU read and write. */
++static bool
++radv_ps5_shm_place(int fd, uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
++{
++   alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_LARGE_BYTES));
++   const uint32_t granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
++   const uint32_t granule = radv_ps5_granules_take(&radv_ps5_region, granules,
++                                                   (uint32_t)(alignment / RADV_PS5_LARGE_BYTES));
++   if (granule == UINT32_MAX) {
++      radv_ps5_memory_fail("no %" PRIu64 " bytes free in the device-memory region", bytes);
++      return false;
++   }
++   void *const at = (void *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
++   void *const mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   if (mapped != at) {
++      if (mapped != MAP_FAILED)
++         munmap(mapped, bytes);
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      radv_ps5_memory_fail("shared memory of %" PRIu64 " bytes not mapped at %p (errno %d)", bytes, at, errno);
++      return false;
++   }
++   if (!radv_ps5_memory_grant_gpu(at, bytes)) {
++      munmap(at, bytes);
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      radv_ps5_memory_fail("GPU access to shared memory of %" PRIu64 " bytes refused", bytes);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){
++      .cpu = at,
++      .bytes = bytes,
++      .physical = -1,
++      .granule = granule,
++      .granules = granules,
++      .shared = true,
++      .shm_fd = fd,
++   };
++   return true;
++}
++
++bool
++radv_ps5_memory_alloc_shared(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
++{
++   *out = (struct radv_ps5_memory){.physical = -1};
++   bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
++   const int fd = radv_ps5_shm_create(bytes);
++   if (fd < 0) {
++      radv_ps5_memory_fail("shared memory object of %" PRIu64 " bytes: errno %d", bytes, errno);
++      return false;
++   }
++   if (!radv_ps5_shm_place(fd, bytes, alignment, out)) {
++      close(fd);
++      return false;
++   }
++   return true;
++}
++
++bool
++radv_ps5_memory_map_shared(int fd, struct radv_ps5_memory *out)
++{
++   *out = (struct radv_ps5_memory){.physical = -1};
++   struct stat st;
++   if (fstat(fd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size % RADV_PS5_PAGE_BYTES) {
++      radv_ps5_memory_fail("descriptor %d is not exportable memory", fd);
++      return false;
++   }
++   return radv_ps5_shm_place(fd, (uint64_t)st.st_size, RADV_PS5_LARGE_BYTES, out);
++}
++
++/* radv_ps5_memory_free of shared memory: the mapping, its granules and the descriptor. */
++static void
++radv_ps5_shm_release(struct radv_ps5_memory *memory)
++{
++   munmap(memory->cpu, memory->bytes);
++   radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
++   close(memory->shm_fd);
++   *memory = (struct radv_ps5_memory){.physical = -1};
++}
++
+ #if defined(__PROSPERO__)
+ 
+ /* ------------------------------------------------------------------ console */
+@@ -656,6 +757,10 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+ {
+    if (!memory->cpu)
+       return;
++   if (memory->shared) {
++      radv_ps5_shm_release(memory);
++      return;
++   }
+    if (memory->window_replay) {
+       /* Back to a reservation, for the next capture or replay. */
+       void *at = memory->cpu;
+@@ -829,8 +934,12 @@ radv_ps5_platform_once(void)
+          munmap(window, RADV_PS5_WINDOW_BYTES);
+       return;
+    }
++   /* The region's granules place exportable memory (radv_ps5_memory_alloc_shared) at the console's addresses; nothing reserves the
++    * range here, a mapping takes its address only where it is free. */
+    radv_ps5_ready = radv_ps5_granules_init(&radv_ps5_window, RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES,
+-                                           RADV_PS5_WINDOW_GRANULE);
++                                           RADV_PS5_WINDOW_GRANULE) &&
++                    radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, RADV_PS5_REGION_BYTES,
++                                           RADV_PS5_LARGE_BYTES);
+ }
+ 
+ /* The Vulkan loader may unload the driver once its instances are gone and load
+@@ -844,6 +953,8 @@ radv_ps5_platform_unload(void)
+    munmap((void *)(uintptr_t)RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES);
+    free(radv_ps5_window.used);
+    simple_mtx_destroy(&radv_ps5_window.lock);
++   free(radv_ps5_region.used);
++   simple_mtx_destroy(&radv_ps5_region.lock);
+ }
+ 
+ bool
+@@ -998,6 +1109,10 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+ {
+    if (!memory->cpu)
+       return;
++   if (memory->shared) {
++      radv_ps5_shm_release(memory);
++      return;
++   }
+    if (radv_ps5_window_contains((uint64_t)(uintptr_t)memory->cpu, memory->bytes)) {
+       /* Back to reserved, and zero when it is handed out again. */
+       mmap(memory->cpu, memory->bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -48,6 +48,10 @@ struct radv_ps5_memory {
+    uint32_t granule;
+    uint32_t granules;
+    bool window_replay;
++   /* An exportable allocation (VK_KHR_external_memory_fd): a shared-memory object mapped here with GPU access. shm_fd is its
++    * descriptor, valid only when shared. */
++   bool shared;
++   int shm_fd;
+ };
+ 
+ /* Initialises AGC once per process (sceAgcInit). */
+@@ -67,6 +71,11 @@ bool radv_ps5_platform_runs_gpu(void);
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
++/* Exportable memory (VK_KHR_external_memory_fd, opaque fd): an anonymous shared-memory object, mapped in the device-memory region
++ * with CPU and GPU read and write. The descriptor stays with the memory (out->shm_fd); radv_ps5_memory_free unmaps and closes it. */
++bool radv_ps5_memory_alloc_shared(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out);
++/* Maps a descriptor from radv_ps5_memory_alloc_shared (of this or another device) the same way; out owns fd on success. */
++bool radv_ps5_memory_map_shared(int fd, struct radv_ps5_memory *out);
+ /* Memory for capture and replay. A capture outside the window goes at the
+  * top of the device-memory region, away from everything else; a replay goes
+  * at replay_va exactly or not at all (in the window, where the kernel places
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -481,8 +481,10 @@ radv_ps5_winsys_query_info(uint64_t debug_flags, struct radeon_winsys_info *info
+     * priorities an application may always have, both run there. A priority is
+     * a scheduling hint, and with one queue there is nothing to order. */
+    info->global_priority_mask = BITFIELD_BIT(RADEON_CTX_PRIORITY_LOW) | BITFIELD_BIT(RADEON_CTX_PRIORITY_MEDIUM);
+-   /* GPU memory and the queue's syncs have no file descriptor to share. */
++   /* The queue's syncs have no file descriptor to share (sync fds go through ps5_syncfd). Exportable memory is a shared-memory
++    * object: VK_KHR_external_memory_fd with opaque fds (radv_ps5_buffer_get_fd / _from_fd). No dma-buf. */
+    info->has_external_fd = false;
++   info->has_external_memory_fd = true;
+    return VK_SUCCESS;
+ }
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+@@ -19,6 +19,8 @@ struct radeon_winsys_info {
+    /* Memory, semaphores and fences can be shared as file descriptors
+     * (opaque fd, sync fd, dma-buf). */
+    bool has_external_fd;
++   /* Memory alone can be shared as an opaque fd (VK_KHR_external_memory_fd): exportable memory is a shared-memory object. */
++   bool has_external_memory_fd;
+ };
+ 
+ /* The console's GPU: a GFX10.3 shader core addressed the way the console's

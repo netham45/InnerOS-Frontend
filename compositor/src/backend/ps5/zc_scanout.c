@@ -15,15 +15,16 @@
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
+#include <wayland-server-protocol.h>
 #include "ps5-zc-scanout-server-protocol.h"
 #include "ps5.h"
 #include "ps5log.h"
-#include "ps5wl_gpud.h"
+#include "gpu_image.h"
 #include "zc_desc.h"
 #include "display_pipe.h"
 
-/* desc is precisely the SCANOUT_EXPORT words after the opaque handle.
- * Never trust it to name physical memory until gpud acquires a live ticket. */
+/* desc is the 23-word descriptor (zc_desc.h, struct lkl_gpu_image) of a window the GPU host made over the pixels of a scanout (a granted view of guest pages, a blob, a 3D image): a plain pointer into this
+ * process.  Only a descriptor that passes ps5_zc_desc_check AND names a live host image (gpu_image.c) is sampled; there is no other kind of image. */
 enum {
     DESC_PHYS = 0, DESC_EXTENT = 2, DESC_ALIGNMENT = 4,
     DESC_WIDTH = 5, DESC_HEIGHT = 6, DESC_DEPTH = 7,
@@ -91,9 +92,9 @@ struct ps5_zc_scanout {
 struct ps5_zc_buffer {
     struct wlr_buffer base;
     struct wlr_host_memory_attributes host;
-    struct ps5wl_gpud_scanout_ticket *ticket;
+    void *ticket;       /* the host's live image (gpu_image.c) this buffer samples: pinned until the buffer is destroyed */
     uint64_t handle;
-    bool dumb; /* host.data is gpud's window over guest RAM: gpud owns its mapping */
+    bool flip;          /* the rows are bottom-up */
 };
 
 struct ps5_zc_image {
@@ -129,18 +130,7 @@ static bool zc_buffer_get_host_memory(struct wlr_buffer *base,
 static void zc_buffer_destroy(struct wlr_buffer *base) {
     struct ps5_zc_buffer *buffer = zc_buffer_from(base);
     wlr_buffer_finish(base); /* renderer addons free VkImage/VkMemory first */
-    if (buffer->host.data && !buffer->dumb) {
-        int rc = sceKernelMunmap(buffer->host.data, buffer->host.size);
-        if (rc) {
-            /* A live GPU import may still reference these physical pages.
-             * Retain gpud's ticket rather than reuse an unverified mapping. */
-            ps5log("zero-copy image unmap failed handle=%llu rc=%#x; retaining gpud pin",
-                (unsigned long long)buffer->handle, rc);
-            free(buffer);
-            return;
-        }
-    }
-    if (buffer->ticket) ps5wl_gpud_scanout_release(buffer->ticket);
+    ps5wl_gpu_image_put(buffer->ticket); /* only now may the host unmap the window */
     free(buffer);
 }
 
@@ -159,82 +149,35 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     struct ps5_zc_buffer *buffer = calloc(1, sizeof(*buffer));
     if (!buffer) { *error = ENOMEM; return NULL; }
     buffer->handle = handle;
-    /* The wire descriptor is an untrusted claim until gpud matches every word
-     * against a live export and pins it with an independent reference. */
-    rc = ps5wl_gpud_scanout_acquire(handle, desc, DESC_WORDS, &buffer->ticket);
-    if (rc || !buffer->ticket) {
-        *error = rc ? rc : EPROTO;
-        free(buffer);
-        return NULL;
-    }
-    if (ps5_zc_desc_is_dumb(desc)) {
-        /* A dumb (2D) scanout: gpud already mapped the guest's own pixels; the
-         * live ticket must name exactly that window before we sample it. The
-         * ticket (held until our VkImage is gone) keeps the mapping alive. */
-        size_t window_bytes = 0;
-        const void *window = ps5wl_gpud_scanout_window(buffer->ticket, &window_bytes);
-        unsigned dumb_bad = ps5_zc_desc_check_dumb(desc, width, height);
-        if (!dumb_bad && (!window || (uintptr_t)window != (uintptr_t)words64(desc + DESC_PHYS) ||
-                window_bytes != (size_t)words64(desc + DESC_EXTENT)))
-            dumb_bad = 20;
-        if (dumb_bad) {
-            ps5log("zero-copy dumb descriptor refused handle=%llu reason=%u", (unsigned long long)handle, dumb_bad);
-            *error = EINVAL;
-            ps5wl_gpud_scanout_release(buffer->ticket);
-            free(buffer);
-            return NULL;
-        }
-        buffer->dumb = true;
-        /* X variants and alpha variants alike are shown opaque (a scanout). */
-        buffer->host = (struct wlr_host_memory_attributes){
-            .data = (void *)window, .size = window_bytes,
-            .format = desc[DESC_FORMAT] == VK_FORMAT_R8G8B8A8_UNORM ?
-                DRM_FORMAT_XBGR8888 : DRM_FORMAT_XRGB8888,
-            .sampled_image = true,
-            .vk_format = desc[DESC_FORMAT], .vk_usage = desc[DESC_USAGE],
-            .vk_flags = desc[DESC_FLAGS], .vk_tiling = desc[DESC_TILING],
-            .depth = 1, .mip_levels = 1, .array_layers = 1, .samples = 1,
-            .modifier = words64(desc + DESC_MODIFIER),
-            .planes = 1, .plane0_stride = desc[DESC_PLANE0_STRIDE],
-            .plane0_offset = desc[DESC_PLANE0_OFFSET],
-        };
-        wlr_buffer_init(&buffer->base, &zc_buffer_impl, width, height);
-        return &buffer->base;
-    }
+    /* The wire descriptor is an untrusted claim: structurally valid AND a window the GPU host made and still holds (gpu_image.c), pinned until this buffer is gone. */
     unsigned bad = ps5_zc_desc_check(desc, width, height);
     if (bad) {
         ps5log("zero-copy descriptor refused handle=%llu reason=%u", (unsigned long long)handle, bad);
         *error = EINVAL;
-        ps5wl_gpud_scanout_release(buffer->ticket);
         free(buffer);
         return NULL;
     }
-    uint64_t physical = words64(desc + DESC_PHYS);
-    uint64_t extent = words64(desc + DESC_EXTENT);
-    uint32_t alignment = desc[DESC_ALIGNMENT];
-    void *mapped = NULL;
-    rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0,
-        (intptr_t)physical, alignment);
-    if (rc || !mapped) {
-        *error = rc ? EIO : ENOMEM;
-        ps5wl_gpud_scanout_release(buffer->ticket);
+    buffer->ticket = ps5wl_gpu_image_acquire(handle, desc, words);
+    if (!buffer->ticket) {
+        ps5log("zero-copy descriptor refused handle=%llu reason=%u (not a live host image)", (unsigned long long)handle, 20u);
+        *error = EINVAL;
         free(buffer);
         return NULL;
     }
-    /* vrend keeps guest B8G8R8A8/X8 resources as GL_RGBA8, so the Zink image
-     * is R8G8B8A8; wlroots' XBGR8888/XRGB8888 are the opaque (alpha ONE)
-     * scanout views of the two byte orders. */
+    buffer->flip = (desc[DESC_IMAGE_FLAGS] & PS5_ZC_IMAGE_Y_FLIP) != 0;
+    void *window = (void *)(uintptr_t)words64(desc + DESC_PHYS);
+    size_t window_bytes = (size_t)words64(desc + DESC_EXTENT);
+    /* X variants and alpha variants alike are shown opaque (a scanout). */
     buffer->host = (struct wlr_host_memory_attributes){
-        .data = mapped, .size = (size_t)extent,
+        .data = window, .size = window_bytes,
         .format = desc[DESC_FORMAT] == VK_FORMAT_R8G8B8A8_UNORM ?
             DRM_FORMAT_XBGR8888 : DRM_FORMAT_XRGB8888,
         .sampled_image = true,
         .vk_format = desc[DESC_FORMAT], .vk_usage = desc[DESC_USAGE],
         .vk_flags = desc[DESC_FLAGS], .vk_tiling = desc[DESC_TILING],
-        .depth = desc[DESC_DEPTH], .mip_levels = desc[DESC_MIPS],
-        .array_layers = desc[DESC_LAYERS], .samples = desc[DESC_SAMPLES],
+        .depth = 1, .mip_levels = 1, .array_layers = 1, .samples = 1,
         .modifier = words64(desc + DESC_MODIFIER),
-        .planes = desc[DESC_PLANES], .plane0_stride = desc[DESC_PLANE0_STRIDE],
+        .planes = 1, .plane0_stride = desc[DESC_PLANE0_STRIDE],
         .plane0_offset = desc[DESC_PLANE0_OFFSET],
     };
     wlr_buffer_init(&buffer->base, &zc_buffer_impl, width, height);
@@ -334,6 +277,8 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     ZT(owner, ZT_PRESENT, image->handle, seq, 0);
     pixman_region32_t damage;
     pixman_region32_init_rect(&damage, x, y, width, height);
+    wlr_scene_buffer_set_transform(image->node, zc_buffer_from(image->buffer)->flip ?
+        WL_OUTPUT_TRANSFORM_FLIPPED_180 : WL_OUTPUT_TRANSFORM_NORMAL);   /* a bottom-up (non Y_0_TOP) resource: flipped when sampled */
     wlr_scene_node_set_enabled(&image->node->node, true);
     wlr_scene_buffer_set_buffer_with_damage(image->node, image->buffer, &damage);
     pixman_region32_fini(&damage);
@@ -341,7 +286,7 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     image->min_commit_seq = owner->output->commit_seq + 1;
     image->pending = true;
     image->composed = false;
-    PDISP_ZC_PRESENT(pdisp_t_recv, seq, image->handle, !zc_buffer_from(image->buffer)->dumb);
+    PDISP_ZC_PRESENT(pdisp_t_recv, seq, image->handle, 0);
     wlr_output_schedule_frame(owner->output);
 }
 

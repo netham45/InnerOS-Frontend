@@ -6,8 +6,8 @@
   </copyright>
   <interface name="ps5_zc_scanout" version="1">
     <description summary="Private in-process GPU scanout image import">
-      The handle and description are issued by gpud; a compositor MUST validate
-      both against a live exported image before mapping any physical address.
+      The handle and the description (23 words, zc_desc.h) are issued by the GPU host of the compositor's own process and forwarded by the core unchanged; a compositor MUST check the description and
+      that it names a window a live host image made (gpu_image.c) before sampling the address it names. The window is a linear view of the pixels (a guest buffer, a blob) or a driver-native 3D image.
     </description>
     <request name="create_image">
       <arg name="image" type="new_id" interface="ps5_zc_image"/>
@@ -19,7 +19,7 @@
     </request>
   </interface>
   <interface name="ps5_zc_image" version="1">
-    <description summary="An immutable exported resource with one frame in flight">
+    <description summary="A guest scanout window with one frame in flight">
       The core sends present after the guest's render fence retires. The
       compositor answers done only after a real VideoOut flip completes.
       A failed image is terminal, never silently replaced with a copy.

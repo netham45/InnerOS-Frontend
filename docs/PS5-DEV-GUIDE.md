@@ -4,7 +4,7 @@ For the LKL-on-PS5 work. Everything here was measured on our dev console unless
 it is marked **[UNTESTED]**, **[EXTERNAL]** (from public homebrew sources) or
 **[INFERENCE]**. Paths are relative to `~/ps5_wayland`. Raw evidence is under
 `build/ps5/evidence/`. The detailed tables are in `probes/RESULTS.md`,
-`probes/lkl/RESULTS.md` and `gpu-server/probes/RESULTS.md`.
+`probes/lkl/RESULTS.md` and `probes/RESULTS.md`.
 
 ## 1. The console
 
@@ -290,15 +290,15 @@ Evidence lands in `build/ps5/evidence/lkl/`.
 
 ## 8. GPU and display facts (if the LKL desktop needs them)
 
-- The compositor (foreground app) hosts **`ps5wl-gpud`**: virglrenderer 1.2.0
+- The compositor (foreground app) hosts **`GPU host`**: virglrenderer 1.2.0
   vkr on RADV, running as threads. Upstream render-server fork/exec is removed.
 - It has two front ends:
-  - vtest at `/system_tmp/ps5wl-gpu-0`, used by native Venus clients
+  - render-protocol at `/system_tmp/ps5wl-gpu-0`, used by native Venus clients
     (proven: vkcube, 600+ frames on the TV);
   - the virglrenderer render protocol at `/system_tmp/ps5wl-gpu-lkl` (stream
     or seqpacket), **built and host-tested for the LKL virtio-gpu device**.
 - The exact contract for an LKL virtio-gpu device model is in
-  `gpu-server/render/LKL-DEVICE.md`:
+  `the removed gpu-server tree`:
   - capset discovery extension;
   - host-visible blobs as server-created SHM fds over SCM_RIGHTS, 16 KiB aligned;
   - fences via shmem seqnos (no eventfd);
@@ -358,7 +358,7 @@ PA logs now share compositor port 9530; native unix tone client logs use 9640.
 - `PLAN.md`: decisions and console facts.
 - `probes/RESULTS.md`: IPC, events, spawn.
 - `probes/lkl/RESULTS.md`: LKL capabilities.
-- `gpu-server/probes/RESULTS.md`: GPU, power, ppoll, teardown history.
+- `probes/RESULTS.md`: GPU, power, ppoll, teardown history.
 - `deps/ps5/README.md`: patches, shim.
 - `launcher/README.md`: BigApp lifecycle.
 - `compositor/README.md`: backend, power.

@@ -33,7 +33,7 @@ flags = shlex.split(subprocess.check_output(['pkg-config', '--static', '--cflags
                                            'wlroots-0.20', 'xkbcommon', 'ps5wl-pulse'], env=env, text=True))
 command = ['clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefined',
            '-D_POSIX_C_SOURCE=200809L', '-DWLR_USE_UNSTABLE',
-           '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(source / 'include'),
+           '-I' + str(source / 'include'),
            str(ROOT / 'compositor/tests/vulkan-compositor.c'), str(OUT / 'vulkan-trampolines.c'),
            str(ROOT / 'compositor/src/audio/audio.c'),
            '-o', str(OUT / 'vulkan-compositor'), '-Wl,--start-group', *flags, '-Wl,--end-group', '-ldl', '-lm',

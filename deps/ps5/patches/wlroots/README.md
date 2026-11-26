@@ -138,7 +138,7 @@ Single-plane LINEAR buffers are accepted; every other buffer is answered with
 `failed`. They are read through the buffer's data pointer access, exactly like
 `wl_shm` pixels (a Vulkan renderer that cannot import DMA-BUF now takes a dmabuf
 buffer as pixels), and `wait_idle` runs before each read: ps5wl passes
-`ps5wl_gpud_wait_resource_idle()`, which returns once the GPU work the guest
+`ps5wl_GPU host_wait_resource_idle()`, which returns once the GPU work the guest
 had submitted on that object has retired. `PS5WL_NO_LINUX_DMABUF=1` keeps the
 global off. Tests: `clients/tests/dmabuf.py` (headless pixman ps5wl, two plane
 offsets, repaint, negative cases) and the linux-dmabuf step of
@@ -155,7 +155,7 @@ same patch set natively and runs it as the outer compositor.
 Patch 0010 adds the PS5 zero-copy presentation importer. A
 `wlr_host_memory_attributes` with `sampled_image` set does not describe packed
 CPU pixels but the *same* optimal-tiled GPU image another RADV device already
-rendered (the Wayland global `ps5_zc_scanout` hands in a gpud-validated, pinned
+rendered (the Wayland global `ps5_zc_scanout` hands in a GPU host-validated, pinned
 direct-memory mapping of the guest's scanout resource together with its exact
 `VkImageCreateInfo` words). `vulkan_texture_from_buffer` then creates the image
 with the exported flags/usage/tiling plus the RADV scanout hint, binds a
@@ -165,7 +165,7 @@ exists on this route; a descriptor that does not meet the image requirements is
 refused (the compositor then fails the image, never copies it).
 
 The same importer also takes `vk_tiling = LINEAR` (the 2D/dumb scanout): a
-gpud-mapped window over the guest's own CPU-written pixels. It requires no
+GPU host-mapped window over the guest's own CPU-written pixels. It requires no
 alias bit and no scanout hint, and the image's `rowPitch` (queried with
 `vkGetImageSubresourceLayout`) must equal the guest stride exactly; any
 mismatch is refused, never repacked or copied.

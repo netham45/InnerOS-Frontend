@@ -109,10 +109,13 @@ def compat():
     library.parent.mkdir(parents=True, exist_ok=True)
     run(['prospero-clang', '-std=c11', '-O2', '-fPIC', '-c',
          ROOT / 'deps/ps5/shim/getline.c', '-o', binary / 'getline.o'])
-    run(['prospero-ar', 'rcs', library, binary / 'getline.o'])
+    run(['prospero-clang', '-std=gnu11', '-O2', '-fPIC', '-c',
+         ROOT / 'deps/ps5/shim/waitid.c', '-o', binary / 'waitid.o'])
+    library.unlink(missing_ok=True)
+    run(['prospero-ar', 'rcs', library, binary / 'getline.o', binary / 'waitid.o'])
     pc = PREFIX / 'lib/pkgconfig/ps5compat.pc'
     pc.parent.mkdir(parents=True, exist_ok=True)
-    pc.write_text(f'prefix={PREFIX}\nName: ps5compat\nDescription: PS5 POSIX getline compatibility\nVersion: 1\nLibs: -L${{prefix}}/lib -lps5compat\n')
+    pc.write_text(f'prefix={PREFIX}\nName: ps5compat\nDescription: PS5 POSIX getline/waitid compatibility\nVersion: 1\nLibs: -L${{prefix}}/lib -lps5compat\n')
 
 
 def input_codes():
@@ -152,8 +155,8 @@ def zlib():
 def mimalloc():
     """Single-source static build (mimalloc's documented `static.c` recipe).
 
-    Executable-only: no mi_* symbol is exported. Only gpu-server/alloc/ps5wl_alloc.c
-    links it, and only for compositor builds with -Dprocess_alloc=true.
+    Executable-only: no mi_* symbol is exported. Only the removed process allocator
+    links it, and only for compositor builds with a removed option.
     MI_TLS_PTHREAD keeps the default heap in a pthread key: the PS5 SDK uses
     emulated TLS, whose first access per thread calls malloc, which with
     --wrap=malloc would re-enter mimalloc before its TLS exists."""
@@ -203,6 +206,7 @@ def main():
         ('xkeyboard-config', lambda: meson('xkeyboard-config', [])),
         ('libxkbcommon', lambda: meson('libxkbcommon', ['-Denable-x11=false', '-Denable-tools=false', '-Denable-docs=false', '-Denable-xkbregistry=false', '-Denable-wayland=false', '-Denable-bash-completion=false', '-Dxkb-config-root=/system_tmp/ps5wl/share/X11/xkb'])),
         ('libdrm', lambda: meson('libdrm', ['-Dtests=false', '-Dudev=false', '-Dinstall-test-programs=false'])),
+        ('libepoxy', lambda: meson('libepoxy', ['-Dglx=no', '-Degl=yes', '-Dx11=false', '-Dtests=false', '-Ddocs=false'])),
         # Pixman, headless/Wayland backends and shm allocator are unconditional in 0.20.
         ('wlroots', lambda: meson('wlroots', ['-Dbackends=[]', '-Drenderers=vulkan', '-Dallocators=[]', '-Dsession=disabled', '-Dxwayland=disabled', '-Dexamples=false'])),
     ]

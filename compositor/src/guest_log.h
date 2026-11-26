@@ -1,12 +1,12 @@
 /* Rate-limited, de-duplicated forwarding of the guest's console text (the core's kernel-log ring and the journal/Xorg followers)
  * to the compositor log.  R20 pushed 1436 identical rsyslog 'No space left' lines through the 9530 stream in 32 s before the console
- * died, and every guest line also arrived twice (kernel ring + journal follower).  Per source: the gpud forwarder's engine
- * (gpu-server/vtest/gpud_logfwd.h: lines, 40/s burst 80, back-to-back repeats collapsed, drops counted and reported);
+ * died, and every guest line also arrived twice (kernel ring + journal follower).  Per source: the line engine
+ * (logfwd.h: lines, 40/s burst 80, back-to-back repeats collapsed, drops counted and reported);
  * across sources: a line already forwarded by the other source in the last 5 s is an echo and is dropped (counted).
  * Header-only; host test compositor/tests/guest-log.c. */
 #ifndef PS5WL_GUEST_LOG_H
 #define PS5WL_GUEST_LOG_H
-#include "../../gpu-server/vtest/gpud_logfwd.h"
+#include "logfwd.h"
 #include <pthread.h>
 
 #define GUEST_LOG_SOURCES 2
@@ -18,7 +18,7 @@ typedef void (*guest_log_sink_fn)(const char *source, const char *text);
 struct guest_log {
     guest_log_sink_fn sink;
     pthread_mutex_t mu;
-    struct gpud_logfwd src[GUEST_LOG_SOURCES];
+    struct ps5_logfwd src[GUEST_LOG_SOURCES];
     const char *name[GUEST_LOG_SOURCES];
     uint64_t echo_hash[GUEST_LOG_ECHO_RING], echo_ms[GUEST_LOG_ECHO_RING];
     uint8_t echo_src[GUEST_LOG_ECHO_RING];
@@ -80,7 +80,7 @@ static inline void guest_log_init(struct guest_log *g, guest_log_sink_fn sink, c
     g->name[0] = name0; g->name[1] = name1;
     pthread_mutex_init(&g->mu, NULL);
     for (unsigned i = 0; i < GUEST_LOG_SOURCES; i++) {
-        gpud_logfwd_init(&g->src[i], guest_log_emit, g, now_ms);
+        ps5_logfwd_init(&g->src[i], guest_log_emit, g, now_ms);
         g->src[i].priority = guest_log_is_core_line;
     }
 }
@@ -90,7 +90,7 @@ static inline void guest_log_feed(struct guest_log *g, unsigned source, const ch
 {
     pthread_mutex_lock(&g->mu);
     g->current = source; g->now_ms = now_ms;
-    gpud_logfwd_feed(&g->src[source], data, n, now_ms);
+    ps5_logfwd_feed(&g->src[source], data, n, now_ms);
     pthread_mutex_unlock(&g->mu);
 }
 
@@ -101,8 +101,8 @@ static inline void guest_log_idle(struct guest_log *g, uint64_t now_ms)
     g->now_ms = now_ms;
     for (unsigned i = 0; i < GUEST_LOG_SOURCES; i++) {
         g->current = i;
-        gpud_logfwd_refill(&g->src[i], now_ms);    /* a quiet period earns the tokens that pay for the drop note */
-        gpud_logfwd_settle(&g->src[i], now_ms, false);
+        ps5_logfwd_refill(&g->src[i], now_ms);    /* a quiet period earns the tokens that pay for the drop note */
+        ps5_logfwd_settle(&g->src[i], now_ms, false);
     }
     pthread_mutex_unlock(&g->mu);
 }

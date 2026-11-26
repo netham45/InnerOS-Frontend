@@ -69,7 +69,7 @@ struct ps5_input {
  struct input_snap shared;       /* accumulated by the reader since the loop last consumed it */
 #endif
 #if PS5WL_PROFILE
- struct gpud_profile input_profile;
+ struct thread_profile input_profile;
 #endif
 };
 /* Compositor hooks (set once, before the backend starts): the exit chord asks the compositor to Quit instead of terminating it,
@@ -326,7 +326,7 @@ static void *reader_main(void *arg) {
 /* Compositor loop side: the original per-poll processing, fed by one snapshot. */
 static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) {
 #if PS5WL_PROFILE
- const struct gpud_profile_stamp profile_start = gpud_profile_now();
+ const struct thread_profile_stamp profile_start = thread_profile_now();
 #endif
  in->foreground = snap->foreground;
  bool next[256] = {0};
@@ -440,9 +440,9 @@ static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) 
  }
 done: ;
 #if PS5WL_PROFILE
- const struct gpud_profile_stamp profile_end = gpud_profile_now();
- gpud_profile_add(&in->input_profile, GPUD_POLL, profile_start, profile_end);
- gpud_profile_report(&in->input_profile, profile_end.wall_ns, 0);
+ const struct thread_profile_stamp profile_end = thread_profile_now();
+ thread_profile_add(&in->input_profile, TPROF_POLL, profile_start, profile_end);
+ thread_profile_report(&in->input_profile, profile_end.wall_ns, 0);
 #endif
 }
 static int poll_input(void *data) {
@@ -470,7 +470,7 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
  in->foreground = in->sdk_foreground = true;
 #if PS5WL_PROFILE
  static const char *const reasons[] = { "input-poll", "other", "other" };
- gpud_profile_init_reasons(&in->input_profile, "ps5wl-main-input", reasons);
+ thread_profile_init_reasons(&in->input_profile, "ps5wl-main-input", reasons);
 #endif
  ps5log("sceUserServiceInitialize rc=%#x", sceUserServiceInitialize(NULL));
  int rc = sceUserServiceGetForegroundUser(&in->user);

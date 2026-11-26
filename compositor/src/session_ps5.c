@@ -16,17 +16,8 @@
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
 #include "session_ops.h"
-#include "mmap_census.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
-#if PS5WL_ALLOC_CENSUS
-#include "backend/ps5/alloc_site.h"
-#include "../../common/census/ps5wl_vmcensus.h"
-#include "../../common/ps5log/ps5log.h"
-#if PS5WL_PROCESS_ALLOC
-#include "ps5wl_alloc.h"
-#endif
-#endif
 
 #include <errno.h>
 #include <pthread.h>
@@ -49,37 +40,12 @@
 #include <stdatomic.h>
 #include <wlr/util/log.h>
 #ifndef PS5WL_BOOT_RECIPE_TEST
-#include <malloc_np.h>
 #include <signal.h>
 /* Sony's sys/proc.h uses stack_t even when this build's SDK signal.h
  * hides its typedef behind __XSI_VISIBLE. Its struct remains defined. */
 #if !__XSI_VISIBLE
 typedef struct __stack_t stack_t;
 #endif
-#include <sys/sysctl.h>
-#include <sys/user.h>
-/* This SDK ships the FreeBSD header but its Sony libc import library does
- * not export mallctl. Never require a missing symbol just for diagnostics. */
-extern int mallctl(const char *, void *, size_t *, void *, size_t)
-		__attribute__((weak));
-#if PS5WL_ALLOC_CENSUS
-/* Sony libc heap totals (census builds only). The SDK import library exports malloc_stats_fast without a header; the argument is the
- * SceLibcMallocManagedSize of the PS4/PS5 SDK convention [INFERENCE: layout from that convention, not from a header in this tree]. libc
- * checks size/version and returns nonzero on a mismatch. */
-struct ps5wl_libc_malloc_managed_size {
-	uint16_t size;
-	uint16_t version;
-	uint32_t reserved;
-	size_t max_system;
-	size_t current_system;
-	size_t max_inuse;
-	size_t current_inuse;
-};
-extern int malloc_stats_fast(struct ps5wl_libc_malloc_managed_size *) __attribute__((weak));
-#endif
-/* PS5 RADV's process-wide BO accounting is in the bundled Vulkan DSO:
- * require this export at link time rather than silently shipping no BO data. */
-void ps5wl_radv_memory_snapshot(uint64_t *total, uint64_t *vram, uint64_t *gtt);
 int64_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end,
 		size_t alignment, int64_t *physical_start, size_t *available);
@@ -89,26 +55,9 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
-#ifndef PS5WL_BOOT_RECIPE_TEST
-#include "ps5wl_gpu_budget.h"
-#if PS5WL_ALLOC_SITE_PROFILE
-/* Compiled only into the opt-in native idle-audit installer. */
-int gpud_vtest_virgl_context_census(char *out, size_t capacity);
-#endif
-#endif
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 #include "ps5wl_donate.h"
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-#include "session_ps5_balloon.h"
-#ifndef PS5WL_BALLOON_FLOOR_MIB
-#define PS5WL_BALLOON_FLOOR_MIB 2048   /* guest free memory the core keeps while it lends to the GPU */
-#endif
-#endif
-#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
-#include "ps5wl_venus_direct.h"
-#include "ps5wl_gpud.h"
-#include "ps5wl_gpu_budget.h"
-#endif
+#include "ram_window.h"
 #endif
 #ifndef PS5WL_BOOT_RESERVE_MIB
 /* A session without a configured hosted page-table reserve boots all donated RAM. */
@@ -129,16 +78,9 @@ static void script_tick(void);
 static void script_close(void);
 static void session_end_snapshot(const char *phase);
 
-/* Supplied by the core owner's boot recipe; returns 0 or a negative errno. */
+/* Supplied by the core owner's boot recipe; returns 0 or a negative errno. The recipe takes the GPU host's ops table from
+ * ps5wl_gpu_host_ops() (gpu_host.c) and passes it as BOOT's gpu_ops: the core calls the stock virglrenderer of this process through it. */
 int ps5wl_session_boot_core(unsigned donated_mib);
-/* Same sealed recipe calculates BOOT's actual RAM length after the hosted
- * reserve and an optional native-app override; never validate frame offsets
- * against the larger donor allocation by mistake. */
-int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes);
-int ps5wl_session_virgl_enabled(void);
-int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
-int ps5wl_session_rammap_finish(bool boot_failed);
-int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes);
 
 /* One control op (syscall 210; session_ps5_sys.c).  Returns 0 or a negative errno.  Separate so the host test can stand in for the core. */
 int ps5wl_core_ctl(unsigned op, void *args);
@@ -1000,445 +942,6 @@ static int guest_diag_completed(int fd, uint32_t mask, void *data) {
 	return 0;
 }
 
-#ifndef PS5WL_BOOT_RECIPE_TEST
-/* The PS5 libc is FreeBSD/jemalloc (not glibc: mallinfo2 does not exist).
- * Sample the equivalent allocator totals and only our own VM map on the
- * diagnostics worker, never from the Wayland loop or a GPU worker. VM map
- * spans are virtual; resident pages and RSS are distinct measurements. */
-#define HOST_MEMORY_MAP_MAX (32u * 1024u * 1024u)
-#define HOST_MEMORY_REGIONS_MAX 12288u
-struct host_memory_region {
-	uint64_t start, span, resident;
-	int type;
-};
-static struct host_memory_region host_memory_previous[HOST_MEMORY_REGIONS_MAX];
-static struct host_memory_region host_memory_current[HOST_MEMORY_REGIONS_MAX];
-static size_t host_memory_previous_count;
-static uint64_t host_memory_last_ns, host_rss_last_ns, host_rss_error_last_ns;
-
-static int host_memory_compare_region(const void *left, const void *right) {
-	const struct host_memory_region *a = left, *b = right;
-	return (a->start > b->start) - (a->start < b->start);
-}
-
-static unsigned host_memory_kind(const struct kinfo_vmentry *entry, size_t size) {
-	if (entry->kve_type == KVME_TYPE_PHYS || entry->kve_type == KVME_TYPE_DEVICE ||
-			entry->kve_type == KVME_TYPE_MGTDEVICE)
-		return 2; /* direct/device */
-	if (entry->kve_type == KVME_TYPE_VNODE)
-		return 3; /* file */
-	if (entry->kve_type == KVME_TYPE_DEFAULT || entry->kve_type == KVME_TYPE_SWAP) {
-		const size_t path_at = offsetof(struct kinfo_vmentry, kve_path);
-		const size_t path_size = size > path_at ?
-				(size - path_at < sizeof(entry->kve_path) ?
-				 size - path_at : sizeof(entry->kve_path)) : 0;
-		if (path_size &&
-				memchr(entry->kve_path, '\0', path_size) != NULL &&
-				(strstr(entry->kve_path, "shm") != NULL ||
-				 strstr(entry->kve_path, "SHM") != NULL))
-			return 1; /* path-identified SHM */
-		return 0; /* default/swap: anonymous OR unlabelled SHM */
-	}
-	return 4; /* other */
-}
-
-/* The process's own kinfo_proc, read into a buffer sized by the KERNEL's record (the console's struct kinfo_proc is 1096 bytes, the SDK's header
- * says 1088: a buffer of sizeof(struct kinfo_proc) made this sysctl fail with ENOMEM and hid ki_numthreads).  Copies the SDK-sized prefix into
- * *out; *size is the length the kernel returned. 0 or an errno. */
-static int host_kinfo_proc(pid_t pid, struct kinfo_proc *out, size_t *size) {
-	static char buffer[4096];
-	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-	size_t length = sizeof(buffer);
-	errno = 0;
-	if (sysctl(mib, 4, buffer, &length, NULL, 0)) {
-		*size = length;
-		return errno ? errno : EIO;
-	}
-	*size = length;
-	memcpy(out, buffer, length < sizeof(*out) ? length : sizeof(*out));
-	return 0;
-}
-
-#if PS5WL_ALLOC_CENSUS
-static void host_vmcensus_emit(void *ctx, const char *line) {
-	(void)ctx;
-	wlr_log(WLR_INFO, "host-memory: %s", line);
-}
-#endif
-
-#if PS5WL_ALLOC_CENSUS && PS5WL_PROCESS_ALLOC
-static void census_mi_line(const char *line, void *arg) {
-	(void)arg;
-	wlr_log(WLR_INFO, "census: process-alloc-mimalloc %s", line);
-}
-#endif
-
-static void host_memory_sample(void) {
-#if PS5WL_ALLOC_SITE_PROFILE
-	/* Stop before benchmarks: Runner waits for this one-time native marker
-	 * before launching any GPU workload. The early BOOT sample is included. */
-	static uint64_t audit_started_ns;
-	static bool audit_ended;
-	struct timespec audit_now;
-	if (!audit_ended && clock_gettime(CLOCK_MONOTONIC, &audit_now) == 0) {
-		uint64_t ns = (uint64_t)audit_now.tv_sec * 1000000000ull + (uint64_t)audit_now.tv_nsec;
-		if (!audit_started_ns) audit_started_ns = ns;
-		if (ns - audit_started_ns < 90000000000ull) {
-			static char census[32768];
-			int census_rc = gpud_vtest_virgl_context_census(census, sizeof(census));
-			if (!census_rc) {
-				for (char *line = census; line && *line;) {
-					char *end = strchr(line, '\n');
-					if (end) *end = '\0';
-					wlr_log(WLR_INFO, "gpu-idle-context: %s", line);
-					line = end ? end + 1 : NULL;
-				}
-			} else if (census_rc != -EAGAIN && census_rc != -EBUSY) {
-				wlr_log(WLR_INFO, "gpu-idle-context: unavailable rc=%d", census_rc);
-			}
-		} else {
-			audit_ended = true;
-			wlr_log(WLR_INFO, "gpu-idle-audit: completed window_ms=90000 scope=executable_and_instrumented_DSOs_only; GPU workloads may start");
-		}
-	}
-#endif
-#if PS5WL_ALLOC_CENSUS
-	/* Allocation census (alloc_site.c): all session long, once per diagnostics sample; never printed from an allocation path. */
-	ps5wl_alloc_site_report();
-	{   /* what the descriptor-2 drain swallowed (ps5wl.c): Mesa/RADV stderr volume, which reached the console's descriptor 2 before */
-		uint64_t drained_bytes = 0, drained_lines = 0;
-		char drained_last[160];
-		ps5log_stderr_stats(&drained_bytes, &drained_lines, drained_last, sizeof(drained_last));
-		wlr_log(WLR_INFO, "census: stderr-drain bytes=%llu lines=%llu last=%s", (unsigned long long)drained_bytes,
-				(unsigned long long)drained_lines, drained_last);
-	}
-	{   /* Sony libc's own view of its heap: system = bytes the heap holds from the kernel, inuse = bytes in live blocks. system far above inuse
-	     * = freed memory the allocator keeps (the anonymous map grows without a leak); inuse close to system = live blocks (a holder exists). */
-		struct ps5wl_libc_malloc_managed_size heap = { .size = sizeof(heap), .version = 1 };
-		const int heap_rc = malloc_stats_fast ? malloc_stats_fast(&heap) : ENOSYS;
-		wlr_log(WLR_INFO, "census: libc-heap rc=%d system=%zu system_max=%zu inuse=%zu inuse_max=%zu", heap_rc, heap.current_system,
-				heap.max_system, heap.current_inuse, heap.max_inuse);
-	}
-#if PS5WL_PROCESS_ALLOC
-	{   /* the process allocator layer (gpu-server/alloc): fallback_exhausted rising = the arena is full and requests went back to libc */
-		struct ps5wl_alloc_stats st;
-		ps5wl_alloc_get_stats(&st);
-		wlr_log(WLR_INFO, "census: process-alloc state=%d arena=%zu MiB base=%#lx fallback_size=%lu fallback_exhausted=%lu fallback_init=%lu misrouted=%lu",
-				st.state, st.arena_bytes >> 20, (unsigned long)st.arena_base, st.fallback_size, st.fallback_exhausted, st.fallback_init,
-				st.misrouted);
-		/* mimalloc's own counters: committed current/peak = arena bytes made accessible (mprotect), commits = commit calls */
-		ps5wl_alloc_mi_stats(census_mi_line, NULL);
-	}
-#endif
-	{   /* The console's page pool (vm.stats.vm): free pages falling toward zero while this process grows means the whole console runs out of memory,
-	     * not only this process (pre-freeze klogs showed "LOW FMEM" / "FMEM allocation timeout"). -1 = the kernel refused the name. */
-		static const char *const names[] = { "v_page_size", "v_page_count", "v_free_count", "v_inactive_count", "v_active_count",
-				"v_wire_count", "v_cache_count", "v_swappgsout", "v_swappgsin" };
-		char line[480];
-		size_t used = 0;
-		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && used < sizeof(line); i++) {
-			char name[48];
-			snprintf(name, sizeof(name), "vm.stats.vm.%s", names[i]);
-			union { uint32_t u32; uint64_t u64; } value = { .u64 = 0 };
-			size_t value_length = sizeof(value);
-			const int value_rc = sysctlbyname(name, &value, &value_length, NULL, 0);
-			const long long shown = value_rc ? -1LL : value_length == sizeof(uint32_t) ? (long long)value.u32 : (long long)value.u64;
-			const int n = snprintf(line + used, sizeof(line) - used, " %s=%lld", names[i] + 2, shown);
-			used += n > 0 ? (size_t)n : 0;
-		}
-		wlr_log(WLR_INFO, "census: vm-stats%s", line);
-	}
-#endif
-	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
-	size_t length = sizeof(epoch);
-	int malloc_rc = mallctl ? mallctl("epoch", &epoch, &length, &epoch, sizeof(epoch)) : ENOSYS;
-	if (!malloc_rc) {
-		length = sizeof(allocated);
-		malloc_rc = mallctl("stats.allocated", &allocated, &length, NULL, 0);
-	}
-	if (!malloc_rc) {
-		length = sizeof(active);
-		malloc_rc = mallctl("stats.active", &active, &length, NULL, 0);
-	}
-	if (!malloc_rc) {
-		length = sizeof(resident);
-		malloc_rc = mallctl("stats.resident", &resident, &length, NULL, 0);
-	}
-	if (!malloc_rc) {
-		length = sizeof(mapped);
-		malloc_rc = mallctl("stats.mapped", &mapped, &length, NULL, 0);
-	}
-	wlr_log(WLR_INFO, "host-memory: allocator=mallctl_optional mallctl_rc=%d allocated=%llu active=%llu resident=%llu mapped=%llu",
-			malloc_rc, (unsigned long long)allocated, (unsigned long long)active,
-			(unsigned long long)resident, (unsigned long long)mapped);
-	uint64_t bo_total = 0, bo_vram = 0, bo_gtt = 0;
-	ps5wl_radv_memory_snapshot(&bo_total, &bo_vram, &bo_gtt);
-	struct ps5wl_gpu_budget_snapshot direct_before = {0};
-	ps5wl_gpu_budget_snapshot(&direct_before);
-	const int64_t pool = sceKernelGetDirectMemorySize();
-	int64_t physical = -1;
-	size_t largest = 0;
-	int direct_rc = pool > 0 ?
-			sceKernelAvailableDirectMemorySize(0, pool, 16384, &physical, &largest) : EINVAL;
-	wlr_log(WLR_INFO, "host-memory: radv_bo_total=%llu radv_bo_vram=%llu radv_bo_gtt=%llu direct_pool_bytes=%lld direct_largest_free=%zu direct_largest_start=0x%llx direct_query_rc=0x%x",
-			(unsigned long long)bo_total, (unsigned long long)bo_vram,
-			(unsigned long long)bo_gtt, (long long)pool, largest,
-			(unsigned long long)physical, direct_rc);
-	/* Own-process SDK query runs only here on the diagnostics worker; account
-	 * for gpud allocations racing it before refreshing admission capacity. */
-	int direct_budget_rc = ps5wl_gpu_budget_direct_free(
-			direct_rc ? 0 : largest, direct_before.direct_live_bytes);
-	if (direct_rc || direct_budget_rc)
-		wlr_log(WLR_ERROR, "host-memory: direct budget sample refused sdk_rc=0x%x budget_rc=%d largest=%zu",
-				direct_rc, direct_budget_rc, largest);
-	/* A low-rate own-PID sample on the diagnostics worker distinguishes
-	 * failed Venus ring-thread creation from a stalled, existing worker. */
-	const pid_t pid = getpid();
-	struct kinfo_proc proc = {0};
-	size_t proc_size = 0;
-	int proc_rc = host_kinfo_proc(pid, &proc, &proc_size);
-	const size_t thread_min_size = offsetof(struct kinfo_proc, ki_numthreads) +
-			sizeof(proc.ki_numthreads);
-	bool thread_valid = proc_rc == 0 && proc_size >= thread_min_size &&
-			proc.ki_structsize >= (int)thread_min_size &&
-			proc.ki_pid == pid && proc.ki_numthreads >= 0;
-	wlr_log(WLR_INFO, "host-memory: own-threads status=%d pid=%d live=%d returned=%zu",
-			thread_valid ? 0 : proc_rc ? proc_rc : EPROTO, pid,
-			thread_valid ? proc.ki_numthreads : -1, proc_size);
-	ps5wl_gpud_log_threads();
-	ps5wl_gpud_log_kernel_threads();
-
-	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
-	const uint64_t tracked_before = ps5wl_gpu_budget_flexible_live();
-	size_t size = 0;
-	int map_rc = sysctl(mib, 4, NULL, &size, NULL, 0);
-	if (map_rc != 0 || size == 0 || size > HOST_MEMORY_MAP_MAX / 2) {
-		int error = map_rc ? errno : E2BIG;
-		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
-		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu cap=%u",
-				error, size, HOST_MEMORY_MAP_MAX);
-		return;
-	}
-	size += size / 2;
-	char *entries = malloc(size);
-	if (!entries) {
-		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
-		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", ENOMEM, size);
-		return;
-	}
-	if (sysctl(mib, 4, entries, &size, NULL, 0) != 0) {
-		int error = errno;
-		free(entries);
-		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
-		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d required=%zu", error, size);
-		return;
-	}
-	static const char *const kinds[] = {"default_anon_or_shm", "identified_shm",
-			"direct", "file", "other"};
-	uint64_t virtual_bytes[5] = {0}, resident_bytes[5] = {0};
-	/* default anonymous regions by size and protection: names what the region-count growth is (a thread stack is one
-	 * stack-sized region plus a guard; an allocator chunk is a fixed size; a Vulkan/GL arena is large) */
-	enum { SPAN_BUCKETS = 8 };
-	static const char *const span_names[SPAN_BUCKETS] = {"<=16K", "<=64K", "<=256K", "<=1M", "<2M", "=2M", "<=8M", ">8M"};
-	uint64_t span_count[SPAN_BUCKETS] = {0}, span_resident[SPAN_BUCKETS] = {0}, no_access_regions = 0, no_access_bytes = 0;
-	/* default anonymous regions that overlap an mmap made by the executable's own code (mmap_census.c) and those that do not (libc/Mesa/RADV) */
-	uint64_t cover_regions[2] = {0}, cover_resident[2] = {0}, small_cover_regions[2] = {0}, small_cover_resident[2] = {0};
-#if PS5WL_ALLOC_CENSUS
-	static struct ps5wl_vm_entry census_entries[HOST_MEMORY_REGIONS_MAX];
-#endif
-	ps5wl_mmap_census_begin();
-	struct {
-		uint64_t start, span, delta;
-		unsigned kind;
-	} top[3] = {{0}};
-	const size_t page_size = (size_t)getpagesize();
-	size_t offset = 0, count = 0;
-	while (offset < size) {
-		const size_t minimum = offsetof(struct kinfo_vmentry, kve_path);
-		if (size - offset < minimum) break;
-		const struct kinfo_vmentry *entry = (const void *)(entries + offset);
-		if (entry->kve_structsize < (int)minimum ||
-				(size_t)entry->kve_structsize > size - offset ||
-				entry->kve_end < entry->kve_start ||
-				count >= HOST_MEMORY_REGIONS_MAX)
-			break;
-		unsigned kind = host_memory_kind(entry, (size_t)entry->kve_structsize);
-		uint64_t span = entry->kve_end - entry->kve_start;
-		uint64_t pages = entry->kve_resident > 0 ? (uint64_t)entry->kve_resident : 0;
-		if (virtual_bytes[kind] > UINT64_MAX - span ||
-				pages > UINT64_MAX / page_size ||
-				resident_bytes[kind] > UINT64_MAX - pages * page_size)
-			break;
-		uint64_t bytes = pages * page_size;
-		virtual_bytes[kind] += span;
-		resident_bytes[kind] += bytes;
-		if (kind == 0) {
-			unsigned b = span <= (16u << 10) ? 0 : span <= (64u << 10) ? 1 : span <= (256u << 10) ? 2 :
-				span <= (1u << 20) ? 3 : span < (2u << 20) ? 4 : span == (2u << 20) ? 5 :
-				span <= (8u << 20) ? 6 : 7;
-			span_count[b]++;
-			span_resident[b] += bytes;
-			const unsigned covered = ps5wl_mmap_census_cover(entry->kve_start, entry->kve_end) ? 1u : 0u;
-			cover_regions[covered]++;
-			cover_resident[covered] += bytes;
-			if (b <= 2) {
-				small_cover_regions[covered]++;
-				small_cover_resident[covered] += bytes;
-			}
-			if (entry->kve_protection == 0) {
-				no_access_regions++;
-				no_access_bytes += span;
-			}
-		}
-#if PS5WL_ALLOC_CENSUS
-		census_entries[count] = (struct ps5wl_vm_entry){entry->kve_start, entry->kve_end, entry->kve_offset,
-			(uint32_t)entry->kve_protection, (uint32_t)entry->kve_protection, (uint32_t)entry->kve_type,
-			(uint32_t)entry->kve_flags, bytes,
-			(size_t)entry->kve_structsize > minimum && entry->kve_path[0] ? 1u : 0u,
-			(uint32_t)entry->kve_ref_count, (uint32_t)entry->kve_shadow_count,
-			(uint64_t)(entry->kve_private_resident > 0 ? entry->kve_private_resident : 0) * page_size};
-#endif
-		struct host_memory_region next = {entry->kve_start, span, bytes, entry->kve_type};
-		const struct host_memory_region *old = bsearch(&next, host_memory_previous,
-				host_memory_previous_count, sizeof(host_memory_previous[0]),
-				host_memory_compare_region);
-		uint64_t delta = bytes;
-		if (old && old->type == entry->kve_type && bytes >= old->resident)
-			delta -= old->resident;
-		else if (old && old->type == entry->kve_type)
-			delta = 0;
-		if (host_memory_previous_count && delta > top[2].delta) {
-			unsigned rank = delta > top[0].delta ? 0 : delta > top[1].delta ? 1 : 2;
-			for (unsigned i = 2; i > rank; --i) top[i] = top[i - 1];
-			top[rank].start = next.start;
-			top[rank].span = span;
-			top[rank].delta = delta;
-			top[rank].kind = kind;
-		}
-		host_memory_current[count++] = next;
-		offset += entry->kve_structsize;
-	}
-	free(entries);
-	if (offset != size) {
-		host_memory_previous_count = 0;
-		ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
-		wlr_log(WLR_INFO, "host-memory: own-vmmap status=%d regions=%zu offset=%zu size=%zu",
-				count == HOST_MEMORY_REGIONS_MAX ? E2BIG : EPROTO, count, offset, size);
-		return;
-	}
-	memcpy(host_memory_previous, host_memory_current, count * sizeof(host_memory_previous[0]));
-	host_memory_previous_count = count;
-	qsort(host_memory_previous, count, sizeof(host_memory_previous[0]),
-			host_memory_compare_region);
-	/* Publish only after the complete self-map passes structural checks.
-	 * Sampled mappings plus post-sample tracked deltas catch bursts without
-	 * repeating sysctl at each native allocation. */
-	struct rusage peak = {0};
-	uint64_t rss_peak = getrusage(RUSAGE_SELF, &peak) == 0 && peak.ru_maxrss >= 0 &&
-			(uint64_t)peak.ru_maxrss <= UINT64_MAX / 1024 ?
-			(uint64_t)peak.ru_maxrss * 1024 : 0;
-	ps5wl_gpu_budget_flexible_sample(true, virtual_bytes[0], virtual_bytes[1],
-			tracked_before, rss_peak);
-	{
-		char line[400];
-		size_t at = 0;
-		for (unsigned i = 0; i < SPAN_BUCKETS && at < sizeof(line); i++)
-			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s:%llu/%lluMiB", span_names[i],
-				(unsigned long long)span_count[i], (unsigned long long)(span_resident[i] >> 20));
-		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-owner: default anonymous regions overlapping an executable-made mmap=%llu/%lluMiB, not (libc malloc, Mesa, RADV, kernel)=%llu/%lluMiB; of those <=256K: executable=%llu/%lluMiB other=%llu/%lluMiB",
-			(unsigned long long)cover_regions[1], (unsigned long long)(cover_resident[1] >> 20), (unsigned long long)cover_regions[0],
-			(unsigned long long)(cover_resident[0] >> 20), (unsigned long long)small_cover_regions[1], (unsigned long long)(small_cover_resident[1] >> 20),
-			(unsigned long long)small_cover_regions[0], (unsigned long long)(small_cover_resident[0] >> 20));
-		ps5wl_mmap_census_log();
-#if PS5WL_ALLOC_CENSUS
-		ps5wl_vmcensus_report(census_entries, count, page_size, 24, host_vmcensus_emit, NULL);
-#endif
-		wlr_log(WLR_INFO, "host-memory: own-vmmap anon-spans (regions/resident)%s no_access=%llu/%lluKiB",
-			line, (unsigned long long)no_access_regions, (unsigned long long)(no_access_bytes >> 10));
-	}
-	wlr_log(WLR_INFO, "host-memory: own-vmmap status=0 regions=%zu page_size=%zu default_virtual=%llu default_resident=%llu shm_virtual=%llu shm_resident=%llu direct_virtual=%llu direct_resident=%llu file_virtual=%llu file_resident=%llu other_virtual=%llu other_resident=%llu",
-			count, page_size,
-			(unsigned long long)virtual_bytes[0], (unsigned long long)resident_bytes[0],
-			(unsigned long long)virtual_bytes[1], (unsigned long long)resident_bytes[1],
-			(unsigned long long)virtual_bytes[2], (unsigned long long)resident_bytes[2],
-			(unsigned long long)virtual_bytes[3], (unsigned long long)resident_bytes[3],
-			(unsigned long long)virtual_bytes[4], (unsigned long long)resident_bytes[4]);
-	for (unsigned i = 0; i < 3 && top[i].delta; ++i)
-		wlr_log(WLR_INFO, "host-memory: own-vmmap growth rank=%u start=0x%llx end=0x%llx kind=%s resident_delta=%llu virtual_span=%llu",
-				i + 1, (unsigned long long)top[i].start,
-				(unsigned long long)(top[i].start + top[i].span), kinds[top[i].kind],
-				(unsigned long long)top[i].delta, (unsigned long long)top[i].span);
-}
-#endif
-
-#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
-static bool venus_guest_halted;
-static int virgl_pool_busy(uint64_t handle, uint64_t offset, size_t bytes, unsigned *slots) {
-	struct lkl_ctl_dmempool_args args = {
-		.size = sizeof(args), .cmd = LKL_DMEMPOOL_BUSY,
-		.handle = handle, .va = offset, .len = bytes
-	};
-	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &args);
-	if (rc == 0) *slots = args.nslots;
-	return rc;
-}
-#endif
-
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0 && defined(PS5WL_BALLOON) && PS5WL_BALLOON
-static void balloon_budget_refresh(void);
-#endif
-static void host_memory_tick(void) {
-#ifndef PS5WL_BOOT_RECIPE_TEST
-	struct timespec now = {0};
-	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return;
-	const uint64_t ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
-	/* The compositor's ru_maxrss is a high-water mark. Only after it reaches
-	 * the pressure threshold do we query current RSS for this PID; both the
-	 * syscall and logging run on this worker, never the Wayland event loop. */
-	if (!host_rss_last_ns || ns - host_rss_last_ns >= 1000000000ull) {
-		host_rss_last_ns = ns;
-#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
-		(void)ps5wl_gpud_virgl_pool_reap(virgl_pool_busy, 4);
-		/* Give back Venus direct chunks that grew on demand and have been idle (SDK + core calls: this worker, never a vkr
-		 * worker or the Wayland loop). */
-		if (!__atomic_load_n(&venus_guest_halted, __ATOMIC_ACQUIRE)) (void)ps5wl_venus_trim(ns / 1000000ull, false);
-#endif
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0 && defined(PS5WL_BALLOON) && PS5WL_BALLOON
-		balloon_budget_refresh();     /* the arena's live bytes and capacity, for the budget's balloon headroom */
-#endif
-		struct rusage peak = {0};
-		if (getrusage(RUSAGE_SELF, &peak) == 0 &&
-				peak.ru_maxrss >= 1536L * 1024L) {
-			const pid_t pid = getpid();
-			struct kinfo_proc proc = {0};
-			size_t size = 0;
-			const int rc = host_kinfo_proc(pid, &proc, &size);
-			const size_t min_size = offsetof(struct kinfo_proc, ki_rssize) +
-					sizeof(proc.ki_rssize);
-			if (rc == 0 && size >= min_size && proc.ki_structsize >= (int)min_size &&
-					proc.ki_pid == pid && proc.ki_rssize >= 0) {
-				const uint64_t current_kb = (uint64_t)proc.ki_rssize *
-						(uint64_t)getpagesize() / 1024u;
-				if (current_kb >= 1536u * 1024u)
-					wlr_log(WLR_INFO, "host-memory: own-rss pid=%d current_kb=%llu peak_kb=%lld pages=%lld source=kern.proc.pid",
-							pid, (unsigned long long)current_kb,
-							(long long)peak.ru_maxrss, (long long)proc.ki_rssize);
-			} else if (!host_rss_error_last_ns ||
-					ns - host_rss_error_last_ns >= 15000000000ull) {
-				host_rss_error_last_ns = ns;
-				wlr_log(WLR_INFO, "host-memory: own-rss status=%d pid=%d returned=%zu structsize=%d observed_pid=%d",
-						rc ? errno : EPROTO, pid, size,
-						proc.ki_structsize, proc.ki_pid);
-			}
-		}
-	}
-	if (host_memory_last_ns && ns - host_memory_last_ns < 15000000000ull)
-		return;
-	host_memory_last_ns = ns;
-	host_memory_sample();
-#endif
-}
-
 static bool ledger_window_expired(struct timespec now, struct timespec started) {
 	return now.tv_sec - started.tv_sec > 4 ||
 		(now.tv_sec - started.tv_sec == 4 && now.tv_nsec >= started.tv_nsec);
@@ -1485,12 +988,6 @@ static void guest_ledger_follow(void) {
 void ps5wl_session_poll_core_state(void);
 static void *guest_diag_run(void *data) {
 	(void)data;
-#ifndef PS5WL_BOOT_RECIPE_TEST
-	/* Establish own-PID VMMAP baseline on this worker before guest BOOT.
-	 * If this first map fails, pre-baseline tracked allocations remain
-	 * bounded and the next diagnostics tick may establish the baseline. */
-	host_memory_tick();
-#endif
 	pthread_mutex_lock(&guest_diag.mutex);
 	guest_diag.initial_sample_complete = true;
 	pthread_cond_broadcast(&guest_diag.ready);
@@ -1524,7 +1021,6 @@ static void *guest_diag_run(void *data) {
 			else
 				ps5wl_session_log_poll();
 			ps5wl_session_poll_core_state();
-			host_memory_tick();
 		}
 		pthread_mutex_lock(&guest_diag.mutex);
 		guest_diag.busy = false;
@@ -1703,11 +1199,6 @@ int ps5wl_session_diag_stop(void) {
 	pthread_mutex_unlock(&guest_diag.mutex);
 	int rc = pthread_join(guest_diag.thread, NULL);
 	if (rc) return -rc; /* do not DETACH while guest diagnostics still run */
-#ifndef PS5WL_BOOT_RECIPE_TEST
-	/* Once the sampler stops, an established mapping baseline cannot be
-	 * trusted for future native allocations in a plain compositor. */
-	ps5wl_gpu_budget_flexible_sample(false, 0, 0, 0, 0);
-#endif
 	pthread_mutex_lock(&guest_diag.mutex);
 	guest_diag.running = false;
 	wlr_log(WLR_INFO, "guest-console: diagnostics worker stopped skipped_ticks=%u",
@@ -1843,290 +1334,9 @@ static const struct ps5wl_dmem_ops donate_ops = {
 };
 static struct ps5wl_donation donation;
 
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-/*
- * GPU balloon (docs/PS5_GPU_BALLOON.md in the core tree): guest RAM the Linux guest lends back to the GPU, so there is no fixed split between the guest
- * and gpud/RADV/Venus.  The lifecycle follows the guest's: CONFIG before BOOT (the core adds the device only when enabled), the arena starts after BOOT,
- * stops after HALT (the core dropped every lent window; nothing is returned to it), and the donation is never released to the SDK while a consumer
- * can still map a lent range.
- */
-static bool balloon_configured;
-static bool balloon_started;
-static uint64_t balloon_retained_bytes;      /* arena bytes still allocated at HALT: gpud/RADV may still map them */
-
-static void balloon_log(const char *fmt, ...) {
-	char line[512];
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap);
-	wlr_log(WLR_INFO, "%s", line);
-}
-
-/* BOOT is next: ask the core for the balloon device.  An older core (-ENOSYS) boots as before, without. */
-static void balloon_configure(void) {
-	struct ps5wl_balloon_cfg cfg = {
-		.floor_bytes = (uint64_t)PS5WL_BALLOON_FLOOR_MIB << 20, .contig = 1, .log = balloon_log, .ctl = ps5wl_core_ctl,
-	};
-	int rc = ps5wl_balloon_configure(&cfg);
-	balloon_configured = rc == 0;
-	if (rc)
-		wlr_log(WLR_INFO, "session: balloon unavailable rc=%d: the GPU keeps the SDK's direct memory only", rc);
-}
-
-static void balloon_budget_refresh(void) {
-#ifndef PS5WL_BOOT_RECIPE_TEST
-	struct ps5wl_dmem_stats st;
-	if (!__atomic_load_n(&balloon_started, __ATOMIC_ACQUIRE)) return;
-	ps5wl_dmem_stats_get(&st);
-	ps5wl_gpu_budget_set_balloon(ps5wl_balloon_capacity(), st.used_bytes);
-	/* An event log, not a poll: one line when the amount lent to the GPU moved by 128 MiB since the last line. */
-	static uint64_t logged_lent;
-	if (st.lent_bytes + (128ull << 20) <= logged_lent || st.lent_bytes >= logged_lent + (128ull << 20)) {
-		logged_lent = st.lent_bytes;
-		wlr_log(WLR_INFO, "session: balloon lent=%llu MiB used=%llu MiB idle=%llu MiB get_windows=%llu put_windows=%llu reclaim_windows=%llu get_failures=%llu dead=%d",
-				(unsigned long long)(st.lent_bytes >> 20), (unsigned long long)(st.used_bytes >> 20), (unsigned long long)(st.idle_bytes >> 20),
-				(unsigned long long)st.get_windows, (unsigned long long)st.put_windows, (unsigned long long)st.reclaim_windows,
-				(unsigned long long)st.get_failures, (int)st.dead);
-	}
-#endif
-}
-
-/* BOOT succeeded: the arena over the donation's extents (guest RAM order); the budget gets its headroom. */
-static void balloon_start(void) {
-	struct ps5wl_dmem_ext ext[PS5WL_DONATE_MAX_RUNS];
-	unsigned i;
-	if (!balloon_configured || donation.n == 0 || donation.n > PS5WL_DONATE_MAX_RUNS)
-		return;
-	for (i = 0; i < donation.n; i++) {
-		ext[i].phys = (uint64_t)donation.ext[i].phys;
-		ext[i].len = donation.ext[i].len;
-	}
-	int rc = ps5wl_balloon_start(ext, donation.n, donation.total - ((uint64_t)PS5WL_BOOT_RESERVE_MIB << 20));
-	if (rc) {
-		wlr_log(WLR_ERROR, "session: balloon arena did not start rc=%d: the GPU keeps the SDK's direct memory only", rc);
-		return;
-	}
-	__atomic_store_n(&balloon_started, true, __ATOMIC_RELEASE);
-	balloon_budget_refresh();
-	wlr_log(WLR_INFO, "session: balloon %s, capacity %llu MiB over the SDK's direct memory",
-			ps5wl_balloon_active() ? "active" : "in SDK fallback", (unsigned long long)(ps5wl_balloon_capacity() >> 20));
-}
-
-/* HALT returned: the core dropped every lent window.  Remember what gpud/RADV may still map, stop the arena (nothing is PUT). */
-static void balloon_halted(void) {
-	struct ps5wl_dmem_stats st;
-	if (!balloon_started) return;
-	ps5wl_dmem_stats_get(&st);
-	balloon_retained_bytes = st.used_bytes;
-	__atomic_store_n(&balloon_started, false, __ATOMIC_RELEASE);
-	ps5wl_balloon_stop();
-#ifndef PS5WL_BOOT_RECIPE_TEST
-	ps5wl_gpu_budget_set_balloon(0, 0);
-#endif
-	wlr_log(WLR_INFO, "session: balloon stopped after HALT; %llu KiB of lent memory still allocated to gpud",
-			(unsigned long long)(balloon_retained_bytes >> 10));
-}
-#endif
-#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
-static uint64_t venus_pool_handle;
-static size_t venus_pool_budget_bytes;
-static bool venus_pool_registered;
-
-static void venus_pool_log(const char *fmt, ...) {
-	char line[512];
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(line, sizeof(line), fmt, ap);
-	va_end(ap);
-	wlr_log(WLR_INFO, "venus-pool: %s", line);
-}
-
-/* Core side of the pool's on-demand chunks (ps5wl_venus_set_ops): EXPORT/RELEASE of a range of THIS process, any thread. */
-static int venus_chunk_export(void *address, size_t length, uint64_t *handle) {
-	struct lkl_ctl_dmempool_args pool = {
-		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_EXPORT,
-		.va = (lkl_u64)(uintptr_t)address, .len = length
-	};
-	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
-	venus_pool_log("core export (grow) rc=%d va=%p size=%zu handle=0x%llx runs=%u pool_bytes=%llu pools=%u why=%u why_va=0x%llx",
-			rc, address, length, (unsigned long long)pool.handle, pool.nruns,
-			(unsigned long long)pool.pool_bytes, pool.npools, pool.why, (unsigned long long)pool.why_va);
-	if (rc) return rc;
-	*handle = pool.handle;
-	return *handle ? 0 : -EPROTO;
-}
-
-static int venus_chunk_release(uint64_t handle) {
-	struct lkl_ctl_dmempool_args pool = {
-		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_RELEASE, .handle = handle
-	};
-	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
-	if (rc && rc != -ENOENT)
-		venus_pool_log("core release (trim) rc=%d handle=0x%llx slots=%u pools=%u",
-				rc, (unsigned long long)handle, pool.nslots, pool.npools);
-	return rc == -ENOENT ? 0 : rc;
-}
-
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-/* A grown chunk is a run of guest RAM the guest lent (the arena waits up to 1.5 s for the guest to inflate). */
-static int venus_chunk_dmem_alloc(size_t length, size_t alignment, int64_t *physical) {
-	uint64_t dmem = 0;
-	int rc = ps5wl_balloon_alloc(length, alignment, 1500, &dmem);
-	if (rc) return rc;
-	*physical = (int64_t)dmem;
-	return 0;
-}
-static int venus_chunk_dmem_free(int64_t physical, size_t length) {
-	return ps5wl_balloon_free((uint64_t)physical, length);
-}
-#endif
-
-static const struct ps5wl_venus_ops venus_chunk_ops = {
-	.export_range = venus_chunk_export,
-	.release_range = venus_chunk_release,
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-	.dmem_alloc = venus_chunk_dmem_alloc,
-	.dmem_free = venus_chunk_dmem_free,
-#endif
-};
-
-static int venus_pool_export(void) {
-	int64_t start = -1;
-	size_t available = 0;
-	const int64_t end = sceKernelGetDirectMemorySize();
-	const uint64_t gib = UINT64_C(1) << 30;
-	int rc = end > (int64_t)gib ?
-		sceKernelAvailableDirectMemorySize((int64_t)gib, end, (size_t)gib,
-				&start, &available) : -1;
-	size_t donation_bytes = (size_t)PS5WL_DONATE_MIB << 20;
-	if (donation_bytes > available)
-		donation_bytes = available & ~((size_t)gib - 1);
-	venus_pool_log("upper guest budget rc=0x%x start=0x%llx largest=%zu requested_donation=%zu",
-			rc, (unsigned long long)start, available, donation_bytes);
-	if (rc || start < (int64_t)gib || donation_bytes < 2 * gib)
-		return -ENOMEM;
-	/* A clean pool refusal keeps the existing SHM route; an SDK
-	 * unmap/release failure MUST NOT boot with physical pages still owned
-	 * but unregistered. A top-end 512 MiB pool leaves the 8 GiB donor whole,
-	 * keeps at least a GiB of high direct memory and the low RADV floor. */
-	/* Charge physical pool capacity before its SDK allocation, not when a
-	 * guest later suballocates already-owned direct pages. */
-	const size_t pool_budget = (size_t)PS5WL_VENUS_POOL_MIB << 20;
-	int admission = ps5wl_gpu_budget_reserve(PS5WL_GPU_BUDGET_VENUS_POOL, pool_budget);
-	if (admission) {
-		venus_pool_log("native GPU budget refused Venus direct pool size=%zu status=%d fallback=shm",
-				pool_budget, admission);
-		return 0;
-	}
-	venus_pool_budget_bytes = pool_budget;
-	rc = ps5wl_venus_prepare(pool_budget, donation_bytes, venus_pool_log);
-	if (rc == -ENOMEM) {
-		ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, venus_pool_budget_bytes);
-		venus_pool_budget_bytes = 0;
-		venus_pool_log("pool reservation refused without retained pages; using existing SHM path");
-		return 0;
-	}
-	if (rc) return rc;
-	void *address = NULL;
-	size_t length = 0;
-	rc = ps5wl_venus_mapping(&address, &length);
-	if (rc) return rc;
-	if (length > venus_pool_budget_bytes) return -EPROTO;
-	if (length < venus_pool_budget_bytes) {
-		ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL,
-				venus_pool_budget_bytes - length);
-		venus_pool_budget_bytes = length;
-	}
-	struct lkl_ctl_dmempool_args pool = {
-		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_EXPORT,
-		.va = (lkl_u64)(uintptr_t)address, .len = length
-	};
-	rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
-	venus_pool_log("core export rc=%d va=%p size=%zu handle=0x%llx runs=%u pool_bytes=%llu why=%u why_va=0x%llx",
-			rc, address, length, (unsigned long long)pool.handle,
-			pool.nruns, (unsigned long long)pool.pool_bytes, pool.why,
-			(unsigned long long)pool.why_va);
-	if (rc) return rc;
-	venus_pool_handle = pool.handle; /* Keep a successful export for HALT rollback. */
-	if (!venus_pool_handle) return -EPROTO;
-	rc = ps5wl_venus_register(venus_pool_handle);
-	if (!rc) {
-		venus_pool_registered = true;
-		ps5wl_venus_set_ops(&venus_chunk_ops);   /* from here a request that fits no chunk grows the pool */
-	}
-	return rc;
-}
-
-static int venus_pool_release_core(void) {
-	if (!venus_pool_handle) return 0;
-	struct lkl_ctl_dmempool_args pool = {
-		.size = sizeof(pool), .cmd = LKL_DMEMPOOL_RELEASE,
-		.handle = venus_pool_handle
-	};
-	int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &pool);
-	/* HALT of a booted core already drops every pool; an unbooted core
-	 * instead keeps it until this explicit RELEASE. Both are successful. */
-	venus_pool_log("core release after HALT rc=%d handle=0x%llx slots=%u pools=%u",
-			rc, (unsigned long long)venus_pool_handle, pool.nslots, pool.npools);
-	return rc == -ENOENT ? 0 : rc;
-}
-
-/* HALT already succeeded: a failing pool RELEASE must not turn it into a refusal (the session would retry
- * a HALT that the core has completed). Bounded: three attempts 100 ms apart, then log and report HALT's
- * success; the gpud stop path unregisters the pool afterwards (ps5wl_session_venus_release). */
-static int venus_pool_release_core_bounded(void) {
-	const struct timespec pause = { .tv_nsec = 100000000 };
-	int rc = 0;
-	for (unsigned attempt = 1; attempt <= 3; attempt++) {
-		rc = venus_pool_release_core();
-		if (!rc) return 0;
-		wlr_log(WLR_ERROR, "session: Venus pool core release after HALT failed rc=%d attempt=%u/3", rc, attempt);
-		if (attempt < 3)
-			nanosleep(&pause, NULL);
-	}
-	wlr_log(WLR_ERROR, "session: Venus pool core release still failing rc=%d after 3 attempts; HALT itself succeeded, reporting HALT success (the gpud stop path unregisters the pool)", rc);
-	return 0;
-}
-
-int ps5wl_session_venus_release(void) {
-	size_t length = 0, free_bytes = 0;
-	if (ps5wl_venus_capacity(&length, &free_bytes) == -ENODEV)
-		return 0;
-	if (!venus_guest_halted) return -EBUSY;
-	/* Called only after successful guest HALT and a completed GPUD worker
-	 * drain: the core has removed every guest slot, including stale peer-EOF
-	 * mappings. Return quarantined slices before unregistering the pool. */
-	ps5wl_gpud_virgl_pool_release_after_halt();
-	if (venus_pool_registered) {
-		ps5wl_venus_set_ops(NULL);
-		int rc = ps5wl_venus_unregister(venus_pool_handle);
-		if (rc) return rc;
-		venus_pool_registered = false;
-	}
-	int rc = ps5wl_venus_release(true);
-	if (!rc) {
-		if (venus_pool_budget_bytes) {
-			ps5wl_gpu_budget_release(PS5WL_GPU_BUDGET_VENUS_POOL, venus_pool_budget_bytes);
-			venus_pool_budget_bytes = 0;
-		}
-		venus_pool_handle = 0;
-		venus_guest_halted = false;
-	}
-	return rc;
-}
-#endif
-
-
 static int ps5_donate_ram(void *ctx) {
 	int rc;
 
-#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
-	/* BIND completed in attach; export the physical pool before allocating
-	 * or donating guest RAM so no GPUD worker calls an SDK memory allocator. */
-	rc = venus_pool_export();
-	if (rc) return rc;
-#endif
 	(void)ctx;
 	wlr_log(WLR_INFO, "session: allocating up to %u MiB donation in %u MiB extents (%s VA)",
 			(unsigned)PS5WL_DONATE_MIB, (unsigned)PS5WL_DONATE_EXTENT_MIB,
@@ -2188,10 +1398,6 @@ static int ps5_donate_ram(void *ctx) {
 #endif
 	if (!rc) {
 		int64_t free_start = -1;
-#if !defined(PS5WL_BOOT_RECIPE_TEST) && !PS5WL_VIDEOOUT_ONLY
-		struct ps5wl_gpu_budget_snapshot direct_before = {0};
-		ps5wl_gpu_budget_snapshot(&direct_before);
-#endif
 		size_t largest_free = 0;
 		int64_t pool = sceKernelGetDirectMemorySize();
 		int free_rc = sceKernelAvailableDirectMemorySize(0, pool, 16384,
@@ -2200,21 +1406,6 @@ static int ps5_donate_ram(void *ctx) {
 				free_rc, (unsigned long long)free_start, largest_free,
 				largest_free >> 20, (unsigned long long)(donation.total >> 20),
 				(unsigned long long)(donation.total >> 20) - PS5WL_BOOT_RESERVE_MIB);
-#if !defined(PS5WL_BOOT_RECIPE_TEST) && !PS5WL_VIDEOOUT_ONLY
-		/* The largest measured free extent is a conservative available
-		 * capacity; subtract the system reserve and add tracked live once. */
-		if (free_rc || largest_free <= ((size_t)PS5WL_GPU_DIRECT_RESERVE_MIB << 20)) {
-			wlr_log(WLR_ERROR, "session: cannot establish post-donation GPU direct reserve rc=0x%x free=%zu reserve_mib=%u",
-					free_rc, largest_free, (unsigned)PS5WL_GPU_DIRECT_RESERVE_MIB);
-			return -ENOMEM;
-		}
-		int budget_rc = ps5wl_gpu_budget_direct_free(
-				largest_free, direct_before.direct_live_bytes);
-		if (budget_rc) {
-			wlr_log(WLR_ERROR, "session: post-donation GPU direct budget unavailable rc=%d", budget_rc);
-			return -budget_rc;
-		}
-#endif
 	}
 	return rc;
 }
@@ -2226,16 +1417,6 @@ static int ps5_ram_return(void *ctx) {
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: core RAM_RETURN end rc=%d", rc);
 	if (rc < 0)
 		return rc;
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-	if (balloon_retained_bytes) {
-		/* gpud/RADV still map lent windows (they are unmapped after the gpud drain, after this point): releasing the extents under them
-		 * would pull the pages from live mappings.  The memory is this process's until the native exit reclaims it, exactly like the
-		 * other drain-refused paths. */
-		wlr_log(WLR_INFO, "session: donated memory kept until process exit: %llu KiB of it is still allocated to gpud",
-				(unsigned long long)(balloon_retained_bytes >> 10));
-		return rc;
-	}
-#endif
 	wlr_log(WLR_INFO, "session: donated native mappings release begin");
 	rc = ps5wl_donation_release(&donate_ops, &donation);
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: donated native mappings release end rc=%d", rc);
@@ -2274,38 +1455,6 @@ static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
-	/* BOOT reserves the guest frame table INSIDE the blocking syscall, so
-	 * pre-BOOT MAP always returns ENXIO. Run QUERY -> one-frame selftest ->
-	 * QUIESCE_ARM on another thread concurrently with BOOT. The core waits
-	 * for gpud GET_PARAM(0x10A1) BEFORE exposing virgl to the guest; there
-	 * is never a software-GL fallback or a preflight on the main loop. */
-	bool rammap_started = false;
-	if (ps5wl_session_virgl_enabled()) {
-		uint64_t guest_ram_bytes = 0;
-		int preflight_rc = ps5wl_session_guest_ram_bytes(
-			(unsigned)(donation.total >> 20), &guest_ram_bytes);
-		if (!preflight_rc)
-			preflight_rc = ps5wl_session_rammap_begin(guest_ram_bytes);
-		if (!preflight_rc) {
-			/* 2D (dumb) scanouts: SDK views of the donated pages. A refusal
-			 * leaves 0x10A4 at 1 (3D only): 2D shows no output, never a copy. */
-			int dumb_rc = ps5wl_session_dumb_begin(&donation, guest_ram_bytes);
-			if (dumb_rc)
-				wlr_log(WLR_ERROR, "session: 2D scanout windows unavailable rc=%d; 2D clients show no output", dumb_rc);
-		}
-		if (preflight_rc) {
-			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight could not start rc=%d; refusing guest BOOT",
-				preflight_rc);
-			return preflight_rc;
-		}
-		rammap_started = true;
-	}
-#else
-	/* No donated guest pages means no in-place virgl backing. */
-	if (ps5wl_session_virgl_enabled()) return -EOPNOTSUPP;
-	bool rammap_started = false;
-#endif
 	ps5_guest_clock_set_origin(0);
 	/* Arm on the diagnostics worker before the BOOT syscall can emit its
 	 * first ledger line. This worker already owns the LOG_READ cursor. */
@@ -2316,24 +1465,21 @@ static int ps5_boot(void *ctx) {
 		pthread_cond_signal(&guest_diag.ready);
 	}
 	pthread_mutex_unlock(&guest_diag.mutex);
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-	balloon_configure();
-#endif
 	wlr_log(WLR_INFO, "session: BOOT begin%s",
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 			" with donated RAM");
+	{
+		/* 2D (dumb) scanouts are shown in place: the GPU host maps SDK views of the donated pages for the GPU (ram_window.c). A refusal leaves 2D clients without
+		 * output, never with a copy. */
+		const int window_rc = ps5wl_ram_window_begin(&donation);
+		if (window_rc)
+			wlr_log(WLR_ERROR, "session: 2D scanout windows unavailable rc=%d; 2D clients show no output", window_rc);
+	}
 	int rc = ps5wl_session_boot_core((unsigned)(donation.total >> 20));
 #else
 			" without donation");
 	int rc = ps5wl_session_boot_core(0);
 #endif
-	if (rammap_started) {
-		int preflight_rc = ps5wl_session_rammap_finish(rc != 0);
-		if (preflight_rc && !rc) rc = preflight_rc;
-		if (preflight_rc)
-			wlr_log(WLR_ERROR, "session: RAMMAP BOOT preflight failed rc=%d BOOT_rc=%d",
-				preflight_rc, rc);
-	}
 	/* The recipe also performs BRIDGE ADD after BOOT. The follower was
 	 * already active throughout that gap; wake it for an immediate read. */
 	pthread_mutex_lock(&guest_diag.mutex);
@@ -2350,9 +1496,6 @@ static int ps5_boot(void *ctx) {
 	pthread_mutex_unlock(&guest_diag.mutex);
 	if (rc)
 		return rc;
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-	balloon_start();
-#endif
 	struct lkl_snap_core core = {0};
 	const size_t origin_end = offsetof(struct lkl_snap_core, guest_clock_origin_ns) +
 		sizeof(core.guest_clock_origin_ns);
@@ -2853,15 +1996,7 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 		int rc = ps5_halt_once(remaining);
 		wlr_log(rc == 0 ? WLR_INFO : WLR_ERROR, "session: HALT syscall end attempt=%u rc=%d", ++tries, rc);
 		if (rc == 0) {
-#if defined(PS5WL_BALLOON) && PS5WL_BALLOON
-			balloon_halted();
-#endif
-#if defined(PS5WL_VENUS_DIRECT_POOL) && PS5WL_VENUS_DIRECT_POOL
-			__atomic_store_n(&venus_guest_halted, true, __ATOMIC_RELEASE);
-			return venus_pool_release_core_bounded();
-#else
 			return 0;
-#endif
 		}
 		/* The core's own refusal lines (teardown refused ...) are in its ring: surface them now. */
 		ps5wl_session_halt_drain();

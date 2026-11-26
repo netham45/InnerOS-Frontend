@@ -1,7 +1,7 @@
 /* Every path by which compositor teardown/exit can refuse or wait, and how each ends.
  * COMPLETES = ends by itself once the core's HALT returns 0. BOUNDED+LOGGED = ends or escalates
  * after a fixed bound and says so in the log. RETAINED BY DESIGN = refuses (or waits) until HALT 0 on
- * purpose: guest pages are still mapped by gpud or owned by the core, releasing them is memory
+ * purpose: guest pages are still referenced by the GPU host or owned by the core, releasing them is memory
  * corruption and process_exit is never a safe recovery. Every retry is logged, never silent.
  *
  *  1. ps5_safety_wait_boot_halt (backend/ps5/safety.c, called by ps5_halt and ps5_safety_phase_end):
@@ -20,27 +20,21 @@
  *     teardown() treats every rc < 0 as a refusal under PS5WL_PS5 (no RAM_RETURN, DETACH or
  *     process_exit with live guest pages); each refusal logs its rc class. RETAINED BY DESIGN,
  *     same retry and counters as 2.
- *  4. venus_pool_release_core after a successful HALT (ps5_halt): at most 3 attempts 100 ms apart;
- *     a persistent failure is logged and HALT still returns 0, because HALT itself succeeded (a
- *     booted core's HALT already dropped every pool; the gpud stop path unregisters it through
- *     ps5wl_session_venus_release). BOUNDED+LOGGED.
- *  5. ram_return -EBUSY (ps5_ram_return -> ps5wl_donation_return): the core still owns the RAM, so
+ *  4. ram_return -EBUSY (ps5_ram_return -> ps5wl_donation_return): the core still owns the RAM, so
  *     the donation stays retained; teardown() logs "RAM_RETURN failed" and finishes with errors
  *     (the session is done, there is no retry because HALT already succeeded). The RAM is reclaimed
  *     only by the native app exit. RETAINED BY DESIGN, logged once per teardown.
- *  6. ps5_detach diagnostics-worker join failure (ps5wl_session_diag_stop in ps5_detach): the join
+ *  5. ps5_detach diagnostics-worker join failure (ps5wl_session_diag_stop in ps5_detach): the join
  *     itself has no timeout (the worker only finishes an in-flight tick, whose core ctl fails fast
  *     after HALT; 30 s safety grace armed) and fails only on a pthread error. That rc is returned,
  *     teardown() logs "DETACH failed" and finishes with errors; DETACH is never run while the
  *     worker may still touch the core. BOUNDED+LOGGED, no retry.
- *  7. ps5wl_session_destroy retry loop (display loop already gone, so no timer): while teardown()
+ *  6. ps5wl_session_destroy retry loop (display loop already gone, so no timer): while teardown()
  *     returns -EBUSY it sleeps 1 s and tries again, re-arming the safety grace each time. Same as
  *     finish()'s 1 s re-arm timer in the live loop. RETAINED BY DESIGN until HALT 0 (COMPLETES then).
- *  8. stop_gpu_daemon (ps5wl.c), after teardown() finished the session: ps5wl_gpud_stop(5000)
- *     answering -EBUSY or a drain error, or a failed Venus pool release, logs its reason and calls
- *     ps5_process_exit(1) so the native app exit reclaims what gpud still maps. BOUNDED+LOGGED
- *     (5 s drain). The core is already HALTed and its RAMMAP windows revoked, so this exit revokes
- *     nothing under a running guest.
+ *  7. stop_gpu_host (ps5wl.c), after teardown() finished the session: the core's HALT already ran ops->shutdown (vrend
+ *     destroyed, render-server threads joined); ps5wl_gpu_host_stop() is then idempotent and joins what a refused or
+ *     skipped shutdown left. It has no bound of its own beyond the 8 s safety grace armed by the caller.
  */
 #include "session.h"
 
@@ -53,9 +47,9 @@
 #include <wlr/util/log.h>
 
 #ifdef PS5WL_PS5
-/* A refused RAMMAP quiesce keeps live guest pages mapped in gpud. The
- * compositor must retry HALT rather than forcing process_exit to revoke
- * mappings underneath still-running GPU workers. */
+/* A refused HALT keeps live guest pages referenced by the GPU host. The
+ * compositor must retry HALT rather than forcing process_exit underneath
+ * still-running GPU workers. */
 extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
 /* Test seams (weak symbols like ps5_safety_grace; production defines neither): the clock of the refusal
  * counters (default CLOCK_MONOTONIC) and the delay between refused HALT rounds (default 1000 ms). */
@@ -92,7 +86,7 @@ static const struct ps5wl_session_config defaults = {
 	.poll_ms = 250,
 	.power_off_timeout_ms = 60000,
 #ifdef PS5WL_PS5
-	.halt_timeout_ms = 12000, /* core's RAMMAP barrier alone may need 5 s */
+	.halt_timeout_ms = 12000, /* core's HALT quiesce alone may need 5 s */
 #else
 	.halt_timeout_ms = 3000,
 #endif
@@ -214,7 +208,7 @@ static void finish(struct ps5wl_session *s) {
 	if (result < 0) {
 #ifdef PS5WL_PS5
 		/* An in-flight vrend submit can outlive the core's 5 s barrier.
-		 * The next HALT re-requests quiesce; never tear down gpud/VideoOut
+		 * The next HALT re-requests quiesce; never tear down the GPU host/VideoOut
 		 * or return donated memory while the guest pages remain mapped. */
 		s->halt_retry = wl_event_loop_add_timer(s->loop, halt_retry_tick, s);
 		if (s->halt_retry)

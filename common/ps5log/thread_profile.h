@@ -9,53 +9,53 @@
 #include <time.h>
 
 /* One owner per instance: no locks, heap allocations, or per-event logging. */
-enum gpud_profile_reason { GPUD_POLL, GPUD_RECV, GPUD_WORK, GPUD_REASON_COUNT };
-struct gpud_profile_bucket {
+enum thread_profile_reason { TPROF_POLL, TPROF_RECV, TPROF_WORK, TPROF_REASON_COUNT };
+struct thread_profile_bucket {
     uint64_t n, cpu_ns, off_ns, longest_ns, longest_at_ms;
     uint64_t latency[64];
 };
-struct gpud_profile {
+struct thread_profile {
     const char *name;
     const char *const *labels;
     uint64_t window_ns, read_wall_ns, read_cpu_ns;
-    struct gpud_profile_bucket reason[GPUD_REASON_COUNT];
+    struct thread_profile_bucket reason[TPROF_REASON_COUNT];
 };
-struct gpud_profile_stamp { uint64_t wall_ns, cpu_ns; };
-static _Thread_local bool gpud_profile_clock_failed;
+struct thread_profile_stamp { uint64_t wall_ns, cpu_ns; };
+static _Thread_local bool thread_profile_clock_failed;
 
-static inline uint64_t gpud_profile_clock(clockid_t id)
+static inline uint64_t thread_profile_clock(clockid_t id)
 {
     struct timespec t;
-    if (gpud_profile_clock_failed) return 0;
+    if (thread_profile_clock_failed) return 0;
     if (clock_gettime(id, &t)) {
-        gpud_profile_clock_failed = true;
+        thread_profile_clock_failed = true;
         ps5log("profile thread clock unavailable id=%d errno=%d; counters disabled", (int)id, errno);
         return 0;
     }
     return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
 }
-static inline struct gpud_profile_stamp gpud_profile_now(void)
+static inline struct thread_profile_stamp thread_profile_now(void)
 {
-    return (struct gpud_profile_stamp){ gpud_profile_clock(CLOCK_MONOTONIC),
-                                        gpud_profile_clock(CLOCK_THREAD_CPUTIME_ID) };
+    return (struct thread_profile_stamp){ thread_profile_clock(CLOCK_MONOTONIC),
+                                        thread_profile_clock(CLOCK_THREAD_CPUTIME_ID) };
 }
-static inline void gpud_profile_init_reasons(struct gpud_profile *p, const char *name,
+static inline void thread_profile_init_reasons(struct thread_profile *p, const char *name,
                                              const char *const *labels)
 {
-    *p = (struct gpud_profile){ .name = name, .labels = labels,
-                                .window_ns = gpud_profile_clock(CLOCK_MONOTONIC) };
+    *p = (struct thread_profile){ .name = name, .labels = labels,
+                                .window_ns = thread_profile_clock(CLOCK_MONOTONIC) };
 }
-static inline void gpud_profile_init(struct gpud_profile *p, const char *name)
+static inline void thread_profile_init(struct thread_profile *p, const char *name)
 {
     static const char *const labels[] = { "poll", "recv", "work" };
-    gpud_profile_init_reasons(p, name, labels);
+    thread_profile_init_reasons(p, name, labels);
 }
-static inline void gpud_profile_duration(struct gpud_profile *p, enum gpud_profile_reason reason,
+static inline void thread_profile_duration(struct thread_profile *p, enum thread_profile_reason reason,
                                          uint64_t wall, uint64_t cpu, uint64_t at_ms)
 {
-    if (gpud_profile_clock_failed) return;
+    if (thread_profile_clock_failed) return;
     if (cpu > wall) cpu = wall; /* CLOCK_* reads are sequential, at nanosecond granularity. */
-    struct gpud_profile_bucket *b = &p->reason[reason];
+    struct thread_profile_bucket *b = &p->reason[reason];
     b->n++;
     b->cpu_ns += cpu;
     b->off_ns += wall - cpu;
@@ -65,27 +65,27 @@ static inline void gpud_profile_duration(struct gpud_profile *p, enum gpud_profi
     if (index > 63) index = 63;
     b->latency[index]++;
 }
-static inline void gpud_profile_add(struct gpud_profile *p, enum gpud_profile_reason reason,
-                                    struct gpud_profile_stamp start, struct gpud_profile_stamp end)
+static inline void thread_profile_add(struct thread_profile *p, enum thread_profile_reason reason,
+                                    struct thread_profile_stamp start, struct thread_profile_stamp end)
 {
-    gpud_profile_duration(p, reason, end.wall_ns - start.wall_ns, end.cpu_ns - start.cpu_ns,
+    thread_profile_duration(p, reason, end.wall_ns - start.wall_ns, end.cpu_ns - start.cpu_ns,
                           start.wall_ns / 1000000);
 }
-static inline void gpud_profile_work(struct gpud_profile *p, struct gpud_profile_stamp start,
-                                     struct gpud_profile_stamp end, uint64_t read_wall, uint64_t read_cpu)
+static inline void thread_profile_work(struct thread_profile *p, struct thread_profile_stamp start,
+                                     struct thread_profile_stamp end, uint64_t read_wall, uint64_t read_cpu)
 {
-    if (gpud_profile_clock_failed) return;
+    if (thread_profile_clock_failed) return;
     uint64_t wall = end.wall_ns - start.wall_ns - (p->read_wall_ns - read_wall);
     uint64_t cpu = end.cpu_ns - start.cpu_ns - (p->read_cpu_ns - read_cpu);
-    gpud_profile_duration(p, GPUD_WORK, wall, cpu, start.wall_ns / 1000000);
+    thread_profile_duration(p, TPROF_WORK, wall, cpu, start.wall_ns / 1000000);
 }
-static inline void gpud_profile_report(struct gpud_profile *p, uint64_t now, int force)
+static inline void thread_profile_report(struct thread_profile *p, uint64_t now, int force)
 {
-    if (gpud_profile_clock_failed) return;
+    if (thread_profile_clock_failed) return;
     if (!force && now - p->window_ns < UINT64_C(15000000000)) return;
     const char *const *reasons = p->labels;
-    for (unsigned i = 0; i < GPUD_REASON_COUNT; i++) {
-        const struct gpud_profile_bucket *b = &p->reason[i];
+    for (unsigned i = 0; i < TPROF_REASON_COUNT; i++) {
+        const struct thread_profile_bucket *b = &p->reason[i];
         uint64_t rank = b->n ? (b->n / 100) * 99 + ((b->n % 100) * 99 + 99) / 100 : 0;
         if (!rank && b->n) rank = 1;
         unsigned k = 0;
@@ -98,10 +98,10 @@ static inline void gpud_profile_report(struct gpud_profile *p, uint64_t now, int
     }
     const char *name = p->name;
     const char *const *labels = p->labels;
-    *p = (struct gpud_profile){ .name = name, .labels = labels, .window_ns = now };
+    *p = (struct thread_profile){ .name = name, .labels = labels, .window_ns = now };
 }
 #else
 /* Dispatch signatures accept a pointer without materializing profiling state. */
-struct gpud_profile;
+struct thread_profile;
 #endif
 #endif

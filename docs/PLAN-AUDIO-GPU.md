@@ -1,7 +1,7 @@
 # Plan: PulseAudio server and GPU rendering
 
 Status: GPU proposal from 2026-10-17; audio placement updated 2026-10-19 to the
-embedded foreground implementation. Builds on `PLAN.md`, `gpu-server/PLAN.md`
+embedded foreground implementation. Builds on `PLAN.md`, `DESIGN-stock.md`
 and `docs/PS5-DEV-GUIDE.md`. Research inputs: `AudioResearch` and
 `GpuCompositionResearch`. **[UNVERIFIED]** requires a probe; **[INFERENCE]** is reasoning.
 
@@ -100,8 +100,8 @@ The current implementation therefore places PA itself in the foreground app.
 | Renderer | **Patch wlroots 0.20.2's own Vulkan renderer** (about 600–800 lines in 5 files) instead of writing one. | It already handles transforms, blending, clipping, screencopy and shm textures (`render/vulkan/texture.c` L373, L815-822). What it lacks on PS5 is only interop: hard-required dma-buf/fd/modifier extensions (`vulkan.c` L463-484), DRM-fd-only construction (`renderer.c` L2593-2622), and dma-buf-only render targets (`renderer.c` L914-926, L2531). |
 | Output path | **Render directly into the backend's VideoOut buffers** (option 2b). | RADV already forces `SW_64KB_R_X`, no DCC, for images created with `wsi_image_create_info{scanout=true}` (`radv_image.c` L1251-1255, L1789-1790). Import each registered buffer by host pointer, render, wait on the fence, `sceVideoOutSubmitFlip`. PS5_Vulkan shows RADV-written 1080p R_X buffers flipping (HARDWARE_FINDINGS 2026-09-27 and 2026-10-04). |
 | Rejected | VK_KHR_display WSI on VideoOut (option 2a) | Compiled out of our Mesa on purpose (patch 0002). It would fight the backend's VideoOut ownership, is 4K-only at our pin, and would let plain payloads open VideoOut (safety rule 2). |
-| Devices | **The renderer gets its own VkDevice**, separate from gpud's per-client devices. | vkr's per-context devices give device-lost isolation. On PS5 RADV, GPU VA equals CPU VA and host-pointer import works across devices (`radv_ps5_bo.c` L119-123, L167-198), so sharing is by address. |
-| Venus zero-copy | **Private protocol `ps5wl_gpu_buffer_v1`** (gpu-server/PLAN.md G6): a client presents a gpud blob resource id. The compositor gets `{ptr, size}` from gpud with a reference count and imports it. | Removes the client copy and the compositor's staging copy. gpud must delay `munmap` while the compositor holds a reference: unmapping memory the GPU may sample is crash-class. |
+| Devices | **The renderer gets its own VkDevice**, separate from GPU host's per-client devices. | vkr's per-context devices give device-lost isolation. On PS5 RADV, GPU VA equals CPU VA and host-pointer import works across devices (`radv_ps5_bo.c` L119-123, L167-198), so sharing is by address. |
+| Venus zero-copy | **Private protocol `ps5wl_gpu_buffer_v1`** (DESIGN-stock.md G6): a client presents a GPU host blob resource id. The compositor gets `{ptr, size}` from GPU host with a reference count and imports it. | Removes the client copy and the compositor's staging copy. GPU host must delay `munmap` while the compositor holds a reference: unmapping memory the GPU may sample is crash-class. |
 | Fallbacks | pixman stays as a runtime fallback (`PS5WL_RENDERER=pixman`). Lavapipe stays a client fallback only. | Recovery path if the GPU renderer misbehaves. |
 
 ### B.2 Work items
@@ -113,7 +113,7 @@ The current implementation therefore places PA itself in the foreground app.
    - Add a host-memory render-target path: an image created over a host pointer with an optional scanout flag, plus a private buffer-capability bit shared with our allocator.
    - Skip the sync_file paths and use `QUEUE_FAMILY_IGNORED` for those buffers.
    - The renderer already waits for its command buffer on the CPU after submit (`renderer.c` L1047-1049), which keeps release semantics simple.
-2. **Vulkan entry points in the compositor.** wlroots calls `vk*` directly, while gpud `dlopen`s `/data/ps5wl/libvulkan.so.1`. Use one scheme for both: a small generated trampoline, or `vkGetInstanceProcAddr` dispatch. Both must share one loaded RADV.
+2. **Vulkan entry points in the compositor.** wlroots calls `vk*` directly, while GPU host `dlopen`s `/data/ps5wl/libvulkan.so.1`. Use one scheme for both: a small generated trampoline, or `vkGetInstanceProcAddr` dispatch. Both must share one loaded RADV.
 3. **PS5 backend:**
    - A custom `wlr_allocator` that hands out VideoOut buffers as `wlr_buffer`s.
    - Three registered buffers instead of two.
@@ -123,11 +123,11 @@ The current implementation therefore places PA itself in the foreground app.
    - The CPU tile copy remains only for the pixman fallback.
 4. **Format and attribute check:** our scanout attribute `0x8000000022000000` is proven for CPU-written buffers. For GPU-written buffers it is **[UNVERIFIED]**; the WSI uses `0x8000000000000000`.
 5. **G6 zero-copy:**
-   - gpud lookup/reference API.
+   - GPU host lookup/reference API.
    - Venus WSI buffer type that reports the blob resource id instead of copying.
    - Protocol plus `wlr_buffer_register_resource_interface`.
    - v1 acquire: the client CPU-waits its present fence (already the case on the CPU-image path).
-   - v2 later: an acquire point via `wlr_surface_lock_pending`/`unlock_cached`, driven by gpud's retire callback.
+   - v2 later: an acquire point via `wlr_surface_lock_pending`/`unlock_cached`, driven by GPU host's retire callback.
 6. **Client defaults:** `common/ps5wl-client` and the vkcube variants default to Venus (GPU). Lavapipe builds stay opt-in.
 
 ### B.3 Experiment ladder (strict order; stop at the first unexpected result; never provoke a GPU hang)
@@ -165,8 +165,8 @@ immediately if the console stops answering.
 | `module-ps5-sink` + lifecycle (A2–A4) | `audio/`, compositor autostart hook | After P1/P3 | A1 |
 | wlroots Vulkan patch set + host renderer tests (B0, part 1) | `deps/ps5/patches/wlroots/` | Now | — |
 | Tile-layout oracle E0 + allocator/backend changes (B0, part 2; B1) | `compositor/src/backend/ps5/` | Now | — |
-| Vulkan entry-point sharing (B.2 item 2) | `compositor/`, `gpu-server/` | Now | — |
-| G6 zero-copy (B4) | `gpu-server/`, `deps/mesa/` Venus WSI, protocol | After B3 | B0–B3 |
+| Vulkan entry-point sharing (B.2 item 2) | `compositor/`, `the removed gpu-server tree` | Now | — |
+| G6 zero-copy (B4) | `the removed gpu-server tree`, `deps/mesa/` Venus WSI, protocol | After B3 | B0–B3 |
 
 One agent at a time owns the console. GPU experiments and audio probes take
 turns; the GPU ladder has priority when both are ready.

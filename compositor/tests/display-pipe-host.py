@@ -81,7 +81,7 @@ for kind, name in (('server-header', 'ps5-zc-scanout-server-protocol.h'), ('clie
     run('wayland-scanner', kind, xml, gen / name)
 flags = subprocess.check_output(['pkg-config', '--static', '--cflags', '--libs', 'wlroots-0.20', 'wayland-client'], env=env, text=True)
 src = SYS / 'sources/wlroots'
-inc = ['-I' + str(gen), '-I' + str(ROOT / 'gpu-server/include'), '-I' + str(ROOT / 'gpu-server/vtest'), '-I' + str(BE),
+inc = ['-I' + str(gen), '-I' + str(BE),
        '-I' + str(ROOT / 'compositor/src'), '-I' + str(ROOT / 'common/ps5log'), '-I' + str(src / 'include'), '-I' + str(mesa / 'include')]
 base = ['-DWLR_USE_UNSTABLE', '-D_GNU_SOURCE', '-DPS5WL_PS5=1', '-DPS5WL_ZC_TRACE=1']
 link = ['-Wl,--wrap=wlr_output_schedule_frame', '-lm', '-ldl', '-lpthread', '-Wl,--export-dynamic',

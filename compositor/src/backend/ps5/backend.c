@@ -11,7 +11,6 @@
 #include "ps5.h"
 #include "guest_clock.h"
 #include "ps5log.h"
-#include "ps5wl_gpud.h"
 #include "power.h"
 #include "color.h"
 #include "flip_pacing.h"
@@ -104,8 +103,8 @@ struct ps5_backend {
 #if PS5WL_PROFILE
  uint64_t profile_prev_flip_ns, profile_prev_scene_ns, profile_window_ns;
  struct ps5wl_profile_stats profile_flips, profile_scenes, profile_input;
- struct gpud_profile profile_main;
- struct gpud_profile_stamp profile_last_main;
+ struct thread_profile profile_main;
+ struct thread_profile_stamp profile_last_main;
 #endif
  struct timespec first_flip;
  pixman_region32_t stale[BUFFER_COUNT];
@@ -339,37 +338,37 @@ static void *flip_thread(void *data) {
  struct ps5_backend *b = data;
  if (ps5_safety_thread_stack(1)) { ps5log("flip thread sigaltstack failed errno=%d", errno); return NULL; }
 #if PS5WL_PROFILE
- struct gpud_profile profile;
+ struct thread_profile profile;
  static const char *const reasons[] = { "videoout-wait", "flip-pipe", "other" };
- gpud_profile_init_reasons(&profile, "ps5wl-videoout", reasons);
+ thread_profile_init_reasons(&profile, "ps5wl-videoout", reasons);
 #endif
  ps5log("flip waiter thread started kevent_bytes=%zu", sizeof(struct kevent));
  while (!atomic_load(&b->stopping)) {
   struct kevent event; int count = 0; unsigned timeout = 100000;
 #if PS5WL_PROFILE
-  const struct gpud_profile_stamp wait_start = gpud_profile_now();
+  const struct thread_profile_stamp wait_start = thread_profile_now();
 #endif
   int rc = sceKernelWaitEqueue(b->queue, &event, 1, &count, &timeout);
 #if PS5WL_PROFILE
-  const struct gpud_profile_stamp wait_end = gpud_profile_now();
-  gpud_profile_add(&profile, GPUD_POLL, wait_start, wait_end);
-  gpud_profile_report(&profile, wait_end.wall_ns, 0);
+  const struct thread_profile_stamp wait_end = thread_profile_now();
+  thread_profile_add(&profile, TPROF_POLL, wait_start, wait_end);
+  thread_profile_report(&profile, wait_end.wall_ns, 0);
 #endif
   if (atomic_load(&b->stopping)) break;
   if (rc || count == 0) continue;
 #if PS5WL_PROFILE
-  const struct gpud_profile_stamp pipe_start = gpud_profile_now();
+  const struct thread_profile_stamp pipe_start = thread_profile_now();
 #endif
   struct flip_message msg = {0}; clock_gettime(CLOCK_MONOTONIC, &msg.when);
   /* At most one outstanding flip, so this small blocking write cannot fill the pipe. */
   ssize_t wrote = write(b->pipefd[1], &msg, sizeof(msg));
 #if PS5WL_PROFILE
-  gpud_profile_add(&profile, GPUD_RECV, pipe_start, gpud_profile_now());
+  thread_profile_add(&profile, TPROF_RECV, pipe_start, thread_profile_now());
 #endif
   if (wrote != sizeof(msg)) break;
  }
 #if PS5WL_PROFILE
- gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
+ thread_profile_report(&profile, thread_profile_clock(CLOCK_MONOTONIC), 1);
 #endif
  return NULL;
 }
@@ -410,11 +409,11 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   return 0;
  }
 #if PS5WL_PROFILE
- const struct gpud_profile_stamp profile_now = gpud_profile_now();
+ const struct thread_profile_stamp profile_now = thread_profile_now();
  if (b->profile_last_main.wall_ns)
-  gpud_profile_add(&b->profile_main, GPUD_POLL, b->profile_last_main, profile_now);
+  thread_profile_add(&b->profile_main, TPROF_POLL, b->profile_last_main, profile_now);
  b->profile_last_main = profile_now;
- gpud_profile_report(&b->profile_main, profile_now.wall_ns, 0);
+ thread_profile_report(&b->profile_main, profile_now.wall_ns, 0);
 #endif
  b->pending = false;
  PDISP_FLIP_COMPLETE(&msg.when, b->commit_seq);
@@ -488,7 +487,7 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  if (b->commit_seq) wlr_output_send_present(&b->output, &event);
  b->commit_seq = 0;
  /* One cheap process-local peak sample per ~second only after the PS5's
-  * measured ~1.5 GiB pressure threshold. This does not query gpud or VMMAP
+  * measured ~1.5 GiB pressure threshold. This does not query VMMAP
   * on the hot flip path; the full breakdown remains on the 15 s cadence. */
  if (b->flips % 60 == 0 && b->flips % (60 * 15) != 0) {
   struct rusage usage = {0};
@@ -501,33 +500,9 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
    (msg.when.tv_nsec - b->first_flip.tv_nsec) / 1e9;
   struct rusage usage = {0};
   int rss_rc = getrusage(RUSAGE_SELF, &usage);
-  struct ps5wl_gpud_memory_usage gpu_memory = {0};
-  int gpu_mem_rc = ps5wl_gpud_memory_try_snapshot(&gpu_memory);
-  ps5log("VideoOut flip complete count=%llu elapsed=%.3f rate=%.2fHz"
-   " rss_rc=%d rss_peak_kb=%lld gpu_mem_rc=%d anon_live=%llu"
-   " blob_shm_live=%llu blob_pool_live=%llu"
-   " venus_host_charged=%llu venus_owned_shm_mapped=%llu"
-   " venus_imported_shm_mapped=%llu tracked_flexible_map=%llu"
-   " virgl_pool_quarantined=%llu pool_live=%llu pool_bytes=%llu backing_live=%llu"
-   " virgl_ctx_created=%llu virgl_ctx_destroyed=%llu virgl_ctx_live=%llu",
+  ps5log("VideoOut flip complete count=%llu elapsed=%.3f rate=%.2fHz rss_rc=%d rss_peak_kb=%lld",
    (unsigned long long)b->flips, elapsed, elapsed > 0 ? (b->flips - 1) / elapsed : 0,
-   rss_rc, rss_rc ? -1LL : (long long)usage.ru_maxrss, gpu_mem_rc,
-   (unsigned long long)gpu_memory.anon_live,
-   (unsigned long long)gpu_memory.blob_shm_live,
-   (unsigned long long)gpu_memory.blob_pool_live,
-   (unsigned long long)gpu_memory.venus_host_charged,
-   (unsigned long long)gpu_memory.venus_owned_shm_mapped,
-   (unsigned long long)gpu_memory.venus_imported_shm_mapped,
-   (unsigned long long)(gpu_memory.anon_live + gpu_memory.blob_shm_live +
-    gpu_memory.venus_owned_shm_mapped +
-    gpu_memory.venus_imported_shm_mapped),
-   (unsigned long long)gpu_memory.virgl_pool_quarantined,
-   (unsigned long long)gpu_memory.pool_live,
-   (unsigned long long)gpu_memory.pool_bytes,
-   (unsigned long long)gpu_memory.backing_live,
-   (unsigned long long)gpu_memory.virgl_contexts_created,
-   (unsigned long long)gpu_memory.virgl_contexts_destroyed,
-   (unsigned long long)gpu_memory.virgl_contexts_live);
+   rss_rc, rss_rc ? -1LL : (long long)usage.ru_maxrss);
   uint64_t status[16] = {0};
   int rc = sceVideoOutGetFlipStatus(b->video, status);
   ps5log("VideoOut GetFlipStatus rc=%#x displayed_marker=%llu expected=%llu",
@@ -712,8 +687,8 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  b->video = -1; b->pipefd[0] = b->pipefd[1] = -1;
 #if PS5WL_PROFILE
  static const char *const profile_reasons[] = { "event-loop", "input", "render" };
- gpud_profile_init_reasons(&b->profile_main, "ps5wl-main", profile_reasons);
- b->profile_last_main = gpud_profile_now();
+ thread_profile_init_reasons(&b->profile_main, "ps5wl-main", profile_reasons);
+ b->profile_last_main = thread_profile_now();
 #endif
  wlr_backend_init(&b->base, &backend_impl);
  b->base.buffer_caps = WLR_BUFFER_CAP_DATA_PTR | WLR_BUFFER_CAP_SHM | WLR_BUFFER_CAP_HOST_MEMORY;

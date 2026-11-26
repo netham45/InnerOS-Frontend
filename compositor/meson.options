@@ -18,8 +18,6 @@ option('core_abi_dir', type: 'string', value: '',
   description: 'PS5 session: directory with lkl_core_abi.h and lkl_bridge_abi.h (core/include of the lkl-kernel tree)')
 option('session_boot_c', type: 'string', value: '',
   description: 'PS5 session: C file defining ps5wl_session_boot_core() (the core owner BOOT recipe)')
-option('rammap_c', type: 'string', value: '',
-  description: 'PS5 session: ps5wl_rammap.c from the same sealed core stage as core_abi_dir; fail closed without it')
 option('donate_mib', type: 'integer', value: 0, min: 0, max: 16384,
   description: 'PS5 session: donate this many MiB of app direct memory before BOOT (KLEAVES below 1 GiB, aligned WB-switched DMAP for GiB extents; max 16 aligned 1 GiB extents; 0 = domain-0 bring-up RAM)')
 option('donate_extent_mib', type: 'integer', value: 16, min: 2, max: 1024,
@@ -28,32 +26,16 @@ option('boot_reserve_mib', type: 'integer', value: 0, min: 0, max: 1024,
   description: 'PS5 session: MiB to keep donated but outside guest BOOT for the hosted page-table reserve; must be zero or at least 4 and less than donate_mib (0 = original BOOT size)')
 option('donate_adaptive', type: 'boolean', value: false,
   description: 'PS5 session GiB DMAP donor: probe available direct memory and retry smaller contiguous whole-GiB allocations down to one GiB; preserve compiled BOOT reserve')
-option('venus_direct_pool', type: 'boolean', value: false,
-  description: 'PS5 session only: require core DMEMPOOL ABI and export a pre-donation physical pool for Venus host-visible allocations')
-option('balloon', type: 'boolean', value: false,
-  description: 'PS5 session only: GPU balloon. The core adds a virtio-balloon device; gpud/RADV/Venus draw direct memory from guest RAM the guest lends (virtio-balloon inflate) before the SDK; needs a core with LKL_CTL_BALLOON (an older core boots without it) and a RAM donation (-Ddonate_mib; a bigger donation = a bigger pool, the guest floor stays reserved)')
-option('balloon_floor_mib', type: 'integer', value: 2048, min: 512, max: 16384,
-  description: 'PS5 session with -Dballoon: guest free memory the core keeps while lending to the GPU (inflate stops below it, pressure deflates)')
-option('gpu_flexible_delta_mib', type: 'integer', value: 409, min: 1, max: 16384,
-  description: 'PS5 native GPU flexible mapping growth window in MiB above the first own-PID VMMAP baseline (default: measured foreground free floor)')
-option('venus_pool_mib', type: 'integer', value: 512, min: 64, max: 4096,
-  description: 'Venus direct (host-visible) pool size in MiB: the only large host-visible capacity, since flexible SHM is limited to the ~409 MiB flexible window')
 option('flip_timing', type: 'boolean', value: false,
   description: 'Log, every 15 s, when each VideoOut flip was submitted relative to the previous flip event and whether it reached the next vblank (the latest submit time VideoOut still honours); default off')
 option('idle_flip_lead_us', type: 'integer', value: 4000, min: 0, max: 15000,
   description: 'The idle re-flip that keeps VideoOut alive is submitted this many microseconds before the next vblank, so a guest frame arriving earlier is composed and flipped for that vblank instead of waiting a whole interval behind the idle flip')
-option('gpu_direct_reserve_mib', type: 'integer', value: 512, min: 1, max: 16384,
-  description: 'PS5 native GPU physical largest-free-run floor in MiB, refreshed on the diagnostics worker (512 MiB preserves VideoOut/system headroom)')
 option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')
 option('profile', type: 'boolean', value: false,
   description: 'Opt-in PS5 native compositor frame/input latency diagnostics; compiled out by default')
 option('mesa_cache_stats', type: 'boolean', value: false,
   description: 'PS5 native compositor only: opt in to Mesa shader cache hit/miss diagnostics at cache destruction (not startup)')
-option('alloc_site_profile', type: 'boolean', value: false,
-  description: 'PS5 diagnostic installer only: bounded allocation-site accounting for executable/static relocations; does not cover native DSOs')
-option('alloc_census', type: 'boolean', value: false,
-  description: 'PS5 diagnostic: allocation census (every malloc/mmap of the executable and of census-instrumented Mesa DSOs by call site, live bytes per site, vm_map entry census) in the 15 s diagnostics dump; off by default. Needs the DSOs of deps/mesa/build.sh ps5 --profile-dso-alloc for the Mesa side')
 option('input_correlation', type: 'boolean', value: false,
   description: 'PS5 GPU-test session only: log DualSense touch frames and SDK merged-mouse events with a common monotonic poll timestamp')
 option('log_verbose', type: 'boolean', value: false,
@@ -62,9 +44,5 @@ option('zc_trace', type: 'boolean', value: false,
        description: 'Presentation trace of the ps5_zc_scanout image protocol (a 48-event ring and counters every 15 s; off by default)')
 option('display_pipe', type: 'boolean', value: false,
        description: 'Opt-in guest present -> done -> flip latency instrumentation of the compositor share (per-frame stage stamps keyed by the zero-copy present seq, log2-us histograms, a 32-frame ring, shm route, guest cursor legs, main-loop figures), printed as `display-pipe ...` lines every 15 s; compiled out by default')
-option('process_alloc', type: 'boolean', value: false,
-  description: 'PS5 payload only: route the executable\'s malloc family through mimalloc over one pre-reserved arena (gpu-server/alloc, GNU ld --wrap); requests over 8 MiB, arena exhaustion and foreign pointers use the SDK allocator. Does not cover Mesa DSOs. Off by default')
-option('process_alloc_arena_mib', type: 'integer', value: 1024, min: 64, max: 65536,
-  description: 'Virtual size of the process allocator arena in MiB (demand-committed, allocated in 32 MiB blocks, at least one block per allocating thread); only with -Dprocess_alloc=true')
 option('radv_debug', type: 'string', value: '',
-  description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (gpud/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')
+  description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (the embedded vrend/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')

@@ -47,7 +47,7 @@ is what `idle_flip_lead_us` is tuned from. Vulkan
 scenes disable direct scanout: a full-output SHM surface must still pass through
 GPU composition rather than bypassing the renderer.
 
-The Vulkan entry-point trampolines and embedded gpud use one process-lifetime
+The Vulkan entry-point trampolines and embedded GPU host use one process-lifetime
 RADV handle. Renderer and imported images are destroyed before VideoOut is
 closed, then direct memory is unmapped/released before equeue deletion.
 The byte-exact RADV host oracle and ordered hardware gate results are in
@@ -169,7 +169,7 @@ uses the firmware-measured64-byte prefix from `probes/lkl/faults.c`.
 SIGPIPE is contained as a fatal error too, not ignored. STOP and EXIT markers
 use the emergency writer so immediate app-manager exit cannot discard them.
 
-Regular builds link `ps5wl-gpud` and start it before backend initialization and
+Regular builds link `GPU host` and start it before backend initialization and
 Wayland socket creation, with PS5 defaults of 128 MiB host memory per context
 and 64 contexts. The compositor selects its own Vulkan renderer independently;
 GPU-server startup failure is logged without disabling ordinary Wayland rendering.
@@ -183,7 +183,7 @@ releases it only after successful GPU-worker/renderer drain at shutdown;
 `-EBUSY` retains the mapping and skips live GPU/VideoOut teardown before native
 app exit. The isolated `VIDEOOUT_ONLY` path excludes the GPU server entirely.
 These integration paths require the console acceptance gates in
-`gpu-server/PLAN.md`; the installed normal preflight image described above
+`DESIGN-stock.md`; the installed normal preflight image described above
 predates this integration.
 
 The later approved C-series established the host-memory prerequisites without
@@ -198,7 +198,7 @@ each fd and verified every word with zero mismatches. Native no-VideoOut C2b
 16 KiB SHM and verified all 4096 words with zero mismatches. Every two-second
 fence wait returned success. Logs are `build/ps5/gpu-probes/c1-remaining.log`,
 `c2a-{16384,8388608,67108864}.log` and `c2b.log`; the probe owner's
-`gpu-server/probes/RESULTS.md` records full measurements. The final process
+`probes/RESULTS.md` records full measurements. The final process
 snapshot `build/ps5/evidence/c-series-final-processes.log` contains only resident
 installer 85 among project processes. These results do not yet prove Venus
 protocol clients or Vulkan Wayland presentation through the integrated server.

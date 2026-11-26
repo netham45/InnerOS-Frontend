@@ -24,7 +24,7 @@ same patched Mesa source and uses only the project's host Wayland sysroot.
 The PS5 RADV/Zink builds enable Mesa's shader cache with SHA-pinned static zlib
 compression; the host-model and guest Mesa build options remain independent.
 The native compositor selects a private `/data/ps5wl/cache` before initializing
-gpud; it never changes a Linux guest setting. Actual cache writes and reuse on
+GPU host; it never changes a Linux guest setting. Actual cache writes and reuse on
 the console still require a first-run/second-run check. The build does not
 enable X11, GBM, or the VideoOut platform inside Mesa.
 
@@ -55,9 +55,9 @@ The PS5 prefix `build/ps5/venus` contains `lib/libvulkan-venus.so.1`.
 It reuses pacbrew patch 0021's `vk_exports_gen.py` dispatch wrappers and symbol
 map, exporting the core `vk*` API without a Vulkan loader. Its library name is
 distinct from RADV; native Venus clients extract it atomically to
-`/data/ps5wl/libvulkan-venus.so.1`. The driver itself defaults to the vtest
+`/data/ps5wl/libvulkan-venus.so.1`. The driver itself defaults to the render-protocol
 socket `/system_tmp/ps5wl-gpu-0`, overridable with `VTEST_SOCKET_NAME`; no
-`VN_DEBUG=vtest` or client environment is required on PS5. DRM and VideoOut are
+`VN_DEBUG=render-protocol` or client environment is required on PS5. DRM and VideoOut are
 not compiled into this variant. All PS5 compiler/linker paths still use
 `cross/bin` and its descriptor wrappers.
 
@@ -210,10 +210,10 @@ PS5 client payloads were rebuilt successfully with the cleanup applied.
 
 ## Vtest disconnect regression
 
-`venus-patches/0004-vtest-terminal-io.patch` makes zero-byte socket reads and
+`venus-patches/0004-render-protocol-terminal-io.patch` makes zero-byte socket reads and
 writes fatal transport failures instead of allowing a no-progress loop.
 Interrupted syscalls resume; EOF and other errors do not trigger reconnects.
-`env/run python3 deps/mesa/tests/vtest-eof.py` runs the real host Venus
+`env/run python3 deps/mesa/tests/render-protocol-eof.py` runs the real host Venus
 readback client against a local socket peer, drains its initialization
 requests, then closes the peer's write half. The test requires an EOF
 diagnostic and client termination within five seconds, not a harness kill.
@@ -253,7 +253,7 @@ with logs on 9595; building it does not launch it.
 
 ## Vtest allocation-error propagation
 
-`venus-patches/0007-vtest-checked-memory-allocation.patch` makes the vtest
+`venus-patches/0007-render-protocol-checked-memory-allocation.patch` makes the render-protocol
 transport require allocation replies. Otherwise Venus's asynchronous
 `vkAllocateMemory` returns a successful client handle even when the server
 rejects the allocation, and using that nonexistent renderer object fatally
@@ -262,14 +262,12 @@ disconnects the context. The kernel-backed transport keeps its existing policy.
 With the sanitized GPU server built:
 
 ```sh
-env/run python3 gpu-server/build.py host --sanitize
-env/run python3 deps/mesa/tests/vtest-quota.py
 ```
 
 The real Venus client allocates 80 MiB, requires OOM for another 80 MiB under
 the server's 128-MiB host quota, frees the first allocation, and requires a new
 80-MiB allocation to succeed on the same context. The test retains server and
-client logs under `build/gpud/logs/quota`; no fake renderer or Vulkan calls are
+client logs under `build/GPU host/logs/quota`; no fake renderer or Vulkan calls are
 used. This checks error propagation, not that a full-HD lavapipe swapchain fits
 PS5's quota: lavapipe's single memory type charges optimal images as host memory,
 whereas RADV's nonimportable memory types are device-only.
@@ -310,15 +308,15 @@ stderr logging; set `MESA_LOG_LEVEL=debug` when collecting those trace messages.
 
 `0014-ps5-zink-scanout-image.patch` (built only with `-DPS5WL_PS5_SCANOUT=1`,
 PS5 RADV/Zink) makes the guest's scanout resource aliasable by the compositor's
-separate Vulkan device without a copy. gpud flags the one resource it is
+separate Vulkan device without a copy. GPU host flags the one resource it is
 creating with the virgl SCANOUT bind (`ps5wl_scanout_wanted`, an executable
 export resolved with `dlsym`); Zink then creates that RGBA8/BGRA8 optimal
-2D image on a slice of gpud's direct-memory pool (`ps5wl_venus_alloc`) imported
+2D image on a slice of GPU host's direct-memory pool (`ps5wl_venus_alloc`) imported
 as host memory with `VK_IMAGE_CREATE_ALIAS_BIT`, sampled usage and RADV's WSI
 scanout hint, and forces Zink's `general_layout` so the image only ever holds
 UNDEFINED/GENERAL. `interop_export_object` (reached through Mesa GL interop
 `MesaGLInteropEGLExportObject` on the live GL texture) answers the exact image
 description and a Mesa-owned lifetime ticket; `ps5wl_mesa_scanout_release` drops
-it. Anything else is an ordinary Zink image and refuses the export. gpud's
-header `gpu-server/include/ps5wl_venus_direct.h` is taken with `-iquote` from
+it. Anything else is an ordinary Zink image and refuses the export. GPU host's
+header `ps5wl_venus_direct.h (removed)` is taken with `-iquote` from
 the source tree, never from the sysroot copy.

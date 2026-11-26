@@ -1,6 +1,10 @@
 #ifndef PS5WL_MATH_H
 #define PS5WL_MATH_H
+/* Pedantic consumers (-Werror=pedantic, e.g. virglrenderer) reject #include_next. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wgnu-include-next"
 #include_next <math.h>
+#pragma clang diagnostic pop
 
 /* The FreeBSD-11 macro lists qualified associations which C lvalue conversion
  * strips before _Generic selection. Keep the three actual selectable types;

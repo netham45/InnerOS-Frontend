@@ -15,10 +15,8 @@ struct wlr_buffer;
 struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     struct wlr_backend *backend, struct wlr_renderer *renderer,
     struct wlr_scene *scene);
-/* gpud-validated direct-memory image as a host-memory wlr_buffer (sampled
- * texture source). Shared by the Wayland global and the E2 console oracle.
- * Returns NULL and a positive errno in *error; destroy unmaps and releases
- * the gpud ticket after the renderer addons are gone. */
+/* A dumb scanout window (a plain pointer into donated guest RAM named by a checked descriptor) as a host-memory wlr_buffer (sampled
+ * texture source). Returns NULL and a positive errno in *error; destroy frees the wrapper after the renderer addons are gone. */
 struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     size_t words, uint32_t width, uint32_t height, int *error);
 void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner);

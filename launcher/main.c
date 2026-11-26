@@ -87,6 +87,7 @@ ASSET(vulkan_payload, "vulkan.so");
 ASSET(egl_payload, "egl.so");
 ASSET(gl_payload, "gl.so");
 ASSET(gallium_payload, "gallium.so");
+ASSET(gbm_payload, "gbm.so");
 #if PS5WL_DESKTOP_SESSION
 /* Replace a previous demo-only manifest too: an absent file leaves its
  * autostart in place across installer upgrades. Empty is accepted by the
@@ -191,6 +192,7 @@ static int install(void) {
      save(ROOT "/libgallium-26.2.0.so", gallium_payload, gallium_payload_end-gallium_payload) ||
      save(ROOT "/libEGL.so.1", egl_payload, egl_payload_end-egl_payload) ||
      save(ROOT "/libGL.so.1", gl_payload, gl_payload_end-gl_payload) ||
+     save(ROOT "/libgbm.so.1", gbm_payload, gbm_payload_end-gbm_payload) ||
      save(ROOT "/bin/ps5wl-demo.elf", demo_payload, demo_payload_end-demo_payload) ||
      save(TARGET, payload, payload_end-payload) ||
      save(ROOT "/autostart.txt", autostart, sizeof(autostart)-1) ||
@@ -200,10 +202,11 @@ static int install(void) {
         PS5WL_DESKTOP_SESSION ? "disabled (guest desktop only)" : ROOT "/bin/ps5wl-demo.elf");
  ps5log("installed Vulkan driver bytes=%zu path=%s", (size_t)(vulkan_payload_end-vulkan_payload),
         ROOT "/libvulkan.so.1");
- ps5log("installed hardware GL libraries gallium=%zu EGL=%zu GL=%zu path=%s",
+ ps5log("installed hardware GL libraries gallium=%zu EGL=%zu GL=%zu gbm=%zu path=%s",
         (size_t)(gallium_payload_end-gallium_payload),
         (size_t)(egl_payload_end-egl_payload),
-        (size_t)(gl_payload_end-gl_payload), ROOT);
+        (size_t)(gl_payload_end-gl_payload),
+        (size_t)(gbm_payload_end-gbm_payload), ROOT);
  INSTALL_STEP("installer startup title registration begin title=%s", TITLE);
  uint32_t handle;
  int (*install_dir)(const char *, const char *, void *) = NULL;
@@ -275,11 +278,11 @@ static int serve(int sock) {
   /* Native app only. The BOOT recipe refuses to expose guest sshd otherwise. */
   "PS5WL_SSH_FORWARD=1",
 #endif
-#if PS5WL_GPU_VIRGL
-  "PS5WL_GPU_VIRGL=1",
-  /* PS5 SDK rtld ignores RUNPATH for nested Mesa DT_NEEDED entries. P8
+  /* PS5 SDK rtld ignores RUNPATH for nested Mesa DT_NEEDED entries (libgallium, libEGL, libGL, libgbm). P8
    * proved native /data DSOs load with this path; guest env stays stock. */
   "LD_LIBRARY_PATH=" ROOT,
+#if PS5WL_GPU_VIRGL
+  "PS5WL_GPU_VIRGL=1",
   /* Native renderer diagnostics only; never enter the stock guest. */
 #if PS5WL_GPU_LOG_VERBOSE
   "MESA_DEBUG=1", "LIBGL_DEBUG=verbose", "EGL_LOG_LEVEL=debug",
@@ -389,6 +392,7 @@ int main(void) {
    ROOT "/libgallium-26.2.0.so", ROOT "/libgallium-26.2.0.so.new",
    ROOT "/libEGL.so.1", ROOT "/libEGL.so.1.new",
    ROOT "/libGL.so.1", ROOT "/libGL.so.1.new",
+   ROOT "/libgbm.so.1", ROOT "/libgbm.so.1.new",
    ROOT "/autostart.txt", ROOT "/autostart.txt.new",
    ROOT "/script-input.recipe", ROOT "/script-input.recipe.new", ROOT "/script-input.sock"};
   for(size_t i=0;i<sizeof(files)/sizeof(files[0]);i++) if(unlink(files[i]) && errno!=ENOENT) { ps5log("unlink %s errno=%d",files[i],errno); rc=-1; }

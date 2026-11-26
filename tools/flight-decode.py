@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Decode a ps5log flight recorder file (common/ps5log/flight.c): prints the surviving log lines in order, then the fatal slots.
 usage: flight-decode.py FILE [--tail N] [--stats]
-The ring is overwritten in place, so the file holds the newest ~16 MiB of every line the compositor/gpud emitted (also across runs: 'flight: run N
+The ring is overwritten in place, so the file holds the newest ~16 MiB of every line the compositor/GPU host emitted (also across runs: 'flight: run N
 starts' marks each start).  A line is only trusted if its record CRC matches; torn or overwritten records are skipped and a 'gap' line reports a
 jump in the record sequence."""
 import struct, sys, zlib
