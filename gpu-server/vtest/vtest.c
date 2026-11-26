@@ -2113,6 +2113,20 @@ static int recv_fd(struct client *c)
     return fd;
 }
 static bool valid_sync(struct client *c, uint32_t id) { return id && id < c->sync_count && c->syncs[id].live; }
+/* A released sync id that nothing still names (no pending submit point, no live wait), or 0. Caller holds c->mutex. */
+static uint32_t sync_reusable(struct client *c)
+{
+    for (uint32_t id = 1; id < c->sync_count; id++) {
+        if (c->syncs[id].live) continue;
+        bool named = false;
+        for (const struct pending *b = c->pending; b && !named; b = b->next)
+            for (unsigned i = 0; i < b->count && !named; i++) named = b->points[i].id == id;
+        for (const struct waiting *w = c->waiting; w && !named; w = w->next)
+            for (unsigned i = 0; i < w->count && !named; i++) named = w->points[i].id == id;
+        if (!named) return id;
+    }
+    return 0;
+}
 static void check_waits(struct client *c)
 {
     struct waiting **p = &c->waiting;
@@ -4505,9 +4519,11 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return ok;
     }
     case VCMD_CONTEXT_INIT:
-        if (n != 1 || c->ctx || !c->version) return false;
+        if (n != 1 || !c->version) return false;
+        /* as upstream vtest_context_init: initialising again with the context's own capset is a no-op, another capset is an error */
+        if (c->ctx) return p[0] == 4;
 #ifdef PS5WL_GPUD
-        if (c->virgl_ctx) return false;
+        if (c->virgl_ctx) return p[0] == c->virgl_capset;
         if (virgl_exposed() && (p[0] == 1 || p[0] == 2)) {
             if (!virgl_initialize()) {
 #ifdef PS5WL_PS5
@@ -4865,11 +4881,19 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (c->virgl_ctx) c->defer_next = virgl_next_request_is_submit(c);
 #endif
         return submit(c, p, n);
-    case VCMD_SYNC_CREATE:
-        if (n != 2 || c->sync_count == LIMIT) return false;
+    case VCMD_SYNC_CREATE: {
+        if (n != 2) return false;
         pthread_mutex_lock(&c->mutex);
-        r[0] = c->sync_count++; c->syncs[r[0]] = (struct sync){u64(p), true};
-        pthread_mutex_unlock(&c->mutex); return reply(c, cmd, r, 1);
+        /* Ids are handed out in order; once LIMIT ids exist, a released one (SYNC_UNREF) that no pending submit or wait still names is
+         * reused, as upstream vtest recycles its sync objects. A Venus client creates and destroys syncs for every VkFence/VkSemaphore
+         * over its whole life: never reusing them dropped the connection after 4096. */
+        uint32_t id = c->sync_count < LIMIT ? c->sync_count++ : sync_reusable(c);
+        if (id) c->syncs[id] = (struct sync){u64(p), true};
+        pthread_mutex_unlock(&c->mutex);
+        if (!id) return false;
+        r[0] = id;
+        return reply(c, cmd, r, 1);
+    }
     case VCMD_SYNC_UNREF: case VCMD_SYNC_READ: case VCMD_SYNC_WRITE: {
         if (n != (cmd == VCMD_SYNC_WRITE ? 3u : 1u)) return false;
         pthread_mutex_lock(&c->mutex);
