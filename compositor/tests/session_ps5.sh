@@ -24,7 +24,9 @@ if [ "${PS5WL_BUILD_ENV:-}" != 1 ]; then
     exec "$ROOT/env/run" "$0" "$@"
 fi
 B=$ROOT/build/host
-T=$(mktemp -d -p "$B")
+# Inside the build container, keep fixture Unix sockets below sun_path's limit
+# independently of the length of the mounted workspace path.
+T=$(mktemp -d /tmp/ps5wl-session.XXXXXX)
 trap 'rm -rf "$T"' EXIT
 export TMPDIR=$T
 INC="-I$ROOT/compositor/tests/session_ps5_fakes -I$IN -I$B/sysroot/include -I$B/sysroot/include/wlroots-0.20"

@@ -1024,7 +1024,7 @@ int main(void) {
 	char img[PATH_MAX], dir[PATH_MAX];
 	if (tmpdir == NULL || snprintf(img, sizeof(img), "%s/ps5wl-session-img-XXXXXX", tmpdir) >= (int)sizeof(img) ||
 			snprintf(dir, sizeof(dir), "%s/ps5wl-session-sock-XXXXXX", tmpdir) >= (int)sizeof(dir)) {
-		fputs("session_ps5: project-local TMPDIR required\n", stderr);
+		fputs("session_ps5: fixture TMPDIR with room for socket paths required\n", stderr);
 		return 2;
 	}
 	int fd = mkstemp(img);
