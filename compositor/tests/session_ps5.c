@@ -425,8 +425,12 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			a->out_pid = 80;
 			return 0;
 		}
-		if (strcmp(a->path, "/usr/bin/journalctl") == 0 && a->argc == 5 &&
-				a->argv_len >= 30) {
+		static const char journal_argv[] = "/usr/bin/journalctl\0--boot\0--follow\0--no-pager\0"
+			"--no-tail\0--output=short-monotonic\0";
+		if (strcmp(a->path, "/usr/bin/journalctl") == 0) {
+			if (a->argc != 6 || a->argv_len != sizeof(journal_argv) - 1 ||
+					memcmp(a->argv_buf, journal_argv, sizeof(journal_argv) - 1) != 0)
+				return -EINVAL;
 			journal_spawn_calls++;
 		} else if (strcmp(a->path, "/usr/bin/tail") == 0 && a->argc == 7) {
 			const char *argv = a->argv_buf;
@@ -811,7 +815,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 		const char *ssh_forward = getenv("PS5WL_SSH_FORWARD");
 		const int expect_forward = ssh_forward && strcmp(ssh_forward, "1") == 0;
 		if (a->cmdline == NULL || strcmp(a->cmdline,
-				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=tty0 console=ttyLKL0") != 0 ||
+				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=ttyLKL0 console=tty0") != 0 ||
 				a->netdev != 1 || a->flags != (LKL_BOOT_F_MOUNT_ROOT |
 					LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PAD_INPUT |
 					LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTCALL |

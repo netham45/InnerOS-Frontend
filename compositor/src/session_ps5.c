@@ -926,8 +926,8 @@ void ps5wl_session_log_poll(void) {
 		}
 	}
 	if (guest_log_polls == 30) {
-		/* Capture small proc reports before journalctl and `tail -F` replay
-		 * previous boots into the same destructive stdout console ring. */
+		/* Capture small proc reports before the followers start replaying
+		 * logs into the same destructive stdout console ring. */
 		fbdev_snapshot();
 		/* An installed getty@tty1 link is not proof the VT keyboard works:
 		 * record the live unit, active VT and stock SysRq mask read-only. */
@@ -939,12 +939,14 @@ void ps5wl_session_log_poll(void) {
 			"-p LoadState -p UnitFileState -p ActiveState -p SubState -p Result --no-pager; "
 			"/usr/bin/journalctl -b -u getty@tty1.service -n 8 --no-pager\0";
 		guest_snapshot("input", "boot", "/bin/sh", input_argv, sizeof(input_argv) - 1, 3);
-		static const char argv[] = "/usr/bin/journalctl\0--follow\0--no-pager\0"
-			"--lines=0\0--output=short-monotonic\0";
+		/* /dev/console is the screen VT. Replay the current journal so early
+		 * userspace messages do not fall into the gap before this follower. */
+		static const char argv[] = "/usr/bin/journalctl\0--boot\0--follow\0--no-pager\0"
+			"--no-tail\0--output=short-monotonic\0";
 		struct lkl_ctl_spawn_args s = {
 			.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
 			.path = "/usr/bin/journalctl", .argv_buf = argv,
-			.argv_len = sizeof(argv) - 1, .argc = 5,
+			.argv_len = sizeof(argv) - 1, .argc = 6,
 		};
 		int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &s);
 		if (rc == 0 && s.out_linux_errno == 0 && s.out_pid > 0) {

@@ -105,6 +105,12 @@ Port usage so far:
 - 9590–9599: Vulkan clients
 - 9600–9619: LKL capability probes
 
+In a Linux session, `tty0` is the primary `/dev/console`, so boot service
+output and installer progress appear on the guest's own framebuffer console.
+Port 9530 still carries printk through `ttyLKL0` and replays and follows the
+current boot's journal once its follower starts. Direct, non-journal writes to
+`/dev/console` are no longer in the stream.
+
 ### 3.3 Spawning one payload from another
 
 Connect to `127.0.0.1:9021` and send either a raw ELF or a line
