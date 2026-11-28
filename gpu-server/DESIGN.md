@@ -1091,11 +1091,13 @@ initialized, the Venus direct pool is registered and Mesa exports
 
 Which images become aliasable is decided at birth. `virgl_create_global` sets
 `ps5wl_scanout_wanted()` (an executable-exported symbol Zink resolves by
-dlsym, like the pool's `ps5wl_venus_alloc/free/ready`) only while it creates a
-guest resource whose bind carries `VIRGL_BIND_SCANOUT`. Zink then allocates
-that image's memory from the direct pool at VkImage creation (host-pointer
-import, `VK_IMAGE_CREATE_ALIAS_BIT`, sampled + the RADV scanout hint so there
-is no DCC) and `general_layout` is forced so the image only ever holds
+dlsym, like the pool's `ps5wl_venus_alloc/free/ready`) while it creates a
+guest resource explicitly bound for scanout, or an exportable-format shared
+2D render target with one level, layer and sample. The latter can become a
+KMS framebuffer without carrying `VIRGL_BIND_SCANOUT`. Zink gives the
+image a dedicated direct-memory allocation, `VK_IMAGE_CREATE_ALIAS_BIT`,
+sampled usage and the RADV scanout hint (no DCC),
+and forces `general_layout` so the image only ever holds
 UNDEFINED/GENERAL. Every other image is an ordinary Zink image and takes
 nothing from the pool. vrend stores guest B8G8R8A8/B8G8R8X8 in `GL_RGBA8`, so
 the Zink image is `VK_FORMAT_R8G8B8A8_UNORM` (B8G8R8A8 is also accepted); the
@@ -1131,13 +1133,15 @@ release ordering and pool return.
 Zink creates a GL texture's VkImage *lazily* (first use), long after
 `glTexStorage2D` returns, so the creation-time hint alone never reaches it.
 `virgl_scanout_prepare` therefore runs inside the hint window of
-`virgl_create_global` for SCANOUT-bound resources: Mesa's GL interop lookup
+`virgl_create_global` for those candidates: Mesa's GL interop lookup
 finalizes the texture (the image is born on a pool slice) and the returned
 ticket is dropped at once. This was reproduced and fixed natively with
 `gpu-server/tests/zink-scanout-export-host.c`: the pinned, patched Mesa built
 for the host (Zink over lavapipe, `-DPS5WL_PS5_SCANOUT -DPS5WL_PS5_ZINK_NO_DRM`,
 a minimal Vulkan loader shim, a fake direct pool) driven like vrend drives it.
-It asserts that only the hinted image takes a pool slice, that a plain texture
+The native oracle also checks the unhinted shared render target through two
+frames and verifies refusal of an otherwise identical private render target.
+The host Mesa test asserts that only the hinted image takes a pool slice, that a plain texture
 is refused with a reason, that the hinted one exports (R8G8B8A8_UNORM, optimal,
 ALIAS|MUTABLE|EXTENDED_USAGE, sampled), that the slice stays pinned by the
 Mesa ticket after the GL texture is deleted and returns when the ticket and

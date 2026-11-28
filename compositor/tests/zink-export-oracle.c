@@ -75,6 +75,7 @@ extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 #define BIND_SAMPLER_VIEW (1u << 3)
 #define BIND_SCANOUT (1u << 18)
 #define BIND_SHARED (1u << 20)
+#define VIRGL_FORMAT_B8G8R8A8 1u
 #define VIRGL_FORMAT_B8G8R8X8 2u
 
 #define CCMD_CREATE_OBJECT 1u
@@ -413,7 +414,7 @@ int main(void) {
     int fd = -1, started = 0;
 
     struct ps5wl_gpud_config config = {.vtest_path = VTEST_PATH, .render_path = RENDER_PATH};
-    rc = ps5wl_gpud_start(&config);
+    int rc = ps5wl_gpud_start(&config);
     CHECK(!rc, "gpud started rc=%d", rc);
     if (rc) goto done;
     started = 1;
@@ -442,25 +443,37 @@ int main(void) {
         CHECK(!call(fd, VCMD_SYNC_CREATE, sync_args, 2, out, 8, &got) && got == 1, "SYNC_CREATE");
         sync = out[0];
 
-        /* Resource 1: scanout-bound; resource 2: same shape, no SCANOUT bind. */
-        uint32_t scan_args[11] = {1, 2, VIRGL_FORMAT_B8G8R8X8,
-            BIND_RENDER_TARGET | BIND_SAMPLER_VIEW | BIND_SCANOUT | BIND_SHARED, W, H, 1, 1, 0, 0, 0};
-        uint32_t plain_args[11] = {2, 2, VIRGL_FORMAT_B8G8R8X8,
+        /* KMS scanout via a shared render target created without SCANOUT. */
+        uint32_t scan_args[11] = {1, 2, VIRGL_FORMAT_B8G8R8A8,
+            BIND_RENDER_TARGET | BIND_SAMPLER_VIEW | BIND_SHARED, W, H, 1, 1, 0, 0, 0};
+        uint32_t plain_args[11] = {2, 2, VIRGL_FORMAT_B8G8R8A8,
             BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, W, H, 1, 1, 0, 0, 0};
+        uint32_t explicit_args[11] = {3, 2, VIRGL_FORMAT_B8G8R8X8,
+            BIND_RENDER_TARGET | BIND_SAMPLER_VIEW | BIND_SCANOUT, W, H, 1, 1, 0, 0, 0};
         CHECK(!call(fd, VCMD_RESOURCE_CREATE_GLOBAL, scan_args, 11, out, 8, &got) && !out[0],
-              "scanout resource created (status=%u)", out[0]);
+              "shared render target created without SCANOUT (status=%u)", out[0]);
         CHECK(!call(fd, VCMD_RESOURCE_CREATE_GLOBAL, plain_args, 11, out, 8, &got) && !out[0],
               "plain resource created (status=%u)", out[0]);
+        CHECK(!call(fd, VCMD_RESOURCE_CREATE_GLOBAL, explicit_args, 11, out, 8, &got) && !out[0],
+              "explicit SCANOUT resource created (status=%u)", out[0]);
         const float green[4] = {0, 1, 0, 1}, red[4] = {1, 0, 0, 1};
         CHECK(!clear_resource(fd, sync, 1, 1, 100, true, green), "virgl CLEAR green on resource 1 retired");
         CHECK(!clear_resource(fd, sync, 2, 2, 101, true, green), "virgl CLEAR green on resource 2 retired");
 
         uint32_t ex[2 + 2 + DESC_WORDS] = {0}, exn = 0;
-        uint32_t id = 2;
-        CHECK(!call(fd, VCMD_SCANOUT_EXPORT, &id, 1, ex, 4 + DESC_WORDS, &exn) && ex[0] != 0,
-              "non-scanout resource is refused by SCANOUT_EXPORT (status=%u)", ex[0]);
+        uint32_t id = 3;
+        CHECK(!call(fd, VCMD_SCANOUT_EXPORT, &id, 1, ex, 4 + DESC_WORDS, &exn) && !ex[0] &&
+              exn == 4 + DESC_WORDS && ex[1] == DESC_WORDS + 2,
+              "explicit SCANOUT remains exportable without SHARED (status=%u)", ex[0]);
+        uint32_t explicit_handle[2] = {ex[2], ex[3]};
+        CHECK(!call(fd, VCMD_SCANOUT_RELEASE, explicit_handle, 2, out, 8, &got) && !out[0],
+              "explicit SCANOUT export released");
+        CHECK(!cmd(fd, VCMD_RESOURCE_UNREF, &id, 1), "explicit SCANOUT resource unref");
+        id = 2;
+        CHECK(!call(fd, VCMD_SCANOUT_EXPORT, &id, 1, ex, 4 + DESC_WORDS, &exn) &&
+              exn == 2 && ex[0] == ENOTSUP && ex[1] == 0,
+              "private target refusal returns [ENOTSUP, 0]");
         id = 1;
-        memset(ex, 0, sizeof(ex));
         CHECK(!call(fd, VCMD_SCANOUT_EXPORT, &id, 1, ex, 4 + DESC_WORDS, &exn) && !ex[0] &&
               ex[1] == DESC_WORDS + 2 && exn == 4 + DESC_WORDS,
               "SCANOUT_EXPORT of the live GL texture (status=%u words=%u)", ex[0], ex[1]);

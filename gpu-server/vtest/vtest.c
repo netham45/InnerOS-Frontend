@@ -3349,6 +3349,35 @@ void gpud_resource_postmortem(const char *message)
 }
 #endif
 
+#ifdef PS5WL_PS5
+static bool virgl_scanout_candidate(const struct virgl_renderer_resource_create_args *args)
+{
+    if (args->bind & VIRGL_BIND_SCANOUT)
+        return true;
+    /* A shared render target can become a KMS framebuffer even if the client
+     * did not request SCANOUT at allocation. Its storage has to be aliasable
+     * before the first draw; SET_SCANOUT arrives too late to change it. */
+    const uint32_t shared_target = VIRGL_BIND_SHARED | VIRGL_BIND_RENDER_TARGET;
+    if ((args->bind & shared_target) != shared_target ||
+        args->target != PIPE_TEXTURE_2D || args->depth != 1 ||
+        args->array_size != 1 || args->last_level || args->nr_samples > 1)
+        return false;
+    switch (args->format) {
+    case VIRGL_FORMAT_B8G8R8A8_UNORM:
+    case VIRGL_FORMAT_B8G8R8X8_UNORM:
+    case VIRGL_FORMAT_A8R8G8B8_UNORM:
+    case VIRGL_FORMAT_X8R8G8B8_UNORM:
+    case VIRGL_FORMAT_R8G8B8A8_UNORM:
+    case VIRGL_FORMAT_R8G8B8X8_UNORM:
+    case VIRGL_FORMAT_X8B8G8R8_UNORM:
+    case VIRGL_FORMAT_A8B8G8R8_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
+
 static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 {
     if (!c->virgl_ctx || !p[0] || p[0] >= 0x80000000u ||
@@ -3367,11 +3396,9 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         .last_level = p[8], .nr_samples = p[9], .flags = p[10],
     };
 #ifdef PS5WL_PS5
-    /* Held under virgl_lock for exactly this call: only a guest resource that
-     * carries the virgl SCANOUT bind may take a direct-pool, aliasable Zink
-     * image (read by Mesa through ps5wl_scanout_wanted). */
-    atomic_store_explicit(&scanout_wanted_flag, (p[3] & VIRGL_BIND_SCANOUT) != 0,
-                          memory_order_release);
+    /* Held under virgl_lock for creation and GL texture finalization. */
+    const bool scanout = virgl_scanout_candidate(&args);
+    atomic_store_explicit(&scanout_wanted_flag, scanout, memory_order_release);
 #endif
     int rc = virgl_renderer_resource_create(&args, NULL, 0);
 #if PS5WL_GPUD_LOG_FWD
@@ -3381,7 +3408,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
     /* Zink creates a GL texture's VkImage lazily (at first use), long after
      * this window closes. Finalize the texture NOW, inside the window, so the
      * image is born on a direct-pool slice. */
-    if (!rc && (p[3] & VIRGL_BIND_SCANOUT)) virgl_scanout_prepare(p[0]);
+    if (!rc && scanout) virgl_scanout_prepare(p[0]);
     atomic_store_explicit(&scanout_wanted_flag, false, memory_order_release);
 #endif
     if (!rc) {
@@ -3434,8 +3461,8 @@ static bool scanout_resolve_release(void)
     return scanout_mesa_release != NULL;
 }
 
-/* Called with virgl_lock and the SCANOUT hint set, right after vrend created
- * the GL texture of a SCANOUT-bound guest resource: Mesa's GL interop lookup
+/* Called with virgl_lock and the scanout hint set, right after vrend created
+ * the GL texture of a scanout candidate: Mesa's GL interop lookup
  * finalizes the texture, so Zink allocates its image on the direct pool; the
  * ticket it returns is dropped at once (the texture owns the image). A later
  * SCANOUT_EXPORT takes its own ticket. */
@@ -3535,10 +3562,10 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                  * target, format, tiling, layout, usage, flags, alignment,
                  * planes, size, slice VA. A Mesa log never reaches the
                  * console collector, so report it here. */
-                ps5log("gpud scanout export Mesa refusal res=%u tex=%u interop_rc=%d written=%u "
+                ps5log("gpud scanout export Mesa refusal res=%u tex=%u bind=%#x interop_rc=%d written=%u "
                        "why=%#x target=%u format=%u tiling=%u layout=%u usage=%#x flags=%#x "
                        "align=%u planes=%u %ux%u slice=%#x create_why=%#x seen_format=%u seen_usage=%#x seen_flags=%#x",
-                       id, info.tex_id, rc, (unsigned)exported.out_driver_data_written,
+                       id, info.tex_id, res->bind, rc, (unsigned)exported.out_driver_data_written,
                        payload.words[1], payload.words[2], payload.words[3], payload.words[4],
                        payload.words[5], payload.words[6], payload.words[7], payload.words[8],
                        payload.words[9], payload.words[10], payload.words[11], payload.words[12],

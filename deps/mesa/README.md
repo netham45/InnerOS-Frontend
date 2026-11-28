@@ -310,9 +310,10 @@ stderr logging; set `MESA_LOG_LEVEL=debug` when collecting those trace messages.
 
 `0014-ps5-zink-scanout-image.patch` (built only with `-DPS5WL_PS5_SCANOUT=1`,
 PS5 RADV/Zink) makes the guest's scanout resource aliasable by the compositor's
-separate Vulkan device without a copy. gpud flags the one resource it is
-creating with the virgl SCANOUT bind (`ps5wl_scanout_wanted`, an executable
-export resolved with `dlsym`); Zink then creates that RGBA8/BGRA8 optimal
+separate Vulkan device without a copy. gpud sets the hint while creating an
+explicitly scanout-bound resource or a compatible 2D shared render target
+(`ps5wl_scanout_wanted`, an executable export resolved with `dlsym`); Zink
+then creates that RGBA8/BGRA8 optimal
 2D image on a slice of gpud's direct-memory pool (`ps5wl_venus_alloc`) imported
 as host memory with `VK_IMAGE_CREATE_ALIAS_BIT`, sampled usage and RADV's WSI
 scanout hint, and forces Zink's `general_layout` so the image only ever holds
