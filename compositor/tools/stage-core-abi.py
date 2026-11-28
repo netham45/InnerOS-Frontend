@@ -49,8 +49,8 @@ def stage(receipt_name, target_name, output_name):
     target = Path(target_name).resolve(strict=True)
     out = Path(output_name).resolve()
     seal = json.loads(receipt.read_text())
-    blob = Path(seal['blob']).resolve(strict=True)
-    headers_dir = Path(seal['headers_dir']).resolve(strict=True)
+    blob = (receipt.parent / seal['blob']).resolve(strict=True)
+    headers_dir = (receipt.parent / seal['headers_dir']).resolve(strict=True)
     if blob.parent != receipt.parent or headers_dir.parent != receipt.parent or target != blob:
         raise ValueError('target blob and sealed headers must belong to the same receipt directory')
     if out == headers_dir or headers_dir in out.parents:

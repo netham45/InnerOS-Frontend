@@ -346,4 +346,5 @@ if not meson.is_cross_build()
     dependencies: [dependency('wayland-client', version: '>=1.24.0'), meson.get_compiler('c').find_library('m')])
   test('capture-png', find_program('python3'),
     args: [files('tests/capture.py'), capture_test], timeout: 15)
+  test('stage-core-abi', find_program('python3'), args: files('tests/stage-core-abi.py'))
 endif

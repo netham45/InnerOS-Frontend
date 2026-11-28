@@ -336,11 +336,13 @@ The ops that talk to the core are a table (`src/session.h`):
   Default PS5 builds have neither a guest session nor donation.
   A session installer must name its frozen target core blob and adjacent
   `abi-seal.json`: set `PS5WL_CORE_BLOB` and `PS5WL_CORE_ABI_SEAL` when running
-  `PS5WL_SESSION=true compositor/build.sh ps5`. The build verifies the blob
-  SHA256 against its receipt, stages only the blob's sealed core/bridge ABI
-  headers, and verifies both staged hashes again inside `env/run`. Missing or
-  mismatched receipts fail before compiling; live worktree headers are never
-  silently substituted. Boot the installer only with the blob it names.
+  `PS5WL_SESSION=true compositor/build.sh ps5`. In a release seal, `blob` and
+  `headers_dir` are resolved relative to `abi-seal.json`, not the build's working
+  directory. The build verifies the blob SHA256 against its receipt, stages only
+  the blob's sealed core/bridge ABI headers, and verifies both staged hashes
+  again inside `env/run`. Missing or mismatched receipts fail before compiling;
+  live worktree headers are never substituted. Boot the installer only with
+  the blob it names.
 - Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
   STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
 
