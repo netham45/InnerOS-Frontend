@@ -22,6 +22,7 @@
 #include <wlr/util/log.h>
 #include <ps5wl_vulkan.h>
 
+#include "ps5.h"
 static PFN_vkGetInstanceProcAddr icd_proc;
 static VkInstance instance;
 void *ps5wl_vulkan_symbol(const char *name) {
@@ -233,9 +234,11 @@ int main(int argc, char **argv) {
 			wlr_output_state_finish(&state);
 			wl_event_loop_dispatch(wl_display_get_event_loop(display), 0);
 		}
+		assert(ps5_renderer_drain(gpu));
 		wlr_buffer_drop(gb); wlr_buffer_drop(cb);
 	}
 finish:
+	assert(ps5_renderer_drain(cpu));
 	wlr_texture_destroy(textures[0]); wlr_texture_destroy(textures[1]);
 	wlr_backend_destroy(backend);
 	wlr_allocator_destroy(&allocator);

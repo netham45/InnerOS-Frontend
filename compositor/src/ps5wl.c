@@ -2899,6 +2899,17 @@ native_virgl_continue:
 	ps5log("guest/core session teardown end");
 #endif
 	server.session = NULL;
+#ifdef PS5WL_PS5
+	/* The core is stopped and dispatch is over. Do not destroy client imports,
+	 * scene buffers or VideoOut mappings while a queued native render may
+	 * still use them. Leave them to the BigApp lifecycle on a failed drain. */
+	if (!ps5_renderer_drain(server.renderer)) {
+		ps5log("wlroots Vulkan drain refused: retaining live GPU/VideoOut resources until native exit");
+		ps5log_flush_wait(250);
+		ps5_process_exit(1);
+	}
+	ps5_backend_set_render(server.backend, NULL, NULL, NULL);
+#endif
 	ps5wl_quit_prompt_destroy(server.quit_prompt);
 	server.quit_prompt = NULL;
 
@@ -2962,9 +2973,6 @@ native_virgl_continue:
 	wlr_xcursor_manager_destroy(server.cursor_mgr);
 	wlr_cursor_destroy(server.cursor);
 	wlr_allocator_destroy(server.allocator);
-#ifdef PS5WL_PS5
-	ps5_backend_set_render(server.backend, NULL, NULL, NULL); /* stop the render waiter before its renderer goes */
-#endif
 	wlr_renderer_destroy(server.renderer);
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	stop_gpu_daemon();

@@ -54,7 +54,9 @@ flags = subprocess.check_output(['pkg-config', '--static', '--cflags', '--libs',
 run('clang', '-g', '-O1', '-fno-omit-frame-pointer', '-fsanitize=address,undefined',
     '-DWLR_USE_UNSTABLE', '-I' + str(ROOT / 'gpu-server/include'),
     '-I' + str(src / 'include'),
-    ROOT / 'compositor/tests/vulkan-host.c', trampolines,
+    '-I' + str(ROOT / 'compositor/src/backend/ps5'), '-I' + str(ROOT / 'common/ps5log'),
+    ROOT / 'compositor/tests/vulkan-host.c', ROOT / 'compositor/src/backend/ps5/renderer.c',
+    ROOT / 'common/ps5log/ps5log.c', trampolines, '-pthread',
     '-o', OUT / 'vulkan-host', *shlex.split(flags), '-ldl', '-lm',
     '-Wl,-rpath,' + str(prefix / 'lib'))
 protocol = src / 'protocol/wlr-screencopy-unstable-v1.xml'

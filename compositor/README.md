@@ -216,6 +216,10 @@ can remain there indefinitely. SIGINT/SIGTERM request Shut down without a prompt
 SIGUSR1 explicitly forces HALT. Force off still preserves the core's HALT safety/retry rules and
 never releases live donated RAM. Without a guest the prompt asks about exiting the compositor.
 
+After the core stops and Wayland dispatch ends, the PS5 frontend waits at most two seconds for
+its native Vulkan queue to drain before destroying renderer resources. On failure it leaves
+the live GPU and VideoOut mappings to BigApp exit instead of entering the renderer's idle waits.
+
 Key routing is `src/keyroute.c` (pure, table-tested). Alt+F1/Alt+Tab pass to the focused client when it is the guest's
 display surface (`PS5WL_CORE_APP_ID`, default `org.lkl.display`, set by core/dev/dev_gpu_wl.c); with fewer than two
 toplevels nothing is swallowed.

@@ -30,6 +30,27 @@ struct wlr_renderer *ps5_renderer_create(bool *gpu) {
  *gpu = true;
  return renderer;
 }
+bool ps5_renderer_drain(struct wlr_renderer *renderer) {
+ if (!wlr_renderer_is_vk(renderer)) return true;
+ VkDevice dev = wlr_vk_renderer_get_device(renderer);
+ VkQueue queue;
+ vkGetDeviceQueue(dev, wlr_vk_renderer_get_queue_family(renderer), 0, &queue);
+ VkFence fence;
+ VkFenceCreateInfo create = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+ VkResult rc = vkCreateFence(dev, &create, NULL, &fence);
+ if (rc == VK_SUCCESS) {
+  /* wlroots uses one queue. A fence after all its submissions covers uploads
+   * as well as the last scanout. Do not enter its unbounded idle waits on failure. */
+  rc = vkQueueSubmit(queue, 0, NULL, fence);
+  if (rc == VK_SUCCESS)
+   rc = vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_C(2000000000));
+  /* An unsuccessful wait may leave the fence in use. Keep it with the
+   * other live GPU objects until the application exits. */
+  if (rc == VK_SUCCESS) vkDestroyFence(dev, fence, NULL);
+ }
+ if (rc != VK_SUCCESS) ps5log("wlroots Vulkan drain failed rc=%d", rc);
+ return rc == VK_SUCCESS;
+}
 void ps5_renderer_finish(void) {
  if (instance) vkDestroyInstance(instance, NULL);
  instance = VK_NULL_HANDLE;

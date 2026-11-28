@@ -80,6 +80,8 @@ struct wlr_allocator;
 struct wlr_renderer;
 struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);
 struct wlr_renderer *ps5_renderer_create(bool *gpu);
+/* Call after dispatch stops and before freeing any renderer-owned memory. */
+bool ps5_renderer_drain(struct wlr_renderer *renderer);
 void ps5_renderer_finish(void);
 struct ps5_input;
 struct ps5wl_pad_event;
