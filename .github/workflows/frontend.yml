@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       core_tag:
-        description: InnerOS-Kernel release tag (overrides INNEROS_KERNEL_TAG, otherwise v0.1.0)
+        description: InnerOS-Kernel release tag (overrides INNEROS_KERNEL_TAG, otherwise v0.1.1)
         type: string
 
 permissions:
@@ -82,7 +82,7 @@ jobs:
     timeout-minutes: 45
     env:
       CORE_REPO: netham45/InnerOS-Kernel
-      CORE_TAG: ${{ inputs.core_tag || vars.INNEROS_KERNEL_TAG || 'v0.1.0' }}
+      CORE_TAG: ${{ inputs.core_tag || vars.INNEROS_KERNEL_TAG || 'v0.1.1' }}
       PS5WL_ZC_TRACE: 'false'
       PS5WL_GPUD_HOST3D: '1'
     steps:
