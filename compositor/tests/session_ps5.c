@@ -283,6 +283,9 @@ int32_t sceKernelReserveVirtualRange(void **address, size_t len, int flags, size
 static enum lkl_state core_state;
 static uint64_t donated_bytes;
 static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc, halt_busy_remaining;
+static const char *const *boot_log_chunks;
+static unsigned boot_log_chunk_count;
+static atomic_bool boot_log_ready;
 static unsigned donated_flags;
 static unsigned boot_ram_mib_seen, boot_gpu_flags_seen;
 static atomic_bool pid1_exited;
@@ -315,7 +318,7 @@ int ps5wl_session_rammap_finish(bool boot_failed) {
 }
 static atomic_int slow_guest_spawn_ms, slow_guest_spawn_entered;
 
-int ps5wl_core_ctl(unsigned op, void *args) {
+int ps5wl_core_ctl_raw(unsigned op, void *args) {
 	switch (op) {
 	case LKL_CTL_RAM: {
 		struct lkl_ctl_ram_args *a = args;
@@ -351,6 +354,16 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 		struct lkl_ctl_log_read_args *a = args;
 		if (a->size != sizeof(*a) || a->buf_len != 512)
 			return -EINVAL; /* PS5 wlroots logger has a 1024-byte limit */
+		if (boot_log_chunks) {
+			const unsigned head = atomic_load(&boot_log_ready) ? boot_log_chunk_count : 1;
+			if (a->cursor > head) a->cursor = head;
+			if (a->cursor < head) {
+				const char *text = boot_log_chunks[a->cursor++];
+				a->out_len = strlen(text);
+				memcpy(a->buf, text, a->out_len);
+			}
+			return 0;
+		}
 		if (atomic_load(&ledger_test_mode)) {
 			static const char *const lines[] = {
 				"ps5: ledger start period=50ms window=3000ms\n",
@@ -830,7 +843,10 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			note("RAMMAP_ARM");
 			if (fake_rammap_arm_rc) return -ENODEV;
 		}
-		if (boot_rc) return boot_rc;
+		if (boot_rc) {
+			atomic_store(&boot_log_ready, true);
+			return boot_rc;
+		}
 		if (donated_bytes && a->ram_bytes > donated_bytes) return -ENOMEM;     /* BOOT takes its RAM from the donation */
 		if (a->gpu_scanout_w == 0) return -EINVAL;                              /* the scanout brings the virtio-input keyboard */
 		core_state = LKL_STATE_RUNNING;
@@ -961,6 +977,9 @@ static void reset(void) {
 	window_reservations = donated_runs = 0;
 	probe_during_boot = log_during_boot = journal_during_boot = 0;
 	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
+	boot_log_chunks = NULL;
+	boot_log_chunk_count = 0;
+	atomic_store(&boot_log_ready, false);
 	halt_busy_remaining = 0;
 	fake_rammap_arm_rc = rammap_begin_calls = rammap_arm_calls = 0;
 	bridge_add_rc = 0;
@@ -1086,6 +1105,69 @@ int main(void) {
 	CHECK(s && ps5wl_session_start(s) == -EIO && core_state == LKL_STATE_HALTED &&
 		ps5wl_boot_mib == 2944 && ps5wl_donated_mib == 3072,
 		"an accepted BOOT still reports actual memory when the bridge fails and startup rolls back");
+	CHECK(!ps5wl_boot_errno && !ps5wl_boot_error[0], "a BRIDGE failure is not a BOOT failure");
+	ps5wl_session_destroy(s);
+
+	char result_path[PATH_MAX];
+	CHECK(snprintf(result_path, sizeof(result_path), "%s/result.json", dir) < (int)sizeof(result_path),
+		"result fixture path");
+	strcpy(ps5wl_runtime.result_path, result_path);
+	struct ps5wl_session_result result;
+	struct ps5wl_session_config reporting = fast;
+	reporting.result = &result;
+	reset();
+	static const char *const swap_chunks[] = {
+		"core: swap /dev/vdc failed step=open errno=2\n", /* from a previous attempt */
+		"core: BOOT err=92 stage=11 raw=0\n",
+		"core: sw", "ap /dev/vdb failed step=fs", "ync errno=5\n",
+	};
+	boot_log_chunks = swap_chunks;
+	boot_log_chunk_count = sizeof(swap_chunks) / sizeof(swap_chunks[0]);
+	boot_rc = -LKL_BOOT_ERR_SWAP;
+	s = ps5wl_session_create(loop, ops, &reporting, done, NULL);
+	CHECK(s && ps5wl_session_diag_start(loop) == 0 && ps5wl_session_start(s) == -LKL_BOOT_ERR_SWAP,
+		"the actual BOOT operation reports swap failure");
+	ps5wl_session_destroy(s);
+	ps5wl_session_diag_cleanup();
+	CHECK(ps5wl_boot_errno == LKL_BOOT_ERR_SWAP &&
+		!strcmp(ps5wl_boot_error, "core: swap /dev/vdb failed step=fsync errno=5"),
+		"prefer current split swap error over generic and stale lines");
+	CHECK(ps5wl_runtime_write_result(&result, ps5wl_donated_mib, ps5wl_boot_mib) == 0,
+		"write BOOT failure result");
+	char json[1024];
+	fp = fopen(result_path, "r");
+	if (!fp) return 2;
+	CHECK(fgets(json, sizeof(json), fp) && strstr(json, "\"boot_errno\":92,") &&
+		strstr(json, "\"boot_error\":\"core: swap /dev/vdb failed step=fsync errno=5\""),
+		"last_session includes positive BOOT errno and core swap detail");
+	fclose(fp);
+
+	reset();
+	static const char *const generic_chunks[] = {
+		"core: BOOT err=5 stage=2 raw=0\n", /* stale */
+		"core: BOOT err=5 stage=11 raw=0 detail=\"a\\b\tc\"\n",
+	};
+	boot_log_chunks = generic_chunks;
+	boot_log_chunk_count = sizeof(generic_chunks) / sizeof(generic_chunks[0]);
+	boot_rc = -EIO;
+	s = ps5wl_session_create(loop, ops, &reporting, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == -EIO, "generic BOOT failure");
+	ps5wl_session_destroy(s);
+	CHECK(ps5wl_runtime_write_result(&result, ps5wl_donated_mib, ps5wl_boot_mib) == 0,
+		"write generic BOOT failure result");
+	fp = fopen(result_path, "r");
+	if (!fp) return 2;
+	CHECK(fgets(json, sizeof(json), fp) && strstr(json, "\"boot_errno\":5,") &&
+		strstr(json, "\"boot_error\":\"core: BOOT err=5 stage=11 raw=0 detail=\\\"a\\\\b\\u0009c\\\"\""),
+		"last_session escapes the current core diagnostic");
+	fclose(fp);
+
+	reset();
+	unlink(result_path);
+	setenv("PS5WL_LKL_ROOT_IMG", result_path, 1);
+	s = ps5wl_session_create(loop, ops, &reporting, done, NULL);
+	CHECK(s && ps5wl_session_start(s) != 0 && !ps5wl_boot_errno && !ps5wl_boot_error[0],
+		"a recipe failure before issuing LKL_CTL_BOOT has no BOOT errno or text");
 	ps5wl_session_destroy(s);
 	unlink(config);
 	rmdir(pulse_dir);

@@ -29,7 +29,7 @@ trap 'rm -rf "$T"' EXIT
 export TMPDIR=$T
 INC="-I$ROOT/compositor/tests/session_ps5_fakes -I$IN -I$B/sysroot/include -I$B/sysroot/include/wlroots-0.20"
 COMMON="-O1 -g -std=gnu11 -Wall -Wextra -DPS5WL_PS5 -DPS5WL_SESSION=1 -DPS5WL_BOOT_RECIPE_TEST -D_GNU_SOURCE -DWLR_USE_UNSTABLE $INC"
-SRC="$ROOT/compositor/tests/session_ps5.c $ROOT/compositor/src/session.c $ROOT/compositor/src/runtime.c ${PS5WL_SESSION_SRC:-$ROOT/compositor/src/session_ps5.c} $ROOT/compositor/src/backend/ps5/guest_clock.c $IN/ps5wl_boot_core.c"
+SRC="$ROOT/compositor/tests/session_ps5.c $ROOT/compositor/src/session.c $ROOT/compositor/src/runtime.c ${PS5WL_SESSION_SRC:-$ROOT/compositor/src/session_ps5.c} $ROOT/compositor/src/session_ps5_sys.c $ROOT/compositor/src/backend/ps5/guest_clock.c $IN/ps5wl_boot_core.c"
 LIBS="-L$B/sysroot/lib -Wl,-rpath,$B/sysroot/lib -lwayland-server"
 case ${PS5WL_SESSION_CASE:-both} in both|donate|window|dmap|dmap12|adaptive|adaptive8|runtime|plain) ;; *) echo "unknown PS5WL_SESSION_CASE" >&2; exit 2 ;; esac
 if [ "${PS5WL_SESSION_CASE:-both}" = both ]; then

@@ -22,6 +22,10 @@ struct ps5wl_runtime_config {
 extern struct ps5wl_runtime_config ps5wl_runtime;
 /* Written by native startup, read only after joining the BOOT worker. */
 extern unsigned ps5wl_donated_mib, ps5wl_boot_mib;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+extern int ps5wl_boot_errno;
+extern char ps5wl_boot_error[512];
+#endif
 
 /* Load PS5WL_SESSION_CONFIG plus the runtime-dir and log-wait env overrides.
  * On error, leave settings unchanged and return negative errno. */

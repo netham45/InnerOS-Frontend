@@ -185,6 +185,23 @@ void ps5wl_runtime_wait_for_log(void) {
 	while (nanosleep(&wait, &wait) < 0 && errno == EINTR) {}
 }
 
+static int write_json_string(FILE *fp, const char *text) {
+	if (fputc('"', fp) == EOF)
+		return -1;
+	for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+		if (*p < 0x20) {
+			if (fprintf(fp, "\\u%04x", (unsigned)*p) < 0)
+				return -1;
+		} else {
+			if ((*p == '\\' || *p == '"') && fputc('\\', fp) == EOF)
+				return -1;
+			if (fputc(*p, fp) == EOF)
+				return -1;
+		}
+	}
+	return fputc('"', fp) == EOF ? -1 : 0;
+}
+
 int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
 		unsigned donated_mib, unsigned boot_mib) {
 	const char *path = ps5wl_runtime.result_path;
@@ -202,10 +219,19 @@ int ps5wl_runtime_write_result(const struct ps5wl_session_result *result,
 		rc = -errno;
 		close(fd);
 	} else {
+		int boot_errno = 0;
+		const char *boot_error = "";
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+		boot_errno = ps5wl_boot_errno;
+		if (boot_errno)
+			boot_error = ps5wl_boot_error;
+#endif
 		if (fprintf(fp, "{\"last_session\":{\"clean\":%s,\"halt_errno\":%d,\"reason\":\"%s\","
-				"\"donated_mib\":%u,\"boot_mib\":%u,\"vram_mib\":%u,\"override_vram_size_mib\":%u}}\n",
+				"\"donated_mib\":%u,\"boot_mib\":%u,\"vram_mib\":%u,\"override_vram_size_mib\":%u,"
+				"\"boot_errno\":%d,\"boot_error\":",
 				result->clean ? "true" : "false", result->halt_errno, result->reason,
-				donated_mib, boot_mib, ps5wl_runtime.vram_mib, ps5wl_radv_vram_mib()) < 0)
+				donated_mib, boot_mib, ps5wl_runtime.vram_mib, ps5wl_radv_vram_mib(), boot_errno) < 0 ||
+				write_json_string(fp, boot_error) < 0 || fputs("}}\n", fp) == EOF)
 			rc = -errno;
 		if (fclose(fp) < 0 && !rc)
 			rc = -errno;

@@ -196,7 +196,8 @@ try:
     check(c.trace_lines() == ['attach', 'boot', 'halt:3000', 'detach'], 'SIGUSR1: no power button')
     result = json.loads(c.result.read_text())['last_session']
     check(result == dict(clean=True, halt_errno=0, reason='forced', donated_mib=0, boot_mib=0,
-                         vram_mib=4096, override_vram_size_mib=6144), 'SIGUSR1: result includes the VRAM defaults')
+                         vram_mib=4096, override_vram_size_mib=6144, boot_errno=0, boot_error=''),
+          'SIGUSR1: result includes the VRAM defaults and no BOOT failure')
 finally:
     c.stop()
 

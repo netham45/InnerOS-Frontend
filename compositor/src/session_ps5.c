@@ -703,6 +703,71 @@ static bool ledger_end_byte(unsigned char byte, unsigned *matched) {
 /* The ring cursor, the guest text splitter and the SIGBUS matcher are shared by the diagnostics worker and the
  * HALT drain (ps5wl_session_halt_drain): one drain at a time. */
 static pthread_mutex_t guest_log_ring_lock = PTHREAD_MUTEX_INITIALIZER;
+char ps5wl_boot_error[512];
+
+static bool boot_log_begin(lkl_u64 *cursor) {
+	if (!ps5wl_runtime.result_path[0])
+		return false;
+	/* The ring can outlive BOOT. An out-of-range cursor is clamped to
+	 * its current head, excluding failure text from earlier attempts. */
+	char buf[512];
+	struct lkl_ctl_log_read_args a = {
+		.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf), .cursor = UINT64_MAX,
+	};
+	pthread_mutex_lock(&guest_log_ring_lock);
+	int rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &a);
+	pthread_mutex_unlock(&guest_log_ring_lock);
+	*cursor = a.cursor;
+	return rc == 0;
+}
+
+static void capture_boot_error(lkl_u64 cursor) {
+	char generic[48], line[sizeof(ps5wl_boot_error)];
+	snprintf(generic, sizeof(generic), "core: BOOT err=%d ", ps5wl_boot_errno);
+#ifdef LKL_BOOT_ERR_SWAP
+	const bool want_swap = ps5wl_boot_errno == LKL_BOOT_ERR_SWAP;
+#else
+	const bool want_swap = false;
+#endif
+	size_t len = 0;
+	bool found = false;
+	/* Use the same ring but a separate cursor so forwarding still sees every
+	 * message. Serialize with the diagnostics worker's LOG_READ. */
+	pthread_mutex_lock(&guest_log_ring_lock);
+	for (unsigned batch = 0; batch < 1024 && !found; batch++) {
+		char buf[512];
+		struct lkl_ctl_log_read_args a = {
+			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf), .cursor = cursor,
+		};
+		if (ps5wl_core_ctl(LKL_CTL_LOG_READ, &a) || !a.out_len ||
+				a.out_len > sizeof(buf) || a.cursor <= cursor)
+			break;
+		cursor = a.cursor;
+		if (a.out_lost_bytes)
+			len = 0;
+		for (unsigned i = 0; i < a.out_len; i++) {
+			if (buf[i] != '\n') {
+				if (len < sizeof(line))
+					line[len++] = buf[i];
+				continue;
+			}
+			if (len < sizeof(line)) {
+				line[len] = '\0';
+				bool swap = want_swap && !strncmp(line, "core: swap ", sizeof("core: swap ") - 1) &&
+					strstr(line, " failed step=") && strstr(line, " errno=");
+				if (swap || !strncmp(line, generic, strlen(generic))) {
+					memcpy(ps5wl_boot_error, line, len + 1);
+					found = swap || !want_swap;
+					if (found)
+						break;
+				}
+			}
+			len = 0;
+		}
+	}
+	pthread_mutex_unlock(&guest_log_ring_lock);
+}
+
 static bool guest_log_ring_drain(unsigned *ledger_match) {
 	bool ended = false;
 	pthread_mutex_lock(&guest_log_ring_lock);
@@ -1575,6 +1640,8 @@ static int ps5_attach(void *ctx) {
 	int rc;
 
 	ps5wl_donated_mib = ps5wl_boot_mib = 0;
+	ps5wl_boot_errno = 0;
+	ps5wl_boot_error[0] = '\0';
 	atomic_store_explicit(&guest_pid1_exited, false, memory_order_relaxed);
 	(void)ctx;
 	guest_log_cursor = 0;
@@ -1845,6 +1912,8 @@ static int ps5_boot(void *ctx) {
 	if (ps5wl_session_virgl_enabled()) return -EOPNOTSUPP;
 #endif
 	ps5_guest_clock_set_origin(0);
+	lkl_u64 boot_log_cursor;
+	bool have_boot_log_cursor = boot_log_begin(&boot_log_cursor);
 	/* Arm on the diagnostics worker before the BOOT syscall can emit its
 	 * first ledger line. This worker already owns the LOG_READ cursor. */
 	pthread_mutex_lock(&guest_diag.mutex);
@@ -1856,6 +1925,8 @@ static int ps5_boot(void *ctx) {
 	pthread_mutex_unlock(&guest_diag.mutex);
 	wlr_log(WLR_INFO, "session: BOOT begin%s", ps5wl_donated_mib ? " with donated RAM" : " without donation");
 	rc = ps5wl_session_boot_core(ps5wl_donated_mib);
+	if (ps5wl_boot_errno && have_boot_log_cursor)
+		capture_boot_error(boot_log_cursor);
 	bool boot_accepted = rc == 0;
 	if (!boot_accepted) {
 		/* BRIDGE ADD can fail after the recipe successfully BOOTed. */
