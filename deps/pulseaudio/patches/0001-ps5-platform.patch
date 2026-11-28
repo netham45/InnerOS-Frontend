@@ -4,15 +4,16 @@
  }
  
  char *pa_get_state_dir(void) {
-+    return pa_xstrdup("/data/ps5wl/pulse");
++    return pa_xstrdup(PS5WL_DATA_ROOT "/pulse");
      char *d;
  
      /* The state directory shall contain dynamic data that should be
-@@ -1757,6 +1758,7 @@
+@@ -1757,6 +1758,8 @@
  }
  
  char *pa_get_runtime_dir(void) {
-+    return pa_xstrdup("/system_tmp/pulse");
++    const char *dir = getenv("PS5WL_RUNTIME_DIR");
++    return pa_sprintf_malloc("%s/pulse", dir && *dir ? dir : "/system_tmp");
      char *d, *k = NULL, *p = NULL, *t = NULL, *mid;
      mode_t m;
  

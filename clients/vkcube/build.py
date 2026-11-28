@@ -43,7 +43,9 @@ def main():
         library = ROOT / 'build/mesa' / (target + '-lavapipe') / 'sysroot/lib/libvulkan_lvp.so'
     else:
         library = prefix / 'lib' / ('libvulkan.so.1' if target == 'ps5' else 'libvulkan_lvp.so')
-    runtime_library = '/data/ps5wl/libvulkan' + variant + '.so.1' if target == 'ps5' else str(library)
+    data_root = os.environ.get('PS5WL_DATA_ROOT') or '/data/ps5wl'
+    lib_dir = data_root if data_root == '/data/ps5wl' else data_root + '/lib'
+    runtime_library = lib_dir + '/libvulkan' + variant + '.so.1' if target == 'ps5' else str(library)
     binary.mkdir(parents=True, exist_ok=True)
     patches = sorted((ROOT / 'clients/vkcube/patches').glob('*.patch'))
     digest = hashlib.sha256(mesa.fetch('vulkan-tools').read_bytes() + b''.join(p.read_bytes() for p in patches)).hexdigest()
@@ -96,6 +98,7 @@ def main():
             cross.read_file(stream)
         compiler = ast.literal_eval(cross['binaries']['c'])
         common += ['-DPS5WL_PS5=1'] + ast.literal_eval(cross['built-in options']['c_args'])
+        common += ['-DPS5WL_DATA_ROOT="' + data_root + '"', '-DPS5WL_LIB_DIR="' + lib_dir + '"']
         shutil.copyfile(library, binary / 'driver.so')
         mesa.run(['objcopy', '-I', 'binary', '-O', 'elf64-x86-64', '-B', 'i386:x86-64',
                   'driver.so', 'driver.o'], cwd=binary)

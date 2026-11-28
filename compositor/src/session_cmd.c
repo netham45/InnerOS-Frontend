@@ -14,6 +14,7 @@
 #ifndef PS5WL_PS5
 
 #include "session_ops.h"
+#include "runtime.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -52,7 +53,11 @@ static int run_ok(const char *name) {
 
 static int cmd_attach(void *ctx) { (void)ctx; return run_ok("PS5WL_SESSION_ATTACH_CMD"); }
 static int cmd_donate(void *ctx) { (void)ctx; return run_ok("PS5WL_SESSION_DONATE_CMD"); }
-static int cmd_boot(void *ctx) { (void)ctx; return run_ok("PS5WL_SESSION_BOOT_CMD"); }
+static int cmd_boot(void *ctx) {
+	(void)ctx;
+	ps5wl_runtime_wait_for_log();
+	return run_ok("PS5WL_SESSION_BOOT_CMD");
+}
 static int cmd_power(void *ctx) { (void)ctx; return run_ok("PS5WL_SESSION_POWER_CMD"); }
 static int cmd_ram_return(void *ctx) { (void)ctx; return run_ok("PS5WL_SESSION_RAM_RETURN_CMD"); }
 static int cmd_detach(void *ctx) { (void)ctx; return run_ok("PS5WL_SESSION_DETACH_CMD"); }

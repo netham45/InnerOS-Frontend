@@ -323,8 +323,12 @@ int ps5wl_vulkan_install(void) {
     if (!getenv("PS5WL_VULKAN_LIBRARY"))
         setenv("PS5WL_VULKAN_LIBRARY", PS5WL_VULKAN_DEFAULT_LIBRARY, 0);
 #ifdef PS5WL_VENUS
-    if (!getenv("VTEST_SOCKET_NAME"))
-        setenv("VTEST_SOCKET_NAME", "/system_tmp/ps5wl-gpu-0", 0);
+    if (!getenv("VTEST_SOCKET_NAME")) {
+        const char *dir = getenv("PS5WL_RUNTIME_DIR");
+        char path[128];
+        int n = snprintf(path, sizeof(path), "%s/ps5wl-gpu-0", dir && *dir ? dir : "/system_tmp");
+        if (n < 0 || n >= (int)sizeof(path) || setenv("VTEST_SOCKET_NAME", path, 0)) return -1;
+    }
 #endif
 #ifdef PS5WL_SYNC_TRACE
     if (setenv("VN_DEBUG", "wsi", 1)) return -1;
@@ -350,10 +354,14 @@ int ps5wl_vulkan_install(void) {
     /* pacbrew Mesa patch 0028 uses /data for payload-owned writable storage.
      * /system_tmp is too small for the driver (measured ENOSPC at 256 KiB).
      */
-    const char *directory = "/data/ps5wl";
+    const char *directory = PS5WL_DATA_ROOT;
     const char *path = PS5WL_VULKAN_DEFAULT_LIBRARY;
     if (mkdir(directory, 0700) && errno != EEXIST) {
         ps5log("%s mkdir path=%s errno=%d %s", PS5WL_DRIVER_NAME, directory, errno, strerror(errno));
+        return -1;
+    }
+    if (strcmp(PS5WL_LIB_DIR, directory) && mkdir(PS5WL_LIB_DIR, 0700) && errno != EEXIST) {
+        ps5log("%s mkdir path=%s errno=%d %s", PS5WL_DRIVER_NAME, PS5WL_LIB_DIR, errno, strerror(errno));
         return -1;
     }
     snprintf(driver_log, sizeof(driver_log), "%s/mesa-%d.log", directory, getpid());

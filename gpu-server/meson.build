@@ -2,6 +2,9 @@ project('ps5wl-gpud', 'c', version: '0.1', default_options: ['c_std=gnu11', 'war
 cc = meson.get_compiler('c')
 threads = dependency('threads')
 src = get_option('vkr_source')
+data_root = get_option('data_root')
+lib_dir = data_root == '/data/ps5wl' ? data_root : data_root / 'lib'
+add_project_arguments('-DPS5WL_DATA_ROOT="' + data_root + '"', '-DPS5WL_LIB_DIR="' + lib_dir + '"', language: 'c')
 conf = configuration_data()
 foreach key : ['_GNU_SOURCE', 'VIRGL_RENDERER_UNSTABLE_APIS', 'ENABLE_VENUS', 'ENABLE_VULKAN_DLOAD', 'ENABLE_RENDER_SERVER_WORKER_THREAD', 'HAVE_PTHREAD', 'HAVE_SYS_UIO_H', 'HAVE_SYS_SELECT_H', 'HAVE_DLFCN_H', 'HAVE_STRTOk_R', 'HAVE_TIMESPEC_GET']
   conf.set(key, 1)

@@ -1,3 +1,5 @@
+option('data_root', type: 'string', value: '/data/ps5wl',
+       description: 'PS5WL_DATA_ROOT: native data root (non-legacy roots keep DSOs in lib/)')
 option('vkr_source', type: 'string', description: 'Prepared pinned virglrenderer 1.2.0 source directory')
 option('ps5_profile', type: 'boolean', value: false, description: 'Enable opt-in PS5 host thread profiling')
 option('virgl_gl', type: 'boolean', value: false,

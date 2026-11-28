@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/un.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/render/allocator.h>
@@ -54,6 +56,7 @@
 #include "guest_pointer.h"
 #include "guest_cursor_follow.h"
 #include "guest_mouse.h"
+#include "runtime.h"
 #include "session.h"
 #include "session_ops.h"
 #if defined(PS5WL_PS5) && defined(PS5WL_OWN_LOOP)
@@ -438,6 +441,19 @@ static enum ps5_loop_end run_event_loop(struct wl_display *display) {
 #endif
 #endif
 
+static struct ps5wl_session_result session_result = { .reason = "startup_error" };
+static bool session_result_written;
+
+static void write_session_result(void) {
+	if (session_result_written)
+		return;
+	session_result_written = true;
+	int rc = ps5wl_runtime_write_result(&session_result, ps5wl_donated_mib, ps5wl_boot_mib);
+	if (rc)
+		wlr_log(WLR_ERROR, "cannot write session result %s: %s",
+			ps5wl_runtime.result_path, strerror(-rc));
+}
+
 /* Quit means ending the guest session first (power button, bounded wait, HALT, detach) and only then the compositor.  Without
  * a session (host runs, no guest) there is nothing to end. */
 static void server_quit(struct tinywl_server *server, bool force) {
@@ -466,6 +482,18 @@ static void server_quit(struct tinywl_server *server, bool force) {
 		ps5log("wl_display_terminate request returned (no session)");
 #endif
 	}
+}
+
+static void server_quit_graceful(struct tinywl_server *server) {
+	bool force;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (server->session_start_job != NULL)
+		force = server->session_quit_pending;
+	else
+#endif
+		force = server->session != NULL &&
+			ps5wl_session_state(server->session) == PS5WL_SESSION_POWERING_OFF;
+	server_quit(server, force);
 }
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -555,6 +583,8 @@ static void session_start_finished(void *data, int result) {
 	}
 	/* No native client autostart races the loader's stock-vector snapshot. */
 	ps5_autostart();
+	if (server->session != NULL)
+		ps5wl_session_watch(server->session);
 	ps5_safety_marker_leave(marker);
 }
 #endif
@@ -587,7 +617,7 @@ static void quit_prompt_request(void *data) {
 	/* Options+Share while the prompt is open is the same as confirming it; while powering off it forces the HALT. */
 	if (quit_prompt_modal(server)) {
 		ps5wl_quit_prompt_hide(server->quit_prompt);
-		server_quit(server, true);
+		server_quit_graceful(server);
 		return;
 	}
 	server_show_quit_prompt(server);
@@ -1958,18 +1988,20 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 	wl_signal_add(&xdg_popup->events.destroy, &popup->destroy);
 }
 
-/* SIGINT/SIGTERM are a deliberate request from outside (no prompt): end the guest session first, and a second signal while it
- * is powering off forces the HALT. */
+/* SIGINT/SIGTERM request orderly shutdown, then escalate on repetition.
+ * SIGUSR1 goes straight to HALT even if the guest is still RUNNING. */
 static int terminate_display(int signal_number, void *data) {
 	PS5WL_MARK_CALLBACK("terminate_signal");
 	struct tinywl_server *server = data;
 
 #ifdef PS5WL_PS5
-	ps5log("signal %s received; requesting guest shutdown", signal_number == SIGTERM ? "SIGTERM" : "SIGINT");
-#else
-	(void)signal_number;
+	ps5log("signal %s received; requesting guest shutdown",
+		signal_number == SIGUSR1 ? "SIGUSR1" : signal_number == SIGTERM ? "SIGTERM" : "SIGINT");
 #endif
-	server_quit(server, true);
+	if (signal_number == SIGUSR1)
+		server_quit(server, true);
+	else
+		server_quit_graceful(server);
 	return 0;
 }
 
@@ -2113,8 +2145,8 @@ static void destroy_backend(struct wlr_backend *backend) {
  * a shader cache does not need. Nothing is written here at start: no probe
  * file, no fsync; a directory Mesa cannot use just leaves the caches off. */
 static int configure_native_mesa_cache(void) {
-	static const char root[] = "/data/ps5wl";
-	static const char cache[] = "/data/ps5wl/cache";
+	static const char root[] = PS5WL_DATA_ROOT;
+	static const char cache[] = PS5WL_DATA_ROOT "/cache";
 	const char *reason = NULL;
 	int error = 0;
 	struct stat st;
@@ -2193,13 +2225,13 @@ static int compositor_main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
 	/* Persistent flight recorder (common/ps5log/flight.h): every line of this process, gpud and the drained core ring is also kept in one fixed
-	 * 16 MiB ring file, so a console hang no longer takes the log with it.  Decode: tools/flight-decode.py /data/ps5wl/log/flight.bin */
-	(void)mkdir("/data/ps5wl/log", 0755);
-	const int flight_rc = ps5log_flight_start("/data/ps5wl/log/flight.bin", 0);
+	 * 16 MiB ring file, so a console hang no longer takes the log with it. Decode with tools/flight-decode.py. */
+	(void)mkdir(PS5WL_DATA_ROOT "/log", 0755);
+	const int flight_rc = ps5log_flight_start(PS5WL_DATA_ROOT "/log/flight.bin", 0);
 	const int flight_errno = errno;
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
 	if (flight_rc)
-		ps5log("flight recorder is OFF: /data/ps5wl/log/flight.bin errno=%d", flight_errno);
+		ps5log("flight recorder is OFF: %s/log/flight.bin errno=%d", PS5WL_DATA_ROOT, flight_errno);
 	/* Descriptor 2 is inherited from the launcher and nothing reads it on the console, yet every ps5log() line is mirrored into it and Mesa/RADV
 	 * write there (the PS5 winsys prints up to two lines per sync-file export, under its queue's sync lock; one export per fenced submit in the
 	 * host rig's WebRender-shaped load): drain it in-process so no thread of this process can block on it or flood the device behind it (user
@@ -2233,14 +2265,36 @@ static int compositor_main(int argc, char *argv[]) {
 	ps5log_flush_wait(500);
 	wlr_log_init(WLR_INFO, payload_log);
 	ps5log("wlroots logger initialized");
-	setenv("XDG_RUNTIME_DIR", "/system_tmp", true);
-	/* VRAM is 6 GiB: RADV's device-local heap (driconf override_vram_size, MiB), which Zink, the guest's GL memory info and
-	 * Vulkan memory budgets report. Without it RADV reports the console's whole 12 GiB direct pool, most of it the guest's RAM. */
-	if (setenv("override_vram_size", "6144", 1)) {
+#else
+	wlr_log_init(WLR_DEBUG, NULL);
+#endif
+	char config_error[256];
+	int config_rc = ps5wl_runtime_load(config_error, sizeof(config_error));
+	if (config_rc) {
+		wlr_log(WLR_ERROR, "%s: %s", config_error, strerror(-config_rc));
+		return 1;
+	}
+	const char *runtime_dir = ps5wl_runtime.socket_dir;
+	if (*runtime_dir && ((mkdir(runtime_dir, 0700) && errno != EEXIST) ||
+			setenv("PS5WL_RUNTIME_DIR", runtime_dir, 1) || setenv("XDG_RUNTIME_DIR", runtime_dir, 1))) {
+		wlr_log(WLR_ERROR, "cannot prepare socket directory %s: %s", runtime_dir, strerror(errno));
+		return 1;
+	}
+#ifdef PS5WL_PS5
+	if (!*runtime_dir) {
+		runtime_dir = "/system_tmp";
+		if (setenv("XDG_RUNTIME_DIR", runtime_dir, 1))
+			return 1;
+	}
+	/* Keep RADV's split heaps rather than changing Venus's heap layout. */
+	char override_vram[16];
+	snprintf(override_vram, sizeof(override_vram), "%u", ps5wl_radv_vram_mib());
+	if (setenv("override_vram_size", override_vram, 1)) {
 		ps5log("cannot set override_vram_size errno=%d", errno);
 		return 1;
 	}
-	ps5log("RADV VRAM heap 6144 MiB (override_vram_size)");
+	ps5log("RADV device-local target %u MiB (override_vram_size=%s MiB)",
+		ps5wl_runtime.vram_mib, override_vram);
 	{
 		/* The title's flexible partition (param.json kernel.flexibleMemorySize): heap, stacks and RADV SHM come from it. */
 		extern int sceKernelConfiguredFlexibleMemorySize(size_t *size);
@@ -2273,15 +2327,15 @@ static int compositor_main(int argc, char *argv[]) {
 	if (configure_native_mesa_cache() < 0)
 		return 1;
 #endif
-#else
-	wlr_log_init(WLR_DEBUG, NULL);
 #endif
 #ifdef PS5WL_PS5
 	/* elfldr payloads have no argc/argv contract; never call getopt on them. */
 	(void)argc;
 	(void)argv;
 	const char *backend = "ps5";
-	const char *socket_name = "/system_tmp/wayland-0";
+	char wayland_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+	snprintf(wayland_path, sizeof(wayland_path), "%s/wayland-0", runtime_dir);
+	const char *socket_name = wayland_path;
 #else
 	char *startup_cmd = NULL;
 	const char *backend = getenv("PS5WL_BACKEND");
@@ -2349,13 +2403,26 @@ static int compositor_main(int argc, char *argv[]) {
 		terminate_display, &server);
 	struct wl_event_source *sigterm = wl_event_loop_add_signal(loop, SIGTERM,
 		terminate_display, &server);
-	if (sigint == NULL || sigterm == NULL) {
+	struct wl_event_source *sigusr1 = wl_event_loop_add_signal(loop, SIGUSR1,
+		terminate_display, &server);
+	if (sigint == NULL || sigterm == NULL || sigusr1 == NULL) {
 		wl_display_destroy(server.wl_display);
 		return 1;
 	}
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	ps5_safety_grace(30000);
-	int gpu_result = ps5wl_gpud_start(NULL);
+	char vtest_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+	char render_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+	struct ps5wl_gpud_config gpu_config = {0};
+	if (*ps5wl_runtime.socket_dir) {
+		snprintf(vtest_path, sizeof(vtest_path), "%s/ps5wl-gpu-0", runtime_dir);
+		snprintf(render_path, sizeof(render_path), "%s/ps5wl-gpu-lkl", runtime_dir);
+		gpu_config.vtest_path = getenv("VTEST_SOCKET_NAME");
+		if (gpu_config.vtest_path == NULL)
+			gpu_config.vtest_path = vtest_path;
+		gpu_config.render_path = render_path;
+	}
+	int gpu_result = ps5wl_gpud_start(&gpu_config);
 	gpud_started = gpu_result == 0;
 	ps5log("gpud start result=%d; renderer selected separately", gpu_result);
 #endif
@@ -2705,7 +2772,8 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	 * a plain compositor. */
 	const struct ps5wl_session_ops *session_ops = ps5wl_session_ops_default();
 	if (session_ops != NULL) {
-		server.session = ps5wl_session_create(loop, session_ops, NULL, session_done, &server);
+		const struct ps5wl_session_config session_config = { .result = &session_result };
+		server.session = ps5wl_session_create(loop, session_ops, &session_config, session_done, &server);
 		if (server.session == NULL) {
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 			wlr_log(WLR_ERROR, "guest session unavailable; failing closed (no plain-compositor fallback)");
@@ -2765,6 +2833,7 @@ setenv("WAYLAND_DISPLAY", socket, true);
 				server.session = NULL;
 			} else {
 				server.pad_input_booted = true;   /* the host session fixture is up as soon as start returns */
+				ps5wl_session_watch(server.session);
 			}
 #endif
 		}
@@ -2830,6 +2899,7 @@ native_virgl_continue:
 	ps5wl_session_final_log_drain();
 #endif
 	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */
+	write_session_result();
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	ps5wl_session_diag_cleanup();
 #endif
@@ -2888,6 +2958,7 @@ native_virgl_continue:
 	wl_list_remove(&server.new_output.link);
 	wl_event_source_remove(sigint);
 	wl_event_source_remove(sigterm);
+	wl_event_source_remove(sigusr1);
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
 	wl_event_source_remove(test_timeout);
 #endif
@@ -2929,6 +3000,18 @@ native_virgl_continue:
 }
 
 int main(int argc, char *argv[]) {
+	/* Block before the logger or flight recorder starts a thread: a process
+	 * signal must reach Wayland's signalfd, not an unmasked worker. */
+	sigset_t quit_signals;
+	sigemptyset(&quit_signals);
+	sigaddset(&quit_signals, SIGINT);
+	sigaddset(&quit_signals, SIGTERM);
+	sigaddset(&quit_signals, SIGUSR1);
+	int mask_rc = pthread_sigmask(SIG_BLOCK, &quit_signals, NULL);
+	if (mask_rc) {
+		fprintf(stderr, "cannot block quit signals: %s\n", strerror(mask_rc));
+		return 1;
+	}
 #ifdef PS5WL_PS5
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 	ps5wl_kernel_copy_sync_enable();
@@ -2936,6 +3019,7 @@ int main(int argc, char *argv[]) {
 	ps5_safety_identify();
 #endif
 	int status = compositor_main(argc, argv);
+	write_session_result();
 #ifdef PS5WL_PS5
 #if !PS5WL_VIDEOOUT_ONLY
 	stop_gpu_daemon();

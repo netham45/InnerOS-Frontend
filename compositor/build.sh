@@ -51,7 +51,8 @@ fi
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
 export PKG_CONFIG_SYSROOT_DIR=
 export PATH="$ROOT/build/host/sysroot/bin:$PATH"
-args=(--prefix="$PREFIX" --libdir=lib --buildtype=debugoptimized --wrap-mode=nodownload)
+args=(--prefix="$PREFIX" --libdir=lib --buildtype=debugoptimized --wrap-mode=nodownload
+      "-Ddata_root=${PS5WL_DATA_ROOT:-/data/ps5wl}")
 if [[ ${PS5WL_SANITIZE:-false} == true ]]; then
     args+=(-Db_sanitize=address,undefined -Db_lundef=false)
 fi
@@ -139,10 +140,23 @@ if [[ $MODE == ps5 ]]; then
         done
         args+=(-Dsession=true "-Dloader_src_dir=$IN/loader" "-Dcore_abi_dir=$IN/abi"
                "-Dsession_boot_c=$IN/app/ps5wl_boot_core.c" "-Drammap_c=$IN/app/ps5wl_rammap.c")
-        args+=(-Ddonate_mib=0 "-Dboot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}" "-Ddonate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}") # explicit: Meson retains omitted prior options
-        if [[ ${PS5WL_DONATE_MIB:-0} -gt 0 ]]; then
+        if [[ ! -v PS5WL_DONATE_MIB ]]; then
+            donate_mib=5120
+            boot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-192}
+            donate_adaptive=${PS5WL_DONATE_ADAPTIVE:-true}
+            donate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-1024}
+        else
+            donate_mib=$PS5WL_DONATE_MIB
+            boot_reserve_mib=${PS5WL_BOOT_RESERVE_MIB:-0}
+            donate_adaptive=${PS5WL_DONATE_ADAPTIVE:-false}
+            donate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}
+        fi
+        # Set all defaults explicitly: Meson retains omitted prior options.
+        args+=("-Ddonate_mib=$donate_mib" "-Dboot_reserve_mib=$boot_reserve_mib"
+               "-Ddonate_adaptive=$donate_adaptive" "-Ddonate_extent_mib=$donate_extent_mib")
+        if [[ $donate_mib -gt 0 ]]; then
             [[ -f $IN/app/ps5wl_donate.c ]] || { echo "Missing $IN/app/ps5wl_donate.c" >&2; exit 1; }
-            args+=("-Ddonate_mib=$PS5WL_DONATE_MIB" "-Ddonate_extent_mib=${PS5WL_DONATE_EXTENT_MIB:-16}" "-Ddonate_c=$IN/app/ps5wl_donate.c")
+            args+=("-Ddonate_c=$IN/app/ps5wl_donate.c")
         fi
         OUT="$ROOT/build/ps5/compositor-session"
     fi
@@ -150,11 +164,12 @@ else
     export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib
     export LDFLAGS="-fuse-ld=lld -Wl,-rpath,$PREFIX/lib"
 fi
+option_schema=$(sha256sum "$ROOT/compositor/meson.options")
 if [[ -f "$OUT/meson-private/coredata.dat" ]]; then
-    if [[ $MODE == ps5 && ( ! -f "$OUT/.ps5wl-toolchain" ||
-            $(<"$OUT/.ps5wl-toolchain") != "$cross_signature" ||
+    if [[ ( $MODE == ps5 && ( ! -f "$OUT/.ps5wl-toolchain" ||
+            $(<"$OUT/.ps5wl-toolchain") != "$cross_signature" ) ) ||
             ! -f "$OUT/.ps5wl-options-schema" ||
-            $(<"$OUT/.ps5wl-options-schema") != "$(sha256sum "$ROOT/compositor/meson.options")" ) ]]; then
+            $(<"$OUT/.ps5wl-options-schema") != "$option_schema" ]]; then
         # Meson caches option bounds as well as compiler paths; wipe on either change.
         args+=(--wipe)
     else
@@ -162,9 +177,9 @@ if [[ -f "$OUT/meson-private/coredata.dat" ]]; then
     fi
 fi
 meson setup "$OUT" "$ROOT/compositor" "${args[@]}"
+printf '%s\n' "$option_schema" >"$OUT/.ps5wl-options-schema"
 if [[ $MODE == ps5 ]]; then
     printf '%s\n' "$cross_signature" >"$OUT/.ps5wl-toolchain"
-    sha256sum "$ROOT/compositor/meson.options" >"$OUT/.ps5wl-options-schema"
     clang "$ROOT/compositor/src/backend/ps5/keymap-gen.c" \
         -I"$ROOT/build/host/sysroot/include" -L"$ROOT/build/host/sysroot/lib" \
         -Wl,-rpath,"$ROOT/build/host/sysroot/lib" -lxkbcommon -o "$OUT/keymap-gen"

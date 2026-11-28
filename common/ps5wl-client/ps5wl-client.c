@@ -29,7 +29,11 @@ int ps5wl_client_init(const char *name, uint16_t port) {
     if (ps5log_init(name, port) < 0) return -1;
     wl_log_set_handler_client(wayland_log);
 #if defined(PS5WL_PS5) || defined(__FreeBSD__)
-    if (setenv("XDG_RUNTIME_DIR", "/system_tmp", 1) < 0 ||
+    const char *runtime = getenv("PS5WL_RUNTIME_DIR");
+    if (runtime && *runtime) {
+        if (setenv("XDG_RUNTIME_DIR", runtime, 1) < 0 ||
+            setenv("WAYLAND_DISPLAY", "wayland-0", 0) < 0) return -1;
+    } else if (setenv("XDG_RUNTIME_DIR", "/system_tmp", 1) < 0 ||
         setenv("WAYLAND_DISPLAY", "/system_tmp/wayland-0", 1) < 0) return -1;
 #endif
     /* wl_keyboard supplies a serialized keymap: clients need no XKB data files. */

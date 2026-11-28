@@ -5,15 +5,15 @@
      *handle = LoadLibraryA(lib_name);
  #else
 +#if defined(__PROSPERO__)
-+    /* Match the compositor's pinned /data/ps5wl/libvulkan.so.1 location. */
++    /* Match the compositor's pinned native DSO directory. */
 +    if (strcmp(lib_name, GLX_LIB) == 0)
-+        lib_name = "/data/ps5wl/libGL.so.1";
++        lib_name = PS5WL_LIB_DIR "/libGL.so.1";
 +    else if (strcmp(lib_name, EGL_LIB) == 0)
-+        lib_name = "/data/ps5wl/libEGL.so.1";
++        lib_name = PS5WL_LIB_DIR "/libEGL.so.1";
 +    else if (strcmp(lib_name, GLES1_LIB) == 0)
-+        lib_name = "/data/ps5wl/libGLESv1_CM.so.1";
++        lib_name = PS5WL_LIB_DIR "/libGLESv1_CM.so.1";
 +    else if (strcmp(lib_name, GLES2_LIB) == 0)
-+        lib_name = "/data/ps5wl/libGLESv2.so.2";
++        lib_name = PS5WL_LIB_DIR "/libGLESv2.so.2";
 +#endif
      pthread_mutex_lock(&api.mutex);
      if (!*handle) {

@@ -6,6 +6,8 @@ EGL_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libEGL.so.1.0.0
 GL_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libGL.so.1.2.0
 GALLIUM_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libgallium-26.2.0.so
 DIAGNOSTIC_SECONDS ?= 75
+export PS5WL_DATA_ROOT ?= /data/ps5wl
+PS5WL_LIB_DIR := $(if $(filter /data/ps5wl,$(PS5WL_DATA_ROOT)),$(PS5WL_DATA_ROOT),$(PS5WL_DATA_ROOT)/lib)
 DESKTOP_SESSION ?= 0
 GPU_VIRGL ?= 1
 GPU_HOST3D ?= 1
@@ -38,6 +40,7 @@ ifeq ($(PS5WL_BUILD_ENV),1)
 CC := $(REPO)/cross/bin/prospero-clang
 override LDFLAGS += -Wl,--build-id=md5
 CPPFLAGS += -I$(REPO)/common/ps5log -Ivendor
+CPPFLAGS += -DPS5WL_DATA_ROOT='"$(PS5WL_DATA_ROOT)"' -DPS5WL_LIB_DIR='"$(PS5WL_LIB_DIR)"'
 CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wextra -pthread -ffile-prefix-map=$(REPO)=.
 LDLIBS += -pthread -lkernel_sys -lSceSystemService -lSceUserService -lSceAppInstUtil

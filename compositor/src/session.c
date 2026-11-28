@@ -72,14 +72,14 @@ struct ps5wl_session {
 	bool attached;
 	bool donated;
 	bool booted;
+	struct ps5wl_session_result result;
 #ifdef PS5WL_PS5
-	bool startup_in_progress; /* BOOT worker still owns session; defer native exit */
 	struct wl_event_source *halt_retry; /* retry EBUSY with guest pages intact */
 	unsigned halt_refusals;             /* consecutive refused HALT rounds */
 	uint64_t halt_first_refusal_ms;     /* clock at the first of them */
 	bool halt_stuck_logged;             /* "HALT STUCK" is logged once */
 #endif
-	struct wl_event_source *poll;       /* guest_state() poll while powering off */
+	struct wl_event_source *poll;       /* guest_state() poll */
 	struct wl_event_source *deadline;   /* end of the wait for the guest's own poweroff */
 	struct wl_event_source *start_quit; /* deferred teardown for a quit requested outside an event callback */
 };
@@ -93,6 +93,12 @@ static const struct ps5wl_session_config defaults = {
 	.halt_timeout_ms = 3000,
 #endif
 };
+
+static void publish_result(struct ps5wl_session *s, bool clean) {
+	s->result.clean = clean;
+	if (s->config.result != NULL)
+		*s->config.result = s->result;
+}
 
 static void stop_timers(struct ps5wl_session *s) {
 	if (s->poll != NULL) {
@@ -154,6 +160,7 @@ static int teardown(struct ps5wl_session *s) {
 	if (s->attached) {
 		wlr_log(WLR_INFO, "session: HALT begin timeout_ms=%u", s->config.halt_timeout_ms);
 		rc = s->ops.halt(s->ops.ctx, s->config.halt_timeout_ms);
+		s->result.halt_errno = rc < 0 ? -rc : 0;
 		wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: HALT end rc=%d", rc);
 		if (rc < 0) {
 			wlr_log(WLR_ERROR, "session: HALT failed rc=%d", rc);
@@ -220,35 +227,63 @@ static void finish(struct ps5wl_session *s) {
 	}
 
 	s->state = PS5WL_SESSION_DONE;
-	wlr_log(WLR_INFO, "session: done, %s", result ? "clean" : "with teardown errors");
+	bool clean = result != 0 && s->result.clean;
+	publish_result(s, clean);
+	wlr_log(WLR_INFO, "session: done, %s", clean ? "clean" : "with errors");
 	if (s->done != NULL) {
-		s->done(s->data, result != 0);
+		s->done(s->data, clean);
 	}
 }
+
+static void begin_stop(struct ps5wl_session *s, const char *reason, bool clean) {
+	s->result.reason = reason;
+	s->result.clean = clean;
+	s->state = PS5WL_SESSION_STOPPING;
+	finish(s);
+}
+
+static bool arm_poll(struct ps5wl_session *s);
 
 static int on_poll(void *data) {
 	struct ps5wl_session *s = data;
 	int state = s->ops.guest_state(s->ops.ctx);
 
-	if (state == PS5WL_GUEST_STOPPED) {
-		wlr_log(WLR_INFO, "session: guest stopped after the power button");
-		finish(s);
+	if (state == PS5WL_GUEST_STOPPED || state == PS5WL_GUEST_FAILED) {
+		const bool requested = s->state == PS5WL_SESSION_POWERING_OFF;
+		wlr_log(state == PS5WL_GUEST_FAILED ? WLR_ERROR : WLR_INFO,
+			"session: guest stopped %s", requested ? "after the power button" : "on its own");
+		begin_stop(s, state == PS5WL_GUEST_FAILED ? "guest_failed" :
+			requested ? "shutdown" : "guest_poweroff", state != PS5WL_GUEST_FAILED);
 		return 0;
 	}
 	if (state < 0) {
 		wlr_log(WLR_ERROR, "session: guest_state failed: %d; ending the session", state);
-		finish(s);
+		begin_stop(s, "guest_state_error", false);
 		return 0;
 	}
-	wl_event_source_timer_update(s->poll, s->config.poll_ms);
+	if (!arm_poll(s))
+		begin_stop(s, "poll_error", false);
 	return 0;
+}
+
+static bool arm_poll(struct ps5wl_session *s) {
+	if (s->poll == NULL)
+		s->poll = wl_event_loop_add_timer(s->loop, on_poll, s);
+	return s->poll != NULL && wl_event_source_timer_update(s->poll, s->config.poll_ms) == 0;
+}
+
+void ps5wl_session_watch(struct ps5wl_session *s) {
+	if (s->state == PS5WL_SESSION_RUNNING && !arm_poll(s)) {
+		wlr_log(WLR_ERROR, "session: guest watch timer unavailable; halting");
+		begin_stop(s, "poll_error", false);
+	}
 }
 
 static int on_deadline(void *data) {
 	struct ps5wl_session *s = data;
 
 	wlr_log(WLR_ERROR, "session: guest still running %u ms after the power button; halting it", s->config.power_off_timeout_ms);
-	finish(s);
+	begin_stop(s, "poweroff_timeout", true);
 	return 0;
 }
 
@@ -256,7 +291,7 @@ static void on_idle_quit(void *data) {
 	struct ps5wl_session *s = data;
 
 	s->start_quit = NULL;       /* an idle source is freed by the loop once it has run */
-	finish(s);
+	begin_stop(s, "not_started", true);
 }
 
 struct ps5wl_session *ps5wl_session_create(struct wl_event_loop *loop, const struct ps5wl_session_ops *ops,
@@ -286,6 +321,7 @@ struct ps5wl_session *ps5wl_session_create(struct wl_event_loop *loop, const str
 	s->done = done;
 	s->data = data;
 	s->state = PS5WL_SESSION_IDLE;
+	s->result.reason = "startup_error";
 	return s;
 }
 
@@ -294,23 +330,27 @@ void ps5wl_session_destroy(struct ps5wl_session *s) {
 		return;
 	}
 	stop_timers(s);
+	bool clean = false;
 	if (s->state != PS5WL_SESSION_DONE && (s->attached || s->donated || s->booted)) {
 #ifdef PS5WL_PS5
 		/* The display loop has already stopped: there is no timer to retry
 		 * from. Keep the bound process alive (sleeping between attempts)
 		 * until the core reports HALT 0; never release live guest pages. */
-		while (teardown(s) < 0) {
+		int rc;
+		while ((rc = teardown(s)) < 0) {
 			if (ps5_safety_grace)
 				ps5_safety_grace(s->config.halt_timeout_ms + 3000);
 			const unsigned retry_ms = halt_retry_ms();
 			const struct timespec retry = {.tv_sec = retry_ms / 1000, .tv_nsec = (long)(retry_ms % 1000) * 1000000};
 			nanosleep(&retry, NULL);
 		}
+		clean = rc != 0;
 #else
-		if (teardown(s) < 0)
-			return;
+		clean = teardown(s) > 0;
 #endif
 	}
+	if (s->state != PS5WL_SESSION_DONE)
+		publish_result(s, clean && s->result.clean);
 	free(s);
 }
 
@@ -320,15 +360,9 @@ int ps5wl_session_start(struct ps5wl_session *s) {
 	if (s->state != PS5WL_SESSION_IDLE || s->attached) {
 		return -EALREADY;
 	}
-#ifdef PS5WL_PS5
-	s->startup_in_progress = true;
-#endif
 	rc = s->ops.attach(s->ops.ctx);
 	if (rc < 0) {
 		wlr_log(WLR_ERROR, "session: attach failed: %d", rc);
-#ifdef PS5WL_PS5
-		s->startup_in_progress = false;
-#endif
 		return rc;
 	}
 	s->attached = true;
@@ -337,9 +371,6 @@ int ps5wl_session_start(struct ps5wl_session *s) {
 		if (rc < 0) {
 			wlr_log(WLR_ERROR, "session: RAM donation failed: %d", rc);
 			(void)teardown(s);
-#ifdef PS5WL_PS5
-			s->startup_in_progress = false;
-#endif
 			return rc;
 		}
 		s->donated = true;
@@ -348,17 +379,12 @@ int ps5wl_session_start(struct ps5wl_session *s) {
 	if (rc < 0) {
 		wlr_log(WLR_ERROR, "session: boot failed: %d", rc);
 		(void)teardown(s);
-#ifdef PS5WL_PS5
-		s->startup_in_progress = false;
-#endif
 		return rc;
 	}
 	s->booted = true;
 	s->state = PS5WL_SESSION_RUNNING;
 	wlr_log(WLR_INFO, "session: guest booted (%s)", s->ops.name != NULL ? s->ops.name : "ops");
-#ifdef PS5WL_PS5
-	s->startup_in_progress = false;
-#endif
+	s->result = (struct ps5wl_session_result){ .reason = "event_loop_exit", .clean = true };
 	return 0;
 }
 
@@ -367,44 +393,48 @@ void ps5wl_session_quit(struct ps5wl_session *s, bool force) {
 
 	switch (s->state) {
 	case PS5WL_SESSION_DONE:
+	case PS5WL_SESSION_STOPPING:
 		return;
 	case PS5WL_SESSION_IDLE:
 		if (s->start_quit == NULL) {        /* nothing is attached: done at the next loop turn, so the caller never re-enters */
 			s->start_quit = wl_event_loop_add_idle(s->loop, on_idle_quit, s);
 			if (s->start_quit == NULL) {
-				finish(s);
+				begin_stop(s, "not_started", true);
 			}
 		}
 		return;
 	case PS5WL_SESSION_POWERING_OFF:
 		if (force) {
 			wlr_log(WLR_INFO, "session: forced quit");
-			finish(s);
+			begin_stop(s, "forced", true);
 		}
 		return;
 	case PS5WL_SESSION_RUNNING:
 		break;
 	}
 
+	if (force) {
+		wlr_log(WLR_INFO, "session: forced quit");
+		begin_stop(s, "forced", true);
+		return;
+	}
 	if (s->ops.power_button == NULL) {
 		wlr_log(WLR_INFO, "session: no power button on this guest; halting");
-		finish(s);
+		begin_stop(s, "power_button_unavailable", true);
 		return;
 	}
 	rc = s->ops.power_button(s->ops.ctx);
 	if (rc < 0) {
 		wlr_log(WLR_ERROR, "session: power button failed: %d; halting", rc);
-		finish(s);
+		begin_stop(s, "power_button_error", true);
 		return;
 	}
 	s->state = PS5WL_SESSION_POWERING_OFF;
-	s->poll = wl_event_loop_add_timer(s->loop, on_poll, s);
 	s->deadline = wl_event_loop_add_timer(s->loop, on_deadline, s);
-	if (s->poll == NULL || s->deadline == NULL ||
-			wl_event_source_timer_update(s->poll, s->config.poll_ms) < 0 ||
+	if (!arm_poll(s) || s->deadline == NULL ||
 			wl_event_source_timer_update(s->deadline, s->config.power_off_timeout_ms) < 0) {
 		wlr_log(WLR_ERROR, "session: timers unavailable; halting");
-		finish(s);
+		begin_stop(s, "poll_error", false);
 		return;
 	}
 	wlr_log(WLR_INFO, "session: power button sent; waiting up to %u ms for the guest", s->config.power_off_timeout_ms);

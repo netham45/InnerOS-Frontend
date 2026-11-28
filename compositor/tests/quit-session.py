@@ -2,10 +2,12 @@
 """End-to-end Quit path of a headless compositor with a fake guest session (host tier).
 
 Keys are typed through a virtual keyboard (keys-client); the "guest" is a set of shell commands that write a trace file
-(src/session_cmd.c).  Scenarios: cancel, confirm, Ctrl+Alt+Backspace, SIGTERM, forced second SIGTERM, and no session.
+(src/session_cmd.c). Covers the quit prompt, signals, and guest self-poweroff.
 """
+import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -29,18 +31,23 @@ def check(cond, what):
 
 
 class Compositor:
-    def __init__(self, name, session, never_stops=False):
+    def __init__(self, name, session, never_stops=False, log_wait_ms=0):
         self.dir = tempfile.mkdtemp(prefix='quit-', dir=BUILD)
         self.trace = Path(self.dir) / 'trace'
+        self.stopped = Path(self.dir) / 'stopped'
+        self.result = Path(self.dir) / 'result.json'
+        self.socket_dir = Path(self.dir) / 'sock'
         self.name = name
         self.env = dict(os.environ, XDG_RUNTIME_DIR=self.dir, WAYLAND_DISPLAY=name, WLR_RENDERER='pixman',
                         LD_LIBRARY_PATH=str(BUILD / 'sysroot/lib'),
                         XKB_CONFIG_ROOT=str(BUILD / 'sysroot/share/xkeyboard-config-2'))
         for key in [k for k in self.env if k.startswith('PS5WL_SESSION_')]:
             del self.env[key]
+        self.env.pop('PS5WL_RUNTIME_DIR', None)
+        self.env.pop('PS5WL_LOG_WAIT_MS', None)
         t = self.trace
         if session:
-            stop = Path(self.dir) / 'stopped'
+            stop = self.stopped
             self.env.update({
                 'PS5WL_SESSION_ATTACH_CMD': f'echo attach >> {t}',
                 'PS5WL_SESSION_BOOT_CMD': f'echo boot >> {t}',
@@ -49,14 +56,21 @@ class Compositor:
                 'PS5WL_SESSION_HALT_CMD': f'echo halt:$PS5WL_HALT_TIMEOUT_MS >> {t}',
                 'PS5WL_SESSION_DETACH_CMD': f'echo detach >> {t}',
             })
+            conf = Path(self.dir) / 'session.conf'
+            conf.write_text(f'result.path={self.result}\nsock.dir={self.socket_dir}\n')
+            self.env.update(PS5WL_SESSION_CONFIG=str(conf), XDG_RUNTIME_DIR=str(self.socket_dir))
+            if log_wait_ms:
+                self.env['PS5WL_LOG_WAIT_MS'] = str(log_wait_ms)
         self.log = tempfile.TemporaryFile(mode='w+')
+        started_at = time.monotonic()
         self.proc = subprocess.Popen([str(BUILD / 'compositor/ps5wl'), '-b', 'headless', '-d', name], env=self.env,
                                      stdout=self.log, stderr=self.log)
         deadline = time.monotonic() + 10
-        while not (Path(self.dir) / name).exists():
+        while not (Path(self.env['XDG_RUNTIME_DIR']) / name).exists() or (session and 'boot' not in self.trace_lines()):
             if self.proc.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError('compositor did not start: ' + self.logtext())
             time.sleep(0.05)
+        self.startup_seconds = time.monotonic() - started_at
 
     def keys(self, *steps):
         subprocess.run([str(BUILD / 'compositor/keys-client'), *steps], env=self.env, check=True, timeout=20)
@@ -78,6 +92,8 @@ class Compositor:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
+        self.log.close()
+        shutil.rmtree(self.dir)
 
 
 def wait_for(cond, timeout=5.0):
@@ -156,6 +172,8 @@ try:
     c.proc.send_signal(signal.SIGTERM)
     check(c.wait_exit(10) == 0, 'force: the second SIGTERM ends it')
     check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'], 'force: HALT then DETACH (%s)' % c.trace_lines())
+    check(json.loads(c.result.read_text())['last_session']['reason'] == 'forced',
+          'force: result records escalation')
 finally:
     c.stop()
 
@@ -167,6 +185,30 @@ try:
     c.keys('tap:%d' % EVDEV_ENTER, 'sleep:100')
     check(c.wait_exit(10) == 0, 'plain: Enter exits the compositor with status 0')
     check(not c.trace.exists(), 'plain: no guest ops')
+finally:
+    c.stop()
+
+# 7. SIGUSR1 sent to a RUNNING session must not send a power button.
+c = Compositor('qs-usr1', session=True, never_stops=True)
+try:
+    c.proc.send_signal(signal.SIGUSR1)
+    check(c.wait_exit(3) == 0, 'SIGUSR1: exits without a guest poweroff wait')
+    check(c.trace_lines() == ['attach', 'boot', 'halt:3000', 'detach'], 'SIGUSR1: no power button')
+    result = json.loads(c.result.read_text())['last_session']
+    check(result == dict(clean=True, halt_errno=0, reason='forced', donated_mib=0, boot_mib=0,
+                         vram_mib=4096, override_vram_size_mib=6144), 'SIGUSR1: result includes the VRAM defaults')
+finally:
+    c.stop()
+
+# 8. A guest that stops by itself takes the same HALT/detach path.
+c = Compositor('qs-guest-poweroff', session=True, never_stops=True, log_wait_ms=250)
+try:
+    check(c.startup_seconds >= 0.24, 'PS5WL_LOG_WAIT_MS delays BOOT')
+    c.stopped.touch()
+    check(c.wait_exit(3) == 0, 'guest poweroff: compositor exits without a signal')
+    check(c.trace_lines() == ['attach', 'boot', 'halt:3000', 'detach'], 'guest poweroff: no power button')
+    result = json.loads(c.result.read_text())['last_session']
+    check(result['clean'] and result['reason'] == 'guest_poweroff', 'guest poweroff: result is clean')
 finally:
     c.stop()
 

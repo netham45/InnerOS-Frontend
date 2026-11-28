@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -128,9 +129,11 @@ def main():
                     'openssl', 'orc', 'oss-output', 'samplerate', 'soxr', 'systemd', 'tcpwrap',
                     'udev', 'valgrind', 'x11', 'webrtc-aec']:
         opts += ['-D' + feature + '=disabled']
+    data_root = os.environ.get('PS5WL_DATA_ROOT') or '/data/ps5wl'
     if ps5:
         opts += ['--cross-file=' + str(base / 'cross.ini'), '--native-file=' + str(base / 'native.ini'),
-                 '-Dc_args=-I' + str(prefix / 'include') + ' -D__PS5__']
+                 '-Dc_args=-I' + str(prefix / 'include') + ' -D__PS5__ ' +
+                 shlex.quote(f'-DPS5WL_DATA_ROOT="{data_root}"')]
     run('meson', 'setup', *(['--reconfigure'] if (out / 'build.ninja').exists() else []), out, src,
         '--prefix=' + str(prefix), '--libdir=lib', '--buildtype=debugoptimized', *opts)
     run('meson', 'compile', '-C', out, '-j', JOBS)
@@ -149,6 +152,7 @@ def main():
     pc = prefix / 'lib/pkgconfig/ps5wl-pulse.pc'
     pc.parent.mkdir(parents=True, exist_ok=True)
     pc.write_text('Name: ps5wl-pulse\nDescription: Embedded PulseAudio 17.0\nVersion: 17.0\n'
+                  'ps5wl_data_root=' + data_root + '\n'
                   'Libs: ' + ' '.join(map(str, archives)) +
                   ' -pthread' + ('' if ps5 else ' -lm -ldl -lrt') + '\n')
     if ps5:

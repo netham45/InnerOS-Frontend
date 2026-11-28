@@ -1,0 +1,64 @@
+#include "../src/runtime.h"
+#include "../src/session.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void config_write(const char *path, const char *text) {
+	FILE *fp = fopen(path, "w");
+	assert(fp && fputs(text, fp) >= 0 && fclose(fp) == 0);
+}
+
+int main(void) {
+	unsetenv("PS5WL_SESSION_CONFIG");
+	unsetenv("PS5WL_RUNTIME_DIR");
+	unsetenv("PS5WL_LOG_WAIT_MS");
+	char error[256];
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0);
+	assert(ps5wl_runtime.donate_mib == 5120 && ps5wl_runtime.boot_slack_mib == 192);
+	assert(ps5wl_runtime.adaptive && ps5wl_runtime.vram_mib == 4096 && ps5wl_radv_vram_mib() == 6144);
+	assert(!ps5wl_runtime.result_path[0] && !ps5wl_runtime.socket_dir[0] && !ps5wl_runtime.log_wait_ms);
+
+	char file[] = "/tmp/ps5wl-session-XXXXXX";
+	int fd = mkstemp(file);
+	assert(fd >= 0 && close(fd) == 0);
+	assert(setenv("PS5WL_SESSION_CONFIG", file, 1) == 0);
+	config_write(file, "# core + compositor\r\n\n disk.0=/data/install.img:ro\n"
+		"ram.donate_mib = 3072\nram.boot_slack_mib = 128\nram.adaptive=0\n"
+		"vram.mib=3073\nsock.dir=/data/inneros/run/sock\nresult.path=/data/inneros/run/result.json");
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0);
+	assert(ps5wl_runtime.donate_mib == 3072 && ps5wl_runtime.boot_slack_mib == 128 && !ps5wl_runtime.adaptive);
+	assert(ps5wl_runtime.vram_mib == 3073 && ps5wl_radv_vram_mib() == 4610);
+	assert(strcmp(ps5wl_runtime.socket_dir, "/data/inneros/run/sock") == 0);
+	assert(strcmp(ps5wl_runtime.result_path, "/data/inneros/run/result.json") == 0);
+
+	assert(setenv("PS5WL_RUNTIME_DIR", "/system_tmp/inneros", 1) == 0);
+	assert(setenv("PS5WL_LOG_WAIT_MS", "17", 1) == 0);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0);
+	assert(strcmp(ps5wl_runtime.socket_dir, "/system_tmp/inneros") == 0 && ps5wl_runtime.log_wait_ms == 17);
+	assert(setenv("PS5WL_LOG_WAIT_MS", "17ms", 1) == 0);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == -EINVAL);
+	assert(ps5wl_runtime.log_wait_ms == 17);
+	unsetenv("PS5WL_LOG_WAIT_MS");
+	unsetenv("PS5WL_RUNTIME_DIR");
+
+	const char *bad[] = {
+		"ram.donate_mib=3000\n", "ram.donate_mib=1024\n", "ram.boot_slack_mib=3\n",
+		"ram.adaptive=2\n", "vram.mib=0\n", "vram.mib=9999999999999999999\n",
+		"sock.dir=relative\n", "result.path=relative\n", "vram.mib\n",
+	};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		config_write(file, bad[i]);
+		assert(ps5wl_runtime_load(error, sizeof(error)) == -EINVAL);
+		assert(ps5wl_runtime.donate_mib == 3072);
+	}
+	config_write(file, "sock.dir=/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+	assert(ps5wl_runtime_load(error, sizeof(error)) == -ENAMETOOLONG);
+	assert(unlink(file) == 0);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == -ENOENT);
+	return 0;
+}

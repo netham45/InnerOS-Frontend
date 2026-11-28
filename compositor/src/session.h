@@ -27,7 +27,8 @@ struct wl_event_loop;
 /* What guest_state() reports. */
 enum ps5wl_guest_state {
 	PS5WL_GUEST_RUNNING = 1,    /* booting or running: it can still be asked to power off */
-	PS5WL_GUEST_STOPPED = 0,    /* halted, dead or sealed: nothing more to wait for */
+	PS5WL_GUEST_STOPPED = 0,    /* halted or powered off: nothing more to wait for */
+	PS5WL_GUEST_FAILED = 2,     /* the core died; HALT is still required */
 };
 
 /*
@@ -48,16 +49,24 @@ struct ps5wl_session_ops {
 	int (*detach)(void *ctx);           /* hand the control vector back; the last op of every session */
 };
 
+struct ps5wl_session_result {
+	bool clean;
+	int halt_errno; /* positive errno from the final HALT, or zero */
+	const char *reason; /* fixed identifier */
+};
+
 struct ps5wl_session_config {
-	unsigned poll_ms;                   /* guest_state() poll period while powering off (default 250) */
+	unsigned poll_ms;                   /* guest_state() poll period (default 250) */
 	unsigned power_off_timeout_ms;      /* wait for the guest's own poweroff before HALT (default 60000) */
 	unsigned halt_timeout_ms;           /* bound handed to the HALT op (default 3000) */
+	struct ps5wl_session_result *result; /* optional, filled after teardown */
 };
 
 enum ps5wl_session_state {
 	PS5WL_SESSION_IDLE,         /* created, not started (or start failed and rolled back) */
 	PS5WL_SESSION_RUNNING,
 	PS5WL_SESSION_POWERING_OFF, /* power button sent; waiting for the guest to stop */
+	PS5WL_SESSION_STOPPING,     /* teardown started; native HALT may still retry */
 	PS5WL_SESSION_DONE,         /* torn down; the done callback has run */
 };
 
@@ -74,10 +83,15 @@ void ps5wl_session_destroy(struct ps5wl_session *session);
  * and the first failing step's negative errno is returned. */
 int ps5wl_session_start(struct ps5wl_session *session);
 
+/* Arm RUNNING-state poweroff detection on the event-loop thread, after start
+ * returns (on PS5, after joining the startup worker). */
+void ps5wl_session_watch(struct ps5wl_session *session);
+
 /*
- * Ask the session to end.  From RUNNING: power button, then wait for the guest to stop (up to power_off_timeout_ms) before the
- * teardown.  A second request while POWERING_OFF (force=true) skips the wait.  From IDLE: tears down whatever was attached
- * (nothing), so done() runs at once.  Calls after DONE are ignored.
+ * Ask the session to end. From RUNNING: power button then a bounded wait
+ * for guest poweroff. force=true goes straight to HALT and skips that wait.
+ * From IDLE, completion is deferred to the next loop turn. Calls after
+ * teardown has started are ignored.
  */
 void ps5wl_session_quit(struct ps5wl_session *session, bool force);
 

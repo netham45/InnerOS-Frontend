@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -66,7 +67,7 @@ def verify_receipt(path, src, archive, built, expected_settings):
 def run(*args, env=None, cwd=None):
     subprocess.run(list(map(str, args)), check=True, env=env, cwd=cwd)
 
-def build_ps5_epoxy(prefix, pins):
+def build_ps5_epoxy(prefix, pins, lib_dir):
     pin = pins['libepoxy']
     archive = ROOT/'.cache/deps'/pin['archive']
     if not archive.exists():
@@ -102,6 +103,7 @@ def build_ps5_epoxy(prefix, pins):
         '--cross-file='+str(ROOT/'build/ps5/cross.ini'),
         '--native-file='+str(ROOT/'build/ps5/native.ini'),
         '--default-library=static', '-Dglx=no', '-Degl=yes',
+        '-Dc_args=' + shlex.quote(f'-DPS5WL_LIB_DIR="{lib_dir}"'),
         '-Dx11=false', '-Dtests=false', '-Ddocs=false', env=env)
     run('meson', 'compile', '-C', build, '-j', os.environ.get('JOBS', '8'), env=env)
     run('meson', 'install', '-C', build, '--no-rebuild', env=env)
@@ -124,6 +126,8 @@ def main():
     p.add_argument('--verify', action='store_true', help='refuse a stale installed PS5 GPUD archive')
     a = p.parse_args()
     profile = os.environ.get('PS5WL_PROFILE', '0')
+    data_root = os.environ.get('PS5WL_DATA_ROOT') or '/data/ps5wl'
+    lib_dir = data_root if data_root == '/data/ps5wl' else data_root + '/lib'
     if profile not in ('0', '1'):
         p.error('PS5WL_PROFILE must be 0 or 1')
     if a.host3d and a.target != 'ps5':
@@ -150,13 +154,16 @@ def main():
     prefix = ROOT/'build/ps5/sysroot' if a.target == 'ps5' else build/'install'
     installed = prefix/'lib/libps5wl-gpud.a'
     receipt = prefix/'lib/libps5wl-gpud.a.source-receipt.json'
+    settings = {'target': 'ps5', 'profile': profile, 'host3d': a.host3d,
+                'vtest_trace': a.vtest_trace, 'submit_pc_profile': a.submit_pc_profile,
+                'phase_hist': a.phase_hist, 'data_root': data_root,
+                **({'draw_sections': True} if a.draw_sections else {}),
+                **({'log_fwd': True} if a.log_fwd else {}),
+                **({'capture': True} if a.capture else {})}
     if a.verify:
         if a.target != 'ps5' or a.sanitize:
             p.error('--verify requires an installed non-sanitized PS5 GPUD')
-        verify_receipt(receipt, src, archive, installed,
-                       {'target': 'ps5', 'profile': profile,
-                        'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
-                        'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})})
+        verify_receipt(receipt, src, archive, installed, settings)
         return
     if not archive.exists():
         archive.parent.mkdir(parents=True, exist_ok=True)
@@ -176,7 +183,7 @@ def main():
         for patch in patches:
             subprocess.run(['patch', '--batch', '-p1', '-i', str(patch)], cwd=src, check=True)
         stamp.write_text(digest)
-    options = ['-Dvkr_source='+str(src), '--prefix='+str(prefix)]
+    options = ['-Dvkr_source='+str(src), '--prefix='+str(prefix), '-Ddata_root='+data_root]
     options += ['-Dps5_profile=' + ('true' if profile == '1' else 'false')]
     options += ['-Dc_args=-DPS5WL_GPUD_HOST3D=' + ('1' if a.host3d else '0') +
                 ' -DPS5WL_GPUD_VTEST_TRACE=' + ('1' if a.vtest_trace else '0') +
@@ -192,18 +199,19 @@ def main():
         for name in ('egl', 'gl'):
             if not (prefix/'lib/pkgconfig'/f'{name}.pc').is_file():
                 raise RuntimeError(f'PS5 Mesa {name}.pc missing: build deps/mesa/build.py ps5 first')
-        build_ps5_epoxy(prefix, pins)
+        build_ps5_epoxy(prefix, pins, lib_dir)
         options += ['--cross-file='+str(ROOT/'build/ps5/cross.ini')]
         options += ['-Dvirgl_gl=true']
     inputs_before = source_hashes(src) if a.target == 'ps5' and not a.sanitize else None
     option_schema = hashlib.sha256((ROOT/'gpu-server/meson_options.txt').read_bytes()).hexdigest()
     option_stamp = build/'.ps5wl-option-schema'
+    setup_mode = []
     if (build/'build.ninja').exists():
-        # Meson incorporates added options on reconfigure; wiping this shared
-        # build would delete other agents' generated outputs and is unnecessary.
-        setup_mode = ['--reconfigure'] if option_stamp.exists() and option_stamp.read_text() == option_schema else ['--reconfigure', '--clearcache']
-    else:
-        setup_mode = []
+        # Load the new option schema before passing options the old build
+        # doesn't know about; leave the existing generated artifacts intact.
+        if not option_stamp.exists() or option_stamp.read_text() != option_schema:
+            run('meson', 'setup', '--reconfigure', '--clearcache', build, ROOT/'gpu-server')
+        setup_mode = ['--reconfigure']
     run('meson','setup',build,ROOT/'gpu-server',*setup_mode,*options)
     option_stamp.write_text(option_schema)
     run('meson','compile','-C',build,'-j',os.environ.get('JOBS','8'))
@@ -211,9 +219,6 @@ def main():
     if inputs_before is not None and source_hashes(src) != inputs_before:
         raise RuntimeError('GPU sources changed during compile/install; archive source receipt refused')
     if a.target == 'ps5' and not a.sanitize:
-        settings = {'target': 'ps5', 'profile': profile,
-                    'host3d': a.host3d, 'vtest_trace': a.vtest_trace,
-                    'submit_pc_profile': a.submit_pc_profile, 'phase_hist': a.phase_hist, **({'draw_sections': True} if a.draw_sections else {}), **({'log_fwd': True} if a.log_fwd else {}), **({'capture': True} if a.capture else {})}
         provenance = source_receipt(src, archive, installed, settings)
         receipt.write_text(json.dumps(provenance, indent=2, sort_keys=True) + '\n')
         print(f'GPUD archive built sha256={provenance["archive_sha256"]} '

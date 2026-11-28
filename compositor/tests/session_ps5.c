@@ -22,6 +22,7 @@
 #include <wayland-server-core.h>
 
 #include "../src/session.h"
+#include "../src/runtime.h"
 #include "../src/session_ops.h"
 #include "../src/backend/ps5/pad_events.h"
 #include "../src/backend/ps5/guest_clock.h"
@@ -284,9 +285,11 @@ static uint64_t donated_bytes;
 static int boot_rc, donate_rc, stop_after_polls, polls, power_seen, detach_rc, halt_busy_remaining;
 static unsigned donated_flags;
 static unsigned boot_ram_mib_seen, boot_gpu_flags_seen;
+static atomic_bool pid1_exited;
 /* Fake BOOT publishes guest frame availability then checks the gpud capability
  * before entering the guest. The real RAMMAP worker is tested separately. */
 static int fake_rammap_arm_rc, rammap_begin_calls, rammap_arm_calls;
+static int bridge_add_rc;
 static int dumb_begin_calls;
 /* 2D scanout windows: bound with the donation table after the RAMMAP preflight starts, before BOOT. */
 int ps5wl_session_dumb_begin(const struct ps5wl_donation *d, uint64_t guest_ram_bytes) {
@@ -724,6 +727,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			struct lkl_snap_core core = {
 				.size = sizeof(core), .version = 1,
 				.state = LKL_STATE_RUNNING,
+				.proc_pid1_exits = atomic_load(&pid1_exited),
 				.boot_flags = LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS |
 					LKL_BOOT_F_PAD_INPUT | LKL_BOOT_F_FASTIDENT |
 					LKL_BOOT_F_FASTCALL | LKL_BOOT_F_FASTFUTEX,
@@ -731,9 +735,8 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 				.fast_ident_enabled = 1, .fast_ident_per_call = {41, 2, 3, 4, 5, 6, 7},
 				.guest_clock_origin_ns = core_origin_delay ? 0 : core_origin_ns,
 			};
-			if (core_origin_delay) core_origin_delay--;
-			if (a->buf_len < sizeof(core)) return -EINVAL;
-			memcpy(a->buf, &core, sizeof(core));
+			if (a->buf_len == sizeof(core) && core_origin_delay) core_origin_delay--;
+			memcpy(a->buf, &core, a->buf_len < sizeof(core) ? a->buf_len : sizeof(core));
 			a->out_len = sizeof(core);
 			core_origin_reads++;
 			return 0;
@@ -811,6 +814,14 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			return -EINVAL;
 		}
 		boot_ram_mib_seen = (unsigned)(a->ram_bytes >> 20);
+		if (!getenv("PS5WL_SOCK_DIR")) {
+			struct stat sock, wl, gpu;
+			CHECK(!strcmp(a->gpu_name, "ps5wl-gpu-0") && !strcmp(a->snd_name, "native") &&
+				!strcmp(a->gpu_wl_name, "wayland-0") && fstat(a->snd_dirfd, &sock) == 0 &&
+				fstat(a->gpu_wl_dirfd, &wl) == 0 && fstat(a->gpu_dirfd, &gpu) == 0 &&
+				S_ISDIR(sock.st_mode) && sock.st_ino != wl.st_ino && wl.st_ino == gpu.st_ino,
+				"BOOT socket names and directories retain the bridge layout");
+		}
 		boot_gpu_flags_seen = a->gpu_flags;
 		if ((a->gpu_flags & LKL_BOOT_GPU_F_VIRGL) && donated_bytes) {
 			CHECK(rammap_begin_calls == 1,
@@ -843,7 +854,7 @@ int ps5wl_core_ctl(unsigned op, void *args) {
 			a->stats.snd.tx_buffers = 2;
 			return 0;
 		}
-		if (a->action == LKL_BRIDGE_A_ADD) { note("BRIDGE_ADD"); return 0; }
+		if (a->action == LKL_BRIDGE_A_ADD) { note("BRIDGE_ADD"); return bridge_add_rc; }
 		if (a->action == LKL_BRIDGE_A_INPUT) {
 			if (script_test_mode && core_state == LKL_STATE_RUNNING &&
 					a->size == sizeof(*a) && a->input_n > 0 &&
@@ -952,7 +963,9 @@ static void reset(void) {
 	core_state = LKL_STATE_NONE; donated_bytes = 0; donated_flags = 0; boot_rc = 0; donate_rc = 0; stop_after_polls = 2; polls = 0; power_seen = 0; detach_rc = 0;
 	halt_busy_remaining = 0;
 	fake_rammap_arm_rc = rammap_begin_calls = rammap_arm_calls = 0;
+	bridge_add_rc = 0;
 	done_called = false; done_clean = false; boot_ram_mib_seen = boot_gpu_flags_seen = 0;
+	atomic_store(&pid1_exited, false);
 	halt_hard_fail_remaining = 0; halt_retry_override = 0; halt_seq_len = 0; halt_seq[0] = 0; atomic_store(&halt_seq_armed, 0);
 }
 
@@ -1008,6 +1021,79 @@ int main(void) {
 	setenv("PS5WL_LKL_ROOT_IMG", img, 1);
 	setenv("PS5WL_SOCK_DIR", dir, 1);
 	setenv("PS5WL_LKL_RAM_MIB", "48", 1);       /* <= the 64 MiB donation */
+
+#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 5120
+	char error[256], config[PATH_MAX], pulse_dir[PATH_MAX];
+	unsetenv("PS5WL_SESSION_CONFIG");
+	unsetenv("PS5WL_LKL_RAM_MIB");
+	unsetenv("PS5WL_RUNTIME_DIR");
+	unsetenv("PS5WL_LOG_WAIT_MS");
+	unsetenv("PS5WL_SOCK_DIR");
+	CHECK(snprintf(pulse_dir, sizeof(pulse_dir), "%s/pulse", dir) < (int)sizeof(pulse_dir) &&
+		mkdir(pulse_dir, 0700) == 0, "fixture PulseAudio socket dir");
+	/* Only relocate the fixture FDs; leave all BOOT names and knobs at their defaults. */
+	setenv("PS5WL_GPU_DIR", dir, 1);
+	setenv("PS5WL_SND_DIR", pulse_dir, 1);
+	setenv("PS5WL_WL_DIR", dir, 1);
+	reset();
+	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_radv_vram_mib() == 6144,
+		"default RADV override remains 6144");
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == 0, "default desktop starts");
+	CHECK(donated_bytes == (5120ull << 20) && boot_ram_mib_seen == 4928 &&
+		ps5wl_donated_mib == 5120 && ps5wl_boot_mib == 4928 &&
+		donated_flags == LKL_RAM_F_DMAP && donated_runs == 5, "default desktop BOOT/donation capture");
+	ps5wl_session_destroy(s);
+	unsetenv("PS5WL_GPU_DIR");
+	unsetenv("PS5WL_SND_DIR");
+	unsetenv("PS5WL_WL_DIR");
+
+	CHECK(snprintf(config, sizeof(config), "%s/session.conf", dir) < (int)sizeof(config), "config fixture path");
+	FILE *fp = fopen(config, "w");
+	if (!fp) return 2;
+	fprintf(fp, "ram.donate_mib=3072\nram.boot_slack_mib=128\nram.adaptive=0\nvram.mib=2048\nsock.dir=%s\n", dir);
+	if (fclose(fp)) return 2;
+	setenv("PS5WL_SESSION_CONFIG", config, 1);
+	CHECK(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_radv_vram_mib() == 3072,
+		"read runtime overrides before startup");
+	reset();
+	atomic_store(&ledger_test_mode, 1);
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_diag_start(loop) == 0 && ps5wl_session_start(s) == 0, "runtime desktop starts");
+	CHECK(donated_bytes == (3072ull << 20) && boot_ram_mib_seen == 2944 &&
+		ps5wl_donated_mib == 3072 && ps5wl_boot_mib == 2944 &&
+		donated_flags == LKL_RAM_F_DMAP && donated_runs == 3, "runtime BOOT/donation capture");
+	ps5wl_session_log_booted();
+	atomic_store(&pid1_exited, true);
+	/* Real sealed ABI behavior: the core remains RUNNING until HALT. */
+	ps5wl_session_watch(s);
+	/* Completion fd wakeups can return immediately, so use elapsed time
+	 * rather than a number of dispatches for the test deadline. */
+	const struct timespec tick = { .tv_nsec = 10000000 };
+	for (unsigned i = 0; i < 150 && !done_called; i++) {
+		ps5wl_session_diag_request();
+		wl_event_loop_dispatch(loop, 0);
+		nanosleep(&tick, NULL);
+	}
+	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED && !power_seen,
+		"PID 1 exit under RUNNING triggers HALT without KEY_POWER");
+	ps5wl_session_destroy(s);
+	ps5wl_session_diag_cleanup();
+
+	reset();
+	bridge_add_rc = -EIO;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == -EIO && core_state == LKL_STATE_HALTED &&
+		ps5wl_boot_mib == 2944 && ps5wl_donated_mib == 3072,
+		"an accepted BOOT still reports actual memory when the bridge fails and startup rolls back");
+	ps5wl_session_destroy(s);
+	unlink(config);
+	rmdir(pulse_dir);
+	unlink(img);
+	rmdir(dir);
+	wl_event_loop_destroy(loop);
+	return failures ? 1 : 0;
+#endif
 
 	/* The core's log ring is drained while HALT is refused (the diagnostics worker is gone during teardown):
 	 * before the first attempt, after every failed attempt and when the attempt budget ends. Each drain polls

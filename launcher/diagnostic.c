@@ -18,8 +18,8 @@ extern const unsigned char diagnostic_payload[], diagnostic_payload_end[];
 int sceUserServiceInitialize(void *param);
 
 static int stage(char *path) {
- /* /data/ps5wl is created by the installer; a console without the installed launcher lacks it (mkstemp ENOENT). */
- if(mkdir("/data/ps5wl",0755) && errno!=EEXIST) return -1;
+ /* The root is normally created by the installer. */
+ if(mkdir(PS5WL_DATA_ROOT,0755) && errno!=EEXIST) return -1;
  int fd=mkstemp(path);
  if(fd<0) return -1;
  const unsigned char *data=diagnostic_payload;
@@ -44,7 +44,7 @@ int main(void) {
  signal(SIGPIPE,SIG_IGN);
  int result=1;
  pid_t child=-1;
- char path[]="/data/ps5wl/ps5wl-diagnostic-XXXXXX";
+ char path[]=PS5WL_DATA_ROOT "/ps5wl-diagnostic-XXXXXX";
  /* Same service authorization as main.c, cited to websrv 7748df9
   * src/ps5/sys.c:554-556. Changes only this background driver's credentials. */
  int auth_rc=kernel_set_ucred_authid(-1,0x4801000000000013ULL);
@@ -56,10 +56,10 @@ int main(void) {
  if(user_rc) goto done;
  if(stage(path)) { ps5log("diagnostic staging failed errno=%d",errno); goto done; }
  char *argv[]={path,NULL};
- char *envp[]={"HOME=/data/ps5wl","XDG_RUNTIME_DIR=/system_tmp","WAYLAND_DISPLAY=wayland-0",NULL};
+ char *envp[]={"HOME=" PS5WL_DATA_ROOT,"XDG_RUNTIME_DIR=/system_tmp","WAYLAND_DISPLAY=wayland-0",NULL};
  /* Existing foreground-only loader refuses any already-running BigApp.
   * It copies the ELF before returning; no fork/GPU/budget API is added here. */
- child=hbldr_launch("/data/ps5wl",path,STDERR_FILENO,argv,envp);
+ child=hbldr_launch(PS5WL_DATA_ROOT,path,STDERR_FILENO,argv,envp);
  int launch_error=errno;
  int unlink_rc=unlink(path), unlink_error=unlink_rc ? errno : 0;
  ps5log("diagnostic launch child=%d errno=%d staging_unlink=%d errno=%d",

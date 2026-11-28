@@ -1,8 +1,9 @@
 #!/bin/sh
-# Builds/runs PS5 session host tests with 64 MiB KLEAVES, 3072 MiB windowed KLEAVES, 4096 MiB aligned DMAP (64 MiB reserved), 8192 MiB adaptive DMAP (192 MiB reserved), 12288 MiB aligned DMAP (192 MiB reserved), adaptive 11-of-12 GiB, or no RAM donation.
-# against fakes of the loader library, the sce* direct-memory calls and the core. The sources that live in lkl-kernel (ABI headers, ml_lib.h, ps5/app/*.c)
+# Builds/runs PS5 session host tests against fake loader, direct memory and core.
+# The lkl-kernel inputs (ABI headers and ps5/app/*.c) and ml_lib.h
 # are staged into build/host/session-ps5-inputs first. The default loader header is the one staged for the PS5 session ELF by compositor/tools/stage-session.sh.
-# Env: LKL_TREE (default: the sealed build/ps5/session-inputs; set to use a live lkl-kernel worktree), ML_LIB_DIR (override staged ml_lib.h location), PS5WL_SESSION_CASE=both|donate|window|dmap|dmap12|adaptive|adaptive8|plain (default both), PS5WL_ABI_DIR (core ABI headers only).
+# Env: LKL_TREE (default: sealed build/ps5/session-inputs); ML_LIB_DIR; PS5WL_ABI_DIR.
+# PS5WL_SESSION_CASE=both|donate|window|dmap|dmap12|adaptive|adaptive8|runtime|plain (default both).
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 IN=$ROOT/build/host/session-ps5-inputs
@@ -28,9 +29,9 @@ trap 'rm -rf "$T"' EXIT
 export TMPDIR=$T
 INC="-I$ROOT/compositor/tests/session_ps5_fakes -I$IN -I$B/sysroot/include -I$B/sysroot/include/wlroots-0.20"
 COMMON="-O1 -g -std=gnu11 -Wall -Wextra -DPS5WL_PS5 -DPS5WL_SESSION=1 -DPS5WL_BOOT_RECIPE_TEST -D_GNU_SOURCE -DWLR_USE_UNSTABLE $INC"
-SRC="$ROOT/compositor/tests/session_ps5.c $ROOT/compositor/src/session.c ${PS5WL_SESSION_SRC:-$ROOT/compositor/src/session_ps5.c} $ROOT/compositor/src/backend/ps5/guest_clock.c $IN/ps5wl_boot_core.c"
+SRC="$ROOT/compositor/tests/session_ps5.c $ROOT/compositor/src/session.c $ROOT/compositor/src/runtime.c ${PS5WL_SESSION_SRC:-$ROOT/compositor/src/session_ps5.c} $ROOT/compositor/src/backend/ps5/guest_clock.c $IN/ps5wl_boot_core.c"
 LIBS="-L$B/sysroot/lib -Wl,-rpath,$B/sysroot/lib -lwayland-server"
-case ${PS5WL_SESSION_CASE:-both} in both|donate|window|dmap|dmap12|adaptive|adaptive8|plain) ;; *) echo "unknown PS5WL_SESSION_CASE" >&2; exit 2 ;; esac
+case ${PS5WL_SESSION_CASE:-both} in both|donate|window|dmap|dmap12|adaptive|adaptive8|runtime|plain) ;; *) echo "unknown PS5WL_SESSION_CASE" >&2; exit 2 ;; esac
 if [ "${PS5WL_SESSION_CASE:-both}" = both ]; then
     clang -O1 -g -std=gnu11 -Wall -Wextra "$ROOT/compositor/tests/guest_clock.c" \
         "$ROOT/compositor/src/backend/ps5/guest_clock.c" -o "$T/guest-clock"
@@ -57,6 +58,21 @@ fi
 if [ "${PS5WL_SESSION_CASE:-both}" = adaptive8 ]; then
     ${CC:-cc} $COMMON -DPS5WL_DONATE_MIB=8192 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 $SRC $IN/ps5wl_donate.c -o "$T/adaptive8" $LIBS
     echo "== adaptive 8 GiB donation, BOOT 8000 MiB, 192 MiB PT reserve"; "$T/adaptive8"
+fi
+if [ "${PS5WL_SESSION_CASE:-both}" = runtime ]; then
+    clang $COMMON -DPS5WL_DONATE_MIB=5120 -DPS5WL_DONATE_EXTENT_MIB=1024 \
+        -DPS5WL_BOOT_RESERVE_MIB=192 -DPS5WL_DONATE_ADAPTIVE=1 \
+        "-DPS5WL_DATA_ROOT=\"${PS5WL_DATA_ROOT:-/data/ps5wl}\"" \
+        $SRC $IN/ps5wl_donate.c -o "$T/runtime" $LIBS
+    if [ "${PS5WL_DATA_ROOT:-/data/ps5wl}" = /data/inneros/native ]; then
+        if strings "$T/runtime" | grep -F /data/ps5wl; then
+            echo 'legacy path in InnerOS native session build' >&2
+            exit 1
+        fi
+        strings "$T/runtime" | grep -F /data/inneros/native/script-input.sock >/dev/null
+        echo 'InnerOS native session: strings check passed'
+    fi
+    echo "== default 5120/4928 plus runtime 3072/2944 and guest PID 1 poweroff"; "$T/runtime"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = both ] || [ "${PS5WL_SESSION_CASE:-both}" = donate ]; then
     clang $COMMON -DPS5WL_DONATE_MIB=64 -DPS5WL_DONATE_EXTENT_MIB=16 $SRC $IN/ps5wl_donate.c -o "$T/donate" $LIBS

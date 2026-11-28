@@ -204,12 +204,13 @@ being reset or prevention through the console's full auto-rest timeout.
 The Linux guest lives and dies with this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2), so the keys that used to
 terminate the compositor now go through an "Are you sure?" prompt drawn by the compositor (a built-in 5x7 font; no text
 library): Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share. While it is open it is modal: Enter, `y`
-or Cross confirm; Escape, `n`, BackSpace or Circle cancel; every other key does nothing. SIGINT/SIGTERM are a deliberate
-request from outside and skip the prompt; a second signal while the guest is powering off forces the HALT.
+or Cross confirm; Escape, `n`, BackSpace or Circle cancel; every other key does nothing. SIGINT/SIGTERM skip the prompt;
+a second signal while the guest is powering off escalates to HALT. SIGUSR1 goes straight to HALT without sending a power button.
 
 Confirming ends the guest session first (`src/session.c`): power button into the guest, wait up to 60 s for it to stop,
-HALT whatever is left (3 s bound), return donated RAM, DETACH, then the compositor exits. Without a session the prompt
-asks about exiting and Enter simply ends the compositor.
+HALT whatever is left (12 s per attempt on PS5), return donated RAM, DETACH, then exit. An unsolicited guest poweroff uses
+the same HALT/return/detach path, including when guest PID 1 exits without changing the core's RUNNING state. Forced quit
+never bypasses HALT or releases a live donation. Without a session the prompt asks about exiting the compositor.
 
 Key routing is `src/keyroute.c` (pure, table-tested). Alt+F1/Alt+Tab pass to the focused client when it is the guest's
 display surface (`PS5WL_CORE_APP_ID`, default `org.lkl.display`, set by core/dev/dev_gpu_wl.c); with fewer than two
@@ -343,8 +344,47 @@ The ops that talk to the core are a table (`src/session.h`):
 - Host: `src/session_cmd.c`, each op a shell command from `PS5WL_SESSION_{ATTACH,BOOT,STATE,HALT,DETACH}_CMD` (required;
   STATE exits 0 while the guest runs, 1 once it stopped) and optional `..._{DONATE,POWER,RAM_RETURN}_CMD`.
 
+### Per-run settings
+
+`PS5WL_SESSION_CONFIG` points to a `key=value` file shared by the compositor and
+the BOOT recipe. Blank lines and lines starting with `#` are ignored. Compositor
+settings (unlisted keys are left to the BOOT recipe):
+
+| Key | Desktop default | Meaning |
+| --- | --- | --- |
+| `ram.donate_mib` | `5120` | Direct memory to donate, in multiples of 1024 MiB |
+| `ram.boot_slack_mib` | `192` | Keep this much of the donation outside BOOT for hosted page tables |
+| `ram.adaptive` | `1` | `0` requires the full target; `1` may retry progressively smaller whole-GiB donations down to 2 GiB |
+| `vram.mib` | `4096` | Device-local heap target in MiB |
+| `sock.dir` | `/system_tmp` | Socket directory for `wayland-0`, `ps5wl-gpu-0`, `ps5wl-gpu-lkl` and `pulse/native` |
+| `result.path` | unset | Absolute path to an atomically replaced JSON file containing `last_session` |
+
+With the default donation, BOOT gets 4928 MiB; `ram.mib` or the existing
+`PS5WL_LKL_RAM_MIB` can request less, within the BOOT recipe's bounds. The
+desktop RAM controls require the whole-GiB DMAP build; the small-donation and
+domain-0 bring-up profiles retain their compiled defaults. Flexible memory is
+still 1 GiB. RADV keeps its 2:1 APU split so Venus sees the same heap layout:
+`override_vram_size` is `ceil(1.5 * vram.mib)` (6144 MiB by default). This changes
+the advertised heap size, not how much direct memory the GPU can allocate.
+
+`PS5WL_RUNTIME_DIR` overrides `sock.dir`; its parent directory must already
+exist. `PS5WL_LOG_WAIT_MS` optionally delays BOOT for the log reader (default 0).
+The JSON result records `clean`, positive `halt_errno` (zero on success),
+`reason` (e.g. `shutdown`, `forced`, `guest_poweroff` or `startup_error`),
+`donated_mib`, `boot_mib`, `vram_mib` and `override_vram_size_mib`.
+
+For an InnerOS build, export `PS5WL_DATA_ROOT=/data/inneros/native` before
+building the compositor, Mesa, GPU server, and PulseAudio. Mesa and the native
+loader use `<root>/lib` under that root; the foreground launcher passes the
+same library directory as `LD_LIBRARY_PATH`. The default `/data/ps5wl` retains
+its flat library layout. The data root also contains `autostart.txt`, legacy
+`script-input.sock`, `cache`, `log/flight.bin` and PulseAudio's persistent `pulse`
+state. The legacy script-input socket is not part of the guest socket bridge.
+
 Tests (host): `meson test` (keyroute, quitprompt, session), `compositor/tests/session_ps5.sh` (the real PS5 path: session.c + session_ps5.c + the donation library + the BOOT recipe against fakes of the loader library, direct memory and the core; with and without donation; stages sources from the lkl-kernel tree, `LKL_TREE`/`ML_LIB_DIR`) and `compositor/tests/quit-session.sh` (headless compositor, keys
-typed through a virtual keyboard, a fake guest: cancel, confirm, Ctrl+Alt+Backspace, SIGTERM, forced second SIGTERM, no session).
+typed through a virtual keyboard, SIGTERM escalation, SIGUSR1 and unsolicited guest poweroff).
+`meson test session-runtime` tests config parsing; `PS5WL_SESSION_CASE=runtime compositor/tests/session_ps5.sh`
+tests default and configured desktop BOOT captures and the native PID 1 exit path.
 
 ## Nested gamescope
 

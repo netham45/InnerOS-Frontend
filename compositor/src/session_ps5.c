@@ -15,6 +15,7 @@
  */
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 
+#include "runtime.h"
 #include "session_ops.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_clock.h"
@@ -84,10 +85,6 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 #include "ps5wl_donate.h"
 #endif
-#ifndef PS5WL_BOOT_RESERVE_MIB
-/* A session without a configured hosted page-table reserve boots all donated RAM. */
-#define PS5WL_BOOT_RESERVE_MIB 0
-#endif
 
 #define CORE_ARG_MAGIC 0x3145524f434c4b4cULL    /* "LKLCORE1" */
 #define STAGE_CONTROL 5u
@@ -96,7 +93,7 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #define KEY_POWER_CODE 116
 #define EV_KEY_TYPE 1
 /* Only the opt-in installer opens this native AF_UNIX channel. */
-#define SCRIPT_SOCKET "/data/ps5wl/script-input.sock"
+#define SCRIPT_SOCKET PS5WL_DATA_ROOT "/script-input.sock"
 #define SCRIPT_MAX 2048
 static void script_open(void);
 static void script_tick(void);
@@ -180,6 +177,7 @@ static int trace_pid;
 static bool profile_guest;
 static uint64_t last_trace_ns;
 #endif
+static atomic_bool guest_pid1_exited;
 static atomic_bool core_log_ready;
 static atomic_bool core_log_booted;
 static unsigned xorg_exit_match, sigbus_match, login_match;
@@ -1310,6 +1308,22 @@ static void guest_ledger_follow(void) {
 	}
 }
 
+/* An orderly PID 1 exit doesn't move the sealed core out of RUNNING; only
+ * HALT does. Take this sleepable snapshot off the Wayland thread. */
+static void poll_pid1_exit(void) {
+	if (!atomic_load_explicit(&core_log_booted, memory_order_acquire) ||
+			atomic_load_explicit(&guest_pid1_exited, memory_order_relaxed))
+		return;
+	struct lkl_snap_core core = {0};
+	const size_t end = offsetof(struct lkl_snap_core, proc_pid1_exits) + sizeof(core.proc_pid1_exits);
+	struct lkl_ctl_snapshot_args args = {
+		.size = sizeof(args), .kind = LKL_SNAP_CORE, .buf = &core, .buf_len = end,
+	};
+	if (!ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &args) && args.out_len >= end &&
+			core.size >= end && core.proc_pid1_exits)
+		atomic_store_explicit(&guest_pid1_exited, true, memory_order_relaxed);
+}
+
 void ps5wl_session_poll_core_state(void);
 static void *guest_diag_run(void *data) {
 	(void)data;
@@ -1344,6 +1358,7 @@ static void *guest_diag_run(void *data) {
 		if (ledger)
 			guest_ledger_follow();
 		else {
+			poll_pid1_exit();
 			if (atomic_exchange_explicit(&guest_script_stop_pending, false, memory_order_acq_rel))
 				script_close();
 			if (end_snapshot)
@@ -1559,6 +1574,8 @@ static int ps5_attach(void *ctx) {
 	uint64_t rax;
 	int rc;
 
+	ps5wl_donated_mib = ps5wl_boot_mib = 0;
+	atomic_store_explicit(&guest_pid1_exited, false, memory_order_relaxed);
 	(void)ctx;
 	guest_log_cursor = 0;
 	guest_log_polls = 0;
@@ -1666,20 +1683,13 @@ static const struct ps5wl_dmem_ops donate_ops = {
 };
 static struct ps5wl_donation donation;
 
-static int ps5_donate_ram(void *ctx) {
+#if !defined(PS5WL_DONATION_WINDOWED)
+static int ps5_donate_adaptive(unsigned target_mib, unsigned slack_mib) {
 	int rc;
 
-	(void)ctx;
-	wlr_log(WLR_INFO, "session: allocating up to %u MiB donation in %u MiB extents (%s VA)",
-			(unsigned)PS5WL_DONATE_MIB, (unsigned)PS5WL_DONATE_EXTENT_MIB,
-#if defined(PS5WL_DONATION_WINDOWED)
-			"reused window");
-	rc = ps5wl_donation_alloc_window(&donate_ops, &donation, PS5WL_DONATE_MIB, PS5WL_DONATE_EXTENT_MIB);
-#elif defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
-			"mapped extents; adaptive whole GiB");
 	size_t available = 0;
 	int64_t start = -1;
-	unsigned target = PS5WL_DONATE_MIB / 1024;
+	unsigned target = target_mib / 1024;
 	const int query_rc = sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(),
 			1ull << 30, &start, &available);
 	if (query_rc == 0) {
@@ -1691,7 +1701,7 @@ static int ps5_donate_ram(void *ctx) {
 			(unsigned)query_rc, (unsigned long long)(uint64_t)start,
 			available >> 20, target);
 	if (target < 2) {
-		wlr_log(WLR_ERROR, "session: adaptive donor needs at least two whole contiguous GiB and 192 MiB reserve");
+		wlr_log(WLR_ERROR, "session: adaptive donor needs at least two whole contiguous GiB");
 		return -ENOMEM;
 	}
 	for (; target >= 2; target--) {
@@ -1708,18 +1718,32 @@ static int ps5_donate_ram(void *ctx) {
 		wlr_log(WLR_ERROR, "session: cannot retain two contiguous whole GiB; refusing guest BOOT");
 		return rc;
 	}
-	if (donation.total <= (uint64_t)(PS5WL_BOOT_RESERVE_MIB + 16) << 20) {
+	if (donation.total <= (uint64_t)(slack_mib + 16) << 20) {
 		wlr_log(WLR_ERROR, "session: donated RAM cannot leave %u MiB BOOT reserve; releasing all extents",
-				(unsigned)PS5WL_BOOT_RESERVE_MIB);
+				slack_mib);
 		(void)ps5wl_donation_release(&donate_ops, &donation);
 		return -ENOMEM;
 	}
 	wlr_log(WLR_INFO, "session: adaptive donor retained %u contiguous whole GiB; BOOT %llu MiB with %u MiB hosted PT reserve",
-			donation.n, (unsigned long long)(donation.total >> 20) - PS5WL_BOOT_RESERVE_MIB,
-			(unsigned)PS5WL_BOOT_RESERVE_MIB);
+			donation.n, (unsigned long long)(donation.total >> 20) - slack_mib, slack_mib);
+	return 0;
+}
+#endif
+
+static int ps5_donate_ram(void *ctx) {
+	(void)ctx;
+	const unsigned target = ps5wl_runtime.donate_mib;
+	const unsigned slack = ps5wl_runtime.boot_slack_mib;
+	int rc;
+	wlr_log(WLR_INFO, "session: allocating up to %u MiB donation in %u MiB extents (%s VA)",
+			target, (unsigned)PS5WL_DONATE_EXTENT_MIB,
+#if defined(PS5WL_DONATION_WINDOWED)
+			"reused window");
+	rc = ps5wl_donation_alloc_window(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
 #else
-			"mapped extents");
-	rc = ps5wl_donation_alloc(&donate_ops, &donation, PS5WL_DONATE_MIB, PS5WL_DONATE_EXTENT_MIB);
+			ps5wl_runtime.adaptive ? "mapped extents; adaptive whole GiB" : "mapped extents");
+	rc = ps5wl_runtime.adaptive ? ps5_donate_adaptive(target, slack) :
+		ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
 #endif
 	if (rc < 0)
 		return rc;
@@ -1729,6 +1753,7 @@ static int ps5_donate_ram(void *ctx) {
 	rc = ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_KLEAVES);
 #endif
 	if (!rc) {
+		ps5wl_donated_mib = (unsigned)(donation.total >> 20);
 		int64_t free_start = -1;
 		size_t largest_free = 0;
 		int64_t pool = sceKernelGetDirectMemorySize();
@@ -1737,7 +1762,7 @@ static int ps5_donate_ram(void *ctx) {
 		wlr_log(WLR_INFO, "session: post-donation direct largest-free rc=0x%x start=0x%llx bytes=%zu MiB=%zu donor_mib=%llu boot_mib=%llu",
 				free_rc, (unsigned long long)free_start, largest_free,
 				largest_free >> 20, (unsigned long long)(donation.total >> 20),
-				(unsigned long long)(donation.total >> 20) - PS5WL_BOOT_RESERVE_MIB);
+				(unsigned long long)(donation.total >> 20) - slack);
 	}
 	return rc;
 }
@@ -1787,19 +1812,20 @@ static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
+	ps5wl_runtime_wait_for_log();
+	uint64_t guest_ram_bytes;
+	int rc = ps5wl_session_guest_ram_bytes(ps5wl_donated_mib, &guest_ram_bytes);
+	if (rc)
+		return rc;
+	bool rammap_started = false;
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
 	/* BOOT reserves the guest frame table INSIDE the blocking syscall, so
 	 * pre-BOOT MAP always returns ENXIO. Run QUERY -> one-frame selftest ->
 	 * QUIESCE_ARM on another thread concurrently with BOOT. The core waits
 	 * for gpud GET_PARAM(0x10A1) BEFORE exposing virgl to the guest; there
 	 * is never a software-GL fallback or a preflight on the main loop. */
-	bool rammap_started = false;
 	if (ps5wl_session_virgl_enabled()) {
-		uint64_t guest_ram_bytes = 0;
-		int preflight_rc = ps5wl_session_guest_ram_bytes(
-			(unsigned)(donation.total >> 20), &guest_ram_bytes);
-		if (!preflight_rc)
-			preflight_rc = ps5wl_session_rammap_begin(guest_ram_bytes);
+		int preflight_rc = ps5wl_session_rammap_begin(guest_ram_bytes);
 		if (!preflight_rc) {
 			/* 2D (dumb) scanouts: SDK views of the donated pages. A refusal
 			 * leaves 0x10A4 at 1 (3D only): 2D shows no output, never a copy. */
@@ -1817,7 +1843,6 @@ static int ps5_boot(void *ctx) {
 #else
 	/* No donated guest pages means no in-place virgl backing. */
 	if (ps5wl_session_virgl_enabled()) return -EOPNOTSUPP;
-	bool rammap_started = false;
 #endif
 	ps5_guest_clock_set_origin(0);
 	/* Arm on the diagnostics worker before the BOOT syscall can emit its
@@ -1829,14 +1854,17 @@ static int ps5_boot(void *ctx) {
 		pthread_cond_signal(&guest_diag.ready);
 	}
 	pthread_mutex_unlock(&guest_diag.mutex);
-	wlr_log(WLR_INFO, "session: BOOT begin%s",
-#if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB > 0
-			" with donated RAM");
-	int rc = ps5wl_session_boot_core((unsigned)(donation.total >> 20));
-#else
-			" without donation");
-	int rc = ps5wl_session_boot_core(0);
-#endif
+	wlr_log(WLR_INFO, "session: BOOT begin%s", ps5wl_donated_mib ? " with donated RAM" : " without donation");
+	rc = ps5wl_session_boot_core(ps5wl_donated_mib);
+	bool boot_accepted = rc == 0;
+	if (!boot_accepted) {
+		/* BRIDGE ADD can fail after the recipe successfully BOOTed. */
+		struct lkl_ctl_state_args state = { .size = sizeof(state) };
+		boot_accepted = ps5wl_core_ctl(LKL_CTL_STATE, &state) == 0 &&
+			state.state == LKL_STATE_RUNNING;
+	}
+	if (boot_accepted)
+		ps5wl_boot_mib = (unsigned)(guest_ram_bytes >> 20);
 	if (rammap_started) {
 		int preflight_rc = ps5wl_session_rammap_finish(rc != 0);
 		if (preflight_rc && !rc) rc = preflight_rc;
@@ -1878,6 +1906,8 @@ static int ps5_boot(void *ctx) {
 				return -EPROTO;
 			}
 			if (core.state == LKL_STATE_RUNNING && core.guest_clock_origin_ns) {
+				if (core.proc_pid1_exits)
+					atomic_store_explicit(&guest_pid1_exited, true, memory_order_relaxed);
 				ps5_guest_clock_set_origin(core.guest_clock_origin_ns);
 				fastpath_snapshot_log(&core);
 				wlr_log(WLR_INFO, "session: guest clock origin=%llu ns (host CLOCK_MONOTONIC)",
@@ -2312,9 +2342,14 @@ static int ps5_guest_state(void *ctx) {
 	}
 	switch (args.state) {
 	case LKL_STATE_HALTED:
+		return PS5WL_GUEST_STOPPED;
 	case LKL_STATE_DEAD:
+		return PS5WL_GUEST_FAILED;
 	case LKL_STATE_SEALED:
 		return PS5WL_GUEST_STOPPED;
+	case LKL_STATE_RUNNING:
+		return atomic_load_explicit(&guest_pid1_exited, memory_order_relaxed) ?
+			PS5WL_GUEST_STOPPED : PS5WL_GUEST_RUNNING;
 	default:
 		return PS5WL_GUEST_RUNNING;     /* NONE/BOOTING/RUNNING/HALTING: still something to wait for */
 	}

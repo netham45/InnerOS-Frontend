@@ -9,7 +9,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <pulse/mainloop.h>
 #include <pulse/timeval.h>
@@ -22,7 +24,7 @@
 #include <pulsecore/random.h>
 
 #ifdef __PS5__
-#define AUTH_COOKIE " auth-cookie=/data/ps5wl/pulse/cookie"
+#define AUTH_COOKIE " auth-cookie=" PS5WL_DATA_ROOT "/pulse/cookie"
 #else
 #define AUTH_COOKIE ""
 #endif
@@ -42,11 +44,11 @@ static void check_stop(pa_mainloop_api *api, pa_time_event *event,
 }
 
 #ifdef __PS5__
-static int prepare_paths(void) {
-    const char *dirs[] = {"/data/ps5wl", "/data/ps5wl/pulse", "/system_tmp/pulse"};
+static int prepare_paths(const char *runtime) {
+    const char *dirs[] = {PS5WL_DATA_ROOT, PS5WL_DATA_ROOT "/pulse", runtime};
     for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
         if (mkdir(dirs[i], 0700) < 0 && errno != EEXIST) return -1;
-    const char *path = "/data/ps5wl/pulse/machine-id";
+    const char *path = PS5WL_DATA_ROOT "/pulse/machine-id";
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return errno == EEXIST ? 0 : -1;
     unsigned char id[16];
@@ -78,7 +80,13 @@ int ps5wl_pulse_run(const atomic_bool *stop) {
     int rc = 1;
     pa_log_set_level(PA_LOG_INFO);
 #ifdef __PS5__
-    if (prepare_paths() < 0) goto finish;
+    const char *dir = getenv("PS5WL_RUNTIME_DIR");
+    char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    int n = snprintf(socket_path, sizeof(socket_path), "%s/pulse", dir && *dir ? dir : "/system_tmp");
+    if (n < 0 || (size_t)n + sizeof("/native") > sizeof(socket_path) ||
+            prepare_paths(socket_path) < 0) goto finish;
+    memcpy(socket_path + n, "/native", sizeof("/native"));
+    const char *native = socket_path;
 #endif
     if (atomic_load_explicit(stop, memory_order_acquire)) return 0;
     if (lt_dlinit() != 0) goto finish;
@@ -93,11 +101,10 @@ int ps5wl_pulse_run(const atomic_bool *stop) {
     core->default_sample_spec.rate = 48000;
     core->alternate_sample_rate = 48000;
     pa_cpu_init(&core->cpu_info);
-    const char *native = "/system_tmp/pulse/native";
 #ifndef __PS5__
     /* Host PA follows its normal PULSE_RUNTIME_PATH/XDG_RUNTIME_DIR rules. */
     if (!(native_path = pa_runtime_path("native"))) goto finish;
-    native = native_path;
+    const char *native = native_path;
 #endif
     char unix_args[640];
     snprintf(unix_args, sizeof(unix_args), "socket=%s auth-anonymous=1" AUTH_COOKIE, native);

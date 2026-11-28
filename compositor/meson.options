@@ -1,3 +1,5 @@
+option('data_root', type: 'string', value: '/data/ps5wl',
+  description: 'PS5WL_DATA_ROOT: native data root (non-legacy roots keep DSOs in lib/)')
 option('console_test_seconds', type: 'integer', value: 0, min: 0, max: 900,
   description: 'Terminate PS5 hardware validation after this many seconds (0 disables; 900 allows a cold Ubuntu desktop boot)')
 option('videoout_only', type: 'boolean', value: false,
@@ -20,14 +22,14 @@ option('session_boot_c', type: 'string', value: '',
   description: 'PS5 session: C file defining ps5wl_session_boot_core() (the core owner BOOT recipe)')
 option('rammap_c', type: 'string', value: '',
   description: 'PS5 session: ps5wl_rammap.c from the same sealed core stage as core_abi_dir; fail closed without it')
-option('donate_mib', type: 'integer', value: 0, min: 0, max: 16384,
-  description: 'PS5 session: donate this many MiB of app direct memory before BOOT (KLEAVES below 1 GiB, aligned WB-switched DMAP for GiB extents; max 16 aligned 1 GiB extents; 0 = domain-0 bring-up RAM)')
-option('donate_extent_mib', type: 'integer', value: 16, min: 2, max: 1024,
+option('donate_mib', type: 'integer', value: 5120, min: 0, max: 16384,
+  description: 'PS5 session: default native donation in MiB (0 = domain-0 bring-up RAM)')
+option('donate_extent_mib', type: 'integer', value: 1024, min: 2, max: 1024,
   description: 'PS5 session: size of each direct-memory extent (up to 16 extents per donation; 1 GiB extents request 1 GiB physical alignment)')
-option('boot_reserve_mib', type: 'integer', value: 0, min: 0, max: 1024,
+option('boot_reserve_mib', type: 'integer', value: 192, min: 0, max: 1024,
   description: 'PS5 session: MiB to keep donated but outside guest BOOT for the hosted page-table reserve; must be zero or at least 4 and less than donate_mib (0 = original BOOT size)')
-option('donate_adaptive', type: 'boolean', value: false,
-  description: 'PS5 session GiB DMAP donor: probe available direct memory and retry smaller contiguous whole-GiB allocations down to one GiB; preserve compiled BOOT reserve')
+option('donate_adaptive', type: 'boolean', value: true,
+  description: 'Default PS5 whole-GiB donor policy: probe and retry smaller donations down to two GiB')
 option('flip_timing', type: 'boolean', value: false,
   description: 'Log, every 15 s, when each VideoOut flip was submitted relative to the previous flip event and whether it reached the next vblank (the latest submit time VideoOut still honours); default off')
 option('idle_flip_lead_us', type: 'integer', value: 4000, min: 0, max: 15000,

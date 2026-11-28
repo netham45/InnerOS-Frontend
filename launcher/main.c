@@ -21,7 +21,7 @@
 
 #define TITLE "PSWL00001"
 #define APP "/user/app/" TITLE
-#define ROOT "/data/ps5wl"
+#define ROOT PS5WL_DATA_ROOT
 #define TARGET ROOT "/bin/ps5wl-compositor.elf"
 #define ASSET(name, file) \
  __asm__(".section .rodata\n.global " #name "\n.global " #name "_end\n" \
@@ -182,15 +182,16 @@ static int install_recipe(void) {
 
 static int install(void) {
  if (directory(ROOT) || directory(ROOT "/bin") || directory(APP) || directory(APP "/sce_sys")) return -1;
+ if (strcmp(PS5WL_LIB_DIR, ROOT) && directory(PS5WL_LIB_DIR)) return -1;
  INSTALL_STEP("installer startup directories ready");
 #if PS5WL_SCRIPTED_INPUT
  if (install_recipe()) return -1;
  INSTALL_STEP("installer startup scripted-input ready");
 #endif
- if (save(ROOT "/libvulkan.so.1", vulkan_payload, vulkan_payload_end-vulkan_payload) ||
-     save(ROOT "/libgallium-26.2.0.so", gallium_payload, gallium_payload_end-gallium_payload) ||
-     save(ROOT "/libEGL.so.1", egl_payload, egl_payload_end-egl_payload) ||
-     save(ROOT "/libGL.so.1", gl_payload, gl_payload_end-gl_payload) ||
+ if (save(PS5WL_LIB_DIR "/libvulkan.so.1", vulkan_payload, vulkan_payload_end-vulkan_payload) ||
+     save(PS5WL_LIB_DIR "/libgallium-26.2.0.so", gallium_payload, gallium_payload_end-gallium_payload) ||
+     save(PS5WL_LIB_DIR "/libEGL.so.1", egl_payload, egl_payload_end-egl_payload) ||
+     save(PS5WL_LIB_DIR "/libGL.so.1", gl_payload, gl_payload_end-gl_payload) ||
      save(ROOT "/bin/ps5wl-demo.elf", demo_payload, demo_payload_end-demo_payload) ||
      save(TARGET, payload, payload_end-payload) ||
      save(ROOT "/autostart.txt", autostart, sizeof(autostart)-1) ||
@@ -199,11 +200,11 @@ static int install(void) {
  ps5log("installed demo bytes=%zu autostart=%s", (size_t)(demo_payload_end-demo_payload),
         PS5WL_DESKTOP_SESSION ? "disabled (guest desktop only)" : ROOT "/bin/ps5wl-demo.elf");
  ps5log("installed Vulkan driver bytes=%zu path=%s", (size_t)(vulkan_payload_end-vulkan_payload),
-        ROOT "/libvulkan.so.1");
+        PS5WL_LIB_DIR "/libvulkan.so.1");
  ps5log("installed hardware GL libraries gallium=%zu EGL=%zu GL=%zu path=%s",
         (size_t)(gallium_payload_end-gallium_payload),
         (size_t)(egl_payload_end-egl_payload),
-        (size_t)(gl_payload_end-gl_payload), ROOT);
+        (size_t)(gl_payload_end-gl_payload), PS5WL_LIB_DIR);
  INSTALL_STEP("installer startup title registration begin title=%s", TITLE);
  uint32_t handle;
  int (*install_dir)(const char *, const char *, void *) = NULL;
@@ -279,7 +280,7 @@ static int serve(int sock) {
   "PS5WL_GPU_VIRGL=1",
   /* PS5 SDK rtld ignores RUNPATH for nested Mesa DT_NEEDED entries. P8
    * proved native /data DSOs load with this path; guest env stays stock. */
-  "LD_LIBRARY_PATH=" ROOT,
+  "LD_LIBRARY_PATH=" PS5WL_LIB_DIR,
   /* Native renderer diagnostics only; never enter the stock guest. */
 #if PS5WL_GPU_LOG_VERBOSE
   "MESA_DEBUG=1", "LIBGL_DEBUG=verbose", "EGL_LOG_LEVEL=debug",
@@ -385,15 +386,17 @@ int main(void) {
  {
   const char *files[]={APP "/sce_sys/icon0.png", APP "/sce_sys/param.json", TARGET, TARGET ".new",
    ROOT "/bin/ps5wl-demo.elf", ROOT "/bin/ps5wl-demo.elf.new",
-   ROOT "/libvulkan.so.1", ROOT "/libvulkan.so.1.new",
-   ROOT "/libgallium-26.2.0.so", ROOT "/libgallium-26.2.0.so.new",
-   ROOT "/libEGL.so.1", ROOT "/libEGL.so.1.new",
-   ROOT "/libGL.so.1", ROOT "/libGL.so.1.new",
+   PS5WL_LIB_DIR "/libvulkan.so.1", PS5WL_LIB_DIR "/libvulkan.so.1.new",
+   PS5WL_LIB_DIR "/libgallium-26.2.0.so", PS5WL_LIB_DIR "/libgallium-26.2.0.so.new",
+   PS5WL_LIB_DIR "/libEGL.so.1", PS5WL_LIB_DIR "/libEGL.so.1.new",
+   PS5WL_LIB_DIR "/libGL.so.1", PS5WL_LIB_DIR "/libGL.so.1.new",
    ROOT "/autostart.txt", ROOT "/autostart.txt.new",
    ROOT "/script-input.recipe", ROOT "/script-input.recipe.new", ROOT "/script-input.sock"};
   for(size_t i=0;i<sizeof(files)/sizeof(files[0]);i++) if(unlink(files[i]) && errno!=ENOENT) { ps5log("unlink %s errno=%d",files[i],errno); rc=-1; }
-  const char *dirs[]={APP "/sce_sys",APP,ROOT "/bin",ROOT};
+  const char *dirs[]={APP "/sce_sys",APP,ROOT "/bin",
+   strcmp(PS5WL_LIB_DIR,ROOT) ? PS5WL_LIB_DIR : NULL,ROOT};
   for(size_t i=0;i<sizeof(dirs)/sizeof(dirs[0]);i++) {
+   if(!dirs[i]) continue;
    int result=rmdir(dirs[i]), error=errno;
    if(result && error!=ENOENT) {
     ps5log("rmdir %s errno=%d (unrelated files retained)",dirs[i],error);

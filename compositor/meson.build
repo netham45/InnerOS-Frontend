@@ -9,8 +9,9 @@ wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/quitprompt.c']
+sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/runtime.c', 'src/quitprompt.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
+pulse = dependency('ps5wl-pulse', static: true)
 kernel_copy_link_args = []
 ps5wl_only_link_args = []   # args for the ps5wl executable alone
 includes = []
@@ -18,6 +19,13 @@ if get_option('mesa_cache_stats') and not meson.is_cross_build()
   error('-Dmesa_cache_stats=true is PS5-only')
 endif
 if meson.is_cross_build()
+  data_root = get_option('data_root')
+  lib_dir = data_root == '/data/ps5wl' ? data_root : data_root / 'lib'
+  if pulse.get_variable(pkgconfig: 'ps5wl_data_root', default_value: '/data/ps5wl') != data_root
+    error('The PulseAudio archive uses a different PS5WL_DATA_ROOT; rebuild it first')
+  endif
+  ps5_runpath = '-Wl,-rpath,' + lib_dir
+  add_project_arguments('-DPS5WL_DATA_ROOT="' + data_root + '"', language: 'c')
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
   endif
@@ -25,7 +33,7 @@ if meson.is_cross_build()
   # The statically linked gpud also needs Mesa's GL SONAME at process load;
   # the launcher installs this pinned driver next to the compositor. Do not
   # rely on a shell environment or on the cross-build sysroot on the console.
-  kernel_copy_link_args += '-Wl,-rpath,/data/ps5wl'
+  kernel_copy_link_args += ps5_runpath
   add_project_arguments('-DPS5WL_TEST_SECONDS=' + get_option('console_test_seconds').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_LOG_PORT=' + get_option('console_log_port').to_string(), language: 'c')
   add_project_arguments('-DPS5WL_VIDEOOUT_ONLY=' + (get_option('videoout_only') ? '1' : '0'), language: 'c')
@@ -100,7 +108,7 @@ if meson.is_cross_build()
     # the compositor's own event loop (ps5_loop.c): ends only on a logged quit/failure, never silently inside wl_display_run, and never spins
     add_project_arguments('-DPS5WL_OWN_LOOP=1', language: 'c')
     sources += ['src/ps5_loop.c']
-    kernel_copy_link_args = ['-Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=__crt_syscall']
+    kernel_copy_link_args += '-Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=__crt_syscall'
     kernel_copy_link_args += [
       # Mesa's Zink (libgallium) resolves the scanout-resource hint by dlsym;
       # without it every SET_SCANOUT is refused (no copy fallback).
@@ -121,7 +129,7 @@ if meson.is_cross_build()
       add_project_arguments('-DPS5WL_BOOT_RESERVE_MIB=' + get_option('boot_reserve_mib').to_string(), language: 'c')
     endif
     if get_option('donate_adaptive')
-      if get_option('donate_extent_mib') != 1024 or get_option('donate_mib') < 2048 or get_option('boot_reserve_mib') < 192
+      if get_option('donate_extent_mib') != 1024 or get_option('donate_mib') < 2048 or get_option('donate_mib') > 12288 or get_option('boot_reserve_mib') < 192
         error('-Ddonate_adaptive needs whole 1 GiB DMAP extents and at least 192 MiB BOOT reserve')
       endif
       add_project_arguments('-DPS5WL_DONATE_ADAPTIVE=1', language: 'c')
@@ -173,7 +181,7 @@ if not meson.is_cross_build()
   sources += ['src/session_cmd.c']
 endif
 executable('ps5wl', sources, include_directories: includes,
-  dependencies: deps + [dependency('ps5wl-pulse', static: true)],
+  dependencies: deps + [pulse],
   link_args: kernel_copy_link_args + ps5wl_only_link_args, install: true)
 if meson.is_cross_build() and get_option('session')
   # E3: 2D zero-copy GPU-access oracle (resident core fixture, no guest).
@@ -216,7 +224,7 @@ if meson.is_cross_build()
     dependencies: [dependency('threads'), wayland_server,
       cc.find_library('kernel_sys'), cc.find_library('SceVideoOut'),
       cc.find_library('SceSystemService'), declare_dependency(link_with: mouse_import)],
-    link_args: [ps5_radv_dso, '-Wl,-rpath,/data/ps5wl'],
+    link_args: [ps5_radv_dso, ps5_runpath],
     # safety.c's watchdog references the session's boot halt: the standalone
     # oracles exist only in the non-session configuration.
     build_by_default: not get_option('session'))
@@ -237,7 +245,7 @@ if meson.is_cross_build()
       cc.find_library('kernel_sys'), cc.find_library('SceVideoOut'),
       cc.find_library('SceSystemService')],
     link_args: ['-Wl,--no-as-needed', '-lgallium-26.2.0', '-Wl,--as-needed',
-      ps5_radv_dso, '-Wl,-rpath,/data/ps5wl',
+      ps5_radv_dso, ps5_runpath,
       '-Wl,--export-dynamic-symbol=ps5wl_scanout_wanted'],
     build_by_default: not get_option('session'))
 endif
@@ -285,6 +293,8 @@ if not meson.is_cross_build()
   test('quitprompt', prompt_test)
   session_test = executable('session-test', ['tests/session.c', 'src/session.c'], dependencies: [wlroots, wayland_server])
   test('session', session_test, timeout: 30)
+  runtime_test = executable('session-runtime-test', ['tests/session-runtime.c', 'src/runtime.c'])
+  test('session-runtime', runtime_test)
   session_halt_refusal = executable('session-halt-refusal-test',
     ['tests/session-halt-refusal.c', 'src/session.c'],
     c_args: ['-DPS5WL_PS5'], dependencies: [wlroots, wayland_server])

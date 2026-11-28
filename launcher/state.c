@@ -12,7 +12,7 @@ int main(void) {
   "/user/app/PSWL00001/sce_sys/param.json",
   "/user/app/PSWL00001/sce_sys/icon0.png",
   "/user/appmeta/PSWL00001/param.json",
-  "/data/ps5wl", "/data/ps5wl/bin/ps5wl-compositor.elf",
+  PS5WL_DATA_ROOT, PS5WL_DATA_ROOT "/bin/ps5wl-compositor.elf",
   "/system_ex/app/PSWL00002", "/system_ex/app/PSWL00002/eboot.bin",
   "/system_ex/app/PSWL00002/sce_sys/param.json"
  };

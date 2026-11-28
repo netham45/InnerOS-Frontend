@@ -9,7 +9,7 @@ static void *library;
 static void load_library(void) {
  const char *path = getenv("PS5WL_VULKAN_LIBRARY");
 #ifdef PS5WL_PS5
- if (!path) path = "/data/ps5wl/libvulkan.so.1";
+ if (!path) path = PS5WL_LIB_DIR "/libvulkan.so.1";
 #endif
  library = dlopen(path ? path : "libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
  if (!library && !path) library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);

@@ -538,14 +538,13 @@ static int capture_initialize(void)
 {
     const char *path = getenv("PS5WL_GPUD_TRACE_PATH");
 #if PS5WL_GPUD_CAPTURE_DEFAULT
-    /* Diagnostic build (make GPU_CAPTURE=1): the wire capture is on without launcher variables: a new file under
-     * /data/ps5wl/captures/ named by the wall clock, 3 GiB limit (the writer stops and marks the file incomplete
-     * at the limit; everything before it stays readable), the hashes are the "unverified diagnostic" marker. */
-    static char default_path[96];
+    /* Diagnostic build (make GPU_CAPTURE=1): capture in the native captures
+     * directory, 3 GiB limit; the hashes mark it "unverified diagnostic". */
+    static char default_path[sizeof(PS5WL_DATA_ROOT "/captures/gpud-.p5g") + 20];
     if (!path) {
-        mkdir("/data/ps5wl", 0700);
-        mkdir("/data/ps5wl/captures", 0700);
-        snprintf(default_path, sizeof(default_path), "/data/ps5wl/captures/gpud-%lld.p5g", (long long)time(NULL));
+        mkdir(PS5WL_DATA_ROOT, 0700);
+        mkdir(PS5WL_DATA_ROOT "/captures", 0700);
+        snprintf(default_path, sizeof(default_path), PS5WL_DATA_ROOT "/captures/gpud-%lld.p5g", (long long)time(NULL));
         path = default_path;
         setenv("PS5WL_GPUD_TRACE_LIMIT_BYTES", "3221225472", 0);
         setenv("PS5WL_GPUD_TRACE_SOURCE_SHA256", "1111111111111111111111111111111111111111111111111111111111111111", 0);
@@ -553,9 +552,9 @@ static int capture_initialize(void)
     }
 #endif
     if (!path) return 0;
-    const char *prefix = "/data/ps5wl/captures/";
-    if (strncmp(path, prefix, strlen(prefix))) return -EINVAL;
-    const char *name = path + strlen(prefix);
+    static const char prefix[] = PS5WL_DATA_ROOT "/captures/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1)) return -EINVAL;
+    const char *name = path + sizeof(prefix) - 1;
     const char *size = getenv("PS5WL_GPUD_TRACE_LIMIT_BYTES");
     const char *source = getenv("PS5WL_GPUD_TRACE_SOURCE_SHA256");
     const char *mesa = getenv("PS5WL_GPUD_TRACE_RADV_SHA256");

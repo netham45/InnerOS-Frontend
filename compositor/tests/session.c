@@ -130,13 +130,13 @@ int main(void) {
 	CHECK(f.polls >= 10, "polled while waiting");
 	ps5wl_session_destroy(s);
 
-	/* A forced quit while powering off skips the wait. */
+	/* Graceful quit can be escalated while powering off. */
 	memset(&f, 0, sizeof(f)); f.stop_after_polls = -1;
 	ops = ops_for(&f, false, true);
 	s = ps5wl_session_create(loop, &ops, &fast, done, &f);
 	CHECK(ps5wl_session_start(s) == 0, "start 3");
-	ps5wl_session_quit(s, true);    /* RUNNING + force still goes through the power button first */
-	CHECK(ps5wl_session_state(s) == PS5WL_SESSION_POWERING_OFF, "force from running powers off first");
+	ps5wl_session_quit(s, false);
+	CHECK(ps5wl_session_state(s) == PS5WL_SESSION_POWERING_OFF, "first request powers off");
 	ps5wl_session_quit(s, true);
 	CHECK(f.done_called && f.done_clean, "forced: done at once");
 	CHECK(strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "forced teardown order");
@@ -170,15 +170,32 @@ int main(void) {
 	CHECK(f.done_called && strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "state failure: teardown");
 	ps5wl_session_destroy(s);
 
+	/* A booted guest can power off without an operator or a power-button event. */
+	memset(&f, 0, sizeof(f)); f.stop_after_polls = 1;
+	ops = ops_for(&f, true, true);
+	struct ps5wl_session_result result;
+	struct ps5wl_session_config watch = fast;
+	watch.result = &result;
+	s = ps5wl_session_create(loop, &ops, &watch, done, &f);
+	CHECK(ps5wl_session_start(s) == 0, "start for guest poweroff");
+	ps5wl_session_watch(s);
+	run_until_done(loop, &f, 1000);
+	CHECK(f.done_count == 1 && f.done_clean && result.halt_errno == 0 &&
+		strcmp(result.reason, "guest_poweroff") == 0, "RUNNING poll reports guest poweroff");
+	CHECK(strcmp(f.calls, "attach,donate,boot,halt,ramret,detach,") == 0,
+		"guest poweroff still HALTs, returns memory and detaches");
+	ps5wl_session_destroy(s);
+
 	/* A failing teardown op makes the result unclean but the remaining ops still run. */
 	memset(&f, 0, sizeof(f)); f.stop_after_polls = 1; f.halt_rc = -ETIMEDOUT;
 	ops = ops_for(&f, true, true);
-	s = ps5wl_session_create(loop, &ops, &fast, done, &f);
+	s = ps5wl_session_create(loop, &ops, &watch, done, &f);
 	CHECK(ps5wl_session_start(s) == 0, "start 7");
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, &f, 3000);
 	CHECK(f.done_called && !f.done_clean, "halt failure: unclean");
 	CHECK(strcmp(f.calls, "attach,donate,boot,power,halt,ramret,detach,") == 0, "halt failure: ram_return and detach still run");
+	CHECK(!result.clean && result.halt_errno == ETIMEDOUT, "result records positive HALT errno");
 	ps5wl_session_destroy(s);
 
 	/* Attach failure: nothing to undo. */

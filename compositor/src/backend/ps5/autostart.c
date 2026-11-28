@@ -1,5 +1,6 @@
 #include "ps5.h"
 #include "ps5log.h"
+#include "../../runtime.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <errno.h>
@@ -11,8 +12,9 @@
 /* elfldr socksrv.c accepts file:// URIs terminated by newline. pipe=0 keeps
  * client lifetime independent of this control socket. Never invoke a shell. */
 void ps5_autostart(void) {
- FILE *list = fopen("/data/ps5wl/autostart.txt", "r");
- if (!list) { ps5log("autostart /data/ps5wl/autostart.txt not available errno=%d", errno); return; }
+ const char *manifest = PS5WL_DATA_ROOT "/autostart.txt";
+ FILE *list = fopen(manifest, "r");
+ if (!list) { ps5log("autostart %s not available errno=%d", manifest, errno); return; }
  char path[1024];
  while (fgets(path, sizeof(path), list)) {
   path[strcspn(path, "\r\n")] = 0;

@@ -195,13 +195,12 @@ def main():
         options += ['--cross-file', ROOT / 'build/ps5/cross.ini', '--native-file',
                     ROOT / 'build/ps5/native.ini', '-Dllvm=disabled',
                     '-Dcpp_args=-I' + str(dependencies / 'include')]
-        # ELF dependencies of libEGL/libGL (libgallium) and of libgallium
-        # (RADV) live beside the compositor under /data/ps5wl. RUNPATH is
-        # useful to other ELF loaders, but PS5 SDK rtld ignores it for nested
-        # DT_NEEDED (probes/audio P8). The native virgl launcher therefore
-        # supplies LD_LIBRARY_PATH=/data/ps5wl; no guest setting is needed.
-        options += ['-Dc_link_args=-Wl,-rpath,/data/ps5wl',
-                    '-Dcpp_link_args=-Wl,-rpath,/data/ps5wl']
+        # SDK rtld ignores RUNPATH for nested DT_NEEDED (probes/audio P8);
+        # the foreground launcher must also supply LD_LIBRARY_PATH.
+        data_root = os.environ.get('PS5WL_DATA_ROOT') or '/data/ps5wl'
+        lib_dir = data_root if data_root == '/data/ps5wl' else data_root + '/lib'
+        options += ['-Dc_link_args=-Wl,-rpath,' + lib_dir,
+                    '-Dcpp_link_args=-Wl,-rpath,' + lib_dir]
         if args.driver == 'venus':
             options += ['-Dvulkan-drivers=virtio', '-Dvenus-ps5=true']
         else:
