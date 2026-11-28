@@ -401,6 +401,7 @@ static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) 
     uint32_t edge = pad.buttons & ~in->previous_pad.buttons;
     if (edge & 0x4000) { key(&in->pad_keyboard, 28, true); key(&in->pad_keyboard, 28, false); }   /* Cross: Enter */
     if (edge & 0x2000) { key(&in->pad_keyboard, 1, true); key(&in->pad_keyboard, 1, false); }     /* Circle: Escape */
+    if (edge & 0x8000) { key(&in->pad_keyboard, 33, true); key(&in->pad_keyboard, 33, false); } /* Square: F (Force off) */
     in->previous_pad = pad;
     goto done;
    }

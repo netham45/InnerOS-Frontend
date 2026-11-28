@@ -18,7 +18,7 @@ BUILD = ROOT / 'build/host'
 if os.environ.get('PS5WL_BUILD_ENV') != '1':
     raise SystemExit('Run compositor/tests/quit-session.sh through env/run')
 
-EVDEV_ESC, EVDEV_ENTER, EVDEV_BACKSPACE = 1, 28, 14
+EVDEV_ESC, EVDEV_ENTER, EVDEV_BACKSPACE, EVDEV_F = 1, 28, 14, 33
 ALT, CTRL = 8, 4
 
 failures = []
@@ -163,17 +163,38 @@ try:
 finally:
     c.stop()
 
-# 5. A guest that never powers off: a second SIGTERM forces the HALT at once.
+# 5. No timer and no repeated-SIGTERM escalation: a new prompt still offers Force off.
 c = Compositor('qs-force', session=True, never_stops=True)
 try:
     c.proc.send_signal(signal.SIGTERM)
-    check(wait_for(lambda: 'power' in c.trace_lines()), 'force: the first SIGTERM sends the power button')
-    check(c.wait_exit(1.0) is None, 'force: the compositor waits for the guest')
+    check(wait_for(lambda: 'power' in c.trace_lines()), 'force: SIGTERM sends the power button')
     c.proc.send_signal(signal.SIGTERM)
-    check(c.wait_exit(10) == 0, 'force: the second SIGTERM ends it')
+    check(c.wait_exit(1.0) is None and c.trace_lines() == ['attach', 'boot', 'power'],
+          'force: repeated SIGTERM cannot force off')
+    c.keys(*alt_esc())
+    check(wait_for(lambda: 'quit prompt shown' in c.logtext()), 'force: prompt reopens during shutdown')
+    c.keys('tap:%d' % EVDEV_ENTER, 'sleep:100')
+    check(c.wait_exit(0.5) is None and c.trace_lines() == ['attach', 'boot', 'power'],
+          'force: Enter cannot force off or send another power key while pending')
+    c.keys(*alt_esc())
+    c.keys('tap:%d' % EVDEV_ESC, 'sleep:100')
+    check(c.wait_exit(0.5) is None, 'force: cancel leaves the guest running')
+    c.keys(*alt_esc())
+    c.keys('tap:%d' % EVDEV_F, 'sleep:100')
+    check(c.wait_exit(10) == 0, 'force: f explicitly ends the guest')
     check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'], 'force: HALT then DETACH (%s)' % c.trace_lines())
     check(json.loads(c.result.read_text())['last_session']['reason'] == 'forced',
-          'force: result records escalation')
+          'force: result records explicit Force off')
+finally:
+    c.stop()
+
+# Force off directly from the first Quit prompt skips the power button.
+c = Compositor('qs-direct-force', session=True, never_stops=True)
+try:
+    c.keys(*alt_esc())
+    c.keys('tap:%d' % EVDEV_F, 'sleep:100')
+    check(c.wait_exit(10) == 0, 'direct Force off: compositor exits')
+    check(c.trace_lines() == ['attach', 'boot', 'halt:3000', 'detach'], 'direct Force off: no power key')
 finally:
     c.stop()
 

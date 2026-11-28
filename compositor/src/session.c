@@ -80,13 +80,11 @@ struct ps5wl_session {
 	bool halt_stuck_logged;             /* "HALT STUCK" is logged once */
 #endif
 	struct wl_event_source *poll;       /* guest_state() poll */
-	struct wl_event_source *deadline;   /* end of the wait for the guest's own poweroff */
 	struct wl_event_source *start_quit; /* deferred teardown for a quit requested outside an event callback */
 };
 
 static const struct ps5wl_session_config defaults = {
 	.poll_ms = 250,
-	.power_off_timeout_ms = 60000,
 #ifdef PS5WL_PS5
 	.halt_timeout_ms = 12000, /* core's RAMMAP barrier alone may need 5 s */
 #else
@@ -104,10 +102,6 @@ static void stop_timers(struct ps5wl_session *s) {
 	if (s->poll != NULL) {
 		wl_event_source_remove(s->poll);
 		s->poll = NULL;
-	}
-	if (s->deadline != NULL) {
-		wl_event_source_remove(s->deadline);
-		s->deadline = NULL;
 	}
 	if (s->start_quit != NULL) {
 		wl_event_source_remove(s->start_quit);
@@ -257,12 +251,13 @@ static int on_poll(void *data) {
 		return 0;
 	}
 	if (state < 0) {
-		wlr_log(WLR_ERROR, "session: guest_state failed: %d; ending the session", state);
-		begin_stop(s, "guest_state_error", false);
+		wlr_log(WLR_ERROR, "session: guest_state failed: %d; keep waiting or choose Force off", state);
+		if (!arm_poll(s))
+			wlr_log(WLR_ERROR, "session: guest poll unavailable; use Force off to HALT");
 		return 0;
 	}
 	if (!arm_poll(s))
-		begin_stop(s, "poll_error", false);
+		wlr_log(WLR_ERROR, "session: guest poll unavailable; use Force off to HALT");
 	return 0;
 }
 
@@ -273,18 +268,8 @@ static bool arm_poll(struct ps5wl_session *s) {
 }
 
 void ps5wl_session_watch(struct ps5wl_session *s) {
-	if (s->state == PS5WL_SESSION_RUNNING && !arm_poll(s)) {
-		wlr_log(WLR_ERROR, "session: guest watch timer unavailable; halting");
-		begin_stop(s, "poll_error", false);
-	}
-}
-
-static int on_deadline(void *data) {
-	struct ps5wl_session *s = data;
-
-	wlr_log(WLR_ERROR, "session: guest still running %u ms after the power button; halting it", s->config.power_off_timeout_ms);
-	begin_stop(s, "poweroff_timeout", true);
-	return 0;
+	if (s->state == PS5WL_SESSION_RUNNING && !arm_poll(s))
+		wlr_log(WLR_ERROR, "session: guest watch timer unavailable; use Force off to HALT");
 }
 
 static void on_idle_quit(void *data) {
@@ -311,9 +296,6 @@ struct ps5wl_session *ps5wl_session_create(struct wl_event_loop *loop, const str
 	s->config = config != NULL ? *config : defaults;
 	if (s->config.poll_ms == 0) {
 		s->config.poll_ms = defaults.poll_ms;
-	}
-	if (s->config.power_off_timeout_ms == 0) {
-		s->config.power_off_timeout_ms = defaults.power_off_timeout_ms;
 	}
 	if (s->config.halt_timeout_ms == 0) {
 		s->config.halt_timeout_ms = defaults.halt_timeout_ms;
@@ -419,25 +401,18 @@ void ps5wl_session_quit(struct ps5wl_session *s, bool force) {
 		return;
 	}
 	if (s->ops.power_button == NULL) {
-		wlr_log(WLR_INFO, "session: no power button on this guest; halting");
-		begin_stop(s, "power_button_unavailable", true);
+		wlr_log(WLR_ERROR, "session: no guest power button available; use Force off to HALT");
 		return;
 	}
 	rc = s->ops.power_button(s->ops.ctx);
 	if (rc < 0) {
-		wlr_log(WLR_ERROR, "session: power button failed: %d; halting", rc);
-		begin_stop(s, "power_button_error", true);
+		wlr_log(WLR_ERROR, "session: power button failed: %d; use Force off to HALT", rc);
 		return;
 	}
 	s->state = PS5WL_SESSION_POWERING_OFF;
-	s->deadline = wl_event_loop_add_timer(s->loop, on_deadline, s);
-	if (!arm_poll(s) || s->deadline == NULL ||
-			wl_event_source_timer_update(s->deadline, s->config.power_off_timeout_ms) < 0) {
-		wlr_log(WLR_ERROR, "session: timers unavailable; halting");
-		begin_stop(s, "poll_error", false);
-		return;
-	}
-	wlr_log(WLR_INFO, "session: power button sent; waiting up to %u ms for the guest", s->config.power_off_timeout_ms);
+	if (!arm_poll(s))
+		wlr_log(WLR_ERROR, "session: guest poll unavailable; use Force off to HALT");
+	wlr_log(WLR_INFO, "session: power button sent; waiting for the guest (Force off remains available)");
 }
 
 enum ps5wl_session_state ps5wl_session_state(const struct ps5wl_session *s) {

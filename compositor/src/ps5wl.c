@@ -454,8 +454,7 @@ static void write_session_result(void) {
 			ps5wl_runtime.result_path, strerror(-rc));
 }
 
-/* Quit means ending the guest session first (power button, bounded wait, HALT, detach) and only then the compositor.  Without
- * a session (host runs, no guest) there is nothing to end. */
+/* Quit first offers the guest its own power-button policy. Only an explicit Force off HALTs a still-running guest. */
 static void server_quit(struct tinywl_server *server, bool force) {
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (server->session_start_job != NULL) {
@@ -482,18 +481,6 @@ static void server_quit(struct tinywl_server *server, bool force) {
 		ps5log("wl_display_terminate request returned (no session)");
 #endif
 	}
-}
-
-static void server_quit_graceful(struct tinywl_server *server) {
-	bool force;
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	if (server->session_start_job != NULL)
-		force = server->session_quit_pending;
-	else
-#endif
-		force = server->session != NULL &&
-			ps5wl_session_state(server->session) == PS5WL_SESSION_POWERING_OFF;
-	server_quit(server, force);
 }
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -596,7 +583,8 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 	}
 	wlr_log(WLR_INFO, "quit prompt shown");
 	keyboard_release_all(server);
-	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL);
+	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL,
+		server->session != NULL && ps5wl_session_state(server->session) == PS5WL_SESSION_POWERING_OFF);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	wlr_seat_pointer_clear_focus(server->seat); /* the prompt, not the guest, owns pointer focus */
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
@@ -614,10 +602,10 @@ static void quit_prompt_request(void *data) {
 	PS5WL_MARK_CALLBACK("quit_prompt_request");
 	struct tinywl_server *server = data;
 
-	/* Options+Share while the prompt is open is the same as confirming it; while powering off it forces the HALT. */
+	/* Options+Share while modal confirms Shut down; Square explicitly forces off. */
 	if (quit_prompt_modal(server)) {
 		ps5wl_quit_prompt_hide(server->quit_prompt);
-		server_quit_graceful(server);
+		server_quit(server, false);
 		return;
 	}
 	server_show_quit_prompt(server);
@@ -740,6 +728,10 @@ static void keyboard_handle_key(
 				wlr_log(WLR_INFO, "quit prompt confirmed");
 				ps5wl_quit_prompt_hide(server->quit_prompt);
 				server_quit(server, false);
+			} else if (answer == PS5WL_PROMPT_FORCE && server->session != NULL) {
+				wlr_log(WLR_INFO, "quit prompt force off");
+				ps5wl_quit_prompt_hide(server->quit_prompt);
+				server_quit(server, true);
 			} else if (answer == PS5WL_PROMPT_CANCEL) {
 				wlr_log(WLR_INFO, "quit prompt cancelled");
 				ps5wl_quit_prompt_hide(server->quit_prompt);
@@ -1988,8 +1980,8 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 	wl_signal_add(&xdg_popup->events.destroy, &popup->destroy);
 }
 
-/* SIGINT/SIGTERM request orderly shutdown, then escalate on repetition.
- * SIGUSR1 goes straight to HALT even if the guest is still RUNNING. */
+/* SIGINT/SIGTERM ask the guest to shut down without forcing it on repetition.
+ * SIGUSR1 is an explicit force-off request. */
 static int terminate_display(int signal_number, void *data) {
 	PS5WL_MARK_CALLBACK("terminate_signal");
 	struct tinywl_server *server = data;
@@ -2001,7 +1993,7 @@ static int terminate_display(int signal_number, void *data) {
 	if (signal_number == SIGUSR1)
 		server_quit(server, true);
 	else
-		server_quit_graceful(server);
+		server_quit(server, false);
 	return 0;
 }
 

@@ -32,9 +32,9 @@ enum ps5wl_guest_state {
 };
 
 /*
- * Every op returns 0 on success and a negative errno on failure, except guest_state().  Optional ops may be NULL:
- * donate_ram/ram_return (bring-up boots from VM domain 0, which HALT itself returns) and power_button (no virtual keyboard:
- * Quit falls back to HALT immediately).
+ * Every op returns 0 on success and a negative errno on failure, except guest_state().
+ * donate_ram/ram_return and power_button are optional. Without a power button,
+ * Shut down leaves the guest running; Force off explicitly HALTs it.
  */
 struct ps5wl_session_ops {
 	void *ctx;
@@ -57,7 +57,6 @@ struct ps5wl_session_result {
 
 struct ps5wl_session_config {
 	unsigned poll_ms;                   /* guest_state() poll period (default 250) */
-	unsigned power_off_timeout_ms;      /* wait for the guest's own poweroff before HALT (default 60000) */
 	unsigned halt_timeout_ms;           /* bound handed to the HALT op (default 3000) */
 	struct ps5wl_session_result *result; /* optional, filled after teardown */
 };
@@ -88,8 +87,8 @@ int ps5wl_session_start(struct ps5wl_session *session);
 void ps5wl_session_watch(struct ps5wl_session *session);
 
 /*
- * Ask the session to end. From RUNNING: power button then a bounded wait
- * for guest poweroff. force=true goes straight to HALT and skips that wait.
+ * Ask the session to end. From RUNNING: send the power button, then wait
+ * indefinitely for guest poweroff (or an explicit force=true request to HALT).
  * From IDLE, completion is deferred to the next loop turn. Calls after
  * teardown has started are ignored.
  */

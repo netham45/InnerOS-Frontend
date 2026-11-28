@@ -77,7 +77,7 @@ static int check_case(struct wl_event_loop *loop, int halt_rc, bool destroy_duri
 		.ram_return = return_ram, .detach = detach,
 	};
 	struct ps5wl_session_config config = {
-		.poll_ms = 10, .power_off_timeout_ms = 20, .halt_timeout_ms = 30,
+		.poll_ms = 10, .halt_timeout_ms = 30,
 	};
 	struct ps5wl_session *session = ps5wl_session_create(loop, &ops, &config, finished, NULL);
 	if (!session || ps5wl_session_start(session) != 0) return 1;
@@ -111,7 +111,7 @@ static int counters_case(struct wl_event_loop *loop) {
 		.guest_state = guest_state, .halt = halt_core,
 		.ram_return = return_ram, .detach = detach,
 	};
-	struct ps5wl_session_config config = {.poll_ms = 10, .power_off_timeout_ms = 20, .halt_timeout_ms = 30};
+	struct ps5wl_session_config config = {.poll_ms = 10, .halt_timeout_ms = 30};
 	struct ps5wl_session *session = ps5wl_session_create(loop, &ops, &config, finished, NULL);
 	if (!session || ps5wl_session_start(session) != 0) return 1;
 	done_count = halt_calls = returned_ram = detached = 0;
@@ -144,7 +144,7 @@ static int class_case(struct wl_event_loop *loop) {
 		.guest_state = guest_state, .halt = halt_core,
 		.ram_return = return_ram, .detach = detach,
 	};
-	struct ps5wl_session_config config = {.poll_ms = 10, .power_off_timeout_ms = 20, .halt_timeout_ms = 30};
+	struct ps5wl_session_config config = {.poll_ms = 10, .halt_timeout_ms = 30};
 	struct ps5wl_session *session = ps5wl_session_create(loop, &ops, &config, finished, NULL);
 	if (!session || ps5wl_session_start(session) != 0) return 1;
 	done_count = halt_calls = returned_ram = detached = 0;

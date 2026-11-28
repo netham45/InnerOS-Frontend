@@ -83,7 +83,7 @@ static void run_until_done(struct wl_event_loop *loop, struct fake *f, int max_m
 	}
 }
 
-static const struct ps5wl_session_config fast = { .poll_ms = 10, .power_off_timeout_ms = 400, .halt_timeout_ms = 1234 };
+static const struct ps5wl_session_config fast = { .poll_ms = 10, .halt_timeout_ms = 1234 };
 
 int main(void) {
 	struct wl_event_loop *loop = wl_event_loop_create();
@@ -118,16 +118,18 @@ int main(void) {
 	ps5wl_session_destroy(s);
 	CHECK(strcmp(f.calls, "attach,donate,boot,power,halt,ramret,detach,") == 0, "destroy after done runs nothing");
 
-	/* The guest never powers off: the deadline HALTs it. */
+	/* The guest can stay at an OS shutdown dialog indefinitely: Quit does not force it off. */
 	memset(&f, 0, sizeof(f)); f.stop_after_polls = -1;
 	ops = ops_for(&f, false, true);
 	s = ps5wl_session_create(loop, &ops, &fast, done, &f);
 	CHECK(ps5wl_session_start(s) == 0, "start 2");
 	ps5wl_session_quit(s, false);
-	run_until_done(loop, &f, 3000);
-	CHECK(f.done_called && f.done_clean, "deadline: done clean");
-	CHECK(strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "deadline teardown order (no donation)");
-	CHECK(f.polls >= 10, "polled while waiting");
+	run_until_done(loop, &f, 550); /* formerly the 400 ms poweroff deadline */
+	CHECK(!f.done_called && ps5wl_session_state(s) == PS5WL_SESSION_POWERING_OFF,
+		"no automatic HALT while guest awaits user decision");
+	CHECK(strcmp(f.calls, "attach,boot,power,") == 0 && f.polls >= 10, "keeps polling without touching guest");
+	ps5wl_session_quit(s, true);
+	CHECK(f.done_called && strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "explicit Force off HALTs");
 	ps5wl_session_destroy(s);
 
 	/* Graceful quit can be escalated while powering off. */
@@ -142,32 +144,40 @@ int main(void) {
 	CHECK(strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "forced teardown order");
 	ps5wl_session_destroy(s);
 
-	/* No power-button op (no virtual keyboard): straight to HALT. */
+	/* No virtual keyboard: Shut down never silently forces a HALT. */
 	memset(&f, 0, sizeof(f)); f.stop_after_polls = -1;
 	ops = ops_for(&f, false, false);
 	s = ps5wl_session_create(loop, &ops, &fast, done, &f);
 	CHECK(ps5wl_session_start(s) == 0, "start 4");
 	ps5wl_session_quit(s, false);
-	CHECK(f.done_called && strcmp(f.calls, "attach,boot,halt,detach,") == 0, "no power button: halt at once");
+	CHECK(!f.done_called && strcmp(f.calls, "attach,boot,") == 0, "no button: guest stays running");
+	ps5wl_session_quit(s, true);
+	CHECK(f.done_called && strcmp(f.calls, "attach,boot,halt,detach,") == 0, "no button: explicit Force off");
 	ps5wl_session_destroy(s);
 
-	/* A power-button failure also falls back to HALT. */
+	/* A failed power-button request also leaves HALT for explicit Force off. */
 	memset(&f, 0, sizeof(f)); f.stop_after_polls = -1; f.power_rc = -ENODEV;
 	ops = ops_for(&f, false, true);
 	s = ps5wl_session_create(loop, &ops, &fast, done, &f);
 	CHECK(ps5wl_session_start(s) == 0, "start 5");
 	ps5wl_session_quit(s, false);
-	CHECK(f.done_called && strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "power failure: halt at once");
+	CHECK(!f.done_called && strcmp(f.calls, "attach,boot,power,") == 0, "power failure: still running");
+	ps5wl_session_quit(s, true);
+	CHECK(f.done_called && strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "power failure: explicit Force off");
 	ps5wl_session_destroy(s);
 
-	/* guest_state failing ends the session through the teardown too. */
+	/* A transient state read error must not turn the graceful choice into Force off. */
 	memset(&f, 0, sizeof(f)); f.stop_after_polls = -1; f.state_error = -EIO;
 	ops = ops_for(&f, false, true);
 	s = ps5wl_session_create(loop, &ops, &fast, done, &f);
 	CHECK(ps5wl_session_start(s) == 0, "start 6");
 	ps5wl_session_quit(s, false);
-	run_until_done(loop, &f, 3000);
-	CHECK(f.done_called && strcmp(f.calls, "attach,boot,power,halt,detach,") == 0, "state failure: teardown");
+	run_until_done(loop, &f, 80);
+	CHECK(!f.done_called && strcmp(f.calls, "attach,boot,power,") == 0,
+		"guest_state failure leaves guest running");
+	ps5wl_session_quit(s, true);
+	CHECK(f.done_called && strcmp(f.calls, "attach,boot,power,halt,detach,") == 0,
+		"guest_state failure still allows explicit Force off");
 	ps5wl_session_destroy(s);
 
 	/* A booted guest can power off without an operator or a power-button event. */

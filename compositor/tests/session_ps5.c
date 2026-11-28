@@ -1008,7 +1008,7 @@ static int diag_heartbeat_tick(void *data) {
 	return 0;
 }
 
-static const struct ps5wl_session_config fast = { .poll_ms = 10, .power_off_timeout_ms = 300, .halt_timeout_ms = 3000 };
+static const struct ps5wl_session_config fast = { .poll_ms = 10, .halt_timeout_ms = 3000 };
 
 #ifdef PS5WL_DONATE_MIB
 #define DON(x) x
@@ -1181,7 +1181,7 @@ int main(void) {
 	 * before the first attempt, after every failed attempt and when the attempt budget ends. Each drain polls
 	 * the core state once on the thread that runs HALT, so halt_seq reads S = drain, H = refused HALT, O = HALT 0. */
 	{
-		static const struct ps5wl_session_config budget = { .poll_ms = 10, .power_off_timeout_ms = 300, .halt_timeout_ms = 250 };
+		static const struct ps5wl_session_config budget = { .poll_ms = 10, .halt_timeout_ms = 250 };
 		reset();
 		halt_busy_remaining = 3;
 		s = ps5wl_session_create(loop, ops, &fast, done, NULL);
@@ -1498,15 +1498,20 @@ int main(void) {
 	CHECK(polls == 2, "waited for the guest's own poweroff (2 STATE polls)");
 	ps5wl_session_destroy(s);
 
-	/* the guest never powers off: the deadline HALTs it, the rest of the teardown is the same */
+	/* When the desktop shows its own power-key dialog, never time out into a forced HALT. */
 	reset(); stop_after_polls = 1000000;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(ps5wl_session_start(s) == 0, "start 2");
 	ps5wl_session_quit(s, false);
+	run_until_done(loop, 400); /* formerly the 300 ms deadline */
+	CHECK(!done_called && strstr(trace, "KEY_POWER,") != NULL && strstr(trace, "HALT") == NULL,
+			"power key leaves the guest in control; no timed HALT");
+	ps5wl_session_quit(s, true);
 	run_until_done(loop, 3000);
-	CHECK(done_called && done_clean, "deadline: done clean");
-	CHECK(strstr(trace, "KEY_POWER,HALT(bound)," DON("RAM_RETURN,sce_release,sce_release,sce_release,sce_release,") "DETACH,ml_detach,") != NULL, "deadline: HALT after the power button, then the same teardown");
-	CHECK(allocated_extents == 0, "deadline: everything released");
+	CHECK(done_called && done_clean, "explicit Force off ends the guest");
+	CHECK(strstr(trace, "KEY_POWER,HALT(bound)," DON("RAM_RETURN,sce_release,sce_release,sce_release,sce_release,") "DETACH,ml_detach,") != NULL,
+			"explicit HALT then the same teardown");
+	CHECK(allocated_extents == 0, "force off: everything released");
 	ps5wl_session_destroy(s);
 
 	/* loader attach refused: nothing taken, nothing to undo */

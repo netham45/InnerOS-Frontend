@@ -23,6 +23,7 @@
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_keyboard.h>
 #include "ps5.h"
 #include "pad_events.h"
 
@@ -123,8 +124,22 @@ static void on_axis(struct wl_listener *l, void *d) {
 }
 static struct wl_listener l_motion = {.notify = on_motion}, l_button = {.notify = on_button}, l_axis = {.notify = on_axis};
 static struct wl_listener pad_l_motion = {.notify = on_motion}, pad_l_button = {.notify = on_button}, pad_l_axis = {.notify = on_axis};
+static unsigned modal_cross, modal_circle, modal_square;
+static void on_pad_key(struct wl_listener *l, void *data) {
+	(void)l;
+	struct wlr_keyboard_key_event *ev = data;
+	if (ev->state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+	if (ev->keycode == 28) modal_cross++;
+	if (ev->keycode == 1) modal_circle++;
+	if (ev->keycode == 33) modal_square++;
+}
+static struct wl_listener l_pad_key = {.notify = on_pad_key};
 static void on_new_input(struct wl_listener *l, void *d) {
 	(void)l; struct wlr_input_device *dev = d;
+	if (dev->type == WLR_INPUT_DEVICE_KEYBOARD && !strcmp(dev->name, "PS5 DualSense keys")) {
+		wl_signal_add(&wlr_keyboard_from_input_device(dev)->events.key, &l_pad_key);
+		return;
+	}
 	if (dev->type != WLR_INPUT_DEVICE_POINTER) return;
 	struct wlr_pointer *p = wlr_pointer_from_input_device(dev);
 	bool is_mouse = !strcmp(dev->name, "PS5 USB/Bluetooth mouse");
@@ -344,6 +359,28 @@ int main(void) {
 	assert(quit_requests == 1);
 	puts("pad: Options+Share requests quit exactly once");
 
+	/* Square maps to F only while the Quit overlay owns the pad. */
+	modal_flag = true;
+	reset_script();
+	pad.buttons = 0;
+	st = add_step(); st->pad_present = true; st->pad = pad;
+	pad.buttons = 0x4000;
+	st = add_step(); st->pad_present = true; st->pad = pad;
+	pad.buttons = 0;
+	st = add_step(); st->pad_present = true; st->pad = pad;
+	pad.buttons = 0x2000;
+	st = add_step(); st->pad_present = true; st->pad = pad;
+	pad.buttons = 0;
+	st = add_step(); st->pad_present = true; st->pad = pad;
+	pad.buttons = 0x8000;
+	st = add_step(); st->pad_present = true; st->pad = pad;
+	add_step();
+	run_script();
+	assert(modal_cross == 1 && modal_circle == 1 && modal_square == 1 && ngot == 0);
+	puts("pad modal: Cross=Enter, Circle=Escape, Square=F (Force off)");
+	modal_flag = false;
+
+	wl_list_remove(&l_pad_key.link);
 	wl_list_remove(&l_motion.link); wl_list_remove(&l_button.link); wl_list_remove(&l_axis.link);
 	wl_list_remove(&pad_l_motion.link); wl_list_remove(&pad_l_button.link); wl_list_remove(&pad_l_axis.link);
 	ps5_input_destroy(input);

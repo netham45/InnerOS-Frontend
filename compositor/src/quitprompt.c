@@ -70,6 +70,9 @@ enum ps5wl_prompt_key ps5wl_prompt_key(uint32_t keysym) {
 	case XKB_KEY_y:
 	case XKB_KEY_Y:
 		return PS5WL_PROMPT_CONFIRM;
+	case XKB_KEY_f:
+	case XKB_KEY_F:
+		return PS5WL_PROMPT_FORCE;
 	case XKB_KEY_Escape:
 	case XKB_KEY_n:
 	case XKB_KEY_N:
@@ -189,9 +192,10 @@ struct ps5wl_quit_prompt {
 	struct wlr_output_layout *layout;
 	struct wlr_scene_tree *tree;
 	struct wlr_scene_rect *dim;
-	struct wlr_scene_buffer *box_running;   /* "SHUT DOWN LINUX?" */
+	struct wlr_scene_buffer *box_running;   /* initial guest Quit choices */
+	struct wlr_scene_buffer *box_pending;   /* power button already sent: force still available */
 	struct wlr_scene_buffer *box_plain;     /* "EXIT?" (no guest session) */
-	int w_running, h_running, w_plain, h_plain;
+	int w_running, h_running, w_pending, h_pending, w_plain, h_plain;
 	bool visible;
 };
 
@@ -219,7 +223,12 @@ static struct wlr_scene_buffer *make_box(struct wlr_scene_tree *tree, const char
 
 struct ps5wl_quit_prompt *ps5wl_quit_prompt_create(struct wlr_scene *scene, struct wlr_output_layout *layout) {
 	static const char *const running[] = {
-		"SHUT DOWN LINUX AND EXIT?", "", "ENTER OR Y OR CROSS = YES", "ESC OR N OR CIRCLE = NO",
+		"QUIT GUEST?", "", "ENTER / Y / CROSS = SHUT DOWN",
+		"F / SQUARE = FORCE OFF", "ESC / N / CIRCLE = CANCEL",
+	};
+	static const char *const pending[] = {
+		"WAITING FOR GUEST SHUTDOWN", "", "F / SQUARE = FORCE OFF",
+		"ESC / N / CIRCLE = CONTINUE WAITING",
 	};
 	static const char *const plain[] = {
 		"EXIT?", "", "ENTER OR Y OR CROSS = YES", "ESC OR N OR CIRCLE = NO",
@@ -238,9 +247,10 @@ struct ps5wl_quit_prompt *ps5wl_quit_prompt_create(struct wlr_scene *scene, stru
 		return NULL;
 	}
 	p->dim = wlr_scene_rect_create(p->tree, 1, 1, dim_color);
-	p->box_running = make_box(p->tree, running, 4, 3, &p->w_running, &p->h_running);
+	p->box_running = make_box(p->tree, running, 5, 3, &p->w_running, &p->h_running);
+	p->box_pending = make_box(p->tree, pending, 4, 3, &p->w_pending, &p->h_pending);
 	p->box_plain = make_box(p->tree, plain, 4, 3, &p->w_plain, &p->h_plain);
-	if (p->dim == NULL || p->box_running == NULL || p->box_plain == NULL) {
+	if (p->dim == NULL || p->box_running == NULL || p->box_pending == NULL || p->box_plain == NULL) {
 		ps5wl_quit_prompt_destroy(p);
 		return NULL;
 	}
@@ -248,11 +258,12 @@ struct ps5wl_quit_prompt *ps5wl_quit_prompt_create(struct wlr_scene *scene, stru
 	return p;
 }
 
-void ps5wl_quit_prompt_show(struct ps5wl_quit_prompt *p, bool session_running) {
+void ps5wl_quit_prompt_show(struct ps5wl_quit_prompt *p, bool session_running, bool shutdown_pending) {
 	struct wlr_box all = {0};
-	struct wlr_scene_buffer *box = session_running ? p->box_running : p->box_plain;
-	int w = session_running ? p->w_running : p->w_plain;
-	int h = session_running ? p->h_running : p->h_plain;
+	struct wlr_scene_buffer *box = !session_running ? p->box_plain :
+		shutdown_pending ? p->box_pending : p->box_running;
+	int w = box == p->box_plain ? p->w_plain : box == p->box_pending ? p->w_pending : p->w_running;
+	int h = box == p->box_plain ? p->h_plain : box == p->box_pending ? p->h_pending : p->h_running;
 
 	wlr_output_layout_get_box(p->layout, NULL, &all);
 	if (all.width <= 0 || all.height <= 0) {
@@ -264,6 +275,7 @@ void ps5wl_quit_prompt_show(struct ps5wl_quit_prompt *p, bool session_running) {
 	wlr_scene_node_set_position(&p->dim->node, all.x, all.y);
 	wlr_scene_rect_set_size(p->dim, all.width, all.height);
 	wlr_scene_node_set_enabled(&p->box_running->node, box == p->box_running);
+	wlr_scene_node_set_enabled(&p->box_pending->node, box == p->box_pending);
 	wlr_scene_node_set_enabled(&p->box_plain->node, box == p->box_plain);
 	wlr_scene_node_set_position(&box->node, all.x + (all.width - w) / 2, all.y + (all.height - h) / 2);
 	wlr_scene_node_set_enabled(&p->tree->node, true);

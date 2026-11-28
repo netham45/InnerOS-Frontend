@@ -201,16 +201,20 @@ being reset or prevention through the console's full auto-rest timeout.
 
 ## Guest session and Quit
 
-The Linux guest lives and dies with this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2), so the keys that used to
-terminate the compositor now go through an "Are you sure?" prompt drawn by the compositor (a built-in 5x7 font; no text
-library): Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share. While it is open it is modal: Enter, `y`
-or Cross confirm; Escape, `n`, BackSpace or Circle cancel; every other key does nothing. SIGINT/SIGTERM skip the prompt;
-a second signal while the guest is powering off escalates to HALT. SIGUSR1 goes straight to HALT without sending a power button.
+The Linux guest lives and dies with this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2), so Alt+Escape,
+Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share open a modal Quit prompt. For a guest,
+Enter, `y` or Cross selects **Shut down** (send the virtual power button once and let the guest's
+own desktop policy decide); `f` or Square selects **Force off** (HALT now). Escape, `n`, BackSpace
+or Circle cancels the prompt. All other keys are swallowed. When the guest is still running after
+Shut down, reopen the same prompt with any Quit shortcut: **Force off remains available**, while
+Enter/Cross cannot send another power key or force HALT. The guest's desktop dialog is not bypassed:
+cancel the compositor prompt to choose its power-off action in the guest, keep waiting, or explicitly select Force off.
 
-Confirming ends the guest session first (`src/session.c`): power button into the guest, wait up to 60 s for it to stop,
-HALT whatever is left (12 s per attempt on PS5), return donated RAM, DETACH, then exit. An unsolicited guest poweroff uses
-the same HALT/return/detach path, including when guest PID 1 exits without changing the core's RUNNING state. Forced quit
-never bypasses HALT or releases a live donation. Without a session the prompt asks about exiting the compositor.
+There is no automatic 60-second shutdown timeout. When the guest stops itself, the compositor
+HALTs the stopped core, returns donated RAM, DETACHes and exits; a guest that remains at a dialog
+can remain there indefinitely. SIGINT/SIGTERM request Shut down without a prompt, even if repeated;
+SIGUSR1 explicitly forces HALT. Force off still preserves the core's HALT safety/retry rules and
+never releases live donated RAM. Without a guest the prompt asks about exiting the compositor.
 
 Key routing is `src/keyroute.c` (pure, table-tested). Alt+F1/Alt+Tab pass to the focused client when it is the guest's
 display surface (`PS5WL_CORE_APP_ID`, default `org.lkl.display`, set by core/dev/dev_gpu_wl.c); with fewer than two
