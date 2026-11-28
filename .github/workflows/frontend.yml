@@ -103,11 +103,20 @@ jobs:
           GH_TOKEN: ${{ secrets.INNEROS_KERNEL_TOKEN }}
           GH_HOST: github.com
         run: |
-          : "${GH_TOKEN:?Set the read-only INNEROS_KERNEL_TOKEN Actions secret}"
-          gh release download --repo "$CORE_REPO" --dir build/core-release \
-            --pattern lkl-core-ps5.blob --pattern abi-seal.json \
-            --pattern core-abi-headers.tar.gz --pattern core.manifest.json \
-            --pattern frontend-session-src.tar.gz -- "$CORE_TAG"
+          assets=(lkl-core-ps5.blob abi-seal.json core-abi-headers.tar.gz
+                  core.manifest.json frontend-session-src.tar.gz)
+          if [[ -n "$GH_TOKEN" ]]; then
+            patterns=()
+            for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
+            gh release download --repo "$CORE_REPO" --dir build/core-release "${patterns[@]}" -- "$CORE_TAG"
+          else
+            tag=$(jq -rn --arg tag "$CORE_TAG" '$tag | @uri')
+            mkdir -p build/core-release
+            for asset in "${assets[@]}"; do
+              curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                --output "build/core-release/$asset" "https://github.com/$CORE_REPO/releases/download/$tag/$asset"
+            done
+          fi
       - name: Unpack the release build inputs
         run: |
           core=build/core-release
