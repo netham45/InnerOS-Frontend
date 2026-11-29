@@ -384,8 +384,8 @@ The JSON result records `clean`, positive `halt_errno` (zero on success),
 `donated_mib`, `boot_mib`, `vram_mib` and `override_vram_size_mib`.
 `boot_errno` is the positive errno from `LKL_CTL_BOOT` (zero on success or
 when no BOOT was issued). `boot_error` is the core's failure line from this
-attempt, without the trailing newline, or empty if unavailable. For a swap
-failure the line identifies the device, step and underlying errno.
+attempt, without the trailing newline, or empty if unavailable. Rootfs
+and swap diagnostics identify the failed operation, target and underlying errno.
 
 For an InnerOS build, export `PS5WL_DATA_ROOT=/data/inneros/native` before
 building the compositor, Mesa, GPU server, and PulseAudio. Mesa and the native

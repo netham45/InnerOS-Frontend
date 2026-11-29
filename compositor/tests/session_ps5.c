@@ -1167,6 +1167,27 @@ int main(void) {
 	fclose(fp);
 
 	reset();
+	static const char *const rootfs_chunks[] = {
+		"core: rootfs xmount /previous failed errno=12\n", /* stale */
+		"core: BOOT err=12 stage=11 raw=0\n",
+		"core: root", "fs xmount /cfsroot-lower failed errno=12\n",
+	};
+	boot_log_chunks = rootfs_chunks;
+	boot_log_chunk_count = sizeof(rootfs_chunks) / sizeof(rootfs_chunks[0]);
+	boot_rc = -ENOMEM;
+	s = ps5wl_session_create(loop, ops, &reporting, done, NULL);
+	CHECK(s && ps5wl_session_start(s) == -ENOMEM, "rootfs BOOT failure");
+	ps5wl_session_destroy(s);
+	CHECK(ps5wl_runtime_write_result(&result, ps5wl_donated_mib, ps5wl_boot_mib) == 0,
+		"write rootfs BOOT failure result");
+	fp = fopen(result_path, "r");
+	if (!fp) return 2;
+	CHECK(fgets(json, sizeof(json), fp) && strstr(json, "\"boot_errno\":12,") &&
+		strstr(json, "\"boot_error\":\"core: rootfs xmount /cfsroot-lower failed errno=12\""),
+		"persist the current rootfs diagnostic rather than a generic or stale line");
+	fclose(fp);
+
+	reset();
 	unlink(result_path);
 	setenv("PS5WL_LKL_ROOT_IMG", result_path, 1);
 	s = ps5wl_session_create(loop, ops, &reporting, done, NULL);

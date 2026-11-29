@@ -729,6 +729,9 @@ static void capture_boot_error(lkl_u64 cursor) {
 #else
 	const bool want_swap = false;
 #endif
+	const char *specific = want_swap ? "core: swap " : "core: rootfs ";
+	size_t specific_len = strlen(specific);
+	size_t generic_len = strlen(generic);
 	size_t len = 0;
 	bool found = false;
 	/* Use the same ring but a separate cursor so forwarding still sees every
@@ -753,13 +756,14 @@ static void capture_boot_error(lkl_u64 cursor) {
 			}
 			if (len < sizeof(line)) {
 				line[len] = '\0';
-				bool swap = want_swap && !strncmp(line, "core: swap ", sizeof("core: swap ") - 1) &&
-					strstr(line, " failed step=") && strstr(line, " errno=");
-				if (swap || !strncmp(line, generic, strlen(generic))) {
+				bool detail = !strncmp(line, specific, specific_len) &&
+					strstr(line, want_swap ? " failed step=" : " failed errno=") &&
+					(!want_swap || strstr(line, " errno="));
+				if (detail || !strncmp(line, generic, generic_len))
 					memcpy(ps5wl_boot_error, line, len + 1);
-					found = swap || !want_swap;
-					if (found)
-						break;
+				if (detail) {
+					found = true;
+					break;
 				}
 			}
 			len = 0;
