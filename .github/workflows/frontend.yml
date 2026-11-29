@@ -2,13 +2,7 @@ name: InnerOS frontend
 
 on:
   push:
-    branches: [main]
-    tags: ['**']
-  workflow_dispatch:
-    inputs:
-      core_tag:
-        description: InnerOS-Kernel release tag (overrides INNEROS_KERNEL_TAG, otherwise v0.1.2)
-        type: string
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -28,7 +22,6 @@ env:
     .cache/deps
     build/host/sysroot
     build/host/sources
-    build/host/pulseaudio
     build/ps5/sysroot
     build/ps5/cross.ini
     build/ps5/native.ini
@@ -68,7 +61,7 @@ jobs:
           make deps-ps5
           env/run deps/mesa/build.sh tools
           env/run deps/mesa/build.sh ps5
-          make pulse-host pulse-ps5
+          make pulse-ps5
       - name: Save pinned dependency builds
         if: steps.dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -82,7 +75,7 @@ jobs:
     timeout-minutes: 45
     env:
       CORE_REPO: netham45/InnerOS-Kernel
-      CORE_TAG: ${{ inputs.core_tag || vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
+      CORE_TAG: ${{ vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
       PS5WL_ZC_TRACE: 'false'
       PS5WL_GPUD_HOST3D: '1'
     steps:
@@ -95,37 +88,10 @@ jobs:
           path: ${{ env.DEPS_CACHE_PATHS }}
           key: ${{ needs.deps.outputs.cache-key }}
           fail-on-cache-miss: true
-      - name: Download the pinned Core release
-        env:
-          # Configure INNEROS_KERNEL_TOKEN in this repository's Actions secrets:
-          # a fine-grained PAT for InnerOS-Kernel with Contents: read only.
-          # The frontend's GITHUB_TOKEN cannot read another private repository.
-          GH_TOKEN: ${{ secrets.INNEROS_KERNEL_TOKEN }}
-          GH_HOST: github.com
-        run: |
-          assets=(lkl-core-ps5.blob abi-seal.json core-abi-headers.tar.gz
-                  core.manifest.json frontend-session-src.tar.gz)
-          if [[ -n "$GH_TOKEN" ]]; then
-            patterns=()
-            for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
-            gh release download --repo "$CORE_REPO" --dir build/core-release "${patterns[@]}" -- "$CORE_TAG"
-          else
-            tag=$(jq -rn --arg tag "$CORE_TAG" '$tag | @uri')
-            mkdir -p build/core-release
-            for asset in "${assets[@]}"; do
-              curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-                --output "build/core-release/$asset" "https://github.com/$CORE_REPO/releases/download/$tag/$asset"
-            done
-          fi
-      - name: Unpack the release build inputs
-        run: |
-          core=build/core-release
-          inputs=build/ps5/session-inputs
-          jq -e --arg repo "$CORE_REPO" '.repo == $repo and (.commit | test("^[0-9a-f]{40}$"))' "$core/core.manifest.json" >/dev/null
-          tar -xzf "$core/core-abi-headers.tar.gz" -C "$core"
-          mkdir -p "$inputs" "$core/ps5"
-          tar -xzf "$core/frontend-session-src.tar.gz" -C "$inputs"
-          ln -s "$GITHUB_WORKSPACE/$inputs/app" "$core/ps5/app"
+      - uses: ./.github/actions/core-release
+        with:
+          tag: ${{ env.CORE_TAG }}
+          token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
@@ -140,14 +106,6 @@ jobs:
           cd "$GITHUB_WORKSPACE/build/core-release"
           LKL_TREE="$PWD" PS5WL_CORE_BLOB="$PWD/lkl-core-ps5.blob" \
             PS5WL_CORE_ABI_SEAL="$PWD/abi-seal.json" "$GITHUB_WORKSPACE/compositor/build.sh" ps5
-      - name: Run compositor host tests
-        run: |
-          compositor/build.sh host
-          env/run meson test -C build/host/compositor --print-errorlogs
-          compositor/tests/smoke.sh
-          compositor/tests/quit-session.sh
-          compositor/tests/session_ps5.sh
-          PS5WL_SESSION_CASE=runtime compositor/tests/session_ps5.sh
       - name: Stage frontend artifacts and receipts
         run: |
           BUILD_IMAGE_DIGEST=$(env/run printenv PS5WL_ENV_IMAGE_DIGEST)
@@ -209,7 +167,6 @@ jobs:
 
   release:
     needs: compositor
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -1,0 +1,45 @@
+name: Test InnerOS Frontend
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_tag:
+        description: InnerOS-Kernel tag (overrides INNEROS_KERNEL_TAG)
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PS5WL_DATA_ROOT: /data/inneros/native
+
+jobs:
+  compositor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install dependencies for the host compositor
+        run: |
+          if ! hash podman newuidmap newgidmap 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman uidmap
+          fi
+          make deps-host pulse-host
+      - uses: ./.github/actions/core-release
+        with:
+          tag: ${{ inputs.core_tag || vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
+          token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
+      - name: Run compositor host tests
+        env:
+          LKL_TREE: ${{ github.workspace }}/build/core-release
+          PS5WL_ABI_DIR: ${{ github.workspace }}/build/core-release/include
+        run: |
+          compositor/build.sh host
+          env/run meson test -C build/host/compositor --print-errorlogs
+          compositor/tests/smoke.sh
+          compositor/tests/quit-session.sh
+          compositor/tests/session_ps5.sh
+          PS5WL_SESSION_CASE=runtime compositor/tests/session_ps5.sh

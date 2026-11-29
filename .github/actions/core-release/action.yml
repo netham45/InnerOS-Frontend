@@ -1,0 +1,41 @@
+name: Stage pinned InnerOS Core release
+description: Download the core blob, manifest, ABI headers and session sources.
+inputs:
+  tag:
+    description: InnerOS-Kernel release tag
+    required: true
+  token:
+    description: Optional Contents read token for the private Kernel repository
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Download and unpack the pinned Core release
+      env:
+        CORE_REPO: netham45/InnerOS-Kernel
+        CORE_TAG: ${{ inputs.tag }}
+        GH_TOKEN: ${{ inputs.token }}
+        GH_HOST: github.com
+      shell: bash
+      run: |
+        core=build/core-release
+        inputs=build/ps5/session-inputs
+        assets=(lkl-core-ps5.blob abi-seal.json core-abi-headers.tar.gz
+                core.manifest.json frontend-session-src.tar.gz)
+        if [[ -n "$GH_TOKEN" ]]; then
+          patterns=()
+          for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
+          gh release download --repo "$CORE_REPO" --dir "$core" "${patterns[@]}" -- "$CORE_TAG"
+        else
+          tag=$(jq -rn --arg tag "$CORE_TAG" '$tag | @uri')
+          mkdir -p "$core"
+          for asset in "${assets[@]}"; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --output "$core/$asset" "https://github.com/$CORE_REPO/releases/download/$tag/$asset"
+          done
+        fi
+        jq -e --arg repo "$CORE_REPO" '.repo == $repo and (.commit | test("^[0-9a-f]{40}$"))' "$core/core.manifest.json" >/dev/null
+        tar -xzf "$core/core-abi-headers.tar.gz" -C "$core"
+        mkdir -p "$inputs" "$core/ps5"
+        tar -xzf "$core/frontend-session-src.tar.gz" -C "$inputs"
+        ln -s "$GITHUB_WORKSPACE/$inputs/app" "$core/ps5/app"
