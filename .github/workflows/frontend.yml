@@ -15,8 +15,8 @@ env:
   PS5WL_DATA_ROOT: /data/inneros/native
   # Runtime setting for the launcher, not a compiled-in socket path.
   INNEROS_RUNTIME_DIR: /data/inneros/run/sock
-  # Meson and pkg-config files contain absolute workspace paths. Keep this
-  # cache on the same runner image/architecture and repository workspace.
+  # Meson and pkg-config files contain absolute paths. Build and consume
+  # dependencies in one workspace; cache only for that same absolute path.
   DEPS_CACHE_PATHS: |
     .sdk
     .cache/deps
@@ -32,25 +32,27 @@ env:
     build/mesa/ps5
 
 jobs:
-  deps:
+  compositor:
     runs-on: [self-hosted, local-ubuntu]
-    timeout-minutes: 60
-    outputs:
-      cache-key: ${{ steps.dependencies.outputs.cache-primary-key }}
+    timeout-minutes: 105
+    env:
+      CORE_REPO: netham45/InnerOS-Kernel
+      CORE_TAG: ${{ vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
+      PS5WL_ZC_TRACE: 'false'
+      PS5WL_GPUD_HOST3D: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Look up pinned dependency builds
+      - name: Restore pinned dependency builds
         id: dependencies
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.DEPS_CACHE_PATHS }}
           key: >-
-            frontend-inneros-ubuntu24-${{ runner.arch }}-${{
+            frontend-inneros-ubuntu24-${{ runner.arch }}-${{ github.workspace }}-${{
             hashFiles('env/**', 'toolchain/**', 'cross/**', 'deps/**',
             'audio/**', 'common/ps5log/**', 'Makefile', '.github/workflows/frontend.yml') }}
-          lookup-only: true
       - name: Build SDK, wlroots, Mesa and PulseAudio
         if: steps.dependencies.outputs.cache-hit != 'true'
         run: |
@@ -69,25 +71,6 @@ jobs:
           path: ${{ env.DEPS_CACHE_PATHS }}
           key: ${{ steps.dependencies.outputs.cache-primary-key }}
 
-  compositor:
-    needs: deps
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CORE_REPO: netham45/InnerOS-Kernel
-      CORE_TAG: ${{ vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
-      PS5WL_ZC_TRACE: 'false'
-      PS5WL_GPUD_HOST3D: '1'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Restore the dependency build from deps
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ env.DEPS_CACHE_PATHS }}
-          key: ${{ needs.deps.outputs.cache-key }}
-          fail-on-cache-miss: true
       - uses: ./.github/actions/core-release
         with:
           tag: ${{ env.CORE_TAG }}
