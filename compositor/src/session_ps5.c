@@ -197,7 +197,7 @@ static struct {
 	int completed_fds[2];
 	bool running, pending, busy, stop, ledger_pending, initial_sample_complete;
 	bool ledger_returned, ledger_cancelled;
-	unsigned end_snapshot; /* 0 none, 1 power-button, 2 pre-HALT */
+	unsigned end_snapshot; /* 0 none, 1 power-button */
 	struct timespec ledger_started; /* CLOCK_MONOTONIC, captured at BOOT return */
 	unsigned dropped;
 } guest_diag = {
@@ -816,7 +816,201 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 			}
 	}
 	pthread_mutex_unlock(&guest_log_ring_lock);
+
 	return ended;
+}
+/* HALT capture does not use the ordinary diagnostics worker: it can be inside
+ * a guest SPAWN/WAIT or LOG_READ when the watchdog needs to HALT. The capture
+ * owns separate buffers and a separate log cursor; its caller waits at most
+ * five seconds even if a core control op itself never returns. */
+static struct {
+	pthread_mutex_t mutex;
+	pthread_cond_t done;
+	struct timespec until; /* shared deadline for watchdog and FINI callers */
+	uint64_t deadline_ms;
+	unsigned state; /* 0 not started, 1 capturing, 2 finished */
+} pre_halt = { .mutex = PTHREAD_MUTEX_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
+
+static uint64_t pre_halt_ms(void) {
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return UINT64_MAX;
+	return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void *pre_halt_capture(void *unused) {
+	(void)unused;
+	const uint64_t started = pre_halt_ms();
+	const uint64_t deadline = pre_halt.deadline_ms;
+	struct lkl_ctl_state_args state = { .size = sizeof(state) };
+	int rc = ps5wl_core_ctl(LKL_CTL_STATE, &state);
+	wlr_log(rc ? WLR_ERROR : WLR_INFO,
+		"pre-halt: state rc=%d state=%u dead_reason=%u generation=%llu flags=%#x",
+		rc, state.state, state.dead_reason, (unsigned long long)state.boot_generation, state.flags);
+
+	/* 1024 records fit in a fixed, one-shot buffer. Log blocked tasks first,
+	 * then runnable tasks up to the bounded 128-line forwarding budget. */
+	static union {
+		struct lkl_snap_census hdr;
+		unsigned char bytes[sizeof(struct lkl_snap_census) +
+			LKL_SNAP_CENSUS_MAX * sizeof(struct lkl_snap_census_task)];
+	} census;
+	struct lkl_ctl_snapshot_args a = {
+		.size = sizeof(a), .kind = LKL_SNAP_CENSUS,
+		.buf = &census, .buf_len = sizeof(census),
+	};
+	unsigned attempts = 0;
+	do {
+		a.out_len = 0;
+		rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+		attempts++;
+		if (rc != -EBUSY || attempts == 5 || pre_halt_ms() >= deadline)
+			break;
+		const struct timespec pause = { .tv_nsec = 50000000 };
+		nanosleep(&pause, NULL);
+	} while (pre_halt_ms() < deadline);
+	if (!rc && a.out_len >= sizeof(census.hdr) && a.out_len <= sizeof(census) &&
+			census.hdr.version == LKL_SNAP_CENSUS_VERSION &&
+			census.hdr.entry_size == sizeof(struct lkl_snap_census_task) &&
+			census.hdr.count <= LKL_SNAP_CENSUS_MAX &&
+			a.out_len >= sizeof(census.hdr) +
+				census.hdr.count * sizeof(struct lkl_snap_census_task)) {
+		unsigned emitted = 0, blocked = 0;
+		for (unsigned i = 0; i < census.hdr.count; i++)
+			blocked += census.hdr.entries[i].state != 0;
+		wlr_log(WLR_INFO, "pre-halt: census count=%u scanned=%llu overflow=%llu valid=%#x sleep_base=%#llx blocked=%u attempts=%u",
+			census.hdr.count, (unsigned long long)census.hdr.scanned,
+			(unsigned long long)census.hdr.overflow, census.hdr.valid,
+			(unsigned long long)census.hdr.sleep_base, blocked, attempts);
+		for (unsigned pass = 0; pass < 2 && pre_halt_ms() < deadline; pass++)
+			for (unsigned i = 0; i < census.hdr.count && emitted < 128; i++) {
+				const struct lkl_snap_census_task *t = &census.hdr.entries[i];
+				if ((t->state == 0) != (pass == 1))
+					continue;
+				wlr_log(WLR_INFO, "pre-halt: task pid=%d tgid=%d ppid=%d comm=%.*s state=%#x exit=%#x syscall=%d blocked_ms=%u mm=%#llx owner=%d owner_state=%#x waiters=%u pending=%#llx shared=%#llx notify=%u/%u pc=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx",
+					t->pid, t->tgid, t->ppid, 16, t->comm,
+					t->state, t->exit_state, t->syscall_number, t->blocked_since_ms,
+					(unsigned long long)t->mm_id, t->lock_owner_pid,
+					t->lock_owner_state, t->lock_waiters,
+					(unsigned long long)t->pending_signals, (unsigned long long)t->shared_signals,
+					t->notify_count, t->notify_missing,
+					(unsigned long long)t->sleep_pc[0], (unsigned long long)t->sleep_pc[1],
+					(unsigned long long)t->sleep_pc[2], (unsigned long long)t->sleep_pc[3],
+					(unsigned long long)t->sleep_pc[4], (unsigned long long)t->sleep_pc[5],
+					(unsigned long long)t->sleep_pc[6], (unsigned long long)t->sleep_pc[7],
+					(unsigned long long)t->sleep_pc[8], (unsigned long long)t->sleep_pc[9],
+					(unsigned long long)t->sleep_pc[10], (unsigned long long)t->sleep_pc[11]);
+				emitted++;
+			}
+		wlr_log(WLR_INFO, "pre-halt: census emitted=%u omitted=%u", emitted,
+			census.hdr.count - emitted);
+	} else
+		wlr_log(WLR_ERROR, "pre-halt: census rc=%d out=%u attempts=%u", rc, a.out_len, attempts);
+
+	if (pre_halt_ms() < deadline) {
+		static struct lkl_snap_lease_with_bind lease;
+		a = (struct lkl_ctl_snapshot_args) {
+			.size = sizeof(a), .kind = LKL_SNAP_LEASE, .buf = &lease,
+			.buf_len = sizeof(lease),
+			.reserved = { LKL_SNAPF_LEASE_CPUS | LKL_SNAPF_LEASE_EXT_CPUS },
+		};
+		rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+		if (!rc && a.out_len >= offsetof(struct lkl_snap_lease, cpus) &&
+				lease.lease.version == LKL_SNAP_LEASE_VERSION) {
+			const struct lkl_snap_lease *l = &lease.lease;
+			wlr_log(WLR_INFO, "pre-halt: lease state=%u flags=%#x ncpus=%u threshold=%u trips=%llu host_irq=%#llx out=%u",
+				l->state, l->flags, l->ncpus, l->threshold_ms,
+				(unsigned long long)l->trips, (unsigned long long)l->host_irq_pending, a.out_len);
+			for (unsigned i = 0; i < l->ncpus && i < LKL_SNAP_LEASE_MAX_CPUS &&
+					pre_halt_ms() < deadline; i++) {
+				const struct lkl_snap_lease_cpu *c = i < LKL_SNAP_LEASE_BASE_CPUS ?
+					&l->cpus[i] : &lease.cpus_ext[i - LKL_SNAP_LEASE_BASE_CPUS];
+				size_t end = i < LKL_SNAP_LEASE_BASE_CPUS ?
+					offsetof(struct lkl_snap_lease, cpus) + (i + 1) * sizeof(*c) :
+					offsetof(struct lkl_snap_lease_with_bind, cpus_ext) +
+						(i - LKL_SNAP_LEASE_BASE_CPUS + 1) * sizeof(*c);
+				if (a.out_len < end) break;
+				wlr_log(WLR_INFO, "pre-halt: lease cpu=%u owner=%#llx count=%llu sleepers=%llu handoffs=%llu held_ms=%llu cpu_ms=%llu run=%u pid=%d comm=%.*s state=%#x key=%u pc=%#llx caller=%#llx hostop=%#llx,%#llx,%#llx,%#llx,%llu irq=%#llx",
+					i, (unsigned long long)c->owner, (unsigned long long)c->count,
+					(unsigned long long)c->sleepers, (unsigned long long)c->handoffs,
+					(unsigned long long)c->held_ms, (unsigned long long)c->held_cpu_ms,
+					c->holder_run_state, c->cur_pid, 16, c->cur_comm, c->cur_state, c->cur_key,
+					(unsigned long long)c->pc, (unsigned long long)c->caller_pc,
+					(unsigned long long)c->hostop_ph, (unsigned long long)c->hostop_ip,
+					(unsigned long long)c->hostop_a, (unsigned long long)c->hostop_b,
+					(unsigned long long)c->hostop_ms, (unsigned long long)c->irq_flags);
+			}
+		} else
+			wlr_log(WLR_ERROR, "pre-halt: lease --cpus rc=%d out=%u version=%u",
+				rc, a.out_len, lease.lease.version);
+	}
+
+	if (pre_halt_ms() < deadline) {
+		/* A private cursor begins at the ring head, so old guest output cannot
+		 * consume the bounded thread-table forwarding budget. */
+		char text[512];
+		struct lkl_ctl_log_read_args log = {
+			.size = sizeof(log), .buf = text, .buf_len = sizeof(text),
+			.cursor = UINT64_MAX,
+		};
+		int cursor_rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &log);
+		uint64_t cursor = log.cursor;
+		struct lkl_snap_core core = {0};
+		a = (struct lkl_ctl_snapshot_args) {
+			.size = sizeof(a), .kind = LKL_SNAP_CORE, .buf = &core,
+			.buf_len = sizeof(core), .reserved = { LKL_SNAPF_THREADS },
+		};
+		rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
+		wlr_log(rc ? WLR_ERROR : WLR_INFO,
+			"pre-halt: core --threads rc=%d out=%u state=%u live=%u linux_tasks=%u host_threads=%llu parked=%llu waiters=%llu entries=%llu",
+			rc, a.out_len, core.state, core.proc_live, core.linux_user_tasks,
+			(unsigned long long)core.host_nkthread, (unsigned long long)core.host_nparked,
+			(unsigned long long)core.host_nwaiters, (unsigned long long)core.host_entries_open);
+		if (!rc && !cursor_rc)
+			for (unsigned i = 0; i < 128 && pre_halt_ms() < deadline; i++) {
+				log.cursor = cursor;
+				log.out_len = 0;
+				if (ps5wl_core_ctl(LKL_CTL_LOG_READ, &log) ||
+						!log.out_len || log.out_len > sizeof(text) || log.cursor <= cursor)
+					break;
+				cursor = log.cursor;
+				wlr_log(WLR_INFO, "pre-halt: threads %.*s", (int)log.out_len, text);
+			}
+	}
+	wlr_log(WLR_INFO, "pre-halt: capture complete elapsed_ms=%llu",
+		(unsigned long long)(pre_halt_ms() - started));
+	pthread_mutex_lock(&pre_halt.mutex);
+	pre_halt.state = 2;
+	pthread_cond_broadcast(&pre_halt.done);
+	pthread_mutex_unlock(&pre_halt.mutex);
+	return NULL;
+}
+
+void ps5wl_session_pre_halt_capture(void) {
+	struct timespec until;
+	if (clock_gettime(CLOCK_REALTIME, &until))
+		return;
+	until.tv_sec += 5;
+	pthread_mutex_lock(&pre_halt.mutex);
+	if (!pre_halt.state) {
+		pthread_t thread;
+		pre_halt.state = 1;
+		pre_halt.until = until;
+		uint64_t now = pre_halt_ms();
+		pre_halt.deadline_ms = now > UINT64_MAX - 5000 ? UINT64_MAX : now + 5000;
+		int rc = pthread_create(&thread, NULL, pre_halt_capture, NULL);
+		if (rc) {
+			pre_halt.state = 2;
+			wlr_log(WLR_ERROR, "pre-halt: capture thread create rc=%d", rc);
+		} else
+			pthread_detach(thread); /* a stuck core syscall cannot block HALT */
+	}
+	int rc = 0;
+	while (pre_halt.state == 1 && rc == 0)
+		rc = pthread_cond_timedwait(&pre_halt.done, &pre_halt.mutex, &pre_halt.until);
+	pthread_mutex_unlock(&pre_halt.mutex);
+	if (rc)
+		wlr_log(WLR_ERROR, "pre-halt: capture deadline reached rc=%d; proceeding to HALT", rc);
 }
 
 void ps5wl_session_log_poll(void) {
@@ -1433,8 +1627,7 @@ static void *guest_diag_run(void *data) {
 			if (atomic_exchange_explicit(&guest_script_stop_pending, false, memory_order_acq_rel))
 				script_close();
 			if (end_snapshot)
-				session_end_snapshot(end_snapshot == 1 ?
-						"session-end-before-power" : "session-end-before-halt");
+				session_end_snapshot("session-end-before-power");
 			else
 				ps5wl_session_log_poll();
 			ps5wl_session_poll_core_state();
@@ -1583,7 +1776,7 @@ void ps5wl_session_diag_request(void) {
 	pthread_mutex_unlock(&guest_diag.mutex);
 }
 
-static void guest_diag_end_snapshot(unsigned kind) {
+static void guest_diag_end_snapshot(void) {
 	if (pthread_mutex_trylock(&guest_diag.mutex) != 0) {
 		wlr_log(WLR_INFO, "guest-process: end snapshot skipped (diagnostics queue contended)");
 		return;
@@ -1591,11 +1784,11 @@ static void guest_diag_end_snapshot(unsigned kind) {
 	if (!guest_diag.running) {
 		pthread_mutex_unlock(&guest_diag.mutex);
 		/* Host fake: direct session tests intentionally have no worker. */
-		session_end_snapshot(kind == 1 ? "session-end-before-power" : "session-end-before-halt");
+		session_end_snapshot("session-end-before-power");
 		return;
 	}
 	if (!guest_diag.stop && !guest_diag.busy && !guest_diag.pending && !guest_diag.end_snapshot) {
-		guest_diag.end_snapshot = kind;
+		guest_diag.end_snapshot = 1;
 		guest_diag.pending = true;
 		pthread_cond_signal(&guest_diag.ready);
 	} else {
@@ -1885,6 +2078,12 @@ static void fastpath_snapshot_log(const struct lkl_snap_core *core) {
 
 static int ps5_boot(void *ctx) {
 	(void)ctx;
+	/* A new core BOOT gets a fresh capture. Never reuse the static snapshot
+	 * buffers while an earlier, timed-out core control is still running. */
+	pthread_mutex_lock(&pre_halt.mutex);
+	if (pre_halt.state == 2)
+		pre_halt.state = 0;
+	pthread_mutex_unlock(&pre_halt.mutex);
 	ps5wl_runtime_wait_for_log();
 	uint64_t guest_ram_bytes;
 	int rc = ps5wl_session_guest_ram_bytes(ps5wl_donated_mib, &guest_ram_bytes);
@@ -2365,7 +2564,7 @@ static int ps5_power_button(void *ctx) {
 	(void)ctx;
 	if (guest_diag.running) {
 		atomic_store_explicit(&guest_script_stop_pending, true, memory_order_release);
-		guest_diag_end_snapshot(1);
+		guest_diag_end_snapshot();
 	} else {
 		script_close();
 		session_end_snapshot("session-end-before-power");
@@ -2445,9 +2644,11 @@ static int ps5_halt(void *ctx, unsigned timeout_ms) {
 	(void)ctx;
 	wlr_log(WLR_INFO, "session: awaiting watchdog BOOT HALT before orderly HALT");
 	ps5_safety_wait_boot_halt(); /* never exit or release donation during a BOOT worker/watchdog HALT */
-	wlr_log(WLR_INFO, "session: watchdog BOOT HALT finished; queuing pre-HALT diagnostic snapshot");
-	guest_diag_end_snapshot(2);
-	wlr_log(WLR_INFO, "session: pre-HALT snapshot queued/skipped; HALT budget=%u ms", timeout_ms);
+	wlr_log(WLR_INFO, "session: watchdog BOOT HALT finished; capturing pre-HALT diagnostics");
+	if (ps5_safety_grace != NULL)
+		ps5_safety_grace(timeout_ms > UINT_MAX - 8000 ? UINT_MAX : timeout_ms + 8000);
+	ps5wl_session_pre_halt_capture();
+	wlr_log(WLR_INFO, "session: pre-HALT capture attempted; HALT budget=%u ms", timeout_ms);
 	/* A HALT body can consume the entire budget. Retrying with its original
 	 * timeout each time used to turn a bounded syscall into an infinite wait. */
 	if (ps5_safety_grace != NULL)

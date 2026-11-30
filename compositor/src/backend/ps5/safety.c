@@ -237,6 +237,7 @@ static void *watchdog(void *unused) {
      ps5log_emergency_write(abort_msg, sizeof(abort_msg)-1);
      close_video();
      atomic_store_explicit(&armed, false, memory_order_release);
+     ps5wl_session_pre_halt_capture();
      for (unsigned tries = 0;; tries++) {
       int rc = ps5wl_session_halt_boot_once();
       if (rc == 0) {

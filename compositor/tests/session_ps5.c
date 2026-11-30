@@ -99,6 +99,7 @@ static int net_spawn_calls, net_wait_calls, net_pending_waits;
 static int sigbus_log_enabled, sigbus_chunks_sent, login_log_enabled, login_chunks_sent;
 static int console_sent, gpu_stats_messages;
 static int profile_census_calls, profile_ext_calls, profile_perf_calls, profile_top_group;
+static int pre_halt_probe, pre_halt_census_attempts, pre_halt_lease_calls, pre_halt_threads_calls;
 static int core_origin_reads, core_origin_delay, fastpath_lines, disk_fs_logs, disk_fd_logs;
 static uint64_t core_origin_ns;
 static int profile_tail_calls, profile_graphics_tail_calls, profile_trace_calls, profile_trace_waits;
@@ -740,7 +741,27 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 		struct lkl_ctl_snapshot_args *a = args;
 		if (a->size != sizeof(*a) || core_state != LKL_STATE_RUNNING ||
 				a->buf == NULL) return -EINVAL;
+		if (pre_halt_probe && a->kind == LKL_SNAP_CENSUS &&
+				++pre_halt_census_attempts <= 2)
+			return -EBUSY;
+		if (pre_halt_probe && a->kind == LKL_SNAP_LEASE) {
+			struct lkl_snap_lease_with_bind lease = {0};
+			lease.lease.size = sizeof(lease);
+			lease.lease.version = LKL_SNAP_LEASE_VERSION;
+			lease.lease.state = LKL_STATE_RUNNING;
+			lease.lease.ncpus = 1;
+			if (a->buf_len < sizeof(lease)) return -EINVAL;
+			memcpy(a->buf, &lease, sizeof(lease));
+			a->out_len = sizeof(lease);
+			pre_halt_lease_calls++;
+			note("LEASE");
+			return 0;
+		}
 		if (a->kind == LKL_SNAP_CORE) {
+			if (pre_halt_probe && a->reserved[0] == LKL_SNAPF_THREADS) {
+				pre_halt_threads_calls++;
+				note("THREADS");
+			}
 			struct lkl_snap_core core = {
 				.size = sizeof(core), .version = 1,
 				.state = LKL_STATE_RUNNING,
@@ -777,6 +798,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			}
 			memcpy(a->buf, &h, sizeof(h));
 			memcpy((char *)a->buf + sizeof(h), task, sizeof(task));
+			if (pre_halt_probe)
+				note("CENSUS");
 			a->out_len = len;
 			profile_census_calls++;
 			return 0;
@@ -968,6 +991,7 @@ static void reset(void) {
 	script_probes = script_input_events = 0;
 	script_probe_name[0] = 0;
 	profile_census_calls = profile_ext_calls = profile_perf_calls = profile_top_group = 0;
+	pre_halt_probe = pre_halt_census_attempts = pre_halt_lease_calls = pre_halt_threads_calls = 0;
 	core_origin_reads = fastpath_lines = disk_fs_logs = disk_fd_logs = 0;
 	core_origin_delay = 1; /* BOOT can return before kernel_init publishes its origin. */
 	core_origin_ns = 4653000000000ull;
@@ -1202,6 +1226,17 @@ int main(void) {
 	return failures ? 1 : 0;
 #endif
 
+	/* The pre-HALT census is independent of the ordinary tick and gets
+	 * several chances to acquire the guest lease before any HALT attempt. */
+	reset();
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "guest for pre-HALT census starts");
+	pre_halt_probe = 1;
+	ps5wl_session_destroy(s);
+	CHECK(pre_halt_census_attempts == 3 && pre_halt_lease_calls == 1 &&
+			pre_halt_threads_calls == 1 &&
+			strstr(trace, "CENSUS,LEASE,THREADS,HALT(bound),") != NULL,
+		"pre-HALT retries a busy census, captures lease and host threads, then HALTs");
 	/* The core's log ring is drained while HALT is refused (the diagnostics worker is gone during teardown):
 	 * before the first attempt, after every failed attempt and when the attempt budget ends. Each drain polls
 	 * the core state once on the thread that runs HALT, so halt_seq reads S = drain, H = refused HALT, O = HALT 0. */

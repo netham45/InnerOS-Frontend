@@ -27,6 +27,9 @@ void ps5wl_session_diag_request(void);
 void ps5wl_session_final_log_drain(void);
 int ps5wl_session_diag_stop(void);
 void ps5wl_session_diag_cleanup(void);
+/* One-shot independent STATE/census/lease/core-threads capture. Waits at most
+ * five seconds even if the regular diagnostics worker is blocked. */
+void ps5wl_session_pre_halt_capture(void);
 /* The independent watchdog asks the attached app's own vector to halt a
  * stalled BOOT; it retries EBUSY before any donation can be returned. */
 int ps5wl_session_halt_boot_once(void);

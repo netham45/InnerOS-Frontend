@@ -273,7 +273,12 @@ The ops that talk to the core are a table (`src/session.h`):
   fields, mount provenance, selected path and fallback reason appear in
   `host-disk` logs. The guest image and distro settings are unchanged.
   Bounded, read-only guest `dmesg` snapshots of EXT4, journal, recovery and
-  I/O errors run once after BOOT and once before powering off or HALT.
+  I/O errors run after BOOT and before the power button. Before any watchdog
+  or orderly HALT, a separate one-shot capture attempts core STATE (including
+  dead_reason), guest task census (retrying a busy lease), per-CPU lease and
+  core host-thread table, forwarding bounded records as `pre-halt` log lines.
+  HALT proceeds after a five-second capture deadline even if a core control
+  call or the regular diagnostics worker is stuck.
   Optional app-owned RAM donation uses Ps5Mem's `ps5/app/ps5wl_donate.c`, `-Ddonate_mib=N`,
   `-Ddonate_extent_mib=E`, `-Ddonate_c=<file>`. Extents smaller than 1 GiB use
   `LKL_RAM_F_KLEAVES` (write-back 2 MiB arena leaves); physically aligned whole
