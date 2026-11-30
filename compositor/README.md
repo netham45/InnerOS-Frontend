@@ -272,6 +272,9 @@ The ops that talk to the core are a table (`src/session.h`):
   the underlying file read-write. Any mismatch retains `/data`. The compared
   fields, mount provenance, selected path and fallback reason appear in
   `host-disk` logs. The guest image and distro settings are unchanged.
+  The session watches `LKL_CTL_STATE` for guest shutdown. Orderly PID 1 exit
+  requires a core that reports `LKL_STATE_F_PID1_ORDERLY` while still RUNNING;
+  the compositor then issues HALT. Normal diagnostics do not poll `SNAP_CORE`.
   Bounded, read-only guest `dmesg` snapshots of EXT4, journal, recovery and
   I/O errors run after BOOT and before the power button. Before any watchdog
   or orderly HALT, a separate one-shot capture attempts core STATE (including

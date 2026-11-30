@@ -177,7 +177,6 @@ static int trace_pid;
 static bool profile_guest;
 static uint64_t last_trace_ns;
 #endif
-static atomic_bool guest_pid1_exited;
 static atomic_bool core_log_ready;
 static atomic_bool core_log_booted;
 static unsigned xorg_exit_match, sigbus_match, login_match;
@@ -1573,22 +1572,6 @@ static void guest_ledger_follow(void) {
 	}
 }
 
-/* An orderly PID 1 exit doesn't move the sealed core out of RUNNING; only
- * HALT does. Take this sleepable snapshot off the Wayland thread. */
-static void poll_pid1_exit(void) {
-	if (!atomic_load_explicit(&core_log_booted, memory_order_acquire) ||
-			atomic_load_explicit(&guest_pid1_exited, memory_order_relaxed))
-		return;
-	struct lkl_snap_core core = {0};
-	const size_t end = offsetof(struct lkl_snap_core, proc_pid1_exits) + sizeof(core.proc_pid1_exits);
-	struct lkl_ctl_snapshot_args args = {
-		.size = sizeof(args), .kind = LKL_SNAP_CORE, .buf = &core, .buf_len = end,
-	};
-	if (!ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &args) && args.out_len >= end &&
-			core.size >= end && core.proc_pid1_exits)
-		atomic_store_explicit(&guest_pid1_exited, true, memory_order_relaxed);
-}
-
 void ps5wl_session_poll_core_state(void);
 static void *guest_diag_run(void *data) {
 	(void)data;
@@ -1623,7 +1606,6 @@ static void *guest_diag_run(void *data) {
 		if (ledger)
 			guest_ledger_follow();
 		else {
-			poll_pid1_exit();
 			if (atomic_exchange_explicit(&guest_script_stop_pending, false, memory_order_acq_rel))
 				script_close();
 			if (end_snapshot)
@@ -1841,7 +1823,6 @@ static int ps5_attach(void *ctx) {
 	ps5wl_donated_mib = ps5wl_boot_mib = 0;
 	ps5wl_boot_errno = 0;
 	ps5wl_boot_error[0] = '\0';
-	atomic_store_explicit(&guest_pid1_exited, false, memory_order_relaxed);
 	(void)ctx;
 	guest_log_cursor = 0;
 	guest_log_polls = 0;
@@ -2182,8 +2163,6 @@ static int ps5_boot(void *ctx) {
 				return -EPROTO;
 			}
 			if (core.state == LKL_STATE_RUNNING && core.guest_clock_origin_ns) {
-				if (core.proc_pid1_exits)
-					atomic_store_explicit(&guest_pid1_exited, true, memory_order_relaxed);
 				ps5_guest_clock_set_origin(core.guest_clock_origin_ns);
 				fastpath_snapshot_log(&core);
 				wlr_log(WLR_INFO, "session: guest clock origin=%llu ns (host CLOCK_MONOTONIC)",
@@ -2624,7 +2603,8 @@ static int ps5_guest_state(void *ctx) {
 	case LKL_STATE_SEALED:
 		return PS5WL_GUEST_STOPPED;
 	case LKL_STATE_RUNNING:
-		return atomic_load_explicit(&guest_pid1_exited, memory_order_relaxed) ?
+		/* Orderly PID 1 exit leaves the core RUNNING until our HALT. */
+		return (args.flags & LKL_STATE_F_PID1_ORDERLY) ?
 			PS5WL_GUEST_STOPPED : PS5WL_GUEST_RUNNING;
 	default:
 		return PS5WL_GUEST_RUNNING;     /* NONE/BOOTING/RUNNING/HALTING: still something to wait for */

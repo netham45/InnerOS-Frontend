@@ -100,7 +100,8 @@ static int sigbus_log_enabled, sigbus_chunks_sent, login_log_enabled, login_chun
 static int console_sent, gpu_stats_messages;
 static int profile_census_calls, profile_ext_calls, profile_perf_calls, profile_top_group;
 static int pre_halt_probe, pre_halt_census_attempts, pre_halt_lease_calls, pre_halt_threads_calls;
-static int core_origin_reads, core_origin_delay, fastpath_lines, disk_fs_logs, disk_fd_logs;
+static atomic_int core_origin_reads;
+static int core_origin_delay, fastpath_lines, disk_fs_logs, disk_fd_logs;
 static uint64_t core_origin_ns;
 static int profile_tail_calls, profile_graphics_tail_calls, profile_trace_calls, profile_trace_waits;
 static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
@@ -765,7 +766,6 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			struct lkl_snap_core core = {
 				.size = sizeof(core), .version = 1,
 				.state = LKL_STATE_RUNNING,
-				.proc_pid1_exits = atomic_load(&pid1_exited),
 				.boot_flags = LKL_BOOT_F_MOUNT_ROOT | LKL_BOOT_F_EARLY_MOUNTS |
 					LKL_BOOT_F_PAD_INPUT | LKL_BOOT_F_FASTIDENT |
 					LKL_BOOT_F_FASTCALL | LKL_BOOT_F_FASTFUTEX,
@@ -776,7 +776,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			if (a->buf_len == sizeof(core) && core_origin_delay) core_origin_delay--;
 			memcpy(a->buf, &core, a->buf_len < sizeof(core) ? a->buf_len : sizeof(core));
 			a->out_len = sizeof(core);
-			core_origin_reads++;
+			if (!a->reserved[0])
+				++core_origin_reads;
 			return 0;
 		}
 		if (a->kind == LKL_SNAP_CENSUS) {
@@ -935,6 +936,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 		halt_seq_add('S');
 		if (power_seen && core_state == LKL_STATE_RUNNING && ++polls >= stop_after_polls) core_state = LKL_STATE_HALTED;   /* the guest's own poweroff */
 		a->state = core_state;
+		a->flags = atomic_load(&pid1_exited) ? LKL_STATE_F_PID1_ORDERLY : 0;
 		return 0;
 	}
 	case LKL_CTL_HALT: {
@@ -1111,8 +1113,14 @@ int main(void) {
 		ps5wl_donated_mib == 3072 && ps5wl_boot_mib == 2944 &&
 		donated_flags == LKL_RAM_F_DMAP && donated_runs == 3, "runtime BOOT/donation capture");
 	ps5wl_session_log_booted();
+	CHECK(ops->guest_state(ops->ctx) == PS5WL_GUEST_RUNNING, "live PID 1 keeps the guest running");
+	/* Exercise the regular diagnostics worker before setting the exit flag.
+	 * The drain waits for its tick, rather than assuming the worker ran. */
+	const int origin_reads = core_origin_reads;
+	ps5wl_session_final_log_drain();
+	CHECK(core_origin_reads == origin_reads, "runtime diagnostics never request SNAP_CORE");
+	/* Orderly PID 1 exit is reported in STATE even while the core is RUNNING. */
 	atomic_store(&pid1_exited, true);
-	/* Real sealed ABI behavior: the core remains RUNNING until HALT. */
 	ps5wl_session_watch(s);
 	/* Completion fd wakeups can return immediately, so use elapsed time
 	 * rather than a number of dispatches for the test deadline. */
@@ -1124,6 +1132,7 @@ int main(void) {
 	}
 	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED && !power_seen,
 		"PID 1 exit under RUNNING triggers HALT without KEY_POWER");
+	CHECK(core_origin_reads == origin_reads, "PID 1 exit detection never requests SNAP_CORE");
 	ps5wl_session_destroy(s);
 	ps5wl_session_diag_cleanup();
 
