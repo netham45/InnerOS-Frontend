@@ -9,11 +9,16 @@
 #include "pad_events.h"
 #include "keyboard_state.h"
 #include "ps5log.h"
+#ifdef __FreeBSD__
+#include "thread_priority.h"
+#endif
 #if PS5WL_PROFILE
 #include "thread_profile.h"
 #endif
 #include "power.h"
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +52,7 @@ struct input_snap {
 struct ps5_input {
  struct wlr_backend *backend;
  struct wl_display *display;
- struct wl_event_source *timer;
+ struct wl_event_source *source;
  struct wlr_keyboard keyboard, pad_keyboard;
  struct wlr_pointer mouse, pad_pointer;
  int keyboard_fd, mouse_fd, pad_fd, user;
@@ -64,6 +69,7 @@ struct ps5_input {
 #if PS5WL_INPUT_THREAD
  pthread_t thread;
  pthread_mutex_t mu;
+ int ready[2];                    /* one byte while shared holds an unread snapshot */
  pthread_cond_t exited;
  bool stop, thread_started, thread_exited;
  struct input_snap shared;       /* accumulated by the reader since the loop last consumed it */
@@ -303,6 +309,9 @@ static void snap_merge(struct input_snap *acc, const struct input_snap *n) {
 static void *reader_main(void *arg) {
  struct ps5_input *in = arg;
  ps5_safety_thread_stack(4);
+#ifdef __FreeBSD__
+ ps5_ui_thread_priority("input");
+#endif
  for (;;) {
   struct input_snap snap;
   pthread_mutex_lock(&in->mu);
@@ -311,8 +320,16 @@ static void *reader_main(void *arg) {
   if (stop) break;
   sample_devices(in, &snap);          /* the only place an SDK call can block */
   pthread_mutex_lock(&in->mu);
+  int wake_error = 0;
+  if (!in->shared.valid) {
+   const char ready = 1;
+   ssize_t n;
+   do n = write(in->ready[1], &ready, sizeof(ready)); while (n < 0 && errno == EINTR);
+   if (n < 0) wake_error = errno;
+  }
   snap_merge(&in->shared, &snap);
   pthread_mutex_unlock(&in->mu);
+  if (wake_error) ps5log("input reader wake failed errno=%d", wake_error);
   const struct timespec pause = { .tv_nsec = 4000000 };
   nanosleep(&pause, NULL);
  }
@@ -446,22 +463,44 @@ done: ;
  gpud_profile_report(&in->input_profile, profile_end.wall_ns, 0);
 #endif
 }
+void ps5_input_dispatch_pending(struct ps5_input *in) {
+#if PS5WL_INPUT_THREAD
+ PS5_SAFETY_MARK_CALLBACK("ps5_input_poll");
+ pthread_mutex_lock(&in->mu);
+ if (!in->shared.valid) {
+  pthread_mutex_unlock(&in->mu);
+  return;
+ }
+ /* Consuming before composition and consuming on fd readiness are the
+  * same operation. Clear the wake while holding the publication lock so
+  * we can never drain a later sample's wake. */
+ char ready;
+ while (read(in->ready[0], &ready, sizeof(ready)) < 0 && errno == EINTR) {}
+ struct input_snap snap = in->shared;
+ memset(&in->shared, 0, sizeof(in->shared));
+ pthread_mutex_unlock(&in->mu);
+ apply_snapshot(in, &snap);
+#else
+ (void)in;
+#endif
+}
+#if PS5WL_INPUT_THREAD
+static int input_ready(int fd, uint32_t mask, void *data) {
+ (void)fd; (void)mask;
+ ps5_input_dispatch_pending(data);
+ return 0;
+}
+#else
 static int poll_input(void *data) {
  PS5_SAFETY_MARK_CALLBACK("ps5_input_poll");
  struct ps5_input *in = data;
  struct input_snap snap;
-#if PS5WL_INPUT_THREAD
- pthread_mutex_lock(&in->mu);
- snap = in->shared;
- memset(&in->shared, 0, sizeof(in->shared));
- pthread_mutex_unlock(&in->mu);
-#else
  sample_devices(in, &snap);
-#endif
  if (snap.valid) apply_snapshot(in, &snap);
- wl_event_source_timer_update(in->timer, 4);
+ wl_event_source_timer_update(in->source, 4);
  return 0;
 }
+#endif
 struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_display *display) {
  struct ps5_input *in = calloc(1, sizeof(*in)); if (!in) return NULL;
  in->backend = backend; in->display = display;
@@ -485,11 +524,22 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
  wlr_keyboard_init(&in->pad_keyboard, &keyboard_impl, "PS5 DualSense keys");
  wlr_pointer_init(&in->mouse, &pointer_impl, "PS5 USB/Bluetooth mouse");
  wlr_pointer_init(&in->pad_pointer, &pointer_impl, "PS5 DualSense pointer");
- in->timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), poll_input, in);
+ struct wl_event_loop *loop = wl_display_get_event_loop(display);
 #if PS5WL_INPUT_THREAD
  pthread_mutex_init(&in->mu, NULL); pthread_cond_init(&in->exited, NULL);
+ in->ready[0] = in->ready[1] = -1;
+ if (pipe(in->ready)) { ps5_input_destroy(in); return NULL; }
+ for (unsigned i = 0; i < 2; ++i)
+  if (fcntl(in->ready[i], F_SETFL, O_NONBLOCK) < 0 ||
+      fcntl(in->ready[i], F_SETFD, FD_CLOEXEC) < 0) {
+   ps5_input_destroy(in);
+   return NULL;
+  }
+ in->source = wl_event_loop_add_fd(loop, in->ready[0], WL_EVENT_READABLE, input_ready, in);
+#else
+ in->source = wl_event_loop_add_timer(loop, poll_input, in);
 #endif
- if (!in->timer) { ps5_input_destroy(in); return NULL; }
+ if (!in->source) { ps5_input_destroy(in); return NULL; }
  return in;
 }
 void ps5_input_start(struct ps5_input *in) {
@@ -497,16 +547,17 @@ void ps5_input_start(struct ps5_input *in) {
  wl_signal_emit_mutable(&in->backend->events.new_input, &in->pad_keyboard.base);
  wl_signal_emit_mutable(&in->backend->events.new_input, &in->mouse.base);
  wl_signal_emit_mutable(&in->backend->events.new_input, &in->pad_pointer.base);
- ps5log("input enumerated keyboard mouse DualSense-keyboard DualSense-pointer poll=250Hz");
+ ps5log("input enumerated keyboard mouse DualSense-keyboard DualSense-pointer sample=250Hz");
 #if PS5WL_INPUT_THREAD
  if (pthread_create(&in->thread, NULL, reader_main, in)) ps5log("input reader thread failed: SDK input unavailable");
  else { in->thread_started = true; pthread_detach(in->thread); ps5log("input reader thread started (SDK HID calls off the main loop)"); }
+#else
+ wl_event_source_timer_update(in->source, 4);
 #endif
- wl_event_source_timer_update(in->timer, 4);
 }
 void ps5_input_destroy(struct ps5_input *in) {
  if (!in) return;
- if (in->timer) wl_event_source_remove(in->timer);
+ if (in->source) wl_event_source_remove(in->source);
 #if PS5WL_INPUT_THREAD
  if (in->thread_started) {
   /* Never wait on a blocked SDK call: give the reader a second to notice the stop flag, otherwise leave it (and the
@@ -519,6 +570,10 @@ void ps5_input_destroy(struct ps5_input *in) {
   pthread_mutex_unlock(&in->mu);
   if (!exited) { ps5log("input reader thread blocked in an SDK call at shutdown; leaving it"); return; }
  }
+ for (unsigned i = 0; i < 2; ++i)
+  if (in->ready[i] >= 0) close(in->ready[i]);
+ pthread_cond_destroy(&in->exited);
+ pthread_mutex_destroy(&in->mu);
 #endif
  if (in->keyboard_fd >= 0) sceKeyboardClose(in->keyboard_fd);
  if (in->mouse_fd >= 0) sceMouseClose(in->mouse_fd);

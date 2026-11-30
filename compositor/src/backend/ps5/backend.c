@@ -17,6 +17,7 @@
 #include "flip_pacing.h"
 #include "display_pipe.h"
 #include "render_wait.h"
+#include "thread_priority.h"
 #include <drm_fourcc.h>
 #include <sys/event.h>
 #include "tiling.h"
@@ -339,6 +340,7 @@ struct flip_message { struct timespec when; int error; };
 static void *flip_thread(void *data) {
  struct ps5_backend *b = data;
  if (ps5_safety_thread_stack(1)) { ps5log("flip thread sigaltstack failed errno=%d", errno); return NULL; }
+ ps5_ui_thread_priority("videoout-flip");
 #if PS5WL_PROFILE
  struct gpud_profile profile;
  static const char *const reasons[] = { "videoout-wait", "flip-pipe", "other" };
@@ -619,12 +621,17 @@ bool ps5_backend_render_done_pending(struct wlr_backend *base) {
  struct ps5_backend *b = wl_container_of(base, b, base);
  return b->done_outstanding;
 }
+void ps5_backend_dispatch_input(struct wlr_backend *base) {
+ struct ps5_backend *b = wl_container_of(base, b, base);
+ if (b->input) ps5_input_dispatch_pending(b->input);
+}
 static bool render_wait_fn(void *ctx, uint64_t point, uint64_t timeout_ns) {
  struct ps5_backend *b = ctx;
  return wlr_vk_renderer_host_wait(b->renderer, point, timeout_ns);
 }
 static void render_thread_init(void) {
  if (ps5_safety_thread_stack(5)) ps5log("render wait thread sigaltstack failed errno=%d", errno);
+ ps5_ui_thread_priority("render-wait");
 }
 static void backend_destroy(struct wlr_backend *base) {
  PS5_SAFETY_MARK_CALLBACK("videoout_backend_destroy");

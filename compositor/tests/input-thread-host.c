@@ -7,6 +7,7 @@
  *  - shutdown with a stuck SDK call neither hangs nor frees memory under the reader (destroy returns within ~1.5 s). */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -23,6 +24,46 @@
 #include <wlr/types/wlr_pointer.h>
 #include "ps5.h"
 #include "pad_events.h"
+
+static int test_policy, test_priority, priority_reads, priority_sets;
+static int test_getschedparam(pthread_t self, int *policy, struct sched_param *param) {
+	(void)self;
+	priority_reads++;
+	*policy = test_policy;
+	param->sched_priority = test_priority;
+	return 0;
+}
+static int test_setschedparam(pthread_t self, int policy, const struct sched_param *param) {
+	(void)self;
+	priority_sets++;
+	test_policy = policy;
+	test_priority = param->sched_priority;
+	return 0;
+}
+#define pthread_getschedparam test_getschedparam
+#define pthread_setschedparam test_setschedparam
+#include "thread_priority.h"
+#undef pthread_setschedparam
+#undef pthread_getschedparam
+
+static void test_priority_floor(void) {
+	test_policy = SCHED_FIFO;
+	test_priority = 700;
+	ps5_ui_thread_priority("test");
+	assert(priority_reads == 1 && priority_sets == 0);
+	test_policy = SCHED_RR;
+	test_priority = 705;
+	ps5_ui_thread_priority("test");
+	assert(priority_reads == 2 && priority_sets == 0);
+	test_policy = SCHED_FIFO;
+	test_priority = 740;
+	ps5_ui_thread_priority("test");
+	assert(priority_reads == 4 && priority_sets == 1 && test_policy == SCHED_RR && test_priority == 705);
+	test_policy = SCHED_OTHER;
+	test_priority = 740;
+	ps5_ui_thread_priority("test");
+	assert(priority_reads == 5 && priority_sets == 1);
+}
 
 void ps5log(const char *fmt, ...) { (void)fmt; }
 struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (struct ps5_safety_marker){phase, 0}; }
@@ -112,6 +153,7 @@ static void run_loop_ms(struct wl_display *display, int ms) {
 }
 
 int main(void) {
+	test_priority_floor();
 	struct wl_display *display = wl_display_create();
 	struct wlr_backend backend; memset(&backend, 0, sizeof(backend));
 	wl_signal_init(&backend.events.new_input); wl_signal_init(&backend.events.destroy);
@@ -120,8 +162,23 @@ int main(void) {
 	ps5_input_set_hooks(&hooks);
 	struct ps5_input *input = ps5_input_create(&backend, display);
 	assert(input);
-	tick_src = wl_event_loop_add_timer(wl_display_get_event_loop(display), on_tick, NULL);
+	struct wl_event_loop *loop = wl_display_get_event_loop(display);
+	struct pollfd pfd = {wl_event_loop_get_fd(loop), POLLIN, 0};
+	feed(7, -3);
 	ps5_input_start(input);
+	/* No poll timer: the SDK sample itself makes the loop readable. A
+	 * frame that gets there first consumes the same snapshot, exactly once. */
+	assert(poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN));
+	ps5_input_dispatch_pending(input);
+	assert(got_x == 7 && got_y == -3 && motions == 1);
+	assert(wl_event_loop_dispatch(loop, 0) == 0);
+	assert(got_x == 7 && got_y == -3 && motions == 1);
+	feed(2, 5);
+	run_loop_ms(display, 100);
+	assert(got_x == 9 && got_y == 2 && motions == 2);
+	got_x = got_y = 0;
+
+	tick_src = wl_event_loop_add_timer(loop, on_tick, NULL);
 	wl_event_source_timer_update(tick_src, 4);
 	run_loop_ms(display, 100);
 

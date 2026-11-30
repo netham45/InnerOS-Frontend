@@ -226,6 +226,17 @@ in the import library. This replaces the unsuccessful sysmodule/plain-dlsym
 path. The ABI declarations follow upstream SDL and prospero-win. Actual module
 import readiness, initialization results, device handles and real events are
 logged, not inferred from device enumeration.
+The SDK reader samples at up to 250 Hz and publishes a coalesced snapshot with
+a one-byte fd wake. The Wayland thread handles it without a second polling
+timer, and takes any already-published snapshot before building an output
+frame. The reader never holds the publication lock while calling the SDK,
+and the loop releases it before routing input. The reader, Wayland dispatch,
+render and flip waiters log their Sony scheduling class/priority at startup.
+A recognized Sony RT thread at a priority worse than 705 moves to RR/705
+and logs readback. Priority 700 is unchanged; RR/705 is behind the Sony
+service band at 700 and ahead of the guest band at 711 and worse. The waiters
+block between work; the compositor does not add a busy loop or change CPU
+affinity.
 
 `capture.c` serves a raw PNG on TCP 9531 when a host connects. It reads the
 completed tiled scanout back into RGB, not a pre-composition client buffer.

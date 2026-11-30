@@ -68,6 +68,7 @@
 #include "backend/ps5/zc_scanout.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/display_pipe.h"
+#include "backend/ps5/thread_priority.h"
 #include <drm_fourcc.h>
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
@@ -1464,6 +1465,10 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	 * generally at the output's refresh rate (e.g. 60Hz). */
 	struct tinywl_output *output = wl_container_of(listener, output, frame);
 	struct wlr_scene *scene = output->server->scene;
+#ifdef PS5WL_PS5
+	/* A flip or idle frame can dispatch before the sampled input's fd. */
+	ps5_backend_dispatch_input(output->server->backend);
+#endif
 
 	struct wlr_scene_output *scene_output = wlr_scene_get_scene_output(
 		scene, output->wlr_output);
@@ -2841,6 +2846,7 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	wlr_log(WLR_INFO, "Running Wayland compositor on WAYLAND_DISPLAY=%s",
 			socket);
 #ifdef PS5WL_PS5
+	ps5_ui_thread_priority("wayland-dispatch");
 	ps5log("wl_display_run begin");
 	struct ps5_safety_marker eventloop_marker = ps5_safety_marker_enter("wl_display_dispatch");
 #endif
