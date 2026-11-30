@@ -1,0 +1,58 @@
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -888,8 +888,16 @@
+       ctx->swapchain = NULL;
+    }
+ 
+-   if (screen->device_lost)
++   if (screen->device_lost) {
++      /* This batch is never handed to submit_queue(), the only place that clears usage.unflushed and broadcasts usage.flush.  Anything waiting for it
++       * (zink_batch_usage_unflushed_wait: a glReadPixels of a resource this batch used, from the same or another context) would sleep for ever; on the PS5 that
++       * was the gpud worker holding virgl_lock for 15 minutes after "zink: DEVICE LOST!" (A3).  Nothing will ever run on it: mark it flushed and wake the waiters. */
++      mtx_lock(&bs->usage.mtx);
++      bs->usage.unflushed = false;
++      cnd_broadcast(&bs->usage.flush);
++      mtx_unlock(&bs->usage.mtx);
+       return;
++   }
+ 
+    if (ctx->tc) {
+       set_foreach(&bs->active_queries, entry)
+@@ -1202,6 +1210,9 @@
+    /* this batch state was already completed and reset */
+    if (zink_batch_submit_count_diff(u->submit_count, submit_count) > 1)
+       return true;
++   /* a lost device never runs the batch: there is nothing to wait for (every other wait of zink answers "done" once screen->device_lost is set) */
++   if (zink_screen(ctx->base.screen)->device_lost)
++      return false;
+    if (zink_batch_usage_is_unflushed(u)) {
+       if (likely(u == &ctx->bs->usage)) {
+          ctx->base.flush(&ctx->base, NULL, PIPE_FLUSH_HINT_FINISH);
+@@ -1211,11 +1222,25 @@
+          if (trywait) {
+             struct timespec ts = {0, 10000};
+             cnd_timedwait(&u->flush, &u->mtx, &ts);
+-         } else
+-            cnd_wait(&u->flush, &u->mtx);
++         } else {
++            /* wait for submit_queue()'s broadcast, but never for ever: re-check every 100 ms whether the batch got flushed or the device was lost (the broadcast is not
++             * done under u->mtx, so it can also fall between the unflushed test and the wait; and a device lost by ANOTHER context's submit wakes nobody here) */
++            while (u->unflushed && !zink_screen(ctx->base.screen)->device_lost) {
++               struct timespec ts;
++               clock_gettime(CLOCK_REALTIME, &ts);
++               ts.tv_nsec += 100 * 1000 * 1000;
++               if (ts.tv_nsec >= 1000000000) {
++                  ts.tv_sec++;
++                  ts.tv_nsec -= 1000000000;
++               }
++               cnd_timedwait(&u->flush, &u->mtx, &ts);
++            }
++         }
+          mtx_unlock(&u->mtx);
+       }
+    }
++   if (zink_screen(ctx->base.screen)->device_lost)
++      return false;
+    return !u->unflushed;
+ }
+ 

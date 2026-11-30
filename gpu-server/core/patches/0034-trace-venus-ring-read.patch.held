@@ -1,0 +1,24 @@
+From: ps5wl contributors
+Subject: [PATCH] vkr: capture guest ring bytes at the actual decoder read
+
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -10,6 +10,7 @@
+ #include <time.h>
+ #ifdef PS5WL_PS5
+ #include <pthread.h>
++#include "ps5wl_gpu_trace_writer.h"
+ #endif
+ 
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+@@ -325,5 +326,10 @@
+ 
+          const uint32_t ring_head = ring->buffer.cur;
+          vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
++#ifdef PS5WL_PS5
++         /* Record exactly the bytes the renderer will decode, not the guest's mutable ring. */
++         (void)ps5wl_gpu_trace_venus_ring_emit(ctx->ctx_id, ring->id,
++                                               ring_head, ring->cmd, cmd_size);
++#endif
+ 
+ #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE

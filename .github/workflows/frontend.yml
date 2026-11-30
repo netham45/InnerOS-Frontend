@@ -33,7 +33,7 @@ env:
 
 jobs:
   deps:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, local-ubuntu]
     timeout-minutes: 60
     outputs:
       cache-key: ${{ steps.dependencies.outputs.cache-primary-key }}
