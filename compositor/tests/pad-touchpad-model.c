@@ -1,4 +1,4 @@
-/* DualSense touchpad -> guest "LKL virtio touchpad" (two MT slots, native pad
+/* DualSense touchpad -> guest "InnerOS Touchpad" (two MT slots, native pad
  * coordinates 0..1919 x 0..1079, BTN_TOUCH / TOOL_FINGER / TOOL_DOUBLETAP,
  * ABS_X/Y primary pointer, BTN_LEFT = pad press) as the guest's evdev core
  * reconstructs it: the events of every returned batch (the core appends
