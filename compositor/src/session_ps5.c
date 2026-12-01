@@ -362,7 +362,19 @@ static void failed_units_diag_start(void) {
 		"printf 'guest-network-devices\\n'; "
 		"nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status "
 		"2>&1 | /usr/bin/head -n 12; "
-		"ip -br addr 2>&1 | /usr/bin/head -n 12\0";
+		"ip -br addr 2>&1 | /usr/bin/head -n 12; "
+		"printf 'guest-network-connection\\n'; "
+		"nmcli -t -f ipv4.method,ipv4.may-fail,ipv6.method,ipv6.may-fail "
+		"connection show 'Wired connection 1' 2>&1 | /usr/bin/head -n 12; "
+		"for sample in 1 2; do "
+		"printf 'guest-network-sample %s\\n' \"$sample\"; "
+		"nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,"
+		"IP4.GATEWAY,IP6.ADDRESS device show eth0 "
+		"2>&1 | /usr/bin/head -n 20; "
+		"ip -4 -br addr show dev eth0 2>&1 | /usr/bin/head -n 4; "
+		"ip -4 route show dev eth0 2>&1 | /usr/bin/head -n 8; "
+		"if [ \"$sample\" -eq 1 ]; then /usr/bin/sleep 8; fi; "
+		"done\0";
 	struct lkl_ctl_spawn_args a = {
 		.size = sizeof(a), .flags = LKL_SPAWN_F_CONSOLE,
 		.path = "/usr/bin/timeout", .argv_buf = argv,

@@ -496,6 +496,12 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					!strstr(command, "/boot/loader.1/entries") ||
 					!strstr(command, "guest-network-devices") ||
 					!strstr(command, "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION") ||
+					!strstr(command, "guest-network-connection") ||
+					!strstr(command, "ipv4.method,ipv4.may-fail,ipv6.method,ipv6.may-fail") ||
+					!strstr(command, "guest-network-sample %s") ||
+					!strstr(command, "IP4.ADDRESS,") ||
+					!strstr(command, "ip -4 route show dev eth0") ||
+					!strstr(command, "if [ \"$sample\" -eq 1 ]; then /usr/bin/sleep 8; fi") ||
 					strstr(command, "systemctl stop") ||
 					strstr(command, "systemctl mask"))
 				return -EINVAL;
