@@ -1,0 +1,193 @@
+--- a/src/gallium/drivers/zink/zink_device_info.py
++++ b/src/gallium/drivers/zink/zink_device_info.py
+@@ -28,6 +28,7 @@ from mako.lookup import TemplateLookup
+ from os import path
+ from zink_extensions import Extension,ExtensionRegistry,Version
+ import sys
++from xml.etree import ElementTree
+ 
+ # constructor: 
+ #     Extension(name, alias="", required=False, properties=False, features=False, conditions=None, guard=False)
+@@ -483,6 +484,13 @@ zink_verify_device_extensions(struct zink_screen *screen);
+    %endif
+ %endfor
+ 
++#ifdef PS5WL_GPU_TIMELINE
++%for cmd in commands:
++#define ZINK_TRACE_SCR_${cmd}(...) ZINK_API_CALL(VKSCR_RAW(${cmd}), "vk${cmd}", __VA_ARGS__)
++#define ZINK_TRACE_CTX_${cmd}(...) ZINK_API_CALL(VKCTX_RAW(${cmd}), "vk${cmd}", __VA_ARGS__)
++%endfor
++#endif
++
+ #endif
+ """
+ 
+@@ -1005,8 +1013,11 @@ if __name__ == "__main__":
+     lookup = TemplateLookup()
+     lookup.put_string("helpers", include_template)
+ 
++    commands = sorted({name[2:] for cmd in ElementTree.parse(vkxml_path).findall("./commands/command")
++                       if (name := (cmd.get("name") or cmd.findtext("proto/name", ""))).startswith("vk")})
+     with open(header_path, "w", encoding='utf-8') as header_file:
+-        header = Template(header_code, lookup=lookup).render(extensions=extensions, versions=versions, registry=registry).strip()
++        header = Template(header_code, lookup=lookup).render(extensions=extensions, versions=versions,
++                                                           registry=registry, commands=commands).strip()
+         header = replace_code(header, replacement)
+         print(header, file=header_file)
+ 
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -106,8 +106,47 @@
+ #define ZINK_CONTEXT_COPY_ONLY (1<<30)
+ 
+ /* convenience macros for accessing dispatch table functions */
+-#define VKCTX(fn) zink_screen(ctx->base.screen)->vk.fn
+-#define VKSCR(fn) screen->vk.fn
++#define VKCTX_RAW(fn) zink_screen(ctx->base.screen)->vk.fn
++#define VKSCR_RAW(fn) screen->vk.fn
++#ifdef PS5WL_GPU_TIMELINE
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef uint64_t (*zink_api_trace_begin)(void);
++typedef void (*zink_api_trace_end)(uint64_t, const char *);
++extern zink_api_trace_begin zink_api_timeline_begin;
++extern zink_api_trace_end zink_api_timeline_end;
++__attribute__((visibility("default"))) void
++ps5wl_zink_api_timeline(zink_api_trace_begin begin, zink_api_trace_end end);
++#ifdef __cplusplus
++}
++#endif
++
++struct zink_api_scope {
++   uint64_t start;
++   const char *name;
++};
++
++static inline void
++zink_api_end(struct zink_api_scope *scope)
++{
++   if (scope->start)
++      __atomic_load_n(&zink_api_timeline_end, __ATOMIC_RELAXED)(scope->start, scope->name);
++}
++
++/* A GNU statement expression preserves the type of the underlying call,
++ * including void, and cleanup ends the scope after its result has been saved. */
++#define ZINK_API_CALL(fn, name, ...) ({                                 \
++   zink_api_trace_begin _trace_begin = __atomic_load_n(&zink_api_timeline_begin, __ATOMIC_ACQUIRE); \
++   struct zink_api_scope _trace __attribute__((cleanup(zink_api_end))) = { _trace_begin ? _trace_begin() : 0, name }; \
++   (fn)(__VA_ARGS__);                                                    \
++})
++#define VKCTX(fn) ZINK_TRACE_CTX_##fn
++#define VKSCR(fn) ZINK_TRACE_SCR_##fn
++#else
++#define VKCTX(fn) VKCTX_RAW(fn)
++#define VKSCR(fn) VKSCR_RAW(fn)
++#endif
+ 
+ enum zink_pipeline_idx {
+    ZINK_PIPELINE_GFX,
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -112,6 +112,18 @@ ps5wl_zink_submit_trace(zink_submit_trace_sink sink, void *cookie)
+ }
+ #endif
+ 
++#ifdef PS5WL_GPU_TIMELINE
++zink_api_trace_begin zink_api_timeline_begin;
++zink_api_trace_end zink_api_timeline_end;
++
++void
++ps5wl_zink_api_timeline(zink_api_trace_begin begin, zink_api_trace_end end)
++{
++   __atomic_store_n(&zink_api_timeline_end, end, __ATOMIC_RELAXED);
++   __atomic_store_n(&zink_api_timeline_begin, begin, __ATOMIC_RELEASE);
++}
++#endif
++
+ static const struct debug_named_value
+ zink_debug_options[] = {
+    { "nir", ZINK_DEBUG_NIR, "Dump NIR during program compile" },
+@@ -1452,5 +1464,5 @@
+       }
+ 
+-      if (VKSCR(GetPhysicalDeviceImageFormatProperties2)) {
++      if (VKSCR_RAW(GetPhysicalDeviceImageFormatProperties2)) {
+          ret = VKSCR(GetPhysicalDeviceImageFormatProperties2)(screen->pdev, &info, &props2);
+          /* this is using VK_IMAGE_CREATE_EXTENDED_USAGE_BIT and can't be validated */
+@@ -2210,5 +2222,5 @@
+    if (!format)
+       return;
+-   if (VKSCR(GetPhysicalDeviceFormatProperties2)) {
++   if (VKSCR_RAW(GetPhysicalDeviceFormatProperties2)) {
+       VkFormatProperties2 props = {0};
+       props.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+@@ -2627,5 +2639,5 @@
+    struct zink_screen *screen = zink_screen(pscreen);
+    memset(info, 0, sizeof(struct pipe_memory_info));
+-   if (screen->info.have_EXT_memory_budget && VKSCR(GetPhysicalDeviceMemoryProperties2)) {
++   if (screen->info.have_EXT_memory_budget && VKSCR_RAW(GetPhysicalDeviceMemoryProperties2)) {
+       VkPhysicalDeviceMemoryProperties2 mem = {0};
+       mem.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -365,6 +365,6 @@
+    bool optimalDeviceAccess = true;
+    assert(modifier == DRM_FORMAT_MOD_INVALID ||
+-          (VKSCR(GetPhysicalDeviceImageFormatProperties2) && screen->info.have_EXT_image_drm_format_modifier));
+-   if (VKSCR(GetPhysicalDeviceImageFormatProperties2)) {
++          (VKSCR_RAW(GetPhysicalDeviceImageFormatProperties2) && screen->info.have_EXT_image_drm_format_modifier));
++   if (VKSCR_RAW(GetPhysicalDeviceImageFormatProperties2)) {
+       VkImageFormatProperties2 props2;
+       props2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+@@ -934,5 +934,5 @@
+ {
+    bool need_dedicated = false;
+-   if (VKSCR(GetImageMemoryRequirements2)) {
++   if (VKSCR_RAW(GetImageMemoryRequirements2)) {
+       VkMemoryRequirements2 req2;
+       req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+@@ -1363,5 +1363,5 @@
+                                      VkExternalMemoryProperties *external_props)
+ {
+-   if (!VKSCR(GetPhysicalDeviceImageFormatProperties2))
++   if (!VKSCR_RAW(GetPhysicalDeviceImageFormatProperties2))
+       return false;
+  
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -572,5 +572,5 @@
+ 
+ #if HAVE_RENDERDOC_INTEGRATION
+-   if (VKCTX(CmdInsertDebugUtilsLabelEXT) && screen->renderdoc_api) {
++   if (VKCTX_RAW(CmdInsertDebugUtilsLabelEXT) && screen->renderdoc_api) {
+       VkDebugUtilsLabelEXT capture_label;
+       /* Magic fallback which lets us bridge the Wine barrier over to Linux RenderDoc. */
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -69,5 +69,5 @@
+    supp.pNext = NULL;
+    supp.supported = VK_FALSE;
+-   if (VKSCR(GetDescriptorSetLayoutSupport)) {
++   if (VKSCR_RAW(GetDescriptorSetLayoutSupport)) {
+       VKSCR(GetDescriptorSetLayoutSupport)(screen->dev, &dcslci, &supp);
+       if (supp.supported == VK_FALSE) {
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -5808,5 +5808,5 @@
+       { 0 }
+    };
+-   screen->vk.CmdInsertDebugUtilsLabelEXT(ctx->bs->cmdbuf, &label);
++   VKSCR(CmdInsertDebugUtilsLabelEXT)(ctx->bs->cmdbuf, &label);
+    free(temp);
+ }
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -82,6 +82,7 @@
+ 		dlclose;
+ 		mmap;
+ 		ps5wl_zink_submit_trace*;
++		ps5wl_zink_api_timeline*;
+ 	local:
+ 		*;
+ };

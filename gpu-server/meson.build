@@ -34,6 +34,13 @@ conf.set('HAVE_STRUCT_TIMESPEC', 1)
 conf.set('PACKAGE_VERSION', '"0.1"')
 conf.set('UTIL_ARCH_LITTLE_ENDIAN', host_machine.endian() == 'little' ? 1 : 0)
 conf.set('UTIL_ARCH_BIG_ENDIAN', host_machine.endian() == 'big' ? 1 : 0)
+if get_option('gpu_timeline')
+  if not meson.is_cross_build() or not get_option('virgl_gl')
+    error('gpu_timeline needs the PS5 EGL/virgl build')
+  endif
+  conf.set('ENABLE_TRACING', 'TRACE_WITH_STDERR')
+  add_project_arguments('-DPS5WL_GPU_TIMELINE=1', language: 'c')
+endif
 if get_option('virgl_gl')
   conf.set('ENABLE_EGL', 1)
   conf.set('HAVE_EPOXY_EGL_H', 1)
@@ -83,6 +90,10 @@ if meson.is_cross_build()
     add_project_arguments('-DPS5WL_PROFILE=1', language: 'c')
   endif
   sources += '../common/ps5log/ps5log.c'
+endif
+if get_option('gpu_timeline')
+  sources += 'core/gpu_timeline.c'
+  deps += dependency('zlib', static: true)
 endif
 if get_option('inplace_test')
   add_project_arguments('-DPS5WL_GPUD_INPLACE_TEST=1', language: 'c')
@@ -145,6 +156,9 @@ pkg = import('pkgconfig')
 private_requires = []
 if get_option('virgl_gl')
   private_requires += ['epoxy', 'egl', 'gl']
+endif
+if get_option('gpu_timeline')
+  private_requires += ['zlib']
 endif
 private_libs = ['-pthread']
 if not meson.is_cross_build() or host_machine.system() == 'linux'

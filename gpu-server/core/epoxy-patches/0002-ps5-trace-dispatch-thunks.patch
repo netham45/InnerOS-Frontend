@@ -1,0 +1,51 @@
+--- a/src/dispatch_common.h
++++ b/src/dispatch_common.h
+@@ -87,6 +87,40 @@
+ #define WRAPPER_VISIBILITY(type) static type GLAPIENTRY
+ #define WRAPPER(x) x ## _wrapped
+ 
++#ifdef PS5WL_GPU_TIMELINE
++/* Preserve the generated thunk as the public dispatch target. The resolved
++ * function pointer is ordinarily written over that thunk on its first use. */
++uint64_t ps5wl_gpu_timeline_begin(void);
++void ps5wl_gpu_timeline_gl_end(uint64_t start, const char *name);
++
++#define EPOXY_TRACE_TARGET(name)                                          \
++    __typeof__(name) epoxy_trace_fn = __atomic_load_n(&name##_trace_target, __ATOMIC_RELAXED); \
++    if (!epoxy_trace_fn) {                                               \
++        epoxy_trace_fn = name##_resolver();                              \
++        __atomic_store_n(&name##_trace_target, epoxy_trace_fn, __ATOMIC_RELAXED); \
++    }
++
++#define GEN_GLOBAL_REWRITE_PTR(name, args, passthrough)                   \
++    static __typeof__(name) name##_trace_target;                         \
++    static void EPOXY_CALLSPEC name##_global_rewrite_ptr args             \
++    {                                                                     \
++        uint64_t epoxy_trace_t0 = ps5wl_gpu_timeline_begin();             \
++        EPOXY_TRACE_TARGET(name)                                         \
++        epoxy_trace_fn passthrough;                                      \
++        ps5wl_gpu_timeline_gl_end(epoxy_trace_t0, &#name[sizeof("epoxy_") - 1]); \
++    }
++
++#define GEN_GLOBAL_REWRITE_PTR_RET(ret, name, args, passthrough)          \
++    static __typeof__(name) name##_trace_target;                         \
++    static ret EPOXY_CALLSPEC name##_global_rewrite_ptr args              \
++    {                                                                     \
++        uint64_t epoxy_trace_t0 = ps5wl_gpu_timeline_begin();             \
++        EPOXY_TRACE_TARGET(name)                                         \
++        ret epoxy_trace_ret = epoxy_trace_fn passthrough;                \
++        ps5wl_gpu_timeline_gl_end(epoxy_trace_t0, &#name[sizeof("epoxy_") - 1]); \
++        return epoxy_trace_ret;                                          \
++    }
++#else
+ #define GEN_GLOBAL_REWRITE_PTR(name, args, passthrough)          \
+     static void EPOXY_CALLSPEC                                   \
+     name##_global_rewrite_ptr args                               \
+@@ -105,6 +139,7 @@
+         return name passthrough;                                 \
+     }
+ 
++#endif
+ #if USING_DISPATCH_TABLE
+ #define GEN_DISPATCH_TABLE_REWRITE_PTR(name, args, passthrough)            \
+     static void EPOXY_CALLSPEC                                             \

@@ -67,7 +67,7 @@ def verify_receipt(path, src, archive, built, expected_settings):
 def run(*args, env=None, cwd=None):
     subprocess.run(list(map(str, args)), check=True, env=env, cwd=cwd)
 
-def build_ps5_epoxy(prefix, pins, lib_dir):
+def build_ps5_epoxy(prefix, pins, lib_dir, timeline):
     pin = pins['libepoxy']
     archive = ROOT/'.cache/deps'/pin['archive']
     if not archive.exists():
@@ -103,7 +103,8 @@ def build_ps5_epoxy(prefix, pins, lib_dir):
         '--cross-file='+str(ROOT/'build/ps5/cross.ini'),
         '--native-file='+str(ROOT/'build/ps5/native.ini'),
         '--default-library=static', '-Dglx=no', '-Degl=yes',
-        '-Dc_args=' + shlex.quote(f'-DPS5WL_LIB_DIR="{lib_dir}"'),
+        '-Dc_args=' + shlex.quote(f'-DPS5WL_LIB_DIR="{lib_dir}"') +
+        (' -DPS5WL_GPU_TIMELINE=1' if timeline else ''),
         '-Dx11=false', '-Dtests=false', '-Ddocs=false', env=env)
     run('meson', 'compile', '-C', build, '-j', os.environ.get('JOBS', '8'), env=env)
     run('meson', 'install', '-C', build, '--no-rebuild', env=env)
@@ -126,6 +127,10 @@ def main():
     p.add_argument('--verify', action='store_true', help='refuse a stale installed PS5 GPUD archive')
     a = p.parse_args()
     profile = os.environ.get('PS5WL_PROFILE', '0')
+    timeline = os.environ.get('PS5WL_GPU_TIMELINE', '0') == '1'
+    if timeline and a.target != 'ps5':
+        p.error('PS5WL_GPU_TIMELINE=1 requires the ps5 target')
+    a.phase_hist |= timeline
     data_root = os.environ.get('PS5WL_DATA_ROOT') or '/data/ps5wl'
     lib_dir = data_root if data_root == '/data/ps5wl' else data_root + '/lib'
     if profile not in ('0', '1'):
@@ -157,6 +162,7 @@ def main():
     settings = {'target': 'ps5', 'profile': profile, 'host3d': a.host3d,
                 'vtest_trace': a.vtest_trace, 'submit_pc_profile': a.submit_pc_profile,
                 'phase_hist': a.phase_hist, 'data_root': data_root,
+                **({'timeline': True} if timeline else {}),
                 **({'draw_sections': True} if a.draw_sections else {}),
                 **({'log_fwd': True} if a.log_fwd else {}),
                 **({'capture': True} if a.capture else {})}
@@ -199,9 +205,10 @@ def main():
         for name in ('egl', 'gl'):
             if not (prefix/'lib/pkgconfig'/f'{name}.pc').is_file():
                 raise RuntimeError(f'PS5 Mesa {name}.pc missing: build deps/mesa/build.py ps5 first')
-        build_ps5_epoxy(prefix, pins, lib_dir)
+        build_ps5_epoxy(prefix, pins, lib_dir, timeline)
         options += ['--cross-file='+str(ROOT/'build/ps5/cross.ini')]
         options += ['-Dvirgl_gl=true']
+        options += ['-Dgpu_timeline=' + ('true' if timeline else 'false')]
     inputs_before = source_hashes(src) if a.target == 'ps5' and not a.sanitize else None
     option_schema = hashlib.sha256((ROOT/'gpu-server/meson_options.txt').read_bytes()).hexdigest()
     option_stamp = build/'.ps5wl-option-schema'

@@ -1,0 +1,45 @@
+--- a/src/virgl_util.h
++++ b/src/virgl_util.h
+@@ -151,7 +151,7 @@ void trace_end(void **scope);
+ #define TRACE_SCOPE(SCOPE) \
+    void *trace_dummy __attribute__((cleanup (trace_end), unused)) = \
+    trace_begin(SCOPE)
+-#ifdef DEBUG
++#if defined(DEBUG) || defined(PS5WL_GPU_TIMELINE)
+ #define TRACE_SCOPE_SLOW(SCOPE) TRACE_SCOPE(SCOPE)
+ #else /* DEBUG */
+ #define TRACE_SCOPE_SLOW(SCOPE)
+--- a/src/virgl_util.c
++++ b/src/virgl_util.c
+@@ -339,6 +339,23 @@ void trace_end(void **func_name)
+ #endif
+ 
+ #if ENABLE_TRACING == TRACE_WITH_STDERR
++#ifdef PS5WL_GPU_TIMELINE
++#include "gpu_timeline.h"
++
++void trace_init(void)
++{
++}
++
++void *trace_begin(const char *scope)
++{
++   return ps5wl_gpu_timeline_scope_begin(scope);
++}
++
++void trace_end(void **scope)
++{
++   ps5wl_gpu_timeline_scope_end(*scope);
++}
++#else
+ static int nesting_depth = 0;
+ void trace_init(void)
+ {
+@@ -363,6 +380,7 @@ void trace_end(void **func_name)
+    fprintf(stderr, "LEAVE %s\n", (const char *) *func_name);
+ }
+ #endif
++#endif
+ 
+ void set_dmabuf_name(int fd, const char *name)
+ {

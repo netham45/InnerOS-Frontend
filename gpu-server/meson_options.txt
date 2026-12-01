@@ -16,3 +16,5 @@ option('log_fwd', type: 'boolean', value: false,
        description: 'Host test of the default-off gpud diagnostics (stderr forwarder, res-share/res-shape census, post-mortem, refusal lines)')
 option('no_unlocked_compile', type: 'boolean', value: false,
        description: 'Host before/after measurement only: keep virgl_lock held across vrend GLSL compile/link (patch 0056 hooks not installed)')
+option('gpu_timeline', type: 'boolean', value: false,
+       description: 'PS5 bounded diagnostic with upstream virgl scopes, GL calls and Mesa RADV GPU traces')

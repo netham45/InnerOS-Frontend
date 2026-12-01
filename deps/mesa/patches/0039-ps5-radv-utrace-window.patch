@@ -1,0 +1,179 @@
+--- a/src/amd/vulkan/radv_instance.h
++++ b/src/amd/vulkan/radv_instance.h
+@@ -182,6 +182,9 @@ struct radv_instance {
+    struct radv_drirc drirc;
+ 
+    FILE *pso_history_logfile;
++#ifdef __PROSPERO__
++   uint64_t ps5_trace_begin, ps5_trace_end;
++#endif
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(radv_instance, vk.base, VkInstance, VK_OBJECT_TYPE_INSTANCE)
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -323,6 +323,25 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationCa
+    }
+ 
+    vk_instance_add_driver_trace_modes(&instance->vk, trace_options);
++#if defined(__PROSPERO__) && defined(RADV_U_TRACE)
++   /* Zink uses a surfaceless context, so QueuePresent cannot drive the capture.
++    * Keep the compositor's independent VkDevice out of the u_trace JSON stream. */
++   const char *range = os_get_option("PS5WL_RADV_TRACE_RANGE_NS");
++   if (range && instance->vk.app_info.engine_name &&
++       !strcmp(instance->vk.app_info.engine_name, "mesa zink")) {
++      char *sep, *end;
++      uint64_t first = strtoull(range, &sep, 10);
++      if (sep != range && *sep == ':') {
++         uint64_t last = strtoull(sep + 1, &end, 10);
++         if (!*end && last > first) {
++            instance->ps5_trace_begin = first;
++            instance->ps5_trace_end = last;
++            instance->vk.trace_mode |= RADV_TRACE_MODE_RANGES;
++            instance->vk.trace_per_submit = true;
++         }
++      }
++   }
++#endif
+ 
+    simple_mtx_init(&instance->shader_dump_mtx, mtx_plain);
+ 
+--- a/src/util/perf/u_trace.h
++++ b/src/util/perf/u_trace.h
+@@ -306,6 +306,9 @@ struct u_trace_buffer_view {
+  */
+ struct u_trace {
+    struct u_trace_context *utctx;
++#ifdef __PROSPERO__
++   bool ps5_capture_disabled;
++#endif
+ 
+    linear_ctx *linear_alloc;
+    struct util_dynarray events;
+--- a/src/util/perf/u_trace.py
++++ b/src/util/perf/u_trace.py
+@@ -417,6 +417,10 @@ static ALWAYS_INLINE void trace_${trace_name}(
+    , ${arg.func_param}
+ %    endfor
+ ) {
++#ifdef __PROSPERO__
++   if (ut->ps5_capture_disabled)
++      return;
++#endif
+    enum u_trace_type enabled_traces = p_atomic_read_relaxed(&ut->utctx->enabled_traces);
+    if (!unlikely(enabled_traces != 0 &&
+                  ${trace.enabled_expr(trace_toggle_name)}))
+--- a/src/amd/vulkan/layers/radv_utrace_layer.c
++++ b/src/amd/vulkan/layers/radv_utrace_layer.c
+@@ -15,6 +15,7 @@
+ #include "vk_common_entrypoints.h"
+ 
+ #include "util/perf/u_trace.h"
++#include "util/os_time.h"
+ 
+ #include "radv_cp_dma.h"
+ 
+@@ -175,6 +176,10 @@ radv_device_init_utrace(struct radv_device *device)
+                         radv_utrace_write_timestamp, radv_utrace_read_timestamp, NULL, NULL,
+                         radv_utrace_delete_flush_data);
+ 
++#ifdef __PROSPERO__
++   /* JSON needs the actual timestamps, not stderr's cumulative range tree. */
++   if (!instance->ps5_trace_begin)
++#endif
+    device->utrace.context->enabled_traces |= U_TRACE_TYPE_RANGES;
+ 
+    return VK_SUCCESS;
+@@ -242,6 +247,14 @@ utrace_QueueSubmit2(VkQueue _queue, uint32_t submitCount, const VkSubmitInfo2 *pSu
+    struct radv_instance *instance = radv_physical_device_instance(pdev);
+    if (!device->utrace.context || !(device->vk.capture_key_pressed || instance->vk.trace_per_submit))
+       return device->layer_dispatch.utrace.QueueSubmit2(_queue, submitCount, pSubmits, _fence);
++#ifdef __PROSPERO__
++   if (instance->ps5_trace_begin) {
++      uint64_t now = os_time_get_nano();
++      /* Permit command buffers recorded just before the capture ended to drain. */
++      if (now < instance->ps5_trace_begin || now >= instance->ps5_trace_end + UINT64_C(1000000000))
++         return device->layer_dispatch.utrace.QueueSubmit2(_queue, submitCount, pSubmits, _fence);
++   }
++#endif
+ 
+    struct util_dynarray traces;
+    util_dynarray_init(&traces, NULL);
+@@ -340,11 +353,18 @@ exit:
+       result = device->layer_dispatch.utrace.QueueSubmit2(_queue, submitCount, submits, _fence);
+ 
++      uint32_t frame = device->vk.current_frame;
++#ifdef __PROSPERO__
++      /* Surfaceless Zink has no Present frame. u_trace increments its own
++       * frame at each per-submit EOF: don't reset it to 0 on the next submit. */
++      if (instance->ps5_trace_begin)
++         frame = U_TRACE_FRAME_UNKNOWN;
++#endif
+       simple_mtx_lock(&device->utrace.lock);
+       util_dynarray_foreach (&traces, struct u_trace *, trace) {
+-         u_trace_flush(*trace, NULL, device->vk.current_frame, false);
++         u_trace_flush(*trace, NULL, frame, false);
+       }
+       util_dynarray_foreach (&flush_data_list, struct radv_utrace_flush_data *, _flush_data) {
+          struct radv_utrace_flush_data *flush_data = *_flush_data;
+-         u_trace_flush(&flush_data->trace, flush_data, device->vk.current_frame, true);
++         u_trace_flush(&flush_data->trace, flush_data, frame, true);
+       }
+       simple_mtx_unlock(&device->utrace.lock);
+@@ -399,6 +419,15 @@ utrace_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeg
+    VkResult result = device->layer_dispatch.utrace.BeginCommandBuffer(commandBuffer, pBeginInfo);
+    if (result != VK_SUCCESS)
+       return result;
++
++#ifdef __PROSPERO__
++   struct radv_instance *instance = radv_physical_device_instance(radv_device_physical(device));
++   if (instance->ps5_trace_begin) {
++      uint64_t now = os_time_get_nano();
++      cmd_buffer->utrace.trace->ps5_capture_disabled =
++         now < instance->ps5_trace_begin || now >= instance->ps5_trace_end;
++   }
++#endif
+ 
+    trace_radv_begin_cmd_buffer(cmd_buffer->utrace.trace, cmd_buffer);
+    return VK_SUCCESS;
+@@ -450,6 +474,11 @@ utrace_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCo
+ 
+    trace_radv_end_secondary(cmd_buffer->utrace.trace, cmd_buffer);
+ 
++#ifdef __PROSPERO__
++   if (cmd_buffer->utrace.trace->ps5_capture_disabled)
++      return;
++#endif
++
+    radv_utrace_copy_tracepoints_barrier(commandBuffer);
+ 
+    for (uint32_t i = 0; i < commandBufferCount; i++) {
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -3,6 +3,7 @@
+ 		vk[A-Z]*;
+ 		vk_icd*;
+ 		dladdr;
++		ps5wl_radv_trace_clock_ns;
+ 		ps5wl_radv_gpu_retire_state;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -420,8 +420,16 @@ radv_ps5_read_gpu_clock(void)
+    simple_mtx_unlock(&queue->submit_lock);
+    return clock;
+ }
+ 
++/* One synchronization sample for the native timeline; the crystal is 100 MHz. */
++__attribute__((visibility("default"))) uint64_t ps5wl_radv_trace_clock_ns(void);
++uint64_t
++ps5wl_radv_trace_clock_ns(void)
++{
++   return radv_ps5_read_gpu_clock() * 10;
++}
++
+ /* Forgets the ring records the GPU has finished with. Called with the submit
+  * lock held. */
+ static void
+ radv_ps5_queue_retire(struct radv_ps5_queue *queue)

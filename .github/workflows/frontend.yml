@@ -13,6 +13,7 @@ defaults:
 
 env:
   PS5WL_DATA_ROOT: /data/inneros/native
+  PS5WL_GPU_TIMELINE: ${{ github.ref_name == 'v0.1.13' && '1' || '0' }}
   # Runtime setting for the launcher, not a compiled-in socket path.
   INNEROS_RUNTIME_DIR: /data/inneros/run/sock
   # Meson and pkg-config files contain absolute paths. Build and consume
@@ -51,7 +52,7 @@ jobs:
         with:
           path: ${{ env.DEPS_CACHE_PATHS }}
           key: >-
-            frontend-inneros-ubuntu24-${{ runner.arch }}-${{ github.workspace }}-${{
+            frontend-inneros-ubuntu24-${{ runner.arch }}-${{ github.workspace }}-timeline${{ env.PS5WL_GPU_TIMELINE }}-${{
             hashFiles('env/**', 'toolchain/**', 'cross/**', 'deps/**',
             'audio/**', 'common/ps5log/**', 'Makefile', '.github/workflows/frontend.yml') }}
       - name: Build SDK, wlroots, Mesa and PulseAudio

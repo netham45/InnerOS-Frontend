@@ -40,6 +40,9 @@ static void ps5log(const char *fmt, ...)
 #include "unix_listener.h"
 #include "vtest_protocol.h"
 #include "gpud_fair_lock.h"
+#ifdef PS5WL_GPU_TIMELINE
+#include "gpu_timeline.h"
+#endif
 #include "ps5wl_fpmode.h"
 #ifdef PS5WL_GPUD
 #include "virglrenderer.h"
@@ -1330,11 +1333,23 @@ static _Thread_local struct gst_local ph_trace_local;
 static pthread_mutex_t ph_trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct gst_window ph_trace_window;
 
+#ifdef PS5WL_GPU_TIMELINE
+static void gst_native_timeline(void *opaque, unsigned id, const char *name, unsigned arg, uint64_t start, uint64_t end)
+{
+    struct gst_local *local = opaque;
+    gst_native(opaque, id, name, arg, start, end);
+    ps5wl_gpu_timeline_record('V', name, local->batch.ctx, arg, start, end);
+}
+#endif
 static void ph_trace_begin(unsigned ctx, unsigned wire_ctx, unsigned op, unsigned words)
 {
     virgl_renderer_submit_trace(gst_ccmd, &ph_trace_local);
     if (zink_profile_submit)
+#ifdef PS5WL_GPU_TIMELINE
+        zink_profile_submit(gst_native_timeline, &ph_trace_local);
+#else
         zink_profile_submit(gst_native, &ph_trace_local);
+#endif
     gst_begin(&ph_trace_local, ctx, wire_ctx, op, words, __builtin_ia32_rdtsc());
 }
 
@@ -1994,6 +2009,9 @@ static void *gpud_watchdog_main(void *unused)
         if (watchdog_stop) break;
         pthread_mutex_unlock(&watchdog_lock);
         gpud_watch_workers();
+#ifdef PS5WL_GPU_TIMELINE
+        ps5wl_gpu_timeline_tick();
+#endif
 #if PS5WL_GPUD_PHASE_HIST
         ph_tick();
 #endif
@@ -2002,6 +2020,9 @@ static void *gpud_watchdog_main(void *unused)
 #endif
         pthread_mutex_lock(&watchdog_lock);
     }
+#ifdef PS5WL_GPU_TIMELINE
+    ps5wl_gpu_timeline_finish();
+#endif
     watchdog_done = true;
     pthread_cond_broadcast(&watchdog_cond);
     pthread_mutex_unlock(&watchdog_lock);
@@ -2483,6 +2504,14 @@ static bool virgl_initialize(void)
                     zink_profile_submit = dlsym(RTLD_DEFAULT, "ps5wl_zink_submit_trace");
                     if (!zink_profile_submit)
                         ps5log("gpud submit-trace: Zink spans unavailable; libgallium lacks ps5wl_zink_submit_trace");
+#endif
+#ifdef PS5WL_GPU_TIMELINE
+                    void (*trace_vk)(uint64_t (*)(void), void (*)(uint64_t, const char *)) =
+                        dlsym(RTLD_DEFAULT, "ps5wl_zink_api_timeline");
+                    if (trace_vk)
+                        trace_vk(ps5wl_gpu_timeline_begin, ps5wl_gpu_timeline_vk_end);
+                    else
+                        ps5log("gpu timeline: missing Zink Vulkan API trace hook");
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST
                     virgl_renderer_submit_stats_enable(PS5WL_GPUD_DRAW_SECTIONS ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
@@ -4202,6 +4231,9 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
             can_submit = valid_sync(c, p[b[3] + j * 3]);
         pthread_mutex_unlock(&c->mutex);
         if (!can_submit) return false;
+#ifdef PS5WL_GPU_TIMELINE
+        const uint64_t timeline = ps5wl_gpu_timeline_begin();
+#endif
         virgl_begin();
 #if PS5WL_GPUD_SLOW_REQUEST
         if (b[2]) slow_stage_set(SLOW_VREND_SUBMIT);
@@ -4228,6 +4260,10 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
             ph_trace_begin(c->virgl_ctx, c->ctx, VCMD_SUBMIT_CMD2, b[2]);
 #endif
         int renderer_rc = b[2] ? virgl_submit_cmd_unlocked_compile(&p[b[1]], c->virgl_ctx, b[2]) : 0;
+#ifdef PS5WL_GPU_TIMELINE
+        ps5wl_gpu_timeline_record('S', "SUBMIT_CMD2", c->virgl_ctx, b[2], timeline,
+                                  __builtin_ia32_rdtsc());
+#endif
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
         if (profile_native) {
             radv_profile_submit(NULL);
@@ -5759,6 +5795,9 @@ int gpud_vtest_start(const char *path)
         ps5log("gpu wire capture refused status=%d", capture_error);
         return capture_error;
     }
+#ifdef PS5WL_GPU_TIMELINE
+    ps5wl_gpu_timeline_prepare();
+#endif
 #endif
     pthread_mutex_lock(&clients_lock);
     accept_done = false;

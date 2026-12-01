@@ -426,6 +426,37 @@ On PS5 this build also emits `gpud submit-trace` lines in the same window:
 
 Native sites include GLSL compile/link, `glDraw`, pinned-buffer `glFinish`, Zink flush/finish, CPU waits for driver submits and compiler/cache jobs, read/write maps, uploads/staging copies, and Zink's Vulkan queue submit, timeline/fence waits, queue-idle, map, flush and invalidate calls. Zink does not issue `vkDeviceWaitIdle` in this Mesa pin. The callback is scoped to the caller thread; work on separate queue/compile workers is visible through the caller's timed waits, not falsely attributed to whichever batch happens to run concurrently. Legacy explicit vtest staging PUSH/PULL is refused on PS5; actual Zink uploads are instrumented. The driver uses TSC only when a sink is attached; no allocations or per-command logging. Thread-local counters merge once per batch after dropping the renderer lock. `tests/gpud-submit-trace.c` checks both layers and bounded ranking.
 
+## PS5 GPU timeline (frontend v0.1.13 diagnostic)
+
+`PS5WL_GPU_TIMELINE=1` enables `--phase-hist`, the bounded virgl trace
+backend, libepoxy's generated GL/EGL calls, the Zink Vulkan dispatch table
+and RADV's native `u_trace` GPU timestamp ranges. It is off in normal builds.
+On startup `gpu timeline: armed` names the two files in `captures/`.
+Wait for the capture window (60 seconds after arming) and invoke Overview
+through KWin's D-Bus shortcut without restarting KWin. One session captures
+one six-second window. After closing, gpud relays both files through the
+existing ACK stream as `gpu timeline artifact id=<epoch.pid> kind=<cpu|gpu>`.
+Wait for both `end` records. The extractor checks sequence, size and CRC.
+
+```sh
+tools/gpu-timeline.py --ack ack-markers.log --capture-id "$capture_id" \
+  --tsc-khz 1596300 > overview.chrome.json
+```
+
+Use the measured `gpipe cmd-clock tsc_khz` for that boot. Open the resulting
+Chrome Trace Event JSON in [Perfetto](https://ui.perfetto.dev). CPU tracks are
+per native thread: a gpud submit contains virgl scopes and GL work; Zink's
+Vulkan API calls include its own worker threads. The RADV track is GPU time,
+not CPU time spent calling Vulkan. The clock marker reports how precisely
+the CPU and GPU clocks were aligned, and includes dropped or open CPU scopes.
+RADV records GPU-visible command ranges, not individual shader instructions.
+GPU timestamps use diagnostic flushes and perturb execution; compare stall
+magnitude with the ordinary phase histogram before drawing conclusions.
+Optional `--kwin` adds guest `strace -ttt -T -e ioctl` (requires a guest
+wall-clock/TSC anchor). It does not capture guest GL arguments or replace a
+guest apitrace run. RGP/SQTT is not enabled: the PS5 winsys here cannot take
+the stable-PSTATE profiling lock.
+
 ## Input (plan G8), host side
 
 `sh compositor/tests/input-g8.sh` (three tests, all PASS):

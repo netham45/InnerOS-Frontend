@@ -141,6 +141,8 @@ def main():
     if args.target == 'ps5' and args.driver == 'radv':
         # Zink's scanout-bind images (patch 0014) resolve the scanout hint and RADV's memory query at runtime.
         options_scanout = '-DPS5WL_PS5_SCANOUT=1'
+        if os.environ.get('PS5WL_GPU_TIMELINE') == '1':
+            options_scanout += ' -DPS5WL_GPU_TIMELINE=1'
     else:
         options_scanout = None
     if args.target == 'prepare':
@@ -186,6 +188,10 @@ def main():
         # dependency build provides zlib in the native sysroot; never fall
         # back to an uncompressed or unpinned build.
         options[-2:] = ['-Dshader-cache=enabled', '-Dzlib=enabled']
+        if os.environ.get('PS5WL_GPU_TIMELINE') == '1':
+            options += ['-Dradv-u_trace=true']
+        else:
+            options += ['-Dradv-u_trace=false']
     if args.target == 'host-model':
         if args.driver != 'radv':
             parser.error('host-model requires --driver=radv')
