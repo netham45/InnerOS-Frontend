@@ -1,6 +1,9 @@
 --- a/src/venus/vkr_buffer.h
 +++ b/src/venus/vkr_buffer.h
-@@ -11,2 +11,7 @@
+@@ -8,10 +8,15 @@
+ 
+ #include "vkr_common.h"
+ 
  struct vkr_buffer {
     struct vkr_object base;
 +
@@ -8,15 +11,28 @@
 +   struct list_head query_feedback;
 +   VkDeviceSize size;
 +   VkBufferUsageFlags usage;
+ };
+ VKR_DEFINE_OBJECT_CAST(buffer, VK_OBJECT_TYPE_BUFFER, VkBuffer)
+ 
+ struct vkr_buffer_view {
+    struct vkr_object base;
 --- a/src/venus/vkr_buffer.c
 +++ b/src/venus/vkr_buffer.c
-@@ -7,4 +7,5 @@
+@@ -5,10 +5,11 @@
+ 
+ #include "vkr_buffer.h"
+ 
  #include "vkr_buffer_gen.h"
  #include "vkr_physical_device.h"
 +#include "vkr_query_pool.h"
  
  static void
-@@ -44,5 +45,8 @@
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateBuffer *args)
+ {
+@@ -42,10 +43,13 @@
+ 
+ static void
  vkr_dispatch_vkDestroyBuffer(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkDestroyBuffer *args)
  {
@@ -25,9 +41,14 @@
 +      vkr_query_feedback_clear_buffer(&buffer->query_feedback);
     vkr_buffer_destroy_and_remove(dispatch->data, args);
  }
+ 
+ static void
+ vkr_dispatch_vkGetBufferMemoryRequirements(
 --- a/src/venus/vkr_device_object.py
 +++ b/src/venus/vkr_device_object.py
-@@ -219,6 +219,7 @@
+@@ -217,10 +217,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+ 
     struct vkr_{vkr_type} *obj = vkr_{create_func_name}_create(ctx, args);
     if (!obj)
        return NULL;
@@ -35,7 +56,11 @@
  
     vkr_device_add_object(ctx, dev, &obj->base);
     return obj;
-@@ -479,5 +480,10 @@
+ }}
+ '''
+@@ -477,10 +478,15 @@
+ def process_objects(json_objs):
+     for json_obj in json_objs:
          json_obj.setdefault('create_func_name', json_obj['vkr_type'])
          json_obj.setdefault('destroy_func_name', json_obj['vkr_type'])
          json_obj.setdefault('variants', [])
@@ -46,9 +71,14 @@
 +            if json_obj['vkr_type'] == 'buffer' else '')
          json_obj['proc_create'] = json_obj.get('create_cmd')[2:]
          json_obj['proc_destroy'] = json_obj.get('destroy_cmd')[2:]
+         for variant in json_obj.get('variants'):
+             if variant.get('create_cmd') != None:
+                 variant['proc_create'] = variant.get('create_cmd')[2:]
 --- a/src/venus/vkr_query_pool.h
 +++ b/src/venus/vkr_query_pool.h
-@@ -7,8 +7,40 @@
+@@ -5,13 +5,45 @@
+ 
+ #ifndef VKR_QUERY_POOL_H
  #define VKR_QUERY_POOL_H
  
  #include "vkr_common.h"
@@ -89,9 +119,14 @@
 +   uint32_t query_count;
  };
  VKR_DEFINE_OBJECT_CAST(query_pool, VK_OBJECT_TYPE_QUERY_POOL, VkQueryPool)
+ 
+ void
+ vkr_context_init_query_pool_dispatch(struct vkr_context *ctx);
 --- a/src/venus/vkr_query_pool.c
 +++ b/src/venus/vkr_query_pool.c
-@@ -11,12 +11,20 @@
+@@ -9,17 +9,25 @@
+ 
+ static void
  vkr_dispatch_vkCreateQueryPool(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCreateQueryPool *args)
  {
@@ -113,15 +148,24 @@
 +      vkr_query_feedback_clear_pool(&pool->query_feedback);
     vkr_query_pool_destroy_and_remove(dispatch->data, args);
  }
+ 
+ static void
+ vkr_dispatch_vkGetQueryPoolResults(UNUSED struct vn_dispatch_context *dispatch,
 --- a/src/venus/vkr_device.c
 +++ b/src/venus/vkr_device.c
-@@ -12,4 +12,5 @@
+@@ -10,10 +10,11 @@
+ #include "vkr_command_buffer.h"
+ #include "vkr_context.h"
  #include "vkr_descriptor_set.h"
  #include "vkr_device_memory.h"
  #include "vkr_physical_device.h"
 +#include "vkr_query_pool.h"
  #include "vkr_queue.h"
-@@ -291,8 +292,14 @@
+ 
+ static VkResult
+ vkr_device_create_queues(struct vkr_context *ctx,
+                          struct vkr_device *dev,
+@@ -291,10 +292,16 @@
     /* always cleanup vkr allocs */
     switch (obj->type) {
     case VK_OBJECT_TYPE_DEVICE_MEMORY:
@@ -136,9 +180,13 @@
     case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
        /* Destroying VkDescriptorPool frees all VkDescriptorSet allocated inside. */
        vkr_descriptor_pool_release(ctx, (struct vkr_descriptor_pool *)obj);
+       break;
+    case VK_OBJECT_TYPE_COMMAND_POOL:
 --- a/src/venus/vkr_command_buffer.h
 +++ b/src/venus/vkr_command_buffer.h
-@@ -21,5 +21,10 @@
+@@ -19,10 +19,15 @@
+ 
+ struct vkr_command_buffer {
     struct vkr_object base;
  
     struct vkr_device *device;
@@ -149,9 +197,14 @@
 +   VkDeviceSize last_zero_fill_size;
  };
  VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
+ 
+ void
+ vkr_context_init_command_pool_dispatch(struct vkr_context *ctx);
 --- a/src/venus/vkr_command_buffer.c
 +++ b/src/venus/vkr_command_buffer.c
-@@ -6,5 +6,7 @@
+@@ -4,10 +4,12 @@
+  */
+ 
  #include "vkr_command_buffer.h"
  
  #include "vkr_command_buffer_gen.h"
@@ -159,21 +212,35 @@
 +#include "vkr_query_pool.h"
  
  #ifdef __clang__
-@@ -113,5 +115,6 @@
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+ #endif
+ 
+@@ -110,10 +112,11 @@
+ vkr_dispatch_vkResetCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkResetCommandBuffer *args)
  {
     struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
     struct vn_device_proc_table *vk = &cmd->device->proc_table;
 +   cmd->last_zero_fill_buffer = NULL;
  
     vn_replace_vkResetCommandBuffer_args_handle(args);
-@@ -124,5 +127,6 @@
+    args->ret = vk->ResetCommandBuffer(args->commandBuffer, args->flags);
+ }
+ 
+@@ -122,10 +125,11 @@
+                                   struct vn_command_vkBeginCommandBuffer *args)
+ {
     TRACE_FUNC();
     struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
     struct vn_device_proc_table *vk = &cmd->device->proc_table;
 +   cmd->last_zero_fill_buffer = NULL;
  
     vn_replace_vkBeginCommandBuffer_args_handle(args);
-@@ -371,7 +375,15 @@
+    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
+ }
+ 
+@@ -370,10 +374,18 @@
+ 
  static void
  vkr_dispatch_vkCmdFillBuffer(UNUSED struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdFillBuffer *args)
@@ -189,7 +256,11 @@
     VKR_CMD_CALL(CmdFillBuffer, args, args->dstBuffer, args->dstOffset, args->size,
                  args->data);
  }
-@@ -468,6 +483,48 @@
+ 
+ static void
+@@ -466,12 +478,54 @@
+ 
+ static void
  vkr_dispatch_vkCmdResetQueryPool(UNUSED struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdResetQueryPool *args)
  {
@@ -240,7 +311,13 @@
 +                             0, NULL);
 +   }
  }
-@@ -484,7 +541,47 @@
+ 
+ static void
+ vkr_dispatch_vkCmdWriteTimestamp(UNUSED struct vn_dispatch_context *dispatch,
+                                  struct vn_command_vkCmdWriteTimestamp *args)
+@@ -482,10 +536,50 @@
+ 
+ static void
  vkr_dispatch_vkCmdCopyQueryPoolResults(UNUSED struct vn_dispatch_context *dispatch,
                                         struct vn_command_vkCmdCopyQueryPoolResults *args)
  {
@@ -288,3 +365,4 @@
                  args->queryCount, args->dstBuffer, args->dstOffset, args->stride,
                  args->flags);
  }
+ 
