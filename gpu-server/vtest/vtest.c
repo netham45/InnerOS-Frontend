@@ -1316,6 +1316,24 @@ static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeo
 static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
 static atomic_uint_fast64_t ph_gl_sec_ns[6];   /* vrend_draw_vbo_impl sections, see patch 0058 */
 static atomic_uint_fast64_t ph_gl_submits, ph_gl_submit_ns, ph_gl_draw_n, ph_gl_draw_ns, ph_gl_gldraw_ns, ph_gl_shader_n, ph_gl_shader_ns, ph_gl_link_n, ph_gl_link_ns;
+#if defined(PS5WL_PS5)
+/* Matches RADV's PS5-only profiling ABI: count and ns per class. */
+static void (*radv_profile_submit)(uint64_t *);
+static const char *const ph_pipeline_name[] = {"hit", "miss", "bypass"};
+static struct ph_hist ph_pipeline_submit[3];
+static atomic_uint_fast64_t ph_pipeline_calls[3], ph_pipeline_submits;
+
+static void ph_pipeline_record(const uint64_t stats[6])
+{
+    atomic_fetch_add_explicit(&ph_pipeline_submits, 1, memory_order_relaxed);
+    for (unsigned i = 0; i < 3; i++) {
+        if (!stats[2 * i])
+            continue;
+        atomic_fetch_add_explicit(&ph_pipeline_calls[i], stats[2 * i], memory_order_relaxed);
+        ph_record(&ph_pipeline_submit[i], stats[2 * i + 1]);
+    }
+}
+#endif
 static atomic_uint_fast64_t ph_fence_deferred, ph_fence_issued, ph_fence_idle_flush;   /* GL fence deferral: see virgl_submit */
 static unsigned ph_cmd_slot(uint32_t cmd);
 /* The finished request's wall time and every stage it actually spent time in. */
@@ -1583,6 +1601,20 @@ static void ph_report(uint64_t interval_ms)
             for (long tid = self - 4096; tid <= self + 4096; tid++)
                 if (tid > 0 && (tid == self || !thr_kill(tid, 0))) live++;
         PH_LOG("gpud phase-hist host: cpus_online=%ld cpus_conf=%ld process_threads=%u", sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_NPROCESSORS_CONF), live);
+    }
+#endif
+#if defined(PS5WL_PS5)
+    uint64_t native = atomic_exchange_explicit(&ph_pipeline_submits, 0, memory_order_relaxed);
+    for (unsigned i = 0; i < 3; i++) {
+        struct ph_snapshot p;
+        uint64_t calls = atomic_exchange_explicit(&ph_pipeline_calls[i], 0, memory_order_relaxed);
+        ph_take(&ph_pipeline_submit[i], &p);
+        if (native || p.n)
+            PH_LOG("gpud phase-hist radv-pipeline class=%s submits=%llu with_work=%llu pipelines=%llu total_us=%llu avg_us=%llu p50_us<=%llu p99_us<=%llu max_us=%llu",
+                   ph_pipeline_name[i], (unsigned long long)native, (unsigned long long)p.n, (unsigned long long)calls,
+                   (unsigned long long)(p.sum_ns / 1000u), (unsigned long long)(p.n ? p.sum_ns / p.n / 1000u : 0),
+                   (unsigned long long)ph_percentile_us(&p, 50), (unsigned long long)ph_percentile_us(&p, 99),
+                   (unsigned long long)(p.max_ns / 1000u));
     }
 #endif
     if (gls) {
@@ -2370,6 +2402,11 @@ static bool virgl_initialize(void)
                 virgl_ready = atomic_load(&virgl_poll_fd) >= 0 && virgl_cache_capsets();
                 if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
                 else {
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+                    radv_profile_submit = dlsym(RTLD_DEFAULT, "ps5wl_radv_pipeline_profile");
+                    if (!radv_profile_submit)
+                        ps5log("gpud radv-pipeline profiling unavailable: RADV lacks ps5wl_radv_pipeline_profile");
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST
                     virgl_renderer_submit_stats_enable(PS5WL_GPUD_DRAW_SECTIONS ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
 #endif
@@ -4098,7 +4135,21 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         virgl_renderer_submit_stats_take(&stats_before);     /* counters of earlier calls on this thread are not this submit's */
         const uint64_t submit_t0 = slow_now_ns();
 #endif
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+        uint64_t native_pipeline[6];
+        bool profile_native = b[2] && radv_profile_submit;
+        if (profile_native) {
+            memset(native_pipeline, 0, sizeof(native_pipeline));
+            radv_profile_submit(native_pipeline);
+        }
+#endif
         int renderer_rc = b[2] ? virgl_submit_cmd_unlocked_compile(&p[b[1]], c->virgl_ctx, b[2]) : 0;
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+        if (profile_native) {
+            radv_profile_submit(NULL);
+            ph_pipeline_record(native_pipeline);
+        }
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_submit_detail(c, b[2], slow_now_ns() - submit_t0);
 #endif

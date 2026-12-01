@@ -1,0 +1,116 @@
+Subject: [PATCH] radv/ps5: attribute native pipeline cache and compile work to the caller
+
+Reuse Vulkan's existing pipeline feedback clock. The PS5 gpud may pass a
+zeroed per-submit buffer, installed only for the calling thread; application,
+internal memory and on-disk pipeline cache hits are all recognized by the real
+RADV lookup, not inferred from the glDraw time or the Vulkan application-cache
+bit. Cache bypass and actual misses remain distinct. This intentionally does
+not attribute Zink's background workers to whichever submit happens to be live.
+
+--- a/src/amd/vulkan/radv_pipeline_cache.h
++++ b/src/amd/vulkan/radv_pipeline_cache.h
+@@ -84,4 +84,22 @@
+                                           const unsigned char *blake3, struct util_dynarray *pipeline_binaries,
+                                           uint32_t *num_binaries, bool *found_in_internal_cache);
+ 
++enum radv_pipeline_profile_kind {
++   RADV_PROFILE_CACHE_HIT,
++   RADV_PROFILE_CACHE_MISS,
++   RADV_PROFILE_CACHE_BYPASS,
++};
++
++#ifdef __PROSPERO__
++/* ABI: six uint64_t words, count and ns per kind. The buffer is owned by the caller. */
++__attribute__((visibility("default"))) void ps5wl_radv_pipeline_profile(uint64_t *submit);
++void radv_pipeline_profile_note(enum radv_pipeline_profile_kind kind, uint64_t ns);
++#else
++static inline void
++radv_pipeline_profile_note(enum radv_pipeline_profile_kind kind, uint64_t ns)
++{
++   (void)kind;
++   (void)ns;
++}
++#endif
+ #endif /* RADV_PIPELINE_CACHE_H */
+--- a/src/amd/vulkan/radv_pipeline_cache.c
++++ b/src/amd/vulkan/radv_pipeline_cache.c
+@@ -25,6 +25,25 @@
+ 
+ #include "aco_interface.h"
+ 
++#ifdef __PROSPERO__
++static _Thread_local uint64_t *profile_submit;
++
++void
++ps5wl_radv_pipeline_profile(uint64_t *submit)
++{
++   profile_submit = submit;
++}
++
++void
++radv_pipeline_profile_note(enum radv_pipeline_profile_kind kind, uint64_t ns)
++{
++   if (profile_submit) {
++      profile_submit[2 * kind]++;
++      profile_submit[2 * kind + 1] += ns;
++   }
++}
++#endif
++
+ void
+ radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_shader_stage *stage,
+                                 const struct radv_spirv_to_nir_options *options)
+--- a/src/amd/vulkan/radv_pipeline_compute.c
++++ b/src/amd/vulkan/radv_pipeline_compute.c
+@@ -185,9 +185,11 @@
+ 
+    pipeline->base.pipeline_hash = *(uint64_t *)pipeline->base.blake3;
+ 
++   enum radv_pipeline_profile_kind profile_kind = skip_shaders_cache ? RADV_PROFILE_CACHE_BYPASS : RADV_PROFILE_CACHE_MISS;
+    bool found_in_application_cache = true;
+    if (!skip_shaders_cache &&
+        radv_compute_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
++      profile_kind = RADV_PROFILE_CACHE_HIT;
+       if (found_in_application_cache)
+          pipeline_feedback.flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+       result = VK_SUCCESS;
+@@ -232,6 +234,7 @@
+ 
+ done:
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
++   radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
+ 
+    if (creation_feedback) {
+       *creation_feedback->pPipelineCreationFeedback = pipeline_feedback;
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -3070,9 +3070,11 @@
+       }
+    }
+ 
++   enum radv_pipeline_profile_kind profile_kind = skip_shaders_cache ? RADV_PROFILE_CACHE_BYPASS : RADV_PROFILE_CACHE_MISS;
+    bool found_in_application_cache = true;
+    if (!skip_shaders_cache &&
+        radv_graphics_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
++      profile_kind = RADV_PROFILE_CACHE_HIT;
+       if (found_in_application_cache)
+          pipeline_feedback.flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+ 
+@@ -3172,6 +3174,7 @@
+ 
+ done:
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
++   radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
+ 
+    if (creation_feedback) {
+       *creation_feedback->pPipelineCreationFeedback = pipeline_feedback;
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -6,6 +6,7 @@
+ 		ps5wl_radv_gpu_retire_state;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
++		ps5wl_radv_pipeline_profile;
+ 	local:
+ 		*;
+ };
