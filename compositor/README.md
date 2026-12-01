@@ -244,12 +244,11 @@ The ops that talk to the core are a table (`src/session.h`):
   PS5WL_WL_DIR override the directories separately. Legacy PS5WL_SOCK_DIR
   selects the old common-directory layout for host fixtures, not native
   acceptance.
-  The BOOT recipe forwards PS5 TCP port 2222 to the stock guest's sshd TCP
-  port 22 through the explicit host-socket NAT forward table. From a trusted
-  LAN, `ssh -p 2222 <guest-user>@<ps5-ip>` reaches the running guest if its
-  unchanged sshd and credentials allow it; the forward is removed on HALT.
-  The native listener binds all PS5 interfaces, so do not expose the console
-  to an untrusted network.
+  Guest TCP and UDP listeners bind the same port on the PS5. A conflicting
+  native bind fails in the guest; it is never moved to another port. On a trusted
+  LAN, `ssh <guest-user>@<ps5-ip>` uses TCP 22 when the guest's sshd is enabled
+  and can bind it. Guest wildcard listeners are reachable on PS5 interfaces
+  while the guest is running. Configure which services listen inside the guest.
   The PS5 boot recipe opts into `LKL_BOOT_F_FASTIDENT`,
   `LKL_BOOT_F_FASTCALL` and `LKL_BOOT_F_FASTFUTEX` without changing the guest
   image: identity syscalls, raw-syscall time queries and private futex wakes

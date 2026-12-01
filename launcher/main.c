@@ -33,17 +33,11 @@
 #ifndef PS5WL_GPU_VIRGL
 #define PS5WL_GPU_VIRGL 0
 #endif
-#ifndef PS5WL_SSH_FORWARD
-#define PS5WL_SSH_FORWARD 0
-#endif
 #ifndef PS5WL_SCRIPTED_INPUT
 #define PS5WL_SCRIPTED_INPUT 0
 #endif
 #if PS5WL_SCRIPTED_INPUT != 0 && PS5WL_SCRIPTED_INPUT != 1
 #error "PS5WL_SCRIPTED_INPUT must be 0 or 1"
-#endif
-#if PS5WL_SSH_FORWARD != 0 && PS5WL_SSH_FORWARD != 1
-#error "PS5WL_SSH_FORWARD must be 0 or 1"
 #endif
 #ifndef PS5WL_GPU_TEST_ROOT
 #define PS5WL_GPU_TEST_ROOT 0
@@ -271,10 +265,6 @@ static int serve(int sock) {
   "WAYLAND_DISPLAY=wayland-0",
 #if PS5WL_SCRIPTED_INPUT
   "PS5WL_SCRIPTED_INPUT=1",
-#endif
-#if PS5WL_SSH_FORWARD
-  /* Native app only. The BOOT recipe refuses to expose guest sshd otherwise. */
-  "PS5WL_SSH_FORWARD=1",
 #endif
 #if PS5WL_GPU_VIRGL
   "PS5WL_GPU_VIRGL=1",

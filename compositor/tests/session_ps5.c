@@ -840,21 +840,13 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			journal_during_boot = journal_spawn_calls;
 		}
 		static const uint8_t guest_ipv4[] = { 10, 0, 2, 15 };
-		const char *ssh_forward = getenv("PS5WL_SSH_FORWARD");
-		const int expect_forward = ssh_forward && strcmp(ssh_forward, "1") == 0;
 		if (a->cmdline == NULL || strcmp(a->cmdline,
 				"loglevel=7 printk.devkmsg=on vkms.disable=1 snd_aloop.enable=0 console=ttyLKL0 console=tty0") != 0 ||
 				a->netdev != 1 || a->flags != (LKL_BOOT_F_MOUNT_ROOT |
 					LKL_BOOT_F_EARLY_MOUNTS | LKL_BOOT_F_PAD_INPUT |
 					LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTCALL |
 					LKL_BOOT_F_FASTFUTEX) ||
-				memcmp(a->netdev_ipv4, guest_ipv4, sizeof(guest_ipv4)) != 0 ||
-				a->nfwd != (unsigned)expect_forward ||
-				(expect_forward && (a->fwd[0].proto != 6 ||
-					a->fwd[0].host_addr != 0 || a->fwd[0].host_port != 2222 ||
-					a->fwd[0].guest_port != 22)) ||
-				(!expect_forward && (a->fwd[0].proto != 0 ||
-					a->fwd[0].host_port != 0 || a->fwd[0].guest_port != 0))) {
+				memcmp(a->netdev_ipv4, guest_ipv4, sizeof(guest_ipv4)) != 0) {
 			note("BOOT_BAD_CONFIG");
 			return -EINVAL;
 		}

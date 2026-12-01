@@ -33,14 +33,9 @@ That build atomically replaces the installer-owned manifest with an **empty**
 file, clearing an older demo autostart as well; it retains the demo ELF for
 manual native-client checks. The guest's presenter is the only automatic
 display client. Omit the flag to retain the normal demo-only installer.
-Guest SSH is disabled by default. To enable the native PS5 TCP 2222 to stock
-guest sshd TCP 22 forward for a specific trusted-LAN desktop build, pass
-`SSH_FORWARD=1` to `make -C launcher ps5wl-install-desktop.elf` (alongside
-the usual desktop RAM and GPU options). Only that installer includes
-`PS5WL_SSH_FORWARD=1` in the native compositor's launch environment; the BOOT
-recipe otherwise sets no forward. Neither choice changes the guest's packages,
-network configuration or sshd authentication. Never expose the opt-in
-listener on an untrusted network; it closes on guest HALT.
+Guest services listen on the same TCP or UDP port on the PS5, with no launcher
+port-mapping setting. An enabled guest sshd can be reached on TCP 22 if the
+native port is free. Restrict access in the guest or use a trusted network.
 
 For an independent custom GPU test guest, additionally pass `GPU_TEST_ROOT=1`.
 This selects `/data/lkl/gputest-root.img` through the PS5 **native** launch
@@ -49,8 +44,8 @@ second isolated image, set `GPU_TEST_ROOT_IMAGE=/data/lkl/gputest2-root.img`
 while building the installer; the existing GPU test image stays unchanged.
 It is incompatible with `PROFILE_BENCH_ROOT=1`, and the default remains the
 stock root. The test image carries a dedicated SSH key and Plasma X11
-autologin; keep the private key outside the image and use `SSH_FORWARD=1`
-only on a trusted network.
+autologin; keep the private key outside the image and connect only on a trusted
+network.
 
 Logging is quiet by default: native PS5 per-input/flip and GPU context-probe
 traces are compiled out; state changes, failures, and 15-second summaries
