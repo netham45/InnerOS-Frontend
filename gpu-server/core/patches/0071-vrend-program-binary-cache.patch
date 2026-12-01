@@ -8,7 +8,7 @@
  #include "pipe/p_shader_tokens.h"
  
  #include "pipe/p_defines.h"
-@@ -2168,1 +2169,162 @@
+@@ -2168,1 +2169,164 @@
 +#ifdef PS5WL_PS5
 +/* A GL program is shareable across guest contexts, but its uniforms are not
 + * reset when it is reused. Cache *binaries*, never live program objects: a
@@ -117,25 +117,27 @@
 +   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 +   if (fd < 0)
 +      return false;
-+   struct vrend_binary_header hdr;
 +   struct stat st;
-+   bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-+                st.st_size >= (off_t)sizeof(hdr) &&
-+                read(fd, &hdr, sizeof(hdr)) == sizeof(hdr) &&
-+                !memcmp(hdr.key, key, sizeof(hdr.key)) &&
-+                hdr.size > 0 && hdr.size <= VREND_BINARY_MAX &&
-+                st.st_size == (off_t)(sizeof(hdr) + hdr.size);
-+   void *binary = valid ? malloc(hdr.size) : NULL;
-+   if (binary && read(fd, binary, hdr.size) == hdr.size) {
-+      glProgramBinary(id, hdr.format, binary, hdr.size);
++   if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
++       st.st_size <= (off_t)sizeof(struct vrend_binary_header) ||
++       st.st_size > (off_t)(sizeof(struct vrend_binary_header) + VREND_BINARY_MAX)) {
++      close(fd);
++      return false;
++   }
++   void *mapping = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++   close(fd);
++   if (mapping == MAP_FAILED)
++      return false;
++   const struct vrend_binary_header *hdr = mapping;
++   bool valid = !memcmp(hdr->key, key, sizeof(hdr->key)) &&
++                hdr->size == st.st_size - sizeof(*hdr);
++   if (valid) {
++      glProgramBinary(id, hdr->format, (const char *)mapping + sizeof(*hdr), hdr->size);
 +      GLint linked = GL_FALSE;
 +      glGetProgramiv(id, GL_LINK_STATUS, &linked);
 +      valid = linked == GL_TRUE;
-+   } else {
-+      valid = false;
 +   }
-+   free(binary);
-+   close(fd);
++   munmap(mapping, st.st_size);
 +   return valid;
 +}
 +
@@ -171,7 +173,7 @@
 +
 +#endif
  static bool vrend_link(GLuint id)
-@@ -2383,7 +2545,25 @@
+@@ -2383,7 +2547,25 @@
        if (tcs) link_success &= vrend_link_stage(tcs);
        if (tes) link_success &= vrend_link_stage(tes);
     } else { /* non-separable programs */
