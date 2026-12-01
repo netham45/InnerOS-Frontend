@@ -2143,7 +2143,16 @@ static void destroy_backend(struct wlr_backend *backend) {
  * file, no fsync; a directory Mesa cannot use just leaves the caches off. */
 static int configure_native_mesa_cache(void) {
 	static const char root[] = PS5WL_DATA_ROOT;
-	static const char cache[] = PS5WL_DATA_ROOT "/cache";
+	char cache[sizeof(PS5WL_DATA_ROOT "/") + 64] = PS5WL_DATA_ROOT "/cache";
+	const char *name = getenv("PS5WL_MESA_CACHE_NAME");
+	if (name) {
+		size_t len = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-");
+		if (!len || len > 64 || name[len] || !strcmp(name, ".") || !strcmp(name, "..")) {
+			ps5log("invalid PS5WL_MESA_CACHE_NAME; using default native Mesa cache");
+		} else {
+			memcpy(cache + sizeof(PS5WL_DATA_ROOT), name, len + 1);
+		}
+	}
 	const char *reason = NULL;
 	int error = 0;
 	struct stat st;

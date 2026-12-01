@@ -82,6 +82,12 @@ only the native compositor/gpud, not the stock Linux guest. A `requested` log
 does not prove reuse: check for actual cache files after the first native GPU
 run and reuse across the next session.
 
+Set `PS5WL_MESA_CACHE_NAME` in the compositor environment to use a different
+folder under `PS5WL_DATA_ROOT` for a run. An unused name gives a cold cache
+without touching `cache`. Names must be 1–64 ASCII letters, digits, dots,
+underscores or hyphens, and cannot be `.` or `..`. Invalid names are logged
+and fall back to `cache`.
+
 The final no-timeout bundle was installed and automatically exercised on
 firmware 10.60: installer PID 85 registered the icon (`rc=0`), its normal
 loopback icon handler launched compositor 87, and the installed demo 88
