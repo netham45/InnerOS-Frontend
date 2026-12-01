@@ -342,7 +342,7 @@ static void guest_snapshot(const char *kind, const char *phase, const char *path
  * unit names are fixed here, not accepted from the host or from guest input.
  * timeout bounds the process, while WNOHANG keeps the compositor worker free. */
 static void failed_units_diag_start(void) {
-	static const char argv[] = "/usr/bin/timeout\0" "20s\0/bin/sh\0-c\0"
+	static const char argv[] = "/usr/bin/timeout\0" "30s\0/bin/sh\0-c\0"
 		"for unit in cardwired.service rpm-ostreed.service "
 		"rpm-ostree-fix-shadow-mode.service bazzite-hardware-setup.service "
 		"bootloader-update.service lm_sensors.service "
@@ -351,7 +351,14 @@ static void failed_units_diag_start(void) {
 		"/usr/bin/systemctl show \"$unit\" --no-pager "
 		"-p Id -p Result -p ExecMainStatus; "
 		"/usr/bin/journalctl -b -u \"$unit\" -n 6 --no-pager "
-		"-o short-monotonic; done\0";
+		"-o short-monotonic; /usr/bin/sleep 1; done; "
+		"printf 'guest-boot-loader\\n'; "
+		"/usr/bin/ls -ld /boot /sysroot/boot /boot/loader "
+		"/boot/loader/entries /boot/loader.0/entries "
+		"/boot/loader.1/entries /boot/ostree 2>&1; "
+		"/usr/bin/find /boot/loader/entries /boot/loader.0/entries "
+		"/boot/loader.1/entries -maxdepth 1 -type f -name '*.conf' "
+		"-print 2>&1 | /usr/bin/head -n 16\0";
 	struct lkl_ctl_spawn_args a = {
 		.size = sizeof(a), .flags = LKL_SPAWN_F_CONSOLE,
 		.path = "/usr/bin/timeout", .argv_buf = argv,
@@ -1200,7 +1207,7 @@ void ps5wl_session_log_poll(void) {
 			quartet_snapshot("login-plus-60s");
 		}
 	}
-	if (guest_log_polls == 90 && failed_units_diag_enabled)
+	if (guest_log_polls == 117 && failed_units_diag_enabled)
 		failed_units_diag_start();
 	if (guest_log_polls == 30) {
 		/* Capture small proc reports before the followers start replaying

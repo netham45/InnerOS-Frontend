@@ -477,7 +477,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			a->out_pid = 44;
 			return 0;
 		} else if (strcmp(a->path, "/usr/bin/timeout") == 0) {
-			static const char prefix[] = "/usr/bin/timeout\0" "20s\0/bin/sh\0-c\0";
+			static const char prefix[] = "/usr/bin/timeout\0" "30s\0/bin/sh\0-c\0";
 			if (core_state != LKL_STATE_RUNNING || a->argc != 5 ||
 					a->argv_len <= sizeof(prefix) ||
 					memcmp(a->argv_buf, prefix, sizeof(prefix) - 1))
@@ -490,6 +490,10 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					!strstr(command, "NetworkManager-wait-online.service") ||
 					!strstr(command, "systemctl show \"$unit\" --no-pager") ||
 					!strstr(command, "journalctl -b -u \"$unit\" -n 6 --no-pager") ||
+					!strstr(command, "/usr/bin/sleep 1; done") ||
+					!strstr(command, "guest-boot-loader") ||
+					!strstr(command, "/boot/loader.0/entries") ||
+					!strstr(command, "/boot/loader.1/entries") ||
 					strstr(command, "systemctl stop") ||
 					strstr(command, "systemctl mask"))
 				return -EINVAL;
@@ -1485,8 +1489,6 @@ int main(void) {
 	CHECK(sampler_spawn_calls == 8 && sampler_wait_calls == 19 &&
 			sampler_report_messages == 168 && memory_sample_messages == 48,
 			"late sampler is reaped and the next scheduled samples resume");
-	CHECK(failed_units_diag_spawn_calls == 1 && failed_units_diag_wait_calls == 2,
-			"opt-in failed-unit report runs exactly once and reaps without blocking the poll worker");
 	CHECK(profile_census_calls == 1 && profile_ext_calls == 1 &&
 			profile_perf_calls == 1 && profile_top_group == 1,
 			"60-second census groups identical blocked syscall/sleep PCs and reads ext/perf once");
@@ -1516,10 +1518,14 @@ int main(void) {
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(gpu_stall_spawn_calls == 1,
 			"fresh GPU requests reset the stuck deadline without a repeated snapshot");
+	CHECK(failed_units_diag_spawn_calls == 0,
+			"failed-unit report waits until services have reached their boot state");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(gpu_stall_spawn_calls == 2 && gpu_stall_wait_calls == 2,
 			"ten seconds without guest GPU progress after resumption capture a new snapshot");
 	for (int i = 0; i < 50; i++) ps5wl_session_log_poll();
+	CHECK(failed_units_diag_spawn_calls == 1 && failed_units_diag_wait_calls == 2,
+			"opt-in failed-unit report runs exactly once and reaps without blocking the poll worker");
 	CHECK(gpu_stall_spawn_calls == 2,
 			"ongoing flat requests cannot flood the guest console before the minute boundary");
 	for (int i = 0; i < 15; i++) ps5wl_session_log_poll();

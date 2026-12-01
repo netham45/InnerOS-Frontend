@@ -644,10 +644,12 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    console ring into the compositor log; the latter follows Xorg restarts.
    For an explicitly requested Bazzite service diagnosis, set
    `PS5WL_FAILED_UNIT_DIAG=1` in the compositor's native launch environment.
-   At the 90th post-BOOT poll the attached compositor spawns one fixed,
+   At the 117th post-BOOT poll the attached compositor spawns one fixed,
    read-only `systemctl show`/`journalctl -b -u` report for the eight known
-   failed units. `/usr/bin/timeout` caps the guest process at 20 seconds;
-   `WAIT` is polled without blocking the compositor. Output uses the existing
+   failed units and a bounded boot-entry listing, pacing each unit by one
+   second to preserve the console log.
+   `/usr/bin/timeout` caps the guest process at 30 seconds;
+   `WAIT` is polled without blocking the compositor worker, and output uses the existing
    console ring. The default is off, and neither this option nor the report
    modifies the guest or its disk.
    For PS5 quartet diagnostics it also spawns a read-only `/bin/sh -c` that
