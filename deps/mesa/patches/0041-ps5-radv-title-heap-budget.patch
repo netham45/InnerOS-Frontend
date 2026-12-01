@@ -360,11 +360,11 @@ radv/ps5: separate the title heap ceiling from live aligned headroom
     if (alloc_size)
 --- a/src/amd/vulkan/vulkan_ps5.sym
 +++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -3,6 +3,7 @@
- 		vk[A-Z]*;
- 		vk_icd*;
- 		dladdr;
-+		ps5wl_radv_memory_donated;
+@@ -7,6 +7,7 @@
  		ps5wl_radv_gpu_retire_state;
  		ps5wl_radv_memory_direct;
  		ps5wl_radv_memory_by_device;
++		ps5wl_radv_memory_donated;
+ 		ps5wl_radv_pipeline_profile;
+ 	local:
+ 		*;

@@ -327,14 +327,14 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
     }
 --- a/src/amd/vulkan/vulkan_ps5.sym
 +++ b/src/amd/vulkan/vulkan_ps5.sym
-@@ -3,6 +3,7 @@
- 		vk[A-Z]*;
- 		vk_icd*;
- 		dladdr;
-+		ps5wl_radv_direct_free_total;
- 		ps5wl_radv_memory_donated;
- 		ps5wl_radv_gpu_retire_state;
+@@ -8,6 +8,7 @@
  		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+ 		ps5wl_radv_memory_donated;
++		ps5wl_radv_direct_free_total;
+ 		ps5wl_radv_pipeline_profile;
+ 	local:
+ 		*;
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
 @@ -0,0 +1,76 @@
