@@ -1,0 +1,140 @@
+Subject: [PATCH] vrend: time command decode/exec and GL leaves on the submit thread
+
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 407d4ec..56b3310 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -433,6 +433,11 @@ VIRGL_EXPORT void virgl_renderer_submit_stats_enable(int enable);
+ /* Returns the calling thread's counters and zeroes them. */
+ VIRGL_EXPORT void virgl_renderer_submit_stats_take(struct virgl_submit_stats *out);
+ 
++/* One caller thread's synchronous shader/driver and decoded-command spans.
++ * Passing NULL detaches the sink before the caller reuses its buffer. */
++typedef void (*virgl_submit_trace_sink)(void *, unsigned, const char *, unsigned, uint64_t, uint64_t);
++VIRGL_EXPORT void virgl_renderer_submit_trace(virgl_submit_trace_sink sink, void *cookie);
++
+ /* ps5wl: lets the embedder drop its renderer lock while one thread compiles/links GLSL (Mesa does that synchronously, so under the lock a big
+  * compile stalls every other client). release() is called with the lock held on the calling thread; it returns nonzero if it released the
+  * lock, after which vrend does only GL calls on a private share-group context and then calls reacquire() (which must retake the lock).
+diff --git a/src/vrend/vrend_decode.c b/src/vrend/vrend_decode.c
+index f033766..f52f837 100644
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -33,6 +33,7 @@
+ #include "pipe/p_state.h"
+ #include "pipe/p_shader_tokens.h"
+ #include "virgl_context.h"
++#include "virglrenderer.h"
+ #include "virgl_resource.h"
+ #include "vrend_renderer.h"
+ #include "vrend_object.h"
+@@ -48,6 +49,26 @@
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+ 
++/* The no-sink decoder path never reads the clock. */
++static _Thread_local virgl_submit_trace_sink submit_trace;
++static _Thread_local void *submit_cookie;
++
++void
++virgl_renderer_submit_trace(virgl_submit_trace_sink sink, void *cookie)
++{
++   submit_trace = sink;
++   submit_cookie = cookie;
++}
++
++/* Decoder rows occupy 0..255. The named GL children are in a separate lane. */
++void vrend_submit_trace_gl(unsigned kind, const char *name, uint64_t start, uint64_t end);
++void
++vrend_submit_trace_gl(unsigned kind, const char *name, uint64_t start, uint64_t end)
++{
++   if (submit_trace)
++      submit_trace(submit_cookie, 256 + kind, name, 0, start, end);
++}
++
+ /* decode side */
+ #define DECODE_MAX_TOKENS 8000
+ 
+@@ -2064,6 +2085,7 @@ static int vrend_decode_ctx_submit_cmd(struct virgl_context *ctx,
+    const uint32_t *typed_buf = (const uint32_t *)buffer;
+    const uint32_t buf_total = (uint32_t)(size / sizeof(uint32_t));
+    uint32_t buf_offset = 0;
++   virgl_submit_trace_sink trace = submit_trace;
+ 
+    while (buf_offset < buf_total) {
+       const uint32_t cur_offset = buf_offset;
+@@ -2088,9 +2110,14 @@ static int vrend_decode_ctx_submit_cmd(struct virgl_context *ctx,
+ 
+       TRACE_SCOPE_SLOW(vrend_get_comand_name(cmd));
+ 
++      uint64_t start = trace ? __builtin_ia32_rdtsc() : 0;
+       ret = decode_table[cmd](gdctx->grctx, buf, len);
+       if (!vrend_check_no_error(gdctx->grctx) && !ret)
+          ret = EINVAL;
++      if (trace) {
++         uint64_t end = __builtin_ia32_rdtsc();
++         trace(submit_cookie, cmd, vrend_get_comand_name(cmd), len + 1, start, end);
++      }
+       if (ret) {
+          virgl_error("context %d failed to dispatch %s: %d\n",
+                gdctx->base.ctx_id, vrend_get_comand_name(cmd), ret);
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index c2af7f4..8d83b7b 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1548,6 +1548,9 @@ static void vrend_stats_add(uint64_t *n, uint64_t *ns, uint64_t t0)
+    *ns += vrend_stats_now() - t0;
+ }
+ 
++/* Native child-span IDs 24–31 are reserved for vrend/gpud. */
++void vrend_submit_trace_gl(unsigned kind, const char *name, uint64_t start, uint64_t end);
++
+ /* ps5wl: shader compile/link without the embedder's renderer lock (virgl_renderer_set_blocking_hooks). Mesa parses and links GLSL
+  * synchronously on the calling thread, so under the lock one big compile stalls every other client for its whole duration. The GL work
+  * (and only that) runs on a private surfaceless share-group context while the lock is released; the caller's vrend state is put back
+@@ -1685,6 +1688,8 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+    glShaderSource(shader->id, shader->glsl_strings.num_strings, shader_parts, NULL);
+    glCompileShader(shader->id);
+    glGetShaderiv(shader->id, GL_COMPILE_STATUS, &param);
++   if (stats_t0)
++      vrend_submit_trace_gl(25, "glCompileShader", stats_t0, __builtin_ia32_rdtsc());
+    vrend_stats_add(&vrend_stats.shader_n, &vrend_stats.shader_ns, stats_t0);
+    if (unlocked)
+       vrend_blocking_end(&span);
+@@ -2173,6 +2178,8 @@ static bool vrend_link(GLuint id)
+    const uint64_t stats_t0 = vrend_stats_now();
+    glLinkProgram(id);
+    glGetProgramiv(id, GL_LINK_STATUS, &lret);
++   if (stats_t0)
++      vrend_submit_trace_gl(26, "glLinkProgram", stats_t0, __builtin_ia32_rdtsc());
+    vrend_stats_add(&vrend_stats.link_n, &vrend_stats.link_ns, stats_t0);
+    if (unlocked)
+       vrend_blocking_end(&span);
+@@ -6677,8 +6684,11 @@ static int vrend_draw_vbo_impl(struct vrend_context *ctx,
+       else
+          glDrawElements(mode, info->count, elsz, (void *)(uintptr_t)sub_ctx->ib.offset);
+    }
+-   if (gl_draw_t0)
+-      vrend_stats.gl_draw_ns += vrend_stats_now() - gl_draw_t0;
++   if (gl_draw_t0) {
++      const uint64_t end = vrend_stats_now();
++      vrend_stats.gl_draw_ns += end - gl_draw_t0;
++      vrend_submit_trace_gl(28, "glDraw", gl_draw_t0, end);
++   }
+    if (sec_t)
+       sec_t = vrend_stats_now();     /* the glDraw time is counted separately: restart the epilogue clock after it */
+ 
+@@ -9517,8 +9527,12 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+       glDeleteBuffers(1, &res->gl_id);
+       /* A pinned buffer's storage is the front end's memory, which it reuses the moment this returns: no GPU work may still
+        * read or write it. */
+-      if (res->pinned)
++      if (res->pinned) {
++         const uint64_t start = vrend_stats_now();
+          glFinish();
++         if (start)
++            vrend_submit_trace_gl(24, "glFinish_pinned", start, __builtin_ia32_rdtsc());
++      }
+       if (res->tbo_tex_id)
+          glDeleteTextures(1, &res->tbo_tex_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) {

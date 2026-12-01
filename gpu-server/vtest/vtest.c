@@ -188,6 +188,9 @@ __attribute__((weak)) void ps5log(const char *fmt, ...)
 #error PS5WL_GPUD_PHASE_HIST needs PS5WL_GPUD_SLOW_REQUEST=1
 #endif
 #include "gpud_phase_hist.h"
+#if defined(PS5WL_PS5)
+#include "gpud_submit_trace.h"
+#endif
 #endif
 
 /* Diagnostic opt-in: no signal handler, TLS, or sampling in ordinary builds.
@@ -1322,6 +1325,34 @@ static void (*radv_profile_submit)(uint64_t *);
 static const char *const ph_pipeline_name[] = {"hit", "miss", "bypass"};
 static struct ph_hist ph_pipeline_submit[3];
 static atomic_uint_fast64_t ph_pipeline_calls[3], ph_pipeline_submits;
+static void (*zink_profile_submit)(gst_sink, void *);
+static _Thread_local struct gst_local ph_trace_local;
+static pthread_mutex_t ph_trace_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct gst_window ph_trace_window;
+
+static void ph_trace_begin(unsigned ctx, unsigned wire_ctx, unsigned op, unsigned words)
+{
+    virgl_renderer_submit_trace(gst_ccmd, &ph_trace_local);
+    if (zink_profile_submit)
+        zink_profile_submit(gst_native, &ph_trace_local);
+    gst_begin(&ph_trace_local, ctx, wire_ctx, op, words, __builtin_ia32_rdtsc());
+}
+
+static uint64_t ph_trace_close(void)
+{
+    uint64_t end = __builtin_ia32_rdtsc();
+    if (zink_profile_submit)
+        zink_profile_submit(NULL, NULL);
+    virgl_renderer_submit_trace(NULL, NULL);
+    return end;
+}
+
+static void ph_trace_commit(const char *name, uint64_t end)
+{
+    pthread_mutex_lock(&ph_trace_lock);
+    gst_merge(&ph_trace_window, &ph_trace_local, name, end);
+    pthread_mutex_unlock(&ph_trace_lock);
+}
 
 static void ph_pipeline_record(const uint64_t stats[6])
 {
@@ -1535,11 +1566,54 @@ static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
 #else
 #define PH_LOG(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
 #endif
+#if defined(PS5WL_PS5)
+static unsigned long long ph_trace_us(uint64_t ticks)
+{
+    return ticks * 1000u / 1596300u;          /* invariant PS5 TSC */
+}
+
+static void ph_trace_report(void)
+{
+    static struct gst_window sample;         /* only the phase-hist reporter uses this */
+    unsigned i;
+
+    pthread_mutex_lock(&ph_trace_lock);
+    sample = ph_trace_window;
+    memset(&ph_trace_window, 0, sizeof(ph_trace_window));
+    pthread_mutex_unlock(&ph_trace_lock);
+    if (!sample.batches)
+        return;
+    for (i = 0; i < GST_TOP_BATCHES && sample.top[i].ticks; i++) {
+        const struct gst_batch *b = &sample.top[i];
+        PH_LOG("gpud submit-trace slow rank=%u ctx=%u wire_ctx=%u name=%s vcmd=0x%x words=%u tsc=%llu wall_us=%llu",
+               i + 1, b->ctx, b->wire_ctx, b->context, b->op, b->words,
+               (unsigned long long)b->start, ph_trace_us(b->ticks));
+        for (unsigned layer = 0; layer < 2; layer++) {
+            const struct gst_span *span = layer ? b->native : b->ccmd;
+            for (unsigned j = 0; j < GST_TOP_SPANS && span[j].ticks; j++)
+                PH_LOG("gpud submit-trace top batch=%u ctx=%u layer=%s rank=%u op=%u name=%s arg=%u offset_us=%llu wall_us=%llu",
+                       i + 1, b->ctx, layer ? "native" : "virgl", j + 1, span[j].id, span[j].name, span[j].arg,
+                       ph_trace_us(span[j].start - b->start), ph_trace_us(span[j].ticks));
+        }
+    }
+    for (i = 0; i < GST_ROWS; i++) {
+        const struct gst_count *row = &sample.rows[i];
+        if (row->count)
+            PH_LOG("gpud submit-trace type layer=%s op=%u name=%s n=%llu avg_us=%llu max_us=%llu total_us=%llu",
+                   i < GST_CCMD_N ? "virgl" : "native", i < GST_CCMD_N ? i : i - GST_CCMD_N,
+                   row->name, (unsigned long long)row->count, ph_trace_us(row->ticks / row->count),
+                   ph_trace_us(row->max), ph_trace_us(row->ticks));
+    }
+}
+#endif
 /* One drained interval (deltas): a line per command class that ran, the fence
  * latency, and what woke the fence poll. Stage fields are p50/p95/max in us
  * (bucket upper bounds) and are listed only for stages that ran. */
 static void ph_report(uint64_t interval_ms)
 {
+#if defined(PS5WL_PS5)
+    ph_trace_report();
+#endif
     for (unsigned c = 0; c < PH_CMD_COUNT; c++) {
         struct ph_snapshot w;
         ph_take(&ph_wall[c], &w);
@@ -2406,6 +2480,9 @@ static bool virgl_initialize(void)
                     radv_profile_submit = dlsym(RTLD_DEFAULT, "ps5wl_radv_pipeline_profile");
                     if (!radv_profile_submit)
                         ps5log("gpud radv-pipeline profiling unavailable: RADV lacks ps5wl_radv_pipeline_profile");
+                    zink_profile_submit = dlsym(RTLD_DEFAULT, "ps5wl_zink_submit_trace");
+                    if (!zink_profile_submit)
+                        ps5log("gpud submit-trace: Zink spans unavailable; libgallium lacks ps5wl_zink_submit_trace");
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST
                     virgl_renderer_submit_stats_enable(PS5WL_GPUD_DRAW_SECTIONS ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
@@ -4113,6 +4190,9 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
     c->last_submit_renderer_rc = 0;
     for (uint32_t i = 0; i < p[0]; i++) {
         uint32_t *b = &p[1 + i * 8];
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+        uint64_t trace_end = 0;
+#endif
         if (b[0] != VCMD_SUBMIT_CMD2_FLAG_RING_IDX || b[5] || b[6] || b[7] ||
             b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 ||
             b[4] > LIMIT) return false;
@@ -4143,6 +4223,10 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
             radv_profile_submit(native_pipeline);
         }
 #endif
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+        if (b[2])
+            ph_trace_begin(c->virgl_ctx, c->ctx, VCMD_SUBMIT_CMD2, b[2]);
+#endif
         int renderer_rc = b[2] ? virgl_submit_cmd_unlocked_compile(&p[b[1]], c->virgl_ctx, b[2]) : 0;
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
         if (profile_native) {
@@ -4164,7 +4248,15 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         c->last_submit_command = b[2] ? p[b[1]] : 0;
         c->last_submit_renderer_rc = renderer_rc;
         if (renderer_rc) {
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+            if (b[2])
+                trace_end = ph_trace_close();
+#endif
             virgl_end();
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+            if (trace_end)
+                ph_trace_commit(c->name, trace_end);
+#endif
             c->last_submit_status = renderer_rc < 0 ?
                                     (uint32_t)-(int64_t)renderer_rc : (uint32_t)renderer_rc;
             sync_trace("virgl submit2 rejected ctx=%u words=%u renderer_rc=%d status=%u",
@@ -4223,7 +4315,14 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_PHASE_HIST
                     atomic_fetch_add_explicit(&ph_fence_issued, 1, memory_order_relaxed);
 #endif
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+                    uint64_t fence_t0 = b[2] ? __builtin_ia32_rdtsc() : 0;
+#endif
                     ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+                    if (fence_t0)
+                        gst_native(&ph_trace_local, 27, "vrend_create_fence", 0, fence_t0, __builtin_ia32_rdtsc());
+#endif
                 }
 #if PS5WL_GPUD_SLOW_REQUEST
                 slow_stage_set(SLOW_VREND);
@@ -4238,7 +4337,15 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                 }
             }
         }
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+        if (b[2])
+            trace_end = ph_trace_close();
+#endif
         virgl_end();
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+        if (trace_end)
+            ph_trace_commit(c->name, trace_end);
+#endif
         if (!ok) return false;
     }
     return true;
@@ -4642,7 +4749,16 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_TRANSFER_GET:
     case VCMD_TRANSFER_PUT:
 #ifdef PS5WL_GPUD
-        if (c->virgl_ctx) return virgl_transfer(c, cmd, p, n);
+        if (c->virgl_ctx) {
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+            ph_trace_begin(c->virgl_ctx, c->ctx, cmd, n);
+            bool ok = virgl_transfer(c, cmd, p, n);
+            ph_trace_commit(c->name, ph_trace_close());
+            return ok;
+#else
+            return virgl_transfer(c, cmd, p, n);
+#endif
+        }
 #endif
         return false;
     case VCMD_SUBMIT_CMD:
@@ -4652,11 +4768,20 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_SLOW_REQUEST
             slow_stage_set(SLOW_VREND_SUBMIT);
 #endif
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+            ph_trace_begin(c->virgl_ctx, c->ctx, cmd, n);
+#endif
             int rc = virgl_submit_cmd_unlocked_compile(p, c->virgl_ctx, n);
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+            uint64_t trace_end = ph_trace_close();
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST
             slow_stage_set(SLOW_VREND);
 #endif
             virgl_end();
+#if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
+            ph_trace_commit(c->name, trace_end);
+#endif
             return !rc;
         }
 #endif

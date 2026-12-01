@@ -418,6 +418,14 @@ Per scene FPS, run 2 / run 1 (scenes in output order, 0 = build use-vbo=false, 2
 
 Percentiles are log2 bucket upper bounds in microseconds (never optimistic). No lock, no allocation, relaxed atomics in the worker threads and the vrend fence callback; one extra monotonic clock read per fenced submit. Tests: `tests/gpud-phase-hist.c` (arithmetic vs a sort-based reference, concurrent recorders; a mutated header makes it abort), `tests/vtest-phase-hist.py` (real gpud + vrend: 40 fenced submits give exactly 40 SUBMIT_CMD2 / SYNC_WAIT / fence-latency / retired counts, intervals are drained; a mutant that does not drain fails 3 checks; the ordinary build prints nothing).
 
+On PS5 this build also emits `gpud submit-trace` lines in the same window:
+
+- `type layer=virgl op=... name=... n=... avg_us=... max_us=... total_us=...`: every valid `VIRGL_CCMD` dispatch from the decoder through its GL error check. `type layer=native` is a separate set of timed GL and Zink sites.
+- `slow rank=... ctx=... wire_ctx=... name=... vcmd=... words=... tsc=... wall_us=...`: the four slowest renderer batches/transfer transactions in the window. `ctx` is gpud's virgl context, not a Linux context ID; use the debug `name`, TSC times and command size to correlate a core `gpipe cmd-slow` record. A submit spans decoder execution and immediate fence creation; direct transfer GET/PUT includes vtest dispatch and reply.
+- `top batch=... ctx=... layer=... rank=... op=... name=... arg=... offset_us=... wall_us=...`: the four longest spans in each layer of a retained batch; command `arg` is the wire length in dwords including the header; native `arg` is flush flags or upload size when available. Offsets are relative to `slow.tsc`. Timings are inclusive: a Vulkan wait can be inside a map, a draw and the batch, so don't add those rows together.
+
+Native sites include GLSL compile/link, `glDraw`, pinned-buffer `glFinish`, Zink flush/finish, CPU waits for driver submits and compiler/cache jobs, read/write maps, uploads/staging copies, and Zink's Vulkan queue submit, timeline/fence waits, queue-idle, map, flush and invalidate calls. Zink does not issue `vkDeviceWaitIdle` in this Mesa pin. The callback is scoped to the caller thread; work on separate queue/compile workers is visible through the caller's timed waits, not falsely attributed to whichever batch happens to run concurrently. Legacy explicit vtest staging PUSH/PULL is refused on PS5; actual Zink uploads are instrumented. The driver uses TSC only when a sink is attached; no allocations or per-command logging. Thread-local counters merge once per batch after dropping the renderer lock. `tests/gpud-submit-trace.c` checks both layers and bounded ranking.
+
 ## Input (plan G8), host side
 
 `sh compositor/tests/input-g8.sh` (three tests, all PASS):

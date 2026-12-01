@@ -1,0 +1,522 @@
+Subject: [PATCH] zink/ps5: trace synchronous submit, waits, maps and transfer spans
+
+diff --git a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zink_batch.c
+index c615d47..b9b195e 100644
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -815,7 +815,7 @@ submit_queue(void *data, void *gdata, int thread_index)
+ 
+    simple_mtx_lock(screen->queue_lock);
+    VRAM_ALLOC_LOOP(result,
+-      VKSCR(QueueSubmit)(screen->queue, num_si, submit, VK_NULL_HANDLE),
++      ZINK_SPAN(vkQueueSubmit, VKSCR(QueueSubmit)(screen->queue, num_si, submit, VK_NULL_HANDLE)),
+       if (result != VK_SUCCESS) {
+          mesa_loge("ZINK: vkQueueSubmit failed (%s)", vk_Result_to_str(result));
+          bs->is_device_lost = true;
+@@ -1210,9 +1210,9 @@ zink_batch_usage_unflushed_wait(struct zink_context *ctx, struct zink_batch_usag
+          mtx_lock(&u->mtx);
+          if (trywait) {
+             struct timespec ts = {0, 10000};
+-            cnd_timedwait(&u->flush, &u->mtx, &ts);
++            ZINK_SPAN_VOID(zink_cross_context_wait, cnd_timedwait(&u->flush, &u->mtx, &ts));
+          } else
+-            cnd_wait(&u->flush, &u->mtx);
++            ZINK_SPAN_VOID(zink_cross_context_wait, cnd_wait(&u->flush, &u->mtx));
+          mtx_unlock(&u->mtx);
+       }
+    }
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index 0e98a20..7824399 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -672,7 +672,7 @@ zink_bo_map(struct zink_screen *screen, struct zink_bo *bo)
+        * be atomic thanks to the lock. */
+       cpu = real->u.real.cpu_ptr;
+       if (!cpu) {
+-         VkResult result = VKSCR(MapMemory)(screen->dev, real->mem, 0, real->base.size, 0, &cpu);
++         VkResult result = ZINK_SPAN(vkMapMemory, VKSCR(MapMemory)(screen->dev, real->mem, 0, real->base.size, 0, &cpu));
+          if (result != VK_SUCCESS) {
+             mesa_loge("ZINK: vkMapMemory failed (%s)", vk_Result_to_str(result));
+             simple_mtx_unlock(&real->lock);
+diff --git a/src/gallium/drivers/zink/zink_compiler.c b/src/gallium/drivers/zink/zink_compiler.c
+index 0f7a28a..673136b 100644
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -48,6 +48,8 @@
+ #include "compiler/spirv/spirv_info.h"
+ #include "vk_util.h"
+ 
++#define util_queue_fence_wait(f) ZINK_SPAN_VOID(zink_compile_wait, util_queue_fence_wait(f))
++
+ bool
+ zink_lower_cubemap_to_array(nir_shader *s, uint32_t nonseamless_cube_mask);
+ 
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index e178150..4574dec 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -117,7 +117,7 @@ zink_context_destroy(struct pipe_context *pctx)
+       util_queue_finish(&screen->flush_queue);
+    if (ctx->bs && !screen->device_lost) {
+       simple_mtx_lock(screen->queue_lock);
+-      VkResult result = VKSCR(QueueWaitIdle)(screen->queue);
++      VkResult result = ZINK_SPAN(vkQueueWaitIdle, VKSCR(QueueWaitIdle)(screen->queue));
+       simple_mtx_unlock(screen->queue_lock);
+ 
+       if (result != VK_SUCCESS)
+@@ -125,7 +125,7 @@ zink_context_destroy(struct pipe_context *pctx)
+ 
+       if (screen->queue_sparse && screen->queue_sparse != screen->queue) {
+          simple_mtx_lock(screen->queue_lock);
+-         VkResult result = VKSCR(QueueWaitIdle)(screen->queue_sparse);
++         VkResult result = ZINK_SPAN(vkQueueWaitIdle, VKSCR(QueueWaitIdle)(screen->queue_sparse));
+          simple_mtx_unlock(screen->queue_lock);
+ 
+          if (result != VK_SUCCESS)
+@@ -3891,7 +3891,7 @@ static void
+ sync_flush(struct zink_context *ctx, struct zink_batch_state *bs)
+ {
+    if (zink_screen(ctx->base.screen)->threaded_submit)
+-      util_queue_fence_wait(&bs->flush_completed);
++      ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&bs->flush_completed));
+ }
+ 
+ static inline VkAccessFlags
+@@ -4050,7 +4050,7 @@ flush_batch(struct zink_context *ctx, bool sync)
+       zink_flush_clears(ctx);
+    zink_batch_no_rp_safe(ctx);
+ 
+-   util_queue_fence_wait(&ctx->unsync_fence);
++   ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&ctx->unsync_fence));
+    util_queue_fence_reset(&ctx->flush_fence);
+    zink_end_batch(ctx);
+    ctx->deferred_fence = NULL;
+@@ -4447,9 +4447,9 @@ zink_set_sample_locations(struct pipe_context *pctx, size_t size, const uint8_t
+ }
+ 
+ static void
+-zink_flush(struct pipe_context *pctx,
+-           struct pipe_fence_handle **pfence,
+-           unsigned flags)
++zink_flush_impl(struct pipe_context *pctx,
++                struct pipe_fence_handle **pfence,
++                unsigned flags)
+ {
+    struct zink_context *ctx = zink_context(pctx);
+    bool deferred = flags & PIPE_FLUSH_DEFERRED;
+@@ -4581,15 +4581,25 @@ zink_flush(struct pipe_context *pctx,
+    }
+ }
+ 
++static void
++zink_flush(struct pipe_context *pctx, struct pipe_fence_handle **pfence, unsigned flags)
++{
++   const uint64_t start = ZINK_SPAN_START();
++   zink_flush_impl(pctx, pfence, flags);
++   ZINK_SPAN_END(zink_flush, flags, start);
++}
++
+ void
+ zink_fence_wait(struct pipe_context *pctx)
+ {
++   const uint64_t start = ZINK_SPAN_START();
+    struct zink_context *ctx = zink_context(pctx);
+ 
+    if (ctx->bs->has_work || ctx->bs->has_reordered_work || ctx->bs->has_unsync)
+       pctx->flush(pctx, NULL, PIPE_FLUSH_HINT_FINISH);
+    if (ctx->last_batch_state)
+       stall(ctx);
++   ZINK_SPAN_END(zink_finish, 0, start);
+ }
+ 
+ void
+@@ -5103,7 +5113,7 @@ zink_copy_buffer(struct zink_context *ctx, struct zink_resource *dst, struct zin
+                  unsigned dst_offset, unsigned src_offset, unsigned size, bool unsync)
+ {
+    if (unsync) {
+-      util_queue_fence_wait(&ctx->flush_fence);
++      ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&ctx->flush_fence));
+       util_queue_fence_reset(&ctx->unsync_fence);
+    }
+ 
+@@ -5169,7 +5179,7 @@ zink_copy_image_buffer(struct zink_context *ctx, struct zink_resource *dst, stru
+    bool needs_transfer_sync = false;
+    bool unsync = !!(map_flags & PIPE_MAP_UNSYNCHRONIZED);
+    if (unsync) {
+-      util_queue_fence_wait(&ctx->flush_fence);
++      ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&ctx->flush_fence));
+       util_queue_fence_reset(&ctx->unsync_fence);
+    }
+ 
+diff --git a/src/gallium/drivers/zink/zink_fence.c b/src/gallium/drivers/zink/zink_fence.c
+index 6aac146..b4f122a 100644
+--- a/src/gallium/drivers/zink/zink_fence.c
++++ b/src/gallium/drivers/zink/zink_fence.c
+@@ -112,9 +112,9 @@ tc_fence_finish(struct zink_context *ctx, struct zink_tc_fence *mfence, uint64_t
+        * after being signaled by the real mfence
+        */
+       if (*timeout_ns == OS_TIMEOUT_INFINITE) {
+-         util_queue_fence_wait(&mfence->ready);
++         ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&mfence->ready));
+       } else {
+-         if (!util_queue_fence_wait_timeout(&mfence->ready, abs_timeout))
++         if (!ZINK_SPAN(zink_submit_thread_wait, util_queue_fence_wait_timeout(&mfence->ready, abs_timeout)))
+             return false;
+       }
+       if (*timeout_ns && *timeout_ns != OS_TIMEOUT_INFINITE) {
+@@ -137,7 +137,7 @@ fence_wait(struct zink_screen *screen, struct zink_fence *fence, uint64_t timeou
+ 
+    if (screen->threaded_submit) {
+       int64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
+-      if (!util_queue_fence_wait_timeout(&bs->flush_completed, abs_timeout))
++      if (!ZINK_SPAN(zink_submit_thread_wait, util_queue_fence_wait_timeout(&bs->flush_completed, abs_timeout)))
+          return false;
+    }
+ 
+@@ -158,7 +158,7 @@ static bool
+ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct zink_tc_fence *mfence,
+                   uint64_t timeout_ns)
+ {
+-   pctx = threaded_context_unwrap_sync(pctx);
++   pctx = ZINK_SPAN(zink_submit_thread_wait, threaded_context_unwrap_sync(pctx));
+    struct zink_context *ctx = zink_context(pctx);
+ 
+    if (screen->device_lost)
+@@ -207,8 +207,7 @@ static bool
+ fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+                   struct pipe_fence_handle *pfence, uint64_t timeout_ns)
+ {
+-   return zink_fence_finish(zink_screen(pscreen), pctx, zink_tc_fence(pfence),
+-                            timeout_ns);
++   return ZINK_SPAN(zink_fence_finish, zink_fence_finish(zink_screen(pscreen), pctx, zink_tc_fence(pfence), timeout_ns));
+ }
+ 
+ static int
+@@ -219,7 +218,7 @@ fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *pfence)
+       return -1;
+ 
+    struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
+-   util_queue_fence_wait(&mfence->ready);
++   ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&mfence->ready));
+    if (!mfence->sem)
+       return -1;
+ 
+@@ -253,7 +252,7 @@ zink_fence_server_signal(struct pipe_context *pctx, struct pipe_fence_handle *pf
+    /* this must produce a synchronous flush that completes before the function returns */
+    pctx->flush(pctx, NULL, 0);
+    if (zink_screen(ctx->base.screen)->threaded_submit)
+-      util_queue_fence_wait(&bs->flush_completed);
++      ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&bs->flush_completed));
+ }
+ 
+ void
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+index 657c625..82d6143 100644
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -442,7 +442,7 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
+       if (cdt->async)
+          util_queue_finish(&screen->flush_queue);
+       simple_mtx_lock(screen->queue_lock);
+-      VkResult wait_result = VKSCR(QueueWaitIdle)(screen->queue);
++      VkResult wait_result = ZINK_SPAN(vkQueueWaitIdle, VKSCR(QueueWaitIdle)(screen->queue));
+       simple_mtx_unlock(screen->queue_lock);
+       if (wait_result != VK_SUCCESS)
+          mesa_loge("ZINK: vkQueueWaitIdle failed (%s)", vk_Result_to_str(wait_result));
+@@ -867,13 +867,13 @@ kopper_present(void *data, void *gdata, int thread_idx)
+       VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+       si.pWaitDstStageMask = &stages;
+ 
+-      error = VKSCR(QueueSubmit)(screen->queue, 1, &si, screen->fence);
++      error = ZINK_SPAN(vkQueueSubmit, VKSCR(QueueSubmit)(screen->queue, 1, &si, screen->fence));
+       if (!zink_screen_handle_vkresult(screen, error)) {
+          simple_mtx_unlock(screen->queue_lock);
+          VKSCR(DestroySemaphore)(screen->dev, cpi->sem, NULL);
+          goto out;
+       }
+-      error = VKSCR(WaitForFences)(screen->dev, 1, &screen->fence, VK_TRUE, UINT64_MAX);
++      error = ZINK_SPAN(vkWaitForFences, VKSCR(WaitForFences)(screen->dev, 1, &screen->fence, VK_TRUE, UINT64_MAX));
+       if (!zink_screen_handle_vkresult(screen, error)) {
+          simple_mtx_unlock(screen->queue_lock);
+          VKSCR(DestroySemaphore)(screen->dev, cpi->sem, NULL);
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+index 57643bf..6e5fb68 100644
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -46,6 +46,9 @@
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+ 
++/* These are the program/pipeline precompile and shader-cache fences. */
++#define util_queue_fence_wait(f) ZINK_SPAN_VOID(zink_program_wait, util_queue_fence_wait(f))
++
+ static void
+ gfx_program_precompile_job(void *data, void *gdata, int thread_index);
+ struct zink_gfx_program *
+diff --git a/src/gallium/drivers/zink/zink_program_state.hpp b/src/gallium/drivers/zink/zink_program_state.hpp
+index 5a7b61e..ef0d7bd 100644
+--- a/src/gallium/drivers/zink/zink_program_state.hpp
++++ b/src/gallium/drivers/zink/zink_program_state.hpp
+@@ -218,7 +218,7 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
+    if (!entry) {
+       bool can_gpl = IS_MESH ? zink_can_use_pipeline_libs_mesh(ctx) : zink_can_use_pipeline_libs(ctx);
+       /* always wait on async precompile/cache fence */
+-      util_queue_fence_wait(&prog->base.cache_fence);
++      ZINK_SPAN_VOID(zink_program_wait, util_queue_fence_wait(&prog->base.cache_fence));
+       struct zink_gfx_pipeline_cache_entry *pc_entry = CALLOC_STRUCT(zink_gfx_pipeline_cache_entry);
+       if (!pc_entry)
+          return VK_NULL_HANDLE;
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 562c617..60a3b0e 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2703,7 +2703,7 @@ destroy_transfer(struct zink_context *ctx, struct zink_transfer *trans)
+ }
+ 
+ static void *
+-zink_buffer_map(struct pipe_context *pctx,
++zink_buffer_map_impl(struct pipe_context *pctx,
+                     struct pipe_resource *pres,
+                     unsigned level,
+                     unsigned usage,
+@@ -2881,7 +2881,7 @@ overwrite:
+       VkDeviceSize size = box->width;
+       VkDeviceSize offset = res->obj->offset + trans->offset;
+       VkMappedMemoryRange range = zink_resource_init_mem_range(screen, res->obj, offset, size);
+-      if (VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
++      if (ZINK_SPAN(vkInvalidateMappedMemoryRanges, VKSCR(InvalidateMappedMemoryRanges)(screen->dev, 1, &range)) != VK_SUCCESS) {
+          mesa_loge("ZINK: vkInvalidateMappedMemoryRanges failed");
+          zink_bo_unmap(screen, res->obj->bo);
+          goto fail;
+@@ -2912,7 +2912,19 @@ fail:
+ }
+ 
+ static void *
+-zink_image_map(struct pipe_context *pctx,
++zink_buffer_map(struct pipe_context *pctx, struct pipe_resource *res, unsigned level,
++                unsigned usage, const struct pipe_box *box, struct pipe_transfer **transfer)
++{
++   void *ptr;
++   if (usage & PIPE_MAP_READ)
++      ptr = ZINK_SPAN(zink_read_map, zink_buffer_map_impl(pctx, res, level, usage, box, transfer));
++   else
++      ptr = ZINK_SPAN(zink_write_map, zink_buffer_map_impl(pctx, res, level, usage, box, transfer));
++   return ptr;
++}
++
++static void *
++zink_image_map_impl(struct pipe_context *pctx,
+                   struct pipe_resource *pres,
+                   unsigned level,
+                   unsigned usage,
+@@ -3017,7 +3029,7 @@ zink_image_map(struct pipe_context *pctx,
+       if (!res->obj->coherent) {
+          VkDeviceSize size = (VkDeviceSize)box->width * box->height * desc->block.bits / 8;
+          VkMappedMemoryRange range = zink_resource_init_mem_range(screen, res->obj, res->obj->offset + offset, size);
+-         if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
++         if (ZINK_SPAN(vkFlushMappedMemoryRanges, VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range)) != VK_SUCCESS) {
+             mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
+          }
+       }
+@@ -3044,8 +3056,20 @@ fail:
+    return NULL;
+ }
+ 
++static void *
++zink_image_map(struct pipe_context *pctx, struct pipe_resource *res, unsigned level,
++               unsigned usage, const struct pipe_box *box, struct pipe_transfer **transfer)
++{
++   void *ptr;
++   if (usage & PIPE_MAP_READ)
++      ptr = ZINK_SPAN(zink_read_map, zink_image_map_impl(pctx, res, level, usage, box, transfer));
++   else
++      ptr = ZINK_SPAN(zink_write_map, zink_image_map_impl(pctx, res, level, usage, box, transfer));
++   return ptr;
++}
++
+ static void
+-zink_image_subdata(struct pipe_context *pctx,
++zink_image_subdata_impl(struct pipe_context *pctx,
+                   struct pipe_resource *pres,
+                   unsigned level,
+                   unsigned usage,
+@@ -3140,6 +3164,14 @@ zink_image_subdata(struct pipe_context *pctx,
+       ctx->rp_tc_info_updated = true;
+ }
+ 
++static void
++zink_image_subdata(struct pipe_context *pctx, struct pipe_resource *res, unsigned level,
++                  unsigned usage, const struct pipe_box *box, const void *data,
++                  unsigned stride, uintptr_t layer_stride)
++{
++   ZINK_SPAN_VOID(zink_image_subdata, zink_image_subdata_impl(pctx, res, level, usage, box, data, stride, layer_stride));
++}
++
+ static void
+ zink_transfer_flush_region(struct pipe_context *pctx,
+                            struct pipe_transfer *ptrans,
+@@ -3168,17 +3200,19 @@ zink_transfer_flush_region(struct pipe_context *pctx,
+       }
+       if (!m->obj->coherent) {
+          VkMappedMemoryRange range = zink_resource_init_mem_range(screen, m->obj, m->obj->offset, m->obj->size);
+-         if (VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range) != VK_SUCCESS) {
++         if (ZINK_SPAN(vkFlushMappedMemoryRanges, VKSCR(FlushMappedMemoryRanges)(screen->dev, 1, &range)) != VK_SUCCESS) {
+             mesa_loge("ZINK: vkFlushMappedMemoryRanges failed");
+          }
+       }
+       if (trans->staging_res) {
+          struct zink_resource *staging_res = zink_resource(trans->staging_res);
+ 
++         const uint64_t start = ZINK_SPAN_START();
+          if (ptrans->resource->target == PIPE_BUFFER)
+             zink_copy_buffer(ctx, res, staging_res, dst_offset, src_offset, size, trans->unsync_upload);
+          else
+             zink_transfer_copy_bufimage(ctx, res, staging_res, trans);
++         ZINK_SPAN_END(zink_staging_copy, 0, start);
+       }
+    }
+ }
+@@ -3483,6 +3517,7 @@ static void
+ zink_buffer_subdata(struct pipe_context *ctx, struct pipe_resource *buffer,
+                     unsigned usage, unsigned offset, unsigned size, const void *data)
+ {
++   const uint64_t start = ZINK_SPAN_START();
+    struct pipe_transfer *transfer = NULL;
+    struct zink_resource *res = zink_resource(buffer);
+    struct pipe_box box;
+@@ -3501,6 +3536,7 @@ zink_buffer_subdata(struct pipe_context *ctx, struct pipe_resource *buffer,
+       zink_buffer_unmap(ctx, transfer);
+    }
+    res->subdata = false;
++   ZINK_SPAN_END(zink_buffer_subdata, size, start);
+ }
+ 
+ static uint64_t
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 6456f4d..1264139 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -101,6 +101,18 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, co
+ #include <xf86drm.h>
+ #endif
+ 
++#ifdef __PROSPERO__
++_Thread_local zink_submit_trace_sink zink_submit_trace;
++_Thread_local void *zink_submit_cookie;
++
++void
++ps5wl_zink_submit_trace(zink_submit_trace_sink sink, void *cookie)
++{
++   zink_submit_trace = sink;
++   zink_submit_cookie = cookie;
++}
++#endif
++
+ static const struct debug_named_value
+ zink_debug_options[] = {
+    { "nir", ZINK_DEBUG_NIR, "Dump NIR during program compile" },
+@@ -1567,7 +1579,7 @@ zink_destroy_screen(struct pipe_screen *pscreen)
+       // Multiple screens can share a queue, so we need to lock queue_lock even
+       // in the screen destructor
+       simple_mtx_lock(screen->queue_lock);
+-      VkResult result = VKSCR(QueueWaitIdle)(screen->queue);
++      VkResult result = ZINK_SPAN(vkQueueWaitIdle, VKSCR(QueueWaitIdle)(screen->queue));
+       simple_mtx_unlock(screen->queue_lock);
+ 
+       if (result != VK_SUCCESS)
+@@ -1575,7 +1587,7 @@ zink_destroy_screen(struct pipe_screen *pscreen)
+ 
+       if (screen->queue_sparse && screen->queue_sparse != screen->queue) {
+          simple_mtx_lock(screen->queue_lock);
+-         result = VKSCR(QueueWaitIdle)(screen->queue_sparse);
++         result = ZINK_SPAN(vkQueueWaitIdle, VKSCR(QueueWaitIdle)(screen->queue_sparse));
+          simple_mtx_unlock(screen->queue_lock);
+ 
+          if (result != VK_SUCCESS)
+@@ -1933,7 +1945,7 @@ zink_flush_frontbuffer(struct pipe_screen *pscreen,
+       pctx->flush(pctx, NULL, PIPE_FLUSH_END_OF_FRAME);
+       if (ctx->last_batch_state && screen->threaded_submit) {
+          struct zink_batch_state *bs = ctx->last_batch_state;
+-         util_queue_fence_wait(&bs->flush_completed);
++         ZINK_SPAN_VOID(zink_submit_thread_wait, util_queue_fence_wait(&bs->flush_completed));
+       }
+    }
+    res->use_damage = false;
+@@ -2577,7 +2589,7 @@ zink_screen_timeline_wait(struct zink_screen *screen, uint64_t batch_id, uint64_
+    bool success = false;
+    if (screen->device_lost)
+       return true;
+-   VkResult ret = VKSCR(WaitSemaphores)(screen->dev, &wi, timeout);
++   VkResult ret = ZINK_SPAN(vkWaitSemaphores, VKSCR(WaitSemaphores)(screen->dev, &wi, timeout));
+    success = zink_screen_handle_vkresult(screen, ret);
+ 
+    if (success)
+diff --git a/src/gallium/drivers/zink/zink_screen.h b/src/gallium/drivers/zink/zink_screen.h
+index 7e6ce00..e2b7fd8 100644
+--- a/src/gallium/drivers/zink/zink_screen.h
++++ b/src/gallium/drivers/zink/zink_screen.h
+@@ -31,6 +31,52 @@
+ extern "C" {
+ #endif
+ 
++enum zink_submit_span {
++   ZSP_vkWaitForFences, ZSP_vkWaitSemaphores, ZSP_vkQueueWaitIdle,
++   ZSP_vkQueueSubmit, ZSP_vkMapMemory, ZSP_vkFlushMappedMemoryRanges,
++   ZSP_vkInvalidateMappedMemoryRanges, ZSP_zink_flush, ZSP_zink_finish,
++   ZSP_zink_fence_finish, ZSP_zink_program_wait, ZSP_zink_compile_wait,
++   ZSP_zink_submit_thread_wait, ZSP_zink_cross_context_wait, ZSP_zink_read_map,
++   ZSP_zink_write_map, ZSP_zink_staging_copy, ZSP_zink_buffer_subdata,
++   ZSP_zink_image_subdata,
++};
++
++#ifdef __PROSPERO__
++typedef void (*zink_submit_trace_sink)(void *, unsigned, const char *, unsigned, uint64_t, uint64_t);
++#ifdef __cplusplus
++extern thread_local zink_submit_trace_sink zink_submit_trace;
++extern thread_local void *zink_submit_cookie;
++#else
++extern _Thread_local zink_submit_trace_sink zink_submit_trace;
++extern _Thread_local void *zink_submit_cookie;
++#endif
++__attribute__((visibility("default"))) void
++ps5wl_zink_submit_trace(zink_submit_trace_sink sink, void *cookie);
++
++#define ZINK_SPAN_START() (zink_submit_trace ? __builtin_ia32_rdtsc() : 0)
++#define ZINK_SPAN_END(tag, detail, start) do {                                  \
++   if (start)                                                                  \
++      zink_submit_trace(zink_submit_cookie, ZSP_##tag, #tag, detail, start,      \
++                        __builtin_ia32_rdtsc());                               \
++} while (0)
++#define ZINK_SPAN(tag, ...) ({                       \
++   const uint64_t zs_start = ZINK_SPAN_START();      \
++   __auto_type zs_result = (__VA_ARGS__);            \
++   ZINK_SPAN_END(tag, 0, zs_start);                  \
++   zs_result;                                       \
++})
++#define ZINK_SPAN_VOID(tag, ...) do {                \
++   const uint64_t zs_start = ZINK_SPAN_START();      \
++   (__VA_ARGS__);                                   \
++   ZINK_SPAN_END(tag, 0, zs_start);                  \
++} while (0)
++#else
++#define ZINK_SPAN_START() 0
++#define ZINK_SPAN_END(tag, detail, start) ((void)(start))
++#define ZINK_SPAN(tag, ...) (__VA_ARGS__)
++#define ZINK_SPAN_VOID(tag, ...) (__VA_ARGS__)
++#endif
++
+ struct util_dl_library;
+ 
+ void
+diff --git a/src/gallium/targets/dri/dri.sym.in b/src/gallium/targets/dri/dri.sym.in
+index b543950..aea2efe 100644
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -81,6 +81,7 @@
+ 		dlsym;
+ 		dlclose;
+ 		mmap;
++		ps5wl_zink_submit_trace*;
+ 	local:
+ 		*;
+ };
