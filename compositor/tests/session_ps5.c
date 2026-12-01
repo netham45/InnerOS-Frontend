@@ -97,6 +97,7 @@ static char script_probe_name[32];
 static struct lkl_input_event script_input[256];
 static unsigned script_input_kind[256];
 static int net_spawn_calls, net_wait_calls, net_pending_waits;
+static int failed_units_diag_spawn_calls, failed_units_diag_wait_calls;
 static int sigbus_log_enabled, sigbus_chunks_sent, login_log_enabled, login_chunks_sent;
 static int console_sent, gpu_stats_messages;
 static int profile_census_calls, profile_ext_calls, profile_perf_calls, profile_top_group;
@@ -475,6 +476,26 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			profile_trace_calls++;
 			a->out_pid = 44;
 			return 0;
+		} else if (strcmp(a->path, "/usr/bin/timeout") == 0) {
+			static const char prefix[] = "/usr/bin/timeout\0" "20s\0/bin/sh\0-c\0";
+			if (core_state != LKL_STATE_RUNNING || a->argc != 5 ||
+					a->argv_len <= sizeof(prefix) ||
+					memcmp(a->argv_buf, prefix, sizeof(prefix) - 1))
+				return -EINVAL;
+			const char *command = a->argv_buf + sizeof(prefix) - 1;
+			size_t n = a->argv_len - (sizeof(prefix) - 1);
+			if (strnlen(command, n) != n - 1 ||
+					!strstr(command, "cardwired.service") ||
+					!strstr(command, "rpm-ostreed.service") ||
+					!strstr(command, "NetworkManager-wait-online.service") ||
+					!strstr(command, "systemctl show \"$unit\" --no-pager") ||
+					!strstr(command, "journalctl -b -u \"$unit\" -n 6 --no-pager") ||
+					strstr(command, "systemctl stop") ||
+					strstr(command, "systemctl mask"))
+				return -EINVAL;
+			failed_units_diag_spawn_calls++;
+			a->out_pid = 46;
+			return 0;
 		} else if (strcmp(a->path, "/bin/sh") == 0 && a->argc == 3) {
 			static const char quartet[] = "/bin/sh\0-c\0"
 				"/usr/bin/awk 'FNR == 1 { printf \"snapshot-file %s\\n\", FILENAME } "
@@ -623,7 +644,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 	case LKL_CTL_WAIT: {
 		struct lkl_ctl_wait_args *a = args;
 		if (a->size != sizeof(*a) || a->options != 1 ||
-				(a->pid != 42 && a->pid != 43 && a->pid != 44 && a->pid != 45 && a->pid != 80))
+				(a->pid != 42 && a->pid != 43 && a->pid != 44 && a->pid != 45 &&
+				 a->pid != 46 && a->pid != 80))
 			return -EINVAL;
 		if (a->pid == 80 && script_test_mode) {
 			a->out_pid = 80;
@@ -633,6 +655,11 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 				!strcmp(script_probe_name,"kwin_x11") ? !script_kwin_ready :
 				!strcmp(script_probe_name,"plasmashell") ? !script_plasma_ready :
 				!strcmp(script_probe_name,"vkcube") ? !script_vkcube_ready : 1;
+			return 0;
+		}
+		if (a->pid == 46) {
+			failed_units_diag_wait_calls++;
+			a->out_pid = failed_units_diag_wait_calls == 1 ? 0 : 46;
 			return 0;
 		}
 		if (a->pid == 44) {
@@ -993,6 +1020,7 @@ static void reset(void) {
 	fake_gpu_requests = 1;
 	input_spawn_calls = input_wait_calls = last_snapshot_input = pad_input_calls = 0;
 	net_spawn_calls = net_wait_calls = net_pending_waits = 0;
+	failed_units_diag_spawn_calls = failed_units_diag_wait_calls = 0;
 	sigbus_log_enabled = sigbus_chunks_sent = login_log_enabled = login_chunks_sent = 0;
 	console_sent = gpu_stats_messages = 0;
 	script_test_mode = script_greeter_ready = script_kwin_ready = script_plasma_ready = script_vkcube_ready = 0;
@@ -1384,6 +1412,7 @@ int main(void) {
 	unsetenv("PS5WL_LKL_RAM_MIB");
 	probe_during_boot = 1;
 	setenv("PS5WL_PROFILE_GUEST", "1", 1);
+	setenv("PS5WL_FAILED_UNIT_DIAG", "1", 1);
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s != NULL && !ps5wl_session_log_ready(), "ring polling disabled before core attach");
 	CHECK(s != NULL && ps5wl_session_start(s) == 0, "4 GiB DMAP guest starts");
@@ -1456,6 +1485,8 @@ int main(void) {
 	CHECK(sampler_spawn_calls == 8 && sampler_wait_calls == 19 &&
 			sampler_report_messages == 168 && memory_sample_messages == 48,
 			"late sampler is reaped and the next scheduled samples resume");
+	CHECK(failed_units_diag_spawn_calls == 1 && failed_units_diag_wait_calls == 2,
+			"opt-in failed-unit report runs exactly once and reaps without blocking the poll worker");
 	CHECK(profile_census_calls == 1 && profile_ext_calls == 1 &&
 			profile_perf_calls == 1 && profile_top_group == 1,
 			"60-second census groups identical blocked syscall/sleep PCs and reads ext/perf once");
@@ -1511,6 +1542,7 @@ int main(void) {
 			"4 GiB DMAP returns all RAM, detaches, stops ring polling");
 	ps5wl_session_destroy(s);
 	unsetenv("PS5WL_PROFILE_GUEST");
+	unsetenv("PS5WL_FAILED_UNIT_DIAG");
 	/* BOOT's kernel-map precheck may refuse a large guest; the app must
 	 * return the accepted donation before releasing any GiB extent. */
 	reset(); boot_rc = -ENOMEM; halt_busy_remaining = 1;
