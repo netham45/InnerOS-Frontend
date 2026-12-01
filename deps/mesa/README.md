@@ -236,11 +236,14 @@ The host-only fix in `gpu-server/core/patches/0070-venus-query-feedback-reset-be
 recognizes the guest's 64-bit query feedback copies and clears their
 availability slots in the application's own `vkCmdResetQueryPool` command
 buffer, before a following event can signal. It preserves the later Venus
-feedback copy and all occlusion result values. Run `--reset-race` against
-gpud before and after applying the patch; the unpatched `first` may return
-the old generation, while the patched `first` must be `VK_NOT_READY` with
-availability zero. The PS5 acceptance check is a no-override Psychonauts 2
-replay of the same scene.
+feedback copy and all occlusion result values. The kvmhost gpud/lavapipe
+before/after oracle needs the host-pointer-capable test renderer; the
+production gpud does not include host-pointer import, and that
+renderer cannot complete the fixture's initial software-Vulkan fence on
+kvmhost. This does not test PS5 GPU ordering. In the working software stand-in,
+unpatched `first` reads the previous generation while patched `first` returns
+`VK_NOT_READY` with availability zero. The PS5 acceptance check is a
+no-override Psychonauts 2 replay of the same scene.
 
 Mesa 26.0.8 gates the feedback recording on `VN_PERF(NO_QUERY_FEEDBACK)`,
 not on a dedicated host feature; changing advertised device capabilities
