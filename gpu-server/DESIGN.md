@@ -1303,11 +1303,11 @@ census and census+route (mimalloc 2.1.7 with the console flags), and runs every 
 - Arena sizing against the real thread count (watch `fallback_exhausted` in the two log lines); RSS never shrinks.
 - Latencies above are a host with glibc; the console's SDK allocator and kernel costs are not measured.
 
-## Unlocked shader compile/link in vrend (design only; not implemented)
+## Unlocked shader compile/link in vrend
 
-Gate: implement only if the console `phase-hist gl-submit:` line (`shaders=N/ms links=N/ms` against `submit_ms`) shows compile/link in steady-state
-windows, or a slow-submit line (`slow-submit ... shader/link`) shows one holding `virgl_lock` for hundreds of ms. R24 measured the whole `submit`
-stage at 1 ms p50 with no compile in steady state; a compile/link only matters as a lock-hold (it stalls every other client) not as steady cost.
+Patch 0056 drops gpud's fair renderer lock during GL shader compile/link on a private share-group context, allowing other
+clients to proceed. The calling client still waits synchronously for its shader or link. The Overview measurements in
+the GPU profile show that its own request can spend 130–145 ms in repeated links/draws even with this lock released.
 
 What runs under `virgl_lock` today (virglrenderer 1.2.0, `vrend_renderer.c`): TGSI->GLSL translation (`vrend_shader_select`, pure CPU, no GL),
 `vrend_compile_shader` (`glCompileShader`), `vrend_link` (`glLinkProgram`), separable-pipeline links. Mesa has no async GLSL link: its
@@ -1341,6 +1341,17 @@ context across the release) must fail the query-switch case.
 
 Not covered: the malloc stall itself (a DSO allocator lock is process wide; releasing `virgl_lock` lets the other clients run but they hit the same
 allocator), TGSI translation cost (runs under the lock; can move into the same span since it touches no GL).
+
+### Persistent graphics-program binaries
+
+Patch 0071 caches nonseparable vrend graphics programs under the launcher's private `XDG_CACHE_HOME/vrend-programs`
+(the same native-cache root used by Mesa/Zink/RADV). The key includes every generated GLSL stage and link-affecting
+transform-feedback, fragment-output and vertex-input binding; Mesa also validates the binary against its driver build.
+Each of 1024 direct-mapped slots is replaced atomically and is limited to 2 MiB, bounding retained data to 2 GiB.
+Cache loads create fresh program objects, rather than sharing programs with stale uniform values across guest contexts.
+Unavailable formats, missing/invalid files and failed loads fall back to normal GL linking. Separable programs keep the
+existing link path. The first link still runs synchronously, and Zink pipeline creation at draw remains independent.
+
 
 ## P-MEM: per-request buffers are pooled, and the allocation counters (2026-11-24)
 
