@@ -518,7 +518,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					return -EINVAL;
 				gpu_stall_spawn_calls++;
 				last_snapshot_gpu_stall = 1;
-				last_snapshot_fbdev = last_snapshot_sampler = last_snapshot_disk_journal = 0;
+				last_snapshot_fbdev = last_snapshot_disk_journal = 0;
 				a->out_pid = 42;
 				return 0;
 			}
@@ -526,18 +526,17 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					memcmp(a->argv_buf, disk_journal, sizeof(disk_journal) - 1) == 0) {
 				disk_journal_spawn_calls++;
 				last_snapshot_disk_journal = 1;
-				last_snapshot_fbdev = last_snapshot_sampler = 0;
+				last_snapshot_fbdev = 0;
 			} else if (a->argv_len == sizeof(quartet) - 1 &&
 					memcmp(a->argv_buf, quartet, sizeof(quartet) - 1) == 0) {
 				quartet_spawn_calls++;
-				last_snapshot_fbdev = last_snapshot_sampler = 0;
+				last_snapshot_fbdev = 0;
 			} else if (a->argv_len == sizeof(fbdev) - 1 &&
 					memcmp(a->argv_buf, fbdev, sizeof(fbdev) - 1) == 0) {
 				if (journal_spawn_calls || xorg_spawn_calls)
 					return -EINVAL; /* diagnostic must precede verbose followers */
 				fbdev_spawn_calls++;
 				last_snapshot_fbdev = 1;
-				last_snapshot_sampler = 0;
 			} else if (a->argv_len > sizeof(net_prefix) &&
 					memcmp(a->argv_buf, net_prefix, sizeof(net_prefix) - 1) == 0 &&
 					strstr((const char *)a->argv_buf + sizeof(net_prefix) - 1,
@@ -554,7 +553,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					return -EINVAL;
 				input_spawn_calls++;
 				last_snapshot_input = 1;
-				last_snapshot_fbdev = last_snapshot_sampler = 0;
+				last_snapshot_fbdev = 0;
 			} else if (a->argv_len > sizeof(net_prefix) &&
 					memcmp(a->argv_buf, net_prefix, sizeof(net_prefix) - 1) == 0) {
 				const char *script = a->argv_buf + sizeof(net_prefix) - 1;
