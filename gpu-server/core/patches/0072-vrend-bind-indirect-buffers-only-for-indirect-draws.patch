@@ -1,0 +1,36 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -6575,14 +6575,12 @@
+       }
+    }
+ 
+-   if (has_feature(feat_indirect_draw)) {
+-      GLint buf = indirect_res ? indirect_res->gl_id : 0;
+-      glBindBuffer(GL_DRAW_INDIRECT_BUFFER, buf);
+-
+-      if (has_feature(feat_indirect_params)) {
+-         GLint buf = indirect_params_res ? indirect_params_res->gl_id : 0;
+-         glBindBuffer(GL_PARAMETER_BUFFER_ARB, buf);
+-      }
++   /* Only indirect draws consume these bindings. Don't dispatch binds to zero on
++    * the direct draw path; scope the bindings to the commands that use them. */
++   if (indirect_handle) {
++      glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect_res->gl_id);
++      if (indirect_params_res)
++         glBindBuffer(GL_PARAMETER_BUFFER_ARB, indirect_params_res->gl_id);
+    }
+ 
+    if (info->vertices_per_patch && has_feature(feat_tessellation))
+@@ -6682,6 +6680,12 @@
+    if (sec_t)
+       sec_t = vrend_stats_now();     /* the glDraw time is counted separately: restart the epilogue clock after it */
+ 
++   if (indirect_handle) {
++      if (indirect_params_res)
++         glBindBuffer(GL_PARAMETER_BUFFER_ARB, 0);
++      glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
++   }
++
+    if (info->primitive_restart) {
+       if (vrend_state.use_gles) {
+          glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
