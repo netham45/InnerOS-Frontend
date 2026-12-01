@@ -67,7 +67,7 @@
 +       * their individual lengths anyway to avoid ambiguous input tuples. */
 +      for (int j = 0; j < shader->glsl_strings.num_strings; j++) {
 +         const char *source = shader->glsl_strings.strings[j].buf;
-+         size_t len = strlen(source);
++         size_t len = shader->glsl_strings.strings[j].size;
 +         key[i] = XXH64(&len, sizeof(len), key[i]);
 +         key[i] = XXH64(source, len, key[i]);
 +      }
