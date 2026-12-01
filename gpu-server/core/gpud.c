@@ -4,6 +4,7 @@
 #include "gpud_limits.h"
 #include "ps5wl_vulkan.h"
 #include "ps5wl_render_server.h"
+#include "venus_metrics.h"
 #include <inttypes.h>
 #include <stdatomic.h>
 #include "../vtest/vtest.h"
@@ -391,6 +392,7 @@ void gpud_core_context_destroy(uint32_t id)
     context_count--;
     gpud_note("venus context destroyed id=%u resources_released=%u contexts=%u", id, resources, context_count);
     core_unlock();
+    venus_blob_flush(VENUS_BLOB_CORE, id);
 }
 static struct context *find_context(uint32_t id)
 {
@@ -453,7 +455,12 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uin
     size = (size + 16383) & ~UINT64_C(16383);
     const char *failure = "missing-context/duplicate-resource/stopping";
     int fd = -1;
+    uint64_t phases[VENUS_BLOB_PHASE_COUNT] = {0};
+    const uint64_t begin = venus_tick();
     core_lock("blob");
+    const uint64_t locked = venus_tick();
+    uint64_t phase_start = locked;
+    phases[VENUS_BLOB_LOCK] = locked - begin;
     struct context *c = find_context(ctx);
     struct resource *entry = c ? c->resources : NULL;
     while (entry && entry->id != res) entry = entry->next;
@@ -467,7 +474,18 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uin
         .header.op = RENDER_CONTEXT_OP_CREATE_RESOURCE, .res_id = res, .blob_id = blob, .blob_size = size, .blob_flags = flags,
     };
     struct render_context_op_create_resource_reply reply;
-    if (!sock_send(c->sock, &req, sizeof(req), NULL, 0) || !sock_recv(c->sock, &reply, sizeof(reply), &fd)) {
+    uint64_t next = venus_tick();
+    phases[VENUS_BLOB_PREP] = next - phase_start;
+    phase_start = next;
+    const bool sent = sock_send(c->sock, &req, sizeof(req), NULL, 0);
+    next = venus_tick();
+    phases[VENUS_BLOB_CREATE_OR_SEND] = next - phase_start;
+    phase_start = next;
+    const bool received = sent && sock_recv(c->sock, &reply, sizeof(reply), &fd);
+    next = venus_tick();
+    if (sent) phases[VENUS_BLOB_RECV_OR_REPLY] = next - phase_start;
+    phase_start = next;
+    if (!received) {
         c->lost = true;
     } else if (reply.fd_type == VIRGL_RESOURCE_FD_INVALID || fd < 0) {
         /* refused: vkr logged why */
@@ -488,6 +506,12 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uin
     if (!ok) { if (fd >= 0) close(fd); fd = -1; free(entry); }
 out:
     core_unlock();
+    const uint64_t end = venus_tick();
+    if (phases[VENUS_BLOB_CREATE_OR_SEND])
+        phases[VENUS_BLOB_REGISTER] = end - phase_start;
+    else
+        phases[VENUS_BLOB_PREP] = end - phase_start;
+    venus_blob_record(VENUS_BLOB_CORE, ctx, res, size, ok, begin, end, phases, NULL);
     if (!ok) {
         gpud_note("venus blob refuse ctx=%u res=%u blob=%llu size=%llu flags=0x%x stage=%s flexible_available=%lld",
                   ctx, res, (unsigned long long)blob, (unsigned long long)size, flags, failure, flexible_available());

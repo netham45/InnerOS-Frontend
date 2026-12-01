@@ -1,0 +1,362 @@
+#define _GNU_SOURCE 1
+#include "venus_metrics.h"
+
+#include <inttypes.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#include <time.h>
+#ifdef PS5WL_PS5
+#include <pthread_np.h>
+#include "ps5log.h"
+#else
+#define ps5log(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#endif
+
+#define ELAPSED(end, start) ((end) > (start) ? (end) - (start) : UINT64_C(0))
+
+_Thread_local struct venus_metrics *venus_ring_metrics;
+_Thread_local struct venus_span *venus_stage_metrics;
+
+static const char *const stage_names[VENUS_STAGE_COUNT] = {
+    "ctx_object", "ctx_resource", "ctx_ring", "ctx_seqno", "device_object",
+    "reply_lock", "decode_lock", "queue_lock", "ring_lock", "idle_cond", "empty_relax",
+    "vkQueueSubmit_or_BindSparse", "vkWaitForFences", "vkWaitSemaphores", "vkDeviceWaitIdle",
+    "vkAllocateMemory", "vkMemoryFd", "ioctl", "mmap", "anon_shmem",
+};
+
+static uint64_t time_ns(clockid_t clock_id)
+{
+    struct timespec ts;
+    if (clock_gettime(clock_id, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+}
+
+uint64_t venus_mono_ns(void) { return time_ns(CLOCK_MONOTONIC); }
+uint64_t venus_cpu_ns(void) { return time_ns(CLOCK_THREAD_CPUTIME_ID); }
+
+/* TSC deltas are calibrated to this window's monotonic interval rather than
+ * using core clock frequency. 0 denotes an unavailable calibration. */
+static uint64_t tick_us(uint64_t ticks, double scale)
+{
+    return (uint64_t)(ticks * scale + 0.5);
+}
+
+static void report_span(char *out, size_t cap, const struct venus_span *s, double scale)
+{
+    snprintf(out, cap, "%u/%" PRIu64 "/%" PRIu64, s->count, tick_us(s->ticks, scale), tick_us(s->max, scale));
+}
+
+static void ring_report_stages(const struct venus_metrics *m, double scale)
+{
+    char line[560];
+    size_t at = 0;
+    for (unsigned i = 0; i < VENUS_STAGE_COUNT; i++) {
+        if (!m->stage[i].count) continue;
+        char span[72];
+        report_span(span, sizeof(span), &m->stage[i], scale);
+        if (sizeof(line) - at < 104) {
+            ps5log("gpud venus stage ctx=%u ring=%" PRIx64 " cnt/total_us/max_us%s", m->ctx_id, m->ring_id, line);
+            at = 0;
+        }
+        at += snprintf(line + at, sizeof(line) - at, " %s=%s", stage_names[i], span);
+    }
+    if (at) ps5log("gpud venus stage ctx=%u ring=%" PRIx64 " cnt/total_us/max_us%s", m->ctx_id, m->ring_id, line);
+}
+
+void venus_command_end(struct venus_metrics *m, bool nested, unsigned op, uint64_t start, uint64_t end)
+{
+    const uint64_t elapsed = ELAPSED(end, start);
+    if (op >= VENUS_OPCODE_COUNT) op = VENUS_OPCODE_COUNT;
+    venus_span_add(&m->op[nested][op], elapsed);
+    if (nested) m->nested++;
+    else { m->top++; m->command_count++; }
+
+    struct venus_slow_cmd *top = m->slow[nested];
+    if (elapsed <= top[VENUS_TOP - 1].ticks) return;
+    unsigned i = VENUS_TOP - 1;
+    for (; i && elapsed > top[i - 1].ticks; i--) top[i] = top[i - 1];
+    top[i] = (struct venus_slow_cmd){ elapsed, end, m->seqno, m->pending_bytes, op };
+}
+
+struct sched_sample { uint64_t cpu, voluntary, involuntary; bool switches; };
+static struct sched_sample sample_sched(void)
+{
+    struct sched_sample s = { .cpu = time_ns(CLOCK_THREAD_CPUTIME_ID) };
+#ifdef RUSAGE_THREAD
+    struct rusage usage;
+    if (getrusage(RUSAGE_THREAD, &usage) == 0) {
+        s.switches = true;
+        s.voluntary = usage.ru_nvcsw;
+        s.involuntary = usage.ru_nivcsw;
+    }
+#endif
+    return s;
+}
+
+static void begin_window(struct venus_metrics *m, uint64_t now_ns, uint64_t tick, struct sched_sample sched)
+{
+    m->start_ns = now_ns;
+    m->start_tick = tick;
+    m->start_cpu = sched.cpu;
+    m->start_block = sched.voluntary;
+    m->start_switch = sched.involuntary;
+    m->cpu_valid = sched.cpu != 0;
+    m->sched_valid = sched.switches;
+}
+
+void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t capacity)
+{
+    struct sched_param param = {0};
+    int policy = 0;
+    const int prio_rc = pthread_getschedparam(pthread_self(), &policy, &param);
+    uint64_t mask = 0;
+#if defined(PS5WL_PS5) || defined(__linux__)
+#ifdef PS5WL_PS5
+    cpuset_t set;
+#else
+    cpu_set_t set;
+#endif
+    CPU_ZERO(&set);
+    const int affinity_rc = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+    if (!affinity_rc) for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; i++)
+        if (CPU_ISSET(i, &set)) mask |= UINT64_C(1) << i;
+#else
+    const int affinity_rc = -1;
+#endif
+#ifdef PS5WL_PS5
+    const int tid = pthread_getthreadid_np();
+#elif defined(__linux__)
+    const int tid = gettid();
+#else
+    const int tid = -1;
+#endif
+    ps5log("gpud venus sched role=%s tid=%d ctx=%u ring=%" PRIx64 " cap=%u policy_rc=%d policy=%d priority=%d affinity_rc=%d cpuset_low64=%" PRIx64,
+           role, tid, ctx, ring, capacity, prio_rc, policy, param.sched_priority, affinity_rc, mask);
+}
+
+void venus_metrics_start(struct venus_metrics *m)
+{
+    venus_log_sched("ring", m->ctx_id, m->ring_id, m->capacity);
+    const struct sched_sample sched = sample_sched();
+    const uint64_t now_ns = venus_mono_ns();
+    begin_window(m, now_ns, venus_tick(), sched);
+    venus_ring_metrics = m;
+    venus_stage_metrics = m->stage;
+}
+
+static void report_commands(const struct venus_metrics *m, double scale, unsigned nested)
+{
+    char line[560];
+    size_t at = 0;
+    for (unsigned op = 0; op <= VENUS_OPCODE_COUNT; op++) {
+        if (!m->op[nested][op].count) continue;
+        char span[72];
+        report_span(span, sizeof(span), &m->op[nested][op], scale);
+        if (sizeof(line) - at < 84) {
+            ps5log("gpud venus ops ctx=%u ring=%" PRIx64 " nested=%u opcode=cnt/total_us/max_us%s", m->ctx_id, m->ring_id, nested, line);
+            at = 0;
+        }
+        at += snprintf(line + at, sizeof(line) - at, " %u=%s", op, span);
+    }
+    if (at) ps5log("gpud venus ops ctx=%u ring=%" PRIx64 " nested=%u opcode=cnt/total_us/max_us%s", m->ctx_id, m->ring_id, nested, line);
+    at = 0;
+    for (unsigned i = 0; i < VENUS_TOP && m->slow[nested][i].ticks; i++) {
+        const struct venus_slow_cmd *s = &m->slow[nested][i];
+        /* end_ns uses this window's monotonic calibration; not a guest clock. */
+        const uint64_t end_ns = m->start_ns + (uint64_t)(ELAPSED(s->end, m->start_tick) * scale * 1000.);
+        at += snprintf(line + at, sizeof(line) - at, " %u/%" PRIu64 "/%" PRIu64 "/%u/%u",
+                       s->op, tick_us(s->ticks, scale), end_ns, s->seqno, s->bytes);
+    }
+    if (at) ps5log("gpud venus slow ctx=%u ring=%" PRIx64 " nested=%u op/us/end_mono_ns/head_seqno/batch_bytes%s",
+                   m->ctx_id, m->ring_id, nested, line);
+}
+
+static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t tick, struct sched_sample sched, bool final)
+{
+    const uint64_t elapsed = ELAPSED(now_ns, m->start_ns);
+    const uint64_t cycles = ELAPSED(tick, m->start_tick);
+    if (elapsed && cycles) {
+        const double scale = (double)elapsed / 1000. / cycles;
+        char batch[72], first[72], copy[72], bound[72], notify[72];
+        report_span(batch, sizeof(batch), &m->batch, scale);
+        report_span(first, sizeof(first), &m->first_head, scale);
+        report_span(copy, sizeof(copy), &m->copy, scale);
+        report_span(bound, sizeof(bound), &m->poll_bound, scale);
+        report_span(notify, sizeof(notify), &m->notify, scale);
+        ps5log("gpud venus ring ctx=%u ring=%" PRIx64 " final=%u end_mono_ns=%" PRIu64 " wall_us=%" PRIu64 " cpu_us=%" PRId64
+               " vcsw=%" PRId64 " ivcsw=%" PRId64 " cap=%u bytes=%" PRIu64
+               " max_bytes=%u near_full=%u top=%" PRIu64 " nested=%" PRIu64 " max_batch_cmds=%u cnt/total_us/max_us copy=%s first_head=%s last_head=%s poll_upper=%s notify_pickup=%s unanchored=%u",
+               m->ctx_id, m->ring_id, final, now_ns, elapsed / 1000,
+               m->cpu_valid && sched.cpu ? (int64_t)(ELAPSED(sched.cpu, m->start_cpu) / 1000) : INT64_C(-1),
+               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.voluntary, m->start_block) : INT64_C(-1),
+               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.involuntary, m->start_switch) : INT64_C(-1),
+               m->capacity, m->bytes, m->max_bytes, m->near_full, m->top, m->nested,
+               m->max_commands, copy, first, batch, bound, notify, m->no_pickup_anchor);
+        if (m->sampled_busy_wall.count) {
+            char wall[72], cpu[72];
+            report_span(wall, sizeof(wall), &m->sampled_busy_wall, scale);
+            report_span(cpu, sizeof(cpu), &m->sampled_busy_cpu, .001);
+            ps5log("gpud venus busy ctx=%u ring=%" PRIx64 " cnt/total_us/max_us wall=%s cpu=%s",
+                   m->ctx_id, m->ring_id, wall, cpu);
+        }
+        report_commands(m, scale, false);
+        report_commands(m, scale, true);
+        ring_report_stages(m, scale);
+    }
+}
+
+#ifdef PS5WL_PS5
+/* The logger may write to a slow sink. Only the existing vtest watchdog
+ * formats/reports live windows; the decoder does not wait for a free slot. */
+enum { RING_FREE, RING_WRITING, RING_READY, RING_SLOT_COUNT = 16 };
+struct ring_snapshot {
+    atomic_uint state;
+    struct venus_metrics data;
+    uint64_t ns, tick;
+    struct sched_sample sched;
+};
+static struct ring_snapshot snapshots[RING_SLOT_COUNT];
+static atomic_uint dropped_windows;
+
+static void queue_report(const struct venus_metrics *m, uint64_t ns, uint64_t tick, struct sched_sample sched)
+{
+    for (unsigned i = 0; i < RING_SLOT_COUNT; i++) {
+        struct ring_snapshot *s = &snapshots[i];
+        unsigned free = RING_FREE;
+        if (!atomic_compare_exchange_strong_explicit(&s->state, &free, RING_WRITING,
+                                                     memory_order_acquire, memory_order_relaxed))
+            continue;
+        s->data = *m;
+        s->ns = ns;
+        s->tick = tick;
+        s->sched = sched;
+        atomic_store_explicit(&s->state, RING_READY, memory_order_release);
+        return;
+    }
+    atomic_fetch_add_explicit(&dropped_windows, 1, memory_order_relaxed);
+}
+
+void venus_metrics_drain(void)
+{
+    for (unsigned i = 0; i < RING_SLOT_COUNT; i++) {
+        struct ring_snapshot *s = &snapshots[i];
+        if (atomic_load_explicit(&s->state, memory_order_acquire) != RING_READY)
+            continue;
+        ring_report(&s->data, s->ns, s->tick, s->sched, false);
+        atomic_store_explicit(&s->state, RING_FREE, memory_order_release);
+    }
+    const unsigned dropped = atomic_exchange_explicit(&dropped_windows, 0, memory_order_relaxed);
+    if (dropped) ps5log("gpud venus ring dropped_windows=%u", dropped);
+}
+#endif
+
+void venus_metrics_flush(struct venus_metrics *m, uint64_t now_ns, bool final)
+{
+    const uint64_t tick = venus_tick();
+    if (m->batch.count) {
+        const struct sched_sample sched = sample_sched();
+#ifdef PS5WL_PS5
+        if (!final) queue_report(m, now_ns, tick, sched);
+        else
+#endif
+            ring_report(m, now_ns, tick, sched, final);
+    }
+    if (final) {
+        venus_stage_metrics = NULL;
+        venus_ring_metrics = NULL;
+        return;
+    }
+    m->batch = m->first_head = m->copy = m->poll_bound = m->notify = (struct venus_span){0};
+    m->sampled_busy_wall = m->sampled_busy_cpu = (struct venus_span){0};
+    m->bytes = m->top = m->nested = 0;
+    m->max_bytes = m->max_commands = m->near_full = m->no_pickup_anchor = 0;
+    memset(m->op, 0, sizeof(m->op));
+    memset(m->stage, 0, sizeof(m->stage));
+    memset(m->slow, 0, sizeof(m->slow));
+    /* Keep printing/zeroing outside the next utilization window. */
+    const struct sched_sample sched = sample_sched();
+    now_ns = venus_mono_ns();
+    begin_window(m, now_ns, venus_tick(), sched);
+}
+
+#define BLOB_SLOTS 32
+struct blob_window {
+    uint32_t ctx, max_res, failed;
+    uint64_t ns, tick, bytes, max_size;
+    struct venus_span total, phase[VENUS_BLOB_PHASE_COUNT], stage[VENUS_STAGE_COUNT];
+};
+static struct blob_window blobs[2][BLOB_SLOTS];
+static pthread_mutex_t blob_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void blob_report(enum venus_blob_layer layer, const struct blob_window *w,
+                        uint64_t now_ns, uint64_t tick)
+{
+    if (!w->total.count) return;
+    const uint64_t elapsed = ELAPSED(now_ns, w->ns), cycles = ELAPSED(tick, w->tick);
+    if (!elapsed || !cycles) return;
+    const double scale = (double)elapsed / 1000. / cycles;
+    char span[VENUS_BLOB_PHASE_COUNT + 1][72];
+    report_span(span[0], sizeof(span[0]), &w->total, scale);
+    for (unsigned i = 0; i < VENUS_BLOB_PHASE_COUNT; i++) report_span(span[i+1], sizeof(span[i+1]), &w->phase[i], scale);
+    ps5log("gpud venus blob layer=%s ctx=%u bytes=%" PRIu64 " fail=%u slow_res=%u slow_size=%" PRIu64
+           " cnt/total_us/max_us total=%s lock=%s prep=%s %s=%s %s=%s register=%s",
+           layer == VENUS_BLOB_CORE ? "core" : "renderer", w->ctx, w->bytes, w->failed, w->max_res, w->max_size,
+           span[0], span[1], span[2], layer == VENUS_BLOB_CORE ? "send" : "create", span[3],
+           layer == VENUS_BLOB_CORE ? "recv" : "reply", span[4], span[5]);
+    for (unsigned i = 0; i < VENUS_STAGE_COUNT; i++) if (w->stage[i].count) {
+        report_span(span[0], sizeof(span[0]), &w->stage[i], scale);
+        ps5log("gpud venus blob stage ctx=%u %s cnt/total_us/max_us=%s", w->ctx, stage_names[i], span[0]);
+    }
+}
+
+void venus_blob_record(enum venus_blob_layer layer, uint32_t ctx, uint32_t res,
+                       uint64_t bytes, bool ok, uint64_t begin, uint64_t end,
+                       const uint64_t phases[VENUS_BLOB_PHASE_COUNT], const struct venus_span *stages)
+{
+    const uint64_t now_ns = venus_mono_ns();
+    const uint64_t tick = venus_tick();
+    struct blob_window old = {0};
+    pthread_mutex_lock(&blob_lock);
+    struct blob_window *slot = blobs[layer], *least = slot;
+    unsigned i = 0;
+    for (; i < BLOB_SLOTS && slot[i].ctx != ctx; i++)
+        if (slot[i].ns < least->ns) least = &slot[i];
+    struct blob_window *w = i == BLOB_SLOTS ? least : &slot[i];
+    if (w->ctx != ctx || !w->ns || ELAPSED(now_ns, w->ns) >= VENUS_INTERVAL_NS) {
+        if (w->total.count) old = *w;
+        *w = (struct blob_window){ .ctx = ctx, .ns = now_ns, .tick = tick };
+    }
+    const uint64_t duration = ELAPSED(end, begin);
+    if (duration > w->total.max) { w->max_res = res; w->max_size = bytes; }
+    venus_span_add(&w->total, duration);
+    w->bytes += bytes;
+    w->failed += !ok;
+    for (i = 0; i < VENUS_BLOB_PHASE_COUNT; i++) if (phases[i]) venus_span_add(&w->phase[i], phases[i]);
+    if (stages) for (i = 0; i < VENUS_STAGE_COUNT; i++) {
+        struct venus_span *sum = &w->stage[i];
+        sum->count += stages[i].count;
+        sum->ticks += stages[i].ticks;
+        if (sum->max < stages[i].max) sum->max = stages[i].max;
+    }
+    pthread_mutex_unlock(&blob_lock);
+    blob_report(layer, &old, now_ns, tick);
+}
+
+void venus_blob_flush(enum venus_blob_layer layer, uint32_t ctx)
+{
+    struct blob_window old = {0};
+    pthread_mutex_lock(&blob_lock);
+    for (unsigned i = 0; i < BLOB_SLOTS; i++) if (blobs[layer][i].ctx == ctx) {
+        old = blobs[layer][i];
+        blobs[layer][i] = (struct blob_window){0};
+        break;
+    }
+    pthread_mutex_unlock(&blob_lock);
+    const uint64_t now_ns = venus_mono_ns();
+    blob_report(layer, &old, now_ns, venus_tick());
+}

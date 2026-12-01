@@ -1544,3 +1544,43 @@ case: 397,357 cases each, lists in `build/shader-freeze/deqp/`): Venus Pass 136,
 - 17,255 NotSupported-through-Venus/Pass-direct: extensions Venus does not carry (VK_EXT_shader_object 10,122, external_semaphore_fd 2,858 (no fd
   export by design), copy_memory_indirect, device_address_commands, maintenance8, ...). The device extension list through gpud equals the one
   through upstream `virgl_test_server` except VK_EXT_image_drm_format_modifier (gpud only; dEQP-VK.drm_format_modifiers: 210 Pass through gpud).
+
+## Venus head-progress telemetry
+
+The ring consumer copies a snapshot of `[cur, tail)` once, then publishes head
+after each **top-level** command. An indirect stream is nested inside its parent
+command; its individual operations do not publish head. The telemetry does not
+change these boundaries or any ordering, scheduling, or affinity policy.
+
+`gpud venus sched` records the current native pthread policy, priority, TID
+and low 64 affinity bits for vtest, the renderer context worker (which handles
+notify/blob requests), and each ring consumer. A nonzero `*_rc` means the
+corresponding value is not valid. On PS5, this is a native affinity mask; it
+does not establish eligibility through Sony's additional CPU-mode gate.
+
+`gpud venus ring`, `busy`, `ops`, `slow`, and `stage` report per-ring windows,
+normally about 15 s while active (also at teardown). Span fields are
+`count/total_us/max_us`. `first_head` and `last_head` measure from the
+batch read to the corresponding publication. `poll_upper` bounds pickup from
+the last observed empty tail, `notify_pickup` measures a matched native
+idle-wake signal to pickup, and `unanchored` counts the rest. The host cannot
+observe the guest's exact tail-store timestamp. Command opcode numbers match
+`VkCommandTypeEXT` in the pinned protocol; the `slow` records give the eight
+longest operations at each nesting level, with native monotonic time and the
+starting head and batch bytes. Do not add nested durations to the inclusive
+top-level totals. Likewise, a mutex/Vulkan/IO span is elapsed, not proof that
+the thread slept for the entire span. `busy` compares elapsed and thread CPU
+time on near-full batches and a 1/64 control sample; `cpu_us=-1` means the
+thread clock was unavailable. A CPU-time deficit alone cannot distinguish
+runqueue delay from uninstrumented native waits.
+
+`gpud venus blob` separates native gpud core lock, preparation, render-socket
+send/receive, and registration costs from the renderer worker's creation and
+FD reply. Renderer stages include context-lock acquisition, SHM, mapping and
+native memory export. Renderer time overlaps the core's receive, not a second
+cost to add. These timings cover host processing, not the guest's ioctl.
+
+The hot path uses ordered TSC reads and thread-local counters, with no new
+thread, allocation or per-command log. The existing PS5 watchdog drains
+bounded report slots; `dropped_windows` indicates overflow without stalling
+the consumer.

@@ -19,6 +19,7 @@
 #include "thread_profile.h"
 #include "gpud_core.h"
 #include "gpud_limits.h"
+#include "venus_metrics.h"
 #ifdef PS5WL_PS5
 #include "ps5log.h"
 #elif !(defined(PS5WL_GPUD_LOG_FWD) && PS5WL_GPUD_LOG_FWD) && !defined(PS5WL_GPUD_INPLACE_TEST)
@@ -2009,6 +2010,7 @@ static void *gpud_watchdog_main(void *unused)
         if (watchdog_stop) break;
         pthread_mutex_unlock(&watchdog_lock);
         gpud_watch_workers();
+        venus_metrics_drain();
 #ifdef PS5WL_GPU_TIMELINE
         ps5wl_gpu_timeline_tick();
 #endif
@@ -4616,6 +4618,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             ps5wl_gpu_trace_incomplete(capture, "gpu wire capture Venus direct-pool guest bytes inaccessible");
         }
 #endif
+        if (c->ctx) venus_log_sched("vtest", c->ctx, 0, 0);
 #ifdef PS5WL_PS5
         if (!c->ctx || PS5WL_GPUD_VTEST_TRACE)
             ps5log("gpud vtest CONTEXT_INIT %s fd=%d name=%s capset=4 ctx=%u",
