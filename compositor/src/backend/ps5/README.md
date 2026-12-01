@@ -251,11 +251,12 @@ Capture runs synchronously in the Wayland loop; a diagnostic pull can briefly
 delay frame/input processing. It is not a continuous recording interface.
 The backend's always-on `gpu-flight` recorder keeps 256 output commits,
 render-wait outcomes, flips and idle re-flips in memory. It samples 64 sites
-in the already mapped scanout per completed/idle flip, without a GPU readback
-or per-frame log. A changed sample on the same buffer with no intervening
-output commit, or a failed render wait, dumps the ring and 32 subsequent events
-to the compositor log. It detects an unexpectedly changing *idle* output;
-stable samples do not prove an actively rendered guest frame was correct.
+in the already mapped scanout per completed/idle flip, without GPU readback
+or per-frame logging. A changed sample on the same buffer with no intervening
+output commit, a failed render wait, or a one-frame impulse at eight or more
+sites with otherwise stable neighbours dumps the ring and 32 subsequent events
+to the compositor log. These are diagnostic triggers, not a proof of cause;
+stable samples cannot prove an actively rendered guest frame was correct.
 
 `display_pipe` (meson `-Ddisplay_pipe=true`, define `PS5WL_DISPLAY_PIPE`, default off, nothing compiled in when off)
 measures the compositor's share of the guest present -> done -> flip pipeline on `CLOCK_MONOTONIC`, the clock of the core's

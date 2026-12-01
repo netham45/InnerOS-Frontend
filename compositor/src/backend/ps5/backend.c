@@ -118,6 +118,9 @@ struct ps5_backend {
  uint32_t flight_baseline_commit, flight_baseline_index;
  unsigned flight_follow;
  bool flight_baseline, flight_reported;
+ uint32_t flight_samples[3][64];
+ uint64_t flight_last_impulse_flip;
+
 
 #if PS5WL_PROFILE
  uint64_t profile_prev_flip_ns, profile_prev_scene_ns, profile_window_ns;
@@ -292,16 +295,51 @@ static void flight_dump(struct ps5_backend *b, const char *reason) {
  * view of 64 sites without an intervening output commit is an anomaly;
  * changing guest content is outside this detector's contract. The GPU may
  * write without a C store, so each sample needs a volatile physical load. */
-static uint64_t flight_hash(struct ps5_backend *b) {
+static uint64_t flight_hash(struct ps5_backend *b, uint32_t *samples) {
  const volatile uint32_t *pixels = b->buffers[b->displayed].data;
  uint64_t hash = UINT64_C(1469598103934665603);
  for (unsigned y = 0; y < 8; y++)
   for (unsigned x = 0; x < 8; x++) {
    const unsigned px = 120 + x * 240, py = 110 + y * 120;
-   hash ^= pixels[(py / 128) * (128 * WIDTH) + (b->xoff[px] ^ b->yoff[py % 128])];
+   const uint32_t pixel = pixels[(py / 128) * (128 * WIDTH) + (b->xoff[px] ^ b->yoff[py % 128])];
+   if (samples) samples[y * 8 + x] = pixel;
+   hash ^= pixel;
    hash *= UINT64_C(1099511628211);
   }
  return hash;
+}
+
+/* One-frame speckle is a large impulse against two near-identical neighbours,
+ * unlike scene motion. This is a diagnostic trigger, not a proof of cause. */
+static unsigned flight_rgb_distance(uint32_t a, uint32_t b) {
+ unsigned distance = 0;
+ for (unsigned channel = 0; channel < 3; channel++) {
+  const unsigned shift = channel * 8, x = (a >> shift) & 255, y = (b >> shift) & 255;
+  const unsigned delta = x > y ? x - y : y - x;
+  if (delta > distance) distance = delta;
+ }
+ return distance;
+}
+
+static void flight_check_impulse(struct ps5_backend *b) {
+ if (b->flips < 3 || (b->flight_last_impulse_flip &&
+     b->flips - b->flight_last_impulse_flip < 128)) return;
+ const uint32_t *a = b->flight_samples[(b->flips - 2) % 3];
+ const uint32_t *middle = b->flight_samples[(b->flips - 1) % 3];
+ const uint32_t *c = b->flight_samples[b->flips % 3];
+ unsigned stable = 0, impulse = 0;
+ for (unsigned i = 0; i < 64; i++) {
+  if (flight_rgb_distance(a[i], c[i]) >= 16) continue;
+  stable++;
+  if (flight_rgb_distance(a[i], middle[i]) > 60 &&
+      flight_rgb_distance(middle[i], c[i]) > 60) impulse++;
+ }
+ if (stable >= 16 && impulse >= 8) {
+  b->flight_last_impulse_flip = b->flips;
+  ps5log("gpu-flight impulse changed=%u stable=%u middle_flip=%llu", impulse,
+   stable, (unsigned long long)(b->flips - 1));
+  flight_dump(b, "transient-scanout-impulse");
+ }
 }
 
 static bool output_commit(struct wlr_output *output, const struct wlr_output_state *s) {
@@ -453,7 +491,7 @@ static int idle_flip(void *data) {
   int rc = sceVideoOutSubmitFlip(b->video, b->displayed, 1, b->flips + 1);
   b->pending_index = b->displayed;
   if (rc == 0) {
-   const uint64_t hash = flight_hash(b);
+   const uint64_t hash = flight_hash(b, NULL);
    flight_record(b, FLIGHT_IDLE, mono_ns(), b->displayed, hash, true);
    if (b->flight_baseline && !b->flight_reported &&
        b->flight_baseline_commit == b->commit_seq &&
@@ -528,10 +566,11 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   b->pending_buffer = NULL;
  }
  ++b->flips;
- const uint64_t hash = flight_hash(b);
+ const uint64_t hash = flight_hash(b, b->flight_samples[b->flips % 3]);
  flight_record(b, FLIGHT_FLIP,
   (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec,
   b->displayed, hash, true);
+ flight_check_impulse(b);
  if (!b->flight_baseline || b->flight_baseline_commit != b->commit_seq ||
      b->flight_baseline_index != b->displayed) {
   b->flight_baseline_hash = hash;
