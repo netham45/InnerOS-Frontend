@@ -40,6 +40,7 @@ jobs:
       CORE_TAG: ${{ vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
       PS5WL_ZC_TRACE: 'false'
       PS5WL_GPUD_HOST3D: '1'
+      PS5WL_GPUD_PHASE_HIST: ${{ github.ref_name == 'v0.1.10' && '1' || '0' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -84,7 +85,11 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends podman uidmap
           fi
-          env/run python3 gpu-server/build.py ps5 --host3d
+          gpud_flags=(--host3d)
+          if [[ "$PS5WL_GPUD_PHASE_HIST" == 1 ]]; then
+            gpud_flags+=(--phase-hist)
+          fi
+          env/run python3 gpu-server/build.py ps5 "${gpud_flags[@]}"
           # The portable ABI seal's paths are relative to its own directory.
           cd "$GITHUB_WORKSPACE/build/core-release"
           LKL_TREE="$PWD" PS5WL_CORE_BLOB="$PWD/lkl-core-ps5.blob" \
@@ -137,6 +142,7 @@ jobs:
                   'data_root': os.environ['PS5WL_DATA_ROOT'],
                   'runtime_env': {'PS5WL_RUNTIME_DIR': os.environ['INNEROS_RUNTIME_DIR']},
                   'gpud_host3d': os.environ['PS5WL_GPUD_HOST3D'] == '1',
+                  'gpud_phase_hist': os.environ['PS5WL_GPUD_PHASE_HIST'] == '1',
                   'zc_trace': os.environ['PS5WL_ZC_TRACE'] == 'true',
               },
           }
