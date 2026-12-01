@@ -1,0 +1,54 @@
+radv/ps5: let the foreground occlusion oracle inspect raw backend counters
+
+This private diagnostic is called after the oracle's fence retires. It does
+not read query memory on the normal render path and does not change results.
+
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -2035,6 +2035,36 @@
+    }
+ }
+ 
++#ifdef RADV_PS5
++/* Private foreground oracle ABI. Call only after all GPU writes to the slot
++ * have completed. Returns the number of begin/end pairs copied, or zero. */
++__attribute__((visibility("default"))) uint32_t
++ps5wl_radv_occlusion_snapshot(VkDevice device, VkQueryPool pool, uint32_t query, uint64_t *pairs,
++                              uint32_t pair_capacity, uint64_t *enabled_mask);
++
++uint32_t
++ps5wl_radv_occlusion_snapshot(VkDevice _device, VkQueryPool _pool, uint32_t query, uint64_t *pairs,
++                              uint32_t pair_capacity, uint64_t *enabled_mask)
++{
++   VK_FROM_HANDLE(radv_device, device, _device);
++   VK_FROM_HANDLE(radv_query_pool, pool, _pool);
++   if (!device || !pool || pool->vk.base.device != &device->vk || pool->vk.query_type != VK_QUERY_TYPE_OCCLUSION ||
++       query >= pool->vk.query_count || !pairs || !enabled_mask)
++      return 0;
++
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   const uint32_t count = pdev->info.max_render_backends;
++   if (count > pair_capacity || pool->stride != 2 * sizeof(*pairs) * count)
++      return 0;
++
++   const p_atomic_uint64_t *raw = (const p_atomic_uint64_t *)(pool->ptr + (uint64_t)query * pool->stride);
++   for (uint32_t i = 0; i < count * 2; i++)
++      pairs[i] = p_atomic_read(&raw[i].value);
++   *enabled_mask = pdev->info.enabled_rb_mask;
++   return count;
++}
++#endif
++
+ static void
+ radv_destroy_query_pool(struct radv_device *device, const VkAllocationCallbacks *pAllocator,
+                         struct radv_query_pool *pool)
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -9,6 +9,7 @@
+ 		ps5wl_radv_memory_by_device;
+ 		ps5wl_radv_memory_donated;
+ 		ps5wl_radv_direct_free_total;
++		ps5wl_radv_occlusion_snapshot;
+ 		ps5wl_radv_pipeline_profile;
+ 	local:
+ 		*;

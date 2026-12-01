@@ -1,16 +1,21 @@
 /* SPDX-License-Identifier: MIT */
+#define _POSIX_C_SOURCE 200809L
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #include "radv-occlusion-frag.h"
 #include "radv-occlusion-vert.h"
 
 #ifdef PS5WL_PS5
+#include <dlfcn.h>
 #include <unistd.h>
 #include "ps5.h"
 #include "ps5log.h"
@@ -113,13 +118,19 @@ pipeline(VkDevice device, VkRenderPass pass, VkPipelineLayout layout)
 }
 
 static void
-submit(VkDevice device, VkQueue queue, const VkCommandBuffer *cmds, uint32_t count, VkFence fence)
+submit_async(VkDevice device, VkQueue queue, const VkCommandBuffer *cmds, uint32_t count, VkFence fence)
 {
     VK(vkEndCommandBuffer(cmds[count - 1]));
     const VkSubmitInfo info = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = count, .pCommandBuffers = cmds };
     VK(vkResetFences(device, 1, &fence));
     VK(vkQueueSubmit(queue, 1, &info, fence));
+}
+
+static void
+submit(VkDevice device, VkQueue queue, const VkCommandBuffer *cmds, uint32_t count, VkFence fence)
+{
+    submit_async(device, queue, cmds, count, fence);
     VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(3000000000)));
 }
 
@@ -130,6 +141,140 @@ begin(VkCommandBuffer cmd)
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VK(vkBeginCommandBuffer(cmd, &info));
 }
+
+static uint64_t
+monotonic_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+}
+
+struct race_probe {
+    VkDevice device;
+    VkQueue queue;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkQueryPool pool;
+    VkEvent reset_done;
+    atomic_bool release_tail;
+    atomic_bool read_done;
+    VkResult event;
+    VkResult result;
+    uint64_t data[2];
+};
+
+static const VkQueryResultFlags race_flags =
+    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+
+static void
+sleep_ms(void)
+{
+    const struct timespec delay = { .tv_nsec = 1000000 };
+    nanosleep(&delay, NULL);
+}
+
+static void *
+probe_race(void *data)
+{
+    struct race_probe *probe = data;
+    submit_async(probe->device, probe->queue, &probe->cmd, 1, probe->fence);
+    do {
+        probe->event = vkGetEventStatus(probe->device, probe->reset_done);
+        if (probe->event != VK_EVENT_RESET)
+            break;
+        sleep_ms();
+    } while (!atomic_load(&probe->release_tail));
+    if (probe->event == VK_EVENT_SET)
+        probe->result = vkGetQueryPoolResults(probe->device, probe->pool, FIRST + 1, 1,
+                                            sizeof(probe->data), probe->data, sizeof(probe->data),
+                                            race_flags);
+    atomic_store(&probe->read_done, 1);
+    return NULL;
+}
+
+/* Reproduce UE4's reset-and-event ordering, then hold the rest of the batch
+ * so a guest driver's appended feedback command buffer cannot run yet. */
+static int
+check_reset_race(VkDevice device, VkQueue queue, VkCommandBuffer cmd, VkFence fence, VkQueryPool pool)
+{
+    struct race_probe probe = { .device = device, .queue = queue, .cmd = cmd, .fence = fence,
+        .pool = pool, .event = VK_EVENT_RESET, .result = VK_NOT_READY, .data = { UINT64_MAX, UINT64_MAX } };
+    const VkEventCreateInfo create = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+    VkEvent release;
+    VK(vkCreateEvent(device, &create, NULL, &probe.reset_done));
+    VK(vkCreateEvent(device, &create, NULL, &release));
+    begin(cmd);
+    vkCmdResetQueryPool(cmd, pool, FIRST, COUNT);
+    vkCmdSetEvent(cmd, probe.reset_done, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    vkCmdWaitEvents(cmd, 1, &release, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    0, NULL, 0, NULL, 0, NULL);
+
+    /* Release on timeout too: some software drivers drain the queue even
+     * for a non-WAIT host query, so their result cannot observe the window. */
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, probe_race, &probe))
+        fail("create reset-race probe thread", VK_ERROR_INITIALIZATION_FAILED);
+    const uint64_t deadline = monotonic_ns() + UINT64_C(500000000);
+    while (!atomic_load(&probe.read_done) && monotonic_ns() < deadline)
+        sleep_ms();
+    const int observed_window = atomic_load(&probe.read_done);
+    atomic_store(&probe.release_tail, 1);
+    VK(vkSetEvent(device, release));
+    if (pthread_join(worker, NULL))
+        fail("join reset-race probe thread", VK_ERROR_INITIALIZATION_FAILED);
+    VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(3000000000)));
+    uint64_t after_tail[] = { UINT64_MAX, UINT64_MAX };
+    VkResult after = vkGetQueryPoolResults(device, pool, FIRST + 1, 1, sizeof(after_tail), after_tail,
+                                         sizeof(after_tail), race_flags);
+    vkDestroyEvent(device, release, NULL);
+    vkDestroyEvent(device, probe.reset_done, NULL);
+
+    report("reset-race gate=%s event=%d first=%d/%" PRIu64 "/%" PRIu64 " after-tail=%d/%" PRIu64 "/%" PRIu64
+           " (VkResult/samples/availability)", observed_window ? "held" : "timed-out", probe.event,
+           probe.result, probe.data[0], probe.data[1], after, after_tail[0], after_tail[1]);
+    if (after != VK_NOT_READY || after_tail[0] != UINT64_MAX || after_tail[1]) {
+        report("FAIL reset-race: invalid result after the tail");
+        return 1;
+    }
+    if (!observed_window) {
+        report("SKIP reset-race: driver did not return a result while the tail was held");
+        return 77;
+    }
+    if (probe.event != VK_EVENT_SET || probe.result != VK_NOT_READY ||
+        probe.data[0] != UINT64_MAX || probe.data[1]) {
+        report("FAIL reset-race: previous generation visible after reset or invalid result");
+        return 1;
+    }
+    report("PASS reset-race: availability cleared before the tail");
+    return 0;
+}
+
+#ifdef PS5WL_PS5
+static void
+dump_raw_occlusion(VkDevice device, VkQueryPool pool)
+{
+    typedef uint32_t (*snapshot_fn)(VkDevice, VkQueryPool, uint32_t, uint64_t *, uint32_t, uint64_t *);
+    const snapshot_fn snapshot = (snapshot_fn)dlsym(RTLD_DEFAULT, "ps5wl_radv_occlusion_snapshot");
+    if (!snapshot) {
+        report("raw counters: not available in this RADV build");
+        return;
+    }
+    for (uint32_t visible = 0; visible < 2; visible++) {
+        const uint32_t query = FIRST + 2 + visible; /* Both are precise when supported. */
+        uint64_t pairs[128], enabled_mask;
+        const uint32_t count = snapshot(device, pool, query, pairs, 64, &enabled_mask);
+        if (!count) {
+            report("raw counters: RADV snapshot failed for query=%u", query);
+            return;
+        }
+        report("raw query=%u visible=%u pairs=%u enabled_mask=%#" PRIx64, query, visible, count, enabled_mask);
+        for (uint32_t rb = 0; rb < count; rb++)
+            report("raw query=%u rb=%u begin=%016" PRIx64 " end=%016" PRIx64, query, rb, pairs[2 * rb],
+                   pairs[2 * rb + 1]);
+    }
+}
+#endif
 
 static int
 validate(VkDevice device, VkQueryPool pool, const uint8_t *mapped, unsigned frame, VkBool32 precise)
@@ -180,8 +325,13 @@ validate(VkDevice device, VkQueryPool pool, const uint8_t *mapped, unsigned fram
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+    const int reset_race = argc == 2 && !strcmp(argv[1], "--reset-race");
+    if (argc != 1 && !reset_race) {
+        fprintf(stderr, "usage: %s [--reset-race]\n", argv[0]);
+        return 2;
+    }
 #ifdef PS5WL_PS5
     if (ps5log_init("ps5wl-radv-occlusion", 9651))
         return 1;
@@ -309,6 +459,12 @@ main(void)
         VkCommandBuffer cmd = cmds[0];
         /* Check reset publication separately after an earlier nonzero frame. */
         if (frame == 1) {
+            if (reset_race) {
+                result = check_reset_race(device, queue, cmd, fence, query_pool);
+                if (result)
+                    break;
+                VK(vkResetCommandPool(device, pool, 0));
+            }
             begin(cmd);
             vkCmdResetQueryPool(cmd, query_pool, FIRST, COUNT);
             submit(device, queue, cmds, 1, fence);
@@ -354,6 +510,10 @@ main(void)
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
                              0, NULL, 1, &to_host, 0, NULL);
         submit(device, queue, cmds, cmd_count, fence);
+#ifdef PS5WL_PS5
+        if (!frame)
+            dump_raw_occlusion(device, query_pool);
+#endif
         result = validate(device, query_pool, mapped, frame, features.occlusionQueryPrecise);
         if (result)
             break;

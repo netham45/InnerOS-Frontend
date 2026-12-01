@@ -200,6 +200,10 @@ launch. The expected line is:
 `PASS 2064 alternating queries, 15 pool reuses, GPU and host 32/64-bit results agree`.
 The test also checks reset invalidation, nonzero pool/destination offsets and
 padding. Each GPU fence wait has a three-second deadline.
+With Mesa `0044`, the foreground native oracle also prints one visible and
+one occluded query's raw begin/end pair for each backend, after the fence.
+`enabled_mask` identifies the backends RADV sums. Check bit 63 in both words
+and compare their summed difference with the host and GPU-copy counts.
 
 The same fixture can compare the guest Venus feedback path to direct query
 reads. Build with the guest Vulkan loader, then run first with stock
@@ -212,10 +216,21 @@ for stage in vert frag; do
     glslangValidator -V --vn "radv_occlusion_$stage" \
         -o "$work/radv-occlusion-$stage.h" "$test_dir/radv-occlusion.$stage"
 done
-cc -std=c11 -O2 -I"$work" "$test_dir/radv-occlusion.c" -lvulkan -o "$work/radv-occlusion"
+cc -std=c11 -O2 -pthread -I"$work" "$test_dir/radv-occlusion.c" -lvulkan -o "$work/radv-occlusion"
 "$work/radv-occlusion"
 VN_PERF=no_query_feedback "$work/radv-occlusion"
 ```
+
+For the event/reset window, run `"$work/radv-occlusion" --reset-race` with
+and without `VN_PERF=no_query_feedback`. It first publishes a visible
+query, resets the pool, signals an event, then holds the batch before any
+appended query feedback. With `gate=held`, both `first` and `after-tail`
+should read `VK_NOT_READY` (`1`), leave the sample sentinel unchanged and
+report availability zero. A stale `VK_SUCCESS` with availability set
+only in `first` indicates a query feedback ordering bug. `gate=timed-out`
+(exit 77) is inconclusive: the test releases the tail after 500 ms to
+allow drivers that drain the queue to return. This mode is intended for
+the guest or an isolated test session, not an active desktop.
 
 Run on the console or its guest only after the active game/session allows it.
 Passing against a host software implementation validates the oracle, not PS5
