@@ -181,6 +181,47 @@ swapchain availability on the PS5, not proof that a real console frame presents.
 Hardware and host acceptance results belong in `clients/vkcube/README.md`;
 none are implied by this design description.
 
+## PS5 occlusion query regression
+
+The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses
+bottom-of-pipe synchronization before a `WAIT` occlusion result copy and
+removes the per-backend shader spin. It keeps the real result and availability
+checks. Other query types and non-PS5 drivers keep their original paths.
+
+After a PS5 compositor build, compile the native oracle with:
+
+```sh
+env/run meson compile -C build/ps5/compositor-session ps5wl-radv-occlusion
+```
+
+Run `ps5wl-radv-occlusion` as a foreground PS5 payload with the matching
+installed RADV library and a collector on TCP 9651. It refuses background
+launch. The expected line is:
+`PASS 2064 alternating queries, 15 pool reuses, GPU and host 32/64-bit results agree`.
+The test also checks reset invalidation, nonzero pool/destination offsets and
+padding. Each GPU fence wait has a three-second deadline.
+
+The same fixture can compare the guest Venus feedback path to direct query
+reads. Build with the guest Vulkan loader, then run first with stock
+settings and again with `VN_PERF=no_query_feedback`:
+
+```sh
+test_dir=$PWD/compositor/tests
+work=$(mktemp -d)
+for stage in vert frag; do
+    glslangValidator -V --vn "radv_occlusion_$stage" \
+        -o "$work/radv-occlusion-$stage.h" "$test_dir/radv-occlusion.$stage"
+done
+cc -std=c11 -O2 -I"$work" "$test_dir/radv-occlusion.c" -lvulkan -o "$work/radv-occlusion"
+"$work/radv-occlusion"
+VN_PERF=no_query_feedback "$work/radv-occlusion"
+```
+
+Run on the console or its guest only after the active game/session allows it.
+Passing against a host software implementation validates the oracle, not PS5
+query ordering. Close the Psychonauts 2 check by repeating the same scene
+with no `VN_PERF` override and verifying that objects remain stable.
+
 ## ICD unload regression
 
 The Venus-host lavapipe stand-in also applies

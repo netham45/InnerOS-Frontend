@@ -211,6 +211,21 @@ if meson.is_cross_build()
   # alias diagnostic's SDK dlopen() of this library returned NULL on PS5.
   # This target has no libGL/Gallium or guest-core dependency.
   ps5_radv_dso = meson.project_source_root() / '../build/ps5/sysroot/lib/libvulkan.so.1'
+  occlusion_glslang = find_program('glslangValidator', 'glslang', native: true)
+  occlusion_shaders = []
+  foreach stage : ['vert', 'frag']
+    occlusion_shaders += custom_target('radv-occlusion-' + stage,
+      input: 'tests/radv-occlusion.' + stage,
+      output: 'radv-occlusion-' + stage + '.h',
+      command: [occlusion_glslang, '-V', '--vn', 'radv_occlusion_' + stage, '-o', '@OUTPUT@', '@INPUT@'])
+  endforeach
+  executable('ps5wl-radv-occlusion',
+    ['tests/radv-occlusion.c', '../common/ps5log/ps5log.c'] + occlusion_shaders,
+    include_directories: includes + [include_directories('src/backend/ps5', '../common/ps5log')],
+    dependencies: [dependency('threads'), wlroots, wayland_server, cc.find_library('kernel_sys'),
+      cc.find_library('SceSystemService')],
+    link_args: [ps5_radv_dso, ps5_runpath],
+    build_by_default: false)
   executable('ps5wl-scanout-alias',
     ['tests/scanout-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources,
       '../common/ps5log/ps5log.c'],

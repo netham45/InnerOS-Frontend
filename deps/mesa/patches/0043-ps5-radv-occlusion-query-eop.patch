@@ -1,0 +1,207 @@
+radv/ps5: order occlusion query copies at bottom-of-pipe
+
+PS5/GFX10.3 adaptation of Mesa MR 44968 (4b96735d8bb2, 1e4fa8d05d14).
+Use the existing command-buffer EOP fence and do not spin on a per-RB
+availability word (the old signed compare against INT32_MIN always passed).
+Only occlusion changes on PS5; keep the other query and hardware paths.
+
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -163,6 +163,7 @@
+    RADV_CMD_FLAG_START_PIPELINE_STATS = 1 << 14,
+    RADV_CMD_FLAG_STOP_PIPELINE_STATS = 1 << 15,
+    RADV_CMD_FLAG_VGT_STREAMOUT_SYNC = 1 << 16,
++   RADV_CMD_FLAG_SYNC_BOTTOM_OF_PIPE = 1 << 17,
+ 
+    RADV_CMD_FLUSH_AND_INV_FRAMEBUFFER = (RADV_CMD_FLAG_FLUSH_AND_INV_CB | RADV_CMD_FLAG_FLUSH_AND_INV_CB_META |
+                                          RADV_CMD_FLAG_FLUSH_AND_INV_DB | RADV_CMD_FLAG_FLUSH_AND_INV_DB_META),
+--- a/src/amd/vulkan/radv_cs.c
++++ b/src/amd/vulkan/radv_cs.c
+@@ -39,7 +39,7 @@
+ {
+    const bool is_mec = cs->hw_ip == AMD_IP_COMPUTE;
+    uint32_t gcr_cntl = 0;
+-   unsigned cb_db_event = 0;
++   unsigned eop_event = 0;
+ 
+    /* We don't need these. */
+    assert(!(flush_bits & (RADV_CMD_FLAG_VGT_STREAMOUT_SYNC)));
+@@ -111,18 +111,24 @@
+ 
+       if ((flush_bits & (RADV_CMD_FLAG_FLUSH_AND_INV_CB | RADV_CMD_FLAG_FLUSH_AND_INV_DB)) ==
+           (RADV_CMD_FLAG_FLUSH_AND_INV_CB | RADV_CMD_FLAG_FLUSH_AND_INV_DB)) {
+-         cb_db_event = V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT;
++         eop_event = V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT;
+       } else if (flush_bits & RADV_CMD_FLAG_FLUSH_AND_INV_CB) {
+-         cb_db_event = V_028A90_FLUSH_AND_INV_CB_DATA_TS;
++         eop_event = V_028A90_FLUSH_AND_INV_CB_DATA_TS;
+       } else if (flush_bits & RADV_CMD_FLAG_FLUSH_AND_INV_DB) {
+          if (gfx_level == GFX11) {
+-            cb_db_event = V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT;
++            eop_event = V_028A90_CACHE_FLUSH_AND_INV_TS_EVENT;
+          } else {
+-            cb_db_event = V_028A90_FLUSH_AND_INV_DB_DATA_TS;
++            eop_event = V_028A90_FLUSH_AND_INV_DB_DATA_TS;
+          }
+       } else {
+          assert(0);
+       }
++   } else if (flush_bits & RADV_CMD_FLAG_SYNC_BOTTOM_OF_PIPE) {
++      /* A single event orders previous DB query writes before the copy.
++       * Combine it with the requested cache actions before the CP wait. */
++      assert(!is_mec);
++      eop_event = V_028A90_BOTTOM_OF_PIPE_TS;
++      gcr_cntl |= S_587_SEQ(V_587_SEQ_FORWARD);
+    } else {
+       /* Wait for graphics shaders to go idle if requested. */
+       if (flush_bits & RADV_CMD_FLAG_PS_PARTIAL_FLUSH) {
+@@ -148,10 +154,10 @@
+       *sqtt_flush_bits |= RGP_FLUSH_CS_PARTIAL_FLUSH;
+    }
+ 
+-   if (cb_db_event) {
++   if (eop_event) {
+       if (gfx_level >= GFX11) {
+          /* Send an event that flushes caches. */
+-         ac_emit_cp_release_mem_pws(cs->b, gfx_level, cs->hw_ip, cb_db_event, gcr_cntl & C_587_GLI_INV);
++         ac_emit_cp_release_mem_pws(cs->b, gfx_level, cs->hw_ip, eop_event, gcr_cntl & C_587_GLI_INV);
+ 
+          gcr_cntl &= C_587_GLK_WB & C_587_GLK_INV & C_587_GLV_INV & C_587_GL2_INV & C_587_GL2_WB; /* keep SEQ */
+ 
+@@ -159,12 +165,11 @@
+             gcr_cntl &= C_587_GLM_WB & C_587_GLM_INV & C_587_GL1_INV;
+ 
+          /* Wait for the event and invalidate remaining caches if needed. */
+-         ac_emit_cp_acquire_mem_pws(cs->b, gfx_level, cs->hw_ip, cb_db_event, V_581B_CP_PFP, 0, gcr_cntl);
++         ac_emit_cp_acquire_mem_pws(cs->b, gfx_level, cs->hw_ip, eop_event, V_581B_CP_PFP, 0, gcr_cntl);
+ 
+          gcr_cntl = 0; /* all done */
+       } else {
+-         /* CB/DB flush and invalidate (or possibly just a wait for a
+-          * meta flush) via RELEASE_MEM.
++         /* CB/DB flush and invalidate or bottom-of-pipe wait via RELEASE_MEM.
+           *
+           * Combine this with other cache flushes when possible; this
+           * requires affected shaders to be idle, so do it after the
+@@ -190,7 +195,7 @@
+          (*flush_cnt)++;
+ 
+          radv_cs_emit_write_event_eop(
+-            cs, gfx_level, cb_db_event,
++            cs, gfx_level, eop_event,
+             S_491_GLM_WB(glm_wb) | S_491_GLM_INV(glm_inv) | S_491_GLV_INV(glv_inv) | S_491_GL1_INV(gl1_inv) |
+                S_491_GL2_INV(gl2_inv) | S_491_GL2_WB(gl2_wb) | S_491_SEQ(gcr_seq),
+             EOP_DST_SEL_MEM, EOP_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM, EOP_DATA_SEL_VALUE_32BIT, flush_va, *flush_cnt, 0);
+@@ -209,7 +214,7 @@
+    /* Ignore fields that only modify the behavior of other fields. */
+    if (gcr_cntl & C_587_GL2_RANGE & C_587_SEQ & (gfx_level >= GFX12 ? ~0 : C_587_GL1_RANGE)) {
+       ac_emit_cp_acquire_mem(cs->b, gfx_level, cs->hw_ip, V_581A_PREFETCH_PARSER, gcr_cntl);
+-   } else if ((cb_db_event || (flush_bits & (RADV_CMD_FLAG_VS_PARTIAL_FLUSH | RADV_CMD_FLAG_PS_PARTIAL_FLUSH |
++   } else if ((eop_event || (flush_bits & (RADV_CMD_FLAG_VS_PARTIAL_FLUSH | RADV_CMD_FLAG_PS_PARTIAL_FLUSH |
+                                              RADV_CMD_FLAG_CS_PARTIAL_FLUSH))) &&
+               !is_mec) {
+       /* We need to ensure that PFP waits as well. */
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -192,6 +192,7 @@
+ /**
+  * Occlusion query
+  */
++#ifndef RADV_PS5
+ static bool
+ radv_occlusion_query_use_l2(const struct radv_physical_device *pdev)
+ {
+@@ -201,9 +202,14 @@
+     */
+    return pdev->info.gfx_level >= GFX9;
+ }
++#endif
+ 
+ static nir_shader *
+-build_occlusion_query_shader(uint64_t enabled_rb_mask, uint32_t max_render_backends, bool use_l2)
++build_occlusion_query_shader(uint64_t enabled_rb_mask, uint32_t max_render_backends
++#ifndef RADV_PS5
++                             , bool use_l2
++#endif
++)
+ {
+    /* the shader this builds is roughly
+     *
+@@ -270,6 +276,7 @@
+    nir_store_var(&b, outer_counter, nir_imm_int(&b, 0), 0x1);
+    nir_store_var(&b, available, nir_imm_true(&b), 0x1);
+ 
++#ifndef RADV_PS5
+    if (use_l2) {
+       nir_def *query_result_wait = nir_test_mask(&b, flags, VK_QUERY_RESULT_WAIT_BIT);
+       nir_push_if(&b, query_result_wait);
+@@ -292,6 +299,7 @@
+       }
+       nir_pop_if(&b, NULL);
+    }
++#endif
+ 
+    nir_push_loop(&b);
+ 
+@@ -411,6 +419,7 @@
+ radv_copy_occlusion_query_result(struct radv_cmd_buffer *cmd_buffer, struct radv_query_pool *pool, uint32_t first_query,
+                                  uint32_t query_count, uint64_t dst_va, uint64_t stride, VkQueryResultFlags flags)
+ {
++#ifndef RADV_PS5
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+@@ -432,6 +441,7 @@
+       }
+    }
+ 
++#endif
+    radv_query_shader(cmd_buffer, VK_QUERY_TYPE_OCCLUSION, pool->bo, first_query * pool->stride, dst_va, pool->stride,
+                      stride, query_count, flags, 0, 0, false);
+ }
+@@ -1880,8 +1890,12 @@
+ 
+    switch (query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
++#ifdef RADV_PS5
++      cs = build_occlusion_query_shader(pdev->info.enabled_rb_mask, pdev->info.max_render_backends);
++#else
+       cs = build_occlusion_query_shader(pdev->info.enabled_rb_mask, pdev->info.max_render_backends,
+                                         radv_occlusion_query_use_l2(pdev));
++#endif
+       break;
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+       cs = build_pipeline_statistics_query_shader(radv_get_pipelinestat_query_size(device),
+@@ -1963,8 +1977,18 @@
+ 
+    cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_INV_L2 | RADV_CMD_FLAG_INV_VCACHE;
+ 
+-   if (flags & VK_QUERY_RESULT_WAIT_BIT)
+-      cmd_buffer->state.flush_bits |= RADV_CMD_FLUSH_AND_INV_FRAMEBUFFER;
++   if (flags & VK_QUERY_RESULT_WAIT_BIT) {
++#ifdef RADV_PS5
++      if (query_type == VK_QUERY_TYPE_OCCLUSION) {
++         /* Only the graphics queue can produce occlusion results. A copy on
++          * another queue relies on the application's Vulkan synchronization
++          * and the producer's end-of-pipe flush. */
++         if (cmd_buffer->qf == RADV_QUEUE_GENERAL)
++            cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_SYNC_BOTTOM_OF_PIPE;
++      } else
++#endif
++         cmd_buffer->state.flush_bits |= RADV_CMD_FLUSH_AND_INV_FRAMEBUFFER;
++   }
+ 
+    radv_unaligned_dispatch(cmd_buffer, count, 1, 1);
+ 
+@@ -2790,6 +2814,11 @@
+    switch (query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+       radv_end_occlusion_query(cmd_buffer, va);
++#ifdef RADV_PS5
++      /* Fold this into the next query reset or the end of this command buffer
++       * if no WAIT copy has already ordered the DB writes. */
++      cmd_buffer->active_query_flush_bits |= RADV_CMD_FLAG_SYNC_BOTTOM_OF_PIPE;
++#endif
+       break;
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+       radv_end_pipeline_stat_query(cmd_buffer, pool, va, avail_va);
