@@ -1,0 +1,15 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -10101,8 +10101,10 @@
+ 
+          if (compressed) {
+             glformat = tex_conv_table[res->base.format].internalformat;
+-            comp_size = util_format_get_nblocks(res->base.format, info->box->width,
+-                                                info->box->height) * util_format_get_blocksize(res->base.format);
++            /* glCompressedTexSubImage3D's imageSize covers every layer, not
++             * only the first slice. send_size includes box->depth and is
++             * already checked against UINT_MAX above for compressed uploads. */
++            comp_size = (uint32_t)send_size;
+          }
+ 
+          if (glformat == 0) {

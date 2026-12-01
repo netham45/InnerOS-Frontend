@@ -1170,6 +1170,8 @@ draw), 0047 (an alpha-only buffer's constant blend factor is `CONSTANT_ALPHA`, n
 32-bit depth conversion: a cleared 1.0 came back as 0xffff00ff), 0049 (alpha-only integer buffers and every MRT slot keep alpha in R),
 0050 (point-sprite replacement also applies to polygons drawn with `glPolygonMode(POINT)`), 0051 (a dual-source output next to
 `gl_FragColor` stays a second output of draw buffer 0 instead of becoming draw buffer 1).
+0073 fixes compressed 2D-array/3D sub-uploads: vrend already repacked all layers, but passed only one layer's byte count to
+`glCompressedTexSubImage3D`. The multi-layer case is covered by `conformance/tools/s3tcarray.c` alongside its single-layer test.
 Venus (`dEQP-VK`, copy route, 16,200 sampled cases over 18 groups beyond api/memory): 0 ours-only except the sparse family. Sparse
 images (`sparse_resources.shader_intrinsics`, `image_rebind`, `image_sparse_memory_aliasing`, `glsl.texture_functions.*sparse_*`, about 15% of
 the sparse group) fail only with lavapipe as the host: every host-visible allocation is a host-pointer import (the pool / SHM design) and

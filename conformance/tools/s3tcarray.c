@@ -36,13 +36,29 @@ int main(int argc, char **argv)
         for (int i = 0; i < total; i++) if (src[i] != dst[i]) { if (first < 0) first = i; bad++; }
         printf("%s: upload err=0x%x, %d of %d bytes differ%s", targets[t] == GL_TEXTURE_3D ? "3D" : "2D_ARRAY", err, bad, total, bad ? "" : "\n");
         if (bad) printf(" (first at layer %d offset %d: sent %02x got %02x)\n", first / lsz, first % lsz, src[first], dst[first]);
-        /* sub-upload of one layer then read */
+        /* Test a single-layer update and a multi-layer transfer: vrend must
+         * pass all layers' bytes to glCompressedTexSubImage3D. */
         for (int i = 0; i < lsz; i++) src[2 * lsz + i] ^= 0x5a;
         glCompressedTexSubImage3D(targets[t], 0, 0, 0, 2, w, h, 1, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, lsz, src + 2 * lsz);
         glGetCompressedTexImage(targets[t], 0, dst);
         bad = 0; for (int i = 0; i < total; i++) if (src[i] != dst[i]) bad++;
         printf("%s after layer-2 sub-upload: %d bytes differ\n", targets[t] == GL_TEXTURE_3D ? "3D" : "2D_ARRAY", bad);
         bad_total += bad;
+        if (layers > 3) {
+            const int z = 1, depth = layers - z;
+            for (int i = z * lsz; i < total; i++) src[i] ^= 0xa5;
+            glCompressedTexSubImage3D(targets[t], 0, 0, 0, z, w, h, depth,
+                                      GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, depth * lsz, src + z * lsz);
+            err = glGetError();
+            glGetCompressedTexImage(targets[t], 0, dst);
+            bad = 0; first = -1;
+            for (int i = 0; i < total; i++) if (src[i] != dst[i]) { if (first < 0) first = i; bad++; }
+            printf("%s after %d-layer sub-upload: err=0x%x, %d bytes differ%s",
+                   targets[t] == GL_TEXTURE_3D ? "3D" : "2D_ARRAY", depth, err, bad, bad ? "" : "\n");
+            if (bad) printf(" (first at layer %d offset %d: sent %02x got %02x)\n",
+                            first / lsz, first % lsz, src[first], dst[first]);
+            bad_total += bad + (err != GL_NO_ERROR);
+        }
     }
     return bad_total != 0;
 }
