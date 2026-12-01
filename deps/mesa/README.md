@@ -232,6 +232,20 @@ only in `first` indicates a query feedback ordering bug. `gate=timed-out`
 allow drivers that drain the queue to return. This mode is intended for
 the guest or an isolated test session, not an active desktop.
 
+The host-only fix in `gpu-server/core/patches/0070-venus-query-feedback-reset-before-events.patch`
+recognizes the guest's 64-bit query feedback copies and clears their
+availability slots in the application's own `vkCmdResetQueryPool` command
+buffer, before a following event can signal. It preserves the later Venus
+feedback copy and all occlusion result values. Run `--reset-race` against
+gpud before and after applying the patch; the unpatched `first` may return
+the old generation, while the patched `first` must be `VK_NOT_READY` with
+availability zero. The PS5 acceptance check is a no-override Psychonauts 2
+replay of the same scene.
+
+Mesa 26.0.8 gates the feedback recording on `VN_PERF(NO_QUERY_FEEDBACK)`,
+not on a dedicated host feature; changing advertised device capabilities
+would disable unrelated functionality rather than safely select this path.
+
 Run on the console or its guest only after the active game/session allows it.
 Passing against a host software implementation validates the oracle, not PS5
 query ordering. Close the Psychonauts 2 check by repeating the same scene
