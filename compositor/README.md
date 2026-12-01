@@ -708,12 +708,14 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    unreadable slabinfo is reported but does not disable the other samples.
    The small non-quartet core-counter records retain their explicit
    420-byte clipping marker; quartet counters are grouped by key family
-   (fault, map2m, recolour, sigbus, rehome, projection-queue and other)
+   (fault, map2m, recolour, sigbus, rehome, projection-queue, stages and other)
    and split only on complete key/value boundaries. Each `pq_*` record
    occupies its own line so lock, flush, lookup and project stay attributable.
    Memory and THP counters likewise split
-   into complete labelled lines below 240 bytes. A failed sample disables
-   subsequent samples rather than accumulating children. Host replay
+   into complete labelled lines below 240 bytes. Each `qstage_*` record is
+   relayed separately. Periodic sampling keeps at most one guest child:
+   if it outlasts the sampling interval, the diagnostics worker keeps
+   polling it without waiting and resumes the cadence once it is reaped. Host replay
    checks the real awk script against a full quartet and THP fixture,
    including late map2m and recolour_large counters; production-size
    fake-core tests cover the ten-second cadence.

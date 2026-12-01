@@ -85,7 +85,8 @@ static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sen
 static int disk_journal_spawn_calls, disk_journal_wait_calls, last_snapshot_disk_journal;
 static int disk_underlying_selected, disk_selected_original, disk_identity_mismatch, disk_open_failed;
 static int disk_nullfs_selected, disk_content_matches;
-static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, last_snapshot_sampler, memory_sample_messages;
+static int sampler_spawn_calls, sampler_wait_calls, sampler_report_messages, sampler_lines_sent, memory_sample_messages;
+static bool sampler_pending;
 static int gpu_stall_spawn_calls, gpu_stall_wait_calls, last_snapshot_gpu_stall;
 static uint64_t fake_gpu_requests = 1;
 static uint32_t fake_gpu_frames;
@@ -594,6 +595,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					!strstr(script, "> 180") || !strstr(script, "/lkl_quartet$/") ||
 					!strstr(script, "/lkl_quartet\\//") ||
 					!strstr(script, "key ~ /^pq_/") ||
+					!strstr(script, "key ~ /^qstage_/") ||
 					!strstr(script, "map2m_") || !strstr(script, "recolour_large_") ||
 					!strstr(script, "AnonHugePages:") || !strstr(script, "ShmemHugePages:") ||
 					!strstr(script, "MemAvailable:") || !strstr(script, "SUnreclaim:") ||
@@ -611,8 +613,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			if (at != a->argv_len || core_state != LKL_STATE_RUNNING)
 				return -EINVAL;
 			sampler_spawn_calls++;
-			last_snapshot_sampler = 1;
-			last_snapshot_fbdev = 0;
+			a->out_pid = 45;
+			return 0;
 		} else {
 			return -EINVAL;
 		}
@@ -622,7 +624,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 	case LKL_CTL_WAIT: {
 		struct lkl_ctl_wait_args *a = args;
 		if (a->size != sizeof(*a) || a->options != 1 ||
-				(a->pid != 42 && a->pid != 43 && a->pid != 44 && a->pid != 80))
+				(a->pid != 42 && a->pid != 43 && a->pid != 44 && a->pid != 45 && a->pid != 80))
 			return -EINVAL;
 		if (a->pid == 80 && script_test_mode) {
 			a->out_pid = 80;
@@ -644,6 +646,11 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			a->out_pid = net_pending_waits-- > 0 ? 0 : 43;
 			return 0;
 		}
+		if (a->pid == 45) {
+			sampler_wait_calls++;
+			a->out_pid = sampler_pending ? 0 : 45;
+			return 0;
+		}
 		a->out_pid = 42;
 		if (last_snapshot_gpu_stall) {
 			gpu_stall_wait_calls++;
@@ -656,9 +663,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 		} else if (last_snapshot_input) {
 			input_wait_calls++;
 			last_snapshot_input = 0;
-		} else if (last_snapshot_sampler)
-			sampler_wait_calls++;
-		else if (last_snapshot_fbdev)
+		} else if (last_snapshot_fbdev)
 			fbdev_wait_calls++;
 		else
 			quartet_wait_calls++;
@@ -982,7 +987,8 @@ static void reset(void) {
 	disk_nullfs_selected = disk_content_matches = 0;
 	disk_underlying_selected = disk_selected_original = disk_identity_mismatch = disk_open_failed = 0;
 	fbdev_spawn_calls = fbdev_wait_calls = fbdev_status_messages = fbdev_sent = last_snapshot_fbdev = 0;
-	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = last_snapshot_sampler = memory_sample_messages = 0;
+	sampler_spawn_calls = sampler_wait_calls = sampler_report_messages = sampler_lines_sent = memory_sample_messages = 0;
+	sampler_pending = false;
 	gpu_stall_spawn_calls = gpu_stall_wait_calls = last_snapshot_gpu_stall = fake_gpu_frames = 0;
 	fake_gpu_requests = 1;
 	input_spawn_calls = input_wait_calls = last_snapshot_input = pad_input_calls = 0;
@@ -1406,22 +1412,24 @@ int main(void) {
 			sampler_report_messages == 21 && sampler_lines_sent == 21 &&
 			memory_sample_messages == 6 && journal_spawn_calls == 0 && xorg_spawn_calls == 0,
 			"first 10-second read-only sampler emits bounded memory metrics before followers");
+	sampler_pending = true;
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 2 && sampler_wait_calls == 2 &&
 			sampler_report_messages == 42 && memory_sample_messages == 12 &&
 			journal_spawn_calls == 0,
-			"second sampler at 20 seconds, not at every 1-second poll");
+			"second sampler starts at 20 seconds and is not yet reaped");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(journal_spawn_calls == 1 && xorg_spawn_calls == 1 && quartet_spawn_calls == 1 &&
 			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
 			input_spawn_calls == 1 && input_wait_calls == 1 &&
-			sampler_spawn_calls == 3 && sampler_wait_calls == 3 &&
-			sampler_report_messages == 63 && sampler_lines_sent == 63 &&
-			memory_sample_messages == 18 &&
+			sampler_spawn_calls == 2 && sampler_wait_calls == 12 &&
+			sampler_report_messages == 42 && sampler_lines_sent == 42 &&
+			memory_sample_messages == 12 &&
 			plasma_log_messages == 1 && net_spawn_calls == 1 && net_wait_calls == 1,
-			"30-second sampler and lossless fbdev diagnostic precede followers; network probe starts without waiting");
+			"30-second tick skips the running sampler; other diagnostics still run");
 	CHECK(profile_tail_calls == 1 && profile_graphics_tail_calls == 1,
 			"benchmark and graphics followers each stream their own guest logs");
+	sampler_pending = false; /* It completed after missing the next sampling tick. */
 	ps5wl_session_log_poll();
 	const char *first_report = strstr(quartet_last_line, "guest-process: ");
 	CHECK(quartet_log_messages == 1 && quartet_status_messages == 1 &&
@@ -1445,6 +1453,9 @@ int main(void) {
 	CHECK(login_chunks_sent == 2 && quartet_spawn_calls == 2,
 			"live SDDM PAM login marker split across CONSOLE reads does not snapshot early");
 	for (int i = 0; i < 59; i++) ps5wl_session_log_poll();
+	CHECK(sampler_spawn_calls == 8 && sampler_wait_calls == 19 &&
+			sampler_report_messages == 168 && memory_sample_messages == 48,
+			"late sampler is reaped and the next scheduled samples resume");
 	CHECK(profile_census_calls == 1 && profile_ext_calls == 1 &&
 			profile_perf_calls == 1 && profile_top_group == 1,
 			"60-second census groups identical blocked syscall/sleep PCs and reads ext/perf once");

@@ -183,7 +183,7 @@ static unsigned xorg_exit_match, sigbus_match, login_match;
 static bool xorg_exit_seen, quartet_after_xorg, quartet_at_end;
 static bool sigbus_seen, quartet_after_sigbus, login_seen, quartet_after_login;
 static unsigned login_poll;
-static bool sampler_disabled;
+static int sampler_pid;
 /* Only the diagnostics worker calls log_poll while a native compositor is
  * running. The separate post-BOOT ledger follower drains the same ring on
  * that worker without routing its 50 ms reads through the 1 s tick queue. */
@@ -285,10 +285,7 @@ static void guest_process_drain(void) {
 		}
 }
 
-/* A bounded read-only guest process routed through the shared CONSOLE ring.
- * WAIT reports command failure rather than treating a missing or partial
- * diagnostic as a successful snapshot. */
-static bool guest_snapshot(const char *kind, const char *phase, const char *path,
+static int guest_snapshot_spawn(const char *kind, const char *phase, const char *path,
 		const char *argv, size_t argv_len, unsigned argc) {
 	struct lkl_ctl_spawn_args s = {
 		.size = sizeof(s), .flags = LKL_SPAWN_F_CONSOLE,
@@ -299,21 +296,33 @@ static bool guest_snapshot(const char *kind, const char *phase, const char *path
 	if (rc < 0 || s.out_linux_errno || s.out_pid <= 0) {
 		wlr_log(WLR_ERROR, "guest-process: %s snapshot %s unavailable ctl=%d linux_errno=%d pid=%d",
 			kind, phase, rc, s.out_linux_errno, s.out_pid);
-		return false;
+		return 0;
 	}
 	guest_output_active = 1;
 	wlr_log(WLR_INFO, "guest-process: %s snapshot %s pid=%d", kind, phase, s.out_pid);
+	return s.out_pid;
+}
+
+/* A bounded read-only guest process routed through the shared CONSOLE ring.
+ * WAIT reports command failure rather than treating a missing or partial
+ * diagnostic as a successful snapshot. */
+static void guest_snapshot(const char *kind, const char *phase, const char *path,
+		const char *argv, size_t argv_len, unsigned argc) {
+	const int pid = guest_snapshot_spawn(kind, phase, path, argv, argv_len, argc);
+	if (!pid)
+		return;
+	int rc;
 	/* WAIT is nonblocking; the bounded console drain runs on every attempt. */
 	bool complete = false;
 	for (unsigned i = 0; i < 100; i++) {
 		struct lkl_ctl_wait_args w = {
-			.size = sizeof(w), .pid = s.out_pid, .options = 1, /* Linux WNOHANG */
+			.size = sizeof(w), .pid = pid, .options = 1, /* Linux WNOHANG */
 		};
 		guest_process_drain();
 		rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
-		if (rc < 0 || w.out_linux_errno || w.out_pid == s.out_pid) {
+		if (rc < 0 || w.out_linux_errno || w.out_pid == pid) {
 			complete = rc == 0 && w.out_linux_errno == 0 &&
-				w.out_pid == s.out_pid && w.out_status == 0;
+				w.out_pid == pid && w.out_status == 0;
 			wlr_log(complete ? WLR_INFO : WLR_ERROR,
 				"guest-process: %s snapshot %s wait ctl=%d linux_errno=%d pid=%d status=%d",
 				kind, phase, rc, w.out_linux_errno, w.out_pid, w.out_status);
@@ -325,7 +334,6 @@ static bool guest_snapshot(const char *kind, const char *phase, const char *path
 	if (!complete)
 		wlr_log(WLR_ERROR, "guest-process: %s snapshot %s not complete before shutdown", kind, phase);
 	guest_process_drain();
-	return complete;
 }
 
 static void quartet_snapshot(const char *phase) {
@@ -338,7 +346,7 @@ static void quartet_snapshot(const char *phase) {
 		"for (i = 1; i <= length($0); i += 400) print substr($0, i, 400) }' "
 		"/proc/lkl_quartet /proc/lkl_shmem 2>&1; rc=$?; "
 		"printf 'quartet-shmem status=%d\\n' \"$rc\"; exit \"$rc\"\0";
-	(void)guest_snapshot("quartet-shmem", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
+	guest_snapshot("quartet-shmem", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 static void disk_journal_snapshot(const char *phase) {
 	/* Read only the guest's kernel ring. Bound both the number of records and
@@ -349,7 +357,7 @@ static void disk_journal_snapshot(const char *phase) {
 		"/usr/bin/head -80 | "
 		"/usr/bin/awk '{ if (length($0) == 0) { print \"\"; next } "
 		"for (i = 1; i <= length($0); i += 350) print substr($0, i, 350) }'\0";
-	(void)guest_snapshot("disk-journal", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
+	guest_snapshot("disk-journal", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 
 static void fbdev_snapshot(void) {
@@ -364,7 +372,24 @@ static void fbdev_snapshot(void) {
 		"/usr/bin/ls -la /sys/class/graphics/ /dev/fb* 2>&1; gfxrc=$?; "
 		"printf 'fbdev-diagnostics status=%d vmalloc=%d graphics=%d\\n' \"$memrc\" \"$vmrc\" \"$gfxrc\"; "
 		"test \"$memrc\" -eq 0 && test \"$vmrc\" -eq 0\0";
-	(void)guest_snapshot("fbdev", "after-boot", "/bin/sh", argv, sizeof(argv) - 1, 3);
+	guest_snapshot("fbdev", "after-boot", "/bin/sh", argv, sizeof(argv) - 1, 3);
+}
+
+static void guest_sample_reap(void) {
+	if (!sampler_pid)
+		return;
+	struct lkl_ctl_wait_args w = {
+		.size = sizeof(w), .pid = sampler_pid, .options = 1, /* Linux WNOHANG */
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
+	if (rc != 0 || (!w.out_linux_errno && !w.out_pid))
+		return;
+	if (w.out_pid != sampler_pid && w.out_linux_errno != ECHILD)
+		return; /* Cannot prove that the child was reaped. */
+	wlr_log(!w.out_status && !w.out_linux_errno ? WLR_INFO : WLR_ERROR,
+		"guest-process: sample snapshot periodic wait ctl=%d linux_errno=%d pid=%d status=%d",
+		rc, w.out_linux_errno, sampler_pid, w.out_status);
+	sampler_pid = 0;
 }
 
 static void guest_sample(void) {
@@ -390,6 +415,7 @@ static void guest_sample(void) {
 		"FILENAME ~ /lkl_quartet$/ { "
 			"key=$1; group=key ~ /^fault_/ ? \"fault\" : "
 				"key ~ /^pq_/ ? \"pq\" : "
+				"key ~ /^qstage_/ ? \"stages\" : "
 				"key ~ /^map2m_/ ? \"map2m\" : "
 				"key ~ /^recolour_large_/ ? \"recolour_large\" : "
 				"key ~ /^recolour/ ? \"recolour\" : "
@@ -397,7 +423,7 @@ static void guest_sample(void) {
 				"key ~ /^rehome_/ ? \"rehome\" : \"general\"; "
 			"label=FILENAME \"/\" group; "
 			"if (name != label) { if (line != \"\") emit(); name=label; line=\"\" } "
-			"if (group == \"pq\" && line != \"\") { emit(); line=\"\" } "
+			"if ((group == \"pq\" || group == \"stages\") && line != \"\") { emit(); line=\"\" } "
 			"if (NF > 1) chunk($1 \"=\" $2); "
 			"for (i=3; i<=NF; i++) chunk($i); next } "
 		"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemFree:|MemAvailable:|Cached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|AnonHugePages:|ShmemHugePages:|Slab:|SUnreclaim:|KernelStack:|PageTables:|Shmem:)$/) "
@@ -424,8 +450,12 @@ static void guest_sample(void) {
 		"/proc/loadavg\0/proc/pressure/cpu\0/proc/pressure/memory\0"
 		"/proc/stat\0/proc/lkl_quartet\0/proc/lkl_shmem\0"
 		"/proc/meminfo\0/proc/vmstat\0/proc/buddyinfo\0";
-	if (!guest_snapshot("sample", "periodic", "/usr/bin/awk", argv, sizeof(argv) - 1, 11))
-		sampler_disabled = true; /* no accumulating timed-out guest processes */
+	sampler_pid = guest_snapshot_spawn("sample", "periodic", "/usr/bin/awk",
+		argv, sizeof(argv) - 1, 11);
+	if (sampler_pid) {
+		guest_process_drain();
+		guest_sample_reap();
+	}
 }
 static void guest_gpu_stall_snapshot(void) {
 	/* Read-only procfs; cap stack lines before the fixed-size CONSOLE relay. */
@@ -452,7 +482,7 @@ static void guest_gpu_stall_snapshot(void) {
 		"/usr/bin/head -4 \"/proc/$p/stack\" 2>/dev/null | "
 		"/usr/bin/awk '{print \"guest-gpu-stall blocked-stack \" substr($0,1,250)}'; "
 		"done\0";
-	(void)guest_snapshot("gpu-stall", "no-guest-requests", "/bin/sh",
+	guest_snapshot("gpu-stall", "no-guest-requests", "/bin/sh",
 		argv, sizeof(argv) - 1, 3);
 }
 
@@ -491,7 +521,7 @@ static void guest_soft_renderer_sample(void) {
 		"\"$p\" \"$name\" \"$ll\" \"$lv\" \"$sw\" \"$kms\" \"$lvp\" \"$hardware\" \"$software\"; "
 		"done; printf 'guest-soft-render summary scanned=%s mapped_only=%s offenders=%s\\n' "
 		"\"$scan\" \"$mapped\" \"$offenders\"; }\0";
-	(void)guest_snapshot("soft-renderers", "minute", "/bin/sh", argv, sizeof(argv) - 1, 3);
+	guest_snapshot("soft-renderers", "minute", "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 static void guest_net_probe_start(void) {
 	/* Never block the compositor while DHCP, DNS or the guest system bus
@@ -1109,7 +1139,8 @@ void ps5wl_session_log_poll(void) {
 			}
 #endif
 		}
-		if (guest_log_polls % 10 == 0 && !sampler_disabled)
+		guest_sample_reap();
+		if (guest_log_polls % 10 == 0 && !sampler_pid)
 			guest_sample();
 		if (guest_log_polls % 60 == 0)
 			guest_soft_renderer_sample();
@@ -1828,6 +1859,7 @@ static int ps5_attach(void *ctx) {
 	guest_log_polls = 0;
 	gpu_stats_polls = 0;
 	net_probe_pid = 0;
+	sampler_pid = 0;
 #if PS5WL_PROFILE
 	profile_polls = 0;
 	trace_pid = 0;
