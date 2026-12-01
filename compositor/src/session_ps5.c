@@ -1358,6 +1358,20 @@ static void host_memory_sample(void) {
 			(long long)pool, largest,
 			(unsigned long long)physical, direct_rc);
 	{
+		static uint64_t (*total_free)(int *);
+		static bool resolved;
+		if (!resolved) {
+			total_free = (uint64_t (*)(int *))dlsym(RTLD_DEFAULT, "ps5wl_radv_direct_free_total");
+			resolved = true;
+		}
+		if (total_free) {
+			int complete;
+			const uint64_t bytes = total_free(&complete);
+			wlr_log(WLR_INFO, "host-memory: direct_free_sample_bytes=%llu direct_free_sample_complete=%d",
+					(unsigned long long)bytes, complete);
+		}
+	}
+	{
 		/* Which RADV device (compositor, gpud Zink for guest GL, Venus) holds the direct memory: Mesa 0030, found by dlsym. */
 		static int (*by_device)(char *, size_t);
 		static bool resolved;
@@ -2009,6 +2023,13 @@ static int ps5_donate_adaptive(unsigned target_mib, unsigned slack_mib) {
 }
 #endif
 
+static void ps5_set_radv_ram_donation(uint64_t bytes) {
+	void (*set_donated)(uint64_t) = (void (*)(uint64_t))dlsym(RTLD_DEFAULT,
+			"ps5wl_radv_memory_donated");
+	if (set_donated)
+		set_donated(bytes);
+}
+
 static int ps5_donate_ram(void *ctx) {
 	(void)ctx;
 	const unsigned target = ps5wl_runtime.donate_mib;
@@ -2033,6 +2054,7 @@ static int ps5_donate_ram(void *ctx) {
 #endif
 	if (!rc) {
 		ps5wl_donated_mib = (unsigned)(donation.total >> 20);
+		ps5_set_radv_ram_donation(donation.total);
 		int64_t free_start = -1;
 		size_t largest_free = 0;
 		int64_t pool = sceKernelGetDirectMemorySize();
@@ -2055,6 +2077,8 @@ static int ps5_ram_return(void *ctx) {
 		return rc;
 	wlr_log(WLR_INFO, "session: donated native mappings release begin");
 	rc = ps5wl_donation_release(&donate_ops, &donation);
+	if (!rc)
+		ps5_set_radv_ram_donation(0);
 	wlr_log(rc < 0 ? WLR_ERROR : WLR_INFO, "session: donated native mappings release end rc=%d", rc);
 	return rc;
 }

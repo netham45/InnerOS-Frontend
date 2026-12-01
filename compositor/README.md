@@ -381,9 +381,25 @@ With the default donation, BOOT gets 4928 MiB; `ram.mib` or the existing
 `PS5WL_LKL_RAM_MIB` can request less, within the BOOT recipe's bounds. The
 desktop RAM controls require the whole-GiB DMAP build; the small-donation and
 domain-0 bring-up profiles retain their compiled defaults. Flexible memory is
-still 1 GiB. RADV keeps its 2:1 APU split so Venus sees the same heap layout:
-`override_vram_size` is `ceil(1.5 * vram.mib)` (6144 MiB by default). This changes
-the advertised heap size, not how much direct memory the GPU can allocate.
+still 1 GiB. `override_vram_size` is `ceil(1.5 * vram.mib)` (6144 MiB by
+default); it is a ceiling, not a direct-memory reservation. After RAM
+donation, RADV limits the sum of Venus's static heaps by the direct-pool
+capacity left for the title. It keeps the configured device-local target
+where it fits and reduces GTT before device-local; heap and memory type
+indices remain unchanged. Static sizes do not follow transient fragmentation.
+
+`VK_EXT_memory_budget` adds the querying Vulkan instance's tracked allocations
+to its share of current headroom without exceeding the advertised heap sizes.
+The `host-memory: direct_largest_free` sample is the largest extent at 16 KiB
+alignment, not the sum of free bytes. An ordinary device-local BO can join
+separate direct extents into one GPU VA mapping when a contiguous allocation
+fails. Scanout requires a physical address and stays contiguous. The
+`radv/ps5: direct alloc` diagnostics give requested bytes, alignment,
+largest free aligned extent and the scatter result.
+
+Stock Linux Venus requires `VN_DEBUG=mem_budget` to expose live budgets; for a
+Steam title, use launch option `VN_DEBUG=mem_budget %command%`. Static heap
+reporting and scatter allocation do not require the flag.
 
 `PS5WL_RUNTIME_DIR` overrides `sock.dir`; its parent directory must already
 exist. `PS5WL_LOG_WAIT_MS` optionally delays BOOT for the log reader (default 0).

@@ -1,0 +1,370 @@
+radv/ps5: separate the title heap ceiling from live aligned headroom
+
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_HEAP_BUDGET_H
++#define RADV_PS5_HEAP_BUDGET_H
++
++#include "radv_ps5_platform.h"
++
++struct radv_ps5_heap_bytes {
++   uint64_t local, gtt;
++};
++
++static inline uint64_t
++radv_ps5_heap_min(uint64_t a, uint64_t b)
++{
++   return a < b ? a : b;
++}
++
++static inline struct radv_ps5_heap_bytes
++radv_ps5_heap_sizes(uint64_t configured, uint64_t capacity, bool split)
++{
++   const uint64_t page = RADV_PS5_PAGE_BYTES;
++   const uint64_t total = radv_ps5_heap_min(configured, capacity) & ~(page - 1);
++   if (!split)
++      return (struct radv_ps5_heap_bytes){.local = total ? total : page};
++   if (total < 2 * page)
++      return (struct radv_ps5_heap_bytes){page, page};
++   /* Keep the configured local target when possible. Both heaps can draw from
++    * the same direct pool, so do not pretend GTT is an extra allocation pool. */
++   const uint64_t local_target = (configured - configured / 3) & ~(page - 1);
++   const uint64_t local = radv_ps5_heap_min(local_target, total - page);
++   return (struct radv_ps5_heap_bytes){local, total - local};
++}
++
++static inline struct radv_ps5_heap_bytes
++radv_ps5_heap_budgets(struct radv_ps5_heap_bytes size, struct radv_ps5_heap_bytes usage, uint64_t largest)
++{
++   const uint64_t reserve = UINT64_C(64) << 20;
++   const uint64_t headroom = (largest - radv_ps5_heap_min(largest, reserve)) & ~(RADV_PS5_PAGE_BYTES - 1);
++   const uint64_t used_local = radv_ps5_heap_min(size.local, usage.local);
++   const uint64_t used_gtt = radv_ps5_heap_min(size.gtt, usage.gtt);
++   /* Budget both heaps against the same free memory. The querying instance's
++    * own allocations have already been subtracted by the kernel. */
++   uint64_t new_gtt = radv_ps5_heap_min((headroom / 3) & ~(RADV_PS5_PAGE_BYTES - 1), size.gtt - used_gtt);
++   const uint64_t new_local = radv_ps5_heap_min(headroom - new_gtt, size.local - used_local);
++   new_gtt = radv_ps5_heap_min(headroom - new_local, size.gtt - used_gtt);
++   const uint64_t local = used_local + new_local, gtt = used_gtt + new_gtt;
++   /* The extension requires a nonzero budget for active heaps. */
++   return (struct radv_ps5_heap_bytes){local ? local : 1, gtt ? gtt : !!size.gtt};
++}
++
++#endif
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -42,6 +42,9 @@
+ #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+ #endif
+ #ifdef RADV_PS5
++#include "util/log.h"
++#include "util/u_atomic.h"
++#include "winsys/ps5/radv_ps5_heap_budget.h"
+ #include "winsys/ps5/radv_ps5_winsys_public.h"
+ #endif
+ #include "git_sha1.h"
+@@ -501,6 +504,20 @@
+    return total_size - MIN2(total_size, (uint64_t)pdev->info.vram_vis_size_kb * 1024);
+ }
+ 
++#ifdef RADV_PS5
++static uint64_t radv_ps5_donated_bytes;
++
++/* The in-process session updates this before guest BOOT and after RAM return.
++ * Already-created physical devices keep their invariant heap properties. */
++__attribute__((visibility("default"))) void ps5wl_radv_memory_donated(uint64_t bytes);
++
++void
++ps5wl_radv_memory_donated(uint64_t bytes)
++{
++   p_atomic_set(&radv_ps5_donated_bytes, bytes);
++}
++#endif
++
+ static void
+ radv_physical_device_init_mem_types(struct radv_physical_device *pdev)
+ {
+@@ -513,6 +530,17 @@
+    pdev->memory_properties.memoryHeapCount = 0;
+    pdev->heaps = 0;
+ 
++#ifdef RADV_PS5
++   const uint64_t pool = radv_ps5_memory_pool_bytes();
++   const uint64_t capacity = pool - MIN2(pool, p_atomic_read(&radv_ps5_donated_bytes));
++   const struct radv_ps5_heap_bytes size = radv_ps5_heap_sizes(
++      gtt_size + visible_vram_size, capacity, !instance->drirc.performance.enable_unified_heap_on_apu);
++   visible_vram_size = size.local;
++   gtt_size = size.gtt;
++   vram_size = 0;
++   mesa_logi("radv/ps5 heap snapshot: capacity_mib=%u device_local_mib=%u gtt_mib=%u",
++             (unsigned)(capacity >> 20), (unsigned)(size.local >> 20), (unsigned)(size.gtt >> 20));
++#else
+    if (!pdev->info.has_dedicated_vram) {
+       const uint64_t total_size = gtt_size + visible_vram_size;
+ 
+@@ -538,6 +566,8 @@
+          visible_vram_size = carveout_size;
+       }
+    }
++
++#endif
+ 
+    /* Only get a VRAM heap if it is significant, not if it is a 16 MiB
+     * remainder above visible VRAM. */
+@@ -3257,7 +3287,8 @@
+    }
+ }
+ 
+-#if defined(_WIN32) || defined(RADV_PS5)
++#ifndef RADV_PS5
++#ifdef _WIN32
+ struct radeon_winsys_heap_info {
+    uint64_t allocated_vram;
+    uint64_t vram_usage;
+@@ -3271,16 +3302,6 @@
+ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_heap_info *heap_info)
+ {
+    memset(heap_info, 0, sizeof(*heap_info));
+-#ifdef RADV_PS5
+-   /* One pool, which the CPU draws on too: the driver's own allocations and
+-    * what the pool has handed out to anyone. */
+-   uint64_t pool = 0, available = 0, driver = 0;
+-   radv_ps5_winsys_heap_usage(&pool, &available, &driver);
+-   heap_info->allocated_vram = driver;
+-   heap_info->allocated_vram_vis = driver;
+-   heap_info->vram_usage = pool - MIN2(available, pool);
+-   heap_info->vram_vis_usage = heap_info->vram_usage;
+-#endif
+ }
+ #else
+ static void
+@@ -3341,14 +3362,33 @@
+       fprintf(stderr, "radv: Failed to query heap info.\n");
+ }
+ #endif
++#endif
+ 
+ static void
+ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
+                                   VkPhysicalDeviceMemoryBudgetPropertiesEXT *memoryBudget)
+ {
+    VK_FROM_HANDLE(radv_physical_device, pdev, physicalDevice);
++   const VkPhysicalDeviceMemoryProperties *memory_properties = &pdev->memory_properties;
++#ifdef RADV_PS5
++   const uint32_t local = memory_properties->memoryHeapCount - 1;
++   const struct radv_ps5_heap_bytes size = {
++      .local = memory_properties->memoryHeaps[local].size,
++      .gtt = local ? memory_properties->memoryHeaps[0].size : 0,
++   };
++   const struct radv_ps5_heap_bytes usage = {
++      .local = p_atomic_read(&pdev->ps5_heap_usage[local]),
++      .gtt = local ? p_atomic_read(&pdev->ps5_heap_usage[0]) : 0,
++   };
++   const struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, radv_ps5_memory_available_bytes());
++   memoryBudget->heapUsage[local] = usage.local;
++   memoryBudget->heapBudget[local] = budget.local;
++   if (local) {
++      memoryBudget->heapUsage[0] = usage.gtt;
++      memoryBudget->heapBudget[0] = budget.gtt;
++   }
++#else
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+-   VkPhysicalDeviceMemoryProperties *memory_properties = &pdev->memory_properties;
+    struct radeon_winsys_heap_info heap_info;
+ 
+    radv_query_heap_info(pdev, &heap_info);
+@@ -3510,6 +3550,8 @@
+       memoryBudget->heapBudget[i] = MIN2(memory_properties->memoryHeaps[i].size, memoryBudget->heapBudget[i]);
+    }
+ 
++#endif
++
+    /* The heapBudget and heapUsage values must be zero for array elements
+     * greater than or equal to
+     * VkPhysicalDeviceMemoryProperties::memoryHeapCount.
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -146,6 +146,9 @@
+    bool emulate_astc;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
++#ifdef RADV_PS5
++   uint64_t ps5_heap_usage[2]; /* GTT (if present), then device-local. */
++#endif
+    enum radeon_bo_domain memory_domains[VK_MAX_MEMORY_TYPES];
+    enum radeon_bo_flag memory_flags[VK_MAX_MEMORY_TYPES];
+    unsigned heaps;
+--- a/src/amd/vulkan/radv_device_memory.h
++++ b/src/amd/vulkan/radv_device_memory.h
+@@ -24,6 +24,9 @@
+    struct radv_image *image;
+    struct radv_buffer *buffer;
+    uint32_t heap_index;
++#ifdef RADV_PS5
++   bool ps5_budget_accounted;
++#endif
+    uint64_t alloc_size;
+    void *map;
+    void *user_ptr;
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -18,6 +18,9 @@
+ 
+ #include "vk_debug_utils.h"
+ #include "vk_log.h"
++#ifdef RADV_PS5
++#include "util/u_atomic.h"
++#endif
+ 
+ static void
+ radv_device_memory_emit_report(struct radv_device *device, struct radv_device_memory *mem, bool is_alloc,
+@@ -66,6 +69,12 @@
+       mem->bo = NULL;
+    }
+ 
++#ifdef RADV_PS5
++   if (mem->ps5_budget_accounted) {
++      struct radv_physical_device *pdev = radv_device_physical(device);
++      p_atomic_add(&pdev->ps5_heap_usage[mem->heap_index], -(int64_t)mem->alloc_size);
++   }
++#endif
+    radv_rmv_log_resource_destroy(device, (uint64_t)radv_device_memory_to_handle(mem));
+    vk_object_base_finish(&mem->base);
+    vk_free2(&device->vk.alloc, pAllocator, mem);
+@@ -208,7 +217,11 @@
+    } else {
+       const struct radv_physical_device *pdev = radv_device_physical(device);
+       const struct radv_instance *instance = radv_physical_device_instance(pdev);
++#ifdef RADV_PS5
++      uint64_t alloc_size = align64(pAllocateInfo->allocationSize, pdev->info.gart_page_size);
++#else
+       uint64_t alloc_size = align64(pAllocateInfo->allocationSize, 4096);
++#endif
+       uint32_t heap_index;
+ 
+       heap_index = pdev->memory_properties.memoryTypes[pAllocateInfo->memoryTypeIndex].heapIndex;
+@@ -310,6 +323,15 @@
+          goto fail;
+    }
+ 
++#ifdef RADV_PS5
++   /* Imports alias elsewhere-owned memory and do not have alloc_size. Internal
++    * BOs reduce physical headroom but should not be charged to the app. */
++   if (!is_internal && mem->alloc_size) {
++      struct radv_physical_device *pdev = radv_device_physical(device);
++      p_atomic_add(&pdev->ps5_heap_usage[mem->heap_index], mem->alloc_size);
++      mem->ps5_budget_accounted = true;
++   }
++#endif
+    *pMem = radv_device_memory_to_handle(mem);
+    radv_rmv_log_heap_create(device, *pMem, is_internal, flags_info ? flags_info->flags : 0);
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -402,7 +402,7 @@
+    const int64_t pool = sceKernelGetDirectMemorySize();
+    int64_t start = -1;
+    size_t available = 0;
+-   if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, RADV_PS5_PAGE_BYTES, &start, &available) != 0)
++   if (pool <= 0 || sceKernelAvailableDirectMemorySize(0, pool, RADV_PS5_LARGE_BYTES, &start, &available) != 0)
+       return 0;
+    return available;
+ }
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -105,7 +105,7 @@
+ bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
+ uint64_t radv_ps5_vrange_space_bytes(void);
+ 
+-/* The direct-memory pool, which the CPU draws on too, and what it has left. */
++/* The direct-memory pool and its largest 2 MiB-aligned free extent. */
+ uint64_t radv_ps5_memory_pool_bytes(void);
+ uint64_t radv_ps5_memory_available_bytes(void);
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -462,14 +462,6 @@
+    info->se_tile_repeat = 32 * info->max_se;
+ }
+ 
+-void
+-radv_ps5_winsys_heap_usage(uint64_t *pool_bytes, uint64_t *available_bytes, uint64_t *driver_bytes)
+-{
+-   *pool_bytes = radv_ps5_memory_pool_bytes();
+-   *available_bytes = radv_ps5_memory_available_bytes();
+-   *driver_bytes = p_atomic_read(&radv_ps5_allocated_bytes);
+-}
+-
+ VkResult
+ radv_ps5_winsys_query_info(uint64_t debug_flags, struct radeon_winsys_info *info)
+ {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+@@ -30,8 +30,4 @@
+ VkResult radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uint64_t perftest_flags,
+                                 struct radeon_winsys **winsys);
+ 
+-/* The direct-memory pool, what it has left, and what this driver holds of it,
+- * for VK_EXT_memory_budget. */
+-void radv_ps5_winsys_heap_usage(uint64_t *pool_bytes, uint64_t *available_bytes, uint64_t *driver_bytes);
+-
+ #endif /* RADV_PS5_WINSYS_PUBLIC_H */
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -189,9 +189,6 @@
+ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
+                                      uint32_t signal_count, const struct vk_sync_signal *signals);
+ 
+-/* Direct memory held by every winsys in the process. */
+-extern uint64_t radv_ps5_allocated_bytes;
+-
+ /* For the GPU server's HALT quiesce (any thread, no waiting, no submit lock): 0 = every submission of every queue in the process is
+  * retired (also when there is no queue), 1 = work is in flight, -1 = a stall timeout fired (radv_ps5_queue_wait_seq gave up on the GPU):
+  * sticky for the life of the process. Exported (vulkan_ps5.sym). */
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -24,8 +24,6 @@
+  * address is its CPU address, and mapping it is a view of it (PS5_Vulkan B3). A
+  * 32-bit buffer lies in the shaders' address window; any other anywhere below
+  * 2^47 (R86-R88). */
+-
+-uint64_t radv_ps5_allocated_bytes;
+ 
+ /* Memory reports (VK_EXT_device_memory_report) name a buffer by an id that is
+  * never 0 and never reused. */
+@@ -118,7 +116,6 @@
+       radv_ps5_slow_call("zero+flush", size, zero_started);
+    }
+ 
+-   p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+    p_atomic_inc(&ws->live_bos);
+    p_atomic_inc(&ws->allocs_total);
+    p_atomic_add(window32 ? &ws->bytes_32bit : (flags & RADEON_FLAG_NO_CPU_ACCESS) ? &ws->bytes_gpu_only : &ws->bytes_cpu,
+@@ -154,7 +151,6 @@
+       free(bo);
+       return;
+    }
+-   p_atomic_add(&radv_ps5_allocated_bytes, -(int64_t)bo->memory.bytes);
+    p_atomic_dec(&ws->live_bos);
+    p_atomic_add((bo->flags & RADEON_FLAG_32BIT) ? &ws->bytes_32bit
+                 : (bo->flags & RADEON_FLAG_NO_CPU_ACCESS) ? &ws->bytes_gpu_only : &ws->bytes_cpu,
+@@ -267,7 +263,6 @@
+    bo->base.use_global_list = true;
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
+-   p_atomic_add(&radv_ps5_allocated_bytes, bo->memory.bytes);
+    p_atomic_inc(&ws->live_bos);
+    p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
+    if (alloc_size)
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -3,6 +3,7 @@
+ 		vk[A-Z]*;
+ 		vk_icd*;
+ 		dladdr;
++		ps5wl_radv_memory_donated;
+ 		ps5wl_radv_gpu_retire_state;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
