@@ -440,9 +440,18 @@ On the host, three focused GLES 3.1 compute→indirect draw cases passed
 before and after (arrays and two indexed variants). A paired 60k direct
 draws/batch, virpipe → gpud → Zink/lavapipe microbenchmark measured
 0.717 → 0.703 µs per draw (−2.0% median, 10 batches per variant;
-ranges overlap). This is not a PS5 FPS claim. The PS5 follow-up should use the
-same first-scene window and compare `DRAW_VBO` mean wall and native `glDraw`
-subsums, alongside matched-mode throughput.
+ranges overlap).
+
+On the PS5, frontend v0.1.25 with the fix and v0.1.24 without it used
+the same v0.1.53 kernel. The first patched attempt made no progress
+after `Benchmark running`; a retry with verified X11 focus rendered.
+In the matched 37 s interval, X Present copy completions were
+83.11/s before and 80.89/s after. Over two steady native windows
+per build, `DRAW_VBO` averaged 6.006 → 6.090 µs/draw and the
+remainder after subtracting nested `glDraw*` averaged
+2.725 → 2.708 µs/draw (−0.6%, overlapping windows).
+This did not demonstrate a PS5 throughput improvement; one run per
+build is insufficient to attribute the lower Present rate to the patch.
 
 ## PS5 GPU timeline (frontend v0.1.13 diagnostic)
 
