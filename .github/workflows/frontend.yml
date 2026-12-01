@@ -157,7 +157,7 @@ jobs:
 
   release:
     needs: compositor
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, local-ubuntu]
     permissions:
       contents: write
     steps:
