@@ -1,14 +1,15 @@
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -36,6 +36,7 @@
+@@ -36,6 +36,8 @@
  #ifdef PS5WL_PS5
  #include <fcntl.h>
  #endif
++#define XXH_INLINE_ALL
 +#include "util/xxhash.h"
  #include "pipe/p_shader_tokens.h"
  
  #include "pipe/p_defines.h"
-@@ -2168,1 +2169,164 @@
+@@ -2168,1 +2170,164 @@
 +#ifdef PS5WL_PS5
 +/* A GL program is shareable across guest contexts, but its uniforms are not
 + * reset when it is reused. Cache *binaries*, never live program objects: a
@@ -173,7 +174,7 @@
 +
 +#endif
  static bool vrend_link(GLuint id)
-@@ -2383,7 +2547,25 @@
+@@ -2383,7 +2548,25 @@
        if (tcs) link_success &= vrend_link_stage(tcs);
        if (tes) link_success &= vrend_link_stage(tes);
     } else { /* non-separable programs */
