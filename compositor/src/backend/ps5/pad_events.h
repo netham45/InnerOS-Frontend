@@ -9,6 +9,13 @@
 #define PS5WL_PAD_TOUCHPAD 2u
 #define PS5WL_PAD_GAMEPAD 3u
 #define PS5WL_PAD_MOUSE 4u         /* LKL_INPUT_MOUSE: the native mouse as the guest's relative pointer (guest_mouse.h) */
+#define PS5WL_PAD_GAMEPAD_2 5u
+#define PS5WL_PAD_COUNT 4u
+
+static inline unsigned ps5wl_pad_gamepad_kind(unsigned slot)
+{
+	return slot ? PS5WL_PAD_GAMEPAD_2 + slot - 1 : PS5WL_PAD_GAMEPAD;
+}
 #define PS5WL_PAD_TOUCH_PRESS 0x00100000u
 
 struct ps5wl_pad_finger {
@@ -26,6 +33,10 @@ struct ps5wl_pad_sample {
 struct ps5wl_pad_event {
 	uint16_t type, code;
 	int32_t value;
+};
+
+struct ps5wl_pad_rumble {
+	uint16_t strong, weak;
 };
 
 struct ps5wl_pad_batch {

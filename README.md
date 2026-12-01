@@ -19,6 +19,8 @@ The PS5 configuration runs as a foreground game session, with a Linux desktop, g
 
 The frontend includes a **wlroots-based Wayland compositor**, a **Venus/virtio-GPU server** backed by the PS5 GPU, **PulseAudio**, and keyboard, mouse, and DualSense input support. The compositor handles display output through VideoOut; Vulkan applications communicate with the Venus server, while Wayland handles their window surfaces.
 
+InnerOS supports up to four DualSense controllers, one per logged-in PS5 user. Each appears as `InnerOS Controller 1`–`4` in Linux while connected and supports independent rumble. The initial foreground user gets player 1; other users keep their slots until logout, even across controller disconnects. Light bars identify players (blue, red, green, pink); player 1 alone controls the shared touchpad and compositor shortcuts.
+
 The repository also contains standalone display and Vulkan test clients, PS5-specific backend code, dependency builds, and tools for deploying and inspecting the frontend during development.
 
 ---

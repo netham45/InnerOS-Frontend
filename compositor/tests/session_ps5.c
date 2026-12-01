@@ -895,6 +895,15 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			return 0;
 		}
 		if (a->action == LKL_BRIDGE_A_ADD) { note("BRIDGE_ADD"); return bridge_add_rc; }
+		if (a->action == LKL_BRIDGE_A_PAD_PRESENT) {
+			CHECK(a->size == sizeof(*a) && a->input_kind == LKL_INPUT_GAMEPAD_4 && a->input_n <= 1,
+					"gamepad presence ABI");
+			return 0;
+		}
+		if (a->action == LKL_BRIDGE_A_PAD_RUMBLE) {
+			a->rumble[3] = (struct lkl_input_rumble){ 0xba00, 0x4300 };
+			return 0;
+		}
 		if (a->action == LKL_BRIDGE_A_INPUT) {
 			if (script_test_mode && core_state == LKL_STATE_RUNNING &&
 					a->size == sizeof(*a) && a->input_n > 0 &&
@@ -909,7 +918,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 				return 0;
 			}
 			if (core_state == LKL_STATE_RUNNING && a->size == sizeof(*a) &&
-					(a->input_kind == LKL_INPUT_TOUCHPAD || a->input_kind == LKL_INPUT_GAMEPAD || a->input_kind == LKL_INPUT_MOUSE) &&
+					(a->input_kind == LKL_INPUT_TOUCHPAD || lkl_input_is_gamepad(a->input_kind) || a->input_kind == LKL_INPUT_MOUSE) &&
 					a->input_n >= 1 && a->input_n <= LKL_INPUT_BATCH_MAX) {
 				pad_input_calls++;
 				note("PAD_INPUT");
@@ -1686,7 +1695,7 @@ int main(void) {
 		{ .type = 1, .code = 0x14a, .value = 1 },
 	};
 	CHECK(ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, 2) == 0 &&
-			ps5wl_session_post_input(LKL_INPUT_GAMEPAD, pad_ev, 1) == 0 &&
+			ps5wl_session_post_input(LKL_INPUT_GAMEPAD_4, pad_ev, 1) == 0 &&
 			pad_input_calls == 2, "opt-in touchpad and gamepad events reach the core in bounded batches");
 	CHECK(ps5wl_session_post_input(LKL_INPUT_MOUSE, pad_ev, 1) == 0 && pad_input_calls == 3,
 			"the relative mouse's events reach the core like the touchpad's");
@@ -1695,6 +1704,11 @@ int main(void) {
 			ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, LKL_INPUT_BATCH_MAX + 1) == -EINVAL &&
 			ps5wl_session_post_input(LKL_INPUT_KEYBOARD, pad_ev, 1) == -EINVAL &&
 			pad_input_calls == 2, "invalid pad bridge batches never reach the core");
+	struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT];
+	CHECK(ps5wl_session_pad_present(3, true) == 0 && ps5wl_session_pad_present(3, false) == 0 &&
+			ps5wl_session_pad_present(PS5WL_PAD_COUNT, true) == -EINVAL, "fourth gamepad can hotplug");
+	CHECK(ps5wl_session_pad_rumble(rumble) == 0 && rumble[0].strong == 0 &&
+			rumble[3].strong == 0xba00 && rumble[3].weak == 0x4300, "read all four FF outputs in player order");
 	/* A complete preflight precedes any input. The fake exposes guest
 	 * process readiness independently of the key and touchpad bridge. */
 	static const char recipe[] = "wait greeter\nclick 700 400\n"

@@ -642,19 +642,31 @@ static bool guest_cursor_owned(struct tinywl_server *server) {
 #endif
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-static bool ps5_pad_guest_ready(void *data) {
+static bool ps5_pad_guest_running(void *data) {
 	struct tinywl_server *server = data;
 	return server->pad_input_booted && server->session != NULL &&
-		ps5wl_session_state(server->session) == PS5WL_SESSION_RUNNING &&
-		!quit_prompt_modal(server) && focused_is_core(server);
+		ps5wl_session_state(server->session) == PS5WL_SESSION_RUNNING;
+}
+
+static bool ps5_pad_guest_ready(void *data) {
+	struct tinywl_server *server = data;
+	return ps5_pad_guest_running(data) && !quit_prompt_modal(server) && focused_is_core(server);
+}
+
+static int ps5_pad_guest_present(void *data, unsigned slot, bool connected) {
+	PS5WL_MARK_CALLBACK("pad_guest_present");
+	return ps5_pad_guest_running(data) ? ps5wl_session_pad_present(slot, connected) : -ENXIO;
+}
+
+static int ps5_pad_guest_rumble(void *data, struct ps5wl_pad_rumble *rumble) {
+	PS5WL_MARK_CALLBACK("pad_guest_rumble");
+	return ps5_pad_guest_running(data) ? ps5wl_session_pad_rumble(rumble) : -ENXIO;
 }
 
 static int ps5_pad_guest_input(void *data, unsigned kind,
 		const struct ps5wl_pad_event *events, unsigned count) {
 	PS5WL_MARK_CALLBACK("pad_guest_input");
-	struct tinywl_server *server = data;
-	if (!server->pad_input_booted || server->session == NULL ||
-			ps5wl_session_state(server->session) != PS5WL_SESSION_RUNNING)
+	if (!ps5_pad_guest_running(data))
 		return -ENXIO;
 	return ps5wl_session_post_input(kind, events, count);
 }
@@ -2437,6 +2449,9 @@ static int compositor_main(int argc, char *argv[]) {
 		struct ps5_input_hooks hooks = { .quit_request = quit_prompt_request, .modal = quit_prompt_modal, .data = &server };
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 		hooks.guest_ready = ps5_pad_guest_ready;
+		hooks.guest_running = ps5_pad_guest_running;
+		hooks.guest_pad_present = ps5_pad_guest_present;
+		hooks.guest_pad_rumble = ps5_pad_guest_rumble;
 		hooks.guest_input = ps5_pad_guest_input;
 #endif
 		ps5_input_set_hooks(&hooks);

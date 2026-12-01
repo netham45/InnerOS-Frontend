@@ -37,6 +37,9 @@ struct ps5wl_pad_event;
 /* Main-loop-only DualSense batches, directly into the opt-in virtio-input
  * devices; the core appends the EV_SYN/SYN_REPORT for each <=8-event batch. */
 int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count);
+struct ps5wl_pad_rumble;
+int ps5wl_session_pad_present(unsigned slot, bool connected);
+int ps5wl_session_pad_rumble(struct ps5wl_pad_rumble *rumble);
 /* The installer sends a single fully preflighted fixed-path recipe over a
  * private native socket only when PS5WL_SCRIPTED_INPUT=1. */
 int ps5wl_session_script_submit(const char *data, size_t len);

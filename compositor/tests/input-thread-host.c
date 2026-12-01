@@ -75,6 +75,7 @@ int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 77; }
 int sceKernelGetAppInfo(pid_t pid, struct ps5_app_info *info) { (void)pid; info->app_id = 77; return 0; }
 int sceUserServiceInitialize(void *p) { (void)p; return 0; }
 int sceUserServiceGetForegroundUser(int *u) { *u = 1; return 0; }
+int sceUserServiceGetLoginUserIdList(int ids[4]) { ids[0] = 1; return 0; }
 int sceKeyboardInit(void) { return 0; }
 int sceKeyboardOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 3; }
 int sceKeyboardClose(int h) { (void)h; return 0; }
@@ -85,6 +86,9 @@ int scePadInit(void) { return 0; }
 int scePadOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 5; }
 int scePadClose(int h) { (void)h; return 0; }
 int scePadReadState(int h, struct ps5_pad_data *pad) { (void)h; memset(pad, 0, sizeof(*pad)); pad->connected = 1; pad->lx = pad->ly = pad->rx = pad->ry = 128; return 0; }
+int scePadSetLightBar(int h, const struct ps5_pad_color *c) { (void)h; (void)c; return 0; }
+int scePadSetVibrationMode(int h, int mode) { (void)h; (void)mode; return 0; }
+int scePadSetVibration(int h, const struct ps5_pad_vibration *v) { (void)h; (void)v; return 0; }
 
 static atomic_int mouse_block_ms;           /* >0: the next sceMouseRead sleeps this long (a stuck Sony call) */
 static atomic_int mouse_hang;               /* 1: sceMouseRead never returns (until process exit) */

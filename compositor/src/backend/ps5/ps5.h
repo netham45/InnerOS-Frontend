@@ -43,6 +43,7 @@ int sceVideoOutRegisterBuffers2(int, int, int, struct ps5_video_buffer *, int,
  struct ps5_video_attr *, int, void *);
 int sceUserServiceInitialize(void *);
 int sceUserServiceGetForegroundUser(int *);
+int sceUserServiceGetLoginUserIdList(int users[4]);
 int sceKeyboardInit(void);
 int sceKeyboardOpen(int, int, int, void *);
 int sceKeyboardClose(int);
@@ -66,6 +67,11 @@ int scePadInit(void);
 int scePadOpen(int, int, int, void *);
 int scePadClose(int);
 int scePadReadState(int, struct ps5_pad_data *);
+struct ps5_pad_color { uint8_t r, g, b, a; };
+struct ps5_pad_vibration { uint8_t large_motor, small_motor; };
+int scePadSetLightBar(int, const struct ps5_pad_color *);
+int scePadSetVibrationMode(int, int);
+int scePadSetVibration(int, const struct ps5_pad_vibration *);
 /* First physical input event -> next newly committed VideoOut frame.
  * The backend does not count idle re-flips as new input presentation. */
 void ps5_profile_input_event(uint32_t event_ms);
@@ -87,11 +93,15 @@ bool ps5_renderer_drain(struct wlr_renderer *renderer);
 void ps5_renderer_finish(void);
 struct ps5_input;
 struct ps5wl_pad_event;
+struct ps5wl_pad_rumble;
 struct ps5_input_hooks {
  void (*quit_request)(void *data);   /* Options+Share (edge): ask the compositor to Quit; NULL terminates the display */
  /* Called from the compositor event loop only after BOOT; no gamepad events
   * become mouse/keyboard shortcuts while a guest is focused. */
  bool (*guest_ready)(void *data);
+ bool (*guest_running)(void *data);  /* includes an unfocused session, which still sees physical hotplug */
+ int (*guest_pad_present)(void *data, unsigned slot, bool connected);
+ int (*guest_pad_rumble)(void *data, struct ps5wl_pad_rumble *rumble);
  int (*guest_input)(void *data, unsigned kind, const struct ps5wl_pad_event *, unsigned count);
  bool (*modal)(void *data);          /* true while a compositor prompt is open: Cross = Enter, Circle = Escape */
  void *data;

@@ -2625,7 +2625,7 @@ static int ps5_power_button(void *ctx) {
 int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count) {
 	struct lkl_ctl_bridge_args args = {0};
 
-	if ((kind != LKL_INPUT_TOUCHPAD && kind != LKL_INPUT_GAMEPAD && kind != LKL_INPUT_MOUSE) ||
+	if ((kind != LKL_INPUT_TOUCHPAD && !lkl_input_is_gamepad(kind) && kind != LKL_INPUT_MOUSE) ||
 			events == NULL || count == 0 || count > LKL_INPUT_BATCH_MAX)
 		return -EINVAL;
 	args.size = sizeof(args);
@@ -2638,6 +2638,27 @@ int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events
 		args.input[i].value = events[i].value;
 	}
 	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
+}
+
+_Static_assert(PS5WL_PAD_COUNT == LKL_INPUT_GAMEPADS &&
+		PS5WL_PAD_GAMEPAD == LKL_INPUT_GAMEPAD && PS5WL_PAD_GAMEPAD_2 == LKL_INPUT_GAMEPAD_2,
+		"frontend/core gamepad numbering must agree");
+
+int ps5wl_session_pad_present(unsigned slot, bool connected) {
+	if (slot >= LKL_INPUT_GAMEPADS)
+		return -EINVAL;
+	struct lkl_ctl_bridge_args args = { .size = sizeof(args), .action = LKL_BRIDGE_A_PAD_PRESENT,
+		.input_kind = lkl_input_gamepad_kind(slot), .input_n = connected };
+	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
+}
+
+int ps5wl_session_pad_rumble(struct ps5wl_pad_rumble *rumble) {
+	struct lkl_ctl_bridge_args args = { .size = sizeof(args), .action = LKL_BRIDGE_A_PAD_RUMBLE };
+	int rc = ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
+	if (rc == 0)
+		for (unsigned slot = 0; slot < LKL_INPUT_GAMEPADS; ++slot)
+			rumble[slot] = (struct ps5wl_pad_rumble){ args.rumble[slot].strong, args.rumble[slot].weak };
+	return rc;
 }
 
 static int ps5_guest_state(void *ctx) {
