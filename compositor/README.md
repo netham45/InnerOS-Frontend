@@ -646,8 +646,8 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    `PS5WL_FAILED_UNIT_DIAG=1` in the compositor's native launch environment.
    At the 117th post-BOOT poll the attached compositor spawns one fixed,
    read-only `systemctl show`/`journalctl -b -u` report for the eight known
-   failed units and a bounded boot-entry listing, pacing each unit by one
-   second to preserve the console log.
+   failed units, a bounded boot-entry listing, and network device state,
+   pacing each unit by one second to preserve the console log.
    `/usr/bin/timeout` caps the guest process at 30 seconds;
    `WAIT` is polled without blocking the compositor worker, and output uses the existing
    console ring. The default is off, and neither this option nor the report

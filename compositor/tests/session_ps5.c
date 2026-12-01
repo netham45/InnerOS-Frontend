@@ -494,6 +494,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					!strstr(command, "guest-boot-loader") ||
 					!strstr(command, "/boot/loader.0/entries") ||
 					!strstr(command, "/boot/loader.1/entries") ||
+					!strstr(command, "guest-network-devices") ||
+					!strstr(command, "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION") ||
 					strstr(command, "systemctl stop") ||
 					strstr(command, "systemctl mask"))
 				return -EINVAL;

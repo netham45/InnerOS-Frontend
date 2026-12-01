@@ -358,7 +358,11 @@ static void failed_units_diag_start(void) {
 		"/boot/loader.1/entries /boot/ostree 2>&1; "
 		"/usr/bin/find /boot/loader/entries /boot/loader.0/entries "
 		"/boot/loader.1/entries -maxdepth 1 -type f -name '*.conf' "
-		"-print 2>&1 | /usr/bin/head -n 16\0";
+		"-print 2>&1 | /usr/bin/head -n 16; "
+		"printf 'guest-network-devices\\n'; "
+		"nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status "
+		"2>&1 | /usr/bin/head -n 12; "
+		"ip -br addr 2>&1 | /usr/bin/head -n 12\0";
 	struct lkl_ctl_spawn_args a = {
 		.size = sizeof(a), .flags = LKL_SPAWN_F_CONSOLE,
 		.path = "/usr/bin/timeout", .argv_buf = argv,
