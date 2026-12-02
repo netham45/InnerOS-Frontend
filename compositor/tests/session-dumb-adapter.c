@@ -120,6 +120,15 @@ int main(void)
     CHECK(live_maps(NULL) == before);
     fail_map_at = 0;
 
+    /* If rollback itself fails, only the returned token can release the
+     * partially mapped reservation. It is not a usable scanout. */
+    base = token = NULL;
+    map_calls = 0; fail_map_at = 3; fail_unmap = 1;
+    CHECK(ops.map(NULL, runs, 3, &base, &token) == -EIO);
+    CHECK(base != NULL && token != NULL && live_maps(NULL) == before + 2);
+    CHECK(ops.unmap(NULL, token) == 0 && live_maps(NULL) == before);
+    fail_map_at = 0;
+
     /* A failed unmap retains the token for a later retry; the retry frees it. */
     CHECK(ops.map(NULL, runs, 3, &base, &token) == 0);
     fail_unmap = 1;

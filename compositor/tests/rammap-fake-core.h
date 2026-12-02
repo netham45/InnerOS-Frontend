@@ -144,6 +144,10 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
     case LKL_RAMMAP_UNMAP:
         if (atomic_load(&fake_gone)) atomic_fetch_add(&unmap_after_gone, 1);
         if (fail_unmap) { fail_unmap--; return -EIO; }
+        {
+            const char *path = getenv("GPUD_HOST_FAILUNMAP_FILE");
+            if (path && !access(path, F_OK)) return -EIO;
+        }
         for (unsigned i = 0; i < map_hwm; i++) if (mappings[i].length && mappings[i].va == a->va) {
             /* PTEs removed; the reservation (VM entry) stays. */
             mmap((void *)(uintptr_t)a->va, mappings[i].length, PROT_NONE,
