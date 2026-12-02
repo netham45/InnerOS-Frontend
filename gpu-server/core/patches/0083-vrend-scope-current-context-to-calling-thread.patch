@@ -1,0 +1,291 @@
+Subject: [PATCH] vrend: scope context binding and tessellation defaults
+
+EGL/GLX current context is thread-local; keep vrend's corresponding
+bookkeeping with that thread and invalidate it when unbinding. Leave ctx0,
+the shader helper pool, and actual context ownership under the embedder's
+existing serialization. GLES injected TCS defaults belong to the GL
+subcontext just like desktop GL patch parameters.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -430,8 +430,6 @@
+ 
+ struct global_renderer_state {
+    struct vrend_context *ctx0;
+-   struct vrend_context *current_ctx;
+-   struct vrend_context *current_hw_ctx;
+ 
+    struct list_head waiting_query_list;
+    struct list_head fence_list;
+@@ -453,7 +451,6 @@
+    mtx_t poll_mutex;
+    cnd_t poll_cond;
+ 
+-   float tess_factors[6];
+    int eventfd;
+ #ifdef PS5WL_PS5
+    int sync_wake_write_fd;
+@@ -501,6 +498,17 @@
+ };
+ 
+ static struct global_renderer_state vrend_state;
++
++/* EGL and GLX current state belongs to the calling thread, not the share
++ * group. The embedder must still serialize each GL context (including ctx0). */
++static _Thread_local struct vrend_context *current_ctx;
++static _Thread_local struct vrend_context *current_hw_ctx;
++
++void vrend_forget_current_context(void)
++{
++   current_ctx = NULL;
++   current_hw_ctx = NULL;
++}
+ #ifdef PS5WL_PS5
+ static atomic_uint vrend_sync_trace_count;
+ #endif
+@@ -790,6 +798,7 @@
+    virgl_gl_context gl_context;
+ 
+    int sub_ctx_id;
++   float tess_factors[6]; /* GLES pass-through TCS defaults for this GL context */
+ 
+    GLuint vaoid;
+    uint32_t enabled_attribs_bitmask;
+@@ -1592,8 +1601,8 @@
+  * False: nothing changed (no hooks, the embedder kept the lock, or no private context could be made): do the GL calls inline. */
+ static bool vrend_blocking_begin(struct vrend_blocking_span *span)
+ {
+-   struct vrend_context *cur = vrend_state.current_ctx;
+-   if (!vrend_blocking.release || !cur || !cur->sub || vrend_state.current_hw_ctx != cur ||
++   struct vrend_context *cur = current_ctx;
++   if (!vrend_blocking.release || !cur || !cur->sub || current_hw_ctx != cur ||
+        cur->waiting_queries)
+       return false;
+ 
+@@ -1621,8 +1630,6 @@
+    if (vrend_clicbs->make_current_surfaceless(gl)) {
+       /* could not use it: take the lock back and let the caller work inline */
+       vrend_blocking.reacquire(vrend_blocking.cookie);
+-      vrend_state.current_ctx = span->ctx;
+-      vrend_state.current_hw_ctx = span->ctx;
+       span->ctx->sub = span->sub;
+       vrend_clicbs->make_current(span->sub->gl_context);
+       vrend_clicbs->destroy_gl_context_surfaceless(gl);
+@@ -1634,9 +1641,7 @@
+ static void vrend_blocking_end(struct vrend_blocking_span *span)
+ {
+    vrend_blocking.reacquire(vrend_blocking.cookie);
+-   /* another thread ran vrend in the gap (and released its GL context before unlocking): put this thread's state back */
+-   vrend_state.current_ctx = span->ctx;
+-   vrend_state.current_hw_ctx = span->ctx;
++   /* Restore the actual EGL binding after using the compiler context. */
+    span->ctx->sub = span->sub;
+    span->ctx->ctx_switch_pending = false;
+    vrend_clicbs->make_current(span->sub->gl_context);
+@@ -1652,7 +1657,7 @@
+ static struct vrend_context *vrend_native_begin(struct vrend_context *ctx)
+ {
+    if (!vrend_blocking.release || !ctx || ctx == vrend_state.ctx0 ||
+-       vrend_state.current_ctx != ctx || vrend_state.current_hw_ctx != ctx ||
++       current_ctx != ctx || current_hw_ctx != ctx ||
+        ctx->ctx_switch_pending || ctx->waiting_queries)
+       return NULL;
+ 
+@@ -1667,8 +1672,6 @@
+       return;
+ 
+    vrend_blocking.reacquire(vrend_blocking.cookie);
+-   vrend_state.current_ctx = ctx;
+-   vrend_state.current_hw_ctx = ctx;
+ }
+ 
+ void virgl_renderer_submit_stats_enable(int enable)
+@@ -3448,7 +3451,7 @@
+       glFramebufferTexture2D(target, attachment, textarget, texture, level);
+    } else if (!has_feature(feat_implicit_msaa)) {
+       /* fallback to non-msaa */
+-      report_gles_warn(vrend_state.current_ctx, GLES_WARN_IMPLICIT_MSAA_SURFACE);
++      report_gles_warn(current_ctx, GLES_WARN_IMPLICIT_MSAA_SURFACE);
+       glFramebufferTexture2D(target, attachment, textarget, texture, level);
+    } else if (attachment == GL_COLOR_ATTACHMENT0){
+       glFramebufferTexture2DMultisampleEXT(target, attachment, textarget,
+@@ -3467,7 +3470,7 @@
+       glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    } else {
+       /* unsupported attachment for EXT_multisampled_render_to_texture, fallback to non-msaa */
+-      report_gles_warn(vrend_state.current_ctx, GLES_WARN_IMPLICIT_MSAA_SURFACE);
++      report_gles_warn(current_ctx, GLES_WARN_IMPLICIT_MSAA_SURFACE);
+       glFramebufferTexture2D(target, attachment, textarget, texture, level);
+    }
+ }
+@@ -6313,7 +6316,7 @@
+ 
+    if (!vrend_shader_create_passthrough_tcs(sub_ctx->parent, &sub_ctx->parent->shader_cfg,
+                                             sub_ctx->shaders[PIPE_SHADER_VERTEX]->tokens,
+-                                            &shader->key, vrend_state.tess_factors, &sel->sinfo,
++                                            &shader->key, sub_ctx->tess_factors, &sel->sinfo,
+                                             &shader->glsl_strings, vertices_per_patch)) {
+       strarray_free(&shader->glsl_strings, true);
+       FREE(shader);
+@@ -8634,8 +8637,8 @@
+    vrend_blocking_pool_fini();
+    vrend_destroy_context(vrend_state.ctx0);
+ 
+-   vrend_state.current_ctx = NULL;
+-   vrend_state.current_hw_ctx = NULL;
++   current_ctx = NULL;
++   current_hw_ctx = NULL;
+ 
+    vrend_state.finishing = false;
+ }
+@@ -8766,11 +8769,11 @@
+ 
+ void vrend_destroy_context(struct vrend_context *ctx)
+ {
+-   bool switch_0 = (ctx == vrend_state.current_ctx);
+-   struct vrend_context *cur = vrend_state.current_ctx;
++   bool switch_0 = (ctx == current_ctx);
++   struct vrend_context *cur = current_ctx;
+    if (switch_0) {
+-      vrend_state.current_ctx = NULL;
+-      vrend_state.current_hw_ctx = NULL;
++      current_ctx = NULL;
++      current_hw_ctx = NULL;
+    }
+ 
+    vrend_clicbs->make_current(ctx->sub->gl_context);
+@@ -8890,9 +8893,9 @@
+ #endif
+ 
+    /* Creating a sub-context changed the current EGL context without changing
+-    * vrend_state.current_hw_ctx. Restore its actual GL context before return. */
+-   if (vrend_state.current_hw_ctx)
+-      vrend_clicbs->make_current(vrend_state.current_hw_ctx->sub->gl_context);
++    * current_hw_ctx. Restore its actual GL context before return. */
++   if (current_hw_ctx)
++      vrend_clicbs->make_current(current_hw_ctx->sub->gl_context);
+ 
+    return grctx;
+ }
+@@ -11218,14 +11221,14 @@
+       glMinSampleShading(min_sample_shading);
+ }
+ 
+-void vrend_set_tess_state(UNUSED struct vrend_context *ctx, const float tess_factors[6])
++void vrend_set_tess_state(struct vrend_context *ctx, const float tess_factors[6])
+ {
+    if (has_feature(feat_tessellation)) {
+       if (!vrend_state.use_gles) {
+          glPatchParameterfv(GL_PATCH_DEFAULT_OUTER_LEVEL, tess_factors);
+          glPatchParameterfv(GL_PATCH_DEFAULT_INNER_LEVEL, &tess_factors[4]);
+       } else {
+-         memcpy(vrend_state.tess_factors, tess_factors, 6 * sizeof (float));
++         memcpy(ctx->sub->tess_factors, tess_factors, sizeof(ctx->sub->tess_factors));
+       }
+    }
+ }
+@@ -12409,7 +12412,7 @@
+    GLuint passed;
+    GLuint64 pass64;
+ 
+-   struct vrend_context *native = vrend_native_begin(vrend_state.current_ctx);
++   struct vrend_context *native = vrend_native_begin(current_ctx);
+    glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
+ 
+    if (ready && use_64) {
+@@ -12490,7 +12493,7 @@
+    if (!ctx)
+       return false;
+ 
+-   if (ctx == vrend_state.current_ctx && sub_ctx_id == ctx->sub->sub_ctx_id &&
++   if (ctx == current_ctx && sub_ctx_id == ctx->sub->sub_ctx_id &&
+        ctx->ctx_switch_pending == false) {
+       return true;
+    }
+@@ -12504,14 +12507,14 @@
+ 
+    /* force the gl context switch to occur */
+    if (ctx->sub != sub) {
+-      vrend_state.current_hw_ctx = NULL;
++      current_hw_ctx = NULL;
+       ctx->sub = sub;
+    }
+ 
+    ctx->ctx_switch_pending = true;
+    vrend_finish_context_switch(ctx);
+ 
+-   vrend_state.current_ctx = ctx;
++   current_ctx = ctx;
+    return true;
+ }
+ 
+@@ -12546,7 +12549,7 @@
+    if (!ctx)
+       return false;
+ 
+-   if (ctx == vrend_state.current_ctx && ctx->ctx_switch_pending == false)
++   if (ctx == current_ctx && ctx->ctx_switch_pending == false)
+       return true;
+ 
+    if (ctx->ctx_id != 0 && ctx->in_error) {
+@@ -12557,7 +12560,7 @@
+    if (now == true) {
+       vrend_finish_context_switch(ctx);
+    }
+-   vrend_state.current_ctx = ctx;
++   current_ctx = ctx;
+    return true;
+ }
+ 
+@@ -12567,10 +12570,10 @@
+       return;
+    ctx->ctx_switch_pending = false;
+ 
+-   if (vrend_state.current_hw_ctx == ctx)
++   if (current_hw_ctx == ctx)
+       return;
+ 
+-   vrend_state.current_hw_ctx = ctx;
++   current_hw_ctx = ctx;
+ 
+    vrend_clicbs->make_current(ctx->sub->gl_context);
+ }
+@@ -13937,8 +13940,7 @@
+ void vrend_renderer_force_ctx_0(void)
+ {
+    TRACE_FUNC();
+-   vrend_state.current_ctx = NULL;
+-   vrend_state.current_hw_ctx = NULL;
++   vrend_forget_current_context();
+    vrend_hw_switch_context(vrend_state.ctx0, true);
+ }
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -534,6 +534,7 @@
+ }
+ 
+ void vrend_renderer_force_ctx_0(void);
++void vrend_forget_current_context(void);
+ 
+ void vrend_renderer_get_rect(struct pipe_resource *pres,
+                              const struct iovec *iov, unsigned int num_iovs,
+--- a/src/vrend/vrend_winsys.c
++++ b/src/vrend/vrend_winsys.c
+@@ -24,6 +24,7 @@
+ 
+ #include "vrend_winsys.h"
+ #include "vrend_debug.h"
++#include "vrend_renderer.h"
+ 
+ #ifdef HAVE_EPOXY_GLX_H
+ #include "vrend_winsys_glx.h"
+@@ -203,6 +204,8 @@
+          virgl_error("%s: Error switching context\n", __func__);
+    }
+ #endif
++   if (!ret && !ctx)
++      vrend_forget_current_context();
+    assert(!ret && "Failed to switch GL context");
+    return ret;
+ }

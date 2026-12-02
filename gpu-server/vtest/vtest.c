@@ -608,8 +608,9 @@ static pthread_t watchdog_thread;
 static bool watchdog_started, watchdog_stop, watchdog_done;
 #endif
 #ifdef PS5WL_GPUD
-/* One real vrend instance owns all virgl contexts; all GL/EGL calls are
- * serialized and each client detaches its context's references on close. */
+/* The remaining renderer envelope owns migrated ctx0, mutable renderer
+ * tables and resource/backing mutation. The audited native spans release it
+ * under the outstanding-query guard; cached caps and layout don't take it. */
 static struct gpud_fair_lock virgl_lock = GPUD_FAIR_LOCK_INIT;   /* FIFO: see gpud_fair_lock.h */
 /* The vrend completion thread can invoke fence callbacks while another
  * vtest client creates/destroys a resource under virgl_lock.  Hold this
@@ -620,7 +621,10 @@ static uint32_t virgl_next_ctx = 1;
 /* Contexts are short-lived for scanout readback. The core's ctx_destroyed
  * counter describes guest contexts, not these vtest/vrend GL contexts. */
 static uint64_t virgl_contexts_created, virgl_contexts_destroyed;
-static bool virgl_attempted, virgl_ready;
+/* Init publishes immutable caps and the poll FD as a unit. Bootstrap and
+ * cleanup still own ctx0 exclusively; existing requests don't join that lane. */
+enum virgl_init_phase { VIRGL_UNINITIALIZED, VIRGL_UNAVAILABLE, VIRGL_AVAILABLE };
+static _Atomic enum virgl_init_phase virgl_init_phase;
 /* fill_caps mutates the current GL framebuffer binding in vrend 1.2. Build
  * both immutable replies before any guest context exists; never call it from
  * a client's GET_CAPSET (or preflight) while another context is drawing. */
@@ -719,11 +723,11 @@ static bool scanout_worker_started, scanout_worker_stop, scanout_worker_done;
 static pthread_t scanout_worker;
 #ifdef PS5WL_PS5
 static void (*scanout_mesa_release)(void *);
-static atomic_bool scanout_wanted_flag;
+static _Thread_local bool scanout_wanted_flag;
 /* Exported from the executable (dynamic symbol): Mesa's Zink resolves it. */
 int ps5wl_scanout_wanted(void)
 {
-    return atomic_load_explicit(&scanout_wanted_flag, memory_order_acquire);
+    return scanout_wanted_flag;
 }
 #endif
 
@@ -2483,12 +2487,16 @@ static bool virgl_cache_capsets(void)
 
 static bool virgl_initialize(void)
 {
+    enum virgl_init_phase phase = atomic_load_explicit(&virgl_init_phase, memory_order_acquire);
+    if (phase != VIRGL_UNINITIALIZED)
+        return phase == VIRGL_AVAILABLE;
     unsigned char stack_mark;
     sync_trace("virgl init enter thread=%p stack=%p",
                (void *)(uintptr_t)pthread_self(), (void *)&stack_mark);
     gpud_fair_lock(&virgl_lock);
-    if (!virgl_attempted) {
-        virgl_attempted = true;
+    phase = atomic_load_explicit(&virgl_init_phase, memory_order_relaxed);
+    if (phase == VIRGL_UNINITIALIZED) {
+        bool virgl_ready = false;
         virgl_resources = util_hash_table_create(virgl_id_hash, virgl_id_equal, virgl_weak_destroy);
         if (virgl_resources) {
 #ifdef PS5WL_PS5
@@ -2512,8 +2520,8 @@ static bool virgl_initialize(void)
                                          VIRGL_RENDERER_THREAD_SYNC,
                                          &virgl_callbacks);
             if (!rc) {
-                atomic_store(&virgl_poll_fd, virgl_renderer_get_poll_fd());
-                virgl_ready = atomic_load(&virgl_poll_fd) >= 0 && virgl_cache_capsets();
+                int poll_fd = virgl_renderer_get_poll_fd();
+                virgl_ready = poll_fd >= 0 && virgl_cache_capsets();
                 if (!virgl_ready) virgl_renderer_cleanup(&virgl_resources);
                 else {
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
@@ -2545,7 +2553,11 @@ static bool virgl_initialize(void)
                     gpud_timestamp_probe(&ts_probe);
                     ps5log("%s", ts_probe.text);
 #endif
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD_SCANOUT_REG)
+                    scanout_mesa_release = dlsym(RTLD_DEFAULT, "ps5wl_mesa_scanout_release");
+#endif
                     vrend_winsys_make_context_current(NULL);
+                    atomic_store(&virgl_poll_fd, poll_fd);
                 }
             }
             if (!virgl_ready) {
@@ -2559,10 +2571,11 @@ static bool virgl_initialize(void)
             }
             sync_trace("virgl init rc=%d poll_fd=%d ready=%u", rc, atomic_load(&virgl_poll_fd), virgl_ready);
         }
+        phase = virgl_ready ? VIRGL_AVAILABLE : VIRGL_UNAVAILABLE;
+        atomic_store_explicit(&virgl_init_phase, phase, memory_order_release);
     }
-    bool ready = virgl_ready;
     gpud_fair_unlock(&virgl_lock);
-    return ready;
+    return phase == VIRGL_AVAILABLE;
 }
 
 #ifdef PS5WL_GPUD_INPLACE
@@ -2924,7 +2937,7 @@ static bool virgl_rammap_core_released(int query_rc)
         ps5log("gpud virgl RAMMAP core released guest RAM (QUERY rc=%d): forgetting %u windows",
                query_rc, windows);
     }
-    if (virgl_ready) virgl_renderer_force_ctx_0();
+    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_force_ctx_0();
     unsigned retained = 0;
     for (struct virgl_resource *res = virgl_inplace_head; res;) {
         struct virgl_resource *next = res->inplace_next;
@@ -2935,7 +2948,7 @@ static bool virgl_rammap_core_released(int query_rc)
         }
         res = next;
     }
-    if (virgl_ready) vrend_winsys_make_context_current(NULL);
+    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) vrend_winsys_make_context_current(NULL);
     gpud_fair_unlock(&virgl_lock);
     if (retained) {
         ps5log("gpud virgl RAMMAP core release: %u windows have no RAMMAP token; retrying", retained);
@@ -3015,7 +3028,7 @@ static void virgl_rammap_quiesce_tick(void)
         }
     }
     if (gpud_fair_trylock(&virgl_lock)) return;
-    if (virgl_ready) virgl_renderer_force_ctx_0();
+    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_force_ctx_0();
     for (struct virgl_resource *res = virgl_inplace_head; res;) {
         struct virgl_resource *next = res->inplace_next;
         if (!virgl_detach_backing(res) && res->inplace_orphaned) {
@@ -3024,7 +3037,7 @@ static void virgl_rammap_quiesce_tick(void)
         }
         res = next;
     }
-    if (virgl_ready) vrend_winsys_make_context_current(NULL);
+    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) vrend_winsys_make_context_current(NULL);
     gpud_fair_unlock(&virgl_lock);
     (void)virgl_rammap_ops.reap(virgl_rammap_opaque);
     if (!virgl_rammap_ops.live(virgl_rammap_opaque)) {
@@ -3262,11 +3275,14 @@ out:
 #endif
 
 #ifdef PS5WL_GPUD
-/* Inputs: id,level,x,y,z,width,height,depth,stride,layer_stride. */
-static void virgl_layout_locked(struct client *c, const uint32_t *p, uint32_t *out)
+/* The stream owns c->virgl_owned and its reference pins these immutable
+ * dimensions until the next command. Layout does not need a current GL
+ * context or a lock on a different connection's renderer work.
+ * Inputs: id,level,x,y,z,width,height,depth,stride,layer_stride. */
+static void virgl_layout(struct client *c, const uint32_t *p, uint32_t *out)
 {
     out[0] = EINVAL;
-    struct virgl_resource *res = virgl_owned(c, p[0]);
+    const struct virgl_resource *res = virgl_owned(c, p[0]);
     if (!res || p[1] > res->last_level || !p[5] || !p[6] || !p[7] ||
         res->format >= PIPE_FORMAT_COUNT) return;
     enum pipe_format format = (enum pipe_format)res->format;
@@ -3558,9 +3574,10 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         .last_level = p[8], .nr_samples = p[9], .flags = p[10],
     };
 #ifdef PS5WL_PS5
-    /* Held under virgl_lock for creation and GL texture finalization. */
+    /* PS5 disables Mesa GLthread and Gallium threaded contexts; the creating
+     * worker runs texture finalization and its Zink allocation inline. */
     const bool scanout = virgl_scanout_candidate(&args);
-    atomic_store_explicit(&scanout_wanted_flag, scanout, memory_order_release);
+    scanout_wanted_flag = scanout;
 #endif
     int rc = virgl_renderer_resource_create(&args, NULL, 0);
 #if PS5WL_GPUD_LOG_FWD
@@ -3571,7 +3588,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
      * this window closes. Finalize the texture NOW, inside the window, so the
      * image is born on a direct-pool slice. */
     if (!rc && scanout) virgl_scanout_prepare(p[0]);
-    atomic_store_explicit(&scanout_wanted_flag, false, memory_order_release);
+    scanout_wanted_flag = false;
 #endif
     if (!rc) {
         res->id = p[0]; res->target = p[1]; res->format = p[2];
@@ -3616,13 +3633,6 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
 /* GL interop resolves the exact live texture's Zink pipe_resource. Mesa's
  * private driver data carries the VkImageCreateInfo and a pinned object, not
  * a physical address guessed from a GL name or a newly copied image. */
-static bool scanout_resolve_release(void)
-{
-    if (!scanout_mesa_release)
-        scanout_mesa_release = dlsym(RTLD_DEFAULT, "ps5wl_mesa_scanout_release");
-    return scanout_mesa_release != NULL;
-}
-
 /* Called with virgl_lock and the scanout hint set, right after vrend created
  * the GL texture of a scanout candidate: Mesa's GL interop lookup
  * finalizes the texture, so Zink allocates its image on the direct pool; the
@@ -3630,7 +3640,7 @@ static bool scanout_resolve_release(void)
  * SCANOUT_EXPORT takes its own ticket. */
 static void virgl_scanout_prepare(uint32_t id)
 {
-    if (!scanout_resolve_release()) {
+    if (!scanout_mesa_release) {
         ps5log("gpud scanout prepare res=%u: Mesa has no scanout hook", id);
         return;
     }
@@ -3665,7 +3675,7 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                                     uint32_t out[2 + 2 + PS5WL_SCANOUT_DESC_WORDS])
 {
     if (!c->virgl_ctx || !id) return ENODEV;
-    if (!scanout_resolve_release()) return ENOTSUP;
+    if (!scanout_mesa_release) return ENOTSUP;
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, id);
     uint32_t status = 0;
@@ -4099,7 +4109,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
         .x = p[4], .y = p[5], .z = p[6], .w = p[7], .h = p[8], .d = p[9],
     };
     virgl_begin();
-    virgl_layout_locked(c, layout, size);
+    virgl_layout(c, layout, size);
     bool ok = !size[0] && bytes == size[1];
 #if PS5WL_GPUD_LOG_FWD
     if (!ok) TRANSFER_NOTE(size[0] ? "resource layout refused (unknown/foreign resource or bad box)" : "requested bytes differ from the layout size", size[0], size[1], 0);
@@ -4527,11 +4537,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
 #ifdef PS5WL_PS5
         if (p[0] == VCMD_PARAM_SCANOUT_EXPORT) {
-            if (!scanout_mesa_release)
-                scanout_mesa_release = dlsym(RTLD_DEFAULT, "ps5wl_mesa_scanout_release");
             /* The core's BOOT gate and anchor probe ask on connections that
              * have no virgl context yet. */
-            r[0] = virgl_ready && scanout_mesa_release != NULL;
+            r[0] = atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE && scanout_mesa_release != NULL;
             /* 2 = 3D images AND dumb (2D) windows: the core then exports a
              * dumb BO's backing runs (SCANOUT_DUMB_BEGIN/RUNS). */
             if (r[0] && atomic_load_explicit(&scanout_dumb_ready, memory_order_acquire) &&
@@ -4762,9 +4770,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_RESOURCE_TRANSFER_LAYOUT: {
         if (n != 10 || !c->virgl_ctx) return false;
         uint32_t layout[6] = {0};
-        virgl_begin();
-        virgl_layout_locked(c, p, layout);
-        virgl_end();
+        virgl_layout(c, p, layout);
         return reply(c, cmd, layout, 6);
     }
 #ifdef PS5WL_GPUD_INPLACE
@@ -5922,7 +5928,7 @@ static void *virgl_cleanup_main(void *unused)
 {
     (void)unused;
     gpud_fair_lock(&virgl_lock);
-    if (virgl_ready) virgl_renderer_cleanup(&virgl_resources);
+    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_cleanup(&virgl_resources);
     if (virgl_resources) util_hash_table_destroy(virgl_resources);
     for (unsigned i = 0; i < 2; i++) {
         free(virgl_caps[i].reply);
@@ -5930,8 +5936,7 @@ static void *virgl_cleanup_main(void *unused)
         virgl_caps[i].words = virgl_caps[i].version = 0;
     }
     virgl_resources = NULL;
-    virgl_ready = false;
-    virgl_attempted = false;
+    atomic_store(&virgl_init_phase, VIRGL_UNINITIALIZED);
     atomic_store(&virgl_poll_fd, -1);
     virgl_next_ctx = 1;
     pthread_mutex_lock(&virgl_cleanup_lock);
@@ -6004,7 +6009,7 @@ int gpud_vtest_drain(unsigned ms)
     }
 #endif
 #ifdef PS5WL_GPUD
-    if (done && (virgl_attempted || virgl_cleanup_started)) {
+    if (done && (atomic_load(&virgl_init_phase) != VIRGL_UNINITIALIZED || virgl_cleanup_started)) {
         pthread_mutex_lock(&virgl_cleanup_lock);
         if (!virgl_cleanup_started) {
             error = pthread_create(&virgl_cleanup_thread, NULL, virgl_cleanup_main, NULL);
