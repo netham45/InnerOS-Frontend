@@ -2,7 +2,7 @@ ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 ARG ARCHIVE_DATE
 # The base digest and package repository date are both supplied from env.lock.json.
-RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ARCHIVE_DATE" > /etc/pacman.d/mirrorlist \
+RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\nServer = https://umea.archive.pkgbuild.com/repos/%s/$repo/os/$arch\n' "$ARCHIVE_DATE" "$ARCHIVE_DATE" > /etc/pacman.d/mirrorlist \
  && pacman -Syyuu --noconfirm \
  && pacman -S --needed --noconfirm base-devel clang llvm lld meson ninja cmake \
       python python-pyelftools pkgconf git curl wget unzip zip patch file socat \
