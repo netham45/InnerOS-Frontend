@@ -1,0 +1,46 @@
+#ifndef PS5WL_VENUS_LANES_H
+#define PS5WL_VENUS_LANES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdatomic.h>
+#include <stdint.h>
+
+/* One dispatcher builds a wave, native workers only execute its immutable
+ * records, and the dispatcher commits metadata and publishes head in order.
+ * A wave never owns guest pointers or shares a decoder/encoder with a worker.
+ */
+struct venus_lanes;
+typedef void (*venus_lane_call)(void *record);
+typedef void (*venus_lane_head)(void *ring, uint32_t head);
+typedef bool (*venus_lane_commit)(void *record, bool publish);
+
+enum venus_lane_family { VENUS_LANE_COMMAND, VENUS_LANE_DESCRIPTOR };
+
+struct venus_lanes *venus_lanes_create(bool parallel, const atomic_bool *running);
+void venus_lanes_destroy(struct venus_lanes *q);
+
+/* Keys are live pool identities retained by the caller through drain. Two
+ * distinct keys in the same wave run independently. An exclusive pool op
+ * changes the frontend handle namespace; do not prepare another op for that
+ * pool before it commits. Crossing command/descriptor families is a barrier.
+ */
+void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
+                        const void *pool, bool exclusive, size_t size,
+                        venus_lane_call run, venus_lane_commit commit);
+bool venus_lanes_seal(struct venus_lanes *q, uint32_t head);
+bool venus_lanes_drain(struct venus_lanes *q, void *ring, venus_lane_head publish);
+bool venus_lanes_pending(const struct venus_lanes *q);
+bool venus_lanes_changing_ids(const struct venus_lanes *q);
+
+enum { VENUS_HEAD_LAG_BINS = 16 };
+struct venus_lane_stats {
+    uint64_t waves, wide, jobs, wide_jobs, head_max_ns;
+    unsigned max_jobs, head_lag[VENUS_HEAD_LAG_BINS];
+};
+struct venus_lane_stats venus_lanes_collect(struct venus_lanes *q);
+unsigned venus_lane_mode(uint32_t context);
+void venus_lane_report(uint32_t context, uint64_t ring, unsigned mode,
+                       const struct venus_lane_stats *stats);
+
+#endif

@@ -1362,6 +1362,38 @@ These phases nest under their respective dispatcher totals; opcode timing
 also includes wire decoding. Keep this diagnostic sparse: it calls the
 thread clock only in selected batches and includes its measurement overhead.
 
+### Ordered pool lanes (host experiment)
+
+The optional fourth profile value `1` models the actual two-pool admission
+boundaries and runs the records serially; `2` allows two workers, created
+only when a wave contains work for two different pools. Omitted or `0`
+keeps the release ring path unchanged. Start a title with `0 0 0 1` to
+measure ready width first; only compare `0 0 0 2` if a meaningful share of
+jobs reach two-pool waves. The context filter also applies to this setting.
+Workers inherit the renderer's affinity and priority policy. There is no
+PS5 performance or scheduling claim from the software fixture.
+
+One selected 128 KiB ring per context can stage at most 256 actions and
+32 KiB of typed records. Native workers see only translated native arguments,
+with variable arrays copied into the bounded arena. Command pool operations
+stay FIFO; descriptor reset and async allocate close their own pool until
+the parser commits the new namespace. Lookups that can use pending set IDs
+drain first. Different command and descriptor families, multi-pool writes
+and copies, unsupported structures, submit and reply-generating calls drain
+before continuing on the existing path. TLS/control object lifetime changes
+cannot overtake an active wave; no lifetime guard is held across a ring wait
+or a native submit. A worker never owns a shared decoder, reply encoder or
+indirect stream mapping.
+
+Only the parser publishes contiguous completed heads, after updating
+descriptor identities and finishing the outer indirect stream. Forced
+stop discards unstarted calls, joins any admitted native calls and publishes
+no remaining head or reply. `gpud venus lanes` reports wave and job counts,
+jobs from two-pool waves, maximum wave depth and P50/P99 upper bounds from
+one in 64 deferred heads (seal to publication). This does not show FPS
+gain. Do not mix phase attribution with lane mode: sampled op timings can
+cover staging, and the ring thread clock excludes worker CPU.
+
 ## Unlocked shader compile/link in vrend
 
 Patch 0056 drops gpud's fair renderer lock during GL shader compile/link on a private share-group context, allowing other
