@@ -1,0 +1,127 @@
+Subject: [PATCH] vrend: let other clients run during native draw and query calls
+
+Keep the submitting client's GL context current on its own thread. While
+it is borrowed, fence polling may retire fences but must not try to bind
+that context to read its queries. Restore the renderer's current-context
+bookkeeping before resuming any vrend work.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -924,6 +924,7 @@
+    /* has this ctx gotten an error? */
+    bool in_error;
+    bool ctx_switch_pending;
++   bool native_busy; /* this context is current on an unlocked submit thread */
+ 
+    enum virgl_ctx_errors last_error;
+ 
+@@ -1608,7 +1609,9 @@
+    span->gl = gl;
+    span->ctx = cur;
+    span->sub = cur->sub;
++   cur->native_busy = true;
+    if (!vrend_blocking.release(vrend_blocking.cookie)) {
++      cur->native_busy = false;
+       vrend_blocking.pool[vrend_blocking.pool_n++] = gl;
+       return false;
+    }
+@@ -1616,6 +1619,7 @@
+    if (vrend_clicbs->make_current_surfaceless(gl)) {
+       /* could not use it: take the lock back and let the caller work inline */
+       vrend_blocking.reacquire(vrend_blocking.cookie);
++      cur->native_busy = false;
+       vrend_state.current_ctx = span->ctx;
+       vrend_state.current_hw_ctx = span->ctx;
+       span->ctx->sub = span->sub;
+@@ -1627,6 +1631,7 @@
+ static void vrend_blocking_end(struct vrend_blocking_span *span)
+ {
+    vrend_blocking.reacquire(vrend_blocking.cookie);
++   span->ctx->native_busy = false;
+    /* another thread ran vrend in the gap (and released its GL context before unlocking): put this thread's state back */
+    vrend_state.current_ctx = span->ctx;
+    vrend_state.current_hw_ctx = span->ctx;
+@@ -1637,6 +1642,35 @@
+       vrend_clicbs->destroy_gl_context_surfaceless(span->gl);
+ }
+ 
++/* Unlike compile/link, a draw or query uses the submitting context's state.
++ * Keep it current: another client can only bind its own context (or ctx0).
++ * No vrend global state may be accessed between this pair of calls. */
++static struct vrend_context *vrend_native_begin(struct vrend_context *ctx)
++{
++   if (!vrend_blocking.release || !ctx || ctx == vrend_state.ctx0 ||
++       vrend_state.current_ctx != ctx || vrend_state.current_hw_ctx != ctx ||
++       ctx->ctx_switch_pending)
++      return NULL;
++
++   ctx->native_busy = true;
++   if (!vrend_blocking.release(vrend_blocking.cookie)) {
++      ctx->native_busy = false;
++      return NULL;
++   }
++   return ctx;
++}
++
++static void vrend_native_end(struct vrend_context *ctx)
++{
++   if (!ctx)
++      return;
++
++   vrend_blocking.reacquire(vrend_blocking.cookie);
++   ctx->native_busy = false;
++   vrend_state.current_ctx = ctx;
++   vrend_state.current_hw_ctx = ctx;
++}
++
+ void virgl_renderer_submit_stats_enable(int enable)
+ {
+    p_atomic_set(&vrend_stats_enabled, enable);     /* 1: totals, 2: also the per-section split of a draw (vrend_draw_vbo_impl) */
+@@ -6610,6 +6647,7 @@
+    VREND_SEC(4);      /* index buffer, xfb, primitive restart, indirect buffer binds, advanced blend */
+    /* set the vertex state up now on a delay */
++   struct vrend_context *native = vrend_native_begin(ctx);
+    const uint64_t gl_draw_t0 = vrend_stats_now();     /* stats: the glDraw* call itself, apart from vrend's state work before it */
+    if (!info->indexed) {
+       GLenum mode = info->mode;
+       int count = cso ? cso : info->count;
+@@ -6683,6 +6721,7 @@
+       vrend_stats.gl_draw_ns += end - gl_draw_t0;
+       vrend_submit_trace_gl(28, "glDraw", gl_draw_t0, end);
+    }
++   vrend_native_end(native);
+    if (sec_t)
+       sec_t = vrend_stats_now();     /* the glDraw time is counted separately: restart the epilogue clock after it */
+ 
+@@ -12179,17 +12215,16 @@
+    GLuint passed;
+    GLuint64 pass64;
+ 
++   struct vrend_context *native = vrend_native_begin(vrend_state.current_ctx);
+    glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
+ 
+-   if (!ready)
+-      return false;
+-
+-   if (use_64) {
++   if (ready && use_64) {
+       glGetQueryObjectui64v(query_id, GL_QUERY_RESULT_ARB, &pass64);
+       *result = pass64;
+-   } else {
++   } else if (ready) {
+       glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_ARB, &passed);
+       *result = passed;
+    }
+-   return true;
++   vrend_native_end(native);
++   return ready != 0;
+ }
+@@ -12290,6 +12329,8 @@
+ static void vrend_renderer_check_queries(void)
+ {
+    list_for_each_entry_safe(struct vrend_query, query, &vrend_state.waiting_query_list, waiting_queries) {
++      if (query->ctx->native_busy)
++         continue;
+       if (!vrend_hw_switch_context_with_sub(query->ctx, query->sub_ctx_id)) {
+          virgl_warn("Failed to switch to context (%d) with sub (%d) for query %u\n",
+                       query->ctx->ctx_id, query->sub_ctx_id, query->id);

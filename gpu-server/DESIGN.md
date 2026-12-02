@@ -1332,11 +1332,11 @@ Patch 0056 drops gpud's fair renderer lock during GL shader compile/link on a pr
 clients to proceed. The calling client still waits synchronously for its shader or link. The Overview measurements in
 the GPU profile show that its own request can spend 130–145 ms in repeated links/draws even with this lock released.
 
-What runs under `virgl_lock` today (virglrenderer 1.2.0, `vrend_renderer.c`): TGSI->GLSL translation (`vrend_shader_select`, pure CPU, no GL),
-`vrend_compile_shader` (`glCompileShader`), `vrend_link` (`glLinkProgram`), separable-pipeline links. Mesa has no async GLSL link: its
-`KHR_parallel_shader_compile` only covers driver variants (`screen->is_parallel_shader_compilation_finished`), `glLinkProgram` still parses and links
-synchronously on the calling thread (that is the `_mesa_glsl_parse` stack seen in the R24 stall). So a GL-side switch cannot do this; vrend has to
-release the lock itself.
+TGSI-to-GLSL translation and vrend object/state changes still require the renderer lock. The hooked `glCompileShader` and
+`glLinkProgram` calls can run without it; Mesa's parallel shader compile support does not make GLSL link itself asynchronous.
+In the v0.1.107 capture, native `glDraw` (including lazy Zink pipeline work) and query-result calls had no unlock scope.
+The reported VirGL command wall time includes both locked and unlocked children, so a long `LINK_SHADER` span is not proof
+that every microsecond of the batch held the lock.
 
 Why releasing is possible: `virgl_begin()` = `gpud_fair_lock` + `virgl_renderer_force_ctx_0()`, and `force_ctx_0` zeroes `vrend_state.current_ctx`
 and `current_hw_ctx` before switching to ctx0, so no vrend state is carried between locked sections. The calling context (one client, one worker
@@ -1353,6 +1353,7 @@ Implementation:
    (`glBindAttribLocation`, `glBindFragDataLocation`, separable flag, attached shaders) are set before the span.
 3. gpud arms the hooks only around the submitting worker's `virgl_renderer_submit_cmd` and retakes the fair lock
    before vrend resumes. Other clients can submit while that client is compiling; the compiling client still waits.
+4. The submitting worker also releases the lock around context-local native `glDraw*` and query-result reads. Unlike raw compile/link, these operations leave the original GL context current on the submit thread. Fence polling skips query reads for a context currently running outside the lock and doesn't remove its pending query. On reacquisition the submit thread restores vrend's current-context bookkeeping before touching renderer state.
 
 The lock release does not solve a process-wide DSO allocator stall, the caller's own first-link latency, or TGSI
 translation performed under the renderer lock.
