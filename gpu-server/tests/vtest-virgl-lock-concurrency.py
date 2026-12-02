@@ -6,7 +6,7 @@ Build gpud-host with -DPS5WL_GPUD_HOST3D=1 and
 python3 gpu-server/tests/vtest-virgl-lock-concurrency.py build/gpud/host/gpud-host
 The test-only vrend fence worker sleeps for two seconds before its GL wait.
 A different context must create and unref a real HOST3D GL blob during that
-wait; the first context's timeline cannot retire before its fence completes.
+wait, and closing a different context must not cancel the in-flight fence.
 This does not prove latency under a blocked synchronous vrend submit or EGL
 unbind: those still require a per-context vrend scheduling interface.
 """
@@ -94,8 +94,8 @@ def create_blob(sock, ident):
         raise RuntimeError(f'HOST3D blob creation failed: {resource}')
     fd = receive_fd(sock)
     try:
-        if os.fstat(fd).st_size != 4096:
-            raise RuntimeError('HOST3D blob size mismatch')
+        if os.fstat(fd).st_size != 16384:  # GPUD exposes whole 16 KiB pinning granules.
+            raise RuntimeError('HOST3D backing size does not match pinning granularity')
     finally:
         os.close(fd)
     send(sock, 3, [ident])
@@ -163,6 +163,10 @@ def main(executable):
                         wait_for_marker(log, server)
                         if select.select([fd], [], [], 0)[0]:
                             raise RuntimeError('timeline retired before the synthetic fence wait')
+                        with context(work / 'vtest', 'unrelated-close') as closing:
+                            closing.shutdown(socket.SHUT_WR)
+                            if closing.recv(1) != b'':
+                                raise RuntimeError('unexpected reply while closing a context')
                         start = time.monotonic()
                         create_blob(other, 9001)
                         elapsed = time.monotonic() - start

@@ -15,6 +15,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import select
 import struct
 import subprocess
 import sys
@@ -67,7 +68,11 @@ def run(exe):
         env.setdefault('EGL_PLATFORM', 'surfaceless')
         env.setdefault('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json')
         log = open(path / 'gpud.log', 'w+')
-        server = subprocess.Popen([str(exe), str(path / 'vtest'), str(path / 'render'), str(guest)], env=env, stderr=log)
+        gate_read, gate_write = os.pipe()
+        env['GPUD_HOST_TEST_VIRGL_QUERY_GATE'] = str(gate_read)
+        server = subprocess.Popen([str(exe), str(path / 'vtest'), str(path / 'render'), str(guest)],
+                                  env=env, pass_fds=(gate_read,), stderr=log)
+        os.close(gate_read)
         conns = []
         try:
             for _ in range(200):
@@ -88,7 +93,26 @@ def run(exe):
                 a.send(GET_STATUS)
                 return a.recv(GET_STATUS, 1)[0]
 
-            def query_round(label, rid, qh, backing, off, qtype):
+            a.send(19, [0, 0])
+            sync_id = a.recv(19, 1)[0]
+
+            def fenced(words, value):
+                batch_cmd_off = 1 + 8
+                sync_off = batch_cmd_off + len(words)
+                p = [1, 1, batch_cmd_off, len(words), sync_off, 1, 0, 0, 0] + words + [sync_id, value & 0xffffffff, value >> 32]
+                a.send(24, p)
+                a.send(23, [0, 5000, sync_id, value & 0xffffffff, value >> 32])
+                a.recv(23, 0)
+                fd = a.recv_fd()
+                try:
+                    ready = bool(select.select([fd], [], [], 5)[0]) and os.read(fd, 1) == b'\x01'
+                finally:
+                    os.close(fd)
+                a.send(GET_STATUS)
+                status, = a.recv(GET_STATUS, 1)
+                return ready and status == 0
+
+            def query_round(label, rid, qh, backing, off, qtype, fence_value=None):
                 """create a query over resource rid, run begin/end/get(wait); returns the struct the guest sees"""
                 pre = struct.pack('<IIQ', 0xdead, 0xbeef, 0x1122334455667788)
                 if backing:
@@ -97,8 +121,8 @@ def run(exe):
                 words += [cmd('VIRGL_CCMD_BEGIN_QUERY', None, 1), qh]
                 words += [cmd('VIRGL_CCMD_END_QUERY', None, 1), qh]
                 words += [cmd('VIRGL_CCMD_GET_QUERY_RESULT', None, 2), qh, 1]
-                rc = submit(words)
-                check('%s: query commands consumed (rc=%d)' % (label, rc), rc == 0)
+                accepted = fenced(words, fence_value) if fence_value is not None else submit(words) == 0
+                check('%s: query commands consumed' % label, accepted)
                 return struct.unpack('<IIQ', get(off, 16)) if backing else None
 
             # 1. the normal order: buffer created, backing attached, then the query
@@ -116,8 +140,8 @@ def run(exe):
             check('second query buffer', ar.status(a, CREATE, [rid2, 0, 64, CUSTOM, 16, 1, 1, 1, 0, 0, 0]) == 0)
             check('second backing attached',
                   ar.status(a, ATTACH_RUNS, [rid2, 1, 0, 1] + ar.run_words([(off2, 0x1000)])) == 0)
-            st2 = query_round('timer query (TIMESTAMP=4)', rid2, 2, True, off2, 4)
-            check('timer query reaches DONE with an 8-byte result: %r' % (st2,),
+            st2 = query_round('timer query (TIMESTAMP=4)', rid2, 2, True, off2, 4, fence_value=1)
+            check('timer query reaches DONE with an 8-byte result by its covering fence: %r' % (st2,),
                   st2 is not None and st2[0] == QUERY_DONE and st2[1] == 8)
 
             # 2b. timestamp: Mesa issues END only (glQueryCounter); consecutive timestamps must be non-zero and non-decreasing
@@ -140,38 +164,52 @@ def run(exe):
             # 3. the production route: every guest execbuffer is a SUBMIT_CMD2 with a sync point (fence). vrend checks
             # waiting queries when that fence retires (before it signals), so once the sync is signalled the result is
             # in guest RAM. 30 rounds, no sleeps: wait on the sync fd.
-            import array, select, socket
-            a.send(19, [0, 0])
-            sync_id = a.recv(19, 1)[0]
-
-            def fenced(words, value):
-                batch_cmd_off = 1 + 8
-                sync_off = batch_cmd_off + len(words)
-                p = [1, 1, batch_cmd_off, len(words), sync_off, 1, 0, 0, 0] + words + [sync_id, value & 0xffffffff, value >> 32]
-                a.send(24, p)
-                a.send(23, [0, 5000, sync_id, value & 0xffffffff, value >> 32])
-                a.recv(23, 0)
-                data, anc, flags, _ = a.s.recvmsg(1, socket.CMSG_SPACE(4))
-                fds = array.array('i')
-                fds.frombytes(anc[0][2])
-                fd = fds[0]
-                ready = bool(select.select([fd], [], [], 5)[0])
-                os.close(fd)
-                a.send(GET_STATUS)
-                return ready and a.recv(GET_STATUS, 1)[0] == 0
 
             ok, misses = True, 0
             for i in range(30):
                 put(off, struct.pack('<IIQ', 0, 0, 0))
                 words = [cmd('VIRGL_CCMD_BEGIN_QUERY', None, 1), 1, cmd('VIRGL_CCMD_END_QUERY', None, 1), 1,
                          cmd('VIRGL_CCMD_GET_QUERY_RESULT', None, 2), 1, 1]
-                done = fenced(words, i + 1)
+                done = fenced(words, i + 2)
                 got = struct.unpack('<I', get(off, 4))[0]
                 if not done or got != QUERY_DONE:
                     misses += 1
                     print('   fenced round %d done=%s state=%d' % (i, done, got))
                 ok &= done and got == QUERY_DONE
             check('30 fenced begin/end/get rounds: query_state=DONE is in guest RAM when the sync fence signals', ok)
+
+            # A's native sync may already be ready; its query bytes are still
+            # held by the fixture. B must retire its unrelated timeline.
+            blocked = wire.Conn(path / 'vtest', 'query-prefix-blocked', capset=2)
+            conns.append(blocked)
+            blocked_id, blocked_off = 240, 0x360000
+            check('blocked query backing can be created',
+                  ar.status(blocked, CREATE, [blocked_id, 0, 64, CUSTOM, 16, 1, 1, 1, 0, 0, 0]) == 0 and
+                  ar.status(blocked, ATTACH_RUNS,
+                            [blocked_id, 1, 0, 1] + ar.run_words([(blocked_off, 0x1000)])) == 0)
+            put(blocked_off, bytes(16))
+            blocked.send(19, [0, 0])
+            blocked_sync, = blocked.recv(19, 1)
+            blocked_words = [cmd('VIRGL_CCMD_CREATE_OBJECT', 'VIRGL_OBJECT_QUERY', 4), 1, 0, 0, blocked_id,
+                             cmd('VIRGL_CCMD_BEGIN_QUERY', None, 1), 1,
+                             cmd('VIRGL_CCMD_END_QUERY', None, 1), 1,
+                             cmd('VIRGL_CCMD_GET_QUERY_RESULT', None, 2), 1, 1]
+            blocked.send(24, [1, 1, 9, len(blocked_words), 9 + len(blocked_words), 1, 0, 0, 0]
+                         + blocked_words + [blocked_sync, 1, 0])
+            blocked.send(23, [0, 5000, blocked_sync, 1, 0])
+            blocked.recv(23, 0)
+            wait_fd = blocked.recv_fd()
+            try:
+                check('unrelated VirGL timeline retires while query publication is held', fenced([0], 32))
+                check('held query timeline did not retire early', not select.select([wait_fd], [], [], 0)[0])
+                check('held query bytes stayed NEW', struct.unpack('<I', get(blocked_off, 4))[0] == QUERY_NEW)
+                os.write(gate_write, b'\1')
+                check('query timeline signalled after the publication gate opened',
+                      bool(select.select([wait_fd], [], [], 5)[0]) and os.read(wait_fd, 1) == b'\x01')
+                check('query bytes published before the covering fence',
+                      struct.unpack('<I', get(blocked_off, 4))[0] == QUERY_DONE)
+            finally:
+                os.close(wait_fd)
 
             # 3b. an UNFENCED submit (legacy SUBMIT_CMD) leaves a waiting query until some later fence retires: nothing polls
             # for queries on their own (vrend checks them in check_fences / the async-fence poll only). Informational.
@@ -198,6 +236,7 @@ def run(exe):
             print('--- gpud log tail ---\n' + log.read()[-3000:], flush=True)
             raise
         finally:
+            os.close(gate_write)
             for c in conns:
                 try:
                     c.s.close()

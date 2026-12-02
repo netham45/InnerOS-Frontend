@@ -1,0 +1,89 @@
+Subject: [PATCH] vrend: keep fence queue ownership across native waits
+
+Only the waiter owns the dequeued fence; its next link may be removed
+by another context's teardown while the native wait is in progress.
+Cancel the in-flight fence only if it belongs to the closing context.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7999,20 +7999,29 @@
+ static void vrend_free_fences_for_context(struct vrend_context *ctx)
+ {
+    if (vrend_state.sync_thread) {
++      struct list_head destroy;
++      list_inithead(&destroy);
+       mtx_lock(&vrend_state.fence_mutex);
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+-         if (fence->ctx == ctx)
+-            free_fence_locked(fence);
++         if (fence->ctx == ctx) {
++            list_del(&fence->fences);
++            list_addtail(&fence->fences, &destroy);
++         }
+       }
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences) {
+-         if (fence->ctx == ctx)
+-            free_fence_locked(fence);
+-      }
+-      if (vrend_state.fence_waiting) {
++         if (fence->ctx == ctx) {
++            list_del(&fence->fences);
++            list_addtail(&fence->fences, &destroy);
++         }
++      }
++      if (vrend_state.fence_waiting &&
++          vrend_state.fence_waiting->ctx == ctx) {
+          /* mark the fence invalid as the sync thread is still waiting on it */
+          vrend_state.fence_waiting->ctx = NULL;
+       }
+       mtx_unlock(&vrend_state.fence_mutex);
++      list_for_each_entry_safe(struct vrend_fence, fence, &destroy, fences)
++         free_fence_locked(fence);
+    } else {
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+          if (fence->ctx == ctx)
+@@ -8150,12 +8159,8 @@
+    }
+ }
+ 
+-static void wait_sync(struct vrend_fence *fence)
+-{
+-   struct vrend_context *ctx = fence->ctx;
+-#ifdef PS5WL_PS5
+-   uint32_t ctx_id = ctx ? ctx->ctx_id : 0;
+-#endif
++static void wait_sync(struct vrend_fence *fence, UNUSED uint32_t ctx_id)
++{
+ 
+    bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
+    do_wait(fence, /* can_block */ true);
+@@ -8170,8 +8175,10 @@
+    }
+ #endif
+ 
++   struct vrend_context *ctx = NULL;
+    mtx_lock(&vrend_state.fence_mutex);
+    if (vrend_state.use_async_fence_cb) {
++      ctx = fence->ctx;
+       /* to be able to call free_fence_locked without locking */
+       list_inithead(&fence->fences);
+    } else {
+@@ -8244,13 +8251,14 @@
+          break;
+       }
+ 
+-      list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences) {
+-         if (vrend_state.stop_sync_thread)
+-            break;
++      if (!vrend_state.stop_sync_thread && !list_is_empty(&vrend_state.fence_wait_list)) {
++         struct vrend_fence *fence = LIST_ENTRY(struct vrend_fence,
++               vrend_state.fence_wait_list.next, fences);
+          list_del(&fence->fences);
+          vrend_state.fence_waiting = fence;
++         const uint32_t ctx_id = fence->ctx->ctx_id;
+          mtx_unlock(&vrend_state.fence_mutex);
+-         wait_sync(fence);
++         wait_sync(fence, ctx_id);
+          mtx_lock(&vrend_state.fence_mutex);
+       }
+    }
