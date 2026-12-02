@@ -1356,6 +1356,17 @@ calls from execution and compare with the reported decoder CPU/wall ratio.
 `sampled_ops` counts and inclusive spans describe only timed batches, not
 all work; compare their distributions rather than adding them to batch time.
 
+Descriptor allocation uses the existing decoder arena for native handles and
+wrapper pointers, then publishes the entire result under one table lock.
+Successful pool reset unpublishes the set IDs before recycling a bounded 32
+wrappers per pool; destroy releases both live IDs and the cache. Failed
+allocation publishes no IDs and returns null output handles. Timed batches
+also report `gpud venus descriptor` wall and thread CPU durations for wrapper
+preparation, native allocate/reset/update and handle publication/removal.
+These phases nest under their respective dispatcher totals; opcode timing
+also includes wire decoding. Keep this diagnostic sparse: it calls the
+thread clock only in selected batches and includes its measurement overhead.
+
 ## Unlocked shader compile/link in vrend
 
 Patch 0056 drops gpud's fair renderer lock during GL shader compile/link on a private share-group context, allowing other

@@ -179,6 +179,9 @@ endif
 if not meson.is_cross_build()
   test('venus-direct-policy', executable('venus-direct-policy-test', 'tests/venus-direct-policy.c',
     override_options: ['b_ndebug=false'], include_directories: inc))
+  test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
+    'tests/venus-descriptor-pool.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']))
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
   if host_machine.system() == 'linux'
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',

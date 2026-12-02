@@ -37,6 +37,7 @@ static uint64_t time_ns(clockid_t clock_id)
 }
 
 uint64_t venus_mono_ns(void) { return time_ns(CLOCK_MONOTONIC); }
+uint64_t venus_thread_cpu_ns(void) { return time_ns(CLOCK_THREAD_CPUTIME_ID); }
 
 static unsigned opcode_every;
 
@@ -95,6 +96,21 @@ static void ring_report_stages(const struct venus_metrics *m, double scale)
     if (at) ps5log("gpud venus stage ctx=%u ring=%" PRIx64 " cnt/total_us/max_us%s", m->ctx_id, m->ring_id, line);
 }
 
+static void ring_report_cost(const struct venus_metrics *m, double scale)
+{
+    static const char *const names[VENUS_COST_COUNT] = {
+        "allocate", "wrappers", "allocate_native", "publish", "reset", "reset_native",
+        "unpublish", "update", "update_native",
+    };
+    for (unsigned i = 0; i < VENUS_COST_COUNT; i++) {
+        const struct venus_cost *s = &m->cost[i];
+        if (!s->wall.count) continue;
+        ps5log("gpud venus descriptor ctx=%u ring=%" PRIx64 " phase=%s count=%u wall_ns=%" PRIu64
+               " cpu_count=%u cpu_ns=%" PRIu64, m->ctx_id, m->ring_id, names[i], s->wall.count,
+               (uint64_t)(s->wall.ticks * (scale * 1000.) + 0.5), s->cpu.count, s->cpu.ticks);
+    }
+}
+
 void venus_command_end(struct venus_metrics *m, bool nested, unsigned op, uint64_t start, uint64_t end)
 {
     const uint64_t elapsed = ELAPSED(end, start);
@@ -111,7 +127,7 @@ void venus_command_end(struct venus_metrics *m, bool nested, unsigned op, uint64
 struct sched_sample { uint64_t cpu, voluntary, involuntary; bool switches; };
 static struct sched_sample sample_sched(void)
 {
-    struct sched_sample s = { .cpu = time_ns(CLOCK_THREAD_CPUTIME_ID) };
+    struct sched_sample s = { .cpu = venus_thread_cpu_ns() };
 #ifdef RUSAGE_THREAD
     struct rusage usage;
     if (getrusage(RUSAGE_THREAD, &usage) == 0) {
@@ -224,6 +240,7 @@ static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t
             report_commands(m, scale, false);
             report_commands(m, scale, true);
             ring_report_stages(m, scale);
+            ring_report_cost(m, scale);
         }
     }
 }
@@ -295,6 +312,7 @@ void venus_metrics_flush(struct venus_metrics *m, uint64_t now_ns, bool final)
     if (m->sampled_batches) {
         memset(m->op, 0, sizeof(m->op));
         memset(m->stage, 0, sizeof(m->stage));
+        memset(m->cost, 0, sizeof(m->cost));
         memset(m->slow, 0, sizeof(m->slow));
         m->sampled_batches = 0;
     }
