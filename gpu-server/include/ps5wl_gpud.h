@@ -49,9 +49,10 @@ void ps5wl_gpud_scanout_release(struct ps5wl_gpud_scanout_ticket *ticket);
 /* PS5 virgl in-place guest backing. The compositor binds these callbacks
  * after RAM donation and the RAMMAP self-test, before guest BOOT; gpud is
  * built independently and must never include an unsealed core ABI header.
- * attach returns addresses of every run and an opaque lifetime token.
- * detach returns negative errno and RETAINS that token on failed UNMAP.
- * reap retries failed rollback windows; live counts every still-mapped call.
+ * attach returns addresses of every run and an opaque lifetime token on
+ * success. On a failed rollback only the token is valid: detach is required.
+ * detach returns negative errno and retains the token on failed UNMAP.
+ * live counts every still-mapped call.
  * The existing sleeping gpud watchdog handles core HALT quiescence off the
  * Wayland main loop. No anonymous/direct staging is a PS5 fallback.
  * forget and released are OPTIONAL (NULL = the old ops set, retain on a QUERY
@@ -70,7 +71,6 @@ struct ps5wl_gpud_rammap_ops {
     int (*query)(void *opaque, unsigned *state);
     int (*done)(void *opaque);
     int (*fail)(void *opaque);
-    unsigned (*reap)(void *opaque);
     unsigned (*live)(void *opaque);
     void (*forget)(void *opaque, void *token);
     void (*released)(void *opaque);

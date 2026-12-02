@@ -108,12 +108,12 @@ static int gpud_rammap_attach(void *opaque,
                                  res, addresses);
     pthread_mutex_unlock(&rammap.lock);
     free(frames);
-    if (rc) {
-        free(res); /* the library owns any tracked rollback windows */
+    if (rc && !res->live) {
+        free(res);
         return rc;
     }
     *token = res;
-    return 0;
+    return rc; /* even a failed MAP can leave windows for this resource */
 }
 
 static int gpud_rammap_detach(void *opaque, void *token)
@@ -145,20 +145,11 @@ static int gpud_rammap_fail(void *opaque)
     return ps5wl_rammap_quiesce_fail(&core_ops);
 }
 
-static unsigned gpud_rammap_reap(void *opaque)
-{
-    (void)opaque;
-    pthread_mutex_lock(&rammap.lock);
-    unsigned remaining = ps5wl_rammap_reap(&core_ops, &rammap.budget);
-    pthread_mutex_unlock(&rammap.lock);
-    return remaining;
-}
-
 static unsigned gpud_rammap_live(void *opaque)
 {
     (void)opaque;
     pthread_mutex_lock(&rammap.lock);
-    unsigned live = rammap.budget.maps + rammap.budget.lost_maps;
+    unsigned live = rammap.budget.maps;
     pthread_mutex_unlock(&rammap.lock);
     return live;
 }
@@ -241,7 +232,6 @@ static void *rammap_boot_worker(void *unused)
             .query = gpud_rammap_query,
             .done = gpud_rammap_done,
             .fail = gpud_rammap_fail,
-            .reap = gpud_rammap_reap,
             .live = gpud_rammap_live,
             .forget = gpud_rammap_forget,
             .released = gpud_rammap_released,

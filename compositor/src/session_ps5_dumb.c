@@ -88,10 +88,13 @@ static int dumb_map(void *opaque, const struct ps5wl_gpud_rammap_run *runs, unsi
     return 0;
 fail:
     /* Everything placed so far and the reservation go away together. */
-    if (sceKernelMunmap(w->base, w->bytes))
+    if (sceKernelMunmap(w->base, w->bytes)) {
         wlr_log(WLR_ERROR, "dumb scanout: rollback unmap failed; window %p retained", w->base);
-    else
+        *base = w->base;
+        *token = w;
+    } else {
         free(w);
+    }
     return -EIO;
 }
 

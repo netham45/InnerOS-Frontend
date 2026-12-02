@@ -986,14 +986,14 @@ table is the limit that must match the constant.
 
 ## R4s4 backing refusal and memory accounting
 
-On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final
-`ps5wl_rammap_attach` maps the guest pages or refuses only that resource
-with a positive errno. The vtest socket and unrelated renderer contexts
-survive a refused backing. An UNMAP failure retains its mapping token and
-guest-page pin across UNREF/peer EOF until the watchdog reaps it. The
-`backing_live` diagnostic counts borrowed guest RAM, not an extra copy.
-Native FreeBSD staging refusals retain their separate per-resource error
-behavior; the PS5 has no staging allocation to retry.
+On PS5, ATTACH_RUNS uses bounded metadata until its final chunk. A refusal
+with a failed rollback keeps the still-live windows charged to that exact
+resource and returns `4095`, so the core waits for `DETACH_BACKING` proof
+before returning the guest's request. A partial dumb-scanout rollback also
+returns the retained window token to its alias reaper. Neither path can
+grant reuse just because the operation returned an error. Native FreeBSD
+staging retains its own per-resource allocation behavior; PS5 has no staging
+allocation to retry.
 
 The request shape is `[id, TOTAL, START, n]` + n runs (decoded once in
 `vtest/ps5_attach_runs_wire.h`; gpud read START/TOTAL swapped in g37 and
@@ -1009,6 +1009,28 @@ windows to vrend (1 run, 3 chunked scattered runs, GL texture + staging buffer
 for COPY_TRANSFER3D) and checks vrend's TO_HOST reads and FROM_HOST writes hit
 the guest file through the borrowed iovs, the g37 swapped words and other
 refusals are resource-scoped, and UNREF unmaps every window.
+
+### Matching VirGL retirement proof
+
+Core and gpud ship together. VirGL boots only after `GET_PARAM(0x10A5)`
+returns `[1, 1]`. The private `RESOURCE_RETIRE(0x110)` command identifies
+the operation (importer detach, backing detach, final owner release,
+context close or dumb alias release), resource ID and transaction nonce.
+The reply echoes that identity and reports `DONE`, `PENDING` or `REFUSED`.
+
+Each connection has one embedded proof record. A bounded worker can check the
+ordered native fence, other live references, the compositor's sample/reaper
+references and exact mapping tokens without parking the command dispatcher.
+The worker still takes the renderer's shared registry lock for native calls;
+this is not general isolation from a renderer stall. `PENDING` releases the
+core's wire slot but not the ID, which stays reserved until actual retirement.
+EOF is not a release certificate. A native fence still covers a peer's
+unfenced streams; unresolved work or failed UNMAP prevents reuse, and HALT
+can reap quarantined mappings only with an independent release proof.
+
+`tests/vtest-retirement-proof.py` tests this with real vrend, native mapped
+windows, a compositor ticket, an unfenced producer EOF and injected scoped
+MAP/UNMAP rollback failures.
 
 The PS5 GPU-test compositor can opt in to `-Dalloc_site_profile=true`
 (default off). Its existing 15 s diagnostics worker reports the ten fastest
