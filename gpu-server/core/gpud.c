@@ -508,7 +508,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
     /* flags: MAPPABLE | SHAREABLE | CROSS_DEVICE */
     *out = (struct gpud_blob){ .fd = -1 };
     if (!res || !size || size > UINT64_MAX - 16383 || (flags & ~7u)) return false;
-    size = (size + 16383) & ~UINT64_C(16383);
+    const uint64_t backing_size = gpud_blob_fd_span(size);
     const char *failure = "missing-context/duplicate-resource/stopping";
     int fd = -1;
     uint64_t phases[VENUS_BLOB_PHASE_COUNT] = {0};
@@ -547,7 +547,8 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         /* refused: vkr logged why */
     } else if (!(fd >= 0 && (reply.fd_type == VIRGL_RESOURCE_FD_SHM ||
                              reply.fd_type == VIRGL_RESOURCE_FD_OPAQUE)) &&
-               !(fd < 0 && c->direct && flags == 1 && reply.fd_type == VIRGL_RESOURCE_PS5_DIRECT &&
+               !(fd < 0 && c->direct && flags == 1 && gpud_direct_aligned_size(size) &&
+                 reply.fd_type == VIRGL_RESOURCE_PS5_DIRECT &&
                  reply.vulkan_info.direct_handle != 0)) {
         failure = "renderer-fd-type";
         close(fd); fd = -1;
@@ -561,8 +562,8 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
             out->handle = reply.vulkan_info.direct_handle;
         entry->id = res;
         entry->direct = out->handle != 0;
-        entry->backing_bytes = size;
-        atomic_fetch_add_explicit(&venus_backing[entry->direct], size, memory_order_relaxed);
+        entry->backing_bytes = backing_size;
+        atomic_fetch_add_explicit(&venus_backing[entry->direct], backing_size, memory_order_relaxed);
         pthread_mutex_lock(&cb_lock);
         entry->next = c->resources; c->resources = entry;
         pthread_mutex_unlock(&cb_lock);

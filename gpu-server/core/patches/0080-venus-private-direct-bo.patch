@@ -47,7 +47,12 @@ index 188df94..4e2bf58 100644
        munmap(res->u.data, res->size);
     else if (res->u.fd >= 0)
        close(res->u.fd);
-@@ -324,6 +327,16 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+@@ -321,9 +324,21 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+       return false;
+ 
++   if (!mem->direct_bo)
++      blob_size = gpud_blob_fd_span(blob_size);
+    struct virgl_context_blob blob;
     if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob))
        return false;
  
@@ -64,6 +69,16 @@ index 188df94..4e2bf58 100644
     /* If memory might get exported, store a dup'ed fd in vkr_resource for:
      * - vkAllocateMemory for dma_buf import
      * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
+@@ -361,8 +376,8 @@ vkr_context_create_resource(struct vkr_context *ctx,
+    /* blob_id == 0 does not refer to an existing VkDeviceMemory, but implies a shm
+     * allocation. It is logically contiguous and it can be exported.
+     */
+    if (!blob_id && blob_flags == VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE)
+-      return vkr_context_create_resource_from_shm(ctx, res_id, blob_size, out_blob);
++      return vkr_context_create_resource_from_shm(ctx, res_id, gpud_blob_fd_span(blob_size), out_blob);
+ 
+    return vkr_context_create_resource_from_device_memory(ctx, res_id, blob_id, blob_size,
+                                                          blob_flags, out_blob);
 diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
 index ca9e349..b3010de 100644
 --- a/src/venus/vkr_context.h
@@ -88,7 +103,7 @@ index 4c7d60b..87cdbd0 100644
  
  #include "venus-protocol/vn_protocol_renderer_transport.h"
  
-@@ -277,11 +278,57 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -277,11 +278,51 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
      */
     const uint32_t property_flags =
        physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
@@ -119,16 +134,10 @@ index 4c7d60b..87cdbd0 100644
 +         vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) ||
 +         vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
 +      direct_bo = gpud_direct_route(true, (property_flags & map_flags) == map_flags,
-+                                    external, replay, alias);
++                                    external, replay, alias, alloc_info->allocationSize);
 +      if (direct_bo) {
-+         if (alloc_info->allocationSize == 0 ||
-+             alloc_info->allocationSize > UINT64_MAX - (GPUD_DIRECT_PAGE - 1)) {
-+            args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-+            return;
-+         }
 +         /* Clear on allocation, not on blob creation: the guest must not
 +          * see a previous Direct owner's bytes, nor lose writes of its own. */
-+         alloc_info->allocationSize = align(alloc_info->allocationSize, GPUD_DIRECT_PAGE);
 +         if (flags) {
 +            flags->flags |= direct_flags.flags;
 +         } else {
@@ -147,7 +156,7 @@ index 4c7d60b..87cdbd0 100644
        /* An implementation can support dma_buf import along with opaque fd export/import.
         * If the client driver is using external memory and requesting dma_buf, without
         * dma_buf fd export support, we must use gbm bo import path instead of forcing
-@@ -378,6 +425,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -378,6 +419,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
  
     mem->device = dev;
     mem->might_export = might_export;
@@ -155,7 +164,7 @@ index 4c7d60b..87cdbd0 100644
     mem->property_flags = property_flags;
     mem->valid_fd_types = valid_fd_types;
     mem->udmabuf_fd = udmabuf_fd;
-@@ -527,6 +575,24 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+@@ -527,6 +569,24 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
                                        : VIRGL_RENDERER_MAP_CACHE_WC;
     }
  

@@ -4,11 +4,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-static inline bool gpud_direct_route(bool enabled, bool visible_coherent, bool external,
-                                     bool replay, bool address32)
-{
-    return enabled && visible_coherent && !external && !replay && !address32;
-}
 /* Only the in-process render connection may set this flag. It is not a guest
  * Vulkan flag or a flag accepted by the public render socket. */
 
@@ -18,9 +13,28 @@ static inline bool gpud_direct_route(bool enabled, bool visible_coherent, bool e
  * headers predate the name; the PS5 RADV it dispatches to supports the bit. */
 #define GPUD_DIRECT_ZERO_INITIALIZE_BIT 0x00000008u
 
+/* FD-backed blobs keep a padded SHM object even when Linux reserves a
+ * non-granule span. Callers reject zero/overflow before rounding. */
+static inline uint64_t gpud_blob_fd_span(uint64_t size)
+{
+    return (size + GPUD_DIRECT_PAGE - 1) & ~(uint64_t)(GPUD_DIRECT_PAGE - 1);
+}
+
+static inline bool gpud_direct_aligned_size(uint64_t size)
+{
+    return size && !(size & (GPUD_DIRECT_PAGE - 1));
+}
+
+static inline bool gpud_direct_route(bool enabled, bool visible_coherent, bool external,
+                                     bool replay, bool address32, uint64_t size)
+{
+    return enabled && visible_coherent && !external && !replay && !address32 &&
+           gpud_direct_aligned_size(size);
+}
+
 static inline bool gpud_direct_blob_matches(uint64_t size, uint64_t alloc_size, uint32_t flags)
 {
-    return flags == 1 && size && !(size & (GPUD_DIRECT_PAGE - 1)) && size == alloc_size;
+    return flags == 1 && gpud_direct_aligned_size(size) && size == alloc_size;
 }
 
 /* The PS5 RADV memory table enumerates the unrestricted type first, then any
