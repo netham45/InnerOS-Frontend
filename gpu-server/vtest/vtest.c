@@ -2658,6 +2658,7 @@ static int virgl_detach_backing(struct virgl_resource *resource)
 #endif
 }
 
+#ifdef PS5WL_GPUD_QUIESCE
 /* Windows a client's UNREF / exit could not release stay quarantined for ever once the device is lost (the only per-resource refusal; a RAMMAP UNMAP failure also quarantines, and
  * is retried by the HALT quiesce tick as before).  Called from the watchdog tick: a log-only line every 30th tick while the device is lost, with the count of quarantined resources.
  * Nothing is released here, ever: no time-based forced revoke. */
@@ -2670,7 +2671,6 @@ static void virgl_orphan_reap_tick(void)
         ps5log("gpud virgl RAMMAP: %d quarantined window(s) retained: device lost, never released", orphans);
 }
 
-#ifdef PS5WL_GPUD_QUIESCE
 /* After the core released guest RAM the window is already revoked: detach the
  * renderer iov and drop the RAMMAP token WITHOUT any ctl call (the adapter's
  * forget releases the token), then unlink exactly as virgl_detach_backing.
