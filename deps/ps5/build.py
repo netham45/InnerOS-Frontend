@@ -81,6 +81,7 @@ def meson(name, options):
     args = ['meson', 'setup', binary, src, '--cross-file', BUILD / 'cross.ini',
             '--native-file', BUILD / 'native.ini',
             '--prefix', PREFIX, '--libdir=lib', '--default-library=static',
+            '--buildtype=release', '-Doptimization=2', '-Db_ndebug=true',
             '--wrap-mode=nofallback', '-Db_staticpic=true', '-Dauto_features=disabled']
     if (binary / 'meson-private/coredata.dat').exists():
         args.append('--reconfigure')
@@ -107,7 +108,7 @@ def compat():
     binary.mkdir(parents=True, exist_ok=True)
     library = PREFIX / 'lib/libps5compat.a'
     library.parent.mkdir(parents=True, exist_ok=True)
-    run(['prospero-clang', '-std=c11', '-O2', '-fPIC', '-c',
+    run(['prospero-clang', '-std=c11', '-O2', '-DNDEBUG', '-fPIC', '-c',
          ROOT / 'deps/ps5/shim/getline.c', '-o', binary / 'getline.o'])
     run(['prospero-ar', 'rcs', library, binary / 'getline.o'])
     pc = PREFIX / 'lib/pkgconfig/ps5compat.pc'
@@ -155,6 +156,8 @@ def epoll():
     run(['cmake', '-S', src, '-B', binary, '-G', 'Ninja',
          '-DCMAKE_TOOLCHAIN_FILE=' + str(ROOT / 'cross/prospero.cmake'),
          '-DCMAKE_INSTALL_PREFIX=' + str(PREFIX), '-DCMAKE_INSTALL_LIBDIR=lib',
+         '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG',
+         '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
          '-DCMAKE_INSTALL_PKGCONFIGDIR=' + str(PREFIX / 'lib/pkgconfig'), '-DBUILD_SHARED_LIBS=OFF',
          '-DBUILD_TESTING=OFF', '-DALLOWS_ONESHOT_TIMERS_WITH_TIMEOUT_ZERO=OFF'])
     run(['cmake', '--build', binary, '-j', JOBS])

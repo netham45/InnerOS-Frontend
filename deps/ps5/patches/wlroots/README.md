@@ -88,6 +88,10 @@ compilation uses the container's existing glslang package (observed version
 from the pinned RADV install. Build dependencies and the shader compiler only
 through `env/run`.
 
+Patch 0011 checks Wayland feedback device IDs and format indices in release
+builds and compiles the internal texture bounds assertion only in debug
+builds.
+
 ```sh
 env/run deps/ps5/build.sh --only wlroots
 env/run python3 compositor/tests/vulkan-host.py

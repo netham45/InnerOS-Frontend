@@ -91,7 +91,9 @@ def main():
         '-DBUILD_SHARED_LIBS=OFF', '-DBUILD_PROGRAMS=OFF',
         '-DBUILD_EXAMPLES=OFF', '-DBUILD_TESTING=OFF', '-DENABLE_EXTERNAL_LIBS=OFF',
         '-DENABLE_MPEG=OFF', '-DCMAKE_POSITION_INDEPENDENT_CODE=ON',
-        *(['-DCMAKE_TOOLCHAIN_FILE=' + str(ROOT / 'cross/prospero.cmake')] if ps5 else []))
+        *(['-DCMAKE_TOOLCHAIN_FILE=' + str(ROOT / 'cross/prospero.cmake'),
+           '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG',
+           '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'] if ps5 else []))
     run('cmake', '--build', out, '-j', JOBS)
     run('cmake', '--install', out)
     src = source('pulseaudio')
@@ -130,12 +132,14 @@ def main():
                     'udev', 'valgrind', 'x11', 'webrtc-aec']:
         opts += ['-D' + feature + '=disabled']
     data_root = os.environ.get('PS5WL_DATA_ROOT') or '/data/ps5wl'
+    buildtype = ['--buildtype=debugoptimized']
     if ps5:
+        buildtype = ['--buildtype=release', '-Doptimization=2', '-Db_ndebug=true']
         opts += ['--cross-file=' + str(base / 'cross.ini'), '--native-file=' + str(base / 'native.ini'),
                  '-Dc_args=-I' + str(prefix / 'include') + ' -D__PS5__ ' +
                  shlex.quote(f'-DPS5WL_DATA_ROOT="{data_root}"')]
     run('meson', 'setup', *(['--reconfigure'] if (out / 'build.ninja').exists() else []), out, src,
-        '--prefix=' + str(prefix), '--libdir=lib', '--buildtype=debugoptimized', *opts)
+        '--prefix=' + str(prefix), '--libdir=lib', *buildtype, *opts)
     run('meson', 'compile', '-C', out, '-j', JOBS)
     if not ps5:
         run('meson', 'install', '-C', out, '--no-rebuild')

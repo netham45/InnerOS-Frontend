@@ -103,6 +103,7 @@ def build_ps5_epoxy(prefix, pins, lib_dir, timeline):
         '--cross-file='+str(ROOT/'build/ps5/cross.ini'),
         '--native-file='+str(ROOT/'build/ps5/native.ini'),
         '--default-library=static', '-Dglx=no', '-Degl=yes',
+        '--buildtype=release', '-Doptimization=2', '-Db_ndebug=true',
         '-Dc_args=' + shlex.quote(f'-DPS5WL_LIB_DIR="{lib_dir}"') +
         (' -DPS5WL_GPU_TIMELINE=1' if timeline else ''),
         '-Dx11=false', '-Dtests=false', '-Ddocs=false', env=env)
@@ -160,6 +161,7 @@ def main():
     installed = prefix/'lib/libps5wl-gpud.a'
     receipt = prefix/'lib/libps5wl-gpud.a.source-receipt.json'
     settings = {'target': 'ps5', 'profile': profile, 'host3d': a.host3d,
+                'optimization': 2, 'debug': False, 'ndebug': True,
                 'vtest_trace': a.vtest_trace, 'submit_pc_profile': a.submit_pc_profile,
                 'phase_hist': a.phase_hist, 'data_root': data_root,
                 **({'timeline': True} if timeline else {}),
@@ -200,6 +202,8 @@ def main():
                 ' -DPS5WL_GPUD_CAPTURE_DEFAULT=' + ('1' if a.capture else '0')]
     if a.sanitize:
         options += ['-Db_sanitize=address,undefined','-Db_lundef=false']
+    else:
+        options += ['--buildtype=release', '-Doptimization=2', '-Db_ndebug=true']
     if a.target == 'ps5':
         run(ROOT/'cross/bootstrap-compat.sh')
         for name in ('egl', 'gl'):

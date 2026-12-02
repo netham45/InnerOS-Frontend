@@ -109,6 +109,8 @@ def configure(name, src, options, env):
         cross_signature = hashlib.sha256(b''.join(p.read_bytes() for p in inputs)).hexdigest()
     args = ['meson', 'setup', binary, src, '--libdir=lib', '--buildtype=release',
             '--wrap-mode=nofallback', '-Dauto_features=disabled']
+    if cross_signature is not None:
+        args += ['-Doptimization=2', '-Db_ndebug=true']
     if (binary / 'meson-private/coredata.dat').exists():
         # Compiler-proxy arguments and injected archives are invisible to Ninja.
         # Match the compositor's clean compiler migration on signature changes.

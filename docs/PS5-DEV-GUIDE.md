@@ -45,6 +45,16 @@ The WSL2 Ubuntu host is only a launcher. **Nothing builds against host packages.
   sha256). Patches live under `deps/ps5/patches/<dep>/` (and `deps/mesa/`,
   `deps/llvm/`).
 
+The PS5 frontend uses `-O2 -DNDEBUG` without debug information for GPUD
+(including Venus, virgl and vrend), libepoxy, the session compositor, the
+native Mesa drivers and their Meson/CMake dependencies. Meson's `release`
+defaults to `-O3`, so the recipes explicitly select `-Doptimization=2`.
+Host sanitizer builds keep assertions; test targets that use assertions
+as checks keep them even in a release build. Verify production flags in
+`build/gpud/ps5/compile_commands.json`,
+`build/ps5/compositor-session/compile_commands.json` and
+`build/mesa/ps5/compile_commands.json`.
+
 Minimal payload template: `examples/hello/` (Makefile plus `main.c`). Build it
 with `make hello`; the Makefile re-enters `env/run` itself.
 

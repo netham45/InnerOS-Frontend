@@ -23,11 +23,11 @@ if ps5
   dmabuf_sources += ['../../common/ps5wl-client/ps5wl-client.c', '../../common/ps5log/ps5log.c']
 endif
 executable(ps5 ? 'ps5wl-dmabuf-console' : 'client-dmabuf', dmabuf_sources,
-  dependencies: [wayland, threads], kwargs: output_options)
+  override_options: ['b_ndebug=false'], dependencies: [wayland, threads], kwargs: output_options)
 if ps5
   executable('ps5wl-dmabuf-feedback', dmabuf_sources,
     c_args: ['-DPS5WL_DMABUF_FEEDBACK_ONLY=1'],
-    dependencies: [wayland, threads], kwargs: output_options)
+    override_options: ['b_ndebug=false'], dependencies: [wayland, threads], kwargs: output_options)
 endif
 
 if ps5

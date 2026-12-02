@@ -180,9 +180,11 @@ if not meson.is_cross_build()
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
   if host_machine.system() == 'linux'
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
-      c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: [inc, include_directories('vtest')], dependencies: threads))
+      c_args: ['-D_POSIX_C_SOURCE=200809L'], override_options: ['b_ndebug=false'],
+      include_directories: [inc, include_directories('vtest')], dependencies: threads))
   endif
-  listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c', include_directories: inc)
+  listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c',
+    override_options: ['b_ndebug=false'], include_directories: inc)
   test('unix-listener', listener_test)
   if host_machine.system() == 'linux'
     trace_test = executable('ps5-wire-trace-test', 'tests/ps5-wire-trace.c',
@@ -190,7 +192,8 @@ if not meson.is_cross_build()
     test('ps5-wire-trace', trace_test)
   endif
   executable('render-client', 'render/client.c', 'render/wire.c', include_directories: inc, dependencies: gpud_dep)
-  wire_test = executable('render-wire-test', 'render/wire-test.c', 'render/wire.c', include_directories: inc, dependencies: threads)
+  wire_test = executable('render-wire-test', 'render/wire-test.c', 'render/wire.c',
+    override_options: ['b_ndebug=false'], include_directories: inc, dependencies: threads)
   test('render-wire', wire_test)
 endif
 if get_option('inplace_test')
