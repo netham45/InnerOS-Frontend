@@ -1,0 +1,276 @@
+/* Included by venus_metrics.c; the profile is configured before renderer startup. */
+#include <dlfcn.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <ucontext.h>
+
+#if defined(PS5WL_PS5) || (defined(__linux__) && defined(__x86_64__))
+#define VENUS_PC_SIGNAL SIGUSR1
+#define VENUS_PC_TARGETS 32
+#define VENUS_PC_BINS 512
+#define VENUS_PC_REPORT 32
+
+/* Each registered target owns its slot until it leaves the ring thread.
+ * A request can be delivered late; the handler never writes through a
+ * stack pointer published by the sampling pthread. */
+enum venus_pc_state { VENUS_PC_IDLE, VENUS_PC_ARMED, VENUS_PC_READY };
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2 && ATOMIC_POINTER_LOCK_FREE == 2,
+               "signal sampling requires lock-free atomics");
+
+struct venus_pc_target {
+    pthread_t thread;
+    bool live;
+    _Atomic bool in_batch;
+    _Atomic int state;
+    uint32_t ctx, tid;
+    uint64_t ring;
+    uintptr_t pc[3];
+};
+
+struct venus_pc_bin {
+    uintptr_t pc[3];
+    uint64_t ring;
+    uint32_t ctx, tid, count;
+};
+
+static struct venus_pc_target pc_targets[VENUS_PC_TARGETS];
+static _Thread_local _Atomic(struct venus_pc_target *) pc_self;
+static pthread_mutex_t pc_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t pc_thread;
+static struct sigaction pc_old_signal;
+static _Atomic bool pc_stop;
+static bool pc_started;
+static unsigned pc_context;
+
+static void venus_pc_handler(int signo, siginfo_t *info, void *context)
+{
+    (void)signo;
+    (void)info;
+    struct venus_pc_target *t = atomic_load_explicit(&pc_self, memory_order_relaxed);
+    if (!t || atomic_load_explicit(&t->state, memory_order_acquire) != VENUS_PC_ARMED) return;
+
+    uintptr_t ip = 0, sp = 0, fp = 0;
+    if (context && atomic_load_explicit(&t->in_batch, memory_order_relaxed)) {
+#ifdef PS5WL_PS5
+        /* Firmware sigaction prefix also used by gpud_stall_sample.h. */
+        const mcontext_t *mc = &((const struct {
+            unsigned char native_prefix[64]; mcontext_t machine;
+        } *)context)->machine;
+        if (mc->mc_len >= 256 && mc->mc_len <= 2048) {
+            ip = mc->mc_rip;
+            sp = mc->mc_rsp;
+            fp = mc->mc_rbp;
+        }
+        const uintptr_t page_mask = 0x3fff;
+#else
+        const ucontext_t *uc = context;
+        ip = uc->uc_mcontext.gregs[REG_RIP];
+        sp = uc->uc_mcontext.gregs[REG_RSP];
+        fp = uc->uc_mcontext.gregs[REG_RBP];
+        const uintptr_t page_mask = 0xfff;
+#endif
+        /* The interrupted SP proves only the current page is accessible. */
+        const uintptr_t end = (sp | page_mask) + 1;
+        for (unsigned i = 1; i < 3; i++) {
+            t->pc[i] = 0;
+            if (!sp || (fp & 7) || fp < sp || end < 16 || fp > end - 16) {
+                fp = 0;
+                continue;
+            }
+            const uintptr_t *frame = (const uintptr_t *)fp;
+            t->pc[i] = frame[1];
+            fp = frame[0] > fp ? frame[0] : 0;
+        }
+    }
+    t->pc[0] = ip;
+    atomic_store_explicit(&t->state, VENUS_PC_READY, memory_order_release);
+}
+
+static bool venus_pc_add(struct venus_pc_bin *bins, const struct venus_pc_target *t)
+{
+    const uintptr_t leaf = t->pc[0];
+    const size_t start = ((leaf >> 2) ^ (leaf >> 12) ^ t->tid) % VENUS_PC_BINS;
+    for (size_t i = 0; i < VENUS_PC_BINS; i++) {
+        struct venus_pc_bin *b = &bins[(start + i) % VENUS_PC_BINS];
+        if (!b->count) {
+            *b = (struct venus_pc_bin){ .pc = {leaf, t->pc[1], t->pc[2]},
+                                      .ring = t->ring, .ctx = t->ctx, .tid = t->tid, .count = 1 };
+            return true;
+        }
+        if (b->tid == t->tid && b->ring == t->ring && b->pc[0] == leaf) {
+            b->count++;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int venus_pc_order(const void *a, const void *b)
+{
+    uint32_t x = ((const struct venus_pc_bin *)a)->count;
+    uint32_t y = ((const struct venus_pc_bin *)b)->count;
+    return (x < y) - (x > y);
+}
+
+static void venus_pc_label(char *out, size_t size, uintptr_t pc)
+{
+    Dl_info info;
+    if (pc && dladdr((const void *)pc, &info) && info.dli_fname && info.dli_fbase) {
+        const char *base = strrchr(info.dli_fname, '/');
+        snprintf(out, size, "%.32s+0x%" PRIxPTR, base ? base + 1 : info.dli_fname,
+                 pc - (uintptr_t)info.dli_fbase);
+    } else {
+        snprintf(out, size, "0x%" PRIxPTR, pc);
+    }
+}
+
+static void venus_pc_report(struct venus_pc_bin *bins, unsigned sent, unsigned received,
+                            unsigned outside, unsigned overflow)
+{
+    if (!sent && !received && !outside) return;
+    qsort(bins, VENUS_PC_BINS, sizeof(*bins), venus_pc_order);
+    unsigned shown = 0;
+    for (unsigned i = 0; i < VENUS_PC_REPORT && bins[i].count; i++) {
+        const struct venus_pc_bin *b = &bins[i];
+        char leaf[64], caller[64], parent[64];
+        venus_pc_label(leaf, sizeof(leaf), b->pc[0]);
+        venus_pc_label(caller, sizeof(caller), b->pc[1]);
+        venus_pc_label(parent, sizeof(parent), b->pc[2]);
+        shown += b->count;
+        ps5log("gpud venus pc tid=%u ctx=%u ring=%" PRIx64 " n=%u pc=%s example_frames=%s,%s",
+               b->tid, b->ctx, b->ring, b->count, leaf, caller, parent);
+    }
+    ps5log("gpud venus pc window requests=%u valid=%u outside_or_invalid=%u overflow=%u shown=%u",
+           sent, received, outside, overflow, shown);
+    memset(bins, 0, VENUS_PC_BINS * sizeof(*bins));
+}
+
+static void *venus_pc_main(void *unused)
+{
+    (void)unused;
+    struct venus_pc_bin bins[VENUS_PC_BINS] = {0};
+    unsigned sent = 0, received = 0, outside = 0, overflow = 0, next = 0;
+    uint32_t random = UINT32_C(0x8257946d);
+    uint64_t report_at = venus_mono_ns() + UINT64_C(4000000000);
+    while (!atomic_load_explicit(&pc_stop, memory_order_relaxed)) {
+        pthread_mutex_lock(&pc_lock);
+        for (unsigned i = 0; i < VENUS_PC_TARGETS; i++) {
+            struct venus_pc_target *t = &pc_targets[i];
+            if (!t->live || atomic_load_explicit(&t->state, memory_order_acquire) != VENUS_PC_READY) continue;
+            if (!t->pc[0]) outside++;
+            else {
+                received++;
+                if (!venus_pc_add(bins, t)) overflow++;
+            }
+            atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
+        }
+        for (unsigned off = 0; off < VENUS_PC_TARGETS; off++) {
+            unsigned i = (next + off) % VENUS_PC_TARGETS;
+            struct venus_pc_target *t = &pc_targets[i];
+            if (!t->live || !atomic_load_explicit(&t->in_batch, memory_order_relaxed) ||
+                atomic_load_explicit(&t->state, memory_order_relaxed) != VENUS_PC_IDLE) continue;
+            next = (i + 1) % VENUS_PC_TARGETS;
+            atomic_store_explicit(&t->state, VENUS_PC_ARMED, memory_order_release);
+            if (!pthread_kill(t->thread, VENUS_PC_SIGNAL)) sent++;
+            else atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
+            break;
+        }
+        pthread_mutex_unlock(&pc_lock);
+
+        const uint64_t now = venus_mono_ns();
+        if (now >= report_at) {
+            venus_pc_report(bins, sent, received, outside, overflow);
+            sent = received = outside = overflow = 0;
+            report_at = now + UINT64_C(4000000000);
+        }
+        /* Jitter avoids a fixed phase relative to Present or ring batches. */
+        random = random * UINT32_C(1664525) + UINT32_C(1013904223);
+        const struct timespec nap = { .tv_nsec = 4000000 + ((random >> 16) % 8000) * 1000L };
+        nanosleep(&nap, NULL);
+    }
+    venus_pc_report(bins, sent, received, outside, overflow);
+    return NULL;
+}
+
+static void venus_pc_start(unsigned context)
+{
+    struct sigaction action = { .sa_sigaction = venus_pc_handler, .sa_flags = SA_SIGINFO | SA_RESTART };
+    if (sigaction(VENUS_PC_SIGNAL, NULL, &pc_old_signal) || pc_old_signal.sa_handler != SIG_DFL) {
+        ps5log("gpud venus pc disabled: SIGUSR1 unavailable");
+        return;
+    }
+    sigemptyset(&action.sa_mask);
+    if (sigaction(VENUS_PC_SIGNAL, &action, NULL)) {
+        ps5log("gpud venus pc disabled: cannot install SIGUSR1 handler");
+        return;
+    }
+    pc_context = context;
+    atomic_store_explicit(&pc_stop, false, memory_order_relaxed);
+    const int rc = pthread_create(&pc_thread, NULL, venus_pc_main, NULL);
+    if (rc) {
+        sigaction(VENUS_PC_SIGNAL, &pc_old_signal, NULL);
+        ps5log("gpud venus pc disabled: pthread_create rc=%d", rc);
+        return;
+    }
+    pc_started = true;
+    ps5log("gpud venus pc enabled ctx=%u cap=131072", context);
+}
+
+static void venus_pc_stop(void)
+{
+    if (!pc_started) return;
+    atomic_store_explicit(&pc_stop, true, memory_order_relaxed);
+    pthread_join(pc_thread, NULL);
+    struct sigaction current;
+    if (!sigaction(VENUS_PC_SIGNAL, NULL, &current) &&
+        (current.sa_flags & SA_SIGINFO) && current.sa_sigaction == venus_pc_handler)
+        sigaction(VENUS_PC_SIGNAL, &pc_old_signal, NULL);
+    pc_started = false;
+}
+
+static void venus_pc_register(struct venus_metrics *m)
+{
+    if (!pc_started || m->capacity != 131072 || (pc_context && pc_context != m->ctx_id)) return;
+    sigset_t mask;
+    if (pthread_sigmask(SIG_SETMASK, NULL, &mask) || sigismember(&mask, VENUS_PC_SIGNAL) != 0) {
+        ps5log("gpud venus pc skipped ctx=%u: SIGUSR1 blocked", m->ctx_id);
+        return;
+    }
+    pthread_mutex_lock(&pc_lock);
+    for (unsigned i = 0; i < VENUS_PC_TARGETS; i++) {
+        struct venus_pc_target *t = &pc_targets[i];
+        if (t->live) continue;
+        t->thread = pthread_self();
+#ifdef PS5WL_PS5
+        t->tid = pthread_getthreadid_np();
+#else
+        t->tid = gettid();
+#endif
+        t->ctx = m->ctx_id;
+        t->ring = m->ring_id;
+        atomic_store_explicit(&t->in_batch, false, memory_order_relaxed);
+        atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
+        atomic_store_explicit(&pc_self, t, memory_order_relaxed);
+        m->pc_in_batch = &t->in_batch;
+        t->live = true;
+        break;
+    }
+    pthread_mutex_unlock(&pc_lock);
+    if (!m->pc_in_batch) ps5log("gpud venus pc skipped ctx=%u: all sampler slots in use", m->ctx_id);
+}
+
+static void venus_pc_unregister(void)
+{
+    struct venus_pc_target *t = atomic_load_explicit(&pc_self, memory_order_relaxed);
+    if (!t) return;
+    pthread_mutex_lock(&pc_lock);
+    t->live = false;
+    atomic_store_explicit(&pc_self, NULL, memory_order_relaxed);
+    pthread_mutex_unlock(&pc_lock);
+}
+#else
+static void venus_pc_start(unsigned context) { (void)context; }
+static void venus_pc_stop(void) {}
+static void venus_pc_register(struct venus_metrics *m) { (void)m; }
+static void venus_pc_unregister(void) {}
+#endif

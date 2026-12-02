@@ -603,6 +603,7 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     /* The stock vkr dlopens "libvulkan.so.1": load the PS5 library first so that name resolves to it. */
     if (!ps5wl_vulkan_library()) return -ENODEV;
     if (!render_server_start()) { render_server_stop(); return -ENODEV; }
+    venus_profile_start();
     started = true;
     const char *path = config->vtest_path;
     if (!path) path = getenv("VTEST_SOCKET_NAME");
@@ -647,6 +648,7 @@ int ps5wl_gpud_stop(unsigned drain_ms)
         render_server_stop();
         renderer_fini_done = true;
     }
+    venus_profile_stop();
     started = false;
     gpud_note("HALT: gpud stopped");
     return 0;

@@ -1,5 +1,5 @@
 From: ps5wl contributors
-Subject: [PATCH] vkr: expose per-ring head progress and host stages
+Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
 
 --- a/server/render_context.c
 +++ b/server/render_context.c
@@ -114,24 +114,6 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
     }
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -197,7 +197,7 @@
- static inline bool
- vkr_context_add_resource(struct vkr_context *ctx, struct vkr_resource *res)
- {
--   mtx_lock(&ctx->resource_mutex);
-+   VENUS_TIME(VENUS_CTX_RESOURCE, mtx_lock(&ctx->resource_mutex));
-    assert(!_mesa_hash_table_search(ctx->resource_table, &res->res_id));
-    struct hash_entry *entry =
-       _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
-@@ -209,7 +209,7 @@
- static inline void
- vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
- {
--   mtx_lock(&ctx->resource_mutex);
-+   VENUS_TIME(VENUS_CTX_RESOURCE, mtx_lock(&ctx->resource_mutex));
-    struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
-    if (likely(entry)) {
-       vkr_context_free_resource(entry);
 @@ -259,7 +259,7 @@
  {
     assert(!vkr_context_get_resource(ctx, res_id));
@@ -155,109 +137,6 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
     if (mmap_ptr == MAP_FAILED) {
        close(fd);
        return false;
-@@ -391,7 +391,7 @@
-    if (!vkr_cs_encoder_check_stream(&ctx->encoder, res))
-       vkr_context_set_fatal(ctx);
- 
--   mtx_lock(&ctx->ring_mutex);
-+   VENUS_TIME(VENUS_CTX_RING, mtx_lock(&ctx->ring_mutex));
-    list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head) {
-       if (ring->resource == res ||
-           !vkr_cs_decoder_check_stream(&ring->decoder, res) ||
-@@ -400,7 +400,7 @@
- 
-          mtx_unlock(&ctx->ring_mutex);
-          vkr_ring_stop(ring);
--         mtx_lock(&ctx->ring_mutex);
-+         VENUS_TIME(VENUS_CTX_RING, mtx_lock(&ctx->ring_mutex));
- 
-          vkr_ring_destroy(ring);
-       }
-@@ -415,7 +415,7 @@
-                                  uint64_t ring_id,
-                                  uint32_t ring_seqno)
- {
--   mtx_lock(&ctx->wait_ring.mutex);
-+   VENUS_TIME(VENUS_CTX_SEQNO, mtx_lock(&ctx->wait_ring.mutex));
-    if (ctx->wait_ring.id == ring_id && vkr_seqno_ge(ring_seqno, ctx->wait_ring.seqno))
-       cnd_signal(&ctx->wait_ring.cond);
-    mtx_unlock(&ctx->wait_ring.mutex);
-@@ -427,7 +427,7 @@
-                                 uint32_t *out_seqno)
- {
-    bool wait_ring = false;
--   mtx_lock(&ctx->wait_ring.mutex);
-+   VENUS_TIME(VENUS_CTX_SEQNO, mtx_lock(&ctx->wait_ring.mutex));
-    if (ctx->wait_ring.id == ring_id) {
-       wait_ring = true;
-       *out_seqno = ctx->wait_ring.seqno;
---- a/src/venus/vkr_context.h
-+++ b/src/venus/vkr_context.h
-@@ -147,7 +147,7 @@
- static inline struct vkr_resource *
- vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
- {
--   mtx_lock(&ctx->resource_mutex);
-+   VENUS_TIME(VENUS_CTX_RESOURCE, mtx_lock(&ctx->resource_mutex));
-    const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
-    mtx_unlock(&ctx->resource_mutex);
- 
-@@ -169,7 +169,7 @@
- static inline bool
- vkr_context_validate_object_id(struct vkr_context *ctx, vkr_object_id id)
- {
--   mtx_lock(&ctx->object_mutex);
-+   VENUS_TIME(VENUS_CTX_OBJECT, mtx_lock(&ctx->object_mutex));
-    if (unlikely(!id || _mesa_hash_table_search(ctx->object_table, &id))) {
-       mtx_unlock(&ctx->object_mutex);
-       vkr_log("invalid object id %" PRIu64, id);
-@@ -203,7 +203,7 @@
-    assert(vkr_is_recognized_object_type(obj->type));
-    assert(obj->id);
- 
--   mtx_lock(&ctx->object_mutex);
-+   VENUS_TIME(VENUS_CTX_OBJECT, mtx_lock(&ctx->object_mutex));
-    assert(!_mesa_hash_table_search(ctx->object_table, &obj->id));
-    _mesa_hash_table_insert(ctx->object_table, &obj->id, obj);
-    mtx_unlock(&ctx->object_mutex);
-@@ -224,7 +224,7 @@
- static inline void
- vkr_context_remove_object(struct vkr_context *ctx, struct vkr_object *obj)
- {
--   mtx_lock(&ctx->object_mutex);
-+   VENUS_TIME(VENUS_CTX_OBJECT, mtx_lock(&ctx->object_mutex));
-    vkr_context_remove_object_locked(ctx, obj);
-    mtx_unlock(&ctx->object_mutex);
- }
-@@ -232,7 +232,7 @@
- static inline void
- vkr_context_remove_objects(struct vkr_context *ctx, struct list_head *objects)
- {
--   mtx_lock(&ctx->object_mutex);
-+   VENUS_TIME(VENUS_CTX_OBJECT, mtx_lock(&ctx->object_mutex));
-    list_for_each_entry_safe (struct vkr_object, obj, objects, track_head)
-       vkr_context_remove_object_locked(ctx, obj);
-    mtx_unlock(&ctx->object_mutex);
-@@ -242,7 +242,7 @@
- static inline void *
- vkr_context_get_object(struct vkr_context *ctx, vkr_object_id obj_id)
- {
--   mtx_lock(&ctx->object_mutex);
-+   VENUS_TIME(VENUS_CTX_OBJECT, mtx_lock(&ctx->object_mutex));
-    const struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &obj_id);
-    void *obj = likely(entry) ? entry->data : NULL;
-    mtx_unlock(&ctx->object_mutex);
---- a/src/venus/vkr_cs.c
-+++ b/src/venus/vkr_cs.c
-@@ -78,7 +78,7 @@
-                                    size_t offset,
-                                    size_t size)
- {
--   mtx_lock(&dec->resource_mutex);
-+   VENUS_TIME(VENUS_DECODE_LOCK, mtx_lock(&dec->resource_mutex));
-    struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
-    if (unlikely(!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || size > res->size ||
-                 offset > res->size - size)) {
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
 @@ -7,6 +7,7 @@
@@ -268,69 +147,6 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
  
  /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
   * the guest driver encodes an uninitialized value).  In practice, the largest
-@@ -119,7 +120,7 @@
-                           size_t size)
- {
- 
--   mtx_lock(&enc->mutex);
-+   VENUS_TIME(VENUS_REPLY_LOCK, mtx_lock(&enc->mutex));
-    vkr_cs_encoder_set_stream_locked(enc, res, offset, size);
-    mtx_unlock(&enc->mutex);
- }
-@@ -127,7 +128,7 @@
- static inline void
- vkr_cs_encoder_seek_stream(struct vkr_cs_encoder *enc, size_t pos)
- {
--   mtx_lock(&enc->mutex);
-+   VENUS_TIME(VENUS_REPLY_LOCK, mtx_lock(&enc->mutex));
-    vkr_cs_encoder_seek_stream_locked(enc, pos);
-    mtx_unlock(&enc->mutex);
- }
-@@ -135,7 +136,7 @@
- static inline bool
- vkr_cs_encoder_check_stream(struct vkr_cs_encoder *enc, const struct vkr_resource *res)
- {
--   mtx_lock(&enc->mutex);
-+   VENUS_TIME(VENUS_REPLY_LOCK, mtx_lock(&enc->mutex));
-    if (enc->stream.resource && enc->stream.resource == res) {
-       if (enc->stream.busy) {
-          mtx_unlock(&enc->mutex);
-@@ -157,7 +158,7 @@
- static inline bool
- vkr_cs_encoder_acquire(struct vkr_cs_encoder *enc)
- {
--   mtx_lock(&enc->mutex);
-+   VENUS_TIME(VENUS_REPLY_LOCK, mtx_lock(&enc->mutex));
-    if (unlikely(!enc->stream.resource)) {
-       vkr_cs_encoder_set_fatal(enc);
-       mtx_unlock(&enc->mutex);
-@@ -171,7 +172,7 @@
- static inline void
- vkr_cs_encoder_release(struct vkr_cs_encoder *enc)
- {
--   mtx_lock(&enc->mutex);
-+   VENUS_TIME(VENUS_REPLY_LOCK, mtx_lock(&enc->mutex));
-    assert(enc->stream.resource);
-    enc->stream.busy = false;
-    mtx_unlock(&enc->mutex);
-@@ -237,7 +238,7 @@
- static inline bool
- vkr_cs_decoder_check_stream(struct vkr_cs_decoder *dec, const struct vkr_resource *res)
- {
--   mtx_lock(&dec->resource_mutex);
-+   VENUS_TIME(VENUS_DECODE_LOCK, mtx_lock(&dec->resource_mutex));
-    const bool ok = dec->resource != res;
-    mtx_unlock(&dec->resource_mutex);
-    return ok;
-@@ -308,7 +309,7 @@
-    if (!id)
-       return NULL;
- 
--   mtx_lock(dec->object_mutex);
-+   VENUS_TIME(VENUS_CTX_OBJECT, mtx_lock(dec->object_mutex));
-    const struct hash_entry *entry =
-       _mesa_hash_table_search((struct hash_table *)dec->object_table, &id);
-    obj = likely(entry) ? entry->data : NULL;
 --- a/src/venus/vkr_device.c
 +++ b/src/venus/vkr_device.c
 @@ -319,7 +319,7 @@
@@ -342,26 +158,6 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
        if (result != VK_SUCCESS)
           vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
     }
---- a/src/venus/vkr_device.h
-+++ b/src/venus/vkr_device.h
-@@ -62,7 +62,7 @@
- 
-    assert(vkr_device_should_track_object(obj));
- 
--   mtx_lock(&dev->object_mutex);
-+   VENUS_TIME(VENUS_DEVICE_OBJECT, mtx_lock(&dev->object_mutex));
-    list_add(&obj->track_head, &dev->objects);
-    mtx_unlock(&dev->object_mutex);
- }
-@@ -74,7 +74,7 @@
- {
-    assert(vkr_device_should_track_object(obj));
- 
--   mtx_lock(&dev->object_mutex);
-+   VENUS_TIME(VENUS_DEVICE_OBJECT, mtx_lock(&dev->object_mutex));
-    list_del(&obj->track_head);
-    mtx_unlock(&dev->object_mutex);
- 
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
 @@ -87,7 +87,7 @@
@@ -444,9 +240,8 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
     if (!sync)
        return false;
  
--   mtx_lock(&queue->vk_mutex);
+    mtx_lock(&queue->vk_mutex);
 -   VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
-+   VENUS_TIME(VENUS_QUEUE_LOCK, mtx_lock(&queue->vk_mutex));
 +   VkResult result = VENUS_TIME(VENUS_QUEUE_SUBMIT, vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence));
     mtx_unlock(&queue->vk_mutex);
  
@@ -455,10 +250,9 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
  
     vn_replace_vkQueueSubmit_args_handle(args);
  
--   mtx_lock(&queue->vk_mutex);
+    mtx_lock(&queue->vk_mutex);
 -   args->ret =
 -      vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
-+   VENUS_TIME(VENUS_QUEUE_LOCK, mtx_lock(&queue->vk_mutex));
 +   args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
 +                         vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence));
     mtx_unlock(&queue->vk_mutex);
@@ -468,10 +262,9 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
  
     vn_replace_vkQueueBindSparse_args_handle(args);
  
--   mtx_lock(&queue->vk_mutex);
+    mtx_lock(&queue->vk_mutex);
 -   args->ret =
 -      vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
-+   VENUS_TIME(VENUS_QUEUE_LOCK, mtx_lock(&queue->vk_mutex));
 +   args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
 +                         vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence));
     mtx_unlock(&queue->vk_mutex);
@@ -481,10 +274,9 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
  
     vn_replace_vkQueueSubmit2_args_handle(args);
  
--   mtx_lock(&queue->vk_mutex);
+    mtx_lock(&queue->vk_mutex);
 -   args->ret =
 -      vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
-+   VENUS_TIME(VENUS_QUEUE_LOCK, mtx_lock(&queue->vk_mutex));
 +   args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
 +                         vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence));
     mtx_unlock(&queue->vk_mutex);
@@ -513,7 +305,7 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
  static void
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -206,10 +206,9 @@
+@@ -206,10 +206,8 @@
  }
  
  static bool
@@ -522,34 +314,34 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
 -                    size_t size,
 -                    uint32_t ring_head)
 +vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
-+                    uint32_t ring_head, struct venus_metrics *m, uint64_t read_tick,
-+                    uint64_t *last_head)
++                    uint32_t ring_head, struct venus_metrics *m)
  {
     struct vkr_cs_decoder *dec = &ring->decoder;
     if (vkr_cs_decoder_get_fatal(dec)) {
-@@ -220,7 +219,8 @@
+@@ -220,7 +218,8 @@
     vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
  
     while (vkr_cs_decoder_has_command(dec)) {
 -      vn_dispatch_command(&ring->dispatch);
-+      const uint64_t command_start = venus_tick();
++      const uint64_t command_start = m->sample_batch ? venus_tick() : 0;
 +      const unsigned opcode = vn_dispatch_command(&ring->dispatch);
        if (vkr_cs_decoder_get_fatal(dec)) {
           vkr_log("ring_submit_cmd: vn_dispatch_command failed");
  
-@@ -231,6 +231,11 @@
+@@ -231,6 +230,12 @@
        /* update the ring head intra-cs to optimize ring space */
        const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
        vkr_ring_store_head(ring, cur_ring_head);
-+      *last_head = venus_tick();
-+      if (!m->command_count)
-+         venus_span_add(&m->first_head, *last_head - read_tick);
-+      venus_command_end(m, false, opcode, command_start, *last_head);
-+      m->seqno = cur_ring_head;
++      if (m->sample_batch) {
++         m->seqno = cur_ring_head;
++         venus_command_end(m, false, opcode, command_start, venus_tick());
++      }
++      m->top++;
++      m->command_count++;
        vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, cur_ring_head);
     }
  
-@@ -257,12 +262,20 @@
+@@ -257,12 +262,19 @@
  #endif
     }
  
@@ -558,7 +350,6 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
 +      .ctx_id = ctx->ctx_id, .ring_id = ring->id, .capacity = ring->buffer.size,
 +   };
 +   venus_metrics_start(&metrics);
-+   uint64_t last_empty = 0;
 +   uint64_t notify_tick = 0;
     uint64_t last_submit = vkr_ring_now();
     uint32_t relax_iter = 0;
@@ -571,69 +362,44 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
           ring->pending_notify = false;
           vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           wait = ring->buffer.cur == vkr_ring_load_tail(ring);
-@@ -273,9 +286,12 @@
-       if (wait) {
-          TRACE_SCOPE("ring idle");
- 
--         mtx_lock(&ring->mutex);
-+         VENUS_TIME(VENUS_RING_LOCK, mtx_lock(&ring->mutex));
+@@ -277,4 +289,6 @@
           if (ring->started && !ring->pending_notify)
--            cnd_wait(&ring->cond, &ring->mutex);
-+            VENUS_TIME(VENUS_RING_IDLE, cnd_wait(&ring->cond, &ring->mutex));
+             cnd_wait(&ring->cond, &ring->mutex);
 +         if (ring->pending_notify)
 +            notify_tick = ring->notify_tick;
-+         last_empty = 0; /* No polling bound across an indefinite idle sleep. */
           vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           mtx_unlock(&ring->mutex);
- 
-@@ -286,6 +302,7 @@
-          relax_iter = 0;
-       }
- 
-+      const uint64_t poll_tick = venus_tick();
-       const uint32_t cmd_size = vkr_ring_load_tail(ring) - ring->buffer.cur;
-       if (cmd_size) {
-          if (cmd_size > ring->buffer.size) {
-@@ -295,17 +312,52 @@
+@@ -295,17 +309,42 @@
              break;
           }
  
 +         const uint64_t picked = venus_tick();
 +         if (notify_tick && notify_tick <= picked)
 +            venus_span_add(&metrics.notify, picked - notify_tick);
-+         else if (last_empty)
-+            venus_span_add(&metrics.poll_bound, picked - last_empty);
-+         else
-+            metrics.no_pickup_anchor++;
-+         notify_tick = last_empty = 0;
++         notify_tick = 0;
 +
           const uint32_t ring_head = ring->buffer.cur;
 +         metrics.seqno = ring_head;
 +         metrics.pending_bytes = cmd_size;
 +         metrics.command_count = 0;
-+         /* Compare CPU residency on near-full batches and a 1/64 control sample. */
-+         const bool sample_cpu = (++metrics.batch_sequence & 63) == 0 ||
-+                                 cmd_size >= ring->buffer.size - ring->buffer.size / 4;
-+         const uint64_t cpu_start = sample_cpu ? venus_cpu_ns() : 0;
-+         const uint64_t read_tick = venus_tick();
++         metrics.sample_batch = metrics.opcode_every &&
++                                ++metrics.batch_sequence % metrics.opcode_every == 0;
++         if (metrics.sample_batch) {
++            metrics.sampled_batches++;
++            venus_stage_metrics = metrics.stage;
++         }
++         if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
           vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
 -
 -         if (!vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
-+         venus_span_add(&metrics.copy, venus_tick() - read_tick);
-+         uint64_t last_head = 0;
-+         if (!vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head, &metrics, read_tick, &last_head)) {
++         const bool ok = vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head, &metrics);
++         if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, false, memory_order_relaxed);
++         if (metrics.sample_batch) venus_stage_metrics = NULL;
++         if (!ok) {
              ret = -EINVAL;
              break;
           }
-+         if (last_head)
-+            venus_span_add(&metrics.batch, last_head - read_tick);
-+         if (cpu_start && last_head) {
-+            const uint64_t cpu_end = venus_cpu_ns();
-+            if (cpu_end >= cpu_start) {
-+               venus_span_add(&metrics.sampled_busy_cpu, cpu_end - cpu_start);
-+               venus_span_add(&metrics.sampled_busy_wall, last_head - read_tick);
-+            }
-+         }
++         venus_span_add(&metrics.batch, venus_tick() - picked);
 +         metrics.bytes += cmd_size;
 +         if (cmd_size > metrics.max_bytes)
 +            metrics.max_bytes = cmd_size;
@@ -645,16 +411,14 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
           last_submit = vkr_ring_now();
           relax_iter = 0;
        } else {
-+         last_empty = poll_tick;
           /* Get the active wait_ring seqno first to ensure ordering. */
           uint32_t wait_ring_seqno = 0;
           if (vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno)) {
-@@ -322,10 +374,14 @@
+@@ -322,10 +361,14 @@
              }
           }
  
--         vkr_ring_relax(&relax_iter);
-+         VENUS_TIME(VENUS_RELAX, (vkr_ring_relax(&relax_iter), 0));
+          vkr_ring_relax(&relax_iter);
        }
 +      const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
 +      if (now >= metrics.start_ns + VENUS_INTERVAL_NS)
@@ -665,13 +429,14 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
     if (ret < 0) {
        vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
        vkr_context_on_ring_fatal(ctx);
-@@ -369,6 +425,7 @@
+@@ -369,6 +412,7 @@
  {
     mtx_lock(&ring->mutex);
     ring->pending_notify = true;
 +   ring->notify_tick = venus_tick();
     cnd_signal(&ring->cond);
     mtx_unlock(&ring->mutex);
+ }
  
 --- a/src/venus/vkr_ring.h
 +++ b/src/venus/vkr_ring.h
@@ -686,25 +451,19 @@ Subject: [PATCH] vkr: expose per-ring head progress and host stages
     bool prio_valid;
 --- a/src/venus/vkr_transport.c
 +++ b/src/venus/vkr_transport.c
-@@ -80,7 +80,11 @@
+@@ -80,7 +80,14 @@
        }
  
++      struct venus_metrics *m = venus_ring_metrics;
++      const bool timed = m && m->sample_batch;
++      unsigned nested_count = 0;
        while (vkr_cs_decoder_has_command(dec)) {
 -         vn_dispatch_command(dispatch);
-+         struct venus_metrics *m = venus_ring_metrics;
-+         const uint64_t start = m ? venus_tick() : 0;
++         const uint64_t start = timed ? venus_tick() : 0;
 +         const unsigned opcode = vn_dispatch_command(dispatch);
-+         if (m)
-+            venus_command_end(m, true, opcode, start, venus_tick());
++         if (timed) venus_command_end(m, true, opcode, start, venus_tick());
++         nested_count++;
           if (vkr_context_get_fatal(ctx))
              break;
        }
-@@ -96,7 +100,7 @@
- static struct vkr_ring *
- lookup_ring(struct vkr_context *ctx, uint64_t ring_id)
- {
--   mtx_lock(&ctx->ring_mutex);
-+   VENUS_TIME(VENUS_CTX_RING, mtx_lock(&ctx->ring_mutex));
-    list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
-       if (ring->id == ring_id) {
-          mtx_unlock(&ctx->ring_mutex);
++      if (m) m->nested += nested_count;

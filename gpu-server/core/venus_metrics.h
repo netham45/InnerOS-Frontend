@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #define VENUS_INTERVAL_NS UINT64_C(15000000000)
 
@@ -10,10 +11,7 @@
  * collects malformed opcodes without using them as array indexes. */
 enum { VENUS_OPCODE_COUNT = 331, VENUS_TOP = 8 };
 enum venus_stage {
-    VENUS_CTX_OBJECT, VENUS_CTX_RESOURCE, VENUS_CTX_RING, VENUS_CTX_SEQNO,
-    VENUS_DEVICE_OBJECT, VENUS_REPLY_LOCK, VENUS_DECODE_LOCK, VENUS_QUEUE_LOCK,
-    VENUS_RING_LOCK, VENUS_RING_IDLE, VENUS_RELAX, VENUS_QUEUE_SUBMIT,
-    VENUS_FENCE_WAIT, VENUS_TIMELINE_WAIT, VENUS_DEVICE_IDLE,
+    VENUS_QUEUE_SUBMIT, VENUS_FENCE_WAIT, VENUS_TIMELINE_WAIT, VENUS_DEVICE_IDLE,
     VENUS_ALLOC, VENUS_EXPORT, VENUS_IOCTL, VENUS_MMAP, VENUS_SHMEM, VENUS_STAGE_COUNT,
 };
 struct venus_span { uint64_t ticks, max; uint32_t count; };
@@ -21,19 +19,20 @@ struct venus_slow_cmd { uint64_t ticks, end; uint32_t seqno, bytes; unsigned op;
 struct venus_metrics {
     uint64_t ring_id, start_ns, start_tick, start_cpu, start_block, start_switch;
     uint32_t ctx_id, capacity, seqno, pending_bytes;
-    bool cpu_valid, sched_valid;
+    bool cpu_valid, sched_valid, sample_batch;
+    _Atomic bool *pc_in_batch;
     struct venus_span op[2][VENUS_OPCODE_COUNT + 1], stage[VENUS_STAGE_COUNT];
     struct venus_slow_cmd slow[2][VENUS_TOP];
-    struct venus_span batch, first_head, copy, poll_bound, notify;
-    struct venus_span sampled_busy_wall, sampled_busy_cpu;
+    struct venus_span batch, notify;
     uint64_t bytes, top, nested;
-    uint32_t max_bytes, max_commands, near_full, no_pickup_anchor, command_count;
-    uint32_t batch_sequence;
+    uint32_t max_bytes, max_commands, near_full, command_count;
+    unsigned opcode_every, batch_sequence, sampled_batches;
 };
 extern _Thread_local struct venus_metrics *venus_ring_metrics;
 
 uint64_t venus_mono_ns(void);
-uint64_t venus_cpu_ns(void);
+void venus_profile_start(void);
+void venus_profile_stop(void);
 void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t capacity);
 void venus_metrics_drain(void);
 
@@ -56,7 +55,7 @@ static inline void venus_span_add(struct venus_span *span, uint64_t elapsed)
 }
 
 /* Record inclusive call time (may itself execute, wait or be descheduled).
- * The scope is active only on a Venus ring consumer or a blob export worker. */
+ * Active only in a selected diagnostic batch or for blob export. */
 extern _Thread_local struct venus_span *venus_stage_metrics;
 #define VENUS_TIME(stage, call) __extension__ ({ \
     struct venus_span *const venus_record_ = venus_stage_metrics; \

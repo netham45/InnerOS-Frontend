@@ -1305,6 +1305,27 @@ census and census+route (mimalloc 2.1.7 with the console flags), and runs every 
 - Arena sizing against the real thread count (watch `fallback_exhausted` in the two log lines); RSS never shrinks.
 - Latencies above are a host with glibc; the console's SDK allocator and kernel costs are not measured.
 
+## Venus ring telemetry and PC profiling
+
+Release rings track batch wall time, bytes, top-level and nested command counts,
+near-full pickup and matched notify-to-pickup, without timestamps on individual
+commands or object/seqno locks. A window still reports native thread CPU time.
+Vulkan output and per-command head/seqno publication are unchanged.
+
+Opt in at gpud startup with `PS5WL_VENUS_PROFILE='64 1 0'`, or the same
+three values in the PS5 host file `/data/inneros/venus-profile`: time every
+Nth batch (2–65536; `0` disables), PC sampling (`1` enables), renderer
+context filter (`0` covers active 128 KiB rings). E.g. `0 1 0` collects PCs
+without timing opcodes. Remove the file before launching a normal run. The
+setting is host-only and isn't read by the guest. The PC profiler reserves
+SIGUSR1 only when it has no other consumer; don't combine it with the
+virgl stall sampler. `gpud venus pc` records bounded leaf offsets and
+example frame-pointer callers. Resolve offsets against the exact executable
+and RADV build. Samples cover active batch wall time; separate blocked native
+calls from execution and compare with the reported decoder CPU/wall ratio.
+`sampled_ops` counts and inclusive spans describe only timed batches, not
+all work; compare their distributions rather than adding them to batch time.
+
 ## Unlocked shader compile/link in vrend
 
 Patch 0056 drops gpud's fair renderer lock during GL shader compile/link on a private share-group context, allowing other
