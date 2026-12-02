@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""gpud RAMMAP quiesce when the core releases guest RAM (QUERY -ENXIO), on the real gpud code.
+"""gpud RAMMAP retirement across DEAD, QUERY errors, and real release.
 
-usage: vtest-quiesce-enxio.py build/gpud/<dir>/gpud-host-inplace [--old-ops] [-v]
+usage: vtest-quiesce-enxio.py build/gpud/<dir>/gpud-host-inplace [--old-ops] [--only CASES] [-v]
 
 The gpud is the console's vtest.c (PS5WL_GPUD_INPLACE_TEST) with the real compositor RAMMAP
 adapter and library over the fake core (compositor/tests/rammap-fake-core.h) and a model of the
 core's HALT: EBUSY until the quiesce barrier is DONE and no window is live.
 
-A. control: HALT begins (barrier REQUESTED) while windows are live and QUERY still works: the
-   tick detaches every window (UNMAP ctl), answers DONE, the model HALT completes.
-B. the g39/g43t failure: HALT begins and the core releases guest RAM in the same step (every
-   window revoked, QUERY -> -ENXIO). The tick must forget the windows without any UNMAP ctl,
-   reset the adapter budget, answer DONE, and the model HALT must complete within 20 s.
+A. DEAD/HALT begins while windows are live and QUERY still works: the tick
+   unmaps them before the vtest connection closes, and HALT succeeds.
+B. g39/g43t: the core revokes every window first (QUERY -> -ENXIO). The
+   frontend may forget local tokens without UNMAP only after accepted DONE.
    The pre-fix gpud (GPUD_TEST_NO_FORGET_OPS=1 in the environment: a caller whose ops lack the optional
    forget/released, which is also the pre-fix retain-and-return) retains and returns forever:
    HALT never completes and B FAILs after its 20 s bound.
@@ -19,6 +18,9 @@ D/E. the GPU-retired gate: D = GPU work in flight when HALT asks (windows retain
    E = device lost latched: never released, even if a later report says retired.  Mutant: GPUD_TEST_NO_RETIRE_GATE=1 in the environment (the pre-gate gpud) -> D/E FAIL.
 C. (--old-ops) the optional ops absent: the same trigger must give the old behaviour: log once
    "retaining guest windows", admission closed, the model HALT stays refused.
+I. The old core misreports ENXIO after DEAD even with live maps; a rejected
+   DONE must retain every alias. When QUERY resumes, the same session must
+   drain its live maps and finish HALT without closing the connection.
 """
 import errno
 import importlib.util
@@ -71,7 +73,11 @@ def scenario(exe, kind, check):
         env['PS5WL_GPUD_TEST_VIRGL'] = '1'
         env.setdefault('EGL_PLATFORM', 'surfaceless')
         env.setdefault('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json')
-        trigger = path / ('req' if kind in 'ADE' else 'gone')
+        trigger = path / ('req' if kind in 'ADEI' else 'gone')
+        dead = path / 'dead'
+        bad_query = path / 'bad-query'
+        env['GPUD_HOST_DEAD_FILE'] = str(dead)
+        env['GPUD_HOST_BAD_QUERY_FILE'] = str(bad_query)
         retire = path / 'gpu-retire'
         retire.write_text({'D': '1', 'E': '-1', 'F': '-1', 'G': '1'}.get(kind, '0'))      # the GPU's condition as the winsys would report it: 0 retired, 1 in flight, -1 lost (D, E start busy)
         env['GPUD_TEST_GPU_RETIRE_FILE'] = str(retire)
@@ -121,8 +127,21 @@ def scenario(exe, kind, check):
             check('%s: windows alias guest RAM in the gpud' % kind, ar.mappings_of(server.pid, 'guest-ram') > 0)
             check('%s: model HALT not complete while windows are live' % kind, not result.exists())
 
+            if kind in 'AI':
+                dead.touch()                       # DEAD before vtest EOF
+            if kind == 'I':
+                bad_query.touch()
             if kind not in 'FGH':
                 trigger.write_text('1')
+            if kind == 'I':
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline and 'DONE refused rc=-16' not in text():
+                    time.sleep(0.02)
+                check('I: QUERY ENXIO did not authorise forgetting live exports',
+                      'DONE refused rc=-16' in text() and 'forgetting' not in text())
+                check('I: mappings stay live and HALT stays refused',
+                      not result.exists() and ar.mappings_of(server.pid, 'guest-ram') > 0)
+                bad_query.unlink()
             if kind in 'FGH':
                 release_cases(kind, a, server, retire, text, check)
             elif kind == 'C':
@@ -168,16 +187,17 @@ def scenario(exe, kind, check):
                 fields = dict(p.split('=') for p in res.split()[2:]) if done else {}
                 check('%s: model HALT returned 0 with live=0 and exactly one DONE' % kind,
                       done and res.startswith('HALT 0 ') and fields.get('live') == '0' and fields.get('done_count') == '1')
-                if kind == 'A':
-                    check('A: normal quiesce (core still has the frame table)',
-                          done and fields.get('gone') == '0' and 'RAMMAP HALT quiesce complete' in text())
+                if kind in 'AI':
+                    check(f'{kind}: quiesced through DEAD with live frame table and no EOF',
+                          done and fields.get('gone') == '0' and 'RAMMAP HALT quiesce complete' in text()
+                          and a.alive() and ar.mappings_of(server.pid, 'guest-ram') == 0)
                 else:
                     check('B: core released RAM (gone=1)', done and fields.get('gone') == '1')
                     check('B: no UNMAP ctl after the release (model HALT time)',
                           done and fields.get('unmap_after_gone') == '0')
                     t = text()
-                    check("B: logged 'core released guest RAM (QUERY rc=-6): forgetting 3 windows'",
-                          'core released guest RAM (QUERY rc=-6): forgetting 3 windows' in t)
+                    check("B: accepted DONE before forgetting 3 windows",
+                          'DONE confirmed zero exports after QUERY ENXIO: forgetting 3 windows' in t)
                     check("B: logged 'quiesce complete after core release'", 'quiesce complete after core release' in t)
                     check('B: log has no retain-and-return line', 'retaining guest windows' not in t)
                     # Admission stays closed and the client survives UNREF of forgotten resources.
@@ -206,7 +226,7 @@ def scenario(exe, kind, check):
             print('gpud-host-inplace log:\n' + tail[-2500:], file=sys.stderr)
 
 
-def run(exe):
+def run(exe, kinds):
     failures = []
 
     def check(name, ok):
@@ -214,7 +234,7 @@ def run(exe):
         if not ok:
             failures.append(name)
 
-    for kind in ('ABDEFGH', 'C')['--old-ops' in sys.argv]:
+    for kind in kinds:
         try:
             scenario(exe, kind, check)
         except Exception as exc:  # a harness fault is a failure, never a pass
@@ -225,6 +245,13 @@ def run(exe):
 
 if __name__ == '__main__':
     args = [a for a in sys.argv[1:] if a not in ('-v', '--old-ops')]
+    kinds = 'C' if '--old-ops' in sys.argv else 'ABDEFGHI'
+    if '--only' in args:
+        i = args.index('--only')
+        if i + 1 == len(args) or not args[i + 1] or set(args[i + 1]) - set(kinds):
+            raise SystemExit(__doc__)
+        kinds = ''.join(kind for kind in kinds if kind in args[i + 1])
+        del args[i:i + 2]
     if len(args) != 1:
         raise SystemExit(__doc__)
-    raise SystemExit(run(Path(args[0]).resolve()))
+    raise SystemExit(run(Path(args[0]).resolve(), kinds))

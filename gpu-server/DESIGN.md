@@ -856,6 +856,10 @@ stop accepting attaches, detach/reap every borrowed window, then notify
 the core `QUIESCE_DONE` only when the live map count is zero. A refused HALT
 does not RAM_RETURN, DETACH or exit while a gpud thread may still touch a
 guest mapping; it retries without a spinning loop.
+`RAMMAP QUERY` describes the published table and live exports, even after
+Linux enters DEAD. An `ENXIO` response alone is not proof that exports were
+revoked: gpud may forget local tokens and reset the adapter budget without
+UNMAP only after the core accepts `QUIESCE_DONE` for its pmap.
 
 HOST3D blobs and Venus shareable images are distinct resources and still
 retain their own import ownership until their producer/consumer

@@ -2904,25 +2904,28 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
 }
 #ifdef PS5WL_GPUD_QUIESCE
 
-/* QUERY answered -ENXIO: the core released guest RAM (lkl_host_mem_release
- * revokes every RAMMAP export before it frees the frame table), so every
- * window gpud holds is already gone from the kernel. A detach/UNMAP could only
- * fail ENOENT and the library would keep the window "stuck" forever, so HALT
- * would never complete. Drop each window by bookkeeping only (no ctl call),
- * reset the adapter budget, then answer DONE (the core may refuse it: it has
- * reset its barrier; the rc is logged, not acted on). trylock: never block the
- * watchdog on a long Zink submit; a busy lock retries on the next 1 s tick.
- * Returns true once the quiesce is complete. */
-static bool virgl_rammap_core_released(int query_rc)
+/* A failed QUERY is not a lifetime assertion. In particular an older core
+ * returned ENXIO on DEAD before revoking its exports. Only an accepted DONE
+ * proves that zero mappings remain in our armed pmap. */
+static bool virgl_rammap_core_released(void)
 {
     static bool announced;
     if (gpud_fair_trylock(&virgl_lock)) return false;
+    const int rc = virgl_rammap_ops.done(virgl_rammap_opaque);
+    if (rc != 0) {
+        static bool refused;
+
+        gpud_fair_unlock(&virgl_lock);
+        if (!refused)
+            ps5log("gpud virgl RAMMAP QUERY ENXIO: DONE refused rc=%d; retaining guest windows", rc);
+        refused = true;
+        return false;
+    }
     unsigned windows = 0;
     for (struct virgl_resource *res = virgl_inplace_head; res; res = res->inplace_next) windows++;
     if (!announced) {
         announced = true;
-        ps5log("gpud virgl RAMMAP core released guest RAM (QUERY rc=%d): forgetting %u windows",
-               query_rc, windows);
+        ps5log("gpud virgl RAMMAP DONE confirmed zero exports after QUERY ENXIO: forgetting %u windows", windows);
     }
     if (virgl_ready) virgl_renderer_force_ctx_0();
     unsigned retained = 0;
@@ -2942,9 +2945,8 @@ static bool virgl_rammap_core_released(int query_rc)
         return false;
     }
     virgl_rammap_ops.released(virgl_rammap_opaque);
-    int rc = virgl_rammap_ops.done(virgl_rammap_opaque);
-    ps5log("gpud virgl RAMMAP quiesce complete after core release (windows forgotten=%u live=%u DONE rc=%d, not acted on)",
-           windows, virgl_rammap_ops.live(virgl_rammap_opaque), rc);
+    ps5log("gpud virgl RAMMAP quiesce complete after core release (windows forgotten=%u live=%u DONE rc=0)",
+           windows, virgl_rammap_ops.live(virgl_rammap_opaque));
     return true;
 }
 
@@ -2969,7 +2971,7 @@ static void virgl_rammap_quiesce_tick(void)
 #endif
             ;
         if (released) {
-            if (virgl_rammap_core_released(rc)) released_complete = true;
+            if (virgl_rammap_core_released()) released_complete = true;
             return;
         }
         if (!query_failed)
