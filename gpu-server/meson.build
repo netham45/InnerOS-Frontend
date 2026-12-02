@@ -61,7 +61,7 @@ ver.set('VIRGL_MICRO_VERSION', 0)
 configure_file(input: src/'src/virgl-version.h.meson', output: 'virgl-version.h', configuration: ver)
 inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/gallium/auxiliary/util', src/'src/drm/drm-uapi', src/'vtest', src/'server')
 inc = [inc, include_directories('../common/ps5log')]
-venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'transport']
+venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'transport']
 sources = []
 foreach name : venus
   sources += src/'src/venus/vkr_' + name + '.c'
@@ -70,6 +70,7 @@ foreach name : ['bitscan', 'hash_table', 'os_file', 'os_misc', 'ralloc', 'u_cpu_
   sources += src/'src/mesa/util/' + name + '.c'
 endforeach
 sources += [src/'src/virgl_resource.c', src/'src/virgl_util.c']
+sources += 'core/venus_lanes.c'
 # The stock render server (thread workers), unmodified: serves every Venus context through the stock render protocol.
 foreach name : ['render_client', 'render_common', 'render_context', 'render_server', 'render_socket', 'render_state', 'render_worker']
   sources += src/'server/' + name + '.c'
@@ -182,6 +183,8 @@ if not meson.is_cross_build()
   test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
     'tests/venus-descriptor-pool.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))
+  test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
   if host_machine.system() == 'linux'
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',

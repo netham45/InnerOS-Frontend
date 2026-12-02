@@ -1,0 +1,406 @@
+#define _POSIX_C_SOURCE 200809L
+#include "venus_lanes.h"
+#include "vkr_command_buffer.h"
+#include "vkr_device.h"
+#include "vkr_ring.h"
+#include "vkr_transport.h"
+
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct trace {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    bool release_first;
+    unsigned finished;
+    unsigned completed[3], ncompleted;
+    uint32_t heads[300];
+    atomic_uint nheads;
+    unsigned commits, dropped;
+};
+struct action {
+    struct trace *trace;
+    unsigned id;
+    bool hold, fail;
+};
+
+static void run(void *data)
+{
+    const struct action *a = data;
+    struct trace *t = a->trace;
+    pthread_mutex_lock(&t->mutex);
+    while (a->hold && !t->release_first) pthread_cond_wait(&t->cond, &t->mutex);
+    assert(t->ncompleted < 3);
+    t->completed[t->ncompleted++] = a->id;
+    t->finished |= 1u << a->id;
+    pthread_cond_broadcast(&t->cond);
+    pthread_mutex_unlock(&t->mutex);
+}
+
+static bool commit_action(void *data, bool publish)
+{
+    const struct action *a = data;
+    if (publish) a->trace->commits++;
+    else a->trace->dropped++;
+    return !a->fail;
+}
+
+static void publish(void *data, uint32_t head)
+{
+    struct trace *t = data;
+    unsigned i = atomic_load_explicit(&t->nheads, memory_order_relaxed);
+    assert(i < 300);
+    t->heads[i] = head;
+    atomic_store_explicit(&t->nheads, i + 1, memory_order_release);
+}
+
+struct drain_arg { struct venus_lanes *q; struct trace *t; bool ok; };
+static void *drain_thread(void *arg)
+{
+    struct drain_arg *a = arg;
+    a->ok = venus_lanes_drain(a->q, a->t, publish);
+    return NULL;
+}
+
+static void add(struct venus_lanes *q, enum venus_lane_family family, const void *pool,
+                struct trace *t, unsigned id, bool hold, bool fail, bool exclusive)
+{
+    struct action *a = venus_lanes_record(q, family, pool, exclusive, sizeof(*a), run, commit_action);
+    assert(a);
+    *a = (struct action){t, id, hold, fail};
+}
+
+static void test_parallel(enum venus_lane_family family, bool fail_first)
+{
+    int pool_a, pool_b;
+    struct venus_lanes *q = venus_lanes_create(true, NULL);
+    struct trace t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+    assert(q);
+    add(q, family, &pool_a, &t, 0, true, fail_first, false);
+    assert(venus_lanes_seal(q, UINT32_MAX - 3));
+    add(q, family, &pool_b, &t, 1, false, false, false);
+    assert(venus_lanes_seal(q, 12));
+    add(q, family, &pool_a, &t, 2, false, false, false);
+    assert(venus_lanes_seal(q, 20));
+    struct drain_arg a = {q, &t, false};
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, drain_thread, &a));
+    struct timespec until;
+    assert(!clock_gettime(CLOCK_REALTIME, &until));
+    until.tv_sec += 2;
+    pthread_mutex_lock(&t.mutex);
+    while (!(t.finished & (1u << 1))) assert(!pthread_cond_timedwait(&t.cond, &t.mutex, &until));
+    assert(t.finished == (1u << 1)); /* same-pool job 2 cannot pass job 0 */
+    assert(!atomic_load_explicit(&t.nheads, memory_order_acquire));
+    t.release_first = true;
+    pthread_cond_signal(&t.cond);
+    pthread_mutex_unlock(&t.mutex);
+    assert(!pthread_join(thread, NULL));
+    assert(t.ncompleted == 3 && t.completed[0] == 1 && t.completed[1] == 0 && t.completed[2] == 2);
+    assert(a.ok == !fail_first);
+    if (fail_first) {
+        assert(!t.nheads && t.commits == 1 && t.dropped == 2);
+    } else {
+        assert(t.nheads == 3 && t.heads[0] == UINT32_MAX - 3 && t.heads[1] == 12 && t.heads[2] == 20);
+        assert(t.commits == 3 && !t.dropped);
+    }
+    const struct venus_lane_stats stats = venus_lanes_collect(q);
+    assert(stats.waves == 1 && stats.wide == 1 && stats.wide_jobs == 3 && stats.max_jobs == 3);
+    venus_lanes_destroy(q);
+    pthread_cond_destroy(&t.cond);
+    pthread_mutex_destroy(&t.mutex);
+}
+
+static void test_namespace_and_capacity(void)
+{
+    int pool_a, pool_b, pool_c;
+    struct venus_lanes *q = venus_lanes_create(false, NULL);
+    struct trace t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+    assert(q);
+    add(q, VENUS_LANE_DESCRIPTOR, &pool_a, &t, 0, false, false, true);
+    assert(venus_lanes_changing_ids(q));
+    assert(!venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &pool_a, false, 1, run, NULL));
+    assert(!venus_lanes_record(q, VENUS_LANE_COMMAND, &pool_b, false, 1, run, NULL));
+    add(q, VENUS_LANE_DESCRIPTOR, &pool_b, &t, 1, false, false, false);
+    assert(!venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &pool_b, true, 1, run, NULL));
+    assert(!venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &pool_c, true, 1, run, NULL));
+    unsigned i = 0;
+    while (venus_lanes_seal(q, i)) i++;
+    assert(i > 100 && i < 300);
+    assert(venus_lanes_drain(q, &t, publish));
+    assert(t.nheads == i && !venus_lanes_pending(q) && !venus_lanes_changing_ids(q));
+    for (unsigned j = 0; j < i; j++) assert(t.heads[j] == j);
+    assert(t.completed[0] == 0 && t.completed[1] == 1 && t.commits == 2);
+    venus_lanes_destroy(q);
+    pthread_cond_destroy(&t.cond);
+    pthread_mutex_destroy(&t.mutex);
+}
+
+enum { RING_BYTES = 128 * 1024, CTRL_BYTES = 16, REPLY_BYTES = 16 };
+struct wire { unsigned char bytes[128]; size_t size; };
+
+static void put32(struct wire *w, uint32_t n)
+{
+    assert(sizeof(w->bytes) - w->size >= sizeof(n));
+    memcpy(w->bytes + w->size, &n, sizeof(n));
+    w->size += sizeof(n);
+}
+
+static void put64(struct wire *w, uint64_t n)
+{
+    assert(sizeof(w->bytes) - w->size >= sizeof(n));
+    memcpy(w->bytes + w->size, &n, sizeof(n));
+    w->size += sizeof(n);
+}
+
+static void draw(struct wire *w, uint64_t buffer, uint32_t vertex)
+{
+    put32(w, VK_COMMAND_TYPE_vkCmdDraw_EXT);
+    put32(w, 0);
+    put64(w, buffer);
+    put32(w, vertex);
+    put32(w, 1);
+    put32(w, 7);
+    put32(w, 9);
+}
+
+static struct trace *native_trace; /* one fixture at a time */
+static VKAPI_ATTR void VKAPI_CALL fake_draw(VkCommandBuffer buffer, uint32_t vertex,
+                                           uint32_t instances, uint32_t first, uint32_t base)
+{
+    assert(instances == 1 && first == 7 && base == 9);
+    const uintptr_t id = (uintptr_t)buffer - 101;
+    assert(id < 2 && vertex == id + 4);
+    struct action a = { native_trace, id, !id, false };
+    run(&a);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL fake_end(VkCommandBuffer buffer)
+{
+    assert((uintptr_t)buffer == 101);
+    pthread_mutex_lock(&native_trace->mutex);
+    assert((native_trace->finished & 3) == 3);
+    native_trace->finished |= 4;
+    pthread_mutex_unlock(&native_trace->mutex);
+    return VK_ERROR_DEVICE_LOST;
+}
+
+static VKAPI_ATTR void VKAPI_CALL fake_destroy(VkDevice dev, VkCommandPool pool,
+                                              const VkAllocationCallbacks *callbacks)
+{
+    assert((uintptr_t)dev == 91 && (uintptr_t)pool == 202 && !callbacks);
+    pthread_mutex_lock(&native_trace->mutex);
+    assert((native_trace->finished & 3) == 3);
+    native_trace->finished |= 8;
+    pthread_mutex_unlock(&native_trace->mutex);
+}
+
+static uint32_t hash_id(const void *key) { return (uint32_t)*(const uint64_t *)key; }
+static bool eq_id(const void *a, const void *b) { return *(const uint64_t *)a == *(const uint64_t *)b; }
+
+struct stop_arg { struct vkr_ring *ring; atomic_bool done; };
+static void *stop_ring(void *data)
+{
+    struct stop_arg *arg = data;
+    assert(vkr_ring_stop(arg->ring));
+    atomic_store(&arg->done, true);
+    return NULL;
+}
+
+struct destroy_arg { struct vkr_context *ctx; atomic_bool entered; };
+static void *destroy_pool(void *data)
+{
+    struct destroy_arg *arg = data;
+    struct wire w = {0};
+    put32(&w, VK_COMMAND_TYPE_vkDestroyCommandPool_EXT);
+    put32(&w, 0);
+    put64(&w, 90);
+    put64(&w, 22);
+    put64(&w, 0); /* NULL allocator */
+    atomic_store(&arg->entered, true);
+    assert(vkr_context_submit_cmd(arg->ctx, w.bytes, w.size));
+    return NULL;
+}
+
+static void test_ring(bool stop)
+{
+    struct trace t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+    native_trace = &t;
+    struct vkr_context c = { .ctx_id = 13, .lane_mode = 2 };
+    assert(mtx_init(&c.object_mutex, mtx_plain) == thrd_success);
+    assert(mtx_init(&c.resource_mutex, mtx_plain) == thrd_success);
+    assert(mtx_init(&c.lane_guard, mtx_plain) == thrd_success);
+    assert(mtx_init(&c.wait_ring.mutex, mtx_plain) == thrd_success);
+    assert(cnd_init(&c.wait_ring.cond) == thrd_success);
+    list_inithead(&c.rings);
+    c.object_table = _mesa_hash_table_create(NULL, hash_id, eq_id);
+    c.resource_table = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
+    assert(c.object_table && c.resource_table);
+    assert(vkr_cs_decoder_init(&c.decoder, &c) == thrd_success);
+    c.dispatch.data = &c;
+    c.dispatch.decoder = (struct vn_cs_decoder *)&c.decoder;
+    vkr_context_init_command_pool_dispatch(&c);
+    vkr_context_init_command_buffer_dispatch(&c);
+    vkr_context_init_transport_dispatch(&c);
+
+    struct vkr_device dev = {
+        .base = { .type = VK_OBJECT_TYPE_DEVICE, .id = 90,
+                  .handle.device = (VkDevice)(uintptr_t)91 },
+        .proc_table = { .CmdDraw = fake_draw, .EndCommandBuffer = fake_end,
+                        .DestroyCommandPool = fake_destroy },
+    };
+    assert(mtx_init(&dev.object_mutex, mtx_plain) == thrd_success);
+    list_inithead(&dev.objects);
+    vkr_context_add_object(&c, &dev.base);
+    struct vkr_command_pool *pools[2];
+    struct vkr_command_buffer *buf[2];
+    for (unsigned i = 0; i < 2; i++) {
+        pools[i] = calloc(1, sizeof(*pools[i]));
+        buf[i] = calloc(1, sizeof(*buf[i]));
+        assert(pools[i] && buf[i]);
+        pools[i]->base.type = VK_OBJECT_TYPE_COMMAND_POOL;
+        pools[i]->base.id = 21 + i;
+        pools[i]->base.handle.command_pool = (VkCommandPool)(uintptr_t)(201 + i);
+        list_inithead(&pools[i]->command_buffers);
+        vkr_device_add_object(&c, &dev, &pools[i]->base);
+        buf[i]->base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+        buf[i]->base.id = 11 + i;
+        buf[i]->base.handle.command_buffer = (VkCommandBuffer)(uintptr_t)(101 + i);
+        buf[i]->pool = pools[i];
+        buf[i]->device = &dev;
+        list_add(&buf[i]->base.track_head, &pools[i]->command_buffers);
+        vkr_context_add_object(&c, &buf[i]->base);
+    }
+    struct wire indirect = {0};
+    draw(&indirect, 11, 4);
+    draw(&indirect, 12, 5);
+    unsigned char *mem = calloc(1, CTRL_BYTES + RING_BYTES + REPLY_BYTES);
+    assert(mem);
+    struct vkr_resource memory = {
+        .res_id = 1, .fd_type = VIRGL_RESOURCE_FD_SHM, .u.data = mem,
+        .size = CTRL_BYTES + RING_BYTES + REPLY_BYTES,
+    };
+    struct vkr_resource stream = {
+        .res_id = 2, .fd_type = VIRGL_RESOURCE_FD_SHM, .u.data = indirect.bytes, .size = indirect.size,
+    };
+    assert(_mesa_hash_table_insert(c.resource_table, &memory.res_id, &memory));
+    assert(_mesa_hash_table_insert(c.resource_table, &stream.res_id, &stream));
+    struct vkr_ring_layout layout = {
+        .resource = &memory, .head = {0, 4}, .tail = {4, 8}, .status = {8, 12},
+        .buffer = {CTRL_BYTES, CTRL_BYTES + RING_BYTES}, .extra = {12, 16},
+    };
+    struct vkr_ring *ring = vkr_ring_create(&layout, &c, 10000);
+    assert(ring);
+    ring->id = 7;
+    list_add(&ring->head, &c.rings);
+    vkr_cs_encoder_set_stream(&ring->encoder, &memory, CTRL_BYTES + RING_BYTES, REPLY_BYTES);
+    const uint32_t start = UINT32_MAX - 15;
+    ring->buffer.cur = start;
+    atomic_store(ring->control.head, start);
+    struct wire w = {0};
+    put32(&w, VK_COMMAND_TYPE_vkExecuteCommandStreamsMESA_EXT);
+    put32(&w, 0);
+    put32(&w, 1);           /* streamCount */
+    put64(&w, 1);           /* pStreams */
+    put32(&w, stream.res_id);
+    put64(&w, 0);           /* offset */
+    put64(&w, stream.size);
+    put64(&w, 0);           /* pReplyPositions */
+    put32(&w, 0);           /* dependencyCount */
+    put64(&w, 0);           /* pDependencies */
+    put32(&w, 0);           /* flags */
+    put32(&w, VK_COMMAND_TYPE_vkEndCommandBuffer_EXT);
+    put32(&w, VK_COMMAND_GENERATE_REPLY_BIT_EXT);
+    put64(&w, 11);
+    for (unsigned i = 0; i < w.size; i++)
+        mem[CTRL_BYTES + ((start + i) & (RING_BYTES - 1))] = w.bytes[i];
+    const uint32_t target = start + w.size;
+    atomic_store((atomic_uint *)ring->control.tail, target);
+    vkr_ring_start(ring);
+    assert(ring->started);
+
+    struct timespec until;
+    assert(!clock_gettime(CLOCK_REALTIME, &until));
+    until.tv_sec += 2;
+    pthread_mutex_lock(&t.mutex);
+    while (!(t.finished & 2)) assert(!pthread_cond_timedwait(&t.cond, &t.mutex, &until));
+    assert(t.finished == 2 && vkr_ring_load_head(ring) == start);
+    struct stop_arg stopping = { .ring = ring };
+    pthread_t stopper;
+    struct destroy_arg destroy = { .ctx = &c };
+    pthread_t other;
+    if (stop) {
+        assert(!pthread_create(&stopper, NULL, stop_ring, &stopping));
+        const struct timespec delay = {.tv_nsec = 1000000};
+        unsigned i = 0;
+        while (ring->started && i++ < 1000) nanosleep(&delay, NULL);
+        assert(!ring->started && !stopping.done);
+    } else {
+        assert(mtx_trylock(&c.lane_guard) == thrd_busy);
+        assert(!pthread_create(&other, NULL, destroy_pool, &destroy));
+        const struct timespec delay = {.tv_nsec = 1000000};
+        unsigned i = 0;
+        while (!destroy.entered && i++ < 1000) nanosleep(&delay, NULL);
+        assert(destroy.entered && vkr_context_get_object(&c, 22));
+    }
+    t.release_first = true;
+    pthread_cond_signal(&t.cond);
+    pthread_mutex_unlock(&t.mutex);
+
+    uint32_t reply[2];
+    if (stop) {
+        assert(!pthread_join(stopper, NULL) && stopping.done);
+        assert(vkr_ring_load_head(ring) == start && t.finished == 3);
+        memcpy(reply, mem + CTRL_BYTES + RING_BYTES, sizeof(reply));
+        assert(!reply[0] && !reply[1]);
+    } else {
+        assert(vkr_context_wait_ring_seqno(&c, ring, target));
+        assert(!vkr_context_get_fatal(&c) && vkr_ring_load_head(ring) == target);
+        memcpy(reply, mem + CTRL_BYTES + RING_BYTES, sizeof(reply));
+        assert(reply[0] == VK_COMMAND_TYPE_vkEndCommandBuffer_EXT);
+        assert((int32_t)reply[1] == VK_ERROR_DEVICE_LOST);
+        assert(!pthread_join(other, NULL) && t.finished == 15);
+        assert(!vkr_context_get_object(&c, 22) && !vkr_context_get_object(&c, 12));
+        assert(vkr_ring_stop(ring));
+    }
+
+    vkr_cs_encoder_fini(&ring->encoder);
+    vkr_cs_decoder_fini(&ring->decoder);
+    vkr_ring_destroy(ring);
+    _mesa_hash_table_destroy(c.resource_table, NULL);
+    _mesa_hash_table_destroy(c.object_table, NULL);
+    free(pools[0]);
+    free(buf[0]);
+    if (stop) {
+        free(pools[1]);
+        free(buf[1]);
+    }
+    mtx_destroy(&dev.object_mutex);
+    vkr_cs_decoder_fini(&c.decoder);
+    cnd_destroy(&c.wait_ring.cond);
+    mtx_destroy(&c.wait_ring.mutex);
+    mtx_destroy(&c.lane_guard);
+    mtx_destroy(&c.resource_mutex);
+    mtx_destroy(&c.object_mutex);
+    free(mem);
+    pthread_cond_destroy(&t.cond);
+    pthread_mutex_destroy(&t.mutex);
+}
+
+int main(void)
+{
+    test_parallel(VENUS_LANE_COMMAND, false);
+    test_parallel(VENUS_LANE_DESCRIPTOR, false);
+    test_parallel(VENUS_LANE_DESCRIPTOR, true);
+    test_namespace_and_capacity();
+    test_ring(false);
+    test_ring(true);
+    puts("venus-lanes: two-pool overlap, same-pool FIFO, wrap, fatal and bounded drain passed");
+    return 0;
+}
