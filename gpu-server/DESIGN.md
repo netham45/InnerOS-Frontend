@@ -6,6 +6,31 @@ any Venus presentation or PS5 build. Its frozen experiments now live under
 `PLAN.md`, and the in-process G1 implementation is described at the end of this
 document.
 
+## Current PS5 private Venus backing
+
+With a core that supports `LKL_CTL_DMEMPOOL / QUERY_BO`, an ordinary private
+host-visible coherent Venus allocation keeps its normal RADV type and uses
+native Direct memory. The blob must be HOST3D/MAPPABLE only and cover exactly
+the allocation rounded to 16 KiB. Core registration publishes a handle,
+not a descriptor. Real external handles, shared and cross-device blobs,
+PRIME, VirGL and scanout do not switch backing. Transport SHM (`blob_id=0`)
+is not Vulkan device memory.
+
+The kernel moves no payload. Both views address the same pages. The BO's
+native Vulkan owner and its vkr resource each hold it until destruction;
+if a guest window can still reach it at disconnect, retain the backing until
+the core releases the registered handle. The diagnostics worker retries
+only such destroyed BOs. No application allocation quotas or pool allocator
+are used.
+
+`gpud venus backing` reports live logical `direct_blob_bytes`, `fd_blob_bytes`
+(without imported aliases), cumulative `direct_refusals`, `retained_bos`
+and the PS5's process-wide `flexible_available`. `host-memory:
+venus_direct_bytes` is physical memory still registered with the core and
+includes retained BOs; `registrations` counts BOs and `mapped` counts guest
+window slots. The existing `direct_largest_free` and `direct_free_sample_bytes`
+reports describe remaining physical Direct memory, not the flexible allowance.
+
 ## Finding and feasibility boundary
 
 **Unmodified virglrenderer 1.2.0 vtest is not a usable no-Vulkan-fd transport for

@@ -1,5 +1,6 @@
 #ifndef PS5WL_GPUD_H
 #define PS5WL_GPUD_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
@@ -10,6 +11,9 @@ extern "C" {
 struct ps5wl_gpud_config {
     const char *vtest_path, *render_path;
     unsigned max_ctx;
+    bool (*direct_available)(void);
+    uint64_t (*direct_register)(void *address, uint64_t bytes);
+    bool (*direct_release)(uint64_t handle); /* true: no guest can address this BO */
 };
 /* Best-effort, nonblocking compositor summary of this process's GPU memory (virgl side). A busy GPUD lock returns -EBUSY without
  * writing *out. blob_shm_live is the SHM-route HOST3D (persistent buffer) memory, one copy: the guest's pages are the GL buffer's
@@ -20,6 +24,8 @@ struct ps5wl_gpud_memory_usage {
     uint64_t virgl_contexts_created, virgl_contexts_destroyed, virgl_contexts_live;
 };
 #ifdef PS5WL_PS5
+/* Reap native backing held past disconnect and log Venus bytes by backing. */
+void ps5wl_gpud_log_venus_backing(void);
 /* Logs how many threads Mesa/Zink/RADV/vrend started (live/created/peak) by entry function (gpud_threads.c). */
 void ps5wl_gpud_log_threads(void);
 /* Kernel view of this process's threads by name and wait channel (vtest/gpud_stall_kproc.h). */

@@ -18,6 +18,7 @@
 #include <stdarg.h>
 #include "thread_profile.h"
 #include "gpud_core.h"
+#include "gpud_direct.h"
 #include "gpud_limits.h"
 #include "venus_metrics.h"
 #ifdef PS5WL_PS5
@@ -481,6 +482,7 @@ struct client {
     uint64_t next_wait_slot;
     char name[256];
     bool created, version;
+    bool dmem_reply;                          /* negotiated before CONTEXT_INIT */
     pthread_mutex_t mutex;
     struct sync syncs[LIMIT];
     struct pending *pending;
@@ -1472,6 +1474,7 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_SCANOUT_DUMB_BEGIN 0x10eu
 #define VCMD_SCANOUT_DUMB_RUNS 0x10fu
 #endif
+#define VCMD_PARAM_DMEM_BLOB 0x10a3u
 #if PS5WL_GPUD_PHASE_HIST
 static unsigned ph_cmd_slot(uint32_t cmd)
 {
@@ -2080,6 +2083,20 @@ static bool reply(struct client *c, uint32_t cmd, const void *data, uint32_t wor
     }
     return true;
 }
+/* The kind record follows the one-word success reply but is not counted in
+ * its header. Refusal replies have neither a kind record nor a descriptor. */
+static bool blob_kind(struct client *c, uint64_t handle)
+{
+    if (!c->dmem_reply)
+        return handle == 0;
+    const struct {
+        uint32_t kind, reserved;
+        uint64_t handle, offset;
+    } wire = { .kind = handle != 0, .handle = handle };
+    _Static_assert(sizeof(wire) == 24, "Direct blob kind record");
+    return output(c->fd, &wire, sizeof(wire));
+}
+
 static bool send_fd(struct client *c, int fd, uint64_t object, bool sync_pipe)
 {
 #ifdef PS5WL_PS5
@@ -4492,6 +4509,15 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_GET_PARAM:
         if (n != 1 || !c->version) return false;
         r[0] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT || p[0] == GPUD_VCMD_PARAM_RESOURCE_IMPORT;
+        if (p[0] == VCMD_PARAM_DMEM_BLOB) {
+            if (!c->dmem_reply && !c->ctx
+#ifdef PS5WL_GPUD
+                && !c->virgl_ctx
+#endif
+            )
+                c->dmem_reply = gpud_direct_available();
+            r[0] = c->dmem_reply;
+        }
 #ifdef PS5WL_GPUD
         r[0] |= p[0] == VCMD_PARAM_SUBMIT_STATUS;
 #ifdef PS5WL_GPUD_INPLACE
@@ -4608,7 +4634,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         }
 #endif
         if (p[0] != 4) return false;
-        c->ctx = gpud_core_context_create(c->name, retire, c);
+        c->ctx = gpud_core_context_create(c->name, retire, c, c->dmem_reply);
 #ifdef PS5WL_PS5
         if (capture && c->ctx) {
             ps5wl_gpu_trace_bind_venus_context(capture, c->ctx, c->capture_id);
@@ -4635,7 +4661,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                 uint32_t error[2] = {0, status};
                 return reply(c, cmd, error, 2); /* No record/fd; context stays live. */
             }
-            bool ok = reply(c, cmd, &p[6], 1);
+            bool ok = reply(c, cmd, &p[6], 1) && blob_kind(c, 0);
             if (ok && fd >= 0) ok = send_fd(c, fd, p[6], false);
             if (fd >= 0) close(fd);
             return ok;
@@ -4658,25 +4684,25 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                        c->ctx, c->resources, RESOURCE_LIMIT, error[1]);
             return reply(c, cmd, error, 2);
         }
-        uint32_t id = gpud_core_new_resource_id(), map;      /* S1: unique across all connections */
+        uint32_t id = gpud_core_new_resource_id();           /* S1: unique across all connections */
         if (!id) {
             const uint32_t error[2] = {0, ENOMEM};
             sync_trace("venus blob refuse ctx=%u reason=resource-ids-exhausted status=%u",
                        c->ctx, error[1]);
             return reply(c, cmd, error, 2);
         }
-        int fd = gpud_core_blob(c->ctx, id, u64(p+4), u64(p+2), p[1], &map);
-        if (fd < 0) {
+        struct gpud_blob backing;
+        if (!gpud_core_blob(c->ctx, id, u64(p+4), u64(p+2), p[1], &backing)) {
             const uint32_t error[2] = {0, ENOMEM};
             sync_trace("venus blob refuse ctx=%u id=%u size=%llu flags=0x%x reason=backing-unavailable status=%u",
                        c->ctx, id, (unsigned long long)u64(p+2), p[1], error[1]);
             return reply(c, cmd, error, 2);
         }
         c->resources++;
-        if (fd >= 0) owned_add(c, id, fd);
-        bool ok = reply(c, cmd, &id, 1);
-        if (ok && fd >= 0) ok = send_fd(c, fd, id, false);
-        if (fd >= 0) close(fd);
+        if (backing.fd >= 0) owned_add(c, id, backing.fd);
+        bool ok = reply(c, cmd, &id, 1) && blob_kind(c, backing.handle);
+        if (ok && backing.fd >= 0) ok = send_fd(c, backing.fd, id, false);
+        if (backing.fd >= 0) close(backing.fd);
         return ok;
     }
     case GPUD_VCMD_RESOURCE_IMPORT: {

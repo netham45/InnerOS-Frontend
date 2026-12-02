@@ -108,7 +108,7 @@ static bool context_init(struct context *ctx, const struct render_context_op_ini
     ctx->timeline_size = req->shmem_size;
     for (size_t i = 0; i < req->shmem_size / sizeof(*ctx->timelines); i++)
         atomic_init(&ctx->timelines[i], 0);
-    ctx->core_id = gpud_core_context_create(ctx->name, retire, ctx);
+    ctx->core_id = gpud_core_context_create(ctx->name, retire, ctx, false);
     return ctx->core_id != 0;
 }
 
@@ -145,10 +145,13 @@ static bool context_dispatch(struct context *ctx, struct gpud_profile *profile)
             if (!record) break;
             struct render_context_op_create_resource_reply reply = { .fd_type = VIRGL_RESOURCE_FD_INVALID };
             uint64_t size = (req.create_resource.blob_size + 16383) & ~UINT64_C(16383);
-            int fd = gpud_core_blob(ctx->core_id, req.create_resource.res_id,
-                                   req.create_resource.blob_id, size,
-                                   req.create_resource.blob_flags, &reply.map_info);
-            if (fd >= 0) {
+            struct gpud_blob backing;
+            const bool created = gpud_core_blob(ctx->core_id, req.create_resource.res_id,
+                                                req.create_resource.blob_id, size,
+                                                req.create_resource.blob_flags, &backing);
+            int fd = backing.fd;
+            if (created) {
+                reply.map_info = backing.map_info;
                 reply.fd_type = VIRGL_RESOURCE_FD_SHM;
                 *record = (struct resource){ ctx->resources, req.create_resource.res_id };
                 ctx->resources = record;

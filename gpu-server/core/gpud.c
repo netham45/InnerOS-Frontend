@@ -1,6 +1,7 @@
 #define _GNU_SOURCE 1
 #include "ps5wl_gpud.h"
 #include "gpud_core.h"
+#include "gpud_direct.h"
 #include "gpud_limits.h"
 #include "ps5wl_vulkan.h"
 #include "ps5wl_render_server.h"
@@ -87,7 +88,12 @@ bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **wh
  * SHM per context whose u32 per ring the server advances when a fence signals, and a socket pair whose write end the server writes
  * to whenever a timeline moved.  The vtest layer above keeps its gpud_core_* interface. */
 #define RING_COUNT 64u
-struct resource { uint32_t id; struct resource *next; };
+struct resource {
+    uint32_t id;
+    bool direct;
+    uint64_t backing_bytes; /* zero for an imported alias */
+    struct resource *next;
+};
 struct fence { uint32_t ring, seqno; uint64_t id; struct fence *next; };
 struct context {
     uint32_t id;
@@ -99,6 +105,7 @@ struct context {
     unsigned callbacks;
     pthread_t thread;
     bool lost;
+    bool direct;
     gpud_retire_fn retire; void *opaque;
     struct context *next;
 };
@@ -120,6 +127,41 @@ static int control_fd = -1;
 static pthread_t server_thread;
 static bool server_running;
 static atomic_bool first_blob, first_fence;
+static bool (*direct_available)(void);
+static uint64_t (*direct_register)(void *, uint64_t);
+static bool (*direct_release)(uint64_t);
+static void *(*direct_export)(uint64_t, uint64_t, uint64_t (*)(void *, uint64_t),
+                             bool (*)(uint64_t), uint64_t *);
+static void (*direct_drop)(void *);
+static unsigned (*direct_reap)(void);
+static atomic_uint_fast64_t venus_backing[2], direct_refusals;
+
+bool gpud_direct_available(void)
+{
+    return direct_export && direct_drop && direct_reap && direct_register && direct_release &&
+           direct_available && direct_available();
+}
+
+void *gpud_direct_export(uint64_t memory, uint64_t size, uint64_t *handle)
+{
+    void *hold = direct_export(memory, size, direct_register, direct_release, handle);
+    if (!hold)
+        atomic_fetch_add_explicit(&direct_refusals, 1, memory_order_relaxed);
+    return hold;
+}
+
+void gpud_direct_drop(void *hold)
+{
+    direct_drop(hold);
+}
+
+static void drop_resource(struct resource *res)
+{
+    if (!res) return;
+    if (res->backing_bytes)
+        atomic_fetch_sub_explicit(&venus_backing[res->direct], res->backing_bytes, memory_order_relaxed);
+    free(res);
+}
 static void logger(enum virgl_log_level_flags level, const char *message, void *opaque);
 bool gpud_is_wedged(void) { return atomic_load(&wedged); }
 uint32_t gpud_core_new_resource_id(void)
@@ -307,11 +349,12 @@ static void render_server_stop(void)
     if (server_running) { pthread_join(server_thread, NULL); server_running = false; }
 }
 
-uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opaque)
+uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opaque, bool direct)
 {
     struct context *c = calloc(1, sizeof(*c));
     if (!c || !fn || atomic_load(&stopping)) { free(c); return 0; }
     c->sock = c->wake_r = c->stop_w = c->stop_r = -1;
+    c->direct = direct;
     int wake[2] = { -1, -1 }, stop[2] = { -1, -1 }, shm = -1, ctx_fd = -1;
     core_lock("context_create");
     if (!started || atomic_load(&stopping) || context_count >= max_contexts || !next_id || control_fd < 0) goto fail;
@@ -336,7 +379,8 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opa
     c->wake_r = wake[0]; c->stop_r = stop[0]; c->stop_w = stop[1];
     wake[0] = stop[0] = stop[1] = -1;
     const struct render_context_op_init_request init = {
-        .header.op = RENDER_CONTEXT_OP_INIT, .flags = 4 /* capset: Venus */, .shmem_size = timeline_bytes,
+        .header.op = RENDER_CONTEXT_OP_INIT, .flags = 4 | (direct ? GPUD_DIRECT_CONTEXT_FLAG : 0),
+        .shmem_size = timeline_bytes,
     };
     const int init_fds[2] = { shm, wake[1] };
     if (!sock_send(c->sock, &init, sizeof(init), init_fds, 2)) goto fail;
@@ -384,7 +428,7 @@ void gpud_core_context_destroy(uint32_t id)
     (void)!write(c->stop_w, "x", 1);
     pthread_join(c->thread, NULL);
     unsigned resources = 0;
-    while (c->resources) { struct resource *r = c->resources; c->resources = r->next; free(r); resources++; }
+    while (c->resources) { struct resource *r = c->resources; c->resources = r->next; drop_resource(r); resources++; }
     while (c->fences) { struct fence *f = c->fences; c->fences = f->next; free(f); }
     close(c->sock); close(c->wake_r); close(c->stop_r); close(c->stop_w);
     munmap((void *)c->timeline, sizeof(atomic_uint) * RING_COUNT);
@@ -448,10 +492,22 @@ static long long flexible_available(void)
     return -1;
 #endif
 }
-int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uint32_t flags, uint32_t *map_info)
+#ifdef PS5WL_PS5
+void ps5wl_gpud_log_venus_backing(void)
+{
+    const unsigned retained = direct_reap ? direct_reap() : 0;
+    gpud_note("venus backing direct_blob_bytes=%" PRIuFAST64 " fd_blob_bytes=%" PRIuFAST64
+              " direct_refusals=%" PRIuFAST64 " retained_bos=%u flexible_available=%lld",
+              atomic_load_explicit(&venus_backing[1], memory_order_relaxed),
+              atomic_load_explicit(&venus_backing[0], memory_order_relaxed),
+              atomic_load_explicit(&direct_refusals, memory_order_relaxed), retained, flexible_available());
+}
+#endif
+bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uint32_t flags, struct gpud_blob *out)
 {
     /* flags: MAPPABLE | SHAREABLE | CROSS_DEVICE */
-    if (!res || !size || size > UINT64_MAX - 16383 || (flags & ~7u)) return -1;
+    *out = (struct gpud_blob){ .fd = -1 };
+    if (!res || !size || size > UINT64_MAX - 16383 || (flags & ~7u)) return false;
     size = (size + 16383) & ~UINT64_C(16383);
     const char *failure = "missing-context/duplicate-resource/stopping";
     int fd = -1;
@@ -487,17 +543,26 @@ int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uin
     phase_start = next;
     if (!received) {
         c->lost = true;
-    } else if (reply.fd_type == VIRGL_RESOURCE_FD_INVALID || fd < 0) {
+    } else if (reply.fd_type == VIRGL_RESOURCE_FD_INVALID) {
         /* refused: vkr logged why */
-    } else if (reply.fd_type != VIRGL_RESOURCE_FD_SHM && reply.fd_type != VIRGL_RESOURCE_FD_OPAQUE) {
+    } else if (!(fd >= 0 && (reply.fd_type == VIRGL_RESOURCE_FD_SHM ||
+                             reply.fd_type == VIRGL_RESOURCE_FD_OPAQUE)) &&
+               !(fd < 0 && c->direct && flags == 1 && reply.fd_type == VIRGL_RESOURCE_PS5_DIRECT &&
+                 reply.vulkan_info.direct_handle != 0)) {
         failure = "renderer-fd-type";
         close(fd); fd = -1;
         const struct render_context_op_destroy_resource_request del = { .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE, .res_id = res };
         (void)sock_send(c->sock, &del, sizeof(del), NULL, 0);
     } else {
         ok = true;
-        if (map_info) *map_info = reply.map_info;
+        out->fd = fd;
+        out->map_info = reply.map_info;
+        if (reply.fd_type == VIRGL_RESOURCE_PS5_DIRECT)
+            out->handle = reply.vulkan_info.direct_handle;
         entry->id = res;
+        entry->direct = out->handle != 0;
+        entry->backing_bytes = size;
+        atomic_fetch_add_explicit(&venus_backing[entry->direct], size, memory_order_relaxed);
         pthread_mutex_lock(&cb_lock);
         entry->next = c->resources; c->resources = entry;
         pthread_mutex_unlock(&cb_lock);
@@ -515,9 +580,9 @@ out:
     if (!ok) {
         gpud_note("venus blob refuse ctx=%u res=%u blob=%llu size=%llu flags=0x%x stage=%s flexible_available=%lld",
                   ctx, res, (unsigned long long)blob, (unsigned long long)size, flags, failure, flexible_available());
-        return -1;
+        return false;
     }
-    return fd;
+    return true;
 }
 int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
 {
@@ -562,9 +627,10 @@ bool gpud_core_unref(uint32_t ctx, uint32_t res)
         const struct render_context_op_destroy_resource_request req = { .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE, .res_id = res };
         (void)sock_send(c->sock, &req, sizeof(req), NULL, 0);
     }
-    free(entry);
+    const bool found = entry != NULL;
+    drop_resource(entry);
     core_unlock();
-    return entry != NULL;
+    return found;
 }
 
 #if PS5WL_GPUD_LOG_FWD
@@ -602,6 +668,14 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
 #endif
     /* The stock vkr dlopens "libvulkan.so.1": load the PS5 library first so that name resolves to it. */
     if (!ps5wl_vulkan_library()) return -ENODEV;
+    direct_available = config->direct_available;
+    direct_register = config->direct_register;
+    direct_release = config->direct_release;
+    if (direct_available) {
+        direct_export = ps5wl_vulkan_symbol("ps5wl_radv_direct_export");
+        direct_drop = ps5wl_vulkan_symbol("ps5wl_radv_direct_drop");
+        direct_reap = ps5wl_vulkan_symbol("ps5wl_radv_direct_reap");
+    }
     if (!render_server_start()) { render_server_stop(); return -ENODEV; }
     venus_profile_start();
     started = true;
@@ -648,6 +722,7 @@ int ps5wl_gpud_stop(unsigned drain_ms)
         render_server_stop();
         renderer_fini_done = true;
     }
+    if (direct_reap) direct_reap();
     venus_profile_stop();
     started = false;
     gpud_note("HALT: gpud stopped");

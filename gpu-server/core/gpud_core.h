@@ -7,16 +7,19 @@
 /* Callbacks run on vkr queue threads, including during context destruction. */
 typedef void (*gpud_retire_fn)(void *, uint32_t ring, uint64_t fence);
 size_t gpud_core_capset(void *data);
-uint32_t gpud_core_context_create(const char *name, gpud_retire_fn, void *opaque);
+uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opaque, bool direct);
 void gpud_core_context_destroy(uint32_t ctx);
 /* The thread holding the Venus core lock (vkr submits, fences, blobs, imports run under it), since when (CLOCK_MONOTONIC ms) and in which call; false when free. */
 bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what);
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t bytes);
 bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence);
-/* The owned descriptor of a Venus blob (SHM, or the SHM-backed opaque fd of the driver), or -1.  map_info receives the render server's
- * VIRGL_RENDERER_MAP_* value. */
-int gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
-                   uint32_t flags, uint32_t *map_info);
+struct gpud_blob {
+    int fd;           /* owned SHM descriptor, or -1 for a private Direct BO */
+    uint32_t map_info;
+    uint64_t handle;  /* sealed Direct registration; zero on the FD path */
+};
+bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
+                    uint32_t flags, struct gpud_blob *out);
 /* false when the context has no such resource (an owned blob or an import). */
 bool gpud_core_unref(uint32_t ctx, uint32_t res);
 

@@ -73,6 +73,7 @@
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
 #include "kernel_copy_sync.h"
+#include "lkl_core_abi.h"
 int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #endif
 #include <wlr/render/vulkan.h>
@@ -91,6 +92,37 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #define PS5WL_MARK_CALLBACK(name) PS5_SAFETY_MARK_CALLBACK(name)
 #else
 #define PS5WL_MARK_CALLBACK(name) ((void)0)
+#endif
+
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY && defined(LKL_DMEMPOOL_QUERY_BO)
+extern int ps5wl_core_ctl(unsigned op, void *args);
+
+static bool venus_direct_available(void)
+{
+	struct lkl_ctl_dmempool_args a = { .size = sizeof(a), .cmd = LKL_DMEMPOOL_QUERY_BO };
+	return ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a) == 0;
+}
+
+static uint64_t venus_direct_register(void *address, uint64_t bytes)
+{
+	struct lkl_ctl_dmempool_args a = {
+		.size = sizeof(a), .cmd = LKL_DMEMPOOL_EXPORT_BO, .va = (uintptr_t)address, .len = bytes,
+	};
+	const int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a);
+	if (rc)
+		ps5log("gpud venus Direct registration refused bytes=%llu errno=%d why=%u",
+			(unsigned long long)bytes, -rc, a.why);
+	return rc == 0 ? a.handle : 0;
+}
+
+static bool venus_direct_release(uint64_t handle)
+{
+	struct lkl_ctl_dmempool_args a = { .size = sizeof(a), .cmd = LKL_DMEMPOOL_RELEASE, .handle = handle };
+	const int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a);
+	/* HALT/drop invalidates the generation before the core releases its last
+	 * mapping. A stale handle cannot name a new registration. */
+	return rc == 0 || rc == -ENOENT;
+}
 #endif
 
 /* For brevity's sake, struct members are annotated where they are used. */
@@ -2432,6 +2464,11 @@ static int compositor_main(int argc, char *argv[]) {
 	char vtest_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	char render_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	struct ps5wl_gpud_config gpu_config = {0};
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_DMEMPOOL_QUERY_BO)
+	gpu_config.direct_available = venus_direct_available;
+	gpu_config.direct_register = venus_direct_register;
+	gpu_config.direct_release = venus_direct_release;
+#endif
 	if (*ps5wl_runtime.socket_dir) {
 		snprintf(vtest_path, sizeof(vtest_path), "%s/ps5wl-gpu-0", runtime_dir);
 		snprintf(render_path, sizeof(render_path), "%s/ps5wl-gpu-lkl", runtime_dir);

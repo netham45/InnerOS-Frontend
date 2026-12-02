@@ -127,6 +127,7 @@ void ps5_safety_guest_printk(void);
 void ps5_safety_wait_boot_halt(void);
 /* The standalone host fake does not run the compositor watchdog. */
 extern void ps5_safety_grace(unsigned timeout_ms) __attribute__((weak));
+extern void ps5wl_gpud_log_venus_backing(void) __attribute__((weak));
 
 /* LOG_READ has a per-reader cursor; polling does not consume the loader's
  * copy. Read-only journalctl and tail followers share LKL's CONSOLE ring.
@@ -1422,6 +1423,14 @@ static void host_memory_sample(void) {
 	wlr_log(WLR_INFO, "host-memory: allocator=mallctl_optional mallctl_rc=%d allocated=%llu active=%llu resident=%llu mapped=%llu",
 			malloc_rc, (unsigned long long)allocated, (unsigned long long)active,
 			(unsigned long long)resident, (unsigned long long)mapped);
+	if (ps5wl_gpud_log_venus_backing)
+		ps5wl_gpud_log_venus_backing();
+#ifdef LKL_DMEMPOOL_QUERY_BO
+	struct lkl_ctl_dmempool_args bo = { .size = sizeof(bo), .cmd = LKL_DMEMPOOL_QUERY_BO };
+	if (!ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &bo))
+		wlr_log(WLR_INFO, "host-memory: venus_direct_bytes=%llu registrations=%u mapped=%u",
+				(unsigned long long)bo.pool_bytes, bo.npools, bo.nslots);
+#endif
 	const int64_t pool = sceKernelGetDirectMemorySize();
 	int64_t physical = -1;
 	size_t largest = 0;

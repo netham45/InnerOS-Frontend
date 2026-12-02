@@ -177,6 +177,8 @@ if get_option('wire_replay')
              dependencies: gpud_dep, install: true)
 endif
 if not meson.is_cross_build()
+  test('venus-direct-policy', executable('venus-direct-policy-test', 'tests/venus-direct-policy.c',
+    override_options: ['b_ndebug=false'], include_directories: inc))
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
   if host_machine.system() == 'linux'
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',

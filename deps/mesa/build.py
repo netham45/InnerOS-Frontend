@@ -264,6 +264,20 @@ def main():
         for metadata in metadata_dir.glob('*.pc'):
             metadata.replace(pkgconfig / metadata.name)
         if args.driver == 'radv':
+            # gpud negotiates private Direct BOs only if it can resolve all
+            # three routines from the installed ICD. Catch symbol-map drift.
+            vulkan = prefix / 'lib/libvulkan.so.1'
+            symbols = subprocess.check_output(['readelf', '--dyn-syms', '-W', str(vulkan)], text=True)
+            exports = {
+                fields[7].split('@', 1)[0]
+                for fields in (line.split() for line in symbols.splitlines())
+                if len(fields) >= 8 and fields[3:6] == ['FUNC', 'GLOBAL', 'DEFAULT'] and fields[6] != 'UND'
+            }
+            missing = {'ps5wl_radv_direct_export', 'ps5wl_radv_direct_drop',
+                       'ps5wl_radv_direct_reap'} - exports
+            if missing:
+                raise RuntimeError(f'{vulkan}: missing Direct Venus functions: {sorted(missing)}')
+
             # The console-proven lavapipe ICD also defines SDK public
             # dl*/mmap wrappers with weak private hooks. They work because
             # public calls have interposable GOT/PLT bindings: the native

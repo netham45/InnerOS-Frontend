@@ -1,0 +1,135 @@
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index 57f9897..d9af9b5 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -136,6 +136,86 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    return VK_SUCCESS;
+ }
+ 
++/* Private gpud interface, outside Vulkan's external-memory APIs. The owner
++ * callback releases the kernel registration, never the allocation itself. */
++__attribute__((visibility("default"))) void *
++ps5wl_radv_direct_export(uint64_t memory, uint64_t size,
++                        uint64_t (*register_bo)(void *, uint64_t),
++                        bool (*release_bo)(uint64_t), uint64_t *handle);
++__attribute__((visibility("default"))) void ps5wl_radv_direct_drop(void *hold);
++__attribute__((visibility("default"))) unsigned ps5wl_radv_direct_reap(void);
++
++static simple_mtx_t direct_pending_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_bo *direct_pending;
++
++void *
++ps5wl_radv_direct_export(uint64_t memory, uint64_t size,
++                        uint64_t (*register_bo)(void *, uint64_t),
++                        bool (*release_bo)(uint64_t), uint64_t *handle)
++{
++   VK_FROM_HANDLE(radv_device_memory, mem, (VkDeviceMemory)(uintptr_t)memory);
++   struct radv_ps5_bo *bo = mem ? radv_ps5_bo(mem->bo) : NULL;
++   const unsigned required = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
++                             RADEON_FLAG_ZERO_VRAM;
++   if (!bo || (bo->flags & required) != required ||
++       (bo->flags & (RADEON_FLAG_32BIT | RADEON_FLAG_REPLAYABLE | RADEON_FLAG_PS5_CONTIGUOUS)) ||
++       bo->sparse || bo->imported || bo->memory.shared || bo->memory.physical < 0 ||
++       bo->memory.piece_count || bo->direct_handle || size != bo->memory.bytes)
++      return NULL;
++
++   const uint64_t registration = register_bo(bo->memory.cpu, size);
++   if (!registration)
++      return NULL;
++   bo->direct_release = release_bo;
++   bo->direct_refs = 2; /* native VkDeviceMemory and vkr resource */
++   bo->direct_handle = registration;
++   *handle = registration;
++   return bo;
++}
++
++static void
++radv_ps5_direct_free(struct radv_ps5_bo *bo)
++{
++   radv_ps5_memory_free(&bo->memory);
++   free(bo);
++}
++
++void
++ps5wl_radv_direct_drop(void *hold)
++{
++   struct radv_ps5_bo *bo = hold;
++   if (__atomic_sub_fetch(&bo->direct_refs, 1, __ATOMIC_ACQ_REL) != 0)
++      return;
++   if (bo->direct_release(bo->direct_handle)) {
++      radv_ps5_direct_free(bo);
++      return;
++   }
++   simple_mtx_lock(&direct_pending_lock);
++   bo->direct_next = direct_pending;
++   direct_pending = bo;
++   simple_mtx_unlock(&direct_pending_lock);
++}
++
++unsigned
++ps5wl_radv_direct_reap(void)
++{
++   unsigned retained = 0;
++   simple_mtx_lock(&direct_pending_lock);
++   struct radv_ps5_bo **link = &direct_pending;
++   while (*link) {
++      struct radv_ps5_bo *bo = *link;
++      if (bo->direct_release(bo->direct_handle)) {
++         *link = bo->direct_next;
++         radv_ps5_direct_free(bo);
++      } else {
++         retained++;
++         link = &bo->direct_next;
++      }
++   }
++   simple_mtx_unlock(&direct_pending_lock);
++   return retained;
++}
++
+ static void
+ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base)
+ {
+@@ -168,8 +248,10 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
+       p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
+    if (bo->placed)
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+-   radv_ps5_memory_free(&bo->memory);
+-   free(bo);
++   if (bo->direct_handle)
++      ps5wl_radv_direct_drop(bo);
++   else
++      radv_ps5_direct_free(bo);
+ }
+ 
+ static void *
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index a2d0183..cf0fcd3 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -113,6 +113,13 @@ struct radv_ps5_bo {
+    /* Host memory the application owns (buffer_from_ptr), which the buffer
+     * does not free. */
+    bool imported;
++
++   /* A registered BO's memory remains resident after native Vulkan destruction
++    * if the vkr resource, or an already projected guest page, still owns it. */
++   uint64_t direct_handle;
++   unsigned direct_refs;
++   bool (*direct_release)(uint64_t);
++   struct radv_ps5_bo *direct_next;
+ };
+ 
+ static inline struct radv_ps5_bo *
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -9,6 +9,9 @@
+ 		ps5wl_radv_memory_by_device;
+ 		ps5wl_radv_memory_donated;
+ 		ps5wl_radv_direct_free_total;
++		ps5wl_radv_direct_export;
++		ps5wl_radv_direct_drop;
++		ps5wl_radv_direct_reap;
+ 		ps5wl_radv_occlusion_snapshot;
+ 		ps5wl_radv_pipeline_profile;
+ 	local:
