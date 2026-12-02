@@ -1,0 +1,294 @@
+From: ps5wl contributors
+Subject: [PATCH] vkr: reuse descriptor pool wrappers and batch hash publication
+
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -8,6 +8,104 @@
+ #include "vkr_descriptor_set_gen.h"
+ 
+ static void
++vkr_descriptor_set_recycle(struct vkr_descriptor_pool *pool, struct vkr_descriptor_set *set)
++{
++   if (pool->cached_count == VKR_DESCRIPTOR_SET_CACHE) {
++      free(set);
++      return;
++   }
++
++   set->next_cached = pool->cached;
++   pool->cached = set;
++   pool->cached_count++;
++}
++
++static struct vkr_descriptor_set *
++vkr_descriptor_set_acquire(struct vkr_descriptor_pool *pool, vkr_object_id id)
++{
++   struct vkr_descriptor_set *set = pool->cached;
++   if (set) {
++      pool->cached = set->next_cached;
++      pool->cached_count--;
++      set->base.id = id;
++      return set;
++   }
++
++   return vkr_object_alloc(sizeof(*set), VK_OBJECT_TYPE_DESCRIPTOR_SET, id);
++}
++
++/* Unpublish the entire list under the table lock. Free or recycle the wrappers
++ * after unlocking; the pool itself is externally synchronized by Vulkan.
++ */
++static void
++vkr_descriptor_pool_unpublish(struct vkr_context *ctx, struct vkr_descriptor_pool *pool)
++{
++   struct list_head *sets = &pool->descriptor_sets;
++   if (list_is_empty(sets))
++      return;
++
++   mtx_lock(&ctx->object_mutex);
++   list_for_each_entry (struct vkr_descriptor_set, set, sets, base.track_head)
++      _mesa_hash_table_remove_key(ctx->object_table, &set->base.id);
++   mtx_unlock(&ctx->object_mutex);
++
++   list_for_each_entry_safe (struct vkr_descriptor_set, set, sets, base.track_head)
++      vkr_descriptor_set_recycle(pool, set);
++   list_inithead(sets);
++}
++
++void
++vkr_descriptor_pool_release(struct vkr_context *ctx, struct vkr_descriptor_pool *pool)
++{
++   vkr_descriptor_pool_unpublish(ctx, pool);
++   while (pool->cached) {
++      struct vkr_descriptor_set *set = pool->cached;
++      pool->cached = set->next_cached;
++      free(set);
++   }
++   pool->cached_count = 0;
++}
++
++/* The guest IDs remain in the reply array. Native handles go in a separate
++ * decoder-arena array and are installed before the wrappers become visible.
++ */
++static bool
++vkr_descriptor_sets_publish(struct vkr_context *ctx, struct vkr_device *dev,
++                            struct vkr_descriptor_pool *pool, uint32_t count,
++                            struct vkr_descriptor_set **sets, const VkDescriptorSet *native)
++{
++   uint32_t i = 0;
++   mtx_lock(&ctx->object_mutex);
++   for (; i < count; i++) {
++      struct vkr_descriptor_set *set = sets[i];
++      if (_mesa_hash_table_search(ctx->object_table, &set->base.id))
++         break;
++
++      set->base.handle.descriptor_set = native[i];
++      set->device = dev;
++      set->pool = pool;
++      if (!_mesa_hash_table_insert(ctx->object_table, &set->base.id, &set->base))
++         break;
++   }
++
++   if (likely(i == count)) {
++      for (i = 0; i < count; i++)
++         list_add(&sets[i]->base.track_head, &pool->descriptor_sets);
++      mtx_unlock(&ctx->object_mutex);
++      return true;
++   }
++
++   /* No other decoder has seen a partial result. The native handles belong to
++    * the pool, which will reclaim them when the fatal context is destroyed.
++    */
++   while (i)
++      _mesa_hash_table_remove_key(ctx->object_table, &sets[--i]->base.id);
++   mtx_unlock(&ctx->object_mutex);
++   vkr_context_set_fatal(ctx);
++   return false;
++}
++
++static void
+ vkr_dispatch_vkGetDescriptorSetLayoutSupport(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkGetDescriptorSetLayoutSupport *args)
+@@ -80,11 +178,19 @@
+       return;
+    }
+ 
++   struct venus_metrics *m = venus_sampled_ring();
++   const struct venus_cost_stamp total = venus_cost_begin(m);
+    vn_replace_vkResetDescriptorPool_args_handle(args);
++   struct venus_cost_stamp phase = venus_cost_begin(m);
+    args->ret = vk->ResetDescriptorPool(args->device, args->descriptorPool, args->flags);
++   venus_cost_end(m, VENUS_DESCRIPTOR_RESET_NATIVE, phase);
+ 
+-   vkr_descriptor_pool_release(ctx, pool);
+-   list_inithead(&pool->descriptor_sets);
++   if (args->ret == VK_SUCCESS) {
++      phase = venus_cost_begin(m);
++      vkr_descriptor_pool_unpublish(ctx, pool);
++      venus_cost_end(m, VENUS_DESCRIPTOR_UNPUBLISH, phase);
++   }
++   venus_cost_end(m, VENUS_DESCRIPTOR_RESET_TOTAL, total);
+ }
+ 
+ static void
+@@ -95,22 +201,58 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vkr_descriptor_pool *pool =
+       vkr_descriptor_pool_from_handle(args->pAllocateInfo->descriptorPool);
+-   struct object_array arr;
+-   VkResult result;
+-
+-   if (!pool) {
++   const uint32_t count = args->pAllocateInfo->descriptorSetCount;
++   if (!pool || !count || !args->pDescriptorSets) {
+       vkr_context_set_fatal(ctx);
+       return;
+    }
+ 
+-   result = vkr_descriptor_set_create_array(ctx, args, &arr);
+-   if (result != VK_SUCCESS) {
+-      if (!(pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))
+-         vkr_log("Warning: vkAllocateDescriptorSets failed(%u)", result);
+-      return;
++   struct venus_metrics *m = venus_sampled_ring();
++   const struct venus_cost_stamp total = venus_cost_begin(m);
++   struct venus_cost_stamp phase = venus_cost_begin(m);
++   struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)dispatch->decoder;
++   struct vkr_descriptor_set **sets = vkr_cs_decoder_alloc_temp_array(dec, sizeof(*sets), count);
++   VkDescriptorSet *native = vkr_cs_decoder_alloc_temp_array(dec, sizeof(*native), count);
++   uint32_t built = 0;
++   args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (sets && native) {
++      for (; built < count; built++) {
++         const vkr_object_id id = vkr_cs_handle_load_id(
++            (const void **)&args->pDescriptorSets[built], VK_OBJECT_TYPE_DESCRIPTOR_SET);
++         if (!id) {
++            vkr_context_set_fatal(ctx);
++            break;
++         }
++         sets[built] = vkr_descriptor_set_acquire(pool, id);
++         if (!sets[built])
++            break;
++      }
++   }
++   venus_cost_end(m, VENUS_DESCRIPTOR_WRAPPERS, phase);
++
++   if (built == count) {
++      vn_replace_vkAllocateDescriptorSets_args_handle(args);
++      phase = venus_cost_begin(m);
++      args->ret = dev->proc_table.AllocateDescriptorSets(args->device, args->pAllocateInfo, native);
++      venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_NATIVE, phase);
++      if (likely(args->ret == VK_SUCCESS)) {
++         phase = venus_cost_begin(m);
++         const bool published = vkr_descriptor_sets_publish(ctx, dev, pool, count, sets, native);
++         venus_cost_end(m, VENUS_DESCRIPTOR_PUBLISH, phase);
++         if (published) {
++            venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_TOTAL, total);
++            return;
++         }
++         args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      } else if (!(pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
++         vkr_log("Warning: vkAllocateDescriptorSets failed(%u)", args->ret);
++      }
+    }
+ 
+-   vkr_descriptor_set_add_array(ctx, dev, pool, &arr);
++   while (built)
++      vkr_descriptor_set_recycle(pool, sets[--built]);
++   memset(args->pDescriptorSets, 0, sizeof(*args->pDescriptorSets) * count);
++   venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_TOTAL, total);
+ }
+ 
+ static void
+@@ -139,10 +281,15 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   struct venus_metrics *m = venus_sampled_ring();
++   const struct venus_cost_stamp total = venus_cost_begin(m);
+    vn_replace_vkUpdateDescriptorSets_args_handle(args);
++   const struct venus_cost_stamp phase = venus_cost_begin(m);
+    vk->UpdateDescriptorSets(args->device, args->descriptorWriteCount,
+                             args->pDescriptorWrites, args->descriptorCopyCount,
+                             args->pDescriptorCopies);
++   venus_cost_end(m, VENUS_DESCRIPTOR_UPDATE_NATIVE, phase);
++   venus_cost_end(m, VENUS_DESCRIPTOR_UPDATE_TOTAL, total);
+ }
+ 
+ static void
+--- a/src/venus/vkr_descriptor_set.h
++++ b/src/venus/vkr_descriptor_set.h
+@@ -17,12 +17,17 @@
+                        VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+                        VkDescriptorSetLayout)
+ 
++/* Reuse the common reset-and-refill working set, not a pool's advertised maxSets. */
++enum { VKR_DESCRIPTOR_SET_CACHE = 32 };
++
+ struct vkr_descriptor_pool {
+    struct vkr_object base;
+ 
+    VkDescriptorPoolCreateFlags flags;
+ 
+    struct list_head descriptor_sets;
++   struct vkr_descriptor_set *cached;
++   uint32_t cached_count;
+ };
+ VKR_DEFINE_OBJECT_CAST(descriptor_pool, VK_OBJECT_TYPE_DESCRIPTOR_POOL, VkDescriptorPool)
+ 
+@@ -30,6 +35,10 @@
+    struct vkr_object base;
+ 
+    struct vkr_device *device;
++   union {
++      struct vkr_descriptor_pool *pool;
++      struct vkr_descriptor_set *next_cached;
++   };
+ };
+ VKR_DEFINE_OBJECT_CAST(descriptor_set, VK_OBJECT_TYPE_DESCRIPTOR_SET, VkDescriptorSet)
+ 
+@@ -52,10 +61,7 @@
+ void
+ vkr_context_init_descriptor_update_template_dispatch(struct vkr_context *ctx);
+ 
+-static inline void
+-vkr_descriptor_pool_release(struct vkr_context *ctx, struct vkr_descriptor_pool *pool)
+-{
+-   vkr_context_remove_objects(ctx, &pool->descriptor_sets);
+-}
++void
++vkr_descriptor_pool_release(struct vkr_context *ctx, struct vkr_descriptor_pool *pool);
+ 
+ #endif /* VKR_DESCRIPTOR_SET_H */
+--- a/src/venus/vkr_device_object.json
++++ b/src/venus/vkr_device_object.json
+@@ -87,11 +87,9 @@
+                 "vk_type": "VkDescriptorSet",
+                 "vk_enum": "VK_OBJECT_TYPE_DESCRIPTOR_SET",
+                 "generator": "pool-object",
+                 "pool_type": "descriptor_pool",
++                "custom_create": true,
+                 "create_cmd": "vkAllocateDescriptorSets",
+-                "create_info": "pAllocateInfo",
+-                "create_count": "pAllocateInfo->descriptorSetCount",
+-                "create_objs": "pDescriptorSets",
+                 "destroy_cmd": "vkFreeDescriptorSets",
+                 "destroy_pool": "descriptorPool",
+                 "destroy_count": "descriptorSetCount",
+--- a/src/venus/vkr_device_object.py
++++ b/src/venus/vkr_device_object.py
+@@ -379,10 +379,11 @@
+     '''
+     contents = ''
+ 
+-    contents += POOL_OBJECT_INIT_ARRAY_TEMPL.format(**json_obj)
+-    contents += POOL_OBJECT_CREATE_DRIVER_HANDLES_TEMPL.format(**json_obj)
+-    contents += POOL_OBJECT_CREATE_ARRAY_TEMPL.format(**json_obj)
+-    contents += POOL_OBJECT_ADD_ARRAY_TEMPL.format(**json_obj)
++    if not json_obj.get('custom_create'):
++        contents += POOL_OBJECT_INIT_ARRAY_TEMPL.format(**json_obj)
++        contents += POOL_OBJECT_CREATE_DRIVER_HANDLES_TEMPL.format(**json_obj)
++        contents += POOL_OBJECT_CREATE_ARRAY_TEMPL.format(**json_obj)
++        contents += POOL_OBJECT_ADD_ARRAY_TEMPL.format(**json_obj)
+ 
+     contents += POOL_OBJECT_DESTROY_DRIVER_HANDLES_TEMPL.format(**json_obj)
+ 

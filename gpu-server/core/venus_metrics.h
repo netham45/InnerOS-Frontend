@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stddef.h>
 
 #define VENUS_INTERVAL_NS UINT64_C(15000000000)
 
@@ -16,12 +17,21 @@ enum venus_stage {
 };
 struct venus_span { uint64_t ticks, max; uint32_t count; };
 struct venus_slow_cmd { uint64_t ticks, end; uint32_t seqno, bytes; unsigned op; };
+enum venus_cost_phase {
+    VENUS_DESCRIPTOR_ALLOC_TOTAL, VENUS_DESCRIPTOR_WRAPPERS, VENUS_DESCRIPTOR_ALLOC_NATIVE,
+    VENUS_DESCRIPTOR_PUBLISH, VENUS_DESCRIPTOR_RESET_TOTAL, VENUS_DESCRIPTOR_RESET_NATIVE,
+    VENUS_DESCRIPTOR_UNPUBLISH, VENUS_DESCRIPTOR_UPDATE_TOTAL, VENUS_DESCRIPTOR_UPDATE_NATIVE,
+    VENUS_COST_COUNT,
+};
+struct venus_cost { struct venus_span wall, cpu; };
+struct venus_cost_stamp { uint64_t wall, cpu; };
 struct venus_metrics {
     uint64_t ring_id, start_ns, start_tick, start_cpu, start_block, start_switch;
     uint32_t ctx_id, capacity, seqno, pending_bytes;
     bool cpu_valid, sched_valid, sample_batch;
     _Atomic bool *pc_in_batch;
     struct venus_span op[2][VENUS_OPCODE_COUNT + 1], stage[VENUS_STAGE_COUNT];
+    struct venus_cost cost[VENUS_COST_COUNT];
     struct venus_slow_cmd slow[2][VENUS_TOP];
     struct venus_span batch, notify;
     uint64_t bytes, top, nested;
@@ -31,6 +41,7 @@ struct venus_metrics {
 extern _Thread_local struct venus_metrics *venus_ring_metrics;
 
 uint64_t venus_mono_ns(void);
+uint64_t venus_thread_cpu_ns(void);
 void venus_profile_start(void);
 void venus_profile_stop(void);
 void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t capacity);
@@ -52,6 +63,29 @@ static inline void venus_span_add(struct venus_span *span, uint64_t elapsed)
     span->count++;
     span->ticks += elapsed;
     if (elapsed > span->max) span->max = elapsed;
+}
+
+static inline struct venus_metrics *venus_sampled_ring(void)
+{
+    struct venus_metrics *m = venus_ring_metrics;
+    return m && m->sample_batch ? m : NULL;
+}
+
+static inline struct venus_cost_stamp venus_cost_begin(const struct venus_metrics *m)
+{
+    if (!m) return (struct venus_cost_stamp){0};
+    const uint64_t cpu = venus_thread_cpu_ns();
+    return (struct venus_cost_stamp){venus_tick(), cpu};
+}
+
+static inline void venus_cost_end(struct venus_metrics *m, enum venus_cost_phase phase,
+                                  struct venus_cost_stamp begin)
+{
+    if (!m) return;
+    const uint64_t wall = venus_tick();
+    const uint64_t cpu = venus_thread_cpu_ns();
+    venus_span_add(&m->cost[phase].wall, wall - begin.wall);
+    if (begin.cpu && cpu >= begin.cpu) venus_span_add(&m->cost[phase].cpu, cpu - begin.cpu);
 }
 
 /* Record inclusive call time (may itself execute, wait or be descheduled).
