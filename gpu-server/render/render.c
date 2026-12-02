@@ -96,6 +96,12 @@ static void retire(void *opaque, uint32_t ring, uint64_t fence)
         atomic_store_explicit(&ctx->timelines[ring], (uint32_t)fence, memory_order_release);
 }
 
+static void context_lost(void *opaque)
+{
+    struct context *ctx = opaque;
+    shutdown(ctx->wire.fd, SHUT_RDWR);
+}
+
 static bool context_init(struct context *ctx, const struct render_context_op_init_request *req,
                          int fd)
 {
@@ -108,7 +114,7 @@ static bool context_init(struct context *ctx, const struct render_context_op_ini
     ctx->timeline_size = req->shmem_size;
     for (size_t i = 0; i < req->shmem_size / sizeof(*ctx->timelines); i++)
         atomic_init(&ctx->timelines[i], 0);
-    ctx->core_id = gpud_core_context_create(ctx->name, retire, ctx, false);
+    ctx->core_id = gpud_core_context_create(ctx->name, retire, context_lost, ctx, false);
     return ctx->core_id != 0;
 }
 
@@ -429,13 +435,15 @@ static void *accept_run(void *unused)
         client->wire = (struct gpud_wire){ fd, server.stream };
         atomic_init(&client->done, false);
         reap_clients(false);
-        pthread_mutex_lock(&server.lock);
-        if (!server.running || render_thread_create(&client->thread, client_run, client)) {
-            pthread_mutex_unlock(&server.lock);
+        if (render_thread_create(&client->thread, client_run, client)) {
             close(fd);
             free(client);
             continue;
         }
+        pthread_mutex_lock(&server.lock);
+        /* Shutdown may race worker creation. Publish the client for drain
+         * either way, and cancel its input if shutdown already took its snapshot. */
+        if (!server.running) shutdown(fd, SHUT_RDWR);
         client->next = server.clients;
         server.clients = client;
         pthread_mutex_unlock(&server.lock);

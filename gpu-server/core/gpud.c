@@ -38,9 +38,9 @@
 int sceKernelAvailableFlexibleMemorySize(size_t *available);
 #endif
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-/* Who holds `lock` and since when (read by the gpud watchdog when a thread stays blocked: gpud_core_lock_owner).  The owner fields have a
- * mutex of their own, taken for a few stores, never across anything that blocks. */
+/* Only the stock render control socket needs process-wide request/reply framing. */
+static pthread_mutex_t control_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Watchdog snapshot of the control-channel owner. Never held across I/O. */
 static pthread_mutex_t lock_owner_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t lock_owner_thread;
 static uint64_t lock_owner_since_ms;
@@ -52,9 +52,9 @@ static uint64_t core_now_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
-static void core_lock(const char *what)
+static void control_acquire(const char *what)
 {
-    pthread_mutex_lock(&lock);
+    pthread_mutex_lock(&control_lock);
     const uint64_t now = core_now_ms();
     pthread_mutex_lock(&lock_owner_mu);
     lock_owner_thread = pthread_self();
@@ -63,12 +63,12 @@ static void core_lock(const char *what)
     lock_owned = true;
     pthread_mutex_unlock(&lock_owner_mu);
 }
-static void core_unlock(void)
+static void control_release(void)
 {
     pthread_mutex_lock(&lock_owner_mu);
     lock_owned = false;
     pthread_mutex_unlock(&lock_owner_mu);
-    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&control_lock);
 }
 bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what)
 {
@@ -98,19 +98,29 @@ struct fence { uint32_t ring, seqno; uint64_t id; struct fence *next; };
 struct context {
     uint32_t id;
     int sock, wake_r, stop_w, stop_r;
+    pthread_mutex_t io_lock; /* This context's protocol stream and resource list. */
+    pthread_mutex_t fence_lock; /* Timeline queue and callback registration. */
     atomic_uint *timeline;
     uint32_t next_seqno[RING_COUNT];
     struct fence *fences, **fences_tail;
     struct resource *resources;
-    unsigned callbacks;
+    unsigned users; /* Registry pins, independent of the fence thread's join. */
     pthread_t thread;
-    bool lost;
+#ifndef PS5WL_PS5
+    int test_retire_gate;
+#endif
+    atomic_bool lost;
+    atomic_bool closing;
     bool direct;
-    gpud_retire_fn retire; void *opaque;
+    gpud_retire_fn retire;
+    gpud_context_lost_fn on_lost;
+    void *opaque;
     struct context *next;
 };
-static pthread_mutex_t cb_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t callbacks_idle = PTHREAD_COND_INITIALIZER;
+/* Namespace, context admission and lookup pins only. Never wait for context
+ * I/O, callbacks or native teardown while holding the registry mutex. */
+static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t registry_idle = PTHREAD_COND_INITIALIZER;
 static struct context *contexts;
 static uint32_t next_id = 1;
 static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs stay above virgl's guest-owned low-half IDs. */
@@ -255,34 +265,35 @@ size_t gpud_core_capset(void *data) { return vkr_get_capset(data, 0); }
 /* ---- fence retirement: one thread per context ---- */
 static void retire_one(struct context *c, struct fence *f)
 {
-    gpud_retire_fn fn = NULL;
-    void *opaque = NULL;
-    pthread_mutex_lock(&cb_lock);
-    fn = c->retire; opaque = c->opaque;
-    if (fn) c->callbacks++;
-    pthread_mutex_unlock(&cb_lock);
-    if (fn) {
-        fn(opaque, f->ring, f->id);
-        pthread_mutex_lock(&cb_lock);
-        c->callbacks--;
-        pthread_cond_broadcast(&callbacks_idle);
-        pthread_mutex_unlock(&cb_lock);
+#ifndef PS5WL_PS5
+    if (c->test_retire_gate >= 0) {
+        struct pollfd wait[] = { { c->test_retire_gate, POLLIN, 0 }, { c->stop_r, POLLIN, 0 } };
+        int ready;
+        do { ready = poll(wait, 2, -1); } while (ready < 0 && errno == EINTR);
+        c->test_retire_gate = -1; /* the inherited fixture FD is owned by the test */
+        if (ready < 0 || wait[1].revents) return;
     }
+#endif
+    pthread_mutex_lock(&c->fence_lock);
+    gpud_retire_fn fn = c->retire;
+    void *opaque = c->opaque;
+    pthread_mutex_unlock(&c->fence_lock);
+    if (fn) fn(opaque, f->ring, f->id);
 }
-/* Retires every queued fence whose ring reached its sequence number (all of them when `all`). */
-static void retire_ready(struct context *c, bool all)
+/* A closed render socket isn't proof that any unreported point executed. */
+static void retire_ready(struct context *c)
 {
     for (;;) {
         struct fence *f, **p;
-        pthread_mutex_lock(&cb_lock);
+        pthread_mutex_lock(&c->fence_lock);
         for (p = &c->fences; (f = *p); p = &f->next) {
-            if (all || (uint32_t)(atomic_load(&c->timeline[f->ring]) - f->seqno) < INT32_MAX) {
+            if ((uint32_t)(atomic_load(&c->timeline[f->ring]) - f->seqno) < INT32_MAX) {
                 *p = f->next;
                 if (!f->next) c->fences_tail = p;
                 break;
             }
         }
-        pthread_mutex_unlock(&cb_lock);
+        pthread_mutex_unlock(&c->fence_lock);
         if (!f) return;
         retire_one(c, f);
         free(f);
@@ -294,20 +305,25 @@ static void *fence_thread(void *arg)
     for (;;) {
         /* The context socket carries CREATE_RESOURCE replies (read by gpud_core_blob): watch it for hang-up only, never read it here. */
         struct pollfd fds[3] = { { c->wake_r, POLLIN, 0 }, { c->sock, 0, 0 }, { c->stop_r, POLLIN, 0 } };
-        if (poll(fds, 3, -1) < 0) { if (errno == EINTR) continue; break; }
-        if (fds[2].revents) break;
+        int rc = poll(fds, 3, -1);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc >= 0 && fds[2].revents) return NULL;
+        if (rc < 0) break;
         if (fds[0].revents & POLLIN) {
             char drain[64];
             while (read(c->wake_r, drain, sizeof(drain)) > 0) {}
         }
-        retire_ready(c, false);
-        if (fds[1].revents & (POLLHUP | POLLERR)) {
-            if (!atomic_load(&stopping)) gpud_note("venus context %u lost: render server closed its socket", c->id);
-            c->lost = true;
-            retire_ready(c, true);
-            break;
-        }
+        retire_ready(c);
+        if (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) break;
     }
+    if (!atomic_load(&stopping) && !atomic_load(&c->closing))
+        gpud_note("venus context %u lost: render socket or fence watch closed", c->id);
+    pthread_mutex_lock(&c->fence_lock);
+    atomic_store(&c->lost, true);
+    gpud_context_lost_fn fn = c->on_lost;
+    void *opaque = c->opaque;
+    pthread_mutex_unlock(&c->fence_lock);
+    if (fn) fn(opaque);
     return NULL;
 }
 
@@ -343,27 +359,70 @@ static bool render_server_start(void)
     gpud_note("venus render server started (stock render_server_main on a thread, worker=thread)");
     return true;
 }
+
+/* DESTROY has no reply. A failing create that already received a context FD
+ * still owes the server removal of its context ID. */
+static void render_context_remove(uint32_t id)
+{
+    const struct render_client_op_destroy_context_request req = {
+        .header.op = RENDER_CLIENT_OP_DESTROY_CONTEXT, .ctx_id = id,
+    };
+    control_acquire("destroy_context_control");
+    if (control_fd >= 0 && !sock_send(control_fd, &req, sizeof(req), NULL, 0))
+        shutdown(control_fd, SHUT_RDWR);
+    control_release();
+}
+
 static void render_server_stop(void)
 {
-    if (control_fd >= 0) { close(control_fd); control_fd = -1; }   /* the client's EOF ends the server loop */
+    control_acquire("close_control");
+    if (control_fd >= 0) { close(control_fd); control_fd = -1; }   /* EOF ends the server loop */
+    control_release();
     if (server_running) { pthread_join(server_thread, NULL); server_running = false; }
 }
 
-uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opaque, bool direct)
+uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
+                                  gpud_context_lost_fn lost, void *opaque, bool direct)
 {
     struct context *c = calloc(1, sizeof(*c));
     if (!c || !fn || atomic_load(&stopping)) { free(c); return 0; }
+    if (pthread_mutex_init(&c->io_lock, NULL)) { free(c); return 0; }
+    if (pthread_mutex_init(&c->fence_lock, NULL)) {
+        pthread_mutex_destroy(&c->io_lock);
+        free(c);
+        return 0;
+    }
+    atomic_init(&c->lost, false);
+    atomic_init(&c->closing, false);
     c->sock = c->wake_r = c->stop_w = c->stop_r = -1;
     c->direct = direct;
+#ifndef PS5WL_PS5
+    c->test_retire_gate = -1;
+    const char *test_gate = getenv("GPUD_HOST_TEST_VENUS_RETIRE_GATE");
+    if (test_gate && !strcmp(name, "idle-test-producer")) c->test_retire_gate = atoi(test_gate);
+#endif
     int wake[2] = { -1, -1 }, stop[2] = { -1, -1 }, shm = -1, ctx_fd = -1;
-    core_lock("context_create");
-    if (!started || atomic_load(&stopping) || context_count >= max_contexts || !next_id || control_fd < 0) goto fail;
-    c->id = next_id++;
+    bool watcher_started = false;
+    pthread_mutex_lock(&registry_lock);
+    if (started && !atomic_load(&stopping) && context_count < max_contexts && next_id) {
+        c->id = next_id++;
+        context_count++;
+    }
+    pthread_mutex_unlock(&registry_lock);
+    if (!c->id) goto fail;
     struct render_client_op_create_context_request req = { .header.op = RENDER_CLIENT_OP_CREATE_CONTEXT, .ctx_id = c->id };
     strncpy(req.ctx_name, name, sizeof(req.ctx_name) - 1);
     struct render_client_op_create_context_reply reply;
-    if (!sock_send(control_fd, &req, sizeof(req), NULL, 0) || !sock_recv(control_fd, &reply, sizeof(reply), &ctx_fd) ||
-        !reply.ok || ctx_fd < 0) { gpud_note("venus context create refused by the render server name=%.31s", name); goto fail; }
+    control_acquire("create_context_control");
+    bool received = control_fd >= 0 &&
+        sock_send(control_fd, &req, sizeof(req), NULL, 0) &&
+        sock_recv(control_fd, &reply, sizeof(reply), &ctx_fd);
+    if (!received && control_fd >= 0) shutdown(control_fd, SHUT_RDWR);
+    control_release();
+    if (!received || !reply.ok || ctx_fd < 0) {
+        gpud_note("venus context create refused by the render server name=%.31s", name);
+        goto fail;
+    }
     c->sock = ctx_fd; ctx_fd = -1;
     const size_t timeline_bytes = sizeof(atomic_uint) * RING_COUNT;
     shm = os_create_anonymous_file(timeline_bytes, "venus-timeline");
@@ -386,18 +445,39 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opa
     if (!sock_send(c->sock, &init, sizeof(init), init_fds, 2)) goto fail;
     close(shm); shm = -1;
     close(wake[1]); wake[1] = -1;                       /* the server holds the write end */
-    c->retire = fn; c->opaque = opaque;
+    c->retire = fn;
+    c->on_lost = lost;
+    c->opaque = opaque;
     c->fences_tail = &c->fences;
     if (pthread_create(&c->thread, NULL, fence_thread, c)) { c->retire = NULL; goto fail; }
-    pthread_mutex_lock(&cb_lock);
-    c->next = contexts; contexts = c;
-    pthread_mutex_unlock(&cb_lock);
-    context_count++;
-    gpud_note("venus context created id=%u name=%.160s contexts=%u", c->id, name, context_count);
-    core_unlock();
-    return c->id;
+    watcher_started = true;
+    pthread_mutex_lock(&registry_lock);
+    if (atomic_load(&stopping)) {
+        pthread_mutex_unlock(&registry_lock);
+        goto fail;
+    }
+    c->next = contexts;
+    contexts = c;
+    unsigned count = context_count;
+    uint32_t id = c->id;
+    pthread_mutex_unlock(&registry_lock);
+    gpud_note("venus context created id=%u name=%.160s contexts=%u", id, name, count);
+    return id;
 fail:
-    if (c->sock >= 0) close(c->sock);
+    if (watcher_started) {
+        pthread_mutex_lock(&c->fence_lock);
+        c->retire = NULL;
+        c->on_lost = NULL;
+        pthread_mutex_unlock(&c->fence_lock);
+        shutdown(c->sock, SHUT_RDWR);
+        ssize_t n;
+        do { n = write(c->stop_w, "x", 1); } while (n < 0 && errno == EINTR);
+        pthread_join(c->thread, NULL);
+    }
+    if (c->sock >= 0) {
+        close(c->sock);
+        render_context_remove(c->id);
+    }
     if (c->timeline) munmap((void *)c->timeline, sizeof(atomic_uint) * RING_COUNT);
     if (c->wake_r >= 0) close(c->wake_r);
     if (c->stop_r >= 0) close(c->stop_r);
@@ -405,82 +485,132 @@ fail:
     for (int i = 0; i < 2; i++) { if (wake[i] >= 0) close(wake[i]); if (stop[i] >= 0) close(stop[i]); }
     if (shm >= 0) close(shm);
     if (ctx_fd >= 0) close(ctx_fd);
-    core_unlock(); free(c); return 0;
+    if (c->id) {
+        pthread_mutex_lock(&registry_lock);
+        context_count--;
+        pthread_mutex_unlock(&registry_lock);
+    }
+    pthread_mutex_destroy(&c->fence_lock);
+    pthread_mutex_destroy(&c->io_lock);
+    free(c);
+    return 0;
 }
 void gpud_core_context_destroy(uint32_t id)
 {
-    core_lock("context_destroy");
-    pthread_mutex_lock(&cb_lock);
+    pthread_mutex_lock(&registry_lock);
     struct context **p = &contexts;
     while (*p && (*p)->id != id) p = &(*p)->next;
     struct context *c = *p;
-    if (c) {
-        *p = c->next;
-        c->retire = NULL; c->opaque = NULL;
-        while (c->callbacks) pthread_cond_wait(&callbacks_idle, &cb_lock);
-    }
-    pthread_mutex_unlock(&cb_lock);
-    if (!c) { core_unlock(); return; }
-    if (control_fd >= 0) {
-        const struct render_client_op_destroy_context_request req = { .header.op = RENDER_CLIENT_OP_DESTROY_CONTEXT, .ctx_id = id };
-        (void)sock_send(control_fd, &req, sizeof(req), NULL, 0);
-    }
-    (void)!write(c->stop_w, "x", 1);
+    if (!c) { pthread_mutex_unlock(&registry_lock); return; }
+    *p = c->next;
+    atomic_store(&c->closing, true);
+    pthread_mutex_unlock(&registry_lock);
+
+    pthread_mutex_lock(&c->fence_lock);
+    c->retire = NULL;
+    c->on_lost = NULL;
+    pthread_mutex_unlock(&c->fence_lock);
+    /* Cancel blocked I/O on the detached generation, then drain its pins and
+     * callback owner. A callback that already took a snapshot finishes at join. */
+    shutdown(c->sock, SHUT_RDWR);
+    ssize_t n;
+    do { n = write(c->stop_w, "x", 1); } while (n < 0 && errno == EINTR);
+    pthread_mutex_lock(&registry_lock);
+    while (c->users) pthread_cond_wait(&registry_idle, &registry_lock);
+    pthread_mutex_unlock(&registry_lock);
     pthread_join(c->thread, NULL);
+    render_context_remove(id);
     unsigned resources = 0;
     while (c->resources) { struct resource *r = c->resources; c->resources = r->next; drop_resource(r); resources++; }
     while (c->fences) { struct fence *f = c->fences; c->fences = f->next; free(f); }
     close(c->sock); close(c->wake_r); close(c->stop_r); close(c->stop_w);
     munmap((void *)c->timeline, sizeof(atomic_uint) * RING_COUNT);
+    pthread_mutex_destroy(&c->fence_lock);
+    pthread_mutex_destroy(&c->io_lock);
     free(c);
-    context_count--;
-    gpud_note("venus context destroyed id=%u resources_released=%u contexts=%u", id, resources, context_count);
-    core_unlock();
+    pthread_mutex_lock(&registry_lock);
+    unsigned count = --context_count;
+    pthread_mutex_unlock(&registry_lock);
+    gpud_note("venus context destroyed id=%u resources_released=%u contexts=%u", id, resources, count);
     venus_blob_flush(VENUS_BLOB_CORE, id);
 }
-static struct context *find_context(uint32_t id)
+/* Pin before taking the socket lane. No lock nesting between it and lookup. */
+static struct context *context_acquire(uint32_t id)
 {
+    pthread_mutex_lock(&registry_lock);
     struct context *c = contexts;
     while (c && c->id != id) c = c->next;
+    if (c) c->users++;
+    pthread_mutex_unlock(&registry_lock);
+    if (c) pthread_mutex_lock(&c->io_lock);
     return c;
+}
+
+static void context_release(struct context *c)
+{
+    if (!c) return;
+    pthread_mutex_unlock(&c->io_lock);
+    pthread_mutex_lock(&registry_lock);
+    if (!--c->users && atomic_load(&c->closing)) pthread_cond_broadcast(&registry_idle);
+    pthread_mutex_unlock(&registry_lock);
+}
+
+static bool context_live(struct context *c)
+{
+    return c && !atomic_load(&c->closing) && !atomic_load(&c->lost);
+}
+
+static void context_disconnect(struct context *c)
+{
+    atomic_store(&c->lost, true);
+    shutdown(c->sock, SHUT_RDWR);
 }
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t size)
 {
     if (atomic_load(&stopping) || !size) return false;
-    core_lock("submit_cmd");
-    struct context *c = find_context(ctx);
-    bool ok = c && !c->lost;
+    struct context *c = context_acquire(ctx);
+    bool ok = context_live(c);
     if (ok) {
         struct render_context_op_submit_cmd_request req = { .header.op = RENDER_CONTEXT_OP_SUBMIT_CMD, .size = size };
         const size_t inlined = size < sizeof(req.cmd) ? size : sizeof(req.cmd);
         memcpy(req.cmd, data, inlined);
         ok = sock_send(c->sock, &req, sizeof(req), NULL, 0) &&
              (size <= inlined || sock_send(c->sock, (const char *)data + inlined, size - inlined, NULL, 0));
+        if (!ok) context_disconnect(c);
     }
-    core_unlock(); return ok;
+    context_release(c);
+    return ok;
 }
 bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence)
 {
     if (atomic_load(&stopping) || ring >= RING_COUNT || (flags & ~1u)) return false;
-    core_lock("submit_fence");
-    struct context *c = find_context(ctx);
+    struct context *c = context_acquire(ctx);
     bool ok = false;
-    if (c && !c->lost) {
+    if (context_live(c)) {
         struct fence *f = malloc(sizeof(*f));
         if (f) {
             f->ring = ring; f->seqno = ++c->next_seqno[ring]; f->id = fence; f->next = NULL;
             const struct render_context_op_submit_fence_request req = {
                 .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE, .flags = flags, .ring_index = ring, .seqno = f->seqno,
             };
-            pthread_mutex_lock(&cb_lock);
-            *c->fences_tail = f; c->fences_tail = &f->next;
-            pthread_mutex_unlock(&cb_lock);
-            ok = sock_send(c->sock, &req, sizeof(req), NULL, 0);
-            if (!ok) { c->lost = true; retire_ready(c, true); }
-            else if (!atomic_exchange(&first_fence, true)) gpud_note("venus first fence ctx=%u ring=%u", ctx, ring);
+            pthread_mutex_lock(&c->fence_lock);
+            bool queued = context_live(c);
+            if (queued) {
+                *c->fences_tail = f; c->fences_tail = &f->next;
+            }
+            pthread_mutex_unlock(&c->fence_lock);
+            if (!queued) {
+                free(f);
+            } else {
+                ok = sock_send(c->sock, &req, sizeof(req), NULL, 0);
+                if (!ok) context_disconnect(c);
+                else if (!atomic_exchange(&first_fence, true))
+                    gpud_note("venus first fence ctx=%u ring=%u", ctx, ring);
+            }
         }
     }
-    core_unlock(); return ok;
+    context_release(c);
+    return ok;
 }
 /* Flexible (SHM/anonymous) bytes this process can still map; Venus host-visible blobs are RADV SHM mappings charged to it. */
 static long long flexible_available(void)
@@ -513,15 +643,14 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
     int fd = -1;
     uint64_t phases[VENUS_BLOB_PHASE_COUNT] = {0};
     const uint64_t begin = venus_tick();
-    core_lock("blob");
+    struct context *c = context_acquire(ctx);
     const uint64_t locked = venus_tick();
     uint64_t phase_start = locked;
     phases[VENUS_BLOB_LOCK] = locked - begin;
-    struct context *c = find_context(ctx);
     struct resource *entry = c ? c->resources : NULL;
     while (entry && entry->id != res) entry = entry->next;
     bool ok = false;
-    if (!c || entry || c->lost || atomic_load(&stopping)) goto out;
+    if (!context_live(c) || entry || atomic_load(&stopping)) goto out;
     failure = "resource-record";
     entry = calloc(1, sizeof(*entry));
     if (!entry) goto out;
@@ -542,7 +671,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
     if (sent) phases[VENUS_BLOB_RECV_OR_REPLY] = next - phase_start;
     phase_start = next;
     if (!received) {
-        c->lost = true;
+        context_disconnect(c);
     } else if (reply.fd_type == VIRGL_RESOURCE_FD_INVALID) {
         /* refused: vkr logged why */
     } else if (!(fd >= 0 && (reply.fd_type == VIRGL_RESOURCE_FD_SHM ||
@@ -563,14 +692,12 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         entry->direct = out->handle != 0;
         entry->backing_bytes = size;
         atomic_fetch_add_explicit(&venus_backing[entry->direct], size, memory_order_relaxed);
-        pthread_mutex_lock(&cb_lock);
         entry->next = c->resources; c->resources = entry;
-        pthread_mutex_unlock(&cb_lock);
         if (!atomic_exchange(&first_blob, true)) gpud_note("venus first blob ctx=%u res=%u blob_id=%llu size=%llu flags=0x%x", ctx, res, (unsigned long long)blob, (unsigned long long)size, flags);
     }
     if (!ok) { if (fd >= 0) close(fd); fd = -1; free(entry); }
 out:
-    core_unlock();
+    context_release(c);
     const uint64_t end = venus_tick();
     if (phases[VENUS_BLOB_CREATE_OR_SEND])
         phases[VENUS_BLOB_REGISTER] = end - phase_start;
@@ -589,10 +716,9 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     if (fd < 0) return EINVAL;
     if (!res || !size || size > SIZE_MAX) { close(fd); return EINVAL; }
     int error = ENOENT;
-    core_lock("import");
-    struct context *c = find_context(ctx);
+    struct context *c = context_acquire(ctx);
     if (atomic_load(&stopping)) { error = EBUSY; goto out; }
-    if (!c || c->lost) goto out;
+    if (!context_live(c)) goto out;
     struct resource *entry = c->resources;
     while (entry && entry->id != res) entry = entry->next;
     if (entry) { error = EEXIST; goto out; }
@@ -601,35 +727,36 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     const struct render_context_op_import_resource_request req = {
         .header.op = RENDER_CONTEXT_OP_IMPORT_RESOURCE, .res_id = res, .fd_type = VIRGL_RESOURCE_FD_SHM, .size = size,
     };
-    if (!sock_send(c->sock, &req, sizeof(req), &fd, 1)) { free(entry); c->lost = true; error = EINVAL; goto out; }
+    if (!sock_send(c->sock, &req, sizeof(req), &fd, 1)) {
+        free(entry);
+        context_disconnect(c);
+        error = EINVAL;
+        goto out;
+    }
     entry->id = res;
-    pthread_mutex_lock(&cb_lock);
     entry->next = c->resources; c->resources = entry;
-    pthread_mutex_unlock(&cb_lock);
     error = 0;
 out:
-    core_unlock();
+    context_release(c);
     close(fd);                                            /* the server holds its own copy */
     return error;
 }
 bool gpud_core_unref(uint32_t ctx, uint32_t res)
 {
-    core_lock("unref");
-    if (gpud_is_wedged()) { core_unlock(); return true; }
-    struct context *c = find_context(ctx);
-    pthread_mutex_lock(&cb_lock);
-    struct resource **p = c ? &c->resources : NULL;
-    while (p && *p && (*p)->id != res) p = &(*p)->next;
-    struct resource *entry = p ? *p : NULL;
+    if (gpud_is_wedged()) return true;
+    struct context *c = context_acquire(ctx);
+    if (!c || atomic_load(&c->closing)) { context_release(c); return false; }
+    struct resource **p = &c->resources;
+    while (*p && (*p)->id != res) p = &(*p)->next;
+    struct resource *entry = *p;
     if (entry) *p = entry->next;
-    pthread_mutex_unlock(&cb_lock);
-    if (entry && !c->lost) {
+    if (entry && context_live(c)) {
         const struct render_context_op_destroy_resource_request req = { .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE, .res_id = res };
-        (void)sock_send(c->sock, &req, sizeof(req), NULL, 0);
+        if (!sock_send(c->sock, &req, sizeof(req), NULL, 0)) context_disconnect(c);
     }
     const bool found = entry != NULL;
     drop_resource(entry);
-    core_unlock();
+    context_release(c);
     return found;
 }
 
@@ -678,7 +805,9 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     }
     if (!render_server_start()) { render_server_stop(); return -ENODEV; }
     venus_profile_start();
+    pthread_mutex_lock(&registry_lock);
     started = true;
+    pthread_mutex_unlock(&registry_lock);
     const char *path = config->vtest_path;
     if (!path) path = getenv("VTEST_SOCKET_NAME");
     if (!path) path = PS5WL_GPUD_VTEST_PATH;
@@ -724,7 +853,9 @@ int ps5wl_gpud_stop(unsigned drain_ms)
     }
     if (direct_reap) direct_reap();
     venus_profile_stop();
+    pthread_mutex_lock(&registry_lock);
     started = false;
+    pthread_mutex_unlock(&registry_lock);
     gpud_note("HALT: gpud stopped");
     return 0;
 }

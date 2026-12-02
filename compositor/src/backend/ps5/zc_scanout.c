@@ -407,6 +407,9 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
     int error = 0;
     image->buffer = ps5_zc_buffer_create(image->handle, raw->data, DESC_WORDS,
         width, height, &error);
+    /* Unlike host-memory linux-dmabuf commits, this private protocol already
+     * supplies producer-visible presents. Import only acquires a generation
+     * ticket here; frame sampling and release are ordered by present/done. */
     if (!image->buffer) { image_fail(image, error ? (uint32_t)error : EPROTO); return; }
     owner->imported++;
     image->texture = wlr_texture_from_buffer(owner->renderer, image->buffer);

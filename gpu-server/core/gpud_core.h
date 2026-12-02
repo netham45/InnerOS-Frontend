@@ -4,12 +4,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-/* Callbacks run on vkr queue threads, including during context destruction. */
+/* Callbacks run on the context's fence watcher without bridge locks.
+ * Destroy detaches the generation and joins any callback already in flight. */
 typedef void (*gpud_retire_fn)(void *, uint32_t ring, uint64_t fence);
+typedef void (*gpud_context_lost_fn)(void *);
 size_t gpud_core_capset(void *data);
-uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn, void *opaque, bool direct);
+uint32_t gpud_core_context_create(const char *name, gpud_retire_fn retire,
+                                  gpud_context_lost_fn lost, void *opaque, bool direct);
 void gpud_core_context_destroy(uint32_t ctx);
-/* The thread holding the Venus core lock (vkr submits, fences, blobs, imports run under it), since when (CLOCK_MONOTONIC ms) and in which call; false when free. */
+/* The owner and age of the stock render control socket's framing lock. */
 bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what);
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t bytes);
 bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence);

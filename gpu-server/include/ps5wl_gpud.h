@@ -110,9 +110,17 @@ int ps5wl_gpud_require_virgl(void);
 int ps5wl_gpud_stop(unsigned drain_ms);
 /* S2 (linux-dmabuf over shared memory): returns once the GPU work that every connection holding the shared-memory object `fd` (its creator and the importers,
  * resolved by object identity) had submitted BEFORE this call has retired, so the pages are final for what was drawn so far.  0 = idle, or `fd` is not a resource of
- * this server (nothing to wait for); -ETIMEDOUT after timeout_ms; -EBADF.  Never waits for work submitted afterwards.  Call from the compositor thread before it reads
- * the buffer the guest committed. */
+ * this server (nothing to wait for); -ETIMEDOUT after timeout_ms; -EBADF. Never waits for work submitted afterwards.
+ * Diagnostic callers only: the Wayland thread uses the event-driven API below. */
 int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms);
+/* Check the Venus backing's currently submitted, fenced producer prefix.
+ * Returns 0 if ready (also for an unrelated FD), negative errno on refusal,
+ * or 1 with a watch and a caller-owned event FD. A byte of value 1 means
+ * ready; EOF without that byte means the producer was lost. Cancel the
+ * watch and close the FD exactly once after the event or on abandonment. */
+struct ps5wl_gpud_idle_watch;
+int ps5wl_gpud_resource_ready_v1(int fd, struct ps5wl_gpud_idle_watch **watch, int *event_fd);
+void ps5wl_gpud_resource_ready_cancel_v1(struct ps5wl_gpud_idle_watch *watch);
 #ifdef __cplusplus
 }
 #endif

@@ -395,14 +395,20 @@ static void gpud_submit_pc_end(struct gpud_submit_pc_slot *slot,
 #define MAX_WORDS (4u * 1024u * 1024u)
 struct sync { uint64_t value; bool live; };
 struct point { uint32_t id; uint64_t value; };
-struct pending { struct pending *next; uint64_t fence, submitted_ms;
+struct pending { struct pending *next, *newer; uint64_t fence, submitted_ms;
 #if PS5WL_GPUD_PHASE_HIST
     uint64_t submitted_ns;
 #endif
     uint32_t ring; unsigned count; struct point points[]; };
 struct waiting { struct waiting *next; int readfd, writefd; uint64_t deadline, capture_slot; bool any; unsigned count; struct point points[]; };
 /* The shared-memory object behind a resource of this connection (an own blob or an import), by identity: the compositor resolves a linux-dmabuf descriptor with it (S2). */
-struct owned { struct owned *next; uint32_t id; dev_t dev; ino_t ino; };
+struct owned {
+    struct owned *next, *indexed_next, **indexed_link;
+    struct client *client;
+    uint32_t id;
+    dev_t dev;
+    ino_t ino;
+};
 #ifdef PS5WL_GPUD
 struct virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
@@ -486,6 +492,10 @@ struct client {
     pthread_mutex_t mutex;
     struct sync syncs[LIMIT];
     struct pending *pending;
+    struct pending *venus_oldest;             /* guarded by c->mutex */
+    uint64_t idle_oldest, idle_newest;         /* guarded by idle_lock */
+    struct idle_dep *idle_watches;            /* only watchers of this producer */
+    bool idle_lost;                         /* reject new watches on unresolved loss */
     struct waiting *waiting;
     struct owned *owned;                       /* guarded by c->mutex */
 #ifdef PS5WL_GPUD
@@ -505,6 +515,85 @@ struct client {
 #endif
 };
 static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Backing identity, producer watermarks and only the actively armed waits.
+ * Called below a client mutex, never takes one, and covers no rendering or I/O. */
+static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct owned *idle_index[256];
+struct idle_dep {
+    struct idle_dep *next, **link;
+    struct client *client;
+    struct ps5wl_gpud_idle_watch *watch;
+    uint64_t through;
+};
+struct ps5wl_gpud_idle_watch {
+    int tx;
+    unsigned slots, remaining;
+    struct idle_dep deps[MAX_CLIENTS];
+};
+struct idle_notice { int fd; bool ready; };
+static unsigned idle_watch_count;
+
+static struct owned **idle_bucket(dev_t dev, ino_t ino)
+{
+    uint64_t key = (uint64_t)dev ^ (uint64_t)ino;
+    key = (key ^ (key >> 32)) * UINT64_C(0x9e3779b97f4a7c15);
+    return &idle_index[key >> 56];
+}
+
+/* Called with idle_lock; the watch's owner may cancel as soon as we unlock. */
+static void idle_unlink(struct idle_dep *dep)
+{
+    if (!dep->link) return;
+    *dep->link = dep->next;
+    if (dep->next) dep->next->link = dep->link;
+    dep->link = NULL;
+    dep->watch->remaining--;
+}
+
+static void idle_unlink_all(struct ps5wl_gpud_idle_watch *w)
+{
+    for (unsigned i = 0; w->remaining && i < w->slots; i++)
+        idle_unlink(&w->deps[i]);
+}
+
+/* A detached watch transfers its socket to the notifier. The compositor can
+ * cancel and free the watch immediately without racing the notification. */
+static unsigned idle_update(struct client *c, bool closing, struct idle_notice *notify)
+{
+    unsigned n = 0;
+    pthread_mutex_lock(&idle_lock);
+    c->idle_oldest = c->venus_oldest ? c->venus_oldest->fence : 0;
+    c->idle_newest = c->pending ? c->pending->fence : 0;
+    if (closing) c->idle_lost = true;
+    for (struct idle_dep *dep = c->idle_watches, *next; dep; dep = next) {
+        next = dep->next;
+        bool ready = !c->idle_oldest || c->idle_oldest > dep->through;
+        if (!ready && !closing) continue;
+        struct ps5wl_gpud_idle_watch *w = dep->watch;
+        if (ready) idle_unlink(dep);
+        else idle_unlink_all(w);
+        if (!w->remaining) {
+            notify[n++] = (struct idle_notice){w->tx, ready};
+            w->tx = -1;
+        }
+    }
+    pthread_mutex_unlock(&idle_lock);
+    return n;
+}
+
+static void idle_notify(const struct idle_notice *notices, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        int fd = notices[i].fd;
+        if (notices[i].ready) {
+            const char ready = 1;
+            ssize_t written;
+            do { written = send(fd, &ready, 1, MSG_DONTWAIT | MSG_NOSIGNAL); }
+            while (written < 0 && errno == EINTR);
+        }
+        close(fd); /* EOF without the ready byte means failure. */
+    }
+}
 static pthread_cond_t clients_cond = PTHREAD_COND_INITIALIZER;
 static struct client *clients;
 static int listener = -1;
@@ -2262,6 +2351,8 @@ static void retire(void *opaque, uint32_t ring, uint64_t fence)
     sync_trace_verbose("retire ctx=%u ring=%u fence=%llu", ((struct client *)opaque)->ctx,
                ring, (unsigned long long)fence);
     struct client *c = opaque;
+    unsigned idle_count = 0;
+    struct idle_notice idle_notices[MAX_CLIENTS];
     pthread_mutex_lock(&c->mutex);
     struct pending **p = &c->pending;
     while (*p && (*p)->fence != fence) p = &(*p)->next;
@@ -2271,10 +2362,29 @@ static void retire(void *opaque, uint32_t ring, uint64_t fence)
             struct sync *s = &c->syncs[b->points[i].id];
             if (s->value < b->points[i].value) s->value = b->points[i].value;
         }
-        *p = b->next; free(b); c->pending_count--;
+        *p = b->next;
+        if (b->next) b->next->newer = b->newer;
+        else c->venus_oldest = b->newer;
+        const bool advance = !b->next;
+        free(b);
+        c->pending_count--;
+        if (advance) idle_count = idle_update(c, false, idle_notices);
         check_waits(c);
     }
     pthread_mutex_unlock(&c->mutex);
+    idle_notify(idle_notices, idle_count);
+}
+
+static void venus_context_lost(void *opaque)
+{
+    struct client *c = opaque;
+    /* Do not wait for control-channel DESTROY to fail the affected watches. */
+    struct idle_notice notices[MAX_CLIENTS];
+    pthread_mutex_lock(&c->mutex);
+    unsigned count = idle_update(c, true, notices);
+    pthread_mutex_unlock(&c->mutex);
+    idle_notify(notices, count);
+    shutdown(c->fd, SHUT_RDWR);
 }
 #ifdef PS5WL_GPUD
 static uint32_t virgl_id_hash(const void *key)
@@ -4426,6 +4536,33 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
         uint32_t *b = &p[1 + i * 8];
         if (b[0] != VCMD_SUBMIT_CMD2_FLAG_RING_IDX || b[5] >= 64 || b[6] || b[7] ||
             b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 || b[4] > LIMIT) return false;
+        uint64_t fence = 0;
+        if (b[4]) {
+            struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
+            if (!pending) return false;
+            pthread_mutex_lock(&c->mutex);
+            bool ok = c->pending_count < LIMIT && c->fence != UINT64_MAX;
+            pending->count = b[4];
+            for (unsigned j = 0; j < b[4]; j++) {
+                uint32_t *s = &p[b[3] + j * 3];
+                if (!valid_sync(c, s[0])) { ok = false; break; }
+                pending->points[j] = (struct point){ s[0], u64(&s[1]) };
+            }
+            if (ok) {
+                fence = pending->fence = ++c->fence;
+                pending->next = c->pending;
+                if (c->pending) c->pending->newer = pending;
+                else c->venus_oldest = pending;
+                c->pending = pending;
+                c->pending_count++;
+                pthread_mutex_lock(&idle_lock);
+                c->idle_oldest = c->venus_oldest->fence;
+                c->idle_newest = fence;
+                pthread_mutex_unlock(&idle_lock);
+            }
+            pthread_mutex_unlock(&c->mutex);
+            if (!ok) { free(pending); return false; }
+        }
         if (b[2]) {
 #if PS5WL_GPUD_SLOW_REQUEST
             slow_stage_set(SLOW_CORE_SUBMIT);
@@ -4436,26 +4573,13 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
 #endif
             if (!submitted) return false;
         }
-        if (!b[4]) continue;
-        struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
-        if (!pending) return false;
-        pthread_mutex_lock(&c->mutex);
-        bool ok = c->pending_count < LIMIT && c->fence != UINT64_MAX;
-        pending->count = b[4]; pending->fence = ++c->fence;
-        for (unsigned j = 0; j < b[4]; j++) {
-            uint32_t *s = &p[b[3] + j * 3];
-            if (!valid_sync(c, s[0])) { ok = false; break; }
-            pending->points[j] = (struct point){ s[0], u64(&s[1]) };
-        }
-        if (ok) { pending->next = c->pending; c->pending = pending; c->pending_count++; }
-        pthread_mutex_unlock(&c->mutex);
-        if (!ok) { free(pending); return false; }
+        if (!fence) continue;
         sync_trace_verbose("submit ctx=%u ring=%u fence=%llu points=%u", c->ctx, b[5],
-                   (unsigned long long)pending->fence, b[4]);
+                   (unsigned long long)fence, b[4]);
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_stage_set(SLOW_CORE_FENCE);
 #endif
-        bool fenced = gpud_core_fence(c->ctx, 0, b[5], pending->fence);
+        bool fenced = gpud_core_fence(c->ctx, 0, b[5], fence);
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -4463,22 +4587,44 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
     }
     return true;
 }
-static void owned_add(struct client *c, uint32_t id, int fd)
+static bool owned_add(struct client *c, uint32_t id, const struct stat *st)
 {
-    struct stat st;
-    struct owned *o = fstat(fd, &st) ? NULL : calloc(1, sizeof(*o));
-    if (!o) return;                            /* without an entry the resource is simply not waited for */
-    o->id = id; o->dev = st.st_dev; o->ino = st.st_ino;
+    struct owned *o = calloc(1, sizeof(*o));
+    if (!o) return false;
+    o->id = id;
+    o->dev = st->st_dev;
+    o->ino = st->st_ino;
+    o->client = c;
     pthread_mutex_lock(&c->mutex);
+    pthread_mutex_lock(&idle_lock);
+    struct owned **bucket = idle_bucket(o->dev, o->ino);
+    o->indexed_next = *bucket;
+    o->indexed_link = bucket;
+    if (*bucket) (*bucket)->indexed_link = &o->indexed_next;
+    *bucket = o;
+    pthread_mutex_unlock(&idle_lock);
     o->next = c->owned; c->owned = o;
     pthread_mutex_unlock(&c->mutex);
+    return true;
+}
+static void owned_unindex(struct owned *o)
+{
+    pthread_mutex_lock(&idle_lock);
+    *o->indexed_link = o->indexed_next;
+    if (o->indexed_next) o->indexed_next->indexed_link = o->indexed_link;
+    pthread_mutex_unlock(&idle_lock);
+    free(o);
 }
 static void owned_remove(struct client *c, uint32_t id)
 {
     pthread_mutex_lock(&c->mutex);
     struct owned **p = &c->owned;
     while (*p && (*p)->id != id) p = &(*p)->next;
-    if (*p) { struct owned *o = *p; *p = o->next; free(o); }
+    if (*p) {
+        struct owned *o = *p;
+        *p = o->next;
+        owned_unindex(o);
+    }
     pthread_mutex_unlock(&c->mutex);
 }
 static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
@@ -4642,7 +4788,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         }
 #endif
         if (p[0] != 4) return false;
-        c->ctx = gpud_core_context_create(c->name, retire, c, c->dmem_reply);
+        c->ctx = gpud_core_context_create(c->name, retire, venus_context_lost, c, c->dmem_reply);
 #ifdef PS5WL_PS5
         if (capture && c->ctx) {
             ps5wl_gpu_trace_bind_venus_context(capture, c->ctx, c->capture_id);
@@ -4707,7 +4853,13 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             return reply(c, cmd, error, 2);
         }
         c->resources++;
-        if (backing.fd >= 0) owned_add(c, id, backing.fd);
+        if (backing.fd >= 0) {
+            struct stat st;
+            if (fstat(backing.fd, &st) || !owned_add(c, id, &st)) {
+                close(backing.fd);
+                return false; /* do not export untracked backing */
+            }
+        }
         bool ok = reply(c, cmd, &id, 1) && blob_kind(c, backing.handle);
         if (ok && backing.fd >= 0) ok = send_fd(c, backing.fd, id, false);
         if (backing.fd >= 0) close(backing.fd);
@@ -4739,14 +4891,12 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             } else
 #endif
             {
-                int identity = dup(fd);       /* gpud_core_import consumes fd */
                 r[0] = gpud_core_import(c->ctx, p[0], fd, (uint64_t)st.st_size);
                 fd = -1;
                 if (!r[0]) {
                     c->resources++;
-                    if (identity >= 0) owned_add(c, p[0], identity);
+                    if (!owned_add(c, p[0], &st)) return false;
                 }
-                if (identity >= 0) close(identity);
             }
         }
         if (fd >= 0) close(fd);
@@ -5461,8 +5611,17 @@ static void *client_main(void *opaque)
     }
     if (c->virgl_capset) atomic_fetch_sub(&virgl_pending_fences, c->pending_count);
 #endif
+    pthread_mutex_lock(&c->mutex);
+    while (c->owned) {
+        struct owned *o = c->owned;
+        c->owned = o->next;
+        owned_unindex(o);
+    }
+    struct idle_notice idle_notices[MAX_CLIENTS];
+    unsigned idle_count = idle_update(c, true, idle_notices);
     while (c->pending) { struct pending *p = c->pending; c->pending = p->next; free(p); }
-    while (c->owned) { struct owned *o = c->owned; c->owned = o->next; free(o); }
+    pthread_mutex_unlock(&c->mutex);
+    idle_notify(idle_notices, idle_count);
     while (c->waiting) { struct waiting *w = c->waiting; c->waiting = w->next; close(w->readfd); close(w->writefd); free(w); }
     if (c->never_open) { close(c->never_fds[0]); close(c->never_fds[1]); c->never_open = false; }
 #ifdef PS5WL_PS5
@@ -5712,6 +5871,80 @@ static void *accept_main(void *unused)
     pthread_cond_broadcast(&clients_cond);
     pthread_mutex_unlock(&clients_lock);
     return NULL;
+}
+
+/* Returns an event FD only when the backing has a pending producer. Finish
+ * subscriptions from the event loop; tick/timeout never polls all clients. */
+static int idle_snapshot(dev_t dev, ino_t ino, struct idle_dep *deps)
+{
+    int n = 0;
+    for (struct owned *o = *idle_bucket(dev, ino); o; o = o->indexed_next) {
+        struct client *c = o->client;
+        if (o->dev != dev || o->ino != ino || !c->idle_oldest) continue;
+        if (c->idle_lost) return -EIO;
+        if (!deps) { n = 1; continue; }
+        int i = 0;
+        while (i < n && deps[i].client != c) i++;
+        if (i != n) continue;
+        deps[n++] = (struct idle_dep){ .client = c, .through = c->idle_newest };
+    }
+    return n;
+}
+
+int ps5wl_gpud_resource_ready_v1(int fd, struct ps5wl_gpud_idle_watch **watch, int *event_fd)
+{
+    *watch = NULL;
+    *event_fd = -1;
+    struct stat st;
+    if (fstat(fd, &st)) return -EBADF;
+    pthread_mutex_lock(&idle_lock);
+    int pending = idle_snapshot(st.st_dev, st.st_ino, NULL);
+    pthread_mutex_unlock(&idle_lock);
+    if (pending <= 0) return pending;
+    struct ps5wl_gpud_idle_watch *w = malloc(sizeof(*w));
+    if (!w) return -ENOMEM;
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) { free(w); return -errno; }
+    if (fcntl(pair[0], F_SETFL, O_NONBLOCK) ||
+        fcntl(pair[0], F_SETFD, FD_CLOEXEC) || fcntl(pair[1], F_SETFD, FD_CLOEXEC)) {
+        int error = errno;
+        close(pair[0]); close(pair[1]); free(w);
+        return -error;
+    }
+    pthread_mutex_lock(&idle_lock);
+    const int slots = idle_snapshot(st.st_dev, st.st_ino, w->deps);
+    if (slots <= 0 || idle_watch_count == MAX_CLIENTS) {
+        const int rc = slots > 0 ? -ENOSPC : slots;
+        pthread_mutex_unlock(&idle_lock);
+        close(pair[0]); close(pair[1]); free(w);
+        return rc;
+    }
+    w->slots = w->remaining = (unsigned)slots;
+    w->tx = pair[1];
+    for (unsigned i = 0; i < w->slots; i++) {
+        struct idle_dep *dep = &w->deps[i];
+        dep->watch = w;
+        dep->link = &dep->client->idle_watches;
+        dep->next = *dep->link;
+        if (dep->next) dep->next->link = &dep->next;
+        *dep->link = dep;
+    }
+    idle_watch_count++;
+    pthread_mutex_unlock(&idle_lock);
+    *watch = w;
+    *event_fd = pair[0];
+    return 1;
+}
+
+void ps5wl_gpud_resource_ready_cancel_v1(struct ps5wl_gpud_idle_watch *w)
+{
+    pthread_mutex_lock(&idle_lock);
+    int tx = w->tx;
+    idle_unlink_all(w);
+    idle_watch_count--;
+    pthread_mutex_unlock(&idle_lock);
+    if (tx >= 0) close(tx);
+    free(w);
 }
 /* S2: see ps5wl_gpud.h.  Snapshot, per connection that holds the object, the last fence submitted so far, then wait until none of those fences is pending.  A connection that
  * goes away meanwhile is idle by definition (its context is destroyed, which drains the device). */

@@ -13,8 +13,9 @@
 #include <sys/un.h>
 static volatile sig_atomic_t stop;
 static void handler(int sig) { (void)sig; stop = 1; }
-/* GPUD_HOST_IDLE_PROBE=<path>: a test hook for ps5wl_gpud_wait_resource_idle(), which only exists in-process. One byte (+ optionally one SCM_RIGHTS descriptor) in, the
- * function's result (int32, native endian) out. */
+/* GPUD_HOST_IDLE_PROBE=<path>: 'x' exercises the legacy blocking diagnostic;
+ * 'e' arms a readiness check and returns an int32 followed by a readable FD
+ * only when pending. The peer acknowledges or closes before cancellation. */
 static void *idle_probe(void *path)
 {
     int l = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -33,9 +34,30 @@ static void *idle_probe(void *path)
             if (recvmsg(c, &mh, 0) != 1) break;
             for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
                 if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(cm), sizeof(int));
-            int32_t result = ps5wl_gpud_wait_resource_idle(fd, 1000);
+            struct ps5wl_gpud_idle_watch *watch = NULL;
+            int event_fd = -1;
+            int32_t result = byte == 'e' ?
+                ps5wl_gpud_resource_ready_v1(fd, &watch, &event_fd) :
+                ps5wl_gpud_wait_resource_idle(fd, 1000);
             if (fd >= 0) close(fd);
-            if (send(c, &result, sizeof(result), MSG_NOSIGNAL) != sizeof(result)) break;
+            bool sent = send(c, &result, sizeof(result), MSG_NOSIGNAL) == sizeof(result);
+            if (watch) {
+                struct cmsghdr *cm = (struct cmsghdr *)control;
+                char tag = 0;
+                struct iovec iov = { &tag, 1 };
+                struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+                    .msg_control = control, .msg_controllen = sizeof(control) };
+                memset(control, 0, sizeof(control));
+                cm->cmsg_level = SOL_SOCKET;
+                cm->cmsg_type = SCM_RIGHTS;
+                cm->cmsg_len = CMSG_LEN(sizeof(int));
+                memcpy(CMSG_DATA(cm), &event_fd, sizeof(event_fd));
+                if (sent) sent = sendmsg(c, &msg, MSG_NOSIGNAL) == 1;
+                close(event_fd);
+                if (sent) sent = recv(c, &tag, 1, 0) == 1 && tag == 'c';
+                ps5wl_gpud_resource_ready_cancel_v1(watch);
+            }
+            if (!sent) break;
         }
         close(c);
     }
