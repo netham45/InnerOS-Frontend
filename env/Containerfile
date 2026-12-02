@@ -2,10 +2,9 @@ ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 ARG ARCHIVE_DATE
 # The base digest and package repository date are both supplied from env.lock.json.
-# Allow brief archive stalls without leaving a package transaction unbounded.
-RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\nServer = https://umea.archive.pkgbuild.com/repos/%s/$repo/os/$arch\n' "$ARCHIVE_DATE" "$ARCHIVE_DATE" > /etc/pacman.d/mirrorlist \
- && timeout 5m pacman -Syyuu --disable-download-timeout --noconfirm \
- && timeout 5m pacman -S --disable-download-timeout --needed --noconfirm base-devel clang llvm lld meson ninja cmake \
+RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ARCHIVE_DATE" > /etc/pacman.d/mirrorlist \
+ && pacman -Syyuu --noconfirm \
+ && pacman -S --needed --noconfirm base-devel clang llvm lld meson ninja cmake \
       python python-pyelftools pkgconf git curl wget unzip zip patch file socat \
       autoconf automake libtool gettext gperf bison flex \
       python-mako python-yaml python-packaging glslang spirv-tools spirv-llvm-translator libclc \
