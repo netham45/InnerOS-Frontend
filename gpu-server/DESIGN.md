@@ -1353,7 +1353,10 @@ Implementation:
    (`glBindAttribLocation`, `glBindFragDataLocation`, separable flag, attached shaders) are set before the span.
 3. gpud arms the hooks only around the submitting worker's `virgl_renderer_submit_cmd` and retakes the fair lock
    before vrend resumes. Other clients can submit while that client is compiling; the compiling client still waits.
-4. The submitting worker also releases the lock around context-local native `glDraw*` and query-result reads. Unlike raw compile/link, these operations leave the original GL context current on the submit thread. Fence polling skips query reads for a context currently running outside the lock and doesn't remove its pending query. On reacquisition the submit thread restores vrend's current-context bookkeeping before touching renderer state.
+4. The submitting worker can also release the lock around context-local native `glDraw*` and query-result reads, keeping
+   its existing GL context current on the submit thread. A client with queued query results keeps the lock for both kinds
+   of span: the fence poller must be able to bind that client's context and check its queries before retiring fences.
+   On reacquisition the submit thread restores vrend's current-context bookkeeping before touching renderer state.
 
 The lock release does not solve a process-wide DSO allocator stall, the caller's own first-link latency, or TGSI
 translation performed under the renderer lock.
