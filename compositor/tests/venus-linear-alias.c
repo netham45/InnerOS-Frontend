@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -22,10 +21,10 @@
 
 enum { PIXEL_BYTES = 4, ROUNDS = 4 };
 
-/* Older released ICDs still run the baseline oracle. */
-extern bool ps5wl_radv_shared_map_charge(int, uint64_t, void (*)(uint64_t)) __attribute__((weak));
-extern void *ps5wl_radv_shared_map_retain(int, uint64_t, const void **) __attribute__((weak));
-extern void ps5wl_radv_shared_map_release(void *) __attribute__((weak));
+/* This oracle must link the matching candidate ICD, not the old baseline. */
+extern bool ps5wl_radv_shared_map_charge(int, uint64_t, void (*)(uint64_t));
+extern void *ps5wl_radv_shared_map_retain(int, uint64_t, const void **);
+extern void ps5wl_radv_shared_map_release(void *);
 static uint64_t released_charge;
 
 static void
@@ -187,36 +186,21 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
     struct stat st;
     REQUIRE(fstat(fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size >= ar.size,
             "opaque fd has full shared-memory extent");
-    void *hold = NULL;
     const size_t producer_flex = flexible_available();
-    if (ps5wl_radv_shared_map_charge && ps5wl_radv_shared_map_retain && ps5wl_radv_shared_map_release) {
-        const void *address = NULL;
-        *charge = ar.size;
-        REQUIRE(ps5wl_radv_shared_map_charge(fd, *charge, charge_released), "charge the live mapping");
-        REQUIRE(!ps5wl_radv_shared_map_charge(fd, *charge, charge_released), "reject a duplicate charge");
-        REQUIRE(!ps5wl_radv_shared_map_retain(fd, (uint64_t)st.st_size + 1, &address),
-                "reject a borrow beyond the descriptor extent");
-        hold = ps5wl_radv_shared_map_retain(fd, (uint64_t)st.st_size, &address);
-        REQUIRE(hold && address, "borrow producer's mapping for VirGL");
-        REQUIRE(flexible_available() == producer_flex, "CPU borrow consumed no flexible memory");
-        void *native = NULL;
-        VK(vkMapMemory(a->device, a->memory, 0, ar.size, 0, &native));
-        REQUIRE(native == address, "VirGL and Vulkan use the same address");
-        vkUnmapMemory(a->device, a->memory);
-        *borrow = address;
-    } else {
-        /* Establish the independent cost of the legacy CPU alias. */
-        void *cpu_alias = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-        REQUIRE(cpu_alias != MAP_FAILED, "CPU-only shared alias");
-        report("flexible cpu_alias_mapped=%zu", flexible_available());
-        const volatile uint8_t *pages = cpu_alias;
-        unsigned sample = 0;
-        for (size_t off = 0; off < (size_t)st.st_size; off += 16384)
-            sample += pages[off];
-        report("flexible cpu_alias_touched=%zu checksum=%u", flexible_available(), sample);
-        REQUIRE(munmap(cpu_alias, (size_t)st.st_size) == 0, "CPU-only shared alias unmap");
-        report("flexible cpu_alias_unmapped=%zu", flexible_available());
-    }
+    const void *address = NULL;
+    *charge = ar.size;
+    REQUIRE(ps5wl_radv_shared_map_charge(fd, *charge, charge_released), "charge the live mapping");
+    REQUIRE(!ps5wl_radv_shared_map_charge(fd, *charge, charge_released), "reject a duplicate charge");
+    REQUIRE(!ps5wl_radv_shared_map_retain(fd, (uint64_t)st.st_size + 1, &address),
+            "reject a borrow beyond the descriptor extent");
+    void *hold = ps5wl_radv_shared_map_retain(fd, (uint64_t)st.st_size, &address);
+    REQUIRE(hold && address, "borrow producer's mapping for VirGL");
+    REQUIRE(flexible_available() == producer_flex, "CPU borrow consumed no flexible memory");
+    void *native = NULL;
+    VK(vkMapMemory(a->device, a->memory, 0, ar.size, 0, &native));
+    REQUIRE(native == address, "VirGL and Vulkan use the same address");
+    vkUnmapMemory(a->device, a->memory);
+    *borrow = address;
     const VkImportMemoryFdInfoKHR import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
         .handleType = MEMORY_HANDLE, .fd = fd };
     dedicated.pNext = &import;
@@ -227,14 +211,11 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
         fail("import opaque SHM", rc);
     }
     VK(vkBindImageMemory(b->device, b->image, b->memory, 0));
-    if (hold) {
-        void *native = NULL;
-        VK(vkMapMemory(b->device, b->memory, 0, br.size, 0, &native));
-        REQUIRE(native == *borrow, "native import reused producer's address");
-        vkUnmapMemory(b->device, b->memory);
-        REQUIRE(flexible_available() == producer_flex, "native import consumed no flexible memory");
-        report("PASS single mapping CPU borrow and Vulkan import: flexible=%zu", producer_flex);
-    }
+    VK(vkMapMemory(b->device, b->memory, 0, br.size, 0, &native));
+    REQUIRE(native == *borrow, "native import reused producer's address");
+    vkUnmapMemory(b->device, b->memory);
+    REQUIRE(flexible_available() == producer_flex, "native import consumed no flexible memory");
+    report("PASS single mapping CPU borrow and Vulkan import: flexible=%zu", producer_flex);
 
     const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
     VkSubresourceLayout al, bl;
@@ -448,15 +429,17 @@ run_format(VkPhysicalDevice physical, uint32_t family, const VkPhysicalDeviceMem
     finish_side(&sides[0]);
     report("flexible exporter_destroyed=%zu", flexible_available());
     finish_side(&sides[1]);
-    if (hold) {
-        REQUIRE(released_charge == 0, "destroying both devices released a live consumer charge");
-        const volatile uint8_t *pages = borrow;
-        REQUIRE(pages[0] || pages[1] || pages[2], "CPU borrow outlives both Vulkan devices");
-        ps5wl_radv_shared_map_release(hold);
-        REQUIRE(released_charge == charge, "last consumer released exactly one charge");
-        report("PASS flexible charge followed last mapping reference bytes=%" PRIu64, charge);
-    }
-    report("flexible released=%zu", flexible_available());
+    REQUIRE(released_charge == 0, "destroying both devices released a live consumer charge");
+    const volatile uint8_t *pages = borrow;
+    REQUIRE(pages[0] || pages[1] || pages[2], "CPU borrow outlives both Vulkan devices");
+    const size_t held_flex = flexible_available();
+    ps5wl_radv_shared_map_release(hold);
+    REQUIRE(released_charge == charge, "last consumer released exactly one charge");
+    const size_t released_flex = flexible_available();
+    const size_t min_charge = (size_t)charge & ~((2u << 20) - 1u);
+    REQUIRE(released_flex >= held_flex + min_charge, "dropping the final map restores flexible memory");
+    report("PASS flexible charge followed last mapping reference bytes=%" PRIu64 " flexible=%zu -> %zu",
+           charge, held_flex, released_flex);
     report("format=%u %ux%u PASS %u alternating GPU writes/reads via native SYNC_FD",
            (unsigned)format, extent.width, extent.height, ROUNDS);
 }

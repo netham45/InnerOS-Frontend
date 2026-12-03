@@ -337,10 +337,13 @@ The foreground body uses the standard app-manager exit path. It aliases one
 opaque SHM allocation across two native RADV devices and exchanges native
 `SYNC_FD` semaphores in both directions. Its final `PASS` requires GPU readback
 of alternating pixel patterns for BGRA8 and RGBA8 LINEAR at 1080p and 4K.
-`flexible` lines isolate producer, CPU-only mmap (before and after touch),
-Vulkan import, and teardown. On frontend v0.1.41 every separate mmap charged
-8 MiB per 1080p image or 32 MiB per 4K image, before touching any page.
-This checks native backing and fences, not guest PRIME/DRI3.
+The candidate oracle requires the matching mapping-refcount symbols. Its
+`single mapping` line means both Vulkan devices and the CPU borrower had
+the same VA, with no additional flexible charge. `last mapping reference`
+checks that the charge survived both Vulkan devices and the final release
+restored the bytes. For comparison, v0.1.41's baseline charged each new mmap
+8 MiB at 1080p or 32 MiB at 4K, before touching any page. This checks native
+backing and fences, not guest PRIME/DRI3.
 
 ## 9. Audio
 
