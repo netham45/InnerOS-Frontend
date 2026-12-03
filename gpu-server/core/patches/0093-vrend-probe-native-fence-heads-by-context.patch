@@ -1,0 +1,335 @@
+Subject: [PATCH] vrend: probe native fence heads by context
+
+Use the dedicated shared sync context to probe one head per guest
+timeline. A slow fence only delays later work on that timeline. Keep
+query-prefix checking and the legacy async-callback path unchanged.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -186,6 +186,10 @@
+    uint32_t flags;
+    uint64_t fence_id;
+    uint64_t query_through;
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   bool test_delay;
++   uint64_t test_deadline_ns;
++#endif
+ #ifdef HAVE_EPOXY_EGL_H
+    bool use_egl_fence;
+ #endif
+@@ -439,7 +443,9 @@
+ 
+    struct list_head waiting_query_list;
+    struct list_head fence_list;
+-   struct list_head fence_wait_list;
++   struct list_head fence_wait_list; /* legacy async callback mode */
++   struct list_head sync_contexts;   /* active native timelines, fence_mutex */
++   unsigned sync_context_count;
+    struct vrend_fence *fence_waiting;
+ 
+    int gl_major_ver;
+@@ -946,6 +952,11 @@
+    struct list_head waiting_query_list;
+    uint64_t query_sequence;
+    bool fence_poll_blocked;
++   struct list_head sync_link;
++   struct list_head sync_fences;
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   bool test_delay_next_fence;
++#endif
+ #if defined(__linux__) && !defined(PS5WL_PS5)
+    int test_query_gate;
+ #endif
+@@ -8006,6 +8017,22 @@
+    free(fence);
+ }
+ 
++static void vrend_sync_schedule(struct vrend_context *ctx)
++{
++   if (list_is_empty(&ctx->sync_link) && !list_is_empty(&ctx->sync_fences)) {
++      list_addtail(&ctx->sync_link, &vrend_state.sync_contexts);
++      vrend_state.sync_context_count++;
++   }
++}
++
++static void vrend_sync_unschedule(struct vrend_context *ctx)
++{
++   if (!list_is_empty(&ctx->sync_link)) {
++      list_delinit(&ctx->sync_link);
++      vrend_state.sync_context_count--;
++   }
++}
++
+ static void vrend_free_fences(void)
+ {
+    /* this is called after vrend_free_sync_thread */
+@@ -8015,6 +8042,11 @@
+       free_fence_locked(fence);
+    list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences)
+       free_fence_locked(fence);
++   list_for_each_entry_safe(struct vrend_context, ctx, &vrend_state.sync_contexts, sync_link) {
++      vrend_sync_unschedule(ctx);
++      list_for_each_entry_safe(struct vrend_fence, fence, &ctx->sync_fences, fences)
++         free_fence_locked(fence);
++   }
+ }
+ 
+ static void vrend_free_fences_for_context(struct vrend_context *ctx)
+@@ -8035,6 +8067,9 @@
+             list_addtail(&fence->fences, &destroy);
+          }
+       }
++      vrend_sync_unschedule(ctx);
++      list_splicetail(&ctx->sync_fences, &destroy);
++      list_inithead(&ctx->sync_fences);
+       if (vrend_state.fence_waiting &&
+           vrend_state.fence_waiting->ctx == ctx) {
+          /* mark the fence invalid as the sync thread is still waiting on it */
+@@ -8058,12 +8093,18 @@
+       return virgl_egl_client_wait_fence(egl, fence->eglsyncobj, can_block);
+ #endif
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+-   /* Native regression only: a blocking GPU fence must not hold vtest's
+-    * global vrend lock while an unrelated client creates a resource. */
+-   if (can_block) {
+-      struct timespec delay = {2, 0};
+-      virgl_warn("synthetic guest GL fence wait begin\n");
+-      thrd_sleep(&delay, NULL);
++   /* Keep the first fence of the named fixture unready while the native
++    * worker probes other timelines. Only the waiter owns this deadline. */
++   if (fence->test_delay && !can_block) {
++      struct timespec ts;
++      clock_gettime(CLOCK_MONOTONIC, &ts);
++      const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++      if (!fence->test_deadline_ns) {
++         fence->test_deadline_ns = now + 2000000000ull;
++         virgl_warn("synthetic guest GL fence wait begin\n");
++      }
++      if (now < fence->test_deadline_ns)
++         return false;
+    }
+ #endif
+ 
+@@ -8181,11 +8222,9 @@
+    }
+ }
+ 
+-static void wait_sync(struct vrend_fence *fence, UNUSED uint32_t ctx_id)
+-{
+-
+-   bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
+-   do_wait(fence, /* can_block */ true);
++static void trace_native_fence(UNUSED const struct vrend_fence *fence,
++                               UNUSED uint32_t ctx_id)
++{
+ #ifdef PS5WL_PS5
+    /* Virgl contexts only accept ring zero; retain the ID across a destroyed context. */
+    if (atomic_fetch_add(&vrend_sync_trace_count, 1) < 256) {
+@@ -8196,24 +8235,19 @@
+                     ctx_id, (unsigned long long)fence->fence_id);
+    }
+ #endif
+-
+-   struct vrend_context *ctx = NULL;
++}
++
++static void wait_sync(struct vrend_fence *fence, uint32_t ctx_id)
++{
++   bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
++   do_wait(fence, /* can_block */ true);
++   trace_native_fence(fence, ctx_id);
++
+    mtx_lock(&vrend_state.fence_mutex);
+-   if (vrend_state.use_async_fence_cb) {
+-      ctx = fence->ctx;
+-      /* to be able to call free_fence_locked without locking */
+-      list_inithead(&fence->fences);
+-   } else {
+-      list_addtail(&fence->fences, &vrend_state.fence_list);
+-   }
++   struct vrend_context *ctx = fence->ctx;
++   list_inithead(&fence->fences);
+    vrend_state.fence_waiting = NULL;
+    mtx_unlock(&vrend_state.fence_mutex);
+-
+-   if (!vrend_state.use_async_fence_cb) {
+-      if (vrend_notify_sync())
+-         perror("failed to write to sync wake\n");
+-      return;
+-   }
+ 
+    /* If the current GL fence completed while one or more query was pending,
+     * check queries on the main thread before notifying the caller about fence
+@@ -8257,16 +8291,86 @@
+       mtx_unlock(&vrend_state.poll_mutex);
+ }
+ 
++/* Run with fence_mutex except for the native operation and the wake. A
++ * context's next fence is never probed before its head, but another
++ * timeline can pass an unready head. No allocations or full fence scans. */
++static void vrend_sync_timelines(void)
++{
++   while (!vrend_state.stop_sync_thread) {
++      unsigned remaining = vrend_state.sync_context_count;
++      if (!remaining) {
++         if (cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != thrd_success)
++            break;
++         continue;
++      }
++
++      bool progressed = false;
++      while (remaining-- && !vrend_state.stop_sync_thread &&
++             !list_is_empty(&vrend_state.sync_contexts)) {
++         struct vrend_context *ctx = LIST_ENTRY(struct vrend_context,
++                                                vrend_state.sync_contexts.next, sync_link);
++         struct vrend_fence *fence = LIST_ENTRY(struct vrend_fence, ctx->sync_fences.next, fences);
++         const uint32_t ctx_id = ctx->ctx_id;
++         vrend_sync_unschedule(ctx);
++         list_delinit(&fence->fences);
++         vrend_state.fence_waiting = fence;
++         mtx_unlock(&vrend_state.fence_mutex);
++         const bool done = do_wait(fence, /* can_block */ false);
++         if (done)
++            trace_native_fence(fence, ctx_id);
++         mtx_lock(&vrend_state.fence_mutex);
++         vrend_state.fence_waiting = NULL;
++         ctx = fence->ctx;
++         const bool cancelled = !ctx;
++         if (!cancelled) {
++            /* A concurrently submitted fence may have already scheduled
++             * this context. Restore the head on timeout, then rotate. */
++            vrend_sync_unschedule(ctx);
++            if (done)
++               list_addtail(&fence->fences, &vrend_state.fence_list);
++            else
++               list_add(&fence->fences, &ctx->sync_fences);
++            vrend_sync_schedule(ctx);
++         }
++         if (cancelled || done) {
++            progressed = true;
++            mtx_unlock(&vrend_state.fence_mutex);
++            if (cancelled)
++               free_fence_locked(fence);
++            else if (vrend_notify_sync())
++               perror("failed to write to sync wake\n");
++            mtx_lock(&vrend_state.fence_mutex);
++         }
++      }
++
++      if (!progressed && vrend_state.sync_context_count && !vrend_state.stop_sync_thread) {
++         /* GL syncs aren't pollable FDs. Yield until new work or the next
++          * bounded probe; do not sleep when a round made progress. */
++         struct timespec until;
++         clock_gettime(CLOCK_REALTIME, &until);
++         until.tv_nsec += 250000;
++         if (until.tv_nsec >= 1000000000) {
++            until.tv_nsec -= 1000000000;
++            until.tv_sec++;
++         }
++         cnd_timedwait(&vrend_state.fence_cond, &vrend_state.fence_mutex, &until);
++      }
++   }
++}
++
+ static int thread_sync(UNUSED void *arg)
+ {
+    virgl_gl_context gl_context = vrend_state.sync_context;
+ 
+    u_thread_setname("vrend-sync");
+ 
++   vrend_clicbs->make_current_surfaceless(gl_context);
+    mtx_lock(&vrend_state.fence_mutex);
+-   vrend_clicbs->make_current_surfaceless(gl_context);
+-
+-   while (!vrend_state.stop_sync_thread) {
++
++   if (!vrend_state.use_async_fence_cb)
++      vrend_sync_timelines();
++
++   while (vrend_state.use_async_fence_cb && !vrend_state.stop_sync_thread) {
+       if (list_is_empty(&vrend_state.fence_wait_list) &&
+           cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != 0) {
+          virgl_warn("Error while waiting on condition\n");
+@@ -8285,9 +8389,9 @@
+       }
+    }
+ 
++   mtx_unlock(&vrend_state.fence_mutex);
+    vrend_clicbs->make_current_surfaceless(0);
+    vrend_clicbs->destroy_gl_context_surfaceless(vrend_state.sync_context);
+-   mtx_unlock(&vrend_state.fence_mutex);
+    return 0;
+ }
+ 
+@@ -8589,6 +8693,8 @@
+    vrend_clicbs->destroy_gl_context(gl_context);
+    list_inithead(&vrend_state.fence_list);
+    list_inithead(&vrend_state.fence_wait_list);
++   list_inithead(&vrend_state.sync_contexts);
++   vrend_state.sync_context_count = 0;
+    list_inithead(&vrend_state.waiting_query_list);
+    atomic_store(&vrend_state.has_waiting_queries, false);
+ 
+@@ -8881,6 +8987,11 @@
+    list_inithead(&grctx->sub_ctxs);
+    list_inithead(&grctx->vrend_resources);
+    list_inithead(&grctx->waiting_query_list);
++   list_inithead(&grctx->sync_link);
++   list_inithead(&grctx->sync_fences);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   grctx->test_delay_next_fence = !strcmp(grctx->debug_name, "slow-fence-ctx10");
++#endif
+ 
+ #ifdef ENABLE_VIDEO
+    grctx->video = vrend_video_create_context(grctx);
+@@ -12310,6 +12421,11 @@
+    fence->flags = flags;
+    fence->fence_id = fence_id;
+    fence->query_through = ctx->query_sequence;
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   fence->test_delay = ctx->test_delay_next_fence;
++   fence->test_deadline_ns = 0;
++   ctx->test_delay_next_fence = false;
++#endif
+ 
+ #ifdef HAVE_EPOXY_EGL_H
+    /* Only ctx0 needs a native fence fd for Venus export.  Guest virgl
+@@ -12337,7 +12453,12 @@
+ 
+    if (vrend_state.sync_thread) {
+       mtx_lock(&vrend_state.fence_mutex);
+-      list_addtail(&fence->fences, &vrend_state.fence_wait_list);
++      if (vrend_state.use_async_fence_cb) {
++         list_addtail(&fence->fences, &vrend_state.fence_wait_list);
++      } else {
++         list_addtail(&fence->fences, &ctx->sync_fences);
++         vrend_sync_schedule(ctx);
++      }
+       cnd_signal(&vrend_state.fence_cond);
+       mtx_unlock(&vrend_state.fence_mutex);
+    } else {
+@@ -14920,11 +15041,20 @@
+                                        fence_id,
+                                        &seen_first,
+                                        &fence);
++   struct vrend_fence *waiting = vrend_state.fence_waiting;
++   if (!found && waiting && waiting->ctx == vrend_state.ctx0) {
++      if (waiting->fence_id == fence_id) {
++         fence = waiting;
++         found = true;
++      } else if (!seen_first && fence_id < waiting->fence_id) {
++         found = true;
++      }
++      seen_first = true;
++   }
+    if (!found) {
+-      found = find_ctx0_fence_locked(&vrend_state.fence_wait_list,
+-                                     fence_id,
+-                                     &seen_first,
+-                                     &fence);
++      const struct list_head *queued = vrend_state.use_async_fence_cb ?
++         &vrend_state.fence_wait_list : &vrend_state.ctx0->sync_fences;
++      found = find_ctx0_fence_locked(queued, fence_id, &seen_first, &fence);
+       /* consider signaled when no active ctx0 fence at all */
+       if (!found && !seen_first)
+          found = true;

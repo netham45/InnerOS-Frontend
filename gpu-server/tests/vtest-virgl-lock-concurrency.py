@@ -4,11 +4,11 @@
 Build gpud-host with -DPS5WL_GPUD_HOST3D=1 and
 -DPS5WL_GPUD_TEST_SLOW_GL_FENCE=1, then run:
 python3 gpu-server/tests/vtest-virgl-lock-concurrency.py build/gpud/host/gpud-host
-The test-only vrend fence worker sleeps for two seconds before its GL wait.
-A different context must create and unref a real HOST3D GL blob during that
-wait, and closing a different context must not cancel the in-flight fence.
-This does not prove latency under a blocked synchronous vrend submit or EGL
-unbind: those still require a per-context vrend scheduling interface.
+The first fence of one context is held unready for two seconds.
+A different context must create and unref a real HOST3D GL blob and retire
+its own fence during that interval. Later fences on the slow timeline must
+stay ordered, even while a third context closes.
+This does not cover a blocked synchronous vrend submit or EGL unbind.
 """
 import array
 import errno
@@ -72,6 +72,16 @@ def receive_fd(sock):
     if len(fds) != 1:
         raise RuntimeError('invalid descriptor count')
     return fds[0]
+
+
+def submit_timeline_point(sock):
+    send(sock, 19, [0, 0])
+    ident, = receive(sock, 19, 1)
+    # One virgl NOP binds this context's GL command stream.
+    send(sock, 24, [1, 1, 9, 1, 10, 1, 0, 0, 0, 0, ident, 1, 0])
+    send(sock, 10)
+    receive(sock, 10, 0)  # Fence was submitted, not necessarily retired.
+    return ident
 
 
 def timeline_wait_fd(sock, ident):
@@ -151,17 +161,9 @@ def main(executable):
                     send(other, 0x109)
                     if receive(other, 0x109, 1) != (0,):
                         raise RuntimeError('virgl socket was not usable after a bad status query')
-                    send(slow, 19, [0, 0])  # Timeline starts at zero.
-                    ident, = receive(slow, 19, 1)
-                    # One virgl NOP binds this context's GL command stream;
-                    # its following fence must signal timeline=1 in order.
-                    send(slow, 24, [1, 1, 9, 1, 10, 1, 0, 0, 0, 0, ident, 1, 0])
-                    send(slow, 10)
-                    receive(slow, 10, 0)  # Fence was submitted, not yet retired.
-                    fd = timeline_wait_fd(slow, ident)
-                    try:
+                    with os.fdopen(timeline_wait_fd(slow, submit_timeline_point(slow)), 'rb', buffering=0) as head:
                         wait_for_marker(log, server)
-                        if select.select([fd], [], [], 0)[0]:
+                        if select.select([head], [], [], 0)[0]:
                             raise RuntimeError('timeline retired before the synthetic fence wait')
                         with context(work / 'vtest', 'unrelated-close') as closing:
                             closing.shutdown(socket.SHUT_WR)
@@ -172,13 +174,17 @@ def main(executable):
                         elapsed = time.monotonic() - start
                         if elapsed >= 1:
                             raise RuntimeError(f'unrelated CREATE_BLOB/UNREF waited {elapsed:.3f}s on the 2s GPU fence')
-                        if select.select([fd], [], [], 0)[0]:
-                            raise RuntimeError('timeline retired before the synthetic fence wait ended')
-                        if not select.select([fd], [], [], 6)[0] or os.read(fd, 1) != b'\x01':
-                            raise RuntimeError('context fence did not retire and signal the timeline')
-                        print(f'PASS unrelated CREATE_BLOB/UNREF={elapsed:.3f}s during 2s guest fence; fence order intact')
-                    finally:
-                        os.close(fd)
+                        with os.fdopen(timeline_wait_fd(slow, submit_timeline_point(slow)), 'rb', buffering=0) as later, \
+                             os.fdopen(timeline_wait_fd(other, submit_timeline_point(other)), 'rb', buffering=0) as independent:
+                            if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
+                                raise RuntimeError('independent fence waited behind an unrelated native head')
+                            if select.select([head, later], [], [], 0)[0]:
+                                raise RuntimeError('a fence overtook the held head on its native timeline')
+                            if not select.select([later], [], [], 6)[0] or later.read(1) != b'\x01':
+                                raise RuntimeError('later fence never retired after the held head')
+                            if not select.select([head], [], [], 0)[0] or head.read(1) != b'\x01':
+                                raise RuntimeError('later point retired without publishing its predecessor')
+                        print(f'PASS unrelated fence and CREATE_BLOB/UNREF={elapsed:.3f}s; slow timeline stayed ordered')
             except BaseException:
                 print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
                 raise
