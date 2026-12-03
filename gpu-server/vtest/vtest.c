@@ -423,10 +423,8 @@ struct virgl_resource {
     unsigned references;
     bool retiring, unproved_writer;    /* no further use once release or an unresolved EOF is observed */
     struct iovec staging;
-    /* Host3d blob: vrend owns a persistently mapped GL buffer; the FreeBSD
-     * core imports this SHM object into the guest.  A byte shadow reconciles
-     * CPU and GPU writes without overwriting disjoint concurrent changes. */
-    uint8_t *blob_shm;   /* the guest-visible bytes AND the GL buffer's storage (pinned): one copy */
+    /* Host3d storage is a separate SHM object. vrend owns the live
+     * mapping, even if an object binding outlives this ID. */
     size_t blob_size;
 #ifdef PS5WL_GPUD_INPLACE
     /* The renderer iovs point directly at donated guest pages.
@@ -441,7 +439,6 @@ struct virgl_resource {
     bool inplace_linked;
     bool inplace_renderer_attached, inplace_orphaned;
 #endif
-    bool blob_counted;
     bool backing_attached;
     /* A high-bit Venus resource imported into vrend owns its own SHM fd;
      * these fields are separate from the host3d blob's blob_size. */
@@ -744,9 +741,7 @@ static atomic_uint virgl_pending_fences;
 #define VIRGL_BLOB_GRANULE 16384u   /* PS5 page size; also a safe multiple of every host pointer import alignment */
 #define VIRGL_BLOB_MAX (256u * 1024u * 1024u)
 #define VIRGL_BLOB_TOTAL_MAX (1024u * 1024u * 1024u)
-/* Includes the GPU buffer, guest mapping and changed-byte shadow (three
- * copies). */
-static size_t virgl_blob_bytes, virgl_blob_shm_bytes;
+static size_t virgl_blob_bytes;
 #ifdef PS5WL_GPUD_INPLACE
 /* Installed only after the sealed self-test and QUIESCE_ARM. Run tables and
  * quarantine are serialized by virgl_lock; readiness uses acquire/release. */
@@ -1369,7 +1364,7 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out)
     }
     struct ps5wl_gpud_memory_usage usage = {
         .backing_live = virgl_backing_bytes,
-        .blob_shm_live = virgl_blob_shm_bytes,
+        .blob_shm_live = virgl_blob_bytes,
         .virgl_contexts_created = virgl_contexts_created,
         .virgl_contexts_destroyed = virgl_contexts_destroyed,
         .virgl_contexts_live = virgl_contexts_created - virgl_contexts_destroyed,
@@ -2927,16 +2922,15 @@ static int virgl_forget_backing(struct virgl_resource *resource)
 }
 #endif
 
-static void virgl_release_blob(struct virgl_resource *resource)
+#if PS5WL_GPUD_HOST3D
+static void virgl_release_pinned(void *ptr, uint64_t size)
 {
-    if (resource->blob_shm) munmap(resource->blob_shm, resource->blob_size);
-    if (resource->blob_counted) {
-        pthread_mutex_lock(&virgl_blob_lock);
-        virgl_blob_bytes -= resource->blob_size;
-        virgl_blob_shm_bytes -= resource->blob_size;
-        pthread_mutex_unlock(&virgl_blob_lock);
-    }
+    munmap(ptr, size);
+    pthread_mutex_lock(&virgl_blob_lock);
+    virgl_blob_bytes -= size;
+    pthread_mutex_unlock(&virgl_blob_lock);
 }
+#endif
 
 static struct virgl_ref *virgl_owned_ref(struct client *c, uint32_t id)
 {
@@ -3110,12 +3104,10 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
 #ifndef PS5WL_GPUD_INPLACE
         (void)backing_rc;
 #endif
-        /* vrend first: a pinned buffer's storage is this very memory, and the destroy leaves the GPU idle of it. */
         virgl_renderer_resource_unref(resource->id);
 #if PS5WL_GPUD_LOG_FWD
         if (resource->guest_res_counted) guest_res_account(resource, false);
 #endif
-        virgl_release_blob(resource);
 #ifdef PS5WL_GPUD_INPLACE
         if (backing_rc) {
             /* Core's peer-EOF/UNREF pin prevents reusing the donated pages.
@@ -3405,6 +3397,7 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
     const size_t span = ((size_t)size + VIRGL_BLOB_GRANULE - 1) & ~(size_t)(VIRGL_BLOB_GRANULE - 1);
     virgl_begin();
     int rc = 0, fd = -1;
+    void *shm = NULL;
     struct virgl_resource *res = NULL;
     if (util_hash_table_get(virgl_resources, virgl_key(id))) {
         rc = EEXIST;
@@ -3438,35 +3431,32 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
         goto cleanup;
     }
     res->blob_size = span;
-    {
-        fd = os_create_anonymous_file(span, "virgl-host3d");
-        if (fd < 0) {
-            rc = ENOMEM;
-            sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shm-create errno=%d",
-                       c->virgl_ctx, id, (unsigned long long)size, errno);
-            goto unref;
-        }
-        void *shm = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (shm == MAP_FAILED) {
-            rc = ENOMEM;
-            sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shm-map errno=%d",
-                       c->virgl_ctx, id, (unsigned long long)size, errno);
-            goto unref;
-        }
-        res->blob_shm = shm;
+    fd = os_create_anonymous_file(span, "virgl-host3d");
+    if (fd < 0) {
+        rc = ENOMEM;
+        sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shm-create errno=%d",
+                   c->virgl_ctx, id, (unsigned long long)size, errno);
+        goto unref;
+    }
+    shm = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (shm == MAP_FAILED) {
+        shm = NULL;
+        rc = ENOMEM;
+        sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shm-map errno=%d",
+                   c->virgl_ctx, id, (unsigned long long)size, errno);
+        goto unref;
     }
     /* A buffer starts zeroed: the GL driver sees these bytes from its first use, and the guest must not see a previous owner's. */
-    memset(res->blob_shm, 0, span);
-    rc = virgl_renderer_resource_pin(id, res->blob_shm, span);
+    memset(shm, 0, span);
+    rc = virgl_renderer_resource_pin(id, shm, span, virgl_release_pinned);
     if (rc) {
         sync_trace("virgl blob pin id=%u size=%llu span=%zu rc=%d", id, (unsigned long long)size, span, rc);
         rc = rc == -ENOMEM ? ENOMEM : EINVAL;
         goto unref;
     }
-    res->blob_counted = true;
+    shm = NULL; /* the native buffer now owns the mapping */
     pthread_mutex_lock(&virgl_blob_lock);
     virgl_blob_bytes += span;
-    virgl_blob_shm_bytes += span;
     pthread_mutex_unlock(&virgl_blob_lock);
     if (util_hash_table_set(virgl_resources, virgl_key(id), res) != PIPE_OK) {
         rc = ENOMEM;
@@ -3486,8 +3476,8 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
 #endif
     goto out;
 unref:
-    virgl_renderer_resource_unref(id);          /* before the memory goes: a pinned buffer's storage is that memory */
-    virgl_release_blob(res);                    /* failed before any core reply */
+    virgl_renderer_resource_unref(id);
+    if (shm) munmap(shm, span);   /* a failed pin did not take ownership */
 cleanup:
     free(res);
 out:
