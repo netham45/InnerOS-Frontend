@@ -56,7 +56,8 @@ int main(void) {
  if(user_rc) goto done;
  if(stage(path)) { ps5log("diagnostic staging failed errno=%d",errno); goto done; }
  char *argv[]={path,NULL};
- char *envp[]={"HOME=" PS5WL_DATA_ROOT,"XDG_RUNTIME_DIR=/system_tmp","WAYLAND_DISPLAY=wayland-0",NULL};
+ char *envp[]={"HOME=" PS5WL_DATA_ROOT,"XDG_RUNTIME_DIR=/system_tmp","WAYLAND_DISPLAY=wayland-0",
+               "LD_LIBRARY_PATH=" PS5WL_LIB_DIR,NULL};
  /* Existing foreground-only loader refuses any already-running BigApp.
   * It copies the ELF before returning; no fork/GPU/budget API is added here. */
  child=hbldr_launch(PS5WL_DATA_ROOT,path,STDERR_FILENO,argv,envp);

@@ -322,11 +322,22 @@ Evidence lands in `build/ps5/evidence/lkl/`.
   - a new device-PFN mapping class.
 - Memory for GPU-visible host memory: RADV imports `SHM_ANON` pages via
   `VK_EXT_external_memory_host` (proven coherent cross-process at 16 KiB,
-  8 MiB and 64 MiB). There's no dma-buf or opaque-fd export on PS5.
-- Per-context quota in the app is 128 MiB, at most 2 contexts, because of the
-  ~409 MiB flexible headroom.
+  8 MiB and 64 MiB). Native RADV also exports some CPU-visible allocations
+  as opaque SHM fds; it does not export Linux dma-bufs. Private Direct Venus
+  buffers do not get an fd.
 - Wayland: the compositor socket is `/system_tmp/wayland-0`, and clients use
   wl_shm.
+
+Build `ps5wl-venus-linear-alias` explicitly with `meson compile -C` on the
+configured standalone PS5 compositor build directory. Wrap it in the existing
+`ps5wl-launch-diag.elf` (`DIAGNOSTIC=<oracle ELF>`; set `PS5WL_LIB_DIR` to the
+directory of its matching RADV DSO on the console). Run with no guest running
+and the wrapper TCP 9586 and foreground oracle TCP 9651 readers prearmed.
+The foreground body uses the standard app-manager exit path. It aliases one
+opaque SHM allocation across two native RADV devices and exchanges native `SYNC_FD` semaphores in
+both directions. Its final `PASS` requires GPU readback of the complete,
+alternating pixel patterns for both BGRA8 and RGBA8 LINEAR 1080p images.
+This checks the native backing and fence handoff, not the guest PRIME/DRI3 path.
 
 ## 9. Audio
 

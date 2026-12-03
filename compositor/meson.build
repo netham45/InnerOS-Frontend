@@ -211,6 +211,17 @@ if meson.is_cross_build()
   # alias diagnostic's SDK dlopen() of this library returned NULL on PS5.
   # This target has no libGL/Gallium or guest-core dependency.
   ps5_radv_dso = meson.project_source_root() / '../build/ps5/sysroot/lib/libvulkan.so.1'
+  if not get_option('session')
+    executable('ps5wl-venus-linear-alias',
+      ['tests/venus-linear-alias.c', 'src/backend/ps5/safety.c', pdisp_sources,
+        '../common/ps5log/ps5log.c'],
+      include_directories: includes + [include_directories('src/backend/ps5', '../common/ps5log')],
+      dependencies: [dependency('threads'), wlroots, wayland_server,
+        cc.find_library('kernel_sys'), cc.find_library('SceSystemService'), cc.find_library('SceVideoOut'),
+        declare_dependency(link_with: mouse_import)],
+      link_args: [ps5_radv_dso, ps5_runpath],
+      build_by_default: false)
+  endif
   occlusion_glslang = find_program('glslangValidator', 'glslang', native: true)
   occlusion_shaders = []
   foreach stage : ['vert', 'frag']
