@@ -127,10 +127,17 @@ jobs:
               path = output / name
               shutil.copyfile(source, path)  # Resolve Mesa's SONAME symlinks.
               files.append({'name': name, 'size': path.stat().st_size})
+          # The session's BOOT recipe parser is compiled from the sealed core's
+          # ps5/app/ps5wl_boot_core.c, so advertise striped disks only when that
+          # core declares them and the compiled parser accepts the :stripe1 layout.
+          core_features = read_json(core / 'core.manifest.json').get('features', [])
+          parser = (core / 'ps5/app/ps5wl_boot_core.c').read_text()
+          features = ['disk_stripe_v1'] if 'disk_stripe_v1' in core_features and 'stripe1' in parser else []
           manifest = {
               'repo': os.environ['GITHUB_REPOSITORY'],
               'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
               'files': files,
+              'features': features,
               'build_inputs': {
                   'core': {
                       'repo': os.environ['CORE_REPO'], 'tag': os.environ['CORE_TAG'],
