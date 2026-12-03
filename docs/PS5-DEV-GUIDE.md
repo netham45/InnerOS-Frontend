@@ -334,10 +334,13 @@ configured standalone PS5 compositor build directory. Wrap it in the existing
 directory of its matching RADV DSO on the console). Run with no guest running
 and the wrapper TCP 9586 and foreground oracle TCP 9651 readers prearmed.
 The foreground body uses the standard app-manager exit path. It aliases one
-opaque SHM allocation across two native RADV devices and exchanges native `SYNC_FD` semaphores in
-both directions. Its final `PASS` requires GPU readback of the complete,
-alternating pixel patterns for both BGRA8 and RGBA8 LINEAR 1080p images.
-This checks the native backing and fence handoff, not the guest PRIME/DRI3 path.
+opaque SHM allocation across two native RADV devices and exchanges native
+`SYNC_FD` semaphores in both directions. Its final `PASS` requires GPU readback
+of alternating pixel patterns for BGRA8 and RGBA8 LINEAR at 1080p and 4K.
+`flexible` lines isolate producer, CPU-only mmap (before and after touch),
+Vulkan import, and teardown. On frontend v0.1.41 every separate mmap charged
+8 MiB per 1080p image or 32 MiB per 4K image, before touching any page.
+This checks native backing and fences, not guest PRIME/DRI3.
 
 ## 9. Audio
 

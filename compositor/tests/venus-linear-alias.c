@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -18,8 +19,7 @@
 #define SYNC_HANDLE VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT
 #define FENCE_NS UINT64_C(3000000000)
 
-enum { WIDTH = 1920, HEIGHT = 1080, PIXEL_BYTES = 4, READ_BYTES = WIDTH * HEIGHT * PIXEL_BYTES,
-       ROUNDS = 4 };
+enum { PIXEL_BYTES = 4, ROUNDS = 4 };
 
 static const VkImageSubresourceRange color_range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 static const VkImageUsageFlags image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -65,6 +65,15 @@ fail(const char *stage, VkResult result)
     PFN_vk##name name = (PFN_vk##name) vkGetDeviceProcAddr(device, "vk" #name); \
     REQUIRE(name, "vk" #name)
 
+static size_t
+flexible_available(void)
+{
+    extern int sceKernelAvailableFlexibleMemorySize(size_t *);
+    size_t bytes = 0;
+    REQUIRE(sceKernelAvailableFlexibleMemorySize(&bytes) == 0, "flexible memory query");
+    return bytes;
+}
+
 static uint32_t
 memory_type(const VkPhysicalDeviceMemoryProperties *properties, uint32_t bits,
             VkMemoryPropertyFlags required)
@@ -79,7 +88,7 @@ memory_type(const VkPhysicalDeviceMemoryProperties *properties, uint32_t bits,
 
 static void
 make_side(struct side *s, VkPhysicalDevice physical, uint32_t family,
-          const VkPhysicalDeviceMemoryProperties *properties, VkFormat format)
+          const VkPhysicalDeviceMemoryProperties *properties, VkFormat format, VkExtent2D extent)
 {
     static const char *const extensions[] = {
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
@@ -101,12 +110,14 @@ make_side(struct side *s, VkPhysicalDevice physical, uint32_t family,
     };
     const VkImageCreateInfo image = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &external,
         .flags = VK_IMAGE_CREATE_ALIAS_BIT, .imageType = VK_IMAGE_TYPE_2D, .format = format,
-        .extent = { WIDTH, HEIGHT, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .extent = { extent.width, extent.height, 1 }, .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_LINEAR, .usage = image_usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     VK(vkCreateImage(s->device, &image, NULL, &s->image));
 
     const VkBufferCreateInfo buffer = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = READ_BYTES, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+        .size = (VkDeviceSize)extent.width * extent.height * PIXEL_BYTES,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
     VK(vkCreateBuffer(s->device, &buffer, NULL, &s->read_buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(s->device, s->read_buffer, &req);
@@ -137,7 +148,7 @@ make_side(struct side *s, VkPhysicalDevice physical, uint32_t family,
 
 static void
 bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryProperties *properties,
-             VkFormat format)
+             VkFormat format, VkExtent2D extent)
 {
     VkMemoryRequirements ar, br;
     vkGetImageMemoryRequirements(a->device, a->image, &ar);
@@ -153,6 +164,7 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
         .pNext = &dedicated, .allocationSize = ar.size, .memoryTypeIndex = type };
     VK(vkAllocateMemory(a->device, &alloc, NULL, &a->memory));
     VK(vkBindImageMemory(a->device, a->image, a->memory, 0));
+    report("flexible producer=%zu", flexible_available());
 
     DEVICE_PROC(a->device, GetMemoryFdKHR);
     const VkMemoryGetFdInfoKHR fd_info = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
@@ -162,6 +174,18 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
     struct stat st;
     REQUIRE(fstat(fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size >= ar.size,
             "opaque fd has full shared-memory extent");
+    /* vrend's current copy importer only maps CPU-readable pages. Measure
+     * that independently of a second GPU-granted opaque import. */
+    void *cpu_alias = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    REQUIRE(cpu_alias != MAP_FAILED, "CPU-only shared alias");
+    report("flexible cpu_alias_mapped=%zu", flexible_available());
+    const volatile uint8_t *pages = cpu_alias;
+    unsigned sample = 0;
+    for (size_t off = 0; off < (size_t)st.st_size; off += 16384)
+        sample += pages[off];
+    report("flexible cpu_alias_touched=%zu checksum=%u", flexible_available(), sample);
+    REQUIRE(munmap(cpu_alias, (size_t)st.st_size) == 0, "CPU-only shared alias unmap");
+    report("flexible cpu_alias_unmapped=%zu", flexible_available());
     const VkImportMemoryFdInfoKHR import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
         .handleType = MEMORY_HANDLE, .fd = fd };
     dedicated.pNext = &import;
@@ -178,11 +202,12 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
     vkGetImageSubresourceLayout(a->device, a->image, &sub, &al);
     vkGetImageSubresourceLayout(b->device, b->image, &sub, &bl);
     REQUIRE(al.size == bl.size && al.offset == bl.offset && al.rowPitch == bl.rowPitch &&
-            al.rowPitch >= WIDTH * PIXEL_BYTES && al.offset <= ar.size && al.size <= ar.size - al.offset &&
-            (HEIGHT - 1) * al.rowPitch + WIDTH * PIXEL_BYTES <= al.size, "LINEAR layout fits shared extent");
-    report("layout format=%u type=%u flags=%#x bytes=%" PRIu64 " fd_bytes=%" PRIu64
+            al.rowPitch >= extent.width * PIXEL_BYTES && al.offset <= ar.size && al.size <= ar.size - al.offset &&
+            (extent.height - 1) * al.rowPitch + extent.width * PIXEL_BYTES <= al.size,
+            "LINEAR layout fits shared extent");
+    report("layout format=%u %ux%u type=%u flags=%#x bytes=%" PRIu64 " fd_bytes=%" PRIu64
            " alignment=%" PRIu64 " stride=%" PRIu64 " offset=%" PRIu64,
-           (unsigned)format, type, properties->memoryTypes[type].propertyFlags,
+           (unsigned)format, extent.width, extent.height, type, properties->memoryTypes[type].propertyFlags,
            (uint64_t)ar.size, (uint64_t)st.st_size, (uint64_t)ar.alignment,
            (uint64_t)al.rowPitch, (uint64_t)al.offset);
 
@@ -207,7 +232,7 @@ image_barrier(struct side *s, VkImageLayout old_layout, uint32_t from, uint32_t 
 }
 
 static void
-record(struct side *s, uint32_t family, unsigned frame, int first)
+record(struct side *s, uint32_t family, unsigned frame, int first, VkExtent2D extent)
 {
     VK(vkResetCommandPool(s->device, s->pool, 0));
     const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -222,7 +247,7 @@ record(struct side *s, uint32_t family, unsigned frame, int first)
                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
                       VK_ACCESS_TRANSFER_READ_BIT);
         const VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .imageExtent = { WIDTH, HEIGHT, 1 } };
+            .imageExtent = { extent.width, extent.height, 1 } };
         vkCmdCopyImageToBuffer(s->cmd, s->image, VK_IMAGE_LAYOUT_GENERAL, s->read_buffer, 1, &copy);
         const VkBufferMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
@@ -242,12 +267,12 @@ record(struct side *s, uint32_t family, unsigned frame, int first)
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
         .clearValue.color.float32 = { rgb & 1u, (rgb >> 1) & 1u, (rgb >> 2) & 1u, 1.0f } };
     const VkRenderingInfo rendering = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea.extent = { WIDTH, HEIGHT }, .layerCount = 1,
+        .renderArea.extent = extent, .layerCount = 1,
         .colorAttachmentCount = 1, .pColorAttachments = &attachment };
     const VkClearAttachment clear = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
         .clearValue.color.float32 = { !(rgb & 1u), !(rgb & 2u), !(rgb & 4u), 1.0f } };
-    const VkClearRect right = { .rect = { .offset.x = WIDTH / 2, .extent = { WIDTH / 2, HEIGHT } },
-        .layerCount = 1 };
+    const VkClearRect right = { .rect = { .offset.x = extent.width / 2,
+        .extent = { extent.width / 2, extent.height } }, .layerCount = 1 };
     vkCmdBeginRendering(s->cmd, &rendering);
     vkCmdClearAttachments(s->cmd, 1, &clear, 1, &right);
     vkCmdEndRendering(s->cmd);
@@ -290,7 +315,7 @@ handoff(struct side *from, struct side *to)
 }
 
 static void
-verify(const struct side *s, unsigned writer_frame, VkFormat format)
+verify(const struct side *s, unsigned writer_frame, VkFormat format, VkExtent2D extent)
 {
     const unsigned rgb = writer_frame + 1;
     const unsigned red = format == VK_FORMAT_B8G8R8A8_UNORM ? 2 : 0;
@@ -299,10 +324,10 @@ verify(const struct side *s, unsigned writer_frame, VkFormat format)
     left[1] = (rgb & 2) ? 255 : 0;
     left[2 - red] = (rgb & 4) ? 255 : 0;
     const uint8_t right[] = { 255 - left[0], 255 - left[1], 255 - left[2], 255 };
-    for (unsigned y = 0; y < HEIGHT; y++) {
-        for (unsigned x = 0; x < WIDTH; x++) {
-            const uint8_t *want = x < WIDTH / 2 ? left : right;
-            const uint8_t *have = &s->readback[(y * WIDTH + x) * PIXEL_BYTES];
+    for (unsigned y = 0; y < extent.height; y++) {
+        for (unsigned x = 0; x < extent.width; x++) {
+            const uint8_t *want = x < extent.width / 2 ? left : right;
+            const uint8_t *have = &s->readback[(y * extent.width + x) * PIXEL_BYTES];
             if (memcmp(have, want, PIXEL_BYTES) != 0) {
                 report("format=%u frame=%u x=%u y=%u have=%02x%02x%02x%02x want=%02x%02x%02x%02x",
                        (unsigned)format, writer_frame, x, y, have[0], have[1], have[2], have[3],
@@ -331,7 +356,7 @@ finish_side(struct side *s)
 
 static void
 run_format(VkPhysicalDevice physical, uint32_t family, const VkPhysicalDeviceMemoryProperties *properties,
-           VkFormat format)
+           VkFormat format, VkExtent2D extent)
 {
     const VkPhysicalDeviceExternalImageFormatInfo external = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, .handleType = MEMORY_HANDLE,
@@ -346,21 +371,21 @@ run_format(VkPhysicalDevice physical, uint32_t family, const VkPhysicalDeviceMem
     const VkExternalMemoryFeatureFlags required = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
         VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
     REQUIRE((p.externalMemoryFeatures & required) == required && (p.compatibleHandleTypes & MEMORY_HANDLE) &&
-            props.imageFormatProperties.maxExtent.width >= WIDTH && props.imageFormatProperties.maxExtent.height >= HEIGHT,
+            props.imageFormatProperties.maxExtent.width >= extent.width &&
+            props.imageFormatProperties.maxExtent.height >= extent.height,
             "external LINEAR image properties");
 
-    extern int sceKernelAvailableFlexibleMemorySize(size_t *);
-    size_t before = 0, aliased = 0, released = 0;
-    const int before_rc = sceKernelAvailableFlexibleMemorySize(&before);
     struct side sides[2] = {0};
     for (unsigned i = 0; i < 2; i++)
-        make_side(&sides[i], physical, family, properties, format);
-    bind_aliases(&sides[0], &sides[1], properties, format);
-    const int alias_rc = sceKernelAvailableFlexibleMemorySize(&aliased);
+        make_side(&sides[i], physical, family, properties, format, extent);
+    report("flexible before format=%u %ux%u bytes=%zu",
+           (unsigned)format, extent.width, extent.height, flexible_available());
+    bind_aliases(&sides[0], &sides[1], properties, format, extent);
+    report("flexible imported=%zu", flexible_available());
 
     for (unsigned frame = 0; frame <= ROUNDS; frame++) {
         struct side *s = &sides[frame & 1], *peer = &sides[(frame + 1) & 1];
-        record(s, family, frame, frame == 0);
+        record(s, family, frame, frame == 0, extent);
         submit(s, frame == 0);
         /* Export this writer's completion before any CPU wait on it. When
          * the peer submits next, its wait is the imported sync dependency. */
@@ -371,18 +396,18 @@ run_format(VkPhysicalDevice physical, uint32_t family, const VkPhysicalDeviceMem
              * readback buffer safely on the next turn. */
             VK(vkWaitForFences(peer->device, 1, &peer->fence, VK_TRUE, FENCE_NS));
             if (frame > 1)
-                verify(peer, frame - 2, format);
+                verify(peer, frame - 2, format, extent);
         }
     }
     struct side *last = &sides[ROUNDS & 1];
     VK(vkWaitForFences(last->device, 1, &last->fence, VK_TRUE, FENCE_NS));
-    verify(last, ROUNDS - 1, format);
+    verify(last, ROUNDS - 1, format, extent);
     finish_side(&sides[0]);
+    report("flexible exporter_destroyed=%zu", flexible_available());
     finish_side(&sides[1]);
-    const int release_rc = sceKernelAvailableFlexibleMemorySize(&released);
-    report("flexible format=%u before=%zu/%#x aliased=%zu/%#x released=%zu/%#x",
-           (unsigned)format, before, before_rc, aliased, alias_rc, released, release_rc);
-    report("format=%u PASS %u alternating GPU writes/reads via native SYNC_FD", (unsigned)format, ROUNDS);
+    report("flexible released=%zu", flexible_available());
+    report("format=%u %ux%u PASS %u alternating GPU writes/reads via native SYNC_FD",
+           (unsigned)format, extent.width, extent.height, ROUNDS);
 }
 
 int
@@ -433,8 +458,11 @@ main(void)
 
     VkPhysicalDeviceMemoryProperties properties;
     vkGetPhysicalDeviceMemoryProperties(physical, &properties);
-    run_format(physical, family, &properties, VK_FORMAT_B8G8R8A8_UNORM);
-    run_format(physical, family, &properties, VK_FORMAT_R8G8B8A8_UNORM);
+    const VkExtent2D sizes[] = {{ 1920, 1080 }, { 3840, 2160 }};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        run_format(physical, family, &properties, VK_FORMAT_B8G8R8A8_UNORM, sizes[i]);
+        run_format(physical, family, &properties, VK_FORMAT_R8G8B8A8_UNORM, sizes[i]);
+    }
     vkDestroyInstance(instance, NULL);
     report("PASS native opaque SHM LINEAR image alias and fence handoff in both directions");
     ps5log_flush_wait(1000);
