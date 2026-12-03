@@ -143,6 +143,7 @@ struct image {
     VkImage vk;
     VkDeviceMemory mem;
     xcb_pixmap_t pixmap;
+    VkDeviceSize offset;
     int fd;
 };
 
@@ -220,6 +221,7 @@ static struct image create_image(VkPhysicalDevice physical, xcb_connection_t *x,
     vkGetImageSubresourceLayout(device, image.vk, &sr, &layout);
     if (layout.rowPitch < 4u * w || layout.rowPitch > UINT32_MAX || layout.offset > UINT32_MAX)
         fail("valid linear row stride", layout.rowPitch);
+    image.offset = layout.offset;
     const int pass = dup(image.fd);
     if (pass < 0)
         fail("duplicate PRIME fd for Xwayland", pass);
@@ -250,6 +252,11 @@ static void fill(VkQueue queue, VkCommandPool pool, const struct image *image,
                          0, 0, NULL, 0, NULL, 1, &transition);
     const VkClearColorValue green = { .float32 = { 0, 1, 0, 1 } };
     vkCmdClearColorImage(cmd, image->vk, VK_IMAGE_LAYOUT_GENERAL, &green, 1, &color);
+    /* The PRIME consumer reads the shared image through a CPU mapping. */
+    const VkMemoryBarrier publish = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &publish, 0, NULL, 0, NULL);
     vk(vkEndCommandBuffer(cmd), "end clear");
     const VkTimelineSemaphoreSubmitInfo timeline = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
         .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &epoch };
@@ -268,6 +275,30 @@ static bool green_pixel(xcb_get_image_reply_t *reply)
         return false;
     const uint8_t *data = xcb_get_image_data(reply);
     return data[0] == 0 && data[1] == 255 && data[2] == 0;
+}
+
+static void report_readback(const struct image *image, const xcb_get_image_reply_t *reply)
+{
+    if (reply) {
+        const int size = xcb_get_image_data_length(reply);
+        fprintf(stderr, "Xwayland GetImage depth=%u bytes=%d\n", reply->depth, size);
+        if (size >= 4) {
+            const uint8_t *data = xcb_get_image_data(reply);
+            fprintf(stderr, "Xwayland pixel %02x %02x %02x %02x\n", data[0], data[1], data[2], data[3]);
+        }
+    } else {
+        fputs("Xwayland GetImage returned no reply\n", stderr);
+    }
+    void *mapping;
+    const VkResult result = vkMapMemory(device, image->mem, 0, VK_WHOLE_SIZE, 0, &mapping);
+    if (result == VK_SUCCESS) {
+        const uint8_t *data = (const uint8_t *)mapping + image->offset;
+        fprintf(stderr, "Venus producer pixel at offset %llu: %02x %02x %02x %02x\n",
+                (unsigned long long)image->offset, data[0], data[1], data[2], data[3]);
+        vkUnmapMemory(device, image->mem);
+    } else {
+        fprintf(stderr, "Could not map Venus producer for readback: %d\n", result);
+    }
 }
 
 struct sync_export {
@@ -296,6 +327,7 @@ struct x11_read {
     int phase_fd;
     xcb_get_image_reply_t *pixel;
     xcb_generic_error_t *error;
+    xcb_generic_error_t *copy_error;
 };
 
 /* Even XCB calls that appear nonblocking can wait on the connection. The
@@ -305,7 +337,8 @@ static void *read_x11_pixel(void *arg)
     struct x11_read *reader = arg;
     xcb_connection_t *x = reader->connection;
     puts("TEST queuing Xwayland CopyArea");
-    xcb_copy_area(x, reader->pixmap, reader->scratch, reader->gc, 0, 0, 0, 0, 1, 1);
+    const xcb_void_cookie_t copy = xcb_copy_area_checked(x, reader->pixmap,
+        reader->scratch, reader->gc, 0, 0, 0, 0, 1, 1);
     puts("TEST queuing Xwayland GetImage");
     const xcb_get_image_cookie_t check = xcb_get_image(x, XCB_IMAGE_FORMAT_Z_PIXMAP,
         reader->scratch, 0, 0, 1, 1, UINT32_MAX);
@@ -314,6 +347,7 @@ static void *read_x11_pixel(void *arg)
         reader->pixel = xcb_get_image_reply(x, check, &reader->error);
         if (write(reader->phase_fd, "R", 1) != 1)
             perror("notify completed Xwayland read");
+        reader->copy_error = xcb_request_check(x, copy);
     }
     close(reader->phase_fd);
     return NULL;
@@ -392,8 +426,14 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     if (pthread_join(reader_thread, NULL))
         fail("join Xwayland reader", -1);
     close(phase.fd);
-    if (reader.error || !green_pixel(reader.pixel))
-        fail("VirGL consumed the expected GPU-written pixel", reader.error ? reader.error->error_code : -1);
+    if (reader.copy_error)
+        fail("Xwayland CopyArea X11 error", reader.copy_error->error_code);
+    if (reader.error)
+        fail("Xwayland GetImage X11 error", reader.error->error_code);
+    if (!green_pixel(reader.pixel)) {
+        report_readback(image, reader.pixel);
+        fail("VirGL consumed the expected GPU-written pixel", -1);
+    }
     puts("PASS Xwayland read the new pixel after the writer fence");
     close(fence.fd);
     free(reader.pixel);
