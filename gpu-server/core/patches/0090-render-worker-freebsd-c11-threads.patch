@@ -1,0 +1,18 @@
+FreeBSD 14 provides the C11 threads header but not the worker's thrd_* link
+symbols. Use the pthread-backed C11 implementation already used by bundled
+Mesa on that host, without changing the Linux or PS5 path.
+
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -29,7 +29,11 @@
+ #include <sys/wait.h>
+ #endif
+ #include <sys/types.h>
++#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
++#include "c11/threads.h"
++#else
+ #include <threads.h>
++#endif
+ #include <unistd.h>
+ 
+ struct minijail;
