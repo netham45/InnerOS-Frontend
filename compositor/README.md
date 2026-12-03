@@ -8,8 +8,9 @@ while the Linux guest's display surface has focus (they then belong to the guest
 Alt+Escape, Super+Escape, Ctrl+Alt+Backspace and DualSense Options+Share ask to quit
 (see "Guest session and Quit" below).
 
-All builds enter the pinned rootless build container through `env/run`; Ubuntu
-compiler tools, development libraries, scanner and XKB data are not used.
+All builds enter the Ubuntu 26.04 LTS rootless build container through `env/run`.
+Compiler tools, development libraries, scanner and XKB data from the workstation
+are not used.
 
 ```sh
 make deps-host

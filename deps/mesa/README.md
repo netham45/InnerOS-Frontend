@@ -7,7 +7,7 @@ order, then applies this directory's patches. Pacbrew explicitly labels its
 PS5 patches experimental; successful compilation is not evidence of GPU
 correctness.
 
-Build in the pinned environment after the core host and PS5 sysroots exist:
+Build in the container after the core host and PS5 sysroots exist:
 
 ```
 env/run deps/mesa/build.sh tools
@@ -17,8 +17,8 @@ env/run clients/vkcube/build.sh host
 env/run clients/vkcube/build.sh ps5
 ```
 
-`tools` builds matching `mesa_clc` and `vtn_bindgen2` using the pinned
-container's LLVM/Clang and SPIR-V build tools. `host` builds lavapipe from the
+`tools` builds matching `mesa_clc` and `vtn_bindgen2` using the container's
+LLVM 23 and its matching SPIR-V translator. `host` builds lavapipe from the
 same patched Mesa source and uses only the project's host Wayland sysroot.
 `ps5` uses the SDK cross toolchain and project's PS5 Wayland static libraries.
 The PS5 RADV/Zink builds enable Mesa's shader cache with SHA-pinned static zlib

@@ -84,19 +84,19 @@ Every claim about the console is either cited evidence or marked
 
 The WSL2 Ubuntu 24.04 host is only where the environment is set up; nothing is
 built against its packages or toolchain. All builds run inside the rootless
-podman image `ps5wl-build` (`env/Containerfile`, pinned by digest and package
-snapshot in `env/env.lock.json`), entered with `env/run <cmd...>`. Every library
+Podman image `ps5wl-build` (Ubuntu 26.04 LTS, `env/Containerfile` and
+`env/env.lock.json`), entered with `env/run <cmd...>`. Every project library
 for host and PS5, including wayland-scanner, expat, libffi and xkeyboard-config
 data, comes from `deps/versions.lock.json`; pkg-config is confined to the
 sysroot with `PKG_CONFIG_LIBDIR`.
 
-Resolved pins (2026-10-16): Arch Linux image digest
-`sha256:363129b67b2bc6c5a634f8fb4961a7e2eba213a2ec075d159127b1260290a722`
-with the Arch Linux Archive snapshot `2026/10/15` (LLVM/clang 23.1.1, meson
-1.12.1). `env/run` builds the image on first use and sets
-`PS5WL_BUILD_ENV=1` and `LLVM_CONFIG=/usr/bin/llvm-config`. ps5-payload-sdk
-v0.44 (official ZIP, checksum in `toolchain/sdk.lock.json`; libc++/libc++abi/
-libunwind bundled).
+The image uses the standard Ubuntu package mirrors and apt.llvm.org for LLVM
+23. The host Mesa tools require a matching SPIR-V translator, so the image
+builds the pinned upstream release against LLVM 23.1. `env/run` builds the
+image on first use, and the image sets `PS5WL_BUILD_ENV=1` and
+`LLVM_CONFIG=/usr/lib/llvm-23/bin/llvm-config`. The ps5-payload-sdk v0.44
+official ZIP stays checksum-pinned in `toolchain/sdk.lock.json`; it bundles
+libc++/libc++abi/libunwind.
 
 ## Repository layout and ownership
 
