@@ -678,7 +678,7 @@ int main(int argc, char **argv)
     xcb_gcontext_t gc = xcb_generate_id(x);
     xcheck(x, xcb_create_gc_checked(x, gc, scratch, 0, NULL), "create scratch GC");
     xcb_window_t window = xcb_generate_id(x);
-    xcheck(x, xcb_create_window_checked(x, screen->root_depth, window, screen->root, 0, 0, 128, 128,
+    xcheck(x, xcb_create_window_checked(x, screen->root_depth, window, screen->root, 0, 0, w, h,
                0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL), "create Present window");
     const xcb_present_event_t present_id = xcb_generate_id(x);
     xcb_special_event_t *events = xcb_register_for_special_xge(x, &xcb_present_id, present_id, NULL);
@@ -697,6 +697,14 @@ int main(int argc, char **argv)
         fail("Xwayland accepted a non-dma-buf fd", 0);
     free(bad_dri3);
     xcheck(x, xcb_map_window_checked(x, window), "map Present window");
+    xcb_get_window_attributes_reply_t *mapped = xcb_get_window_attributes_reply(
+        x, xcb_get_window_attributes(x, window), NULL);
+    if (!mapped)
+        fail("read Present window map state", xcb_connection_has_error(x));
+    printf("TEST Present window %ux%u map_state=%u\n", w, h, mapped->map_state);
+    if (mapped->map_state != XCB_MAP_STATE_VIEWABLE)
+        fail("Present window is viewable", mapped->map_state);
+    free(mapped);
 
     /* Do not wait for a real OOM: a further 320 MiB cannot fit the opt-in
      * limit while either chain is live. The device must remain usable. */
