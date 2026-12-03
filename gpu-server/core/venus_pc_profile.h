@@ -5,7 +5,9 @@
 #include <ucontext.h>
 
 #if defined(PS5WL_PS5) || (defined(__linux__) && defined(__x86_64__))
-#define VENUS_PC_SIGNAL SIGUSR1
+/* SIGUSR1 is compositor HALT, SIGUSR2 is its watchdog, and PS5
+ * SIGRTMAX is the LKL bridge kick. Keep this reservation private to gpud. */
+#define VENUS_PC_SIGNAL_OFFSET 8
 #define VENUS_PC_TARGETS 32
 #define VENUS_PC_BINS 512
 #define VENUS_PC_REPORT 32
@@ -20,6 +22,7 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2 && ATOMIC
 struct venus_pc_target {
     pthread_t thread;
     bool live;
+    bool signal_was_blocked;
     _Atomic bool in_batch;
     _Atomic int state;
     uint32_t ctx, tid;
@@ -40,6 +43,7 @@ static pthread_t pc_thread;
 static struct sigaction pc_old_signal;
 static _Atomic bool pc_stop;
 static bool pc_started;
+static int pc_signal;
 static unsigned pc_context;
 
 static void venus_pc_handler(int signo, siginfo_t *info, void *context)
@@ -171,7 +175,7 @@ static void *venus_pc_main(void *unused)
                 atomic_load_explicit(&t->state, memory_order_relaxed) != VENUS_PC_IDLE) continue;
             next = (i + 1) % VENUS_PC_TARGETS;
             atomic_store_explicit(&t->state, VENUS_PC_ARMED, memory_order_release);
-            if (!pthread_kill(t->thread, VENUS_PC_SIGNAL)) sent++;
+            if (!pthread_kill(t->thread, pc_signal)) sent++;
             else atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
             break;
         }
@@ -194,26 +198,28 @@ static void *venus_pc_main(void *unused)
 
 static void venus_pc_start(unsigned context)
 {
-    struct sigaction action = { .sa_sigaction = venus_pc_handler, .sa_flags = SA_SIGINFO | SA_RESTART };
-    if (sigaction(VENUS_PC_SIGNAL, NULL, &pc_old_signal) || pc_old_signal.sa_handler != SIG_DFL) {
-        ps5log("gpud venus pc disabled: SIGUSR1 unavailable");
+    pc_signal = SIGRTMIN + VENUS_PC_SIGNAL_OFFSET;
+    if (pc_signal >= SIGRTMAX || sigaction(pc_signal, NULL, &pc_old_signal) ||
+        pc_old_signal.sa_handler != SIG_DFL) {
+        ps5log("gpud venus pc disabled: diagnostic signal %d unavailable", pc_signal);
         return;
     }
+    struct sigaction action = { .sa_sigaction = venus_pc_handler, .sa_flags = SA_SIGINFO | SA_RESTART };
     sigemptyset(&action.sa_mask);
-    if (sigaction(VENUS_PC_SIGNAL, &action, NULL)) {
-        ps5log("gpud venus pc disabled: cannot install SIGUSR1 handler");
+    if (sigaction(pc_signal, &action, NULL)) {
+        ps5log("gpud venus pc disabled: cannot install diagnostic signal %d handler", pc_signal);
         return;
     }
     pc_context = context;
     atomic_store_explicit(&pc_stop, false, memory_order_relaxed);
     const int rc = pthread_create(&pc_thread, NULL, venus_pc_main, NULL);
     if (rc) {
-        sigaction(VENUS_PC_SIGNAL, &pc_old_signal, NULL);
+        sigaction(pc_signal, &pc_old_signal, NULL);
         ps5log("gpud venus pc disabled: pthread_create rc=%d", rc);
         return;
     }
     pc_started = true;
-    ps5log("gpud venus pc enabled ctx=%u cap=131072", context);
+    ps5log("gpud venus pc enabled ctx=%u cap=131072 signal=%d", context, pc_signal);
 }
 
 static void venus_pc_stop(void)
@@ -222,24 +228,29 @@ static void venus_pc_stop(void)
     atomic_store_explicit(&pc_stop, true, memory_order_relaxed);
     pthread_join(pc_thread, NULL);
     struct sigaction current;
-    if (!sigaction(VENUS_PC_SIGNAL, NULL, &current) &&
+    if (!sigaction(pc_signal, NULL, &current) &&
         (current.sa_flags & SA_SIGINFO) && current.sa_sigaction == venus_pc_handler)
-        sigaction(VENUS_PC_SIGNAL, &pc_old_signal, NULL);
+        sigaction(pc_signal, &pc_old_signal, NULL);
     pc_started = false;
 }
 
 static void venus_pc_register(struct venus_metrics *m)
 {
     if (!pc_started || m->capacity != 131072 || (pc_context && pc_context != m->ctx_id)) return;
-    sigset_t mask;
-    if (pthread_sigmask(SIG_SETMASK, NULL, &mask) || sigismember(&mask, VENUS_PC_SIGNAL) != 0) {
-        ps5log("gpud venus pc skipped ctx=%u: SIGUSR1 blocked", m->ctx_id);
-        return;
-    }
+    sigset_t signal, previous;
+    sigemptyset(&signal);
+    sigaddset(&signal, pc_signal);
+    bool mask_error = false;
     pthread_mutex_lock(&pc_lock);
     for (unsigned i = 0; i < VENUS_PC_TARGETS; i++) {
         struct venus_pc_target *t = &pc_targets[i];
         if (t->live) continue;
+        int rc = pthread_sigmask(SIG_UNBLOCK, &signal, &previous);
+        if (rc) {
+            mask_error = true;
+            break;
+        }
+        t->signal_was_blocked = sigismember(&previous, pc_signal) == 1;
         t->thread = pthread_self();
 #ifdef PS5WL_PS5
         t->tid = pthread_getthreadid_np();
@@ -256,7 +267,10 @@ static void venus_pc_register(struct venus_metrics *m)
         break;
     }
     pthread_mutex_unlock(&pc_lock);
-    if (!m->pc_in_batch) ps5log("gpud venus pc skipped ctx=%u: all sampler slots in use", m->ctx_id);
+    if (mask_error)
+        ps5log("gpud venus pc skipped ctx=%u: cannot unblock diagnostic signal %d", m->ctx_id, pc_signal);
+    else if (!m->pc_in_batch)
+        ps5log("gpud venus pc skipped ctx=%u: all sampler slots in use", m->ctx_id);
 }
 
 static void venus_pc_unregister(void)
@@ -264,9 +278,18 @@ static void venus_pc_unregister(void)
     struct venus_pc_target *t = atomic_load_explicit(&pc_self, memory_order_relaxed);
     if (!t) return;
     pthread_mutex_lock(&pc_lock);
+    /* No sender can target this slot after live is cleared. Ring teardown
+     * joins the thread before gpud restores the process-wide disposition. */
+    const bool restore_mask = t->signal_was_blocked;
     t->live = false;
     atomic_store_explicit(&pc_self, NULL, memory_order_relaxed);
     pthread_mutex_unlock(&pc_lock);
+    if (restore_mask) {
+        sigset_t signal;
+        sigemptyset(&signal);
+        sigaddset(&signal, pc_signal);
+        pthread_sigmask(SIG_BLOCK, &signal, NULL);
+    }
 }
 #else
 static void venus_pc_start(unsigned context) { (void)context; }
