@@ -537,7 +537,8 @@ static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t 
                 }
                 fail("Present Complete and IdleNotify within five seconds", (complete ? 2 : 0) | idle);
             }
-            usleep(10000);
+            const struct timespec pause = { .tv_nsec = 10 * 1000 * 1000 };
+            nanosleep(&pause, NULL);
             continue;
         }
         const xcb_present_generic_event_t *generic = (void *)event;
