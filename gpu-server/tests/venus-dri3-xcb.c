@@ -144,6 +144,7 @@ struct image {
     VkDeviceMemory mem;
     xcb_pixmap_t pixmap;
     VkDeviceSize offset;
+    uint32_t memory_type;
     int fd;
 };
 
@@ -159,7 +160,8 @@ static bool supports_image(VkPhysicalDevice physical, VkFormat format, uint64_t 
     const VkPhysicalDeviceImageFormatInfo2 info = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &mod,
         .format = format, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
     };
     VkExternalImageFormatProperties ext_props = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
     VkImageFormatProperties2 props = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props };
@@ -186,7 +188,8 @@ static struct image create_image(VkPhysicalDevice physical, xcb_connection_t *x,
         .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = { w, h, 1 },
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     struct image image = { .fd = -1 };
@@ -207,6 +210,7 @@ static struct image create_image(VkPhysicalDevice physical, xcb_connection_t *x,
             break;
     if (type == mp.memoryTypeCount)
         fail("coherent external memory type", mr.memoryTypeBits);
+    image.memory_type = type;
     const VkMemoryDedicatedAllocateInfo ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
                                                 .image = image.vk };
     const VkExportMemoryAllocateInfo exp = { .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
@@ -277,7 +281,72 @@ static bool green_pixel(xcb_get_image_reply_t *reply)
     return data[0] == 0 && data[1] == 255 && data[2] == 0;
 }
 
-static void report_readback(const struct image *image, const xcb_get_image_reply_t *reply)
+static void report_producer(const struct image *image, const char *phase)
+{
+    void *mapping;
+    const VkResult result = vkMapMemory(device, image->mem, 0, VK_WHOLE_SIZE, 0, &mapping);
+    if (result == VK_SUCCESS) {
+        const uint8_t *data = (const uint8_t *)mapping + image->offset;
+        fprintf(stderr, "%s: Venus producer offset %llu pixel %02x %02x %02x %02x\n",
+                phase, (unsigned long long)image->offset, data[0], data[1], data[2], data[3]);
+        vkUnmapMemory(device, image->mem);
+    } else {
+        fprintf(stderr, "%s: could not map Venus producer: %d\n", phase, result);
+    }
+}
+
+/* Sample the image through the Vulkan transfer path, independently of the
+ * layout offset used by the direct map and by DRI3. Only run on failure. */
+static void report_vulkan_image(const struct image *image, VkQueue queue, VkCommandPool pool)
+{
+    const VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buffer;
+    vk(vkCreateBuffer(device, &ci, NULL, &buffer), "create diagnostic readback buffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    if (!(req.memoryTypeBits & (UINT32_C(1) << image->memory_type)))
+        fail("diagnostic readback requires the test's coherent memory type", req.memoryTypeBits);
+    const VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = image->memory_type };
+    VkDeviceMemory memory;
+    vk(vkAllocateMemory(device, &alloc, NULL, &memory), "allocate diagnostic readback buffer");
+    vk(vkBindBufferMemory(device, buffer, memory, 0), "bind diagnostic readback buffer");
+    const VkCommandBufferAllocateInfo ca = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    VkCommandBuffer cmd;
+    vk(vkAllocateCommandBuffers(device, &ca, &cmd), "allocate diagnostic readback command");
+    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    vk(vkBeginCommandBuffer(cmd, &begin), "begin diagnostic image readback");
+    const VkMemoryBarrier acquire = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &acquire, 0, NULL, 0, NULL);
+    const VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageExtent = { 1, 1, 1 } };
+    vkCmdCopyImageToBuffer(cmd, image->vk, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
+    const VkMemoryBarrier publish = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &publish, 0, NULL, 0, NULL);
+    vk(vkEndCommandBuffer(cmd), "end diagnostic image readback");
+    const VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &cmd };
+    vk(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "submit diagnostic image readback");
+    vk(vkQueueWaitIdle(queue), "finish diagnostic image readback");
+    void *mapping;
+    vk(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping), "map diagnostic image readback");
+    const uint8_t *data = mapping;
+    fprintf(stderr, "Vulkan image-to-buffer pixel %02x %02x %02x %02x\n",
+            data[0], data[1], data[2], data[3]);
+    vkUnmapMemory(device, memory);
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, memory, NULL);
+    vkFreeCommandBuffers(device, pool, 1, &cmd);
+}
+
+static void report_x11_pixel(const xcb_get_image_reply_t *reply)
 {
     if (reply) {
         const int size = xcb_get_image_data_length(reply);
@@ -288,16 +357,6 @@ static void report_readback(const struct image *image, const xcb_get_image_reply
         }
     } else {
         fputs("Xwayland GetImage returned no reply\n", stderr);
-    }
-    void *mapping;
-    const VkResult result = vkMapMemory(device, image->mem, 0, VK_WHOLE_SIZE, 0, &mapping);
-    if (result == VK_SUCCESS) {
-        const uint8_t *data = (const uint8_t *)mapping + image->offset;
-        fprintf(stderr, "Venus producer pixel at offset %llu: %02x %02x %02x %02x\n",
-                (unsigned long long)image->offset, data[0], data[1], data[2], data[3]);
-        vkUnmapMemory(device, image->mem);
-    } else {
-        fprintf(stderr, "Could not map Venus producer for readback: %d\n", result);
     }
 }
 
@@ -431,7 +490,11 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     if (reader.error)
         fail("Xwayland GetImage X11 error", reader.error->error_code);
     if (!green_pixel(reader.pixel)) {
-        report_readback(image, reader.pixel);
+        report_x11_pixel(reader.pixel);
+        report_producer(image, "after sync-file");
+        vk(vkQueueWaitIdle(queue), "retire writer for diagnostic readback only");
+        report_producer(image, "after queue idle");
+        report_vulkan_image(image, queue, pool);
         fail("VirGL consumed the expected GPU-written pixel", -1);
     }
     puts("PASS Xwayland read the new pixel after the writer fence");
