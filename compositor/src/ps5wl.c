@@ -2274,6 +2274,10 @@ refuse:
 }
 #endif
 
+#ifdef PS5WL_PS5
+void ps5wl_native_cpu_start(void);
+#endif
+
 static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
@@ -2283,6 +2287,7 @@ static int compositor_main(int argc, char *argv[]) {
 	(void)mkdir(PS5WL_DATA_ROOT "/log", 0755);
 	const int flight_rc = ps5log_flight_start(PS5WL_DATA_ROOT "/log/flight.bin", 0);
 	const int flight_errno = errno;
+	ps5wl_native_cpu_start();
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
 	if (flight_rc)
 		ps5log("flight recorder is OFF: %s/log/flight.bin errno=%d", PS5WL_DATA_ROOT, flight_errno);
