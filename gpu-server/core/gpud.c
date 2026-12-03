@@ -3,6 +3,7 @@
 #include "gpud_core.h"
 #include "gpud_direct.h"
 #include "gpud_limits.h"
+#include "gpud_shm.h"
 #include "ps5wl_vulkan.h"
 #include "ps5wl_render_server.h"
 #include "venus_metrics.h"
@@ -16,6 +17,7 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include "vkr_renderer.h"
 #include "virglrenderer.h"
 #include "render_protocol.h"
@@ -92,6 +94,7 @@ struct resource {
     uint32_t id;
     bool direct;
     uint64_t backing_bytes; /* zero for an imported alias */
+    void *linear_map_hold;
     struct resource *next;
 };
 struct fence { uint32_t ring, seqno; uint64_t id; struct fence *next; };
@@ -145,6 +148,28 @@ static void *(*direct_export)(uint64_t, uint64_t, uint64_t (*)(void *, uint64_t)
 static void (*direct_drop)(void *);
 static unsigned (*direct_reap)(void);
 static atomic_uint_fast64_t venus_backing[2], direct_refusals;
+static void *(*shared_map_retain)(int, uint64_t, const void **);
+static void (*shared_map_release)(void *);
+#ifdef PS5WL_PS5
+static bool (*shared_map_charge)(int, uint64_t, void (*)(uint64_t));
+#endif
+static bool venus_linear_enabled;
+
+void *gpud_shared_map_retain(int fd, uint64_t size, const void **address)
+{
+    return venus_linear_enabled && shared_map_retain ?
+        shared_map_retain(fd, size, address) : NULL;
+}
+
+void gpud_shared_map_release(void *hold)
+{
+    shared_map_release(hold);
+}
+
+bool gpud_venus_linear_enabled(void)
+{
+    return venus_linear_enabled;
+}
 
 bool gpud_direct_available(void)
 {
@@ -170,6 +195,8 @@ static void drop_resource(struct resource *res)
     if (!res) return;
     if (res->backing_bytes)
         atomic_fetch_sub_explicit(&venus_backing[res->direct], res->backing_bytes, memory_order_relaxed);
+    if (res->linear_map_hold)
+        gpud_shared_map_release(res->linear_map_hold);
     free(res);
 }
 static void logger(enum virgl_log_level_flags level, const char *message, void *opaque);
@@ -622,6 +649,75 @@ static long long flexible_available(void)
     return -1;
 #endif
 }
+
+#define VENUS_LINEAR_FLEX_FLOOR (UINT64_C(192) << 20)
+#define VENUS_LINEAR_MAX_LIVE (UINT64_C(320) << 20)
+#define VENUS_LINEAR_GRANULE (UINT64_C(2) << 20)
+static pthread_mutex_t linear_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t linear_live, linear_pending, linear_refusals;
+
+static uint64_t venus_linear_charge(uint64_t size)
+{
+    return (size + VENUS_LINEAR_GRANULE - 1) & ~(VENUS_LINEAR_GRANULE - 1);
+}
+
+bool gpud_venus_linear_reserve(uint64_t size)
+{
+    if (!size || size > VENUS_LINEAR_MAX_LIVE) return false;
+    const uint64_t charge = venus_linear_charge(size);
+    pthread_mutex_lock(&linear_lock);
+    bool fits = charge <= VENUS_LINEAR_MAX_LIVE - linear_live;
+#ifdef PS5WL_PS5
+    if (fits) {
+        const long long available = flexible_available();
+        fits = available >= 0 &&
+            (uint64_t)available >= VENUS_LINEAR_FLEX_FLOOR + linear_pending + charge;
+    }
+#endif
+    if (fits) {
+        linear_live += charge;
+        linear_pending += charge;
+    } else {
+        linear_refusals++;
+    }
+    pthread_mutex_unlock(&linear_lock);
+    return fits;
+}
+
+void gpud_venus_linear_settle(uint64_t size, bool allocated)
+{
+    const uint64_t charge = venus_linear_charge(size);
+    pthread_mutex_lock(&linear_lock);
+    linear_pending -= charge;
+    if (!allocated) {
+        linear_live -= charge;
+        linear_refusals++;
+    }
+    pthread_mutex_unlock(&linear_lock);
+}
+
+void gpud_venus_linear_release(uint64_t size)
+{
+    pthread_mutex_lock(&linear_lock);
+    linear_live -= venus_linear_charge(size);
+    pthread_mutex_unlock(&linear_lock);
+}
+
+enum gpud_linear_charge gpud_venus_linear_transfer(int fd, uint64_t size)
+{
+#ifdef PS5WL_PS5
+    return shared_map_charge(fd, size, gpud_venus_linear_release) ?
+        GPUD_LINEAR_MAP_OWNS : GPUD_LINEAR_REFUSED;
+#else
+    /* FreeBSD qualification with a software Vulkan ICD. It has no console
+     * flexible-memory limit; validate the actual exported file regardless. */
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size < size)
+        return GPUD_LINEAR_REFUSED;
+    return GPUD_LINEAR_STAYS_VK;
+#endif
+}
 #ifdef PS5WL_PS5
 void ps5wl_gpud_log_venus_backing(void)
 {
@@ -631,6 +727,13 @@ void ps5wl_gpud_log_venus_backing(void)
               atomic_load_explicit(&venus_backing[1], memory_order_relaxed),
               atomic_load_explicit(&venus_backing[0], memory_order_relaxed),
               atomic_load_explicit(&direct_refusals, memory_order_relaxed), retained, flexible_available());
+    if (venus_linear_enabled) {
+        pthread_mutex_lock(&linear_lock);
+        const uint64_t live = linear_live, pending = linear_pending, refusals = linear_refusals;
+        pthread_mutex_unlock(&linear_lock);
+        gpud_note("venus linear shared_live=%" PRIu64 " pending=%" PRIu64 " refused=%" PRIu64,
+                  live, pending, refusals);
+    }
 }
 #endif
 bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, uint32_t flags, struct gpud_blob *out)
@@ -691,6 +794,10 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         entry->id = res;
         entry->direct = out->handle != 0;
         entry->backing_bytes = size;
+        if (fd >= 0 && (flags & 2u)) {
+            const void *address;
+            entry->linear_map_hold = gpud_shared_map_retain(fd, size, &address);
+        }
         atomic_fetch_add_explicit(&venus_backing[entry->direct], size, memory_order_relaxed);
         entry->next = c->resources; c->resources = entry;
         if (!atomic_exchange(&first_blob, true)) gpud_note("venus first blob ctx=%u res=%u blob_id=%llu size=%llu flags=0x%x", ctx, res, (unsigned long long)blob, (unsigned long long)size, flags);
@@ -795,6 +902,16 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
 #endif
     /* The stock vkr dlopens "libvulkan.so.1": load the PS5 library first so that name resolves to it. */
     if (!ps5wl_vulkan_library()) return -ENODEV;
+#ifdef PS5WL_GPUD
+    const char *linear = getenv("PS5WL_VENUS_LINEAR");
+    venus_linear_enabled = linear && !strcmp(linear, "1");
+#ifdef PS5WL_PS5
+    shared_map_retain = ps5wl_vulkan_symbol("ps5wl_radv_shared_map_retain");
+    shared_map_release = ps5wl_vulkan_symbol("ps5wl_radv_shared_map_release");
+    shared_map_charge = ps5wl_vulkan_symbol("ps5wl_radv_shared_map_charge");
+    venus_linear_enabled &= shared_map_retain && shared_map_release && shared_map_charge;
+#endif
+#endif
     direct_available = config->direct_available;
     direct_register = config->direct_register;
     direct_release = config->direct_release;

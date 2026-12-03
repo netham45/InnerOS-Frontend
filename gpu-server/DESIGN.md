@@ -1132,6 +1132,30 @@ empty. The cache's existing opt-in destruction summary reports hits/misses
 for repeated GL workloads. This is a native driver cache only; stock guest
 Mesa, its packages and configuration are not altered.
 
+## Venus LINEAR PRIME presentation (opt-in)
+
+`PS5WL_VENUS_LINEAR=1` enables virtual dma-buf and LINEAR modifier export
+only when gpud has VirGL and the native Vulkan device can export opaque
+SHM with a compatible one-plane layout. The guest exports the resulting
+virtio-gpu GEM object as a Linux dma-buf. Pass that descriptor to Xwayland
+DRI3 on the same guest device; cross-device import is not advertised. The
+VirGL consumer uploads from the existing SHM mapping, so this removes the
+X11 socket upload but does not eliminate the native GL texture upload.
+
+The console admits at most 320 MiB of live export mappings and preserves a
+192 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
+the mapping until the last producer or consumer reference releases it.
+`gpud venus linear` reports `live`, `pending`, and `refusals`; compare them
+with `flexible_available` in the periodic `gpud venus backing` line. Resize
+can keep old and new swapchains alive concurrently. If admission fails, the
+allocation returns out-of-device-memory; stock Mesa does not retry that
+swapchain with software presentation.
+
+The guest test `gpu-server/tests/venus-dri3-xcb.c` checks the stock WSI's
+unbound 4 KiB sync-file probe, LINEAR export, Xwayland pixmap and Present
+round trips, a deliberately delayed producer, and the lifetime of two
+overlapping four-image chains. Run at both 1920×1080 and 3840×2160.
+
 ## PS5 guest-rendered scanout image export
 
 Private vtest GET_PARAM `0x10A4` (value 1 = 3D images; 2D dumb scanouts stay

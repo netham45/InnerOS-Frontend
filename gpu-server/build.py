@@ -118,6 +118,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('target', choices=['host', 'ps5'])
     p.add_argument('--sanitize', action='store_true')
+    p.add_argument('--virgl-gl', action='store_true',
+                   help='build real EGL/VirGL on a native host for guest qualification')
     p.add_argument('--host3d', action='store_true', help='enable tested persistent HOST3D GL blobs (off by default)')
     p.add_argument('--vtest-trace', action='store_true', help='PS5 diagnostic: log the last Venus vtest command after five idle seconds (off by default)')
     p.add_argument('--log-fwd', action='store_true', help='diagnostic: forward the process stderr (Mesa/Zink/RADV logs) to the console collector, rate limited (off by default)')
@@ -204,6 +206,8 @@ def main():
         options += ['-Db_sanitize=address,undefined','-Db_lundef=false']
     else:
         options += ['--buildtype=release', '-Doptimization=2', '-Db_ndebug=true']
+    if a.virgl_gl and a.target == 'host':
+        options += ['-Dvirgl_gl=true']
     if a.target == 'ps5':
         run(ROOT/'cross/bootstrap-compat.sh')
         for name in ('egl', 'gl'):

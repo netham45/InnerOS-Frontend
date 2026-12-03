@@ -1,0 +1,21 @@
+PS5 RADV: virtual PRIME exports request opaque-SHM backing even for a
+device-local memory type. Only allocations specifically marked by vkr take
+this path; the selected Vulkan memory type, heap and native scanout stay put.
+
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -224,6 +224,14 @@
+           */
+          if (domain == RADEON_DOMAIN_VRAM)
+             flags |= RADEON_FLAG_GTT_WC;
++#ifdef RADV_PS5
++         /* Private vkr backing selector, not a guest Vulkan allocation flag. */
++         if (export_info->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
++             flags_info && (flags_info->flags & UINT32_C(0x80000000))) {
++            flags &= ~RADEON_FLAG_NO_CPU_ACCESS;
++            flags |= RADEON_FLAG_CPU_ACCESS;
++         }
++#endif
+       } else if (!import_info) {
+          /* neither export nor import */
+          flags |= RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO;

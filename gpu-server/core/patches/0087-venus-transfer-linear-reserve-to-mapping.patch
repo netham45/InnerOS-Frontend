@@ -1,0 +1,48 @@
+Transfer the charge to the native map at successful blob export; no extra
+fd export is needed. Unexported memory releases its reserve normally.
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -470,6 +470,7 @@
+    mem->device = dev;
+    mem->might_export = might_export;
+    mem->direct_bo = direct_bo;
++   mem->linear_map_owns_charge = false;
+    mem->shareable_linear = shareable_linear;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+@@ -583,7 +584,7 @@
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
+-   if (mem->shareable_linear)
++   if (mem->shareable_linear && !mem->linear_map_owns_charge)
+       gpud_venus_linear_release(mem->allocation_size);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+@@ -720,6 +721,15 @@
+       }
+    }
+ 
++   if (mem->shareable_linear) {
++      const enum gpud_linear_charge charge = gpud_venus_linear_transfer(fd, mem->allocation_size);
++      if (charge == GPUD_LINEAR_REFUSED) {
++         close(fd);
++         return false;
++      }
++      mem->linear_map_owns_charge = charge == GPUD_LINEAR_MAP_OWNS;
++   }
++
+    mem->exported = true;
+ 
+    *out_blob = (struct virgl_context_blob){
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -17,6 +17,7 @@
+ 
+    bool might_export;
+    bool direct_bo;
++   bool linear_map_owns_charge;
+    bool shareable_linear;
+ 
+    uint32_t property_flags;

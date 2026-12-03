@@ -1,0 +1,529 @@
+/* SPDX-License-Identifier: MIT */
+/* Run inside the guest against Xwayland and the stock Venus ICD.
+ * cc -O2 -Wall -Wextra venus-dri3-xcb.c -o venus-dri3-xcb \
+ *    -pthread -ldl -Wl,--export-dynamic \
+ *    $(pkg-config --cflags --libs vulkan xcb xcb-dri3 xcb-present)
+ * timeout 35s ./venus-dri3-xcb 1920 1080; repeat with 3840 2160.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
+#include <xcb/dri3.h>
+#include <xcb/present.h>
+#include <xcb/xcbext.h>
+
+#define DMABUF VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+#define SYNC_FD VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT
+
+static VkDevice device;
+static VkSemaphore gate;
+static uint64_t waiting;
+static PFN_vkGetMemoryFdKHR memory_fd;
+static PFN_vkGetSemaphoreFdKHR semaphore_fd;
+static PFN_vkGetImageDrmFormatModifierPropertiesEXT get_modifier;
+static int (*real_sync_export)(int, uint32_t, int *);
+
+/* Venus may wait inside vkGetSemaphoreFdKHR on virtgpu. Observe the real
+ * fd immediately after libdrm creates it, without changing its behavior. */
+static _Thread_local int capture_sync_file = -1;
+
+int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *out)
+{
+    if (!real_sync_export)
+        return -ENOSYS;
+    const int ret = real_sync_export(fd, handle, out);
+    if (!ret && capture_sync_file >= 0) {
+        const int copy = fcntl(*out, F_DUPFD_CLOEXEC, 0);
+        if (write(capture_sync_file, &copy, sizeof(copy)) != sizeof(copy) && copy >= 0)
+            close(copy);
+    }
+    return ret;
+}
+
+static VkResult signal_gate(void)
+{
+    const VkSemaphoreSignalInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                       .semaphore = gate, .value = waiting };
+    waiting = 0;
+    return vkSignalSemaphore(device, &si);
+}
+
+static void fail(const char *step, long result)
+{
+    if (waiting)
+        (void)signal_gate();
+    fprintf(stderr, "FAIL %s result=%ld errno=%d\n", step, result, errno);
+    exit(1);
+}
+
+static void vk(VkResult result, const char *step)
+{
+    if (result != VK_SUCCESS)
+        fail(step, result);
+}
+
+static void xcheck(xcb_connection_t *x, xcb_void_cookie_t request, const char *step)
+{
+    xcb_generic_error_t *error = xcb_request_check(x, request);
+    if (error)
+        fail(step, error->error_code);
+}
+
+static int export_memory(VkDeviceMemory mem)
+{
+    const VkMemoryGetFdInfoKHR info = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                                        .memory = mem, .handleType = DMABUF };
+    int fd = -1;
+    vk(memory_fd(device, &info, &fd), "export guest PRIME fd");
+    if (fd < 0)
+        fail("guest PRIME fd", fd);
+    return fd;
+}
+
+static int export_fence(int fd, uint32_t flags)
+{
+    struct dma_buf_export_sync_file request = { .flags = flags, .fd = -1 };
+    if (ioctl(fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &request) || request.fd < 0)
+        fail("export dma-buf reservation as sync-file", request.fd);
+    return request.fd;
+}
+
+static void import_fence(int fd, int sync_fd)
+{
+    struct dma_buf_import_sync_file request = { .flags = DMA_BUF_SYNC_WRITE, .fd = sync_fd };
+    if (ioctl(fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &request))
+        fail("install sync-file on dma-buf reservation", -1);
+}
+
+static void probe_unbound_memory(void)
+{
+    const VkExportMemoryAllocateInfo exp = { .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                             .handleTypes = DMABUF };
+    const VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &exp,
+                                         .allocationSize = 4096, .memoryTypeIndex = 0 };
+    VkDeviceMemory mem;
+    vk(vkAllocateMemory(device, &alloc, NULL, &mem), "allocate WSI's unbound 4 KiB type-0 probe");
+    int fd = export_memory(mem);
+    int sync_fd = export_fence(fd, DMA_BUF_SYNC_RW);
+    import_fence(fd, sync_fd);
+    close(sync_fd);
+    close(fd);
+    vkFreeMemory(device, mem, NULL);
+    puts("PASS unbound 4 KiB type-0 export and sync-file round trip");
+}
+
+struct image {
+    VkImage vk;
+    VkDeviceMemory mem;
+    xcb_pixmap_t pixmap;
+    int fd;
+};
+
+static bool supports_image(VkPhysicalDevice physical, VkFormat format, uint64_t modifier)
+{
+    const VkPhysicalDeviceExternalImageFormatInfo ext = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, .handleType = DMABUF,
+    };
+    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, .pNext = &ext,
+        .drmFormatModifier = modifier, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    const VkPhysicalDeviceImageFormatInfo2 info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &mod,
+        .format = format, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    };
+    VkExternalImageFormatProperties ext_props = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
+    VkImageFormatProperties2 props = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props };
+    VkResult result = vkGetPhysicalDeviceImageFormatProperties2(physical, &info, &props);
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED)
+        return false;
+    vk(result, "query LINEAR external image support");
+    return ext_props.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+}
+
+static struct image create_image(VkPhysicalDevice physical, xcb_connection_t *x,
+                                 xcb_screen_t *screen, uint16_t w, uint16_t h, VkFormat format)
+{
+    static const uint64_t linear = 0;
+    const VkExternalMemoryImageCreateInfo ext = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = DMABUF,
+    };
+    const VkImageDrmFormatModifierListCreateInfoEXT mod = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, .pNext = &ext,
+        .drmFormatModifierCount = 1, .pDrmFormatModifiers = &linear,
+    };
+    const VkImageCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &mod,
+        .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = { w, h, 1 },
+        .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    struct image image = { .fd = -1 };
+    vk(vkCreateImage(device, &ci, NULL, &image.vk), "create dedicated LINEAR image");
+    VkImageDrmFormatModifierPropertiesEXT actual = { .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT };
+    vk(get_modifier(device, image.vk, &actual), "get actual DRM modifier");
+    if (actual.drmFormatModifier != linear)
+        fail("nonlinear layout", actual.drmFormatModifier);
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(device, image.vk, &mr);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = 0;
+    for (; type < mp.memoryTypeCount; ++type)
+        if ((mr.memoryTypeBits & (UINT32_C(1) << type)) &&
+            (mp.memoryTypes[type].propertyFlags & host) == host)
+            break;
+    if (type == mp.memoryTypeCount)
+        fail("coherent external memory type", mr.memoryTypeBits);
+    const VkMemoryDedicatedAllocateInfo ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                                .image = image.vk };
+    const VkExportMemoryAllocateInfo exp = { .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                             .pNext = &ded, .handleTypes = DMABUF };
+    const VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &exp,
+                                         .allocationSize = mr.size, .memoryTypeIndex = type };
+    vk(vkAllocateMemory(device, &alloc, NULL, &image.mem), "allocate external memory");
+    vk(vkBindImageMemory(device, image.vk, image.mem, 0), "bind external image");
+    image.fd = export_memory(image.mem);
+    const VkImageSubresource sr = { .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT };
+    VkSubresourceLayout layout;
+    vkGetImageSubresourceLayout(device, image.vk, &sr, &layout);
+    if (layout.rowPitch < 4u * w || layout.rowPitch > UINT32_MAX || layout.offset > UINT32_MAX)
+        fail("valid linear row stride", layout.rowPitch);
+    const int pass = dup(image.fd);
+    if (pass < 0)
+        fail("duplicate PRIME fd for Xwayland", pass);
+    image.pixmap = xcb_generate_id(x);
+    xcheck(x, xcb_dri3_pixmap_from_buffers_checked(x, image.pixmap, screen->root, 1,
+               w, h, layout.rowPitch, layout.offset, 0, 0, 0, 0, 0, 0,
+               screen->root_depth, 32, linear, &pass), "DRI3 PixmapFromBuffers");
+    return image;
+}
+
+static const VkImageSubresourceRange color = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+static void fill(VkQueue queue, VkCommandPool pool, const struct image *image,
+                 VkSemaphore completion, uint64_t epoch)
+{
+    const VkCommandBufferAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    VkCommandBuffer cmd;
+    vk(vkAllocateCommandBuffers(device, &alloc, &cmd), "allocate command buffer");
+    const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    vk(vkBeginCommandBuffer(cmd, &begin), "begin clear");
+    const VkImageMemoryBarrier transition = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image->vk, .subresourceRange = color };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &transition);
+    const VkClearColorValue green = { .float32 = { 0, 1, 0, 1 } };
+    vkCmdClearColorImage(cmd, image->vk, VK_IMAGE_LAYOUT_GENERAL, &green, 1, &color);
+    vk(vkEndCommandBuffer(cmd), "end clear");
+    const VkTimelineSemaphoreSubmitInfo timeline = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &epoch };
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &timeline,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &gate, .pWaitDstStageMask = &stage,
+        .commandBufferCount = 1, .pCommandBuffers = &cmd,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &completion };
+    vk(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "submit waiting green clear");
+    waiting = epoch;
+}
+
+static bool green_pixel(xcb_get_image_reply_t *reply)
+{
+    if (!reply || xcb_get_image_data_length(reply) < 4)
+        return false;
+    const uint8_t *data = xcb_get_image_data(reply);
+    return data[0] == 0 && data[1] == 255 && data[2] == 0;
+}
+
+struct sync_export {
+    VkSemaphore semaphore;
+    int pipe_fd;
+    int fd;
+    VkResult result;
+};
+
+static void *get_sync_file(void *arg)
+{
+    struct sync_export *sync = arg;
+    capture_sync_file = sync->pipe_fd;
+    const VkSemaphoreGetFdInfoKHR info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+                                          .semaphore = sync->semaphore, .handleType = SYNC_FD };
+    sync->result = semaphore_fd(device, &info, &sync->fd);
+    close(sync->pipe_fd);
+    return NULL;
+}
+
+static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t gc,
+                   const struct image *image, VkQueue queue, VkCommandPool pool, uint64_t epoch)
+{
+    const VkExportSemaphoreCreateInfo ext = { .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+                                             .handleTypes = SYNC_FD };
+    const VkSemaphoreCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &ext };
+    VkSemaphore completion;
+    vk(vkCreateSemaphore(device, &ci, NULL, &completion), "create exportable writer semaphore");
+    fill(queue, pool, image, completion, epoch);
+    int notice[2], fd = -1;
+    if (pipe(notice))
+        fail("capture real pending writer sync-file", -1);
+    struct sync_export sync = { .semaphore = completion, .pipe_fd = notice[1], .fd = -1 };
+    pthread_t export_thread;
+    const int thread_error = pthread_create(&export_thread, NULL, get_sync_file, &sync);
+    if (thread_error)
+        fail("start semaphore export", thread_error);
+    struct pollfd capture = { .fd = notice[0], .events = POLLIN };
+    if (poll(&capture, 1, 3000) != 1 || !(capture.revents & POLLIN) ||
+        read(notice[0], &fd, sizeof(fd)) != sizeof(fd) || fd < 0)
+        fail("observe a real sync-file before Venus waits", fd);
+    close(notice[0]);
+    import_fence(image->fd, fd);
+    close(fd);
+    struct pollfd fence = { .fd = export_fence(image->fd, DMA_BUF_SYNC_READ), .events = POLLIN };
+    if (poll(&fence, 1, 0) != 0)
+        fail("writer reservation failed to retain pending fence", fence.revents);
+
+    xcb_copy_area(x, image->pixmap, scratch, gc, 0, 0, 0, 0, 1, 1);
+    const xcb_get_image_cookie_t check = xcb_get_image(x, XCB_IMAGE_FORMAT_Z_PIXMAP, scratch,
+                                                       0, 0, 1, 1, UINT32_MAX);
+    xcb_flush(x);
+    const struct timespec hesitate = { .tv_nsec = 100 * 1000 * 1000 };
+    nanosleep(&hesitate, NULL);
+    void *early_reply = NULL;
+    xcb_generic_error_t *early_error = NULL;
+    const int early = xcb_poll_for_reply(x, check.sequence, &early_reply, &early_error);
+    vk(signal_gate(), "release writer timeline gate");
+    if (pthread_join(export_thread, NULL))
+        fail("join writer semaphore export", -1);
+    vk(sync.result, "finish writer semaphore export");
+    if (sync.fd >= 0)
+        close(sync.fd);
+    if (early)
+        fail("Xwayland accessed the pixmap before producer completion", early_error ? early_error->error_code : 0);
+    xcb_generic_error_t *error = NULL;
+    xcb_get_image_reply_t *pixel = xcb_get_image_reply(x, check, &error);
+    if (error || !green_pixel(pixel))
+        fail("VirGL consumed the expected GPU-written pixel", error ? error->error_code : -1);
+    if (poll(&fence, 1, 1000) != 1 || !(fence.revents & POLLIN))
+        fail("writer reservation did not complete", fence.revents);
+    close(fence.fd);
+    free(pixel);
+    vk(vkQueueWaitIdle(queue), "retire the test writer");
+    vkDestroySemaphore(device, completion, NULL);
+}
+
+static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t *events,
+                                       xcb_window_t window, struct image *image, uint32_t serial,
+                                       VkQueue queue)
+{
+    xcheck(x, xcb_present_pixmap_checked(x, window, image->pixmap, serial,
+               0, 0, 0, 0, 0, 0, 0, XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL), "Present the PRIME pixmap");
+    bool complete = false, idle = false;
+    while (!complete || !idle) {
+        xcb_generic_event_t *event = xcb_wait_for_special_event(x, events);
+        if (!event)
+            fail("receive Present events", xcb_connection_has_error(x));
+        const xcb_present_generic_event_t *generic = (void *)event;
+        if (generic->evtype == XCB_PRESENT_COMPLETE_NOTIFY) {
+            const xcb_present_complete_notify_event_t *done = (void *)event;
+            complete |= done->serial == serial && done->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP &&
+                        done->mode != XCB_PRESENT_COMPLETE_MODE_SKIP;
+        } else if (generic->evtype == XCB_PRESENT_IDLE_NOTIFY) {
+            const xcb_present_idle_notify_event_t *done = (void *)event;
+            idle |= done->serial == serial && done->pixmap == image->pixmap;
+        }
+        free(event);
+    }
+    const int fd = export_fence(image->fd, DMA_BUF_SYNC_WRITE);
+    PFN_vkImportSemaphoreFdKHR import = (PFN_vkImportSemaphoreFdKHR)
+        vkGetDeviceProcAddr(device, "vkImportSemaphoreFdKHR");
+    if (!import)
+        fail("find Vulkan reader-fence import", -1);
+    const VkSemaphoreCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    VkSemaphore reused;
+    vk(vkCreateSemaphore(device, &ci, NULL, &reused), "create acquire semaphore");
+    const VkImportSemaphoreFdInfoKHR in = { .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+        .semaphore = reused, .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+        .handleType = SYNC_FD, .fd = fd };
+    vk(import(device, &in), "import the consumer reservation into Venus");
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &reused, .pWaitDstStageMask = &stage };
+    vk(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "wait on the consumer before producer reuse");
+    vk(vkQueueWaitIdle(queue), "consumer-to-producer synchronization completed");
+    vkDestroySemaphore(device, reused, NULL);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 3 || ((strcmp(argv[1], "1920") || strcmp(argv[2], "1080")) &&
+                      (strcmp(argv[1], "3840") || strcmp(argv[2], "2160")))) {
+        fprintf(stderr, "usage: %s {1920 1080 | 3840 2160}\n", argv[0]);
+        return 2;
+    }
+    void *drm = dlopen("libdrm.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!drm || !(real_sync_export = dlsym(drm, "drmSyncobjExportSyncFile")))
+        fail("find libdrm's real sync-file export", -1);
+    const uint16_t w = atoi(argv[1]), h = atoi(argv[2]);
+    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
+    const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    VkInstance inst;
+    vk(vkCreateInstance(&ici, NULL, &inst), "create instance");
+    uint32_t n = 0;
+    vk(vkEnumeratePhysicalDevices(inst, &n, NULL), "count physical devices");
+    VkPhysicalDevice *physical = calloc(n, sizeof(*physical));
+    if (!physical)
+        fail("allocate physical devices", n);
+    vk(vkEnumeratePhysicalDevices(inst, &n, physical), "enumerate physical devices");
+    VkPhysicalDevice venus = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(physical[i], &props);
+        if (strstr(props.deviceName, "Venus"))
+            venus = physical[i];
+    }
+    free(physical);
+    if (!venus)
+        fail("choose stock Venus physical device", n);
+    const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
+    for (uint32_t i = 0; i < 2; ++i)
+        if (!supports_image(venus, formats[i], 0) || supports_image(venus, formats[i], UINT64_C(0x7f00000000001234)))
+            fail("reject unknown modifiers and support LINEAR only", formats[i]);
+    uint32_t qn = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(venus, &qn, NULL);
+    VkQueueFamilyProperties *props = calloc(qn, sizeof(*props));
+    if (!props)
+        fail("allocate queue family list", qn);
+    vkGetPhysicalDeviceQueueFamilyProperties(venus, &qn, props);
+    uint32_t qf = 0;
+    while (qf < qn && !(props[qf].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        ++qf;
+    free(props);
+    if (qf == qn)
+        fail("choose graphics queue", qn);
+    const float priority = 1;
+    const VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = qf, .queueCount = 1, .pQueuePriorities = &priority };
+    const char *const extensions[] = { VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME };
+    const VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE };
+    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &timeline,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = 4,
+        .ppEnabledExtensionNames = extensions };
+    vk(vkCreateDevice(venus, &dci, NULL, &device), "create external-memory device");
+    memory_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+    semaphore_fd = (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR");
+    get_modifier = (PFN_vkGetImageDrmFormatModifierPropertiesEXT)vkGetDeviceProcAddr(device, "vkGetImageDrmFormatModifierPropertiesEXT");
+    if (!memory_fd || !semaphore_fd || !get_modifier)
+        fail("load FD and modifier commands", -1);
+    VkQueue queue;
+    vkGetDeviceQueue(device, qf, 0, &queue);
+    const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qf };
+    VkCommandPool pool;
+    vk(vkCreateCommandPool(device, &pci, NULL, &pool), "make command pool");
+    const VkSemaphoreTypeCreateInfo type = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                             .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
+    const VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type };
+    vk(vkCreateSemaphore(device, &sci, NULL, &gate), "make producer gate");
+    probe_unbound_memory();
+
+    int screen_number;
+    xcb_connection_t *x = xcb_connect(NULL, &screen_number);
+    if (xcb_connection_has_error(x))
+        fail("connect to guest Xwayland", xcb_connection_has_error(x));
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(x));
+    while (screen_number--)
+        xcb_screen_next(&it);
+    xcb_screen_t *screen = it.data;
+    xcb_dri3_query_version_reply_t *dri3 = xcb_dri3_query_version_reply(x, xcb_dri3_query_version(x, 1, 2), NULL);
+    xcb_present_query_version_reply_t *present = xcb_present_query_version_reply(x, xcb_present_query_version(x, 1, 2), NULL);
+    if (!screen || !dri3 || dri3->major_version != 1 || dri3->minor_version < 2 || !present)
+        fail("Xwayland supports DRI3 1.2 and Present", -1);
+    free(dri3);
+    free(present);
+    xcb_pixmap_t scratch = xcb_generate_id(x);
+    xcheck(x, xcb_create_pixmap_checked(x, screen->root_depth, scratch, screen->root, 1, 1), "create scratch pixmap");
+    xcb_gcontext_t gc = xcb_generate_id(x);
+    xcheck(x, xcb_create_gc_checked(x, gc, scratch, 0, NULL), "create scratch GC");
+    xcb_window_t window = xcb_generate_id(x);
+    xcheck(x, xcb_create_window_checked(x, screen->root_depth, window, screen->root, 0, 0, 128, 128,
+               0, XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL), "create Present window");
+    const xcb_present_event_t present_id = xcb_generate_id(x);
+    xcb_special_event_t *events = xcb_register_for_special_xge(x, &xcb_present_id, present_id, NULL);
+    if (!events)
+        fail("register for Present events", -1);
+    xcheck(x, xcb_present_select_input_checked(x, present_id, window,
+               XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY | XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY), "select Present events");
+    const int bad_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (bad_fd < 0)
+        fail("open non-dmabuf for bad-descriptor test", bad_fd);
+    const xcb_pixmap_t invalid = xcb_generate_id(x);
+    xcb_generic_error_t *bad_dri3 = xcb_request_check(x, xcb_dri3_pixmap_from_buffers_checked(
+        x, invalid, screen->root, 1, 64, 64, 256, 0, 0, 0, 0, 0, 0, 0,
+        screen->root_depth, 32, 0, &bad_fd));
+    if (!bad_dri3)
+        fail("Xwayland accepted a non-dma-buf fd", 0);
+    free(bad_dri3);
+    xcheck(x, xcb_map_window_checked(x, window), "map Present window");
+
+    /* Do not wait for a real OOM: a further 320 MiB cannot fit the opt-in
+     * limit while either chain is live. The device must remain usable. */
+    const VkExportMemoryAllocateInfo over_export = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, .handleTypes = DMABUF };
+    const VkMemoryAllocateInfo over_limit = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &over_export, .allocationSize = UINT64_C(320) << 20, .memoryTypeIndex = 0 };
+    struct image images[8];
+    for (uint32_t i = 0; i < 8; ++i)
+        images[i] = create_image(venus, x, screen, w, h, formats[i / 4]);
+    printf("PASS %ux%u allocated two overlapping four-image chains\n", w, h);
+    VkDeviceMemory refused;
+    const VkResult over = vkAllocateMemory(device, &over_limit, NULL, &refused);
+    if (over != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        fail("overlapping chains cleanly refuse an over-budget allocation", over);
+    puts("PASS over-budget export refused without losing the device");
+    for (uint32_t i = 0; i < 8; ++i) {
+        verify(x, scratch, gc, &images[i], queue, pool, i + 1);
+        present_and_wait_for_reuse(x, events, window, &images[i], i + 1, queue);
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        vkDestroyImage(device, images[i].vk, NULL);
+        vkFreeMemory(device, images[i].mem, NULL);
+        close(images[i].fd);
+        xcb_copy_area(x, images[i].pixmap, scratch, gc, 0, 0, 0, 0, 1, 1);
+        xcb_get_image_reply_t *pixel = xcb_get_image_reply(x, xcb_get_image(x, XCB_IMAGE_FORMAT_Z_PIXMAP,
+                                                    scratch, 0, 0, 1, 1, UINT32_MAX), NULL);
+        if (!green_pixel(pixel))
+            fail("PRIME pixmap remains valid after destroying the Venus image", i);
+        free(pixel);
+        xcheck(x, xcb_free_pixmap_checked(x, images[i].pixmap), "free imported pixmap");
+    }
+    printf("PASS %ux%u PRIME -> VirGL writer fence, Present idle, exporter lifetime, 8 pixmaps\n", w, h);
+    xcb_unregister_for_special_event(x, events);
+    xcb_disconnect(x);
+    vkDestroySemaphore(device, gate, NULL);
+    vkDestroyCommandPool(device, pool, NULL);
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(inst, NULL);
+    return 0;
+}

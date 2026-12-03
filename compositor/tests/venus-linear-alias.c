@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <inttypes.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,18 @@
 #define FENCE_NS UINT64_C(3000000000)
 
 enum { PIXEL_BYTES = 4, ROUNDS = 4 };
+
+/* Older released ICDs still run the baseline oracle. */
+extern bool ps5wl_radv_shared_map_charge(int, uint64_t, void (*)(uint64_t)) __attribute__((weak));
+extern void *ps5wl_radv_shared_map_retain(int, uint64_t, const void **) __attribute__((weak));
+extern void ps5wl_radv_shared_map_release(void *) __attribute__((weak));
+static uint64_t released_charge;
+
+static void
+charge_released(uint64_t bytes)
+{
+    released_charge += bytes;
+}
 
 static const VkImageSubresourceRange color_range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 static const VkImageUsageFlags image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -146,9 +159,9 @@ make_side(struct side *s, VkPhysicalDevice physical, uint32_t family,
     VK(vkCreateSemaphore(s->device, &semaphore, NULL, &s->wait));
 }
 
-static void
+static void *
 bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryProperties *properties,
-             VkFormat format, VkExtent2D extent)
+             VkFormat format, VkExtent2D extent, const uint8_t **borrow, uint64_t *charge)
 {
     VkMemoryRequirements ar, br;
     vkGetImageMemoryRequirements(a->device, a->image, &ar);
@@ -174,18 +187,36 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
     struct stat st;
     REQUIRE(fstat(fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size >= ar.size,
             "opaque fd has full shared-memory extent");
-    /* vrend's current copy importer only maps CPU-readable pages. Measure
-     * that independently of a second GPU-granted opaque import. */
-    void *cpu_alias = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    REQUIRE(cpu_alias != MAP_FAILED, "CPU-only shared alias");
-    report("flexible cpu_alias_mapped=%zu", flexible_available());
-    const volatile uint8_t *pages = cpu_alias;
-    unsigned sample = 0;
-    for (size_t off = 0; off < (size_t)st.st_size; off += 16384)
-        sample += pages[off];
-    report("flexible cpu_alias_touched=%zu checksum=%u", flexible_available(), sample);
-    REQUIRE(munmap(cpu_alias, (size_t)st.st_size) == 0, "CPU-only shared alias unmap");
-    report("flexible cpu_alias_unmapped=%zu", flexible_available());
+    void *hold = NULL;
+    const size_t producer_flex = flexible_available();
+    if (ps5wl_radv_shared_map_charge && ps5wl_radv_shared_map_retain && ps5wl_radv_shared_map_release) {
+        const void *address = NULL;
+        *charge = ar.size;
+        REQUIRE(ps5wl_radv_shared_map_charge(fd, *charge, charge_released), "charge the live mapping");
+        REQUIRE(!ps5wl_radv_shared_map_charge(fd, *charge, charge_released), "reject a duplicate charge");
+        REQUIRE(!ps5wl_radv_shared_map_retain(fd, (uint64_t)st.st_size + 1, &address),
+                "reject a borrow beyond the descriptor extent");
+        hold = ps5wl_radv_shared_map_retain(fd, (uint64_t)st.st_size, &address);
+        REQUIRE(hold && address, "borrow producer's mapping for VirGL");
+        REQUIRE(flexible_available() == producer_flex, "CPU borrow consumed no flexible memory");
+        void *native = NULL;
+        VK(vkMapMemory(a->device, a->memory, 0, ar.size, 0, &native));
+        REQUIRE(native == address, "VirGL and Vulkan use the same address");
+        vkUnmapMemory(a->device, a->memory);
+        *borrow = address;
+    } else {
+        /* Establish the independent cost of the legacy CPU alias. */
+        void *cpu_alias = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        REQUIRE(cpu_alias != MAP_FAILED, "CPU-only shared alias");
+        report("flexible cpu_alias_mapped=%zu", flexible_available());
+        const volatile uint8_t *pages = cpu_alias;
+        unsigned sample = 0;
+        for (size_t off = 0; off < (size_t)st.st_size; off += 16384)
+            sample += pages[off];
+        report("flexible cpu_alias_touched=%zu checksum=%u", flexible_available(), sample);
+        REQUIRE(munmap(cpu_alias, (size_t)st.st_size) == 0, "CPU-only shared alias unmap");
+        report("flexible cpu_alias_unmapped=%zu", flexible_available());
+    }
     const VkImportMemoryFdInfoKHR import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
         .handleType = MEMORY_HANDLE, .fd = fd };
     dedicated.pNext = &import;
@@ -196,6 +227,14 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
         fail("import opaque SHM", rc);
     }
     VK(vkBindImageMemory(b->device, b->image, b->memory, 0));
+    if (hold) {
+        void *native = NULL;
+        VK(vkMapMemory(b->device, b->memory, 0, br.size, 0, &native));
+        REQUIRE(native == *borrow, "native import reused producer's address");
+        vkUnmapMemory(b->device, b->memory);
+        REQUIRE(flexible_available() == producer_flex, "native import consumed no flexible memory");
+        report("PASS single mapping CPU borrow and Vulkan import: flexible=%zu", producer_flex);
+    }
 
     const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
     VkSubresourceLayout al, bl;
@@ -217,6 +256,7 @@ bind_aliases(struct side *a, struct side *b, const VkPhysicalDeviceMemoryPropert
     VK(vkCreateImageView(a->device, &view, NULL, &a->view));
     view.image = b->image;
     VK(vkCreateImageView(b->device, &view, NULL, &b->view));
+    return hold;
 }
 
 static void
@@ -380,7 +420,10 @@ run_format(VkPhysicalDevice physical, uint32_t family, const VkPhysicalDeviceMem
         make_side(&sides[i], physical, family, properties, format, extent);
     report("flexible before format=%u %ux%u bytes=%zu",
            (unsigned)format, extent.width, extent.height, flexible_available());
-    bind_aliases(&sides[0], &sides[1], properties, format, extent);
+    const uint8_t *borrow = NULL;
+    uint64_t charge = 0;
+    released_charge = 0;
+    void *hold = bind_aliases(&sides[0], &sides[1], properties, format, extent, &borrow, &charge);
     report("flexible imported=%zu", flexible_available());
 
     for (unsigned frame = 0; frame <= ROUNDS; frame++) {
@@ -405,6 +448,14 @@ run_format(VkPhysicalDevice physical, uint32_t family, const VkPhysicalDeviceMem
     finish_side(&sides[0]);
     report("flexible exporter_destroyed=%zu", flexible_available());
     finish_side(&sides[1]);
+    if (hold) {
+        REQUIRE(released_charge == 0, "destroying both devices released a live consumer charge");
+        const volatile uint8_t *pages = borrow;
+        REQUIRE(pages[0] || pages[1] || pages[2], "CPU borrow outlives both Vulkan devices");
+        ps5wl_radv_shared_map_release(hold);
+        REQUIRE(released_charge == charge, "last consumer released exactly one charge");
+        report("PASS flexible charge followed last mapping reference bytes=%" PRIu64, charge);
+    }
     report("flexible released=%zu", flexible_available());
     report("format=%u %ux%u PASS %u alternating GPU writes/reads via native SYNC_FD",
            (unsigned)format, extent.width, extent.height, ROUNDS);

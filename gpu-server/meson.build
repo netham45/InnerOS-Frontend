@@ -112,7 +112,7 @@ if get_option('virgl_gl')
   # Keep virgl and Venus in one archive: both share the virgl resource table
   # and Mesa utility objects, so a second full libvirglrenderer would duplicate
   # mutable global state. This is the pinned 1.2.0 vrend + Gallium source set.
-  deps += [dependency('epoxy', version: '>=1.5.4', static: true),
+  deps += [dependency('epoxy', version: '>=1.5.4', static: meson.is_cross_build()),
            dependency('egl'), dependency('gl')]
   sources += src/'src/venus/vkr_allocator.c'
   foreach file : [
