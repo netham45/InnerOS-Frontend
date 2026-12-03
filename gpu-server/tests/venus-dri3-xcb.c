@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <xcb/dri3.h>
@@ -517,22 +518,46 @@ static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t 
                0, 0, 0, 0, 0, 0, 0, XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL), "Present the PRIME pixmap");
     printf("TEST Present queued serial=%u\n", serial);
     bool complete = false, idle = false;
+    struct timespec tick;
+    if (clock_gettime(CLOCK_MONOTONIC, &tick))
+        fail("start Present idle deadline", -errno);
+    const uint64_t deadline_ms = (uint64_t)tick.tv_sec * 1000 + tick.tv_nsec / 1000000 + 5000;
     while (!complete || !idle) {
-        xcb_generic_event_t *event = xcb_wait_for_special_event(x, events);
-        if (!event)
-            fail("receive Present events", xcb_connection_has_error(x));
+        xcb_generic_event_t *event = xcb_poll_for_special_event(x, events);
+        if (!event) {
+            if (xcb_connection_has_error(x))
+                fail("receive Present events", xcb_connection_has_error(x));
+            if (clock_gettime(CLOCK_MONOTONIC, &tick))
+                fail("sample Present idle deadline", -errno);
+            if ((uint64_t)tick.tv_sec * 1000 + tick.tv_nsec / 1000000 >= deadline_ms) {
+                xcb_generic_event_t *ordinary = xcb_poll_for_event(x);
+                if (ordinary) {
+                    fprintf(stderr, "Present ordinary event response=%u\n", ordinary->response_type);
+                    free(ordinary);
+                }
+                fail("Present Complete and IdleNotify within five seconds", (complete ? 2 : 0) | idle);
+            }
+            usleep(10000);
+            continue;
+        }
         const xcb_present_generic_event_t *generic = (void *)event;
         if (generic->evtype == XCB_PRESENT_COMPLETE_NOTIFY) {
             const xcb_present_complete_notify_event_t *done = (void *)event;
+            fprintf(stderr, "Present Complete event serial=%u kind=%u mode=%u\n",
+                    done->serial, done->kind, done->mode);
             complete |= done->serial == serial && done->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP &&
                         done->mode != XCB_PRESENT_COMPLETE_MODE_SKIP;
             if (done->serial == serial)
                 printf("TEST Present complete serial=%u mode=%u\n", serial, done->mode);
         } else if (generic->evtype == XCB_PRESENT_IDLE_NOTIFY) {
             const xcb_present_idle_notify_event_t *done = (void *)event;
+            fprintf(stderr, "Present Idle event serial=%u pixmap=%#x expected=%#x\n",
+                    done->serial, done->pixmap, image->pixmap);
             idle |= done->serial == serial && done->pixmap == image->pixmap;
             if (idle)
                 printf("TEST Present idle serial=%u\n", serial);
+        } else {
+            fprintf(stderr, "Present unexpected special event type=%u\n", generic->evtype);
         }
         free(event);
     }
