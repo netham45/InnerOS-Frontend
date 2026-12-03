@@ -468,6 +468,10 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     const int early = poll(&phase, 1, 100);
     if (early < 0)
         fail("check for an early Xwayland reply", -errno);
+    /* Xwayland itself may take time to issue its reads; verify the actual
+     * sync-file, not just the absence of an early X11 reply. */
+    if (poll(&fence, 1, 0) != 0)
+        fail("PRIME writer fence retired while the Vulkan timeline was still closed", fence.revents);
     puts("TEST signaling the writer gate after testing for an early X11 reply");
     vk(signal_gate(), "release writer timeline gate");
     puts("TEST writer gate signal submitted");

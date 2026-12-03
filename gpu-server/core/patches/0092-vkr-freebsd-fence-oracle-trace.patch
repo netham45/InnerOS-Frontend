@@ -1,0 +1,124 @@
+FreeBSD opt-in DRI3 qualification only: correlate native queue submits,
+ring-consumption waits, semaphore values, and actual vkWaitForFences results.
+This temporary diagnosis is compiled out on the production PS5.
+
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -11,6 +11,13 @@
+ #include "vkr_physical_device.h"
+ #include "vkr_queue_gen.h"
+ 
++#ifdef __FreeBSD__
++#include "gpud_shm.h"
++#define FENCE_ORACLE(...) do { if (gpud_venus_linear_enabled()) vkr_log(__VA_ARGS__); } while (0)
++#else
++#define FENCE_ORACLE(...) ((void)0)
++#endif
++
+ static struct vkr_queue_sync *
+ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+                             uint32_t fence_flags,
+@@ -93,6 +100,9 @@
+    mtx_lock(&queue->vk_mutex);
+    VkResult result = VENUS_TIME(VENUS_QUEUE_SUBMIT, vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence));
+    mtx_unlock(&queue->vk_mutex);
++   FENCE_ORACLE("oracle fence submit ctx=%u ring=%u queue=%p serial=%" PRIu64 " native=%p ret=%d",
++                queue->context->ctx_id, ring_idx, (void *)queue->base.handle.queue,
++                fence_id, (void *)(uintptr_t)sync->fence, result);
+ 
+    if (result == VK_ERROR_DEVICE_LOST) {
+       sync->device_lost = true;
+@@ -185,6 +195,9 @@
+ 
+       if (result == VK_TIMEOUT)
+          continue;
++      FENCE_ORACLE("oracle fence wait ctx=%u ring=%u serial=%" PRIu64 " native=%p ret=%d",
++                   ctx->ctx_id, sync->ring_idx, sync->fence_id,
++                   (void *)(uintptr_t)sync->fence, result);
+ 
+       list_del(&sync->head);
+ 
+@@ -374,11 +387,30 @@
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
+    vn_replace_vkQueueSubmit_args_handle(args);
++#ifdef __FreeBSD__
++   if (gpud_venus_linear_enabled()) {
++      for (uint32_t i = 0; i < args->submitCount; i++) {
++         const VkSubmitInfo *s = &args->pSubmits[i];
++         const VkTimelineSemaphoreSubmitInfo *t = vkr_find_struct(
++            s->pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
++         vkr_log("oracle queue submit ring=%u queue=%p cmd=%u wait=%u/%p/%" PRIu64 " signal=%u/%p fence=%p",
++                 queue->ring_idx, (void *)args->queue, s->commandBufferCount,
++                 s->waitSemaphoreCount,
++                 s->waitSemaphoreCount ? (void *)(uintptr_t)s->pWaitSemaphores[0] : NULL,
++                 t && t->waitSemaphoreValueCount ? t->pWaitSemaphoreValues[0] : 0,
++                 s->signalSemaphoreCount,
++                 s->signalSemaphoreCount ? (void *)(uintptr_t)s->pSignalSemaphores[0] : NULL,
++                 (void *)(uintptr_t)args->fence);
++      }
++   }
++#endif
+ 
+    mtx_lock(&queue->vk_mutex);
+    args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
+                          vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence));
+    mtx_unlock(&queue->vk_mutex);
++   FENCE_ORACLE("oracle queue submit result ring=%u queue=%p ret=%d",
++                queue->ring_idx, (void *)args->queue, args->ret);
+ }
+ 
+ static void
+@@ -542,6 +574,16 @@
+ 
+    vn_replace_vkSignalSemaphore_args_handle(args);
+    args->ret = vk->SignalSemaphore(args->device, args->pSignalInfo);
++#ifdef __FreeBSD__
++   if (gpud_venus_linear_enabled()) {
++      uint64_t observed = 0;
++      const VkResult query = vk->GetSemaphoreCounterValue(
++         args->device, args->pSignalInfo->semaphore, &observed);
++      vkr_log("oracle signal timeline semaphore=%p value=%" PRIu64 " ret=%d query=%d counter=%" PRIu64,
++              (void *)(uintptr_t)args->pSignalInfo->semaphore, args->pSignalInfo->value,
++              args->ret, query, observed);
++   }
++#endif
+ }
+ 
+ static void
+@@ -562,6 +604,8 @@
+       .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    VkResult result = vk->GetSemaphoreFdKHR(args->device, &info, &fd);
++   FENCE_ORACLE("oracle wait semaphore resource semaphore=%p ret=%d fd=%d",
++                (void *)(uintptr_t)args->semaphore, result, fd);
+    if (result != VK_SUCCESS) {
+       vkr_context_set_fatal(ctx);
+       return;
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -3,6 +3,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef __FreeBSD__
++#include "gpud_shm.h"
++#endif
+ #include "vkr_transport.h"
+ 
+ #include "vkr_lanes.h"
+@@ -404,7 +407,13 @@
+    /* ensure to wake ring up to properly error out invalid ring wait */
+    vkr_ring_notify(ring);
+ 
+-   if (!vkr_context_wait_ring_seqno(ctx, ring, args->seqno))
++   const bool reached = vkr_context_wait_ring_seqno(ctx, ring, args->seqno);
++#ifdef __FreeBSD__
++   if (gpud_venus_linear_enabled())
++      vkr_log("oracle ring consumed ctx=%u target=%" PRIu64 " head=%u ok=%d",
++              ctx->ctx_id, (uint64_t)args->seqno, vkr_ring_load_head(ring), reached);
++#endif
++   if (!reached)
+       vkr_context_set_fatal(ctx);
+ }
+ 
