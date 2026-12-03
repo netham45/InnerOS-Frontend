@@ -1,15 +1,17 @@
 FreeBSD opt-in DRI3 qualification only: correlate native queue submits,
-ring-consumption waits, semaphore values, and actual vkWaitForFences results.
+ring-consumption waits, semaphore values, vkWaitForFences, command decode
+and the producer allocation after native semaphore completion.
 This temporary diagnosis is compiled out on the production PS5.
 
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
-@@ -11,6 +11,13 @@
+@@ -11,6 +11,14 @@
  #include "vkr_physical_device.h"
  #include "vkr_queue_gen.h"
  
 +#ifdef __FreeBSD__
 +#include "gpud_shm.h"
++#include "vkr_device_memory.h"
 +#define FENCE_ORACLE(...) do { if (gpud_venus_linear_enabled()) vkr_log(__VA_ARGS__); } while (0)
 +#else
 +#define FENCE_ORACLE(...) ((void)0)
@@ -18,7 +20,7 @@ This temporary diagnosis is compiled out on the production PS5.
  static struct vkr_queue_sync *
  vkr_device_alloc_queue_sync(struct vkr_device *dev,
                              uint32_t fence_flags,
-@@ -93,6 +100,9 @@
+@@ -93,6 +101,9 @@
     mtx_lock(&queue->vk_mutex);
     VkResult result = VENUS_TIME(VENUS_QUEUE_SUBMIT, vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence));
     mtx_unlock(&queue->vk_mutex);
@@ -28,7 +30,7 @@ This temporary diagnosis is compiled out on the production PS5.
  
     if (result == VK_ERROR_DEVICE_LOST) {
        sync->device_lost = true;
-@@ -185,6 +195,9 @@
+@@ -185,6 +196,9 @@
  
        if (result == VK_TIMEOUT)
           continue;
@@ -38,7 +40,7 @@ This temporary diagnosis is compiled out on the production PS5.
  
        list_del(&sync->head);
  
-@@ -374,11 +387,30 @@
+@@ -374,11 +388,30 @@
     struct vn_device_proc_table *vk = &queue->device->proc_table;
  
     vn_replace_vkQueueSubmit_args_handle(args);
@@ -69,7 +71,7 @@ This temporary diagnosis is compiled out on the production PS5.
  }
  
  static void
-@@ -542,6 +574,16 @@
+@@ -542,6 +575,16 @@
  
     vn_replace_vkSignalSemaphore_args_handle(args);
     args->ret = vk->SignalSemaphore(args->device, args->pSignalInfo);
@@ -86,7 +88,7 @@ This temporary diagnosis is compiled out on the production PS5.
  }
  
  static void
-@@ -562,6 +604,8 @@
+@@ -562,11 +605,35 @@
        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
     };
     VkResult result = vk->GetSemaphoreFdKHR(args->device, &info, &fd);
@@ -95,6 +97,62 @@ This temporary diagnosis is compiled out on the production PS5.
     if (result != VK_SUCCESS) {
        vkr_context_set_fatal(ctx);
        return;
+    }
+ 
++#ifdef __FreeBSD__
++   if (fd < 0 && gpud_venus_linear_enabled()) {
++      list_for_each_entry (struct vkr_object, obj, &dev->objects, track_head) {
++         if (obj->type != VK_OBJECT_TYPE_DEVICE_MEMORY || obj->memory_alloc_refused)
++            continue;
++         const struct vkr_device_memory *mem = (void *)obj;
++         if (!mem->shareable_linear || !mem->exported || mem->allocation_size <= 4096)
++            continue;
++         void *mapped;
++         const VkResult map_ret =
++            vk->MapMemory(args->device, mem->base.handle.device_memory, 0, VK_WHOLE_SIZE, 0, &mapped);
++         if (map_ret == VK_SUCCESS) {
++            const uint8_t *b = mapped;
++            vkr_log("oracle native producer id=%" PRIu64 " size=%" PRIu64 " pixel=%02x/%02x/%02x/%02x",
++                    (uint64_t)obj->id, mem->allocation_size, b[0], b[1], b[2], b[3]);
++            vk->UnmapMemory(args->device, mem->base.handle.device_memory);
++         } else {
++            vkr_log("oracle native producer map id=%" PRIu64 " ret=%d", (uint64_t)obj->id, map_ret);
++         }
++      }
++   }
++#endif
+    if (fd >= 0)
+       close(fd);
+ }
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -9,6 +9,9 @@
+ #include "vkr_buffer.h"
+ #include "vkr_query_pool.h"
+ #include "vkr_lanes.h"
++#ifdef __FreeBSD__
++#include "gpud_shm.h"
++#endif
+ 
+ #ifdef __clang__
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+@@ -570,6 +573,16 @@
+ vkr_dispatch_vkCmdClearColorImage(UNUSED struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCmdClearColorImage *args)
+ {
++#ifdef __FreeBSD__
++   if (gpud_venus_linear_enabled() && args->pColor && args->rangeCount) {
++      const VkClearColorValue *color = args->pColor;
++      const VkImageSubresourceRange *range = args->pRanges;
++      vkr_log("oracle command clear rgba=%08x/%08x/%08x/%08x layout=%d aspect=%x first=%u/%u count=%u/%u",
++              color->uint32[0], color->uint32[1], color->uint32[2], color->uint32[3],
++              args->imageLayout, range->aspectMask, range->baseMipLevel, range->baseArrayLayer,
++              range->levelCount, range->layerCount);
++   }
++#endif
+    VKR_CMD_CALL(CmdClearColorImage, args, args->image, args->imageLayout, args->pColor,
+                 args->rangeCount, args->pRanges);
+ }
 --- a/src/venus/vkr_transport.c
 +++ b/src/venus/vkr_transport.c
 @@ -3,6 +3,9 @@
