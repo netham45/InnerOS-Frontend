@@ -79,6 +79,7 @@ struct ps5_input {
  uint32_t own_app_id;
  bool foreground;       /* the loop's view */
  bool sdk_foreground;   /* the sampler's view (reader-owned) */
+ bool startup_user_valid;
  bool user_unresolved_logged;
  bool keys[256];
  uint32_t mouse_buttons, pad_buttons;
@@ -187,25 +188,25 @@ static uint64_t u64(const unsigned char *p) { uint64_t v; memcpy(&v, p, sizeof(v
 static bool valid_user(int user) { return user >= 0 && user != 0xff; }
 
 static void open_devices(struct ps5_input *in, const int users[PS5WL_PAD_COUNT]) {
- if (!valid_user(in->user)) {
+ if (in->keyboard_fd >= 0 && in->mouse_fd >= 0) return;
+ if (!in->startup_user_valid) {
   int foreground = -1;
   if (sceUserServiceGetForegroundUser(&foreground) != 0) foreground = -1;
-  if (valid_user(foreground)) {
-   in->user = foreground;
-   ps5log("input user resolved foreground=%#x", in->user);
-  } else if (users) {
-   int sole = -1;
+  int user = foreground;
+  if (!valid_user(foreground) && users) {
+   user = -1;
    for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) {
     if (!valid_user(users[i])) continue;
-    if (valid_user(sole) && sole != users[i]) { sole = -1; break; }
-    sole = users[i];
-   }
-   if (valid_user(sole)) {
-    in->user = sole;
-    ps5log("input user resolved foreground=%#x -> %#x (sole logged-in user)", foreground, sole);
+    if (valid_user(user) && user != users[i]) { user = -1; break; }
+    user = users[i];
    }
   }
-  if (!valid_user(in->user)) {
+  if (valid_user(user) && user != in->user) {
+   if (valid_user(foreground)) ps5log("input user resolved foreground=%#x", user);
+   else ps5log("input user resolved foreground=%#x -> %#x (sole logged-in user)", foreground, user);
+  }
+  in->user = user;
+  if (!valid_user(user)) {
    if (!in->user_unresolved_logged) {
     ps5log("input keyboard and mouse waiting for a PS5 profile to be selected");
     in->user_unresolved_logged = true;
@@ -715,6 +716,7 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
  int rc = sceUserServiceGetForegroundUser(&in->user);
  ps5log("input foreground user=%#x rc=%#x keyboard_init=%#x pad_init=%#x", in->user, rc, sceKeyboardInit(), scePadInit());
  if (rc != 0) in->user = -1;
+ in->startup_user_valid = valid_user(in->user);
  Dl_info mouse_module = {0};
  int mouse_resolved = dladdr((void *)sceMouseInit, &mouse_module);
  ps5log("SDK native mouse import module=%s address=%p sceMouseInit rc=%#x",
