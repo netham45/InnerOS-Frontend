@@ -185,6 +185,11 @@ if not meson.is_cross_build()
     override_options: ['b_ndebug=false']))
   test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
+  if host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64'
+    test('venus-pc-profile', executable('venus-pc-profile-test', 'tests/venus-pc-profile.c',
+      dependencies: [threads, meson.get_compiler('c').find_library('dl')],
+      include_directories: inc, override_options: ['b_ndebug=false']))
+  endif
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
   if host_machine.system() == 'linux'
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',

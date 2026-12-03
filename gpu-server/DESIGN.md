@@ -1407,8 +1407,11 @@ Nth batch (2–65536; `0` disables), PC sampling (`1` enables), renderer
 context filter (`0` covers active 128 KiB rings). E.g. `0 1 0` collects PCs
 without timing opcodes. Remove the file before launching a normal run. The
 setting is host-only and isn't read by the guest. The PC profiler reserves
-SIGUSR1 only when it has no other consumer; don't combine it with the
-virgl stall sampler. `gpud venus pc` records bounded leaf offsets and
+`SIGRTMIN+8` only when its process-wide disposition is default. It targets
+only registered ring pthreads, temporarily unblocking the diagnostic signal
+on those threads if they inherited a blocked mask. Compositor HALT
+(`SIGUSR1`), watchdog (`SIGUSR2`) and the PS5 core's LKL kick (`SIGRTMAX`)
+remain untouched. `gpud venus pc` records bounded leaf offsets and
 example frame-pointer callers. Resolve offsets against the exact executable
 and RADV build. Samples cover active batch wall time; separate blocked native
 calls from execution and compare with the reported decoder CPU/wall ratio.

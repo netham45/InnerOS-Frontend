@@ -1,0 +1,107 @@
+#define _GNU_SOURCE 1
+#include "venus_metrics.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static unsigned valid_samples;
+
+static void ps5log(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    char line[256];
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    unsigned requests, valid;
+    if (sscanf(line, "gpud venus pc window requests=%u valid=%u", &requests, &valid) == 2)
+        valid_samples += valid;
+}
+
+uint64_t venus_mono_ns(void)
+{
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
+}
+
+#include "venus_pc_profile.h"
+
+static bool blocked(int signo)
+{
+    sigset_t mask;
+    assert(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    return sigismember(&mask, signo) == 1;
+}
+
+static void unrelated(int signo)
+{
+    (void)signo;
+}
+
+static void *ring(void *arg)
+{
+    struct venus_metrics metrics = { .ctx_id = *(const unsigned *)arg, .ring_id = 1, .capacity = 131072 };
+    assert(blocked(SIGUSR1) && blocked(SIGUSR2) && blocked(pc_signal));
+    venus_pc_register(&metrics);
+    if (metrics.ctx_id != 7) {
+        assert(!metrics.pc_in_batch && blocked(pc_signal));
+        return NULL;
+    }
+    assert(metrics.pc_in_batch && !blocked(pc_signal));
+    assert(blocked(SIGUSR1) && blocked(SIGUSR2));
+    atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
+    const uint64_t end = venus_mono_ns() + UINT64_C(250000000);
+    while (venus_mono_ns() < end) {
+        const struct timespec nap = { .tv_nsec = 1000000 };
+        nanosleep(&nap, NULL);
+    }
+    atomic_store_explicit(metrics.pc_in_batch, false, memory_order_relaxed);
+    venus_pc_unregister();
+    assert(blocked(SIGUSR1) && blocked(SIGUSR2) && blocked(pc_signal));
+    return NULL;
+}
+
+int main(void)
+{
+    const int diagnostic = SIGRTMIN + VENUS_PC_SIGNAL_OFFSET;
+    const unsigned selected = 7, other = 8;
+    struct sigaction action = { .sa_handler = unrelated }, current;
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGUSR1, &action, NULL) == 0);
+    assert(sigaction(SIGUSR2, &action, NULL) == 0);
+    assert(sigaction(diagnostic, &action, NULL) == 0);
+    venus_pc_start(selected);
+    assert(!pc_started);
+    assert(sigaction(diagnostic, NULL, &current) == 0 && current.sa_handler == unrelated);
+    action.sa_handler = SIG_DFL;
+    assert(sigaction(diagnostic, &action, NULL) == 0);
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    sigaddset(&mask, SIGUSR2);
+    sigaddset(&mask, diagnostic);
+    assert(pthread_sigmask(SIG_BLOCK, &mask, NULL) == 0);
+    venus_pc_start(selected);
+    assert(pc_started);
+    pthread_t in_scope, out_of_scope;
+    assert(pthread_create(&in_scope, NULL, ring, (void *)&selected) == 0);
+    assert(pthread_create(&out_of_scope, NULL, ring, (void *)&other) == 0);
+    assert(pthread_join(in_scope, NULL) == 0);
+    assert(pthread_join(out_of_scope, NULL) == 0);
+    venus_pc_stop();
+    assert(valid_samples > 0);
+    assert(blocked(SIGUSR1) && blocked(SIGUSR2) && blocked(diagnostic));
+    assert(sigaction(diagnostic, NULL, &current) == 0 && current.sa_handler == SIG_DFL);
+    assert(sigaction(SIGUSR1, NULL, &current) == 0 && current.sa_handler == unrelated);
+    assert(sigaction(SIGUSR2, NULL, &current) == 0 && current.sa_handler == unrelated);
+    printf("Venus PC profile: %u valid samples, shutdown and watchdog signals undisturbed\n", valid_samples);
+    return 0;
+}
