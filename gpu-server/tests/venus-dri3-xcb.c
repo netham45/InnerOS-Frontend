@@ -380,6 +380,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s {1920 1080 | 3840 2160}\n", argv[0]);
         return 2;
     }
+    setvbuf(stdout, NULL, _IOLBF, 0);
     void *drm = dlopen("libdrm.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!drm || !(real_sync_export = dlsym(drm, "drmSyncobjExportSyncFile")))
         fail("find libdrm's real sync-file export", -1);
@@ -497,11 +498,13 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < 8; ++i)
         images[i] = create_image(venus, x, screen, w, h, formats[i / 4]);
     printf("PASS %ux%u allocated two overlapping four-image chains\n", w, h);
+    puts("TEST require recoverable out-of-device-memory on an extra 320 MiB export");
     VkDeviceMemory refused;
     const VkResult over = vkAllocateMemory(device, &over_limit, NULL, &refused);
     if (over != VK_ERROR_OUT_OF_DEVICE_MEMORY)
         fail("overlapping chains cleanly refuse an over-budget allocation", over);
     puts("PASS over-budget export refused without losing the device");
+    probe_unbound_memory(); /* An actual new PRIME export must still work. */
     for (uint32_t i = 0; i < 8; ++i) {
         verify(x, scratch, gc, &images[i], queue, pool, i + 1);
         present_and_wait_for_reuse(x, events, window, &images[i], i + 1, queue);

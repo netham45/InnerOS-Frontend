@@ -1156,6 +1156,9 @@ charge for the second Vulkan import and CPU borrower. Admission rounds the
 4K charge to 32 MiB. Resize can keep old and new swapchains alive
 concurrently. If admission fails, the allocation returns out-of-device-memory;
 stock Mesa does not retry that swapchain with software presentation.
+Venus submits the native allocation asynchronously. When the blob ioctl
+returns an allocation failure, the renderer retains only the refused ID
+until the guest's `vkFreeMemory`; no native allocation or charge remains.
 
 The guest test `gpu-server/tests/venus-dri3-xcb.c` checks the stock WSI's
 unbound 4 KiB sync-file probe, LINEAR export, Xwayland pixmap and Present
