@@ -79,6 +79,7 @@ struct ps5_input {
  uint32_t own_app_id;
  bool foreground;       /* the loop's view */
  bool sdk_foreground;   /* the sampler's view (reader-owned) */
+ bool user_unresolved_logged;
  bool keys[256];
  uint32_t mouse_buttons, pad_buttons;
  struct guest_pad guest_pad[PS5WL_PAD_COUNT];
@@ -183,7 +184,35 @@ static void axis(struct wlr_pointer *pointer, double delta, bool horizontal, boo
 static uint32_t u32(const unsigned char *p) { uint32_t v; memcpy(&v, p, sizeof(v)); return v; }
 static int32_t i32(const unsigned char *p) { int32_t v; memcpy(&v, p, sizeof(v)); return v; }
 static uint64_t u64(const unsigned char *p) { uint64_t v; memcpy(&v, p, sizeof(v)); return v; }
-static void open_devices(struct ps5_input *in) {
+static bool valid_user(int user) { return user >= 0 && user != 0xff; }
+
+static void open_devices(struct ps5_input *in, const int users[PS5WL_PAD_COUNT]) {
+ if (!valid_user(in->user)) {
+  int foreground = -1;
+  if (sceUserServiceGetForegroundUser(&foreground) != 0) foreground = -1;
+  if (valid_user(foreground)) {
+   in->user = foreground;
+   ps5log("input user resolved foreground=%#x", in->user);
+  } else if (users) {
+   int sole = -1;
+   for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) {
+    if (!valid_user(users[i])) continue;
+    if (valid_user(sole) && sole != users[i]) { sole = -1; break; }
+    sole = users[i];
+   }
+   if (valid_user(sole)) {
+    in->user = sole;
+    ps5log("input user resolved foreground=%#x -> %#x (sole logged-in user)", foreground, sole);
+   }
+  }
+  if (!valid_user(in->user)) {
+   if (!in->user_unresolved_logged) {
+    ps5log("input keyboard and mouse waiting for a PS5 profile to be selected");
+    in->user_unresolved_logged = true;
+   }
+   return;
+  }
+ }
  if (in->keyboard_fd < 0) {
   uint64_t param = 0;
   in->keyboard_fd = sceKeyboardOpen(in->user, 0, 0, &param);
@@ -197,7 +226,6 @@ static void open_devices(struct ps5_input *in) {
    in->user, in->mouse_fd, (unsigned long long)param);
  }
 }
-static bool valid_user(int user) { return user >= 0 && user != 0xff; }
 
 static void sdk_rumble(struct sdk_pad *p, struct ps5_pad_vibration v) {
  if (p->fd < 0 || (p->vibration.large_motor == v.large_motor && p->vibration.small_motor == v.small_motor))
@@ -222,9 +250,8 @@ static bool listed_user(const int users[PS5WL_PAD_COUNT], int user) {
  return false;
 }
 
-static void discover_pads(struct ps5_input *in) {
- int users[PS5WL_PAD_COUNT] = { -1, -1, -1, -1 };
- if (sceUserServiceGetLoginUserIdList(users) == 0) {
+static void discover_pads(struct ps5_input *in, int users[PS5WL_PAD_COUNT]) {
+ if (users) {
   /* Keep a logged-in user's index through disconnections and list reordering.
    * The original foreground user wins player one when this app starts. */
   for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) {
@@ -419,9 +446,12 @@ static void sample_devices(struct ps5_input *in, struct input_snap *snap,
  }
  snap->foreground = in->sdk_foreground;
  const unsigned poll = in->polls++;
- if (snap->foreground) {
-  if (poll % 1250 == 0) open_devices(in);
-  if (poll % 125 == 0) discover_pads(in);
+ /* HID retries fall on pad discovery polls, so both use the same login list. */
+ if (snap->foreground && poll % 125 == 0) {
+  int users[PS5WL_PAD_COUNT] = { -1, -1, -1, -1 };
+  int *logged_in = sceUserServiceGetLoginUserIdList(users) == 0 ? users : NULL;
+  if (poll % 1250 == 0) open_devices(in, logged_in);
+  discover_pads(in, logged_in);
  }
  snap->kb_source = snap->foreground ? "unopened" : "background";
  if (in->keyboard_fd >= 0 && snap->foreground) {
@@ -684,6 +714,7 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
  ps5log("sceUserServiceInitialize rc=%#x", sceUserServiceInitialize(NULL));
  int rc = sceUserServiceGetForegroundUser(&in->user);
  ps5log("input foreground user=%#x rc=%#x keyboard_init=%#x pad_init=%#x", in->user, rc, sceKeyboardInit(), scePadInit());
+ if (rc != 0) in->user = -1;
  Dl_info mouse_module = {0};
  int mouse_resolved = dladdr((void *)sceMouseInit, &mouse_module);
  ps5log("SDK native mouse import module=%s address=%p sceMouseInit rc=%#x",
