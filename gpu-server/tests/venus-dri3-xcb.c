@@ -681,9 +681,11 @@ int main(int argc, char **argv)
     if (!venus)
         fail("choose stock Venus physical device", n);
     const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
-    for (uint32_t i = 0; i < 2; ++i)
-        if (!supports_image(venus, formats[i], 0) || supports_image(venus, formats[i], UINT64_C(0x7f00000000001234)))
-            fail("reject unknown modifiers and support LINEAR only", formats[i]);
+    if (!plain_only)
+        for (uint32_t i = 0; i < 2; ++i)
+            if (!supports_image(venus, formats[i], 0) ||
+                supports_image(venus, formats[i], UINT64_C(0x7f00000000001234)))
+                fail("reject unknown modifiers and support LINEAR only", formats[i]);
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(venus, &qn, NULL);
     VkQueueFamilyProperties *props = calloc(qn, sizeof(*props));
