@@ -166,7 +166,8 @@ def main():
     if args.target == 'tools':
         binary = configure('tools', src, common + ['-Dvulkan-drivers=', '-Dmesa-clc=enabled',
                             '-Dinstall-mesa-clc=true', '-Dllvm=enabled', '-Dshared-llvm=enabled',
-                            '-Dspirv-tools=enabled', '-Dbackend_max_links=1'], env)
+                            '-Dspirv-tools=enabled', '-Dc_link_args=-fuse-ld=lld',
+                            '-Dcpp_link_args=-fuse-ld=lld'], env)
         run(['meson', 'compile', '-C', binary, '-j', JOBS,
              'src/compiler/clc/mesa_clc', 'src/compiler/spirv/vtn_bindgen2'], env=env)
         return
