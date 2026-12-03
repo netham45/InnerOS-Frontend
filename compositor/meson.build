@@ -64,7 +64,8 @@ if meson.is_cross_build()
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
     'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
-    'src/backend/ps5/safety.c', '../common/ps5log/ps5log.c', '../common/ps5log/flight.c'] + pdisp_sources
+    'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c',
+    '../common/ps5log/ps5log.c', '../common/ps5log/flight.c'] + pdisp_sources
   if get_option('profile')
     sources += ['src/backend/ps5/profile_stats.c']
   endif
