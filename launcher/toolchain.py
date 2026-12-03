@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record and enforce the pinned PS5 installer linker environment before linking."""
+"""Record and enforce the PS5 installer linker environment before linking."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_LLVM = '23.1.1'
+PACKAGES = Path('/etc/ps5wl-packages.txt')
 
 
 def version(*argv):
@@ -27,6 +27,7 @@ def main():
     containerfile = ROOT / 'env/Containerfile'
     lock = json.loads(lock_file.read_text())
     lock_sha256 = hashlib.sha256(lock_file.read_bytes() + containerfile.read_bytes()).hexdigest()
+    llvm_major = lock['llvm_version']
     sdk = Path(os.environ.get('PS5_PAYLOAD_SDK', ROOT / '.sdk'))
     sdk_marker = sdk / '.ps5wl-sdk-sha256'
     actual = {
@@ -38,23 +39,25 @@ def main():
         'container_image_digest': os.environ.get('PS5WL_ENV_IMAGE_DIGEST'),
         'container_lock_sha256': os.environ.get('PS5WL_ENV_LOCK_SHA256'),
         'container_marker': Path('/run/.containerenv').is_file(),
+        'packages_sha256': hashlib.sha256(PACKAGES.read_bytes()).hexdigest() if PACKAGES.is_file() else None,
     }
-    pinned = (actual['clang'] == f'clang version {EXPECTED_LLVM}'
-              and actual['lld'].startswith(f'LLD {EXPECTED_LLVM} ')
-              and actual['sdk_llvm_config'] == EXPECTED_LLVM
+    pinned = (bool(re.search(rf'\bclang version {llvm_major}\.', actual['clang']))
+              and actual['lld'].startswith(f'LLD {llvm_major}.')
+              and actual['sdk_llvm_config'].startswith(f'{llvm_major}.')
+              and actual['packages_sha256'] is not None
               and actual['container_marker']
               and actual['container_lock_sha256'] == lock_sha256
               and bool(re.fullmatch(r'sha256:[0-9a-f]{64}', actual['container_image_digest'] or '')))
     override = os.environ.get('PS5WL_ALLOW_UNPINNED_TOOLCHAIN') == '1'
     if not pinned and not override:
-        raise SystemExit('PS5 installer toolchain REFUSED: expected pinned LLVM '
-                         f'{EXPECTED_LLVM} via env/run, container digest and lock receipt; '
+        raise SystemExit('PS5 installer toolchain REFUSED: expected LLVM '
+                         f'{llvm_major} via env/run, container digest and lock receipt; '
                          f'actual={json.dumps(actual, sort_keys=True)}. '
                          'Use launcher Makefile without PS5WL_BUILD_ENV=1; '
                          'PS5WL_ALLOW_UNPINNED_TOOLCHAIN=1 is an explicit, recorded exception.')
     receipt = {
         'format': 1,
-        'llvm_expected': EXPECTED_LLVM,
+        'llvm_expected': llvm_major,
         'base_image': lock['base_image'],
         'container_lock_expected_sha256': lock_sha256,
         'image': actual,

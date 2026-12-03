@@ -143,7 +143,11 @@ jobs:
                       'repo': os.environ['CORE_REPO'], 'tag': os.environ['CORE_TAG'],
                       'commit': read_json(core / 'core.manifest.json')['commit'],
                   },
-                  'environment': read_json('env/env.lock.json'),
+                  'environment': {
+                      **read_json('env/env.lock.json'),
+                      'packages': subprocess.check_output(
+                          ['env/run', 'cat', '/etc/ps5wl-packages.txt'], text=True).splitlines(),
+                  },
                   'environment_image_digest': os.environ['BUILD_IMAGE_DIGEST'],
                   'sdk': read_json('toolchain/sdk.lock.json'),
                   'dependencies': read_json('deps/versions.lock.json'),
