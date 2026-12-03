@@ -1138,18 +1138,24 @@ Mesa, its packages and configuration are not altered.
 only when gpud has VirGL and the native Vulkan device can export opaque
 SHM with a compatible one-plane layout. The guest exports the resulting
 virtio-gpu GEM object as a Linux dma-buf. Pass that descriptor to Xwayland
-DRI3 on the same guest device; cross-device import is not advertised. The
-VirGL consumer uploads from the existing SHM mapping, so this removes the
-X11 socket upload but does not eliminate the native GL texture upload.
+DRI3 on the same guest device; this does not advertise Vulkan dma-buf
+import or cross-device sharing. If Xwayland offers no usable image
+modifier, stock Mesa may use a dedicated PRIME transfer buffer, with the
+same SHM backing. Either route removes X11 full-frame socket uploads;
+VirGL still uploads from the existing SHM mapping to its native texture.
 
 The console admits at most 320 MiB of live export mappings and preserves a
 192 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
 the mapping until the last producer or consumer reference releases it.
-`gpud venus linear` reports `live`, `pending`, and `refusals`; compare them
-with `flexible_available` in the periodic `gpud venus backing` line. Resize
-can keep old and new swapchains alive concurrently. If admission fails, the
-allocation returns out-of-device-memory; stock Mesa does not retry that
-swapchain with software presentation.
+`gpud venus linear shared_live=… pending=… refused=…` reports total charged
+bytes, in-flight allocation bytes (included in `shared_live`), and
+cumulative refusals. Compare with `flexible_available` in the periodic
+`gpud venus backing` line. A native PS5 run measured one 8 MiB charge per
+1080p image and one 31 MiB charge per 4K image, with zero extra flexible
+charge for the second Vulkan import and CPU borrower. Admission rounds the
+4K charge to 32 MiB. Resize can keep old and new swapchains alive
+concurrently. If admission fails, the allocation returns out-of-device-memory;
+stock Mesa does not retry that swapchain with software presentation.
 
 The guest test `gpu-server/tests/venus-dri3-xcb.c` checks the stock WSI's
 unbound 4 KiB sync-file probe, LINEAR export, Xwayland pixmap and Present

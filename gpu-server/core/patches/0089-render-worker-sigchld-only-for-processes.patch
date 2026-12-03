@@ -1,0 +1,43 @@
+Render-server builds with thread workers never create a SIGCHLD descriptor.
+Keep the Linux-only header and descriptor drain with the process-worker code,
+so this mode also builds on FreeBSD without a signalfd emulation dependency.
+
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -24,9 +24,11 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <signal.h>
++#ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
+ #include <sys/signalfd.h>
+-#include <sys/types.h>
+ #include <sys/wait.h>
++#endif
++#include <sys/types.h>
+ #include <threads.h>
+ #include <unistd.h>
+ 
+@@ -315,6 +317,7 @@
+    return jail->sigchld_fd;
+ }
+ 
++#ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
+ static bool
+ render_worker_jail_drain_sigchld_fd(struct render_worker_jail *jail)
+ {
+@@ -335,12 +338,15 @@
+ 
+    return true;
+ }
++#endif
+ 
+ bool
+ render_worker_jail_reap_workers(struct render_worker_jail *jail)
+ {
++#ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
+    if (!render_worker_jail_drain_sigchld_fd(jail))
+       return false;
++#endif
+ 
+    do {
+       struct render_worker *worker =
