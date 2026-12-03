@@ -67,7 +67,19 @@ jobs:
             sudo apt-get install -y --no-install-recommends podman uidmap
           fi
           make deps-ps5
-          env/run deps/mesa/build.sh tools
+          env/run bash -c '
+            ulimit -a
+            df -h
+            df -i
+            cat /proc/self/mountinfo
+            command -v xfs_quota >/dev/null && xfs_quota -c state || :
+            trace="$TMPDIR/mesa.trace"
+            strace -f -yy -s 32 -e trace=write,writev,pwrite64,ftruncate,fallocate,openat,msync -e status=failed -o "$trace" deps/mesa/build.sh tools
+            result=$?
+            grep -E "ENOSPC|EDQUOT|EFBIG|vtn_bindgen2|SIGXFSZ" "$trace" | tail -n 80
+            du -sh build/mesa/tools
+            exit "$result"
+          '
           env/run deps/mesa/build.sh ps5
           make pulse-ps5
       - name: Report runner storage after dependency build
