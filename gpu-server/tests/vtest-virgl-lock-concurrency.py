@@ -8,6 +8,7 @@ The first fence of one context is held unready for two seconds.
 A different context must create and unref a real HOST3D GL blob and retire
 its own fence during that interval. Later fences on the slow timeline must
 stay ordered, even while a third context closes.
+Independent GL buffer work and a fence also pass a delayed context create.
 This does not cover a blocked synchronous vrend submit or EGL unbind.
 """
 import array
@@ -44,7 +45,7 @@ def receive(sock, command, count):
     return result[2:]
 
 
-def context(path, name):
+def context(path, name, *, await_create=True):
     sock = socket.socket(socket.AF_UNIX)
     sock.settimeout(6)
     try:
@@ -56,7 +57,8 @@ def context(path, name):
             raise RuntimeError('vtest protocol mismatch')
         send(sock, 17, [2])  # Real vrend context with HOST3D capset.
         send(sock, 10)
-        receive(sock, 10, 0)  # Orders context creation on this connection.
+        if await_create:
+            receive(sock, 10, 0)  # Orders context creation on this connection.
         return sock
     except BaseException:
         sock.close()
@@ -112,15 +114,15 @@ def create_blob(sock, ident):
     send(sock, 10)
     receive(sock, 10, 0)  # Orders RESOURCE_UNREF.
 
-def wait_for_marker(log, process):
+def wait_for_marker(log, process, marker=FENCE_WAIT_MARKER):
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
-        if FENCE_WAIT_MARKER in log.read_text(errors='replace'):
+        if marker in log.read_text(errors='replace'):
             return
         if process.poll() is not None:
-            raise RuntimeError('gpud exited before the fence wait')
+            raise RuntimeError(f'gpud exited before reaching {marker!r}')
         time.sleep(.01)  # Startup/fixture synchronization, not a GPU busy-spin.
-    raise RuntimeError('test-only GL fence delay not reached; build with -DPS5WL_GPUD_TEST_SLOW_GL_FENCE=1')
+    raise RuntimeError(f'{marker!r} not reached; build with -DPS5WL_GPUD_TEST_SLOW_GL_FENCE=1')
 
 
 def main(executable):
@@ -185,6 +187,16 @@ def main(executable):
                             if not select.select([head], [], [], 0)[0] or head.read(1) != b'\x01':
                                 raise RuntimeError('later point retired without publishing its predecessor')
                         print(f'PASS unrelated fence and CREATE_BLOB/UNREF={elapsed:.3f}s; slow timeline stayed ordered')
+                    with context(work / 'vtest', 'slow-native-context-create', await_create=False) as delayed:
+                        wait_for_marker(log, server, 'synthetic guest GL context create begin')
+                        create_blob(other, 9002)
+                        with os.fdopen(timeline_wait_fd(other, submit_timeline_point(other)), 'rb', buffering=0) as independent:
+                            if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
+                                raise RuntimeError('independent timeline stalled during native context creation')
+                        if select.select([delayed], [], [], 0)[0]:
+                            raise RuntimeError('native context create completed before the unrelated GL work')
+                        receive(delayed, 10, 0)
+                        print('PASS independent GL create, unref and fence during native context creation')
             except BaseException:
                 print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
                 raise
