@@ -162,8 +162,6 @@ def main():
               '-Dexpat=disabled', '-Dxmlconfig=disabled', '-Dbuild-tests=false',
               '-Dvulkan-layers=', '-Dvideo-codecs=']
     if args.target == 'tools':
-        env.setdefault('CC_LD', 'lld')
-        env.setdefault('CXX_LD', 'lld')
         binary = configure('tools', src, common + ['-Dvulkan-drivers=', '-Dmesa-clc=enabled',
                             '-Dinstall-mesa-clc=true', '-Dllvm=enabled', '-Dshared-llvm=enabled',
                             '-Dspirv-tools=enabled'], env)
