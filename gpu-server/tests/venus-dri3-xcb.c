@@ -12,6 +12,7 @@
 #include <linux/dma-buf.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -46,10 +47,18 @@ static _Thread_local int capture_sync_file = -1;
 int drmIoctl(int fd, unsigned long request, void *arg)
 {
     const int ret = real_drm_ioctl(fd, request, arg);
-    if (!ret && capture_sync_file >= 0 && request == DRM_IOCTL_VIRTGPU_EXECBUFFER) {
+    /* Older libdrm headers omit ring_idx, the u32 right after fence_fd in
+     * the virtgpu ioctl. Match the opcode and check the caller's ABI size. */
+    const size_t ring_offset = offsetof(struct drm_virtgpu_execbuffer, fence_fd) + sizeof(int32_t);
+    uint32_t ring;
+    if (!ret && capture_sync_file >= 0 &&
+        _IOC_TYPE(request) == _IOC_TYPE(DRM_IOCTL_VIRTGPU_EXECBUFFER) &&
+        _IOC_NR(request) == _IOC_NR(DRM_IOCTL_VIRTGPU_EXECBUFFER) &&
+        _IOC_SIZE(request) >= ring_offset + sizeof(ring)) {
         const struct drm_virtgpu_execbuffer *exec = arg;
+        memcpy(&ring, (const char *)arg + ring_offset, sizeof(ring));
         /* Do not capture the CPU-ring fence used to initialize the simulator. */
-        if ((exec->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) && exec->ring_idx != 0) {
+        if ((exec->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) && ring != 0) {
             const int copy = fcntl(exec->fence_fd, F_DUPFD_CLOEXEC, 0);
             if (write(capture_sync_file, &copy, sizeof(copy)) != sizeof(copy) && copy >= 0)
                 close(copy);
