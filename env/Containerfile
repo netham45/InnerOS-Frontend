@@ -25,7 +25,7 @@ RUN set -eu; \
         "libclang-$LLVM_VERSION-dev" "libclang-cpp$LLVM_VERSION-dev" "libclang-rt-$LLVM_VERSION-dev" \
         "libclc-$LLVM_VERSION" libzstd-dev zlib1g-dev meson ninja-build cmake \
         python3 python3-pyelftools python3-mako python3-yaml python3-packaging \
-        pkgconf git wget unzip zip patch file socat bsdextrautils strace util-linux \
+        pkgconf git wget unzip zip patch file socat bsdextrautils \
         autoconf automake libtool gettext gperf bison flex \
         glslang-tools spirv-tools spirv-tools-dev spirv-tools-headers; \
     apt-get clean; \
