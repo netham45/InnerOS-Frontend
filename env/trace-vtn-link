@@ -3,55 +3,19 @@ set -uo pipefail
 args=("$@")
 output=
 for ((i=0; i+1<${#args[@]}; i++)); do
-    if [[ ${args[i]} == -o && ( ${args[i+1]##*/} == vtn_bindgen2 || ${args[i+1]##*/} == mesa_clc ) ]]; then
+    if [[ ${args[i]} == -o && ${args[i+1]##*/} == vtn_bindgen2 ]]; then
         output=${args[i+1]}
         break
     fi
 done
 [[ -n $output ]] || exec clang++ "$@"
-target=${output##*/}
-trace_dir="$TMPDIR/mesa-link-traces"
-mkdir -p "$trace_dir" || exit 1
-trace="$trace_dir/$target.strace"
-if [[ $target == mesa_clc ]]; then
-    ninja -t commands "$output" | tail -n 1
-    driver_args=$(clang++ -### "$@" 2>&1)
-    printf '%s\n' "$driver_args" | tee "$trace_dir/$target.command"
-    python3 -c '
-import pathlib, shlex, subprocess, sys
-lines = [line for line in sys.stdin if line.lstrip().startswith("\"")]
-if not lines:
-    sys.exit(0)
-args = shlex.split(lines[-1])
-dirs = [arg[2:] for arg in args if arg.startswith("-L") and len(arg) > 2]
-files = {}
-for arg in args:
-    if arg.startswith("-l") and len(arg) > 2:
-        name = arg[2:]
-        names = [name[1:]] if name.startswith(":") else [f"lib{name}.so", f"lib{name}.a"]
-        for directory in dirs:
-            for candidate in names:
-                path = pathlib.Path(directory, candidate)
-                if path.is_file():
-                    files[str(path)] = None
-                    break
-            else:
-                continue
-            break
-    elif pathlib.Path(arg).suffix in (".a", ".so", ".o") or ".so." in arg:
-        if pathlib.Path(arg).is_file():
-            files[arg] = None
-if files:
-    subprocess.run(["ls", "-la", "--", *files], check=True)
-    subprocess.run(["stat", "-L", "--format=%s bytes %n", "--", *files], check=True)
-    subprocess.run(["file", "-L", "--", *files], check=True)
-' <<<"$driver_args"
-fi
+trace=$(mktemp "$TMPDIR/vtn-link.XXXXXXXX") || exit 1
+trap 'rm -f -- "$trace"' EXIT
 strace -f -yy -qq -s 0 -o "$trace" \
-    -e trace=execve,read,readv,pread64,write,writev,pwrite64,pwritev,pwritev2,ftruncate,fallocate,close,openat,openat2,lseek,newfstatat,fstat,statx,mmap,msync,fsync,unlink,unlinkat \
+    -e trace=execve,write,writev,pwrite64,pwritev,pwritev2,ftruncate,fallocate,close,openat,openat2,lseek,newfstatat,fstat,statx,mmap,msync,fsync,unlink,unlinkat \
     clang++ "$@"
 result=$?
-printf '%s link exit=%d output=%s/%s\n' "$target" "$result" "$PWD" "$output"
+printf 'vtn_bindgen2 link exit=%d output=%s/%s\n' "$result" "$PWD" "$output"
 ulimit -a
 df -hT -- "$(dirname -- "$output")"
 df -i -- "$(dirname -- "$output")"
@@ -60,6 +24,5 @@ if [[ -f $output ]]; then
 else
     printf 'The linker removed the output; trace records the writes before removal.\n'
 fi
-grep -E '= -1 (ENOSPC|EFBIG|EDQUOT|EIO|EMFILE|ENFILE|ENOMEM|EINTR|EPERM|EACCES)|SIGXFSZ' "$trace" || :
-grep -E "/$target>|\"[^\"]*$target\"" "$trace" | tail -n 60
+grep -E '/vtn_bindgen2>|"[^"]*vtn_bindgen2"|= -1 (ENOSPC|EFBIG|EDQUOT|EIO|EMFILE|ENFILE|ENOMEM|EINTR|EPERM|EACCES)|SIGXFSZ' "$trace" || :
 exit "$result"

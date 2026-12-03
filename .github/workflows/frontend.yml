@@ -76,13 +76,6 @@ jobs:
             env/run deps/mesa/build.sh ps5
             make pulse-ps5
           fi
-      - name: Preserve host-link traces
-        if: always() && github.ref_type == 'branch'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: mesa-host-link-traces
-          path: .cache/tmp/mesa-link-traces/
-          include-hidden-files: true
       - name: Save pinned dependency builds
         if: github.ref_type == 'tag' && steps.dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
