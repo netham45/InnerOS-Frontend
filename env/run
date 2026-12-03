@@ -21,6 +21,9 @@ PY
 )
 [[ ${#config[@]} == 6 ]] || exit 1
 image=${config[0]}
+scratch="$repo/.cache/tmp"
+mkdir -p "$repo/.cache/home" "$scratch"
+export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch" BUILDAH_TMPDIR="$scratch"
 label=$(podman image inspect "$image" --format '{{index .Labels "org.ps5wl.environment"}}' 2>/dev/null || true)
 if [[ $label != "${config[5]}" ]]; then
     podman build --network=host --build-arg "BASE_IMAGE=${config[1]}" \
@@ -33,11 +36,11 @@ fi
 image_digest=$(podman image inspect "$image" --format '{{.Digest}}')
 [[ $image_digest =~ ^sha256:[[:xdigit:]]{64}$ ]] ||
     { echo "env/run refuses an image without a content digest: $image_digest" >&2; exit 1; }
-mkdir -p "$repo/.cache/home" "$repo/.cache/tmp"
+# Keep container tools and image transport on the workspace filesystem.
 args=(run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
-      --volume "$repo:$repo" --workdir "$PWD"
+      --volume "$repo:$repo" --volume "$scratch:/tmp" --workdir "$PWD"
       --env "HOME=$repo/.cache/home" --env "XDG_CACHE_HOME=$repo/.cache"
-      --env "TMPDIR=$repo/.cache/tmp" --env PS5WL_BUILD_ENV=1
+      --env TMPDIR --env TMP --env TEMP --env PS5WL_BUILD_ENV=1
       --env "PS5WL_ENV_IMAGE_DIGEST=$image_digest"
       --env "PS5WL_ENV_LOCK_SHA256=${config[5]}"
       --env "PS5_PAYLOAD_SDK=${PS5_PAYLOAD_SDK:-$repo/.sdk}"
