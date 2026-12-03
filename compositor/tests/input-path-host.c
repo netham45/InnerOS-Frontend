@@ -38,15 +38,27 @@ static int big_app = 77;                      /* == own app id: foreground */
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return big_app; }
 int sceKernelGetAppInfo(pid_t pid, struct ps5_app_info *info) { (void)pid; info->app_id = 77; return 0; }
 int sceUserServiceInitialize(void *p) { (void)p; return 0; }
-int sceUserServiceGetForegroundUser(int *u) { *u = 1; return 0; }
+static int foreground_user = 1;
+static unsigned foreground_queries;
+int sceUserServiceGetForegroundUser(int *u) { foreground_queries++; *u = foreground_user; return 0; }
 static int users[PS5WL_PAD_COUNT] = {2, 1, 3, 4};
 int sceUserServiceGetLoginUserIdList(int ids[4]) { memcpy(ids, users, sizeof(users)); return 0; }
 int sceKeyboardInit(void) { return 0; }
-int sceKeyboardOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 3; }
+static unsigned keyboard_opens, mouse_opens;
+static int keyboard_user, mouse_user;
+static int keyboard_fail_user = -1;
+int sceKeyboardOpen(int user, int b, int c, void *d) {
+	(void)b; (void)c; (void)d;
+	keyboard_opens++; keyboard_user = user;
+	return user == keyboard_fail_user ? -1 : 3;
+}
 int sceKeyboardClose(int h) { (void)h; return 0; }
 int sceKeyboardReadState(int h, void *s) { (void)h; memset(s, 0, 96); return 0; }
 int sceMouseInit(void) { return 0; }
-int sceMouseOpen(int a, int b, int c, void *d) { (void)a; (void)b; (void)c; (void)d; return 4; }
+int sceMouseOpen(int user, int b, int c, void *d) {
+	(void)b; (void)c; (void)d;
+	mouse_opens++; mouse_user = user; return 4;
+}
 int sceMouseClose(int h) { (void)h; return 0; }
 int scePadInit(void) { return 0; }
 static bool pad_open[10];
@@ -213,10 +225,64 @@ static bool guest_event(unsigned kind, unsigned type, unsigned code, int value) 
 	return false;
 }
 
+static void dispatch_until_user_retry(struct wl_event_loop *loop) {
+	unsigned queries = foreground_queries;
+	for (unsigned i = 0; i < 1250 && foreground_queries == queries; i++)
+		assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(foreground_queries == queries + 1);
+}
+
+static void test_input_user(struct wlr_backend *backend) {
+	struct wl_event_loop *loop = wl_display_get_event_loop(display);
+	foreground_user = -1;
+	users[1] = 0xff; users[2] = -1; users[3] = -1;
+	struct ps5_input *input = ps5_input_create(backend, display);
+	assert(input);
+	ps5_input_start(input);
+	assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(keyboard_opens == 1 && mouse_opens == 1 && keyboard_user == 2 && mouse_user == 2);
+	ps5_input_destroy(input);
+
+	users[1] = 1;
+	input = ps5_input_create(backend, display);
+	assert(input);
+	ps5_input_start(input);
+	unsigned queries = foreground_queries;
+	assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(foreground_queries == queries + 1 && keyboard_opens == 1 && mouse_opens == 1);
+
+	/* Keep both users logged in; only a valid foreground user can resolve this. */
+	foreground_user = 1;
+	dispatch_until_user_retry(loop);
+	assert(keyboard_opens == 2 && mouse_opens == 2 && keyboard_user == 1 && mouse_user == 1);
+	ps5_input_destroy(input);
+
+	/* Re-resolve an unopened keyboard after the fallback profile signs out. */
+	foreground_user = -1;
+	users[1] = -1;
+	keyboard_fail_user = 2;
+	input = ps5_input_create(backend, display);
+	assert(input);
+	ps5_input_start(input);
+	assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(keyboard_opens == 3 && mouse_opens == 3 && keyboard_user == 2 && mouse_user == 2);
+	users[0] = 1;
+	dispatch_until_user_retry(loop);
+	assert(keyboard_opens == 4 && mouse_opens == 3 && keyboard_user == 1);
+	ps5_input_destroy(input);
+	keyboard_fail_user = -1;
+
+	foreground_user = 1;
+	users[0] = 2; users[1] = 1;
+	users[2] = 3; users[3] = 4;
+	puts("input user: sole login fallback, multiple login deferral, foreground recovery, fallback logout retry");
+}
+
 int main(void) {
 	display = wl_display_create();
 	struct wlr_backend backend; memset(&backend, 0, sizeof(backend));
 	wl_signal_init(&backend.events.new_input); wl_signal_init(&backend.events.destroy);
+	test_input_user(&backend);
 	wl_signal_add(&backend.events.new_input, &l_new_input);
 	static const struct ps5_input_hooks hooks = {.quit_request = h_quit, .guest_ready = h_guest_ready,
 		.guest_running = h_guest_running, .guest_pad_present = h_guest_present,
@@ -234,6 +300,7 @@ int main(void) {
 	mouse_rec(s, 1, 0, 3, -2, 0, 0); mouse_rec(s, 2, 0, 5, 7, 0, 0); mouse_rec(s, 3, 0, -1, 1, 0, 0);
 	add_step();
 	run_script();
+	assert(keyboard_opens == 5 && mouse_opens == 4 && keyboard_user == 1 && mouse_user == 1);
 	assert(motion_events(0, &sx, &sy) == 1 && sx == 7 && sy == 6);
 	puts("mouse: 3 records of one poll -> ONE motion event with the exact sum (7,6)");
 

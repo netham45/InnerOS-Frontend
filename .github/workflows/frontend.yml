@@ -46,6 +46,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Prepare workspace scratch
+        run: |
+          scratch="$GITHUB_WORKSPACE/.cache/tmp"
+          mkdir -p "$scratch"
+          printf '%s\n' "TMPDIR=$scratch" "TMP=$scratch" "TEMP=$scratch" "BUILDAH_TMPDIR=$scratch" >> "$GITHUB_ENV"
       - name: Restore pinned dependency builds
         id: dependencies
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -127,16 +132,27 @@ jobs:
               path = output / name
               shutil.copyfile(source, path)  # Resolve Mesa's SONAME symlinks.
               files.append({'name': name, 'size': path.stat().st_size})
+          # The session's BOOT recipe parser is compiled from the sealed core's
+          # ps5/app/ps5wl_boot_core.c, so advertise striped disks only when that
+          # core declares them and the compiled parser accepts the :stripe1 layout.
+          core_features = read_json(core / 'core.manifest.json').get('features', [])
+          parser = (core / 'ps5/app/ps5wl_boot_core.c').read_text()
+          features = ['disk_stripe_v1'] if 'disk_stripe_v1' in core_features and 'stripe1' in parser else []
           manifest = {
               'repo': os.environ['GITHUB_REPOSITORY'],
               'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
               'files': files,
+              'features': features,
               'build_inputs': {
                   'core': {
                       'repo': os.environ['CORE_REPO'], 'tag': os.environ['CORE_TAG'],
                       'commit': read_json(core / 'core.manifest.json')['commit'],
                   },
-                  'environment': read_json('env/env.lock.json'),
+                  'environment': {
+                      **read_json('env/env.lock.json'),
+                      'packages': subprocess.check_output(
+                          ['env/run', 'cat', '/etc/ps5wl-packages.txt'], text=True).splitlines(),
+                  },
                   'environment_image_digest': os.environ['BUILD_IMAGE_DIGEST'],
                   'sdk': read_json('toolchain/sdk.lock.json'),
                   'dependencies': read_json('deps/versions.lock.json'),

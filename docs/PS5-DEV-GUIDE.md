@@ -25,12 +25,13 @@ the user a manual recovery, so §5 is mandatory reading.
 
 The WSL2 Ubuntu host is only a launcher. **Nothing builds against host packages.**
 
-- `env/run <cmd...>` runs a command inside the pinned rootless podman image
-  `ps5wl-build`. The image is Arch at a digest-pinned base, with packages from
-  the 2026/10/15 Arch Archive snapshot, giving LLVM/clang 23.1.1 and meson
-  1.12.1. It mounts the repo at the same absolute path, runs as your uid, and
-  sets `PS5WL_BUILD_ENV=1` and `LLVM_CONFIG=/usr/bin/llvm-config`.
-  Definition: `env/Containerfile`, `env/env.lock.json`.
+- `env/run <cmd...>` runs a command inside the rootless Podman image
+  `ps5wl-build`, built from a digest-pinned Ubuntu 26.04 LTS base. It uses the
+  standard Ubuntu package mirrors and the signed apt.llvm.org LLVM 23
+  repository. It mounts the repo at the same path, runs as your UID, and sets
+  `PS5WL_BUILD_ENV=1` and `LLVM_CONFIG` to the LLVM 23 binary. The recipe and
+  pins are in `env/Containerfile` and `env/env.lock.json`; installed Ubuntu
+  and LLVM package versions are recorded in `/etc/ps5wl-packages.txt`.
 - `make sdk` installs ps5-payload-dev/sdk **v0.44** into `.sdk/`, with its
   checksum in `toolchain/sdk.lock.json`. libc++/libc++abi/libunwind are bundled.
 - `source toolchain/env.sh` (inside `env/run`) puts **`cross/bin`** ahead of the

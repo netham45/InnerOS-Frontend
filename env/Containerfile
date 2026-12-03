@@ -1,13 +1,53 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-ARG ARCHIVE_DATE
-# The base digest and package repository date are both supplied from env.lock.json.
-# Allow brief archive stalls without leaving a package transaction unbounded.
-RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\nServer = https://umea.archive.pkgbuild.com/repos/%s/$repo/os/$arch\n' "$ARCHIVE_DATE" "$ARCHIVE_DATE" > /etc/pacman.d/mirrorlist \
- && timeout 5m pacman -Syyuu --disable-download-timeout --noconfirm \
- && timeout 5m pacman -S --disable-download-timeout --needed --noconfirm base-devel clang llvm lld meson ninja cmake \
-      python python-pyelftools pkgconf git curl wget unzip zip patch file socat \
-      autoconf automake libtool gettext gperf bison flex \
-      python-mako python-yaml python-packaging glslang spirv-tools spirv-llvm-translator libclc \
- && pacman -Scc --noconfirm
-ENV PS5WL_BUILD_ENV=1 LLVM_CONFIG=/usr/bin/llvm-config
+ARG LLVM_KEY_FINGERPRINT=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+ARG LLVM_VERSION
+ARG SPIRV_TRANSLATOR_VERSION
+ARG SPIRV_TRANSLATOR_SHA256
+
+RUN set -eu; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    . /etc/os-release; \
+    test "$VERSION_CODENAME" = resolute; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl gpg; \
+    export GNUPGHOME="$(mktemp -d)"; \
+    curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$GNUPGHOME/llvm.asc"; \
+    fingerprints="$(gpg --batch --with-colons --show-keys "$GNUPGHOME/llvm.asc")"; \
+    test "$(printf '%s\n' "$fingerprints" | awk -F: '$1 == "pub" { primary=1 } primary && $1 == "fpr" { print $10; primary=0 }')" = "$LLVM_KEY_FINGERPRINT"; \
+    gpg --batch --dearmor -o /usr/share/keyrings/apt-llvm.gpg "$GNUPGHOME/llvm.asc"; \
+    rm -rf "$GNUPGHOME"; \
+    printf 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/%s/ llvm-toolchain-%s-%s main\n' \
+        "$VERSION_CODENAME" "$VERSION_CODENAME" "$LLVM_VERSION" > /etc/apt/sources.list.d/llvm.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends build-essential \
+        "clang-$LLVM_VERSION" "llvm-$LLVM_VERSION" "llvm-$LLVM_VERSION-dev" "lld-$LLVM_VERSION" \
+        "libclang-$LLVM_VERSION-dev" "libclang-cpp$LLVM_VERSION-dev" "libclang-rt-$LLVM_VERSION-dev" \
+        "libclc-$LLVM_VERSION" libzstd-dev zlib1g-dev meson ninja-build cmake \
+        python3 python3-pyelftools python3-mako python3-yaml python3-packaging \
+        pkgconf git wget unzip zip patch file socat bsdextrautils \
+        autoconf automake libtool gettext gperf bison flex \
+        glslang-tools spirv-tools spirv-tools-dev spirv-tools-headers; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*; \
+    dpkg-query -W -f='${binary:Package}\t${Version}\n' > /etc/ps5wl-packages.txt
+
+ENV PATH="/usr/lib/llvm-${LLVM_VERSION}/bin:${PATH}" \
+    PS5WL_BUILD_ENV=1 LLVM_CONFIG="/usr/lib/llvm-${LLVM_VERSION}/bin/llvm-config"
+
+# Ubuntu ships translator 22; Mesa's host CLC build requires the LLVM 23.1
+# ABI. Build the matching upstream release against the installed LLVM.
+RUN set -eu; \
+    work="$(mktemp -d)"; \
+    curl -fsSL "https://codeload.github.com/KhronosGroup/SPIRV-LLVM-Translator/tar.gz/refs/tags/v${SPIRV_TRANSLATOR_VERSION}" \
+        -o "$work/source.tar.gz"; \
+    printf '%s  %s\n' "$SPIRV_TRANSLATOR_SHA256" "$work/source.tar.gz" | sha256sum -c; \
+    tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work"; \
+    cmake -S "$work" -B "$work/build" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+        -DLLVM_DIR="$("$LLVM_CONFIG" --cmakedir)" -DLLVM_SPIRV_INCLUDE_TESTS=OFF \
+        -DBUILD_SHARED_LIBS=ON -DLLVM_LINK_LLVM_DYLIB=ON; \
+    cmake --build "$work/build" --parallel 4; \
+    cmake --install "$work/build"; \
+    ldconfig; \
+    rm -rf "$work"
