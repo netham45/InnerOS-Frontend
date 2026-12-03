@@ -330,9 +330,12 @@ Evidence lands in `build/ps5/evidence/lkl/`.
 
 Build `ps5wl-venus-linear-alias` explicitly with `meson compile -C` on the
 configured standalone PS5 compositor build directory. Wrap it in the existing
-`ps5wl-launch-diag.elf` (`DIAGNOSTIC=<oracle ELF>`; set `PS5WL_LIB_DIR` to the
-directory of its matching RADV DSO on the console). Run with no guest running
-and the wrapper TCP 9586 and foreground oracle TCP 9651 readers prearmed.
+`ps5wl-launch-diag.elf` (`DIAGNOSTIC=<oracle ELF>`;
+`DIAGNOSTIC_VULKAN=<matching libvulkan.so.1>` bundles the ICD). With the bundle
+the wrapper stages and byte-checks it under `PS5WL_DATA_ROOT/diagnostic-vulkan`
+and logs the embedded SHA-256. It does not overwrite the installed ICD.
+Run with no guest running and the wrapper TCP 9586 and foreground oracle TCP
+9651 readers prearmed.
 The foreground body uses the standard app-manager exit path. It aliases one
 opaque SHM allocation across two native RADV devices and exchanges native
 `SYNC_FD` semaphores in both directions. Its final `PASS` requires GPU readback
