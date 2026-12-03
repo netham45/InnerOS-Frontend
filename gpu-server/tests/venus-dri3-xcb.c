@@ -2,7 +2,7 @@
 /* Run inside the guest against Xwayland and the stock Venus ICD.
  * cc -O2 -Wall -Wextra venus-dri3-xcb.c -o venus-dri3-xcb \
  *    -pthread -ldl -Wl,--export-dynamic \
- *    $(pkg-config --cflags --libs vulkan xcb xcb-dri3 xcb-present)
+ *    $(pkg-config --cflags --libs libdrm vulkan xcb xcb-dri3 xcb-present)
  * timeout 35s ./venus-dri3-xcb 1920 1080; repeat with 3840 2160.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -23,6 +23,8 @@
 #include <vulkan/vulkan.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
+#include <virtgpu_drm.h>
+#include <xf86drm.h>
 #include <xcb/xcbext.h>
 
 #define DMABUF VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
@@ -34,21 +36,25 @@ static uint64_t waiting;
 static PFN_vkGetMemoryFdKHR memory_fd;
 static PFN_vkGetSemaphoreFdKHR semaphore_fd;
 static PFN_vkGetImageDrmFormatModifierPropertiesEXT get_modifier;
-static int (*real_sync_export)(int, uint32_t, int *);
+static int (*real_drm_ioctl)(int, unsigned long, void *);
 
-/* Venus may wait inside vkGetSemaphoreFdKHR on virtgpu. Observe the real
- * fd immediately after libdrm creates it, without changing its behavior. */
+/* Stock Venus may block in vkGetSemaphoreFdKHR. Its simulated syncobjs use
+ * the real virtgpu execbuffer out-fence, not a libdrm syncobj export. Borrow
+ * that fence before Venus waits, without modifying the submit or its result. */
 static _Thread_local int capture_sync_file = -1;
 
-int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *out)
+int drmIoctl(int fd, unsigned long request, void *arg)
 {
-    if (!real_sync_export)
-        return -ENOSYS;
-    const int ret = real_sync_export(fd, handle, out);
-    if (!ret && capture_sync_file >= 0) {
-        const int copy = fcntl(*out, F_DUPFD_CLOEXEC, 0);
-        if (write(capture_sync_file, &copy, sizeof(copy)) != sizeof(copy) && copy >= 0)
-            close(copy);
+    const int ret = real_drm_ioctl(fd, request, arg);
+    if (!ret && capture_sync_file >= 0 && request == DRM_IOCTL_VIRTGPU_EXECBUFFER) {
+        const struct drm_virtgpu_execbuffer *exec = arg;
+        /* Do not capture the CPU-ring fence used to initialize the simulator. */
+        if ((exec->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) && exec->ring_idx != 0) {
+            const int copy = fcntl(exec->fence_fd, F_DUPFD_CLOEXEC, 0);
+            if (write(capture_sync_file, &copy, sizeof(copy)) != sizeof(copy) && copy >= 0)
+                close(copy);
+            capture_sync_file = -1;
+        }
     }
     return ret;
 }
@@ -292,9 +298,11 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     if (thread_error)
         fail("start semaphore export", thread_error);
     struct pollfd capture = { .fd = notice[0], .events = POLLIN };
-    if (poll(&capture, 1, 3000) != 1 || !(capture.revents & POLLIN) ||
-        read(notice[0], &fd, sizeof(fd)) != sizeof(fd) || fd < 0)
-        fail("observe a real sync-file before Venus waits", fd);
+    const int ready = poll(&capture, 1, 3000);
+    if (ready != 1 || !(capture.revents & POLLIN))
+        fail("observe the stock Venus GPU out-fence before waiting", ready < 0 ? -errno : capture.revents);
+    if (read(notice[0], &fd, sizeof(fd)) != sizeof(fd) || fd < 0)
+        fail("duplicate pending Venus GPU out-fence", fd);
     close(notice[0]);
     import_fence(image->fd, fd);
     close(fd);
@@ -382,8 +390,8 @@ int main(int argc, char **argv)
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     void *drm = dlopen("libdrm.so.2", RTLD_NOW | RTLD_LOCAL);
-    if (!drm || !(real_sync_export = dlsym(drm, "drmSyncobjExportSyncFile")))
-        fail("find libdrm's real sync-file export", -1);
+    if (!drm || !(real_drm_ioctl = dlsym(drm, "drmIoctl")))
+        fail("find libdrm's real ioctl entry point", -1);
     const uint16_t w = atoi(argv[1]), h = atoi(argv[2]);
     const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
     const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
