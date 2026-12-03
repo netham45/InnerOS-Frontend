@@ -78,9 +78,9 @@ static VkResult signal_gate(void)
 
 static void fail(const char *step, long result)
 {
+    fprintf(stderr, "FAIL %s result=%ld errno=%d\n", step, result, errno);
     if (waiting)
         (void)signal_gate();
-    fprintf(stderr, "FAIL %s result=%ld errno=%d\n", step, result, errno);
     exit(1);
 }
 
@@ -298,6 +298,7 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     VkSemaphore completion;
     vk(vkCreateSemaphore(device, &ci, NULL, &completion), "create exportable writer semaphore");
     fill(queue, pool, image, completion, epoch);
+    printf("TEST image %llu: queued the blocked Vulkan writer\n", (unsigned long long)epoch);
     int notice[2], fd = -1;
     if (pipe(notice))
         fail("capture real pending writer sync-file", -1);
@@ -312,12 +313,14 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
         fail("observe the stock Venus GPU out-fence before waiting", ready < 0 ? -errno : capture.revents);
     if (read(notice[0], &fd, sizeof(fd)) != sizeof(fd) || fd < 0)
         fail("duplicate pending Venus GPU out-fence", fd);
+    puts("TEST received the real Venus execbuffer out-fence");
     close(notice[0]);
     import_fence(image->fd, fd);
     close(fd);
     struct pollfd fence = { .fd = export_fence(image->fd, DMA_BUF_SYNC_READ), .events = POLLIN };
     if (poll(&fence, 1, 0) != 0)
         fail("writer reservation failed to retain pending fence", fence.revents);
+    puts("TEST shared PRIME reservation now carries the pending writer fence");
 
     xcb_copy_area(x, image->pixmap, scratch, gc, 0, 0, 0, 0, 1, 1);
     const xcb_get_image_cookie_t check = xcb_get_image(x, XCB_IMAGE_FORMAT_Z_PIXMAP, scratch,
@@ -328,10 +331,15 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     void *early_reply = NULL;
     xcb_generic_error_t *early_error = NULL;
     const int early = xcb_poll_for_reply(x, check.sequence, &early_reply, &early_error);
+    puts("TEST signaling the writer gate after testing for an early X11 reply");
     vk(signal_gate(), "release writer timeline gate");
+    puts("TEST writer gate signal submitted");
+    if (poll(&fence, 1, 5000) != 1 || !(fence.revents & POLLIN))
+        fail("writer fence did not retire after signaling the timeline", fence.revents);
     if (pthread_join(export_thread, NULL))
         fail("join writer semaphore export", -1);
     vk(sync.result, "finish writer semaphore export");
+    puts("TEST writer fence retired and Vulkan sync-file export returned");
     if (sync.fd >= 0)
         close(sync.fd);
     if (early)
@@ -340,11 +348,11 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     xcb_get_image_reply_t *pixel = xcb_get_image_reply(x, check, &error);
     if (error || !green_pixel(pixel))
         fail("VirGL consumed the expected GPU-written pixel", error ? error->error_code : -1);
-    if (poll(&fence, 1, 1000) != 1 || !(fence.revents & POLLIN))
-        fail("writer reservation did not complete", fence.revents);
+    puts("PASS Xwayland read the new pixel after the writer fence");
     close(fence.fd);
     free(pixel);
     vk(vkQueueWaitIdle(queue), "retire the test writer");
+    puts("TEST Vulkan writer queue idle");
     vkDestroySemaphore(device, completion, NULL);
 }
 
@@ -354,6 +362,7 @@ static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t 
 {
     xcheck(x, xcb_present_pixmap_checked(x, window, image->pixmap, serial,
                0, 0, 0, 0, 0, 0, 0, XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL), "Present the PRIME pixmap");
+    printf("TEST Present queued serial=%u\n", serial);
     bool complete = false, idle = false;
     while (!complete || !idle) {
         xcb_generic_event_t *event = xcb_wait_for_special_event(x, events);
@@ -364,9 +373,13 @@ static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t 
             const xcb_present_complete_notify_event_t *done = (void *)event;
             complete |= done->serial == serial && done->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP &&
                         done->mode != XCB_PRESENT_COMPLETE_MODE_SKIP;
+            if (done->serial == serial)
+                printf("TEST Present complete serial=%u mode=%u\n", serial, done->mode);
         } else if (generic->evtype == XCB_PRESENT_IDLE_NOTIFY) {
             const xcb_present_idle_notify_event_t *done = (void *)event;
             idle |= done->serial == serial && done->pixmap == image->pixmap;
+            if (idle)
+                printf("TEST Present idle serial=%u\n", serial);
         }
         free(event);
     }
@@ -386,6 +399,7 @@ static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t 
     const VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &reused, .pWaitDstStageMask = &stage };
     vk(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "wait on the consumer before producer reuse");
+    puts("TEST Venus queued its wait on the consumer reservation");
     vk(vkQueueWaitIdle(queue), "consumer-to-producer synchronization completed");
     vkDestroySemaphore(device, reused, NULL);
 }
