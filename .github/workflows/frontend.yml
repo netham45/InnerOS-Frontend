@@ -2,7 +2,6 @@ name: InnerOS frontend
 
 on:
   push:
-    branches: ['release/v0.1.39']
     tags: ['v*']
 
 permissions:
@@ -69,27 +68,21 @@ jobs:
             sudo apt-get install -y --no-install-recommends podman uidmap
           fi
           make deps-ps5
-          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
-            env/run env CXX="$GITHUB_WORKSPACE/env/trace-vtn-link" deps/mesa/build.sh tools
-          else
-            env/run deps/mesa/build.sh tools
-            env/run deps/mesa/build.sh ps5
-            make pulse-ps5
-          fi
+          env/run deps/mesa/build.sh tools
+          env/run deps/mesa/build.sh ps5
+          make pulse-ps5
       - name: Save pinned dependency builds
-        if: github.ref_type == 'tag' && steps.dependencies.outputs.cache-hit != 'true'
+        if: steps.dependencies.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.DEPS_CACHE_PATHS }}
           key: ${{ steps.dependencies.outputs.cache-primary-key }}
 
       - uses: ./.github/actions/core-release
-        if: github.ref_type == 'tag'
         with:
           tag: ${{ env.CORE_TAG }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
       - name: Build the PS5 session compositor
-        if: github.ref_type == 'tag'
         env:
           PS5WL_SESSION: 'true'
           PS5WL_RUNTIME_DIR: ${{ env.INNEROS_RUNTIME_DIR }}
@@ -108,7 +101,6 @@ jobs:
           LKL_TREE="$PWD" PS5WL_CORE_BLOB="$PWD/lkl-core-ps5.blob" \
             PS5WL_CORE_ABI_SEAL="$PWD/abi-seal.json" "$GITHUB_WORKSPACE/compositor/build.sh" ps5
       - name: Stage frontend artifacts and receipts
-        if: github.ref_type == 'tag'
         run: |
           BUILD_IMAGE_DIGEST=$(env/run printenv PS5WL_ENV_IMAGE_DIGEST)
           export BUILD_IMAGE_DIGEST
@@ -174,14 +166,12 @@ jobs:
           (output / 'frontend.manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: github.ref_type == 'tag'
         with:
           name: inneros-frontend
           path: ${{ runner.temp }}/frontend-release/
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
     needs: compositor
     runs-on: [self-hosted, local-ubuntu]
     permissions:
