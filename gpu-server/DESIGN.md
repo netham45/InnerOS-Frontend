@@ -1164,6 +1164,10 @@ The guest test `gpu-server/tests/venus-dri3-xcb.c` checks the stock WSI's
 unbound 4 KiB sync-file probe, LINEAR export, Xwayland pixmap and Present
 round trips, a deliberately delayed producer, and the lifetime of two
 overlapping four-image chains. Run at both 1920×1080 and 3840×2160.
+The isolated FreeBSD Lavapipe test imports raw SHM using
+`VK_EXT_external_memory_host`: stock llvmpipe opaque FDs contain a private
+header at byte zero, whereas the PS5 RADV payload starts at byte zero.
+This adapter is not compiled into the PS5 renderer.
 
 ## PS5 guest-rendered scanout image export
 
