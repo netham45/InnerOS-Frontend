@@ -706,10 +706,13 @@ int main(int argc, char **argv)
         VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME };
     const VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE };
-    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &timeline,
-        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = 4,
-        .ppEnabledExtensionNames = extensions };
-    vk(vkCreateDevice(venus, &dci, NULL, &device), "create external-memory device");
+    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = plain_only ? NULL : &timeline,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
+        .enabledExtensionCount = plain_only ? 0 : 4,
+        .ppEnabledExtensionNames = plain_only ? NULL : extensions };
+    vk(vkCreateDevice(venus, &dci, NULL, &device),
+       plain_only ? "create plain Venus device" : "create external-memory device");
     probe_plain_host_memory(venus);
     if (plain_only) {
         vkDestroyDevice(device, NULL);
