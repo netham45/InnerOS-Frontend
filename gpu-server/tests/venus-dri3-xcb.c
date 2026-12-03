@@ -123,6 +123,63 @@ static void import_fence(int fd, int sync_fd)
         fail("install sync-file on dma-buf reservation", -1);
 }
 
+static void probe_plain_host_memory(VkPhysicalDevice physical, bool test_bound)
+{
+    const VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 4096, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buffer;
+    vk(vkCreateBuffer(device, &ci, NULL, &buffer), "create plain 4 KiB uniform buffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, buffer, &req);
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = 0;
+    for (; type < mp.memoryTypeCount; ++type)
+        if ((req.memoryTypeBits & (UINT32_C(1) << type)) &&
+            (mp.memoryTypes[type].propertyFlags & host) == host)
+            break;
+    if (type == mp.memoryTypeCount)
+        fail("find plain coherent uniform-buffer memory type", req.memoryTypeBits);
+    printf("TEST plain host-visible uniform requirements=%llu type=%u\n",
+           (unsigned long long)req.size, type);
+    VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 4096, .memoryTypeIndex = type };
+    VkDeviceMemory small;
+    vk(vkAllocateMemory(device, &alloc, NULL, &small), "allocate plain 4 KiB host-visible memory");
+    void *mapped;
+    vk(vkMapMemory(device, small, 0, 4096, 0, &mapped), "map plain 4 KiB host-visible memory");
+    ((uint8_t *)mapped)[0] = 0x5a;
+    ((uint8_t *)mapped)[4095] = 0xa5;
+    vkUnmapMemory(device, small);
+    vk(vkMapMemory(device, small, 0, 4096, 0, &mapped), "remap plain 4 KiB host-visible memory");
+    if (((uint8_t *)mapped)[0] != 0x5a || ((uint8_t *)mapped)[4095] != 0xa5)
+        fail("plain 4 KiB Venus memory keeps writes across remap", -1);
+    vkUnmapMemory(device, small);
+    vkFreeMemory(device, small, NULL);
+    if (!test_bound) {
+        /* FreeBSD lavapipe has raw non-exportable backing only in the opt-in
+         * oracle. PS5 RADV provides that backing even with Direct disabled;
+         * the stock vkcube PS5 acceptance exercises the bound case there. */
+        vkDestroyBuffer(device, buffer, NULL);
+        puts("PASS plain 4 KiB Venus allocate/map/remap (FreeBSD Direct-off oracle)");
+        return;
+    }
+    alloc.allocationSize = req.size > 4096 ? req.size : 4096;
+    printf("TEST plain host-visible bound allocation=%llu\n", (unsigned long long)alloc.allocationSize);
+    VkDeviceMemory bound;
+    vk(vkAllocateMemory(device, &alloc, NULL, &bound), "allocate plain uniform-buffer memory");
+    vk(vkBindBufferMemory(device, buffer, bound, 0), "bind plain uniform buffer");
+    vk(vkMapMemory(device, bound, 0, 4096, 0, &mapped), "map plain uniform buffer");
+    ((uint8_t *)mapped)[0] = 0x35;
+    vkUnmapMemory(device, bound);
+    vkDestroyBuffer(device, buffer, NULL);
+    vkFreeMemory(device, bound, NULL);
+    printf("PASS plain 4 KiB Venus allocate/map/remap, uniform buffer bind (requirements=%llu)\n",
+           (unsigned long long)req.size);
+}
+
 static void probe_unbound_memory(void)
 {
     const VkExportMemoryAllocateInfo exp = { .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
@@ -603,16 +660,17 @@ static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t 
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 || ((strcmp(argv[1], "1920") || strcmp(argv[2], "1080")) &&
-                      (strcmp(argv[1], "3840") || strcmp(argv[2], "2160")))) {
-        fprintf(stderr, "usage: %s {1920 1080 | 3840 2160}\n", argv[0]);
+    const bool plain_only = argc == 2 && !strcmp(argv[1], "--plain-memory-only");
+    if (!plain_only && (argc != 3 || ((strcmp(argv[1], "1920") || strcmp(argv[2], "1080")) &&
+                                         (strcmp(argv[1], "3840") || strcmp(argv[2], "2160"))))) {
+        fprintf(stderr, "usage: %s {1920 1080 | 3840 2160 | --plain-memory-only}\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     void *drm = dlopen("libdrm.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!drm || !(real_drm_ioctl = dlsym(drm, "drmIoctl")))
         fail("find libdrm's real ioctl entry point", -1);
-    const uint16_t w = atoi(argv[1]), h = atoi(argv[2]);
+    const uint16_t w = plain_only ? 0 : atoi(argv[1]), h = plain_only ? 0 : atoi(argv[2]);
     const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
     const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
     VkInstance inst;
@@ -634,9 +692,11 @@ int main(int argc, char **argv)
     if (!venus)
         fail("choose stock Venus physical device", n);
     const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
-    for (uint32_t i = 0; i < 2; ++i)
-        if (!supports_image(venus, formats[i], 0) || supports_image(venus, formats[i], UINT64_C(0x7f00000000001234)))
-            fail("reject unknown modifiers and support LINEAR only", formats[i]);
+    if (!plain_only)
+        for (uint32_t i = 0; i < 2; ++i)
+            if (!supports_image(venus, formats[i], 0) ||
+                supports_image(venus, formats[i], UINT64_C(0x7f00000000001234)))
+                fail("reject unknown modifiers and support LINEAR only", formats[i]);
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(venus, &qn, NULL);
     VkQueueFamilyProperties *props = calloc(qn, sizeof(*props));
@@ -657,10 +717,19 @@ int main(int argc, char **argv)
         VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME };
     const VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE };
-    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &timeline,
-        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .enabledExtensionCount = 4,
-        .ppEnabledExtensionNames = extensions };
-    vk(vkCreateDevice(venus, &dci, NULL, &device), "create external-memory device");
+    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = plain_only ? NULL : &timeline,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
+        .enabledExtensionCount = plain_only ? 0 : 4,
+        .ppEnabledExtensionNames = plain_only ? NULL : extensions };
+    vk(vkCreateDevice(venus, &dci, NULL, &device),
+       plain_only ? "create plain Venus device" : "create external-memory device");
+    probe_plain_host_memory(venus, !plain_only);
+    if (plain_only) {
+        vkDestroyDevice(device, NULL);
+        vkDestroyInstance(inst, NULL);
+        return 0;
+    }
     memory_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
     semaphore_fd = (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR");
     get_modifier = (PFN_vkGetImageDrmFormatModifierPropertiesEXT)vkGetDeviceProcAddr(device, "vkGetImageDrmFormatModifierPropertiesEXT");

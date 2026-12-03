@@ -10,8 +10,9 @@ document.
 
 With a core that supports `LKL_CTL_DMEMPOOL / QUERY_BO`, an ordinary private
 host-visible coherent Venus allocation keeps its normal RADV type and uses
-native Direct memory. The blob must be HOST3D/MAPPABLE only and cover exactly
-the allocation rounded to 16 KiB. Core registration publishes a handle,
+native Direct memory only if its original allocation size is a multiple of
+16 KiB. The original HOST3D/MAPPABLE blob size must match it exactly; only
+the FD path pads backing to 16 KiB. Core registration publishes a handle,
 not a descriptor. Real external handles, shared and cross-device blobs,
 PRIME, VirGL and scanout do not switch backing. Transport SHM (`blob_id=0`)
 is not Vulkan device memory.
