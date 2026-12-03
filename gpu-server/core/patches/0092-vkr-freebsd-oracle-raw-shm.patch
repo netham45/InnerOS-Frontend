@@ -70,11 +70,12 @@ Production PS5 code and ordinary hosted configurations are unchanged.
  
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -15,6 +15,31 @@
+@@ -15,6 +15,32 @@
  #include "vkr_linear.h"
  #include "vkr_physical_device.h"
  
 +#if defined(__FreeBSD__) && !defined(PS5WL_PS5)
++#include <fcntl.h>
 +#include <sys/mman.h>
 +
 +/* The hosted Lavapipe OPAQUE_FD has a private header; the core expects the
@@ -102,7 +103,7 @@ Production PS5 code and ordinary hosted configurations are unchanged.
  static bool
  vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
                                     const VkImportMemoryResourceInfoMESA *res_info,
-@@ -509,6 +534,44 @@
+@@ -509,6 +535,44 @@
        vkr_device_memory_record_refusal(ctx, dev, args);
        return;
     }
@@ -147,7 +148,7 @@ Production PS5 code and ordinary hosted configurations are unchanged.
     struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
     if (shareable_linear)
        gpud_venus_linear_settle(alloc_info->allocationSize, mem != NULL);
-@@ -517,6 +580,12 @@
+@@ -517,6 +581,12 @@
           close(local_import_info.fd);
        if (gbm_bo)
           vkr_gbm_bo_destroy(gbm_bo);
@@ -160,7 +161,7 @@ Production PS5 code and ordinary hosted configurations are unchanged.
        if (shareable_linear && (args->ret == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
                                args->ret == VK_ERROR_OUT_OF_HOST_MEMORY))
           vkr_device_memory_record_refusal(ctx, dev, args);
-@@ -531,6 +600,9 @@
+@@ -531,6 +601,9 @@
     mem->property_flags = property_flags;
     mem->valid_fd_types = valid_fd_types;
     mem->udmabuf_fd = udmabuf_fd;
@@ -170,7 +171,7 @@ Production PS5 code and ordinary hosted configurations are unchanged.
     mem->gbm_bo = gbm_bo;
     mem->allocation_size = alloc_info->allocationSize;
     mem->memory_type_index = mem_type_index;
-@@ -555,6 +627,19 @@
+@@ -555,6 +628,19 @@
        return;
     }
  
@@ -190,7 +191,7 @@ Production PS5 code and ordinary hosted configurations are unchanged.
     vkr_device_memory_release(mem);
     vkr_device_memory_destroy_and_remove(dispatch->data, args);
  }
-@@ -652,6 +737,10 @@
+@@ -652,6 +738,10 @@
  {
     if (mem->shareable_linear && !mem->linear_map_owns_charge)
        gpud_venus_linear_release(mem->allocation_size);
