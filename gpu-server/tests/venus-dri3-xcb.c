@@ -123,7 +123,7 @@ static void import_fence(int fd, int sync_fd)
         fail("install sync-file on dma-buf reservation", -1);
 }
 
-static void probe_plain_host_memory(VkPhysicalDevice physical)
+static void probe_plain_host_memory(VkPhysicalDevice physical, bool test_bound)
 {
     const VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = 4096, .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -142,6 +142,8 @@ static void probe_plain_host_memory(VkPhysicalDevice physical)
             break;
     if (type == mp.memoryTypeCount)
         fail("find plain coherent uniform-buffer memory type", req.memoryTypeBits);
+    printf("TEST plain host-visible uniform requirements=%llu type=%u\n",
+           (unsigned long long)req.size, type);
     VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = 4096, .memoryTypeIndex = type };
     VkDeviceMemory small;
@@ -156,7 +158,16 @@ static void probe_plain_host_memory(VkPhysicalDevice physical)
         fail("plain 4 KiB Venus memory keeps writes across remap", -1);
     vkUnmapMemory(device, small);
     vkFreeMemory(device, small, NULL);
+    if (!test_bound) {
+        /* FreeBSD lavapipe has raw non-exportable backing only in the opt-in
+         * oracle. PS5 RADV provides that backing even with Direct disabled;
+         * the stock vkcube PS5 acceptance exercises the bound case there. */
+        vkDestroyBuffer(device, buffer, NULL);
+        puts("PASS plain 4 KiB Venus allocate/map/remap (FreeBSD Direct-off oracle)");
+        return;
+    }
     alloc.allocationSize = req.size > 4096 ? req.size : 4096;
+    printf("TEST plain host-visible bound allocation=%llu\n", (unsigned long long)alloc.allocationSize);
     VkDeviceMemory bound;
     vk(vkAllocateMemory(device, &alloc, NULL, &bound), "allocate plain uniform-buffer memory");
     vk(vkBindBufferMemory(device, buffer, bound, 0), "bind plain uniform buffer");
@@ -713,7 +724,7 @@ int main(int argc, char **argv)
         .ppEnabledExtensionNames = plain_only ? NULL : extensions };
     vk(vkCreateDevice(venus, &dci, NULL, &device),
        plain_only ? "create plain Venus device" : "create external-memory device");
-    probe_plain_host_memory(venus);
+    probe_plain_host_memory(venus, !plain_only);
     if (plain_only) {
         vkDestroyDevice(device, NULL);
         vkDestroyInstance(inst, NULL);
