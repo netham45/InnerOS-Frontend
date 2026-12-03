@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -u
+repo=$GITHUB_WORKSPACE
+printf 'Runner=%s workspace=%s tmp=%s\n' "$RUNNER_NAME" "$repo" "${TMPDIR:-/tmp}"
+df -h
+df -i
+paths=("$repo" /tmp "${TMPDIR:-/tmp}" "$repo/.cache/tmp" "${RUNNER_TEMP:-/tmp}")
+if command -v podman >/dev/null; then
+    podman info --format 'GraphRoot={{.Store.GraphRoot}} GraphDriver={{.Store.GraphDriverName}} RunRoot={{.Store.RunRoot}}'
+    mapfile -t store < <(podman info --format '{{.Store.GraphRoot}}{{"\n"}}{{.Store.RunRoot}}')
+    paths+=("${store[@]}")
+fi
+for path in "${paths[@]}"; do
+    [[ -e $path ]] || continue
+    printf '\nStorage at %s\n' "$path"
+    findmnt -T "$path" -o TARGET,SOURCE,FSTYPE,AVAIL,USE%
+    df -hP -- "$path"
+    df -iP -- "$path"
+done
+for path in "$repo/build" "$repo/build/mesa/tools" "$repo/.cache"; do
+    [[ ! -d $path ]] || du -sh -- "$path"
+done
+if command -v podman >/dev/null && podman image exists ps5wl-build; then
+    "$repo/env/run" bash -c '
+        printf "Podman cwd=%s tmp=%s\n" "$PWD" "$TMPDIR"
+        df -hP / "$PWD" /tmp "$TMPDIR"
+        df -iP / "$PWD" /tmp "$TMPDIR"
+        for path in / "$PWD" /tmp "$TMPDIR"; do
+            findmnt -T "$path" -o TARGET,SOURCE,FSTYPE,AVAIL,USE% || :
+        done
+    ' || :
+fi
