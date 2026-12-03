@@ -19,7 +19,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <xcb/dri3.h>
@@ -289,6 +288,46 @@ static void *get_sync_file(void *arg)
     return NULL;
 }
 
+struct x11_read {
+    xcb_connection_t *connection;
+    xcb_pixmap_t pixmap;
+    xcb_drawable_t scratch;
+    xcb_gcontext_t gc;
+    int phase_fd;
+    xcb_get_image_reply_t *pixel;
+    xcb_generic_error_t *error;
+};
+
+/* Even XCB calls that appear nonblocking can wait on the connection. The
+ * Vulkan producer must be released by a thread that never touches XCB. */
+static void *read_x11_pixel(void *arg)
+{
+    struct x11_read *reader = arg;
+    xcb_connection_t *x = reader->connection;
+    puts("TEST queuing Xwayland CopyArea");
+    xcb_copy_area(x, reader->pixmap, reader->scratch, reader->gc, 0, 0, 0, 0, 1, 1);
+    puts("TEST queuing Xwayland GetImage");
+    const xcb_get_image_cookie_t check = xcb_get_image(x, XCB_IMAGE_FORMAT_Z_PIXMAP,
+        reader->scratch, 0, 0, 1, 1, UINT32_MAX);
+    puts("TEST flushing Xwayland requests");
+    if (xcb_flush(x) > 0 && write(reader->phase_fd, "S", 1) == 1) {
+        reader->pixel = xcb_get_image_reply(x, check, &reader->error);
+        if (write(reader->phase_fd, "R", 1) != 1)
+            perror("notify completed Xwayland read");
+    }
+    close(reader->phase_fd);
+    return NULL;
+}
+
+static void await_x11_phase(struct pollfd *phase, int timeout, char wanted, const char *step)
+{
+    char what = 0;
+    const int ret = poll(phase, 1, timeout);
+    if (ret != 1 || !(phase->revents & POLLIN) || read(phase->fd, &what, 1) != 1 ||
+        what != wanted)
+        fail(step, ret < 0 ? -errno : phase->revents);
+}
+
 static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t gc,
                    const struct image *image, VkQueue queue, VkCommandPool pool, uint64_t epoch)
 {
@@ -322,15 +361,20 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
         fail("writer reservation failed to retain pending fence", fence.revents);
     puts("TEST shared PRIME reservation now carries the pending writer fence");
 
-    xcb_copy_area(x, image->pixmap, scratch, gc, 0, 0, 0, 0, 1, 1);
-    const xcb_get_image_cookie_t check = xcb_get_image(x, XCB_IMAGE_FORMAT_Z_PIXMAP, scratch,
-                                                       0, 0, 1, 1, UINT32_MAX);
-    xcb_flush(x);
-    const struct timespec hesitate = { .tv_nsec = 100 * 1000 * 1000 };
-    nanosleep(&hesitate, NULL);
-    void *early_reply = NULL;
-    xcb_generic_error_t *early_error = NULL;
-    const int early = xcb_poll_for_reply(x, check.sequence, &early_reply, &early_error);
+    int phases[2];
+    if (pipe(phases))
+        fail("create Xwayland reader phase pipe", -1);
+    struct x11_read reader = { .connection = x, .pixmap = image->pixmap,
+        .scratch = scratch, .gc = gc, .phase_fd = phases[1] };
+    pthread_t reader_thread;
+    const int reader_error = pthread_create(&reader_thread, NULL, read_x11_pixel, &reader);
+    if (reader_error)
+        fail("start Xwayland reader", reader_error);
+    struct pollfd phase = { .fd = phases[0], .events = POLLIN };
+    await_x11_phase(&phase, 3000, 'S', "flush Xwayland CopyArea and GetImage");
+    const int early = poll(&phase, 1, 100);
+    if (early < 0)
+        fail("check for an early Xwayland reply", -errno);
     puts("TEST signaling the writer gate after testing for an early X11 reply");
     vk(signal_gate(), "release writer timeline gate");
     puts("TEST writer gate signal submitted");
@@ -343,14 +387,16 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     if (sync.fd >= 0)
         close(sync.fd);
     if (early)
-        fail("Xwayland accessed the pixmap before producer completion", early_error ? early_error->error_code : 0);
-    xcb_generic_error_t *error = NULL;
-    xcb_get_image_reply_t *pixel = xcb_get_image_reply(x, check, &error);
-    if (error || !green_pixel(pixel))
-        fail("VirGL consumed the expected GPU-written pixel", error ? error->error_code : -1);
+        fail("Xwayland returned before producer completion", phase.revents);
+    await_x11_phase(&phase, 5000, 'R', "get the Xwayland pixel after producer completion");
+    if (pthread_join(reader_thread, NULL))
+        fail("join Xwayland reader", -1);
+    close(phase.fd);
+    if (reader.error || !green_pixel(reader.pixel))
+        fail("VirGL consumed the expected GPU-written pixel", reader.error ? reader.error->error_code : -1);
     puts("PASS Xwayland read the new pixel after the writer fence");
     close(fence.fd);
-    free(pixel);
+    free(reader.pixel);
     vk(vkQueueWaitIdle(queue), "retire the test writer");
     puts("TEST Vulkan writer queue idle");
     vkDestroySemaphore(device, completion, NULL);
