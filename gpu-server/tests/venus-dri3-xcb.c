@@ -510,10 +510,26 @@ static void verify(xcb_connection_t *x, xcb_drawable_t scratch, xcb_gcontext_t g
     vkDestroySemaphore(device, completion, NULL);
 }
 
+static void report_present_window(xcb_connection_t *x, xcb_window_t window, xcb_pixmap_t pixmap)
+{
+    xcb_get_window_attributes_reply_t *attrs = xcb_get_window_attributes_reply(
+        x, xcb_get_window_attributes(x, window), NULL);
+    xcb_get_geometry_reply_t *win = xcb_get_geometry_reply(x, xcb_get_geometry(x, window), NULL);
+    xcb_get_geometry_reply_t *image = xcb_get_geometry_reply(x, xcb_get_geometry(x, pixmap), NULL);
+    if (!attrs || !win || !image)
+        fail("inspect Present window and PRIME pixmap", xcb_connection_has_error(x));
+    fprintf(stderr, "Present geometry window=%ux%u map_state=%u pixmap=%ux%u\n",
+            win->width, win->height, attrs->map_state, image->width, image->height);
+    free(attrs);
+    free(win);
+    free(image);
+}
+
 static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t *events,
                                        xcb_window_t window, struct image *image, uint32_t serial,
                                        VkQueue queue)
 {
+    report_present_window(x, window, image->pixmap);
     xcheck(x, xcb_present_pixmap_checked(x, window, image->pixmap, serial,
                0, 0, 0, 0, 0, 0, 0, XCB_PRESENT_OPTION_COPY, 0, 0, 0, 0, NULL), "Present the PRIME pixmap");
     printf("TEST Present queued serial=%u\n", serial);
@@ -546,6 +562,8 @@ static void present_and_wait_for_reuse(xcb_connection_t *x, xcb_special_event_t 
             const xcb_present_complete_notify_event_t *done = (void *)event;
             fprintf(stderr, "Present Complete event serial=%u kind=%u mode=%u\n",
                     done->serial, done->kind, done->mode);
+            if (done->mode == XCB_PRESENT_COMPLETE_MODE_SKIP)
+                report_present_window(x, window, image->pixmap);
             complete |= done->serial == serial && done->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP &&
                         done->mode != XCB_PRESENT_COMPLETE_MODE_SKIP;
             if (done->serial == serial)
