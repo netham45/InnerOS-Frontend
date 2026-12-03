@@ -697,14 +697,29 @@ int main(int argc, char **argv)
         fail("Xwayland accepted a non-dma-buf fd", 0);
     free(bad_dri3);
     xcheck(x, xcb_map_window_checked(x, window), "map Present window");
-    xcb_get_window_attributes_reply_t *mapped = xcb_get_window_attributes_reply(
-        x, xcb_get_window_attributes(x, window), NULL);
-    if (!mapped)
-        fail("read Present window map state", xcb_connection_has_error(x));
-    printf("TEST Present window %ux%u map_state=%u\n", w, h, mapped->map_state);
-    if (mapped->map_state != XCB_MAP_STATE_VIEWABLE)
-        fail("Present window is viewable", mapped->map_state);
-    free(mapped);
+    struct timespec map_tick;
+    if (clock_gettime(CLOCK_MONOTONIC, &map_tick))
+        fail("start Present window visibility deadline", -errno);
+    const uint64_t map_deadline_ms =
+        (uint64_t)map_tick.tv_sec * 1000 + map_tick.tv_nsec / 1000000 + 5000;
+    for (;;) {
+        xcb_get_window_attributes_reply_t *mapped = xcb_get_window_attributes_reply(
+            x, xcb_get_window_attributes(x, window), NULL);
+        if (!mapped)
+            fail("read Present window map state", xcb_connection_has_error(x));
+        const uint8_t map_state = mapped->map_state;
+        free(mapped);
+        if (map_state == XCB_MAP_STATE_VIEWABLE) {
+            printf("TEST Present window %ux%u map_state=%u\n", w, h, map_state);
+            break;
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &map_tick))
+            fail("sample Present window visibility deadline", -errno);
+        if ((uint64_t)map_tick.tv_sec * 1000 + map_tick.tv_nsec / 1000000 >= map_deadline_ms)
+            fail("Present window becomes viewable within five seconds", map_state);
+        const struct timespec pause = { .tv_nsec = 10 * 1000 * 1000 };
+        nanosleep(&pause, NULL);
+    }
 
     /* Do not wait for a real OOM: a further 320 MiB cannot fit the opt-in
      * limit while either chain is live. The device must remain usable. */
