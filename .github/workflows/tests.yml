@@ -21,6 +21,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Prepare workspace scratch
+        run: |
+          scratch="$GITHUB_WORKSPACE/.cache/tmp"
+          mkdir -p "$scratch"
+          printf '%s\n' "TMPDIR=$scratch" "TMP=$scratch" "TEMP=$scratch" "BUILDAH_TMPDIR=$scratch" >> "$GITHUB_ENV"
       - name: Install dependencies for the host compositor
         run: |
           if ! hash podman newuidmap newgidmap 2>/dev/null; then
