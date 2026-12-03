@@ -1131,12 +1131,15 @@ void ps5wl_session_log_poll(void) {
 		};
 		int rc = ps5wl_core_ctl(LKL_CTL_BRIDGE, &a);
 		const struct lkl_gpu_stats *g = &a.stats.gpu;
+		const struct lkl_snd_stats *snd = &a.stats.snd;
 		wlr_log(WLR_INFO, "guest-gpu: poll=%u rc=%d req=%llu ok=%llu err=%llu malformed=%llu "
 				"conn=%llu conn_err=%llu io_err=%llu io_to=%llu socket_eof=%llu "
 				"ctx_lost=%llu ctx_lost_live=%u stale_events=%llu fences_failed=%llu ctx_destroyed=%llu "
 				"fences_submitted=%llu fences_completed=%llu waits_armed=%llu "
 				"doorbells_fired=%llu doorbell_eof=%llu "
-				"capset=%u threads=%u fds=%u frames=%u pending=%u snd_ctl=%llu snd_err=%llu snd_tx=%llu",
+				"capset=%u threads=%u fds=%u frames=%u pending=%u snd_ctl=%llu snd_err=%llu snd_tx=%llu "
+				"snd_done=%llu snd_io_err=%llu snd_bad=%llu snd_pa_req=%llu snd_pa_bytes=%llu "
+				"snd_underflow=%llu snd_timeout=%llu",
 				gpu_stats_polls, rc,
 				(unsigned long long)g->requests, (unsigned long long)g->resp_ok,
 				(unsigned long long)g->resp_err, (unsigned long long)g->malformed,
@@ -1152,9 +1155,16 @@ void ps5wl_session_log_poll(void) {
 				(unsigned long long)g->doorbell_eof,
 				g->capset_size, g->nthreads, g->native_fds, g->sc_frames,
 				g->fences_pending,
-				(unsigned long long)a.stats.snd.ctl_requests,
-				(unsigned long long)a.stats.snd.ctl_errors,
-				(unsigned long long)a.stats.snd.tx_buffers);
+				(unsigned long long)snd->ctl_requests,
+				(unsigned long long)snd->ctl_errors,
+				(unsigned long long)snd->tx_buffers,
+				(unsigned long long)snd->tx_ok,
+				(unsigned long long)snd->tx_io_err,
+				(unsigned long long)snd->malformed,
+				(unsigned long long)snd->pa_requests,
+				(unsigned long long)snd->pa_bytes_out,
+				(unsigned long long)snd->pa_underflows,
+				(unsigned long long)snd->io_timeouts);
 #if !defined(PS5WL_BOOT_RECIPE_TEST)
 		/* The sealed bridge ABI and running core both carry this counter. */
 		wlr_log(WLR_INFO, "guest-gpu: gpu_handshake_refused=%llu",
