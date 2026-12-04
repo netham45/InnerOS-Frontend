@@ -430,6 +430,7 @@ struct virgl_resource {
 #endif
     uint64_t serial;       /* creation order, never reused: a guest resource id is (the kernel recycles the lowest free one) */
     unsigned references;
+    unsigned scanout_exports_inflight;
     bool publicly_shared; /* another context binding or scanout alias may outlive its public ref */
     bool native_access;
     struct virgl_resource_waiter *access_waiters;
@@ -4116,11 +4117,35 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
             struct mesa_glinterop_export_out exported = {
                 .version = MESA_GLINTEROP_EXPORT_OUT_VERSION,
             };
-            int rc = MesaGLInteropEGLExportObject(eglGetCurrentDisplay(),
-                       eglGetCurrentContext(), &in, &exported);
-            if (rc != MESA_GLINTEROP_SUCCESS ||
-                exported.out_driver_data_written != sizeof(payload) ||
-                !payload.ticket) {
+            /* Mesa interop reads mutable Zink layout/storage. Only a never
+             * shared generation may leave the envelope; an existing view
+             * or compositor ticket can outlive the public attachment. */
+            const bool private = !res->publicly_shared;
+            bool available = true;
+            int rc = MESA_GLINTEROP_UNSUPPORTED;
+            res->scanout_exports_inflight++;
+            if (private) {
+                res->native_access = true;
+                virgl_end();
+                virgl_renderer_gl_context helper = virgl_renderer_gl_helper_begin();
+                if (helper) {
+                    rc = MesaGLInteropEGLExportObject(eglGetCurrentDisplay(),
+                               eglGetCurrentContext(), &in, &exported);
+                    virgl_renderer_gl_helper_end(helper);
+                }
+                virgl_begin();
+                available = helper != NULL;
+            } else {
+                rc = MesaGLInteropEGLExportObject(eglGetCurrentDisplay(),
+                           eglGetCurrentContext(), &in, &exported);
+            }
+            if (!available) {
+                status = ENODEV;
+            } else if (res->retiring || res->backing_busy) {
+                status = EBUSY; /* a retire request overtook ticket preparation */
+            } else if (rc != MESA_GLINTEROP_SUCCESS ||
+                       exported.out_driver_data_written != sizeof(payload) ||
+                       !payload.ticket) {
                 /* Zink refuses with a reason payload (no ticket): why bits,
                  * target, format, tiling, layout, usage, flags, alignment,
                  * planes, size, slice VA. A Mesa log never reaches the
@@ -4133,10 +4158,8 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                        payload.words[5], payload.words[6], payload.words[7], payload.words[8],
                        payload.words[9], payload.words[10], payload.words[11], payload.words[12],
                        payload.words[13], payload.words[14], payload.words[15], payload.words[16]);
-                if (payload.ticket) scanout_mesa_release(payload.ticket);
                 status = ENOTSUP;
             } else if (!payload.words[0] && !payload.words[1]) {
-                scanout_mesa_release(payload.ticket);
                 status = EPROTO;
             } else if ((payload.words[11] != VK_FORMAT_R8G8B8A8_UNORM &&
                         payload.words[11] != VK_FORMAT_B8G8R8A8_UNORM) ||
@@ -4149,12 +4172,10 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                        !(payload.words[13] & VK_IMAGE_CREATE_ALIAS_BIT) ||
                        payload.words[14] != VK_IMAGE_TILING_OPTIMAL ||
                        payload.words[17] != 1 || payload.words[22] != 1) {
-                scanout_mesa_release(payload.ticket);
                 status = EPROTO;
             } else {
                 image = calloc(1, sizeof(*image));
                 if (!image) {
-                    scanout_mesa_release(payload.ticket);
                     status = ENOMEM;
                 } else {
                     image->owner = c;
@@ -4190,11 +4211,17 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                     }
                     pthread_mutex_unlock(&scanout_lock);
                     if (status) {
-                        scanout_mesa_release(payload.ticket);
                         free(image);
                     }
                 }
             }
+            if (status && payload.ticket) {
+                virgl_end();
+                scanout_mesa_release(payload.ticket);
+                virgl_begin();
+            }
+            res->scanout_exports_inflight--;
+            if (private) virgl_end_resource_access(res);
         }
     }
     virgl_end();
@@ -4515,7 +4542,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
          * and reserve the generation until readback or upload returns. */
         const bool private = !res->publicly_shared && !res->venus_import &&
             !res->blob_size && !res->retiring && !res->backing_attached &&
-            !res->backing_busy;
+            !res->backing_busy && !res->scanout_exports_inflight;
         if (private) {
             res->native_access = true;
             c->virgl_submitting = true;
@@ -5067,7 +5094,7 @@ static uint32_t virgl_backing_ready(const struct client *owner, const struct vir
 static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool storage)
 {
     struct virgl_resource *r = ref->resource;
-    if (r->backing_busy)
+    if (r->backing_busy || (storage && r->scanout_exports_inflight))
         return VR_PROOF_PENDING;
 
     if (storage) {
@@ -5130,7 +5157,7 @@ static uint32_t virgl_retire_step(struct client *c)
     if (r->unproved_writer)
         return VR_PROOF_REFUSED;
     r->retiring = true;
-    if (r->backing_busy)
+    if (r->backing_busy || r->scanout_exports_inflight)
         return VR_PROOF_PENDING;
     if (kind == VR_PROOF_OWNER)
         return r->references == 1 ? virgl_retire_ref(c, ref, true) : VR_PROOF_PENDING;
