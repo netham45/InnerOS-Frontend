@@ -22,6 +22,7 @@ Separate imported files can overlap. Different VirGL IDs for one file
 share its lane, and a detached binding keeps the narrow path until freed.
 An imported texture refresh only blocks the same file backing.
 Native fence submission retains shared writer ordering but not the registry.
+A whole-frame clear runs on the framebuffer owner, excluding shared readers.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -302,16 +303,47 @@ def check_unbound_shared_detach(path, log, server):
     print('PASS an unbound detach does not disable the owner’s native span')
 
 
-def clear_red_frame(sock, target):
-    # 16x16 RGBA8 2D render target, followed by its surface and framebuffer.
+def allocate_framebuffer(sock, target):
+    # 16x16 RGBA8 2D render target.
     send(sock, CREATE_GLOBAL, [target, 2, 67, 2, 16, 16, 1, 1, 0, 0, 0])
     if receive(sock, CREATE_GLOBAL, 1) != (0,):
-        raise RuntimeError('could not allocate the unrelated context framebuffer')
+        raise RuntimeError('could not allocate the context framebuffer')
+
+
+def submit_red_clear(sock, target):
     return submit_timeline_point(sock, [
         1 | (8 << 8) | (5 << 16), target, target, 67, 0, 0,
         5 | (3 << 16), 1, 0, target,
         7 | (8 << 16), 1 << 2, 0x3f800000, 0, 0, 0x3f800000, 0, 0, 0,
     ])
+
+
+def clear_red_frame(sock, target):
+    allocate_framebuffer(sock, target)
+    return submit_red_clear(sock, target)
+
+
+def check_framebuffer_clear(path, log, server, other):
+    with context(path, 'slow-native-framebuffer-clear') as writer, \
+         context(path, 'clear-shared-reader') as peer, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        target = 9024
+        allocate_framebuffer(writer, target)
+        send(peer, ATTACH_GLOBAL, [target])
+        if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not share the framebuffer before clear')
+        job = pool.submit(submit_red_clear, writer, target)
+        wait_for_marker(log, server, 'synthetic guest native framebuffer clear begin')
+        request_red_frame(peer, target)
+        with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, 9025)), 'rb', buffering=0) as ready:
+            if not select.select([ready], [], [], 1)[0] or ready.read(1) != b'\x01':
+                raise RuntimeError('unrelated clear waited for a different framebuffer')
+        read_red_frame(other, 9025)
+        if job.done() or select.select([peer], [], [], 0)[0]:
+            raise RuntimeError('shared readback overtook its framebuffer clear')
+        wait_timeline_point(writer, job.result(timeout=5))
+        receive_frame(peer)
+    print('PASS unrelated framebuffer clear overlaps; shared reader sees exact clear pixels')
 
 
 def setup_triangle(sock, target, vertices):
@@ -595,6 +627,7 @@ def main(executable):
                         check_retained_import(compute, alias_peer, alias_id, log)
                     check_import_refresh(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
+                    check_framebuffer_clear(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
