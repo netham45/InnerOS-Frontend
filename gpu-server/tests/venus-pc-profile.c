@@ -12,6 +12,7 @@
 
 static unsigned valid_samples;
 static unsigned exported_mutex;
+static unsigned spin_valid, spin_expected, spin_getcontext, mutex_valid;
 
 static void ps5log(const char *format, ...)
 {
@@ -23,6 +24,10 @@ static void ps5log(const char *format, ...)
     unsigned requests, valid;
     if (sscanf(line, "gpud venus pc window requests=%u valid=%u", &requests, &valid) == 2)
         valid_samples += valid;
+    if (sscanf(line, "gpud venus pc calibration mode=spin requests=%u valid=%u spin=%u getcontext=%u",
+               &requests, &spin_valid, &spin_expected, &spin_getcontext) == 4) return;
+    if (sscanf(line, "gpud venus pc calibration mode=mutex requests=%u valid=%u",
+               &requests, &mutex_valid) == 2) return;
     if (!strncmp(line, "gpud venus pc export symbol=pthread_mutex_lock pc=",
                  sizeof("gpud venus pc export symbol=pthread_mutex_lock pc=") - 1))
         exported_mutex++;
@@ -35,6 +40,7 @@ uint64_t venus_mono_ns(void)
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
 }
 
+#define VENUS_PC_TEST_CALIBRATION
 #include "venus_pc_profile.h"
 
 static bool blocked(int signo)
@@ -95,6 +101,11 @@ int main(void)
     assert(pthread_sigmask(SIG_BLOCK, &mask, NULL) == 0);
     venus_pc_start(selected);
     assert(pc_started);
+    uintptr_t artifact[3] = {0};
+    venus_pc_calibrate(false, 32, artifact);
+    venus_pc_calibrate(true, 32, artifact);
+    assert(spin_valid >= 16 && spin_expected + 1 >= spin_valid &&
+           !spin_getcontext && !artifact[0] && mutex_valid >= 16);
     pthread_t in_scope, out_of_scope;
     assert(pthread_create(&in_scope, NULL, ring, (void *)&selected) == 0);
     assert(pthread_create(&out_of_scope, NULL, ring, (void *)&other) == 0);
