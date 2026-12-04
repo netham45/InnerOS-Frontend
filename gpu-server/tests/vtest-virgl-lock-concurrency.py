@@ -23,6 +23,7 @@ share its lane, and a detached binding keeps the narrow path until freed.
 An imported texture refresh only blocks the same file backing.
 Native fence submission retains shared writer ordering but not the registry.
 A whole-frame clear runs on the framebuffer owner, excluding shared readers.
+An unpublished HOST3D mapping excludes reuse of its ID, not other rendering.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -424,11 +425,39 @@ def create_blob(sock, ident):
     try:
         if os.fstat(fd).st_size != 16384:  # GPUD exposes whole 16 KiB pinning granules.
             raise RuntimeError('HOST3D backing size does not match pinning granularity')
+        if os.pread(fd, 16384, 0) != bytes(16384):
+            raise RuntimeError('fresh pinned HOST3D bytes are not zero-filled')
     finally:
         os.close(fd)
     send(sock, 3, [ident])
     send(sock, 10)
     receive(sock, 10, 0)  # Orders RESOURCE_UNREF.
+
+
+def check_pending_blob(path, log, server, other):
+    with context(path, 'slow-host3d-backing') as creator, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        target = 9026
+        job = pool.submit(create_blob, creator, target)
+        wait_for_marker(log, server, 'synthetic VirGL HOST3D backing held')
+        send(other, ATTACH_GLOBAL, [target])
+        if receive(other, ATTACH_GLOBAL, 1) != (errno.EBUSY,):
+            raise RuntimeError('an unpinned blob was attachable')
+        send(other, CREATE_GLOBAL, resource_args(target))
+        if receive(other, CREATE_GLOBAL, 1) != (errno.EEXIST,):
+            raise RuntimeError('new allocation replaced the reserved blob ID')
+        with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, 9027)), 'rb', buffering=0) as ready:
+            if not select.select([ready], [], [], 1)[0] or ready.read(1) != b'\x01':
+                raise RuntimeError('rendering waited for an unrelated blob mapping')
+        read_red_frame(other, 9027)
+        if job.done():
+            raise RuntimeError('blob mapping completed before unrelated rendering')
+        job.result(timeout=5)
+        send(other, CREATE_GLOBAL, resource_args(target))
+        if receive(other, CREATE_GLOBAL, 1) != (0,):
+            raise RuntimeError('retired HOST3D ID could not be reserved again')
+    print('PASS unrelated render during HOST3D mapping; reserved ID and zero fill preserved')
+
 
 def wait_for_marker(log, process, marker=FENCE_WAIT_MARKER):
     deadline = time.monotonic() + 6
@@ -628,6 +657,7 @@ def main(executable):
                     check_import_refresh(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
                     check_framebuffer_clear(work / 'vtest', log, server, other)
+                    check_pending_blob(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
