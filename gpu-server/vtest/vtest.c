@@ -3971,14 +3971,8 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
     /* The renderer has consumed this connection's pending blob; the
      * frontend reservation hides it until the pinned mapping is ready. */
     virgl_blob_preparing += span;
+    struct pipe_resource *storage = virgl_renderer_unpublished_blob_storage(id);
     virgl_end();
-#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
-    if (!strcmp(c->name, "slow-host3d-backing")) {
-        const struct timespec delay = {.tv_sec = 2};
-        gpud_note("synthetic VirGL HOST3D backing held");
-        nanosleep(&delay, NULL);
-    }
-#endif
     fd = os_create_anonymous_file(span, "virgl-host3d");
     if (fd < 0) {
         rc = ENOMEM;
@@ -3997,11 +3991,17 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
             memset(shm, 0, span);
         }
     }
-    virgl_begin();
+    int pin_rc = -ENODEV;
+    if (!rc && storage)
+        pin_rc = virgl_renderer_pin_blob_on_helper(storage, shm, span, virgl_release_pinned, c->name);
+    if (rc || pin_rc) virgl_begin();
+    else virgl_begin_guest();
     virgl_blob_preparing -= span;
     if (rc)
         goto unref;
-    rc = virgl_renderer_resource_pin(id, shm, span, virgl_release_pinned);
+    if (pin_rc == -ENODEV)
+        pin_rc = virgl_renderer_resource_pin(id, shm, span, virgl_release_pinned);
+    rc = pin_rc;
     if (rc) {
         sync_trace("virgl blob pin id=%u size=%llu span=%zu rc=%d", id, (unsigned long long)size, span, rc);
         rc = rc == -ENOMEM ? ENOMEM : EINVAL;
@@ -4014,8 +4014,10 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
     pthread_mutex_unlock(&virgl_blob_lock);
     res->preparing = false;
     rc = virgl_attach_ref(c, res);
-    if (rc)
+    if (rc) {
+        virgl_renderer_force_ctx_0();
         goto unref;
+    }
     *out_fd = fd;
 #if PS5WL_GPUD_VTEST_TRACE
     sync_trace("virgl blob create id=%u ctx=%u size=%llu flags=%u span=%zu quota=%zu",
