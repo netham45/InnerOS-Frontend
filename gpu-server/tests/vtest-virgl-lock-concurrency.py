@@ -29,6 +29,7 @@ A framebuffer clear can overlap while its earlier query is unpublished.
 A native texture copy retains both operands while unrelated rendering proceeds.
 The fallback shader blitter has its own lane, independent of a regular clear.
 Guest subcontext EGL allocation and destruction do not block another owner.
+Inline texture upload retains its backing while a different owner renders.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -474,6 +475,30 @@ def check_shared_copy(path, log, server, other):
     print('PASS held native texture copy excludes its reader but not unrelated rendering')
 
 
+def check_inline_upload(path, log, server, other):
+    with context(path, 'slow-native-inline-upload') as writer, \
+         context(path, 'shared-inline-reader') as peer, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        target = 9050
+        wait_timeline_point(writer, clear_red_frame(writer, target))
+        send(peer, ATTACH_GLOBAL, [target])
+        if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not share the inline upload destination')
+        pixels = struct.unpack('=256I', GREEN * 256)
+        words = [9 | ((11 + len(pixels)) << 16), target, 0, 0, 64, 1024,
+                 0, 0, 0, 16, 16, 1, *pixels]
+        job = pool.submit(submit_timeline_point, writer, words)
+        wait_for_marker(log, server, 'synthetic guest native inline upload begin')
+        request_red_frame(peer, target)
+        wait_timeline_point(other, clear_red_frame(other, 9051))
+        read_red_frame(other, 9051)
+        if job.done() or select.select([peer], [], [], 0)[0]:
+            raise RuntimeError('shared texture was readable before inline upload')
+        wait_timeline_point(writer, job.result(timeout=5))
+        receive_frame(peer, GREEN)
+    print('PASS native inline upload excludes only its shared backing and publishes exact bytes')
+
+
 def check_blitter_lane(path, log, server, other):
     # RGBA8 -> RGBX8 with linear filtering forces the shader blitter.
     def prepare_blit(sock, src, dst):
@@ -891,6 +916,7 @@ def main(executable):
                     check_query_pending_clear(work / 'vtest', log, server, other, query_gate)
                     check_retained_framebuffer(work / 'vtest', log, server, other)
                     check_shared_copy(work / 'vtest', log, server, other)
+                    check_inline_upload(work / 'vtest', log, server, other)
                     check_blitter_lane(work / 'vtest', log, server, other)
                     check_pending_blob(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
