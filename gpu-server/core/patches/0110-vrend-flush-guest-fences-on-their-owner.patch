@@ -1,0 +1,59 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1707,11 +1707,11 @@
+  * No vrend global state may be accessed between this pair of calls. */
+ static _Thread_local struct vrend_context *vrend_query_owner;
+ 
+-static struct vrend_context *vrend_native_begin(struct vrend_context *ctx)
++static struct vrend_context *vrend_owned_gl_begin(struct vrend_context *ctx)
+ {
+    if (!vrend_blocking.release || !ctx || ctx == vrend_state.ctx0 ||
+        current_ctx != ctx || current_hw_ctx != ctx ||
+-       ctx->ctx_switch_pending || (ctx->waiting_queries && ctx != vrend_query_owner))
++       ctx->ctx_switch_pending)
+       return NULL;
+ 
+    if (!vrend_blocking.release(vrend_blocking.cookie))
+@@ -1719,6 +1719,13 @@
+    return ctx;
+ }
+ 
++static struct vrend_context *vrend_native_begin(struct vrend_context *ctx)
++{
++   if (ctx && ctx->waiting_queries && ctx != vrend_query_owner)
++      return NULL;
++   return vrend_owned_gl_begin(ctx);
++}
++
+ static void vrend_native_end(struct vrend_context *ctx)
+ {
+    if (!ctx)
+@@ -12601,12 +12608,27 @@
+ #endif
+    if (fence->use_egl_fence) {
+       fence->eglsyncobj = virgl_egl_fence_create(egl);
++      glFlush();
+    } else
+ #endif
+    {
++      /* The producer keeps its context and backing set until glFlush
++       * makes commands visible to sharing contexts. The query watermark
++       * above is immutable; no publication happens in this GL span. */
++      struct vrend_context *owner = NULL;
++      if (vrend_exclusive_native && vrend_exclusive_native())
++         owner = vrend_owned_gl_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++      if (owner && !strcmp(ctx->debug_name, "slow-native-fence-submit")) {
++         const struct timespec delay = { .tv_sec = 2 };
++         virgl_warn("synthetic guest native fence submit begin\n");
++         thrd_sleep(&delay, NULL);
++      }
++#endif
+       fence->glsyncobj = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
++      glFlush();
++      vrend_native_end(owner);
+    }
+-   glFlush();
+ 
+    if (fence->glsyncobj == NULL)
+       goto fail;

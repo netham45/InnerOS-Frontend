@@ -21,6 +21,7 @@ Dropping an attachment that never acquired a native ref restores overlap.
 Separate imported files can overlap. Different VirGL IDs for one file
 share its lane, and a detached binding keeps the narrow path until freed.
 An imported texture refresh only blocks the same file backing.
+Native fence submission retains shared writer ordering but not the registry.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -223,6 +224,35 @@ IMM[0] UINT32 {0, 16909060, 0, 0}
         34 | (5 << 16), 5, 0, 0, 64, target,  # SET_SHADER_BUFFERS
         *DISPATCH,
     ]
+
+
+def check_native_fence_submit(path, log, server, other):
+    with context(path, 'slow-native-fence-submit') as writer, \
+         context(path, 'fence-shared-reader') as peer, \
+         context(path, 'fence-first-attach') as joining, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        target = 9022
+        words = compute_store_words(writer, target)
+        send(peer, ATTACH_GLOBAL, [target])
+        if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not share buffer before the writer fence')
+        job = pool.submit(submit_timeline_point, writer, words)
+        wait_for_marker(log, server, 'synthetic guest native fence submit begin')
+        send(joining, ATTACH_GLOBAL, [target])
+        send(peer, 4, [target, 0, 4, 0, 0, 0, 0, 4, 1, 1, 4])
+        with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, 9023)), 'rb', buffering=0) as ready:
+            if not select.select([ready], [], [], 1)[0] or ready.read(1) != b'\x01':
+                raise RuntimeError('unrelated render waited for native fence submission')
+        read_red_frame(other, 9023)
+        if job.done() or select.select([peer, joining], [], [], 0)[0]:
+            raise RuntimeError('shared access overtook the writer GL flush')
+        wait_timeline_point(writer, job.result(timeout=5))
+        if receive(joining, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('attachment did not resume after native fence submission')
+        with peer.makefile('rb') as stream:
+            if stream.read(4) != struct.pack('=I', 16909060):
+                raise RuntimeError('fenced shared write did not preserve exact bytes')
+    print('PASS unrelated rendering during native fence submission; sharing respected writer flush')
 
 
 def check_first_context_transition(path, log, server):
@@ -564,6 +594,7 @@ def main(executable):
                         print('PASS disjoint imports overlap; aliased IDs and same-buffer peers wait')
                         check_retained_import(compute, alias_peer, alias_id, log)
                     check_import_refresh(work / 'vtest', log, server, other)
+                    check_native_fence_submit(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
