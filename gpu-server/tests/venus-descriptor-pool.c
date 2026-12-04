@@ -314,14 +314,11 @@ static void test_descriptor_wire(struct vkr_context *ctx, struct vkr_device *dev
         assert(wire_calls == native + 1 && !ctx->decoder.objects_locked &&
                !ctx->decoder.native_descriptors);
     }
-    const struct vkr_native_cache_slot *cache = vkr_object_native_cache_slot(&ctx->object_table, 514);
-    assert(cache->id == 514 && cache->type == VK_OBJECT_TYPE_BUFFER && cache->handle == 311);
     assert(vkr_object_table_remove(&ctx->object_table, buffer.base.id, &buffer.base));
-    assert(!cache->id);
     wire_buffer = buffer.base.handle.buffer = (VkBuffer)(uintptr_t)312;
     vkr_context_add_object(ctx, &buffer.base);
     assert(vkr_context_submit_cmd(ctx, valid.bytes, valid.size));
-    assert(wire_calls == 3 && cache->handle == 312);
+    assert(wire_calls == 3);
     assert(!vkr_cs_decoder_lookup(&ctx->decoder, 514, VK_OBJECT_TYPE_IMAGE_VIEW, true));
     assert(vkr_context_get_fatal(ctx));
     atomic_store(&ctx->cs_fatal_error, false);

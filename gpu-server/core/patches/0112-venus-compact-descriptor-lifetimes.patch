@@ -1,6 +1,19 @@
 --- a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
 +++ b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
-@@ -3245,7 +3245,7 @@
+@@ -3213,8 +3213,11 @@
+         const uint32_t iter_count = vn_decode_array_size(dec, val->descriptorSetCount);
+         val->pDescriptorSets = vn_cs_decoder_alloc_temp_array(dec, sizeof(*val->pDescriptorSets), iter_count);
+         if (!val->pDescriptorSets) return;
+-        for (uint32_t i = 0; i < iter_count; i++)
++        for (uint32_t i = 0; i < iter_count; i++) {
++            if (i + 1 < iter_count)
++                vn_cs_decoder_prefetch_next_object(dec);
+             vn_decode_VkDescriptorSet_lookup(dec, &((VkDescriptorSet *)val->pDescriptorSets)[i]);
++        }
+     } else {
+         vn_decode_array_size(dec, val->descriptorSetCount);
+         val->pDescriptorSets = NULL;
+@@ -3245,7 +3248,7 @@
  }
  
  static inline void
@@ -9,7 +22,7 @@
  {
      /* skip val->sType */
      /* skip val->pNext */
-@@ -3253,7 +3253,7 @@
+@@ -3253,7 +3256,7 @@
      vn_replace_VkPipelineLayout_handle(&val->layout);
      /* skip val->firstSet */
      /* skip val->descriptorSetCount */
@@ -18,7 +31,7 @@
         for (uint32_t i = 0; i < val->descriptorSetCount; i++)
              vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)val->pDescriptorSets)[i]);
      }
-@@ -3262,14 +3262,14 @@
+@@ -3262,14 +3265,14 @@
  }
  
  static inline void
@@ -35,7 +48,7 @@
              break;
          case VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO:
              vn_replace_VkPipelineLayoutCreateInfo_handle_self((VkPipelineLayoutCreateInfo *)pnext);
-@@ -3950,7 +3950,7 @@
+@@ -3950,7 +3953,7 @@
      vn_replace_VkPipelineLayout_handle(&args->layout);
      /* skip args->firstSet */
      /* skip args->descriptorSetCount */
@@ -44,7 +57,7 @@
         for (uint32_t i = 0; i < args->descriptorSetCount; i++)
              vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)args->pDescriptorSets)[i]);
      }
-@@ -7852,7 +7852,8 @@
+@@ -7852,7 +7855,8 @@
  {
      vn_replace_VkCommandBuffer_handle(&args->commandBuffer);
      if (args->pBindDescriptorSetsInfo)
@@ -54,7 +67,7 @@
  }
  
  static inline void vn_encode_vkCmdBindDescriptorSets2_reply(struct vn_cs_encoder *enc, const struct vn_command_vkCmdBindDescriptorSets2 *args)
-@@ -8484,8 +8485,12 @@
+@@ -8484,8 +8488,12 @@
          return;
      }
  
@@ -67,7 +80,7 @@
      vn_cs_decoder_unlock_objects(ctx->decoder);
      if (!args.commandBuffer) {
          vn_cs_decoder_set_fatal(ctx->decoder);
-@@ -11850,8 +11855,12 @@
+@@ -11850,8 +11858,12 @@
          return;
      }
  
@@ -111,10 +124,7 @@
      dec->native_descriptors = false;
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
-@@ -65,9 +65,9 @@
- struct vkr_cs_decoder {
--   const struct vkr_object_table *object_table;
-+   struct vkr_object_table *object_table;
+@@ -67,7 +67,7 @@
     mtx_t *object_mutex;
     bool objects_locked;
     bool native_descriptors;
@@ -123,28 +133,6 @@
  
     atomic_bool *fatal_error;
     struct vkr_cs_decoder_temp_pool temp_pool;
-@@ -329,9 +329,21 @@
-    const bool locked = dec->objects_locked;
-    if (!locked)
-       mtx_lock(dec->object_mutex);
-+   struct vkr_native_cache_slot *cache = NULL;
-+   if (native && vkr_object_native_cacheable(type)) {
-+      cache = vkr_object_native_cache_slot(dec->object_table, id);
-+      if (cache->id == id && cache->type == type) {
-+         const uint64_t handle = cache->handle;
-+         if (!locked)
-+            mtx_unlock(dec->object_mutex);
-+         return handle;
-+      }
-+   }
-    const struct vkr_object_slot *slot = vkr_object_table_lookup_slot(dec->object_table, id);
-    const VkObjectType actual = slot ? slot->type : VK_OBJECT_TYPE_UNKNOWN;
-    const uint64_t value = slot ? (native ? slot->native_handle : (uintptr_t)slot->obj) : 0;
-+   if (cache && actual == type)
-+      *cache = (struct vkr_native_cache_slot){ .id = id, .handle = value, .type = type };
-    if (!locked)
-       mtx_unlock(dec->object_mutex);
-    if (likely(actual == type))
 --- a/src/venus/vkr_descriptor_set.c
 +++ b/src/venus/vkr_descriptor_set.c
 @@ -11,84 +11,112 @@
@@ -453,94 +441,28 @@
                  "vk_enum": "VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE",
 --- a/src/venus/vkr_object_table.h
 +++ b/src/venus/vkr_object_table.h
-@@ -12,12 +12,21 @@
- };
- static_assert(sizeof(struct vkr_object_slot) == 32, "one slot must fit in a cache line");
- 
-+enum { VKR_NATIVE_CACHE_SIZE = 64 };
-+
-+struct vkr_native_cache_slot {
-+   uint64_t id, handle;
-+   VkObjectType type;
-+};
-+
- /* Each caller uses the context's object_mutex, including during growth. */
- struct vkr_object_table {
-    struct vkr_object_slot *slots;
-    size_t mask;
-    size_t count;
-    unsigned shift;
-+   /* Only native, immutable resource handles. Mutations use object_mutex. */
-+   struct vkr_native_cache_slot native_cache[VKR_NATIVE_CACHE_SIZE];
- };
- 
- static inline size_t
-@@ -46,6 +55,19 @@
-    return slot->id ? slot : NULL;
- }
- 
-+static inline bool
-+vkr_object_native_cacheable(VkObjectType type)
-+{
-+   return type == VK_OBJECT_TYPE_BUFFER || type == VK_OBJECT_TYPE_IMAGE_VIEW ||
-+          type == VK_OBJECT_TYPE_SAMPLER;
-+}
-+
-+static inline struct vkr_native_cache_slot *
-+vkr_object_native_cache_slot(struct vkr_object_table *table, uint64_t id)
-+{
-+   return &table->native_cache[(id ^ (id >> 6) ^ (id >> 12)) & (VKR_NATIVE_CACHE_SIZE - 1)];
-+}
-+
- static inline struct vkr_object *
- vkr_object_table_lookup(const struct vkr_object_table *table, uint64_t id)
+@@ -42,8 +42,18 @@
+ static inline const struct vkr_object_slot *
+ vkr_object_table_lookup_slot(const struct vkr_object_table *table, uint64_t id)
  {
-@@ -59,29 +81,28 @@
-    if (capacity > SIZE_MAX / sizeof(*table->slots) || capacity - 1 > UINT32_MAX)
-       return false;
- 
--   struct vkr_object_table next = {
--      .slots = aligned_alloc(_Alignof(struct vkr_object_slot),
--                             capacity * sizeof(*table->slots)),
--      .mask = capacity - 1,
--      .count = table->count,
--      .shift = shift,
--   };
--   if (!next.slots)
-+   struct vkr_object_slot *slots = aligned_alloc(_Alignof(struct vkr_object_slot),
-+                                                  capacity * sizeof(*slots));
-+   if (!slots)
-       return false;
--   memset(next.slots, 0, capacity * sizeof(*table->slots));
-+   memset(slots, 0, capacity * sizeof(*slots));
-+   struct vkr_object_slot *prev = table->slots;
-+   const size_t old_mask = table->mask;
-+   table->slots = slots;
-+   table->mask = capacity - 1;
-+   table->shift = shift;
- 
--   if (table->slots) {
--      for (size_t i = 0; i <= table->mask; i++) {
--         const struct vkr_object_slot slot = table->slots[i];
-+   if (prev) {
-+      for (size_t i = 0; i <= old_mask; i++) {
-+         const struct vkr_object_slot slot = prev[i];
-          if (slot.id) {
--            const size_t target = vkr_object_table_probe(&next, slot.id);
--            next.slots[target] = slot;
-+            const size_t target = vkr_object_table_probe(table, slot.id);
-+            slots[target] = slot;
-             slot.obj->table_slot = target;
-          }
-       }
--      free(table->slots);
-+      free(prev);
-    }
--   *table = next;
-    return true;
+-   const struct vkr_object_slot *slot = &table->slots[vkr_object_table_probe(table, id)];
+-   return slot->id ? slot : NULL;
++   if (!id)
++      return NULL;
++   size_t i = vkr_object_table_home(table, id);
++   for (;;) {
++      const struct vkr_object_slot *slot = &table->slots[i];
++      const uint64_t key = slot->id;
++      if (likely(key == id))
++         return slot;
++      if (!key)
++         return NULL;
++      i = (i + 1) & table->mask;
++   }
  }
  
-@@ -126,14 +147,10 @@
+ static inline struct vkr_object *
+@@ -126,14 +136,10 @@
     return true;
  }
  
@@ -557,7 +479,7 @@
     /* Move entries whose probe path passes through the hole. Circular
      * distances preserve this test even when the cluster wraps past slot 0.
      */
-@@ -147,6 +164,34 @@
+@@ -147,6 +153,29 @@
     }
     table->slots[hole].id = 0;
     table->count--;
@@ -565,7 +487,7 @@
 +
 +/* Descriptor pools own their active wrappers and cannot contain duplicates.
 + * The table maintains the exact reverse index, including through rehash and
-+ * backward-shift. Pool retirement does not reload the key or touch the cache. */
++ * backward-shift. Pool retirement does not reload the key for validation. */
 +static inline void
 +vkr_object_table_remove_published(struct vkr_object_table *table, const struct vkr_object *obj)
 +{
@@ -583,11 +505,6 @@
 +   if (!id || index > table->mask || table->slots[index].id != id ||
 +       table->slots[index].obj != obj)
 +      return false;
-+   if (vkr_object_native_cacheable(obj->type)) {
-+      struct vkr_native_cache_slot *cache = vkr_object_native_cache_slot(table, id);
-+      if (cache->id == id)
-+         cache->id = 0;
-+   }
 +   vkr_object_table_erase_slot(table, index);
     return true;
  }

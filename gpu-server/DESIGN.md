@@ -1783,11 +1783,10 @@ only during argument decode, instead of reacquiring it per handle.
 No driver call, lane dispatch, or ring-head publication happens under
 that mutex. Serial descriptor updates and descriptor-set binds
 decode native handles into the arena arrays and avoid the wrapper
-translation pass. The normal slot is still authoritative. A bounded
-native-only cache for buffer, image-view and sampler IDs uses the
-same lock, includes the exact ID and type, and is invalidated before
-an ID retires. Bind commands prefetch only a checked adjacent
-descriptor-set ID, not an unknown wire-command boundary.
+translation pass. Typed lookups check the primary slot key once
+and return on a match, without a secondary cache or its lifetime
+traffic. Either bind form can prefetch a checked adjacent set ID;
+neither prefetches across unknown wire-command boundaries.
 
 A descriptor pool owns a contiguous active wrapper vector and a
 bounded recycle suffix. Successful reset removes IDs under the
