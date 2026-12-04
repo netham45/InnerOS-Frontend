@@ -1,0 +1,72 @@
+Subject: [PATCH] vrend: lend a shared GL helper to the native exporter
+
+Only a resource generation that has never been shared may use an
+exclusive helper instead of ctx0. The pool hands out a current EGL
+context without holding its lock through native work.
+Shared textures retain the existing renderer serialization because the
+Zink interop hook reads mutable layout and storage state.
+
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -124,6 +124,26 @@
+ }
+ 
+ #ifdef PS5WL_GPUD
++virgl_renderer_gl_context virgl_renderer_gl_helper_begin(void)
++{
++   virgl_renderer_gl_context gl = vrend_borrow_gl_helper();
++   if (!gl)
++      return NULL;
++   if (vrend_winsys_make_context_current(gl)) {
++      vrend_winsys_destroy_context(gl);
++      return NULL;
++   }
++   return gl;
++}
++
++void virgl_renderer_gl_helper_end(virgl_renderer_gl_context gl)
++{
++   if (vrend_winsys_make_context_current(NULL))
++      vrend_winsys_destroy_context(gl);
++   else
++      vrend_return_gl_helper(gl);
++}
++
+ int virgl_renderer_prepare_resource(const struct virgl_renderer_resource_create_args *args,
+                                     void (*prepare)(uint32_t, uint32_t, int),
+                                     struct pipe_resource **out)
+@@ -182,18 +202,11 @@
+ 
+ bool virgl_renderer_release_detached_resource(struct virgl_renderer_detached_resource *res)
+ {
+-   virgl_renderer_gl_context gl = vrend_borrow_gl_helper();
++   virgl_renderer_gl_context gl = virgl_renderer_gl_helper_begin();
+    if (!gl)
+       return false;
+-   if (vrend_winsys_make_context_current(gl)) {
+-      vrend_winsys_destroy_context(gl);
+-      return false;
+-   }
+    virgl_resource_destroy((struct virgl_resource *)res);
+-   if (vrend_winsys_make_context_current(NULL))
+-      vrend_winsys_destroy_context(gl);
+-   else
+-      vrend_return_gl_helper(gl);
++   virgl_renderer_gl_helper_end(gl);
+    return true;
+ }
+ 
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -397,6 +397,11 @@
+                                                           const char *name);
+ 
+ #ifdef PS5WL_GPUD
++/* Borrow on a thread with no current renderer context. The helper stays
++ * current on this thread until end, without holding the helper pool lock. */
++virgl_renderer_gl_context virgl_renderer_gl_helper_begin(void);
++void virgl_renderer_gl_helper_end(virgl_renderer_gl_context gl);
++
+ struct pipe_resource;
+ /* Prepare in a borrowed GL share-group context. The caller reserves the
+  * ID; table publication consumes the one returned pipe reference. */
