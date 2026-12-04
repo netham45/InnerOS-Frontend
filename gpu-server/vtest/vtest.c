@@ -499,6 +499,9 @@ struct client {
     struct owned *owned;                       /* guarded by c->mutex */
 #ifdef PS5WL_GPUD
     _Atomic uint32_t virgl_ctx;
+    /* Connection dispatch and its asynchronous retirement worker are
+     * alternate owners of this connection's resource table. */
+    pthread_mutex_t virgl_owner_lock;
     uint32_t virgl_capset, last_submit_status;
     uint32_t last_submit_words, last_submit_command, submit_status_errors;
     int last_submit_renderer_rc;
@@ -3072,6 +3075,37 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
     return rc;
 }
 #endif
+/* Last attachment and backing teardown are complete. Keep the public ID
+ * reserved until this reference has left the renderer; a live binding
+ * can independently keep its own native storage. */
+static void virgl_release_native_storage(struct client *c, struct virgl_resource *resource,
+                                         bool backing_released)
+{
+    struct virgl_renderer_detached_resource *native = NULL;
+    if (backing_released && !resource->unproved_writer &&
+        !resource->venus_import && !resource->blob_size)
+        native = virgl_renderer_take_detached_resource(resource->id);
+    if (!native) {
+        virgl_renderer_resource_unref(resource->id);
+        return;
+    }
+    resource->retiring = true;
+    virgl_end();
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+    if (!strcmp(c->name, "slow-native-resource-release")) {
+        const struct timespec delay = {.tv_sec = 2};
+        gpud_note("synthetic VirGL detached native storage held");
+        nanosleep(&delay, NULL);
+    }
+#else
+    (void)c;
+#endif
+    const bool released = virgl_renderer_release_detached_resource(native);
+    virgl_begin();
+    if (!released)
+        virgl_renderer_destroy_detached_resource(native); /* the helper could not bind; ctx0 is current */
+}
+
 static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_unmapped)
 {
     struct virgl_resource *resource = ref->resource;
@@ -3090,6 +3124,8 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
 #endif
     util_hash_table_remove(c->virgl_owned, virgl_key(resource->id));
     virgl_renderer_ctx_detach_resource(c->virgl_ctx, resource->id);
+    c->resources--;
+    free(ref);
     if (last) {
 #ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_forget_resource(resource->serial);
@@ -3109,10 +3145,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
         else
 #endif
         backing_rc = virgl_detach_backing(resource);
-#ifndef PS5WL_GPUD_INPLACE
-        (void)backing_rc;
-#endif
-        virgl_renderer_resource_unref(resource->id);
+        virgl_release_native_storage(c, resource, backing_rc == 0);
 #if PS5WL_GPUD_LOG_FWD
         if (resource->guest_res_counted) guest_res_account(resource, false);
 #endif
@@ -3131,8 +3164,6 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
             free(resource);
         }
     }
-    c->resources--;
-    free(ref);
 }
 #ifdef PS5WL_GPUD_QUIESCE
 
@@ -4940,9 +4971,12 @@ static void *virgl_proof_main(void *unused)
         pthread_mutex_unlock(&virgl_proof_lock);
 
         uint32_t status = VR_PROOF_PENDING;
-        if (virgl_enter(true)) {
-            status = virgl_retire_step(c);
-            virgl_end();
+        if (!pthread_mutex_trylock(&c->virgl_owner_lock)) {
+            if (virgl_enter(true)) {
+                status = virgl_retire_step(c);
+                virgl_end();
+            }
+            pthread_mutex_unlock(&c->virgl_owner_lock);
         }
 
         pthread_mutex_lock(&virgl_proof_lock);
@@ -5712,8 +5746,11 @@ static void *client_main(void *opaque)
         struct pollfd pfd = {c->fd, POLLIN, 0};
 #ifdef PS5WL_GPUD
         /* between requests: a fence left pending by a submit is issued unless the next request is itself a queued SUBMIT_CMD2 */
-        if (c->deferred_fence && header && !got && !virgl_next_request_is_submit(c))
-            virgl_fence_flush_deferred(c);
+        if (c->deferred_fence && header && !got && !virgl_next_request_is_submit(c)) {
+            pthread_mutex_lock(&c->virgl_owner_lock);
+            if (c->virgl_ctx) virgl_fence_flush_deferred(c);
+            pthread_mutex_unlock(&c->virgl_owner_lock);
+        }
 #endif
 #ifdef PS5WL_PS5
         gpud_worker_phase(c, GPUD_WORKER_POLL, last_cmd);
@@ -5884,7 +5921,16 @@ static void *client_main(void *opaque)
             measure_cpu = capture_ns(CLOCK_THREAD_CPUTIME_ID);
         }
 #endif
+#ifdef PS5WL_GPUD
+        /* The proof request only exchanges a nonce/status with the worker;
+         * never wait for native work to complete before returning PENDING. */
+        const bool virgl_request = c->virgl_ctx && h[1] != VCMD_RESOURCE_RETIRE;
+        if (virgl_request) pthread_mutex_lock(&c->virgl_owner_lock);
+#endif
         bool ok = command(c, h[1], payload, h[0]);
+#ifdef PS5WL_GPUD
+        if (virgl_request) pthread_mutex_unlock(&c->virgl_owner_lock);
+#endif
 #if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
         if (measure_command) {
             uint64_t wall_end = capture_ns(CLOCK_MONOTONIC);
@@ -6082,6 +6128,9 @@ static void *client_main(void *opaque)
     struct client **p = &clients; while (*p != c) p = &(*p)->next;
     *p = c->next; close(c->fd); pthread_cond_broadcast(&clients_cond);
     pthread_mutex_unlock(&clients_lock);
+#ifdef PS5WL_GPUD
+    pthread_mutex_destroy(&c->virgl_owner_lock);
+#endif
     pthread_mutex_destroy(&c->mutex); free(c); return NULL;
 }
 static void *accept_main(void *unused)
@@ -6260,6 +6309,9 @@ static void *accept_main(void *unused)
             close(fd); continue;
         }
         c->fd = fd; c->sync_count = 1; pthread_mutex_init(&c->mutex, NULL);
+#ifdef PS5WL_GPUD
+        pthread_mutex_init(&c->virgl_owner_lock, NULL);
+#endif
 #if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
         c->capture_id = accepted_capture_id;
 #endif
@@ -6298,6 +6350,9 @@ static void *accept_main(void *unused)
                 ps5wl_gpu_trace_incomplete(capture, "gpu wire capture client worker admission failed");
             }
             atomic_store(&watch->active, false);
+#endif
+#ifdef PS5WL_GPUD
+            pthread_mutex_destroy(&c->virgl_owner_lock);
 #endif
             clients = c->next; close(fd); pthread_mutex_destroy(&c->mutex); free(c);
         } else pthread_detach(thread);
