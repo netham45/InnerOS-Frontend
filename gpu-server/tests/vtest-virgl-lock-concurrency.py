@@ -20,7 +20,7 @@ attachment to the dispatch buffer waits for its owning submit.
 Dropping an attachment that never acquired a native ref restores overlap.
 Separate imported files can overlap. Different VirGL IDs for one file
 share its lane, even if a guest binding outlives one of the IDs.
-Imported texture typing and refresh exclude only the same file backing.
+Imported texture typing, refresh and release exclude only the same file.
 Native fence submission retains shared writer ordering but not the registry.
 A whole-frame clear runs on the framebuffer owner, excluding shared readers.
 An unpublished HOST3D pin excludes reuse of its ID, not other rendering.
@@ -196,6 +196,29 @@ def check_import_refresh(path, log, server, other):
         if log.read_text().count(marker) != 2:
             raise RuntimeError('a later submit did not re-read the import')
     print('PASS import refresh overlaps unrelated rendering and preserves both exact frames')
+
+
+def check_import_release(path, log, server, other):
+    with context(path, 'slow-native-venus-release') as owner, \
+         context(path, 'alias-of-retiring-image') as peer, \
+         tempfile.TemporaryFile(dir=path.parent) as backing:
+        ident = 0x80000012
+        os.ftruncate(backing.fileno(), 4096)
+        import_shm(owner, ident, backing.fileno())
+        import_shm(peer, ident + 1, backing.fileno())
+        wait_timeline_point(owner, submit_timeline_point(owner, linear_import_type(ident)))
+        send(owner, 3, [ident])
+        send(owner, 10)
+        wait_for_marker(log, server, 'synthetic VirGL imported texture release held')
+        send(peer, 6, [0])
+        send(peer, 10)
+        wait_timeline_point(other, clear_red_frame(other, 9038))
+        read_red_frame(other, 9038)
+        if select.select([owner, peer], [], [], 0)[0]:
+            raise RuntimeError('a file alias passed the held import destructor')
+        receive(owner, 10, 0)
+        receive(peer, 10, 0)
+    print('PASS imported native release does not block unrelated rendering')
 
 
 def resource_args(ident):
@@ -806,6 +829,7 @@ def main(executable):
                         print('PASS disjoint imports overlap; aliased IDs and same-buffer peers wait')
                         check_retained_import(compute, alias_peer, alias_id, other, log, server)
                     check_import_refresh(work / 'vtest', log, server, other)
+                    check_import_release(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
                     check_framebuffer_clear(work / 'vtest', log, server, other)
                     check_query_pending_clear(work / 'vtest', log, server, other, query_gate)
