@@ -20,6 +20,7 @@ attachment to the dispatch buffer waits for its owning submit.
 Dropping an attachment that never acquired a native ref restores overlap.
 Separate imported files can overlap. Different VirGL IDs for one file
 share its lane, and a detached binding keeps the narrow path until freed.
+An imported texture refresh only blocks the same file backing.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +42,8 @@ IMPORT_RESOURCE = 0x100
 DISPATCH = [37 | (8 << 16), 1, 1, 1, 1, 1, 1, 0, 0,
             36 | (1 << 16), (1 << 14) - 1]  # LAUNCH_GRID, MEMORY_BARRIER
 
+RED = b'\xff\x00\x00\xff'
+GREEN = b'\x00\xff\x00\xff'
 
 def send(sock, command, words=()):
     sock.sendall(struct.pack('=II', len(words), command) +
@@ -104,10 +107,15 @@ def wait_timeline_point(sock, ident):
             raise RuntimeError('timeline point did not retire')
 
 
+def linear_import_type(ident):
+    # PIPE_RESOURCE_SET_TYPE: one linear 16x16 RGBA8 plane, stride 64.
+    return [49 | (10 << 16), ident, 67, 2, 16, 16, 0, 0, 0, 64, 0]
+
+
 def check_retained_import(compute, peer, ident, log):
     # One real 16x16 linear RGBA8 plane, then a surface and framebuffer
     # that keep the native pipe reference alive after the wire UNREF.
-    words = [49 | (10 << 16), ident, 67, 2, 16, 16, 0, 0, 0, 64, 0,
+    words = [*linear_import_type(ident),
              1 | (8 << 8) | (5 << 16), ident, ident, 67, 0, 0,
              5 | (3 << 16), 1, 0, ident]
     wait_timeline_point(peer, submit_timeline_point(peer, words))
@@ -127,6 +135,46 @@ def check_retained_import(compute, peer, ident, log):
     if log.read_text().count(marker) != before + 1:
         raise RuntimeError('released native binding kept the import lane narrow')
     print('PASS detached native binding retained the alias lane until final release')
+
+
+def check_import_refresh(path, log, server, other):
+    marker = 'synthetic guest Venus upload begin'
+    with context(path, 'slow-native-venus-upload') as copying, \
+         context(path, 'alias-of-uploading-image') as peer, \
+         tempfile.TemporaryFile(dir=path.parent) as backing, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        src, dst = 0x80000010, 9020
+        fd = backing.fileno()
+        os.ftruncate(fd, 4096)
+        if os.pwrite(fd, RED * 256, 0) != 1024:
+            raise RuntimeError('short import fixture write')
+        import_shm(copying, src, fd)
+        import_shm(peer, 0x80000011, fd)
+        send(copying, CREATE_GLOBAL, [dst, 2, 67, 2, 16, 16, 1, 1, 0, 0, 0])
+        if receive(copying, CREATE_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not allocate the import copy destination')
+        copy = [17 | (13 << 16), dst, 0, 0, 0, 0, src, 0, 0, 0, 0, 16, 16, 1]
+        job = pool.submit(submit_timeline_point, copying, [*linear_import_type(src), *copy, *copy])
+        wait_for_marker(log, server, marker)
+        send(peer, 6, [0])
+        send(peer, 10)
+        wait_timeline_point(other, clear_red_frame(other, 9021))
+        read_red_frame(other, 9021)
+        if job.done() or select.select([peer], [], [], 0)[0]:
+            raise RuntimeError('an aliased submit passed the held upload')
+        wait_timeline_point(copying, job.result(timeout=5))
+        receive(peer, 10, 0)
+        read_red_frame(copying, dst)
+        if log.read_text().count(marker) != 1:
+            raise RuntimeError('the same submit refreshed its import more than once')
+        if os.pwrite(fd, GREEN * 256, 0) != 1024:
+            raise RuntimeError('short import refresh fixture write')
+        wait_timeline_point(copying, submit_timeline_point(copying, copy))
+        request_red_frame(copying, dst)
+        receive_frame(copying, GREEN)
+        if log.read_text().count(marker) != 2:
+            raise RuntimeError('a later submit did not re-read the import')
+    print('PASS import refresh overlaps unrelated rendering and preserves both exact frames')
 
 
 def resource_args(ident):
@@ -275,7 +323,7 @@ def request_red_frame(sock, target):
     send(sock, 4, [target, 0, 64, 0, 0, 0, 0, 16, 16, 1, 1024])
 
 
-def receive_red_frame(sock):
+def receive_frame(sock, rgba=RED):
     with sock.makefile('rb', buffering=0) as stream:
         data = bytearray()
         while len(data) < 1024:
@@ -283,13 +331,13 @@ def receive_red_frame(sock):
             if not pixels:
                 raise RuntimeError('frame readback stopped before 1024 bytes')
             data.extend(pixels)
-    if data != b'\xff\x00\x00\xff' * 256:
-        raise RuntimeError('framebuffer clear produced the wrong pixels')
+    if data != rgba * 256:
+        raise RuntimeError('framebuffer readback produced the wrong pixels')
 
 
 def read_red_frame(sock, target):
     request_red_frame(sock, target)
-    receive_red_frame(sock)
+    receive_frame(sock)
 
 
 def timeline_wait_fd(sock, ident):
@@ -457,10 +505,10 @@ def main(executable):
                         read_red_frame(other, 9013)
                         if select.select([reading, joining, shared], [], [], 0)[0]:
                             raise RuntimeError('same-resource transfer or attach overtook the held transfer')
-                        receive_red_frame(reading)
+                        receive_frame(reading)
                         if receive(joining, ATTACH_GLOBAL, 1) != (0,):
                             raise RuntimeError('attachment did not resume after readback')
-                        receive_red_frame(shared)
+                        receive_frame(shared)
                         read_red_frame(joining, target)
                         print('PASS shared readback overlaps unrelated rendering; same-resource peers see the exact bytes')
                     with context(work / 'vtest', 'slow-native-dispatch') as compute, \
@@ -515,6 +563,7 @@ def main(executable):
                                 raise RuntimeError('a shared SSBO did not preserve compute output')
                         print('PASS disjoint imports overlap; aliased IDs and same-buffer peers wait')
                         check_retained_import(compute, alias_peer, alias_id, log)
+                    check_import_refresh(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
