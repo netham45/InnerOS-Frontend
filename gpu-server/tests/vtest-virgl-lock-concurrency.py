@@ -238,6 +238,27 @@ def main(executable):
                         if receive(other, ATTACH_GLOBAL, 1) != (0,):
                             raise RuntimeError('published generation could not be attached')
                         print('PASS unrelated allocation and same-ID exclusion during resource preparation')
+                    with context(work / 'vtest', 'slow-native-resource-release') as owner:
+                        ident = 9006
+                        send(owner, CREATE_GLOBAL, resource_args(ident))
+                        if receive(owner, CREATE_GLOBAL, 1) != (0,):
+                            raise RuntimeError('could not allocate the resource to retire')
+                        send(owner, 3, [ident])
+                        send(owner, 10)
+                        wait_for_marker(log, server, 'synthetic VirGL detached native storage held')
+                        send(other, CREATE_GLOBAL, resource_args(ident))
+                        if receive(other, CREATE_GLOBAL, 1) != (errno.EEXIST,):
+                            raise RuntimeError('detached generation was reused before native release')
+                        send(other, CREATE_GLOBAL, resource_args(ident + 1))
+                        if receive(other, CREATE_GLOBAL, 1) != (0,):
+                            raise RuntimeError('unrelated allocation was blocked by detached storage')
+                        if select.select([owner], [], [], 0)[0]:
+                            raise RuntimeError('native release completed before the independent allocation')
+                        receive(owner, 10, 0)
+                        send(other, CREATE_GLOBAL, resource_args(ident))
+                        if receive(other, CREATE_GLOBAL, 1) != (0,):
+                            raise RuntimeError('the retired ID remained reserved after native release')
+                        print('PASS unrelated allocation and ordered ID reuse during native teardown')
             except BaseException:
                 print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
                 raise
