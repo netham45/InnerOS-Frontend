@@ -32,6 +32,7 @@ Guest subcontext EGL allocation and destruction do not block another owner.
 Inline texture upload retains its backing while a different owner renders.
 A private HOST3D pin can retire on a helper only after owner idle proof.
 An unfenced batch gets its real retirement marker on the proof owner's lane.
+A shared backing proof borrows its producer, not an unrelated renderer.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -336,6 +337,51 @@ def check_native_proof_fence(path, log, server, other):
                 raise RuntimeError('native proof marker did not complete the close')
             time.sleep(.01)
     print('PASS owner proof fence blocks its close, not an unrelated render')
+
+
+def check_foreign_proof_fence(path, log, server, other):
+    with context(path, 'slow-native-proof-fence') as producer, \
+         context(path, 'shared-backing-proof') as requester:
+        send(requester, 15, [0x10a5])
+        if receive(requester, 15, 2) != (1, 1):
+            raise RuntimeError('shared backing retirement proof unavailable')
+        target = 9057
+        words = compute_store_words(producer, target)
+        send(requester, ATTACH_GLOBAL, [target])
+        if receive(requester, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not attach the producer buffer')
+        send(producer, 6, words)
+        send(producer, 0x109)
+        if receive(producer, 0x109, 1) != (0,):
+            raise RuntimeError('unfenced producer write failed')
+
+        def backing_result():
+            request = (2, target, 1, 0)  # BACKING with an unfenced foreign writer.
+            send(requester, 0x110, request)
+            result, *echo = receive(requester, 0x110, 5)
+            if tuple(echo) != request or result not in (0, 1):
+                raise RuntimeError('foreign backing proof refused')
+            return result
+
+        marker = 'synthetic guest native fence submit begin'
+        count = log.read_text().count(marker)
+        if backing_result() != 1:
+            raise RuntimeError('foreign writer was not covered by a native point')
+        wait_for_marker(log, server, marker, count=count + 1)
+        wait_timeline_point(other, clear_red_frame(other, 9058))
+        read_red_frame(other, 9058)
+        if backing_result() != 1:
+            raise RuntimeError('unrelated render waited for a foreign producer marker')
+        deadline = time.monotonic() + 5
+        while backing_result():
+            if time.monotonic() >= deadline:
+                raise RuntimeError('foreign writer proof did not complete')
+            time.sleep(.01)
+        send(requester, 4, [target, 0, 4, 0, 0, 0, 0, 4, 1, 1, 4])
+        with requester.makefile('rb') as stream:
+            if stream.read(4) != struct.pack('=I', 16909060):
+                raise RuntimeError('foreign writer bytes were not visible at backing proof')
+    print('PASS a foreign writer marker blocks its backing proof, not unrelated rendering')
 
 
 def check_first_context_transition(path, log, server):
@@ -1009,6 +1055,7 @@ def main(executable):
                     check_import_release(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
                     check_native_proof_fence(work / 'vtest', log, server, other)
+                    check_foreign_proof_fence(work / 'vtest', log, server, other)
                     check_framebuffer_clear(work / 'vtest', log, server, other)
                     check_query_pending_clear(work / 'vtest', log, server, other, query_gate)
                     check_retained_framebuffer(work / 'vtest', log, server, other)

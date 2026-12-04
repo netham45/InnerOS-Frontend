@@ -1026,8 +1026,9 @@ Two proof workers share one request record per connection. A worker takes the
 connection owner before checking its native fence, attached and retained
 bindings, compositor sample/reaper references and mapping token. It does not
 hold the registry across an admitted owner marker, helper destruction or a
-negotiated provider UNMAP. A foreign producer marker and a legacy release
-without that ownership proof still use the guarded path. `PENDING` releases
+negotiated provider UNMAP. A foreign marker first obtains the producer's
+stream lease without waiting under either lock. Legacy release without
+ownership proof still uses the guarded path. `PENDING` releases
 the core's wire slot, not its ID. EOF is not a release certificate. Unresolved
 work or failed UNMAP prevents reuse; HALT can reap quarantined mappings only
 with a separate release proof.
