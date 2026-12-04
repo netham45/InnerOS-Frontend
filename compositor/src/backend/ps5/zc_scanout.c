@@ -324,7 +324,11 @@ void ps5_zc_scanout_guest_commit(struct ps5_zc_scanout *owner,
         if (owner->active && !owner->active->failed)
             wlr_scene_node_set_enabled(&guest_scene->node, false);
     }
-    if (!(state->committed & WLR_SURFACE_STATE_BUFFER) || !state->buffer)
+    /* wlroots may upload damage into an existing texture and clear the
+     * transient current.buffer before emitting the commit signal. The
+     * applied buffer size survives that path and is zero on a detach. */
+    if (!(state->committed & WLR_SURFACE_STATE_BUFFER) ||
+            !wlr_surface_state_has_buffer(state))
         return;
     if (owner->active) {
         struct ps5_zc_image *image = owner->active;
