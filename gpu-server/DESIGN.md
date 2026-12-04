@@ -101,9 +101,11 @@ at research time. The research did not edit that shared Mesa tree.
   stream. vkr maps an imported SHM resource at the host-pointer alignment and imports it with
   `VkImportMemoryHostPointerInfoEXT`; an import is never exported again. Test: `tests/vtest-import.py`
   (`--standin` runs the same wire contract against virglrenderer's `virgl_test_server --no-fork --multi-clients` with
-  the stand-in's `0008` patch). `ps5wl_gpud_wait_resource_idle(fd, timeout_ms)` is the compositor's side of the
-  ordering (S2): it resolves the descriptor to the connections holding that object by `(st_dev, st_ino)` and waits
-  for the fences they had submitted before the call.
+  the stand-in's `0008` patch). The compositor uses the versioned
+  `ps5wl_gpud_resource_ready_v1` watch rather than waiting in Wayland dispatch.
+  gpud resolves the descriptor to its backing by `(st_dev, st_ino)` and
+  snapshots the relevant writer fences. The watch's fd wakes the event loop
+  on readiness or failure; neither grants access before the snapshot retires.
 - `V:vtest/vtest_protocol.h:179-191` defines `GUEST=1`, `HOST3D=2`,
   `HOST3D_GUEST=3`; `MAPPABLE=1<<0`, `SHAREABLE=1<<1`, `CROSS_DEVICE=1<<2`.
 - `M:src/virtio/vulkan/vn_renderer_vtest.c:691-725` maps Vulkan host-visible
@@ -779,12 +781,13 @@ through its separate host-pointer path. Upstream `virgl_test_server` sets
 storage cap even with this patch. A native VM stand-in validating the PS5
 path must omit that flag without weakening vrend's guard.
 
-On PS5, the virgl renderer's blocking GLsync completion thread uses a
-nonblocking pipe rather than unavailable eventfd to wake the gpud socket
-thread. The latter invokes `virgl_renderer_poll()` on its read-FD event,
-or after a **sleeping** 20 ms timeout only while fences remain outstanding
-in case a wake is lost. Monotonic `sync-wait-return` and `fence-retire`
-records identify a fence's GPU signal-to-guest-notification latency.
+The native GLsync worker waits on GPU fences and wakes gpud over a nonblocking
+pipe. Ready guest timelines with no blocked prefix can publish without the
+renderer registry. A query-bearing fence records its query watermark and
+wakes only that context's owner; result bytes are published before its fence.
+Ctx0 export fences retain their EGL path. The socket poller's sleeping retry
+is 20 ms while fences remain outstanding. `sync-wait-return` and `fence-retire`
+records identify the GPU signal-to-guest-notification latency.
 Guest `vkcube-wayland` first-present diagnostics are confined to the
 separate benchmark image: an explicit Vulkan layer logs create/acquire/
 submit/present entry and exit; RADV-PS5 logs the export's actual pending
@@ -1461,40 +1464,29 @@ one in 64 deferred heads (seal to publication). This does not show FPS
 gain. Do not mix phase attribution with lane mode: sampled op timings can
 cover staging, and the ring thread clock excludes worker CPU.
 
-## Unlocked shader compile/link in vrend
+## VirGL execution and backing ownership
 
-Patch 0056 drops gpud's fair renderer lock during GL shader compile/link on a private share-group context, allowing other
-clients to proceed. The calling client still waits synchronously for its shader or link. The Overview measurements in
-the GPU profile show that its own request can spend 130–145 ms in repeated links/draws even with this lock released.
-
-TGSI-to-GLSL translation and vrend object/state changes still require the renderer lock. The hooked `glCompileShader` and
-`glLinkProgram` calls can run without it; Mesa's parallel shader compile support does not make GLSL link itself asynchronous.
-In the v0.1.107 capture, native `glDraw` (including lazy Zink pipeline work) and query-result calls had no unlock scope.
-The reported VirGL command wall time includes both locked and unlocked children, so a long `LINK_SHADER` span is not proof
-that every microsecond of the batch held the lock.
-
-Why releasing is possible: `virgl_begin()` = `gpud_fair_lock` + `virgl_renderer_force_ctx_0()`, and `force_ctx_0` zeroes `vrend_state.current_ctx`
-and `current_hw_ctx` before switching to ctx0, so no vrend state is carried between locked sections. The calling context (one client, one worker
-thread) is the only user of the shader/program being compiled; shader and program names live in the share group, so another GL context may build them.
-
-Implementation:
-1. Patch 0056 adds `virgl_renderer_set_blocking_hooks(release, reacquire, cookie)`. On compile/link, vrend takes a
-   surfaceless share-group context from a bounded pool, releases gpud's fair renderer lock, performs the GL calls
-   (including compile/link status queries), retakes the lock, and restores the caller's subcontext. The pool is drained
-   when the renderer stops.
-2. The private GL context is necessary because another worker may switch to the calling client's ordinary context
-   while the lock is free; EGL cannot make that same context current on both threads. Shader/program objects belong
-   to the calling client, whose worker cannot destroy them until its own submit finishes. Program-local link inputs
-   (`glBindAttribLocation`, `glBindFragDataLocation`, separable flag, attached shaders) are set before the span.
-3. gpud arms the hooks only around the submitting worker's `virgl_renderer_submit_cmd` and retakes the fair lock
-   before vrend resumes. Other clients can submit while that client is compiling; the compiling client still waits.
-4. The submitting worker can also release the lock around context-local native `glDraw*` and query-result reads, keeping
-   its existing GL context current on the submit thread. A client with queued query results keeps the lock for both kinds
-   of span: the fence poller must be able to bind that client's context and check its queries before retiring fences.
-   On reacquisition the submit thread restores vrend's current-context bookkeeping before touching renderer state.
-
-The lock release does not solve a process-wide DSO allocator stall, the caller's own first-link latency, or TGSI
-translation performed under the renderer lock.
+- Each vtest stream owns its guest context and renderer object tables. EGL
+  current-context bookkeeping is thread-local. The registry publishes IDs
+  and attachments, owns lifecycle and ctx0, and still protects decoder
+  metadata and native fallback paths that cannot prove their access sets.
+  Caps are immutable after initialization. Shader compile/link (0056) uses a
+  bounded share-group helper while the submitting context keeps its references;
+  shader translation and audited draw/dispatch/clear work use the guest owner.
+- A submit conservatively claims all its live shared and inherited references
+  before entering an audited span. A native binding can outlive an UNREF;
+  its reservations follow the old generation, not whichever resource later
+  receives the same wire ID. Venus SHM aliases share their file-identity
+  reservation across IDs. External interop, pinned and unresolved mapped
+  storage retain the serialized fallback until their dependencies are proven.
+- Resource preparation reserves its generation before touching GL, and
+  exports/standalone transfers hold a backing reservation across native use.
+  Release cannot race the same backing; detached GL storage is destroyed on a
+  helper, and RAMMAP keeps its token until provider UNMAP succeeds. Failed
+  unmaps and unproved writers never authorize reuse of guest pages.
+- Venus bridge context I/O has its own framing lock. The control socket
+  serializes create/destroy frames; the registry only tracks publication and
+  lifetime pins. Callbacks and waits are not run while the registry is held.
 
 ### Persistent graphics-program binaries
 

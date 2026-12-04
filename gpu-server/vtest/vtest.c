@@ -3823,7 +3823,9 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
     if (!c->virgl_ctx || id < 0x80000000u || !size || size > SIZE_MAX ||
         c->resources >= RESOURCE_LIMIT)
         return EINVAL;
-    virgl_begin();
+    /* This publishes an fd wrapper. SET_TYPE on the guest lane creates
+     * any GL storage later; even this function's rollback has none. */
+    gpud_fair_lock(&virgl_lock);
     uint32_t status = EEXIST;
     struct virgl_venus_alias *alias = NULL;
     if (virgl_owned(c, id))
@@ -3838,7 +3840,7 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
     status = ENOMEM;
     if (!alias) goto out;
     while (alias->owner)
-        virgl_wait_for_native_access(&alias->waiters, VIRGL_CTX0);
+        virgl_wait_for_native_access(&alias->waiters, VIRGL_REGISTRY);
     res = util_hash_table_get(virgl_resources, virgl_key(id));
     if (generation && (!res || res->serial != generation)) {
         status = ENOENT;
@@ -3882,9 +3884,9 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
     }
 out:
     virgl_venus_alias_put(alias);
+    gpud_fair_unlock(&virgl_lock);
     sync_trace("virgl venus-shm import name=%s ctx=%u id=%u size=%llu status=%u",
                c->name, c->virgl_ctx, id, (unsigned long long)size, status);
-    virgl_end();
     return status;
 }
 #if PS5WL_GPUD_HOST3D
@@ -6748,11 +6750,9 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
     virgl_proof_disown(c);
     size_t backing_live = 0, backing_total = 0;
-    /* Only a connection with a virgl context has anything to count; virgl_begin() binds the vrend context, which a host
-     * gpud has not created yet when a probe connected and left before the first real client (assertion "Failed to switch
-     * GL context" killed the server). */
+    /* Exit census reads registry metadata, not EGL state. */
     if (c->virgl_ctx) {
-    virgl_begin();
+    gpud_fair_lock(&virgl_lock);
     for (struct virgl_ref *ref = c->virgl_refs; ref; ref = ref->next)
         if (ref->resource->backing_attached) {
 #ifdef PS5WL_PS5
@@ -6762,7 +6762,7 @@ static void *client_main(void *opaque)
 #endif
         }
     backing_total = virgl_backing_bytes;
-    virgl_end();
+    gpud_fair_unlock(&virgl_lock);
     }
 #ifdef PS5WL_PS5
     if (backing_live) record_exit = true;
