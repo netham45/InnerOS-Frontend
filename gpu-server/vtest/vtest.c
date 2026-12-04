@@ -799,7 +799,7 @@ static atomic_bool virgl_rammap_quiescing;
 static struct virgl_resource *virgl_inplace_head;
 static size_t virgl_inplace_partial_bytes;
 static unsigned virgl_rammap_inflight; /* admitted provider calls; HALT must drain them */
-static unsigned virgl_decodes_inflight; /* native submit spans may lend virgl_lock */
+static unsigned virgl_decodes_inflight; /* includes producer fence spans while the registry is lent */
 #define VIRGL_INPLACE_MAX_RUNS 32768u /* equal core GPU_BACKING_MAX and PS5WL_RAMMAP_MAX_RUNS */
 #define VIRGL_INPLACE_PARTIAL_MAX (16u * 1024u * 1024u)
 #endif
@@ -2885,6 +2885,38 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
     virgl_decodes_inflight--;
 #endif
     return rc;
+}
+
+/* Only a new fence issued by the connection owner may lend the registry.
+ * Keep deferred prefixes and foreign proof markers on their old path: a
+ * second context must see every deferred glFlush before it can read. */
+static int virgl_issue_owner_fence(struct client *c, uint64_t fence)
+{
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+    if (!atomic_load(&c->deferred_fence) && !virgl_shared_blocker(c)
+#ifdef PS5WL_GPUD_INPLACE
+        && !atomic_load(&virgl_rammap_quiescing)
+#endif
+    ) {
+#ifdef PS5WL_GPUD_INPLACE
+        virgl_decodes_inflight++;
+#endif
+        c->virgl_submitting = true;
+        virgl_submit_widen = virgl_claim_shared(c, false);
+        virgl_unlock_armed = true;
+        const int rc = virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
+        virgl_unlock_armed = false;
+        virgl_submit_widen = false;
+        c->virgl_submitting = false;
+        virgl_release_shared(c);
+        virgl_signal_native_waiters(&c->virgl_submit_waiters);
+#ifdef PS5WL_GPUD_INPLACE
+        virgl_decodes_inflight--;
+#endif
+        return rc;
+    }
+#endif
+    return virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
 }
 
 /* The caller owns the connection and holds virgl_lock. Mark this context
@@ -5218,7 +5250,7 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
                     uint64_t fence_t0 = b[2] ? __builtin_ia32_rdtsc() : 0;
 #endif
-                    ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
+                    ok = !virgl_issue_owner_fence(c, pending->fence);
                     if (ok) atomic_store(&c->deferred_fence, 0);
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
                     if (fence_t0)
