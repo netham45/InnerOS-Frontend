@@ -1,0 +1,47 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -12419,11 +12419,18 @@
+ 
+ }
+ 
++/* Only the fallback shader cache and its context need this lane. Owners
++ * release the renderer before waiting for it and unlock it before
++ * reacquiring the registry. Renderer shutdown has already joined them. */
++static pthread_mutex_t vrend_blitter_lock = PTHREAD_MUTEX_INITIALIZER;
++
+ static void vrend_renderer_blit_int(struct vrend_context *ctx,
+                                     struct vrend_resource *src_res,
+                                     struct vrend_resource *dst_res,
+                                     const struct pipe_blit_info *info)
+ {
++   /* GLES may allocate an intermediate depth/stencil texture here. */
++   struct vrend_context *native = vrend_state.use_gles ? NULL : vrend_exclusive_native_begin(ctx);
+    struct vrend_blit_info blit_info = {
+       .b = *info,
+       .src_view = src_res->gl_id,
+@@ -12451,8 +12458,17 @@
+       blit_info.has_texture_srgb_decode = has_feature(feat_srgb_write_control);
+ 
+       VREND_DEBUG(dbg_blit, ctx, "BLIT_INT: use GL fallback\n");
++      pthread_mutex_lock(&vrend_blitter_lock);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++      if (native && !strcmp(ctx->debug_name, "slow-native-shader-blit")) {
++         const struct timespec delay = { .tv_sec = 2 };
++         virgl_warn("synthetic guest native shader blit begin\n");
++         thrd_sleep(&delay, NULL);
++      }
++#endif
+       vrend_renderer_blit_gl(ctx, src_res, dst_res, &blit_info);
+       vrend_sync_make_current(ctx->sub->gl_context);
++      pthread_mutex_unlock(&vrend_blitter_lock);
+    }
+ 
+    if (blit_info.src_view != src_res->gl_id)
+@@ -12460,6 +12476,7 @@
+ 
+    if (blit_info.dst_view != dst_res->gl_id)
+       glDeleteTextures(1, &blit_info.dst_view);
++   vrend_native_end(native);
+ }
+ 
+ void vrend_renderer_blit(struct vrend_context *ctx,
