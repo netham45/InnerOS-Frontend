@@ -3,6 +3,7 @@
 #include "ps5wl_gpud.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,10 +81,87 @@ static void seek_reply(struct encoder *e) { command(e, 179, false); u64(e, 0); }
 static void result_ok(unsigned char *reply, uint32_t op)
 { CHECK(load32(reply) == op && load32(reply + 4) == 0); }
 
+#ifdef PS5WL_GPUD_TEST_RENDER_CLOSE
+static atomic_uint *init_test_context(struct gpud_wire *ctx)
+{
+    int fd = memfd_create("render-close-timelines", 0);
+    CHECK(fd >= 0 && ftruncate(fd, PAGE_BYTES) == 0);
+    atomic_uint *timeline = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(timeline != MAP_FAILED);
+    struct render_context_op_init_request init = {
+        .header.op = RENDER_CONTEXT_OP_INIT, .flags = 4, .shmem_size = PAGE_BYTES,
+    };
+    CHECK(gpud_wire_send(ctx, &init, sizeof(init), &fd, 1));
+    close(fd);
+    return timeline;
+}
+
+static void check_control_close_lane(struct gpud_wire *client, int gate)
+{
+    struct render_client_op_create_context_request create = {
+        .header.op = RENDER_CLIENT_OP_CREATE_CONTEXT,
+        .ctx_id = 18, .ctx_name = "render-close-gated",
+    };
+    struct render_client_op_create_context_reply created;
+    int fds[GPUD_RENDER_MAX_FDS];
+    unsigned count;
+    send_plain(client, &create, sizeof(create));
+    CHECK(gpud_wire_recv(client, &created, sizeof(created), fds, &count) == sizeof(created));
+    CHECK(created.ok && count == 1);
+    struct gpud_wire old = { .fd = fds[0], .stream = client->stream };
+    atomic_uint *timeline = init_test_context(&old);
+    fence(&old, timeline, 0, 1);
+    struct render_client_op_destroy_context_request destroy = {
+        .header.op = RENDER_CLIENT_OP_DESTROY_CONTEXT, .ctx_id = create.ctx_id,
+    };
+    send_plain(client, &destroy, sizeof(destroy));
+    strcpy(create.ctx_name, "render-close-replacement");
+    send_plain(client, &create, sizeof(create));
+    struct pollfd ready = { .fd = client->fd, .events = POLLIN };
+    CHECK(poll(&ready, 1, 1500) == 1 && (ready.revents & POLLIN));
+    CHECK(gpud_wire_recv(client, &created, sizeof(created), fds, &count) == sizeof(created));
+    CHECK(created.ok && count == 1);
+    char byte;
+    CHECK(recv(old.fd, &byte, 1, MSG_DONTWAIT) == 0);
+    struct gpud_wire next = { .fd = fds[0], .stream = client->stream };
+    atomic_uint *replacement = init_test_context(&next);
+    fence(&next, replacement, 0, 2);
+
+    struct render_client_op_reset_request reset = { .header.op = RENDER_CLIENT_OP_RESET };
+    struct gpud_render_capset_request caps = { .op = GPUD_RENDER_GET_CAPSET, .capset_id = 4 };
+    send_plain(client, &reset, sizeof(reset));
+    send_plain(client, &caps, sizeof(caps));
+    CHECK(poll(&ready, 1, 100) == 0); /* RESET still drains closing generations. */
+    CHECK(write(gate, "\1", 1) == 1);
+    CHECK(poll(&ready, 1, 1500) == 1 && (ready.revents & POLLIN));
+    unsigned char cap_data[4096];
+    CHECK(gpud_wire_recv(client, cap_data, sizeof(cap_data), fds, &count) >
+          (ssize_t)sizeof(struct gpud_render_capset_reply) && !count);
+    close(next.fd);
+    munmap(replacement, PAGE_BYTES);
+    close(old.fd);
+    munmap(timeline, PAGE_BYTES);
+    puts("PASS closing Venus generation does not block replacement control frame");
+}
+#endif
+
 int main(int argc, char **argv)
 {
-    CHECK(argc == 2 && (!strcmp(argv[1], "stream") || !strcmp(argv[1], "seqpacket")));
+    bool close_lane = false;
+#ifdef PS5WL_GPUD_TEST_RENDER_CLOSE
+    close_lane = argc == 3 && !strcmp(argv[2], "--close-lane");
+#endif
+    CHECK((argc == 2 || close_lane) && (!strcmp(argv[1], "stream") || !strcmp(argv[1], "seqpacket")));
     CHECK(setenv("PS5WL_RENDER_TRANSPORT", argv[1], 1) == 0);
+#ifdef PS5WL_GPUD_TEST_RENDER_CLOSE
+    int gate[2];
+    if (close_lane) {
+        char gate_fd[24];
+        CHECK(pipe(gate) == 0);
+        snprintf(gate_fd, sizeof(gate_fd), "%d", gate[0]);
+        CHECK(setenv("GPUD_HOST_TEST_RENDER_CLOSE_GATE", gate_fd, 1) == 0);
+    }
+#endif
     char dir[] = "/tmp/ps5wl-render-XXXXXX";
     CHECK(mkdtemp(dir));
     char render_path[108], vtest_path[108];
@@ -108,6 +186,16 @@ int main(int argc, char **argv)
     struct gpud_render_capset_reply cap_reply;
     memcpy(&cap_reply, cap_data, sizeof(cap_reply));
     CHECK(cap_reply.capset_id == 4 && cap_reply.version == 0 && cap_reply.size == cap_size - sizeof(cap_reply));
+#ifdef PS5WL_GPUD_TEST_RENDER_CLOSE
+    if (close_lane) {
+        check_control_close_lane(&client, gate[1]);
+        close(client.fd);
+        CHECK(ps5wl_gpud_stop(5000) == 0);
+        close(gate[0]); close(gate[1]);
+        CHECK(rmdir(dir) == 0);
+        return 0;
+    }
+#endif
     struct render_client_op_create_context_request create = {
         .header.op = RENDER_CLIENT_OP_CREATE_CONTEXT, .ctx_id = 17, .ctx_name = "render-host-test",
     };
