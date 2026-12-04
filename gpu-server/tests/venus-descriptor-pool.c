@@ -18,16 +18,6 @@ static bool refuse_other;
 static atomic_uint updates;
 static VkDescriptorSet expected[2];
 
-static uint32_t hash_id(const void *key)
-{
-    return (uint32_t)*(const vkr_object_id *)key;
-}
-
-static bool eq_id(const void *a, const void *b)
-{
-    return *(const vkr_object_id *)a == *(const vkr_object_id *)b;
-}
-
 static VKAPI_ATTR VkResult VKAPI_CALL fake_alloc(VkDevice dev,
         const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *sets)
 {
@@ -168,8 +158,8 @@ static void test_descriptor_lanes(struct vkr_context *ctx, struct vkr_device *de
 int main(void)
 {
     struct vkr_context ctx = {0};
-    ctx.object_table = _mesa_hash_table_create(NULL, hash_id, eq_id);
-    assert(ctx.object_table && mtx_init(&ctx.object_mutex, mtx_plain) == thrd_success);
+    assert(vkr_object_table_init(&ctx.object_table));
+    assert(mtx_init(&ctx.object_mutex, mtx_plain) == thrd_success);
     assert(vkr_cs_decoder_init(&ctx.decoder, &ctx) == thrd_success);
     ctx.dispatch.data = &ctx;
     ctx.dispatch.decoder = (struct vn_cs_decoder *)&ctx.decoder;
@@ -200,18 +190,18 @@ int main(void)
     }
     reset_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     assert(reset(&ctx, &dev, &pool) == reset_result);
-    assert(_mesa_hash_table_num_entries(ctx.object_table) == SETS);
+    assert(ctx.object_table.count == SETS);
     reset_result = VK_SUCCESS;
     metrics->sample_batch = true;
     assert(reset(&ctx, &dev, &pool) == VK_SUCCESS);
     assert(metrics->cost[VENUS_DESCRIPTOR_UNPUBLISH].wall.count == 1);
-    assert(!_mesa_hash_table_num_entries(ctx.object_table));
+    assert(!ctx.object_table.count);
     assert(pool.cached_count == VKR_DESCRIPTOR_SET_CACHE);
 
     struct vkr_descriptor_set *cached = pool.cached;
     alloc_result = VK_ERROR_OUT_OF_POOL_MEMORY;
     assert(allocate(&ctx, &dev, &pool, 1, ids, VK_NULL_HANDLE) == alloc_result);
-    assert(!ids[0] && pool.cached == cached && !_mesa_hash_table_num_entries(ctx.object_table));
+    assert(!ids[0] && pool.cached == cached && !ctx.object_table.count);
     alloc_result = VK_SUCCESS;
     ids[0] = (VkDescriptorSet)(uintptr_t)31;
     assert(allocate(&ctx, &dev, &pool, 1, ids, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -226,16 +216,16 @@ int main(void)
     assert(metrics->cost[VENUS_DESCRIPTOR_ALLOC_TOTAL].wall.count == 3);
     vkr_descriptor_pool_release(&ctx, &pool);
     assert(!pool.cached_count && !pool.cached && list_is_empty(&pool.descriptor_sets));
-    assert(!_mesa_hash_table_num_entries(ctx.object_table));
+    assert(!ctx.object_table.count);
     venus_ring_metrics = NULL;
     atomic_store(&ctx.cs_fatal_error, false);
     test_descriptor_lanes(&ctx, &dev, &pool);
     vkr_descriptor_pool_release(&ctx, &pool);
-    assert(!_mesa_hash_table_num_entries(ctx.object_table));
+    assert(!ctx.object_table.count);
     free(metrics);
     vkr_cs_decoder_fini(&ctx.decoder);
     mtx_destroy(&ctx.object_mutex);
-    _mesa_hash_table_destroy(ctx.object_table, NULL);
+    vkr_object_table_fini(&ctx.object_table, NULL);
     puts("venus-descriptor-pool: publication, reset/cache, null rollback and timing passed");
     return 0;
 }

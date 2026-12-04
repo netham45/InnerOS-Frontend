@@ -183,6 +183,9 @@ if not meson.is_cross_build()
   test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
     'tests/venus-descriptor-pool.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))
+  venus_object_table = executable('venus-object-table-test', 'tests/venus-object-table.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
+  test('venus-object-table', venus_object_table)
   test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
   if host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64'

@@ -201,8 +201,54 @@ static VKAPI_ATTR void VKAPI_CALL fake_destroy(VkDevice dev, VkCommandPool pool,
     pthread_mutex_unlock(&native_trace->mutex);
 }
 
-static uint32_t hash_id(const void *key) { return (uint32_t)*(const uint64_t *)key; }
-static bool eq_id(const void *a, const void *b) { return *(const uint64_t *)a == *(const uint64_t *)b; }
+enum { SEQNO_ROUNDS = 4096 };
+static const uint32_t seqno_start = UINT32_MAX - SEQNO_ROUNDS;
+
+struct seqno_race {
+    struct vkr_context ctx;
+    struct vkr_ring ring;
+    atomic_uint acknowledged;
+    uint32_t payload;
+};
+
+static int race_waiter(void *data)
+{
+    struct seqno_race *r = data;
+    for (unsigned i = 1; i <= SEQNO_ROUNDS; i++) {
+        assert(vkr_context_wait_ring_seqno(&r->ctx, &r->ring, seqno_start + 4 * i));
+        assert(r->payload == i);
+        atomic_store_explicit(&r->acknowledged, i, memory_order_release);
+    }
+    return 0;
+}
+
+static void test_seqno_registration(void)
+{
+    atomic_uint head = seqno_start;
+    struct seqno_race r = { .ring = { .id = 1, .control.head = &head } };
+    assert(mtx_init(&r.ctx.wait_ring.mutex, mtx_plain) == thrd_success);
+    assert(cnd_init(&r.ctx.wait_ring.cond) == thrd_success);
+    thrd_t waiter;
+    assert(thrd_create(&waiter, race_waiter, &r) == thrd_success);
+    for (unsigned i = 1; i <= SEQNO_ROUNDS; i++) {
+        while (atomic_load_explicit(&r.acknowledged, memory_order_acquire) != i - 1)
+            thrd_yield();
+        /* Alternate a known active waiter with a registration/publication race.
+         * The intermediate head never satisfies the wait, including at wrap.
+         */
+        if (i & 1)
+            while (!atomic_load_explicit(&r.ctx.wait_ring.active, memory_order_acquire))
+                thrd_yield();
+        vkr_context_publish_ring_head(&r.ctx, &r.ring, seqno_start + 4 * i - 2);
+        r.payload = i;
+        vkr_context_publish_ring_head(&r.ctx, &r.ring, seqno_start + 4 * i);
+    }
+    int result;
+    assert(thrd_join(waiter, &result) == thrd_success && !result);
+    assert(r.acknowledged == SEQNO_ROUNDS && !r.ctx.wait_ring.active);
+    cnd_destroy(&r.ctx.wait_ring.cond);
+    mtx_destroy(&r.ctx.wait_ring.mutex);
+}
 
 struct stop_arg { struct vkr_ring *ring; atomic_bool done; };
 static void *stop_ring(void *data)
@@ -239,9 +285,9 @@ static void test_ring(bool stop)
     assert(mtx_init(&c.wait_ring.mutex, mtx_plain) == thrd_success);
     assert(cnd_init(&c.wait_ring.cond) == thrd_success);
     list_inithead(&c.rings);
-    c.object_table = _mesa_hash_table_create(NULL, hash_id, eq_id);
+    assert(vkr_object_table_init(&c.object_table));
     c.resource_table = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
-    assert(c.object_table && c.resource_table);
+    assert(c.resource_table);
     assert(vkr_cs_decoder_init(&c.decoder, &c) == thrd_success);
     c.dispatch.data = &c;
     c.dispatch.decoder = (struct vn_cs_decoder *)&c.decoder;
@@ -374,7 +420,7 @@ static void test_ring(bool stop)
     vkr_cs_decoder_fini(&ring->decoder);
     vkr_ring_destroy(ring);
     _mesa_hash_table_destroy(c.resource_table, NULL);
-    _mesa_hash_table_destroy(c.object_table, NULL);
+    vkr_object_table_fini(&c.object_table, NULL);
     free(pools[0]);
     free(buf[0]);
     if (stop) {
@@ -399,8 +445,9 @@ int main(void)
     test_parallel(VENUS_LANE_DESCRIPTOR, false);
     test_parallel(VENUS_LANE_DESCRIPTOR, true);
     test_namespace_and_capacity();
+    test_seqno_registration();
     test_ring(false);
     test_ring(true);
-    puts("venus-lanes: two-pool overlap, same-pool FIFO, wrap, fatal and bounded drain passed");
+    puts("venus-lanes: two-pool overlap, same-pool FIFO, seqno wake/wrap, fatal and bounded drain passed");
     return 0;
 }

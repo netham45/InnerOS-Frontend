@@ -1418,6 +1418,17 @@ calls from execution and compare with the reported decoder CPU/wall ratio.
 `sampled_ops` counts and inclusive spans describe only timed batches, not
 all work; compare their distributions rather than adding them to batch time.
 
+Renderer object IDs use an open-addressed numeric table under the existing
+context object mutex. IDs from recent Mesa are sequential; the index uses the
+high bits of a multiplicative hash so it also handles aligned IDs from older
+clients. Slots carry their keys directly. Pool reset leaves no tombstones,
+and descriptor allocation checks and inserts each ID with one probe sequence.
+The virtqueue's ring-seqno wait still uses the existing condition variable.
+The renderer skips its mutex when no waiter is registered; the paired
+sequentially consistent head publication and waiter registration close the
+race with an arriving waiter. Head and replies become visible at the same
+dispatch or lane-commit points as before.
+
 Descriptor allocation uses the existing decoder arena for native handles and
 wrapper pointers, then publishes the entire result under one table lock.
 Successful pool reset unpublishes the set IDs before recycling a bounded 32
