@@ -28,6 +28,7 @@ A retained framebuffer binding reserves its old storage, not a reused wire ID.
 A framebuffer clear can overlap while its earlier query is unpublished.
 A native texture copy retains both operands while unrelated rendering proceeds.
 The fallback shader blitter has its own lane, independent of a regular clear.
+Guest subcontext EGL allocation and destruction do not block another owner.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -325,6 +326,25 @@ def check_first_context_transition(path, log, server):
                 if not select.select([older], [], [], 0)[0] or older.read(1) != b'\x01':
                     raise RuntimeError('deferred predecessor fence did not retire')
     print('PASS second-context publication did not bind an active deferred-fence owner')
+
+
+def check_subcontext_lane(path, log, server, other):
+    with context(path, 'slow-native-subcontext') as owner:
+        for op, mode, target in ((29, 'create', 9044), (30, 'destroy', 9045)):
+            send(owner, 6, [op | (1 << 16), 7])
+            send(owner, 10)
+            wait_for_marker(log, server, f'synthetic guest GL subcontext {mode} begin')
+            wait_timeline_point(other, clear_red_frame(other, target))
+            read_red_frame(other, target)
+            if select.select([owner], [], [], 0)[0]:
+                raise RuntimeError(f'guest subcontext {mode} did not stay on its own lane')
+            receive(owner, 10, 0)
+            send(owner, 0x109)
+            if receive(owner, 0x109, 1) != (0,):
+                raise RuntimeError(f'guest subcontext {mode} failed')
+            wait_timeline_point(owner, clear_red_frame(owner, target + 2))
+            read_red_frame(owner, target + 2)
+    print('PASS unrelated rendering during real subcontext create and destroy')
 
 
 def check_unbound_shared_detach(path, log, server):
@@ -773,6 +793,7 @@ def main(executable):
                         if closing.recv(1) != b'':
                             raise RuntimeError('closing context sent unexpected data')
                         print('PASS independent GL render and fence during native context destruction')
+                    check_subcontext_lane(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-native-shader-translate') as compiling:
                         submit_vertex_shader(compiling)
                         wait_for_marker(log, server, 'synthetic guest GLSL translation begin')
