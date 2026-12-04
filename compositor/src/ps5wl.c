@@ -1745,6 +1745,11 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 #endif
 	/* Called when a new surface state is committed. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
+#if defined(PS5WL_PS5) && defined(PS5WL_GUEST_WINDOW)
+	if (toplevel->server->session != NULL && is_core_toplevel(toplevel))
+		ps5_zc_scanout_guest_commit(toplevel->server->zc_scanout, toplevel->scene_tree,
+			&toplevel->xdg_toplevel->base->surface->current);
+#endif
 
 	if (toplevel->xdg_toplevel->base->initial_commit) {
 #ifdef PS5WL_PS5
@@ -1761,9 +1766,9 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		wlr_log(WLR_INFO, "xdg toplevel initial commit app_id=%s",
 			toplevel->xdg_toplevel->app_id ? toplevel->xdg_toplevel->app_id : "(unset)");
 #ifdef PS5WL_GUEST_WINDOW
-		/* The guest's presentation is zero-copy (ps5_zc_scanout images go to the output directly): its wl_surface
-		 * never commits a wl_buffer, so wlroots never maps it, and a mapped toplevel is what gave the guest its
-		 * keyboard and pointer focus. The guest window is a session fact, not a buffer fact: adopt it now. */
+		/* A guest using only zero-copy images doesn't attach a wl_buffer to
+		 * this surface, so wlroots won't map it to give it focus. The guest
+		 * window belongs to the session even without a wl_shm buffer. */
 		if (toplevel->server->session != NULL && is_core_toplevel(toplevel)) {
 			toplevel_list_add(toplevel);
 			apply_xdg_toplevel_fullscreen(toplevel);

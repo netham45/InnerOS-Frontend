@@ -278,6 +278,15 @@ when the render completes). The shm upload
 (`write_pixels` memcpy) happens inside wlroots' surface commit and cannot be bracketed from this directory, so the shm `recv`
 stamp is taken after it (the xdg commit listener). Proof: `compositor/tests/display-pipe-host.py`.
 
+The guest's fullscreen SHM surface and cached zero-copy images are two
+representations of the same output, not independently layered windows.
+A zero-copy present hides the old SHM scene node without unmapping the
+toplevel or disturbing input focus; a new SHM attachment hides the
+active zero-copy node. The empty surface commit sent with a zero-copy
+present does not switch back to SHM, even if its old buffer is still
+attached. Image tickets and render completion retain their usual
+lifetimes across either switch.
+
 ## Render completion (`render_wait.{h,c}`)
 
 A commit's host-memory render is submitted by `output_frame` without a CPU wait (wlroots patch 0005). The backend hands the

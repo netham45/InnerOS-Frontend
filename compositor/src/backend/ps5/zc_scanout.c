@@ -13,6 +13,7 @@
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_buffer.h>
+#include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 #include "ps5-zc-scanout-server-protocol.h"
@@ -69,6 +70,8 @@ struct ps5_zc_scanout {
     struct wlr_renderer *renderer;
     struct wlr_output *output;
     struct wl_listener new_output, output_commit, output_destroy;
+    struct wlr_scene_tree *guest_scene;
+    struct wl_listener guest_scene_destroy;
     struct wl_list images;
     struct ps5_zc_image *active;
     unsigned imported; /* images holding a mapped, acquired buffer (bounded) */
@@ -304,6 +307,38 @@ static void image_fail(struct ps5_zc_image *image, uint32_t reason) {
     ps5_zc_image_send_failed(image->resource, reason);
 }
 
+static void guest_scene_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct ps5_zc_scanout *owner = wl_container_of(listener, owner, guest_scene_destroy);
+    owner->guest_scene = NULL;
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
+}
+
+void ps5_zc_scanout_guest_commit(struct ps5_zc_scanout *owner,
+        struct wlr_scene_tree *guest_scene, const struct wlr_surface_state *state) {
+    if (owner->guest_scene != guest_scene) {
+        wl_list_remove(&owner->guest_scene_destroy.link);
+        owner->guest_scene = guest_scene;
+        wl_signal_add(&guest_scene->node.events.destroy, &owner->guest_scene_destroy);
+        if (owner->active && !owner->active->failed)
+            wlr_scene_node_set_enabled(&guest_scene->node, false);
+    }
+    if (!(state->committed & WLR_SURFACE_STATE_BUFFER) || !state->buffer)
+        return;
+    if (owner->active) {
+        struct ps5_zc_image *image = owner->active;
+        if (image->pending && !image->composed) {
+            ZT(owner, ZT_SUPERSEDED, image->handle, image->pending_seq, 0);
+            PDISP_ZC_SUPERSEDED();
+        }
+        if (image->node)
+            wlr_scene_node_set_enabled(&image->node->node, false);
+        owner->active = NULL;
+    }
+    wlr_scene_node_set_enabled(&guest_scene->node, true);
+}
+
 static void image_present(struct wl_client *client, struct wl_resource *resource,
         uint32_t seq, int32_t x, int32_t y, int32_t width, int32_t height) {
     (void)client;
@@ -330,6 +365,11 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
         if (owner->active->node)
             wlr_scene_node_set_enabled(&owner->active->node->node, false);
     }
+    /* The position of cached nodes relative to the guest's wl_shm node
+     * depends on import and focus order. Hide SHM, not just the old ZC
+     * image, so a stale opaque buffer cannot cover the new frame. */
+    if (owner->guest_scene && owner->guest_scene->node.enabled)
+        wlr_scene_node_set_enabled(&owner->guest_scene->node, false);
     owner->active = image;
     ZT(owner, ZT_PRESENT, image->handle, seq, 0);
     pixman_region32_t damage;
@@ -514,6 +554,8 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     wl_list_init(&owner->images);
     wl_list_init(&owner->output_commit.link);
     wl_list_init(&owner->output_destroy.link);
+    wl_list_init(&owner->guest_scene_destroy.link);
+    owner->guest_scene_destroy.notify = guest_scene_destroy;
     owner->new_output.notify = new_output;
     owner->output_commit.notify = output_commit;
     owner->output_destroy.notify = output_destroy;
@@ -534,6 +576,7 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
 
 void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
     if (!owner) return;
+    wl_list_remove(&owner->guest_scene_destroy.link);
     while (!wl_list_empty(&owner->images)) {
         struct ps5_zc_image *image = wl_container_of(owner->images.next, image, link);
         wl_resource_destroy(image->resource);
