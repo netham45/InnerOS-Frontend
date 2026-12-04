@@ -1,4 +1,4 @@
-radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
+radv/ps5: map fragmented device-local BOs as contiguous GPU addresses at any size
 
 --- a/src/amd/vulkan/radv_device_memory.c
 +++ b/src/amd/vulkan/radv_device_memory.c
@@ -70,7 +70,7 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
  }
  
  void
-@@ -425,8 +449,87 @@
+@@ -425,8 +449,82 @@
        fprintf(stderr, "radv/ps5 slow %s bytes=%" PRIu64 " ms=%" PRIu64 "\n", what, bytes, ns / UINT64_C(1000000));
  }
  
@@ -101,8 +101,19 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
 +      sceKernelReleaseDirectMemory(pieces[i].physical, pieces[i].bytes);
 +}
 +
-+/* Only tried when the normal physical allocation failed. Reserve a single
-+ * aligned VA and map different kernel-owned direct extents into it. */
++static int64_t
++radv_ps5_claim_direct_extent(UNUSED void *data, const struct radv_ps5_direct_piece *extent, uint64_t bytes,
++                             uint64_t alignment)
++{
++   int64_t physical = -1;
++   if (sceKernelAllocateDirectMemory(extent->physical, extent->physical + extent->bytes, bytes,
++                                     alignment, RADV_PS5_DIRECT_TYPE, &physical) != 0)
++      return -1;
++   return physical;
++}
++
++/* Only tried when the normal physical allocation failed. The 2 MiB
++ * granule determines VA placement, not the minimum useful BO size. */
 +static bool
 +radv_ps5_memory_alloc_scattered(uint64_t bytes, uint64_t alignment, uint64_t pool, struct radv_ps5_memory *out)
 +{
@@ -121,26 +132,10 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
 +   }
 +
 +   struct radv_ps5_direct_piece pieces[RADV_PS5_MAX_DIRECT_PIECES];
-+   unsigned count = 0;
-+   uint64_t remaining = bytes;
-+   while (remaining && count < ARRAY_SIZE(pieces)) {
-+      struct radv_ps5_direct_piece extent;
-+      if (!radv_ps5_find_free_direct(NULL, 0, pool, PS5_KERNEL_DIRECT_ALIGNMENT, &extent))
-+         break;
-+      const uint64_t piece_bytes = MIN2(remaining, ROUND_DOWN_TO(extent.bytes, RADV_PS5_PAGE_BYTES));
-+      /* Avoid hundreds of kernel mappings to fill a large allocation with
-+       * tiny holes. Allow a small tail, but otherwise insist on 64 KiB. */
-+      if (!piece_bytes || (piece_bytes < remaining && piece_bytes < PS5_KERNEL_DIRECT_ALIGNMENT))
-+         break;
-+      int64_t physical = -1;
-+      if (sceKernelAllocateDirectMemory(extent.physical, extent.physical + extent.bytes, piece_bytes,
-+                                         PS5_KERNEL_DIRECT_ALIGNMENT, RADV_PS5_DIRECT_TYPE, &physical) != 0)
-+         break;
-+      pieces[count++] = (struct radv_ps5_direct_piece){physical, piece_bytes};
-+      remaining -= piece_bytes;
-+   }
-+
-+   if (!remaining && radv_ps5_direct_map_range(pieces, count, 0, bytes, radv_ps5_map_gpu_piece, va)) {
++   unsigned count;
++   if (radv_ps5_direct_claim_pieces(bytes, pool, PS5_KERNEL_DIRECT_ALIGNMENT, radv_ps5_find_free_direct,
++                                    radv_ps5_claim_direct_extent, NULL, pieces, &count) &&
++       radv_ps5_direct_map_range(pieces, count, 0, bytes, radv_ps5_map_gpu_piece, va)) {
 +      struct radv_ps5_direct_piece *owned = malloc(count * sizeof(*owned));
 +      if (owned) {
 +         memcpy(owned, pieces, count * sizeof(*owned));
@@ -160,7 +155,7 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
  {
     *out = (struct radv_ps5_memory){.physical = -1};
     bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
-@@ -437,14 +540,21 @@
+@@ -437,14 +535,22 @@
  
     int64_t physical = -1;
     const uint64_t alloc_started = os_time_get_nano();
@@ -176,10 +171,11 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
 -      return false;
 +      struct radv_ps5_direct_piece largest;
 +      const uint64_t free = radv_ps5_find_free_direct(NULL, 0, pool, alignment, &largest) ? largest.bytes : 0;
-+      const bool mapped = scatter && !window32 && bytes >= RADV_PS5_LARGE_BYTES &&
-+                          radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out);
++      const bool try_scatter = scatter && !window32;
++      const bool mapped = try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out);
 +      fprintf(stderr, "radv/ps5: direct alloc bytes=%" PRIu64 " align=%" PRIu64 " largest=%" PRIu64
-+                      " rc=0x%08x scattered_pieces=%u\n", bytes, alignment, free, (unsigned)allocated, out->piece_count);
++                      " rc=0x%08x scatter=%u scattered_pieces=%u\n",
++              bytes, alignment, free, (unsigned)allocated, (unsigned)try_scatter, out->piece_count);
 +      if (!mapped)
 +         radv_ps5_memory_fail("sceKernelAllocateDirectMemory(%" PRIu64 " bytes) failed: 0x%08x (pool %" PRIu64 " bytes)",
 +                              bytes, (unsigned)allocated, pool);
@@ -316,12 +312,14 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
     if (exportable) {
        if (!radv_ps5_memory_alloc_shared(size, alignment, &bo->memory)) {
           mesa_loge("radv/ps5: exportable allocation size=%" PRIu64 ": %s", size, radv_ps5_memory_error());
-@@ -91,7 +93,7 @@
+@@ -91,7 +93,9 @@
           return VK_ERROR_OUT_OF_DEVICE_MEMORY;
        }
     } else if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
 -                         : !radv_ps5_memory_alloc(size, alignment, window32, &bo->memory)) {
 +                         : !radv_ps5_memory_alloc_bo(size, alignment, window32, scatter, &bo->memory)) {
++      mesa_loge("radv/ps5: BO allocation failed: size=%" PRIu64 " align=%u domain=%x flags=%x priority=%u: %s",
++                size, alignment, (unsigned)domain, (unsigned)flags, (unsigned)priority, radv_ps5_memory_error());
        free(bo);
        return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
@@ -337,7 +335,7 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
  		*;
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,104 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PS5_DIRECT_RANGES_H
 +#define RADV_PS5_DIRECT_RANGES_H
@@ -353,6 +351,34 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses
 +
 +typedef bool (*radv_ps5_find_direct)(void *data, uint64_t start, uint64_t end, uint64_t alignment,
 +                                    struct radv_ps5_direct_piece *piece);
++
++typedef int64_t (*radv_ps5_claim_direct)(void *data, const struct radv_ps5_direct_piece *extent, uint64_t bytes,
++                                        uint64_t alignment);
++
++/* Return the acquired pieces even on failure, so the caller can release them.
++ * Require at least an aligned block except for the allocation's final tail. */
++static inline bool
++radv_ps5_direct_claim_pieces(uint64_t bytes, uint64_t pool, uint64_t alignment, radv_ps5_find_direct find,
++                             radv_ps5_claim_direct claim, void *data, struct radv_ps5_direct_piece *pieces,
++                             unsigned *count)
++{
++   *count = 0;
++   while (bytes && *count < RADV_PS5_MAX_DIRECT_PIECES) {
++      struct radv_ps5_direct_piece extent;
++      if (!find(data, 0, pool, alignment, &extent))
++         break;
++      const uint64_t available = extent.bytes & ~(RADV_PS5_PAGE_BYTES - 1);
++      const uint64_t take = bytes < available ? bytes : available;
++      if (!take || (take < bytes && take < alignment))
++         break;
++      const int64_t physical = claim(data, &extent, take, alignment);
++      if (physical < 0)
++         break;
++      pieces[(*count)++] = (struct radv_ps5_direct_piece){physical, take};
++      bytes -= take;
++   }
++   return bytes == 0;
++}
 +
 +/* The query returns the largest extent in the given range. Walk both sides
 + * to sum up other extents, with a fixed bound even under allocation churn.

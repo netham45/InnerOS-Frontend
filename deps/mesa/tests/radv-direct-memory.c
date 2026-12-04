@@ -56,6 +56,31 @@ map(void *data, uint64_t offset, uint64_t bytes, int64_t physical)
    return true;
 }
 
+struct fragmented {
+   unsigned used, fail_at;
+};
+
+static const struct radv_ps5_direct_piece small_holes[] = {{MIB, 576 * 1024}, {2 * MIB, 128 * 1024}};
+
+static bool
+find_small_hole(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct radv_ps5_direct_piece *piece)
+{
+   struct fragmented *f = data;
+   assert(start == 0 && end == 4 * MIB && alignment == 64 * 1024);
+   if (f->used == sizeof(small_holes) / sizeof(small_holes[0]))
+      return false;
+   *piece = small_holes[f->used];
+   return true;
+}
+
+static int64_t
+claim_small_hole(void *data, const struct radv_ps5_direct_piece *extent, uint64_t bytes, uint64_t alignment)
+{
+   struct fragmented *f = data;
+   assert(extent->physical % alignment == 0 && bytes == extent->bytes);
+   return f->used == f->fail_at ? -1 : small_holes[f->used++].physical;
+}
+
 int
 main(void)
 {
@@ -66,6 +91,22 @@ main(void)
    assert(complete && !total);
    total = radv_ps5_direct_free_total(1000 * MIB, find_page, NULL, &complete);
    assert(!complete && total > 0 && total <= RADV_PS5_MAX_DIRECT_PIECES * RADV_PS5_PAGE_BYTES);
+
+   struct fragmented f = {.fail_at = 2};
+   struct radv_ps5_direct_piece acquired[RADV_PS5_MAX_DIRECT_PIECES];
+   const uint64_t request = 704 * 1024; /* Act 1→2: largest contiguous extent was 576 KiB. */
+   unsigned count;
+   assert(small_holes[0].bytes < request && request < RADV_PS5_LARGE_BYTES);
+   assert(radv_ps5_direct_claim_pieces(request, 4 * MIB, 64 * 1024, find_small_hole, claim_small_hole,
+                                     &f, acquired, &count));
+   assert(count == 2 && acquired[0].bytes == 576 * 1024 && acquired[1].bytes == 128 * 1024);
+   struct maps small_maps = {.fail_at = 3};
+   assert(radv_ps5_direct_map_range(acquired, count, 0, request, map, &small_maps));
+   assert(small_maps.count == 2 && small_maps.bytes == request);
+   f = (struct fragmented){.fail_at = 1};
+   assert(!radv_ps5_direct_claim_pieces(request, 4 * MIB, 64 * 1024, find_small_hole, claim_small_hole,
+                                      &f, acquired, &count));
+   assert(count == 1 && acquired[0].physical == small_holes[0].physical);
 
    const struct radv_ps5_direct_piece pieces[] = {{96 * MIB, 16 * MIB}, {150 * MIB, 41 * MIB}, {64 * MIB, 12 * MIB}};
    struct maps m = {.fail_at = 3};
