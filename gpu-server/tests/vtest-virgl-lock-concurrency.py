@@ -12,6 +12,7 @@ Independent GL buffer work and a fence also pass a delayed context create.
 A native-ready fence without queries can publish during held resource work.
 Only the reserved generation waits during native resource preparation.
 An unrelated framebuffer clear and readback pass a held GLSL translation.
+Independent drawing also passes readback; attach of that backing waits.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -116,9 +117,12 @@ def clear_red_frame(sock, target):
     ])
 
 
-def read_red_frame(sock, target):
+def request_red_frame(sock, target):
     # TRANSFER_GET: resource, level, stride/layer_stride, box, byte count.
     send(sock, 4, [target, 0, 64, 0, 0, 0, 0, 16, 16, 1, 1024])
+
+
+def receive_red_frame(sock):
     with sock.makefile('rb', buffering=0) as stream:
         data = bytearray()
         while len(data) < 1024:
@@ -128,6 +132,11 @@ def read_red_frame(sock, target):
             data.extend(pixels)
     if data != b'\xff\x00\x00\xff' * 256:
         raise RuntimeError('framebuffer clear produced the wrong pixels')
+
+
+def read_red_frame(sock, target):
+    request_red_frame(sock, target)
+    receive_red_frame(sock)
 
 
 def timeline_wait_fd(sock, ident):
@@ -255,6 +264,26 @@ def main(executable):
                             raise RuntimeError('GLSL translation completed before unrelated rendering')
                         receive(compiling, 10, 0)
                         print('PASS independent GL clear, fence and readback during GLSL translation')
+                    with context(work / 'vtest', 'slow-native-private-readback') as reading, \
+                         context(work / 'vtest', 'same-attachment-waits-for-readback') as joining:
+                        target = 9012
+                        with os.fdopen(timeline_wait_fd(reading, clear_red_frame(reading, target)), 'rb', buffering=0) as drawn:
+                            if not select.select([drawn], [], [], 5)[0] or drawn.read(1) != b'\x01':
+                                raise RuntimeError('frame for readback did not finish drawing')
+                        request_red_frame(reading, target)
+                        wait_for_marker(log, server, 'synthetic guest private readback begin')
+                        send(joining, ATTACH_GLOBAL, [target])
+                        with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, 9013)), 'rb', buffering=0) as independent:
+                            if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
+                                raise RuntimeError('unrelated rendering waited for a private readback')
+                        read_red_frame(other, 9013)
+                        if select.select([reading, joining], [], [], 0)[0]:
+                            raise RuntimeError('readback finished or attachment overtook the held transfer')
+                        receive_red_frame(reading)
+                        if receive(joining, ATTACH_GLOBAL, 1) != (0,):
+                            raise RuntimeError('attachment did not resume after readback')
+                        read_red_frame(joining, target)
+                        print('PASS unrelated render during readback; same-resource attach saw the exact bytes')
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:

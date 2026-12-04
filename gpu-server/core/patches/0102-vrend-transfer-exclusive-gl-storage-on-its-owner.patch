@@ -1,0 +1,136 @@
+Subject: [PATCH] vrend: transfer exclusive GL storage on its current-context owner
+
+Standalone transfers of unshared GL buffers and textures can keep their
+context current without the renderer envelope. The vtest reference pins
+the exact backing generation, and its first external attach waits for
+that transfer. A shared or exported object, including an inherited
+binding after context detach, retains the existing dispatch envelope.
+
+--- a/src/vrend/vrend_iov.h
++++ b/src/vrend/vrend_iov.h
+@@ -46,6 +46,7 @@
+    uint64_t offset;
+    struct pipe_box *box;
+    bool synchronized;
++   bool standalone; /* embedder API transfer, not an op in a decoded batch */
+ #ifdef ENABLE_TESTS
+    bool no_gbm_mapping;
+ #endif
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -465,6 +465,7 @@
+    transfer_info.iovec = iovec;
+    transfer_info.iovec_cnt = iovec_cnt;
+    transfer_info.synchronized = false;
++   transfer_info.standalone = true;
+ 
+    if (ctx_id) {
+       struct virgl_context *ctx = virgl_context_lookup(ctx_id);
+@@ -504,6 +505,7 @@
+    transfer_info.iovec = iovec;
+    transfer_info.iovec_cnt = iovec_cnt;
+    transfer_info.synchronized = false;
++   transfer_info.standalone = true;
+ 
+    if (ctx_id) {
+       struct virgl_context *ctx = virgl_context_lookup(ctx_id);
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -97,13 +97,12 @@
+  * iovs, a compressed or BGRA upload, a read-back into scattered backing, the whole-texture read-back, the copy fallback). Every such
+  * transfer used to malloc a buffer the size of the transfer and free it on return: on the console each request of 64 KiB and up
+  * became an anonymous region of its own that the C library kept (R43t: ~0.2 new regions per transfer/submit, never returned).
+- * Transfers run one at a time under the embedder's lock, so one buffer serves them all: it grows to the largest request up to
+- * VREND_SCRATCH_KEEP, is lent to one transfer at a time (a request while it is lent, or one larger than the limit, is an ordinary
+- * malloc) and is freed when a context is destroyed and with the renderer. */
++ * The scratch lease is independent of the context and resource owners. One cached buffer grows up to VREND_SCRATCH_KEEP;
++ * concurrent borrowers and larger requests allocate their own memory. */
+ #define VREND_SCRATCH_KEEP ((size_t)16 << 20)   /* the largest request the socket path carries (MAX_WORDS * 4); in-place uploads above it are one-off mallocs */
+ #define VREND_SCRATCH_GRANULE ((size_t)64 << 10)
+ static struct {
+-   void *buf;
++   _Atomic(void *) buf;
+    size_t cap;
+    int busy;
+ } vrend_scratch;
+@@ -118,13 +117,10 @@
+             __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
+             return NULL;
+          }
+-         if (vrend_scratch.buf) {
+-            free(vrend_scratch.buf);
+-         }
+-         vrend_scratch.buf = grown;
++         free(atomic_exchange_explicit(&vrend_scratch.buf, grown, memory_order_relaxed));
+          vrend_scratch.cap = cap;
+       }
+-      return vrend_scratch.buf;
++      return atomic_load_explicit(&vrend_scratch.buf, memory_order_relaxed);
+    }
+    void *one = malloc(bytes);
+    return one;
+@@ -134,7 +130,7 @@
+ {
+    if (!p)
+       return;
+-   if (p == vrend_scratch.buf) {
++   if (p == atomic_load_explicit(&vrend_scratch.buf, memory_order_relaxed)) {
+       __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
+       return;
+    }
+@@ -145,11 +141,8 @@
+ {
+    if (__atomic_exchange_n(&vrend_scratch.busy, 1, __ATOMIC_ACQUIRE))
+       return;
+-   if (vrend_scratch.buf) {
+-      free(vrend_scratch.buf);
+-      vrend_scratch.buf = NULL;
+-      vrend_scratch.cap = 0;
+-   }
++   free(atomic_exchange_explicit(&vrend_scratch.buf, NULL, memory_order_relaxed));
++   vrend_scratch.cap = 0;
+    __atomic_store_n(&vrend_scratch.busy, 0, __ATOMIC_RELEASE);
+ }
+ 
+@@ -11153,16 +11146,36 @@
+       return EINVAL;
+    }
+ 
++   /* Only a standalone transfer whose embedder has reserved the native
++    * resource may lend the decoder lease. EGL/GBM images, guest iovs,
++    * imported storage and ctx0 all retain their existing owners. */
++   struct vrend_context *native = NULL;
++   const unsigned storage = res->storage_bits & ~(VREND_STORAGE_GL_IMMUTABLE | VREND_STORAGE_GUEST_MEMORY);
++   if (info->standalone && !res->iov && !res->gbm_bo && !res->venus_imported &&
++       (is_only_bit(storage, VREND_STORAGE_GL_BUFFER) ||
++        is_only_bit(storage, VREND_STORAGE_GL_TEXTURE)))
++      native = vrend_native_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (native && transfer_mode == VIRGL_TRANSFER_FROM_HOST &&
++       !strcmp(ctx->debug_name, "slow-native-private-readback")) {
++      virgl_warn("synthetic guest private readback begin\n");
++      usleep(2000000);
++   }
++#endif
++   int ret;
+    switch (transfer_mode) {
+    case VIRGL_TRANSFER_TO_HOST:
+-      return vrend_renderer_transfer_write_iov(ctx, res, iov, num_iovs, info);
++      ret = vrend_renderer_transfer_write_iov(ctx, res, iov, num_iovs, info);
++      break;
+    case VIRGL_TRANSFER_FROM_HOST:
+-      return vrend_renderer_transfer_send_iov(ctx, res, iov, num_iovs, info);
+-
++      ret = vrend_renderer_transfer_send_iov(ctx, res, iov, num_iovs, info);
++      break;
+    default:
+       assert(0);
+-   }
+-   return 0;
++      ret = EINVAL;
++   }
++   vrend_native_end(native);
++   return ret;
+ }
+ 
+ int vrend_renderer_transfer_iov(struct vrend_context *ctx,
