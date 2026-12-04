@@ -27,6 +27,7 @@ An unpublished HOST3D pin excludes reuse of its ID, not other rendering.
 A retained framebuffer binding reserves its old storage, not a reused wire ID.
 A framebuffer clear can overlap while its earlier query is unpublished.
 A native texture copy retains both operands while unrelated rendering proceeds.
+The fallback shader blitter has its own lane, independent of a regular clear.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -453,6 +454,40 @@ def check_shared_copy(path, log, server, other):
     print('PASS held native texture copy excludes its reader but not unrelated rendering')
 
 
+def check_blitter_lane(path, log, server, other):
+    # RGBA8 -> RGBX8 with linear filtering forces the shader blitter.
+    def prepare_blit(sock, src, dst):
+        wait_timeline_point(sock, clear_red_frame(sock, src))
+        send(sock, CREATE_GLOBAL, [dst, 2, 134, 2, 16, 16, 1, 1, 0, 0, 0])
+        if receive(sock, CREATE_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not allocate a shader-blit target')
+        return [16 | (21 << 16), 0xf | (1 << 8), 0, 0,
+                dst, 0, 134, 0, 0, 0, 16, 16, 1, src, 0, 67, 0, 0, 0, 16, 16, 1]
+
+    with context(path, 'slow-native-shader-blit') as writer, \
+         context(path, 'second-shader-blit') as blitting, \
+         context(path, 'shared-blit-reader') as reader, \
+         ThreadPoolExecutor(max_workers=2) as pool:
+        first = prepare_blit(writer, 9039, 9040)
+        second = prepare_blit(blitting, 9041, 9042)
+        send(reader, ATTACH_GLOBAL, [9040])
+        if receive(reader, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not share the shader-blit target')
+        job = pool.submit(submit_timeline_point, writer, first)
+        wait_for_marker(log, server, 'synthetic guest native shader blit begin')
+        following = pool.submit(submit_timeline_point, blitting, second)
+        request_red_frame(reader, 9040)
+        wait_timeline_point(other, clear_red_frame(other, 9043))
+        read_red_frame(other, 9043)
+        if job.done() or following.done() or select.select([reader], [], [], 0)[0]:
+            raise RuntimeError('the blitter lane or the shared destination admitted another owner')
+        wait_timeline_point(writer, job.result(timeout=5))
+        receive_frame(reader)
+        wait_timeline_point(blitting, following.result(timeout=5))
+        read_red_frame(blitting, 9042)
+    print('PASS fallback blits serialize only on their own lane, not regular rendering')
+
+
 def check_retained_framebuffer(path, log, server, other):
     marker = 'synthetic guest native framebuffer clear begin'
     red = clear_words(0x3f800000, 0)
@@ -835,6 +870,7 @@ def main(executable):
                     check_query_pending_clear(work / 'vtest', log, server, other, query_gate)
                     check_retained_framebuffer(work / 'vtest', log, server, other)
                     check_shared_copy(work / 'vtest', log, server, other)
+                    check_blitter_lane(work / 'vtest', log, server, other)
                     check_pending_blob(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
