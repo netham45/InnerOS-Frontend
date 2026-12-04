@@ -2670,6 +2670,22 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
     c->virgl_submitting = false;
     return rc;
 }
+
+/* The caller owns the connection and holds virgl_lock. Mark this context
+ * unavailable to proof markers before withdrawing the renderer ID. */
+static void virgl_destroy_guest_context(struct client *c)
+{
+    c->virgl_submitting = true;
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+    virgl_unlock_armed = true;
+#endif
+    virgl_renderer_context_destroy(c->virgl_ctx);
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+    virgl_unlock_armed = false;
+#endif
+    c->virgl_submitting = false;
+    virgl_contexts_destroyed++;
+}
 /* Caller holds virgl_lock, immediately after renderer_init and before any
  * guest context. A failed cache build keeps virgl fail-closed. */
 static bool virgl_cache_capsets(void)
@@ -5098,8 +5114,7 @@ static uint32_t virgl_retire_step(struct client *c)
 #ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_disown(c);
 #endif
-        virgl_renderer_context_destroy(c->virgl_ctx);
-        virgl_contexts_destroyed++;
+        virgl_destroy_guest_context(c);
         util_hash_table_destroy(c->virgl_owned);
         c->virgl_owned = NULL;
         c->virgl_ctx = 0;
@@ -6281,8 +6296,7 @@ static void *client_main(void *opaque)
         scanout_disown(c);
 #endif
         while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs, false); /* peer EOF: guest may remain mapped */
-        virgl_renderer_context_destroy(c->virgl_ctx);
-        virgl_contexts_destroyed++;
+        virgl_destroy_guest_context(c);
 #if !defined(PS5WL_PS5)
         /* The native leak fixture samples actual teardown, not the guest
          * core's unrelated ctx_destroyed counter. Never log on PS5. */

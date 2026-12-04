@@ -252,6 +252,19 @@ def main(executable):
                             raise RuntimeError('native context create completed before the unrelated GL work')
                         receive(delayed, 10, 0)
                         print('PASS independent GL create, clear, fence and readback during native context creation')
+                    with context(work / 'vtest', 'slow-native-context-destroy') as closing:
+                        closing.shutdown(socket.SHUT_WR)
+                        wait_for_marker(log, server, 'synthetic guest GL context destroy begin')
+                        target = 9014
+                        with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, target)), 'rb', buffering=0) as independent:
+                            if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
+                                raise RuntimeError('independent timeline stalled during native context destruction')
+                        read_red_frame(other, target)
+                        if select.select([closing], [], [], 0)[0]:
+                            raise RuntimeError('closing context reported EOF before unrelated rendering')
+                        if closing.recv(1) != b'':
+                            raise RuntimeError('closing context sent unexpected data')
+                        print('PASS independent GL render and fence during native context destruction')
                     with context(work / 'vtest', 'slow-native-shader-translate') as compiling:
                         submit_vertex_shader(compiling)
                         wait_for_marker(log, server, 'synthetic guest GLSL translation begin')

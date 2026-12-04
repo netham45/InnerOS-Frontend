@@ -1,0 +1,72 @@
+Subject: [PATCH] vrend: unbind withdrawn guest contexts off the registry
+
+Remove a dying context from the renderer table before its destructor.
+Once each subcontext has released its object and query references,
+only its owner can unbind and destroy that native context. Leave ctx0
+and in-stream subcontext destruction on their existing paths.
+
+--- a/src/virgl_context.c
++++ b/src/virgl_context.c
+@@ -80,7 +80,9 @@
+ void
+ virgl_context_remove(uint32_t ctx_id)
+ {
+-   util_hash_table_remove(virgl_context_table, uintptr_to_pointer(ctx_id));
++   struct virgl_context *ctx = util_hash_table_take(virgl_context_table, uintptr_to_pointer(ctx_id));
++   if (ctx)
++      virgl_context_destroy_func(ctx);
+ }
+ 
+ struct virgl_context *
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8823,7 +8823,7 @@
+    vrend_state.finishing = false;
+ }
+ 
+-static void vrend_destroy_sub_context(struct vrend_sub_context *sub)
++static void vrend_destroy_sub_context(struct vrend_sub_context *sub, bool detached)
+ {
+    vrend_clicbs->make_current(sub->gl_context);
+ 
+@@ -8933,7 +8933,22 @@
+    vrend_resource_reference((struct vrend_resource **)&sub->ib.buffer, NULL);
+ 
+    vrend_object_fini_ctx_table(sub->object_hash);
++   /* Only a context withdrawn from the registry may lend the renderer
++    * lease here. All renderer references above were released with it held. */
++   const bool lent = detached && vrend_blocking.release &&
++      vrend_blocking.release(vrend_blocking.cookie);
++   if (lent) {
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++      if (!strcmp(sub->parent->debug_name, "slow-native-context-destroy")) {
++         virgl_warn("synthetic guest GL context destroy begin\n");
++         usleep(2000000);
++      }
++#endif
++      vrend_clicbs->make_current(NULL);
++   }
+    vrend_clicbs->destroy_gl_context(sub->gl_context);
++   if (lent)
++      vrend_blocking.reacquire(vrend_blocking.cookie);
+ 
+    list_del(&sub->head);
+    FREE(sub);
+@@ -8973,7 +8988,7 @@
+ 
+    list_for_each_entry_safe_rev(struct vrend_sub_context, sub, &ctx->sub_ctxs, head) {
+       ctx->sub = sub;
+-      vrend_destroy_sub_context(sub);
++      vrend_destroy_sub_context(sub, ctx != vrend_state.ctx0);
+    }
+    ctx->sub = NULL;
+    ctx->sub0 = NULL;
+@@ -14626,7 +14641,7 @@
+          if (ctx->sub == sub) {
+             ctx->sub = ctx->sub0;
+          }
+-         vrend_destroy_sub_context(sub);
++         vrend_destroy_sub_context(sub, false);
+          vrend_clicbs->make_current(ctx->sub->gl_context);
+          break;
+       }
