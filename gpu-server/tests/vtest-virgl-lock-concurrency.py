@@ -9,9 +9,10 @@ A different context must create and unref a real HOST3D GL blob and retire
 its own fence during that interval. Later fences on the slow timeline must
 stay ordered, even while a third context closes.
 Independent GL buffer work and a fence also pass a delayed context create.
-This does not cover a blocked synchronous vrend submit or EGL unbind.
+A native-ready fence without queries can publish during held resource work.
 """
 import array
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import os
 from pathlib import Path
@@ -197,6 +198,18 @@ def main(executable):
                             raise RuntimeError('native context create completed before the unrelated GL work')
                         receive(delayed, 10, 0)
                         print('PASS independent GL create, unref and fence during native context creation')
+                    with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
+                         context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        with os.fdopen(timeline_wait_fd(retiring, submit_timeline_point(retiring)), 'rb', buffering=0) as point:
+                            job = pool.submit(create_blob, blocked, 9003)
+                            wait_for_marker(log, server, 'synthetic VirGL resource envelope held')
+                            if not select.select([point], [], [], 3)[0] or point.read(1) != b'\x01':
+                                raise RuntimeError('query-free fence publication waited for the resource envelope')
+                            if job.done():
+                                raise RuntimeError('resource envelope was not held at publication')
+                        job.result(timeout=6)
+                        print('PASS native-ready fence published while unrelated resource work held the envelope')
             except BaseException:
                 print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
                 raise

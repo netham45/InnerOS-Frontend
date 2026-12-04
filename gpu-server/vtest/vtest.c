@@ -2495,6 +2495,13 @@ static void virgl_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
     for (struct client *c = clients; c; c = c->next) {
         if (c->virgl_ctx != ctx) continue;
         pthread_mutex_lock(&c->mutex);
+        if (c->virgl_ctx != ctx) {
+            pthread_mutex_unlock(&c->mutex);
+            continue;
+        }
+        /* Closing clears the generation, then takes c->mutex to drain it
+         * before removing the client from the registry and freeing it. */
+        pthread_mutex_unlock(&clients_lock);
         struct pending **at = &c->pending;
         while (*at) {
             struct pending *p = *at;
@@ -2515,11 +2522,11 @@ static void virgl_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
             atomic_fetch_sub(&virgl_pending_fences, 1);
         }
         check_waits(c);
-        pthread_mutex_unlock(&c->mutex);
         if (ring == 0 && fence != UINT64_MAX &&
             atomic_load_explicit(&c->virgl_proof_signaled, memory_order_relaxed) < fence)
             atomic_store_explicit(&c->virgl_proof_signaled, fence, memory_order_release);
-        break;
+        pthread_mutex_unlock(&c->mutex);
+        return;
     }
     pthread_mutex_unlock(&clients_lock);
 }
@@ -3396,6 +3403,13 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
      * compared between a guest view and a GPU view. They are whole 16 KiB pages (the host pointer import alignment). */
     const size_t span = ((size_t)size + VIRGL_BLOB_GRANULE - 1) & ~(size_t)(VIRGL_BLOB_GRANULE - 1);
     virgl_begin();
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+    if (!strcmp(c->name, "slow-virgl-resource-envelope")) {
+        const struct timespec delay = {.tv_sec = 4};
+        gpud_note("synthetic VirGL resource envelope held");
+        nanosleep(&delay, NULL);
+    }
+#endif
     int rc = 0, fd = -1;
     void *shm = NULL;
     struct virgl_resource *res = NULL;
@@ -5036,9 +5050,6 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #ifdef PS5WL_GPUD
         if (c->virgl_ctx) {
             if (n != 2 || p[0] || p[1] > 1) return false;
-            virgl_begin();
-            virgl_renderer_poll();
-            virgl_end();
             pthread_mutex_lock(&c->mutex);
             r[0] = c->pending_count != 0;
             pthread_mutex_unlock(&c->mutex);
@@ -5542,6 +5553,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             bool point_ready = c->syncs[w->points[i].id].value >= w->points[i].value;
             if (w->any) ready |= point_ready; else ready &= point_ready;
         }
+        pthread_mutex_unlock(&c->mutex);
+        /* The socket belongs to this worker. A fence callback may advance
+         * the timeline while TX blocks; it doesn't own this reply or w. */
         if (ok && !ready && p[1] == 0) {
             /* a poll that is not ready: an fd that never becomes readable and never hangs up (VK_TIMEOUT in the guest) */
             if (!c->never_open && !pipe(c->never_fds)) {
@@ -5550,7 +5564,6 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             }
             sync_trace_verbose("wait-create ctx=%u points=%u any=%u timeout_ms=0 not-ready", c->ctx, count, w->any);
             ok = c->never_open && reply(c, cmd, NULL, 0) && send_fd(c, c->never_fds[0], w->capture_slot, true);
-            pthread_mutex_unlock(&c->mutex);
             close(fds[0]); close(fds[1]); free(w);
             return ok;
         }
@@ -5568,7 +5581,6 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                 ps5wl_gpu_trace_emit(capture, c->capture_id, PS5WL_GPU_TRACE_FD_SIGNAL, VCMD_SYNC_WAIT,
                                      PS5WL_GPU_TRACE_TO_CLIENT | PS5WL_GPU_TRACE_FD_SYNC, w->capture_slot, 0, &byte, 1, NULL, 0);
 #endif
-            pthread_mutex_unlock(&c->mutex);
             close(fds[0]); close(fds[1]); free(w);
             return ok;
         }
@@ -5577,9 +5589,15 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             sync_trace_verbose("wait-create ctx=%u points=%u any=%u timeout_ms=%u",
                        c->ctx, count, w->any, p[1]);
             ok = reply(c, cmd, NULL, 0) && send_fd(c, fds[0], w->capture_slot, true);
-            if (ok) { w->next = c->waiting; c->waiting = w; c->waiting_count++; check_waits(c); }
+            if (ok) {
+                pthread_mutex_lock(&c->mutex);
+                w->next = c->waiting;
+                c->waiting = w;
+                c->waiting_count++;
+                check_waits(c); /* includes completions during the send */
+                pthread_mutex_unlock(&c->mutex);
+            }
         }
-        pthread_mutex_unlock(&c->mutex);
         if (!ok) { close(fds[0]); close(fds[1]); free(w); }
         return ok;
     }
@@ -6011,9 +6029,11 @@ static void *client_main(void *opaque)
         c->virgl_owned = NULL;
         c->virgl_ctx = 0;
     }
-    if (c->virgl_capset) atomic_fetch_sub(&virgl_pending_fences, c->pending_count);
 #endif
     pthread_mutex_lock(&c->mutex);
+#ifdef PS5WL_GPUD
+    if (c->virgl_capset) atomic_fetch_sub(&virgl_pending_fences, c->pending_count);
+#endif
     while (c->owned) {
         struct owned *o = c->owned;
         c->owned = o->next;
@@ -6052,6 +6072,9 @@ static void *accept_main(void *unused)
     struct gpud_profile profile;
     gpud_profile_init(&profile, "gpud-vtest-accept");
 #endif
+#ifdef PS5WL_GPUD
+    bool virgl_poll_deferred = false;
+#endif
     for (;;) {
         struct pollfd fds[] = {
             {listener, POLLIN, 0}, {listener_wake[0], POLLIN, 0},
@@ -6077,7 +6100,7 @@ static void *accept_main(void *unused)
         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
         if (!ready
 #ifdef PS5WL_GPUD
-            && !atomic_load(&virgl_pending_fences)
+            && !virgl_poll_deferred && !atomic_load(&virgl_pending_fences)
 #endif
         ) continue;
 #else
@@ -6102,13 +6125,16 @@ static void *accept_main(void *unused)
         else atomic_fetch_add_explicit(&ph_poll_other, 1, memory_order_relaxed);
 #endif
 #ifdef PS5WL_GPUD
-        if ((fds[2].revents & POLLIN) || (!ready && atomic_load(&virgl_pending_fences))) {
+        if (fds[2].fd >= 0 && ((fds[2].revents & POLLIN) ||
+            (!ready && (virgl_poll_deferred || atomic_load(&virgl_pending_fences))))) {
 #if PS5WL_GPUD_PHASE_HIST
             const uint64_t ph_poll_t0 = ph_now_ns();
 #endif
-            virgl_begin();
-            virgl_renderer_poll();
-            virgl_end();
+            virgl_poll_deferred = virgl_renderer_poll_ready_guest_fences();
+            if (virgl_poll_deferred && virgl_enter(true)) {
+                virgl_renderer_poll();
+                virgl_end();
+            }
 #if PS5WL_GPUD_PHASE_HIST
             ph_record(&ph_poll_rt, ph_now_ns() - ph_poll_t0);
 #endif
