@@ -411,6 +411,14 @@ struct owned {
     ino_t ino;
 };
 #ifdef PS5WL_GPUD
+struct virgl_resource_waiter {
+    struct virgl_resource_waiter *next;
+    pthread_cond_t ready;
+    bool complete;
+};
+/* A waiter is linked under virgl_lock. The wait lock covers only the
+ * condition handoff to waiters on that resource, never a native call. */
+static pthread_mutex_t virgl_resource_wait_lock = PTHREAD_MUTEX_INITIALIZER;
 struct virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
     uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
@@ -422,6 +430,9 @@ struct virgl_resource {
 #endif
     uint64_t serial;       /* creation order, never reused: a guest resource id is (the kernel recycles the lowest free one) */
     unsigned references;
+    bool publicly_shared; /* another context binding or scanout alias may outlive its public ref */
+    bool native_access;
+    struct virgl_resource_waiter *access_waiters;
     bool preparing;       /* registry reservation, with no attached references yet */
     bool retiring, unproved_writer;    /* no further use once release or an unresolved EOF is observed */
     struct iovec staging;
@@ -1497,7 +1508,7 @@ static struct ph_hist ph_stage[PH_CMD_COUNT][SLOW_STAGE_COUNT];
 static struct ph_hist ph_fence_latency;                 /* vrend fence: submitted -> retired callback */
 static struct ph_hist ph_lock_wait;                     /* virgl_lock: every acquisition's wait (the lock queue), incl. the retire poll and the reacquire after a GLSL compile */
 static struct ph_hist ph_lock_hold;                     /* virgl_lock: every hold segment (acquire -> release; a compile release ends a segment) */
-static struct ph_hist ph_poll_rt;                       /* the accept thread's fence poll: lock wait + virgl_renderer_poll + unbind (what retiring a fence costs behind other clients) */
+static struct ph_hist ph_poll_rt;                       /* accept thread: fence queue dispatch and any ctx0 query work */
 static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeout_idle, ph_poll_other;
 static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
 static atomic_uint_fast64_t ph_gl_sec_ns[6];   /* vrend_draw_vbo_impl sections, see patch 0058 */
@@ -2611,9 +2622,9 @@ static void virgl_end(void)
 #endif
 }
 #if PS5WL_GPUD_UNLOCKED_COMPILE
-/* virgl_renderer_set_blocking_hooks: vrend calls release() with virgl_lock held, only inside virgl_renderer_submit_cmd of a worker that
- * armed this thread (the shader/program being built belongs to that worker's client). It drops the lock for the span of one
- * glCompileShader/glLinkProgram and retakes it (FIFO) afterwards. */
+/* A context owner arms this thread only for renderer spans it may lend.
+ * The release hook leaves its EGL context current and the registry lease
+ * is taken back before the caller resumes registry work. */
 static _Thread_local bool virgl_unlock_armed;
 static int virgl_blocking_release(void *cookie)
 {
@@ -3362,9 +3373,25 @@ static void virgl_rammap_quiesce_tick(void)
 void ps5wl_gpud_test_quiesce_tick(void) { virgl_rammap_quiesce_tick(); }
 #endif
 #endif
+/* An attachment cannot publish while a previously private generation
+ * is in native use. Wake its waiters only when that exact use returns. */
+static void virgl_end_resource_access(struct virgl_resource *res)
+{
+    res->native_access = false;
+    if (!res->access_waiters) return;
+    pthread_mutex_lock(&virgl_resource_wait_lock);
+    while (res->access_waiters) {
+        struct virgl_resource_waiter *waiter = res->access_waiters;
+        res->access_waiters = waiter->next;
+        waiter->complete = true;
+        pthread_cond_signal(&waiter->ready);
+    }
+    pthread_mutex_unlock(&virgl_resource_wait_lock);
+}
+
 static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
 {
-    if (resource->preparing || resource->retiring || resource->backing_busy)
+    if (resource->preparing || resource->retiring || resource->backing_busy || resource->native_access)
         return EBUSY;
     struct virgl_ref *ref = malloc(sizeof(*ref));
     if (!ref) return ENOMEM;
@@ -3378,6 +3405,7 @@ static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
     if (ref->next) ref->next->prev = ref;
     c->virgl_refs = ref;
     resource->references++;
+    if (resource->references > 1) resource->publicly_shared = true;
     c->resources++;
 #if PS5WL_GPUD_LOG_FWD
     {   /* a resource a second (third...) context attaches is shared between guest processes: the window
@@ -3588,10 +3616,9 @@ out:
  * dimensions until the next command. Layout does not need a current GL
  * context or a lock on a different connection's renderer work.
  * Inputs: id,level,x,y,z,width,height,depth,stride,layer_stride. */
-static void virgl_layout(struct client *c, const uint32_t *p, uint32_t *out)
+static void virgl_layout(const struct virgl_resource *res, const uint32_t *p, uint32_t *out)
 {
     out[0] = EINVAL;
-    const struct virgl_resource *res = virgl_owned(c, p[0]);
     if (!res || p[1] > res->last_level || !p[5] || !p[6] || !p[7] ||
         res->format >= PIPE_FORMAT_COUNT) return;
     enum pipe_format format = (enum pipe_format)res->format;
@@ -3955,6 +3982,25 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
      * storage operation is needed to publish the connection's ref. */
     gpud_fair_lock(&virgl_lock);
     struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
+    const uint64_t generation = res ? res->serial : 0;
+    if (res && res->native_access) {
+        /* Don't admit a second private use ahead of this attachment. */
+        res->publicly_shared = true;
+        struct virgl_resource_waiter waiter = {
+            .next = res->access_waiters, .ready = PTHREAD_COND_INITIALIZER,
+        };
+        res->access_waiters = &waiter;
+        pthread_mutex_lock(&virgl_resource_wait_lock);
+        gpud_fair_unlock(&virgl_lock);
+        while (!waiter.complete)
+            pthread_cond_wait(&waiter.ready, &virgl_resource_wait_lock);
+        pthread_mutex_unlock(&virgl_resource_wait_lock);
+        pthread_cond_destroy(&waiter.ready);
+        gpud_fair_lock(&virgl_lock);
+        res = util_hash_table_get(virgl_resources, virgl_key(id));
+    }
+    if (res && res->serial != generation)
+        res = NULL;
     uint32_t rc = id >= 0x80000000u && (!res || !res->venus_import) ? EINVAL :
                   virgl_owned(c, id) ? EEXIST : res ? virgl_attach_ref(c, res) : ENOENT;
     gpud_fair_unlock(&virgl_lock);
@@ -4009,7 +4055,7 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
     uint32_t status = 0;
     struct ps5wl_scanout_export *image = NULL;
     if (!res) status = ENOENT;
-    else if (res->retiring) status = EBUSY;
+    else if (res->retiring || res->backing_busy) status = EBUSY;
     else if (res->target != PIPE_TEXTURE_2D || res->venus_import ||
              res->blob_size || !res->width || !res->height || res->depth != 1 ||
              res->array_size != 1 || res->last_level) {
@@ -4118,6 +4164,7 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                             image->next = scanout_live;
                             scanout_live = image;
                             scanout_count++;
+                            res->publicly_shared = true;
                             out[0] = 0;
                             out[1] = PS5WL_SCANOUT_DESC_WORDS + 2;
                             out[2] = (uint32_t)image->handle;
@@ -4438,16 +4485,37 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
         .x = p[4], .y = p[5], .z = p[6], .w = p[7], .h = p[8], .d = p[9],
     };
     virgl_begin();
-    virgl_layout(c, layout, size);
+    struct virgl_resource *res = virgl_owned(c, p[0]);
+    virgl_layout(res, layout, size);
     bool ok = !size[0] && bytes == size[1];
 #if PS5WL_GPUD_LOG_FWD
     if (!ok) TRANSFER_NOTE(size[0] ? "resource layout refused (unknown/foreign resource or bad box)" : "requested bytes differ from the layout size", size[0], size[1], 0);
 #endif
     if (ok) {
         c->virgl_native_dirty = true;
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+        /* No other context can address this generation through a public
+         * name or an inherited binding. Keep the connection's real ref
+         * and reserve the generation until readback or upload returns. */
+        const bool private = !res->publicly_shared && !res->venus_import &&
+            !res->blob_size && !res->retiring && !res->backing_attached &&
+            !res->backing_busy;
+        if (private) {
+            res->native_access = true;
+            c->virgl_submitting = true;
+            virgl_unlock_armed = true;
+        }
+#endif
         int rc = cmd == VCMD_TRANSFER_GET ?
             virgl_renderer_transfer_read_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1) :
             virgl_renderer_transfer_write_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1);
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+        if (private) {
+            virgl_unlock_armed = false;
+            c->virgl_submitting = false;
+            virgl_end_resource_access(res);
+        }
+#endif
         ok = rc == 0;
 #if PS5WL_GPUD_LOG_FWD
         if (!ok) TRANSFER_NOTE("vrend refused the transfer (context in error / no iov / bad box)", size[0], size[1], rc);
@@ -5504,7 +5572,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     case VCMD_RESOURCE_TRANSFER_LAYOUT: {
         if (n != 10 || !c->virgl_ctx) return false;
         uint32_t layout[6] = {0};
-        virgl_layout(c, p, layout);
+        virgl_layout(virgl_owned(c, p[0]), p, layout);
         return reply(c, cmd, layout, 6);
     }
 #ifdef PS5WL_GPUD_INPLACE
