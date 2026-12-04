@@ -18,6 +18,8 @@ Fence-only batches with no decoded commands must still retire.
 Two contexts with disjoint shared bindings can render concurrently; an
 attachment to the dispatch buffer waits for its owning submit.
 Dropping an attachment that never acquired a native ref restores overlap.
+Separate imported files can overlap. Different VirGL IDs for one file
+share its lane, and a detached binding keeps the narrow path until freed.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +37,9 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 FENCE_WAIT_MARKER = 'synthetic guest GL fence wait begin'
 ATTACH_GLOBAL, CREATE_GLOBAL = 0x101, 0x102
+IMPORT_RESOURCE = 0x100
+DISPATCH = [37 | (8 << 16), 1, 1, 1, 1, 1, 1, 0, 0,
+            36 | (1 << 16), (1 << 14) - 1]  # LAUNCH_GRID, MEMORY_BARRIER
 
 
 def send(sock, command, words=()):
@@ -86,6 +91,44 @@ def receive_fd(sock):
     return fds[0]
 
 
+def import_shm(sock, ident, fd):
+    send(sock, IMPORT_RESOURCE, [ident, 4096, 0, 0])
+    sock.sendmsg([b'\0'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))])
+    if receive(sock, IMPORT_RESOURCE, 1) != (0,):
+        raise RuntimeError('could not import real shared memory')
+
+
+def wait_timeline_point(sock, ident):
+    with os.fdopen(timeline_wait_fd(sock, ident), 'rb', buffering=0) as ready:
+        if not select.select([ready], [], [], 5)[0] or ready.read(1) != b'\x01':
+            raise RuntimeError('timeline point did not retire')
+
+
+def check_retained_import(compute, peer, ident, log):
+    # One real 16x16 linear RGBA8 plane, then a surface and framebuffer
+    # that keep the native pipe reference alive after the wire UNREF.
+    words = [49 | (10 << 16), ident, 67, 2, 16, 16, 0, 0, 0, 64, 0,
+             1 | (8 << 8) | (5 << 16), ident, ident, 67, 0, 0,
+             5 | (3 << 16), 1, 0, ident]
+    wait_timeline_point(peer, submit_timeline_point(peer, words))
+    send(peer, 3, [ident])
+    send(peer, 10)
+    receive(peer, 10, 0)
+    marker = 'synthetic guest slow-native-dispatch begin'
+    before = log.read_text().count(marker)
+    wait_timeline_point(compute, submit_timeline_point(compute, DISPATCH))
+    if log.read_text().count(marker) != before:
+        raise RuntimeError('import widened despite a retained aliased framebuffer')
+    # Release the framebuffer reference and then its surface object.
+    send(peer, 6, [5 | (2 << 16), 0, 0, 3 | (8 << 8) | (1 << 16), ident])
+    send(peer, 10)
+    receive(peer, 10, 0)
+    wait_timeline_point(compute, submit_timeline_point(compute, DISPATCH))
+    if log.read_text().count(marker) != before + 1:
+        raise RuntimeError('released native binding kept the import lane narrow')
+    print('PASS detached native binding retained the alias lane until final release')
+
+
 def resource_args(ident):
     # PIPE_BUFFER, R8_UNORM, VERTEX_BUFFER.
     return [ident, 0, 64, 16, 64, 1, 1, 1, 0, 0, 0]
@@ -130,8 +173,7 @@ IMM[0] UINT32 {0, 16909060, 0, 0}
         *shader,
         31 | (2 << 16), 1, 5,  # BIND_SHADER
         34 | (5 << 16), 5, 0, 0, 64, target,  # SET_SHADER_BUFFERS
-        37 | (8 << 16), 1, 1, 1, 1, 1, 1, 0, 0,  # LAUNCH_GRID
-        36 | (1 << 16), (1 << 14) - 1,  # MEMORY_BARRIER, all consumers
+        *DISPATCH,
     ]
 
 
@@ -424,6 +466,9 @@ def main(executable):
                     with context(work / 'vtest', 'slow-native-dispatch') as compute, \
                          context(work / 'vtest', 'shared-compute-reader') as reader, \
                          context(work / 'vtest', 'existing-attachments') as peer, \
+                         context(work / 'vtest', 'same-file-different-id') as alias_peer, \
+                         tempfile.TemporaryFile(dir=work) as shared_fd, \
+                         tempfile.TemporaryFile(dir=work) as unrelated_fd, \
                          ThreadPoolExecutor(max_workers=1) as pool:
                         frame = 9016
                         setup_triangle(other, frame, 9017)
@@ -437,21 +482,30 @@ def main(executable):
                             send(peer, ATTACH_GLOBAL, [ident])
                             if receive(peer, ATTACH_GLOBAL, 1) != (0,):
                                 raise RuntimeError('initial shared attachment failed')
+                        os.ftruncate(shared_fd.fileno(), 4096)
+                        os.ftruncate(unrelated_fd.fileno(), 4096)
+                        import_shm(compute, 0x80000001, shared_fd.fileno())
+                        import_shm(other, 0x80000002, unrelated_fd.fileno())
+                        alias_id = 0x80000003
+                        import_shm(alias_peer, alias_id, shared_fd.fileno())
                         job = pool.submit(submit_timeline_point, compute, words)
                         wait_for_marker(log, server, 'synthetic guest slow-native-dispatch begin')
                         send(reader, ATTACH_GLOBAL, [target])
                         send(peer, 6, [0])  # Opaque batch with the buffer already attached.
                         send(peer, 10)
+                        send(alias_peer, 6, [0])
+                        send(alias_peer, 10)
                         with os.fdopen(timeline_wait_fd(other, draw_red_frame(other)), 'rb', buffering=0) as independent:
                             if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
                                 raise RuntimeError('unrelated rendering waited for compute dispatch')
                         read_red_frame(other, frame)
-                        if job.done() or select.select([reader, peer], [], [], 0)[0]:
-                            raise RuntimeError('same-backing access overtook the writer')
+                        if job.done() or select.select([reader, peer, alias_peer], [], [], 0)[0]:
+                            raise RuntimeError('same-buffer or same-file access overtook the writer')
                         ident = job.result(timeout=5)
                         if receive(reader, ATTACH_GLOBAL, 1) != (0,):
                             raise RuntimeError('shared buffer attachment did not resume after dispatch')
                         receive(peer, 10, 0)
+                        receive(alias_peer, 10, 0)
                         with os.fdopen(timeline_wait_fd(compute, ident), 'rb', buffering=0) as written:
                             if not select.select([written], [], [], 5)[0] or written.read(1) != b'\x01':
                                 raise RuntimeError('compute output fence did not retire')
@@ -459,7 +513,8 @@ def main(executable):
                         with reader.makefile('rb') as stream:
                             if stream.read(4) != struct.pack('=I', 16909060):
                                 raise RuntimeError('a shared SSBO did not preserve compute output')
-                        print('PASS disjoint shared bindings overlap; same-buffer attach sees real compute output')
+                        print('PASS disjoint imports overlap; aliased IDs and same-buffer peers wait')
+                        check_retained_import(compute, alias_peer, alias_id, log)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
