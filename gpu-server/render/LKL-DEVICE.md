@@ -244,9 +244,12 @@ pending requests before queue memory and timeline mappings are released.
 ## 5. Lifecycle and reference checks
 
 The supervisor owns all received fds, closes them on every parse/dispatch error,
-and closes context sockets before destroying their control records. Control
-EOF destroys every context on that connection. Server context teardown joins
-vkr callbacks before unmapping timeline SHM. A supervisor crash therefore cannot
+and closes context sockets before destroying their control records. DESTROY
+withdraws that guest context ID and shuts down only its socket. The control
+stream may admit another generation while its old context worker drains the
+native state and callbacks. Closing generations still count toward admission
+until joined. RESET and control EOF drain active and closing generations.
+Teardown joins vkr callbacks before unmapping timeline SHM. A supervisor crash therefore cannot
 leave a callback pointing into freed timeline memory. Existing native mappings
 of an exported SHM fd remain valid according to their own references after
 server teardown; stale mappings must still be revoked before guest reuse.
