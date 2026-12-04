@@ -11,6 +11,7 @@ stay ordered, even while a third context closes.
 Independent GL buffer work and a fence also pass a delayed context create.
 A native-ready fence without queries can publish during held resource work.
 Only the reserved generation waits during native resource preparation.
+An unrelated framebuffer clear and readback pass a held GLSL translation.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -93,14 +94,24 @@ def submit_timeline_point(sock, words=(0,)):
     return ident
 
 
+def submit_vertex_shader(sock):
+    text = b'VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nEND\n\x00'
+    packed = text + b'\0' * (-len(text) % 4)
+    words = struct.unpack(f'={len(packed) // 4}I', packed)
+    # CREATE_OBJECT(shader) with vertex stage, byte length and no streamout.
+    send(sock, 6, [1 | (4 << 8) | ((5 + len(words)) << 16),
+                   1, 0, len(text), 64, 0, *words])
+    send(sock, 10)
+
+
 def clear_red_frame(sock, target):
     # 16x16 RGBA8 2D render target, followed by its surface and framebuffer.
     send(sock, CREATE_GLOBAL, [target, 2, 67, 2, 16, 16, 1, 1, 0, 0, 0])
     if receive(sock, CREATE_GLOBAL, 1) != (0,):
         raise RuntimeError('could not allocate the unrelated context framebuffer')
     return submit_timeline_point(sock, [
-        1 | (8 << 8) | (5 << 16), 1, target, 67, 0, 0,
-        5 | (3 << 16), 1, 0, 1,
+        1 | (8 << 8) | (5 << 16), target, target, 67, 0, 0,
+        5 | (3 << 16), 1, 0, target,
         7 | (8 << 16), 1 << 2, 0x3f800000, 0, 0, 0x3f800000, 0, 0, 0,
     ])
 
@@ -232,6 +243,18 @@ def main(executable):
                             raise RuntimeError('native context create completed before the unrelated GL work')
                         receive(delayed, 10, 0)
                         print('PASS independent GL create, clear, fence and readback during native context creation')
+                    with context(work / 'vtest', 'slow-native-shader-translate') as compiling:
+                        submit_vertex_shader(compiling)
+                        wait_for_marker(log, server, 'synthetic guest GLSL translation begin')
+                        target = 9011
+                        with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, target)), 'rb', buffering=0) as independent:
+                            if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
+                                raise RuntimeError('independent rendering stalled during GLSL translation')
+                        read_red_frame(other, target)
+                        if select.select([compiling], [], [], 0)[0]:
+                            raise RuntimeError('GLSL translation completed before unrelated rendering')
+                        receive(compiling, 10, 0)
+                        print('PASS independent GL clear, fence and readback during GLSL translation')
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:

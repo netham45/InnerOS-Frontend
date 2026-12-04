@@ -1,0 +1,303 @@
+Subject: [PATCH] vrend: keep shader translation on the context owner
+
+The trusted TGSI parser and GLSL translator touch only context-owned
+shader state and immutable translation tables. Drop the embedder lease
+for those intervals, as for native shader compilation. Initialize the
+default logger once, publish debug levels atomically, and parse guest
+debug flags without modifying the process environment.
+
+--- a/src/virgl_util.c
++++ b/src/virgl_util.c
+@@ -34,12 +34,14 @@
+ #endif
+ #include <unistd.h>
+ 
++#include "c11/threads.h"
+ #include "util/os_misc.h"
+ #include "util/u_pointer.h"
+ #include "util/u_string.h"
+ 
+ #include <assert.h>
+ #include <stdarg.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ 
+ #ifdef HAVE_DMABUF_H
+@@ -147,76 +149,67 @@
+ };
+ 
+ #ifndef NDEBUG
+-static enum virgl_log_level_flags virgl_log_level = VIRGL_LOG_LEVEL_WARNING;
++static _Atomic enum virgl_log_level_flags virgl_log_level = VIRGL_LOG_LEVEL_WARNING;
+ #else
+-static enum virgl_log_level_flags virgl_log_level = VIRGL_LOG_LEVEL_ERROR;
+-#endif
+-static bool virgl_log_level_initialized = false;
+-
+-static
+-void virgl_default_logger(UNUSED enum virgl_log_level_flags log_level,
+-                          const char *message,
+-                          UNUSED void* user_data)
+-{
+-   static FILE* fp = NULL;
+-   if (NULL == fp) {
+-      const char* log = getenv("VIRGL_LOG_FILE");
+-      if (log) {
+-         char *log_prefix = strdup(log);
+-         char *log_suffix = strstr(log_prefix, "%PID%");
+-         if (log_suffix) {
+-            *log_suffix = 0;
+-            log_suffix += 5;
+-            int len = strlen(log) + 32;
+-            char *name = malloc(len);
+-            snprintf(name, len, "%s%d%s", log_prefix, getpid(), log_suffix);
+-            fp = fopen(name, "a");
++static _Atomic enum virgl_log_level_flags virgl_log_level = VIRGL_LOG_LEVEL_ERROR;
++#endif
++static FILE *virgl_log_file;
++static once_flag virgl_log_once = ONCE_FLAG_INIT;
++
++static void virgl_init_default_logger(void)
++{
++   const char *log = getenv("VIRGL_LOG_FILE");
++   if (log) {
++      char *log_prefix = strdup(log);
++      char *log_suffix = log_prefix ? strstr(log_prefix, "%PID%") : NULL;
++      if (log_suffix) {
++         *log_suffix = 0;
++         log_suffix += 5;
++         char *name = NULL;
++         if (asprintf(&name, "%s%d%s", log_prefix, getpid(), log_suffix) >= 0) {
++            virgl_log_file = fopen(name, "a");
+             free(name);
+-         } else {
+-            fp = fopen(log, "a");
+-         }
+-         free(log_prefix);
+-         if (NULL == fp) {
+-            fprintf(stderr, "Can't open %s\n", log);
+-            fp = stderr;
+          }
+       } else {
+-            fp = stderr;
++         virgl_log_file = fopen(log, "a");
+       }
++      free(log_prefix);
++      if (!virgl_log_file)
++         fprintf(stderr, "Can't open %s\n", log);
+    }
+-
+-   if (!virgl_log_level_initialized) {
+-      const char* log_level_env = getenv("VIRGL_LOG_LEVEL");
+-      if (log_level_env != NULL && log_level_env[0] != '\0') {
+-         int log_index = 0;
+-         const struct log_levels_lut *lut = &log_levels_table[0];
+-         while (lut->name) {
+-            if (!strcmp(lut->name, log_level_env)) {
+-               virgl_log_level = lut->log_level;
+-               break;
+-            }
+-
+-            lut = &log_levels_table[++log_index];
++   if (!virgl_log_file)
++      virgl_log_file = stderr;
++
++   const char *log_level_env = getenv("VIRGL_LOG_LEVEL");
++   if (log_level_env && *log_level_env) {
++      const struct log_levels_lut *lut = log_levels_table;
++      for (; lut->name; ++lut) {
++         if (!strcmp(lut->name, log_level_env)) {
++            atomic_store_explicit(&virgl_log_level, lut->log_level, memory_order_relaxed);
++            return;
+          }
+-
+-         if (!lut->name)
+-            fprintf(fp, "Unknown log level %s requested\n", log_level_env);
+       }
+-
+-      virgl_log_level_initialized = true;
++      fprintf(virgl_log_file, "Unknown log level %s requested\n", log_level_env);
+    }
+-
+-   if (log_level < virgl_log_level)
++}
++
++static void virgl_default_logger(UNUSED enum virgl_log_level_flags log_level,
++                                 const char *message,
++                                 UNUSED void *user_data)
++{
++   call_once(&virgl_log_once, virgl_init_default_logger);
++
++   if (log_level < atomic_load_explicit(&virgl_log_level, memory_order_relaxed))
+       return;
+ 
+-   fprintf(fp, "%s", message);
+-   fflush(fp);
++   fprintf(virgl_log_file, "%s", message);
++   fflush(virgl_log_file);
+ }
+ 
+ void virgl_override_log_level(enum virgl_log_level_flags log_level)
+ {
+-   virgl_log_level = log_level;
+-   virgl_log_level_initialized = true;
++   call_once(&virgl_log_once, virgl_init_default_logger);
++   atomic_store_explicit(&virgl_log_level, log_level, memory_order_relaxed);
+ }
+ 
+ static struct {
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -5083,9 +5083,19 @@
+       VREND_DEBUG_EXT(dbg_shader_tgsi, ctx, vrend_dump_tgsi(shader->sel->tokens, 0));
+       VREND_DEBUG(dbg_shader_tgsi, ctx, "\n");
+ 
++      /* Only this context's shader variant and immutable translation tables
++       * are reachable. Report context errors back under the decoder lease. */
++      struct vrend_context *native = vrend_native_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++      if (native && !strcmp(ctx->debug_name, "slow-native-shader-translate")) {
++         virgl_warn("synthetic guest GLSL translation begin\n");
++         usleep(2000000);
++      }
++#endif
+       bool ret = vrend_convert_shader(ctx, &ctx->shader_cfg, shader->sel->tokens,
+                                       shader->sel->req_local_mem, key, &shader->sel->sinfo,
+                                       &shader->var_sinfo, &shader->glsl_strings);
++      vrend_native_end(native);
+       if (!ret) {
+          vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SHADER, shader->sel->type);
+          return -1;
+@@ -5195,7 +5205,10 @@
+    if (!tokens)
+       return ENOMEM;
+ 
+-   if (!tgsi_text_translate(shader_buf, tokens, num_tokens + 10)) {
++   struct vrend_context *native = vrend_native_begin(ctx);
++   bool translated = tgsi_text_translate(shader_buf, tokens, num_tokens + 10);
++   vrend_native_end(native);
++   if (!translated) {
+       free(tokens);
+       return EINVAL;
+    }
+--- a/src/mesa/util/u_debug.c
++++ b/src/mesa/util/u_debug.c
+@@ -253,7 +253,7 @@
+        * we compare 'start' up to 'str-1' with 'name'. */
+ 
+       while (1) {
+-         if (!*str || !(isalnum(*str) || *str == '_')) {
++         if (!*str || !(isalnum((unsigned char)*str) || *str == '_')) {
+             if (str-start == name_len &&
+                 !memcmp(start, name, name_len)) {
+                return true;
+@@ -275,16 +275,14 @@
+ 
+ 
+ uint64_t
+-debug_get_flags_option(const char *name,
+-                       const struct debug_named_value *flags,
+-                       uint64_t dfault)
++debug_parse_flags_option(const char *name, const char *str,
++                         const struct debug_named_value *flags,
++                         uint64_t dfault)
+ {
+    uint64_t result;
+-   const char *str;
+    const struct debug_named_value *orig = flags;
+    unsigned namealign = 0;
+ 
+-   str = os_get_option(name);
+    if (!str)
+       result = dfault;
+    else if (!strcmp(str, "help")) {
+@@ -318,6 +316,14 @@
+    return result;
+ }
+ 
++uint64_t
++debug_get_flags_option(const char *name,
++                       const struct debug_named_value *flags,
++                       uint64_t dfault)
++{
++   return debug_parse_flags_option(name, os_get_option(name), flags, dfault);
++}
++
+ 
+ void
+ _debug_assert_fail(const char *expr, const char *file, unsigned line,
+--- a/src/mesa/util/u_debug.h
++++ b/src/mesa/util/u_debug.h
+@@ -389,6 +389,11 @@
+                        const struct debug_named_value *flags,
+                        uint64_t dfault);
+ 
++uint64_t
++debug_parse_flags_option(const char *name, const char *str,
++                         const struct debug_named_value *flags,
++                         uint64_t dfault);
++
+ #define DEBUG_GET_ONCE_OPTION(suffix, name, dfault) \
+ static const char * \
+ debug_get_option_ ## suffix (void) \
+--- a/src/vrend/vrend_debug.c
++++ b/src/vrend/vrend_debug.c
+@@ -28,10 +28,6 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <stdatomic.h>
+-
+-#ifdef _WIN32
+-#include <process.h>
+-#endif
+ 
+ static const char *command_names[VIRGL_MAX_COMMANDS] = {
+    "NOP",
+@@ -114,24 +110,6 @@
+    "MSAA_SURFACE"
+ };
+ 
+-#ifdef _WIN32
+-static int setenv(const char *name, const char *value, int overwrite)
+-{
+-    int errcode = 0;
+-    if(!overwrite) {
+-        size_t envsize = 0;
+-        errcode = getenv_s(&envsize, NULL, 0, name);
+-        if(errcode || envsize) return errcode;
+-    }
+-    return _putenv_s(name, value);
+-}
+-
+-static int unsetenv(const char *name)
+-{
+-   return _putenv_s(name, NULL);
+-}
+-#endif
+-
+ const char *vrend_get_comand_name(enum virgl_context_cmd cmd)
+ {
+    if (cmd < VIRGL_MAX_COMMANDS)
+@@ -175,20 +153,8 @@
+ 
+ int vrend_get_debug_flags(const char *flagstring)
+ {
+-   int retval;
+-   char buf[1024] = "";
+-
+-   /* Unfortunately the available function to scan the flags take the string
+-    * from the environment. The alternative to using setenv would be to
+-    * duplicate code or to change the gallium/util intefaces and diverge more
+-    * from mesa. So just stick to the environment variable. */
+-   snprintf(buf, 1024, "VREND_TEMP_DEBUG_STRING_%d", getpid());
+-   setenv(buf, flagstring, 1);
+-
+-   retval = (int)debug_get_flags_option(buf,
+-                                        vrend_debug_options, 0);
+-   unsetenv(buf);
+-   return retval;
++   return (int)debug_parse_flags_option("guest VREND_DEBUG", flagstring,
++                                       vrend_debug_options, 0);
+ }
+ 
+ void vrend_init_debug_flags(void)
