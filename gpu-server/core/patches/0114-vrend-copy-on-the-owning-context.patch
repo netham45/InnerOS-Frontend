@@ -1,0 +1,78 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -11847,6 +11847,23 @@
+    }
+ }
+ 
++static void vrend_copy_image_on_owner(struct vrend_context *ctx,
++                                     struct vrend_resource *src, struct vrend_resource *dst,
++                                     uint32_t src_level, const struct pipe_box *box,
++                                     uint32_t dst_level, uint32_t x, uint32_t y, uint32_t z)
++{
++   struct vrend_context *native = vrend_exclusive_native_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (native && !strcmp(ctx->debug_name, "slow-native-texture-copy")) {
++      const struct timespec delay = { .tv_sec = 2 };
++      virgl_warn("synthetic guest native texture copy begin\n");
++      thrd_sleep(&delay, NULL);
++   }
++#endif
++   vrend_copy_sub_image(src, dst, src_level, box, dst_level, x, y, z);
++   vrend_native_end(native);
++}
++
+ static bool resource_dest_contains_box(struct vrend_resource *src_res,
+                                        struct vrend_resource *dst_res,
+                                        uint32_t dst_level,
+@@ -11951,8 +11968,10 @@
+       /* do a buffer copy */
+       VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: buffer copy %d+%d\n",
+                   src_box->x, src_box->width);
++      struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+       vrend_resource_buffer_copy(ctx, src_res, dst_res, dstx,
+                                  src_box->x, src_box->width);
++      vrend_native_end(native);
+       return;
+    }
+ 
+@@ -11966,8 +11985,8 @@
+        format_is_copy_compatible(src_res->base.format,dst_res->base.format, comp_flags) &&
+        src_res->base.nr_samples == dst_res->base.nr_samples) {
+       VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: use glCopyImageSubData\n");
+-      vrend_copy_sub_image(src_res, dst_res, src_level, src_box,
+-                           dst_level, dstx, dsty, dstz);
++      vrend_copy_image_on_owner(ctx, src_res, dst_res, src_level, src_box,
++                               dst_level, dstx, dsty, dstz);
+       return;
+    }
+ 
+@@ -11979,6 +11998,9 @@
+       return;
+    }
+ 
++   /* The framebuffer objects and temporary raster state belong to this
++    * context, while the submit reservation covers both texture operands. */
++   struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->sub->blit_fb_ids[0]);
+    VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: use glBlitFramebuffer\n");
+ 
+@@ -12033,6 +12055,7 @@
+ 
+    if (ctx->sub->rs_state.scissor)
+       glEnable(GL_SCISSOR_TEST);
++   vrend_native_end(native);
+ }
+ 
+ 
+@@ -12568,9 +12591,8 @@
+        info->src.box.height == info->dst.box.height &&
+        info->src.box.depth == info->dst.box.depth) {
+       VREND_DEBUG(dbg_blit, ctx,  "  Use glCopyImageSubData\n");
+-      vrend_copy_sub_image(src_res, dst_res, info->src.level, &info->src.box,
+-                           info->dst.level, info->dst.box.x, info->dst.box.y,
+-                           info->dst.box.z);
++      vrend_copy_image_on_owner(ctx, src_res, dst_res, info->src.level, &info->src.box,
++                               info->dst.level, info->dst.box.x, info->dst.box.y, info->dst.box.z);
+    } else {
+       VREND_DEBUG(dbg_blit, ctx, "  Use blit_int\n");
+       vrend_renderer_blit_int(ctx, src_res, dst_res, info);
