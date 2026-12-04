@@ -431,8 +431,10 @@ struct virgl_resource {
     uint64_t serial;       /* creation order, never reused: a guest resource id is (the kernel recycles the lowest free one) */
     unsigned references;
     unsigned scanout_exports_inflight;
-    bool publicly_shared; /* another context binding or scanout alias may outlive its public ref */
+    bool publicly_shared; /* index every live attachment in its owner's access set */
     bool native_access;
+    bool external_alias, retained_bindings; /* use the audited narrow renderer path */
+    struct client *submit_owner; /* decoder's conservative attached access set */
     struct virgl_resource_waiter *access_waiters;
     struct client *private_owner; /* borrowed while this connection holds an attachment */
     bool preparing;       /* registry reservation, with no attached references yet */
@@ -468,7 +470,12 @@ static void guest_res_account(const struct virgl_resource *r, bool add);
 
 /* A connection's reference to a resource; doubly linked and found by id through the connection's hash (virgl_owned), so UNREF and
  * teardown cost the same with one resource or thirty thousand. */
-struct virgl_ref { struct virgl_ref *next, *prev; struct virgl_resource *resource; };
+struct virgl_ref {
+    struct virgl_ref *next, *prev;
+    struct virgl_ref *shared_next, **shared_link;
+    bool may_have_bindings;
+    struct virgl_resource *resource;
+};
 #endif
 #ifdef PS5WL_PS5
 struct gpud_worker_watch {
@@ -523,7 +530,8 @@ struct client {
     struct util_hash_table *virgl_owned;
     struct virgl_ref *virgl_refs;
     bool virgl_submitting, virgl_native_dirty;
-    bool virgl_shared_bindings, virgl_private_span;
+    struct virgl_ref *virgl_shared_refs;
+    bool virgl_retained_bindings; /* a previous shared detach may leave native bindings */
     struct virgl_resource_waiter *virgl_submit_waiters;
     uint64_t virgl_proof_fence;        /* protected by virgl_lock; distinct from guest sync points */
     atomic_uint_fast64_t virgl_proof_signaled;
@@ -2649,21 +2657,66 @@ static void virgl_signal_native_waiters(struct virgl_resource_waiter **list)
     pthread_mutex_unlock(&virgl_resource_wait_lock);
 }
 
-static void virgl_wait_for_native_access(struct virgl_resource_waiter **list, bool bound)
+enum virgl_wait_lane { VIRGL_REGISTRY, VIRGL_CTX0, VIRGL_GUEST };
+
+static void virgl_wait_for_native_access(struct virgl_resource_waiter **list,
+                                         enum virgl_wait_lane lane)
 {
     struct virgl_resource_waiter waiter = {
         .next = *list, .ready = PTHREAD_COND_INITIALIZER,
     };
     *list = &waiter;
-    if (bound) virgl_end();
+    if (lane != VIRGL_REGISTRY) virgl_end();
     else gpud_fair_unlock(&virgl_lock);
     pthread_mutex_lock(&virgl_resource_wait_lock);
     while (!waiter.complete)
         pthread_cond_wait(&waiter.ready, &virgl_resource_wait_lock);
     pthread_mutex_unlock(&virgl_resource_wait_lock);
     pthread_cond_destroy(&waiter.ready);
-    if (bound) virgl_begin();
+    if (lane == VIRGL_CTX0) virgl_begin();
+    else if (lane == VIRGL_GUEST) virgl_begin_guest();
     else gpud_fair_lock(&virgl_lock);
+}
+
+/* A connection's owner lock keeps these references live while its thread
+ * sleeps. Take the entire set before decode; never wait while holding part
+ * of it. First sharing cannot change the set during a native span. */
+static struct virgl_resource *virgl_shared_blocker(const struct client *c)
+{
+    for (const struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
+        struct virgl_resource *res = ref->resource;
+        if (res->submit_owner || res->native_access || res->backing_busy)
+            return res;
+    }
+    return NULL;
+}
+
+static bool virgl_claim_shared(struct client *c, bool decode)
+{
+    bool widen = !c->virgl_retained_bindings;
+    for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
+        struct virgl_resource *res = ref->resource;
+        res->submit_owner = c;
+        ref->may_have_bindings |= decode;
+        widen &= !res->external_alias && !res->blob_size &&
+                 !res->retained_bindings && !res->retiring;
+    }
+    return widen;
+}
+
+static void virgl_release_shared(struct client *c)
+{
+    for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
+        struct virgl_resource *res = ref->resource;
+        res->submit_owner = NULL;
+        virgl_signal_native_waiters(&res->access_waiters);
+    }
+}
+
+static void virgl_wait_shared_use(struct virgl_resource *res, enum virgl_wait_lane lane)
+{
+    while (res && res->submit_owner)
+        virgl_wait_for_native_access(&res->access_waiters, lane);
 }
 
 #if PS5WL_GPUD_UNLOCKED_COMPILE
@@ -2671,18 +2724,12 @@ static void virgl_wait_for_native_access(struct virgl_resource_waiter **list, bo
  * The release hook leaves its EGL context current and the registry lease
  * is taken back before the caller resumes registry work. */
 static _Thread_local bool virgl_unlock_armed;
-static _Thread_local struct client *virgl_submit_owner;
+static _Thread_local bool virgl_submit_widen;
 
-/* Until the decoder can classify each access, the safe closure is every
- * backing this context has ever attached, including inherited bindings.
- * A first external attachment waits for the already admitted private span
- * and disables widening for subsequent work by both participants. */
-static bool virgl_reserve_exclusive_native(void)
+/* The shared access set remains reserved through decoder epilogue. */
+static bool virgl_allow_reserved_native(void)
 {
-    struct client *c = virgl_submit_owner;
-    if (!c || c->virgl_shared_bindings) return false;
-    c->virgl_private_span = true;
-    return true;
+    return virgl_submit_widen;
 }
 static int virgl_blocking_release(void *cookie)
 {
@@ -2717,22 +2764,28 @@ static void virgl_blocking_reacquire(void *cookie)
  * must observe a real native fence, not just the absence of guest waits. */
 static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int ndw)
 {
+    struct virgl_resource *blocker;
+    while ((blocker = virgl_shared_blocker(c)))
+        virgl_wait_for_native_access(&blocker->access_waiters, VIRGL_GUEST);
 #ifdef PS5WL_GPUD_INPLACE
     if (atomic_load(&virgl_rammap_quiescing)) return ESHUTDOWN;
     virgl_decodes_inflight++;
 #endif
     c->virgl_submitting = c->virgl_native_dirty = true;
+    const bool widen = virgl_claim_shared(c, true);
 #if PS5WL_GPUD_UNLOCKED_COMPILE
     virgl_unlock_armed = true;
-    virgl_submit_owner = c;
+    virgl_submit_widen = widen;
+#else
+    (void)widen;
 #endif
     const int rc = virgl_renderer_submit_cmd(buffer, c->virgl_ctx, ndw);
 #if PS5WL_GPUD_UNLOCKED_COMPILE
     virgl_unlock_armed = false;
-    virgl_submit_owner = NULL;
+    virgl_submit_widen = false;
 #endif
     c->virgl_submitting = false;
-    c->virgl_private_span = false;
+    virgl_release_shared(c);
     virgl_signal_native_waiters(&c->virgl_submit_waiters);
 #ifdef PS5WL_GPUD_INPLACE
     virgl_decodes_inflight--;
@@ -2857,7 +2910,7 @@ static bool virgl_initialize(void)
 #endif
 #if PS5WL_GPUD_UNLOCKED_COMPILE
                     virgl_renderer_set_blocking_hooks(virgl_blocking_release, virgl_blocking_reacquire, NULL);
-                    virgl_renderer_set_exclusive_native_hook(virgl_reserve_exclusive_native);
+                    virgl_renderer_set_exclusive_native_hook(virgl_allow_reserved_native);
 #endif
 #if PS5WL_GPUD_LOG_FWD
                     /* what the live GPU clock does (counter bits, GL_TIMESTAMP, glQueryCounter) */
@@ -3116,6 +3169,7 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
     if (!ps5wl_attach_runs_decode(p, n, VIRGL_INPLACE_MAX_RUNS, &rq)) return EINVAL;
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, rq.id);
+    virgl_wait_shared_use(res, VIRGL_CTX0);
     if (atomic_load(&virgl_rammap_quiescing) ||
         (res && (res->backing_busy || res->retiring ||
                  (res->inplace_owner && res->inplace_owner != c->virgl_ctx)))) {
@@ -3248,9 +3302,22 @@ static void virgl_release_native_storage(struct client *c, struct virgl_resource
         virgl_renderer_destroy_detached_resource(native); /* the helper could not bind; ctx0 is current */
 }
 
-static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_unmapped)
+static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
+                          bool core_unmapped, bool closing)
 {
     struct virgl_resource *resource = ref->resource;
+    virgl_wait_shared_use(resource, VIRGL_CTX0);
+    if (ref->shared_link) {
+        *ref->shared_link = ref->shared_next;
+        if (ref->shared_next) ref->shared_next->shared_link = ref->shared_link;
+        if (!closing && ref->may_have_bindings &&
+            virgl_renderer_resource_may_have_bindings(resource->id)) {
+            /* Native state can retain the old object after a public UNREF.
+             * Preserve the narrow audited path on either side of this edge. */
+            c->virgl_retained_bindings = true;
+            resource->retained_bindings = true;
+        }
+    }
     if (resource->private_owner == c) resource->private_owner = NULL;
     pthread_mutex_lock(&virgl_blob_lock);
     if (ref->prev) ref->prev->next = ref->next;
@@ -3477,14 +3544,37 @@ static void virgl_end_resource_access(struct virgl_resource *res)
     virgl_signal_native_waiters(&res->access_waiters);
 }
 
+static void virgl_share_ref(struct client *c, struct virgl_ref *ref)
+{
+    ref->shared_link = &c->virgl_shared_refs;
+    ref->shared_next = c->virgl_shared_refs;
+    if (ref->shared_next) ref->shared_next->shared_link = &ref->shared_next;
+    c->virgl_shared_refs = ref;
+}
+
+static void virgl_make_shared(struct virgl_resource *res)
+{
+    if (res->publicly_shared) return;
+    if (res->private_owner) {
+        struct client *owner = res->private_owner;
+        struct virgl_ref *ref = virgl_owned_ref(owner, res->id);
+        ref->may_have_bindings = true; /* it could bind before publication to peers */
+        virgl_share_ref(owner, ref);
+        res->private_owner = NULL;
+    }
+    res->publicly_shared = true;
+}
+
 static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
 {
-    if (resource->preparing || resource->retiring || resource->backing_busy || resource->native_access)
+    if (resource->preparing || resource->retiring || resource->backing_busy ||
+        resource->native_access || resource->submit_owner)
         return EBUSY;
-    if (resource->private_owner && resource->private_owner->virgl_private_span)
-        return EBUSY; /* external attachment must wait on this owner first */
+    if (resource->private_owner && resource->private_owner->virgl_submitting)
+        return EBUSY; /* the existing owner's access set is still in use */
     struct virgl_ref *ref = malloc(sizeof(*ref));
     if (!ref) return ENOMEM;
+    ref->may_have_bindings = false;
     ref->resource = resource;
     if (util_hash_table_set(c->virgl_owned, virgl_key(resource->id), ref) != PIPE_OK) {
         free(ref); return ENOMEM;
@@ -3495,13 +3585,11 @@ static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
     if (ref->next) ref->next->prev = ref;
     c->virgl_refs = ref;
     resource->references++;
-    if (resource->references > 1 || resource->publicly_shared || resource->venus_import) {
-        c->virgl_shared_bindings = true;
-        if (resource->private_owner)
-            resource->private_owner->virgl_shared_bindings = true;
-        resource->publicly_shared = true;
-        resource->private_owner = NULL;
+    if (resource->references > 1 || resource->publicly_shared || resource->external_alias) {
+        virgl_make_shared(resource);
+        virgl_share_ref(c, ref);
     } else {
+        ref->shared_link = NULL;
         resource->private_owner = c;
     }
     c->resources++;
@@ -3537,7 +3625,15 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
     if (virgl_owned(c, id)) {
         status = EEXIST;
     } else if (res) {
-        status = !res->venus_import || res->venus_dev != st->st_dev ||
+        const uint64_t generation = res->serial;
+        while (res && res->serial == generation && res->venus_import &&
+               res->venus_dev == st->st_dev && res->venus_ino == st->st_ino &&
+               res->venus_size == size && res->submit_owner) {
+            virgl_wait_for_native_access(&res->access_waiters, VIRGL_CTX0);
+            res = util_hash_table_get(virgl_resources, virgl_key(id));
+        }
+        status = !res || res->serial != generation ? ENOENT :
+                 !res->venus_import || res->venus_dev != st->st_dev ||
                  res->venus_ino != st->st_ino || res->venus_size != size ?
                  EINVAL : virgl_attach_ref(c, res);
     } else {
@@ -3560,6 +3656,8 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
             } else {
                 res->id = id;
                 res->venus_import = true;
+                res->external_alias = true;
+                res->serial = ++virgl_resource_serial;
                 res->venus_dev = st->st_dev;
                 res->venus_ino = st->st_ino;
                 res->venus_size = size;
@@ -3638,6 +3736,7 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
         goto out;
     }
     res->id = id;
+    res->serial = ++virgl_resource_serial;
     const struct virgl_renderer_resource_create_blob_args args = {
         .res_handle = id, .ctx_id = c->virgl_ctx,
         .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
@@ -4083,14 +4182,10 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
     const uint64_t generation = res ? res->serial : 0;
     while (res && res->serial == generation && !res->retiring) {
         struct client *owner = res->private_owner;
-        if (res->native_access || res->backing_busy) {
-            /* A first attachment cannot overtake a readback/export or
-             * observe its backing before the provider publishes it. */
-            if (res->native_access) res->publicly_shared = true;
-            virgl_wait_for_native_access(&res->access_waiters, false);
-        } else if (owner && owner != c && owner->virgl_private_span) {
-            owner->virgl_shared_bindings = true;
-            virgl_wait_for_native_access(&owner->virgl_submit_waiters, false);
+        if (res->native_access || res->backing_busy || res->submit_owner) {
+            virgl_wait_for_native_access(&res->access_waiters, VIRGL_REGISTRY);
+        } else if (owner && owner != c && owner->virgl_submitting) {
+            virgl_wait_for_native_access(&owner->virgl_submit_waiters, VIRGL_REGISTRY);
         } else {
             break;
         }
@@ -4149,6 +4244,7 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
     if (!scanout_mesa_release) return ENOTSUP;
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, id);
+    virgl_wait_shared_use(res, VIRGL_CTX0);
     uint32_t status = 0;
     struct ps5wl_scanout_export *image = NULL;
     if (!res) status = ENOENT;
@@ -4281,9 +4377,8 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                             image->next = scanout_live;
                             scanout_live = image;
                             scanout_count++;
-                            res->publicly_shared = true;
-                            c->virgl_shared_bindings = true;
-                            res->private_owner = NULL;
+                            res->external_alias = true;
+                            virgl_make_shared(res);
                             out[0] = 0;
                             out[1] = PS5WL_SCANOUT_DESC_WORDS + 2;
                             out[2] = (uint32_t)image->handle;
@@ -4381,6 +4476,7 @@ static uint32_t virgl_attach_backing(struct client *c, uint32_t id, uint64_t siz
     if (!c->virgl_ctx) return EINVAL;
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, id);
+    virgl_wait_shared_use(res, VIRGL_CTX0);
     const char *stage = "ok";
     int os_errno = 0;
     int rc = 0;
@@ -4433,6 +4529,7 @@ static uint32_t virgl_detach_owned_backing(struct client *c, uint32_t id)
     if (!c->virgl_ctx) return EINVAL;
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, id);
+    virgl_wait_shared_use(res, VIRGL_CTX0);
     uint32_t rc = !res ? ENOENT : !res->backing_attached ? EINVAL : 0;
     if (!rc) rc = virgl_detach_backing(res, false);
     virgl_end();
@@ -4448,6 +4545,7 @@ static uint32_t virgl_staging_push(struct client *c, const uint32_t *p)
     const uint32_t bytes = p[3];
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, p[0]);
+    virgl_wait_shared_use(res, VIRGL_CTX0);
     uint32_t rc = !res || !res->backing_attached ? ENOENT :
                   offset > res->staging.iov_len ||
                   bytes > res->staging.iov_len - offset ? EINVAL : 0;
@@ -4470,6 +4568,12 @@ int gpud_vtest_replay_staging_write(uint32_t id, uint64_t offset,
     virgl_begin();
     struct virgl_resource *res = virgl_resources ?
         util_hash_table_get(virgl_resources, virgl_key(id)) : NULL;
+    const uint64_t generation = res ? res->serial : 0;
+    while (res && res->serial == generation && res->submit_owner) {
+        virgl_wait_for_native_access(&res->access_waiters, VIRGL_CTX0);
+        res = util_hash_table_get(virgl_resources, virgl_key(id));
+    }
+    if (res && res->serial != generation) res = NULL;
     int rc = !res || !res->backing_attached || !res->staging.iov_base ?
              -ENOENT : offset > res->staging.iov_len ||
              length > res->staging.iov_len - offset ? -ERANGE : 0;
@@ -4486,6 +4590,7 @@ static uint32_t virgl_staging_release_locked(struct client *c, uint32_t id,
 {
     if (!c->virgl_ctx) return EINVAL;
     struct virgl_resource *res = virgl_owned(c, id);
+    virgl_wait_shared_use(res, VIRGL_CTX0);
     if (!res || !res->backing_attached || res->venus_import || res->blob_size)
         return ENOENT;
     if (!bytes || bytes > VIRGL_BACKING_RESOURCE_MAX ||
@@ -4531,6 +4636,7 @@ static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p
     size_t scratch = bytes;
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, p[0]);
+    virgl_wait_shared_use(res, VIRGL_CTX0);
     uint32_t rc = !res || !res->backing_attached ? ENOENT :
                   bytes > VIRGL_STAGING_MAX || offset > res->staging.iov_len ||
                   bytes > res->staging.iov_len - offset ? EINVAL : 0;
@@ -4548,6 +4654,7 @@ static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p
             /* This worker owns this client's reference for the whole PULL;
              * other clients cannot destroy the last reference underneath it. */
             virgl_begin();
+            virgl_wait_shared_use(res, VIRGL_CTX0);
             memcpy(copy, (char *)res->staging.iov_base + offset + sent, chunk);
             virgl_end();
         }
@@ -4611,6 +4718,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
     };
     virgl_begin_guest();
     struct virgl_resource *res = virgl_owned(c, p[0]);
+    virgl_wait_shared_use(res, VIRGL_GUEST);
     virgl_layout(res, layout, size);
     bool ok = !size[0] && bytes == size[1];
 #if PS5WL_GPUD_LOG_FWD
@@ -4638,6 +4746,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
         if (private) {
             virgl_unlock_armed = false;
             c->virgl_submitting = false;
+            virgl_signal_native_waiters(&c->virgl_submit_waiters);
             virgl_end_resource_access(res);
         }
 #endif
@@ -4747,9 +4856,15 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry)
             serviced = false;
             goto out;
         }
+        if (virgl_shared_blocker(c)) {
+            *retry = true;
+            virgl_end();
+            goto out;
+        }
         /* A foreign BACKING proof must not bind this context while it
          * owns a native query span. Query bytes are copied after reacquire. */
         c->virgl_submitting = true;
+        virgl_claim_shared(c, false);
 #if PS5WL_GPUD_UNLOCKED_COMPILE
         virgl_unlock_armed = true;
 #endif
@@ -4758,6 +4873,8 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry)
         virgl_unlock_armed = false;
 #endif
         c->virgl_submitting = false;
+        virgl_release_shared(c);
+        virgl_signal_native_waiters(&c->virgl_submit_waiters);
         virgl_end();
     }
 out:
@@ -4793,7 +4910,7 @@ again:;
         }
     }
     if (busy) {
-        virgl_wait_for_native_access(&busy->virgl_submit_waiters, true);
+        virgl_wait_for_native_access(&busy->virgl_submit_waiters, VIRGL_CTX0);
         goto again;
     }
 }
@@ -5169,7 +5286,8 @@ static bool virgl_peer_idle(struct client *c)
 
     do {
         if (virgl_enter(true, false)) {
-            (void)virgl_renderer_poll_context_query_fences(c->virgl_ctx);
+            if (!virgl_shared_blocker(c))
+                (void)virgl_renderer_poll_context_query_fences(c->virgl_ctx);
             const uint32_t status = virgl_native_ready(c);
             virgl_end();
             if (status != VR_PROOF_PENDING)
@@ -5206,7 +5324,7 @@ static uint32_t virgl_backing_ready(const struct client *owner, const struct vir
 static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool storage)
 {
     struct virgl_resource *r = ref->resource;
-    if (r->backing_busy || (storage && r->scanout_exports_inflight))
+    if (r->submit_owner || r->backing_busy || (storage && r->scanout_exports_inflight))
         return VR_PROOF_PENDING;
 
     if (storage) {
@@ -5220,7 +5338,7 @@ static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool s
         if (virgl_detach_backing(r, true) != 0)
             return VR_PROOF_REFUSED;    /* keep both the renderer ID and backing pinned */
     }
-    virgl_drop_ref(c, ref, false);
+    virgl_drop_ref(c, ref, false, c->virgl_retire.kind == VR_PROOF_CLOSE);
     return VR_PROOF_DONE;
 }
 
@@ -5269,7 +5387,7 @@ static uint32_t virgl_retire_step(struct client *c)
     if (r->unproved_writer)
         return VR_PROOF_REFUSED;
     r->retiring = true;
-    if (r->backing_busy || r->scanout_exports_inflight)
+    if (r->submit_owner || r->backing_busy || r->scanout_exports_inflight)
         return VR_PROOF_PENDING;
     if (kind == VR_PROOF_OWNER)
         return r->references == 1 ? virgl_retire_ref(c, ref, true) : VR_PROOF_PENDING;
@@ -5891,7 +6009,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             if (n != 1 || !virgl_owned(c, p[0])) return false;
             virgl_begin();
             struct virgl_ref *ref = virgl_owned_ref(c, p[0]);
-            if (ref) virgl_drop_ref(c, ref, true); /* core unmaps before UNREF */
+            if (ref) virgl_drop_ref(c, ref, true, false); /* core unmaps before UNREF */
             virgl_end();
             return true;
         }
@@ -6441,7 +6559,7 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_disown(c);
 #endif
-        while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs, false); /* peer EOF: guest may remain mapped */
+        while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs, false, true);
         virgl_destroy_guest_context(c);
 #if !defined(PS5WL_PS5)
         /* The native leak fixture samples actual teardown, not the guest
