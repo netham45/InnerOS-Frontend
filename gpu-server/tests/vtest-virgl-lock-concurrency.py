@@ -26,6 +26,7 @@ A whole-frame clear runs on the framebuffer owner, excluding shared readers.
 An unpublished HOST3D mapping excludes reuse of its ID, not other rendering.
 A retained framebuffer binding reserves its old storage, not a reused wire ID.
 A framebuffer clear can overlap while its earlier query is unpublished.
+A native texture copy retains both operands while unrelated rendering proceeds.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -404,6 +405,29 @@ def check_query_pending_clear(path, log, server, other, query_gate):
             if struct.unpack('=IIQ', stream.read(16))[0] != 1:
                 raise RuntimeError('covering fence retired without the finished query result')
     print('PASS owner clear overlaps with a pending query without retiring its fence early')
+
+
+def check_shared_copy(path, log, server, other):
+    with context(path, 'slow-native-texture-copy') as writer, \
+         context(path, 'shared-copy-reader') as peer, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        src, dst = 9035, 9036
+        wait_timeline_point(writer, clear_red_frame(writer, src))
+        allocate_framebuffer(writer, dst)
+        send(peer, ATTACH_GLOBAL, [dst])
+        if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not share the copy destination')
+        words = [17 | (13 << 16), dst, 0, 0, 0, 0, src, 0, 0, 0, 0, 16, 16, 1]
+        job = pool.submit(submit_timeline_point, writer, words)
+        wait_for_marker(log, server, 'synthetic guest native texture copy begin')
+        request_red_frame(peer, dst)
+        wait_timeline_point(other, clear_red_frame(other, 9037))
+        read_red_frame(other, 9037)
+        if job.done() or select.select([peer], [], [], 0)[0]:
+            raise RuntimeError('the destination was readable before the copy')
+        wait_timeline_point(writer, job.result(timeout=5))
+        receive_frame(peer)
+    print('PASS held native texture copy excludes its reader but not unrelated rendering')
 
 
 def check_retained_framebuffer(path, log, server, other):
@@ -786,6 +810,7 @@ def main(executable):
                     check_framebuffer_clear(work / 'vtest', log, server, other)
                     check_query_pending_clear(work / 'vtest', log, server, other, query_gate)
                     check_retained_framebuffer(work / 'vtest', log, server, other)
+                    check_shared_copy(work / 'vtest', log, server, other)
                     check_pending_blob(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
