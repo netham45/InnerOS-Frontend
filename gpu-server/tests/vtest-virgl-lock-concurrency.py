@@ -15,6 +15,9 @@ An unrelated framebuffer clear and readback pass a held GLSL translation.
 Independent drawing also passes readback; attach of that backing waits.
 The first deferred fence also survives a second context arriving during dispatch.
 Fence-only batches with no decoded commands must still retire.
+Two contexts with disjoint shared bindings can render concurrently; an
+attachment to the dispatch buffer waits for its owning submit.
+Dropping an attachment that never acquired a native ref restores overlap.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -132,10 +135,6 @@ IMM[0] UINT32 {0, 16909060, 0, 0}
     ]
 
 
-def compute_store(sock, target):
-    return submit_timeline_point(sock, compute_store_words(sock, target))
-
-
 def check_first_context_transition(path, log, server):
     with context(path, 'slow-native-dispatch-transition') as first:
         words = compute_store_words(first, 8999)
@@ -162,6 +161,25 @@ def check_first_context_transition(path, log, server):
                 if not select.select([older], [], [], 0)[0] or older.read(1) != b'\x01':
                     raise RuntimeError('deferred predecessor fence did not retire')
     print('PASS second-context publication did not bind an active deferred-fence owner')
+
+
+def check_unbound_shared_detach(path, log, server):
+    with context(path, 'slow-native-dispatch-after-detach') as writer, \
+         context(path, 'unbound-importer') as peer:
+        target = 8998
+        words = compute_store_words(writer, target)
+        send(peer, ATTACH_GLOBAL, [target])
+        if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not share the unbound buffer')
+        send(peer, 6, [0])  # Opaque submit, but no native reference acquired.
+        send(peer, 3, [target])
+        send(peer, 10)
+        receive(peer, 10, 0)
+        with os.fdopen(timeline_wait_fd(writer, submit_timeline_point(writer, words)), 'rb', buffering=0) as ready:
+            wait_for_marker(log, server, 'synthetic guest slow-native-dispatch-after-detach begin')
+            if not select.select([ready], [], [], 4)[0] or ready.read(1) != b'\x01':
+                raise RuntimeError('dispatch after unbound detach did not retire')
+    print('PASS an unbound detach does not disable the owner’s native span')
 
 
 def clear_red_frame(sock, target):
@@ -296,6 +314,7 @@ def main(executable):
                 else:
                     raise RuntimeError('vtest did not start')
                 check_first_context_transition(work / 'vtest', log, server)
+                check_unbound_shared_detach(work / 'vtest', log, server)
                 with context(work / 'vtest', 'slow-fence-ctx10') as slow, \
                      context(work / 'vtest', 'independent-resource-ctx2') as other:
                     # Warm the native GL buffer path before timing the second
@@ -398,6 +417,7 @@ def main(executable):
                         print('PASS unrelated render during readback; same-resource attach saw the exact bytes')
                     with context(work / 'vtest', 'slow-native-dispatch') as compute, \
                          context(work / 'vtest', 'shared-compute-reader') as reader, \
+                         context(work / 'vtest', 'existing-attachments') as peer, \
                          ThreadPoolExecutor(max_workers=1) as pool:
                         frame = 9016
                         setup_triangle(other, frame, 9017)
@@ -406,18 +426,26 @@ def main(executable):
                                 raise RuntimeError('triangle setup did not complete')
                         read_red_frame(other, frame)
                         target = 9015
-                        job = pool.submit(compute_store, compute, target)
+                        words = compute_store_words(compute, target)
+                        for ident in (target, frame):
+                            send(peer, ATTACH_GLOBAL, [ident])
+                            if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+                                raise RuntimeError('initial shared attachment failed')
+                        job = pool.submit(submit_timeline_point, compute, words)
                         wait_for_marker(log, server, 'synthetic guest slow-native-dispatch begin')
                         send(reader, ATTACH_GLOBAL, [target])
+                        send(peer, 6, [0])  # Opaque batch with the buffer already attached.
+                        send(peer, 10)
                         with os.fdopen(timeline_wait_fd(other, draw_red_frame(other)), 'rb', buffering=0) as independent:
                             if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
                                 raise RuntimeError('unrelated rendering waited for compute dispatch')
                         read_red_frame(other, frame)
-                        if job.done() or select.select([reader], [], [], 0)[0]:
-                            raise RuntimeError('dispatch completed or same-buffer attach overtook it')
+                        if job.done() or select.select([reader, peer], [], [], 0)[0]:
+                            raise RuntimeError('same-backing access overtook the writer')
                         ident = job.result(timeout=5)
                         if receive(reader, ATTACH_GLOBAL, 1) != (0,):
                             raise RuntimeError('shared buffer attachment did not resume after dispatch')
+                        receive(peer, 10, 0)
                         with os.fdopen(timeline_wait_fd(compute, ident), 'rb', buffering=0) as written:
                             if not select.select([written], [], [], 5)[0] or written.read(1) != b'\x01':
                                 raise RuntimeError('compute output fence did not retire')
@@ -425,7 +453,7 @@ def main(executable):
                         with reader.makefile('rb') as stream:
                             if stream.read(4) != struct.pack('=I', 16909060):
                                 raise RuntimeError('a shared SSBO did not preserve compute output')
-                        print('PASS unrelated render during dispatch; same-buffer attach sees real compute output')
+                        print('PASS disjoint shared bindings overlap; same-buffer attach sees real compute output')
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
