@@ -784,8 +784,10 @@ enum { VR_PROOF_REF = 1, VR_PROOF_BACKING, VR_PROOF_OWNER, VR_PROOF_CLOSE, VR_PR
 enum { VR_PROOF_DONE = 0, VR_PROOF_PENDING, VR_PROOF_REFUSED };
 static pthread_mutex_t virgl_proof_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t virgl_proof_cond = PTHREAD_COND_INITIALIZER;
-static pthread_t virgl_proof_worker;
-static bool virgl_proof_started, virgl_proof_stop, virgl_proof_done;
+#define VIRGL_PROOF_WORKERS 2
+static pthread_t virgl_proof_workers[VIRGL_PROOF_WORKERS];
+static unsigned virgl_proof_started, virgl_proof_done;
+static bool virgl_proof_stop;
 static struct client *virgl_proof_head, **virgl_proof_tail = &virgl_proof_head;
 
 /* vrend may join its sync worker during cleanup. Run it off the compositor's
@@ -5290,8 +5292,9 @@ static uint32_t virgl_retire_step(struct client *c)
     return VR_PROOF_DONE;
 }
 
-/* Native destruction or UNMAP may sleep. Keep those operations off every
- * command dispatcher. Each connection has at most one embedded record. */
+/* Native destruction or UNMAP may sleep. Allow independent connections
+ * to retire concurrently, with one embedded record per connection and
+ * bounded worker credit. The queue lock owns no native work. */
 static void *virgl_proof_main(void *unused)
 {
     (void)unused;
@@ -5322,7 +5325,7 @@ static void *virgl_proof_main(void *unused)
         c->virgl_proof_running = false;
         pthread_cond_broadcast(&virgl_proof_cond);
     }
-    virgl_proof_done = true;
+    virgl_proof_done++;
     pthread_cond_broadcast(&virgl_proof_cond);
     pthread_mutex_unlock(&virgl_proof_lock);
     return NULL;
@@ -5331,8 +5334,11 @@ static void *virgl_proof_main(void *unused)
 static bool virgl_proof_enable(void)
 {
     pthread_mutex_lock(&virgl_proof_lock);
-    if (!virgl_proof_started)
-        virgl_proof_started = !pthread_create(&virgl_proof_worker, NULL, virgl_proof_main, NULL);
+    while (!virgl_proof_stop && virgl_proof_started < VIRGL_PROOF_WORKERS) {
+        if (pthread_create(&virgl_proof_workers[virgl_proof_started], NULL, virgl_proof_main, NULL))
+            break;
+        virgl_proof_started++;
+    }
     bool enabled = virgl_proof_started && !virgl_proof_stop;
     pthread_mutex_unlock(&virgl_proof_lock);
     return enabled;
@@ -5365,14 +5371,17 @@ static bool virgl_proof_shutdown(const struct timespec *until)
     virgl_proof_stop = true;
     pthread_cond_broadcast(&virgl_proof_cond);
     int error = 0;
-    while (!virgl_proof_done && !error)
+    const unsigned started = virgl_proof_started;
+    while (virgl_proof_done != started && !error)
         error = pthread_cond_timedwait(&virgl_proof_cond, &virgl_proof_lock, until);
-    bool done = virgl_proof_done;
+    const bool done = virgl_proof_done == started;
     pthread_mutex_unlock(&virgl_proof_lock);
     if (!done) return false;
-    pthread_join(virgl_proof_worker, NULL);
+    for (unsigned i = 0; i < started; ++i)
+        pthread_join(virgl_proof_workers[i], NULL);
     pthread_mutex_lock(&virgl_proof_lock);
-    virgl_proof_started = virgl_proof_stop = virgl_proof_done = false;
+    virgl_proof_started = virgl_proof_done = 0;
+    virgl_proof_stop = false;
     pthread_mutex_unlock(&virgl_proof_lock);
     return true;
 }
@@ -5411,7 +5420,7 @@ static bool virgl_retire_command(struct client *c, const uint32_t *p, uint32_t n
         *virgl_proof_tail = c;
         virgl_proof_tail = &c->virgl_proof_next;
         c->virgl_proof_queued = true;
-        pthread_cond_signal(&virgl_proof_cond);
+        pthread_cond_broadcast(&virgl_proof_cond);
     }
     result = c->virgl_retire.status;
 reply_result:
