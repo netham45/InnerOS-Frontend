@@ -24,6 +24,7 @@ Imported texture typing and refresh exclude only the same file backing.
 Native fence submission retains shared writer ordering but not the registry.
 A whole-frame clear runs on the framebuffer owner, excluding shared readers.
 An unpublished HOST3D mapping excludes reuse of its ID, not other rendering.
+A retained framebuffer binding reserves its old storage, not a reused wire ID.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -322,12 +323,19 @@ def allocate_framebuffer(sock, target):
         raise RuntimeError('could not allocate the context framebuffer')
 
 
-def submit_red_clear(sock, target):
-    return submit_timeline_point(sock, [
+def bind_framebuffer(target):
+    return [
         1 | (8 << 8) | (5 << 16), target, target, 67, 0, 0,
         5 | (3 << 16), 1, 0, target,
-        7 | (8 << 16), 1 << 2, 0x3f800000, 0, 0, 0x3f800000, 0, 0, 0,
-    ])
+    ]
+
+
+def clear_words(red, green):
+    return [7 | (8 << 16), 1 << 2, red, green, 0, 0x3f800000, 0, 0, 0]
+
+
+def submit_red_clear(sock, target):
+    return submit_timeline_point(sock, [*bind_framebuffer(target), *clear_words(0x3f800000, 0)])
 
 
 def clear_red_frame(sock, target):
@@ -356,6 +364,71 @@ def check_framebuffer_clear(path, log, server, other):
         wait_timeline_point(writer, job.result(timeout=5))
         receive_frame(peer)
     print('PASS unrelated framebuffer clear overlaps; shared reader sees exact clear pixels')
+
+
+def check_retained_framebuffer(path, log, server, other):
+    marker = 'synthetic guest native framebuffer clear begin'
+    red = clear_words(0x3f800000, 0)
+    with context(path, 'slow-native-framebuffer-clear') as writer, \
+         context(path, 'retained-clear-reader') as peer, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        target = 9029
+        allocate_framebuffer(writer, target)
+        send(peer, ATTACH_GLOBAL, [target])
+        if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not attach reader for inherited framebuffer')
+        wait_timeline_point(writer, submit_timeline_point(writer, bind_framebuffer(target)))
+        # Neither UNREF tears down the surface installed in the GL state.
+        # Reattach and detach once to exercise reusing a retained edge.
+        for cycle in range(2):
+            if cycle:
+                send(writer, ATTACH_GLOBAL, [target])
+                if receive(writer, ATTACH_GLOBAL, 1) != (0,):
+                    raise RuntimeError('could not reattach the retained framebuffer')
+            send(writer, 3, [target])
+            send(writer, 10)
+            receive(writer, 10, 0)
+
+        count = log.read_text().count(marker) + 1
+        job = pool.submit(submit_timeline_point, writer, red)
+        wait_for_marker(log, server, marker, count=count)
+        request_red_frame(peer, target)
+        wait_timeline_point(other, clear_red_frame(other, 9030))
+        read_red_frame(other, 9030)
+        if job.done() or select.select([peer], [], [], 0)[0]:
+            raise RuntimeError('inherited framebuffer failed to isolate its reader')
+        wait_timeline_point(writer, job.result(timeout=5))
+        receive_frame(peer)
+
+        send(peer, 3, [target])
+        send(peer, 10)
+        receive(peer, 10, 0)
+        allocate_framebuffer(peer, target)
+        job = pool.submit(submit_timeline_point, writer, red)
+        wait_for_marker(log, server, marker, count=count + 1)
+        new_frame = [*bind_framebuffer(target), *clear_words(0, 0x3f800000)]
+        wait_timeline_point(peer, submit_timeline_point(peer, new_frame))
+        request_red_frame(peer, target)
+        receive_frame(peer, GREEN)
+        if job.done():
+            raise RuntimeError('old native framebuffer blocked a different generation of its ID')
+        wait_timeline_point(writer, job.result(timeout=5))
+        send(writer, 15, [0x10a5])  # GET_PARAM(RETIRE_PROOF)
+        if receive(writer, 15, 2) != (1, 1):
+            raise RuntimeError('retained generation close proof unavailable')
+        request = (4, 0, 1, 0)  # CLOSE, no resource ID, nonzero nonce
+        deadline = time.monotonic() + 5
+        while True:
+            send(writer, 0x110, request)
+            result, *echo = receive(writer, 0x110, 5)
+            if tuple(echo) != request or result not in (0, 1):
+                raise RuntimeError('retained generation close proof refused')
+            if not result:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError('retained generation did not close')
+            time.sleep(.01)
+    print('PASS detached framebuffer reserves only its live generation across ID reuse')
 
 
 def setup_triangle(sock, target, vertices):
@@ -470,10 +543,10 @@ def check_pending_blob(path, log, server, other):
     print('PASS unrelated render during HOST3D mapping; reserved ID and zero fill preserved')
 
 
-def wait_for_marker(log, process, marker=FENCE_WAIT_MARKER):
+def wait_for_marker(log, process, marker=FENCE_WAIT_MARKER, *, count=1):
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
-        if marker in log.read_text(errors='replace'):
+        if log.read_text(errors='replace').count(marker) >= count:
             return
         if process.poll() is not None:
             raise RuntimeError(f'gpud exited before reaching {marker!r}')
@@ -668,6 +741,7 @@ def main(executable):
                     check_import_refresh(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
                     check_framebuffer_clear(work / 'vtest', log, server, other)
+                    check_retained_framebuffer(work / 'vtest', log, server, other)
                     check_pending_blob(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
