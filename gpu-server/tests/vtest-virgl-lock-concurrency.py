@@ -25,6 +25,7 @@ Native fence submission retains shared writer ordering but not the registry.
 A whole-frame clear runs on the framebuffer owner, excluding shared readers.
 An unpublished HOST3D mapping excludes reuse of its ID, not other rendering.
 A retained framebuffer binding reserves its old storage, not a reused wire ID.
+A framebuffer clear can overlap while its earlier query is unpublished.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -372,6 +373,39 @@ def check_framebuffer_clear(path, log, server, other):
     print('PASS unrelated framebuffer clear overlaps; shared reader sees exact clear pixels')
 
 
+def check_query_pending_clear(path, log, server, other, query_gate):
+    marker = 'synthetic guest native framebuffer clear begin'
+    with context(path, 'query-prefix-blocked') as writer, \
+         ThreadPoolExecutor(max_workers=1) as pool:
+        target, query = 9032, 9033
+        allocate_framebuffer(writer, target)
+        send(writer, CREATE_GLOBAL, [query, 0, 64, 1 << 17, 16, 1, 1, 1, 0, 0, 0])
+        if receive(writer, CREATE_GLOBAL, 1) != (0,):
+            raise RuntimeError('could not create pending query result backing')
+        words = [*bind_framebuffer(target),
+                 1 | (9 << 8) | (4 << 16), query, 0, 0, query,
+                 19 | (1 << 16), query, 20 | (1 << 16), query,
+                 21 | (2 << 16), query, 1, *clear_words(0x3f800000, 0)]
+        count = log.read_text().count(marker) + 1
+        job = pool.submit(submit_timeline_point, writer, words)
+        wait_for_marker(log, server, marker, count=count)
+        wait_timeline_point(other, clear_red_frame(other, 9034))
+        read_red_frame(other, 9034)
+        if job.done():
+            raise RuntimeError('pending-query clear did not overlap unrelated rendering')
+        with os.fdopen(timeline_wait_fd(writer, job.result(timeout=5)), 'rb', buffering=0) as ready:
+            if select.select([ready], [], [], 0)[0]:
+                raise RuntimeError('a clear published its covering fence before the query')
+            query_gate.write(b'\x01')
+            if not select.select([ready], [], [], 5)[0] or ready.read(1) != b'\x01':
+                raise RuntimeError('covering fence failed to retire after query release')
+        send(writer, 4, [query, 0, 16, 0, 0, 0, 0, 16, 1, 1, 16])
+        with writer.makefile('rb') as stream:
+            if struct.unpack('=IIQ', stream.read(16))[0] != 1:
+                raise RuntimeError('covering fence retired without the finished query result')
+    print('PASS owner clear overlaps with a pending query without retiring its fence early')
+
+
 def check_retained_framebuffer(path, log, server, other):
     marker = 'synthetic guest native framebuffer clear begin'
     red = clear_words(0x3f800000, 0)
@@ -572,9 +606,12 @@ def main(executable):
         env['LIBGL_ALWAYS_SOFTWARE'] = 'true'
         env.setdefault('EGL_PLATFORM', 'surfaceless')
         env.setdefault('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json')
-        with log.open('w') as output:
+        query_read, query_write = os.pipe()
+        with log.open('w') as output, os.fdopen(query_read, 'rb') as query_in, \
+             os.fdopen(query_write, 'wb', buffering=0) as query_gate:
+            env['GPUD_HOST_TEST_VIRGL_QUERY_GATE'] = str(query_in.fileno())
             server = subprocess.Popen([str(executable), str(work / 'vtest'), str(work / 'render')],
-                                      env=env, stdout=output, stderr=output)
+                                      env=env, stdout=output, stderr=output, pass_fds=(query_in.fileno(),))
             try:
                 for _ in range(200):
                     if (work / 'vtest').exists():
@@ -747,6 +784,7 @@ def main(executable):
                     check_import_refresh(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
                     check_framebuffer_clear(work / 'vtest', log, server, other)
+                    check_query_pending_clear(work / 'vtest', log, server, other, query_gate)
                     check_retained_framebuffer(work / 'vtest', log, server, other)
                     check_pending_blob(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
