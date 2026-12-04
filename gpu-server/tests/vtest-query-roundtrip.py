@@ -200,6 +200,14 @@ def run(exe):
             blocked.recv(23, 0)
             wait_fd = blocked.recv_fd()
             try:
+                deadline = time.monotonic() + 2
+                while True:
+                    log.seek(0)
+                    if 'synthetic VirGL query owner native wait' in log.read():
+                        break
+                    if time.monotonic() >= deadline or server.poll() is not None:
+                        raise RuntimeError('the native query never ran on its owner')
+                    time.sleep(.01)
                 check('unrelated VirGL timeline retires while query publication is held', fenced([0], 32))
                 check('held query timeline did not retire early', not select.select([wait_fd], [], [], 0)[0])
                 check('held query bytes stayed NEW', struct.unpack('<I', get(blocked_off, 4))[0] == QUERY_NEW)

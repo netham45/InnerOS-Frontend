@@ -1,0 +1,235 @@
+Subject: [PATCH] vrend: route query fences to their context owner
+
+The native-ready dispatcher returns just the context IDs to wake. A
+context worker borrows only its own pending fence list and retains the
+query-before-fence publication cutoff. Other timelines can retire while
+that worker is inside its native query call.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -955,6 +955,8 @@
+    uint64_t query_sequence;
+    bool fence_poll_blocked;
+    bool fence_fast_blocked; /* fence_mutex; this scan has seen an older query fence */
++   bool query_wake_pending;
++   bool query_poll_active;
+    struct list_head sync_link;
+    struct list_head sync_fences;
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+@@ -1701,11 +1703,13 @@
+ /* Unlike compile/link, a draw or query uses the submitting context's state.
+  * Keep it current: another client can only bind its own context (or ctx0).
+  * No vrend global state may be accessed between this pair of calls. */
++static _Thread_local struct vrend_context *vrend_query_owner;
++
+ static struct vrend_context *vrend_native_begin(struct vrend_context *ctx)
+ {
+    if (!vrend_blocking.release || !ctx || ctx == vrend_state.ctx0 ||
+        current_ctx != ctx || current_hw_ctx != ctx ||
+-       ctx->ctx_switch_pending || ctx->waiting_queries)
++       ctx->ctx_switch_pending || (ctx->waiting_queries && ctx != vrend_query_owner))
+       return NULL;
+ 
+    if (!vrend_blocking.release(vrend_blocking.cookie))
+@@ -12570,25 +12574,34 @@
+  * is held, context destruction cannot free a context named by the queue.
+  * After unlock, the callback gets only IDs, not pointers into vrend. */
+ bool vrend_poll_ready_guest_fences(void (*retire)(void *, uint32_t, uint32_t, uint64_t),
+-                                  void *cookie)
++                                  void *cookie, uint32_t *wake, size_t max_wake,
++                                  size_t *wake_count)
+ {
+    assert(vrend_state.sync_thread && !vrend_state.use_async_fence_cb);
++   bool ctx0_pending = false;
++   *wake_count = 0;
+    struct list_head ready;
+    list_inithead(&ready);
+    vrend_flush_sync_wake();
+    mtx_lock(&vrend_state.fence_mutex);
+    list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+-      if (!fence->ctx)
++      struct vrend_context *ctx = fence->ctx;
++      if (!ctx || !fence->ctx_id) {
++         ctx0_pending = true;
+          continue;
+-      if (!fence->ctx_id || fence->query_through || fence->ctx->fence_fast_blocked) {
+-         fence->ctx->fence_fast_blocked = true;
++      }
++      if (fence->query_through || ctx->fence_fast_blocked || ctx->query_poll_active) {
++         ctx->fence_fast_blocked = true;
++         if (!ctx->query_poll_active && !ctx->query_wake_pending && *wake_count < max_wake) {
++            ctx->query_wake_pending = true;
++            wake[(*wake_count)++] = fence->ctx_id;
++         }
+          continue;
+       }
+       assert(!fence->glsyncobj);
+       list_del(&fence->fences);
+       list_addtail(&fence->fences, &ready);
+    }
+-   bool still_pending = !list_is_empty(&vrend_state.fence_list);
+    list_for_each_entry(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+       if (fence->ctx)
+          fence->ctx->fence_fast_blocked = false;
+@@ -12599,7 +12612,58 @@
+       retire(cookie, fence->ctx_id, 0, fence->fence_id);
+       free(fence);
+    }
+-   return still_pending;
++   return ctx0_pending;
++}
++
++/* Only the named context's owner can do this. The embedder may release its
++ * renderer lease inside the native query calls: no other context is held
++ * in this local list and query bytes are copied after the lease returns. */
++bool vrend_poll_context_query_fences(struct vrend_context *ctx)
++{
++   assert(vrend_state.sync_thread && !vrend_state.use_async_fence_cb);
++   if (!ctx)
++      ctx = vrend_state.ctx0;
++   struct list_head ready, blocked;
++   list_inithead(&ready);
++   list_inithead(&blocked);
++   mtx_lock(&vrend_state.fence_mutex);
++   ctx->query_poll_active = true;
++   ctx->query_wake_pending = false;
++   list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
++      if (fence->ctx == ctx || (!ctx->ctx_id && !fence->ctx)) {
++         list_del(&fence->fences);
++         list_addtail(&fence->fences, &ready);
++      }
++   }
++   mtx_unlock(&vrend_state.fence_mutex);
++
++   if (!ctx->ctx_id)
++      vrend_renderer_force_ctx_0();
++   vrend_query_owner = ctx->ctx_id ? ctx : NULL;
++   list_for_each_entry_safe(struct vrend_fence, fence, &ready, fences) {
++      if (!fence->ctx || !need_fence_retire_signal_locked(fence, &ready)) {
++         free_fence_locked(fence);
++      } else if (!list_is_empty(&blocked) || !vrend_check_context_queries(ctx, fence->query_through)) {
++         list_del(&fence->fences);
++         list_addtail(&fence->fences, &blocked);
++      } else {
++         ctx->fence_retire(fence->fence_id, ctx->fence_retire_data);
++         free_fence_locked(fence);
++      }
++   }
++   vrend_query_owner = NULL;
++
++   const bool retry = !list_is_empty(&blocked);
++   mtx_lock(&vrend_state.fence_mutex);
++   if (retry)
++      list_splice(&blocked, &vrend_state.fence_list);
++   ctx->query_wake_pending = retry; /* the owner retries its local prefix */
++   ctx->query_poll_active = false;
++   bool wake_sync = !retry && !list_is_empty(&vrend_state.fence_list);
++   mtx_unlock(&vrend_state.fence_mutex);
++   if (wake_sync && vrend_notify_sync())
++      perror("failed to write to sync wake\n");
++   return retry;
+ }
+ #endif
+ 
+@@ -12697,8 +12761,19 @@
+ #if defined(__linux__) && !defined(PS5WL_PS5)
+    if (query->ctx->test_query_gate >= 0) {
+       struct pollfd gate = { .fd = query->ctx->test_query_gate, .events = POLLIN };
+-      if (poll(&gate, 1, 0) != 1 || !(gate.revents & POLLIN))
+-         return false;
++      if (poll(&gate, 1, 0) != 1 || !(gate.revents & POLLIN)) {
++         if (vrend_query_owner != query->ctx)
++            return false;
++         struct vrend_context *native = vrend_native_begin(query->ctx);
++         if (!native)
++            return false;
++         virgl_warn("synthetic VirGL query owner native wait\n");
++         int rc;
++         do { rc = poll(&gate, 1, 500); } while (rc < 0 && errno == EINTR);
++         vrend_native_end(native);
++         if (rc != 1 || !(gate.revents & POLLIN))
++            return false;
++      }
+    }
+ #endif
+    struct virgl_host_query_state state;
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -275,7 +275,10 @@
+ void vrend_return_gl_helper(virgl_gl_context gl);
+ #ifdef PS5WL_GPUD
+ bool vrend_poll_ready_guest_fences(void (*retire)(void *, uint32_t, uint32_t, uint64_t),
+-                                  void *cookie);
++                                  void *cookie, uint32_t *wake, size_t max_wake,
++                                  size_t *wake_count);
++bool vrend_poll_context_query_fences(struct vrend_context *ctx);
++bool vrend_poll_guest_context_queries(struct virgl_context *ctx);
+ #endif
+ void vrend_destroy_context(struct vrend_context *ctx);
+ struct virgl_context *vrend_renderer_context_create(uint32_t handle,
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -2127,6 +2127,14 @@
+    return 0;
+ }
+ 
++#ifdef PS5WL_GPUD
++bool vrend_poll_guest_context_queries(struct virgl_context *ctx)
++{
++   struct vrend_decode_ctx *dctx = (struct vrend_decode_ctx *)ctx;
++   return vrend_poll_context_query_fences(dctx->grctx);
++}
++#endif
++
+ static int vrend_decode_ctx_get_fencing_fd(UNUSED struct virgl_context *ctx)
+ {
+    return vrend_renderer_get_poll_fd();
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -369,9 +369,18 @@
+ }
+ 
+ #ifdef PS5WL_GPUD
+-bool virgl_renderer_poll_ready_guest_fences(void)
+-{
+-   return vrend_poll_ready_guest_fences(state.cbs->write_context_fence, state.cookie);
++bool virgl_renderer_poll_ready_guest_fences(uint32_t *wake, size_t max_wake, size_t *count)
++{
++   return vrend_poll_ready_guest_fences(state.cbs->write_context_fence, state.cookie,
++                                        wake, max_wake, count);
++}
++
++bool virgl_renderer_poll_context_query_fences(uint32_t ctx_id)
++{
++   if (!ctx_id)
++      return vrend_poll_context_query_fences(NULL);
++   struct virgl_context *ctx = virgl_context_lookup(ctx_id);
++   return ctx && vrend_poll_guest_context_queries(ctx);
+ }
+ 
+ virgl_renderer_gl_context virgl_renderer_prepare_guest_gl(const char *name)
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -27,6 +27,7 @@
+ #ifndef VIRGLRENDERER_H
+ #define VIRGLRENDERER_H
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <stdarg.h>
+@@ -418,9 +418,11 @@
+ bool virgl_renderer_release_detached_resource(struct virgl_renderer_detached_resource *res);
+ void virgl_renderer_destroy_detached_resource(struct virgl_renderer_detached_resource *res);
+ 
+-/* Sole poll consumer, without a current GL context. True if other ready
+- * entries still require the normal GL/query poll. */
+-bool virgl_renderer_poll_ready_guest_fences(void);
++/* Dispatch query-free retirements and return the owners to wake for the
++ * rest. True only if ctx0 has work; no context pointer escapes the queue. */
++bool virgl_renderer_poll_ready_guest_fences(uint32_t *wake, size_t max_wake, size_t *count);
++/* Called by the named context's owner. A true return requests a retry. */
++bool virgl_renderer_poll_context_query_fences(uint32_t ctx_id);
+ 
+ /* Prepare on the owning client thread after EGL initialization. Publish
+  * under the registry lease; consumes prepared on success or failure. */
