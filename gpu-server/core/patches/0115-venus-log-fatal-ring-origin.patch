@@ -1,0 +1,50 @@
+venus: retain the fatal ring opcode and native allocation result in release logs
+
+The ring's final metrics line does not distinguish an orderly stop from a
+protocol error. Log the actual fatal path and command, without changing
+ring head, reply or error publication, or adding work to successful dispatch.
+
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -220,8 +220,10 @@
+        break;
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          if (s) vkr_lanes_flush(s);
+-         vkr_log("ring_submit_cmd: vn_dispatch_command failed");
++         const struct vkr_context *ctx = ring->dispatch.data;
++         virgl_error("vkr: ring dispatch fatal ctx=%u ring=%" PRIx64 " opcode=%u batch_head=%u batch_bytes=%zu",
++                     ctx->ctx_id, ring->id, opcode, ring_head, size);
+ 
+          vkr_cs_decoder_reset(dec);
+          return false;
+       }
+@@ -400,5 +403,7 @@
+    if (lanes.queue) vkr_lanes_stop(&lanes);
+    venus_metrics_flush(&metrics, vkr_ring_now(), true);
+    if (ret < 0) {
++      virgl_error("vkr: ring stopped fatal ctx=%u ring=%" PRIx64 " cursor=%u tail=%u",
++                  ctx->ctx_id, ring->id, ring->buffer.cur, vkr_ring_load_tail(ring));
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
+       vkr_context_on_ring_fatal(ctx);
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -5,4 +5,6 @@
+ 
++#include <inttypes.h>
++
+ #include "vkr_device_memory.h"
+ #include "gpud_direct.h"
+ #include "gpud_shm.h"
+@@ -576,9 +578,12 @@
+ #endif
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (shareable_linear)
+       gpud_venus_linear_settle(alloc_info->allocationSize, mem != NULL);
+    if (!mem) {
++      virgl_error("vkr: vkAllocateMemory failed ctx=%u bytes=%" PRIu64 " memory_type=%u reply=%u ret=%d",
++                  ctx->ctx_id, (uint64_t)alloc_info->allocationSize, alloc_info->memoryTypeIndex,
++                  (unsigned)args->generate_reply, args->ret);
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
+       if (gbm_bo)
+          vkr_gbm_bo_destroy(gbm_bo);
