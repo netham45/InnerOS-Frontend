@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifndef PS5WL_GPUD
+#define PS5WL_GPUD 1
+#endif
 #include "virglrenderer.h"
 #include "virgl_hw.h"
 #include "virgl_protocol.h"
@@ -118,6 +121,57 @@ static int shared_pinned_buffer_lifetime(void)
     return 0;
 }
 
+static int shared_texture_helper(void)
+{
+    const uint32_t id = 91;
+    uint8_t expected[] = {0, 255, 0, 255, 255, 0, 0, 255,
+                          0, 0, 255, 255, 255, 255, 0, 255};
+    struct virgl_renderer_resource_create_args args = {
+        .handle = id, .target = PIPE_TEXTURE_2D,
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SHARED | VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+        .width = 2, .height = 2, .depth = 1, .array_size = 1,
+    };
+    if (virgl_renderer_resource_create(&args, NULL, 0))
+        return 1;
+    virgl_renderer_ctx_attach_resource(1, id);
+    virgl_renderer_ctx_attach_resource(2, id);
+    struct virgl_renderer_resource_info info = {0};
+    virgl_renderer_resource_get_info(id, &info);
+    glBindTexture(GL_TEXTURE_2D, info.tex_id);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, expected);
+    glFinish();
+    bool ok = info.tex_id && glGetError() == GL_NO_ERROR;
+    EGLContext producer = eglGetCurrentContext();
+    EGLDisplay display = eglGetCurrentDisplay();
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT))
+        return 1;
+
+    virgl_renderer_gl_context helper = virgl_renderer_gl_helper_begin();
+    if (helper) {
+        uint8_t copied[sizeof(expected)] = {0};
+        ok &= eglGetCurrentContext() != producer && glIsTexture(info.tex_id);
+        glBindTexture(GL_TEXTURE_2D, info.tex_id);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, copied);
+        ok &= glGetError() == GL_NO_ERROR && memcmp(copied, expected, sizeof(copied)) == 0;
+        virgl_renderer_gl_helper_end(helper);
+    } else {
+        ok = false;
+    }
+    uint32_t nop = 0;
+    if (virgl_renderer_submit_cmd(&nop, 1, 1))
+        return 1;
+    virgl_renderer_ctx_detach_resource(1, id);
+    virgl_renderer_ctx_detach_resource(2, id);
+    virgl_renderer_resource_unref(id);
+    if (!ok) {
+        fprintf(stderr, "GL export helper did not see exact shared texture bytes\n");
+        return 1;
+    }
+    puts("PASS: export helper reads exact texture bytes attached to two guest contexts");
+    return 0;
+}
+
 int main(void)
 {
     struct virgl_renderer_callbacks cb = { .version = 1, .write_fence = fence_done };
@@ -210,6 +264,7 @@ int main(void)
            (void *)first, (void *)after_create, (void *)after_switch,
            vaos[5], gl_error);
     if (shared_pinned_buffer_lifetime()) return 5;
+    if (shared_texture_helper()) return 6;
     virgl_renderer_context_destroy(2);
     virgl_renderer_context_destroy(1);
     virgl_renderer_cleanup(&fences);

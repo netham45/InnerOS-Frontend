@@ -4343,9 +4343,9 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
 {
     if (!c->virgl_ctx || !id) return ENODEV;
     if (!scanout_mesa_release) return ENOTSUP;
-    virgl_begin();
+    virgl_begin_guest(); /* registry/descriptor lookup needs no current GL context */
     struct virgl_resource *res = virgl_owned(c, id);
-    virgl_wait_shared_use(res, VIRGL_CTX0);
+    virgl_wait_shared_use(res, VIRGL_GUEST);
     uint32_t status = 0;
     struct ps5wl_scanout_export *image = NULL;
     if (!res) status = ENOENT;
@@ -4394,14 +4394,14 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
             struct mesa_glinterop_export_out exported = {
                 .version = MESA_GLINTEROP_EXPORT_OUT_VERSION,
             };
-            /* Mesa interop reads mutable Zink layout/storage. Only a never
-             * shared generation may leave the envelope; an existing view
-             * or compositor ticket can outlive the public attachment. */
-            const bool private = !res->publicly_shared;
+            /* Export the reserved texture on a helper even if several
+             * live peers can name it. Old native bindings or published
+             * compositor tickets still require the audited ctx0 path. */
+            const bool lend = !res->external_alias && !res->retained_bindings;
             bool available = true;
             int rc = MESA_GLINTEROP_UNSUPPORTED;
             res->scanout_exports_inflight++;
-            if (private) {
+            if (lend) {
                 res->native_access = true;
                 virgl_end();
                 virgl_renderer_gl_context helper = virgl_renderer_gl_helper_begin();
@@ -4410,9 +4410,10 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
                                eglGetCurrentContext(), &in, &exported);
                     virgl_renderer_gl_helper_end(helper);
                 }
-                virgl_begin();
+                virgl_begin_guest();
                 available = helper != NULL;
             } else {
+                virgl_renderer_force_ctx_0();
                 rc = MesaGLInteropEGLExportObject(eglGetCurrentDisplay(),
                            eglGetCurrentContext(), &in, &exported);
             }
@@ -4496,10 +4497,10 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
             if (status && payload.ticket) {
                 virgl_end();
                 scanout_mesa_release(payload.ticket);
-                virgl_begin();
+                virgl_begin_guest();
             }
             res->scanout_exports_inflight--;
-            if (private) virgl_end_resource_access(res);
+            if (lend) virgl_end_resource_access(res);
         }
     }
     virgl_end();
