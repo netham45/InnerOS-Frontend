@@ -111,7 +111,10 @@
      dec->native_descriptors = false;
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
-@@ -67,7 +67,7 @@
+@@ -65,9 +65,9 @@
+ struct vkr_cs_decoder {
+-   const struct vkr_object_table *object_table;
++   struct vkr_object_table *object_table;
     mtx_t *object_mutex;
     bool objects_locked;
     bool native_descriptors;
