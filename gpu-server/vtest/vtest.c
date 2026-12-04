@@ -426,7 +426,6 @@ struct virgl_venus_alias {
     dev_t dev;
     ino_t ino;
     unsigned references;             /* alias lifetime lock, not renderer lock */
-    atomic_uint inherited;
     struct client *owner;             /* renderer registry lock */
     struct virgl_resource_waiter *waiters;
 };
@@ -451,7 +450,7 @@ struct virgl_resource {
     struct client *submit_owner; /* decoder's conservative attached access set */
     struct virgl_resource_waiter *access_waiters;
     struct client *private_owner; /* borrowed while this connection holds an attachment */
-    /* Used only after an ordinary shared texture/buffer outlives UNREF. */
+    /* Used only once a modeled native texture/buffer outlives UNREF. */
     struct virgl_ref *binding_refs;
     atomic_uint binding_references; /* registry + native release callback + retained attachments */
     atomic_bool binding_dead;
@@ -2718,7 +2717,6 @@ static struct virgl_venus_alias *virgl_venus_alias_get(const struct stat *st)
         if (alias) {
             alias->dev = st->st_dev;
             alias->ino = st->st_ino;
-            atomic_init(&alias->inherited, 0);
             alias->next = *head;
             alias->link = head;
             if (*head) (*head)->link = &alias->next;
@@ -2742,34 +2740,15 @@ static void virgl_venus_alias_put(struct virgl_venus_alias *alias)
     pthread_mutex_unlock(&virgl_venus_alias_lock);
 }
 
-static void virgl_venus_binding_released(void *opaque)
-{
-    struct virgl_venus_alias *alias = opaque;
-    atomic_fetch_sub(&alias->inherited, 1);
-    virgl_venus_alias_put(alias);
-}
-
-static void virgl_venus_retain_binding(struct virgl_resource *res)
-{
-    struct virgl_venus_alias *alias = res->venus_import;
-    if (virgl_renderer_resource_watch_binding_release(res->id,
-            virgl_venus_binding_released, alias)) {
-        /* The public wrapper still holds its native reference. The
-         * finalizer can't run until the renderer releases that wrapper. */
-        pthread_mutex_lock(&virgl_venus_alias_lock);
-        alias->references++;
-        atomic_fetch_add(&alias->inherited, 1);
-        pthread_mutex_unlock(&virgl_venus_alias_lock);
-    }
-}
-
 /* The allocation representing the generation can outlive its wire ID.
  * At that point only the native finalizer and detached attachment edges
  * can name it. The native object owns its own storage throughout. */
 static void virgl_generation_put(struct virgl_resource *res)
 {
-    if (!res->binding_watched || atomic_fetch_sub(&res->binding_references, 1) == 1)
+    if (!res->binding_watched || atomic_fetch_sub(&res->binding_references, 1) == 1) {
+        virgl_venus_alias_put(res->venus_import);
         free(res);
+    }
 }
 
 static void virgl_binding_released(void *opaque)
@@ -2781,7 +2760,8 @@ static void virgl_binding_released(void *opaque)
 
 static bool virgl_watch_binding(struct virgl_resource *res)
 {
-    if (res->external_alias || res->blob_size || res->backing_attached || res->backing_busy)
+    if ((res->external_alias && !res->venus_import) || res->blob_size ||
+        res->backing_attached || res->backing_busy)
         return false;
     if (!res->binding_watched) {
         if (!virgl_renderer_resource_watch_binding_release(res->id, virgl_binding_released, res))
@@ -2869,8 +2849,7 @@ static bool virgl_claim_shared(struct client *c, bool decode)
         struct virgl_resource *res = ref->resource;
         *virgl_access_owner(res) = c;
         ref->may_have_bindings |= decode;
-        widen &= (res->venus_import ? !atomic_load(&res->venus_import->inherited) :
-                  !res->external_alias) && !res->blob_size &&
+        widen &= (!res->external_alias || res->venus_import) && !res->blob_size &&
                  !res->retained_bindings && !res->retiring &&
                  (!ref->binding_owner || !res->backing_attached);
     }
@@ -3527,10 +3506,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
             if (!retain) {
                 /* Keep unresolved classes on the old narrow path. */
                 c->virgl_retained_bindings = true;
-                if (resource->venus_import)
-                    virgl_venus_retain_binding(resource);
-                else
-                    resource->retained_bindings = true;
+                resource->retained_bindings = true;
             }
         }
         if (!retain) virgl_unlink_shared_ref(ref);
@@ -3585,7 +3561,6 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
 #endif
         {
             util_hash_table_remove(virgl_resources, virgl_key(resource->id));
-            virgl_venus_alias_put(resource->venus_import);
             resource->retiring = resource->unproved_writer;
             virgl_generation_put(resource);
         }

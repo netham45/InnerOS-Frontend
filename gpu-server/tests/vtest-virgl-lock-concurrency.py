@@ -19,7 +19,7 @@ Two contexts with disjoint shared bindings can render concurrently; an
 attachment to the dispatch buffer waits for its owning submit.
 Dropping an attachment that never acquired a native ref restores overlap.
 Separate imported files can overlap. Different VirGL IDs for one file
-share its lane, and a detached binding keeps the narrow path until freed.
+share its lane, even if a guest binding outlives one of the IDs.
 Imported texture typing and refresh exclude only the same file backing.
 Native fence submission retains shared writer ordering but not the registry.
 A whole-frame clear runs on the framebuffer owner, excluding shared readers.
@@ -116,29 +116,33 @@ def linear_import_type(ident):
     return [49 | (10 << 16), ident, 67, 2, 16, 16, 0, 0, 0, 64, 0]
 
 
-def check_retained_import(compute, peer, ident, log):
-    # One real 16x16 linear RGBA8 plane, then a surface and framebuffer
-    # that keep the native pipe reference alive after the wire UNREF.
-    words = [*linear_import_type(ident),
-             1 | (8 << 8) | (5 << 16), ident, ident, 67, 0, 0,
-             5 | (3 << 16), 1, 0, ident]
-    wait_timeline_point(peer, submit_timeline_point(peer, words))
+def check_retained_import(compute, peer, ident, other, log, server):
+    # The surface retains the typed texture after the ID is withdrawn.
+    wait_timeline_point(peer, submit_timeline_point(peer, [
+        *linear_import_type(ident), *bind_framebuffer(ident),
+    ]))
     send(peer, 3, [ident])
     send(peer, 10)
     receive(peer, 10, 0)
-    marker = 'synthetic guest slow-native-dispatch begin'
-    before = log.read_text().count(marker)
-    wait_timeline_point(compute, submit_timeline_point(compute, DISPATCH))
-    if log.read_text().count(marker) != before:
-        raise RuntimeError('import widened despite a retained aliased framebuffer')
-    # Release the framebuffer reference and then its surface object.
+
+    marker = 'synthetic guest native framebuffer clear begin'
+    count = log.read_text().count(marker) + 1
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(submit_timeline_point, peer, clear_words(0x3f800000, 0))
+        wait_for_marker(log, server, marker, count=count)
+        send(compute, 6, [0])  # Another ID for the same file is still attached.
+        send(compute, 10)
+        wait_timeline_point(other, clear_red_frame(other, 9031))
+        read_red_frame(other, 9031)
+        if job.done() or select.select([compute], [], [], 0)[0]:
+            raise RuntimeError('an aliased submit did not respect the detached binding')
+        wait_timeline_point(peer, job.result(timeout=5))
+        receive(compute, 10, 0)
+    # Drop both the native framebuffer reference and its surface object.
     send(peer, 6, [5 | (2 << 16), 0, 0, 3 | (8 << 8) | (1 << 16), ident])
     send(peer, 10)
     receive(peer, 10, 0)
-    wait_timeline_point(compute, submit_timeline_point(compute, DISPATCH))
-    if log.read_text().count(marker) != before + 1:
-        raise RuntimeError('released native binding kept the import lane narrow')
-    print('PASS detached native binding retained the alias lane until final release')
+    print('PASS retained import excludes its file aliases but not unrelated rendering')
 
 
 def check_import_refresh(path, log, server, other):
@@ -352,8 +356,10 @@ def check_framebuffer_clear(path, log, server, other):
         send(peer, ATTACH_GLOBAL, [target])
         if receive(peer, ATTACH_GLOBAL, 1) != (0,):
             raise RuntimeError('could not share the framebuffer before clear')
+        marker = 'synthetic guest native framebuffer clear begin'
+        count = log.read_text().count(marker) + 1
         job = pool.submit(submit_red_clear, writer, target)
-        wait_for_marker(log, server, 'synthetic guest native framebuffer clear begin')
+        wait_for_marker(log, server, marker, count=count)
         request_red_frame(peer, target)
         with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, 9025)), 'rb', buffering=0) as ready:
             if not select.select([ready], [], [], 1)[0] or ready.read(1) != b'\x01':
@@ -689,7 +695,7 @@ def main(executable):
                     with context(work / 'vtest', 'slow-native-dispatch') as compute, \
                          context(work / 'vtest', 'shared-compute-reader') as reader, \
                          context(work / 'vtest', 'existing-attachments') as peer, \
-                         context(work / 'vtest', 'same-file-different-id') as alias_peer, \
+                         context(work / 'vtest', 'slow-native-framebuffer-clear') as alias_peer, \
                          tempfile.TemporaryFile(dir=work) as shared_fd, \
                          tempfile.TemporaryFile(dir=work) as unrelated_fd, \
                          ThreadPoolExecutor(max_workers=1) as pool:
@@ -737,7 +743,7 @@ def main(executable):
                             if stream.read(4) != struct.pack('=I', 16909060):
                                 raise RuntimeError('a shared SSBO did not preserve compute output')
                         print('PASS disjoint imports overlap; aliased IDs and same-buffer peers wait')
-                        check_retained_import(compute, alias_peer, alias_id, log)
+                        check_retained_import(compute, alias_peer, alias_id, other, log, server)
                     check_import_refresh(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
                     check_framebuffer_clear(work / 'vtest', log, server, other)
