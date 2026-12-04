@@ -20,7 +20,7 @@ attachment to the dispatch buffer waits for its owning submit.
 Dropping an attachment that never acquired a native ref restores overlap.
 Separate imported files can overlap. Different VirGL IDs for one file
 share its lane, and a detached binding keeps the narrow path until freed.
-An imported texture refresh only blocks the same file backing.
+Imported texture typing and refresh exclude only the same file backing.
 Native fence submission retains shared writer ordering but not the registry.
 A whole-frame clear runs on the framebuffer owner, excluding shared readers.
 An unpublished HOST3D mapping excludes reuse of its ID, not other rendering.
@@ -156,8 +156,19 @@ def check_import_refresh(path, log, server, other):
         send(copying, CREATE_GLOBAL, [dst, 2, 67, 2, 16, 16, 1, 1, 0, 0, 0])
         if receive(copying, CREATE_GLOBAL, 1) != (0,):
             raise RuntimeError('could not allocate the import copy destination')
+        job = pool.submit(submit_timeline_point, copying, linear_import_type(src))
+        wait_for_marker(log, server, 'synthetic guest Venus texture allocation begin')
+        send(peer, ATTACH_GLOBAL, [src])
+        wait_timeline_point(other, clear_red_frame(other, 9028))
+        read_red_frame(other, 9028)
+        if job.done() or select.select([peer], [], [], 0)[0]:
+            raise RuntimeError('another connection observed an incompletely typed texture')
+        wait_timeline_point(copying, job.result(timeout=5))
+        if receive(peer, ATTACH_GLOBAL, 1) != (0,):
+            raise RuntimeError('typed texture attachment did not resume after allocation')
+        print('PASS unrelated rendering during SHM typing; same backing waits for publication')
         copy = [17 | (13 << 16), dst, 0, 0, 0, 0, src, 0, 0, 0, 0, 16, 16, 1]
-        job = pool.submit(submit_timeline_point, copying, [*linear_import_type(src), *copy, *copy])
+        job = pool.submit(submit_timeline_point, copying, [*copy, *copy])
         wait_for_marker(log, server, marker)
         send(peer, 6, [0])
         send(peer, 10)
