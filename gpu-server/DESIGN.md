@@ -1480,6 +1480,9 @@ cover staging, and the ring thread clock excludes worker CPU.
   receives the same wire ID. Venus SHM aliases share their file-identity
   reservation across IDs. Query publication advances a context-specific
   watermark before its covering fence can retire.
+- Fence emission claims shared backings only if the GLsync path can lend
+  the registry. A guarded EGL fence still has its original ordering but
+  no longer walks the backing set or enters native-loan bookkeeping.
 - The owner does ordinary draws, copies, clears, inline uploads and native
   fencing; the shader fallback blitter instead owns its shared EGL
   context/program cache. The registry still guards unmodeled native access:

@@ -2880,6 +2880,7 @@ static void virgl_wait_shared_use(struct virgl_resource *res, enum virgl_wait_la
  * is taken back before the caller resumes registry work. */
 static _Thread_local bool virgl_unlock_armed;
 static _Thread_local bool virgl_submit_widen;
+static bool virgl_guest_glsync;
 
 /* The shared access set remains reserved through decoder epilogue. */
 static bool virgl_allow_reserved_native(void)
@@ -2953,7 +2954,9 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
 static int virgl_issue_owner_fence(struct client *c, uint64_t fence)
 {
 #if PS5WL_GPUD_UNLOCKED_COMPILE
-    if (!atomic_load(&c->deferred_fence) && !virgl_shared_blocker(c)
+    /* On the EGL path vrend never lends the registry. Do not walk or
+     * claim shared backings just to drop the reservation immediately. */
+    if (virgl_guest_glsync && !atomic_load(&c->deferred_fence) && !virgl_shared_blocker(c)
 #ifdef PS5WL_GPUD_INPLACE
         && !atomic_load(&virgl_rammap_quiescing)
 #endif
@@ -3099,6 +3102,7 @@ static bool virgl_initialize(void)
                     virgl_renderer_submit_stats_enable(PS5WL_GPUD_DRAW_SECTIONS ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
 #endif
 #if PS5WL_GPUD_UNLOCKED_COMPILE
+                    virgl_guest_glsync = virgl_renderer_guest_fences_use_glsync();
                     virgl_renderer_set_blocking_hooks(virgl_blocking_release, virgl_blocking_reacquire, NULL);
                     virgl_renderer_set_exclusive_native_hook(virgl_allow_reserved_native);
 #endif

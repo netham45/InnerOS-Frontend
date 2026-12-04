@@ -1,0 +1,54 @@
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -501,6 +501,8 @@
+ /* Before widening a native draw or dispatch span, ask the embedder to
+  * reserve this context's backing closure. Registered at initialization. */
+ VIRGL_EXPORT void virgl_renderer_set_exclusive_native_hook(bool (*exclusive)(void));
++/* Query after renderer initialization. All non-ctx0 fences share this mode. */
++VIRGL_EXPORT bool virgl_renderer_guest_fences_use_glsync(void);
+ 
+ VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);
+ 
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -12650,6 +12650,27 @@
+    ctx->fence_retire_data = retire_data;
+ }
+ 
++#ifdef HAVE_EPOXY_EGL_H
++static inline bool vrend_fence_uses_egl(bool ctx0)
++{
++#if defined(PS5WL_PS5) || defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE)
++   return ctx0 && vrend_state.use_egl_fence;
++#else
++   (void)ctx0;
++   return vrend_state.use_egl_fence;
++#endif
++}
++#endif
++
++bool virgl_renderer_guest_fences_use_glsync(void)
++{
++#ifdef HAVE_EPOXY_EGL_H
++   return !vrend_fence_uses_egl(false);
++#else
++   return true;
++#endif
++}
++
+ int vrend_renderer_create_fence(struct vrend_context *ctx,
+                                 uint32_t flags,
+                                 uint64_t fence_id)
+@@ -12678,11 +12699,7 @@
+     * (including the vtest worker's context unbind).  Keep the fence type on
+     * the fence itself: context destruction can null fence->ctx while the
+     * sync thread is waiting. */
+-#if defined(PS5WL_PS5) || defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE)
+-   fence->use_egl_fence = vrend_state.use_egl_fence && ctx == vrend_state.ctx0;
+-#else
+-   fence->use_egl_fence = vrend_state.use_egl_fence;
+-#endif
++   fence->use_egl_fence = vrend_fence_uses_egl(ctx == vrend_state.ctx0);
+    if (fence->use_egl_fence) {
+       fence->eglsyncobj = virgl_egl_fence_create(egl);
+       glFlush();
