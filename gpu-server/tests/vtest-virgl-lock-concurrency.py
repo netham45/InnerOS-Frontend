@@ -14,6 +14,7 @@ Only the reserved generation waits during native resource preparation.
 An unrelated framebuffer clear and readback pass a held GLSL translation.
 Independent drawing also passes readback; attach of that backing waits.
 The first deferred fence also survives a second context arriving during dispatch.
+Fence-only batches with no decoded commands must still retire.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -309,6 +310,11 @@ def main(executable):
                     send(other, 0x109)
                     if receive(other, 0x109, 1) != (0,):
                         raise RuntimeError('virgl socket was not usable after a bad status query')
+                    # A core marker (SUBMIT2 with no command dwords) starts
+                    # from an unbound EGL thread, unlike a submit with a NOP.
+                    with os.fdopen(timeline_wait_fd(other, submit_timeline_point(other, ())), 'rb', buffering=0) as fence_only:
+                        if not select.select([fence_only], [], [], 2)[0] or fence_only.read(1) != b'\x01':
+                            raise RuntimeError('fence-only submit did not retire on its own context')
                     with os.fdopen(timeline_wait_fd(slow, submit_timeline_point(slow)), 'rb', buffering=0) as head:
                         wait_for_marker(log, server)
                         if select.select([head], [], [], 0)[0]:
