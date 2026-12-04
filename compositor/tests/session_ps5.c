@@ -207,10 +207,12 @@ uint64_t ps5wl_session_text_clock_ms(void) { static uint64_t t; return t += 6000
 
 /* ---- loader library fake ---- */
 static int ml_attached, ml_attach_rc, ml_hello_bad;
+static uint64_t fake_fw_table = 0xffff800000012340ULL;
 int ml_attach(void) { note("ml_attach"); if (ml_attach_rc == 0) ml_attached = 1; return ml_attach_rc; }
+uint64_t ml_fw_table_kernel(void) { note("ml_fw_table_kernel"); return fake_fw_table; }
 uint64_t ml_dispatch(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *rdx_out, unsigned char *carry) {
 	const uint64_t stage = a2 & 0xff, flags = a2 >> 20;
-	int ok = ml_attached && op == 2 && a1 == 0x1000 && a3 == 0x2000 && a4 == (uint64_t)getpid() && a5 == 0x3145524f434c4b4cULL && stage == 5 &&
+	int ok = ml_attached && op == 2 && a1 == 0x1000 && a3 == fake_fw_table && a4 == (uint64_t)getpid() && a5 == 0x3145524f434c4b4cULL && stage == 5 &&
 		(flags & 0x80) && (flags & 0x100);
 	note(ok ? "hello(CONTROL|ATTACH|BIND)" : "hello(BAD)");
 	*carry = 0;
@@ -1018,7 +1020,7 @@ static bool done_called, done_clean;
 static void done(void *data, bool clean) { (void)data; done_called = true; done_clean = clean; }
 
 static void reset(void) {
-	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; allocated_extents = 0; mapped_views = 0; alloc_fail = alloc_ceiling = alloc_calls = failed_allocs = pre_donate_releases = 0;
+	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; fake_fw_table = 0xffff800000012340ULL; allocated_extents = 0; mapped_views = 0; alloc_fail = alloc_ceiling = alloc_calls = failed_allocs = pre_donate_releases = 0;
 	next_phys = 0x100000000LL;
 	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
@@ -1601,7 +1603,7 @@ int main(void) {
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(s != NULL, "create");
 	CHECK(ps5wl_session_start(s) == 0, "start");
-	CHECK(strcmp(trace, "ml_attach,hello(CONTROL|ATTACH|BIND)," DON("sce_alloc,sce_alloc,sce_alloc,sce_alloc,RAM_DONATE,") "BOOT,BRIDGE_ADD,") == 0, "start order");
+	CHECK(strcmp(trace, "ml_attach,ml_fw_table_kernel,hello(CONTROL|ATTACH|BIND)," DON("sce_alloc,sce_alloc,sce_alloc,sce_alloc,RAM_DONATE,") "BOOT,BRIDGE_ADD,") == 0, "start order");
 	CHECK(boot_ram_mib_seen == 48, "BOOT asked for the recipe's RAM");
 	CHECK(core_state == LKL_STATE_RUNNING, "guest running");
 	CHECK(core_origin_reads == 2 &&
@@ -1617,7 +1619,7 @@ int main(void) {
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean, "session done clean");
-	CHECK(strcmp(trace, "ml_attach,hello(CONTROL|ATTACH|BIND)," DON("sce_alloc,sce_alloc,sce_alloc,sce_alloc,RAM_DONATE,")
+	CHECK(strcmp(trace, "ml_attach,ml_fw_table_kernel,hello(CONTROL|ATTACH|BIND)," DON("sce_alloc,sce_alloc,sce_alloc,sce_alloc,RAM_DONATE,")
 			"BOOT,BRIDGE_ADD,KEY_POWER,HALT(bound)," DON("RAM_RETURN,sce_release,sce_release,sce_release,sce_release,") "DETACH,ml_detach,") == 0,
 			"quit order: power, HALT, [return, release], DETACH, ml_detach");
 	CHECK(allocated_extents == 0 && donated_bytes == 0, "all direct memory returned and released");
@@ -1647,11 +1649,19 @@ int main(void) {
 	CHECK(strcmp(trace, "ml_attach,") == 0, "attach refusal: nothing else ran");
 	ps5wl_session_destroy(s);
 
+	/* The library attached but has no verified retained firmware table. */
+	reset(); fake_fw_table = 0;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(ps5wl_session_start(s) < 0, "missing firmware table fails the start");
+	CHECK(strcmp(trace, "ml_attach,ml_fw_table_kernel,ml_detach,") == 0,
+			"missing firmware table: no core dispatch, library detached");
+	ps5wl_session_destroy(s);
+
 	/* the core rejects the hello: the library's attachment is unwound (ml_detach) and no control op ran */
 	reset(); ml_hello_bad = 1;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(ps5wl_session_start(s) < 0, "hello refusal fails the start");
-	CHECK(strcmp(trace, "ml_attach,hello(CONTROL|ATTACH|BIND),ml_detach,") == 0, "hello refusal: ml_detach, no control ops");
+	CHECK(strcmp(trace, "ml_attach,ml_fw_table_kernel,hello(CONTROL|ATTACH|BIND),ml_detach,") == 0, "hello refusal: ml_detach, no control ops");
 	ps5wl_session_destroy(s);
 
 #ifdef PS5WL_DONATE_MIB
@@ -1691,7 +1701,7 @@ int main(void) {
 	reset(); boot_rc = -ENOMEM;
 	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
 	CHECK(ps5wl_session_start(s) == -ENOMEM, "BOOT refusal code");
-	CHECK(strcmp(trace, "ml_attach,hello(CONTROL|ATTACH|BIND),BOOT,HALT(bound),DETACH,ml_detach,") == 0, "BOOT refusal: HALT, DETACH, ml_detach");
+	CHECK(strcmp(trace, "ml_attach,ml_fw_table_kernel,hello(CONTROL|ATTACH|BIND),BOOT,HALT(bound),DETACH,ml_detach,") == 0, "BOOT refusal: HALT, DETACH, ml_detach");
 	ps5wl_session_destroy(s);
 #endif
 
