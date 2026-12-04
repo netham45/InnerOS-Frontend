@@ -31,6 +31,7 @@ The fallback shader blitter has its own lane, independent of a regular clear.
 Guest subcontext EGL allocation and destruction do not block another owner.
 Inline texture upload retains its backing while a different owner renders.
 A private HOST3D pin can retire on a helper only after owner idle proof.
+An unfenced batch gets its real retirement marker on the proof owner's lane.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -300,6 +301,41 @@ def check_native_fence_submit(path, log, server, other):
             if stream.read(4) != struct.pack('=I', 16909060):
                 raise RuntimeError('fenced shared write did not preserve exact bytes')
     print('PASS unrelated rendering during native fence submission; sharing respected writer flush')
+
+
+def check_native_proof_fence(path, log, server, other):
+    with context(path, 'slow-native-proof-fence') as owner:
+        send(owner, 15, [0x10a5])
+        if receive(owner, 15, 2) != (1, 1):
+            raise RuntimeError('owner retirement proof unavailable')
+        send(owner, 6, [0])  # Native command with no guest sync point.
+        send(owner, 0x109)
+        if receive(owner, 0x109, 1) != (0,):
+            raise RuntimeError('could not submit an unfenced native command')
+
+        def close_result():
+            request = (4, 0, 1, 0)
+            send(owner, 0x110, request)
+            result, *echo = receive(owner, 0x110, 5)
+            if tuple(echo) != request or result not in (0, 1):
+                raise RuntimeError('native owner close proof was refused')
+            return result
+
+        marker = 'synthetic guest native fence submit begin'
+        count = log.read_text().count(marker)
+        if close_result() != 1:
+            raise RuntimeError('unfenced command was closed without proof')
+        wait_for_marker(log, server, marker, count=count + 1)
+        wait_timeline_point(other, clear_red_frame(other, 9056))
+        read_red_frame(other, 9056)
+        if close_result() != 1:
+            raise RuntimeError('unrelated rendering waited for the native proof marker')
+        deadline = time.monotonic() + 5
+        while close_result():
+            if time.monotonic() >= deadline:
+                raise RuntimeError('native proof marker did not complete the close')
+            time.sleep(.01)
+    print('PASS owner proof fence blocks its close, not an unrelated render')
 
 
 def check_first_context_transition(path, log, server):
@@ -972,6 +1008,7 @@ def main(executable):
                     check_import_refresh(work / 'vtest', log, server, other)
                     check_import_release(work / 'vtest', log, server, other)
                     check_native_fence_submit(work / 'vtest', log, server, other)
+                    check_native_proof_fence(work / 'vtest', log, server, other)
                     check_framebuffer_clear(work / 'vtest', log, server, other)
                     check_query_pending_clear(work / 'vtest', log, server, other, query_gate)
                     check_retained_framebuffer(work / 'vtest', log, server, other)

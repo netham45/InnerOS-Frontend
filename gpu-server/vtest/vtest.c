@@ -5502,7 +5502,7 @@ static void owned_remove(struct client *c, uint32_t id)
 #ifdef PS5WL_GPUD
 /* virgl_lock held; clients_lock must NOT be held when issuing the marker:
  * an immediate native retirement callback can take it. */
-static uint32_t virgl_native_ready(struct client *c)
+static uint32_t virgl_native_ready(struct client *c, bool owns_stream)
 {
     if (c->virgl_submitting)
         return VR_PROOF_PENDING;
@@ -5516,7 +5516,12 @@ static uint32_t virgl_native_ready(struct client *c)
     if (c->fence >= UINT64_MAX - 1)
         return VR_PROOF_REFUSED;
     const uint64_t fence = ++c->fence;
-    if (virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence))
+    /* The proof worker already owns this connection for its own ticket.
+     * A foreign backing proof has only the registry: keep that marker on
+     * the guarded path until its producer can issue it on its own lane. */
+    const int rc = owns_stream ? virgl_issue_owner_fence(c, fence) :
+                                 virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
+    if (rc)
         return VR_PROOF_REFUSED;        /* synthetic error callbacks never satisfy a proof */
     c->virgl_native_dirty = false;
     c->virgl_proof_fence = fence;
@@ -5535,7 +5540,7 @@ static bool virgl_peer_idle(struct client *c)
         if (virgl_enter(true, false)) {
             if (!virgl_shared_blocker(c))
                 (void)virgl_renderer_poll_context_query_fences(c->virgl_ctx);
-            const uint32_t status = virgl_native_ready(c);
+            const uint32_t status = virgl_native_ready(c, false);
             virgl_end();
             if (status != VR_PROOF_PENDING)
                 return status == VR_PROOF_DONE;
@@ -5580,7 +5585,7 @@ static uint32_t virgl_backing_ready(const struct client *owner, const struct vir
         return VR_PROOF_DONE;
     /* The marker could have retired after the registry scan. That clears
      * this one producer, not the unscanned rest of the shared resource. */
-    return virgl_native_ready(producer) == VR_PROOF_REFUSED ? VR_PROOF_REFUSED : VR_PROOF_PENDING;
+    return virgl_native_ready(producer, false) == VR_PROOF_REFUSED ? VR_PROOF_REFUSED : VR_PROOF_PENDING;
 }
 
 static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool storage)
@@ -5621,7 +5626,7 @@ static uint32_t virgl_retire_step(struct client *c)
 #endif
     }
 
-    const uint32_t ready = virgl_native_ready(c);
+    const uint32_t ready = virgl_native_ready(c, true);
     if (ready != VR_PROOF_DONE)
         return ready;
     if (kind == VR_PROOF_CLOSE) {

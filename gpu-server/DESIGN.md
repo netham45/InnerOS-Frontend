@@ -1022,15 +1022,15 @@ the operation (importer detach, backing detach, final owner release,
 context close or dumb alias release), resource ID and transaction nonce.
 The reply echoes that identity and reports `DONE`, `PENDING` or `REFUSED`.
 
-Each connection has one embedded proof record. A bounded worker can check the
-ordered native fence, other live references, the compositor's sample/reaper
-references and exact mapping tokens without parking the command dispatcher.
-The worker still takes the renderer's shared registry lock for native calls;
-this is not general isolation from a renderer stall. `PENDING` releases the
-core's wire slot but not the ID, which stays reserved until actual retirement.
-EOF is not a release certificate. A native fence still covers a peer's
-unfenced streams; unresolved work or failed UNMAP prevents reuse, and HALT
-can reap quarantined mappings only with an independent release proof.
+Two proof workers share one request record per connection. A worker takes the
+connection owner before checking its native fence, attached and retained
+bindings, compositor sample/reaper references and mapping token. It does not
+hold the registry across an admitted owner marker, helper destruction or a
+negotiated provider UNMAP. A foreign producer marker and a legacy release
+without that ownership proof still use the guarded path. `PENDING` releases
+the core's wire slot, not its ID. EOF is not a release certificate. Unresolved
+work or failed UNMAP prevents reuse; HALT can reap quarantined mappings only
+with a separate release proof.
 
 `tests/vtest-retirement-proof.py` tests this with real vrend, native mapped
 windows, a compositor ticket, an unfenced producer EOF and injected scoped
@@ -1488,16 +1488,24 @@ cover staging, and the ring thread clock excludes worker CPU.
   before entering an audited span. A native binding can outlive an UNREF;
   its reservations follow the old generation, not whichever resource later
   receives the same wire ID. Venus SHM aliases share their file-identity
-  reservation across IDs. External interop, pinned and unresolved mapped
-  storage retain the serialized fallback until their dependencies are proven.
+  reservation across IDs. Query publication advances a context-specific
+  watermark before its covering fence can retire.
+- The owner does ordinary draws, copies, clears, inline uploads and native
+  fencing; the shader fallback blitter instead owns its shared EGL
+  context/program cache. The registry still guards unmodeled native access:
+  externally exported or GBM/EGL images, compressed/GLES copy fallback,
+  guest-page iov transfers, and shared or legacy pinned storage. The deferred
+  single-context fence prefix still flushes before admitting a second context.
 - Resource preparation reserves its generation before touching GL, and
   exports/standalone transfers hold a backing reservation across native use.
-  Release cannot race the same backing; detached GL storage is destroyed on a
-  helper, and RAMMAP keeps its token until provider UNMAP succeeds. Failed
-  unmaps and unproved writers never authorize reuse of guest pages.
+  Detached ordinary GL storage is destroyed on a helper. A pinned buffer
+  can use the helper only with native idle proof on its sole owner and one
+  remaining pipe reference. RAMMAP retains its token until the provider
+  confirms UNMAP; failed unmaps and unproved writers never authorize reuse.
 - Venus bridge context I/O has its own framing lock. The control socket
-  serializes create/destroy frames; the registry only tracks publication and
-  lifetime pins. Callbacks and waits are not run while the registry is held.
+  serializes create/destroy records, but a closing context drains on its
+  own worker. RESET and shutdown still require all generations drained.
+  Registry locks protect publication and pins, not callbacks or waits.
 
 ### Persistent graphics-program binaries
 
