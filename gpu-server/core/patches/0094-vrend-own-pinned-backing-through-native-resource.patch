@@ -1,0 +1,104 @@
+Subject: [PATCH] vrend: retain pinned SHM for the life of the native buffer
+
+Dropping a public resource handle does not destroy persistent index,
+vertex, shader or other bindings. Release the SHM only after the last
+pipe resource reference and the native destruction's finish.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -9889,13 +9889,15 @@
+       glDeleteTextures(1, &res->gl_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       glDeleteBuffers(1, &res->gl_id);
+-      /* A pinned buffer's storage is the front end's memory, which it reuses the moment this returns: no GPU work may still
+-       * read or write it. */
++      /* A persistent binding can hold this pipe resource after the
++       * public handle disappears. The backing follows that reference,
++       * rather than the handle table's lifetime. */
+       if (res->pinned) {
+          const uint64_t start = vrend_stats_now();
+          glFinish();
+          if (start)
+             vrend_submit_trace_gl(24, "glFinish_pinned", start, __builtin_ia32_rdtsc());
++         res->release_pinned(res->mapped_buffer, res->size);
+       }
+       if (res->tbo_tex_id)
+          glDeleteTextures(1, &res->tbo_tex_id);
+@@ -14914,12 +14916,11 @@
+    return res->map_info;
+ }
+ 
+-/* Back a pending persistent buffer with the caller's memory.  ptr must stay valid and mapped until the resource is destroyed AND the
+- * GL driver has retired every use (the caller finishes the context before it reuses the memory). */
+-int vrend_renderer_resource_pin(struct pipe_resource *pres, void *ptr, uint64_t size)
++int vrend_renderer_resource_pin(struct pipe_resource *pres, void *ptr, uint64_t size,
++                                void (*release)(void *ptr, uint64_t size))
+ {
+    struct vrend_resource *res = (struct vrend_resource *)pres;
+-   if (!res->pin_pending || !ptr || size < res->size)
++   if (!res->pin_pending || !ptr || !release || size < res->size)
+       return -EINVAL;
+ 
+    glBindBufferARB(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, res->gl_id);
+@@ -14933,6 +14934,7 @@
+    }
+    res->pin_pending = false;
+    res->pinned = true;
++   res->release_pinned = release;
+    res->mapped_buffer = ptr;
+    res->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
+    res->size = size;
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -112,7 +112,8 @@
+    GLbitfield buffer_storage_flags;
+    /* Existing persistent GL map; transfers must not map/unmap this buffer again. */
+    void *mapped_buffer;
+-   bool pin_pending, pinned;   /* persistent buffer whose storage is the front end's memory (vrend_renderer_resource_pin) */
++   bool pin_pending, pinned;
++   void (*release_pinned)(void *ptr, uint64_t size);
+    GLuint memobj;
+ 
+    uint32_t blob_id;
+@@ -652,7 +653,8 @@
+ 
+ uint32_t vrend_renderer_resource_get_map_info(struct pipe_resource *pres);
+ 
+-int vrend_renderer_resource_pin(struct pipe_resource *pres, void *ptr, uint64_t size);
++int vrend_renderer_resource_pin(struct pipe_resource *pres, void *ptr, uint64_t size,
++                                void (*release)(void *ptr, uint64_t size));
+ int vrend_renderer_resource_map(struct pipe_resource *pres, void **map, uint64_t *out_size);
+ 
+ int vrend_renderer_resource_unmap(struct pipe_resource *pres);
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1253,12 +1253,13 @@
+    return 0;
+ }
+ 
+-int virgl_renderer_resource_pin(uint32_t res_handle, void *ptr, uint64_t size)
++int virgl_renderer_resource_pin(uint32_t res_handle, void *ptr, uint64_t size,
++                                void (*release)(void *ptr, uint64_t size))
+ {
+    struct virgl_resource *res = virgl_resource_lookup(res_handle);
+    if (!res || !res->pipe_resource)
+       return -EINVAL;
+-   return vrend_renderer_resource_pin(res->pipe_resource, ptr, size);
++   return vrend_renderer_resource_pin(res->pipe_resource, ptr, size, release);
+ }
+ 
+ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *out_size)
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -421,7 +421,10 @@
+ virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_create_blob_args *args);
+ 
+ /* ps5wl: back a persistent HOST3D buffer with the caller's memory (GL_AMD_pinned_memory). */
+-VIRGL_EXPORT int virgl_renderer_resource_pin(uint32_t res_handle, void *ptr, uint64_t size);
++/* On success the pipe resource owns ptr until its last native reference
++ * and calls release once. On failure the caller still owns ptr. */
++VIRGL_EXPORT int virgl_renderer_resource_pin(uint32_t res_handle, void *ptr, uint64_t size,
++                                             void (*release)(void *ptr, uint64_t size));
+ VIRGL_EXPORT int virgl_renderer_resource_map(uint32_t res_handle, void **map, uint64_t *out_size);
+ 
+ /* ps5wl: what one thread's vrend calls spent time on since the last take (default off): shader compiles, program links, draws (and the
