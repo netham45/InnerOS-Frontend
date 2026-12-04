@@ -3466,20 +3466,24 @@ static void virgl_release_native_storage(struct client *c, struct virgl_resource
                                          bool backing_released)
 {
     struct virgl_renderer_detached_resource *native = NULL;
-    if (backing_released && !resource->unproved_writer &&
-        !resource->venus_import && !resource->blob_size)
+    if (backing_released && !resource->unproved_writer && !resource->blob_size)
         native = virgl_renderer_take_detached_resource(resource->id);
     if (!native) {
         virgl_renderer_resource_unref(resource->id);
         return;
     }
     resource->retiring = true;
-    resource->native_access = true;
+    struct client **access = virgl_access_owner(resource);
+    *access = c; /* aliases reserve the file, not just the departing ID */
     virgl_end();
 #if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
     if (!strcmp(c->name, "slow-native-resource-release")) {
         const struct timespec delay = {.tv_sec = 2};
         gpud_note("synthetic VirGL detached native storage held");
+        nanosleep(&delay, NULL);
+    } else if (!strcmp(c->name, "slow-native-venus-release")) {
+        const struct timespec delay = {.tv_sec = 2};
+        gpud_note("synthetic VirGL imported texture release held");
         nanosleep(&delay, NULL);
     }
 #else
@@ -3489,8 +3493,8 @@ static void virgl_release_native_storage(struct client *c, struct virgl_resource
     virgl_begin();
     if (!released)
         virgl_renderer_destroy_detached_resource(native); /* the helper could not bind; ctx0 is current */
-    resource->native_access = false;
-    virgl_signal_native_waiters(&resource->access_waiters);
+    *access = NULL;
+    virgl_signal_native_waiters(virgl_access_waiters(resource));
 }
 
 static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,

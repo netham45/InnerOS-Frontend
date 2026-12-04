@@ -1,0 +1,69 @@
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -196,18 +196,24 @@
+    struct virgl_resource *res = virgl_resource_lookup(id);
+    /* Per-context attachment tables must no longer name the object. An
+     * outstanding native binding owns a separate pipe_resource reference. */
+-   if (!res || !res->pipe_resource || res->iov || res->mapped ||
+-       res->fd_type != VIRGL_RESOURCE_FD_INVALID)
++   if (!res || res->iov || res->mapped ||
++       (res->fd_type != VIRGL_RESOURCE_FD_SHM &&
++        (res->fd_type != VIRGL_RESOURCE_FD_INVALID || !res->pipe_resource)))
+       return NULL;
+    return (struct virgl_renderer_detached_resource *)virgl_resource_take(id);
+ }
+ 
+ bool virgl_renderer_release_detached_resource(struct virgl_renderer_detached_resource *res)
+ {
++   struct virgl_resource *resource = (struct virgl_resource *)res;
++   if (!resource->pipe_resource) {
++      virgl_resource_destroy(resource); /* just a detached, untyped fd wrapper */
++      return true;
++   }
+    virgl_renderer_gl_context gl = virgl_renderer_gl_helper_begin();
+    if (!gl)
+       return false;
+-   virgl_resource_destroy((struct virgl_resource *)res);
++   virgl_resource_destroy(resource);
+    virgl_renderer_gl_helper_end(gl);
+    return true;
+ }
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -163,7 +163,7 @@
+ static const uint32_t fake_occlusion_query_samples_passed_default = 1024;
+ /* Only GL texture storage is persistent; SHM is mapped for each source
+  * upload and immediately unmapped.  This quota bounds imported GL images. */
+-static size_t venus_import_bytes;
++static atomic_size_t venus_import_bytes;
+ static uint64_t venus_submit_serial;
+ static _Thread_local uint64_t venus_submit_epoch;
+ static uint64_t venus_soft_fail_count;
+@@ -10063,7 +10063,7 @@
+       free(res->ptr);
+    }
+    if (res->venus_charge)
+-      venus_import_bytes -= res->venus_charge;
++      atomic_fetch_sub(&venus_import_bytes, res->venus_charge);
+ #ifndef WIN32
+    if (res->venus_map_hold)
+       gpud_shared_map_release(res->venus_map_hold);
+@@ -14958,7 +14958,8 @@
+       if (gpud_venus_linear_enabled())
+          limit = 320u << 20;
+ #endif
+-      if (venus_import_bytes > limit || texture_bytes > limit - venus_import_bytes) {
++      size_t live = atomic_load(&venus_import_bytes);
++      if (live > limit || texture_bytes > limit - live) {
+          reason = "texture-quota";
+          goto fallback;
+       }
+@@ -14989,7 +14990,7 @@
+     * remains unpublished until the native allocation and flush succeed. */
+    if (!hold) {
+       gr->venus_charge = (size_t)texture_bytes;
+-      venus_import_bytes += gr->venus_charge;
++      atomic_fetch_add(&venus_import_bytes, gr->venus_charge);
+    }
+    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
