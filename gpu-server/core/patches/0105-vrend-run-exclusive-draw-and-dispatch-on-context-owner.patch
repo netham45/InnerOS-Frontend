@@ -1,0 +1,147 @@
+Subject: [PATCH] vrend: run private draw and dispatch state on its owner
+
+Reserve the context’s conservative backing closure before lending the
+renderer lease through graphics bindings, draw or dispatch. A first
+external attachment waits for the active submission and disables the
+widened path for both contexts, including any inherited bindings.
+The old native draw span and query guard remain for shared contexts.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1599,6 +1599,7 @@
+    void (*reacquire)(void *cookie);
+    void *cookie;
+ } vrend_blocking;
++static bool (*vrend_exclusive_native)(void);
+ static pthread_mutex_t vrend_gl_helper_lock = PTHREAD_MUTEX_INITIALIZER;
+ static virgl_gl_context vrend_gl_helpers[VREND_BLOCKING_POOL];
+ static unsigned vrend_gl_helper_count;
+@@ -1614,6 +1615,11 @@
+    vrend_blocking.release = release;
+    vrend_blocking.reacquire = reacquire;
+    vrend_blocking.cookie = cookie;
++}
++
++void virgl_renderer_set_exclusive_native_hook(bool (*exclusive)(void))
++{
++   vrend_exclusive_native = exclusive;
+ }
+ 
+ virgl_gl_context vrend_borrow_gl_helper(void)
+@@ -1716,6 +1722,13 @@
+       return;
+ 
+    vrend_blocking.reacquire(vrend_blocking.cookie);
++}
++
++static struct vrend_context *vrend_exclusive_native_begin(struct vrend_context *ctx)
++{
++   if (!vrend_exclusive_native || !vrend_exclusive_native())
++      return NULL;
++   return vrend_native_begin(ctx);
+ }
+ 
+ void virgl_renderer_submit_stats_enable(int enable)
+@@ -6789,6 +6802,9 @@
+    }
+ 
+    VREND_SEC(1);      /* program selection and glUseProgram */
++   /* Command validation and Venus refresh above may touch shared state.
++    * Everything below uses this subcontext and its reserved backing. */
++   struct vrend_context *owner = vrend_exclusive_native_begin(ctx);
+    vrend_draw_bind_objects(sub_ctx, program_select_result == PROGRAMM_NEW);
+    vrend_fill_sysval_uniform_block(sub_ctx);
+    VREND_SEC(2);      /* UBO/const/sampler/image/ssbo binds and the sysval block */
+@@ -6814,6 +6830,7 @@
+       struct vrend_resource *res = (struct vrend_resource *)sub_ctx->ib.buffer;
+       if (!res) {
+          virgl_error("VBO missing indexed array buffer\n");
++         vrend_native_end(owner);
+          return 0;
+       }
+ 
+@@ -6822,6 +6839,7 @@
+          if (expected_size > res->base.width0) {
+             virgl_error("Indexed array buffer (%u) not large enough for draw operation "
+                         "(req. %u\n", res->base.width0, expected_size);
++            vrend_native_end(owner);
+             return 0;
+          }
+       }
+@@ -6890,7 +6908,7 @@
+ 
+    VREND_SEC(4);      /* index buffer, xfb, primitive restart, indirect buffer binds, advanced blend */
+    /* set the vertex state up now on a delay */
+-   struct vrend_context *native = vrend_native_begin(ctx);
++   struct vrend_context *native = owner ? NULL : vrend_native_begin(ctx);
+    const uint64_t gl_draw_t0 = vrend_stats_now();     /* stats: the glDraw* call itself, apart from vrend's state work before it */
+    if (!info->indexed) {
+       GLenum mode = info->mode;
+@@ -6994,6 +7012,7 @@
+    if (use_advanced_blending)
+       glDisable(GL_BLEND);
+    VREND_SEC(5);      /* epilogue: primitive restart off, xfb pause */
++   vrend_native_end(owner);
+    return 0;
+ }
+ 
+@@ -7058,8 +7077,23 @@
+       return;
+    }
+ 
++   if (ctx->ctx_switch_pending)
++      vrend_finish_context_switch(ctx);
++   if (indirect_handle) {
++      indirect_res = vrend_renderer_ctx_res_lookup(ctx, indirect_handle);
++      if (!indirect_res || !indirect_res->gl_id) {
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, indirect_handle);
++         return;
++      }
++   }
++   struct vrend_context *owner = vrend_exclusive_native_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (owner && !strncmp(ctx->debug_name, "slow-native-dispatch", sizeof("slow-native-dispatch") - 1)) {
++      virgl_warn("synthetic guest %s begin\n", ctx->debug_name);
++      usleep(2000000);
++   }
++#endif
+    vrend_use_program(sub_ctx->prog);
+-
+    vrend_set_active_pipeline_stage(sub_ctx->prog, PIPE_SHADER_COMPUTE);
+    vrend_draw_bind_ubo_shader(sub_ctx, PIPE_SHADER_COMPUTE, 0);
+    vrend_draw_bind_const_shader(sub_ctx, PIPE_SHADER_COMPUTE, new_program);
+@@ -7068,14 +7102,6 @@
+    vrend_draw_bind_ssbo_shader(sub_ctx, PIPE_SHADER_COMPUTE);
+    vrend_draw_bind_abo_shader(sub_ctx);
+ 
+-   if (indirect_handle) {
+-      indirect_res = vrend_renderer_ctx_res_lookup(ctx, indirect_handle);
+-      if (!indirect_res || !indirect_res->gl_id) {
+-         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, indirect_handle);
+-         return;
+-      }
+-   }
+-
+    if (indirect_res)
+       glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, indirect_res->gl_id);
+    else
+@@ -7086,6 +7112,7 @@
+    } else {
+       glDispatchCompute(grid[0], grid[1], grid[2]);
+    }
++   vrend_native_end(owner);
+ }
+ 
+ static GLenum translate_blend_func(uint32_t pipe_blend)
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -481,6 +481,9 @@
+  * lock, after which vrend does only GL calls on a private share-group context and then calls reacquire() (which must retake the lock).
+  * Returning 0 keeps the lock and vrend works inline. Set once, before the first context. */
+ VIRGL_EXPORT void virgl_renderer_set_blocking_hooks(int (*release)(void *cookie), void (*reacquire)(void *cookie), void *cookie);
++/* Before widening a native draw or dispatch span, ask the embedder to
++ * reserve this context's backing closure. Registered at initialization. */
++VIRGL_EXPORT void virgl_renderer_set_exclusive_native_hook(bool (*exclusive)(void));
+ 
+ VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);
+ 
