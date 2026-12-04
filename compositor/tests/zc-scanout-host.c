@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <drm_fourcc.h>
@@ -171,9 +172,13 @@ struct cimage {
 	bool failed; uint32_t reason;
 };
 static struct ps5_zc_scanout *bound;
+static struct wl_compositor *wl_compositor;
+static struct wl_shm *shm;
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
 	(void)d;
 	if (!strcmp(iface, "ps5_zc_scanout")) bound = wl_registry_bind(r, name, &ps5_zc_scanout_interface, ver);
+	if (!strcmp(iface, "wl_compositor")) wl_compositor = wl_registry_bind(r, name, &wl_compositor_interface, 4);
+	if (!strcmp(iface, "wl_shm")) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
 static const struct wl_registry_listener reg_listener = {reg_global, reg_remove};
@@ -252,24 +257,43 @@ static void present(struct cimage *c, uint32_t seq) { ps5_zc_image_present(c->ob
 static unsigned queued_scene_calls(void) { unsigned n = 0; (void)n; return scene_enabled(); }
 
 static struct wlr_scene_tree *guest_scene;
-static struct wlr_scene_rect *guest_shm;
-static struct wlr_buffer *zc_a_buffer;
+static struct wlr_scene_surface *guest_shm;
+static struct wl_listener guest_surface_new, guest_surface_commit, guest_surface_destroy;
+static bool uploaded_in_place;
 
-static void guest_create(void *unused) {
-	(void)unused;
-	guest_scene = wlr_scene_tree_create(&scene->tree);
-	assert(guest_scene);
-	guest_shm = wlr_scene_rect_create(guest_scene, W, H, (float[4]){0.75f, 0.f, 0.f, 1.f});
-	assert(guest_shm);
+static void guest_commit(struct wl_listener *listener, void *data) {
+	(void)listener;
+	struct wlr_surface *surface = data;
+	const struct wlr_surface_state *state = &surface->current;
+	if ((state->committed & WLR_SURFACE_STATE_BUFFER) &&
+			state->buffer_width > 0 && state->buffer_height > 0 && !state->buffer)
+		uploaded_in_place = true;
+	ps5_zc_scanout_guest_commit(zc, guest_scene, state);
 }
 
-static void guest_commit(void *attachment) {
-	bool attach = *(bool *)attachment;
-	struct wlr_surface_state state = {
-		.committed = attach ? WLR_SURFACE_STATE_BUFFER : 0,
-		.buffer = zc_a_buffer,
-	};
-	ps5_zc_scanout_guest_commit(zc, guest_scene, &state);
+static void guest_gone(struct wl_listener *listener, void *data) {
+	(void)data;
+	wl_list_remove(&listener->link);
+	wl_list_remove(&guest_surface_commit.link);
+	wlr_scene_node_destroy(&guest_scene->node);
+}
+
+static void guest_create(struct wl_listener *listener, void *data) {
+	(void)listener;
+	struct wlr_surface *surface = data;
+	guest_scene = wlr_scene_tree_create(&scene->tree);
+	assert(guest_scene);
+	guest_shm = wlr_scene_surface_create(guest_scene, surface);
+	assert(guest_shm);
+	wl_signal_add(&surface->events.commit, &guest_surface_commit);
+	wl_signal_add(&surface->events.destroy, &guest_surface_destroy);
+}
+
+static void guest_attach(struct wl_surface *surface, struct wl_buffer *buffer) {
+	wl_surface_attach(surface, buffer, 0, 0);
+	wl_surface_damage_buffer(surface, 0, 0, 64, 64);
+	wl_surface_commit(surface);
+	sync_client();
 }
 
 static void assert_guest_shm_shown(void *expected) {
@@ -277,16 +301,15 @@ static void assert_guest_shm_shown(void *expected) {
 	struct wlr_scene_node *shown = wlr_scene_node_at(&scene->tree.node, 0.5, 0.5, &x, &y);
 	assert(shown);
 	if (*(bool *)expected) {
-		assert(shown == &guest_shm->node);
+		assert(shown == &guest_shm->buffer->node);
 	} else {
 		assert(shown->type == WLR_SCENE_NODE_BUFFER && !guest_scene->node.enabled);
-		zc_a_buffer = wlr_scene_buffer_from_node(shown)->buffer;
 	}
 }
 
-static void guest_destroy(void *unused) {
+static void assert_shm_uploaded_in_place(void *unused) {
 	(void)unused;
-	wlr_scene_node_destroy(&guest_scene->node);
+	assert(uploaded_in_place);
 }
 
 #if PS5WL_DISPLAY_PIPE
@@ -361,6 +384,13 @@ int main(void) {
 
 	display = wl_display_create();
 	scene = wlr_scene_create();
+	assert(wlr_renderer_init_wl_shm(renderer, display));
+	struct wlr_compositor *compositor = wlr_compositor_create(display, 5, renderer);
+	assert(compositor);
+	guest_surface_new.notify = guest_create;
+	guest_surface_commit.notify = guest_commit;
+	guest_surface_destroy.notify = guest_gone;
+	wl_signal_add(&compositor->events.new_surface, &guest_surface_new);
 	wl_signal_init(&backend.events.new_output);
 	wl_signal_init(&backend.events.destroy);
 	wl_signal_init(&output.events.commit);
@@ -380,7 +410,7 @@ int main(void) {
 	struct wl_registry *registry = wl_display_get_registry(client);
 	wl_registry_add_listener(registry, &reg_listener, NULL);
 	sync_client();
-	assert(bound);
+	assert(bound && wl_compositor && shm);
 
 	struct cimage *img[MAX_IMAGES + 2] = {0};
 	uint64_t h[MAX_IMAGES + 2];
@@ -552,29 +582,42 @@ int main(void) {
 		for (unsigned i = 0; i < pd_n; i++) printf("  %s\n", pd_lines[i]);
 	}
 #endif
-	/* The first opaque SHM attach raises the fullscreen xdg tree above
-	 * already imported ZC nodes. A bare surface commit accompanies ZC
-	 * presents with that same SHM buffer still in surface->current. */
+	/* Match the real client: a surface with reusable SHM, a bare commit
+	 * alongside cached ZC, then another SHM commit reusing the texture. */
 	{
 		bool yes = true, no = false;
-		on_server(guest_create, NULL);
-		on_server(guest_commit, &no);
+		struct wl_surface *surface = wl_compositor_create_surface(wl_compositor);
+		int fd = memfd_create("scanout-shm", MFD_CLOEXEC);
+		assert(fd >= 0 && ftruncate(fd, 64 * 64 * 4) == 0);
+		struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 64 * 64 * 4);
+		close(fd);
+		struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, 64, 64,
+			64 * 4, WL_SHM_FORMAT_XRGB8888);
+		wl_shm_pool_destroy(pool);
+		wl_surface_commit(surface);
+		sync_client();
 		present(retry, 800); flip();
 		on_server(assert_guest_shm_shown, &no);
-		on_server(guest_commit, &yes); flip();
+		guest_attach(surface, buffer); flip();
 		on_server(assert_guest_shm_shown, &yes);
 		unsigned acquired = acquires, done = retry->done_count;
 		present(retry, 801);
-		on_server(guest_commit, &no); flip();
+		wl_surface_commit(surface); sync_client(); flip();
 		on_server(assert_guest_shm_shown, &no);
 		assert(acquires == acquired && retry->done_count == done + 1);
 		present(retry, 802);
-		on_server(guest_commit, &yes); flip();
+		guest_attach(surface, buffer); flip();
+		on_server(assert_shm_uploaded_in_place, NULL);
 		on_server(assert_guest_shm_shown, &yes);
 		assert(retry->done_count == done + 2 && retry->last_done == 802);
-		on_server(guest_destroy, NULL);
-		present(retry, 803); flip();
-		assert(retry->last_done == 803 && acquires == acquired);
+		present(retry, 803);
+		guest_attach(surface, NULL); flip();
+		on_server(assert_guest_shm_shown, &no);
+		wl_buffer_destroy(buffer);
+		wl_surface_destroy(surface);
+		sync_client();
+		present(retry, 804); flip();
+		assert(retry->last_done == 804 && acquires == acquired);
 		puts("SHM -> cached ZC -> SHM: the currently presented buffer wins, without reimport or early done");
 	}
 	/* 10. tear down: every ticket released, no node left. */

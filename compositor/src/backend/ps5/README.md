@@ -282,10 +282,11 @@ The guest's fullscreen SHM surface and cached zero-copy images are two
 representations of the same output, not independently layered windows.
 A zero-copy present hides the old SHM scene node without unmapping the
 toplevel or disturbing input focus; a new SHM attachment hides the
-active zero-copy node. The empty surface commit sent with a zero-copy
-present does not switch back to SHM, even if its old buffer is still
-attached. Image tickets and render completion retain their usual
-lifetimes across either switch.
+active zero-copy node. Selection uses the commit's buffer bit and the
+applied buffer size, not `current.buffer`: a successful texture update
+can clear that pointer before the commit listener runs. An empty commit
+or a null attachment does not switch back to SHM. Image tickets and
+render completion retain their usual lifetimes across either switch.
 
 ## Render completion (`render_wait.{h,c}`)
 
