@@ -2948,9 +2948,8 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
     return rc;
 }
 
-/* Only a new fence issued by the connection owner may lend the registry.
- * Keep deferred prefixes and foreign proof markers on their old path: a
- * second context must see every deferred glFlush before it can read. */
+/* A new fence may lend the registry while its stream and backing set are
+ * owned. The deferred prefix still has its own visibility boundary. */
 static int virgl_issue_owner_fence(struct client *c, uint64_t fence)
 {
 #if PS5WL_GPUD_UNLOCKED_COMPILE
@@ -2963,7 +2962,10 @@ static int virgl_issue_owner_fence(struct client *c, uint64_t fence)
         virgl_decodes_inflight++;
 #endif
         c->virgl_submitting = true;
-        virgl_submit_widen = virgl_claim_shared(c, false);
+        (void)virgl_claim_shared(c, false);
+        /* This span orders the previous submission. It does not decode
+         * commands or access a backing's CPU mapping. */
+        virgl_submit_widen = true;
         virgl_unlock_armed = true;
         const int rc = virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
         virgl_unlock_armed = false;
@@ -5502,7 +5504,7 @@ static void owned_remove(struct client *c, uint32_t id)
 #ifdef PS5WL_GPUD
 /* virgl_lock held; clients_lock must NOT be held when issuing the marker:
  * an immediate native retirement callback can take it. */
-static uint32_t virgl_native_ready(struct client *c, bool owns_stream)
+static uint32_t virgl_native_ready(struct client *c)
 {
     if (c->virgl_submitting)
         return VR_PROOF_PENDING;
@@ -5516,12 +5518,7 @@ static uint32_t virgl_native_ready(struct client *c, bool owns_stream)
     if (c->fence >= UINT64_MAX - 1)
         return VR_PROOF_REFUSED;
     const uint64_t fence = ++c->fence;
-    /* The proof worker already owns this connection for its own ticket.
-     * A foreign backing proof has only the registry: keep that marker on
-     * the guarded path until its producer can issue it on its own lane. */
-    const int rc = owns_stream ? virgl_issue_owner_fence(c, fence) :
-                                 virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
-    if (rc)
+    if (virgl_issue_owner_fence(c, fence))
         return VR_PROOF_REFUSED;        /* synthetic error callbacks never satisfy a proof */
     c->virgl_native_dirty = false;
     c->virgl_proof_fence = fence;
@@ -5540,7 +5537,7 @@ static bool virgl_peer_idle(struct client *c)
         if (virgl_enter(true, false)) {
             if (!virgl_shared_blocker(c))
                 (void)virgl_renderer_poll_context_query_fences(c->virgl_ctx);
-            const uint32_t status = virgl_native_ready(c, false);
+            const uint32_t status = virgl_native_ready(c);
             virgl_end();
             if (status != VR_PROOF_PENDING)
                 return status == VR_PROOF_DONE;
@@ -5583,9 +5580,16 @@ static uint32_t virgl_backing_ready(const struct client *owner, const struct vir
     }
     if (!producer)
         return VR_PROOF_DONE;
-    /* The marker could have retired after the registry scan. That clears
-     * this one producer, not the unscanned rest of the shared resource. */
-    return virgl_native_ready(producer, false) == VR_PROOF_REFUSED ? VR_PROOF_REFUSED : VR_PROOF_PENDING;
+    /* Never wait for another stream while holding the registry or the
+     * requester's stream. Try to own the producer's generation first;
+     * producer teardown also owns this mutex before removing its refs. */
+    if (pthread_mutex_trylock(&producer->virgl_owner_lock))
+        return VR_PROOF_PENDING;
+    uint32_t status = virgl_shared_blocker(producer) ? VR_PROOF_PENDING :
+                                                      virgl_native_ready(producer);
+    pthread_mutex_unlock(&producer->virgl_owner_lock);
+    /* A ready marker clears this producer, not the unscanned others. */
+    return status == VR_PROOF_REFUSED ? VR_PROOF_REFUSED : VR_PROOF_PENDING;
 }
 
 static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool storage)
@@ -5626,7 +5630,7 @@ static uint32_t virgl_retire_step(struct client *c)
 #endif
     }
 
-    const uint32_t ready = virgl_native_ready(c, true);
+    const uint32_t ready = virgl_native_ready(c);
     if (ready != VR_PROOF_DONE)
         return ready;
     if (kind == VR_PROOF_CLOSE) {
@@ -6822,6 +6826,7 @@ static void *client_main(void *opaque)
     if (c->ctx) gpud_core_context_destroy(c->ctx);
 #ifdef PS5WL_GPUD
     if (c->virgl_ctx) {
+        pthread_mutex_lock(&c->virgl_owner_lock);
         const bool peer_idle = !c->virgl_retire_enabled ||
             (!c->virgl_refs && !c->virgl_shared_refs) || virgl_peer_idle(c);
         virgl_begin();
@@ -6857,10 +6862,11 @@ static void *client_main(void *opaque)
             ps5log("gpud virgl context destroyed ctx=%u name=%s rammap_guest_bytes=%zu blob_live=%zu",
                    c->virgl_ctx, c->name, virgl_backing_bytes, blob_live);
 #endif
-        virgl_end();
         util_hash_table_destroy(c->virgl_owned);
         c->virgl_owned = NULL;
         c->virgl_ctx = 0;
+        virgl_end();
+        pthread_mutex_unlock(&c->virgl_owner_lock);
     }
 #endif
     pthread_mutex_lock(&c->mutex);
