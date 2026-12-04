@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 #include "vtest.h"
 #include "ps5wl_gpud.h"
+#include <assert.h>
 #include <stdarg.h>
 #include "thread_profile.h"
 #include "gpud_core.h"
@@ -434,13 +435,13 @@ struct virgl_resource {
     struct ps5wl_gpud_rammap_run *inplace_runs;
     struct iovec *inplace_iovs;
     void *inplace_token;
-    uint32_t inplace_total, inplace_received;
+    uint32_t inplace_total, inplace_received, inplace_owner;
     uint64_t inplace_bytes;
     struct virgl_resource *inplace_next, *inplace_prev;
     bool inplace_linked;
     bool inplace_renderer_attached, inplace_orphaned;
 #endif
-    bool backing_attached;
+    bool backing_attached, backing_busy;
     /* A high-bit Venus resource imported into vrend owns its own SHM fd;
      * these fields are separate from the host3d blob's blob_size. */
     bool venus_import;
@@ -756,6 +757,7 @@ static atomic_bool virgl_rammap_ready;
 static atomic_bool virgl_rammap_quiescing;
 static struct virgl_resource *virgl_inplace_head;
 static size_t virgl_inplace_partial_bytes;
+static unsigned virgl_rammap_inflight; /* admitted provider calls; HALT must drain them */
 #define VIRGL_INPLACE_MAX_RUNS 32768u /* equal core GPU_BACKING_MAX and PS5WL_RAMMAP_MAX_RUNS */
 #define VIRGL_INPLACE_PARTIAL_MAX (16u * 1024u * 1024u)
 #endif
@@ -2863,9 +2865,29 @@ static bool gpud_release_allowed(void)
 #endif
     return gpud_gpu_retire_state() != GPUD_RETIRE_LOST;
 }
-#endif
-static int virgl_detach_backing(struct virgl_resource *resource)
+
+/* virgl_lock owns the published iov/list state, not the provider call.
+ * The connection lease keeps the attachment alive while the provider
+ * exclusively owns this resource's run array or token. */
+static void virgl_rammap_leave_renderer(struct virgl_resource *res)
 {
+    assert(!res->backing_busy);
+    res->backing_busy = true;
+    virgl_rammap_inflight++;
+    virgl_end();
+}
+
+static void virgl_rammap_reenter_renderer(struct virgl_resource *res)
+{
+    virgl_begin();
+    virgl_rammap_inflight--;
+    res->backing_busy = false;
+}
+#endif
+static int virgl_detach_backing(struct virgl_resource *resource, bool provider_lane)
+{
+    (void)provider_lane;
+    if (resource->backing_busy) return EBUSY;
     if (!resource->backing_attached) return 0;
 #ifdef PS5WL_GPUD_INPLACE
     if (resource->inplace_token) {
@@ -2877,7 +2899,20 @@ static int virgl_detach_backing(struct virgl_resource *resource)
             ps5log("gpud virgl RAMMAP release of id=%u refused: the GPU device is lost; window retained (quarantined)", resource->id);
             return EBUSY;
         }
-        int rc = virgl_rammap_ops.detach(virgl_rammap_opaque, resource->inplace_token);
+        void *token = resource->inplace_token;
+        if (provider_lane) virgl_rammap_leave_renderer(resource);
+#if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
+        if (provider_lane) {
+            const char *gate = getenv("GPUD_HOST_TEST_VIRGL_UNMAP_GATE");
+            if (gate) {
+                struct pollfd p = {.fd = atoi(gate), .events = POLLIN};
+                gpud_note("synthetic VirGL RAMMAP UNMAP held");
+                while (poll(&p, 1, -1) < 0 && errno == EINTR) {}
+            }
+        }
+#endif
+        int rc = virgl_rammap_ops.detach(virgl_rammap_opaque, token);
+        if (provider_lane) virgl_rammap_reenter_renderer(resource);
         if (rc) {
             ps5log("gpud virgl RAMMAP UNMAP failed id=%u rc=%d; mapping and guest pin retained",
                    resource->id, rc);
@@ -2962,7 +2997,7 @@ static void virgl_inplace_discard_partial(struct virgl_resource *res)
         (size_t)res->inplace_total * sizeof(*res->inplace_runs);
     free(res->inplace_runs);
     res->inplace_runs = NULL;
-    res->inplace_total = res->inplace_received = 0;
+    res->inplace_total = res->inplace_received = res->inplace_owner = 0;
     if (!res->inplace_token) res->inplace_bytes = 0;
 }
 
@@ -2983,6 +3018,12 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
     if (!ps5wl_attach_runs_decode(p, n, VIRGL_INPLACE_MAX_RUNS, &rq)) return EINVAL;
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, rq.id);
+    if (atomic_load(&virgl_rammap_quiescing) ||
+        (res && (res->backing_busy || res->retiring ||
+                 (res->inplace_owner && res->inplace_owner != c->virgl_ctx)))) {
+        virgl_end();
+        return EBUSY;
+    }
     uint32_t rc = 0;
     if (!res) rc = ENOENT;
     else if (res->venus_import || res->blob_size ||
@@ -2998,6 +3039,7 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
             if (!res->inplace_runs) rc = ENOMEM;
             else {
                 res->inplace_total = rq.total;
+                res->inplace_owner = c->virgl_ctx;
                 virgl_inplace_partial_bytes += bytes;
             }
         }
@@ -3025,8 +3067,10 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
         if (!addresses || !iov) rc = ENOMEM;
         else {
             void *token = NULL;
+            virgl_rammap_leave_renderer(res);
             int status = virgl_rammap_ops.attach(virgl_rammap_opaque, res->inplace_runs,
                                                  res->inplace_total, addresses, &token);
+            virgl_rammap_reenter_renderer(res);
             rc = status < 0 ? (uint32_t)-status : (uint32_t)status;
             if (!rc && !token) rc = EPROTO;
             if (!rc) {
@@ -3042,7 +3086,7 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
                                                            res->inplace_total);
                 if (status) {
                     rc = status < 0 ? (uint32_t)-status : (uint32_t)status;
-                    int unmap_rc = virgl_detach_backing(res);
+                    int unmap_rc = virgl_detach_backing(res, true);
                     iov = NULL; /* detach either freed or retained this iov */
                     if (unmap_rc) rc = (uint32_t)unmap_rc;
                 } else {
@@ -3126,17 +3170,13 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
     virgl_renderer_ctx_detach_resource(c->virgl_ctx, resource->id);
     c->resources--;
     free(ref);
+#ifdef PS5WL_GPUD_INPLACE
+    if (last || resource->inplace_owner == c->virgl_ctx)
+        virgl_inplace_discard_partial(resource);
+#endif
     if (last) {
 #ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_forget_resource(resource->serial);
-#endif
-#ifdef PS5WL_GPUD_INPLACE
-        if (resource->inplace_runs) {
-            virgl_inplace_partial_bytes -=
-                (size_t)resource->inplace_total * sizeof(*resource->inplace_runs);
-            free(resource->inplace_runs);
-            resource->inplace_runs = NULL;
-        }
 #endif
         int backing_rc;
 #ifdef PS5WL_GPUD_INPLACE
@@ -3144,7 +3184,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref, bool core_un
             backing_rc = EBUSY;        /* HALT can retry after its independent GPU-idle proof */
         else
 #endif
-        backing_rc = virgl_detach_backing(resource);
+        backing_rc = virgl_detach_backing(resource, c->virgl_retire_enabled);
         virgl_release_native_storage(c, resource, backing_rc == 0);
 #if PS5WL_GPUD_LOG_FWD
         if (resource->guest_res_counted) guest_res_account(resource, false);
@@ -3174,6 +3214,10 @@ static bool virgl_rammap_core_released(void)
 {
     static bool announced;
     if (gpud_fair_trylock(&virgl_lock)) return false;
+    if (virgl_rammap_inflight) {
+        gpud_fair_unlock(&virgl_lock);
+        return false;
+    }
     const int rc = virgl_rammap_ops.done(virgl_rammap_opaque);
     if (rc != 0) {
         static bool refused;
@@ -3281,11 +3325,15 @@ static void virgl_rammap_quiesce_tick(void)
         }
     }
     if (gpud_fair_trylock(&virgl_lock)) return;
+    if (virgl_rammap_inflight) {
+        gpud_fair_unlock(&virgl_lock);
+        return;
+    }
     if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_force_ctx_0();
     for (struct virgl_resource *res = virgl_inplace_head; res;) {
         struct virgl_resource *next = res->inplace_next;
         if ((retire != GPUD_RETIRE_UNKNOWN || !res->unproved_writer) &&
-            !virgl_detach_backing(res) && res->inplace_orphaned) {
+            !virgl_detach_backing(res, false) && res->inplace_orphaned) {
             atomic_fetch_sub(&virgl_orphans, 1);
             util_hash_table_remove(virgl_resources, virgl_key(res->id));
             free(res);
@@ -3316,7 +3364,7 @@ void ps5wl_gpud_test_quiesce_tick(void) { virgl_rammap_quiesce_tick(); }
 #endif
 static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
 {
-    if (resource->preparing || resource->retiring)
+    if (resource->preparing || resource->retiring || resource->backing_busy)
         return EBUSY;
     struct virgl_ref *ref = malloc(sizeof(*ref));
     if (!ref) return ENOMEM;
@@ -4214,7 +4262,7 @@ static uint32_t virgl_detach_owned_backing(struct client *c, uint32_t id)
     virgl_begin();
     struct virgl_resource *res = virgl_owned(c, id);
     uint32_t rc = !res ? ENOENT : !res->backing_attached ? EINVAL : 0;
-    if (!rc) virgl_detach_backing(res);
+    if (!rc) rc = virgl_detach_backing(res, false);
     virgl_end();
     return rc;
 }
@@ -4869,6 +4917,8 @@ static uint32_t virgl_backing_ready(const struct client *owner, const struct vir
 static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool storage)
 {
     struct virgl_resource *r = ref->resource;
+    if (r->backing_busy)
+        return VR_PROOF_PENDING;
 
     if (storage) {
         if (r->unproved_writer)
@@ -4878,7 +4928,7 @@ static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool s
         if (alias != VR_PROOF_DONE)
             return alias;
 #endif
-        if (virgl_detach_backing(r) != 0)
+        if (virgl_detach_backing(r, true) != 0)
             return VR_PROOF_REFUSED;    /* keep both the renderer ID and backing pinned */
     }
     virgl_drop_ref(c, ref, false);
@@ -4926,6 +4976,8 @@ static uint32_t virgl_retire_step(struct client *c)
         return VR_PROOF_REFUSED;
     struct virgl_resource *r = ref->resource;
     c->virgl_retire.serial = r->serial;
+    if (r->backing_busy)
+        return VR_PROOF_PENDING;
     if (kind == VR_PROOF_REF)
         return r->references > 1 ? virgl_retire_ref(c, ref, false) : VR_PROOF_REFUSED;
     if (r->unproved_writer)
@@ -4943,7 +4995,7 @@ static uint32_t virgl_retire_step(struct client *c)
     if (alias != VR_PROOF_DONE)
         return alias;
 #endif
-    if (virgl_detach_backing(r) != 0)
+    if (virgl_detach_backing(r, true) != 0)
         return VR_PROOF_REFUSED;        /* a partial/refused native UNMAP certifies nothing */
 #ifdef PS5WL_GPUD_INPLACE
     virgl_inplace_discard_partial(r);

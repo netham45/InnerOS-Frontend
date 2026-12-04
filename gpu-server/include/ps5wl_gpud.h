@@ -52,6 +52,8 @@ void ps5wl_gpud_scanout_release(struct ps5wl_gpud_scanout_ticket *ticket);
  * attach returns addresses of every run and an opaque lifetime token on
  * success. On a failed rollback only the token is valid: detach is required.
  * detach returns negative errno and retains the token on failed UNMAP.
+ * Calls for distinct resources may overlap. The provider owns serialization
+ * of its pmap and mapping budget; gpud owns a single operation per token.
  * live counts every still-mapped call.
  * The existing sleeping gpud watchdog handles core HALT quiescence off the
  * Wayland main loop. No anonymous/direct staging is a PS5 fallback.
