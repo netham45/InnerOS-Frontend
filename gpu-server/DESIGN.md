@@ -1751,7 +1751,30 @@ FD reply. Renderer stages include context-lock acquisition, SHM, mapping and
 native memory export. Renderer time overlaps the core's receive, not a second
 cost to add. These timings cover host processing, not the guest's ioctl.
 
-The hot path uses ordered TSC reads and thread-local counters, with no new
-thread, allocation or per-command log. The existing PS5 watchdog drains
-bounded report slots; `dropped_windows` indicates overflow without stalling
-the consumer.
+Release defaults aggregate batches without timing each opcode, lock or
+object lookup. The opt-in `venus_profile` PC field is independent of
+sampled per-op timing and lane mode. A PC run logs `gpud venus pc export`
+once for each discoverable diagnostic symbol with its loaded module
+offset. PS5 `libkernel` leaf bins include caller frame return addresses
+and a separate `stack_top_candidate` for frameless leaves; the latter
+is not an unwind. A loader symbol name does not establish the extent of
+unexported routines between two exports.
+
+## Venus typed object decode
+
+Each table slot stores the guest ID, wrapper, native handle, and object
+type in one 32-byte entry. A valid typed lookup need not load the
+wrapper just to check the type. Each published wrapper records its slot
+index; back-shift deletion and growth update the index under the same
+object mutex. A native handle snapshot is used only for serial ring
+descriptor payloads, whose underlying handles are fixed before
+publication. Generic streams and decoder lanes still decode wrappers.
+
+Descriptor updates and the hot bind commands hold the object mutex
+only during argument decode, instead of reacquiring it per handle.
+No driver call, lane dispatch, or ring-head publication happens under
+that mutex. Serial descriptor updates decode native handles directly
+into the arena arrays; this avoids a second traversal of writes and
+copies. Bind commands can look ahead to the next ID in the checked
+contiguous descriptor-set array; no prefetch speculates across an
+unknown wire-command boundary.

@@ -1,0 +1,506 @@
+--- a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
+@@ -3922,8 +3922,11 @@
+         const uint32_t iter_count = vn_decode_array_size(dec, args->descriptorSetCount);
+         args->pDescriptorSets = vn_cs_decoder_alloc_temp_array(dec, sizeof(*args->pDescriptorSets), iter_count);
+         if (!args->pDescriptorSets) return;
+-        for (uint32_t i = 0; i < iter_count; i++)
++        for (uint32_t i = 0; i < iter_count; i++) {
++            if (i + 1 < iter_count)
++                vn_cs_decoder_prefetch_next_object(dec);
+             vn_decode_VkDescriptorSet_lookup(dec, &((VkDescriptorSet *)args->pDescriptorSets)[i]);
++        }
+     } else {
+         vn_decode_array_size(dec, args->descriptorSetCount);
+         args->pDescriptorSets = NULL;
+@@ -8171,7 +8174,9 @@
+         return;
+     }
+ 
++    vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindPipeline_args_temp(ctx->decoder, &args);
++    vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+@@ -8479,7 +8484,9 @@
+         return;
+     }
+ 
++    vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindDescriptorSets_args_temp(ctx->decoder, &args);
++    vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+@@ -8507,7 +8514,9 @@
+         return;
+     }
+ 
++    vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindIndexBuffer_args_temp(ctx->decoder, &args);
++    vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+@@ -10411,7 +10420,9 @@
+         return;
+     }
+ 
++    vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindIndexBuffer2_args_temp(ctx->decoder, &args);
++    vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+@@ -11839,7 +11850,9 @@
+         return;
+     }
+ 
++    vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindDescriptorSets2_args_temp(ctx->decoder, &args);
++    vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+--- a/src/venus/venus-protocol/vn_protocol_renderer_cs.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_cs.h
+@@ -83,7 +83,39 @@
+    return vkr_cs_decoder_lookup_object(d, id, type);
+ }
+ 
++/* These descriptor payloads have immutable native handles once published. */
++static inline uint64_t
++vn_cs_decoder_lookup_handle(const struct vn_cs_decoder *dec, vn_object_id id, VkObjectType type)
++{
++    const struct vkr_cs_decoder *d = (const struct vkr_cs_decoder *)dec;
++    return vkr_cs_decoder_lookup(d, id, type, d->native_descriptors);
++}
++
+ static inline void
++vn_cs_decoder_lock_objects(struct vn_cs_decoder *dec)
++{
++    vkr_cs_decoder_lock_objects((struct vkr_cs_decoder *)dec);
++}
++
++static inline void
++vn_cs_decoder_unlock_objects(struct vn_cs_decoder *dec)
++{
++    vkr_cs_decoder_unlock_objects((struct vkr_cs_decoder *)dec);
++}
++
++static inline void
++vn_cs_decoder_prefetch_next_object(struct vn_cs_decoder *dec)
++{
++    const struct vkr_cs_decoder *d = (const struct vkr_cs_decoder *)dec;
++    assert(d->objects_locked);
++    if (d->cur && (size_t)(d->end - d->cur) >= 2 * sizeof(uint64_t)) {
++        uint64_t id;
++        memcpy(&id, d->cur + sizeof(id), sizeof(id));
++        __builtin_prefetch(&d->object_table->slots[vkr_object_table_home(d->object_table, id)]);
++    }
++}
++
++static inline void
+ vn_cs_decoder_reset_temp_pool(struct vn_cs_decoder *dec)
+ {
+    struct vkr_cs_decoder *d = (struct vkr_cs_decoder *)dec;
+--- a/src/venus/venus-protocol/vn_protocol_renderer_defines.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_defines.h
+@@ -1218,6 +1218,7 @@
+     const VkWriteDescriptorSet* pDescriptorWrites;
+     uint32_t descriptorCopyCount;
+     const VkCopyDescriptorSet* pDescriptorCopies;
++    bool descriptor_handles_native; /* host decode state, not on wire */
+ };
+ 
+ struct vn_command_vkCreateFramebuffer {
+--- a/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
+@@ -344,6 +344,7 @@
+ static inline void vn_decode_vkUpdateDescriptorSets_args_temp(struct vn_cs_decoder *dec, struct vn_command_vkUpdateDescriptorSets *args)
+ {
+     vn_decode_VkDevice_lookup(dec, &args->device);
++    ((struct vkr_cs_decoder *)dec)->native_descriptors = args->descriptor_handles_native;
+     vn_decode_uint32_t(dec, &args->descriptorWriteCount);
+     if (vn_peek_array_size(dec)) {
+         const uint32_t iter_count = vn_decode_array_size(dec, args->descriptorWriteCount);
+@@ -469,7 +470,12 @@
+         return;
+     }
+ 
++    struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
++    args.descriptor_handles_native = dec->native_descriptor_updates;
++    vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkUpdateDescriptorSets_args_temp(ctx->decoder, &args);
++    dec->native_descriptors = false;
++    vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.device) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+--- a/src/venus/venus-protocol/vn_protocol_renderer_handles.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_handles.h
+@@ -213,7 +213,7 @@
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+     struct vkr_object *obj = vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_DEVICE_MEMORY);
+-    if (obj && obj->memory_alloc_refused)
++    if (obj && !vn_cs_decoder_get_fatal(dec) && vkr_device_memory_alloc_refused(obj))
+         vn_cs_decoder_set_fatal(dec);
+     *val = (VkDeviceMemory)(uintptr_t)obj;
+ }
+@@ -277,7 +277,7 @@
+ {
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+-    *val = (VkBuffer)(uintptr_t)vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_BUFFER);
++    *val = (VkBuffer)vn_cs_decoder_lookup_handle(dec, id, VK_OBJECT_TYPE_BUFFER);
+ }
+ 
+ static inline void
+@@ -308,7 +308,7 @@
+ {
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+-    *val = (VkBufferView)(uintptr_t)vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_BUFFER_VIEW);
++    *val = (VkBufferView)vn_cs_decoder_lookup_handle(dec, id, VK_OBJECT_TYPE_BUFFER_VIEW);
+ }
+ 
+ static inline void
+@@ -370,7 +370,7 @@
+ {
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+-    *val = (VkImageView)(uintptr_t)vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_IMAGE_VIEW);
++    *val = (VkImageView)vn_cs_decoder_lookup_handle(dec, id, VK_OBJECT_TYPE_IMAGE_VIEW);
+ }
+ 
+ static inline void
+@@ -494,7 +494,7 @@
+ {
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+-    *val = (VkSampler)(uintptr_t)vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_SAMPLER);
++    *val = (VkSampler)vn_cs_decoder_lookup_handle(dec, id, VK_OBJECT_TYPE_SAMPLER);
+ }
+ 
+ static inline void
+@@ -525,7 +525,7 @@
+ {
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+-    *val = (VkDescriptorSet)(uintptr_t)vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_DESCRIPTOR_SET);
++    *val = (VkDescriptorSet)vn_cs_decoder_lookup_handle(dec, id, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+ }
+ 
+ static inline void
+@@ -897,7 +897,7 @@
+ {
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+-    *val = (VkAccelerationStructureKHR)(uintptr_t)vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
++    *val = (VkAccelerationStructureKHR)vn_cs_decoder_lookup_handle(dec, id, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
+ }
+ 
+ static inline void
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -121,7 +121,7 @@
+ /* base class for all objects */
+ struct vkr_object {
+    VkObjectType type;
+-   bool memory_alloc_refused; /* an asynchronous allocation ID, only valid for cleanup */
++   uint32_t table_slot;
+    vkr_object_id id;
+ 
+    union {
+@@ -186,6 +186,9 @@
+ void
+ vkr_log(const char *fmt, ...);
+ 
++bool
++vkr_device_memory_alloc_refused(const struct vkr_object *obj);
++
+ static inline uint32_t
+ vkr_api_version_cap_minor(uint32_t version, uint32_t cap)
+ {
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -317,7 +317,7 @@
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+    struct vkr_device_memory *mem = vkr_context_get_object(ctx, blob_id);
+-   if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY || mem->base.memory_alloc_refused)
++   if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY || mem->alloc_refused)
+       return false;
+ 
+    struct virgl_context_blob blob;
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -65,6 +65,9 @@
+ struct vkr_cs_decoder {
+    const struct vkr_object_table *object_table;
+    mtx_t *object_mutex;
++   bool objects_locked;
++   bool native_descriptors;
++   bool native_descriptor_updates;
+ 
+    atomic_bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+@@ -300,29 +303,52 @@
+    vkr_cs_decoder_peek_internal(dec, size, val, val_size);
+ }
+ 
+-static inline struct vkr_object *
+-vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+-                             vkr_object_id id,
+-                             VkObjectType type)
++static inline void
++vkr_cs_decoder_lock_objects(struct vkr_cs_decoder *dec)
+ {
+-   struct vkr_object *obj;
+-   if (!id)
+-      return NULL;
+-
++   assert(!dec->objects_locked);
+    mtx_lock(dec->object_mutex);
+-   obj = vkr_object_table_lookup(dec->object_table, id);
++   dec->objects_locked = true;
++}
++
++static inline void
++vkr_cs_decoder_unlock_objects(struct vkr_cs_decoder *dec)
++{
++   assert(dec->objects_locked);
++   dec->objects_locked = false;
+    mtx_unlock(dec->object_mutex);
+-   if (unlikely(!obj || obj->type != type)) {
+-      if (obj)
+-         vkr_log("object %" PRIu64 " has type %d, not %d", id, obj->type, type);
+-      else
+-         vkr_log("failed to look up object %" PRIu64 " of type %d", id, type);
+-      vkr_cs_decoder_set_fatal(dec);
+-   }
++}
+ 
+-   return obj;
++static inline uint64_t
++vkr_cs_decoder_lookup(const struct vkr_cs_decoder *dec,
++                      vkr_object_id id, VkObjectType type, bool native)
++{
++   if (!id)
++      return 0;
++
++   const bool locked = dec->objects_locked;
++   if (!locked)
++      mtx_lock(dec->object_mutex);
++   const struct vkr_object_slot *slot = vkr_object_table_lookup_slot(dec->object_table, id);
++   const VkObjectType actual = slot ? slot->type : VK_OBJECT_TYPE_UNKNOWN;
++   const uint64_t value = slot ? (native ? slot->native_handle : (uintptr_t)slot->obj) : 0;
++   if (!locked)
++      mtx_unlock(dec->object_mutex);
++   if (likely(actual == type))
++      return value;
++
++   vkr_log("object %" PRIu64 " has type %d, not %d", id, actual, type);
++   vkr_cs_decoder_set_fatal(dec);
++   return 0;
+ }
+ 
++static inline struct vkr_object *
++vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
++                             vkr_object_id id, VkObjectType type)
++{
++   return (struct vkr_object *)(uintptr_t)vkr_cs_decoder_lookup(dec, id, type, false);
++}
++
+ static inline void
+ vkr_cs_decoder_reset_temp_pool(struct vkr_cs_decoder *dec)
+ {
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -529,7 +529,10 @@
+ 
+    struct venus_metrics *m = venus_sampled_ring();
+    const struct venus_cost_stamp total = venus_cost_begin(m);
+-   vn_replace_vkUpdateDescriptorSets_args_handle(args);
++   if (args->descriptor_handles_native)
++      args->device = dev->base.handle.device;
++   else
++      vn_replace_vkUpdateDescriptorSets_args_handle(args);
+    const struct venus_cost_stamp phase = venus_cost_begin(m);
+    vk->UpdateDescriptorSets(args->device, args->descriptorWriteCount,
+                             args->pDescriptorWrites, args->descriptorCopyCount,
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -247,7 +247,7 @@
+          vk->DestroyFence(device, obj->handle.fence, NULL);
+          break;
+       case VK_OBJECT_TYPE_DEVICE_MEMORY:
+-         if (!obj->memory_alloc_refused)
++         if (!((struct vkr_device_memory *)obj)->alloc_refused)
+             vk->FreeMemory(device, obj->handle.device_memory, NULL);
+          break;
+       case VK_OBJECT_TYPE_BUFFER:
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -258,6 +258,13 @@
+ 
+ #endif /* ENABLE_MINIGBM_ALLOCATION */
+ 
++bool
++vkr_device_memory_alloc_refused(const struct vkr_object *obj)
++{
++   assert(obj->type == VK_OBJECT_TYPE_DEVICE_MEMORY);
++   return ((const struct vkr_device_memory *)obj)->alloc_refused;
++}
++
+ /* Stock Venus submits vkAllocateMemory without a reply and synchronizes via
+  * CREATE_BLOB. If either admission or the ICD refuses the allocation, that
+  * ioctl reports ENOMEM. The guest then frees the ID it submitted. Retain
+@@ -272,7 +279,7 @@
+       ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY, args->pMemory);
+    if (!mem)
+       return;
+-   mem->base.memory_alloc_refused = true;
++   mem->alloc_refused = true;
+    mem->device = dev;
+    mem->udmabuf_fd = -1;
+    vkr_device_add_object(ctx, dev, &mem->base);
+@@ -612,7 +619,7 @@
+    if (!mem)
+       return;
+ 
+-   if (mem->base.memory_alloc_refused) {
++   if (mem->alloc_refused) {
+       struct vkr_device *dev = vkr_device_from_handle(args->device);
+       if (dev != mem->device) {
+          vkr_context_set_fatal(dispatch->data);
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -36,6 +36,7 @@
+    uint32_t memory_type_index;
+ 
+    bool exported;
++   bool alloc_refused;
+ };
+ VKR_DEFINE_OBJECT_CAST(device_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, VkDeviceMemory)
+ 
+--- a/src/venus/vkr_object_table.h
++++ b/src/venus/vkr_object_table.h
+@@ -2,17 +2,15 @@
+ #ifndef VKR_OBJECT_TABLE_H
+ #define VKR_OBJECT_TABLE_H
+ 
+-#include <stdbool.h>
+-#include <stddef.h>
+-#include <stdint.h>
+-#include <stdlib.h>
++#include "vkr_common.h"
+ 
+-struct vkr_object;
+-
+ struct vkr_object_slot {
+-   uint64_t id; /* zero is the empty slot and not a valid object ID */
++   _Alignas(32) uint64_t id; /* zero is empty and not a valid object ID */
+    struct vkr_object *obj;
++   uint64_t native_handle;
++   VkObjectType type;
+ };
++static_assert(sizeof(struct vkr_object_slot) == 32, "one slot must fit in a cache line");
+ 
+ /* Each caller uses the context's object_mutex, including during growth. */
+ struct vkr_object_table {
+@@ -41,33 +39,45 @@
+    return i;
+ }
+ 
++static inline const struct vkr_object_slot *
++vkr_object_table_lookup_slot(const struct vkr_object_table *table, uint64_t id)
++{
++   const struct vkr_object_slot *slot = &table->slots[vkr_object_table_probe(table, id)];
++   return slot->id ? slot : NULL;
++}
++
+ static inline struct vkr_object *
+ vkr_object_table_lookup(const struct vkr_object_table *table, uint64_t id)
+ {
+-   const struct vkr_object_slot *slot = &table->slots[vkr_object_table_probe(table, id)];
+-   return slot->id ? slot->obj : NULL;
++   const struct vkr_object_slot *slot = vkr_object_table_lookup_slot(table, id);
++   return slot ? slot->obj : NULL;
+ }
+ 
+ static inline bool
+ vkr_object_table_resize(struct vkr_object_table *table, size_t capacity, unsigned shift)
+ {
+-   if (capacity > SIZE_MAX / sizeof(*table->slots))
++   if (capacity > SIZE_MAX / sizeof(*table->slots) || capacity - 1 > UINT32_MAX)
+       return false;
+ 
+    struct vkr_object_table next = {
+-      .slots = calloc(capacity, sizeof(*table->slots)),
++      .slots = aligned_alloc(_Alignof(struct vkr_object_slot),
++                             capacity * sizeof(*table->slots)),
+       .mask = capacity - 1,
+       .count = table->count,
+       .shift = shift,
+    };
+    if (!next.slots)
+       return false;
++   memset(next.slots, 0, capacity * sizeof(*table->slots));
+ 
+    if (table->slots) {
+       for (size_t i = 0; i <= table->mask; i++) {
+          const struct vkr_object_slot slot = table->slots[i];
+-         if (slot.id)
+-            next.slots[vkr_object_table_probe(&next, slot.id)] = slot;
++         if (slot.id) {
++            const size_t target = vkr_object_table_probe(&next, slot.id);
++            next.slots[target] = slot;
++            slot.obj->table_slot = target;
++         }
+       }
+       free(table->slots);
+    }
+@@ -108,7 +118,10 @@
+          return false;
+       i = vkr_object_table_probe(table, id);
+    }
+-   table->slots[i] = (struct vkr_object_slot){id, obj};
++   table->slots[i] = (struct vkr_object_slot){
++      .id = id, .obj = obj, .native_handle = obj->handle.u64, .type = obj->type,
++   };
++   obj->table_slot = i;
+    table->count++;
+    return true;
+ }
+@@ -117,8 +130,8 @@
+ vkr_object_table_remove(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
+ {
+    const size_t mask = table->mask;
+-   size_t hole = vkr_object_table_probe(table, id);
+-   if (!id || !table->slots[hole].id || table->slots[hole].obj != obj)
++   size_t hole = obj->table_slot;
++   if (!id || hole > mask || table->slots[hole].id != id || table->slots[hole].obj != obj)
+       return false;
+ 
+    /* Move entries whose probe path passes through the hole. Circular
+@@ -128,6 +141,7 @@
+       const size_t home = vkr_object_table_home(table, table->slots[i].id);
+       if (((hole - home) & mask) < ((i - home) & mask)) {
+          table->slots[hole] = table->slots[i];
++         table->slots[hole].obj->table_slot = hole;
+          hole = i;
+       }
+    }
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -120,6 +120,7 @@
+ 
+    if (vkr_cs_decoder_init(&ring->decoder, ctx))
+       goto err_cs_decoder_init;
++   ring->decoder.native_descriptor_updates = !ctx->lane_mode;
+ 
+    if (vkr_cs_encoder_init(&ring->encoder, &ctx->cs_fatal_error))
+       goto err_cs_encoder_init;
