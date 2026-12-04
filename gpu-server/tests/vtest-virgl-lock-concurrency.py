@@ -395,26 +395,32 @@ def main(executable):
                             raise RuntimeError('GLSL translation completed before unrelated rendering')
                         receive(compiling, 10, 0)
                         print('PASS independent GL clear, fence and readback during GLSL translation')
-                    with context(work / 'vtest', 'slow-native-private-readback') as reading, \
-                         context(work / 'vtest', 'same-attachment-waits-for-readback') as joining:
+                    with context(work / 'vtest', 'slow-native-readback') as reading, \
+                         context(work / 'vtest', 'same-attachment-waits-for-readback') as joining, \
+                         context(work / 'vtest', 'existing-readback-attachment') as shared:
                         target = 9012
                         with os.fdopen(timeline_wait_fd(reading, clear_red_frame(reading, target)), 'rb', buffering=0) as drawn:
                             if not select.select([drawn], [], [], 5)[0] or drawn.read(1) != b'\x01':
                                 raise RuntimeError('frame for readback did not finish drawing')
+                        send(shared, ATTACH_GLOBAL, [target])
+                        if receive(shared, ATTACH_GLOBAL, 1) != (0,):
+                            raise RuntimeError('could not share the framebuffer before readback')
                         request_red_frame(reading, target)
-                        wait_for_marker(log, server, 'synthetic guest private readback begin')
+                        wait_for_marker(log, server, 'synthetic guest native readback begin')
                         send(joining, ATTACH_GLOBAL, [target])
+                        request_red_frame(shared, target)
                         with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, 9013)), 'rb', buffering=0) as independent:
                             if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
-                                raise RuntimeError('unrelated rendering waited for a private readback')
+                                raise RuntimeError('unrelated rendering waited for a shared readback')
                         read_red_frame(other, 9013)
-                        if select.select([reading, joining], [], [], 0)[0]:
-                            raise RuntimeError('readback finished or attachment overtook the held transfer')
+                        if select.select([reading, joining, shared], [], [], 0)[0]:
+                            raise RuntimeError('same-resource transfer or attach overtook the held transfer')
                         receive_red_frame(reading)
                         if receive(joining, ATTACH_GLOBAL, 1) != (0,):
                             raise RuntimeError('attachment did not resume after readback')
+                        receive_red_frame(shared)
                         read_red_frame(joining, target)
-                        print('PASS unrelated render during readback; same-resource attach saw the exact bytes')
+                        print('PASS shared readback overlaps unrelated rendering; same-resource peers see the exact bytes')
                     with context(work / 'vtest', 'slow-native-dispatch') as compute, \
                          context(work / 'vtest', 'shared-compute-reader') as reader, \
                          context(work / 'vtest', 'existing-attachments') as peer, \
