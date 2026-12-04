@@ -36,6 +36,7 @@
 #include <wlr/backend/interface.h>
 #include <wlr/render/vulkan.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/util/log.h>
@@ -249,6 +250,44 @@ static void commit_only(void) { hw_seq = output.commit_seq + 1; output.commit_se
 static void flip(void) { commit_only(); complete_render(hw_seq); }
 static void present(struct cimage *c, uint32_t seq) { ps5_zc_image_present(c->obj, seq, 0, 0, W, H); sync_client(); }
 static unsigned queued_scene_calls(void) { unsigned n = 0; (void)n; return scene_enabled(); }
+
+static struct wlr_scene_tree *guest_scene;
+static struct wlr_scene_rect *guest_shm;
+static struct wlr_buffer *zc_a_buffer;
+
+static void guest_create(void *unused) {
+	(void)unused;
+	guest_scene = wlr_scene_tree_create(&scene->tree);
+	assert(guest_scene);
+	guest_shm = wlr_scene_rect_create(guest_scene, W, H, (float[4]){0.75f, 0.f, 0.f, 1.f});
+	assert(guest_shm);
+}
+
+static void guest_commit(void *attachment) {
+	bool attach = *(bool *)attachment;
+	struct wlr_surface_state state = {
+		.committed = attach ? WLR_SURFACE_STATE_BUFFER : 0,
+		.buffer = zc_a_buffer,
+	};
+	ps5_zc_scanout_guest_commit(zc, guest_scene, &state);
+}
+
+static void assert_guest_shm_shown(void *expected) {
+	double x, y;
+	struct wlr_scene_node *shown = wlr_scene_node_at(&scene->tree.node, 0.5, 0.5, &x, &y);
+	assert(shown);
+	if (*(bool *)expected) {
+		assert(shown == &guest_shm->node);
+	} else {
+		assert(shown->type == WLR_SCENE_NODE_BUFFER && !guest_scene->node.enabled);
+		zc_a_buffer = wlr_scene_buffer_from_node(shown)->buffer;
+	}
+}
+
+static void guest_destroy(void *unused) {
+	(void)unused;
+	wlr_scene_node_destroy(&guest_scene->node);
+}
 
 #if PS5WL_DISPLAY_PIPE
 /* The hooks that backend.c / ps5wl.c fire around a frame, called on the server thread like the real ones. Failing mutants (this
@@ -513,6 +552,31 @@ int main(void) {
 		for (unsigned i = 0; i < pd_n; i++) printf("  %s\n", pd_lines[i]);
 	}
 #endif
+	/* The first opaque SHM attach raises the fullscreen xdg tree above
+	 * already imported ZC nodes. A bare surface commit accompanies ZC
+	 * presents with that same SHM buffer still in surface->current. */
+	{
+		bool yes = true, no = false;
+		on_server(guest_create, NULL);
+		on_server(guest_commit, &no);
+		present(retry, 800); flip();
+		on_server(assert_guest_shm_shown, &no);
+		on_server(guest_commit, &yes); flip();
+		on_server(assert_guest_shm_shown, &yes);
+		unsigned acquired = acquires, done = retry->done_count;
+		present(retry, 801);
+		on_server(guest_commit, &no); flip();
+		on_server(assert_guest_shm_shown, &no);
+		assert(acquires == acquired && retry->done_count == done + 1);
+		present(retry, 802);
+		on_server(guest_commit, &yes); flip();
+		on_server(assert_guest_shm_shown, &yes);
+		assert(retry->done_count == done + 2 && retry->last_done == 802);
+		on_server(guest_destroy, NULL);
+		present(retry, 803); flip();
+		assert(retry->last_done == 803 && acquires == acquired);
+		puts("SHM -> cached ZC -> SHM: the currently presented buffer wins, without reimport or early done");
+	}
 	/* 10. tear down: every ticket released, no node left. */
 	destroy_image(retry); destroy_image(img[0]);
 	for (unsigned i = 0; i < MAX_IMAGES; i++) if (fill[i]) destroy_image(fill[i]);
