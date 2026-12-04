@@ -3463,10 +3463,15 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
  * reserved until this reference has left the renderer; a live binding
  * can independently keep its own native storage. */
 static void virgl_release_native_storage(struct client *c, struct virgl_resource *resource,
-                                         bool backing_released)
+                                         bool backing_released, bool private_idle)
 {
     struct virgl_renderer_detached_resource *native = NULL;
-    if (backing_released && !resource->unproved_writer && !resource->blob_size)
+    /* A helper's glFinish cannot prove completion on a different context.
+     * A pinned blob may use it only after its sole owner has a native idle
+     * proof and the wrapper owns the final pipe reference. */
+    if (backing_released && !resource->unproved_writer &&
+        (!resource->blob_size || (private_idle &&
+         !virgl_renderer_resource_may_have_bindings(resource->id))))
         native = virgl_renderer_take_detached_resource(resource->id);
     if (!native) {
         virgl_renderer_resource_unref(resource->id);
@@ -3485,6 +3490,10 @@ static void virgl_release_native_storage(struct client *c, struct virgl_resource
         const struct timespec delay = {.tv_sec = 2};
         gpud_note("synthetic VirGL imported texture release held");
         nanosleep(&delay, NULL);
+    } else if (resource->blob_size && !strcmp(c->name, "slow-native-pinned-release")) {
+        const struct timespec delay = {.tv_sec = 2};
+        gpud_note("synthetic VirGL pinned buffer release held");
+        nanosleep(&delay, NULL);
     }
 #else
     (void)c;
@@ -3498,7 +3507,7 @@ static void virgl_release_native_storage(struct client *c, struct virgl_resource
 }
 
 static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
-                          bool core_unmapped, bool closing)
+                          bool core_unmapped, bool closing, bool native_idle)
 {
     struct virgl_resource *resource = ref->resource;
     virgl_wait_shared_use(resource, VIRGL_CTX0);
@@ -3515,6 +3524,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
         }
         if (!retain) virgl_unlink_shared_ref(ref);
     }
+    const bool private_idle = native_idle && resource->private_owner == c;
     if (resource->private_owner == c) resource->private_owner = NULL;
     pthread_mutex_lock(&virgl_blob_lock);
     if (ref->prev) ref->prev->next = ref->next;
@@ -3549,7 +3559,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
         else
 #endif
         backing_rc = virgl_detach_backing(resource, c->virgl_retire_enabled);
-        virgl_release_native_storage(c, resource, backing_rc == 0);
+        virgl_release_native_storage(c, resource, backing_rc == 0, private_idle);
 #if PS5WL_GPUD_LOG_FWD
         if (resource->guest_res_counted) guest_res_account(resource, false);
 #endif
@@ -5596,7 +5606,7 @@ static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool s
         if (virgl_detach_backing(r, true) != 0)
             return VR_PROOF_REFUSED;    /* keep both the renderer ID and backing pinned */
     }
-    virgl_drop_ref(c, ref, false, c->virgl_retire.kind == VR_PROOF_CLOSE);
+    virgl_drop_ref(c, ref, false, c->virgl_retire.kind == VR_PROOF_CLOSE, true);
     return VR_PROOF_DONE;
 }
 
@@ -6267,7 +6277,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             if (n != 1 || !virgl_owned(c, p[0])) return false;
             virgl_begin();
             struct virgl_ref *ref = virgl_owned_ref(c, p[0]);
-            if (ref) virgl_drop_ref(c, ref, true, false); /* core unmaps before UNREF */
+            if (ref) virgl_drop_ref(c, ref, true, false, false); /* no native proof on legacy UNREF */
             virgl_end();
             return true;
         }
@@ -6820,7 +6830,8 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_disown(c);
 #endif
-        while (c->virgl_refs) virgl_drop_ref(c, c->virgl_refs, false, true);
+        while (c->virgl_refs)
+            virgl_drop_ref(c, c->virgl_refs, false, true, c->virgl_retire_enabled && peer_idle);
         virgl_destroy_guest_context(c);
 #if !defined(PS5WL_PS5)
         /* The native leak fixture samples actual teardown, not the guest

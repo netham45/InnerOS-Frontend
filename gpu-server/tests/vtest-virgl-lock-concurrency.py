@@ -30,6 +30,7 @@ A native texture copy retains both operands while unrelated rendering proceeds.
 The fallback shader blitter has its own lane, independent of a regular clear.
 Guest subcontext EGL allocation and destruction do not block another owner.
 Inline texture upload retains its backing while a different owner renders.
+A private HOST3D pin can retire on a helper only after owner idle proof.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -660,7 +661,7 @@ def timeline_wait_fd(sock, ident):
     return receive_fd(sock)
 
 
-def create_blob(sock, ident):
+def create_blob_fd(sock, ident):
     # virgl_protocol.h: PIPE_RESOURCE_CREATE, PIPE_BUFFER, R8_UNORM,
     # VERTEX_BUFFER, PERSISTENT|COHERENT GL buffer storage.
     send(sock, 6, [48 | (11 << 16), 0, 64, 16, 4096, 1, 1, 1, 0, 0, 6, 0])
@@ -672,7 +673,11 @@ def create_blob(sock, ident):
     resource, = receive(sock, 18, 1)
     if resource != ident:
         raise RuntimeError(f'HOST3D blob creation failed: {resource}')
-    fd = receive_fd(sock)
+    return receive_fd(sock)
+
+
+def create_blob(sock, ident):
+    fd = create_blob_fd(sock, ident)
     try:
         if os.fstat(fd).st_size != 16384:  # GPUD exposes whole 16 KiB pinning granules.
             raise RuntimeError('HOST3D backing size does not match pinning granularity')
@@ -708,6 +713,61 @@ def check_pending_blob(path, log, server, other):
         if receive(other, CREATE_GLOBAL, 1) != (0,):
             raise RuntimeError('retired HOST3D ID could not be reserved again')
     print('PASS unrelated render during HOST3D pin; reserved ID and zero fill preserved')
+
+
+def check_proven_pinned_release(path, log, server, other):
+    with context(path, 'slow-native-pinned-release') as owner:
+        send(owner, 15, [0x10a5])
+        if receive(owner, 15, 2) != (1, 1):
+            raise RuntimeError('pinned retirement proof unavailable')
+        target, src = 9052, 9053
+        with os.fdopen(create_blob_fd(owner, target), 'rb', buffering=0) as backing:
+            send(owner, CREATE_GLOBAL, [src, 0, 64, 16, 4096, 1, 1, 1, 0, 0, 0])
+            if receive(owner, CREATE_GLOBAL, 1) != (0,):
+                raise RuntimeError('could not create pinned-release copy source')
+            pixel, = struct.unpack('=I', GREEN)
+            upload = [9 | (12 << 16), src, 0, 0, 0, 0, 0, 0, 0, 4, 1, 1, pixel]
+            copy = [17 | (13 << 16), target, 0, 0, 0, 0, src, 0, 0, 0, 0, 4, 1, 1]
+            wait_timeline_point(owner, submit_timeline_point(owner, [*upload, *copy]))
+            if os.pread(backing.fileno(), 4, 0) != GREEN:
+                raise RuntimeError('GPU copy into the pinned mapping has the wrong bytes')
+
+            request = (3, target, 1, 0)  # OWNER, resource ID, nonzero nonce.
+
+            def retire():
+                send(owner, 0x110, request)
+                result, *echo = receive(owner, 0x110, 5)
+                if tuple(echo) != request or result not in (0, 1):
+                    raise RuntimeError(f'pinned release proof refused: {result}, {echo}')
+                return result
+
+            marker = 'synthetic VirGL pinned buffer release held'
+            deadline = time.monotonic() + 5
+            while marker not in log.read_text(errors='replace'):
+                # The first turn can only emit the independent native proof fence.
+                if retire() != 1:
+                    raise RuntimeError('pinned release bypassed the helper')
+                if server.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError('pinned release did not reach the helper')
+                time.sleep(.01)
+            send(other, CREATE_GLOBAL, resource_args(target))
+            if receive(other, CREATE_GLOBAL, 1) != (errno.EEXIST,):
+                raise RuntimeError('pinned ID was freed before native release')
+            wait_timeline_point(other, clear_red_frame(other, 9054))
+            read_red_frame(other, 9054)
+            if retire() != 1:
+                raise RuntimeError('unrelated rendering waited for pinned release')
+            deadline = time.monotonic() + 5
+            while retire():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('pinned native release did not certify retirement')
+                time.sleep(.01)
+            if os.pread(backing.fileno(), 4, 0) != GREEN:
+                raise RuntimeError('native release altered the still-owned file')
+            send(other, CREATE_GLOBAL, resource_args(target))
+            if receive(other, CREATE_GLOBAL, 1) != (0,):
+                raise RuntimeError('pinned ID remained reserved after release proof')
+    print('PASS proven private HOST3D release excludes just its ID and preserves backing bytes')
 
 
 def wait_for_marker(log, process, marker=FENCE_WAIT_MARKER, *, count=1):
@@ -919,6 +979,7 @@ def main(executable):
                     check_inline_upload(work / 'vtest', log, server, other)
                     check_blitter_lane(work / 'vtest', log, server, other)
                     check_pending_blob(work / 'vtest', log, server, other)
+                    check_proven_pinned_release(work / 'vtest', log, server, other)
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
