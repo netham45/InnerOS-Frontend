@@ -1,0 +1,327 @@
+Subject: [PATCH] vrend: allocate unpublished resources on a private GL helper
+
+The handle table does not participate in texture or buffer creation.
+Reuse the surfaceless share-context pool; its lock owns only the free
+list. Flush new GL definitions before another context can use them.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -31,6 +31,7 @@
+ #endif
+ #include <stdatomic.h>
+ #include <stdio.h>
++#include <pthread.h>
+ #include "gpud_shm.h"
+ #ifndef WIN32
+ #include <sys/mman.h>
+@@ -1595,15 +1596,17 @@
+  * (and only that) runs on a private surfaceless share-group context while the lock is released; the caller's vrend state is put back
+  * after the lock is retaken. Nothing else of vrend runs in between on this thread, the shader/program being built belongs to the calling
+  * client (its only mutator, and it is this thread), and force_ctx_0 at every lock acquisition already drops the vrend current-context
+- * globals, so another thread can take the lock in the gap. The pool of private contexts is touched only with the lock held. */
++ * globals, so another thread can take the lock in the gap. The reserved GL
++ * context stays private to the borrower until it has been unbound. */
+ #define VREND_BLOCKING_POOL 16
+ static struct {
+    int (*release)(void *cookie);
+    void (*reacquire)(void *cookie);
+    void *cookie;
+-   virgl_gl_context pool[VREND_BLOCKING_POOL];
+-   unsigned pool_n;
+ } vrend_blocking;
++static pthread_mutex_t vrend_gl_helper_lock = PTHREAD_MUTEX_INITIALIZER;
++static virgl_gl_context vrend_gl_helpers[VREND_BLOCKING_POOL];
++static unsigned vrend_gl_helper_count;
+ 
+ struct vrend_blocking_span {
+    virgl_gl_context gl;
+@@ -1618,10 +1621,40 @@
+    vrend_blocking.cookie = cookie;
+ }
+ 
++virgl_gl_context vrend_borrow_gl_helper(void)
++{
++   pthread_mutex_lock(&vrend_gl_helper_lock);
++   virgl_gl_context gl = vrend_gl_helper_count ? vrend_gl_helpers[--vrend_gl_helper_count] : NULL;
++   pthread_mutex_unlock(&vrend_gl_helper_lock);
++   if (gl)
++      return gl;
++
++   struct virgl_gl_ctx_param params = {
++      .shared = true,
++      .major_ver = vrend_state.gl_major_ver,
++      .minor_ver = vrend_state.gl_minor_ver,
++      .compat_ctx = !vrend_state.use_core_profile && !vrend_state.use_gles,
++   };
++   return vrend_clicbs->create_gl_context_surfaceless(0, &params);
++}
++
++void vrend_return_gl_helper(virgl_gl_context gl)
++{
++   pthread_mutex_lock(&vrend_gl_helper_lock);
++   if (vrend_gl_helper_count < VREND_BLOCKING_POOL) {
++      vrend_gl_helpers[vrend_gl_helper_count++] = gl;
++      gl = NULL;
++   }
++   pthread_mutex_unlock(&vrend_gl_helper_lock);
++   if (gl)
++      vrend_clicbs->destroy_gl_context_surfaceless(gl);
++}
++
+ static void vrend_blocking_pool_fini(void)
+ {
+-   while (vrend_blocking.pool_n)
+-      vrend_clicbs->destroy_gl_context_surfaceless(vrend_blocking.pool[--vrend_blocking.pool_n]);
++   /* Renderer teardown already joined all potential users. */
++   while (vrend_gl_helper_count)
++      vrend_clicbs->destroy_gl_context_surfaceless(vrend_gl_helpers[--vrend_gl_helper_count]);
+ }
+ 
+ /* True: the lock is released, the compile context is current on this thread, run the GL calls and then vrend_blocking_end().
+@@ -1633,25 +1666,15 @@
+        cur->waiting_queries)
+       return false;
+ 
+-   virgl_gl_context gl;
+-   if (vrend_blocking.pool_n) {
+-      gl = vrend_blocking.pool[--vrend_blocking.pool_n];
+-   } else {
+-      struct virgl_gl_ctx_param ctx_params = {0};
+-      ctx_params.shared = true;
+-      ctx_params.major_ver = vrend_state.gl_major_ver;
+-      ctx_params.minor_ver = vrend_state.gl_minor_ver;
+-      ctx_params.compat_ctx = !vrend_state.use_core_profile && !vrend_state.use_gles;
+-      gl = vrend_clicbs->create_gl_context_surfaceless(0, &ctx_params);
+-      if (!gl)
+-         return false;
+-   }
++   virgl_gl_context gl = vrend_borrow_gl_helper();
++   if (!gl)
++      return false;
+ 
+    span->gl = gl;
+    span->ctx = cur;
+    span->sub = cur->sub;
+    if (!vrend_blocking.release(vrend_blocking.cookie)) {
+-      vrend_blocking.pool[vrend_blocking.pool_n++] = gl;
++      vrend_return_gl_helper(gl);
+       return false;
+    }
+    if (vrend_clicbs->make_current_surfaceless(gl)) {
+@@ -1672,10 +1695,9 @@
+    span->ctx->sub = span->sub;
+    span->ctx->ctx_switch_pending = false;
+-   vrend_clicbs->make_current(span->sub->gl_context);
+-   if (vrend_blocking.pool_n < VREND_BLOCKING_POOL)
+-      vrend_blocking.pool[vrend_blocking.pool_n++] = span->gl;
+-   else
+-      vrend_clicbs->destroy_gl_context_surfaceless(span->gl);
++   if (vrend_clicbs->make_current(span->sub->gl_context))
++      vrend_clicbs->destroy_gl_context_surfaceless(span->gl);
++   else
++      vrend_return_gl_helper(span->gl);
+ }
+ 
+ /* Unlike compile/link, a draw or query uses the submitting context's state.
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -271,6 +271,8 @@
+ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name,
+                                            virgl_gl_context prepared);
+ virgl_gl_context vrend_prepare_guest_gl_context(const char *name);
++virgl_gl_context vrend_borrow_gl_helper(void);
++void vrend_return_gl_helper(virgl_gl_context gl);
+ #ifdef PS5WL_GPUD
+ bool vrend_poll_ready_guest_fences(void (*retire)(void *, uint32_t, uint32_t, uint64_t),
+                                   void *cookie);
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -80,25 +80,10 @@
+ 
+ /* new API - just wrap internal API for now */
+ 
+-static int virgl_renderer_resource_create_internal(struct virgl_renderer_resource_create_args *args,
+-                                                   UNUSED struct iovec *iov, UNUSED uint32_t num_iovs,
+-                                                   void *image)
+-{
+-   struct virgl_resource *res;
+-   struct pipe_resource *pipe_res;
+-   struct vrend_renderer_resource_create_args vrend_args =  { 0 };
+-   uint32_t map_info;
+-
+-   if (!state.vrend_initialized && !state.drm_initialized)
+-      return EINVAL;
+-
+-   /* do not accept handle 0 */
+-   if (args->handle == 0)
+-      return EINVAL;
+-
+-   if (virgl_resource_lookup(args->handle))
+-      return -EINVAL;
+-
++static struct pipe_resource *virgl_alloc_resource(const struct virgl_renderer_resource_create_args *args,
++                                                  void *image)
++{
++   struct vrend_renderer_resource_create_args vrend_args = {0};
+    vrend_args.target = args->target;
+    vrend_args.format = args->format;
+    vrend_args.bind = args->bind;
+@@ -110,19 +95,81 @@
+    vrend_args.last_level = args->last_level;
+    vrend_args.flags = args->flags;
+ 
+-   pipe_res = vrend_renderer_resource_create(&vrend_args, image);
+-   if (!pipe_res)
+-      return EINVAL;
+-
+-   map_info = vrend_renderer_resource_get_map_info(pipe_res);
+-   res = virgl_resource_create_from_pipe(args->handle, pipe_res, iov, num_iovs);
++   return vrend_renderer_resource_create(&vrend_args, image);
++}
++
++static int virgl_publish_resource(uint32_t id, struct pipe_resource *pipe,
++                                  struct iovec *iov, uint32_t num_iovs)
++{
++   const uint32_t map_info = vrend_renderer_resource_get_map_info(pipe);
++   struct virgl_resource *res = virgl_resource_create_from_pipe(id, pipe, iov, num_iovs);
+    if (!res)
+       return -ENOMEM;
+-
+    res->map_info = map_info;
+-
+    return 0;
+ }
++
++static int virgl_renderer_resource_create_internal(struct virgl_renderer_resource_create_args *args,
++                                                   struct iovec *iov, uint32_t num_iovs,
++                                                   void *image)
++{
++   if (!state.vrend_initialized && !state.drm_initialized)
++      return EINVAL;
++   if (!args->handle)
++      return EINVAL;
++   if (virgl_resource_lookup(args->handle))
++      return -EINVAL;
++   struct pipe_resource *pipe = virgl_alloc_resource(args, image);
++   return pipe ? virgl_publish_resource(args->handle, pipe, iov, num_iovs) : EINVAL;
++}
++
++#ifdef PS5WL_GPUD
++int virgl_renderer_prepare_resource(const struct virgl_renderer_resource_create_args *args,
++                                    void (*prepare)(uint32_t, uint32_t, int),
++                                    struct pipe_resource **out)
++{
++   *out = NULL;
++   virgl_renderer_gl_context gl = vrend_borrow_gl_helper();
++   if (!gl)
++      return ENOMEM;
++   if (vrend_winsys_make_context_current(gl)) {
++      vrend_winsys_destroy_context(gl);
++      return ENODEV;
++   }
++   struct pipe_resource *pipe = virgl_alloc_resource(args, NULL);
++   if (pipe) {
++      if (prepare) {
++         struct vrend_renderer_resource_info info = {0};
++         vrend_renderer_resource_get_info(pipe, &info);
++         int fourcc;
++         const int rc = vrend_winsys_get_attrs_for_texture(info.tex_id, info.format,
++                                                          &fourcc, NULL, NULL, NULL);
++         prepare(args->handle, info.tex_id, rc);
++      }
++      /* Publish native definitions before another EGL context can bind the
++       * object. No handle table contains the object during preparation. */
++      glFlush();
++   }
++   if (vrend_winsys_make_context_current(NULL)) {
++      if (pipe)
++         vrend_renderer_resource_destroy((struct vrend_resource *)pipe);
++      vrend_winsys_destroy_context(gl);
++      return EIO;
++   }
++   if (!pipe) {
++      vrend_winsys_destroy_context(gl);
++      return EINVAL;
++   }
++   vrend_return_gl_helper(gl);
++   *out = pipe;
++   return 0;
++}
++
++int virgl_renderer_publish_resource(uint32_t id, struct pipe_resource *pipe)
++{
++   return virgl_publish_resource(id, pipe, NULL, 0);
++}
++#endif
+ 
+ int virgl_renderer_resource_create(struct virgl_renderer_resource_create_args *args,
+                                    struct iovec *iov, uint32_t num_iovs)
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -397,6 +397,14 @@
+                                                           const char *name);
+ 
+ #ifdef PS5WL_GPUD
++struct pipe_resource;
++/* Prepare in a borrowed GL share-group context. The caller reserves the
++ * ID; table publication consumes the one returned pipe reference. */
++int virgl_renderer_prepare_resource(const struct virgl_renderer_resource_create_args *args,
++                                    void (*prepare)(uint32_t id, uint32_t texture, int info_rc),
++                                    struct pipe_resource **out);
++int virgl_renderer_publish_resource(uint32_t id, struct pipe_resource *pipe);
++
+ /* Sole poll consumer, without a current GL context. True if other ready
+  * entries still require the normal GL/query poll. */
+ bool virgl_renderer_poll_ready_guest_fences(void);
+--- a/src/vrend/vrend_debug.c
++++ b/src/vrend/vrend_debug.c
+@@ -27,6 +27,7 @@
+ #include "util/u_debug.h"
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <stdatomic.h>
+ 
+ #ifdef _WIN32
+ #include <process.h>
+@@ -169,7 +170,7 @@
+    DEBUG_NAMED_VALUE_END
+ };
+ 
+-static uint64_t vrend_debug_flags = 0;
++static _Atomic uint64_t vrend_debug_flags;
+ static int vrend_debug_flags_initalized = 0;
+ 
+ int vrend_get_debug_flags(const char *flagstring)
+@@ -194,24 +195,25 @@
+ {
+    if (!vrend_debug_flags_initalized)  {
+       vrend_debug_flags_initalized = 1;
+-      vrend_debug_flags = debug_get_flags_option("VREND_DEBUG",
+-                                                 vrend_debug_options, 0);
+-      if (vrend_debug_flags)
++      const uint64_t flags = debug_get_flags_option("VREND_DEBUG", vrend_debug_options, 0);
++      atomic_store_explicit(&vrend_debug_flags, flags, memory_order_relaxed);
++      if (flags)
+          virgl_override_log_level(VIRGL_LOG_LEVEL_DEBUG);
+    }
+ }
+ 
+ unsigned vrend_debug(const struct vrend_context *ctx, enum virgl_debug_flags flag)
+ {
+-   return (vrend_debug_flags & flag) || vrend_context_has_debug_flag(ctx, flag);
++   return (atomic_load_explicit(&vrend_debug_flags, memory_order_relaxed) & flag) ||
++          vrend_context_has_debug_flag(ctx, flag);
+ }
+ 
+ void vrend_debug_add_flag(enum virgl_debug_flags flag)
+ {
+-   vrend_debug_flags |= flag;
++   atomic_fetch_or_explicit(&vrend_debug_flags, flag, memory_order_relaxed);
+ }
+ 
+ int  vrend_debug_can_override(void)
+ {
+-   return vrend_debug_flags & dbg_allow_guest_override;
+-}
++   return atomic_load_explicit(&vrend_debug_flags, memory_order_relaxed) & dbg_allow_guest_override;
++}

@@ -421,6 +421,7 @@ struct virgl_resource {
 #endif
     uint64_t serial;       /* creation order, never reused: a guest resource id is (the kernel recycles the lowest free one) */
     unsigned references;
+    bool preparing;       /* registry reservation, with no attached references yet */
     bool retiring, unproved_writer;    /* no further use once release or an unresolved EOF is observed */
     struct iovec staging;
     /* Host3d storage is a separate SHM object. vrend owns the live
@@ -3284,7 +3285,7 @@ void ps5wl_gpud_test_quiesce_tick(void) { virgl_rammap_quiesce_tick(); }
 #endif
 static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
 {
-    if (resource->retiring)
+    if (resource->preparing || resource->retiring)
         return EBUSY;
     struct virgl_ref *ref = malloc(sizeof(*ref));
     if (!ref) return ENOMEM;
@@ -3543,7 +3544,7 @@ static void virgl_layout(struct client *c, const uint32_t *p, uint32_t *out)
 }
 
 #ifdef PS5WL_PS5
-static void virgl_scanout_prepare(uint32_t id);
+static void virgl_scanout_prepare(uint32_t id, uint32_t texture, int info_rc);
 #endif
 #if PS5WL_GPUD_LOG_FWD
 /* Default-off resource-shape census (with the stderr forwarder): one line the first time a combination of
@@ -3788,60 +3789,81 @@ static bool virgl_scanout_candidate(const struct virgl_renderer_resource_create_
 static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 {
     if (!c->virgl_ctx || !p[0] || p[0] >= 0x80000000u ||
-        c->resources >= RESOURCE_LIMIT || !p[4] || !p[5] || !p[6] || !p[7] ||
+        !p[4] || !p[5] || !p[6] || !p[7] ||
         (p[1] == 0 && p[4] > VIRGL_BACKING_RESOURCE_MAX))
         return EINVAL;
-    virgl_begin();
-    if (util_hash_table_get(virgl_resources, virgl_key(p[0]))) {
-        virgl_end(); return EEXIST;
-    }
     struct virgl_resource *res = calloc(1, sizeof(*res));
-    if (!res) { virgl_end(); return ENOMEM; }
-    struct virgl_renderer_resource_create_args args = {
+    if (!res) return ENOMEM;
+    const struct virgl_renderer_resource_create_args args = {
         .handle = p[0], .target = p[1], .format = p[2], .bind = p[3],
         .width = p[4], .height = p[5], .depth = p[6], .array_size = p[7],
         .last_level = p[8], .nr_samples = p[9], .flags = p[10],
     };
+    res->id = args.handle; res->target = args.target; res->format = args.format;
+    res->width = args.width; res->height = args.height; res->depth = args.depth;
+    res->array_size = args.array_size; res->last_level = args.last_level;
+    res->bind = args.bind; res->flags = args.flags; res->samples = args.nr_samples;
+    /* Reserve this generation before touching EGL. No client owns a ref
+     * yet, so ATTACH cannot observe a half-constructed renderer object. */
+    res->preparing = true;
+    void *key = virgl_key(res->id);
+    gpud_fair_lock(&virgl_lock);
+    int rc = 0;
+    if (c->resources >= RESOURCE_LIMIT)
+        rc = EINVAL;
+    else if (util_hash_table_get(virgl_resources, key))
+        rc = EEXIST;
+    else if (util_hash_table_set(virgl_resources, key, res) != PIPE_OK)
+        rc = ENOMEM;
+    if (!rc)
+        res->serial = ++virgl_resource_serial;
+    gpud_fair_unlock(&virgl_lock);
+    if (rc) {
+        free(res);
+        return rc;
+    }
+
+    void (*prepare)(uint32_t, uint32_t, int) = NULL;
 #ifdef PS5WL_PS5
-    /* PS5 disables Mesa GLthread and Gallium threaded contexts; the creating
-     * worker runs texture finalization and its Zink allocation inline. */
-    const bool scanout = virgl_scanout_candidate(&args);
-    scanout_wanted_flag = scanout;
+    /* Finalize scanout images in the same helper context and scanout
+     * hint scope where Zink created the texture, before publication. */
+    scanout_wanted_flag = virgl_scanout_candidate(&args);
+    if (scanout_wanted_flag)
+        prepare = virgl_scanout_prepare;
 #endif
-    int rc = virgl_renderer_resource_create(&args, NULL, 0);
-#if PS5WL_GPUD_LOG_FWD
-    if (!rc) res_shape_note(&args);
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+    if (!strcmp(c->name, "slow-unpublished-resource-create")) {
+        const struct timespec delay = {.tv_sec = 2};
+        gpud_note("synthetic VirGL resource reservation held");
+        nanosleep(&delay, NULL);
+    }
 #endif
+    struct pipe_resource *pipe;
+    rc = virgl_renderer_prepare_resource(&args, prepare, &pipe);
 #ifdef PS5WL_PS5
-    /* Zink creates a GL texture's VkImage lazily (at first use), long after
-     * this window closes. Finalize the texture NOW, inside the window, so the
-     * image is born on a direct-pool slice. */
-    if (!rc && scanout) virgl_scanout_prepare(p[0]);
     scanout_wanted_flag = false;
 #endif
+    virgl_begin();
+    if (!rc)
+        rc = virgl_renderer_publish_resource(res->id, pipe);
     if (!rc) {
-        res->id = p[0]; res->target = p[1]; res->format = p[2];
-        res->serial = ++virgl_resource_serial;
-        res->width = p[4]; res->height = p[5]; res->depth = p[6];
-        res->array_size = p[7]; res->last_level = p[8];
-        res->bind = p[3]; res->flags = p[10]; res->samples = p[9];
+        res->preparing = false;
 #if PS5WL_GPUD_LOG_FWD
         res->created_ms = now_ms();
         res->creator_ctx = c->virgl_ctx;
         snprintf(res->creator_name, sizeof(res->creator_name), "%s", c->name);
+        res_shape_note(&args);
 #endif
-        if (util_hash_table_set(virgl_resources, virgl_key(res->id), res) != PIPE_OK) {
-            rc = ENOMEM;
-        } else {
-            rc = virgl_attach_ref(c, res);
-            if (rc) util_hash_table_remove(virgl_resources, virgl_key(res->id));
-        }
+        rc = virgl_attach_ref(c, res);
         if (rc) virgl_renderer_resource_unref(res->id);
 #if PS5WL_GPUD_LOG_FWD
         else res->guest_res_counted = true, guest_res_account(res, true);
 #endif
     }
-    if (rc) free(res);
+    if (rc) {
+        util_hash_table_remove(virgl_resources, key);
+        free(res);
+    }
     virgl_end();
     return rc < 0 ? (uint32_t)-rc : (uint32_t)rc;
 }
@@ -3850,11 +3872,13 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
 {
     if (!c->virgl_ctx || !id || c->resources >= RESOURCE_LIMIT)
         return EINVAL;
-    virgl_begin();
+    /* These are weak renderer-table attachments: no GL bind or native
+     * storage operation is needed to publish the connection's ref. */
+    gpud_fair_lock(&virgl_lock);
     struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
     uint32_t rc = id >= 0x80000000u && (!res || !res->venus_import) ? EINVAL :
                   virgl_owned(c, id) ? EEXIST : res ? virgl_attach_ref(c, res) : ENOENT;
-    virgl_end();
+    gpud_fair_unlock(&virgl_lock);
     return rc;
 }
 
@@ -3862,27 +3886,23 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
 /* GL interop resolves the exact live texture's Zink pipe_resource. Mesa's
  * private driver data carries the VkImageCreateInfo and a pinned object, not
  * a physical address guessed from a GL name or a newly copied image. */
-/* Called with virgl_lock and the scanout hint set, right after vrend created
- * the GL texture of a scanout candidate: Mesa's GL interop lookup
- * finalizes the texture, so Zink allocates its image on the direct pool; the
- * ticket it returns is dropped at once (the texture owns the image). A later
- * SCANOUT_EXPORT takes its own ticket. */
-static void virgl_scanout_prepare(uint32_t id)
+/* Called with the unpublished texture's helper context current and the
+ * scanout hint set. Drop this temporary interop ticket; a later export
+ * takes its own ticket on the same native storage. */
+static void virgl_scanout_prepare(uint32_t id, uint32_t texture, int info_rc)
 {
     if (!scanout_mesa_release) {
         ps5log("gpud scanout prepare res=%u: Mesa has no scanout hook", id);
         return;
     }
-    struct virgl_renderer_resource_info info = {0};
-    int info_rc = virgl_renderer_resource_get_info(id, &info);
-    if (info_rc || !info.tex_id) {
-        ps5log("gpud scanout prepare res=%u get_info rc=%d tex=%u", id, info_rc, info.tex_id);
+    if (info_rc || !texture) {
+        ps5log("gpud scanout prepare res=%u get_info rc=%d tex=%u", id, info_rc, texture);
         return;
     }
     struct ps5wl_mesa_scanout_export payload = {0};
     struct mesa_glinterop_export_in in = {
         .version = MESA_GLINTEROP_EXPORT_IN_VERSION,
-        .target = GL_TEXTURE_2D, .obj = info.tex_id,
+        .target = GL_TEXTURE_2D, .obj = texture,
         .access = MESA_GLINTEROP_ACCESS_READ_ONLY,
         .out_driver_data_size = sizeof(payload),
         .out_driver_data = &payload,

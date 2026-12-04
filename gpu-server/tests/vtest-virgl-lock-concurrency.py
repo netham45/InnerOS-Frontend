@@ -10,6 +10,7 @@ its own fence during that interval. Later fences on the slow timeline must
 stay ordered, even while a third context closes.
 Independent GL buffer work and a fence also pass a delayed context create.
 A native-ready fence without queries can publish during held resource work.
+Only the reserved generation waits during native resource preparation.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 FENCE_WAIT_MARKER = 'synthetic guest GL fence wait begin'
+ATTACH_GLOBAL, CREATE_GLOBAL = 0x101, 0x102
 
 
 def send(sock, command, words=()):
@@ -75,6 +77,11 @@ def receive_fd(sock):
     if len(fds) != 1:
         raise RuntimeError('invalid descriptor count')
     return fds[0]
+
+
+def resource_args(ident):
+    # PIPE_BUFFER, R8_UNORM, VERTEX_BUFFER.
+    return [ident, 0, 64, 16, 64, 1, 1, 1, 0, 0, 0]
 
 
 def submit_timeline_point(sock):
@@ -210,6 +217,27 @@ def main(executable):
                                 raise RuntimeError('resource envelope was not held at publication')
                         job.result(timeout=6)
                         print('PASS native-ready fence published while unrelated resource work held the envelope')
+                    with context(work / 'vtest', 'slow-unpublished-resource-create') as creating:
+                        ident = 9004
+                        send(creating, CREATE_GLOBAL, resource_args(ident))
+                        wait_for_marker(log, server, 'synthetic VirGL resource reservation held')
+                        send(other, CREATE_GLOBAL, resource_args(ident))
+                        if receive(other, CREATE_GLOBAL, 1) != (errno.EEXIST,):
+                            raise RuntimeError('a second create displaced an unpublished generation')
+                        send(other, ATTACH_GLOBAL, [ident])
+                        if receive(other, ATTACH_GLOBAL, 1) != (errno.EBUSY,):
+                            raise RuntimeError('an attach observed an unpublished generation')
+                        send(other, CREATE_GLOBAL, resource_args(ident + 1))
+                        if receive(other, CREATE_GLOBAL, 1) != (0,):
+                            raise RuntimeError('unrelated resource did not allocate during the reservation')
+                        if select.select([creating], [], [], 0)[0]:
+                            raise RuntimeError('unrelated allocation did not overtake the held reservation')
+                        if receive(creating, CREATE_GLOBAL, 1) != (0,):
+                            raise RuntimeError('reserved resource did not publish')
+                        send(other, ATTACH_GLOBAL, [ident])
+                        if receive(other, ATTACH_GLOBAL, 1) != (0,):
+                            raise RuntimeError('published generation could not be attached')
+                        print('PASS unrelated allocation and same-ID exclusion during resource preparation')
             except BaseException:
                 print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
                 raise
