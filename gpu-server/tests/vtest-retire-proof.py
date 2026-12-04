@@ -67,6 +67,7 @@ def main(exe):
                 b = ar.wire.Conn(path / 'vtest', 'unrelated-rammap', capset=2)
                 conns.append(b)
                 enable_retirement(a)
+                enable_retirement(b)
                 ident = 305
                 args = [ident, 0, 64, 16, 4096, 1, 1, 1, 0, 0, 0]
                 baseline = ar.mappings_of(server.pid, str(guest))
@@ -90,6 +91,14 @@ def main(exe):
                     raise RuntimeError('the retiring generation accepted a new attachment')
                 if ar.status(b, ar.CREATE, [ident + 1] + args[1:]):
                     raise RuntimeError('held UNMAP blocked an unrelated CREATE')
+                deadline = time.monotonic() + 1
+                while True:
+                    result = retire(b, ident + 1, nonce)
+                    if result == DONE:
+                        break
+                    if result != PENDING or time.monotonic() >= deadline:
+                        raise RuntimeError(f'unrelated retirement could not pass held UNMAP: {result}')
+                    time.sleep(.01)
                 os.write(gate_w, b'\x01')
                 deadline = time.monotonic() + 6
                 while True:
@@ -103,7 +112,7 @@ def main(exe):
                     raise RuntimeError('positive proof while a RAMMAP alias still exists')
                 if ar.status(b, ar.CREATE, args):
                     raise RuntimeError('the retired ID is still reserved after proof')
-                print('PASS RAMMAP: unrelated CREATE overtook UNMAP; same ID reused only after actual unmap')
+                print('PASS unrelated CREATE and retirement bypassed UNMAP; proven release allowed same-ID reuse')
             except BaseException:
                 print(log.read_text(errors='replace')[-8000:], file=sys.stderr)
                 raise
