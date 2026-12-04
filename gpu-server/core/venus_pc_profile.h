@@ -79,6 +79,7 @@ static void venus_pc_report_exports(void)
         "_umtx_op", "clock_gettime", "clock_nanosleep", "sceKernelGetProcessTime",
         "sceKernelGetProcessTimeCounter", "sceKernelGetTscFrequency", "sceKernelClockGettime",
         "sched_yield", "nanosleep", "usleep", "sceKernelUsleep", "sigreturn", "sigsuspend",
+        "getcontext", "setcontext",
         "read", "write", "pread", "pwrite", "readv", "writev", "preadv", "pwritev",
         "ioctl", "poll", "ppoll", "select", "pselect", "kevent", "kqueue",
         "sceKernelWaitEqueue", "sceKernelTriggerUserEvent",
@@ -205,8 +206,110 @@ static void venus_pc_label(char *out, size_t size, uintptr_t pc, char *symbol, s
     }
 }
 
+#if defined(PS5WL_PS5) || defined(VENUS_PC_TEST_CALIBRATION)
+/* Validate the firmware's delivered ucontext against code deliberately free
+ * of native calls; a second control exercises only native mutex calls. */
+struct venus_pc_calibration {
+    struct venus_pc_target target;
+    _Atomic bool ready, stop;
+    bool mutex;
+};
+
+extern const char venus_pc_probe_begin[], venus_pc_probe_end[];
+_Static_assert(sizeof(_Atomic bool) == 1, "probe spin loop reads one byte");
+
+static void *venus_pc_calibration_target(void *arg)
+{
+    struct venus_pc_calibration *c = arg;
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, pc_signal);
+    if (pthread_sigmask(SIG_UNBLOCK, &mask, NULL)) return NULL;
+    atomic_store_explicit(&pc_self, &c->target, memory_order_relaxed);
+    atomic_store_explicit(&c->ready, true, memory_order_release);
+    if (c->mutex) {
+        pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        while (!atomic_load_explicit(&c->stop, memory_order_relaxed)) {
+            pthread_mutex_lock(&lock);
+            pthread_mutex_unlock(&lock);
+        }
+        pthread_mutex_destroy(&lock);
+    } else {
+        __asm__ volatile(
+            ".globl venus_pc_probe_begin, venus_pc_probe_end\n"
+            "venus_pc_probe_begin:\n"
+            "1: pause\n"
+            "cmpb $0, (%0)\n"
+            "je 1b\n"
+            "venus_pc_probe_end:\n"
+            : : "r" (&c->stop) : "memory", "cc");
+    }
+    atomic_store_explicit(&pc_self, NULL, memory_order_relaxed);
+    return NULL;
+}
+
+static bool venus_pc_is_getcontext(uintptr_t pc)
+{
+    Dl_info info;
+    if (!pc || !dladdr((void *)pc, &info) || !info.dli_sname) return false;
+    return !strcmp(info.dli_sname, "getcontext") ||
+           !strncmp(info.dli_sname, "dar03AOn+nM#", sizeof("dar03AOn+nM#") - 1);
+}
+
+static void venus_pc_calibrate(bool mutex, unsigned rounds, uintptr_t artifact[3])
+{
+    struct venus_pc_calibration c = { .target.in_batch = true, .mutex = mutex };
+    pthread_t thread;
+    const int rc = pthread_create(&thread, NULL, venus_pc_calibration_target, &c);
+    if (rc) {
+        ps5log("gpud venus pc calibration mode=%s create_rc=%d", mutex ? "mutex" : "spin", rc);
+        return;
+    }
+    unsigned requests = 0, valid = 0, expected = 0, ctx_hits = 0, repeated = 0;
+    uintptr_t signature[3] = {0};
+    const struct timespec pause = { .tv_nsec = 5000000 };
+    for (unsigned i = 0; i <= rounds && !atomic_load_explicit(&pc_stop, memory_order_relaxed); i++) {
+        if (atomic_load_explicit(&c.target.state, memory_order_acquire) == VENUS_PC_READY) {
+            const uintptr_t ip = c.target.pc[0];
+            if (ip) valid++;
+            if (ip >= (uintptr_t)venus_pc_probe_begin && ip < (uintptr_t)venus_pc_probe_end)
+                expected++;
+            if (venus_pc_is_getcontext(ip)) {
+                if (!ctx_hits)
+                    memcpy(signature, c.target.pc, sizeof(signature));
+                if (!memcmp(signature, c.target.pc, sizeof(signature)))
+                    repeated++;
+                ctx_hits++;
+            }
+            atomic_store_explicit(&c.target.state, VENUS_PC_IDLE, memory_order_relaxed);
+        }
+        if (i == rounds) break;
+        if (atomic_load_explicit(&c.ready, memory_order_acquire) &&
+            atomic_load_explicit(&c.target.state, memory_order_relaxed) == VENUS_PC_IDLE) {
+            atomic_store_explicit(&c.target.state, VENUS_PC_ARMED, memory_order_release);
+            if (!pthread_kill(thread, pc_signal))
+                requests++;
+            else
+                atomic_store_explicit(&c.target.state, VENUS_PC_IDLE, memory_order_relaxed);
+        }
+        nanosleep(&pause, NULL);
+    }
+    atomic_store_explicit(&c.stop, true, memory_order_relaxed);
+    pthread_join(thread, NULL);
+    if (!mutex && repeated >= 2)
+        memcpy(artifact, signature, sizeof(signature));
+    char leaf[64], frame[64], parent[64];
+    venus_pc_label(leaf, sizeof(leaf), signature[0], NULL, 0);
+    venus_pc_label(frame, sizeof(frame), signature[1], NULL, 0);
+    venus_pc_label(parent, sizeof(parent), signature[2], NULL, 0);
+    ps5log("gpud venus pc calibration mode=%s requests=%u valid=%u spin=%u getcontext=%u repeated=%u "
+           "signature=%s,%s,%s", mutex ? "mutex" : "spin", requests, valid, expected,
+           ctx_hits, repeated, leaf, frame, parent);
+}
+#endif
+
 static void venus_pc_report(struct venus_pc_bin *bins, unsigned sent, unsigned received,
-                            unsigned outside, unsigned overflow)
+                            unsigned outside, unsigned overflow, unsigned artifacts)
 {
     if (!sent && !received && !outside) return;
     qsort(bins, VENUS_PC_BINS, sizeof(*bins), venus_pc_order);
@@ -214,25 +317,39 @@ static void venus_pc_report(struct venus_pc_bin *bins, unsigned sent, unsigned r
     for (unsigned i = 0; i < VENUS_PC_REPORT && bins[i].count; i++) {
         const struct venus_pc_bin *b = &bins[i];
         char leaf[64], caller[64], parent[64], candidate[64], symbol[64] = "-";
+        char frame_sym[64] = "-", parent_sym[64] = "-";
         venus_pc_label(leaf, sizeof(leaf), b->pc[0], symbol, sizeof(symbol));
         venus_pc_label(caller, sizeof(caller), b->pc[1], NULL, 0);
         venus_pc_label(parent, sizeof(parent), b->pc[2], NULL, 0);
+        if (venus_pc_kernel_leaf(b->pc[0])) {
+            char ignored[64];
+            if (b->pc[1])
+                venus_pc_label(ignored, sizeof(ignored), b->pc[1] - 1, frame_sym, sizeof(frame_sym));
+            if (b->pc[2])
+                venus_pc_label(ignored, sizeof(ignored), b->pc[2] - 1, parent_sym, sizeof(parent_sym));
+        }
         venus_pc_label(candidate, sizeof(candidate), b->stack_candidate, NULL, 0);
         shown += b->count;
         ps5log("gpud venus pc tid=%u ctx=%u ring=%" PRIx64 " n=%u pc=%s sym=%s"
-               " example_frames=%s,%s stack_top_candidate=%s",
-               b->tid, b->ctx, b->ring, b->count, leaf, symbol, caller, parent, candidate);
+               " example_frames=%s,%s stack_top_candidate=%s frame_syms=%s,%s",
+               b->tid, b->ctx, b->ring, b->count, leaf, symbol, caller, parent, candidate,
+               frame_sym, parent_sym);
     }
-    ps5log("gpud venus pc window requests=%u valid=%u outside_or_invalid=%u overflow=%u shown=%u",
-           sent, received, outside, overflow, shown);
+    ps5log("gpud venus pc window requests=%u valid=%u outside_or_invalid=%u overflow=%u shown=%u"
+           " signal_artifacts=%u", sent, received, outside, overflow, shown, artifacts);
     memset(bins, 0, VENUS_PC_BINS * sizeof(*bins));
 }
 
 static void *venus_pc_main(void *unused)
 {
     (void)unused;
+    uintptr_t artifact[3] = {0};
+#ifdef PS5WL_PS5
+    venus_pc_calibrate(false, 160, artifact);
+    venus_pc_calibrate(true, 160, artifact);
+#endif
     struct venus_pc_bin bins[VENUS_PC_BINS] = {0};
-    unsigned sent = 0, received = 0, outside = 0, overflow = 0, next = 0;
+    unsigned sent = 0, received = 0, outside = 0, overflow = 0, artifacts = 0, next = 0;
     uint32_t random = UINT32_C(0x8257946d);
     uint64_t report_at = venus_mono_ns() + UINT64_C(4000000000);
     while (!atomic_load_explicit(&pc_stop, memory_order_relaxed)) {
@@ -241,6 +358,7 @@ static void *venus_pc_main(void *unused)
             struct venus_pc_target *t = &pc_targets[i];
             if (!t->live || atomic_load_explicit(&t->state, memory_order_acquire) != VENUS_PC_READY) continue;
             if (!t->pc[0]) outside++;
+            else if (artifact[0] && !memcmp(artifact, t->pc, sizeof(artifact))) artifacts++;
             else {
                 received++;
                 if (!venus_pc_add(bins, t)) overflow++;
@@ -262,8 +380,8 @@ static void *venus_pc_main(void *unused)
 
         const uint64_t now = venus_mono_ns();
         if (now >= report_at) {
-            venus_pc_report(bins, sent, received, outside, overflow);
-            sent = received = outside = overflow = 0;
+            venus_pc_report(bins, sent, received, outside, overflow, artifacts);
+            sent = received = outside = overflow = artifacts = 0;
             report_at = now + UINT64_C(4000000000);
         }
         /* Jitter avoids a fixed phase relative to Present or ring batches. */
@@ -271,7 +389,7 @@ static void *venus_pc_main(void *unused)
         const struct timespec nap = { .tv_nsec = 4000000 + ((random >> 16) % 8000) * 1000L };
         nanosleep(&nap, NULL);
     }
-    venus_pc_report(bins, sent, received, outside, overflow);
+    venus_pc_report(bins, sent, received, outside, overflow, artifacts);
     return NULL;
 }
 

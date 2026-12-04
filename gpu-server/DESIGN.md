@@ -1761,6 +1761,13 @@ and a separate `stack_top_candidate` for frameless leaves; the latter
 is not an unwind. A loader symbol name does not establish the extent of
 unexported routines between two exports.
 
+The PC-only PS5 startup calibration samples a known busy loop with no
+native calls, then a separate uncontended mutex loop. It names native
+caller frames where `dladdr` has a runtime symbol. A repeated exact
+getcontext stack observed in the call-free loop is counted separately
+as `signal_artifacts`; a mutex-only hit or any unrelated getcontext
+stack remains in the profile. Calibration only runs with PC sampling.
+
 ## Venus typed object decode
 
 Each table slot stores the guest ID, wrapper, native handle, and object
@@ -1774,8 +1781,18 @@ publication. Generic streams and decoder lanes still decode wrappers.
 Descriptor updates and the hot bind commands hold the object mutex
 only during argument decode, instead of reacquiring it per handle.
 No driver call, lane dispatch, or ring-head publication happens under
-that mutex. Serial descriptor updates decode native handles directly
-into the arena arrays; this avoids a second traversal of writes and
-copies. Bind commands can look ahead to the next ID in the checked
-contiguous descriptor-set array; no prefetch speculates across an
-unknown wire-command boundary.
+that mutex. Serial descriptor updates and descriptor-set binds
+decode native handles into the arena arrays and avoid the wrapper
+translation pass. The normal slot is still authoritative. A bounded
+native-only cache for buffer, image-view and sampler IDs uses the
+same lock, includes the exact ID and type, and is invalidated before
+an ID retires. Bind commands prefetch only a checked adjacent
+descriptor-set ID, not an unknown wire-command boundary.
+
+A descriptor pool owns a contiguous active wrapper vector and a
+bounded recycle suffix. Successful reset removes IDs under the
+object mutex using the maintained reverse slot; reuse and frees
+occur outside that mutex. Successful explicit free swap-removes
+the active entries and repairs the moved indices; native failure
+leaves the pool and published IDs intact. Publication remains
+transactional, and does not expose partially allocated IDs.

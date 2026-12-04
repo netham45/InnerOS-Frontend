@@ -1,0 +1,602 @@
+--- a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
+@@ -3245,7 +3245,7 @@
+ }
+ 
+ static inline void
+-vn_replace_VkBindDescriptorSetsInfo_handle_self(VkBindDescriptorSetsInfo *val)
++vn_replace_VkBindDescriptorSetsInfo_handle_self(VkBindDescriptorSetsInfo *val, bool native_sets)
+ {
+     /* skip val->sType */
+     /* skip val->pNext */
+@@ -3253,7 +3253,7 @@
+     vn_replace_VkPipelineLayout_handle(&val->layout);
+     /* skip val->firstSet */
+     /* skip val->descriptorSetCount */
+-    if (val->pDescriptorSets) {
++    if (!native_sets && val->pDescriptorSets) {
+        for (uint32_t i = 0; i < val->descriptorSetCount; i++)
+             vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)val->pDescriptorSets)[i]);
+     }
+@@ -3262,14 +3262,14 @@
+ }
+ 
+ static inline void
+-vn_replace_VkBindDescriptorSetsInfo_handle(VkBindDescriptorSetsInfo *val)
++vn_replace_VkBindDescriptorSetsInfo_handle(VkBindDescriptorSetsInfo *val, bool native_sets)
+ {
+     struct VkBaseOutStructure *pnext = (struct VkBaseOutStructure *)val;
+ 
+     do {
+         switch ((int32_t)pnext->sType) {
+         case VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO:
+-            vn_replace_VkBindDescriptorSetsInfo_handle_self((VkBindDescriptorSetsInfo *)pnext);
++            vn_replace_VkBindDescriptorSetsInfo_handle_self((VkBindDescriptorSetsInfo *)pnext, native_sets);
+             break;
+         case VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO:
+             vn_replace_VkPipelineLayoutCreateInfo_handle_self((VkPipelineLayoutCreateInfo *)pnext);
+@@ -3950,7 +3950,7 @@
+     vn_replace_VkPipelineLayout_handle(&args->layout);
+     /* skip args->firstSet */
+     /* skip args->descriptorSetCount */
+-    if (args->pDescriptorSets) {
++    if (!args->descriptor_handles_native && args->pDescriptorSets) {
+        for (uint32_t i = 0; i < args->descriptorSetCount; i++)
+             vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)args->pDescriptorSets)[i]);
+     }
+@@ -7852,7 +7852,8 @@
+ {
+     vn_replace_VkCommandBuffer_handle(&args->commandBuffer);
+     if (args->pBindDescriptorSetsInfo)
+-        vn_replace_VkBindDescriptorSetsInfo_handle((VkBindDescriptorSetsInfo *)args->pBindDescriptorSetsInfo);
++        vn_replace_VkBindDescriptorSetsInfo_handle((VkBindDescriptorSetsInfo *)args->pBindDescriptorSetsInfo,
++                                                   args->descriptor_handles_native);
+ }
+ 
+ static inline void vn_encode_vkCmdBindDescriptorSets2_reply(struct vn_cs_encoder *enc, const struct vn_command_vkCmdBindDescriptorSets2 *args)
+@@ -8484,8 +8485,12 @@
+         return;
+     }
+ 
++    struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
++    args.descriptor_handles_native = dec->native_descriptor_payloads;
++    dec->native_descriptors = args.descriptor_handles_native;
+     vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindDescriptorSets_args_temp(ctx->decoder, &args);
++    dec->native_descriptors = false;
+     vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+@@ -11850,8 +11855,12 @@
+         return;
+     }
+ 
++    struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
++    args.descriptor_handles_native = dec->native_descriptor_payloads;
++    dec->native_descriptors = args.descriptor_handles_native;
+     vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindDescriptorSets2_args_temp(ctx->decoder, &args);
++    dec->native_descriptors = false;
+     vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+--- a/src/venus/venus-protocol/vn_protocol_renderer_defines.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_defines.h
+@@ -1396,6 +1396,7 @@
+     const VkDescriptorSet* pDescriptorSets;
+     uint32_t dynamicOffsetCount;
+     const uint32_t* pDynamicOffsets;
++    bool descriptor_handles_native; /* host-only decode state */
+ };
+ 
+ struct vn_command_vkCmdBindIndexBuffer {
+@@ -2801,6 +2802,7 @@
+ struct vn_command_vkCmdBindDescriptorSets2 {
+     VkCommandBuffer commandBuffer;
+     const VkBindDescriptorSetsInfo* pBindDescriptorSetsInfo;
++    bool descriptor_handles_native; /* host-only decode state */
+ };
+ 
+ struct vn_command_vkCmdPushConstants2 {
+--- a/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
+@@ -471,7 +471,7 @@
+     }
+ 
+     struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
+-    args.descriptor_handles_native = dec->native_descriptor_updates;
++    args.descriptor_handles_native = dec->native_descriptor_payloads;
+     vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkUpdateDescriptorSets_args_temp(ctx->decoder, &args);
+     dec->native_descriptors = false;
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -67,7 +67,7 @@
+    mtx_t *object_mutex;
+    bool objects_locked;
+    bool native_descriptors;
+-   bool native_descriptor_updates;
++   bool native_descriptor_payloads;
+ 
+    atomic_bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+@@ -329,9 +329,21 @@
+    const bool locked = dec->objects_locked;
+    if (!locked)
+       mtx_lock(dec->object_mutex);
++   struct vkr_native_cache_slot *cache = NULL;
++   if (native && vkr_object_native_cacheable(type)) {
++      cache = vkr_object_native_cache_slot(dec->object_table, id);
++      if (cache->id == id && cache->type == type) {
++         const uint64_t handle = cache->handle;
++         if (!locked)
++            mtx_unlock(dec->object_mutex);
++         return handle;
++      }
++   }
+    const struct vkr_object_slot *slot = vkr_object_table_lookup_slot(dec->object_table, id);
+    const VkObjectType actual = slot ? slot->type : VK_OBJECT_TYPE_UNKNOWN;
+    const uint64_t value = slot ? (native ? slot->native_handle : (uintptr_t)slot->obj) : 0;
++   if (cache && actual == type)
++      *cache = (struct vkr_native_cache_slot){ .id = id, .handle = value, .type = type };
+    if (!locked)
+       mtx_unlock(dec->object_mutex);
+    if (likely(actual == type))
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -11,84 +11,112 @@
+ static void
+ vkr_descriptor_set_recycle(struct vkr_descriptor_pool *pool, struct vkr_descriptor_set *set)
+ {
+-   if (pool->cached_count == VKR_DESCRIPTOR_SET_CACHE) {
++   if (pool->cached_count == VKR_DESCRIPTOR_SET_CACHE ||
++       pool->cached_count == pool->capacity - pool->live_count) {
+       free(set);
+       return;
+    }
+-
+-   set->next_cached = pool->cached;
+-   pool->cached = set;
+-   pool->cached_count++;
++   pool->sets[pool->capacity - ++pool->cached_count] = set;
+ }
+ 
+ static struct vkr_descriptor_set *
+ vkr_descriptor_set_acquire(struct vkr_descriptor_pool *pool, vkr_object_id id)
+ {
+-   struct vkr_descriptor_set *set = pool->cached;
+-   if (set) {
+-      pool->cached = set->next_cached;
+-      pool->cached_count--;
++   if (pool->cached_count) {
++      struct vkr_descriptor_set *set = pool->sets[pool->capacity - pool->cached_count--];
+       set->base.id = id;
+       return set;
+    }
+ 
+-   return vkr_object_alloc(sizeof(*set), VK_OBJECT_TYPE_DESCRIPTOR_SET, id);
++   return vkr_object_alloc(sizeof(struct vkr_descriptor_set), VK_OBJECT_TYPE_DESCRIPTOR_SET, id);
+ }
+ 
+-/* Unpublish the entire list under the table lock. Free or recycle the wrappers
+- * after unlocking; the pool itself is externally synchronized by Vulkan.
+- */
++static bool
++vkr_descriptor_pool_reserve(struct vkr_descriptor_pool *pool, uint32_t extra)
++{
++   const uint64_t required = (uint64_t)pool->live_count + pool->cached_count + extra;
++   if (required <= pool->capacity)
++      return true;
++   const uint64_t capacity = MAX2(required, MAX2(UINT64_C(16), (uint64_t)pool->capacity * 2));
++   if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(*pool->sets))
++      return false;
++
++   struct vkr_descriptor_set **next = realloc(pool->sets, capacity * sizeof(*next));
++   if (!next)
++      return false;
++   if (pool->cached_count)
++      memmove(next + capacity - pool->cached_count,
++              next + pool->capacity - pool->cached_count, pool->cached_count * sizeof(*next));
++   pool->sets = next;
++   pool->capacity = capacity;
++   return true;
++}
++
++/* Vulkan externally synchronizes this pool. Retire the contiguous active
++ * prefix under the object mutex, then recycle outside that mutex. */
+ static void
+ vkr_descriptor_pool_unpublish(struct vkr_context *ctx, struct vkr_descriptor_pool *pool)
+ {
+-   struct list_head *sets = &pool->descriptor_sets;
+-   if (list_is_empty(sets))
++   const uint32_t count = pool->live_count;
++   if (!count)
+       return;
+ 
++   struct vkr_descriptor_set **sets = pool->sets;
+    mtx_lock(&ctx->object_mutex);
+-   list_for_each_entry (struct vkr_descriptor_set, set, sets, base.track_head)
+-      vkr_object_table_remove(&ctx->object_table, set->base.id, &set->base);
++   for (uint32_t i = 0; i < count; i++) {
++      if (i + 1 < count)
++         __builtin_prefetch(sets[i + 1], 0, 1);
++      vkr_object_table_remove_published(&ctx->object_table, &sets[i]->base);
++   }
+    mtx_unlock(&ctx->object_mutex);
+ 
+-   list_for_each_entry_safe (struct vkr_descriptor_set, set, sets, base.track_head)
+-      vkr_descriptor_set_recycle(pool, set);
+-   list_inithead(sets);
++   const uint32_t keep = MIN2(count, VKR_DESCRIPTOR_SET_CACHE - pool->cached_count);
++   for (uint32_t i = keep; i < count; i++)
++      free(sets[i]);
++   if (keep)
++      memmove(sets + pool->capacity - pool->cached_count - keep, sets, keep * sizeof(*sets));
++   pool->cached_count += keep;
++   pool->live_count = 0;
+ }
+ 
+ void
+ vkr_descriptor_pool_release(struct vkr_context *ctx, struct vkr_descriptor_pool *pool)
+ {
+    vkr_descriptor_pool_unpublish(ctx, pool);
+-   while (pool->cached) {
+-      struct vkr_descriptor_set *set = pool->cached;
+-      pool->cached = set->next_cached;
+-      free(set);
+-   }
+-   pool->cached_count = 0;
++   for (uint32_t i = pool->capacity - pool->cached_count; i < pool->capacity; i++)
++      free(pool->sets[i]);
++   free(pool->sets);
++   pool->sets = NULL;
++   pool->capacity = pool->cached_count = 0;
+ }
+ 
+ /* The guest IDs remain in the reply array. Native handles go in a separate
+  * decoder-arena array and are installed before the wrappers become visible.
+  */
+ static bool
+-vkr_descriptor_sets_publish(struct vkr_context *ctx, struct vkr_device *dev,
+-                            struct vkr_descriptor_pool *pool, uint32_t count,
++vkr_descriptor_sets_publish(struct vkr_context *ctx, struct vkr_descriptor_pool *pool,
++                            uint32_t count,
+                             struct vkr_descriptor_set **sets, const VkDescriptorSet *native)
+ {
++   if (!vkr_descriptor_pool_reserve(pool, count)) {
++      vkr_context_set_fatal(ctx);
++      return false;
++   }
+    uint32_t i = 0;
+    mtx_lock(&ctx->object_mutex);
+    for (; i < count; i++) {
+       struct vkr_descriptor_set *set = sets[i];
+       set->base.handle.descriptor_set = native[i];
+-      set->device = dev;
+       set->pool = pool;
++      set->pool_index = pool->live_count + i;
++      set->pending_free = false;
+       if (!vkr_object_table_insert(&ctx->object_table, set->base.id, &set->base))
+          break;
+    }
+ 
+    if (likely(i == count)) {
+-      for (i = 0; i < count; i++)
+-         list_add(&sets[i]->base.track_head, &pool->descriptor_sets);
++      memcpy(pool->sets + pool->live_count, sets, count * sizeof(*sets));
++      pool->live_count += count;
+       mtx_unlock(&ctx->object_mutex);
+       return true;
+    }
+@@ -143,8 +171,6 @@
+       return;
+ 
+    pool->flags = args->pCreateInfo->flags;
+-
+-   list_inithead(&pool->descriptor_sets);
+ }
+ 
+ static void
+@@ -191,7 +217,6 @@
+ 
+ struct allocate_job {
+    struct vkr_context *ctx;
+-   struct vkr_device *dev;
+    struct vkr_descriptor_pool *pool;
+    PFN_vkAllocateDescriptorSets call;
+    VkDevice device;
+@@ -218,7 +243,7 @@
+    const uint32_t count = a->info.descriptorSetCount;
+    bool ok = true;
+    if (publish && a->result == VK_SUCCESS) {
+-      ok = vkr_descriptor_sets_publish(a->ctx, a->dev, a->pool, count, a->sets, a->native);
++      ok = vkr_descriptor_sets_publish(a->ctx, a->pool, count, a->sets, a->native);
+       if (ok)
+          return true;
+    } else if (publish && !(a->pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
+@@ -246,7 +271,6 @@
+    if (!job)
+       return false;
+    job->ctx = dispatch->data;
+-   job->dev = dev;
+    job->pool = pool;
+    job->call = dev->proc_table.AllocateDescriptorSets;
+    job->device = dev->base.handle.device;
+@@ -361,7 +385,7 @@
+       venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_NATIVE, phase);
+       if (likely(args->ret == VK_SUCCESS)) {
+          phase = venus_cost_begin(m);
+-         const bool published = vkr_descriptor_sets_publish(ctx, dev, pool, count, sets, native);
++         const bool published = vkr_descriptor_sets_publish(ctx, pool, count, sets, native);
+          venus_cost_end(m, VENUS_DESCRIPTOR_PUBLISH, phase);
+          if (published) {
+             venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_TOTAL, total);
+@@ -385,18 +409,56 @@
+                                   struct vn_command_vkFreeDescriptorSets *args)
+ {
+    struct vkr_context *ctx = dispatch->data;
+-   struct list_head free_list;
+-
+-   /* args->pDescriptorSets is marked noautovalidity="true" */
+-   if (args->descriptorSetCount && !args->pDescriptorSets) {
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_descriptor_pool *pool = vkr_descriptor_pool_from_handle(args->descriptorPool);
++   const uint32_t count = args->descriptorSetCount;
++   if (!pool || (count && !args->pDescriptorSets)) {
+       vkr_context_set_fatal(ctx);
+       return;
+    }
+-
+-   vkr_descriptor_set_destroy_driver_handles(ctx, args, &free_list);
+-   vkr_context_remove_objects(ctx, &free_list);
+-
+-   args->ret = VK_SUCCESS;
++   struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)dispatch->decoder;
++   VkDescriptorSet *native = count ? vkr_cs_decoder_alloc_temp_array(dec, sizeof(*native), count) : NULL;
++   if (count && !native) {
++      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++      return;
++   }
++   uint32_t checked = 0;
++   for (; checked < count; checked++) {
++      struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(args->pDescriptorSets[checked]);
++      if (set && (set->pool != pool || set->pending_free ||
++                  set->pool_index >= pool->live_count || pool->sets[set->pool_index] != set)) {
++         vkr_context_set_fatal(ctx);
++         break;
++      }
++      native[checked] = set ? set->base.handle.descriptor_set : VK_NULL_HANDLE;
++      if (set)
++         set->pending_free = true;
++   }
++   args->ret = checked == count ?
++      dev->proc_table.FreeDescriptorSets(dev->base.handle.device, pool->base.handle.descriptor_pool,
++                                       count, native) : VK_ERROR_UNKNOWN;
++   if (args->ret == VK_SUCCESS)
++      mtx_lock(&ctx->object_mutex);
++   for (uint32_t i = 0; i < checked; i++) {
++      struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(args->pDescriptorSets[i]);
++      if (!set)
++         continue;
++      set->pending_free = false;
++      if (args->ret == VK_SUCCESS) {
++         vkr_object_table_remove_published(&ctx->object_table, &set->base);
++         struct vkr_descriptor_set *last = pool->sets[--pool->live_count];
++         pool->sets[set->pool_index] = last;
++         last->pool_index = set->pool_index;
++      }
++   }
++   if (args->ret == VK_SUCCESS) {
++      mtx_unlock(&ctx->object_mutex);
++      for (uint32_t i = 0; i < count; i++) {
++         struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(args->pDescriptorSets[i]);
++         if (set)
++            vkr_descriptor_set_recycle(pool, set);
++      }
++   }
+ }
+ 
+ struct update_job {
+--- a/src/venus/vkr_descriptor_set.h
++++ b/src/venus/vkr_descriptor_set.h
+@@ -25,20 +25,18 @@
+ 
+    VkDescriptorPoolCreateFlags flags;
+ 
+-   struct list_head descriptor_sets;
+-   struct vkr_descriptor_set *cached;
+-   uint32_t cached_count;
++   /* Active wrappers occupy the prefix; cached wrappers occupy the suffix. */
++   struct vkr_descriptor_set **sets;
++   uint32_t capacity, live_count, cached_count;
+ };
+ VKR_DEFINE_OBJECT_CAST(descriptor_pool, VK_OBJECT_TYPE_DESCRIPTOR_POOL, VkDescriptorPool)
+ 
+ struct vkr_descriptor_set {
+    struct vkr_object base;
+ 
+-   struct vkr_device *device;
+-   union {
+-      struct vkr_descriptor_pool *pool;
+-      struct vkr_descriptor_set *next_cached;
+-   };
++   struct vkr_descriptor_pool *pool;
++   uint32_t pool_index;
++   bool pending_free;
+ };
+ VKR_DEFINE_OBJECT_CAST(descriptor_set, VK_OBJECT_TYPE_DESCRIPTOR_SET, VkDescriptorSet)
+ 
+--- a/src/venus/vkr_device_object.json
++++ b/src/venus/vkr_device_object.json
+@@ -83,19 +83,6 @@
+                 "destroy_obj": "descriptorPool"
+             },
+             {
+-                "vkr_type": "descriptor_set",
+-                "vk_type": "VkDescriptorSet",
+-                "vk_enum": "VK_OBJECT_TYPE_DESCRIPTOR_SET",
+-                "generator": "pool-object",
+-                "pool_type": "descriptor_pool",
+-                "custom_create": true,
+-                "create_cmd": "vkAllocateDescriptorSets",
+-                "destroy_cmd": "vkFreeDescriptorSets",
+-                "destroy_pool": "descriptorPool",
+-                "destroy_count": "descriptorSetCount",
+-                "destroy_objs": "pDescriptorSets"
+-            },
+-            {
+                 "vkr_type": "descriptor_update_template",
+                 "vk_type": "VkDescriptorUpdateTemplate",
+                 "vk_enum": "VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE",
+--- a/src/venus/vkr_object_table.h
++++ b/src/venus/vkr_object_table.h
+@@ -12,12 +12,21 @@
+ };
+ static_assert(sizeof(struct vkr_object_slot) == 32, "one slot must fit in a cache line");
+ 
++enum { VKR_NATIVE_CACHE_SIZE = 64 };
++
++struct vkr_native_cache_slot {
++   uint64_t id, handle;
++   VkObjectType type;
++};
++
+ /* Each caller uses the context's object_mutex, including during growth. */
+ struct vkr_object_table {
+    struct vkr_object_slot *slots;
+    size_t mask;
+    size_t count;
+    unsigned shift;
++   /* Only native, immutable resource handles. Mutations use object_mutex. */
++   struct vkr_native_cache_slot native_cache[VKR_NATIVE_CACHE_SIZE];
+ };
+ 
+ static inline size_t
+@@ -46,6 +55,19 @@
+    return slot->id ? slot : NULL;
+ }
+ 
++static inline bool
++vkr_object_native_cacheable(VkObjectType type)
++{
++   return type == VK_OBJECT_TYPE_BUFFER || type == VK_OBJECT_TYPE_IMAGE_VIEW ||
++          type == VK_OBJECT_TYPE_SAMPLER;
++}
++
++static inline struct vkr_native_cache_slot *
++vkr_object_native_cache_slot(struct vkr_object_table *table, uint64_t id)
++{
++   return &table->native_cache[(id ^ (id >> 6) ^ (id >> 12)) & (VKR_NATIVE_CACHE_SIZE - 1)];
++}
++
+ static inline struct vkr_object *
+ vkr_object_table_lookup(const struct vkr_object_table *table, uint64_t id)
+ {
+@@ -59,29 +81,28 @@
+    if (capacity > SIZE_MAX / sizeof(*table->slots) || capacity - 1 > UINT32_MAX)
+       return false;
+ 
+-   struct vkr_object_table next = {
+-      .slots = aligned_alloc(_Alignof(struct vkr_object_slot),
+-                             capacity * sizeof(*table->slots)),
+-      .mask = capacity - 1,
+-      .count = table->count,
+-      .shift = shift,
+-   };
+-   if (!next.slots)
++   struct vkr_object_slot *slots = aligned_alloc(_Alignof(struct vkr_object_slot),
++                                                  capacity * sizeof(*slots));
++   if (!slots)
+       return false;
+-   memset(next.slots, 0, capacity * sizeof(*table->slots));
++   memset(slots, 0, capacity * sizeof(*slots));
++   struct vkr_object_slot *prev = table->slots;
++   const size_t old_mask = table->mask;
++   table->slots = slots;
++   table->mask = capacity - 1;
++   table->shift = shift;
+ 
+-   if (table->slots) {
+-      for (size_t i = 0; i <= table->mask; i++) {
+-         const struct vkr_object_slot slot = table->slots[i];
++   if (prev) {
++      for (size_t i = 0; i <= old_mask; i++) {
++         const struct vkr_object_slot slot = prev[i];
+          if (slot.id) {
+-            const size_t target = vkr_object_table_probe(&next, slot.id);
+-            next.slots[target] = slot;
++            const size_t target = vkr_object_table_probe(table, slot.id);
++            slots[target] = slot;
+             slot.obj->table_slot = target;
+          }
+       }
+-      free(table->slots);
++      free(prev);
+    }
+-   *table = next;
+    return true;
+ }
+ 
+@@ -126,14 +147,10 @@
+    return true;
+ }
+ 
+-static inline bool
+-vkr_object_table_remove(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
++static inline void
++vkr_object_table_erase_slot(struct vkr_object_table *table, size_t hole)
+ {
+    const size_t mask = table->mask;
+-   size_t hole = obj->table_slot;
+-   if (!id || hole > mask || table->slots[hole].id != id || table->slots[hole].obj != obj)
+-      return false;
+-
+    /* Move entries whose probe path passes through the hole. Circular
+     * distances preserve this test even when the cluster wraps past slot 0.
+     */
+@@ -147,6 +164,34 @@
+    }
+    table->slots[hole].id = 0;
+    table->count--;
++}
++
++/* Descriptor pools own their active wrappers and cannot contain duplicates.
++ * The table maintains the exact reverse index, including through rehash and
++ * backward-shift. Pool retirement does not reload the key or touch the cache. */
++static inline void
++vkr_object_table_remove_published(struct vkr_object_table *table, const struct vkr_object *obj)
++{
++   const size_t index = obj->table_slot;
++   assert(obj->type == VK_OBJECT_TYPE_DESCRIPTOR_SET &&
++          index <= table->mask && table->slots[index].obj == obj &&
++          table->slots[index].id != 0);
++   vkr_object_table_erase_slot(table, index);
++}
++
++static inline bool
++vkr_object_table_remove(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
++{
++   const size_t index = obj->table_slot;
++   if (!id || index > table->mask || table->slots[index].id != id ||
++       table->slots[index].obj != obj)
++      return false;
++   if (vkr_object_native_cacheable(obj->type)) {
++      struct vkr_native_cache_slot *cache = vkr_object_native_cache_slot(table, id);
++      if (cache->id == id)
++         cache->id = 0;
++   }
++   vkr_object_table_erase_slot(table, index);
+    return true;
+ }
+ 
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -120,7 +120,7 @@
+ 
+    if (vkr_cs_decoder_init(&ring->decoder, ctx))
+       goto err_cs_decoder_init;
+-   ring->decoder.native_descriptor_updates = !ctx->lane_mode;
++   ring->decoder.native_descriptor_payloads = !ctx->lane_mode;
+ 
+    if (vkr_cs_encoder_init(&ring->encoder, &ctx->cs_fatal_error))
+       goto err_cs_encoder_init;
