@@ -1,0 +1,68 @@
+Subject: [PATCH] vrend: retire imported access keys with native bindings
+
+A typed resource may still have named views or framebuffer bindings
+when its public vtest attachment disappears. Keep the embedder's
+backing identity pinned until that exact native object is destroyed.
+The callback never looks up a potentially reused public ID.
+
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -265,6 +265,21 @@
+           p_atomic_read(&res->pipe_resource->reference.count) != 1;
+ }
+ 
++bool virgl_renderer_resource_watch_binding_release(uint32_t res_handle,
++                                                   void (*release)(void *),
++                                                   void *opaque)
++{
++   struct virgl_resource *res = virgl_resource_lookup(res_handle);
++   if (!res || !res->pipe_resource)
++      return false;
++   struct vrend_resource *native = (struct vrend_resource *)res->pipe_resource;
++   if (native->binding_release)
++      return false;
++   native->binding_release = release;
++   native->binding_cookie = opaque;
++   return true;
++}
++
+ void virgl_renderer_resource_unref(uint32_t res_handle)
+ {
+    struct virgl_resource *res = virgl_resource_lookup(res_handle);
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -281,6 +281,12 @@
+ VIRGL_EXPORT void virgl_renderer_resource_unref(uint32_t res_handle);
+ /* With the resource registry locked, inquire before removing an attachment. */
+ VIRGL_EXPORT bool virgl_renderer_resource_may_have_bindings(uint32_t res_handle);
++/* Register once on a typed resource under the same registry lock. The
++ * callback runs on final native release, even after public ID reuse. */
++VIRGL_EXPORT bool
++virgl_renderer_resource_watch_binding_release(uint32_t res_handle,
++                                              void (*release)(void *),
++                                              void *opaque);
+ 
+ VIRGL_EXPORT void virgl_renderer_resource_set_priv(uint32_t res_handle, void *priv);
+ VIRGL_EXPORT void *virgl_renderer_resource_get_priv(uint32_t res_handle);
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -10059,6 +10059,8 @@
+    if (res->d3d_tex2d)
+       res->d3d_tex2d->lpVtbl->Release(res->d3d_tex2d);
+ #endif
++   if (res->binding_release)
++      res->binding_release(res->binding_cookie);
+    free(res);
+ }
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -130,6 +130,8 @@
+    int venus_fd;
+    bool venus_imported;
+    bool venus_soft_failed;
++   void (*binding_release)(void *);
++   void *binding_cookie;
+ };
+ 
+ #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)

@@ -419,6 +419,20 @@ struct virgl_resource_waiter {
 /* A waiter is linked under virgl_lock. The wait lock covers only the
  * condition handoff to waiters on that resource, never a native call. */
 static pthread_mutex_t virgl_resource_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Distinct VirGL IDs can import the same live Venus file. Its renderer
+ * wrappers and inherited native bindings share one access lane. */
+struct virgl_venus_alias {
+    struct virgl_venus_alias *next, **link;
+    dev_t dev;
+    ino_t ino;
+    unsigned references;             /* alias lifetime lock, not renderer lock */
+    atomic_uint inherited;
+    struct client *owner;             /* renderer registry lock */
+    struct virgl_resource_waiter *waiters;
+};
+static pthread_mutex_t virgl_venus_alias_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct virgl_venus_alias *virgl_venus_aliases[256];
+
 struct virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
     uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
@@ -459,9 +473,7 @@ struct virgl_resource {
     bool backing_attached, backing_busy;
     /* A high-bit Venus resource imported into vrend owns its own SHM fd;
      * these fields are separate from the host3d blob's blob_size. */
-    bool venus_import;
-    dev_t venus_dev;
-    ino_t venus_ino;
+    struct virgl_venus_alias *venus_import;
     uint64_t venus_size;
 };
 #if PS5WL_GPUD_LOG_FWD
@@ -571,11 +583,16 @@ struct ps5wl_gpud_idle_watch {
 struct idle_notice { int fd; bool ready; };
 static unsigned idle_watch_count;
 
-static struct owned **idle_bucket(dev_t dev, ino_t ino)
+static unsigned backing_bucket(dev_t dev, ino_t ino)
 {
     uint64_t key = (uint64_t)dev ^ (uint64_t)ino;
     key = (key ^ (key >> 32)) * UINT64_C(0x9e3779b97f4a7c15);
-    return &idle_index[key >> 56];
+    return key >> 56;
+}
+
+static struct owned **idle_bucket(dev_t dev, ino_t ino)
+{
+    return &idle_index[backing_bucket(dev, ino)];
 }
 
 /* Called with idle_lock; the watch's owner may cancel as soon as we unlock. */
@@ -2678,6 +2695,79 @@ static void virgl_wait_for_native_access(struct virgl_resource_waiter **list,
     else gpud_fair_lock(&virgl_lock);
 }
 
+static struct virgl_venus_alias *virgl_venus_alias_get(const struct stat *st)
+{
+    pthread_mutex_lock(&virgl_venus_alias_lock);
+    struct virgl_venus_alias **head =
+        &virgl_venus_aliases[backing_bucket(st->st_dev, st->st_ino)];
+    struct virgl_venus_alias *alias = *head;
+    while (alias && (alias->dev != st->st_dev || alias->ino != st->st_ino))
+        alias = alias->next;
+    if (!alias) {
+        alias = calloc(1, sizeof(*alias));
+        if (alias) {
+            alias->dev = st->st_dev;
+            alias->ino = st->st_ino;
+            atomic_init(&alias->inherited, 0);
+            alias->next = *head;
+            alias->link = head;
+            if (*head) (*head)->link = &alias->next;
+            *head = alias;
+        }
+    }
+    if (alias) alias->references++;
+    pthread_mutex_unlock(&virgl_venus_alias_lock);
+    return alias;
+}
+
+static void virgl_venus_alias_put(struct virgl_venus_alias *alias)
+{
+    if (!alias) return;
+    pthread_mutex_lock(&virgl_venus_alias_lock);
+    if (!--alias->references) {
+        *alias->link = alias->next;
+        if (alias->next) alias->next->link = alias->link;
+        free(alias);
+    }
+    pthread_mutex_unlock(&virgl_venus_alias_lock);
+}
+
+static void virgl_venus_binding_released(void *opaque)
+{
+    struct virgl_venus_alias *alias = opaque;
+    atomic_fetch_sub(&alias->inherited, 1);
+    virgl_venus_alias_put(alias);
+}
+
+static void virgl_venus_retain_binding(struct virgl_resource *res)
+{
+    struct virgl_venus_alias *alias = res->venus_import;
+    if (virgl_renderer_resource_watch_binding_release(res->id,
+            virgl_venus_binding_released, alias)) {
+        /* The public wrapper still holds its native reference. The
+         * finalizer can't run until the renderer releases that wrapper. */
+        pthread_mutex_lock(&virgl_venus_alias_lock);
+        alias->references++;
+        atomic_fetch_add(&alias->inherited, 1);
+        pthread_mutex_unlock(&virgl_venus_alias_lock);
+    }
+}
+
+static struct client **virgl_access_owner(struct virgl_resource *res)
+{
+    return res->venus_import ? &res->venus_import->owner : &res->submit_owner;
+}
+
+static struct virgl_resource_waiter **virgl_access_waiters(struct virgl_resource *res)
+{
+    return res->venus_import ? &res->venus_import->waiters : &res->access_waiters;
+}
+
+static bool virgl_resource_in_native_use(struct virgl_resource *res)
+{
+    return *virgl_access_owner(res) || res->native_access;
+}
+
 /* A connection's owner lock keeps these references live while its thread
  * sleeps. Take the entire set before decode; never wait while holding part
  * of it. First sharing cannot change the set during a native span. */
@@ -2685,7 +2775,7 @@ static struct virgl_resource *virgl_shared_blocker(const struct client *c)
 {
     for (const struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
         struct virgl_resource *res = ref->resource;
-        if (res->submit_owner || res->native_access || res->backing_busy)
+        if (virgl_resource_in_native_use(res) || res->backing_busy)
             return res;
     }
     return NULL;
@@ -2696,9 +2786,10 @@ static bool virgl_claim_shared(struct client *c, bool decode)
     bool widen = !c->virgl_retained_bindings;
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
         struct virgl_resource *res = ref->resource;
-        res->submit_owner = c;
+        *virgl_access_owner(res) = c;
         ref->may_have_bindings |= decode;
-        widen &= !res->external_alias && !res->blob_size &&
+        widen &= (res->venus_import ? !atomic_load(&res->venus_import->inherited) :
+                  !res->external_alias) && !res->blob_size &&
                  !res->retained_bindings && !res->retiring;
     }
     return widen;
@@ -2708,20 +2799,18 @@ static void virgl_release_shared(struct client *c)
 {
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
         struct virgl_resource *res = ref->resource;
-        res->submit_owner = NULL;
-        virgl_signal_native_waiters(&res->access_waiters);
+        struct client **owner = virgl_access_owner(res);
+        if (*owner) {
+            *owner = NULL;
+            virgl_signal_native_waiters(virgl_access_waiters(res));
+        }
     }
-}
-
-static bool virgl_resource_in_native_use(const struct virgl_resource *res)
-{
-    return res->submit_owner || res->native_access;
 }
 
 static void virgl_wait_shared_use(struct virgl_resource *res, enum virgl_wait_lane lane)
 {
     while (res && virgl_resource_in_native_use(res))
-        virgl_wait_for_native_access(&res->access_waiters, lane);
+        virgl_wait_for_native_access(virgl_access_waiters(res), lane);
 }
 
 #if PS5WL_GPUD_UNLOCKED_COMPILE
@@ -2771,7 +2860,7 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
 {
     struct virgl_resource *blocker;
     while ((blocker = virgl_shared_blocker(c)))
-        virgl_wait_for_native_access(&blocker->access_waiters, VIRGL_GUEST);
+        virgl_wait_for_native_access(virgl_access_waiters(blocker), VIRGL_GUEST);
 #ifdef PS5WL_GPUD_INPLACE
     if (atomic_load(&virgl_rammap_quiescing)) return ESHUTDOWN;
     virgl_decodes_inflight++;
@@ -3320,7 +3409,10 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
             /* Native state can retain the old object after a public UNREF.
              * Preserve the narrow audited path on either side of this edge. */
             c->virgl_retained_bindings = true;
-            resource->retained_bindings = true;
+            if (resource->venus_import)
+                virgl_venus_retain_binding(resource);
+            else
+                resource->retained_bindings = true;
         }
     }
     if (resource->private_owner == c) resource->private_owner = NULL;
@@ -3372,6 +3464,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
 #endif
         {
             util_hash_table_remove(virgl_resources, virgl_key(resource->id));
+            virgl_venus_alias_put(resource->venus_import);
             free(resource);
         }
     }
@@ -3573,7 +3666,7 @@ static void virgl_make_shared(struct virgl_resource *res)
 static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
 {
     if (resource->preparing || resource->retiring || resource->backing_busy ||
-        resource->native_access || resource->submit_owner)
+        virgl_resource_in_native_use(resource))
         return EBUSY;
     if (resource->private_owner && resource->private_owner->virgl_submitting)
         return EBUSY; /* the existing owner's access set is still in use */
@@ -3625,61 +3718,64 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
         c->resources >= RESOURCE_LIMIT)
         return EINVAL;
     virgl_begin();
-    uint32_t status = 0;
+    uint32_t status = EEXIST;
+    struct virgl_venus_alias *alias = NULL;
+    if (virgl_owned(c, id))
+        goto out;
     struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
-    if (virgl_owned(c, id)) {
-        status = EEXIST;
-    } else if (res) {
-        const uint64_t generation = res->serial;
-        while (res && res->serial == generation && res->venus_import &&
-               res->venus_dev == st->st_dev && res->venus_ino == st->st_ino &&
-               res->venus_size == size && res->submit_owner) {
-            virgl_wait_for_native_access(&res->access_waiters, VIRGL_CTX0);
-            res = util_hash_table_get(virgl_resources, virgl_key(id));
-        }
-        status = !res || res->serial != generation ? ENOENT :
-                 !res->venus_import || res->venus_dev != st->st_dev ||
-                 res->venus_ino != st->st_ino || res->venus_size != size ?
-                 EINVAL : virgl_attach_ref(c, res);
-    } else {
-        res = calloc(1, sizeof(*res));
-        if (!res) {
-            status = ENOMEM;
-        } else {
-            const struct virgl_renderer_resource_import_blob_args args = {
-                .res_handle = id, .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
-                .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
-                .fd = *fd, .size = size,
-            };
-            int rc = virgl_renderer_resource_import_blob(&args);
-            /* The renderer consumes the fd on success or its allocation
-             * failure; its preflight -EINVAL leaves the fd with the caller. */
-            if (!rc || rc == -ENOMEM) *fd = -1;
-            if (rc) {
-                status = rc < 0 ? -rc : rc;
-                free(res);
-            } else {
-                res->id = id;
-                res->venus_import = true;
-                res->external_alias = true;
-                res->serial = ++virgl_resource_serial;
-                res->venus_dev = st->st_dev;
-                res->venus_ino = st->st_ino;
-                res->venus_size = size;
-                if (util_hash_table_set(virgl_resources, virgl_key(id), res) != PIPE_OK) {
-                    status = ENOMEM;
-                } else {
-                    status = virgl_attach_ref(c, res);
-                    if (status)
-                        util_hash_table_remove(virgl_resources, virgl_key(id));
-                }
-                if (status) {
-                    virgl_renderer_resource_unref(id);
-                    free(res);
-                }
-            }
-        }
+    const uint64_t generation = res ? res->serial : 0;
+    status = EINVAL;
+    if (res && (!res->venus_import || res->venus_import->dev != st->st_dev ||
+                res->venus_import->ino != st->st_ino || res->venus_size != size))
+        goto out;
+    alias = virgl_venus_alias_get(st);
+    status = ENOMEM;
+    if (!alias) goto out;
+    while (alias->owner)
+        virgl_wait_for_native_access(&alias->waiters, VIRGL_CTX0);
+    res = util_hash_table_get(virgl_resources, virgl_key(id));
+    if (generation && (!res || res->serial != generation)) {
+        status = ENOENT;
+        goto out;
     }
+    if (res) {
+        status = res->venus_import != alias || res->venus_size != size ?
+                 EINVAL : virgl_attach_ref(c, res);
+        goto out;
+    }
+    res = calloc(1, sizeof(*res));
+    status = ENOMEM;
+    if (!res) goto out;
+    const struct virgl_renderer_resource_import_blob_args args = {
+        .res_handle = id, .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
+        .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM, .fd = *fd, .size = size,
+    };
+    int rc = virgl_renderer_resource_import_blob(&args);
+    /* Renderer consumes the fd on success or native allocation failure. */
+    if (!rc || rc == -ENOMEM) *fd = -1;
+    if (rc) {
+        status = rc < 0 ? -rc : rc;
+        free(res);
+        goto out;
+    }
+    res->id = id;
+    res->venus_import = alias;
+    res->external_alias = true;
+    res->serial = ++virgl_resource_serial;
+    res->venus_size = size;
+    if (util_hash_table_set(virgl_resources, virgl_key(id), res) == PIPE_OK) {
+        status = virgl_attach_ref(c, res);
+        if (status)
+            util_hash_table_remove(virgl_resources, virgl_key(id));
+    }
+    if (status) {
+        virgl_renderer_resource_unref(id);
+        free(res);
+    } else {
+        alias = NULL; /* ownership transferred to the renderer resource */
+    }
+out:
+    virgl_venus_alias_put(alias);
     sync_trace("virgl venus-shm import name=%s ctx=%u id=%u size=%llu status=%u",
                c->name, c->virgl_ctx, id, (unsigned long long)size, status);
     virgl_end();
@@ -4187,8 +4283,8 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
     const uint64_t generation = res ? res->serial : 0;
     while (res && res->serial == generation && !res->retiring) {
         struct client *owner = res->private_owner;
-        if (res->native_access || res->backing_busy || res->submit_owner) {
-            virgl_wait_for_native_access(&res->access_waiters, VIRGL_REGISTRY);
+        if (res->backing_busy || virgl_resource_in_native_use(res)) {
+            virgl_wait_for_native_access(virgl_access_waiters(res), VIRGL_REGISTRY);
         } else if (owner && owner != c && owner->virgl_submitting) {
             virgl_wait_for_native_access(&owner->virgl_submit_waiters, VIRGL_REGISTRY);
         } else {
@@ -4575,7 +4671,7 @@ int gpud_vtest_replay_staging_write(uint32_t id, uint64_t offset,
         util_hash_table_get(virgl_resources, virgl_key(id)) : NULL;
     const uint64_t generation = res ? res->serial : 0;
     while (res && res->serial == generation && virgl_resource_in_native_use(res)) {
-        virgl_wait_for_native_access(&res->access_waiters, VIRGL_CTX0);
+        virgl_wait_for_native_access(virgl_access_waiters(res), VIRGL_CTX0);
         res = util_hash_table_get(virgl_resources, virgl_key(id));
     }
     if (res && res->serial != generation) res = NULL;
