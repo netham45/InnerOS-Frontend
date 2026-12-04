@@ -5154,10 +5154,13 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
                 return false;
             }
+            /* The private EGL context just needs the live display and share
+             * root. The client is joined before renderer teardown. */
+            virgl_renderer_gl_context prepared = virgl_renderer_prepare_guest_gl(c->name);
             virgl_begin();
-            uint32_t id = virgl_next_ctx++;
-            int rc = id && id < 0x80000000u ?
-                virgl_renderer_context_create_with_flags(id, p[0], strlen(c->name), c->name) : EINVAL;
+            uint32_t id = virgl_next_ctx < 0x80000000u ? virgl_next_ctx++ : 0;
+            int rc = virgl_renderer_publish_guest_gl(id, p[0], strlen(c->name),
+                                                     c->name, prepared);
             if (rc) {
                 virgl_end();
                 util_hash_table_destroy(c->virgl_owned);
