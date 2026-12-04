@@ -84,14 +84,39 @@ def resource_args(ident):
     return [ident, 0, 64, 16, 64, 1, 1, 1, 0, 0, 0]
 
 
-def submit_timeline_point(sock):
+def submit_timeline_point(sock, words=(0,)):
     send(sock, 19, [0, 0])
     ident, = receive(sock, 19, 1)
-    # One virgl NOP binds this context's GL command stream.
-    send(sock, 24, [1, 1, 9, 1, 10, 1, 0, 0, 0, 0, ident, 1, 0])
+    send(sock, 24, [1, 1, 9, len(words), 9 + len(words), 1, 0, 0, 0, *words, ident, 1, 0])
     send(sock, 10)
     receive(sock, 10, 0)  # Fence was submitted, not necessarily retired.
     return ident
+
+
+def clear_red_frame(sock, target):
+    # 16x16 RGBA8 2D render target, followed by its surface and framebuffer.
+    send(sock, CREATE_GLOBAL, [target, 2, 67, 2, 16, 16, 1, 1, 0, 0, 0])
+    if receive(sock, CREATE_GLOBAL, 1) != (0,):
+        raise RuntimeError('could not allocate the unrelated context framebuffer')
+    return submit_timeline_point(sock, [
+        1 | (8 << 8) | (5 << 16), 1, target, 67, 0, 0,
+        5 | (3 << 16), 1, 0, 1,
+        7 | (8 << 16), 1 << 2, 0x3f800000, 0, 0, 0x3f800000, 0, 0, 0,
+    ])
+
+
+def read_red_frame(sock, target):
+    # TRANSFER_GET: resource, level, stride/layer_stride, box, byte count.
+    send(sock, 4, [target, 0, 64, 0, 0, 0, 0, 16, 16, 1, 1024])
+    with sock.makefile('rb', buffering=0) as stream:
+        data = bytearray()
+        while len(data) < 1024:
+            pixels = stream.read(1024 - len(data))
+            if not pixels:
+                raise RuntimeError('frame readback stopped before 1024 bytes')
+            data.extend(pixels)
+    if data != b'\xff\x00\x00\xff' * 256:
+        raise RuntimeError('framebuffer clear produced the wrong pixels')
 
 
 def timeline_wait_fd(sock, ident):
@@ -198,13 +223,15 @@ def main(executable):
                     with context(work / 'vtest', 'slow-native-context-create', await_create=False) as delayed:
                         wait_for_marker(log, server, 'synthetic guest GL context create begin')
                         create_blob(other, 9002)
-                        with os.fdopen(timeline_wait_fd(other, submit_timeline_point(other)), 'rb', buffering=0) as independent:
+                        target = 9010
+                        with os.fdopen(timeline_wait_fd(other, clear_red_frame(other, target)), 'rb', buffering=0) as independent:
                             if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
                                 raise RuntimeError('independent timeline stalled during native context creation')
+                        read_red_frame(other, target)
                         if select.select([delayed], [], [], 0)[0]:
                             raise RuntimeError('native context create completed before the unrelated GL work')
                         receive(delayed, 10, 0)
-                        print('PASS independent GL create, unref and fence during native context creation')
+                        print('PASS independent GL create, clear, fence and readback during native context creation')
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:

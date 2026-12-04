@@ -503,6 +503,7 @@ struct client {
     /* Connection dispatch and its asynchronous retirement worker are
      * alternate owners of this connection's resource table. */
     pthread_mutex_t virgl_owner_lock;
+    int virgl_query_wake[2];
     uint32_t virgl_capset, last_submit_status;
     uint32_t last_submit_words, last_submit_command, submit_status_errors;
     int last_submit_renderer_rc;
@@ -711,9 +712,9 @@ static pthread_t watchdog_thread;
 static bool watchdog_started, watchdog_stop, watchdog_done;
 #endif
 #ifdef PS5WL_GPUD
-/* The remaining renderer envelope owns migrated ctx0, mutable renderer
- * tables and resource/backing mutation. The audited native spans release it
- * under the outstanding-query guard; cached caps and layout don't take it. */
+/* Owns ctx0, the renderer handle tables, and unconverted decoder/backing
+ * operations. A worker's native helper and the sync lane do not need it.
+ * Keep the audited native draw/compiler spans and query guard for now. */
 static struct gpud_fair_lock virgl_lock = GPUD_FAIR_LOCK_INIT;   /* FIFO: see gpud_fair_lock.h */
 /* The vrend completion thread can invoke fence callbacks while another
  * vtest client creates/destroys a resource under virgl_lock.  Hold this
@@ -2542,9 +2543,8 @@ static struct virgl_renderer_callbacks virgl_callbacks = {
     .write_context_fence = virgl_write_context_fence,
 };
 
-/* vrend tracks its current GL context process-wide, whereas EGL binds it to
- * a thread. Rebind ctx0 on every client entry and release before another
- * socket's worker can enter; the sync worker owns its separate shared ctx. */
+/* Current-context bookkeeping is thread local. Remaining users of ctx0
+ * bind it only inside this lease and unbind before handing it to a peer. */
 #if PS5WL_GPUD_LOG_FWD
 /* Which thread holds virgl_lock (the post-mortem below runs inside vrend's logger, i.e. on the thread that holds it). */
 static _Thread_local unsigned virgl_lock_held;
@@ -4503,6 +4503,71 @@ static void virgl_fence_flush_deferred(struct client *c)
         virgl_write_context_fence(NULL, c->virgl_ctx, 0, UINT64_MAX);
     }
 }
+
+static bool virgl_make_query_pipe(struct client *c)
+{
+    int fds[2];
+    if (pipe(fds)) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0 ||
+            fcntl(fds[i], F_SETFL, O_NONBLOCK) < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return false;
+        }
+    }
+    c->virgl_query_wake[0] = fds[0];
+    c->virgl_query_wake[1] = fds[1];
+    return true;
+}
+
+static void virgl_wake_queries(const uint32_t *ids, size_t count)
+{
+    if (!count) return;
+    pthread_mutex_lock(&clients_lock);
+    for (size_t i = 0; i < count; ++i) {
+        for (struct client *c = clients; c; c = c->next) {
+            if (c->virgl_ctx != ids[i]) continue;
+            const char byte = 1;
+            ssize_t rc;
+            do { rc = write(c->virgl_query_wake[1], &byte, 1); } while (rc < 0 && errno == EINTR);
+            break; /* EAGAIN means the owner already has a wake to drain */
+        }
+    }
+    pthread_mutex_unlock(&clients_lock);
+}
+
+static bool virgl_poll_client_queries(struct client *c, bool *retry)
+{
+    char buf[32];
+    ssize_t rc;
+    do { rc = read(c->virgl_query_wake[0], buf, sizeof(buf)); } while (rc > 0 || (rc < 0 && errno == EINTR));
+    bool serviced = true;
+    pthread_mutex_lock(&c->virgl_owner_lock);
+    if (c->virgl_ctx) {
+        virgl_fence_flush_deferred(c);
+        if (!virgl_enter(true)) {
+            serviced = false;
+            goto out;
+        }
+        /* A foreign BACKING proof must not bind this context while it
+         * owns a native query span. Query bytes are copied after reacquire. */
+        c->virgl_submitting = true;
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+        virgl_unlock_armed = true;
+#endif
+        *retry = virgl_renderer_poll_context_query_fences(c->virgl_ctx);
+#if PS5WL_GPUD_UNLOCKED_COMPILE
+        virgl_unlock_armed = false;
+#endif
+        c->virgl_submitting = false;
+        virgl_end();
+    }
+out:
+    pthread_mutex_unlock(&c->virgl_owner_lock);
+    return serviced;
+}
+
 /* Caller holds virgl_lock: a second virgl context now exists, so every fence another connection left deferred is issued (fence +
  * glFlush) before the new context can run anything. The fences are collected under clients_lock and issued after it is dropped (the
  * retire callback takes clients_lock). */
@@ -4881,6 +4946,7 @@ static bool virgl_peer_idle(struct client *c)
 
     do {
         if (virgl_enter(true)) {
+            (void)virgl_renderer_poll_context_query_fences(c->virgl_ctx);
             const uint32_t status = virgl_native_ready(c);
             virgl_end();
             if (status != VR_PROOF_PENDING)
@@ -4976,13 +5042,13 @@ static uint32_t virgl_retire_step(struct client *c)
         return VR_PROOF_REFUSED;
     struct virgl_resource *r = ref->resource;
     c->virgl_retire.serial = r->serial;
-    if (r->backing_busy)
-        return VR_PROOF_PENDING;
     if (kind == VR_PROOF_REF)
         return r->references > 1 ? virgl_retire_ref(c, ref, false) : VR_PROOF_REFUSED;
     if (r->unproved_writer)
         return VR_PROOF_REFUSED;
     r->retiring = true;
+    if (r->backing_busy)
+        return VR_PROOF_PENDING;
     if (kind == VR_PROOF_OWNER)
         return r->references == 1 ? virgl_retire_ref(c, ref, true) : VR_PROOF_PENDING;
     if (r->references > 1) {
@@ -5269,6 +5335,11 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                 ps5log("gpud vtest CONTEXT_INIT failed fd=%d name=%s capset=%u stage=resources errno=%d",
                        c->fd, c->name, p[0], ENOMEM);
 #endif
+                return false;
+            }
+            if (!virgl_make_query_pipe(c)) {
+                util_hash_table_destroy(c->virgl_owned);
+                c->virgl_owned = NULL;
                 return false;
             }
             /* The private EGL context just needs the live display and share
@@ -5789,13 +5860,19 @@ static void *client_main(void *opaque)
     bool header = true;
 #ifdef PS5WL_GPUD
     bool put_header = false, push_header = false;
+    uint64_t virgl_query_due = 0;
 #endif
 #if PS5WL_GPUD_VTEST_TRACE
     uint64_t last_started_ms = now_ms(), last_ended_ms = last_started_ms;
     bool idle_reported = false;
 #endif
     for (;;) {
-        struct pollfd pfd = {c->fd, POLLIN, 0};
+        struct pollfd pfd[] = {
+            {c->fd, POLLIN, 0},
+#ifdef PS5WL_GPUD
+            {c->virgl_query_wake[0], POLLIN, 0},
+#endif
+        };
 #ifdef PS5WL_GPUD
         /* between requests: a fence left pending by a submit is issued unless the next request is itself a queued SUBMIT_CMD2 */
         if (c->deferred_fence && header && !got && !virgl_next_request_is_submit(c)) {
@@ -5813,7 +5890,15 @@ static void *client_main(void *opaque)
 #if PS5WL_GPUD_SLOW_REQUEST
         if (slow.active) slow_stage_set(SLOW_SOCKET_WAIT);
 #endif
-        int ready = poll(&pfd, 1, wait_timeout(c));
+        int timeout = wait_timeout(c);
+#ifdef PS5WL_GPUD
+        if (virgl_query_due) {
+            const uint64_t now = now_ms();
+            const int delay = virgl_query_due > now ? (int)(virgl_query_due - now) : 0;
+            if (timeout < 0 || timeout > delay) timeout = delay;
+        }
+#endif
+        int ready = poll(pfd, sizeof(pfd) / sizeof(pfd[0]), timeout);
 #if PS5WL_GPUD_SLOW_REQUEST
         if (slow.active) slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -5824,15 +5909,22 @@ static void *client_main(void *opaque)
         pthread_mutex_lock(&c->mutex); check_waits(c); pthread_mutex_unlock(&c->mutex);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) { close_reason = "poll-error"; close_detail = errno; break; }
-        if (pfd.revents & (POLLERR | POLLNVAL)) {
-            close_reason = "poll-error"; close_detail = pfd.revents; break;
+        if (pfd[0].revents & (POLLERR | POLLNVAL)) {
+            close_reason = "poll-error"; close_detail = pfd[0].revents; break;
         }
         /* POLLIN and POLLHUP may arrive together: drain the last command
          * before declaring peer EOF, so an orderly half-close keeps its reply. */
-        if ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) {
-            close_reason = "peer-poll-hup"; close_detail = pfd.revents; break;
+        if ((pfd[0].revents & POLLHUP) && !(pfd[0].revents & POLLIN)) {
+            close_reason = "peer-poll-hup"; close_detail = pfd[0].revents; break;
         }
-        if (!ready) {
+#ifdef PS5WL_GPUD
+        if ((pfd[1].revents & POLLIN) || (virgl_query_due && virgl_query_due <= now_ms())) {
+            bool retry = false;
+            const bool serviced = virgl_poll_client_queries(c, &retry);
+            virgl_query_due = !serviced || retry ? now_ms() + 20 : 0;
+        }
+#endif
+        if (!(pfd[0].revents & POLLIN)) {
 #if PS5WL_GPUD_VTEST_TRACE
             uint64_t idle_ms = now_ms() - last_ended_ms;
             if (c->ctx && commands && !idle_reported && idle_ms >= 5000) {
@@ -6181,6 +6273,10 @@ static void *client_main(void *opaque)
     *p = c->next; close(c->fd); pthread_cond_broadcast(&clients_cond);
     pthread_mutex_unlock(&clients_lock);
 #ifdef PS5WL_GPUD
+    if (c->virgl_query_wake[0] >= 0) {
+        close(c->virgl_query_wake[0]);
+        close(c->virgl_query_wake[1]);
+    }
     pthread_mutex_destroy(&c->virgl_owner_lock);
 #endif
     pthread_mutex_destroy(&c->mutex); free(c); return NULL;
@@ -6251,9 +6347,12 @@ static void *accept_main(void *unused)
 #if PS5WL_GPUD_PHASE_HIST
             const uint64_t ph_poll_t0 = ph_now_ns();
 #endif
-            virgl_poll_deferred = virgl_renderer_poll_ready_guest_fences();
+            uint32_t query_wakes[MAX_CLIENTS];
+            size_t count;
+            virgl_poll_deferred = virgl_renderer_poll_ready_guest_fences(query_wakes, MAX_CLIENTS, &count);
+            virgl_wake_queries(query_wakes, count);
             if (virgl_poll_deferred && virgl_enter(true)) {
-                virgl_renderer_poll();
+                virgl_poll_deferred = virgl_renderer_poll_context_query_fences(0);
                 virgl_end();
             }
 #if PS5WL_GPUD_PHASE_HIST
@@ -6363,6 +6462,7 @@ static void *accept_main(void *unused)
         c->fd = fd; c->sync_count = 1; pthread_mutex_init(&c->mutex, NULL);
 #ifdef PS5WL_GPUD
         pthread_mutex_init(&c->virgl_owner_lock, NULL);
+        c->virgl_query_wake[0] = c->virgl_query_wake[1] = -1;
 #endif
 #if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
         c->capture_id = accepted_capture_id;
