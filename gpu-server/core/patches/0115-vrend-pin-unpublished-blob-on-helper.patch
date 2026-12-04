@@ -1,0 +1,55 @@
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1422,6 +1422,35 @@
+    return vrend_renderer_resource_pin(res->pipe_resource, ptr, size, release);
+ }
+ 
++#ifdef PS5WL_GPUD
++struct pipe_resource *virgl_renderer_unpublished_blob_storage(uint32_t id)
++{
++   struct virgl_resource *res = virgl_resource_lookup(id);
++   return res && res->fd_type == VIRGL_RESOURCE_FD_INVALID ? res->pipe_resource : NULL;
++}
++
++int virgl_renderer_pin_blob_on_helper(struct pipe_resource *pipe, void *ptr, uint64_t size,
++                                     void (*release)(void *, uint64_t), const char *name)
++{
++   virgl_renderer_gl_context gl = virgl_renderer_gl_helper_begin();
++   if (!gl)
++      return -ENODEV;
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (!strcmp(name, "slow-host3d-backing")) {
++      virgl_warn("synthetic VirGL HOST3D pin held\n");
++      usleep(2000000);
++   }
++#else
++   (void)name;
++#endif
++   const int rc = vrend_renderer_resource_pin(pipe, ptr, size, release);
++   if (!rc)
++      glFlush(); /* make the pinned storage visible before any attachment */
++   virgl_renderer_gl_helper_end(gl);
++   return rc;
++}
++#endif
++
+ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *out_size)
+ {
+    TRACE_FUNC();
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -469,6 +469,14 @@
+  * and calls release once. On failure the caller still owns ptr. */
+ VIRGL_EXPORT int virgl_renderer_resource_pin(uint32_t res_handle, void *ptr, uint64_t size,
+                                              void (*release)(void *ptr, uint64_t size));
++
++#ifdef PS5WL_GPUD
++/* Borrow an unpublished wrapper's storage under the caller's ID lock.
++ * The caller reserves that generation until the native pin completes. */
++VIRGL_EXPORT struct pipe_resource *virgl_renderer_unpublished_blob_storage(uint32_t id);
++VIRGL_EXPORT int virgl_renderer_pin_blob_on_helper(struct pipe_resource *pipe, void *ptr,
++               uint64_t size, void (*release)(void *, uint64_t), const char *name);
++#endif
+ VIRGL_EXPORT int virgl_renderer_resource_map(uint32_t res_handle, void **map, uint64_t *out_size);
+ 
+ /* ps5wl: what one thread's vrend calls spent time on since the last take (default off): shader compiles, program links, draws (and the

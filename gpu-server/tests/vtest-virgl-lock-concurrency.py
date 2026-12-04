@@ -23,7 +23,7 @@ share its lane, even if a guest binding outlives one of the IDs.
 Imported texture typing and refresh exclude only the same file backing.
 Native fence submission retains shared writer ordering but not the registry.
 A whole-frame clear runs on the framebuffer owner, excluding shared readers.
-An unpublished HOST3D mapping excludes reuse of its ID, not other rendering.
+An unpublished HOST3D pin excludes reuse of its ID, not other rendering.
 A retained framebuffer binding reserves its old storage, not a reused wire ID.
 A framebuffer clear can overlap while its earlier query is unpublished.
 A native texture copy retains both operands while unrelated rendering proceeds.
@@ -587,7 +587,7 @@ def check_pending_blob(path, log, server, other):
          ThreadPoolExecutor(max_workers=1) as pool:
         target = 9026
         job = pool.submit(create_blob, creator, target)
-        wait_for_marker(log, server, 'synthetic VirGL HOST3D backing held')
+        wait_for_marker(log, server, 'synthetic VirGL HOST3D pin held')
         send(other, ATTACH_GLOBAL, [target])
         if receive(other, ATTACH_GLOBAL, 1) != (errno.EBUSY,):
             raise RuntimeError('an unpinned blob was attachable')
@@ -604,7 +604,7 @@ def check_pending_blob(path, log, server, other):
         send(other, CREATE_GLOBAL, resource_args(target))
         if receive(other, CREATE_GLOBAL, 1) != (0,):
             raise RuntimeError('retired HOST3D ID could not be reserved again')
-    print('PASS unrelated render during HOST3D mapping; reserved ID and zero fill preserved')
+    print('PASS unrelated render during HOST3D pin; reserved ID and zero fill preserved')
 
 
 def wait_for_marker(log, process, marker=FENCE_WAIT_MARKER, *, count=1):
