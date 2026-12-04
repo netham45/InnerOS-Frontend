@@ -4969,14 +4969,29 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                 /* Only while this is the one live virgl context: another context may sample what this one wrote, and across GL contexts
                  * the writer's commands are visible only after its glFlush (the fence creation) ran before the reader's. The check and
                  * the creation of a second context both hold virgl_lock, and creating one flushes what was deferred (see CONTEXT_INIT). */
-                if ((i + 1 < p[0] || c->defer_next) && virgl_contexts_created - virgl_contexts_destroyed == 1) {
+                const bool sole_context = virgl_contexts_created - virgl_contexts_destroyed == 1;
+                if ((i + 1 < p[0] || c->defer_next) && sole_context) {
                     atomic_store(&c->deferred_fence, pending->fence);
                     ok = true;
 #if PS5WL_GPUD_PHASE_HIST
                     atomic_fetch_add_explicit(&ph_fence_deferred, 1, memory_order_relaxed);
 #endif
                 } else {
-                    atomic_store(&c->deferred_fence, 0);
+                    /* A peer can publish while this owner is executing an
+                     * unlocked native span. At that transition, issue the
+                     * old deferred prefix before the new fence. The new
+                     * marker may still cover both if the first fails. */
+                    if (!sole_context) {
+                        const uint64_t older = atomic_load(&c->deferred_fence);
+                        if (older) {
+                            const int rc = virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, older);
+                            if (!rc)
+                                atomic_store(&c->deferred_fence, 0);
+                            else
+                                sync_trace("virgl transition fence refused ctx=%u fence=%llu rc=%d",
+                                           c->virgl_ctx, (unsigned long long)older, rc);
+                        }
+                    }
 #if PS5WL_GPUD_PHASE_HIST
                     atomic_fetch_add_explicit(&ph_fence_issued, 1, memory_order_relaxed);
 #endif
@@ -4984,6 +4999,7 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                     uint64_t fence_t0 = b[2] ? __builtin_ia32_rdtsc() : 0;
 #endif
                     ok = !virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, pending->fence);
+                    if (ok) atomic_store(&c->deferred_fence, 0);
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
                     if (fence_t0)
                         gst_native(&ph_trace_local, 27, "vrend_create_fence", 0, fence_t0, __builtin_ia32_rdtsc());
