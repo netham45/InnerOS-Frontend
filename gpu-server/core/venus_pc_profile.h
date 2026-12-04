@@ -28,11 +28,13 @@ struct venus_pc_target {
     uint32_t ctx, tid;
     uint64_t ring;
     uintptr_t pc[3];
+    uintptr_t stack_top;
 };
 
 struct venus_pc_bin {
     uintptr_t pc[3];
     uint64_t ring;
+    uintptr_t stack_candidate;
     uint32_t ctx, tid, count;
 };
 
@@ -46,6 +48,59 @@ static bool pc_started;
 static int pc_signal;
 static unsigned pc_context;
 
+static const char *venus_pc_module(const Dl_info *info)
+{
+    if (!info->dli_fname) return NULL;
+    const char *base = strrchr(info->dli_fname, '/');
+    return base ? base + 1 : info->dli_fname;
+}
+
+static bool venus_pc_kernel_leaf(uintptr_t ip)
+{
+#ifdef PS5WL_PS5
+    Dl_info info;
+    if (dladdr((const void *)ip, &info)) {
+        const char *name = venus_pc_module(&info);
+        return name && !strncmp(name, "libkernel", sizeof("libkernel") - 1);
+    }
+#else
+    (void)ip;
+#endif
+    return false;
+}
+
+static void venus_pc_report_exports(void)
+{
+    static const char *const exports[] = {
+        "pthread_mutex_lock", "pthread_mutex_trylock", "pthread_mutex_unlock",
+        "pthread_cond_wait", "pthread_cond_timedwait", "pthread_cond_signal", "pthread_cond_broadcast",
+        "pthread_rwlock_rdlock", "pthread_rwlock_wrlock", "pthread_rwlock_unlock",
+        "pthread_self", "pthread_getthreadid_np", "pthread_kill", "getrusage",
+        "_umtx_op", "clock_gettime", "clock_nanosleep", "sceKernelGetProcessTime",
+        "sceKernelGetProcessTimeCounter", "sceKernelGetTscFrequency", "sceKernelClockGettime",
+        "sched_yield", "nanosleep", "usleep", "sceKernelUsleep", "sigreturn", "sigsuspend",
+        "read", "write", "pread", "pwrite", "readv", "writev", "preadv", "pwritev",
+        "ioctl", "poll", "ppoll", "select", "pselect", "kevent", "kqueue",
+        "sceKernelWaitEqueue", "sceKernelTriggerUserEvent",
+    };
+    void *kernel = NULL;
+#if defined(PS5WL_PS5) && defined(RTLD_NOLOAD)
+    kernel = dlopen("libkernel_sys.sprx", RTLD_LAZY | RTLD_NOLOAD);
+#endif
+    for (size_t i = 0; i < sizeof(exports) / sizeof(exports[0]); i++) {
+        void *addr = dlsym(kernel ? kernel : RTLD_DEFAULT, exports[i]);
+        if (!addr && kernel)
+            addr = dlsym(RTLD_DEFAULT, exports[i]);
+        Dl_info info;
+        if (!addr || !dladdr(addr, &info) || !info.dli_fbase) continue;
+        const char *module = venus_pc_module(&info);
+        if (module)
+            ps5log("gpud venus pc export symbol=%s pc=%.32s+0x%" PRIxPTR,
+                   exports[i], module, (uintptr_t)addr - (uintptr_t)info.dli_fbase);
+    }
+    if (kernel) dlclose(kernel);
+}
+
 static void venus_pc_handler(int signo, siginfo_t *info, void *context)
 {
     (void)signo;
@@ -54,6 +109,7 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
     if (!t || atomic_load_explicit(&t->state, memory_order_acquire) != VENUS_PC_ARMED) return;
 
     uintptr_t ip = 0, sp = 0, fp = 0;
+    t->stack_top = 0;
     if (context && atomic_load_explicit(&t->in_batch, memory_order_relaxed)) {
 #ifdef PS5WL_PS5
         /* Firmware sigaction prefix also used by gpud_stall_sample.h. */
@@ -75,6 +131,8 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
 #endif
         /* The interrupted SP proves only the current page is accessible. */
         const uintptr_t end = (sp | page_mask) + 1;
+        if (sp && !(sp & (sizeof(uintptr_t) - 1)) && end > sp)
+            t->stack_top = *(const uintptr_t *)sp;
         for (unsigned i = 1; i < 3; i++) {
             t->pc[i] = 0;
             if (!sp || (fp & 7) || fp < sp || end < 16 || fp > end - 16) {
@@ -90,18 +148,35 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
     atomic_store_explicit(&t->state, VENUS_PC_READY, memory_order_release);
 }
 
+/* A frameless native leaf can leave its immediate return here. A stack
+ * value in a loaded image is only a candidate, not an unwind. */
+static uintptr_t venus_pc_stack_candidate(uintptr_t top)
+{
+    Dl_info info;
+    if (!top || !dladdr((const void *)(top - 1), &info)) return 0;
+    const char *module = venus_pc_module(&info);
+    if (!module || !strncmp(module, "libkernel", sizeof("libkernel") - 1)) return 0;
+    return top;
+}
+
 static bool venus_pc_add(struct venus_pc_bin *bins, const struct venus_pc_target *t)
 {
     const uintptr_t leaf = t->pc[0];
-    const size_t start = ((leaf >> 2) ^ (leaf >> 12) ^ t->tid) % VENUS_PC_BINS;
+    const bool split_caller = venus_pc_kernel_leaf(leaf);
+    const uintptr_t candidate = split_caller ? venus_pc_stack_candidate(t->stack_top) : 0;
+    const uintptr_t site = split_caller ? t->pc[1] : 0;
+    const size_t start = ((leaf >> 2) ^ (leaf >> 12) ^ (site >> 4) ^
+                          (candidate >> 4) ^ t->tid) % VENUS_PC_BINS;
     for (size_t i = 0; i < VENUS_PC_BINS; i++) {
         struct venus_pc_bin *b = &bins[(start + i) % VENUS_PC_BINS];
         if (!b->count) {
             *b = (struct venus_pc_bin){ .pc = {leaf, t->pc[1], t->pc[2]},
+                                      .stack_candidate = candidate,
                                       .ring = t->ring, .ctx = t->ctx, .tid = t->tid, .count = 1 };
             return true;
         }
-        if (b->tid == t->tid && b->ring == t->ring && b->pc[0] == leaf) {
+        if (b->tid == t->tid && b->ring == t->ring && b->pc[0] == leaf &&
+            (!split_caller || (b->pc[1] == site && b->stack_candidate == candidate))) {
             b->count++;
             return true;
         }
@@ -116,13 +191,15 @@ static int venus_pc_order(const void *a, const void *b)
     return (x < y) - (x > y);
 }
 
-static void venus_pc_label(char *out, size_t size, uintptr_t pc)
+static void venus_pc_label(char *out, size_t size, uintptr_t pc, char *symbol, size_t symbol_size)
 {
     Dl_info info;
-    if (pc && dladdr((const void *)pc, &info) && info.dli_fname && info.dli_fbase) {
-        const char *base = strrchr(info.dli_fname, '/');
-        snprintf(out, size, "%.32s+0x%" PRIxPTR, base ? base + 1 : info.dli_fname,
+    if (pc && dladdr((const void *)pc, &info) && info.dli_fbase && venus_pc_module(&info)) {
+        snprintf(out, size, "%.32s+0x%" PRIxPTR, venus_pc_module(&info),
                  pc - (uintptr_t)info.dli_fbase);
+        if (symbol && info.dli_sname && info.dli_saddr && pc >= (uintptr_t)info.dli_saddr)
+            snprintf(symbol, symbol_size, "%.48s+0x%" PRIxPTR, info.dli_sname,
+                     pc - (uintptr_t)info.dli_saddr);
     } else {
         snprintf(out, size, "0x%" PRIxPTR, pc);
     }
@@ -136,13 +213,15 @@ static void venus_pc_report(struct venus_pc_bin *bins, unsigned sent, unsigned r
     unsigned shown = 0;
     for (unsigned i = 0; i < VENUS_PC_REPORT && bins[i].count; i++) {
         const struct venus_pc_bin *b = &bins[i];
-        char leaf[64], caller[64], parent[64];
-        venus_pc_label(leaf, sizeof(leaf), b->pc[0]);
-        venus_pc_label(caller, sizeof(caller), b->pc[1]);
-        venus_pc_label(parent, sizeof(parent), b->pc[2]);
+        char leaf[64], caller[64], parent[64], candidate[64], symbol[64] = "-";
+        venus_pc_label(leaf, sizeof(leaf), b->pc[0], symbol, sizeof(symbol));
+        venus_pc_label(caller, sizeof(caller), b->pc[1], NULL, 0);
+        venus_pc_label(parent, sizeof(parent), b->pc[2], NULL, 0);
+        venus_pc_label(candidate, sizeof(candidate), b->stack_candidate, NULL, 0);
         shown += b->count;
-        ps5log("gpud venus pc tid=%u ctx=%u ring=%" PRIx64 " n=%u pc=%s example_frames=%s,%s",
-               b->tid, b->ctx, b->ring, b->count, leaf, caller, parent);
+        ps5log("gpud venus pc tid=%u ctx=%u ring=%" PRIx64 " n=%u pc=%s sym=%s"
+               " example_frames=%s,%s stack_top_candidate=%s",
+               b->tid, b->ctx, b->ring, b->count, leaf, symbol, caller, parent, candidate);
     }
     ps5log("gpud venus pc window requests=%u valid=%u outside_or_invalid=%u overflow=%u shown=%u",
            sent, received, outside, overflow, shown);
@@ -220,6 +299,7 @@ static void venus_pc_start(unsigned context)
     }
     pc_started = true;
     ps5log("gpud venus pc enabled ctx=%u cap=131072 signal=%d", context, pc_signal);
+    venus_pc_report_exports();
 }
 
 static void venus_pc_stop(void)

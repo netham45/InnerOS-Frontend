@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 static unsigned valid_samples;
+static unsigned exported_mutex;
 
 static void ps5log(const char *format, ...)
 {
@@ -22,6 +23,9 @@ static void ps5log(const char *format, ...)
     unsigned requests, valid;
     if (sscanf(line, "gpud venus pc window requests=%u valid=%u", &requests, &valid) == 2)
         valid_samples += valid;
+    if (!strncmp(line, "gpud venus pc export symbol=pthread_mutex_lock pc=",
+                 sizeof("gpud venus pc export symbol=pthread_mutex_lock pc=") - 1))
+        exported_mutex++;
 }
 
 uint64_t venus_mono_ns(void)
@@ -98,6 +102,7 @@ int main(void)
     assert(pthread_join(out_of_scope, NULL) == 0);
     venus_pc_stop();
     assert(valid_samples > 0);
+    assert(exported_mutex == 1);
     assert(blocked(SIGUSR1) && blocked(SIGUSR2) && blocked(diagnostic));
     assert(sigaction(diagnostic, NULL, &current) == 0 && current.sa_handler == SIG_DFL);
     assert(sigaction(SIGUSR1, NULL, &current) == 0 && current.sa_handler == unrelated);

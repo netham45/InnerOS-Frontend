@@ -155,6 +155,92 @@ static void test_descriptor_lanes(struct vkr_context *ctx, struct vkr_device *de
     assert(!vkr_context_get_object(ctx, 42));
 }
 
+static mtx_t *wire_mutex;
+static unsigned wire_calls;
+static VKAPI_ATTR void VKAPI_CALL fake_wire_update(
+    VkDevice dev, uint32_t writes, const VkWriteDescriptorSet *w,
+    uint32_t copies, const VkCopyDescriptorSet *c)
+{
+    assert(dev == native_device && writes == 1 && copies == 1);
+    assert(w->dstSet == (VkDescriptorSet)(uintptr_t)1000 && !w->pNext);
+    assert(w->descriptorCount == 1 && w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    assert(w->pBufferInfo->buffer == (VkBuffer)(uintptr_t)311);
+    assert(w->pBufferInfo->offset == 16 && w->pBufferInfo->range == 64);
+    assert(!c->pNext && c->srcSet == w->dstSet &&
+           c->dstSet == (VkDescriptorSet)(uintptr_t)1001 && c->descriptorCount == 1);
+    assert(mtx_trylock(wire_mutex) == thrd_success);
+    mtx_unlock(wire_mutex);
+    wire_calls++;
+}
+
+struct descriptor_wire {
+    uint8_t bytes[192];
+    size_t size;
+};
+
+static void put32(struct descriptor_wire *w, uint32_t v)
+{
+    assert(w->size + sizeof(v) <= sizeof(w->bytes));
+    memcpy(w->bytes + w->size, &v, sizeof(v));
+    w->size += sizeof(v);
+}
+
+static void put64(struct descriptor_wire *w, uint64_t v)
+{
+    assert(w->size + sizeof(v) <= sizeof(w->bytes));
+    memcpy(w->bytes + w->size, &v, sizeof(v));
+    w->size += sizeof(v);
+}
+
+static struct descriptor_wire descriptor_wire(uint64_t buffer_id)
+{
+    struct descriptor_wire w = {0};
+    put32(&w, VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT);
+    put32(&w, 0);
+    put64(&w, 513); /* device ID */
+    put32(&w, 1); put64(&w, 1); /* one VkWriteDescriptorSet */
+    put32(&w, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET); put64(&w, 0);
+    put64(&w, 1); put32(&w, 0); put32(&w, 0);
+    put32(&w, 1); put32(&w, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    put64(&w, 0); /* no image infos */
+    put64(&w, 1); put64(&w, buffer_id); put64(&w, 16); put64(&w, 64);
+    put64(&w, 0); /* no buffer views */
+    put32(&w, 1); put64(&w, 1); /* one VkCopyDescriptorSet */
+    put32(&w, VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET); put64(&w, 0);
+    put64(&w, 1); put32(&w, 0); put32(&w, 0);
+    put64(&w, 2); put32(&w, 0); put32(&w, 0); put32(&w, 1);
+    return w;
+}
+
+static void test_descriptor_wire(struct vkr_context *ctx, struct vkr_device *dev)
+{
+    struct vkr_buffer buffer = {
+        .base = { .id=514, .type=VK_OBJECT_TYPE_BUFFER, .handle.buffer=(VkBuffer)(uintptr_t)311 },
+    };
+    dev->base.id = 513;
+    vkr_context_add_object(ctx, &dev->base);
+    vkr_context_add_object(ctx, &buffer.base);
+    dev->proc_table.UpdateDescriptorSets = fake_wire_update;
+    wire_mutex = &ctx->object_mutex;
+    const struct descriptor_wire valid = descriptor_wire(514);
+    for (unsigned native = 0; native < 2; native++) {
+        ctx->decoder.native_descriptor_updates = native;
+        assert(vkr_context_submit_cmd(ctx, valid.bytes, valid.size));
+        assert(wire_calls == native + 1 && !ctx->decoder.objects_locked &&
+               !ctx->decoder.native_descriptors);
+    }
+    const struct descriptor_wire wrong_type = descriptor_wire(513);
+    assert(!vkr_context_submit_cmd(ctx, wrong_type.bytes, wrong_type.size));
+    assert(wire_calls == 2 && vkr_context_get_fatal(ctx));
+    assert(mtx_trylock(wire_mutex) == thrd_success);
+    mtx_unlock(wire_mutex);
+    atomic_store(&ctx->cs_fatal_error, false);
+    ctx->decoder.native_descriptor_updates = false;
+    dev->proc_table.UpdateDescriptorSets = fake_update;
+    assert(vkr_object_table_remove(&ctx->object_table, buffer.base.id, &buffer.base));
+    assert(vkr_object_table_remove(&ctx->object_table, dev->base.id, &dev->base));
+}
+
 int main(void)
 {
     struct vkr_context ctx = {0};
@@ -188,6 +274,7 @@ int main(void)
         assert(set && set->pool == &pool && set->device == &dev);
         assert(set->base.handle.descriptor_set == (VkDescriptorSet)(uintptr_t)(i + 1000));
     }
+    test_descriptor_wire(&ctx, &dev);
     reset_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     assert(reset(&ctx, &dev, &pool) == reset_result);
     assert(ctx.object_table.count == SETS);
@@ -226,6 +313,6 @@ int main(void)
     vkr_cs_decoder_fini(&ctx.decoder);
     mtx_destroy(&ctx.object_mutex);
     vkr_object_table_fini(&ctx.object_table, NULL);
-    puts("venus-descriptor-pool: publication, reset/cache, null rollback and timing passed");
+    puts("venus-descriptor-pool: wire translation, rejection, publication, reset/cache and timing passed");
     return 0;
 }
