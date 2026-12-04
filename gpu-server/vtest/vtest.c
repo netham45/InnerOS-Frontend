@@ -2713,9 +2713,14 @@ static void virgl_release_shared(struct client *c)
     }
 }
 
+static bool virgl_resource_in_native_use(const struct virgl_resource *res)
+{
+    return res->submit_owner || res->native_access;
+}
+
 static void virgl_wait_shared_use(struct virgl_resource *res, enum virgl_wait_lane lane)
 {
-    while (res && res->submit_owner)
+    while (res && virgl_resource_in_native_use(res))
         virgl_wait_for_native_access(&res->access_waiters, lane);
 }
 
@@ -4569,7 +4574,7 @@ int gpud_vtest_replay_staging_write(uint32_t id, uint64_t offset,
     struct virgl_resource *res = virgl_resources ?
         util_hash_table_get(virgl_resources, virgl_key(id)) : NULL;
     const uint64_t generation = res ? res->serial : 0;
-    while (res && res->serial == generation && res->submit_owner) {
+    while (res && res->serial == generation && virgl_resource_in_native_use(res)) {
         virgl_wait_for_native_access(&res->access_waiters, VIRGL_CTX0);
         res = util_hash_table_get(virgl_resources, virgl_key(id));
     }
@@ -4727,13 +4732,12 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
     if (ok) {
         c->virgl_native_dirty = true;
 #if PS5WL_GPUD_UNLOCKED_COMPILE
-        /* No other context can address this generation through a public
-         * name or an inherited binding. Keep the connection's real ref
-         * and reserve the generation until readback or upload returns. */
-        const bool private = !res->publicly_shared && !res->venus_import &&
+        /* Transfers have one explicit operand. The connection's attachment
+         * pins its generation until that native use returns. */
+        const bool lend = !res->external_alias && !res->retained_bindings &&
             !res->blob_size && !res->retiring && !res->backing_attached &&
             !res->backing_busy && !res->scanout_exports_inflight;
-        if (private) {
+        if (lend) {
             res->native_access = true;
             c->virgl_submitting = true;
             virgl_unlock_armed = true;
@@ -4743,7 +4747,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
             virgl_renderer_transfer_read_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1) :
             virgl_renderer_transfer_write_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1);
 #if PS5WL_GPUD_UNLOCKED_COMPILE
-        if (private) {
+        if (lend) {
             virgl_unlock_armed = false;
             c->virgl_submitting = false;
             virgl_signal_native_waiters(&c->virgl_submit_waiters);
@@ -5324,7 +5328,8 @@ static uint32_t virgl_backing_ready(const struct client *owner, const struct vir
 static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool storage)
 {
     struct virgl_resource *r = ref->resource;
-    if (r->submit_owner || r->backing_busy || (storage && r->scanout_exports_inflight))
+    if (virgl_resource_in_native_use(r) || r->backing_busy ||
+        (storage && r->scanout_exports_inflight))
         return VR_PROOF_PENDING;
 
     if (storage) {
@@ -5387,7 +5392,7 @@ static uint32_t virgl_retire_step(struct client *c)
     if (r->unproved_writer)
         return VR_PROOF_REFUSED;
     r->retiring = true;
-    if (r->submit_owner || r->backing_busy || r->scanout_exports_inflight)
+    if (virgl_resource_in_native_use(r) || r->backing_busy || r->scanout_exports_inflight)
         return VR_PROOF_PENDING;
     if (kind == VR_PROOF_OWNER)
         return r->references == 1 ? virgl_retire_ref(c, ref, true) : VR_PROOF_PENDING;

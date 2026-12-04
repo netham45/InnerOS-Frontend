@@ -107,8 +107,8 @@ binding after context detach, retains the existing dispatch envelope.
 +      native = vrend_native_begin(ctx);
 +#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
 +   if (native && transfer_mode == VIRGL_TRANSFER_FROM_HOST &&
-+       !strcmp(ctx->debug_name, "slow-native-private-readback")) {
-+      virgl_warn("synthetic guest private readback begin\n");
++       !strcmp(ctx->debug_name, "slow-native-readback")) {
++      virgl_warn("synthetic guest native readback begin\n");
 +      usleep(2000000);
 +   }
 +#endif
