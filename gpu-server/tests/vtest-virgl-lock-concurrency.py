@@ -13,6 +13,7 @@ A native-ready fence without queries can publish during held resource work.
 Only the reserved generation waits during native resource preparation.
 An unrelated framebuffer clear and readback pass a held GLSL translation.
 Independent drawing also passes readback; attach of that backing waits.
+The first deferred fence also survives a second context arriving during dispatch.
 """
 import array
 from concurrent.futures import ThreadPoolExecutor
@@ -95,14 +96,71 @@ def submit_timeline_point(sock, words=(0,)):
     return ident
 
 
-def submit_vertex_shader(sock):
-    text = b'VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nEND\n\x00'
+def create_shader(stage, text, handle=1):
+    text += b'\0'
     packed = text + b'\0' * (-len(text) % 4)
     words = struct.unpack(f'={len(packed) // 4}I', packed)
-    # CREATE_OBJECT(shader) with vertex stage, byte length and no streamout.
-    send(sock, 6, [1 | (4 << 8) | ((5 + len(words)) << 16),
-                   1, 0, len(text), 64, 0, *words])
+    # CREATE_OBJECT(shader) with byte length and no streamout/local memory.
+    return [1 | (4 << 8) | ((5 + len(words)) << 16), handle, stage, len(text), 64, 0, *words]
+
+
+def submit_vertex_shader(sock):
+    send(sock, 6, create_shader(0, b'VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nEND\n'))
     send(sock, 10)
+
+
+def compute_store_words(sock, target):
+    send(sock, CREATE_GLOBAL, [target, 0, 64, 1 << 14, 64, 1, 1, 1, 0, 0, 0])
+    if receive(sock, CREATE_GLOBAL, 1) != (0,):
+        raise RuntimeError('compute buffer allocation failed')
+    shader = create_shader(5, b'''COMP
+PROPERTY CS_FIXED_BLOCK_WIDTH 1
+PROPERTY CS_FIXED_BLOCK_HEIGHT 1
+PROPERTY CS_FIXED_BLOCK_DEPTH 1
+DCL BUFFER[0]
+IMM[0] UINT32 {0, 16909060, 0, 0}
+0: STORE BUFFER[0].x, IMM[0].xxxx, IMM[0].yyyy
+1: END
+''')
+    return [
+        *shader,
+        31 | (2 << 16), 1, 5,  # BIND_SHADER
+        34 | (5 << 16), 5, 0, 0, 64, target,  # SET_SHADER_BUFFERS
+        37 | (8 << 16), 1, 1, 1, 1, 1, 1, 0, 0,  # LAUNCH_GRID
+        36 | (1 << 16), (1 << 14) - 1,  # MEMORY_BARRIER, all consumers
+    ]
+
+
+def compute_store(sock, target):
+    return submit_timeline_point(sock, compute_store_words(sock, target))
+
+
+def check_first_context_transition(path, log, server):
+    with context(path, 'slow-native-dispatch-transition') as first:
+        words = compute_store_words(first, 8999)
+        points = []
+        for _ in range(2):
+            send(first, 19, [0, 0])  # SYNC_CREATE
+            sync, = receive(first, 19, 1)
+            points.append(sync)
+        point0 = 18 + len(words)
+        with os.fdopen(timeline_wait_fd(first, points[0]), 'rb', buffering=0) as older, \
+             os.fdopen(timeline_wait_fd(first, points[1]), 'rb', buffering=0) as newer:
+            # The first NOP fence defers because there is just one context;
+            # the second batch is in a native dispatch when a peer joins.
+            send(first, 24, [2, 1, 17, 1, point0, 1, 0, 0, 0,
+                             1, 18, len(words), point0 + 3, 1, 0, 0, 0,
+                             0, *words, points[0], 1, 0, points[1], 1, 0])
+            wait_for_marker(log, server, 'synthetic guest slow-native-dispatch-transition begin')
+            with context(path, 'first-peer', await_create=False) as peer:
+                if select.select([peer, older, newer], [], [], .2)[0]:
+                    raise RuntimeError('foreign context bound the active EGL dispatch owner')
+                receive(peer, 10, 0)
+                if not select.select([newer], [], [], 4)[0] or newer.read(1) != b'\x01':
+                    raise RuntimeError('a fence did not survive second-context publication')
+                if not select.select([older], [], [], 0)[0] or older.read(1) != b'\x01':
+                    raise RuntimeError('deferred predecessor fence did not retire')
+    print('PASS second-context publication did not bind an active deferred-fence owner')
 
 
 def clear_red_frame(sock, target):
@@ -114,6 +172,40 @@ def clear_red_frame(sock, target):
         1 | (8 << 8) | (5 << 16), target, target, 67, 0, 0,
         5 | (3 << 16), 1, 0, target,
         7 | (8 << 16), 1 << 2, 0x3f800000, 0, 0, 0x3f800000, 0, 0, 0,
+    ])
+
+
+def setup_triangle(sock, target, vertices):
+    for args in ([target, 2, 67, 2, 16, 16, 1, 1, 0, 0, 0],
+                 [vertices, 0, 64, 1 << 4, 48, 1, 1, 1, 0, 0, 0]):
+        send(sock, CREATE_GLOBAL, args)
+        if receive(sock, CREATE_GLOBAL, 1) != (0,):
+            raise RuntimeError('triangle resource allocation failed')
+    coords = struct.unpack('=12I', struct.pack('=12f', -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1))
+    send(sock, 6, [
+        *create_shader(0, b'VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nEND\n'),
+        *create_shader(1, b'FRAG\nDCL OUT[0], COLOR\nIMM[0] FLT32 {1, 0, 0, 1}\nMOV OUT[0], IMM[0]\nEND\n', handle=2),
+        31 | (2 << 16), 1, 0,  # vertex shader
+        31 | (2 << 16), 2, 1,  # fragment shader
+        1 | (1 << 8) | (11 << 16), 3, 0, 0, *((15 << 27,) * 8),  # full color mask
+        2 | (1 << 8) | (1 << 16), 3,  # BIND_OBJECT(blend)
+        1 | (5 << 8) | (5 << 16), 4, 0, 0, 0, 31,  # one RGBA32F vertex element
+        2 | (5 << 8) | (1 << 16), 4,
+        9 | (23 << 16), vertices, 0, 0, 0, 0, 0, 0, 0, 48, 1, 1, *coords,
+        6 | (3 << 16), 16, 0, vertices,
+        1 | (8 << 8) | (5 << 16), target, target, 67, 0, 0,
+        5 | (3 << 16), 1, 0, target,
+        4 | (7 << 16), 0, 0x41000000, 0x41000000, 0x3f000000,
+        0x41000000, 0x41000000, 0x3f000000,
+    ])
+    send(sock, 10)
+    receive(sock, 10, 0)
+
+
+def draw_red_frame(sock):
+    return submit_timeline_point(sock, [
+        7 | (8 << 16), 1 << 2, 0, 0, 0, 0, 0, 0, 0,  # clear black
+        8 | (12 << 16), 0, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0xffffffff, 0,
     ])
 
 
@@ -202,6 +294,7 @@ def main(executable):
                     time.sleep(.05)
                 else:
                     raise RuntimeError('vtest did not start')
+                check_first_context_transition(work / 'vtest', log, server)
                 with context(work / 'vtest', 'slow-fence-ctx10') as slow, \
                      context(work / 'vtest', 'independent-resource-ctx2') as other:
                     # Warm the native GL buffer path before timing the second
@@ -297,6 +390,36 @@ def main(executable):
                             raise RuntimeError('attachment did not resume after readback')
                         read_red_frame(joining, target)
                         print('PASS unrelated render during readback; same-resource attach saw the exact bytes')
+                    with context(work / 'vtest', 'slow-native-dispatch') as compute, \
+                         context(work / 'vtest', 'shared-compute-reader') as reader, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        frame = 9016
+                        setup_triangle(other, frame, 9017)
+                        with os.fdopen(timeline_wait_fd(other, draw_red_frame(other)), 'rb', buffering=0) as warm:
+                            if not select.select([warm], [], [], 5)[0] or warm.read(1) != b'\x01':
+                                raise RuntimeError('triangle setup did not complete')
+                        read_red_frame(other, frame)
+                        target = 9015
+                        job = pool.submit(compute_store, compute, target)
+                        wait_for_marker(log, server, 'synthetic guest slow-native-dispatch begin')
+                        send(reader, ATTACH_GLOBAL, [target])
+                        with os.fdopen(timeline_wait_fd(other, draw_red_frame(other)), 'rb', buffering=0) as independent:
+                            if not select.select([independent], [], [], 1)[0] or independent.read(1) != b'\x01':
+                                raise RuntimeError('unrelated rendering waited for compute dispatch')
+                        read_red_frame(other, frame)
+                        if job.done() or select.select([reader], [], [], 0)[0]:
+                            raise RuntimeError('dispatch completed or same-buffer attach overtook it')
+                        ident = job.result(timeout=5)
+                        if receive(reader, ATTACH_GLOBAL, 1) != (0,):
+                            raise RuntimeError('shared buffer attachment did not resume after dispatch')
+                        with os.fdopen(timeline_wait_fd(compute, ident), 'rb', buffering=0) as written:
+                            if not select.select([written], [], [], 5)[0] or written.read(1) != b'\x01':
+                                raise RuntimeError('compute output fence did not retire')
+                        send(reader, 4, [target, 0, 4, 0, 0, 0, 0, 4, 1, 1, 4])
+                        with reader.makefile('rb') as stream:
+                            if stream.read(4) != struct.pack('=I', 16909060):
+                                raise RuntimeError('a shared SSBO did not preserve compute output')
+                        print('PASS unrelated render during dispatch; same-buffer attach sees real compute output')
                     with context(work / 'vtest', 'slow-fence-ctx10') as retiring, \
                          context(work / 'vtest', 'slow-virgl-resource-envelope') as blocked, \
                          ThreadPoolExecutor(max_workers=1) as pool:
