@@ -182,6 +182,13 @@ jobs:
           path: ${{ runner.temp }}/frontend-release/
           if-no-files-found: error
 
+  package_zinkdiag:
+    needs: compositor
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'ci/zinkdiag-v0.1.66'
+    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/zinkdiag-v0.1.142
+    with:
+      zinkdiag_launcher_commit: 8b984ebf5cce02e154c4723347841388038c1c2c
+
   release:
     needs: compositor
     if: github.event_name == 'push' && github.ref_type == 'tag'
