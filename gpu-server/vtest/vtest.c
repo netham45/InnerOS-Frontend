@@ -2671,7 +2671,8 @@ static void zink_query_record(const char *event, const void *context, const void
     const unsigned op = !strcmp(event, "create") ? 1 : !strcmp(event, "begin") ? 2 :
                         !strcmp(event, "end") ? 3 : !strcmp(event, "destroy") ? 4 :
                         !strcmp(event, "free") ? 5 : !strcmp(event, "free-vkq") ? 6 :
-                        !strcmp(event, "assign") ? 7 : !strcmp(event, "prune") ? 8 : 0;
+                        !strcmp(event, "assign") ? 7 : !strcmp(event, "prune") ? 8 :
+                        !strcmp(event, "free-ref") ? 9 : 0;
     const uintptr_t fields[9] = { (uintptr_t)context, (uintptr_t)query, type, size, capacity,
                                   index, (uintptr_t)vkq, (uintptr_t)pool, refs };
     ps5wl_gpud_query_event(op, fields);
