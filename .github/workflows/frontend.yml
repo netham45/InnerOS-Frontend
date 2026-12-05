@@ -127,6 +127,11 @@ jobs:
           run_id: ${{ github.ref_name == 'ci/winefix-v0.1.65' && '47504941230' || inputs.winediag_core_run_id }}
           commit: ${{ github.ref_name == 'ci/winefix-v0.1.65' && 'bfb0c6a552161f58b1b00d8f0cbdbf6cb05b4d5d' || inputs.winediag_kernel_commit }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
+      - name: Verify final fix-candidate core seal
+        run: |
+          digest=e3c6836c628257d97960f4185399727653f932f6532cbc8cf46d6026bf7c56f9
+          printf '%s  %s\n' "$digest" build/core-release/lkl-core-ps5.blob | sha256sum --check --status
+          jq -e --arg digest "$digest" '.blob_sha256 == $digest' build/core-release/abi-seal.json >/dev/null
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
