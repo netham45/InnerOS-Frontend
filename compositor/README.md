@@ -381,21 +381,31 @@ With the default donation, BOOT gets 4928 MiB; `ram.mib` or the existing
 `PS5WL_LKL_RAM_MIB` can request less, within the BOOT recipe's bounds. The
 desktop RAM controls require the whole-GiB DMAP build; the small-donation and
 domain-0 bring-up profiles retain their compiled defaults. Flexible memory is
-still 1 GiB. `override_vram_size` is `ceil(1.5 * vram.mib)` (6144 MiB by
-default); it is a ceiling, not a direct-memory reservation. After RAM
-donation, RADV limits the sum of Venus's static heaps by the direct-pool
-capacity left for the title. It keeps the configured device-local target
-where it fits and reduces GTT before device-local; heap and memory type
-indices remain unchanged. Static sizes do not follow transient fragmentation.
+still capped by the title at 1 GiB. `override_vram_size` is
+`ceil(1.5 * vram.mib)` (6144 MiB by default), but it is not a
+direct-memory reservation: after RAM donation, RADV caps the sum of its
+advertised local and GTT heaps to the smaller of the direct pool remaining
+and 6144 MiB. It keeps the configured device-local target where it fits and
+reduces GTT first; heap and memory type indices remain unchanged. Static
+sizes do not follow transient fragmentation or limit allocations across
+separately created Vulkan devices. Actual direct allocations also include
+guest RAM, the Venus pool and VideoOut.
 
 `VK_EXT_memory_budget` adds the querying Vulkan instance's tracked allocations
 to its share of current headroom without exceeding the advertised heap sizes.
 The `host-memory: direct_largest_free` sample is the largest extent at 16 KiB
-alignment, not the sum of free bytes. An ordinary device-local BO can join
-separate direct extents into one GPU VA mapping when a contiguous allocation
-fails. Scanout requires a physical address and stays contiguous. The
-`radv/ps5: direct alloc` diagnostics give requested bytes, alignment,
-largest free aligned extent and the scatter result.
+alignment, not the sum of free bytes. `host-memory: direct_free_sample_bytes`
+walks at most 4096 free extents on the diagnostic worker; only
+`direct_free_sample_complete=1` is an exact sum. If incomplete, it is a lower
+bound, not evidence of exhaustion. `host-memory: guest_donated_bytes` and
+`flexible_free_bytes` distinguish physical guest RAM from the bounded flexible
+partition. RADV device totals also include shared/imported aliases, and
+`own-rss` counts virtual mappings; neither is a unique-physical-memory total.
+An ordinary device-local BO can join separate direct extents into one GPU VA
+mapping when a contiguous allocation fails. Scanout requires a physical
+address and stays contiguous. The `radv/ps5: direct alloc` diagnostics give
+requested bytes, alignment, largest free aligned extent and the scatter
+result.
 
 `native-cpu` logs the eight largest native thread-runtime deltas every 15
 seconds, including in-process gpud and the separate `lkl` kernel process.
