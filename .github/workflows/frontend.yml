@@ -86,7 +86,16 @@ jobs:
             'audio/**', 'common/ps5log/**', 'Makefile', '.github/workflows/frontend.yml') }}
       - name: Build SDK, wlroots, Mesa and PulseAudio
         if: steps.dependencies.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # The raw GitHub endpoint is rate-limited inside the build image.
+          # Fetch the pinned header through the authenticated API on the runner.
+          mkdir -p .cache/deps
+          gh api 'repos/torvalds/linux/contents/include/uapi/linux/input-event-codes.h?ref=bcf876870b95592b52519ed4aafcf9d95999bc9c' \
+            --jq .content | base64 -d > .cache/deps/linux-input-event-codes-5.8.h
+          printf '%s  %s\n' 0fd497dfd9c6d2c20546dc6a9b1a1ac8ffa67d161a43b7f7c48504c83a5b7d46 \
+            .cache/deps/linux-input-event-codes-5.8.h | sha256sum --check --status
           make deps-ps5
           env/run deps/mesa/build.sh tools
           env/run deps/mesa/build.sh ps5
