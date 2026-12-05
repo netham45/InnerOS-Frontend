@@ -7,13 +7,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'deps'))
+from sources import fetch
+
 BUILD = ROOT / 'build/ps5'
 PREFIX = BUILD / 'sysroot'
-CACHE = ROOT / '.cache/deps'
 LOCK = json.loads((ROOT / 'deps/versions.lock.json').read_text())
 PINS = {item['name']: item for item in LOCK['dependencies']}
 JOBS = os.environ.get('JOBS', str(min(os.cpu_count() or 1, 12)))
@@ -28,26 +30,9 @@ def run(args, cwd=None):
     subprocess.run(list(map(str, args)), cwd=cwd, env=ENV, check=True)
 
 
-def download(name):
-    pin = PINS[name]
-    CACHE.mkdir(parents=True, exist_ok=True)
-    archive = CACHE / pin['archive']
-    if not archive.exists():
-        temporary = archive.with_suffix(archive.suffix + '.partial')
-        with urllib.request.urlopen(pin['url'], timeout=120) as response:
-            with temporary.open('wb') as output:
-                shutil.copyfileobj(response, output)
-        temporary.replace(archive)
-    actual = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if actual != pin['sha256']:
-        raise RuntimeError(f'{archive}: SHA256 {actual}, expected {pin["sha256"]}')
-    print(f'{name}: verified SHA256 {actual}', flush=True)
-    return archive
-
-
 def source(name):
     pin = PINS[name]
-    archive = download(name)
+    archive = fetch(pin)
     patches = sorted((ROOT / 'deps/ps5/patches' / name).glob('*.patch'))
     identity = hashlib.sha256(archive.read_bytes() + b''.join(p.read_bytes() for p in patches)).hexdigest()
     destination = BUILD / 'sources' / name
@@ -117,7 +102,7 @@ def compat():
 
 
 def input_codes():
-    header = download('linux-input-event-codes')
+    header = fetch(PINS['linux-input-event-codes'])
     target = PREFIX / 'include/linux'
     target.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(header, target / 'input-event-codes.h')

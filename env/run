@@ -14,24 +14,27 @@ config = json.loads(lock.read_text())
 print(config['image'])
 print(config['base_image'])
 print(config['llvm_version'])
-print(config['spirv_translator']['version'])
-print(config['spirv_translator']['sha256'])
 print(hashlib.sha256(lock.read_bytes() + pathlib.Path(sys.argv[2]).read_bytes()).hexdigest())
 PY
 )
-[[ ${#config[@]} == 6 ]] || exit 1
+[[ ${#config[@]} == 4 ]] || exit 1
 image=${config[0]}
 scratch="$repo/.cache/tmp"
 mkdir -p "$repo/.cache/home" "$scratch"
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch" BUILDAH_TMPDIR="$scratch"
 label=$(podman image inspect "$image" --format '{{index .Labels "org.ps5wl.environment"}}' 2>/dev/null || true)
-if [[ $label != "${config[5]}" ]]; then
+if [[ $label != "${config[3]}" ]]; then
+    sources=$(python3 "$repo/deps/sources.py" --paths llvm_archive_key spirv_translator spirv_headers)
+    readarray -t archives <<< "$sources"
+    [[ ${#archives[@]} == 3 ]]
     install -d -m 1777 "$scratch/image-build"
     podman build --network=host --volume "$scratch/image-build:/tmp" --build-arg "BASE_IMAGE=${config[1]}" \
+        --volume "$repo/.cache/deps:/sources:ro" \
         --build-arg "LLVM_VERSION=${config[2]}" \
-        --build-arg "SPIRV_TRANSLATOR_VERSION=${config[3]}" \
-        --build-arg "SPIRV_TRANSLATOR_SHA256=${config[4]}" \
-        --label "org.ps5wl.environment=${config[5]}" \
+        --build-arg "LLVM_KEY_FILE=${archives[0]##*/}" \
+        --build-arg "SPIRV_TRANSLATOR_ARCHIVE=${archives[1]##*/}" \
+        --build-arg "SPIRV_HEADERS_ARCHIVE=${archives[2]##*/}" \
+        --label "org.ps5wl.environment=${config[3]}" \
         --tag "$image" --file "$repo/env/Containerfile" "$repo/env"
 fi
 image_digest=$(podman image inspect "$image" --format '{{.Digest}}')
@@ -43,7 +46,7 @@ args=(run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
       --env "HOME=$repo/.cache/home" --env "XDG_CACHE_HOME=$repo/.cache"
       --env TMPDIR --env TMP --env TEMP --env PS5WL_BUILD_ENV=1
       --env "PS5WL_ENV_IMAGE_DIGEST=$image_digest"
-      --env "PS5WL_ENV_LOCK_SHA256=${config[5]}"
+      --env "PS5WL_ENV_LOCK_SHA256=${config[3]}"
       --env "PS5_PAYLOAD_SDK=${PS5_PAYLOAD_SDK:-$repo/.sdk}"
       --env "PS5_HOST=${PS5_HOST:-192.168.3.211}"
       --env "PLDMGR_PORT=${PLDMGR_PORT:-8084}")

@@ -8,12 +8,12 @@ source "$repo/toolchain/env.sh"
 readarray -t pin < <(python3 - "$repo/toolchain/sdk.lock.json" <<'PY'
 import json, sys
 pin = json.load(open(sys.argv[1]))
-for key in ('name', 'tag', 'url', 'sha256'):
+for key in ('name', 'tag', 'sha256'):
     print(pin[key])
 PY
 )
-[[ ${#pin[@]} == 4 ]] || exit 1
-name=${pin[0]}; tag=${pin[1]}; url=${pin[2]}; checksum=${pin[3]}
+[[ ${#pin[@]} == 3 ]] || exit 1
+name=${pin[0]}; tag=${pin[1]}; checksum=${pin[2]}
 sdk=$(realpath -m -- "$PS5_PAYLOAD_SDK")
 case "$sdk" in
     "$repo"/*) ;;
@@ -24,15 +24,7 @@ mkdir -p "$cache"
 # Serialize installation when several build entry points request the SDK.
 exec 9>"$cache/sdk-install.lock"
 flock 9
-archive="$cache/$name-$tag.zip"
-if [[ ! -f $archive ]]; then
-    curl --fail --location --retry 3 "$url" --output "$archive.part"
-    mv -- "$archive.part" "$archive"
-fi
-printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status || {
-    echo "SDK checksum mismatch: $archive (remove it and retry)" >&2
-    exit 1
-}
+archive=$(python3 "$repo/deps/sources.py" --paths sdk)
 echo "SDK $tag SHA256 verified: $checksum"
 if [[ -f $sdk/.ps5wl-sdk-sha256 && $(<"$sdk/.ps5wl-sdk-sha256") == "$checksum" ]]; then
     for file in bin/prospero-clang bin/prospero-clang++ toolchain/prospero.ini \

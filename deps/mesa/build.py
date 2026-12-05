@@ -8,12 +8,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'deps'))
+from sources import fetch as fetch_archive
+
 BASE = ROOT / 'build/mesa'
-CACHE = ROOT / '.cache/deps'
 PINS = {p['name']: p for p in json.loads((ROOT / 'deps/versions.lock.json').read_text())['dependencies']}
 JOBS = os.environ.get('JOBS', str(min(os.cpu_count() or 1, 12)))
 
@@ -24,18 +26,7 @@ def run(args, env=None, cwd=None):
 
 
 def fetch(name):
-    pin = PINS[name]
-    CACHE.mkdir(parents=True, exist_ok=True)
-    archive = CACHE / pin['archive']
-    if not archive.exists():
-        temporary = archive.with_suffix(archive.suffix + '.partial')
-        with urllib.request.urlopen(pin['url'], timeout=120) as response, temporary.open('wb') as output:
-            shutil.copyfileobj(response, output)
-        temporary.replace(archive)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if digest != pin['sha256']:
-        raise RuntimeError(f'{archive}: SHA256 {digest}, expected {pin["sha256"]}')
-    return archive
+    return fetch_archive(PINS[name])
 
 
 def source(name):

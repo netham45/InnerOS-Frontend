@@ -30,6 +30,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends podman uidmap
+      - uses: ./.github/actions/dependency-sources
+        with:
+          profile: host-ci
       - name: Build host compositor dependencies
         run: make deps-host pulse-host
       - uses: ./.github/actions/core-release
