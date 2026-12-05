@@ -58,7 +58,7 @@
 +#include "radv_ps5_direct_budget.h"
  
  #include <assert.h>
-@@ -619,9 +620,99 @@ radv_ps5_map_gpu_piece(void *base, uint64_t offset, uint64_t bytes, int64_t physical)
+@@ -619,9 +620,98 @@ radv_ps5_map_gpu_piece(void *base, uint64_t offset, uint64_t bytes, int64_t physical)
     return radv_ps5_map_direct_piece(base, offset, bytes, physical, RADV_PS5_PROTECTION);
  }
  
