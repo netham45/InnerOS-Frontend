@@ -8,10 +8,13 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'deps'))
+from sources import fetch
+
 JOBS = os.environ.get('JOBS', '8')
 
 
@@ -38,8 +41,6 @@ def main():
         parser.error('PS5WL_PROFILE=1 requires the ps5 target')
     base = ROOT / 'build' / args.target
     prefix = base / ('pulse-sanitize/sysroot' if args.sanitize else 'sysroot')
-    cache = ROOT / '.cache/deps'
-    cache.mkdir(parents=True, exist_ok=True)
     prefix.mkdir(parents=True, exist_ok=True)
     pins = {p['name']: p for p in json.loads((ROOT / 'deps/versions.lock.json').read_text())['dependencies']}
     os.environ.update(PKG_CONFIG_PATH='', PKG_CONFIG_LIBDIR=str(prefix / 'lib/pkgconfig'),
@@ -55,11 +56,7 @@ def main():
 
     def source(name):
         pin = pins[name]
-        archive = cache / pin['archive']
-        if not archive.exists():
-            urllib.request.urlretrieve(pin['url'], archive)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != pin['sha256']:
-            raise SystemExit('SHA256 mismatch: ' + str(archive))
+        archive = fetch(pin)
         dest = base / 'sources' / pin['source_dir']
         if not dest.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)

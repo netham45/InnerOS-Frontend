@@ -8,10 +8,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'deps'))
+from sources import fetch
+
 BASE = ROOT / 'build/gpu-server'
 PINS = {p['name']: p for p in json.loads((ROOT / 'deps/versions.lock.json').read_text())['dependencies']}
 JOBS = os.environ.get('JOBS', str(min(os.cpu_count() or 1, 12)))
@@ -24,13 +27,7 @@ def run(args, env=None, cwd=None):
 
 def source(name):
     pin = PINS[name]
-    cache = ROOT / '.cache/deps' / pin['archive']
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    if not cache.exists():
-        with urllib.request.urlopen(pin['url'], timeout=120) as response, cache.open('wb') as output:
-            shutil.copyfileobj(response, output)
-    if hashlib.sha256(cache.read_bytes()).hexdigest() != pin['sha256']:
-        raise RuntimeError(f'{cache}: checksum mismatch')
+    cache = fetch(pin)
     dest = BASE / 'sources' / pin['source_dir']
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)

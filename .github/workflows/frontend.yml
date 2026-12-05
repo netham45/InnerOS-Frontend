@@ -25,7 +25,6 @@ env:
   # dependencies in one workspace; cache only for that same absolute path.
   DEPS_CACHE_PATHS: |
     .sdk
-    .cache/deps
     build/host/sysroot
     build/host/sources
     build/ps5/sysroot
@@ -66,6 +65,9 @@ jobs:
           scratch="$GITHUB_WORKSPACE/.cache/tmp"
           mkdir -p "$scratch"
           printf '%s\n' "TMPDIR=$scratch" "TMP=$scratch" "TEMP=$scratch" "BUILDAH_TMPDIR=$scratch" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/dependency-sources
+        with:
+          profile: ps5-ci
       - name: Restore pinned dependency builds
         id: dependencies
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
