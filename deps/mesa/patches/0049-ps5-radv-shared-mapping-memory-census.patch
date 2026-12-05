@@ -1,0 +1,50 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -82,6 +82,8 @@ struct radv_ps5_winsys {
+    struct radv_ps5_queue *queue;
+ 
+    uint64_t allocated_vram;
+    uint64_t allocated_gtt;
++   /* Included in VRAM/GTT heap totals, but backed by SHM, not Direct. */
++   uint64_t shared_map_bytes;
+    uint64_t live_bos;
+    /* Live bytes by kind: 32-bit window (shader arenas, descriptors), GPU-only (images), CPU-visible; allocations made. */
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -119,5 +119,7 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+    }
+ 
+    p_atomic_inc(&ws->live_bos);
++   if (bo->memory.shared)
++      p_atomic_add(&ws->shared_map_bytes, bo->memory.bytes);
+    p_atomic_inc(&ws->allocs_total);
+    p_atomic_add(window32 ? &ws->bytes_32bit : (flags & RADEON_FLAG_NO_CPU_ACCESS) ? &ws->bytes_gpu_only : &ws->bytes_cpu,
+@@ -232,5 +234,7 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
+       return;
+    }
+    p_atomic_dec(&ws->live_bos);
++   if (bo->memory.shared)
++      p_atomic_add(&ws->shared_map_bytes, -(int64_t)bo->memory.bytes);
+    p_atomic_add((bo->flags & RADEON_FLAG_32BIT) ? &ws->bytes_32bit
+                 : (bo->flags & RADEON_FLAG_NO_CPU_ACCESS) ? &ws->bytes_gpu_only : &ws->bytes_cpu,
+@@ -348,5 +352,6 @@ radv_ps5_buffer_from_fd(struct radeon_winsys *rws, int fd, unsigned priority, st
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
+    p_atomic_inc(&ws->live_bos);
++   p_atomic_add(&ws->shared_map_bytes, bo->memory.bytes);
+    p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
+    if (alloc_size)
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -601,9 +601,10 @@ ps5wl_radv_memory_by_device(char *out, size_t size)
+       count++;
+       if (used + 1 >= size)
+          continue;
+-      const int n = snprintf(out + used, size - used, "%sdev%u[age=%llus] vram=%lluM gtt=%lluM bos=%llu win32=%lluM gpuonly=%lluM cpu=%lluM allocs=%llu", used ? " | " : "", i,
++      const int n = snprintf(out + used, size - used, "%sdev%u[age=%llus] vram=%lluM gtt=%lluM shm_map=%lluM bos=%llu win32=%lluM gpuonly=%lluM cpu=%lluM allocs=%llu", used ? " | " : "", i,
+                              (unsigned long long)((now_ms - ws->created_ms) / 1000),
+                              (unsigned long long)(p_atomic_read(&ws->allocated_vram) >> 20),
+                              (unsigned long long)(p_atomic_read(&ws->allocated_gtt) >> 20),
++                             (unsigned long long)(p_atomic_read(&ws->shared_map_bytes) >> 20),
+                              (unsigned long long)p_atomic_read(&ws->live_bos),
+                              (unsigned long long)(p_atomic_read(&ws->bytes_32bit) >> 20),

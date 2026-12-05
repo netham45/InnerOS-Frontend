@@ -1357,7 +1357,7 @@ static int guest_diag_completed(int fd, uint32_t mask, void *data) {
  * diagnostics worker, never from the Wayland loop or a GPU worker. VM map
  * spans are virtual; resident pages and RSS are distinct measurements. */
 #define HOST_MEMORY_MAP_MAX (32u * 1024u * 1024u)
-#define HOST_MEMORY_REGIONS_MAX 12288u
+#define HOST_MEMORY_REGIONS_MAX 32768u
 struct host_memory_region {
 	uint64_t start, span, resident;
 	int type;
@@ -1441,6 +1441,11 @@ static void host_memory_sample(void) {
 		wlr_log(WLR_INFO, "host-memory: venus_direct_bytes=%llu registrations=%u mapped=%u",
 				(unsigned long long)bo.pool_bytes, bo.npools, bo.nslots);
 #endif
+	size_t flexible_free = 0;
+	extern int sceKernelAvailableFlexibleMemorySize(size_t *);
+	const int flexible_rc = sceKernelAvailableFlexibleMemorySize(&flexible_free);
+	wlr_log(WLR_INFO, "host-memory: guest_donated_bytes=%llu flexible_free_bytes=%zu flexible_query_rc=0x%x",
+			(unsigned long long)ps5wl_donated_mib << 20, flexible_free, flexible_rc);
 	const int64_t pool = sceKernelGetDirectMemorySize();
 	int64_t physical = -1;
 	size_t largest = 0;
