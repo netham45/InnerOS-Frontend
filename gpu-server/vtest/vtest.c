@@ -2628,6 +2628,11 @@ void ps5wl_gpud_query_dump_emergency(void)
 {
     uint64_t end = atomic_load_explicit(&gpud_query_flight_next, memory_order_acquire);
     uint64_t start = end > GPUD_QUERY_FLIGHT_COUNT ? end - GPUD_QUERY_FLIGHT_COUNT + 1 : 1;
+    /* The flight recorder has only sixteen 4-KiB fatal slots. Pack sixteen
+     * records per emergency write: eight slots preserve the entire tail and
+     * leave the other eight for the fatal register line and fault collector. */
+    char text[16 * 216], *at = text;
+    unsigned records = 0;
     for (uint64_t sequence = start; sequence <= end; ++sequence) {
         const struct gpud_query_flight_entry *entry = &gpud_query_flight[sequence % GPUD_QUERY_FLIGHT_COUNT];
         if (atomic_load_explicit(&entry->committed, memory_order_acquire) != sequence)
@@ -2637,7 +2642,6 @@ void ps5wl_gpud_query_dump_emergency(void)
             fields[i] = atomic_load_explicit(&entry->fields[i], memory_order_relaxed);
         if (atomic_load_explicit(&entry->committed, memory_order_acquire) != sequence)
             continue;
-        char text[260], *at = text;
         const char *prefix = "gpud query-flight seq=";
         while (*prefix) *at++ = *prefix++;
         at = gpud_query_hex(at, sequence);
@@ -2646,8 +2650,14 @@ void ps5wl_gpud_query_dump_emergency(void)
             at = gpud_query_hex(at, fields[i]);
         }
         *at++ = '\n';
-        ps5log_emergency_write(text, (size_t)(at - text));
+        if (++records == 16) {
+            ps5log_emergency_write(text, (size_t)(at - text));
+            at = text;
+            records = 0;
+        }
     }
+    if (records)
+        ps5log_emergency_write(text, (size_t)(at - text));
 }
 #endif
 #if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
