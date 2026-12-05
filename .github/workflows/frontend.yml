@@ -95,6 +95,13 @@ jobs:
         with:
           tag: ${{ github.ref_name == 'ci/zinkdiag-v0.1.66' && 'v0.1.71' || inputs.core_tag || env.CORE_TAG }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
+      - name: Verify diagnostic v0.1.71 core seal
+        if: github.ref_name == 'ci/zinkdiag-v0.1.66'
+        run: |
+          digest=6c16048c5c367d0b539f7c8f6c7ec1429bf7cf1330ef9253a8b496448f04636d
+          printf '%s  %s\n' "$digest" build/core-release/lkl-core-ps5.blob | sha256sum --check --status
+          jq -e --arg digest "$digest" '.blob_sha256 == $digest' build/core-release/abi-seal.json >/dev/null
+          jq -e '.commit == "fdac8fcdf6345950a20c613a96e0f71f5613f02d"' build/core-release/core.manifest.json >/dev/null
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
