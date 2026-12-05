@@ -186,7 +186,7 @@ jobs:
   package_memtest:
     needs: compositor
     if: github.event_name == 'workflow_dispatch' && inputs.memtest_launcher_commit != ''
-    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/memtest-v0.1.140
+    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/memtest2-v0.1.140
     with:
       memtest_launcher_commit: ${{ inputs.memtest_launcher_commit }}
 
