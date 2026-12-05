@@ -2594,6 +2594,82 @@ static struct virgl_renderer_callbacks virgl_callbacks = {
     .write_fence = virgl_write_fence,
     .write_context_fence = virgl_write_context_fence,
 };
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+/* The in-memory tail is dumped through the emergency flight slot on a fatal
+ * signal. The ordinary logger's asynchronous flight queue alone cannot
+ * guarantee that the last query record reached disk before process exit. */
+#define GPUD_QUERY_FLIGHT_COUNT 128u
+static struct gpud_query_flight_entry {
+    _Atomic uint64_t committed;
+    _Atomic uintptr_t fields[10];
+} gpud_query_flight[GPUD_QUERY_FLIGHT_COUNT];
+static _Atomic uint64_t gpud_query_flight_next;
+
+void ps5wl_gpud_query_event(unsigned op, const uintptr_t fields[9])
+{
+    uint64_t sequence = atomic_fetch_add_explicit(&gpud_query_flight_next, 1, memory_order_relaxed) + 1;
+    struct gpud_query_flight_entry *entry = &gpud_query_flight[sequence % GPUD_QUERY_FLIGHT_COUNT];
+    atomic_store_explicit(&entry->committed, 0, memory_order_relaxed);
+    atomic_store_explicit(&entry->fields[0], op, memory_order_relaxed);
+    for (unsigned i = 0; i < 9; ++i)
+        atomic_store_explicit(&entry->fields[i + 1], fields[i], memory_order_relaxed);
+    atomic_store_explicit(&entry->committed, sequence, memory_order_release);
+}
+
+static char *gpud_query_hex(char *out, uintptr_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (int shift = sizeof(value) * 8 - 4; shift >= 0; shift -= 4)
+        *out++ = digits[(value >> shift) & 15];
+    return out;
+}
+
+void ps5wl_gpud_query_dump_emergency(void)
+{
+    uint64_t end = atomic_load_explicit(&gpud_query_flight_next, memory_order_acquire);
+    uint64_t start = end > GPUD_QUERY_FLIGHT_COUNT ? end - GPUD_QUERY_FLIGHT_COUNT + 1 : 1;
+    for (uint64_t sequence = start; sequence <= end; ++sequence) {
+        const struct gpud_query_flight_entry *entry = &gpud_query_flight[sequence % GPUD_QUERY_FLIGHT_COUNT];
+        if (atomic_load_explicit(&entry->committed, memory_order_acquire) != sequence)
+            continue;
+        uintptr_t fields[10];
+        for (unsigned i = 0; i < 10; ++i)
+            fields[i] = atomic_load_explicit(&entry->fields[i], memory_order_relaxed);
+        if (atomic_load_explicit(&entry->committed, memory_order_acquire) != sequence)
+            continue;
+        char text[260], *at = text;
+        const char *prefix = "gpud query-flight seq=";
+        while (*prefix) *at++ = *prefix++;
+        at = gpud_query_hex(at, sequence);
+        for (unsigned i = 0; i < 10; ++i) {
+            *at++ = ' ';
+            at = gpud_query_hex(at, fields[i]);
+        }
+        *at++ = '\n';
+        ps5log_emergency_write(text, (size_t)(at - text));
+    }
+}
+#endif
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+/* The native Mesa hook is installed after the GL driver is loaded. The
+ * query object address and owner thread join these records to vrend's guest
+ * context/subcontext/handle records in the persistent flight log. */
+static void zink_query_record(const char *event, const void *context, const void *query,
+                              unsigned type, unsigned size, unsigned capacity, unsigned index,
+                              const void *vkq, const void *pool, unsigned refs)
+{
+    const unsigned op = !strcmp(event, "create") ? 1 : !strcmp(event, "begin") ? 2 :
+                        !strcmp(event, "end") ? 3 : !strcmp(event, "destroy") ? 4 :
+                        !strcmp(event, "free") ? 5 : !strcmp(event, "free-vkq") ? 6 :
+                        !strcmp(event, "assign") ? 7 : !strcmp(event, "prune") ? 8 : 0;
+    const uintptr_t fields[9] = { (uintptr_t)context, (uintptr_t)query, type, size, capacity,
+                                  index, (uintptr_t)vkq, (uintptr_t)pool, refs };
+    ps5wl_gpud_query_event(op, fields);
+    ps5log("gpud zink-query %s ctx=%p query=%p type=%u starts=%u/%u index=%u vkq=%p pool=%p refs=%u thread=%p",
+           event, context, query, type, size, capacity, index, vkq, pool, refs,
+           (void *)(uintptr_t)pthread_self());
+}
+#endif
 
 /* Current-context bookkeeping is thread local. Remaining users of ctx0
  * bind it only inside this lease and unbind before handing it to a peer. */
@@ -3089,6 +3165,16 @@ static bool virgl_initialize(void)
                     zink_profile_submit = dlsym(RTLD_DEFAULT, "ps5wl_zink_submit_trace");
                     if (!zink_profile_submit)
                         ps5log("gpud submit-trace: Zink spans unavailable; libgallium lacks ps5wl_zink_submit_trace");
+#endif
+#ifdef PS5WL_PS5
+                    void (*record_queries)(void (*)(const char *, const void *, const void *,
+                                                      unsigned, unsigned, unsigned, unsigned,
+                                                      const void *, const void *, unsigned)) =
+                        dlsym(RTLD_DEFAULT, "ps5wl_zink_query_trace");
+                    if (record_queries)
+                        record_queries(zink_query_record);
+                    else
+                        ps5log("gpud Zink query flight hook unavailable");
 #endif
 #ifdef PS5WL_GPU_TIMELINE
                     void (*trace_vk)(uint64_t (*)(void), void (*)(uint64_t, const char *)) =
