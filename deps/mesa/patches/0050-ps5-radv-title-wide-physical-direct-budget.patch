@@ -1,0 +1,249 @@
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_direct_budget.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_DIRECT_BUDGET_H
++#define RADV_PS5_DIRECT_BUDGET_H
++
++#include "radv_ps5_heap_budget.h"
++
++/* All RADV instances use the same physical title pool. Keep non-RADV Direct
++ * allocations (VideoOut, guest-facing devices) and modest free headroom out
++ * of the allocation ceiling; Venus Direct BOs are RADV-owned and charged here. */
++#define RADV_PS5_OTHER_DIRECT_BYTES (UINT64_C(512) << 20)
++
++static inline uint64_t
++radv_ps5_direct_budget_bytes(uint64_t pool, uint64_t donated)
++{
++   const uint64_t remaining = pool - radv_ps5_heap_min(pool, donated);
++   const uint64_t available = remaining - radv_ps5_heap_min(remaining, RADV_PS5_OTHER_DIRECT_BYTES);
++   return radv_ps5_heap_min(available, RADV_PS5_TITLE_GPU_BYTES);
++}
++
++static inline bool
++radv_ps5_direct_budget_admits(uint64_t live, uint64_t bytes, uint64_t capacity)
++{
++   return bytes <= capacity && live <= capacity - bytes;
++}
++
++#endif
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -80,5 +80,9 @@ bool radv_ps5_window_replayable(void);
+  * without running it. */
+ bool radv_ps5_platform_runs_gpu(void);
+ 
++/* Called after native RAM donation/return; Direct BO reservations across all
++ * VkDevices are accounted in one winsys-physical allocator, not per heap. */
++void radv_ps5_direct_budget_set_donated(uint64_t bytes);
++
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -80,4 +80,7 @@ ps5wl_radv_memory_donated(uint64_t bytes)
+ {
+    p_atomic_set(&radv_ps5_donated_bytes, bytes);
++#if defined(__PROSPERO__)
++   radv_ps5_direct_budget_set_donated(bytes);
++#endif
+ }
+ #endif
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -6,5 +6,6 @@
+ 
+ #include "radv_ps5_platform.h"
+ #include "radv_ps5_direct_ranges.h"
++#include "radv_ps5_direct_budget.h"
+ 
+ #include <assert.h>
+@@ -619,9 +620,97 @@ radv_ps5_map_gpu_piece(void *base, uint64_t offset, uint64_t bytes, int64_t physical)
+    return radv_ps5_map_direct_piece(base, offset, bytes, physical, RADV_PS5_PROTECTION);
+ }
+ 
++/* This is a physical allocation ledger, not the per-device Vulkan memory
++ * budget: aliases, imports, and an extra CPU map never reserve twice. Keep
++ * reservations while SDK allocation is in flight, without holding a mutex
++ * across kernel calls. A failed native release retains its charge. */
++static simple_mtx_t direct_budget_lock = SIMPLE_MTX_INITIALIZER;
++static uint64_t direct_budget_live, direct_budget_donated, direct_budget_denied;
++
++void
++radv_ps5_direct_budget_set_donated(uint64_t bytes)
++{
++   simple_mtx_lock(&direct_budget_lock);
++   direct_budget_donated = bytes;
++   simple_mtx_unlock(&direct_budget_lock);
++}
++
++static bool
++radv_ps5_direct_budget_reserve(uint64_t bytes)
++{
++   const uint64_t pool = radv_ps5_memory_pool_bytes();
++   bool accepted = false;
++   simple_mtx_lock(&direct_budget_lock);
++   const uint64_t capacity = radv_ps5_direct_budget_bytes(pool, direct_budget_donated);
++   if (radv_ps5_direct_budget_admits(direct_budget_live, bytes, capacity)) {
++      direct_budget_live += bytes;
++      accepted = true;
++   } else {
++      direct_budget_denied++;
++   }
++   simple_mtx_unlock(&direct_budget_lock);
++   return accepted;
++}
++
++static void
++radv_ps5_direct_budget_return(uint64_t bytes)
++{
++   simple_mtx_lock(&direct_budget_lock);
++   assert(bytes <= direct_budget_live);
++   direct_budget_live -= bytes;
++   simple_mtx_unlock(&direct_budget_lock);
++}
++
++static int32_t
++radv_ps5_direct_allocate(int64_t start, int64_t end, size_t bytes, size_t alignment,
++                         int memory_type, int64_t *physical)
++{
++   if (bytes > SIZE_MAX - (RADV_PS5_PAGE_BYTES - 1))
++      return -1;
++   const uint64_t charged = align64(bytes, RADV_PS5_PAGE_BYTES);
++   if (!radv_ps5_direct_budget_reserve(charged))
++      return -1;
++   const int32_t rc = sceKernelAllocateDirectMemory(start, end, bytes, alignment, memory_type, physical);
++   if (rc != 0)
++      radv_ps5_direct_budget_return(charged);
++   return rc;
++}
++
++static int32_t
++radv_ps5_direct_release(int64_t physical, size_t bytes)
++{
++   const int32_t rc = sceKernelReleaseDirectMemory(physical, bytes);
++   if (rc == 0)
++      radv_ps5_direct_budget_return(align64(bytes, RADV_PS5_PAGE_BYTES));
++   return rc;
++}
++
++/* Telemetry includes in-flight allocations and physically retained BOs. */
++__attribute__((visibility("default"))) uint64_t ps5wl_radv_direct_owned_bytes(void);
++
++uint64_t
++ps5wl_radv_direct_owned_bytes(void)
++{
++   simple_mtx_lock(&direct_budget_lock);
++   const uint64_t bytes = direct_budget_live;
++   simple_mtx_unlock(&direct_budget_lock);
++   return bytes;
++}
++
++__attribute__((visibility("default"))) uint64_t ps5wl_radv_direct_budget_denied_calls(void);
++
++uint64_t
++ps5wl_radv_direct_budget_denied_calls(void)
++{
++   simple_mtx_lock(&direct_budget_lock);
++   const uint64_t denied = direct_budget_denied;
++   simple_mtx_unlock(&direct_budget_lock);
++   return denied;
++}
++
+ static void
+ radv_ps5_release_pieces(const struct radv_ps5_direct_piece *pieces, unsigned count)
+ {
+    for (unsigned i = 0; i < count; i++)
+-      sceKernelReleaseDirectMemory(pieces[i].physical, pieces[i].bytes);
++      radv_ps5_direct_release(pieces[i].physical, pieces[i].bytes);
+ }
+@@ -637 +716 @@ radv_ps5_claim_direct_extent(UNUSED void *data, const struct radv_ps5_direct_piece *extent, uint64_t bytes,
+-   if (sceKernelAllocateDirectMemory(extent->physical, extent->physical + extent->bytes, bytes,
++   if (radv_ps5_direct_allocate(extent->physical, extent->physical + extent->bytes, bytes,
+@@ -691,5 +770,5 @@ radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool
+    int64_t physical = -1;
+    const uint64_t alloc_started = os_time_get_nano();
+    const uint64_t pool = radv_ps5_memory_pool_bytes();
+-   const int32_t allocated = sceKernelAllocateDirectMemory(0, pool, bytes, alignment,
++   const int32_t allocated = radv_ps5_direct_allocate(0, pool, bytes, alignment,
+                                                            RADV_PS5_DIRECT_TYPE, &physical);
+@@ -752,5 +831,5 @@ radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool
+       if (result == 0 && address != NULL)
+          sceKernelMunmap(address, bytes);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+-      sceKernelReleaseDirectMemory(physical, bytes);
++      radv_ps5_direct_release(physical, bytes);
+       return false;
+@@ -802,6 +881,6 @@ radv_ps5_memory_alloc_window_replay(uint64_t bytes, uint64_t alignment, uint64_t
+    const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
+    uint8_t *const at = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_REPLAY_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+    int64_t physical = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), span, RADV_PS5_LARGE_BYTES,
++   if (radv_ps5_direct_allocate(0, sceKernelGetDirectMemorySize(), span, RADV_PS5_LARGE_BYTES,
+                                      RADV_PS5_DIRECT_TYPE, &physical) != 0) {
+       radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
+@@ -808,4 +887,4 @@ radv_ps5_memory_alloc_window_replay(uint64_t bytes, uint64_t alignment, uint64_t
+    }
+    if (!radv_ps5_map_fixed(at, span, physical)) {
+-      sceKernelReleaseDirectMemory(physical, span);
++      radv_ps5_direct_release(physical, span);
+       radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
+@@ -832,4 +911,4 @@ radv_ps5_memory_replay_window(uint64_t bytes, uint64_t alignment, uint64_t replay_va,
+       return false;
+    int64_t physical = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment, RADV_PS5_DIRECT_TYPE,
++   if (radv_ps5_direct_allocate(0, sceKernelGetDirectMemorySize(), bytes, alignment, RADV_PS5_DIRECT_TYPE,
+                                      &physical) != 0)
+@@ -841,4 +920,4 @@ radv_ps5_memory_replay_window(uint64_t bytes, uint64_t alignment, uint64_t replay_va,
+       if (result == 0 && address != NULL)
+          sceKernelMunmap(address, bytes);
+-      sceKernelReleaseDirectMemory(physical, bytes);
++      radv_ps5_direct_release(physical, bytes);
+       return false;
+@@ -875,5 +954,5 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
+    }
+ 
+    int64_t physical = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, alignment, RADV_PS5_DIRECT_TYPE,
++   if (radv_ps5_direct_allocate(0, sceKernelGetDirectMemorySize(), bytes, alignment, RADV_PS5_DIRECT_TYPE,
+                                      &physical) != 0) {
+@@ -889,5 +968,5 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
+       if (result == 0 && address != NULL)
+          sceKernelMunmap(address, bytes);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+-      sceKernelReleaseDirectMemory(physical, bytes);
++      radv_ps5_direct_release(physical, bytes);
+       return false;
+@@ -919,5 +998,5 @@ radv_ps5_zero_block(void)
+    simple_mtx_lock(&radv_ps5_zero_lock);
+    if (radv_ps5_zero_physical < 0) {
+       int64_t physical = -1;
+-      if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), RADV_PS5_LARGE_BYTES,
++      if (radv_ps5_direct_allocate(0, sceKernelGetDirectMemorySize(), RADV_PS5_LARGE_BYTES,
+                                         RADV_PS5_LARGE_BYTES, RADV_PS5_DIRECT_TYPE, &physical) == 0) {
+@@ -929,5 +1008,5 @@ radv_ps5_zero_block(void)
+             sceKernelMunmap(cpu, RADV_PS5_LARGE_BYTES);
+             radv_ps5_zero_physical = physical;
+          } else {
+-            sceKernelReleaseDirectMemory(physical, RADV_PS5_LARGE_BYTES);
++            radv_ps5_direct_release(physical, RADV_PS5_LARGE_BYTES);
+          }
+@@ -1064,2 +1143,2 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+       radv_ps5_granules_give(&radv_ps5_window_replay, memory->granule, memory->granules);
+-      sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
++      radv_ps5_direct_release(memory->physical, memory->bytes);
+@@ -1075,5 +1154,5 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
+       radv_ps5_release_pieces(memory->pieces, memory->piece_count);
+       free(memory->pieces);
+    } else if (memory->physical >= 0) {
+-      sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
++      radv_ps5_direct_release(memory->physical, memory->bytes);
+    }
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -12,3 +12,5 @@ PS5_1 {
+ 		ps5wl_radv_direct_drop;
+ 		ps5wl_radv_direct_reap;
++		ps5wl_radv_direct_owned_bytes;
++		ps5wl_radv_direct_budget_denied_calls;
+ 		ps5wl_radv_shared_map_retain;

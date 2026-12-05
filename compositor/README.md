@@ -387,9 +387,18 @@ direct-memory reservation: after RAM donation, RADV caps the sum of its
 advertised local and GTT heaps to the smaller of the direct pool remaining
 and 6144 MiB. It keeps the configured device-local target where it fits and
 reduces GTT first; heap and memory type indices remain unchanged. Static
-sizes do not follow transient fragmentation or limit allocations across
-separately created Vulkan devices. Actual direct allocations also include
-guest RAM, the Venus pool and VideoOut.
+sizes do not follow transient fragmentation. The RADV Direct allocator also
+charges each actual 16 KiB-rounded physical allocation against one title-wide
+budget across all Vulkan devices, including Venus Direct BOs and replay/sparse
+allocations, before calling the SDK. A native allocation failure rolls back its
+reservation; a native release returns it only when the SDK succeeds. Shared
+SHM imports, exports and CPU/GPU aliases do not claim another Direct allocation.
+The physical ceiling is the lesser of 6144 MiB and the direct pool after
+guest donation and 512 MiB reserved for VideoOut/other owners and headroom.
+Guest RAM and VideoOut allocations remain outside RADV's ledger; the
+`host-memory: radv_owned_direct_bytes` and `radv_direct_denied_calls` samples
+show physical ownership and admission refusals separately from logical device
+heaps. Flexible memory remains constrained by the title's 1 GiB setting.
 
 `VK_EXT_memory_budget` adds the querying Vulkan instance's tracked allocations
 to its share of current headroom without exceeding the advertised heap sizes.

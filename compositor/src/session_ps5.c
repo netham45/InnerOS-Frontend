@@ -1484,6 +1484,19 @@ static void host_memory_sample(void) {
 			wlr_log(WLR_INFO, "host-memory: radv devices=unavailable (no ps5wl_radv_memory_by_device)");
 		}
 	}
+	{
+		static uint64_t (*direct_owned)(void);
+		static uint64_t (*direct_denied)(void);
+		static bool resolved;
+		if (!resolved) {
+			direct_owned = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_direct_owned_bytes");
+			direct_denied = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_direct_budget_denied_calls");
+			resolved = true;
+		}
+		if (direct_owned && direct_denied)
+			wlr_log(WLR_INFO, "host-memory: radv_owned_direct_bytes=%llu radv_direct_denied_calls=%llu",
+					(unsigned long long)direct_owned(), (unsigned long long)direct_denied());
+	}
 	/* A low-rate own-PID sample on the diagnostics worker distinguishes
 	 * failed Venus ring-thread creation from a stalled, existing worker. */
 	const pid_t pid = getpid();
