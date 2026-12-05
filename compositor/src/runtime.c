@@ -105,12 +105,16 @@ static int load_file(struct ps5wl_runtime_config *config, const char *path, char
 		snprintf(error, error_size, "could not open %s", path);
 		return rc;
 	}
-	char line[PATH_MAX + 64];
+	/* BOOT accepts a 128 KiB recipe; a single striped disk can list many
+	 * paths, even though each individual path fits PATH_MAX. */
+	char *line = NULL;
+	size_t line_size = 0;
+	ssize_t length;
 	unsigned row = 0;
 	int rc = 0;
-	while (fgets(line, sizeof(line), fp)) {
+	while ((length = getline(&line, &line_size, fp)) >= 0) {
 		row++;
-		if (!strchr(line, '\n') && !feof(fp)) {
+		if (length >= 131072) {
 			rc = -E2BIG;
 			break;
 		}
@@ -128,9 +132,10 @@ static int load_file(struct ps5wl_runtime_config *config, const char *path, char
 			break;
 	}
 	if (ferror(fp) && !rc)
-		rc = -EIO;
+		rc = errno == ENOMEM ? -ENOMEM : -EIO;
 	if (rc)
 		snprintf(error, error_size, "invalid session config %s at line %u", path, row);
+	free(line);
 	fclose(fp);
 	return rc;
 }
