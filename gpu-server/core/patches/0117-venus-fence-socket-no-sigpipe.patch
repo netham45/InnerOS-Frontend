@@ -1,0 +1,71 @@
+From: ps5wl contributors
+Subject: [PATCH] render: do not signal SIGPIPE when a fence reader disconnects
+
+The embedded gpud passes a socketpair endpoint as the renderer's optional
+fence notifier. Its reader can disappear before asynchronous render
+context teardown joins the queue workers. A retired fence still updates
+the shared timeline; failure to notify a reader that closed is harmless.
+Use a socket send without SIGPIPE, keeping native eventfd support intact.
+
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -24,6 +24,7 @@ struct render_context {
+ 
+    /* optional */
+    int fence_eventfd;
++   bool fence_notify_socket;
+ };
+ 
+ struct render_context_args {
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -6,6 +6,8 @@
+ #include "render_context.h"
+ 
++#include <errno.h>
+ #include <sys/mman.h>
++#include <sys/socket.h>
+ 
+ #include "util/u_thread.h"
+ #include "virgl_util.h"
+@@ -20,8 +22,20 @@ render_context_update_timeline(struct render_context *ctx,
+ {
+    /* this can be called by the context's main thread and sync threads */
+    atomic_store(&ctx->shmem_timelines[ring_idx], seqno);
+-   if (ctx->fence_eventfd >= 0)
++   if (ctx->fence_eventfd < 0)
++      return;
++
++   if (ctx->fence_notify_socket) {
++      /* A full socket already has a wake queued. A closed peer has no
++       * watcher left; neither case changes the timeline published above. */
++      const uint64_t wake = 1;
++      ssize_t ret;
++      do {
++         ret = send(ctx->fence_eventfd, &wake, sizeof(wake), MSG_DONTWAIT | MSG_NOSIGNAL);
++      } while (ret < 0 && errno == EINTR);
++   } else {
+       write_eventfd(ctx->fence_eventfd, 1);
++   }
+ }
+ 
+ static bool
+@@ -160,6 +174,10 @@ render_context_dispatch_init(struct render_context *ctx,
+    const int timeline_count = req->shmem_size / sizeof(*ctx->shmem_timelines);
+    const int shmem_fd = fds[0];
+    const int fence_eventfd = fd_count == 2 ? fds[1] : -1;
++   int type;
++   socklen_t type_size = sizeof(type);
++   const bool notify_socket =
++      fence_eventfd >= 0 && !getsockopt(fence_eventfd, SOL_SOCKET, SO_TYPE, &type, &type_size);
+ 
+    void *shmem_ptr = mmap(NULL, req->shmem_size, PROT_WRITE, MAP_SHARED, shmem_fd, 0);
+    if (shmem_ptr == MAP_FAILED)
+@@ -179,6 +195,7 @@ render_context_dispatch_init(struct render_context *ctx,
+    ctx->timeline_count = timeline_count;
+ 
+    ctx->fence_eventfd = fence_eventfd;
++   ctx->fence_notify_socket = notify_socket;
+ 
+    return true;
+ }

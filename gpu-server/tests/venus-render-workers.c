@@ -2,9 +2,13 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <signal.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
+#include "render_context.h"
 #include "render_worker.h"
 
 struct completion {
@@ -41,8 +45,34 @@ static void release(struct completion *c)
     pthread_mutex_unlock(&c->mutex);
 }
 
+static void check_disconnected_fence_notifier(void)
+{
+    assert(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+    int pair[2];
+    atomic_uint timeline = 0;
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    struct render_context ctx = {
+        .shmem_timelines = &timeline,
+        .fence_eventfd = pair[1],
+        .fence_notify_socket = true,
+    };
+    render_context_update_timeline(&ctx, 0, 1);
+    uint64_t wake;
+    assert(recv(pair[0], &wake, sizeof(wake), MSG_DONTWAIT) == sizeof(wake));
+    assert(wake == 1 && atomic_load(&timeline) == 1);
+
+    /* The queue worker may retire an already-submitted fence after gpud
+     * has closed the polling endpoint, but before the worker is joined. */
+    assert(close(pair[0]) == 0);
+    render_context_update_timeline(&ctx, 0, 2);
+    assert(atomic_load(&timeline) == 2);
+    assert(close(pair[1]) == 0);
+    puts("Venus renderer: a closed fence socket does not signal SIGPIPE");
+}
+
 int main(void)
 {
+    check_disconnected_fence_notifier();
     struct completion old = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false};
     struct completion new = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false};
     struct completion *a = &old, *b = &new;
