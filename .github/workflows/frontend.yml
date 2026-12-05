@@ -38,6 +38,7 @@ env:
     build/mesa/ps5
 
 jobs:
+  # Cherry-pick workflow updates onto the product commit, then add the new tag selector/seal last.
   compositor:
     runs-on: ubuntu-24.04
     timeout-minutes: 105
