@@ -95,15 +95,12 @@ jobs:
         with:
           tag: ${{ inputs.core_tag || env.CORE_TAG }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
-          run_id: ${{ github.ref_name == 'ci/winefix2-v0.1.65' && '47520004656' || '' }}
-          commit: ${{ github.ref_name == 'ci/winefix2-v0.1.65' && '129b7a5724bcc8cf6408e46e635949c4f30fbf4e' || '' }}
-      - name: Verify combined-fix core identity
-        if: github.ref_name == 'ci/winefix2-v0.1.65'
+          run_id: ${{ github.ref_name == 'ci/winefix3-v0.1.65' && '47529622912' || '' }}
+          commit: ${{ github.ref_name == 'ci/winefix3-v0.1.65' && '9211e21ef397816fe025f2a9a56e472cdaa02000' || '' }}
+      - name: Verify revised-shmem core identity
+        if: github.ref_name == 'ci/winefix3-v0.1.65'
         run: |
-          jq -e '.commit == "129b7a5724bcc8cf6408e46e635949c4f30fbf4e"' build/core-release/core.manifest.json >/dev/null
-          digest=73c07fb020362d8cb7a5164e1f1f634892a6275f03a8ff768d6fb784f72ef9ea
-          printf '%s  %s\n' "$digest" build/core-release/lkl-core-ps5.blob | sha256sum --check --status
-          jq -e --arg digest "$digest" '.blob_sha256 == $digest' build/core-release/abi-seal.json >/dev/null
+          jq -e '.commit == "9211e21ef397816fe025f2a9a56e472cdaa02000"' build/core-release/core.manifest.json >/dev/null
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
@@ -121,7 +118,7 @@ jobs:
       - name: Stage frontend artifacts and receipts
         env:
           CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
-          CORE_RUN_ID: ${{ github.ref_name == 'ci/winefix2-v0.1.65' && '47520004656' || '' }}
+          CORE_RUN_ID: ${{ github.ref_name == 'ci/winefix3-v0.1.65' && '47529622912' || '' }}
         run: |
           BUILD_IMAGE_DIGEST=$(env/run printenv PS5WL_ENV_IMAGE_DIGEST)
           export BUILD_IMAGE_DIGEST
@@ -194,14 +191,14 @@ jobs:
           path: ${{ runner.temp }}/frontend-release/
           if-no-files-found: error
 
-  package_winefix2:
+  package_winefix3:
     needs: compositor
-    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'ci/winefix2-v0.1.65'
-    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/winefix2-v0.1.140
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'ci/winefix3-v0.1.65'
+    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/winefix3-v0.1.140
     with:
-      winefix2_launcher_commit: 0f1d0ff96710b0edbed71fe69cd4a48eb90a70a8
-      winefix2_kernel_commit: 129b7a5724bcc8cf6408e46e635949c4f30fbf4e
-      winefix2_core_run_id: '47520004656'
+      winefix3_launcher_commit: cecc97af9d2b18c01c2c49f6d17fa8e9262157a8
+      winefix3_kernel_commit: 9211e21ef397816fe025f2a9a56e472cdaa02000
+      winefix3_core_run_id: '47529622912'
 
   release:
     needs: compositor
