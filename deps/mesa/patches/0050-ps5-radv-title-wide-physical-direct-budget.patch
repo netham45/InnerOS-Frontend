@@ -58,7 +58,7 @@
 +#include "radv_ps5_direct_budget.h"
  
  #include <assert.h>
-@@ -619,9 +620,97 @@ radv_ps5_map_gpu_piece(void *base, uint64_t offset, uint64_t bytes, int64_t physical)
+@@ -619,9 +620,99 @@ radv_ps5_map_gpu_piece(void *base, uint64_t offset, uint64_t bytes, int64_t physical)
     return radv_ps5_map_direct_piece(base, offset, bytes, physical, RADV_PS5_PROTECTION);
  }
  
@@ -67,7 +67,7 @@
 + * reservations while SDK allocation is in flight, without holding a mutex
 + * across kernel calls. A failed native release retains its charge. */
 +static simple_mtx_t direct_budget_lock = SIMPLE_MTX_INITIALIZER;
-+static uint64_t direct_budget_live, direct_budget_donated, direct_budget_denied;
++static uint64_t direct_budget_live, direct_budget_donated, direct_budget_denied, direct_budget_pool;
 +
 +void
 +radv_ps5_direct_budget_set_donated(uint64_t bytes)
@@ -80,10 +80,11 @@
 +static bool
 +radv_ps5_direct_budget_reserve(uint64_t bytes)
 +{
-+   const uint64_t pool = radv_ps5_memory_pool_bytes();
 +   bool accepted = false;
 +   simple_mtx_lock(&direct_budget_lock);
-+   const uint64_t capacity = radv_ps5_direct_budget_bytes(pool, direct_budget_donated);
++   if (!direct_budget_pool)
++      direct_budget_pool = radv_ps5_memory_pool_bytes();
++   const uint64_t capacity = radv_ps5_direct_budget_bytes(direct_budget_pool, direct_budget_donated);
 +   if (radv_ps5_direct_budget_admits(direct_budget_live, bytes, capacity)) {
 +      direct_budget_live += bytes;
 +      accepted = true;
