@@ -8,6 +8,9 @@ on:
       core_tag:
         description: InnerOS-Kernel tag (overrides the default on manual runs)
         type: string
+      memtest_launcher_commit:
+        description: Launcher CI branch commit for the untagged memory-test bundle
+        type: string
 
 permissions:
   contents: read
@@ -179,6 +182,13 @@ jobs:
           name: inneros-frontend
           path: ${{ runner.temp }}/frontend-release/
           if-no-files-found: error
+
+  package_memtest:
+    needs: compositor
+    if: github.event_name == 'workflow_dispatch' && inputs.memtest_launcher_commit != ''
+    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/memtest-v0.1.140
+    with:
+      memtest_launcher_commit: ${{ inputs.memtest_launcher_commit }}
 
   release:
     needs: compositor
