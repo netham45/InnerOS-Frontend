@@ -4,12 +4,6 @@ inputs:
   tag:
     description: InnerOS-Kernel release tag
     required: true
-  run_id:
-    description: Untagged InnerOS-Kernel workflow run containing core and loader artifacts
-    required: false
-  commit:
-    description: Expected kernel workflow commit for the untagged artifacts
-    required: false
   token:
     description: Optional Contents read token for the private Kernel repository
     required: false
@@ -20,9 +14,7 @@ runs:
       env:
         CORE_REPO: netham45/InnerOS-Kernel
         CORE_TAG: ${{ inputs.tag }}
-        CORE_RUN_ID: ${{ inputs.run_id }}
-        CORE_COMMIT: ${{ inputs.commit }}
-        GH_TOKEN: ${{ inputs.token || github.token }}
+        GH_TOKEN: ${{ inputs.token }}
         GH_HOST: github.com
       shell: bash
       run: |
@@ -30,18 +22,6 @@ runs:
         inputs=build/ps5/session-inputs
         assets=(lkl-core-ps5.blob abi-seal.json core-abi-headers.tar.gz
                 core.manifest.json frontend-session-src.tar.gz)
-        if [[ -n "$CORE_RUN_ID" ]]; then
-          [[ "$CORE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a kernel commit for the untagged artifact' >&2; exit 1; }
-          gh run download "$CORE_RUN_ID" --repo "$CORE_REPO" --name inneros-core --dir "$core"
-          gh run download "$CORE_RUN_ID" --repo "$CORE_REPO" --name inneros-loader --dir build/loader-release
-          session_archive=build/loader-release/frontend-session-src.tar.gz
-          jq -e --arg repo "$CORE_REPO" --arg commit "$CORE_COMMIT" \
-            '.repo == $repo and .commit == $commit' "$core/core.manifest.json" >/dev/null
-          jq -e --arg repo "$CORE_REPO" --arg commit "$CORE_COMMIT" \
-            '.repo == $repo and .commit == $commit' build/loader-release/loader.manifest.json >/dev/null
-          test -s build/loader-release/loader.elf
-        else
-          session_archive="$core/frontend-session-src.tar.gz"
         if [[ -n "$GH_TOKEN" ]]; then
           patterns=()
           for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
@@ -54,9 +34,8 @@ runs:
               --output "$core/$asset" "https://github.com/$CORE_REPO/releases/download/$tag/$asset"
           done
         fi
-        fi
         jq -e --arg repo "$CORE_REPO" '.repo == $repo and (.commit | test("^[0-9a-f]{40}$"))' "$core/core.manifest.json" >/dev/null
         tar -xzf "$core/core-abi-headers.tar.gz" -C "$core"
         mkdir -p "$inputs" "$core/ps5"
-        tar -xzf "$session_archive" -C "$inputs"
+        tar -xzf "$core/frontend-session-src.tar.gz" -C "$inputs"
         ln -s "$GITHUB_WORKSPACE/$inputs/app" "$core/ps5/app"
