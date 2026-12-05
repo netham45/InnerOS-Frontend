@@ -100,9 +100,9 @@ jobs:
 
       - uses: ./.github/actions/core-release
         with:
-          tag: ${{ inputs.core_tag || env.CORE_TAG }}
-          run_id: ${{ inputs.winediag_core_run_id }}
-          commit: ${{ inputs.winediag_kernel_commit }}
+          tag: ${{ github.ref_name == 'ci/winediag-v0.1.65' && 'v0.1.70' || inputs.core_tag || env.CORE_TAG }}
+          run_id: ${{ github.ref_name == 'ci/winediag-v0.1.65' && '47504141344' || inputs.winediag_core_run_id }}
+          commit: ${{ github.ref_name == 'ci/winediag-v0.1.65' && '5ef41c72278eaacd6557fa6fb8307fbf52705663' || inputs.winediag_kernel_commit }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
       - name: Build the PS5 session compositor
         env:
@@ -120,8 +120,8 @@ jobs:
             PS5WL_CORE_ABI_SEAL="$PWD/abi-seal.json" "$GITHUB_WORKSPACE/compositor/build.sh" ps5
       - name: Stage frontend artifacts and receipts
         env:
-          CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
-          CORE_RUN_ID: ${{ inputs.winediag_core_run_id }}
+          CORE_TAG: ${{ github.ref_name == 'ci/winediag-v0.1.65' && 'v0.1.70' || inputs.core_tag || env.CORE_TAG }}
+          CORE_RUN_ID: ${{ github.ref_name == 'ci/winediag-v0.1.65' && '47504141344' || inputs.winediag_core_run_id }}
         run: |
           BUILD_IMAGE_DIGEST=$(env/run printenv PS5WL_ENV_IMAGE_DIGEST)
           export BUILD_IMAGE_DIGEST
@@ -196,12 +196,12 @@ jobs:
 
   package_winediag:
     needs: compositor
-    if: github.event_name == 'workflow_dispatch' && inputs.winediag_launcher_commit != ''
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'ci/winediag-v0.1.65'
     uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/winediag-v0.1.140
     with:
-      winediag_launcher_commit: ${{ inputs.winediag_launcher_commit }}
-      winediag_core_run_id: ${{ inputs.winediag_core_run_id }}
-      winediag_kernel_commit: ${{ inputs.winediag_kernel_commit }}
+      winediag_launcher_commit: aea33b1b1a644cb836fc0d2b3b67c075f97db531
+      winediag_core_run_id: '47504141344'
+      winediag_kernel_commit: 5ef41c72278eaacd6557fa6fb8307fbf52705663
 
   release:
     needs: compositor
