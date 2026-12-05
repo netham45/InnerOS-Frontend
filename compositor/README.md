@@ -395,9 +395,11 @@ guest RAM, the Venus pool and VideoOut.
 to its share of current headroom without exceeding the advertised heap sizes.
 The `host-memory: direct_largest_free` sample is the largest extent at 16 KiB
 alignment, not the sum of free bytes. `host-memory: direct_free_sample_bytes`
-walks at most 4096 free extents on the diagnostic worker; only
-`direct_free_sample_complete=1` is an exact sum. If incomplete, it is a lower
-bound, not evidence of exhaustion. `host-memory: guest_donated_bytes` and
+walks at most 4096 free extents on the diagnostic worker; when
+`direct_free_sample_complete=1` the walk completed, but concurrent allocations
+can change the pool during a scan. An incomplete scan is a lower bound only
+while the pool is unchanged; neither value proves exhaustion under churn.
+`host-memory: guest_donated_bytes` and
 `flexible_free_bytes` distinguish physical guest RAM from the bounded flexible
 partition. RADV device totals also include shared/imported aliases, and
 `own-rss` counts virtual mappings; neither is a unique-physical-memory total.
