@@ -34,7 +34,7 @@ find_page(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct r
    (void)data;
    if (end - start < 2 * alignment)
       return false;
-   *piece = (struct radv_ps5_direct_piece){start, alignment};
+   *piece = (struct radv_ps5_direct_piece){start + alignment, alignment};
    return true;
 }
 
