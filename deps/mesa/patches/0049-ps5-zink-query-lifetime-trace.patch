@@ -1,6 +1,6 @@
 --- a/src/gallium/drivers/zink/zink_query.c
 +++ b/src/gallium/drivers/zink/zink_query.c
-@@ -95,4 +95,31 @@ struct zink_query {
+@@ -95,4 +95,32 @@ struct zink_query {
     bool predicate_dirty;
  };
  
@@ -12,6 +12,7 @@
 +                                      unsigned, unsigned, unsigned, unsigned,
 +                                      const void *, const void *, unsigned);
 +static zink_query_trace_sink query_trace_sink;
++void ps5wl_zink_query_trace(zink_query_trace_sink sink);
 +__attribute__((visibility("default"))) void
 +ps5wl_zink_query_trace(zink_query_trace_sink sink)
 +{
