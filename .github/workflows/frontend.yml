@@ -90,6 +90,29 @@ jobs:
           make deps-ps5
           env/run deps/mesa/build.sh tools
           env/run deps/mesa/build.sh ps5
+          # PulseAudio's container cannot reach upstream mirrors on hosted runners.
+          # Fetch only its pinned archives on the runner; the build verifies every digest.
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import shutil
+          import urllib.request
+          pins = {p['name']: p for p in json.loads(Path('deps/versions.lock.json').read_text())['dependencies']}
+          cache = Path('.cache/deps')
+          cache.mkdir(parents=True, exist_ok=True)
+          for name in ('libltdl', 'speexdsp', 'libsndfile', 'pulseaudio'):
+              pin = pins[name]
+              archive = cache / pin['archive']
+              if archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest() == pin['sha256']:
+                  continue
+              temporary = archive.with_name(archive.name + '.download')
+              with urllib.request.urlopen(pin['url'], timeout=90) as source, temporary.open('wb') as target:
+                  shutil.copyfileobj(source, target)
+              if hashlib.sha256(temporary.read_bytes()).hexdigest() != pin['sha256']:
+                  raise ValueError(f'{name}: pinned archive SHA-256 mismatch')
+              temporary.replace(archive)
+          PY
           make pulse-ps5
       - name: Save pinned dependency builds
         if: steps.dependencies.outputs.cache-hit != 'true'
