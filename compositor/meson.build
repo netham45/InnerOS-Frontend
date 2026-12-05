@@ -118,7 +118,7 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_thread_event']
     sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
-    foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c']
+    foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c', 'loader_fw_table.c']
       sources += [loader / f]
     endforeach
     includes += include_directories(loader / 'include', loader, get_option('core_abi_dir'))
@@ -192,7 +192,8 @@ if meson.is_cross_build() and get_option('session')
      'src/session_ps5_sys.c', 'src/kernel_copy_sync.c',
      zc2d_loader / 'ml_lib1060.c', zc2d_loader / 'phase2_router1060.c',
      zc2d_loader / 'phase3_module1060.c', zc2d_loader / 'firmware_profile1060.c',
-     zc2d_loader / 'kdlsym.c', zc2d_loader / 'paging.c', zc2d_loader / 'util.c'],
+     zc2d_loader / 'kdlsym.c', zc2d_loader / 'paging.c', zc2d_loader / 'util.c',
+     zc2d_loader / 'loader_fw_table.c'],
     include_directories: includes + [include_directories('src/backend/ps5'),
       include_directories('../gpu-server/include')],
     dependencies: deps,
