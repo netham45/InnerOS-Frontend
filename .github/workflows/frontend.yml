@@ -101,6 +101,9 @@ jobs:
         if: github.ref_name == 'ci/winefix2-v0.1.65'
         run: |
           jq -e '.commit == "129b7a5724bcc8cf6408e46e635949c4f30fbf4e"' build/core-release/core.manifest.json >/dev/null
+          digest=73c07fb020362d8cb7a5164e1f1f634892a6275f03a8ff768d6fb784f72ef9ea
+          printf '%s  %s\n' "$digest" build/core-release/lkl-core-ps5.blob | sha256sum --check --status
+          jq -e --arg digest "$digest" '.blob_sha256 == $digest' build/core-release/abi-seal.json >/dev/null
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
