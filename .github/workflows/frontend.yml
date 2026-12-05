@@ -127,6 +127,11 @@ jobs:
           run_id: ${{ github.ref_name == 'ci/winediag-v0.1.65' && '47504141344' || inputs.winediag_core_run_id }}
           commit: ${{ github.ref_name == 'ci/winediag-v0.1.65' && '5ef41c72278eaacd6557fa6fb8307fbf52705663' || inputs.winediag_kernel_commit }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
+      - name: Verify final diagnostic core seal
+        run: |
+          digest=e7f3ffdf044413e44b62c6ec3c4e2becc1e0453a05ebf0021ae048b095a4dae9
+          printf '%s  %s\n' "$digest" build/core-release/lkl-core-ps5.blob | sha256sum --check --status
+          jq -e --arg digest "$digest" '.blob_sha256 == $digest' build/core-release/abi-seal.json >/dev/null
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
