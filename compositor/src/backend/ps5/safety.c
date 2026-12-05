@@ -157,33 +157,40 @@ static int close_video(void) {
  int handle = atomic_exchange_explicit(&video, -1, memory_order_relaxed);
  return handle >= 0 ? sceVideoOutClose(handle) : 0;
 }
+/* The gpud hook is linked only in the native VirGL build. It snapshots
+ * lock-free query events to the fatal flight slots before process exit. */
+__attribute__((weak)) void ps5wl_gpud_query_dump_emergency(void);
 static void fatal_signal(int sig, siginfo_t *info, void *context) {
- char text[704]; size_t n = 0;
+ char text[1024]; size_t n = 0;
  const char prefix[] = "ps5wl FATAL signal=0x";
  for (size_t i = 0; i < sizeof(prefix) - 1; ++i) text[n++] = prefix[i];
  static const char digits[] = "0123456789abcdef";
  text[n++] = digits[(sig >> 4) & 15]; text[n++] = digits[sig & 15];
- const char middle[] = " address=0x";
- for (size_t i = 0; i < sizeof(middle) - 1; ++i) text[n++] = middle[i];
- uintptr_t address = (uintptr_t)info->si_addr;
- for (int shift = 60; shift >= 0; shift -= 4) text[n++] = digits[(address >> shift) & 15];
- const char code_label[] = " code=0x";
- for (size_t i = 0; i < sizeof(code_label) - 1; ++i) text[n++] = code_label[i];
- for (int shift = 28; shift >= 0; shift -= 4)
-  text[n++] = digits[((unsigned)info->si_code >> shift) & 15];
- /* Firmware-measured prefix, also used by the Vulkan fault collector. */
+ /* The native amd64 trapframe's mc_addr is the faulting data address for
+  * page faults. Keep si_addr too: other signals can report a different
+  * address there, and the two values must not be conflated. */
  const mcontext_t *mc = &((const struct {
   unsigned char native_prefix[64]; mcontext_t machine;
  } *)context)->machine;
- if (mc->mc_len >= 256 && mc->mc_len <= 2048) {
-  const char *labels[] = { " rip=0x", " rsp=0x", " rbp=0x", " rax=0x", " rdi=0x", " rsi=0x" };
+ const bool valid_mc = mc->mc_len >= 256 && mc->mc_len <= 2048;
+ const uintptr_t address = valid_mc && sig == SIGSEGV ?
+  (uintptr_t)mc->mc_addr : (uintptr_t)info->si_addr;
+ n = (size_t)(signal_hex(signal_text(text + n, " address=0x"), address) - text);
+ n = (size_t)(signal_hex(signal_text(text + n, " si_addr=0x"), (uintptr_t)info->si_addr) - text);
+ n = (size_t)(signal_hex(signal_text(text + n, " code=0x"), (unsigned)info->si_code) - text);
+ if (valid_mc) {
+  n = (size_t)(signal_hex(signal_text(text + n, " trap=0x"), mc->mc_trapno) - text);
+  n = (size_t)(signal_hex(signal_text(text + n, " err=0x"), mc->mc_err) - text);
+  const char *labels[] = { " rip=0x", " rsp=0x", " rbp=0x", " rax=0x",
+   " rbx=0x", " rcx=0x", " rdx=0x", " rsi=0x", " rdi=0x",
+   " r8=0x", " r9=0x", " r10=0x", " r11=0x",
+   " r12=0x", " r13=0x", " r14=0x", " r15=0x", " rflags=0x" };
   const uintptr_t values[] = { mc->mc_rip, mc->mc_rsp, mc->mc_rbp,
-   mc->mc_rax, mc->mc_rdi, mc->mc_rsi };
-  for (size_t r = 0; r < sizeof(values) / sizeof(values[0]); ++r) {
-   for (const char *label = labels[r]; *label; ++label) text[n++] = *label;
-   for (int shift = 60; shift >= 0; shift -= 4)
-    text[n++] = digits[(values[r] >> shift) & 15];
-  }
+   mc->mc_rax, mc->mc_rbx, mc->mc_rcx, mc->mc_rdx, mc->mc_rsi,
+   mc->mc_rdi, mc->mc_r8, mc->mc_r9, mc->mc_r10, mc->mc_r11,
+   mc->mc_r12, mc->mc_r13, mc->mc_r14, mc->mc_r15, mc->mc_rflags };
+  for (size_t r = 0; r < sizeof(values) / sizeof(values[0]); ++r)
+   n = (size_t)(signal_hex(signal_text(text + n, labels[r]), values[r]) - text);
   /* Follow only the interrupted stack's current 16-KiB page: a corrupt
    * saved frame must not send this fatal handler into a guard page. */
   uintptr_t frame = (uintptr_t)mc->mc_rbp;
@@ -193,16 +200,16 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
    if ((frame & 7) || frame < rsp || frame > page_end - 16) break;
    const uintptr_t *fp = (const uintptr_t *)frame;
    uintptr_t next = fp[0], pc = fp[1];
-   const char frame_label[] = " frame0=0x";
-   for (size_t i = 0; i < sizeof(frame_label) - 1; ++i)
-    text[n++] = frame_label[i] == '0' ? digits[depth] : frame_label[i];
-   for (int shift = 60; shift >= 0; shift -= 4)
-    text[n++] = digits[(pc >> shift) & 15];
+   char *at = signal_text(text + n, " frame0=0x");
+   at[-4] = digits[depth];
+   n = (size_t)(signal_hex(at, pc) - text);
    if (next <= frame) break;
    frame = next;
   }
  }
  text[n++] = '\n'; ps5log_emergency_write(text, n);
+ if (ps5wl_gpud_query_dump_emergency)
+  ps5wl_gpud_query_dump_emergency();
 #if PS5WL_TEST_SECONDS > 0
  ps5_fault_capture(mc, sig);
 #endif

@@ -1,0 +1,78 @@
+--- a/src/gallium/drivers/zink/zink_query.c
++++ b/src/gallium/drivers/zink/zink_query.c
+@@ -95,4 +95,31 @@ struct zink_query {
+    bool predicate_dirty;
+ };
+ 
++#ifdef PS5WL_PS5_SCANOUT
++/* The owner installs the sink after opening the native GL driver. Query
++ * events go to its persistent flight ring without a stdio detour; the
++ * pointer-only record precedes dereferencing a possibly corrupt vkq. */
++typedef void (*zink_query_trace_sink)(const char *, const void *, const void *,
++                                      unsigned, unsigned, unsigned, unsigned,
++                                      const void *, const void *, unsigned);
++static zink_query_trace_sink query_trace_sink;
++__attribute__((visibility("default"))) void
++ps5wl_zink_query_trace(zink_query_trace_sink sink)
++{
++   __atomic_store_n(&query_trace_sink, sink, __ATOMIC_RELEASE);
++}
++static void
++query_trace(const char *event, struct zink_context *ctx, struct zink_query *q,
++            unsigned index, const struct zink_vk_query *vkq, const struct zink_query_pool *pool,
++            unsigned refs)
++{
++   zink_query_trace_sink sink = __atomic_load_n(&query_trace_sink, __ATOMIC_ACQUIRE);
++   if (sink)
++      sink(event, ctx, q, q->type, q->starts.size, q->starts.capacity,
++           index, vkq, pool, refs);
++}
++#else
++#define query_trace(event, ctx, q, index, vkq, pool, refs) ((void)0)
++#endif
++
+ static const struct pipe_driver_query_info zink_specific_queries[] = {
+@@ -427,7 +454,11 @@ destroy_query(struct zink_context *ctx, struct zink_query *query)
+ 
+    struct zink_query_start *starts = query->starts.data;
+    unsigned num_starts = query->starts.capacity / sizeof(struct zink_query_start);
++   query_trace("free", ctx, query, num_starts, NULL, NULL, 0);
+    for (unsigned j = 0; j < num_starts; j++) {
+       for (unsigned i = 0; i < PIPE_MAX_VERTEX_STREAMS; i++) {
++         if (starts[j].vkq[i])
++            query_trace("free-vkq", ctx, query, j * PIPE_MAX_VERTEX_STREAMS + i,
++                        starts[j].vkq[i], NULL, 0);
+          unref_vk_query(ctx, starts[j].vkq[i]);
+       }
+@@ -502,4 +533,5 @@ query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
+          vkq->query_id = pool->last_range++;
+       }
+       unref_vk_query(ctx, start->vkq[i]);
++      query_trace("assign", ctx, q, get_num_starts(q) * PIPE_MAX_VERTEX_STREAMS + i, vkq, vkq->pool, vkq->refcount);
+       start->vkq[i] = vkq;
+@@ -556,3 +588,4 @@ zink_create_query(struct pipe_context *pctx,
+       reset_qbo(query);
+    }
++   query_trace("create", ctx, query, index, NULL, NULL, 0);
+    return (struct pipe_query *)query;
+@@ -568,4 +601,5 @@ zink_destroy_query(struct pipe_context *pctx,
+ {
+    struct zink_query *query = (struct zink_query *)q;
+ 
++   query_trace("destroy", zink_context(pctx), query, 0, NULL, NULL, 0);
+    /* only destroy if this query isn't active on any batches,
+@@ -584,2 +618,3 @@ zink_prune_query(struct zink_batch_state *bs, struct zink_query *query)
+ {
++   query_trace("prune", bs->ctx, query, 0, NULL, NULL, 0);
+    if (!zink_batch_usage_matches(query->batch_uses, bs))
+@@ -981,4 +1016,5 @@ zink_begin_query(struct pipe_context *pctx,
+ 
+    /* drop all past results */
+    reset_qbo(query);
++   query_trace("begin", ctx, query, 0, NULL, NULL, 0);
+ 
+@@ -1069,3 +1105,4 @@ zink_end_query(struct pipe_context *pctx,
+    struct zink_query *query = (struct zink_query *)q;
+ 
++   query_trace("end", ctx, query, 0, NULL, NULL, 0);
+    if (query->suspended) {

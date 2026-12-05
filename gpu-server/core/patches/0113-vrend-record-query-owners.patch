@@ -1,0 +1,67 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -40,5 +40,7 @@
+ #include <errno.h>
+ #ifdef PS5WL_PS5
+ #include <fcntl.h>
++#include "ps5log.h"
++extern void ps5wl_gpud_query_event(unsigned, const uintptr_t[9]);
+ #endif
+ #define XXH_INLINE_ALL
+@@ -13271,3 +13273,12 @@ int vrend_create_query(struct vrend_context *ctx, uint32_t handle,
+    if (!err) {
+       glGenQueries(1, &q->id);
++#ifdef PS5WL_PS5
++      const uintptr_t record[9] = { ctx->ctx_id, q->sub_ctx_id, handle, q->id,
++                                    q->type, (uintptr_t)q, (uintptr_t)pthread_self(),
++                                    q->index, res_handle };
++      ps5wl_gpud_query_event(21, record);
++      ps5log("gpud query create ctx=%d sub=%d handle=%u gl=%u type=%u index=%u thread=%p object=%p resource=%u",
++             ctx->ctx_id, q->sub_ctx_id, handle, q->id, q->type, q->index,
++             (void *)(uintptr_t)pthread_self(), (void *)q, res_handle);
++#endif
+       if (!vrend_renderer_object_insert(ctx, q, handle, VIRGL_OBJECT_QUERY)) {
+@@ -13286,5 +13297,15 @@ int vrend_create_query(struct vrend_context *ctx, uint32_t handle,
+ 
+ static void vrend_destroy_query(struct vrend_query *query)
+ {
++#ifdef PS5WL_PS5
++   const uintptr_t record[9] = { query->ctx->ctx_id, query->sub_ctx_id, 0, query->id,
++                                 query->type, (uintptr_t)query, (uintptr_t)pthread_self(),
++                                 !list_is_empty(&query->waiting_queries), 0 };
++   ps5wl_gpud_query_event(24, record);
++   ps5log("gpud query destroy ctx=%d sub=%d gl=%u type=%u thread=%p object=%p wait=%u",
++          query->ctx->ctx_id, query->sub_ctx_id, query->id, query->type,
++          (void *)(uintptr_t)pthread_self(), (void *)query,
++          !list_is_empty(&query->waiting_queries));
++#endif
+    vrend_resource_reference(&query->res, NULL);
+    vrend_remove_waiting_query(query);
+@@ -13306,5 +13327,13 @@ int vrend_begin_query(struct vrend_context *ctx, uint32_t handle)
+    if (!q)
+       return EINVAL;
+ 
++#ifdef PS5WL_PS5
++   const uintptr_t record[9] = { ctx->ctx_id, ctx->sub->sub_ctx_id, handle, q->id,
++                                 q->type, (uintptr_t)q, (uintptr_t)pthread_self(), q->index, 0 };
++   ps5wl_gpud_query_event(22, record);
++   ps5log("gpud query begin ctx=%d sub=%d handle=%u gl=%u thread=%p object=%p",
++          ctx->ctx_id, ctx->sub->sub_ctx_id, handle, q->id,
++          (void *)(uintptr_t)pthread_self(), (void *)q);
++#endif
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+       return EINVAL;
+@@ -13327,5 +13356,13 @@ int vrend_end_query(struct vrend_context *ctx, uint32_t handle)
+    q = vrend_object_lookup(ctx->sub->object_hash, handle, VIRGL_OBJECT_QUERY);
+    if (!q)
+       return EINVAL;
++#ifdef PS5WL_PS5
++   const uintptr_t record[9] = { ctx->ctx_id, ctx->sub->sub_ctx_id, handle, q->id,
++                                 q->type, (uintptr_t)q, (uintptr_t)pthread_self(), q->index, 0 };
++   ps5wl_gpud_query_event(23, record);
++   ps5log("gpud query end ctx=%d sub=%d handle=%u gl=%u thread=%p object=%p",
++          ctx->ctx_id, ctx->sub->sub_ctx_id, handle, q->id,
++          (void *)(uintptr_t)pthread_self(), (void *)q);
++#endif
+ 
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
