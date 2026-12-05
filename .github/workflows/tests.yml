@@ -15,8 +15,8 @@ env:
 
 jobs:
   compositor:
-    runs-on: [self-hosted, local-ubuntu]
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -26,13 +26,12 @@ jobs:
           scratch="$GITHUB_WORKSPACE/.cache/tmp"
           mkdir -p "$scratch"
           printf '%s\n' "TMPDIR=$scratch" "TMP=$scratch" "TEMP=$scratch" "BUILDAH_TMPDIR=$scratch" >> "$GITHUB_ENV"
-      - name: Install dependencies for the host compositor
+      - name: Install rootless Podman tools
         run: |
-          if ! hash podman newuidmap newgidmap 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends podman uidmap
-          fi
-          make deps-host pulse-host
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman uidmap
+      - name: Build host compositor dependencies
+        run: make deps-host pulse-host
       - uses: ./.github/actions/core-release
         with:
           tag: ${{ inputs.core_tag || vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
