@@ -6,12 +6,15 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'deps'))
+from sources import fetch
+
 BUILD = ROOT / 'build/host'
 PREFIX = BUILD / 'sysroot'
-CACHE = ROOT / '.cache/deps'
 JOBS = os.environ.get('JOBS', str(os.cpu_count() or 1))
 
 
@@ -25,7 +28,6 @@ def main():
         raise SystemExit('Run deps/host/build.sh through env/run, not build.py directly')
     pins = {p['name']: p for p in json.loads((ROOT / 'deps/versions.lock.json').read_text())['dependencies']}
     PREFIX.mkdir(parents=True, exist_ok=True)
-    CACHE.mkdir(parents=True, exist_ok=True)
     os.environ.update({
         'CC': 'clang', 'CXX': 'clang++', 'AR': 'llvm-ar', 'RANLIB': 'llvm-ranlib',
         'PKG_CONFIG': 'pkg-config',
@@ -38,14 +40,7 @@ def main():
 
     def source(name):
         pin = pins[name]
-        archive = CACHE / pin['archive']
-        if not archive.exists():
-            temporary = archive.with_suffix(archive.suffix + '.part-host')
-            run('curl', '--fail', '--location', '--retry', '3', '--output', temporary, pin['url'])
-            temporary.replace(archive)
-        actual = hashlib.file_digest(archive.open('rb'), 'sha256').hexdigest()
-        if actual != pin['sha256']:
-            raise SystemExit(f'SHA256 mismatch for {archive}: expected {pin["sha256"]}, got {actual}')
+        archive = fetch(pin)
         dest = BUILD / 'sources' / pin['source_dir']
         patches = sorted((ROOT / 'deps/ps5/patches' / name).glob('*.patch')) if name == 'wlroots' else []
         identity = hashlib.sha256(archive.read_bytes() + b''.join(p.read_bytes() for p in patches)).hexdigest()

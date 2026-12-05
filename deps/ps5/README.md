@@ -9,6 +9,15 @@ every invocation checks the archive SHA256 from `deps/versions.lock.json` before
 using a source tree. Modified patches invalidate that dependency's source/build
 directories. `--only NAME` rebuilds one dependency with existing prerequisites.
 
+CI prefetches the locked sources into `.cache/deps` on the host before Podman
+starts. On a cache miss, the fetcher checks the repository's `deps-cache`
+pre-release first and uses the upstream URL only if the mirror returns 404.
+The checked-in locks, not the mirror's `SHA256SUMS` index, authenticate the
+archives. When updating a pin, verify and upload the versioned archive to the
+mirror, add it to `SHA256SUMS`, and leave assets referenced by older builds in
+place. Run `python3 deps/sources.py ps5-ci` to prefill or reverify the source
+cache without compiling anything.
+
 All dependency libraries are **static, position-independent** and install into
 `build/ps5/sysroot/lib`; pkg-config metadata lives in `lib/pkgconfig`. No system
 pkg-config directories are searched. The SDK itself still supplies the console

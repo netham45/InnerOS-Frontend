@@ -25,7 +25,6 @@ env:
   # dependencies in one workspace; cache only for that same absolute path.
   DEPS_CACHE_PATHS: |
     .sdk
-    .cache/deps
     build/host/sysroot
     build/host/sources
     build/ps5/sysroot
@@ -66,6 +65,9 @@ jobs:
           scratch="$GITHUB_WORKSPACE/.cache/tmp"
           mkdir -p "$scratch"
           printf '%s\n' "TMPDIR=$scratch" "TMP=$scratch" "TEMP=$scratch" "BUILDAH_TMPDIR=$scratch" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/dependency-sources
+        with:
+          profile: ps5-ci
       - name: Restore pinned dependency builds
         id: dependencies
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -77,42 +79,10 @@ jobs:
             'audio/**', 'common/ps5log/**', 'Makefile', '.github/workflows/frontend.yml') }}
       - name: Build SDK, wlroots, Mesa and PulseAudio
         if: steps.dependencies.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          # The raw GitHub endpoint is rate-limited inside the build image.
-          # Fetch the pinned header through the authenticated API on the runner.
-          mkdir -p .cache/deps
-          gh api 'repos/torvalds/linux/contents/include/uapi/linux/input-event-codes.h?ref=bcf876870b95592b52519ed4aafcf9d95999bc9c' \
-            --jq .content | base64 -d > .cache/deps/linux-input-event-codes-5.8.h
-          printf '%s  %s\n' 0fd497dfd9c6d2c20546dc6a9b1a1ac8ffa67d161a43b7f7c48504c83a5b7d46 \
-            .cache/deps/linux-input-event-codes-5.8.h | sha256sum --check --status
           make deps-ps5
           env/run deps/mesa/build.sh tools
           env/run deps/mesa/build.sh ps5
-          # PulseAudio's container cannot reach upstream mirrors on hosted runners.
-          # Fetch only its pinned archives on the runner; the build verifies every digest.
-          python3 - <<'PY'
-          import hashlib
-          import json
-          from pathlib import Path
-          import shutil
-          import urllib.request
-          pins = {p['name']: p for p in json.loads(Path('deps/versions.lock.json').read_text())['dependencies']}
-          cache = Path('.cache/deps')
-          cache.mkdir(parents=True, exist_ok=True)
-          for name in ('libltdl', 'speexdsp', 'libsndfile', 'pulseaudio'):
-              pin = pins[name]
-              archive = cache / pin['archive']
-              if archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest() == pin['sha256']:
-                  continue
-              temporary = archive.with_name(archive.name + '.download')
-              with urllib.request.urlopen(pin['url'], timeout=90) as source, temporary.open('wb') as target:
-                  shutil.copyfileobj(source, target)
-              if hashlib.sha256(temporary.read_bytes()).hexdigest() != pin['sha256']:
-                  raise ValueError(f'{name}: pinned archive SHA-256 mismatch')
-              temporary.replace(archive)
-          PY
           make pulse-ps5
       - name: Save pinned dependency builds
         if: steps.dependencies.outputs.cache-hit != 'true'
@@ -123,7 +93,9 @@ jobs:
 
       - uses: ./.github/actions/core-release
         with:
-          tag: ${{ github.ref_name == 'ci/winediag-v0.1.65' && 'v0.1.70-winediag.1' || inputs.core_tag || env.CORE_TAG }}
+          tag: ${{ github.ref_name == 'ci/winediag-v0.1.65' && 'v0.1.70' || inputs.core_tag || env.CORE_TAG }}
+          run_id: '47504141344'
+          commit: 5ef41c72278eaacd6557fa6fb8307fbf52705663
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
       - name: Verify final diagnostic core seal
         run: |
@@ -146,7 +118,8 @@ jobs:
             PS5WL_CORE_ABI_SEAL="$PWD/abi-seal.json" "$GITHUB_WORKSPACE/compositor/build.sh" ps5
       - name: Stage frontend artifacts and receipts
         env:
-          CORE_TAG: ${{ github.ref_name == 'ci/winediag-v0.1.65' && 'v0.1.70-winediag.1' || inputs.core_tag || env.CORE_TAG }}
+          CORE_TAG: ${{ github.ref_name == 'ci/winediag-v0.1.65' && 'v0.1.70' || inputs.core_tag || env.CORE_TAG }}
+          CORE_RUN_ID: '47504141344'
         run: |
           BUILD_IMAGE_DIGEST=$(env/run printenv PS5WL_ENV_IMAGE_DIGEST)
           export BUILD_IMAGE_DIGEST
@@ -191,7 +164,9 @@ jobs:
               'features': features,
               'build_inputs': {
                   'core': {
-                      'repo': os.environ['CORE_REPO'], 'tag': os.environ['CORE_TAG'],
+                      'repo': os.environ['CORE_REPO'],
+                      'tag': None,
+                      'artifact_run_id': int(os.environ['CORE_RUN_ID']),
                       'commit': read_json(core / 'core.manifest.json')['commit'],
                   },
                   'environment': {
@@ -220,9 +195,11 @@ jobs:
   package_winediag:
     needs: compositor
     if: github.event_name == 'workflow_dispatch' && github.ref_name == 'ci/winediag-v0.1.65'
-    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/winediag-v0.1.140
+    uses: netham45/InnerOS-Launcher/.github/workflows/package.yml@ci/winediag-artifact-v0.1.140
     with:
-      winediag_launcher_commit: 64e2b18d83
+      winediag_launcher_commit: aea33b1b1a644cb836fc0d2b3b67c075f97db531
+      winediag_core_run_id: '47504141344'
+      winediag_kernel_commit: 5ef41c72278eaacd6557fa6fb8307fbf52705663
 
   release:
     needs: compositor
