@@ -3,6 +3,11 @@ name: InnerOS frontend
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      core_tag:
+        description: InnerOS-Kernel tag (overrides the default on manual runs)
+        type: string
 
 permissions:
   contents: read
@@ -34,7 +39,7 @@ env:
 
 jobs:
   compositor:
-    runs-on: [self-hosted, local-ubuntu]
+    runs-on: ubuntu-24.04
     timeout-minutes: 105
     env:
       CORE_REPO: netham45/InnerOS-Kernel
@@ -46,6 +51,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Free space for the cross-build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          docker image prune --all --force
+          df -h .
+      - name: Install rootless Podman tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman uidmap
       - name: Prepare workspace scratch
         run: |
           scratch="$GITHUB_WORKSPACE/.cache/tmp"
@@ -63,10 +77,6 @@ jobs:
       - name: Build SDK, wlroots, Mesa and PulseAudio
         if: steps.dependencies.outputs.cache-hit != 'true'
         run: |
-          if ! hash podman newuidmap newgidmap 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends podman uidmap
-          fi
           make deps-ps5
           env/run deps/mesa/build.sh tools
           env/run deps/mesa/build.sh ps5
@@ -80,17 +90,13 @@ jobs:
 
       - uses: ./.github/actions/core-release
         with:
-          tag: ${{ env.CORE_TAG }}
+          tag: ${{ inputs.core_tag || env.CORE_TAG }}
           token: ${{ secrets.INNEROS_KERNEL_TOKEN }}
       - name: Build the PS5 session compositor
         env:
           PS5WL_SESSION: 'true'
           PS5WL_RUNTIME_DIR: ${{ env.INNEROS_RUNTIME_DIR }}
         run: |
-          if ! hash podman newuidmap newgidmap 2>/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends podman uidmap
-          fi
           gpud_flags=(--host3d)
           if [[ "$PS5WL_GPUD_PHASE_HIST" == 1 ]]; then
             gpud_flags+=(--phase-hist)
@@ -101,6 +107,8 @@ jobs:
           LKL_TREE="$PWD" PS5WL_CORE_BLOB="$PWD/lkl-core-ps5.blob" \
             PS5WL_CORE_ABI_SEAL="$PWD/abi-seal.json" "$GITHUB_WORKSPACE/compositor/build.sh" ps5
       - name: Stage frontend artifacts and receipts
+        env:
+          CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
         run: |
           BUILD_IMAGE_DIGEST=$(env/run printenv PS5WL_ENV_IMAGE_DIGEST)
           export BUILD_IMAGE_DIGEST
@@ -173,7 +181,9 @@ jobs:
 
   release:
     needs: compositor
-    runs-on: [self-hosted, local-ubuntu]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
