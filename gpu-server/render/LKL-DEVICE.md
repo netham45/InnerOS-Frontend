@@ -288,6 +288,9 @@ dangling server-side SHM alias; a client mapping read alone cannot.
 With a 1-MiB host quota, the retained 640-KiB allocation must continue consuming
 quota after vkFreeMemory: another 640-KiB blob-zero allocation must fail until
 the exported resource is unreferenced, then the same request must succeed.
+The native render-worker test exercises gpud's private fence socket: its peer
+receives the first fence wake, then is closed while a subsequent retirement
+must still publish its timeline value without raising SIGPIPE.
 `wire-test.c` independently covers both
 socket types, SCM_RIGHTS+CLOEXEC, fragmented stream headers, coalesced records,
 oversized records, EOF mid-header, truncated seqpacket payloads, and rejection
