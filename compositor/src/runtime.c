@@ -105,18 +105,35 @@ static int load_file(struct ps5wl_runtime_config *config, const char *path, char
 		snprintf(error, error_size, "could not open %s", path);
 		return rc;
 	}
-	/* BOOT accepts a 128 KiB recipe; a single striped disk can list many
-	 * paths, even though each individual path fits PATH_MAX. */
-	char *line = NULL;
-	size_t line_size = 0;
-	ssize_t length;
+	char line[PATH_MAX + 64];
 	unsigned row = 0;
 	int rc = 0;
-	while ((length = getline(&line, &line_size, fp)) >= 0) {
+	while (fgets(line, sizeof(line), fp)) {
 		row++;
-		if (length >= 131072) {
-			rc = -E2BIG;
-			break;
+		if (!strchr(line, '\n') && !feof(fp)) {
+			/* BOOT parses disk.N from the same file, up to 128 KiB total.
+			 * Its striped part list can exceed PATH_MAX on the PS5. */
+			char *head = trim(line);
+			if (strncmp(head, "disk.", 5) || !strchr(head, '=')) {
+				rc = -E2BIG;
+				break;
+			}
+			size_t length = strlen(line);
+			do {
+				if (!fgets(line, sizeof(line), fp)) {
+					if (ferror(fp))
+						rc = -EIO;
+					break;
+				}
+				length += strlen(line);
+				if (length >= 131072) {
+					rc = -E2BIG;
+					break;
+				}
+			} while (!strchr(line, '\n') && !feof(fp));
+			if (rc)
+				break;
+			continue;
 		}
 		char *key = trim(line);
 		if (*key == '\0' || *key == '#')
@@ -132,10 +149,9 @@ static int load_file(struct ps5wl_runtime_config *config, const char *path, char
 			break;
 	}
 	if (ferror(fp) && !rc)
-		rc = errno == ENOMEM ? -ENOMEM : -EIO;
+		rc = -EIO;
 	if (rc)
 		snprintf(error, error_size, "invalid session config %s at line %u", path, row);
-	free(line);
 	fclose(fp);
 	return rc;
 }
