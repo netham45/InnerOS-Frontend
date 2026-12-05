@@ -32,17 +32,22 @@
 +#endif
 +
  static const struct pipe_driver_query_info zink_specific_queries[] = {
-@@ -427,7 +454,11 @@ destroy_query(struct zink_context *ctx, struct zink_query *query)
+@@ -427,7 +454,15 @@ destroy_query(struct zink_context *ctx, struct zink_query *query)
  
     struct zink_query_start *starts = query->starts.data;
     unsigned num_starts = query->starts.capacity / sizeof(struct zink_query_start);
 +   query_trace("free", ctx, query, num_starts, NULL, NULL, 0);
     for (unsigned j = 0; j < num_starts; j++) {
        for (unsigned i = 0; i < PIPE_MAX_VERTEX_STREAMS; i++) {
-+         if (starts[j].vkq[i])
++         struct zink_vk_query *vkq = starts[j].vkq[i];
++         if (vkq) {
 +            query_trace("free-vkq", ctx, query, j * PIPE_MAX_VERTEX_STREAMS + i,
-+                        starts[j].vkq[i], NULL, 0);
-          unref_vk_query(ctx, starts[j].vkq[i]);
++                        vkq, NULL, 0);
++            query_trace("free-ref", ctx, query, j * PIPE_MAX_VERTEX_STREAMS + i,
++                        vkq, vkq->pool, vkq->refcount);
++         }
+-         unref_vk_query(ctx, starts[j].vkq[i]);
++         unref_vk_query(ctx, vkq);
        }
 @@ -502,4 +533,5 @@ query_pool_get_range(struct zink_context *ctx, struct zink_query *q)
           vkq->query_id = pool->last_range++;
