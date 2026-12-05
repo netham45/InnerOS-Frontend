@@ -4,6 +4,7 @@
 
 #include "radv_ps5_direct_ranges.h"
 #include "radv_ps5_heap_budget.h"
+#include "radv_ps5_direct_budget.h"
 
 #define MIB (UINT64_C(1) << 20)
 
@@ -92,6 +93,20 @@ main(void)
    const struct radv_ps5_heap_bytes title = radv_ps5_heap_sizes(
       8448 * MIB, radv_ps5_gpu_capacity(11712 * MIB, 5120 * MIB), true);
    assert(title.local == 5632 * MIB && title.gtt == 512 * MIB);
+   /* Two VkDevices share a physical Direct quota, including replay and
+    * fragmented pieces; borrowed SHM or aliases consume none of it. */
+   const uint64_t physical_cap = radv_ps5_direct_budget_bytes(11712 * MIB, 5120 * MIB);
+   assert(physical_cap == 6080 * MIB);
+   assert(radv_ps5_direct_budget_bytes(11712 * MIB, 7000 * MIB) == 4200 * MIB);
+   assert(radv_ps5_direct_budget_bytes(3000 * MIB, 7000 * MIB) == 0);
+   assert(radv_ps5_direct_budget_bytes(11712 * MIB, 0) == 6144 * MIB);
+   uint64_t physically_owned = 3000 * MIB; /* Device A */
+   assert(radv_ps5_direct_budget_admits(physically_owned, 3080 * MIB, physical_cap));
+   physically_owned += 3080 * MIB; /* Device B reaches the single title cap. */
+   assert(!radv_ps5_direct_budget_admits(physically_owned, RADV_PS5_PAGE_BYTES, physical_cap));
+   physically_owned -= 80 * MIB; /* Native release, after the last direct owner. */
+   assert(radv_ps5_direct_budget_admits(physically_owned, 80 * MIB, physical_cap));
+   assert(!radv_ps5_direct_budget_admits(UINT64_MAX, 1, physical_cap));
    uint64_t total = radv_ps5_direct_free_total(1000 * MIB, find_hole, NULL, &complete);
    assert(complete && total == 91 * MIB); /* largest is 41 MiB */
    /* The old 64-piece diagnostic understated free space after page tables
@@ -154,6 +169,6 @@ main(void)
       const uint64_t headroom = largest > 64 * MIB ? largest - 64 * MIB : 0;
       assert(budget.local + budget.gtt - usage.local - usage.gtt <= headroom);
    }
-   puts("PS5 RADV memory: sampled extents, scattered range mapping and heap budget passed");
+   puts("PS5 RADV memory: sampled extents, scattered range mapping and title-wide physical budget passed");
    return 0;
 }
