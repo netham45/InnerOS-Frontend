@@ -10,8 +10,12 @@ resource has no backing at that time the struct goes to a host-only pointer and 
 (GL_QUERY_RESULT_AVAILABLE never true: an application waiting on it never advances).
 This test drives the exact commands (CREATE_OBJECT query, BEGIN/END_QUERY, GET_QUERY_RESULT with wait) and reads the
 guest RAM file the window aliases.
+The bounded concurrent stress at the end drives the query's Zink allocation
+and destruction paths across guest contexts, including context teardown with
+an active query; it is not by itself proof of the PS5 fault's cause.
 """
 import importlib.util
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -130,17 +134,17 @@ def run(exe):
             check('query buffer created', ar.status(a, CREATE, [rid, 0, 64, CUSTOM, 16, 1, 1, 1, 0, 0, 0]) == 0)
             check('query buffer backing attached (one RAMMAP window)',
                   ar.status(a, ATTACH_RUNS, [rid, 1, 0, 1] + ar.run_words([(off, 0x1000)])) == 0)
-            st = query_round('occlusion query', rid, 1, True, off, 0)
+            st = query_round('occlusion query', rid, 1, True, off, 0, fence_value=1)
             check('guest RAM holds query_state=DONE after GET_QUERY_RESULT(wait) (host wrote through the window): %r' % (st,),
                   st is not None and st[0] == QUERY_DONE)
             check('result_size is 4 (counter) and the sample count is 0 (nothing drawn)', st[1] == 4 and st[2] == 0)
 
-            # 2. a TIMESTAMP-elapsed (timer) query: 8-byte result path
+            # 2. a TIME_ELAPSED (timer) query: 8-byte result path
             rid2, off2 = 202, 0x310000
             check('second query buffer', ar.status(a, CREATE, [rid2, 0, 64, CUSTOM, 16, 1, 1, 1, 0, 0, 0]) == 0)
             check('second backing attached',
                   ar.status(a, ATTACH_RUNS, [rid2, 1, 0, 1] + ar.run_words([(off2, 0x1000)])) == 0)
-            st2 = query_round('timer query (TIMESTAMP=4)', rid2, 2, True, off2, 4, fence_value=1)
+            st2 = query_round('timer query (TIME_ELAPSED=4)', rid2, 2, True, off2, 4, fence_value=2)
             check('timer query reaches DONE with an 8-byte result by its covering fence: %r' % (st2,),
                   st2 is not None and st2[0] == QUERY_DONE and st2[1] == 8)
 
@@ -151,11 +155,10 @@ def run(exe):
                 check('timestamp query buffer %d' % i, ar.status(a, CREATE, [rid4, 0, 64, CUSTOM, 16, 1, 1, 1, 0, 0, 0]) == 0)
                 check('timestamp backing %d' % i,
                       ar.status(a, ATTACH_RUNS, [rid4, 1, 0, 1] + ar.run_words([(0x330000 + i * 0x1000, 0x1000)])) == 0)
-                words = [cmd('VIRGL_CCMD_CREATE_OBJECT', 'VIRGL_OBJECT_QUERY', 4), 20 + i, 4, 0, rid4,
+                words = [cmd('VIRGL_CCMD_CREATE_OBJECT', 'VIRGL_OBJECT_QUERY', 4), 20 + i, 2, 0, rid4,
                          cmd('VIRGL_CCMD_END_QUERY', None, 1), 20 + i,
                          cmd('VIRGL_CCMD_GET_QUERY_RESULT', None, 2), 20 + i, 1]
-                submit(words)
-                time.sleep(0.2)
+                fenced(words, 3 + i)
                 ts.append(struct.unpack('<IIQ', get(0x330000 + i * 0x1000, 16)))
             print('info timestamp queries (END only): %r' % (ts,))
             check('timestamp (glQueryCounter) results arrive and are non-zero / non-decreasing',
@@ -170,7 +173,7 @@ def run(exe):
                 put(off, struct.pack('<IIQ', 0, 0, 0))
                 words = [cmd('VIRGL_CCMD_BEGIN_QUERY', None, 1), 1, cmd('VIRGL_CCMD_END_QUERY', None, 1), 1,
                          cmd('VIRGL_CCMD_GET_QUERY_RESULT', None, 2), 1, 1]
-                done = fenced(words, i + 2)
+                done = fenced(words, i + 6)
                 got = struct.unpack('<I', get(off, 4))[0]
                 if not done or got != QUERY_DONE:
                     misses += 1
@@ -208,7 +211,7 @@ def run(exe):
                     if time.monotonic() >= deadline or server.poll() is not None:
                         raise RuntimeError('the native query never ran on its owner')
                     time.sleep(.01)
-                check('unrelated VirGL timeline retires while query publication is held', fenced([0], 32))
+                check('unrelated VirGL timeline retires while query publication is held', fenced([0], 40))
                 check('held query timeline did not retire early', not select.select([wait_fd], [], [], 0)[0])
                 check('held query bytes stayed NEW', struct.unpack('<I', get(blocked_off, 4))[0] == QUERY_NEW)
                 os.write(gate_write, b'\1')
@@ -238,6 +241,74 @@ def run(exe):
             query_round('unbacked query', rid3, 3, False, off3, 0)
             check('without a backing the guest page is untouched (query would stay NEW for the guest)',
                   struct.unpack('<IIQ', get(off3, 16)) == (0xdead, 0xbeef, 0x1122334455667788))
+            def stress_owner(owner):
+                conn = wire.Conn(path / 'vtest', 'query-stress-%d' % owner, capset=2)
+                off = 0x400000 + owner * 0x1000
+                rid = 400 + owner
+                try:
+                    if ar.status(conn, CREATE, [rid, 0, 64, CUSTOM, 16, 1, 1, 1, 0, 0, 0]) != 0:
+                        return False
+                    if ar.status(conn, ATTACH_RUNS, [rid, 1, 0, 1] +
+                                 ar.run_words([(off, 0x1000)])) != 0:
+                        return False
+                    conn.send(19, [0, 0])
+                    sync, = conn.recv(19, 1)
+                    # A second GL query survives all rounds. Each new begin
+                    # clears starts.size without releasing older capacity
+                    # slots, which remain owned until final destruction.
+                    conn.send(SUBMIT_CMD, [cmd('VIRGL_CCMD_CREATE_OBJECT', 'VIRGL_OBJECT_QUERY', 4),
+                                           3, 4, 0, rid])
+                    conn.send(GET_STATUS)
+                    if conn.recv(GET_STATUS, 1)[0] != 0:
+                        return False
+                    for iteration in range(24):
+                        # Recycle one GL handle while the long-lived query
+                        # accumulates and reuses its Vulkan starts allocation.
+                        elapsed = iteration & 1
+                        qtype = 4 if elapsed else 2
+                        words = [cmd('VIRGL_CCMD_CREATE_OBJECT', 'VIRGL_OBJECT_QUERY', 4),
+                                 1, qtype, 0, rid]
+                        if elapsed:
+                            words += [cmd('VIRGL_CCMD_BEGIN_QUERY', None, 1), 1]
+                        words += [cmd('VIRGL_CCMD_END_QUERY', None, 1), 1,
+                                  cmd('VIRGL_CCMD_GET_QUERY_RESULT', None, 2), 1, 1,
+                                  cmd('VIRGL_CCMD_DESTROY_OBJECT', 'VIRGL_OBJECT_QUERY', 1), 1]
+                        words += [cmd('VIRGL_CCMD_BEGIN_QUERY', None, 1), 3,
+                                  cmd('VIRGL_CCMD_END_QUERY', None, 1), 3,
+                                  cmd('VIRGL_CCMD_GET_QUERY_RESULT', None, 2), 3, 1]
+                        value = iteration + 1
+                        conn.send(24, [1, 1, 9, len(words), 9 + len(words), 1, 0, 0, 0]
+                                  + words + [sync, value, 0])
+                        conn.send(23, [0, 5000, sync, value, 0])
+                        conn.recv(23, 0)
+                        fd = conn.recv_fd()
+                        try:
+                            if not select.select([fd], [], [], 5)[0] or os.read(fd, 1) != b'\x01':
+                                return False
+                        finally:
+                            os.close(fd)
+                        conn.send(GET_STATUS)
+                        if conn.recv(GET_STATUS, 1)[0] != 0:
+                            return False
+                    conn.send(SUBMIT_CMD, [cmd('VIRGL_CCMD_DESTROY_OBJECT', 'VIRGL_OBJECT_QUERY', 1), 3])
+                    conn.send(GET_STATUS)
+                    if conn.recv(GET_STATUS, 1)[0] != 0:
+                        return False
+                    # Tear down a live time-elapsed query without END/DELETE.
+                    # GL context destruction must finish it and release its
+                    # Zink starts only after the guest owner relinquishes it.
+                    words = [cmd('VIRGL_CCMD_CREATE_OBJECT', 'VIRGL_OBJECT_QUERY', 4),
+                             2, 4, 0, rid, cmd('VIRGL_CCMD_BEGIN_QUERY', None, 1), 2]
+                    conn.send(SUBMIT_CMD, words)
+                    conn.send(GET_STATUS)
+                    return conn.recv(GET_STATUS, 1)[0] == 0
+                finally:
+                    conn.s.close()
+
+            with ThreadPoolExecutor(max_workers=12) as workers:
+                stress = list(workers.map(stress_owner, range(12)))
+            check('12 concurrent VirGL owners recycle timestamp/time-elapsed queries and close mid-query',
+                  all(stress) and server.poll() is None)
             check('connection alive', a.alive() and server.poll() is None)
         except Exception:
             log.seek(0)
