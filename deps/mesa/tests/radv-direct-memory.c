@@ -85,12 +85,23 @@ int
 main(void)
 {
    bool complete;
+   assert(radv_ps5_gpu_capacity(11712 * MIB, 5120 * MIB) == 6144 * MIB);
+   assert(radv_ps5_gpu_capacity(11712 * MIB, 7000 * MIB) == 4712 * MIB);
+   assert(radv_ps5_gpu_capacity(3000 * MIB, 7000 * MIB) == 0);
+   assert(radv_ps5_gpu_capacity(11712 * MIB, 0) == 6144 * MIB);
+   const struct radv_ps5_heap_bytes title = radv_ps5_heap_sizes(
+      8448 * MIB, radv_ps5_gpu_capacity(11712 * MIB, 5120 * MIB), true);
+   assert(title.local == 5632 * MIB && title.gtt == 512 * MIB);
    uint64_t total = radv_ps5_direct_free_total(1000 * MIB, find_hole, NULL, &complete);
    assert(complete && total == 91 * MIB); /* largest is 41 MiB */
+   /* The old 64-piece diagnostic understated free space after page tables
+    * fragmented the pool into many free runs. */
+   total = radv_ps5_direct_free_total(200 * RADV_PS5_PAGE_BYTES, find_page, NULL, &complete);
+   assert(complete && total == 100 * RADV_PS5_PAGE_BYTES);
    total = radv_ps5_direct_free_total(0, find_hole, NULL, &complete);
    assert(complete && !total);
    total = radv_ps5_direct_free_total(1000 * MIB, find_page, NULL, &complete);
-   assert(!complete && total > 0 && total <= RADV_PS5_MAX_DIRECT_PIECES * RADV_PS5_PAGE_BYTES);
+   assert(!complete && total > 0 && total <= RADV_PS5_MAX_FREE_PIECES * RADV_PS5_PAGE_BYTES);
 
    struct fragmented f = {.fail_at = 2};
    struct radv_ps5_direct_piece acquired[RADV_PS5_MAX_DIRECT_PIECES];

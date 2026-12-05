@@ -335,7 +335,7 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses at any siz
  		*;
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,107 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PS5_DIRECT_RANGES_H
 +#define RADV_PS5_DIRECT_RANGES_H
@@ -343,6 +343,9 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses at any siz
 +#include "radv_ps5_platform.h"
 +
 +#define RADV_PS5_MAX_DIRECT_PIECES 64
++/* The per-BO scatter limit is not a limit on the number of independent free
++ * runs in the title's pool. This scan runs only on the diagnostic worker. */
++#define RADV_PS5_MAX_FREE_PIECES 4096
 +
 +struct radv_ps5_direct_piece {
 +   int64_t physical;
@@ -386,11 +389,11 @@ radv/ps5: map fragmented device-local BOs as contiguous GPU addresses at any siz
 +static inline uint64_t
 +radv_ps5_direct_free_total(uint64_t pool, radv_ps5_find_direct find, void *data, bool *complete)
 +{
-+   struct range { uint64_t start, end; } pending[RADV_PS5_MAX_DIRECT_PIECES];
++   struct range { uint64_t start, end; } pending[RADV_PS5_MAX_FREE_PIECES];
 +   unsigned count = 0;
 +   uint64_t total = 0;
 +   struct range range = {0, pool};
-+   for (unsigned i = 0; i < RADV_PS5_MAX_DIRECT_PIECES; ++i) {
++   for (unsigned i = 0; i < RADV_PS5_MAX_FREE_PIECES; ++i) {
 +      struct radv_ps5_direct_piece piece;
 +      if (range.end - range.start >= RADV_PS5_PAGE_BYTES &&
 +          find(data, range.start, range.end, RADV_PS5_PAGE_BYTES, &piece) &&

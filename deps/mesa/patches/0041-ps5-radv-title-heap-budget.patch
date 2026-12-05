@@ -2,7 +2,7 @@ radv/ps5: separate the title heap ceiling from live aligned headroom
 
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,60 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PS5_HEAP_BUDGET_H
 +#define RADV_PS5_HEAP_BUDGET_H
@@ -17,6 +17,16 @@ radv/ps5: separate the title heap ceiling from live aligned headroom
 +radv_ps5_heap_min(uint64_t a, uint64_t b)
 +{
 +   return a < b ? a : b;
++}
++/* All Vulkan heaps share one physical title budget. Donated guest RAM is
++ * already allocated from the same pool and cannot be promised to RADV. */
++#define RADV_PS5_TITLE_GPU_BYTES (UINT64_C(6144) << 20)
++
++static inline uint64_t
++radv_ps5_gpu_capacity(uint64_t pool, uint64_t donated)
++{
++   const uint64_t remaining = pool - radv_ps5_heap_min(pool, donated);
++   return radv_ps5_heap_min(remaining, RADV_PS5_TITLE_GPU_BYTES);
 +}
 +
 +static inline struct radv_ps5_heap_bytes
@@ -92,7 +102,7 @@ radv/ps5: separate the title heap ceiling from live aligned headroom
  
 +#ifdef RADV_PS5
 +   const uint64_t pool = radv_ps5_memory_pool_bytes();
-+   const uint64_t capacity = pool - MIN2(pool, p_atomic_read(&radv_ps5_donated_bytes));
++   const uint64_t capacity = radv_ps5_gpu_capacity(pool, p_atomic_read(&radv_ps5_donated_bytes));
 +   const struct radv_ps5_heap_bytes size = radv_ps5_heap_sizes(
 +      gtt_size + visible_vram_size, capacity, !instance->drirc.performance.enable_unified_heap_on_apu);
 +   visible_vram_size = size.local;
