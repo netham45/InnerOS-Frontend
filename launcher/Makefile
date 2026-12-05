@@ -6,6 +6,7 @@ EGL_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libEGL.so.1.0.0
 GL_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libGL.so.1.2.0
 GALLIUM_LIBRARY ?= $(REPO)/build/ps5/sysroot/lib/libgallium-26.2.0.so
 DIAGNOSTIC_SECONDS ?= 75
+DIAGNOSTIC_VULKAN ?=
 export PS5WL_DATA_ROOT ?= /data/ps5wl
 PS5WL_LIB_DIR := $(if $(filter /data/ps5wl,$(PS5WL_DATA_ROOT)),$(PS5WL_DATA_ROOT),$(PS5WL_DATA_ROOT)/lib)
 DESKTOP_SESSION ?= 0
@@ -40,7 +41,7 @@ CC := $(REPO)/cross/bin/prospero-clang
 override LDFLAGS += -Wl,--build-id=md5
 CPPFLAGS += -I$(REPO)/common/ps5log -Ivendor
 CPPFLAGS += -DPS5WL_DATA_ROOT='"$(PS5WL_DATA_ROOT)"' -DPS5WL_LIB_DIR='"$(PS5WL_LIB_DIR)"'
-CFLAGS ?= -O2 -g
+CFLAGS ?= -O2 -DNDEBUG
 CFLAGS += -Wall -Wextra -pthread -ffile-prefix-map=$(REPO)=.
 LDLIBS += -pthread -lkernel_sys -lSceSystemService -lSceUserService -lSceAppInstUtil
 LOADER_SOURCES := hbldr.c fs.c vendor/elfldr.c vendor/pt.c $(REPO)/common/ps5log/ps5log.c
@@ -53,8 +54,14 @@ payload.elf: $(PAYLOAD) FORCE
 	cp $(PAYLOAD) $@
 diagnostic.elf: $(DIAGNOSTIC) FORCE
 	cp "$(DIAGNOSTIC)" $@
-ps5wl-launch-diag.elf: diagnostic.c $(LOADER_SOURCES) hbldr.h fs.h diagnostic.elf Makefile $(CC)
-	$(CC) $(CPPFLAGS) -DPS5WL_DIAGNOSTIC_SECONDS=$(DIAGNOSTIC_SECONDS) $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
+ifneq ($(strip $(DIAGNOSTIC_VULKAN)),)
+DIAGNOSTIC_ASSETS := diagnostic-vulkan.so
+DIAGNOSTIC_CPPFLAGS = -DPS5WL_DIAGNOSTIC_VULKAN_SHA256=\"$$(sha256sum diagnostic-vulkan.so | cut -d' ' -f1)\"
+diagnostic-vulkan.so: $(DIAGNOSTIC_VULKAN) FORCE
+	cp "$(DIAGNOSTIC_VULKAN)" $@
+endif
+ps5wl-launch-diag.elf: diagnostic.c $(LOADER_SOURCES) hbldr.h fs.h diagnostic.elf $(DIAGNOSTIC_ASSETS) Makefile $(CC)
+	$(CC) $(CPPFLAGS) -DPS5WL_DIAGNOSTIC_SECONDS=$(DIAGNOSTIC_SECONDS) $(DIAGNOSTIC_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LDLIBS) -o $@
 demo.elf: $(DEMO) FORCE
 	cp $(DEMO) $@
 vulkan.so: $(VULKAN_LIBRARY) FORCE
@@ -136,5 +143,5 @@ clean:
 	rm -f ps5wl-install.elf ps5wl-install.elf.gpud-source-receipt.json ps5wl-install.elf.toolchain.json ps5wl-install.elf.sha256 \
 		ps5wl-install-desktop.elf ps5wl-install-desktop.elf.gpud-source-receipt.json ps5wl-install-desktop.elf.toolchain.json ps5wl-install-desktop.elf.sha256 \
 		ps5wl-uninstall.elf ps5wl-launch-probe.elf ps5wl-launch-test.elf ps5wl-launch-input.elf \
-		ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf \
+		ps5wl-launch-state.elf ps5wl-close.elf ps5wl-launch-diag.elf payload.elf diagnostic.elf diagnostic-vulkan.so \
 		demo.elf vulkan.so egl.so gl.so gallium.so icon0.png

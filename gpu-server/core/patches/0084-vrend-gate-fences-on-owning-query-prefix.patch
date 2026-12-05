@@ -1,0 +1,253 @@
+Subject: [PATCH] vrend: gate fence retirement on the owning query prefix
+
+A completed native sync is not permission to retire a fence until the
+covered queries' bytes are in guest-visible backing. Take the query
+watermark at fence creation, and keep earlier unfinished queries from
+blocking fences on other contexts. Keep query GL work under the existing
+embedder ownership and never hold the native fence-list lock across it.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -26,6 +26,9 @@
+ #endif
+ 
+ #include <unistd.h>
++#if defined(__linux__) && !defined(PS5WL_PS5)
++#include <poll.h>
++#endif
+ #include <stdatomic.h>
+ #include <stdio.h>
+ #ifndef WIN32
+@@ -181,6 +184,7 @@
+    struct vrend_context *ctx;
+    uint32_t flags;
+    uint64_t fence_id;
++   uint64_t query_through;
+ #ifdef HAVE_EPOXY_EGL_H
+    bool use_egl_fence;
+ #endif
+@@ -196,6 +200,7 @@
+ 
+ struct vrend_query {
+    struct list_head waiting_queries;
++   uint64_t sequence;
+ 
+    GLuint id;
+    GLuint type;
+@@ -937,6 +942,12 @@
+    bool in_error;
+    bool ctx_switch_pending;
+    unsigned waiting_queries; /* query results polled before fence retirement */
++   struct list_head waiting_query_list;
++   uint64_t query_sequence;
++   bool fence_poll_blocked;
++#if defined(__linux__) && !defined(PS5WL_PS5)
++   int test_query_gate;
++#endif
+ 
+    enum virgl_ctx_errors last_error;
+ 
+@@ -8135,7 +8146,8 @@
+ }
+ #endif
+ 
+-static void vrend_renderer_check_queries(void);
++static void vrend_renderer_check_queries(void); /* legacy async callback mode */
++static bool vrend_check_context_queries(struct vrend_context *ctx, uint64_t through);
+ 
+ void vrend_renderer_poll(void) {
+    if (vrend_state.use_async_fence_cb) {
+@@ -8842,12 +8854,19 @@
+       grctx->debug_name[sizeof(grctx->debug_name) - 1] = 0;
+    }
+ 
++#if defined(__linux__) && !defined(PS5WL_PS5)
++   grctx->test_query_gate = -1;
++   const char *test_gate = getenv("GPUD_HOST_TEST_VIRGL_QUERY_GATE");
++   if (test_gate && !strcmp(grctx->debug_name, "query-prefix-blocked"))
++      grctx->test_query_gate = atoi(test_gate);
++#endif
+    VREND_DEBUG(dbg_caller, grctx, "create context\n");
+ 
+    grctx->ctx_id = id;
+ 
+    list_inithead(&grctx->sub_ctxs);
+    list_inithead(&grctx->vrend_resources);
++   list_inithead(&grctx->waiting_query_list);
+ 
+ #ifdef ENABLE_VIDEO
+    grctx->video = vrend_video_create_context(grctx);
+@@ -12274,6 +12293,7 @@
+    fence->ctx = ctx;
+    fence->flags = flags;
+    fence->fence_id = fence_id;
++   fence->query_through = ctx->query_sequence;
+ 
+ #ifdef HAVE_EPOXY_EGL_H
+    /* Only ctx0 needs a native fence fd for Venus export.  Guest virgl
+@@ -12349,61 +12369,57 @@
+ 
+ void vrend_renderer_check_fences(void)
+ {
+-   struct list_head retired_fences;
++   struct list_head ready, blocked;
+ 
+    assert(!vrend_state.use_async_fence_cb);
+ 
+-   list_inithead(&retired_fences);
++   list_inithead(&ready);
++   list_inithead(&blocked);
+ 
+    if (vrend_state.sync_thread) {
+       vrend_flush_sync_wake();
+       mtx_lock(&vrend_state.fence_mutex);
+-      list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+-         /* vrend_free_fences_for_context might have marked the fence invalid
+-          * by setting fence->ctx to NULL
+-          */
+-         if (!fence->ctx) {
+-            free_fence_locked(fence);
+-            continue;
+-         }
+-
+-         if (need_fence_retire_signal_locked(fence, &vrend_state.fence_list)) {
+-            list_del(&fence->fences);
+-            list_addtail(&fence->fences, &retired_fences);
+-         } else {
+-            free_fence_locked(fence);
+-         }
+-      }
++      list_replace(&vrend_state.fence_list, &ready);
++      list_inithead(&vrend_state.fence_list);
+       mtx_unlock(&vrend_state.fence_mutex);
+    } else {
+       vrend_renderer_force_ctx_0();
+ 
+       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
+-         if (do_wait(fence, /* can_block */ false)) {
+-            list_del(&fence->fences);
+-            list_addtail(&fence->fences, &retired_fences);
+-         } else {
+-            /* don't bother checking any subsequent ones */
++         if (!do_wait(fence, /* can_block */ false))
+             break;
+-         }
+-      }
+-
+-      list_for_each_entry_safe(struct vrend_fence, fence, &retired_fences, fences) {
+-         if (!need_fence_retire_signal_locked(fence, &retired_fences))
+-            free_fence_locked(fence);
+-      }
+-   }
+-
+-   if (list_is_empty(&retired_fences))
+-      return;
+-
+-   vrend_renderer_check_queries();
+-
+-   list_for_each_entry_safe(struct vrend_fence, fence, &retired_fences, fences) {
++         list_del(&fence->fences);
++         list_addtail(&fence->fences, &ready);
++      }
++   }
++
++   /* The caller serializes query GL access and context teardown. The fence
++    * mutex owns only queues shared with the native wait thread. The query
++    * prefix belongs to the fence's context, not to another guest or to
++    * queries submitted after creation of this fence. */
++   list_for_each_entry_safe(struct vrend_fence, fence, &ready, fences) {
+       struct vrend_context *ctx = fence->ctx;
+-      ctx->fence_retire(fence->fence_id, ctx->fence_retire_data);
+-
+-      free_fence_locked(fence);
++      if (!ctx || !need_fence_retire_signal_locked(fence, &ready)) {
++         free_fence_locked(fence);
++      } else if (ctx->fence_poll_blocked ||
++                 !vrend_check_context_queries(ctx, fence->query_through)) {
++         ctx->fence_poll_blocked = true;
++         list_del(&fence->fences);
++         list_addtail(&fence->fences, &blocked);
++      } else {
++         ctx->fence_retire(fence->fence_id, ctx->fence_retire_data);
++         free_fence_locked(fence);
++      }
++   }
++
++   if (!list_is_empty(&blocked)) {
++      list_for_each_entry(struct vrend_fence, fence, &blocked, fences)
++         fence->ctx->fence_poll_blocked = false;
++      if (vrend_state.sync_thread)
++         mtx_lock(&vrend_state.fence_mutex);
++      list_splice(&blocked, &vrend_state.fence_list);
++      if (vrend_state.sync_thread)
++         mtx_unlock(&vrend_state.fence_mutex);
+    }
+ }
+ 
+@@ -12442,6 +12458,13 @@
+ 
+ static bool vrend_check_query(struct vrend_query *query)
+ {
++#if defined(__linux__) && !defined(PS5WL_PS5)
++   if (query->ctx->test_query_gate >= 0) {
++      struct pollfd gate = { .fd = query->ctx->test_query_gate, .events = POLLIN };
++      if (poll(&gate, 1, 0) != 1 || !(gate.revents & POLLIN))
++         return false;
++   }
++#endif
+    struct virgl_host_query_state state;
+    bool ret;
+ 
+@@ -12525,6 +12548,32 @@
+       query->ctx->waiting_queries--;
+       list_delinit(&query->waiting_queries);
+    }
++}
++
++static bool vrend_check_context_queries(struct vrend_context *ctx, uint64_t through)
++{
++   bool ready = true;
++   struct vrend_sub_context *saved_sub = ctx->sub;
++   list_for_each_entry_safe(struct vrend_query, query, &ctx->waiting_query_list, waiting_queries) {
++      if (query->sequence > through)
++         break;
++      if (!vrend_hw_switch_context_with_sub(ctx, query->sub_ctx_id) ||
++          !vrend_check_query(query)) {
++         ready = false;
++         continue;
++      }
++      vrend_remove_waiting_query(query);
++   }
++
++   /* Polling a query from an older subcontext must not change the
++    * subcontext selected by the guest's command stream. */
++   if (ctx->sub != saved_sub) {
++      ctx->sub = saved_sub;
++      current_hw_ctx = NULL;
++      ctx->ctx_switch_pending = true;
++      vrend_finish_context_switch(ctx);
++   }
++   return ready;
+ }
+ 
+ static void vrend_renderer_check_queries(void)
+@@ -12808,12 +12857,16 @@
+    if (ret) {
+       vrend_remove_waiting_query(q);
+    } else if (list_is_empty(&q->waiting_queries)) {
+-      list_addtail(&q->waiting_queries, &vrend_state.waiting_query_list);
++      struct list_head *waiting = vrend_state.use_async_fence_cb ?
++            &vrend_state.waiting_query_list : &ctx->waiting_query_list;
++      q->sequence = ++ctx->query_sequence;
++      list_addtail(&q->waiting_queries, waiting);
+       ctx->waiting_queries++;
+    }
+ 
+-   atomic_store(&vrend_state.has_waiting_queries,
+-                !list_is_empty(&vrend_state.waiting_query_list));
++   if (vrend_state.use_async_fence_cb)
++      atomic_store(&vrend_state.has_waiting_queries,
++                   !list_is_empty(&vrend_state.waiting_query_list));
+    return 0;
+ }
+ 

@@ -1,0 +1,151 @@
+Stock Venus sends AllocateMemory without a reply, then waits in the
+shareable CREATE_BLOB ioctl. On a legitimate ENOMEM it frees the failed
+allocation ID. Keep a cleanup-only record for that asynchronous allocation
+until FreeMemory; reject all attempts to bind or export it. Synchronous
+callers get the original error and no record.
+
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -121,6 +121,7 @@
+ /* base class for all objects */
+ struct vkr_object {
+    VkObjectType type;
++   bool memory_alloc_refused; /* an asynchronous allocation ID, only valid for cleanup */
+    vkr_object_id id;
+ 
+    union {
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -320,7 +320,7 @@
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+    struct vkr_device_memory *mem = vkr_context_get_object(ctx, blob_id);
+-   if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY)
++   if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY || mem->base.memory_alloc_refused)
+       return false;
+ 
+    struct virgl_context_blob blob;
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -219,7 +219,8 @@
+          vk->DestroyFence(device, obj->handle.fence, NULL);
+          break;
+       case VK_OBJECT_TYPE_DEVICE_MEMORY:
+-         vk->FreeMemory(device, obj->handle.device_memory, NULL);
++         if (!obj->memory_alloc_refused)
++            vk->FreeMemory(device, obj->handle.device_memory, NULL);
+          break;
+       case VK_OBJECT_TYPE_BUFFER:
+          vk->DestroyBuffer(device, obj->handle.buffer, NULL);
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -232,7 +232,27 @@
+ 
+ #endif /* ENABLE_MINIGBM_ALLOCATION */
+ 
++/* Stock Venus submits vkAllocateMemory without a reply and synchronizes via
++ * CREATE_BLOB. If either admission or the ICD refuses the allocation, that
++ * ioctl reports ENOMEM. The guest then frees the ID it submitted. Retain
++ * just that ID, not a native allocation, until the cleanup arrives. */
+ static void
++vkr_device_memory_record_refusal(struct vkr_context *ctx, struct vkr_device *dev,
++                                const struct vn_command_vkAllocateMemory *args)
++{
++   if (args->generate_reply)
++      return;
++   struct vkr_device_memory *mem = vkr_context_alloc_object(
++      ctx, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY, args->pMemory);
++   if (!mem)
++      return;
++   mem->base.memory_alloc_refused = true;
++   mem->device = dev;
++   mem->udmabuf_fd = -1;
++   vkr_device_add_object(ctx, dev, &mem->base);
++}
++
++static void
+ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkAllocateMemory *args)
+ {
+@@ -486,6 +506,7 @@
+ 
+    if (shareable_linear && !gpud_venus_linear_reserve(alloc_info->allocationSize)) {
+       args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      vkr_device_memory_record_refusal(ctx, dev, args);
+       return;
+    }
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+@@ -496,6 +517,9 @@
+          close(local_import_info.fd);
+       if (gbm_bo)
+          vkr_gbm_bo_destroy(gbm_bo);
++      if (shareable_linear && (args->ret == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
++                              args->ret == VK_ERROR_OUT_OF_HOST_MEMORY))
++         vkr_device_memory_record_refusal(ctx, dev, args);
+       return;
+    }
+ 
+@@ -521,6 +545,16 @@
+    if (!mem)
+       return;
+ 
++   if (mem->base.memory_alloc_refused) {
++      struct vkr_device *dev = vkr_device_from_handle(args->device);
++      if (dev != mem->device) {
++         vkr_context_set_fatal(dispatch->data);
++         return;
++      }
++      vkr_device_remove_object(dispatch->data, dev, &mem->base);
++      return;
++   }
++
+    vkr_device_memory_release(mem);
+    vkr_device_memory_destroy_and_remove(dispatch->data, args);
+ }
+--- a/src/venus/venus-protocol/vn_protocol_renderer_defines.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_defines.h
+@@ -752,6 +752,7 @@
+     const VkMemoryAllocateInfo* pAllocateInfo;
+     const VkAllocationCallbacks* pAllocator;
+     VkDeviceMemory* pMemory;
++    bool generate_reply;
+ 
+     VkResult ret;
+ };
+--- a/src/venus/venus-protocol/vn_protocol_renderer_device_memory.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_device_memory.h
+@@ -815,7 +815,11 @@
+ static inline void vn_decode_vkFreeMemory_args_temp(struct vn_cs_decoder *dec, struct vn_command_vkFreeMemory *args)
+ {
+     vn_decode_VkDevice_lookup(dec, &args->device);
+-    vn_decode_VkDeviceMemory_lookup(dec, &args->memory);
++    /* Also accept the ID of an asynchronous allocation that was refused. */
++    uint64_t id;
++    vn_decode_uint64_t(dec, &id);
++    args->memory = (VkDeviceMemory)(uintptr_t)vn_cs_decoder_lookup_object(
++        dec, id, VK_OBJECT_TYPE_DEVICE_MEMORY);
+     if (vn_decode_simple_pointer(dec)) {
+         vn_cs_decoder_set_fatal(dec);
+     } else {
+@@ -1061,6 +1065,7 @@
+     }
+ 
+     vn_decode_vkAllocateMemory_args_temp(ctx->decoder, &args);
++    args.generate_reply = flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT;
+     if (!args.device) {
+         vn_cs_decoder_set_fatal(ctx->decoder);
+         return;
+--- a/src/venus/venus-protocol/vn_protocol_renderer_handles.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_handles.h
+@@ -212,7 +212,10 @@
+ {
+     uint64_t id;
+     vn_decode_uint64_t(dec, &id);
+-    *val = (VkDeviceMemory)(uintptr_t)vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_DEVICE_MEMORY);
++    struct vkr_object *obj = vn_cs_decoder_lookup_object(dec, id, VK_OBJECT_TYPE_DEVICE_MEMORY);
++    if (obj && obj->memory_alloc_refused)
++        vn_cs_decoder_set_fatal(dec);
++    *val = (VkDeviceMemory)(uintptr_t)obj;
+ }
+ 
+ static inline void

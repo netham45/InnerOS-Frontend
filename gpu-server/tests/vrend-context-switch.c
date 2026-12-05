@@ -9,6 +9,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#ifndef PS5WL_GPUD
+#define PS5WL_GPUD 1
+#endif
 #include "virglrenderer.h"
 #include "virgl_hw.h"
 #include "virgl_protocol.h"
@@ -63,6 +67,109 @@ static int coherent_buffer_storage(void)
     if (!ok)
         fprintf(stderr, "coherent mapped CPU writes did not reach the GPU copy\n");
     return ok ? 0 : 1;
+}
+
+static unsigned backing_releases;
+
+static void release_backing(void *ptr, uint64_t size)
+{
+    if (munmap(ptr, size) == 0)
+        backing_releases++;
+}
+
+static int shared_pinned_buffer_lifetime(void)
+{
+    if (!epoxy_has_gl_extension("GL_AMD_pinned_memory")) {
+        puts("SKIP: pinned backing lifetime requires GL_AMD_pinned_memory");
+        return 0;
+    }
+    const size_t span = 16384;
+    const uint32_t id = 19;
+    struct virgl_renderer_resource_create_args args = {
+        .handle = id, .target = 0, .format = VIRGL_FORMAT_R8_UNORM,
+        .bind = VIRGL_BIND_INDEX_BUFFER, .width = 64,
+        .height = 1, .depth = 1, .array_size = 1,
+        .flags = VIRGL_RESOURCE_FLAG_MAP_PERSISTENT | VIRGL_RESOURCE_FLAG_MAP_COHERENT,
+    };
+    if (virgl_renderer_resource_create(&args, NULL, 0))
+        return 1;
+    void *backing = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (backing == MAP_FAILED)
+        return 1;
+    if (virgl_renderer_resource_pin(id, backing, span, release_backing)) {
+        munmap(backing, span);
+        return 1;
+    }
+    virgl_renderer_ctx_attach_resource(1, id);
+    virgl_renderer_ctx_attach_resource(2, id);
+    uint32_t bind[] = {VIRGL_CMD0(VIRGL_CCMD_SET_INDEX_BUFFER, 0, 3), id, 2, 0};
+    if (virgl_renderer_submit_cmd(bind, 2, 4))
+        return 1;
+    virgl_renderer_ctx_detach_resource(1, id);
+    virgl_renderer_resource_unref(id);
+    /* Context 2 has lost the handle but retains the index-buffer binding. */
+    if (backing_releases != 0) {
+        fprintf(stderr, "pinned backing released before its shared binding\n");
+        return 1;
+    }
+    uint32_t unbind[] = {VIRGL_CMD0(VIRGL_CCMD_SET_INDEX_BUFFER, 0, 1), 0};
+    if (virgl_renderer_submit_cmd(unbind, 2, 2) || backing_releases != 1) {
+        fprintf(stderr, "pinned backing not released exactly once after unbind\n");
+        return 1;
+    }
+    puts("PASS: shared pinned buffer backing outlives its public handle");
+    return 0;
+}
+
+static int shared_texture_helper(void)
+{
+    const uint32_t id = 91;
+    uint8_t expected[] = {0, 255, 0, 255, 255, 0, 0, 255,
+                          0, 0, 255, 255, 255, 255, 0, 255};
+    struct virgl_renderer_resource_create_args args = {
+        .handle = id, .target = PIPE_TEXTURE_2D,
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SHARED | VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+        .width = 2, .height = 2, .depth = 1, .array_size = 1,
+    };
+    if (virgl_renderer_resource_create(&args, NULL, 0))
+        return 1;
+    virgl_renderer_ctx_attach_resource(1, id);
+    virgl_renderer_ctx_attach_resource(2, id);
+    struct virgl_renderer_resource_info info = {0};
+    virgl_renderer_resource_get_info(id, &info);
+    glBindTexture(GL_TEXTURE_2D, info.tex_id);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, expected);
+    glFinish();
+    bool ok = info.tex_id && glGetError() == GL_NO_ERROR;
+    EGLContext producer = eglGetCurrentContext();
+    EGLDisplay display = eglGetCurrentDisplay();
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT))
+        return 1;
+
+    virgl_renderer_gl_context helper = virgl_renderer_gl_helper_begin();
+    if (helper) {
+        uint8_t copied[sizeof(expected)] = {0};
+        ok &= eglGetCurrentContext() != producer && glIsTexture(info.tex_id);
+        glBindTexture(GL_TEXTURE_2D, info.tex_id);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, copied);
+        ok &= glGetError() == GL_NO_ERROR && memcmp(copied, expected, sizeof(copied)) == 0;
+        virgl_renderer_gl_helper_end(helper);
+    } else {
+        ok = false;
+    }
+    uint32_t nop = 0;
+    if (virgl_renderer_submit_cmd(&nop, 1, 1))
+        return 1;
+    virgl_renderer_ctx_detach_resource(1, id);
+    virgl_renderer_ctx_detach_resource(2, id);
+    virgl_renderer_resource_unref(id);
+    if (!ok) {
+        fprintf(stderr, "GL export helper did not see exact shared texture bytes\n");
+        return 1;
+    }
+    puts("PASS: export helper reads exact texture bytes attached to two guest contexts");
+    return 0;
 }
 
 int main(void)
@@ -156,6 +263,8 @@ int main(void)
     printf("ctx1=%p ctx_after_create2=%p ctx_after_resume1=%p vao=%u gl_error=0x%x\n",
            (void *)first, (void *)after_create, (void *)after_switch,
            vaos[5], gl_error);
+    if (shared_pinned_buffer_lifetime()) return 5;
+    if (shared_texture_helper()) return 6;
     virgl_renderer_context_destroy(2);
     virgl_renderer_context_destroy(1);
     virgl_renderer_cleanup(&fences);

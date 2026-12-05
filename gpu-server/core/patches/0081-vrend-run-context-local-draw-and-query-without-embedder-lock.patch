@@ -1,0 +1,150 @@
+Subject: [PATCH] vrend: let other clients run during native draw and query calls
+
+Keep the submitting client's GL context current on its own thread.
+Never lend the lock while that context has queries pending: the fence
+poller must read those queries before reporting retirements. Restore
+renderer current-context bookkeeping before resuming vrend work.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -924,6 +924,7 @@
+    /* has this ctx gotten an error? */
+    bool in_error;
+    bool ctx_switch_pending;
++   unsigned waiting_queries; /* query results polled before fence retirement */
+ 
+    enum virgl_ctx_errors last_error;
+ 
+@@ -1587,7 +1588,8 @@
+ static bool vrend_blocking_begin(struct vrend_blocking_span *span)
+ {
+    struct vrend_context *cur = vrend_state.current_ctx;
+-   if (!vrend_blocking.release || !cur || !cur->sub || vrend_state.current_hw_ctx != cur)
++   if (!vrend_blocking.release || !cur || !cur->sub || vrend_state.current_hw_ctx != cur ||
++       cur->waiting_queries)
+       return false;
+ 
+    virgl_gl_context gl;
+@@ -1637,6 +1639,31 @@
+       vrend_clicbs->destroy_gl_context_surfaceless(span->gl);
+ }
+ 
++/* Unlike compile/link, a draw or query uses the submitting context's state.
++ * Keep it current: another client can only bind its own context (or ctx0).
++ * No vrend global state may be accessed between this pair of calls. */
++static struct vrend_context *vrend_native_begin(struct vrend_context *ctx)
++{
++   if (!vrend_blocking.release || !ctx || ctx == vrend_state.ctx0 ||
++       vrend_state.current_ctx != ctx || vrend_state.current_hw_ctx != ctx ||
++       ctx->ctx_switch_pending || ctx->waiting_queries)
++      return NULL;
++
++   if (!vrend_blocking.release(vrend_blocking.cookie))
++      return NULL;
++   return ctx;
++}
++
++static void vrend_native_end(struct vrend_context *ctx)
++{
++   if (!ctx)
++      return;
++
++   vrend_blocking.reacquire(vrend_blocking.cookie);
++   vrend_state.current_ctx = ctx;
++   vrend_state.current_hw_ctx = ctx;
++}
++
+ void virgl_renderer_submit_stats_enable(int enable)
+ {
+    p_atomic_set(&vrend_stats_enabled, enable);     /* 1: totals, 2: also the per-section split of a draw (vrend_draw_vbo_impl) */
+@@ -6610,6 +6637,7 @@
+    VREND_SEC(4);      /* index buffer, xfb, primitive restart, indirect buffer binds, advanced blend */
+    /* set the vertex state up now on a delay */
++   struct vrend_context *native = vrend_native_begin(ctx);
+    const uint64_t gl_draw_t0 = vrend_stats_now();     /* stats: the glDraw* call itself, apart from vrend's state work before it */
+    if (!info->indexed) {
+       GLenum mode = info->mode;
+       int count = cso ? cso : info->count;
+@@ -6683,6 +6711,7 @@
+       vrend_stats.gl_draw_ns += end - gl_draw_t0;
+       vrend_submit_trace_gl(28, "glDraw", gl_draw_t0, end);
+    }
++   vrend_native_end(native);
+    if (sec_t)
+       sec_t = vrend_stats_now();     /* the glDraw time is counted separately: restart the epilogue clock after it */
+ 
+@@ -12179,17 +12208,16 @@
+    GLuint passed;
+    GLuint64 pass64;
+ 
++   struct vrend_context *native = vrend_native_begin(vrend_state.current_ctx);
+    glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
+ 
+-   if (!ready)
+-      return false;
+-
+-   if (use_64) {
++   if (ready && use_64) {
+       glGetQueryObjectui64v(query_id, GL_QUERY_RESULT_ARB, &pass64);
+       *result = pass64;
+-   } else {
++   } else if (ready) {
+       glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_ARB, &passed);
+       *result = passed;
+    }
+-   return true;
++   vrend_native_end(native);
++   return ready != 0;
+ }
+@@ -12290,6 +12318,14 @@
+    return true;
+ }
+ 
++static void vrend_remove_waiting_query(struct vrend_query *query)
++{
++   if (!list_is_empty(&query->waiting_queries)) {
++      query->ctx->waiting_queries--;
++      list_delinit(&query->waiting_queries);
++   }
++}
++
+ static void vrend_renderer_check_queries(void)
+ {
+    list_for_each_entry_safe(struct vrend_query, query, &vrend_state.waiting_query_list, waiting_queries) {
+@@ -12301,7 +12337,7 @@
+          continue;
+       }
+ 
+-      list_delinit(&query->waiting_queries);
++      vrend_remove_waiting_query(query);
+    }
+ 
+    atomic_store(&vrend_state.has_waiting_queries,
+@@ -12494,7 +12530,7 @@
+ static void vrend_destroy_query(struct vrend_query *query)
+ {
+    vrend_resource_reference(&query->res, NULL);
+-   list_del(&query->waiting_queries);
++   vrend_remove_waiting_query(query);
+    glDeleteQueries(1, &query->id);
+    free(query);
+ }
+@@ -12516,7 +12552,7 @@
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+       return EINVAL;
+ 
+-   list_delinit(&q->waiting_queries);
++   vrend_remove_waiting_query(q);
+ 
+    if (q->gltype == GL_TIMESTAMP)
+       return 0;
+@@ -12569,7 +12605,8 @@
+    ret = vrend_check_query(q);
+    if (ret) {
+-      list_delinit(&q->waiting_queries);
++      vrend_remove_waiting_query(q);
+    } else if (list_is_empty(&q->waiting_queries)) {
+       list_addtail(&q->waiting_queries, &vrend_state.waiting_query_list);
++      ctx->waiting_queries++;
+    }
+ 

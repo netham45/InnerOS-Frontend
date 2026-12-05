@@ -249,6 +249,14 @@ The native `capture-png` Meson test drives the real capture socket and verifies
 PNG chunk CRCs, DEFLATE/Adler32, dimensions and every RGB pixel of an image.
 Capture runs synchronously in the Wayland loop; a diagnostic pull can briefly
 delay frame/input processing. It is not a continuous recording interface.
+The backend's always-on `gpu-flight` recorder keeps 256 output commits,
+render-wait outcomes, flips and idle re-flips in memory. It samples 64 sites
+in the already mapped scanout per completed/idle flip, without GPU readback
+or per-frame logging. A changed sample on the same buffer with no intervening
+output commit, a failed render wait, or a one-frame impulse at eight or more
+sites with otherwise stable neighbours dumps the ring and 32 subsequent events
+to the compositor log. These are diagnostic triggers, not a proof of cause;
+stable samples cannot prove an actively rendered guest frame was correct.
 
 `display_pipe` (meson `-Ddisplay_pipe=true`, define `PS5WL_DISPLAY_PIPE`, default off, nothing compiled in when off)
 measures the compositor's share of the guest present -> done -> flip pipeline on `CLOCK_MONOTONIC`, the clock of the core's
@@ -269,6 +277,16 @@ wait and `render` ends at the submit, so `render_wait_est` is ~0 and the GPU tim
 when the render completes). The shm upload
 (`write_pixels` memcpy) happens inside wlroots' surface commit and cannot be bracketed from this directory, so the shm `recv`
 stamp is taken after it (the xdg commit listener). Proof: `compositor/tests/display-pipe-host.py`.
+
+The guest's fullscreen SHM surface and cached zero-copy images are two
+representations of the same output, not independently layered windows.
+A zero-copy present hides the old SHM scene node without unmapping the
+toplevel or disturbing input focus; a new SHM attachment hides the
+active zero-copy node. Selection uses the commit's buffer bit and the
+applied buffer size, not `current.buffer`: a successful texture update
+can clear that pointer before the commit listener runs. An empty commit
+or a null attachment does not switch back to SHM. Image tickets and
+render completion retain their usual lifetimes across either switch.
 
 ## Render completion (`render_wait.{h,c}`)
 

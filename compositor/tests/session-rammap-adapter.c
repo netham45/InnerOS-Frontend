@@ -85,7 +85,7 @@ int main(void) {
     atomic_store(&frame_ready, true);
     CHECK(ps5wl_session_rammap_finish(false) == 0);
     CHECK(!live && arm_count == 1 && callbacks.attach && callbacks.detach &&
-          callbacks.query && callbacks.reap && callbacks.live && callbacks.done);
+          callbacks.query && callbacks.live && callbacks.done);
     const struct ps5wl_gpud_rammap_run runs[] = {
         {.offset = 0x10100, .length = 0x800},
         {.offset = 0x11000, .length = 0x1000},
@@ -119,7 +119,6 @@ int main(void) {
     barrier |= LKL_RAMMAP_Q_REQUESTED;
     CHECK(callbacks.query(callback_opaque, &state) == 0 &&
           (state & LKL_RAMMAP_Q_REQUESTED));
-    CHECK(callbacks.reap(callback_opaque) == 0);
     CHECK(callbacks.done(callback_opaque) == 0 && done_count == 1);
     /* The core released guest RAM (lkl_host_mem_release revokes every export, then frees the frame table): QUERY
      * answers ENXIO and a detach/UNMAP could only answer ENOENT. forget drops each window by bookkeeping alone (no ctl
@@ -147,7 +146,7 @@ int main(void) {
     callbacks.forget(callback_opaque, t3);
     CHECK(atomic_load(&unmap_after_gone) == 0); /* bookkeeping only: no UNMAP reached the core */
     callbacks.released(callback_opaque);
-    CHECK(callbacks.live(callback_opaque) == 0 && callbacks.reap(callback_opaque) == 0 && atomic_load(&unmap_after_gone) == 0);
+    CHECK(callbacks.live(callback_opaque) == 0 && atomic_load(&unmap_after_gone) == 0);
     CHECK(callbacks.attach(callback_opaque, r1, 1, w1, &t1) != 0 && !t1 && callbacks.live(callback_opaque) == 0);
     unlink(gone_path);
     close(guest_fd);

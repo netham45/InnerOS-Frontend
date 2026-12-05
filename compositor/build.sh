@@ -51,7 +51,7 @@ fi
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
 export PKG_CONFIG_SYSROOT_DIR=
 export PATH="$ROOT/build/host/sysroot/bin:$PATH"
-args=(--prefix="$PREFIX" --libdir=lib --buildtype=debugoptimized --wrap-mode=nodownload
+args=(--prefix="$PREFIX" --libdir=lib --wrap-mode=nodownload
       "-Ddata_root=${PS5WL_DATA_ROOT:-/data/ps5wl}")
 if [[ ${PS5WL_SANITIZE:-false} == true ]]; then
     args+=(-Db_sanitize=address,undefined -Db_lundef=false)
@@ -62,6 +62,7 @@ if [[ ! -f "$PREFIX/lib/pkgconfig/wlroots-0.20.pc" ]]; then
     exit 1
 fi
 if [[ $MODE == ps5 ]]; then
+    args+=(--buildtype=release -Doptimization=2 -Db_ndebug=true)
     if [[ ! -f "$ROOT/build/ps5/cross.ini" || ! -f "$ROOT/build/ps5/native.ini" ]]; then
         echo "Missing PS5 cross/native file; run make deps-ps5 (cross/setup.sh generates these files)." >&2
         exit 1
@@ -161,6 +162,7 @@ if [[ $MODE == ps5 ]]; then
         OUT="$ROOT/build/ps5/compositor-session"
     fi
 else
+    args+=(--buildtype=debugoptimized)
     export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib
     export LDFLAGS="-fuse-ld=lld -Wl,-rpath,$PREFIX/lib"
 fi

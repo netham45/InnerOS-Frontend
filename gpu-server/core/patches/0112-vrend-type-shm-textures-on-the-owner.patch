@@ -1,0 +1,65 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -14869,7 +14869,7 @@
+ /* Borrow RADV's existing process mapping for native shareable memory.
+  * No second mmap is necessary even though the GL texture is still uploaded. */
+ static int
+-vrend_venus_set_type(struct virgl_resource *res,
++vrend_venus_set_type(struct vrend_context *ctx, struct virgl_resource *res,
+                     const struct vrend_renderer_resource_set_type_args *args,
+                     const struct vrend_renderer_resource_create_args *create_args,
+                     struct vrend_resource **out)
+@@ -14947,9 +14947,26 @@
+    gr->venus_span = (size_t)span;
+    gr->venus_offset = args->plane_offsets[0];
+    gr->venus_stride = (uint32_t)stride;
++   /* Charge the texture before letting another decoder allocate. It
++    * remains unpublished until the native allocation and flush succeed. */
++   if (!hold) {
++      gr->venus_charge = (size_t)texture_bytes;
++      venus_import_bytes += gr->venus_charge;
++   }
++   struct vrend_context *native = vrend_exclusive_native_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (native && !strcmp(ctx->debug_name, "slow-native-venus-upload")) {
++      const struct timespec delay = { .tv_sec = 2 };
++      virgl_warn("synthetic guest Venus texture allocation begin\n");
++      thrd_sleep(&delay, NULL);
++   }
++#endif
+    ret = vrend_resource_alloc_texture(gr, args->format, NULL);
+    if (!ret && glGetError() != GL_NO_ERROR)
+       ret = ENOMEM;
++   if (native && !ret)
++      glFlush();
++   vrend_native_end(native);
+    if (ret) {
+       vrend_renderer_resource_destroy(gr);
+       if (hold)
+@@ -14957,16 +14974,13 @@
+       reason = "texture-alloc";
+       goto fallback;
+    }
+-   if (!hold) {
+-      gr->venus_charge = (size_t)texture_bytes;
+-      venus_import_bytes += gr->venus_charge;
+-   }
+    *out = gr;
+    return 0;
+ 
+ fallback:
+    return vrend_venus_placeholder(create_args, reason, out);
+ #else
++   (void)ctx;
+    (void)res;
+    (void)args;
+    (void)create_args;
+@@ -15122,7 +15136,7 @@
+       struct vrend_resource *gr;
+ 
+       if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+-         int ret = vrend_venus_set_type(res, args, &create_args, &gr);
++         int ret = vrend_venus_set_type(ctx, res, args, &create_args, &gr);
+          if (ret || !vrend_venus_commit_type(ctx, res, untyped, gr)) {
+             vrend_venus_soft_fail(NULL, "minimal-texture-unavailable");
+             return 0;

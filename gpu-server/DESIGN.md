@@ -6,6 +6,32 @@ any Venus presentation or PS5 build. Its frozen experiments now live under
 `PLAN.md`, and the in-process G1 implementation is described at the end of this
 document.
 
+## Current PS5 private Venus backing
+
+With a core that supports `LKL_CTL_DMEMPOOL / QUERY_BO`, an ordinary private
+host-visible coherent Venus allocation keeps its normal RADV type and uses
+native Direct memory only if its original allocation size is a multiple of
+16 KiB. The original HOST3D/MAPPABLE blob size must match it exactly; only
+the FD path pads backing to 16 KiB. Core registration publishes a handle,
+not a descriptor. Real external handles, shared and cross-device blobs,
+PRIME, VirGL and scanout do not switch backing. Transport SHM (`blob_id=0`)
+is not Vulkan device memory.
+
+The kernel moves no payload. Both views address the same pages. The BO's
+native Vulkan owner and its vkr resource each hold it until destruction;
+if a guest window can still reach it at disconnect, retain the backing until
+the core releases the registered handle. The diagnostics worker retries
+only such destroyed BOs. No application allocation quotas or pool allocator
+are used.
+
+`gpud venus backing` reports live logical `direct_blob_bytes`, `fd_blob_bytes`
+(without imported aliases), cumulative `direct_refusals`, `retained_bos`
+and the PS5's process-wide `flexible_available`. `host-memory:
+venus_direct_bytes` is physical memory still registered with the core and
+includes retained BOs; `registrations` counts BOs and `mapped` counts guest
+window slots. The existing `direct_largest_free` and `direct_free_sample_bytes`
+reports describe remaining physical Direct memory, not the flexible allowance.
+
 ## Finding and feasibility boundary
 
 **Unmodified virglrenderer 1.2.0 vtest is not a usable no-Vulkan-fd transport for
@@ -75,9 +101,11 @@ at research time. The research did not edit that shared Mesa tree.
   stream. vkr maps an imported SHM resource at the host-pointer alignment and imports it with
   `VkImportMemoryHostPointerInfoEXT`; an import is never exported again. Test: `tests/vtest-import.py`
   (`--standin` runs the same wire contract against virglrenderer's `virgl_test_server --no-fork --multi-clients` with
-  the stand-in's `0008` patch). `ps5wl_gpud_wait_resource_idle(fd, timeout_ms)` is the compositor's side of the
-  ordering (S2): it resolves the descriptor to the connections holding that object by `(st_dev, st_ino)` and waits
-  for the fences they had submitted before the call.
+  the stand-in's `0008` patch). The compositor uses the versioned
+  `ps5wl_gpud_resource_ready_v1` watch rather than waiting in Wayland dispatch.
+  gpud resolves the descriptor to its backing by `(st_dev, st_ino)` and
+  snapshots the relevant writer fences. The watch's fd wakes the event loop
+  on readiness or failure; neither grants access before the snapshot retires.
 - `V:vtest/vtest_protocol.h:179-191` defines `GUEST=1`, `HOST3D=2`,
   `HOST3D_GUEST=3`; `MAPPABLE=1<<0`, `SHAREABLE=1<<1`, `CROSS_DEVICE=1<<2`.
 - `M:src/virtio/vulkan/vn_renderer_vtest.c:691-725` maps Vulkan host-visible
@@ -753,12 +781,13 @@ through its separate host-pointer path. Upstream `virgl_test_server` sets
 storage cap even with this patch. A native VM stand-in validating the PS5
 path must omit that flag without weakening vrend's guard.
 
-On PS5, the virgl renderer's blocking GLsync completion thread uses a
-nonblocking pipe rather than unavailable eventfd to wake the gpud socket
-thread. The latter invokes `virgl_renderer_poll()` on its read-FD event,
-or after a **sleeping** 20 ms timeout only while fences remain outstanding
-in case a wake is lost. Monotonic `sync-wait-return` and `fence-retire`
-records identify a fence's GPU signal-to-guest-notification latency.
+The native GLsync worker waits on GPU fences and wakes gpud over a nonblocking
+pipe. Ready guest timelines with no blocked prefix can publish without the
+renderer registry. A query-bearing fence records its query watermark and
+wakes only that context's owner; result bytes are published before its fence.
+Ctx0 export fences retain their EGL path. The socket poller's sleeping retry
+is 20 ms while fences remain outstanding. `sync-wait-return` and `fence-retire`
+records identify the GPU signal-to-guest-notification latency.
 Guest `vkcube-wayland` first-present diagnostics are confined to the
 separate benchmark image: an explicit Vulkan layer logs create/acquire/
 submit/present entry and exit; RADV-PS5 logs the export's actual pending
@@ -831,6 +860,10 @@ stop accepting attaches, detach/reap every borrowed window, then notify
 the core `QUIESCE_DONE` only when the live map count is zero. A refused HALT
 does not RAM_RETURN, DETACH or exit while a gpud thread may still touch a
 guest mapping; it retries without a spinning loop.
+`RAMMAP QUERY` describes the published table and live exports, even after
+Linux enters DEAD. An `ENXIO` response alone is not proof that exports were
+revoked: gpud may forget local tokens and reset the adapter budget without
+UNMAP only after the core accepts `QUIESCE_DONE` for its pmap.
 
 HOST3D blobs and Venus shareable images are distinct resources and still
 retain their own import ownership until their producer/consumer
@@ -957,14 +990,14 @@ table is the limit that must match the constant.
 
 ## R4s4 backing refusal and memory accounting
 
-On PS5, ATTACH_RUNS uses bounded metadata until its final chunk; the final
-`ps5wl_rammap_attach` maps the guest pages or refuses only that resource
-with a positive errno. The vtest socket and unrelated renderer contexts
-survive a refused backing. An UNMAP failure retains its mapping token and
-guest-page pin across UNREF/peer EOF until the watchdog reaps it. The
-`backing_live` diagnostic counts borrowed guest RAM, not an extra copy.
-Native FreeBSD staging refusals retain their separate per-resource error
-behavior; the PS5 has no staging allocation to retry.
+On PS5, ATTACH_RUNS uses bounded metadata until its final chunk. A refusal
+with a failed rollback keeps the still-live windows charged to that exact
+resource and returns `4095`, so the core waits for `DETACH_BACKING` proof
+before returning the guest's request. A partial dumb-scanout rollback also
+returns the retained window token to its alias reaper. Neither path can
+grant reuse just because the operation returned an error. Native FreeBSD
+staging retains its own per-resource allocation behavior; PS5 has no staging
+allocation to retry.
 
 The request shape is `[id, TOTAL, START, n]` + n runs (decoded once in
 `vtest/ps5_attach_runs_wire.h`; gpud read START/TOTAL swapped in g37 and
@@ -980,6 +1013,29 @@ windows to vrend (1 run, 3 chunked scattered runs, GL texture + staging buffer
 for COPY_TRANSFER3D) and checks vrend's TO_HOST reads and FROM_HOST writes hit
 the guest file through the borrowed iovs, the g37 swapped words and other
 refusals are resource-scoped, and UNREF unmaps every window.
+
+### Matching VirGL retirement proof
+
+Core and gpud ship together. VirGL boots only after `GET_PARAM(0x10A5)`
+returns `[1, 1]`. The private `RESOURCE_RETIRE(0x110)` command identifies
+the operation (importer detach, backing detach, final owner release,
+context close or dumb alias release), resource ID and transaction nonce.
+The reply echoes that identity and reports `DONE`, `PENDING` or `REFUSED`.
+
+Two proof workers share one request record per connection. A worker takes the
+connection owner before checking its native fence, attached and retained
+bindings, compositor sample/reaper references and mapping token. It does not
+hold the registry across an admitted owner marker, helper destruction or a
+negotiated provider UNMAP. A foreign marker first obtains the producer's
+stream lease without waiting under either lock. Legacy release without
+ownership proof still uses the guarded path. `PENDING` releases
+the core's wire slot, not its ID. EOF is not a release certificate. Unresolved
+work or failed UNMAP prevents reuse; HALT can reap quarantined mappings only
+with a separate release proof.
+
+`tests/vtest-retirement-proof.py` tests this with real vrend, native mapped
+windows, a compositor ticket, an unfenced producer EOF and injected scoped
+MAP/UNMAP rollback failures.
 
 The PS5 GPU-test compositor can opt in to `-Dalloc_site_profile=true`
 (default off). Its existing 15 s diagnostics worker reports the ten fastest
@@ -1081,6 +1137,43 @@ empty. The cache's existing opt-in destruction summary reports hits/misses
 for repeated GL workloads. This is a native driver cache only; stock guest
 Mesa, its packages and configuration are not altered.
 
+## Venus LINEAR PRIME presentation (opt-in)
+
+`PS5WL_VENUS_LINEAR=1` enables virtual dma-buf and LINEAR modifier export
+only when gpud has VirGL and the native Vulkan device can export opaque
+SHM with a compatible one-plane layout. The guest exports the resulting
+virtio-gpu GEM object as a Linux dma-buf. Pass that descriptor to Xwayland
+DRI3 on the same guest device; this does not advertise Vulkan dma-buf
+import or cross-device sharing. If Xwayland offers no usable image
+modifier, stock Mesa may use a dedicated PRIME transfer buffer, with the
+same SHM backing. Either route removes X11 full-frame socket uploads;
+VirGL still uploads from the existing SHM mapping to its native texture.
+
+The console admits at most 320 MiB of live export mappings and preserves a
+192 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
+the mapping until the last producer or consumer reference releases it.
+`gpud venus linear shared_live=… pending=… refused=…` reports total charged
+bytes, in-flight allocation bytes (included in `shared_live`), and
+cumulative refusals. Compare with `flexible_available` in the periodic
+`gpud venus backing` line. A native PS5 run measured one 8 MiB charge per
+1080p image and one 31 MiB charge per 4K image, with zero extra flexible
+charge for the second Vulkan import and CPU borrower. Admission rounds the
+4K charge to 32 MiB. Resize can keep old and new swapchains alive
+concurrently. If admission fails, the allocation returns out-of-device-memory;
+stock Mesa does not retry that swapchain with software presentation.
+Venus submits the native allocation asynchronously. When the blob ioctl
+returns an allocation failure, the renderer retains only the refused ID
+until the guest's `vkFreeMemory`; no native allocation or charge remains.
+
+The guest test `gpu-server/tests/venus-dri3-xcb.c` checks the stock WSI's
+unbound 4 KiB sync-file probe, LINEAR export, Xwayland pixmap and Present
+round trips, a deliberately delayed producer, and the lifetime of two
+overlapping four-image chains. Run at both 1920×1080 and 3840×2160.
+The isolated FreeBSD Lavapipe test imports raw SHM using
+`VK_EXT_external_memory_host`: stock llvmpipe opaque FDs contain a private
+header at byte zero, whereas the PS5 RADV payload starts at byte zero.
+This adapter is not compiled into the PS5 renderer.
+
 ## PS5 guest-rendered scanout image export
 
 Private vtest GET_PARAM `0x10A4` (value 1 = 3D images; 2D dumb scanouts stay
@@ -1170,6 +1263,8 @@ draw), 0047 (an alpha-only buffer's constant blend factor is `CONSTANT_ALPHA`, n
 32-bit depth conversion: a cleared 1.0 came back as 0xffff00ff), 0049 (alpha-only integer buffers and every MRT slot keep alpha in R),
 0050 (point-sprite replacement also applies to polygons drawn with `glPolygonMode(POINT)`), 0051 (a dual-source output next to
 `gl_FragColor` stays a second output of draw buffer 0 instead of becoming draw buffer 1).
+0073 fixes compressed 2D-array/3D sub-uploads: vrend already repacked all layers, but passed only one layer's byte count to
+`glCompressedTexSubImage3D`. The multi-layer case is covered by `conformance/tools/s3tcarray.c` alongside its single-layer test.
 Venus (`dEQP-VK`, copy route, 16,200 sampled cases over 18 groups beyond api/memory): 0 ours-only except the sparse family. Sparse
 images (`sparse_resources.shader_intrinsics`, `image_rebind`, `image_sparse_memory_aliasing`, `glsl.texture_functions.*sparse_*`, about 15% of
 the sparse group) fail only with lavapipe as the host: every host-visible allocation is a host-pointer import (the pool / SHM design) and
@@ -1303,44 +1398,126 @@ census and census+route (mimalloc 2.1.7 with the console flags), and runs every 
 - Arena sizing against the real thread count (watch `fallback_exhausted` in the two log lines); RSS never shrinks.
 - Latencies above are a host with glibc; the console's SDK allocator and kernel costs are not measured.
 
-## Unlocked shader compile/link in vrend (design only; not implemented)
+## Venus ring telemetry and PC profiling
 
-Gate: implement only if the console `phase-hist gl-submit:` line (`shaders=N/ms links=N/ms` against `submit_ms`) shows compile/link in steady-state
-windows, or a slow-submit line (`slow-submit ... shader/link`) shows one holding `virgl_lock` for hundreds of ms. R24 measured the whole `submit`
-stage at 1 ms p50 with no compile in steady state; a compile/link only matters as a lock-hold (it stalls every other client) not as steady cost.
+Release rings track batch wall time, bytes, top-level and nested command counts,
+near-full pickup and matched notify-to-pickup, without timestamps on individual
+commands or object/seqno locks. A window still reports native thread CPU time.
+Vulkan output and per-command head/seqno publication are unchanged.
 
-What runs under `virgl_lock` today (virglrenderer 1.2.0, `vrend_renderer.c`): TGSI->GLSL translation (`vrend_shader_select`, pure CPU, no GL),
-`vrend_compile_shader` (`glCompileShader`), `vrend_link` (`glLinkProgram`), separable-pipeline links. Mesa has no async GLSL link: its
-`KHR_parallel_shader_compile` only covers driver variants (`screen->is_parallel_shader_compilation_finished`), `glLinkProgram` still parses and links
-synchronously on the calling thread (that is the `_mesa_glsl_parse` stack seen in the R24 stall). So a GL-side switch cannot do this; vrend has to
-release the lock itself.
+Opt in at gpud startup with `PS5WL_VENUS_PROFILE='64 1 0'`, or the same
+three values in the PS5 host file `/data/inneros/venus-profile`: time every
+Nth batch (2–65536; `0` disables), PC sampling (`1` enables), renderer
+context filter (`0` covers active 128 KiB rings). E.g. `0 1 0` collects PCs
+without timing opcodes. Remove the file before launching a normal run. The
+setting is host-only and isn't read by the guest. The PC profiler reserves
+`SIGRTMIN+8` only when its process-wide disposition is default. It targets
+only registered ring pthreads, temporarily unblocking the diagnostic signal
+on those threads if they inherited a blocked mask. Compositor HALT
+(`SIGUSR1`), watchdog (`SIGUSR2`) and the PS5 core's LKL kick (`SIGRTMAX`)
+remain untouched. `gpud venus pc` records bounded leaf offsets and
+example frame-pointer callers. Resolve offsets against the exact executable
+and RADV build. Samples cover active batch wall time; separate blocked native
+calls from execution and compare with the reported decoder CPU/wall ratio.
+`sampled_ops` counts and inclusive spans describe only timed batches, not
+all work; compare their distributions rather than adding them to batch time.
 
-Why releasing is possible: `virgl_begin()` = `gpud_fair_lock` + `virgl_renderer_force_ctx_0()`, and `force_ctx_0` zeroes `vrend_state.current_ctx`
-and `current_hw_ctx` before switching to ctx0, so no vrend state is carried between locked sections. The calling context (one client, one worker
-thread) is the only user of the shader/program being compiled; shader and program names live in the share group, so another GL context may build them.
+Renderer object IDs use an open-addressed numeric table under the existing
+context object mutex. IDs from recent Mesa are sequential; the index uses the
+high bits of a multiplicative hash so it also handles aligned IDs from older
+clients. Slots carry their keys directly. Pool reset leaves no tombstones,
+and descriptor allocation checks and inserts each ID with one probe sequence.
+The virtqueue's ring-seqno wait still uses the existing condition variable.
+The renderer skips its mutex when no waiter is registered; the paired
+sequentially consistent head publication and waiter registration close the
+race with an arriving waiter. Head and replies become visible at the same
+dispatch or lane-commit points as before.
 
-Design:
-1. virglrenderer patch 0056 adds `virgl_renderer_set_blocking_hooks(release, reacquire, cookie)` and, in `vrend_compile_shader` and `vrend_link`
-   (and the separable link), wraps only the GL calls: `release()`; GL work on a per-worker *compile* GL context (a dedicated share-group context,
-   created lazily through `vrend_clicbs->create_gl_context`, made current on this thread for the span); `reacquire()`; then
-   `vrend_hw_switch_context` back to the caller's sub context with `current_ctx = NULL; current_hw_ctx = NULL` first (the force_ctx_0 pattern) so the
-   next GL call runs in the caller's context again. Query results (`glGetShaderiv/GetProgramiv/InfoLog`) are read inside the span.
-2. The dedicated context is required, not optional: while the lock is free another worker can run `vrend_renderer_check_queries` /
-   `vrend_hw_switch_context_with_sub(query->ctx, ...)`, which makes the *caller's* GL context current on its own thread; EGL refuses a context that
-   is current on another thread (or steals it), so the caller must not be holding its sub context across the release. Program-local state set
-   before the link (`glBindAttribLocation`, `glBindFragDataLocation`, separable flag, attach) stays on the caller's context, before `release()`.
-3. gpud wires the hooks to `virgl_end()`-minus-unbind / `virgl_begin()` using the fair lock, keeping the owner/since-ms record, so the stall sampler
-   still names the holder; the hooks are recursion-free (no compile inside a compile).
-4. Safety argument to verify by test: the same client is the only mutator of its objects (client teardown runs on the same worker, after the
-   span); shutdown drains workers before renderer fini; `vrend_stats` counters are updated after `reacquire()`.
+Descriptor allocation uses the existing decoder arena for native handles and
+wrapper pointers, then publishes the entire result under one table lock.
+Successful pool reset unpublishes the set IDs before recycling a bounded 32
+wrappers per pool; destroy releases both live IDs and the cache. Failed
+allocation publishes no IDs and returns null output handles. Timed batches
+also report `gpud venus descriptor` wall and thread CPU durations for wrapper
+preparation, native allocate/reset/update and handle publication/removal.
+These phases nest under their respective dispatcher totals; opcode timing
+also includes wire decoding. Keep this diagnostic sparse: it calls the
+thread clock only in selected batches and includes its measurement overhead.
 
-Host test (to write with the patch): client A compiles+links a stream of large distinct shaders (piglit/dEQP shader tests) while client B submits
-small fenced SUBMIT_CMD2 batches; B's `lockq` stage (phase-hist) max and p99 must drop from ~the compile time to ~one small submit, and the existing
-piglit texture/FBO set plus dEQP `shaders`/`fence_sync` groups must be unchanged. Mutation check: dropping the compile context (use the caller's
-context across the release) must fail the query-switch case.
+### Ordered pool lanes (host experiment)
 
-Not covered: the malloc stall itself (a DSO allocator lock is process wide; releasing `virgl_lock` lets the other clients run but they hit the same
-allocator), TGSI translation cost (runs under the lock; can move into the same span since it touches no GL).
+The optional fourth profile value `1` models the actual two-pool admission
+boundaries and runs the records serially; `2` allows two workers, created
+only when a wave contains work for two different pools. Omitted or `0`
+keeps the release ring path unchanged. Start a title with `0 0 0 1` to
+measure ready width first; only compare `0 0 0 2` if a meaningful share of
+jobs reach two-pool waves. The context filter also applies to this setting.
+Workers inherit the renderer's affinity and priority policy. There is no
+PS5 performance or scheduling claim from the software fixture.
+
+One selected 128 KiB ring per context can stage at most 256 actions and
+32 KiB of typed records. Native workers see only translated native arguments,
+with variable arrays copied into the bounded arena. Command pool operations
+stay FIFO; descriptor reset and async allocate close their own pool until
+the parser commits the new namespace. Lookups that can use pending set IDs
+drain first. Different command and descriptor families, multi-pool writes
+and copies, unsupported structures, submit and reply-generating calls drain
+before continuing on the existing path. TLS/control object lifetime changes
+cannot overtake an active wave; no lifetime guard is held across a ring wait
+or a native submit. A worker never owns a shared decoder, reply encoder or
+indirect stream mapping.
+
+Only the parser publishes contiguous completed heads, after updating
+descriptor identities and finishing the outer indirect stream. Forced
+stop discards unstarted calls, joins any admitted native calls and publishes
+no remaining head or reply. `gpud venus lanes` reports wave and job counts,
+jobs from two-pool waves, maximum wave depth and P50/P99 upper bounds from
+one in 64 deferred heads (seal to publication). This does not show FPS
+gain. Do not mix phase attribution with lane mode: sampled op timings can
+cover staging, and the ring thread clock excludes worker CPU.
+
+## VirGL execution and backing ownership
+
+- Each vtest stream owns its guest context and renderer object tables. EGL
+  current-context bookkeeping is thread-local. The registry publishes IDs
+  and attachments, owns lifecycle and ctx0, and still protects decoder
+  metadata and native fallback paths that cannot prove their access sets.
+  Caps are immutable after initialization. Shader compile/link (0056) uses a
+  bounded share-group helper while the submitting context keeps its references;
+  shader translation and audited draw/dispatch/clear work use the guest owner.
+- A submit conservatively claims all its live shared and inherited references
+  before entering an audited span. A native binding can outlive an UNREF;
+  its reservations follow the old generation, not whichever resource later
+  receives the same wire ID. Venus SHM aliases share their file-identity
+  reservation across IDs. Query publication advances a context-specific
+  watermark before its covering fence can retire.
+- The owner does ordinary draws, copies, clears, inline uploads and native
+  fencing; the shader fallback blitter instead owns its shared EGL
+  context/program cache. The registry still guards unmodeled native access:
+  externally exported or GBM/EGL images, compressed/GLES copy fallback,
+  guest-page iov transfers, and shared or legacy pinned storage. The deferred
+  single-context fence prefix still flushes before admitting a second context.
+- Resource preparation reserves its generation before touching GL, and
+  exports/standalone transfers hold a backing reservation across native use.
+  Detached ordinary GL storage is destroyed on a helper. A pinned buffer
+  can use the helper only with native idle proof on its sole owner and one
+  remaining pipe reference. RAMMAP retains its token until the provider
+  confirms UNMAP; failed unmaps and unproved writers never authorize reuse.
+- Venus bridge context I/O has its own framing lock. The control socket
+  serializes create/destroy records, but a closing context drains on its
+  own worker. RESET and shutdown still require all generations drained.
+  Registry locks protect publication and pins, not callbacks or waits.
+
+### Persistent graphics-program binaries
+
+Patch 0071 caches nonseparable vrend graphics programs under the launcher's private `XDG_CACHE_HOME/vrend-programs`
+(the same native-cache root used by Mesa/Zink/RADV). The key includes every generated GLSL stage and link-affecting
+transform-feedback, fragment-output and vertex-input binding; Mesa also validates the binary against its driver build.
+Each of 1024 direct-mapped slots is replaced atomically and is limited to 2 MiB, bounding retained data to 2 GiB.
+Cache loads create fresh program objects, rather than sharing programs with stale uniform values across guest contexts.
+Unavailable formats, missing/invalid files and failed loads fall back to normal GL linking. Separable programs keep the
+existing link path. The first link still runs synchronously, and Zink pipeline creation at draw remains independent.
+
 
 ## P-MEM: per-request buffers are pooled, and the allocation counters (2026-11-24)
 
@@ -1539,3 +1716,82 @@ case: 397,357 cases each, lists in `build/shader-freeze/deqp/`): Venus Pass 136,
 - 17,255 NotSupported-through-Venus/Pass-direct: extensions Venus does not carry (VK_EXT_shader_object 10,122, external_semaphore_fd 2,858 (no fd
   export by design), copy_memory_indirect, device_address_commands, maintenance8, ...). The device extension list through gpud equals the one
   through upstream `virgl_test_server` except VK_EXT_image_drm_format_modifier (gpud only; dEQP-VK.drm_format_modifiers: 210 Pass through gpud).
+
+## Venus head-progress telemetry
+
+The ring consumer copies a snapshot of `[cur, tail)` once, then publishes head
+after each **top-level** command. An indirect stream is nested inside its parent
+command; its individual operations do not publish head. The telemetry does not
+change these boundaries or any ordering, scheduling, or affinity policy.
+
+`gpud venus sched` records the current native pthread policy, priority, TID
+and low 64 affinity bits for vtest, the renderer context worker (which handles
+notify/blob requests), and each ring consumer. A nonzero `*_rc` means the
+corresponding value is not valid. On PS5, this is a native affinity mask; it
+does not establish eligibility through Sony's additional CPU-mode gate.
+
+`gpud venus ring`, `busy`, `ops`, `slow`, and `stage` report per-ring windows,
+normally about 15 s while active (also at teardown). Span fields are
+`count/total_us/max_us`. `first_head` and `last_head` measure from the
+batch read to the corresponding publication. `poll_upper` bounds pickup from
+the last observed empty tail, `notify_pickup` measures a matched native
+idle-wake signal to pickup, and `unanchored` counts the rest. The host cannot
+observe the guest's exact tail-store timestamp. Command opcode numbers match
+`VkCommandTypeEXT` in the pinned protocol; the `slow` records give the eight
+longest operations at each nesting level, with native monotonic time and the
+starting head and batch bytes. Do not add nested durations to the inclusive
+top-level totals. Likewise, a mutex/Vulkan/IO span is elapsed, not proof that
+the thread slept for the entire span. `busy` compares elapsed and thread CPU
+time on near-full batches and a 1/64 control sample; `cpu_us=-1` means the
+thread clock was unavailable. A CPU-time deficit alone cannot distinguish
+runqueue delay from uninstrumented native waits.
+
+`gpud venus blob` separates native gpud core lock, preparation, render-socket
+send/receive, and registration costs from the renderer worker's creation and
+FD reply. Renderer stages include context-lock acquisition, SHM, mapping and
+native memory export. Renderer time overlaps the core's receive, not a second
+cost to add. These timings cover host processing, not the guest's ioctl.
+
+Release defaults aggregate batches without timing each opcode, lock or
+object lookup. The opt-in `venus_profile` PC field is independent of
+sampled per-op timing and lane mode. A PC run logs `gpud venus pc export`
+once for each discoverable diagnostic symbol with its loaded module
+offset. PS5 `libkernel` leaf bins include caller frame return addresses
+and a separate `stack_top_candidate` for frameless leaves; the latter
+is not an unwind. A loader symbol name does not establish the extent of
+unexported routines between two exports.
+
+The PC-only PS5 startup calibration samples a known busy loop with no
+native calls, then a separate uncontended mutex loop. It names native
+caller frames where `dladdr` has a runtime symbol. A repeated exact
+getcontext stack observed in the call-free loop is counted separately
+as `signal_artifacts`; a mutex-only hit or any unrelated getcontext
+stack remains in the profile. Calibration only runs with PC sampling.
+
+## Venus typed object decode
+
+Each table slot stores the guest ID, wrapper, native handle, and object
+type in one 32-byte entry. A valid typed lookup need not load the
+wrapper just to check the type. Each published wrapper records its slot
+index; back-shift deletion and growth update the index under the same
+object mutex. A native handle snapshot is used only for serial ring
+descriptor payloads, whose underlying handles are fixed before
+publication. Generic streams and decoder lanes still decode wrappers.
+
+Descriptor updates and the hot bind commands hold the object mutex
+only during argument decode, instead of reacquiring it per handle.
+No driver call, lane dispatch, or ring-head publication happens under
+that mutex. Serial descriptor updates and descriptor-set binds
+decode native handles into the arena arrays and avoid the wrapper
+translation pass. Typed lookups check the primary slot key once
+and return on a match, without a secondary cache or its lifetime
+traffic. Either bind form can prefetch a checked adjacent set ID;
+neither prefetches across unknown wire-command boundaries.
+
+A descriptor pool owns a contiguous active wrapper vector and a
+bounded recycle suffix. Successful reset removes IDs under the
+object mutex using the maintained reverse slot; reuse and frees
+occur outside that mutex. Successful explicit free swap-removes
+the active entries and repairs the moved indices; native failure
+leaves the pool and published IDs intact. Publication remains
+transactional, and does not expose partially allocated IDs.

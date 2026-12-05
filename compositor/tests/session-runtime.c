@@ -13,6 +13,19 @@ static void config_write(const char *path, const char *text) {
 	assert(fp && fputs(text, fp) >= 0 && fclose(fp) == 0);
 }
 
+static void striped_config_write(const char *path, unsigned parts) {
+	FILE *fp = fopen(path, "w");
+	assert(fp);
+	assert(fprintf(fp, "disk.2=%llu/65536@",
+		(unsigned long long)parts * 8ull * 1024 * 1024 * 1024) > 0);
+	for (unsigned i = 0; i < parts; i++)
+		assert(fprintf(fp, "%s/data/inneros/disks/bazzite/root/set-0/part-%u.img",
+			i ? "|" : "", i) > 0);
+	assert(ftell(fp) > (parts == 30 ? 1088 : 4160));
+	assert(fputs(":stripe1\nram.donate_mib=4096\n", fp) >= 0);
+	assert(fclose(fp) == 0);
+}
+
 int main(void) {
 	unsetenv("PS5WL_SESSION_CONFIG");
 	unsetenv("PS5WL_RUNTIME_DIR");
@@ -56,6 +69,12 @@ int main(void) {
 		assert(ps5wl_runtime_load(error, sizeof(error)) == -EINVAL);
 		assert(ps5wl_runtime.donate_mib == 3072);
 	}
+	/* The 240 GiB install uses 30 paths: on PS5 PATH_MAX+64 is only 1088.
+	 * Larger sets must also work when their line exceeds Linux's 4160. */
+	striped_config_write(file, 30);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_runtime.donate_mib == 4096);
+	striped_config_write(file, 90);
+	assert(ps5wl_runtime_load(error, sizeof(error)) == 0 && ps5wl_runtime.donate_mib == 4096);
 	config_write(file, "sock.dir=/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
 	assert(ps5wl_runtime_load(error, sizeof(error)) == -ENAMETOOLONG);
 	assert(unlink(file) == 0);

@@ -1,0 +1,482 @@
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -13,9 +13,6 @@
+ #include "util/anon_file.h"
+ #include "vkr_lanes.h"
+ 
+-#define XXH_INLINE_ALL
+-#include "util/xxhash.h"
+-
+ #include "vkr_acceleration_structure.h"
+ #include "vkr_buffer.h"
+ #include "vkr_command_buffer.h"
+@@ -426,12 +423,21 @@
+ }
+ 
+ void
+-vkr_context_on_ring_seqno_update(struct vkr_context *ctx,
+-                                 uint64_t ring_id,
+-                                 uint32_t ring_seqno)
++vkr_context_publish_ring_head(struct vkr_context *ctx,
++                              struct vkr_ring *ring,
++                              uint32_t ring_seqno)
+ {
++   /* Keep head release publication at the exact commit point. The SC
++    * store/load pairs here and at waiter registration rule out observing
++    * both an old head and an inactive waiter. A just-registered waiter
++    * therefore sees this head or is signalled under wait_ring.mutex.
++    */
++   atomic_store_explicit(ring->control.head, ring_seqno, memory_order_seq_cst);
++   if (!atomic_load_explicit(&ctx->wait_ring.active, memory_order_seq_cst))
++      return;
++
+    mtx_lock(&ctx->wait_ring.mutex);
+-   if (ctx->wait_ring.id == ring_id && vkr_seqno_ge(ring_seqno, ctx->wait_ring.seqno))
++   if (ctx->wait_ring.id == ring->id && vkr_seqno_ge(ring_seqno, ctx->wait_ring.seqno))
+       cnd_signal(&ctx->wait_ring.cond);
+    mtx_unlock(&ctx->wait_ring.mutex);
+ }
+@@ -473,11 +479,14 @@
+    mtx_lock(&ctx->wait_ring.mutex);
+    ctx->wait_ring.id = ring->id;
+    ctx->wait_ring.seqno = ring_seqno;
++   atomic_store_explicit(&ctx->wait_ring.active, true, memory_order_seq_cst);
+    while (!vkr_context_get_fatal(ctx) && ok &&
+-          !vkr_seqno_ge(vkr_ring_load_head(ring), ring_seqno)) {
++          !vkr_seqno_ge(atomic_load_explicit(ring->control.head, memory_order_seq_cst),
++                        ring_seqno)) {
+       ok = cnd_wait(&ctx->wait_ring.cond, &ctx->wait_ring.mutex) == thrd_success;
+    }
+    ctx->wait_ring.id = 0;
++   atomic_store_explicit(&ctx->wait_ring.active, false, memory_order_relaxed);
+    mtx_unlock(&ctx->wait_ring.mutex);
+ 
+    return ok;
+@@ -511,6 +520,7 @@
+       return false;
+    }
+ 
++   atomic_init(&ctx->wait_ring.active, false);
+    return true;
+ }
+ 
+@@ -645,7 +655,7 @@
+    _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+    mtx_destroy(&ctx->resource_mutex);
+ 
+-   _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
++   vkr_object_table_fini(&ctx->object_table, free);
+    mtx_destroy(&ctx->object_mutex);
+ 
+    vkr_cs_encoder_fini(&ctx->encoder);
+@@ -657,25 +667,6 @@
+    free(ctx);
+ }
+ 
+-static uint32_t
+-vkr_hash_u64(const void *key)
+-{
+-   return XXH32(key, sizeof(uint64_t), 0);
+-}
+-
+-static bool
+-vkr_key_u64_equal(const void *key1, const void *key2)
+-{
+-   return *(const uint64_t *)key1 == *(const uint64_t *)key2;
+-}
+-
+-void
+-vkr_context_free_object(struct hash_entry *entry)
+-{
+-   struct vkr_object *obj = entry->data;
+-   free(obj);
+-}
+-
+ struct vkr_context *
+ vkr_context_create(uint32_t ctx_id,
+                    vkr_renderer_retire_fence_callback_type cb,
+@@ -723,8 +714,7 @@
+    if (mtx_init(&ctx->object_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_object_mutex;
+ 
+-   ctx->object_table = _mesa_hash_table_create(NULL, vkr_hash_u64, vkr_key_u64_equal);
+-   if (!ctx->object_table)
++   if (!vkr_object_table_init(&ctx->object_table))
+       goto err_ctx_object_table;
+ 
+    if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
+@@ -767,7 +757,7 @@
+ err_ctx_resource_table:
+    mtx_destroy(&ctx->resource_mutex);
+ err_ctx_resource_mutex:
+-   _mesa_hash_table_destroy(ctx->object_table, vkr_context_free_object);
++   vkr_object_table_fini(&ctx->object_table, free);
+ err_ctx_object_table:
+    mtx_destroy(&ctx->object_mutex);
+ err_ctx_object_mutex:
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -61,6 +61,7 @@
+    struct {
+       mtx_t mutex;
+       cnd_t cond;
++      atomic_bool active;
+       uint64_t id;
+       /* This represents the ring head position to be waited on. The protocol supports
+        * 64bit seqno and we only use 32bit internally because the delta between the ring
+@@ -84,7 +85,7 @@
+    } ring_monitor;
+ 
+    mtx_t object_mutex;
+-   struct hash_table *object_table;
++   struct vkr_object_table object_table;
+ 
+    mtx_t resource_mutex;
+    struct hash_table *resource_table;
+@@ -174,7 +175,7 @@
+ vkr_context_validate_object_id(struct vkr_context *ctx, vkr_object_id id)
+ {
+    mtx_lock(&ctx->object_mutex);
+-   if (unlikely(!id || _mesa_hash_table_search(ctx->object_table, &id))) {
++   if (unlikely(!id || vkr_object_table_lookup(&ctx->object_table, id))) {
+       mtx_unlock(&ctx->object_mutex);
+       vkr_log("invalid object id %" PRIu64, id);
+       vkr_context_set_fatal(ctx);
+@@ -198,9 +199,6 @@
+    return vkr_object_alloc(size, type, id);
+ }
+ 
+-void
+-vkr_context_free_object(struct hash_entry *entry);
+-
+ static inline void
+ vkr_context_add_object(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+@@ -208,21 +206,24 @@
+    assert(obj->id);
+ 
+    mtx_lock(&ctx->object_mutex);
+-   assert(!_mesa_hash_table_search(ctx->object_table, &obj->id));
+-   _mesa_hash_table_insert(ctx->object_table, &obj->id, obj);
++   const bool inserted = vkr_object_table_insert(&ctx->object_table, obj->id, obj);
+    mtx_unlock(&ctx->object_mutex);
++   if (unlikely(!inserted)) {
++      vkr_log("failed to publish object %" PRIu64, obj->id);
++      vkr_context_set_fatal(ctx);
++   }
+ }
+ 
+ static inline void
+ vkr_context_remove_object_locked(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+-   assert(_mesa_hash_table_search(ctx->object_table, &obj->id));
+-
+-   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &obj->id);
+-   if (likely(entry)) {
+-      vkr_context_free_object(entry);
+-      _mesa_hash_table_remove(ctx->object_table, entry);
+-   }
++   const bool removed = vkr_object_table_remove(&ctx->object_table, obj->id, obj);
++   (void)removed;
++   assert(removed || vkr_context_get_fatal(ctx));
++   /* A failed publication marks the context fatal; the owner still cleans
++    * up its wrapper, without removing another object's duplicate ID.
++    */
++   free(obj);
+ }
+ 
+ static inline void
+@@ -247,16 +248,15 @@
+ vkr_context_get_object(struct vkr_context *ctx, vkr_object_id obj_id)
+ {
+    mtx_lock(&ctx->object_mutex);
+-   const struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &obj_id);
+-   void *obj = likely(entry) ? entry->data : NULL;
++   struct vkr_object *obj = vkr_object_table_lookup(&ctx->object_table, obj_id);
+    mtx_unlock(&ctx->object_mutex);
+    return obj;
+ }
+ 
+ void
+-vkr_context_on_ring_seqno_update(struct vkr_context *ctx,
+-                                 uint64_t ring_id,
+-                                 uint32_t ring_seqno);
++vkr_context_publish_ring_head(struct vkr_context *ctx,
++                              struct vkr_ring *ring,
++                              uint32_t ring_seqno);
+ 
+ bool
+ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -54,7 +54,7 @@
+ {
+    memset(dec, 0, sizeof(*dec));
+    dec->fatal_error = &ctx->cs_fatal_error;
+-   dec->object_table = ctx->object_table;
++   dec->object_table = &ctx->object_table;
+    dec->object_mutex = &ctx->object_mutex;
+    return mtx_init(&dec->resource_mutex, mtx_plain);
+ }
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -8,6 +8,7 @@
+ 
+ #include "vkr_common.h"
+ #include "venus_metrics.h"
++#include "vkr_object_table.h"
+ 
+ /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
+  * the guest driver encodes an uninitialized value).  In practice, the largest
+@@ -62,7 +63,7 @@
+ };
+ 
+ struct vkr_cs_decoder {
+-   const struct hash_table *object_table;
++   const struct vkr_object_table *object_table;
+    mtx_t *object_mutex;
+ 
+    atomic_bool *fatal_error;
+@@ -305,14 +306,11 @@
+                              VkObjectType type)
+ {
+    struct vkr_object *obj;
+-
+    if (!id)
+       return NULL;
+ 
+    mtx_lock(dec->object_mutex);
+-   const struct hash_entry *entry =
+-      _mesa_hash_table_search((struct hash_table *)dec->object_table, &id);
+-   obj = likely(entry) ? entry->data : NULL;
++   obj = vkr_object_table_lookup(dec->object_table, id);
+    mtx_unlock(dec->object_mutex);
+    if (unlikely(!obj || obj->type != type)) {
+       if (obj)
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -47,7 +47,7 @@
+ 
+    mtx_lock(&ctx->object_mutex);
+    list_for_each_entry (struct vkr_descriptor_set, set, sets, base.track_head)
+-      _mesa_hash_table_remove_key(ctx->object_table, &set->base.id);
++      vkr_object_table_remove(&ctx->object_table, set->base.id, &set->base);
+    mtx_unlock(&ctx->object_mutex);
+ 
+    list_for_each_entry_safe (struct vkr_descriptor_set, set, sets, base.track_head)
+@@ -79,13 +79,10 @@
+    mtx_lock(&ctx->object_mutex);
+    for (; i < count; i++) {
+       struct vkr_descriptor_set *set = sets[i];
+-      if (_mesa_hash_table_search(ctx->object_table, &set->base.id))
+-         break;
+-
+       set->base.handle.descriptor_set = native[i];
+       set->device = dev;
+       set->pool = pool;
+-      if (!_mesa_hash_table_insert(ctx->object_table, &set->base.id, &set->base))
++      if (!vkr_object_table_insert(&ctx->object_table, set->base.id, &set->base))
+          break;
+    }
+ 
+@@ -99,8 +96,10 @@
+    /* No other decoder has seen a partial result. The native handles belong to
+     * the pool, which will reclaim them when the fatal context is destroyed.
+     */
+-   while (i)
+-      _mesa_hash_table_remove_key(ctx->object_table, &sets[--i]->base.id);
++   while (i) {
++      struct vkr_object *obj = &sets[--i]->base;
++      vkr_object_table_remove(&ctx->object_table, obj->id, obj);
++   }
+    mtx_unlock(&ctx->object_mutex);
+    vkr_context_set_fatal(ctx);
+    return false;
+--- a/src/venus/vkr_lanes.c
++++ b/src/venus/vkr_lanes.c
+@@ -8,10 +8,8 @@
+ publish(void *data, uint32_t head)
+ {
+    struct vkr_ring *ring = data;
+-   if (ring->started) {
+-      atomic_store_explicit(ring->control.head, head, memory_order_release);
+-      vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, head);
+-   }
++   if (ring->started)
++      vkr_context_publish_ring_head(ring->dispatch.data, ring, head);
+ }
+ 
+ void
+--- /dev/null
++++ b/src/venus/vkr_object_table.h
+@@ -0,0 +1,139 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_OBJECT_TABLE_H
++#define VKR_OBJECT_TABLE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++struct vkr_object;
++
++struct vkr_object_slot {
++   uint64_t id; /* zero is the empty slot and not a valid object ID */
++   struct vkr_object *obj;
++};
++
++/* Each caller uses the context's object_mutex, including during growth. */
++struct vkr_object_table {
++   struct vkr_object_slot *slots;
++   size_t mask;
++   size_t count;
++   unsigned shift;
++};
++
++static inline size_t
++vkr_object_table_home(const struct vkr_object_table *table, uint64_t id)
++{
++   /* Take the high bits after multiplying by the golden-ratio constant.
++    * Distribute sequential IDs and older pointer-derived IDs without relying
++    * on their low bits or calling a generic hash/equality function.
++    */
++   return (id * UINT64_C(0x9e3779b97f4a7c15)) >> table->shift;
++}
++
++static inline size_t
++vkr_object_table_probe(const struct vkr_object_table *table, uint64_t id)
++{
++   size_t i = vkr_object_table_home(table, id);
++   while (table->slots[i].id && table->slots[i].id != id)
++      i = (i + 1) & table->mask;
++   return i;
++}
++
++static inline struct vkr_object *
++vkr_object_table_lookup(const struct vkr_object_table *table, uint64_t id)
++{
++   const struct vkr_object_slot *slot = &table->slots[vkr_object_table_probe(table, id)];
++   return slot->id ? slot->obj : NULL;
++}
++
++static inline bool
++vkr_object_table_resize(struct vkr_object_table *table, size_t capacity, unsigned shift)
++{
++   if (capacity > SIZE_MAX / sizeof(*table->slots))
++      return false;
++
++   struct vkr_object_table next = {
++      .slots = calloc(capacity, sizeof(*table->slots)),
++      .mask = capacity - 1,
++      .count = table->count,
++      .shift = shift,
++   };
++   if (!next.slots)
++      return false;
++
++   if (table->slots) {
++      for (size_t i = 0; i <= table->mask; i++) {
++         const struct vkr_object_slot slot = table->slots[i];
++         if (slot.id)
++            next.slots[vkr_object_table_probe(&next, slot.id)] = slot;
++      }
++      free(table->slots);
++   }
++   *table = next;
++   return true;
++}
++
++static inline bool
++vkr_object_table_init(struct vkr_object_table *table)
++{
++   *table = (struct vkr_object_table){0};
++   return vkr_object_table_resize(table, 16, 60);
++}
++
++static inline void
++vkr_object_table_fini(struct vkr_object_table *table, void (*destroy)(void *))
++{
++   if (destroy) {
++      for (size_t i = 0; i <= table->mask; i++) {
++         if (table->slots[i].id)
++            destroy(table->slots[i].obj);
++      }
++   }
++   free(table->slots);
++}
++
++/* No replacement: failure (duplicate, zero, or OOM) leaves entries intact. */
++static inline bool
++vkr_object_table_insert(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
++{
++   size_t i = vkr_object_table_probe(table, id);
++   if (!id || table->slots[i].id)
++      return false;
++
++   const size_t capacity = table->mask + 1;
++   if (table->count >= capacity - capacity / 4) {
++      if (!vkr_object_table_resize(table, capacity * 2, table->shift - 1))
++         return false;
++      i = vkr_object_table_probe(table, id);
++   }
++   table->slots[i] = (struct vkr_object_slot){id, obj};
++   table->count++;
++   return true;
++}
++
++static inline bool
++vkr_object_table_remove(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
++{
++   const size_t mask = table->mask;
++   size_t hole = vkr_object_table_probe(table, id);
++   if (!id || !table->slots[hole].id || table->slots[hole].obj != obj)
++      return false;
++
++   /* Move entries whose probe path passes through the hole. Circular
++    * distances preserve this test even when the cluster wraps past slot 0.
++    */
++   for (size_t i = (hole + 1) & mask; table->slots[i].id; i = (i + 1) & mask) {
++      const size_t home = vkr_object_table_home(table, table->slots[i].id);
++      if (((hole - home) & mask) < ((i - home) & mask)) {
++         table->slots[hole] = table->slots[i];
++         hole = i;
++      }
++   }
++   table->slots[hole].id = 0;
++   table->count--;
++   return true;
++}
++
++#endif /* VKR_OBJECT_TABLE_H */
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -55,15 +55,6 @@
+    return true;
+ }
+ 
+-static void
+-vkr_ring_store_head(struct vkr_ring *ring, uint32_t ring_head)
+-{
+-   /* the renderer is expected to load the head with memory_order_acquire,
+-    * forming a release-acquire ordering
+-    */
+-   atomic_store_explicit(ring->control.head, ring_head, memory_order_release);
+-}
+-
+ static uint32_t
+ vkr_ring_load_tail(const struct vkr_ring *ring)
+ {
+@@ -244,10 +235,8 @@
+             }
+          }
+       }
+-      if (!deferred) {
+-         vkr_ring_store_head(ring, cur_ring_head);
+-         vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, cur_ring_head);
+-      }
++      if (!deferred)
++         vkr_context_publish_ring_head(ring->dispatch.data, ring, cur_ring_head);
+       if (m->sample_batch) {
+          m->seqno = cur_ring_head;
+          venus_command_end(m, false, opcode, command_start, venus_tick());

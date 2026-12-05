@@ -1,0 +1,31 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -11346,8 +11346,26 @@
+    }
+ #endif
+ 
+-   return vrend_renderer_transfer_write_iov(ctx, res, info->iovec, info->iovec_cnt, info);
+-
++   /* The validated source is in this owner's immutable command buffer.
++    * Only native storage covered by its submit reservation can run here:
++    * persistent mappings, external images and guest iovs stay on their
++    * existing path. The reservation also protects mipmap_offsets updates. */
++   struct vrend_context *native = NULL;
++   const unsigned storage = res->storage_bits & ~(VREND_STORAGE_GL_IMMUTABLE | VREND_STORAGE_GUEST_MEMORY);
++   if (!res->iov && !res->mapped_buffer && !res->gbm_bo && !res->venus_imported &&
++       (is_only_bit(storage, VREND_STORAGE_GL_BUFFER) ||
++        is_only_bit(storage, VREND_STORAGE_GL_TEXTURE)))
++      native = vrend_exclusive_native_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (native && !strcmp(ctx->debug_name, "slow-native-inline-upload")) {
++      const struct timespec delay = { .tv_sec = 2 };
++      virgl_warn("synthetic guest native inline upload begin\n");
++      thrd_sleep(&delay, NULL);
++   }
++#endif
++   int ret = vrend_renderer_transfer_write_iov(ctx, res, info->iovec, info->iovec_cnt, info);
++   vrend_native_end(native);
++   return ret;
+ }
+ 
+ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,

@@ -397,6 +397,16 @@ fails. Scanout requires a physical address and stays contiguous. The
 `radv/ps5: direct alloc` diagnostics give requested bytes, alignment,
 largest free aligned extent and the scatter result.
 
+`native-cpu` logs the eight largest native thread-runtime deltas every 15
+seconds, including in-process gpud and the separate `lkl` kernel process.
+The sampler does not depend on the guest or the Wayland loop. The first
+sample has no delta. Check `source`, `matched`, and `core_threads` before
+interpreting a quiet window: threads not seen at both endpoints are not
+counted, and a `pid_td` reply covers only the frontend.
+The `guest-gpu` record also carries audio counters: compare `snd_tx` with
+`snd_done`/`snd_io_err` for guest buffer progress, and `snd_pa_req` with
+`snd_pa_bytes`, `snd_underflow` and `snd_timeout` for native sound-server progress.
+
 Stock Linux Venus requires `VN_DEBUG=mem_budget` to expose live budgets; for a
 Steam title, use launch option `VN_DEBUG=mem_budget %command%`. Static heap
 reporting and scatter allocation do not require the flag.

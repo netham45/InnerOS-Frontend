@@ -111,8 +111,29 @@ static int load_file(struct ps5wl_runtime_config *config, const char *path, char
 	while (fgets(line, sizeof(line), fp)) {
 		row++;
 		if (!strchr(line, '\n') && !feof(fp)) {
-			rc = -E2BIG;
-			break;
+			/* BOOT parses disk.N from the same file, up to 128 KiB total.
+			 * Its striped part list can exceed PATH_MAX on the PS5. */
+			char *head = trim(line);
+			if (strncmp(head, "disk.", 5) || !strchr(head, '=')) {
+				rc = -E2BIG;
+				break;
+			}
+			size_t length = strlen(line);
+			do {
+				if (!fgets(line, sizeof(line), fp)) {
+					if (ferror(fp))
+						rc = -EIO;
+					break;
+				}
+				length += strlen(line);
+				if (length >= 131072) {
+					rc = -E2BIG;
+					break;
+				}
+			} while (!strchr(line, '\n') && !feof(fp));
+			if (rc)
+				break;
+			continue;
 		}
 		char *key = trim(line);
 		if (*key == '\0' || *key == '#')

@@ -1,0 +1,244 @@
+PS5 RADV: retain one in-process mapping per opaque SHM object. CPU-only
+imports otherwise charge another full image against flexible memory, even
+without page access. Keep fd identity and VA live through the last ref.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -219,6 +219,50 @@
+ 
+ /* ------------------------------------------------- exportable memory */
+ 
++/* One CPU/GPU mapping per SHM object in this process. A POSIX SHM alias
++ * consumes flexible memory again even before the alias touches any pages. */
++struct radv_ps5_shm_map {
++   struct radv_ps5_shm_map *next, **link;
++   struct radv_ps5_memory memory;
++   dev_t device;
++   ino_t inode;
++   unsigned refs;
++};
++
++static simple_mtx_t radv_ps5_shm_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_shm_map *radv_ps5_shm_maps[64];
++
++static bool
++radv_ps5_shm_info(int fd, struct stat *st)
++{
++   const int flags = fcntl(fd, F_GETFL);
++   if (flags < 0 || (flags & O_ACCMODE) != O_RDWR ||
++       fstat(fd, st) != 0 || !st->st_ino || st->st_size <= 0 ||
++       (uint64_t)st->st_size % RADV_PS5_PAGE_BYTES) {
++      radv_ps5_memory_fail("descriptor %d is not exportable memory", fd);
++      return false;
++   }
++   return true;
++}
++
++static struct radv_ps5_shm_map **
++radv_ps5_shm_bucket(const struct stat *st)
++{
++   return &radv_ps5_shm_maps[(st->st_ino ^ st->st_dev) % ARRAY_SIZE(radv_ps5_shm_maps)];
++}
++
++/* Caller holds radv_ps5_shm_lock. The retained descriptor keeps the
++ * object identity from being recycled while a map is registered. */
++static struct radv_ps5_shm_map *
++radv_ps5_shm_find(const struct stat *st)
++{
++   for (struct radv_ps5_shm_map *map = *radv_ps5_shm_bucket(st); map; map = map->next) {
++      if (map->device == st->st_dev && map->inode == st->st_ino)
++         return map;
++   }
++   return NULL;
++}
++
+ /* A new anonymous shared-memory object. The console's libc ignores *_CLOEXEC flags (probes/RESULTS.md), so close-on-exec is set
+  * with fcntl. */
+ static int
+@@ -277,6 +321,54 @@
+    return true;
+ }
+ 
++static bool
++radv_ps5_shm_map(int fd, uint64_t alignment, struct radv_ps5_memory *out)
++{
++   struct stat st;
++   if (!radv_ps5_shm_info(fd, &st))
++      return false;
++
++   simple_mtx_lock(&radv_ps5_shm_lock);
++   struct radv_ps5_shm_map *map = radv_ps5_shm_find(&st);
++   if (map) {
++      if (map->memory.bytes != (uint64_t)st.st_size ||
++          (uintptr_t)map->memory.cpu % alignment) {
++         simple_mtx_unlock(&radv_ps5_shm_lock);
++         radv_ps5_memory_fail("incompatible live mapping of descriptor %d", fd);
++         return false;
++      }
++      map->refs++;
++      *out = map->memory;
++      simple_mtx_unlock(&radv_ps5_shm_lock);
++      close(fd); /* success consumes the caller's descriptor */
++      return true;
++   }
++
++   map = malloc(sizeof(*map));
++   if (!map) {
++      simple_mtx_unlock(&radv_ps5_shm_lock);
++      radv_ps5_memory_fail("out of memory registering shared mapping");
++      return false;
++   }
++   if (!radv_ps5_shm_place(fd, (uint64_t)st.st_size, alignment, &map->memory)) {
++      simple_mtx_unlock(&radv_ps5_shm_lock);
++      free(map);
++      return false;
++   }
++   map->memory.shm_map = map;
++   map->device = st.st_dev;
++   map->inode = st.st_ino;
++   map->refs = 1;
++   map->link = radv_ps5_shm_bucket(&st);
++   map->next = *map->link;
++   if (map->next)
++      map->next->link = &map->next;
++   *map->link = map;
++   *out = map->memory;
++   simple_mtx_unlock(&radv_ps5_shm_lock);
++   return true;
++}
++
+ bool
+ radv_ps5_memory_alloc_shared(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
+ {
+@@ -287,7 +379,7 @@
+       radv_ps5_memory_fail("shared memory object of %" PRIu64 " bytes: errno %d", bytes, errno);
+       return false;
+    }
+-   if (!radv_ps5_shm_place(fd, bytes, alignment, out)) {
++   if (!radv_ps5_shm_map(fd, MAX2(alignment, RADV_PS5_LARGE_BYTES), out)) {
+       close(fd);
+       return false;
+    }
+@@ -298,24 +390,62 @@
+ radv_ps5_memory_map_shared(int fd, struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
+-   struct stat st;
+-   if (fstat(fd, &st) != 0 || st.st_size <= 0 || (uint64_t)st.st_size % RADV_PS5_PAGE_BYTES) {
+-      radv_ps5_memory_fail("descriptor %d is not exportable memory", fd);
+-      return false;
++   return radv_ps5_shm_map(fd, RADV_PS5_LARGE_BYTES, out);
++}
++
++static void
++radv_ps5_shm_put(struct radv_ps5_shm_map *map)
++{
++   simple_mtx_lock(&radv_ps5_shm_lock);
++   if (--map->refs) {
++      simple_mtx_unlock(&radv_ps5_shm_lock);
++      return;
+    }
+-   return radv_ps5_shm_place(fd, (uint64_t)st.st_size, RADV_PS5_LARGE_BYTES, out);
++   *map->link = map->next;
++   if (map->next)
++      map->next->link = map->link;
++   if (munmap(map->memory.cpu, map->memory.bytes) == 0)
++      radv_ps5_granules_give(&radv_ps5_region, map->memory.granule, map->memory.granules);
++   else
++      fprintf(stderr, "radv/ps5: shared memory unmap failed: %s\n", strerror(errno));
++   close(map->memory.shm_fd);
++   simple_mtx_unlock(&radv_ps5_shm_lock);
++   free(map);
+ }
+ 
+-/* radv_ps5_memory_free of shared memory: the mapping, its granules and the descriptor. */
+ static void
+ radv_ps5_shm_release(struct radv_ps5_memory *memory)
+ {
+-   munmap(memory->cpu, memory->bytes);
+-   radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
+-   close(memory->shm_fd);
++   radv_ps5_shm_put(memory->shm_map);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
++/* Native vrend can borrow an already-mapped range, never create one. The
++ * descriptor and view may have different lifetimes; retain the map itself. */
++__attribute__((visibility("default"))) void *
++ps5wl_radv_shared_map_retain(int fd, uint64_t size, const void **address)
++{
++   struct stat st;
++   if (!size || !radv_ps5_shm_info(fd, &st) || size > (uint64_t)st.st_size)
++      return NULL;
++   simple_mtx_lock(&radv_ps5_shm_lock);
++   struct radv_ps5_shm_map *map = radv_ps5_shm_find(&st);
++   if (map && map->memory.bytes == (uint64_t)st.st_size) {
++      map->refs++;
++      *address = map->memory.cpu;
++   } else {
++      map = NULL;
++   }
++   simple_mtx_unlock(&radv_ps5_shm_lock);
++   return map;
++}
++
++__attribute__((visibility("default"))) void
++ps5wl_radv_shared_map_release(void *hold)
++{
++   radv_ps5_shm_put(hold);
++}
++
+ #if defined(__PROSPERO__)
+ 
+ /* ------------------------------------------------------------------ console */
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -37,6 +37,8 @@
+ #define RADV_PS5_PAGE_BYTES UINT64_C(0x4000)
+ #define RADV_PS5_LARGE_BYTES UINT64_C(0x200000)
+ 
++struct radv_ps5_shm_map;
++
+ struct radv_ps5_memory {
+    /* The CPU mapping, which is also the GPU address. */
+    uint8_t *cpu;
+@@ -52,6 +54,7 @@
+     * descriptor, valid only when shared. */
+    bool shared;
+    int shm_fd;
++   struct radv_ps5_shm_map *shm_map; /* owns the shared VA and descriptor ref */
+ };
+ 
+ /* Initialises AGC once per process (sceAgcInit). */
+@@ -75,11 +78,15 @@
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
+-/* Exportable memory (VK_KHR_external_memory_fd, opaque fd): an anonymous shared-memory object, mapped in the device-memory region
+- * with CPU and GPU read and write. The descriptor stays with the memory (out->shm_fd); radv_ps5_memory_free unmaps and closes it. */
++/* Exportable memory (VK_KHR_external_memory_fd, opaque fd): hold a reference
++ * to a shared CPU/GPU mapping and its native descriptor. */
+ bool radv_ps5_memory_alloc_shared(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out);
+-/* Maps a descriptor from radv_ps5_memory_alloc_shared (of this or another device) the same way; out owns fd on success. */
++/* Acquires the mapping for fd (creates it if necessary); consumes fd on success. */
+ bool radv_ps5_memory_map_shared(int fd, struct radv_ps5_memory *out);
++/* Only borrow an existing process mapping. Does not consume fd.
++ * On success the caller releases the returned hold, not the address. */
++void *ps5wl_radv_shared_map_retain(int fd, uint64_t size, const void **address);
++void ps5wl_radv_shared_map_release(void *hold);
+ /* Memory for capture and replay. A capture outside the window goes at the
+  * top of the device-memory region, away from everything else; a replay goes
+  * at replay_va exactly or not at all (in the window, where the kernel places
+
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -11,6 +11,9 @@
+ 		ps5wl_radv_direct_reap;
+ 		ps5wl_radv_occlusion_snapshot;
+ 		ps5wl_radv_pipeline_profile;
++		ps5wl_radv_shared_map_retain;
++		ps5wl_radv_shared_map_release;
++		ps5wl_radv_shared_map_charge;
+ 	local:
+ 		*;
+ };

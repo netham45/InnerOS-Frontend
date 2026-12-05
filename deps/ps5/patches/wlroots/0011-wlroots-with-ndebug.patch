@@ -1,0 +1,145 @@
+wlroots: keep texture debug checks and dmabuf input validation distinct
+
+Compile assertion-only locals and walks out of the release build. Keep
+checks that prevent using an invalid surface or output mode and bounds
+checks on the Wayland backend's peer-supplied feedback.
+
+--- a/render/pass.c
++++ b/render/pass.c
+@@ -16,6 +16,7 @@ bool wlr_render_pass_submit(struct wlr_render_pass *render_pass) {
+ 
+ void wlr_render_pass_add_texture(struct wlr_render_pass *render_pass,
+ 		const struct wlr_render_texture_options *options) {
++#ifndef NDEBUG
+ 	// make sure the texture source box does not try and sample outside of the
+ 	// texture
+ 	if (!wlr_fbox_empty(&options->src_box)) {
+@@ -24,6 +25,7 @@ void wlr_render_pass_add_texture(struct wlr_render_pass *render_pass,
+ 		(uint32_t)(box->x + box->width) <= options->texture->width &&
+ 		(uint32_t)(box->y + box->height) <= options->texture->height);
+ 	}
++#endif
+ 
+ 	render_pass->impl->add_texture(render_pass, options);
+ }
+--- a/backend/wayland/backend.c
++++ b/backend/wayland/backend.c
+@@ -160,7 +160,9 @@ static void linux_dmabuf_feedback_v1_handle_main_device(void *data,
+ 	struct wlr_wl_linux_dmabuf_feedback_v1 *feedback_data = data;
+ 
+ 	dev_t dev_id;
+-	assert(dev_id_arr->size == sizeof(dev_id));
++	if (dev_id_arr->size != sizeof(dev_id)) {
++		return;
++	}
+ 	memcpy(&dev_id, dev_id_arr->data, sizeof(dev_id));
+ 
+ 	feedback_data->main_device_id = dev_id;
+@@ -202,7 +204,9 @@ static void linux_dmabuf_feedback_v1_handle_tranche_target_device(void *data,
+ 	struct wlr_wl_linux_dmabuf_feedback_v1 *feedback_data = data;
+ 
+ 	dev_t dev_id;
+-	assert(dev_id_arr->size == sizeof(dev_id));
++	if (dev_id_arr->size != sizeof(dev_id)) {
++		return;
++	}
+ 	memcpy(&dev_id, dev_id_arr->data, sizeof(dev_id));
+ 
+ 	feedback_data->tranche_target_device_id = dev_id;
+@@ -223,8 +227,10 @@ static void linux_dmabuf_feedback_v1_handle_tranche_formats(void *data,
+ 	size_t table_cap = feedback_data->format_table_size /
+ 		sizeof(struct wlr_wl_linux_dmabuf_v1_table_entry);
+ 	uint16_t *index_ptr;
+ 	wl_array_for_each(index_ptr, indices_arr) {
+-		assert(*index_ptr < table_cap);
++		if (*index_ptr >= table_cap) {
++			return;
++		}
+ 		const struct wlr_wl_linux_dmabuf_v1_table_entry *entry =
+ 			&feedback_data->format_table[*index_ptr];
+ 		wlr_drm_format_set_add(&feedback_data->backend->linux_dmabuf_v1_formats,
+--- a/types/output/render.c
++++ b/types/output/render.c
+@@ -147,8 +147,7 @@ bool output_pick_format(struct wlr_output *output,
+ 		const struct wlr_drm_format_set *display_formats,
+ 		struct wlr_drm_format *format, uint32_t fmt) {
+ 	struct wlr_renderer *renderer = output->renderer;
+-	struct wlr_allocator *allocator = output->allocator;
+-	assert(renderer != NULL && allocator != NULL);
++	assert(renderer != NULL && output->allocator != NULL);
+ 
+ 	const struct wlr_drm_format_set *render_formats =
+ 		wlr_renderer_get_render_formats(renderer);
+--- a/types/wlr_color_management_v1.c
++++ b/types/wlr_color_management_v1.c
+@@ -955,6 +955,7 @@ struct wlr_color_manager_v1 *wlr_color_manager_v1_create(struct wl_display *display,
+ 		uint32_t version, const struct wlr_color_manager_v1_options *options) {
+ 	assert(version <= COLOR_MANAGEMENT_V1_VERSION);
+ 
++#ifndef NDEBUG
+ 	bool has_perceptual_render_intent = false;
+ 	for (size_t i = 0; i < options->render_intents_len; i++) {
+ 		if (options->render_intents[i] == WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL) {
+@@ -967,6 +968,7 @@ struct wlr_color_manager_v1 *wlr_color_manager_v1_create(struct wl_display *display,
+ 	for (size_t i = 0; i < options->transfer_functions_len; i++) {
+ 		assert(options->transfer_functions[i] != WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
+ 	}
++#endif
+ 
+ 	// TODO: add support for all of these features
+ 	assert(!options->features.icc_v2_v4);
+--- a/types/wlr_compositor.c
++++ b/types/wlr_compositor.c
+@@ -959,7 +959,9 @@ void wlr_surface_unlock_cached(struct wlr_surface *surface, uint32_t seq) {
+ 			break;
+ 		}
+ 	}
+-	assert(found);
++	if (!found) {
++		abort();
++	}
+ 
+ 	assert(cached->cached_state_locks > 0);
+ 	cached->cached_state_locks--;
+@@ -1505,7 +1507,9 @@ void wlr_surface_synced_finish(struct wlr_surface_synced *synced) {
+ 			other->index--;
+ 		}
+ 	}
+-	assert(found);
++	if (!found) {
++		abort();
++	}
+ 
+ 	struct wlr_surface_state *cached;
+ 	wl_list_for_each(cached, &surface->cached, cached_state_link) {
+--- a/types/wlr_output_management_v1.c
++++ b/types/wlr_output_management_v1.c
+@@ -774,7 +774,9 @@ static void send_head_state(struct wl_resource *head_resource,
+ 				break;
+ 			}
+ 		}
+-		assert(found);
++		if (!found) {
++			abort();
++		}
+ 
+ 		if (head->state.mode == NULL) {
+ 			// Fake a single output mode if output doesn't support modes
+--- a/types/wlr_shm.c
++++ b/types/wlr_shm.c
+@@ -519,6 +519,7 @@ struct wlr_shm *wlr_shm_create(struct wl_display *display, uint32_t version,
+ 		const uint32_t *formats, size_t formats_len) {
+ 	assert(version <= SHM_VERSION);
+ 
++#ifndef NDEBUG
+ 	// ARGB8888 and XRGB8888 must be supported per the wl_shm spec
+ 	bool has_argb8888 = false, has_xrgb8888 = false;
+ 	for (size_t i = 0; i < formats_len; i++) {
+@@ -532,6 +533,7 @@ struct wlr_shm *wlr_shm_create(struct wl_display *display, uint32_t version,
+ 		}
+ 	}
+ 	assert(has_argb8888 && has_xrgb8888);
++#endif
+ 
+ 	struct wlr_shm *shm = calloc(1, sizeof(*shm));
+ 	if (shm == NULL) {

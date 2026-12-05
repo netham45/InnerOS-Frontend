@@ -1,0 +1,233 @@
+Stock X11 WSI can use a dedicated transfer buffer when Xwayland has no
+usable modifier list. Back it by the same admitted virtual PRIME memory.
+Use a private PS5 flag to select the native SHM backing, and handle the
+layout-only queries for virtual LINEAR images without asking native RADV
+to interpret a Linux DRM modifier.
+
+--- a/src/venus/vkr_linear.h
++++ b/src/venus/vkr_linear.h
+@@ -9,8 +9,17 @@
+ #define VKR_LINEAR_NATIVE_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+ #define VKR_LINEAR_MAX_WIDTH 3840u
+ #define VKR_LINEAR_MAX_HEIGHT 2160u
++/* Private vkr -> PS5 RADV backing selector; never a guest capability. */
++#define VKR_LINEAR_NATIVE_SHM_BIT UINT32_C(0x80000000)
+ 
+ static inline bool
++vkr_linear_buffer(VkBufferCreateFlags flags, VkBufferUsageFlags usage)
++{
++   return !flags && (usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT ||
++                     usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++}
++
++static inline bool
+ vkr_linear_format(VkFormat format)
+ {
+    switch (format) {
+--- a/src/venus/vkr_buffer.h
++++ b/src/venus/vkr_buffer.h
+@@ -15,6 +15,7 @@
+    struct list_head query_feedback;
+    VkDeviceSize size;
+    VkBufferUsageFlags usage;
++   bool shareable_linear;
+ };
+ VKR_DEFINE_OBJECT_CAST(buffer, VK_OBJECT_TYPE_BUFFER, VkBuffer)
+ 
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -6,6 +6,7 @@
+ #include "vkr_buffer.h"
+ 
+ #include "vkr_buffer_gen.h"
++#include "vkr_linear.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_query_pool.h"
+ 
+@@ -38,7 +39,23 @@
+     * vkr_physical_device_init_memory_properties as well.
+     */
+ 
+-   vkr_buffer_create_and_add(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   VkExternalMemoryBufferCreateInfo *external = vkr_find_struct(
++      args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   const bool shareable = dev->physical_device->linear_memory_types && external &&
++                          (external->handleTypes & VKR_LINEAR_HANDLE);
++   if (shareable) {
++      if (external->handleTypes != VKR_LINEAR_HANDLE ||
++          !vkr_linear_buffer(args->pCreateInfo->flags, args->pCreateInfo->usage)) {
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++      external->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++   }
++   struct vkr_buffer *buffer = vkr_buffer_create_and_add(ctx, args);
++   if (buffer)
++      buffer->shareable_linear = shareable;
+ }
+ 
+ static void
+@@ -144,6 +161,17 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
++   VkExternalMemoryBufferCreateInfo *external = vkr_find_struct(
++      args->pInfo->pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (dev->physical_device->linear_memory_types && external &&
++       (external->handleTypes & VKR_LINEAR_HANDLE)) {
++      if (external->handleTypes != VKR_LINEAR_HANDLE ||
++          !vkr_linear_buffer(args->pInfo->pCreateInfo->flags, args->pInfo->pCreateInfo->usage)) {
++         args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
++         return;
++      }
++      external->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++   }
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
+ }
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -10,6 +10,7 @@
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_buffer.h"
+ #include "vkr_image.h"
+ #include "vkr_linear.h"
+ #include "vkr_physical_device.h"
+@@ -269,13 +270,22 @@
+    const bool might_export = export_info && export_info->handleTypes;
+    const bool shareable_linear = physical_dev->linear_memory_types && export_info &&
+                                  (export_info->handleTypes & VKR_LINEAR_HANDLE);
++   VkMemoryAllocateFlagsInfo *flags = vkr_find_struct(
++      alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
++#ifdef PS5WL_PS5
++   if (flags)
++      flags->flags &= ~VKR_LINEAR_NATIVE_SHM_BIT;
++   VkMemoryAllocateFlagsInfo native_shm_flags = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
++      .flags = VKR_LINEAR_NATIVE_SHM_BIT,
++   };
++#endif
+    if (shareable_linear) {
+       const VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
+          alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+-      const VkMemoryAllocateFlagsInfo *flags = vkr_find_struct(
+-         alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
+       if (export_info->handleTypes != VKR_LINEAR_HANDLE || res_info ||
+-          (dedicated && dedicated->buffer) ||
++          (physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags &
++           VK_MEMORY_PROPERTY_PROTECTED_BIT) ||
+           (flags && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) ||
+           vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)) {
+          if (local_import_info.fd >= 0)
+@@ -298,9 +308,31 @@
+             return;
+          }
+       }
++      if (dedicated && dedicated->buffer) {
++         struct vkr_buffer *buffer = vkr_buffer_from_handle(dedicated->buffer);
++         VkMemoryRequirements req;
++         if (!buffer->shareable_linear) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         dev->proc_table.GetBufferMemoryRequirements(dev->base.handle.device, buffer->base.handle.buffer, &req);
++         if (alloc_info->allocationSize < req.size ||
++             !(req.memoryTypeBits & (UINT32_C(1) << mem_type_index))) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++      }
+       /* An unbound external allocation is valid too. In particular the
+        * stock WSI sync-file capability check uses one with memory type 0. */
+       export_info->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++#ifdef PS5WL_PS5
++      if (flags) {
++         flags->flags |= VKR_LINEAR_NATIVE_SHM_BIT;
++      } else {
++         native_shm_flags.pNext = alloc_info->pNext;
++         alloc_info->pNext = &native_shm_flags;
++      }
++#endif
+    }
+ 
+    /* XXX Force dma_buf/opaque fd export or gbm bo import until a new extension that
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -895,8 +895,26 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+-   vk->GetPhysicalDeviceExternalBufferProperties(
+-      args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
++   const VkPhysicalDeviceExternalBufferInfo *original = args->pExternalBufferInfo;
++   if (!physical_dev->linear_memory_types || original->handleType != VKR_LINEAR_HANDLE) {
++      vk->GetPhysicalDeviceExternalBufferProperties(args->physicalDevice, original,
++                                                     args->pExternalBufferProperties);
++      return;
++   }
++   VkExternalMemoryProperties *props = &args->pExternalBufferProperties->externalMemoryProperties;
++   *props = (VkExternalMemoryProperties){0};
++   if (!vkr_linear_buffer(original->flags, original->usage))
++      return;
++   VkPhysicalDeviceExternalBufferInfo info = *original;
++   info.handleType = VKR_LINEAR_NATIVE_HANDLE;
++   vk->GetPhysicalDeviceExternalBufferProperties(args->physicalDevice, &info,
++                                                  args->pExternalBufferProperties);
++   const bool supported = props->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++   *props = (VkExternalMemoryProperties){
++      .externalMemoryFeatures = supported ?
++         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT : 0,
++      .compatibleHandleTypes = supported ? VKR_LINEAR_HANDLE : 0,
++   };
+ }
+ 
+ static void
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -239,7 +239,29 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
+-   vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
++   const VkDeviceImageSubresourceInfo *original = args->pInfo;
++   if (!dev->physical_device->linear_memory_types ||
++       original->pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      vk->GetDeviceImageSubresourceLayout(args->device, original, args->pLayout);
++      return;
++   }
++   VkImageCreateInfo create = *original->pCreateInfo;
++   VkImageSubresource2 subresource = *original->pSubresource;
++   bool shareable = false;
++   const VkSubresourceLayout *layout = NULL;
++   if (vkr_linear_image_info(&create, &shareable, &layout) != VK_SUCCESS ||
++       subresource.imageSubresource.aspectMask != VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT) {
++      args->pLayout->subresourceLayout = (VkSubresourceLayout){0};
++      return;
++   }
++   subresource.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++   VkDeviceImageSubresourceInfo info = *original;
++   info.pCreateInfo = &create;
++   info.pSubresource = &subresource;
++   vk->GetDeviceImageSubresourceLayout(args->device, &info, args->pLayout);
++   if (layout && (layout->rowPitch != args->pLayout->subresourceLayout.rowPitch ||
++                  layout->offset != args->pLayout->subresourceLayout.offset))
++      args->pLayout->subresourceLayout = (VkSubresourceLayout){0};
+ }
+ 
+ static void
+@@ -347,6 +369,11 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->linear_memory_types &&
++       args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      *args->pSparseMemoryRequirementCount = 0;
++      return;
++   }
+    vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
+                                               args->pSparseMemoryRequirementCount,

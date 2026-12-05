@@ -1,0 +1,60 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8899,7 +8899,7 @@
+    vrend_state.finishing = false;
+ }
+ 
+-static void vrend_destroy_sub_context(struct vrend_sub_context *sub, bool detached)
++static void vrend_destroy_sub_context(struct vrend_sub_context *sub, bool can_lend)
+ {
+    vrend_clicbs->make_current(sub->gl_context);
+ 
+@@ -9009,15 +9009,19 @@
+    vrend_resource_reference((struct vrend_resource **)&sub->ib.buffer, NULL);
+ 
+    vrend_object_fini_ctx_table(sub->object_hash);
+-   /* Only a context withdrawn from the registry may lend the renderer
+-    * lease here. All renderer references above were released with it held. */
+-   const bool lent = detached && vrend_blocking.release &&
++   /* The owner pins this context and all renderer references above
++    * were withdrawn before lending the lease for native destruction. */
++   const bool lent = can_lend && vrend_blocking.release &&
+       vrend_blocking.release(vrend_blocking.cookie);
+    if (lent) {
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+       if (!strcmp(sub->parent->debug_name, "slow-native-context-destroy")) {
+          virgl_warn("synthetic guest GL context destroy begin\n");
+          usleep(2000000);
++      } else if (sub->sub_ctx_id && !strcmp(sub->parent->debug_name, "slow-native-subcontext")) {
++         const struct timespec delay = { .tv_sec = 2 };
++         virgl_warn("synthetic guest GL subcontext destroy begin\n");
++         thrd_sleep(&delay, NULL);
+       }
+ #endif
+       vrend_clicbs->make_current(NULL);
+@@ -14685,7 +14689,16 @@
+       return false;
+    }
+ 
++   struct vrend_context *native = !prepared && sub_ctx_id ? vrend_native_begin(ctx) : NULL;
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (native && !strcmp(ctx->debug_name, "slow-native-subcontext")) {
++      const struct timespec delay = { .tv_sec = 2 };
++      virgl_warn("synthetic guest GL subcontext create begin\n");
++      thrd_sleep(&delay, NULL);
++   }
++#endif
+    sub->gl_context = prepared ? prepared : vrend_create_sub_gl_context(ctx->ctx_id || sub_ctx_id);
++   vrend_native_end(native);
+    if (!sub->gl_context) {
+       free(sub);
+       return false;
+@@ -14773,7 +14786,7 @@
+          if (ctx->sub == sub) {
+             ctx->sub = ctx->sub0;
+          }
+-         vrend_destroy_sub_context(sub, false);
++         vrend_destroy_sub_context(sub, ctx->ctx_id != 0);
+          vrend_clicbs->make_current(ctx->sub->gl_context);
+          break;
+       }

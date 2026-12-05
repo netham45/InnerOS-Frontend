@@ -1,0 +1,284 @@
+diff --git a/server/render_context.c b/server/render_context.c
+index 9246873..14e09d4 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -110,7 +110,7 @@ render_context_dispatch_create_resource(struct render_context *ctx,
+    struct render_context_op_create_resource_reply reply = {
+       .fd_type = VIRGL_RESOURCE_FD_INVALID,
+    };
+-   int res_fd;
++   int res_fd = -1;
+    struct venus_span stages[VENUS_STAGE_COUNT] = {0};
+    struct venus_span *prev = venus_stage_metrics;
+    const uint64_t create = venus_tick();
+@@ -120,10 +120,10 @@ render_context_dispatch_create_resource(struct render_context *ctx,
+                                                      &res_fd, &reply.map_info, &reply.vulkan_info);
+    venus_stage_metrics = prev;
+    const uint64_t send = venus_tick();
+-   const bool ok = created ?
++   const bool ok = created && res_fd >= 0 ?
+       render_socket_send_reply_with_fds(&ctx->socket, &reply, sizeof(reply), &res_fd, 1) :
+       render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
+-   if (created)
++   if (res_fd >= 0)
+       close(res_fd);
+    const uint64_t end = venus_tick();
+    const uint64_t phases[VENUS_BLOB_PHASE_COUNT] = {
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 188df94..4e2bf58 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_context.h"
++#include "gpud_direct.h"
+ 
+ #include <sys/mman.h>
+ #include <sys/types.h>
+@@ -187,7 +188,9 @@ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
+-   if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
++   if (res->fd_type == VIRGL_RESOURCE_PS5_DIRECT)
++      gpud_direct_drop(res->u.data);
++   else if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
+       munmap(res->u.data, res->size);
+    else if (res->u.fd >= 0)
+       close(res->u.fd);
+@@ -324,6 +327,18 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
++   if (!mem->direct_bo)
++      blob_size = gpud_blob_fd_span(blob_size);
+    if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob))
+       return false;
+ 
++   if (blob.type == VIRGL_RESOURCE_PS5_DIRECT) {
++      if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, -1,
++                                                blob.u.direct_hold)) {
++         gpud_direct_drop(blob.u.direct_hold);
++         return false;
++      }
++      *out_blob = blob;
++      return true;
++   }
++
+    /* If memory might get exported, store a dup'ed fd in vkr_resource for:
+     * - vkAllocateMemory for dma_buf import
+     * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
+@@ -361,8 +376,8 @@ vkr_context_create_resource(struct vkr_context *ctx,
+    /* blob_id == 0 does not refer to an existing VkDeviceMemory, but implies a shm
+     * allocation. It is logically contiguous and it can be exported.
+     */
+    if (!blob_id && blob_flags == VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE)
+-      return vkr_context_create_resource_from_shm(ctx, res_id, blob_size, out_blob);
++      return vkr_context_create_resource_from_shm(ctx, res_id, gpud_blob_fd_span(blob_size), out_blob);
+
+    return vkr_context_create_resource_from_device_memory(ctx, res_id, blob_id, blob_size,
+                                                          blob_flags, out_blob);
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index ca9e349..b3010de 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -53,6 +53,7 @@ struct vkr_context {
+ 
+    /* true if ENABLE_RENDER_SERVER_WORKER_THREAD is defined */
+    bool on_worker_thread;
++   bool direct_bo;
+ 
+    mtx_t ring_mutex;
+    struct list_head rings;
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 4c7d60b..87cdbd0 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_device_memory.h"
++#include "gpud_direct.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+@@ -277,11 +278,51 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+     */
+    const uint32_t property_flags =
+       physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
++   bool direct_bo = false;
++#if defined(PS5WL_PS5) || defined(VK_EXT_zero_initialize_device_memory)
++   VkMemoryAllocateFlagsInfo direct_flags = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
++      .flags = GPUD_DIRECT_ZERO_INITIALIZE_BIT,
++   };
++   if (ctx->direct_bo) {
++      const VkMemoryPropertyFlags map_flags =
++         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++      const VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
++      const uint32_t heap = props->memoryTypes[mem_type_index].heapIndex;
++      bool alias = false;
++      for (uint32_t i = 0; i < mem_type_index; i++)
++         if (gpud_direct_any_duplicate(property_flags, heap, props->memoryTypes[i].propertyFlags,
++                                       props->memoryTypes[i].heapIndex)) {
++            alias = true;
++            break;
++         }
++      VkMemoryAllocateFlagsInfo *flags =
++         vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
++      const bool replay =
++         (flags && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) ||
++         vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
++      const bool external = might_export || res_info ||
++         vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) ||
++         vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++      direct_bo = gpud_direct_route(true, (property_flags & map_flags) == map_flags,
++                                    external, replay, alias, alloc_info->allocationSize);
++      if (direct_bo) {
++         /* Clear on allocation, not on blob creation: the guest must not
++          * see a previous Direct owner's bytes, nor lose writes of its own. */
++         if (flags) {
++            flags->flags |= direct_flags.flags;
++         } else {
++            direct_flags.pNext = alloc_info->pNext;
++            alloc_info->pNext = &direct_flags;
++         }
++      }
++   }
++#endif
+    uint32_t valid_fd_types = 0;
+    int udmabuf_fd = -1;
+    void *gbm_bo = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
++   if (!direct_bo && (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+        * If the client driver is using external memory and requesting dma_buf, without
+        * dma_buf fd export support, we must use gbm bo import path instead of forcing
+@@ -378,6 +419,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    mem->device = dev;
+    mem->might_export = might_export;
++   mem->direct_bo = direct_bo;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+    mem->udmabuf_fd = udmabuf_fd;
+@@ -527,6 +569,24 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
+    }
+ 
++   if (mem->direct_bo) {
++      uint64_t handle = 0;
++      if (!gpud_direct_blob_matches(blob_size, mem->allocation_size, blob_flags))
++         return false;
++      void *hold = gpud_direct_export((uint64_t)(uintptr_t)mem->base.handle.device_memory,
++                                      blob_size, &handle);
++      if (!hold)
++         return false;
++      mem->exported = true;
++      *out_blob = (struct virgl_context_blob){
++         .type = VIRGL_RESOURCE_PS5_DIRECT,
++         .u.direct_hold = hold,
++         .map_info = map_info,
++         .vulkan_info.direct_handle = handle,
++      };
++      return true;
++   }
++
+    const bool can_export_dma_buf = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_DMABUF);
+    const bool can_export_opaque = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_OPAQUE);
+    enum virgl_resource_fd_type fd_type;
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index 6e4e12e..6f5743c 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -16,6 +16,7 @@ struct vkr_device_memory {
+    struct vkr_device *device;
+ 
+    bool might_export;
++   bool direct_bo;
+ 
+    uint32_t property_flags;
+    uint32_t valid_fd_types;
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index c43a96e..cb133df 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -10,6 +10,7 @@
+ #include "venus_hw.h"
+ 
+ #include "vkr_context.h"
++#include "gpud_direct.h"
+ 
+ struct vkr_renderer_state {
+    const struct vkr_renderer_callbacks *cbs;
+@@ -108,7 +109,8 @@ vkr_renderer_create_context(uint32_t ctx_id,
+    TRACE_FUNC();
+ 
+    assert(ctx_id);
+-   assert(!(ctx_flags & ~VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK));
++   if (ctx_flags & ~(VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK | GPUD_DIRECT_CONTEXT_FLAG))
++      return false;
+ 
+    if ((ctx_flags & VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK) !=
+        VIRTGPU_DRM_CAPSET_VENUS)
+@@ -122,6 +124,7 @@ vkr_renderer_create_context(uint32_t ctx_id,
+    ctx = vkr_context_create(ctx_id, vkr_state.cbs->retire_fence, nlen, name);
+    if (!ctx)
+       return false;
++   ctx->direct_bo = (ctx_flags & GPUD_DIRECT_CONTEXT_FLAG) != 0;
+ 
+    list_addtail(&ctx->head, &vkr_state.contexts);
+ 
+@@ -194,13 +197,13 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+       return false;
+ 
+    assert(blob.type == VIRGL_RESOURCE_FD_SHM || blob.type == VIRGL_RESOURCE_FD_DMABUF ||
+-          blob.type == VIRGL_RESOURCE_FD_OPAQUE);
++          blob.type == VIRGL_RESOURCE_FD_OPAQUE || blob.type == VIRGL_RESOURCE_PS5_DIRECT);
+ 
+    *out_fd_type = blob.type;
+-   *out_res_fd = blob.u.fd;
++   *out_res_fd = blob.type == VIRGL_RESOURCE_PS5_DIRECT ? -1 : blob.u.fd;
+    *out_map_info = blob.map_info;
+ 
+-   if (blob.type == VIRGL_RESOURCE_FD_OPAQUE) {
++   if (blob.type == VIRGL_RESOURCE_FD_OPAQUE || blob.type == VIRGL_RESOURCE_PS5_DIRECT) {
+       assert(out_vulkan_info);
+       *out_vulkan_info = blob.vulkan_info;
+    }
+diff --git a/src/virgl_context.h b/src/virgl_context.h
+index 6380e0f..e1b0776 100644
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -44,6 +44,7 @@ struct virgl_context_blob {
+       int fd;
+       uint32_t opaque_handle;
+       struct pipe_resource *pipe_resource;
++      void *direct_hold;
+    } u;
+ 
+    uint32_t map_info;
+diff --git a/src/virgl_resource.h b/src/virgl_resource.h
+index 5d42144..5fe1b32 100644
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -49,13 +49,19 @@ enum virgl_resource_fd_type {
+     */
+    VIRGL_RESOURCE_OPAQUE_HANDLE,
+ 
++   /* Private in-process PS5 Venus transport; never an exportable FD. */
++   VIRGL_RESOURCE_PS5_DIRECT,
++
+    VIRGL_RESOURCE_FD_INVALID = -1,
+ };
+ 
+ struct virgl_resource_vulkan_info {
+    uint8_t device_uuid[16];
+    uint8_t driver_uuid[16];
+-   uint64_t allocation_size;
++   union {
++      uint64_t allocation_size; /* VIRGL_RESOURCE_FD_OPAQUE */
++      uint64_t direct_handle;   /* VIRGL_RESOURCE_PS5_DIRECT */
++   };
+    uint32_t memory_type_index;
+ };
+ 

@@ -1,0 +1,151 @@
+Subject: [PATCH] vrend: detach GL-only resources before native destruction
+
+The registry drops a detached buffer or texture's handle while a strong
+pipe-resource reference passes to a borrowed share context. Persistent
+bindings keep their own independent references and do not get rebound.
+
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -168,6 +168,39 @@
+ {
+    return virgl_publish_resource(id, pipe, NULL, 0);
+ }
++
++struct virgl_renderer_detached_resource *virgl_renderer_take_detached_resource(uint32_t id)
++{
++   struct virgl_resource *res = virgl_resource_lookup(id);
++   /* Per-context attachment tables must no longer name the object. An
++    * outstanding native binding owns a separate pipe_resource reference. */
++   if (!res || !res->pipe_resource || res->iov || res->mapped ||
++       res->fd_type != VIRGL_RESOURCE_FD_INVALID)
++      return NULL;
++   return (struct virgl_renderer_detached_resource *)virgl_resource_take(id);
++}
++
++bool virgl_renderer_release_detached_resource(struct virgl_renderer_detached_resource *res)
++{
++   virgl_renderer_gl_context gl = vrend_borrow_gl_helper();
++   if (!gl)
++      return false;
++   if (vrend_winsys_make_context_current(gl)) {
++      vrend_winsys_destroy_context(gl);
++      return false;
++   }
++   virgl_resource_destroy((struct virgl_resource *)res);
++   if (vrend_winsys_make_context_current(NULL))
++      vrend_winsys_destroy_context(gl);
++   else
++      vrend_return_gl_helper(gl);
++   return true;
++}
++
++void virgl_renderer_destroy_detached_resource(struct virgl_renderer_detached_resource *res)
++{
++   virgl_resource_destroy((struct virgl_resource *)res);
++}
+ #endif
+ 
+ int virgl_renderer_resource_create(struct virgl_renderer_resource_create_args *args,
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -405,6 +405,14 @@
+                                     struct pipe_resource **out);
+ int virgl_renderer_publish_resource(uint32_t id, struct pipe_resource *pipe);
+ 
++struct virgl_renderer_detached_resource;
++/* Take only after the caller removed every attachment and backing alias.
++ * Release consumes the reference if it could bind a helper GL context.
++ * Destroy consumes it on the caller's already-current GL context. */
++struct virgl_renderer_detached_resource *virgl_renderer_take_detached_resource(uint32_t id);
++bool virgl_renderer_release_detached_resource(struct virgl_renderer_detached_resource *res);
++void virgl_renderer_destroy_detached_resource(struct virgl_renderer_detached_resource *res);
++
+ /* Sole poll consumer, without a current GL context. True if other ready
+  * entries still require the normal GL/query poll. */
+ bool virgl_renderer_poll_ready_guest_fences(void);
+--- a/src/gallium/auxiliary/util/u_hash_table.c
++++ b/src/gallium/auxiliary/util/u_hash_table.c
+@@ -132,6 +132,20 @@
+ }
+ 
+ 
++/* Transfer the value to the caller without running its destructor. */
++void *
++util_hash_table_take(struct util_hash_table *ht, void *key)
++{
++   assert(ht && key);
++   struct hash_entry *item = _mesa_hash_table_search(&ht->table, key);
++   if (!item)
++      return NULL;
++   void *value = item->data;
++   _mesa_hash_table_remove(&ht->table, item);
++   return value;
++}
++
++
+ void
+ util_hash_table_remove(struct util_hash_table *ht,
+                        void *key)
+--- a/src/gallium/auxiliary/util/u_hash_table.h
++++ b/src/gallium/auxiliary/util/u_hash_table.h
+@@ -71,6 +71,9 @@
+                     void *key);
+ 
+ 
++void *
++util_hash_table_take(struct util_hash_table *ht, void *key);
++
+ void
+ util_hash_table_remove(struct util_hash_table *ht,
+                        void *key);
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -39,11 +39,9 @@
+ static struct util_hash_table *virgl_resource_table;
+ static struct virgl_resource_pipe_callbacks pipe_callbacks;
+ 
+-static void
+-virgl_resource_destroy_func(void *val)
+-{
+-   struct virgl_resource *res = (struct virgl_resource *)val;
+-
++void
++virgl_resource_destroy(struct virgl_resource *res)
++{
+    if (res->pipe_resource)
+       pipe_callbacks.unref(res->pipe_resource, pipe_callbacks.data);
+    if ((res->fd_type != VIRGL_RESOURCE_FD_INVALID) &&
+@@ -51,6 +49,18 @@
+       close(res->fd);
+ 
+    free(res);
++}
++
++static void
++virgl_resource_destroy_func(void *val)
++{
++   virgl_resource_destroy(val);
++}
++
++struct virgl_resource *
++virgl_resource_take(uint32_t id)
++{
++   return util_hash_table_take(virgl_resource_table, uintptr_to_pointer(id));
+ }
+ 
+ int
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -161,6 +161,12 @@
+                                const struct iovec *iov,
+                                int iov_count);
+ 
++struct virgl_resource *
++virgl_resource_take(uint32_t id);
++
++void
++virgl_resource_destroy(struct virgl_resource *res);
++
+ void
+ virgl_resource_remove(uint32_t res_id);
+ 

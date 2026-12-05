@@ -106,7 +106,7 @@ static atomic_int core_origin_reads;
 static int core_origin_delay, fastpath_lines, disk_fs_logs, disk_fd_logs;
 static uint64_t core_origin_ns;
 static int profile_tail_calls, profile_graphics_tail_calls, profile_trace_calls, profile_trace_waits;
-static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[512];
+static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024], gpu_stats_line[1024];
 static atomic_int ledger_test_mode, ledger_boot_ready, ledger_host_records, ledger_first_ms;
 static struct timespec ledger_boot_at;
 static int probe_during_boot, log_during_boot, journal_during_boot;
@@ -931,6 +931,12 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			a->stats.snd.ctl_requests = 3;
 			a->stats.snd.ctl_errors = 1;
 			a->stats.snd.tx_buffers = 2;
+			a->stats.snd.tx_ok = 1;
+			a->stats.snd.tx_io_err = 1;
+			a->stats.snd.pa_requests = 5;
+			a->stats.snd.pa_bytes_out = 1920;
+			a->stats.snd.pa_underflows = 2;
+			a->stats.snd.io_timeouts = 1;
 			return 0;
 		}
 		if (a->action == LKL_BRIDGE_A_ADD) { note("BRIDGE_ADD"); return bridge_add_rc; }
@@ -1436,7 +1442,8 @@ int main(void) {
 			boot_ram_mib_seen == 4032 && donated_flags == LKL_RAM_F_DMAP &&
 			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT 4032 MiB with 64 MiB donated reserve");
 	CHECK(gpu_stats_messages >= 1 && strstr(gpu_stats_line, "capset=128 threads=2") != NULL &&
-			strstr(gpu_stats_line, "snd_ctl=3 snd_err=1 snd_tx=2") != NULL,
+			strstr(gpu_stats_line, "snd_ctl=3 snd_err=1 snd_tx=2 snd_done=1 snd_io_err=1 snd_bad=0") != NULL &&
+			strstr(gpu_stats_line, "snd_pa_req=5 snd_pa_bytes=1920 snd_underflow=2 snd_timeout=1") != NULL,
 			"GPU capset and PCI sound-queue counters polled during blocking BOOT");
 	ps5wl_session_log_booted();
 	ps5wl_session_log_poll();

@@ -1,0 +1,19 @@
+vrend: clear stale GL error state even when assertions are disabled
+
+The next glGetError belongs to the first supported sample-count probe.
+Do not let a previous error become the result of that probe in release builds.
+
+--- a/src/vrend/vrend_formats.c
++++ b/src/vrend/vrend_formats.c
+@@ -713,8 +713,10 @@ unsigned vrend_renderer_query_multisample_caps(unsigned max_samples, struct virgl
+    int out_buf_offsets[4] = {0,1,2,4};
+    int lowest_working_ms_count_idx = -1;
+ 
+-   assert(glGetError() == GL_NO_ERROR &&
++   const GLenum stale_error = glGetError();
++   assert(stale_error == GL_NO_ERROR &&
+           "Stale error state detected, please check for failures in initialization");
++   (void)stale_error;
+ 
+    glGenFramebuffers( 1, &fbo );
+    memset(caps->sample_locations, 0, 8 * sizeof(uint32_t));

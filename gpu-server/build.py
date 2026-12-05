@@ -103,6 +103,7 @@ def build_ps5_epoxy(prefix, pins, lib_dir, timeline):
         '--cross-file='+str(ROOT/'build/ps5/cross.ini'),
         '--native-file='+str(ROOT/'build/ps5/native.ini'),
         '--default-library=static', '-Dglx=no', '-Degl=yes',
+        '--buildtype=release', '-Doptimization=2', '-Db_ndebug=true',
         '-Dc_args=' + shlex.quote(f'-DPS5WL_LIB_DIR="{lib_dir}"') +
         (' -DPS5WL_GPU_TIMELINE=1' if timeline else ''),
         '-Dx11=false', '-Dtests=false', '-Ddocs=false', env=env)
@@ -117,6 +118,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('target', choices=['host', 'ps5'])
     p.add_argument('--sanitize', action='store_true')
+    p.add_argument('--virgl-gl', action='store_true',
+                   help='build real EGL/VirGL on a native host for guest qualification')
     p.add_argument('--host3d', action='store_true', help='enable tested persistent HOST3D GL blobs (off by default)')
     p.add_argument('--vtest-trace', action='store_true', help='PS5 diagnostic: log the last Venus vtest command after five idle seconds (off by default)')
     p.add_argument('--log-fwd', action='store_true', help='diagnostic: forward the process stderr (Mesa/Zink/RADV logs) to the console collector, rate limited (off by default)')
@@ -160,6 +163,7 @@ def main():
     installed = prefix/'lib/libps5wl-gpud.a'
     receipt = prefix/'lib/libps5wl-gpud.a.source-receipt.json'
     settings = {'target': 'ps5', 'profile': profile, 'host3d': a.host3d,
+                'optimization': 2, 'debug': False, 'ndebug': True,
                 'vtest_trace': a.vtest_trace, 'submit_pc_profile': a.submit_pc_profile,
                 'phase_hist': a.phase_hist, 'data_root': data_root,
                 **({'timeline': True} if timeline else {}),
@@ -200,6 +204,10 @@ def main():
                 ' -DPS5WL_GPUD_CAPTURE_DEFAULT=' + ('1' if a.capture else '0')]
     if a.sanitize:
         options += ['-Db_sanitize=address,undefined','-Db_lundef=false']
+    else:
+        options += ['--buildtype=release', '-Doptimization=2', '-Db_ndebug=true']
+    if a.virgl_gl and a.target == 'host':
+        options += ['-Dvirgl_gl=true']
     if a.target == 'ps5':
         run(ROOT/'cross/bootstrap-compat.sh')
         for name in ('egl', 'gl'):

@@ -1,0 +1,469 @@
+From: ps5wl contributors
+Subject: [PATCH] vkr: aggregate batches and sample optional diagnostic scopes
+
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -11,6 +11,7 @@
+ #include "virgl_util.h"
+ 
+ #include "render_state.h"
++#include "venus_metrics.h"
+ 
+ void
+ render_context_update_timeline(struct render_context *ctx,
+@@ -103,22 +104,35 @@
+                                         UNUSED const int *fds,
+                                         UNUSED int fd_count)
+ {
++   const uint64_t begin = venus_tick();
+    const struct render_context_op_create_resource_request *req =
+       &request->create_resource;
+    struct render_context_op_create_resource_reply reply = {
+       .fd_type = VIRGL_RESOURCE_FD_INVALID,
+    };
+    int res_fd;
+-   bool ok = render_state_create_resource(ctx->ctx_id, req->res_id, req->blob_id,
+-                                          req->blob_size, req->blob_flags, &reply.fd_type,
+-                                          &res_fd, &reply.map_info, &reply.vulkan_info);
+-   if (!ok)
+-      return render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
+-
+-   ok =
+-      render_socket_send_reply_with_fds(&ctx->socket, &reply, sizeof(reply), &res_fd, 1);
+-   close(res_fd);
+-
++   struct venus_span stages[VENUS_STAGE_COUNT] = {0};
++   struct venus_span *prev = venus_stage_metrics;
++   const uint64_t create = venus_tick();
++   venus_stage_metrics = stages;
++   const bool created = render_state_create_resource(ctx->ctx_id, req->res_id, req->blob_id,
++                                                     req->blob_size, req->blob_flags, &reply.fd_type,
++                                                     &res_fd, &reply.map_info, &reply.vulkan_info);
++   venus_stage_metrics = prev;
++   const uint64_t send = venus_tick();
++   const bool ok = created ?
++      render_socket_send_reply_with_fds(&ctx->socket, &reply, sizeof(reply), &res_fd, 1) :
++      render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
++   if (created)
++      close(res_fd);
++   const uint64_t end = venus_tick();
++   const uint64_t phases[VENUS_BLOB_PHASE_COUNT] = {
++      [VENUS_BLOB_PREP] = create - begin,
++      [VENUS_BLOB_CREATE_OR_SEND] = send - create,
++      [VENUS_BLOB_RECV_OR_REPLY] = end - send,
++   };
++   venus_blob_record(VENUS_BLOB_RENDERER, ctx->ctx_id, req->res_id, req->blob_size,
++                     ok && created, begin, end, phases, stages);
+    return ok;
+ }
+ 
+@@ -252,6 +266,7 @@
+ {
+    /* destroy the context first to join its sync threads and ring threads */
+    render_state_destroy_context(ctx->ctx_id);
++   venus_blob_flush(VENUS_BLOB_RENDERER, ctx->ctx_id);
+ 
+    if (ctx->shmem_ptr)
+       munmap(ctx->shmem_ptr, ctx->shmem_size);
+@@ -287,6 +302,7 @@
+ #pragma GCC diagnostic pop
+ 
+    u_thread_setname(thread_name);
++   venus_log_sched("context", ctx_id, 0, 0);
+ }
+ 
+ static const char *ctx_name_expansions[] = {
+--- a/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
+@@ -692,7 +692,7 @@
+     [VK_COMMAND_TYPE_vkCopyMemoryToImageMESA_EXT] = vn_dispatch_vkCopyMemoryToImageMESA,
+ };
+ 
+-static inline void vn_dispatch_command(struct vn_dispatch_context *ctx)
++static inline VkCommandTypeEXT vn_dispatch_command(struct vn_dispatch_context *ctx)
+ {
+     VkCommandTypeEXT cmd_type;
+     VkCommandFlagsEXT cmd_flags;
+@@ -709,6 +709,7 @@
+ 
+     if (vn_cs_decoder_get_fatal(ctx->decoder))
+         vn_dispatch_debug_log(ctx, "%s resulted in CS error", vn_dispatch_command_name(cmd_type));
++    return cmd_type;
+ }
+ 
+ #endif /* VN_PROTOCOL_RENDERER_DISPATCHES_H */
+--- a/src/venus/vkr_allocator.c
++++ b/src/venus/vkr_allocator.c
+@@ -22,6 +22,8 @@
+  *
+  **************************************************************************/
+ 
++#include "venus_metrics.h"
++
+ #include "vkr_allocator.h"
+ 
+ #include <errno.h>
+@@ -141,7 +143,7 @@
+    };
+ 
+    VkDeviceMemory mem_handle;
+-   if (vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle) != VK_SUCCESS) {
++   if (VENUS_TIME(VENUS_ALLOC, vk->AllocateMemory(dev_handle, &alloc_info, NULL, &mem_handle)) != VK_SUCCESS) {
+       close(fd);
+       return NULL;
+    }
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -259,7 +259,7 @@
+ {
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+-   void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
++   void *mmap_ptr = VENUS_TIME(VENUS_MMAP, mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0));
+    if (mmap_ptr == MAP_FAILED)
+       return false;
+ 
+@@ -280,11 +280,11 @@
+ {
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+-   int fd = os_create_anonymous_file(blob_size, "vkr-shmem");
++   int fd = VENUS_TIME(VENUS_SHMEM, os_create_anonymous_file(blob_size, "vkr-shmem"));
+    if (fd < 0)
+       return false;
+ 
+-   void *mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
++   void *mmap_ptr = VENUS_TIME(VENUS_MMAP, mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0));
+    if (mmap_ptr == MAP_FAILED) {
+       close(fd);
+       return false;
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -7,6 +7,7 @@
+ #define VKR_CS_H
+ 
+ #include "vkr_common.h"
++#include "venus_metrics.h"
+ 
+ /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
+  * the guest driver encodes an uninitialized value).  In practice, the largest
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -319,7 +319,7 @@
+ 
+    /* only wait if on workder thread to prepare for vk obj cleanup */
+    if (ctx->on_worker_thread) {
+-      VkResult result = vk->DeviceWaitIdle(device);
++      VkResult result = VENUS_TIME(VENUS_DEVICE_IDLE, vk->DeviceWaitIdle(device));
+       if (result != VK_SUCCESS)
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -87,7 +87,7 @@
+       .flags = UDMABUF_FLAGS_CLOEXEC,
+       .size = size,
+    };
+-   udmabuf_fd = ioctl(physical_dev->udmabuf_dev_fd, UDMABUF_CREATE, &create);
++   udmabuf_fd = VENUS_TIME(VENUS_IOCTL, ioctl(physical_dev->udmabuf_dev_fd, UDMABUF_CREATE, &create));
+    if (udmabuf_fd < 0) {
+       vkr_log("ioctl UDMABUF_CREATE failed (%s)", strerror(errno));
+       goto fail;
+@@ -453,8 +453,8 @@
+       .memoryTypeBits = 0,
+    };
+    vn_replace_vkGetMemoryResourcePropertiesMESA_args_handle(args);
+-   args->ret =
+-      vk->GetMemoryFdPropertiesKHR(args->device, handle_type, res->u.fd, &mem_fd_props);
++   args->ret = VENUS_TIME(VENUS_EXPORT,
++                         vk->GetMemoryFdPropertiesKHR(args->device, handle_type, res->u.fd, &mem_fd_props));
+    if (args->ret != VK_SUCCESS)
+       return;
+ 
+@@ -586,7 +586,7 @@
+          .memory = mem->base.handle.device_memory,
+          .handleType = handle_type,
+       };
+-      VkResult ret = vk->GetMemoryFdKHR(mem->device->base.handle.device, &fd_info, &fd);
++      VkResult ret = VENUS_TIME(VENUS_EXPORT, vk->GetMemoryFdKHR(mem->device->base.handle.device, &fd_info, &fd));
+       if (ret != VK_SUCCESS) {
+          vkr_log("mem fd export failed (vk ret %d)", ret);
+          return false;
+--- a/src/venus/vkr_device_object.py
++++ b/src/venus/vkr_device_object.py
+@@ -18,8 +18,7 @@
+ 
+    /* handles in args are replaced */
+    vn_replace_{create_cmd}_args_handle(args);
+-   args->ret = vk->{proc_create}(args->device, args->{create_info}, NULL,
+-      &obj->base.handle.{vkr_type});
++   args->ret = {driver_call};
+    return args->ret;
+ }}
+ '''
+@@ -308,6 +307,14 @@
+         tmp_obj[key] = val
+     return tmp_obj
+ 
++def simple_create_driver_handle(obj):
++    call = ('vk->{proc_create}(args->device, args->{create_info}, NULL, '
++            '&obj->base.handle.{vkr_type})').format(**obj)
++    if obj['proc_create'] == 'AllocateMemory':
++        call = f'VENUS_TIME(VENUS_ALLOC, {call})'
++    return SIMPLE_OBJECT_CREATE_DRIVER_HANDLE_TEMPL.format(driver_call=call, **obj)
++
++
+ def simple_object_generator(json_obj):
+     '''Generate functions for a simple object.
+ 
+@@ -331,7 +338,7 @@
+     '''
+     contents = ''
+ 
+-    contents += SIMPLE_OBJECT_CREATE_DRIVER_HANDLE_TEMPL.format(**json_obj)
++    contents += simple_create_driver_handle(json_obj)
+     contents += SIMPLE_OBJECT_CREATE_TEMPL.format(**json_obj)
+     contents += SIMPLE_OBJECT_CREATE_AND_ADD_TEMPL.format(**json_obj)
+ 
+@@ -340,7 +347,7 @@
+ 
+     for json_variant in json_obj['variants']:
+         tmp_obj = apply_variant(json_obj, json_variant)
+-        contents += SIMPLE_OBJECT_CREATE_DRIVER_HANDLE_TEMPL.format(**tmp_obj)
++        contents += simple_create_driver_handle(tmp_obj)
+         contents += SIMPLE_OBJECT_CREATE_TEMPL.format(**tmp_obj)
+         contents += SIMPLE_OBJECT_CREATE_AND_ADD_TEMPL.format(**tmp_obj)
+ 
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -90,8 +90,8 @@
+    if (!sync)
+       return false;
+ 
+    mtx_lock(&queue->vk_mutex);
+-   VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
++   VkResult result = VENUS_TIME(VENUS_QUEUE_SUBMIT, vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence));
+    mtx_unlock(&queue->vk_mutex);
+ 
+    if (result == VK_ERROR_DEVICE_LOST) {
+@@ -375,9 +375,9 @@
+ 
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);
+-   args->ret =
+-      vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
++   args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
++                         vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence));
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -391,9 +391,9 @@
+ 
+    vn_replace_vkQueueBindSparse_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);
+-   args->ret =
+-      vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
++   args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
++                         vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence));
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -416,9 +416,9 @@
+ 
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ 
+    mtx_lock(&queue->vk_mutex);
+-   args->ret =
+-      vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
++   args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
++                         vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence));
+    mtx_unlock(&queue->vk_mutex);
+ }
+ 
+@@ -466,8 +466,9 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkWaitForFences_args_handle(args);
+-   args->ret = vk->WaitForFences(args->device, args->fenceCount, args->pFences,
+-                                 args->waitAll, args->timeout);
++   args->ret = VENUS_TIME(VENUS_FENCE_WAIT,
++                         vk->WaitForFences(args->device, args->fenceCount, args->pFences,
++                                           args->waitAll, args->timeout));
+ }
+ 
+ static void
+@@ -529,7 +530,7 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkWaitSemaphores_args_handle(args);
+-   args->ret = vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout);
++   args->ret = VENUS_TIME(VENUS_TIMELINE_WAIT, vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout));
+ }
+ 
+ static void
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -206,10 +206,8 @@
+ }
+ 
+ static bool
+-vkr_ring_submit_cmd(struct vkr_ring *ring,
+-                    const uint8_t *buffer,
+-                    size_t size,
+-                    uint32_t ring_head)
++vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
++                    uint32_t ring_head, struct venus_metrics *m)
+ {
+    struct vkr_cs_decoder *dec = &ring->decoder;
+    if (vkr_cs_decoder_get_fatal(dec)) {
+@@ -220,7 +218,8 @@
+    vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+-      vn_dispatch_command(&ring->dispatch);
++      const uint64_t command_start = m->sample_batch ? venus_tick() : 0;
++      const unsigned opcode = vn_dispatch_command(&ring->dispatch);
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          vkr_log("ring_submit_cmd: vn_dispatch_command failed");
+ 
+@@ -231,6 +230,12 @@
+       /* update the ring head intra-cs to optimize ring space */
+       const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
+       vkr_ring_store_head(ring, cur_ring_head);
++      if (m->sample_batch) {
++         m->seqno = cur_ring_head;
++         venus_command_end(m, false, opcode, command_start, venus_tick());
++      }
++      m->top++;
++      m->command_count++;
+       vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, cur_ring_head);
+    }
+ 
+@@ -257,12 +262,19 @@
+ #endif
+    }
+ 
++   static_assert(ARRAY_SIZE(vn_dispatch_table) == VENUS_OPCODE_COUNT, "update Venus metrics opcode count");
++   struct venus_metrics metrics = {
++      .ctx_id = ctx->ctx_id, .ring_id = ring->id, .capacity = ring->buffer.size,
++   };
++   venus_metrics_start(&metrics);
++   uint64_t notify_tick = 0;
+    uint64_t last_submit = vkr_ring_now();
+    uint32_t relax_iter = 0;
+    int ret = 0;
+    while (ring->started) {
++      const uint64_t loop_now = vkr_ring_now();
+       bool wait = false;
+-      if (vkr_ring_now() >= last_submit + ring->idle_timeout) {
++      if (loop_now >= last_submit + ring->idle_timeout) {
+          ring->pending_notify = false;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          wait = ring->buffer.cur == vkr_ring_load_tail(ring);
+@@ -277,4 +289,6 @@
+          if (ring->started && !ring->pending_notify)
+             cnd_wait(&ring->cond, &ring->mutex);
++         if (ring->pending_notify)
++            notify_tick = ring->notify_tick;
+          vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          mtx_unlock(&ring->mutex);
+@@ -295,17 +309,42 @@
+             break;
+          }
+ 
++         const uint64_t picked = venus_tick();
++         if (notify_tick && notify_tick <= picked)
++            venus_span_add(&metrics.notify, picked - notify_tick);
++         notify_tick = 0;
++
+          const uint32_t ring_head = ring->buffer.cur;
++         metrics.seqno = ring_head;
++         metrics.pending_bytes = cmd_size;
++         metrics.command_count = 0;
++         metrics.sample_batch = metrics.opcode_every &&
++                                ++metrics.batch_sequence % metrics.opcode_every == 0;
++         if (metrics.sample_batch) {
++            metrics.sampled_batches++;
++            venus_stage_metrics = metrics.stage;
++         }
++         if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
+          vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
+-
+-         if (!vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
++         const bool ok = vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head, &metrics);
++         if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, false, memory_order_relaxed);
++         if (metrics.sample_batch) venus_stage_metrics = NULL;
++         if (!ok) {
+             ret = -EINVAL;
+             break;
+          }
++         venus_span_add(&metrics.batch, venus_tick() - picked);
++         metrics.bytes += cmd_size;
++         if (cmd_size > metrics.max_bytes)
++            metrics.max_bytes = cmd_size;
++         if (cmd_size >= ring->buffer.size - ring->buffer.size / 4)
++            metrics.near_full++;
++         if (metrics.command_count > metrics.max_commands)
++            metrics.max_commands = metrics.command_count;
+ 
+          last_submit = vkr_ring_now();
+          relax_iter = 0;
+       } else {
+          /* Get the active wait_ring seqno first to ensure ordering. */
+          uint32_t wait_ring_seqno = 0;
+          if (vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno)) {
+@@ -322,10 +361,14 @@
+             }
+          }
+ 
+          vkr_ring_relax(&relax_iter);
+       }
++      const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
++      if (now >= metrics.start_ns + VENUS_INTERVAL_NS)
++         venus_metrics_flush(&metrics, now, false);
+    }
+ 
++   venus_metrics_flush(&metrics, vkr_ring_now(), true);
+    if (ret < 0) {
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
+       vkr_context_on_ring_fatal(ctx);
+@@ -369,6 +412,7 @@
+ {
+    mtx_lock(&ring->mutex);
+    ring->pending_notify = true;
++   ring->notify_tick = venus_tick();
+    cnd_signal(&ring->cond);
+    mtx_unlock(&ring->mutex);
+ }
+ 
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -94,6 +94,8 @@
+    void *cmd;
+ 
+    mtx_t mutex;
++   /* Protected by mutex; only paired with this ring's idle-wake path. */
++   uint64_t notify_tick;
+    cnd_t cond;
+    thrd_t thread;
+    bool prio_valid;
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -80,7 +80,14 @@
+       }
+ 
++      struct venus_metrics *m = venus_ring_metrics;
++      const bool timed = m && m->sample_batch;
++      unsigned nested_count = 0;
+       while (vkr_cs_decoder_has_command(dec)) {
+-         vn_dispatch_command(dispatch);
++         const uint64_t start = timed ? venus_tick() : 0;
++         const unsigned opcode = vn_dispatch_command(dispatch);
++         if (timed) venus_command_end(m, true, opcode, start, venus_tick());
++         nested_count++;
+          if (vkr_context_get_fatal(ctx))
+             break;
+       }
++      if (m) m->nested += nested_count;

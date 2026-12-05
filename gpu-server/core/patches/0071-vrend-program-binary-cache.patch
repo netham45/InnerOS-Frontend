@@ -1,0 +1,203 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -36,6 +36,8 @@
+ #ifdef PS5WL_PS5
+ #include <fcntl.h>
+ #endif
++#define XXH_INLINE_ALL
++#include "util/xxhash.h"
+ #include "pipe/p_shader_tokens.h"
+ 
+ #include "pipe/p_defines.h"
+@@ -2168,1 +2170,164 @@
++#ifdef PS5WL_PS5
++/* A GL program is shareable across guest contexts, but its uniforms are not
++ * reset when it is reused. Cache *binaries*, never live program objects: a
++ * successful glProgramBinary creates a fresh program with default uniforms.
++ * Mesa validates its own binary against the driver build and a checksum.
++ * A slot is atomically replaced and can never grow beyond 2 MiB. */
++#define VREND_BINARY_MAX (2 * 1024 * 1024)
++struct vrend_binary_header {
++   uint64_t key[2];
++   uint32_t format;
++   uint32_t size;
++};
++
++static char vrend_binary_dir[512];
++static bool vrend_binary_checked;
++
++static void vrend_binary_init(void)
++{
++   if (vrend_binary_checked)
++      return;
++   vrend_binary_checked = true;
++   const char *root = getenv("XDG_CACHE_HOME");
++   if (!root || !*root || strlen(root) + sizeof("/vrend-programs") > sizeof(vrend_binary_dir))
++      return;
++   snprintf(vrend_binary_dir, sizeof(vrend_binary_dir), "%s/vrend-programs", root);
++   if ((mkdir(vrend_binary_dir, 0700) && errno != EEXIST))
++      goto disabled;
++   struct stat st;
++   if (lstat(vrend_binary_dir, &st) || !S_ISDIR(st.st_mode) ||
++       st.st_uid != geteuid() || (st.st_mode & 077))
++      goto disabled;
++   GLint formats = 0;
++   if (!epoxy_has_gl_extension("GL_ARB_get_program_binary") &&
++       !(vrend_state.use_gles && vrend_state.gl_major_ver >= 3))
++      goto disabled;
++   glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
++   if (formats > 0)
++      return;
++disabled:
++   vrend_binary_dir[0] = '\0';
++}
++
++static void vrend_binary_path(char *path, size_t capacity, const uint64_t key[2])
++{
++   snprintf(path, capacity, "%s/%03x.bin", vrend_binary_dir, (unsigned)(key[0] & 1023));
++}
++
++static void vrend_binary_key_stage(uint64_t key[2], const struct vrend_shader *shader)
++{
++   const uint32_t type = shader ? shader->sel->type : PIPE_SHADER_INVALID;
++   for (unsigned i = 0; i < 2; i++) {
++      key[i] = XXH64(&type, sizeof(type), key[i]);
++      if (!shader)
++         continue;
++      /* ShaderSource concatenates these strings without delimiters. Include
++       * their individual lengths anyway to avoid ambiguous input tuples. */
++      for (int j = 0; j < shader->glsl_strings.num_strings; j++) {
++         const char *source = shader->glsl_strings.strings[j].buf;
++         size_t len = shader->glsl_strings.strings[j].size;
++         key[i] = XXH64(&len, sizeof(len), key[i]);
++         key[i] = XXH64(source, len, key[i]);
++      }
++   }
++}
++
++static void vrend_binary_key(uint64_t key[2], struct vrend_shader *vs,
++                             struct vrend_shader *fs, struct vrend_shader *gs,
++                             struct vrend_shader *tcs, struct vrend_shader *tes,
++                             bool dual_src)
++{
++   key[0] = 0x6a09e667f3bcc908ULL;
++   key[1] = 0xbb67ae8584caa73bULL;
++   struct vrend_shader *stages[] = { vs, fs, gs, tcs, tes };
++   for (unsigned i = 0; i < ARRAY_SIZE(stages); i++)
++      vrend_binary_key_stage(key, stages[i]);
++   /* Link-affecting state not contained in GLSL: transform feedback, fragment
++    * output binding and vertex attribute binding. Extra fields only cause a
++    * miss, never reuse a binary with a different link configuration. */
++   const struct vrend_shader_info *sinfo = gs ? &gs->sel->sinfo :
++                                           tes ? &tes->sel->sinfo : &vs->sel->sinfo;
++   const struct pipe_stream_output_info *so = &sinfo->so_info;
++   for (unsigned i = 0; i < 2; i++) {
++      key[i] = XXH64(&dual_src, sizeof(dual_src), key[i]);
++      key[i] = XXH64(&vs->sel->sinfo.attrib_input_mask,
++                     sizeof(vs->sel->sinfo.attrib_input_mask), key[i]);
++      key[i] = XXH64(&fs->sel->sinfo.num_outputs, sizeof(fs->sel->sinfo.num_outputs), key[i]);
++      key[i] = XXH64(fs->sel->sinfo.fs_output_layout,
++                     sizeof(fs->sel->sinfo.fs_output_layout), key[i]);
++      key[i] = XXH64(&so->num_outputs, sizeof(so->num_outputs), key[i]);
++      if (so->num_outputs) {
++         key[i] = XXH64(so->stride, sizeof(so->stride), key[i]);
++         for (unsigned j = 0; j < so->num_outputs; j++) {
++            key[i] = XXH64(&so->output[j], sizeof(so->output[j]), key[i]);
++            const char *name = sinfo->so_names[j];
++            if (name)
++               key[i] = XXH64(name, strlen(name) + 1, key[i]);
++         }
++      }
++   }
++}
++
++static bool vrend_binary_load(GLuint id, const uint64_t key[2])
++{
++   char path[sizeof(vrend_binary_dir) + 16];
++   vrend_binary_path(path, sizeof(path), key);
++   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++   if (fd < 0)
++      return false;
++   struct stat st;
++   if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
++       st.st_size <= (off_t)sizeof(struct vrend_binary_header) ||
++       st.st_size > (off_t)(sizeof(struct vrend_binary_header) + VREND_BINARY_MAX)) {
++      close(fd);
++      return false;
++   }
++   void *mapping = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++   close(fd);
++   if (mapping == MAP_FAILED)
++      return false;
++   const struct vrend_binary_header *hdr = mapping;
++   bool valid = !memcmp(hdr->key, key, sizeof(hdr->key)) &&
++                hdr->size == st.st_size - sizeof(*hdr);
++   if (valid) {
++      glProgramBinary(id, hdr->format, (const char *)mapping + sizeof(*hdr), hdr->size);
++      GLint linked = GL_FALSE;
++      glGetProgramiv(id, GL_LINK_STATUS, &linked);
++      valid = linked == GL_TRUE;
++   }
++   munmap(mapping, st.st_size);
++   return valid;
++}
++
++static void vrend_binary_save(GLuint id, const uint64_t key[2])
++{
++   GLint bytes = 0;
++   glGetProgramiv(id, GL_PROGRAM_BINARY_LENGTH, &bytes);
++   if (bytes <= 0 || bytes > VREND_BINARY_MAX)
++      return;
++   void *binary = malloc(bytes);
++   if (!binary)
++      return;
++   GLsizei written = 0;
++   GLenum format = 0;
++   glGetProgramBinary(id, bytes, &written, &format, binary);
++   if (written > 0 && written <= bytes) {
++      char path[sizeof(vrend_binary_dir) + 16];
++      char tmp[sizeof(vrend_binary_dir) + 32];
++      vrend_binary_path(path, sizeof(path), key);
++      snprintf(tmp, sizeof(tmp), "%s/.binary-XXXXXX", vrend_binary_dir);
++      int fd = mkstemp(tmp);
++      if (fd >= 0) {
++         const struct vrend_binary_header hdr = { { key[0], key[1] }, format, written };
++         bool ok = write(fd, &hdr, sizeof(hdr)) == sizeof(hdr) &&
++                   write(fd, binary, written) == written;
++         if (close(fd) == 0 && ok)
++            rename(tmp, path);
++         unlink(tmp);
++      }
++   }
++   free(binary);
++}
++
++#endif
+ static bool vrend_link(GLuint id)
+@@ -2383,7 +2548,25 @@
+       if (tcs) link_success &= vrend_link_stage(tcs);
+       if (tes) link_success &= vrend_link_stage(tes);
+    } else { /* non-separable programs */
+-      link_success = vrend_link(prog_id);
++#ifdef PS5WL_PS5
++      vrend_binary_init();
++      uint64_t key[2];
++      if (vrend_binary_dir[0]) {
++         vrend_binary_key(key, vs, fs, gs, tcs, tes, sprog->dual_src_linked);
++         link_success = vrend_binary_load(prog_id, key);
++      } else {
++         link_success = false;
++      }
++      if (!link_success) {
++         if (vrend_binary_dir[0])
++            glProgramParameteri(prog_id, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
++         link_success = vrend_link(prog_id);
++         if (link_success && vrend_binary_dir[0])
++            vrend_binary_save(prog_id, key);
++      }
++#else
++      link_success = vrend_link(prog_id);
++#endif
+    }
+ 
+    if (!link_success) {

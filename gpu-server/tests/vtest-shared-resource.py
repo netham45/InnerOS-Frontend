@@ -16,6 +16,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import socket
 import sys
 import tempfile
 import time
@@ -29,6 +30,8 @@ ar = importlib.util.module_from_spec(spec2)
 spec2.loader.exec_module(ar)
 SUBMIT_CMD, CREATE, ATTACH_GLOBAL, ATTACH_RUNS, GET_STATUS, GET_PARAM = 6, 0x102, 0x101, 0x10A, 0x109, 15
 CCMD_COPY_TRANSFER3D = 45
+CCMD_CREATE_OBJECT, CCMD_SET_FRAMEBUFFER, CCMD_CLEAR = 1, 5, 7
+OBJECT_SURFACE = 8
 TEX_TO_HOST, TEX_FROM_HOST = 0, 3
 W = H = 16
 BYTES = W * H * 4
@@ -130,14 +133,27 @@ def run(exe):
             check('writer ctx sees KWin ctx\'s write (one host object)',
                   get(0x200000, 0x200) + get(0x300200, 0x200) == p3)
 
-            # the writer's connection going away leaves the shared resource alive for the other context
+            # Persistently bind the shared texture in B. Tear down A and
+            # return to B without recreating or rebinding its framebuffer.
+            surface = 7
+            bind = [ar.cmd0(CCMD_CREATE_OBJECT, 5) | (OBJECT_SURFACE << 8),
+                    surface, tex, 67, 0, 0, ar.cmd0(CCMD_SET_FRAMEBUFFER, 3), 1, 0, surface]
+            check('reader binds the shared texture as a framebuffer', submit(b, bind) == 0)
+            a.s.shutdown(socket.SHUT_WR)
+            check('writer context torn down', a.s.recv(1) == b'')
             a.s.close()
             conns.remove(a)
-            time.sleep(0.3)
             put(0x600000, b'\0' * 0x200)
             put(0x700200, b'\0' * 0x200)
             check('resource outlives the writer context (reader still reads it)',
                   copy(b, tex, stg_b, TEX_FROM_HOST) == 0 and get(0x600000, 0x200) + get(0x700200, 0x200) == p3)
+            clear_color0 = 1 << 2
+            one = 0x3f800000  # IEEE-754 1.0 (R/A channels)
+            clear = [ar.cmd0(CCMD_CLEAR, 8), clear_color0, one, 0, 0, one, 0, 0, 0]
+            check('reader clears its persistent framebuffer after writer teardown', submit(b, clear) == 0)
+            check('persistent framebuffer writes still target the pinned shared texture',
+                  copy(b, tex, stg_b, TEX_FROM_HOST) == 0 and
+                  get(0x600000, 0x200) + get(0x700200, 0x200) == b'\xff\x00\x00\xff' * (W * H))
             check('server alive', server.poll() is None)
         finally:
             for c in conns:

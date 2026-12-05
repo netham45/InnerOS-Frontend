@@ -1,0 +1,19 @@
+Subject: [PATCH] vrend: bind the guest owner before issuing a fence
+
+The embedder may take the registry lease without binding EGL ctx0. A
+fence-only batch, deferred fence, or retirement marker can reach the
+fence callback without first going through the guest decoder. Select the
+named guest context before creating and flushing its native GL fence.
+Leave the separate ctx0 fence and export path unchanged.
+
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -2149,7 +2149,7 @@
+    if (ring_idx)
+       return -EINVAL;
+ 
+-   if (!dctx->grctx)
++   if (!vrend_hw_switch_context(dctx->grctx, true))
+       return EINVAL;
+ 
+    return vrend_renderer_create_fence(dctx->grctx, flags, fence_id);

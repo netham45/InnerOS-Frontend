@@ -40,6 +40,8 @@ int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, s
 }
 /* Host HALT model for the gpud quiesce tests, inert unless its env is set.
  * GPUD_HOST_HALT_REQUEST_FILE appearing = core HALT began: the barrier becomes REQUESTED.
+ * GPUD_HOST_DEAD_FILE closes MAP admission without revoking existing
+ * frames. GPUD_HOST_BAD_QUERY_FILE injects the old erroneous ENXIO.
  * GPUD_HOST_FRAME_GONE_FILE appearing = HALT began and the core then released guest RAM
  * exactly as lkl_host_mem_release does: REQUESTED, every mapping revoked (PTEs gone, no live
  * window), frame_ready=false so QUERY/MAP answer -ENXIO. Done in one step under a lock, so a
@@ -75,8 +77,12 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
     struct lkl_ctl_rammap_args *a = argument;
     fake_core_poll_triggers();
     if (operation != LKL_CTL_RAMMAP || a->size != sizeof(*a)) return -EINVAL;
-    if ((a->cmd == LKL_RAMMAP_QUERY || a->cmd == LKL_RAMMAP_MAP) &&
-        !atomic_load(&frame_ready)) return -ENXIO;
+    if (a->cmd == LKL_RAMMAP_QUERY || a->cmd == LKL_RAMMAP_MAP) {
+        const char *path = getenv(a->cmd == LKL_RAMMAP_QUERY ?
+                                  "GPUD_HOST_BAD_QUERY_FILE" : "GPUD_HOST_DEAD_FILE");
+        if (!atomic_load(&frame_ready) || (path && !access(path, F_OK)))
+            return -ENXIO;
+    }
     switch (a->cmd) {
     case LKL_RAMMAP_MAP: {
         if (fail_map) { fail_map--; return -EIO; }
@@ -138,6 +144,10 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
     case LKL_RAMMAP_UNMAP:
         if (atomic_load(&fake_gone)) atomic_fetch_add(&unmap_after_gone, 1);
         if (fail_unmap) { fail_unmap--; return -EIO; }
+        {
+            const char *path = getenv("GPUD_HOST_FAILUNMAP_FILE");
+            if (path && !access(path, F_OK)) return -EIO;
+        }
         for (unsigned i = 0; i < map_hwm; i++) if (mappings[i].length && mappings[i].va == a->va) {
             /* PTEs removed; the reservation (VM entry) stays. */
             mmap((void *)(uintptr_t)a->va, mappings[i].length, PROT_NONE,

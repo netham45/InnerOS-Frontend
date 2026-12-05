@@ -1,0 +1,746 @@
+vkr: opt into LINEAR-only same-device guest PRIME image export. Translate
+only validated dedicated external images to native opaque SHM. Linux
+creates the real dma-buf; no native DMA_BUF or cross-device import is
+advertised. vrend borrows the existing process map rather than charging
+flexible memory again for CPU uploads.
+
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -10,6 +10,8 @@
+ #include "vkr_context.h"
+ #include "vkr_device.h"
+ #include "vkr_instance.h"
++#include "vkr_linear.h"
++#include "gpud_shm.h"
+ 
+ #ifdef HAVE_LINUX_UDMABUF_H
+ #include <fcntl.h>
+@@ -303,6 +305,77 @@
+ }
+ 
+ static void
++vkr_physical_device_init_linear(struct vkr_physical_device *pdev)
++{
++   if (!gpud_venus_linear_enabled() || !pdev->is_opaque_fd_export_supported ||
++       pdev->EXT_external_memory_dma_buf)
++      return;
++#ifndef PS5WL_PS5
++   if (pdev->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)
++      return;
++#endif
++
++   struct vn_physical_device_proc_table *vk = &pdev->proc_table;
++   const VkPhysicalDeviceExternalImageFormatInfo external = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++      .handleType = VKR_LINEAR_NATIVE_HANDLE,
++   };
++   const VkPhysicalDeviceImageFormatInfo2 info = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &external,
++      .format = VK_FORMAT_B8G8R8A8_UNORM, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_LINEAR,
++      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++   };
++   VkExternalImageFormatProperties ext_props = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++   };
++   VkImageFormatProperties2 props = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &ext_props,
++   };
++   if (vk->GetPhysicalDeviceImageFormatProperties2(pdev->base.handle.physical_device, &info,
++                                                   &props) != VK_SUCCESS ||
++       !(ext_props.externalMemoryProperties.externalMemoryFeatures &
++         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) ||
++       props.imageFormatProperties.maxExtent.width < VKR_LINEAR_MAX_WIDTH ||
++       props.imageFormatProperties.maxExtent.height < VKR_LINEAR_MAX_HEIGHT)
++      return;
++
++   uint32_t types = 0;
++   const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   for (uint32_t i = 0; i < pdev->memory_properties.memoryTypeCount; i++) {
++      VkMemoryPropertyFlags flags = pdev->memory_properties.memoryTypes[i].propertyFlags;
++      if ((flags & host) == host && !(flags & VK_MEMORY_PROPERTY_PROTECTED_BIT))
++         types |= UINT32_C(1) << i;
++   }
++   if (!types)
++      return;
++
++   /* Keep the native capability flags separate: a Linux dma-buf is only
++    * produced by the guest kernel, never by native RADV or this vkr. */
++   const VkExtensionProperties virtual_exts[] = {
++      { VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_SPEC_VERSION },
++      { VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_SPEC_VERSION },
++   };
++   VkExtensionProperties *exts =
++      realloc(pdev->extensions, sizeof(*exts) * (pdev->extension_count + ARRAY_SIZE(virtual_exts)));
++   if (!exts)
++      return;
++   pdev->extensions = exts;
++   for (unsigned i = 0; i < ARRAY_SIZE(virtual_exts); i++) {
++      bool exists = false;
++      for (uint32_t n = 0; n < pdev->extension_count; n++)
++         if (!strcmp(exts[n].extensionName, virtual_exts[i].extensionName)) {
++            exists = true;
++            break;
++         }
++      if (!exists)
++         exts[pdev->extension_count++] = virtual_exts[i];
++   }
++   pdev->linear_memory_types = types;
++}
++
++static void
+ vkr_physical_device_init_properties(struct vkr_physical_device *physical_dev)
+ {
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+@@ -406,6 +479,7 @@
+          MIN2(physical_dev->properties.apiVersion, instance->api_version);
+       vkr_physical_device_init_extensions(physical_dev);
+       vkr_physical_device_init_memory_properties(physical_dev);
++      vkr_physical_device_init_linear(physical_dev);
+       vkr_physical_device_init_id_properties(physical_dev);
+       vkr_physical_device_init_queue_family_properties(physical_dev);
+ 
+@@ -699,8 +773,43 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
++   if (!physical_dev->linear_memory_types) {
++      vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
++                                             args->pFormatProperties);
++      return;
++   }
++
++   VkDrmFormatModifierPropertiesListEXT *list = vkr_find_struct(
++      args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++   VkDrmFormatModifierPropertiesList2EXT *list2 = vkr_find_struct(
++      args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++   const uint32_t capacity = list ? list->drmFormatModifierCount : 0;
++   const uint32_t capacity2 = list2 ? list2->drmFormatModifierCount : 0;
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
++   const bool supported = vkr_linear_format(args->format) &&
++                          args->pFormatProperties->formatProperties.linearTilingFeatures;
++   if (list) {
++      if (supported && capacity && list->pDrmFormatModifierProperties)
++         list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
++            .drmFormatModifier = VKR_LINEAR_MODIFIER, .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = args->pFormatProperties->formatProperties.linearTilingFeatures,
++         };
++      list->drmFormatModifierCount = supported &&
++         (!list->pDrmFormatModifierProperties || capacity);
++   }
++   if (list2) {
++      const VkFormatProperties3 *props3 = vkr_find_struct(
++         args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++      if (supported && capacity2 && list2->pDrmFormatModifierProperties)
++         list2->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierProperties2EXT){
++            .drmFormatModifier = VKR_LINEAR_MODIFIER, .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = props3 ? props3->linearTilingFeatures :
++               args->pFormatProperties->formatProperties.linearTilingFeatures,
++         };
++      list2->drmFormatModifierCount = supported &&
++         (!list2->pDrmFormatModifierProperties || capacity2);
++   }
+ }
+ 
+ static void
+@@ -713,8 +822,57 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
++   const VkPhysicalDeviceImageFormatInfo2 *original = args->pImageFormatInfo;
++   if (!physical_dev->linear_memory_types || original->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
++         args->physicalDevice, original, args->pImageFormatProperties);
++      return;
++   }
++   VkPhysicalDeviceImageFormatInfo2 info = *original;
++   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier = vkr_find_struct(
++      info.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++   if (!modifier || modifier->drmFormatModifier != VKR_LINEAR_MODIFIER ||
++       info.type != VK_IMAGE_TYPE_2D || !vkr_linear_format(info.format) ||
++       !vkr_linear_flags(info.flags)) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
++   VkPhysicalDeviceExternalImageFormatInfo *external = vkr_find_struct(
++      info.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++   if (external && external->handleType != VKR_LINEAR_HANDLE) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      return;
++   }
++   vkr_linear_remove_struct((VkBaseInStructure *)&info,
++                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++   info.tiling = VK_IMAGE_TILING_LINEAR;
++   if (external)
++      external->handleType = VKR_LINEAR_NATIVE_HANDLE;
++
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+-      args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
++      args->physicalDevice, &info, args->pImageFormatProperties);
++   if (args->ret != VK_SUCCESS)
++      return;
++   VkImageFormatProperties *limits = &args->pImageFormatProperties->imageFormatProperties;
++   limits->maxExtent.width = MIN2(limits->maxExtent.width, VKR_LINEAR_MAX_WIDTH);
++   limits->maxExtent.height = MIN2(limits->maxExtent.height, VKR_LINEAR_MAX_HEIGHT);
++   limits->maxMipLevels = 1;
++   limits->maxArrayLayers = 1;
++   limits->sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
++   VkExternalImageFormatProperties *ext_props = vkr_find_struct(
++      args->pImageFormatProperties->pNext, VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++   if (external && ext_props) {
++      if (!(ext_props->externalMemoryProperties.externalMemoryFeatures &
++            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
++         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++         return;
++      }
++      ext_props->externalMemoryProperties = (VkExternalMemoryProperties){
++         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                                   VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT,
++         .compatibleHandleTypes = VKR_LINEAR_HANDLE,
++      };
++   }
+ }
+ 
+ static void
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -23,6 +23,7 @@
+ 
+    bool KHR_external_memory_fd;
+    bool EXT_external_memory_dma_buf;
++   uint32_t linear_memory_types; /* supported export-backed WSI memory */
+ 
+    bool KHR_external_fence_fd;
+    bool KHR_external_semaphore_fd;
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -140,10 +140,15 @@
+          args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+          return;
+       }
+-      for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++)
+-         exts[i] = args->pCreateInfo->ppEnabledExtensionNames[i];
+-
+-      ext_count = args->pCreateInfo->enabledExtensionCount;
++      ext_count = 0;
++      for (uint32_t i = 0; i < args->pCreateInfo->enabledExtensionCount; i++) {
++         const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
++         if (physical_dev->linear_memory_types &&
++             (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ||
++              !strcmp(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)))
++            continue;
++         exts[ext_count++] = name;
++      }
+       if (physical_dev->KHR_external_memory_fd)
+          exts[ext_count++] = "VK_KHR_external_memory_fd";
+       if (physical_dev->EXT_external_memory_dma_buf)
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -7,7 +7,49 @@
+ 
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
++#include "vkr_linear.h"
+ 
++static VkResult
++vkr_linear_image_info(VkImageCreateInfo *info, bool *shareable, const VkSubresourceLayout **layout)
++{
++   VkImageDrmFormatModifierListCreateInfoEXT *list = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++   VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   if (info->imageType != VK_IMAGE_TYPE_2D || !vkr_linear_format(info->format) ||
++       !vkr_linear_flags(info->flags) || info->mipLevels != 1 || info->arrayLayers != 1 ||
++       info->samples != VK_SAMPLE_COUNT_1_BIT || info->extent.depth != 1 ||
++       !info->extent.width || info->extent.width > VKR_LINEAR_MAX_WIDTH ||
++       !info->extent.height || info->extent.height > VKR_LINEAR_MAX_HEIGHT ||
++       (!!list == !!explicit))
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++
++   if (explicit) {
++      if (explicit->drmFormatModifier != VKR_LINEAR_MODIFIER ||
++          explicit->drmFormatModifierPlaneCount != 1 || !explicit->pPlaneLayouts)
++         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      *layout = explicit->pPlaneLayouts;
++   } else {
++      bool linear = false;
++      for (uint32_t i = 0; i < list->drmFormatModifierCount; i++)
++         linear |= list->pDrmFormatModifiers[i] == VKR_LINEAR_MODIFIER;
++      if (!linear)
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   }
++   VkExternalMemoryImageCreateInfo *external = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++   if (external && external->handleTypes && external->handleTypes != VKR_LINEAR_HANDLE)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   *shareable = external && external->handleTypes;
++   if (*shareable)
++      external->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++   vkr_linear_remove_struct((VkBaseInStructure *)info, explicit ?
++                            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT :
++                            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++   info->tiling = VK_IMAGE_TILING_LINEAR;
++   return VK_SUCCESS;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+@@ -31,7 +73,40 @@
+     * situation because the app does not consider the memory external.
+     */
+ 
+-   vkr_image_create_and_add(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   const VkImageCreateInfo *original = args->pCreateInfo;
++   if (!dev->physical_device->linear_memory_types ||
++       original->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      vkr_image_create_and_add(ctx, args);
++      return;
++   }
++
++   VkImageCreateInfo info = *original;
++   bool shareable = false;
++   const VkSubresourceLayout *layout = NULL;
++   args->ret = vkr_linear_image_info(&info, &shareable, &layout);
++   if (args->ret != VK_SUCCESS)
++      return;
++   args->pCreateInfo = &info;
++   struct vkr_image *image = vkr_image_create(ctx, args);
++   if (!image)
++      return;
++   if (layout) {
++      const VkImageSubresource subresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
++      VkSubresourceLayout native;
++      dev->proc_table.GetImageSubresourceLayout(args->device, image->base.handle.image,
++                                                &subresource, &native);
++      if (native.rowPitch != layout->rowPitch || native.offset != layout->offset) {
++         dev->proc_table.DestroyImage(args->device, image->base.handle.image, NULL);
++         free(image);
++         args->ret = VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++         return;
++      }
++   }
++   image->virtual_linear = true;
++   image->shareable_linear = shareable;
++   vkr_device_add_object(ctx, dev, &image->base);
+ }
+ 
+ static void
+@@ -48,9 +123,12 @@
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
++   const bool shareable = vkr_image_from_handle(args->image)->shareable_linear;
+ 
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++   if (shareable)
++      args->pMemoryRequirements->memoryTypeBits &= dev->physical_device->linear_memory_types;
+ }
+ 
+ static void
+@@ -60,9 +138,13 @@
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
++   const bool shareable = vkr_image_from_handle(args->pInfo->image)->shareable_linear;
+ 
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   if (shareable)
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++         dev->physical_device->linear_memory_types;
+ }
+ 
+ static void
+@@ -124,9 +206,12 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   VkImageSubresource subresource = *args->pSubresource;
++   if (vkr_image_from_handle(args->image)->virtual_linear &&
++       subresource.aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
++      subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
+-   vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+-                                 args->pLayout);
++   vk->GetImageSubresourceLayout(args->device, args->image, &subresource, args->pLayout);
+ }
+ 
+ static void
+@@ -137,9 +222,12 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   VkImageSubresource2 subresource = *args->pSubresource;
++   if (vkr_image_from_handle(args->image)->virtual_linear &&
++       subresource.imageSubresource.aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
++      subresource.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
+-   vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
+-                                  args->pLayout);
++   vk->GetImageSubresourceLayout2(args->device, args->image, &subresource, args->pLayout);
+ }
+ 
+ static void
+@@ -162,6 +250,14 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->linear_memory_types) {
++      args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++      if (vkr_image_from_handle(args->image)->virtual_linear) {
++         args->pProperties->drmFormatModifier = VKR_LINEAR_MODIFIER;
++         args->ret = VK_SUCCESS;
++      }
++      return;
++   }
+    vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
+    args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
+                                                           args->pProperties);
+@@ -220,8 +316,27 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+-   vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+-                                        args->pMemoryRequirements);
++   const VkDeviceImageMemoryRequirements *original = args->pInfo;
++   if (!dev->physical_device->linear_memory_types ||
++       original->pCreateInfo->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      vk->GetDeviceImageMemoryRequirements(args->device, original, args->pMemoryRequirements);
++      return;
++   }
++   VkImageCreateInfo create = *original->pCreateInfo;
++   bool shareable = false;
++   const VkSubresourceLayout *layout = NULL;
++   if (vkr_linear_image_info(&create, &shareable, &layout) != VK_SUCCESS) {
++      args->pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
++      return;
++   }
++   VkDeviceImageMemoryRequirements info = *original;
++   info.pCreateInfo = &create;
++   if (info.planeAspect == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
++      info.planeAspect = VK_IMAGE_ASPECT_COLOR_BIT;
++   vk->GetDeviceImageMemoryRequirements(args->device, &info, args->pMemoryRequirements);
++   if (shareable)
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++         dev->physical_device->linear_memory_types;
+ }
+ 
+ static void
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -10,6 +10,8 @@
+ 
+ struct vkr_image {
+    struct vkr_object base;
++   bool virtual_linear;
++   bool shareable_linear;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -5,10 +5,13 @@
+ 
+ #include "vkr_device_memory.h"
+ #include "gpud_direct.h"
++#include "gpud_shm.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_image.h"
++#include "vkr_linear.h"
+ #include "vkr_physical_device.h"
+ 
+ static bool
+@@ -264,6 +267,30 @@
+ 
+    /* track if driver has requested export allocation */
+    const bool might_export = export_info && export_info->handleTypes;
++   const bool shareable_linear = physical_dev->linear_memory_types && export_info &&
++                                 (export_info->handleTypes & VKR_LINEAR_HANDLE);
++   if (shareable_linear) {
++      const VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
++         alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++      if (export_info->handleTypes != VKR_LINEAR_HANDLE || !dedicated || !dedicated->image ||
++          dedicated->buffer || res_info ||
++          !vkr_image_from_handle(dedicated->image)->shareable_linear ||
++          !(physical_dev->linear_memory_types & (UINT32_C(1) << mem_type_index))) {
++         if (local_import_info.fd >= 0)
++            close(local_import_info.fd);
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++      VkMemoryRequirements req;
++      struct vkr_image *image = vkr_image_from_handle(dedicated->image);
++      dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device, image->base.handle.image, &req);
++      if (alloc_info->allocationSize != req.size ||
++          !(req.memoryTypeBits & (UINT32_C(1) << mem_type_index))) {
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         return;
++      }
++      export_info->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
++   }
+ 
+    /* XXX Force dma_buf/opaque fd export or gbm bo import until a new extension that
+     * supports direct export from host visible memory
+@@ -414,7 +441,13 @@
+          valid_fd_types |= 1 << VIRGL_RESOURCE_FD_DMABUF;
+    }
+ 
++   if (shareable_linear && !gpud_venus_linear_reserve(alloc_info->allocationSize)) {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      return;
++   }
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
++   if (shareable_linear)
++      gpud_venus_linear_settle(alloc_info->allocationSize, mem != NULL);
+    if (!mem) {
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
+@@ -426,6 +459,7 @@
+    mem->device = dev;
+    mem->might_export = might_export;
+    mem->direct_bo = direct_bo;
++   mem->shareable_linear = shareable_linear;
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+    mem->udmabuf_fd = udmabuf_fd;
+@@ -538,6 +572,8 @@
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   if (mem->shareable_linear)
++      gpud_venus_linear_release(mem->allocation_size);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+@@ -551,6 +587,10 @@
+                               struct virgl_context_blob *out_blob)
+ {
+    TRACE_FUNC();
++   if (mem->shareable_linear &&
++       (!(blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE) ||
++        (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE)))
++      return false;
+ 
+    /* a memory can only be exported once; we don't want two resources to point
+     * to the same storage.
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -17,6 +17,7 @@
+ 
+    bool might_export;
+    bool direct_bo;
++   bool shareable_linear;
+ 
+    uint32_t property_flags;
+    uint32_t valid_fd_types;
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -28,6 +28,7 @@
+ #include <unistd.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
++#include "gpud_shm.h"
+ #ifndef WIN32
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -4277,8 +4278,8 @@
+    return glGetError() == GL_NO_ERROR ? 0 : EINVAL;
+ }
+ 
+-/* The guest waits Venus's writer fence before each virgl submit.  Upload
+- * once per submit on first source use; no private copy or permanent mapping. */
++/* The guest waits Venus's writer fence before each virgl submit. Upload on
++ * first source use per submit, directly from the retained mapping if native. */
+ static int vrend_venus_refresh(struct vrend_resource *gr)
+ {
+ #ifndef WIN32
+@@ -4286,14 +4287,20 @@
+        gr->venus_last_submit == venus_submit_epoch)
+       return 0;
+ 
+-   size_t mapped = gr->venus_offset + gr->venus_span;
+-   void *shm = mmap(NULL, mapped, PROT_READ, MAP_SHARED, gr->venus_fd, 0);
+-   if (shm == MAP_FAILED) {
+-      vrend_venus_soft_fail(gr, "mmap");
+-      return vrend_venus_clear(gr);
++   const size_t mapped = gr->venus_offset + gr->venus_span;
++   void *temporary = NULL;
++   const uint8_t *source = gr->venus_map;
++   if (!source) {
++      temporary = mmap(NULL, mapped, PROT_READ, MAP_SHARED, gr->venus_fd, 0);
++      if (temporary == MAP_FAILED) {
++         vrend_venus_soft_fail(gr, "mmap");
++         return vrend_venus_clear(gr);
++      }
++      source = temporary;
+    }
+-   int ret = vrend_venus_upload(gr, (char *)shm + gr->venus_offset);
+-   munmap(shm, mapped);
++   int ret = vrend_venus_upload(gr, (const char *)source + gr->venus_offset);
++   if (temporary)
++      munmap(temporary, mapped);
+    if (ret) {
+       vrend_venus_soft_fail(gr, "upload");
+       return vrend_venus_clear(gr);
+@@ -9757,7 +9764,9 @@
+    if (res->venus_charge)
+       venus_import_bytes -= res->venus_charge;
+ #ifndef WIN32
+-   if (res->venus_imported)
++   if (res->venus_map_hold)
++      gpud_shared_map_release(res->venus_map_hold);
++   if (res->venus_imported && res->venus_fd >= 0)
+       close(res->venus_fd);
+ #endif
+ 
+@@ -14346,9 +14355,8 @@
+    return 0;
+ }
+ 
+-/* The renderer's original virgl_resource owns the fd.  A typed virgl texture
+- * holds no map and no CPU shadow; the first use in each submit maps once,
+- * uploads to GL and unmaps before returning to the caller. */
++/* Borrow RADV's existing process mapping for native shareable memory.
++ * No second mmap is necessary even though the GL texture is still uploaded. */
+ static int
+ vrend_venus_set_type(struct virgl_resource *res,
+                     const struct vrend_renderer_resource_set_type_args *args,
+@@ -14382,27 +14390,44 @@
+    mapped = (uint64_t)args->plane_offsets[0] + span;
+    texture_bytes = (uint64_t)args->width * args->height * 4;
+    if (span > VENUS_IMAGE_LIMIT || mapped > VENUS_IMAGE_LIMIT ||
+-       mapped > res->map_size ||
+-       res->fd < 0 || fstat(res->fd, &st) || st.st_size < 0 ||
+-       mapped > (uint64_t)st.st_size)
++       mapped > res->map_size || res->fd < 0)
+       goto fallback;
+    if (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
+        args->modifier != UINT64_MAX) {
+       reason = "nonlinear-modifier";
+       goto fallback;
+    }
+-   if (texture_bytes > VENUS_IMPORT_LIMIT - venus_import_bytes) {
+-      reason = "texture-quota";
+-      goto fallback;
++   const void *shared_map = NULL;
++   void *hold = gpud_shared_map_retain(res->fd, mapped, &shared_map);
++   if (!hold) {
++      if (fstat(res->fd, &st) || st.st_size < 0 || mapped > (uint64_t)st.st_size)
++         goto fallback;
++      size_t limit = VENUS_IMPORT_LIMIT;
++#ifndef PS5WL_PS5
++      /* The FreeBSD gate has no PS5 native mapping to borrow. Allow its
++       * opt-in software ICD to hold two 4K GL texture chains. */
++      if (gpud_venus_linear_enabled())
++         limit = 320u << 20;
++#endif
++      if (venus_import_bytes > limit || texture_bytes > limit - venus_import_bytes) {
++         reason = "texture-quota";
++         goto fallback;
++      }
+    }
+ 
+    gr = vrend_resource_create(create_args);
+    if (!gr) {
++      if (hold) {
++         gpud_shared_map_release(hold);
++         return ENOMEM;
++      }
+       reason = "resource-alloc";
+       goto fallback;
+    }
+-   gr->venus_fd = dup(res->fd);
+-   if (gr->venus_fd < 0) {
++   gr->venus_map_hold = hold;
++   gr->venus_map = shared_map;
++   gr->venus_fd = hold ? -1 : dup(res->fd);
++   if (!hold && gr->venus_fd < 0) {
+       vrend_renderer_resource_destroy(gr);
+       reason = "fd-dup";
+       goto fallback;
+@@ -14416,11 +14441,15 @@
+       ret = ENOMEM;
+    if (ret) {
+       vrend_renderer_resource_destroy(gr);
++      if (hold)
++         return ret;
+       reason = "texture-alloc";
+       goto fallback;
+    }
+-   gr->venus_charge = (size_t)texture_bytes;
+-   venus_import_bytes += gr->venus_charge;
++   if (!hold) {
++      gr->venus_charge = (size_t)texture_bytes;
++      venus_import_bytes += gr->venus_charge;
++   }
+    *out = gr;
+    return 0;
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -118,8 +118,9 @@
+    uint32_t blob_id;
+    struct list_head head;
+    bool is_imported;
+-   /* Borrow the original SHM fd only while its virgl_resource lives.  Map
+-    * for an upload, release immediately; no permanent map or CPU shadow. */
++   /* Prefer a retained native SHM mapping; legacy imports mmap per upload. */
++   const uint8_t *venus_map;
++   void *venus_map_hold;
+    size_t venus_span;
+    size_t venus_offset;
+    size_t venus_charge;
+--- /dev/null
++++ b/src/venus/vkr_linear.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_LINEAR_H
++#define VKR_LINEAR_H
++
++#include "vkr_common.h"
++
++#define VKR_LINEAR_MODIFIER UINT64_C(0)
++#define VKR_LINEAR_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
++#define VKR_LINEAR_NATIVE_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
++#define VKR_LINEAR_MAX_WIDTH 3840u
++#define VKR_LINEAR_MAX_HEIGHT 2160u
++
++static inline bool
++vkr_linear_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool
++vkr_linear_flags(VkImageCreateFlags flags)
++{
++   return !(flags & ~(VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
++                      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT));
++}
++
++static inline void
++vkr_linear_remove_struct(VkBaseInStructure *chain, VkStructureType type)
++{
++   VkBaseInStructure *prev = vkr_find_prev_struct(chain, type);
++   if (prev)
++      prev->pNext = prev->pNext->pNext;
++}
++
++#endif

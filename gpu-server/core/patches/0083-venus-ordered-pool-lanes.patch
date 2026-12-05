@@ -1,0 +1,1169 @@
+From: ps5wl contributors
+Subject: [PATCH] vkr: execute independent pool waves with ordered ring retirement
+
+--- a/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
+@@ -692,6 +692,18 @@
+     [VK_COMMAND_TYPE_vkCopyMemoryToImageMESA_EXT] = vn_dispatch_vkCopyMemoryToImageMESA,
+ };
+ 
++static inline void vn_dispatch_command_body(struct vn_dispatch_context *ctx, VkCommandTypeEXT cmd_type,
++                                           VkCommandFlagsEXT cmd_flags)
++{
++    if ((unsigned)cmd_type < 331 && vn_dispatch_table[cmd_type])
++        vn_dispatch_table[cmd_type](ctx, cmd_flags);
++    else
++        vn_cs_decoder_set_fatal(ctx->decoder);
++
++    if (vn_cs_decoder_get_fatal(ctx->decoder))
++        vn_dispatch_debug_log(ctx, "%s resulted in CS error", vn_dispatch_command_name(cmd_type));
++}
++
+ static inline VkCommandTypeEXT vn_dispatch_command(struct vn_dispatch_context *ctx)
+ {
+     VkCommandTypeEXT cmd_type;
+@@ -699,16 +711,7 @@
+ 
+     vn_decode_VkCommandTypeEXT(ctx->decoder, &cmd_type);
+     vn_decode_VkFlags(ctx->decoder, &cmd_flags);
+-
+-    {
+-        if (cmd_type < 331 && vn_dispatch_table[cmd_type])
+-            vn_dispatch_table[cmd_type](ctx, cmd_flags);
+-        else
+-            vn_cs_decoder_set_fatal(ctx->decoder);
+-    }
+-
+-    if (vn_cs_decoder_get_fatal(ctx->decoder))
+-        vn_dispatch_debug_log(ctx, "%s resulted in CS error", vn_dispatch_command_name(cmd_type));
++    vn_dispatch_command_body(ctx, cmd_type, cmd_flags);
+     return cmd_type;
+ }
+ 
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -8,6 +8,7 @@
+ #include "vkr_command_buffer_gen.h"
+ #include "vkr_buffer.h"
+ #include "vkr_query_pool.h"
++#include "vkr_lanes.h"
+ 
+ #ifdef __clang__
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+@@ -23,6 +24,126 @@
+       _vk->cmd_name(args->commandBuffer, ##__VA_ARGS__);                                 \
+    } while (0)
+ 
++/* The generator still validates every wire handle on the parser. These
++ * records keep only translated native handles and deep-copied value arrays.
++ */
++enum { LANE_CMD_ARRAY = 16 };
++#define VKR_LANE_FIXED(name, ...)                                                        \
++   struct lane_##name {                                                                 \
++      const struct vn_device_proc_table *vk;                                            \
++      struct vn_command_vk##name args;                                                  \
++   };                                                                                   \
++   static void run_##name(void *data)                                                    \
++   {                                                                                    \
++      const struct lane_##name *job = data;                                              \
++      const struct vn_command_vk##name *a = &job->args;                                  \
++      (void)job->vk->name(a->commandBuffer, ##__VA_ARGS__);                               \
++   }
++
++VKR_LANE_FIXED(EndCommandBuffer)
++VKR_LANE_FIXED(CmdBindPipeline, a->pipelineBindPoint, a->pipeline)
++VKR_LANE_FIXED(CmdBindIndexBuffer, a->buffer, a->offset, a->indexType)
++VKR_LANE_FIXED(CmdDraw, a->vertexCount, a->instanceCount, a->firstVertex, a->firstInstance)
++VKR_LANE_FIXED(CmdDrawIndexed, a->indexCount, a->instanceCount, a->firstIndex,
++               a->vertexOffset, a->firstInstance)
++
++#define VKR_LANE_ARRAY(name, type, count, member, ...)                                   \
++   struct lane_##name {                                                                 \
++      const struct vn_device_proc_table *vk;                                            \
++      struct vn_command_vk##name args;                                                  \
++      type value[];                                                                     \
++   };                                                                                   \
++   static void run_##name(void *data)                                                    \
++   {                                                                                    \
++      const struct lane_##name *job = data;                                              \
++      const struct vn_command_vk##name *a = &job->args;                                  \
++      job->vk->name(a->commandBuffer, __VA_ARGS__);                                       \
++   }
++
++VKR_LANE_ARRAY(CmdSetViewport, VkViewport, viewportCount, pViewports,
++               a->firstViewport, a->viewportCount, job->value)
++VKR_LANE_ARRAY(CmdSetScissor, VkRect2D, scissorCount, pScissors,
++               a->firstScissor, a->scissorCount, job->value)
++
++struct lane_BeginCommandBuffer {
++   const struct vn_device_proc_table *vk;
++   VkCommandBuffer buffer;
++   VkCommandBufferBeginInfo info;
++};
++
++static void
++run_BeginCommandBuffer(void *data)
++{
++   const struct lane_BeginCommandBuffer *job = data;
++   job->vk->BeginCommandBuffer(job->buffer, &job->info);
++}
++
++struct lane_CmdBindDescriptorSets {
++   const struct vn_device_proc_table *vk;
++   VkCommandBuffer buffer;
++   VkPipelineBindPoint point;
++   VkPipelineLayout layout;
++   uint32_t first, count, dynamic_count;
++   VkDescriptorSet sets[LANE_CMD_ARRAY];
++   uint32_t offsets[];
++};
++
++static void
++run_CmdBindDescriptorSets(void *data)
++{
++   const struct lane_CmdBindDescriptorSets *a = data;
++   a->vk->CmdBindDescriptorSets(a->buffer, a->point, a->layout, a->first,
++                               a->count, a->sets, a->dynamic_count, a->offsets);
++}
++
++struct lane_CmdBindVertexBuffers {
++   const struct vn_device_proc_table *vk;
++   VkCommandBuffer buffer;
++   uint32_t first, count;
++   VkBuffer buffers[LANE_CMD_ARRAY];
++   VkDeviceSize offsets[];
++};
++
++static void
++run_CmdBindVertexBuffers(void *data)
++{
++   const struct lane_CmdBindVertexBuffers *a = data;
++   a->vk->CmdBindVertexBuffers(a->buffer, a->first, a->count, a->buffers, a->offsets);
++}
++
++#define VKR_LANE_CALL(name, extra)                                                       \
++   vkr_lanes_record(dispatch, VENUS_LANE_COMMAND, cmd->pool, false,                        \
++                    sizeof(struct lane_##name) + (extra), run_##name, NULL)
++#define VKR_LANE_PREPARE(name)                                                          \
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer); \
++   struct vn_device_proc_table *vk = &cmd->device->proc_table;                            \
++   vn_replace_vk##name##_args_handle(args)
++#define VKR_LANE_FALLBACK()                                                              \
++   if (vkr_lane_current && !vkr_lanes_inline(dispatch)) return
++#define VKR_LANE_CAPTURE_FIXED(name)                                                     \
++   if (vkr_lane_current) {                                                               \
++      struct lane_##name *job = VKR_LANE_CALL(name, 0);                                  \
++      if (job) {                                                                        \
++         job->vk = vk;                                                                  \
++         job->args = *args;                                                             \
++         return;                                                                        \
++      }                                                                                 \
++      VKR_LANE_FALLBACK();                                                              \
++   }
++#define VKR_LANE_CAPTURE_ARRAY(name, count, member)                                      \
++   if (vkr_lane_current && args->count && args->count <= LANE_CMD_ARRAY) {                 \
++      const size_t bytes = args->count * sizeof(*args->member);                          \
++      struct lane_##name *job = VKR_LANE_CALL(name, bytes);                              \
++      if (job) {                                                                        \
++         job->vk = vk;                                                                  \
++         job->args = *args;                                                             \
++         job->args.member = NULL;                                                      \
++         memcpy(job->value, args->member, bytes);                                       \
++         return;                                                                        \
++      }                                                                                 \
++   }                                                                                    \
++   VKR_LANE_FALLBACK()
++
+ static void
+ vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
+                                  struct vn_command_vkCreateCommandPool *args)
+@@ -130,6 +251,15 @@
+    cmd->last_zero_fill_buffer = NULL;
+ 
+    vn_replace_vkBeginCommandBuffer_args_handle(args);
++   if (vkr_lane_current && !args->pBeginInfo->pNext && !args->pBeginInfo->pInheritanceInfo) {
++      struct lane_BeginCommandBuffer *job = VKR_LANE_CALL(BeginCommandBuffer, 0);
++      if (job) {
++         *job = (struct lane_BeginCommandBuffer){vk, args->commandBuffer, *args->pBeginInfo};
++         args->ret = VK_SUCCESS; /* only no-reply calls are admitted */
++         return;
++      }
++   }
++   VKR_LANE_FALLBACK();
+    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
+ }
+ 
+@@ -142,6 +272,8 @@
+    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+ 
+    vn_replace_vkEndCommandBuffer_args_handle(args);
++   args->ret = VK_SUCCESS; /* only no-reply calls are admitted */
++   VKR_LANE_CAPTURE_FIXED(EndCommandBuffer);
+    args->ret = vk->EndCommandBuffer(args->commandBuffer);
+ }
+ 
+@@ -149,23 +281,29 @@
+ vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdBindPipeline *args)
+ {
+-   VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
++   VKR_LANE_PREPARE(CmdBindPipeline);
++   VKR_LANE_CAPTURE_FIXED(CmdBindPipeline);
++   vk->CmdBindPipeline(args->commandBuffer, args->pipelineBindPoint, args->pipeline);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdSetViewport(UNUSED struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkCmdSetViewport *args)
+ {
+-   VKR_CMD_CALL(CmdSetViewport, args, args->firstViewport, args->viewportCount,
+-                args->pViewports);
++   VKR_LANE_PREPARE(CmdSetViewport);
++   VKR_LANE_CAPTURE_ARRAY(CmdSetViewport, viewportCount, pViewports);
++   vk->CmdSetViewport(args->commandBuffer, args->firstViewport, args->viewportCount,
++                      args->pViewports);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdSetScissor(UNUSED struct vn_dispatch_context *dispatch,
+                              struct vn_command_vkCmdSetScissor *args)
+ {
+-   VKR_CMD_CALL(CmdSetScissor, args, args->firstScissor, args->scissorCount,
+-                args->pScissors);
++   VKR_LANE_PREPARE(CmdSetScissor);
++   VKR_LANE_CAPTURE_ARRAY(CmdSetScissor, scissorCount, pScissors);
++   vk->CmdSetScissor(args->commandBuffer, args->firstScissor, args->scissorCount,
++                     args->pScissors);
+ }
+ 
+ static void
+@@ -222,40 +360,80 @@
+ vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
+                                      struct vn_command_vkCmdBindDescriptorSets *args)
+ {
+-   VKR_CMD_CALL(CmdBindDescriptorSets, args, args->pipelineBindPoint, args->layout,
+-                args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
+-                args->dynamicOffsetCount, args->pDynamicOffsets);
++   VKR_LANE_PREPARE(CmdBindDescriptorSets);
++   if (vkr_lane_current && args->descriptorSetCount <= LANE_CMD_ARRAY &&
++       args->dynamicOffsetCount <= LANE_CMD_ARRAY) {
++      const size_t bytes = args->dynamicOffsetCount * sizeof(*args->pDynamicOffsets);
++      struct lane_CmdBindDescriptorSets *job = VKR_LANE_CALL(CmdBindDescriptorSets, bytes);
++      if (job) {
++         job->vk = vk;
++         job->buffer = args->commandBuffer;
++         job->point = args->pipelineBindPoint;
++         job->layout = args->layout;
++         job->first = args->firstSet;
++         job->count = args->descriptorSetCount;
++         job->dynamic_count = args->dynamicOffsetCount;
++         if (job->count) memcpy(job->sets, args->pDescriptorSets, job->count * sizeof(*job->sets));
++         if (bytes) memcpy(job->offsets, args->pDynamicOffsets, bytes);
++         return;
++      }
++   }
++   VKR_LANE_FALLBACK();
++   vk->CmdBindDescriptorSets(args->commandBuffer, args->pipelineBindPoint, args->layout,
++                            args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
++                            args->dynamicOffsetCount, args->pDynamicOffsets);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdBindIndexBuffer(UNUSED struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCmdBindIndexBuffer *args)
+ {
+-   VKR_CMD_CALL(CmdBindIndexBuffer, args, args->buffer, args->offset, args->indexType);
++   VKR_LANE_PREPARE(CmdBindIndexBuffer);
++   VKR_LANE_CAPTURE_FIXED(CmdBindIndexBuffer);
++   vk->CmdBindIndexBuffer(args->commandBuffer, args->buffer, args->offset, args->indexType);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdBindVertexBuffers(UNUSED struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkCmdBindVertexBuffers *args)
+ {
+-   VKR_CMD_CALL(CmdBindVertexBuffers, args, args->firstBinding, args->bindingCount,
+-                args->pBuffers, args->pOffsets);
++   VKR_LANE_PREPARE(CmdBindVertexBuffers);
++   if (vkr_lane_current && args->bindingCount && args->bindingCount <= LANE_CMD_ARRAY) {
++      const size_t bytes = args->bindingCount * sizeof(*args->pOffsets);
++      struct lane_CmdBindVertexBuffers *job = VKR_LANE_CALL(CmdBindVertexBuffers, bytes);
++      if (job) {
++         job->vk = vk;
++         job->buffer = args->commandBuffer;
++         job->first = args->firstBinding;
++         job->count = args->bindingCount;
++         memcpy(job->buffers, args->pBuffers, job->count * sizeof(*job->buffers));
++         memcpy(job->offsets, args->pOffsets, bytes);
++         return;
++      }
++   }
++   VKR_LANE_FALLBACK();
++   vk->CmdBindVertexBuffers(args->commandBuffer, args->firstBinding, args->bindingCount,
++                            args->pBuffers, args->pOffsets);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdDraw(UNUSED struct vn_dispatch_context *dispatch,
+                        struct vn_command_vkCmdDraw *args)
+ {
+-   VKR_CMD_CALL(CmdDraw, args, args->vertexCount, args->instanceCount, args->firstVertex,
+-                args->firstInstance);
++   VKR_LANE_PREPARE(CmdDraw);
++   VKR_LANE_CAPTURE_FIXED(CmdDraw);
++   vk->CmdDraw(args->commandBuffer, args->vertexCount, args->instanceCount, args->firstVertex,
++               args->firstInstance);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdDrawIndexed(UNUSED struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkCmdDrawIndexed *args)
+ {
+-   VKR_CMD_CALL(CmdDrawIndexed, args, args->indexCount, args->instanceCount,
+-                args->firstIndex, args->vertexOffset, args->firstInstance);
++   VKR_LANE_PREPARE(CmdDrawIndexed);
++   VKR_LANE_CAPTURE_FIXED(CmdDrawIndexed);
++   vk->CmdDrawIndexed(args->commandBuffer, args->indexCount, args->instanceCount,
++                      args->firstIndex, args->vertexOffset, args->firstInstance);
+ }
+ 
+ static void
+--- a/src/venus/vkr_command_buffer.h
++++ b/src/venus/vkr_command_buffer.h
+@@ -21,6 +21,7 @@
+    struct vkr_object base;
+ 
+    struct vkr_device *device;
++   struct vkr_command_pool *pool;
+ 
+    /* Candidate zero fill in this command buffer's feedback tail. */
+    struct vkr_buffer *last_zero_fill_buffer;
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -11,7 +11,7 @@
+ #include <unistd.h>
+ 
+ #include "util/anon_file.h"
+-#include "venus-protocol/vn_protocol_renderer_dispatches.h"
++#include "vkr_lanes.h"
+ 
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+@@ -171,7 +171,7 @@
+    vkr_cs_decoder_set_buffer_stream(&ctx->decoder, buffer, size);
+ 
+    while (vkr_cs_decoder_has_command(&ctx->decoder)) {
+-      vn_dispatch_command(&ctx->dispatch);
++      vkr_dispatch_ordered(&ctx->dispatch);
+       if (vkr_context_get_fatal(ctx)) {
+          vkr_log("submit_cmd: vn_dispatch_command failed");
+ 
+@@ -625,6 +625,8 @@
+       vkr_ring_destroy(ring);
+    }
+    mtx_destroy(&ctx->ring_mutex);
++   if (ctx->lane_mode)
++      mtx_destroy(&ctx->lane_guard);
+ 
+    vkr_context_wait_ring_fini(ctx);
+ 
+@@ -743,6 +745,13 @@
+    if (mtx_init(&ctx->ring_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_ring_mutex;
+ 
++   atomic_init(&ctx->cs_fatal_error, false);
++   ctx->lane_mode = venus_lane_mode(ctx_id);
++   if (ctx->lane_mode) {
++      if (mtx_init(&ctx->lane_guard, mtx_plain) != thrd_success)
++         ctx->lane_mode = 0;
++      atomic_init(&ctx->lane_claimed, false);
++   }
+    list_inithead(&ctx->rings);
+ 
+    return ctx;
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -89,7 +89,10 @@
+    mtx_t resource_mutex;
+    struct hash_table *resource_table;
+ 
+-   bool cs_fatal_error;
++   atomic_bool cs_fatal_error;
++   unsigned lane_mode;
++   atomic_bool lane_claimed;
++   mtx_t lane_guard;
+    struct vkr_cs_encoder encoder;
+    struct vkr_cs_decoder decoder;
+    struct vn_dispatch_context dispatch;
+@@ -158,13 +161,13 @@
+ static inline void
+ vkr_context_set_fatal(struct vkr_context *ctx)
+ {
+-   ctx->cs_fatal_error = true;
++   atomic_store_explicit(&ctx->cs_fatal_error, true, memory_order_relaxed);
+ }
+ 
+ static inline bool
+ vkr_context_get_fatal(struct vkr_context *ctx)
+ {
+-   return ctx->cs_fatal_error;
++   return atomic_load_explicit(&ctx->cs_fatal_error, memory_order_relaxed);
+ }
+ 
+ static inline bool
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -17,7 +17,7 @@
+ #define VKR_CS_DECODER_TEMP_POOL_MAX_SIZE (1u * 1024 * 1024 * 1024)
+ 
+ struct vkr_cs_encoder {
+-   bool *fatal_error;
++   atomic_bool *fatal_error;
+ 
+    /* protect stream resource */
+    mtx_t mutex;
+@@ -65,7 +65,7 @@
+    const struct hash_table *object_table;
+    mtx_t *object_mutex;
+ 
+-   bool *fatal_error;
++   atomic_bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+ 
+    /* Support vkExecuteCommandStreamsMESA for command buffer recording and indirect
+@@ -84,7 +84,7 @@
+ };
+ 
+ static inline int
+-vkr_cs_encoder_init(struct vkr_cs_encoder *enc, bool *fatal_error)
++vkr_cs_encoder_init(struct vkr_cs_encoder *enc, atomic_bool *fatal_error)
+ {
+    memset(enc, 0, sizeof(*enc));
+    enc->fatal_error = fatal_error;
+@@ -101,7 +101,7 @@
+ static inline void
+ vkr_cs_encoder_set_fatal(const struct vkr_cs_encoder *enc)
+ {
+-   *enc->fatal_error = true;
++   atomic_store_explicit(enc->fatal_error, true, memory_order_relaxed);
+ }
+ 
+ void
+@@ -210,13 +210,13 @@
+ static inline void
+ vkr_cs_decoder_set_fatal(const struct vkr_cs_decoder *dec)
+ {
+-   *((struct vkr_cs_decoder *)dec)->fatal_error = true;
++   atomic_store_explicit(dec->fatal_error, true, memory_order_relaxed);
+ }
+ 
+ static inline bool
+ vkr_cs_decoder_get_fatal(const struct vkr_cs_decoder *dec)
+ {
+-   return *dec->fatal_error;
++   return atomic_load_explicit(dec->fatal_error, memory_order_relaxed);
+ }
+ 
+ static inline void
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -6,6 +6,7 @@
+ #include "vkr_descriptor_set.h"
+ 
+ #include "vkr_descriptor_set_gen.h"
++#include "vkr_lanes.h"
+ 
+ static void
+ vkr_descriptor_set_recycle(struct vkr_descriptor_pool *pool, struct vkr_descriptor_set *set)
+@@ -162,6 +163,109 @@
+    vkr_descriptor_pool_destroy_and_remove(ctx, args);
+ }
+ 
++enum { LANE_DESCRIPTOR_ARRAY = 16, LANE_DESCRIPTOR_ELEMENTS = 32 };
++struct reset_job {
++   struct vkr_context *ctx;
++   struct vkr_descriptor_pool *pool;
++   PFN_vkResetDescriptorPool call;
++   VkDevice device;
++   VkDescriptorPool native_pool;
++   VkDescriptorPoolResetFlags flags;
++   VkResult result;
++};
++
++static void
++reset_run(void *data)
++{
++   struct reset_job *a = data;
++   a->result = a->call(a->device, a->native_pool, a->flags);
++}
++
++static bool
++reset_commit(void *data, bool publish)
++{
++   struct reset_job *a = data;
++   if (publish && a->result == VK_SUCCESS)
++      vkr_descriptor_pool_unpublish(a->ctx, a->pool);
++   return true;
++}
++
++struct allocate_job {
++   struct vkr_context *ctx;
++   struct vkr_device *dev;
++   struct vkr_descriptor_pool *pool;
++   PFN_vkAllocateDescriptorSets call;
++   VkDevice device;
++   VkDescriptorSetAllocateInfo info;
++   VkDescriptorSetVariableDescriptorCountAllocateInfo variable;
++   uint32_t variable_counts[LANE_DESCRIPTOR_ARRAY];
++   VkDescriptorSetLayout layouts[LANE_DESCRIPTOR_ARRAY];
++   struct vkr_descriptor_set *sets[LANE_DESCRIPTOR_ARRAY];
++   VkDescriptorSet native[LANE_DESCRIPTOR_ARRAY];
++   VkResult result;
++};
++
++static void
++allocate_run(void *data)
++{
++   struct allocate_job *a = data;
++   a->result = a->call(a->device, &a->info, a->native);
++}
++
++static bool
++allocate_commit(void *data, bool publish)
++{
++   struct allocate_job *a = data;
++   const uint32_t count = a->info.descriptorSetCount;
++   bool ok = true;
++   if (publish && a->result == VK_SUCCESS) {
++      ok = vkr_descriptor_sets_publish(a->ctx, a->dev, a->pool, count, a->sets, a->native);
++      if (ok)
++         return true;
++   } else if (publish && !(a->pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
++      vkr_log("Warning: vkAllocateDescriptorSets failed(%u)", a->result);
++   }
++   for (uint32_t i = 0; i < count; i++)
++      vkr_descriptor_set_recycle(a->pool, a->sets[i]);
++   return ok;
++}
++
++static bool
++try_allocate(struct vn_dispatch_context *dispatch, struct vkr_device *dev,
++             struct vkr_descriptor_pool *pool, const VkDescriptorSetAllocateInfo *info,
++             struct vkr_descriptor_set **sets)
++{
++   const uint32_t count = info->descriptorSetCount;
++   const VkDescriptorSetVariableDescriptorCountAllocateInfo *variable = info->pNext;
++   if (count > LANE_DESCRIPTOR_ARRAY || !info->pSetLayouts ||
++       (variable && (variable->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO ||
++                     variable->pNext || variable->descriptorSetCount > LANE_DESCRIPTOR_ARRAY ||
++                     (variable->descriptorSetCount && !variable->pDescriptorCounts))))
++      return false;
++   struct allocate_job *job = vkr_lanes_record(dispatch, VENUS_LANE_DESCRIPTOR, pool, true,
++                                               sizeof(*job), allocate_run, allocate_commit);
++   if (!job)
++      return false;
++   job->ctx = dispatch->data;
++   job->dev = dev;
++   job->pool = pool;
++   job->call = dev->proc_table.AllocateDescriptorSets;
++   job->device = dev->base.handle.device;
++   job->info = *info;
++   job->info.pSetLayouts = job->layouts;
++   memcpy(job->layouts, info->pSetLayouts, count * sizeof(*job->layouts));
++   memcpy(job->sets, sets, count * sizeof(*job->sets));
++   if (variable) {
++      job->variable = *variable;
++      if (variable->descriptorSetCount)
++         memcpy(job->variable_counts, variable->pDescriptorCounts,
++                variable->descriptorSetCount * sizeof(*job->variable_counts));
++      job->variable.pDescriptorCounts = job->variable_counts;
++      job->info.pNext = &job->variable;
++   }
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkResetDescriptorPool(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkResetDescriptorPool *args)
+@@ -181,6 +285,19 @@
+    struct venus_metrics *m = venus_sampled_ring();
+    const struct venus_cost_stamp total = venus_cost_begin(m);
+    vn_replace_vkResetDescriptorPool_args_handle(args);
++   if (vkr_lane_current) {
++      struct reset_job *job = vkr_lanes_record(dispatch, VENUS_LANE_DESCRIPTOR, pool, true,
++                                                sizeof(*job), reset_run, reset_commit);
++      if (job) {
++         *job = (struct reset_job){ .ctx = ctx, .pool = pool, .call = vk->ResetDescriptorPool,
++                                    .device = args->device, .native_pool = args->descriptorPool,
++                                    .flags = args->flags };
++         args->ret = VK_SUCCESS;
++         return;
++      }
++      if (!vkr_lanes_inline(dispatch))
++         return;
++   }
+    struct venus_cost_stamp phase = venus_cost_begin(m);
+    args->ret = vk->ResetDescriptorPool(args->device, args->descriptorPool, args->flags);
+    venus_cost_end(m, VENUS_DESCRIPTOR_RESET_NATIVE, phase);
+@@ -232,6 +349,14 @@
+ 
+    if (built == count) {
+       vn_replace_vkAllocateDescriptorSets_args_handle(args);
++      if (vkr_lane_current) {
++         if (try_allocate(dispatch, dev, pool, args->pAllocateInfo, sets)) {
++            args->ret = VK_SUCCESS; /* reply-generating allocations run inline */
++            return;
++         }
++         if (!vkr_lanes_inline(dispatch))
++            goto fail;
++      }
+       phase = venus_cost_begin(m);
+       args->ret = dev->proc_table.AllocateDescriptorSets(args->device, args->pAllocateInfo, native);
+       venus_cost_end(m, VENUS_DESCRIPTOR_ALLOC_NATIVE, phase);
+@@ -249,6 +374,7 @@
+       }
+    }
+ 
++fail:
+    while (built)
+       vkr_descriptor_set_recycle(pool, sets[--built]);
+    memset(args->pDescriptorSets, 0, sizeof(*args->pDescriptorSets) * count);
+@@ -274,12 +400,133 @@
+    args->ret = VK_SUCCESS;
+ }
+ 
++struct update_job {
++   PFN_vkUpdateDescriptorSets call;
++   VkDevice device;
++   uint32_t write_count, copy_count;
++   VkWriteDescriptorSet writes[LANE_DESCRIPTOR_ARRAY];
++   VkCopyDescriptorSet copies[LANE_DESCRIPTOR_ARRAY];
++   _Alignas(max_align_t) unsigned char elements[];
++};
++
++static void
++update_run(void *data)
++{
++   const struct update_job *a = data;
++   a->call(a->device, a->write_count, a->writes, a->copy_count, a->copies);
++}
++
++static bool
++update_pool(struct vkr_descriptor_pool **pool, VkDescriptorSet handle)
++{
++   const struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(handle);
++   if (!set || !set->pool || (*pool && set->pool != *pool))
++      return false;
++   *pool = set->pool;
++   return true;
++}
++
++enum descriptor_payload { PAYLOAD_IMAGE, PAYLOAD_BUFFER, PAYLOAD_VIEW };
++static bool
++descriptor_payload(VkDescriptorType type, enum descriptor_payload *payload, size_t *size)
++{
++   switch (type) {
++   case VK_DESCRIPTOR_TYPE_SAMPLER:
++   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
++      *payload = PAYLOAD_IMAGE;
++      *size = sizeof(VkDescriptorImageInfo);
++      return true;
++   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
++   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
++   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
++      *payload = PAYLOAD_BUFFER;
++      *size = sizeof(VkDescriptorBufferInfo);
++      return true;
++   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++      *payload = PAYLOAD_VIEW;
++      *size = sizeof(VkBufferView);
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Multi-pool and extension writes stay one original native call in wire order. */
++static bool
++try_update(struct vn_dispatch_context *dispatch, struct vn_device_proc_table *vk,
++           struct vn_command_vkUpdateDescriptorSets *args)
++{
++   if (args->descriptorWriteCount > LANE_DESCRIPTOR_ARRAY ||
++       args->descriptorCopyCount > LANE_DESCRIPTOR_ARRAY)
++      return false;
++
++   struct vkr_descriptor_pool *pool = NULL;
++   enum descriptor_payload type[LANE_DESCRIPTOR_ARRAY];
++   size_t size[LANE_DESCRIPTOR_ARRAY], bytes = 0;
++   for (uint32_t i = 0; i < args->descriptorWriteCount; i++) {
++      const VkWriteDescriptorSet *write = &args->pDescriptorWrites[i];
++      if (write->pNext || !update_pool(&pool, write->dstSet) ||
++          write->descriptorCount > LANE_DESCRIPTOR_ELEMENTS ||
++          !descriptor_payload(write->descriptorType, &type[i], &size[i]))
++         return false;
++      size[i] *= write->descriptorCount;
++      bytes += size[i];
++   }
++   for (uint32_t i = 0; i < args->descriptorCopyCount; i++) {
++      const VkCopyDescriptorSet *copy = &args->pDescriptorCopies[i];
++      if (copy->pNext || !update_pool(&pool, copy->srcSet) || !update_pool(&pool, copy->dstSet))
++         return false;
++   }
++   if (!pool)
++      return false;
++   struct update_job *job = vkr_lanes_record(dispatch, VENUS_LANE_DESCRIPTOR, pool, false,
++                                             sizeof(*job) + bytes, update_run, NULL);
++   if (!job)
++      return false;
++
++   vn_replace_vkUpdateDescriptorSets_args_handle(args);
++   job->call = vk->UpdateDescriptorSets;
++   job->device = args->device;
++   job->write_count = args->descriptorWriteCount;
++   job->copy_count = args->descriptorCopyCount;
++   if (job->copy_count)
++      memcpy(job->copies, args->pDescriptorCopies, job->copy_count * sizeof(*job->copies));
++   unsigned char *storage = job->elements;
++   for (uint32_t i = 0; i < job->write_count; i++) {
++      VkWriteDescriptorSet *out = &job->writes[i];
++      *out = args->pDescriptorWrites[i];
++      const void *source = NULL;
++      switch (type[i]) {
++      case PAYLOAD_IMAGE:  source = out->pImageInfo; break;
++      case PAYLOAD_BUFFER: source = out->pBufferInfo; break;
++      case PAYLOAD_VIEW:   source = out->pTexelBufferView; break;
++      }
++      out->pImageInfo = type[i] == PAYLOAD_IMAGE && source ? (VkDescriptorImageInfo *)storage : NULL;
++      out->pBufferInfo = type[i] == PAYLOAD_BUFFER && source ? (VkDescriptorBufferInfo *)storage : NULL;
++      out->pTexelBufferView = type[i] == PAYLOAD_VIEW && source ? (VkBufferView *)storage : NULL;
++      if (source && size[i]) memcpy(storage, source, size[i]);
++      storage += size[i];
++   }
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkUpdateDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkUpdateDescriptorSets *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
++   if (vkr_lane_current) {
++      if (try_update(dispatch, vk, args))
++         return;
++      if (!vkr_lanes_inline(dispatch))
++         return;
++   }
+ 
+    struct venus_metrics *m = venus_sampled_ring();
+    const struct venus_cost_stamp total = venus_cost_begin(m);
+--- a/src/venus/vkr_device_object.py
++++ b/src/venus/vkr_device_object.py
+@@ -241,6 +241,7 @@
+ 
+       obj->base.handle.{vkr_type} = (({vk_type} *)arr->handle_storage)[i];
+       obj->device = dev;
++      obj->pool = pool;
+ 
+       /* pool objects are tracked by the pool other than the device */
+       list_add(&obj->base.track_head, &pool->{vkr_type}s);
+--- /dev/null
++++ b/src/venus/vkr_lanes.c
+@@ -0,0 +1,216 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_lanes.h"
++#include "vkr_ring.h"
++
++_Thread_local struct vkr_lane_ring *vkr_lane_current;
++
++static void
++publish(void *data, uint32_t head)
++{
++   struct vkr_ring *ring = data;
++   if (ring->started) {
++      atomic_store_explicit(ring->control.head, head, memory_order_release);
++      vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, head);
++   }
++}
++
++void
++vkr_lanes_start(struct vkr_lane_ring *s, struct vkr_ring *ring)
++{
++   struct vkr_context *ctx = ring->dispatch.data;
++   if (!ctx->lane_mode || ring->buffer.size != (128u << 10) ||
++       atomic_exchange_explicit(&ctx->lane_claimed, true, memory_order_relaxed))
++      return;
++
++   s->queue = venus_lanes_create(ctx->lane_mode == 2, &ring->started);
++   if (!s->queue) {
++      atomic_store_explicit(&ctx->lane_claimed, false, memory_order_relaxed);
++      return;
++   }
++   s->ctx = ctx;
++   s->ring = ring;
++   vkr_lane_current = s;
++}
++
++static void
++drain(struct vkr_lane_ring *s)
++{
++   if (!venus_lanes_drain(s->queue, s->ring, publish))
++      vkr_context_set_fatal(s->ctx);
++}
++
++void
++vkr_lanes_flush(struct vkr_lane_ring *s)
++{
++   drain(s);
++   if (s->guard) {
++      s->guard = false;
++      mtx_unlock(&s->ctx->lane_guard);
++   }
++}
++
++void
++vkr_lanes_report(struct vkr_lane_ring *s)
++{
++   const struct venus_lane_stats stats = venus_lanes_collect(s->queue);
++   venus_lane_report(s->ctx->ctx_id, s->ring->id, s->ctx->lane_mode, &stats);
++}
++
++void
++vkr_lanes_stop(struct vkr_lane_ring *s)
++{
++   vkr_lanes_flush(s);
++   vkr_lanes_report(s);
++   venus_lanes_destroy(s->queue);
++   atomic_store_explicit(&s->ctx->lane_claimed, false, memory_order_relaxed);
++   vkr_lane_current = NULL;
++}
++
++static bool
++eligible(VkCommandTypeEXT type)
++{
++   switch (type) {
++   case VK_COMMAND_TYPE_vkBeginCommandBuffer_EXT:
++   case VK_COMMAND_TYPE_vkEndCommandBuffer_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindPipeline_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindVertexBuffers_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindIndexBuffer_EXT:
++   case VK_COMMAND_TYPE_vkCmdSetViewport_EXT:
++   case VK_COMMAND_TYPE_vkCmdSetScissor_EXT:
++   case VK_COMMAND_TYPE_vkCmdDraw_EXT:
++   case VK_COMMAND_TYPE_vkCmdDrawIndexed_EXT:
++   case VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT:
++   case VK_COMMAND_TYPE_vkResetDescriptorPool_EXT:
++   case VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Workers use native objects after the original lookup. Guard operations that
++ * can invalidate the handles or change their containing pools across decoder
++ * threads. Don't hold this gate on ring waits, host timeline/fence waits,
++ * transport operations that join ring threads, or native queue waits.
++ */
++static bool
++guarded(VkCommandTypeEXT type)
++{
++   if (type == VK_COMMAND_TYPE_vkDestroyRingMESA_EXT)
++      return false;
++   if (eligible(type))
++      return true;
++   const char *name = vn_dispatch_command_name(type);
++   return strncmp(name, "vkDestroy", 9) == 0 || strncmp(name, "vkFree", 6) == 0 ||
++          strncmp(name, "vkCmd", 5) == 0 || strncmp(name, "vkReset", 7) == 0 ||
++          strncmp(name, "vkTrim", 6) == 0 ||
++          strncmp(name, "vkUpdateDescriptorSet", 21) == 0 ||
++          type == VK_COMMAND_TYPE_vkAllocateCommandBuffers_EXT;
++}
++
++VkCommandTypeEXT
++vkr_lanes_dispatch(struct vn_dispatch_context *dispatch)
++{
++   struct vkr_context *ctx = dispatch->data;
++   VkCommandTypeEXT type;
++   VkCommandFlagsEXT flags;
++   struct vkr_lane_ring *s = vkr_lane_current;
++   /* The same decoded header governs admission and dispatch. Indirect
++    * stream storage is guest-visible and must not be read twice here.
++    */
++   vn_decode_VkCommandTypeEXT(dispatch->decoder, &type);
++   vn_decode_VkFlags(dispatch->decoder, &flags);
++   const bool reply = flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT;
++   if (s && s->ring && dispatch == &s->ring->dispatch) {
++      if (!s->ring->started) {
++         vkr_lanes_flush(s);
++         return type;
++      }
++      s->collect = !s->suppress && !reply && eligible(type);
++      if (s->collect && !vkr_context_get_fatal(ctx)) {
++         /* Only allocation/reset can be decoded while descriptor IDs are
++          * unsettled: both look up their pool/layouts, never a pending set.
++          */
++         if (venus_lanes_changing_ids(s->queue) &&
++             type != VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT &&
++             type != VK_COMMAND_TYPE_vkResetDescriptorPool_EXT)
++            drain(s);
++         if (!s->guard) {
++            mtx_lock(&ctx->lane_guard);
++            s->guard = true;
++         }
++         if (!vkr_context_get_fatal(ctx))
++            vn_dispatch_command_body(dispatch, type, flags);
++         if (!venus_lanes_pending(s->queue))
++            vkr_lanes_flush(s);
++         return type;
++      }
++      if (type == VK_COMMAND_TYPE_vkExecuteCommandStreamsMESA_EXT && !vkr_context_get_fatal(ctx)) {
++         const bool suppress = s->suppress;
++         if (reply) {
++            vkr_lanes_flush(s);
++            s->suppress = true;
++         }
++         if (!vkr_context_get_fatal(ctx))
++            vn_dispatch_command_body(dispatch, type, flags);
++         s->suppress = suppress;
++         return type;
++      }
++      vkr_lanes_flush(s);
++      if (!s->ring->started)
++         return type;
++   }
++   if (vkr_context_get_fatal(ctx))
++      return type;
++
++   const bool guard = guarded(type);
++   /* A foreign submit must observe all earlier completed recording. Release
++    * before the native call: native queue/semaphore paths can wait on other
++    * queues; Vulkan already externally synchronizes the submitted buffers.
++    */
++   if (type == VK_COMMAND_TYPE_vkQueueSubmit_EXT || type == VK_COMMAND_TYPE_vkQueueSubmit2_EXT) {
++      mtx_lock(&ctx->lane_guard);
++      mtx_unlock(&ctx->lane_guard);
++   }
++   if (guard)
++      mtx_lock(&ctx->lane_guard);
++   if (!vkr_context_get_fatal(ctx))
++      vn_dispatch_command_body(dispatch, type, flags);
++   if (guard)
++      mtx_unlock(&ctx->lane_guard);
++   return type;
++}
++
++static struct vkr_lane_ring *
++collecting(struct vn_dispatch_context *dispatch)
++{
++   struct vkr_lane_ring *s = vkr_lane_current;
++   return s && s->collect && dispatch == &s->ring->dispatch ? s : NULL;
++}
++
++void *
++vkr_lanes_record(struct vn_dispatch_context *dispatch, enum venus_lane_family family,
++                 const void *pool, bool exclusive, size_t size,
++                 venus_lane_call run, venus_lane_commit commit)
++{
++   struct vkr_lane_ring *s = collecting(dispatch);
++   if (!s || !s->ring->started || vkr_context_get_fatal(s->ctx))
++      return NULL;
++   void *record = venus_lanes_record(s->queue, family, pool, exclusive, size, run, commit);
++   if (!record && venus_lanes_pending(s->queue)) {
++      drain(s);
++      if (s->ring->started && !vkr_context_get_fatal(s->ctx))
++         record = venus_lanes_record(s->queue, family, pool, exclusive, size, run, commit);
++   }
++   return record;
++}
++
++bool
++vkr_lanes_inline(struct vn_dispatch_context *dispatch)
++{
++   struct vkr_lane_ring *s = collecting(dispatch);
++   if (s)
++      drain(s);
++   return (!s || s->ring->started) && !vkr_context_get_fatal(dispatch->data);
++}
+--- /dev/null
++++ b/src/venus/vkr_lanes.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_LANES_H
++#define VKR_LANES_H
++
++#include "venus_lanes.h"
++#include "vkr_context.h"
++#include "venus-protocol/vn_protocol_renderer_dispatches.h"
++
++struct vkr_ring;
++struct vkr_lane_ring {
++   struct venus_lanes *queue;
++   struct vkr_ring *ring;
++   struct vkr_context *ctx;
++   bool guard, collect, suppress;
++};
++
++extern _Thread_local struct vkr_lane_ring *vkr_lane_current;
++
++void vkr_lanes_start(struct vkr_lane_ring *state, struct vkr_ring *ring);
++void vkr_lanes_stop(struct vkr_lane_ring *state);
++void vkr_lanes_flush(struct vkr_lane_ring *state);
++void vkr_lanes_report(struct vkr_lane_ring *state);
++VkCommandTypeEXT vkr_lanes_dispatch(struct vn_dispatch_context *dispatch);
++void *vkr_lanes_record(struct vn_dispatch_context *dispatch, enum venus_lane_family family,
++                       const void *pool, bool exclusive, size_t size,
++                       venus_lane_call run, venus_lane_commit commit);
++bool vkr_lanes_inline(struct vn_dispatch_context *dispatch);
++
++static inline VkCommandTypeEXT
++vkr_dispatch_ordered(struct vn_dispatch_context *dispatch)
++{
++   const struct vkr_context *ctx = dispatch->data;
++   return unlikely(ctx->lane_mode) ? vkr_lanes_dispatch(dispatch) : vn_dispatch_command(dispatch);
++}
++
++#endif
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -9,9 +9,7 @@
+ #include <sys/resource.h>
+ #include <time.h>
+ 
+-#include "venus-protocol/vn_protocol_renderer_dispatches.h"
+-
+-#include "vkr_context.h"
++#include "vkr_lanes.h"
+ 
+ static inline void *
+ get_resource_pointer(const struct vkr_resource *res, size_t offset)
+@@ -216,11 +214,17 @@
+    }
+ 
+    vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
++   struct vkr_lane_ring *s = vkr_lane_current;
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
++      if (s && !ring->started)
++         break;
+       const uint64_t command_start = m->sample_batch ? venus_tick() : 0;
+-      const unsigned opcode = vn_dispatch_command(&ring->dispatch);
++      const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
++      if (s && !ring->started)
++         break;
+       if (vkr_cs_decoder_get_fatal(dec)) {
++         if (s) vkr_lanes_flush(s);
+          vkr_log("ring_submit_cmd: vn_dispatch_command failed");
+ 
+          vkr_cs_decoder_reset(dec);
+@@ -229,18 +233,32 @@
+ 
+       /* update the ring head intra-cs to optimize ring space */
+       const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
+-      vkr_ring_store_head(ring, cur_ring_head);
++      bool deferred = false;
++      if (s && venus_lanes_pending(s->queue)) {
++         deferred = venus_lanes_seal(s->queue, cur_ring_head);
++         if (!deferred) {
++            vkr_lanes_flush(s);
++            if (vkr_cs_decoder_get_fatal(dec)) {
++               vkr_cs_decoder_reset(dec);
++               return false;
++            }
++         }
++      }
++      if (!deferred) {
++         vkr_ring_store_head(ring, cur_ring_head);
++         vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, cur_ring_head);
++      }
+       if (m->sample_batch) {
+          m->seqno = cur_ring_head;
+          venus_command_end(m, false, opcode, command_start, venus_tick());
+       }
+       m->top++;
+       m->command_count++;
+-      vkr_context_on_ring_seqno_update(ring->dispatch.data, ring->id, cur_ring_head);
+    }
+ 
++   if (s) vkr_lanes_flush(s);
+    vkr_cs_decoder_reset(dec);
+-   return true;
++   return !vkr_cs_decoder_get_fatal(dec);
+ }
+ 
+ static int
+@@ -267,6 +285,8 @@
+       .ctx_id = ctx->ctx_id, .ring_id = ring->id, .capacity = ring->buffer.size,
+    };
+    venus_metrics_start(&metrics);
++   struct vkr_lane_ring lanes = {0};
++   vkr_lanes_start(&lanes, ring);
+    uint64_t notify_tick = 0;
+    uint64_t last_submit = vkr_ring_now();
+    uint32_t relax_iter = 0;
+@@ -364,10 +384,13 @@
+          vkr_ring_relax(&relax_iter);
+       }
+       const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
+-      if (now >= metrics.start_ns + VENUS_INTERVAL_NS)
++      if (now >= metrics.start_ns + VENUS_INTERVAL_NS) {
++         if (lanes.queue) vkr_lanes_report(&lanes);
+          venus_metrics_flush(&metrics, now, false);
++      }
+    }
+ 
++   if (lanes.queue) vkr_lanes_stop(&lanes);
+    venus_metrics_flush(&metrics, vkr_ring_now(), true);
+    if (ret < 0) {
+       vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -5,7 +5,7 @@
+ 
+ #include "vkr_transport.h"
+ 
+-#include "venus-protocol/vn_protocol_renderer_dispatches.h"
++#include "vkr_lanes.h"
+ #include "venus-protocol/vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_context.h"
+@@ -65,8 +65,12 @@
+    for (uint32_t i = 0; i < args->streamCount; i++) {
+       const VkCommandStreamDescriptionMESA *stream = &args->pStreams[i];
+ 
+-      if (args->pReplyPositions)
++      if (args->pReplyPositions) {
++         if (vkr_lane_current) vkr_lanes_flush(vkr_lane_current);
++         if (vkr_context_get_fatal(ctx))
++            break;
+          vkr_cs_encoder_seek_stream(enc, args->pReplyPositions[i]);
++      }
+ 
+       if (!stream->size)
+          continue;
+@@ -84,15 +88,17 @@
+       unsigned nested_count = 0;
+       while (vkr_cs_decoder_has_command(dec)) {
+          const uint64_t start = timed ? venus_tick() : 0;
+-         const unsigned opcode = vn_dispatch_command(dispatch);
++         const unsigned opcode = vkr_dispatch_ordered(dispatch);
+          if (timed) venus_command_end(m, true, opcode, start, venus_tick());
+          nested_count++;
++         if (vkr_lane_current && !vkr_lane_current->ring->started)
++            break;
+          if (vkr_context_get_fatal(ctx))
+             break;
+       }
+       if (m) m->nested += nested_count;
+ 
+-      if (vkr_context_get_fatal(ctx))
++      if (vkr_context_get_fatal(ctx) || (vkr_lane_current && !vkr_lane_current->ring->started))
+          break;
+    }
+ 

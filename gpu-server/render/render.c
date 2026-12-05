@@ -36,12 +36,15 @@ struct context {
     atomic_uint *timelines;
     struct resource *resources;
     size_t timeline_size;
+    atomic_bool done;
 };
 struct client {
     struct client *next;
     pthread_t thread;
     struct gpud_wire wire;
     struct context *contexts;
+    struct context *closing;
+    unsigned context_count; /* Includes closing generations until joined. */
     atomic_bool done;
     bool initialized;
 };
@@ -96,6 +99,12 @@ static void retire(void *opaque, uint32_t ring, uint64_t fence)
         atomic_store_explicit(&ctx->timelines[ring], (uint32_t)fence, memory_order_release);
 }
 
+static void context_lost(void *opaque)
+{
+    struct context *ctx = opaque;
+    shutdown(ctx->wire.fd, SHUT_RDWR);
+}
+
 static bool context_init(struct context *ctx, const struct render_context_op_init_request *req,
                          int fd)
 {
@@ -108,7 +117,7 @@ static bool context_init(struct context *ctx, const struct render_context_op_ini
     ctx->timeline_size = req->shmem_size;
     for (size_t i = 0; i < req->shmem_size / sizeof(*ctx->timelines); i++)
         atomic_init(&ctx->timelines[i], 0);
-    ctx->core_id = gpud_core_context_create(ctx->name, retire, ctx);
+    ctx->core_id = gpud_core_context_create(ctx->name, retire, context_lost, ctx, false);
     return ctx->core_id != 0;
 }
 
@@ -145,10 +154,13 @@ static bool context_dispatch(struct context *ctx, struct gpud_profile *profile)
             if (!record) break;
             struct render_context_op_create_resource_reply reply = { .fd_type = VIRGL_RESOURCE_FD_INVALID };
             uint64_t size = (req.create_resource.blob_size + 16383) & ~UINT64_C(16383);
-            int fd = gpud_core_blob(ctx->core_id, req.create_resource.res_id,
-                                   req.create_resource.blob_id, size,
-                                   req.create_resource.blob_flags, &reply.map_info);
-            if (fd >= 0) {
+            struct gpud_blob backing;
+            const bool created = gpud_core_blob(ctx->core_id, req.create_resource.res_id,
+                                                req.create_resource.blob_id, size,
+                                                req.create_resource.blob_flags, &backing);
+            int fd = backing.fd;
+            if (created) {
+                reply.map_info = backing.map_info;
                 reply.fd_type = VIRGL_RESOURCE_FD_SHM;
                 *record = (struct resource){ ctx->resources, req.create_resource.res_id };
                 ctx->resources = record;
@@ -229,6 +241,13 @@ static void *context_run(void *arg)
 #else
     while (context_dispatch(ctx, NULL)) {}
 #endif
+#ifdef PS5WL_GPUD_TEST_RENDER_CLOSE
+    const char *gate = getenv("GPUD_HOST_TEST_RENDER_CLOSE_GATE");
+    if (gate && !strcmp(ctx->name, "render-close-gated")) {
+        struct pollfd release = { .fd = atoi(gate), .events = POLLIN };
+        while (poll(&release, 1, -1) < 0 && errno == EINTR) {}
+    }
+#endif
     if (ctx->core_id) gpud_core_context_destroy(ctx->core_id);
     if (ctx->timelines) munmap(ctx->timelines, ctx->timeline_size);
     while (ctx->resources) {
@@ -237,28 +256,53 @@ static void *context_run(void *arg)
         ctx->resources = next;
     }
     shutdown(ctx->wire.fd, SHUT_RDWR);
+    atomic_store_explicit(&ctx->done, true, memory_order_release);
     return NULL;
 }
 
-static void destroy_context(struct context **link)
+static void close_context(struct client *client, struct context **link)
 {
     struct context *ctx = *link;
     *link = ctx->next;
     shutdown(ctx->wire.fd, SHUT_RDWR);
-    pthread_join(ctx->thread, NULL);
-    close(ctx->wire.fd);
-    free(ctx);
+    ctx->next = client->closing;
+    client->closing = ctx;
+}
+
+/* The control stream owns both lists. DESTROY withdraws an ID and cancels
+ * only its socket; RESET/disconnect require the full close barrier. The
+ * context worker withdraws callbacks and mappings before publishing done. */
+static void reap_contexts(struct client *client, bool wait)
+{
+    struct context **link = &client->closing;
+    while (*link) {
+        struct context *ctx = *link;
+        if (!wait && !atomic_load_explicit(&ctx->done, memory_order_acquire)) {
+            link = &ctx->next;
+            continue;
+        }
+        *link = ctx->next;
+        pthread_join(ctx->thread, NULL);
+        close(ctx->wire.fd);
+        free(ctx);
+        client->context_count--;
+    }
+}
+
+static void drain_contexts(struct client *client)
+{
+    while (client->contexts) close_context(client, &client->contexts);
+    reap_contexts(client, true);
 }
 
 static bool create_context(struct client *client, const struct render_client_op_create_context_request *req)
 {
     struct render_client_op_create_context_reply reply = { .ok = false };
-    unsigned count = 0;
-    for (struct context *c = client->contexts; c; c = c->next) {
+    reap_contexts(client, false);
+    for (struct context *c = client->contexts; c; c = c->next)
         if (c->guest_id == req->ctx_id) return gpud_wire_send(&client->wire, &reply, sizeof(reply), NULL, 0);
-        count++;
-    }
-    struct context *ctx = count < MAX_CONTEXTS_PER_CLIENT && req->ctx_id ? calloc(1, sizeof(*ctx)) : NULL;
+    struct context *ctx = client->context_count < MAX_CONTEXTS_PER_CLIENT && req->ctx_id ?
+                          calloc(1, sizeof(*ctx)) : NULL;
     int pair[2];
     if (!ctx) return gpud_wire_send(&client->wire, &reply, sizeof(reply), NULL, 0);
     if (socketpair(AF_UNIX, client->wire.stream ? SOCK_STREAM : SOCK_SEQPACKET, 0, pair)) {
@@ -269,9 +313,11 @@ static bool create_context(struct client *client, const struct render_client_op_
     ctx->wire = (struct gpud_wire){ pair[0], client->wire.stream };
     ctx->guest_id = req->ctx_id;
     memcpy(ctx->name, req->ctx_name, sizeof(req->ctx_name));
+    atomic_init(&ctx->done, false);
     if (render_thread_create(&ctx->thread, context_run, ctx)) goto fail;
     ctx->next = client->contexts;
     client->contexts = ctx;
+    client->context_count++;
     reply.ok = true;
     bool ok = gpud_wire_send(&client->wire, &reply, sizeof(reply), &pair[1], 1);
     close(pair[1]);
@@ -305,7 +351,7 @@ static bool client_dispatch(struct client *client, struct gpud_profile *profile)
     case RENDER_CLIENT_OP_NOP: return n == sizeof(req.upstream.nop);
     case RENDER_CLIENT_OP_RESET:
         if (n != sizeof(req.upstream.reset)) return false;
-        while (client->contexts) destroy_context(&client->contexts);
+        drain_contexts(client);
         return true;
     case RENDER_CLIENT_OP_CREATE_CONTEXT:
         return n == sizeof(req.upstream.create_context) && create_context(client, &req.upstream.create_context);
@@ -313,7 +359,8 @@ static bool client_dispatch(struct client *client, struct gpud_profile *profile)
         if (n != sizeof(req.upstream.destroy_context)) return false;
         struct context **link = &client->contexts;
         while (*link && (*link)->guest_id != req.upstream.destroy_context.ctx_id) link = &(*link)->next;
-        if (*link) destroy_context(link);
+        if (*link) close_context(client, link);
+        reap_contexts(client, false);
         return true;
     }
     case GPUD_RENDER_GET_CAPSET: {
@@ -357,7 +404,7 @@ static void *client_run(void *arg)
 #else
     while (client_dispatch(client, NULL)) {}
 #endif
-    while (client->contexts) destroy_context(&client->contexts);
+    drain_contexts(client);
     shutdown(client->wire.fd, SHUT_RDWR);
     atomic_store(&client->done, true);
     return NULL;
@@ -426,13 +473,15 @@ static void *accept_run(void *unused)
         client->wire = (struct gpud_wire){ fd, server.stream };
         atomic_init(&client->done, false);
         reap_clients(false);
-        pthread_mutex_lock(&server.lock);
-        if (!server.running || render_thread_create(&client->thread, client_run, client)) {
-            pthread_mutex_unlock(&server.lock);
+        if (render_thread_create(&client->thread, client_run, client)) {
             close(fd);
             free(client);
             continue;
         }
+        pthread_mutex_lock(&server.lock);
+        /* Shutdown may race worker creation. Publish the client for drain
+         * either way, and cancel its input if shutdown already took its snapshot. */
+        if (!server.running) shutdown(fd, SHUT_RDWR);
         client->next = server.clients;
         server.clients = client;
         pthread_mutex_unlock(&server.lock);

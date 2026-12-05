@@ -61,7 +61,7 @@ ver.set('VIRGL_MICRO_VERSION', 0)
 configure_file(input: src/'src/virgl-version.h.meson', output: 'virgl-version.h', configuration: ver)
 inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/gallium/auxiliary/util', src/'src/drm/drm-uapi', src/'vtest', src/'server')
 inc = [inc, include_directories('../common/ps5log')]
-venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'transport']
+venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'transport']
 sources = []
 foreach name : venus
   sources += src/'src/venus/vkr_' + name + '.c'
@@ -70,6 +70,7 @@ foreach name : ['bitscan', 'hash_table', 'os_file', 'os_misc', 'ralloc', 'u_cpu_
   sources += src/'src/mesa/util/' + name + '.c'
 endforeach
 sources += [src/'src/virgl_resource.c', src/'src/virgl_util.c']
+sources += 'core/venus_lanes.c'
 # The stock render server (thread workers), unmodified: serves every Venus context through the stock render protocol.
 foreach name : ['render_client', 'render_common', 'render_context', 'render_server', 'render_socket', 'render_state', 'render_worker']
   sources += src/'server/' + name + '.c'
@@ -111,7 +112,7 @@ if get_option('virgl_gl')
   # Keep virgl and Venus in one archive: both share the virgl resource table
   # and Mesa utility objects, so a second full libvirglrenderer would duplicate
   # mutable global state. This is the pinned 1.2.0 vrend + Gallium source set.
-  deps += [dependency('epoxy', version: '>=1.5.4', static: true),
+  deps += [dependency('epoxy', version: '>=1.5.4', static: meson.is_cross_build()),
            dependency('egl'), dependency('gl')]
   sources += src/'src/venus/vkr_allocator.c'
   foreach file : [
@@ -149,7 +150,7 @@ if get_option('virgl_gl')
                            command: [find_program('python3'), '@INPUT0@', '@INPUT1@'],
                            depend_files: format_parser, capture: true)
 endif
-lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/ps5wl_render_server.c', 'core/gpud_threads.c', 'core/gpu_wire_trace.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
+lib = static_library('ps5wl-gpud', sources, gen, 'core/gpud.c', 'core/ps5wl_render_server.c', 'core/gpud_threads.c', 'core/gpu_wire_trace.c', 'core/venus_metrics.c', 'core/vulkan-loader.c', 'core/unix_listener.c', 'vtest/vtest.c', 'render/render.c', 'render/wire.c', include_directories: inc, dependencies: deps, install: true)
 gpud_dep = declare_dependency(link_with: lib, include_directories: include_directories('include'), dependencies: deps)
 install_headers('include/ps5wl_gpud.h', 'include/ps5wl_vulkan.h')
 pkg = import('pkgconfig')
@@ -177,12 +178,29 @@ if get_option('wire_replay')
              dependencies: gpud_dep, install: true)
 endif
 if not meson.is_cross_build()
+  test('venus-direct-policy', executable('venus-direct-policy-test', 'tests/venus-direct-policy.c',
+    override_options: ['b_ndebug=false'], include_directories: inc))
+  test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
+    'tests/venus-descriptor-pool.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']))
+  venus_object_table = executable('venus-object-table-test', 'tests/venus-object-table.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
+  test('venus-object-table', venus_object_table)
+  test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
+  if host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64'
+    test('venus-pc-profile', executable('venus-pc-profile-test', 'tests/venus-pc-profile.c',
+      dependencies: [threads, meson.get_compiler('c').find_library('dl')],
+      include_directories: inc, override_options: ['b_ndebug=false']))
+  endif
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
   if host_machine.system() == 'linux'
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
-      c_args: ['-D_POSIX_C_SOURCE=200809L'], include_directories: [inc, include_directories('vtest')], dependencies: threads))
+      c_args: ['-D_POSIX_C_SOURCE=200809L'], override_options: ['b_ndebug=false'],
+      include_directories: [inc, include_directories('vtest')], dependencies: threads))
   endif
-  listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c', include_directories: inc)
+  listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c',
+    override_options: ['b_ndebug=false'], include_directories: inc)
   test('unix-listener', listener_test)
   if host_machine.system() == 'linux'
     trace_test = executable('ps5-wire-trace-test', 'tests/ps5-wire-trace.c',
@@ -190,7 +208,8 @@ if not meson.is_cross_build()
     test('ps5-wire-trace', trace_test)
   endif
   executable('render-client', 'render/client.c', 'render/wire.c', include_directories: inc, dependencies: gpud_dep)
-  wire_test = executable('render-wire-test', 'render/wire-test.c', 'render/wire.c', include_directories: inc, dependencies: threads)
+  wire_test = executable('render-wire-test', 'render/wire-test.c', 'render/wire.c',
+    override_options: ['b_ndebug=false'], include_directories: inc, dependencies: threads)
   test('render-wire', wire_test)
 endif
 if get_option('inplace_test')

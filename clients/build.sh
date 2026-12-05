@@ -11,15 +11,17 @@ OUT="$ROOT/build/$MODE/clients"
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
 export PKG_CONFIG_PATH= PKG_CONFIG_SYSROOT_DIR=
 export PATH="$ROOT/build/host/sysroot/bin:$PATH"
-args=(--prefix="$PREFIX" --libdir=lib --buildtype=debugoptimized --wrap-mode=nodownload)
+args=(--prefix="$PREFIX" --libdir=lib --wrap-mode=nodownload)
 cross_signature=
 if [[ $MODE == ps5 ]]; then
+    args+=(--buildtype=release -Doptimization=2 -Db_ndebug=true)
     source "$ROOT/toolchain/env.sh"
     "$ROOT/cross/bootstrap-compat.sh"
     cross_signature=$(sha256sum "$ROOT/build/ps5/cross.ini" "$ROOT/build/ps5/native.ini" \
         "$ROOT/cross/compiler.sh" "$ROOT/build/ps5/runtime/libps5wl-fd-compat.a")
     args+=(--cross-file "$ROOT/build/ps5/cross.ini" --native-file "$ROOT/build/ps5/native.ini" --default-library=static)
 else
+    args+=(--buildtype=debugoptimized)
     export CC=clang CXX=clang++ AR=llvm-ar RANLIB=llvm-ranlib
     export LDFLAGS="-fuse-ld=lld -Wl,-rpath,$PREFIX/lib"
 fi

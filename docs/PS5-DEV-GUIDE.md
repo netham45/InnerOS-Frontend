@@ -46,6 +46,16 @@ The WSL2 Ubuntu host is only a launcher. **Nothing builds against host packages.
   sha256). Patches live under `deps/ps5/patches/<dep>/` (and `deps/mesa/`,
   `deps/llvm/`).
 
+The PS5 frontend uses `-O2 -DNDEBUG` without debug information for GPUD
+(including Venus, virgl and vrend), libepoxy, the session compositor, the
+native Mesa drivers and their Meson/CMake dependencies. Meson's `release`
+defaults to `-O3`, so the recipes explicitly select `-Doptimization=2`.
+Host sanitizer builds keep assertions; test targets that use assertions
+as checks keep them even in a release build. Verify production flags in
+`build/gpud/ps5/compile_commands.json`,
+`build/ps5/compositor-session/compile_commands.json` and
+`build/mesa/ps5/compile_commands.json`.
+
 Minimal payload template: `examples/hello/` (Makefile plus `main.c`). Build it
 with `make hello`; the Makefile re-enters `env/run` itself.
 
@@ -313,11 +323,31 @@ Evidence lands in `build/ps5/evidence/lkl/`.
   - a new device-PFN mapping class.
 - Memory for GPU-visible host memory: RADV imports `SHM_ANON` pages via
   `VK_EXT_external_memory_host` (proven coherent cross-process at 16 KiB,
-  8 MiB and 64 MiB). There's no dma-buf or opaque-fd export on PS5.
-- Per-context quota in the app is 128 MiB, at most 2 contexts, because of the
-  ~409 MiB flexible headroom.
+  8 MiB and 64 MiB). Native RADV also exports some CPU-visible allocations
+  as opaque SHM fds; it does not export Linux dma-bufs. Private Direct Venus
+  buffers do not get an fd.
 - Wayland: the compositor socket is `/system_tmp/wayland-0`, and clients use
   wl_shm.
+
+Build `ps5wl-venus-linear-alias` explicitly with `meson compile -C` on the
+configured standalone PS5 compositor build directory. Wrap it in the existing
+`ps5wl-launch-diag.elf` (`DIAGNOSTIC=<oracle ELF>`;
+`DIAGNOSTIC_VULKAN=<matching libvulkan.so.1>` bundles the ICD). With the bundle
+the wrapper stages and byte-checks it under `PS5WL_DATA_ROOT/diagnostic-vulkan`
+and logs the embedded SHA-256. It does not overwrite the installed ICD.
+Run with no guest running and the wrapper TCP 9586 and foreground oracle TCP
+9651 readers prearmed.
+The foreground body uses the standard app-manager exit path. It aliases one
+opaque SHM allocation across two native RADV devices and exchanges native
+`SYNC_FD` semaphores in both directions. Its final `PASS` requires GPU readback
+of alternating pixel patterns for BGRA8 and RGBA8 LINEAR at 1080p and 4K.
+The candidate oracle requires the matching mapping-refcount symbols. Its
+`single mapping` line means both Vulkan devices and the CPU borrower had
+the same VA, with no additional flexible charge. `last mapping reference`
+checks that the charge survived both Vulkan devices and the final release
+restored the bytes. For comparison, v0.1.41's baseline charged each new mmap
+8 MiB at 1080p or 32 MiB at 4K, before touching any page. This checks native
+backing and fences, not guest PRIME/DRI3.
 
 ## 9. Audio
 

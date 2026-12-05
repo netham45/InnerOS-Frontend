@@ -426,6 +426,33 @@ On PS5 this build also emits `gpud submit-trace` lines in the same window:
 
 Native sites include GLSL compile/link, `glDraw`, pinned-buffer `glFinish`, Zink flush/finish, CPU waits for driver submits and compiler/cache jobs, read/write maps, uploads/staging copies, and Zink's Vulkan queue submit, timeline/fence waits, queue-idle, map, flush and invalidate calls. Zink does not issue `vkDeviceWaitIdle` in this Mesa pin. The callback is scoped to the caller thread; work on separate queue/compile workers is visible through the caller's timed waits, not falsely attributed to whichever batch happens to run concurrently. Legacy explicit vtest staging PUSH/PULL is refused on PS5; actual Zink uploads are instrumented. The driver uses TSC only when a sink is attached; no allocations or per-command logging. Thread-local counters merge once per batch after dropping the renderer lock. `tests/gpud-submit-trace.c` checks both layers and bounded ranking.
 
+### Direct draw state (Superposition, v0.1.24 baseline)
+
+In two steady 15 s windows of the 1280×720 Low VirGL run, about 1.23M
+`DRAW_VBO` commands took 7.4 s of host wall time per window, including
+4.0 s inside GL draws. The remaining time includes renderer state setup,
+validation and instrumentation. Direct draws do not consume the indirect
+argument or draw-count buffers. Vrend now binds those only for indirect
+draws and clears the bindings after use, preserving indirect drawing without
+sending zero binds on the direct path.
+
+On the host, three focused GLES 3.1 compute→indirect draw cases passed
+before and after (arrays and two indexed variants). A paired 60k direct
+draws/batch, virpipe → gpud → Zink/lavapipe microbenchmark measured
+0.717 → 0.703 µs per draw (−2.0% median, 10 batches per variant;
+ranges overlap).
+
+On the PS5, frontend v0.1.25 with the fix and v0.1.24 without it used
+the same v0.1.53 kernel. The first patched attempt made no progress
+after `Benchmark running`; a retry with verified X11 focus rendered.
+In the matched 37 s interval, X Present copy completions were
+83.11/s before and 80.89/s after. Over two steady native windows
+per build, `DRAW_VBO` averaged 6.006 → 6.090 µs/draw and the
+remainder after subtracting nested `glDraw*` averaged
+2.725 → 2.708 µs/draw (−0.6%, overlapping windows).
+This did not demonstrate a PS5 throughput improvement; one run per
+build is insufficient to attribute the lower Present rate to the patch.
+
 ## PS5 GPU timeline (frontend v0.1.13 diagnostic)
 
 `PS5WL_GPU_TIMELINE=1` enables `--phase-hist`, the bounded virgl trace

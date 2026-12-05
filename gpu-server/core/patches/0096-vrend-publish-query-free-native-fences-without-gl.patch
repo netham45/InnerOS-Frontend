@@ -1,0 +1,166 @@
+Subject: [PATCH] vrend: publish query-free native fences without a GL owner
+
+The sync lane owns the native handle until the probe completes. Ready
+fences that do not depend on query publication need only the numeric
+connection generation and fence ID. Query-backed fences and later
+fences on those timelines remain on the GL poll path.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -184,6 +184,7 @@
+     */
+    struct vrend_context *ctx;
+    uint32_t flags;
++   uint32_t ctx_id;
+    uint64_t fence_id;
+    uint64_t query_through;
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+@@ -952,6 +953,7 @@
+    struct list_head waiting_query_list;
+    uint64_t query_sequence;
+    bool fence_poll_blocked;
++   bool fence_fast_blocked; /* fence_mutex; this scan has seen an older query fence */
+    struct list_head sync_link;
+    struct list_head sync_fences;
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+@@ -8005,9 +8007,10 @@
+    mtx_destroy(&vrend_state.poll_mutex);
+ }
+ 
+-static void free_fence_locked(struct vrend_fence *fence)
+-{
+-   list_del(&fence->fences);
++static void vrend_release_fence_sync(struct vrend_fence *fence)
++{
++   if (!fence->glsyncobj)
++      return;
+ #ifdef HAVE_EPOXY_EGL_H
+    if (fence->use_egl_fence) {
+       virgl_egl_fence_destroy(egl, fence->eglsyncobj);
+@@ -8016,6 +8019,13 @@
+    {
+       glDeleteSync(fence->glsyncobj);
+    }
++   fence->glsyncobj = NULL;
++}
++
++static void free_fence_locked(struct vrend_fence *fence)
++{
++   list_del(&fence->fences);
++   vrend_release_fence_sync(fence);
+    free(fence);
+ }
+ 
+@@ -8318,8 +8328,13 @@
+          vrend_state.fence_waiting = fence;
+          mtx_unlock(&vrend_state.fence_mutex);
+          const bool done = do_wait(fence, /* can_block */ false);
+-         if (done)
++         if (done) {
+             trace_native_fence(fence, ctx_id);
++            /* Unlike ctx0, guest fences don't export their native handle.
++             * The sync GL context owns deletion before readiness is visible. */
++            if (ctx_id)
++               vrend_release_fence_sync(fence);
++         }
+          mtx_lock(&vrend_state.fence_mutex);
+          vrend_state.fence_waiting = NULL;
+          ctx = fence->ctx;
+@@ -12442,9 +12457,10 @@
+       return ENOMEM;
+ 
+    fence->ctx = ctx;
++   fence->ctx_id = ctx->ctx_id;
+    fence->flags = flags;
+    fence->fence_id = fence_id;
+-   fence->query_through = ctx->query_sequence;
++   fence->query_through = ctx->waiting_queries ? ctx->query_sequence : 0;
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+    fence->test_delay = ctx->test_delay_next_fence;
+    fence->test_deadline_ns = 0;
+@@ -12527,6 +12543,45 @@
+ 
+    return false;
+ }
++
++#ifdef PS5WL_GPUD
++/* Sole poll consumer. Move only native-ready guest fences with no covered
++ * queries or earlier query-gated fence on their timeline. While fence_mutex
++ * is held, context destruction cannot free a context named by the queue.
++ * After unlock, the callback gets only IDs, not pointers into vrend. */
++bool vrend_poll_ready_guest_fences(void (*retire)(void *, uint32_t, uint32_t, uint64_t),
++                                  void *cookie)
++{
++   assert(vrend_state.sync_thread && !vrend_state.use_async_fence_cb);
++   struct list_head ready;
++   list_inithead(&ready);
++   vrend_flush_sync_wake();
++   mtx_lock(&vrend_state.fence_mutex);
++   list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
++      if (!fence->ctx)
++         continue;
++      if (!fence->ctx_id || fence->query_through || fence->ctx->fence_fast_blocked) {
++         fence->ctx->fence_fast_blocked = true;
++         continue;
++      }
++      assert(!fence->glsyncobj);
++      list_del(&fence->fences);
++      list_addtail(&fence->fences, &ready);
++   }
++   bool still_pending = !list_is_empty(&vrend_state.fence_list);
++   list_for_each_entry(struct vrend_fence, fence, &vrend_state.fence_list, fences) {
++      if (fence->ctx)
++         fence->ctx->fence_fast_blocked = false;
++   }
++   mtx_unlock(&vrend_state.fence_mutex);
++
++   list_for_each_entry_safe(struct vrend_fence, fence, &ready, fences) {
++      retire(cookie, fence->ctx_id, 0, fence->fence_id);
++      free(fence);
++   }
++   return still_pending;
++}
++#endif
+ 
+ void vrend_renderer_check_fences(void)
+ {
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -271,6 +271,10 @@
+ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name,
+                                            virgl_gl_context prepared);
+ virgl_gl_context vrend_prepare_guest_gl_context(const char *name);
++#ifdef PS5WL_GPUD
++bool vrend_poll_ready_guest_fences(void (*retire)(void *, uint32_t, uint32_t, uint64_t),
++                                  void *cookie);
++#endif
+ void vrend_destroy_context(struct vrend_context *ctx);
+ struct virgl_context *vrend_renderer_context_create(uint32_t handle,
+                                                     uint32_t nlen,
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -277,6 +277,11 @@
+ }
+ 
+ #ifdef PS5WL_GPUD
++bool virgl_renderer_poll_ready_guest_fences(void)
++{
++   return vrend_poll_ready_guest_fences(state.cbs->write_context_fence, state.cookie);
++}
++
+ virgl_renderer_gl_context virgl_renderer_prepare_guest_gl(const char *name)
+ {
+    if (!state.vrend_initialized || !state.winsys_initialized)
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -397,6 +397,10 @@
+                                                           const char *name);
+ 
+ #ifdef PS5WL_GPUD
++/* Sole poll consumer, without a current GL context. True if other ready
++ * entries still require the normal GL/query poll. */
++bool virgl_renderer_poll_ready_guest_fences(void);
++
+ /* Prepare on the owning client thread after EGL initialization. Publish
+  * under the registry lease; consumes prepared on success or failure. */
+ virgl_renderer_gl_context virgl_renderer_prepare_guest_gl(const char *name);

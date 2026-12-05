@@ -1,4 +1,4 @@
-Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, yet a Linux guest (Venus) can only reach a Wayland compositor through linux-dmabuf. Its "dma-bufs" are FreeBSD shared-memory objects (the blob of a guest GPU allocation, see docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11). wlr_linux_dmabuf_v1_create_host_memory() offers the global without a DRM node (main_device is only reported), accepts single-plane LINEAR buffers and reads them through the data pointer access that wl_shm buffers already use (the Vulkan renderer takes a dmabuf buffer as pixels unless the device can import DMA-BUF), calling a producer-idle callback before each read.
+Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, yet a Linux guest (Venus) can only reach a Wayland compositor through linux-dmabuf. Its "dma-bufs" are FreeBSD shared-memory objects (the blob of a guest GPU allocation, see docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11). wlr_linux_dmabuf_v1_create_host_memory_ready_v1() offers the global without a DRM node (main_device is only reported), accepts single-plane LINEAR buffers and reads them through the data pointer access that wl_shm buffers already use (the Vulkan renderer takes a dmabuf buffer as pixels unless the device can import DMA-BUF), parking a surface commit on an event FD if a host-memory buffer still has pending producer work.
 --- a/include/wlr/types/wlr_linux_dmabuf_v1.h
 +++ b/include/wlr/types/wlr_linux_dmabuf_v1.h
 @@ -18,6 +18,8 @@
@@ -26,13 +26,13 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  		bool (*check_dmabuf_callback)(struct wlr_dmabuf_attributes *attribs, void *data);
  		void *check_dmabuf_callback_data;
 +
-+		bool host_memory; // created by wlr_linux_dmabuf_v1_create_host_memory()
-+		int (*host_wait_callback)(int fd, void *data);
-+		void *host_wait_callback_data;
++		bool host_memory; // created by wlr_linux_dmabuf_v1_create_host_memory_ready_v1()
++		int (*host_arm_ready)(int fd, void **token, int *event_fd);
++		void (*host_cancel_ready)(void *token);
  	} WLR_PRIVATE;
  };
  
-@@ -87,6 +97,25 @@
+@@ -87,6 +97,27 @@
  	uint32_t version, struct wlr_renderer *renderer);
  
  /**
@@ -46,13 +46,15 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
 + * (format, DRM_FORMAT_MOD_LINEAR) the renderer can upload (its WLR_BUFFER_CAP_DATA_PTR
 + * texture formats).
 + *
-+ * wait_idle, if not NULL, is called with the plane's descriptor before every read of
-+ * the buffer's pages: it must return once the producer's GPU work on them is done
-+ * (0) or fail (negative), in which case the read fails.
++ * arm_ready snapshots a pending commit's plane before upload: 0 = ready, negative =
++ * refuse, 1 = wait for a byte of value 1 on event_fd. On abandonment or completion
++ * wlroots calls cancel_ready(token) and closes its event_fd. Both hooks may be NULL.
 + */
-+struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_host_memory(struct wl_display *display,
++struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_host_memory_ready_v1(struct wl_display *display,
 +	uint32_t version, dev_t main_device, const struct wlr_drm_format_set *formats,
-+	int (*wait_idle)(int fd, void *data), void *data);
++	int (*arm_ready)(int fd, void **token, int *event_fd), void (*cancel_ready)(void *token));
++
++bool wlr_linux_dmabuf_v1_arm_pending_host_memory(struct wlr_surface *surface);
 +
 +/**
   * Set the dmabuf import check callback
@@ -73,9 +75,10 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  			WLR_BUFFER_DATA_PTR_ACCESS_READ, &data, &format, &stride)) {
 --- a/types/wlr_linux_dmabuf_v1.c
 +++ b/types/wlr_linux_dmabuf_v1.c
-@@ -1,8 +1,10 @@
+@@ -1,8 +1,11 @@
  #include <assert.h>
  #include <drm_fourcc.h>
++#include <errno.h>
  #include <fcntl.h>
 +#include <inttypes.h>
  #include <stdlib.h>
@@ -84,7 +87,7 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  #include <unistd.h>
  #include <wlr/backend.h>
  #include <wlr/config.h>
-@@ -104,6 +106,10 @@
+@@ -104,6 +107,10 @@
  
  	wlr_buffer_finish(wlr_buffer);
  
@@ -95,7 +98,7 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  	if (buffer->resource != NULL) {
  		wl_resource_set_user_data(buffer->resource, NULL);
  	}
-@@ -119,9 +125,60 @@
+@@ -119,9 +126,143 @@
  	return true;
  }
  
@@ -131,13 +134,6 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
 +		buffer->host_map_size = map_size;
 +	}
 +
-+	if (linux_dmabuf->host_wait_callback != NULL &&
-+			linux_dmabuf->host_wait_callback(attribs->fd[0],
-+				linux_dmabuf->host_wait_callback_data) < 0) {
-+		wlr_log(WLR_ERROR, "waiting for the producer of a dmabuf failed");
-+		return false;
-+	}
-+
 +	*data = (char *)buffer->host_map + attribs->offset[0];
 +	*format = attribs->format;
 +	*stride = attribs->stride[0];
@@ -155,8 +151,98 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
 +	.end_data_ptr_access = buffer_end_data_ptr_access,
  };
  
++// The cached commit retains the plane; the event source retains the producer
++// snapshot. Only the event-loop thread can unlock the commit or cancel it.
++struct host_memory_wait {
++	struct wlr_surface *surface;
++	struct wl_event_source *event;
++	struct wl_listener destroy;
++	void *token;
++	void (*cancel)(void *token);
++	int fd;
++	uint32_t seq;
++};
++
++static void host_memory_wait_destroy(struct host_memory_wait *wait) {
++	if (wait->event) {
++		wl_event_source_remove(wait->event);
++	}
++	wl_list_remove(&wait->destroy.link);
++	wait->cancel(wait->token);
++	close(wait->fd);
++	free(wait);
++}
++
++static void host_memory_wait_surface_destroy(struct wl_listener *listener, void *data) {
++	(void)data;
++	struct host_memory_wait *wait = wl_container_of(listener, wait, destroy);
++	host_memory_wait_destroy(wait);
++}
++
++static int host_memory_wait_ready(int fd, uint32_t mask, void *data) {
++	(void)mask;
++	struct host_memory_wait *wait = data;
++	char byte;
++	ssize_t n;
++	do {
++		n = read(fd, &byte, 1);
++	} while (n < 0 && errno == EINTR);
++	if (n != 1 || byte != 1) {
++		struct wl_client *client = wl_resource_get_client(wait->surface->resource);
++		host_memory_wait_destroy(wait);
++		// Do not unlock an unproven commit, even on producer loss.
++		wl_client_post_implementation_error(client, "host-memory buffer producer lost");
++		return 0;
++	}
++	struct wlr_surface *surface = wait->surface;
++	uint32_t seq = wait->seq;
++	host_memory_wait_destroy(wait);
++	wlr_surface_unlock_cached(surface, seq);
++	return 0;
++}
++
++bool wlr_linux_dmabuf_v1_arm_pending_host_memory(struct wlr_surface *surface) {
++	struct wlr_buffer *base = surface->pending.buffer;
++	if (!(surface->pending.committed & WLR_SURFACE_STATE_BUFFER) ||
++			base == NULL || base->impl != &buffer_impl) {
++		return true;
++	}
++	struct wlr_dmabuf_v1_buffer *buffer = dmabuf_v1_buffer_from_buffer(base);
++	struct wlr_linux_dmabuf_v1 *dmabuf = buffer->linux_dmabuf;
++	if (dmabuf == NULL || !dmabuf->host_arm_ready) {
++		return true;
++	}
++	void *token;
++	int fd;
++	int rc = dmabuf->host_arm_ready(buffer->attributes.fd[0], &token, &fd);
++	if (rc <= 0) {
++		return rc == 0;
++	}
++	struct host_memory_wait *wait = calloc(1, sizeof(*wait));
++	if (!wait) {
++		dmabuf->host_cancel_ready(token);
++		close(fd);
++		return false;
++	}
++	wait->surface = surface;
++	wait->cancel = dmabuf->host_cancel_ready;
++	wait->token = token;
++	wait->fd = fd;
++	wait->destroy.notify = host_memory_wait_surface_destroy;
++	wl_signal_add(&surface->events.destroy, &wait->destroy);
++	struct wl_client *client = wl_resource_get_client(surface->resource);
++	struct wl_event_loop *loop = wl_display_get_event_loop(wl_client_get_display(client));
++	wait->event = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, host_memory_wait_ready, wait);
++	if (!wait->event) {
++		host_memory_wait_destroy(wait);
++		return false;
++	}
++	wait->seq = wlr_surface_lock_pending(surface);
++	return true;
++}
++
  static void buffer_handle_release(struct wl_listener *listener, void *data) {
-@@ -367,6 +424,7 @@
+@@ -367,6 +508,7 @@
  		&wl_buffer_impl, buffer, buffer_handle_resource_destroy);
  
  	buffer->attributes = attribs;
@@ -164,7 +250,7 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  
  	buffer->release.notify = buffer_handle_release;
  	wl_signal_add(&buffer->base.events.release, &buffer->release);
-@@ -885,20 +943,22 @@
+@@ -885,20 +1027,22 @@
  }
  
  static bool set_default_feedback(struct wlr_linux_dmabuf_v1 *linux_dmabuf,
@@ -190,7 +276,7 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  		const char *name = device->nodes[DRM_NODE_RENDER];
  		main_device_fd = open(name, O_RDWR | O_CLOEXEC);
  		drmFreeDevice(&device);
-@@ -948,8 +1008,9 @@
+@@ -948,8 +1092,9 @@
  	return false;
  }
  
@@ -202,7 +288,7 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  	assert(version <= LINUX_DMABUF_VERSION);
  
  	struct wlr_linux_dmabuf_v1 *linux_dmabuf = calloc(1, sizeof(*linux_dmabuf));
-@@ -970,7 +1031,8 @@
+@@ -970,7 +1115,8 @@
  		goto error_linux_dmabuf;
  	}
  
@@ -212,7 +298,7 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  		goto error_global;
  	}
  
-@@ -991,6 +1053,62 @@
+@@ -991,6 +1137,65 @@
  	return NULL;
  }
  
@@ -241,9 +327,12 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
 +	return true;
 +}
 +
-+struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_host_memory(struct wl_display *display,
++struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_host_memory_ready_v1(struct wl_display *display,
 +		uint32_t version, dev_t main_device, const struct wlr_drm_format_set *formats,
-+		int (*wait_idle)(int fd, void *data), void *data) {
++		int (*arm_ready)(int fd, void **token, int *event_fd), void (*cancel_ready)(void *token)) {
++	if ((arm_ready == NULL) != (cancel_ready == NULL)) {
++		return NULL;
++	}
 +	struct wlr_linux_dmabuf_feedback_v1 feedback = { .main_device = main_device };
 +	struct wlr_linux_dmabuf_feedback_v1_tranche *tranche =
 +		wlr_linux_dmabuf_feedback_add_tranche(&feedback);
@@ -265,8 +354,8 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
 +	if (linux_dmabuf == NULL) {
 +		return NULL;
 +	}
-+	linux_dmabuf->host_wait_callback = wait_idle;
-+	linux_dmabuf->host_wait_callback_data = data;
++	linux_dmabuf->host_arm_ready = arm_ready;
++	linux_dmabuf->host_cancel_ready = cancel_ready;
 +	wlr_linux_dmabuf_v1_set_check_dmabuf_callback(linux_dmabuf,
 +		check_host_memory_dmabuf, linux_dmabuf);
 +	return linux_dmabuf;
@@ -275,3 +364,24 @@ Rationale: ps5wl has no DRM device and RADV on the PS5 has no DMA-BUF import, ye
  struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_with_renderer(struct wl_display *display,
  		uint32_t version, struct wlr_renderer *renderer) {
  	const struct wlr_linux_dmabuf_feedback_v1_init_options options = {
+--- a/types/wlr_compositor.c
++++ b/types/wlr_compositor.c
+@@ -5,6 +5,7 @@
+ #include <wlr/render/interface.h>
+ #include <wlr/types/wlr_buffer.h>
+ #include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_linux_dmabuf_v1.h>
+ #include <wlr/types/wlr_subcompositor.h>
+ #include <wlr/types/wlr_output.h>
+ #include <wlr/util/log.h>
+@@ -586,6 +587,10 @@
+ 
+ 	wl_signal_emit_mutable(&surface->events.client_commit, NULL);
+ 
++	if (!surface->pending_rejected && !wlr_linux_dmabuf_v1_arm_pending_host_memory(surface)) {
++		wl_client_post_implementation_error(client, "cannot arm host-memory buffer producer");
++		surface->pending_rejected = true;
++	}
+ 	surface->handling_commit = false;
+ 	if (surface->pending_rejected) {
+ 		return;

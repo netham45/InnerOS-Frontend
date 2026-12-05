@@ -1,0 +1,52 @@
+vkr: also export unbound memory as opaque SHM under the existing admission
+policy. Common WSI uses an unbound DMA_BUF allocation to test whether the
+guest kernel can install sync-file fences; it does not create an image.
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -272,23 +272,34 @@
+    if (shareable_linear) {
+       const VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
+          alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+-      if (export_info->handleTypes != VKR_LINEAR_HANDLE || !dedicated || !dedicated->image ||
+-          dedicated->buffer || res_info ||
+-          !vkr_image_from_handle(dedicated->image)->shareable_linear ||
+-          !(physical_dev->linear_memory_types & (UINT32_C(1) << mem_type_index))) {
++      const VkMemoryAllocateFlagsInfo *flags = vkr_find_struct(
++         alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
++      if (export_info->handleTypes != VKR_LINEAR_HANDLE || res_info ||
++          (dedicated && dedicated->buffer) ||
++          (flags && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) ||
++          vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO)) {
+          if (local_import_info.fd >= 0)
+             close(local_import_info.fd);
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          return;
+       }
+-      VkMemoryRequirements req;
+-      struct vkr_image *image = vkr_image_from_handle(dedicated->image);
+-      dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device, image->base.handle.image, &req);
+-      if (alloc_info->allocationSize != req.size ||
+-          !(req.memoryTypeBits & (UINT32_C(1) << mem_type_index))) {
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         return;
++      if (dedicated && dedicated->image) {
++         VkMemoryRequirements req;
++         struct vkr_image *image = vkr_image_from_handle(dedicated->image);
++         if (!image->shareable_linear ||
++             !(physical_dev->linear_memory_types & (UINT32_C(1) << mem_type_index))) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device, image->base.handle.image, &req);
++         if (alloc_info->allocationSize != req.size ||
++             !(req.memoryTypeBits & (UINT32_C(1) << mem_type_index))) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
+       }
++      /* An unbound external allocation is valid too. In particular the
++       * stock WSI sync-file capability check uses one with memory type 0. */
+       export_info->handleTypes = VKR_LINEAR_NATIVE_HANDLE;
+    }
+ 

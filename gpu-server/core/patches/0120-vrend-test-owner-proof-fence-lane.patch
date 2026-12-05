@@ -1,0 +1,12 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -12708,7 +12708,8 @@
+       if (vrend_exclusive_native && vrend_exclusive_native())
+          owner = vrend_owned_gl_begin(ctx);
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+-      if (owner && !strcmp(ctx->debug_name, "slow-native-fence-submit")) {
++      if (owner && (!strcmp(ctx->debug_name, "slow-native-fence-submit") ||
++                    !strcmp(ctx->debug_name, "slow-native-proof-fence"))) {
+          const struct timespec delay = { .tv_sec = 2 };
+          virgl_warn("synthetic guest native fence submit begin\n");
+          thrd_sleep(&delay, NULL);

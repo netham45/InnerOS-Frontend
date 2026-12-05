@@ -1,0 +1,332 @@
+Subject: [PATCH] vrend: create the native guest context before registry publication
+
+The only shared input for allocation is the EGL display and its live
+share root. No other worker sees the resulting context until the
+connection initializes its tables and publishes its renderer handle.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1032,6 +1032,8 @@
+ 
+ 
+ static int get_glsl_version(void);
++static bool vrend_init_sub_ctx(struct vrend_context *ctx, int sub_ctx_id,
++                               virgl_gl_context prepared);
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause);
+ static void vrend_update_viewport_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_scissor_state(struct vrend_sub_context *sub_ctx);
+@@ -8699,7 +8701,7 @@
+    atomic_store(&vrend_state.has_waiting_queries, false);
+ 
+    /* create 0 context */
+-   vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST");
++   vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST", NULL);
+    if (!vrend_state.ctx0) {
+       virgl_error("Unable to create %s vrend context\n",
+                   flags & VREND_USE_GLES ? "GLES" : "OpenGL");
+@@ -8959,13 +8961,17 @@
+       vrend_clicbs->make_current(cur->sub->gl_context);
+ }
+ 
+-struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name)
++struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name,
++                                           virgl_gl_context prepared)
+ {
+ 
+    struct vrend_context *grctx = CALLOC_STRUCT(vrend_context);
+ 
+-   if (!grctx)
++   if (!grctx) {
++      if (prepared)
++         vrend_clicbs->destroy_gl_context(prepared);
+       return NULL;
++   }
+ 
+    if (nlen && debug_name) {
+       strncpy(grctx->debug_name, debug_name,
+@@ -9018,7 +9024,23 @@
+    grctx->shader_cfg.has_vs_layer = has_feature(feat_vs_layer_viewport);
+    grctx->shader_cfg.has_vs_viewport_index = has_feature(feat_vs_viewport_index);
+ 
+-   vrend_renderer_create_sub_ctx(grctx, 0);
++   if (!grctx->res_hash) {
++      if (prepared)
++         vrend_clicbs->destroy_gl_context(prepared);
++#ifdef ENABLE_VIDEO
++      vrend_video_destroy_context(grctx->video);
++#endif
++      free(grctx);
++      return NULL;
++   }
++   if (!vrend_init_sub_ctx(grctx, 0, prepared)) {
++      vrend_ctx_resource_fini_table(grctx->res_hash);
++#ifdef ENABLE_VIDEO
++      vrend_video_destroy_context(grctx->video);
++#endif
++      free(grctx);
++      return NULL;
++   }
+    vrend_renderer_set_sub_ctx(grctx, 0);
+ 
+    int glver = get_glsl_version();
+@@ -14300,28 +14322,57 @@
+    }
+ }
+ 
+-void vrend_renderer_create_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
+-{
+-   struct virgl_gl_ctx_param ctx_params;
+-   GLuint i;
+-
++static virgl_gl_context vrend_create_sub_gl_context(bool shared)
++{
++   struct virgl_gl_ctx_param params = {
++      .shared = shared,
++      .major_ver = vrend_state.gl_major_ver,
++      .minor_ver = vrend_state.gl_minor_ver,
++      .compat_ctx = !vrend_state.use_core_profile && !vrend_state.use_gles,
++   };
++   return vrend_clicbs->create_gl_context(0, &params);
++}
++
++virgl_gl_context vrend_prepare_guest_gl_context(UNUSED const char *name)
++{
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (!strcmp(name, "slow-native-context-create")) {
++      const struct timespec delay = {.tv_sec = 2};
++      virgl_warn("synthetic guest GL context create begin\n");
++      thrd_sleep(&delay, NULL);
++   }
++#endif
++   return vrend_create_sub_gl_context(true);
++}
++
++static bool vrend_init_sub_ctx(struct vrend_context *ctx, int sub_ctx_id,
++                               virgl_gl_context prepared)
++{
+    list_for_each_entry(struct vrend_sub_context, sub, &ctx->sub_ctxs, head) {
+       if (sub->sub_ctx_id == sub_ctx_id) {
+-         return;
++         assert(!prepared);
++         return true;
+       }
+    }
+ 
+    struct vrend_sub_context *sub = CALLOC_STRUCT(vrend_sub_context);
+-   if (!sub)
+-      return;
+-
+-   ctx_params.shared = (ctx->ctx_id == 0 && sub_ctx_id == 0) ? false : true;
+-   ctx_params.major_ver = vrend_state.gl_major_ver;
+-   ctx_params.minor_ver = vrend_state.gl_minor_ver;
+-   ctx_params.compat_ctx = !vrend_state.use_core_profile && !vrend_state.use_gles;
+-   sub->gl_context = vrend_clicbs->create_gl_context(0, &ctx_params);
++   if (!sub) {
++      if (prepared)
++         vrend_clicbs->destroy_gl_context(prepared);
++      return false;
++   }
++
++   sub->gl_context = prepared ? prepared : vrend_create_sub_gl_context(ctx->ctx_id || sub_ctx_id);
++   if (!sub->gl_context) {
++      free(sub);
++      return false;
++   }
+    sub->parent = ctx;
+-   vrend_clicbs->make_current(sub->gl_context);
++   if (vrend_clicbs->make_current(sub->gl_context)) {
++      vrend_clicbs->destroy_gl_context(sub->gl_context);
++      free(sub);
++      return false;
++   }
+ 
+    /* enable if vrend_renderer_init function has done it as well */
+    if (has_feature(feat_debug_cb)) {
+@@ -14333,7 +14384,7 @@
+    sub->sub_ctx_id = sub_ctx_id;
+ 
+    /* initialize the depth far_val to 1 */
+-   for (i = 0; i < PIPE_MAX_VIEWPORTS; i++) {
++   for (unsigned i = 0; i < PIPE_MAX_VIEWPORTS; i++) {
+       sub->vps[i].far_val = 1.0;
+    }
+ 
+@@ -14366,6 +14417,12 @@
+       ctx->sub0 = sub;
+ 
+    vrend_set_tweak_from_env(&ctx->sub->tweaks);
++   return true;
++}
++
++void vrend_renderer_create_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
++{
++   vrend_init_sub_ctx(ctx, sub_ctx_id, NULL);
+ }
+ 
+ unsigned vrend_context_has_debug_flag(const struct vrend_context *ctx, enum virgl_debug_flags flag)
+@@ -14423,7 +14480,7 @@
+ 
+    vrend_destroy_context(vrend_state.ctx0);
+ 
+-   vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST");
++   vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST", NULL);
+ 
+    if (vrend_state.use_async_fence_cb)
+       vrend_renderer_use_threaded_sync();
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -268,11 +268,14 @@
+                                  uint32_t nr_cbufs, uint32_t surf_handle[PIPE_MAX_COLOR_BUFS],
+                                  uint32_t zsurf_handle);
+ 
+-struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name);
++struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *debug_name,
++                                           virgl_gl_context prepared);
++virgl_gl_context vrend_prepare_guest_gl_context(const char *name);
+ void vrend_destroy_context(struct vrend_context *ctx);
+ struct virgl_context *vrend_renderer_context_create(uint32_t handle,
+                                                     uint32_t nlen,
+-                                                    const char *name);
++                                                    const char *name,
++                                                    virgl_gl_context prepared);
+ 
+ struct vrend_renderer_resource_create_args {
+    enum pipe_texture_target target;
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -211,6 +211,19 @@
+                                   fence_id);
+ }
+ 
++static int virgl_context_publish(struct virgl_context *ctx, uint32_t ctx_id, uint32_t capset_id)
++{
++   ctx->ctx_id = ctx_id;
++   ctx->in_fence_fd = -1;
++   ctx->capset_id = capset_id;
++   ctx->fence_retire = per_context_fence_retire;
++
++   int ret = virgl_context_add(ctx);
++   if (ret)
++      ctx->destroy(ctx);
++   return ret;
++}
++
+ int virgl_renderer_context_create_with_flags(uint32_t ctx_id,
+                                              uint32_t ctx_flags,
+                                              uint32_t nlen,
+@@ -218,7 +231,6 @@
+ {
+    uint32_t capset_id = ctx_flags & VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK;
+    struct virgl_context *ctx;
+-   int ret;
+ 
+    TRACE_FUNC();
+ 
+@@ -240,7 +252,7 @@
+    case VIRTGPU_DRM_CAPSET_VIRGL2:
+       if (!state.vrend_initialized)
+          return EINVAL;
+-      ctx = vrend_renderer_context_create(ctx_id, nlen, name);
++      ctx = vrend_renderer_context_create(ctx_id, nlen, name, NULL);
+       break;
+ #ifndef PS5WL_GPUD
+    case VIRTGPU_DRM_CAPSET_VENUS:
+@@ -261,19 +273,33 @@
+    if (!ctx)
+       return ENOMEM;
+ 
+-   ctx->ctx_id = ctx_id;
+-   ctx->in_fence_fd = -1;
+-   ctx->capset_id = capset_id;
+-   ctx->fence_retire = per_context_fence_retire;
+-
+-   ret = virgl_context_add(ctx);
+-   if (ret) {
+-      ctx->destroy(ctx);
+-      return ret;
+-   }
+-
+-   return 0;
+-}
++   return virgl_context_publish(ctx, ctx_id, capset_id);
++}
++
++#ifdef PS5WL_GPUD
++virgl_renderer_gl_context virgl_renderer_prepare_guest_gl(const char *name)
++{
++   if (!state.vrend_initialized || !state.winsys_initialized)
++      return NULL;
++   return vrend_prepare_guest_gl_context(name);
++}
++
++int virgl_renderer_publish_guest_gl(uint32_t id, uint32_t capset, uint32_t nlen,
++                                    const char *name, virgl_renderer_gl_context prepared)
++{
++   if (!prepared)
++      return ENOMEM;
++   if (!id || (capset != VIRTGPU_DRM_CAPSET_VIRGL && capset != VIRTGPU_DRM_CAPSET_VIRGL2) ||
++       virgl_context_lookup(id)) {
++      vrend_winsys_destroy_context(prepared);
++      return EINVAL;
++   }
++   /* The caller owns registry publication and renderer lifecycle. The
++    * prepared native context has not been bound or published elsewhere. */
++   struct virgl_context *ctx = vrend_renderer_context_create(id, nlen, name, prepared);
++   return ctx ? virgl_context_publish(ctx, id, capset) : ENOMEM;
++}
++#endif
+ 
+ int virgl_renderer_context_create(uint32_t handle, uint32_t nlen, const char *name)
+ {
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -396,6 +396,14 @@
+                                                           uint32_t nlen,
+                                                           const char *name);
+ 
++#ifdef PS5WL_GPUD
++/* Prepare on the owning client thread after EGL initialization. Publish
++ * under the registry lease; consumes prepared on success or failure. */
++virgl_renderer_gl_context virgl_renderer_prepare_guest_gl(const char *name);
++int virgl_renderer_publish_guest_gl(uint32_t id, uint32_t capset, uint32_t nlen,
++                                    const char *name, virgl_renderer_gl_context prepared);
++#endif
++
+ #define VIRGL_RENDERER_BLOB_MEM_GUEST             0x0001
+ #define VIRGL_RENDERER_BLOB_MEM_HOST3D            0x0002
+ #define VIRGL_RENDERER_BLOB_MEM_HOST3D_GUEST      0x0003
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -1664,21 +1664,19 @@
+ 
+ struct virgl_context *vrend_renderer_context_create(uint32_t handle,
+                                                     uint32_t nlen,
+-                                                    const char *debug_name)
+-{
+-   struct vrend_decode_ctx *dctx;
+-
+-   dctx = malloc(sizeof(struct vrend_decode_ctx));
+-   if (!dctx)
++                                                    const char *debug_name,
++                                                    virgl_gl_context prepared)
++{
++   struct vrend_context *grctx = vrend_create_context(handle, nlen, debug_name, prepared);
++   if (!grctx)
+       return NULL;
+-
++   struct vrend_decode_ctx *dctx = malloc(sizeof(*dctx));
++   if (!dctx) {
++      vrend_destroy_context(grctx);
++      return NULL;
++   }
+    vrend_decode_ctx_init_base(dctx, handle);
+-
+-   dctx->grctx = vrend_create_context(handle, nlen, debug_name);
+-   if (!dctx->grctx) {
+-      free(dctx);
+-      return NULL;
+-   }
++   dctx->grctx = grctx;
+ 
+    vrend_renderer_set_fence_retire(dctx->grctx,
+                                    vrend_decode_ctx_fence_retire,

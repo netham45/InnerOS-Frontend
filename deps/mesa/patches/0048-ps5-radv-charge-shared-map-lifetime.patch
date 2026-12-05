@@ -1,0 +1,78 @@
+Keep the admission charge alive while either Vulkan or VirGL holds the
+shared native mapping. Only admitted mappings are borrowed by VirGL, so
+enabling the Venus LINEAR path does not change legacy textures.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -227,6 +227,8 @@
+    dev_t device;
+    ino_t inode;
+    unsigned refs;
++   uint64_t charge;
++   void (*release_charge)(uint64_t);
+ };
+ 
+ static simple_mtx_t radv_ps5_shm_lock = SIMPLE_MTX_INITIALIZER;
+@@ -359,6 +361,8 @@
+    map->device = st.st_dev;
+    map->inode = st.st_ino;
+    map->refs = 1;
++   map->charge = 0;
++   map->release_charge = NULL;
+    map->link = radv_ps5_shm_bucket(&st);
+    map->next = *map->link;
+    if (map->next)
+@@ -410,6 +414,8 @@
+       fprintf(stderr, "radv/ps5: shared memory unmap failed: %s\n", strerror(errno));
+    close(map->memory.shm_fd);
+    simple_mtx_unlock(&radv_ps5_shm_lock);
++   if (map->release_charge)
++      map->release_charge(map->charge);
+    free(map);
+ }
+ 
+@@ -420,6 +426,25 @@
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+ 
++/* The producer's allocation owns a reserve until the first blob export.
++ * After that, releasing the final mapped reference settles the reserve. */
++__attribute__((visibility("default"))) bool
++ps5wl_radv_shared_map_charge(int fd, uint64_t size, void (*release)(uint64_t))
++{
++   struct stat st;
++   if (!size || !release || !radv_ps5_shm_info(fd, &st) || size > (uint64_t)st.st_size)
++      return false;
++   simple_mtx_lock(&radv_ps5_shm_lock);
++   struct radv_ps5_shm_map *map = radv_ps5_shm_find(&st);
++   const bool found = map && !map->release_charge && map->memory.bytes == (uint64_t)st.st_size;
++   if (found) {
++      map->charge = size;
++      map->release_charge = release;
++   }
++   simple_mtx_unlock(&radv_ps5_shm_lock);
++   return found;
++}
++
+ /* Native vrend can borrow an already-mapped range, never create one. The
+  * descriptor and view may have different lifetimes; retain the map itself. */
+ __attribute__((visibility("default"))) void *
+@@ -430,7 +455,7 @@
+       return NULL;
+    simple_mtx_lock(&radv_ps5_shm_lock);
+    struct radv_ps5_shm_map *map = radv_ps5_shm_find(&st);
+-   if (map && map->memory.bytes == (uint64_t)st.st_size) {
++   if (map && map->release_charge && map->memory.bytes == (uint64_t)st.st_size) {
+       map->refs++;
+       *address = map->memory.cpu;
+    } else {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -89,6 +89,7 @@
+  * On success the caller releases the returned hold, not the address. */
+ void *ps5wl_radv_shared_map_retain(int fd, uint64_t size, const void **address);
+ void ps5wl_radv_shared_map_release(void *hold);
++bool ps5wl_radv_shared_map_charge(int fd, uint64_t size, void (*release)(uint64_t));
+ /* Memory for capture and replay. A capture outside the window goes at the
+  * top of the device-memory region, away from everything else; a replay goes
+  * at replay_va exactly or not at all (in the window, where the kernel places

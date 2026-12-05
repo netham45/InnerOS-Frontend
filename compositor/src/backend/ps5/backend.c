@@ -54,6 +54,17 @@
 #define MEMORY_SIZE (BUFFER_COUNT * BUFFER_BYTES)
 _Static_assert(PS5_TILE_EXTENT(WIDTH, HEIGHT) == 8912896, "SDL exact 1080p tile extent");
 _Static_assert(BUFFER_BYTES == 10485760, "scanout rounded to 2 MiB boundary");
+/* One dispatch-thread flight recorder for the output; no GPU readback, locks,
+ * allocations or per-frame logging. The sampled pixels are VideoOut's already
+ * CPU-mapped scanout, not a claim that every guest image was correct. */
+#define FLIGHT_FRAMES 256
+enum flight_kind { FLIGHT_COMMIT, FLIGHT_RENDER, FLIGHT_FLIP, FLIGHT_IDLE };
+struct flight_frame {
+ uint64_t when_ns, point, hash, flip;
+ uint32_t commit, index;
+ uint8_t kind, ok;
+};
+
 struct ps5_render_buffer {
  struct wlr_buffer base;
  struct ps5_backend *backend;
@@ -102,6 +113,15 @@ struct ps5_backend {
  atomic_bool stopping;
  unsigned next, pending_index, displayed, commit_seq;
  uint64_t flips, composites;
+ struct flight_frame flight[FLIGHT_FRAMES];
+ uint64_t flight_head, flight_point, flight_baseline_hash;
+ uint32_t flight_baseline_commit, flight_baseline_index;
+ unsigned flight_follow;
+ bool flight_baseline, flight_reported;
+ uint32_t flight_samples[3][64];
+ uint64_t flight_last_impulse_flip;
+
+
 #if PS5WL_PROFILE
  uint64_t profile_prev_flip_ns, profile_prev_scene_ns, profile_window_ns;
  struct ps5wl_profile_stats profile_flips, profile_scenes, profile_input;
@@ -242,6 +262,86 @@ static void flip_submitted(struct ps5_backend *b, int idle) {
  (void)b; (void)idle;
 #endif
 }
+
+static void flight_line(const struct flight_frame *f) {
+ static const char *const names[] = {"commit", "render", "flip", "idle"};
+ ps5log("gpu-flight t=%llu kind=%s commit=%u flip=%llu index=%u point=%llu hash=%016llx ok=%u",
+  (unsigned long long)f->when_ns, names[f->kind], f->commit,
+  (unsigned long long)f->flip, f->index, (unsigned long long)f->point,
+  (unsigned long long)f->hash, f->ok);
+}
+
+static void flight_record(struct ps5_backend *b, enum flight_kind kind, uint64_t when_ns,
+                          uint32_t index, uint64_t hash, bool ok) {
+ struct flight_frame *f = &b->flight[b->flight_head++ % FLIGHT_FRAMES];
+ *f = (struct flight_frame){when_ns, b->flight_point, hash, b->flips,
+                            b->commit_seq, index, kind, ok};
+ if (b->flight_follow) {
+  flight_line(f);
+  --b->flight_follow;
+ }
+}
+
+static void flight_dump(struct ps5_backend *b, const char *reason) {
+ const uint64_t first = b->flight_head > FLIGHT_FRAMES ? b->flight_head - FLIGHT_FRAMES : 0;
+ ps5log("gpu-flight anomaly=%s records=%llu follow=32", reason,
+  (unsigned long long)(b->flight_head - first));
+ for (uint64_t i = first; i < b->flight_head; i++)
+  flight_line(&b->flight[i % FLIGHT_FRAMES]);
+ b->flight_follow = 32;
+}
+
+/* An idle flip sends the same immutable output buffer again. A different CPU
+ * view of 64 sites without an intervening output commit is an anomaly;
+ * changing guest content is outside this detector's contract. The GPU may
+ * write without a C store, so each sample needs a volatile physical load. */
+static uint64_t flight_hash(struct ps5_backend *b, uint32_t *samples) {
+ const volatile uint32_t *pixels = b->buffers[b->displayed].data;
+ uint64_t hash = UINT64_C(1469598103934665603);
+ for (unsigned y = 0; y < 8; y++)
+  for (unsigned x = 0; x < 8; x++) {
+   const unsigned px = 120 + x * 240, py = 110 + y * 120;
+   const uint32_t pixel = pixels[(py / 128) * (128 * WIDTH) + (b->xoff[px] ^ b->yoff[py % 128])];
+   if (samples) samples[y * 8 + x] = pixel;
+   hash ^= pixel;
+   hash *= UINT64_C(1099511628211);
+  }
+ return hash;
+}
+
+/* One-frame speckle is a large impulse against two near-identical neighbours,
+ * unlike scene motion. This is a diagnostic trigger, not a proof of cause. */
+static unsigned flight_rgb_distance(uint32_t a, uint32_t b) {
+ unsigned distance = 0;
+ for (unsigned channel = 0; channel < 3; channel++) {
+  const unsigned shift = channel * 8, x = (a >> shift) & 255, y = (b >> shift) & 255;
+  const unsigned delta = x > y ? x - y : y - x;
+  if (delta > distance) distance = delta;
+ }
+ return distance;
+}
+
+static void flight_check_impulse(struct ps5_backend *b) {
+ if (b->flips < 3 || (b->flight_last_impulse_flip &&
+     b->flips - b->flight_last_impulse_flip < 128)) return;
+ const uint32_t *a = b->flight_samples[(b->flips - 2) % 3];
+ const uint32_t *middle = b->flight_samples[(b->flips - 1) % 3];
+ const uint32_t *c = b->flight_samples[b->flips % 3];
+ unsigned stable = 0, impulse = 0;
+ for (unsigned i = 0; i < 64; i++) {
+  if (flight_rgb_distance(a[i], c[i]) >= 16) continue;
+  stable++;
+  if (flight_rgb_distance(a[i], middle[i]) > 60 &&
+      flight_rgb_distance(middle[i], c[i]) > 60) impulse++;
+ }
+ if (stable >= 16 && impulse >= 8) {
+  b->flight_last_impulse_flip = b->flips;
+  ps5log("gpu-flight impulse changed=%u stable=%u middle_flip=%llu", impulse,
+   stable, (unsigned long long)(b->flips - 1));
+  flight_dump(b, "transient-scanout-impulse");
+ }
+}
+
 static bool output_commit(struct wlr_output *output, const struct wlr_output_state *s) {
  PS5_SAFETY_MARK_CALLBACK("videoout_output_commit");
  struct ps5_backend *b = from_output(output);
@@ -259,6 +359,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
    * is free, frame callbacks go out). Holding the buffer through the flip keeps the on-screen image immutable. */
   const uint64_t point = b->renderer && b->render_wait && wlr_renderer_is_vk(b->renderer) ?
    wlr_vk_renderer_host_submit_point(b->renderer) : 0;
+  b->flight_point = point;
+
   struct wlr_buffer *locked = wlr_buffer_lock(s->buffer);
   if (point) {
    if (!ps5_render_wait_submit(b->render_wait, output->commit_seq + 1, point)) {
@@ -276,6 +378,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   b->pending_index = buffer->index; b->pending = true;
   b->commit_seq = output->commit_seq + 1;
   PDISP_BACKEND_COMMIT(b->commit_seq);
+  flight_record(b, FLIGHT_COMMIT, mono_ns(), buffer->index, 0, true);
+
   if (++b->composites == 1 || b->composites % (60 * 15) == 0)
    ps5log("vulkan composed buffer count=%llu index=%u no_cpu_tile_copy=1",
     (unsigned long long)b->composites, buffer->index);
@@ -321,6 +425,9 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  b->next = (b->next + 1) % BUFFER_COUNT;
  b->pending = true;
  b->commit_seq = output->commit_seq + 1;
+ b->flight_point = 0;
+ flight_record(b, FLIGHT_COMMIT, mono_ns(), b->pending_index, 0, true);
+
  PDISP_BACKEND_COMMIT(b->commit_seq);
  b->done_outstanding = b->render_wait != NULL; b->done_seq = b->commit_seq;
  if (b->render_wait) ps5_render_wait_post(b->render_wait, b->commit_seq); /* the CPU copy above is the render */
@@ -384,6 +491,15 @@ static int idle_flip(void *data) {
   int rc = sceVideoOutSubmitFlip(b->video, b->displayed, 1, b->flips + 1);
   b->pending_index = b->displayed;
   if (rc == 0) {
+   const uint64_t hash = flight_hash(b, NULL);
+   flight_record(b, FLIGHT_IDLE, mono_ns(), b->displayed, hash, true);
+   if (b->flight_baseline && !b->flight_reported &&
+       b->flight_baseline_commit == b->commit_seq &&
+       b->flight_baseline_index == b->displayed && hash != b->flight_baseline_hash) {
+    b->flight_reported = true;
+    flight_dump(b, "idle-scanout-changed");
+   }
+
    b->pending = true;
    flip_submitted(b, 1);
    /* A hardware flip is pending even without a new wlr_output commit.
@@ -450,6 +566,23 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   b->pending_buffer = NULL;
  }
  ++b->flips;
+ const uint64_t hash = flight_hash(b, b->flight_samples[b->flips % 3]);
+ flight_record(b, FLIGHT_FLIP,
+  (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec,
+  b->displayed, hash, true);
+ flight_check_impulse(b);
+ if (!b->flight_baseline || b->flight_baseline_commit != b->commit_seq ||
+     b->flight_baseline_index != b->displayed) {
+  b->flight_baseline_hash = hash;
+  b->flight_baseline_commit = b->commit_seq;
+  b->flight_baseline_index = b->displayed;
+  b->flight_baseline = true;
+  b->flight_reported = false;
+ } else if (!b->flight_reported && hash != b->flight_baseline_hash) {
+  b->flight_reported = true;
+  flight_dump(b, "idle-flip-completed-changed");
+ }
+
 #if PS5WL_TEST_SECONDS > 0 && PS5WL_LOG_VERBOSE
  ps5log("flip-event seq=%llu index=%u monotonic=%lld.%09ld",
   (unsigned long long)b->flips, b->displayed, (long long)msg.when.tv_sec, msg.when.tv_nsec);
@@ -540,6 +673,9 @@ static int render_ready(int fd, uint32_t mask, void *data) {
  (void)fd; (void)mask;
  struct ps5_backend *b = data; struct ps5_render_done done;
  while (ps5_render_wait_take(b->render_wait, &done)) {
+  flight_record(b, FLIGHT_RENDER, mono_ns(), b->pending_index, 0, done.ok);
+  if (!done.ok) flight_dump(b, "render-wait-failed");
+
   if (!done.ok) ps5log("render wait failed or timed out commit_seq=%u: flipping anyway", done.commit_seq);
   if (b->flip_deferred && done.commit_seq == b->commit_seq) {
    b->flip_deferred = false;

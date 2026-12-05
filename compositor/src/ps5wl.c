@@ -73,6 +73,7 @@
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "session_start_async.h"
 #include "kernel_copy_sync.h"
+#include "lkl_core_abi.h"
 int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #endif
 #include <wlr/render/vulkan.h>
@@ -91,6 +92,37 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #define PS5WL_MARK_CALLBACK(name) PS5_SAFETY_MARK_CALLBACK(name)
 #else
 #define PS5WL_MARK_CALLBACK(name) ((void)0)
+#endif
+
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY && defined(LKL_DMEMPOOL_QUERY_BO)
+extern int ps5wl_core_ctl(unsigned op, void *args);
+
+static bool venus_direct_available(void)
+{
+	struct lkl_ctl_dmempool_args a = { .size = sizeof(a), .cmd = LKL_DMEMPOOL_QUERY_BO };
+	return ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a) == 0;
+}
+
+static uint64_t venus_direct_register(void *address, uint64_t bytes)
+{
+	struct lkl_ctl_dmempool_args a = {
+		.size = sizeof(a), .cmd = LKL_DMEMPOOL_EXPORT_BO, .va = (uintptr_t)address, .len = bytes,
+	};
+	const int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a);
+	if (rc)
+		ps5log("gpud venus Direct registration refused bytes=%llu errno=%d why=%u",
+			(unsigned long long)bytes, -rc, a.why);
+	return rc == 0 ? a.handle : 0;
+}
+
+static bool venus_direct_release(uint64_t handle)
+{
+	struct lkl_ctl_dmempool_args a = { .size = sizeof(a), .cmd = LKL_DMEMPOOL_RELEASE, .handle = handle };
+	const int rc = ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &a);
+	/* HALT/drop invalidates the generation before the core releases its last
+	 * mapping. A stale handle cannot name a new registration. */
+	return rc == 0 || rc == -ENOENT;
+}
 #endif
 
 /* For brevity's sake, struct members are annotated where they are used. */
@@ -1713,6 +1745,11 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 #endif
 	/* Called when a new surface state is committed. */
 	struct tinywl_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
+#if defined(PS5WL_PS5) && defined(PS5WL_GUEST_WINDOW)
+	if (toplevel->server->session != NULL && is_core_toplevel(toplevel))
+		ps5_zc_scanout_guest_commit(toplevel->server->zc_scanout, toplevel->scene_tree,
+			&toplevel->xdg_toplevel->base->surface->current);
+#endif
 
 	if (toplevel->xdg_toplevel->base->initial_commit) {
 #ifdef PS5WL_PS5
@@ -1729,9 +1766,9 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		wlr_log(WLR_INFO, "xdg toplevel initial commit app_id=%s",
 			toplevel->xdg_toplevel->app_id ? toplevel->xdg_toplevel->app_id : "(unset)");
 #ifdef PS5WL_GUEST_WINDOW
-		/* The guest's presentation is zero-copy (ps5_zc_scanout images go to the output directly): its wl_surface
-		 * never commits a wl_buffer, so wlroots never maps it, and a mapped toplevel is what gave the guest its
-		 * keyboard and pointer focus. The guest window is a session fact, not a buffer fact: adopt it now. */
+		/* A guest using only zero-copy images doesn't attach a wl_buffer to
+		 * this surface, so wlroots won't map it to give it focus. The guest
+		 * window belongs to the session even without a wl_shm buffer. */
 		if (toplevel->server->session != NULL && is_core_toplevel(toplevel)) {
 			toplevel_list_add(toplevel);
 			apply_xdg_toplevel_fullscreen(toplevel);
@@ -2032,12 +2069,16 @@ static void payload_log(enum wlr_log_importance importance, const char *fmt, va_
 }
 #if !PS5WL_VIDEOOUT_ONLY
 #ifdef PS5WL_PS5
-/* wlr_linux_dmabuf_v1_create_host_memory() callback: the guest's GPU work on this object must be finished before its pages are read. */
-static int ps5_dmabuf_wait_idle(int fd, void *data) {
-	PS5WL_MARK_CALLBACK("dmabuf_wait_idle");
-	(void)data;
-	int result = ps5wl_gpud_wait_resource_idle(fd, 200);
-	return result == -ETIMEDOUT ? -1 : 0;   /* not a gpud resource (EBADF is a bad descriptor, not a failure of the wait) */
+/* wlroots parks just the surface commit when this backing is not ready. */
+static int ps5_dmabuf_arm_ready(int fd, void **token, int *event_fd) {
+	PS5WL_MARK_CALLBACK("dmabuf_arm_ready");
+	struct ps5wl_gpud_idle_watch *watch;
+	int result = ps5wl_gpud_resource_ready_v1(fd, &watch, event_fd);
+	*token = watch;
+	return result;
+}
+static void ps5_dmabuf_cancel_ready(void *token) {
+	ps5wl_gpud_resource_ready_cancel_v1(token);
 }
 #endif
 static bool gpud_started;
@@ -2238,6 +2279,10 @@ refuse:
 }
 #endif
 
+#ifdef PS5WL_PS5
+void ps5wl_native_cpu_start(void);
+#endif
+
 static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
@@ -2247,6 +2292,7 @@ static int compositor_main(int argc, char *argv[]) {
 	(void)mkdir(PS5WL_DATA_ROOT "/log", 0755);
 	const int flight_rc = ps5log_flight_start(PS5WL_DATA_ROOT "/log/flight.bin", 0);
 	const int flight_errno = errno;
+	ps5wl_native_cpu_start();
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
 	if (flight_rc)
 		ps5log("flight recorder is OFF: %s/log/flight.bin errno=%d", PS5WL_DATA_ROOT, flight_errno);
@@ -2432,6 +2478,11 @@ static int compositor_main(int argc, char *argv[]) {
 	char vtest_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	char render_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	struct ps5wl_gpud_config gpu_config = {0};
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_DMEMPOOL_QUERY_BO)
+	gpu_config.direct_available = venus_direct_available;
+	gpu_config.direct_register = venus_direct_register;
+	gpu_config.direct_release = venus_direct_release;
+#endif
 	if (*ps5wl_runtime.socket_dir) {
 		snprintf(vtest_path, sizeof(vtest_path), "%s/ps5wl-gpu-0", runtime_dir);
 		snprintf(render_path, sizeof(render_path), "%s/ps5wl-gpu-lkl", runtime_dir);
@@ -2526,15 +2577,15 @@ static int compositor_main(int argc, char *argv[]) {
 
 	/* A Linux guest (LKL) draws with Venus and presents through zwp_linux_dmabuf_v1. Its "dma-bufs" are shared-memory objects (the guest GPU's blobs, plan 3.11),
 	 * this compositor has no DRM device, and a renderer that can import DMA-BUF already got the stock global above: offer the global without one. The buffers
-	 * are read like wl_shm pixels; on the PS5 each read first waits for the GPU work the guest submitted (they share the process). main_device is the number a
+	 * are read like wl_shm pixels; a PS5 surface commit is parked until this buffer's prior GPU work is ready. main_device is the number a
 	 * Linux guest gives its first render node (makedev(226, 128) in Linux's encoding), only reported to clients. */
 	if (wlr_renderer_get_drm_fd(server.renderer) < 0 && !getenv("PS5WL_NO_LINUX_DMABUF")) {
 		const struct wlr_drm_format_set *pixels =
 			wlr_renderer_get_texture_formats(server.renderer, WLR_BUFFER_CAP_DATA_PTR);
 		struct wlr_linux_dmabuf_v1 *dmabuf = pixels == NULL ? NULL :
-			wlr_linux_dmabuf_v1_create_host_memory(server.wl_display, 4, (dev_t)0xE280, pixels,
+			wlr_linux_dmabuf_v1_create_host_memory_ready_v1(server.wl_display, 4, (dev_t)0xE280, pixels,
 #ifdef PS5WL_PS5
-				ps5_dmabuf_wait_idle, NULL);
+				ps5_dmabuf_arm_ready, ps5_dmabuf_cancel_ready);
 #else
 				NULL, NULL);
 #endif

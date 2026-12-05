@@ -1,5 +1,6 @@
 #ifndef PS5WL_GPUD_H
 #define PS5WL_GPUD_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
@@ -10,6 +11,9 @@ extern "C" {
 struct ps5wl_gpud_config {
     const char *vtest_path, *render_path;
     unsigned max_ctx;
+    bool (*direct_available)(void);
+    uint64_t (*direct_register)(void *address, uint64_t bytes);
+    bool (*direct_release)(uint64_t handle); /* true: no guest can address this BO */
 };
 /* Best-effort, nonblocking compositor summary of this process's GPU memory (virgl side). A busy GPUD lock returns -EBUSY without
  * writing *out. blob_shm_live is the SHM-route HOST3D (persistent buffer) memory, one copy: the guest's pages are the GL buffer's
@@ -20,6 +24,8 @@ struct ps5wl_gpud_memory_usage {
     uint64_t virgl_contexts_created, virgl_contexts_destroyed, virgl_contexts_live;
 };
 #ifdef PS5WL_PS5
+/* Reap native backing held past disconnect and log Venus bytes by backing. */
+void ps5wl_gpud_log_venus_backing(void);
 /* Logs how many threads Mesa/Zink/RADV/vrend started (live/created/peak) by entry function (gpud_threads.c). */
 void ps5wl_gpud_log_threads(void);
 /* Kernel view of this process's threads by name and wait channel (vtest/gpud_stall_kproc.h). */
@@ -43,9 +49,12 @@ void ps5wl_gpud_scanout_release(struct ps5wl_gpud_scanout_ticket *ticket);
 /* PS5 virgl in-place guest backing. The compositor binds these callbacks
  * after RAM donation and the RAMMAP self-test, before guest BOOT; gpud is
  * built independently and must never include an unsealed core ABI header.
- * attach returns addresses of every run and an opaque lifetime token.
- * detach returns negative errno and RETAINS that token on failed UNMAP.
- * reap retries failed rollback windows; live counts every still-mapped call.
+ * attach returns addresses of every run and an opaque lifetime token on
+ * success. On a failed rollback only the token is valid: detach is required.
+ * detach returns negative errno and retains the token on failed UNMAP.
+ * Calls for distinct resources may overlap. The provider owns serialization
+ * of its pmap and mapping budget; gpud owns a single operation per token.
+ * live counts every still-mapped call.
  * The existing sleeping gpud watchdog handles core HALT quiescence off the
  * Wayland main loop. No anonymous/direct staging is a PS5 fallback.
  * forget and released are OPTIONAL (NULL = the old ops set, retain on a QUERY
@@ -64,7 +73,6 @@ struct ps5wl_gpud_rammap_ops {
     int (*query)(void *opaque, unsigned *state);
     int (*done)(void *opaque);
     int (*fail)(void *opaque);
-    unsigned (*reap)(void *opaque);
     unsigned (*live)(void *opaque);
     void (*forget)(void *opaque, void *token);
     void (*released)(void *opaque);
@@ -104,9 +112,17 @@ int ps5wl_gpud_require_virgl(void);
 int ps5wl_gpud_stop(unsigned drain_ms);
 /* S2 (linux-dmabuf over shared memory): returns once the GPU work that every connection holding the shared-memory object `fd` (its creator and the importers,
  * resolved by object identity) had submitted BEFORE this call has retired, so the pages are final for what was drawn so far.  0 = idle, or `fd` is not a resource of
- * this server (nothing to wait for); -ETIMEDOUT after timeout_ms; -EBADF.  Never waits for work submitted afterwards.  Call from the compositor thread before it reads
- * the buffer the guest committed. */
+ * this server (nothing to wait for); -ETIMEDOUT after timeout_ms; -EBADF. Never waits for work submitted afterwards.
+ * Diagnostic callers only: the Wayland thread uses the event-driven API below. */
 int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms);
+/* Check the Venus backing's currently submitted, fenced producer prefix.
+ * Returns 0 if ready (also for an unrelated FD), negative errno on refusal,
+ * or 1 with a watch and a caller-owned event FD. A byte of value 1 means
+ * ready; EOF without that byte means the producer was lost. Cancel the
+ * watch and close the FD exactly once after the event or on abandonment. */
+struct ps5wl_gpud_idle_watch;
+int ps5wl_gpud_resource_ready_v1(int fd, struct ps5wl_gpud_idle_watch **watch, int *event_fd);
+void ps5wl_gpud_resource_ready_cancel_v1(struct ps5wl_gpud_idle_watch *watch);
 #ifdef __cplusplus
 }
 #endif

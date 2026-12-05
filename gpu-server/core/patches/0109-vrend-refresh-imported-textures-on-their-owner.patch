@@ -1,0 +1,118 @@
+Subject: [PATCH] vrend: refresh imported textures on their owner
+
+An admitted VirGL submit keeps the backing's alias set pinned through
+texture upload. Keep its own current context during the slow native
+span, and retake the registry before shared fallback accounting. The
+upload cache uses a unique submit token owned by the calling thread;
+other threads must not change it while the registry is lent.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -164,7 +164,8 @@
+ /* Only GL texture storage is persistent; SHM is mapped for each source
+  * upload and immediately unmapped.  This quota bounds imported GL images. */
+ static size_t venus_import_bytes;
+-static uint64_t venus_submit_epoch = 1;
++static uint64_t venus_submit_serial;
++static _Thread_local uint64_t venus_submit_epoch;
+ static uint64_t venus_soft_fail_count;
+ #define VENUS_IMPORT_LIMIT (128u << 20)
+ #define VENUS_IMAGE_LIMIT (64u << 20)
+@@ -4292,9 +4293,11 @@
+ }
+ void vrend_renderer_venus_begin_submit(void)
+ {
+-   /* Global, not per-context: the same blob may be shared by two contexts. */
+-   if (++venus_submit_epoch == 0)
+-      venus_submit_epoch = 1;
++   /* Allocate under the decoder registry, but keep the chosen token
++    * on the owner. Another thread may decode while this owner lends it. */
++   if (++venus_submit_serial == 0)
++      ++venus_submit_serial;
++   venus_submit_epoch = venus_submit_serial;
+ }
+ 
+ static void vrend_venus_soft_fail(struct vrend_resource *gr, const char *reason)
+@@ -4341,19 +4344,29 @@
+ 
+ /* The guest waits Venus's writer fence before each virgl submit. Upload on
+  * first source use per submit, directly from the retained mapping if native. */
+-static int vrend_venus_refresh(struct vrend_resource *gr)
++static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
+ {
+ #ifndef WIN32
+    if (!gr->venus_imported || gr->venus_soft_failed ||
+-       gr->venus_last_submit == venus_submit_epoch)
++       (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch))
+       return 0;
+ 
++   /* A validated submit pin covers both this texture and all wrappers
++    * of its file backing. Keep its current GL context over the upload. */
++   struct vrend_context *native = vrend_exclusive_native_begin(ctx);
++#ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
++   if (native && !strcmp(ctx->debug_name, "slow-native-venus-upload")) {
++      virgl_warn("synthetic guest Venus upload begin\n");
++      usleep(2000000);
++   }
++#endif
+    const size_t mapped = gr->venus_offset + gr->venus_span;
+    void *temporary = NULL;
+    const uint8_t *source = gr->venus_map;
+    if (!source) {
+       temporary = mmap(NULL, mapped, PROT_READ, MAP_SHARED, gr->venus_fd, 0);
+       if (temporary == MAP_FAILED) {
++         vrend_native_end(native);
+          vrend_venus_soft_fail(gr, "mmap");
+          return vrend_venus_clear(gr);
+       }
+@@ -4362,12 +4375,14 @@
+    int ret = vrend_venus_upload(gr, (const char *)source + gr->venus_offset);
+    if (temporary)
+       munmap(temporary, mapped);
++   vrend_native_end(native);
+    if (ret) {
+       vrend_venus_soft_fail(gr, "upload");
+       return vrend_venus_clear(gr);
+    }
+    gr->venus_last_submit = venus_submit_epoch;
+ #else
++   (void)ctx;
+    (void)gr;
+ #endif
+    return 0;
+@@ -6784,7 +6799,7 @@
+       while (used) {
+          const unsigned i = u_bit_scan(&used);
+          struct vrend_sampler_view *view = sub_ctx->views[type].views[i];
+-         if (view && view->texture && vrend_venus_refresh(view->texture))
++         if (view && view->texture && vrend_venus_refresh(ctx, view->texture))
+             return EINVAL;
+       }
+    }
+@@ -11101,7 +11116,7 @@
+    /* Transfer GET is a standalone vtest request, not a command submit. */
+    if (res->venus_imported)
+       vrend_renderer_venus_begin_submit();
+-   if (vrend_venus_refresh(res))
++   if (vrend_venus_refresh(ctx, res))
+       return EINVAL;
+    if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
+        has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
+@@ -11895,7 +11910,7 @@
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, dst_handle);
+       return;
+    }
+-   if (vrend_venus_refresh(src_res)) {
++   if (vrend_venus_refresh(ctx, src_res)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
+       return;
+    }
+@@ -12427,7 +12442,7 @@
+          vrend_venus_clear(dst_res);
+       return;
+    }
+-   if (vrend_venus_refresh(src_res)) {
++   if (vrend_venus_refresh(ctx, src_res)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
+       return;
+    }
