@@ -191,6 +191,9 @@ if not meson.is_cross_build()
   test('venus-render-workers', executable('venus-render-workers-test',
     'tests/venus-render-workers.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']), timeout: 4)
+  test('venus-ring-progress', executable('venus-ring-progress-test',
+    'tests/venus-ring-progress.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']), timeout: 4)
   if host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64'
     test('venus-pc-profile', executable('venus-pc-profile-test', 'tests/venus-pc-profile.c',
       dependencies: [threads, meson.get_compiler('c').find_library('dl')],

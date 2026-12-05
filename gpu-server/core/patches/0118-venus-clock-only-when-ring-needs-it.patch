@@ -1,0 +1,168 @@
+From: ps5wl contributors
+Subject: [PATCH] venus: remove per-batch clock and empty-poll mutex work
+
+Check the tail before reading the clock. Begin the idle timeout no
+earlier than the first empty observation. Under sustained load check the
+report deadline only every 256 batches, and leave wake/backoff timing
+otherwise unchanged.
+
+Check whether a WaitRingSeqno names published work when the request
+arrives. The guest publishes tail before obtaining the seqno encoded in
+the control request. This removes the mutex acquisition on every empty
+poll and rejects impossible requests even if the ring is already idle.
+The head, reply, and valid wait's wake ordering do not change.
+
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -58,9 +57,0 @@
+-static uint32_t
+-vkr_ring_load_tail(const struct vkr_ring *ring)
+-{
+-   /* the driver is expected to store the tail with memory_order_release,
+-    * forming a release-acquire ordering
+-    */
+-   return atomic_load_explicit(ring->control.tail, memory_order_acquire);
+-}
+-
+@@ -280,16 +271,20 @@ vkr_ring_thread(void *arg)
+    struct vkr_lane_ring lanes = {0};
+    vkr_lanes_start(&lanes, ring);
+    uint64_t notify_tick = 0;
+-   uint64_t last_submit = vkr_ring_now();
++   uint64_t idle_since = 0;
+    uint32_t relax_iter = 0;
+    int ret = 0;
+    while (ring->started) {
+-      const uint64_t loop_now = vkr_ring_now();
++      uint32_t cmd_size = vkr_ring_load_tail(ring) - ring->buffer.cur;
++      uint64_t now = cmd_size ? 0 : vkr_ring_now();
++      if (!cmd_size && !idle_since)
++         idle_since = now;
+       bool wait = false;
+-      if (loop_now >= last_submit + ring->idle_timeout) {
++      if (!cmd_size && now && now - idle_since >= ring->idle_timeout) {
+          ring->pending_notify = false;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+-         wait = ring->buffer.cur == vkr_ring_load_tail(ring);
++         cmd_size = vkr_ring_load_tail(ring) - ring->buffer.cur;
++         wait = !cmd_size;
+          if (!wait)
+             vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+       }
+@@ -308,11 +303,11 @@ vkr_ring_thread(void *arg)
+          if (!ring->started)
+             break;
+ 
+-         last_submit = vkr_ring_now();
++         now = idle_since = vkr_ring_now();
+          relax_iter = 0;
++         cmd_size = vkr_ring_load_tail(ring) - ring->buffer.cur;
+       }
+ 
+-      const uint32_t cmd_size = vkr_ring_load_tail(ring) - ring->buffer.cur;
+       if (cmd_size) {
+          if (cmd_size > ring->buffer.size) {
+             vkr_log("%s: cmd_size(%u) > ring->buffer.size(%u)", __func__, cmd_size,
+@@ -354,29 +349,15 @@ vkr_ring_thread(void *arg)
+          if (metrics.command_count > metrics.max_commands)
+             metrics.max_commands = metrics.command_count;
+ 
+-         last_submit = vkr_ring_now();
++         idle_since = 0;
++         /* No idle decision while bytes remain; only check the report clock. */
++         if (metrics.batch.count % 256 == 1)
++            now = vkr_ring_now();
+          relax_iter = 0;
+       } else {
+-         /* Get the active wait_ring seqno first to ensure ordering. */
+-         uint32_t wait_ring_seqno = 0;
+-         if (vkr_context_get_wait_ring_seqno(ctx, ring->id, &wait_ring_seqno)) {
+-            /* Error out if the latest ring cmd is unable to signal the virtqueue that is
+-             * currently waiting for this ring. This happens when the driver emits invalid
+-             * asynchronous ring wait cmds.
+-             */
+-            const uint32_t ring_tail = vkr_ring_load_tail(ring);
+-            if (unlikely(!vkr_seqno_ge(ring_tail, wait_ring_seqno))) {
+-               vkr_log("%s: ring seqno(%u) unable to reach wait seqno(%u)", __func__,
+-                       ring_tail, wait_ring_seqno);
+-               ret = -EINVAL;
+-               break;
+-            }
+-         }
+-
+          vkr_ring_relax(&relax_iter);
+       }
+-      const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
+-      if (now >= metrics.start_ns + VENUS_INTERVAL_NS) {
++      if (now && now >= metrics.start_ns + VENUS_INTERVAL_NS) {
+          if (lanes.queue) vkr_lanes_report(&lanes);
+          venus_metrics_flush(&metrics, now, false);
+       }
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -132,6 +132,13 @@
+ bool
+ vkr_ring_wait_virtqueue_seqno(struct vkr_ring *ring, uint64_t seqno);
+ 
++static inline uint32_t
++vkr_ring_load_tail(const struct vkr_ring *ring)
++{
++   /* Paired with the guest's release store of tail. */
++   return atomic_load_explicit(ring->control.tail, memory_order_acquire);
++}
++
+ static inline uint32_t
+ vkr_ring_load_head(const struct vkr_ring *ring)
+ {
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -445,15 +444,0 @@
+-bool
+-vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+-                                uint64_t ring_id,
+-                                uint32_t *out_seqno)
+-{
+-   bool wait_ring = false;
+-   mtx_lock(&ctx->wait_ring.mutex);
+-   if (ctx->wait_ring.id == ring_id) {
+-      wait_ring = true;
+-      *out_seqno = ctx->wait_ring.seqno;
+-   }
+-   mtx_unlock(&ctx->wait_ring.mutex);
+-   return wait_ring;
+-}
+-
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -258,11 +258,6 @@
+                               struct vkr_ring *ring,
+                               uint32_t ring_seqno);
+ 
+-bool
+-vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+-                                uint64_t ring_id,
+-                                uint32_t *out_seqno);
+-
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx);
+ 
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -401,7 +401,16 @@
+       return;
+    }
+ 
+-   /* ensure to wake ring up to properly error out invalid ring wait */
++   /* The request names an existing submission: its producer stores tail
++    * before returning the seqno. Detect a malformed wait here rather than
++    * locking the wait state once per empty ring poll. */
++   const uint32_t tail = vkr_ring_load_tail(ring);
++   if (unlikely(!vkr_seqno_ge(tail, args->seqno))) {
++      vkr_log("%s: wait seqno(%" PRIu64 ") is after submitted tail(%u)", __func__, args->seqno, tail);
++      vkr_context_set_fatal(ctx);
++      return;
++   }
++
+    vkr_ring_notify(ring);
+ 
+    if (!vkr_context_wait_ring_seqno(ctx, ring, args->seqno))
