@@ -154,7 +154,7 @@ runs:
         paths: .cache/ccache/spirv-translator
         seed: 'true'
         cap: 150000000
-        stats: .cache/ccache/spirv-translator/ci.stats
+        stats: ${{ github.workspace }}/.cache/ccache/spirv-translator/ci.stats
     - name: Save validated dependency snapshot
       if: inputs.mode == 'save' && env.FRONTEND_DEPS_MISS == '1'
       uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
