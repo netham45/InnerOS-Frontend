@@ -32,7 +32,7 @@ runs:
     - name: Restore Frontend image
       if: inputs.mode == 'prepare'
       id: image
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: restore
         key: ${{ env.FRONTEND_IMAGE_KEY }}
@@ -40,7 +40,7 @@ runs:
         cap: 1250000000
     - name: Restore Translator compiler seed
       if: inputs.mode == 'prepare' && steps.image.outputs.hit != 'true'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: restore
         key: ${{ env.FRONTEND_TRANSLATOR_KEY }}
@@ -89,7 +89,7 @@ runs:
     - name: Restore Frontend dependency outputs
       if: inputs.mode == 'prepare'
       id: deps
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: restore
         key: ${{ env.FRONTEND_DEPS_KEY }}
@@ -97,7 +97,7 @@ runs:
         cap: ${{ env.FRONTEND_DEPS_CAP }}
     - name: Restore Mesa native compiler seed
       if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci' && steps.deps.outputs.hit != 'true'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: restore
         key: ${{ env.FRONTEND_NATIVE_SEED }}
@@ -106,7 +106,7 @@ runs:
         cap: 400000000
     - name: Restore PS5 compiler seed
       if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci' && steps.deps.outputs.hit != 'true'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: restore
         key: ${{ env.FRONTEND_PS5_SEED }}
@@ -127,7 +127,7 @@ runs:
         echo FRONTEND_DEPS_MISS=1 >> "$GITHUB_ENV"
     - name: Stage dependency snapshot before selecting Core
       if: inputs.mode == 'prepare' && steps.deps.outputs.hit != 'true'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: stage
         key: ${{ env.FRONTEND_DEPS_KEY }}
@@ -139,7 +139,7 @@ runs:
       run: podman save --format oci-archive --output "$FRONTEND_IMAGE_ARCHIVE" "$(jq -r .image env/env.lock.json)"
     - name: Save Frontend toolchain image
       if: inputs.mode == 'save' && env.FRONTEND_IMAGE_MISS == '1'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: save
         key: ${{ env.FRONTEND_IMAGE_KEY }}
@@ -147,7 +147,7 @@ runs:
         cap: 1250000000
     - name: Save Translator compiler seed
       if: inputs.mode == 'save' && env.FRONTEND_IMAGE_MISS == '1'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: save
         key: ${{ env.FRONTEND_TRANSLATOR_KEY }}
@@ -157,7 +157,7 @@ runs:
         stats: .cache/ccache/spirv-translator/ci.stats
     - name: Save validated dependency snapshot
       if: inputs.mode == 'save' && env.FRONTEND_DEPS_MISS == '1'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: save-staged
         key: ${{ env.FRONTEND_DEPS_KEY }}
@@ -165,7 +165,7 @@ runs:
         cap: ${{ env.FRONTEND_DEPS_CAP }}
     - name: Save Mesa native compiler seed
       if: inputs.mode == 'save' && inputs.profile == 'ps5-ci' && env.FRONTEND_DEPS_MISS == '1'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: save
         key: ${{ env.FRONTEND_NATIVE_SEED }}
@@ -175,7 +175,7 @@ runs:
         stats: ${{ runner.temp }}/frontend-mesa-native.stats
     - name: Save PS5 compiler seed
       if: inputs.mode == 'save' && inputs.profile == 'ps5-ci' && env.FRONTEND_DEPS_MISS == '1'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@a45dedcf3923aed2cd16c8a319e86960b83de350
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
       with:
         mode: save
         key: ${{ env.FRONTEND_PS5_SEED }}
