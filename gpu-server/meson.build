@@ -71,7 +71,7 @@ foreach name : ['bitscan', 'hash_table', 'os_file', 'os_misc', 'ralloc', 'u_cpu_
 endforeach
 sources += [src/'src/virgl_resource.c', src/'src/virgl_util.c']
 sources += 'core/venus_lanes.c'
-# The stock render server (thread workers), unmodified: serves every Venus context through the stock render protocol.
+# The embedded render server serves each Venus context on its own worker.
 foreach name : ['render_client', 'render_common', 'render_context', 'render_server', 'render_socket', 'render_state', 'render_worker']
   sources += src/'server/' + name + '.c'
 endforeach
@@ -188,6 +188,9 @@ if not meson.is_cross_build()
   test('venus-object-table', venus_object_table)
   test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
+  test('venus-render-workers', executable('venus-render-workers-test',
+    'tests/venus-render-workers.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']), timeout: 4)
   if host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64'
     test('venus-pc-profile', executable('venus-pc-profile-test', 'tests/venus-pc-profile.c',
       dependencies: [threads, meson.get_compiler('c').find_library('dl')],

@@ -1990,9 +1990,15 @@ static int ps5_attach(void *ctx) {
 		wlr_log(WLR_ERROR, "session: ml_attach failed, step %d (nothing changed)", rc);
 		return -EIO;
 	}
+	uint64_t fw_table = ml_fw_table_kernel();
+	if (!fw_table) {
+		wlr_log(WLR_ERROR, "session: no verified firmware table in the kernel; reboot the PS5");
+		(void)ml_detach();
+		return -EIO;
+	}
 	wlr_log(WLR_INFO, "session: ml_attach complete; binding core to pid=%d", getpid());
 	rax = ml_dispatch(2 /* hello */, (uint64_t)KERNEL_ADDRESS_TEXT_BASE,
-			STAGE_CONTROL | ((uint64_t)(STAGE_FLAG_ATTACH | STAGE_FLAG_BIND) << 20), (uint64_t)KERNEL_ADDRESS_DATA_BASE,
+			STAGE_CONTROL | ((uint64_t)(STAGE_FLAG_ATTACH | STAGE_FLAG_BIND) << 20), fw_table,
 			(uint64_t)getpid(), CORE_ARG_MAGIC, &rdx, &carry);
 	if (carry || (rdx >> 48) != 0x5035 || (rdx & 0xffffff)) {
 		wlr_log(WLR_ERROR, "session: core attach refused: rax=0x%llx rdx=0x%llx carry=%u",

@@ -1,0 +1,391 @@
+venus: never join a retiring context on the shared render control socket
+
+Keep context workers charged to the jail until they finish cleanup. Join
+finished workers on context activity, and all workers at server shutdown.
+A request refused at the worker limit must not close the control channel.
+Only registry lookup and publication need a process-wide renderer lock:
+the context worker owns its request stream and teardown, and the context
+keeps callback state live until its Vulkan work and threads retire.
+
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -23,6 +23,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdatomic.h>
+ #include <signal.h>
+ #ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
+ #include <sys/signalfd.h>
+@@ -51,6 +52,8 @@
+ struct render_worker {
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+    thrd_t thread;
++   int (*thread_func)(void *);
++   atomic_bool done;
+ #else
+    pid_t pid;
+ #endif
+@@ -223,14 +226,20 @@
+    free(worker);
+ }
+ 
++#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
++static int
++render_worker_thread_main(void *data)
++{
++   struct render_worker *worker = data;
++   const int result = worker->thread_func(worker->thread_data);
++   atomic_store_explicit(&worker->done, true, memory_order_release);
++   return result;
++}
++#else
+ static struct render_worker *
+ render_worker_jail_reap_any_worker(struct render_worker_jail *jail, bool block)
+ {
+-#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+-   (void)jail;
+-   (void)block;
+-   return NULL;
+-#else
++   /* Process workers report exit through SIGCHLD. */
+    const int options = WEXITED | (block ? 0 : WNOHANG);
+    siginfo_t siginfo = { 0 };
+    const int ret = waitid(P_ALL, 0, &siginfo, options);
+@@ -247,8 +256,8 @@
+ 
+    render_log("unknown child process %d", pid);
+    return NULL;
+-#endif
+ }
++#endif
+ 
+ struct render_worker_jail *
+ render_worker_jail_create(int max_worker_count,
+@@ -290,6 +299,13 @@
+ static void
+ render_worker_jail_wait_workers(struct render_worker_jail *jail)
+ {
++#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
++   list_for_each_entry_safe (struct render_worker, worker, &jail->workers, head) {
++      assert(worker->destroyed);
++      thrd_join(worker->thread, NULL);
++      render_worker_jail_remove_worker(jail, worker);
++   }
++#else
+    while (jail->worker_count) {
+       struct render_worker *worker =
+          render_worker_jail_reap_any_worker(jail, true /* block */);
+@@ -298,6 +314,7 @@
+          render_worker_jail_remove_worker(jail, worker);
+       }
+    }
++#endif
+ }
+ 
+ void
+@@ -347,10 +364,16 @@
+ bool
+ render_worker_jail_reap_workers(struct render_worker_jail *jail)
+ {
+-#ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
++#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
++   list_for_each_entry_safe (struct render_worker, worker, &jail->workers, head) {
++      if (worker->destroyed && atomic_load_explicit(&worker->done, memory_order_acquire)) {
++         thrd_join(worker->thread, NULL);
++         render_worker_jail_remove_worker(jail, worker);
++      }
++   }
++#else
+    if (!render_worker_jail_drain_sigchld_fd(jail))
+       return false;
+-#endif
+ 
+    do {
+       struct render_worker *worker =
+@@ -362,6 +385,7 @@
+       if (worker->destroyed)
+          render_worker_jail_remove_worker(jail, worker);
+    } while (true);
++#endif
+ 
+    return true;
+ }
+@@ -380,6 +404,9 @@
+                      void *thread_data,
+                      size_t thread_data_size)
+ {
++#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
++   render_worker_jail_reap_workers(jail);
++#endif
+    if (jail->worker_count >= jail->max_worker_count) {
+       render_log("too many workers");
+       return NULL;
+@@ -397,7 +424,9 @@
+    ok = worker->pid >= 0;
+    (void)thread_func;
+ #elif defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+-   ok = thrd_create(&worker->thread, thread_func, worker->thread_data) == thrd_success;
++   worker->thread_func = thread_func;
++   atomic_init(&worker->done, false);
++   ok = thrd_create(&worker->thread, render_worker_thread_main, worker) == thrd_success;
+ #elif defined(ENABLE_RENDER_SERVER_WORKER_MINIJAIL)
+    worker->pid = fork_minijail(jail->minijail);
+    ok = worker->pid >= 0;
+@@ -418,20 +447,21 @@
+ {
+    assert(render_worker_is_record(worker));
+ 
+-#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+-   /* we trust the thread to clean up and exit in finite time */
+-   thrd_join(worker->thread, NULL);
+-   worker->reaped = true;
+-#else
++#ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
+    /* kill to make sure the worker exits in finite time */
+    if (!worker->reaped)
+       kill(worker->pid, SIGKILL);
+ #endif
+ 
+    worker->destroyed = true;
+-
++#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
++   /* The client closed its context socket. Its worker owns the final
++    * Vulkan waits and cleanup; never wait for them on the control stream. */
++   render_worker_jail_reap_workers(jail);
++#else
+    if (worker->reaped)
+       render_worker_jail_remove_worker(jail, worker);
++#endif
+ }
+ 
+ bool
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -16,9 +16,9 @@
+  *
+  * When the client process destroys a context, it closes the connection to the
+  * worker, which leads to worker termination.  It also sends a
+- * RENDER_CLIENT_OP_DESTROY_CONTEXT to us to remove the record.  Because we
+- * are responsible for cleaning up the worker, we don't care if the worker has
+- * terminated or not.  We always kill, reap, and remove the record.
++ * RENDER_CLIENT_OP_DESTROY_CONTEXT to us to remove the record.
++ * Process workers are killed/reaped; an embedded thread keeps its own
++ * teardown, and the jail reaps it after it finishes.
+  */
+ struct render_context_record {
+    uint32_t ctx_id;
+@@ -198,10 +198,8 @@
+    const struct render_client_op_create_context_reply reply = {
+       .ok = ok,
+    };
+-   if (!ok) {
+-      render_socket_send_reply(&client->socket, &reply, sizeof(reply));
+-      return false;
+-   }
++   if (!ok)
++      return render_socket_send_reply(&client->socket, &reply, sizeof(reply));
+ 
+    ok = render_socket_send_reply_with_fds(&client->socket, &reply, sizeof(reply),
+                                           &remote_fd, 1);
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -14,14 +14,9 @@
+ #include "render_context.h"
+ #include "vkr_renderer.h"
+ 
+-/* Workers call into vkr renderer.  When they are processes, not much care is
+- * required. But when workers are threads, we need to grab a lock to protect
+- * vkr renderer.
+- */
++/* Keep callback bookkeeping alive until its context thread has drained. */
+ struct render_state {
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+-   /* protect renderer interface */
+-   mtx_t renderer_mutex;
+    /* protect the below global states */
+    mtx_t state_mutex;
+ #endif
+@@ -35,7 +30,6 @@
+ 
+ struct render_state state = {
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+-   .renderer_mutex = _MTX_INITIALIZER_NP,
+    .state_mutex = _MTX_INITIALIZER_NP,
+ #endif
+    .init_count = 0,
+@@ -59,14 +53,9 @@
+    mtx_t *_state_mtx __attribute__((cleanup(render_state_unlock), unused)) =             \
+       render_state_lock(&state.state_mutex)
+ 
+-#define SCOPE_LOCK_RENDERER()                                                            \
+-   mtx_t *_renderer_mtx __attribute__((cleanup(render_state_unlock), unused)) =          \
+-      render_state_lock(&state.renderer_mutex)
+-
+ #else
+ 
+ #define SCOPE_LOCK_STATE()
+-#define SCOPE_LOCK_RENDERER()
+ 
+ #endif /* ENABLE_RENDER_SERVER_WORKER_THREAD */
+ 
+@@ -170,11 +159,8 @@
+                             uint32_t name_len,
+                             const char *name)
+ {
+-   {
+-      SCOPE_LOCK_RENDERER();
+-      if (!vkr_renderer_create_context(ctx->ctx_id, flags, name_len, name))
+-         return false;
+-   }
++   if (!vkr_renderer_create_context(ctx->ctx_id, flags, name_len, name))
++      return false;
+ 
+    render_state_add_context(ctx);
+ 
+@@ -188,10 +174,7 @@
+    if (!ctx)
+       return;
+ 
+-   {
+-      SCOPE_LOCK_RENDERER();
+-      vkr_renderer_destroy_context(ctx_id);
+-   }
++   vkr_renderer_destroy_context(ctx_id);
+ 
+    render_state_remove_context(ctx);
+ }
+@@ -199,7 +182,6 @@
+ bool
+ render_state_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+ {
+-   SCOPE_LOCK_RENDERER();
+    return vkr_renderer_submit_cmd(ctx_id, cmd, size);
+ }
+ 
+@@ -209,7 +191,6 @@
+                           uint64_t ring_idx,
+                           uint64_t fence_id)
+ {
+-   SCOPE_LOCK_RENDERER();
+    return vkr_renderer_submit_fence(ctx_id, flags, ring_idx, fence_id);
+ }
+ 
+@@ -224,7 +205,6 @@
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info)
+ {
+-   SCOPE_LOCK_RENDERER();
+    return vkr_renderer_create_resource(ctx_id, res_id, blob_id, blob_size, blob_flags,
+                                        out_fd_type, out_res_fd, out_map_info,
+                                        out_vulkan_info);
+@@ -237,13 +217,11 @@
+                              int fd,
+                              uint64_t size)
+ {
+-   SCOPE_LOCK_RENDERER();
+    return vkr_renderer_import_resource(ctx_id, res_id, fd_type, fd, size);
+ }
+ 
+ void
+ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id)
+ {
+-   SCOPE_LOCK_RENDERER();
+    vkr_renderer_destroy_resource(ctx_id, res_id);
+ }
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <pthread.h>
++
+ #include "vkr_common.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_info.h"
+@@ -20,6 +22,7 @@
+ };
+ 
+ struct vkr_renderer_state vkr_state;
++static pthread_mutex_t context_registry = PTHREAD_MUTEX_INITIALIZER;
+ 
+ size_t
+ vkr_get_capset(void *capset, uint32_t flags)
+@@ -90,7 +93,7 @@
+ }
+ 
+ static struct vkr_context *
+-vkr_renderer_lookup_context(uint32_t ctx_id)
++vkr_renderer_lookup_context_locked(uint32_t ctx_id)
+ {
+    list_for_each_entry (struct vkr_context, ctx, &vkr_state.contexts, head) {
+       if (ctx->ctx_id == ctx_id)
+@@ -100,6 +103,18 @@
+    return NULL;
+ }
+ 
++/* Only a context's render_context worker dispatches these operations.
++ * That worker also unpublishes and destroys it, after its last request.
++ * The registry lock protects the list, never a call into another layer. */
++static struct vkr_context *
++vkr_renderer_lookup_context(uint32_t ctx_id)
++{
++   pthread_mutex_lock(&context_registry);
++   struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
++   pthread_mutex_unlock(&context_registry);
++   return ctx;
++}
++
+ bool
+ vkr_renderer_create_context(uint32_t ctx_id,
+                             uint32_t ctx_flags,
+@@ -116,19 +131,20 @@
+        VIRTGPU_DRM_CAPSET_VENUS)
+       return false;
+ 
+-   /* duplicate ctx creation between server and vkr is invalid */
+-   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+-   if (ctx)
+-      return false;
+-
+-   ctx = vkr_context_create(ctx_id, vkr_state.cbs->retire_fence, nlen, name);
++   struct vkr_context *ctx = vkr_context_create(ctx_id, vkr_state.cbs->retire_fence, nlen, name);
+    if (!ctx)
+       return false;
+    ctx->direct_bo = (ctx_flags & GPUD_DIRECT_CONTEXT_FLAG) != 0;
+ 
+-   list_addtail(&ctx->head, &vkr_state.contexts);
++   pthread_mutex_lock(&context_registry);
++   const bool exists = vkr_renderer_lookup_context_locked(ctx_id) != NULL;
++   if (!exists)
++      list_addtail(&ctx->head, &vkr_state.contexts);
++   pthread_mutex_unlock(&context_registry);
++   if (exists)
++      vkr_context_destroy(ctx);
+ 
+-   return true;
++   return !exists;
+ }
+ 
+ void
+@@ -136,12 +152,13 @@
+ {
+    TRACE_FUNC();
+ 
+-   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
+-   if (!ctx)
+-      return;
+-
+-   list_del(&ctx->head);
+-   vkr_context_destroy(ctx);
++   pthread_mutex_lock(&context_registry);
++   struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
++   if (ctx)
++      list_del(&ctx->head);
++   pthread_mutex_unlock(&context_registry);
++   if (ctx)
++      vkr_context_destroy(ctx);
+ }
+ 
+ bool
