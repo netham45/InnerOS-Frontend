@@ -13,7 +13,13 @@ for arg in "$@"; do
         -shared|--shared|-Wl,-shared|-Wl,--shared) shared=1 ;;
     esac
 done
-if (( ! link )); then exec "$sdk/bin/$compiler" "$@"; fi
+if (( ! link )); then
+    if [[ ${PS5WL_CI_CCACHE:-0} == 1 ]]; then
+        export CCACHE_DIR="$root/.cache/ccache/ps5"
+        exec ccache "$sdk/bin/$compiler" "$@"
+    fi
+    exec "$sdk/bin/$compiler" "$@"
+fi
 "$root/cross/bootstrap-compat.sh"
 loader_flags=()
 if (( shared )); then loader_flags+=("-Wl,--dynamic-list=$root/cross/public-loader.dyn"); fi

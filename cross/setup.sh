@@ -38,6 +38,8 @@ config['properties'].update({
 with (root / 'build/ps5/cross.ini').open('w') as stream:
     config.write(stream)
 (root / 'build/ps5/native.ini').write_text(f"""[binaries]
+c = '{root}/cross/bin/native-clang'
+cpp = '{root}/cross/bin/native-clang++'
 pkg-config = '{root}/cross/host-pkg-config'
 wayland-scanner = '{root}/build/host/sysroot/bin/wayland-scanner'
 [properties]

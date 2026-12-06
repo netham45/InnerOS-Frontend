@@ -1,17 +1,20 @@
 ARG BASE_IMAGE
-FROM ${BASE_IMAGE}
+ARG APT_BASE=apt-plan
+FROM ${BASE_IMAGE} AS apt-plan
 ARG LLVM_KEY_FINGERPRINT=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
 ARG LLVM_VERSION
 ARG LLVM_KEY_FILE
-ARG SPIRV_TRANSLATOR_ARCHIVE
-ARG SPIRV_HEADERS_ARCHIVE
+COPY apt-packages.sh /usr/local/bin/record-apt-packages
+COPY packages.sh /etc/ps5wl-apt-packages.sh
 
 RUN set -eu; \
     export DEBIAN_FRONTEND=noninteractive; \
     . /etc/os-release; \
     test "$VERSION_CODENAME" = resolute; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl gpg; \
+    apt-get -o Acquire::Languages=none update; \
+    { dpkg-query -W -f='${binary:Package}\t${Architecture}\t${Version}\n'; \
+      record-apt-packages record ca-certificates curl gpg; } > /etc/ps5wl-apt-plan; \
+    record-apt-packages install ca-certificates curl gpg; \
     export GNUPGHOME="$(mktemp -d)"; \
     cp "/sources/$LLVM_KEY_FILE" "$GNUPGHOME/llvm.asc"; \
     fingerprints="$(gpg --batch --with-colons --show-keys "$GNUPGHOME/llvm.asc")"; \
@@ -20,15 +23,19 @@ RUN set -eu; \
     rm -rf "$GNUPGHOME"; \
     printf 'deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/%s/ llvm-toolchain-%s-%s main\n' \
         "$VERSION_CODENAME" "$VERSION_CODENAME" "$LLVM_VERSION" > /etc/apt/sources.list.d/llvm.list; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends build-essential \
-        "clang-$LLVM_VERSION" "llvm-$LLVM_VERSION" "llvm-$LLVM_VERSION-dev" "lld-$LLVM_VERSION" \
-        "libclang-$LLVM_VERSION-dev" "libclang-cpp$LLVM_VERSION-dev" "libclang-rt-$LLVM_VERSION-dev" \
-        "libclc-$LLVM_VERSION" libzstd-dev zlib1g-dev meson ninja-build cmake \
-        python3 python3-pyelftools python3-mako python3-yaml python3-packaging \
-        pkgconf git wget unzip zip patch file socat bsdextrautils \
-        autoconf automake libtool gettext gperf bison flex \
-        glslang-tools spirv-tools spirv-tools-dev spirv-tools-headers; \
+    apt-get -o Acquire::Languages=none update; \
+    . /etc/ps5wl-apt-packages.sh; \
+    record-apt-packages record "$@" >> /etc/ps5wl-apt-plan
+
+FROM ${APT_BASE}
+ARG LLVM_VERSION
+ARG SPIRV_TRANSLATOR_ARCHIVE
+ARG SPIRV_HEADERS_ARCHIVE
+ARG SPIRV_CCACHE=0
+RUN set -eu; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    . /etc/ps5wl-apt-packages.sh; \
+    record-apt-packages install "$@"; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
     dpkg-query -W -f='${binary:Package}\t${Version}\n' > /etc/ps5wl-packages.txt
@@ -39,16 +46,25 @@ ENV PATH="/usr/lib/llvm-${LLVM_VERSION}/bin:${PATH}" \
 # Ubuntu ships translator 22; Mesa's host CLC build requires the LLVM 23.1
 # ABI. Build the matching upstream release against the installed LLVM.
 RUN set -eu; \
-    work="$(mktemp -d)"; \
-    mkdir "$work/headers" "$work/translator"; \
+    work=/tmp/ps5wl-spirv-translator; \
+    rm -rf "$work"; \
+    mkdir -p "$work/headers" "$work/translator"; \
     tar -xzf "/sources/$SPIRV_HEADERS_ARCHIVE" --strip-components=1 -C "$work/headers"; \
     tar -xzf "/sources/$SPIRV_TRANSLATOR_ARCHIVE" --strip-components=1 -C "$work/translator"; \
+    if [ "$SPIRV_CCACHE" = 1 ]; then \
+        export CCACHE_DIR=/spirv-ccache CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=130M; \
+        ccache --zero-stats; \
+        set -- -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    else \
+        set --; \
+    fi; \
     cmake -S "$work/translator" -B "$work/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
         -DLLVM_DIR="$("$LLVM_CONFIG" --cmakedir)" -DLLVM_SPIRV_INCLUDE_TESTS=OFF \
         -DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR="$work/headers" -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
-        -DBUILD_SHARED_LIBS=ON -DLLVM_LINK_LLVM_DYLIB=ON; \
+        -DBUILD_SHARED_LIBS=ON -DLLVM_LINK_LLVM_DYLIB=ON "$@"; \
     cmake --build "$work/build" --parallel 4; \
+    if [ "$SPIRV_CCACHE" = 1 ]; then ccache --show-stats > /spirv-ccache/ci.stats; fi; \
     cmake --install "$work/build"; \
     ldconfig; \
     rm -rf "$work"

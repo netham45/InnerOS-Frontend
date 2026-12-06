@@ -11,13 +11,13 @@ runs:
       id: sources
       with:
         path: .cache/deps
-        key: frontend-sources-v1-${{ inputs.profile }}-${{ hashFiles('deps/versions.lock.json', 'toolchain/sdk.lock.json', 'env/env.lock.json', 'deps/sources.py') }}
+        key: frontend-src-v2-${{ inputs.profile }}-${{ hashFiles('deps/versions.lock.json', 'toolchain/sdk.lock.json', 'env/env.lock.json', 'deps/sources.py') }}
     - shell: bash
       env:
         SOURCE_PROFILE: ${{ inputs.profile }}
       run: python3 deps/sources.py "$SOURCE_PROFILE"
     - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      if: steps.sources.outputs.cache-hit != 'true'
+      if: steps.sources.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
       with:
         path: .cache/deps
         key: ${{ steps.sources.outputs.cache-primary-key }}

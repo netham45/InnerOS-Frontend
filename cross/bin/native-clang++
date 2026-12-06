@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${PS5WL_CI_CCACHE:-0} == 1 ]]; then
+    root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+    export CCACHE_DIR="$root/.cache/ccache/mesa-native"
+    exec ccache clang++ "$@"
+fi
+exec clang++ "$@"

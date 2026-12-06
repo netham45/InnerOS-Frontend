@@ -17,6 +17,9 @@ jobs:
   compositor:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -33,8 +36,10 @@ jobs:
       - uses: ./.github/actions/dependency-sources
         with:
           profile: host-ci
-      - name: Build host compositor dependencies
-        run: make deps-host pulse-host
+      - uses: ./.github/actions/ci-dependencies
+        with:
+          mode: prepare
+          profile: host-ci
       - uses: ./.github/actions/core-release
         with:
           tag: ${{ inputs.core_tag || vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
@@ -50,3 +55,7 @@ jobs:
           compositor/tests/quit-session.sh
           compositor/tests/session_ps5.sh
           PS5WL_SESSION_CASE=runtime compositor/tests/session_ps5.sh
+      - uses: ./.github/actions/ci-dependencies
+        with:
+          mode: save
+          profile: host-ci

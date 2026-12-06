@@ -147,8 +147,8 @@ def main():
     # A caller's inherited environment must not opt production into wrapping.
     env.pop('PS5WL_MESA_ALLOC_DSO_WRAP', None)
     env.pop('PS5WL_MESA_ALLOC_DSO_WRAP_NAMES', None)
-    env.setdefault('CC', 'clang')
-    env.setdefault('CXX', 'clang++')
+    env.setdefault('CC', str(ROOT / 'cross/bin/native-clang'))
+    env.setdefault('CXX', str(ROOT / 'cross/bin/native-clang++'))
     common = ['-Dgallium-drivers=', '-Dplatforms=', '-Dglx=disabled', '-Degl=disabled',
               '-Dgbm=disabled', '-Dopengl=false', '-Dgles1=disabled', '-Dgles2=disabled',
               '-Dvalgrind=disabled', '-Dlibunwind=disabled', '-Dzstd=disabled',

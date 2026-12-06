@@ -21,26 +21,15 @@ env:
   PS5WL_GPU_TIMELINE: ${{ github.ref_name == 'v0.1.13' && '1' || '0' }}
   # Runtime setting for the launcher, not a compiled-in socket path.
   INNEROS_RUNTIME_DIR: /data/inneros/run/sock
-  # Meson and pkg-config files contain absolute paths. Build and consume
-  # dependencies in one workspace; cache only for that same absolute path.
-  DEPS_CACHE_PATHS: |
-    .sdk
-    build/host/sysroot
-    build/host/sources
-    build/ps5/sysroot
-    build/ps5/cross.ini
-    build/ps5/native.ini
-    build/ps5/runtime
-    build/ps5/pulseaudio
-    build/mesa/sources
-    build/mesa/tools
-    build/mesa/ps5
 
 jobs:
   # Cherry-pick workflow updates onto the product commit, then add the new tag selector/seal last.
   compositor:
     runs-on: ubuntu-24.04
     timeout-minutes: 105
+    permissions:
+      contents: read
+      packages: write
     env:
       CORE_REPO: netham45/InnerOS-Kernel
       CORE_TAG: ${{ (github.ref_name == 'v0.1.66' && 'v0.1.71') || (github.ref_name == 'v0.1.65' && 'v0.1.70') || (contains(fromJSON('["v0.1.61", "v0.1.62", "v0.1.63", "v0.1.64"]'), github.ref_name) && 'v0.1.69') || (contains(fromJSON('["v0.1.58", "v0.1.59", "v0.1.60"]'), github.ref_name) && 'v0.1.68') || github.ref_name == 'v0.1.57' && 'v0.1.67' || (contains(fromJSON('["v0.1.53", "v0.1.54", "v0.1.55", "v0.1.56"]'), github.ref_name) && 'v0.1.66') || (contains(fromJSON('["v0.1.50", "v0.1.51", "v0.1.52"]'), github.ref_name) && 'v0.1.65') || (contains(fromJSON('["v0.1.48", "v0.1.49"]'), github.ref_name) && 'v0.1.64') || (contains(fromJSON('["v0.1.45", "v0.1.46", "v0.1.47"]'), github.ref_name) && 'v0.1.63') || (contains(fromJSON('["v0.1.43", "v0.1.44"]'), github.ref_name) && 'v0.1.62') || (github.ref_name == 'v0.1.42' && 'v0.1.61') || (contains(fromJSON('["v0.1.40", "v0.1.41"]'), github.ref_name) && 'v0.1.60') || (github.ref_name == 'v0.1.39' && 'v0.1.59') || (contains(fromJSON('["v0.1.37", "v0.1.38"]'), github.ref_name) && 'v0.1.58') || vars.INNEROS_KERNEL_TAG || 'v0.1.2' }}
@@ -68,28 +57,10 @@ jobs:
       - uses: ./.github/actions/dependency-sources
         with:
           profile: ps5-ci
-      - name: Restore pinned dependency builds
-        id: dependencies
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: ./.github/actions/ci-dependencies
         with:
-          path: ${{ env.DEPS_CACHE_PATHS }}
-          key: >-
-            frontend-inneros-ubuntu24-${{ runner.arch }}-${{ github.workspace }}-timeline${{ env.PS5WL_GPU_TIMELINE }}-${{
-            hashFiles('env/**', 'toolchain/**', 'cross/**', 'deps/**',
-            'audio/**', 'common/ps5log/**', 'Makefile', '.github/workflows/frontend.yml') }}
-      - name: Build SDK, wlroots, Mesa and PulseAudio
-        if: steps.dependencies.outputs.cache-hit != 'true'
-        run: |
-          make deps-ps5
-          env/run deps/mesa/build.sh tools
-          env/run deps/mesa/build.sh ps5
-          make pulse-ps5
-      - name: Save pinned dependency builds
-        if: steps.dependencies.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ env.DEPS_CACHE_PATHS }}
-          key: ${{ steps.dependencies.outputs.cache-primary-key }}
+          mode: prepare
+          profile: ps5-ci
 
       - uses: ./.github/actions/core-release
         with:
@@ -181,6 +152,10 @@ jobs:
           name: inneros-frontend
           path: ${{ runner.temp }}/frontend-release/
           if-no-files-found: error
+      - uses: ./.github/actions/ci-dependencies
+        with:
+          mode: save
+          profile: ps5-ci
 
   release:
     needs: compositor
