@@ -6,11 +6,12 @@
 #include <stdio.h>
 
 #define MS 1000000ull
+#define PERIOD_60HZ_NS 16666667ull
 
 int main(void)
 {
     struct ps5_flip_pacing p;
-    ps5_flip_pacing_init(&p);
+    ps5_flip_pacing_init(&p, PERIOD_60HZ_NS);
     assert(ps5_flip_idle_delay_ms(&p, 123, 4 * MS) == 1);                       /* no flip yet: immediately */
     ps5_flip_pacing_flip(&p, 1000 * MS);
     /* due = last + 16.667 - 4 ms = 12.667 ms after the event; from 0.3 ms after it: 12 ms (rounded down) */
@@ -28,9 +29,15 @@ int main(void)
     ps5_flip_pacing_flip(&p, last + 100 * MS + 33 * MS);                        /* a missed vblank is not a sample either */
     assert(p.period_ns == period);
 
+    /* A reported 119.88 Hz mode refines using 8 ms samples, not the old 60 Hz window. */
+    ps5_flip_pacing_init(&p, 8341675);
+    for (unsigned i = 0; i <= 80; i++) ps5_flip_pacing_flip(&p, 1000 * MS + i * 8330000ull);
+    assert(p.period_ns > 8329000ull && p.period_ns < 8331000ull);
+    assert(ps5_flip_idle_delay_ms(&p, p.last_flip_ns, 4 * MS) == 4);
+
     /* timing buckets: submit offset -> honoured / missed */
     struct ps5_flip_timing t;
-    ps5_flip_pacing_init(&p);
+    ps5_flip_pacing_init(&p, PERIOD_60HZ_NS);
     ps5_flip_timing_init(&t);
     ps5_flip_pacing_flip(&p, 100 * MS);
     ps5_flip_timing_submit(&t, &p, 100 * MS + 5 * MS, 0);                       /* frame at +5 ms */
@@ -47,7 +54,7 @@ int main(void)
     /* Replay.  Old: the idle flip is submitted at every completion; a presented frame waits for that flip to complete, is composed
      * then and shown one vblank later.  New: no idle flip until `lead` before the next vblank; a frame presented earlier is
      * composed at once and shown at the next vblank.  `done` is sent at the commit in both (zc_scanout.c output_commit). */
-    const uint64_t V = PS5_FLIP_NOMINAL_NS, arrive = 4 * MS, compose = 1 * MS;
+    const uint64_t V = PERIOD_60HZ_NS, arrive = 4 * MS, compose = 1 * MS;
     uint64_t old_visible = 0, new_visible = 0, old_done_gap = 0, new_done_gap = 0;
     {   /* old */
         uint64_t vblank = 0, frames = 0, last_visible = 0;

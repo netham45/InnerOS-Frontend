@@ -287,6 +287,9 @@ if not meson.is_cross_build()
   tiling_test = executable('tiling-test', 'tests/tiling.c',
     include_directories: include_directories('src/backend/ps5'))
   test('tiling-bounds', tiling_test)
+  flip_pacing_test = executable('flip-pacing-test', 'tests/flip-pacing.c',
+    include_directories: include_directories('src/backend/ps5'))
+  test('ps5-flip-pacing', flip_pacing_test)
   keyroute_test = executable('keyroute-test', ['tests/keyroute.c', 'src/keyroute.c'], dependencies: [xkbcommon])
   test('keyroute', keyroute_test)
   guest_clock_test = executable('guest-clock-test',

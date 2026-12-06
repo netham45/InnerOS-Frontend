@@ -1,8 +1,13 @@
 # PS5 wlroots backend
 
 `backend.c` implements wlroots 0.20 backend/output interfaces. It opens VideoOut
-as SYSTEM (`0xff`), registers three type-12 direct-memory scanouts with
-RegisterBuffers2, and exposes 1920x1080 at 60 Hz. `PS5WL_RENDERER=vulkan`
+as SYSTEM (`0xff`), queries the current HDMI mode with
+`sceVideoOutGetResolutionStatus`, and registers three type-12 direct-memory
+scanouts of that size with `RegisterBuffers2`. This exposes the PS5's mode
+(up to 3840×2160) in `PS5-TV-1` and in the guest's virtio-gpu connector.
+If the firmware reports no usable dimensions, the compositor retains 1080p.
+The mode is picked at startup; set the resolution in PS5 Settings before
+starting InnerOS. `PS5WL_RENDERER=vulkan`
 is the PS5 shipping default after the E0–E4 acceptance ladder: the patched
 wlroots renderer writes directly into registered scanouts and CPU-waits its
 render timeline before the backend submits the flip. The displayed buffer
@@ -19,9 +24,10 @@ converts any CPU XRGB tile-copy source, and converts XBGR scanout words back
 to canonical XRGB before encoding debug PNG. The physical fix needs a
 subsequent console check; host pixel-word tests cover both directions.
 
-Three 10 MiB buffers hold the actual tiled 1080p extent, rounded to 2 MiB
-boundaries (30 MiB total). Allocation searches the full direct-memory pool, as in the PS5
-RADV winsys and prospero-win, rather than SDL's application-only
+Each scanout's tiled extent is rounded to a 2 MiB boundary: 10 MiB per buffer
+at 1080p (30 MiB total), 32 MiB at 2160p (96 MiB total). Allocation searches
+the full direct-memory pool, as in the PS5 RADV winsys and prospero-win, rather
+than SDL's application-only
 `AllocateMainDirectMemory` subrange. On firmware 10.60 a plain elfldr payload
 returned `0x80020023` for SDL's 64 MiB main allocation, but the full-pool
 20 MiB allocation, mapping and RegisterBuffers2 all returned zero. The optional

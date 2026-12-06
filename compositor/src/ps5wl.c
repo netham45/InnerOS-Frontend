@@ -1753,7 +1753,13 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 
 	if (toplevel->xdg_toplevel->base->initial_commit) {
 #ifdef PS5WL_PS5
-		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, 1920, 1080);
+		if (!wl_list_empty(&toplevel->server->outputs)) {
+			struct tinywl_output *first = wl_container_of(
+				toplevel->server->outputs.next, first, link);
+			int width, height;
+			wlr_output_effective_resolution(first->wlr_output, &width, &height);
+			wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, width, height);
+		}
 		wlr_xdg_toplevel_set_maximized(toplevel->xdg_toplevel, true);
 #else
 		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, 0, 0);

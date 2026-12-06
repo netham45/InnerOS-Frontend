@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#define CAPTURE_MAX_WIDTH 3840
 struct ps5_capture {
  int fd;
  struct wl_event_source *source;
@@ -51,9 +52,9 @@ static int capture_ready(int fd, uint32_t mask, void *data) {
  static const unsigned char signature[] = {137,80,78,71,13,10,26,10};
  unsigned char ihdr[13] = {0}; be32(ihdr, capture->width); be32(ihdr + 4, capture->height); ihdr[8] = 8; ihdr[9] = 2;
  int rc = send_all(client, signature, sizeof(signature)) || chunk(client, "IHDR", ihdr, sizeof(ihdr));
- /* At 1080p one RGB row + filter fits a single stored DEFLATE block. The
-  * event loop does not mutate either scanout during this synchronous read. */
- unsigned char row[2 + 5 + 1 + 1920 * 3 + 4]; uint32_t a = 1, b = 0;
+ /* One RGB row + filter fits a single stored DEFLATE block. The event
+  * loop does not mutate either scanout during this synchronous read. */
+ unsigned char row[2 + 5 + 1 + capture->width * 3 + 4]; uint32_t a = 1, b = 0;
  for (unsigned y = 0; !rc && y < capture->height; ++y) {
   size_t at = 0;
   if (y == 0) { row[at++] = 0x78; row[at++] = 0x01; }
@@ -76,7 +77,7 @@ static int capture_ready(int fd, uint32_t mask, void *data) {
 }
 struct ps5_capture *ps5_capture_create(struct wl_event_loop *loop,
  unsigned width, unsigned height, uint32_t (*pixel)(void *, unsigned, unsigned), void *data) {
- if (width > 1920) return NULL;
+ if (width > CAPTURE_MAX_WIDTH) return NULL;
  struct ps5_capture *capture = calloc(1, sizeof(*capture)); if (!capture) return NULL;
  capture->fd = socket(AF_INET, SOCK_STREAM, 0);
  if (capture->fd < 0) { free(capture); return NULL; }

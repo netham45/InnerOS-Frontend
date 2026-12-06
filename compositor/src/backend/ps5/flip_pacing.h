@@ -11,19 +11,22 @@
 
 #include <stdint.h>
 
-#define PS5_FLIP_NOMINAL_NS 16666667ull
 #define PS5_FLIP_TIMING_BUCKETS 10u       /* 2 ms wide: [0,2) ... [18,inf) */
 #define PS5_FLIP_BUCKET_NS 2000000ull
 
 struct ps5_flip_pacing {
     uint64_t period_ns;      /* vblank interval, measured between consecutive completions */
+    uint64_t min_ns, max_ns; /* one-vblank sample bounds around the reported rate */
     uint64_t last_flip_ns;   /* completion event time of the flip that is on screen (0: none yet) */
 };
 
-static inline void ps5_flip_pacing_init(struct ps5_flip_pacing *p)
+static inline void ps5_flip_pacing_init(struct ps5_flip_pacing *p, uint64_t nominal_ns)
 {
-    p->period_ns = PS5_FLIP_NOMINAL_NS;
-    p->last_flip_ns = 0;
+    *p = (struct ps5_flip_pacing){
+        .period_ns = nominal_ns,
+        .min_ns = nominal_ns - nominal_ns / 6,
+        .max_ns = nominal_ns + nominal_ns / 6,
+    };
 }
 
 /* A flip completed at when_ns.  Consecutive completions one vblank apart refine the period (EMA 1/8); a longer gap (idle pause,
@@ -32,7 +35,7 @@ static inline void ps5_flip_pacing_flip(struct ps5_flip_pacing *p, uint64_t when
 {
     if (p->last_flip_ns && when_ns > p->last_flip_ns) {
         const uint64_t interval = when_ns - p->last_flip_ns;
-        if (interval >= 14000000ull && interval <= 19000000ull)
+        if (interval >= p->min_ns && interval <= p->max_ns)
             p->period_ns = (p->period_ns * 7 + interval) / 8;
     }
     p->last_flip_ns = when_ns;

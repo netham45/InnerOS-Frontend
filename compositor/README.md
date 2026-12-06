@@ -82,7 +82,8 @@ wipe Meson's cached compiler identity before rebuilding; incremental reconfigure
 compiler that bypasses the PS5 descriptor compatibility layer.
 The pinned evdev/pc105/us XKB keymap is compiled on the build host and embedded;
 no console XKB files or shell are required. New PS5 windows are maximized to
-1920x1080. Keyboard/mouse and DualSense poll at 250 Hz. The PS5 guest sees
+the PS5's current output resolution, detected when InnerOS starts.
+Keyboard/mouse and DualSense poll at 250 Hz. The PS5 guest sees
 the DualSense as separate standard virtio-input gamepad and two-slot multitouch
 touchpad (`BTN_TOUCH`, tool count, buttonpad click); Linux libinput supplies
 tap-to-click and two-finger scrolling. Sticks, Cross and triggers are **not**

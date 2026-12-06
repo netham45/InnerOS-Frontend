@@ -10,6 +10,7 @@ struct kevent;
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 struct ps5_video_buffer { void *data; uint64_t reserved[3]; };
+struct ps5_video_resolution_status;
 struct ps5_video_attr { uint8_t reserved[80]; };
 int sceSystemServiceHideSplashScreen(void);
 /* Payload Manager v0.5.2 src/process_mgr.c; natural SDK alignment. */
@@ -31,6 +32,7 @@ int sceKernelWaitEqueue(struct kevent *, struct kevent *, int, int *, unsigned *
 int sceKernelDeleteEqueue(struct kevent *);
 int sceVideoOutOpen(int, int, int, const void *);
 int sceVideoOutClose(int);
+int sceVideoOutGetResolutionStatus(int, struct ps5_video_resolution_status *);
 int sceVideoOutAddFlipEvent(struct kevent *, int, void *);
 int sceVideoOutSetFlipRate(int, int);
 int sceVideoOutSubmitFlip(int, int, uint32_t, int64_t);
