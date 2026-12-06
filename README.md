@@ -56,6 +56,13 @@ make deps-host compositor-host
 compositor/tests/smoke.sh
 ```
 
+GitHub CI re-verifies the pinned source archives and shares the build image
+and separate host/PS5 dependency snapshots in
+`ghcr.io/netham45/inneros-frontend-ci-cache`. The image key includes the
+authenticated apt package selection. The PS5 snapshot is taken before Core
+selection; the workflow still builds the compositor against the selected
+Core and checks its seal and receipts before publishing the snapshot.
+
 ### Development on PS5
 
 Set the PS5's address and use the included deployment and diagnostic tool:
