@@ -11,7 +11,19 @@ fi
 uris=$(mktemp)
 trap 'rm -f -- "$uris"' EXIT
 apt-get install -y --no-install-recommends --print-uris "$@" \
-    | awk '/^\047/ {url=$1; sub(/\047$/, "", url); sub(/^.*\//, "", url); print url, $3}' \
+    | awk '
+        function uri_decode(s,    hex,out,hi,lo) {
+            hex="0123456789abcdef"
+            while (match(s,/%[0-9a-fA-F][0-9a-fA-F]/)) {
+                hi=index(hex,tolower(substr(s,RSTART+1,1)))-1
+                lo=index(hex,tolower(substr(s,RSTART+2,1)))-1
+                out=out substr(s,1,RSTART-1) sprintf("%c",16*hi+lo)
+                s=substr(s,RSTART+3)
+            }
+            return out s
+        }
+        /^\047/ {url=$1; sub(/\047$/, "", url); sub(/^.*\//, "", url); print uri_decode(url), $3}
+    ' \
     | sort -u > "$uris"
 /usr/lib/apt/apt-helper cat-file /var/lib/apt/lists/*_Packages* \
     | awk -v RS='' -F '\n' '
