@@ -191,6 +191,9 @@ if not meson.is_cross_build()
   test('venus-render-workers', executable('venus-render-workers-test',
     'tests/venus-render-workers.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']), timeout: 4)
+  test('render-worker-progress', executable('render-worker-progress-test',
+    'tests/render-worker-progress.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']), timeout: 3)
   if host_machine.system() == 'linux' and host_machine.cpu_family() == 'x86_64'
     test('venus-pc-profile', executable('venus-pc-profile-test', 'tests/venus-pc-profile.c',
       dependencies: [threads, meson.get_compiler('c').find_library('dl')],
@@ -204,6 +207,9 @@ if not meson.is_cross_build()
   endif
   listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c',
     override_options: ['b_ndebug=false'], include_directories: inc)
+  test('render-stop-wait', executable('render-stop-wait-test',
+    'tests/render-stop-wait.c', dependencies: threads,
+    override_options: ['b_ndebug=false']), timeout: 3)
   test('unix-listener', listener_test)
   if host_machine.system() == 'linux'
     trace_test = executable('ps5-wire-trace-test', 'tests/ps5-wire-trace.c',

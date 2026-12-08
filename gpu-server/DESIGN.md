@@ -865,6 +865,15 @@ Linux enters DEAD. An `ENXIO` response alone is not proof that exports were
 revoked: gpud may forget local tokens and reset the adapter budget without
 UNMAP only after the core accepts `QUIESCE_DONE` for its pmap.
 
+The Venus server's thread-worker join uses a 30-second *idle* deadline, reset
+whenever a context finishes. Exceeding the shared five-second drain budget is
+not a sticky device wedge. A stop only succeeds after the vtest clients,
+scanout reaper (including dumb windows), virgl cleanup, render clients, Venus
+context workers and outstanding fences are gone. If any stage remains unsafe,
+the compositor keeps the donor process and memory alive and retries; it must
+not call native process exit on a drain refusal. An external force-kill of that
+parked owner remains unsafe until the core process-exit quiesce bypass is fixed.
+
 HOST3D blobs and Venus shareable images are distinct resources and still
 retain their own import ownership until their producer/consumer
 lifetime contract is implemented; the in-place change removes only virgl's
@@ -907,6 +916,19 @@ under a live view). Native tests: `tests/vtest-dumb-scanout.py` (real gpud
 code, in-process ticket probe), `tests/ps5-dumb-scanout-wire.c`,
 `compositor/tests/session-dumb-adapter.c` (fake SDK, extent-crossing runs),
 `compositor/tests/zc-import-host.c` (LINEAR import and redraw on lavapipe).
+
+## GPUD stop and guest donor ownership
+
+The shared five-second GPUD drain budget is not a device-wedge verdict.
+`render_stop_wait` extends its 30-second idle deadline when a stock render
+context worker actually returns from Vulkan/fence cleanup (pinned renderer
+patch `0121-render-worker-finalization-progress.patch`), and only a joined
+render-server thread proves all of its workers have stopped. Success also
+requires joined vtest/virgl cleanup, no pending dumb scanout windows, and zero
+remaining GPUD contexts and fences. On any refused drain, the compositor
+retries and stays alive with the donor owned; it must not HALT, return that
+RAM or exit. An external SIGKILL bypasses this protection: operators must
+not force-kill a compositor parked in drain until the core exit hook is fixed.
 
 ## Refused backing and the poisoned guest context (G5 prep)
 

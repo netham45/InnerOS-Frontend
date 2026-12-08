@@ -1,0 +1,22 @@
+render-worker: publish each completed context worker for progress-aware GPUD stop
+
+The thread-worker wrapper owns its context and returns only after that context's
+Vulkan/fence teardown. Notify the in-process render-server wrapper immediately
+after the worker returns; its atomic count extends the stop idle deadline while
+other context workers continue finalizing. The server thread still has to finish
+and be joined before GPUD reports success.
+
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -229,9 +229,11 @@
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
++extern void ps5wl_render_worker_finished(void);
+ static int
+ render_worker_thread_main(void *data)
+ {
+    struct render_worker *worker = data;
+    const int result = worker->thread_func(worker->thread_data);
++   ps5wl_render_worker_finished();
+    atomic_store_explicit(&worker->done, true, memory_order_release);
+    return result;
+ }

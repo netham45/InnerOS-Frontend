@@ -2035,13 +2035,19 @@ int32_t sceKernelMapDirectMemory(void **address, size_t length, int protection, 
 int64_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end, size_t alignment, int64_t *physical_start, size_t *available);
 int32_t sceKernelMunmap(void *address, size_t length);
+/* Prefer the region proven usable after the Dec 8 low-range corruption.
+ * Keep the old full-pool search as a capacity fallback, not as a second
+ * allocation mixed into the preferred contiguous donor. */
+#define PS5WL_DONOR_HIGH_START (4ll << 30)
+static int64_t donation_search_start = PS5WL_DONOR_HIGH_START;
 #if defined(PS5WL_DONATION_WINDOWED)
 int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment);
 #define PS5WL_MAP_FIXED 0x10
 #endif
 
 static int sce_alloc(size_t len, size_t align, int64_t *phys) {
-	return sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), len, align, PS5WL_DMEM_TYPE_CPU, phys);
+	return sceKernelAllocateDirectMemory(donation_search_start, sceKernelGetDirectMemorySize(),
+			len, align, PS5WL_DMEM_TYPE_CPU, phys);
 }
 static int sce_map(void **va, size_t len, int64_t phys, size_t align) {
 	return sceKernelMapDirectMemory(va, len, PS5WL_PROT_CPU_RW, 0, phys, align);
@@ -2079,39 +2085,51 @@ static struct ps5wl_donation donation;
 
 #if !defined(PS5WL_DONATION_WINDOWED)
 static int ps5_donate_adaptive(unsigned target_mib, unsigned slack_mib) {
-	int rc;
+	const int64_t starts[] = { PS5WL_DONOR_HIGH_START, 0 };
+	unsigned capacity[2] = { target_mib / 1024, target_mib / 1024 };
+	const unsigned requested = target_mib / 1024;
+	int rc = -ENOMEM;
 
-	size_t available = 0;
-	int64_t start = -1;
-	unsigned target = target_mib / 1024;
-	const int query_rc = sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(),
-			1ull << 30, &start, &available);
-	if (query_rc == 0) {
-		unsigned n = available / (1ull << 30);
-		if (n < target)
-			target = n;
+	for (unsigned range = 0; range < 2; range++) {
+		size_t available = 0;
+		int64_t first = -1;
+		int query_rc = -ENOMEM;
+
+		if (starts[range] < sceKernelGetDirectMemorySize())
+			query_rc = sceKernelAvailableDirectMemorySize(starts[range],
+					sceKernelGetDirectMemorySize(), 1ull << 30, &first, &available);
+		if (query_rc == 0 && available / (1ull << 30) < capacity[range])
+			capacity[range] = available / (1ull << 30);
+		if (starts[range] >= sceKernelGetDirectMemorySize())
+			capacity[range] = 0;
+		wlr_log(WLR_INFO, "session: whole-GiB direct-memory query range=%s rc=0x%x start=0x%llx available=%zu MiB; target=%u GiB",
+				range ? "full-pool fallback" : "preferred >=4GiB",
+				(unsigned)query_rc, (unsigned long long)(uint64_t)first,
+				available >> 20, capacity[range]);
 	}
-	wlr_log(WLR_INFO, "session: whole-GiB direct-memory query rc=0x%x start=0x%llx available=%zu MiB; target=%u GiB",
-			(unsigned)query_rc, (unsigned long long)(uint64_t)start,
-			available >> 20, target);
-	if (target < 2) {
+	if (requested < 2) {
 		wlr_log(WLR_ERROR, "session: adaptive donor needs at least two whole contiguous GiB");
 		return -ENOMEM;
 	}
-	for (; target >= 2; target--) {
-		rc = ps5wl_donation_alloc(&donate_ops, &donation, target * 1024, 1024);
-		if (rc == 0)
-			break; /* each GiB is aligned/contiguous; nothing donated yet */
-		if (rc != -ENOMEM)
-			return rc;
-		if (target > 2)
-			wlr_log(WLR_INFO, "session: %u GiB allocation failed before DONATE; all extents released, retrying %u GiB",
-					target, target - 1);
+	for (unsigned n = requested; n >= 2; n--) {
+		for (unsigned range = 0; range < 2; range++) {
+			if (n > capacity[range])
+				continue;
+			donation_search_start = starts[range];
+			rc = ps5wl_donation_alloc(&donate_ops, &donation, n * 1024, 1024);
+			if (rc == 0)
+				goto retained; /* all GiB aligned/contiguous; nothing donated yet */
+			if (rc != -ENOMEM)
+				return rc;
+		}
+		if (n > 2)
+			wlr_log(WLR_INFO, "session: %u GiB unavailable in both ranges before DONATE; all partial extents released, retrying %u GiB",
+					n, n - 1);
 	}
-	if (rc != 0) {
-		wlr_log(WLR_ERROR, "session: cannot retain two contiguous whole GiB; refusing guest BOOT");
-		return rc;
-	}
+	wlr_log(WLR_ERROR, "session: cannot retain two contiguous whole GiB; refusing guest BOOT");
+	return -ENOMEM;
+
+retained:
 	if (donation.total <= (uint64_t)(slack_mib + 16) << 20) {
 		wlr_log(WLR_ERROR, "session: donated RAM cannot leave %u MiB BOOT reserve; releasing all extents",
 				slack_mib);
@@ -2140,14 +2158,38 @@ static int ps5_donate_ram(void *ctx) {
 			target, (unsigned)PS5WL_DONATE_EXTENT_MIB,
 #if defined(PS5WL_DONATION_WINDOWED)
 			"reused window");
-	rc = ps5wl_donation_alloc_window(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
+	donation_search_start = PS5WL_DONOR_HIGH_START;
+	rc = donation_search_start < sceKernelGetDirectMemorySize() ?
+		ps5wl_donation_alloc_window(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB) : -ENOMEM;
+	if (rc == -ENOMEM) {
+		wlr_log(WLR_INFO, "session: preferred >=4GiB range cannot satisfy %u MiB; retrying original full-pool search", target);
+		donation_search_start = 0;
+		rc = ps5wl_donation_alloc_window(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
+	}
 #else
 			ps5wl_runtime.adaptive ? "mapped extents; adaptive whole GiB" : "mapped extents");
-	rc = ps5wl_runtime.adaptive ? ps5_donate_adaptive(target, slack) :
-		ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
+	if (ps5wl_runtime.adaptive)
+		rc = ps5_donate_adaptive(target, slack);
+	else {
+		donation_search_start = PS5WL_DONOR_HIGH_START;
+		rc = donation_search_start < sceKernelGetDirectMemorySize() ?
+			ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB) : -ENOMEM;
+		if (rc == -ENOMEM) {
+			wlr_log(WLR_INFO, "session: preferred >=4GiB range cannot satisfy %u MiB; retrying original full-pool search", target);
+			donation_search_start = 0;
+			rc = ps5wl_donation_alloc(&donate_ops, &donation, target, PS5WL_DONATE_EXTENT_MIB);
+		}
+	}
 #endif
 	if (rc < 0)
 		return rc;
+	wlr_log(WLR_INFO, "session: donor range selected=%s search_start=0x%llx first_offset=0x%llx donor_mib=%llu requested_mib=%u reason=%s",
+			donation_search_start ? "preferred >=4GiB" : "full-pool fallback",
+			(unsigned long long)(uint64_t)donation_search_start,
+			(unsigned long long)(uint64_t)donation.ext[0].phys,
+			(unsigned long long)(donation.total >> 20), target,
+			donation_search_start ? "preferred range satisfied this contiguous size" :
+			"preferred range could not satisfy this contiguous size");
 #if defined(PS5WL_DONATION_DMAP)
 	rc = ps5wl_donation_donate_ex(&donate_ops, &donation, LKL_RAM_F_DMAP);
 #else

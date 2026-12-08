@@ -11,6 +11,20 @@
 #include "render_server.h"
 
 static pthread_once_t log_once = PTHREAD_ONCE_INIT;
+/* Published only after a stock context worker returns from its Vulkan and
+ * fence teardown. The completion count is monotonic across sessions. */
+static atomic_uint_fast64_t worker_finalizations;
+
+void ps5wl_render_worker_finished(void)
+{
+   atomic_fetch_add_explicit(&worker_finalizations, 1, memory_order_release);
+}
+
+uint64_t ps5wl_render_worker_finished_count(void)
+{
+   return atomic_load_explicit(&worker_finalizations, memory_order_acquire);
+}
+
 
 static void log_init_once(void)
 {

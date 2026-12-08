@@ -194,7 +194,7 @@ Compositor API, called from `main` before backend init:
 struct ps5wl_gpud_config { const char *vtest_path, *render_path;
   uint64_t host_bytes_per_ctx, device_bytes_per_ctx; unsigned max_ctx; };
 int  ps5wl_gpud_start(const struct ps5wl_gpud_config *);  /* loads RADV, vkr_renderer_init */
-int  ps5wl_gpud_stop(unsigned drain_ms);                  /* 0 drained, -EBUSY wedged */
+int  ps5wl_gpud_stop(unsigned drain_ms);                  /* 0 fully drained, -EBUSY retain owner and retry */
 ```
 
 ### 4.2 Memory contract

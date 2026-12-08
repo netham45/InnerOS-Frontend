@@ -106,9 +106,10 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config);
  * Zink/vrend renderer and require both virgl capsets; never boot a stock guest
  * when it would silently fall back to software GL. Returns 0 or -ENODEV. */
 int ps5wl_gpud_require_virgl(void);
-/* Stops accepting and disconnects clients. Returns -EBUSY if worker/vrend
- * drain expires; native process retains renderer and guest windows until
- * the core HALT quiesce succeeds. */
+/* Stops accepting and disconnects clients. Returns 0 only after vtest,
+ * scanout, virgl, render and Venus workers/fences have completed; -EBUSY
+ * retains their owners and mappings for a later retry. A shared drain-budget
+ * timeout alone must not latch a permanent GPU wedge or release donor RAM. */
 int ps5wl_gpud_stop(unsigned drain_ms);
 /* S2 (linux-dmabuf over shared memory): returns once the GPU work that every connection holding the shared-memory object `fd` (its creator and the importers,
  * resolved by object identity) had submitted BEFORE this call has retired, so the pages are final for what was drawn so far.  0 = idle, or `fd` is not a resource of

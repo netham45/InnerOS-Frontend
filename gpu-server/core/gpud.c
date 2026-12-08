@@ -7,6 +7,7 @@
 #include "ps5wl_vulkan.h"
 #include "ps5wl_render_server.h"
 #include "venus_metrics.h"
+#include "render_stop_wait.h"
 #include <inttypes.h>
 #include <stdatomic.h>
 #include "../vtest/vtest.h"
@@ -37,6 +38,9 @@
 #endif
 #ifdef PS5WL_PS5
 #include "ps5log.h"
+/* The compositor watchdog owns SIGUSR2 and writes register/stack samples to the flight log. */
+extern int ps5_safety_sample_thread(pthread_t thread) __attribute__((weak));
+extern void ps5_safety_grace(unsigned ms) __attribute__((weak));
 int sceKernelAvailableFlexibleMemorySize(size_t *available);
 #endif
 
@@ -139,6 +143,9 @@ static atomic_bool stopping, wedged;
 static int control_fd = -1;
 static pthread_t server_thread;
 static bool server_running;
+static pthread_mutex_t server_done_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t server_done_cond = PTHREAD_COND_INITIALIZER;
+static bool server_done;
 static atomic_bool first_blob, first_fence;
 static bool (*direct_available)(void);
 static uint64_t (*direct_register)(void *, uint64_t);
@@ -360,6 +367,10 @@ static void *server_main(void *arg)
     const int fd = (int)(intptr_t)arg;
     const bool ok = ps5wl_render_server_run(fd);
     gpud_note("venus render server ended ok=%d", ok);
+    pthread_mutex_lock(&server_done_lock);
+    server_done = true;
+    pthread_cond_signal(&server_done_cond);
+    pthread_mutex_unlock(&server_done_lock);
     return NULL;
 }
 static bool render_server_start(void)
@@ -368,6 +379,9 @@ static bool render_server_start(void)
     if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) { gpud_note("venus render server: socketpair failed errno=%d", errno); return false; }
     fcntl(pair[0], F_SETFD, FD_CLOEXEC);
     fcntl(pair[1], F_SETFD, FD_CLOEXEC);
+    pthread_mutex_lock(&server_done_lock);
+    server_done = false;
+    pthread_mutex_unlock(&server_done_lock);
     if (pthread_create(&server_thread, NULL, server_main, (void *)(intptr_t)pair[1])) {
         close(pair[0]); close(pair[1]);
         gpud_note("venus render server: thread create failed");
@@ -400,12 +414,43 @@ static void render_context_remove(uint32_t id)
     control_release();
 }
 
-static void render_server_stop(void)
+/* A context finalization can take longer than the shared GPUD drain budget.
+ * Only the stock server's completed thread join proves its workers and Vulkan
+ * devices are gone; a timeout must retain every backing and permit retry. */
+static int render_server_stop(unsigned shared_ms)
 {
     control_acquire("close_control");
-    if (control_fd >= 0) { close(control_fd); control_fd = -1; }   /* EOF ends the server loop */
+    if (control_fd >= 0) {
+        shutdown(control_fd, SHUT_RDWR);
+        close(control_fd);
+        control_fd = -1;
+    }
     control_release();
-    if (server_running) { pthread_join(server_thread, NULL); server_running = false; }
+    if (!server_running) return 0;
+    bool shared_expired;
+    int result = render_stop_wait(&server_done_lock, &server_done_cond, &server_done,
+                                  ps5wl_render_worker_finished_count, shared_ms, 30000,
+#ifdef PS5WL_PS5
+                                  ps5_safety_grace,
+#else
+                                  NULL,
+#endif
+                                  &shared_expired);
+    if (result) {
+        gpud_note("venus render server made no context-finalization progress for 30000 ms; retaining native GPU resources");
+#ifdef PS5WL_PS5
+        if (ps5_safety_sample_thread) {
+            int rc = ps5_safety_sample_thread(server_thread);
+            gpud_note("venus render server outer stack sample rc=%d", rc);
+        }
+#endif
+        return -EBUSY;
+    }
+    if (shared_expired)
+        gpud_note("venus render server exceeded shared %u ms budget but completed all context finalizations", shared_ms);
+    pthread_join(server_thread, NULL);
+    server_running = false;
+    return 0;
 }
 
 uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
@@ -945,10 +990,8 @@ int ps5wl_gpud_stop(unsigned drain_ms)
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
     int shutdown_result = gpud_vtest_shutdown(drain_ms);
-    if (shutdown_result) {
-        gpud_mark_wedged(0, "vtest accept shutdown timed out; retaining native GPU resources");
-        return -EBUSY;
-    }
+    if (shutdown_result)
+        return -EBUSY; /* A shared-budget timeout is retryable, not a device wedge. */
     gpud_render_shutdown();
     clock_gettime(CLOCK_MONOTONIC, &end);
     int64_t elapsed = (end.tv_sec - start.tv_sec) * INT64_C(1000) +
@@ -960,15 +1003,26 @@ int ps5wl_gpud_stop(unsigned drain_ms)
               (end.tv_nsec - start.tv_nsec) / 1000000;
     left = elapsed < drain_ms ? drain_ms - elapsed : 0;
     int render_result = gpud_render_drain(left);
-    if (result || render_result) {
-        gpud_mark_wedged(0, "drain timed out");
-        return -EBUSY;
-    }
+    if (result || render_result)
+        return -EBUSY; /* Retain ownership and retry rather than latching wedged. */
     if (gpud_is_wedged()) return -EBUSY;
     if (!renderer_fini_done) {
-        render_server_stop();
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        elapsed = (end.tv_sec - start.tv_sec) * INT64_C(1000) +
+                  (end.tv_nsec - start.tv_nsec) / 1000000;
+        left = elapsed < drain_ms ? drain_ms - elapsed : 0;
+        if (render_server_stop(left))
+            return -EBUSY;
         renderer_fini_done = true;
     }
+    /* vtest_drain has joined clients, scanout reaper and virgl cleanup.
+     * render_server_stop joined the stock server and its Vulkan workers. */
+    if (atomic_load_explicit(&context_count, memory_order_acquire) != 0
+#ifdef PS5WL_PS5
+        || atomic_load_explicit(&venus_fences, memory_order_acquire) != 0
+#endif
+        )
+        return -EBUSY;
     if (direct_reap) direct_reap();
     venus_profile_stop();
     pthread_mutex_lock(&registry_lock);

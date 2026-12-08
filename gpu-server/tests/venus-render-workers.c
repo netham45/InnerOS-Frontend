@@ -10,6 +10,7 @@
 
 #include "render_context.h"
 #include "render_worker.h"
+#include "ps5wl_render_server.h"
 
 struct completion {
     pthread_mutex_t mutex;
@@ -76,6 +77,7 @@ int main(void)
     struct completion old = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false};
     struct completion new = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false};
     struct completion *a = &old, *b = &new;
+    const uint64_t finalized_before = ps5wl_render_worker_finished_count();
     struct render_worker_jail *jail = render_worker_jail_create(2, RENDER_WORKER_JAIL_SECCOMP_NONE, NULL);
     assert(jail);
     struct render_worker *dying = render_worker_create(jail, close_context, &a, sizeof(a));
@@ -88,6 +90,7 @@ int main(void)
     wait_entered(&new);
     /* Withdrawn-but-running workers still count against the resource cap. */
     assert(!render_worker_create(jail, close_context, &b, sizeof(b)));
+    assert(ps5wl_render_worker_finished_count() == finalized_before);
     release(&old);
     struct render_worker *replacement = NULL;
     for (unsigned i = 0; i < 500 && !replacement; i++) {
@@ -96,10 +99,12 @@ int main(void)
         if (!replacement) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
     assert(replacement);
+    assert(ps5wl_render_worker_finished_count() >= finalized_before + 1);
     render_worker_destroy(jail, replacement);
     render_worker_destroy(jail, other);
     release(&new);
     render_worker_jail_destroy(jail);
+    assert(ps5wl_render_worker_finished_count() == finalized_before + 3);
     pthread_cond_destroy(&old.cond);
     pthread_cond_destroy(&new.cond);
     pthread_mutex_destroy(&old.mutex);

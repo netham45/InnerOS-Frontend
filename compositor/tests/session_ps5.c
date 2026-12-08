@@ -110,10 +110,27 @@ static char guest_log_line[256], journal_log_line[1024], quartet_last_line[1024]
 static atomic_int ledger_test_mode, ledger_boot_ready, ledger_host_records, ledger_first_ms;
 static struct timespec ledger_boot_at;
 static int probe_during_boot, log_during_boot, journal_during_boot;
+static atomic_int host_stall_reads[2], host_stall_disabled, host_stall_enabled;
+static unsigned high_capacity_gib;
+static int force_high_fail;
+static int64_t last_donor_search_start;
+static int donor_high_selected, donor_fallback_selected;
 void ps5_safety_guest_printk(void) {}
 void ps5_safety_wait_boot_halt(void) {}
 void _wlr_log(int importance, const char *fmt, ...) {
 	(void)importance;
+	if (strstr(fmt, "session: donor range selected=")) {
+		char line[512];
+		va_list selected_ap;
+		va_start(selected_ap, fmt);
+		vsnprintf(line, sizeof(line), fmt, selected_ap);
+		va_end(selected_ap);
+		if (strstr(line, "selected=preferred >=4GiB"))
+			donor_high_selected++;
+		if (strstr(line, "selected=full-pool fallback"))
+			donor_fallback_selected++;
+		return;
+	}
 	if (strstr(fmt, "guest-console:") == NULL &&
 			strstr(fmt, "guest-process:") == NULL &&
 			strstr(fmt, "guest-gpu:") == NULL &&
@@ -228,17 +245,21 @@ static int allocated_extents, mapped_views;
 static int alloc_fail, alloc_ceiling, alloc_calls, failed_allocs, pre_donate_releases;
 static int window_reservations, donated_runs;
 int32_t sceKernelAllocateDirectMemory(int64_t s, int64_t e, size_t len, size_t align, int type, int64_t *phys) {
-	(void)s; (void)e;
+	(void)e;
+	last_donor_search_start = s;
 	alloc_calls++;
 #if defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_EXTENT_MIB == 1024
 	if (align != (1ull << 30) || len != (1ull << 30)) return -1;
 #else
 	(void)align;
 #endif
-	if (alloc_fail || type != 12 || (alloc_ceiling && allocated_extents >= alloc_ceiling)) {
+	if (alloc_fail || type != 12 || (alloc_ceiling && allocated_extents >= alloc_ceiling) ||
+			(force_high_fail && s >= (4ll << 30))) {
 		failed_allocs++;
 		return -1;
 	}
+	if (next_phys < s)
+		next_phys = s;
 	*phys = next_phys; next_phys += (int64_t)len; allocated_extents++; note("sce_alloc");
 	return 0;
 }
@@ -274,7 +295,12 @@ int32_t sceKernelMapDirectMemory(void **address, size_t len, int prot, int flags
 }
 int64_t sceKernelGetDirectMemorySize(void) { return 12ll << 30; }
 int32_t sceKernelAvailableDirectMemorySize(int64_t s, int64_t e, size_t align, int64_t *start, size_t *avail) {
-	(void)s; (void)e; (void)align; *start = 0; *avail = (size_t)((12ll << 30) - (int64_t)allocated_extents * (16ll << 20)); return 0;
+	(void)align;
+	*start = s;
+	*avail = (size_t)((e - s) - (int64_t)allocated_extents * (16ll << 20));
+	if (high_capacity_gib && s >= (4ll << 30) && *avail > ((size_t)high_capacity_gib << 30))
+		*avail = (size_t)high_capacity_gib << 30;
+	return 0;
 }
 int32_t sceKernelMunmap(void *address, size_t len) { (void)len; free(address); mapped_views--; return 0; }
 int32_t sceKernelReserveVirtualRange(void **address, size_t len, int flags, size_t align) {
@@ -1028,6 +1054,10 @@ static void done(void *data, bool clean) { (void)data; done_called = true; done_
 static void reset(void) {
 	trace[0] = 0; ml_attached = 0; ml_attach_rc = 0; ml_hello_bad = 0; fake_fw_table = 0xffff800000012340ULL; allocated_extents = 0; mapped_views = 0; alloc_fail = alloc_ceiling = alloc_calls = failed_allocs = pre_donate_releases = 0;
 	next_phys = 0x100000000LL;
+	high_capacity_gib = 0;
+	force_high_fail = 0;
+	last_donor_search_start = 0;
+	donor_high_selected = donor_fallback_selected = 0;
 	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
 	disk_journal_spawn_calls = disk_journal_wait_calls = last_snapshot_disk_journal = 0;
@@ -1355,12 +1385,28 @@ int main(void) {
 			mapped_views == 0 && boot_ram_mib_seen == 3072 &&
 			donated_flags == LKL_RAM_F_KLEAVES,
 			"12 additive extents share a VA, donation survives the window unmap and BOOT");
+	CHECK(donor_high_selected == 1 && donor_fallback_selected == 0 &&
+			last_donor_search_start == (4ll << 30),
+			"3 GiB windowed donation prefers >=4 GiB DirectMemory offsets");
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED &&
 			donated_bytes == 0 && donated_runs == 0 && allocated_extents == 0 &&
 			mapped_views == 0 && strstr(trace, "RAM_RETURN,sce_release,") != NULL,
 			"windowed Quit returns ALL physical runs before releasing them");
+	ps5wl_session_destroy(s);
+	reset();
+	next_phys = 0x40000000LL;
+	force_high_fail = 1;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "3 GiB windowed full-pool fallback starts");
+	CHECK(donor_high_selected == 0 && donor_fallback_selected == 1 &&
+			last_donor_search_start == 0 && donated_bytes == (3072ull << 20),
+			"fallback uses the original full-pool search only after preferred range fails");
+	ps5wl_session_quit(s, false);
+	run_until_done(loop, 3000);
+	CHECK(done_called && done_clean && allocated_extents == 0,
+			"fallback releases every windowed donor extent on orderly Quit");
 	ps5wl_session_destroy(s);
 #elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 8192
 	/* The GPU desktop's eight-GiB donor leaves room for RADV/Zink and
@@ -1374,12 +1420,28 @@ int main(void) {
 			boot_ram_mib_seen == 8000 && donated_flags == LKL_RAM_F_DMAP &&
 			window_reservations == 0 && alloc_calls == 8 &&
 			failed_allocs == 0, "DONATE 8192 MiB, BOOT 8000 MiB; eight mapped whole-GiB extents");
+	CHECK(donor_high_selected == 1 && donor_fallback_selected == 0 &&
+			last_donor_search_start == (4ll << 30),
+			"adaptive donor prefers the high direct-memory range");
 	ps5wl_session_quit(s, false);
 	run_until_done(loop, 3000);
 	CHECK(done_called && done_clean && core_state == LKL_STATE_HALTED &&
 			donated_bytes == 0 && donated_runs == 0 && allocated_extents == 0 &&
 			mapped_views == 0 && strstr(trace, "RAM_RETURN,sce_release,") != NULL,
 			"eight-GiB Quit returns every physical run before release");
+	ps5wl_session_destroy(s);
+	/* A request must not downshift to the two available high GiB
+	 * when all eight whole GiB are still available in the original pool. */
+	reset();
+	high_capacity_gib = 2;
+	next_phys = 0x40000000LL;
+	s = ps5wl_session_create(loop, ops, &fast, done, NULL);
+	CHECK(s != NULL && ps5wl_session_start(s) == 0, "adaptive fallback donor starts");
+	CHECK(donor_fallback_selected == 1 && donor_high_selected == 0 &&
+			last_donor_search_start == 0 && donated_bytes == (8192ull << 20),
+			"adaptive fallback uses the full pool instead of prematurely downshifting");
+	ps5wl_session_quit(s, false);
+	run_until_done(loop, 3000);
 	ps5wl_session_destroy(s);
 #elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 12288
 	/* Adaptive 12 GiB target: the console can allocate only eleven contiguous
@@ -1405,6 +1467,11 @@ int main(void) {
 			boot_ram_mib_seen == 12096 && donated_flags == LKL_RAM_F_DMAP &&
 			window_reservations == 0,
 			"twelve aligned contiguous GiB donate, BOOT 12096 MiB leaving 192 MiB slack");
+#endif
+#if defined(PS5WL_DONATE_ADAPTIVE) && PS5WL_DONATE_ADAPTIVE
+	CHECK(donor_fallback_selected == 1 && donor_high_selected == 0 &&
+			last_donor_search_start == 0,
+			"adaptive 12 GiB target falls back before downshifting to an available high 8 GiB");
 #endif
 	/* The production-size session starts its 30 s read-only input probe before
 	 * journal and Xorg followers; BOOT by itself does not start the follower. */

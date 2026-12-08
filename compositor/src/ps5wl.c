@@ -2090,20 +2090,28 @@ static void ps5_dmabuf_cancel_ready(void *token) {
 static bool gpud_started;
 static void stop_gpu_daemon(void) {
 	if (!gpud_started) return;
-	gpud_started = false;
-	/* The main loop is no longer sending heartbeats during the bounded drain. */
-	ps5_safety_grace(8000);
-	ps5log("gpud stop begin deadline_ms=5000");
-	int result = ps5wl_gpud_stop(5000);
-	ps5log("gpud stop end rc=%d%s", result,
-		result == -EBUSY ? "; retaining live GPU worker mappings until native app exit" : "");
-	if (result == -EBUSY) {
-		/* The renderer may still own imported scanout pages. Let the native
-		 * app-manager exit reclaim them; never tear down wlroots/VideoOut
-		 * while a gpud worker can still dereference them. */
-		ps5log("gpud drain refused: skipping live GPU/VideoOut resource teardown; native exit");
-		ps5log_flush_wait(250);
-		ps5_process_exit(1);
+	unsigned retries = 0;
+	for (;;) {
+		/* The stock Venus server joins context workers after the guest and
+		 * vtest clients stop. Those workers can take longer than five seconds;
+		 * preserve the watchdog grace while the progress-aware join waits. */
+		ps5_safety_grace(45000);
+		ps5log("gpud stop begin deadline_ms=5000%s", retries ? " (retry)" : "");
+		int result = ps5wl_gpud_stop(5000);
+		ps5log("gpud stop end rc=%d", result);
+		if (!result) {
+			gpud_started = false;
+			return;
+		}
+		if (retries++ == 0 || retries % 10 == 0) {
+			ps5log("gpud drain still refused after %u attempt(s): parking compositor with donor RAM owned; no HALT, RAM_RETURN, GPU/VideoOut teardown or native exit", retries);
+			ps5log_flush_wait(250);
+		}
+		/* Neither a failed drain nor a watchdog deadline is evidence that
+		 * device DMA stopped. Retry slowly, but never hand its pages to Sony. */
+		ps5_safety_grace(45000);
+		const struct timespec pause = {.tv_sec = 1};
+		nanosleep(&pause, NULL);
 	}
 }
 #endif

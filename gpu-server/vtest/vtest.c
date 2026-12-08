@@ -1027,6 +1027,7 @@ static void scanout_disown(struct client *owner)
         if (pd->owner != owner) { at = &pd->next; continue; }
         *at = pd->next;
         scanout_dumb_pending_count--;
+        pthread_cond_broadcast(&scanout_cond);
         free(pd->offset); free(pd->length); free(pd);
     }
     pthread_mutex_unlock(&scanout_lock);
@@ -1195,6 +1196,7 @@ static uint32_t scanout_dumb_runs(struct client *c, const uint32_t *p, unsigned 
         if (status) {
             *at = pd->next;
             scanout_dumb_pending_count--;
+            pthread_cond_broadcast(&scanout_cond);
             free(pd->offset); free(pd->length); free(pd);
         }
         pthread_mutex_unlock(&scanout_lock);
@@ -1202,6 +1204,7 @@ static uint32_t scanout_dumb_runs(struct client *c, const uint32_t *p, unsigned 
     }
     *at = pd->next; /* complete: leaves the pending list, owned here now */
     scanout_dumb_pending_count--;
+    pthread_cond_broadcast(&scanout_cond);
     pthread_mutex_unlock(&scanout_lock);
 
     uint64_t total_bytes = 0;
@@ -7501,9 +7504,9 @@ int gpud_vtest_drain(unsigned ms)
     if (done) {
         pthread_mutex_lock(&scanout_lock);
         error = 0;
-        while ((scanout_count || scanout_reaping) && !error)
+        while ((scanout_count || scanout_reaping || scanout_dumb_pending_count) && !error)
             error = pthread_cond_timedwait(&scanout_cond, &scanout_lock, &until);
-        if (scanout_count || scanout_reaping || scanout_dumb_stuck) {
+        if (scanout_count || scanout_reaping || scanout_dumb_pending_count || scanout_dumb_stuck) {
             pthread_mutex_unlock(&scanout_lock);
             return -EBUSY; /* never destroy Mesa with a mapped compositor alias */
         }
