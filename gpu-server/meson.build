@@ -100,6 +100,7 @@ if get_option('pf_capture')
   add_project_arguments('-DPS5WL_PF=1', language: 'c')
   sources += '../common/ps5log/pf.c'
   pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_now_ns'
+  pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_ns_from_tsc'
   pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_sample_contains'
 endif
 if get_option('gpu_timeline')

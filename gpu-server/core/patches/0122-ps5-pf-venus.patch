@@ -683,7 +683,7 @@ command, and optional lanes may publish a head later than its decode.
 +vkr_pf_begin(void)
 +{
 +   const uint64_t tick = ps5pf_tsc();
-+   return ps5pf_on_tsc(tick) ? ps5pf_now_ns() : 0;
++   return ps5pf_on_tsc(tick) ? ps5pf_ns_from_tsc(tick) : 0;
 +}
 +
 +static inline uint64_t
@@ -1046,7 +1046,7 @@ command, and optional lanes may publish a head later than its decode.
 +#if PS5WL_PF
 +         const uint64_t pf_batch = vkr_pf_begin();
 +         if (pf_batch && pf_notify && pf_notify <= pf_batch &&
-+             ps5pf_sample_contains(pf_notify))
++             ps5pf_sample_contains(pf_batch) && ps5pf_sample_contains(pf_notify))
 +            vkr_pf_emit(VIRGL_RING_PICKUP, pf_notify, pf_batch, ctx->ctx_id, ring->id, ring_head);
 +         pf_notify = 0;
 +#endif

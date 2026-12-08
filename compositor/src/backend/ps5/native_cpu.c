@@ -661,6 +661,7 @@ static void *sample_worker(void *unused)
         if (!win->hw_t && ps5pf_on_tsc(after) && after / PS5PF_PERIOD_TSC == w) {
             sample_hardware(win, ps5pf_ns_from_tsc(after));
             after = ps5pf_tsc();
+        }
         /* Absolute 1 ms cadence with no catch-up bursts on a late wakeup. */
         const uint64_t next_tick = now - now % TICKS_PER_MS + TICKS_PER_MS;
         wait_until(after, next_tick);

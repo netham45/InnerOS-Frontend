@@ -42,8 +42,8 @@ extern struct pcomp_frame_event pcomp_frame_event;
 extern uint64_t (*pcomp_pf_gpu_clock)(uint64_t ticks);
 
 static inline uint64_t pcomp_pf_start(void) {
-    const uint64_t t = ps5pf_now_ns();
-    return ps5pf_on(t) ? t : 0;
+    const uint64_t tsc = ps5pf_tsc();
+    return ps5pf_on_tsc(tsc) ? ps5pf_ns_from_tsc(tsc) : 0;
 }
 static inline uint64_t pcomp_pf_timespec_ns(const struct timespec *ts) {
     return (uint64_t)ts->tv_sec * UINT64_C(1000000000) + (uint64_t)ts->tv_nsec;

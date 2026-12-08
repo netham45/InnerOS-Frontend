@@ -65,7 +65,8 @@ static inline uint64_t gpud_pf_pair(uint32_t hi, uint32_t lo)
 
 static inline uint64_t gpud_pf_begin(void)
 {
-    return ps5pf_on_tsc(ps5pf_tsc()) ? ps5pf_now_ns() : 0;
+    const uint64_t tsc = ps5pf_tsc();
+    return ps5pf_on_tsc(tsc) ? ps5pf_ns_from_tsc(tsc) : 0;
 }
 
 static inline int gpud_pf_same_window(uint64_t start, uint64_t end)
