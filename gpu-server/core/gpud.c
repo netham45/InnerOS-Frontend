@@ -929,6 +929,17 @@ static void logfwd_emit(void *ctx, const char *text)
 static struct gpud_logfwd_pipe logfwd;
 #endif
 
+/* A failed start can still own an active render worker. Never return to a
+ * caller that may exit/release donor RAM until that worker has actually
+ * stopped; retrying a no-progress drain keeps its native owner alive. */
+static void gpud_start_cleanup_pause(void)
+{
+#ifdef PS5WL_PS5
+    if (ps5_safety_grace) ps5_safety_grace(45000);
+#endif
+    const struct timespec pause = {.tv_sec = 1};
+    nanosleep(&pause, NULL);
+}
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
 {
     const struct ps5wl_gpud_config zero = {0};
@@ -966,7 +977,13 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
         direct_drop = ps5wl_vulkan_symbol("ps5wl_radv_direct_drop");
         direct_reap = ps5wl_vulkan_symbol("ps5wl_radv_direct_reap");
     }
-    if (!render_server_start()) { render_server_stop(); return -ENODEV; }
+    if (!render_server_start()) {
+        while (render_server_stop(1000)) {
+            gpud_note("venus start failed: render worker still alive; retaining owner and retrying cleanup");
+            gpud_start_cleanup_pause();
+        }
+        return -ENODEV;
+    }
     venus_profile_start();
     pthread_mutex_lock(&registry_lock);
     started = true;
@@ -977,8 +994,10 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     int result = gpud_vtest_start(path);
     if (!result) result = gpud_render_start(config->render_path ? config->render_path : PS5WL_GPUD_RENDER_PATH);
     if (result) {
-        int drain_result = ps5wl_gpud_stop(1000);
-        if (drain_result) return drain_result;
+        while (ps5wl_gpud_stop(1000)) {
+            gpud_note("gpud start failed: drain still refused; retaining owner and retrying cleanup");
+            gpud_start_cleanup_pause();
+        }
     }
     return result;
 }
@@ -1015,13 +1034,14 @@ int ps5wl_gpud_stop(unsigned drain_ms)
             return -EBUSY;
         renderer_fini_done = true;
     }
-    /* vtest_drain has joined clients, scanout reaper and virgl cleanup.
-     * render_server_stop joined the stock server and its Vulkan workers. */
-    if (atomic_load_explicit(&context_count, memory_order_acquire) != 0
-#ifdef PS5WL_PS5
-        || atomic_load_explicit(&venus_fences, memory_order_acquire) != 0
-#endif
-        )
+    /* vtest_drain joined clients, scanout reaper and virgl cleanup;
+     * render_server_stop joined the stock server and Vulkan workers.
+     * Each context is removed from this count only AFTER its fence thread
+     * is joined and its entire outstanding fence list has been freed. */
+    pthread_mutex_lock(&registry_lock);
+    bool contexts_done = context_count == 0;
+    pthread_mutex_unlock(&registry_lock);
+    if (!contexts_done)
         return -EBUSY;
     if (direct_reap) direct_reap();
     venus_profile_stop();
