@@ -21,19 +21,19 @@
 #endif
 #define NS_PER_MS UINT64_C(1000000)
 #define NS_PER_S UINT64_C(1000000000)
-#define PF_IDLE_NS (PS5PF_PERIOD_NS - PS5PF_WINDOW_NS)
-#define PF_LIMIT_IDLE(ns) ((ns) < PF_IDLE_NS / 4 ? (ns) : PF_IDLE_NS / 4)
-#define PF_CLOSE_GRACE_NS PF_LIMIT_IDLE(NS_PER_MS * (PF_CLOSE_GRACE_MS))
+#define PF_IDLE_TSC (PS5PF_PERIOD_TSC - PS5PF_WINDOW_TSC)
+#define PF_LIMIT_IDLE(tsc) ((tsc) < PF_IDLE_TSC / 4 ? (tsc) : PF_IDLE_TSC / 4)
+#define PF_CLOSE_GRACE_TSC PF_LIMIT_IDLE(UINT64_C(1) * (PF_TSC_KHZ) * (PF_CLOSE_GRACE_MS))
 #define PF_RECORDS 65536u
 #define PF_LAST_KIND 0x14ffu
 #define PF_PACKED_BYTES 690u /* Up to 920 base64 characters plus the envelope. */
 #define PF_BARE_LINE 960u
 #define PF_PRINT_BATCH 25u
 #define PF_PRINT_PAUSE_NS (20 * NS_PER_MS)
-#define PF_PRINT_GUARD_NS PF_LIMIT_IDLE(NS_PER_MS)
+#define PF_PRINT_GUARD_TSC PF_LIMIT_IDLE(UINT64_C(1) * (PF_TSC_KHZ))
 
-_Static_assert(PF_PERIOD_MS > PF_WINDOW_MS && PF_WINDOW_MS > 0 && PF_CLOSE_GRACE_MS >= 0,
-               "PF needs both an active and an inactive interval");
+_Static_assert(PF_TSC_KHZ > 0 && PF_PERIOD_MS > PF_WINDOW_MS && PF_WINDOW_MS > 0 &&
+               PF_CLOSE_GRACE_MS >= 0, "PF needs both an active and an inactive interval");
 _Static_assert(4 * ((PF_PACKED_BYTES + 2) / 3) +
                sizeof("pfb gpud w=18446744073709551615 n=690 ") - 1 <= PF_BARE_LINE,
                "PF packed line exceeds the logger envelope");
@@ -69,7 +69,9 @@ extern void ps5wl_native_cpu_pf_drain(uint64_t w, ps5pf_rec_fn sink) __attribute
 extern void *ps5wl_vulkan_symbol(const char *name) __attribute__((weak));
 
 static _Atomic uint64_t scale_q32, mono_offset;
+static _Atomic uint64_t window_begin_ns, window_width_ns;
 struct pf_clock_pair { uint64_t mono_ns, tsc; };
+struct pf_window { uint64_t w, t0, t1, tsc0, tsc1; };
 
 static uint64_t mono_now(void)
 {
@@ -83,7 +85,7 @@ static uint64_t tick(void)
 {
     /* Same ordered invariant TSC used by the existing Venus metrics. */
     __asm__ volatile("lfence" ::: "memory");
-    return __builtin_ia32_rdtsc();
+    return ps5pf_tsc();
 }
 
 static uint64_t scaled_tick(uint64_t tsc, uint64_t scale)
@@ -91,13 +93,24 @@ static uint64_t scaled_tick(uint64_t tsc, uint64_t scale)
     return (uint64_t)(((__uint128_t)tsc * scale) >> 32);
 }
 
-uint64_t ps5pf_now_ns(void)
+uint64_t ps5pf_ns_from_tsc(uint64_t tsc)
 {
     const uint64_t scale = atomic_load_explicit(&scale_q32, memory_order_acquire);
     if (!scale)
         return 0; /* No capture before the cold calibration completes. */
     const uint64_t offset = atomic_load_explicit(&mono_offset, memory_order_relaxed);
-    return offset + scaled_tick(tick(), scale);
+    return offset + scaled_tick(tsc, scale);
+}
+
+uint64_t ps5pf_now_ns(void)
+{
+    return ps5pf_ns_from_tsc(tick());
+}
+
+int ps5pf_sample_contains(uint64_t ns)
+{
+    const uint64_t begin = atomic_load_explicit(&window_begin_ns, memory_order_acquire);
+    return begin && ns - begin < atomic_load_explicit(&window_width_ns, memory_order_relaxed);
 }
 
 static struct pf_clock_pair clock_pair(void)
@@ -124,11 +137,17 @@ static void sleep_ns(uint64_t ns)
     while (nanosleep(&duration, &duration) < 0 && errno == EINTR) {}
 }
 
-static void sleep_until(uint64_t ns)
+static void sleep_ticks(uint64_t ticks)
 {
-    const uint64_t now = mono_now();
-    if (now && now < ns)
-        sleep_ns(ns - now);
+    const uint64_t scale = atomic_load_explicit(&scale_q32, memory_order_relaxed);
+    sleep_ns(scaled_tick(ticks, scale) + 1);
+}
+
+static void sleep_until_tsc(uint64_t deadline)
+{
+    uint64_t now;
+    while ((now = ps5pf_tsc()) < deadline)
+        sleep_ticks(deadline - now);
 }
 
 static uint64_t window_token(uint64_t w)
@@ -141,16 +160,17 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
 {
     if (!t0)
         return;
-    const uint64_t start_token = ps5pf_on(t0) ? window_token(t0 / PS5PF_PERIOD_NS) : 0;
-    uint64_t cursor = atomic_load_explicit(&stream->cursor, memory_order_relaxed);
+    uint64_t cursor = atomic_load_explicit(&stream->cursor, memory_order_acquire);
     const uint64_t token = cursor & ~UINT64_C(0xffffffff);
     if (!token)
         return;
-    if (start_token != token && (!ps5pf_on(t1) || window_token(t1 / PS5PF_PERIOD_NS) != token))
+    const uint64_t begin = atomic_load_explicit(&window_begin_ns, memory_order_relaxed);
+    const uint64_t width = atomic_load_explicit(&window_width_ns, memory_order_relaxed);
+    if (!begin || (t0 - begin >= width && t1 - begin >= width))
         return;
     for (;;) {
         const uint32_t index = (uint32_t)cursor;
-        if ((cursor - index) != token || !token || index == UINT32_MAX)
+        if ((cursor - index) != token || index == UINT32_MAX)
             return;
         if (atomic_compare_exchange_weak_explicit(&stream->cursor, &cursor, cursor + 1,
                                                   memory_order_acquire, memory_order_relaxed)) {
@@ -188,10 +208,10 @@ static const uint32_t kind_ids[] = {
 #undef PF_KIND
 };
 
-/* A drop entry is at most ",NNNN:NNNNNNNNNN". Even the longest win prefix
- * leaves at least 800 bytes for entries; continuation prefixes are shorter. */
+/* A drop entry is at most ",NNNN:NNNNNNNNNN". Allow a 200-byte win prefix;
+ * continuation prefixes are shorter. */
 enum {
-    PF_MAX_HEADERS = 1 + (sizeof(kind_ids) / sizeof(kind_ids[0])) / 50,
+    PF_MAX_HEADERS = 1 + (sizeof(kind_ids) / sizeof(kind_ids[0])) / ((PF_BARE_LINE - 200) / 16),
 };
 _Static_assert(PF_MAX_LINES >= PF_MAX_HEADERS + 1 && PF_MAX_LINES <= PF_RECORDS,
                "PF line budget must fit the window, clock and drop metadata");
@@ -199,17 +219,12 @@ _Static_assert(PF_MAX_LINES >= PF_MAX_HEADERS + 1 && PF_MAX_LINES <= PF_RECORDS,
 static void wait_inactive(void)
 {
     for (;;) {
-        const uint64_t now = mono_now();
-        if (now) {
-            const uint64_t phase = now % PS5PF_PERIOD_NS;
-            if (phase >= PS5PF_WINDOW_NS && phase < PS5PF_PERIOD_NS - PF_PRINT_GUARD_NS)
-                return;
-            const uint64_t delay = phase < PS5PF_WINDOW_NS ? PS5PF_WINDOW_NS - phase :
-                                   PS5PF_PERIOD_NS - phase + PS5PF_WINDOW_NS;
-            sleep_ns(delay);
-        } else {
-            sleep_ns(NS_PER_MS);
-        }
+        const uint64_t phase = ps5pf_tsc() % PS5PF_PERIOD_TSC;
+        if (phase >= PS5PF_WINDOW_TSC && phase < PS5PF_PERIOD_TSC - PF_PRINT_GUARD_TSC)
+            return;
+        const uint64_t delay = phase < PS5PF_WINDOW_TSC ? PS5PF_WINDOW_TSC - phase :
+                               PS5PF_PERIOD_TSC - phase + PS5PF_WINDOW_TSC;
+        sleep_ticks(delay);
     }
 }
 
@@ -336,14 +351,14 @@ static void print_packed(unsigned layer, uint64_t w, const struct pf_dump *dump,
     ps5log("pfb %s w=%" PRIu64 " n=%" PRIu32 " %s", layers[layer], w, end - first, encoded);
 }
 
-static void format_headers(unsigned layer, uint64_t w, struct pf_dump *dump)
+static void format_headers(unsigned layer, const struct pf_window *win, struct pf_dump *dump)
 {
-    const uint64_t t0 = w * PS5PF_PERIOD_NS;
     dump->headers = 1;
     char *line = dump->header[0];
     size_t start = (size_t)snprintf(line, PF_BARE_LINE + 1, "pf %s win w=%" PRIu64
-                         " t0=%" PRIu64 " t1=%" PRIu64 " base=%" PRIu64 " recs=%" PRIu32
-                         " dropped=%" PRIu32 " drop=", layers[layer], w, t0, t0 + PS5PF_WINDOW_NS,
+                         " t0=%" PRIu64 " t1=%" PRIu64 " tsc0=%" PRIu64 " tsc1=%" PRIu64
+                         " base=%" PRIu64 " recs=%" PRIu32 " dropped=%" PRIu32 " drop=",
+                         layers[layer], win->w, win->t0, win->t1, win->tsc0, win->tsc1,
                          dump->base, dump->records, dump->dropped);
     size_t pos = start;
     for (unsigned i = 0; i < sizeof(kind_ids) / sizeof(kind_ids[0]); ++i) {
@@ -355,7 +370,7 @@ static void format_headers(unsigned layer, uint64_t w, struct pf_dump *dump)
         const size_t len = (size_t)snprintf(entry, sizeof(entry), "%" PRIu32 ":%" PRIu32, kind, count);
         if (pos + (pos != start) + len > PF_BARE_LINE) {
             line = dump->header[dump->headers++];
-            start = (size_t)snprintf(line, PF_BARE_LINE + 1, "pf %s drop w=%" PRIu64 " drop=", layers[layer], w);
+            start = (size_t)snprintf(line, PF_BARE_LINE + 1, "pf %s drop w=%" PRIu64 " drop=", layers[layer], win->w);
             pos = start;
         }
         if (pos != start)
@@ -367,10 +382,10 @@ static void format_headers(unsigned layer, uint64_t w, struct pf_dump *dump)
         strcpy(line + pos, "-");
 }
 
-static void finish_dump(unsigned layer, uint64_t w, struct pf_dump *dump)
+static void finish_dump(unsigned layer, const struct pf_window *win, struct pf_dump *dump)
 {
     for (;;) {
-        format_headers(layer, w, dump);
+        format_headers(layer, win, dump);
         const unsigned packed_budget = PF_MAX_LINES - 1 - dump->headers;
         if (dump->lines <= packed_budget)
             break;
@@ -382,14 +397,14 @@ static void finish_dump(unsigned layer, uint64_t w, struct pf_dump *dump)
         dump->records = keep;
         dump->lines = packed_budget;
         if (!keep)
-            dump->base = w * PS5PF_PERIOD_NS;
+            dump->base = win->t0;
     }
     if (dump->dropped)
         for (unsigned i = 0; i < sizeof(kind_ids) / sizeof(kind_ids[0]); ++i)
             atomic_store_explicit(&streams[layer].drop[kind_ids[i]], 0, memory_order_relaxed);
 }
 
-static void print_window(unsigned mask, uint64_t w, struct pf_clock_pair clock)
+static void print_window(unsigned mask, const struct pf_window *win, struct pf_clock_pair clock)
 {
     static struct pf_dump dump[PF_LAYERS];
     uint32_t attempts[PF_LAYERS];
@@ -397,6 +412,7 @@ static void print_window(unsigned mask, uint64_t w, struct pf_clock_pair clock)
         if (mask & (1u << layer))
             attempts[layer] = (uint32_t)atomic_exchange_explicit(&streams[layer].cursor, 0, memory_order_relaxed);
     }
+    atomic_store_explicit(&window_begin_ns, 0, memory_order_release);
     for (unsigned layer = 0; layer < PF_LAYERS; ++layer) {
         if (!(mask & (1u << layer)))
             continue;
@@ -404,8 +420,8 @@ static void print_window(unsigned mask, uint64_t w, struct pf_clock_pair clock)
          * overflow counts and writers preempted before storing their slot. */
         while (atomic_load_explicit(&streams[layer].completed, memory_order_acquire) != attempts[layer])
             sleep_ns(NS_PER_MS);
-        partition_dump(&dump[layer], &streams[layer], attempts[layer], w * PS5PF_PERIOD_NS);
-        finish_dump(layer, w, &dump[layer]);
+        partition_dump(&dump[layer], &streams[layer], attempts[layer], win->t0);
+        finish_dump(layer, win, &dump[layer]);
     }
 
     /* Both layers share one logger when gpud runs inside the compositor. */
@@ -423,9 +439,9 @@ static void print_window(unsigned mask, uint64_t w, struct pf_clock_pair clock)
                 } else if (i == d->headers) {
                     wait_inactive();
                     ps5log("pf %s clock w=%" PRIu64 " mono_ns=%" PRIu64 " tsc=%" PRIu64,
-                           layers[layer], w, clock.mono_ns, clock.tsc);
+                           layers[layer], win->w, clock.mono_ns, clock.tsc);
                 } else {
-                    print_packed(layer, w, d, i - d->headers - 1);
+                    print_packed(layer, win->w, d, i - d->headers - 1);
                 }
             }
             more |= lines > first + PF_PRINT_BATCH;
@@ -451,11 +467,18 @@ static void *worker(void *unused)
     const uint64_t scale = (uint64_t)((double)(clock.mono_ns - start.mono_ns) * 4294967296.0 /
                                      (double)(clock.tsc - start.tsc));
     atomic_store_explicit(&mono_offset, clock.mono_ns - scaled_tick(clock.tsc, scale), memory_order_relaxed);
+    const uint64_t width = scaled_tick(PS5PF_WINDOW_TSC, scale);
+    atomic_store_explicit(&window_width_ns, width, memory_order_relaxed);
     atomic_store_explicit(&scale_q32, scale, memory_order_release);
 
     void (*radv_drain)(void) = NULL;
     for (;;) {
-        const uint64_t w = clock.mono_ns / PS5PF_PERIOD_NS + !ps5pf_on(clock.mono_ns);
+        const uint64_t now = ps5pf_tsc();
+        const uint64_t w = now / PS5PF_PERIOD_TSC + !ps5pf_on_tsc(now);
+        const uint64_t tsc0 = w * PS5PF_PERIOD_TSC;
+        const uint64_t t0 = ps5pf_ns_from_tsc(tsc0);
+        const struct pf_window win = { w, t0, t0 + width, tsc0, tsc0 + PS5PF_WINDOW_TSC };
+        atomic_store_explicit(&window_begin_ns, t0, memory_order_release);
         const unsigned mask = atomic_load_explicit(&enabled, memory_order_acquire);
         for (unsigned layer = 0; layer < PF_LAYERS; ++layer) {
             if (!(mask & (1u << layer)))
@@ -463,7 +486,7 @@ static void *worker(void *unused)
             atomic_store_explicit(&streams[layer].completed, 0, memory_order_relaxed);
             atomic_store_explicit(&streams[layer].cursor, window_token(w), memory_order_release);
         }
-        sleep_until(w * PS5PF_PERIOD_NS + PS5PF_WINDOW_NS + PF_CLOSE_GRACE_NS);
+        sleep_until_tsc(win.tsc1 + PF_CLOSE_GRACE_TSC);
         wait_inactive();
         /* Resolve late: a standalone gpud may have loaded the ICD after init. */
         if (!radv_drain && ps5wl_vulkan_symbol)
@@ -474,7 +497,7 @@ static void *worker(void *unused)
             radv_drain();
         if ((mask & (1u << PF_COMP)) && ps5wl_native_cpu_pf_drain)
             ps5wl_native_cpu_pf_drain(w, ps5pf_rec_comp);
-        print_window(mask, w, clock);
+        print_window(mask, &win, clock);
 
         do {
             clock = clock_pair();

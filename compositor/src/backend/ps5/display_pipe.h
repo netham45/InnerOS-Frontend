@@ -63,9 +63,12 @@ static inline uint32_t pcomp_pf_tid(void) {
 #define PCOMP_START(var) const uint64_t var = pcomp_pf_start()
 #define PCOMP_AT(kind, stamp, a, b, c) do { \
     const uint64_t pf_t = (stamp); \
-    if (pf_t && ps5pf_on(pf_t)) ps5pf_rec((kind), pcomp_pf_tid(), pf_t, pf_t, (a), (b), (c)); \
+    if (ps5pf_sample_contains(pf_t)) ps5pf_rec((kind), pcomp_pf_tid(), pf_t, pf_t, (a), (b), (c)); \
 } while (0)
-#define PCOMP_EVENT(kind, a, b, c) PCOMP_AT((kind), ps5pf_now_ns(), (a), (b), (c))
+#define PCOMP_EVENT(kind, a, b, c) do { \
+    const uint64_t pf_t = pcomp_pf_start(); \
+    if (pf_t) ps5pf_rec((kind), pcomp_pf_tid(), pf_t, pf_t, (a), (b), (c)); \
+} while (0)
 #define PCOMP_END(kind, start, a, b, c) do { \
     const uint64_t pf_t = (start); \
     if (pf_t) ps5pf_rec((kind), pcomp_pf_tid(), pf_t, ps5pf_now_ns(), (a), (b), (c)); \

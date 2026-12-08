@@ -26,6 +26,7 @@ if get_option('pf_capture')
   add_project_arguments('-DPS5WL_PF=1', language: 'c')
   pf_sources += '../common/ps5log/pf.c'
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_now_ns'
+  ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_sample_contains'
 endif
 if meson.is_cross_build()
   data_root = get_option('data_root')

@@ -571,7 +571,7 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  const uint32_t pf_commit_seq = b->pf_flip_commit_seq;
  PCOMP_EVENT(COMP_FLIP_HANDLE, pf_commit_seq, b->flips + 1, b->pending_index);
  const uint64_t pf_received = pcomp_pf_timespec_ns(&msg.when);
- if (ps5pf_on(pf_received)) {
+ if (ps5pf_sample_contains(pf_received)) {
   const uint64_t period = b->pacing.period_ns;
   const uint64_t prev = b->pacing.last_flip_ns;
   uint64_t missed = UINT64_MAX;
@@ -758,7 +758,7 @@ static int render_ready(int fd, uint32_t mask, void *data) {
    if (wlr_vk_renderer_pf_read(b->renderer, b->flight_point, ticks)) {
     const uint64_t t0 = pcomp_pf_gpu_clock(ticks[0]);
     const uint64_t t1 = pcomp_pf_gpu_clock(ticks[1]);
-    if (t0 && t1 >= t0 && (ps5pf_on(t0) || ps5pf_on(t1)))
+    if (t0 && t1 >= t0 && (ps5pf_sample_contains(t0) || ps5pf_sample_contains(t1)))
      ps5pf_rec(COMP_GPU_PASS, pcomp_pf_tid(), t0, t1, done.commit_seq, b->flight_point, 0);
    }
   }

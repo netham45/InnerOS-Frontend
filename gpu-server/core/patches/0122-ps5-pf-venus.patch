@@ -682,8 +682,8 @@ command, and optional lanes may publish a head later than its decode.
 +static inline uint64_t
 +vkr_pf_begin(void)
 +{
-+   const uint64_t now = ps5pf_now_ns();
-+   return ps5pf_on(now) ? now : 0;
++   const uint64_t tick = ps5pf_tsc();
++   return ps5pf_on_tsc(tick) ? ps5pf_now_ns() : 0;
 +}
 +
 +static inline uint64_t
@@ -757,19 +757,19 @@ command, and optional lanes may publish a head later than its decode.
     mtx_unlock(&dev->free_sync_mutex);
  }
  
-+/* Reuse the acquisition stamp for the native call; record after releasing the
-+ * mutex so queue-lock hold time does not include the recorder itself.
++/* Sample the native call after acquisition, independently of lock entry.
++ * Append after release so measured hold time excludes the recorder.
 + */
 +#if PS5WL_PF
 +#define VKR_QUEUE_LOCK(queue) \
 +   VKR_PF_LOCK(pf_lock, mtx_lock(&(queue)->vk_mutex)); \
-+   const uint64_t pf_driver = pf_lock.begin ? pf_lock.acquired : ps5pf_now_ns()
++   const uint64_t pf_driver = vkr_pf_begin()
 +
 +static inline void
 +vkr_pf_queue_unlock(struct vkr_queue *queue, struct vkr_pf_lock lock,
 +                    uint64_t start, unsigned opcode, uint32_t count, uint64_t fence_id)
 +{
-+   const bool sampled = start && ps5pf_on(start);
++   const bool sampled = start != 0;
 +   const uint64_t end = lock.begin || sampled ? ps5pf_now_ns() : 0;
 +   mtx_unlock(&queue->vk_mutex);
 +   if (!end)
@@ -818,7 +818,7 @@ command, and optional lanes may publish a head later than its decode.
  
     mtx_lock(&queue->sync_thread.mutex);
     while (true) {
-@@ -177,8 +216,19 @@
+@@ -177,8 +216,20 @@
        if (sync->device_lost) {
           result = VK_ERROR_DEVICE_LOST;
        } else {
@@ -828,17 +828,18 @@ command, and optional lanes may publish a head later than its decode.
           result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
                                      ns_per_sec * 3);
 +#if PS5WL_PF
-+         const uint64_t pf_observed = ps5pf_now_ns();
++         const uint64_t pf_complete = result == VK_SUCCESS ? vkr_pf_begin() : 0;
 +         if (pf_wait)
-+            vkr_pf_emit(VIRGL_FENCE_WAIT, pf_wait, pf_observed, ctx->ctx_id, sync->ring_idx, sync->fence_id);
-+         if (result == VK_SUCCESS && pf_observed && ps5pf_on(pf_observed))
-+            vkr_pf_emit(VIRGL_FENCE_COMPLETE, pf_observed, pf_observed,
++            vkr_pf_emit(VIRGL_FENCE_WAIT, pf_wait, pf_complete ? pf_complete : ps5pf_now_ns(),
++                        ctx->ctx_id, sync->ring_idx, sync->fence_id);
++         if (pf_complete)
++            vkr_pf_emit(VIRGL_FENCE_COMPLETE, pf_complete, pf_complete,
 +                        ctx->ctx_id, sync->ring_idx, sync->fence_id);
 +#endif
        }
  
        mtx_lock(&queue->sync_thread.mutex);
-@@ -375,10 +425,10 @@
+@@ -375,10 +426,10 @@
  
     vn_replace_vkQueueSubmit_args_handle(args);
  
@@ -851,7 +852,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static void
-@@ -391,10 +441,10 @@
+@@ -391,10 +442,10 @@
  
     vn_replace_vkQueueBindSparse_args_handle(args);
  
@@ -864,7 +865,7 @@ command, and optional lanes may publish a head later than its decode.
  }
  
  static void
-@@ -416,10 +466,10 @@
+@@ -416,10 +467,10 @@
  
     vn_replace_vkQueueSubmit2_args_handle(args);
  
@@ -1045,7 +1046,7 @@ command, and optional lanes may publish a head later than its decode.
 +#if PS5WL_PF
 +         const uint64_t pf_batch = vkr_pf_begin();
 +         if (pf_batch && pf_notify && pf_notify <= pf_batch &&
-+             pf_notify / PS5PF_PERIOD_NS == pf_batch / PS5PF_PERIOD_NS)
++             ps5pf_sample_contains(pf_notify))
 +            vkr_pf_emit(VIRGL_RING_PICKUP, pf_notify, pf_batch, ctx->ctx_id, ring->id, ring_head);
 +         pf_notify = 0;
 +#endif

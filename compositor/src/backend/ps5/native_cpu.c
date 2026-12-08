@@ -259,7 +259,7 @@ enum {
 #undef PF_KIND
 };
 
-#define TICK_NS UINT64_C(1000000)
+#define TICKS_PER_MS (UINT64_C(1) * (PF_TSC_KHZ))
 #define THREAD_SLOTS (2u * MAX_THREADS)
 #define NO_CPU 31u
 #define UNKNOWN_DELTA 2047u
@@ -598,7 +598,10 @@ static void wait_until(uint64_t now, uint64_t deadline)
 {
     if (now >= deadline)
         return;
-    const uint64_t ns = deadline - now;
+    const uint64_t now_ns = ps5pf_ns_from_tsc(now);
+    const uint64_t deadline_ns = ps5pf_ns_from_tsc(deadline);
+    const uint64_t ns = now_ns && deadline_ns > now_ns ? deadline_ns - now_ns :
+        (deadline - now) * UINT64_C(1000000) / TICKS_PER_MS;
     struct timespec delay = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
     while (nanosleep(&delay, &delay) != 0 && errno == EINTR)
         ;
@@ -612,16 +615,21 @@ static void *sample_worker(void *unused)
     struct cpu_window *win = &cpu_bank;
     int capturing = 0;
     for (;;) {
-        const uint64_t now = ps5pf_now_ns();
-        const uint64_t w = now / PS5PF_PERIOD_NS;
-        const uint64_t end = (w + 1) * PS5PF_PERIOD_NS;
-        const int on = ps5pf_on(now);
+        const uint64_t now = ps5pf_tsc();
+        const uint64_t w = now / PS5PF_PERIOD_TSC;
+        const uint64_t end = (w + 1) * PS5PF_PERIOD_TSC;
+        const int on = ps5pf_on_tsc(now);
         if (capturing && (!on || w != win->w)) {
             atomic_store_explicit(&cpu_bank_state, CPU_READY, memory_order_release);
             capturing = 0;
         }
         if (!on) {
             wait_until(now, end);
+            continue;
+        }
+        const uint64_t now_ns = ps5pf_ns_from_tsc(now);
+        if (!now_ns) {
+            wait_until(now, now + TICKS_PER_MS);
             continue;
         }
         if (!capturing) {
@@ -640,23 +648,22 @@ static void *sample_worker(void *unused)
             capturing = 1;
         }
         if (win->count == PF_WINDOW_MS) {
-            wait_until(now, w * PS5PF_PERIOD_NS + PS5PF_WINDOW_NS);
+            wait_until(now, w * PS5PF_PERIOD_TSC + PS5PF_WINDOW_TSC);
             continue;
         }
-        win->ticks[win->count++] = now;
+        win->ticks[win->count++] = now_ns;
         const int rc = sample_snapshot(win, self);
         if (rc)
             win->error = (uint32_t)rc;
         else
             ++win->accepted;
-        uint64_t after = ps5pf_now_ns();
-        if (!win->hw_t && ps5pf_on(after) && after / PS5PF_PERIOD_NS == w) {
-            sample_hardware(win, after);
-            after = ps5pf_now_ns();
-        }
+        uint64_t after = ps5pf_tsc();
+        if (!win->hw_t && ps5pf_on_tsc(after) && after / PS5PF_PERIOD_TSC == w) {
+            sample_hardware(win, ps5pf_ns_from_tsc(after));
+            after = ps5pf_tsc();
         /* Absolute 1 ms cadence with no catch-up bursts on a late wakeup. */
-        const uint64_t next_tick = now - now % TICK_NS + TICK_NS;
-        wait_until(after ? after : now, next_tick);
+        const uint64_t next_tick = now - now % TICKS_PER_MS + TICKS_PER_MS;
+        wait_until(after, next_tick);
     }
 }
 #endif

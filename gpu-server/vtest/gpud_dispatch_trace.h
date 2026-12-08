@@ -65,14 +65,12 @@ static inline uint64_t gpud_pf_pair(uint32_t hi, uint32_t lo)
 
 static inline uint64_t gpud_pf_begin(void)
 {
-    uint64_t now = ps5pf_now_ns();
-    return now && ps5pf_on(now) ? now : 0;
+    return ps5pf_on_tsc(ps5pf_tsc()) ? ps5pf_now_ns() : 0;
 }
 
 static inline int gpud_pf_same_window(uint64_t start, uint64_t end)
 {
-    return start && end >= start && start / PS5PF_PERIOD_NS == end / PS5PF_PERIOD_NS &&
-           ps5pf_on(end);
+    return start && end >= start && ps5pf_sample_contains(start) && ps5pf_sample_contains(end);
 }
 
 #define GPUD_PF_START(var) const uint64_t var = gpud_pf_begin()
