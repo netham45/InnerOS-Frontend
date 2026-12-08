@@ -18,3 +18,5 @@ option('no_unlocked_compile', type: 'boolean', value: false,
        description: 'Host before/after measurement only: keep virgl_lock held across vrend GLSL compile/link (patch 0056 hooks not installed)')
 option('gpu_timeline', type: 'boolean', value: false,
        description: 'PS5 bounded diagnostic with upstream virgl scopes, GL calls and Mesa RADV GPU traces')
+option('pf_capture', type: 'boolean', value: false,
+       description: 'Capture sampled per-frame PS5 timings in gpud and virglrenderer')

@@ -55,10 +55,13 @@ def source(name):
     return destination
 
 
-def meson(name, options):
+def meson(name, options, *, pf_capture=False):
     src = source(name)
     binary = BUILD / 'deps' / name
     identity = hashlib.sha256((BUILD / 'cross.ini').read_bytes()).hexdigest()
+    if pf_capture:
+        identity += ':pf'
+        options += ['-Dc_args=-DPS5WL_PF=1']
     stamp = binary / '.ps5wl-cross-config'
     # Meson caches the compiler and cannot migrate it with --reconfigure.
     if binary.exists() and (not stamp.exists() or stamp.read_text() != identity):
@@ -150,6 +153,9 @@ def epoll():
 
 
 def main():
+    pf_capture = os.environ.get('PS5WL_PF', '0')
+    if pf_capture not in ('0', '1'):
+        raise SystemExit('PS5WL_PF must be 0 or 1')
     tasks = [
         ('ps5compat', compat),
         ('linux-input-event-codes', input_codes),
@@ -163,7 +169,9 @@ def main():
         ('libxkbcommon', lambda: meson('libxkbcommon', ['-Denable-x11=false', '-Denable-tools=false', '-Denable-docs=false', '-Denable-xkbregistry=false', '-Denable-wayland=false', '-Denable-bash-completion=false', '-Dxkb-config-root=/system_tmp/ps5wl/share/X11/xkb'])),
         ('libdrm', lambda: meson('libdrm', ['-Dtests=false', '-Dudev=false', '-Dinstall-test-programs=false'])),
         # Pixman, headless/Wayland backends and shm allocator are unconditional in 0.20.
-        ('wlroots', lambda: meson('wlroots', ['-Dbackends=[]', '-Drenderers=vulkan', '-Dallocators=[]', '-Dsession=disabled', '-Dxwayland=disabled', '-Dexamples=false'])),
+        ('wlroots', lambda: meson('wlroots', ['-Dbackends=[]', '-Drenderers=vulkan',
+            '-Dallocators=[]', '-Dsession=disabled', '-Dxwayland=disabled',
+            '-Dexamples=false'], pf_capture=pf_capture == '1')),
     ]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--only', choices=[name for name, _ in tasks],

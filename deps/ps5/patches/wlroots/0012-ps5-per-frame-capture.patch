@@ -1,0 +1,313 @@
+Subject: [PATCH] wlroots: sampled PS5 composition and SHM capture hooks
+
+--- a/include/wlr/render/vulkan.h
++++ b/include/wlr/render/vulkan.h
+@@ -50,4 +50,15 @@
+ 	uint64_t timeout_ns);
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++/* Private PS5 profiler hooks: the dispatch thread scopes the one in-flight
++ * host-memory pass, then reads its queries after the backend timeline wait. */
++void wlr_vk_renderer_pf_init(struct wlr_renderer *renderer,
++	void (*submit_begin)(uint32_t seq, uint64_t stamp[2]),
++	void (*submit_end)(uint32_t seq, uint64_t point, const uint64_t stamp[2]));
++void wlr_vk_renderer_pf_frame(struct wlr_renderer *renderer, uint32_t seq);
++bool wlr_vk_renderer_pf_read(struct wlr_renderer *renderer, uint64_t point,
++	uint64_t ticks[2]);
++#endif
++
+ bool wlr_renderer_is_vk(struct wlr_renderer *wlr_renderer);
+ bool wlr_texture_is_vk(struct wlr_texture *texture);
+--- a/include/render/vulkan.h
++++ b/include/render/vulkan.h
+@@ -336,5 +336,15 @@
+ 	VkSemaphore timeline_semaphore;
+ 	uint64_t timeline_point;
+ 	uint64_t host_submit_point; // newest render pass submitted to a host-memory target
++#if defined(PS5WL_PF) && PS5WL_PF
++	uint32_t pf_seq;
++	uint64_t pf_point;
++	VkQueryPool pf_pool;
++	PFN_vkCmdResetQueryPool pf_reset;
++	PFN_vkCmdWriteTimestamp pf_timestamp;
++	PFN_vkGetQueryPoolResults pf_results;
++	void (*pf_submit_begin)(uint32_t seq, uint64_t stamp[2]);
++	void (*pf_submit_end)(uint32_t seq, uint64_t point, const uint64_t stamp[2]);
++#endif
+ 
+ 	size_t last_pool_size;
+--- a/render/vulkan/renderer.c
++++ b/render/vulkan/renderer.c
+@@ -1246,6 +1246,12 @@
+ 	if (res != VK_SUCCESS) {
+ 		wlr_vk_error("vkDeviceWaitIdle", res);
+ 	}
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++	if (renderer->pf_pool != VK_NULL_HANDLE) {
++		vkDestroyQueryPool(dev->dev, renderer->pf_pool, NULL);
++	}
++#endif
++
+ 	for (size_t i = 0; i < VULKAN_COMMAND_BUFFERS_CAP; i++) {
+ 		struct wlr_vk_command_buffer *cb = &renderer->command_buffers[i];
+@@ -2793,5 +2799,49 @@
+ uint64_t wlr_vk_renderer_host_submit_point(struct wlr_renderer *renderer) {
+ 	return vulkan_get_renderer(renderer)->host_submit_point;
+ }
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++void wlr_vk_renderer_pf_init(struct wlr_renderer *base,
++		void (*submit_begin)(uint32_t seq, uint64_t stamp[2]),
++		void (*submit_end)(uint32_t seq, uint64_t point, const uint64_t stamp[2])) {
++	struct wlr_vk_renderer *renderer = vulkan_get_renderer(base);
++	VkDevice dev = renderer->dev->dev;
++	renderer->pf_submit_begin = submit_begin;
++	renderer->pf_submit_end = submit_end;
++	/* Resolve the query entry points before a sampled pass can run. */
++	renderer->pf_reset = (PFN_vkCmdResetQueryPool)vkGetDeviceProcAddr(dev, "vkCmdResetQueryPool");
++	renderer->pf_timestamp = (PFN_vkCmdWriteTimestamp)vkGetDeviceProcAddr(dev, "vkCmdWriteTimestamp");
++	renderer->pf_results = (PFN_vkGetQueryPoolResults)vkGetDeviceProcAddr(dev, "vkGetQueryPoolResults");
++	if (!renderer->pf_reset || !renderer->pf_timestamp || !renderer->pf_results) {
++		wlr_log(WLR_ERROR, "PS5 frame profiler: Vulkan timestamp query entry points unavailable");
++		return;
++	}
++	const VkQueryPoolCreateInfo create = {
++		.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++		.queryType = VK_QUERY_TYPE_TIMESTAMP,
++		.queryCount = 2,
++	};
++	VkResult res = vkCreateQueryPool(dev, &create, NULL, &renderer->pf_pool);
++	if (res != VK_SUCCESS) {
++		renderer->pf_pool = VK_NULL_HANDLE;
++		wlr_vk_error("PS5 frame profiler timestamp query pool", res);
++	}
++}
++
++void wlr_vk_renderer_pf_frame(struct wlr_renderer *base, uint32_t seq) {
++	vulkan_get_renderer(base)->pf_seq = seq;
++}
++
++bool wlr_vk_renderer_pf_read(struct wlr_renderer *base, uint64_t point,
++		uint64_t ticks[2]) {
++	struct wlr_vk_renderer *renderer = vulkan_get_renderer(base);
++	if (!point || point != renderer->pf_point) {
++		return false;
++	}
++	/* The existing timeline wait already completed. Never wait on a query. */
++	return renderer->pf_results(renderer->dev->dev, renderer->pf_pool, 0, 2,
++		2 * sizeof(ticks[0]), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
++}
++#endif
++
+ bool wlr_vk_renderer_host_wait(struct wlr_renderer *renderer, uint64_t point,
+--- a/render/vulkan/pass.c
++++ b/render/vulkan/pass.c
+@@ -354,3 +354,11 @@
+ 	vkCmdEndRenderPass(render_cb->vk);
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++	const uint32_t pf_seq = render_buffer->host_memory ? renderer->pf_seq : 0;
++	if (pf_seq && renderer->pf_pool != VK_NULL_HANDLE) {
++		renderer->pf_timestamp(render_cb->vk, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++			renderer->pf_pool, 1);
++	}
++#endif
++
+ 	size_t pass_textures_len = pass->textures.size / sizeof(struct wlr_vk_render_pass_texture);
+@@ -641,5 +649,20 @@
+ 	VkSubmitInfo2KHR submit_info[] = { stage_submit, render_submit };
++#if defined(PS5WL_PF) && PS5WL_PF
++	uint64_t pf_stamp[2];
++	if (pf_seq) {
++		renderer->pf_submit_begin(pf_seq, pf_stamp);
++	}
++#endif
+ 	VkResult res = renderer->dev->api.vkQueueSubmit2KHR(renderer->dev->queue, 2, submit_info, VK_NULL_HANDLE);
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++	if (pf_seq) {
++		renderer->pf_submit_end(pf_seq, render_timeline_point, pf_stamp);
++		if (res == VK_SUCCESS && renderer->pf_pool != VK_NULL_HANDLE) {
++			renderer->pf_point = render_timeline_point;
++		}
++	}
++#endif
++
+ 	if (res != VK_SUCCESS) {
+ 		device_lost = res == VK_ERROR_DEVICE_LOST;
+@@ -1353,4 +1376,11 @@
+ 		.framebuffer = buffer_out->framebuffer,
+ 	};
++#if defined(PS5WL_PF) && PS5WL_PF
++	if (buffer->host_memory && renderer->pf_seq && renderer->pf_pool != VK_NULL_HANDLE) {
++		renderer->pf_reset(cb->vk, renderer->pf_pool, 0, 2);
++		renderer->pf_timestamp(cb->vk, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++			renderer->pf_pool, 0);
++	}
++#endif
+ 	vkCmdBeginRenderPass(cb->vk, &rp_info, VK_SUBPASS_CONTENTS_INLINE);
+ 
+--- a/include/wlr/types/wlr_compositor.h
++++ b/include/wlr/types/wlr_compositor.h
+@@ -73,5 +73,17 @@
+ 	struct wl_array synced; // void *
+ };
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++struct wlr_surface_pf_hooks {
++	uint64_t (*begin)(struct wlr_surface *surface);
++	void (*recv)(struct wlr_surface *surface, const struct wlr_surface_state *state,
++		struct wl_resource *buffer, uint64_t t);
++	void (*upload)(struct wlr_surface *surface, uint32_t callback, uint32_t seq, uint64_t t);
++	void (*done)(struct wlr_surface *surface, uint32_t callback);
++};
++void wlr_surface_pf_set_hooks(const struct wlr_surface_pf_hooks *hooks);
++uint32_t wlr_surface_pf_callback(const struct wlr_surface_state *state);
++#endif
++
+ struct wlr_surface_role {
+ 	const char *name;
+--- a/types/wlr_compositor.c
++++ b/types/wlr_compositor.c
+@@ -404,4 +404,20 @@
+ 	next->cached_state_locks = 0;
+ }
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++static const struct wlr_surface_pf_hooks *pf_hooks;
++
++void wlr_surface_pf_set_hooks(const struct wlr_surface_pf_hooks *hooks) {
++	pf_hooks = hooks;
++}
++
++uint32_t wlr_surface_pf_callback(const struct wlr_surface_state *state) {
++	struct wl_resource *res;
++	wl_resource_for_each(res, &state->frame_callback_list) {
++		return wl_resource_get_id(res);
++	}
++	return 0;
++}
++#endif
++
+ static void surface_apply_damage(struct wlr_surface *surface) {
+@@ -524,4 +540,8 @@
+ 	surface->previous.buffer_height = surface->current.buffer_height;
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++	const bool pf_new_frame = next->committed & WLR_SURFACE_STATE_FRAME_CALLBACK_LIST;
++#endif
++
+ 	surface_state_move(&surface->current, next, surface);
+ 	surface_update_damage(&surface->buffer_damage, &surface->current);
+@@ -530,4 +550,14 @@
+ 	if (invalid_buffer) {
++#if defined(PS5WL_PF) && PS5WL_PF
++		uint64_t pf_upload = pf_hooks && pf_new_frame && surface->current.buffer ?
++			pf_hooks->begin(surface) : 0;
++		uint32_t pf_callback = pf_upload ? wlr_surface_pf_callback(&surface->current) : 0;
++#endif
+ 		surface_apply_damage(surface);
++#if defined(PS5WL_PF) && PS5WL_PF
++		if (pf_callback) {
++			pf_hooks->upload(surface, pf_callback, surface->current.seq, pf_upload);
++		}
++#endif
+ 	}
+ 	surface_update_opaque_region(surface);
+@@ -570,5 +600,14 @@
+ 		struct wl_resource *resource) {
+ 	struct wlr_surface *surface = wlr_surface_from_resource(resource);
++#if defined(PS5WL_PF) && PS5WL_PF
++	if (pf_hooks && surface->pending_buffer_resource &&
++			(surface->pending.committed & WLR_SURFACE_STATE_FRAME_CALLBACK_LIST)) {
++		uint64_t t = pf_hooks->begin(surface);
++		if (t) {
++			pf_hooks->recv(surface, &surface->pending, surface->pending_buffer_resource, t);
++		}
++	}
++#endif
+ 	surface->handling_commit = true;
+ 
+ 	surface_finalize_pending(surface);
+@@ -1133,3 +1172,8 @@
+ 		wl_callback_send_done(resource, timespec_to_msec(when));
++#if defined(PS5WL_PF) && PS5WL_PF
++		if (pf_hooks) {
++			pf_hooks->done(surface, wl_resource_get_id(resource));
++		}
++#endif
+ 		wl_resource_destroy(resource);
+ 	}
+--- a/include/wlr/types/wlr_shm.h
++++ b/include/wlr/types/wlr_shm.h
+@@ -49,3 +49,11 @@
+ 	uint32_t version, struct wlr_renderer *renderer);
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++#include <stdbool.h>
++#include <stdint.h>
++void wlr_shm_pf_set_hooks(uint64_t (*begin)(struct wl_client *client),
++	void (*end)(uint64_t t, uint32_t pool, uint32_t bytes, bool ok));
++uint64_t wlr_shm_pf_buffer_key(struct wl_resource *buffer);
++#endif
++
+ #endif
+--- a/types/wlr_shm.c
++++ b/types/wlr_shm.c
+@@ -31,4 +31,7 @@
+ 	int fd;
+ 	struct wlr_shm_mapping *mapping;
++#if defined(PS5WL_PF) && PS5WL_PF
++	uint32_t pf_id;
++#endif
+ };
+ 
+@@ -90,4 +93,23 @@
+ 	return wl_resource_get_user_data(resource);
+ }
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++static uint64_t (*pf_map_begin)(struct wl_client *);
++static void (*pf_map_end)(uint64_t, uint32_t, uint32_t, bool);
++
++void wlr_shm_pf_set_hooks(uint64_t (*begin)(struct wl_client *client),
++		void (*end)(uint64_t t, uint32_t pool, uint32_t bytes, bool ok)) {
++	pf_map_begin = begin;
++	pf_map_end = end;
++}
++
++uint64_t wlr_shm_pf_buffer_key(struct wl_resource *resource) {
++	if (!buffer_resource_is_instance(resource)) {
++		return 0;
++	}
++	return ((uint64_t)buffer_from_resource(resource)->pool->pf_id << 32) |
++		wl_resource_get_id(resource);
++}
++#endif
++
+ static struct wlr_buffer *buffer_base_from_resource(struct wl_resource *resource) {
+@@ -441,6 +463,14 @@
+ 		goto error_fd;
+ 	}
+ 
++#if defined(PS5WL_PF) && PS5WL_PF
++	const uint64_t pf_t = pf_map_begin ? pf_map_begin(client) : 0;
++#endif
+ 	struct wlr_shm_mapping *mapping = mapping_create(fd, size);
++#if defined(PS5WL_PF) && PS5WL_PF
++	if (pf_t) {
++		pf_map_end(pf_t, id, (uint32_t)size, mapping != NULL);
++	}
++#endif
+ 	if (mapping == NULL) {
+ 		wl_resource_post_error(shm_resource, WL_SHM_ERROR_INVALID_FD,
+@@ -469,5 +499,8 @@
+ 	pool->mapping = mapping;
+ 	pool->shm = shm;
+ 	pool->fd = fd;
++#if defined(PS5WL_PF) && PS5WL_PF
++	pool->pf_id = id;
++#endif
+ 	wl_list_init(&pool->buffers);
+ 	return;

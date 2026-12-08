@@ -1,0 +1,1240 @@
+From: ps5wl contributors
+Subject: [PATCH] venus: record per-frame ring, submit and retirement spans
+
+Record the existing execution paths through a registered gpud sink, with
+monotonic stamps from the common capture clock and the real host worker TID.
+Key control traffic by its per-context request ordinal, ring traffic by
+shared-ring head and native retirement traffic by timeline ring and fence.
+
+Only a notification observed by the idle-wake path can be paired to pickup.
+Command times are inclusive wall spans; nested spans belong to their enclosing
+command, and optional lanes may publish a head later than its decode.
+
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -14,6 +14,7 @@
+ 
+ #include "render_state.h"
+ #include "venus_metrics.h"
++#include "vkr_pf.h"
+ 
+ void
+ render_context_update_timeline(struct render_context *ctx,
+@@ -22,9 +23,13 @@
+ {
+    /* this can be called by the context's main thread and sync threads */
+    atomic_store(&ctx->shmem_timelines[ring_idx], seqno);
++   VKR_PF_MARK(VIRGL_FENCE_PUBLISH, ctx->ctx_id, ring_idx, seqno);
+    if (ctx->fence_eventfd < 0)
+       return;
+ 
++#if PS5WL_PF
++   const uint64_t pf_wake = vkr_pf_begin();
++#endif
+    if (ctx->fence_notify_socket) {
+       /* A full socket already has a wake queued. A closed peer has no
+        * watcher left; neither case changes the timeline published above. */
+@@ -36,6 +41,7 @@
+    } else {
+       write_eventfd(ctx->fence_eventfd, 1);
+    }
++   VKR_PF_END(VIRGL_FENCE_WAKE, pf_wake, ctx->ctx_id, ring_idx, seqno);
+ }
+ 
+ static bool
+@@ -240,6 +246,12 @@
+                                                &req_fd_count))
+       return false;
+ 
++#if PS5WL_PF
++   const uint64_t request = ++ctx->pf_request;
++   const uint64_t pf_recv = vkr_pf_begin();
++   if (pf_recv)
++      vkr_pf_emit(VIRGL_CONTEXT_RECV, pf_recv, pf_recv, ctx->ctx_id, req.header.op, request);
++#endif
+    assert((unsigned int)req_fd_count <= ARRAY_SIZE(req_fds));
+ 
+    if (req.header.op >= RENDER_CONTEXT_OP_COUNT) {
+@@ -255,7 +267,17 @@
+       goto fail;
+    }
+ 
+-   const bool ok = entry->dispatch(ctx, &req, req_fds, req_fd_count);
++#if PS5WL_PF
++   struct vkr_pf_worker *pf_worker = vkr_pf_current_worker();
++   if (pf_worker)
++      pf_worker->request = request;
++#endif
++   const bool ok = VKR_PF_CALL(VIRGL_CONTEXT_DISPATCH, ctx->ctx_id, req.header.op, request,
++                               entry->dispatch(ctx, &req, req_fds, req_fd_count));
++#if PS5WL_PF
++   if (pf_worker)
++      pf_worker->request = 0;
++#endif
+    if (!ok) {
+       render_log("failed to dispatch context op %d", req.header.op);
+       goto fail;
+@@ -392,6 +414,7 @@
+ 
+    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
+ 
++   VKR_PF_THREAD();
+    if (!render_state_init(args->init_flags)) {
+       close(args->ctx_fd);
+       return false;
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -12,6 +12,9 @@
+ 
+ struct render_context {
+    uint32_t ctx_id;
++#if PS5WL_PF
++   uint64_t pf_request;
++#endif
+    struct render_socket socket;
+    struct list_head head;
+ 
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -13,6 +13,7 @@
+ 
+ #include "render_context.h"
+ #include "vkr_renderer.h"
++#include "vkr_pf.h"
+ 
+ /* Keep callback bookkeeping alive until its context thread has drained. */
+ struct render_state {
+@@ -36,6 +37,29 @@
+ };
+ 
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
++#if PS5WL_PF
++struct render_pf_state_lock {
++   struct vkr_pf_lock stamp;
++   uint32_t ctx_id;
++};
++
++static struct render_pf_state_lock
++render_pf_state_lock(uint32_t ctx_id)
++{
++   VKR_PF_LOCK(stamp, mtx_lock(&state.state_mutex));
++   return (struct render_pf_state_lock){ stamp, ctx_id };
++}
++
++static void
++render_pf_state_unlock(struct render_pf_state_lock *lock)
++{
++   VKR_PF_UNLOCK(lock->stamp, mtx_unlock(&state.state_mutex), lock->ctx_id, VKR_PF_STATE_MUTEX);
++}
++
++#define SCOPE_LOCK_STATE(ctx) \
++   struct render_pf_state_lock _state_mtx __attribute__((cleanup(render_pf_state_unlock))) = \
++      render_pf_state_lock(ctx)
++#else
+ static inline mtx_t *
+ render_state_lock(mtx_t *mtx)
+ {
+@@ -49,13 +73,14 @@
+    mtx_unlock(*mtx);
+ }
+ 
+-#define SCOPE_LOCK_STATE()                                                               \
++#define SCOPE_LOCK_STATE(ctx)                                                               \
+    mtx_t *_state_mtx __attribute__((cleanup(render_state_unlock), unused)) =             \
+       render_state_lock(&state.state_mutex)
++#endif /* PS5WL_PF */
+ 
+ #else
+ 
+-#define SCOPE_LOCK_STATE()
++#define SCOPE_LOCK_STATE(ctx)
+ 
+ #endif /* ENABLE_RENDER_SERVER_WORKER_THREAD */
+ 
+@@ -64,7 +89,7 @@
+ {
+    struct render_context *ctx = NULL;
+ 
+-   SCOPE_LOCK_STATE();
++   SCOPE_LOCK_STATE(ctx_id);
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+    list_for_each_entry (struct render_context, iter, &state.contexts, head) {
+       if (iter->ctx_id == ctx_id) {
+@@ -108,21 +133,21 @@
+ static void
+ render_state_add_context(struct render_context *ctx)
+ {
+-   SCOPE_LOCK_STATE();
++   SCOPE_LOCK_STATE(ctx->ctx_id);
+    list_addtail(&ctx->head, &state.contexts);
+ }
+ 
+ static void
+ render_state_remove_context(struct render_context *ctx)
+ {
+-   SCOPE_LOCK_STATE();
++   SCOPE_LOCK_STATE(ctx->ctx_id);
+    list_del(&ctx->head);
+ }
+ 
+ void
+ render_state_fini(void)
+ {
+-   SCOPE_LOCK_STATE();
++   SCOPE_LOCK_STATE(0);
+    if (state.init_count) {
+       state.init_count--;
+       if (!state.init_count)
+@@ -137,7 +162,7 @@
+    if ((init_flags & required_flags) != required_flags)
+       return false;
+ 
+-   SCOPE_LOCK_STATE();
++   SCOPE_LOCK_STATE(0);
+    if (!state.init_count) {
+       /* always use sync thread and async fence cb for low latency */
+       static const uint32_t vkr_flags =
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -139,6 +139,7 @@
+ {
+    /* retire fence on cpu timeline directly */
+    if (ring_idx == 0) {
++      VKR_PF_MARK(VIRGL_FENCE_COMPLETE, ctx->ctx_id, ring_idx, fence_id);
+       ctx->retire_fence(ctx->ctx_id, ring_idx, fence_id);
+       return true;
+    }
+@@ -168,7 +169,13 @@
+    vkr_cs_decoder_set_buffer_stream(&ctx->decoder, buffer, size);
+ 
+    while (vkr_cs_decoder_has_command(&ctx->decoder)) {
++#if PS5WL_PF
++      const uint64_t pf_cmd = vkr_pf_begin();
++      const unsigned opcode = vkr_dispatch_ordered(&ctx->dispatch);
++      VKR_PF_END(VIRGL_INLINE_CMD, pf_cmd, ctx->ctx_id, vkr_pf_request_id(), opcode);
++#else
+       vkr_dispatch_ordered(&ctx->dispatch);
++#endif
+       if (vkr_context_get_fatal(ctx)) {
+          vkr_log("submit_cmd: vn_dispatch_command failed");
+ 
+@@ -197,11 +204,11 @@
+ static inline bool
+ vkr_context_add_resource(struct vkr_context *ctx, struct vkr_resource *res)
+ {
+-   mtx_lock(&ctx->resource_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->resource_mutex));
+    assert(!_mesa_hash_table_search(ctx->resource_table, &res->res_id));
+    struct hash_entry *entry =
+       _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
+-   mtx_unlock(&ctx->resource_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->resource_mutex), ctx->ctx_id, VKR_PF_RESOURCE_MUTEX);
+ 
+    return entry;
+ }
+@@ -209,13 +216,13 @@
+ static inline void
+ vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
+ {
+-   mtx_lock(&ctx->resource_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->resource_mutex));
+    struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+    if (likely(entry)) {
+       vkr_context_free_resource(entry);
+       _mesa_hash_table_remove(ctx->resource_table, entry);
+    }
+-   mtx_unlock(&ctx->resource_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->resource_mutex), ctx->ctx_id, VKR_PF_RESOURCE_MUTEX);
+ }
+ 
+ static bool
+@@ -403,21 +410,21 @@
+    if (!vkr_cs_encoder_check_stream(&ctx->encoder, res))
+       vkr_context_set_fatal(ctx);
+ 
+-   mtx_lock(&ctx->ring_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->ring_mutex));
+    list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head) {
+       if (ring->resource == res ||
+           !vkr_cs_decoder_check_stream(&ring->decoder, res) ||
+           !vkr_cs_encoder_check_stream(&ring->encoder, res)) {
+          vkr_context_set_fatal(ctx);
+ 
+-         mtx_unlock(&ctx->ring_mutex);
++         VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+          vkr_ring_stop(ring);
+-         mtx_lock(&ctx->ring_mutex);
++         VKR_PF_RELOCK(pf_lock, mtx_lock(&ctx->ring_mutex));
+ 
+          vkr_ring_destroy(ring);
+       }
+    }
+-   mtx_unlock(&ctx->ring_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+ 
+    vkr_context_remove_resource(ctx, res_id);
+ }
+@@ -433,13 +440,14 @@
+     * therefore sees this head or is signalled under wait_ring.mutex.
+     */
+    atomic_store_explicit(ring->control.head, ring_seqno, memory_order_seq_cst);
++   VKR_PF_MARK(VIRGL_RING_HEAD, ctx->ctx_id, ring->id, ring_seqno);
+    if (!atomic_load_explicit(&ctx->wait_ring.active, memory_order_seq_cst))
+       return;
+ 
+-   mtx_lock(&ctx->wait_ring.mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->wait_ring.mutex));
+    if (ctx->wait_ring.id == ring->id && vkr_seqno_ge(ring_seqno, ctx->wait_ring.seqno))
+       cnd_signal(&ctx->wait_ring.cond);
+-   mtx_unlock(&ctx->wait_ring.mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->wait_ring.mutex), ctx->ctx_id, VKR_PF_WAIT_RING_MUTEX);
+ }
+ 
+ bool
+@@ -462,9 +470,9 @@
+ {
+    vkr_context_set_fatal(ctx);
+ 
+-   mtx_lock(&ctx->wait_ring.mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->wait_ring.mutex));
+    cnd_signal(&ctx->wait_ring.cond);
+-   mtx_unlock(&ctx->wait_ring.mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->wait_ring.mutex), ctx->ctx_id, VKR_PF_WAIT_RING_MUTEX);
+ }
+ 
+ bool
+@@ -550,6 +558,7 @@
+    char thread_name[16];
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ringmon-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++   VKR_PF_THREAD();
+ 
+    struct timespec ts;
+    int ret = thrd_busy;
+@@ -557,12 +566,12 @@
+    while (ctx->ring_monitor.started) {
+       /* only notify at the configured rate, not faster. */
+       if (ret == thrd_busy) {
+-         mtx_lock(&ctx->ring_mutex);
++         VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->ring_mutex));
+          list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
+             if (ring->monitor)
+                vkr_ring_set_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+          }
+-         mtx_unlock(&ctx->ring_mutex);
++         VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+          ret = 0;
+       } else if (ret)
+          break;
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -152,9 +152,9 @@
+ static inline struct vkr_resource *
+ vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
+ {
+-   mtx_lock(&ctx->resource_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->resource_mutex));
+    const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+-   mtx_unlock(&ctx->resource_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->resource_mutex), ctx->ctx_id, VKR_PF_RESOURCE_MUTEX);
+ 
+    return likely(entry) ? entry->data : NULL;
+ }
+@@ -174,14 +174,14 @@
+ static inline bool
+ vkr_context_validate_object_id(struct vkr_context *ctx, vkr_object_id id)
+ {
+-   mtx_lock(&ctx->object_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    if (unlikely(!id || vkr_object_table_lookup(&ctx->object_table, id))) {
+-      mtx_unlock(&ctx->object_mutex);
++      VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+       vkr_log("invalid object id %" PRIu64, id);
+       vkr_context_set_fatal(ctx);
+       return false;
+    }
+-   mtx_unlock(&ctx->object_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+ 
+    return true;
+ }
+@@ -205,9 +205,9 @@
+    assert(vkr_is_recognized_object_type(obj->type));
+    assert(obj->id);
+ 
+-   mtx_lock(&ctx->object_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    const bool inserted = vkr_object_table_insert(&ctx->object_table, obj->id, obj);
+-   mtx_unlock(&ctx->object_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+    if (unlikely(!inserted)) {
+       vkr_log("failed to publish object %" PRIu64, obj->id);
+       vkr_context_set_fatal(ctx);
+@@ -229,27 +229,27 @@
+ static inline void
+ vkr_context_remove_object(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+-   mtx_lock(&ctx->object_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    vkr_context_remove_object_locked(ctx, obj);
+-   mtx_unlock(&ctx->object_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+ }
+ 
+ static inline void
+ vkr_context_remove_objects(struct vkr_context *ctx, struct list_head *objects)
+ {
+-   mtx_lock(&ctx->object_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    list_for_each_entry_safe (struct vkr_object, obj, objects, track_head)
+       vkr_context_remove_object_locked(ctx, obj);
+-   mtx_unlock(&ctx->object_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+    /* objects should be reinitialized if to be reused */
+ }
+ 
+ static inline void *
+ vkr_context_get_object(struct vkr_context *ctx, vkr_object_id obj_id)
+ {
+-   mtx_lock(&ctx->object_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    struct vkr_object *obj = vkr_object_table_lookup(&ctx->object_table, obj_id);
+-   mtx_unlock(&ctx->object_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+    return obj;
+ }
+ 
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -56,6 +56,9 @@
+    dec->fatal_error = &ctx->cs_fatal_error;
+    dec->object_table = &ctx->object_table;
+    dec->object_mutex = &ctx->object_mutex;
++#if PS5WL_PF
++   dec->pf_ctx_id = ctx->ctx_id;
++#endif
+    return mtx_init(&dec->resource_mutex, mtx_plain);
+ }
+ 
+@@ -78,18 +81,18 @@
+                                    size_t offset,
+                                    size_t size)
+ {
+-   mtx_lock(&dec->resource_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&dec->resource_mutex));
+    struct vkr_resource *res = vkr_context_get_resource(ctx, res_id);
+    if (unlikely(!res || res->fd_type != VIRGL_RESOURCE_FD_SHM || size > res->size ||
+                 offset > res->size - size)) {
+-      mtx_unlock(&dec->resource_mutex);
++      VKR_PF_UNLOCK(pf_lock, mtx_unlock(&dec->resource_mutex), ctx->ctx_id, VKR_PF_DECODER_RESOURCE_MUTEX);
+       return false;
+    }
+ 
+    dec->resource = res;
+    dec->cur = res->u.data + offset;
+    dec->end = dec->cur + size;
+-   mtx_unlock(&dec->resource_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&dec->resource_mutex), ctx->ctx_id, VKR_PF_DECODER_RESOURCE_MUTEX);
+    return true;
+ }
+ 
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -9,6 +9,7 @@
+ #include "vkr_common.h"
+ #include "venus_metrics.h"
+ #include "vkr_object_table.h"
++#include "vkr_pf.h"
+ 
+ /* This is to avoid integer overflows and to catch bogus allocations (e.g.,
+  * the guest driver encodes an uninitialized value).  In practice, the largest
+@@ -66,6 +67,10 @@
+    const struct vkr_object_table *object_table;
+    mtx_t *object_mutex;
+    bool objects_locked;
++#if PS5WL_PF
++   uint32_t pf_ctx_id;
++   struct vkr_pf_lock pf_objects_lock;
++#endif
+    bool native_descriptors;
+    bool native_descriptor_payloads;
+ 
+@@ -242,9 +247,9 @@
+ static inline bool
+ vkr_cs_decoder_check_stream(struct vkr_cs_decoder *dec, const struct vkr_resource *res)
+ {
+-   mtx_lock(&dec->resource_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&dec->resource_mutex));
+    const bool ok = dec->resource != res;
+-   mtx_unlock(&dec->resource_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&dec->resource_mutex), dec->pf_ctx_id, VKR_PF_DECODER_RESOURCE_MUTEX);
+    return ok;
+ }
+ 
+@@ -307,7 +312,7 @@
+ vkr_cs_decoder_lock_objects(struct vkr_cs_decoder *dec)
+ {
+    assert(!dec->objects_locked);
+-   mtx_lock(dec->object_mutex);
++   VKR_PF_RELOCK(dec->pf_objects_lock, mtx_lock(dec->object_mutex));
+    dec->objects_locked = true;
+ }
+ 
+@@ -316,7 +321,8 @@
+ {
+    assert(dec->objects_locked);
+    dec->objects_locked = false;
+-   mtx_unlock(dec->object_mutex);
++   VKR_PF_UNLOCK(dec->pf_objects_lock, mtx_unlock(dec->object_mutex),
++                 dec->pf_ctx_id, VKR_PF_OBJECT_MUTEX);
+ }
+ 
+ static inline uint64_t
+@@ -327,13 +333,16 @@
+       return 0;
+ 
+    const bool locked = dec->objects_locked;
++#if PS5WL_PF
++   struct vkr_pf_lock pf_lock;
++#endif
+    if (!locked)
+-      mtx_lock(dec->object_mutex);
++      VKR_PF_RELOCK(pf_lock, mtx_lock(dec->object_mutex));
+    const struct vkr_object_slot *slot = vkr_object_table_lookup_slot(dec->object_table, id);
+    const VkObjectType actual = slot ? slot->type : VK_OBJECT_TYPE_UNKNOWN;
+    const uint64_t value = slot ? (native ? slot->native_handle : (uintptr_t)slot->obj) : 0;
+    if (!locked)
+-      mtx_unlock(dec->object_mutex);
++      VKR_PF_UNLOCK(pf_lock, mtx_unlock(dec->object_mutex), dec->pf_ctx_id, VKR_PF_OBJECT_MUTEX);
+    if (likely(actual == type))
+       return value;
+ 
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -62,13 +62,13 @@
+       return;
+ 
+    struct vkr_descriptor_set **sets = pool->sets;
+-   mtx_lock(&ctx->object_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    for (uint32_t i = 0; i < count; i++) {
+       if (i + 1 < count)
+          __builtin_prefetch(sets[i + 1], 0, 1);
+       vkr_object_table_remove_published(&ctx->object_table, &sets[i]->base);
+    }
+-   mtx_unlock(&ctx->object_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+ 
+    const uint32_t keep = MIN2(count, VKR_DESCRIPTOR_SET_CACHE - pool->cached_count);
+    for (uint32_t i = keep; i < count; i++)
+@@ -103,7 +103,7 @@
+       return false;
+    }
+    uint32_t i = 0;
+-   mtx_lock(&ctx->object_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    for (; i < count; i++) {
+       struct vkr_descriptor_set *set = sets[i];
+       set->base.handle.descriptor_set = native[i];
+@@ -117,7 +117,7 @@
+    if (likely(i == count)) {
+       memcpy(pool->sets + pool->live_count, sets, count * sizeof(*sets));
+       pool->live_count += count;
+-      mtx_unlock(&ctx->object_mutex);
++      VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+       return true;
+    }
+ 
+@@ -128,7 +128,7 @@
+       struct vkr_object *obj = &sets[--i]->base;
+       vkr_object_table_remove(&ctx->object_table, obj->id, obj);
+    }
+-   mtx_unlock(&ctx->object_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+    vkr_context_set_fatal(ctx);
+    return false;
+ }
+@@ -437,8 +437,11 @@
+    args->ret = checked == count ?
+       dev->proc_table.FreeDescriptorSets(dev->base.handle.device, pool->base.handle.descriptor_pool,
+                                        count, native) : VK_ERROR_UNKNOWN;
++#if PS5WL_PF
++   struct vkr_pf_lock pf_lock;
++#endif
+    if (args->ret == VK_SUCCESS)
+-      mtx_lock(&ctx->object_mutex);
++      VKR_PF_RELOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+    for (uint32_t i = 0; i < checked; i++) {
+       struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(args->pDescriptorSets[i]);
+       if (!set)
+@@ -452,7 +455,7 @@
+       }
+    }
+    if (args->ret == VK_SUCCESS) {
+-      mtx_unlock(&ctx->object_mutex);
++      VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+       for (uint32_t i = 0; i < count; i++) {
+          struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(args->pDescriptorSets[i]);
+          if (set)
+--- a/src/venus/vkr_device_object.py
++++ b/src/venus/vkr_device_object.py
+@@ -57,9 +57,10 @@
+ 
+    /* handles in args are replaced */
+    vn_replace_{create_cmd}_args_handle(args);
+-   args->ret = vk->{proc_create}(args->device, args->{create_cache},
+-      args->{create_count}, args->{create_info}, NULL,
+-      arr->handle_storage);
++   args->ret = VKR_PF_CALL(VIRGL_PIPELINE_CREATE, ctx->ctx_id, dev->base.id,
++      vkr_pf_pair(VK_COMMAND_TYPE_{create_cmd}_EXT, args->{create_count}),
++      vk->{proc_create}(args->device, args->{create_cache}, args->{create_count},
++                        args->{create_info}, NULL, arr->handle_storage));
+    return args->ret;
+ }}
+ '''
+@@ -77,9 +78,10 @@
+ 
+    /* handles in args are replaced */
+    vn_replace_{create_cmd}_args_handle(args);
+-   args->ret = vk->{proc_create}(args->device, args->{create_hop},
+-      args->{create_cache}, args->{create_count}, args->{create_info}, NULL,
+-      arr->handle_storage);
++   args->ret = VKR_PF_CALL(VIRGL_PIPELINE_CREATE, ctx->ctx_id, dev->base.id,
++      vkr_pf_pair(VK_COMMAND_TYPE_{create_cmd}_EXT, args->{create_count}),
++      vk->{proc_create}(args->device, args->{create_hop}, args->{create_cache},
++                        args->{create_count}, args->{create_info}, NULL, arr->handle_storage));
+    return args->ret;
+ }}
+ '''
+@@ -314,6 +316,9 @@
+             '&obj->base.handle.{vkr_type})').format(**obj)
+     if obj['proc_create'] == 'AllocateMemory':
+         call = f'VENUS_TIME(VENUS_ALLOC, {call})'
++    elif obj['proc_create'] == 'CreateShaderModule':
++        call = ('VKR_PF_CALL(VIRGL_SHADER_CREATE, ctx->ctx_id, dev->base.id, '
++                f'args->pCreateInfo->codeSize, {call})')
+     return SIMPLE_OBJECT_CREATE_DRIVER_HANDLE_TEMPL.format(driver_call=call, **obj)
+ 
+ 
+--- /dev/null
++++ b/src/venus/vkr_pf.h
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_PF_H
++#define VKR_PF_H
++
++#if PS5WL_PF
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++
++#include "pf.h"
++
++enum vkr_pf_kind {
++#define PF_KIND(name, value, fields) name = value,
++#include "pf_kinds_virgl.h"
++#undef PF_KIND
++};
++
++/* VIRGL_LOCK b values. Keep stable for offline analysis. */
++enum vkr_pf_lock_class {
++   VKR_PF_STATE_MUTEX = 1,
++   VKR_PF_CONTEXT_REGISTRY,
++   VKR_PF_OBJECT_MUTEX,
++   VKR_PF_RESOURCE_MUTEX,
++   VKR_PF_RING_LIST_MUTEX,
++   VKR_PF_DECODER_RESOURCE_MUTEX,
++   VKR_PF_RING_MUTEX,
++   VKR_PF_WAIT_RING_MUTEX,
++};
++
++struct vkr_pf_worker {
++   uint64_t request;
++   uint32_t tid;
++   bool registered;
++};
++
++void virgl_pf_set_sink(ps5pf_rec_fn sink);
++void vkr_pf_thread_init(struct vkr_pf_worker *worker);
++void vkr_pf_thread_fini(struct vkr_pf_worker *worker);
++extern _Atomic(ps5pf_rec_fn) vkr_pf_sink;
++extern pthread_key_t vkr_pf_key;
++
++/* Register stack-owned worker state before any work reaches the hot path. */
++#define VKR_PF_THREAD() \
++   struct vkr_pf_worker pf_worker_ __attribute__((cleanup(vkr_pf_thread_fini))); \
++   vkr_pf_thread_init(&pf_worker_)
++
++static inline struct vkr_pf_worker *
++vkr_pf_current_worker(void)
++{
++   return atomic_load_explicit(&vkr_pf_sink, memory_order_acquire)
++      ? pthread_getspecific(vkr_pf_key) : NULL;
++}
++
++static inline uint64_t
++vkr_pf_request_id(void)
++{
++   const struct vkr_pf_worker *worker = vkr_pf_current_worker();
++   return worker ? worker->request : 0;
++}
++
++static inline uint64_t
++vkr_pf_begin(void)
++{
++   const uint64_t now = ps5pf_now_ns();
++   return ps5pf_on(now) ? now : 0;
++}
++
++static inline uint64_t
++vkr_pf_pair(uint32_t high, uint32_t low)
++{
++   return (uint64_t)high << 32 | low;
++}
++
++static inline void
++vkr_pf_emit(enum vkr_pf_kind kind, uint64_t t0, uint64_t t1,
++            uint64_t a, uint64_t b, uint64_t c)
++{
++   const ps5pf_rec_fn sink = atomic_load_explicit(&vkr_pf_sink, memory_order_acquire);
++   const struct vkr_pf_worker *worker = sink ? pthread_getspecific(vkr_pf_key) : NULL;
++   if (worker)
++      sink(kind, worker->tid, t0, t1, a, b, c);
++}
++
++#define VKR_PF_END(kind, start, a, b, c) do { \
++   if (start) vkr_pf_emit(kind, start, ps5pf_now_ns(), a, b, c); \
++} while (0)
++
++#define VKR_PF_MARK(kind, a, b, c) do { \
++   const uint64_t pf_stamp_ = vkr_pf_begin(); \
++   if (pf_stamp_) vkr_pf_emit(kind, pf_stamp_, pf_stamp_, a, b, c); \
++} while (0)
++
++#define VKR_PF_CALL(kind, a, b, c, call) __extension__ ({ \
++   const uint64_t pf_start_ = vkr_pf_begin(); \
++   __auto_type pf_result_ = (call); \
++   VKR_PF_END(kind, pf_start_, a, b, c); \
++   pf_result_; \
++})
++
++struct vkr_pf_lock {
++   uint64_t begin;
++   uint64_t acquired;
++};
++
++#define VKR_PF_RELOCK(stamp, call) do { \
++   (stamp).begin = vkr_pf_begin(); \
++   (void)(call); \
++   (stamp).acquired = (stamp).begin ? ps5pf_now_ns() : 0; \
++} while (0)
++#define VKR_PF_LOCK(stamp, call) \
++   struct vkr_pf_lock stamp; \
++   VKR_PF_RELOCK(stamp, call)
++#define VKR_PF_RELEASE(stamp, call, kind, ctx, key) do { \
++   const uint64_t pf_end_ = (stamp).begin ? ps5pf_now_ns() : 0; \
++   (void)(call); \
++   if ((stamp).begin) \
++      vkr_pf_emit(kind, (stamp).begin, pf_end_, ctx, key, (stamp).acquired - (stamp).begin); \
++} while (0)
++#define VKR_PF_UNLOCK(stamp, call, ctx, key) \
++   VKR_PF_RELEASE(stamp, call, VIRGL_LOCK, ctx, key)
++#else
++#define VKR_PF_THREAD() ((void)0)
++#define VKR_PF_END(kind, start, a, b, c) ((void)0)
++#define VKR_PF_MARK(kind, a, b, c) ((void)0)
++#define VKR_PF_CALL(kind, a, b, c, call) (call)
++#define VKR_PF_RELOCK(stamp, call) (call)
++#define VKR_PF_LOCK(stamp, call) (call)
++#define VKR_PF_RELEASE(stamp, call, kind, ctx, key) (call)
++#define VKR_PF_UNLOCK(stamp, call, ctx, key) (call)
++#endif
++
++#endif /* VKR_PF_H */
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -67,6 +67,44 @@
+    mtx_unlock(&dev->free_sync_mutex);
+ }
+ 
++/* Reuse the acquisition stamp for the native call; record after releasing the
++ * mutex so queue-lock hold time does not include the recorder itself.
++ */
++#if PS5WL_PF
++#define VKR_QUEUE_LOCK(queue) \
++   VKR_PF_LOCK(pf_lock, mtx_lock(&(queue)->vk_mutex)); \
++   const uint64_t pf_driver = pf_lock.begin ? pf_lock.acquired : ps5pf_now_ns()
++
++static inline void
++vkr_pf_queue_unlock(struct vkr_queue *queue, struct vkr_pf_lock lock,
++                    uint64_t start, unsigned opcode, uint32_t count, uint64_t fence_id)
++{
++   const bool sampled = start && ps5pf_on(start);
++   const uint64_t end = lock.begin || sampled ? ps5pf_now_ns() : 0;
++   mtx_unlock(&queue->vk_mutex);
++   if (!end)
++      return;
++
++   const uint32_t ctx_id = queue->context->ctx_id;
++   const uintptr_t native_queue = (uintptr_t)queue->base.handle.queue;
++   if (lock.begin)
++      vkr_pf_emit(VIRGL_QUEUE_LOCK, lock.begin, end, ctx_id, native_queue,
++                  lock.acquired - lock.begin);
++   if (!sampled)
++      return;
++
++   vkr_pf_emit(VIRGL_QUEUE_SUBMIT, start, end, ctx_id, native_queue, vkr_pf_pair(opcode, count));
++   if (!opcode)
++      vkr_pf_emit(VIRGL_FENCE_MARKER, start, end, ctx_id, queue->ring_idx, fence_id);
++}
++
++#define VKR_QUEUE_UNLOCK(queue, opcode, count, fence_id) \
++   vkr_pf_queue_unlock(queue, pf_lock, pf_driver, opcode, count, fence_id)
++#else
++#define VKR_QUEUE_LOCK(queue) mtx_lock(&(queue)->vk_mutex)
++#define VKR_QUEUE_UNLOCK(queue, opcode, count, fence_id) mtx_unlock(&(queue)->vk_mutex)
++#endif
++
+ static inline void
+ vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+ {
+@@ -90,9 +128,9 @@
+    if (!sync)
+       return false;
+ 
+-   mtx_lock(&queue->vk_mutex);
++   VKR_QUEUE_LOCK(queue);
+    VkResult result = VENUS_TIME(VENUS_QUEUE_SUBMIT, vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence));
+-   mtx_unlock(&queue->vk_mutex);
++   VKR_QUEUE_UNLOCK(queue, 0, 0, fence_id);
+ 
+    if (result == VK_ERROR_DEVICE_LOST) {
+       sync->device_lost = true;
+@@ -159,6 +197,7 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++   VKR_PF_THREAD();
+ 
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+@@ -177,8 +216,19 @@
+       if (sync->device_lost) {
+          result = VK_ERROR_DEVICE_LOST;
+       } else {
++#if PS5WL_PF
++         const uint64_t pf_wait = vkr_pf_begin();
++#endif
+          result = vk->WaitForFences(dev->base.handle.device, 1, &sync->fence, true,
+                                     ns_per_sec * 3);
++#if PS5WL_PF
++         const uint64_t pf_observed = ps5pf_now_ns();
++         if (pf_wait)
++            vkr_pf_emit(VIRGL_FENCE_WAIT, pf_wait, pf_observed, ctx->ctx_id, sync->ring_idx, sync->fence_id);
++         if (result == VK_SUCCESS && pf_observed && ps5pf_on(pf_observed))
++            vkr_pf_emit(VIRGL_FENCE_COMPLETE, pf_observed, pf_observed,
++                        ctx->ctx_id, sync->ring_idx, sync->fence_id);
++#endif
+       }
+ 
+       mtx_lock(&queue->sync_thread.mutex);
+@@ -375,10 +425,10 @@
+ 
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
+-   mtx_lock(&queue->vk_mutex);
++   VKR_QUEUE_LOCK(queue);
+    args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
+                          vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence));
+-   mtx_unlock(&queue->vk_mutex);
++   VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueSubmit_EXT, args->submitCount, 0);
+ }
+ 
+ static void
+@@ -391,10 +441,10 @@
+ 
+    vn_replace_vkQueueBindSparse_args_handle(args);
+ 
+-   mtx_lock(&queue->vk_mutex);
++   VKR_QUEUE_LOCK(queue);
+    args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
+                          vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence));
+-   mtx_unlock(&queue->vk_mutex);
++   VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueBindSparse_EXT, args->bindInfoCount, 0);
+ }
+ 
+ static void
+@@ -416,10 +466,10 @@
+ 
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ 
+-   mtx_lock(&queue->vk_mutex);
++   VKR_QUEUE_LOCK(queue);
+    args->ret = VENUS_TIME(VENUS_QUEUE_SUBMIT,
+                          vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence));
+-   mtx_unlock(&queue->vk_mutex);
++   VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueSubmit2_EXT, args->submitCount, 0);
+ }
+ 
+ static void
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -4,6 +4,11 @@
+  */
+ 
+ #include <pthread.h>
++#if PS5WL_PF && (defined(PS5WL_PS5) || defined(__FreeBSD__))
++#include <pthread_np.h>
++#elif PS5WL_PF && defined(__linux__)
++#include <unistd.h>
++#endif
+ 
+ #include "vkr_common.h"
+ 
+@@ -13,6 +18,7 @@
+ 
+ #include "vkr_context.h"
+ #include "gpud_direct.h"
++#include "vkr_pf.h"
+ 
+ struct vkr_renderer_state {
+    const struct vkr_renderer_callbacks *cbs;
+@@ -23,6 +29,51 @@
+ 
+ struct vkr_renderer_state vkr_state;
+ static pthread_mutex_t context_registry = PTHREAD_MUTEX_INITIALIZER;
++
++#if PS5WL_PF
++_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "Venus PF needs a lock-free sink");
++_Atomic(ps5pf_rec_fn) vkr_pf_sink;
++pthread_key_t vkr_pf_key;
++static pthread_once_t vkr_pf_key_once = PTHREAD_ONCE_INIT;
++static bool vkr_pf_key_valid;
++
++static void
++vkr_pf_make_key(void)
++{
++   vkr_pf_key_valid = pthread_key_create(&vkr_pf_key, NULL) == 0;
++}
++
++void
++virgl_pf_set_sink(ps5pf_rec_fn sink)
++{
++   pthread_once(&vkr_pf_key_once, vkr_pf_make_key);
++   if (vkr_pf_key_valid)
++      atomic_store_explicit(&vkr_pf_sink, sink, memory_order_release);
++}
++
++void
++vkr_pf_thread_init(struct vkr_pf_worker *worker)
++{
++   *worker = (struct vkr_pf_worker){0};
++   pthread_once(&vkr_pf_key_once, vkr_pf_make_key);
++   if (!vkr_pf_key_valid)
++      return;
++
++#if defined(PS5WL_PS5) || defined(__FreeBSD__)
++   worker->tid = pthread_getthreadid_np();
++#elif defined(__linux__)
++   worker->tid = gettid();
++#endif
++   worker->registered = pthread_setspecific(vkr_pf_key, worker) == 0;
++}
++
++void
++vkr_pf_thread_fini(struct vkr_pf_worker *worker)
++{
++   if (worker->registered)
++      pthread_setspecific(vkr_pf_key, NULL);
++}
++#endif
+ 
+ size_t
+ vkr_get_capset(void *capset, uint32_t flags)
+@@ -109,9 +160,9 @@
+ static struct vkr_context *
+ vkr_renderer_lookup_context(uint32_t ctx_id)
+ {
+-   pthread_mutex_lock(&context_registry);
++   VKR_PF_LOCK(pf_lock, pthread_mutex_lock(&context_registry));
+    struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
+-   pthread_mutex_unlock(&context_registry);
++   VKR_PF_UNLOCK(pf_lock, pthread_mutex_unlock(&context_registry), ctx_id, VKR_PF_CONTEXT_REGISTRY);
+    return ctx;
+ }
+ 
+@@ -136,11 +187,11 @@
+       return false;
+    ctx->direct_bo = (ctx_flags & GPUD_DIRECT_CONTEXT_FLAG) != 0;
+ 
+-   pthread_mutex_lock(&context_registry);
++   VKR_PF_LOCK(pf_lock, pthread_mutex_lock(&context_registry));
+    const bool exists = vkr_renderer_lookup_context_locked(ctx_id) != NULL;
+    if (!exists)
+       list_addtail(&ctx->head, &vkr_state.contexts);
+-   pthread_mutex_unlock(&context_registry);
++   VKR_PF_UNLOCK(pf_lock, pthread_mutex_unlock(&context_registry), ctx_id, VKR_PF_CONTEXT_REGISTRY);
+    if (exists)
+       vkr_context_destroy(ctx);
+ 
+@@ -152,11 +203,11 @@
+ {
+    TRACE_FUNC();
+ 
+-   pthread_mutex_lock(&context_registry);
++   VKR_PF_LOCK(pf_lock, pthread_mutex_lock(&context_registry));
+    struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
+    if (ctx)
+       list_del(&ctx->head);
+-   pthread_mutex_unlock(&context_registry);
++   VKR_PF_UNLOCK(pf_lock, pthread_mutex_unlock(&context_registry), ctx_id, VKR_PF_CONTEXT_REGISTRY);
+    if (ctx)
+       vkr_context_destroy(ctx);
+ }
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -212,7 +212,12 @@
+       if (s && !ring->started)
+          break;
+       const uint64_t command_start = m->sample_batch ? venus_tick() : 0;
++#if PS5WL_PF
++      const uint64_t pf_cmd = vkr_pf_begin();
++#endif
+       const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
++      VKR_PF_END(VIRGL_RING_CMD, pf_cmd, m->ctx_id, ring->id,
++                 vkr_pf_pair(ring_head + (dec->cur - buffer), opcode));
+       if (s && !ring->started)
+          break;
+       if (vkr_cs_decoder_get_fatal(dec)) {
+@@ -262,6 +267,7 @@
+ 
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
++   VKR_PF_THREAD();
+    if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
+ #ifdef DEBUG
+       /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
+@@ -280,6 +286,9 @@
+    struct vkr_lane_ring lanes = {0};
+    vkr_lanes_start(&lanes, ring);
+    uint64_t notify_tick = 0;
++#if PS5WL_PF
++   uint64_t pf_notify = 0;
++#endif
+    uint64_t last_submit = vkr_ring_now();
+    uint32_t relax_iter = 0;
+    int ret = 0;
+@@ -300,8 +309,12 @@
+          mtx_lock(&ring->mutex);
+          if (ring->started && !ring->pending_notify)
+             cnd_wait(&ring->cond, &ring->mutex);
+-         if (ring->pending_notify)
++         if (ring->pending_notify) {
+             notify_tick = ring->notify_tick;
++#if PS5WL_PF
++            pf_notify = ring->pf_notify_ns;
++#endif
++         }
+          vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          mtx_unlock(&ring->mutex);
+ 
+@@ -327,6 +340,13 @@
+          notify_tick = 0;
+ 
+          const uint32_t ring_head = ring->buffer.cur;
++#if PS5WL_PF
++         const uint64_t pf_batch = vkr_pf_begin();
++         if (pf_batch && pf_notify && pf_notify <= pf_batch &&
++             pf_notify / PS5PF_PERIOD_NS == pf_batch / PS5PF_PERIOD_NS)
++            vkr_pf_emit(VIRGL_RING_PICKUP, pf_notify, pf_batch, ctx->ctx_id, ring->id, ring_head);
++         pf_notify = 0;
++#endif
+          metrics.seqno = ring_head;
+          metrics.pending_bytes = cmd_size;
+          metrics.command_count = 0;
+@@ -337,8 +357,14 @@
+             venus_stage_metrics = metrics.stage;
+          }
+          if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
++#if PS5WL_PF
++         const uint64_t pf_copy = pf_batch ? ps5pf_now_ns() : 0;
++         const uint64_t pf_range = vkr_pf_pair(ring_head, ring_head + cmd_size);
++#endif
+          vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
++         VKR_PF_END(VIRGL_RING_COPY, pf_copy, ctx->ctx_id, ring->id, pf_range);
+          const bool ok = vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head, &metrics);
++         VKR_PF_END(VIRGL_RING_BATCH, pf_batch, ctx->ctx_id, ring->id, pf_range);
+          if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, false, memory_order_relaxed);
+          if (metrics.sample_batch) venus_stage_metrics = NULL;
+          if (!ok) {
+@@ -409,15 +435,17 @@
+ bool
+ vkr_ring_stop(struct vkr_ring *ring)
+ {
+-   mtx_lock(&ring->mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ring->mutex));
+    if (thrd_equal(ring->thread, thrd_current())) {
+-      mtx_unlock(&ring->mutex);
++      VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ring->mutex),
++                    ((struct vkr_context *)ring->dispatch.data)->ctx_id, VKR_PF_RING_MUTEX);
+       return false;
+    }
+    assert(ring->started);
+    ring->started = false;
+    cnd_signal(&ring->cond);
+-   mtx_unlock(&ring->mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ring->mutex),
++                 ((struct vkr_context *)ring->dispatch.data)->ctx_id, VKR_PF_RING_MUTEX);
+ 
+    thrd_join(ring->thread, NULL);
+ 
+@@ -427,11 +455,22 @@
+ void
+ vkr_ring_notify(struct vkr_ring *ring)
+ {
+-   mtx_lock(&ring->mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ring->mutex));
+    ring->pending_notify = true;
+    ring->notify_tick = venus_tick();
++#if PS5WL_PF
++   const uint64_t pf_notify = vkr_pf_begin();
++   ring->pf_notify_ns = pf_notify;
++#endif
+    cnd_signal(&ring->cond);
+-   mtx_unlock(&ring->mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ring->mutex),
++                 ((struct vkr_context *)ring->dispatch.data)->ctx_id, VKR_PF_RING_MUTEX);
++#if PS5WL_PF
++   if (pf_notify) {
++      const struct vkr_context *ctx = ring->dispatch.data;
++      vkr_pf_emit(VIRGL_RING_NOTIFY, pf_notify, pf_notify, ctx->ctx_id, ring->id, vkr_pf_request_id());
++   }
++#endif
+ 
+    {
+       TRACE_SCOPE("ring notify done");
+@@ -465,8 +504,10 @@
+ void
+ vkr_ring_submit_virtqueue_seqno(struct vkr_ring *ring, uint64_t seqno)
+ {
+-   mtx_lock(&ring->mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ring->mutex));
+    ring->virtqueue_seqno = seqno;
++   VKR_PF_MARK(VIRGL_VQ_SEQNO_PUBLISH,
++               ((struct vkr_context *)ring->dispatch.data)->ctx_id, ring->id, seqno);
+ 
+    /* There are 3 cases:
+     * 1. ring is not waiting on the cond thus no-op
+@@ -474,7 +515,8 @@
+     * 3. ring is waiting for roundtrip and then checks seqno again
+     */
+    cnd_signal(&ring->cond);
+-   mtx_unlock(&ring->mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ring->mutex),
++                 ((struct vkr_context *)ring->dispatch.data)->ctx_id, VKR_PF_RING_MUTEX);
+ 
+    {
+       TRACE_SCOPE("submit vq seqno done");
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -96,6 +96,9 @@
+    mtx_t mutex;
+    /* Protected by mutex; only paired with this ring's idle-wake path. */
+    uint64_t notify_tick;
++#if PS5WL_PF
++   uint64_t pf_notify_ns;
++#endif
+    cnd_t cond;
+    thrd_t thread;
+    bool prio_valid;
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -88,7 +88,26 @@
+       unsigned nested_count = 0;
+       while (vkr_cs_decoder_has_command(dec)) {
+          const uint64_t start = timed ? venus_tick() : 0;
++#if PS5WL_PF
++         const uint64_t pf_cmd = vkr_pf_begin();
++#endif
+          const unsigned opcode = vkr_dispatch_ordered(dispatch);
++#if PS5WL_PF
++         if (pf_cmd) {
++            const uint64_t pf_end = ps5pf_now_ns();
++            if (dispatch == &ctx->dispatch) {
++               vkr_pf_emit(VIRGL_INLINE_NESTED_CMD, pf_cmd, pf_end,
++                           ctx->ctx_id, vkr_pf_request_id(), opcode);
++            } else {
++               const struct vkr_ring *ring = (const struct vkr_ring *)
++                  ((const char *)dispatch - offsetof(struct vkr_ring, dispatch));
++               const uint32_t parent_end = ring->buffer.cur -
++                  (dec->saved_state.end - dec->saved_state.cur);
++               vkr_pf_emit(VIRGL_RING_NESTED_CMD, pf_cmd, pf_end,
++                           ctx->ctx_id, ring->id, vkr_pf_pair(parent_end, opcode));
++            }
++         }
++#endif
+          if (timed) venus_command_end(m, true, opcode, start, venus_tick());
+          nested_count++;
+          if (vkr_lane_current && !vkr_lane_current->ring->started)
+@@ -109,14 +128,14 @@
+ static struct vkr_ring *
+ lookup_ring(struct vkr_context *ctx, uint64_t ring_id)
+ {
+-   mtx_lock(&ctx->ring_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->ring_mutex));
+    list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
+       if (ring->id == ring_id) {
+-         mtx_unlock(&ctx->ring_mutex);
++         VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+          return ring;
+       }
+    }
+-   mtx_unlock(&ctx->ring_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+    return NULL;
+ }
+ 
+@@ -231,9 +250,9 @@
+ 
+    ring->id = args->ring;
+ 
+-   mtx_lock(&ctx->ring_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->ring_mutex));
+    list_addtail(&ring->head, &ctx->rings);
+-   mtx_unlock(&ctx->ring_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+ 
+    const VkRingMonitorInfoMESA *monitor_info =
+       vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_RING_MONITOR_INFO_MESA);
+@@ -294,9 +313,9 @@
+       return;
+    }
+ 
+-   mtx_lock(&ctx->ring_mutex);
++   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->ring_mutex));
+    vkr_ring_destroy(ring);
+-   mtx_unlock(&ctx->ring_mutex);
++   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->ring_mutex), ctx->ctx_id, VKR_PF_RING_LIST_MUTEX);
+ }
+ 
+ static void
+@@ -379,7 +398,8 @@
+ #pragma GCC diagnostic ignored "-Wpedantic"
+    struct vkr_ring *ring = container_of(dispatch, struct vkr_ring, dispatch);
+ #pragma GCC diagnostic pop
+-   if (!vkr_ring_wait_virtqueue_seqno(ring, args->seqno))
++   if (!VKR_PF_CALL(VIRGL_VQ_SEQNO_WAIT, ctx->ctx_id, ring->id, args->seqno,
++                    vkr_ring_wait_virtqueue_seqno(ring, args->seqno)))
+       vkr_context_set_fatal(ctx);
+ }
+ 
+@@ -404,7 +424,8 @@
+    /* ensure to wake ring up to properly error out invalid ring wait */
+    vkr_ring_notify(ring);
+ 
+-   if (!vkr_context_wait_ring_seqno(ctx, ring, args->seqno))
++   if (!VKR_PF_CALL(VIRGL_RING_SEQNO_WAIT, ctx->ctx_id, ring->id, args->seqno,
++                    vkr_context_wait_ring_seqno(ctx, ring, args->seqno)))
+       vkr_context_set_fatal(ctx);
+ }
+ 

@@ -164,7 +164,10 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     buffer->handle = handle;
     /* The wire descriptor is an untrusted claim until gpud matches every word
      * against a live export and pins it with an independent reference. */
+    PCOMP_START(pf_acquire);
     rc = ps5wl_gpud_scanout_acquire(handle, desc, DESC_WORDS, &buffer->ticket);
+    PCOMP_END(COMP_ZC_ACQUIRE, pf_acquire, handle, DESC_WORDS,
+        (uint32_t)(rc ? rc : !buffer->ticket ? EPROTO : 0));
     if (rc || !buffer->ticket) {
         *error = rc ? rc : EPROTO;
         free(buffer);
@@ -216,8 +219,10 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
     uint64_t extent = words64(desc + DESC_EXTENT);
     uint32_t alignment = desc[DESC_ALIGNMENT];
     void *mapped = NULL;
+    PCOMP_START(pf_map);
     rc = sceKernelMapDirectMemory(&mapped, (size_t)extent, 0x33, 0,
         (intptr_t)physical, alignment);
+    PCOMP_END(COMP_ZC_MAP, pf_map, handle, extent, (uint32_t)(rc ? rc : !mapped ? ENOMEM : 0));
     if (rc || !mapped) {
         *error = rc ? EIO : ENOMEM;
         ps5wl_gpud_scanout_release(buffer->ticket);
@@ -348,9 +353,15 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     (void)client;
     PS5_SAFETY_MARK_CALLBACK("zc_image_present");
     PDISP_DECL_NOW(pdisp_t_recv)
+#if PS5WL_PF && PS5WL_DISPLAY_PIPE
+    const uint64_t pf_recv = pdisp_t_recv;
+#else
+    PCOMP_START(pf_recv);
+#endif
     struct ps5_zc_image *image = wl_resource_get_user_data(resource);
     struct ps5_zc_scanout *owner = image->owner;
     if (image->failed || !image->buffer) return;
+    PCOMP_AT(COMP_ZC_RECV, pf_recv, seq, image->handle, !zc_buffer_from(image->buffer)->dumb);
     if (image->pending || !owner->output || width <= 0 || height <= 0 ||
             x < 0 || y < 0 || x > image->buffer->width - width ||
             y > image->buffer->height - height) {
@@ -456,7 +467,10 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
      * ticket here; frame sampling and release are ordered by present/done. */
     if (!image->buffer) { image_fail(image, error ? (uint32_t)error : EPROTO); return; }
     owner->imported++;
+    PCOMP_START(pf_import);
     image->texture = wlr_texture_from_buffer(owner->renderer, image->buffer);
+    PCOMP_END(COMP_ZC_IMPORT, pf_import, image->handle,
+        zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
     if (!image->texture) { image_fail(image, EINVAL); return; }
     image->node = wlr_scene_buffer_create(&owner->scene->tree, NULL);
     if (!image->node) { image_fail(image, ENOMEM); return; }
@@ -500,6 +514,7 @@ static void output_commit(struct wl_listener *listener, void *event_data) {
                 (int32_t)(commit_seq - image->min_commit_seq) >= 0) {
             image->composed = true;
             image->render_seq = commit_seq;
+            PCOMP_EVENT(COMP_ZC_BIND, commit_seq, image->pending_seq, image == owner->active);
         }
     }
 }
@@ -513,6 +528,7 @@ void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commi
             image->composed = false;
             ZT(owner, ZT_DONE, image->handle, image->pending_seq, commit_seq);
             ps5_zc_image_send_done(image->resource, image->pending_seq);
+            PCOMP_EVENT(COMP_ZC_DONE, commit_seq, image->pending_seq, image->handle);
             PDISP_ZC_DONE(image->handle, image->pending_seq);
         }
     }

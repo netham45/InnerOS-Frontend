@@ -1,4 +1,6 @@
 /* Sample native CPU use independently of the compositor, guest and recorder. */
+#include "native_cpu.h"
+
 #include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -20,9 +22,18 @@ typedef struct __stack_t stack_t;
 
 #include "ps5log.h"
 
-#define SAMPLE_MS 15000u
+#if defined(PS5WL_PF) && PS5WL_PF
+#include <pthread_np.h>
+#include <stdatomic.h>
+#endif
+
 #define MAX_BYTES (4u * 1024u * 1024u)
 #define MAX_THREADS 1024u
+
+#if defined(PS5WL_PF) && PS5WL_PF
+static _Alignas(struct kinfo_proc) unsigned char records[MAX_BYTES];
+#else
+#define SAMPLE_MS 15000u
 #define TOP_THREADS 8u
 
 struct native_thread {
@@ -39,6 +50,7 @@ static size_t capacity;
 static struct native_thread samples[2][MAX_THREADS];
 static unsigned previous_count, which;
 static uint64_t previous_ms;
+#endif
 
 /* The PS5 kernel's record can be larger than the SDK's. Only read known
  * prefix fields, and use the kernel's length to step to the next record. */
@@ -50,6 +62,10 @@ static const struct kinfo_proc *next_record(size_t bytes, size_t *off)
         sizeof(((struct kinfo_proc *)0)->ki_runtime);
     const size_t name_end = offsetof(struct kinfo_proc, ki_tdname) +
         sizeof(((struct kinfo_proc *)0)->ki_tdname);
+#if defined(PS5WL_PF) && PS5WL_PF
+    const size_t identity_end = offsetof(struct kinfo_proc, ki_tdaddr) +
+        sizeof(((struct kinfo_proc *)0)->ki_tdaddr);
+#endif
     if (*off == bytes || *off % _Alignof(struct kinfo_proc) ||
             bytes - *off < sizeof(int))
         return NULL;
@@ -58,10 +74,15 @@ static const struct kinfo_proc *next_record(size_t bytes, size_t *off)
             (size_t)p->ki_structsize < needed || (size_t)p->ki_structsize < runtime_end ||
             (size_t)p->ki_structsize < name_end)
         return NULL;
+#if defined(PS5WL_PF) && PS5WL_PF
+    if ((size_t)p->ki_structsize < identity_end)
+        return NULL;
+#endif
     *off += (size_t)p->ki_structsize;
     return p;
 }
 
+#if !defined(PS5WL_PF) || !PS5WL_PF
 static int fetch_records(int flavour, pid_t pid, size_t *bytes)
 {
     int mib[] = { CTL_KERN, KERN_PROC, flavour, pid };
@@ -231,6 +252,414 @@ static void *sample_worker(void *unused)
         }
     }
 }
+#else
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include "pf_kinds_hcpu.h"
+#undef PF_KIND
+};
+
+#define TICK_NS UINT64_C(1000000)
+#define THREAD_SLOTS (2u * MAX_THREADS)
+#define NO_CPU 31u
+#define UNKNOWN_DELTA 2047u
+#define PACK_WORDS 6u
+
+struct observation {
+    uint64_t delta_us;
+    unsigned tick;
+    uint32_t info;
+};
+
+struct observed_thread {
+    uintptr_t identity;
+    uint64_t runtime_us;
+    uint32_t pid, tid;
+    unsigned count;
+    char name[20];
+    struct observation samples[PF_WINDOW_MS];
+};
+
+struct cpu_window {
+    uint64_t w;
+    uint64_t ticks[PF_WINDOW_MS];
+    unsigned count, accepted, threads;
+    uint32_t core_pid, error, dropped;
+    uint64_t hw_t, core_mhz[2], gfx_mhz, cpu_temp, soc_temp, thermal_rc;
+    uint16_t slots[THREAD_SLOTS]; /* 1-based indexes, zero means empty */
+    struct observed_thread thread[MAX_THREADS];
+};
+
+/* Single writer (sampler) and reader (PF drain). A missed drain must not
+ * pin the bank forever; the next window can replace an unclaimed READY bank. */
+enum { CPU_FREE, CPU_CAPTURING, CPU_READY, CPU_DRAINING };
+static atomic_uint cpu_bank_state;
+static struct cpu_window cpu_bank;
+
+static uint64_t words(uint32_t low, uint32_t high)
+{
+    return low | ((uint64_t)high << 32);
+}
+
+static uint32_t cpu_field(int cpu)
+{
+    return cpu >= 0 && cpu < (int)NO_CPU ? (uint32_t)cpu : NO_CPU;
+}
+
+static void store_thread(struct cpu_window *win, const struct kinfo_proc *p)
+{
+    const uint32_t pid = (uint32_t)p->ki_pid, tid = (uint32_t)p->ki_tid;
+    const uintptr_t identity = (uintptr_t)p->ki_tdaddr;
+    unsigned slot = ((tid ^ (tid >> 11)) * UINT32_C(2654435761)) >> 21;
+    struct observed_thread *t;
+    for (; win->slots[slot]; slot = (slot + 1) & (THREAD_SLOTS - 1)) {
+        t = &win->thread[win->slots[slot] - 1];
+        if (t->tid == tid && t->pid == pid && t->identity == identity)
+            goto found;
+    }
+    if (win->threads == MAX_THREADS) {
+        ++win->dropped;
+        return;
+    }
+    t = &win->thread[win->threads++];
+    win->slots[slot] = (uint16_t)win->threads;
+    t->identity = identity;
+    t->pid = pid;
+    t->tid = tid;
+    t->count = 0;
+    memset(t->name, 0, sizeof(t->name));
+    const size_t n = strnlen(p->ki_tdname, sizeof(p->ki_tdname));
+    if (n == 0) {
+        memcpy(t->name, p->ki_comm, strnlen(p->ki_comm, sizeof(t->name) - 1));
+    } else {
+        memcpy(t->name, p->ki_tdname, n);
+        if (n == sizeof(p->ki_tdname) - 1)
+            memcpy(t->name + n, p->ki_moretdname,
+                strnlen(p->ki_moretdname, sizeof(t->name) - n - 1));
+    }
+    if (!t->name[0])
+        t->name[0] = '-';
+
+found:;
+    const unsigned tick = win->count - 1;
+    if (t->count && t->samples[t->count - 1].tick == tick) {
+        ++win->dropped;
+        return;
+    }
+    uint64_t delta_us = UINT64_MAX;
+    if (t->count && t->samples[t->count - 1].tick + 1 == tick &&
+            p->ki_runtime >= t->runtime_us)
+        delta_us = p->ki_runtime - t->runtime_us;
+    t->runtime_us = p->ki_runtime;
+    const unsigned state = (unsigned char)p->ki_stat;
+    const uint32_t info = (state <= SLOCK ? state : 0) |
+        (cpu_field(p->ki_lastcpu) << 3) | (cpu_field(p->ki_oncpu) << 8) |
+        ((uint32_t)p->ki_pri.pri_level << 13);
+    t->samples[t->count++] = (struct observation){delta_us, tick, info};
+}
+
+static int collect_snapshot(struct cpu_window *win, pid_t self, size_t bytes)
+{
+    /* Linux's native endpoints are direct BSD children of the LKL kproc;
+     * their comm follows Linux exec, so no executable-name list is needed.
+     * gpud is in-process: compositor PID includes both sets of workers. */
+    size_t off = 0;
+    pid_t core = 0;
+    const struct kinfo_proc *p;
+    while ((p = next_record(bytes, &off)) != NULL) {
+        if (!memcmp(p->ki_comm, "lkl", sizeof("lkl"))) {
+            core = p->ki_pid;
+            break;
+        }
+    }
+
+    /* KERN_PROC emits each process's threads consecutively under its lock.
+     * Validate the entire reply before adding observations, or we'd treat a
+     * proc-only reply as CPU time for the first thread. */
+    off = 0;
+    pid_t pid = 0;
+    int expected = 0, actual = 0;
+    int own_seen = 0;
+    while ((p = next_record(bytes, &off)) != NULL) {
+        if (p->ki_pid != self && (!core || (p->ki_pid != core && p->ki_ppid != core)))
+            continue;
+        if (p->ki_tid <= 0 || p->ki_numthreads <= 0)
+            return EPROTO;
+        if (p->ki_pid != pid) {
+            if (actual != expected)
+                return EPROTO;
+            pid = p->ki_pid;
+            expected = p->ki_numthreads;
+            actual = 0;
+        }
+        own_seen |= p->ki_pid == self;
+        if (p->ki_numthreads != expected || ++actual > expected)
+            return EPROTO;
+    }
+    if (off != bytes || !own_seen || actual != expected)
+        return EPROTO;
+
+    if (core)
+        win->core_pid = (uint32_t)core;
+    off = 0;
+    while ((p = next_record(bytes, &off)) != NULL)
+        if (p->ki_pid == self || (core && (p->ki_pid == core || p->ki_ppid == core)))
+            store_thread(win, p);
+    return 0;
+}
+
+static int sample_snapshot(struct cpu_window *win, pid_t self)
+{
+    static const int sources[] = {
+        KERN_PROC_PROC | KERN_PROC_INC_THREAD, KERN_PROC_ALL,
+    };
+    /* No heap operations, including on ENOMEM. The scratch array is larger
+     * than the initial query, so growing a query only changes its length. */
+    static size_t length = 1024u * 1024u;
+    static unsigned preferred;
+    int rc = EPROTO;
+    for (unsigned i = 0; i < sizeof(sources) / sizeof(*sources); ++i) {
+        const unsigned j = preferred ^ i;
+        int mib[] = { CTL_KERN, KERN_PROC, sources[j] };
+        for (;;) {
+            size_t bytes = length;
+            if (!sysctl(mib, 3, records, &bytes, NULL, 0)) {
+                rc = bytes <= length ? collect_snapshot(win, self, bytes) : EPROTO;
+                if (!rc) {
+                    preferred = j;
+                    return 0;
+                }
+                break;
+            }
+            rc = errno;
+            if (rc != ENOMEM || length == sizeof(records))
+                break;
+            length *= 2;
+        }
+    }
+    return rc;
+}
+
+#if defined(PS5WL_PS5)
+/* v0.44 libkernel stubs; these calls don't modify clock/power policy.
+ * KERNEL ps5/live/evidence/m85-cpu-probe.txt records their clock ABI. */
+extern int sceKernelGetCpuCoreClock(int *out_mhz);
+extern int sceKernelGetSocClock(uint32_t *out_mhz);
+extern int sceKernelGetCpuTemperature(int *out_celsius);
+extern int sceKernelGetSocSensorTemperature(int sensor, int *out_celsius);
+#endif
+
+static void sample_hardware(struct cpu_window *win, uint64_t now)
+{
+    win->hw_t = now;
+    win->core_mhz[0] = win->core_mhz[1] = win->gfx_mhz = 0;
+    win->cpu_temp = win->soc_temp = UINT64_MAX;
+    int cpu_rc = ENOSYS, soc_rc = ENOSYS;
+#if defined(PS5WL_PS5)
+    int core_mhz[8] = {0};
+    uint32_t soc_mhz[26] = {0};
+    int cpu_temp = 0, soc_temp = 0;
+    if (!sceKernelGetCpuCoreClock(core_mhz)) {
+        for (unsigned i = 0; i < sizeof(core_mhz) / sizeof(*core_mhz); ++i)
+            if (core_mhz[i] > 0 && core_mhz[i] <= UINT16_MAX)
+                win->core_mhz[i / 4] |= (uint64_t)core_mhz[i] << (16 * (i % 4));
+    }
+    if (!sceKernelGetSocClock(soc_mhz))
+        win->gfx_mhz = soc_mhz[20]; /* GFXCLK domain, not the GPU timestamp frequency */
+    cpu_rc = sceKernelGetCpuTemperature(&cpu_temp);
+    soc_rc = sceKernelGetSocSensorTemperature(0, &soc_temp);
+    if (!cpu_rc)
+        win->cpu_temp = (uint64_t)(int64_t)cpu_temp;
+    if (!soc_rc)
+        win->soc_temp = (uint64_t)(int64_t)soc_temp;
+    /* Do not call sceKernelGetSocPowerConsumption (PS5 KNOWN_FACTS #33). */
+#endif
+    win->thermal_rc = words((uint32_t)cpu_rc, (uint32_t)soc_rc);
+}
+
+static int is_wide(const struct observation *s)
+{
+    return s->delta_us >= UNKNOWN_DELTA && s->delta_us != UINT64_MAX;
+}
+
+static uint32_t packed(const struct observation *s)
+{
+    uint32_t runtime = s->delta_us == UINT64_MAX ? UNKNOWN_DELTA : (uint32_t)s->delta_us;
+    return s->info | (runtime << 21);
+}
+
+static unsigned same_run(const struct observed_thread *t, unsigned i, unsigned max)
+{
+    const struct observation *s = &t->samples[i];
+    unsigned n = 1;
+    for (; n < max && i + n < t->count; ++n) {
+        const struct observation *q = s + n;
+        if (q->tick != s->tick + n || q->info != s->info || q->delta_us != s->delta_us)
+            break;
+    }
+    return n;
+}
+
+static void drain_thread(const struct cpu_window *win, const struct observed_thread *t,
+        ps5pf_rec_fn sink)
+{
+    for (unsigned i = 0; i < t->count;) {
+        const struct observation *s = &t->samples[i];
+        const uint64_t ts = win->ticks[s->tick];
+        if (is_wide(s)) {
+            sink(HCPU_WIDE, t->tid, ts, ts, s->info, s->delta_us, 0);
+            ++i;
+            continue;
+        }
+        unsigned n = same_run(t, i, t->count - i);
+        const struct observation *repeat = s;
+        /* An otherwise identical idle run needn't spend another packet
+         * conveying the unknown delta of its first observed sample. */
+        if (n == 1 && s->delta_us == UINT64_MAX && i + 1 < t->count &&
+                s[1].tick == s->tick + 1 && s[1].info == s->info && s[1].delta_us == 0) {
+            repeat = s + 1;
+            n = 1 + same_run(t, i + 1, t->count - i - 1);
+        }
+        if (n >= 4) {
+            sink(HCPU_RUN, t->tid, ts, win->ticks[s->tick + n - 1], packed(repeat),
+                repeat != s, 0);
+            i += n;
+            continue;
+        }
+        uint32_t v[PACK_WORDS] = {packed(s)};
+        for (n = 1; n < PACK_WORDS && i + n < t->count; ++n) {
+            const struct observation *q = s + n;
+            if (q->tick != s->tick + n || is_wide(q) || same_run(t, i + n, 4) == 4)
+                break;
+            v[n] = packed(q);
+        }
+        sink(HCPU_PACK, t->tid, ts, win->ticks[s->tick + n - 1],
+            words(v[0], v[1]), words(v[2], v[3]), words(v[4], v[5]));
+        i += n;
+    }
+}
+
+void ps5wl_native_cpu_pf_drain(uint64_t w, ps5pf_rec_fn sink)
+{
+    unsigned state = CPU_READY;
+    if (!atomic_compare_exchange_strong_explicit(&cpu_bank_state, &state, CPU_DRAINING,
+            memory_order_acquire, memory_order_relaxed))
+        return;
+    const struct cpu_window *win = &cpu_bank;
+    if (win->w != w) {
+        atomic_store_explicit(&cpu_bank_state, win->w < w ? CPU_FREE : CPU_READY,
+            memory_order_release);
+        return;
+    }
+
+    const uint64_t first = win->ticks[0];
+    sink(HCPU_STATUS, 0, first, first, win->count, words(win->accepted, win->core_pid),
+        words(win->error, win->dropped));
+    if (win->hw_t) {
+        sink(HCPU_CLOCK, 0, win->hw_t, win->hw_t, win->core_mhz[0], win->core_mhz[1],
+            win->gfx_mhz);
+        sink(HCPU_THERM, 0, win->hw_t, win->hw_t, win->cpu_temp, win->soc_temp,
+            win->thermal_rc);
+    }
+    for (unsigned i = 0; i < win->count;) {
+        const uint64_t t = win->ticks[i];
+        uint32_t v[PACK_WORDS] = {0};
+        unsigned n = 1;
+        for (; n <= PACK_WORDS && i + n < win->count; ++n) {
+            const uint64_t delay = win->ticks[i + n] - t;
+            if (delay > UINT32_MAX)
+                break;
+            v[n - 1] = (uint32_t)delay;
+        }
+        sink(HCPU_TICKS, 0, t, win->ticks[i + n - 1], words(v[0], v[1]),
+            words(v[2], v[3]), words(v[4], v[5]));
+        i += n;
+    }
+    /* Emit the whole dictionary ahead of samples so later arrivals are
+     * still named if the common writer hits its window cap. */
+    for (unsigned i = 0; i < win->threads; ++i) {
+        const struct observed_thread *t = &win->thread[i];
+        uint64_t name0, name1;
+        uint32_t tail;
+        memcpy(&name0, t->name, sizeof(name0));
+        memcpy(&name1, t->name + 8, sizeof(name1));
+        memcpy(&tail, t->name + 16, sizeof(tail));
+        const uint64_t ts = win->ticks[t->samples[0].tick];
+        sink(HCPU_NAME, t->tid, ts, ts, t->pid, name0, name1);
+        if (tail)
+            sink(HCPU_NAME_TAIL, t->tid, ts, ts, t->pid, tail, 0);
+    }
+    for (unsigned i = 0; i < win->threads; ++i)
+        drain_thread(win, &win->thread[i], sink);
+    atomic_store_explicit(&cpu_bank_state, CPU_FREE, memory_order_release);
+}
+
+static void wait_until(uint64_t now, uint64_t deadline)
+{
+    if (now >= deadline)
+        return;
+    const uint64_t ns = deadline - now;
+    struct timespec delay = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR)
+        ;
+}
+
+static void *sample_worker(void *unused)
+{
+    (void)unused;
+    pthread_set_name_np(pthread_self(), "pf-hcpu");
+    const pid_t self = getpid();
+    struct cpu_window *win = &cpu_bank;
+    int capturing = 0;
+    for (;;) {
+        const uint64_t now = ps5pf_now_ns();
+        const uint64_t w = now / PS5PF_PERIOD_NS;
+        const uint64_t end = (w + 1) * PS5PF_PERIOD_NS;
+        const int on = ps5pf_on(now);
+        if (capturing && (!on || w != win->w)) {
+            atomic_store_explicit(&cpu_bank_state, CPU_READY, memory_order_release);
+            capturing = 0;
+        }
+        if (!on) {
+            wait_until(now, end);
+            continue;
+        }
+        if (!capturing) {
+            unsigned state = atomic_load_explicit(&cpu_bank_state, memory_order_relaxed);
+            if ((state != CPU_FREE && state != CPU_READY) ||
+                    !atomic_compare_exchange_strong_explicit(&cpu_bank_state,
+                        &state, CPU_CAPTURING, memory_order_acquire, memory_order_relaxed)) {
+                wait_until(now, end);
+                continue;
+            }
+            win->w = w;
+            win->threads = win->count = win->accepted = 0;
+            win->core_pid = win->error = win->dropped = 0;
+            win->hw_t = 0;
+            memset(win->slots, 0, sizeof(win->slots));
+            capturing = 1;
+        }
+        if (win->count == PF_WINDOW_MS) {
+            wait_until(now, w * PS5PF_PERIOD_NS + PS5PF_WINDOW_NS);
+            continue;
+        }
+        win->ticks[win->count++] = now;
+        const int rc = sample_snapshot(win, self);
+        if (rc)
+            win->error = (uint32_t)rc;
+        else
+            ++win->accepted;
+        uint64_t after = ps5pf_now_ns();
+        if (!win->hw_t && ps5pf_on(after) && after / PS5PF_PERIOD_NS == w) {
+            sample_hardware(win, after);
+            after = ps5pf_now_ns();
+        }
+        /* Absolute 1 ms cadence with no catch-up bursts on a late wakeup. */
+        const uint64_t next_tick = now - now % TICK_NS + TICK_NS;
+        wait_until(after ? after : now, next_tick);
+    }
+}
+#endif
 
 /* The observer lives as long as the frontend, including HALT and dashboard. */
 void ps5wl_native_cpu_start(void)

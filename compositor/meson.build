@@ -18,6 +18,15 @@ includes = []
 if get_option('mesa_cache_stats') and not meson.is_cross_build()
   error('-Dmesa_cache_stats=true is PS5-only')
 endif
+pf_sources = []
+if get_option('pf_capture')
+  if not meson.is_cross_build()
+    error('pf_capture is PS5-only')
+  endif
+  add_project_arguments('-DPS5WL_PF=1', language: 'c')
+  pf_sources += '../common/ps5log/pf.c'
+  ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_now_ns'
+endif
 if meson.is_cross_build()
   data_root = get_option('data_root')
   lib_dir = data_root == '/data/ps5wl' ? data_root : data_root / 'lib'
@@ -65,7 +74,7 @@ if meson.is_cross_build()
     'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c',
-    '../common/ps5log/ps5log.c', '../common/ps5log/flight.c'] + pdisp_sources
+    '../common/ps5log/ps5log.c', '../common/ps5log/flight.c'] + pdisp_sources + pf_sources
   if get_option('profile')
     sources += ['src/backend/ps5/profile_stats.c']
   endif
@@ -193,7 +202,7 @@ if meson.is_cross_build() and get_option('session')
      zc2d_loader / 'ml_lib1060.c', zc2d_loader / 'phase2_router1060.c',
      zc2d_loader / 'phase3_module1060.c', zc2d_loader / 'firmware_profile1060.c',
      zc2d_loader / 'kdlsym.c', zc2d_loader / 'paging.c', zc2d_loader / 'util.c',
-     zc2d_loader / 'loader_fw_table.c'],
+     zc2d_loader / 'loader_fw_table.c'] + pf_sources,
     include_directories: includes + [include_directories('src/backend/ps5'),
       include_directories('../gpu-server/include')],
     dependencies: deps,
@@ -204,7 +213,7 @@ if meson.is_cross_build()
   foreach stage : [1, 2]
     executable('ps5wl-scanout-e' + stage.to_string(),
       ['tests/scanout-gpu.c', 'src/backend/ps5/renderer.c',
-       'src/backend/ps5/capture.c', '../common/ps5log/ps5log.c', vulkan_trampolines],
+       'src/backend/ps5/capture.c', '../common/ps5log/ps5log.c', vulkan_trampolines] + pf_sources,
       c_args: ['-DSCANOUT_STAGE=' + stage.to_string()],
       include_directories: includes + [include_directories('src/backend/ps5')],
       dependencies: deps)
@@ -216,7 +225,7 @@ if meson.is_cross_build()
   if not get_option('session')
     executable('ps5wl-venus-linear-alias',
       ['tests/venus-linear-alias.c', 'src/backend/ps5/safety.c', pdisp_sources,
-        '../common/ps5log/ps5log.c'],
+        '../common/ps5log/ps5log.c'] + pf_sources,
       include_directories: includes + [include_directories('src/backend/ps5', '../common/ps5log')],
       dependencies: [dependency('threads'), wlroots, wayland_server,
         cc.find_library('kernel_sys'), cc.find_library('SceSystemService'), cc.find_library('SceVideoOut'),
@@ -241,7 +250,7 @@ if meson.is_cross_build()
     build_by_default: false)
   executable('ps5wl-scanout-alias',
     ['tests/scanout-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources,
-      '../common/ps5log/ps5log.c'],
+      '../common/ps5log/ps5log.c'] + pf_sources,
     include_directories: includes + [
       include_directories('src/backend/ps5'),
       include_directories('../common/ps5log'),
@@ -261,7 +270,7 @@ if meson.is_cross_build()
   executable('ps5wl-zink-export',
     ['tests/zink-export-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources, '../common/ps5log/ps5log.c',
       'src/backend/ps5/renderer.c', 'src/backend/ps5/zc_scanout.c', zc_server_header,
-      zc_protocol_code, vulkan_trampolines],
+      zc_protocol_code, vulkan_trampolines] + pf_sources,
     include_directories: includes + [
       include_directories('src/backend/ps5'),
       include_directories('../common/ps5log'),

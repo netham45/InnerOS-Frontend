@@ -43,6 +43,7 @@ static void ps5log(const char *fmt, ...)
 #include "unix_listener.h"
 #include "vtest_protocol.h"
 #include "gpud_fair_lock.h"
+#include "gpud_dispatch_trace.h"
 #ifdef PS5WL_GPU_TIMELINE
 #include "gpu_timeline.h"
 #endif
@@ -401,7 +402,11 @@ struct pending { struct pending *next, *newer; uint64_t fence, submitted_ms;
     uint64_t submitted_ns;
 #endif
     uint32_t ring; unsigned count; struct point points[]; };
-struct waiting { struct waiting *next; int readfd, writefd; uint64_t deadline, capture_slot; bool any; unsigned count; struct point points[]; };
+struct waiting { struct waiting *next; int readfd, writefd; uint64_t deadline, capture_slot;
+#if PS5WL_PF
+    uint64_t pf_request, pf_start;
+#endif
+    bool any; unsigned count; struct point points[]; };
 /* The shared-memory object behind a resource of this connection (an own blob or an import), by identity: the compositor resolves a linux-dmabuf descriptor with it (S2). */
 struct owned {
     struct owned *next, *indexed_next, **indexed_link;
@@ -569,6 +574,34 @@ struct client {
     struct gpud_worker_watch *watch;
 #endif
 };
+#if PS5WL_PF
+static uint64_t gpud_pf_vctx(const struct client *c)
+{
+#ifdef PS5WL_GPUD
+    return gpud_pf_pair(c->virgl_ctx, c->ctx);
+#else
+    return c->ctx;
+#endif
+}
+
+static void gpud_pf_submit_batch(struct client *c, const uint32_t *b, const uint32_t *p,
+                                 uint32_t ring, uint64_t fence)
+{
+    GPUD_PF_START(at);
+    if (!at) return;
+    GPUD_PF_MARK(GPUD_SUBMIT_BATCH, at, gpud_pf_request(), gpud_pf_pair(ring, b[2] * 4), fence);
+    if (fence)
+        for (uint32_t i = 0; i < b[4]; i++) {
+            const uint32_t *s = p + b[3] + i * 3;
+            GPUD_PF_MARK(GPUD_SUBMIT_POINT, at, gpud_pf_pair((uint32_t)c->capture_id, s[0]),
+                         fence, s[1] | ((uint64_t)s[2] << 32));
+        }
+}
+#endif
+#define CLIENT_LOCK(c) GPUD_PF_LOCK(&(c)->mutex, GPUD_LOCK_CLIENT, (uint32_t)(c)->capture_id)
+#define CLIENT_UNLOCK(c) GPUD_PF_UNLOCK(&(c)->mutex, GPUD_LOCK_CLIENT)
+#define OWNER_LOCK(c) GPUD_PF_LOCK(&(c)->virgl_owner_lock, GPUD_LOCK_OWNER, (uint32_t)(c)->capture_id)
+#define OWNER_UNLOCK(c) GPUD_PF_UNLOCK(&(c)->virgl_owner_lock, GPUD_LOCK_OWNER)
 static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Backing identity, producer watermarks and only the actively armed waits.
  * Called below a client mutex, never takes one, and covers no rendering or I/O. */
@@ -621,7 +654,7 @@ static void idle_unlink_all(struct ps5wl_gpud_idle_watch *w)
 static unsigned idle_update(struct client *c, bool closing, struct idle_notice *notify)
 {
     unsigned n = 0;
-    pthread_mutex_lock(&idle_lock);
+    GPUD_PF_LOCK(&idle_lock, GPUD_LOCK_IDLE, (uint32_t)c->capture_id);
     c->idle_oldest = c->venus_oldest ? c->venus_oldest->fence : 0;
     c->idle_newest = c->pending ? c->pending->fence : 0;
     if (closing) c->idle_lost = true;
@@ -637,19 +670,23 @@ static unsigned idle_update(struct client *c, bool closing, struct idle_notice *
             w->tx = -1;
         }
     }
-    pthread_mutex_unlock(&idle_lock);
+    GPUD_PF_UNLOCK(&idle_lock, GPUD_LOCK_IDLE);
     return n;
 }
 
-static void idle_notify(const struct idle_notice *notices, unsigned n)
+static void idle_notify(const struct idle_notice *notices, unsigned n,
+                        const struct client *c, uint64_t fence)
 {
+    (void)c; (void)fence;
     for (unsigned i = 0; i < n; i++) {
         int fd = notices[i].fd;
         if (notices[i].ready) {
             const char ready = 1;
             ssize_t written;
+            GPUD_PF_START(at);
             do { written = send(fd, &ready, 1, MSG_DONTWAIT | MSG_NOSIGNAL); }
             while (written < 0 && errno == EINTR);
+            GPUD_PF_END(GPUD_IDLE_SIGNAL, at, gpud_pf_vctx(c), fence, written == 1);
         }
         close(fd); /* EOF without the ready byte means failure. */
     }
@@ -662,8 +699,10 @@ static pthread_t accept_thread;
 static bool accepting;
 static bool accept_done; /* protected by clients_lock; shutdown waits, never spins */
 static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-#if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
+#if defined(PS5WL_PS5) || PS5WL_PF || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
 static uint64_t next_capture_id;
+#endif
+#if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
 static uint64_t capture_ns(clockid_t clock)
 {
     struct timespec ts;
@@ -761,6 +800,35 @@ static bool watchdog_started, watchdog_stop, watchdog_done;
  * operations. A worker's native helper and the sync lane do not need it.
  * Keep the audited native draw/compiler spans and query guard for now. */
 static struct gpud_fair_lock virgl_lock = GPUD_FAIR_LOCK_INIT;   /* FIFO: see gpud_fair_lock.h */
+
+#if PS5WL_PF
+static inline void virgl_registry_lock(void)
+{
+    struct gpud_pf_lock_span *span = gpud_pf_lock_prepare(GPUD_LOCK_VIRGL, 0, gpud_pf_begin());
+    gpud_fair_lock(&virgl_lock);
+    gpud_pf_lock_acquired(span);
+}
+
+static inline int virgl_registry_trylock(void)
+{
+    GPUD_PF_START(at);
+    const int rc = gpud_fair_trylock(&virgl_lock);
+    if (!rc) gpud_pf_lock_acquired(gpud_pf_lock_prepare(GPUD_LOCK_VIRGL, 0, at));
+    return rc;
+}
+
+static inline void virgl_registry_unlock(void)
+{
+    struct gpud_pf_lock_span *span = gpud_pf_lock_held(GPUD_LOCK_VIRGL);
+    const uint64_t end = span ? ps5pf_now_ns() : 0;
+    gpud_fair_unlock(&virgl_lock);
+    gpud_pf_lock_record(span, end);
+}
+#else
+#define virgl_registry_lock() gpud_fair_lock(&virgl_lock)
+#define virgl_registry_trylock() gpud_fair_trylock(&virgl_lock)
+#define virgl_registry_unlock() gpud_fair_unlock(&virgl_lock)
+#endif
 /* The vrend completion thread can invoke fence callbacks while another
  * vtest client creates/destroys a resource under virgl_lock.  Hold this
  * second lock for list mutation and the blob accounting. */
@@ -912,6 +980,9 @@ static void scanout_schedule_locked(struct ps5wl_scanout_export *image)
 
 static void *scanout_reap_main(void *unused)
 {
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
     (void)unused;
     pthread_mutex_lock(&scanout_lock);
     for (;;) {
@@ -1310,14 +1381,14 @@ int gpud_vtest_virgl_context_census(char *out, size_t capacity)
     if (!out || !capacity) return -EINVAL;
     out[0] = '\0';
     if (!virgl_census_enabled) return -ENODEV;
-    if (gpud_fair_trylock(&virgl_lock)) return -EBUSY;
+    if (virgl_registry_trylock()) return -EBUSY;
     uint64_t now = capture_ns(CLOCK_MONOTONIC);
     if (!now || (virgl_census_last_ns && now - virgl_census_last_ns < 15000000000ull)) {
-        gpud_fair_unlock(&virgl_lock);
+        virgl_registry_unlock();
         return -EAGAIN;
     }
     if (pthread_mutex_trylock(&clients_lock)) {
-        gpud_fair_unlock(&virgl_lock);
+        virgl_registry_unlock();
         return -EBUSY;
     }
     size_t used = 0;
@@ -1354,12 +1425,12 @@ int gpud_vtest_virgl_context_census(char *out, size_t capacity)
     if (n < 0 || (size_t)n >= capacity - used) goto no_space;
     virgl_census_last_ns = now;
     pthread_mutex_unlock(&clients_lock);
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     return 0;
 no_space:
     out[0] = '\0';
     pthread_mutex_unlock(&clients_lock);
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     return -ENOSPC;
 }
 #endif
@@ -1387,7 +1458,7 @@ int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
         !ops->done || !ops->fail || !ops->live ||
         !guest_ram_bytes || (guest_ram_bytes & 0x3fffu))
         return -EINVAL;
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
     int rc = atomic_load(&virgl_rammap_ready) ? -EALREADY :
              virgl_contexts_created || virgl_backing_bytes ? -EBUSY : 0;
     if (!rc) {
@@ -1397,7 +1468,7 @@ int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
         atomic_store(&virgl_rammap_quiescing, false);
         atomic_store_explicit(&virgl_rammap_ready, true, memory_order_release);
     }
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     return rc;
 }
 #endif
@@ -1417,11 +1488,11 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out)
 {
     if (!out) return -EINVAL;
 #if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
-    int rc = gpud_fair_trylock(&virgl_lock);
+    int rc = virgl_registry_trylock();
     if (rc) return -rc;
     rc = pthread_mutex_trylock(&virgl_blob_lock);
     if (rc) {
-        gpud_fair_unlock(&virgl_lock);
+        virgl_registry_unlock();
         return -rc;
     }
     struct ps5wl_gpud_memory_usage usage = {
@@ -1432,7 +1503,7 @@ int ps5wl_gpud_memory_try_snapshot(struct ps5wl_gpud_memory_usage *out)
         .virgl_contexts_live = virgl_contexts_created - virgl_contexts_destroyed,
     };
     pthread_mutex_unlock(&virgl_blob_lock);
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     *out = usage;
     return 0;
 #else
@@ -1527,8 +1598,8 @@ static void slow_start(struct slow_request *s)
     s->active = true;
 }
 static const char *slow_command_name(uint32_t cmd);
-static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
-                             uint32_t *resource);
+static bool request_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
+                                uint32_t *resource);
 #if PS5WL_GPUD_PHASE_HIST
 /* One row per command class; unknown commands share the last row. */
 enum ph_cmd {
@@ -1654,7 +1725,7 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
         if (s->spent[i] > s->spent[longest]) longest = i;
     uint32_t resource = 0;
     char resource_name[32];
-    if (slow_resource_id(cmd, p, n, &resource))
+    if (request_resource_id(cmd, p, n, &resource))
         snprintf(resource_name, sizeof(resource_name), "%u", resource);
     else
         strcpy(resource_name, "unknown");
@@ -1780,8 +1851,10 @@ static const char *slow_command_name(uint32_t cmd)
     default: return "unknown";
     }
 }
-static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
-                             uint32_t *resource)
+#endif
+#if PS5WL_GPUD_SLOW_REQUEST || PS5WL_PF
+static bool request_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
+                                uint32_t *resource)
 {
     if (!n || !p) return false;
     switch (cmd) {
@@ -1790,6 +1863,19 @@ static bool slow_resource_id(uint32_t cmd, const uint32_t *p, uint32_t n,
         if (n != 7) return false;
         *resource = p[6];
         return true;
+#if PS5WL_PF && defined(PS5WL_GPUD)
+    case VCMD_RESOURCE_RETIRE:
+        if (n != 4) return false;
+        *resource = p[1];
+        return true;
+#ifdef PS5WL_GPUD_SCANOUT_REG
+    case VCMD_SCANOUT_DUMB_BEGIN:
+        if (n != 6) return false;
+        *resource = p[5];
+        return true;
+#endif
+    case VCMD_RESOURCE_ATTACH_RUNS:
+#endif
     case VCMD_RESOURCE_UNREF:
     case VCMD_TRANSFER_GET:
     case VCMD_TRANSFER_PUT:
@@ -2237,6 +2323,9 @@ static void virgl_rammap_quiesce_tick(void);
 #endif
 static void *gpud_watchdog_main(void *unused)
 {
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
     (void)unused;
     pthread_mutex_lock(&watchdog_lock);
     while (!watchdog_stop) {
@@ -2299,7 +2388,9 @@ static bool reply(struct client *c, uint32_t cmd, const void *data, uint32_t wor
 #ifdef PS5WL_PS5
     capture_reply(c, cmd, h, sizeof(h), data, (size_t)words * 4);
 #endif
+    GPUD_PF_START(at);
     if (!output(c->fd, h, sizeof(h))) {
+        GPUD_PF_END(GPUD_VTEST_REPLY, at, gpud_pf_request(), cmd, gpud_pf_pair(sizeof(h) + (uint64_t)words * 4, 0));
 #ifdef PS5WL_PS5
         int error = errno;
         ps5wl_gpu_trace_incomplete(capture, "gpu wire capture partial reply header");
@@ -2308,6 +2399,7 @@ static bool reply(struct client *c, uint32_t cmd, const void *data, uint32_t wor
         return false;
     }
     if (words && !output(c->fd, data, words * 4)) {
+        GPUD_PF_END(GPUD_VTEST_REPLY, at, gpud_pf_request(), cmd, gpud_pf_pair(sizeof(h) + (uint64_t)words * 4, 0));
 #ifdef PS5WL_PS5
         int error = errno;
         ps5wl_gpu_trace_incomplete(capture, "gpu wire capture partial reply payload");
@@ -2315,6 +2407,7 @@ static bool reply(struct client *c, uint32_t cmd, const void *data, uint32_t wor
 #endif
         return false;
     }
+    GPUD_PF_END(GPUD_VTEST_REPLY, at, gpud_pf_request(), cmd, gpud_pf_pair(sizeof(h) + (uint64_t)words * 4, 1));
     return true;
 }
 /* The kind record follows the one-word success reply but is not counted in
@@ -2328,7 +2421,10 @@ static bool blob_kind(struct client *c, uint64_t handle)
         uint64_t handle, offset;
     } wire = { .kind = handle != 0, .handle = handle };
     _Static_assert(sizeof(wire) == 24, "Direct blob kind record");
-    return output(c->fd, &wire, sizeof(wire));
+    GPUD_PF_START(at);
+    const bool ok = output(c->fd, &wire, sizeof(wire));
+    GPUD_PF_END(GPUD_VTEST_TX_BYTES, at, gpud_pf_request(), sizeof(wire), ok);
+    return ok;
 }
 
 static bool send_fd(struct client *c, int fd, uint64_t object, bool sync_pipe)
@@ -2347,7 +2443,9 @@ static bool send_fd(struct client *c, int fd, uint64_t object, bool sync_pipe)
     cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS; cm->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(cm), &fd, sizeof(fd));
     ssize_t n;
+    GPUD_PF_START(at);
     do { n = sendmsg(c->fd, &msg, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    GPUD_PF_END(GPUD_VTEST_FD, at, gpud_pf_request(), object, gpud_pf_pair(sync_pipe, n == 1));
 #ifdef PS5WL_PS5
     if (capture) {
         if (n == 1 && sync_pipe)
@@ -2370,8 +2468,10 @@ static int recv_fd(struct client *c)
 #endif
     struct pollfd pfd = {c->fd, POLLIN, 0};
     int ready;
+    GPUD_PF_START(at);
     do { ready = poll(&pfd, 1, 3000); } while (ready < 0 && errno == EINTR);
     if (ready <= 0) {
+        GPUD_PF_END(GPUD_VTEST_RECV_FD, at, gpud_pf_request(), 0, 0);
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -2392,12 +2492,24 @@ static int recv_fd(struct client *c)
                 if (fd < 0) { fd = got; fcntl(fd, F_SETFD, FD_CLOEXEC); } else close(got);
             }
         }
+    GPUD_PF_END(GPUD_VTEST_RECV_FD, at, gpud_pf_request(), fd >= 0, 0);
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
 #endif
     return fd;
 }
 static bool valid_sync(struct client *c, uint32_t id) { return id && id < c->sync_count && c->syncs[id].live; }
+
+#if PS5WL_PF
+static void gpud_pf_signal(const struct waiting *w, uint64_t at, uint64_t fence, bool ok)
+{
+    GPUD_PF_END(GPUD_WAIT_SIGNAL, at, w->pf_request, fence, ok);
+    if (w->pf_start && !gpud_pf_same_window(w->pf_start, at))
+        GPUD_PF_END(GPUD_WAIT_LATENCY, w->pf_start, w->pf_request, fence, ok);
+}
+#else
+#define gpud_pf_signal(w, at, fence, ok) ((void)0)
+#endif
 /* A released sync id that nothing still names (no pending submit point, no live wait), or 0. Caller holds c->mutex. */
 static uint32_t sync_reusable(struct client *c)
 {
@@ -2412,8 +2524,9 @@ static uint32_t sync_reusable(struct client *c)
     }
     return 0;
 }
-static void check_waits(struct client *c)
+static void check_waits(struct client *c, uint64_t fence)
 {
+    (void)fence;
     struct waiting **p = &c->waiting;
     uint64_t now = now_ms();
     unsigned expired = 0;
@@ -2448,7 +2561,9 @@ static void check_waits(struct client *c)
         if (done) {
             char byte = 1;
             ssize_t n;
+            GPUD_PF_START(at);
             do { n = write(w->writefd, &byte, 1); } while (n < 0 && errno == EINTR);
+            gpud_pf_signal(w, at, fence, n == 1);
 #ifdef PS5WL_PS5
             if (capture) {
                 if (n == 1)
@@ -2473,7 +2588,7 @@ static int wait_timeout(struct client *c)
 {
     int timeout = -1;
     uint64_t now = now_ms();
-    pthread_mutex_lock(&c->mutex);
+    CLIENT_LOCK(c);
     for (const struct waiting *w = c->waiting; w; w = w->next) {
         if (w->deadline == UINT64_MAX || now >= w->deadline + EXPIRED_WAIT_GRACE_MS) continue;
         const uint64_t at = w->deadline + EXPIRED_WAIT_GRACE_MS;
@@ -2481,7 +2596,7 @@ static int wait_timeout(struct client *c)
         if (remaining > INT_MAX) remaining = INT_MAX;
         if (timeout < 0 || remaining < (uint64_t)timeout) timeout = (int)remaining;
     }
-    pthread_mutex_unlock(&c->mutex);
+    CLIENT_UNLOCK(c);
 #if PS5WL_GPUD_VTEST_TRACE
     if (timeout < 0 || timeout > 5000) timeout = 5000;
 #endif
@@ -2492,9 +2607,10 @@ static void retire(void *opaque, uint32_t ring, uint64_t fence)
     sync_trace_verbose("retire ctx=%u ring=%u fence=%llu", ((struct client *)opaque)->ctx,
                ring, (unsigned long long)fence);
     struct client *c = opaque;
+    GPUD_PF_START(at);
     unsigned idle_count = 0;
     struct idle_notice idle_notices[MAX_CLIENTS];
-    pthread_mutex_lock(&c->mutex);
+    CLIENT_LOCK(c);
     struct pending **p = &c->pending;
     while (*p && (*p)->fence != fence) p = &(*p)->next;
     if (*p) {
@@ -2510,10 +2626,11 @@ static void retire(void *opaque, uint32_t ring, uint64_t fence)
         free(b);
         c->pending_count--;
         if (advance) idle_count = idle_update(c, false, idle_notices);
-        check_waits(c);
+        check_waits(c, fence);
     }
-    pthread_mutex_unlock(&c->mutex);
-    idle_notify(idle_notices, idle_count);
+    CLIENT_UNLOCK(c);
+    idle_notify(idle_notices, idle_count, c, fence);
+    GPUD_PF_END(GPUD_VTEST_RETIRE, at, gpud_pf_vctx(c), ring, fence);
 }
 
 static void venus_context_lost(void *opaque)
@@ -2521,10 +2638,10 @@ static void venus_context_lost(void *opaque)
     struct client *c = opaque;
     /* Do not wait for control-channel DESTROY to fail the affected watches. */
     struct idle_notice notices[MAX_CLIENTS];
-    pthread_mutex_lock(&c->mutex);
+    CLIENT_LOCK(c);
     unsigned count = idle_update(c, true, notices);
-    pthread_mutex_unlock(&c->mutex);
-    idle_notify(notices, count);
+    CLIENT_UNLOCK(c);
+    idle_notify(notices, count, c, 0);
     shutdown(c->fd, SHUT_RDWR);
 }
 #ifdef PS5WL_GPUD
@@ -2553,17 +2670,18 @@ static void virgl_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
     const uint64_t ph_retired_ns = ph_now_ns();
     atomic_fetch_add_explicit(&ph_retire_callbacks, 1, memory_order_relaxed);
 #endif
-    pthread_mutex_lock(&clients_lock);
+    GPUD_PF_START(retire_start);
+    GPUD_PF_LOCK(&clients_lock, GPUD_LOCK_CLIENTS, 0);
     for (struct client *c = clients; c; c = c->next) {
         if (c->virgl_ctx != ctx) continue;
-        pthread_mutex_lock(&c->mutex);
+        CLIENT_LOCK(c);
         if (c->virgl_ctx != ctx) {
-            pthread_mutex_unlock(&c->mutex);
+            CLIENT_UNLOCK(c);
             continue;
         }
         /* Closing clears the generation, then takes c->mutex to drain it
          * before removing the client from the registry and freeing it. */
-        pthread_mutex_unlock(&clients_lock);
+        GPUD_PF_UNLOCK(&clients_lock, GPUD_LOCK_CLIENTS);
         struct pending **at = &c->pending;
         while (*at) {
             struct pending *p = *at;
@@ -2580,17 +2698,19 @@ static void virgl_write_context_fence(void *cookie, uint32_t ctx, uint32_t ring,
                 ph_record(&ph_fence_latency, ph_retired_ns - p->submitted_ns);
             atomic_fetch_add_explicit(&ph_fences_retired, 1, memory_order_relaxed);
 #endif
+            GPUD_PF_MARK(GPUD_VIRGL_RETIRED, retire_start, ctx, p->fence, fence);
             *at = p->next; free(p); c->pending_count--;
             atomic_fetch_sub(&virgl_pending_fences, 1);
         }
-        check_waits(c);
+        check_waits(c, fence);
         if (ring == 0 && fence != UINT64_MAX &&
             atomic_load_explicit(&c->virgl_proof_signaled, memory_order_relaxed) < fence)
             atomic_store_explicit(&c->virgl_proof_signaled, fence, memory_order_release);
-        pthread_mutex_unlock(&c->mutex);
+        CLIENT_UNLOCK(c);
+        GPUD_PF_END(GPUD_VTEST_RETIRE, retire_start, gpud_pf_pair(ctx, 0), ring, fence);
         return;
     }
-    pthread_mutex_unlock(&clients_lock);
+    GPUD_PF_UNLOCK(&clients_lock, GPUD_LOCK_CLIENTS);
 }
 static struct virgl_renderer_callbacks virgl_callbacks = {
     .version = VIRGL_RENDERER_CALLBACKS_VERSION,
@@ -2625,10 +2745,10 @@ static bool virgl_enter(bool try_only, bool bind_ctx0)
     const uint64_t ph_lock_t0 = ph_now_ns();
 #endif
     if (try_only) {
-        if (gpud_fair_trylock(&virgl_lock))
+        if (virgl_registry_trylock())
             return false;
     } else {
-        gpud_fair_lock(&virgl_lock);
+        virgl_registry_lock();
     }
 #if PS5WL_GPUD_PHASE_HIST
     ph_lock_acquired_ns = ph_now_ns();
@@ -2665,7 +2785,7 @@ static void virgl_end(void)
 #if PS5WL_GPUD_PHASE_HIST
     ph_record(&ph_lock_hold, ph_now_ns() - ph_lock_acquired_ns);
 #endif
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -2696,15 +2816,17 @@ static void virgl_wait_for_native_access(struct virgl_resource_waiter **list,
     };
     *list = &waiter;
     if (lane != VIRGL_REGISTRY) virgl_end();
-    else gpud_fair_unlock(&virgl_lock);
+    else virgl_registry_unlock();
+    GPUD_PF_START(at);
     pthread_mutex_lock(&virgl_resource_wait_lock);
     while (!waiter.complete)
         pthread_cond_wait(&waiter.ready, &virgl_resource_wait_lock);
     pthread_mutex_unlock(&virgl_resource_wait_lock);
+    GPUD_PF_END(GPUD_VIRGL_LANE_WAIT, at, gpud_pf_request(), lane, 0);
     pthread_cond_destroy(&waiter.ready);
     if (lane == VIRGL_CTX0) virgl_begin();
     else if (lane == VIRGL_GUEST) virgl_begin_guest();
-    else gpud_fair_lock(&virgl_lock);
+    else virgl_registry_lock();
 }
 
 static struct virgl_venus_alias *virgl_venus_alias_get(const struct stat *st)
@@ -2899,7 +3021,7 @@ static int virgl_blocking_release(void *cookie)
 #if PS5WL_GPUD_PHASE_HIST
     ph_record(&ph_lock_hold, ph_now_ns() - ph_lock_acquired_ns);
 #endif
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     return 1;
 }
 static void virgl_blocking_reacquire(void *cookie)
@@ -2908,7 +3030,7 @@ static void virgl_blocking_reacquire(void *cookie)
 #if PS5WL_GPUD_PHASE_HIST
     const uint64_t ph_lock_t0 = ph_now_ns();
 #endif
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
 #if PS5WL_GPUD_PHASE_HIST
     ph_lock_acquired_ns = ph_now_ns();
     ph_record(&ph_lock_wait, ph_lock_acquired_ns - ph_lock_t0);
@@ -3051,7 +3173,7 @@ static bool virgl_initialize(void)
     unsigned char stack_mark;
     sync_trace("virgl init enter thread=%p stack=%p",
                (void *)(uintptr_t)pthread_self(), (void *)&stack_mark);
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
     phase = atomic_load_explicit(&virgl_init_phase, memory_order_relaxed);
     if (phase == VIRGL_UNINITIALIZED) {
         bool virgl_ready = false;
@@ -3133,7 +3255,7 @@ static bool virgl_initialize(void)
         phase = virgl_ready ? VIRGL_AVAILABLE : VIRGL_UNAVAILABLE;
         atomic_store_explicit(&virgl_init_phase, phase, memory_order_release);
     }
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     return phase == VIRGL_AVAILABLE;
 }
 
@@ -3593,16 +3715,16 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
 static bool virgl_rammap_core_released(void)
 {
     static bool announced;
-    if (gpud_fair_trylock(&virgl_lock)) return false;
+    if (virgl_registry_trylock()) return false;
     if (virgl_rammap_inflight || virgl_decodes_inflight) {
-        gpud_fair_unlock(&virgl_lock);
+        virgl_registry_unlock();
         return false;
     }
     const int rc = virgl_rammap_ops.done(virgl_rammap_opaque);
     if (rc != 0) {
         static bool refused;
 
-        gpud_fair_unlock(&virgl_lock);
+        virgl_registry_unlock();
         if (!refused)
             ps5log("gpud virgl RAMMAP QUERY ENXIO: DONE refused rc=%d; retaining guest windows", rc);
         refused = true;
@@ -3627,7 +3749,7 @@ static bool virgl_rammap_core_released(void)
         res = next;
     }
     if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) vrend_winsys_make_context_current(NULL);
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     if (retained) {
         ps5log("gpud virgl RAMMAP core release: %u windows have no RAMMAP token; retrying", retained);
         return false;
@@ -3704,9 +3826,9 @@ static void virgl_rammap_quiesce_tick(void)
             }
         }
     }
-    if (gpud_fair_trylock(&virgl_lock)) return;
+    if (virgl_registry_trylock()) return;
     if (virgl_rammap_inflight || virgl_decodes_inflight) {
-        gpud_fair_unlock(&virgl_lock);
+        virgl_registry_unlock();
         return;
     }
     /* The unlocked probe above is for reporting. Recheck after all
@@ -3714,7 +3836,7 @@ static void virgl_rammap_quiesce_tick(void)
      * submitted new GPU work after the first observation. */
     const int settled = gpud_gpu_retire_state();
     if (settled == GPUD_RETIRE_LOST || settled == GPUD_RETIRE_BUSY) {
-        gpud_fair_unlock(&virgl_lock);
+        virgl_registry_unlock();
         return;
     }
     if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_force_ctx_0();
@@ -3729,7 +3851,7 @@ static void virgl_rammap_quiesce_tick(void)
         res = next;
     }
     if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) vrend_winsys_make_context_current(NULL);
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     if (!virgl_rammap_ops.live(virgl_rammap_opaque)) {
         rc = virgl_rammap_ops.done(virgl_rammap_opaque);
         if (!rc)
@@ -3844,7 +3966,7 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
         return EINVAL;
     /* This publishes an fd wrapper. SET_TYPE on the guest lane creates
      * any GL storage later; even this function's rollback has none. */
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
     uint32_t status = EEXIST;
     struct virgl_venus_alias *alias = NULL;
     if (virgl_owned(c, id))
@@ -3903,7 +4025,7 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
     }
 out:
     virgl_venus_alias_put(alias);
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     sync_trace("virgl venus-shm import name=%s ctx=%u id=%u size=%llu status=%u",
                c->name, c->virgl_ctx, id, (unsigned long long)size, status);
     return status;
@@ -3958,9 +4080,9 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
         rc = EEXIST;
         goto out;
     }
-    pthread_mutex_lock(&virgl_blob_lock);
+    GPUD_PF_LOCK(&virgl_blob_lock, GPUD_LOCK_BLOB, (uint32_t)c->capture_id);
     size_t live = virgl_blob_bytes;
-    pthread_mutex_unlock(&virgl_blob_lock);
+    GPUD_PF_UNLOCK(&virgl_blob_lock, GPUD_LOCK_BLOB);
     if (live + virgl_blob_preparing > VIRGL_BLOB_TOTAL_MAX - span) {
         rc = ENOMEM;
         sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu flags=%u reason=blob-quota blob_live=%zu prep=%zu blob_need=%zu blob_limit=%u",
@@ -3998,7 +4120,9 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
         sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=shm-create errno=%d",
                    c->virgl_ctx, id, (unsigned long long)size, errno);
     } else {
+        GPUD_PF_START(at);
         shm = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        GPUD_PF_END(GPUD_BLOB_MAP, at, gpud_pf_request(), gpud_pf_pair(id, shm != MAP_FAILED), span);
         if (shm == MAP_FAILED) {
             shm = NULL;
             rc = ENOMEM;
@@ -4027,10 +4151,10 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
         goto unref;
     }
     shm = NULL; /* the native buffer now owns the mapping */
-    pthread_mutex_lock(&virgl_blob_lock);
+    GPUD_PF_LOCK(&virgl_blob_lock, GPUD_LOCK_BLOB, (uint32_t)c->capture_id);
     virgl_blob_bytes += span;
     live = virgl_blob_bytes;
-    pthread_mutex_unlock(&virgl_blob_lock);
+    GPUD_PF_UNLOCK(&virgl_blob_lock, GPUD_LOCK_BLOB);
     res->preparing = false;
     rc = virgl_attach_ref(c, res);
     if (rc) {
@@ -4264,7 +4388,7 @@ void gpud_resource_postmortem(const char *message)
     if (cx) sscanf(cx + 23, "%u", &vctx);
     reported++;
     const bool held = virgl_lock_held != 0;       /* this thread is inside virgl_begin: the registry is stable */
-    if (!held && gpud_fair_trylock(&virgl_lock)) {
+    if (!held && virgl_registry_trylock()) {
         ps5log("gpud postmortem res=%u vctx=%u: registry busy (not read)", id, vctx);
         return;
     }
@@ -4308,7 +4432,7 @@ void gpud_resource_postmortem(const char *message)
     else
         ps5log("gpud postmortem res=%u vctx=%u: NOT IN THE REGISTRY (never created here, or destroyed) holders=%u:%s | faulting conn attach count=0 (%s) | recent drops:%s",
                id, vctx, nh, holders, faulting ? "connection found" : "connection not found", dn ? drops : " none");
-    if (!held) gpud_fair_unlock(&virgl_lock);
+    if (!held) virgl_registry_unlock();
 }
 #endif
 
@@ -4362,7 +4486,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
      * yet, so ATTACH cannot observe a half-constructed renderer object. */
     res->preparing = true;
     void *key = virgl_key(res->id);
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
     int rc = 0;
     if (c->resources >= RESOURCE_LIMIT)
         rc = EINVAL;
@@ -4372,7 +4496,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         rc = ENOMEM;
     if (!rc)
         res->serial = ++virgl_resource_serial;
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     if (rc) {
         free(res);
         return rc;
@@ -4429,7 +4553,7 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
         return EINVAL;
     /* These are weak renderer-table attachments: no GL bind or native
      * storage operation is needed to publish the connection's ref. */
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
     struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
     const uint64_t generation = res ? res->serial : 0;
     while (res && res->serial == generation && !res->retiring) {
@@ -4447,7 +4571,7 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
         res = NULL;
     uint32_t rc = id >= 0x80000000u && (!res || !res->venus_import) ? EINVAL :
                   virgl_owned(c, id) ? EEXIST : res ? virgl_attach_ref(c, res) : ENOENT;
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     return rc;
 }
 
@@ -4749,8 +4873,10 @@ static uint32_t virgl_attach_backing(struct client *c, uint32_t id, uint64_t siz
         rc = ENOMEM;
         stage = "quota";
     } else {
+        GPUD_PF_START(at);
         void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANON, -1, 0);
+        GPUD_PF_END(GPUD_BLOB_MAP, at, gpud_pf_request(), gpud_pf_pair(id, memory != MAP_FAILED), size);
         if (memory == MAP_FAILED) {
             rc = ENOMEM;
             os_errno = errno;
@@ -4900,6 +5026,7 @@ static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p
     }
     virgl_end();
     uint32_t h[3] = {1 + (!rc ? (bytes + 3u) / 4u : 0), cmd, rc};
+    GPUD_PF_START(at);
     bool ok = output(c->fd, h, sizeof(h));
     for (size_t sent = 0; ok && !rc && sent < bytes;) {
         size_t chunk = bytes - sent < scratch ? bytes - sent : scratch;
@@ -4914,6 +5041,7 @@ static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p
         ok = output(c->fd, copy, chunk);
         sent += chunk;
     }
+    GPUD_PF_END(GPUD_VTEST_TX_BYTES, at, gpud_pf_request(), sizeof(h) + (!rc ? bytes : 0), ok);
     free(copy);
     if (ok && !rc && bytes) {
         /* PULL's bytes are no longer needed only AFTER every byte was sent. */
@@ -5013,7 +5141,9 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
         capture_reply(c, cmd, NULL, 0, buffer, bytes); /* vtest GET is raw bytes, not a framed reply. */
 #endif
     if (ok && cmd == VCMD_TRANSFER_GET) {
+        GPUD_PF_START(at);
         ok = output(c->fd, buffer, bytes);
+        GPUD_PF_END(GPUD_VTEST_TX_BYTES, at, gpud_pf_request(), bytes, ok);
         if (!ok) TRANSFER_NOTE("reply write to the core failed", 0, 0, 0);
     }
 #ifdef PS5WL_PS5
@@ -5082,26 +5212,30 @@ static bool virgl_make_query_pipe(struct client *c)
 static void virgl_wake_queries(const uint32_t *ids, size_t count)
 {
     if (!count) return;
-    pthread_mutex_lock(&clients_lock);
+    GPUD_PF_LOCK(&clients_lock, GPUD_LOCK_CLIENTS, 0);
     for (size_t i = 0; i < count; ++i) {
         for (struct client *c = clients; c; c = c->next) {
             if (c->virgl_ctx != ids[i]) continue;
             const char byte = 1;
             ssize_t rc;
+            GPUD_PF_START(at);
             do { rc = write(c->virgl_query_wake[1], &byte, 1); } while (rc < 0 && errno == EINTR);
+            GPUD_PF_END(GPUD_VIRGL_QUERY_PIPE, at, ids[i], 0, rc == 1);
             break; /* EAGAIN means the owner already has a wake to drain */
         }
     }
-    pthread_mutex_unlock(&clients_lock);
+    GPUD_PF_UNLOCK(&clients_lock, GPUD_LOCK_CLIENTS);
 }
 
 static bool virgl_poll_client_queries(struct client *c, bool *retry)
 {
     char buf[32];
     ssize_t rc;
+    GPUD_PF_START(at);
     do { rc = read(c->virgl_query_wake[0], buf, sizeof(buf)); } while (rc > 0 || (rc < 0 && errno == EINTR));
+    GPUD_PF_END(GPUD_VIRGL_QUERY_PIPE, at, c->virgl_ctx, 1, 0);
     bool serviced = true;
-    pthread_mutex_lock(&c->virgl_owner_lock);
+    OWNER_LOCK(c);
     if (c->virgl_ctx) {
         virgl_fence_flush_deferred(c);
         if (!virgl_enter(true, false)) {
@@ -5130,7 +5264,7 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry)
         virgl_end();
     }
 out:
-    pthread_mutex_unlock(&c->virgl_owner_lock);
+    OWNER_UNLOCK(c);
     return serviced;
 }
 
@@ -5225,11 +5359,11 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         if (b[0] != VCMD_SUBMIT_CMD2_FLAG_RING_IDX || b[5] || b[6] || b[7] ||
             b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 ||
             b[4] > LIMIT) return false;
-        pthread_mutex_lock(&c->mutex);
+        CLIENT_LOCK(c);
         bool can_submit = c->pending_count < LIMIT && c->fence != UINT64_MAX;
         for (uint32_t j = 0; j < b[4] && can_submit; j++)
             can_submit = valid_sync(c, p[b[3] + j * 3]);
-        pthread_mutex_unlock(&c->mutex);
+        CLIENT_UNLOCK(c);
         if (!can_submit) return false;
 #ifdef PS5WL_GPU_TIMELINE
         const uint64_t timeline = ps5wl_gpu_timeline_begin();
@@ -5301,13 +5435,16 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
              * waits on them (the guest's fence for this submission) wakes up and finds the error in the next status query
              * instead of waiting forever on a context that is dead (a vrend context error leaves every later submission
              * rejected; the R20 Superposition freeze and every dEQP case after a shader compile error waited exactly so). */
-            pthread_mutex_lock(&c->mutex);
+            CLIENT_LOCK(c);
             for (uint32_t j = 0; j < b[4]; j++) {
                 const uint32_t *sp = &p[b[3] + j * 3];
                 if (valid_sync(c, sp[0]) && c->syncs[sp[0]].value < u64(sp + 1)) c->syncs[sp[0]].value = u64(sp + 1);
             }
-            check_waits(c);
-            pthread_mutex_unlock(&c->mutex);
+            check_waits(c, 0);
+            CLIENT_UNLOCK(c);
+#if PS5WL_PF
+            gpud_pf_submit_batch(c, b, p, 0, 0);
+#endif
             return true;
         }
         bool ok = true;
@@ -5326,12 +5463,15 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                     uint32_t *s = &p[b[3] + j * 3];
                     pending->points[j] = (struct point){s[0], u64(s + 1)};
                 }
-                pthread_mutex_lock(&c->mutex);
+#if PS5WL_PF
+                gpud_pf_submit_batch(c, b, p, 0, pending->fence);
+#endif
+                CLIENT_LOCK(c);
                 pending->next = c->pending;
                 c->pending = pending;
                 c->pending_count++;
                 atomic_fetch_add(&virgl_pending_fences, 1);
-                pthread_mutex_unlock(&c->mutex);
+                CLIENT_UNLOCK(c);
 #if PS5WL_GPUD_SLOW_REQUEST
                 slow_stage_set(SLOW_VREND_FENCE);
 #endif
@@ -5380,15 +5520,18 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                 slow_stage_set(SLOW_VREND);
 #endif
                 if (!ok) {
-                    pthread_mutex_lock(&c->mutex);
+                    CLIENT_LOCK(c);
                     c->pending = pending->next;
                     c->pending_count--;
                     atomic_fetch_sub(&virgl_pending_fences, 1);
-                    pthread_mutex_unlock(&c->mutex);
+                    CLIENT_UNLOCK(c);
                     free(pending);
                 }
             }
         }
+#if PS5WL_PF
+        else gpud_pf_submit_batch(c, b, p, 0, 0);
+#endif
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
         if (b[2])
             trace_end = ph_trace_close();
@@ -5417,7 +5560,7 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
         if (b[4]) {
             struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
             if (!pending) return false;
-            pthread_mutex_lock(&c->mutex);
+            CLIENT_LOCK(c);
             bool ok = c->pending_count < LIMIT && c->fence != UINT64_MAX;
             pending->count = b[4];
             for (unsigned j = 0; j < b[4]; j++) {
@@ -5432,14 +5575,17 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
                 else c->venus_oldest = pending;
                 c->pending = pending;
                 c->pending_count++;
-                pthread_mutex_lock(&idle_lock);
+                GPUD_PF_LOCK(&idle_lock, GPUD_LOCK_IDLE, (uint32_t)c->capture_id);
                 c->idle_oldest = c->venus_oldest->fence;
                 c->idle_newest = fence;
-                pthread_mutex_unlock(&idle_lock);
+                GPUD_PF_UNLOCK(&idle_lock, GPUD_LOCK_IDLE);
             }
-            pthread_mutex_unlock(&c->mutex);
+            CLIENT_UNLOCK(c);
             if (!ok) { free(pending); return false; }
         }
+#if PS5WL_PF
+        gpud_pf_submit_batch(c, b, p, b[5], fence);
+#endif
         if (b[2]) {
 #if PS5WL_GPUD_SLOW_REQUEST
             slow_stage_set(SLOW_CORE_SUBMIT);
@@ -5472,16 +5618,16 @@ static bool owned_add(struct client *c, uint32_t id, const struct stat *st)
     o->dev = st->st_dev;
     o->ino = st->st_ino;
     o->client = c;
-    pthread_mutex_lock(&c->mutex);
-    pthread_mutex_lock(&idle_lock);
+    CLIENT_LOCK(c);
+    GPUD_PF_LOCK(&idle_lock, GPUD_LOCK_IDLE, (uint32_t)c->capture_id);
     struct owned **bucket = idle_bucket(o->dev, o->ino);
     o->indexed_next = *bucket;
     o->indexed_link = bucket;
     if (*bucket) (*bucket)->indexed_link = &o->indexed_next;
     *bucket = o;
-    pthread_mutex_unlock(&idle_lock);
+    GPUD_PF_UNLOCK(&idle_lock, GPUD_LOCK_IDLE);
     o->next = c->owned; c->owned = o;
-    pthread_mutex_unlock(&c->mutex);
+    CLIENT_UNLOCK(c);
     return true;
 }
 static void owned_unindex(struct owned *o)
@@ -5494,7 +5640,7 @@ static void owned_unindex(struct owned *o)
 }
 static void owned_remove(struct client *c, uint32_t id)
 {
-    pthread_mutex_lock(&c->mutex);
+    CLIENT_LOCK(c);
     struct owned **p = &c->owned;
     while (*p && (*p)->id != id) p = &(*p)->next;
     if (*p) {
@@ -5502,7 +5648,7 @@ static void owned_remove(struct client *c, uint32_t id)
         *p = o->next;
         owned_unindex(o);
     }
-    pthread_mutex_unlock(&c->mutex);
+    CLIENT_UNLOCK(c);
 }
 #ifdef PS5WL_GPUD
 /* virgl_lock held; clients_lock must NOT be held when issuing the marker:
@@ -5696,6 +5842,9 @@ static uint32_t virgl_retire_step(struct client *c)
 static void *virgl_proof_main(void *unused)
 {
     (void)unused;
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
     pthread_mutex_lock(&virgl_proof_lock);
     while (!virgl_proof_stop) {
         if (!virgl_proof_head) {
@@ -5849,9 +5998,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #ifdef PS5WL_GPUD
         if (c->virgl_ctx) {
             if (n != 2 || p[0] || p[1] > 1) return false;
-            pthread_mutex_lock(&c->mutex);
+            CLIENT_LOCK(c);
             r[0] = c->pending_count != 0;
-            pthread_mutex_unlock(&c->mutex);
+            CLIENT_UNLOCK(c);
             return reply(c, cmd, r, 1);
         }
 #endif
@@ -5989,6 +6138,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             c->virgl_ctx = id;
             c->virgl_capset = p[0];
             virgl_contexts_created++;
+            GPUD_PF_START(at);
+            GPUD_PF_MARK(GPUD_VTEST_CONTEXT, at, gpud_pf_request(), gpud_pf_vctx(c), p[0]);
             virgl_flush_all_deferred_locked(c);
             virgl_end();
 #if defined(PS5WL_PS5) && PS5WL_GPUD_VTEST_TRACE
@@ -6000,6 +6151,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
         if (p[0] != 4) return false;
         c->ctx = gpud_core_context_create(c->name, retire, venus_context_lost, c, c->dmem_reply);
+        {
+            GPUD_PF_START(at);
+            GPUD_PF_MARK(GPUD_VTEST_CONTEXT, at, gpud_pf_request(), gpud_pf_vctx(c), p[0]);
+        }
 #ifdef PS5WL_PS5
         if (capture && c->ctx) {
             ps5wl_gpu_trace_bind_venus_context(capture, c->ctx, c->capture_id);
@@ -6021,7 +6176,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         if (c->virgl_ctx) {
             if (n != 7) return false;
             int fd = -1;
+            GPUD_PF_START(at);
             uint32_t status = virgl_create_blob(c, p, &fd);
+            GPUD_PF_END(GPUD_BLOB_CREATE, at, gpud_pf_request(), gpud_pf_pair(p[6], status == 0), u64(p + 2));
             if (status) {
                 uint32_t error[2] = {0, status};
                 return reply(c, cmd, error, 2); /* No record/fd; context stays live. */
@@ -6056,6 +6213,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                        c->ctx, error[1]);
             return reply(c, cmd, error, 2);
         }
+        GPUD_PF_START(resource_at);
+        GPUD_PF_MARK(GPUD_VTEST_RESOURCE, resource_at, gpud_pf_request(), id, u64(p + 4));
         struct gpud_blob backing;
         if (!gpud_core_blob(c->ctx, id, u64(p+4), u64(p+2), p[1], &backing)) {
             const uint32_t error[2] = {0, ENOMEM};
@@ -6085,6 +6244,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
         /* Always consume the descriptor before replying, even on a semantic
          * failure. A missing descriptor is a broken wire, not an import error. */
+        GPUD_PF_START(at);
         int fd = recv_fd(c);
         if (fd < 0) return false;
 #ifdef PS5WL_PS5
@@ -6111,6 +6271,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             }
         }
         if (fd >= 0) close(fd);
+        GPUD_PF_END(GPUD_BLOB_IMPORT, at, gpud_pf_request(), gpud_pf_pair(p[0], r[0]), size);
         return reply(c, cmd, r, 1);          /* logical errors keep the client */
     }
 #ifdef PS5WL_GPUD
@@ -6251,6 +6412,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             ps5log("gpud dumb scanout begin refused client=%s status=%u (never copied)", c->name, status);
             return reply(c, cmd, out, 1);
         }
+        GPUD_PF_START(at);
+        GPUD_PF_MARK(GPUD_VTEST_SCANOUT, at, gpud_pf_request(), n == 6 ? p[5] : 0, u64(out + 1));
         return reply(c, cmd, out, 3);
     }
     case VCMD_SCANOUT_DUMB_RUNS: {
@@ -6266,6 +6429,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
     }
     case VCMD_SCANOUT_RELEASE:
         r[0] = n != 2 ? EINVAL : scanout_release_handle(c, u64(p));
+        if (n == 2) {
+            GPUD_PF_START(at);
+            GPUD_PF_MARK(GPUD_VTEST_SCANOUT, at, gpud_pf_request(), 0, u64(p));
+        }
         return reply(c, cmd, r, 1);
 #endif
 #ifdef PS5WL_PS5
@@ -6278,6 +6445,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             out[1] = 0;
             ps5log("gpud scanout export refused client=%s res=%u status=%u (never copied)",
                    c->name, n == 1 ? p[0] : 0u, status);
+        } else {
+            GPUD_PF_START(at);
+            GPUD_PF_MARK(GPUD_VTEST_SCANOUT, at, gpud_pf_request(), p[0], u64(out + 2));
         }
         return reply(c, cmd, out, 2 + out[1]);
     }
@@ -6305,28 +6475,35 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return submit(c, p, n);
     case VCMD_SYNC_CREATE: {
         if (n != 2) return false;
-        pthread_mutex_lock(&c->mutex);
+        CLIENT_LOCK(c);
         /* Ids are handed out in order; once LIMIT ids exist, a released one (SYNC_UNREF) that no pending submit or wait still names is
          * reused, as upstream vtest recycles its sync objects. A Venus client creates and destroys syncs for every VkFence/VkSemaphore
          * over its whole life: never reusing them dropped the connection after 4096. */
         uint32_t id = c->sync_count < LIMIT ? c->sync_count++ : sync_reusable(c);
         if (id) c->syncs[id] = (struct sync){u64(p), true};
-        pthread_mutex_unlock(&c->mutex);
+        CLIENT_UNLOCK(c);
         if (!id) return false;
+        GPUD_PF_START(at);
+        GPUD_PF_MARK(GPUD_SYNC_VALUE, at, gpud_pf_request(), id, u64(p));
         r[0] = id;
         return reply(c, cmd, r, 1);
     }
     case VCMD_SYNC_UNREF: case VCMD_SYNC_READ: case VCMD_SYNC_WRITE: {
         if (n != (cmd == VCMD_SYNC_WRITE ? 3u : 1u)) return false;
-        pthread_mutex_lock(&c->mutex);
+        CLIENT_LOCK(c);
         bool ok = valid_sync(c, p[0]);
         uint64_t value = 0;
         if (ok) {
-            if (cmd == VCMD_SYNC_WRITE) { c->syncs[p[0]].value = u64(p+1); check_waits(c); }
-            if (cmd == VCMD_SYNC_UNREF) c->syncs[p[0]].live = false;
+            if (cmd == VCMD_SYNC_WRITE)
+                c->syncs[p[0]].value = u64(p+1);
+            else if (cmd == VCMD_SYNC_UNREF)
+                c->syncs[p[0]].live = false;
             value = c->syncs[p[0]].value;
+            GPUD_PF_START(at);
+            GPUD_PF_MARK(GPUD_SYNC_VALUE, at, gpud_pf_request(), p[0], value);
+            if (cmd == VCMD_SYNC_WRITE) check_waits(c, 0);
         }
-        pthread_mutex_unlock(&c->mutex);
+        CLIENT_UNLOCK(c);
         return ok && (cmd != VCMD_SYNC_READ || reply(c, cmd, &value, 2));
     }
     case VCMD_SYNC_WAIT: {
@@ -6335,17 +6512,24 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         struct waiting *w = calloc(1, sizeof(*w) + count * sizeof(struct point));
         if (!w) return false;
         int fds[2];
+        GPUD_PF_START(at);
         if (pipe(fds)) { free(w); return false; }
         w->readfd = fds[0]; w->writefd = fds[1];
         fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 #ifdef PS5WL_PS5
         if (capture && c->next_wait_slot == UINT64_MAX)
             ps5wl_gpu_trace_incomplete(capture, "gpu wire capture sync slot IDs exhausted");
+#endif
+#if defined(PS5WL_PS5) || PS5WL_PF
         w->capture_slot = ++c->next_wait_slot;
 #endif
         w->any = p[0] & VCMD_SYNC_WAIT_FLAG_ANY; w->count = count;
         w->deadline = p[1] == UINT32_MAX ? UINT64_MAX : now_ms() + p[1];
-        pthread_mutex_lock(&c->mutex);
+#if PS5WL_PF
+        w->pf_request = gpud_pf_request();
+        w->pf_start = at;
+#endif
+        CLIENT_LOCK(c);
         bool ok = c->waiting_count < LIMIT;
         for (unsigned i = 0; i < count; i++) {
             uint32_t *s = &p[2+i*3];
@@ -6357,7 +6541,14 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             bool point_ready = c->syncs[w->points[i].id].value >= w->points[i].value;
             if (w->any) ready |= point_ready; else ready &= point_ready;
         }
-        pthread_mutex_unlock(&c->mutex);
+        CLIENT_UNLOCK(c);
+#if PS5WL_PF
+        if (at && ok) {
+            GPUD_PF_END(GPUD_VTEST_WAIT_FD, at, w->pf_request, gpud_pf_pair(count, p[1]), ready);
+            for (unsigned i = 0; i < count; i++)
+                GPUD_PF_MARK(GPUD_WAIT_POINT, at, w->pf_request, w->points[i].id, w->points[i].value);
+        }
+#endif
         /* The socket belongs to this worker. A fence callback may advance
          * the timeline while TX blocks; it doesn't own this reply or w. */
         if (ok && !ready && p[1] == 0) {
@@ -6377,7 +6568,9 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
              * sync (dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_*). Upstream writes before replying too. */
             char byte = 1;
             ssize_t written;
+            GPUD_PF_START(signal_at);
             do { written = write(fds[1], &byte, 1); } while (written < 0 && errno == EINTR);
+            gpud_pf_signal(w, signal_at, 0, written == 1);
             sync_trace_verbose("wait-create ctx=%u points=%u any=%u timeout_ms=%u ready", c->ctx, count, w->any, p[1]);
             ok = written == 1 && reply(c, cmd, NULL, 0) && send_fd(c, fds[0], w->capture_slot, true);
 #ifdef PS5WL_PS5
@@ -6394,12 +6587,12 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                        c->ctx, count, w->any, p[1]);
             ok = reply(c, cmd, NULL, 0) && send_fd(c, fds[0], w->capture_slot, true);
             if (ok) {
-                pthread_mutex_lock(&c->mutex);
+                CLIENT_LOCK(c);
                 w->next = c->waiting;
                 c->waiting = w;
                 c->waiting_count++;
-                check_waits(c); /* includes completions during the send */
-                pthread_mutex_unlock(&c->mutex);
+                check_waits(c, 0); /* includes completions during the send */
+                CLIENT_UNLOCK(c);
             }
         }
         if (!ok) { close(fds[0]); close(fds[1]); free(w); }
@@ -6458,6 +6651,10 @@ static void payload_pool_free(struct payload_pool *pool)
 static void *client_main(void *opaque)
 {
     struct client *c = opaque;
+#if PS5WL_PF
+    struct gpud_pf_thread *const pf_thread = gpud_pf_thread_start();
+    uint64_t pf_read_ready = 0, pf_read_start = 0, pf_read_cpu = 0, pf_recv_before = 0;
+#endif
     {   /* the thread's MXCSR before the default environment is set: the first few are logged (the console's threads start with FTZ/DAZ) */
         static atomic_uint fp_logged;
         const uint32_t mxcsr_before = ps5wl_fp_mode_default();
@@ -6503,9 +6700,9 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
         /* between requests: a fence left pending by a submit is issued unless the next request is itself a queued SUBMIT_CMD2 */
         if (c->deferred_fence && header && !got && !virgl_next_request_is_submit(c)) {
-            pthread_mutex_lock(&c->virgl_owner_lock);
+            OWNER_LOCK(c);
             if (c->virgl_ctx) virgl_fence_flush_deferred(c);
-            pthread_mutex_unlock(&c->virgl_owner_lock);
+            OWNER_UNLOCK(c);
         }
 #endif
 #ifdef PS5WL_PS5
@@ -6526,6 +6723,12 @@ static void *client_main(void *opaque)
         }
 #endif
         int ready = poll(pfd, sizeof(pfd) / sizeof(pfd[0]), timeout);
+#if PS5WL_PF
+        if (ready > 0 && (pfd[0].revents & POLLIN) && header && !got && !pf_read_ready) {
+            pf_read_ready = gpud_pf_begin();
+            pf_recv_before = recv_bytes;
+        }
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST
         if (slow.active) slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -6533,7 +6736,7 @@ static void *client_main(void *opaque)
         gpud_profile_add(&profile, GPUD_POLL, start, gpud_profile_now());
         gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 0);
 #endif
-        pthread_mutex_lock(&c->mutex); check_waits(c); pthread_mutex_unlock(&c->mutex);
+        CLIENT_LOCK(c); check_waits(c, 0); CLIENT_UNLOCK(c);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) { close_reason = "poll-error"; close_detail = errno; break; }
         if (pfd[0].revents & (POLLERR | POLLNVAL)) {
@@ -6555,9 +6758,9 @@ static void *client_main(void *opaque)
 #if PS5WL_GPUD_VTEST_TRACE
             uint64_t idle_ms = now_ms() - last_ended_ms;
             if (c->ctx && commands && !idle_reported && idle_ms >= 5000) {
-                pthread_mutex_lock(&c->mutex);
+                CLIENT_LOCK(c);
                 unsigned pending = c->pending_count, waits = c->waiting_count;
-                pthread_mutex_unlock(&c->mutex);
+                CLIENT_UNLOCK(c);
                 sync_trace("client-idle fd=%d name=%s ctx=%u cmd=%u words=%u start_ms=%llu end_ms=%llu idle_ms=%llu commands=%llu pending=%u waits=%u",
                            c->fd, c->name, c->ctx, last_cmd, last_words,
                            (unsigned long long)last_started_ms,
@@ -6584,6 +6787,13 @@ static void *client_main(void *opaque)
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_stage_set(SLOW_RECV);
+#endif
+#if PS5WL_PF
+        if (pf_read_ready && !pf_read_start) {
+            pf_read_start = ps5pf_now_ns();
+            if (gpud_pf_same_window(pf_read_ready, pf_read_start))
+                pf_read_cpu = venus_thread_cpu_ns();
+        }
 #endif
         ssize_t size = recv(c->fd, dst + got, needed - got, 0);
 #if PS5WL_GPUD_SLOW_REQUEST
@@ -6657,6 +6867,23 @@ static void *client_main(void *opaque)
             if (got < needed) continue;
         }
 #endif
+#if PS5WL_PF
+        const uint64_t pf_request = gpud_pf_pair((uint32_t)c->capture_id, (uint32_t)(commands + 1));
+        if (pf_thread) pf_thread->request = pf_request;
+        const uint64_t pf_request_start = pf_read_ready;
+        if (pf_read_ready) {
+            const uint64_t end = ps5pf_now_ns();
+            if (pf_read_cpu && gpud_pf_same_window(pf_read_start, end)) {
+                const uint64_t cpu_end = venus_thread_cpu_ns();
+                if (cpu_end >= pf_read_cpu)
+                    ps5pf_rec(GPUD_VTEST_READ_CPU, gpud_pf_current_tid(), pf_read_start, end,
+                              pf_request, pf_read_cpu, cpu_end);
+            }
+            ps5pf_rec(GPUD_VTEST_READ, gpud_pf_current_tid(), pf_read_ready, end,
+                      pf_request, pf_read_start, gpud_pf_pair(h[1], sizeof(h) + needed));
+        }
+        pf_read_ready = pf_read_start = pf_read_cpu = 0;
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         start = gpud_profile_now();
 #endif
@@ -6696,11 +6923,43 @@ static void *client_main(void *opaque)
         /* The proof request only exchanges a nonce/status with the worker;
          * never wait for native work to complete before returning PENDING. */
         const bool virgl_request = c->virgl_ctx && h[1] != VCMD_RESOURCE_RETIRE;
-        if (virgl_request) pthread_mutex_lock(&c->virgl_owner_lock);
+        if (virgl_request) OWNER_LOCK(c);
+#endif
+        GPUD_PF_START(pf_dispatch_start);
+#if PS5WL_PF
+        if (pf_dispatch_start) {
+            uint32_t resource;
+            if (request_resource_id(h[1], payload, h[0], &resource)) {
+                uint64_t aux = 0;
+                if (h[1] == VCMD_RESOURCE_CREATE_BLOB) aux = u64(payload + 4);
+#ifdef PS5WL_GPUD
+                if (h[1] == VCMD_RESOURCE_RETIRE) aux = u64(payload + 2);
+#endif
+                GPUD_PF_MARK(GPUD_VTEST_RESOURCE, pf_dispatch_start, pf_request, resource, aux);
+            }
+        }
+        const uint64_t pf_work_cpu = pf_dispatch_start ? venus_thread_cpu_ns() : 0;
 #endif
         bool ok = command(c, h[1], payload, h[0]);
+#if PS5WL_PF
+        if (pf_dispatch_start || pf_request_start) {
+            const uint64_t end = ps5pf_now_ns();
+            const uint64_t cpu_end = pf_work_cpu && gpud_pf_same_window(pf_dispatch_start, end) ?
+                                    venus_thread_cpu_ns() : 0;
+            if (cpu_end && cpu_end >= pf_work_cpu)
+                ps5pf_rec(GPUD_VTEST_WORK_CPU, gpud_pf_current_tid(), pf_dispatch_start, end,
+                          pf_request, pf_work_cpu, cpu_end);
+            const uint32_t size_status = (uint32_t)(sizeof(h) + needed) | ((uint32_t)ok << 31);
+            if (pf_dispatch_start)
+                ps5pf_rec(GPUD_VTEST_DISPATCH, gpud_pf_current_tid(), pf_dispatch_start, end,
+                          pf_request, gpud_pf_vctx(c), gpud_pf_pair(h[1], size_status));
+            if (pf_request_start && !gpud_pf_same_window(pf_request_start, pf_dispatch_start))
+                ps5pf_rec(GPUD_VTEST_TOTAL, gpud_pf_current_tid(), pf_request_start, end,
+                          pf_request, gpud_pf_vctx(c), gpud_pf_pair(h[1], size_status));
+        }
+#endif
 #ifdef PS5WL_GPUD
-        if (virgl_request) pthread_mutex_unlock(&c->virgl_owner_lock);
+        if (virgl_request) OWNER_UNLOCK(c);
 #endif
 #if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
         if (measure_command) {
@@ -6742,6 +7001,9 @@ static void *client_main(void *opaque)
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
         gpud_profile_add(&profile, GPUD_WORK, start, gpud_profile_now());
 #endif
+#if PS5WL_PF
+        if (pf_thread) pf_thread->request = 0;
+#endif
         if (!ok) {
 #if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
             ps5log("gpud vtest handshake/command failed fd=%d name=%s cmd=%u length=%u version=%u ctx=%u virgl=%u",
@@ -6758,6 +7020,9 @@ static void *client_main(void *opaque)
         commands++;
         payload_put(&payload_pool, payload); payload = NULL; header = true; got = 0; needed = sizeof(h);
     }
+    GPUD_PF_END(GPUD_VTEST_READ_ABORT, pf_read_ready,
+                gpud_pf_pair((uint32_t)c->capture_id, (uint32_t)(commands + 1)),
+                recv_bytes - pf_recv_before, (uint32_t)close_detail);
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_finish(&slow, c, request_cmd, NULL, 0); /* Incomplete or aborted wire request. */
     slow_current = NULL;
@@ -6780,7 +7045,7 @@ static void *client_main(void *opaque)
     size_t backing_live = 0, backing_total = 0;
     /* Exit census reads registry metadata, not EGL state. */
     if (c->virgl_ctx) {
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
     for (struct virgl_ref *ref = c->virgl_refs; ref; ref = ref->next)
         if (ref->resource->backing_attached) {
 #ifdef PS5WL_PS5
@@ -6790,7 +7055,7 @@ static void *client_main(void *opaque)
 #endif
         }
     backing_total = virgl_backing_bytes;
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     }
 #ifdef PS5WL_PS5
     if (backing_live) record_exit = true;
@@ -6885,7 +7150,7 @@ static void *client_main(void *opaque)
     unsigned idle_count = idle_update(c, true, idle_notices);
     while (c->pending) { struct pending *p = c->pending; c->pending = p->next; free(p); }
     pthread_mutex_unlock(&c->mutex);
-    idle_notify(idle_notices, idle_count);
+    idle_notify(idle_notices, idle_count, c, 0);
     while (c->waiting) { struct waiting *w = c->waiting; c->waiting = w->next; close(w->readfd); close(w->writefd); free(w); }
     if (c->never_open) { close(c->never_fds[0]); close(c->never_fds[1]); c->never_open = false; }
 #ifdef PS5WL_PS5
@@ -6915,6 +7180,9 @@ static void *client_main(void *opaque)
 }
 static void *accept_main(void *unused)
 {
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
     (void)ps5wl_fp_mode_default();
     (void)unused;
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
@@ -6979,6 +7247,10 @@ static void *accept_main(void *unused)
 #if PS5WL_GPUD_PHASE_HIST
             const uint64_t ph_poll_t0 = ph_now_ns();
 #endif
+            GPUD_PF_START(at);
+#if PS5WL_PF
+            const uint64_t cpu_start = at ? venus_thread_cpu_ns() : 0;
+#endif
             uint32_t query_wakes[MAX_CLIENTS];
             size_t count;
             virgl_poll_deferred = virgl_renderer_poll_ready_guest_fences(query_wakes, MAX_CLIENTS, &count);
@@ -6987,6 +7259,17 @@ static void *accept_main(void *unused)
                 virgl_poll_deferred = virgl_renderer_poll_context_query_fences(0);
                 virgl_end();
             }
+            GPUD_PF_END(GPUD_FENCE_WAKE, at, 0, gpud_pf_pair(fds[2].revents, 0), 0);
+#if PS5WL_PF
+            if (cpu_start) {
+                const uint64_t end = ps5pf_now_ns();
+                if (gpud_pf_same_window(at, end)) {
+                    const uint64_t cpu_end = venus_thread_cpu_ns();
+                    if (cpu_end >= cpu_start)
+                        ps5pf_rec(GPUD_FENCE_CPU, gpud_pf_current_tid(), at, end, 0, cpu_start, cpu_end);
+                }
+            }
+#endif
 #if PS5WL_GPUD_PHASE_HIST
             ph_record(&ph_poll_rt, ph_now_ns() - ph_poll_t0);
 #endif
@@ -6999,9 +7282,12 @@ static void *accept_main(void *unused)
             static atomic_bool first_accept;
             if (!atomic_exchange(&first_accept, true)) gpud_note("vtest first accept fd=%d", fd);
         }
-#if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
+#if defined(PS5WL_PS5) || PS5WL_PF || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
         uint64_t accepted_capture_id = 0;
         bool observe_connection = false;
+#if PS5WL_PF
+        observe_connection = true;
+#endif
 #ifdef PS5WL_PS5
         if (capture) observe_connection = true;
 #endif
@@ -7096,7 +7382,7 @@ static void *accept_main(void *unused)
         pthread_mutex_init(&c->virgl_owner_lock, NULL);
         c->virgl_query_wake[0] = c->virgl_query_wake[1] = -1;
 #endif
-#if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
+#if defined(PS5WL_PS5) || PS5WL_PF || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
         c->capture_id = accepted_capture_id;
 #endif
 #ifdef PS5WL_PS5
@@ -7446,8 +7732,11 @@ int gpud_vtest_shutdown(unsigned timeout_ms)
 #ifdef PS5WL_GPUD
 static void *virgl_cleanup_main(void *unused)
 {
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
     (void)unused;
-    gpud_fair_lock(&virgl_lock);
+    virgl_registry_lock();
     if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_cleanup(&virgl_resources);
     if (virgl_resources) util_hash_table_destroy(virgl_resources);
     for (unsigned i = 0; i < 2; i++) {
@@ -7463,7 +7752,7 @@ static void *virgl_cleanup_main(void *unused)
     virgl_cleanup_done = true;
     pthread_cond_broadcast(&virgl_cleanup_cond);
     pthread_mutex_unlock(&virgl_cleanup_lock);
-    gpud_fair_unlock(&virgl_lock);
+    virgl_registry_unlock();
     return NULL;
 }
 #endif

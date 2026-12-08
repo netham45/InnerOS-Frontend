@@ -1,18 +1,22 @@
 #define _GNU_SOURCE 1
 #include "venus_metrics.h"
 #include "venus_lanes.h"
+#include "../vtest/gpud_dispatch_trace.h"
 
 #include <inttypes.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <time.h>
-#ifdef PS5WL_PS5
+#if defined(PS5WL_PS5) || (PS5WL_PF && defined(__FreeBSD__))
 #include <pthread_np.h>
+#endif
+#ifdef PS5WL_PS5
 #include "ps5log.h"
 #else
 #define ps5log(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
@@ -24,6 +28,50 @@
 
 _Thread_local struct venus_metrics *venus_ring_metrics;
 _Thread_local struct venus_span *venus_stage_metrics;
+
+#if PS5WL_PF
+pthread_key_t gpud_pf_key;
+atomic_bool gpud_pf_key_ready;
+static pthread_once_t gpud_pf_key_once = PTHREAD_ONCE_INIT;
+
+static void gpud_pf_create_key(void)
+{
+    if (pthread_key_create(&gpud_pf_key, free) == 0)
+        atomic_store_explicit(&gpud_pf_key_ready, true, memory_order_release);
+}
+
+void gpud_pf_initialize(void)
+{
+    pthread_once(&gpud_pf_key_once, gpud_pf_create_key);
+}
+
+/* Cold thread entry only. No event hook attempts to allocate state. */
+static struct gpud_pf_thread *gpud_pf_attach(uint32_t tid)
+{
+    if (!atomic_load_explicit(&gpud_pf_key_ready, memory_order_acquire)) return NULL;
+    struct gpud_pf_thread *state = pthread_getspecific(gpud_pf_key);
+    if (state) return state;
+    state = calloc(1, sizeof(*state));
+    if (!state) return NULL;
+    state->tid = tid;
+    if (pthread_setspecific(gpud_pf_key, state) != 0) {
+        free(state);
+        return NULL;
+    }
+    return state;
+}
+
+struct gpud_pf_thread *gpud_pf_thread_start(void)
+{
+#if defined(PS5WL_PS5) || defined(__FreeBSD__)
+    return gpud_pf_attach(pthread_getthreadid_np());
+#elif defined(__linux__)
+    return gpud_pf_attach(gettid());
+#else
+    return gpud_pf_attach(0);
+#endif
+}
+#endif
 
 static const char *const stage_names[VENUS_STAGE_COUNT] = {
     "vkQueueSubmit_or_BindSparse", "vkWaitForFences", "vkWaitSemaphores", "vkDeviceWaitIdle",
@@ -212,6 +260,11 @@ void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t cap
 #else
     const int tid = -1;
 #endif
+#if PS5WL_PF
+    /* The vtest caller already registered at worker entry. Renderer context
+     * and ring workers use this existing startup hook. */
+    if (strcmp(role, "vtest") != 0) gpud_pf_attach(tid > 0 ? (uint32_t)tid : 0);
+#endif
     ps5log("gpud venus sched role=%s tid=%d ctx=%u ring=%" PRIx64 " cap=%u policy_rc=%d policy=%d priority=%d affinity_rc=%d cpuset_low64=%" PRIx64,
            role, tid, ctx, ring, capacity, prio_rc, policy, param.sched_priority, affinity_rc, mask);
 }
@@ -395,7 +448,7 @@ void venus_blob_record(enum venus_blob_layer layer, uint32_t ctx, uint32_t res,
     const uint64_t now_ns = venus_mono_ns();
     const uint64_t tick = venus_tick();
     struct blob_window old = {0};
-    pthread_mutex_lock(&blob_lock);
+    GPUD_PF_LOCK(&blob_lock, GPUD_LOCK_METRICS_BLOB, ctx);
     struct blob_window *slot = blobs[layer], *least = slot;
     unsigned i = 0;
     for (; i < BLOB_SLOTS && slot[i].ctx != ctx; i++)
@@ -417,7 +470,7 @@ void venus_blob_record(enum venus_blob_layer layer, uint32_t ctx, uint32_t res,
         sum->ticks += stages[i].ticks;
         if (sum->max < stages[i].max) sum->max = stages[i].max;
     }
-    pthread_mutex_unlock(&blob_lock);
+    GPUD_PF_UNLOCK(&blob_lock, GPUD_LOCK_METRICS_BLOB);
     blob_report(layer, &old, now_ns, tick);
 }
 

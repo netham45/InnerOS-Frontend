@@ -1,4 +1,5 @@
 #include "render_wait.h"
+#include "display_pipe.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -40,7 +41,9 @@ static void *worker(void *arg) {
         const uint64_t point = rw->point;
         rw->pending = false; /* taken: the next job may be queued while this one waits (the caller keeps one in flight) */
         pthread_mutex_unlock(&rw->lock);
+        PCOMP_START(pf_wait);
         struct ps5_render_done done = { commit_seq, rw->wait(rw->ctx, point, rw->timeout_ns) ? 1 : 0 };
+        PCOMP_END(COMP_RENDER_DONE, pf_wait, commit_seq, point, done.ok);
         write_result(rw->fd[1], &done);
         pthread_mutex_lock(&rw->lock);
     }
@@ -77,6 +80,7 @@ fail:;
 int ps5_render_wait_fd(const struct ps5_render_wait *rw) { return rw->fd[0]; }
 
 bool ps5_render_wait_submit(struct ps5_render_wait *rw, uint32_t commit_seq, uint64_t point) {
+    PCOMP_START(pf_queue);
     pthread_mutex_lock(&rw->lock);
     const bool ok = !rw->pending && !rw->stop;
     if (ok) {
@@ -86,6 +90,9 @@ bool ps5_render_wait_submit(struct ps5_render_wait *rw, uint32_t commit_seq, uin
         pthread_cond_signal(&rw->wake);
     }
     pthread_mutex_unlock(&rw->lock);
+#if PS5WL_PF
+    if (ok) PCOMP_AT(COMP_WAIT_QUEUE, pf_queue, commit_seq, point, 0);
+#endif
     return ok;
 }
 

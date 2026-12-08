@@ -92,6 +92,15 @@ if meson.is_cross_build()
   endif
   sources += '../common/ps5log/ps5log.c'
 endif
+pf_link_args = []
+if get_option('pf_capture')
+  if not meson.is_cross_build()
+    error('pf_capture is PS5-only')
+  endif
+  add_project_arguments('-DPS5WL_PF=1', language: 'c')
+  sources += '../common/ps5log/pf.c'
+  pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_now_ns'
+endif
 if get_option('gpu_timeline')
   sources += 'core/gpu_timeline.c'
   deps += dependency('zlib', static: true)
@@ -172,10 +181,10 @@ pkg.generate(lib, name: 'ps5wl-gpud',
              description: get_option('virgl_gl') ? 'In-process Venus and virgl GPU server' : 'In-process Venus GPU server',
              extra_cflags: ['-pthread'], libraries_private: private_libs,
              requires_private: private_requires, install_dir: get_option('libdir') / 'pkgconfig')
-executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, install: true)
+executable('gpud-host', 'tests/host.c', dependencies: gpud_dep, link_args: pf_link_args, install: true)
 if get_option('wire_replay')
   executable('ps5-wire-replay', 'tests/ps5-wire-replay.c',
-             dependencies: gpud_dep, install: true)
+             dependencies: gpud_dep, link_args: pf_link_args, install: true)
 endif
 if not meson.is_cross_build()
   test('venus-direct-policy', executable('venus-direct-policy-test', 'tests/venus-direct-policy.c',

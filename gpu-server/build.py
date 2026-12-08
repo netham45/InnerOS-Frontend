@@ -34,6 +34,9 @@ def source_hashes(src):
         if not path.is_file():
             raise RuntimeError(f'GPU build input missing: {path}')
         sources[str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    log = ROOT/'common/ps5log'
+    for path in (log/'pf.c', log/'pf.h', *sorted(log.glob('pf_kinds_*.h'))):
+        sources[str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
     return sources
 
 def source_receipt(src, archive, built, settings):
@@ -127,6 +130,11 @@ def main():
     a = p.parse_args()
     profile = os.environ.get('PS5WL_PROFILE', '0')
     timeline = os.environ.get('PS5WL_GPU_TIMELINE', '0') == '1'
+    pf_capture = os.environ.get('PS5WL_PF', '0')
+    if pf_capture not in ('0', '1'):
+        p.error('PS5WL_PF must be 0 or 1')
+    if pf_capture == '1' and a.target != 'ps5':
+        p.error('PS5WL_PF=1 requires the ps5 target')
     if timeline and a.target != 'ps5':
         p.error('PS5WL_GPU_TIMELINE=1 requires the ps5 target')
     a.phase_hist |= timeline
@@ -163,6 +171,7 @@ def main():
                 'vtest_trace': a.vtest_trace, 'submit_pc_profile': a.submit_pc_profile,
                 'phase_hist': a.phase_hist, 'data_root': data_root,
                 **({'timeline': True} if timeline else {}),
+                **({'pf_capture': True} if pf_capture == '1' else {}),
                 **({'draw_sections': True} if a.draw_sections else {}),
                 **({'log_fwd': True} if a.log_fwd else {}),
                 **({'capture': True} if a.capture else {})}
@@ -186,6 +195,7 @@ def main():
         stamp.write_text(digest)
     options = ['-Dvkr_source='+str(src), '--prefix='+str(prefix), '-Ddata_root='+data_root]
     options += ['-Dps5_profile=' + ('true' if profile == '1' else 'false')]
+    options += ['-Dpf_capture=' + ('true' if pf_capture == '1' else 'false')]
     options += ['-Dc_args=-DPS5WL_GPUD_HOST3D=' + ('1' if a.host3d else '0') +
                 ' -DPS5WL_GPUD_VTEST_TRACE=' + ('1' if a.vtest_trace else '0') +
                 ' -DPS5WL_GPUD_SUBMIT_PC_PROFILE=' + ('1' if a.submit_pc_profile else '0') +

@@ -6,7 +6,7 @@
  * event-loop thread (the VideoOut flip thread's stamp travels through the flip pipe); one `display-pipe ...` line family is
  * printed every 15 s by a loop timer.
  *
- * With the knob off every hook below is an empty macro and display_pipe.c is not compiled: nothing of this is in the binary.
+ * The legacy PDISP hooks compile away independently of sampled per-frame capture.
  *
  * Frame lifecycle (hooks in brackets):
  *   present request entry [ZC_PRESENT recv] -> frame event [FRAME_EVENT flip_ready | first, idle is inferred] -> output_frame
@@ -18,6 +18,63 @@
 
 #ifndef PS5WL_DISPLAY_PIPE
 #define PS5WL_DISPLAY_PIPE 0
+#endif
+
+#if PS5WL_PF
+#include <pthread.h>
+#include <pthread_np.h>
+#include <stdint.h>
+#include <time.h>
+#include "pf.h"
+
+enum {
+#define PF_KIND(name, value, fields) name = value,
+#include "pf_kinds_comp.h"
+#undef PF_KIND
+};
+
+/* Shared by the synchronous VideoOut frame signal and its dispatch-thread listener. */
+struct pcomp_frame_event {
+    uint64_t t;
+    unsigned reason;
+};
+extern struct pcomp_frame_event pcomp_frame_event;
+extern uint64_t (*pcomp_pf_gpu_clock)(uint64_t ticks);
+
+static inline uint64_t pcomp_pf_start(void) {
+    const uint64_t t = ps5pf_now_ns();
+    return ps5pf_on(t) ? t : 0;
+}
+static inline uint64_t pcomp_pf_timespec_ns(const struct timespec *ts) {
+    return (uint64_t)ts->tv_sec * UINT64_C(1000000000) + (uint64_t)ts->tv_nsec;
+}
+static inline uint64_t pcomp_pf_cpu(void) {
+    struct timespec ts;
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) ? UINT64_MAX : pcomp_pf_timespec_ns(&ts);
+}
+static inline uint64_t pcomp_pf_cpu_elapsed(uint64_t start) {
+    const uint64_t end = pcomp_pf_cpu();
+    return start <= end && end != UINT64_MAX ? end - start : UINT64_MAX;
+}
+static inline uint32_t pcomp_pf_tid(void) {
+    /* FreeBSD libthr reads the cached kernel TID from the current pthread. */
+    return (uint32_t)pthread_getthreadid_np();
+}
+#define PCOMP_START(var) const uint64_t var = pcomp_pf_start()
+#define PCOMP_AT(kind, stamp, a, b, c) do { \
+    const uint64_t pf_t = (stamp); \
+    if (pf_t && ps5pf_on(pf_t)) ps5pf_rec((kind), pcomp_pf_tid(), pf_t, pf_t, (a), (b), (c)); \
+} while (0)
+#define PCOMP_EVENT(kind, a, b, c) PCOMP_AT((kind), ps5pf_now_ns(), (a), (b), (c))
+#define PCOMP_END(kind, start, a, b, c) do { \
+    const uint64_t pf_t = (start); \
+    if (pf_t) ps5pf_rec((kind), pcomp_pf_tid(), pf_t, ps5pf_now_ns(), (a), (b), (c)); \
+} while (0)
+#else
+#define PCOMP_START(var) ((void)0)
+#define PCOMP_AT(kind, stamp, a, b, c) ((void)0)
+#define PCOMP_EVENT(kind, a, b, c) ((void)0)
+#define PCOMP_END(kind, start, a, b, c) ((void)0)
 #endif
 
 #if PS5WL_DISPLAY_PIPE

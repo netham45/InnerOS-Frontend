@@ -38,6 +38,8 @@ option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')
 option('profile', type: 'boolean', value: false,
   description: 'Opt-in PS5 native compositor frame/input latency diagnostics; compiled out by default')
+option('pf_capture', type: 'boolean', value: false,
+  description: 'Capture sampled per-frame PS5 timings (also enable PS5WL_PF=1 in dependency builds)')
 option('mesa_cache_stats', type: 'boolean', value: false,
   description: 'PS5 native compositor only: opt in to Mesa shader cache hit/miss diagnostics at cache destruction (not startup)')
 option('input_correlation', type: 'boolean', value: false,

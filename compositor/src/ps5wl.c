@@ -68,6 +68,9 @@
 #include "backend/ps5/zc_scanout.h"
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/display_pipe.h"
+#if PS5WL_PF
+#include <wlr/types/wlr_shm.h>
+#endif
 #include "backend/ps5/thread_priority.h"
 #include <drm_fourcc.h>
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -1480,6 +1483,110 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
 /* The render of a commit completed and the backend submitted its flip (backend.c render_ready, dispatch thread): the guest's
  * images that commit composed are free (`done`), then the frame callbacks go out. Before the render wait moved to a worker
  * thread both happened inside output_frame; the order is unchanged, the dispatch thread just no longer sleeps in between. */
+#if PS5WL_PF
+uint64_t (*pcomp_pf_gpu_clock)(uint64_t ticks);
+static void (*pcomp_radv_tag)(uint64_t commit_seq);
+
+static void pcomp_submit_begin(uint32_t commit_seq, uint64_t stamp[2]) {
+	stamp[0] = pcomp_pf_start();
+	if (stamp[0]) {
+		if (pcomp_radv_tag) pcomp_radv_tag(commit_seq);
+		stamp[1] = pcomp_pf_cpu();
+	}
+}
+
+static void pcomp_submit_end(uint32_t commit_seq, uint64_t point, const uint64_t stamp[2]) {
+	if (!stamp[0]) return;
+	const uint64_t end = ps5pf_now_ns();
+	const uint64_t cpu = pcomp_pf_cpu_elapsed(stamp[1]);
+	if (pcomp_radv_tag) pcomp_radv_tag(0);
+	ps5pf_rec(COMP_NATIVE_SUBMIT, pcomp_pf_tid(), stamp[0], end, commit_seq, point, cpu);
+}
+
+static void pcomp_radv_init(void) {
+	void (*set_default_sink)(ps5pf_rec_fn) =
+		(void (*)(ps5pf_rec_fn))ps5wl_vulkan_symbol("ps5wl_radv_pf_set_sink");
+	if (set_default_sink) set_default_sink(ps5pf_rec);
+	void (*set_sink)(ps5pf_rec_fn) =
+		(void (*)(ps5pf_rec_fn))ps5wl_vulkan_symbol("ps5wl_radv_pf_set_comp_sink");
+	if (set_sink) set_sink(ps5pf_rec_comp);
+	pcomp_radv_tag = (void (*)(uint64_t))ps5wl_vulkan_symbol("ps5wl_radv_pf_set_tag");
+	pcomp_pf_gpu_clock = (uint64_t (*)(uint64_t))
+		ps5wl_vulkan_symbol("ps5wl_radv_pf_gpu_to_mono_ns");
+}
+
+#ifdef PS5WL_GUEST_WINDOW
+/* SHM carries no img_seq: join to the core present by its surface and
+ * wl_surface.frame callback object IDs, as sent on the wire. */
+static struct tinywl_server *pcomp_shm_server;
+
+static uint64_t pcomp_shm_begin(struct wlr_surface *surface) {
+	const uint64_t t = pcomp_pf_start();
+	if (!t || pcomp_shm_server->session == NULL) return 0;
+	struct wlr_xdg_toplevel *toplevel = wlr_xdg_toplevel_try_from_wlr_surface(surface);
+	return toplevel && toplevel->app_id && pcomp_shm_server->core_app_id &&
+		strcmp(toplevel->app_id, pcomp_shm_server->core_app_id) == 0 ? t : 0;
+}
+
+static void pcomp_shm_recv(struct wlr_surface *surface, const struct wlr_surface_state *state,
+		struct wl_resource *buffer, uint64_t t) {
+	const uint64_t key = wlr_shm_pf_buffer_key(buffer);
+	const uint32_t callback = wlr_surface_pf_callback(state);
+	if (!key || !callback) return;
+	const uint32_t id = wl_resource_get_id(surface->resource);
+	ps5pf_rec(COMP_SHM_RECV, pcomp_pf_tid(), t, t, id, callback, state->seq);
+	ps5pf_rec(COMP_SHM_BUFFER, pcomp_pf_tid(), t, t, id, callback, key);
+}
+
+static void pcomp_shm_upload(struct wlr_surface *surface, uint32_t callback,
+		uint32_t seq, uint64_t t) {
+	PCOMP_END(COMP_SHM_UPLOAD, t, wl_resource_get_id(surface->resource), callback, seq);
+}
+
+static void pcomp_shm_done(struct wlr_surface *surface, uint32_t callback) {
+	const uint64_t t = pcomp_shm_begin(surface);
+	PCOMP_AT(COMP_SHM_DONE, t, wl_resource_get_id(surface->resource), callback, 0);
+}
+
+static uint64_t pcomp_shm_map_begin(struct wl_client *client) {
+	const uint64_t t = pcomp_pf_start();
+	if (!t || pcomp_shm_server->session == NULL) return 0;
+	struct tinywl_toplevel *guest = guest_core_toplevel(pcomp_shm_server);
+	return guest && wl_resource_get_client(guest->xdg_toplevel->base->surface->resource) == client ? t : 0;
+}
+
+static void pcomp_shm_map_end(uint64_t t, uint32_t pool, uint32_t bytes, bool ok) {
+	PCOMP_END(COMP_SHM_MAP, t, pool, bytes, ok);
+}
+
+static void pcomp_shm_init(struct tinywl_server *server) {
+	static const struct wlr_surface_pf_hooks hooks = {
+		.begin = pcomp_shm_begin, .recv = pcomp_shm_recv,
+		.upload = pcomp_shm_upload, .done = pcomp_shm_done,
+	};
+	pcomp_shm_server = server;
+	wlr_surface_pf_set_hooks(&hooks);
+	wlr_shm_pf_set_hooks(pcomp_shm_map_begin, pcomp_shm_map_end);
+}
+
+static void pcomp_shm_bind(struct tinywl_server *server, uint32_t commit_seq) {
+	const uint64_t t = pcomp_pf_start();
+	if (!t || server->session == NULL) return;
+	struct tinywl_toplevel *guest = guest_core_toplevel(server);
+	if (!guest || !guest->scene_tree->node.enabled) return;
+	struct wlr_surface *surface = guest->xdg_toplevel->base->surface;
+	const struct wlr_surface_state *state = &surface->current;
+	if (!wlr_surface_state_has_buffer(state)) return;
+	/* wlroots prepends applied callbacks: the head belongs to the latest
+	 * core frame, while older pending callbacks can still get done. */
+	const uint32_t callback = wlr_surface_pf_callback(state);
+	if (callback)
+		ps5pf_rec(COMP_SHM_BIND, pcomp_pf_tid(), t, t,
+			commit_seq, wl_resource_get_id(surface->resource), callback);
+}
+#endif
+#endif
+
 static void server_render_done(void *data, uint32_t commit_seq) {
 	struct tinywl_server *server = data;
 	if (server->zc_scanout != NULL)
@@ -1496,6 +1603,7 @@ static void server_render_done(void *data, uint32_t commit_seq) {
 		if (scene_output != NULL)
 			wlr_scene_output_send_frame_done(scene_output, &now);
 		PDISP_FRAME_CALLBACKS(commit_seq);
+		PCOMP_EVENT(COMP_CALLBACKS, commit_seq, 0, 0);
 	}
 }
 #endif
@@ -1504,6 +1612,10 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #ifdef PS5WL_PS5
 	struct ps5_safety_marker marker = ps5_safety_marker_enter("output_frame");
 	PDISP_OUTPUT_FRAME_BEGIN();
+#if PS5WL_PF
+	const struct pcomp_frame_event frame_event = pcomp_frame_event.t ? pcomp_frame_event :
+		(struct pcomp_frame_event){pcomp_pf_start(), 1};
+#endif
 #endif
 	/* This function is called every time an output is ready to display a frame,
 	 * generally at the output's refresh rate (e.g. 60Hz). */
@@ -1526,15 +1638,54 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	/* Same build/commit sequence as wlr_scene_output_commit, but retain the
 	 * failing phase for bounded console diagnostics. */
 	bool built = true, committed = true;
+#if PS5WL_PF
+	const uint32_t commit_seq = output->wlr_output->commit_seq + 1;
+#endif
 	if (wlr_scene_output_needs_frame(scene_output)) {
 		struct wlr_output_state state;
 		wlr_output_state_init(&state);
+#if PS5WL_PF
+		PCOMP_AT(COMP_FRAME_EVENT, frame_event.t, commit_seq, frame_event.reason, 0);
+		PCOMP_START(pf_build);
+		const bool vk = pf_build && wlr_renderer_is_vk(output->server->renderer);
+		if (vk) wlr_vk_renderer_pf_frame(output->server->renderer, commit_seq);
+		const uint64_t cpu_start = (pf_build || PS5WL_DISPLAY_PIPE) ? pcomp_pf_cpu() : 0;
+#if PS5WL_DISPLAY_PIPE
+		pdisp_render_start_at(pf_build ? pf_build : pdisp_now(),
+			cpu_start == UINT64_MAX ? 0 : cpu_start);
+#endif
+#else
 		PDISP_RENDER_START();
+#endif
 		built = wlr_scene_output_build_state(scene_output, &state, NULL);
+#if PS5WL_PF
+		if (pf_build || PS5WL_DISPLAY_PIPE) {
+			const uint64_t end = ps5pf_now_ns();
+			const uint64_t cpu_end = pcomp_pf_cpu();
+#if PS5WL_DISPLAY_PIPE
+			pdisp_render_end_at(end ? end : pdisp_now(),
+				cpu_end == UINT64_MAX ? 0 : cpu_end);
+#endif
+			if (vk) wlr_vk_renderer_pf_frame(output->server->renderer, 0);
+			if (pf_build) {
+				const uint64_t cpu = cpu_start <= cpu_end && cpu_end != UINT64_MAX ?
+					cpu_end - cpu_start : UINT64_MAX;
+				ps5pf_rec(COMP_SCENE_BUILD, pcomp_pf_tid(), pf_build, end, commit_seq, cpu, built);
+			}
+		}
+#else
 		PDISP_RENDER_END();
+#endif
 		committed = built && wlr_output_commit_state(output->wlr_output, &state);
+#if PS5WL_PF && defined(PS5WL_GUEST_WINDOW)
+		if (committed && (state.committed & WLR_OUTPUT_STATE_BUFFER))
+			pcomp_shm_bind(output->server, commit_seq);
+#endif
 		wlr_output_state_finish(&state);
 	}
+#if PS5WL_PF
+	else PCOMP_AT(COMP_FRAME_EVENT, frame_event.t, 0, frame_event.reason, 0);
+#endif
 	if (!committed && wlr_renderer_is_vk(output->server->renderer)) {
 		/* A failed host-memory submit may still be in flight. Do not release
 		 * renderer imports or direct mappings on the normal teardown path. */
@@ -2294,7 +2445,7 @@ refuse:
 #endif
 
 #ifdef PS5WL_PS5
-void ps5wl_native_cpu_start(void);
+#include "backend/ps5/native_cpu.h"
 #endif
 
 static int compositor_main(int argc, char *argv[]) {
@@ -2306,6 +2457,9 @@ static int compositor_main(int argc, char *argv[]) {
 	(void)mkdir(PS5WL_DATA_ROOT "/log", 0755);
 	const int flight_rc = ps5log_flight_start(PS5WL_DATA_ROOT "/log/flight.bin", 0);
 	const int flight_errno = errno;
+#if PS5WL_PF
+	ps5pf_init("comp");
+#endif
 	ps5wl_native_cpu_start();
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
 	if (flight_rc)
@@ -2584,6 +2738,15 @@ static int compositor_main(int argc, char *argv[]) {
 	if (gpu_renderer) ps5_fault_modules(ps5wl_vulkan_library());
 #endif
 
+#if defined(PS5WL_PS5) && PS5WL_PF
+	if (gpu_renderer) {
+		pcomp_radv_init();
+		wlr_vk_renderer_pf_init(server.renderer, pcomp_submit_begin, pcomp_submit_end);
+	}
+#ifdef PS5WL_GUEST_WINDOW
+	pcomp_shm_init(&server);
+#endif
+#endif
 	wlr_renderer_init_wl_display(server.renderer, server.wl_display);
 #ifdef PS5WL_PS5
 	ps5_backend_set_render(server.backend, server.renderer, server_render_done, &server);

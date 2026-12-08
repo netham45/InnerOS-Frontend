@@ -86,6 +86,10 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #include "ps5wl_donate.h"
 #endif
 
+#if PS5WL_PF
+#include "ps5log.h"
+#endif
+
 #define CORE_ARG_MAGIC 0x3145524f434c4b4cULL    /* "LKLCORE1" */
 #define STAGE_CONTROL 5u
 #define STAGE_FLAG_ATTACH 0x80u                 /* rdx = stage | MiB << 8 | flags << 20 (Ps5Core ps5_abi.h) */
@@ -803,6 +807,92 @@ static bool ledger_end_byte(unsigned char byte, unsigned *matched) {
 /* The ring cursor, the guest text splitter and the SIGBUS matcher are shared by the diagnostics worker and the
  * HALT drain (ps5wl_session_halt_drain): one drain at a time. */
 static pthread_mutex_t guest_log_ring_lock = PTHREAD_MUTEX_INITIALIZER;
+#if PS5WL_PF
+/* LOG_READ flattens whole ring slots into a byte stream. Keep the partial
+ * line across reads; split PF out before the guest-console rate limiter.
+ * The PF reader has its own cursor so a blocked diagnostic cannot hold it up. */
+struct core_log_split {
+	char line[961]; /* at most 960 wire bytes of text, plus LF or NUL */
+	size_t used;
+	bool clipped;
+};
+static struct core_log_split core_text_split;
+static lkl_u64 core_pf_cursor;
+static pthread_t core_pf_thread;
+static atomic_bool core_pf_stop;
+
+static void core_log_split_feed(struct core_log_split *split, const char *p,
+		size_t n, bool pf_only) {
+	while (n) {
+		const char *end = memchr(p, '\n', n);
+		size_t len = end ? (size_t)(end - p) : n;
+		size_t room = sizeof(split->line) - 1 - split->used;
+		size_t keep = len < room ? len : room;
+		memcpy(split->line + split->used, p, keep);
+		split->used += keep;
+		split->clipped |= keep < len;
+		if (!end)
+			break;
+		bool pf = (split->used >= sizeof("pf core ") - 1 &&
+			!memcmp(split->line, "pf core ", sizeof("pf core ") - 1)) ||
+			(split->used >= sizeof("pfb core ") - 1 &&
+			!memcmp(split->line, "pfb core ", sizeof("pfb core ") - 1));
+		if (pf_only && pf) {
+			if (split->clipped) {
+				ps5log("pf transport: oversized core line");
+			} else {
+				split->line[split->used] = '\0';
+				ps5log("%s", split->line);
+			}
+		} else if (!pf_only && !pf) {
+			split->line[split->used] = '\n';
+			guest_text_feed(0, split->line, split->used + 1);
+		}
+		split->used = 0;
+		split->clipped = false;
+		p += len + 1;
+		n -= len + 1;
+	}
+}
+
+static void core_pf_drain(struct core_log_split *split) {
+	for (unsigned batch = 0; batch < 16; batch++) {
+		char buf[16384];
+		struct lkl_ctl_log_read_args a = {
+			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf),
+			.cursor = core_pf_cursor,
+		};
+		pthread_mutex_lock(&guest_log_ring_lock);
+		int rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &a);
+		pthread_mutex_unlock(&guest_log_ring_lock);
+		if (rc || a.out_len > sizeof(buf))
+			break;
+		core_pf_cursor = a.cursor;
+		if (a.out_lost_bytes) {
+			ps5log("pf transport: core ring lost %u bytes", a.out_lost_bytes);
+			split->used = 0;
+			split->clipped = false;
+		}
+		core_log_split_feed(split, buf, a.out_len, true);
+		if (a.out_len < sizeof(buf) - 511)
+			break;
+	}
+}
+
+static void *core_pf_follow(void *unused) {
+	(void)unused;
+	struct core_log_split split = {0};
+	const struct timespec interval = { .tv_nsec = 50000000 };
+	while (!atomic_load_explicit(&core_pf_stop, memory_order_acquire)) {
+		if (ps5wl_session_log_ready())
+			core_pf_drain(&split);
+		nanosleep(&interval, NULL);
+	}
+	if (ps5wl_session_log_ready())
+		core_pf_drain(&split);
+	return NULL;
+}
+#endif
 char ps5wl_boot_error[512];
 
 static bool boot_log_begin(lkl_u64 *cursor) {
@@ -889,6 +979,12 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 		guest_log_cursor = a.cursor;
 		if (a.out_lost_bytes)
 			wlr_log(WLR_ERROR, "guest-console: %u ring bytes overwritten", a.out_lost_bytes);
+#if PS5WL_PF
+		if (a.out_lost_bytes) {
+			core_text_split.used = 0;
+			core_text_split.clipped = false;
+		}
+#endif
 		if (a.out_len == 0) {
 			guest_text_idle();
 			break;
@@ -896,7 +992,11 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 		ps5_safety_guest_printk();
 		/* wlroots forwards this directly to ps5log; do not queue ledger
 		 * records behind ordinary, potentially blocking guest snapshots. */
+#if PS5WL_PF
+		core_log_split_feed(&core_text_split, buf, a.out_len, false);
+#else
 		guest_text_feed(0, buf, a.out_len);
+#endif
 		if (ledger_match)
 			for (unsigned i = 0; i < a.out_len; i++)
 				if (ledger_end_byte((unsigned char)buf[i], ledger_match))
@@ -1793,6 +1893,19 @@ int ps5wl_session_diag_start(struct wl_event_loop *loop) {
 		errno = rc;
 		goto fail;
 	}
+#if PS5WL_PF
+	atomic_store_explicit(&core_pf_stop, false, memory_order_release);
+	rc = pthread_create(&core_pf_thread, NULL, core_pf_follow, NULL);
+	if (rc) {
+		pthread_mutex_lock(&guest_diag.mutex);
+		guest_diag.stop = true;
+		pthread_cond_signal(&guest_diag.ready);
+		pthread_mutex_unlock(&guest_diag.mutex);
+		pthread_join(guest_diag.thread, NULL);
+		errno = rc;
+		goto fail;
+	}
+#endif
 	guest_diag.running = true;
 	pthread_mutex_lock(&guest_diag.mutex);
 	while (!guest_diag.initial_sample_complete)
@@ -1929,6 +2042,11 @@ int ps5wl_session_diag_stop(void) {
 	pthread_mutex_unlock(&guest_diag.mutex);
 	int rc = pthread_join(guest_diag.thread, NULL);
 	if (rc) return -rc; /* do not DETACH while guest diagnostics still run */
+#if PS5WL_PF
+	atomic_store_explicit(&core_pf_stop, true, memory_order_release);
+	rc = pthread_join(core_pf_thread, NULL);
+	if (rc) return -rc;
+#endif
 	pthread_mutex_lock(&guest_diag.mutex);
 	guest_diag.running = false;
 	wlr_log(WLR_INFO, "guest-console: diagnostics worker stopped skipped_ticks=%u",
@@ -2006,6 +2124,22 @@ static int ps5_attach(void *ctx) {
 		(void)ml_detach();      /* the core did not take the vector: the library's own attachment goes */
 		return -EIO;
 	}
+#if PS5WL_PF
+	/* Start at this attach, not at any previous run still in the ring.
+	 * The cursor becomes visible to the PF worker with core_log_ready. */
+	char tail[512];
+	struct lkl_ctl_log_read_args log = {
+		.size = sizeof(log), .buf = tail, .buf_len = sizeof(tail),
+		.cursor = UINT64_MAX,
+	};
+	pthread_mutex_lock(&guest_log_ring_lock);
+	int log_rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &log);
+	core_pf_cursor = log_rc ? 0 : log.cursor;
+	core_text_split = (struct core_log_split){0};
+	pthread_mutex_unlock(&guest_log_ring_lock);
+	if (log_rc)
+		ps5log("pf transport: could not position core cursor rc=%d", log_rc);
+#endif
 	atomic_store_explicit(&core_log_ready, true, memory_order_release);
 	wlr_log(WLR_INFO, "session: core attached; RAM donation is next");
 	return 0;

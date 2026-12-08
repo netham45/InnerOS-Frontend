@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -123,6 +124,9 @@ def main():
     parser.add_argument('--profile-dso-alloc', action='store_true',
                         help='PS5 RADV/Zink only: isolated Mesa DSO allocation-site (census) build, beside a -Dalloc_census=true compositor')
     args = parser.parse_args()
+    pf_capture = os.environ.get('PS5WL_PF', '0')
+    if pf_capture not in ('0', '1'):
+        parser.error('PS5WL_PF must be 0 or 1')
     if args.profile_dso_alloc and (args.target != 'ps5' or args.driver != 'radv'):
         parser.error('--profile-dso-alloc requires ps5 --driver=radv')
     if os.environ.get('PS5WL_BUILD_ENV') != '1':
@@ -136,6 +140,8 @@ def main():
         options_scanout = '-DPS5WL_PS5_SCANOUT=1'
         if os.environ.get('PS5WL_GPU_TIMELINE') == '1':
             options_scanout += ' -DPS5WL_GPU_TIMELINE=1'
+        if pf_capture == '1':
+            options_scanout += ' -DPS5WL_PF=1 -I' + shlex.quote(str(ROOT / 'common/ps5log'))
     else:
         options_scanout = None
     if args.target == 'prepare':
@@ -269,6 +275,11 @@ def main():
                        'ps5wl_radv_direct_reap'} - exports
             if missing:
                 raise RuntimeError(f'{vulkan}: missing Direct Venus functions: {sorted(missing)}')
+            if pf_capture == '1':
+                missing = {'ps5wl_radv_pf_set_sink', 'ps5wl_radv_pf_set_comp_sink',
+                           'ps5wl_radv_pf_drain'} - exports
+                if missing:
+                    raise RuntimeError(f'{vulkan}: missing PF functions: {sorted(missing)}')
 
             # The console-proven lavapipe ICD also defines SDK public
             # dl*/mmap wrappers with weak private hooks. They work because

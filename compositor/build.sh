@@ -123,6 +123,9 @@ if [[ $MODE == ps5 ]]; then
     [[ ${PS5WL_PROFILE:-0} == 0 || ${PS5WL_PROFILE:-0} == 1 ]] ||
         { echo 'PS5WL_PROFILE must be 0 or 1' >&2; exit 2; }
     args+=("-Dprofile=$([[ ${PS5WL_PROFILE:-0} == 1 ]] && echo true || echo false)")
+    [[ ${PS5WL_PF:-0} == 0 || ${PS5WL_PF:-0} == 1 ]] ||
+        { echo 'PS5WL_PF must be 0 or 1' >&2; exit 2; }
+    args+=("-Dpf_capture=$([[ ${PS5WL_PF:-0} == 1 ]] && echo true || echo false)")
     [[ ${PS5WL_MESA_CACHE_STATS:-false} == false || ${PS5WL_MESA_CACHE_STATS:-false} == true ]] ||
         { echo 'PS5WL_MESA_CACHE_STATS must be false or true' >&2; exit 2; }
     args+=("-Dmesa_cache_stats=${PS5WL_MESA_CACHE_STATS:-false}")

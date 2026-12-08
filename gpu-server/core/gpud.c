@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <stdatomic.h>
 #include "../vtest/vtest.h"
+#include "../vtest/gpud_dispatch_trace.h"
 #include "../render/render.h"
 #include <stdarg.h>
 #include <stdbool.h>
@@ -44,6 +45,10 @@ extern void ps5_safety_grace(unsigned ms) __attribute__((weak));
 int sceKernelAvailableFlexibleMemorySize(size_t *available);
 #endif
 
+#if PS5WL_PF
+void virgl_pf_set_sink(ps5pf_rec_fn sink);
+#endif
+
 /* Only the stock render control socket needs process-wide request/reply framing. */
 static pthread_mutex_t control_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Watchdog snapshot of the control-channel owner. Never held across I/O. */
@@ -60,7 +65,7 @@ static uint64_t core_now_ms(void)
 }
 static void control_acquire(const char *what)
 {
-    pthread_mutex_lock(&control_lock);
+    GPUD_PF_LOCK(&control_lock, GPUD_LOCK_CONTROL, 0);
     const uint64_t now = core_now_ms();
     pthread_mutex_lock(&lock_owner_mu);
     lock_owner_thread = pthread_self();
@@ -74,7 +79,7 @@ static void control_release(void)
     pthread_mutex_lock(&lock_owner_mu);
     lock_owned = false;
     pthread_mutex_unlock(&lock_owner_mu);
-    pthread_mutex_unlock(&control_lock);
+    GPUD_PF_UNLOCK(&control_lock, GPUD_LOCK_CONTROL);
 }
 bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what)
 {
@@ -101,10 +106,20 @@ struct resource {
     void *linear_map_hold;
     struct resource *next;
 };
-struct fence { uint32_t ring, seqno; uint64_t id; struct fence *next; };
+struct fence {
+    uint32_t ring, seqno;
+    uint64_t id;
+    struct fence *next;
+#if PS5WL_PF
+    uint64_t pf_enqueued;
+#endif
+};
 struct context {
     uint32_t id;
     int sock, wake_r, stop_w, stop_r;
+#if PS5WL_PF
+    uint64_t pf_send_ordinal; /* Serialized by io_lock after INIT. */
+#endif
     pthread_mutex_t io_lock; /* This context's protocol stream and resource list. */
     pthread_mutex_t fence_lock; /* Timeline queue and callback registration. */
     atomic_uint *timeline;
@@ -294,6 +309,33 @@ static bool sock_recv(int fd, void *data, size_t size, int *out_fd)
     return ok;
 }
 
+#if PS5WL_PF
+static bool context_send(struct context *c, const void *data, size_t size,
+                         uint32_t op, const int *fds, unsigned count,
+                         const void *tail, size_t tail_bytes)
+{
+    GPUD_PF_START(at);
+    const bool sent = sock_send(c->sock, data, size, fds, count);
+    if (sent) ++c->pf_send_ordinal;
+    const bool ok = sent && (!tail_bytes || sock_send(c->sock, tail, tail_bytes, NULL, 0));
+    if (sent && at) {
+        GPUD_PF_END(GPUD_CONTEXT_SEND, at, c->id, op, c->pf_send_ordinal);
+        const uint64_t request = gpud_pf_request();
+        if (request)
+            GPUD_PF_MARK(GPUD_CONTEXT_LINK, at, c->id, c->pf_send_ordinal, request);
+    }
+    return ok;
+}
+#define CONTEXT_SEND(c, req, fds, count) \
+    context_send(c, &(req), sizeof(req), (req).header.op, fds, count, NULL, 0)
+#define CONTEXT_SUBMIT(c, req, tail, tail_bytes) \
+    context_send(c, &(req), sizeof(req), (req).header.op, NULL, 0, tail, tail_bytes)
+#else
+#define CONTEXT_SEND(c, req, fds, count) sock_send((c)->sock, &(req), sizeof(req), fds, count)
+#define CONTEXT_SUBMIT(c, req, tail, tail_bytes) \
+    (CONTEXT_SEND(c, req, NULL, 0) && (!(tail_bytes) || sock_send((c)->sock, tail, tail_bytes, NULL, 0)))
+#endif
+
 size_t gpud_core_capset(void *data) { return vkr_get_capset(data, 0); }
 
 /* ---- fence retirement: one thread per context ---- */
@@ -308,18 +350,27 @@ static void retire_one(struct context *c, struct fence *f)
         if (ready < 0 || wait[1].revents) return;
     }
 #endif
-    pthread_mutex_lock(&c->fence_lock);
+    GPUD_PF_LOCK(&c->fence_lock, GPUD_LOCK_FENCE, c->id);
     gpud_retire_fn fn = c->retire;
     void *opaque = c->opaque;
-    pthread_mutex_unlock(&c->fence_lock);
-    if (fn) fn(opaque, f->ring, f->id);
+    GPUD_PF_UNLOCK(&c->fence_lock, GPUD_LOCK_FENCE);
+    if (fn) {
+        GPUD_PF_START(at);
+        fn(opaque, f->ring, f->id);
+        GPUD_PF_END(GPUD_FENCE_RETIRE, at, c->id, gpud_pf_pair(f->ring, f->seqno), f->id);
+#if PS5WL_PF
+        if (f->pf_enqueued && !gpud_pf_same_window(f->pf_enqueued, at))
+            GPUD_PF_END(GPUD_FENCE_LATENCY, f->pf_enqueued, c->id,
+                        gpud_pf_pair(f->ring, f->seqno), f->id);
+#endif
+    }
 }
 /* A closed render socket isn't proof that any unreported point executed. */
 static void retire_ready(struct context *c)
 {
     for (;;) {
         struct fence *f, **p;
-        pthread_mutex_lock(&c->fence_lock);
+        GPUD_PF_LOCK(&c->fence_lock, GPUD_LOCK_FENCE, c->id);
         for (p = &c->fences; (f = *p); p = &f->next) {
             if ((uint32_t)(atomic_load(&c->timeline[f->ring]) - f->seqno) < INT32_MAX) {
                 *p = f->next;
@@ -327,7 +378,7 @@ static void retire_ready(struct context *c)
                 break;
             }
         }
-        pthread_mutex_unlock(&c->fence_lock);
+        GPUD_PF_UNLOCK(&c->fence_lock, GPUD_LOCK_FENCE);
         if (!f) return;
         retire_one(c, f);
         free(f);
@@ -336,6 +387,9 @@ static void retire_ready(struct context *c)
 static void *fence_thread(void *arg)
 {
     struct context *c = arg;
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
     for (;;) {
         /* The context socket carries CREATE_RESOURCE replies (read by gpud_core_blob): watch it for hang-up only, never read it here. */
         struct pollfd fds[3] = { { c->wake_r, POLLIN, 0 }, { c->sock, 0, 0 }, { c->stop_r, POLLIN, 0 } };
@@ -343,11 +397,33 @@ static void *fence_thread(void *arg)
         if (rc < 0 && errno == EINTR) continue;
         if (rc >= 0 && fds[2].revents) return NULL;
         if (rc < 0) break;
+        GPUD_PF_START(wake);
+#if PS5WL_PF
+        const uint64_t cpu_start = wake ? venus_thread_cpu_ns() : 0;
+        uint64_t drained = 0;
+#endif
         if (fds[0].revents & POLLIN) {
             char drain[64];
+#if PS5WL_PF
+            ssize_t n;
+            while ((n = read(c->wake_r, drain, sizeof(drain))) > 0) drained += n;
+#else
             while (read(c->wake_r, drain, sizeof(drain)) > 0) {}
+#endif
         }
+        GPUD_PF_END(GPUD_FENCE_WAKE, wake, c->id,
+                    gpud_pf_pair(fds[0].revents, fds[1].revents), drained);
         retire_ready(c);
+#if PS5WL_PF
+        if (cpu_start) {
+            const uint64_t end = ps5pf_now_ns();
+            if (gpud_pf_same_window(wake, end)) {
+                const uint64_t cpu_end = venus_thread_cpu_ns();
+                if (cpu_end >= cpu_start)
+                    ps5pf_rec(GPUD_FENCE_CPU, gpud_pf_current_tid(), wake, end, c->id, cpu_start, cpu_end);
+            }
+        }
+#endif
         if (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) break;
     }
     if (!atomic_load(&stopping) && !atomic_load(&c->closing))
@@ -365,6 +441,9 @@ static void *fence_thread(void *arg)
 static void *server_main(void *arg)
 {
     const int fd = (int)(intptr_t)arg;
+#if PS5WL_PF
+    gpud_pf_thread_start();
+#endif
     const bool ok = ps5wl_render_server_run(fd);
     gpud_note("venus render server ended ok=%d", ok);
     pthread_mutex_lock(&server_done_lock);
@@ -514,7 +593,7 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
         .shmem_size = timeline_bytes,
     };
     const int init_fds[2] = { shm, wake[1] };
-    if (!sock_send(c->sock, &init, sizeof(init), init_fds, 2)) goto fail;
+    if (!CONTEXT_SEND(c, init, init_fds, 2)) goto fail;
     close(shm); shm = -1;
     close(wake[1]); wake[1] = -1;                       /* the server holds the write end */
     c->retire = fn;
@@ -609,22 +688,22 @@ void gpud_core_context_destroy(uint32_t id)
 /* Pin before taking the socket lane. No lock nesting between it and lookup. */
 static struct context *context_acquire(uint32_t id)
 {
-    pthread_mutex_lock(&registry_lock);
+    GPUD_PF_LOCK(&registry_lock, GPUD_LOCK_REGISTRY, id);
     struct context *c = contexts;
     while (c && c->id != id) c = c->next;
     if (c) c->users++;
-    pthread_mutex_unlock(&registry_lock);
-    if (c) pthread_mutex_lock(&c->io_lock);
+    GPUD_PF_UNLOCK(&registry_lock, GPUD_LOCK_REGISTRY);
+    if (c) GPUD_PF_LOCK(&c->io_lock, GPUD_LOCK_IO, id);
     return c;
 }
 
 static void context_release(struct context *c)
 {
     if (!c) return;
-    pthread_mutex_unlock(&c->io_lock);
-    pthread_mutex_lock(&registry_lock);
+    GPUD_PF_UNLOCK(&c->io_lock, GPUD_LOCK_IO);
+    GPUD_PF_LOCK(&registry_lock, GPUD_LOCK_REGISTRY, c->id);
     if (!--c->users && atomic_load(&c->closing)) pthread_cond_broadcast(&registry_idle);
-    pthread_mutex_unlock(&registry_lock);
+    GPUD_PF_UNLOCK(&registry_lock, GPUD_LOCK_REGISTRY);
 }
 
 static bool context_live(struct context *c)
@@ -646,8 +725,7 @@ bool gpud_core_submit(uint32_t ctx, void *data, uint32_t size)
         struct render_context_op_submit_cmd_request req = { .header.op = RENDER_CONTEXT_OP_SUBMIT_CMD, .size = size };
         const size_t inlined = size < sizeof(req.cmd) ? size : sizeof(req.cmd);
         memcpy(req.cmd, data, inlined);
-        ok = sock_send(c->sock, &req, sizeof(req), NULL, 0) &&
-             (size <= inlined || sock_send(c->sock, (const char *)data + inlined, size - inlined, NULL, 0));
+        ok = CONTEXT_SUBMIT(c, req, (const char *)data + inlined, size - inlined);
         if (!ok) context_disconnect(c);
     }
     context_release(c);
@@ -665,16 +743,21 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
             const struct render_context_op_submit_fence_request req = {
                 .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE, .flags = flags, .ring_index = ring, .seqno = f->seqno,
             };
-            pthread_mutex_lock(&c->fence_lock);
+            GPUD_PF_START(at);
+#if PS5WL_PF
+            f->pf_enqueued = at;
+#endif
+            GPUD_PF_LOCK(&c->fence_lock, GPUD_LOCK_FENCE, ctx);
             bool queued = context_live(c);
             if (queued) {
                 *c->fences_tail = f; c->fences_tail = &f->next;
             }
-            pthread_mutex_unlock(&c->fence_lock);
+            GPUD_PF_UNLOCK(&c->fence_lock, GPUD_LOCK_FENCE);
             if (!queued) {
                 free(f);
             } else {
-                ok = sock_send(c->sock, &req, sizeof(req), NULL, 0);
+                ok = CONTEXT_SEND(c, req, NULL, 0);
+                GPUD_PF_END(GPUD_FENCE_SEND, at, ctx, gpud_pf_pair(ring, req.seqno), fence);
                 if (!ok) context_disconnect(c);
                 else if (!atomic_exchange(&first_fence, true))
                     gpud_note("venus first fence ctx=%u ring=%u", ctx, ring);
@@ -786,6 +869,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
     /* flags: MAPPABLE | SHAREABLE | CROSS_DEVICE */
     *out = (struct gpud_blob){ .fd = -1 };
     if (!res || !size || size > UINT64_MAX - 16383 || (flags & ~7u)) return false;
+    GPUD_PF_START(pf_blob_start);
     const uint64_t backing_size = gpud_blob_fd_span(size);
     const char *failure = "missing-context/duplicate-resource/stopping";
     int fd = -1;
@@ -810,12 +894,14 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
     uint64_t next = venus_tick();
     phases[VENUS_BLOB_PREP] = next - phase_start;
     phase_start = next;
-    const bool sent = sock_send(c->sock, &req, sizeof(req), NULL, 0);
+    const bool sent = CONTEXT_SEND(c, req, NULL, 0);
     next = venus_tick();
     phases[VENUS_BLOB_CREATE_OR_SEND] = next - phase_start;
     phase_start = next;
+    GPUD_PF_START(pf_recv_start);
     const bool received = sent && sock_recv(c->sock, &reply, sizeof(reply), &fd);
     next = venus_tick();
+    GPUD_PF_END(GPUD_CORE_BLOB_RECV, pf_recv_start, ctx, res, received);
     if (sent) phases[VENUS_BLOB_RECV_OR_REPLY] = next - phase_start;
     phase_start = next;
     if (!received) {
@@ -830,7 +916,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         failure = "renderer-fd-type";
         close(fd); fd = -1;
         const struct render_context_op_destroy_resource_request del = { .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE, .res_id = res };
-        (void)sock_send(c->sock, &del, sizeof(del), NULL, 0);
+        (void)CONTEXT_SEND(c, del, NULL, 0);
     } else {
         ok = true;
         out->fd = fd;
@@ -842,7 +928,10 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         entry->backing_bytes = backing_size;
         if (fd >= 0 && (flags & 2u)) {
             const void *address;
+            GPUD_PF_START(pf_map_start);
             entry->linear_map_hold = gpud_shared_map_retain(fd, backing_size, &address);
+            GPUD_PF_END(GPUD_BLOB_MAP, pf_map_start, gpud_pf_request(),
+                        gpud_pf_pair(res, entry->linear_map_hold != NULL), backing_size);
         }
         atomic_fetch_add_explicit(&venus_backing[entry->direct], backing_size, memory_order_relaxed);
         entry->next = c->resources; c->resources = entry;
@@ -852,6 +941,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
 out:
     context_release(c);
     const uint64_t end = venus_tick();
+    GPUD_PF_END(GPUD_BLOB_CREATE, pf_blob_start, gpud_pf_request(), gpud_pf_pair(res, ok), size);
     if (phases[VENUS_BLOB_CREATE_OR_SEND])
         phases[VENUS_BLOB_REGISTER] = end - phase_start;
     else
@@ -880,7 +970,7 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     const struct render_context_op_import_resource_request req = {
         .header.op = RENDER_CONTEXT_OP_IMPORT_RESOURCE, .res_id = res, .fd_type = VIRGL_RESOURCE_FD_SHM, .size = size,
     };
-    if (!sock_send(c->sock, &req, sizeof(req), &fd, 1)) {
+    if (!CONTEXT_SEND(c, req, &fd, 1)) {
         free(entry);
         context_disconnect(c);
         error = EINVAL;
@@ -905,7 +995,7 @@ bool gpud_core_unref(uint32_t ctx, uint32_t res)
     if (entry) *p = entry->next;
     if (entry && context_live(c)) {
         const struct render_context_op_destroy_resource_request req = { .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE, .res_id = res };
-        if (!sock_send(c->sock, &req, sizeof(req), NULL, 0)) context_disconnect(c);
+        if (!CONTEXT_SEND(c, req, NULL, 0)) context_disconnect(c);
     }
     const bool found = entry != NULL;
     drop_resource(entry);
@@ -959,6 +1049,14 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
 #endif
     /* The stock vkr dlopens "libvulkan.so.1": load the PS5 library first so that name resolves to it. */
     if (!ps5wl_vulkan_library()) return -ENODEV;
+#if PS5WL_PF
+    gpud_pf_initialize();
+    ps5pf_init("gpud");
+    gpud_pf_thread_start();
+    virgl_pf_set_sink(ps5pf_rec);
+    void (*radv_set_sink)(ps5pf_rec_fn) = ps5wl_vulkan_symbol("ps5wl_radv_pf_set_sink");
+    if (radv_set_sink) radv_set_sink(ps5pf_rec);
+#endif
 #ifdef PS5WL_GPUD
     const char *linear = getenv("PS5WL_VENUS_LINEAR");
     venus_linear_enabled = linear && !strcmp(linear, "1");

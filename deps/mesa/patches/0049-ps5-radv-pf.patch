@@ -1,0 +1,1360 @@
+Subject: [PATCH] radv/ps5: sample native submission, GPU and memory spans
+
+Use the AGC command stream for GPU ranges so native Venus, Zink and the
+compositor are covered regardless of command recording time or u_trace settings.
+
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -33,7 +33,11 @@
+ #include "vk_pipeline_cache.h"
+ #include "vk_util.h"
+ #if defined(RADV_PS5)
+ #include "winsys/ps5/radv_ps5_winsys_public.h"
++#if defined(__PROSPERO__) && PS5WL_PF
++#include "winsys/ps5/radv_ps5_pf.h"
++#include "winsys/ps5/radv_ps5_winsys.h"
++#endif
+ #elif !defined(_WIN32)
+ #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+ #endif
+@@ -1314,7 +1318,14 @@ radv_create_winsys(struct radv_device *device)
+ #if defined(RADV_PS5)
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
++#if defined(__PROSPERO__) && PS5WL_PF
++   VkResult result = radv_ps5_winsys_create(&pdev->info, instance->debug_flags, instance->perftest_flags, &device->ws);
++   if (result == VK_SUCCESS)
++      radv_ps5_winsys(device->ws)->pf_comp = radv_ps5_pf_is_comp(device);
++   return result;
++#else
+    return radv_ps5_winsys_create(&pdev->info, instance->debug_flags, instance->perftest_flags, &device->ws);
++#endif
+ #elif defined(_WIN32)
+    return VK_ERROR_INCOMPATIBLE_DRIVER;
+ #else
+ 
+diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeline_compute.c
+--- a/src/amd/vulkan/radv_pipeline_compute.c
++++ b/src/amd/vulkan/radv_pipeline_compute.c
+@@ -17,6 +17,7 @@
+ #include "util/u_atomic.h"
+ #include "radv_pipeline_binary.h"
+ #include "radv_pipeline_cache.h"
++#include "winsys/ps5/radv_ps5_pf.h"
+ #include "radv_shader.h"
+ #include "radv_shader_args.h"
+ #include "vk_pipeline.h"
+@@ -180,6 +181,10 @@
+    VkResult result = VK_SUCCESS;
+ 
+    int64_t pipeline_start = os_time_get_nano();
++#if defined(__PROSPERO__) && PS5WL_PF
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(pipeline_start,
++                                                      ps5pf_on(pipeline_start) && radv_ps5_pf_is_comp(device));
++#endif
+ 
+    radv_compute_pipeline_hash(device, pCreateInfo, pipeline->base.blake3);
+ 
+@@ -189,6 +194,10 @@
+    bool found_in_application_cache = true;
+    if (!skip_shaders_cache &&
+        radv_compute_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0)
++         radv_ps5_pf_emit(pf, RADV_CACHE, pf.t0, os_time_get_nano(), 1, pipeline->base.pipeline_hash, 0);
++#endif
+       profile_kind = RADV_PROFILE_CACHE_HIT;
+       if (found_in_application_cache)
+          pipeline_feedback.flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+@@ -196,6 +205,10 @@
+       goto done;
+    }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_CACHE, pf.t0, os_time_get_nano(), 1, pipeline->base.pipeline_hash, skip_shaders_cache ? 2 : 1);
++#endif
+    if (pipeline->base.create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
+@@ -207,8 +220,15 @@
+    radv_pipeline_stage_init(pipeline->base.create_flags, pStage, pipeline_layout, &stage_key, &cs_stage);
+ 
+    struct radv_shader_debug_info cs_dbg = {0};
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint64_t pf_compile = pf.t0 ? radv_ps5_pf_now() : 0;
++#endif
+    struct radv_shader_binary *cs_binary =
+       radv_compile_cs(compiler_info, &cs_stage, pipeline->base.is_internal, &cs_dbg);
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf_compile)
++      radv_ps5_pf_emit(pf, RADV_COMPILE, pf_compile, radv_ps5_pf_now(), 1, pipeline->base.pipeline_hash, 0);
++#endif
+    pipeline->base.shaders[MESA_SHADER_COMPUTE] =
+       radv_shader_create(device, cache, cs_binary, skip_shaders_cache, &cs_dbg);
+ 
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -24,6 +24,7 @@
+ #include "radv_physical_device.h"
+ #include "radv_pipeline_binary.h"
+ #include "radv_pipeline_cache.h"
++#include "winsys/ps5/radv_ps5_pf.h"
+ #include "radv_shader.h"
+ #include "radv_shader_args.h"
+ #include "shader_enums.h"
+@@ -3045,6 +3046,10 @@
+    struct radv_retained_shaders *retained_shaders = NULL;
+ 
+    int64_t pipeline_start = os_time_get_nano();
++#if defined(__PROSPERO__) && PS5WL_PF
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(pipeline_start,
++                                                      ps5pf_on(pipeline_start) && radv_ps5_pf_is_comp(device));
++#endif
+ 
+    if (radv_should_compute_pipeline_hash(device, pipeline->base.type, fast_linking_enabled)) {
+       radv_graphics_pipeline_hash(device, gfx_state, pipeline->base.blake3);
+@@ -3073,6 +3078,10 @@
+    bool found_in_application_cache = true;
+    if (!skip_shaders_cache &&
+        radv_graphics_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0)
++         radv_ps5_pf_emit(pf, RADV_CACHE, pf.t0, os_time_get_nano(), 0, pipeline->base.pipeline_hash, 0);
++#endif
+       profile_kind = RADV_PROFILE_CACHE_HIT;
+       if (found_in_application_cache)
+          pipeline_feedback.flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+@@ -3101,6 +3110,10 @@
+       goto done;
+    }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_CACHE, pf.t0, os_time_get_nano(), 0, pipeline->base.pipeline_hash, skip_shaders_cache ? 2 : 1);
++#endif
+    if (pipeline->base.create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
+@@ -3114,9 +3127,16 @@
+    struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+    struct radv_shader_debug_info gs_copy_debug = {0};
+    struct radv_gs_compute_binaries gs_compute = {0};
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint64_t pf_compile = pf.t0 ? radv_ps5_pf_now() : 0;
++#endif
+    radv_graphics_shaders_compile(compiler_info, cache, stages, &gfx_state->key.gfx_state, pipeline->base.is_internal,
+                                  retained_shaders, noop_fs, debug, binaries, &gs_copy_debug, &gs_copy_binary,
+                                  &gs_compute);
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf_compile)
++      radv_ps5_pf_emit(pf, RADV_COMPILE, pf_compile, radv_ps5_pf_now(), 0, pipeline->base.pipeline_hash, 0);
++#endif
+    result = radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
+                                          &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
+    if (result != VK_SUCCESS) {
+diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt.c
+--- a/src/amd/vulkan/radv_pipeline_rt.c
++++ b/src/amd/vulkan/radv_pipeline_rt.c
+@@ -22,6 +22,7 @@
+ #include "radv_entrypoints.h"
+ #include "radv_pipeline_binary.h"
+ #include "radv_pipeline_cache.h"
++#include "winsys/ps5/radv_ps5_pf.h"
+ #include "radv_pipeline_layout.h"
+ #include "radv_pipeline_rt.h"
+ 
+@@ -1181,6 +1182,10 @@
+    VkResult result = VK_SUCCESS;
+ 
+    int64_t pipeline_start = os_time_get_nano();
++#if defined(__PROSPERO__) && PS5WL_PF
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(pipeline_start,
++                                                      ps5pf_on(pipeline_start) && radv_ps5_pf_is_comp(device));
++#endif
+ 
+    radv_ray_tracing_pipeline_hash(device, pCreateInfo, rt_state, pipeline->base.base.blake3);
+    pipeline->base.base.pipeline_hash = *(uint64_t *)pipeline->base.base.blake3;
+@@ -1197,15 +1202,31 @@
+    bool found_in_application_cache = true;
+    if (!skip_shaders_cache &&
+        radv_ray_tracing_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0)
++         radv_ps5_pf_emit(pf, RADV_CACHE, pf.t0, os_time_get_nano(), 2, pipeline->base.base.pipeline_hash, 0);
++#endif
+       if (found_in_application_cache)
+          pipeline_feedback.flags |= VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+       result = VK_SUCCESS;
+       goto done;
+    }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_CACHE, pf.t0, os_time_get_nano(), 2, pipeline->base.base.pipeline_hash,
++                       skip_shaders_cache ? 2 : 1);
++#endif
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint64_t pf_compile = pf.t0 ? radv_ps5_pf_now() : 0;
++#endif
+    result = radv_rt_compile_shaders(device, cache, pCreateInfo, creation_feedback, pipeline, capture_replay_blocks,
+                                     skip_shaders_cache);
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf_compile)
++      radv_ps5_pf_emit(pf, RADV_COMPILE, pf_compile, radv_ps5_pf_now(), 2, pipeline->base.base.pipeline_hash, 0);
++#endif
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -9,6 +9,11 @@
+  */
+ 
+ #include "radv_queue.h"
++#if defined(__PROSPERO__) && PS5WL_PF
++#include "radv_instance.h"
++#include "winsys/ps5/radv_ps5_pf.h"
++#include <stdatomic.h>
++#endif
+ #include "tools/radv_debug_hang.h"
+ #include "tools/radv_debug_nir.h"
+ #include "tools/radv_rmv.h"
+@@ -1912,18 +1917,108 @@
+    return result;
+ }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++static _Atomic uint64_t pf_next_queue;
++
++static const struct radv_instance *
++radv_ps5_pf_instance(const struct radv_device *device)
++{
++   return radv_physical_device_instance(radv_device_physical(device));
++}
++
++bool
++radv_ps5_pf_is_comp(const struct radv_device *device)
++{
++   const struct radv_instance *instance = radv_ps5_pf_instance(device);
++   const char *app = instance->vk.app_info.app_name;
++   const char *engine = instance->vk.app_info.engine_name;
++   return (app && (!strcmp(app, "ps5wl") || !strcmp(app, "wlroots"))) ||
++          (engine && !strcmp(engine, "wlroots"));
++}
++
++static void
++radv_ps5_pf_stamp_submit(struct vk_queue *vqueue, struct vk_queue_submit *submit, bool pickup)
++{
++   const uint64_t now = radv_ps5_pf_now();
++   if (pickup) {
++      submit->pf_pickup = now;
++   } else {
++      const struct radv_queue *queue = (const struct radv_queue *)vqueue;
++      const struct radv_ps5_pf_span span = radv_ps5_pf_begin(now, queue->pf_comp);
++      submit->pf_queued = span.t0;
++      submit->pf_caller_tid = span.tid;
++      const struct radv_ps5_pf_thread *thread = radv_ps5_pf_thread_at(now);
++      submit->pf_tag = thread ? thread->tag : 0;
++   }
++}
++
++static void
++radv_ps5_pf_name(struct radv_ps5_pf_span span, uint64_t queue, const char *name, bool engine)
++{
++   /* Full application/engine names, eight bytes per record. A terminating NUL
++    * (possibly a separate chunk) also distinguishes empty and missing names. */
++   for (unsigned at = 0; ; at += 8) {
++      uint64_t data = 0;
++      bool end = false;
++      for (unsigned byte = 0; byte < 8 && !end; byte++) {
++         const unsigned char ch = name ? name[at + byte] : 0;
++         data |= (uint64_t)ch << (8 * byte);
++         end = ch == 0;
++      }
++      radv_ps5_pf_emit(span, RADV_QUEUE_NAME, span.t0, span.t0, queue, ((uint64_t)engine << 32) | at, data);
++      if (end)
++         break;
++   }
++}
++#endif
++
+ static VkResult
+ radv_queue_submit(struct vk_queue *vqueue, struct vk_queue_submit *submission)
+ {
+    struct radv_queue *queue = (struct radv_queue *)vqueue;
+    struct radv_device *device = radv_queue_device(queue);
+ 
++
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint64_t pf_now = radv_ps5_pf_now();
++   struct radv_ps5_pf_thread *thread = radv_ps5_pf_thread_at(pf_now);
++   const struct radv_ps5_pf_origin saved = thread ? thread->origin : (struct radv_ps5_pf_origin){0};
++   const bool comp = submission->pf_tag || queue->pf_comp;
++   if (thread)
++      thread->origin = (struct radv_ps5_pf_origin){queue->pf_id, submission->pf_tag, comp};
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(pf_now, comp);
++   if (submission->pf_queued) {
++      struct radv_ps5_pf_span queued = radv_ps5_pf_begin(submission->pf_queued, comp);
++      if (submission->pf_pickup) {
++         radv_ps5_pf_emit(queued, RADV_QUEUE_BACKLOG, submission->pf_queued, submission->pf_pickup,
++                          queue->pf_id, submission->pf_caller_tid, submission->wait_count);
++         radv_ps5_pf_emit(queued, RADV_QUEUE_PENDING, submission->pf_pickup, pf_now,
++                          queue->pf_id, submission->pf_caller_tid, submission->wait_count);
++      } else {
++         radv_ps5_pf_emit(queued, RADV_QUEUE_PENDING, submission->pf_queued, pf_now,
++                          queue->pf_id, submission->pf_caller_tid, submission->wait_count);
++      }
++   }
++   if (pf.t0 && queue->pf_name_window != pf.t0 / PS5PF_PERIOD_NS + 1) {
++      queue->pf_name_window = pf.t0 / PS5PF_PERIOD_NS + 1;
++      radv_ps5_pf_emit(pf, RADV_QUEUE_ID, pf.t0, pf.t0, queue->pf_id, (uintptr_t)radv_queue_to_handle(queue),
++                       ((uint64_t)vqueue->queue_family_index << 32) | vqueue->index_in_family);
++
++      const struct radv_instance *instance = radv_ps5_pf_instance(device);
++      radv_ps5_pf_name(pf, queue->pf_id, instance->vk.app_info.app_name, false);
++      radv_ps5_pf_name(pf, queue->pf_id, instance->vk.app_info.engine_name, true);
++   }
++#endif
+    VkResult result = radv_queue_submit_bind_sparse_memory(device, submission);
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
+    if (!submission->command_buffer_count && !submission->wait_count && !submission->signal_count)
++#if defined(__PROSPERO__) && PS5WL_PF
++      goto fail;
++#else
+       return VK_SUCCESS;
++#endif
+ 
+    if (!submission->command_buffer_count) {
+       result = radv_queue_submit_empty(queue, submission);
+@@ -1943,6 +2038,14 @@
+       radv_report_gpuvm_fault(device);
+       result = vk_device_set_lost(&device->vk, "vkQueueSubmit() failed");
+    }
++
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_VK_SUBMIT, pf.t0, radv_ps5_pf_now(), queue->pf_id,
++                       submission->command_buffer_count, submission->wait_count);
++   if (thread)
++      thread->origin = saved;
++#endif
+    return result;
+ }
+ 
+@@ -2001,6 +2104,12 @@
+          goto fail;
+    }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++   queue->pf_id = atomic_fetch_add_explicit(&pf_next_queue, 1, memory_order_relaxed) + 1;
++   queue->pf_name_window = 0;
++   queue->pf_comp = radv_ps5_pf_is_comp(device);
++   queue->vk.pf_stamp_submit = radv_ps5_pf_stamp_submit;
++#endif
+    if (queue->state.qf == RADV_QUEUE_SPARSE) {
+       queue->vk.driver_submit = radv_queue_sparse_submit;
+       vk_queue_enable_submit_thread(&queue->vk);
+diff --git a/src/amd/vulkan/radv_queue.h b/src/amd/vulkan/radv_queue.h
+--- a/src/amd/vulkan/radv_queue.h
++++ b/src/amd/vulkan/radv_queue.h
+@@ -83,6 +83,10 @@
+ 
+ struct radv_queue {
+    struct vk_queue vk;
++#if defined(__PROSPERO__) && PS5WL_PF
++   uint64_t pf_id, pf_name_window;
++   bool pf_comp;
++#endif
+    struct radeon_winsys_ctx *hw_ctx;
+    enum radeon_ctx_priority priority;
+    struct radv_queue_state state;
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -4,6 +4,7 @@
+ 		vk_icd*;
+ 		dladdr;
+ 		ps5wl_radv_trace_clock_ns;
++		ps5wl_radv_pf_*;
+ 		ps5wl_radv_gpu_retire_state;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "radv_ps5_winsys.h"
++#include "radv_ps5_pf.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -446,15 +447,115 @@
+    (void)file;
+ }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++struct radv_ps5_pf_bo_scope {
++   struct radv_ps5_pf_span span;
++   struct radv_ps5_pf_thread *thread;
++   bool saved_comp;
++};
++
++static struct radv_ps5_pf_bo_scope
++radv_ps5_pf_bo_begin(struct radeon_winsys *ws)
++{
++   const uint64_t now = radv_ps5_pf_now();
++   const bool comp = radv_ps5_winsys(ws)->pf_comp;
++   struct radv_ps5_pf_bo_scope scope = {
++      .span = radv_ps5_pf_begin(now, comp),
++      .thread = radv_ps5_pf_thread_at(now),
++   };
++   if (scope.thread) {
++      scope.saved_comp = scope.thread->origin.comp;
++      scope.thread->origin.comp = comp;
++   }
++   return scope;
++}
++
++static struct radv_ps5_pf_span
++radv_ps5_pf_bo_end(struct radv_ps5_pf_bo_scope scope)
++{
++   if (scope.thread)
++      scope.thread->origin.comp = scope.saved_comp;
++   return scope.span;
++}
++
++static VkResult
++radv_ps5_pf_bo_create(struct radeon_winsys *ws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
++                    enum radeon_bo_flag flags, unsigned priority, uint64_t replay_address,
++                    struct radeon_winsys_bo **bo)
++{
++   const struct radv_ps5_pf_bo_scope scope = radv_ps5_pf_bo_begin(ws);
++   VkResult result = radv_ps5_buffer_create(ws, size, alignment, domain, flags, priority, replay_address, bo);
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_bo_end(scope);
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_BO_ALLOC, pf.t0, radv_ps5_pf_now(), size, *bo ? (*bo)->obj_id : 0, (uint32_t)result);
++   return result;
++}
++
++static void
++radv_ps5_pf_bo_destroy(struct radeon_winsys *ws, struct radeon_winsys_bo *bo)
++{
++   const struct radv_ps5_pf_bo_scope scope = radv_ps5_pf_bo_begin(ws);
++   const uint64_t size = scope.span.t0 && bo ? bo->size : 0;
++   const uint64_t id = scope.span.t0 && bo ? bo->obj_id : 0;
++   const bool exported = scope.span.t0 && bo && radv_ps5_bo(bo)->direct_handle;
++   radv_ps5_buffer_destroy(ws, bo);
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_bo_end(scope);
++   if (pf.t0 && id)
++      radv_ps5_pf_emit(pf, RADV_BO_FREE, pf.t0, radv_ps5_pf_now(), size, id, exported);
++}
++
++static void *
++radv_ps5_pf_bo_map(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool placed, void *addr)
++{
++   const struct radv_ps5_pf_bo_scope scope = radv_ps5_pf_bo_begin(ws);
++   void * result = radv_ps5_buffer_map(ws, bo, placed, addr);
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_bo_end(scope);
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_BO_MAP, pf.t0, radv_ps5_pf_now(), bo->size, bo->obj_id, (unsigned)(result != NULL) | ((unsigned)placed << 1));
++   return result;
++}
++
++static VkResult
++radv_ps5_pf_bo_from_fd(struct radeon_winsys *ws, int fd, unsigned priority, struct radeon_winsys_bo **bo, uint64_t *size)
++{
++   const struct radv_ps5_pf_bo_scope scope = radv_ps5_pf_bo_begin(ws);
++   VkResult result = radv_ps5_buffer_from_fd(ws, fd, priority, bo, size);
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_bo_end(scope);
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_BO_IMPORT, pf.t0, radv_ps5_pf_now(), *bo ? (*bo)->size : 0, *bo ? (*bo)->obj_id : 0, (uint32_t)result);
++   return result;
++}
++
++static VkResult
++radv_ps5_pf_bo_from_ptr(struct radeon_winsys *ws, void *ptr, uint64_t size, unsigned priority, struct radeon_winsys_bo **bo)
++{
++   const struct radv_ps5_pf_bo_scope scope = radv_ps5_pf_bo_begin(ws);
++   VkResult result = radv_ps5_buffer_from_ptr(ws, ptr, size, priority, bo);
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_bo_end(scope);
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_BO_IMPORT, pf.t0, radv_ps5_pf_now(), size, *bo ? (*bo)->obj_id : 0, (uint32_t)result);
++   return result;
++}
++
++#endif
++
+ void
+ radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws)
+ {
++#if defined(__PROSPERO__) && PS5WL_PF
++   ws->base.buffer_create = radv_ps5_pf_bo_create;
++   ws->base.buffer_destroy = radv_ps5_pf_bo_destroy;
++   ws->base.buffer_map = radv_ps5_pf_bo_map;
++   ws->base.buffer_from_ptr = radv_ps5_pf_bo_from_ptr;
++   ws->base.buffer_from_fd = radv_ps5_pf_bo_from_fd;
++#else
+    ws->base.buffer_create = radv_ps5_buffer_create;
+    ws->base.buffer_destroy = radv_ps5_buffer_destroy;
+    ws->base.buffer_map = radv_ps5_buffer_map;
+-   ws->base.buffer_unmap = radv_ps5_buffer_unmap;
+    ws->base.buffer_from_ptr = radv_ps5_buffer_from_ptr;
+    ws->base.buffer_from_fd = radv_ps5_buffer_from_fd;
++#endif
++   ws->base.buffer_unmap = radv_ps5_buffer_unmap;
+    ws->base.buffer_get_fd = radv_ps5_buffer_get_fd;
+    ws->base.buffer_get_flags_from_fd = radv_ps5_buffer_get_flags_from_fd;
+    ws->base.buffer_set_metadata = radv_ps5_buffer_set_metadata;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "radv_ps5_winsys.h"
++#include "radv_ps5_pf.h"
+ 
+ #include <inttypes.h>
+ #include <stdio.h>
+@@ -15,6 +16,15 @@
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "sid.h"
++
++#if defined(__PROSPERO__) && PS5WL_PF
++#include <dlfcn.h>
++#include <pthread.h>
++#include <pthread_np.h>
++#include <stdatomic.h>
++#include "ac_cmdbuf.h"
++#include "ac_cmdbuf_cp.h"
++#endif
+ 
+ /* Command streams. The console faults a PM4 INDIRECT_BUFFER into title memory
+  * (PS5_Vulkan B8), so nothing is chained: a stream's words stay in CPU memory,
+@@ -429,6 +439,243 @@
+    return radv_ps5_read_gpu_clock() * 10;
+ }
+ 
++
++#if defined(__PROSPERO__) && PS5WL_PF
++__attribute__((visibility("default"))) void ps5wl_radv_pf_set_sink(ps5pf_rec_fn sink);
++__attribute__((visibility("default"))) void ps5wl_radv_pf_set_comp_sink(ps5pf_rec_fn sink);
++__attribute__((visibility("default"))) void ps5wl_radv_pf_set_tag(uint64_t tag);
++__attribute__((visibility("default"))) uint64_t ps5wl_radv_pf_gpu_to_mono_ns(uint64_t ticks);
++__attribute__((visibility("default"))) void ps5wl_radv_pf_drain(void);
++
++static _Atomic(ps5pf_rec_fn) pf_sinks[2];
++static _Atomic(uint64_t (*)(void)) pf_clock;
++static _Atomic(struct radv_ps5_queue *) pf_queue;
++static once_flag pf_calibrate_once = ONCE_FLAG_INIT;
++static uint64_t pf_gpu_ns, pf_mono_ns, pf_bracket_ns;
++static atomic_bool pf_calibrated;
++static _Atomic uint64_t pf_next_submit;
++static pthread_key_t pf_thread_key;
++static atomic_bool pf_thread_key_ready;
++static once_flag pf_thread_key_once = ONCE_FLAG_INIT;
++
++static void
++radv_ps5_pf_thread_key_init(void)
++{
++   if (pthread_key_create(&pf_thread_key, free) == 0)
++      atomic_store_explicit(&pf_thread_key_ready, true, memory_order_release);
++}
++
++static void
++radv_ps5_pf_thread_register(void)
++{
++   if (!atomic_load_explicit(&pf_thread_key_ready, memory_order_acquire) ||
++       pthread_getspecific(pf_thread_key))
++      return;
++   struct radv_ps5_pf_thread *thread = calloc(1, sizeof(*thread));
++   if (thread && pthread_setspecific(pf_thread_key, thread) != 0)
++      free(thread);
++}
++
++/* A zero stamp is read-only. Unregistered threads never allocate in a
++ * sampled window; initialize on first unsampled use instead. */
++struct radv_ps5_pf_thread *
++radv_ps5_pf_thread_at(uint64_t now)
++{
++   if (!atomic_load_explicit(&pf_thread_key_ready, memory_order_acquire))
++      return NULL;
++   struct radv_ps5_pf_thread *thread = pthread_getspecific(pf_thread_key);
++   if (!thread && now && !ps5pf_on(now)) {
++      radv_ps5_pf_thread_register();
++      thread = pthread_getspecific(pf_thread_key);
++   }
++   return thread;
++}
++
++uint64_t
++radv_ps5_pf_now(void)
++{
++   uint64_t (*clock)(void) = atomic_load_explicit(&pf_clock, memory_order_relaxed);
++   return clock ? clock() : 0;
++}
++
++struct radv_ps5_pf_span
++radv_ps5_pf_begin(uint64_t now, bool comp)
++{
++   if (!now || !ps5pf_on(now))
++      return (struct radv_ps5_pf_span){0};
++   ps5pf_rec_fn sink = atomic_load_explicit(&pf_sinks[comp], memory_order_relaxed);
++   /* With only one sink installed, all native work belongs to that layer. */
++   if (!sink) {
++      comp = !comp;
++      sink = atomic_load_explicit(&pf_sinks[comp], memory_order_relaxed);
++   }
++   if (!sink)
++      return (struct radv_ps5_pf_span){0};
++   return (struct radv_ps5_pf_span){now, sink, pthread_getthreadid_np(), comp};
++}
++
++static void
++radv_ps5_pf_calibrate(void)
++{
++   const uint64_t before = radv_ps5_pf_now();
++   const uint64_t gpu_ns = ps5wl_radv_trace_clock_ns();
++   const uint64_t after = radv_ps5_pf_now();
++   if (before && gpu_ns && after >= before) {
++      pf_gpu_ns = gpu_ns;
++      pf_bracket_ns = after - before;
++      pf_mono_ns = before + pf_bracket_ns / 2;
++      atomic_store_explicit(&pf_calibrated, true, memory_order_release);
++   }
++}
++
++void
++radv_ps5_pf_init_queue(struct radv_ps5_queue *queue)
++{
++   atomic_store_explicit(&pf_queue, queue, memory_order_seq_cst);
++}
++
++static void
++radv_ps5_pf_set_sink(unsigned role, ps5pf_rec_fn sink)
++{
++   if (sink) {
++      call_once(&pf_thread_key_once, radv_ps5_pf_thread_key_init);
++      radv_ps5_pf_thread_register();
++      uint64_t (*clock)(void) = dlsym(RTLD_DEFAULT, "ps5pf_now_ns");
++      if (clock)
++         atomic_store_explicit(&pf_clock, clock, memory_order_seq_cst);
++   }
++   atomic_store_explicit(&pf_sinks[role], sink, memory_order_relaxed);
++}
++
++void ps5wl_radv_pf_set_sink(ps5pf_rec_fn sink) { radv_ps5_pf_set_sink(0, sink); }
++void ps5wl_radv_pf_set_comp_sink(ps5pf_rec_fn sink) { radv_ps5_pf_set_sink(1, sink); }
++void
++ps5wl_radv_pf_set_tag(uint64_t tag)
++{
++   struct radv_ps5_pf_thread *thread = radv_ps5_pf_thread_at(tag ? radv_ps5_pf_now() : 0);
++   if (thread)
++      thread->tag = tag;
++}
++
++uint64_t
++ps5wl_radv_pf_gpu_to_mono_ns(uint64_t ticks)
++{
++   if (!ticks || !atomic_load_explicit(&pf_calibrated, memory_order_acquire))
++      return 0;
++   return ticks * 10 - pf_gpu_ns + pf_mono_ns;
++}
++
++/* One physical graphics queue per process. Logical graphics/compute queues
++ * share it. Submitters already serialize on submit_lock; the only reader is
++ * the cold recorder's drain callback. Each GPU destination has its own CPU
++ * cache line, so clearing a slot cannot clobber an adjacent GPU write. */
++struct radv_ps5_pf_stamp {
++   volatile uint64_t begin, end;
++   uint8_t pad[RADV_PS5_PF_STAMP_BYTES - 16];
++};
++
++struct radv_ps5_pf_slot {
++   struct radv_ps5_pf_span span;
++   uint64_t seq, id;
++   unsigned part;
++   bool reported;
++};
++
++static struct radv_ps5_pf_slot pf_slots[RADV_PS5_PF_SLOTS];
++static _Atomic uint64_t pf_head, pf_tail;
++static uint64_t pf_calib_window[2]; /* cold drain only */
++
++static struct radv_ps5_pf_stamp *
++radv_ps5_pf_stamp(struct radv_ps5_queue *queue, uint64_t index)
++{
++   struct radv_ps5_pf_stamp *stamps = (void *)((uint8_t *)queue->marker_memory.cpu + RADV_PS5_PAGE_BYTES);
++   return &stamps[index % RADV_PS5_PF_SLOTS];
++}
++
++#define RADV_PS5_PF_BEGIN_WORDS 6
++#define RADV_PS5_PF_END_WORDS 8
++#define RADV_PS5_PF_WORDS (RADV_PS5_PF_BEGIN_WORDS + RADV_PS5_PF_END_WORDS)
++
++static uint32_t *
++radv_ps5_pf_gpu_begin(uint32_t *at, struct radv_ps5_queue *queue, uint64_t index)
++{
++   struct radv_ps5_pf_stamp *stamp = radv_ps5_pf_stamp(queue, index);
++   stamp->begin = stamp->end = 0;
++   radv_ps5_cpu_flush(stamp, sizeof(*stamp));
++   /* Same top-of-pipe timestamp packet as radv_write_timestamp. */
++   struct ac_cmdbuf cs = {.buf = at, .max_dw = RADV_PS5_PF_BEGIN_WORDS};
++   ac_emit_cp_copy_data(&cs, COPY_DATA_TIMESTAMP, COPY_DATA_DST_MEM, 0, (uintptr_t)&stamp->begin,
++                        AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
++   return at + RADV_PS5_PF_BEGIN_WORDS;
++}
++
++static uint32_t *
++radv_ps5_pf_gpu_end(uint32_t *at, struct radv_ps5_queue *queue, uint64_t index)
++{
++   const uint64_t va = (uintptr_t)&radv_ps5_pf_stamp(queue, index)->end;
++   /* Same bottom-of-pipe packet as radv_ps5_read_gpu_clock. Do not replace the
++    * separate completion/visibility marker, and don't wait for the new store. */
++   at[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
++   at[1] = EVENT_TYPE(V_028A90_BOTTOM_OF_PIPE_TS) | EVENT_INDEX(5);
++   at[2] = EOP_DATA_SEL(EOP_DATA_SEL_TIMESTAMP);
++   at[3] = (uint32_t)va;
++   at[4] = (uint32_t)(va >> 32);
++   at[5] = at[6] = at[7] = 0;
++   return at + RADV_PS5_PF_END_WORDS;
++}
++
++void
++ps5wl_radv_pf_drain(void)
++{
++   const uint64_t now = radv_ps5_pf_now();
++   if (!now || ps5pf_on(now))
++      return;
++   struct radv_ps5_queue *queue = atomic_load_explicit(&pf_queue, memory_order_acquire);
++   if (!queue)
++      return;
++   call_once(&pf_calibrate_once, radv_ps5_pf_calibrate);
++   if (ps5pf_on(radv_ps5_pf_now()))
++      return;
++   const bool calibrated = atomic_load_explicit(&pf_calibrated, memory_order_acquire);
++   uint64_t tail = atomic_load_explicit(&pf_tail, memory_order_relaxed);
++   const uint64_t head = atomic_load_explicit(&pf_head, memory_order_acquire);
++   if (tail == head)
++      return;
++   const uint64_t completed = radv_ps5_queue_poll(queue);
++   for (uint64_t i = tail; i < head; i++) {
++      struct radv_ps5_pf_slot *slot = &pf_slots[i % RADV_PS5_PF_SLOTS];
++      const struct radv_ps5_pf_span span = slot->span;
++      const uint64_t window = span.t0 / PS5PF_PERIOD_NS + 1;
++      if (!slot->reported && calibrated && pf_calib_window[span.comp] != window) {
++         pf_calib_window[span.comp] = window;
++         radv_ps5_pf_emit(span, RADV_CALIBRATE, span.t0, span.t0, pf_gpu_ns, pf_mono_ns, pf_bracket_ns);
++      }
++      if (slot->seq > completed) {
++         if (!slot->reported) {
++            radv_ps5_pf_emit(span, RADV_GPU_MISSING, span.t0, span.t0, slot->id, 1, slot->part);
++            slot->reported = true;
++         }
++         continue;
++      }
++      if (!slot->reported) {
++         struct radv_ps5_pf_stamp *stamp = radv_ps5_pf_stamp(queue, i);
++         radv_ps5_cpu_flush(stamp, sizeof(*stamp));
++         const uint64_t t0 = ps5wl_radv_pf_gpu_to_mono_ns(stamp->begin);
++         const uint64_t t1 = ps5wl_radv_pf_gpu_to_mono_ns(stamp->end);
++         if (!t0 || !t1 || t1 < t0) {
++            radv_ps5_pf_emit(span, RADV_GPU_MISSING, span.t0, span.t0, slot->id, 1, slot->part);
++         } else if (t0 / PS5PF_PERIOD_NS == span.t0 / PS5PF_PERIOD_NS && ps5pf_on(t0)) {
++            radv_ps5_pf_emit(span, RADV_GPU, t0, t1, 0, slot->id, slot->part);
++         } else {
++            radv_ps5_pf_emit(span, RADV_GPU_LATE, span.t0, span.t0, (slot->id << 16) | slot->part, t0, t1);
++         }
++      }
++      tail = i + 1; /* the physical queue retires in sequence order */
++   }
++   atomic_store_explicit(&pf_tail, tail, memory_order_release);
++}
++#endif
++
+ /* Forgets the ring records the GPU has finished with. Called with the submit
+  * lock held. */
+ static void
+@@ -449,12 +696,24 @@
+  * or a buffer of its own for one too large for the ring. Called with the submit
+  * lock held; records the claim for seq. */
+ static uint32_t *
+-radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
++radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq
++#if defined(__PROSPERO__) && PS5WL_PF
++                     , struct radv_ps5_pf_span pf, uint64_t pf_id
++#endif
++                     )
+ {
+    radv_ps5_queue_retire(queue);
+    while (queue->in_flight_count == RADV_PS5_MAX_IN_FLIGHT) {
+       const uint64_t oldest = queue->in_flight[queue->in_flight_first].seq;
++#if defined(__PROSPERO__) && PS5WL_PF
++      const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
++      const bool done = radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE);
++      if (pf.t0)
++         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, oldest, 0);
++      if (!done)
++#else
+       if (!radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
++#endif
+          return NULL;
+       radv_ps5_queue_retire(queue);
+    }
+@@ -480,7 +739,15 @@
+          &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
+       if (record->dedicated.cpu || record->end <= start || end <= record->start)
+          continue;
++#if defined(__PROSPERO__) && PS5WL_PF
++      const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
++      const bool done = radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE);
++      if (pf.t0)
++         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, record->seq, 1);
++      if (!done)
++#else
+       if (!radv_ps5_queue_wait_seq(queue, record->seq, OS_TIMEOUT_INFINITE))
++#endif
+          return NULL;
+    }
+    radv_ps5_queue_retire(queue);
+@@ -591,18 +858,50 @@
+          return radv_ps5_cs(submit->cs_array[i])->status;
+    }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint64_t pf_now = radv_ps5_pf_now();
++   const struct radv_ps5_pf_thread *thread = pf_now && ps5pf_on(pf_now) ? radv_ps5_pf_thread_at(0) : NULL;
++   const struct radv_ps5_pf_origin origin = thread ? thread->origin : (struct radv_ps5_pf_origin){0};
++   const bool pf_comp = origin.queue ? origin.comp : ctx->ws->pf_comp;
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(thread ? pf_now : 0, pf_comp);
++   const uint64_t pf_id = pf.t0 ? atomic_fetch_add_explicit(&pf_next_submit, 1, memory_order_relaxed) + 1 : 0;
++   if (pf.t0 && origin.tag)
++      radv_ps5_pf_emit(pf, RADV_SUBMIT_TAG, pf.t0, pf.t0, pf_id, origin.tag, 0);
++#endif
+    /* Waits need only their signals submitted: this queue runs in order. */
+    uint64_t depends = 0;
+    VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends);
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint64_t pf_wait_lock = pf.t0 ? radv_ps5_pf_now() : 0;
++   if (pf.t0) {
++      if (wait_count)
++         radv_ps5_pf_emit(pf, RADV_DEP_WAIT, pf.t0, pf_wait_lock, pf_id, wait_count, depends);
++      if (result != VK_SUCCESS)
++         radv_ps5_pf_emit(pf, RADV_SUBMIT, pf.t0, pf_wait_lock, pf_id, origin.queue,
++                          (uint64_t)submit->cs_count << 32);
++   }
++#endif
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    simple_mtx_lock(&queue->submit_lock);
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint64_t pf_locked = pf.t0 ? radv_ps5_pf_now() : 0;
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_LOCK_WAIT, pf_wait_lock, pf_locked, pf_id, origin.queue, 0);
++#endif
+    /* AGC owns the tessellation factor ring's registers: the ring is handed to
+     * it, after the GPU has finished with the one it held. */
+    if (ctx->tess_factor_ring_va && (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
+                                     ctx->tess_factor_ring_size != queue->tess_factor_ring_size)) {
++#if defined(__PROSPERO__) && PS5WL_PF
++      const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
++#endif
+       radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE);
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0)
++         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, queue->submitted_seq, 2);
++#endif
+       const int set = radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size);
+       if (set != 0)
+          fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing(0x%llx, %u) failed: 0x%08x\n",
+@@ -623,7 +922,16 @@
+    if (submit->cs_count == 0) {
+       /* Nothing for the GPU: the signals follow what was submitted before. */
+       const uint64_t last = queue->submitted_seq;
++#if defined(__PROSPERO__) && PS5WL_PF
++      const uint64_t unlocked = pf.t0 ? radv_ps5_pf_now() : 0;
++#endif
+       simple_mtx_unlock(&queue->submit_lock);
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0) {
++         radv_ps5_pf_emit(pf, RADV_SUBMIT, pf.t0, unlocked, pf_id, origin.queue, 0);
++         radv_ps5_pf_emit(pf, RADV_LOCK_HOLD, pf_locked, unlocked, pf_id, origin.queue, VK_SUCCESS);
++      }
++#endif
+       radv_ps5_sync_signal_seq(signal_count, signals, MAX2(last, depends));
+       return VK_SUCCESS;
+    }
+@@ -657,12 +965,22 @@
+    uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
+    uint32_t fill = preamble_words;
+    bool too_large = false;
++#if defined(__PROSPERO__) && PS5WL_PF
++   unsigned pf_parts = 1;
++   uint32_t pf_largest = 0;
++#endif
+    for (unsigned u = 0; u < unit_count; u++) {
+       struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+       if (preamble_words + unit->words > room)
+          too_large = true;
+       if (fill > preamble_words && fill + unit->words > room) {
+          unit->starts_part = true;
++#if defined(__PROSPERO__) && PS5WL_PF
++         if (pf.t0) {
++            pf_largest = MAX2(pf_largest, fill);
++            pf_parts++;
++         }
++#endif
+          count += preamble_words;
+          fill = preamble_words;
+       }
+@@ -671,11 +989,42 @@
+    }
+ 
+    const uint64_t seq = queue->submitted_seq + 1;
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint32_t pf_payload = count;
++   uint64_t pf_first = 0;
++   const bool pf_gpu = pf.t0 && !too_large && pf_parts <= RADV_PS5_PF_SLOTS &&
++                       MAX2(pf_largest, fill) <= room - RADV_PS5_PF_WORDS &&
++                       (pf_first = atomic_load_explicit(&pf_head, memory_order_relaxed)) + pf_parts -
++                       atomic_load_explicit(&pf_tail, memory_order_acquire) <= RADV_PS5_PF_SLOTS;
++   if (pf_gpu)
++      count += pf_parts * RADV_PS5_PF_WORDS;
++   else if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_GPU_MISSING, pf.t0, pf.t0, pf_id, pf_parts, 0);
++   const uint32_t pf_depth = pf.t0 ? queue->in_flight_count : 0;
++#endif
+    const uint64_t claim_start = os_time_get_nano();
+-   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq);
++   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq
++#if defined(__PROSPERO__) && PS5WL_PF
++                                                                 , pf, pf_id
++#endif
++                                                                 );
+    const uint64_t copy_start = os_time_get_nano();
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf.t0)
++      radv_ps5_pf_emit(pf, RADV_RING_CLAIM, claim_start, copy_start, pf_id, pf_depth, seq);
++#endif
+    if (!words) {
+       simple_mtx_unlock(&queue->submit_lock);
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0) {
++         radv_ps5_pf_emit(pf, RADV_SUBMIT, pf.t0, copy_start, pf_id, origin.queue,
++                          ((uint64_t)submit->cs_count << 32) | pf_payload);
++         radv_ps5_pf_emit(pf, RADV_LOCK_HOLD, pf_locked, copy_start, pf_id, origin.queue,
++                          (uint32_t)VK_ERROR_DEVICE_LOST);
++         if (pf_gpu)
++            radv_ps5_pf_emit(pf, RADV_GPU_MISSING, pf.t0, pf.t0, pf_id, pf_parts, 0);
++      }
++#endif
+       util_dynarray_fini(&pieces);
+       util_dynarray_fini(&units);
+       if (too_large)
+@@ -686,11 +1035,25 @@
+    struct util_dynarray starts;
+    util_dynarray_init(&starts, NULL);
+    util_dynarray_append(&starts, 0u);
+-   uint32_t *at = radv_ps5_copy_streams(words, submit->initial_preamble_cs, submit->initial_preamble_count);
++   uint32_t *at = words;
++#if defined(__PROSPERO__) && PS5WL_PF
++   uint64_t pf_part = pf_first;
++   if (pf_gpu)
++      at = radv_ps5_pf_gpu_begin(at, queue, pf_part);
++#endif
++   at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+    for (unsigned u = 0; u < unit_count; u++) {
+       const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+       if (unit->starts_part) {
++#if defined(__PROSPERO__) && PS5WL_PF
++         if (pf_gpu)
++            at = radv_ps5_pf_gpu_end(at, queue, pf_part++);
++#endif
+          util_dynarray_append(&starts, (uint32_t)(at - words));
++#if defined(__PROSPERO__) && PS5WL_PF
++         if (pf_gpu)
++            at = radv_ps5_pf_gpu_begin(at, queue, pf_part);
++#endif
+          at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+       }
+       const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
+@@ -701,6 +1064,10 @@
+          at += piece->cdw;
+       }
+    }
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf_gpu)
++      at = radv_ps5_pf_gpu_end(at, queue, pf_part);
++#endif
+    radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
+    at += RADV_PS5_COMPLETION_WORDS;
+    assert((uint32_t)(at - words) == count);
+@@ -714,11 +1081,35 @@
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+       const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
+       const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
+-      submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
++
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0)
++         submitted = radv_ps5_pf_submit_part(words + start, end - start, &pf, pf_id, i);
++      else
++#endif
++         submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
+    }
+    util_dynarray_fini(&starts);
+    radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf_gpu) {
++      assert(parts == pf_parts);
++      for (unsigned i = 0; i < parts; i++)
++         pf_slots[(pf_first + i) % RADV_PS5_PF_SLOTS] = (struct radv_ps5_pf_slot){pf, seq, pf_id, i, false};
++      atomic_store_explicit(&pf_head, pf_first + parts, memory_order_release);
++   }
++   const uint64_t unlocked = pf.t0 ? radv_ps5_pf_now() : 0;
++#endif
+    simple_mtx_unlock(&queue->submit_lock);
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf.t0) {
++      radv_ps5_pf_emit(pf, RADV_SUBMIT, pf.t0, unlocked, pf_id, origin.queue,
++                       ((uint64_t)submit->cs_count << 32) | pf_payload);
++      radv_ps5_pf_emit(pf, RADV_LOCK_HOLD, pf_locked, unlocked, pf_id, origin.queue,
++                       submitted == 0 ? VK_SUCCESS : (uint32_t)VK_ERROR_DEVICE_LOST);
++      radv_ps5_pf_emit(pf, RADV_COPY, copy_start, copy_end, pf_id, parts, pf_payload);
++   }
++#endif
+    if (submitted != 0) {
+       fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
+       return VK_ERROR_DEVICE_LOST;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
+@@ -0,0 +1,58 @@
++/* Sampled native RADV profiling (PS5 only). */
++#ifndef RADV_PS5_PF_H
++#define RADV_PS5_PF_H
++
++#if defined(__PROSPERO__) && PS5WL_PF
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "pf.h"
++
++enum radv_ps5_pf_kind {
++#define PF_KIND(name, value, fields) name = value,
++#include "pf_kinds_radv.h"
++#undef PF_KIND
++};
++
++struct radv_device;
++struct radv_ps5_queue;
++
++struct radv_ps5_pf_span {
++   uint64_t t0;
++   ps5pf_rec_fn sink;
++   uint32_t tid;
++   bool comp;
++};
++
++struct radv_ps5_pf_origin {
++   uint64_t queue;
++   uint64_t tag;
++   bool comp;
++};
++
++struct radv_ps5_pf_thread {
++   struct radv_ps5_pf_origin origin;
++   uint64_t tag;
++};
++
++struct radv_ps5_pf_thread *radv_ps5_pf_thread_at(uint64_t now);
++
++uint64_t radv_ps5_pf_now(void);
++struct radv_ps5_pf_span radv_ps5_pf_begin(uint64_t now, bool comp);
++bool radv_ps5_pf_is_comp(const struct radv_device *device);
++void radv_ps5_pf_init_queue(struct radv_ps5_queue *queue);
++int radv_ps5_pf_submit_part(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *span,
++                            uint64_t id, unsigned part);
++
++static inline void
++radv_ps5_pf_emit(struct radv_ps5_pf_span span, uint32_t kind, uint64_t t0, uint64_t t1,
++                 uint64_t a, uint64_t b, uint64_t c)
++{
++   if (span.t0 && t1 >= t0)
++      span.sink(kind, span.tid, t0, t1, a, b, c);
++}
++
++#define RADV_PS5_PF_SLOTS 1024
++#define RADV_PS5_PF_STAMP_BYTES 64
++#endif
++#endif
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -5,6 +5,11 @@
+  */
+ 
+ #include "radv_ps5_platform.h"
++#include "radv_ps5_pf.h"
++#if defined(__PROSPERO__) && PS5WL_PF
++#include <pthread.h>
++#include <pthread_np.h>
++#endif
+ #include "radv_ps5_direct_ranges.h"
+ 
+ #include <assert.h>
+@@ -589,7 +594,17 @@
+ void
+ radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns)
+ {
+-   const uint64_t ns = os_time_get_nano() - started_ns;
++   const uint64_t stopped_ns = os_time_get_nano();
++   const uint64_t ns = stopped_ns - started_ns;
++#if defined(__PROSPERO__) && PS5WL_PF
++   const struct radv_ps5_pf_thread *thread =
++      ps5pf_on(started_ns) ? radv_ps5_pf_thread_at(0) : NULL;
++   const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(thread ? started_ns : 0, thread && thread->origin.comp);
++   if (pf.t0) {
++      const unsigned op = what[0] == 'a' ? 0 : what[0] == 'm' ? 1 : what[0] == 'f' ? 2 : what[0] == 'g' ? 3 : 4;
++      radv_ps5_pf_emit(pf, RADV_BO_BACKING, started_ns, stopped_ns, bytes, op, 0);
++   }
++#endif
+    if (ns < UINT64_C(20000000))
+       return;
+    static void (*log)(const char *, ...);
+@@ -1095,19 +1110,48 @@
+ static bool radv_ps5_kick_pending;
+ static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++static struct radv_ps5_pf_kick {
++   uint64_t cookie;
++   struct radv_ps5_pf_span first[2];
++} pf_kick;
++static uint64_t pf_kick_next;
++#endif
++
+ static int
+ radv_ps5_kick_body(void *unused)
+ {
+    (void)unused;
++#if defined(__PROSPERO__) && PS5WL_PF
++   const uint32_t tid = pthread_getthreadid_np();
++#endif
+    mtx_lock(&radv_ps5_kick_lock);
+    for (;;) {
+       while (!radv_ps5_kick_pending)
+          cnd_wait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock);
+       radv_ps5_kick_pending = false;
++#if defined(__PROSPERO__) && PS5WL_PF
++      struct radv_ps5_pf_kick kick;
++      const uint64_t cookie = pf_kick.cookie;
++      if (cookie) {
++         kick = pf_kick;
++         pf_kick = (struct radv_ps5_pf_kick){0};
++      }
++#endif
+       mtx_unlock(&radv_ps5_kick_lock);
+       const uint64_t started = os_time_get_nano();
+       const int32_t result = sceAgcSuspendPoint();
+-      p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
++      const uint64_t stopped = os_time_get_nano();
++      p_atomic_add(&radv_ps5_submit_ns[2], stopped - started);
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (cookie) {
++         for (unsigned i = 0; i < ARRAY_SIZE(kick.first); i++) {
++            struct radv_ps5_pf_span first = kick.first[i];
++            first.tid = tid;
++            radv_ps5_pf_emit(first, RADV_KICK, first.t0, stopped, cookie, started, (uint32_t)result);
++         }
++      }
++#endif
+       if (result != 0)
+          fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
+       mtx_lock(&radv_ps5_kick_lock);
+@@ -1125,11 +1169,18 @@
+       thrd_detach(thread);
+ }
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++static int
++radv_ps5_submit_words(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *pf,
++                      uint64_t id, unsigned part)
++{
++#else
+ int
+ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
+ {
+    (void)marker;
+    (void)marker_value;
++#endif
+    const uint64_t started = os_time_get_nano();
+    radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
+    const uint64_t flushed = os_time_get_nano();
+@@ -1141,15 +1192,56 @@
+    const uint64_t submitted = os_time_get_nano();
+    radv_ps5_submit_ns[0] += flushed - started;
+    radv_ps5_submit_ns[1] += submitted - flushed;
+-   if (result != 0)
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf)
++      radv_ps5_pf_emit(*pf, RADV_FLUSH, started, flushed, id, part, (uint64_t)count * 4);
++#endif
++   if (result != 0) {
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf)
++         radv_ps5_pf_emit(*pf, RADV_AGC, flushed, submitted, id, part, 0);
++#endif
+       return result;
++   }
+    call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
+    mtx_lock(&radv_ps5_kick_lock);
++#if defined(__PROSPERO__) && PS5WL_PF
++   uint64_t cookie = 0;
++   if (pf) {
++      if (!pf_kick.cookie)
++         pf_kick.cookie = ++pf_kick_next;
++      cookie = pf_kick.cookie;
++      if (!pf_kick.first[pf->comp].t0) {
++         pf_kick.first[pf->comp] = *pf;
++         pf_kick.first[pf->comp].t0 = submitted;
++      }
++   }
++#endif
+    radv_ps5_kick_pending = true;
+    cnd_signal(&radv_ps5_kick_wanted);
+    mtx_unlock(&radv_ps5_kick_lock);
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (pf)
++      radv_ps5_pf_emit(*pf, RADV_AGC, flushed, submitted, id, part, cookie);
++#endif
+    return 0;
+ }
++
++#if defined(__PROSPERO__) && PS5WL_PF
++int
++radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
++{
++   (void)marker;
++   (void)marker_value;
++   return radv_ps5_submit_words(words, count, NULL, 0, 0);
++}
++
++int
++radv_ps5_pf_submit_part(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *span, uint64_t id, unsigned part)
++{
++   return radv_ps5_submit_words(words, count, span, id, part);
++}
++#endif
+ 
+ void
+ radv_ps5_submit_times(uint64_t times[3])
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "radv_ps5_winsys.h"
++#include "radv_ps5_pf.h"
+ 
+ #include <assert.h>
+ #include <stdio.h>
+@@ -74,7 +75,11 @@
+       fprintf(stderr, "radv/ps5: no submission ring: %s; no device\n", radv_ps5_memory_error());
+       return;
+    }
+-   if (!radv_ps5_memory_alloc(RADV_PS5_PAGE_BYTES, RADV_PS5_PAGE_BYTES, true, &queue->marker_memory)) {
++   uint64_t marker_bytes = RADV_PS5_PAGE_BYTES;
++#if defined(__PROSPERO__) && PS5WL_PF
++   marker_bytes += RADV_PS5_PF_SLOTS * RADV_PS5_PF_STAMP_BYTES;
++#endif
++   if (!radv_ps5_memory_alloc(marker_bytes, RADV_PS5_PAGE_BYTES, true, &queue->marker_memory)) {
+       fprintf(stderr, "radv/ps5: no completion marker: %s; no device\n", radv_ps5_memory_error());
+       radv_ps5_memory_free(&queue->ring);
+       return;
+@@ -667,6 +672,9 @@
+    ws->debug_flags = debug_flags;
+    ws->perftest_flags = perftest_flags;
+    ws->queue = queue;
++#if defined(__PROSPERO__) && PS5WL_PF
++   radv_ps5_pf_init_queue(queue);
++#endif
+    ws->created_ms = os_time_get_nano() / 1000000;
+    simple_mtx_lock(&radv_ps5_devices_lock);
+    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -79,7 +79,10 @@ struct radv_ps5_winsys {
+    struct radeon_info info;
+    uint64_t debug_flags;
+    uint64_t perftest_flags;
+    struct radv_ps5_queue *queue;
++#if defined(__PROSPERO__) && PS5WL_PF
++   bool pf_comp;
++#endif
+ 
+    uint64_t allocated_vram;
+    uint64_t allocated_gtt;
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -755,6 +755,10 @@
+       /* Drop the lock while we wait */
+       mtx_unlock(&queue->submit.mutex);
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (submit->pf_queued && queue->pf_stamp_submit)
++         queue->pf_stamp_submit(queue, submit, true);
++#endif
+       result = vk_sync_wait_many(queue->base.device,
+                                  submit->wait_count, submit->waits,
+                                  VK_SYNC_WAIT_PENDING, UINT64_MAX);
+@@ -1053,6 +1057,10 @@
+    struct vk_device *device = queue->base.device;
+    VkResult result;
+ 
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (queue->pf_stamp_submit)
++      queue->pf_stamp_submit(queue, submit, false);
++#endif
+    /* If this device supports threaded submit, we can't rely on the client
+     * ordering requirements to ensure submits happen in the right order.  Even
+     * if this queue doesn't have a submit thread, another queue (possibly in a
+diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
+--- a/src/vulkan/runtime/vk_queue.h
++++ b/src/vulkan/runtime/vk_queue.h
+@@ -70,6 +70,9 @@
+     */
+    VkResult (*driver_submit)(struct vk_queue *queue,
+                              struct vk_queue_submit *submit);
++#if defined(__PROSPERO__) && PS5WL_PF
++   void (*pf_stamp_submit)(struct vk_queue *queue, struct vk_queue_submit *submit, bool pickup);
++#endif
+ 
+    struct {
+       /** Current submit mode
+@@ -269,6 +272,10 @@
+ 
+ struct vk_queue_submit {
+    struct list_head link;
++#if defined(__PROSPERO__) && PS5WL_PF
++   uint64_t pf_queued, pf_pickup, pf_tag;
++   uint32_t pf_caller_tid;
++#endif
+ 
+    uint32_t wait_count;
+    uint32_t command_buffer_count;

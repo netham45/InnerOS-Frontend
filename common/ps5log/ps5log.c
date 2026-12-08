@@ -18,7 +18,11 @@
 #include <unistd.h>
 #include <stdatomic.h>
 
+#if defined(PS5WL_PF) && PS5WL_PF
+#define RING_LINES 16384 /* Retain a complete simultaneous profiling window. */
+#else
 #define RING_LINES 256
+#endif
 #define LINE_BYTES 1024
 #define MAX_CLIENTS 16
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "fatal logger requires lock-free fd slots");
@@ -74,9 +78,17 @@ static void *serve(void *unused) {
     active_clients = clients;
     for (size_t i = 0; i < MAX_CLIENTS; ++i)
         clients[i].fd = -1;
+#if defined(PS5WL_PF) && PS5WL_PF
+    int replay_pending = 0;
+#endif
     for (;;) {
         struct pollfd incoming = { .fd = listener, .events = POLLIN };
+#if defined(PS5WL_PF) && PS5WL_PF
+        int ready = poll(&incoming, 1, replay_pending ? 0 : 10);
+        replay_pending = 0;
+#else
         int ready = poll(&incoming, 1, 10);
+#endif
         if (ready > 0 && (incoming.revents & POLLIN)) {
             /* Bounded acceptance keeps a busy listener from starving delivery. */
             for (size_t accepted = 0; accepted < MAX_CLIENTS; ++accepted) {
@@ -112,7 +124,18 @@ static void *serve(void *unused) {
                 pthread_mutex_unlock(&lock);
                 continue;
             }
+#if defined(PS5WL_PF) && PS5WL_PF
+            unsigned sends = 0;
+#endif
             while (client->next < next_line) {
+#if defined(PS5WL_PF) && PS5WL_PF
+                /* A large reconnect backlog must not hold the producer lock
+                 * across an entire replay, even if every send succeeds. */
+                if (sends++ == 64) {
+                    replay_pending = 1;
+                    break;
+                }
+#endif
                 size_t slot = client->next % RING_LINES;
                 int flags = 0;
 #ifdef MSG_NOSIGNAL
@@ -231,6 +254,9 @@ void ps5log(const char *fmt, ...) {
     do {
         const char *end = strchr(start, '\n');
         size_t remaining = end ? (size_t)(end - start) : strlen(start);
+#if defined(PS5WL_PF) && PS5WL_PF
+        const int packed_pf = !strncmp(start, "pfb ", 4);
+#endif
         /* Split oversized physical lines rather than losing their suffixes. */
         do {
             size_t slot = next_line % RING_LINES;
@@ -243,10 +269,20 @@ void ps5log(const char *fmt, ...) {
             lengths[slot] = (size_t)prefix + count + 1;
             ring[slot][lengths[slot] - 1] = '\n';
             ring[slot][lengths[slot]] = '\0';
-            fwrite(ring[slot], 1, lengths[slot], stderr);
-            void (*sink)(const char *, size_t) = atomic_load_explicit(&line_sink_fn, memory_order_acquire);
-            if (sink)
-                sink(ring[slot], lengths[slot]);
+#if defined(PS5WL_PF) && PS5WL_PF
+            /* Packed PF data is archived from TCP, not the shared flight
+             * queue. Don't mirror into the running server's stderr forwarder. */
+            if (packed_pf) {
+                if (listener < 0)
+                    fwrite(ring[slot], 1, lengths[slot], stderr);
+            } else
+#endif
+            {
+                fwrite(ring[slot], 1, lengths[slot], stderr);
+                void (*sink)(const char *, size_t) = atomic_load_explicit(&line_sink_fn, memory_order_acquire);
+                if (sink)
+                    sink(ring[slot], lengths[slot]);
+            }
             next_line++;
             start += count;
             remaining -= count;

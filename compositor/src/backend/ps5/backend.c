@@ -97,6 +97,9 @@ struct ps5_backend {
  bool flip_deferred;      /* the commit's flip waits for its render */
  bool done_outstanding;   /* a render-done report for the current commit has not been handled yet */
  unsigned done_seq;       /* the commit_seq that report is for */
+#if PS5WL_PF
+ uint32_t pf_flip_commit_seq; /* successful VideoOut submit, zero for idle/test */
+#endif
 #if PS5WL_FLIP_TIMING
  struct ps5_flip_timing flip_timing;
  uint64_t flip_timing_report_ns;
@@ -250,6 +253,29 @@ static uint64_t mono_ns(void) {
  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
  return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
+
+#if PS5WL_PF
+struct pcomp_frame_event pcomp_frame_event;
+
+static int pcomp_submit_flip(struct ps5_backend *b, unsigned index, uint64_t flip_id, uint32_t commit_seq) {
+ PCOMP_START(t);
+ int rc = sceVideoOutSubmitFlip(b->video, index, 1, flip_id);
+ PCOMP_END(COMP_FLIP_SUBMIT, t, commit_seq, flip_id, ((uint64_t)index << 32) | (uint32_t)rc);
+ if (rc == 0) b->pf_flip_commit_seq = commit_seq;
+ return rc;
+}
+static void pcomp_send_frame(struct wlr_output *output, unsigned reason) {
+ const uint64_t t = pcomp_pf_start();
+ if (t) pcomp_frame_event = (struct pcomp_frame_event){t, reason};
+ wlr_output_send_frame(output);
+ if (t) pcomp_frame_event.t = 0;
+}
+#define VIDEOOUT_SUBMIT(b, index, flip_id, commit_seq) pcomp_submit_flip((b), (index), (flip_id), (commit_seq))
+#define VIDEOOUT_FRAME(output, reason) pcomp_send_frame((output), (reason))
+#else
+#define VIDEOOUT_SUBMIT(b, index, flip_id, commit_seq) sceVideoOutSubmitFlip((b)->video, (index), 1, (flip_id))
+#define VIDEOOUT_FRAME(output, reason) wlr_output_send_frame(output)
+#endif
 /* Every successful SubmitFlip: where in the vblank interval it was submitted (flip_timing build only). */
 static void flip_submitted(struct ps5_backend *b, int idle) {
 #if PS5WL_FLIP_TIMING
@@ -365,7 +391,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
    }
    b->flip_deferred = true;
   } else {
-   int rc = sceVideoOutSubmitFlip(b->video, buffer->index, 1, b->flips + 1);
+   PCOMP_EVENT(COMP_RENDER_DONE, output->commit_seq + 1, 0, 1);
+   int rc = VIDEOOUT_SUBMIT(b, buffer->index, b->flips + 1, output->commit_seq + 1);
    if (rc) { wlr_buffer_unlock(locked); ps5log("GPU SubmitFlip rc=%#x", rc); return false; }
    flip_submitted(b, 0);
    if (b->render_wait) ps5_render_wait_post(b->render_wait, output->commit_seq + 1);
@@ -375,6 +402,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   b->pending_index = buffer->index; b->pending = true;
   b->commit_seq = output->commit_seq + 1;
   PDISP_BACKEND_COMMIT(b->commit_seq);
+  PCOMP_EVENT(COMP_OUTPUT_COMMIT, b->commit_seq, point, buffer->index);
   flight_record(b, FLIGHT_COMMIT, mono_ns(), buffer->index, 0, true);
 
   if (++b->composites == 1 || b->composites % (60 * 15) == 0)
@@ -414,7 +442,8 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  __asm__ volatile("sfence" ::: "memory");
  wlr_buffer_end_data_ptr_access(s->buffer);
  pixman_region32_fini(&damage);
- int rc = sceVideoOutSubmitFlip(b->video, b->next, 1, b->flips + 1);
+ PCOMP_EVENT(COMP_RENDER_DONE, output->commit_seq + 1, 0, 1);
+ int rc = VIDEOOUT_SUBMIT(b, b->next, b->flips + 1, output->commit_seq + 1);
  if (rc) { ps5log("SubmitFlip rc=%#x", rc); return false; }
  pixman_region32_clear(&b->stale[b->next]);
  flip_submitted(b, 0);
@@ -426,6 +455,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  flight_record(b, FLIGHT_COMMIT, mono_ns(), b->pending_index, 0, true);
 
  PDISP_BACKEND_COMMIT(b->commit_seq);
+ PCOMP_EVENT(COMP_OUTPUT_COMMIT, b->commit_seq, 0, b->pending_index);
  b->done_outstanding = b->render_wait != NULL; b->done_seq = b->commit_seq;
  if (b->render_wait) ps5_render_wait_post(b->render_wait, b->commit_seq); /* the CPU copy above is the render */
  if (++b->composites == 1 || b->composites % (60 * 15) == 0)
@@ -440,11 +470,20 @@ static void output_destroy(struct wlr_output *output) {
 static const struct wlr_output_impl output_impl = {
  .test = output_test, .commit = output_commit, .destroy = output_destroy,
 };
-struct flip_message { struct timespec when; int error; };
+struct flip_message {
+ struct timespec when;
+ int error;
+#if PS5WL_PF
+ uint32_t pf_tid;
+#endif
+};
 static void *flip_thread(void *data) {
  struct ps5_backend *b = data;
  if (ps5_safety_thread_stack(1)) { ps5log("flip thread sigaltstack failed errno=%d", errno); return NULL; }
  ps5_ui_thread_priority("videoout-flip");
+#if PS5WL_PF
+ const uint32_t pf_tid = pcomp_pf_tid();
+#endif
 #if PS5WL_PROFILE
  struct gpud_profile profile;
  static const char *const reasons[] = { "videoout-wait", "flip-pipe", "other" };
@@ -468,6 +507,9 @@ static void *flip_thread(void *data) {
   const struct gpud_profile_stamp pipe_start = gpud_profile_now();
 #endif
   struct flip_message msg = {0}; clock_gettime(CLOCK_MONOTONIC, &msg.when);
+#if PS5WL_PF
+ msg.pf_tid = pf_tid;
+#endif
   /* At most one outstanding flip, so this small blocking write cannot fill the pipe. */
   ssize_t wrote = write(b->pipefd[1], &msg, sizeof(msg));
 #if PS5WL_PROFILE
@@ -485,7 +527,7 @@ static int idle_flip(void *data) {
  struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_idle_flip");
  struct ps5_backend *b = data;
  if (!b->pending && b->output.enabled) {
-  int rc = sceVideoOutSubmitFlip(b->video, b->displayed, 1, b->flips + 1);
+  int rc = VIDEOOUT_SUBMIT(b, b->displayed, b->flips + 1, 0);
   b->pending_index = b->displayed;
   if (rc == 0) {
    const uint64_t hash = flight_hash(b, NULL);
@@ -525,6 +567,22 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   ps5_safety_marker_leave(marker);
   return 0;
  }
+#if PS5WL_PF
+ const uint32_t pf_commit_seq = b->pf_flip_commit_seq;
+ PCOMP_EVENT(COMP_FLIP_HANDLE, pf_commit_seq, b->flips + 1, b->pending_index);
+ const uint64_t pf_received = pcomp_pf_timespec_ns(&msg.when);
+ if (ps5pf_on(pf_received)) {
+  const uint64_t period = b->pacing.period_ns;
+  const uint64_t prev = b->pacing.last_flip_ns;
+  uint64_t missed = UINT64_MAX;
+  if (period && prev && pf_received > prev) {
+   const uint64_t intervals = (pf_received - prev + (period - 1) / 2) / period;
+   missed = intervals > 1 ? intervals - 1 : 0;
+  }
+  ps5pf_rec(COMP_FLIP_RECV, msg.pf_tid, pf_received, pf_received, pf_commit_seq, b->flips + 1, b->pending_index);
+  ps5pf_rec(COMP_VBLANK, msg.pf_tid, pf_received, pf_received, pf_commit_seq, b->flips + 1, missed);
+ }
+#endif
 #if PS5WL_PROFILE
  const struct gpud_profile_stamp profile_now = gpud_profile_now();
  if (b->profile_last_main.wall_ns)
@@ -654,7 +712,7 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
    rc, (unsigned long long)status[3], (unsigned long long)b->flips);
  }
  PDISP_FRAME_EVENT(PDISP_EV_FLIP_READY);
- wlr_output_send_frame(&b->output);
+ VIDEOOUT_FRAME(&b->output, 0);
  PDISP_FRAME_EVENT_END();
  /* Keep the hardware clock alive even when the scene has no damage, but as LATE as the vblank allows (flip_pacing.h): a
   * guest frame that arrives before the deadline is composed and flipped at once for the next vblank; re-flipping here would
@@ -670,13 +728,16 @@ static int render_ready(int fd, uint32_t mask, void *data) {
  (void)fd; (void)mask;
  struct ps5_backend *b = data; struct ps5_render_done done;
  while (ps5_render_wait_take(b->render_wait, &done)) {
-  flight_record(b, FLIGHT_RENDER, mono_ns(), b->pending_index, 0, done.ok);
+  const uint64_t handled = mono_ns();
+  flight_record(b, FLIGHT_RENDER, handled, b->pending_index, 0, done.ok);
+  PCOMP_AT(COMP_RENDER_HANDLED, handled, done.commit_seq,
+   done.commit_seq == b->done_seq ? b->flight_point : 0, done.ok);
   if (!done.ok) flight_dump(b, "render-wait-failed");
 
   if (!done.ok) ps5log("render wait failed or timed out commit_seq=%u: flipping anyway", done.commit_seq);
   if (b->flip_deferred && done.commit_seq == b->commit_seq) {
    b->flip_deferred = false;
-   int rc = sceVideoOutSubmitFlip(b->video, b->pending_index, 1, b->flips + 1);
+   int rc = VIDEOOUT_SUBMIT(b, b->pending_index, b->flips + 1, b->commit_seq);
    if (rc) {
     static const char failed[] = "STOP VideoOut flip submit failed; preserving GPU mappings\n";
     ps5log("GPU SubmitFlip rc=%#x", rc);
@@ -688,6 +749,20 @@ static int render_ready(int fd, uint32_t mask, void *data) {
   }
   if (done.commit_seq == b->done_seq) b->done_outstanding = false;
   if (b->render_done) b->render_done(b->render_done_data, done.commit_seq);
+#if PS5WL_PF
+  /* Only a sampled pass owns this query point. Collect it even when render
+   * completion just crossed the end of the window. */
+  if (done.ok && done.commit_seq == b->done_seq &&
+      b->flight_point && pcomp_pf_gpu_clock) {
+   uint64_t ticks[2];
+   if (wlr_vk_renderer_pf_read(b->renderer, b->flight_point, ticks)) {
+    const uint64_t t0 = pcomp_pf_gpu_clock(ticks[0]);
+    const uint64_t t1 = pcomp_pf_gpu_clock(ticks[1]);
+    if (t0 && t1 >= t0 && (ps5pf_on(t0) || ps5pf_on(t1)))
+     ps5pf_rec(COMP_GPU_PASS, pcomp_pf_tid(), t0, t1, done.commit_seq, b->flight_point, 0);
+   }
+  }
+#endif
  }
  ps5_safety_marker_leave(marker);
  return 0;
@@ -699,7 +774,7 @@ static void first_frame(void *data) {
   * completion emits the first renderable frame; don't render while pending. */
  if (!b->pending) {
   PDISP_FRAME_EVENT(PDISP_EV_FIRST);
-  wlr_output_send_frame(&b->output);
+  VIDEOOUT_FRAME(&b->output, 2);
   PDISP_FRAME_EVENT_END();
  }
  ps5_safety_marker_leave(marker);
@@ -725,7 +800,7 @@ static bool backend_start(struct wlr_backend *base) {
   ((uint32_t *)b->buffers[1].data)[index] = 0xff604020u;
  }
  __asm__ volatile("sfence" ::: "memory");
- int rc = sceVideoOutSubmitFlip(b->video, 0, 1, 1);
+ int rc = VIDEOOUT_SUBMIT(b, 0, 1, 0);
  ps5log("VIDEOOUT_ONLY first SubmitFlip rc=%#x", rc);
  if (rc) return false;
  b->pending = true; b->pending_index = 0; b->next = 1;

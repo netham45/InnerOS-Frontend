@@ -73,7 +73,10 @@ runs:
             cap=150000000
             ;;
           ps5-ci)
-            recipe=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$PS5_RECIPE" "$PS5WL_DATA_ROOT" "$PS5WL_GPU_TIMELINE" | sha256sum | cut -d' ' -f1)
+            pf_capture=${PS5WL_PF:-0}
+            [[ "$pf_capture" == 0 || "$pf_capture" == 1 ]]
+            echo "PS5WL_PF=$pf_capture" >> "$GITHUB_ENV"
+            recipe=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$PS5_RECIPE" "$PS5WL_DATA_ROOT" "$PS5WL_GPU_TIMELINE" "$pf_capture" | sha256sum | cut -d' ' -f1)
             paths=$'build/host/sysroot\nbuild/host/sources\nbuild/ps5/sysroot\nbuild/ps5/cross.ini\nbuild/ps5/native.ini\nbuild/ps5/runtime\nbuild/ps5/pulseaudio\nbuild/mesa/sources\nbuild/mesa/tools\nbuild/mesa/ps5'
             cap=300000000
             native=$(printf '%s\n' "$image_id" 'mesa-native' | sha256sum | cut -d' ' -f1)
