@@ -1,0 +1,25 @@
+From: ps5wl contributors
+Subject: [PATCH] venus: record independent commands beside pending descriptor allocation
+
+Only descriptor set lookups need to wait for unpublished IDs. Native command
+recording that names no descriptor set can overlap an outstanding allocation.
+
+--- a/src/venus/vkr_lanes.c
++++ b/src/venus/vkr_lanes.c
+@@ -127,12 +127,12 @@
+       }
+       s->collect = !s->suppress && !reply && eligible(type);
+       if (s->collect && !vkr_context_get_fatal(ctx)) {
+-         /* Only allocation/reset can be decoded while descriptor IDs are
+-          * unsettled: both look up their pool/layouts, never a pending set.
++         /* Commands that never name a descriptor set can record alongside a
++          * pending allocation. Only lookups of unsettled set IDs must wait.
+           */
+          if (venus_lanes_changing_ids(s->queue) &&
+-             type != VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT &&
+-             type != VK_COMMAND_TYPE_vkResetDescriptorPool_EXT)
++             (type == VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT ||
++              type == VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT))
+             drain(s);
+          if (!s->guard) {
+             mtx_lock(&ctx->lane_guard);

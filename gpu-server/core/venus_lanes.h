@@ -20,14 +20,15 @@ enum venus_lane_family { VENUS_LANE_COMMAND, VENUS_LANE_DESCRIPTOR };
 struct venus_lanes *venus_lanes_create(bool parallel, const atomic_bool *running);
 void venus_lanes_destroy(struct venus_lanes *q);
 
-/* Keys are live pool identities retained by the caller through drain. Two
- * distinct keys in the same wave run independently. An exclusive pool op
- * changes the frontend handle namespace; do not prepare another op for that
- * pool before it commits. Crossing command/descriptor families is a barrier.
+/* Keys are live pool identities retained by the caller through drain. A wave
+ * has one worker per family; operations on one pool remain FIFO. A descriptor
+ * mutation orders after earlier command work, and later command work waits
+ * for it, without serializing independent descriptor allocations.
  */
 void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
                         const void *pool, bool exclusive, size_t size,
                         venus_lane_call run, venus_lane_commit commit);
+void venus_lanes_order_descriptor_mutation(struct venus_lanes *q, void *record);
 bool venus_lanes_seal(struct venus_lanes *q, uint32_t head);
 bool venus_lanes_drain(struct venus_lanes *q, void *ring, venus_lane_head publish);
 bool venus_lanes_pending(const struct venus_lanes *q);

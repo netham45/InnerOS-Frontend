@@ -1469,9 +1469,12 @@ thread clock only in selected batches and includes its measurement overhead.
 ### Ordered pool lanes
 
 The first 128 KiB ring per context uses ordered pool lanes unconditionally.
-The two native workers start only when a wave has independent work from two
-different command or descriptor pools; single-pool waves stay inline. The
-three `PS5WL_VENUS_PROFILE` values above control diagnostics only and cannot
+The two native workers start when a wave has independent work in two pools,
+including one command pool and one descriptor pool; single-pool waves stay
+inline. Descriptor updates and resets depend on prior command recording,
+and subsequent commands wait for those mutations, not for unrelated
+descriptor allocations.
+The three `PS5WL_VENUS_PROFILE` values above control diagnostics only and cannot
 disable the lanes. Compiler threads already have separate Venus TLS rings:
 the primary ring's descriptor and command recording, not compiler-ring
 pipeline creation, is the serial bottleneck in pf8. The console must still
@@ -1482,9 +1485,9 @@ One selected 128 KiB ring per context can stage at most 256 actions and
 with variable arrays copied into the bounded arena. Command pool operations
 stay FIFO; descriptor reset and async allocate close their own pool until
 the parser commits the new namespace. Lookups that can use pending set IDs
-drain first. Different command and descriptor families, multi-pool writes
-and copies, unsupported structures, submit and reply-generating calls drain
-before continuing on the existing path. TLS/control object lifetime changes
+drain first. Multi-pool descriptor writes and copies, unsupported structures,
+submit and reply-generating calls drain before continuing on the existing
+path. TLS/control object lifetime changes
 cannot overtake an active wave; no lifetime guard is held across a ring wait
 or a native submit. A worker never owns a shared decoder, reply encoder or
 indirect stream mapping.
@@ -1499,7 +1502,7 @@ an FPS gain; sampled op timings can cover staging, and the ring thread clock
 excludes worker CPU. Descriptor wrappers survive reset up to the pool's peak
 live count and are freed on pool destruction rather than being reallocated
 every frame. RADV also recycles the raw storage for freeable descriptor sets.
-The PS5 Mesa disk-cache path copies each write into a mutex-protected FIFO;
+The PS5 Mesa disk-cache path copies or takes ownership of each write in a FIFO;
 up to four existing cache workers drain it. A full worker queue cannot block
 pipeline creation or silently discard entries. Console startup/shutdown logs
 and repeated-run hit rates establish actual cache persistence.

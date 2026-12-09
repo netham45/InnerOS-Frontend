@@ -10,7 +10,7 @@ enum { LANES = 2, RECORDS = 256, ARENA_BYTES = 32 * 1024 };
 struct job {
     venus_lane_call run;
     venus_lane_commit commit;
-    unsigned offset, next, lane, ticket;
+    unsigned offset, next, lane, ticket, dependency[LANES];
 };
 struct head {
     uint32_t seqno;
@@ -19,7 +19,8 @@ struct head {
 };
 struct lane {
     const void *pool;
-    unsigned first, last, count, done, wanted;
+    enum venus_lane_family family;
+    unsigned first, last, count, done;
     bool exclusive;
     pthread_t thread;
     struct venus_lanes *owner;
@@ -36,7 +37,7 @@ struct venus_lanes {
     struct head head[RECORDS];
     unsigned nr, heads, used;
     unsigned head_sequence;
-    enum venus_lane_family family;
+    unsigned latest_mutation[LANES];
     _Alignas(max_align_t) unsigned char arena[ARENA_BYTES];
     struct venus_lane_stats stats;
 };
@@ -61,11 +62,16 @@ static void *worker(void *arg)
         unsigned i = lane->first;
         while (i) {
             const struct job *job = &q->job[i];
+            for (unsigned other = 0; other < LANES; other++) {
+                if (other == job->lane) continue;
+                while (q->lane[other].done < job->dependency[other])
+                    pthread_cond_wait(&q->progress, &q->lock);
+            }
             pthread_mutex_unlock(&q->lock);
             if (running(q)) job->run(q->arena + job->offset);
             pthread_mutex_lock(&q->lock);
             lane->done = job->ticket;
-            if (lane->done == lane->wanted) pthread_cond_signal(&q->progress);
+            pthread_cond_broadcast(&q->progress);
             i = job->next;
         }
     }
@@ -138,12 +144,17 @@ void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
 {
     const unsigned align = _Alignof(max_align_t);
     const unsigned offset = (q->used + align - 1) & ~(align - 1);
-    if (!pool || q->nr == RECORDS || q->heads == RECORDS || size > ARENA_BYTES - offset ||
-        (q->nr && q->family != family)) return NULL;
+    if (!pool || q->nr == RECORDS || q->heads == RECORDS || size > ARENA_BYTES - offset)
+        return NULL;
 
     unsigned i = 0;
-    while (i < LANES && q->lane[i].pool && q->lane[i].pool != pool) i++;
-    if (i == LANES) return NULL;
+    while (i < LANES && (!q->lane[i].pool || q->lane[i].pool != pool ||
+                         q->lane[i].family != family)) i++;
+    if (i == LANES) {
+        i = 0;
+        while (i < LANES && q->lane[i].pool) i++;
+        if (i == LANES) return NULL;
+    }
     struct lane *lane = &q->lane[i];
     if (lane->count && (lane->exclusive || exclusive)) return NULL;
     const unsigned job = ++q->nr;
@@ -151,13 +162,28 @@ void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
     else lane->first = job;
     lane->last = job;
     lane->pool = pool;
+    lane->family = family;
     lane->exclusive = exclusive;
-    q->family = family;
     q->changing_ids |= exclusive;
     q->job[job] = (struct job){ .run = run, .commit = commit, .offset = offset,
                                .lane = i, .ticket = ++lane->count };
+    if (family == VENUS_LANE_COMMAND)
+        for (unsigned other = 0; other < LANES; other++)
+            if (q->lane[other].pool && q->lane[other].family == VENUS_LANE_DESCRIPTOR)
+                q->job[job].dependency[other] = q->latest_mutation[other];
     q->used = offset + size;
     return q->arena + offset;
+}
+
+void venus_lanes_order_descriptor_mutation(struct venus_lanes *q, void *record)
+{
+    assert(q->nr && record == q->arena + q->job[q->nr].offset);
+    struct job *job = &q->job[q->nr];
+    assert(q->lane[job->lane].family == VENUS_LANE_DESCRIPTOR);
+    for (unsigned other = 0; other < LANES; other++)
+        if (q->lane[other].pool && q->lane[other].family == VENUS_LANE_COMMAND)
+            job->dependency[other] = q->lane[other].count;
+    q->latest_mutation[job->lane] = job->ticket;
 }
 
 bool venus_lanes_seal(struct venus_lanes *q, uint32_t head)
@@ -209,7 +235,6 @@ bool venus_lanes_drain(struct venus_lanes *q, void *ring, venus_lane_head publis
         if (parallel) {
             struct lane *lane = &q->lane[job->lane];
             pthread_mutex_lock(&q->lock);
-            lane->wanted = job->ticket;
             while (lane->done < job->ticket) pthread_cond_wait(&q->progress, &q->lock);
             pthread_mutex_unlock(&q->lock);
         } else if (commit_ok && running(q)) {
@@ -231,10 +256,11 @@ bool venus_lanes_drain(struct venus_lanes *q, void *ring, venus_lane_head publis
     for (unsigned i = 0; i < LANES; i++) {
         q->lane[i].pool = NULL;
         q->lane[i].first = q->lane[i].last = q->lane[i].count = 0;
-        q->lane[i].done = q->lane[i].wanted = 0;
+        q->lane[i].done = 0;
     }
     if (parallel) pthread_mutex_unlock(&q->lock);
     q->nr = q->heads = q->used = 0;
+    for (unsigned i = 0; i < LANES; i++) q->latest_mutation[i] = 0;
     q->changing_ids = false;
     return commit_ok;
 }

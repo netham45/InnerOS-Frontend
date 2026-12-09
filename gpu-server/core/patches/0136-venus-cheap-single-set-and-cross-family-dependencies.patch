@@ -1,0 +1,40 @@
+From: ps5wl contributors
+Subject: [PATCH] venus: order descriptor mutations with command workers and avoid singleton arena arrays
+
+The descriptor and command workers can overlap independent native calls.
+Order descriptor updates and resets after prior command work; order subsequent
+command work after them. Keep single-set allocation bookkeeping on the stack.
+
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -314,6 +314,7 @@
+          *job = (struct reset_job){ .ctx = ctx, .pool = pool, .call = vk->ResetDescriptorPool,
+                                     .device = args->device, .native_pool = args->descriptorPool,
+                                     .flags = args->flags };
++         venus_lanes_order_descriptor_mutation(vkr_lane_current->queue, job);
+          args->ret = VK_SUCCESS;
+          return;
+       }
+@@ -350,8 +351,12 @@
+    const struct venus_cost_stamp total = venus_cost_begin(m);
+    struct venus_cost_stamp phase = venus_cost_begin(m);
+    struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)dispatch->decoder;
+-   struct vkr_descriptor_set **sets = vkr_cs_decoder_alloc_temp_array(dec, sizeof(*sets), count);
+-   VkDescriptorSet *native = vkr_cs_decoder_alloc_temp_array(dec, sizeof(*native), count);
++   struct vkr_descriptor_set *single_set;
++   VkDescriptorSet single_native;
++   struct vkr_descriptor_set **sets = count == 1 ? &single_set :
++      vkr_cs_decoder_alloc_temp_array(dec, sizeof(*sets), count);
++   VkDescriptorSet *native = count == 1 ? &single_native :
++      vkr_cs_decoder_alloc_temp_array(dec, sizeof(*native), count);
+    uint32_t built = 0;
+    args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (sets && native) {
+@@ -551,6 +556,7 @@
+                                              sizeof(*job) + bytes, update_run, NULL);
+    if (!job)
+       return false;
++   venus_lanes_order_descriptor_mutation(vkr_lane_current->queue, job);
+ 
+    vn_replace_vkUpdateDescriptorSets_args_handle(args);
+    job->call = vk->UpdateDescriptorSets;
