@@ -233,6 +233,7 @@ struct pf_dump {
     uint32_t end[PF_MAX_LINES];
     uint32_t lines, records, dropped;
     unsigned headers;
+    char header[PF_MAX_HEADERS][PF_BARE_LINE + 1];
     uint64_t base;
 };
 
