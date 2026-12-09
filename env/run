@@ -69,7 +69,7 @@ if [[ ${1:-} == --build ]]; then
     exit
 fi
 # Keep container tools and image transport on the workspace filesystem.
-args=(run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
+args=(run --rm --network=host --user "$(id -u):$(id -g)"
       --volume "$repo:$repo" --volume "$scratch:/tmp" --workdir "$PWD"
       --env "HOME=$repo/.cache/home" --env "XDG_CACHE_HOME=$repo/.cache"
       --env TMPDIR --env TMP --env TEMP --env PS5WL_BUILD_ENV=1
@@ -78,6 +78,9 @@ args=(run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
       --env "PS5_PAYLOAD_SDK=${PS5_PAYLOAD_SDK:-$repo/.sdk}"
       --env "PS5_HOST=${PS5_HOST:-192.168.3.211}"
       --env "PLDMGR_PORT=${PLDMGR_PORT:-8084}")
+# Rootful Podman on WSL cannot mount sysfs with host networking in a
+# keep-id user namespace. Root already has matching uid/gid, so needs none.
+if (( EUID != 0 )); then args+=(--userns=keep-id); fi
 if [[ ${PS5WL_CI_CCACHE:-0} == 1 ]]; then
     mkdir -p "$repo/.cache/ccache"
     args+=(--volume "$repo/.cache/ccache:$repo/.cache/ccache"
