@@ -1,0 +1,57 @@
+Wait the native Venus producer fence on every sampled-image use, not just
+when first importing the backing. A later Venus frame can rewrite the same
+already-imported allocation; retain an fd for its lifetime and refuse a GL
+read if its owner is gone, the wait hook is absent, or the fence does not retire.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -4372,4 +4372,10 @@
+ 
+-/* VTest waits the Venus producer's submitted fence prefix before import.
+- * Only verified native aliases may be sampled; never upload pixels. */
++static int (*venus_wait_producer)(int fd, unsigned timeout_ms);
++void vrend_renderer_set_venus_wait(int (*wait)(int fd, unsigned timeout_ms))
++{
++   venus_wait_producer = wait;
++}
++
++/* The first aliased source use drains Venus writes before the GL command.
++ * Its read lease persists until the command's GL completion fence (0127). */
+ static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
+@@ -4386,3 +4392,11 @@ vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
+    if (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch)
+       return 0;
++   const int wait = venus_wait_producer && gr->venus_fd >= 0 ?
++      venus_wait_producer(gr->venus_fd, 5000) : -ENOSYS;
++   if (wait) {
++      virgl_warn("venus linear alias refused: producer fence wait rc=%d\n", wait);
++      VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id,
++                  gr->base.width0 * (uint64_t)gr->base.height0 * 4, 0);
++      return EINVAL;
++   }
+    gr->venus_last_submit = venus_submit_epoch;
+@@ -15002,5 +15016,11 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    if (!gr)
+       return vrend_venus_alias_refuse(ctx, args, "resource allocation", ENOMEM);
+-   gr->venus_fd = -1; /* GL memory object owns its fd; never close stdin. */
++   gr->venus_fd = dup(res->fd);
++   if (gr->venus_fd < 0) {
++      const int error = errno;
++      vrend_renderer_resource_destroy(gr);
++      return vrend_venus_alias_refuse(ctx, args, "producer fence fd duplication", error);
++   }
++   gr->venus_imported = true; /* destructor owns the wait fd on all later paths */
+    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+    int fd = dup(res->fd);
+@@ -15070,3 +15090,2 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    gr->venus_shared = true;
+-   gr->venus_imported = true;
+    gr->is_imported = false; /* GL_BGRA8_EXT already decodes native B8; no EGL R/B swap. */
+--- a/src/vrend/vrend_winsys.h
++++ b/src/vrend/vrend_winsys.h
+@@ -67,4 +67,5 @@
+ uint32_t vrend_winsys_query_video_memory(void);
+ bool vrend_winsys_different_gpu(void);
++void vrend_renderer_set_venus_wait(int (*wait)(int fd, unsigned timeout_ms));
+ 
+ #endif /* VREND_WINSYS_H */

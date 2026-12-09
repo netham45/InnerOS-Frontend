@@ -1,0 +1,58 @@
+Disable the obsolete Venus SHM upload and error-image copy paths only on PS5.
+Host builds retain the original Venus refresh, upload and clear behavior.
+A failed PS5 alias is reported as an invalid resource, never copied or cleared.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -4298,3 +4298,4 @@
+ /* Both live SHM refreshes and the unsupported-modifier error image need
+  * the same GL upload and restored pixel/texture state. */
++#ifndef PS5WL_PS5
+ static int vrend_venus_upload(struct vrend_resource *gr, const void *src)
+@@ -4320,4 +4321,5 @@
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, old_pbo);
+    return glGetError() == GL_NO_ERROR ? 0 : EINVAL;
+ }
++#endif
+ void vrend_renderer_venus_begin_submit(void)
+@@ -4339,3 +4341,4 @@
+ }
+ 
++#ifndef PS5WL_PS5
+ static int vrend_venus_clear(struct vrend_resource *gr)
+@@ -4369,5 +4372,6 @@
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, old_pbo);
+    return glGetError() == GL_NO_ERROR ? 0 : EINVAL;
+ }
++#endif
+ 
+ static int (*venus_wait_producer)(int fd, unsigned timeout_ms);
+@@ -12029,5 +12033,9 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+    if (src_res->venus_soft_failed) {
++#ifdef PS5WL_PS5
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++#else
+       if (dst_res->target == GL_TEXTURE_2D)
+          vrend_venus_clear(dst_res);
++#endif
+       return;
+    }
+@@ -12595,5 +12603,9 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+    if (src_res->venus_soft_failed) {
++#ifdef PS5WL_PS5
++      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++#else
+       if (dst_res->target == GL_TEXTURE_2D)
+          vrend_venus_clear(dst_res);
++#endif
+       return;
+    }
+@@ -15013,6 +15025,8 @@
+    if (!ret && glGetError() != GL_NO_ERROR)
+       ret = ENOMEM;
++#ifndef PS5WL_PS5
+    if (!ret)
+       ret = vrend_venus_clear(gr);
++#endif
+    if (ret) {
+       vrend_renderer_resource_destroy(gr);

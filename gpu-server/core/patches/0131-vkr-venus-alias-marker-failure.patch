@@ -1,0 +1,75 @@
+A native VkFence error must never retire the private alias marker as if GPU
+writes completed. Poison the native writer gate before retiring that marker;
+vtest's subsequent gate acquisition then refuses the GL alias. Also poison
+immediately when native queue discovery or zero-submit fails.
+
+--- a/src/venus/vkr_venus_alias_gate.h
++++ b/src/venus/vkr_venus_alias_gate.h
+@@ -13,4 +13,5 @@
+  * the gate: no future native Venus write can execute against that allocation. */
+ int vkr_venus_alias_gate_enter(unsigned timeout_ms);
+ void vkr_venus_alias_gate_leave(bool safe);
++void vkr_venus_alias_marker_failed(void);
+ 
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -55,8 +55,14 @@
+ void
+ vkr_venus_alias_gate_leave(bool safe)
+ {
+    if (!safe)
+       atomic_store_explicit(&vkr_venus_alias_poisoned, true, memory_order_release);
+    pthread_mutex_unlock(&vkr_venus_alias_gate);
+ }
++
++void
++vkr_venus_alias_marker_failed(void)
++{
++   atomic_store_explicit(&vkr_venus_alias_poisoned, true, memory_order_release);
++}
+ 
+@@ -303,8 +309,18 @@ vkr_queue_sync_thread_main(void *data)
+       mtx_lock(&queue->sync_thread.mutex);
+ 
+       if (result == VK_TIMEOUT)
+          continue;
++
++#ifdef PS5WL_PS5
++      if (sync->ring_idx == 0 && result != VK_SUCCESS) {
++         vkr_venus_alias_marker_failed();
++         vkr_context_set_fatal(ctx);
++         list_del(&sync->head);
++         vkr_device_free_queue_sync(dev, sync);
++         continue; /* never report an unsuccessful GPU marker to vtest */
++      }
++#endif
+ 
+       list_del(&sync->head);
+ 
+       vkr_queue_sync_retire(queue, sync);
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -149,17 +149,22 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+          if (!queue)
+             continue;
+          if (only && queue->base.handle.queue != only->base.handle.queue) {
+             vkr_log("venus alias: ring-zero GPU drain has multiple native queues");
++            vkr_venus_alias_marker_failed();
+             return false;
+          }
+          only = queue;
+       }
+       if (!only) {
+          vkr_log("venus alias: ring-zero GPU drain has no native queue");
++         vkr_venus_alias_marker_failed();
+          return false;
+       }
+       /* Every usable queue is registered in sync_queues by vkGetDeviceQueue2;
+        * vkGetDeviceQueue is fatal. Only a sole native queue is safe to drain.
+        * The queue sync thread returns its VkFence to the pool on retirement. */
+-      return vkr_queue_sync_submit(only, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE, 0, fence_id);
++      bool ok = vkr_queue_sync_submit(only, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE, 0, fence_id);
++      if (!ok)
++         vkr_venus_alias_marker_failed();
++      return ok;
+    }

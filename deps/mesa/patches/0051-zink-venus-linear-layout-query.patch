@@ -1,0 +1,56 @@
+Expose the created Zink VkImage's actual linear subresource layout through the
+existing in-process Mesa GL interop callback, for Venus import verification.
+
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1799,4 +1799,7 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+       obj->ps5_tiling = ici.tiling;
+    }
++   /* Report the image's created VkFormat, not a later pipe-format mapping. */
++   if (alloc_info->whandle && alloc_info->whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE)
++      obj->ps5_format = ici.format;
+ #endif
+    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
+@@ -3680,6 +3683,14 @@
+ struct ps5wl_mesa_scanout_export {
+    uint32_t words[23];
+    void *ticket;
+ };
++
++/* Private interop payload shared with vrend, never guest-provided. */
++struct ps5wl_venus_linear_query {
++   uint64_t magic;
++   uint64_t offset, row_pitch, size, allocation_offset;
++   uint32_t format, tiling, usage, flags, target, width, height;
++};
++#define PS5WL_VENUS_LINEAR_QUERY_MAGIC UINT64_C(0x56454e55534c494e)
+ 
+ struct ps5wl_mesa_scanout_ticket {
+@@ -3696,5 +3707,27 @@ zink_ps5_scanout_interop_export(struct pipe_screen *pscreen,
+                                 uint32_t bytes, void *data, bool *need_fd)
+ {
++   if (bytes == sizeof(struct ps5wl_venus_linear_query) && data &&
++       ((struct ps5wl_venus_linear_query *)data)->magic == PS5WL_VENUS_LINEAR_QUERY_MAGIC) {
++      struct ps5wl_venus_linear_query *out = data;
++      struct zink_resource *res = zink_resource(pres);
++      struct zink_resource_object *obj = res->obj;
++      VkSubresourceLayout layout = {0};
++      if (pres->target != PIPE_TEXTURE_2D || !res->linear || !obj->image || !obj->bo)
++         return 0;
++      const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                                      .mipLevel = 0, .arrayLayer = 0 };
++      VKSCR(GetImageSubresourceLayout)(zink_screen(pscreen)->dev, obj->image, &sub, &layout);
++      *out = (struct ps5wl_venus_linear_query){
++         .magic = PS5WL_VENUS_LINEAR_QUERY_MAGIC,
++         .offset = layout.offset, .row_pitch = layout.rowPitch, .size = layout.size,
++         .allocation_offset = obj->offset,
++         .format = obj->ps5_format,
++         .tiling = VK_IMAGE_TILING_LINEAR, .usage = obj->vkusage, .flags = obj->vkflags,
++         .target = pres->target, .width = pres->width0, .height = pres->height0,
++      };
++      *need_fd = false;
++      return sizeof(*out);
++   }
+    if (bytes != sizeof(struct ps5wl_mesa_scanout_export) || !data)
+       return 0;
+    struct ps5wl_mesa_scanout_export *refusal = data;

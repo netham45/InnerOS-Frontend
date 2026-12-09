@@ -1,0 +1,15 @@
+Create shareable Venus linear images with Vulkan's explicit alias flag. Their
+native layout is already queried and checked against the guest plane layout
+before publishing the image; this also permits the verified Zink image to bind
+the same opaque-fd allocation without relying on implicit aliasing.
+
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -88,5 +88,7 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+    args->ret = vkr_linear_image_info(&info, &shareable, &layout);
+    if (args->ret != VK_SUCCESS)
+       return;
++   if (shareable)
++      info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+    args->pCreateInfo = &info;
+    struct vkr_image *image = vkr_image_create(ctx, args);

@@ -35,3 +35,12 @@ PF_KIND(VIRGL_RING_CMD_SUMMARY, 0x1119, "a=venus_opcode; b=count; c=sum_duration
 /* Internal sink input, converted to RING_CMD (>=100 us) or a summary; never on wire. */
 PF_KIND(VIRGL_RING_CMD_SHORT, 0x111A, "internal sink input; never emitted")
 PF_KIND(VIRGL_RING_NESTED_CMD_SUMMARY, 0x111B, "a=venus_opcode; b=count; c=sum_duration_ns; short nested commands included in parent")
+/* Runtime-gated GL import; c is bytes copied by CPU/GL upload (must be 0).
+ * Successful aliases carry their pixel footprint in b. */
+PF_KIND(VIRGL_VENUS_LINEAR_ALIAS, 0x111C, "a=ctx_id; b=image_bytes; c=upload_bytes=0")
+PF_KIND(VIRGL_VENUS_LINEAR_REFUSE, 0x111D, "a=ctx_id; b=image_bytes; c=upload_bytes=0")
+PF_KIND(VIRGL_VENUS_UPLOAD_BYTES, 0x111E, "a=ctx_id; b=image_bytes; c=bytes_uploaded; one per source use")
+PF_KIND(VIRGL_VENUS_GATE_WAIT, 0x111F, "a=native_venus_queue; b=result; c=wait_ns; t0..t1 is gate wait, every producer submit")
+PF_KIND(VIRGL_VENUS_READ_LEASE, 0x1120, "a=virgl_ctx; b=image_bytes; c=GL wait result; t0..t1 is alias lease through GL fence")
+PF_KIND(VIRGL_VENUS_ADMISSION_WAIT, 0x1121, "a=ctx_id; b=result; c=blocked_ns; t0..t1 is wire submit admission gate")
+PF_KIND(VIRGL_VENUS_DRAIN_RETRY, 0x1122, "a=0 global admission; b=retry_count; c=drain_ns; bounded generation retry before wire admission closes")

@@ -1,0 +1,19 @@
+Treat the Venus opaque-fd image as externally owned until its first Zink
+sample. The existing zink_resource_image_barrier[_general] path then emits
+its FOREIGN -> gfx queue-family acquire on the first GL use, with a
+PREINITIALIZED -> shader-readable layout transition. The vtest producer
+fence drain precedes that GL use.
+
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2009,6 +2009,10 @@ resource_create(struct pipe_screen *pscreen,
+       res->dmabuf = whandle && whandle->type == WINSYS_HANDLE_TYPE_FD;
+       if (res->dmabuf)
+          res->queue = VK_QUEUE_FAMILY_FOREIGN_EXT;
++      else if (whandle && whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE && linear) {
++         assert(templ->nr_samples <= 1);
++         res->queue = VK_QUEUE_FAMILY_FOREIGN_EXT;
++      }
+       res->layout = res->dmabuf || (whandle && whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE &&
+                                    linear) ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED;
+       res->linear = linear;

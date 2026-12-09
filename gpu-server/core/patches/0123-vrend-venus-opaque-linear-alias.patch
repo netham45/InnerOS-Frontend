@@ -1,0 +1,278 @@
+Venus HOST3D linear images: alias RADV's opaque SHM allocation through
+GL_EXT_memory_object_fd instead of uploading the CPU mapping. Verify the
+actual Zink VkImage layout before making the GL image visible. The guest
+waits the Vulkan writer fence before its virgl submit, and Zink starts the
+imported image in PREINITIALIZED, preserving that completed backing across
+its first layout transition. Never fall back to glTexSubImage2D.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -33,2 +33,12 @@
+ #include <stdio.h>
++#include "../venus/vkr_pf.h"
++#ifdef PS5WL_PS5
++#include <dlfcn.h>
++#include <epoxy/egl.h>
++#include <GL/mesa_glinterop.h>
++#include <vulkan/vulkan.h>
++#endif
++#ifndef GL_BGRA8_EXT
++#define GL_BGRA8_EXT 0x93A1
++#endif
+ #include <pthread.h>
+@@ -4362,4 +4372,4 @@
+ 
+-/* The guest waits Venus's writer fence before each virgl submit. Upload on
+- * first source use per submit, directly from the retained mapping if native. */
++/* VTest waits the Venus producer's submitted fence prefix before import.
++ * Only verified native aliases may be sampled; never upload pixels. */
+ static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
+@@ -4367,40 +4377,56 @@ vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
+ #ifndef WIN32
++#ifdef PS5WL_PS5
++   if (!gr->venus_imported)
++      return 0; /* ordinary VirGL texture, not a Venus SHM import */
++   if (!gr->venus_shared) {
++      virgl_warn("venus linear alias refused at GL use: no verified shared storage\n");
++      VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id,
++                  gr->base.width0 * (uint64_t)gr->base.height0 * 4, 0);
++      return EINVAL;
++   }
++   if (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch)
++      return 0;
++   gr->venus_last_submit = venus_submit_epoch;
++   VKR_PF_MARK(VIRGL_VENUS_UPLOAD_BYTES, ctx->ctx_id,
++               gr->base.width0 * (uint64_t)gr->base.height0 * 4, 0);
++#else
+    if (!gr->venus_imported || gr->venus_soft_failed ||
+        (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch))
+       return 0;
+ 
+    /* A validated submit pin covers both this texture and all wrappers
+     * of its file backing. Keep its current GL context over the upload. */
+    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+ #ifdef PS5WL_GPUD_TEST_SLOW_GL_FENCE
+    if (native && !strcmp(ctx->debug_name, "slow-native-venus-upload")) {
+       virgl_warn("synthetic guest Venus upload begin\n");
+       usleep(2000000);
+    }
+ #endif
+    const size_t mapped = gr->venus_offset + gr->venus_span;
+    void *temporary = NULL;
+    const uint8_t *source = gr->venus_map;
+    if (!source) {
+       temporary = mmap(NULL, mapped, PROT_READ, MAP_SHARED, gr->venus_fd, 0);
+       if (temporary == MAP_FAILED) {
+          vrend_native_end(native);
+          vrend_venus_soft_fail(gr, "mmap");
+          return vrend_venus_clear(gr);
+       }
+       source = temporary;
+    }
+    int ret = vrend_venus_upload(gr, (const char *)source + gr->venus_offset);
+    if (temporary)
+       munmap(temporary, mapped);
+    vrend_native_end(native);
+    if (ret) {
+       vrend_venus_soft_fail(gr, "upload");
+       return vrend_venus_clear(gr);
+    }
+    gr->venus_last_submit = venus_submit_epoch;
++#endif
+ #else
+    (void)ctx;
+    (void)gr;
+ #endif
+    return 0;
+@@ -14962,4 +14988,137 @@
+    return 0;
+ }
++
++#ifdef PS5WL_PS5
++/* Private Zink interop data: identical layout in Mesa 26.2's
++ * zink_ps5_scanout_interop_export. No GPU/CPU pixel data crosses this ABI. */
++struct vrend_venus_linear_query {
++   uint64_t magic;
++   uint64_t offset, row_pitch, size, allocation_offset;
++   uint32_t format, tiling, usage, flags, target, width, height;
++};
++#define VREND_VENUS_LINEAR_MAGIC UINT64_C(0x56454e55534c494e)
++
++static int
++vrend_venus_alias_refuse(struct vrend_context *ctx,
++                         const struct vrend_renderer_resource_set_type_args *args,
++                         const char *reason, int error)
++{
++   virgl_warn("venus linear alias refused: %s\n", reason);
++   VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id,
++               args->width * (uint64_t)args->height * 4, 0);
++   return error;
++}
++
++static int
++vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
++                         const struct vrend_renderer_resource_set_type_args *args,
++                         const struct vrend_renderer_resource_create_args *create_args,
++                         struct vrend_resource **out)
++{
++   if (!has_feature(feat_memory_object_fd) || !has_feature(feat_memory_object) ||
++       args->plane_count != 1 || args->width == 0 || args->height == 0 ||
++       args->width > 3840 || args->height > 2160 ||
++       (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
++        args->modifier != UINT64_MAX) || res->fd < 0 || res->map_size == 0)
++      return vrend_venus_alias_refuse(ctx, args, "unsupported image or GL extension", EOPNOTSUPP);
++
++   const bool bgra = args->format == VIRGL_FORMAT_B8G8R8A8_UNORM ||
++                     args->format == VIRGL_FORMAT_B8G8R8X8_UNORM;
++   const bool rgba = args->format == VIRGL_FORMAT_R8G8B8A8_UNORM ||
++                     args->format == VIRGL_FORMAT_R8G8B8X8_UNORM;
++   if (!bgra && !rgba)
++      return vrend_venus_alias_refuse(ctx, args, "unsupported format", EOPNOTSUPP);
++   const uint64_t stride = args->plane_strides[0];
++   const uint64_t offset = args->plane_offsets[0];
++   const uint64_t size = stride * args->height;
++   if (offset != 0 || stride < (uint64_t)args->width * 4 || (stride & 3) ||
++       size > res->map_size || size > res->map_size - offset)
++      return vrend_venus_alias_refuse(ctx, args, "invalid linear allocation", EINVAL);
++
++   struct vrend_resource *gr = vrend_resource_create(create_args);
++   if (!gr)
++      return vrend_venus_alias_refuse(ctx, args, "resource allocation", ENOMEM);
++   gr->venus_fd = -1; /* GL memory object owns its fd; never close stdin. */
++   struct vrend_context *native = vrend_exclusive_native_begin(ctx);
++   int fd = dup(res->fd);
++   int ret = EOPNOTSUPP;
++   if (fd < 0 || eglGetCurrentContext() == EGL_NO_CONTEXT)
++      goto fail;
++   glCreateMemoryObjectsEXT(1, &gr->memobj);
++   if (!gr->memobj || glGetError() != GL_NO_ERROR)
++      goto fail;
++   gr->storage_bits |= VREND_STORAGE_GL_MEMOBJ;
++   const GLint dedicated = GL_TRUE;
++   glMemoryObjectParameterivEXT(gr->memobj, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
++   glImportMemoryFdEXT(gr->memobj, res->map_size, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
++   if (glGetError() != GL_NO_ERROR)
++      goto fail;
++   fd = -1; /* ownership transferred to GL on successful import */
++   glGenTextures(1, &gr->gl_id);
++   if (!gr->gl_id)
++      goto fail;
++   gr->target = GL_TEXTURE_2D;
++   gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_GL_IMMUTABLE;
++   glBindTexture(GL_TEXTURE_2D, gr->gl_id);
++   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
++   glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, bgra ? GL_BGRA8_EXT : GL_RGBA8,
++                        args->width, args->height, gr->memobj, 0);
++   if (args->format == VIRGL_FORMAT_B8G8R8X8_UNORM ||
++       args->format == VIRGL_FORMAT_R8G8B8X8_UNORM)
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
++   glBindTexture(GL_TEXTURE_2D, 0);
++   if (glGetError() != GL_NO_ERROR)
++      goto fail;
++
++   typedef int (*query_fn)(EGLDisplay, EGLContext,
++                            struct mesa_glinterop_export_in *,
++                            struct mesa_glinterop_export_out *);
++   query_fn query = (query_fn)dlsym(RTLD_DEFAULT, "MesaGLInteropEGLExportObject");
++   struct vrend_venus_linear_query proof = { .magic = VREND_VENUS_LINEAR_MAGIC };
++   struct mesa_glinterop_export_in in = {
++      .version = 2, .target = GL_TEXTURE_2D, .obj = gr->gl_id,
++      .miplevel = 0, .access = MESA_GLINTEROP_ACCESS_READ_ONLY,
++      .out_driver_data_size = sizeof(proof), .out_driver_data = &proof,
++   };
++   struct mesa_glinterop_export_out result = { .version = 2, .dmabuf_fd = -1 };
++   const int qret = query ? query(eglGetCurrentDisplay(), eglGetCurrentContext(), &in, &result) : -1;
++   if (result.dmabuf_fd >= 0)
++      close(result.dmabuf_fd);
++   const uint32_t expected_format = bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
++   if (qret != MESA_GLINTEROP_SUCCESS || result.out_driver_data_written != sizeof(proof) ||
++       proof.magic != VREND_VENUS_LINEAR_MAGIC || proof.format != expected_format ||
++       proof.tiling != VK_IMAGE_TILING_LINEAR || proof.offset != offset ||
++       proof.row_pitch != stride || proof.size != size || proof.allocation_offset != 0 ||
++       !(proof.flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
++       !(proof.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
++       proof.width != args->width || proof.height != args->height) {
++      virgl_warn("venus linear alias refused: qret=%d format=%u/%u offset=%llu/%llu stride=%llu/%llu size=%llu/%llu\n",
++                 qret, proof.format, expected_format,
++                 (unsigned long long)proof.offset, (unsigned long long)offset,
++                 (unsigned long long)proof.row_pitch, (unsigned long long)stride,
++                 (unsigned long long)proof.size, (unsigned long long)size);
++      goto fail;
++   }
++   struct vrend_texture *texture = (struct vrend_texture *)gr;
++   texture->state.max_lod = -1;
++   texture->cur_swizzle[0] = texture->cur_swizzle[1] = texture->cur_swizzle[2] = texture->cur_swizzle[3] = -1;
++   texture->cur_base = -1;
++   texture->cur_max = 10000;
++   gr->venus_shared = true;
++   gr->venus_imported = true;
++   gr->is_imported = false; /* GL_BGRA8_EXT already decodes native B8; no EGL R/B swap. */
++   if (native)
++      vrend_native_end(native);
++   *out = gr;
++   return 0;
++fail:
++   if (fd >= 0)
++      close(fd);
++   vrend_renderer_resource_destroy(gr);
++   if (native)
++      vrend_native_end(native);
++   return vrend_venus_alias_refuse(ctx, args, "GL import or layout mismatch", ret);
++}
++#endif
+ 
+ /* Borrow RADV's existing process mapping for native shareable memory.
+@@ -15159,4 +15318,11 @@ vrend_renderer_venus_resolve_untyped(struct vrend_context *ctx,
+    if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM)
+       return NULL;
++#ifdef PS5WL_PS5
++   /* A failed real alias must never become a cleared placeholder texture. */
++   if (!res->pipe_resource) {
++      *skipped = vrend_venus_record_skipped_view(ctx, view_handle);
++      return NULL;
++   }
++#endif
+    if (res->pipe_resource) {
+       gr = vrend_venus_attach_typed(ctx, res, untyped);
+@@ -15212,5 +15378,10 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+    if (res->fd_type == VIRGL_RESOURCE_FD_SHM && res->pipe_resource) {
+       /* A second virgl context may attach an already typed Venus blob. */
++#ifdef PS5WL_PS5
++      if (!vrend_venus_attach_typed(ctx, res, untyped))
++         return EINVAL;
++#else
+       if (!vrend_venus_attach_typed(ctx, res, untyped))
+          vrend_venus_soft_fail(NULL, "shared-texture-hash-unavailable");
++#endif
+       return 0;
+@@ -15233,10 +15404,20 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+       struct vrend_resource *gr;
+ 
+       if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++#ifdef PS5WL_PS5
++         const int ret = vrend_venus_import_alias(ctx, res, args, &create_args, &gr);
++         if (ret)
++            return ret;
++         if (!vrend_venus_commit_type(ctx, res, untyped, gr))
++            return EINVAL;
++         VKR_PF_MARK(VIRGL_VENUS_LINEAR_ALIAS, ctx->ctx_id,
++                     args->width * (uint64_t)args->height * 4, 0);
++#else
+          int ret = vrend_venus_set_type(ctx, res, args, &create_args, &gr);
+          if (ret || !vrend_venus_commit_type(ctx, res, untyped, gr)) {
+             vrend_venus_soft_fail(NULL, "minimal-texture-unavailable");
+             return 0;
+          }
++#endif
+          return 0;
+       }
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -130,6 +130,7 @@ struct vrend_resource {
+    int venus_fd;
+    bool venus_imported;
++   bool venus_shared;
+    bool venus_soft_failed;
+    void (*binding_release)(void *);
+    void *binding_cookie;
+ };
