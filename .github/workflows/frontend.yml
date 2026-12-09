@@ -70,6 +70,7 @@ jobs:
         env:
           PS5WL_SESSION: 'true'
           PS5WL_RUNTIME_DIR: ${{ env.INNEROS_RUNTIME_DIR }}
+          PS5WL_VIDEOOUT_ZC_PROBE: 'true'
         run: |
           gpud_flags=(--host3d)
           if [[ "$PS5WL_GPUD_PHASE_HIST" == 1 ]]; then
@@ -80,6 +81,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/build/core-release"
           LKL_TREE="$PWD" PS5WL_CORE_BLOB="$PWD/lkl-core-ps5.blob" \
             PS5WL_CORE_ABI_SEAL="$PWD/abi-seal.json" "$GITHUB_WORKSPACE/compositor/build.sh" ps5
+          # The standalone target is not part of the compositor's default build.
+          "$GITHUB_WORKSPACE/env/run" meson compile -C "$GITHUB_WORKSPACE/build/ps5/compositor-session" videoout-zc-probe.elf
       - name: Stage frontend artifacts and receipts
         env:
           CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
@@ -103,6 +106,7 @@ jobs:
           output.mkdir()
           artifacts = {
               'ps5wl-compositor.elf': session / 'ps5wl',
+              'videoout-zc-probe.elf': session / 'videoout-zc-probe.elf',
               **{name: libs / name for name in (
                   'libvulkan.so.1', 'libgallium-26.2.0.so', 'libEGL.so.1', 'libGL.so.1')},
               'ps5wl.gpud-archive-sha256': session / 'ps5wl.gpud-archive-sha256',

@@ -216,16 +216,15 @@ if meson.is_cross_build() and get_option('session')
     link_args: kernel_copy_link_args + ['-lvulkan'],
     build_by_default: false)
 endif
-if get_option('videoout_zc_probe')
-  if not meson.is_cross_build()
-    error('videoout_zc_probe is PS5-only')
-  endif
-  executable('ps5wl-videoout-zc-probe',
+if meson.is_cross_build() and get_option('videoout_zc_probe')
+  # Separate console diagnostic, never linked into ps5wl or its session image.
+  executable('videoout-zc-probe.elf',
     ['tests/videoout-zc-probe.c', '../common/ps5log/ps5log.c'],
     include_directories: includes + [include_directories('src/backend/ps5', '../common/ps5log')],
     dependencies: [dependency('threads'), wlroots, wayland_server,
       cc.find_library('kernel_sys'), cc.find_library('SceVideoOut'),
-      cc.find_library('SceSystemService')])
+      cc.find_library('SceSystemService')],
+    build_by_default: false)
 endif
 if meson.is_cross_build()
   foreach stage : [1, 2]

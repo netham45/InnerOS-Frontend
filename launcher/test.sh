@@ -3,26 +3,35 @@
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
 MODE=${1:-compositor}
-if [[ ( "$MODE" == --elf || "$MODE" == --diagnostic-elf ) && $# -eq 2 ]]; then
+if [[ ( "$MODE" == --elf || "$MODE" == --diagnostic-elf || "$MODE" == --videoout-zc-probe ) && $# -eq 2 ]]; then
     PAYLOAD=$(realpath -- "$2")
     if [[ ! -f "$PAYLOAD" ]]; then
         echo "Missing payload: $PAYLOAD" >&2
         exit 1
     fi
 elif [[ $# -gt 1 || ( "$MODE" != compositor && "$MODE" != --probe && "$MODE" != --videoout-zc-probe ) ]]; then
-    echo "Usage: $0 [compositor|--probe|--videoout-zc-probe|--elf BOUNDED_COMPOSITOR_ELF|--diagnostic-elf BOUNDED_DIAGNOSTIC_ELF]" >&2
+    echo "Usage: $0 [compositor|--probe|--videoout-zc-probe [VIDEOOUT_ZC_PROBE_ELF]|--elf BOUNDED_COMPOSITOR_ELF|--diagnostic-elf BOUNDED_DIAGNOSTIC_ELF]" >&2
     exit 2
 fi
 if [[ "$MODE" == --videoout-zc-probe ]]; then
-    # Opt-in build only. The isolated diagnostic driver launches the resulting
-    # foreground ELF and bounds its lifetime independently of its own watchdog.
-    PS5WL_VIDEOOUT_ZC_PROBE=true PS5WL_TEST_SECONDS=60 "$ROOT/compositor/build.sh" ps5
+    # Use the ordinary cross-build or downloaded release artifact. This
+    # console runner does not rebuild the probe or touch the compositor.
+    if [[ -z "${PAYLOAD:-}" ]]; then
+        PAYLOAD="$ROOT/build/ps5/compositor-session/videoout-zc-probe.elf"
+        if [[ ! -f "$PAYLOAD" ]]; then
+            PAYLOAD="$ROOT/build/ps5/compositor/videoout-zc-probe.elf"
+        fi
+    fi
+    if [[ ! -f "$PAYLOAD" ]]; then
+        echo "Missing videoout-zc-probe.elf; pass the release artifact path explicitly." >&2
+        exit 1
+    fi
     echo "Observe HDMI: each candidate should show RED top-left, GREEN top-right, BLUE bottom-left, WHITE bottom-right."
     echo "Note the actual colours for each backing/layout; GetFlipStatus cannot read HDMI pixels."
     probe_log=$(mktemp)
     trap 'rm -f -- "$probe_log"' EXIT
     set +e
-    "$0" --diagnostic-elf "$ROOT/build/ps5/compositor/ps5wl-videoout-zc-probe" | tee "$probe_log"
+    "$0" --diagnostic-elf "$PAYLOAD" | tee "$probe_log"
     driver_rc=${PIPESTATUS[0]}
     set -e
     if (( driver_rc != 0 )) || ! grep -Fq 'videoout-zc RESULT exit=0' "$probe_log"; then
