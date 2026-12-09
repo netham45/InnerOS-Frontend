@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,7 +72,7 @@ extern void *ps5wl_vulkan_symbol(const char *name) __attribute__((weak));
 static _Atomic uint64_t scale_q32, mono_offset;
 static _Atomic uint64_t window_begin_ns, window_width_ns;
 struct pf_clock_pair { uint64_t mono_ns, tsc; };
-struct pf_window { uint64_t w, t0, t1, tsc0, tsc1; };
+struct pf_window { uint64_t w, t0, t1, tsc0, tsc1, skipped; };
 
 static uint64_t mono_now(void)
 {
@@ -232,7 +233,6 @@ struct pf_dump {
     uint32_t end[PF_MAX_LINES];
     uint32_t lines, records, dropped;
     unsigned headers;
-    char header[PF_MAX_HEADERS][PF_BARE_LINE + 1];
     uint64_t base;
 };
 
@@ -357,9 +357,10 @@ static void format_headers(unsigned layer, const struct pf_window *win, struct p
     char *line = dump->header[0];
     size_t start = (size_t)snprintf(line, PF_BARE_LINE + 1, "pf %s win w=%" PRIu64
                          " t0=%" PRIu64 " t1=%" PRIu64 " tsc0=%" PRIu64 " tsc1=%" PRIu64
-                         " base=%" PRIu64 " recs=%" PRIu32 " dropped=%" PRIu32 " drop=",
+                         " base=%" PRIu64 " recs=%" PRIu32 " dropped=%" PRIu32
+                         " skipped=%" PRIu64 " drop=",
                          layers[layer], win->w, win->t0, win->t1, win->tsc0, win->tsc1,
-                         dump->base, dump->records, dump->dropped);
+                         dump->base, dump->records, dump->dropped, win->skipped);
     size_t pos = start;
     for (unsigned i = 0; i < sizeof(kind_ids) / sizeof(kind_ids[0]); ++i) {
         const uint32_t kind = kind_ids[i];
@@ -455,6 +456,15 @@ static void print_window(unsigned mask, const struct pf_window *win, struct pf_c
 static void *worker(void *unused)
 {
     (void)unused;
+    struct sched_param priority = { .sched_priority = 760 };
+    int policy, rc = pthread_setschedparam(pthread_self(), SCHED_RR, &priority);
+    if (rc)
+        ps5log("pf printer set RR/760 failed rc=%d", rc);
+    rc = pthread_getschedparam(pthread_self(), &policy, &priority);
+    if (rc)
+        ps5log("pf printer priority read failed rc=%d", rc);
+    else
+        ps5log("pf printer priority policy=%d value=%d", policy, priority.sched_priority);
     /* Like Venus ring timing, calibrate TSC deltas against elapsed host
      * monotonic time, not CPU core MHz. Refresh the offset between windows. */
     const struct pf_clock_pair start = clock_pair();
@@ -472,12 +482,19 @@ static void *worker(void *unused)
     atomic_store_explicit(&scale_q32, scale, memory_order_release);
 
     void (*radv_drain)(void) = NULL;
+    uint64_t previous_w = 0;
+    int have_previous = 0;
     for (;;) {
         const uint64_t now = ps5pf_tsc();
-        const uint64_t w = now / PS5PF_PERIOD_TSC + !ps5pf_on_tsc(now);
+        /* Never start a partial active window when the preceding print
+         * crossed its reuse boundary. Count every whole skipped window. */
+        const uint64_t w = now / PS5PF_PERIOD_TSC + 1;
         const uint64_t tsc0 = w * PS5PF_PERIOD_TSC;
         const uint64_t t0 = ps5pf_ns_from_tsc(tsc0);
-        const struct pf_window win = { w, t0, t0 + width, tsc0, tsc0 + PS5PF_WINDOW_TSC };
+        const uint64_t skipped = have_previous ? w - previous_w - 1 : 0;
+        const struct pf_window win = { w, t0, t0 + width, tsc0, tsc0 + PS5PF_WINDOW_TSC, skipped };
+        previous_w = w;
+        have_previous = 1;
         atomic_store_explicit(&window_begin_ns, t0, memory_order_release);
         const unsigned mask = atomic_load_explicit(&enabled, memory_order_acquire);
         for (unsigned layer = 0; layer < PF_LAYERS; ++layer) {

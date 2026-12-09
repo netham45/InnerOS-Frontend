@@ -284,7 +284,7 @@ struct cpu_window {
     uint64_t w;
     uint64_t ticks[PF_WINDOW_MS];
     unsigned count, accepted, threads;
-    uint32_t core_pid, error, dropped;
+    uint32_t core_pid, error, dropped, source;
     uint64_t hw_t, core_mhz[2], gfx_mhz, cpu_temp, soc_temp, thermal_rc;
     uint16_t slots[THREAD_SLOTS]; /* 1-based indexes, zero means empty */
     struct observed_thread thread[MAX_THREADS];
@@ -358,31 +358,94 @@ found:;
     t->samples[t->count++] = (struct observation){delta_us, tick, info};
 }
 
-static int collect_snapshot(struct cpu_window *win, pid_t self, size_t bytes)
+static int discover_processes(pid_t self, pid_t *pids, unsigned *count, pid_t *core)
 {
-    /* Linux's native endpoints are direct BSD children of the LKL kproc;
-     * their comm follows Linux exec, so no executable-name list is needed.
-     * gpud is in-process: compositor PID includes both sets of workers. */
+    /* A process-only table is enough to find the LKL process and its
+     * native endpoint children; thread records are fetched by PID below. */
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
+    static size_t list_length = 65536u;
+    size_t bytes;
+    for (;;) {
+        bytes = list_length;
+        if (!sysctl(mib, 3, records, &bytes, NULL, 0))
+            break;
+        if (errno != ENOMEM)
+            return errno;
+        if (list_length == sizeof(records))
+            return EOVERFLOW;
+        list_length *= 2;
+    }
+    if (bytes > list_length)
+        return EPROTO;
     size_t off = 0;
-    pid_t core = 0;
     const struct kinfo_proc *p;
-    while ((p = next_record(bytes, &off)) != NULL) {
+    *core = 0;
+    while ((p = next_record(bytes, &off)) != NULL)
         if (!memcmp(p->ki_comm, "lkl", sizeof("lkl"))) {
-            core = p->ki_pid;
+            *core = p->ki_pid;
             break;
         }
+    /* The first pass can stop at the core; always walk the whole reply
+     * when selecting children and checking its record boundaries. */
+    off = 0;
+    *count = 1;
+    pids[0] = self;
+    while ((p = next_record(bytes, &off)) != NULL) {
+        if (!*core || (p->ki_pid != *core && p->ki_ppid != *core) ||
+                p->ki_pid == self)
+            continue;
+        if (*count == MAX_THREADS)
+            return EOVERFLOW;
+        pids[(*count)++] = p->ki_pid;
     }
+    return off == bytes ? 0 : EPROTO;
+}
 
+static int fetch_pid_threads(pid_t pid, size_t *total)
+{
+    /* kern.proc.pid_td has a fourth MIB component: the requested PID.
+     * INC_THREAD gives a separate record for each of its native threads. */
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, pid };
+    size_t size = 65536u;
+    for (;;) {
+        if (size > sizeof(records) - *total)
+            size = sizeof(records) - *total;
+        if (!size)
+            return EOVERFLOW;
+        size_t bytes = size;
+        if (!sysctl(mib, 4, records + *total, &bytes, NULL, 0)) {
+            if (!bytes || bytes > size)
+                return EPROTO;
+            *total += bytes;
+            return 0;
+        }
+        if (errno != ENOMEM)
+            return errno;
+        if (size == sizeof(records) - *total)
+            return EOVERFLOW;
+        size = size <= (sizeof(records) - *total) / 2 ? size * 2 :
+            sizeof(records) - *total;
+    }
+}
+
+static int collect_snapshot(struct cpu_window *win, pid_t self, pid_t core,
+        size_t bytes, int global)
+{
     /* KERN_PROC emits each process's threads consecutively under its lock.
      * Validate the entire reply before adding observations, or we'd treat a
      * proc-only reply as CPU time for the first thread. */
-    off = 0;
+    size_t off = 0;
     pid_t pid = 0;
     int expected = 0, actual = 0;
     int own_seen = 0;
+    const struct kinfo_proc *p;
     while ((p = next_record(bytes, &off)) != NULL) {
-        if (p->ki_pid != self && (!core || (p->ki_pid != core && p->ki_ppid != core)))
-            continue;
+        if (p->ki_pid != self && p->ki_pid != core &&
+                (!core || p->ki_ppid != core)) {
+            if (global)
+                continue;
+            return EPROTO;
+        }
         if (p->ki_tid <= 0 || p->ki_numthreads <= 0)
             return EPROTO;
         if (p->ki_pid != pid) {
@@ -399,42 +462,69 @@ static int collect_snapshot(struct cpu_window *win, pid_t self, size_t bytes)
     if (off != bytes || !own_seen || actual != expected)
         return EPROTO;
 
-    if (core)
-        win->core_pid = (uint32_t)core;
+    win->core_pid = (uint32_t)core;
     off = 0;
     while ((p = next_record(bytes, &off)) != NULL)
-        if (p->ki_pid == self || (core && (p->ki_pid == core || p->ki_ppid == core)))
+        if (p->ki_pid == self || p->ki_pid == core ||
+                (core && p->ki_ppid == core))
             store_thread(win, p);
     return 0;
 }
 
+static int fetch_global_threads(int flavour, size_t *bytes)
+{
+    int mib[] = { CTL_KERN, KERN_PROC, flavour };
+    static size_t length = 1024u * 1024u;
+    for (;;) {
+        *bytes = length;
+        if (!sysctl(mib, 3, records, bytes, NULL, 0))
+            return *bytes <= length ? 0 : EPROTO;
+        if (errno != ENOMEM)
+            return errno;
+        if (length == sizeof(records))
+            return EOVERFLOW;
+        length *= 2;
+    }
+}
+
 static int sample_snapshot(struct cpu_window *win, pid_t self)
 {
-    static const int sources[] = {
+    pid_t pids[MAX_THREADS], core;
+    unsigned count;
+    int rc = discover_processes(self, pids, &count, &core);
+    if (rc)
+        return rc;
+
+    /* Try the narrow per-PID source first; only the first successful source
+     * contributes observations to this tick. */
+    size_t bytes = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        rc = fetch_pid_threads(pids[i], &bytes);
+        /* An endpoint can exit between process discovery and its query. */
+        if (rc == ENOENT && pids[i] != self && pids[i] != core) {
+            rc = 0;
+            continue;
+        }
+        if (rc)
+            break;
+    }
+    if (!rc)
+        rc = collect_snapshot(win, self, core, bytes, 0);
+    if (!rc) {
+        win->source = 1; /* pid_td */
+        return 0;
+    }
+
+    static const int fallback[] = {
         KERN_PROC_PROC | KERN_PROC_INC_THREAD, KERN_PROC_ALL,
     };
-    /* No heap operations, including on ENOMEM. The scratch array is larger
-     * than the initial query, so growing a query only changes its length. */
-    static size_t length = 1024u * 1024u;
-    static unsigned preferred;
-    int rc = EPROTO;
-    for (unsigned i = 0; i < sizeof(sources) / sizeof(*sources); ++i) {
-        const unsigned j = preferred ^ i;
-        int mib[] = { CTL_KERN, KERN_PROC, sources[j] };
-        for (;;) {
-            size_t bytes = length;
-            if (!sysctl(mib, 3, records, &bytes, NULL, 0)) {
-                rc = bytes <= length ? collect_snapshot(win, self, bytes) : EPROTO;
-                if (!rc) {
-                    preferred = j;
-                    return 0;
-                }
-                break;
-            }
-            rc = errno;
-            if (rc != ENOMEM || length == sizeof(records))
-                break;
-            length *= 2;
+    for (unsigned i = 0; i < sizeof(fallback) / sizeof(*fallback); ++i) {
+        rc = fetch_global_threads(fallback[i], &bytes);
+        if (!rc)
+            rc = collect_snapshot(win, self, core, bytes, 1);
+        if (!rc) {
+            win->source = i + 2; /* proc_td, then all */
+            return 0;
         }
     }
     return rc;
@@ -553,8 +643,8 @@ void ps5wl_native_cpu_pf_drain(uint64_t w, ps5pf_rec_fn sink)
     }
 
     const uint64_t first = win->ticks[0];
-    sink(HCPU_STATUS, 0, first, first, win->count, words(win->accepted, win->core_pid),
-        words(win->error, win->dropped));
+    sink(HCPU_STATUS, (int)win->source, first, first, win->count,
+        words(win->accepted, win->core_pid), words(win->error, win->dropped));
     if (win->hw_t) {
         sink(HCPU_CLOCK, 0, win->hw_t, win->hw_t, win->core_mhz[0], win->core_mhz[1],
             win->gfx_mhz);
@@ -642,7 +732,7 @@ static void *sample_worker(void *unused)
             }
             win->w = w;
             win->threads = win->count = win->accepted = 0;
-            win->core_pid = win->error = win->dropped = 0;
+            win->core_pid = win->error = win->dropped = win->source = 0;
             win->hw_t = 0;
             memset(win->slots, 0, sizeof(win->slots));
             capturing = 1;
