@@ -1,0 +1,50 @@
+From: ps5wl contributors
+Subject: [PATCH] vkr: retain descriptor wrappers for the pool's reset working set
+
+The game creates and resets thousands of descriptor sets each frame. The
+existing reset path retained only 32 wrappers per pool, freeing the rest and
+reallocating them immediately on the next frame. The pool's slot array already
+bounds the cached pointers by the peak simultaneous allocation count. Retain
+all wrappers across reset and release them when destroying the pool.
+
+--- a/src/venus/vkr_descriptor_set.h
++++ b/src/venus/vkr_descriptor_set.h
+@@ -18,7 +18,6 @@
+                        VkDescriptorSetLayout)
+ 
+-/* Reuse the common reset-and-refill working set, not a pool's advertised maxSets. */
+-enum { VKR_DESCRIPTOR_SET_CACHE = 32 };
++/* Reuse the pool's peak live working set, not its advertised maxSets. */
+ 
+ struct vkr_descriptor_pool {
+    struct vkr_object base;
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -11,8 +11,7 @@
+ static void
+ vkr_descriptor_set_recycle(struct vkr_descriptor_pool *pool, struct vkr_descriptor_set *set)
+ {
+-   if (pool->cached_count == VKR_DESCRIPTOR_SET_CACHE ||
+-       pool->cached_count == pool->capacity - pool->live_count) {
++   if (pool->cached_count == pool->capacity - pool->live_count) {
+       free(set);
+       return;
+    }
+@@ -70,12 +69,12 @@
+    }
+    VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+ 
+-   const uint32_t keep = MIN2(count, VKR_DESCRIPTOR_SET_CACHE - pool->cached_count);
+-   for (uint32_t i = keep; i < count; i++)
+-      free(sets[i]);
+-   if (keep)
+-      memmove(sets + pool->capacity - pool->cached_count - keep, sets, keep * sizeof(*sets));
+-   pool->cached_count += keep;
++   /* Keep every wrapper until this pool is destroyed. Set handles are reused
++    * only after native reset has retired them, and the slot array already
++    * bounds their number by the pool's peak live allocation count.
++    */
++   memmove(sets + pool->capacity - pool->cached_count - count, sets, count * sizeof(*sets));
++   pool->cached_count += count;
+    pool->live_count = 0;
+ }

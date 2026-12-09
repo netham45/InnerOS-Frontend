@@ -1,13 +1,12 @@
-Hold the process-wide native Venus writer gate until the GL command which
-samples the aliased texture has completed on the GPU. Finish only at command
-boundaries, never across unrelated GL work. A failed GL fence poisons the
-native producer gate instead of allowing a later image write to race.
+Submit each GL read of an aliased Venus image to the shared in-order RADV
+queue before releasing that producer context's native-submit admission.
+Never wait for GPU completion on the compositor thread.
 
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -4373,7 +4373,53 @@
+@@ -4373,8 +4373,39 @@
  static int (*venus_wait_producer)(int fd, unsigned timeout_ms);
-+static void (*venus_release_producer)(bool safe);
++static void (*venus_release_producer)(void);
 +static _Thread_local bool venus_read_lease;
 +#if PS5WL_PF
 +static _Thread_local uint64_t venus_lease_start;
@@ -19,82 +18,64 @@ native producer gate instead of allowing a later image write to race.
     venus_wait_producer = wait;
  }
 +
-+void vrend_renderer_set_venus_release(void (*release)(bool safe))
++void vrend_renderer_set_venus_release(void (*release)(void))
 +{
 +   venus_release_producer = release;
 +}
 +
-+int vrend_renderer_venus_lease_finish(struct vrend_context *ctx)
++void vrend_renderer_venus_lease_finish(struct vrend_context *ctx)
 +{
 +#ifndef WIN32
 +   if (!venus_read_lease)
-+      return 0;
-+   /* This runs on the same GL context after the draw/copy/blit/read.  Flush
-+    * before waiting so the producer is not blocked on unsent GL commands. */
-+   GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-+   GLenum result = GL_WAIT_FAILED;
-+   if (sync) {
-+      glFlush();
-+      result = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT,
-+                                UINT64_C(5000000000));
-+      glDeleteSync(sync);
-+   }
-+   const bool safe = result == GL_ALREADY_SIGNALED ||
-+                     result == GL_CONDITION_SATISFIED;
++      return;
++   /* Mesa's PS5 glFlush synchronously submits to the AGC queue (Mesa 0019).
++    * The next Venus write may be submitted as soon as this read is queued. */
++   glFlush();
 +   VKR_PF_END(VIRGL_VENUS_READ_LEASE, venus_lease_start,
-+              ctx->ctx_id, venus_lease_bytes, result);
++              ctx->ctx_id, venus_lease_bytes, 0);
 +   venus_read_lease = false;
 +   venus_lease_bytes = 0;
 +   if (venus_release_producer)
-+      venus_release_producer(safe);
-+   if (!safe) {
-+      virgl_warn("venus linear alias refused: GL sample fence result=%#x\n", result);
-+      VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id, 0, 0);
-+      return EINVAL;
-+   }
++      venus_release_producer();
 +#else
 +   (void)ctx;
 +#endif
-+   return 0;
 +}
  
- /* The first aliased source use drains Venus writes before the GL command.
-@@ -4389,13 +4435,20 @@ static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
+ /* A sampled shared backing is handed off to the native GL submit on use.
+  * One short CPU admission lease per producer lasts until synchronous glFlush. */
+@@ -4389,13 +4420,21 @@ static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
        return EINVAL;
     }
 -   if (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch)
 -      return 0;
--   const int wait = venus_wait_producer && gr->venus_fd >= 0 ?
-+   if (!venus_read_lease) {
-+      const int wait = venus_wait_producer && gr->venus_fd >= 0 ?
+    const int wait = venus_wait_producer && gr->venus_fd >= 0 ?
        venus_wait_producer(gr->venus_fd, 5000) : -ENOSYS;
--   if (wait) {
-+      if (wait) {
+    if (wait) {
        virgl_warn("venus linear alias refused: producer fence wait rc=%d\n", wait);
        VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id,
                    gr->base.width0 * (uint64_t)gr->base.height0 * 4, 0);
        return EINVAL;
-+      }
+    }
++   if (!venus_read_lease) {
 +      venus_read_lease = true;
 +#if PS5WL_PF
 +      venus_lease_start = vkr_pf_begin();
 +#endif
-+      venus_lease_bytes = gr->base.width0 * (uint64_t)gr->base.height0 * 4;
-    }
++      venus_lease_bytes = 0;
++   }
++   venus_lease_bytes += gr->base.width0 * (uint64_t)gr->base.height0 * 4;
 +   if (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch)
 +      return 0;
     gr->venus_last_submit = venus_submit_epoch;
-@@ -11241,10 +11294,15 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
+@@ -11241,10 +11280,12 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
              ret = vrend_transfer_send_getteximage(res, iov, num_iovs, info);
           else
              ret = vrend_transfer_send_readonly(res, iov, num_iovs, info);
        }
  
-+      if (res->venus_imported) {
-+         const int lease = vrend_renderer_venus_lease_finish(ctx);
-+         if (lease)
-+            return lease;
-+      }
++      if (res->venus_imported)
++         vrend_renderer_venus_lease_finish(ctx);
        return ret;
     }
     return 0;
@@ -107,36 +88,38 @@ native producer gate instead of allowing a later image write to race.
  
 -   return vrend_draw_vbo(ctx, &info, cso, handle, indirect_draw_count_handle);
 +   int result = vrend_draw_vbo(ctx, &info, cso, handle, indirect_draw_count_handle);
-+   int lease_result = vrend_renderer_venus_lease_finish(ctx);
-+   return result ? result : lease_result;
++   vrend_renderer_venus_lease_finish(ctx);
++   return result;
  }
-@@ -1109,9 +1111,9 @@
+@@ -1109,9 +1111,10 @@
     vrend_renderer_resource_copy_region(ctx, dst_handle,
                                         dst_level, dstx, dsty, dstz,
                                         src_handle, src_level,
                                         &box);
 -   return 0;
-+   return vrend_renderer_venus_lease_finish(ctx);
++   vrend_renderer_venus_lease_finish(ctx);
++   return 0;
  }
  
  
  static int vrend_decode_blit(struct vrend_context *ctx, const uint32_t *buf, uint32_t length)
-@@ -1156,3 +1158,3 @@
+@@ -1156,3 +1159,4 @@
     vrend_renderer_blit(ctx, dst_handle, src_handle, &info);
 -   return 0;
-+   return vrend_renderer_venus_lease_finish(ctx);
++   vrend_renderer_venus_lease_finish(ctx);
++   return 0;
  }
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
 @@ -679,2 +679,3 @@
  void vrend_context_emit_string_marker(struct vrend_context *ctx, GLsizei length, const char * message);
-+int vrend_renderer_venus_lease_finish(struct vrend_context *ctx);
++void vrend_renderer_venus_lease_finish(struct vrend_context *ctx);
  
 --- a/src/vrend/vrend_winsys.h
 +++ b/src/vrend/vrend_winsys.h
 @@ -68,4 +68,5 @@
  bool vrend_winsys_different_gpu(void);
  void vrend_renderer_set_venus_wait(int (*wait)(int fd, unsigned timeout_ms));
-+void vrend_renderer_set_venus_release(void (*release)(bool safe));
++void vrend_renderer_set_venus_release(void (*release)(void));
  
  #endif /* VREND_WINSYS_H */

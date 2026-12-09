@@ -42,9 +42,7 @@
 #ifndef PS5WL_FLIP_TIMING
 #define PS5WL_FLIP_TIMING 0
 #endif
-#ifndef PS5WL_IDLE_FLIP_LEAD_US
-#define PS5WL_IDLE_FLIP_LEAD_US 4000
-#endif
+#define PS5WL_IDLE_FLIP_LEAD_NS 4000000ull
 #define BUFFER_COUNT 3
 /* One dispatch-thread flight recorder for the output; no GPU readback, locks,
  * allocations or per-frame logging. The sampled pixels are VideoOut's already
@@ -87,6 +85,7 @@ struct ps5_backend {
  struct kevent *queue;
  struct wl_event_source *flip_source, *idle_flip_source;
  struct ps5_flip_pacing pacing;
+ uint64_t last_guest_present_ns; /* dispatch-thread receipt of the latest guest scanout frame */
  /* Host-memory render completion (render_wait.h): the dispatch thread submits, a worker waits, render_ready() flips and
   * reports the render done. renderer/render_done are set by ps5_backend_set_render. */
  struct ps5_render_wait *render_wait;
@@ -97,6 +96,8 @@ struct ps5_backend {
  bool flip_deferred;      /* the commit's flip waits for its render */
  bool done_outstanding;   /* a render-done report for the current commit has not been handled yet */
  unsigned done_seq;       /* the commit_seq that report is for */
+ void (*vblank_notify)(void *, uint64_t);
+ void *vblank_notify_data;
 #if PS5WL_PF
  uint32_t pf_flip_commit_seq; /* successful VideoOut submit, zero for idle/test */
 #endif
@@ -529,6 +530,15 @@ static void *flip_thread(void *data) {
 static int idle_flip(void *data) {
  struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_idle_flip");
  struct ps5_backend *b = data;
+ if (b->output.enabled &&
+     ps5_flip_guest_active(b->last_guest_present_ns, mono_ns(), b->pacing.period_ns)) {
+  /* During a continuous stream an idle flip would occupy VideoOut exactly
+   * when the guest's next frame needs to be composed. Keep the idle watchdog
+   * alive so a stopped guest still gets hardware re-flips. */
+  wl_event_source_timer_update(b->idle_flip_source, (int)((b->pacing.period_ns + 999999) / 1000000));
+  ps5_safety_marker_leave(marker);
+  return 0;
+ }
  if (!b->pending && b->output.enabled) {
   int rc = VIDEOOUT_SUBMIT(b, b->displayed, b->flips + 1, 0);
   b->pending_index = b->displayed;
@@ -555,7 +565,7 @@ static int idle_flip(void *data) {
 }
 static void idle_flip_arm(struct ps5_backend *b) {
  if (!b->idle_flip_source) { idle_flip(b); return; }
- const unsigned ms = ps5_flip_idle_delay_ms(&b->pacing, mono_ns(), (uint64_t)PS5WL_IDLE_FLIP_LEAD_US * 1000ull);
+ const unsigned ms = ps5_flip_idle_delay_ms(&b->pacing, mono_ns(), PS5WL_IDLE_FLIP_LEAD_NS);
  wl_event_source_timer_update(b->idle_flip_source, (int)ms);
 }
 static int flip_ready(int fd, uint32_t mask, void *data) {
@@ -595,6 +605,9 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
 #endif
  b->pending = false;
  PDISP_FLIP_COMPLETE(&msg.when, b->commit_seq);
+ if (b->vblank_notify)
+  b->vblank_notify(b->vblank_notify_data,
+   (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec);
 #if PS5WL_FLIP_TIMING
  {
   const uint64_t when_ns = (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec;
@@ -602,8 +615,8 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
    ps5_flip_timing_complete(&b->flip_timing, &b->pacing, when_ns - b->pacing.last_flip_ns);
   if (!b->flip_timing_report_ns) b->flip_timing_report_ns = when_ns;
   if (when_ns - b->flip_timing_report_ns >= 15000000000ull) {
-   char line[1024]; int n = snprintf(line, sizeof(line), "flip-timing period_us=%llu lead_us=%u submit offset ms honored/missed (frame|idle):",
-    (unsigned long long)(b->pacing.period_ns / 1000), (unsigned)PS5WL_IDLE_FLIP_LEAD_US);
+   char line[1024]; int n = snprintf(line, sizeof(line), "flip-timing period_us=%llu submit offset ms honored/missed (frame|idle):",
+    (unsigned long long)(b->pacing.period_ns / 1000));
    for (unsigned k = 0; k < 2 && n > 0 && n < (int)sizeof(line) - 160; k++) {
     n += snprintf(line + n, sizeof(line) - (size_t)n, " %s", k ? "idle" : "frame");
     for (unsigned i = 0; i < PS5_FLIP_TIMING_BUCKETS && n < (int)sizeof(line) - 40; i++)
@@ -831,6 +844,15 @@ void ps5_backend_set_render(struct wlr_backend *base, struct wlr_renderer *rende
 bool ps5_backend_render_done_pending(struct wlr_backend *base) {
  struct ps5_backend *b = wl_container_of(base, b, base);
  return b->done_outstanding;
+}
+void ps5_backend_guest_present(struct wlr_backend *base) {
+ struct ps5_backend *b = wl_container_of(base, b, base);
+ b->last_guest_present_ns = mono_ns();
+}
+void ps5_backend_set_vblank(struct wlr_backend *base, void (*notify)(void *, uint64_t), void *data) {
+ struct ps5_backend *b = wl_container_of(base, b, base);
+ b->vblank_notify = notify;
+ b->vblank_notify_data = data;
 }
 void ps5_backend_dispatch_input(struct wlr_backend *base) {
  struct ps5_backend *b = wl_container_of(base, b, base);

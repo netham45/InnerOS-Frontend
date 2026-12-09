@@ -109,11 +109,11 @@ static void test_descriptor_lanes(struct vkr_context *ctx, struct vkr_device *de
     assert(lanes.queue);
     vkr_lane_current = &lanes;
     struct vkr_descriptor_pool other = {
-        .base = { .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL, .handle.descriptor_pool = other_native_pool },
+        .base = { .id = 82, .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL, .handle.descriptor_pool = other_native_pool },
         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
     };
     struct vkr_descriptor_set_layout layout = {
-        .base = { .type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+        .base = { .id = 83, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
                   .handle.descriptor_set_layout = (VkDescriptorSetLayout)(uintptr_t)211 },
     };
     VkDescriptorSet first = (VkDescriptorSet)(uintptr_t)41, second = (VkDescriptorSet)(uintptr_t)42;
@@ -134,7 +134,7 @@ static void test_descriptor_lanes(struct vkr_context *ctx, struct vkr_device *de
     expected[1] = b->base.handle.descriptor_set;
 
     struct vkr_buffer buffer = {
-        .base = { .type = VK_OBJECT_TYPE_BUFFER, .handle.buffer = (VkBuffer)(uintptr_t)311 },
+        .base = { .id = 84, .type = VK_OBJECT_TYPE_BUFFER, .handle.buffer = (VkBuffer)(uintptr_t)311 },
     };
     struct vkr_descriptor_set *sets[] = {a, b};
     for (unsigned i = 0; i < 2; i++) {
@@ -302,7 +302,6 @@ static void test_descriptor_wire(struct vkr_context *ctx, struct vkr_device *dev
     struct vkr_buffer buffer = {
         .base = { .id=514, .type=VK_OBJECT_TYPE_BUFFER, .handle.buffer=(VkBuffer)(uintptr_t)311 },
     };
-    dev->base.id = 513;
     vkr_context_add_object(ctx, &dev->base);
     vkr_context_add_object(ctx, &buffer.base);
     dev->proc_table.UpdateDescriptorSets = fake_wire_update;
@@ -378,14 +377,14 @@ int main(void)
     vkr_context_init_descriptor_set_dispatch(&ctx);
     vkr_context_init_command_buffer_dispatch(&ctx);
 
-    struct vkr_device dev = { .base = { .type = VK_OBJECT_TYPE_DEVICE,
+    struct vkr_device dev = { .base = { .id = 513, .type = VK_OBJECT_TYPE_DEVICE,
         .handle.device = native_device },
         .proc_table = { .AllocateDescriptorSets = fake_alloc, .ResetDescriptorPool = fake_reset,
                         .UpdateDescriptorSets = fake_update } };
-    struct vkr_descriptor_pool pool = { .base = { .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL,
+    struct vkr_descriptor_pool pool = { .base = { .id = 81, .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL,
         .handle.descriptor_pool = native_pool }, .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT };
 
-    enum { SETS = VKR_DESCRIPTOR_SET_CACHE + 2 };
+    enum { SETS = 64 };
     VkDescriptorSet ids[SETS];
     for (unsigned i = 0; i < SETS; i++) ids[i] = (VkDescriptorSet)(uintptr_t)(i + 1);
     struct venus_metrics *metrics = calloc(1, sizeof(*metrics));
@@ -409,7 +408,7 @@ int main(void)
     assert(reset(&ctx, &dev, &pool) == VK_SUCCESS);
     assert(metrics->cost[VENUS_DESCRIPTOR_UNPUBLISH].wall.count == 1);
     assert(!ctx.object_table.count);
-    assert(pool.cached_count == VKR_DESCRIPTOR_SET_CACHE);
+    assert(pool.cached_count == SETS);
 
     struct vkr_descriptor_set *cached = pool.sets[pool.capacity - pool.cached_count];
     alloc_result = VK_ERROR_OUT_OF_POOL_MEMORY;
@@ -419,7 +418,7 @@ int main(void)
     ids[0] = (VkDescriptorSet)(uintptr_t)31;
     assert(allocate(&ctx, &dev, &pool, 1, ids, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(vkr_context_get_object(&ctx, 31) == cached);
-    assert(pool.cached_count == VKR_DESCRIPTOR_SET_CACHE - 1);
+    assert(pool.cached_count == SETS - 1);
 
     ids[0] = ids[1] = (VkDescriptorSet)(uintptr_t)177;
     assert(allocate(&ctx, &dev, &pool, 2, ids, VK_NULL_HANDLE) == VK_ERROR_OUT_OF_HOST_MEMORY);

@@ -16,11 +16,6 @@ void gpud_core_context_destroy(uint32_t ctx);
 bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what);
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t bytes);
 bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence);
-#ifdef PS5WL_PS5
-/* Private alias markers never block the compositor past its monotonic deadline. */
-bool gpud_core_alias_fence(uint32_t ctx, uint32_t ring, uint64_t fence, uint64_t deadline_ms);
-bool gpud_core_cancel_alias_fence(uint32_t ctx, uint32_t ring, uint64_t fence, uint64_t deadline_ms);
-#endif
 struct gpud_blob {
     int fd;           /* owned SHM descriptor, or -1 for a private Direct BO */
     uint32_t map_info;

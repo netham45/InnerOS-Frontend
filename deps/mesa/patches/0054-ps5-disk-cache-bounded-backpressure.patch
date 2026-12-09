@@ -1,0 +1,63 @@
+From: ps5wl contributors
+Subject: [PATCH] disk_cache: replace the lossy write gate with four writer slots
+
+The older 16-MiB queue gate discarded writes whenever compiler workers
+produced data faster than cache workers could save it. On the next run those
+pipelines must compile again. Keep four existing cache workers and slots;
+the follow-up backlog patch makes enqueue nonblocking without growing the
+worker queue or silently dropping writes.
+
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -84,11 +84,10 @@
+     * up in the queue. Since we set the UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY
+     * flag this should have little negative impact on low core systems.
+     *
+-    * The queue will resize automatically when it's full, so adding new jobs
+-    * doesn't stall.
++    * Keep four writer slots; the nonblocking backlog schedules at most four
++    * drainer jobs, and producers only append to its FIFO.
+     */
+-   return util_queue_init(&cache->cache_queue, "disk$", 32, 4,
+-                          UTIL_QUEUE_INIT_RESIZE_IF_FULL |
++   return util_queue_init(&cache->cache_queue, "disk$", 4, 4,
+                           UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+                           UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, NULL);
+ }
+@@ -560,26 +559,12 @@
+    return data;
+ }
+ 
+-/* PS5: a write queued while the writer is busy holds its own copy of the entry until the writer gets to it. The queue grows to 256 MiB
+- * before a put blocks, and the console's C library keeps the heap that held them after they are written: a shader compile burst
+- * (Zink re-serializes a program's whole pipeline cache each time a pipeline is added; RADV writes every shader) left that much host
+- * memory behind for good. A put that would take the queue over this bound is dropped instead: the entry is only missing from the cache. */
+-#define DISK_CACHE_QUEUED_BYTES_MAX (16u << 20)
+-static bool
+-disk_cache_queue_full(struct disk_cache *cache, size_t size)
+-{
+-   mtx_lock(&cache->cache_queue.lock);
+-   const bool full = cache->cache_queue.total_jobs_size + size > DISK_CACHE_QUEUED_BYTES_MAX;
+-   mtx_unlock(&cache->cache_queue.lock);
+-   return full;
+-}
+-
+ void
+ disk_cache_put(struct disk_cache *cache, const cache_key key,
+                const void *data, size_t size,
+                struct cache_item_metadata *cache_item_metadata)
+ {
+-   if (!util_queue_is_initialized(&cache->cache_queue) || disk_cache_queue_full(cache, size))
++   if (!util_queue_is_initialized(&cache->cache_queue))
+       return;
+ 
+    struct disk_cache_put_job *dc_job =
+@@ -597,7 +582,7 @@
+                       void *data, size_t size,
+                       struct cache_item_metadata *cache_item_metadata)
+ {
+-   if (!util_queue_is_initialized(&cache->cache_queue) || disk_cache_queue_full(cache, size)) {
++   if (!util_queue_is_initialized(&cache->cache_queue)) {
+       free(data);
+       return;
+    }

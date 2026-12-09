@@ -40,6 +40,14 @@ static inline void ps5_flip_pacing_flip(struct ps5_flip_pacing *p, uint64_t when
     }
     p->last_flip_ns = when_ns;
 }
+/* A guest that presented within two refresh intervals is actively supplying
+ * scanout frames. Do not steal the next VideoOut slot for an idle re-flip. */
+static inline int ps5_flip_guest_active(uint64_t last_present_ns, uint64_t now_ns, uint64_t period_ns)
+{
+    return last_present_ns && now_ns >= last_present_ns &&
+           now_ns - last_present_ns < period_ns * 2;
+}
+
 
 /* Milliseconds from now_ns until the idle re-flip is due: `lead_ns` before the vblank after the completion at last_flip_ns.
  * At least 1 (a wl timer treats 0 as disarmed); rounded down so the flip is early rather than late. */

@@ -34,6 +34,17 @@ int main(void)
     for (unsigned i = 0; i <= 80; i++) ps5_flip_pacing_flip(&p, 1000 * MS + i * 8330000ull);
     assert(p.period_ns > 8329000ull && p.period_ns < 8331000ull);
     assert(ps5_flip_idle_delay_ms(&p, p.last_flip_ns, 4 * MS) == 4);
+    /* A steady 25 ms stream never has an idle flip in flight at its next
+     * arrival; if the stream stops, the watchdog restores hardware re-flips. */
+    uint64_t guest = 1000 * MS;
+    for (unsigned frame = 0; frame < 120; ++frame) {
+        assert(ps5_flip_guest_active(guest, guest + 13 * MS, PERIOD_60HZ_NS));
+        assert(ps5_flip_guest_active(guest, guest + 29 * MS, PERIOD_60HZ_NS));
+        guest += 25 * MS;
+    }
+    assert(!ps5_flip_guest_active(guest, guest + 35 * MS, PERIOD_60HZ_NS));
+    assert(!ps5_flip_guest_active(0, guest, PERIOD_60HZ_NS));
+    assert(!ps5_flip_guest_active(guest + MS, guest, PERIOD_60HZ_NS));
 
     /* timing buckets: submit offset -> honoured / missed */
     struct ps5_flip_timing t;

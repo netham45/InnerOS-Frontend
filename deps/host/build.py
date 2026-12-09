@@ -96,9 +96,10 @@ def main():
                           '-Dxkb-config-root=' + str(PREFIX / 'share/X11/xkb'),
                           '-Dxkb-config-extra-path=' + str(PREFIX / 'etc/xkb')])
     meson('libdrm', ['-Dtests=false', '-Dman-pages=disabled'])
-    # GPU renderer/ASan coverage has an isolated loaderless build in
-    # compositor/tests/vulkan-host.py; the ordinary host sysroot stays CPU-only.
-    meson('wlroots', ['-Dbackends=[]', '-Drenderers=[]', '-Dallocators=[]',
+    # The shared host wlroots also exercises ps5_zc_scanout against distro
+    # lavapipe; keep the pinned Wayland/pixman libraries from the host sysroot.
+    os.environ['PKG_CONFIG_LIBDIR'] += ':/usr/lib/x86_64-linux-gnu/pkgconfig'
+    meson('wlroots', ['-Dbackends=[]', '-Drenderers=vulkan', '-Dallocators=[]',
                      '-Dsession=disabled', '-Dxwayland=disabled', '-Dexamples=false',
                      '-Dcolor-management=disabled', '-Dlibliftoff=disabled', '-Dxcb-errors=disabled'])
     print('Host sysroot:', PREFIX)

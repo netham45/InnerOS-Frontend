@@ -39,7 +39,6 @@ struct venus_lane_stats {
     unsigned max_jobs, head_lag[VENUS_HEAD_LAG_BINS];
 };
 struct venus_lane_stats venus_lanes_collect(struct venus_lanes *q);
-unsigned venus_lane_mode(uint32_t context);
 void venus_lane_report(uint32_t context, uint64_t ring, unsigned mode,
                        const struct venus_lane_stats *stats);
 

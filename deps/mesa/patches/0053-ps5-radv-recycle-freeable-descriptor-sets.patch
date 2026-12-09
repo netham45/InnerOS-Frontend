@@ -1,0 +1,108 @@
+From: ps5wl contributors
+Subject: [PATCH] radv: reuse host descriptor-set allocations within freeable pools
+
+A freeable descriptor pool allocates each set separately. Recycle bounded host
+allocations across free/reset and allocate cycles instead of repeatedly calling
+the host allocator. Keep layout references and Vulkan object lifetimes scoped
+to the live set; only the raw storage survives reset. The pool owns and frees
+all recycled storage at destruction.
+
+--- a/src/amd/vulkan/radv_descriptor_pool.h
++++ b/src/amd/vulkan/radv_descriptor_pool.h
+@@ -34,6 +34,8 @@
+    uint8_t *host_memory_end;
+ 
+    struct list_head sets;
++   struct list_head recycled_sets;
++   uint32_t recycled_count;
+ 
+    struct util_vma_heap bo_heap;
+ 
+--- a/src/amd/vulkan/radv_descriptor_set.h
++++ b/src/amd/vulkan/radv_descriptor_set.h
+@@ -98,6 +98,7 @@
+ 
+    /* Link in radv_descriptor_pool::sets */
+    struct list_head link;
++   uint32_t host_allocation_size;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(radv_descriptor_set, header.base, VkDescriptorSet, VK_OBJECT_TYPE_DESCRIPTOR_SET)
+--- a/src/amd/vulkan/radv_descriptor_pool.c
++++ b/src/amd/vulkan/radv_descriptor_pool.c
+@@ -37,6 +37,10 @@
+                              struct radv_descriptor_pool *pool)
+ {
+    radv_destroy_descriptor_pool_entries(device, pool);
++   list_for_each_entry_safe (struct radv_descriptor_set, set, &pool->recycled_sets, link) {
++      list_del(&set->link);
++      vk_free2(&device->vk.alloc, NULL, set);
++   }
+ 
+    if (!pool->host_memory_base && pool->size)
+       util_vma_heap_finish(&pool->bo_heap);
+@@ -153,6 +157,7 @@
+    vk_object_base_init(&device->vk, &pool->base, VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+ 
+    list_inithead(&pool->sets);
++   list_inithead(&pool->recycled_sets);
+ 
+    if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
+       pool->host_memory_base = (uint8_t *)pool + sizeof(struct radv_descriptor_pool);
+--- a/src/amd/vulkan/radv_descriptor_set.c
++++ b/src/amd/vulkan/radv_descriptor_set.c
+@@ -414,6 +414,7 @@
+    const unsigned dynamic_offset_count = layout->dynamic_offset_count;
+    unsigned mem_size = range_offset + sizeof(struct radv_descriptor_range) * dynamic_offset_count;
+ 
++   uint32_t allocation_size = mem_size;
+    if (pool->host_memory_base) {
+       if (pool->host_memory_end - pool->host_memory_ptr < mem_size)
+          return VK_ERROR_OUT_OF_POOL_MEMORY;
+@@ -421,13 +422,31 @@
+       set = (struct radv_descriptor_set *)pool->host_memory_ptr;
+       pool->host_memory_ptr += mem_size;
+    } else {
+-      set = vk_alloc2(&device->vk.alloc, NULL, mem_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      set = NULL;
++      /* Usually all sets in a pool have the same number of dynamic offsets.
++       * Bound the probe for mixed-layout pools so lookup stays cheap.
++       */
++      unsigned probed = 0;
++      list_for_each_entry (struct radv_descriptor_set, candidate, &pool->recycled_sets, link) {
++         if (candidate->host_allocation_size >= mem_size) {
++            allocation_size = candidate->host_allocation_size;
++            set = candidate;
++            list_del(&set->link);
++            pool->recycled_count--;
++            break;
++         }
++         if (++probed == 8)
++            break;
++      }
++      if (!set)
++         set = vk_alloc2(&device->vk.alloc, NULL, mem_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+ 
+       if (!set)
+          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+    memset(set, 0, mem_size);
++   set->host_allocation_size = allocation_size;
+ 
+    vk_object_base_init(&device->vk, &set->header.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+ 
+@@ -488,7 +507,12 @@
+    pool->entry_count--;
+ 
+    vk_object_base_finish(&set->header.base);
+-   vk_free2(&device->vk.alloc, NULL, set);
++   if (pool->recycled_count < pool->max_entry_count) {
++      list_add(&set->link, &pool->recycled_sets);
++      pool->recycled_count++;
++   } else {
++      vk_free2(&device->vk.alloc, NULL, set);
++   }
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL

@@ -86,6 +86,11 @@ void ps5_backend_dispatch_input(struct wlr_backend *);
 struct wlr_renderer;
 void ps5_backend_set_render(struct wlr_backend *, struct wlr_renderer *, void (*render_done)(void *data, uint32_t commit_seq), void *data);
 bool ps5_backend_render_done_pending(struct wlr_backend *);
+/* Called on the dispatch thread when a guest scanout frame arrives, before
+ * scheduling its render, to avoid occupying VideoOut with an idle re-flip. */
+void ps5_backend_guest_present(struct wlr_backend *);
+/* VideoOut's real CLOCK_MONOTONIC flip-completion time, reported on dispatch. */
+void ps5_backend_set_vblank(struct wlr_backend *, void (*notify)(void *, uint64_t), void *);
 struct wlr_allocator;
 struct wlr_renderer;
 struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);

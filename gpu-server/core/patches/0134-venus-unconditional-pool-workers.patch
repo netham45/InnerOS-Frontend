@@ -1,0 +1,31 @@
+From: ps5wl contributors
+Subject: [PATCH] vkr: run independent descriptor and command pools on workers by default
+
+The ring is selected by its standard 128 KiB buffer and the context's single
+lane claim. Do not require an opt-in profiling setting before dispatching
+independent pools in parallel; the existing ordered drain publishes each head
+only after its corresponding native operations complete. Single-pool waves
+still run inline, without a thread handoff.
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -838,7 +838,7 @@
+    atomic_init(&ctx->cs_fatal_error, false);
+-   ctx->lane_mode = venus_lane_mode(ctx_id);
++   ctx->lane_mode = 2;
+    if (ctx->lane_mode) {
+       if (mtx_init(&ctx->lane_guard, mtx_plain) != thrd_success)
+          ctx->lane_mode = 0;
+       atomic_init(&ctx->lane_claimed, false);
+    }
+--- a/src/venus/vkr_lanes.c
++++ b/src/venus/vkr_lanes.c
+@@ -20,7 +20,7 @@
+        atomic_exchange_explicit(&ctx->lane_claimed, true, memory_order_relaxed))
+      return;
+ 
+-   s->queue = venus_lanes_create(ctx->lane_mode == 2, &ring->started);
++   s->queue = venus_lanes_create(true, &ring->started);
+    if (!s->queue) {
+      atomic_store_explicit(&ctx->lane_claimed, false, memory_order_relaxed);
+      return;

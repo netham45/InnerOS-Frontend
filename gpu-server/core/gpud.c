@@ -112,9 +112,6 @@ struct fence {
     uint32_t ring, seqno;
     uint64_t id;
     struct fence *next;
-#ifdef PS5WL_PS5
-    bool alias_marker;
-#endif
 #if PS5WL_PF
     uint64_t pf_enqueued;
 #endif
@@ -381,13 +378,6 @@ static void retire_ready(struct context *c)
         struct fence *f, **p;
         GPUD_PF_LOCK(&c->fence_lock, GPUD_LOCK_FENCE, c->id);
         for (p = &c->fences; (f = *p); p = &f->next) {
-            /* Later ordinary ring-0 CPU fences cannot retire a failed GPU
-             * marker by advancing this shared timeline. An overtaken genuine
-             * GPU completion is conservatively refused. */
-#ifdef PS5WL_PS5
-            if (f->alias_marker && f->ring == 0 && atomic_load(&c->timeline[f->ring]) != f->seqno)
-                continue;
-#endif
             if ((uint32_t)(atomic_load(&c->timeline[f->ring]) - f->seqno) < INT32_MAX) {
                 *p = f->next;
                 if (!f->next) c->fences_tail = p;
@@ -734,55 +724,6 @@ static void context_disconnect(struct context *c)
     atomic_store(&c->lost, true);
     shutdown(c->sock, SHUT_RDWR);
 }
-#ifdef PS5WL_PS5
-static bool alias_lock_until(pthread_mutex_t *lock, uint64_t deadline_ms)
-{
-    const struct timespec nap = {0, 500000};
-    for (;;) {
-        int rc = pthread_mutex_trylock(lock);
-        if (!rc) return true;
-        if (rc != EBUSY || core_now_ms() >= deadline_ms) return false;
-        nanosleep(&nap, NULL);
-    }
-}
-
-/* Pin a generation without waiting for its renderer socket lane. */
-static struct context *alias_pin_until(uint32_t id, uint64_t deadline_ms)
-{
-    if (!alias_lock_until(&registry_lock, deadline_ms)) return NULL;
-    struct context *c = contexts;
-    while (c && c->id != id) c = c->next;
-    if (c) atomic_fetch_add_explicit(&c->users, 1, memory_order_relaxed);
-    pthread_mutex_unlock(&registry_lock);
-    return c;
-}
-
-static void alias_unpin(struct context *c)
-{
-    atomic_fetch_sub_explicit(&c->users, 1, memory_order_release);
-}
-
-/* SOCK_SEQPACKET sends this fixed-size request atomically. */
-static bool alias_send_until(int fd, const void *data, size_t size, uint64_t deadline_ms)
-{
-    struct iovec iov = { .iov_base = (void *)data, .iov_len = size };
-    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
-    for (;;) {
-        if (core_now_ms() >= deadline_ms) return false;
-        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n == (ssize_t)size) return true;
-        if (n >= 0) { shutdown(fd, SHUT_RDWR); return false; } /* invalid partial record */
-        if (errno == EINTR) continue;
-        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
-        uint64_t now = core_now_ms();
-        if (now >= deadline_ms) return false;
-        struct pollfd ready = { fd, POLLOUT, 0 };
-        int rc = poll(&ready, 1, (int)(deadline_ms - now));
-        if (rc < 0 && errno == EINTR) continue;
-        if (rc <= 0 || (ready.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
-    }
-}
-#endif
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t size)
 {
     if (atomic_load(&stopping) || !size) return false;
@@ -807,9 +748,6 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
         struct fence *f = malloc(sizeof(*f));
         if (f) {
             f->ring = ring; f->seqno = ++c->next_seqno[ring]; f->id = fence; f->next = NULL;
-#ifdef PS5WL_PS5
-            f->alias_marker = false;
-#endif
             const struct render_context_op_submit_fence_request req = {
                 .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE, .flags = flags, .ring_index = ring, .seqno = f->seqno,
             };
@@ -837,73 +775,6 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
     context_release(c);
     return ok;
 }
-#ifdef PS5WL_PS5
-bool gpud_core_alias_fence(uint32_t ctx, uint32_t ring, uint64_t fence, uint64_t deadline_ms)
-{
-    if (atomic_load(&stopping) || ring >= RING_COUNT) return false;
-    struct context *c = alias_pin_until(ctx, deadline_ms);
-    if (!c) return false;
-    bool ok = false;
-    if (!alias_lock_until(&c->io_lock, deadline_ms)) goto done;
-    if (context_live(c)) {
-        struct fence *f = malloc(sizeof(*f));
-        if (f) {
-            GPUD_PF_START(at);
-            f->ring = ring;
-            f->seqno = ++c->next_seqno[ring];
-            f->id = fence;
-            f->next = NULL;
-            f->alias_marker = true;
-#if PS5WL_PF
-            f->pf_enqueued = at;
-#endif
-            const struct render_context_op_submit_fence_request req = {
-                .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE,
-                .flags = 1u, .ring_index = ring, .seqno = f->seqno,
-            };
-            if (alias_lock_until(&c->fence_lock, deadline_ms)) {
-                if (context_live(c)) {
-                    *c->fences_tail = f;
-                    c->fences_tail = &f->next;
-                    f = NULL;
-                }
-                pthread_mutex_unlock(&c->fence_lock);
-            }
-            free(f);
-            if (!f) ok = alias_send_until(c->sock, &req, sizeof(req), deadline_ms);
-        }
-    }
-    pthread_mutex_unlock(&c->io_lock);
-done:
-    alias_unpin(c);
-    return ok;
-}
-#endif
-#ifdef PS5WL_PS5
-bool gpud_core_cancel_alias_fence(uint32_t ctx, uint32_t ring, uint64_t fence, uint64_t deadline_ms)
-{
-    if (ring >= RING_COUNT) return false;
-    struct context *c = alias_pin_until(ctx, deadline_ms);
-    if (!c) return false;
-    if (!alias_lock_until(&c->fence_lock, deadline_ms)) {
-        alias_unpin(c);
-        return false;
-    }
-    struct fence **at = &c->fences, *f;
-    while ((f = *at)) {
-        if (f->ring == ring && f->id == fence) {
-            *at = f->next;
-            if (!f->next) c->fences_tail = at;
-            free(f);
-            break;
-        }
-        at = &f->next;
-    }
-    pthread_mutex_unlock(&c->fence_lock);
-    alias_unpin(c);
-    return true;
-}
-#endif
 /* Flexible (SHM/anonymous) bytes this process can still map; Venus host-visible blobs are RADV SHM mappings charged to it. */
 static long long flexible_available(void)
 {

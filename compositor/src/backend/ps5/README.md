@@ -38,20 +38,18 @@ Idle hardware reflips also set wlroots' `output.frame_pending`. Completion
 clears it through `wlr_output_send_frame`, preventing client damage from
 scheduling an idle render while VideoOut already has a pending flip.
 
-The idle reflip is submitted as late as the vblank allows (`flip_pacing.h`: a
-timer `idle_flip_lead_us` before the next completion, period measured between
-completions), not in the completion handler. Re-flipping there occupied VideoOut
-for a whole interval, so a guest frame presented a few ms later waited for the
-next completion before it was composed, and every frame landed two vblanks after
-the previous one (30 Hz, present->done 29.6 ms). A frame that arrives before the
-deadline is composed and flipped at once for the next vblank. The zero-copy
-`done` is sent at the commit (the host-memory render pass has waited for its
-submit, so the guest image is no longer read), not at the flip. The
-`flip_timing` build option logs every 15 s where in the interval flips were
-submitted and whether they reached the next vblank: the latest honoured offset
-is what `idle_flip_lead_us` is tuned from. Vulkan
-scenes disable direct scanout: a full-output SHM surface must still pass through
-GPU composition rather than bypassing the renderer.
+The idle reflip is submitted late in an otherwise idle interval (the fixed
+4 ms lead in `backend.c`). While guest scanout frames are arriving within two
+VideoOut periods, the idle watchdog defers the reflip and rechecks after one
+period: an idle flip cannot occupy the hardware slot needed by the next guest
+frame. If the guest stops, the watchdog restores regular hardware flips.
+Zero-copy `done` is sent after the render pass releases its image, not after
+the VideoOut flip. Independently, version 2 of `ps5_zc_scanout` reports every
+actual VideoOut flip timestamp to the core, which forwards the guest-clock
+vblank phase to virtio-gpu. The optional `flip_timing` log records the
+submission offsets and whether flips reached the next vblank. Vulkan scenes
+disable direct scanout: a full-output SHM surface still passes through GPU
+composition.
 
 The Vulkan entry-point trampolines and embedded gpud use one process-lifetime
 RADV handle. Renderer and imported images are destroyed before VideoOut is

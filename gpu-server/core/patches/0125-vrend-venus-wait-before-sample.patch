@@ -15,8 +15,8 @@ read if its owner is gone, the wait hook is absent, or the fence does not retire
 +   venus_wait_producer = wait;
 +}
 +
-+/* The first aliased source use drains Venus writes before the GL command.
-+ * Its read lease persists until the command's GL completion fence (0127). */
++/* A sampled shared backing is handed off to the native GL submit on use.
++ * One short CPU admission lease per producer lasts until synchronous glFlush. */
  static int vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
 @@ -4386,3 +4392,11 @@ vrend_venus_refresh(struct vrend_context *ctx, struct vrend_resource *gr)
     if (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch)

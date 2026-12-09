@@ -34,8 +34,6 @@ option('donate_adaptive', type: 'boolean', value: true,
   description: 'Default PS5 whole-GiB donor policy: probe and retry smaller donations down to two GiB')
 option('flip_timing', type: 'boolean', value: false,
   description: 'Log, every 15 s, when each VideoOut flip was submitted relative to the previous flip event and whether it reached the next vblank (the latest submit time VideoOut still honours); default off')
-option('idle_flip_lead_us', type: 'integer', value: 4000, min: 0, max: 15000,
-  description: 'The idle re-flip that keeps VideoOut alive is submitted this many microseconds before the next vblank, so a guest frame arriving earlier is composed and flipped for that vblank instead of waiting a whole interval behind the idle flip')
 option('donate_c', type: 'string', value: '',
   description: 'PS5 session donation: ps5wl_donate.c (Ps5Mem), its directory is added to the include path')
 option('profile', type: 'boolean', value: false,

@@ -56,8 +56,7 @@ if meson.is_cross_build()
   add_project_arguments('-DPS5WL_INPUT_CORRELATION=' + (get_option('input_correlation') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_ALLOC_CENSUS=' + (get_option('alloc_census') ? '1' : '0'), '-DPS5WL_PROCESS_ALLOC=0', language: 'c')
   add_project_arguments('-DPS5WL_LOG_VERBOSE=' + (get_option('log_verbose') ? '1' : '0'), language: 'c')
-  add_project_arguments('-DPS5WL_FLIP_TIMING=' + (get_option('flip_timing') ? '1' : '0'),
-    '-DPS5WL_IDLE_FLIP_LEAD_US=' + get_option('idle_flip_lead_us').to_string(), language: 'c')
+  add_project_arguments('-DPS5WL_FLIP_TIMING=' + (get_option('flip_timing') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_ZC_TRACE=' + (get_option('zc_trace') ? '1' : '0'), language: 'c')
   add_project_arguments('-DPS5WL_DISPLAY_PIPE=' + (get_option('display_pipe') ? '1' : '0'), language: 'c')
   # display_pipe.c exists only in -Ddisplay_pipe=true builds; every executable that links safety.c or zc_scanout.c needs it then
@@ -286,7 +285,8 @@ if meson.is_cross_build()
   # importer device; the same Mesa/gpud DSO set and exports as the session ELF.
   executable('ps5wl-zink-export',
     ['tests/zink-export-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources, '../common/ps5log/ps5log.c',
-      'src/backend/ps5/renderer.c', 'src/backend/ps5/zc_scanout.c', zc_server_header,
+      'src/backend/ps5/renderer.c', 'src/backend/ps5/zc_scanout.c',
+      'src/backend/ps5/guest_clock.c', zc_server_header,
       zc_protocol_code, vulkan_trampolines] + pf_sources,
     include_directories: includes + [
       include_directories('src/backend/ps5'),

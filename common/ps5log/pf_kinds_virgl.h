@@ -40,5 +40,6 @@ PF_KIND(VIRGL_RING_NESTED_CMD_SUMMARY, 0x111B, "a=venus_opcode; b=count; c=sum_d
 PF_KIND(VIRGL_VENUS_LINEAR_ALIAS, 0x111C, "a=ctx_id; b=image_bytes; c=upload_bytes=0")
 PF_KIND(VIRGL_VENUS_LINEAR_REFUSE, 0x111D, "a=ctx_id; b=image_bytes; c=upload_bytes=0")
 PF_KIND(VIRGL_VENUS_UPLOAD_BYTES, 0x111E, "a=ctx_id; b=image_bytes; c=bytes_uploaded; one per source use")
-PF_KIND(VIRGL_VENUS_GATE_WAIT, 0x111F, "a=native_venus_queue; b=result; c=wait_ns; t0..t1 is gate wait, every producer submit")
-PF_KIND(VIRGL_VENUS_READ_LEASE, 0x1120, "a=virgl_ctx; b=image_bytes; c=GL wait result; t0..t1 is alias lease through GL fence")
+PF_KIND(VIRGL_VENUS_GATE_WAIT, 0x111F, "a=producer_ctx_id; b=result; c=blocked_ns; t0..t1 is per-context native submit admission wait")
+PF_KIND(VIRGL_VENUS_READ_LEASE, 0x1120, "a=virgl_ctx; b=image_bytes; c=GL flush error; t0..t1 ends after native GL read submission")
+PF_KIND(VIRGL_VENUS_PREFIX_WAIT, 0x1121, "a=producer_ctx_id; b=ring_count; c=blocked_ns; t0..t1 waits for native producer submission prefix")

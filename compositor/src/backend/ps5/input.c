@@ -605,13 +605,15 @@ static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) 
  if (snap->mouse_have) {
   const int dx = snap->dx, dy = snap->dy, wheel = snap->wheel, tilt = snap->tilt;
   const uint32_t next_buttons = snap->mouse_next_set ? snap->mouse_next : in->mouse_buttons;
+  const bool changed = dx || dy || wheel || tilt || next_buttons != in->mouse_buttons;
   motion(&in->mouse, dx, dy); axis(&in->mouse, -wheel * 15, false, true);
   axis(&in->mouse, tilt * 15, true, true);
   buttons(&in->mouse, in->mouse_buttons, next_buttons); in->mouse_buttons = next_buttons;
 #if PS5WL_LOG_VERBOSE
   if (dx || dy || wheel || tilt) ps5log("input mouse dx=%d dy=%d wheel=%d tilt=%d", dx, dy, wheel, tilt);
 #endif
-  wl_signal_emit_mutable(&in->mouse.events.frame, &in->mouse);
+  if (changed)
+   wl_signal_emit_mutable(&in->mouse.events.frame, &in->mouse);
  }
  const bool modal = hooks.modal && hooks.modal(hooks.data);
  const bool guest = running && !modal && hooks.guest_ready && hooks.guest_ready(hooks.data);

@@ -22,6 +22,7 @@
 #include "ps5wl_gpud.h"
 #include "zc_desc.h"
 #include "display_pipe.h"
+#include "guest_clock.h"
 
 /* desc is precisely the SCANOUT_EXPORT words after the opaque handle.
  * Never trust it to name physical memory until gpud acquires a live ticket. */
@@ -62,9 +63,17 @@ static uint32_t zc_trace_ms(void) {
 /* A scanout image destroyed while a render that may sample it is still executing: its texture and buffer are released when
  * that render completes (the host-memory render is no longer waited for at submit). */
 struct zc_grave { struct zc_grave *next; struct wlr_texture *texture; struct wlr_buffer *buffer; };
+struct zc_clock_client {
+    struct wl_list link;
+    struct wl_resource *resource;
+    struct ps5_zc_scanout *owner;
+};
+
 
 struct ps5_zc_scanout {
     struct wl_display *display;
+    struct wlr_backend *backend;
+    struct wl_list clock_clients;
     struct wl_global *global;
     struct wlr_scene *scene;
     struct wlr_renderer *renderer;
@@ -82,12 +91,9 @@ struct ps5_zc_scanout {
 #endif
 };
 
-/* Live imported images the core may keep at once (its scanout export cache
- * plus the 2D window plus an eviction overlap). create_image beyond this is
- * answered failed(EAGAIN = 35) BEFORE anything is acquired or mapped: the
- * only way 35 is ever returned, and transient by construction: destroy an
- * older image, then retry the same handle. Every other failure is terminal. */
-#define PS5_ZC_MAX_IMAGES 8u
+/* The core retains up to 32 scanout images; allow two more while destroyed
+ * images remain in the in-flight render's graveyard. */
+#define PS5_ZC_MAX_IMAGES 34u
 
 /* The mapped, acquired scanout image as a wlr_buffer: the Wayland global's
  * images and the E2 console oracle share exactly this import path. */
@@ -399,6 +405,7 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
         image_fail(image, image->pending ? EBUSY : EINVAL);
         return;
     }
+    ps5_backend_guest_present(owner->output->backend);
     /* Another image takes the screen: the old one stays valid (the core caches
      * several and flips between them); only its scene node is hidden. A frame
      * of the old image still pending was superseded, never shown: it is
@@ -472,7 +479,7 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
         uint32_t id, uint32_t handle_lo, uint32_t handle_hi,
         uint32_t width, uint32_t height, struct wl_array *raw) {
     PS5_SAFETY_MARK_CALLBACK("zc_image_create");
-    struct ps5_zc_scanout *owner = wl_resource_get_user_data(resource);
+    struct ps5_zc_scanout *owner = ((struct zc_clock_client *)wl_resource_get_user_data(resource))->owner;
     struct ps5_zc_image *image = calloc(1, sizeof(*image));
     if (!image) { wl_client_post_no_memory(client); return; }
     image->resource = wl_resource_create(client, &ps5_zc_image_interface, 1, id);
@@ -518,13 +525,34 @@ static const struct ps5_zc_scanout_interface scanout_impl = {
     .create_image = create_image,
 };
 
+static void clock_client_destroy(struct wl_resource *resource) {
+    struct zc_clock_client *clock = wl_resource_get_user_data(resource);
+    wl_list_remove(&clock->link);
+    free(clock);
+}
+
+static void videoout_vblank(void *data, uint64_t host_ns) {
+    struct ps5_zc_scanout *owner = data;
+    const uint64_t guest_ns = ps5_guest_clock_from_host_ns(host_ns);
+    struct zc_clock_client *clock;
+    wl_list_for_each(clock, &owner->clock_clients, link)
+        if (wl_resource_get_version(clock->resource) >= 2)
+            ps5_zc_scanout_send_vblank(clock->resource, (uint32_t)guest_ns,
+                                       (uint32_t)(guest_ns >> 32));
+}
+
 static void bind_scanout(struct wl_client *client, void *data,
         uint32_t version, uint32_t id) {
     PS5_SAFETY_MARK_CALLBACK("zc_scanout_bind");
     struct wl_resource *resource = wl_resource_create(client,
         &ps5_zc_scanout_interface, version, id);
     if (!resource) { wl_client_post_no_memory(client); return; }
-    wl_resource_set_implementation(resource, &scanout_impl, data, NULL);
+    struct zc_clock_client *clock = calloc(1, sizeof(*clock));
+    if (!clock) { wl_resource_destroy(resource); wl_client_post_no_memory(client); return; }
+    clock->owner = data;
+    clock->resource = resource;
+    wl_list_insert(&clock->owner->clock_clients, &clock->link);
+    wl_resource_set_implementation(resource, &scanout_impl, clock, clock_client_destroy);
 }
 
 /* A frame of a guest image is READ by the render pass of the commit that shows it. The PS5's host-memory render pass is
@@ -578,6 +606,7 @@ static void output_destroy(struct wl_listener *listener, void *event_data) {
     PS5_SAFETY_MARK_CALLBACK("zc_output_destroy");
     (void)event_data;
     struct ps5_zc_scanout *owner = wl_container_of(listener, owner, output_destroy);
+    ps5_backend_set_vblank(owner->backend, NULL, NULL);
     wl_list_remove(&owner->output_commit.link);
     wl_list_remove(&owner->output_destroy.link);
     wl_list_init(&owner->output_commit.link);
@@ -594,6 +623,7 @@ static void new_output(struct wl_listener *listener, void *data) {
     owner->output = data;
     wl_signal_add(&owner->output->events.commit, &owner->output_commit);
     wl_signal_add(&owner->output->events.destroy, &owner->output_destroy);
+    ps5_backend_set_vblank(owner->backend, videoout_vblank, owner);
 }
 
 struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
@@ -602,6 +632,8 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     struct ps5_zc_scanout *owner = calloc(1, sizeof(*owner));
     if (!owner) return NULL;
     owner->display = display;
+    owner->backend = backend;
+    wl_list_init(&owner->clock_clients);
     owner->scene = scene;
     owner->renderer = renderer;
     wl_list_init(&owner->images);
@@ -617,7 +649,7 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     owner->trace.timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), zc_trace_report, owner);
     if (owner->trace.timer) wl_event_source_timer_update(owner->trace.timer, 15000);
 #endif
-    owner->global = wl_global_create(display, &ps5_zc_scanout_interface, 1,
+    owner->global = wl_global_create(display, &ps5_zc_scanout_interface, 2,
         owner, bind_scanout);
     if (!owner->global) {
         wl_list_remove(&owner->new_output.link);
@@ -629,6 +661,11 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
 
 void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
     if (!owner) return;
+    ps5_backend_set_vblank(owner->backend, NULL, NULL);
+    while (!wl_list_empty(&owner->clock_clients)) {
+        struct zc_clock_client *clock = wl_container_of(owner->clock_clients.next, clock, link);
+        wl_resource_destroy(clock->resource);
+    }
     wl_list_remove(&owner->guest_scene_destroy.link);
     while (!wl_list_empty(&owner->images)) {
         struct ps5_zc_image *image = wl_container_of(owner->images.next, image, link);

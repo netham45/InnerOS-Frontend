@@ -6,4 +6,5 @@ set -- build-essential \
     python3 python3-pyelftools python3-mako python3-yaml python3-packaging \
     pkgconf git wget unzip zip patch file socat bsdextrautils \
     autoconf automake libtool gettext gperf bison flex \
-    glslang-tools spirv-tools spirv-tools-dev spirv-tools-headers
+    glslang-tools spirv-tools spirv-tools-dev spirv-tools-headers \
+    mesa-vulkan-drivers libvulkan1 libvulkan-dev

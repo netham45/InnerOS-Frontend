@@ -1,89 +1,14 @@
-Serialize native Venus image-writing submissions against the GL alias read lease.
-The gate is taken at the actual Vulkan queue dispatch, not at asynchronous
-vtest enqueue. Empty fence-marker submissions remain free to retire older
-work. Timed-out or poisoned submissions return VK_ERROR_DEVICE_LOST rather
-than silently executing a write after a failed GL handoff.
+Serialize native Venus submits with GL read handoffs only for their owning
+producer context. Synchronous GL flush and RADV's shared in-order AGC queue
+require submission ordering, not GPU completion or a process-global gate.
 
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
-@@ -10,5 +10,72 @@
- #include "vkr_context.h"
- #include "vkr_physical_device.h"
- #include "vkr_queue_gen.h"
-+#ifdef PS5WL_PS5
-+#include "vkr_venus_alias_gate.h"
-+#include <errno.h>
-+#include <pthread.h>
-+#include <stdatomic.h>
-+#include <time.h>
-+
-+static pthread_mutex_t vkr_venus_alias_gate = PTHREAD_MUTEX_INITIALIZER;
-+static atomic_bool vkr_venus_alias_poisoned;
-+
-+static uint64_t
-+vkr_venus_alias_now_ns(void)
-+{
-+   struct timespec now;
-+   clock_gettime(CLOCK_MONOTONIC, &now);
-+   return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
-+}
-+
-+int
-+vkr_venus_alias_gate_enter(unsigned timeout_ms)
-+{
-+   const uint64_t start = vkr_venus_alias_now_ns();
-+   const struct timespec nap = { .tv_nsec = 500000 };
-+   for (;;) {
-+      if (atomic_load_explicit(&vkr_venus_alias_poisoned, memory_order_acquire))
-+         return -EIO;
-+      const int rc = pthread_mutex_trylock(&vkr_venus_alias_gate);
-+      if (!rc) {
-+         if (atomic_load_explicit(&vkr_venus_alias_poisoned, memory_order_acquire)) {
-+            pthread_mutex_unlock(&vkr_venus_alias_gate);
-+            return -EIO;
-+         }
-+         return 0;
-+      }
-+      if (rc != EBUSY)
-+         return -rc;
-+      if (vkr_venus_alias_now_ns() - start >= (uint64_t)timeout_ms * UINT64_C(1000000))
-+         return -ETIMEDOUT;
-+      nanosleep(&nap, NULL);
-+   }
-+}
-+
-+void
-+vkr_venus_alias_gate_leave(bool safe)
-+{
-+   if (!safe)
-+      atomic_store_explicit(&vkr_venus_alias_poisoned, true, memory_order_release);
-+   pthread_mutex_unlock(&vkr_venus_alias_gate);
-+}
-+
-+static int
-+vkr_venus_alias_writer_enter(struct vkr_queue *queue)
-+{
-+#if PS5WL_PF
-+   const uint64_t pf_start = vkr_pf_begin();
-+#endif
-+   const int rc = vkr_venus_alias_gate_enter(5000);
-+#if PS5WL_PF
-+   VKR_PF_END(VIRGL_VENUS_GATE_WAIT, pf_start,
-+              (uintptr_t)queue->base.handle.queue, (uint64_t)(int64_t)rc,
-+              ps5pf_now_ns() - pf_start);
-+#else
-+   (void)queue;
-+#endif
-+   return rc;
-+}
-+#endif
- 
- static struct vkr_queue_sync *
-@@ -428,7 +495,18 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+@@ -428,7 +428,18 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
     vn_replace_vkQueueSubmit_args_handle(args);
  
 +#ifdef PS5WL_PS5
-+   if (args->submitCount && vkr_venus_alias_writer_enter(queue)) {
++   if (args->submitCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
 +      vkr_context_set_fatal(queue->context);
 +      args->ret = VK_ERROR_DEVICE_LOST;
 +      return;
@@ -95,14 +20,14 @@ than silently executing a write after a failed GL handoff.
     VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueSubmit_EXT, args->submitCount, 0);
 +#ifdef PS5WL_PS5
 +   if (args->submitCount)
-+      vkr_venus_alias_gate_leave(true);
++      vkr_context_alias_writer_leave(queue->context);
 +#endif
  }
-@@ -444,7 +522,18 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+@@ -444,7 +455,18 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
     vn_replace_vkQueueBindSparse_args_handle(args);
  
 +#ifdef PS5WL_PS5
-+   if (args->bindInfoCount && vkr_venus_alias_writer_enter(queue)) {
++   if (args->bindInfoCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
 +      vkr_context_set_fatal(queue->context);
 +      args->ret = VK_ERROR_DEVICE_LOST;
 +      return;
@@ -114,14 +39,14 @@ than silently executing a write after a failed GL handoff.
     VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueBindSparse_EXT, args->bindInfoCount, 0);
 +#ifdef PS5WL_PS5
 +   if (args->bindInfoCount)
-+      vkr_venus_alias_gate_leave(true);
++      vkr_context_alias_writer_leave(queue->context);
 +#endif
  }
-@@ -469,7 +558,18 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+@@ -469,7 +491,18 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
     vn_replace_vkQueueSubmit2_args_handle(args);
  
 +#ifdef PS5WL_PS5
-+   if (args->submitCount && vkr_venus_alias_writer_enter(queue)) {
++   if (args->submitCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
 +      vkr_context_set_fatal(queue->context);
 +      args->ret = VK_ERROR_DEVICE_LOST;
 +      return;
@@ -133,22 +58,6 @@ than silently executing a write after a failed GL handoff.
     VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueSubmit2_EXT, args->submitCount, 0);
 +#ifdef PS5WL_PS5
 +   if (args->submitCount)
-+      vkr_venus_alias_gate_leave(true);
++      vkr_context_alias_writer_leave(queue->context);
 +#endif
  }
---- /dev/null
-+++ b/src/venus/vkr_venus_alias_gate.h
-@@ -0,0 +1,13 @@
-+/* SPDX-License-Identifier: MIT */
-+#ifndef VKR_VENUS_ALIAS_GATE_H
-+#define VKR_VENUS_ALIAS_GATE_H
-+
-+#include <stdbool.h>
-+
-+/* A process-wide, conservative exclusion gate. The caller holds a successful
-+ * read acquisition until its GL fence signals. A timed-out GL fence poisons
-+ * the gate: no future native Venus write can execute against that allocation. */
-+int vkr_venus_alias_gate_enter(unsigned timeout_ms);
-+void vkr_venus_alias_gate_leave(bool safe);
-+
-+#endif

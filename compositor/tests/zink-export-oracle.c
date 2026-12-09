@@ -47,6 +47,18 @@
 #include <wlr/util/log.h>
 
 extern PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
+/* This oracle imports textures directly and never creates a Wayland output.
+ * Fail loudly if somebody starts using its linked scanout protocol backend. */
+void ps5_backend_guest_present(struct wlr_backend *backend) {
+    (void)backend;
+    ps5_process_exit(2);
+}
+void ps5_backend_set_vblank(struct wlr_backend *backend,
+                           void (*notify)(void *, uint64_t), void *data) {
+    (void)backend; (void)notify; (void)data;
+    ps5_process_exit(2);
+}
+
 
 #define LOG(...) ps5log(__VA_ARGS__)
 #define VTEST_PATH "/system_tmp/ps5wl-zc-oracle-vtest"

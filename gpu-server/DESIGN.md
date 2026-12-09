@@ -1466,16 +1466,16 @@ These phases nest under their respective dispatcher totals; opcode timing
 also includes wire decoding. Keep this diagnostic sparse: it calls the
 thread clock only in selected batches and includes its measurement overhead.
 
-### Ordered pool lanes (host experiment)
+### Ordered pool lanes
 
-The optional fourth profile value `1` models the actual two-pool admission
-boundaries and runs the records serially; `2` allows two workers, created
-only when a wave contains work for two different pools. Omitted or `0`
-keeps the release ring path unchanged. Start a title with `0 0 0 1` to
-measure ready width first; only compare `0 0 0 2` if a meaningful share of
-jobs reach two-pool waves. The context filter also applies to this setting.
-Workers inherit the renderer's affinity and priority policy. There is no
-PS5 performance or scheduling claim from the software fixture.
+The first 128 KiB ring per context uses ordered pool lanes unconditionally.
+The two native workers start only when a wave has independent work from two
+different command or descriptor pools; single-pool waves stay inline. The
+three `PS5WL_VENUS_PROFILE` values above control diagnostics only and cannot
+disable the lanes. Compiler threads already have separate Venus TLS rings:
+the primary ring's descriptor and command recording, not compiler-ring
+pipeline creation, is the serial bottleneck in pf8. The console must still
+establish whether lane worker overlap improves frame latency.
 
 One selected 128 KiB ring per context can stage at most 256 actions and
 32 KiB of typed records. Native workers see only translated native arguments,
@@ -1494,9 +1494,15 @@ descriptor identities and finishing the outer indirect stream. Forced
 stop discards unstarted calls, joins any admitted native calls and publishes
 no remaining head or reply. `gpud venus lanes` reports wave and job counts,
 jobs from two-pool waves, maximum wave depth and P50/P99 upper bounds from
-one in 64 deferred heads (seal to publication). This does not show FPS
-gain. Do not mix phase attribution with lane mode: sampled op timings can
-cover staging, and the ring thread clock excludes worker CPU.
+one in 64 deferred heads (seal to publication). This does not itself prove
+an FPS gain; sampled op timings can cover staging, and the ring thread clock
+excludes worker CPU. Descriptor wrappers survive reset up to the pool's peak
+live count and are freed on pool destruction rather than being reallocated
+every frame. RADV also recycles the raw storage for freeable descriptor sets.
+The PS5 Mesa disk-cache path copies each write into a mutex-protected FIFO;
+up to four existing cache workers drain it. A full worker queue cannot block
+pipeline creation or silently discard entries. Console startup/shutdown logs
+and repeated-run hit rates establish actual cache persistence.
 
 ## VirGL execution and backing ownership
 

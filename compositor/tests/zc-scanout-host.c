@@ -52,7 +52,7 @@
 #define H 1080u
 #define STRIDE (W * 4u)
 #define WINDOW (((size_t)STRIDE * H + 0x3fff) & ~(size_t)0x3fff)
-#define MAX_IMAGES 8u
+#define MAX_IMAGES 34u
 
 /* ---- host stand-ins for the PS5 pieces zc_scanout.c links against ---- */
 static PFN_vkGetInstanceProcAddr icd_proc;
@@ -82,11 +82,24 @@ struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (st
 void ps5_safety_marker_leave(struct ps5_safety_marker previous) { (void)previous; }
 int sceKernelMunmap(void *a, size_t n) { (void)a; (void)n; return 0; }
 int sceKernelMapDirectMemory(void **a, size_t n, int p, int f, intptr_t o, size_t al) { (void)a; (void)n; (void)p; (void)f; (void)o; (void)al; return -1; }  /* 3D images are not used here */
+static void (*vblank_notify)(void *, uint64_t);
+static void *vblank_data;
+static unsigned guest_present_calls;
+uint64_t ps5_guest_clock_from_host_ns(uint64_t host_ns) { return host_ns; }
+void ps5_backend_guest_present(struct wlr_backend *backend) {
+	(void)backend;
+	guest_present_calls++;
+}
+void ps5_backend_set_vblank(struct wlr_backend *backend, void (*notify)(void *, uint64_t), void *data) {
+	(void)backend;
+	vblank_notify = notify;
+	vblank_data = data;
+}
 static unsigned schedule_frames;
 void __wrap_wlr_output_schedule_frame(struct wlr_output *output) { (void)output; schedule_frames++; }
 
 /* gpud's registry: handle -> descriptor + window. acquire/release counted. */
-#define MAX_HANDLES 32
+#define MAX_HANDLES 64
 static struct { uint64_t handle; uint32_t desc[PS5_ZC_DESC_WORDS]; void *window; size_t bytes; } table[MAX_HANDLES];
 static unsigned table_n, acquires, releases;
 struct ps5wl_gpud_scanout_ticket { unsigned slot; };
@@ -171,6 +184,16 @@ struct cimage {
 	bool failed; uint32_t reason;
 };
 static struct ps5_zc_scanout *bound;
+static uint64_t last_vblank;
+static void ev_vblank(void *data, struct ps5_zc_scanout *global, uint32_t lo, uint32_t hi) {
+	(void)data; (void)global;
+	last_vblank = (uint64_t)lo | ((uint64_t)hi << 32);
+}
+static const struct ps5_zc_scanout_listener clock_listener = { ev_vblank };
+static void emit_vblank(void *data) {
+	assert(vblank_notify);
+	vblank_notify(vblank_data, *(uint64_t *)data);
+}
 static struct wl_compositor *wl_compositor;
 static struct wl_shm *shm;
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
@@ -410,6 +433,13 @@ int main(void) {
 	wl_registry_add_listener(registry, &reg_listener, NULL);
 	sync_client();
 	assert(bound && wl_compositor && shm);
+	assert(ps5_zc_scanout_get_version(bound) == 2);
+	ps5_zc_scanout_add_listener(bound, &clock_listener, NULL);
+	sync_client(); /* Process the registry bind before delivering a server-initiated event. */
+	uint64_t sample_vblank = 0x1000000123456789ull;
+	on_server(emit_vblank, &sample_vblank);
+	sync_client();
+	assert(last_vblank == sample_vblank);
 
 	struct cimage *img[MAX_IMAGES + 2] = {0};
 	uint64_t h[MAX_IMAGES + 2];
@@ -479,6 +509,13 @@ int main(void) {
 	present(img[0], 12); flip();
 	assert(img[0]->last_done == 12 && releases == 1 && scene_nodes() == 2);
 	puts("destroy with a pending present: dropped silently, ticket released, others fine");
+	/* Check transition events before the larger image-cap test overwrites the short trace ring. */
+	{
+		extern void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *);
+		ps5_zc_scanout_trace_report(zc);
+		assert(strstr(last_trace, "/P/") && strstr(last_trace, "/D/") &&
+			strstr(last_trace, "/W/") && strstr(last_trace, "/S/"));
+	}
 
 	/* 7. fill to the limit (imported: img[0], img[2](failed, still imported) + new ones). */
 	destroy_image(img[2]); img[2] = NULL;
@@ -542,8 +579,8 @@ int main(void) {
 		extern void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *);
 		last_trace[0] = 0;
 		ps5_zc_scanout_trace_report(zc);
-		assert(strstr(last_trace, "zc-trace 15s") && strstr(last_trace, "presents=") && strstr(last_trace, "/P/") &&
-			strstr(last_trace, "/D/") && strstr(last_trace, "/W/") && strstr(last_trace, "/S/") && strstr(last_trace, "/C/"));
+		assert(strstr(last_trace, "zc-trace 15s") && strstr(last_trace, "presents=") &&
+			strstr(last_trace, "/C/"));
 		printf("trace line: %.200s...\n", last_trace);
 	}
 #if PS5WL_DISPLAY_PIPE
@@ -630,6 +667,7 @@ int main(void) {
 		assert(retry->last_done == 804 && acquires == acquired);
 		puts("SHM -> cached ZC -> SHM: the currently presented buffer wins, without reimport or early done");
 	}
+	assert(guest_present_calls > 0);
 	/* 10. tear down: every ticket released, no node left. */
 	destroy_image(retry); destroy_image(img[0]);
 	for (unsigned i = 0; i < MAX_IMAGES; i++) if (fill[i]) destroy_image(fill[i]);

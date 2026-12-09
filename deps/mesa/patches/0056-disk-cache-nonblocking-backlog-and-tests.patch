@@ -1,0 +1,342 @@
+From: ps5wl contributors
+Subject: [PATCH] cache: drain nonblocking write backlog; test saturation and descriptor reuse
+
+Copy cache writes into a per-cache FIFO and schedule at most four existing
+worker jobs to drain it. No producer waits for a writer or loses entries
+under saturation. Exercise persistent writes and RADV descriptor reuse
+with the native, no-GPU host test targets.
+
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -57,6 +57,8 @@
+    DISK_CACHE_DATABASE,
+ };
+ 
++struct disk_cache_put_job;
++
+ struct disk_cache {
+    /* The path to the cache directory. */
+    char *path;
+@@ -65,6 +67,11 @@
+    /* Thread queue for compressing and writing cache entries to disk */
+    struct util_queue cache_queue;
+    unsigned write_drops; /* atomic, reported when the cache is destroyed */
++   /* Producers append copied entries; at most four queue jobs drain this FIFO. */
++   mtx_t backlog_lock;
++   bool backlog_ready;
++   struct disk_cache_put_job *backlog_head, *backlog_tail;
++   unsigned backlog_workers;
+ 
+    struct foz_db foz_db;
+ 
+@@ -114,7 +121,8 @@
+ };
+ 
+ struct disk_cache_put_job {
+-   struct util_queue_fence fence;
++   struct disk_cache_put_job *next;
++   bool owns_data;
+ 
+    struct disk_cache *cache;
+ 
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -114,7 +114,9 @@
+    cache = rzalloc(NULL, struct disk_cache);
+    if (cache == NULL)
+       goto fail;
+-
++   if (mtx_init(&cache->backlog_lock, mtx_plain) != thrd_success)
++      goto fail;
++   cache->backlog_ready = true;
+    /* Assume failure. */
+    cache->path_init_failed = true;
+    cache->type = DISK_CACHE_NONE;
+@@ -207,6 +209,8 @@
+    return cache;
+ 
+  fail:
++   if (cache && cache->backlog_ready)
++      mtx_destroy(&cache->backlog_lock);
+    ralloc_free(cache);
+    ralloc_free(local);
+ 
+@@ -344,6 +348,8 @@
+ 
+       disk_cache_destroy_mmap(cache);
+    }
++   if (cache && cache->backlog_ready)
++      mtx_destroy(&cache->backlog_lock);
+ 
+    if (cache && __atomic_load_n(&cache->write_drops, __ATOMIC_RELAXED))
+       mesa_logw("disk shader cache: dropped %u writes (allocation or queue unavailable)",
+@@ -384,6 +390,8 @@
+       malloc(sizeof(struct disk_cache_put_job) + (take_ownership ? 0 : size));
+ 
+    if (dc_job) {
++      dc_job->next = NULL;
++      dc_job->owns_data = take_ownership;
+       dc_job->cache = cache;
+       memcpy(dc_job->key, key, sizeof(cache_key));
+       if (take_ownership) {
+@@ -393,6 +401,7 @@
+          memcpy(dc_job->data, data, size);
+       }
+       dc_job->size = size;
++      dc_job->cache_item_metadata.keys = NULL;
+ 
+       /* Copy the cache item metadata */
+       if (cache_item_metadata) {
+@@ -412,7 +421,6 @@
+          }
+       } else {
+          dc_job->cache_item_metadata.type = CACHE_ITEM_TYPE_UNKNOWN;
+-         dc_job->cache_item_metadata.keys = NULL;
+       }
+    }
+ 
+@@ -480,6 +488,54 @@
+    }
+ }
+ 
++/* Queue slots contain drainers, not individual writes. A producer never waits
++ * for a queue slot: at most four drainers can exist for this four-slot queue.
++ */
++static void
++cache_drain_backlog(void *job, void *gdata, int thread_index)
++{
++   struct disk_cache *cache = job;
++
++   for (;;) {
++      mtx_lock(&cache->backlog_lock);
++      struct disk_cache_put_job *dc_job = cache->backlog_head;
++      if (!dc_job) {
++         cache->backlog_workers--;
++         mtx_unlock(&cache->backlog_lock);
++         return;
++      }
++      cache->backlog_head = dc_job->next;
++      if (!cache->backlog_head)
++         cache->backlog_tail = NULL;
++      mtx_unlock(&cache->backlog_lock);
++
++      cache_put(dc_job, gdata, thread_index);
++      if (dc_job->owns_data)
++         destroy_put_job_nocopy(dc_job, gdata, thread_index);
++      else
++         destroy_put_job(dc_job, gdata, thread_index);
++   }
++}
++
++static void
++cache_append_put_job(struct disk_cache *cache, struct disk_cache_put_job *dc_job)
++{
++   mtx_lock(&cache->backlog_lock);
++   if (cache->backlog_tail)
++      cache->backlog_tail->next = dc_job;
++   else
++      cache->backlog_head = dc_job;
++   cache->backlog_tail = dc_job;
++   bool spawn = cache->backlog_workers < 4;
++   if (spawn)
++      cache->backlog_workers++;
++   mtx_unlock(&cache->backlog_lock);
++
++   if (spawn)
++      util_queue_add_job(&cache->cache_queue, cache, NULL,
++                         cache_drain_backlog, NULL, 0);
++}
++
+ struct blob_cache_entry {
+    uint32_t uncompressed_size;
+    uint8_t compressed_data[];
+@@ -577,9 +633,7 @@
+       create_put_job(cache, key, (void*)data, size, cache_item_metadata, false);
+ 
+    if (dc_job) {
+-      util_queue_fence_init(&dc_job->fence);
+-      util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
+-                         cache_put, destroy_put_job, dc_job->size);
++      cache_append_put_job(cache, dc_job);
+    } else {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
+    }
+@@ -600,9 +654,7 @@
+       create_put_job(cache, key, data, size, cache_item_metadata, true);
+ 
+    if (dc_job) {
+-      util_queue_fence_init(&dc_job->fence);
+-      util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
+-                         cache_put, destroy_put_job_nocopy, dc_job->size);
++      cache_append_put_job(cache, dc_job);
+    } else {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
+       free(data);
+--- a/src/util/tests/cache_test.cpp
++++ b/src/util/tests/cache_test.cpp
+@@ -37,6 +37,9 @@
+ #include <time.h>
+ #include <unistd.h>
+ #include <utime.h>
++#include <atomic>
++#include <chrono>
++#include <thread>
+ 
+ #include "util/detect_os.h"
+ #include "util/disk_cache_os.h"
+@@ -856,6 +859,73 @@
+ #endif
+ }
+ 
++TEST_F(Cache, DatabaseWriteSaturation)
++{
++#ifndef ENABLE_SHADER_CACHE
++   GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
++#else
++   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
++   os_set_option("MESA_DISK_CACHE_DATABASE", "true", true);
++   os_set_option("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "1", true);
++   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "8M", true);
++   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP "/saturation", true);
++   if (mkdir(CACHE_TEST_TMP, 0755) && errno != EEXIST)
++      GTEST_FAIL() << "Cannot create saturation test directory";
++
++   struct disk_cache *cache = disk_cache_create("test", "write_saturation", 0);
++   ASSERT_NE(cache, nullptr);
++   ASSERT_EQ(cache->type, DISK_CACHE_DATABASE);
++
++   /* Hold the real database writer so all workers are busy while the producer
++    * queues far more than four entries. The producer must still complete.
++    */
++   simple_mtx_lock(&cache->cache_db.lock);
++   constexpr unsigned count = 64;
++   cache_key keys[count];
++   char data[count][128] = {};
++   std::atomic<bool> done = false;
++   std::thread producer([&] {
++      for (unsigned i = 0; i < count; i++) {
++         snprintf(data[i], sizeof(data[i]), "saturation entry %u", i);
++         disk_cache_compute_key(cache, data[i], sizeof(data[i]), keys[i]);
++         disk_cache_put(cache, keys[i], data[i], sizeof(data[i]), nullptr);
++      }
++      done.store(true, std::memory_order_release);
++   });
++   const auto deadline = std::chrono::steady_clock::now() +
++                         std::chrono::milliseconds(500);
++   while (!done.load(std::memory_order_acquire) &&
++          std::chrono::steady_clock::now() < deadline)
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++   const bool nonblocking = done.load(std::memory_order_acquire);
++   simple_mtx_unlock(&cache->cache_db.lock);
++   producer.join();
++   EXPECT_TRUE(nonblocking) << "disk_cache_put stalled when writers were busy";
++   disk_cache_wait_for_idle(cache);
++   EXPECT_EQ(cache->write_drops, 0u);
++   disk_cache_destroy(cache);
++
++   /* A new instance must read all entries after the backlog is drained. */
++   cache = disk_cache_create("test", "write_saturation", 0);
++   ASSERT_NE(cache, nullptr);
++   for (unsigned i = 0; i < count; i++) {
++      size_t size = 0;
++      void *result = disk_cache_get(cache, keys[i], &size);
++      EXPECT_NE(result, nullptr) << "lost entry " << i;
++      if (result) {
++         EXPECT_EQ(size, sizeof(data[i]));
++         EXPECT_EQ(memcmp(result, data[i], sizeof(data[i])), 0);
++      }
++      free(result);
++   }
++   disk_cache_destroy(cache);
++   os_set_option("MESA_DISK_CACHE_DATABASE", "false", true);
++   os_unset_option("MESA_DISK_CACHE_DATABASE_NUM_PARTS");
++   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
++   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0);
++#endif
++}
++
+ TEST_F(Cache, Combined)
+ {
+    const char *driver_id = "make_check";
+--- a/src/amd/vulkan/tests/misc.cpp
++++ b/src/amd/vulkan/tests/misc.cpp
+@@ -6,9 +6,79 @@
+ 
+ #include "util/macros.h"
+ #include "helpers.h"
++#include "radv_descriptor_pool.h"
++
++extern "C" PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);
+ 
+ class misc : public radv_test {};
+ 
++TEST_F(misc, descriptor_pool_recycles_freeable_sets)
++{
++   create_device();
++
++   auto create_layout = (PFN_vkCreateDescriptorSetLayout)vk_icdGetInstanceProcAddr(instance, "vkCreateDescriptorSetLayout");
++   auto destroy_layout = (PFN_vkDestroyDescriptorSetLayout)vk_icdGetInstanceProcAddr(instance, "vkDestroyDescriptorSetLayout");
++   auto create_pool = (PFN_vkCreateDescriptorPool)vk_icdGetInstanceProcAddr(instance, "vkCreateDescriptorPool");
++   auto destroy_pool = (PFN_vkDestroyDescriptorPool)vk_icdGetInstanceProcAddr(instance, "vkDestroyDescriptorPool");
++   auto allocate = (PFN_vkAllocateDescriptorSets)vk_icdGetInstanceProcAddr(instance, "vkAllocateDescriptorSets");
++   auto free_sets = (PFN_vkFreeDescriptorSets)vk_icdGetInstanceProcAddr(instance, "vkFreeDescriptorSets");
++   auto reset_pool = (PFN_vkResetDescriptorPool)vk_icdGetInstanceProcAddr(instance, "vkResetDescriptorPool");
++   ASSERT_TRUE(create_layout && destroy_layout && create_pool && destroy_pool && allocate && free_sets && reset_pool);
++
++   VkDescriptorSetLayoutBinding binding = {
++      .binding = 0,
++      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++      .descriptorCount = 1,
++      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
++   };
++   VkDescriptorSetLayoutCreateInfo layout_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++      .bindingCount = 1,
++      .pBindings = &binding,
++   };
++   VkDescriptorSetLayout layout;
++   ASSERT_EQ(create_layout(device, &layout_info, nullptr, &layout), VK_SUCCESS);
++
++   VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 };
++   VkDescriptorPoolCreateInfo pool_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++      .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
++      .maxSets = 4,
++      .poolSizeCount = 1,
++      .pPoolSizes = &size,
++   };
++   VkDescriptorPool pool_handle;
++   ASSERT_EQ(create_pool(device, &pool_info, nullptr, &pool_handle), VK_SUCCESS);
++   auto *pool = radv_descriptor_pool_from_handle(pool_handle);
++
++   VkDescriptorSetLayout layouts[4] = { layout, layout, layout, layout };
++   VkDescriptorSetAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++      .descriptorPool = pool_handle,
++      .descriptorSetCount = 4,
++      .pSetLayouts = layouts,
++   };
++   VkDescriptorSet first[4], second[4], third[4];
++   ASSERT_EQ(allocate(device, &alloc_info, first), VK_SUCCESS);
++   ASSERT_EQ(free_sets(device, pool_handle, 4, first), VK_SUCCESS);
++   EXPECT_EQ(pool->recycled_count, 4u);
++   ASSERT_EQ(allocate(device, &alloc_info, second), VK_SUCCESS);
++   for (unsigned i = 0; i < 4; i++) {
++      bool reused = false;
++      for (auto previous : first)
++         reused |= second[i] == previous;
++      EXPECT_TRUE(reused) << "descriptor set allocated new host storage";
++   }
++   EXPECT_EQ(pool->recycled_count, 0u);
++   ASSERT_EQ(reset_pool(device, pool_handle, 0), VK_SUCCESS);
++   EXPECT_EQ(pool->recycled_count, 4u);
++   ASSERT_EQ(allocate(device, &alloc_info, third), VK_SUCCESS);
++   EXPECT_EQ(pool->recycled_count, 0u);
++   destroy_pool(device, pool_handle, nullptr);
++   destroy_layout(device, layout, nullptr);
++   destroy_device();
++}
++
+ /**
+  * This test verifies that the pipeline cache UUID is invariant when random debug options or
+  * workarounds are applied. This is very important for SteamOS precompilation.

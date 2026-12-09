@@ -1,0 +1,264 @@
+Native Venus read handoffs are per producer context. Wait for its ring head to reach
+its snapshotted tail before admitting a GL read, then exclude later native
+submissions only until synchronous glFlush submits that read. The ring head is
+published after the native QueueSubmit returns, including ordered pool lanes.
+
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -57,5 +57,11 @@ struct vkr_context {
+ 
+    mtx_t ring_mutex;
+    struct list_head rings;
++#ifdef PS5WL_PS5
++   mtx_t alias_mutex; /* native submit versus GL read admission, this context only */
++   atomic_uint alias_readers;
++   atomic_uint alias_waiters; /* closes admission after the pre-read ring prefix */
++   atomic_uint alias_refs; /* GL readers pin the ring list during teardown */
++#endif
+ 
+    struct {
+@@ -129,4 +135,11 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+                          uint64_t fence_id);
+ 
++#ifdef PS5WL_PS5
++uint64_t vkr_alias_now_ns(void);
++int vkr_alias_lock_until(mtx_t *mutex, uint64_t deadline);
++int vkr_context_alias_writer_enter(struct vkr_context *ctx, unsigned timeout_ms);
++void vkr_context_alias_writer_leave(struct vkr_context *ctx);
++#endif
++
+ bool
+ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size);
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -30,3 +30,7 @@
+ #include "vkr_ring.h"
+ #include "vkr_transport.h"
++#ifdef PS5WL_PS5
++#include <errno.h>
++#include <time.h>
++#endif
+ 
+@@ -185,5 +189,66 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+    return ok;
+ }
+ 
++#ifdef PS5WL_PS5
++uint64_t
++vkr_alias_now_ns(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
++}
++
++int
++vkr_alias_lock_until(mtx_t *mutex, uint64_t deadline)
++{
++   const struct timespec nap = { .tv_nsec = 500000 };
++   for (;;) {
++      const int rc = mtx_trylock(mutex);
++      if (rc == thrd_success)
++         return 0;
++      if (rc != thrd_busy)
++         return -EIO;
++      if (vkr_alias_now_ns() >= deadline)
++         return -ETIMEDOUT;
++      nanosleep(&nap, NULL);
++   }
++}
++
++int
++vkr_context_alias_writer_enter(struct vkr_context *ctx, unsigned timeout_ms)
++{
++   const uint64_t deadline = vkr_alias_now_ns() + (uint64_t)timeout_ms * 1000000;
++#if PS5WL_PF
++   const uint64_t pf_start = vkr_pf_begin();
++#endif
++   const struct timespec nap = { .tv_nsec = 500000 };
++   int rc;
++   while (!(rc = vkr_alias_lock_until(&ctx->alias_mutex, deadline))) {
++      if (vkr_context_get_fatal(ctx)) {
++         mtx_unlock(&ctx->alias_mutex);
++         rc = -EIO;
++         break;
++      }
++      if (!atomic_load_explicit(&ctx->alias_readers, memory_order_acquire) &&
++          !atomic_load_explicit(&ctx->alias_waiters, memory_order_acquire))
++         break;
++      mtx_unlock(&ctx->alias_mutex);
++      if (vkr_alias_now_ns() >= deadline) { rc = -ETIMEDOUT; break; }
++      nanosleep(&nap, NULL);
++   }
++#if PS5WL_PF
++   VKR_PF_END(VIRGL_VENUS_GATE_WAIT, pf_start, ctx->ctx_id, (uint64_t)(int64_t)rc,
++              ps5pf_now_ns() - pf_start);
++#endif
++   return rc;
++}
++
++void
++vkr_context_alias_writer_leave(struct vkr_context *ctx)
++{
++   mtx_unlock(&ctx->alias_mutex);
++}
++#endif
++
+ bool
+ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
+@@ -667,2 +732,16 @@ vkr_context_destroy(struct vkr_context *ctx)
+ {
++#ifdef PS5WL_PS5
++   /* Keep mapped ring controls alive if GL fails to finish its handoff.
++    * Never hang the render worker indefinitely behind the compositor. */
++   const uint64_t deadline = vkr_alias_now_ns() + UINT64_C(5000000000);
++   const struct timespec nap = { .tv_nsec = 500000 };
++   while (atomic_load_explicit(&ctx->alias_refs, memory_order_acquire) &&
++          vkr_alias_now_ns() < deadline)
++      nanosleep(&nap, NULL);
++   if (atomic_load_explicit(&ctx->alias_refs, memory_order_acquire)) {
++      vkr_log("venus alias: retaining pinned context %u after timed teardown", ctx->ctx_id);
++      return;
++   }
++   mtx_destroy(&ctx->alias_mutex);
++#endif
+    /* TODO Move the entire teardown process to a separate thread so that the main thread
+@@ -774,4 +853,14 @@ vkr_context_create(uint32_t ctx_id,
+    if (mtx_init(&ctx->ring_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_ring_mutex;
+ 
++#ifdef PS5WL_PS5
++   if (mtx_init(&ctx->alias_mutex, mtx_plain) != thrd_success) {
++      mtx_destroy(&ctx->ring_mutex);
++      goto err_ctx_ring_mutex;
++   }
++   atomic_init(&ctx->alias_readers, 0);
++   atomic_init(&ctx->alias_waiters, 0);
++   atomic_init(&ctx->alias_refs, 0);
++#endif
++
+    atomic_init(&ctx->cs_fatal_error, false);
+--- a/src/venus/vkr_renderer.h
++++ b/src/venus/vkr_renderer.h
+@@ -35,5 +35,12 @@ vkr_renderer_init(uint32_t flags, const struct vkr_renderer_callbacks *cbs);
+ void
+ vkr_renderer_fini(void);
+ 
++#ifdef PS5WL_PS5
++struct vkr_context;
++/* On success out is pinned until alias_end. No GPU-completion waits. */
++int vkr_renderer_alias_begin(uint32_t ctx_id, unsigned timeout_ms, struct vkr_context **out);
++void vkr_renderer_alias_end(struct vkr_context *ctx);
++#endif
++
+ bool
+ vkr_renderer_create_context(uint32_t ctx_id,
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -17,4 +17,9 @@
+ #include "venus_hw.h"
+ 
+ #include "vkr_context.h"
++#ifdef PS5WL_PS5
++#include "vkr_ring.h"
++#include <errno.h>
++#include <time.h>
++#endif
+ #include "gpud_direct.h"
+@@ -175,5 +180,96 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
+    return ctx;
+ }
+ 
++#ifdef PS5WL_PS5
++int
++vkr_renderer_alias_begin(uint32_t ctx_id, unsigned timeout_ms, struct vkr_context **out)
++{
++   *out = NULL;
++   const uint64_t deadline = vkr_alias_now_ns() + (uint64_t)timeout_ms * 1000000;
++   const struct timespec lock_nap = { .tv_nsec = 500000 };
++   int rc;
++   for (;;) {
++      rc = pthread_mutex_trylock(&context_registry);
++      if (!rc) break;
++      if (rc != EBUSY) return -rc;
++      if (vkr_alias_now_ns() >= deadline) return -ETIMEDOUT;
++      nanosleep(&lock_nap, NULL);
++   }
++   struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
++   if (ctx)
++      atomic_fetch_add_explicit(&ctx->alias_refs, 1, memory_order_acquire);
++   pthread_mutex_unlock(&context_registry);
++   if (!ctx)
++      return -ENOENT;
++#if PS5WL_PF
++   const uint64_t pf_start = vkr_pf_begin();
++#endif
++   unsigned count = 0;
++   if (vkr_context_get_fatal(ctx)) { rc = -EIO; goto fail; }
++
++   rc = vkr_alias_lock_until(&ctx->ring_mutex, deadline);
++   if (rc)
++      goto fail;
++   /* The ring mutex keeps every mapped head/tail live. A head is published
++    * only after its command and any ordered pool lane have finished dispatch;
++    * native QueueSubmit returned before publication (vkr_ring.c). */
++   struct {
++      struct vkr_ring *ring;
++      uint32_t tail;
++   } rings[64];
++   list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
++      if (count == ARRAY_SIZE(rings)) { rc = -E2BIG; goto unlock_rings; }
++      rings[count].ring = ring;
++      rings[count].tail = atomic_load_explicit(ring->control.tail, memory_order_acquire);
++      count++;
++   }
++   if (!count) { rc = -ENOENT; goto unlock_rings; }
++   const struct timespec nap = { .tv_nsec = 500000 };
++   for (unsigned i = 0; i < count; i++) {
++      struct vkr_ring *ring = rings[i].ring;
++      while (!vkr_seqno_ge(vkr_ring_load_head(ring), rings[i].tail)) {
++         if (vkr_context_get_fatal(ctx) ||
++             (atomic_load_explicit(ring->control.status, memory_order_acquire) &
++              VK_RING_STATUS_FATAL_BIT_MESA)) { rc = -EIO; goto unlock_rings; }
++         if (vkr_alias_now_ns() >= deadline) { rc = -ETIMEDOUT; goto unlock_rings; }
++         nanosleep(&nap, NULL);
++      }
++   }
++   /* The snapshotted prefix has returned from native QueueSubmit. Close
++    * later admission before competing for the mutex, so a continuously
++    * submitting producer cannot overtake or starve this GL read. */
++   atomic_fetch_add_explicit(&ctx->alias_waiters, 1, memory_order_release);
++   /* Native writer admission and VkQueueSubmit run under this mutex. A
++    * submit that acquired it first has already reached the AGC queue before
++    * this reader is admitted; later submits wait only for this context. */
++   rc = vkr_alias_lock_until(&ctx->alias_mutex, deadline);
++   if (rc) {
++      atomic_fetch_sub_explicit(&ctx->alias_waiters, 1, memory_order_release);
++      goto unlock_rings;
++   }
++   atomic_fetch_add_explicit(&ctx->alias_readers, 1, memory_order_release);
++   atomic_fetch_sub_explicit(&ctx->alias_waiters, 1, memory_order_release);
++   mtx_unlock(&ctx->alias_mutex);
++   *out = ctx;
++unlock_rings:
++   mtx_unlock(&ctx->ring_mutex);
++fail:
++   if (rc)
++      atomic_fetch_sub_explicit(&ctx->alias_refs, 1, memory_order_release);
++#if PS5WL_PF
++   VKR_PF_END(VIRGL_VENUS_PREFIX_WAIT, pf_start, ctx_id, count,
++              ps5pf_now_ns() - pf_start);
++#endif
++   return rc;
++}
++
++void
++vkr_renderer_alias_end(struct vkr_context *ctx)
++{
++   atomic_fetch_sub_explicit(&ctx->alias_readers, 1, memory_order_release);
++   atomic_fetch_sub_explicit(&ctx->alias_refs, 1, memory_order_release);
++}
++#endif
++
+ bool
+ vkr_renderer_create_context(uint32_t ctx_id,

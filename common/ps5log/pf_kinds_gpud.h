@@ -38,5 +38,3 @@ PF_KIND(GPUD_VIRGL_RETIRED,    0x1022, "a=VirGL ctx; b=actual vtest fence ID; c=
 PF_KIND(GPUD_VTEST_RESOURCE,   0x1023, "a=req; b=resource ID; c=blob ID for create, retirement nonce for retire, otherwise 0")
 PF_KIND(GPUD_VTEST_SCANOUT,    0x1024, "a=req; b=resource ID or 0; c=scanout handle")
 PF_KIND(GPUD_VTEST_BLOB_SCANOUT, 0x1025, "a=req; b=Venus blob resource ID; c=scanout handle or refusal status")
-PF_KIND(GPUD_VENUS_ADMISSION_WAIT, 0x1026, "a=Venus ctx ID; b=admission result (signed errno); c=blocked_ns; t0..t1 is wire submit gate wait")
-PF_KIND(GPUD_VENUS_DRAIN_RETRY,    0x1027, "a=0 process-wide wire gate; b=retry_count; c=drain_ns; t0..t1 is bounded drain/admission span")

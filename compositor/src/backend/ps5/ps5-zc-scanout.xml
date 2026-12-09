@@ -4,7 +4,7 @@
     Copyright 2026 ps5wl contributors.
     SPDX-License-Identifier: MIT
   </copyright>
-  <interface name="ps5_zc_scanout" version="1">
+  <interface name="ps5_zc_scanout" version="2">
     <description summary="Private in-process GPU scanout image import">
       The handle and description are issued by gpud; a compositor MUST validate
       both against a live exported image before mapping any physical address.
@@ -17,6 +17,14 @@
       <arg name="height" type="uint"/>
       <arg name="desc" type="array"/>
     </request>
+    <event name="vblank" since="2">
+      <description summary="VideoOut flip-completion timestamp on CLOCK_MONOTONIC">
+        This timestamp measures the actual output vblank, including idle flips,
+        independently of image done (which releases the image after rendering).
+      </description>
+      <arg name="time_lo" type="uint"/>
+      <arg name="time_hi" type="uint"/>
+    </event>
   </interface>
   <interface name="ps5_zc_image" version="1">
     <description summary="An immutable exported resource with one frame in flight">
