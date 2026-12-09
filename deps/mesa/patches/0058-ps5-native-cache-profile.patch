@@ -105,7 +105,7 @@ cache whose owner might have been destroyed.
     if (unlikely(cache->stats.enabled)) {
 --- a/src/gallium/drivers/zink/zink_screen.c
 +++ b/src/gallium/drivers/zink/zink_screen.c
-@@ -3327,5 +3327,18 @@
+@@ -3327,5 +3327,19 @@
     return screen->disk_cache;
  }
  
@@ -113,6 +113,7 @@ cache whose owner might have been destroyed.
 +/* The process may have many contexts and screens. Cache counters aggregate
 + * in libgallium; features describe the last successfully initialized screen. */
 +static unsigned ps5wl_zink_screen_features;
++void ps5wl_zink_cache_profile(uint64_t out[6]);
 +
 +__attribute__((visibility("default"))) void
 +ps5wl_zink_cache_profile(uint64_t out[6])
@@ -138,12 +139,13 @@ cache whose owner might have been destroyed.
     return screen;
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -2600,5 +2600,14 @@
+@@ -2600,5 +2600,15 @@
     return true;
  }
  
 +#ifdef PS5WL_PS5_SCANOUT
 +/* In RADV's own DSO, these counters are independent of Zink's copy. */
++void ps5wl_radv_cache_profile(uint64_t out[5]);
 +__attribute__((visibility("default"))) void
 +ps5wl_radv_cache_profile(uint64_t out[5])
 +{
