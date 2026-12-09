@@ -4147,6 +4147,8 @@ static int virgl_attach_ref(struct client *c, struct gpud_virgl_resource *resour
     virgl_renderer_ctx_attach_resource(c->virgl_ctx, resource->id);
     return 0;
 }
+static int wait_resource_idle_impl(int fd, unsigned timeout_ms, bool require_owner);
+
 /* Import a Venus SHM blob into vrend's global resource table under its
  * existing high-bit resource ID. The renderer owns the descriptor on
  * success; per-context references keep it alive after its Venus owner dies. */
