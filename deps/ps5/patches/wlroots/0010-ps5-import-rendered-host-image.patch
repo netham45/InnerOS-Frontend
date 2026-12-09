@@ -28,7 +28,7 @@
  	bool has_alpha; // whether the image is has alpha channel
 --- a/render/vulkan/texture.c
 +++ b/render/vulkan/texture.c
-@@ -785,7 +785,155 @@
+@@ -785,7 +785,170 @@
  	.name = "wlr_vk_texture",
  	.destroy = texture_handle_buffer_destroy,
  };
@@ -51,8 +51,8 @@
 +	struct wlr_vk_device *dev = renderer->dev;
 +	const struct wlr_vk_format_props *fmt = vulkan_format_props_from_drm(dev, host->format);
 +	// OPTIMAL: a GPU-rendered image another RADV device aliases (3D scanout).
-+	// LINEAR: the guest CPU's own pixels in guest RAM (2D/dumb scanout); its
-+	// row pitch must be exactly the guest's stride, never repacked.
++	// LINEAR: the guest's original stride and byte offset (dumb RAM or
++	// Venus SHM blob); explicit linear modifiers retain a nonzero crop offset.
 +	const bool linear = host->vk_tiling == VK_IMAGE_TILING_LINEAR;
 +	if (!dev->external_host || !fmt || !host->data || !host->size ||
 +			!dev->host_pointer_alignment ||
@@ -60,7 +60,7 @@
 +			host->size % dev->host_pointer_alignment ||
 +			host->vk_format != fmt->format.vk ||
 +			(host->vk_tiling != VK_IMAGE_TILING_OPTIMAL && !linear) ||
-+			(linear ? host->vk_flags != 0 || host->plane0_offset != 0 ||
++			(linear ? host->vk_flags != 0 ||
 +				host->plane0_stride < (uint32_t)buffer->width * 4 || host->plane0_stride % 4 :
 +				!(host->vk_flags & VK_IMAGE_CREATE_ALIAS_BIT)) ||
 +			!(host->vk_usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
@@ -87,6 +87,19 @@
 +		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
 +		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
 +	};
++	VkSubresourceLayout plane = {
++		.offset = host->plane0_offset,
++		.rowPitch = host->plane0_stride,
++		.size = host->size - host->plane0_offset,
++	};
++	VkImageDrmFormatModifierExplicitCreateInfoEXT modifier_image = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++		.pNext = &external,
++		.drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
++		.drmFormatModifierPlaneCount = 1,
++		.pPlaneLayouts = &plane,
++	};
++	const bool explicit_linear = linear && host->plane0_offset != 0;
 +	struct ps5wl_wsi_texture_image_info wsi = {
 +		.sType = (VkStructureType)1000001002,
 +		.pNext = &external,
@@ -94,7 +107,8 @@
 +	};
 +	VkImageCreateInfo create = {
 +		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-+		.pNext = linear ? (const void *)&external : (const void *)&wsi,
++		.pNext = explicit_linear ? (const void *)&modifier_image :
++			linear ? (const void *)&external : (const void *)&wsi,
 +		.flags = host->vk_flags,
 +		.imageType = VK_IMAGE_TYPE_2D,
 +		.format = host->vk_format,
@@ -102,7 +116,7 @@
 +		.mipLevels = host->mip_levels,
 +		.arrayLayers = host->array_layers,
 +		.samples = host->samples,
-+		.tiling = host->vk_tiling,
++		.tiling = explicit_linear ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : host->vk_tiling,
 +		.usage = host->vk_usage,
 +		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 +	};
@@ -115,8 +129,9 @@
 +		const VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
 +		VkSubresourceLayout layout;
 +		vkGetImageSubresourceLayout(dev->dev, texture->image, &sub, &layout);
-+		if (layout.offset != 0 || layout.rowPitch != host->plane0_stride) {
-+			wlr_log(WLR_ERROR, "Guest dumb scanout stride %u does not match the GPU's linear row pitch %llu; refusing (never repacked)",
++		if (layout.offset != host->plane0_offset || layout.rowPitch != host->plane0_stride) {
++			wlr_log(WLR_ERROR, "Guest scanout layout offset %u/%llu stride %u/%llu differs; refusing (never repacked)",
++				host->plane0_offset, (unsigned long long)layout.offset,
 +				host->plane0_stride, (unsigned long long)layout.rowPitch);
 +			goto error;
 +		}
@@ -184,7 +199,7 @@
  static struct wlr_texture *vulkan_texture_from_dmabuf_buffer(
  		struct wlr_vk_renderer *renderer, struct wlr_buffer *buffer,
  		struct wlr_dmabuf_attributes *dmabuf) {
-@@ -816,6 +964,9 @@
+@@ -816,6 +979,9 @@
  
  	struct wlr_host_memory_attributes host;
  	if (wlr_buffer_get_host_memory(buffer, &host)) {

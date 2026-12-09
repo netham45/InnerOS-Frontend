@@ -545,7 +545,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
  
  /* Command streams. The console faults a PM4 INDIRECT_BUFFER into title memory
   * (PS5_Vulkan B8), so nothing is chained: a stream's words stay in CPU memory,
-@@ -429,6 +439,289 @@
+@@ -429,6 +439,297 @@
     return radv_ps5_read_gpu_clock() * 10;
  }
  
@@ -644,26 +644,34 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
 +static void
 +radv_ps5_pf_calibrate(void)
 +{
-+   const uint64_t before = radv_ps5_pf_now();
-+   const uint64_t gpu_ns = ps5wl_radv_trace_clock_ns();
-+   const uint64_t after = radv_ps5_pf_now();
-+   const bool valid = before && gpu_ns && after >= before;
-+   uint64_t rate_q32 = 0;
-+   if (valid) {
-+      pf_gpu_ns = gpu_ns;
-+      pf_bracket_ns = after - before;
-+      pf_mono_ns = before + pf_bracket_ns / 2;
-+      rate_q32 = UINT64_C(1) << 32; /* First sample: nominal crystal rate. */
-+      if (pf_prev_gpu_ns && gpu_ns > pf_prev_gpu_ns && pf_mono_ns > pf_prev_mono_ns)
-+         rate_q32 = (uint64_t)(((__uint128_t)(pf_mono_ns - pf_prev_mono_ns) << 32) /
-+                                (gpu_ns - pf_prev_gpu_ns));
-+      pf_prev_gpu_ns = gpu_ns;
-+      pf_prev_mono_ns = pf_mono_ns;
++   uint64_t best_gpu_ns = 0, best_before = 0, best_bracket = UINT64_MAX;
++   for (unsigned sample = 0; sample < 16; sample++) {
++      const uint64_t before = radv_ps5_pf_now();
++      const uint64_t gpu_ns = ps5wl_radv_trace_clock_ns();
++      const uint64_t after = radv_ps5_pf_now();
++      if (before && gpu_ns && after >= before && after - before < best_bracket) {
++         best_gpu_ns = gpu_ns;
++         best_before = before;
++         best_bracket = after - before;
++      }
 +   }
++   /* The queued timestamp is written before CPU readback. The midpoint can
++    * lead it by half the queue/readback delay, not half a clock-read latency. */
++   if (!best_gpu_ns || best_bracket > UINT64_C(64000))
++      return; /* Retain the last accepted fit rather than publish a biased one. */
++   pf_gpu_ns = best_gpu_ns;
++   pf_bracket_ns = best_bracket;
++   pf_mono_ns = best_before;
++   uint64_t rate_q32 = UINT64_C(1) << 32; /* First sample: nominal crystal rate. */
++   if (pf_prev_gpu_ns && pf_gpu_ns > pf_prev_gpu_ns && pf_mono_ns > pf_prev_mono_ns)
++      rate_q32 = (uint64_t)(((__uint128_t)(pf_mono_ns - pf_prev_mono_ns) << 32) /
++                             (pf_gpu_ns - pf_prev_gpu_ns));
++   pf_prev_gpu_ns = pf_gpu_ns;
++   pf_prev_mono_ns = pf_mono_ns;
 +   /* A compositor thread can convert concurrently: publish all three words atomically. */
 +   atomic_fetch_add_explicit(&pf_calibration_seq, 1, memory_order_acq_rel);
-+   atomic_store_explicit(&pf_anchor_gpu_ns, valid ? pf_gpu_ns : 0, memory_order_relaxed);
-+   atomic_store_explicit(&pf_anchor_mono_ns, valid ? pf_mono_ns : 0, memory_order_relaxed);
++   atomic_store_explicit(&pf_anchor_gpu_ns, pf_gpu_ns, memory_order_relaxed);
++   atomic_store_explicit(&pf_anchor_mono_ns, pf_mono_ns, memory_order_relaxed);
 +   atomic_store_explicit(&pf_rate_q32, rate_q32, memory_order_relaxed);
 +   atomic_fetch_add_explicit(&pf_calibration_seq, 1, memory_order_release);
 +}
@@ -835,7 +843,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
  /* Forgets the ring records the GPU has finished with. Called with the submit
   * lock held. */
  static void
-@@ -449,12 +742,24 @@
+@@ -449,12 +750,24 @@
   * or a buffer of its own for one too large for the ring. Called with the submit
   * lock held; records the claim for seq. */
  static uint32_t *
@@ -861,7 +869,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           return NULL;
        radv_ps5_queue_retire(queue);
     }
-@@ -480,7 +785,15 @@
+@@ -480,7 +793,15 @@
           &queue->in_flight[(queue->in_flight_first + i) % RADV_PS5_MAX_IN_FLIGHT];
        if (record->dedicated.cpu || record->end <= start || end <= record->start)
           continue;
@@ -877,7 +885,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           return NULL;
     }
     radv_ps5_queue_retire(queue);
-@@ -591,18 +904,51 @@
+@@ -591,18 +912,51 @@
           return radv_ps5_cs(submit->cs_array[i])->status;
     }
  
@@ -929,7 +937,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        const int set = radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size);
        if (set != 0)
           fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing(0x%llx, %u) failed: 0x%08x\n",
-@@ -623,7 +969,16 @@
+@@ -623,7 +977,16 @@
     if (submit->cs_count == 0) {
        /* Nothing for the GPU: the signals follow what was submitted before. */
        const uint64_t last = queue->submitted_seq;
@@ -946,7 +954,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        radv_ps5_sync_signal_seq(signal_count, signals, MAX2(last, depends));
        return VK_SUCCESS;
     }
-@@ -657,12 +1012,22 @@
+@@ -657,12 +1020,22 @@
     uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
     uint32_t fill = preamble_words;
     bool too_large = false;
@@ -969,7 +977,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           count += preamble_words;
           fill = preamble_words;
        }
-@@ -671,11 +1036,42 @@
+@@ -671,11 +1044,42 @@
     }
  
     const uint64_t seq = queue->submitted_seq + 1;
@@ -1013,7 +1021,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
        util_dynarray_fini(&pieces);
        util_dynarray_fini(&units);
        if (too_large)
-@@ -686,11 +1082,25 @@
+@@ -686,11 +1090,25 @@
     struct util_dynarray starts;
     util_dynarray_init(&starts, NULL);
     util_dynarray_append(&starts, 0u);
@@ -1040,7 +1048,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
           at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
        }
        const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
-@@ -701,6 +1111,10 @@
+@@ -701,6 +1119,10 @@
           at += piece->cdw;
        }
     }
@@ -1051,7 +1059,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5
     radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
     at += RADV_PS5_COMPLETION_WORDS;
     assert((uint32_t)(at - words) == count);
-@@ -714,11 +1128,35 @@
+@@ -714,11 +1136,35 @@
     for (unsigned i = 0; i < parts && submitted == 0; i++) {
        const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
        const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
@@ -1157,19 +1165,20 @@ new file mode 100644
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -5,6 +5,11 @@
+@@ -5,6 +5,12 @@
   */
  
  #include "radv_ps5_platform.h"
 +#include "radv_ps5_pf.h"
 +#if defined(__PROSPERO__) && PS5WL_PF
++#include <dlfcn.h>
 +#include <pthread.h>
 +#include <pthread_np.h>
 +#endif
  #include "radv_ps5_direct_ranges.h"
  
  #include <assert.h>
-@@ -589,7 +594,17 @@
+@@ -589,7 +595,17 @@
  void
  radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns)
  {
@@ -1188,7 +1197,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
     if (ns < UINT64_C(20000000))
        return;
     static void (*log)(const char *, ...);
-@@ -1095,19 +1110,48 @@
+@@ -1095,19 +1111,53 @@
  static bool radv_ps5_kick_pending;
  static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
  
@@ -1206,6 +1215,7 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
     (void)unused;
 +#if defined(__PROSPERO__) && PS5WL_PF
 +   const uint32_t tid = pthread_getthreadid_np();
++   void (*const pf_tick)(const char *) = dlsym(RTLD_DEFAULT, "ps5pf_thread_cpu_tick");
 +#endif
     mtx_lock(&radv_ps5_kick_lock);
     for (;;) {
@@ -1235,10 +1245,14 @@ diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/wins
 +         }
 +      }
 +#endif
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf_tick)
++         pf_tick("radv-kick");
++#endif
        if (result != 0)
           fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
        mtx_lock(&radv_ps5_kick_lock);
-@@ -1125,11 +1169,18 @@
+@@ -1125,11 +1175,18 @@
        thrd_detach(thread);
  }
  

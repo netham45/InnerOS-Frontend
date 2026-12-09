@@ -286,6 +286,32 @@ log stream alone does not prove the diagnostic's native assertions passed.
 Failure requires coordinator-directed cleanup, not automatic retries. The
 harness cleans up only its own host log observer and temporary host log.
 
+The opt-in VideoOut zero-copy eligibility experiment has its own runner:
+
+```sh
+launcher/test.sh --videoout-zc-probe
+```
+
+Only run after an explicit console grant and with HDMI set to 3840×2160 (the
+probe skips any other mode). The runner builds with `PS5WL_VIDEOOUT_ZC_PROBE=true`
+and launches the isolated foreground diagnostic without installing the
+compositor. It compares VideoOut type-12 direct memory and fd-backed anonymous
+SHM at tiled mode 0 and linear mode 1 (pitch field 3840 or setter-default 0),
+on a spare set/slot. Each candidate is displayed briefly, flipped back to a
+known-good tiled buffer, and unregistered only after a bounded completion.
+The 35-second watchdog requests main-thread recovery. If an SDK call wedges
+or restoration cannot be confirmed, it leaves the foreground title alive with
+its mappings; the driver reports a timeout for coordinator-directed recovery,
+not an automatic title exit. Record return codes, flip events and the **visible**
+colour order per candidate: red top-left, green top-right, blue bottom-left,
+white bottom-right. `GetFlipStatus` cannot establish HDMI colour correctness;
+`colour_order=VISUAL_UNVERIFIED` in the native log is not a pass. Note the
+colours during each two-second candidate display and enter them into the six
+interactive runner prompts after the diagnostic exits. The runner emits
+separate `observed_colour_order` log lines marked `source=operator`; without
+a terminal, it logs `VISUAL_UNVERIFIED` rather than inventing observations.
+The attribute hex bytes are logged for comparison with the native SDK ABI.
+
 ## Files and ports
 
 - `/user/app/PSWL00001/sce_sys/{param.json,icon0.png}`: browser icon registration.

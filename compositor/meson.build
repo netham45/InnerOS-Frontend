@@ -28,6 +28,7 @@ if get_option('pf_capture')
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_now_ns'
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_ns_from_tsc'
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_sample_contains'
+  ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_thread_cpu_tick'
 endif
 if meson.is_cross_build()
   data_root = get_option('data_root')
@@ -89,6 +90,10 @@ if meson.is_cross_build()
   endif
   includes += include_directories('../common/ps5log')
   cc_session = meson.get_compiler('c')
+  if get_option('pf_capture') and not get_option('session')
+    sources += ['src/loop_errlog.c']
+    ps5wl_only_link_args += ['-Wl,--wrap=epoll_wait', '-Wl,--wrap=timerfd_settime']
+  endif
   if get_option('session')
     foreach name : ['loader_src_dir', 'core_abi_dir', 'session_boot_c']
       if get_option(name) == ''
@@ -210,6 +215,17 @@ if meson.is_cross_build() and get_option('session')
     dependencies: deps,
     link_args: kernel_copy_link_args + ['-lvulkan'],
     build_by_default: false)
+endif
+if get_option('videoout_zc_probe')
+  if not meson.is_cross_build()
+    error('videoout_zc_probe is PS5-only')
+  endif
+  executable('ps5wl-videoout-zc-probe',
+    ['tests/videoout-zc-probe.c', '../common/ps5log/ps5log.c'],
+    include_directories: includes + [include_directories('src/backend/ps5', '../common/ps5log')],
+    dependencies: [dependency('threads'), wlroots, wayland_server,
+      cc.find_library('kernel_sys'), cc.find_library('SceVideoOut'),
+      cc.find_library('SceSystemService')])
 endif
 if meson.is_cross_build()
   foreach stage : [1, 2]

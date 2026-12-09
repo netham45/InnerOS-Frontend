@@ -284,15 +284,16 @@ when the render completes). The shm upload
 (`write_pixels` memcpy) happens inside wlroots' surface commit and cannot be bracketed from this directory, so the shm `recv`
 stamp is taken after it (the xdg commit listener). Proof: `compositor/tests/display-pipe-host.py`.
 
-The guest's fullscreen SHM surface and cached zero-copy images are two
-representations of the same output, not independently layered windows.
-A zero-copy present hides the old SHM scene node without unmapping the
-toplevel or disturbing input focus; a new SHM attachment hides the
-active zero-copy node. Selection uses the commit's buffer bit and the
-applied buffer size, not `current.buffer`: a successful texture update
-can clear that pointer before the commit listener runs. An empty commit
-or a null attachment does not switch back to SHM. Image tickets and
-render completion retain their usual lifetimes across either switch.
+The guest core's scanout is an image-only `ps5_zc_scanout` surface: the
+Wayland presenter no longer allocates or attaches fullscreen `wl_shm`
+buffers. VirGL images and dumb guest-page windows keep their existing
+ticket path; Venus HOST3D blob views additionally carry their validated
+SHM backing, format, stride and crop offset in gpud's pinned ticket.
+The compositor imports that window as a linear sampled Vulkan image,
+using an explicit linear modifier layout for a nonzero offset. If gpud
+or the GPU refuses the exact layout, the image fails; no SHM texture
+upload or pixel repacking can display an obsolete frame. The guest
+toplevel and input focus remain intact while its image node renders.
 
 ## Render completion (`render_wait.{h,c}`)
 

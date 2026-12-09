@@ -97,6 +97,7 @@ struct ps5_zc_buffer {
     struct ps5wl_gpud_scanout_ticket *ticket;
     uint64_t handle;
     bool dumb; /* host.data is gpud's window over guest RAM: gpud owns its mapping */
+    bool blob; /* gpud-pinned Venus SHM window, sampled as a linear Vulkan image */
 };
 
 struct ps5_zc_image {
@@ -132,7 +133,7 @@ static bool zc_buffer_get_host_memory(struct wlr_buffer *base,
 static void zc_buffer_destroy(struct wlr_buffer *base) {
     struct ps5_zc_buffer *buffer = zc_buffer_from(base);
     wlr_buffer_finish(base); /* renderer addons free VkImage/VkMemory first */
-    if (buffer->host.data && !buffer->dumb) {
+    if (buffer->host.data && !buffer->dumb && !buffer->blob) {
         int rc = sceKernelMunmap(buffer->host.data, buffer->host.size);
         if (rc) {
             /* A live GPU import may still reference these physical pages.
@@ -197,6 +198,35 @@ struct wlr_buffer *ps5_zc_buffer_create(uint64_t handle, const uint32_t *desc,
             .format = desc[DESC_FORMAT] == VK_FORMAT_R8G8B8A8_UNORM ?
                 DRM_FORMAT_XBGR8888 : DRM_FORMAT_XRGB8888,
             .sampled_image = true,
+            .vk_format = desc[DESC_FORMAT], .vk_usage = desc[DESC_USAGE],
+            .vk_flags = desc[DESC_FLAGS], .vk_tiling = desc[DESC_TILING],
+            .depth = 1, .mip_levels = 1, .array_layers = 1, .samples = 1,
+            .modifier = words64(desc + DESC_MODIFIER),
+            .planes = 1, .plane0_stride = desc[DESC_PLANE0_STRIDE],
+            .plane0_offset = desc[DESC_PLANE0_OFFSET],
+        };
+        wlr_buffer_init(&buffer->base, &zc_buffer_impl, width, height);
+        return &buffer->base;
+    }
+    if (ps5_zc_desc_is_blob(desc)) {
+        size_t window_bytes = 0;
+        const void *window = ps5wl_gpud_scanout_window(buffer->ticket, &window_bytes);
+        unsigned bad = ps5_zc_desc_check_blob(desc, width, height);
+        if (!bad && (!window || (uintptr_t)window != (uintptr_t)words64(desc + DESC_PHYS) ||
+                window_bytes != (size_t)words64(desc + DESC_EXTENT)))
+            bad = 20;
+        if (bad) {
+            ps5log("zero-copy Venus blob descriptor refused handle=%llu reason=%u",
+                   (unsigned long long)handle, bad);
+            *error = EINVAL;
+            ps5wl_gpud_scanout_release(buffer->ticket);
+            free(buffer);
+            return NULL;
+        }
+        buffer->blob = true;
+        buffer->host = (struct wlr_host_memory_attributes){
+            .data = (void *)window, .size = window_bytes,
+            .format = DRM_FORMAT_XRGB8888, .sampled_image = true,
             .vk_format = desc[DESC_FORMAT], .vk_usage = desc[DESC_USAGE],
             .vk_flags = desc[DESC_FLAGS], .vk_tiling = desc[DESC_TILING],
             .depth = 1, .mip_levels = 1, .array_layers = 1, .samples = 1,
@@ -472,6 +502,9 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
     PCOMP_END(COMP_ZC_IMPORT, pf_import, image->handle,
         zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
     if (!image->texture) { image_fail(image, EINVAL); return; }
+    if (zc_buffer_from(image->buffer)->blob)
+        PCOMP_EVENT(COMP_ZC_BLOB_IMPORT, image->handle,
+                    zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
     image->node = wlr_scene_buffer_create(&owner->scene->tree, NULL);
     if (!image->node) { image_fail(image, ENOMEM); return; }
     wlr_scene_node_set_enabled(&image->node->node, false);

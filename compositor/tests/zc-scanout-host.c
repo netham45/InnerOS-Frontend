@@ -1,8 +1,7 @@
-/* The compositor's ps5_zc_scanout Wayland global (zc_scanout.c, unmodified)
- * driven by a real libwayland client over a socketpair, with the real wlroots
- * scene and Vulkan renderer (lavapipe is only the host driver) and the gpud
- * ticket API replaced by a table. What the core's scanout export cache needs
- * (G: several live images, flips by present on any of them):
+/* The compositor's ps5_zc_scanout Wayland global driven by a real libwayland
+ * client over a socketpair, with the real wlroots scene and Vulkan renderer
+ * (lavapipe is only the host driver) and gpud's ticket API replaced by a table.
+ * The core's export cache needs:
  *   - up to PS5_ZC_MAX_IMAGES images live at once, present on any of them;
  *   - switching images never fails the previous one (it stays presentable);
  *   - one frame in flight PER IMAGE (second present before done: failed EBUSY);
@@ -12,8 +11,8 @@
  *   - every other refusal keeps its real errno and is terminal;
  *   - destroying an image with a pending present sends nothing;
  *   - tickets balance: every acquire is released.
- * The images are 2D dumb windows (the guest's own pixels, LINEAR): same code
- * path the boot console takes, importable on the host without a GPU. */
+ * Images include a blob backed by a mapped host window and 2D dumb windows:
+ * both are sampled by Vulkan without staging or uploading the pixels. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -416,6 +415,17 @@ int main(void) {
 	uint64_t h[MAX_IMAGES + 2];
 	uint32_t d[MAX_IMAGES + 2][PS5_ZC_DESC_WORDS];
 	for (unsigned i = 0; i < MAX_IMAGES + 2; i++) make_export(&h[i], d[i]);
+	/* The first image exercises the Venus blob window using the same ticket,
+	 * image_ready/present/done and GPU sampling path as the other images. */
+	d[0][PS5_ZC_IMAGE_FLAGS] = PS5_ZC_IMAGE_BLOB_WINDOW;
+	memcpy(table[0].desc, d[0], sizeof(d[0]));
+	assert(ps5_zc_desc_check_blob(d[0], W, H) == 0);
+	uint32_t bad_blob[PS5_ZC_DESC_WORDS];
+	memcpy(bad_blob, d[0], sizeof(bad_blob));
+	bad_blob[PS5_ZC_PLANE0_OFFSET] = 4;
+	assert(ps5_zc_desc_check_blob(bad_blob, W, H) == 0);
+	bad_blob[PS5_ZC_PLANE0_OFFSET] = WINDOW;
+	assert(ps5_zc_desc_check_blob(bad_blob, W, H) != 0);
 
 	/* 1. three live images, no failure, every one imported once. */
 	for (unsigned i = 0; i < 3; i++) img[i] = create_image(h[i], d[i]);

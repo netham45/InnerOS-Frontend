@@ -19,7 +19,7 @@ PF_KIND(RADV_BO_ALLOC,    0x1211, "a=request bytes; b=BO ID; c=Vulkan result as 
 PF_KIND(RADV_BO_MAP,      0x1212, "a=bytes; b=BO ID; c=success:bit0, placed:bit1")
 PF_KIND(RADV_BO_FREE,     0x1213, "a=bytes; b=BO ID; c=direct export pending retirement")
 PF_KIND(RADV_BO_IMPORT,   0x1214, "a=bytes; b=BO ID; c=Vulkan result as uint32")
-PF_KIND(RADV_CALIBRATE,   0x1215, "a=GPU ns at cold-drain calibration; b=mono ns at midpoint; c=CPU sample bracket width ns; consecutive samples measure the GPU/mono clock rate")
+PF_KIND(RADV_CALIBRATE,   0x1215, "a=GPU ns at cold-drain calibration; b=mono ns before queued GPU clock read; c=selected narrowest CPU sample bracket width ns; accepted samples measure GPU/mono clock rate")
 PF_KIND(RADV_VK_SUBMIT,   0x1216, "a=logical queue ID; b=Vulkan command buffer count; c=wait count")
 PF_KIND(RADV_QUEUE_BACKLOG, 0x1217, "a=logical queue ID; b=caller BSD TID; c=wait count; interval=enqueue to worker pickup")
 PF_KIND(RADV_QUEUE_PENDING, 0x1218, "a=logical queue ID; b=caller BSD TID; c=wait count; interval=worker pickup or enqueue to driver entry")

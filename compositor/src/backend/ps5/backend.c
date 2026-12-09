@@ -491,6 +491,9 @@ static void *flip_thread(void *data) {
 #endif
  ps5log("flip waiter thread started kevent_bytes=%zu", sizeof(struct kevent));
  while (!atomic_load(&b->stopping)) {
+#if PS5WL_PF
+  ps5pf_thread_cpu_tick("flip");
+#endif
   struct kevent event; int count = 0; unsigned timeout = 100000;
 #if PS5WL_PROFILE
   const struct gpud_profile_stamp wait_start = gpud_profile_now();

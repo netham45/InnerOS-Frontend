@@ -70,6 +70,7 @@
 #include "backend/ps5/display_pipe.h"
 #if PS5WL_PF
 #include <wlr/types/wlr_shm.h>
+void ps5wl_pf_epoll_register(int fd);
 #endif
 #include "backend/ps5/thread_priority.h"
 #include <drm_fourcc.h>
@@ -461,6 +462,9 @@ void __wrap_wl_display_terminate(struct wl_display *display) {
 /* wl_display_run replacement (see ps5_loop.h): libwayland's loop returns silently when wl_event_loop_dispatch fails. */
 static void loop_flush(void *display) { wl_display_flush_clients(display); }
 static int loop_dispatch(void *display) {
+#if PS5WL_PF
+	ps5pf_thread_cpu_tick("comp-main");
+#endif
 	PDISP_LOOP_ITER();
 	return wl_event_loop_dispatch(wl_display_get_event_loop(display), -1);
 }
@@ -2698,6 +2702,9 @@ static int compositor_main(int argc, char *argv[]) {
 	ps5log("VIDEOOUT_ONLY running %ds; no clients, input or renderer", PS5WL_TEST_SECONDS);
 	ps5log("VIDEOOUT_ONLY wl_display_run begin");
 	struct ps5_safety_marker validation_eventloop_marker = ps5_safety_marker_enter("wl_display_dispatch");
+#if PS5WL_PF && PS5WL_VIDEOOUT_ONLY
+	ps5wl_pf_epoll_register(wl_event_loop_get_fd(loop));
+#endif
 	wl_display_run(server.wl_display);
 	ps5_safety_marker_leave(validation_eventloop_marker);
 	ps5log("VIDEOOUT_ONLY wl_display_run returned; VideoOut teardown begin");
@@ -3106,6 +3113,9 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	const enum ps5_loop_end loop_end = run_event_loop(server.wl_display);
 	ps5log("event loop ended: %s", ps5_loop_end_name(loop_end));
 #else
+#if PS5WL_PF
+	ps5wl_pf_epoll_register(wl_event_loop_get_fd(wl_display_get_event_loop(server.wl_display)));
+#endif
 	wl_display_run(server.wl_display);
 #endif
 #ifdef PS5WL_PS5

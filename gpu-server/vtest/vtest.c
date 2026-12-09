@@ -940,6 +940,9 @@ struct ps5wl_scanout_export {
     bool core_ref;
     bool dumb;
     void *dumb_va, *dumb_token;
+    bool blob;
+    void *blob_va;
+    size_t blob_bytes;
     size_t dumb_bytes;
 };
 struct ps5wl_gpud_scanout_ticket {
@@ -986,6 +989,9 @@ static void *scanout_reap_main(void *unused)
     (void)unused;
     pthread_mutex_lock(&scanout_lock);
     for (;;) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("gpud-scanout");
+#endif
         while (!scanout_reap && !scanout_worker_stop)
             pthread_cond_wait(&scanout_cond, &scanout_lock);
         if (!scanout_reap && scanout_worker_stop) break;
@@ -994,7 +1000,13 @@ static void *scanout_reap_main(void *unused)
         scanout_reaping_image = image;
         pthread_mutex_unlock(&scanout_lock);
         bool retained = false;
-        if (image->dumb) {
+        if (image->blob) {
+            if (munmap(image->blob_va, image->blob_bytes)) {
+                ps5log("gpud blob scanout unmap failed handle=%llu errno=%d; pin retained",
+                       (unsigned long long)image->handle, errno);
+                retained = true;
+            }
+        } else if (image->dumb) {
             /* The compositor's VkImage/VkMemory import of the window is gone
              * (its ticket was the last reference). A failed unmap keeps the
              * window and its guest-page view pinned: never free/return RAM. */
@@ -1004,10 +1016,9 @@ static void *scanout_reap_main(void *unused)
                        (unsigned long long)image->handle, rc);
                 retained = true;
             }
+        } else if (image->mesa_ticket) {
+            scanout_mesa_release(image->mesa_ticket);
         }
-#ifdef PS5WL_PS5
-        else scanout_mesa_release(image->mesa_ticket);
-#endif
         pthread_mutex_lock(&scanout_lock);
         scanout_reaping_image = NULL;
         if (retained) {
@@ -1156,9 +1167,10 @@ static uint32_t scanout_retire_aliases(struct client *c, uint32_t id, uint64_t s
  * shares the process). NULL for a 3D image. */
 const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *ticket, size_t *bytes)
 {
-    if (!ticket || !ticket->image->dumb) return NULL;
-    if (bytes) *bytes = ticket->image->dumb_bytes;
-    return ticket->image->dumb_va;
+    if (!ticket || (!ticket->image->dumb && !ticket->image->blob)) return NULL;
+    if (bytes) *bytes = ticket->image->blob ?
+        ticket->image->blob_bytes : ticket->image->dumb_bytes;
+    return ticket->image->blob ? ticket->image->blob_va : ticket->image->dumb_va;
 }
 
 #ifdef PS5WL_GPUD_INPLACE_TEST
@@ -1370,6 +1382,116 @@ static uint32_t scanout_release_handle(struct client *c, uint64_t handle)
     pthread_mutex_unlock(&scanout_lock);
     return status;
 }
+#ifdef PS5WL_PS5
+/* The Venus owner socket, not the independent VirGL anchor, proves the
+ * context generation. The duplicated fd is mapped once; the registry ticket
+ * keeps the mapping alive through the compositor's render and last release. */
+static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
+                                   uint32_t out[4 + PS5WL_SCANOUT_DESC_WORDS])
+{
+    if (!c->ctx || c->virgl_ctx) return ENODEV;
+    const uint32_t id = p[0], width = p[1], height = p[2], stride = p[3];
+    const uint32_t offset = p[4], format = p[5], x = p[6], y = p[7];
+    const uint32_t view_w = p[8], view_h = p[9];
+    if (!id || !width || !height || width > 8192 || height > 8192 ||
+        !view_w || !view_h || x >= width || y >= height ||
+        view_w > width - x || view_h > height - y ||
+        (format != 1 && format != 2) || width > UINT32_MAX / 4 ||
+        stride < width * 4 || (stride & 3) || (offset & 3))
+        return EINVAL;
+    struct gpud_scanout_blob backing;
+    int status = gpud_core_scanout_blob(c->ctx, id, &backing);
+    if (status) return status;
+    const uint64_t first = (uint64_t)offset + (uint64_t)y * stride + (uint64_t)x * 4;
+    const uint64_t last = first + (uint64_t)(view_h - 1) * stride + (uint64_t)view_w * 4;
+    struct stat st;
+    if (backing.bytes > SIZE_MAX - (GPUD_DIRECT_PAGE - 1) ||
+        last > backing.bytes || first > UINT32_MAX ||
+        fstat(backing.fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < backing.bytes) {
+        close(backing.fd);
+        return EINVAL;
+    }
+    pthread_mutex_lock(&scanout_lock);
+    for (struct ps5wl_scanout_export *it = scanout_live; it; it = it->next) {
+        if (it->owner == c && it->blob && it->resource_id == id &&
+            it->resource_serial == backing.serial && it->core_ref &&
+            it->desc[5] == view_w && it->desc[6] == view_h &&
+            it->desc[18] == stride && it->desc[19] == first &&
+            it->desc[11] == VK_FORMAT_B8G8R8A8_UNORM) {
+            out[0] = 0; out[1] = PS5WL_SCANOUT_DESC_WORDS + 2;
+            out[2] = (uint32_t)it->handle; out[3] = (uint32_t)(it->handle >> 32);
+            memcpy(out + 4, it->desc, sizeof(it->desc));
+            pthread_mutex_unlock(&scanout_lock);
+            close(backing.fd);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&scanout_lock);
+    struct ps5wl_scanout_export *image = calloc(1, sizeof(*image));
+    if (!image) { close(backing.fd); return ENOMEM; }
+    const size_t bytes = (size_t)backing.bytes;
+    /* mmap's ordinary page alignment is not necessarily the 16 KiB alignment
+     * required for Vulkan host-memory import. Reserve enough VA for a
+     * 16 KiB-aligned subrange, then replace only that reservation with the
+     * SHM mapping. MAP_FIXED never touches an unreserved address. */
+    const size_t reserved_bytes = bytes + GPUD_DIRECT_PAGE - 1;
+    void *reservation = mmap(NULL, reserved_bytes, PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int map_error = errno;
+    void *map = MAP_FAILED;
+    if (reservation != MAP_FAILED) {
+        uintptr_t base = (uintptr_t)reservation;
+        uintptr_t aligned = (base + GPUD_DIRECT_PAGE - 1) &
+                            ~(uintptr_t)(GPUD_DIRECT_PAGE - 1);
+        size_t prefix = aligned - base;
+        map = mmap((void *)aligned, bytes, PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_FIXED, backing.fd, 0);
+        map_error = errno;
+        if (map == MAP_FAILED) {
+            munmap(reservation, reserved_bytes);
+        } else {
+            if (prefix) munmap(reservation, prefix);
+            size_t suffix = reserved_bytes - prefix - bytes;
+            if (suffix) munmap((void *)(aligned + bytes), suffix);
+        }
+    }
+    close(backing.fd);
+    if (map == MAP_FAILED) {
+        free(image);
+        return map_error;
+    }
+    uint32_t *d = image->desc;
+    const uint64_t va = (uint64_t)(uintptr_t)map;
+    d[0] = (uint32_t)va; d[1] = (uint32_t)(va >> 32);
+    d[2] = (uint32_t)bytes; d[3] = (uint32_t)((uint64_t)bytes >> 32);
+    d[4] = GPUD_DIRECT_PAGE; d[5] = view_w; d[6] = view_h;
+    d[7] = d[8] = d[9] = d[10] = 1;
+    d[11] = VK_FORMAT_B8G8R8A8_UNORM;
+    d[12] = VK_IMAGE_USAGE_SAMPLED_BIT;
+    d[14] = VK_IMAGE_TILING_LINEAR;
+    d[15] = UINT32_MAX; d[16] = 0x00ffffffu; /* DRM_FORMAT_MOD_INVALID */
+    d[17] = 1; d[18] = stride; d[19] = (uint32_t)first;
+    d[22] = 4; /* gpud-owned Venus blob host-memory window */
+    image->owner = c; image->owner_ctx = c->ctx;
+    image->resource_id = id; image->resource_serial = backing.serial;
+    image->blob = true; image->blob_va = map; image->blob_bytes = bytes;
+    image->core_ref = true;
+    pthread_mutex_lock(&scanout_lock);
+    status = scanout_count == PS5WL_SCANOUT_MAX ||
+             scanout_generation == UINT64_MAX >> 16 ? EBUSY :
+             scanout_worker_ensure_locked();
+    if (!status) {
+        image->handle = (++scanout_generation << 16) | 1u;
+        image->next = scanout_live; scanout_live = image; scanout_count++;
+        out[0] = 0; out[1] = PS5WL_SCANOUT_DESC_WORDS + 2;
+        out[2] = (uint32_t)image->handle; out[3] = (uint32_t)(image->handle >> 32);
+        memcpy(out + 4, d, sizeof(image->desc));
+    }
+    pthread_mutex_unlock(&scanout_lock);
+    if (status) { munmap(map, bytes); free(image); }
+    return status;
+}
+#endif
 #endif
 #ifdef PS5WL_PS5
 static bool virgl_census_enabled;
@@ -1778,6 +1900,7 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_SCANOUT_DUMB_RUNS 0x10fu
 #define VCMD_PARAM_RETIRE_PROOF 0x10a5u
 #define VCMD_RESOURCE_RETIRE 0x110u
+#define VCMD_SCANOUT_BLOB_EXPORT 0x111u
 #endif
 #define VCMD_PARAM_DMEM_BLOB 0x10a3u
 #if PS5WL_GPUD_PHASE_HIST
@@ -1802,7 +1925,8 @@ static unsigned ph_cmd_slot(uint32_t cmd)
     case VCMD_RESOURCE_TRANSFER_LAYOUT: return PH_TRANSFER_LAYOUT;
     case VCMD_GET_LAST_SUBMIT_STATUS: return PH_SUBMIT_STATUS;
     case VCMD_SCANOUT_EXPORT: case VCMD_SCANOUT_RELEASE:
-    case VCMD_SCANOUT_DUMB_BEGIN: case VCMD_SCANOUT_DUMB_RUNS: return PH_SCANOUT;
+    case VCMD_SCANOUT_DUMB_BEGIN: case VCMD_SCANOUT_DUMB_RUNS:
+    case VCMD_SCANOUT_BLOB_EXPORT: return PH_SCANOUT;
 #endif
     default: return PH_OTHER;
     }
@@ -1846,6 +1970,7 @@ static const char *slow_command_name(uint32_t cmd)
     case VCMD_SCANOUT_RELEASE: return "SCANOUT_RELEASE";
     case VCMD_SCANOUT_DUMB_BEGIN: return "SCANOUT_DUMB_BEGIN";
     case VCMD_SCANOUT_DUMB_RUNS: return "SCANOUT_DUMB_RUNS";
+    case VCMD_SCANOUT_BLOB_EXPORT: return "SCANOUT_BLOB_EXPORT";
 #endif
 #endif
     default: return "unknown";
@@ -2329,6 +2454,9 @@ static void *gpud_watchdog_main(void *unused)
     (void)unused;
     pthread_mutex_lock(&watchdog_lock);
     while (!watchdog_stop) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("gpud-watchdog");
+#endif
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
         until.tv_sec++;
@@ -5847,6 +5975,9 @@ static void *virgl_proof_main(void *unused)
 #endif
     pthread_mutex_lock(&virgl_proof_lock);
     while (!virgl_proof_stop) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("gpud-proof");
+#endif
         if (!virgl_proof_head) {
             pthread_cond_wait(&virgl_proof_cond, &virgl_proof_lock);
             continue;
@@ -6436,6 +6567,20 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         return reply(c, cmd, r, 1);
 #endif
 #ifdef PS5WL_PS5
+    case VCMD_SCANOUT_BLOB_EXPORT: {
+        uint32_t out[4 + PS5WL_SCANOUT_DESC_WORDS] = {0};
+        GPUD_PF_START(at);
+        uint32_t status = n == 10 ? scanout_blob_export(c, p, out) : EINVAL;
+        GPUD_PF_END(GPUD_VTEST_BLOB_SCANOUT, at, gpud_pf_request(),
+                    n == 10 ? p[0] : 0, status ? status : u64(out + 2));
+        if (status) {
+            out[0] = status;
+            out[1] = 0;
+            ps5log("gpud Venus blob scanout export refused client=%s ctx=%u res=%u status=%u (never copied)",
+                   c->name, c->ctx, n == 10 ? p[0] : 0, status);
+        }
+        return reply(c, cmd, out, 2 + out[1]);
+    }
     case VCMD_SCANOUT_EXPORT: {
         uint32_t out[4 + PS5WL_SCANOUT_DESC_WORDS] = {0};
         uint32_t status = n != 1 ? EINVAL :
@@ -6691,6 +6836,9 @@ static void *client_main(void *opaque)
     bool idle_reported = false;
 #endif
     for (;;) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("vtest-client");
+#endif
         struct pollfd pfd[] = {
             {c->fd, POLLIN, 0},
 #ifdef PS5WL_GPUD
@@ -7193,6 +7341,9 @@ static void *accept_main(void *unused)
     bool virgl_poll_deferred = false;
 #endif
     for (;;) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("gpud-accept");
+#endif
         struct pollfd fds[] = {
             {listener, POLLIN, 0}, {listener_wake[0], POLLIN, 0},
 #ifdef PS5WL_GPUD

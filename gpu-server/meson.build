@@ -102,6 +102,7 @@ if get_option('pf_capture')
   pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_now_ns'
   pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_ns_from_tsc'
   pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_sample_contains'
+  pf_link_args += '-Wl,--export-dynamic-symbol=ps5pf_thread_cpu_tick'
 endif
 if get_option('gpu_timeline')
   sources += 'core/gpu_timeline.c'

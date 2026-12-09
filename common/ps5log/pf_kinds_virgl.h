@@ -7,7 +7,7 @@ PF_KIND(VIRGL_RING_BATCH, 0x1104, "a=ctx_id; b=ring_id; c=(head_begin<<32)|head_
 PF_KIND(VIRGL_RING_COPY, 0x1105, "a=ctx_id; b=ring_id; c=(head_begin<<32)|head_end")
 PF_KIND(VIRGL_RING_CMD, 0x1106, "a=ctx_id; b=ring_id; c=(head_end<<32)|venus_opcode; inclusive dispatch wall span")
 PF_KIND(VIRGL_RING_NESTED_CMD, 0x1107, "a=ctx_id; b=ring_id; c=(parent_head_end<<32)|venus_opcode; included in parent")
-PF_KIND(VIRGL_RING_HEAD, 0x1108, "a=ctx_id; b=ring_id; c=published_head")
+PF_KIND(VIRGL_RING_HEAD, 0x1108, "a=ctx_id; b=ring_id; c=last published_head at batch end")
 PF_KIND(VIRGL_INLINE_CMD, 0x1109, "a=ctx_id; b=send_ordinal; c=venus_opcode; inclusive dispatch wall span")
 PF_KIND(VIRGL_INLINE_NESTED_CMD, 0x110A, "a=ctx_id; b=send_ordinal; c=venus_opcode; included in parent")
 PF_KIND(VIRGL_RING_SEQNO_WAIT, 0x110B, "a=ctx_id; b=ring_id; c=target_seqno")
@@ -34,3 +34,4 @@ PF_KIND(VIRGL_LOCK_SUMMARY, 0x1118, "a=(ctx_id<<32)|lock_class; b=sum_wait_ns; c
 PF_KIND(VIRGL_RING_CMD_SUMMARY, 0x1119, "a=venus_opcode; b=count; c=sum_duration_ns; short commands only")
 /* Internal sink input, converted to RING_CMD (>=100 us) or a summary; never on wire. */
 PF_KIND(VIRGL_RING_CMD_SHORT, 0x111A, "internal sink input; never emitted")
+PF_KIND(VIRGL_RING_NESTED_CMD_SUMMARY, 0x111B, "a=venus_opcode; b=count; c=sum_duration_ns; short nested commands included in parent")

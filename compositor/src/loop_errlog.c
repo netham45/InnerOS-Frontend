@@ -10,6 +10,18 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
+#if PS5WL_PF
+#include "pf.h"
+#include <pthread.h>
+static _Atomic int pf_epoll_fd = -1;
+static pthread_t pf_loop_owner;
+
+void ps5wl_pf_epoll_register(int fd)
+{
+    pf_loop_owner = pthread_self();
+    atomic_store_explicit(&pf_epoll_fd, fd, memory_order_release);
+}
+#endif
 
 extern int __real_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);
 extern int __real_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, struct itimerspec *old_value);
@@ -36,6 +48,15 @@ static void report(const char *call, int fd, int err)
 
 int __wrap_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 {
+#if PS5WL_PF
+    if (epfd >= 0 &&
+        epfd == atomic_load_explicit(&pf_epoll_fd, memory_order_acquire) &&
+        pthread_equal(pf_loop_owner, pthread_self())) {
+        const int saved_errno = errno;
+        ps5pf_thread_cpu_tick(PS5WL_VIDEOOUT_ONLY ? "videoout" : "comp-main");
+        errno = saved_errno;
+    }
+#endif
     const int rc = __real_epoll_wait(epfd, events, maxevents, timeout);
     if (rc < 0 && errno != EINTR && errno != EAGAIN) {
         const int err = errno;

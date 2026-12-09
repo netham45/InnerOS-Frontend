@@ -219,6 +219,9 @@ static void *watchdog(void *unused) {
  bool warned = false;
  struct ps5wl_stall_track stall_track = {0};
  for (;;) {
+#if PS5WL_PF
+  ps5pf_thread_cpu_tick("comp-watchdog");
+#endif
   struct timespec pause = { .tv_nsec = 100000000 }; nanosleep(&pause, NULL);
   if (!atomic_load_explicit(&armed, memory_order_relaxed) &&
       !atomic_load_explicit(&boot_inflight, memory_order_acquire)) continue;

@@ -37,3 +37,4 @@ PF_KIND(GPUD_VIRGL_QUERY_PIPE, 0x1021, "a=VirGL ctx; b=0 for write, 1 for drain;
 PF_KIND(GPUD_VIRGL_RETIRED,    0x1022, "a=VirGL ctx; b=actual vtest fence ID; c=triggering vtest fence ID")
 PF_KIND(GPUD_VTEST_RESOURCE,   0x1023, "a=req; b=resource ID; c=blob ID for create, retirement nonce for retire, otherwise 0")
 PF_KIND(GPUD_VTEST_SCANOUT,    0x1024, "a=req; b=resource ID or 0; c=scanout handle")
+PF_KIND(GPUD_VTEST_BLOB_SCANOUT, 0x1025, "a=req; b=Venus blob resource ID; c=scanout handle or refusal status")

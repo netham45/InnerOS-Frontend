@@ -35,6 +35,9 @@ static void *worker(void *arg) {
     if (rw->thread_init) rw->thread_init();
     pthread_mutex_lock(&rw->lock);
     for (;;) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("render-wait");
+#endif
         while (!rw->pending && !rw->stop) pthread_cond_wait(&rw->wake, &rw->lock);
         if (rw->stop) break;
         const uint32_t commit_seq = rw->commit_seq;

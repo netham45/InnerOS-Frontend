@@ -23,6 +23,14 @@ struct gpud_blob {
 };
 bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size,
                     uint32_t flags, struct gpud_blob *out);
+/* A Venus blob scanout export borrows a duplicate of the exact backing
+ * resource in this context generation. Caller owns fd; serial prevents a
+ * recycled resource id from acquiring an older image's ticket. */
+struct gpud_scanout_blob {
+    int fd;
+    uint64_t bytes, serial;
+};
+int gpud_core_scanout_blob(uint32_t ctx, uint32_t res, struct gpud_scanout_blob *out);
 /* false when the context has no such resource (an owned blob or an import). */
 bool gpud_core_unref(uint32_t ctx, uint32_t res);
 

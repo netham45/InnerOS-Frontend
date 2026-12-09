@@ -9,9 +9,38 @@ if [[ ( "$MODE" == --elf || "$MODE" == --diagnostic-elf ) && $# -eq 2 ]]; then
         echo "Missing payload: $PAYLOAD" >&2
         exit 1
     fi
-elif [[ $# -gt 1 || ( "$MODE" != compositor && "$MODE" != --probe ) ]]; then
-    echo "Usage: $0 [compositor|--probe|--elf BOUNDED_COMPOSITOR_ELF|--diagnostic-elf BOUNDED_DIAGNOSTIC_ELF]" >&2
+elif [[ $# -gt 1 || ( "$MODE" != compositor && "$MODE" != --probe && "$MODE" != --videoout-zc-probe ) ]]; then
+    echo "Usage: $0 [compositor|--probe|--videoout-zc-probe|--elf BOUNDED_COMPOSITOR_ELF|--diagnostic-elf BOUNDED_DIAGNOSTIC_ELF]" >&2
     exit 2
+fi
+if [[ "$MODE" == --videoout-zc-probe ]]; then
+    # Opt-in build only. The isolated diagnostic driver launches the resulting
+    # foreground ELF and bounds its lifetime independently of its own watchdog.
+    PS5WL_VIDEOOUT_ZC_PROBE=true PS5WL_TEST_SECONDS=60 "$ROOT/compositor/build.sh" ps5
+    echo "Observe HDMI: each candidate should show RED top-left, GREEN top-right, BLUE bottom-left, WHITE bottom-right."
+    echo "Note the actual colours for each backing/layout; GetFlipStatus cannot read HDMI pixels."
+    probe_log=$(mktemp)
+    trap 'rm -f -- "$probe_log"' EXIT
+    set +e
+    "$0" --diagnostic-elf "$ROOT/build/ps5/compositor/ps5wl-videoout-zc-probe" | tee "$probe_log"
+    driver_rc=${PIPESTATUS[0]}
+    set -e
+    if (( driver_rc != 0 )) || ! grep -Fq 'videoout-zc RESULT exit=0' "$probe_log"; then
+        echo "VideoOut probe did not complete safely; preserve its logs and obtain coordinator cleanup." >&2
+        exit 1
+    fi
+    if [[ -t 0 ]]; then
+        for backing in gpud-type12-direct venus-fd-shm; do
+            for layout in linear-pitch3840 linear-pitch0 tiled; do
+                read -r -p "HDMI observed for $backing/$layout (or 'not-displayed'): " observed
+                printf 'videoout-zc backing=%s layout=%s observed_colour_order=%s source=operator\n' \
+                    "$backing" "$layout" "$observed"
+            done
+        done
+    else
+        echo 'videoout-zc colour_order=VISUAL_UNVERIFIED reason=no-interactive-operator'
+    fi
+    exit 0
 fi
 processes=$("$ROOT/tools/ps5ctl" ps)
 if [[ "$MODE" == --diagnostic-elf ]]; then

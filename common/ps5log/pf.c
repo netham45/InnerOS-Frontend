@@ -7,6 +7,9 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#ifdef __FreeBSD__
+#include <pthread_np.h>
+#endif
 #include <stdatomic.h>
 #include <sched.h>
 #include <stdio.h>
@@ -29,7 +32,7 @@
 #define PF_GPU_RESERVED 8192u /* RADV GPU timing/calibration cannot be crowded out. */
 #define PF_NORMAL_RECORDS (PF_RECORDS - PF_GPU_RESERVED)
 #define PF_AGG_BUCKETS 4096u
-#define PF_SUMMARY_RESERVED (2u * PF_AGG_BUCKETS)
+#define PF_SUMMARY_RESERVED (3u * PF_AGG_BUCKETS)
 #define PF_EVENT_RECORDS (PF_NORMAL_RECORDS - PF_SUMMARY_RESERVED)
 /* 25 lines per 20 ms permits 4800 lines per four-second window per layer. */
 #if PF_MAX_LINES != 4800
@@ -37,6 +40,7 @@
 #define PF_MAX_LINES 4800
 #endif
 #define PF_LAST_KIND 0x14ffu
+#define PF_THR_CPU 0x14f0u
 #define PF_PACKED_BYTES 690u /* Up to 920 base64 characters plus the envelope. */
 #define PF_BARE_LINE 960u
 #define PF_PRINT_BATCH 25u
@@ -71,7 +75,8 @@ struct pf_aggregate {
     _Atomic uint64_t key; /* packed key plus one, zero means free */
     _Atomic uint64_t count, first, wait, hold;
 };
-static struct pf_aggregate lock_sums[PF_AGG_BUCKETS], cmd_sums[PF_AGG_BUCKETS];
+static struct pf_aggregate lock_sums[PF_AGG_BUCKETS], cmd_sums[PF_AGG_BUCKETS],
+                           nested_sums[PF_AGG_BUCKETS];
 static _Atomic unsigned aggregate_pending;
 
 static int aggregate(struct pf_aggregate *table, uint64_t key, uint64_t t0,
@@ -160,6 +165,72 @@ int ps5pf_sample_contains(uint64_t ns)
     const uint64_t begin = atomic_load_explicit(&window_begin_ns, memory_order_acquire);
     return begin && ns - begin < atomic_load_explicit(&window_width_ns, memory_order_relaxed);
 }
+static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
+                   uint64_t t0, uint64_t t1, uint64_t a, uint64_t b, uint64_t c);
+/* Role IDs are stable across gpud and compositor streams; a string is
+ * resolved only on the first active tick of each native thread. */
+struct pf_thread_role { const char *name; uint32_t id; unsigned layer; };
+static const struct pf_thread_role thread_roles[] = {
+    { "comp-main", 1, PF_COMP }, { "videoout", 2, PF_COMP },
+    { "render-wait", 3, PF_COMP }, { "flip", 4, PF_COMP },
+    { "vtest-client", 5, PF_GPUD }, { "vtest-worker", 6, PF_GPUD },
+    { "context-worker", 7, PF_GPUD }, { "ring-worker", 8, PF_GPUD },
+    { "fence-watcher", 9, PF_GPUD }, { "radv-kick", 10, PF_GPUD },
+    { "ring-monitor", 11, PF_GPUD }, { "queue-sync", 12, PF_GPUD },
+    { "gpud-accept", 13, PF_GPUD }, { "gpud-watchdog", 14, PF_GPUD },
+    { "gpud-scanout", 15, PF_GPUD }, { "gpud-proof", 16, PF_GPUD },
+    { "gpud-render-server", 18, PF_GPUD },
+    { "pf-printer", 19, PF_COMP },
+    { "comp-sampler", 20, PF_COMP }, { "comp-input", 21, PF_COMP },
+    { "comp-watchdog", 22, PF_COMP },
+};
+
+void ps5pf_thread_cpu_tick(const char *role)
+{
+    static _Thread_local struct {
+        uint64_t last_tsc, last_ns, last_cpu, window;
+        uint32_t tid, role_id;
+        unsigned layer;
+        int resolved;
+    } state;
+    const uint64_t tsc = ps5pf_tsc();
+    if (!ps5pf_on_tsc(tsc))
+        return;
+    const uint64_t window = tsc / PS5PF_PERIOD_TSC;
+    if (state.window == window && tsc - state.last_tsc < PF_TSC_KHZ)
+        return;
+    if (!state.resolved) {
+        state.resolved = 1;
+#ifdef __FreeBSD__
+        state.tid = (uint32_t)pthread_getthreadid_np();
+#else
+        /* Host test fallback: synthetic pthread identity, not a BSD TID. */
+        state.tid = (uint32_t)(uintptr_t)pthread_self();
+#endif
+        for (unsigned i = 0; i < sizeof(thread_roles) / sizeof(thread_roles[0]); ++i)
+            if (!strcmp(role, thread_roles[i].name)) {
+                state.role_id = thread_roles[i].id;
+                state.layer = thread_roles[i].layer;
+                break;
+            }
+        if (!state.role_id)
+            return;
+    }
+    if (!(atomic_load_explicit(&enabled, memory_order_relaxed) & (1u << state.layer)))
+        return;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+        return;
+    const uint64_t cpu = (uint64_t)ts.tv_sec * NS_PER_S + (uint64_t)ts.tv_nsec;
+    const uint64_t now = ps5pf_ns_from_tsc(tsc);
+    if (state.window == window && cpu >= state.last_cpu && now >= state.last_ns)
+        append(&streams[state.layer], PF_THR_CPU, state.tid, state.last_ns, now,
+               state.role_id, cpu - state.last_cpu, cpu);
+    state.window = window;
+    state.last_tsc = tsc;
+    state.last_ns = now;
+    state.last_cpu = cpu;
+}
 
 static struct pf_clock_pair clock_pair(void)
 {
@@ -210,7 +281,8 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
 {
     if (!t0)
         return;
-    if (stream == &streams[PF_GPUD] && (kind == 0x1115 || kind == 0x111a)) {
+    if (stream == &streams[PF_GPUD] &&
+        (kind == 0x1115 || kind == 0x111a || kind == 0x1107)) {
         /* Register before checking the cursor. Closing waits for every
          * registered updater; one suspended across close cannot write to
          * the next window's table. */
@@ -228,9 +300,12 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
                 if (summed && wait < 200000)
                     return;
             } else {
-                kind = 0x1106;
+                const uint32_t original = kind;
+                if (kind == 0x111a)
+                    kind = 0x1106;
                 if (t1 >= t0 && t1 - t0 < 100000) {
-                    const int summed = aggregate(cmd_sums, (uint32_t)c, t0, 0, t1 - t0);
+                    const int summed = aggregate(original == 0x1107 ? nested_sums : cmd_sums,
+                                                 (uint32_t)c, t0, 0, t1 - t0);
                     atomic_fetch_sub_explicit(&aggregate_pending, 1, memory_order_release);
                     if (summed)
                         return;
@@ -244,7 +319,7 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
                 kind = 0x1106;
         }
     }
-    const int priority = (kind >= 0x1201 && kind <= 0x1203) || kind == 0x1215;
+    const int priority = (kind >= 0x1200 && kind <= 0x1203) || kind == 0x1215;
     _Atomic uint64_t *reservation = priority ? &stream->priority_cursor : &stream->cursor;
     _Atomic unsigned *published = priority ? &stream->priority_completed : &stream->completed;
     uint64_t cursor = atomic_load_explicit(reservation, memory_order_acquire);
@@ -394,8 +469,8 @@ static void partition_dump(struct pf_dump *dump, struct pf_stream *stream,
     uint32_t protected_count = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const struct pf_record *r = &stream->records[i];
-        if (r->kind == 0x1118 || r->kind == 0x1119 ||
-            (r->kind >= 0x1201 && r->kind <= 0x1203) || r->kind == 0x1215) {
+        if (r->kind == 0x1118 || r->kind == 0x1119 || r->kind == 0x111b ||
+            (r->kind >= 0x1200 && r->kind <= 0x1203) || r->kind == 0x1215) {
             protected_bytes += record_bytes(r, previous);
             previous = r->t0;
             ++protected_count;
@@ -409,7 +484,8 @@ static void partition_dump(struct pf_dump *dump, struct pf_stream *stream,
     for (uint32_t i = 0; i < n; ++i) {
         const struct pf_record record = stream->records[i];
         const int protected = record.kind == 0x1118 || record.kind == 0x1119 ||
-            (record.kind >= 0x1201 && record.kind <= 0x1203) || record.kind == 0x1215;
+            record.kind == 0x111b ||
+            (record.kind >= 0x1200 && record.kind <= 0x1203) || record.kind == 0x1215;
         if (!protected) {
             const unsigned bytes = record_bytes(&record, previous);
             if (bytes > ordinary_budget) {
@@ -567,8 +643,8 @@ static uint32_t drain_aggregates(struct pf_stream *stream)
 {
     uint32_t summaries = 0;
     for (unsigned i = 0; i < PF_AGG_BUCKETS; ++i) {
-        struct pf_aggregate *tables[] = { lock_sums, cmd_sums };
-        for (unsigned which = 0; which < 2; ++which) {
+        struct pf_aggregate *tables[] = { lock_sums, cmd_sums, nested_sums };
+        for (unsigned which = 0; which < 3; ++which) {
             struct pf_aggregate *entry = &tables[which][i];
             const uint64_t key = atomic_load_explicit(&entry->key, memory_order_relaxed);
             if (!key)
@@ -578,7 +654,7 @@ static uint32_t drain_aggregates(struct pf_stream *stream)
                 stream->records[PF_EVENT_RECORDS + summaries++] = (struct pf_record){
                     .t0 = atomic_load_explicit(&entry->first, memory_order_relaxed),
                     .t1 = atomic_load_explicit(&entry->first, memory_order_relaxed),
-                    .kind = which ? 0x1119 : 0x1118,
+                    .kind = which == 0 ? 0x1118 : which == 1 ? 0x1119 : 0x111b,
                     .tid = which ? 0 : (uint32_t)count,
                     .a = key - 1,
                     .b = which ? count : atomic_load_explicit(&entry->wait, memory_order_relaxed),
@@ -700,6 +776,7 @@ static void *worker(void *unused)
     uint64_t previous_w = 0;
     int have_previous = 0;
     for (;;) {
+        ps5pf_thread_cpu_tick("pf-printer");
         const uint64_t now = ps5pf_tsc();
         /* Never start a partial active window when the preceding print
          * crossed its reuse boundary. Count every whole skipped window. */

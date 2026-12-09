@@ -951,6 +951,7 @@ static void *sample_worker(void *unused)
     struct cpu_window *win = &cpu_bank;
     int capturing = 0;
     for (;;) {
+        ps5pf_thread_cpu_tick("comp-sampler");
         const uint64_t now = ps5pf_tsc();
         const uint64_t w = now / PS5PF_PERIOD_TSC;
         const uint64_t end = (w + 1) * PS5PF_PERIOD_TSC;

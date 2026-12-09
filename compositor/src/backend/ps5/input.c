@@ -9,6 +9,9 @@
 #include "pad_events.h"
 #include "keyboard_state.h"
 #include "ps5log.h"
+#if PS5WL_PF
+#include "pf.h"
+#endif
 #ifdef __FreeBSD__
 #include "thread_priority.h"
 #endif
@@ -542,6 +545,9 @@ static void *reader_main(void *arg) {
  ps5_ui_thread_priority("input");
 #endif
  for (;;) {
+#if PS5WL_PF
+  ps5pf_thread_cpu_tick("comp-input");
+#endif
   struct input_snap snap;
   struct pad_feedback feedback[PS5WL_PAD_COUNT];
   pthread_mutex_lock(&in->mu);

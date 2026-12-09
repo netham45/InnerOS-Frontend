@@ -116,6 +116,7 @@ if [[ $MODE == ps5 ]]; then
     args+=(--cross-file "$ROOT/build/ps5/cross.ini" --native-file "$ROOT/build/ps5/native.ini" --default-library=static)
     args+=("-Dconsole_test_seconds=${PS5WL_TEST_SECONDS:-0}")
     args+=("-Dvideoout_only=${PS5WL_VIDEOOUT_ONLY:-false}")
+    args+=("-Dvideoout_zc_probe=${PS5WL_VIDEOOUT_ZC_PROBE:-false}")
     args+=("-Dpower=${PS5WL_POWER:-true}")
     args+=("-Dpower_trace=${PS5WL_POWER_TRACE:-false}")
     args+=("-Dps5_renderer=${PS5WL_RENDERER:-vulkan}")

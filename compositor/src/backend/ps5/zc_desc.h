@@ -54,6 +54,30 @@ static inline unsigned ps5_zc_desc_check(const uint32_t *desc, uint32_t width, u
  * else a reason (1-based). The compositor additionally requires the live gpud
  * ticket's window to equal words 0..3 before it touches the address. */
 #define PS5_ZC_IMAGE_DUMB_WINDOW 2u
+#define PS5_ZC_IMAGE_BLOB_WINDOW 4u
+static inline int ps5_zc_desc_is_blob(const uint32_t *desc) {
+    return desc[PS5_ZC_IMAGE_FLAGS] == PS5_ZC_IMAGE_BLOB_WINDOW;
+}
+static inline unsigned ps5_zc_desc_check_blob(const uint32_t *desc, uint32_t width, uint32_t height) {
+    const uint64_t window = ps5_zc_words64(desc + PS5_ZC_PHYS);
+    const uint64_t extent = ps5_zc_words64(desc + PS5_ZC_EXTENT);
+    const uint32_t stride = desc[PS5_ZC_PLANE0_STRIDE], offset = desc[PS5_ZC_PLANE0_OFFSET];
+    if (!window || (window & 0x3fff) || !extent || (extent & 0x3fff) || extent > SIZE_MAX ||
+        window > UINTPTR_MAX - extent) return 1;
+    if (desc[PS5_ZC_WIDTH] != width || desc[PS5_ZC_HEIGHT] != height) return 2;
+    if (desc[PS5_ZC_ALIGNMENT] != 0x4000) return 3;
+    if (desc[PS5_ZC_FORMAT] != VK_FORMAT_B8G8R8A8_UNORM) return 5;
+    if (desc[PS5_ZC_TILING] != VK_IMAGE_TILING_LINEAR) return 6;
+    if (!(desc[PS5_ZC_USAGE] & VK_IMAGE_USAGE_SAMPLED_BIT)) return 7;
+    if (desc[PS5_ZC_FLAGS] != 0 || desc[PS5_ZC_PLANES] != 1) return 9;
+    if (ps5_zc_words64(desc + PS5_ZC_MODIFIER) != PS5_ZC_MOD_INVALID) return 10;
+    if (desc[PS5_ZC_DEPTH] != 1 || desc[PS5_ZC_MIPS] != 1 ||
+        desc[PS5_ZC_LAYERS] != 1 || desc[PS5_ZC_SAMPLES] != VK_SAMPLE_COUNT_1_BIT) return 12;
+    if (width > UINT32_MAX / 4 || stride < width * 4 || (stride & 3) || (offset & 3)) return 13;
+    if ((uint64_t)offset + (uint64_t)stride * (height - 1) +
+        (uint64_t)width * 4 > extent) return 14;
+    return 0;
+}
 static inline int ps5_zc_desc_is_dumb(const uint32_t *desc) {
     return (desc[PS5_ZC_IMAGE_FLAGS] & PS5_ZC_IMAGE_DUMB_WINDOW) != 0;
 }

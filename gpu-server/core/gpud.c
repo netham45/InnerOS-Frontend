@@ -103,6 +103,8 @@ struct resource {
     uint32_t id;
     bool direct;
     uint64_t backing_bytes; /* zero for an imported alias */
+    int scanout_fd; /* independent fd pin: survives core's unref until last image */
+    uint64_t serial;
     void *linear_map_hold;
     struct resource *next;
 };
@@ -146,6 +148,7 @@ static pthread_cond_t registry_idle = PTHREAD_COND_INITIALIZER;
 static struct context *contexts;
 static uint32_t next_id = 1;
 static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs stay above virgl's guest-owned low-half IDs. */
+static atomic_uint_fast64_t next_blob_serial = 1;
 static unsigned context_count, max_contexts;
 #ifdef PS5WL_PS5
 #define GPUD_DEFAULT_CONTEXTS 64
@@ -217,8 +220,12 @@ static void drop_resource(struct resource *res)
     if (!res) return;
     if (res->backing_bytes)
         atomic_fetch_sub_explicit(&venus_backing[res->direct], res->backing_bytes, memory_order_relaxed);
-    if (res->linear_map_hold)
+    if (res->linear_map_hold) {
         gpud_shared_map_release(res->linear_map_hold);
+    }
+    if (res->scanout_fd >= 0) {
+        close(res->scanout_fd);
+    }
     free(res);
 }
 static void logger(enum virgl_log_level_flags level, const char *message, void *opaque);
@@ -391,6 +398,9 @@ static void *fence_thread(void *arg)
     gpud_pf_thread_start();
 #endif
     for (;;) {
+#if PS5WL_PF
+        ps5pf_thread_cpu_tick("fence-watcher");
+#endif
         /* The context socket carries CREATE_RESOURCE replies (read by gpud_core_blob): watch it for hang-up only, never read it here. */
         struct pollfd fds[3] = { { c->wake_r, POLLIN, 0 }, { c->sock, 0, 0 }, { c->stop_r, POLLIN, 0 } };
         int rc = poll(fds, 3, -1);
@@ -924,6 +934,8 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         if (reply.fd_type == VIRGL_RESOURCE_PS5_DIRECT)
             out->handle = reply.vulkan_info.direct_handle;
         entry->id = res;
+        entry->scanout_fd = fd >= 0 && (flags & 2u) ? dup(fd) : -1;
+        entry->serial = atomic_fetch_add_explicit(&next_blob_serial, 1, memory_order_relaxed);
         entry->direct = out->handle != 0;
         entry->backing_bytes = backing_size;
         if (fd >= 0 && (flags & 2u)) {
@@ -967,6 +979,7 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     if (entry) { error = EEXIST; goto out; }
     entry = calloc(1, sizeof(*entry));
     if (!entry) { error = ENOMEM; goto out; }
+    entry->scanout_fd = -1;
     const struct render_context_op_import_resource_request req = {
         .header.op = RENDER_CONTEXT_OP_IMPORT_RESOURCE, .res_id = res, .fd_type = VIRGL_RESOURCE_FD_SHM, .size = size,
     };
@@ -984,6 +997,29 @@ out:
     close(fd);                                            /* the server holds its own copy */
     return error;
 }
+int gpud_core_scanout_blob(uint32_t ctx, uint32_t res, struct gpud_scanout_blob *out)
+{
+    *out = (struct gpud_scanout_blob){ .fd = -1 };
+    struct context *c = context_acquire(ctx);
+    if (!context_live(c) || atomic_load(&stopping)) {
+        context_release(c);
+        return ENOENT;
+    }
+    struct resource *entry = c->resources;
+    while (entry && entry->id != res) entry = entry->next;
+    int error = ENOTSUP;
+    if (entry && entry->scanout_fd >= 0 && entry->backing_bytes) {
+        int fd = dup(entry->scanout_fd);
+        error = fd < 0 ? errno : 0;
+        if (!error)
+            *out = (struct gpud_scanout_blob){
+                .fd = fd, .bytes = entry->backing_bytes, .serial = entry->serial
+            };
+    }
+    context_release(c);
+    return error;
+}
+
 bool gpud_core_unref(uint32_t ctx, uint32_t res)
 {
     if (gpud_is_wedged()) return true;
