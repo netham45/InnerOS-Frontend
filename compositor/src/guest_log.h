@@ -53,6 +53,17 @@ static inline bool guest_log_is_core_line(const char *line)
     return !strncmp(line, "ps5: ", 5);
 }
 
+/* The periodic block timings and scanout refusal must never disappear behind
+ * the core priority bucket (or its identical-line collapse). */
+static inline bool guest_log_capture_line(const char *line)
+{
+    if (line[0] == '[') { const char *q = strchr(line, ']'); if (q) line = q + 1; }
+    while (*line == ' ') line++;
+    return !strncmp(line, "ps5: blkdiag ", 13) ||
+        !strncmp(line, "ps5: ft blk.", 12) ||
+        !strncmp(line, "ps5: gpu SET_SCANOUT rejected", 29);
+}
+
 static inline void guest_log_emit(void *ctx, const char *text)
 {
     struct guest_log *g = ctx;
@@ -82,6 +93,7 @@ static inline void guest_log_init(struct guest_log *g, guest_log_sink_fn sink, c
     for (unsigned i = 0; i < GUEST_LOG_SOURCES; i++) {
         gpud_logfwd_init(&g->src[i], guest_log_emit, g, now_ms);
         g->src[i].priority = guest_log_is_core_line;
+        g->src[i].exempt = guest_log_capture_line;
     }
 }
 

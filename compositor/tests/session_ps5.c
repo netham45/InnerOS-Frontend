@@ -638,10 +638,10 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 				a->out_pid = 43;
 				return 0;
 			} else return -EINVAL;
-		} else if (strcmp(a->path, "/usr/bin/awk") == 0 && a->argc == 11) {
+		} else if (strcmp(a->path, "/usr/bin/awk") == 0 && a->argc == 12) {
 			static const char *const files[] = {
 				"/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory",
-				"/proc/stat", "/proc/lkl_quartet", "/proc/lkl_shmem",
+				"/proc/pressure/io", "/proc/stat", "/proc/lkl_quartet", "/proc/lkl_shmem",
 				"/proc/meminfo", "/proc/vmstat", "/proc/buddyinfo",
 			};
 			const char *p = a->argv_buf;
@@ -661,7 +661,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 					!strstr(script, "MemAvailable:") || !strstr(script, "SUnreclaim:") ||
 					!strstr(script, "pgscan_") || !strstr(script, "pgsteal_") ||
 					!strstr(script, "allocstall_") || !strstr(script, "workingset_refault") ||
-					!strstr(script, "thp_") || !strstr(script, "slab_bytes[j]=slab_bytes[j-1]"))
+					!strstr(script, "thp_") || !strstr(script, "slab_bytes[j]=slab_bytes[j-1]") ||
+					!strstr(script, "/proc/fs/jbd2/*/info") || !strstr(script, "getline record < name"))
 				return -EINVAL;
 			at += n + 1;
 			for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
@@ -740,6 +741,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			"guest-sample /proc/loadavg 0.12=0.13=0.14\n",
 			"guest-sample /proc/pressure/cpu some=avg10=1.0 full=avg10=0.0\n",
 			"guest-sample /proc/pressure/memory some=avg10=0.0 full=avg10=0.0\n",
+			"guest-sample /proc/pressure/io some=avg10=2.0 full=avg10=1.0\n",
 			"guest-sample /proc/stat cpu=100=20=30\n",
 			"guest-sample /proc/lkl_quartet/general retry_exhausted=0\n",
 			"guest-sample /proc/lkl_quartet/fault fault_calls=10 fault_anon_w=3 fault_file_x=2 fault_anon_w_2m=1\n",
@@ -757,6 +759,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			"guest-sample /proc/vmstat pgscan_kswapd=1200 pgsteal_kswapd=1000 allocstall_normal=0 pgmajfault=46 workingset_refault_file=2\n",
 			"guest-sample /proc/vmstat compact_stall=0 thp_fault_alloc=8 thp_fault_fallback=1 thp_split_pmd=0\n",
 			"guest-sample /proc/buddyinfo node0:DMA32=3,4,5,6,7,8,9,10,11,12,13\n",
+			"guest-sample /proc/fs/jbd2/vda-8/info average=17ms,=min:=0ms,=max:=343ms\n",
 			"guest-sample /proc/slabinfo kmalloc-64=59000k dentry=47000k inode_cache=1234k\n",
 		};
 		static const char *const lines[] = {
@@ -1479,7 +1482,7 @@ int main(void) {
 	for (int i = 0; i < 30; ++i)
 		ps5wl_session_log_poll();
 	CHECK(input_spawn_calls == 1 && input_wait_calls == 1 &&
-			sampler_spawn_calls == 3 && sampler_report_messages == 63 &&
+			sampler_spawn_calls == 3 && sampler_report_messages == 69 &&
 			memory_sample_messages == 18,
 			"production-size session captures stock SysRq and bounded memory pressure metrics every 10 seconds");
 	CHECK(gpu_stall_spawn_calls == 0,
@@ -1526,13 +1529,13 @@ int main(void) {
 	CHECK(guest_log_messages == 1, "the guest ring cursor does not duplicate lines");
 	for (int i = 0; i < 8; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 1 && sampler_wait_calls == 1 &&
-			sampler_report_messages == 21 && sampler_lines_sent == 21 &&
+			sampler_report_messages == 23 && sampler_lines_sent == 23 &&
 			memory_sample_messages == 6 && journal_spawn_calls == 0 && xorg_spawn_calls == 0,
 			"first 10-second read-only sampler emits bounded memory metrics before followers");
 	sampler_pending = true;
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 2 && sampler_wait_calls == 2 &&
-			sampler_report_messages == 42 && memory_sample_messages == 12 &&
+			sampler_report_messages == 46 && memory_sample_messages == 12 &&
 			journal_spawn_calls == 0,
 			"second sampler starts at 20 seconds and is not yet reaped");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
@@ -1540,7 +1543,7 @@ int main(void) {
 			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
 			input_spawn_calls == 1 && input_wait_calls == 1 &&
 			sampler_spawn_calls == 2 && sampler_wait_calls == 12 &&
-			sampler_report_messages == 42 && sampler_lines_sent == 42 &&
+			sampler_report_messages == 46 && sampler_lines_sent == 46 &&
 			memory_sample_messages == 12 &&
 			plasma_log_messages == 1 && net_spawn_calls == 1 && net_wait_calls == 1,
 			"30-second tick skips the running sampler; other diagnostics still run");
@@ -1571,7 +1574,7 @@ int main(void) {
 			"live SDDM PAM login marker split across CONSOLE reads does not snapshot early");
 	for (int i = 0; i < 59; i++) ps5wl_session_log_poll();
 	CHECK(sampler_spawn_calls == 8 && sampler_wait_calls == 19 &&
-			sampler_report_messages == 168 && memory_sample_messages == 48,
+			sampler_report_messages == 184 && memory_sample_messages == 48,
 			"late sampler is reaped and the next scheduled samples resume");
 	CHECK(profile_census_calls == 1 && profile_ext_calls == 1 &&
 			profile_perf_calls == 1 && profile_top_group == 1,

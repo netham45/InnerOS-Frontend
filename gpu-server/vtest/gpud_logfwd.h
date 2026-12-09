@@ -38,6 +38,7 @@ typedef void (*gpud_logfwd_emit_fn)(void *ctx, const char *text);
 struct gpud_logfwd {
     gpud_logfwd_emit_fn emit;
     bool (*priority)(const char *line);   /* NULL: every line is ordinary */
+    bool (*exempt)(const char *line);     /* NULL: all lines use the token buckets */
     void *ctx;
     char line[GPUD_LOGFWD_LINE + 4];
     size_t len;
@@ -122,13 +123,14 @@ static inline void gpud_logfwd_line(struct gpud_logfwd *f, uint64_t now_ms)
     }
     if (f->truncated) memcpy(f->line + GPUD_LOGFWD_LINE - 3, "...", 4);
     gpud_logfwd_refill(f, now_ms);
-    if (f->emitted && !strcmp(f->line, f->last) && !f->truncated) {
+    bool exempt = f->exempt && f->exempt(f->line);
+    if (!exempt && f->emitted && !strcmp(f->line, f->last) && !f->truncated) {
         f->repeats++;
     } else {
         gpud_logfwd_settle(f, now_ms, false);
         uint64_t *bucket = f->priority && f->priority(f->line) ? &f->prio_tokens_milli : &f->tokens_milli;
-        if (*bucket >= 1000u) {
-            *bucket -= 1000u;
+        if (exempt || *bucket >= 1000u) {
+            if (!exempt) *bucket -= 1000u;
             f->emit(f->ctx, f->line);
             f->emitted++;
             memcpy(f->last, f->line, sizeof(f->last));

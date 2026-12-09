@@ -468,10 +468,10 @@ static void guest_sample_reap(void) {
 }
 
 static void guest_sample(void) {
-	/* One read-only awk process samples ten proc files every 10 seconds.
-	 * Split quartet counters on key/family boundaries instead of clipping
-	 * them at 420 bytes. Keep every emitted line under the 268-byte relay
-	 * limit, including the guest-sample label. */
+	/* One read-only awk sampler runs every 10 seconds. Split quartet counters
+	 * on key/family boundaries instead of clipping them at 420 bytes. Keep
+	 * every emitted line under the 268-byte relay limit, including the
+	 * guest-sample label. */
 	static const char argv[] = "/usr/bin/awk\0"
 		"function chunk(t) { if (length(line)+length(t)+1 > 180) { "
 			"printf(\"guest-sample %s %s\\n\", name, line); line=\"\" } "
@@ -521,12 +521,17 @@ static void guest_sample(void) {
 			"split(slab_record, fields, /[[:space:]]+/); "
 			"if (fields[1] == \"#\" || fields[2] !~ /^[0-9]+$/) continue; "
 			"slab_rank(fields[1], fields[2]*fields[4]) } "
-			"emit(); close(name) }\0"
-		"/proc/loadavg\0/proc/pressure/cpu\0/proc/pressure/memory\0"
+			"emit(); close(name); "
+			"command=\"for f in /proc/fs/jbd2/*/info; do [ -r \\\"$f\\\" ] && printf \\\"%s\\\\n\\\" \\\"$f\\\"; done\"; "
+			"while ((command | getline name) > 0) { "
+			"while ((getline record < name) > 0) { "
+			"line=\"\"; gsub(/[[:space:]]+/, \"=\", record); chunk(record); emit() } "
+			"close(name) } close(command) }\0"
+		"/proc/loadavg\0/proc/pressure/cpu\0/proc/pressure/memory\0/proc/pressure/io\0"
 		"/proc/stat\0/proc/lkl_quartet\0/proc/lkl_shmem\0"
 		"/proc/meminfo\0/proc/vmstat\0/proc/buddyinfo\0";
 	sampler_pid = guest_snapshot_spawn("sample", "periodic", "/usr/bin/awk",
-		argv, sizeof(argv) - 1, 11);
+		argv, sizeof(argv) - 1, 12);
 	if (sampler_pid) {
 		guest_process_drain();
 		guest_sample_reap();

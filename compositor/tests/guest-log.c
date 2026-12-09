@@ -88,6 +88,23 @@ int main(void)
     assert(count("noisy[1]") <= GPUD_LOGFWD_BURST + GPUD_LOGFWD_RATE + 4);
     puts("priority: 400 core lines inside a 5000-line storm all forwarded, the storm still bounded");
     reset();
+    /* 6. capture-critical telemetry bypasses even an exhausted priority bucket,
+     * including repeated identical measurements, without exempting other core lines. */
+    guest_log_init(&g, sink, "guest-console", "guest-process", 0);
+    for (unsigned i = 0; i < 600; i++) {
+        char line[96];
+        snprintf(line, sizeof(line), "ps5: prof w=%u busy=1\n", i);
+        feed(&g, 0, line, 0);
+    }
+    feed(&g, 0, "ps5: blkdiag disk=vda write_queue n=1\n", 0);
+    feed(&g, 0, "ps5: blkdiag disk=vda write_queue n=1\n", 0);
+    feed(&g, 0, "[ 1.000000] ps5: ft blk.qw_wr n=1\n", 0);
+    feed(&g, 0, "ps5: gpu SET_SCANOUT rejected check=1\n", 0);
+    feed(&g, 0, "ps5: unrelated priority line\n", 0);
+    assert(count("blkdiag disk=vda") == 2 && count("ft blk.qw_wr") == 1 &&
+           count("SET_SCANOUT rejected") == 1 && !count("unrelated priority line"));
+    assert(g.src[0].prio_tokens_milli == 0);
+    reset();
     puts("GUEST_LOG PASS");
     return 0;
 }
