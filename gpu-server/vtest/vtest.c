@@ -3412,8 +3412,8 @@ static bool virgl_initialize(void)
                     vrend_renderer_set_venus_release(venus_alias_gate_release);
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST && defined(PS5WL_PS5)
-                    zink_cache_profile = dlsym(RTLD_DEFAULT, "ps5wl_zink_cache_profile");
-                    radv_cache_profile = dlsym(RTLD_DEFAULT, "ps5wl_radv_cache_profile");
+                    zink_cache_profile = dlsym(RTLD_DEFAULT, "zink_ps5_cache_profile");
+                    radv_cache_profile = dlsym(RTLD_DEFAULT, "radv_ps5_cache_profile");
                     if (zink_cache_profile) {
                         uint64_t snapshot[6];
                         zink_cache_profile(snapshot);

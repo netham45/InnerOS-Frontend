@@ -113,10 +113,10 @@ cache whose owner might have been destroyed.
 +/* The process may have many contexts and screens. Cache counters aggregate
 + * in libgallium; features describe the last successfully initialized screen. */
 +static unsigned ps5wl_zink_screen_features;
-+void ps5wl_zink_cache_profile(uint64_t out[6]);
++void zink_ps5_cache_profile(uint64_t out[6]);
 +
 +__attribute__((visibility("default"))) void
-+ps5wl_zink_cache_profile(uint64_t out[6])
++zink_ps5_cache_profile(uint64_t out[6])
 +{
 +   ps5wl_mesa_disk_cache_profile(out);
 +   out[5] = __atomic_load_n(&ps5wl_zink_screen_features, __ATOMIC_RELAXED);
@@ -145,9 +145,9 @@ cache whose owner might have been destroyed.
  
 +#ifdef PS5WL_PS5_SCANOUT
 +/* In RADV's own DSO, these counters are independent of Zink's copy. */
-+void ps5wl_radv_cache_profile(uint64_t out[5]);
++void radv_ps5_cache_profile(uint64_t out[5]);
 +__attribute__((visibility("default"))) void
-+ps5wl_radv_cache_profile(uint64_t out[5])
++radv_ps5_cache_profile(uint64_t out[5])
 +{
 +   ps5wl_mesa_disk_cache_profile(out);
 +}
@@ -155,3 +155,19 @@ cache whose owner might have been destroyed.
 +
  static VkResult
  radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm_device,
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -83,4 +83,5 @@
+ 		mmap;
+ 		ps5wl_zink_submit_trace*;
+ 		ps5wl_zink_api_timeline*;
++		zink_ps5_cache_profile;
+ 	local:
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -18,4 +18,5 @@
+ 		ps5wl_radv_shared_map_retain;
+ 		ps5wl_radv_shared_map_release;
+ 		ps5wl_radv_shared_map_charge;
++		radv_ps5_cache_profile;
+ 	local:

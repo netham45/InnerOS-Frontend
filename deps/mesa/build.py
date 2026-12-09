@@ -288,6 +288,17 @@ def main():
             gallium_files = list((prefix / 'lib').glob('libgallium-*.so'))
             if len(gallium_files) != 1:
                 raise RuntimeError(f'expected one Gallium DSO, found {gallium_files}')
+            # The profile functions are in different DSOs. Explicitly check
+            # their dynamic exports: visibility("default") alone is
+            # insufficient when each Mesa linker script ends in local: *.
+            for library, getter in ((vulkan, 'radv_ps5_cache_profile'),
+                                    (gallium_files[0], 'zink_ps5_cache_profile')):
+                exported = subprocess.check_output(
+                    ['nm', '-D', '--defined-only', str(library)], text=True)
+                if not any(line.split()[-1].split('@', 1)[0] == getter
+                           for line in exported.splitlines() if line.split()):
+                    raise RuntimeError(f'{library}: missing dynamic cache getter {getter}')
+                print(f'PS5 cache getter export confirmed: {library}: {getter}')
             public = {'dlopen', 'dlsym', 'dladdr', 'dlclose', 'dlerror', 'mmap', 'mprotect'}
             private = {'__dlopen', '__dlsym', '__dladdr', '__dlclose',
                        '__dlerror', 'kernel_mprotect'}
