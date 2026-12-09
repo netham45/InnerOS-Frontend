@@ -618,7 +618,7 @@ command, and optional lanes may publish a head later than its decode.
  
 --- /dev/null
 +++ b/src/venus/vkr_pf.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,158 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef VKR_PF_H
 +#define VKR_PF_H
@@ -648,10 +648,17 @@ command, and optional lanes may publish a head later than its decode.
 +   VKR_PF_WAIT_RING_MUTEX,
 +};
 +
++struct vkr_pf_command {
++   uint64_t t0, t1, a, b, c;
++};
++
 +struct vkr_pf_worker {
 +   uint64_t request;
 +   uint32_t tid;
 +   bool registered;
++   struct vkr_pf_command ring_cmd;
++   bool ring_pending;
++   bool ring_first;
 +};
 +
 +void virgl_pf_set_sink(ps5pf_rec_fn sink);
@@ -697,9 +704,28 @@ command, and optional lanes may publish a head later than its decode.
 +            uint64_t a, uint64_t b, uint64_t c)
 +{
 +   const ps5pf_rec_fn sink = atomic_load_explicit(&vkr_pf_sink, memory_order_acquire);
-+   const struct vkr_pf_worker *worker = sink ? pthread_getspecific(vkr_pf_key) : NULL;
-+   if (worker)
-+      sink(kind, worker->tid, t0, t1, a, b, c);
++   struct vkr_pf_worker *worker = sink ? pthread_getspecific(vkr_pf_key) : NULL;
++   if (!worker)
++      return;
++   if (kind == VIRGL_RING_CMD) {
++      if (worker->ring_pending) {
++         const struct vkr_pf_command *prev = &worker->ring_cmd;
++         sink(worker->ring_first ? VIRGL_RING_CMD : VIRGL_RING_CMD_SHORT,
++              worker->tid, prev->t0, prev->t1, prev->a, prev->b, prev->c);
++         worker->ring_first = false;
++      }
++      worker->ring_cmd = (struct vkr_pf_command){ t0, t1, a, b, c };
++      worker->ring_pending = true;
++      return;
++   }
++   if (kind == VIRGL_RING_BATCH && worker->ring_pending) {
++      const struct vkr_pf_command *last = &worker->ring_cmd;
++      sink(VIRGL_RING_CMD, worker->tid, last->t0, last->t1,
++           last->a, last->b, last->c);
++      worker->ring_pending = false;
++      worker->ring_first = true;
++   }
++   sink(kind, worker->tid, t0, t1, a, b, c);
 +}
 +
 +#define VKR_PF_END(kind, start, a, b, c) do { \
@@ -900,7 +926,7 @@ command, and optional lanes may publish a head later than its decode.
  
  struct vkr_renderer_state {
     const struct vkr_renderer_callbacks *cbs;
-@@ -23,6 +29,51 @@
+@@ -23,6 +29,60 @@
  
  struct vkr_renderer_state vkr_state;
  static pthread_mutex_t context_registry = PTHREAD_MUTEX_INITIALIZER;
@@ -940,11 +966,20 @@ command, and optional lanes may publish a head later than its decode.
 +   worker->tid = gettid();
 +#endif
 +   worker->registered = pthread_setspecific(vkr_pf_key, worker) == 0;
++   worker->ring_first = true;
 +}
 +
 +void
 +vkr_pf_thread_fini(struct vkr_pf_worker *worker)
 +{
++   if (worker->ring_pending) {
++      const ps5pf_rec_fn sink = atomic_load_explicit(&vkr_pf_sink, memory_order_acquire);
++      if (sink) {
++         const struct vkr_pf_command *last = &worker->ring_cmd;
++         sink(VIRGL_RING_CMD, worker->tid, last->t0, last->t1,
++              last->a, last->b, last->c);
++      }
++   }
 +   if (worker->registered)
 +      pthread_setspecific(vkr_pf_key, NULL);
 +}
@@ -952,7 +987,7 @@ command, and optional lanes may publish a head later than its decode.
  
  size_t
  vkr_get_capset(void *capset, uint32_t flags)
-@@ -109,9 +160,9 @@
+@@ -109,9 +169,9 @@
  static struct vkr_context *
  vkr_renderer_lookup_context(uint32_t ctx_id)
  {
@@ -964,7 +999,7 @@ command, and optional lanes may publish a head later than its decode.
     return ctx;
  }
  
-@@ -136,11 +187,11 @@
+@@ -136,11 +196,11 @@
        return false;
     ctx->direct_bo = (ctx_flags & GPUD_DIRECT_CONTEXT_FLAG) != 0;
  
@@ -978,7 +1013,7 @@ command, and optional lanes may publish a head later than its decode.
     if (exists)
        vkr_context_destroy(ctx);
  
-@@ -152,11 +203,11 @@
+@@ -152,11 +212,11 @@
  {
     TRACE_FUNC();
  

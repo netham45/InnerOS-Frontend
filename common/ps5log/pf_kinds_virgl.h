@@ -25,3 +25,12 @@ PF_KIND(VIRGL_FENCE_WAKE, 0x1114, "a=ctx_id; b=queue_timeline_ring; c=fence_seqn
 PF_KIND(VIRGL_LOCK, 0x1115, "a=ctx_id; b=lock_class; c=wait_ns; d-wait_ns is hold_ns")
 PF_KIND(VIRGL_SHADER_CREATE, 0x1116, "a=ctx_id; b=device_object_id; c=spirv_bytes; native call")
 PF_KIND(VIRGL_PIPELINE_CREATE, 0x1117, "a=ctx_id; b=device_object_id; c=(venus_opcode<<32)|pipeline_count; native call")
+/* One per occupied (context, class) bucket per window. a=(ctx_id<<32)|class,
+ * b=sum_wait_ns, c=sum_hold_ns, t=first acquisition in window, tid=count.
+ * Includes the individually retained waits >=200 us. */
+PF_KIND(VIRGL_LOCK_SUMMARY, 0x1118, "a=(ctx_id<<32)|lock_class; b=sum_wait_ns; c=sum_hold_ns; tid=acquisitions; includes long waits")
+/* One per opcode per window; a=venus_opcode, b=count, c=sum_duration_ns.
+ * The corresponding short command spans are omitted from the wire. */
+PF_KIND(VIRGL_RING_CMD_SUMMARY, 0x1119, "a=venus_opcode; b=count; c=sum_duration_ns; short commands only")
+/* Internal sink input, converted to RING_CMD (>=100 us) or a summary; never on wire. */
+PF_KIND(VIRGL_RING_CMD_SHORT, 0x111A, "internal sink input; never emitted")

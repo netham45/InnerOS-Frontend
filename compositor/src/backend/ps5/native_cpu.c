@@ -25,6 +25,10 @@ typedef struct __stack_t stack_t;
 #if defined(PS5WL_PF) && PS5WL_PF
 #include <pthread_np.h>
 #include <stdatomic.h>
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#include "lkl_core_abi.h"
+extern int ps5wl_core_ctl(unsigned op, void *args);
+#endif
 #endif
 
 #define MAX_BYTES (4u * 1024u * 1024u)
@@ -280,13 +284,27 @@ struct observed_thread {
     struct observation samples[PF_WINDOW_MS];
 };
 
+struct process_observation {
+    uint64_t runtime_us;
+    uint32_t tick, threads;
+};
+
+struct observed_process {
+    uint32_t pid, ppid;
+    unsigned count;
+    char name[16];
+    struct process_observation samples[PF_WINDOW_MS];
+};
+
 struct cpu_window {
     uint64_t w;
     uint64_t ticks[PF_WINDOW_MS];
-    unsigned count, accepted, threads;
+    unsigned count, accepted, threads, processes;
     uint32_t core_pid, error, dropped, source;
     uint64_t hw_t, core_mhz[2], gfx_mhz, cpu_temp, soc_temp, thermal_rc;
     uint16_t slots[THREAD_SLOTS]; /* 1-based indexes, zero means empty */
+    uint16_t process_slots[THREAD_SLOTS];
+    struct observed_process process[MAX_THREADS];
     struct observed_thread thread[MAX_THREADS];
 };
 
@@ -296,6 +314,15 @@ enum { CPU_FREE, CPU_CAPTURING, CPU_READY, CPU_DRAINING };
 static atomic_uint cpu_bank_state;
 static struct cpu_window cpu_bank;
 
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+/* Core task accounting is independent of kern.proc and includes the native
+ * endpoint carriers. Only this one sampler accesses this fixed-size buffer. */
+static union {
+    struct lkl_snap_tasks hdr;
+    unsigned char bytes[sizeof(struct lkl_snap_tasks) +
+        MAX_THREADS * sizeof(struct lkl_snap_task)];
+} task_snapshot;
+#endif
 static uint64_t words(uint32_t low, uint32_t high)
 {
     return low | ((uint64_t)high << 32);
@@ -358,25 +385,54 @@ found:;
     t->samples[t->count++] = (struct observation){delta_us, tick, info};
 }
 
+static void store_process(struct cpu_window *win, const struct kinfo_proc *p)
+{
+    const uint32_t pid = (uint32_t)p->ki_pid;
+    unsigned slot = ((pid ^ (pid >> 11)) * UINT32_C(2654435761)) >> 21;
+    struct observed_process *process;
+    for (; win->process_slots[slot]; slot = (slot + 1) & (THREAD_SLOTS - 1)) {
+        process = &win->process[win->process_slots[slot] - 1];
+        if (process->pid == pid)
+            goto found;
+    }
+    if (win->processes == MAX_THREADS) {
+        ++win->dropped;
+        return;
+    }
+    process = &win->process[win->processes++];
+    win->process_slots[slot] = (uint16_t)win->processes;
+    process->pid = pid;
+    process->ppid = (uint32_t)p->ki_ppid;
+    process->count = 0;
+    memcpy(process->name, p->ki_comm, sizeof(process->name));
+found:
+    process->samples[process->count++] = (struct process_observation){
+        .runtime_us = p->ki_runtime, .tick = win->count - 1,
+        .threads = (uint32_t)p->ki_numthreads,
+    };
+}
+
+/* The console rejects kern.proc.proc (ENOENT); process discovery must not
+ * gate the working per-thread sysctls. Discover the core in the thread reply
+ * itself, and use a process-only table solely for the per-PID fallback. */
 static int discover_processes(pid_t self, pid_t *pids, unsigned *count, pid_t *core)
 {
-    /* A process-only table is enough to find the LKL process and its
-     * native endpoint children; thread records are fetched by PID below. */
-    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
-    static size_t list_length = 65536u;
-    size_t bytes;
-    for (;;) {
-        bytes = list_length;
-        if (!sysctl(mib, 3, records, &bytes, NULL, 0))
-            break;
-        if (errno != ENOMEM)
-            return errno;
-        if (list_length == sizeof(records))
-            return EOVERFLOW;
-        list_length *= 2;
+    static const int flavours[] = { KERN_PROC_ALL, KERN_PROC_PROC, KERN_PROC_UID };
+    size_t bytes = 0;
+    int rc = ENOENT;
+    for (unsigned i = 0; i < sizeof(flavours) / sizeof(*flavours); ++i) {
+        int mib[] = { CTL_KERN, KERN_PROC, flavours[i], (int)geteuid() };
+        bytes = sizeof(records);
+        if (!sysctl(mib, i == 2 ? 4 : 3, records, &bytes, NULL, 0)) {
+            rc = bytes <= sizeof(records) ? 0 : EPROTO;
+            if (!rc)
+                break;
+        } else {
+            rc = errno;
+        }
     }
-    if (bytes > list_length)
-        return EPROTO;
+    if (rc)
+        return rc;
     size_t off = 0;
     const struct kinfo_proc *p;
     *core = 0;
@@ -385,8 +441,6 @@ static int discover_processes(pid_t self, pid_t *pids, unsigned *count, pid_t *c
             *core = p->ki_pid;
             break;
         }
-    /* The first pass can stop at the core; always walk the whole reply
-     * when selecting children and checking its record boundaries. */
     off = 0;
     *count = 1;
     pids[0] = self;
@@ -428,17 +482,22 @@ static int fetch_pid_threads(pid_t pid, size_t *total)
     }
 }
 
-static int collect_snapshot(struct cpu_window *win, pid_t self, pid_t core,
-        size_t bytes, int global)
+static int collect_snapshot(struct cpu_window *win, pid_t self, size_t bytes,
+        int global, pid_t core_hint)
 {
-    /* KERN_PROC emits each process's threads consecutively under its lock.
-     * Validate the entire reply before adding observations, or we'd treat a
-     * proc-only reply as CPU time for the first thread. */
+    /* Two passes: do not add observations until the complete per-thread
+     * reply has been validated, including the own-process thread count. */
     size_t off = 0;
-    pid_t pid = 0;
-    int expected = 0, actual = 0;
-    int own_seen = 0;
+    pid_t core = core_hint, pid = 0;
     const struct kinfo_proc *p;
+    if (!core && global)
+        while ((p = next_record(bytes, &off)) != NULL)
+            if (!memcmp(p->ki_comm, "lkl", sizeof("lkl"))) {
+                core = p->ki_pid;
+                break;
+            }
+    off = 0;
+    int expected = 0, actual = 0, own_seen = 0;
     while ((p = next_record(bytes, &off)) != NULL) {
         if (p->ki_pid != self && p->ki_pid != core &&
                 (!core || p->ki_ppid != core)) {
@@ -471,13 +530,13 @@ static int collect_snapshot(struct cpu_window *win, pid_t self, pid_t core,
     return 0;
 }
 
-static int fetch_global_threads(int flavour, size_t *bytes)
+static int fetch_global_threads(int flavour, int uid, size_t *bytes)
 {
-    int mib[] = { CTL_KERN, KERN_PROC, flavour };
+    int mib[] = { CTL_KERN, KERN_PROC, flavour, (int)geteuid() };
     static size_t length = 1024u * 1024u;
     for (;;) {
         *bytes = length;
-        if (!sysctl(mib, 3, records, bytes, NULL, 0))
+        if (!sysctl(mib, uid ? 4 : 3, records, bytes, NULL, 0))
             return *bytes <= length ? 0 : EPROTO;
         if (errno != ENOMEM)
             return errno;
@@ -487,47 +546,193 @@ static int fetch_global_threads(int flavour, size_t *bytes)
     }
 }
 
-static int sample_snapshot(struct cpu_window *win, pid_t self)
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+static int sample_endpoint_tasks(struct cpu_window *win)
 {
-    pid_t pids[MAX_THREADS], core;
-    unsigned count;
-    int rc = discover_processes(self, pids, &count, &core);
+    struct lkl_ctl_snapshot_args args = {
+        .size = sizeof(args), .kind = LKL_SNAP_TASKS,
+        .buf = &task_snapshot, .buf_len = sizeof(task_snapshot),
+    };
+    int rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &args);
     if (rc)
-        return rc;
-
-    /* Try the narrow per-PID source first; only the first successful source
-     * contributes observations to this tick. */
-    size_t bytes = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        rc = fetch_pid_threads(pids[i], &bytes);
-        /* An endpoint can exit between process discovery and its query. */
-        if (rc == ENOENT && pids[i] != self && pids[i] != core) {
-            rc = 0;
+        return -rc;
+    const struct lkl_snap_tasks *snap = &task_snapshot.hdr;
+    if (args.out_len < sizeof(*snap) || args.out_len > sizeof(task_snapshot) ||
+            snap->version != 2 || snap->entry_size != sizeof(struct lkl_snap_task) ||
+            snap->count > MAX_THREADS || snap->count > snap->total ||
+            args.out_len < sizeof(*snap) + snap->count * sizeof(struct lkl_snap_task))
+        return EPROTO;
+    if (snap->total > snap->count)
+        win->dropped += snap->total - snap->count;
+    struct kinfo_proc p = {0};
+    p.ki_lastcpu = p.ki_oncpu = -1;
+    unsigned appended = 0;
+    for (unsigned i = 0; i < snap->count; ++i) {
+        const struct lkl_snap_task *t = &snap->entries[i];
+        if (t->bsd_pid <= 0 || !t->bsd_tid)
+            continue;
+        /* Prefer native sysctl time for a carrier already observed there. */
+        unsigned slot = ((t->bsd_tid ^ (t->bsd_tid >> 11)) *
+            UINT32_C(2654435761)) >> 21;
+        int present = 0;
+        for (; win->slots[slot]; slot = (slot + 1) & (THREAD_SLOTS - 1)) {
+            const struct observed_thread *found = &win->thread[win->slots[slot] - 1];
+            if (found->pid == (uint32_t)t->bsd_pid && found->tid == t->bsd_tid) {
+                present = 1;
+                break;
+            }
+        }
+        if (present)
+            continue;
+        p.ki_pid = t->bsd_pid;
+        p.ki_tid = t->bsd_tid;
+        p.ki_tdaddr = (void *)(uintptr_t)t->vmspace_id;
+        p.ki_runtime = (t->utime_ns + t->stime_ns) / 1000;
+        memcpy(p.ki_comm, t->comm, sizeof(p.ki_comm));
+        memcpy(p.ki_tdname, t->comm, sizeof(p.ki_tdname));
+        memcpy(p.ki_moretdname, t->comm + sizeof(p.ki_tdname),
+            sizeof(p.ki_moretdname));
+        store_thread(win, &p);
+        ++appended;
+    }
+    return appended ? 0 : ENOENT;
+}
+#endif
+static int sample_plain_processes(struct cpu_window *win, pid_t self,
+        pid_t *pids, unsigned *count, pid_t *core)
+{
+    int own_error = ENOENT;
+    int core_seen = 0;
+    for (unsigned i = 0; i < *count; ++i) {
+        int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pids[i] };
+        size_t bytes = sizeof(records);
+        if (sysctl(mib, 4, records, &bytes, NULL, 0)) {
+            if (pids[i] == self)
+                own_error = errno;
+            continue; /* An endpoint may have exited since enumeration. */
+        }
+        size_t off = 0;
+        const struct kinfo_proc *p = next_record(bytes, &off);
+        if (!p || off != bytes || p->ki_pid != pids[i] || p->ki_numthreads <= 0) {
+            if (pids[i] == self)
+                own_error = EPROTO;
             continue;
         }
-        if (rc)
-            break;
+        if (pids[i] == *core) {
+            if (memcmp(p->ki_comm, "lkl", sizeof("lkl")))
+                continue;
+            core_seen = 1;
+        }
+        if (!*core && pids[i] != self && p->ki_ppid > 1 &&
+                p->ki_ppid != self && *count < MAX_THREADS) {
+            /* Endpoint native processes are children of the lkl process.
+             * Once an endpoint answers, query its parent by the same
+             * working plain-PID interface even if kern.proc.all failed. */
+            *core = p->ki_ppid;
+            pids[(*count)++] = *core;
+        }
+        store_process(win, p);
+        if (pids[i] == self)
+            own_error = 0;
     }
-    if (!rc)
-        rc = collect_snapshot(win, self, core, bytes, 0);
-    if (!rc) {
-        win->source = 1; /* pid_td */
-        return 0;
-    }
+    if (!own_error && core_seen)
+        win->core_pid = (uint32_t)*core;
+    return own_error;
+}
 
-    static const int fallback[] = {
-        KERN_PROC_PROC | KERN_PROC_INC_THREAD, KERN_PROC_ALL,
+static int sample_snapshot(struct cpu_window *win, pid_t self)
+{
+    /* The plain kern.proc.proc discovery sysctl returned ENOENT on PS5 in
+     * pf7. Query the complete thread table before any process enumeration. */
+    static const struct { int flavour, uid, source; } global[] = {
+        { KERN_PROC_ALL | KERN_PROC_INC_THREAD, 0, 3 },
+        { KERN_PROC_PROC | KERN_PROC_INC_THREAD, 0, 2 },
+        { KERN_PROC_UID | KERN_PROC_INC_THREAD, 1, 4 },
     };
-    for (unsigned i = 0; i < sizeof(fallback) / sizeof(*fallback); ++i) {
-        rc = fetch_global_threads(fallback[i], &bytes);
+    size_t bytes;
+    int rc = ENOENT;
+    for (unsigned i = 0; i < sizeof(global) / sizeof(*global); ++i) {
+        rc = fetch_global_threads(global[i].flavour, global[i].uid, &bytes);
         if (!rc)
-            rc = collect_snapshot(win, self, core, bytes, 1);
+            rc = collect_snapshot(win, self, bytes, 1, 0);
         if (!rc) {
-            win->source = i + 2; /* proc_td, then all */
+            win->source = global[i].source;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+            /* Enrich native records with endpoint carriers omitted by
+             * kern.proc; deduplication prefers native runtime. */
+            if (!sample_endpoint_tasks(win))
+                win->source = 6;
+#endif
             return 0;
         }
     }
-    return rc;
+
+    pid_t pids[MAX_THREADS] = {self}, core = 0;
+    unsigned count = 1;
+    rc = discover_processes(self, pids, &count, &core);
+    if (!rc) {
+        bytes = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            rc = fetch_pid_threads(pids[i], &bytes);
+            if (rc == ENOENT && pids[i] != self && pids[i] != core) {
+                rc = 0; /* endpoint exited between process and thread queries */
+                continue;
+            }
+            if (rc)
+                break;
+        }
+        if (!rc)
+            rc = collect_snapshot(win, self, bytes, 0, core);
+        if (!rc) {
+            win->source = 1;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+            if (!sample_endpoint_tasks(win))
+                win->source = 6;
+#endif
+            return 0;
+        }
+    }
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+    int task_rc = sample_endpoint_tasks(win);
+    if (!task_rc) {
+        /* The core's task snapshot supplies endpoint BSD PIDs even when
+         * every global kern.proc enumeration is unavailable on the PS5. */
+        uint16_t pid_slots[THREAD_SLOTS] = {0};
+        for (unsigned i = 0; i < count; ++i) {
+            uint32_t pid = (uint32_t)pids[i];
+            unsigned slot = ((pid ^ (pid >> 11)) * UINT32_C(2654435761)) >> 21;
+            while (pid_slots[slot])
+                slot = (slot + 1) & (THREAD_SLOTS - 1);
+            pid_slots[slot] = (uint16_t)(i + 1);
+        }
+        const struct lkl_snap_tasks *snap = &task_snapshot.hdr;
+        for (unsigned i = 0; i < snap->count; ++i) {
+            const pid_t pid = snap->entries[i].bsd_pid;
+            if (pid <= 0 || pid == self)
+                continue;
+            unsigned slot = (((uint32_t)pid ^ ((uint32_t)pid >> 11)) *
+                UINT32_C(2654435761)) >> 21;
+            while (pid_slots[slot] && pids[pid_slots[slot] - 1] != pid)
+                slot = (slot + 1) & (THREAD_SLOTS - 1);
+            if (!pid_slots[slot] && count < MAX_THREADS) {
+                pids[count++] = pid;
+                pid_slots[slot] = (uint16_t)count;
+            }
+        }
+    }
+#endif
+    int plain_rc = sample_plain_processes(win, self, pids, &count, &core);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+    if (!plain_rc || !task_rc) {
+        win->source = !plain_rc ? (!task_rc ? 8 : 7) : 5;
+        return 0;
+    }
+    return plain_rc;
+#else
+    if (!plain_rc)
+        win->source = 7;
+    return plain_rc;
+#endif
 }
 
 #if defined(PS5WL_PS5)
@@ -667,6 +872,14 @@ void ps5wl_native_cpu_pf_drain(uint64_t w, ps5pf_rec_fn sink)
     }
     /* Emit the whole dictionary ahead of samples so later arrivals are
      * still named if the common writer hits its window cap. */
+    for (unsigned i = 0; i < win->processes; ++i) {
+        const struct observed_process *p = &win->process[i];
+        uint64_t name0, name1;
+        memcpy(&name0, p->name, sizeof(name0));
+        memcpy(&name1, p->name + 8, sizeof(name1));
+        const uint64_t first = win->ticks[p->samples[0].tick];
+        sink(HCPU_PROCESS_NAME, p->pid, first, first, name0, name1, 0);
+    }
     for (unsigned i = 0; i < win->threads; ++i) {
         const struct observed_thread *t = &win->thread[i];
         uint64_t name0, name1;
@@ -678,6 +891,15 @@ void ps5wl_native_cpu_pf_drain(uint64_t w, ps5pf_rec_fn sink)
         sink(HCPU_NAME, t->tid, ts, ts, t->pid, name0, name1);
         if (tail)
             sink(HCPU_NAME_TAIL, t->tid, ts, ts, t->pid, tail, 0);
+    }
+    for (unsigned i = 0; i < win->processes; ++i) {
+        const struct observed_process *p = &win->process[i];
+        for (unsigned j = 0; j < p->count; ++j) {
+            const struct process_observation *s = &p->samples[j];
+            const uint64_t ts = win->ticks[s->tick];
+            sink(HCPU_PROCESS, p->pid, ts, ts, s->runtime_us,
+                s->threads, p->ppid);
+        }
     }
     for (unsigned i = 0; i < win->threads; ++i)
         drain_thread(win, &win->thread[i], sink);
@@ -742,10 +964,11 @@ static void *sample_worker(void *unused)
                 continue;
             }
             win->w = w;
-            win->threads = win->count = win->accepted = 0;
+            win->threads = win->processes = win->count = win->accepted = 0;
             win->core_pid = win->error = win->dropped = win->source = 0;
             win->hw_t = 0;
             memset(win->slots, 0, sizeof(win->slots));
+            memset(win->process_slots, 0, sizeof(win->process_slots));
             capturing = 1;
         }
         if (win->count == PF_WINDOW_MS) {

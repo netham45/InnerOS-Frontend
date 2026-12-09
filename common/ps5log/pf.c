@@ -25,7 +25,17 @@
 #define PF_IDLE_TSC (PS5PF_PERIOD_TSC - PS5PF_WINDOW_TSC)
 #define PF_LIMIT_IDLE(tsc) ((tsc) < PF_IDLE_TSC / 4 ? (tsc) : PF_IDLE_TSC / 4)
 #define PF_CLOSE_GRACE_TSC PF_LIMIT_IDLE(UINT64_C(1) * (PF_TSC_KHZ) * (PF_CLOSE_GRACE_MS))
-#define PF_RECORDS 65536u
+#define PF_RECORDS 196608u /* 9 MiB per enabled layer; pf7 projection < 160k. */
+#define PF_GPU_RESERVED 8192u /* RADV GPU timing/calibration cannot be crowded out. */
+#define PF_NORMAL_RECORDS (PF_RECORDS - PF_GPU_RESERVED)
+#define PF_AGG_BUCKETS 4096u
+#define PF_SUMMARY_RESERVED (2u * PF_AGG_BUCKETS)
+#define PF_EVENT_RECORDS (PF_NORMAL_RECORDS - PF_SUMMARY_RESERVED)
+/* 25 lines per 20 ms permits 4800 lines per four-second window per layer. */
+#if PF_MAX_LINES != 4800
+#undef PF_MAX_LINES
+#define PF_MAX_LINES 4800
+#endif
 #define PF_LAST_KIND 0x14ffu
 #define PF_PACKED_BYTES 690u /* Up to 920 base64 characters plus the envelope. */
 #define PF_BARE_LINE 960u
@@ -52,13 +62,45 @@ struct pf_stream {
     /* High 32 bits: window token (zero when closed). Low 32 bits: next
      * index, including overflow attempts. Closing invalidates even a
      * writer preempted before its reservation CAS. */
-    _Atomic uint64_t cursor;
-    _Atomic unsigned completed;
+    _Atomic uint64_t cursor, priority_cursor;
+    _Atomic unsigned completed, priority_completed;
     _Atomic uint32_t drop[PF_LAST_KIND + 1];
-    struct pf_record records[PF_RECORDS];
+    struct pf_record *records;
 };
+struct pf_aggregate {
+    _Atomic uint64_t key; /* packed key plus one, zero means free */
+    _Atomic uint64_t count, first, wait, hold;
+};
+static struct pf_aggregate lock_sums[PF_AGG_BUCKETS], cmd_sums[PF_AGG_BUCKETS];
+static _Atomic unsigned aggregate_pending;
+
+static int aggregate(struct pf_aggregate *table, uint64_t key, uint64_t t0,
+                     uint64_t wait, uint64_t hold)
+{
+    /* Only a few contexts and opcodes are hot. Bound probing and fall back to
+     * the original record if a pathological capture fills the table. */
+    uint32_t slot = (uint32_t)((key * UINT64_C(11400714819323198485)) >> 52);
+    for (unsigned n = 0; n < PF_AGG_BUCKETS; ++n) {
+        struct pf_aggregate *entry = &table[(slot + n) & (PF_AGG_BUCKETS - 1)];
+        uint64_t found = atomic_load_explicit(&entry->key, memory_order_relaxed);
+        if (!found && atomic_compare_exchange_strong_explicit(
+                &entry->key, &found, key + 1, memory_order_relaxed, memory_order_relaxed))
+            found = key + 1;
+        if (found != key + 1)
+            continue;
+        uint64_t first = atomic_load_explicit(&entry->first, memory_order_relaxed);
+        while ((!first || t0 < first) && !atomic_compare_exchange_weak_explicit(
+                &entry->first, &first, t0, memory_order_relaxed, memory_order_relaxed)) {}
+        atomic_fetch_add_explicit(&entry->count, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&entry->wait, wait, memory_order_relaxed);
+        atomic_fetch_add_explicit(&entry->hold, hold, memory_order_relaxed);
+        return 1;
+    }
+    return 0;
+}
 enum pf_layer { PF_GPUD, PF_COMP, PF_LAYERS };
 static struct pf_stream streams[PF_LAYERS];
+static struct pf_record *scratch;
 static const char *const layers[PF_LAYERS] = { "gpud", "comp" };
 static _Atomic unsigned enabled;
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -163,7 +205,44 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
 {
     if (!t0)
         return;
-    uint64_t cursor = atomic_load_explicit(&stream->cursor, memory_order_acquire);
+    if (stream == &streams[PF_GPUD] && (kind == 0x1115 || kind == 0x111a)) {
+        /* Register before checking the cursor. Closing waits for every
+         * registered updater; one suspended across close cannot write to
+         * the next window's table. */
+        atomic_fetch_add_explicit(&aggregate_pending, 1, memory_order_seq_cst);
+        const uint64_t active = atomic_load_explicit(&stream->cursor, memory_order_seq_cst);
+        const uint64_t start = atomic_load_explicit(&window_begin_ns, memory_order_acquire);
+        const uint64_t width = atomic_load_explicit(&window_width_ns, memory_order_relaxed);
+        if ((active >> 32) && start && t0 - start < width) {
+            if (kind == 0x1115) {
+                const uint64_t duration = t1 >= t0 ? t1 - t0 : 0;
+                const uint64_t wait = c < duration ? c : duration;
+                const int summed = aggregate(lock_sums, (a << 32) | (uint32_t)b, t0,
+                                             wait, duration - wait);
+                atomic_fetch_sub_explicit(&aggregate_pending, 1, memory_order_release);
+                if (summed && wait < 200000)
+                    return;
+            } else {
+                kind = 0x1106;
+                if (t1 >= t0 && t1 - t0 < 100000) {
+                    const int summed = aggregate(cmd_sums, (uint32_t)c, t0, 0, t1 - t0);
+                    atomic_fetch_sub_explicit(&aggregate_pending, 1, memory_order_release);
+                    if (summed)
+                        return;
+                } else {
+                    atomic_fetch_sub_explicit(&aggregate_pending, 1, memory_order_release);
+                }
+            }
+        } else {
+            atomic_fetch_sub_explicit(&aggregate_pending, 1, memory_order_release);
+            if (kind == 0x111a)
+                kind = 0x1106;
+        }
+    }
+    const int priority = (kind >= 0x1201 && kind <= 0x1203) || kind == 0x1215;
+    _Atomic uint64_t *reservation = priority ? &stream->priority_cursor : &stream->cursor;
+    _Atomic unsigned *published = priority ? &stream->priority_completed : &stream->completed;
+    uint64_t cursor = atomic_load_explicit(reservation, memory_order_acquire);
     const uint64_t token = cursor & ~UINT64_C(0xffffffff);
     if (!token)
         return;
@@ -175,14 +254,16 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
         const uint32_t index = (uint32_t)cursor;
         if ((cursor - index) != token || index == UINT32_MAX)
             return;
-        if (atomic_compare_exchange_weak_explicit(&stream->cursor, &cursor, cursor + 1,
+        if (atomic_compare_exchange_weak_explicit(reservation, &cursor, cursor + 1,
                                                   memory_order_acquire, memory_order_relaxed)) {
-            if (index < PF_RECORDS) {
-                stream->records[index] = (struct pf_record){ t0, t1 < t0 ? t0 : t1, kind, tid, a, b, c };
+            if (index < (priority ? PF_GPU_RESERVED :
+                         stream == &streams[PF_GPUD] ? PF_EVENT_RECORDS : PF_NORMAL_RECORDS)) {
+                stream->records[(priority ? PF_NORMAL_RECORDS : 0) + index] =
+                    (struct pf_record){ t0, t1 < t0 ? t0 : t1, kind, tid, a, b, c };
             } else if (kind <= PF_LAST_KIND) {
                 atomic_fetch_add_explicit(&stream->drop[kind], 1, memory_order_relaxed);
             }
-            atomic_fetch_add_explicit(&stream->completed, 1, memory_order_release);
+            atomic_fetch_add_explicit(published, 1, memory_order_release);
             return;
         }
     }
@@ -218,6 +299,11 @@ enum {
 };
 _Static_assert(PF_MAX_LINES >= PF_MAX_HEADERS + 1 && PF_MAX_LINES <= PF_RECORDS,
                "PF line budget must fit the window, clock and drop metadata");
+/* Even if every reserved slot holds a maximal 70-byte record, plus ten
+ * additional delta bytes each, all protected events fit the wire budget. */
+_Static_assert((uint64_t)(PF_GPU_RESERVED + PF_SUMMARY_RESERVED) * 80 <=
+               (uint64_t)(PF_MAX_LINES - PF_MAX_HEADERS - 1) * (PF_PACKED_BYTES - 80),
+               "PF transport must fit every GPU and summary record");
 
 static void wait_inactive(void)
 {
@@ -263,10 +349,11 @@ static void account_dropped(struct pf_stream *stream, uint32_t first, uint32_t e
     }
 }
 
-static void partition_dump(struct pf_dump *dump, struct pf_stream *stream, uint32_t total, uint64_t t0)
+static void partition_dump(struct pf_dump *dump, struct pf_stream *stream,
+                           uint32_t total, uint32_t stored, uint64_t t0)
 {
-    const uint32_t n = total < PF_RECORDS ? total : PF_RECORDS;
-    static struct pf_record scratch[PF_RECORDS];
+    uint32_t n = stored;
+    /* A shared scratch bank is allocated once on PF initialization. */
     struct pf_record *src = stream->records, *dst = scratch;
     for (uint32_t width = 1; width < n; width *= 2) {
         for (uint32_t first = 0; first < n; first += 2 * width) {
@@ -291,6 +378,46 @@ static void partition_dump(struct pf_dump *dump, struct pf_stream *stream, uint3
                 sleep_ns(NS_PER_MS);
         }
     }
+    /* Reserve transport for GPU timing/calibration and summaries before
+     * selecting ordinary records. A record is <=70 bytes, so a packed line
+     * wastes <70 bytes; allow 10 more for resetting its first delta to base.
+     * Another 10 bytes per protected record covers inserting ordinary events
+     * between consecutive protected timestamps. */
+    const uint64_t wire_budget = (uint64_t)(PF_MAX_LINES - PF_MAX_HEADERS - 1) *
+                                 (PF_PACKED_BYTES - 80);
+    uint64_t protected_bytes = 0, previous = t0;
+    uint32_t protected_count = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const struct pf_record *r = &stream->records[i];
+        if (r->kind == 0x1118 || r->kind == 0x1119 ||
+            (r->kind >= 0x1201 && r->kind <= 0x1203) || r->kind == 0x1215) {
+            protected_bytes += record_bytes(r, previous);
+            previous = r->t0;
+            ++protected_count;
+        }
+    }
+    const uint64_t protected_reserve = protected_bytes + 10 * (uint64_t)protected_count;
+    uint64_t ordinary_budget = wire_budget > protected_reserve ?
+                               wire_budget - protected_reserve : 0;
+    previous = t0;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const struct pf_record record = stream->records[i];
+        const int protected = record.kind == 0x1118 || record.kind == 0x1119 ||
+            (record.kind >= 0x1201 && record.kind <= 0x1203) || record.kind == 0x1215;
+        if (!protected) {
+            const unsigned bytes = record_bytes(&record, previous);
+            if (bytes > ordinary_budget) {
+                if (record.kind <= PF_LAST_KIND)
+                    atomic_fetch_add_explicit(&stream->drop[record.kind], 1, memory_order_relaxed);
+                continue;
+            }
+            ordinary_budget -= bytes;
+        }
+        stream->records[keep++] = record;
+        previous = record.t0;
+    }
+    n = keep;
     dump->lines = 0;
     dump->base = n ? stream->records[0].t0 : t0;
     unsigned used = 0;
@@ -431,13 +558,47 @@ static void finish_dump(unsigned layer, const struct pf_window *win, struct pf_d
             atomic_store_explicit(&streams[layer].drop[kind_ids[i]], 0, memory_order_relaxed);
 }
 
+static uint32_t drain_aggregates(struct pf_stream *stream)
+{
+    uint32_t summaries = 0;
+    for (unsigned i = 0; i < PF_AGG_BUCKETS; ++i) {
+        struct pf_aggregate *tables[] = { lock_sums, cmd_sums };
+        for (unsigned which = 0; which < 2; ++which) {
+            struct pf_aggregate *entry = &tables[which][i];
+            const uint64_t key = atomic_load_explicit(&entry->key, memory_order_relaxed);
+            if (!key)
+                continue;
+            const uint64_t count = atomic_load_explicit(&entry->count, memory_order_relaxed);
+            if (count) {
+                stream->records[PF_EVENT_RECORDS + summaries++] = (struct pf_record){
+                    .t0 = atomic_load_explicit(&entry->first, memory_order_relaxed),
+                    .t1 = atomic_load_explicit(&entry->first, memory_order_relaxed),
+                    .kind = which ? 0x1119 : 0x1118,
+                    .tid = which ? 0 : (uint32_t)count,
+                    .a = key - 1,
+                    .b = which ? count : atomic_load_explicit(&entry->wait, memory_order_relaxed),
+                    .c = atomic_load_explicit(&entry->hold, memory_order_relaxed),
+                };
+            }
+            atomic_store_explicit(&entry->key, 0, memory_order_relaxed);
+            atomic_store_explicit(&entry->count, 0, memory_order_relaxed);
+            atomic_store_explicit(&entry->first, 0, memory_order_relaxed);
+            atomic_store_explicit(&entry->wait, 0, memory_order_relaxed);
+            atomic_store_explicit(&entry->hold, 0, memory_order_relaxed);
+        }
+    }
+    return summaries;
+}
 static void print_window(unsigned mask, const struct pf_window *win, struct pf_clock_pair clock)
 {
     static struct pf_dump dump[PF_LAYERS];
-    uint32_t attempts[PF_LAYERS];
+    uint32_t attempts[PF_LAYERS], priority_attempts[PF_LAYERS] = {0};
     for (unsigned layer = 0; layer < PF_LAYERS; ++layer) {
-        if (mask & (1u << layer))
-            attempts[layer] = (uint32_t)atomic_exchange_explicit(&streams[layer].cursor, 0, memory_order_relaxed);
+        if (mask & (1u << layer)) {
+            attempts[layer] = (uint32_t)atomic_exchange_explicit(&streams[layer].cursor, 0, memory_order_seq_cst);
+            priority_attempts[layer] = (uint32_t)atomic_exchange_explicit(
+                &streams[layer].priority_cursor, 0, memory_order_seq_cst);
+        }
     }
     atomic_store_explicit(&window_begin_ns, 0, memory_order_release);
     for (unsigned layer = 0; layer < PF_LAYERS; ++layer) {
@@ -447,7 +608,30 @@ static void print_window(unsigned mask, const struct pf_window *win, struct pf_c
          * overflow counts and writers preempted before storing their slot. */
         while (atomic_load_explicit(&streams[layer].completed, memory_order_acquire) != attempts[layer])
             sleep_ns(NS_PER_MS);
-        partition_dump(&dump[layer], &streams[layer], attempts[layer], win->t0);
+        while (atomic_load_explicit(&streams[layer].priority_completed, memory_order_acquire)
+               != priority_attempts[layer])
+            sleep_ns(NS_PER_MS);
+        uint32_t summaries = 0;
+        if (layer == PF_GPUD) {
+            while (atomic_load_explicit(&aggregate_pending, memory_order_acquire))
+                sleep_ns(NS_PER_MS);
+            summaries = drain_aggregates(&streams[layer]);
+        }
+        const uint32_t limit = layer == PF_GPUD ? PF_EVENT_RECORDS : PF_NORMAL_RECORDS;
+        const uint32_t normal = attempts[layer] < limit ? attempts[layer] : limit;
+        const uint32_t priority = priority_attempts[layer] < PF_GPU_RESERVED ?
+            priority_attempts[layer] : PF_GPU_RESERVED;
+        if (summaries)
+            memmove(streams[layer].records + normal,
+                    streams[layer].records + PF_EVENT_RECORDS,
+                    (size_t)summaries * sizeof(struct pf_record));
+        if (priority)
+            memmove(streams[layer].records + normal + summaries,
+                    streams[layer].records + PF_NORMAL_RECORDS,
+                    (size_t)priority * sizeof(struct pf_record));
+        partition_dump(&dump[layer], &streams[layer],
+                       attempts[layer] + summaries + priority_attempts[layer],
+                       normal + summaries + priority, win->t0);
         finish_dump(layer, win, &dump[layer]);
     }
 
@@ -527,7 +711,9 @@ static void *worker(void *unused)
             if (!(mask & (1u << layer)))
                 continue;
             atomic_store_explicit(&streams[layer].completed, 0, memory_order_relaxed);
+            atomic_store_explicit(&streams[layer].priority_completed, 0, memory_order_relaxed);
             atomic_store_explicit(&streams[layer].cursor, window_token(w), memory_order_release);
+            atomic_store_explicit(&streams[layer].priority_cursor, window_token(w), memory_order_release);
         }
         sleep_until_tsc(win.tsc1 + PF_CLOSE_GRACE_TSC);
         wait_inactive();
@@ -557,7 +743,25 @@ void ps5pf_init(const char *layer)
                          !strcmp(layer, "comp") ? 1u << PF_COMP : 0;
     if (!bit)
         return;
+    const unsigned stream_id = bit == (1u << PF_GPUD) ? PF_GPUD : PF_COMP;
     pthread_mutex_lock(&init_lock);
+    if (atomic_load_explicit(&enabled, memory_order_acquire) & bit) {
+        pthread_mutex_unlock(&init_lock);
+        return;
+    }
+    if (!scratch)
+        scratch = malloc(sizeof(*scratch) * PF_RECORDS);
+    if (scratch && !streams[stream_id].records)
+        streams[stream_id].records = malloc(sizeof(struct pf_record) * PF_RECORDS);
+    if (!scratch || !streams[stream_id].records) {
+        ps5log("pf %s init failed rc=%d", layer, ENOMEM);
+        if (!worker_started) {
+            free(scratch);
+            scratch = NULL;
+        }
+        pthread_mutex_unlock(&init_lock);
+        return;
+    }
     atomic_fetch_or_explicit(&enabled, bit, memory_order_release);
     if (!worker_started) {
         pthread_attr_t attr;
@@ -570,10 +774,16 @@ void ps5pf_init(const char *layer)
             }
             pthread_attr_destroy(&attr);
         }
-        if (rc)
+        if (rc) {
+            atomic_fetch_and_explicit(&enabled, ~bit, memory_order_release);
+            free(streams[stream_id].records);
+            streams[stream_id].records = NULL;
+            free(scratch);
+            scratch = NULL;
             ps5log("pf %s init failed rc=%d", layer, rc);
-        else
+        } else {
             worker_started = 1;
+        }
     }
     pthread_mutex_unlock(&init_lock);
 }
