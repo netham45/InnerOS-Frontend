@@ -611,6 +611,17 @@ static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t venus_wire_admission = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint_fast64_t venus_wire_generation;
 static atomic_bool venus_ring0_seen;
+/* Failed alias drains hand their synthetic fences to the existing watchdog
+ * worker. No client or idle mutex may block the compositor after its deadline. */
+struct venus_alias_cleanup_batch {
+    atomic_bool queued;
+    unsigned count, emergency_slot;
+    struct { uint32_t ctx, ring; uint64_t fence; } marks[64];
+};
+static atomic_uint venus_alias_cleanup_pending_count;
+static struct venus_alias_cleanup_batch venus_alias_cleanup_emergency[MAX_CLIENTS];
+static atomic_uint_fast64_t venus_alias_cleanup_emergency_busy;
+static void venus_alias_cleanup_deferred(void);
 #endif
 /* Backing identity, producer watermarks and only the actively armed waits.
  * Called below a client mutex, never takes one, and covers no rendering or I/O. */
@@ -2470,8 +2481,9 @@ static void *gpud_watchdog_main(void *unused)
         clock_gettime(CLOCK_REALTIME, &until);
         until.tv_sec++;
         pthread_cond_timedwait(&watchdog_cond, &watchdog_lock, &until);
-        if (watchdog_stop) break;
+        if (watchdog_stop && !atomic_load_explicit(&venus_alias_cleanup_pending_count, memory_order_acquire)) break;
         pthread_mutex_unlock(&watchdog_lock);
+        venus_alias_cleanup_deferred();
         gpud_watch_workers();
         venus_metrics_drain();
 #ifdef PS5WL_GPU_TIMELINE
@@ -7765,17 +7777,116 @@ static int idle_mark_pending(const struct idle_mark *m, uint64_t deadline, bool 
     return rc;
 }
 #ifdef PS5WL_PS5
+/* Reserve the failure cleanup slot before staging a synthetic pending fence.
+ * Exhausting the fixed pool refuses the alias without leaving any marker. */
+static struct venus_alias_cleanup_batch *venus_alias_cleanup_reserve(uint64_t deadline)
+{
+    uint64_t busy = atomic_load_explicit(&venus_alias_cleanup_emergency_busy,
+                                         memory_order_relaxed);
+    while (busy != UINT64_MAX && now_ms() < deadline) {
+        const unsigned slot = __builtin_ctzll(~busy);
+        if (atomic_compare_exchange_weak_explicit(&venus_alias_cleanup_emergency_busy, &busy,
+                                                  busy | (UINT64_C(1) << slot),
+                                                  memory_order_acquire, memory_order_relaxed)) {
+            struct venus_alias_cleanup_batch *batch = &venus_alias_cleanup_emergency[slot];
+            batch->emergency_slot = slot;
+            return batch;
+        }
+    }
+    return NULL;
+}
+
+static void venus_alias_cleanup_recycle(struct venus_alias_cleanup_batch *batch)
+{
+    atomic_fetch_and_explicit(&venus_alias_cleanup_emergency_busy,
+                              ~(UINT64_C(1) << batch->emergency_slot), memory_order_release);
+}
+
+/* Runs only on gpud's watchdog worker, never on the compositor thread. */
+static void venus_alias_cleanup_deferred(void)
+{
+    if (!atomic_load_explicit(&venus_alias_cleanup_pending_count, memory_order_acquire))
+        return;
+    for (unsigned slot = 0; slot < MAX_CLIENTS; slot++) {
+        struct venus_alias_cleanup_batch *batch = &venus_alias_cleanup_emergency[slot];
+        if (!atomic_exchange_explicit(&batch->queued, false, memory_order_acquire))
+            continue;
+        for (unsigned i = 0; i < batch->count; i++) {
+            const uint32_t ctx = batch->marks[i].ctx;
+            const uint32_t ring = batch->marks[i].ring;
+            const uint64_t fence = batch->marks[i].fence;
+            gpud_core_cancel_alias_fence(ctx, ring, fence, now_ms() + 5000);
+            pthread_mutex_lock(&clients_lock);
+            for (struct client *c = clients; c; c = c->next) {
+                if (c->ctx != ctx) continue;
+                CLIENT_LOCK(c);
+                struct idle_notice notices[MAX_CLIENTS];
+                unsigned notice_count = 0;
+                struct pending **at = &c->pending, *p;
+                while ((p = *at) && p->fence != fence) at = &p->next;
+                if (p) {
+                    *at = p->next;
+                    if (p->next) p->next->newer = p->newer;
+                    else c->venus_oldest = p->newer;
+                    c->pending_count--;
+                    free(p);
+                    /* Fail watches including a rejected marker without
+                     * marking future watches of this healthy producer lost. */
+                    GPUD_PF_LOCK(&idle_lock, GPUD_LOCK_IDLE, (uint32_t)c->capture_id);
+                    c->idle_oldest = c->venus_oldest ? c->venus_oldest->fence : 0;
+                    c->idle_newest = c->pending ? c->pending->fence : 0;
+                    for (struct idle_dep *dep = c->idle_watches, *next; dep; dep = next) {
+                        next = dep->next;
+                        if (!dep->link || dep->through < fence) continue;
+                        struct ps5wl_gpud_idle_watch *w = dep->watch;
+                        idle_unlink_all(w);
+                        if (!w->remaining) {
+                            notices[notice_count++] = (struct idle_notice){w->tx, false};
+                            w->tx = -1;
+                        }
+                    }
+                    GPUD_PF_UNLOCK(&idle_lock, GPUD_LOCK_IDLE);
+                }
+                CLIENT_UNLOCK(c);
+                idle_notify(notices, notice_count, c, fence);
+                break;
+            }
+            pthread_mutex_unlock(&clients_lock);
+        }
+        venus_alias_cleanup_recycle(batch);
+        atomic_fetch_sub_explicit(&venus_alias_cleanup_pending_count, 1, memory_order_release);
+    }
+}
+
+static void venus_alias_drop_markers(struct venus_alias_cleanup_batch *batch,
+                                     const struct idle_mark *marks, unsigned count)
+{
+    if (!count) { venus_alias_cleanup_recycle(batch); return; }
+    batch->count = count;
+    for (unsigned i = 0; i < count; i++) {
+        batch->marks[i].ctx = marks[i].ctx;
+        batch->marks[i].ring = marks[i].ring;
+        batch->marks[i].fence = marks[i].fence;
+    }
+    atomic_fetch_add_explicit(&venus_alias_cleanup_pending_count, 1, memory_order_relaxed);
+    atomic_store_explicit(&batch->queued, true, memory_order_release);
+    pthread_cond_signal(&watchdog_cond);
+}
+#endif
+#ifdef PS5WL_PS5
 /* Fence every active native queue, including submits without guest sync
  * points. Drain before acquiring the GL lease; vkr must remain unblocked. */
 static int venus_alias_drain(int fd, uint64_t deadline)
 {
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) return -EBADF;
+    struct venus_alias_cleanup_batch *cleanup = venus_alias_cleanup_reserve(deadline);
+    if (!cleanup) return -ENOMEM;
     struct idle_mark marks[64];
     unsigned count = 0;
     bool matched = false;
     int rc = idle_lock_until(&clients_lock, deadline);
-    if (rc) return rc;
+    if (rc) { venus_alias_cleanup_recycle(cleanup); return rc; }
     for (struct client *c = clients; c; c = c->next) {
         rc = idle_lock_until(&c->mutex, deadline);
         if (rc) break;
@@ -7784,9 +7895,16 @@ static int venus_alias_drain(int fd, uint64_t deadline)
             && !c->virgl_ctx
 #endif
            ) {
+            bool owns_backing = false;
             for (struct owned *o = c->owned; o; o = o->next)
-                if (o->dev == st.st_dev && o->ino == st.st_ino)
-                    matched = true;
+                if (o->dev == st.st_dev && o->ino == st.st_ino) {
+                    matched = owns_backing = true;
+                    break;
+                }
+            if (!owns_backing) {
+                pthread_mutex_unlock(&c->mutex);
+                continue;
+            }
             uint64_t rings = c->venus_ring_mask;
             while (rings) {
                 unsigned ring = (unsigned)__builtin_ctzll(rings);
@@ -7817,25 +7935,27 @@ static int venus_alias_drain(int fd, uint64_t deadline)
     /* Ring 0 normally retires on the CPU. Force its marker through the sole
      * native Vulkan queue instead; refusal is safer than an unknown queue. */
     for (unsigned i = 0; i < count; i++) {
-        const uint32_t flags = marks[i].ring ? 0 : VKR_VENUS_ALIAS_GPU_FENCE_FLAG;
-        if (!gpud_core_fence(marks[i].ctx, flags, marks[i].ring, marks[i].fence))
+        if (!gpud_core_alias_fence(marks[i].ctx, marks[i].ring, marks[i].fence, deadline))
             rc = -EIO;
     }
-    if (rc) return rc;
-    if (!matched) return -ENOENT;
+    if (rc) goto fail;
+    if (!matched) { rc = -ENOENT; goto fail; }
     for (;;) {
         bool pending = false;
         for (unsigned i = 0; i < count; i++) {
             bool one = false;
             rc = idle_mark_pending(&marks[i], deadline, &one);
-            if (rc) return rc;
+            if (rc) goto fail;
             pending |= one;
         }
-        if (!pending) return 0;
-        if (now_ms() >= deadline) return -ETIMEDOUT;
+        if (!pending) { venus_alias_cleanup_recycle(cleanup); return 0; }
+        if (now_ms() >= deadline) { rc = -ETIMEDOUT; goto fail; }
         const struct timespec nap = {0, 500000};
         nanosleep(&nap, NULL);
     }
+fail:
+    venus_alias_drop_markers(cleanup, marks, count);
+    return rc;
 }
 
 static int venus_alias_gate_acquire(int fd, unsigned timeout_ms)

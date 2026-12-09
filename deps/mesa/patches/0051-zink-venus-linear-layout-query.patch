@@ -26,7 +26,7 @@ existing in-process Mesa GL interop callback, for Venus import verification.
 +#define PS5WL_VENUS_LINEAR_QUERY_MAGIC UINT64_C(0x56454e55534c494e)
  
  struct ps5wl_mesa_scanout_ticket {
-@@ -3696,5 +3707,27 @@ zink_ps5_scanout_interop_export(struct pipe_screen *pscreen,
+@@ -3696,5 +3707,28 @@ zink_ps5_scanout_interop_export(struct pipe_screen *pscreen,
                                  uint32_t bytes, void *data, bool *need_fd)
  {
 +   if (bytes == sizeof(struct ps5wl_venus_linear_query) && data &&
@@ -39,7 +39,8 @@ existing in-process Mesa GL interop callback, for Venus import verification.
 +         return 0;
 +      const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
 +                                      .mipLevel = 0, .arrayLayer = 0 };
-+      VKSCR(GetImageSubresourceLayout)(zink_screen(pscreen)->dev, obj->image, &sub, &layout);
++      zink_screen(pscreen)->vk.GetImageSubresourceLayout(zink_screen(pscreen)->dev,
++                                                         obj->image, &sub, &layout);
 +      *out = (struct ps5wl_venus_linear_query){
 +         .magic = PS5WL_VENUS_LINEAR_QUERY_MAGIC,
 +         .offset = layout.offset, .row_pitch = layout.rowPitch, .size = layout.size,

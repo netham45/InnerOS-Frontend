@@ -128,7 +128,7 @@ struct context {
     uint32_t next_seqno[RING_COUNT];
     struct fence *fences, **fences_tail;
     struct resource *resources;
-    unsigned users; /* Registry pins, independent of the fence thread's join. */
+    atomic_uint users; /* Registry pins, independent of the fence thread's join. */
     pthread_t thread;
 #ifndef PS5WL_PS5
     int test_retire_gate;
@@ -144,7 +144,6 @@ struct context {
 /* Namespace, context admission and lookup pins only. Never wait for context
  * I/O, callbacks or native teardown while holding the registry mutex. */
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t registry_idle = PTHREAD_COND_INITIALIZER;
 static struct context *contexts;
 static uint32_t next_id = 1;
 static atomic_uint_fast32_t next_resource = 0x80000000u; /* Venus host blobs stay above virgl's guest-owned low-half IDs. */
@@ -553,6 +552,7 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
         free(c);
         return 0;
     }
+    atomic_init(&c->users, 0);
     atomic_init(&c->lost, false);
     atomic_init(&c->closing, false);
     c->sock = c->wake_r = c->stop_w = c->stop_r = -1;
@@ -676,9 +676,9 @@ void gpud_core_context_destroy(uint32_t id)
     shutdown(c->sock, SHUT_RDWR);
     ssize_t n;
     do { n = write(c->stop_w, "x", 1); } while (n < 0 && errno == EINTR);
-    pthread_mutex_lock(&registry_lock);
-    while (c->users) pthread_cond_wait(&registry_idle, &registry_lock);
-    pthread_mutex_unlock(&registry_lock);
+    const struct timespec pin_nap = {0, 500000};
+    while (atomic_load_explicit(&c->users, memory_order_acquire))
+        nanosleep(&pin_nap, NULL);
     pthread_join(c->thread, NULL);
     render_context_remove(id);
     unsigned resources = 0;
@@ -701,7 +701,7 @@ static struct context *context_acquire(uint32_t id)
     GPUD_PF_LOCK(&registry_lock, GPUD_LOCK_REGISTRY, id);
     struct context *c = contexts;
     while (c && c->id != id) c = c->next;
-    if (c) c->users++;
+    if (c) atomic_fetch_add_explicit(&c->users, 1, memory_order_relaxed);
     GPUD_PF_UNLOCK(&registry_lock, GPUD_LOCK_REGISTRY);
     if (c) GPUD_PF_LOCK(&c->io_lock, GPUD_LOCK_IO, id);
     return c;
@@ -711,9 +711,7 @@ static void context_release(struct context *c)
 {
     if (!c) return;
     GPUD_PF_UNLOCK(&c->io_lock, GPUD_LOCK_IO);
-    GPUD_PF_LOCK(&registry_lock, GPUD_LOCK_REGISTRY, c->id);
-    if (!--c->users && atomic_load(&c->closing)) pthread_cond_broadcast(&registry_idle);
-    GPUD_PF_UNLOCK(&registry_lock, GPUD_LOCK_REGISTRY);
+    atomic_fetch_sub_explicit(&c->users, 1, memory_order_release);
 }
 
 static bool context_live(struct context *c)
@@ -726,6 +724,55 @@ static void context_disconnect(struct context *c)
     atomic_store(&c->lost, true);
     shutdown(c->sock, SHUT_RDWR);
 }
+#ifdef PS5WL_PS5
+static bool alias_lock_until(pthread_mutex_t *lock, uint64_t deadline_ms)
+{
+    const struct timespec nap = {0, 500000};
+    for (;;) {
+        int rc = pthread_mutex_trylock(lock);
+        if (!rc) return true;
+        if (rc != EBUSY || core_now_ms() >= deadline_ms) return false;
+        nanosleep(&nap, NULL);
+    }
+}
+
+/* Pin a generation without waiting for its renderer socket lane. */
+static struct context *alias_pin_until(uint32_t id, uint64_t deadline_ms)
+{
+    if (!alias_lock_until(&registry_lock, deadline_ms)) return NULL;
+    struct context *c = contexts;
+    while (c && c->id != id) c = c->next;
+    if (c) atomic_fetch_add_explicit(&c->users, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&registry_lock);
+    return c;
+}
+
+static void alias_unpin(struct context *c)
+{
+    atomic_fetch_sub_explicit(&c->users, 1, memory_order_release);
+}
+
+/* SOCK_SEQPACKET sends this fixed-size request atomically. */
+static bool alias_send_until(int fd, const void *data, size_t size, uint64_t deadline_ms)
+{
+    struct iovec iov = { .iov_base = (void *)data, .iov_len = size };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    for (;;) {
+        if (core_now_ms() >= deadline_ms) return false;
+        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n == (ssize_t)size) return true;
+        if (n >= 0) { shutdown(fd, SHUT_RDWR); return false; } /* invalid partial record */
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        uint64_t now = core_now_ms();
+        if (now >= deadline_ms) return false;
+        struct pollfd ready = { fd, POLLOUT, 0 };
+        int rc = poll(&ready, 1, (int)(deadline_ms - now));
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0 || (ready.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+    }
+}
+#endif
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t size)
 {
     if (atomic_load(&stopping) || !size) return false;
@@ -777,6 +824,72 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
     context_release(c);
     return ok;
 }
+#ifdef PS5WL_PS5
+bool gpud_core_alias_fence(uint32_t ctx, uint32_t ring, uint64_t fence, uint64_t deadline_ms)
+{
+    if (atomic_load(&stopping) || ring >= RING_COUNT) return false;
+    struct context *c = alias_pin_until(ctx, deadline_ms);
+    if (!c) return false;
+    bool ok = false;
+    if (!alias_lock_until(&c->io_lock, deadline_ms)) goto done;
+    if (context_live(c)) {
+        struct fence *f = malloc(sizeof(*f));
+        if (f) {
+            GPUD_PF_START(at);
+            f->ring = ring;
+            f->seqno = ++c->next_seqno[ring];
+            f->id = fence;
+            f->next = NULL;
+#if PS5WL_PF
+            f->pf_enqueued = at;
+#endif
+            const struct render_context_op_submit_fence_request req = {
+                .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE,
+                .flags = 1u, .ring_index = ring, .seqno = f->seqno,
+            };
+            if (alias_lock_until(&c->fence_lock, deadline_ms)) {
+                if (context_live(c)) {
+                    *c->fences_tail = f;
+                    c->fences_tail = &f->next;
+                    f = NULL;
+                }
+                pthread_mutex_unlock(&c->fence_lock);
+            }
+            free(f);
+            if (!f) ok = alias_send_until(c->sock, &req, sizeof(req), deadline_ms);
+        }
+    }
+    pthread_mutex_unlock(&c->io_lock);
+done:
+    alias_unpin(c);
+    return ok;
+}
+#endif
+#ifdef PS5WL_PS5
+bool gpud_core_cancel_alias_fence(uint32_t ctx, uint32_t ring, uint64_t fence, uint64_t deadline_ms)
+{
+    if (ring >= RING_COUNT) return false;
+    struct context *c = alias_pin_until(ctx, deadline_ms);
+    if (!c) return false;
+    if (!alias_lock_until(&c->fence_lock, deadline_ms)) {
+        alias_unpin(c);
+        return false;
+    }
+    struct fence **at = &c->fences, *f;
+    while ((f = *at)) {
+        if (f->ring == ring && f->id == fence) {
+            *at = f->next;
+            if (!f->next) c->fences_tail = at;
+            free(f);
+            break;
+        }
+        at = &f->next;
+    }
+    pthread_mutex_unlock(&c->fence_lock);
+    alias_unpin(c);
+    return true;
+}
+#endif
 /* Flexible (SHM/anonymous) bytes this process can still map; Venus host-visible blobs are RADV SHM mappings charged to it. */
 static long long flexible_available(void)
 {
