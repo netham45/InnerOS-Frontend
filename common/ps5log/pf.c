@@ -30,7 +30,8 @@
 #define PF_CLOSE_GRACE_TSC PF_LIMIT_IDLE(UINT64_C(1) * (PF_TSC_KHZ) * (PF_CLOSE_GRACE_MS))
 #define PF_RECORDS 196608u /* 9 MiB per enabled layer; pf7 projection < 160k. */
 #define PF_GPU_RESERVED 8192u /* RADV GPU timing/calibration cannot be crowded out. */
-#define PF_NORMAL_RECORDS (PF_RECORDS - PF_GPU_RESERVED)
+#define PF_CPU_RESERVED 8192u /* Up to 64 threads sampled every ms per PF window. */
+#define PF_NORMAL_RECORDS (PF_RECORDS - PF_GPU_RESERVED - PF_CPU_RESERVED)
 #define PF_AGG_BUCKETS 4096u
 #define PF_SUMMARY_RESERVED (3u * PF_AGG_BUCKETS)
 #define PF_EVENT_RECORDS (PF_NORMAL_RECORDS - PF_SUMMARY_RESERVED)
@@ -66,8 +67,8 @@ struct pf_stream {
     /* High 32 bits: window token (zero when closed). Low 32 bits: next
      * index, including overflow attempts. Closing invalidates even a
      * writer preempted before its reservation CAS. */
-    _Atomic uint64_t cursor, priority_cursor;
-    _Atomic unsigned completed, priority_completed;
+    _Atomic uint64_t cursor, priority_cursor, cpu_cursor;
+    _Atomic unsigned completed, priority_completed, cpu_completed;
     _Atomic uint32_t drop[PF_LAST_KIND + 1];
     struct pf_record *records;
 };
@@ -320,8 +321,11 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
         }
     }
     const int priority = (kind >= 0x1200 && kind <= 0x1203) || kind == 0x1215;
-    _Atomic uint64_t *reservation = priority ? &stream->priority_cursor : &stream->cursor;
-    _Atomic unsigned *published = priority ? &stream->priority_completed : &stream->completed;
+    const int cpu = kind == PF_THR_CPU;
+    _Atomic uint64_t *reservation = cpu ? &stream->cpu_cursor :
+        priority ? &stream->priority_cursor : &stream->cursor;
+    _Atomic unsigned *published = cpu ? &stream->cpu_completed :
+        priority ? &stream->priority_completed : &stream->completed;
     uint64_t cursor = atomic_load_explicit(reservation, memory_order_acquire);
     const uint64_t token = cursor & ~UINT64_C(0xffffffff);
     if (!token)
@@ -336,9 +340,11 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
             return;
         if (atomic_compare_exchange_weak_explicit(reservation, &cursor, cursor + 1,
                                                   memory_order_acquire, memory_order_relaxed)) {
-            if (index < (priority ? PF_GPU_RESERVED :
-                         stream == &streams[PF_GPUD] ? PF_EVENT_RECORDS : PF_NORMAL_RECORDS)) {
-                stream->records[(priority ? PF_NORMAL_RECORDS : 0) + index] =
+            const uint32_t limit = cpu ? PF_CPU_RESERVED : priority ? PF_GPU_RESERVED :
+                stream == &streams[PF_GPUD] ? PF_EVENT_RECORDS : PF_NORMAL_RECORDS;
+            if (index < limit) {
+                stream->records[(cpu ? PF_NORMAL_RECORDS + PF_GPU_RESERVED :
+                                 priority ? PF_NORMAL_RECORDS : 0) + index] =
                     (struct pf_record){ t0, t1 < t0 ? t0 : t1, kind, tid, a, b, c };
             } else if (kind <= PF_LAST_KIND) {
                 atomic_fetch_add_explicit(&stream->drop[kind], 1, memory_order_relaxed);
@@ -381,9 +387,9 @@ _Static_assert(PF_MAX_LINES >= PF_MAX_HEADERS + 1 && PF_MAX_LINES <= PF_RECORDS,
                "PF line budget must fit the window, clock and drop metadata");
 /* Even if every reserved slot holds a maximal 70-byte record, plus ten
  * additional delta bytes each, all protected events fit the wire budget. */
-_Static_assert((uint64_t)(PF_GPU_RESERVED + PF_SUMMARY_RESERVED) * 80 <=
+_Static_assert((uint64_t)(PF_CPU_RESERVED + PF_GPU_RESERVED + PF_SUMMARY_RESERVED) * 80 <=
                (uint64_t)(PF_MAX_LINES - PF_MAX_HEADERS - 1) * (PF_PACKED_BYTES - 80),
-               "PF transport must fit every GPU and summary record");
+               "PF transport must fit every CPU, GPU and summary record");
 
 static void wait_inactive(void)
 {
@@ -458,19 +464,19 @@ static void partition_dump(struct pf_dump *dump, struct pf_stream *stream,
                 sleep_ns(NS_PER_MS);
         }
     }
-    /* Reserve transport for GPU timing/calibration and summaries before
-     * selecting ordinary records. A record is <=70 bytes, so a packed line
-     * wastes <70 bytes; allow 10 more for resetting its first delta to base.
-     * Another 10 bytes per protected record covers inserting ordinary events
-     * between consecutive protected timestamps. */
+    /* Reserve transport for thread CPU, GPU timing/calibration and summaries
+     * before selecting ordinary records. A record is <=70 bytes, so a packed
+     * line wastes <70 bytes; allow 10 more for resetting its first delta to
+     * base. Another 10 per protected record covers ordinary interleaving. */
     const uint64_t wire_budget = (uint64_t)(PF_MAX_LINES - PF_MAX_HEADERS - 1) *
                                  (PF_PACKED_BYTES - 80);
     uint64_t protected_bytes = 0, previous = t0;
     uint32_t protected_count = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const struct pf_record *r = &stream->records[i];
-        if (r->kind == 0x1118 || r->kind == 0x1119 || r->kind == 0x111b ||
-            (r->kind >= 0x1200 && r->kind <= 0x1203) || r->kind == 0x1215) {
+        if (r->kind == PF_THR_CPU || r->kind == 0x1118 || r->kind == 0x1119 ||
+            r->kind == 0x111b || (r->kind >= 0x1200 && r->kind <= 0x1203) ||
+            r->kind == 0x1215) {
             protected_bytes += record_bytes(r, previous);
             previous = r->t0;
             ++protected_count;
@@ -483,8 +489,8 @@ static void partition_dump(struct pf_dump *dump, struct pf_stream *stream,
     uint32_t keep = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const struct pf_record record = stream->records[i];
-        const int protected = record.kind == 0x1118 || record.kind == 0x1119 ||
-            record.kind == 0x111b ||
+        const int protected = record.kind == PF_THR_CPU ||
+            record.kind == 0x1118 || record.kind == 0x1119 || record.kind == 0x111b ||
             (record.kind >= 0x1200 && record.kind <= 0x1203) || record.kind == 0x1215;
         if (!protected) {
             const unsigned bytes = record_bytes(&record, previous);
@@ -673,12 +679,14 @@ static uint32_t drain_aggregates(struct pf_stream *stream)
 static void print_window(unsigned mask, const struct pf_window *win, struct pf_clock_pair clock)
 {
     static struct pf_dump dump[PF_LAYERS];
-    uint32_t attempts[PF_LAYERS], priority_attempts[PF_LAYERS] = {0};
+    uint32_t attempts[PF_LAYERS], priority_attempts[PF_LAYERS] = {0}, cpu_attempts[PF_LAYERS] = {0};
     for (unsigned layer = 0; layer < PF_LAYERS; ++layer) {
         if (mask & (1u << layer)) {
             attempts[layer] = (uint32_t)atomic_exchange_explicit(&streams[layer].cursor, 0, memory_order_seq_cst);
             priority_attempts[layer] = (uint32_t)atomic_exchange_explicit(
                 &streams[layer].priority_cursor, 0, memory_order_seq_cst);
+            cpu_attempts[layer] = (uint32_t)atomic_exchange_explicit(
+                &streams[layer].cpu_cursor, 0, memory_order_seq_cst);
         }
     }
     atomic_store_explicit(&window_begin_ns, 0, memory_order_release);
@@ -692,6 +700,9 @@ static void print_window(unsigned mask, const struct pf_window *win, struct pf_c
         while (atomic_load_explicit(&streams[layer].priority_completed, memory_order_acquire)
                != priority_attempts[layer])
             sleep_ns(NS_PER_MS);
+        while (atomic_load_explicit(&streams[layer].cpu_completed, memory_order_acquire)
+               != cpu_attempts[layer])
+            sleep_ns(NS_PER_MS);
         uint32_t summaries = 0;
         if (layer == PF_GPUD) {
             while (atomic_load_explicit(&aggregate_pending, memory_order_acquire))
@@ -702,6 +713,8 @@ static void print_window(unsigned mask, const struct pf_window *win, struct pf_c
         const uint32_t normal = attempts[layer] < limit ? attempts[layer] : limit;
         const uint32_t priority = priority_attempts[layer] < PF_GPU_RESERVED ?
             priority_attempts[layer] : PF_GPU_RESERVED;
+        const uint32_t cpu = cpu_attempts[layer] < PF_CPU_RESERVED ?
+            cpu_attempts[layer] : PF_CPU_RESERVED;
         if (summaries)
             memmove(streams[layer].records + normal,
                     streams[layer].records + PF_EVENT_RECORDS,
@@ -710,9 +723,13 @@ static void print_window(unsigned mask, const struct pf_window *win, struct pf_c
             memmove(streams[layer].records + normal + summaries,
                     streams[layer].records + PF_NORMAL_RECORDS,
                     (size_t)priority * sizeof(struct pf_record));
+        if (cpu)
+            memmove(streams[layer].records + normal + summaries + priority,
+                    streams[layer].records + PF_NORMAL_RECORDS + PF_GPU_RESERVED,
+                    (size_t)cpu * sizeof(struct pf_record));
         partition_dump(&dump[layer], &streams[layer],
-                       attempts[layer] + summaries + priority_attempts[layer],
-                       normal + summaries + priority, win->t0);
+                       attempts[layer] + summaries + priority_attempts[layer] + cpu_attempts[layer],
+                       normal + summaries + priority + cpu, win->t0);
         finish_dump(layer, win, &dump[layer]);
     }
 
@@ -794,8 +811,10 @@ static void *worker(void *unused)
                 continue;
             atomic_store_explicit(&streams[layer].completed, 0, memory_order_relaxed);
             atomic_store_explicit(&streams[layer].priority_completed, 0, memory_order_relaxed);
+            atomic_store_explicit(&streams[layer].cpu_completed, 0, memory_order_relaxed);
             atomic_store_explicit(&streams[layer].cursor, window_token(w), memory_order_release);
             atomic_store_explicit(&streams[layer].priority_cursor, window_token(w), memory_order_release);
+            atomic_store_explicit(&streams[layer].cpu_cursor, window_token(w), memory_order_release);
         }
         sleep_until_tsc(win.tsc1 + PF_CLOSE_GRACE_TSC);
         wait_inactive();

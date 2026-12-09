@@ -1037,7 +1037,9 @@ command, and optional lanes may publish a head later than its decode.
  }
 --- a/src/venus/vkr_ring.c
 +++ b/src/venus/vkr_ring.c
-@@ -212,7 +212,12 @@
+@@ -211,8 +211,14 @@
+    while (vkr_cs_decoder_has_command(dec)) {
++      VKR_PF_TICK("ring-worker");
        if (s && !ring->started)
           break;
        const uint64_t command_start = m->sample_batch ? venus_tick() : 0;
@@ -1050,7 +1052,7 @@ command, and optional lanes may publish a head later than its decode.
        if (s && !ring->started)
           break;
        if (vkr_cs_decoder_get_fatal(dec)) {
-@@ -262,6 +267,7 @@
+@@ -262,6 +268,7 @@
  
     snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-ring-%d", ctx->ctx_id);
     u_thread_setname(thread_name);
@@ -1058,7 +1060,7 @@ command, and optional lanes may publish a head later than its decode.
     if (ring->prio_valid && setpriority(PRIO_PROCESS, 0, ring->prio)) {
  #ifdef DEBUG
        /* Currently venus doesn't forward the CAP_SYS_NICE request upon forking, so
-@@ -280,8 +286,12 @@
+@@ -280,8 +287,12 @@
     struct vkr_lane_ring lanes = {0};
     vkr_lanes_start(&lanes, ring);
     uint64_t notify_tick = 0;
@@ -1071,7 +1073,7 @@ command, and optional lanes may publish a head later than its decode.
     while (ring->started) {
 +      VKR_PF_TICK("ring-worker");
        const uint64_t loop_now = vkr_ring_now();
-@@ -300,8 +310,12 @@
+@@ -300,8 +311,12 @@
           mtx_lock(&ring->mutex);
           if (ring->started && !ring->pending_notify)
              cnd_wait(&ring->cond, &ring->mutex);
@@ -1085,7 +1087,7 @@ command, and optional lanes may publish a head later than its decode.
           vkr_ring_unset_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
           mtx_unlock(&ring->mutex);
  
-@@ -327,6 +341,13 @@
+@@ -327,6 +342,13 @@
           notify_tick = 0;
  
           const uint32_t ring_head = ring->buffer.cur;
@@ -1099,7 +1101,7 @@ command, and optional lanes may publish a head later than its decode.
           metrics.seqno = ring_head;
           metrics.pending_bytes = cmd_size;
           metrics.command_count = 0;
-@@ -337,8 +358,16 @@
+@@ -337,8 +359,16 @@
              venus_stage_metrics = metrics.stage;
           }
           if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
@@ -1116,7 +1118,7 @@ command, and optional lanes may publish a head later than its decode.
           if (metrics.pc_in_batch) atomic_store_explicit(metrics.pc_in_batch, false, memory_order_relaxed);
           if (metrics.sample_batch) venus_stage_metrics = NULL;
           if (!ok) {
-@@ -409,15 +438,17 @@
+@@ -409,15 +439,17 @@
  bool
  vkr_ring_stop(struct vkr_ring *ring)
  {
@@ -1137,7 +1139,7 @@ command, and optional lanes may publish a head later than its decode.
  
     thrd_join(ring->thread, NULL);
  
-@@ -427,11 +458,22 @@
+@@ -427,11 +459,22 @@
  void
  vkr_ring_notify(struct vkr_ring *ring)
  {
@@ -1162,7 +1164,7 @@ command, and optional lanes may publish a head later than its decode.
  
     {
        TRACE_SCOPE("ring notify done");
-@@ -465,8 +507,10 @@
+@@ -465,8 +508,10 @@
  void
  vkr_ring_submit_virtqueue_seqno(struct vkr_ring *ring, uint64_t seqno)
  {
@@ -1174,7 +1176,7 @@ command, and optional lanes may publish a head later than its decode.
  
     /* There are 3 cases:
      * 1. ring is not waiting on the cond thus no-op
-@@ -474,7 +518,8 @@
+@@ -474,7 +519,8 @@
      * 3. ring is waiting for roundtrip and then checks seqno again
      */
     cnd_signal(&ring->cond);
