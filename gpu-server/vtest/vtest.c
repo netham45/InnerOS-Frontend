@@ -5771,7 +5771,7 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
 #ifdef PS5WL_PS5
             GPUD_PF_START(admit_at);
             const int admission = idle_lock_until(&venus_wire_admission, now_ms() + 5000);
-            GPUD_PF_END(VIRGL_VENUS_ADMISSION_WAIT, admit_at, c->ctx,
+            GPUD_PF_END(GPUD_VENUS_ADMISSION_WAIT, admit_at, c->ctx,
                         (uint64_t)(int64_t)admission, ps5pf_now_ns() - admit_at);
             if (admission) {
                 ps5log("venus alias: wire submit admission timed out ctx=%u rc=%d", c->ctx, admission);
@@ -7995,7 +7995,7 @@ static int venus_alias_gate_acquire(int fd, unsigned timeout_ms)
             pthread_mutex_unlock(&venus_wire_admission);
             return rc;
         }
-        GPUD_PF_END(VIRGL_VENUS_DRAIN_RETRY, drain_at, 0, retries,
+        GPUD_PF_END(GPUD_VENUS_DRAIN_RETRY, drain_at, 0, retries,
                     ps5pf_now_ns() - drain_at);
         return 0;
     }
