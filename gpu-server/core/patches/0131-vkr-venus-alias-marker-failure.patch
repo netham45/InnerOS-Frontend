@@ -25,7 +25,7 @@ VkFence error loses only its producer context, not the process-wide GL gate.
        vkr_queue_sync_retire(queue, sync);
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -149,17 +149,19 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+@@ -148,20 +148,22 @@ vkr_context_submit_fence(struct vkr_context *ctx,
           if (!queue)
              continue;
           if (only && queue->base.handle.queue != only->base.handle.queue) {
@@ -48,3 +48,6 @@ VkFence error loses only its producer context, not the process-wide GL gate.
 +         vkr_log("venus alias: ring-zero GPU marker submit refused");
 +      return true; /* no retirement on failure; bounded vtest drain refuses */
     }
+ #endif
+    /* retire fence on cpu timeline directly */
+    if (ring_idx == 0) {

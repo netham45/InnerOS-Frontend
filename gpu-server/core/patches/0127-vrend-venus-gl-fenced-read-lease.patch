@@ -84,7 +84,7 @@ native producer gate instead of allowing a later image write to race.
 +   if (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch)
 +      return 0;
     gr->venus_last_submit = venus_submit_epoch;
-@@ -11204,7 +11257,12 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
+@@ -11241,10 +11294,15 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
              ret = vrend_transfer_send_getteximage(res, iov, num_iovs, info);
           else
              ret = vrend_transfer_send_readonly(res, iov, num_iovs, info);
@@ -97,6 +97,9 @@ native producer gate instead of allowing a later image write to race.
 +      }
        return ret;
     }
+    return 0;
+ }
+ 
 --- a/src/vrend/vrend_decode.c
 +++ b/src/vrend/vrend_decode.c
 @@ -520,4 +520,6 @@
@@ -107,7 +110,7 @@ native producer gate instead of allowing a later image write to race.
 +   int lease_result = vrend_renderer_venus_lease_finish(ctx);
 +   return result ? result : lease_result;
  }
-@@ -1109,6 +1111,6 @@
+@@ -1109,9 +1111,9 @@
     vrend_renderer_resource_copy_region(ctx, dst_handle,
                                         dst_level, dstx, dsty, dstz,
                                         src_handle, src_level,
@@ -115,6 +118,9 @@ native producer gate instead of allowing a later image write to race.
 -   return 0;
 +   return vrend_renderer_venus_lease_finish(ctx);
  }
+ 
+ 
+ static int vrend_decode_blit(struct vrend_context *ctx, const uint32_t *buf, uint32_t length)
 @@ -1156,3 +1158,3 @@
     vrend_renderer_blit(ctx, dst_handle, src_handle, &info);
 -   return 0;

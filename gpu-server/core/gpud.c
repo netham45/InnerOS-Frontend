@@ -112,6 +112,9 @@ struct fence {
     uint32_t ring, seqno;
     uint64_t id;
     struct fence *next;
+#ifdef PS5WL_PS5
+    bool alias_marker;
+#endif
 #if PS5WL_PF
     uint64_t pf_enqueued;
 #endif
@@ -378,6 +381,13 @@ static void retire_ready(struct context *c)
         struct fence *f, **p;
         GPUD_PF_LOCK(&c->fence_lock, GPUD_LOCK_FENCE, c->id);
         for (p = &c->fences; (f = *p); p = &f->next) {
+            /* Later ordinary ring-0 CPU fences cannot retire a failed GPU
+             * marker by advancing this shared timeline. An overtaken genuine
+             * GPU completion is conservatively refused. */
+#ifdef PS5WL_PS5
+            if (f->alias_marker && f->ring == 0 && atomic_load(&c->timeline[f->ring]) != f->seqno)
+                continue;
+#endif
             if ((uint32_t)(atomic_load(&c->timeline[f->ring]) - f->seqno) < INT32_MAX) {
                 *p = f->next;
                 if (!f->next) c->fences_tail = p;
@@ -797,6 +807,9 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
         struct fence *f = malloc(sizeof(*f));
         if (f) {
             f->ring = ring; f->seqno = ++c->next_seqno[ring]; f->id = fence; f->next = NULL;
+#ifdef PS5WL_PS5
+            f->alias_marker = false;
+#endif
             const struct render_context_op_submit_fence_request req = {
                 .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE, .flags = flags, .ring_index = ring, .seqno = f->seqno,
             };
@@ -840,6 +853,7 @@ bool gpud_core_alias_fence(uint32_t ctx, uint32_t ring, uint64_t fence, uint64_t
             f->seqno = ++c->next_seqno[ring];
             f->id = fence;
             f->next = NULL;
+            f->alias_marker = true;
 #if PS5WL_PF
             f->pf_enqueued = at;
 #endif
