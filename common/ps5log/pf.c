@@ -89,8 +89,13 @@ static int aggregate(struct pf_aggregate *table, uint64_t key, uint64_t t0,
         if (found != key + 1)
             continue;
         uint64_t first = atomic_load_explicit(&entry->first, memory_order_relaxed);
-        while ((!first || t0 < first) && !atomic_compare_exchange_weak_explicit(
-                &entry->first, &first, t0, memory_order_relaxed, memory_order_relaxed)) {}
+        for (unsigned tries = 0; !first || t0 < first; ++tries) {
+            if (tries == 4)
+                return 0; /* Keep the individual record rather than spin. */
+            if (atomic_compare_exchange_weak_explicit(
+                    &entry->first, &first, t0, memory_order_relaxed, memory_order_relaxed))
+                break;
+        }
         atomic_fetch_add_explicit(&entry->count, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&entry->wait, wait, memory_order_relaxed);
         atomic_fetch_add_explicit(&entry->hold, hold, memory_order_relaxed);

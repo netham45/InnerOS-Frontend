@@ -406,6 +406,14 @@ static void store_process(struct cpu_window *win, const struct kinfo_proc *p)
     process->count = 0;
     memcpy(process->name, p->ki_comm, sizeof(process->name));
 found:
+    if (process->count && process->samples[process->count - 1].tick == win->count - 1) {
+        ++win->dropped;
+        return;
+    }
+    if (process->count == PF_WINDOW_MS) {
+        ++win->dropped;
+        return;
+    }
     process->samples[process->count++] = (struct process_observation){
         .runtime_us = p->ki_runtime, .tick = win->count - 1,
         .threads = (uint32_t)p->ki_numthreads,
@@ -603,6 +611,7 @@ static int sample_plain_processes(struct cpu_window *win, pid_t self,
 {
     int own_error = ENOENT;
     int core_seen = 0;
+    unsigned sampled = 0;
     for (unsigned i = 0; i < *count; ++i) {
         int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pids[i] };
         size_t bytes = sizeof(records);
@@ -632,12 +641,11 @@ static int sample_plain_processes(struct cpu_window *win, pid_t self,
             pids[(*count)++] = *core;
         }
         store_process(win, p);
-        if (pids[i] == self)
-            own_error = 0;
+        ++sampled;
     }
-    if (!own_error && core_seen)
+    if (core_seen)
         win->core_pid = (uint32_t)*core;
-    return own_error;
+    return sampled ? 0 : own_error;
 }
 
 static int sample_snapshot(struct cpu_window *win, pid_t self)
@@ -698,13 +706,18 @@ static int sample_snapshot(struct cpu_window *win, pid_t self)
         /* The core's task snapshot supplies endpoint BSD PIDs even when
          * every global kern.proc enumeration is unavailable on the PS5. */
         uint16_t pid_slots[THREAD_SLOTS] = {0};
+        unsigned unique = 0;
         for (unsigned i = 0; i < count; ++i) {
-            uint32_t pid = (uint32_t)pids[i];
+            const uint32_t pid = (uint32_t)pids[i];
             unsigned slot = ((pid ^ (pid >> 11)) * UINT32_C(2654435761)) >> 21;
-            while (pid_slots[slot])
+            while (pid_slots[slot] && pids[pid_slots[slot] - 1] != pids[i])
                 slot = (slot + 1) & (THREAD_SLOTS - 1);
-            pid_slots[slot] = (uint16_t)(i + 1);
+            if (!pid_slots[slot]) {
+                pids[unique++] = pids[i];
+                pid_slots[slot] = (uint16_t)unique;
+            }
         }
+        count = unique;
         const struct lkl_snap_tasks *snap = &task_snapshot.hdr;
         for (unsigned i = 0; i < snap->count; ++i) {
             const pid_t pid = snap->entries[i].bsd_pid;
