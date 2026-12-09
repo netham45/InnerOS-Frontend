@@ -696,11 +696,22 @@ static void wait_until(uint64_t now, uint64_t deadline)
     struct timespec delay = { (time_t)(delay_ns / 1000000000), (long)(delay_ns % 1000000000) };
     while (nanosleep(&delay, &delay) != 0 && errno == EINTR)
         ;
+}
+
 
 static void *sample_worker(void *unused)
 {
     (void)unused;
     pthread_set_name_np(pthread_self(), "pf-hcpu");
+    struct sched_param requested = { .sched_priority = 760 }, actual;
+    int policy;
+    int rc = pthread_setschedparam(pthread_self(), SCHED_RR, &requested);
+    if (!rc)
+        rc = pthread_getschedparam(pthread_self(), &policy, &actual);
+    if (rc || policy != SCHED_RR || actual.sched_priority != 760) {
+        ps5log("pf sampler disabled reason=priority");
+        return NULL;
+    }
     const pid_t self = getpid();
     struct cpu_window *win = &cpu_bank;
     int capturing = 0;

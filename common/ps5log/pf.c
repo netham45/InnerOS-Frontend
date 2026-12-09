@@ -239,12 +239,6 @@ struct pf_dump {
     uint64_t base;
 };
 
-static int order_records(const void *lhs, const void *rhs)
-{
-    const uint64_t a = ((const struct pf_record *)lhs)->t0;
-    const uint64_t b = ((const struct pf_record *)rhs)->t0;
-    return (a > b) - (a < b);
-}
 
 static unsigned varint_bytes(uint64_t x)
 {
@@ -264,13 +258,39 @@ static void account_dropped(struct pf_stream *stream, uint32_t first, uint32_t e
         const uint32_t kind = stream->records[first].kind;
         if (kind <= PF_LAST_KIND)
             atomic_fetch_add_explicit(&stream->drop[kind], 1, memory_order_relaxed);
+        if ((first & 4095u) == 4095u)
+            sleep_ns(NS_PER_MS);
     }
 }
 
 static void partition_dump(struct pf_dump *dump, struct pf_stream *stream, uint32_t total, uint64_t t0)
 {
     const uint32_t n = total < PF_RECORDS ? total : PF_RECORDS;
-    qsort(stream->records, n, sizeof(stream->records[0]), order_records);
+    static struct pf_record scratch[PF_RECORDS];
+    struct pf_record *src = stream->records, *dst = scratch;
+    for (uint32_t width = 1; width < n; width *= 2) {
+        for (uint32_t first = 0; first < n; first += 2 * width) {
+            uint32_t mid = first + width < n ? first + width : n;
+            uint32_t end = first + 2 * width < n ? first + 2 * width : n;
+            uint32_t left = first, right = mid;
+            for (uint32_t i = first; i < end; ++i) {
+                dst[i] = right == end || (left < mid && src[left].t0 <= src[right].t0)
+                    ? src[left++] : src[right++];
+                if ((i & 4095u) == 4095u)
+                    sleep_ns(NS_PER_MS);
+            }
+        }
+        struct pf_record *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != stream->records) {
+        for (uint32_t i = 0; i < n; ++i) {
+            stream->records[i] = src[i];
+            if ((i & 4095u) == 4095u)
+                sleep_ns(NS_PER_MS);
+        }
+    }
     dump->lines = 0;
     dump->base = n ? stream->records[0].t0 : t0;
     unsigned used = 0;
@@ -290,6 +310,8 @@ static void partition_dump(struct pf_dump *dump, struct pf_stream *stream, uint3
         }
         used += len;
         prev = r->t0;
+        if ((at & 4095u) == 4095u)
+            sleep_ns(NS_PER_MS);
     }
     if (used)
         dump->end[dump->lines++] = at;
@@ -402,6 +424,7 @@ static void finish_dump(unsigned layer, const struct pf_window *win, struct pf_d
         dump->lines = packed_budget;
         if (!keep)
             dump->base = win->t0;
+        sleep_ns(NS_PER_MS);
     }
     if (dump->dropped)
         for (unsigned i = 0; i < sizeof(kind_ids) / sizeof(kind_ids[0]); ++i)
@@ -459,15 +482,15 @@ static void print_window(unsigned mask, const struct pf_window *win, struct pf_c
 static void *worker(void *unused)
 {
     (void)unused;
-    struct sched_param priority = { .sched_priority = 760 };
-    int policy, rc = pthread_setschedparam(pthread_self(), SCHED_RR, &priority);
-    if (rc)
-        ps5log("pf printer set RR/760 failed rc=%d", rc);
-    rc = pthread_getschedparam(pthread_self(), &policy, &priority);
-    if (rc)
-        ps5log("pf printer priority read failed rc=%d", rc);
-    else
-        ps5log("pf printer priority policy=%d value=%d", policy, priority.sched_priority);
+    struct sched_param requested = { .sched_priority = 760 }, actual;
+    int policy;
+    int rc = pthread_setschedparam(pthread_self(), SCHED_RR, &requested);
+    if (!rc)
+        rc = pthread_getschedparam(pthread_self(), &policy, &actual);
+    if (rc || policy != SCHED_RR || actual.sched_priority != 760) {
+        ps5log("pf printer disabled reason=priority");
+        return NULL;
+    }
     /* Like Venus ring timing, calibrate TSC deltas against elapsed host
      * monotonic time, not CPU core MHz. Refresh the offset between windows. */
     const struct pf_clock_pair start = clock_pair();
