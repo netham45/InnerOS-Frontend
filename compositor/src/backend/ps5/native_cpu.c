@@ -692,10 +692,10 @@ static void wait_until(uint64_t now, uint64_t deadline)
     const uint64_t deadline_ns = ps5pf_ns_from_tsc(deadline);
     const uint64_t ns = now_ns && deadline_ns > now_ns ? deadline_ns - now_ns :
         (deadline - now) * UINT64_C(1000000) / TICKS_PER_MS;
-    struct timespec delay = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
+    const uint64_t delay_ns = ns < 1000000 ? 1000000 : ns;
+    struct timespec delay = { (time_t)(delay_ns / 1000000000), (long)(delay_ns % 1000000000) };
     while (nanosleep(&delay, &delay) != 0 && errno == EINTR)
         ;
-}
 
 static void *sample_worker(void *unused)
 {
@@ -752,9 +752,10 @@ static void *sample_worker(void *unused)
             sample_hardware(win, ps5pf_ns_from_tsc(after));
             after = ps5pf_tsc();
         }
-        /* Absolute 1 ms cadence with no catch-up bursts on a late wakeup. */
+        /* A slow snapshot must never turn a missed absolute tick into an
+         * immediate retry at the observer's native priority. */
         const uint64_t next_tick = now - now % TICKS_PER_MS + TICKS_PER_MS;
-        wait_until(after, next_tick);
+        wait_until(after, after >= next_tick ? after + TICKS_PER_MS : next_tick);
     }
 }
 #endif

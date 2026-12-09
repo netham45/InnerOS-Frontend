@@ -141,7 +141,9 @@ static void sleep_ns(uint64_t ns)
 static void sleep_ticks(uint64_t ticks)
 {
     const uint64_t scale = atomic_load_explicit(&scale_q32, memory_order_relaxed);
-    sleep_ns(scaled_tick(ticks, scale) + 1);
+    const uint64_t delay = scaled_tick(ticks, scale);
+
+    sleep_ns(delay < NS_PER_MS ? NS_PER_MS : delay);
 }
 
 static void sleep_until_tsc(uint64_t deadline)
