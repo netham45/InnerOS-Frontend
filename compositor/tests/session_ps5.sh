@@ -1,26 +1,31 @@
 #!/bin/sh
 # Builds/runs PS5 session host tests against fake loader, direct memory and core.
-# The lkl-kernel inputs (ABI headers and ps5/app/*.c) and ml_lib.h
-# are staged into build/host/session-ps5-inputs first. The default loader header is the one staged for the PS5 session ELF by compositor/tools/stage-session.sh.
-# Env: LKL_TREE (default: sealed build/ps5/session-inputs); ML_LIB_DIR; PS5WL_ABI_DIR.
+# The core ABI and app recipe come from sealed session inputs when available;
+# without a session build, a sibling InnerOS-Kernel checkout can supply them.
+# Set LKL_TREE explicitly to override either source. The host loader is fake.
 # PS5WL_SESSION_CASE=both|donate|window|dmap|dmap12|adaptive|adaptive8|runtime|plain (default both).
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 IN=$ROOT/build/host/session-ps5-inputs
 if [ "${PS5WL_BUILD_ENV:-}" != 1 ]; then
-    ML=${ML_LIB_DIR:-$ROOT/build/ps5/session-inputs/loader/include}
-    # The sealed inputs the session ELF is built from (build/ps5/session-inputs:
-    # core ABI headers of the sealed blob + ps5/app sources), never the live
-    # lkl-kernel worktree, unless LKL_TREE explicitly selects it.
-    if [ -n "${LKL_TREE:-}" ]; then ABI=$LKL_TREE/core/include; APP=$LKL_TREE/ps5/app
-    else ABI=$ROOT/build/ps5/session-inputs/abi; APP=$ROOT/build/ps5/session-inputs/app; fi
+    # Prefer the sealed build inputs; a checkout can run host tests without
+    # building a PS5 session ELF (and its external payload SDK) first.
+    if [ -n "${LKL_TREE:-}" ]; then
+        ABI=$LKL_TREE/core/include; APP=$LKL_TREE/ps5/app
+    elif [ -f "$ROOT/build/ps5/session-inputs/abi/lkl_core_abi.h" ]; then
+        ABI=$ROOT/build/ps5/session-inputs/abi; APP=$ROOT/build/ps5/session-inputs/app
+    elif [ -f "$ROOT/../InnerOS-Kernel/core/include/lkl_core_abi.h" ]; then
+        ABI=$ROOT/../InnerOS-Kernel/core/include; APP=$ROOT/../InnerOS-Kernel/ps5/app
+    else
+        ABI=$ROOT/build/ps5/session-inputs/abi; APP=$ROOT/build/ps5/session-inputs/app
+    fi
     [ -z "${PS5WL_ABI_DIR:-}" ] || ABI=$PS5WL_ABI_DIR
     for f in "$ABI/lkl_core_abi.h" "$ABI/lkl_bridge_abi.h" "$APP/ps5wl_donate.c" "$APP/ps5wl_donate.h" \
-             "$APP/ps5wl_boot_core.c" "$ML/ml_lib.h"; do
-        [ -f "$f" ] || { echo "missing $f (run the session build first, or set LKL_TREE / ML_LIB_DIR)" >&2; exit 2; }
+             "$APP/ps5wl_boot_core.c"; do
+        [ -f "$f" ] || { echo "missing $f (run the session build first, or set LKL_TREE)" >&2; exit 2; }
     done
     rm -rf "$IN" && mkdir -p "$IN"
-    cp "$ABI"/*.h "$APP"/ps5wl_donate.[ch] "$APP"/ps5wl_boot_core.c "$ML/ml_lib.h" "$IN/"
+    cp "$ABI"/*.h "$APP"/ps5wl_donate.[ch] "$APP"/ps5wl_boot_core.c "$IN/"
     exec "$ROOT/env/run" "$0" "$@"
 fi
 B=$ROOT/build/host
