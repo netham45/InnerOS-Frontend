@@ -438,7 +438,7 @@ struct virgl_venus_alias {
 static pthread_mutex_t virgl_venus_alias_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct virgl_venus_alias *virgl_venus_aliases[256];
 
-struct virgl_resource {
+struct gpud_virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
     uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
 #if PS5WL_GPUD_LOG_FWD
@@ -476,7 +476,7 @@ struct virgl_resource {
     void *inplace_token;
     uint32_t inplace_total, inplace_received, inplace_owner;
     uint64_t inplace_bytes;
-    struct virgl_resource *inplace_next, *inplace_prev;
+    struct gpud_virgl_resource *inplace_next, *inplace_prev;
     bool inplace_linked;
     bool inplace_renderer_attached, inplace_orphaned;
 #endif
@@ -487,7 +487,7 @@ struct virgl_resource {
     uint64_t venus_size;
 };
 #if PS5WL_GPUD_LOG_FWD
-static void guest_res_account(const struct virgl_resource *r, bool add);
+static void guest_res_account(const struct gpud_virgl_resource *r, bool add);
 #endif
 
 /* A connection's reference to a resource; doubly linked and found by id through the connection's hash (virgl_owned), so UNREF and
@@ -496,7 +496,7 @@ struct virgl_ref {
     struct virgl_ref *next, *prev;
     struct virgl_ref *shared_next, **shared_link;
     bool may_have_bindings;
-    struct virgl_resource *resource;
+    struct gpud_virgl_resource *resource;
     struct client *binding_owner; /* non-NULL: prev/next are in resource->binding_refs */
 };
 #endif
@@ -874,7 +874,7 @@ static void *virgl_rammap_opaque;
 static uint64_t virgl_rammap_guest_bytes;
 static atomic_bool virgl_rammap_ready;
 static atomic_bool virgl_rammap_quiescing;
-static struct virgl_resource *virgl_inplace_head;
+static struct gpud_virgl_resource *virgl_inplace_head;
 static size_t virgl_inplace_partial_bytes;
 static unsigned virgl_rammap_inflight; /* admitted provider calls; HALT must drain them */
 static unsigned virgl_decodes_inflight; /* includes producer fence spans while the registry is lent */
@@ -2997,7 +2997,7 @@ static void virgl_venus_alias_put(struct virgl_venus_alias *alias)
 /* The allocation representing the generation can outlive its wire ID.
  * At that point only the native finalizer and detached attachment edges
  * can name it. The native object owns its own storage throughout. */
-static void virgl_generation_put(struct virgl_resource *res)
+static void virgl_generation_put(struct gpud_virgl_resource *res)
 {
     if (!res->binding_watched || atomic_fetch_sub(&res->binding_references, 1) == 1) {
         virgl_venus_alias_put(res->venus_import);
@@ -3007,12 +3007,12 @@ static void virgl_generation_put(struct virgl_resource *res)
 
 static void virgl_binding_released(void *opaque)
 {
-    struct virgl_resource *res = opaque;
+    struct gpud_virgl_resource *res = opaque;
     atomic_store(&res->binding_dead, true);
     virgl_generation_put(res);
 }
 
-static bool virgl_watch_binding(struct virgl_resource *res)
+static bool virgl_watch_binding(struct gpud_virgl_resource *res)
 {
     if ((res->external_alias && !res->venus_import) || res->blob_size ||
         res->backing_attached || res->backing_busy)
@@ -3036,7 +3036,7 @@ static void virgl_unlink_shared_ref(struct virgl_ref *ref)
 
 static void virgl_retain_binding_ref(struct client *c, struct virgl_ref *ref)
 {
-    struct virgl_resource *res = ref->resource;
+    struct gpud_virgl_resource *res = ref->resource;
     atomic_fetch_add(&res->binding_references, 1);
     ref->binding_owner = c;
     ref->prev = NULL;
@@ -3047,7 +3047,7 @@ static void virgl_retain_binding_ref(struct client *c, struct virgl_ref *ref)
 
 static void virgl_forget_binding_ref(struct virgl_ref *ref)
 {
-    struct virgl_resource *res = ref->resource;
+    struct gpud_virgl_resource *res = ref->resource;
     if (ref->prev) ref->prev->next = ref->next;
     else res->binding_refs = ref->next;
     if (ref->next) ref->next->prev = ref->prev;
@@ -3062,17 +3062,17 @@ static void virgl_drop_binding_ref(struct virgl_ref *ref)
     free(ref);
 }
 
-static struct client **virgl_access_owner(struct virgl_resource *res)
+static struct client **virgl_access_owner(struct gpud_virgl_resource *res)
 {
     return res->venus_import ? &res->venus_import->owner : &res->submit_owner;
 }
 
-static struct virgl_resource_waiter **virgl_access_waiters(struct virgl_resource *res)
+static struct virgl_resource_waiter **virgl_access_waiters(struct gpud_virgl_resource *res)
 {
     return res->venus_import ? &res->venus_import->waiters : &res->access_waiters;
 }
 
-static bool virgl_resource_in_native_use(struct virgl_resource *res)
+static bool virgl_resource_in_native_use(struct gpud_virgl_resource *res)
 {
     return *virgl_access_owner(res) || res->native_access;
 }
@@ -3080,11 +3080,11 @@ static bool virgl_resource_in_native_use(struct virgl_resource *res)
 /* A connection's owner lock keeps these references live while its thread
  * sleeps. Take the entire set before decode; never wait while holding part
  * of it. First sharing cannot change the set during a native span. */
-static struct virgl_resource *virgl_shared_blocker(struct client *c)
+static struct gpud_virgl_resource *virgl_shared_blocker(struct client *c)
 {
     for (struct virgl_ref *ref = c->virgl_shared_refs, *next; ref; ref = next) {
         next = ref->shared_next;
-        struct virgl_resource *res = ref->resource;
+        struct gpud_virgl_resource *res = ref->resource;
         if (ref->binding_owner && (atomic_load(&res->binding_dead) ||
             (res->references && !virgl_renderer_resource_may_have_bindings(res->id)))) {
             virgl_drop_binding_ref(ref);
@@ -3100,7 +3100,7 @@ static bool virgl_claim_shared(struct client *c, bool decode)
 {
     bool widen = !c->virgl_retained_bindings;
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
-        struct virgl_resource *res = ref->resource;
+        struct gpud_virgl_resource *res = ref->resource;
         *virgl_access_owner(res) = c;
         ref->may_have_bindings |= decode;
         widen &= (!res->external_alias || res->venus_import) && !res->blob_size &&
@@ -3113,7 +3113,7 @@ static bool virgl_claim_shared(struct client *c, bool decode)
 static void virgl_release_shared(struct client *c)
 {
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
-        struct virgl_resource *res = ref->resource;
+        struct gpud_virgl_resource *res = ref->resource;
         struct client **owner = virgl_access_owner(res);
         if (*owner) {
             *owner = NULL;
@@ -3122,7 +3122,7 @@ static void virgl_release_shared(struct client *c)
     }
 }
 
-static void virgl_wait_shared_use(struct virgl_resource *res, enum virgl_wait_lane lane)
+static void virgl_wait_shared_use(struct gpud_virgl_resource *res, enum virgl_wait_lane lane)
 {
     while (res && virgl_resource_in_native_use(res))
         virgl_wait_for_native_access(virgl_access_waiters(res), lane);
@@ -3173,7 +3173,7 @@ static void virgl_blocking_reacquire(void *cookie)
  * must observe a real native fence, not just the absence of guest waits. */
 static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int ndw)
 {
-    struct virgl_resource *blocker;
+    struct gpud_virgl_resource *blocker;
     while ((blocker = virgl_shared_blocker(c)))
         virgl_wait_for_native_access(virgl_access_waiters(blocker), VIRGL_GUEST);
 #ifdef PS5WL_GPUD_INPLACE
@@ -3453,7 +3453,7 @@ static bool virgl_initialize(void)
 
 #ifdef PS5WL_GPUD_INPLACE
 /* Unlink a tokened in-place resource from the registry and release its run table. */
-static void virgl_inplace_unlink(struct virgl_resource *resource)
+static void virgl_inplace_unlink(struct gpud_virgl_resource *resource)
 {
     if (resource->inplace_prev)
         resource->inplace_prev->inplace_next = resource->inplace_next;
@@ -3526,7 +3526,7 @@ static bool gpud_release_allowed(void)
 /* virgl_lock owns the published iov/list state, not the provider call.
  * The connection lease keeps the attachment alive while the provider
  * exclusively owns this resource's run array or token. */
-static void virgl_rammap_leave_renderer(struct virgl_resource *res)
+static void virgl_rammap_leave_renderer(struct gpud_virgl_resource *res)
 {
     assert(!res->backing_busy);
     res->backing_busy = true;
@@ -3534,7 +3534,7 @@ static void virgl_rammap_leave_renderer(struct virgl_resource *res)
     virgl_end();
 }
 
-static void virgl_rammap_reenter_renderer(struct virgl_resource *res)
+static void virgl_rammap_reenter_renderer(struct gpud_virgl_resource *res)
 {
     virgl_begin();
     virgl_rammap_inflight--;
@@ -3542,7 +3542,7 @@ static void virgl_rammap_reenter_renderer(struct virgl_resource *res)
     virgl_signal_native_waiters(&res->access_waiters);
 }
 #endif
-static int virgl_detach_backing(struct virgl_resource *resource, bool provider_lane)
+static int virgl_detach_backing(struct gpud_virgl_resource *resource, bool provider_lane)
 {
     (void)provider_lane;
     if (resource->backing_busy) return EBUSY;
@@ -3612,7 +3612,7 @@ static void virgl_orphan_reap_tick(void)
  * renderer iov and drop the RAMMAP token WITHOUT any ctl call (the adapter's
  * forget releases the token), then unlink exactly as virgl_detach_backing.
  * Returns 0, or EIO for a backing that has no RAMMAP token (kept, never freed). */
-static int virgl_forget_backing(struct virgl_resource *resource)
+static int virgl_forget_backing(struct gpud_virgl_resource *resource)
 {
     if (!resource->backing_attached) return 0;
     if (!resource->inplace_token) return EIO;
@@ -3640,7 +3640,7 @@ static struct virgl_ref *virgl_owned_ref(struct client *c, uint32_t id)
 {
     return c->virgl_owned ? util_hash_table_get(c->virgl_owned, virgl_key(id)) : NULL;
 }
-static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
+static struct gpud_virgl_resource *virgl_owned(struct client *c, uint32_t id)
 {
     struct virgl_ref *ref = virgl_owned_ref(c, id);
     return ref ? ref->resource : NULL;
@@ -3648,7 +3648,7 @@ static struct virgl_resource *virgl_owned(struct client *c, uint32_t id)
 #ifdef PS5WL_GPUD_INPLACE
 /* Called with virgl_lock. Partial chunks consume only bounded metadata, not
  * guest pages; the final chunk atomically maps every run and attaches vrend. */
-static void virgl_inplace_discard_partial(struct virgl_resource *res)
+static void virgl_inplace_discard_partial(struct gpud_virgl_resource *res)
 {
     if (!res->inplace_runs) return;
     virgl_inplace_partial_bytes -=
@@ -3659,7 +3659,7 @@ static void virgl_inplace_discard_partial(struct virgl_resource *res)
     if (!res->inplace_token) res->inplace_bytes = 0;
 }
 
-static void virgl_inplace_link(struct virgl_resource *res)
+static void virgl_inplace_link(struct gpud_virgl_resource *res)
 {
     res->inplace_prev = NULL;
     res->inplace_next = virgl_inplace_head;
@@ -3675,7 +3675,7 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
     struct ps5wl_attach_runs_req rq;
     if (!ps5wl_attach_runs_decode(p, n, VIRGL_INPLACE_MAX_RUNS, &rq)) return EINVAL;
     virgl_begin();
-    struct virgl_resource *res = virgl_owned(c, rq.id);
+    struct gpud_virgl_resource *res = virgl_owned(c, rq.id);
     virgl_wait_shared_use(res, VIRGL_CTX0);
     if (atomic_load(&virgl_rammap_quiescing) ||
         (res && (res->backing_busy || res->retiring ||
@@ -3781,7 +3781,7 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
 /* Last attachment and backing teardown are complete. Keep the public ID
  * reserved until this reference has left the renderer; a live binding
  * can independently keep its own native storage. */
-static void virgl_release_native_storage(struct client *c, struct virgl_resource *resource,
+static void virgl_release_native_storage(struct client *c, struct gpud_virgl_resource *resource,
                                          bool backing_released, bool private_idle)
 {
     struct virgl_renderer_detached_resource *native = NULL;
@@ -3828,7 +3828,7 @@ static void virgl_release_native_storage(struct client *c, struct virgl_resource
 static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
                           bool core_unmapped, bool closing, bool native_idle)
 {
-    struct virgl_resource *resource = ref->resource;
+    struct gpud_virgl_resource *resource = ref->resource;
     virgl_wait_shared_use(resource, VIRGL_CTX0);
     bool retain = false;
     if (ref->shared_link) {
@@ -3923,15 +3923,15 @@ static bool virgl_rammap_core_released(void)
         return false;
     }
     unsigned windows = 0;
-    for (struct virgl_resource *res = virgl_inplace_head; res; res = res->inplace_next) windows++;
+    for (struct gpud_virgl_resource *res = virgl_inplace_head; res; res = res->inplace_next) windows++;
     if (!announced) {
         announced = true;
         ps5log("gpud virgl RAMMAP DONE confirmed zero exports after QUERY ENXIO: forgetting %u windows", windows);
     }
     if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_force_ctx_0();
     unsigned retained = 0;
-    for (struct virgl_resource *res = virgl_inplace_head; res;) {
-        struct virgl_resource *next = res->inplace_next;
+    for (struct gpud_virgl_resource *res = virgl_inplace_head; res;) {
+        struct gpud_virgl_resource *next = res->inplace_next;
         if (virgl_forget_backing(res)) retained++;
         else if (res->inplace_orphaned) {
             atomic_fetch_sub(&virgl_orphans, 1);
@@ -4032,8 +4032,8 @@ static void virgl_rammap_quiesce_tick(void)
         return;
     }
     if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_renderer_force_ctx_0();
-    for (struct virgl_resource *res = virgl_inplace_head; res;) {
-        struct virgl_resource *next = res->inplace_next;
+    for (struct gpud_virgl_resource *res = virgl_inplace_head; res;) {
+        struct gpud_virgl_resource *next = res->inplace_next;
         if ((settled != GPUD_RETIRE_UNKNOWN || !res->unproved_writer) &&
             !virgl_detach_backing(res, false) && res->inplace_orphaned) {
             atomic_fetch_sub(&virgl_orphans, 1);
@@ -4066,7 +4066,7 @@ void ps5wl_gpud_test_quiesce_tick(void) { virgl_rammap_quiesce_tick(); }
 #endif
 /* An attachment cannot publish while a previously private generation
  * is in native use. Wake its waiters only when that exact use returns. */
-static void virgl_end_resource_access(struct virgl_resource *res)
+static void virgl_end_resource_access(struct gpud_virgl_resource *res)
 {
     res->native_access = false;
     virgl_signal_native_waiters(&res->access_waiters);
@@ -4080,7 +4080,7 @@ static void virgl_share_ref(struct client *c, struct virgl_ref *ref)
     c->virgl_shared_refs = ref;
 }
 
-static void virgl_make_shared(struct virgl_resource *res)
+static void virgl_make_shared(struct gpud_virgl_resource *res)
 {
     if (res->publicly_shared) return;
     if (res->private_owner) {
@@ -4093,7 +4093,7 @@ static void virgl_make_shared(struct virgl_resource *res)
     res->publicly_shared = true;
 }
 
-static int virgl_attach_ref(struct client *c, struct virgl_resource *resource)
+static int virgl_attach_ref(struct client *c, struct gpud_virgl_resource *resource)
 {
     if (resource->preparing || resource->retiring || resource->backing_busy ||
         virgl_resource_in_native_use(resource))
@@ -4175,7 +4175,7 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
     struct virgl_venus_alias *alias = NULL;
     if (virgl_owned(c, id))
         goto out;
-    struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
+    struct gpud_virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
     const uint64_t generation = res ? res->serial : 0;
     status = EINVAL;
     if (res && (!res->venus_import || res->venus_import->dev != st->st_dev ||
@@ -4260,7 +4260,7 @@ static uint32_t virgl_create_blob(struct client *c, const uint32_t *p, int *out_
     /* The bytes the guest maps ARE the GL buffer's storage (vrend pins them, GL_AMD_pinned_memory): one copy, no shadow, nothing
      * compared between a guest view and a GPU view. They are whole 16 KiB pages (the host pointer import alignment). */
     const size_t span = ((size_t)size + VIRGL_BLOB_GRANULE - 1) & ~(size_t)(VIRGL_BLOB_GRANULE - 1);
-    struct virgl_resource *res = calloc(1, sizeof(*res));
+    struct gpud_virgl_resource *res = calloc(1, sizeof(*res));
     if (!res) {
         sync_trace("gpud virgl blob reject ctx=%u id=%u size=%llu reason=resource-alloc errno=%d",
                    c->virgl_ctx, id, (unsigned long long)size, errno);
@@ -4393,7 +4393,7 @@ out:
  * dimensions until the next command. Layout does not need a current GL
  * context or a lock on a different connection's renderer work.
  * Inputs: id,level,x,y,z,width,height,depth,stride,layer_stride. */
-static void virgl_layout(const struct virgl_resource *res, const uint32_t *p, uint32_t *out)
+static void virgl_layout(const struct gpud_virgl_resource *res, const uint32_t *p, uint32_t *out)
 {
     out[0] = EINVAL;
     if (!res || p[1] > res->last_level || !p[5] || !p[6] || !p[7] ||
@@ -4469,12 +4469,12 @@ static uint64_t guest_res_live_bytes, guest_res_live_n, guest_res_created_n, gue
 static uint64_t guest_res_logged_step = UINT64_MAX;
 /* Live bytes by kind: 0 buffer, 1 texture (sampler only), 2 render target / depth, 3 staging buffer (virgl bind 0x80000). */
 static uint64_t guest_res_kind_bytes[4], guest_res_kind_n[4];
-static unsigned guest_res_kind(const struct virgl_resource *r)
+static unsigned guest_res_kind(const struct gpud_virgl_resource *r)
 {
     if (r->target == PIPE_BUFFER) return (r->bind & 0x80000u) ? 3 : 0;
     return (r->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) ? 2 : 1;
 }
-static uint64_t guest_res_bytes(const struct virgl_resource *r)
+static uint64_t guest_res_bytes(const struct gpud_virgl_resource *r)
 {
     if (r->format >= PIPE_FORMAT_COUNT) return 0;
     const enum pipe_format f = (enum pipe_format)r->format;
@@ -4493,7 +4493,7 @@ struct guest_res_groups { struct guest_res_group g[512]; unsigned n; };
 static enum pipe_error guest_res_group_add(void *key, void *value, void *data)
 {
     (void)key;
-    const struct virgl_resource *r = value;
+    const struct gpud_virgl_resource *r = value;
     struct guest_res_groups *gs = data;
     if (!r->guest_res_counted) return PIPE_OK;
     const unsigned k = guest_res_kind(r);
@@ -4536,7 +4536,7 @@ static void guest_res_dump(void)
                g->levels + 1, g->layers, g->bind);
     }
 }
-static void guest_res_account(const struct virgl_resource *r, bool add)
+static void guest_res_account(const struct gpud_virgl_resource *r, bool add)
 {
     const uint64_t b = guest_res_bytes(r);
     const unsigned k = guest_res_kind(r);
@@ -4597,7 +4597,7 @@ void gpud_resource_postmortem(const char *message)
         return;
     }
     const uint64_t now = now_ms();
-    struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
+    struct gpud_virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
     char holders[400] = "";
     size_t hn = 0;
     unsigned nh = 0;
@@ -4675,7 +4675,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         !p[4] || !p[5] || !p[6] || !p[7] ||
         (p[1] == 0 && p[4] > VIRGL_BACKING_RESOURCE_MAX))
         return EINVAL;
-    struct virgl_resource *res = calloc(1, sizeof(*res));
+    struct gpud_virgl_resource *res = calloc(1, sizeof(*res));
     if (!res) return ENOMEM;
     const struct virgl_renderer_resource_create_args args = {
         .handle = p[0], .target = p[1], .format = p[2], .bind = p[3],
@@ -4758,7 +4758,7 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
     /* These are weak renderer-table attachments: no GL bind or native
      * storage operation is needed to publish the connection's ref. */
     virgl_registry_lock();
-    struct virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
+    struct gpud_virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(id));
     const uint64_t generation = res ? res->serial : 0;
     while (res && res->serial == generation && !res->retiring) {
         struct client *owner = res->private_owner;
@@ -4823,7 +4823,7 @@ static uint32_t virgl_scanout_export(struct client *c, uint32_t id,
     if (!c->virgl_ctx || !id) return ENODEV;
     if (!scanout_mesa_release) return ENOTSUP;
     virgl_begin_guest(); /* registry/descriptor lookup needs no current GL context */
-    struct virgl_resource *res = virgl_owned(c, id);
+    struct gpud_virgl_resource *res = virgl_owned(c, id);
     virgl_wait_shared_use(res, VIRGL_GUEST);
     uint32_t status = 0;
     struct ps5wl_scanout_export *image = NULL;
@@ -5056,7 +5056,7 @@ static uint32_t virgl_attach_backing(struct client *c, uint32_t id, uint64_t siz
 {
     if (!c->virgl_ctx) return EINVAL;
     virgl_begin();
-    struct virgl_resource *res = virgl_owned(c, id);
+    struct gpud_virgl_resource *res = virgl_owned(c, id);
     virgl_wait_shared_use(res, VIRGL_CTX0);
     const char *stage = "ok";
     int os_errno = 0;
@@ -5111,7 +5111,7 @@ static uint32_t virgl_detach_owned_backing(struct client *c, uint32_t id)
 {
     if (!c->virgl_ctx) return EINVAL;
     virgl_begin();
-    struct virgl_resource *res = virgl_owned(c, id);
+    struct gpud_virgl_resource *res = virgl_owned(c, id);
     virgl_wait_shared_use(res, VIRGL_CTX0);
     uint32_t rc = !res ? ENOENT : !res->backing_attached ? EINVAL : 0;
     if (!rc) rc = virgl_detach_backing(res, false);
@@ -5127,7 +5127,7 @@ static uint32_t virgl_staging_push(struct client *c, const uint32_t *p)
     const uint64_t offset = u64(p + 1);
     const uint32_t bytes = p[3];
     virgl_begin();
-    struct virgl_resource *res = virgl_owned(c, p[0]);
+    struct gpud_virgl_resource *res = virgl_owned(c, p[0]);
     virgl_wait_shared_use(res, VIRGL_CTX0);
     uint32_t rc = !res || !res->backing_attached ? ENOENT :
                   offset > res->staging.iov_len ||
@@ -5149,7 +5149,7 @@ int gpud_vtest_replay_staging_write(uint32_t id, uint64_t offset,
 {
     if (!id || !length || !bytes) return -EINVAL;
     virgl_begin();
-    struct virgl_resource *res = virgl_resources ?
+    struct gpud_virgl_resource *res = virgl_resources ?
         util_hash_table_get(virgl_resources, virgl_key(id)) : NULL;
     const uint64_t generation = res ? res->serial : 0;
     while (res && res->serial == generation && virgl_resource_in_native_use(res)) {
@@ -5172,7 +5172,7 @@ static uint32_t virgl_staging_release_locked(struct client *c, uint32_t id,
                                              uint64_t offset, uint64_t bytes)
 {
     if (!c->virgl_ctx) return EINVAL;
-    struct virgl_resource *res = virgl_owned(c, id);
+    struct gpud_virgl_resource *res = virgl_owned(c, id);
     virgl_wait_shared_use(res, VIRGL_CTX0);
     if (!res || !res->backing_attached || res->venus_import || res->blob_size)
         return ENOENT;
@@ -5218,7 +5218,7 @@ static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p
     uint8_t *copy = NULL;
     size_t scratch = bytes;
     virgl_begin();
-    struct virgl_resource *res = virgl_owned(c, p[0]);
+    struct gpud_virgl_resource *res = virgl_owned(c, p[0]);
     virgl_wait_shared_use(res, VIRGL_CTX0);
     uint32_t rc = !res || !res->backing_attached ? ENOENT :
                   bytes > VIRGL_STAGING_MAX || offset > res->staging.iov_len ||
@@ -5302,7 +5302,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
         .x = p[4], .y = p[5], .z = p[6], .w = p[7], .h = p[8], .d = p[9],
     };
     virgl_begin_guest();
-    struct virgl_resource *res = virgl_owned(c, p[0]);
+    struct gpud_virgl_resource *res = virgl_owned(c, p[0]);
     virgl_wait_shared_use(res, VIRGL_GUEST);
     virgl_layout(res, layout, size);
     bool ok = !size[0] && bytes == size[1];
@@ -5910,7 +5910,7 @@ static bool virgl_writer_pending(const struct client *c)
 
 /* Registry order pins both projected and inherited owners until they
  * drop their generation references at context teardown. */
-static uint32_t virgl_backing_ready(const struct client *owner, const struct virgl_resource *r)
+static uint32_t virgl_backing_ready(const struct client *owner, const struct gpud_virgl_resource *r)
 {
     struct client *producer = NULL;
     for (const struct virgl_ref *ref = r->binding_refs; ref; ref = ref->next) {
@@ -5948,7 +5948,7 @@ static uint32_t virgl_backing_ready(const struct client *owner, const struct vir
 
 static uint32_t virgl_retire_ref(struct client *c, struct virgl_ref *ref, bool storage)
 {
-    struct virgl_resource *r = ref->resource;
+    struct gpud_virgl_resource *r = ref->resource;
     if (virgl_resource_in_native_use(r) || r->backing_busy ||
         (storage && r->scanout_exports_inflight))
         return VR_PROOF_PENDING;
@@ -6011,7 +6011,7 @@ static uint32_t virgl_retire_step(struct client *c)
     struct virgl_ref *ref = virgl_owned_ref(c, c->virgl_retire.id);
     if (!ref || (c->virgl_retire.serial && c->virgl_retire.serial != ref->resource->serial))
         return VR_PROOF_REFUSED;
-    struct virgl_resource *r = ref->resource;
+    struct gpud_virgl_resource *r = ref->resource;
     c->virgl_retire.serial = r->serial;
     if (kind == VR_PROOF_REF)
         return r->references > 1 ? virgl_retire_ref(c, ref, false) : VR_PROOF_REFUSED;
