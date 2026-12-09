@@ -114,9 +114,6 @@ endif
 if get_option('log_fwd')
   add_project_arguments('-DPS5WL_GPUD_LOG_FWD=1', language: 'c')
 endif
-if get_option('no_unlocked_compile')
-  add_project_arguments('-DPS5WL_GPUD_UNLOCKED_COMPILE=0', language: 'c')
-endif
 if get_option('phase_hist')
   add_project_arguments('-DPS5WL_GPUD_PHASE_HIST=1', '-DPS5WL_GPUD_SLOW_REQUEST=1', language: 'c')
 endif

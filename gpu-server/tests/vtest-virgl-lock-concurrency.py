@@ -13,7 +13,8 @@ A native-ready fence without queries can publish during held resource work.
 Only the reserved generation waits during native resource preparation.
 An unrelated framebuffer clear and readback pass a held GLSL translation.
 Independent drawing also passes readback; attach of that backing waits.
-The first deferred fence also survives a second context arriving during dispatch.
+The first deferred fence also survives a second context being prepared while
+the owner holds the registry, then publication flushes the deferred prefix.
 Fence-only batches with no decoded commands must still retire.
 Two contexts with disjoint shared bindings can render concurrently; an
 attachment to the dispatch buffer waits for its owning submit.
@@ -385,7 +386,7 @@ def check_foreign_proof_fence(path, log, server, other):
 
 
 def check_first_context_transition(path, log, server):
-    with context(path, 'slow-native-dispatch-transition') as first:
+    with context(path, 'slow-deferred-fence-transition') as first:
         words = compute_store_words(first, 8999)
         points = []
         for _ in range(2):
@@ -395,21 +396,22 @@ def check_first_context_transition(path, log, server):
         point0 = 18 + len(words)
         with os.fdopen(timeline_wait_fd(first, points[0]), 'rb', buffering=0) as older, \
              os.fdopen(timeline_wait_fd(first, points[1]), 'rb', buffering=0) as newer:
-            # The first NOP fence defers because there is just one context;
-            # the second batch is in a native dispatch when a peer joins.
+            # The first NOP fence defers while this is the sole context.
+            # A new context prepares independently but cannot publish until
+            # the owner releases the registry; publication flushes that prefix.
             send(first, 24, [2, 1, 17, 1, point0, 1, 0, 0, 0,
                              1, 18, len(words), point0 + 3, 1, 0, 0, 0,
                              0, *words, points[0], 1, 0, points[1], 1, 0])
-            wait_for_marker(log, server, 'synthetic guest slow-native-dispatch-transition begin')
+            wait_for_marker(log, server, 'synthetic guest deferred first fence publication begin')
             with context(path, 'first-peer', await_create=False) as peer:
                 if select.select([peer, older, newer], [], [], .2)[0]:
-                    raise RuntimeError('foreign context bound the active EGL dispatch owner')
+                    raise RuntimeError('foreign context published while the first owner held the registry')
                 receive(peer, 10, 0)
                 if not select.select([newer], [], [], 4)[0] or newer.read(1) != b'\x01':
                     raise RuntimeError('a fence did not survive second-context publication')
                 if not select.select([older], [], [], 0)[0] or older.read(1) != b'\x01':
                     raise RuntimeError('deferred predecessor fence did not retire')
-    print('PASS second-context publication did not bind an active deferred-fence owner')
+    print('PASS second-context publication flushed the deferred fence after the owner released the registry')
 
 
 def check_subcontext_lane(path, log, server, other):
@@ -870,6 +872,8 @@ def main(executable):
         env = dict(os.environ)
         env['PS5WL_GPUD_TEST_VIRGL'] = '1'
         env['GALLIUM_DRIVER'] = 'zink'
+        # Release virglrenderer suppresses warning-level synthetic test markers.
+        env['VIRGL_LOG_LEVEL'] = 'warning'
         # Only this native stand-in runs LVP; Mesa Zink excludes CPU Vulkan
         # devices unless the host test explicitly opts into software rendering.
         env['LIBGL_ALWAYS_SOFTWARE'] = 'true'

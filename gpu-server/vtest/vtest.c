@@ -148,11 +148,6 @@ static void ps5log(const char *fmt, ...)
 #ifndef PS5WL_GPUD_VTEST_TRACE
 #define PS5WL_GPUD_VTEST_TRACE 0
 #endif
-/* vrend compiles and links GLSL with virgl_lock released (patch 0056): one big compile no longer stalls every other client. Off only
- * for the before/after host measurement (-Dno_unlocked_compile=true). */
-#ifndef PS5WL_GPUD_UNLOCKED_COMPILE
-#define PS5WL_GPUD_UNLOCKED_COMPILE 1
-#endif
 /* PS5 production trace; native tests may opt in without enabling the watchdog. */
 #ifndef PS5WL_GPUD_SLOW_REQUEST
 #ifdef PS5WL_PS5
@@ -3128,12 +3123,26 @@ static void virgl_wait_shared_use(struct gpud_virgl_resource *res, enum virgl_wa
         virgl_wait_for_native_access(virgl_access_waiters(res), lane);
 }
 
-#if PS5WL_GPUD_UNLOCKED_COMPILE
 /* A context owner arms this thread only for renderer spans it may lend.
  * The release hook leaves its EGL context current and the registry lease
  * is taken back before the caller resumes registry work. */
 static _Thread_local bool virgl_unlock_armed;
 static _Thread_local bool virgl_submit_widen;
+#if PS5WL_GPUD_SLOW_REQUEST
+/* The vrend release hook is on the submit's own thread. Reset before each
+ * decoder call; no cross-context atomics or lock needed for these counters. */
+static _Thread_local unsigned virgl_submit_lock_lends;
+static _Thread_local unsigned virgl_submit_lock_refusals;
+static _Thread_local unsigned virgl_submit_claimed_shared;
+static _Thread_local bool virgl_submit_was_wide;
+static _Thread_local bool virgl_submit_may_lend;
+#if defined(PS5WL_PS5)
+/* Mesa's util cache is linked separately into libgallium (Zink) and RADV. */
+static void (*zink_cache_profile)(uint64_t out[6]);
+static void (*radv_cache_profile)(uint64_t out[5]);
+static _Thread_local uint64_t zink_cache_before[6], radv_cache_before[5];
+#endif
+#endif
 
 /* The shared access set remains reserved through decoder epilogue. */
 static bool virgl_allow_reserved_native(void)
@@ -3143,7 +3152,15 @@ static bool virgl_allow_reserved_native(void)
 static int virgl_blocking_release(void *cookie)
 {
     (void)cookie;
-    if (!virgl_unlock_armed) return 0;
+    if (!virgl_unlock_armed) {
+#if PS5WL_GPUD_SLOW_REQUEST
+        if (virgl_submit_may_lend) virgl_submit_lock_refusals++;
+#endif
+        return 0;
+    }
+#if PS5WL_GPUD_SLOW_REQUEST
+    if (virgl_submit_may_lend) virgl_submit_lock_lends++;
+#endif
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
@@ -3168,7 +3185,6 @@ static void virgl_blocking_reacquire(void *cookie)
     virgl_lock_held++;
 #endif
 }
-#endif
 /* Track work even in a stream without guest sync points. The lifetime path
  * must observe a real native fence, not just the absence of guest waits. */
 static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int ndw)
@@ -3182,16 +3198,21 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
 #endif
     c->virgl_submitting = c->virgl_native_dirty = true;
     const bool widen = virgl_claim_shared(c, true);
-#if PS5WL_GPUD_UNLOCKED_COMPILE
+#if PS5WL_GPUD_SLOW_REQUEST
+    virgl_submit_lock_lends = virgl_submit_lock_refusals = 0;
+    virgl_submit_was_wide = widen;
+    virgl_submit_claimed_shared = 0;
+    for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next)
+        virgl_submit_claimed_shared++;
+    virgl_submit_may_lend = true;
+#endif
     virgl_unlock_armed = true;
     virgl_submit_widen = widen;
-#else
-    (void)widen;
-#endif
     const int rc = virgl_renderer_submit_cmd(buffer, c->virgl_ctx, ndw);
-#if PS5WL_GPUD_UNLOCKED_COMPILE
     virgl_unlock_armed = false;
     virgl_submit_widen = false;
+#if PS5WL_GPUD_SLOW_REQUEST
+    virgl_submit_may_lend = false;
 #endif
     c->virgl_submitting = false;
     virgl_release_shared(c);
@@ -3206,7 +3227,6 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
  * owned. The deferred prefix still has its own visibility boundary. */
 static int virgl_issue_owner_fence(struct client *c, uint64_t fence)
 {
-#if PS5WL_GPUD_UNLOCKED_COMPILE
     if (!atomic_load(&c->deferred_fence) && !virgl_shared_blocker(c)
 #ifdef PS5WL_GPUD_INPLACE
         && !atomic_load(&virgl_rammap_quiescing)
@@ -3232,7 +3252,6 @@ static int virgl_issue_owner_fence(struct client *c, uint64_t fence)
 #endif
         return rc;
     }
-#endif
     return virgl_renderer_context_create_fence(c->virgl_ctx, 0, 0, fence);
 }
 
@@ -3241,14 +3260,10 @@ static int virgl_issue_owner_fence(struct client *c, uint64_t fence)
 static void virgl_destroy_guest_context(struct client *c)
 {
     c->virgl_submitting = true;
-#if PS5WL_GPUD_UNLOCKED_COMPILE
     virgl_unlock_armed = true;
-#endif
     virgl_renderer_context_destroy(c->virgl_ctx);
     while (c->virgl_shared_refs) virgl_drop_binding_ref(c->virgl_shared_refs);
-#if PS5WL_GPUD_UNLOCKED_COMPILE
     virgl_unlock_armed = false;
-#endif
     c->virgl_submitting = false;
     virgl_contexts_destroyed++;
 }
@@ -3396,6 +3411,21 @@ static bool virgl_initialize(void)
                     vrend_renderer_set_venus_wait(virgl_venus_wait_producer);
                     vrend_renderer_set_venus_release(venus_alias_gate_release);
 #endif
+#if PS5WL_GPUD_SLOW_REQUEST && defined(PS5WL_PS5)
+                    zink_cache_profile = dlsym(RTLD_DEFAULT, "ps5wl_zink_cache_profile");
+                    radv_cache_profile = dlsym(RTLD_DEFAULT, "ps5wl_radv_cache_profile");
+                    if (zink_cache_profile) {
+                        uint64_t snapshot[6];
+                        zink_cache_profile(snapshot);
+                        ps5log("gpud native Zink disk cache screen_ready=%u optimal_keys=%u gpl=%u shader_object=%u",
+                               !!(snapshot[5] & 1), !!(snapshot[5] & 2),
+                               !!(snapshot[5] & 4), !!(snapshot[5] & 8));
+                    } else {
+                        ps5log("gpud native Zink disk cache profile unavailable");
+                    }
+                    if (!radv_cache_profile)
+                        ps5log("gpud native RADV disk cache profile unavailable");
+#endif
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
                     radv_profile_submit = dlsym(RTLD_DEFAULT, "ps5wl_radv_pipeline_profile");
                     if (!radv_profile_submit)
@@ -3415,10 +3445,8 @@ static bool virgl_initialize(void)
 #if PS5WL_GPUD_SLOW_REQUEST
                     virgl_renderer_submit_stats_enable(PS5WL_GPUD_DRAW_SECTIONS ? 2 : 1);   /* what a long SUBMIT_CMD2 spent its time on (slow_submit_detail); 2: + per-section draw split */
 #endif
-#if PS5WL_GPUD_UNLOCKED_COMPILE
                     virgl_renderer_set_blocking_hooks(virgl_blocking_release, virgl_blocking_reacquire, NULL);
                     virgl_renderer_set_exclusive_native_hook(virgl_allow_reserved_native);
-#endif
 #if PS5WL_GPUD_LOG_FWD
                     /* what the live GPU clock does (counter bits, GL_TIMESTAMP, glQueryCounter) */
                     struct gpud_ts_result ts_probe;
@@ -5313,7 +5341,6 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
 #endif
     if (ok) {
         c->virgl_native_dirty = true;
-#if PS5WL_GPUD_UNLOCKED_COMPILE
         /* Transfers have one explicit operand. The connection's attachment
          * pins its generation until that native use returns. */
         const bool lend = !res->external_alias && !res->retained_bindings &&
@@ -5324,18 +5351,15 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
             c->virgl_submitting = true;
             virgl_unlock_armed = true;
         }
-#endif
         int rc = cmd == VCMD_TRANSFER_GET ?
             virgl_renderer_transfer_read_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1) :
             virgl_renderer_transfer_write_iov(p[0], c->virgl_ctx, p[1], p[2], p[3], &box, 0, &iov, 1);
-#if PS5WL_GPUD_UNLOCKED_COMPILE
         if (lend) {
             virgl_unlock_armed = false;
             c->virgl_submitting = false;
             virgl_signal_native_waiters(&c->virgl_submit_waiters);
             virgl_end_resource_access(res);
         }
-#endif
         ok = rc == 0;
 #if PS5WL_GPUD_LOG_FWD
         if (!ok) TRANSFER_NOTE("vrend refused the transfer (context in error / no iov / bad box)", size[0], size[1], rc);
@@ -5457,13 +5481,9 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry)
          * owns a native query span. Query bytes are copied after reacquire. */
         c->virgl_submitting = true;
         virgl_claim_shared(c, false);
-#if PS5WL_GPUD_UNLOCKED_COMPILE
         virgl_unlock_armed = true;
-#endif
         *retry = virgl_renderer_poll_context_query_fences(c->virgl_ctx);
-#if PS5WL_GPUD_UNLOCKED_COMPILE
         virgl_unlock_armed = false;
-#endif
         c->virgl_submitting = false;
         virgl_release_shared(c);
         virgl_signal_native_waiters(&c->virgl_submit_waiters);
@@ -5540,13 +5560,37 @@ static void slow_submit_detail(const struct client *c, uint32_t words, uint64_t 
     atomic_fetch_add_explicit(&ph_gl_link_ns, st.link_ns, memory_order_relaxed);
 #endif
     if (wall_ns < 250000000ull) return;
-    ps5log("gpud vtest slow-submit ctx=%u words=%u wall_ms=%llu shaders=%llu/%llu ms links=%llu/%llu ms draws=%llu/%llu ms slow_draws(>=1ms)=%llu/%llu ms max_draw_ms=%llu",
+    /* Mesa counts are process-wide snapshots, not attributable to this
+     * context: other Zink/RADV workers may complete writes concurrently. */
+    uint64_t zink_delta[5] = {0}, radv_delta[5] = {0};
+#if defined(PS5WL_PS5)
+    if (zink_cache_profile) {
+        uint64_t now[6];
+        zink_cache_profile(now);
+        for (unsigned i = 0; i < 5; i++) zink_delta[i] = now[i] - zink_cache_before[i];
+    }
+    if (radv_cache_profile) {
+        uint64_t now[5];
+        radv_cache_profile(now);
+        for (unsigned i = 0; i < 5; i++) radv_delta[i] = now[i] - radv_cache_before[i];
+    }
+#endif
+    ps5log("gpud vtest slow-submit ctx=%u words=%u wall_ms=%llu shaders=%llu/%llu ms links=%llu/%llu ms draws=%llu/%llu ms slow_draws(>=1ms)=%llu/%llu ms max_draw_ms=%llu lock_lends=%u lock_refusals=%u shared_claims=%u wide=%u binary_hit=%llu binary_miss=%llu binary_save=%llu zink_cache_hit/miss/queued/write/fail=%llu/%llu/%llu/%llu/%llu radv_cache_hit/miss/queued/write/fail=%llu/%llu/%llu/%llu/%llu",
            c->ctx, words, (unsigned long long)(wall_ns / 1000000u),
            (unsigned long long)st.shader_n, (unsigned long long)(st.shader_ns / 1000000u),
            (unsigned long long)st.link_n, (unsigned long long)(st.link_ns / 1000000u),
            (unsigned long long)st.draw_n, (unsigned long long)(st.draw_ns / 1000000u),
            (unsigned long long)st.slow_draw_n, (unsigned long long)(st.slow_draw_ns / 1000000u),
-           (unsigned long long)(st.max_draw_ns / 1000000u));
+           (unsigned long long)(st.max_draw_ns / 1000000u),
+           virgl_submit_lock_lends, virgl_submit_lock_refusals,
+           virgl_submit_claimed_shared, (unsigned)virgl_submit_was_wide,
+           (unsigned long long)st.binary_hit_n, (unsigned long long)st.binary_miss_n,
+           (unsigned long long)st.binary_save_n,
+           (unsigned long long)zink_delta[0], (unsigned long long)zink_delta[1],
+           (unsigned long long)zink_delta[2], (unsigned long long)zink_delta[3],
+           (unsigned long long)zink_delta[4], (unsigned long long)radv_delta[0],
+           (unsigned long long)radv_delta[1], (unsigned long long)radv_delta[2],
+           (unsigned long long)radv_delta[3], (unsigned long long)radv_delta[4]);
 }
 #endif
 static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
@@ -5585,6 +5629,10 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_SLOW_REQUEST
         struct virgl_submit_stats stats_before;
         virgl_renderer_submit_stats_take(&stats_before);     /* counters of earlier calls on this thread are not this submit's */
+#if defined(PS5WL_PS5)
+        if (zink_cache_profile) zink_cache_profile(zink_cache_before);
+        if (radv_cache_profile) radv_cache_profile(radv_cache_before);
+#endif
         const uint64_t submit_t0 = slow_now_ns();
 #endif
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
@@ -5689,6 +5737,12 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                 const bool sole_context = virgl_contexts_created - virgl_contexts_destroyed == 1;
                 if ((i + 1 < p[0] || c->defer_next) && sole_context) {
                     atomic_store(&c->deferred_fence, pending->fence);
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+                    if (!strcmp(c->name, "slow-deferred-fence-transition")) {
+                        gpud_note("synthetic guest deferred first fence publication begin");
+                        usleep(2000000);
+                    }
+#endif
                     ok = true;
 #if PS5WL_GPUD_PHASE_HIST
                     atomic_fetch_add_explicit(&ph_fence_deferred, 1, memory_order_relaxed);

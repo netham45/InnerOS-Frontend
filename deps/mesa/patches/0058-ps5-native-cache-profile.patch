@@ -1,0 +1,155 @@
+From: ps5wl contributors
+Subject: [PATCH] PS5: expose actual Zink and RADV disk cache activity to gpud
+
+These relaxed counters do not enable Mesa's shutdown-only cache statistics
+option. Keep each DSO's counters independent: Zink and RADV link separate
+copies of util's disk-cache implementation. The getter never dereferences a
+cache whose owner might have been destroyed.
+
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -80,3 +80,8 @@
+ struct disk_cache;
+ 
++#ifdef PS5WL_PS5_SCANOUT
++/* hits, misses, queued puts, completed writes, failed puts or writes */
++__attribute__((visibility("hidden"))) void ps5wl_mesa_disk_cache_profile(uint64_t out[5]);
++#endif
++
+ #ifdef HAVE_DLADDR
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -51,4 +51,22 @@
+ #include "disk_cache.h"
+ #include "disk_cache_os.h"
+ 
++#ifdef PS5WL_PS5_SCANOUT
++static struct {
++   uint64_t hits, misses, queued, writes, failures;
++} ps5wl_profile;
++
++void ps5wl_mesa_disk_cache_profile(uint64_t out[5])
++{
++   out[0] = __atomic_load_n(&ps5wl_profile.hits, __ATOMIC_RELAXED);
++   out[1] = __atomic_load_n(&ps5wl_profile.misses, __ATOMIC_RELAXED);
++   out[2] = __atomic_load_n(&ps5wl_profile.queued, __ATOMIC_RELAXED);
++   out[3] = __atomic_load_n(&ps5wl_profile.writes, __ATOMIC_RELAXED);
++   out[4] = __atomic_load_n(&ps5wl_profile.failures, __ATOMIC_RELAXED);
++}
++#define PROFILE_INC(name) __atomic_fetch_add(&ps5wl_profile.name, 1, __ATOMIC_RELAXED)
++#else
++#define PROFILE_INC(name) ((void)0)
++#endif
++
+ /* The cache version should be bumped whenever a change is made to the
+@@ -468,7 +486,15 @@
+    } else if (dc_job->cache->type == DISK_CACHE_SINGLE_FILE) {
+-      if (!disk_cache_write_item_to_disk_foz(dc_job))
++      if (!disk_cache_write_item_to_disk_foz(dc_job)) {
+          __atomic_fetch_add(&dc_job->cache->write_drops, 1, __ATOMIC_RELAXED);
++         PROFILE_INC(failures);
++      } else {
++         PROFILE_INC(writes);
++      }
+    } else if (dc_job->cache->type == DISK_CACHE_DATABASE) {
+-      if (!disk_cache_db_write_item_to_disk(dc_job))
++      if (!disk_cache_db_write_item_to_disk(dc_job)) {
+          __atomic_fetch_add(&dc_job->cache->write_drops, 1, __ATOMIC_RELAXED);
++         PROFILE_INC(failures);
++      } else {
++         PROFILE_INC(writes);
++      }
+    } else if (dc_job->cache->type == DISK_CACHE_MULTI_FILE) {
+@@ -627,5 +653,6 @@
+ {
+    if (!util_queue_is_initialized(&cache->cache_queue)) {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
++      PROFILE_INC(failures);
+       return;
+    }
+@@ -635,7 +662,9 @@
+ 
+    if (dc_job) {
+       cache_append_put_job(cache, dc_job);
++      PROFILE_INC(queued);
+    } else {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
++      PROFILE_INC(failures);
+    }
+ }
+@@ -649,4 +678,5 @@
+    if (!util_queue_is_initialized(&cache->cache_queue)) {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
++      PROFILE_INC(failures);
+       free(data);
+       return;
+@@ -656,7 +686,9 @@
+ 
+    if (dc_job) {
+       cache_append_put_job(cache, dc_job);
++      PROFILE_INC(queued);
+    } else {
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
++      PROFILE_INC(failures);
+       free(data);
+    }
+@@ -688,4 +720,9 @@
+       }
+    }
+ 
++   if (buf)
++      PROFILE_INC(hits);
++   else
++      PROFILE_INC(misses);
++
+    if (unlikely(cache->stats.enabled)) {
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3327,5 +3327,18 @@
+    return screen->disk_cache;
+ }
+ 
++#ifdef PS5WL_PS5_SCANOUT
++/* The process may have many contexts and screens. Cache counters aggregate
++ * in libgallium; features describe the last successfully initialized screen. */
++static unsigned ps5wl_zink_screen_features;
++
++__attribute__((visibility("default"))) void
++ps5wl_zink_cache_profile(uint64_t out[6])
++{
++   ps5wl_mesa_disk_cache_profile(out);
++   out[5] = __atomic_load_n(&ps5wl_zink_screen_features, __ATOMIC_RELAXED);
++}
++#endif
++
+ VkSemaphore
+ zink_create_semaphore(struct zink_screen *screen)
+@@ -3889,3 +3902,11 @@
+    simple_mtx_unlock(screen->queue_lock);
+ 
++#ifdef PS5WL_PS5_SCANOUT
++   __atomic_store_n(&ps5wl_zink_screen_features,
++                    (screen->disk_cache ? 1u : 0u) |
++                    (screen->optimal_keys ? 2u : 0u) |
++                    (screen->info.have_EXT_graphics_pipeline_library ? 4u : 0u) |
++                    (screen->info.have_EXT_shader_object ? 8u : 0u),
++                    __ATOMIC_RELAXED);
++#endif
+    return screen;
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2600,5 +2600,14 @@
+    return true;
+ }
+ 
++#ifdef PS5WL_PS5_SCANOUT
++/* In RADV's own DSO, these counters are independent of Zink's copy. */
++__attribute__((visibility("default"))) void
++ps5wl_radv_cache_profile(uint64_t out[5])
++{
++   ps5wl_mesa_disk_cache_profile(out);
++}
++#endif
++
+ static VkResult
+ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm_device,

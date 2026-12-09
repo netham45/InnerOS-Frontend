@@ -164,8 +164,8 @@
 +         const struct vrend_binary_header hdr = { { key[0], key[1] }, format, written };
 +         bool ok = write(fd, &hdr, sizeof(hdr)) == sizeof(hdr) &&
 +                   write(fd, binary, written) == written;
-+         if (close(fd) == 0 && ok)
-+            rename(tmp, path);
++         if (close(fd) == 0 && ok && rename(tmp, path) == 0)
++            vrend_stats.binary_save_n++;
 +         unlink(tmp);
 +      }
 +   }
@@ -174,8 +174,7 @@
 +
 +#endif
  static bool vrend_link(GLuint id)
-@@ -2383,7 +2548,25 @@
-       if (tcs) link_success &= vrend_link_stage(tcs);
+@@ -2383,6 +2548,28 @@
        if (tes) link_success &= vrend_link_stage(tes);
     } else { /* non-separable programs */
 -      link_success = vrend_link(prog_id);
@@ -185,6 +184,10 @@
 +      if (vrend_binary_dir[0]) {
 +         vrend_binary_key(key, vs, fs, gs, tcs, tes, sprog->dual_src_linked);
 +         link_success = vrend_binary_load(prog_id, key);
++         if (link_success)
++            vrend_stats.binary_hit_n++;
++         else
++            vrend_stats.binary_miss_n++;
 +      } else {
 +         link_success = false;
 +      }

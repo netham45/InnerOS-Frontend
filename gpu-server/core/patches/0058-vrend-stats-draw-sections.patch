@@ -78,12 +78,13 @@
  
 --- a/src/virglrenderer.h	2026-11-23 13:31:43.335498479 -0700
 +++ b/src/virglrenderer.h	2026-11-23 13:31:43.357098481 -0700
-@@ -427,7 +427,7 @@
+@@ -427,7 +427,8 @@
  /* ps5wl: what one thread's vrend calls spent time on since the last take (default off): shader compiles, program links, draws (and the
   * draws that took >= 1 ms each: a draw is where Zink builds the pipeline it needs). */
  struct virgl_submit_stats {
 -   uint64_t shader_n, shader_ns, link_n, link_ns, draw_n, draw_ns, slow_draw_n, slow_draw_ns, max_draw_ns, gl_draw_ns;
 +   uint64_t shader_n, shader_ns, link_n, link_ns, draw_n, draw_ns, slow_draw_n, slow_draw_ns, max_draw_ns, gl_draw_ns, sec_ns[6];
++   uint64_t binary_hit_n, binary_miss_n, binary_save_n;
  };
  VIRGL_EXPORT void virgl_renderer_submit_stats_enable(int enable);
  /* Returns the calling thread's counters and zeroes them. */
