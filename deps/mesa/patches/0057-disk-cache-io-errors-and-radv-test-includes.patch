@@ -1,8 +1,11 @@
 From: ps5wl contributors
-Subject: [PATCH] cache: report real writer errors; expose Vulkan headers to RADV reuse test
+Subject: [PATCH] cache: report writer errors, isolate database owners and recognize cached entries
 
-Log disk-cache I/O failure counts, not only failed enqueue, and let
-the native no-GPU RADV descriptor test include runtime Vulkan objects.
+Keep each GPU's database in its own directory so separately linked copies
+of Mesa's cache code cannot claim one another's exclusive writer lock.
+An already present cache key is a successful put, not an I/O failure.
+Exercise simultaneous writers and duplicate writes in the host cache test.
+Expose Vulkan headers to RADV's native descriptor reuse test.
 
 --- a/src/util/disk_cache_os.h
 +++ b/src/util/disk_cache_os.h
@@ -50,3 +53,148 @@ the native no-GPU RADV descriptor test include runtime Vulkan objects.
        ],
        link_with  : [ libamd_common, libvulkan_radeon, libamdgpu_noop_drm_shim ],
        dependencies : [dep_llvm, dep_thread, idep_gtest, idep_nir, idep_mesautil, idep_vulkan_util_headers],
+
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -1023,6 +1023,16 @@
+       if (!path)
+          return NULL;
+    }
++
++   /* The database uses an exclusive writer lock. Zink and RADV each link
++    * their own copy of Mesa util, so their per-DSO owned-parts tables cannot
++    * share a lock on the same part0/mesa_cache.db. Separate their databases
++    * by GPU name, which is already part of each cache item's key. */
++   if (cache_type == DISK_CACHE_DATABASE) {
++      path = concatenate_and_mkdir(mem_ctx, path, gpu_name, mkdir);
++      if (!path)
++         return NULL;
++   }
+ 
+    return path;
+ }
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -1025,7 +1025,10 @@
+    hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
+    if (hash_entry) {
+       hash_entry = NULL;
+-      goto fail;
++      /* The same shader may be queued more than once. A matching key already
++       * in the database is a successful cache put, not a failed write. */
++      mesa_db_unlock(db);
++      return true;
+    }
+ 
+    if (!mesa_db_seek_end(db->cache.file) ||
+--- a/src/util/tests/cache_test.cpp
++++ b/src/util/tests/cache_test.cpp
+@@ -40,5 +40,6 @@
+ #include <atomic>
+ #include <chrono>
+ #include <thread>
++#include <sys/wait.h>
+ 
+ #include "util/detect_os.h"
+@@ -927,6 +927,101 @@
+ #endif
+ }
+ 
++TEST_F(Cache, DatabaseIndependentConcurrentWriters)
++{
++#ifndef ENABLE_SHADER_CACHE
++   GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
++#else
++   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
++   os_set_option("MESA_DISK_CACHE_DATABASE", "true", true);
++   os_set_option("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "1", true);
++   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP "/independent", true);
++   if (mkdir(CACHE_TEST_TMP, 0755) && errno != EEXIST)
++      GTEST_FAIL() << "Cannot create cache test directory";
++
++   const char *gpu[2] = {"zink", "RADV"};
++   const char *data[2] = {"zink entry", "RADV entry"};
++   pid_t children[2];
++   int ready_pipe[2], start_pipe[2];
++   ASSERT_EQ(pipe(ready_pipe), 0);
++   ASSERT_EQ(pipe(start_pipe), 0);
++   for (unsigned i = 0; i < 2; ++i) {
++      children[i] = fork();
++      ASSERT_GE(children[i], 0);
++      if (children[i] != 0)
++         continue;
++
++      close(ready_pipe[0]);
++      close(start_pipe[1]);
++      struct disk_cache *cache = disk_cache_create(gpu[i], "same_driver_id", 0);
++      if (!cache || cache->type != DISK_CACHE_DATABASE)
++         _exit(1);
++      char token = 1;
++      if (write(ready_pipe[1], &token, 1) != 1 ||
++          read(start_pipe[0], &token, 1) != 1)
++         _exit(3);
++      close(ready_pipe[1]);
++      close(start_pipe[0]);
++      cache_key key;
++      disk_cache_compute_key(cache, data[i], strlen(data[i]) + 1, key);
++      /* A repeated key must not count as a failed disk write. */
++      for (unsigned j = 0; j < 3; ++j)
++         disk_cache_put(cache, key, data[i], strlen(data[i]) + 1, nullptr);
++      disk_cache_wait_for_idle(cache);
++      const bool success = cache->write_drops == 0;
++      disk_cache_destroy(cache);
++      _exit(success ? 0 : 2);
++   }
++
++   close(ready_pipe[1]);
++   close(start_pipe[0]);
++   bool all_ready = true;
++   for (unsigned i = 0; i < 2; ++i) {
++      char token;
++      if (read(ready_pipe[0], &token, 1) != 1)
++         all_ready = false;
++   }
++   close(ready_pipe[0]);
++   if (all_ready) {
++      const char start[2] = {1, 1};
++      all_ready = write(start_pipe[1], start, sizeof(start)) == sizeof(start);
++   }
++   close(start_pipe[1]);
++   EXPECT_TRUE(all_ready) << "both database writers must start together";
++
++   for (pid_t child : children) {
++      int status = 0;
++      ASSERT_EQ(waitpid(child, &status, 0), child);
++      ASSERT_TRUE(WIFEXITED(status));
++      EXPECT_EQ(WEXITSTATUS(status), 0);
++   }
++
++   struct disk_cache *a = disk_cache_create(gpu[0], "same_driver_id", 0);
++   struct disk_cache *b = disk_cache_create(gpu[1], "same_driver_id", 0);
++   ASSERT_NE(a, nullptr);
++   ASSERT_NE(b, nullptr);
++   ASSERT_NE(a->path, nullptr);
++   ASSERT_NE(b->path, nullptr);
++   EXPECT_STRNE(a->path, b->path);
++   for (unsigned i = 0; i < 2; ++i) {
++      struct disk_cache *cache = i ? b : a;
++      cache_key key;
++      disk_cache_compute_key(cache, data[i], strlen(data[i]) + 1, key);
++      size_t size = 0;
++      void *result = disk_cache_get(cache, key, &size);
++      ASSERT_NE(result, nullptr);
++      EXPECT_EQ(size, strlen(data[i]) + 1);
++      EXPECT_STREQ(static_cast<const char *>(result), data[i]);
++      free(result);
++   }
++   disk_cache_destroy(b);
++   disk_cache_destroy(a);
++   os_set_option("MESA_DISK_CACHE_DATABASE", "false", true);
++   os_unset_option("MESA_DISK_CACHE_DATABASE_NUM_PARTS");
++   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0);
++#endif
++}
++
+ TEST_F(Cache, Combined)
+ {
+    const char *driver_id = "make_check";

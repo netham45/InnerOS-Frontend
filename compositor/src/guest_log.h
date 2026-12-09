@@ -61,7 +61,11 @@ static inline bool guest_log_capture_line(const char *line)
     while (*line == ' ') line++;
     return !strncmp(line, "ps5: blkdiag ", 13) ||
         !strncmp(line, "ps5: ft blk.", 12) ||
-        !strncmp(line, "ps5: gpu SET_SCANOUT rejected", 29);
+        !strncmp(line, "ps5: gpu SET_SCANOUT rejected", 29) ||
+        !strncmp(line, "ps5: gpu ctx create ", sizeof("ps5: gpu ctx create ") - 1) ||
+        !strncmp(line, "ps5: lease: ", 12) ||
+        !strncmp(line, "ps5: gpu fault ", 15) ||
+        strstr(line, "SIGBUS") != NULL;
 }
 
 static inline void guest_log_emit(void *ctx, const char *text)

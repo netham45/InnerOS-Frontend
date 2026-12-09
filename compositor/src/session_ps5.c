@@ -813,9 +813,8 @@ static bool ledger_end_byte(unsigned char byte, unsigned *matched) {
  * HALT drain (ps5wl_session_halt_drain): one drain at a time. */
 static pthread_mutex_t guest_log_ring_lock = PTHREAD_MUTEX_INITIALIZER;
 #if PS5WL_PF
-/* LOG_READ flattens whole ring slots into a byte stream. Keep the partial
- * line across reads; split PF out before the guest-console rate limiter.
- * The PF reader has its own cursor so a blocked diagnostic cannot hold it up. */
+/* PF has its own large core ring and cursor; the ordinary text ring never
+ * receives PF bulk. Follow both every 50 ms, independently of snapshot work. */
 struct core_log_split {
 	char line[961]; /* at most 960 wire bytes of text, plus LF or NUL */
 	size_t used;
@@ -865,7 +864,7 @@ static void core_pf_drain(struct core_log_split *split) {
 		char buf[16384];
 		struct lkl_ctl_log_read_args a = {
 			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf),
-			.cursor = core_pf_cursor,
+			.cursor = core_pf_cursor, .flags = LKL_LOG_READ_PF,
 		};
 		pthread_mutex_lock(&guest_log_ring_lock);
 		int rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &a);
@@ -884,17 +883,23 @@ static void core_pf_drain(struct core_log_split *split) {
 	}
 }
 
+static bool guest_log_ring_drain(unsigned *ledger_match);
+
 static void *core_pf_follow(void *unused) {
 	(void)unused;
 	struct core_log_split split = {0};
 	const struct timespec interval = { .tv_nsec = 50000000 };
 	while (!atomic_load_explicit(&core_pf_stop, memory_order_acquire)) {
-		if (ps5wl_session_log_ready())
+		if (ps5wl_session_log_ready()) {
+			(void)guest_log_ring_drain(NULL);
 			core_pf_drain(&split);
+		}
 		nanosleep(&interval, NULL);
 	}
-	if (ps5wl_session_log_ready())
+	if (ps5wl_session_log_ready()) {
+		(void)guest_log_ring_drain(NULL);
 		core_pf_drain(&split);
+	}
 	return NULL;
 }
 #endif

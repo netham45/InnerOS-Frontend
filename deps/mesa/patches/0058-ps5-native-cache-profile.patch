@@ -12,7 +12,7 @@ cache whose owner might have been destroyed.
  struct disk_cache;
  
 +#ifdef PS5WL_PS5_SCANOUT
-+/* hits, misses, queued puts, completed writes, failed puts or writes */
++/* hits, misses, queued puts, successful puts (including existing keys), failed puts */
 +__attribute__((visibility("hidden"))) void ps5wl_mesa_disk_cache_profile(uint64_t out[5]);
 +#endif
 +

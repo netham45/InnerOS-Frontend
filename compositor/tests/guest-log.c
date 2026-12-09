@@ -101,8 +101,15 @@ int main(void)
     feed(&g, 0, "[ 1.000000] ps5: ft blk.qw_wr n=1\n", 0);
     feed(&g, 0, "ps5: gpu SET_SCANOUT rejected check=1\n", 0);
     feed(&g, 0, "ps5: unrelated priority line\n", 0);
+    feed(&g, 0, "ps5: gpu ctx create id=2 name=bl4\n", 0);
+    feed(&g, 0, "ps5: gpu ctx create id=2 name=bl4\n", 0);
+    feed(&g, 0, "ps5: lease: held cpu=3\n", 0);
+    feed(&g, 0, "[ 1.001] kernel: SIGBUS at 0x1234\n", 0);
+    feed(&g, 0, "ps5: gpu fault ctx=2\n", 0);
     assert(count("blkdiag disk=vda") == 2 && count("ft blk.qw_wr") == 1 &&
            count("SET_SCANOUT rejected") == 1 && !count("unrelated priority line"));
+    assert(count("gpu ctx create") == 2 && count("lease: held cpu=3") == 1 &&
+           count("SIGBUS at") == 1 && count("gpu fault ctx") == 1);
     assert(g.src[0].prio_tokens_milli == 0);
     reset();
     puts("GUEST_LOG PASS");

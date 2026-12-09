@@ -384,8 +384,23 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			"[ 31.0] LKL SIG", "BUS: journalctl addr 0x1000 cause -5\n",
 		};
 		struct lkl_ctl_log_read_args *a = args;
-		if (a->size != sizeof(*a) || a->buf_len != 512)
-			return -EINVAL; /* PS5 wlroots logger has a 1024-byte limit */
+		if (a->size != sizeof(*a) || a->buf_len < 512 ||
+				(a->flags & ~LKL_LOG_READ_PF))
+			return -EINVAL;
+		if (a->flags & LKL_LOG_READ_PF) {
+			static const char sample[] = "\npfb core w=1 n=1 AQ==\n";
+			if (a->cursor > 1) a->cursor = 1;
+			a->out_len = 0;
+			a->out_lost_bytes = 0;
+			if (a->cursor == 0) {
+				memcpy(a->buf, sample, sizeof(sample) - 1);
+				a->out_len = sizeof(sample) - 1;
+				a->cursor = 1;
+			}
+			return 0;
+		}
+		if (a->buf_len != 512)
+			return -EINVAL; /* ordinary 512-byte forwarding chunks */
 		if (boot_log_chunks) {
 			const unsigned head = atomic_load(&boot_log_ready) ? boot_log_chunk_count : 1;
 			if (a->cursor > head) a->cursor = head;
@@ -1133,7 +1148,29 @@ static const struct ps5wl_session_config fast = { .poll_ms = 10, .halt_timeout_m
 #define DON(x) ""
 #endif
 
+static void test_log_channels(void) {
+	char buf[16384];
+	struct lkl_ctl_log_read_args a = { .size = sizeof(a), .buf = buf,
+		.buf_len = sizeof(buf), .flags = LKL_LOG_READ_PF };
+	CHECK(ps5wl_core_ctl_raw(LKL_CTL_LOG_READ, &a) == 0 &&
+			a.out_len > 0 && !memcmp(buf, "\npfb core ", sizeof("\npfb core ") - 1) &&
+			a.cursor == 1 && a.out_lost_bytes == 0,
+			"PF selector reads its own ring without text");
+	CHECK(ps5wl_core_ctl_raw(LKL_CTL_LOG_READ, &a) == 0 && a.out_len == 0 &&
+			a.cursor == 1, "PF cursor independently reaches its end");
+	a.flags = 2;
+	CHECK(ps5wl_core_ctl_raw(LKL_CTL_LOG_READ, &a) == -EINVAL,
+			"unknown LOG_READ flags rejected");
+	a.flags = 0;
+	a.cursor = 0;
+	a.buf_len = 512;
+	CHECK(ps5wl_core_ctl_raw(LKL_CTL_LOG_READ, &a) == 0 &&
+			a.out_len > 0 && !memcmp(buf, "systemd[1]: Ubuntu", 18) &&
+			a.cursor > 1, "text ring keeps independent cursor");
+}
+
 int main(void) {
+	test_log_channels();
 	struct wl_event_loop *loop = wl_event_loop_create();
 	const struct ps5wl_session_ops *ops = ps5wl_session_ops_default();
 	struct ps5wl_session *s;
