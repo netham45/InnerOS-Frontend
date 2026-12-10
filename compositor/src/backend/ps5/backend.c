@@ -750,7 +750,7 @@ static int render_ready(int fd, uint32_t mask, void *data) {
    done.commit_seq == b->done_seq ? b->flight_point : 0, done.ok);
   if (!done.ok) flight_dump(b, "render-wait-failed");
 
-  if (!done.ok) ps5log("render wait failed or timed out commit_seq=%u: flipping anyway", done.commit_seq);
+  if (!done.ok) ps5log("render wait failed or timed out commit_seq=%u: flipping; guest images stay retained until a later render completes", done.commit_seq);
   if (b->flip_deferred && done.commit_seq == b->commit_seq) {
    b->flip_deferred = false;
    int rc = VIDEOOUT_SUBMIT(b, b->pending_index, b->flips + 1, b->commit_seq);
@@ -764,7 +764,14 @@ static int render_ready(int fd, uint32_t mask, void *data) {
    flip_submitted(b, 0);
   }
   if (done.commit_seq == b->done_seq) b->done_outstanding = false;
-  if (b->render_done) b->render_done(b->render_done_data, done.commit_seq);
+  if (!done.ok) {
+   /* No completion proof: the render may still sample guest images, so neither their tickets nor the guest's
+    * done and frame callbacks may go. One queue completes in order: the next successful wait proves this
+    * render too and releases everything older. Schedule that render. */
+   if (b->output.enabled) wlr_output_schedule_frame(&b->output);
+  } else if (b->render_done) {
+   b->render_done(b->render_done_data, done.commit_seq);
+  }
 #if PS5WL_PF
   /* Only a sampled pass owns this query point. Collect it even when render
    * completion just crossed the end of the window. */

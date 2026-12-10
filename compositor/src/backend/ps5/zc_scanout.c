@@ -119,6 +119,7 @@ struct ps5_zc_image {
     bool pending, failed;
     bool composed;            /* the commit listener saw this frame's commit; done waits for its render */
     uint32_t render_seq;      /* that commit's sequence */
+    struct zc_grave grave;    /* links the destroyed image while an in-flight render may sample it: no allocation can fail there */
 };
 
 static uint64_t words64(const uint32_t *words) {
@@ -462,14 +463,10 @@ static void image_destroy_resource(struct wl_resource *resource) {
     ZT(image->owner, ZT_DESTROY, image->handle, 0, image->pending);
     if (image->pending) ZT(image->owner, ZT_DROP, image->handle, image->pending_seq, 0);
     if (image->owner->render_inflight && (image->texture || image->buffer)) {
-        /* the render in flight may still sample this image: release it when that render completes */
-        struct zc_grave *grave = calloc(1, sizeof(*grave));
-        if (grave) {
-            grave->texture = image->texture; grave->buffer = image->buffer;
-            grave->next = image->owner->graveyard; image->owner->graveyard = grave;
-            free(image);
-            return;
-        }
+        /* the render in flight may still sample this image: release it, and the image, when that render completes */
+        image->grave = (struct zc_grave){ .next = image->owner->graveyard, .texture = image->texture, .buffer = image->buffer };
+        image->owner->graveyard = &image->grave;
+        return;
     }
     zc_free_image_memory(image->owner, image->texture, image->buffer);
     free(image);
@@ -596,9 +593,10 @@ void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commi
     owner->render_inflight = false;
     while (owner->graveyard) {
         struct zc_grave *grave = owner->graveyard;
+        struct ps5_zc_image *dead = wl_container_of(grave, dead, grave);
         owner->graveyard = grave->next;
         zc_free_image_memory(owner, grave->texture, grave->buffer);
-        free(grave);
+        free(dead);
     }
 }
 
@@ -673,9 +671,10 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
     }
     while (owner->graveyard) {
         struct zc_grave *grave = owner->graveyard;
+        struct ps5_zc_image *dead = wl_container_of(grave, dead, grave);
         owner->graveyard = grave->next;
         zc_free_image_memory(owner, grave->texture, grave->buffer);
-        free(grave);
+        free(dead);
     }
     if (owner->output) {
         wl_list_remove(&owner->output_commit.link);
