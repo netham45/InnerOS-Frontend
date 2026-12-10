@@ -20,7 +20,7 @@ struct trace {
     pthread_cond_t cond;
     bool release_first;
     unsigned finished;
-    unsigned completed[3], ncompleted;
+    unsigned completed[6], ncompleted;
     uint32_t heads[300];
     atomic_uint nheads;
     unsigned commits, dropped;
@@ -37,7 +37,7 @@ static void run(void *data)
     struct trace *t = a->trace;
     pthread_mutex_lock(&t->mutex);
     while (a->hold && !t->release_first) pthread_cond_wait(&t->cond, &t->mutex);
-    assert(t->ncompleted < 3);
+    assert(t->ncompleted < 6);
     t->completed[t->ncompleted++] = a->id;
     t->finished |= 1u << a->id;
     pthread_cond_broadcast(&t->cond);
@@ -69,12 +69,14 @@ static void *drain_thread(void *arg)
     return NULL;
 }
 
-static void add(struct venus_lanes *q, enum venus_lane_family family, const void *pool,
-                struct trace *t, unsigned id, bool hold, bool fail, bool exclusive)
+static struct action *add(struct venus_lanes *q, enum venus_lane_family family,
+                          const void *pool, struct trace *t, unsigned id,
+                          bool hold, bool fail, bool exclusive)
 {
     struct action *a = venus_lanes_record(q, family, pool, exclusive, sizeof(*a), run, commit_action);
     assert(a);
     *a = (struct action){t, id, hold, fail};
+    return a;
 }
 
 static void test_parallel(enum venus_lane_family family, bool fail_first)
@@ -104,11 +106,13 @@ static void test_parallel(enum venus_lane_family family, bool fail_first)
     pthread_cond_signal(&t.cond);
     pthread_mutex_unlock(&t.mutex);
     assert(!pthread_join(thread, NULL));
-    assert(t.ncompleted == 3 && t.completed[0] == 1 && t.completed[1] == 0 && t.completed[2] == 2);
+    assert(t.ncompleted == (fail_first ? 2 : 3) &&
+           t.completed[0] == 1 && t.completed[1] == 0);
     assert(a.ok == !fail_first);
     if (fail_first) {
         assert(!t.nheads && t.commits == 1 && t.dropped == 2);
     } else {
+        assert(t.completed[2] == 2);
         assert(t.nheads == 3 && t.heads[0] == UINT32_MAX - 3 && t.heads[1] == 12 && t.heads[2] == 20);
         assert(t.commits == 3 && !t.dropped);
     }
@@ -162,14 +166,24 @@ static void test_cross_family_dependency(void)
     pthread_mutex_destroy(&t.mutex);
 }
 
-static void test_allocation_command_overlap(void)
+static void test_allocation_command_overlap(bool mutation)
 {
     int descriptor_pool, command_pool;
     struct venus_lanes *q = venus_lanes_create(true, NULL);
     struct trace t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
     assert(q);
-    add(q, VENUS_LANE_DESCRIPTOR, &descriptor_pool, &t, 0, true, false, true);
-    add(q, VENUS_LANE_COMMAND, &command_pool, &t, 1, false, false, false);
+    struct action *desc = add(q, VENUS_LANE_DESCRIPTOR, &descriptor_pool, &t,
+                              0, true, false, false);
+    if (mutation) {
+        const uint64_t set = 19;
+        venus_lanes_order_descriptor_mutation(q, desc);
+        venus_lanes_note_descriptor_sets(q, desc, &set, 1);
+    } else {
+        venus_lanes_mark_changing_ids(q);
+    }
+    struct action *command = add(q, VENUS_LANE_COMMAND, &command_pool, &t,
+                                  1, false, false, false);
+    if (mutation) venus_lanes_depend_on_sets(q, command, NULL, 0);
     assert(venus_lanes_seal(q, 77));
     struct drain_arg a = { q, &t, false };
     pthread_t thread;
@@ -187,6 +201,114 @@ static void test_allocation_command_overlap(void)
     assert(!pthread_join(thread, NULL));
     assert(a.ok && t.ncompleted == 2 && t.completed[0] == 1 && t.completed[1] == 0);
     assert(t.nheads == 1 && t.heads[0] == 77 && t.commits == 2);
+    venus_lanes_destroy(q);
+    pthread_cond_destroy(&t.cond);
+    pthread_mutex_destroy(&t.mutex);
+}
+
+static void test_set_dependencies(void)
+{
+    int descriptor_pool, command_pool;
+    const uint64_t set_a = 101, set_b = 202;
+    struct venus_lanes *q = venus_lanes_create(true, NULL);
+    struct trace t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+    assert(q);
+    struct action *a = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &descriptor_pool,
+                                          false, sizeof(*a), run, commit_action);
+    assert(a);
+    *a = (struct action){ &t, 0, false, false };
+    venus_lanes_order_descriptor_mutation(q, a);
+    venus_lanes_note_descriptor_sets(q, a, &set_a, 1);
+    a = venus_lanes_record(q, VENUS_LANE_COMMAND, &command_pool,
+                           false, sizeof(*a), run, commit_action);
+    assert(a);
+    *a = (struct action){ &t, 1, false, false };
+    venus_lanes_depend_on_sets(q, a, &set_b, 1);
+    a = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &descriptor_pool,
+                           false, sizeof(*a), run, commit_action);
+    assert(a);
+    *a = (struct action){ &t, 2, true, false };
+    venus_lanes_order_descriptor_mutation(q, a);
+    venus_lanes_note_descriptor_sets(q, a, &set_b, 1);
+    a = venus_lanes_record(q, VENUS_LANE_COMMAND, &command_pool,
+                           false, sizeof(*a), run, commit_action);
+    assert(a);
+    *a = (struct action){ &t, 3, false, false };
+    venus_lanes_depend_on_sets(q, a, &set_a, 1);
+    add(q, VENUS_LANE_COMMAND, &command_pool, &t, 4, false, false, false);
+    assert(venus_lanes_seal(q, 42));
+    struct drain_arg arg = { q, &t, false };
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, drain_thread, &arg));
+    struct timespec deadline;
+    assert(!clock_gettime(CLOCK_REALTIME, &deadline));
+    deadline.tv_sec += 2;
+    pthread_mutex_lock(&t.mutex);
+    while (!(t.finished & (1u << 3)))
+        assert(!pthread_cond_timedwait(&t.cond, &t.mutex, &deadline));
+    assert((t.finished & 31) == ((1u << 0) | (1u << 1) | (1u << 3)));
+    assert(!atomic_load_explicit(&t.nheads, memory_order_acquire));
+    t.release_first = true;
+    pthread_cond_broadcast(&t.cond);
+    pthread_mutex_unlock(&t.mutex);
+    assert(!pthread_join(thread, NULL));
+    assert(arg.ok && t.ncompleted == 5 && t.completed[3] == 2 && t.completed[4] == 4);
+    assert(t.nheads == 1 && t.heads[0] == 42 && t.commits == 5);
+    venus_lanes_destroy(q);
+    pthread_cond_destroy(&t.cond);
+    pthread_mutex_destroy(&t.mutex);
+}
+
+static void test_reused_handle_and_multi_bind(void)
+{
+    int descriptor_pool, command_pool;
+    const uint64_t reused = 17, other = 19;
+    struct venus_lanes *q = venus_lanes_create(true, NULL);
+    struct trace t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+    assert(q);
+    for (unsigned wave = 0; wave < 2; wave++) {
+        struct action *mutation = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR,
+                              &descriptor_pool, wave == 0, sizeof(*mutation), run, commit_action);
+        assert(mutation);
+        *mutation = (struct action){ &t, 0, true, false };
+        venus_lanes_order_descriptor_mutation(q, mutation);
+        if (wave) venus_lanes_note_descriptor_sets(q, mutation, &reused, 1);
+        struct action *bind = venus_lanes_record(q, VENUS_LANE_COMMAND,
+                             &command_pool, false, sizeof(*bind), run, commit_action);
+        assert(bind);
+        *bind = (struct action){ &t, 1, false, false };
+        const uint64_t names[] = { other, 0, reused };
+        venus_lanes_depend_on_sets(q, bind, names, 3);
+        assert(venus_lanes_seal(q, wave + 1));
+        struct drain_arg arg = { q, &t, false };
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, drain_thread, &arg));
+        struct timespec until;
+        assert(!clock_gettime(CLOCK_REALTIME, &until));
+        until.tv_nsec += 50000000;
+        if (until.tv_nsec >= 1000000000) {
+            until.tv_sec++;
+            until.tv_nsec -= 1000000000;
+        }
+        pthread_mutex_lock(&t.mutex);
+        while (t.finished == 0) {
+            int status = pthread_cond_timedwait(&t.cond, &t.mutex, &until);
+            if (status == ETIMEDOUT) break;
+            assert(status == 0);
+        }
+        assert(!t.finished);
+        t.release_first = true;
+        pthread_cond_broadcast(&t.cond);
+        pthread_mutex_unlock(&t.mutex);
+        assert(!pthread_join(thread, NULL));
+        assert(arg.ok && t.ncompleted == 2 && t.completed[0] == 0 && t.completed[1] == 1);
+        assert(t.nheads == 1 && t.heads[0] == wave + 1);
+        pthread_mutex_lock(&t.mutex);
+        t.release_first = false;
+        t.finished = t.ncompleted = 0;
+        pthread_mutex_unlock(&t.mutex);
+        atomic_store(&t.nheads, 0);
+    }
     venus_lanes_destroy(q);
     pthread_cond_destroy(&t.cond);
     pthread_mutex_destroy(&t.mutex);
@@ -559,6 +681,127 @@ static int compare_budget_ns(const void *left, const void *right)
     return (a > b) - (a < b);
 }
 
+static void replay_head(void *data, uint32_t head)
+{
+    (void)data;
+    assert(head == ++budget_published);
+}
+
+
+/* A frame uses one descriptor pool and one command pool. Its first bind names
+ * the pending allocation and waits for that commit; update must then drain
+ * before its wrapper lookup, followed by a second bind and draw. */
+struct replay_job {
+    unsigned us;
+    uint64_t native, produce;
+    const uint64_t *pending;
+};
+static void replay_run(void *data)
+{
+    struct replay_job *job = data;
+    struct timespec delay = { .tv_nsec = job->us * 1000 };
+    assert(!nanosleep(&delay, NULL));
+    if (job->pending) assert(*job->pending == job->produce);
+    else if (job->produce) job->native = job->produce;
+}
+
+static uint64_t replay_stream(bool legacy)
+{
+    enum { FRAMES = 24, NATIVE_US = 80 };
+    int descriptor_pool, command_pool;
+    uint32_t head = 0;
+    uint64_t waves = 0;
+    struct venus_lanes *q = venus_lanes_create(true, NULL);
+    assert(q);
+    struct timespec start, end;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    for (unsigned frame = 0; frame < FRAMES; frame++) {
+        /* Allocate: native handle is unavailable until its commit. */
+        struct replay_job *job = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR,
+                         &descriptor_pool, false, sizeof(*job), replay_run, NULL);
+        assert(job);
+        *job = (struct replay_job){ .us = NATIVE_US, .produce = frame + 1 };
+        venus_lanes_note_allocation(q, job, frame + 1, &job->native);
+        venus_lanes_mark_changing_ids(q);
+        assert(venus_lanes_seal(q, ++head));
+        if (legacy) {
+            assert(venus_lanes_drain(q, NULL, replay_head));
+            waves++;
+        }
+        job = venus_lanes_record(q, VENUS_LANE_COMMAND, &command_pool,
+                                  false, sizeof(*job), replay_run, NULL);
+        assert(job);
+        *job = (struct replay_job){ .us = NATIVE_US };
+        assert(venus_lanes_seal(q, ++head));
+        job = venus_lanes_record(q, VENUS_LANE_COMMAND, &command_pool,
+                                  false, sizeof(*job), replay_run, NULL);
+        assert(job);
+        *job = (struct replay_job){ .us = NATIVE_US };
+        if (!legacy) {
+            const void *native;
+            unsigned lane, ticket;
+            assert(venus_lanes_pending_set(q, frame + 1, &native, &lane, &ticket));
+            job->pending = native;
+            job->produce = frame + 1;
+            venus_lanes_depend_on_allocation(q, job, lane, ticket);
+        }
+        assert(venus_lanes_seal(q, ++head));
+        assert(venus_lanes_drain(q, NULL, replay_head));
+        waves++;
+        /* Now update the newly published set, rebind it, then draw. */
+        const uint64_t set = frame + 1;
+        job = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &descriptor_pool,
+                                  false, sizeof(*job), replay_run, NULL);
+        assert(job);
+        *job = (struct replay_job){ .us = NATIVE_US };
+        venus_lanes_order_descriptor_mutation(q, job);
+        venus_lanes_note_descriptor_sets(q, job, &set, 1);
+        assert(venus_lanes_seal(q, ++head));
+        if (legacy) {
+            assert(venus_lanes_drain(q, NULL, replay_head));
+            waves++;
+        }
+        job = venus_lanes_record(q, VENUS_LANE_COMMAND, &command_pool,
+                                  false, sizeof(*job), replay_run, NULL);
+        assert(job);
+        *job = (struct replay_job){ .us = NATIVE_US };
+        if (!legacy) venus_lanes_depend_on_sets(q, job, &set, 1);
+        assert(venus_lanes_seal(q, ++head));
+        job = venus_lanes_record(q, VENUS_LANE_COMMAND, &command_pool,
+                                  false, sizeof(*job), replay_run, NULL);
+        assert(job);
+        *job = (struct replay_job){ .us = NATIVE_US };
+        assert(venus_lanes_seal(q, ++head));
+        assert(venus_lanes_drain(q, NULL, replay_head));
+        waves++;
+    }
+    assert(!clock_gettime(CLOCK_MONOTONIC, &end));
+    const struct venus_lane_stats stats = venus_lanes_collect(q);
+    assert(stats.waves == waves);
+    venus_lanes_destroy(q);
+    return (uint64_t)(end.tv_sec - start.tv_sec) * 1000000000 +
+           end.tv_nsec - start.tv_nsec;
+}
+
+static void test_dxvk_replay(void)
+{
+    enum { ROUNDS = 5 };
+    for (unsigned mode = 0; mode < 2; mode++) {
+        uint64_t elapsed[ROUNDS];
+        for (unsigned i = 0; i < ROUNDS; i++) {
+            budget_published = 0;
+            elapsed[i] = replay_stream(mode == 0);
+            assert(budget_published == 24 * 6);
+        }
+        qsort(elapsed, ROUNDS, sizeof(elapsed[0]), compare_budget_ns);
+        printf("venus-lanes DXVK replay: mode=%s frames=24 waves/frame=%u "
+               "p50_ns/frame=%llu p95_ns/frame=%llu\n",
+               mode ? "split" : "before-serial", mode ? 2 : 4,
+               (unsigned long long)(elapsed[ROUNDS / 2] / 24),
+               (unsigned long long)(elapsed[ROUNDS - 1] / 24));
+    }
+}
+
 static void test_descriptor_allocation_budget(void)
 {
     /* 2,000 single-set allocations on one pool, same callback/head workload
@@ -615,13 +858,17 @@ int main(void)
     test_parallel(VENUS_LANE_DESCRIPTOR, false);
     test_parallel(VENUS_LANE_DESCRIPTOR, true);
     test_cross_family_dependency();
-    test_allocation_command_overlap();
+    test_allocation_command_overlap(false);
+    test_allocation_command_overlap(true);
     test_grouped_allocations();
+    test_set_dependencies();
+    test_reused_handle_and_multi_bind();
     test_namespace_and_capacity();
     test_seqno_registration();
     test_ring(false);
     test_ring(true);
     test_descriptor_allocation_budget();
+    test_dxvk_replay();
     puts("venus-lanes: mixed-family overlap, mutation dependencies, pool FIFO, seqno/fatal drain passed");
     return 0;
 }

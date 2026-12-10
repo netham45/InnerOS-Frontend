@@ -1,6 +1,45 @@
 From: ps5wl contributors
 Subject: [PATCH] vkr: execute independent pool waves with ordered ring retirement
 
+Dependency analysis (Mesa 26.2.0 RADV):
+  radv_cmd_buffer.c radv_bind_descriptor_sets reads each set's layout,
+  dynamic_descriptors and BO while recording vkCmdBindDescriptorSets{,2}.
+  It stores set pointers; radv_flush_descriptors (at draws/dispatches) reads
+  the bound set VA and builds shader state during command recording, not at
+  vkQueueSubmit2. Push-descriptor commands update a command-buffer-local push
+  set and upload its bytes while recording. Descriptor-buffer bind/offset
+  commands store buffer addresses and offsets in command-buffer state during
+  recording; they do not look up VkDescriptorSet objects. GPU descriptor
+  fetches later use the already-recorded addresses, with Vulkan's normal
+  host-update and submit ordering still required.
+  vkUpdateDescriptorSets writes native set contents; copies also read their
+  source set. vkResetDescriptorPool and vkFreeDescriptorSets invalidate native
+  set objects, while allocate creates them and publishes renderer IDs only
+  when its ordered commit runs. Command buffer recording is FIFO on its pool;
+  nested streams, reply commands, queue submits, frees/destroys and foreign
+  contexts drain or use lane_guard as before. Descriptor mutations retain the
+  reverse command-worker dependency, protecting prior draws and bound-set
+  reads. Binds wait for their named sets' last mutations; commands whose
+  descriptor reads cannot be determined wait for every prior mutation.
+  Begin, viewport/scissor and vertex/index-buffer binds name no descriptor
+  set and do not wait; draw/end and pipeline binds remain conservative because
+  their command-buffer descriptor state is not indexed by this scheduler.
+  A not-yet-published allocation is indexed by its guest ID and native result
+  slot: binds wait for its ordered commit, then load its handle. Updates still
+  drain for unpublished IDs because their wrapper lookup runs on the parser;
+  reset/free drain and invalidate native-handle keys before reuse.
+  Non-captured update-with-template, push descriptors, descriptor-buffer
+  commands and mutable-descriptor writes drain instead of guessing set keys.
+  Copy source/destination must share a pool to enter a lane, so FIFO protects
+  reads from the copy source as well as the tracked destination mutation.
+  Reply-generating allocations remain inline and return their VkResult. A
+  queued no-reply allocation failure is logged and fatals the ring at its
+  ordered commit, before dependent bind callbacks or ring heads can publish.
+  Fallible bind records wait for their commit before that command worker runs
+  the next draw. Drain waits for both workers to finish before recycling wave
+  tickets, native-result slots or record links.
+
+
 --- a/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
 +++ b/src/venus/venus-protocol/vn_protocol_renderer_dispatches.h
 @@ -692,6 +692,18 @@
@@ -50,7 +89,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
  
  #ifdef __clang__
  #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
-@@ -23,6 +24,126 @@
+@@ -23,6 +24,146 @@
        _vk->cmd_name(args->commandBuffer, ##__VA_ARGS__);                                 \
     } while (0)
  
@@ -115,15 +154,33 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +   VkPipelineLayout layout;
 +   uint32_t first, count, dynamic_count;
 +   VkDescriptorSet sets[LANE_CMD_ARRAY];
++   const void *pending[LANE_CMD_ARRAY];
 +   uint32_t offsets[];
 +};
 +
 +static void
 +run_CmdBindDescriptorSets(void *data)
 +{
-+   const struct lane_CmdBindDescriptorSets *a = data;
++   struct lane_CmdBindDescriptorSets *a = data;
++   for (uint32_t i = 0; i < a->count; i++) {
++      if (a->pending[i]) {
++         memcpy(&a->sets[i], a->pending[i], sizeof(a->sets[i]));
++         if (!a->sets[i])
++            return;
++      }
++   }
 +   a->vk->CmdBindDescriptorSets(a->buffer, a->point, a->layout, a->first,
 +                               a->count, a->sets, a->dynamic_count, a->offsets);
++}
++
++static bool
++commit_CmdBindDescriptorSets(void *data, bool publish)
++{
++   const struct lane_CmdBindDescriptorSets *a = data;
++   if (!publish) return true;
++   for (uint32_t i = 0; i < a->count; i++)
++      if (a->pending[i] && !a->sets[i]) return false;
++   return true;
 +}
 +
 +struct lane_CmdBindVertexBuffers {
@@ -150,12 +207,13 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +   vn_replace_vk##name##_args_handle(args)
 +#define VKR_LANE_FALLBACK()                                                              \
 +   if (vkr_lane_current && !vkr_lanes_inline(dispatch)) return
-+#define VKR_LANE_CAPTURE_FIXED(name)                                                     \
++#define VKR_LANE_CAPTURE_FIXED(name, reads_sets)                                         \
 +   if (vkr_lane_current) {                                                               \
 +      struct lane_##name *job = VKR_LANE_CALL(name, 0);                                  \
 +      if (job) {                                                                        \
 +         job->vk = vk;                                                                  \
 +         job->args = *args;                                                             \
++         if (!(reads_sets)) venus_lanes_depend_on_sets(vkr_lane_current->queue, job, NULL, 0); \
 +         return;                                                                        \
 +      }                                                                                 \
 +      VKR_LANE_FALLBACK();                                                              \
@@ -169,6 +227,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +         job->args = *args;                                                             \
 +         job->args.member = NULL;                                                      \
 +         memcpy(job->value, args->member, bytes);                                       \
++         venus_lanes_depend_on_sets(vkr_lane_current->queue, job, NULL, 0);              \
 +         return;                                                                        \
 +      }                                                                                 \
 +   }                                                                                    \
@@ -177,7 +236,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
  static void
  vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCreateCommandPool *args)
-@@ -130,6 +251,15 @@
+@@ -130,6 +251,16 @@
     cmd->last_zero_fill_buffer = NULL;
  
     vn_replace_vkBeginCommandBuffer_args_handle(args);
@@ -185,6 +244,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +      struct lane_BeginCommandBuffer *job = VKR_LANE_CALL(BeginCommandBuffer, 0);
 +      if (job) {
 +         *job = (struct lane_BeginCommandBuffer){vk, args->commandBuffer, *args->pBeginInfo};
++         venus_lanes_depend_on_sets(vkr_lane_current->queue, job, NULL, 0);
 +         args->ret = VK_SUCCESS; /* only no-reply calls are admitted */
 +         return;
 +      }
@@ -198,7 +258,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
  
     vn_replace_vkEndCommandBuffer_args_handle(args);
 +   args->ret = VK_SUCCESS; /* only no-reply calls are admitted */
-+   VKR_LANE_CAPTURE_FIXED(EndCommandBuffer);
++   VKR_LANE_CAPTURE_FIXED(EndCommandBuffer, 1);
     args->ret = vk->EndCommandBuffer(args->commandBuffer);
  }
  
@@ -208,7 +268,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
  {
 -   VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
 +   VKR_LANE_PREPARE(CmdBindPipeline);
-+   VKR_LANE_CAPTURE_FIXED(CmdBindPipeline);
++   VKR_LANE_CAPTURE_FIXED(CmdBindPipeline, 1);
 +   vk->CmdBindPipeline(args->commandBuffer, args->pipelineBindPoint, args->pipeline);
  }
  
@@ -237,32 +297,56 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
  }
  
  static void
-@@ -222,40 +360,80 @@
+@@ -222,40 +360,105 @@
  vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdBindDescriptorSets *args)
  {
 -   VKR_CMD_CALL(CmdBindDescriptorSets, args, args->pipelineBindPoint, args->layout,
 -                args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
 -                args->dynamicOffsetCount, args->pDynamicOffsets);
-+   VKR_LANE_PREPARE(CmdBindDescriptorSets);
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   struct vn_device_proc_table *vk = &cmd->device->proc_table;
 +   if (vkr_lane_current && args->descriptorSetCount <= LANE_CMD_ARRAY &&
 +       args->dynamicOffsetCount <= LANE_CMD_ARRAY) {
 +      const size_t bytes = args->dynamicOffsetCount * sizeof(*args->pDynamicOffsets);
-+      struct lane_CmdBindDescriptorSets *job = VKR_LANE_CALL(CmdBindDescriptorSets, bytes);
++      struct lane_CmdBindDescriptorSets *job =
++         vkr_lanes_record(dispatch, VENUS_LANE_COMMAND, cmd->pool, false,
++                          sizeof(*job) + bytes, run_CmdBindDescriptorSets, commit_CmdBindDescriptorSets);
 +      if (job) {
 +         job->vk = vk;
++         vn_replace_VkCommandBuffer_handle(&args->commandBuffer);
++         vn_replace_VkPipelineLayout_handle(&args->layout);
 +         job->buffer = args->commandBuffer;
 +         job->point = args->pipelineBindPoint;
 +         job->layout = args->layout;
 +         job->first = args->firstSet;
 +         job->count = args->descriptorSetCount;
 +         job->dynamic_count = args->dynamicOffsetCount;
-+         if (job->count) memcpy(job->sets, args->pDescriptorSets, job->count * sizeof(*job->sets));
++         uint64_t keys[LANE_CMD_ARRAY];
++         for (uint32_t i = 0; i < job->count; i++) {
++            const uint64_t id = (uint64_t)(uintptr_t)args->pDescriptorSets[i];
++            const void *pending = NULL;
++            unsigned lane = 0, ticket = 0;
++            if (!args->descriptor_handles_native &&
++                venus_lanes_pending_set(vkr_lane_current->queue, id, &pending, &lane, &ticket)) {
++               job->sets[i] = VK_NULL_HANDLE;
++               keys[i] = 0;
++               venus_lanes_depend_on_allocation(vkr_lane_current->queue, job, lane, ticket);
++            } else {
++               if (!args->descriptor_handles_native)
++                  vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)args->pDescriptorSets)[i]);
++               job->sets[i] = args->pDescriptorSets[i];
++               keys[i] = (uint64_t)(uintptr_t)job->sets[i];
++            }
++            job->pending[i] = pending;
++         }
++         venus_lanes_depend_on_sets(vkr_lane_current->queue, job, keys, job->count);
 +         if (bytes) memcpy(job->offsets, args->pDynamicOffsets, bytes);
 +         return;
 +      }
 +   }
 +   VKR_LANE_FALLBACK();
++   vn_replace_vkCmdBindDescriptorSets_args_handle(args);
 +   vk->CmdBindDescriptorSets(args->commandBuffer, args->pipelineBindPoint, args->layout,
 +                            args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
 +                            args->dynamicOffsetCount, args->pDynamicOffsets);
@@ -274,7 +358,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
  {
 -   VKR_CMD_CALL(CmdBindIndexBuffer, args, args->buffer, args->offset, args->indexType);
 +   VKR_LANE_PREPARE(CmdBindIndexBuffer);
-+   VKR_LANE_CAPTURE_FIXED(CmdBindIndexBuffer);
++   VKR_LANE_CAPTURE_FIXED(CmdBindIndexBuffer, 0);
 +   vk->CmdBindIndexBuffer(args->commandBuffer, args->buffer, args->offset, args->indexType);
  }
  
@@ -295,6 +379,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +         job->count = args->bindingCount;
 +         memcpy(job->buffers, args->pBuffers, job->count * sizeof(*job->buffers));
 +         memcpy(job->offsets, args->pOffsets, bytes);
++         venus_lanes_depend_on_sets(vkr_lane_current->queue, job, NULL, 0);
 +         return;
 +      }
 +   }
@@ -310,7 +395,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 -   VKR_CMD_CALL(CmdDraw, args, args->vertexCount, args->instanceCount, args->firstVertex,
 -                args->firstInstance);
 +   VKR_LANE_PREPARE(CmdDraw);
-+   VKR_LANE_CAPTURE_FIXED(CmdDraw);
++   VKR_LANE_CAPTURE_FIXED(CmdDraw, 1);
 +   vk->CmdDraw(args->commandBuffer, args->vertexCount, args->instanceCount, args->firstVertex,
 +               args->firstInstance);
  }
@@ -322,7 +407,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 -   VKR_CMD_CALL(CmdDrawIndexed, args, args->indexCount, args->instanceCount,
 -                args->firstIndex, args->vertexOffset, args->firstInstance);
 +   VKR_LANE_PREPARE(CmdDrawIndexed);
-+   VKR_LANE_CAPTURE_FIXED(CmdDrawIndexed);
++   VKR_LANE_CAPTURE_FIXED(CmdDrawIndexed, 1);
 +   vk->CmdDrawIndexed(args->commandBuffer, args->indexCount, args->instanceCount,
 +                      args->firstIndex, args->vertexOffset, args->firstInstance);
  }
@@ -475,7 +560,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
  
  static void
  vkr_descriptor_set_recycle(struct vkr_descriptor_pool *pool, struct vkr_descriptor_set *set)
-@@ -162,6 +163,109 @@
+@@ -162,6 +163,115 @@
     vkr_descriptor_pool_destroy_and_remove(ctx, args);
  }
  
@@ -538,9 +623,12 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +      ok = vkr_descriptor_sets_publish(a->ctx, a->dev, a->pool, count, a->sets, a->native);
 +      if (ok)
 +         return true;
-+   } else if (publish && !(a->pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
-+      vkr_log("Warning: vkAllocateDescriptorSets failed(%u)", a->result);
++   } else if (publish) {
++      vkr_log("vkAllocateDescriptorSets failed(%u)", a->result);
++      vkr_context_set_fatal(a->ctx);
++      ok = false;
 +   }
++   memset(a->native, 0, count * sizeof(*a->native));
 +   for (uint32_t i = 0; i < count; i++)
 +      vkr_descriptor_set_recycle(a->pool, a->sets[i]);
 +   return ok;
@@ -571,6 +659,9 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +   job->info.pSetLayouts = job->layouts;
 +   memcpy(job->layouts, info->pSetLayouts, count * sizeof(*job->layouts));
 +   memcpy(job->sets, sets, count * sizeof(*job->sets));
++   memset(job->native, 0, count * sizeof(*job->native));
++   for (uint32_t i = 0; i < count; i++)
++      venus_lanes_note_allocation(vkr_lane_current->queue, job, sets[i]->base.id, &job->native[i]);
 +   if (variable) {
 +      job->variable = *variable;
 +      if (variable->descriptorSetCount)
@@ -628,7 +719,7 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
     while (built)
        vkr_descriptor_set_recycle(pool, sets[--built]);
     memset(args->pDescriptorSets, 0, sizeof(*args->pDescriptorSets) * count);
-@@ -274,12 +400,133 @@
+@@ -274,12 +400,140 @@
     args->ret = VK_SUCCESS;
  }
  
@@ -722,6 +813,13 @@ Subject: [PATCH] vkr: execute independent pool waves with ordered ring retiremen
 +      return false;
 +
 +   vn_replace_vkUpdateDescriptorSets_args_handle(args);
++   uint64_t keys[2 * LANE_DESCRIPTOR_ARRAY];
++   unsigned key_count = 0;
++   for (uint32_t i = 0; i < args->descriptorWriteCount; i++)
++      keys[key_count++] = (uint64_t)(uintptr_t)args->pDescriptorWrites[i].dstSet;
++   for (uint32_t i = 0; i < args->descriptorCopyCount; i++)
++      keys[key_count++] = (uint64_t)(uintptr_t)args->pDescriptorCopies[i].dstSet;
++   venus_lanes_note_descriptor_sets(vkr_lane_current->queue, job, keys, key_count);
 +   job->call = vk->UpdateDescriptorSets;
 +   job->device = args->device;
 +   job->write_count = args->descriptorWriteCount;

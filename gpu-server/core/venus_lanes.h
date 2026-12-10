@@ -22,8 +22,8 @@ void venus_lanes_destroy(struct venus_lanes *q);
 
 /* Keys are live pool identities retained by the caller through drain. A wave
  * has one worker per family; operations on one pool remain FIFO. A descriptor
- * mutation orders after earlier command work, and later command work waits
- * for it, without serializing independent descriptor allocations.
+ * mutation orders after earlier command work. Unknown command uses wait for
+ * all earlier mutations; explicit set reads wait only for those set identities.
  */
 void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
                         const void *pool, bool exclusive, size_t size,
@@ -31,6 +31,23 @@ void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
 /* An allocation changes the ID namespace until its queued commit publishes. */
 void venus_lanes_mark_changing_ids(struct venus_lanes *q);
 void venus_lanes_order_descriptor_mutation(struct venus_lanes *q, void *record);
+/* Call after recording the matching job. Keys are native descriptor set
+ * handles; zero denotes VK_NULL_HANDLE. Exclusive resets and unindexed
+ * mutations remain barriers. */
+void venus_lanes_note_descriptor_sets(struct venus_lanes *q, void *record,
+                                      const uint64_t *keys, unsigned count);
+void venus_lanes_depend_on_sets(struct venus_lanes *q, void *record,
+                               const uint64_t *keys, unsigned count);
+/* The native slot belongs to an allocation job in this wave. Consumers must
+ * wait for its ordered commit, then load the now-published native handle.
+ * An exclusive reset or an overflowed pending-ID table requires a bind drain. */
+void venus_lanes_note_allocation(struct venus_lanes *q, void *record,
+                                 uint64_t id, const void *native);
+bool venus_lanes_pending_unknown(const struct venus_lanes *q);
+bool venus_lanes_pending_set(struct venus_lanes *q, uint64_t id,
+                             const void **native, unsigned *lane, unsigned *ticket);
+void venus_lanes_depend_on_allocation(struct venus_lanes *q, void *record,
+                                      unsigned lane, unsigned ticket);
 bool venus_lanes_seal(struct venus_lanes *q, uint32_t head);
 bool venus_lanes_drain(struct venus_lanes *q, void *ring, venus_lane_head publish);
 bool venus_lanes_pending(const struct venus_lanes *q);
