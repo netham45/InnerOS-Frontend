@@ -154,6 +154,14 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/r
     if (submit->cs_count == 0) {
        /* Nothing for the GPU: the signals follow what was submitted before. */
        const uint64_t last = queue->submitted_seq;
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -206,1 +206,3 @@
+-         return VK_SUCCESS;
++         /* A completed Vulkan wait is an unlocked opportunity to release BOs. */
++         radv_ps5_queue_reap_bos(queue);
++         return VK_SUCCESS;
 diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-10 00:42:56.720153167 +0000
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-10 00:43:01.710256735 +0000
@@ -165,7 +173,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
     simple_mtx_init(&queue->submit_lock, mtx_plain);
     mtx_init(&queue->sync_lock, mtx_plain);
     cnd_init(&queue->sync_cond);
-@@ -100,6 +101,93 @@
+@@ -100,6 +101,115 @@
     call_once(&radv_ps5_queue_once, radv_ps5_queue_create);
     return radv_ps5_queue_instance;
  }
@@ -183,25 +191,42 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
 +#define RADV_PS5_DEFERRED_MAX 256
 +#define RADV_PS5_DEFERRED_MAX_BYTES (UINT64_C(256) << 20)
 +
-+static void
-+radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue, uint64_t completed)
++/* Only unlocked callers reap BOs. Poll and wait_seq can run under submit_lock,
++ * so they only observe the marker. Detach the completed prefix under
++ * deferred_lock, then perform the potentially slow OS releases without either
++ * lock held. */
++void
++radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue)
 +{
++   const uint64_t completed = radv_ps5_queue_poll(queue);
 +   simple_mtx_lock(&queue->deferred_lock);
++   struct radv_ps5_bo *first = queue->deferred_first;
++   struct radv_ps5_bo *last = NULL;
 +   while (!__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) && queue->deferred_first &&
 +          queue->deferred_first->retire_seq <= completed) {
 +      struct radv_ps5_bo *bo = queue->deferred_first;
 +      queue->deferred_first = bo->retire_next;
-+      if (!queue->deferred_first)
-+         queue->deferred_last = NULL;
++      last = bo;
 +      queue->deferred_count--;
 +      queue->deferred_bytes -= bo->memory.bytes;
++   }
++   if (!queue->deferred_first)
++      queue->deferred_last = NULL;
++   if (last)
++      last->retire_next = NULL;
++   simple_mtx_unlock(&queue->deferred_lock);
++   for (struct radv_ps5_bo *bo = first; last && bo;) {
++      struct radv_ps5_bo *next = bo->retire_next;
++      /* A queue lost while the prefix was detached must retain the rest. */
++      if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
++         break;
 +      if (bo->retire_sparse)
 +         radv_ps5_vrange_release(&bo->memory);
 +      else
 +         radv_ps5_memory_free(&bo->memory);
 +      free(bo);
++      bo = next;
 +   }
-+   simple_mtx_unlock(&queue->deferred_lock);
 +}
 +
 +void
@@ -231,7 +256,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
 +   simple_mtx_unlock(&queue->deferred_lock);
 +   simple_mtx_unlock(&queue->submit_lock);
 +
-+   radv_ps5_queue_poll(queue);
++   radv_ps5_queue_reap_bos(queue);
 +   for (;;) {
 +      simple_mtx_lock(&queue->deferred_lock);
 +      const bool over = queue->deferred_count > RADV_PS5_DEFERRED_MAX ||
@@ -241,6 +266,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
 +      if (!over || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) ||
 +          !radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
 +         break;
++      radv_ps5_queue_reap_bos(queue);
 +   }
 +}
 +
@@ -254,20 +280,16 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
 +   simple_mtx_unlock(&queue->submit_lock);
 +   if (wait && !__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
 +      radv_ps5_queue_wait_seq(queue, last, OS_TIMEOUT_INFINITE);
-+   radv_ps5_queue_poll(queue);
++   /* Dedicated command streams are freed by retirement, not by the BO reap. */
++   simple_mtx_lock(&queue->submit_lock);
++   radv_ps5_queue_retire(queue);
++   simple_mtx_unlock(&queue->submit_lock);
++   radv_ps5_queue_reap_bos(queue);
 +}
  
  uint64_t
  radv_ps5_queue_poll(struct radv_ps5_queue *queue)
-@@ -125,6 +213,7 @@
-       }
-       known = seen;
-    }
-+   radv_ps5_queue_reap_bos(queue, known);
-    return known;
- }
- 
-@@ -176,7 +265,7 @@
+@@ -176,7 +285,7 @@
           last = completed;
           progress_at = now;
        } else if (now - progress_at > RADV_PS5_STALL_NS) {
@@ -276,7 +298,12 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
           fprintf(stderr, "radv/ps5: the GPU has not reached submission %" PRIu64 " (at %" PRIu64 ") in %u s\n", seq,
                   completed, (unsigned)(RADV_PS5_STALL_NS / 1000000000));
           return false;
-@@ -584,9 +673,14 @@
+@@ -568,1 +677,3 @@
+-   return radv_ps5_queue_wait_seq(queue, p_atomic_read(&queue->submitted_seq), OS_TIMEOUT_INFINITE);
++   const bool idle = radv_ps5_queue_wait_seq(queue, p_atomic_read(&queue->submitted_seq), OS_TIMEOUT_INFINITE);
++   radv_ps5_queue_reap_bos(queue);
++   return idle;
+@@ -584,9 +695,14 @@
  {
     struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
     simple_mtx_lock(&queue->submit_lock);
@@ -292,7 +319,7 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/p
     simple_mtx_lock(&radv_ps5_devices_lock);
     for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
        if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)
-@@ -677,6 +771,9 @@
+@@ -677,6 +793,9 @@
     ws->debug_flags = debug_flags;
     ws->perftest_flags = perftest_flags;
     ws->queue = queue;
@@ -349,10 +376,12 @@ diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/p
  };
  
  static inline struct radv_ps5_bo *
-@@ -189,6 +201,10 @@
+@@ -189,6 +201,12 @@
  /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
   * clock); false on timeout. */
  bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
++/* Reap completed BOs only from callers holding neither queue lock. */
++void radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue);
 +/* Transfers ownership of an unreferenced BO to the process queue. */
 +void radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo);
 +/* Poll and release completed BOs; optionally wait for the last submission. */

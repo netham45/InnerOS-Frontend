@@ -7,9 +7,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include "radv_queue.h"
 
 #define MARKER ((volatile uint32_t *)((2ull << 32) + (16u << 20)))
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
@@ -73,7 +75,8 @@ static uint32_t *load_spirv(const char *path, size_t *size)
 
 int main(int argc, char **argv)
 {
-   if (argc != 4) return 2;
+   if (argc != 4 && (argc != 5 || strcmp(argv[4], "--scratch-only"))) return 2;
+   const bool scratch_only = argc == 5;
    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
    CHECK(lib);
    PFN_vkGetInstanceProcAddr gipa = dlsym(lib, "vk_icdGetInstanceProcAddr");
@@ -82,6 +85,10 @@ int main(int argc, char **argv)
    CHECK(deferred_count);
    void (*host_poll)(void) = dlsym(lib, "ps5wl_host_poll");
    CHECK(host_poll);
+   unsigned (*free_checks)(void) = dlsym(lib, "ps5wl_host_free_checks");
+   CHECK(free_checks);
+   bool (*deferred_contains)(uint64_t) = dlsym(lib, "ps5wl_host_deferred_contains");
+   CHECK(deferred_contains);
    uint32_t version = 5;
    VkResult (*negotiate)(uint32_t *) = dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
    CHECK(negotiate);
@@ -146,30 +153,36 @@ int main(int argc, char **argv)
    VkDeviceMemory memory;
    VK(vkAllocateMemory(device, &ai, NULL, &memory));
    VK(vkBindBufferMemory(device, buf, memory, 0));
-   vkCmdFillBuffer(cb, buf, 0, VK_WHOLE_SIZE, 0x12345678);
+   vkCmdFillBuffer(cb, buf, 0, bci.size, 0x12345678);
    VK(vkEndCommandBuffer(cb));
    void *address;
    VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &address));
    CHECK(mapped(address));
-   VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-   seq++;
-   CHECK(*MARKER == seq);
-   VK(vkQueueWaitIdle(queue));
-   VK(held_submit(vkQueueSubmit, queue, &si));
-   CHECK(*MARKER == seq - 1);
-   vkUnmapMemory(device, memory);
-   vkDestroyBuffer(device, buf, NULL);
-   vkFreeMemory(device, memory, NULL);
-   CHECK(deferred_count() > 0);
-   CHECK(mapped(address));
-   *MARKER = seq;
-   VK(vkQueueWaitIdle(queue));
-   CHECK(!mapped(address));
-   CHECK(deferred_count() == 0);
-   printf("PASS deferred free until marker retirement\n");
+   if (scratch_only) {
+      vkUnmapMemory(device, memory);
+      vkDestroyBuffer(device, buf, NULL);
+      vkFreeMemory(device, memory, NULL);
+   } else {
+      VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+      seq++;
+      CHECK(*MARKER == seq);
+      VK(vkQueueWaitIdle(queue));
+      VK(held_submit(vkQueueSubmit, queue, &si));
+      CHECK(*MARKER == seq - 1);
+      vkUnmapMemory(device, memory);
+      vkDestroyBuffer(device, buf, NULL);
+      vkFreeMemory(device, memory, NULL);
+      CHECK(deferred_count() > 0);
+      CHECK(mapped(address));
+      *MARKER = seq;
+      VK(vkQueueWaitIdle(queue));
+      CHECK(!mapped(address));
+      CHECK(deferred_count() == 0);
+      printf("PASS deferred free until marker retirement\n");
+   }
 
-   /* Attempt real RADV scratch-ring growth: the host model parses/compiles
-    * shaders and allocates rings, though it never executes GPU instructions. */
+   /* The host model compiles the shaders and grows rings, though it never
+    * executes their instructions. */
    VkDescriptorSetLayoutBinding binding = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
       .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
    VkDescriptorSetLayoutCreateInfo dsci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -219,7 +232,14 @@ int main(int argc, char **argv)
       VK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, NULL, &pipelines[shader]));
       vkDestroyShaderModule(device, module, NULL);
    }
+   /* The host model compiles the shaders and grows rings even though it does
+    * not execute their instructions. Observe RADV's actual ring BO, not an
+    * unrelated deferred allocation or a guessed /proc mapping. */
+   struct radv_queue *radv_queue = radv_queue_from_handle(queue);
+   CHECK(!radv_queue->state.compute_scratch_bo);
    uint32_t previous = seq;
+   uint64_t old_va = 0, old_id = 0, old_size = 0;
+   unsigned before_growth = 0;
    for (int shader = 0; shader < 2; shader++) {
       VkCommandBuffer current = cmds[shader];
       VK(vkResetCommandBuffer(current, 0));
@@ -230,17 +250,41 @@ int main(int argc, char **argv)
       VK(vkEndCommandBuffer(current));
       si.pCommandBuffers = &cmds[shader];
       VK(held_submit_at(vkQueueSubmit, queue, &si, previous));
-      printf("scratch dispatch %d held: deferred_count=%u\n", shader, deferred_count());
+      struct radeon_winsys_bo *ring = radv_queue->state.compute_scratch_bo;
+      CHECK(ring && ring->size && ring->obj_id);
+      printf("scratch BO %c: id=%llu size=%llu va=%p deferred_count=%u\n",
+             'A' + shader, (unsigned long long)ring->obj_id,
+             (unsigned long long)ring->size, (void *)(uintptr_t)ring->va, deferred_count());
+      CHECK(*MARKER == previous);
+      if (!shader) {
+         old_va = ring->va;
+         old_id = ring->obj_id;
+         old_size = ring->size;
+         CHECK(mapped((void *)(uintptr_t)old_va));
+         before_growth = deferred_count();
+      } else {
+         CHECK(ring->obj_id != old_id && ring->size > old_size);
+         if (!mapped((void *)(uintptr_t)old_va)) {
+            fprintf(stderr, "FAIL scratch BO %llu unmapped before marker retirement\n",
+                    (unsigned long long)old_id);
+            return 1;
+         }
+         CHECK(deferred_count() > before_growth);
+         CHECK(deferred_contains(old_id));
+      }
    }
-   unsigned growth = deferred_count();
-   if (growth)
-      CHECK(growth > 0 && *MARKER == previous);
-   else
-      printf("LIMITATION: shader dispatches did not trigger observable scratch BO growth in the host model\n");
+   CHECK(mapped((void *)(uintptr_t)old_va));
+   CHECK(deferred_count() > before_growth);
+   printf("PASS scratch BO %llu retained until marker retirement\n", (unsigned long long)old_id);
    *MARKER = seq;
    VK(vkQueueWaitIdle(queue));
    si.pCommandBuffers = &cb;
    CHECK(deferred_count() == 0);
+   CHECK(!mapped((void *)(uintptr_t)old_va));
+   CHECK(!deferred_contains(old_id));
+   CHECK(free_checks() > 0);
+   printf("PASS host free outside submit_lock (%u checked)\n", free_checks());
+   printf("PASS scratch BO %llu released after marker retirement\n", (unsigned long long)old_id);
    vkDestroyPipeline(device, pipelines[0], NULL);
    vkDestroyPipeline(device, pipelines[1], NULL);
    vkDestroyPipelineLayout(device, pipeline_layout, NULL);
@@ -248,6 +292,7 @@ int main(int argc, char **argv)
    vkDestroyDescriptorSetLayout(device, set_layout, NULL);
    vkDestroyBuffer(device, scratch_output, NULL);
    vkFreeMemory(device, scratch_memory, NULL);
+   if (scratch_only) return 0;
    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
    VK(vkCreateBuffer(device, &bci, NULL, &buf));
    vkGetBufferMemoryRequirements(device, buf, &req);
@@ -257,7 +302,7 @@ int main(int argc, char **argv)
    VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &address));
    VK(vkResetCommandBuffer(cb, 0));
    VK(vkBeginCommandBuffer(cb, &bi));
-   vkCmdFillBuffer(cb, buf, 0, VK_WHOLE_SIZE, 0x87654321);
+   vkCmdFillBuffer(cb, buf, 0, bci.size, 0x87654321);
    VK(vkEndCommandBuffer(cb));
    CHECK(mapped(address));
    VK(held_submit(vkQueueSubmit, queue, &si));
