@@ -483,8 +483,8 @@ The CPU stream uses unchanged `P5TL1` tab-separated rows; the GPU stream
 uses Mesa's unchanged `print_json` array. Neither artifact is written on the
 PS5. If the PC is absent or stops reading, bounded buffers drop bytes/events
 and gpud logs `incomplete` with drop counts; never accept a partial stream as
-a complete trace. A GPU JSON stream closes at Mesa process exit, not at the
-end of the six-second window.
+a complete trace. The GPU JSON stream closes when gpud shuts down after
+Mesa contexts drain, not at the end of the six-second window.
 Run `tools/gpu-capture.py <PS5-IP> --timeline timeline` on the PC after
 gpud starts and before the capture window; it saves `timeline.cpu` and
 `timeline.gpu.json`.
