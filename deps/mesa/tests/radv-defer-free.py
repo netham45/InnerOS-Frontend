@@ -97,9 +97,26 @@ def main():
                           str(HERE / 'radv-defer-free.c'), '-o', str(test), '-ldl', '-lpthread'])
     if compile_result.returncode:
         sys.exit('compile failed:\n' + compile_result.stderr)
+    shaders = []
+    for size in (16, 1024):
+        glsl = ROOT / ('build/pmem/radv-scratch-%d.comp' % size)
+        spirv = glsl.with_suffix('.spv')
+        glsl.write_text('''#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0) buffer Output { uint value; };
+void main() {
+    uint values[%d];
+    for (uint i = 0; i < %d; i++) values[i] = i + gl_LocalInvocationID.x;
+    value = values[value %% %d];
+}
+''' % (size, size, size))
+        compiled = run(['glslangValidator', '-V', '-S', 'comp', '-o', str(spirv), str(glsl)])
+        if compiled.returncode:
+            sys.exit('shader compile failed:\\n' + compiled.stdout + compiled.stderr)
+        shaders.append(str(spirv))
     if not source_check(files):
         sys.exit('patched source failed')
-    result = run([str(test), str(icd)])
+    result = run([str(test), str(icd), *shaders])
     print(result.stdout + result.stderr, end='')
     print('patched rc=%d' % result.returncode)
     if result.returncode:
@@ -124,7 +141,7 @@ def main():
                 shutil.copyfile(icd, copied)
             finally:
                 source.write_text(files[path])
-            outcome = run([str(test), str(copied)])
+            outcome = run([str(test), str(copied), *shaders])
             failed = [line for line in (outcome.stdout + outcome.stderr).splitlines() if 'FAIL' in line]
             print('mutant %-24s %s' % (name, 'killed: ' + (failed[0] if failed else 'rc=%d' % outcome.returncode)
                                               if outcome.returncode else 'SURVIVED'))

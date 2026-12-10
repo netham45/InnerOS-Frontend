@@ -37,9 +37,9 @@ static void *spin(void *unused)
    return NULL;
 }
 static uint32_t seq;
-static VkResult held_submit(PFN_vkQueueSubmit submit, VkQueue queue, const VkSubmitInfo *info)
+static VkResult held_submit_at(PFN_vkQueueSubmit submit, VkQueue queue, const VkSubmitInfo *info, uint32_t marker_value)
 {
-   hold = seq;
+   hold = marker_value;
    spinning = 1;
    pthread_t thread;
    if (pthread_create(&thread, NULL, spin, NULL)) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -51,9 +51,29 @@ static VkResult held_submit(PFN_vkQueueSubmit submit, VkQueue queue, const VkSub
    seq++;
    return result;
 }
+static VkResult held_submit(PFN_vkQueueSubmit submit, VkQueue queue, const VkSubmitInfo *info)
+{
+   return held_submit_at(submit, queue, info, seq);
+}
+static uint32_t *load_spirv(const char *path, size_t *size)
+{
+   FILE *f = fopen(path, "rb");
+   if (!f) return NULL;
+   if (fseek(f, 0, SEEK_END)) { fclose(f); return NULL; }
+   long length = ftell(f);
+   if (length <= 0 || (length & 3) || fseek(f, 0, SEEK_SET)) { fclose(f); return NULL; }
+   uint32_t *data = malloc((size_t)length);
+   if (!data || fread(data, 1, (size_t)length, f) != (size_t)length) {
+      free(data); fclose(f); return NULL;
+   }
+   fclose(f);
+   *size = (size_t)length;
+   return data;
+}
+
 int main(int argc, char **argv)
 {
-   if (argc != 2) return 2;
+   if (argc != 4) return 2;
    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
    CHECK(lib);
    PFN_vkGetInstanceProcAddr gipa = dlsym(lib, "vk_icdGetInstanceProcAddr");
@@ -92,6 +112,13 @@ int main(int argc, char **argv)
    DEV(vkQueueWaitIdle); DEV(vkAllocateMemory); DEV(vkFreeMemory); DEV(vkMapMemory);
    DEV(vkUnmapMemory); DEV(vkCreateBuffer); DEV(vkDestroyBuffer); DEV(vkCmdFillBuffer);
    DEV(vkGetBufferMemoryRequirements); DEV(vkBindBufferMemory);
+   DEV(vkCreateShaderModule); DEV(vkDestroyShaderModule);
+   DEV(vkCreatePipelineLayout); DEV(vkDestroyPipelineLayout);
+   DEV(vkCreateComputePipelines); DEV(vkDestroyPipeline);
+   DEV(vkCreateDescriptorSetLayout); DEV(vkDestroyDescriptorSetLayout);
+   DEV(vkCreateDescriptorPool); DEV(vkDestroyDescriptorPool);
+   DEV(vkAllocateDescriptorSets); DEV(vkUpdateDescriptorSets); DEV(vkCmdBindDescriptorSets);
+   DEV(vkCmdBindPipeline); DEV(vkCmdDispatch);
    VkQueue queue;
    vkGetDeviceQueue(device, 0, 0, &queue);
    CHECK(mapped((const void *)MARKER) && *MARKER == 0);
@@ -99,9 +126,10 @@ int main(int argc, char **argv)
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
    VkCommandPool pool;
    VK(vkCreateCommandPool(device, &pci, NULL, &pool));
-   VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-   VkCommandBuffer cb;
-   VK(vkAllocateCommandBuffers(device, &cai, &cb));
+   VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2};
+   VkCommandBuffer cmds[2];
+   VK(vkAllocateCommandBuffers(device, &cai, cmds));
+   VkCommandBuffer cb = cmds[0];
    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
    VK(vkBeginCommandBuffer(cb, &bi));
    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
@@ -140,6 +168,87 @@ int main(int argc, char **argv)
    CHECK(deferred_count() == 0);
    printf("PASS deferred free until marker retirement\n");
 
+   /* Attempt real RADV scratch-ring growth: the host model parses/compiles
+    * shaders and allocates rings, though it never executes GPU instructions. */
+   VkDescriptorSetLayoutBinding binding = {.binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+   VkDescriptorSetLayoutCreateInfo dsci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1, .pBindings = &binding};
+   VkDescriptorSetLayout set_layout;
+   VK(vkCreateDescriptorSetLayout(device, &dsci, NULL, &set_layout));
+   VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1, .pSetLayouts = &set_layout};
+   VkPipelineLayout pipeline_layout;
+   VK(vkCreatePipelineLayout(device, &plci, NULL, &pipeline_layout));
+   VkDescriptorPoolSize pool_size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1};
+   VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &pool_size};
+   VkDescriptorPool desc_pool;
+   VK(vkCreateDescriptorPool(device, &dpci, NULL, &desc_pool));
+   VkDescriptorSetAllocateInfo dai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = desc_pool, .descriptorSetCount = 1, .pSetLayouts = &set_layout};
+   VkDescriptorSet set;
+   VK(vkAllocateDescriptorSets(device, &dai, &set));
+   VkBuffer scratch_output;
+   bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+   VK(vkCreateBuffer(device, &bci, NULL, &scratch_output));
+   vkGetBufferMemoryRequirements(device, scratch_output, &req);
+   ai.allocationSize = req.size;
+   VkDeviceMemory scratch_memory;
+   VK(vkAllocateMemory(device, &ai, NULL, &scratch_memory));
+   VK(vkBindBufferMemory(device, scratch_output, scratch_memory, 0));
+   VkDescriptorBufferInfo dbi = {.buffer = scratch_output, .offset = 0, .range = VK_WHOLE_SIZE};
+   VkWriteDescriptorSet update = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi};
+   vkUpdateDescriptorSets(device, 1, &update, 0, NULL);
+   VkPipeline pipelines[2];
+   for (int shader = 0; shader < 2; shader++) {
+      size_t bytes;
+      uint32_t *spirv = load_spirv(argv[shader + 2], &bytes);
+      CHECK(spirv);
+      VkShaderModuleCreateInfo smci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                       .codeSize = bytes, .pCode = spirv};
+      VkShaderModule module;
+      VK(vkCreateShaderModule(device, &smci, NULL, &module));
+      free(spirv);
+      VkComputePipelineCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+          .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
+          .layout = pipeline_layout};
+      VK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, NULL, &pipelines[shader]));
+      vkDestroyShaderModule(device, module, NULL);
+   }
+   uint32_t previous = seq;
+   for (int shader = 0; shader < 2; shader++) {
+      VkCommandBuffer current = cmds[shader];
+      VK(vkResetCommandBuffer(current, 0));
+      VK(vkBeginCommandBuffer(current, &bi));
+      vkCmdBindPipeline(current, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[shader]);
+      vkCmdBindDescriptorSets(current, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, NULL);
+      vkCmdDispatch(current, 1, 1, 1);
+      VK(vkEndCommandBuffer(current));
+      si.pCommandBuffers = &cmds[shader];
+      VK(held_submit_at(vkQueueSubmit, queue, &si, previous));
+      printf("scratch dispatch %d held: deferred_count=%u\n", shader, deferred_count());
+   }
+   unsigned growth = deferred_count();
+   if (growth)
+      CHECK(growth > 0 && *MARKER == previous);
+   else
+      printf("LIMITATION: shader dispatches did not trigger observable scratch BO growth in the host model\n");
+   *MARKER = seq;
+   VK(vkQueueWaitIdle(queue));
+   si.pCommandBuffers = &cb;
+   CHECK(deferred_count() == 0);
+   vkDestroyPipeline(device, pipelines[0], NULL);
+   vkDestroyPipeline(device, pipelines[1], NULL);
+   vkDestroyPipelineLayout(device, pipeline_layout, NULL);
+   vkDestroyDescriptorPool(device, desc_pool, NULL);
+   vkDestroyDescriptorSetLayout(device, set_layout, NULL);
+   vkDestroyBuffer(device, scratch_output, NULL);
+   vkFreeMemory(device, scratch_memory, NULL);
+   bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
    VK(vkCreateBuffer(device, &bci, NULL, &buf));
    vkGetBufferMemoryRequirements(device, buf, &req);
    ai.allocationSize = req.size;
