@@ -241,6 +241,7 @@ static struct ps5wl_gpu_trace_writer *trace_start(
     w->fd = fd;
     w->listener = listener;
     w->socket = listener >= 0;
+    w->notice = notice;
     w->opaque = opaque;
     bool mutex_ready = false, cond_ready = false;
     int rc = pthread_mutex_init(&w->lock, NULL);
