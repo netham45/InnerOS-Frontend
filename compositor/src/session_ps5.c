@@ -818,6 +818,7 @@ struct core_log_split {
 	char line[961]; /* at most 960 wire bytes of text, plus LF or NUL */
 	size_t used;
 	bool clipped;
+	bool passthrough; /* ordinary, non-telemetry text keeps its original bytes */
 };
 static struct core_log_split core_text_split;
 #if PS5WL_PF
@@ -835,43 +836,78 @@ static void core_line_network(const char *line) {
 #endif
 }
 
+static bool core_line_candidate(const char *line, size_t len) {
+	static const char *const prefixes[] = {
+		"ps5: stats: ptguard ", "ps5: stats: ptres ", "pf core ", "pfb core ",
+	};
+	for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+		size_t prefix_len = strlen(prefixes[i]);
+		size_t compared = len < prefix_len ? len : prefix_len;
+		if (!memcmp(line, prefixes[i], compared))
+			return true;
+	}
+	return false;
+}
+
 static void core_log_split_feed(struct core_log_split *split, const char *p,
 		size_t n, bool pf_only) {
 	while (n) {
 		const char *end = memchr(p, '\n', n);
 		size_t len = end ? (size_t)(end - p) : n;
 		size_t room = sizeof(split->line) - 1 - split->used;
-		size_t keep = len < room ? len : room;
-		memcpy(split->line + split->used, p, keep);
-		split->used += keep;
-		split->clipped |= keep < len;
-		if (!end)
-			break;
-		bool pf = (split->used >= sizeof("pf core ") - 1 &&
-			!memcmp(split->line, "pf core ", sizeof("pf core ") - 1)) ||
-			(split->used >= sizeof("pfb core ") - 1 &&
-			!memcmp(split->line, "pfb core ", sizeof("pfb core ") - 1));
-		if (pf_only && pf) {
-			if (split->clipped) {
-				core_line_network("pf transport: oversized core line");
-			} else {
-				split->line[split->used] = '\0';
-				core_line_network(split->line);
-			}
-		} else if (!pf_only && !pf) {
-			split->line[split->used] = '\0';
-			/* Capacity telemetry must reach the network log even when the
-			 * ordinary guest-text rate limiter is saturated. No disk sink. */
-			if (!strncmp(split->line, "ps5: stats: ptguard ", 20) ||
-				!strncmp(split->line, "ps5: stats: ptres ", 18)) {
-				core_line_network(split->line);
-			} else {
-				split->line[split->used] = '\n';
-				guest_text_feed(0, split->line, split->used + 1);
+		if (!pf_only && split->passthrough) {
+			guest_text_feed(0, p, len + (end != NULL));
+			if (end)
+				split->passthrough = false;
+		} else if (!pf_only && len > room && !split->clipped) {
+			/* Oversized ordinary records must retain every byte; a stats
+			 * record this large is not a valid single wire line. */
+			guest_text_feed(0, split->line, split->used);
+			guest_text_feed(0, p, len + (end != NULL));
+			split->used = 0;
+			split->passthrough = !end;
+		} else {
+			size_t keep = len < room ? len : room;
+			memcpy(split->line + split->used, p, keep);
+			split->used += keep;
+			split->clipped |= keep < len;
+			if (!pf_only && !core_line_candidate(split->line, split->used)) {
+				guest_text_feed(0, split->line, split->used);
+				if (end)
+					guest_text_feed(0, "\n", 1);
+				split->used = 0;
+				split->passthrough = !end;
+			} else if (end) {
+				bool pf = (split->used >= sizeof("pf core ") - 1 &&
+					!memcmp(split->line, "pf core ", sizeof("pf core ") - 1)) ||
+					(split->used >= sizeof("pfb core ") - 1 &&
+					!memcmp(split->line, "pfb core ", sizeof("pfb core ") - 1));
+				if (pf_only && pf) {
+					if (split->clipped) {
+						core_line_network("pf transport: oversized core line");
+					} else {
+						split->line[split->used] = '\0';
+						core_line_network(split->line);
+					}
+				} else if (!pf_only && !pf) {
+					split->line[split->used] = '\0';
+					/* Capacity telemetry bypasses the guest-text limiter;
+					 * ordinary text uses its original byte stream. */
+					if (!split->clipped &&
+						(!strncmp(split->line, "ps5: stats: ptguard ", 20) ||
+						 !strncmp(split->line, "ps5: stats: ptres ", 18)))
+						core_line_network(split->line);
+					else {
+						split->line[split->used] = '\n';
+						guest_text_feed(0, split->line, split->used + 1);
+					}
+				}
+				split->used = 0;
+				split->clipped = false;
 			}
 		}
-		split->used = 0;
-		split->clipped = false;
+		if (!end)
+			break;
 		p += len + 1;
 		n -= len + 1;
 	}
@@ -1011,6 +1047,7 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 		if (a.out_lost_bytes) {
 			core_text_split.used = 0;
 			core_text_split.clipped = false;
+			core_text_split.passthrough = false;
 		}
 		if (a.out_len == 0) {
 			guest_text_idle();
