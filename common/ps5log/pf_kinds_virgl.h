@@ -43,3 +43,6 @@ PF_KIND(VIRGL_VENUS_UPLOAD_BYTES, 0x111E, "a=ctx_id; b=image_bytes; c=bytes_uplo
 PF_KIND(VIRGL_VENUS_GATE_WAIT, 0x111F, "a=producer_ctx_id; b=result; c=blocked_ns; t0..t1 is per-context native submit admission wait")
 PF_KIND(VIRGL_VENUS_READ_LEASE, 0x1120, "a=virgl_ctx; b=image_bytes; c=GL flush error; t0..t1 ends after native GL read submission")
 PF_KIND(VIRGL_VENUS_PREFIX_WAIT, 0x1121, "a=producer_ctx_id; b=ring_count; c=blocked_ns; t0..t1 waits for native producer submission prefix")
+/* Sample one in 64 lane drains (c=64); includes native worker execution,
+ * descriptor publication and ordered ring head commits. */
+PF_KIND(VIRGL_LANE_DRAIN, 0x1122, "a=ctx_id; b=ring_id; c=sample_weight=64; t0..t1=lane drain wall")

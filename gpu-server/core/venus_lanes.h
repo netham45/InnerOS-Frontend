@@ -28,6 +28,8 @@ void venus_lanes_destroy(struct venus_lanes *q);
 void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
                         const void *pool, bool exclusive, size_t size,
                         venus_lane_call run, venus_lane_commit commit);
+/* An allocation changes the ID namespace until its queued commit publishes. */
+void venus_lanes_mark_changing_ids(struct venus_lanes *q);
 void venus_lanes_order_descriptor_mutation(struct venus_lanes *q, void *record);
 bool venus_lanes_seal(struct venus_lanes *q, uint32_t head);
 bool venus_lanes_drain(struct venus_lanes *q, void *ring, venus_lane_head publish);

@@ -1,0 +1,45 @@
+From: ps5wl contributors
+Subject: [PATCH] venus: batch consecutive allocations on one descriptor pool
+
+Single-set DXVK allocations currently each force an entire lane drain: the
+exclusive bit both orders native reset and marks unpublished set IDs. Keep
+allocations FIFO on their pool's descriptor worker without treating them as
+resets. Mark the pending ID namespace separately so binds/updates still
+wait until commits publish the handles; pool reset/free still drains first.
+Sample one in 64 lane drains in PF windows to expose the deferred native
+worker/publication span, which was invisible in ring dispatch timings.
+
+
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -266,9 +266,10 @@ try_allocate(struct vn_dispatch_context *dispatch, struct vkr_device *dev,
+                      (variable->descriptorSetCount && !variable->pDescriptorCounts))))
+       return false;
+-   struct allocate_job *job = vkr_lanes_record(dispatch, VENUS_LANE_DESCRIPTOR, pool, true,
++   struct allocate_job *job = vkr_lanes_record(dispatch, VENUS_LANE_DESCRIPTOR, pool, false,
+                                                sizeof(*job), allocate_run, allocate_commit);
+    if (!job)
+       return false;
++   venus_lanes_mark_changing_ids(vkr_lane_current->queue);
+    job->ctx = dispatch->data;
+    job->pool = pool;
+    job->call = dev->proc_table.AllocateDescriptorSets;
+
+--- a/src/venus/vkr_lanes.c
++++ b/src/venus/vkr_lanes.c
+@@ -33,6 +33,15 @@ vkr_lanes_start(struct vkr_lane_ring *s, struct vkr_ring *ring)
+ static void
+ drain(struct vkr_lane_ring *s)
+ {
++   if (!venus_lanes_pending(s->queue))
++      return;
++#if PS5WL_PF
++   static _Thread_local unsigned sample;
++   const uint64_t pf_start = (++sample & 63) == 0 ? vkr_pf_begin() : 0;
++#endif
+    if (!venus_lanes_drain(s->queue, s->ring, publish))
+       vkr_context_set_fatal(s->ctx);
++#if PS5WL_PF
++   VKR_PF_END(VIRGL_LANE_DRAIN, pf_start, s->ctx->ctx_id, s->ring->id, 64);
++#endif
+ }

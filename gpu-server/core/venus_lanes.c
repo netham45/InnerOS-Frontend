@@ -175,6 +175,12 @@ void *venus_lanes_record(struct venus_lanes *q, enum venus_lane_family family,
     return q->arena + offset;
 }
 
+void venus_lanes_mark_changing_ids(struct venus_lanes *q)
+{
+    assert(q->nr && q->lane[q->job[q->nr].lane].family == VENUS_LANE_DESCRIPTOR);
+    q->changing_ids = true;
+}
+
 void venus_lanes_order_descriptor_mutation(struct venus_lanes *q, void *record)
 {
     assert(q->nr && record == q->arena + q->job[q->nr].offset);

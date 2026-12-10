@@ -192,6 +192,31 @@ static void test_allocation_command_overlap(void)
     pthread_mutex_destroy(&t.mutex);
 }
 
+static void test_grouped_allocations(void)
+{
+    int pool;
+    struct venus_lanes *q = venus_lanes_create(false, NULL);
+    struct trace t = { .mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+    assert(q);
+    for (unsigned id = 0; id < 3; id++) {
+        struct action *a = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &pool,
+                                              false, sizeof(*a), run, commit_action);
+        assert(a);
+        *a = (struct action){ &t, id, false, false };
+        venus_lanes_mark_changing_ids(q);
+        assert(venus_lanes_changing_ids(q));
+        assert(venus_lanes_seal(q, id));
+    }
+    assert(!venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &pool, true, 1, run, NULL));
+    assert(venus_lanes_drain(q, &t, publish));
+    assert(t.ncompleted == 3 && t.completed[0] == 0 &&
+           t.completed[1] == 1 && t.completed[2] == 2);
+    assert(t.commits == 3 && t.nheads == 3 && !venus_lanes_changing_ids(q));
+    venus_lanes_destroy(q);
+    pthread_cond_destroy(&t.cond);
+    pthread_mutex_destroy(&t.mutex);
+}
+
 static void test_namespace_and_capacity(void)
 {
     int pool_a, pool_b, pool_c;
@@ -513,6 +538,77 @@ static void test_ring(bool stop)
     pthread_mutex_destroy(&t.mutex);
 }
 
+static unsigned budget_completed, budget_published;
+
+static void count_allocation(void *data)
+{
+    (void)data;
+    budget_completed++;
+}
+
+static void count_head(void *data, uint32_t head)
+{
+    (void)data;
+    assert(head == budget_published);
+    budget_published++;
+}
+
+static int compare_budget_ns(const void *left, const void *right)
+{
+    const uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+static void test_descriptor_allocation_budget(void)
+{
+    /* 2,000 single-set allocations on one pool, same callback/head workload
+     * with and without the old exclusive allocation barrier. This isolates
+     * lane bookkeeping, not the native Vulkan allocation cost. */
+    enum { SETS = 2000, ROUNDS = 16 };
+    for (unsigned mode = 0; mode < 2; mode++) {
+        const bool grouped = mode != 0;
+        uint64_t elapsed[ROUNDS], waves = 0;
+        for (unsigned round = 0; round < ROUNDS; round++) {
+            int pool;
+            budget_completed = budget_published = 0;
+            struct venus_lanes *q = venus_lanes_create(false, NULL);
+            assert(q);
+            struct timespec start, end;
+            assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+            for (unsigned i = 0; i < SETS; i++) {
+                void *sample = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &pool,
+                                                  !grouped, sizeof(unsigned), count_allocation, NULL);
+                if (!sample) {
+                    assert(venus_lanes_drain(q, NULL, count_head));
+                    sample = venus_lanes_record(q, VENUS_LANE_DESCRIPTOR, &pool,
+                                                !grouped, sizeof(unsigned), count_allocation, NULL);
+                }
+                assert(sample);
+                if (grouped) venus_lanes_mark_changing_ids(q);
+                assert(venus_lanes_changing_ids(q));
+                *(unsigned *)sample = 0;
+                assert(venus_lanes_seal(q, i));
+            }
+            assert(venus_lanes_drain(q, NULL, count_head));
+            assert(!clock_gettime(CLOCK_MONOTONIC, &end));
+            const struct venus_lane_stats stats = venus_lanes_collect(q);
+            assert(stats.jobs == SETS && budget_completed == SETS && budget_published == SETS);
+            assert(stats.waves == (grouped ? (SETS + 255) / 256 : SETS));
+            waves += stats.waves;
+            elapsed[round] = (uint64_t)(end.tv_sec - start.tv_sec) * 1000000000 +
+                             end.tv_nsec - start.tv_nsec;
+            venus_lanes_destroy(q);
+        }
+        qsort(elapsed, ROUNDS, sizeof(elapsed[0]), compare_budget_ns);
+        printf("venus-lanes allocation budget: mode=%s sets/frame=%u waves/frame=%llu "
+               "p50_ns/frame=%llu p95_ns/frame=%llu\n",
+               grouped ? "grouped" : "exclusive", SETS, (unsigned long long)(waves / ROUNDS),
+               (unsigned long long)elapsed[(ROUNDS - 1) / 2],
+               (unsigned long long)elapsed[ROUNDS - 1]);
+    }
+}
+
+
 int main(void)
 {
     test_parallel(VENUS_LANE_COMMAND, false);
@@ -520,10 +616,12 @@ int main(void)
     test_parallel(VENUS_LANE_DESCRIPTOR, true);
     test_cross_family_dependency();
     test_allocation_command_overlap();
+    test_grouped_allocations();
     test_namespace_and_capacity();
     test_seqno_registration();
     test_ring(false);
     test_ring(true);
+    test_descriptor_allocation_budget();
     puts("venus-lanes: mixed-family overlap, mutation dependencies, pool FIFO, seqno/fatal drain passed");
     return 0;
 }
