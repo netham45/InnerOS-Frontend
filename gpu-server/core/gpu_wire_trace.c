@@ -96,22 +96,28 @@ static void trace_poison(struct ps5wl_gpu_trace_writer *w, const char *reason)
 void ps5wl_gpu_trace_incomplete(struct ps5wl_gpu_trace_writer *w, const char *reason)
 {
     if (!w) return;
+    const char *message = reason ? reason : "capture incomplete";
     pthread_mutex_lock(&w->lock);
-    trace_poison(w, reason ? reason : "capture incomplete");
+    bool first = !w->incomplete;
+    trace_poison(w, message);
     pthread_mutex_unlock(&w->lock);
+    if (first && w->notice) w->notice(w->opaque, message);
 }
 void ps5wl_gpu_trace_incomplete_detail(struct ps5wl_gpu_trace_writer *w,
                                        const char *reason, uint64_t object,
                                        uint64_t bytes)
 {
     if (!w) return;
+    const char *message = reason ? reason : "capture incomplete";
     pthread_mutex_lock(&w->lock);
-    if (!w->incomplete) {
+    bool first = !w->incomplete;
+    if (first) {
         w->failed_object = object;
         w->failed_bytes = bytes;
-        trace_poison(w, reason ? reason : "capture incomplete");
+        trace_poison(w, message);
     }
     pthread_mutex_unlock(&w->lock);
+    if (first && w->notice) w->notice(w->opaque, message);
 }
 
 
@@ -338,6 +344,7 @@ void ps5wl_gpu_trace_emit(struct ps5wl_gpu_trace_writer *w,
     const unsigned char *a = first, *b = second;
     size_t a_left = first_bytes;
     pthread_mutex_lock(&w->lock);
+    bool was_incomplete = w->incomplete;
     do {
         size_t count = remaining < PS5WL_GPU_TRACE_MAX_CHUNK ? remaining : PS5WL_GPU_TRACE_MAX_CHUNK;
         if (w->incomplete || w->finishing) break;
@@ -375,7 +382,9 @@ void ps5wl_gpu_trace_emit(struct ps5wl_gpu_trace_writer *w,
             (remaining + PS5WL_GPU_TRACE_MAX_CHUNK - 1) / PS5WL_GPU_TRACE_MAX_CHUNK : 1;
         w->dropped_bytes += remaining;
     }
+    const char *reason = !was_incomplete && w->incomplete ? w->reason : NULL;
     pthread_mutex_unlock(&w->lock);
+    if (reason && w->notice) w->notice(w->opaque, reason);
 }
 
 void ps5wl_gpu_trace_bind_venus_context(struct ps5wl_gpu_trace_writer *w,
