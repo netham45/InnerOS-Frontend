@@ -1,0 +1,48 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: retire completed physical submissions when a device exits
+
+The AGC queue, ring and in-flight records are process-wide, but the only
+retirement trigger was the next submission. When the final device exits after
+a large command stream, its dedicated direct-memory backing can remain mapped
+and allocated indefinitely in an otherwise idle gpud. Retire only completed
+submissions under the physical queue's submit lock at winsys destruction.
+Never reclaim a submission still in flight, and keep the shared queue alive
+for the next device.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -71,6 +71,9 @@ struct radv_ps5_queue {
+ /* The process's queue, created by the first winsys; NULL if it cannot be. */
+ struct radv_ps5_queue *radv_ps5_queue_get(void);
+ 
++/* Reclaim completed ring records; caller holds queue->submit_lock. */
++void radv_ps5_queue_retire(struct radv_ps5_queue *queue);
++
+ /* The GPU's timestamp clock, read through the queue; 0 if it cannot be. */
+ uint64_t radv_ps5_read_gpu_clock(void);
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -732,7 +732,7 @@ ps5wl_radv_pf_drain(void)
+ 
+ /* Forgets the ring records the GPU has finished with. Called with the submit
+  * lock held. */
+-static void
++void
+ radv_ps5_queue_retire(struct radv_ps5_queue *queue)
+ {
+    const uint64_t completed = radv_ps5_queue_poll(queue);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -582,6 +582,11 @@ static simple_mtx_t radv_ps5_devices_lock = SIMPLE_MTX_INITIALIZER;
+ static void
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
++   struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
++   simple_mtx_lock(&queue->submit_lock);
++   radv_ps5_queue_retire(queue);
++   simple_mtx_unlock(&queue->submit_lock);
++
+    simple_mtx_lock(&radv_ps5_devices_lock);
+    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
+       if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)

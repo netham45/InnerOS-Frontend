@@ -1,0 +1,362 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: defer BO frees until the shared AGC queue retires them
+
+The PS5 winsys returned direct memory to the OS the moment a BO was
+destroyed. Nothing keeps a BO alive while a submission uses it (no kernel
+BO list), so RADV ring growth, Zink and vkFreeMemory could hand the PS5
+memory the GPU still writes: a console-wide GPU fault. Freed BOs now
+wait on the process queue until the marker passes the last submission;
+a lost queue keeps them. The TF ring cache is invalidated with its BO
+and on device teardown, and ring-programming failures mark the queue lost.
+---
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-10 00:42:56.718153125 +0000
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-10 00:43:01.710256735 +0000
+@@ -61,6 +61,7 @@
+          return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       }
+       bo->ws = ws;
++      bo->queue = ws->queue;
+       bo->flags = flags;
+       bo->sparse = true;
+       bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
+@@ -101,6 +102,7 @@
+       return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    bo->ws = ws;
++   bo->queue = ws->queue;
+    bo->flags = flags;
+    bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
+    bo->base.size = size;
+@@ -179,8 +181,7 @@
+ static void
+ radv_ps5_direct_free(struct radv_ps5_bo *bo)
+ {
+-   radv_ps5_memory_free(&bo->memory);
+-   free(bo);
++   radv_ps5_queue_defer_bo(bo->queue, bo);
+ }
+ 
+ void
+@@ -227,8 +228,8 @@
+    if (!bo)
+       return;
+    if (bo->sparse) {
+-      radv_ps5_vrange_release(&bo->memory);
+-      free(bo);
++      bo->retire_sparse = true;
++      radv_ps5_queue_defer_bo(ws->queue, bo);
+       return;
+    }
+    /* The application's memory stays its own. */
+@@ -345,12 +346,14 @@
+    }
+    bo->ws = ws;
+    bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
++   bo->queue = ws->queue;
+    bo->base.size = bo->memory.bytes;
+    bo->base.is_local = false;
+    bo->base.use_global_list = true;
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
+    p_atomic_inc(&ws->live_bos);
++   p_atomic_add(&ws->bytes_cpu, bo->memory.bytes);
+    p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
+    if (alloc_size)
+       *alloc_size = bo->memory.bytes;
+@@ -407,9 +410,18 @@
+    struct radv_ps5_bo *const range = radv_ps5_bo(parent);
+    if (!range->sparse || offset > range->memory.bytes || size > range->memory.bytes - offset)
+       return VK_ERROR_UNKNOWN;
++   /* Rebinding or unbinding changes GPU page tables immediately. The previous
++    * binding must not still be used by a submitted command stream. */
++   struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
++   simple_mtx_lock(&queue->submit_lock);
++   if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
++      simple_mtx_unlock(&queue->submit_lock);
++      return VK_ERROR_DEVICE_LOST;
++   }
+    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
+    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+                         : radv_ps5_vrange_unbind(at, size);
++   simple_mtx_unlock(&queue->submit_lock);
+    if (!done)
+       fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
+               (void *)at);
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-10 00:42:56.720153167 +0000
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-10 00:43:01.710256735 +0000
+@@ -940,6 +940,10 @@
+       return result;
+ 
+    simple_mtx_lock(&queue->submit_lock);
++   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
++      simple_mtx_unlock(&queue->submit_lock);
++      return VK_ERROR_DEVICE_LOST;
++   }
+ #if defined(__PROSPERO__) && PS5WL_PF
+    const uint64_t pf_locked = pf.t0 ? radv_ps5_pf_now() : 0;
+    if (pf.t0)
+@@ -947,22 +951,30 @@
+ #endif
+    /* AGC owns the tessellation factor ring's registers: the ring is handed to
+     * it, after the GPU has finished with the one it held. */
+-   if (ctx->tess_factor_ring_va && (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
+-                                    ctx->tess_factor_ring_size != queue->tess_factor_ring_size)) {
++   const bool change_tf_ring = ctx->tess_factor_ring_va &&
++      (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
++       ctx->tess_factor_ring_size != queue->tess_factor_ring_size);
++   if (change_tf_ring) {
+ #if defined(__PROSPERO__) && PS5WL_PF
+       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
+ #endif
+-      radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE);
++      if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE)) {
++         radv_ps5_queue_mark_lost(queue);
++         simple_mtx_unlock(&queue->submit_lock);
++         return VK_ERROR_DEVICE_LOST;
++      }
+ #if defined(__PROSPERO__) && PS5WL_PF
+       if (pf.t0)
+          radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, queue->submitted_seq, 2);
+ #endif
+       const int set = radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size);
+-      if (set != 0)
++      if (set != 0) {
+          fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing(0x%llx, %u) failed: 0x%08x\n",
+                  (unsigned long long)ctx->tess_factor_ring_va, ctx->tess_factor_ring_size, (unsigned)set);
+-      queue->tess_factor_ring_va = ctx->tess_factor_ring_va;
+-      queue->tess_factor_ring_size = ctx->tess_factor_ring_size;
++         radv_ps5_queue_mark_lost(queue);
++         simple_mtx_unlock(&queue->submit_lock);
++         return VK_ERROR_DEVICE_LOST;
++      }
+    }
+    /* The off-chip ring RADV allocated holds as many workgroups as its
+     * OFFCHIP_BUFFERING names; AGC starts with its own. */
+@@ -970,10 +982,18 @@
+       const uint32_t param = ctx->ws->info.hs_offchip_param;
+       const int set = radv_ps5_set_hs_offchip_param(G_03093C_OFFCHIP_GRANULARITY_GFX103(param),
+                                                     G_03093C_OFFCHIP_BUFFERING_GFX103(param));
+-      if (set != 0)
++      if (set != 0) {
+          fprintf(stderr, "radv/ps5: sceAgcDriverSetHsOffchipParam failed: 0x%08x\n", (unsigned)set);
++         radv_ps5_queue_mark_lost(queue);
++         simple_mtx_unlock(&queue->submit_lock);
++         return VK_ERROR_DEVICE_LOST;
++      }
+       queue->hs_offchip_param_set = true;
+    }
++   if (change_tf_ring) {
++      queue->tess_factor_ring_va = ctx->tess_factor_ring_va;
++      queue->tess_factor_ring_size = ctx->tess_factor_ring_size;
++   }
+    if (submit->cs_count == 0) {
+       /* Nothing for the GPU: the signals follow what was submitted before. */
+       const uint64_t last = queue->submitted_seq;
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-10 00:42:56.720153167 +0000
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-10 00:43:01.710256735 +0000
+@@ -87,6 +87,7 @@
+    queue->marker = (volatile uint32_t *)queue->marker_memory.cpu;
+    *queue->marker = 0;
+    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
++   simple_mtx_init(&queue->deferred_lock, mtx_plain);
+    simple_mtx_init(&queue->submit_lock, mtx_plain);
+    mtx_init(&queue->sync_lock, mtx_plain);
+    cnd_init(&queue->sync_cond);
+@@ -100,6 +101,93 @@
+    call_once(&radv_ps5_queue_once, radv_ps5_queue_create);
+    return radv_ps5_queue_instance;
+ }
++void
++radv_ps5_queue_mark_lost(struct radv_ps5_queue *queue)
++{
++   __atomic_store_n(&queue->lost, true, __ATOMIC_RELEASE);
++   __atomic_store_n(&radv_ps5_gpu_lost, 1, __ATOMIC_RELAXED);
++}
++
++
++/* Entries are intrusive BO nodes: destruction cannot fail from a host-memory
++ * allocation. The marker is the only proof that a direct allocation is safe
++ * to return to the OS. A sticky lost queue retains every pending allocation. */
++#define RADV_PS5_DEFERRED_MAX 256
++#define RADV_PS5_DEFERRED_MAX_BYTES (UINT64_C(256) << 20)
++
++static void
++radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue, uint64_t completed)
++{
++   simple_mtx_lock(&queue->deferred_lock);
++   while (!__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) && queue->deferred_first &&
++          queue->deferred_first->retire_seq <= completed) {
++      struct radv_ps5_bo *bo = queue->deferred_first;
++      queue->deferred_first = bo->retire_next;
++      if (!queue->deferred_first)
++         queue->deferred_last = NULL;
++      queue->deferred_count--;
++      queue->deferred_bytes -= bo->memory.bytes;
++      if (bo->retire_sparse)
++         radv_ps5_vrange_release(&bo->memory);
++      else
++         radv_ps5_memory_free(&bo->memory);
++      free(bo);
++   }
++   simple_mtx_unlock(&queue->deferred_lock);
++}
++
++void
++radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo)
++{
++   /* Serialize with submissions, including their marker publication. */
++   simple_mtx_lock(&queue->submit_lock);
++   /* AGC's physical TF ring can belong to this BO. Unpublish its cached VA
++    * before the allocation is retired, so a later device must set its own
++    * ring even if the allocator reuses this virtual address. */
++   const uint64_t ring_va = queue->tess_factor_ring_va;
++   const uint64_t base = (uint64_t)(uintptr_t)bo->memory.cpu;
++   if (ring_va >= base && ring_va - base < bo->memory.bytes) {
++      queue->tess_factor_ring_va = 0;
++      queue->tess_factor_ring_size = 0;
++   }
++   bo->retire_seq = queue->submitted_seq;
++   bo->retire_next = NULL;
++   simple_mtx_lock(&queue->deferred_lock);
++   if (queue->deferred_last)
++      queue->deferred_last->retire_next = bo;
++   else
++      queue->deferred_first = bo;
++   queue->deferred_last = bo;
++   queue->deferred_count++;
++   queue->deferred_bytes += bo->memory.bytes;
++   simple_mtx_unlock(&queue->deferred_lock);
++   simple_mtx_unlock(&queue->submit_lock);
++
++   radv_ps5_queue_poll(queue);
++   for (;;) {
++      simple_mtx_lock(&queue->deferred_lock);
++      const bool over = queue->deferred_count > RADV_PS5_DEFERRED_MAX ||
++                        queue->deferred_bytes > RADV_PS5_DEFERRED_MAX_BYTES;
++      const uint64_t oldest = queue->deferred_first ? queue->deferred_first->retire_seq : 0;
++      simple_mtx_unlock(&queue->deferred_lock);
++      if (!over || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) ||
++          !radv_ps5_queue_wait_seq(queue, oldest, OS_TIMEOUT_INFINITE))
++         break;
++   }
++}
++
++void
++radv_ps5_queue_drain(struct radv_ps5_queue *queue, bool wait)
++{
++   /* The caller need not own submit_lock. Lock only long enough to snapshot
++    * the final sequence; waiting under it would block other submitters. */
++   simple_mtx_lock(&queue->submit_lock);
++   const uint64_t last = queue->submitted_seq;
++   simple_mtx_unlock(&queue->submit_lock);
++   if (wait && !__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
++      radv_ps5_queue_wait_seq(queue, last, OS_TIMEOUT_INFINITE);
++   radv_ps5_queue_poll(queue);
++}
+ 
+ uint64_t
+ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
+@@ -125,6 +213,7 @@
+       }
+       known = seen;
+    }
++   radv_ps5_queue_reap_bos(queue, known);
+    return known;
+ }
+ 
+@@ -176,7 +265,7 @@
+          last = completed;
+          progress_at = now;
+       } else if (now - progress_at > RADV_PS5_STALL_NS) {
+-         __atomic_store_n(&radv_ps5_gpu_lost, 1, __ATOMIC_RELAXED);
++         radv_ps5_queue_mark_lost(queue);
+          fprintf(stderr, "radv/ps5: the GPU has not reached submission %" PRIu64 " (at %" PRIu64 ") in %u s\n", seq,
+                  completed, (unsigned)(RADV_PS5_STALL_NS / 1000000000));
+          return false;
+@@ -584,9 +673,14 @@
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
+    simple_mtx_lock(&queue->submit_lock);
++   /* No cached AGC TF pointer may survive this device generation. */
++   queue->tess_factor_ring_va = 0;
++   queue->tess_factor_ring_size = 0;
+    radv_ps5_queue_retire(queue);
++   const bool last_device = --queue->device_refs == 0;
+    simple_mtx_unlock(&queue->submit_lock);
+-
++   if (last_device)
++      radv_ps5_queue_drain(queue, true);
+    simple_mtx_lock(&radv_ps5_devices_lock);
+    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
+       if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)
+@@ -677,6 +771,9 @@
+    ws->debug_flags = debug_flags;
+    ws->perftest_flags = perftest_flags;
+    ws->queue = queue;
++   simple_mtx_lock(&queue->submit_lock);
++   queue->device_refs++;
++   simple_mtx_unlock(&queue->submit_lock);
+ #if defined(__PROSPERO__) && PS5WL_PF
+    radv_ps5_pf_init_queue(queue);
+ #endif
+diff -ru a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-12-10 00:42:56.720153167 +0000
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-12-10 00:43:01.711256756 +0000
+@@ -56,6 +56,13 @@
+    /* Written under submit_lock (submitted) or atomically (completed). */
+    uint64_t submitted_seq;
+    uint64_t completed_seq;
++   unsigned device_refs; /* Live winsyses sharing this physical queue. */
++   /* Separate from submit_lock: poll/wait can run with that lock held. */
++   simple_mtx_t deferred_lock;
++   struct radv_ps5_bo *deferred_first, *deferred_last;
++   unsigned deferred_count;
++   uint64_t deferred_bytes;
++   bool lost;
+ 
+    /* The tessellation factor ring AGC holds, and whether it holds RADV's
+     * off-chip parameter (submit_lock). */
+@@ -70,8 +77,9 @@
+ 
+ /* The process's queue, created by the first winsys; NULL if it cannot be. */
+ struct radv_ps5_queue *radv_ps5_queue_get(void);
+-
+-/* Reclaim completed ring records; caller holds queue->submit_lock. */
++/* A submit that cannot safely replace AGC's ring poisons the shared queue. */
++void radv_ps5_queue_mark_lost(struct radv_ps5_queue *queue);
++/* Caller holds submit_lock. A device exit reaps completed dedicated streams. */
+ void radv_ps5_queue_retire(struct radv_ps5_queue *queue);
+ 
+ /* The GPU's timestamp clock, read through the queue; 0 if it cannot be. */
+@@ -107,6 +115,7 @@
+ struct radv_ps5_bo {
+    struct radeon_winsys_bo base;
+    struct radv_ps5_winsys *ws;
++   struct radv_ps5_queue *queue;
+    struct radv_ps5_memory memory;
+    enum radeon_bo_flag flags;
+    struct radeon_bo_metadata metadata;
+@@ -126,6 +135,9 @@
+    unsigned direct_refs;
+    bool (*direct_release)(uint64_t);
+    struct radv_ps5_bo *direct_next;
++   uint64_t retire_seq;
++   struct radv_ps5_bo *retire_next;
++   bool retire_sparse;
+ };
+ 
+ static inline struct radv_ps5_bo *
+@@ -189,6 +201,10 @@
+ /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
+  * clock); false on timeout. */
+ bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
++/* Transfers ownership of an unreferenced BO to the process queue. */
++void radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo);
++/* Poll and release completed BOs; optionally wait for the last submission. */
++void radv_ps5_queue_drain(struct radv_ps5_queue *queue, bool wait);
+ 
+ /* The sync object type: binary, signalled by a submission's sequence number or
+  * by the host. The physical device builds timelines over it
