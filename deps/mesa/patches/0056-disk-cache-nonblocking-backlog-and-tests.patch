@@ -226,7 +226,7 @@ the native, no-GPU host test targets.
  
  #include "util/detect_os.h"
  #include "util/disk_cache_os.h"
-@@ -856,6 +859,152 @@
+@@ -856,6 +859,151 @@
  #endif
  }
  
