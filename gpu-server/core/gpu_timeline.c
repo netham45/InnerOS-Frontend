@@ -65,7 +65,7 @@ static int timeline_listener(unsigned port)
 static bool timeline_send(int fd, const char *data, size_t length)
 {
     while (length) {
-        ssize_t n = send(fd, data, length, MSG_DONTWAIT | MSG_NOSIGNAL);
+        ssize_t n = send(fd, data, length, MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         data += n;
@@ -74,9 +74,9 @@ static bool timeline_send(int fd, const char *data, size_t length)
     return true;
 }
 
-/* Mesa owns the write end of this socketpair. Always drain it, even if the PC
- * is absent or stalls: the bounded socket buffers must not block a GPU thread.
- * A partial JSON stream is deliberately reported as incomplete. */
+/* Mesa owns the write end of this socketpair. Socket buffers bound RAM while
+ * the worker forwards JSON to the PC; a stalled PC times out and the worker
+ * drains subsequent bytes with explicit drop counts instead of writing files. */
 static void *gpu_stream_worker(void *unused)
 {
     (void)unused;
@@ -89,7 +89,15 @@ static void *gpu_stream_worker(void *unused)
         if (n <= 0) break;
         if (pc < 0 && !broken) {
             pc = accept(gpu_listener, NULL, NULL);
-            if (pc < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            if (pc >= 0) {
+                struct timeval timeout = { .tv_sec = 2 };
+                if (setsockopt(pc, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) {
+                    ps5log("gpu timeline: GPU collector send timeout setup failed: %s", strerror(errno));
+                    close(pc);
+                    pc = -1;
+                    broken = true;
+                }
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 ps5log("gpu timeline: GPU collector accept failed: %s", strerror(errno));
                 broken = true;
             }
@@ -104,7 +112,7 @@ static void *gpu_stream_worker(void *unused)
         }
         size_t sent = 0;
         while (sent < (size_t)n) {
-            ssize_t m = send(pc, buffer + sent, (size_t)n - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+            ssize_t m = send(pc, buffer + sent, (size_t)n - sent, MSG_NOSIGNAL);
             if (m > 0) { sent += (size_t)m; continue; }
             if (m < 0 && errno == EINTR) continue;
             gpu_dropped_bytes += (size_t)n - sent;
@@ -260,6 +268,14 @@ void ps5wl_gpu_timeline_finish(void)
     atomic_store_explicit(&active, false, memory_order_relaxed);
     pthread_mutex_unlock(&lock);
     int client = accept(cpu_listener, NULL, NULL);
+    if (client >= 0) {
+        struct timeval timeout = { .tv_sec = 2 };
+        if (setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) {
+            ps5log("gpu timeline: CPU collector timeout setup failed: %s", strerror(errno));
+            close(client);
+            client = -1;
+        }
+    }
     unsigned emitted = 0;
     bool failed = client < 0;
     if (client >= 0) {
