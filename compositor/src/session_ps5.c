@@ -812,19 +812,21 @@ static bool ledger_end_byte(unsigned char byte, unsigned *matched) {
 /* The ring cursor, the guest text splitter and the SIGBUS matcher are shared by the diagnostics worker and the
  * HALT drain (ps5wl_session_halt_drain): one drain at a time. */
 static pthread_mutex_t guest_log_ring_lock = PTHREAD_MUTEX_INITIALIZER;
-#if PS5WL_PF
-/* PF has its own large core ring and cursor; the ordinary text ring never
- * receives PF bulk. Follow both every 50 ms, independently of snapshot work. */
+/* Keep complete lines across ring reads so capacity telemetry can bypass the
+ * ordinary text limiter without risking partial network records. */
 struct core_log_split {
 	char line[961]; /* at most 960 wire bytes of text, plus LF or NUL */
 	size_t used;
 	bool clipped;
 };
 static struct core_log_split core_text_split;
+#if PS5WL_PF
+/* PF has its own large core ring and cursor; the ordinary text ring never
+ * receives PF bulk. Follow both every 50 ms, independently of snapshot work. */
 static lkl_u64 core_pf_cursor;
 static pthread_t core_pf_thread;
 static atomic_bool core_pf_stop;
-
+#endif
 static void core_log_split_feed(struct core_log_split *split, const char *p,
 		size_t n, bool pf_only) {
 	while (n) {
@@ -867,6 +869,7 @@ static void core_log_split_feed(struct core_log_split *split, const char *p,
 	}
 }
 
+#if PS5WL_PF
 static void core_pf_drain(struct core_log_split *split) {
 	for (unsigned batch = 0; batch < 16; batch++) {
 		char buf[16384];
@@ -997,12 +1000,10 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 		guest_log_cursor = a.cursor;
 		if (a.out_lost_bytes)
 			wlr_log(WLR_ERROR, "guest-console: %u ring bytes overwritten", a.out_lost_bytes);
-#if PS5WL_PF
 		if (a.out_lost_bytes) {
 			core_text_split.used = 0;
 			core_text_split.clipped = false;
 		}
-#endif
 		if (a.out_len == 0) {
 			guest_text_idle();
 			break;
@@ -1010,11 +1011,7 @@ static bool guest_log_ring_drain(unsigned *ledger_match) {
 		ps5_safety_guest_printk();
 		/* wlroots forwards this directly to ps5log; do not queue ledger
 		 * records behind ordinary, potentially blocking guest snapshots. */
-#if PS5WL_PF
 		core_log_split_feed(&core_text_split, buf, a.out_len, false);
-#else
-		guest_text_feed(0, buf, a.out_len);
-#endif
 		if (ledger_match)
 			for (unsigned i = 0; i < a.out_len; i++)
 				if (ledger_end_byte((unsigned char)buf[i], ledger_match))
