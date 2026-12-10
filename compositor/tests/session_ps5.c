@@ -123,9 +123,11 @@ static unsigned direct_stats_lines;
 static char direct_stats_last[160];
 void _wlr_log(int importance, const char *fmt, ...) {
 	(void)importance;
-	if (!strcmp(fmt, "%s")) {
+	if (!strcmp(fmt, "[%s:%d] %s")) {
 		va_list telemetry_ap;
 		va_start(telemetry_ap, fmt);
+		(void)va_arg(telemetry_ap, const char *);
+		(void)va_arg(telemetry_ap, int);
 		const char *line = va_arg(telemetry_ap, const char *);
 		if (!strncmp(line, "ps5: stats: ptguard ", 20) ||
 				!strncmp(line, "ps5: stats: ptres ", 18)) {
