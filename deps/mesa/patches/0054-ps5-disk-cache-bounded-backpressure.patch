@@ -1,11 +1,10 @@
 From: ps5wl contributors
 Subject: [PATCH] disk_cache: replace the lossy write gate with four writer slots
 
-The older 16-MiB queue gate discarded writes whenever compiler workers
-produced data faster than cache workers could save it. On the next run those
-pipelines must compile again. Keep four existing cache workers and slots;
-the follow-up backlog patch makes enqueue nonblocking without growing the
-worker queue or silently dropping writes.
+Four writer slots bound concurrent disk writes; the following backlog patch
+keeps enqueue nonblocking and restores the 16-MiB admission cap over both
+queued and in-flight entries. Saturated writes are dropped before copying.
+The old util_queue byte gate cannot account for the backlog's drainer jobs.
 
 --- a/src/util/disk_cache.c
 +++ b/src/util/disk_cache.c

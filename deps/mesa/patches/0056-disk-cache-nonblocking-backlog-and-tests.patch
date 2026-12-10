@@ -1,10 +1,11 @@
 From: ps5wl contributors
-Subject: [PATCH] cache: drain nonblocking write backlog; test saturation and descriptor reuse
+Subject: [PATCH] cache: cap nonblocking write backlog; test saturation and descriptor reuse
 
 Copy cache writes into a per-cache FIFO and schedule at most four existing
-worker jobs to drain it. No producer waits for a writer or loses entries
-under saturation. Exercise persistent writes and RADV descriptor reuse
-with the native, no-GPU host test targets.
+worker jobs to drain it. Admit no more than 16 MiB of queued or in-flight
+entries; a saturated producer drops the write before copying without waiting
+for a writer. Exercise persistent writes and RADV descriptor reuse with
+the native, no-GPU host test targets.
 
 --- a/src/util/disk_cache_os.h
 +++ b/src/util/disk_cache_os.h
@@ -17,7 +18,7 @@ with the native, no-GPU host test targets.
  struct disk_cache {
     /* The path to the cache directory. */
     char *path;
-@@ -65,6 +67,11 @@
+@@ -65,6 +67,12 @@
     /* Thread queue for compressing and writing cache entries to disk */
     struct util_queue cache_queue;
     unsigned write_drops; /* atomic, reported when the cache is destroyed */
@@ -26,6 +27,7 @@ with the native, no-GPU host test targets.
 +   bool backlog_ready;
 +   struct disk_cache_put_job *backlog_head, *backlog_tail;
 +   unsigned backlog_workers;
++   size_t backlog_bytes;
  
     struct foz_db foz_db;
  
@@ -95,10 +97,34 @@ with the native, no-GPU host test targets.
        }
     }
  
-@@ -480,6 +488,54 @@
+@@ -480,6 +488,80 @@
     }
  }
  
++#define DISK_CACHE_QUEUED_BYTES_MAX (16u << 20)
++
++static void
++cache_release_put_bytes(struct disk_cache *cache, size_t size)
++{
++   mtx_lock(&cache->backlog_lock);
++   cache->backlog_bytes -= size;
++   mtx_unlock(&cache->backlog_lock);
++}
++
++static bool
++cache_reserve_put_bytes(struct disk_cache *cache, size_t size)
++{
++   mtx_lock(&cache->backlog_lock);
++   if (size > DISK_CACHE_QUEUED_BYTES_MAX - cache->backlog_bytes) {
++      mtx_unlock(&cache->backlog_lock);
++      __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
++      return false;
++   }
++   cache->backlog_bytes += size;
++   mtx_unlock(&cache->backlog_lock);
++   return true;
++}
++
 +/* Queue slots contain drainers, not individual writes. A producer never waits
 + * for a queue slot: at most four drainers can exist for this four-slot queue.
 + */
@@ -120,11 +146,13 @@ with the native, no-GPU host test targets.
 +         cache->backlog_tail = NULL;
 +      mtx_unlock(&cache->backlog_lock);
 +
++      const size_t size = dc_job->size;
 +      cache_put(dc_job, gdata, thread_index);
 +      if (dc_job->owns_data)
 +         destroy_put_job_nocopy(dc_job, gdata, thread_index);
 +      else
 +         destroy_put_job(dc_job, gdata, thread_index);
++      cache_release_put_bytes(cache, size);
 +   }
 +}
 +
@@ -150,7 +178,12 @@ with the native, no-GPU host test targets.
  struct blob_cache_entry {
     uint32_t uncompressed_size;
     uint8_t compressed_data[];
-@@ -577,9 +633,7 @@
+@@ -575,11 +659,13 @@
+ 
++   if (!cache_reserve_put_bytes(cache, size))
++      return;
++
+    struct disk_cache_put_job *dc_job =
        create_put_job(cache, key, (void*)data, size, cache_item_metadata, false);
  
     if (dc_job) {
@@ -159,9 +192,17 @@ with the native, no-GPU host test targets.
 -                         cache_put, destroy_put_job, dc_job->size);
 +      cache_append_put_job(cache, dc_job);
     } else {
++      cache_release_put_bytes(cache, size);
        __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
     }
-@@ -600,9 +654,7 @@
+@@ -598,11 +684,15 @@
+ 
++   if (!cache_reserve_put_bytes(cache, size)) {
++      free(data);
++      return;
++   }
++
+    struct disk_cache_put_job *dc_job =
        create_put_job(cache, key, data, size, cache_item_metadata, true);
  
     if (dc_job) {
@@ -170,6 +211,7 @@ with the native, no-GPU host test targets.
 -                         cache_put, destroy_put_job_nocopy, dc_job->size);
 +      cache_append_put_job(cache, dc_job);
     } else {
++      cache_release_put_bytes(cache, size);
        __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
        free(data);
 --- a/src/util/tests/cache_test.cpp
@@ -184,7 +226,7 @@ with the native, no-GPU host test targets.
  
  #include "util/detect_os.h"
  #include "util/disk_cache_os.h"
-@@ -856,6 +859,73 @@
+@@ -856,6 +859,149 @@
  #endif
  }
  
@@ -245,6 +287,82 @@ with the native, no-GPU host test targets.
 +         EXPECT_EQ(size, sizeof(data[i]));
 +         EXPECT_EQ(memcmp(result, data[i], sizeof(data[i])), 0);
 +      }
++      free(result);
++   }
++   disk_cache_destroy(cache);
++   os_set_option("MESA_DISK_CACHE_DATABASE", "false", true);
++   os_unset_option("MESA_DISK_CACHE_DATABASE_NUM_PARTS");
++   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
++   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0);
++#endif
++}
++TEST_F(Cache, DatabaseWriteQueueCap)
++{
++#ifndef ENABLE_SHADER_CACHE
++   GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
++#else
++   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
++   os_set_option("MESA_DISK_CACHE_DATABASE", "true", true);
++   os_set_option("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "1", true);
++   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64M", true);
++   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP "/queue_cap", true);
++   if (mkdir(CACHE_TEST_TMP, 0755) && errno != EEXIST)
++      GTEST_FAIL() << "Cannot create queue cap test directory";
++
++   struct disk_cache *cache = disk_cache_create("test", "queue_cap", 0);
++   ASSERT_NE(cache, nullptr);
++   ASSERT_EQ(cache->type, DISK_CACHE_DATABASE);
++   constexpr size_t entry_size = 1u << 20;
++   constexpr unsigned count = 17;
++   char *data = static_cast<char *>(malloc(entry_size));
++   ASSERT_NE(data, nullptr);
++   memset(data, 0, entry_size);
++   cache_key keys[count];
++   std::atomic<bool> done = false;
++
++   /* Keep all four writers blocked: their in-flight copies must count toward
++    * the same 16-MiB bound as entries waiting in the FIFO.
++    */
++   simple_mtx_lock(&cache->cache_db.lock);
++   std::thread producer([&] {
++      for (unsigned i = 0; i < count; ++i) {
++         snprintf(data, entry_size, "capped entry %u", i);
++         disk_cache_compute_key(cache, data, entry_size, keys[i]);
++         disk_cache_put(cache, keys[i], data, entry_size, nullptr);
++      }
++      done.store(true, std::memory_order_release);
++   });
++   const auto deadline = std::chrono::steady_clock::now() +
++                         std::chrono::milliseconds(500);
++   while (!done.load(std::memory_order_acquire) &&
++          std::chrono::steady_clock::now() < deadline)
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++   const bool nonblocking = done.load(std::memory_order_acquire);
++   mtx_lock(&cache->backlog_lock);
++   const size_t queued_bytes = cache->backlog_bytes;
++   mtx_unlock(&cache->backlog_lock);
++   const unsigned dropped = __atomic_load_n(&cache->write_drops, __ATOMIC_RELAXED);
++   simple_mtx_unlock(&cache->cache_db.lock);
++   producer.join();
++   EXPECT_TRUE(nonblocking) << "disk_cache_put stalled when the backlog filled";
++   EXPECT_EQ(queued_bytes, 16u << 20);
++   EXPECT_EQ(dropped, 1u);
++   disk_cache_wait_for_idle(cache);
++   EXPECT_EQ(cache->backlog_bytes, 0u);
++   disk_cache_destroy(cache);
++   free(data);
++
++   cache = disk_cache_create("test", "queue_cap", 0);
++   ASSERT_NE(cache, nullptr);
++   for (unsigned i = 0; i < count; ++i) {
++      size_t size = 0;
++      void *result = disk_cache_get(cache, keys[i], &size);
++      if (i == 16)
++         EXPECT_EQ(result, nullptr) << "saturated entry was written";
++      else
++         EXPECT_NE(result, nullptr) << "accepted entry " << i << " was lost";
++      if (result)
++         EXPECT_EQ(size, entry_size);
 +      free(result);
 +   }
 +   disk_cache_destroy(cache);

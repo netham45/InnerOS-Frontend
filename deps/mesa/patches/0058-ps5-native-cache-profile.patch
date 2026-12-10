@@ -60,6 +60,12 @@ cache whose owner might have been destroyed.
 +         PROFILE_INC(writes);
 +      }
     } else if (dc_job->cache->type == DISK_CACHE_MULTI_FILE) {
+@@ -514,4 +540,5 @@
+    if (size > DISK_CACHE_QUEUED_BYTES_MAX - cache->backlog_bytes) {
+       mtx_unlock(&cache->backlog_lock);
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
++      PROFILE_INC(failures);
+       return false;
 @@ -627,5 +653,6 @@
  {
     if (!util_queue_is_initialized(&cache->cache_queue)) {

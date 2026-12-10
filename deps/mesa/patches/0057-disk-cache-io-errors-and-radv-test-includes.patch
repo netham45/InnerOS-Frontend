@@ -25,7 +25,7 @@ Expose Vulkan headers to RADV's native descriptor reuse test.
  
     if (cache && __atomic_load_n(&cache->write_drops, __ATOMIC_RELAXED))
 -      mesa_logw("disk shader cache: dropped %u writes (allocation or queue unavailable)",
-+      mesa_logw("disk shader cache: failed %u writes (allocation, queue unavailable, or I/O)",
++      mesa_logw("disk shader cache: failed %u writes (allocation, backlog full, queue unavailable, or I/O)",
                  __atomic_load_n(&cache->write_drops, __ATOMIC_RELAXED));
  
     ralloc_free(cache);
