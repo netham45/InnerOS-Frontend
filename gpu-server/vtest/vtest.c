@@ -731,12 +731,10 @@ static int capture_initialize(void)
 {
     const char *path = getenv("PS5WL_GPUD_TRACE_PATH");
 #if PS5WL_GPUD_CAPTURE_DEFAULT
-    /* Diagnostic build (make GPU_CAPTURE=1): capture in the native captures
-     * directory, 3 GiB limit; the hashes mark it "unverified diagnostic". */
+    /* Diagnostic build (make GPU_CAPTURE=1): keep the capture name only
+     * as metadata; PS5 capture data goes to TCP, never the filesystem. */
     static char default_path[sizeof(PS5WL_DATA_ROOT "/captures/gpud-.p5g") + 20];
     if (!path) {
-        mkdir(PS5WL_DATA_ROOT, 0700);
-        mkdir(PS5WL_DATA_ROOT "/captures", 0700);
         snprintf(default_path, sizeof(default_path), PS5WL_DATA_ROOT "/captures/gpud-%lld.p5g", (long long)time(NULL));
         path = default_path;
         setenv("PS5WL_GPUD_TRACE_LIMIT_BYTES", "3221225472", 0);
@@ -758,19 +756,10 @@ static int capture_initialize(void)
     char *end;
     unsigned long long limit = strtoull(size, &end, 10);
     if (errno || !*size || *end) return -EINVAL;
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -errno;
-    capture = ps5wl_gpu_trace_start_fd(fd, (uint64_t)limit, source, mesa,
-                                       capture_notice, NULL);
-    if (!capture) {
-        int error = errno;
-        close(fd);
-        unlink(path);
-        return -error;
-    }
-#if PS5WL_GPUD_CAPTURE_DEFAULT
-    ps5log("gpud wire capture on path=%s limit=%llu", path, limit);
-#endif
+    capture = ps5wl_gpu_trace_start_tcp(7727, (uint64_t)limit, source, mesa,
+                                        capture_notice, NULL);
+    if (!capture) return -errno;
+    ps5log("gpud wire capture TCP port=7727 name=%s limit=%llu", path, limit);
     return 0;
 }
 /* A GPUD worker never performs file IO; all capture bytes enter the bounded
@@ -7969,6 +7958,9 @@ int gpud_vtest_start(const char *path)
         }
 #endif
         close(listener); listener = -1; close(listener_wake[0]); close(listener_wake[1]); unlink(path);
+#ifdef PS5WL_GPU_TIMELINE
+        ps5wl_gpu_timeline_shutdown();
+#endif
         return -error;
     }
     accepting = true;
@@ -8131,6 +8123,9 @@ int gpud_vtest_drain(unsigned ms)
         virgl_cleanup_started = false;
         virgl_cleanup_done = false;
     }
+#endif
+#ifdef PS5WL_GPU_TIMELINE
+    if (done) ps5wl_gpu_timeline_shutdown();
 #endif
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     if (done) gpud_submit_pc_uninstall();

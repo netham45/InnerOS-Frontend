@@ -1,0 +1,46 @@
+--- a/src/util/perf/u_trace.c
++++ b/src/util/perf/u_trace.c
+@@ -26,1 +26,3 @@
+ #include <inttypes.h>
++#include <stdlib.h>
++#include <unistd.h>
+@@ -322,5 +324,15 @@
+ trace_file_fini(void)
+ {
++   if (!u_trace_state.trace_file)
++      return;
+    fclose(u_trace_state.trace_file);
+    u_trace_state.trace_file = NULL;
+ }
++
++/* Called after all GPU contexts and their u_trace queues have drained. */
++__attribute__((visibility("default"))) void
++ps5wl_mesa_gpu_trace_close(void)
++{
++   if (u_trace_state.trace_file && u_trace_state.trace_file != stdout)
++      trace_file_fini();
++}
+@@ -329,9 +341,22 @@
+ u_trace_state_init_once(void)
+ {
+    u_trace_state.enabled_traces =
+       debug_get_flags_option("MESA_GPU_TRACES", config_control, 0);
++   const char *stream_fd = getenv("PS5WL_GPU_TRACE_FD");
+    const char *tracefile_name = debug_get_option_trace_file();
+-   if (tracefile_name && __normal_user()) {
++   if (stream_fd && __normal_user()) {
++      int fd = atoi(stream_fd);
++      int owned = fd > 0 ? dup(fd) : -1;
++      if (owned >= 0) {
++         u_trace_state.trace_file = fdopen(owned, "w");
++         if (!u_trace_state.trace_file)
++            close(owned);
++         else
++            atexit(trace_file_fini);
++      }
++      if (!u_trace_state.trace_file)
++         fprintf(stderr, "Mesa GPU timeline: socket stream unavailable\n");
++   } else if (tracefile_name && __normal_user()) {
+       u_trace_state.trace_file = fopen(tracefile_name, "w");
+       if (u_trace_state.trace_file != NULL) {
+         atexit(trace_file_fini);

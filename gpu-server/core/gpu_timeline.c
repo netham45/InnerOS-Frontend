@@ -1,20 +1,21 @@
-/* One opt-in native capture. Hot scopes never open or write a file. */
+/* One opt-in native capture. Hot scopes only append to bounded RAM. */
 #include "gpu_timeline.h"
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-#include <zlib.h>
 
 #include "ps5log.h"
 
@@ -23,8 +24,8 @@
 #define SECOND UINT64_C(1000000000)
 #define RUN_DELAY (60 * SECOND)
 #define RUN_TIME (6 * SECOND)
-#define ARTIFACT_LIMIT (64u * 1024u * 1024u)
-#define ARTIFACT_CHUNK 224u
+#define CPU_PORT 7728
+#define GPU_PORT 7729
 
 struct event {
     uint64_t start, end, tid;
@@ -37,21 +38,90 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool active;
 static struct event *events;
 static unsigned used, dropped;
-static int cpu_fd = -1;
+static int cpu_listener = -1, gpu_listener = -1, gpu_sink = -1, gpu_write = -1;
+static pthread_t gpu_worker;
 static uint64_t start_ns, stop_ns, clock_lo, clock_gpu_ns, clock_hi;
-static char cpu_path[sizeof(PS5WL_DATA_ROOT "/captures/timeline-9999999999-99999.cpu") + 16];
-static char gpu_path[sizeof(cpu_path)];
-static char artifact_id[48];
-static struct {
-    z_stream stream;
-    uint64_t left;
-    uLong crc;
-    unsigned index, seq;
-    int fd;
-    unsigned char input[8192];
-} artifact = { .fd = -1 };
+static unsigned long long gpu_dropped_bytes;
 
-static void artifact_close(void);
+static int timeline_listener(unsigned port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int reuse = 1;
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) ||
+        bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 1)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+    return fd;
+}
+
+static bool timeline_send(int fd, const char *data, size_t length)
+{
+    while (length) {
+        ssize_t n = send(fd, data, length, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        data += n;
+        length -= (size_t)n;
+    }
+    return true;
+}
+
+/* Mesa owns the write end of this socketpair. Always drain it, even if the PC
+ * is absent or stalls: the bounded socket buffers must not block a GPU thread.
+ * A partial JSON stream is deliberately reported as incomplete. */
+static void *gpu_stream_worker(void *unused)
+{
+    (void)unused;
+    int pc = -1;
+    unsigned char buffer[8192];
+    bool broken = false;
+    for (;;) {
+        ssize_t n = recv(gpu_sink, buffer, sizeof(buffer), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        if (pc < 0 && !broken) {
+            pc = accept(gpu_listener, NULL, NULL);
+            if (pc < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                ps5log("gpu timeline: GPU collector accept failed: %s", strerror(errno));
+                broken = true;
+            }
+        }
+        if (pc < 0 || broken) {
+            gpu_dropped_bytes += (unsigned long long)n;
+            if (!broken)
+                ps5log("gpu timeline: GPU collector absent; stream incomplete dropped_bytes=%llu",
+                       gpu_dropped_bytes);
+            broken = true;
+            continue;
+        }
+        size_t sent = 0;
+        while (sent < (size_t)n) {
+            ssize_t m = send(pc, buffer + sent, (size_t)n - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (m > 0) { sent += (size_t)m; continue; }
+            if (m < 0 && errno == EINTR) continue;
+            gpu_dropped_bytes += (size_t)n - sent;
+            ps5log("gpu timeline: GPU stream incomplete dropped_bytes=%llu", gpu_dropped_bytes);
+            close(pc);
+            pc = -1;
+            broken = true;
+            break;
+        }
+    }
+    if (gpu_dropped_bytes)
+        ps5log("gpu timeline: GPU stream incomplete dropped_bytes=%llu", gpu_dropped_bytes);
+    if (pc >= 0) close(pc);
+    close(gpu_sink);
+    close(gpu_listener);
+    return NULL;
+}
 
 static uint64_t now_ns(void)
 {
@@ -63,34 +133,56 @@ static uint64_t now_ns(void)
 void ps5wl_gpu_timeline_prepare(void)
 {
     const uint64_t start = now_ns() + RUN_DELAY;
-    char range[64];
-    (void)mkdir(PS5WL_DATA_ROOT "/captures", 0700);
-    long long epoch = (long long)time(NULL);
-    snprintf(cpu_path, sizeof(cpu_path), PS5WL_DATA_ROOT "/captures/timeline-%lld-%d.cpu", epoch, getpid());
-    snprintf(artifact_id, sizeof(artifact_id), "%lld.%d", epoch, getpid());
-    snprintf(gpu_path, sizeof(gpu_path), PS5WL_DATA_ROOT "/captures/timeline-%lld-%d.gpu.json", epoch, getpid());
-    snprintf(range, sizeof(range), "%" PRIu64 ":%" PRIu64, start, start + RUN_TIME);
-    cpu_fd = open(cpu_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (cpu_fd < 0) {
-        ps5log("gpu timeline: cannot open %s: %s", cpu_path, strerror(errno));
+    char range[64], sink_fd[32];
+    cpu_listener = timeline_listener(CPU_PORT);
+    gpu_listener = timeline_listener(GPU_PORT);
+    int pair[2];
+    if (cpu_listener < 0 || gpu_listener < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) {
+        ps5log("gpu timeline: cannot open TCP collectors: %s", strerror(errno));
+        if (cpu_listener >= 0) close(cpu_listener);
+        if (gpu_listener >= 0) close(gpu_listener);
+        cpu_listener = gpu_listener = -1;
         return;
     }
+    gpu_sink = pair[0];
+    int flags = fcntl(gpu_listener, F_GETFL);
+    int cpu_flags = fcntl(cpu_listener, F_GETFL);
+    if (flags < 0 || cpu_flags < 0 ||
+        fcntl(gpu_listener, F_SETFL, flags | O_NONBLOCK) ||
+        fcntl(cpu_listener, F_SETFL, cpu_flags | O_NONBLOCK)) {
+        ps5log("gpu timeline: collector nonblocking failed: %s", strerror(errno));
+        close(pair[0]); close(pair[1]); close(cpu_listener); close(gpu_listener);
+        cpu_listener = gpu_listener = gpu_sink = -1;
+        return;
+    }
+    snprintf(sink_fd, sizeof(sink_fd), "%d", pair[1]);
+    snprintf(range, sizeof(range), "%" PRIu64 ":%" PRIu64, start, start + RUN_TIME);
     events = malloc(EVENT_CAP * sizeof(*events));
-    if (!events || setenv("MESA_GPU_TRACEFILE", gpu_path, 1) ||
+    if (!events || setenv("PS5WL_GPU_TRACE_FD", sink_fd, 1) ||
         setenv("MESA_GPU_TRACES", "print_json", 1) ||
         setenv("PS5WL_RADV_TRACE_RANGE_NS", range, 1)) {
         ps5log("gpu timeline: cannot arm capture: %s", strerror(errno));
         free(events);
         events = NULL;
-        close(cpu_fd);
-        unlink(cpu_path);
-        cpu_fd = -1;
+        close(pair[0]); close(pair[1]); close(cpu_listener); close(gpu_listener);
+        cpu_listener = gpu_listener = gpu_sink = -1;
         return;
     }
+    int error = pthread_create(&gpu_worker, NULL, gpu_stream_worker, NULL);
+    if (error) {
+        ps5log("gpu timeline: GPU stream worker failed: %s", strerror(error));
+        unsetenv("PS5WL_GPU_TRACE_FD");
+        free(events);
+        events = NULL;
+        close(pair[0]); close(pair[1]); close(cpu_listener); close(gpu_listener);
+        cpu_listener = gpu_listener = gpu_sink = -1;
+        return;
+    }
+    gpu_write = pair[1];
     start_ns = start;
     stop_ns = start + RUN_TIME;
-    ps5log("gpu timeline: armed; start in 60s for 6s, cpu=%s gpu=%s deadline_ns=%" PRIu64,
-           cpu_path, gpu_path, stop_ns);
+    ps5log("gpu timeline: armed; start in 60s for 6s, CPU TCP=%u GPU TCP=%u deadline_ns=%" PRIu64,
+           CPU_PORT, GPU_PORT, stop_ns);
 }
 
 uint64_t ps5wl_gpu_timeline_begin(void)
@@ -163,137 +255,57 @@ void ps5wl_gpu_timeline_vk_end(uint64_t start, const char *name)
 
 void ps5wl_gpu_timeline_finish(void)
 {
-    if (cpu_fd < 0) {
-        if (artifact.fd >= 0)
-            artifact_close();
-        return;
-    }
+    if (cpu_listener < 0) return;
     pthread_mutex_lock(&lock);
     atomic_store_explicit(&active, false, memory_order_relaxed);
     pthread_mutex_unlock(&lock);
-    FILE *out = fdopen(cpu_fd, "w");
-    if (out) {
-        fprintf(out, "P5TL1\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%u\t%u\n",
-                clock_lo, clock_gpu_ns, clock_hi, used, dropped);
-        for (unsigned i = 0; i < used; i++) {
+    int client = accept(cpu_listener, NULL, NULL);
+    unsigned emitted = 0;
+    bool failed = client < 0;
+    if (client >= 0) {
+        char line[256];
+        int n = snprintf(line, sizeof(line), "P5TL1\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%u\t%u\n",
+                         clock_lo, clock_gpu_ns, clock_hi, used, dropped);
+        failed = n < 0 || (size_t)n >= sizeof(line) || !timeline_send(client, line, (size_t)n);
+        for (unsigned i = 0; i < used && !failed; i++) {
             const struct event *e = &events[i];
-            if (fprintf(out, "%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%c\t%u\t%u\t%s\n",
-                        e->start, e->end, e->tid, e->kind, e->ctx, e->arg, e->name) < 0)
-                break;
+            n = snprintf(line, sizeof(line), "%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%c\t%u\t%u\t%s\n",
+                         e->start, e->end, e->tid, e->kind, e->ctx, e->arg, e->name);
+            failed = n < 0 || (size_t)n >= sizeof(line) || !timeline_send(client, line, (size_t)n);
+            if (!failed) emitted++;
         }
-        if (fclose(out))
-            ps5log("gpu timeline: CPU trace write failed: %s", strerror(errno));
-    } else {
-        ps5log("gpu timeline: fdopen failed: %s", strerror(errno));
-        close(cpu_fd);
+        close(client);
     }
+    close(cpu_listener);
+    cpu_listener = -1;
+    ps5log("gpu timeline: CPU stream %s events=%u dropped=%u network_dropped=%u calibration_gpu_ns=%" PRIu64,
+           failed ? "incomplete" : "complete", used, dropped, used - emitted, clock_gpu_ns);
     free(events);
     events = NULL;
-    cpu_fd = -1;
-    ps5log("gpu timeline: CPU file closed events=%u dropped=%u calibration_gpu_ns=%" PRIu64,
-           used, dropped, clock_gpu_ns);
 }
 
-static const char *artifact_kind(void)
+void ps5wl_gpu_timeline_shutdown(void)
 {
-    return artifact.index == 0 ? "cpu" : "gpu";
-}
-
-static void artifact_close(void)
-{
-    deflateEnd(&artifact.stream);
-    close(artifact.fd);
-    artifact.fd = -1;
-    artifact.index++;
-}
-
-/* Retransmit compressed captures using the existing collector; never read
- * from a renderer thread, open an extra listener, or fill the 256-line ring
- * in one go. The receiver verifies the raw length and CRC, not log timing. */
-static void artifact_tick(void)
-{
-    if (artifact.index >= 2)
-        return;
-    if (artifact.fd < 0) {
-        const char *path = artifact.index == 0 ? cpu_path : gpu_path;
-        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        struct stat st;
-        if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-            st.st_size <= 0 || st.st_size > (off_t)ARTIFACT_LIMIT) {
-            ps5log("gpu timeline artifact id=%s kind=%s error=unavailable", artifact_id, artifact_kind());
-            if (fd >= 0)
-                close(fd);
-            artifact.index++;
-            return;
-        }
-        memset(&artifact.stream, 0, sizeof(artifact.stream));
-        if (deflateInit(&artifact.stream, Z_BEST_SPEED) != Z_OK) {
-            ps5log("gpu timeline artifact id=%s kind=%s error=compress-init", artifact_id, artifact_kind());
-            close(fd);
-            artifact.index++;
-            return;
-        }
-        artifact.fd = fd;
-        artifact.left = (uint64_t)st.st_size;
-        artifact.crc = crc32(0, Z_NULL, 0);
-        artifact.seq = 0;
-        ps5log("gpu timeline artifact id=%s kind=%s begin bytes=%" PRIu64,
-               artifact_id, artifact_kind(), artifact.left);
+    ps5wl_gpu_timeline_finish();
+    if (gpu_write < 0) return;
+    void (*mesa_close)(void) = dlsym(RTLD_DEFAULT, "ps5wl_mesa_gpu_trace_close");
+    if (mesa_close) mesa_close();
+    else {
+        ps5log("gpu timeline: Mesa stream close hook unavailable; GPU stream incomplete");
+        shutdown(gpu_sink, SHUT_RD);
     }
-
-    static const char hex[] = "0123456789abcdef";
-    for (unsigned work = 0; work < 24; work++) {
-        if (!artifact.stream.avail_in && artifact.left) {
-            size_t need = artifact.left < sizeof(artifact.input) ? (size_t)artifact.left : sizeof(artifact.input);
-            ssize_t count = read(artifact.fd, artifact.input, need);
-            if (count < 0 && errno == EINTR)
-                return;
-            if (count <= 0)
-                goto fail;
-            artifact.left -= (uint64_t)count;
-            artifact.crc = crc32(artifact.crc, artifact.input, (uInt)count);
-            artifact.stream.next_in = artifact.input;
-            artifact.stream.avail_in = (uInt)count;
-        }
-
-        unsigned char data[ARTIFACT_CHUNK];
-        artifact.stream.next_out = data;
-        artifact.stream.avail_out = sizeof(data);
-        int rc = deflate(&artifact.stream, artifact.left ? Z_NO_FLUSH : Z_FINISH);
-        if (rc != Z_OK && rc != Z_STREAM_END)
-            goto fail;
-        unsigned len = sizeof(data) - artifact.stream.avail_out;
-        if (len) {
-            char encoded[ARTIFACT_CHUNK * 2 + 1];
-            for (unsigned i = 0; i < len; i++) {
-                encoded[2 * i] = hex[data[i] >> 4];
-                encoded[2 * i + 1] = hex[data[i] & 15];
-            }
-            encoded[2 * len] = '\0';
-            ps5log("gpu timeline artifact id=%s kind=%s chunk seq=%u data=%s",
-                   artifact_id, artifact_kind(), artifact.seq++, encoded);
-        }
-        if (rc == Z_STREAM_END) {
-            ps5log("gpu timeline artifact id=%s kind=%s end chunks=%u crc32=%08lx",
-                   artifact_id, artifact_kind(), artifact.seq, artifact.crc);
-            artifact_close();
-            return;
-        }
-    }
-    return;
-fail:
-    ps5log("gpu timeline artifact id=%s kind=%s error=interrupted", artifact_id, artifact_kind());
-    artifact_close();
+    close(gpu_write);
+    gpu_write = -1;
+    pthread_join(gpu_worker, NULL);
+    gpu_sink = gpu_listener = -1;
+    unsetenv("PS5WL_GPU_TRACE_FD");
 }
+
 
 void ps5wl_gpu_timeline_tick(void)
 {
     const uint64_t now = now_ns();
-    if (cpu_fd < 0) {
-        if (stop_ns && now >= stop_ns + 2 * SECOND)
-            artifact_tick();
-        return;
-    }
+    if (cpu_listener < 0) return;
     if (now >= stop_ns) {
         ps5wl_gpu_timeline_finish();
     } else if (now >= start_ns && !atomic_load_explicit(&active, memory_order_relaxed)) {

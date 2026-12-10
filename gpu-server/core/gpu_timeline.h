@@ -6,6 +6,8 @@
 void ps5wl_gpu_timeline_prepare(void);
 void ps5wl_gpu_timeline_tick(void);
 void ps5wl_gpu_timeline_finish(void);
+/* After Mesa contexts drain, close the JSON stream and join its relay. */
+void ps5wl_gpu_timeline_shutdown(void);
 uint64_t ps5wl_gpu_timeline_begin(void);
 void ps5wl_gpu_timeline_gl_end(uint64_t start, const char *name);
 void ps5wl_gpu_timeline_vk_end(uint64_t start, const char *name);

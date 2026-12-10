@@ -453,22 +453,47 @@ remainder after subtracting nested `glDraw*` averaged
 This did not demonstrate a PS5 throughput improvement; one run per
 build is insufficient to attribute the lower Present rate to the patch.
 
+## PS5 GPU wire capture (default off)
+
+`PS5WL_GPUD_TRACE_PATH=/data/ps5wl/captures/<name>.p5g` arms a diagnostic
+capture, subject to the required decimal `PS5WL_GPUD_TRACE_LIMIT_BYTES` and
+source/RADV SHA-256 receipt variables. `gpu-server/build.py ps5 --capture`
+uses a 3 GiB limit and a diagnostic capture name. The name is metadata only:
+gpud listens on PS5 TCP port **7727**, and the PC saves the socket byte stream
+directly to `<name>.p5g`; nothing is created in `captures/` on the PS5.
+The stream retains the exact little-endian `P5GTRC1` header and ordered
+56-byte records with their raw payloads. Only an `END` record certifies a
+complete capture; `INCOMPLETE`, EOF or stream failure means no replay.
+RAM queue capacity is 72 one-MiB chunks; if the PC never connects or cannot
+keep up, gpud logs the failure and dropped records/bytes. Connect the PC
+before triggering capture.
+Run `tools/gpu-capture.py <PS5-IP> --wire gpud.p5g` on the PC after gpud
+starts and before submitting GPU commands.
+
 ## PS5 GPU timeline (frontend v0.1.13 diagnostic)
 
 `PS5WL_GPU_TIMELINE=1` enables `--phase-hist`, the bounded virgl trace
 backend, libepoxy's generated GL/EGL calls, the Zink Vulkan dispatch table
 and RADV's native `u_trace` GPU timestamp ranges. It is off in normal builds.
-On startup `gpu timeline: armed` names the two files in `captures/`.
-Wait for the capture window (60 seconds after arming) and invoke Overview
-through KWin's D-Bus shortcut without restarting KWin. One session captures
-one six-second window. After closing, gpud relays both files through the
-existing ACK stream as `gpu timeline artifact id=<epoch.pid> kind=<cpu|gpu>`.
-Wait for both `end` records. The extractor checks sequence, size and CRC.
+On startup `gpu timeline: armed` reports two TCP listeners on the PS5:
+CPU `7728` and Mesa GPU JSON `7729`. Connect a PC collector to both before
+the 60-second capture window and save each raw stream as
+`timeline-<epoch>-<pid>.cpu` and `timeline-<epoch>-<pid>.gpu.json`.
+The CPU stream uses unchanged `P5TL1` tab-separated rows; the GPU stream
+uses Mesa's unchanged `print_json` array. Neither artifact is written on the
+PS5. If the PC is absent or stops reading, bounded buffers drop bytes/events
+and gpud logs `incomplete` with drop counts; never accept a partial stream as
+a complete trace. A GPU JSON stream closes at Mesa process exit, not at the
+end of the six-second window.
+Run `tools/gpu-capture.py <PS5-IP> --timeline timeline` on the PC after
+gpud starts and before the capture window; it saves `timeline.cpu` and
+`timeline.gpu.json`.
 
 ```sh
-tools/gpu-timeline.py --ack ack-markers.log --capture-id "$capture_id" \
-  --tsc-khz 1596300 > overview.chrome.json
+tools/gpu-timeline.py timeline.cpu timeline.gpu.json --tsc-khz 1596300 \
+  > overview.chrome.json
 ```
+
 
 Use the measured `gpipe cmd-clock tsc_khz` for that boot. Open the resulting
 Chrome Trace Event JSON in [Perfetto](https://ui.perfetto.dev). CPU tracks are

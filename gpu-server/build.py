@@ -122,7 +122,7 @@ def main():
     p.add_argument('--host3d', action='store_true', help='enable tested persistent HOST3D GL blobs (off by default)')
     p.add_argument('--vtest-trace', action='store_true', help='PS5 diagnostic: log the last Venus vtest command after five idle seconds (off by default)')
     p.add_argument('--log-fwd', action='store_true', help='diagnostic: forward the process stderr (Mesa/Zink/RADV logs) to the console collector, rate limited (off by default)')
-    p.add_argument('--capture', action='store_true', help='diagnostic: record the gpud wire (every request incl. virgl command streams) to /data/ps5wl/captures/gpud-<time>.p5g, 3 GiB limit (off by default)')
+    p.add_argument('--capture', action='store_true', help='diagnostic: stream gpud wire (every request incl. virgl command streams) to PC via TCP 7727, .p5g binary, 3 GiB limit (off by default)')
     p.add_argument('--draw-sections', action='store_true', help='PS5 diagnostic (needs --phase-hist): time each section of every vrend draw (phase-hist draw-sections line); a TSC read per section, off by default')
     p.add_argument('--phase-hist', action='store_true', help='PS5 diagnostic: per-request phase, vrend fence and poll-wake histograms every 15 s (off by default)')
     p.add_argument('--submit-pc-profile', action='store_true', help='PS5 diagnostic: bound sampled virgl submit worker PCs (off by default)')

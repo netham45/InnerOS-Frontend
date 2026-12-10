@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define FIRST_HASH "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -122,6 +124,37 @@ static int capped_file(void)
     return ok ? 0 : -1;
 }
 
+static int tcp_stream(void)
+{
+    uint16_t port = 37727;
+    struct ps5wl_gpu_trace_writer *writer = NULL;
+    for (; port < 37737 && !writer; ++port) {
+        writer = ps5wl_gpu_trace_start_tcp(port, 4096, FIRST_HASH, SECOND_HASH,
+                                           trace_notice, NULL);
+        if (!writer && errno != EADDRINUSE) return -1;
+    }
+    if (!writer) return -1;
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_port = htons(port - 1),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { ps5wl_gpu_trace_finish(writer); return -1; }
+    int connected = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    ps5wl_gpu_trace_emit(writer, 1, PS5WL_GPU_TRACE_OPEN, 0, 0, 0, 0, NULL, 0, NULL, 0);
+    ps5wl_gpu_trace_finish(writer);
+    struct ps5wl_gpu_trace_file header;
+    struct ps5wl_gpu_trace_record open_record, end_record;
+    int ok = !connected && !read_exact(fd, &header, sizeof(header)) &&
+             !memcmp(header.magic, PS5WL_GPU_TRACE_MAGIC, 8) &&
+             !read_exact(fd, &open_record, sizeof(open_record)) &&
+             open_record.kind == PS5WL_GPU_TRACE_OPEN &&
+             !read_exact(fd, &end_record, sizeof(end_record)) &&
+             end_record.kind == PS5WL_GPU_TRACE_END;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
 int main(void)
 {
     int fd = memfd_create("ps5wl-trace-hash-test", MFD_CLOEXEC);
@@ -134,9 +167,10 @@ int main(void)
     close(fd);
     int chunks = chunked_message();
     int capped = capped_file();
-    if (!invalid || chunks || capped) {
-        fprintf(stderr, "ps5 wire trace writer test FAILED invalid=%d chunks=%d capped=%d\n",
-                invalid, chunks, capped);
+    int tcp = tcp_stream();
+    if (!invalid || chunks || capped || tcp) {
+        fprintf(stderr, "ps5 wire trace writer test FAILED invalid=%d chunks=%d capped=%d tcp=%d\n",
+                invalid, chunks, capped, tcp);
         return 1;
     }
     puts("ps5 wire trace writer test PASS");

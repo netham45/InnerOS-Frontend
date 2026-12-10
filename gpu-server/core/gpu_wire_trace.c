@@ -8,7 +8,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,10 +28,10 @@ struct ps5wl_gpu_trace_writer {
     struct trace_entry *queue[TRACE_QUEUE_SLOTS];
     unsigned read_index, used;
     uint64_t sequence, scheduled_bytes, file_limit;
-    uint64_t failed_object, failed_bytes;
+    uint64_t failed_object, failed_bytes, dropped_records, dropped_bytes;
     struct ps5wl_gpu_trace_file header;
-    int fd;
-    bool finishing, incomplete;
+    int fd, listener;
+    bool finishing, incomplete, socket;
     const char *reason;
     ps5wl_gpu_trace_notice notice;
     void *opaque;
@@ -67,11 +71,11 @@ static bool trace_hash(const char *text, uint8_t result[32])
     return nonzero != 0;
 }
 
-static bool trace_write(int fd, const void *data, size_t bytes)
+static bool trace_write(struct ps5wl_gpu_trace_writer *w, const void *data, size_t bytes)
 {
     const unsigned char *p = data;
     while (bytes) {
-        ssize_t n = write(fd, p, bytes);
+        ssize_t n = w->socket ? send(w->fd, p, bytes, MSG_NOSIGNAL) : write(w->fd, p, bytes);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         p += n;
@@ -118,55 +122,72 @@ static bool trace_terminal(struct ps5wl_gpu_trace_writer *w, uint32_t kind)
         .object = kind == PS5WL_GPU_TRACE_INCOMPLETE ? w->failed_object : 0,
         .offset = kind == PS5WL_GPU_TRACE_INCOMPLETE ? w->failed_bytes : 0,
     };
-    return trace_write(w->fd, &terminal, sizeof(terminal));
+    return trace_write(w, &terminal, sizeof(terminal));
 }
 
 static void *trace_worker(void *arg)
 {
     struct ps5wl_gpu_trace_writer *w = arg;
-    bool disk_ok = trace_write(w->fd, &w->header, sizeof(w->header));
-    if (!disk_ok) ps5wl_gpu_trace_incomplete(w, "header write failed");
-    if (disk_ok && w->notice) w->notice(w->opaque, "gpu wire capture started");
+    if (w->listener >= 0) {
+        for (;;) {
+            struct pollfd pfd = { .fd = w->listener, .events = POLLIN };
+            int ready = poll(&pfd, 1, 100);
+            if (ready > 0 && (pfd.revents & POLLIN)) {
+                w->fd = accept(w->listener, NULL, NULL);
+                if (w->fd >= 0) {
+                    struct timeval timeout = { .tv_sec = 2 };
+                    (void)setsockopt(w->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+                }
+                if (w->fd >= 0) break;
+                if (errno == EINTR) continue;
+                ps5wl_gpu_trace_incomplete(w, "gpu wire capture accept failed");
+                break;
+            }
+            if (ready < 0 && errno != EINTR) {
+                ps5wl_gpu_trace_incomplete(w, "gpu wire capture listener failed");
+                break;
+            }
+            pthread_mutex_lock(&w->lock);
+            bool finishing = w->finishing;
+            pthread_mutex_unlock(&w->lock);
+            if (finishing) {
+                ps5wl_gpu_trace_incomplete(w, "gpu wire capture PC not connected");
+                break;
+            }
+        }
+        close(w->listener);
+        w->listener = -1;
+    }
+    bool output_ok = w->fd >= 0 && trace_write(w, &w->header, sizeof(w->header));
+    if (!output_ok) ps5wl_gpu_trace_incomplete(w, "gpu wire capture stream unavailable");
+    if (output_ok && w->notice) w->notice(w->opaque, "gpu wire capture started");
     for (;;) {
         pthread_mutex_lock(&w->lock);
         while (!w->used && !w->finishing)
             pthread_cond_wait(&w->ready, &w->lock);
         if (!w->used && w->finishing) {
-            bool incomplete = w->incomplete || !disk_ok;
+            bool incomplete = w->incomplete || !output_ok;
             const char *reason = w->reason;
+            uint64_t dropped_records = w->dropped_records, dropped_bytes = w->dropped_bytes;
             pthread_mutex_unlock(&w->lock);
-            if (disk_ok && fsync(w->fd)) {
-                incomplete = true;
-                reason = "gpu wire capture flush failed";
-            }
-            if (disk_ok) {
-                off_t end = lseek(w->fd, 0, SEEK_CUR);
+            if (output_ok) {
                 uint32_t kind = incomplete ? PS5WL_GPU_TRACE_INCOMPLETE : PS5WL_GPU_TRACE_END;
-                bool terminal_ok = trace_terminal(w, kind);
-                if (terminal_ok && fsync(w->fd)) {
-                    /* Never leave an END after a failed terminal sync. */
-                    if (kind == PS5WL_GPU_TRACE_END && end >= 0)
-                        (void)ftruncate(w->fd, end);
-                    terminal_ok = false;
-                }
-                if (!terminal_ok) {
+                if (!trace_terminal(w, kind)) {
                     incomplete = true;
-                    reason = "gpu wire capture terminal write/flush failed";
+                    reason = "gpu wire capture terminal write failed";
                 }
             }
             if (w->notice) {
-                if (incomplete && w->failed_object) {
-                    char message[256];
-                    snprintf(message, sizeof(message),
-                             "%s resource=%llu bytes=%llu",
-                             reason ? reason : "gpu wire capture incomplete",
-                             (unsigned long long)w->failed_object,
-                             (unsigned long long)w->failed_bytes);
-                    w->notice(w->opaque, message);
-                } else {
-                    w->notice(w->opaque, incomplete ?
-                        (reason ? reason : "gpu wire capture disk failure") : "gpu wire capture complete");
-                }
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "%s resource=%llu bytes=%llu dropped_records=%llu dropped_bytes=%llu",
+                         incomplete ? (reason ? reason : "gpu wire capture incomplete") :
+                                      "gpu wire capture complete",
+                         (unsigned long long)w->failed_object,
+                         (unsigned long long)w->failed_bytes,
+                         (unsigned long long)dropped_records,
+                         (unsigned long long)dropped_bytes);
+                w->notice(w->opaque, message);
             }
             break;
         }
@@ -175,23 +196,29 @@ static void *trace_worker(void *arg)
         w->read_index = (w->read_index + 1) % TRACE_QUEUE_SLOTS;
         w->used--;
         pthread_mutex_unlock(&w->lock);
-        if (disk_ok && (!trace_write(w->fd, &entry->record, sizeof(entry->record)) ||
-                        !trace_write(w->fd, entry->bytes, entry->record.payload_bytes))) {
-            disk_ok = false;
-            ps5wl_gpu_trace_incomplete(w, "gpu wire capture write failed");
+        if (output_ok && (!trace_write(w, &entry->record, sizeof(entry->record)) ||
+                          !trace_write(w, entry->bytes, entry->record.payload_bytes))) {
+            output_ok = false;
+            ps5wl_gpu_trace_incomplete(w, "gpu wire capture stream write failed");
+        }
+        if (!output_ok) {
+            pthread_mutex_lock(&w->lock);
+            w->dropped_records++;
+            w->dropped_bytes += sizeof(entry->record) + entry->record.payload_bytes;
+            pthread_mutex_unlock(&w->lock);
         }
         free(entry);
     }
-    close(w->fd);
+    if (w->fd >= 0) close(w->fd);
     return NULL;
 }
 
-struct ps5wl_gpu_trace_writer *ps5wl_gpu_trace_start_fd(
-    int fd, uint64_t limit, const char *source, const char *mesa,
+
+static struct ps5wl_gpu_trace_writer *trace_start(
+    int fd, int listener, uint64_t limit, const char *source, const char *mesa,
     ps5wl_gpu_trace_notice notice, void *opaque)
 {
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size ||
+    if ((fd < 0 && listener < 0) ||
         limit < sizeof(struct ps5wl_gpu_trace_file) + 2 * sizeof(struct ps5wl_gpu_trace_record)) {
         errno = EINVAL;
         return NULL;
@@ -212,7 +239,8 @@ struct ps5wl_gpu_trace_writer *ps5wl_gpu_trace_start_fd(
     w->scheduled_bytes = sizeof(w->header);
     w->file_limit = limit;
     w->fd = fd;
-    w->notice = notice;
+    w->listener = listener;
+    w->socket = listener >= 0;
     w->opaque = opaque;
     bool mutex_ready = false, cond_ready = false;
     int rc = pthread_mutex_init(&w->lock, NULL);
@@ -241,6 +269,44 @@ struct ps5wl_gpu_trace_writer *ps5wl_gpu_trace_start_fd(
     return w;
 }
 
+
+struct ps5wl_gpu_trace_writer *ps5wl_gpu_trace_start_fd(
+    int fd, uint64_t limit, const char *source, const char *mesa,
+    ps5wl_gpu_trace_notice notice, void *opaque)
+{
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return trace_start(fd, -1, limit, source, mesa, notice, opaque);
+}
+
+struct ps5wl_gpu_trace_writer *ps5wl_gpu_trace_start_tcp(
+    uint16_t port, uint64_t limit, const char *source, const char *mesa,
+    ps5wl_gpu_trace_notice notice, void *opaque)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NULL;
+    int reuse = 1;
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY)
+    };
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) ||
+        bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 1)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return NULL;
+    }
+    struct ps5wl_gpu_trace_writer *w = trace_start(-1, fd, limit, source, mesa, notice, opaque);
+    if (!w) {
+        int error = errno;
+        close(fd);
+        errno = error;
+    }
+    return w;
+}
 void ps5wl_gpu_trace_emit(struct ps5wl_gpu_trace_writer *w,
     uint64_t connection_id, uint32_t kind, uint32_t command, uint32_t flags,
     uint64_t object, uint64_t offset, const void *first, size_t first_bytes,
@@ -303,6 +369,11 @@ void ps5wl_gpu_trace_emit(struct ps5wl_gpu_trace_writer *w,
         pthread_cond_signal(&w->ready);
         remaining -= count;
     } while (remaining);
+    if (remaining || (w->incomplete && !total)) {
+        w->dropped_records += remaining ?
+            (remaining + PS5WL_GPU_TRACE_MAX_CHUNK - 1) / PS5WL_GPU_TRACE_MAX_CHUNK : 1;
+        w->dropped_bytes += remaining;
+    }
     pthread_mutex_unlock(&w->lock);
 }
 

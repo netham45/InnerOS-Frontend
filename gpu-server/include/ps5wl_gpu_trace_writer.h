@@ -7,20 +7,20 @@
 
 struct ps5wl_gpu_trace_writer;
 typedef void (*ps5wl_gpu_trace_notice)(void *opaque, const char *message);
-/* PS5-native activation (default OFF): all four variables are required:
- * PS5WL_GPUD_TRACE_PATH=/data/ps5wl/captures/<new-file>
- * PS5WL_GPUD_TRACE_LIMIT_BYTES=<decimal>
- * PS5WL_GPUD_TRACE_SOURCE_SHA256=<64 hex digits>
- * PS5WL_GPUD_TRACE_RADV_SHA256=<64 hex digits>.
- * The host fixture can instead inject an fd directly through start_fd. */
+/* PS5-native activation (default OFF): PS5WL_GPUD_TRACE_PATH selects the
+ * capture name (metadata only, never opened). The limit and source/RADV
+ * hashes must also be supplied. A PC collector connects to TCP 7727. */
 
-/* Takes ownership of fd on success. The fd must be a new, seekable regular
- * file opened exclusively by the caller. No filesystem access is performed
- * by the submitting thread. Hashes are exactly 64 hexadecimal characters. */
+/* Host-only file fixture; takes ownership of a new regular file on success. */
 struct ps5wl_gpu_trace_writer *ps5wl_gpu_trace_start_fd(
     int fd, uint64_t file_limit_bytes, const char *source_sha256,
     const char *mesa_sha256, ps5wl_gpu_trace_notice notice, void *opaque);
-
+/* Native stream: binds the port and accepts one PC connection asynchronously.
+ * The stream is the unchanged .p5g binary image; an incomplete capture has
+ * no END record, and failure/drop counts are logged through notice. */
+struct ps5wl_gpu_trace_writer *ps5wl_gpu_trace_start_tcp(
+    uint16_t port, uint64_t file_limit_bytes, const char *source_sha256,
+    const char *mesa_sha256, ps5wl_gpu_trace_notice notice, void *opaque);
 /* A complete message may be split into offset-addressed, <=1 MiB events.
  * The two vectors are concatenated without allocating a full message copy.
  * The bounded queue holds at most 72 queued <=1 MiB chunks plus one writer
