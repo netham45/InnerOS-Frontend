@@ -73,12 +73,13 @@ cache whose owner might have been destroyed.
 +      PROFILE_INC(failures);
        return;
     }
-@@ -635,7 +662,9 @@
+@@ -635,8 +663,10 @@
  
     if (dc_job) {
        cache_append_put_job(cache, dc_job);
 +      PROFILE_INC(queued);
     } else {
+       cache_release_put_bytes(cache, size);
        __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
 +      PROFILE_INC(failures);
     }
@@ -89,12 +90,13 @@ cache whose owner might have been destroyed.
 +      PROFILE_INC(failures);
        free(data);
        return;
-@@ -656,7 +686,9 @@
+@@ -656,8 +687,10 @@
  
     if (dc_job) {
        cache_append_put_job(cache, dc_job);
 +      PROFILE_INC(queued);
     } else {
+       cache_release_put_bytes(cache, size);
        __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
 +      PROFILE_INC(failures);
        free(data);
