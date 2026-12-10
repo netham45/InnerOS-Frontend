@@ -290,10 +290,10 @@ void ps5wl_gpu_timeline_shutdown(void)
     if (gpu_write < 0) return;
     void (*mesa_close)(void) = dlsym(RTLD_DEFAULT, "ps5wl_mesa_gpu_trace_close");
     if (mesa_close) mesa_close();
-    else {
-        ps5log("gpu timeline: Mesa stream close hook unavailable; GPU stream incomplete");
-        shutdown(gpu_sink, SHUT_RD);
-    }
+    else ps5log("gpu timeline: Mesa stream close hook unavailable; GPU stream incomplete");
+    /* A shared socket shutdown reaches every Mesa duplicate while allowing
+     * the reader to drain all already-buffered JSON before EOF. */
+    shutdown(gpu_write, SHUT_WR);
     close(gpu_write);
     gpu_write = -1;
     pthread_join(gpu_worker, NULL);
