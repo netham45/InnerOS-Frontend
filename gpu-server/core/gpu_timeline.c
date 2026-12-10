@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -62,14 +63,27 @@ static int timeline_listener(unsigned port)
     return fd;
 }
 
-static bool timeline_send(int fd, const char *data, size_t length)
+/* One deadline for the entire CPU artifact, not a fresh timeout per row. */
+static bool timeline_send(int fd, const char *data, size_t length, uint64_t deadline_ns)
 {
     while (length) {
-        ssize_t n = send(fd, data, length, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        data += n;
-        length -= (size_t)n;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * SECOND + ts.tv_nsec;
+        if (now >= deadline_ns) return false;
+        ssize_t n = send(fd, data, length, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) {
+            data += n;
+            length -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            unsigned wait_ms = (unsigned)((deadline_ns - now + 999999) / 1000000);
+            if (poll(&pfd, 1, (int)wait_ms) <= 0) return false;
+        } else {
+            return false;
+        }
     }
     return true;
 }
@@ -268,26 +282,21 @@ void ps5wl_gpu_timeline_finish(void)
     atomic_store_explicit(&active, false, memory_order_relaxed);
     pthread_mutex_unlock(&lock);
     int client = accept(cpu_listener, NULL, NULL);
-    if (client >= 0) {
-        struct timeval timeout = { .tv_sec = 2 };
-        if (setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) {
-            ps5log("gpu timeline: CPU collector timeout setup failed: %s", strerror(errno));
-            close(client);
-            client = -1;
-        }
-    }
     unsigned emitted = 0;
     bool failed = client < 0;
+    const uint64_t deadline_ns = now_ns() + 10 * SECOND;
     if (client >= 0) {
         char line[256];
         int n = snprintf(line, sizeof(line), "P5TL1\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%u\t%u\n",
                          clock_lo, clock_gpu_ns, clock_hi, used, dropped);
-        failed = n < 0 || (size_t)n >= sizeof(line) || !timeline_send(client, line, (size_t)n);
+        failed = n < 0 || (size_t)n >= sizeof(line) ||
+                 !timeline_send(client, line, (size_t)n, deadline_ns);
         for (unsigned i = 0; i < used && !failed; i++) {
             const struct event *e = &events[i];
             n = snprintf(line, sizeof(line), "%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%c\t%u\t%u\t%s\n",
                          e->start, e->end, e->tid, e->kind, e->ctx, e->arg, e->name);
-            failed = n < 0 || (size_t)n >= sizeof(line) || !timeline_send(client, line, (size_t)n);
+            failed = n < 0 || (size_t)n >= sizeof(line) ||
+                     !timeline_send(client, line, (size_t)n, deadline_ns);
             if (!failed) emitted++;
         }
         close(client);
