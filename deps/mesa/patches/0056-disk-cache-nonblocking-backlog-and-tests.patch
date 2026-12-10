@@ -226,7 +226,7 @@ the native, no-GPU host test targets.
  
  #include "util/detect_os.h"
  #include "util/disk_cache_os.h"
-@@ -856,6 +859,149 @@
+@@ -856,6 +859,150 @@
  #endif
  }
  
@@ -361,8 +361,9 @@ the native, no-GPU host test targets.
 +         EXPECT_EQ(result, nullptr) << "saturated entry was written";
 +      else
 +         EXPECT_NE(result, nullptr) << "accepted entry " << i << " was lost";
-+      if (result)
++      if (result) {
 +         EXPECT_EQ(size, entry_size);
++      }
 +      free(result);
 +   }
 +   disk_cache_destroy(cache);
