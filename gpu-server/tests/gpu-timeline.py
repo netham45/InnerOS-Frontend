@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import runpy
+import socket
+import sys
 import tempfile
+from threading import Event, Thread
 import unittest
+from unittest.mock import patch
 import zlib
 
 TIMELINE = runpy.run_path(Path(__file__).resolve().parents[2] / 'tools/gpu-timeline.py')
+COLLECTOR = runpy.run_path(Path(__file__).resolve().parents[2] / 'tools/gpu-capture.py')
 CPU = ('P5TL1\t1010\t100000\t1030\t3\t2\n'
        '1000\t1120\t1234567890000000\tS\t7\t5\tSUBMIT_CMD2\n'
        '1040\t1080\t1234567890000000\tA\t0\t0\tvkQueueSubmit\n'
@@ -78,6 +84,71 @@ class TimelineTest(unittest.TestCase):
             path.write_text('\n'.join(records[:1] + records[2:]))
             with self.assertRaisesRegex(ValueError, 'missing chunk 0'):
                 TIMELINE['extract_ack'](path, '9.1', out)
+
+
+class CollectorTest(unittest.TestCase):
+    def test_cpu_and_gpu_raw_streams(self):
+        servers = [socket.socket(), socket.socket()]
+        for server in servers:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+        COLLECTOR['PORTS'].update(cpu=servers[0].getsockname()[1],
+                                  gpu=servers[1].getsockname()[1])
+        payloads = (CPU.encode(), json.dumps(FRAMES).encode())
+
+        def serve(server, payload):
+            with server:
+                peer, _ = server.accept()
+                with peer:
+                    peer.sendall(payload)
+
+        threads = [Thread(target=serve, args=(s, data)) for s, data in zip(servers, payloads)]
+        for thread in threads:
+            thread.start()
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as workers:
+            cancel = Event()
+            paths = [Path(tmp) / 'capture.cpu', Path(tmp) / 'capture.gpu.json']
+            jobs = [workers.submit(COLLECTOR['collect'], '127.0.0.1', kind, path, cancel)
+                    for kind, path in zip(('cpu', 'gpu'), paths)]
+            for job in jobs:
+                job.result(timeout=3)
+            self.assertEqual([path.read_bytes() for path in paths], list(payloads))
+        for thread in threads:
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+
+    def test_other_stream_failure_cancels_idle_receiver(self):
+        server = socket.socket()
+        server.bind(('127.0.0.1', 0))
+        server.listen(1)
+        server.settimeout(2)
+        COLLECTOR['PORTS']['cpu'] = server.getsockname()[1]
+        failed = socket.socket()
+        failed.bind(('127.0.0.1', 0))
+        COLLECTOR['PORTS']['gpu'] = failed.getsockname()[1]
+        failed.close()
+
+        def hold_receiver():
+            with server:
+                try:
+                    peer, _ = server.accept()
+                except socket.timeout:
+                    return
+                with peer:
+                    peer.settimeout(2)
+                    try:
+                        peer.recv(1)
+                    except socket.timeout:
+                        pass
+
+        thread = Thread(target=hold_receiver)
+        thread.start()
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ['gpu-capture.py', '127.0.0.1', '--timeline', str(Path(tmp) / 'capture')]
+            with patch.object(sys, 'argv', args), self.assertRaises(OSError):
+                COLLECTOR['main']()
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
 
 
 if __name__ == '__main__':
