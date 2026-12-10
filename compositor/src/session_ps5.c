@@ -161,8 +161,19 @@ static void guest_text_sink(const char *source, const char *text) {
 static void guest_text_init(void) {
 	guest_log_init(&guest_text, guest_text_sink, "guest-console", "guest-process", guest_text_now_ms());
 }
+#ifdef PS5WL_BOOT_RECIPE_TEST
+static uint64_t test_core_text_hash = 1469598103934665603ull;
+static size_t test_core_text_bytes;
+#endif
 static void guest_text_feed(unsigned source, const char *data, size_t n) {
 	pthread_once(&guest_text_once, guest_text_init);
+#ifdef PS5WL_BOOT_RECIPE_TEST
+	for (size_t i = 0; i < n; i++) {
+		test_core_text_hash ^= (unsigned char)data[i];
+		test_core_text_hash *= 1099511628211ull;
+	}
+	test_core_text_bytes += n;
+#endif
 	guest_log_feed(&guest_text, source, data, n, guest_text_now_ms());
 }
 static void guest_text_idle(void) {
@@ -860,12 +871,26 @@ static void core_log_split_feed(struct core_log_split *split, const char *p,
 			if (end)
 				split->passthrough = false;
 		} else if (!pf_only && len > room && !split->clipped) {
-			/* Oversized ordinary records must retain every byte; a stats
-			 * record this large is not a valid single wire line. */
-			guest_text_feed(0, split->line, split->used);
-			guest_text_feed(0, p, len + (end != NULL));
-			split->used = 0;
-			split->passthrough = !end;
+			/* An oversized PF record was filtered before this change; keep
+			 * filtering it even when its prefix crosses a read boundary. */
+			char prefix[sizeof("pfb core ") - 1];
+			size_t prior = split->used < sizeof(prefix) ? split->used : sizeof(prefix);
+			memcpy(prefix, split->line, prior);
+			memcpy(prefix + prior, p, sizeof(prefix) - prior);
+			bool pf = !memcmp(prefix, "pf core ", sizeof("pf core ") - 1) ||
+				!memcmp(prefix, "pfb core ", sizeof("pfb core ") - 1);
+			if (pf) {
+				memcpy(split->line, prefix, sizeof(prefix));
+				split->used = end ? 0 : sizeof(prefix);
+				split->clipped = !end;
+			} else {
+				/* Ordinary text retains every byte, even past the
+				 * telemetry buffer's single-line capacity. */
+				guest_text_feed(0, split->line, split->used);
+				guest_text_feed(0, p, len + (end != NULL));
+				split->used = 0;
+				split->passthrough = !end;
+			}
 		} else {
 			size_t keep = len < room ? len : room;
 			memcpy(split->line + split->used, p, keep);
@@ -912,6 +937,22 @@ static void core_log_split_feed(struct core_log_split *split, const char *p,
 		n -= len + 1;
 	}
 }
+
+#ifdef PS5WL_BOOT_RECIPE_TEST
+void ps5wl_session_test_core_text(const char *data, size_t len, bool reset) {
+	static struct core_log_split split;
+	if (reset) {
+		memset(&split, 0, sizeof(split));
+		test_core_text_hash = 1469598103934665603ull;
+		test_core_text_bytes = 0;
+	}
+	core_log_split_feed(&split, data, len, false);
+}
+uint64_t ps5wl_session_test_core_text_hash(size_t *bytes) {
+	*bytes = test_core_text_bytes;
+	return test_core_text_hash;
+}
+#endif
 
 #if PS5WL_PF
 static void core_pf_drain(struct core_log_split *split) {

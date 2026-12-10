@@ -32,6 +32,8 @@
 #include "ps5wl_donate.h"
 int ps5wl_session_boot_core(unsigned donated_mib);
 int ps5wl_boot_test_edges(int first, int second, off_t size);
+void ps5wl_session_test_core_text(const char *data, size_t len, _Bool reset);
+uint64_t ps5wl_session_test_core_text_hash(size_t *bytes);
 
 static int failures;
 #define CHECK(cond, what) do { if (!(cond)) { fprintf(stderr, "FAIL %s (line %d)\n", what, __LINE__); failures++; } } while (0)
@@ -117,8 +119,21 @@ static int64_t last_donor_search_start;
 static int donor_high_selected, donor_fallback_selected;
 void ps5_safety_guest_printk(void) {}
 void ps5_safety_wait_boot_halt(void) {}
+static unsigned direct_stats_lines;
+static char direct_stats_last[160];
 void _wlr_log(int importance, const char *fmt, ...) {
 	(void)importance;
+	if (!strcmp(fmt, "%s")) {
+		va_list telemetry_ap;
+		va_start(telemetry_ap, fmt);
+		const char *line = va_arg(telemetry_ap, const char *);
+		if (!strncmp(line, "ps5: stats: ptguard ", 20) ||
+				!strncmp(line, "ps5: stats: ptres ", 18)) {
+			direct_stats_lines++;
+			snprintf(direct_stats_last, sizeof(direct_stats_last), "%s", line);
+		}
+		va_end(telemetry_ap);
+	}
 	if (strstr(fmt, "session: donor range selected=")) {
 		char line[512];
 		va_list selected_ap;
@@ -1169,8 +1184,49 @@ static void test_log_channels(void) {
 			a.cursor > 1, "text ring keeps independent cursor");
 }
 
+static void test_core_text_split(void) {
+	const char *guard = "ps5: stats: ptguard domain0_fallback=0 unreadable=1 reserve_eagain=2 upper_refused=3\n";
+	const char *reserve = "ps5: stats: ptres pages=24290 free=24000 min_free=23999 in_use=290 room_checks=1 room_refused=0 installs=1\n";
+	size_t bytes;
+	char longline[1302];
+	uint64_t digest = 1469598103934665603ull;
+
+	direct_stats_lines = 0;
+	ps5wl_session_test_core_text(guard, 9, true);
+	ps5wl_session_test_core_text(guard + 9, strlen(guard) - 9, false);
+	CHECK(direct_stats_lines == 1 && !strncmp(direct_stats_last, guard, strlen(guard) - 1) &&
+			ps5wl_session_test_core_text_hash(&bytes) == digest && bytes == 0,
+			"split ptguard telemetry bypasses guest-text limiter exactly once");
+	ps5wl_session_test_core_text(reserve, 17, false);
+	ps5wl_session_test_core_text(reserve + 17, strlen(reserve) - 17, false);
+	CHECK(direct_stats_lines == 2 && !strncmp(direct_stats_last, reserve, strlen(reserve) - 1) &&
+			ps5wl_session_test_core_text_hash(&bytes) == digest && bytes == 0,
+			"split ptres telemetry bypasses guest-text limiter exactly once");
+
+	memset(longline, 'x', sizeof(longline));
+	memcpy(longline, "ps5: stats: ptguard ", 20);
+	longline[sizeof(longline) - 1] = '\n';
+	ps5wl_session_test_core_text(longline, 8, true);
+	ps5wl_session_test_core_text(longline + 8, 500, false);
+	ps5wl_session_test_core_text(longline + 508, sizeof(longline) - 508, false);
+	for (size_t i = 0; i < sizeof(longline); i++) {
+		digest ^= (unsigned char)longline[i];
+		digest *= 1099511628211ull;
+	}
+	CHECK(ps5wl_session_test_core_text_hash(&bytes) == digest && bytes == sizeof(longline) &&
+			direct_stats_lines == 2, "oversized candidate preserves every ordinary byte across reads");
+
+	ps5wl_session_test_core_text("pf", 2, true);
+	memcpy(longline, " core ", 6);
+	ps5wl_session_test_core_text(longline, sizeof(longline), false);
+	CHECK(ps5wl_session_test_core_text_hash(&bytes) == 1469598103934665603ull &&
+			bytes == 0 && direct_stats_lines == 2,
+			"oversized PF line remains filtered across reads");
+}
+
 int main(void) {
 	test_log_channels();
+	test_core_text_split();
 	struct wl_event_loop *loop = wl_event_loop_create();
 	const struct ps5wl_session_ops *ops = ps5wl_session_ops_default();
 	struct ps5wl_session *s;
