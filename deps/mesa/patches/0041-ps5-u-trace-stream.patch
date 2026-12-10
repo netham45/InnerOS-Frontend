@@ -44,3 +44,10 @@
        u_trace_state.trace_file = fopen(tracefile_name, "w");
        if (u_trace_state.trace_file != NULL) {
          atexit(trace_file_fini);
+--- a/src/util/perf/u_trace.h
++++ b/src/util/perf/u_trace.h
+@@ -346,2 +346,4 @@
+ void u_trace_state_init(void);
++/* gpud closes the JSON stream after Mesa contexts drain (via dlsym). */
++void ps5wl_mesa_gpu_trace_close(void);
+ bool u_trace_is_enabled(enum u_trace_type type);
