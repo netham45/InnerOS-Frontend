@@ -1,8 +1,10 @@
 #define _GNU_SOURCE 1
 #include "wire.h"
+#include "gpud_core.h"
 #include "ps5wl_gpud.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -145,8 +147,90 @@ static void check_control_close_lane(struct gpud_wire *client, int gate)
 }
 #endif
 
+/* A disappearing guest leaves its Vulkan device live at context teardown.
+ * Exercise vkr's implicit vkDeviceWaitIdle/vkDestroyDevice on every cycle. */
+static void churn_retire(void *opaque, uint32_t ring, uint64_t fence_id)
+{
+    if (ring == 0)
+        atomic_store_explicit((atomic_uint *)opaque, (unsigned)fence_id, memory_order_release);
+}
+
+static void churn_submit(uint32_t ctx, struct encoder *e)
+{
+    CHECK(gpud_core_submit(ctx, e->data, e->size));
+    e->size = 0;
+}
+
+static void churn_fence(uint32_t ctx, atomic_uint *completed, unsigned seq)
+{
+    CHECK(gpud_core_fence(ctx, 0, 0, seq));
+    struct timespec start, now, delay = { .tv_nsec = 1000000 };
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (atomic_load_explicit(completed, memory_order_acquire) != seq) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        CHECK(now.tv_sec - start.tv_sec < 5);
+        nanosleep(&delay, NULL);
+    }
+}
+
+static volatile sig_atomic_t churn_stop;
+static void churn_signal(int signum) { (void)signum; churn_stop = 1; }
+
+static void churn_devices(const char *vtest_path, const char *render_path, unsigned cycles)
+{
+    struct ps5wl_gpud_config config = {
+        .vtest_path = vtest_path, .render_path = render_path, .max_ctx = 64,
+    };
+    CHECK(ps5wl_gpud_start(&config) == 0);
+    signal(SIGTERM, churn_signal);
+    signal(SIGINT, churn_signal);
+    for (unsigned i = 1; i <= cycles && !churn_stop; i++) {
+        atomic_uint completed = 0;
+        char name[32];
+        snprintf(name, sizeof(name), "device-churn-%u", i);
+        uint32_t ctx = gpud_core_context_create(name, churn_retire, NULL, &completed, false);
+        CHECK(ctx != 0);
+        uint32_t res_id = gpud_core_new_resource_id();
+        CHECK(res_id != 0);
+        struct gpud_blob blob;
+        CHECK(gpud_core_blob(ctx, res_id, 0, PAGE_BYTES, 1, &blob));
+        CHECK(blob.fd >= 0);
+        unsigned char *reply = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, blob.fd, 0);
+        CHECK(reply != MAP_FAILED);
+        close(blob.fd);
+        struct encoder e = {0};
+        command(&e, 178, false); u64(&e, 1); u32(&e, res_id); u64(&e, 0); u64(&e, PAGE_BYTES);
+        command(&e, 0, true); u64(&e, 1); u32(&e, 1); u64(&e, 0); u32(&e, 0);
+        u64(&e, 1); u32(&e, 0); u64(&e, 0); u64(&e, 0); u32(&e, 0);
+        u64(&e, 0); u32(&e, 0); u32(&e, (1u << 22) | (1u << 12));
+        u32(&e, 0); u64(&e, 0); u32(&e, 0); u64(&e, 0);
+        u64(&e, 0); u64(&e, 1); u64(&e, 1);
+        churn_submit(ctx, &e); churn_fence(ctx, &completed, 1); result_ok(reply, 0);
+        seek_reply(&e); command(&e, 2, true); u64(&e, 1); u64(&e, 1);
+        u32(&e, 1); u64(&e, 1); u64(&e, 2);
+        churn_submit(ctx, &e); churn_fence(ctx, &completed, 2); result_ok(reply, 2);
+        CHECK(load32(reply + 16) == 1 && load64(reply + 28) == 2);
+        seek_reply(&e); command(&e, 11, true); u64(&e, 2); u64(&e, 1);
+        u32(&e, 3); u64(&e, 0); u32(&e, 0); u32(&e, 1); u64(&e, 1);
+        u32(&e, 2); u64(&e, 0); u32(&e, 0); u32(&e, 0); u32(&e, 1); u64(&e, 1); u32(&e, 0x3f800000);
+        u32(&e, 0); u64(&e, 0); u32(&e, 0); u64(&e, 0); u64(&e, 0);
+        u64(&e, 0); u64(&e, 1); u64(&e, 3);
+        churn_submit(ctx, &e); churn_fence(ctx, &completed, 3); result_ok(reply, 11);
+        gpud_core_context_destroy(ctx);
+        CHECK(munmap(reply, PAGE_BYTES) == 0);
+        if (i % 100 == 0) { printf("VENUS_DEVICE_CHURN completed=%u\n", i); fflush(stdout); }
+    }
+    while (!churn_stop) usleep(10000);
+    CHECK(ps5wl_gpud_stop(5000) == 0);
+}
+
+
 int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "--churn")) {
+        churn_devices(argv[2], argv[3], (unsigned)strtoul(argv[4], NULL, 10));
+        return 0;
+    }
     bool close_lane = false;
 #ifdef PS5WL_GPUD_TEST_RENDER_CLOSE
     close_lane = argc == 3 && !strcmp(argv[2], "--close-lane");

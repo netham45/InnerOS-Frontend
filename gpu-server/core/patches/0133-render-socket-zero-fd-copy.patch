@@ -1,0 +1,19 @@
+From: InnerOS
+Subject: [PATCH] render: avoid memcpy from null when a request carries no fds
+
+get_received_fds returns NULL for a normal request without SCM_RIGHTS.
+Even memcpy(..., NULL, 0) is undefined behavior and traps under UBSan.
+The Venus render worker receives many such frames per context cycle.
+
+--- a/server/render_socket.c
++++ b/server/render_socket.c
+@@ -145,7 +145,8 @@ render_socket_receive_request_internal(struct render_socket *socket,
+       const int *received_fds = get_received_fds(&msg, &received_fd_count);
+       assert(received_fd_count <= max_fd_count);
+ 
+-      memcpy(fds, received_fds, sizeof(*fds) * received_fd_count);
++      if (received_fd_count)
++         memcpy(fds, received_fds, sizeof(*fds) * received_fd_count);
+       *out_fd_count = received_fd_count;
+    } else if (out_fd_count) {
+       *out_fd_count = 0;
