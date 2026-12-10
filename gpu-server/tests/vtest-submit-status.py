@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import struct
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('vtest_import', Path(__file__).with_name('vtest-import.py'))
@@ -19,6 +20,8 @@ wire = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wire)
 SUBMIT2, GET_PARAM, GET_STATUS = 24, 15, 0x109
 PARAM_SUBMIT_STATUS = 0x10A2
+PARAM_TRANSFER_STATUS = 0x10A6
+TRANSFER_GET, TRANSFER_PUT = 4, 5
 
 
 def run(exe):
@@ -73,6 +76,18 @@ def run(exe):
             check('real vrend rejects missing-handle sampler view with positive errno (%d)' % rejected,
                   0 < rejected < 4096)
             check('decoder error returned exactly once', status(a) == 0)
+            # Opt-in transfers return a status before readback bytes; a bad
+            # resource is a command error, never a reason to drop the socket.
+            a.send(GET_PARAM, [PARAM_TRANSFER_STATUS])
+            check('framed transfer status advertised', a.recv(GET_PARAM, 2) == (1, 1))
+            missing = [0xdeadbeef, 0, 0, 0, 0, 0, 0, 1, 1, 1, 4]
+            a.send(TRANSFER_GET, missing)
+            check('unknown GET reports EINVAL without pretending pixel bytes',
+                  struct.unpack('=I', a.s.recv(4))[0] == errno.EINVAL)
+            a.send(TRANSFER_PUT, missing + [0])
+            check('unknown PUT reports EINVAL', struct.unpack('=I', a.s.recv(4))[0] == errno.EINVAL)
+            check('both failed transfers preserve the VirGL context and peer',
+                  a.alive() and b.alive())
             check('invalid decode leaves other context alive', a.alive() and b.alive())
             # vrend_report_buffer_error marks the failing context in_error;
             # a subsequent legal NOP on it fails until the guest recreates

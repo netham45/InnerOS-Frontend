@@ -543,6 +543,7 @@ struct client {
     pthread_mutex_t virgl_owner_lock;
     int virgl_query_wake[2];
     uint32_t virgl_capset, last_submit_status;
+    bool transfer_status_enabled; /* opt-in: a status word before each GET/PUT result */
     uint32_t last_submit_words, last_submit_command, submit_status_errors;
     int last_submit_renderer_rc;
     struct util_hash_table *virgl_owned;
@@ -1884,6 +1885,7 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_SCANOUT_DUMB_BEGIN 0x10eu
 #define VCMD_SCANOUT_DUMB_RUNS 0x10fu
 #define VCMD_PARAM_RETIRE_PROOF 0x10a5u
+#define VCMD_PARAM_TRANSFER_STATUS 0x10a6u
 #define VCMD_RESOURCE_RETIRE 0x110u
 #define VCMD_SCANOUT_BLOB_EXPORT 0x111u
 #endif
@@ -5280,9 +5282,8 @@ static bool virgl_staging_pull(struct client *c, uint32_t cmd, const uint32_t *p
 
 #endif
 
-#if PS5WL_GPUD_LOG_FWD
-/* Default-off: a failed vtest TRANSFER_GET/PUT closes the connection (the guest context is lost) and gpud never said
- * which check failed. One line per failure with the check, the resource and the numbers it was judged on. */
+#ifdef PS5WL_PS5
+/* Log each failed GET/PUT even when general Mesa stderr forwarding is disabled. */
 static void gpud_transfer_note(const char *why, struct client *c, uint32_t cmd, const uint32_t *p, uint32_t n,
                                uint32_t layout_rc, uint32_t layout_bytes, int renderer_rc)
 {
@@ -5300,20 +5301,45 @@ static void gpud_transfer_note(const char *why, struct client *c, uint32_t cmd, 
 #define TRANSFER_NOTE(why, lrc, lbytes, rrc) ((void)0)
 #endif
 
+static bool virgl_transfer_result(struct client *c, uint32_t cmd, int status, const void *buffer, uint32_t bytes)
+{
+    if (!c->transfer_status_enabled && status)
+        return false; /* legacy vtest GET has no error framing */
+    if (c->transfer_status_enabled) {
+        uint32_t wire_status = status;
+#ifdef PS5WL_PS5
+        capture_reply(c, cmd, &wire_status, sizeof(wire_status), status ? NULL : buffer,
+                      status ? 0 : bytes);
+#endif
+        if (!output(c->fd, &wire_status, sizeof(wire_status)))
+            return false;
+    } else if (cmd == VCMD_TRANSFER_GET) {
+#ifdef PS5WL_PS5
+        capture_reply(c, cmd, NULL, 0, buffer, bytes);
+#endif
+    }
+    if (cmd != VCMD_TRANSFER_GET || status)
+        return true;
+    GPUD_PF_START(at);
+    bool ok = output(c->fd, buffer, bytes);
+    GPUD_PF_END(GPUD_VTEST_TX_BYTES, at, gpud_pf_request(), bytes, ok);
+    return ok;
+}
+
 static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 {
     if (!c->virgl_ctx || n < 11 || (cmd == VCMD_TRANSFER_GET && n != 11)) {
         TRANSFER_NOTE(!c->virgl_ctx ? "connection has no virgl context" : "bad word count", 0, 0, 0);
-        return false;
+        return virgl_transfer_result(c, cmd, EINVAL, NULL, 0);
     }
     uint32_t bytes = p[10];
     if (!bytes || bytes > MAX_WORDS * 4 ||
         (cmd == VCMD_TRANSFER_PUT && n != 11 + (bytes + 3u) / 4u)) {
         TRANSFER_NOTE(!bytes ? "zero bytes" : bytes > MAX_WORDS * 4 ? "bytes over the wire limit" : "PUT payload size mismatch", 0, 0, 0);
-        return false;
+        return virgl_transfer_result(c, cmd, EINVAL, NULL, 0);
     }
     void *buffer = cmd == VCMD_TRANSFER_PUT ? (void *)(p + 11) : malloc(bytes);
-    if (!buffer) { TRANSFER_NOTE("out of memory", 0, 0, 0); return false; }
+    if (!buffer) { TRANSFER_NOTE("out of memory", 0, 0, 0); return virgl_transfer_result(c, cmd, ENOMEM, NULL, 0); }
     struct iovec iov = {.iov_base = buffer, .iov_len = bytes};
     uint32_t layout[] = {p[0], p[1], p[4], p[5], p[6], p[7], p[8], p[9], p[2], p[3]};
     uint32_t size[6] = {0};
@@ -5325,9 +5351,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
     virgl_wait_shared_use(res, VIRGL_GUEST);
     virgl_layout(res, layout, size);
     bool ok = !size[0] && bytes == size[1];
-#if PS5WL_GPUD_LOG_FWD
     if (!ok) TRANSFER_NOTE(size[0] ? "resource layout refused (unknown/foreign resource or bad box)" : "requested bytes differ from the layout size", size[0], size[1], 0);
-#endif
     if (ok) {
         c->virgl_native_dirty = true;
         /* Transfers have one explicit operand. The connection's attachment
@@ -5350,27 +5374,16 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
             virgl_end_resource_access(res);
         }
         ok = rc == 0;
-#if PS5WL_GPUD_LOG_FWD
         if (!ok) TRANSFER_NOTE("vrend refused the transfer (context in error / no iov / bad box)", size[0], size[1], rc);
-#endif
     }
     virgl_end();
-#ifdef PS5WL_PS5
-    if (ok && cmd == VCMD_TRANSFER_GET)
-        capture_reply(c, cmd, NULL, 0, buffer, bytes); /* vtest GET is raw bytes, not a framed reply. */
-#endif
-    if (ok && cmd == VCMD_TRANSFER_GET) {
-        GPUD_PF_START(at);
-        ok = output(c->fd, buffer, bytes);
-        GPUD_PF_END(GPUD_VTEST_TX_BYTES, at, gpud_pf_request(), bytes, ok);
-        if (!ok) TRANSFER_NOTE("reply write to the core failed", 0, 0, 0);
-    }
-#ifdef PS5WL_PS5
-    if (!ok && cmd == VCMD_TRANSFER_GET)
-        ps5wl_gpu_trace_incomplete(capture, "gpu wire capture partial unframed GET");
-#endif
+    int status = ok ? 0 : EINVAL;
+    bool replied = virgl_transfer_result(c, cmd, status,
+                                         cmd == VCMD_TRANSFER_GET && ok ? buffer : NULL,
+                                         cmd == VCMD_TRANSFER_GET && ok ? bytes : 0);
+    if (!replied) TRANSFER_NOTE("reply write to the core failed", size[0], size[1], status);
     if (cmd == VCMD_TRANSFER_GET) free(buffer);
-    return ok;
+    return replied;
 }
 #endif
 int ps5wl_gpud_require_virgl(void)
@@ -6279,6 +6292,8 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
         }
 #ifdef PS5WL_GPUD
         r[0] |= p[0] == VCMD_PARAM_SUBMIT_STATUS;
+        if (p[0] == VCMD_PARAM_TRANSFER_STATUS)
+            r[0] = c->transfer_status_enabled = true;
         if (p[0] == VCMD_PARAM_RETIRE_PROOF)
             r[0] = c->virgl_retire_enabled = virgl_proof_enable();
 #ifdef PS5WL_GPUD_INPLACE
