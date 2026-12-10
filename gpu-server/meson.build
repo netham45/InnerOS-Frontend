@@ -106,7 +106,6 @@ if get_option('pf_capture')
 endif
 if get_option('gpu_timeline')
   sources += 'core/gpu_timeline.c'
-  deps += dependency('zlib', static: true)
 endif
 if get_option('inplace_test')
   add_project_arguments('-DPS5WL_GPUD_INPLACE_TEST=1', language: 'c')
@@ -166,9 +165,6 @@ pkg = import('pkgconfig')
 private_requires = []
 if get_option('virgl_gl')
   private_requires += ['epoxy', 'egl', 'gl']
-endif
-if get_option('gpu_timeline')
-  private_requires += ['zlib']
 endif
 private_libs = ['-pthread']
 if not meson.is_cross_build() or host_machine.system() == 'linux'

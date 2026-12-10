@@ -101,15 +101,14 @@ def cpu_trace(path):
 
 
 def gpu_frames(path):
-    """Accept live files only at a flushed, complete Mesa frame boundary."""
+    """Read only a complete Mesa JSON stream; a truncated TCP stream is invalid."""
     text = path.read_text().strip()
-    if not text.startswith('['):
-        raise ValueError('Mesa JSON root is not an array')
-    live = not text.endswith(']')
-    frames = json.loads(text + (']' if live else ''))
+    if not text.startswith('[') or not text.endswith(']'):
+        raise ValueError('Mesa JSON stream incomplete')
+    frames = json.loads(text)
     if not frames:
         raise ValueError('Mesa u_trace emitted no frames')
-    return frames, live
+    return frames
 
 
 def gpu_ranges(frames):
@@ -203,13 +202,11 @@ def main():
         with TemporaryDirectory() as tmp:
             pair = extract_ack(args.ack, args.capture_id, Path(tmp)) if args.ack else (args.cpu, args.gpu)
             cpu = cpu_trace(pair[0])
-            gpu, live = gpu_frames(pair[1])
+            gpu = gpu_frames(pair[1])
         kwin = (args.kwin.read_text().splitlines(), args.guest_wall_ns, args.guest_tsc) if args.kwin else None
         data = trace_events(cpu, gpu, args.tsc_khz, kwin)
     except (OSError, ValueError, KeyError, IndexError, zlib.error) as error:
         parser.exit(1, f'gpu timeline: {error}\n')
-    if live:
-        print('gpu timeline: decoded flushed GPU frames before process exit', file=sys.stderr)
     if any(cpu[2]):
         print(f'gpu timeline: CPU open={cpu[2][0]}, dropped={cpu[2][1]}', file=sys.stderr)
     json.dump(data, sys.stdout, allow_nan=False, separators=(',', ':'))

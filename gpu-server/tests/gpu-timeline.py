@@ -25,9 +25,9 @@ class TimelineTest(unittest.TestCase):
             cpu = Path(tmp) / 'capture.cpu'
             gpu = Path(tmp) / 'capture.gpu.json'
             cpu.write_text(CPU)
-            gpu.write_text(json.dumps(FRAMES)[:-1])
-            frames, live = TIMELINE['gpu_frames'](gpu)
-            self.assertTrue(live)
+            gpu.write_text(json.dumps(FRAMES))
+            frames = TIMELINE['gpu_frames'](gpu)
+            self.assertEqual(frames, FRAMES)
             kwin = (['200.000003 ioctl(18</dev/dri/card0>, DRM_IOCTL_VIRTGPU_WAIT, 0) = 0 <0.000047>'],
                     200_000_000_000, 1000)
             merged = TIMELINE['trace_events'](TIMELINE['cpu_trace'](cpu), frames, 1000, kwin)
@@ -50,7 +50,7 @@ class TimelineTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'calibration missing'):
                 TIMELINE['cpu_trace'](cpu)
             gpu.write_text(json.dumps(FRAMES)[:-3])
-            with self.assertRaises(json.JSONDecodeError):
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
                 TIMELINE['gpu_frames'](gpu)
 
     def test_ack_artifacts_and_checksum(self):
