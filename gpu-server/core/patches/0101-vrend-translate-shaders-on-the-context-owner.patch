@@ -23,7 +23,7 @@ debug flags without modifying the process environment.
  #include <stdio.h>
  
  #ifdef HAVE_DMABUF_H
-@@ -147,76 +149,67 @@
+@@ -147,76 +149,69 @@
  };
  
  #ifndef NDEBUG
@@ -59,6 +59,7 @@ debug flags without modifying the process environment.
 +
 +static void virgl_init_default_logger(void)
 +{
++#ifndef PS5WL_PS5
 +   const char *log = getenv("VIRGL_LOG_FILE");
 +   if (log) {
 +      char *log_prefix = strdup(log);
@@ -86,6 +87,7 @@ debug flags without modifying the process environment.
 +      if (!virgl_log_file)
 +         fprintf(stderr, "Can't open %s\n", log);
     }
++#endif
 -
 -   if (!virgl_log_level_initialized) {
 -      const char* log_level_env = getenv("VIRGL_LOG_LEVEL");

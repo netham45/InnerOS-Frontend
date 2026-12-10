@@ -27,9 +27,9 @@ void ps5log_flush_wait(int ms);
  * are nonblocking. May be called from a signal handler. Mirrors to stderr. */
 void ps5log_emergency_write(const char *message, size_t length);
 
-/* Sinks that see every emitted line (called with the logger lock held: they must not block) and every fatal-path write (signal handler: async-signal-safe
- * only).  The persistent flight recorder (flight.h) installs them; NULL = none. */
-void ps5log_set_sinks(void (*line_sink)(const char *line, size_t length), void (*fatal_sink)(const char *message, size_t length));
+/* Request a nonblocking periodic diagnostic tick on the TCP server thread,
+ * independent of the compositor event loop. */
+void ps5log_set_tick(void (*tick)(void));
 
 /* Make descriptor 2 an in-process, non-blocking pipe that a detached thread drains and discards, counting what it saw: nothing in this
  * process can block on, or pour into, whatever descriptor 2 was (on the console nothing reads it; Mesa/RADV and the stderr mirror of

@@ -83,7 +83,6 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #include <wlr/render/vulkan.h>
 #include "ps5wl_vulkan.h"
 #include "ps5log.h"
-#include "flight.h"
 #include "ps5wl-keymap.h"
 #if !PS5WL_VIDEOOUT_ONLY
 #include <ps5wl_gpud.h>
@@ -2465,22 +2464,16 @@ static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
-	/* Persistent flight recorder (common/ps5log/flight.h): every line of this process, gpud and the drained core ring is also kept in one fixed
-	 * 16 MiB ring file, so a console hang no longer takes the log with it. Decode with tools/flight-decode.py. */
-	(void)mkdir(PS5WL_DATA_ROOT "/log", 0755);
-	const int flight_rc = ps5log_flight_start(PS5WL_DATA_ROOT "/log/flight.bin", 0);
-	const int flight_errno = errno;
+	/* The TCP ring and connected PC collector receive every log record.
+	 * Fatal handlers send directly to nonblocking sockets without disk I/O. */
 #if PS5WL_PF
 	ps5pf_init("comp");
 #endif
 	ps5wl_native_cpu_start();
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
-	if (flight_rc)
-		ps5log("flight recorder is OFF: %s/log/flight.bin errno=%d", PS5WL_DATA_ROOT, flight_errno);
-	/* Descriptor 2 is inherited from the launcher and nothing reads it on the console, yet every ps5log() line is mirrored into it and Mesa/RADV
-	 * write there (the PS5 winsys prints up to two lines per sync-file export, under its queue's sync lock; one export per fenced submit in the
-	 * host rig's WebRender-shaped load): drain it in-process so no thread of this process can block on it or flood the device behind it (user
-	 * report: log volume alone can freeze the console).  The log stream and the flight recorder carry everything ps5log() emits. */
+	ps5log("log archive is the PC's TCP collector; console disk logging disabled");
+	/* Descriptor 2 is inherited from the launcher and may have no reader.
+	 * Mesa/RADV write there: drain it in-process and forward every line over TCP. */
 	char stderr_was[64];
 	if (ps5log_drain_stderr(stderr_was, sizeof(stderr_was)))
 		ps5log("stderr drain failed errno=%d; descriptor 2 unchanged (%s)", errno, stderr_was);
@@ -3056,10 +3049,9 @@ setenv("WAYLAND_DISPLAY", socket, true);
 			 * snapshots and SPAWN/WAIT operations. The Wayland timer only
 			 * enqueues a tick and keeps the heartbeat independent. */
 			int diag_rc = ps5wl_session_diag_start(loop);
-			/* the recorder thread asks for a core-ring drain every 2 s on its own, so the core's last lines reach the file even when this
-			 * event loop is stuck (the drain itself runs on the diagnostics worker) */
+			/* Keep the core-ring drain independent of the Wayland loop. */
 			if (!diag_rc)
-				ps5log_flight_set_tick(ps5wl_session_diag_request);
+				ps5log_set_tick(ps5wl_session_diag_request);
 			if (diag_rc) {
 				wlr_log(WLR_ERROR, "guest-console: worker unavailable rc=%d; refusing session start", diag_rc);
 				wl_display_terminate(server.wl_display);
@@ -3280,7 +3272,7 @@ native_virgl_continue:
 }
 
 int main(int argc, char *argv[]) {
-	/* Block before the logger or flight recorder starts a thread: a process
+	/* Block before the TCP logger starts a thread: a process
 	 * signal must reach Wayland's signalfd, not an unmasked worker. */
 	sigset_t quit_signals;
 	sigemptyset(&quit_signals);
@@ -3289,7 +3281,11 @@ int main(int argc, char *argv[]) {
 	sigaddset(&quit_signals, SIGUSR1);
 	int mask_rc = pthread_sigmask(SIG_BLOCK, &quit_signals, NULL);
 	if (mask_rc) {
+#ifdef PS5WL_PS5
+		ps5log("cannot block quit signals: %s", strerror(mask_rc));
+#else
 		fprintf(stderr, "cannot block quit signals: %s\n", strerror(mask_rc));
+#endif
 		return 1;
 	}
 #ifdef PS5WL_PS5

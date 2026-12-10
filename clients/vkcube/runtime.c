@@ -94,11 +94,6 @@ void ps5wl_vulkan_log_module(void *library, void *symbol) {
     log_modules(driver, seen, &count);
 }
 extern const unsigned char _binary_driver_so_start[], _binary_driver_so_end[];
-static char driver_log[128];
-
-static void remove_driver_log(void) {
-    if (driver_log[0]) unlink(driver_log);
-}
 
 static void log_direct_memory(const char *stage) {
     const int64_t pool = sceKernelGetDirectMemorySize();
@@ -111,29 +106,11 @@ static void log_direct_memory(const char *stage) {
 }
 
 void ps5wl_vulkan_dump_log(void) {
-    FILE *log = fopen(driver_log, "r");
-    if (!log) {
-        ps5log("Mesa log unavailable path=%s errno=%d %s", driver_log, errno, strerror(errno));
-        return;
-    }
-    if (!fseek(log, 0, SEEK_END)) {
-        long length = ftell(log);
-        fseek(log, length > 4096 ? length - 4096 : 0, SEEK_SET);
-    }
-    char snapshot[4097];
-    size_t length = fread(snapshot, 1, sizeof(snapshot) - 1, log);
-    snapshot[length] = '\0';
-    fclose(log);
-    remove_driver_log();
-    /* Snapshot before logging: ps5log also writes to the captured stderr. */
-    char *line = snapshot;
-    char *end;
-    while ((end = strchr(line, '\n'))) {
-        *end = '\0';
-        ps5log("Mesa/stderr: %s", line);
-        line = end + 1;
-    }
-    if (*line) ps5log("Mesa/stderr: %s", line);
+    uint64_t bytes, lines;
+    char last[256];
+    ps5log_stderr_stats(&bytes, &lines, last, sizeof(last));
+    ps5log("Mesa/stderr forwarded bytes=%llu lines=%llu last=%s",
+        (unsigned long long)bytes, (unsigned long long)lines, last);
 }
 
 __attribute__((noreturn)) void __wrap___assert(const char *function, const char *file,
@@ -364,23 +341,14 @@ int ps5wl_vulkan_install(void) {
         ps5log("%s mkdir path=%s errno=%d %s", PS5WL_DRIVER_NAME, PS5WL_LIB_DIR, errno, strerror(errno));
         return -1;
     }
-    snprintf(driver_log, sizeof(driver_log), "%s/mesa-%d.log", directory, getpid());
-    int log_fd = open(driver_log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (log_fd < 0) {
-        ps5log("%s log open errno=%d %s", PS5WL_DRIVER_NAME, errno, strerror(errno));
+    /* stderr is a nonblocking in-process pipe; every Mesa line is forwarded
+     * through ps5log/TCP, including errors emitted on a fatal path. */
+    char stderr_was[64];
+    if (ps5log_drain_stderr(stderr_was, sizeof(stderr_was))) {
+        ps5log("%s stderr drain failed errno=%d %s", PS5WL_DRIVER_NAME, errno, strerror(errno));
         return -1;
     }
-    if (log_fd != STDERR_FILENO) {
-        if (dup3(log_fd, STDERR_FILENO, 0) < 0) {
-            int saved = errno;
-            close(log_fd);
-            remove_driver_log();
-            ps5log("%s log redirect errno=%d %s", PS5WL_DRIVER_NAME, saved, strerror(saved));
-            return -1;
-        }
-        close(log_fd);
-    }
-    atexit(remove_driver_log);
+    ps5log("%s stderr forwarded over TCP (previous descriptor %s)", PS5WL_DRIVER_NAME, stderr_was);
     /* Never truncate an inode another Vulkan client may still have mapped. */
     char temporary[128];
     snprintf(temporary, sizeof(temporary), "%s.tmp.%d", path, getpid());

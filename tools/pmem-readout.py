@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reads the `gpud pmem ...` lines of a console log (9530 stream, flight.bin decode, or a host gpud log) built with --pmem-stats.
+"""Reads the `gpud pmem ...` lines of a console log (9530 TCP stream or host gpud log) built with --pmem-stats.
 
   tools/pmem-readout.py LOG [--csv]
 

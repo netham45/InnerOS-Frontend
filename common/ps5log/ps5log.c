@@ -35,8 +35,7 @@ static size_t lengths[RING_LINES];
 static uint64_t next_line;
 static char log_name[64] = "ps5wl";
 static int listener = -1;
-static void (*_Atomic line_sink_fn)(const char *, size_t);
-static void (*_Atomic fatal_sink_fn)(const char *, size_t);
+static void (*_Atomic tick_fn)(void);
 
 struct client {
     int fd;
@@ -81,6 +80,7 @@ static void *serve(void *unused) {
 #if defined(PS5WL_PF) && PS5WL_PF
     int replay_pending = 0;
 #endif
+    uint64_t last_tick_ms = monotonic_ms();
     for (;;) {
         struct pollfd incoming = { .fd = listener, .events = POLLIN };
 #if defined(PS5WL_PF) && PS5WL_PF
@@ -164,6 +164,12 @@ static void *serve(void *unused) {
                 if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
                     disconnect_client(client);
             }
+        }
+        uint64_t now = monotonic_ms();
+        if (now - last_tick_ms >= 2000) {
+            last_tick_ms = now;
+            void (*tick)(void) = atomic_load_explicit(&tick_fn, memory_order_acquire);
+            if (tick) tick();
         }
     }
     return NULL;
@@ -254,7 +260,7 @@ void ps5log(const char *fmt, ...) {
     do {
         const char *end = strchr(start, '\n');
         size_t remaining = end ? (size_t)(end - start) : strlen(start);
-#if defined(PS5WL_PF) && PS5WL_PF
+#if defined(PS5WL_PF) && PS5WL_PF && !defined(PS5WL_PS5)
         const int packed_pf = !strncmp(start, "pfb ", 4);
 #endif
         /* Split oversized physical lines rather than losing their suffixes. */
@@ -269,20 +275,12 @@ void ps5log(const char *fmt, ...) {
             lengths[slot] = (size_t)prefix + count + 1;
             ring[slot][lengths[slot] - 1] = '\n';
             ring[slot][lengths[slot]] = '\0';
+#ifndef PS5WL_PS5
 #if defined(PS5WL_PF) && PS5WL_PF
-            /* Packed PF data is archived from TCP, not the shared flight
-             * queue. Don't mirror into the running server's stderr forwarder. */
-            if (packed_pf) {
-                if (listener < 0)
-                    fwrite(ring[slot], 1, lengths[slot], stderr);
-            } else
+            if (!packed_pf || listener < 0)
 #endif
-            {
                 fwrite(ring[slot], 1, lengths[slot], stderr);
-                void (*sink)(const char *, size_t) = atomic_load_explicit(&line_sink_fn, memory_order_acquire);
-                if (sink)
-                    sink(ring[slot], lengths[slot]);
-            }
+#endif
             next_line++;
             start += count;
             remaining -= count;
@@ -291,7 +289,9 @@ void ps5log(const char *fmt, ...) {
             break;
         start = end + 1;
     } while (*start);
+#ifndef PS5WL_PS5
     fflush(stderr);
+#endif
     pthread_mutex_unlock(&lock);
 }
 
@@ -303,10 +303,9 @@ void ps5log_flush_wait(int ms) {
 }
 
 void ps5log_emergency_write(const char *message, size_t length) {
+#ifndef PS5WL_PS5
     (void)write(STDERR_FILENO, message, length);
-    void (*fatal)(const char *, size_t) = atomic_load_explicit(&fatal_sink_fn, memory_order_acquire);
-    if (fatal)
-        fatal(message, length);
+#endif
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         int fd = atomic_load_explicit(&emergency_fds[i], memory_order_relaxed) - 1;
         if (fd < 0) continue;
@@ -317,19 +316,26 @@ void ps5log_emergency_write(const char *message, size_t length) {
         (void)send(fd, message, length, flags);
     }
 }
-void ps5log_set_sinks(void (*line_sink)(const char *line, size_t length), void (*fatal_sink)(const char *message, size_t length)) {
-    atomic_store_explicit(&fatal_sink_fn, fatal_sink, memory_order_release);
-    atomic_store_explicit(&line_sink_fn, line_sink, memory_order_release);
+void ps5log_set_tick(void (*tick)(void)) {
+    atomic_store_explicit(&tick_fn, tick, memory_order_release);
 }
 
 /* ---- descriptor 2 drain ---- */
 static atomic_ullong drain_bytes, drain_lines;
 static pthread_mutex_t drain_lock = PTHREAD_MUTEX_INITIALIZER;
 static char drain_last[256];
+static void forward_stderr(const char *line, size_t length, int fragment) {
+#ifndef PS5WL_PS5
+    /* Host ps5log mirrors to stderr; its own prefixed lines must not loop. */
+    if (length && line[0] == '[') return;
+#endif
+    if (length) ps5log("stderr%s: %.*s", fragment ? " fragment" : "", (int)length, line);
+}
+
 
 static void *drain_main(void *arg) {
     const int rd = (int)(intptr_t)arg;
-    char buf[4096], line[sizeof(drain_last)];
+    char buf[4096], line[1025];
     size_t used = 0;
     for (;;) {
         ssize_t n = read(rd, buf, sizeof(buf));
@@ -343,21 +349,22 @@ static void *drain_main(void *arg) {
                 line[used] = '\0';
                 atomic_fetch_add_explicit(&drain_lines, 1, memory_order_relaxed);
                 pthread_mutex_lock(&drain_lock);
-                memcpy(drain_last, line, used + 1);
+                size_t count = used < sizeof(drain_last)-1 ? used : sizeof(drain_last)-1;
+                memcpy(drain_last, line, count);
+                drain_last[count] = '\0';
                 pthread_mutex_unlock(&drain_lock);
-                /* The stock render server and vkr log through syslog(LOG_PERROR) to descriptor 2, RADV/Mesa write their errors
-                 * there too: surface those lines (ps5log's own mirror lines start with '[' and are not forwarded, so this cannot
-                 * loop). */
-                if (used && line[0] != '[' && (strstr(line, "render") || strstr(line, "vkr") || strstr(line, "virgl") ||
-                                               strstr(line, "venus") || strstr(line, "vulkan") || strstr(line, "radv") ||
-                                               strstr(line, "MESA") || strstr(line, "Mesa")))
-                    ps5log("stderr: %s", line);
+                forward_stderr(line, used, 0);
                 used = 0;
-            } else if (used + 1 < sizeof(line)) {
+            } else {
+                if (used == sizeof(line)-1) {
+                    forward_stderr(line, used, 1);
+                    used = 0;
+                }
                 line[used++] = buf[i];
             }
         }
     }
+    forward_stderr(line, used, 0);
     close(rd);
     return NULL;
 }

@@ -18,6 +18,11 @@ subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
     "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-Icommon/ps5log",
     "common/ps5log/ps5log.c", "common/ps5log/test/server.c", "-o", str(BUILD / "server")
 ], cwd=ROOT, check=True)
+subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-DPS5WL_PS5=1",
+    "-Icommon/ps5log", "common/ps5log/ps5log.c",
+    "common/ps5log/test/server.c", "-o", str(BUILD / "console-server")
+], cwd=ROOT, check=True)
 
 with socket.socket() as reservation:
     reservation.bind(("127.0.0.1", 0))
@@ -63,6 +68,12 @@ with (BUILD / "stderr.log").open("w+") as stderr:
         for reader in readers:
             assert reader.readline() == b"fatal-signal-test\n"
         print("signal handler: emergency bytes reached both nonblocking sockets")
+        # The periodic diagnostic callback must continue without a Wayland loop.
+        import time
+        time.sleep(2.1)
+        server.stdin.write("tick\n")
+        server.stdin.flush()
+        assert server.stdout.readline() == "tick\n"
         # A disconnected peer must not deliver SIGPIPE or block another client.
         readers.pop(0).close()
         clients.pop(0).close()
@@ -115,3 +126,33 @@ with (BUILD / "ephemeral-stderr.log").open("w+") as stderr:
             server.wait(timeout=3)
             server.stdin.close()
             server.stdout.close()
+
+with socket.socket() as reservation:
+    reservation.bind(("127.0.0.1", 0))
+    console_port = reservation.getsockname()[1]
+with (BUILD / "console-stderr.log").open("w+") as stderr:
+    console = subprocess.Popen([str(BUILD / "console-server"), str(console_port)],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=stderr, text=True)
+    try:
+        assert console.stdout.readline() == "ready\n"
+        with socket.create_connection(("127.0.0.1", console_port), timeout=3) as client:
+            with client.makefile("rb") as reader:
+                assert [line(reader)[1] for _ in range(256)] == [f"backlog-{i:03}" for i in range(44, 300)]
+                console.stdin.write("emergency\n")
+                console.stdin.flush()
+                assert reader.readline() == b"fatal-signal-test\n"
+                console.stdin.write("quit\n")
+                console.stdin.flush()
+                assert line(reader)[1] == "goodbye"
+                assert reader.read() == b""
+        assert console.wait(timeout=3) == 0
+        stderr.seek(0)
+        assert stderr.read() == "", "console logger wrote to descriptor 2"
+        print("PASS: console-mode backlog/fatal reached TCP without stderr writes")
+    finally:
+        if console.poll() is None:
+            console.terminate()
+            console.wait(timeout=3)
+        console.stdin.close()
+        console.stdout.close()
