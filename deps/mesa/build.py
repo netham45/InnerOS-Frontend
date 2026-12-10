@@ -45,7 +45,8 @@ def prepare(driver='radv'):
     recipe = source('pacbrew-mesa') / 'mesa'
     patches = sorted(recipe.glob('*.patch')) + sorted((ROOT / 'deps/mesa/patches').glob('*.patch'))
     syncfd_files = ([ROOT / 'deps/mesa/ps5_syncfd.c',
-                     ROOT / 'deps/mesa/ps5_syncfd.h'] if driver == 'radv' else [])
+                     ROOT / 'deps/mesa/ps5_syncfd.h',
+                     ROOT / 'gpu-server/core/ps5_balloon_heap.h'] if driver == 'radv' else [])
     if driver == 'venus':
         patches += sorted((ROOT / 'deps/mesa/venus-patches').glob('*.patch'))
     digest = hashlib.sha256(fetch('mesa').read_bytes() +

@@ -128,6 +128,15 @@ static bool venus_direct_release(uint64_t handle)
 	return rc == 0 || rc == -ENOENT;
 }
 #endif
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && !PS5WL_VIDEOOUT_ONLY && defined(LKL_BALLOON_GET)
+extern int ps5wl_core_ctl(unsigned op, void *args);
+static int balloon_core_ctl(unsigned op, void *args)
+{
+    if (op != LKL_CTL_BALLOON)
+        return -EINVAL;
+    return ps5wl_core_ctl(op, args);
+}
+#endif
 
 /* For brevity's sake, struct members are annotated where they are used. */
 enum tinywl_cursor_mode {
@@ -2654,6 +2663,9 @@ static int compositor_main(int argc, char *argv[]) {
 	gpu_config.direct_available = venus_direct_available;
 	gpu_config.direct_register = venus_direct_register;
 	gpu_config.direct_release = venus_direct_release;
+#endif
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_BALLOON_GET)
+	gpu_config.balloon_ctl = balloon_core_ctl;
 #endif
 	if (*ps5wl_runtime.socket_dir) {
 		snprintf(vtest_path, sizeof(vtest_path), "%s/ps5wl-gpu-0", runtime_dir);

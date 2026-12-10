@@ -48,10 +48,8 @@
  #ifndef WIN32
     if (res->venus_map_hold)
        gpud_shared_map_release(res->venus_map_hold);
-@@ -14958,7 +14958,8 @@
-       if (gpud_venus_linear_enabled())
-          limit = 320u << 20;
- #endif
+@@ -14955,5 +14955,6 @@
+       const size_t limit = VENUS_IMPORT_LIMIT;
 -      if (venus_import_bytes > limit || texture_bytes > limit - venus_import_bytes) {
 +      size_t live = atomic_load(&venus_import_bytes);
 +      if (live > limit || texture_bytes > limit - live) {

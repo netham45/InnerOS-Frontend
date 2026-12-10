@@ -1,4 +1,4 @@
-vkr: opt into LINEAR-only same-device guest PRIME image export. Translate
+vkr: enable LINEAR-only same-device guest PRIME image export when supported. Translate
 only validated dedicated external images to native opaque SHM. Linux
 creates the real dma-buf; no native DMA_BUF or cross-device import is
 advertised. vrend borrows the existing process map rather than charging
@@ -15,7 +15,7 @@ flexible memory again for CPU uploads.
  
  #ifdef HAVE_LINUX_UDMABUF_H
  #include <fcntl.h>
-@@ -303,6 +305,77 @@
+@@ -303,6 +305,73 @@
  }
  
  static void
@@ -24,10 +24,6 @@ flexible memory again for CPU uploads.
 +   if (!gpud_venus_linear_enabled() || !pdev->is_opaque_fd_export_supported ||
 +       pdev->EXT_external_memory_dma_buf)
 +      return;
-+#ifndef PS5WL_PS5
-+   if (pdev->properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)
-+      return;
-+#endif
 +
 +   struct vn_physical_device_proc_table *vk = &pdev->proc_table;
 +   const VkPhysicalDeviceExternalImageFormatInfo external = {
@@ -614,7 +610,7 @@ flexible memory again for CPU uploads.
  static int
  vrend_venus_set_type(struct virgl_resource *res,
                      const struct vrend_renderer_resource_set_type_args *args,
-@@ -14382,27 +14390,44 @@
+@@ -14382,27 +14390,38 @@
     mapped = (uint64_t)args->plane_offsets[0] + span;
     texture_bytes = (uint64_t)args->width * args->height * 4;
     if (span > VENUS_IMAGE_LIMIT || mapped > VENUS_IMAGE_LIMIT ||
@@ -636,13 +632,7 @@ flexible memory again for CPU uploads.
 +   if (!hold) {
 +      if (fstat(res->fd, &st) || st.st_size < 0 || mapped > (uint64_t)st.st_size)
 +         goto fallback;
-+      size_t limit = VENUS_IMPORT_LIMIT;
-+#ifndef PS5WL_PS5
-+      /* The FreeBSD gate has no PS5 native mapping to borrow. Allow its
-+       * opt-in software ICD to hold two 4K GL texture chains. */
-+      if (gpud_venus_linear_enabled())
-+         limit = 320u << 20;
-+#endif
++      const size_t limit = VENUS_IMPORT_LIMIT;
 +      if (venus_import_bytes > limit || texture_bytes > limit - venus_import_bytes) {
 +         reason = "texture-quota";
 +         goto fallback;

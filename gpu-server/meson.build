@@ -189,6 +189,8 @@ endif
 if not meson.is_cross_build()
   test('venus-direct-policy', executable('venus-direct-policy-test', 'tests/venus-direct-policy.c',
     override_options: ['b_ndebug=false'], include_directories: inc))
+  test('ps5-balloon-heap', executable('ps5-balloon-heap-test', 'tests/ps5-balloon-heap.c',
+    override_options: ['b_ndebug=false'], include_directories: inc))
   test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
     'tests/venus-descriptor-pool.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))

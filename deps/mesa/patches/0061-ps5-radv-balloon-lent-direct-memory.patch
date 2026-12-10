@@ -1,0 +1,521 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: retain authenticated donor loans until GPU retirement
+
+Only map the SDK offset authenticated by the core donor registry. The core
+refuses production GET until the interior 16 KiB GPU proof and revoke gate;
+this patch also keeps RADV_PS5_BALLOON_GPU_PROVEN at build-time zero, with no
+runtime knob. Completed balloon BOs leave the ordinary deferred-free cap and
+retry SDK unmap/core PUT outside both GPU locks.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -38,6 +38,7 @@
+ #define RADV_PS5_LARGE_BYTES UINT64_C(0x200000)
+ 
+ struct radv_ps5_direct_piece;
++struct ps5_balloon_group;
+ 
+ struct radv_ps5_shm_map;
+ 
+@@ -60,6 +61,10 @@
+    bool shared;
+    int shm_fd;
+    struct radv_ps5_shm_map *shm_map; /* owns the shared VA and descriptor ref */
++   /* GET pins, not new direct allocations; released only by deferred BO reap. */
++   struct ps5_balloon_group *balloon;
++   uint32_t balloon_count;
++   uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
+ };
+ 
+ /* Initialises AGC once per process (sceAgcInit). */
+@@ -85,6 +90,17 @@
+ bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter,
+                               struct radv_ps5_memory *out);
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
++/* Called by the marker-gated deferred-free reaper only. False retains the BO
++ * and its GET tokens so a failed SDK unmap/PUT cannot recycle guest frames. */
++bool radv_ps5_balloon_retire(struct radv_ps5_memory *memory);
++/* Live authenticated loans for VK_EXT_memory_budget, not physical free pool. */
++uint64_t radv_ps5_balloon_lent_bytes(void);
++bool radv_ps5_balloon_supported(void);
++/* The gpud/core-ctl boundary and stop-time deferred reapers. */
++void ps5wl_radv_balloon_set_ctl(int (*ctl)(unsigned, void *));
++uint64_t ps5wl_radv_balloon_lent_bytes(void);
++void ps5wl_radv_balloon_reap_orphans(void);
++void ps5wl_radv_balloon_reap(void);
+ /* Exportable memory (VK_KHR_external_memory_fd, opaque fd): hold a reference
+  * to a shared CPU/GPU mapping and its native descriptor. */
+ bool radv_ps5_memory_alloc_shared(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -8,6 +8,7 @@
+ #define RADV_PS5_WINSYS_H
+ 
+ #include "radv_ps5_platform.h"
++#include "ps5_balloon_heap.h"
+ #include "radv_ps5_winsys_public.h"
+ 
+ #include "c11/threads.h"
+@@ -63,6 +64,9 @@
+    unsigned deferred_count;
+    uint64_t deferred_bytes;
+    bool lost;
++   /* Separate from both submit_lock and deferred_lock: SDK/core may sleep. */
++   simple_mtx_t balloon_retire_lock;
++   struct ps5_balloon_retry_node *balloon_pending;
+ 
+    /* The tessellation factor ring AGC holds, and whether it holds RADV's
+     * off-chip parameter (submit_lock). */
+@@ -138,6 +142,7 @@
+    uint64_t retire_seq;
+    struct radv_ps5_bo *retire_next;
+    bool retire_sparse;
++   struct ps5_balloon_retry_node balloon_retry;
+ };
+ 
+ static inline struct radv_ps5_bo *
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "radv_ps5_platform.h"
++#include "ps5_balloon_heap.h"
+ #include "radv_ps5_pf.h"
+ #if defined(__PROSPERO__) && PS5WL_PF
+ #include <dlfcn.h>
+@@ -224,6 +225,27 @@
+ #define radv_ps5_memory_fail(...)                                                                  \
+    snprintf(radv_ps5_memory_error_text, sizeof(radv_ps5_memory_error_text), __VA_ARGS__)
+ 
++#if defined(__PROSPERO__)
++/* A separate, explicit console GPU read/write + revoke proof is required
++ * before this can be changed. This is a build-time capability gate, not a
++ * title/environment knob; the shipped compositor never activates balloon BOs. */
++#define RADV_PS5_BALLOON_GPU_PROVEN 0
++bool radv_ps5_balloon_supported(void) { return RADV_PS5_BALLOON_GPU_PROVEN; }
++static int (*radv_ps5_balloon_ctl)(unsigned, void *);
++static uint64_t radv_ps5_balloon_bytes;
++
++__attribute__((visibility("default"))) void
++ps5wl_radv_balloon_set_ctl(int (*ctl)(unsigned, void *))
++{
++   radv_ps5_balloon_ctl = ctl;
++}
++
++uint64_t radv_ps5_balloon_lent_bytes(void) { return p_atomic_read(&radv_ps5_balloon_bytes); }
++
++#endif
++__attribute__((visibility("default"))) uint64_t
++ps5wl_radv_balloon_lent_bytes(void) { return radv_ps5_balloon_lent_bytes(); }
++
+ /* ------------------------------------------------- exportable memory */
+ 
+ /* One CPU/GPU mapping per SHM object in this process. A POSIX SHM alias
+@@ -489,6 +511,202 @@
+    (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | PS5_KERNEL_PROT_GPU_READ |              \
+     PS5_KERNEL_PROT_GPU_WRITE)
+ 
++static int
++radv_ps5_balloon_call(struct ps5_balloon_ctl *args)
++{
++   return radv_ps5_balloon_ctl ? radv_ps5_balloon_ctl(PS5_BALLOON_CTL_OP, args) : -ENXIO;
++}
++
++static int
++radv_ps5_balloon_take(UNUSED void *opaque, struct ps5_balloon_group *group)
++{
++   struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_GET, .guest_off = UINT64_MAX};
++   const int rc = radv_ps5_balloon_call(&a);
++   if (!rc)
++      *group = (struct ps5_balloon_group){.guest_off = a.guest_off, .epoch = a.epoch,
++                                         .sdk_offset = a.sdk_offset, .pa = a.pa};
++   return rc;
++}
++
++static int
++radv_ps5_balloon_map(UNUSED void *opaque, void *va, uint64_t sdk_offset)
++{
++   void *at = va;
++   const int rc = sceKernelMapDirectMemory(&at, PS5_BALLOON_GROUP_BYTES, RADV_PS5_PROTECTION,
++                                           PS5_KERNEL_MAP_FIXED, (int64_t)sdk_offset, RADV_PS5_PAGE_BYTES);
++   if (!rc && at != va)
++      sceKernelMunmap(at, PS5_BALLOON_GROUP_BYTES);
++   return rc || at != va ? -EIO : 0;
++}
++
++static int
++radv_ps5_balloon_unmap(UNUSED void *opaque, void *va)
++{
++   return sceKernelMunmap(va, PS5_BALLOON_GROUP_BYTES) == 0 ? 0 : -EIO;
++}
++
++static int
++radv_ps5_balloon_put(UNUSED void *opaque, uint64_t guest_off, uint64_t epoch)
++{
++   struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_PUT,
++                               .guest_off = guest_off, .epoch = epoch};
++   return radv_ps5_balloon_call(&a);
++}
++
++static const struct ps5_balloon_ops radv_ps5_balloon_ops = {
++   radv_ps5_balloon_take, radv_ps5_balloon_map, radv_ps5_balloon_unmap, radv_ps5_balloon_put, NULL
++};
++
++bool
++radv_ps5_balloon_retire(struct radv_ps5_memory *memory)
++{
++   if (!memory->balloon)
++      return true;
++   for (uint32_t i = 0; i < memory->balloon_count; i++) {
++      const bool taken = memory->balloon[i].taken;
++      if (ps5_balloon_retire_return(&radv_ps5_balloon_ops, &memory->balloon[i], true))
++         return false;
++      if (taken)
++         p_atomic_add(&radv_ps5_balloon_bytes, -(int64_t)PS5_BALLOON_GROUP_BYTES);
++   }
++   if (memory->balloon_reserved_from < memory->bytes) {
++      if (sceKernelMunmap((uint8_t *)memory->cpu + memory->balloon_reserved_from,
++                          memory->bytes - memory->balloon_reserved_from) != 0)
++         return false;
++      memory->balloon_reserved_from = memory->bytes;
++   }
++   free(memory->balloon);
++   memory->balloon = NULL;
++   /* All mappings are gone and every epoch was accepted by the core. */
++   radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
++   *memory = (struct radv_ps5_memory){.physical = -1};
++   return true;
++}
++
++/* Failed allocation rollback must not forget an SDK view or a core GET pin.
++ * Retry these only on a later allocation; never spin in a submission. */
++struct radv_ps5_balloon_orphan {
++   struct radv_ps5_balloon_orphan *next;
++   struct radv_ps5_memory memory;
++};
++static simple_mtx_t radv_ps5_balloon_orphan_lock = SIMPLE_MTX_INITIALIZER;
++static simple_mtx_t radv_ps5_balloon_orphan_reap_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_balloon_orphan *radv_ps5_balloon_orphans;
++
++static void
++radv_ps5_balloon_reap_orphans(void)
++{
++   simple_mtx_lock(&radv_ps5_balloon_orphan_reap_lock);
++   simple_mtx_lock(&radv_ps5_balloon_orphan_lock);
++   struct radv_ps5_balloon_orphan *nodes = radv_ps5_balloon_orphans;
++   radv_ps5_balloon_orphans = NULL;
++   simple_mtx_unlock(&radv_ps5_balloon_orphan_lock);
++   struct radv_ps5_balloon_orphan *failed = NULL;
++   while (nodes) {
++      struct radv_ps5_balloon_orphan *orphan = nodes;
++      nodes = nodes->next;
++      if (radv_ps5_balloon_retire(&orphan->memory)) {
++         free(orphan);
++      } else {
++         orphan->next = failed;
++         failed = orphan;
++      }
++   }
++   if (failed) {
++      struct radv_ps5_balloon_orphan *tail = failed;
++      while (tail->next)
++         tail = tail->next;
++      simple_mtx_lock(&radv_ps5_balloon_orphan_lock);
++      tail->next = radv_ps5_balloon_orphans;
++      radv_ps5_balloon_orphans = failed;
++      simple_mtx_unlock(&radv_ps5_balloon_orphan_lock);
++   }
++   simple_mtx_unlock(&radv_ps5_balloon_orphan_reap_lock);
++}
++
++__attribute__((visibility("default"))) void ps5wl_radv_balloon_reap_orphans(void) { radv_ps5_balloon_reap_orphans(); }
++
++/* An ordinary BO allocation could not obtain direct memory. TARGET asks the
++ * stock virtio-balloon to inflate; GET is nonblocking and may need a later BO
++ * attempt while the guest responds. No spin/wait in the GPU submission path. */
++static bool
++radv_ps5_balloon_alloc(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
++{
++   /* BO size is only 16 KiB aligned; reserve/map every complete lent group,
++    * including the final group containing a short BO suffix. */
++   const uint64_t groups_needed = ps5_balloon_group_count(bytes);
++   if (!RADV_PS5_BALLOON_GPU_PROVEN || !radv_ps5_balloon_ctl ||
++       groups_needed > UINT32_MAX)
++      return false;
++   radv_ps5_balloon_reap_orphans();
++   const uint32_t count = (uint32_t)groups_needed;
++   const uint64_t mapped_bytes = groups_needed * PS5_BALLOON_GROUP_BYTES;
++   const uint32_t granules = (uint32_t)DIV_ROUND_UP(mapped_bytes, RADV_PS5_LARGE_BYTES);
++   struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_QUERY};
++   if (radv_ps5_balloon_call(&a))
++      return false;
++   /* TARGET is idempotent when unchanged; refuse impossible requests rather
++    * than consuming an infinite series of deflate/inflate retries. */
++   if (a.actual_pages < (uint64_t)count * 4 && a.target_pages < (uint64_t)count * 4) {
++      a = (struct ps5_balloon_ctl){.size = sizeof(a), .cmd = PS5_BALLOON_TARGET,
++                                   .target_pages = (uint64_t)count * 4};
++      if (radv_ps5_balloon_call(&a))
++         return false;
++   }
++   const uint32_t granule = radv_ps5_granules_take(&radv_ps5_region, granules,
++                                                    MAX2(alignment / RADV_PS5_LARGE_BYTES, 1));
++   if (granule == UINT32_MAX)
++      return false;
++   const uint64_t base = RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES;
++   struct ps5_balloon_group *groups = calloc(count, sizeof(*groups));
++   if (!groups) {
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      return false;
++   }
++   struct radv_ps5_balloon_orphan *orphan = malloc(sizeof(*orphan));
++   if (!orphan) {
++      free(groups);
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      return false;
++   }
++   void *va = (void *)(uintptr_t)base;
++   if (sceKernelReserveVirtualRange(&va, mapped_bytes, PS5_KERNEL_MAP_FIXED, alignment) != 0 ||
++       va != (void *)(uintptr_t)base) {
++      if (va != (void *)(uintptr_t)base)
++         sceKernelMunmap(va, mapped_bytes);
++      free(orphan);
++      free(groups);
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){.cpu = va, .bytes = mapped_bytes,
++      .physical = -1, .granule = granule, .granules = granules,
++      .balloon = groups, .balloon_count = count, .balloon_reserved_from = mapped_bytes};
++   for (uint32_t i = 0; i < count; i++) {
++      const int rc = ps5_balloon_take_map(&radv_ps5_balloon_ops, &groups[i],
++                                         out->cpu + (uint64_t)i * PS5_BALLOON_GROUP_BYTES);
++      if (rc)
++         out->balloon_reserved_from = (uint64_t)i * PS5_BALLOON_GROUP_BYTES;
++      if (groups[i].taken)
++         p_atomic_add(&radv_ps5_balloon_bytes, PS5_BALLOON_GROUP_BYTES);
++      if (rc) {
++         if (!radv_ps5_balloon_retire(out)) {
++            orphan->memory = *out;
++            simple_mtx_lock(&radv_ps5_balloon_orphan_lock);
++            orphan->next = radv_ps5_balloon_orphans;
++            radv_ps5_balloon_orphans = orphan;
++            simple_mtx_unlock(&radv_ps5_balloon_orphan_lock);
++            fprintf(stderr, "radv/ps5: retaining failed balloon mapping and GET pins after failed rollback\n");
++         } else {
++            free(orphan);
++         }
++         return false;
++      }
++   }
++   free(orphan);
++   return true;
++}
++
+ static int32_t radv_ps5_agc_result = -1;
+ 
+ /* The top of the window, kept for the replayable window buffers (a ray tracing
+@@ -714,7 +932,8 @@
+       struct radv_ps5_direct_piece largest;
+       const uint64_t free = radv_ps5_find_free_direct(NULL, 0, pool, alignment, &largest) ? largest.bytes : 0;
+       const bool try_scatter = scatter && !window32;
+-      const bool mapped = try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out);
++      const bool mapped = (try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out)) ||
++                          (!window32 && radv_ps5_balloon_alloc(bytes, alignment, out));
+       fprintf(stderr, "radv/ps5: direct alloc bytes=%" PRIu64 " align=%" PRIu64 " largest=%" PRIu64
+                       " rc=0x%08x scatter=%u scattered_pieces=%u\n",
+               bytes, alignment, free, (unsigned)allocated, (unsigned)try_scatter, out->piece_count);
+@@ -1065,6 +1284,12 @@
+ {
+    if (!memory->cpu)
+       return;
++   if (memory->balloon) {
++      static bool warned;
++      if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
++         fprintf(stderr, "radv/ps5: unexpected balloon free; retaining GET pins and SDK mappings\n");
++      return;
++   }
+    if (memory->shared) {
+       radv_ps5_shm_release(memory);
+       return;
+@@ -1468,6 +1693,14 @@
+    return true;
+ }
+ 
++bool radv_ps5_balloon_retire(UNUSED struct radv_ps5_memory *memory) { return true; }
++
++/* The host model never lends a real GPU-visible group. */
++__attribute__((visibility("default"))) void ps5wl_radv_balloon_set_ctl(UNUSED int (*ctl)(unsigned, void *)) { }
++uint64_t radv_ps5_balloon_lent_bytes(void) { return 0; }
++bool radv_ps5_balloon_supported(void) { return false; }
++__attribute__((visibility("default"))) void ps5wl_radv_balloon_reap_orphans(void) { }
++
+ __attribute__((visibility("default"))) uint64_t ps5wl_radv_direct_free_total(int *complete);
+ 
+ uint64_t
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -88,6 +88,7 @@
+    *queue->marker = 0;
+    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
+    simple_mtx_init(&queue->deferred_lock, mtx_plain);
++   simple_mtx_init(&queue->balloon_retire_lock, mtx_plain);
+    simple_mtx_init(&queue->submit_lock, mtx_plain);
+    mtx_init(&queue->sync_lock, mtx_plain);
+    cnd_init(&queue->sync_cond);
+@@ -115,6 +116,8 @@
+ #define RADV_PS5_DEFERRED_MAX 256
+ #define RADV_PS5_DEFERRED_MAX_BYTES (UINT64_C(256) << 20)
+ 
++static void radv_ps5_queue_reap_balloon(struct radv_ps5_queue *queue);
++
+ /* Only unlocked callers reap BOs. Poll and wait_seq can run under submit_lock,
+  * so they only observe the marker. Detach the completed prefix under
+  * deferred_lock, then perform the potentially slow OS releases without either
+@@ -141,16 +144,66 @@
+    simple_mtx_unlock(&queue->deferred_lock);
+    for (struct radv_ps5_bo *bo = first; last && bo;) {
+       struct radv_ps5_bo *next = bo->retire_next;
+-      /* A queue lost while the prefix was detached must retain the rest. */
++      /* A lost queue keeps the detached tail resident. */
+       if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
+          break;
+-      if (bo->retire_sparse)
++      if (bo->memory.balloon) {
++         simple_mtx_lock(&queue->deferred_lock);
++         bo->balloon_retry.next = queue->balloon_pending;
++         queue->balloon_pending = &bo->balloon_retry;
++         simple_mtx_unlock(&queue->deferred_lock);
++      } else if (bo->retire_sparse) {
+          radv_ps5_vrange_release(&bo->memory);
+-      else
++         free(bo);
++      } else {
+          radv_ps5_memory_free(&bo->memory);
+-      free(bo);
++         free(bo);
++      }
+       bo = next;
+    }
++   radv_ps5_queue_reap_balloon(queue);
++}
++
++static bool
++radv_ps5_retire_balloon_node(struct ps5_balloon_retry_node *node, UNUSED void *opaque)
++{
++   struct radv_ps5_bo *bo = (struct radv_ps5_bo *)((char *)node - offsetof(struct radv_ps5_bo, balloon_retry));
++   if (!radv_ps5_balloon_retire(&bo->memory))
++      return false;
++   free(bo);
++   return true;
++}
++
++/* Only unlocked BO reapers enter here; queue_poll()/wait_seq() may hold
++ * submit_lock but never execute SDK unmap or core PUT. A refusal stays on
++ * a separate retry list and cannot jam the ordinary BO deferred-free cap. */
++static void
++radv_ps5_queue_reap_balloon(struct radv_ps5_queue *queue)
++{
++   simple_mtx_lock(&queue->balloon_retire_lock);
++   simple_mtx_lock(&queue->deferred_lock);
++   struct ps5_balloon_retry_node *nodes = queue->balloon_pending;
++   queue->balloon_pending = NULL;
++   simple_mtx_unlock(&queue->deferred_lock);
++   struct ps5_balloon_retry_node *failed = ps5_balloon_retry_visit(nodes, radv_ps5_retire_balloon_node, NULL);
++   if (failed) {
++      struct ps5_balloon_retry_node *tail = failed;
++      while (tail->next)
++         tail = tail->next;
++      simple_mtx_lock(&queue->deferred_lock);
++      tail->next = queue->balloon_pending;
++      queue->balloon_pending = failed;
++      simple_mtx_unlock(&queue->deferred_lock);
++   }
++   simple_mtx_unlock(&queue->balloon_retire_lock);
++}
++
++__attribute__((visibility("default"))) void
++ps5wl_radv_balloon_reap(void)
++{
++   struct radv_ps5_queue *queue = radv_ps5_queue_get();
++   if (queue)
++      radv_ps5_queue_reap_bos(queue);
+ }
+ 
+ void
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+@@ -31,20 +31,30 @@
+ }
+ 
+ static inline struct radv_ps5_heap_bytes
+-radv_ps5_heap_budgets(struct radv_ps5_heap_bytes size, struct radv_ps5_heap_bytes usage, uint64_t largest)
++radv_ps5_heap_budgets_lent(struct radv_ps5_heap_bytes size, struct radv_ps5_heap_bytes usage,
++                           uint64_t largest, uint64_t lent)
+ {
+    const uint64_t reserve = UINT64_C(64) << 20;
+    const uint64_t headroom = (largest - radv_ps5_heap_min(largest, reserve)) & ~(RADV_PS5_PAGE_BYTES - 1);
++   /* Already-pinned groups are outside the kernel's free direct pool. They
++    * are not a second pool; report them only once, against this heap's usage. */
++   const uint64_t available = headroom + radv_ps5_heap_min(lent, UINT64_MAX - headroom);
+    const uint64_t used_local = radv_ps5_heap_min(size.local, usage.local);
+    const uint64_t used_gtt = radv_ps5_heap_min(size.gtt, usage.gtt);
+    /* Budget both heaps against the same free memory. The querying instance's
+     * own allocations have already been subtracted by the kernel. */
+-   uint64_t new_gtt = radv_ps5_heap_min((headroom / 3) & ~(RADV_PS5_PAGE_BYTES - 1), size.gtt - used_gtt);
+-   const uint64_t new_local = radv_ps5_heap_min(headroom - new_gtt, size.local - used_local);
+-   new_gtt = radv_ps5_heap_min(headroom - new_local, size.gtt - used_gtt);
++   uint64_t new_gtt = radv_ps5_heap_min((available / 3) & ~(RADV_PS5_PAGE_BYTES - 1), size.gtt - used_gtt);
++   const uint64_t new_local = radv_ps5_heap_min(available - new_gtt, size.local - used_local);
++   new_gtt = radv_ps5_heap_min(available - new_local, size.gtt - used_gtt);
+    const uint64_t local = used_local + new_local, gtt = used_gtt + new_gtt;
+    /* The extension requires a nonzero budget for active heaps. */
+    return (struct radv_ps5_heap_bytes){local ? local : 1, gtt ? gtt : !!size.gtt};
+ }
+ 
++static inline struct radv_ps5_heap_bytes
++radv_ps5_heap_budgets(struct radv_ps5_heap_bytes size, struct radv_ps5_heap_bytes usage, uint64_t largest)
++{
++   return radv_ps5_heap_budgets_lent(size, usage, largest, 0);
++}
++
+ #endif
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -532,9 +532,11 @@
+ 
+ #ifdef RADV_PS5
+    const uint64_t pool = radv_ps5_memory_pool_bytes();
+-   const uint64_t capacity = pool - MIN2(pool, p_atomic_read(&radv_ps5_donated_bytes));
++   const uint64_t donated = MIN2(pool, p_atomic_read(&radv_ps5_donated_bytes));
++   const uint64_t capacity = pool - (radv_ps5_balloon_supported() ? 0 : donated);
+    const struct radv_ps5_heap_bytes size = radv_ps5_heap_sizes(
+-      gtt_size + visible_vram_size, capacity, !instance->drirc.performance.enable_unified_heap_on_apu);
++      gtt_size + visible_vram_size + (radv_ps5_balloon_supported() ? donated : 0),
++      capacity, !instance->drirc.performance.enable_unified_heap_on_apu);
+    visible_vram_size = size.local;
+    gtt_size = size.gtt;
+    vram_size = 0;
+@@ -3390,7 +3392,8 @@
+       .local = p_atomic_read(&pdev->ps5_heap_usage[local]),
+       .gtt = local ? p_atomic_read(&pdev->ps5_heap_usage[0]) : 0,
+    };
+-   const struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, radv_ps5_memory_available_bytes());
++   const struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets_lent(
++      size, usage, radv_ps5_memory_available_bytes(), radv_ps5_balloon_lent_bytes());
+    memoryBudget->heapUsage[local] = usage.local;
+    memoryBudget->heapBudget[local] = budget.local;
+    if (local) {
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -9,6 +9,10 @@
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+ 		ps5wl_radv_memory_donated;
++		ps5wl_radv_balloon_set_ctl;
++		ps5wl_radv_balloon_lent_bytes;
++		ps5wl_radv_balloon_reap_orphans;
++		ps5wl_radv_balloon_reap;
+ 		ps5wl_radv_direct_free_total;
+ 		ps5wl_radv_direct_export;
+ 		ps5wl_radv_direct_drop;

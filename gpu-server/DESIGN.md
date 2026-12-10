@@ -1159,10 +1159,10 @@ empty. The cache's existing opt-in destruction summary reports hits/misses
 for repeated GL workloads. This is a native driver cache only; stock guest
 Mesa, its packages and configuration are not altered.
 
-## Venus LINEAR PRIME presentation (opt-in)
+## Venus LINEAR PRIME presentation
 
-`PS5WL_VENUS_LINEAR=1` enables virtual dma-buf and LINEAR modifier export
-only when gpud has VirGL and the native Vulkan device can export opaque
+Virtual dma-buf and LINEAR modifier export are enabled when gpud has VirGL,
+the required PS5 shared-map symbols resolve, and the native Vulkan device can export opaque
 SHM with a compatible one-plane layout. The guest exports the resulting
 virtio-gpu GEM object as a Linux dma-buf. Pass that descriptor to Xwayland
 DRI3 on the same guest device; this does not advertise Vulkan dma-buf

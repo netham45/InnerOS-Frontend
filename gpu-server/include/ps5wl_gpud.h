@@ -14,6 +14,10 @@ struct ps5wl_gpud_config {
     bool (*direct_available)(void);
     uint64_t (*direct_register)(void *address, uint64_t bytes);
     bool (*direct_release)(uint64_t handle); /* true: no guest can address this BO */
+    /* The bound foreground controller's core syscall; passed to RADV only
+     * for authenticated, already-inflated donor granules. No activation until
+     * the native GPU mapping proof has passed its separate console gate. */
+    int (*balloon_ctl)(unsigned op, void *args);
 };
 /* Best-effort, nonblocking compositor summary of this process's GPU memory (virgl side). A busy GPUD lock returns -EBUSY without
  * writing *out. blob_shm_live is the SHM-route HOST3D (persistent buffer) memory, one copy: the guest's pages are the GL buffer's

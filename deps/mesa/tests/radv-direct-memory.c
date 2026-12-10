@@ -136,6 +136,9 @@ main(void)
    assert(budget.local == 1 && budget.gtt == 1); /* No usage attributed from another instance. */
    budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){size.local, 128 * MIB}, 328 * MIB);
    assert(budget.local == size.local && budget.gtt == 392 * MIB);
+   budget = radv_ps5_heap_budgets_lent(size, usage, 33 * MIB, 64 * MIB);
+   assert(budget.local + budget.gtt == usage.local + usage.gtt + 64 * MIB);
+   assert(budget.local <= size.local && budget.gtt <= size.gtt);
    for (uint64_t largest = 0; largest < 5000 * MIB; largest += 13 * MIB + 79) {
       budget = radv_ps5_heap_budgets(size, usage, largest);
       assert(budget.local >= usage.local && budget.local <= size.local);

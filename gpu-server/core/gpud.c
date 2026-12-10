@@ -167,6 +167,9 @@ static atomic_bool first_blob, first_fence;
 static bool (*direct_available)(void);
 static uint64_t (*direct_register)(void *, uint64_t);
 static bool (*direct_release)(uint64_t);
+static uint64_t (*balloon_lent_bytes)(void);
+static void (*balloon_reap_orphans)(void);
+static void (*balloon_reap_queue)(void);
 static void *(*direct_export)(uint64_t, uint64_t, uint64_t (*)(void *, uint64_t),
                              bool (*)(uint64_t), uint64_t *);
 static void (*direct_drop)(void *);
@@ -1091,19 +1094,29 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     void (*radv_set_sink)(ps5pf_rec_fn) = ps5wl_vulkan_symbol("ps5wl_radv_pf_set_sink");
     if (radv_set_sink) radv_set_sink(ps5pf_rec);
 #endif
-#ifdef PS5WL_GPUD
-    const char *linear = getenv("PS5WL_VENUS_LINEAR");
-    venus_linear_enabled = linear && !strcmp(linear, "1");
 #ifdef PS5WL_PS5
     shared_map_retain = ps5wl_vulkan_symbol("ps5wl_radv_shared_map_retain");
     shared_map_release = ps5wl_vulkan_symbol("ps5wl_radv_shared_map_release");
     shared_map_charge = ps5wl_vulkan_symbol("ps5wl_radv_shared_map_charge");
-    venus_linear_enabled &= shared_map_retain && shared_map_release && shared_map_charge;
-#endif
+    venus_linear_enabled = shared_map_retain && shared_map_release && shared_map_charge;
+    if (!venus_linear_enabled) {
+        static bool warned_missing_shared_map;
+        if (!warned_missing_shared_map) {
+            logger(VIRGL_LOG_LEVEL_INFO, "Venus linear unavailable: required PS5 shared-map symbols missing", NULL);
+            warned_missing_shared_map = true;
+        }
+    }
 #endif
     direct_available = config->direct_available;
     direct_register = config->direct_register;
     direct_release = config->direct_release;
+    if (config->balloon_ctl) {
+        void (*install)(int (*)(unsigned, void *)) = ps5wl_vulkan_symbol("ps5wl_radv_balloon_set_ctl");
+        if (install) install(config->balloon_ctl);
+    }
+    balloon_lent_bytes = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_lent_bytes") : NULL;
+    balloon_reap_orphans = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_reap_orphans") : NULL;
+    balloon_reap_queue = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_reap") : NULL;
     if (direct_available) {
         direct_export = ps5wl_vulkan_symbol("ps5wl_radv_direct_export");
         direct_drop = ps5wl_vulkan_symbol("ps5wl_radv_direct_drop");
@@ -1176,6 +1189,10 @@ int ps5wl_gpud_stop(unsigned drain_ms)
     if (!contexts_done)
         return -EBUSY;
     if (direct_reap) direct_reap();
+    if (balloon_reap_orphans) balloon_reap_orphans();
+    if (balloon_reap_queue) balloon_reap_queue();
+    if (balloon_lent_bytes && balloon_lent_bytes())
+        return -EBUSY; /* A failed SDK unmap/core PUT is not permission to HALT RAM. */
     venus_profile_stop();
     pthread_mutex_lock(&registry_lock);
     started = false;
