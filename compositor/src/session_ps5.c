@@ -827,6 +827,14 @@ static lkl_u64 core_pf_cursor;
 static pthread_t core_pf_thread;
 static atomic_bool core_pf_stop;
 #endif
+static void core_line_network(const char *line) {
+#if PS5WL_PF
+	ps5log("%s", line);
+#else
+	wlr_log(WLR_INFO, "%s", line);
+#endif
+}
+
 static void core_log_split_feed(struct core_log_split *split, const char *p,
 		size_t n, bool pf_only) {
 	while (n) {
@@ -845,10 +853,10 @@ static void core_log_split_feed(struct core_log_split *split, const char *p,
 			!memcmp(split->line, "pfb core ", sizeof("pfb core ") - 1));
 		if (pf_only && pf) {
 			if (split->clipped) {
-				ps5log("pf transport: oversized core line");
+				core_line_network("pf transport: oversized core line");
 			} else {
 				split->line[split->used] = '\0';
-				ps5log("%s", split->line);
+				core_line_network(split->line);
 			}
 		} else if (!pf_only && !pf) {
 			split->line[split->used] = '\0';
@@ -856,7 +864,7 @@ static void core_log_split_feed(struct core_log_split *split, const char *p,
 			 * ordinary guest-text rate limiter is saturated. No disk sink. */
 			if (!strncmp(split->line, "ps5: stats: ptguard ", 20) ||
 				!strncmp(split->line, "ps5: stats: ptres ", 18)) {
-				ps5log("%s", split->line);
+				core_line_network(split->line);
 			} else {
 				split->line[split->used] = '\n';
 				guest_text_feed(0, split->line, split->used + 1);
