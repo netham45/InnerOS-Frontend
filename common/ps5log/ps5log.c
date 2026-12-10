@@ -335,7 +335,7 @@ static void forward_stderr(const char *line, size_t length, int fragment) {
 
 static void *drain_main(void *arg) {
     const int rd = (int)(intptr_t)arg;
-    char buf[4096], line[1025];
+    char buf[4096], line[769]; /* Leave room for ps5log's TCP prefix and stderr label. */
     size_t used = 0;
     for (;;) {
         ssize_t n = read(rd, buf, sizeof(buf));

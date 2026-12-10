@@ -147,8 +147,8 @@ with (BUILD / "console-stderr.log").open("w+") as stderr:
                 assert console.stdout.readline() == "drain-ready\n"
                 assert [line(reader)[1] for _ in range(4)] == [
                     "stderr: [bracketed] normal",
-                    "stderr fragment: " + "x" * 1024,
-                    "stderr: xx",
+                    "stderr fragment: " + "x" * 768,
+                    "stderr: " + "x" * 258,
                     "stderr: unterminated",
                 ], "stderr drain lost a TCP fragment or the EOF tail"
                 console.stdin.write("quit\n")
