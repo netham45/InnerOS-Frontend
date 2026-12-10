@@ -49,7 +49,7 @@ if [ "${PS5WL_SESSION_CASE:-both}" = window ]; then
     echo "== with 3072 MiB windowed donation"; "$T/window"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = dmap ]; then
-    clang $COMMON -DPS5WL_PROFILE=1 -DPS5WL_DONATE_MIB=4096 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=64 $SRC $IN/ps5wl_donate.c -o "$T/dmap" $LIBS
+    clang $COMMON -DPS5WL_PROFILE=1 -DPS5WL_DONATE_MIB=4096 -DPS5WL_DONATE_EXTENT_MIB=1024 -DPS5WL_BOOT_RESERVE_MIB=96 $SRC $IN/ps5wl_donate.c -o "$T/dmap" $LIBS
     echo "== with 4096 MiB aligned DMAP donation"; "$T/dmap"
 fi
 if [ "${PS5WL_SESSION_CASE:-both}" = dmap12 ]; then

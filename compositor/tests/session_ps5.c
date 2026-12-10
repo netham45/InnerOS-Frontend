@@ -1532,9 +1532,8 @@ int main(void) {
 			"DMAP Quit returns all accepted physical GiB before release");
 	ps5wl_session_destroy(s);
 #elif defined(PS5WL_DONATE_MIB) && PS5WL_DONATE_MIB == 4096
-	/* The production 4 GiB profile requests four physically 1 GiB-aligned
-	 * whole 1 GiB extents and the core's WB-switched DMAP route; BOOT gets
-	 * 4032 MiB, leaving 64 MiB donated but outside the guest for PT reserve. */
+	/* Four physically 1 GiB-aligned extents use the core's WB DMAP route.
+	 * The 96 MiB minimum reserve is mandatory, so BOOT gets 4000 MiB. */
 	reset();
 	unsetenv("PS5WL_LKL_RAM_MIB");
 	probe_during_boot = 1;
@@ -1548,8 +1547,8 @@ int main(void) {
 			"event loop drains the kernel ring during blocking BOOT, before journalctl");
 	CHECK(donated_bytes == (4096ull << 20) && donated_runs == 4 &&
 			allocated_extents == 4 && mapped_views == 0 &&
-			boot_ram_mib_seen == 4032 && donated_flags == LKL_RAM_F_DMAP &&
-			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT 4032 MiB with 64 MiB donated reserve");
+			boot_ram_mib_seen == 4000 && donated_flags == LKL_RAM_F_DMAP &&
+			window_reservations == 0, "four aligned GiB extents, DMAP, BOOT 4000 MiB with mandatory 96 MiB reserve");
 	CHECK(gpu_stats_messages >= 1 && strstr(gpu_stats_line, "capset=128 threads=2") != NULL &&
 			strstr(gpu_stats_line, "snd_ctl=3 snd_err=1 snd_tx=2 snd_done=1 snd_io_err=1 snd_bad=0") != NULL &&
 			strstr(gpu_stats_line, "snd_pa_req=5 snd_pa_bytes=1920 snd_underflow=2 snd_timeout=1") != NULL,
