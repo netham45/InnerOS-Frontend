@@ -142,6 +142,15 @@ with (BUILD / "console-stderr.log").open("w+") as stderr:
                 console.stdin.write("emergency\n")
                 console.stdin.flush()
                 assert reader.readline() == b"fatal-signal-test\n"
+                console.stdin.write("drain\n")
+                console.stdin.flush()
+                assert console.stdout.readline() == "drain-ready\n"
+                assert [line(reader)[1] for _ in range(4)] == [
+                    "stderr: [bracketed] normal",
+                    "stderr fragment: " + "x" * 1024,
+                    "stderr: xx",
+                    "stderr: unterminated",
+                ], "stderr drain lost a TCP fragment or the EOF tail"
                 console.stdin.write("quit\n")
                 console.stdin.flush()
                 assert line(reader)[1] == "goodbye"
@@ -149,7 +158,7 @@ with (BUILD / "console-stderr.log").open("w+") as stderr:
         assert console.wait(timeout=3) == 0
         stderr.seek(0)
         assert stderr.read() == "", "console logger wrote to descriptor 2"
-        print("PASS: console-mode backlog/fatal reached TCP without stderr writes")
+        print("PASS: console-mode backlog/fatal and stderr lines/fragments/EOF reached TCP without descriptor-2 writes")
     finally:
         if console.poll() is None:
             console.terminate()

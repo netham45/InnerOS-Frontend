@@ -5,6 +5,7 @@
 #include <string.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <unistd.h>
 static atomic_uint ticks;
 static void tick(void) { atomic_fetch_add_explicit(&ticks, 1, memory_order_relaxed); }
 static void emergency(int sig) {
@@ -40,6 +41,21 @@ int main(int argc, char **argv) {
         else if (!strcmp(command, "tick\n")) {
             if (!atomic_load_explicit(&ticks, memory_order_relaxed)) return 7;
             puts("tick");
+            fflush(stdout);
+        }
+        else if (!strcmp(command, "drain\n")) {
+            if (ps5log_drain_stderr(NULL, 0)) return 8;
+            char long_line[1027];
+            memset(long_line, 'x', sizeof(long_line) - 1);
+            long_line[sizeof(long_line) - 1] = '\n';
+            static const char bracket[] = "[bracketed] normal\n";
+            static const char partial[] = "unterminated";
+            if (write(STDERR_FILENO, bracket, sizeof(bracket) - 1) != (ssize_t)(sizeof(bracket) - 1) ||
+                write(STDERR_FILENO, long_line, sizeof(long_line)) != (ssize_t)sizeof(long_line) ||
+                write(STDERR_FILENO, partial, sizeof(partial) - 1) != (ssize_t)(sizeof(partial) - 1))
+                return 9;
+            close(STDERR_FILENO);
+            puts("drain-ready");
             fflush(stdout);
         }
         else if (!strcmp(command, "quit\n")) break;
