@@ -3354,7 +3354,14 @@ static int virgl_venus_wait_producer(int fd, unsigned timeout_ms)
             venus_read_producers[venus_read_producer_count++] =
                 (typeof(venus_read_producers[0])){owners[i], context};
     }
-    if (rc) venus_alias_gate_release();
+    if (rc) {
+        static atomic_uint errors;
+        unsigned seen = atomic_fetch_add_explicit(&errors, 1, memory_order_relaxed);
+        if (seen < 32 || (seen & 1023u) == 1023u)
+            ps5log("gpud Venus producer admission failed owner_last=%u fd=%d owners=%u rc=%d repeats=%u",
+                   count ? owners[count - 1] : 0, fd, count, rc, seen + 1);
+        venus_alias_gate_release();
+    }
     return rc;
 }
 #endif
