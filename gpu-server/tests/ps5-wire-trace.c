@@ -155,6 +155,34 @@ static int tcp_stream(void)
     return ok ? 0 : -1;
 }
 
+static void trace_absent_notice(void *opaque, const char *message)
+{
+    int *incomplete = opaque;
+    if (strstr(message, "PC not connected") &&
+        strstr(message, "dropped_records=1") &&
+        strstr(message, "dropped_bytes=64"))
+        *incomplete = 1;
+}
+
+static int tcp_without_pc(void)
+{
+    uint16_t port = 37737;
+    int incomplete = 0;
+    struct ps5wl_gpu_trace_writer *writer = NULL;
+    for (; port < 37747 && !writer; ++port) {
+        writer = ps5wl_gpu_trace_start_tcp(port, 4096, FIRST_HASH, SECOND_HASH,
+                                           trace_absent_notice, &incomplete);
+        if (!writer && errno != EADDRINUSE) return -1;
+    }
+    if (!writer) return -1;
+    uint64_t request = 7;
+    ps5wl_gpu_trace_emit(writer, 1, PS5WL_GPU_TRACE_REQUEST, 3,
+                         PS5WL_GPU_TRACE_TO_GPUD, 0, 0,
+                         &request, sizeof(request), NULL, 0);
+    ps5wl_gpu_trace_finish(writer);
+    return incomplete ? 0 : -1;
+}
+
 int main(void)
 {
     int fd = memfd_create("ps5wl-trace-hash-test", MFD_CLOEXEC);
@@ -168,9 +196,10 @@ int main(void)
     int chunks = chunked_message();
     int capped = capped_file();
     int tcp = tcp_stream();
-    if (!invalid || chunks || capped || tcp) {
-        fprintf(stderr, "ps5 wire trace writer test FAILED invalid=%d chunks=%d capped=%d tcp=%d\n",
-                invalid, chunks, capped, tcp);
+    int absent = tcp_without_pc();
+    if (!invalid || chunks || capped || tcp || absent) {
+        fprintf(stderr, "ps5 wire trace writer test FAILED invalid=%d chunks=%d capped=%d tcp=%d absent=%d\n",
+                invalid, chunks, capped, tcp, absent);
         return 1;
     }
     puts("ps5 wire trace writer test PASS");
