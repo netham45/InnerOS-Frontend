@@ -22,6 +22,30 @@ static bool refuse_other;
 static atomic_uint updates;
 static VkDescriptorSet expected[2];
 static VkBuffer wire_buffer = (VkBuffer)(uintptr_t)311;
+static VkDescriptorSet pending_expected;
+static unsigned pending_calls;
+static unsigned pending_draw_calls;
+
+static VKAPI_ATTR void VKAPI_CALL fake_pending_draw(VkCommandBuffer buffer,
+    uint32_t vertices, uint32_t instances, uint32_t first, uint32_t base)
+{
+    assert(buffer == (VkCommandBuffer)(uintptr_t)59 &&
+           vertices == 3 && instances == 1 && !first && !base);
+    pending_draw_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL fake_pending_bind(VkCommandBuffer buffer,
+    VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first, uint32_t count,
+    const VkDescriptorSet *sets, uint32_t dynamics, const uint32_t *offsets)
+{
+    (void)offsets;
+    assert(buffer == (VkCommandBuffer)(uintptr_t)59 &&
+           point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+           layout == (VkPipelineLayout)(uintptr_t)79 &&
+           !first && count == 1 && sets[0] == pending_expected &&
+           !dynamics);
+    pending_calls++;
+}
 
 static VKAPI_ATTR VkResult VKAPI_CALL fake_free(VkDevice dev, VkDescriptorPool pool,
                                                uint32_t count, const VkDescriptorSet *sets)
@@ -100,6 +124,72 @@ static VkResult reset(struct vkr_context *ctx, struct vkr_device *dev,
     return args.ret;
 }
 
+static void test_pending_allocation(struct vkr_context *ctx, struct vkr_device *dev)
+{
+    struct vkr_descriptor_pool pool = { .base = {
+        .id = 901, .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL, .handle.descriptor_pool = native_pool,
+    }, .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT };
+    struct vkr_descriptor_set_layout set_layout = { .base = {
+        .id = 902, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+        .handle.descriptor_set_layout = (VkDescriptorSetLayout)(uintptr_t)211,
+    } };
+    struct vkr_command_pool command_pool = { .base = {
+        .id = 903, .type = VK_OBJECT_TYPE_COMMAND_POOL,
+    } };
+    struct vkr_command_buffer cmd = { .base = {
+        .id = 904, .type = VK_OBJECT_TYPE_COMMAND_BUFFER,
+        .handle.command_buffer = (VkCommandBuffer)(uintptr_t)59,
+    }, .pool = &command_pool, .device = dev };
+    struct vkr_pipeline_layout layout = { .base = {
+        .id = 905, .type = VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+        .handle.pipeline_layout = (VkPipelineLayout)(uintptr_t)79,
+    } };
+    struct vkr_ring ring = { .dispatch = ctx->dispatch, .started = true };
+    struct vkr_lane_ring lanes = { .queue = venus_lanes_create(true, &ring.started),
+                                   .ctx = ctx, .ring = &ring, .collect = true };
+    assert(lanes.queue);
+    vkr_lane_current = &lanes;
+    dev->proc_table.CmdBindDescriptorSets = fake_pending_bind;
+    dev->proc_table.CmdDraw = fake_pending_draw;
+    for (unsigned fail = 0; fail < 2; fail++) {
+        VkDescriptorSet id = (VkDescriptorSet)(uintptr_t)(910 + fail);
+        pending_expected = (VkDescriptorSet)atomic_load(&next_native);
+        alloc_result = fail ? VK_ERROR_OUT_OF_POOL_MEMORY : VK_SUCCESS;
+        assert(allocate(ctx, dev, &pool, 1, &id,
+                        (VkDescriptorSetLayout)&set_layout) == VK_SUCCESS);
+        VkDescriptorSet named = id;
+        struct vn_command_vkCmdBindDescriptorSets bind = {
+            .commandBuffer = (VkCommandBuffer)&cmd,
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .layout = (VkPipelineLayout)&layout,
+            .descriptorSetCount = 1,
+            .pDescriptorSets = &named,
+        };
+        ring.dispatch.dispatch_vkCmdBindDescriptorSets(&ring.dispatch, &bind);
+        struct vn_command_vkCmdDraw draw = {
+            .commandBuffer = (VkCommandBuffer)&cmd,
+            .vertexCount = 3, .instanceCount = 1,
+        };
+        ring.dispatch.dispatch_vkCmdDraw(&ring.dispatch, &draw);
+        assert(venus_lanes_pending(lanes.queue) &&
+               pending_calls == fail && pending_draw_calls == fail);
+        vkr_lanes_flush(&lanes);
+        assert(pending_calls == 1 && pending_draw_calls == 1);
+        if (fail) {
+            assert(vkr_context_get_fatal(ctx));
+            assert(!vkr_context_get_object(ctx, 911));
+            atomic_store(&ctx->cs_fatal_error, false);
+        } else {
+            assert(vkr_context_get_object(ctx, 910));
+            vkr_descriptor_pool_release(ctx, &pool);
+        }
+    }
+    vkr_descriptor_pool_release(ctx, &pool);
+    vkr_lane_current = NULL;
+    venus_lanes_destroy(lanes.queue);
+    alloc_result = VK_SUCCESS;
+}
+
 static void test_descriptor_lanes(struct vkr_context *ctx, struct vkr_device *dev,
                                  struct vkr_descriptor_pool *pool)
 {
@@ -125,6 +215,8 @@ static void test_descriptor_lanes(struct vkr_context *ctx, struct vkr_device *de
     vkr_lanes_flush(&lanes);
     struct vkr_descriptor_set *a = vkr_context_get_object(ctx, 41);
     assert(a && a->pool == pool && !vkr_context_get_object(ctx, 42));
+    assert(vkr_context_get_fatal(ctx));
+    atomic_store(&ctx->cs_fatal_error, false); /* independent fixture after failed ring */
     refuse_other = false;
     assert(allocate(ctx, dev, &other, 1, &second, (VkDescriptorSetLayout)&layout) == VK_SUCCESS);
     vkr_lanes_flush(&lanes);
@@ -431,6 +523,7 @@ int main(void)
     assert(!ctx.object_table.count);
     venus_ring_metrics = NULL;
     atomic_store(&ctx.cs_fatal_error, false);
+    test_pending_allocation(&ctx, &dev);
     test_descriptor_lanes(&ctx, &dev, &pool);
     vkr_descriptor_pool_release(&ctx, &pool);
     assert(!ctx.object_table.count);

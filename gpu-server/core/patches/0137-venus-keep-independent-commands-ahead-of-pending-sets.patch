@@ -1,8 +1,10 @@
 From: ps5wl contributors
 Subject: [PATCH] venus: record independent commands beside pending descriptor allocation
 
-Only descriptor set lookups need to wait for unpublished IDs. Native command
-recording that names no descriptor set can overlap an outstanding allocation.
+Only descriptor updates need the wrapper table's published IDs. Native command
+recording that names no descriptor set can overlap an outstanding allocation;
+bind records use pending allocation IDs and wait for ordered publication.
+Reset and pending-ID table overflow still force bind drains.
 
 --- a/src/venus/vkr_lanes.c
 +++ b/src/venus/vkr_lanes.c
@@ -12,14 +14,15 @@ recording that names no descriptor set can overlap an outstanding allocation.
        if (s->collect && !vkr_context_get_fatal(ctx)) {
 -         /* Only allocation/reset can be decoded while descriptor IDs are
 -          * unsettled: both look up their pool/layouts, never a pending set.
-+         /* Commands that never name a descriptor set can record alongside a
-+          * pending allocation. Only lookups of unsettled set IDs must wait.
-           */
+-          */
++         /* Updates still need published wrappers; binds can resolve pending
++          * native handles after their allocation's ordered commit. */
           if (venus_lanes_changing_ids(s->queue) &&
 -             type != VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT &&
 -             type != VK_COMMAND_TYPE_vkResetDescriptorPool_EXT)
-+             (type == VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT ||
-+              type == VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT))
++             (type == VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT ||
++              (type == VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT &&
++               venus_lanes_pending_unknown(s->queue))))
              drain(s);
           if (!s->guard) {
              mtx_lock(&ctx->lane_guard);
