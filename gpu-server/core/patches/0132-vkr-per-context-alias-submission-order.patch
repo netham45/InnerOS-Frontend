@@ -165,7 +165,7 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#include <time.h>
 +#endif
  #include "gpud_direct.h"
-@@ -175,5 +180,96 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
+@@ -175,5 +180,113 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
     return ctx;
  }
  
@@ -199,47 +199,64 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +   rc = vkr_alias_lock_until(&ctx->ring_mutex, deadline);
 +   if (rc)
 +      goto fail;
-+   /* The ring mutex keeps every mapped head/tail live. A head is published
-+    * only after its command and any ordered pool lane have finished dispatch;
-+    * native QueueSubmit returned before publication (vkr_ring.c). */
++   /* Snapshot producer positions while holding the list mutex, but never
++    * hold it while waiting for the producer: the ring monitor needs this
++    * mutex to publish ALIVE, and resource retirement needs it to stop a
++    * failed ring. Starving either prevents the head from advancing. */
 +   struct {
-+      struct vkr_ring *ring;
++      uint64_t id;
 +      uint32_t tail;
 +   } rings[64];
 +   list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
 +      if (count == ARRAY_SIZE(rings)) { rc = -E2BIG; goto unlock_rings; }
-+      rings[count].ring = ring;
++      rings[count].id = ring->id;
 +      rings[count].tail = atomic_load_explicit(ring->control.tail, memory_order_acquire);
 +      count++;
 +   }
 +   if (!count) { rc = -ENOENT; goto unlock_rings; }
 +   const struct timespec nap = { .tv_nsec = 500000 };
 +   for (unsigned i = 0; i < count; i++) {
-+      struct vkr_ring *ring = rings[i].ring;
-+      while (!vkr_seqno_ge(vkr_ring_load_head(ring), rings[i].tail)) {
-+         if (vkr_context_get_fatal(ctx) ||
-+             (atomic_load_explicit(ring->control.status, memory_order_acquire) &
-+              VK_RING_STATUS_FATAL_BIT_MESA)) { rc = -EIO; goto unlock_rings; }
++      for (;;) {
++         bool found = false;
++         bool ready = false;
++         list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head) {
++            if (ring->id != rings[i].id)
++               continue;
++            found = true;
++            if (atomic_load_explicit(ring->control.status, memory_order_acquire) &
++                VK_RING_STATUS_FATAL_BIT_MESA) { rc = -EIO; goto unlock_rings; }
++            ready = vkr_seqno_ge(vkr_ring_load_head(ring), rings[i].tail);
++            break;
++         }
++         if (!found || vkr_context_get_fatal(ctx)) { rc = -EIO; goto unlock_rings; }
++         if (ready)
++            break;
 +         if (vkr_alias_now_ns() >= deadline) { rc = -ETIMEDOUT; goto unlock_rings; }
++         mtx_unlock(&ctx->ring_mutex);
 +         nanosleep(&nap, NULL);
++         rc = vkr_alias_lock_until(&ctx->ring_mutex, deadline);
++         if (rc)
++            goto fail;
 +      }
 +   }
 +   /* The snapshotted prefix has returned from native QueueSubmit. Close
 +    * later admission before competing for the mutex, so a continuously
 +    * submitting producer cannot overtake or starve this GL read. */
 +   atomic_fetch_add_explicit(&ctx->alias_waiters, 1, memory_order_release);
++   mtx_unlock(&ctx->ring_mutex);
 +   /* Native writer admission and VkQueueSubmit run under this mutex. A
 +    * submit that acquired it first has already reached the AGC queue before
 +    * this reader is admitted; later submits wait only for this context. */
 +   rc = vkr_alias_lock_until(&ctx->alias_mutex, deadline);
 +   if (rc) {
 +      atomic_fetch_sub_explicit(&ctx->alias_waiters, 1, memory_order_release);
-+      goto unlock_rings;
++      goto fail;
 +   }
 +   atomic_fetch_add_explicit(&ctx->alias_readers, 1, memory_order_release);
 +   atomic_fetch_sub_explicit(&ctx->alias_waiters, 1, memory_order_release);
 +   mtx_unlock(&ctx->alias_mutex);
 +   *out = ctx;
++   goto fail;
 +unlock_rings:
 +   mtx_unlock(&ctx->ring_mutex);
 +fail:
