@@ -849,8 +849,16 @@ static void core_log_split_feed(struct core_log_split *split, const char *p,
 				ps5log("%s", split->line);
 			}
 		} else if (!pf_only && !pf) {
-			split->line[split->used] = '\n';
-			guest_text_feed(0, split->line, split->used + 1);
+			split->line[split->used] = '\0';
+			/* Capacity telemetry must reach the network log even when the
+			 * ordinary guest-text rate limiter is saturated. No disk sink. */
+			if (!strncmp(split->line, "ps5: stats: ptguard ", 20) ||
+				!strncmp(split->line, "ps5: stats: ptres ", 18)) {
+				ps5log("%s", split->line);
+			} else {
+				split->line[split->used] = '\n';
+				guest_text_feed(0, split->line, split->used + 1);
+			}
 		}
 		split->used = 0;
 		split->clipped = false;
