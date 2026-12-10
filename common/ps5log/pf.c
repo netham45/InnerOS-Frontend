@@ -117,8 +117,6 @@ static _Atomic unsigned enabled;
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 static int worker_started;
 
-/* Host CPU batches are optional in the standalone gpud executable. */
-extern void ps5wl_native_cpu_pf_drain(uint64_t w, ps5pf_rec_fn sink) __attribute__((weak));
 /* Diagnostic binaries can link the recorder without the gpud Vulkan loader. */
 extern void *ps5wl_vulkan_symbol(const char *name) __attribute__((weak));
 
@@ -825,8 +823,6 @@ static void *worker(void *unused)
             radv_drain = (void (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_pf_drain");
         if (radv_drain)
             radv_drain();
-        if ((mask & (1u << PF_COMP)) && ps5wl_native_cpu_pf_drain)
-            ps5wl_native_cpu_pf_drain(w, ps5pf_rec_comp);
         print_window(mask, &win, clock);
 
         do {
