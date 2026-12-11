@@ -3,7 +3,6 @@
  * Privileged memory reads run outside the faulting thread; never stdio there. */
 #include "ps5.h"
 #include "ps5log.h"
-#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -101,27 +100,4 @@ void ps5_fault_capture(const void *machine, int signal) {
   __asm__ volatile("pause");
   if (clock_gettime(CLOCK_MONOTONIC, &now)) break;
  } while (now.tv_sec-start.tv_sec < 3);
-}
-/* Pinned SDKv0.44 crt/rtld.h handle ABI; RTLD_LOCAL ICDs aren't in dladdr's
- * root dependency search. Traverse both root and the shared loader's handle. */
-struct module;
-struct link { struct module *module; struct link *next, *previous; };
-struct module {
- void (*operations[7])(void); char path[1024]; void *base; unsigned long size;
- int references; struct module *parent; struct link *first, *last;
-};
-_Static_assert(offsetof(struct module, base) == 1080, "SDKv0.44 rtld base");
-_Static_assert(offsetof(struct module, first) == 1112, "SDKv0.44 rtld dependencies");
-static void modules(const struct module *module, void **seen, size_t *count) {
- for (size_t i = 0; i < *count; ++i) if (seen[i] == module->base) return;
- if (*count == 256) return;
- seen[(*count)++] = module->base;
- ps5log("fault module base=%p size=%#lx path=%s", module->base, module->size, module->path);
- for (const struct link *link = module->first; link; link = link->next) modules(link->module, seen, count);
-}
-void ps5_fault_modules(void *driver) {
- void *seen[256]; size_t count = 0;
- const struct module *root = dlopen(NULL, RTLD_NOW);
- if (root) modules(root, seen, &count);
- if (driver) modules(driver, seen, &count);
 }
