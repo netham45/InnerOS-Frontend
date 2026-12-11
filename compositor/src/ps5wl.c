@@ -2470,12 +2470,12 @@ static int log_loaded_module(struct dl_phdr_info *info, size_t info_size, void *
     ++*count;
     char build_id[65] = "unknown";
     for (size_t i = 0; i < info->dlpi_phnum; ++i) {
-        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        const Elf64_Phdr *ph = (const void *)&info->dlpi_phdr[i];
         if (ph->p_type != PT_NOTE || !ph->p_memsz || ph->p_memsz > 1048576) continue;
         const unsigned char *cursor = (const void *)(uintptr_t)(info->dlpi_addr + ph->p_vaddr);
         size_t left = ph->p_memsz;
-        while (left >= sizeof(ElfW(Nhdr))) {
-            ElfW(Nhdr) header;
+        while (left >= sizeof(Elf64_Nhdr)) {
+            Elf64_Nhdr header;
             memcpy(&header,cursor,sizeof(header));
             size_t name = ((size_t)header.n_namesz+3) & ~(size_t)3;
             size_t data = ((size_t)header.n_descsz+3) & ~(size_t)3;
