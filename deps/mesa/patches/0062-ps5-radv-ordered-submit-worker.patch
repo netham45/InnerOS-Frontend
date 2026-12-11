@@ -66,15 +66,6 @@ Subject: [PATCH] radv/ps5: order AGC submission on a queue worker
  
  /* The GPU's timestamp clock, read through the queue; 0 if it cannot be. */
  uint64_t radv_ps5_read_gpu_clock(void);
-@@ -206,6 +233,8 @@
- /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
-  * clock); false on timeout. */
- bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
-+/* Reap completed BOs only from callers holding neither queue lock. */
-+void radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue);
- /* Transfers ownership of an unreferenced BO to the process queue. */
- void radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo);
- /* Poll and release completed BOs; optionally wait for the last submission. */
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -61,6 +61,100 @@
@@ -216,15 +207,6 @@ Subject: [PATCH] radv/ps5: order AGC submission on a queue worker
  }
  
  
-@@ -122,7 +240,7 @@
-  * so they only observe the marker. Detach the completed prefix under
-  * deferred_lock, then perform the potentially slow OS releases without either
-  * lock held. */
--static void
-+void
- radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue)
- {
-    const uint64_t completed = radv_ps5_queue_poll(queue);
 @@ -324,6 +442,8 @@
     uint64_t completed = radv_ps5_queue_poll(queue);
     if (completed >= seq)
@@ -472,15 +454,6 @@ Subject: [PATCH] radv/ps5: order AGC submission on a queue worker
        uint32_t ready = 0;
        /* The sequence the slowest ready-but-running wait still needs. */
        uint64_t need = 0;
-@@ -203,6 +207,8 @@
-       }
-       if (any ? ready > 0 || wait_count == 0 : ready == wait_count) {
-          mtx_unlock(&queue->sync_lock);
-+         /* A completed Vulkan wait is an unlocked opportunity to release BOs. */
-+         radv_ps5_queue_reap_bos(queue);
-          return VK_SUCCESS;
-       }
-       const uint64_t now = os_time_get_nano();
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/tests/radv_submit_worker.c
 @@ -0,0 +1,243 @@
