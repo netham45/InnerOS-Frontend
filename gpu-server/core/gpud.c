@@ -284,6 +284,11 @@ static void gpud_vmmap_dump(const char *stage)
         free(entries);
         return;
     }
+    if (bytes > capacity) {
+        gpud_note("vmmap stage=%s invalid_size=%zu capacity=%zu", stage, bytes, capacity);
+        free(entries);
+        return;
+    }
     gpud_note("vmmap stage=%s pid=%d bytes=%zu", stage, (int)getpid(), bytes);
     size_t offset = 0;
     unsigned count = 0;
