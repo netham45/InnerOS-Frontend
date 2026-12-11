@@ -1,0 +1,29 @@
+#version 450
+#extension GL_ARB_sparse_texture2 : require
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, r32ui) coherent uniform uimage2D texture_pages;
+layout(set = 0, binding = 1) uniform usampler2D sampled_pages;
+layout(set = 0, binding = 2, std430) buffer Results {
+    uint bound_value;
+    uint unbound_value;
+    uint bound_resident;
+    uint unbound_resident;
+} result;
+layout(push_constant) uniform Parameters { int unbound_x; int phase; } params;
+
+void main()
+{
+    if (params.phase == 0) {
+        imageStore(texture_pages, ivec2(0, 0), uvec4(0x12345678u, 0u, 0u, 0u));
+        return;
+    }
+    uvec4 bound_value = uvec4(~0u);
+    uvec4 unbound_value = uvec4(~0u);
+    int bound_code = sparseTexelFetchARB(sampled_pages, ivec2(0, 0), 0, bound_value);
+    int unbound_code = sparseTexelFetchARB(sampled_pages, ivec2(params.unbound_x, 0), 0, unbound_value);
+    result.bound_value = bound_value.x;
+    result.unbound_value = unbound_value.x;
+    result.bound_resident = sparseTexelsResidentARB(bound_code) ? 1u : 0u;
+    result.unbound_resident = sparseTexelsResidentARB(unbound_code) ? 1u : 0u;
+}
