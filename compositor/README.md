@@ -658,8 +658,8 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    console/content logs and recently modified Proton and UE game logs every
    five seconds. It follows up to 24 files, limiting each file's output to
    one ordinary, one error, and two fatal lines per second; UE crash text is
-   followed and binary crash artifacts are reported by pathname, not dumped
-   into the text console. Nothing is written to the guest.
+   followed and up to eight binary crash artifacts are reported by pathname,
+   not dumped into the text console. Nothing is written to the guest.
    For an explicitly requested Bazzite service diagnosis, set
    `PS5WL_FAILED_UNIT_DIAG=1` in the compositor's native launch environment.
    At the 117th post-BOOT poll the attached compositor spawns one fixed,

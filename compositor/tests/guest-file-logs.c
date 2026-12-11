@@ -96,6 +96,10 @@ int main(void)
     }
     path_join(old, sizeof(old), crash, "/minidump.dmp");
     append(old, "binary crash placeholder\n");
+    for (int i = 0; i < 50; i++) {
+        snprintf(old, sizeof(old), "%s/crash-%02d.dmp", crash, i);
+        append(old, "binary crash placeholder\n");
+    }
     char *script = strdup(guest_file_logs_argv + sizeof("/bin/sh\0-c"));
     assert(script);
     char *marker = strstr(script, "/run/user/[0-9]*");
@@ -144,6 +148,10 @@ int main(void)
     assert(strstr(output, "Fatal error: device initialization failed"));
     assert(strstr(output, "unhandled exception in renderer"));
     assert(strstr(output, "steam-error-late"));
+    int artifact_lines = 0;
+    for (const char *p = output; (p = strstr(p, "guest-file crash artifact:")) != NULL; p++)
+        artifact_lines++;
+    assert(artifact_lines == 8);
     size_t before = strlen(output);
     for (int i = 0; i < 100; i++) append(proton, "line too chatty\n");
     collect(pipefd[0], output, sizeof(output), 1);
