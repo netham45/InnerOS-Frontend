@@ -20,6 +20,9 @@
 
 _Static_assert(PF_RING_SIZE == 256 && sizeof(struct pf_slot) == 56,
                "PF record queue must stay in KiB");
+_Static_assert(sizeof(streams) / sizeof(streams[0]) == 2 &&
+               sizeof(streams[0].drop) == 0x1500 * 4,
+               "per-kind drop counters must cover every frontend record kind");
 _Static_assert(sizeof(streams) <= 2 * (256 * 56 + 0x1500 * 4 + sizeof(uint64_t) * 2 + sizeof(uint32_t) + 8),
                "PF streams grew beyond the fixed ring and drop counters");
 _Static_assert(sizeof(lock_sums) + sizeof(cmd_sums) + sizeof(nested_sums) == 3 * 256 * 40,

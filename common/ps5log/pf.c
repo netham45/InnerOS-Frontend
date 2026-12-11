@@ -293,7 +293,9 @@ void ps5pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
 void ps5pf_rec_comp(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                     uint64_t a, uint64_t b, uint64_t c)
 {
-    if (atomic_load_explicit(&enabled, memory_order_relaxed) & (1u << PF_COMP))
+    if ((atomic_load_explicit(&enabled, memory_order_relaxed) & (1u << PF_COMP)) &&
+        (kind < 0x1400 || kind >= 0x1500 ||
+         (atomic_load_explicit(&sources, memory_order_relaxed) & PF_SOURCE_HCPU)))
         append(&streams[PF_COMP], kind, tid, t0, t1, a, b, c);
 }
 static int print_record(unsigned layer, uint64_t w, const struct pf_record *r)
