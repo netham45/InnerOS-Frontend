@@ -165,12 +165,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
     if (radv_ps5_ready)
        radv_ps5_window_replay_init();
  }
-@@ -1185,16 +1283,7 @@
- bool
- radv_ps5_vrange_unbind(void *at, uint64_t bytes)
- {
-    if (!bytes || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
-       return false;
+@@ -1190,10 +1288,1 @@
 -   const int64_t zero = radv_ps5_zero_block();
 -   if (zero < 0)
 -      return false;
@@ -182,19 +177,12 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   }
 -   return true;
 +   return ps5_prt_unmap_to_prt(at, bytes);
- }
-@@ -1203,9 +1295,7 @@
- radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
- {
-    if (!bytes || offset > memory->bytes || bytes > memory->bytes - offset || (uintptr_t)at % RADV_PS5_PAGE_BYTES ||
-        offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
-       return false;
+@@ -1208,3 +1297,1 @@
 -   if (memory->piece_count)
 -      return radv_ps5_direct_map_range(memory->pieces, memory->piece_count, offset, bytes, radv_ps5_map_gpu_piece, at);
 -   return memory->physical >= 0 && radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
 +   return ps5_prt_map(at, bytes, memory, offset);
- }
-@@ -1232,44 +1323,41 @@
+@@ -1232,43 +1323,41 @@
  bool
  radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
                           struct radv_ps5_memory *out)
@@ -255,16 +243,12 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +      radv_ps5_queue_mark_lost(radv_ps5_queue_get());
        return false;
     }
-    *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
--                                    .granules = granules};
+-   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
++   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
 +                                    .granules = granules, .prt_external = !radv_ps5_prt_shared};
     return true;
  }
-@@ -1277,15 +1365,18 @@
- radv_ps5_vrange_release(struct radv_ps5_memory *range)
- {
-    if (!range->cpu)
-       return;
+@@ -1281,3 +1359,6 @@
 -   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
 -      return; /* A live GPU VA must not be recycled. */
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
@@ -274,15 +258,9 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +   }
 +   radv_ps5_granules_give(range->prt_external ? &radv_ps5_prt_external : &radv_ps5_region,
 +                          range->granule, range->granules);
-    *range = (struct radv_ps5_memory){.physical = -1};
- }
- 
- uint64_t
- radv_ps5_vrange_space_bytes(void)
- {
+@@ -1290,1 +1372,1 @@
 -   return RADV_PS5_REGION_BYTES;
 +   return radv_ps5_prt_end - radv_ps5_prt_start;
- }
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -588,7 +588,4 @@
