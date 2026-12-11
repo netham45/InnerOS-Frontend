@@ -204,6 +204,11 @@ The host model does not claim PRT. Its regression
 bind/unbind/rebind aliases at both ordinary and 32-bit VAs; GPU residency and
 shader feedback require console testing.
 
+Temporary sparse images used by `vkGetDeviceImageMemoryRequirements` compute
+layout and alignment without reserving GPU VA. If layout creation fails, the
+void requirements query zeros its result instead of using an invalid image
+handle; buffer requirements compute directly and allocate no temporary BO.
+
 ## PS5 occlusion query regression
 
 The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses

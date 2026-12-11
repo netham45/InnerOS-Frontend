@@ -1,0 +1,101 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv: query sparse image requirements without owning GPU VA
+
+A temporary image created for vkGetDeviceImageMemoryRequirements does not
+need sparse VA. Reserving one can fail even though its layout is valid. Handle
+layout creation failure without using an uninitialized image handle: this
+void Vulkan entry point cannot return the allocation failure.
+
+---
+--- a/src/amd/vulkan/radv_image.h
++++ b/src/amd/vulkan/radv_image.h
+@@ -410,6 +410,7 @@
+ struct radv_image_create_info {
+    const VkImageCreateInfo *vk_info;
++   bool requirements_only; /* layout probe: do not allocate sparse VA */
+    bool scanout;
+    bool no_metadata_planes;
+    bool prime_blit_src;
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -1497,39 +1497,42 @@
+       return result;
+    }
+ 
+    if (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR) {
++      /* The layout determines requirements; the query image has no GPU use. */
++      image->alignment = MAX2(image->alignment, pdev->info.gart_page_size);
++      image->size = align64(image->size, image->alignment);
++   }
++
++   if ((image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_BINDING_BIT_KHR) && !create_info->requirements_only) {
+       enum radeon_bo_flag flags = RADEON_FLAG_VIRTUAL;
+ 
+       if (image->vk.create_flags & VK_IMAGE_CREATE_2_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) {
+          flags |= RADEON_FLAG_REPLAYABLE;
+ 
+          const VkOpaqueCaptureDescriptorDataCreateInfoEXT *opaque_info =
+             vk_find_struct_const(create_info->vk_info->pNext, OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT);
+          if (opaque_info)
+             replay_address = *((const uint64_t *)opaque_info->opaqueCaptureDescriptorData);
+       }
+ 
+       if (image->vk.create_flags & VK_IMAGE_CREATE_DESCRIPTOR_HEAP_CAPTURE_REPLAY_BIT_EXT) {
+          flags |= RADEON_FLAG_REPLAYABLE;
+ 
+          const VkOpaqueCaptureDataCreateInfoEXT *opaque_info =
+             vk_find_struct_const(create_info->vk_info->pNext, OPAQUE_CAPTURE_DATA_CREATE_INFO_EXT);
+          if (opaque_info && opaque_info->pData)
+             replay_address = *((const uint64_t *)opaque_info->pData->address);
+       }
+ 
+       /* Memory is bound to a sparse image a GPU page at a time at least. */
+-      image->alignment = MAX2(image->alignment, pdev->info.gart_page_size);
+-      image->size = align64(image->size, image->alignment);
+-
+       result = radv_bo_create(device, &image->vk.base, image->size, image->alignment, 0, flags,
+                               RADV_BO_PRIORITY_VIRTUAL, replay_address, true, &image->bindings[0].bo);
+       if (result != VK_SUCCESS) {
+          radv_destroy_image(device, alloc, image);
+          return vk_error(device, result);
+       }
+ 
+       image->bindings[0].addr = radv_buffer_get_va(image->bindings[0].bo);
+    }
+ 
+    if (instance->debug_flags & RADV_DEBUG_IMG) {
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1838,15 +1838,27 @@
+ radv_GetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+                                       VkMemoryRequirements2 *pMemoryRequirements)
+ {
+-   UNUSED VkResult result;
+-   VkImage image;
++   VkImage image = VK_NULL_HANDLE;
+ 
+    /* Determining the image size/alignment require to create a surface, which isn't really possible
+     * without creating an image.
+     */
+-   result =
+-      radv_image_create(device, &(struct radv_image_create_info){.vk_info = pInfo->pCreateInfo}, NULL, &image, true);
+-   assert(result == VK_SUCCESS);
++   VkResult result = radv_image_create(device,
++                                      &(struct radv_image_create_info){.vk_info = pInfo->pCreateInfo,
++                                                                       .requirements_only = true},
++                                      NULL, &image, true);
++   if (result != VK_SUCCESS) {
++      fprintf(stderr, "radv: image memory requirements layout failed rc=%d\n", result);
++      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
++      vk_foreach_struct (ext, pMemoryRequirements->pNext) {
++         if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
++            VkMemoryDedicatedRequirements *req = (VkMemoryDedicatedRequirements *)ext;
++            req->requiresDedicatedAllocation = false;
++            req->prefersDedicatedAllocation = false;
++         }
++      }
++      return;
++   }
+ 
+    VkImageMemoryRequirementsInfo2 info2 = {
+       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
