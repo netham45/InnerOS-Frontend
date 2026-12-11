@@ -186,9 +186,9 @@ none are implied by this design description.
 `0062` orders AGC submissions, `0063` maps sparse virtual ranges through
 libSceAmpr's AMM/PRT path, and `0064` gates strict residency on that path.
 The host-model test in `gpu-server/probes/prt-sparse-proof-host.c` checks
-default-off behavior, error handling, and rejected false-positive results;
-it cannot establish GPU page-table correctness. The separate production
-enablement change must be tested on the actual device before relying on it.
+the AMM-unavailable fallback, error handling, and rejected false-positive
+results; it cannot establish GPU page-table correctness. Experimental
+production enablement permits guest GPU proof, not safe production use.
 
 Build the guest-native Linux proof on kvmhost, using the pinned Mesa Vulkan
 headers; do not compile on the workstation or in the guest:
