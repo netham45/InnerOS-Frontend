@@ -190,15 +190,23 @@ default-off behavior, error handling, and rejected false-positive results;
 it cannot establish GPU page-table correctness. The separate production
 enablement change must be tested on the actual device before relying on it.
 
-Stage `prt-sparse-proof.c`, `prt-sparse-proof-check.h`, and
-`prt-sparse-proof-spv.h` together under `/tmp/bl4-prt` in the Linux guest.
-With the guest's Vulkan headers installed, use its ordinary Vulkan loader
-and Venus device, not a PS5 host-side executable:
+Build the guest-native Linux proof on kvmhost, using the pinned Mesa Vulkan
+headers; do not compile on the workstation or in the guest:
 
 ```sh
-cc -std=c11 -O2 -Wall -Wextra -Werror -I/tmp/bl4-prt \
-  /tmp/bl4-prt/prt-sparse-proof.c -ldl -o /tmp/bl4-prt/prt-sparse-proof
-timeout 20 /tmp/bl4-prt/prt-sparse-proof
+mkdir -p build/host/gpu-probes
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+  -Ibuild/mesa/sources/mesa-26.2.0/include \
+  gpu-server/probes/prt-sparse-proof.c -ldl \
+  -o build/host/gpu-probes/prt-sparse-proof
+scp build/host/gpu-probes/prt-sparse-proof \
+  bazzite@192.168.3.211:/tmp/bl4-prt-sparse-proof
+```
+
+Then, from an SSH shell in the guest with the matching Venus/RADV session:
+
+```sh
+timeout 20 /tmp/bl4-prt-sparse-proof
 ```
 
 The proof reports an unbound tile's zero read/nonresident code, a dropped
