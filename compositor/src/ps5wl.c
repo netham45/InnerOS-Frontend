@@ -2748,10 +2748,6 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 #endif
-#ifdef PS5WL_PS5
-    ps5_modules_log(ps5wl_vulkan_library());
-#endif
-
 #if defined(PS5WL_PS5) && PS5WL_PF
 	if (gpu_renderer) {
 		pcomp_radv_init();

@@ -427,8 +427,8 @@ building the compositor, Mesa, GPU server, and PulseAudio. Mesa and the native
 loader use `<root>/lib` under that root; the foreground launcher passes the
 same library directory as `LD_LIBRARY_PATH`. CI packages the Meson-installed
 compositor, whose RUNPATH contains only this absolute library directory (not
-Meson's build-tree `$ORIGIN`). After Vulkan initialization the compositor logs
-each loaded module's path, base and ELF build ID over the network. The default
+Meson's build-tree `$ORIGIN`). The launcher logs the SHA-256 of each staged
+library and the compositor before every launch. The default
 `/data/ps5wl` retains its flat library layout. The data root contains
 `autostart.txt`, legacy `script-input.sock`, `cache` and PulseAudio's persistent
 `pulse` state; diagnostic logs, including fatal records, go to the PC's TCP

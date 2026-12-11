@@ -148,7 +148,6 @@ void ps5_safety_guest_printk(void);
 void ps5_safety_wait_boot_halt(void);
 void ps5_safety_video(int);
 int ps5_safety_close(void);
-void ps5_modules_log(void *driver);
 #if PS5WL_TEST_SECONDS > 0
 int ps5_fault_init(void);
 void ps5_fault_capture(const void *machine, int signal);

@@ -80,7 +80,6 @@ if meson.is_cross_build()
     'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c',
-    'src/backend/ps5/module_inventory.c',
     '../common/ps5log/ps5log.c'] + pdisp_sources + pf_sources
   if get_option('profile')
     sources += ['src/backend/ps5/profile_stats.c']
