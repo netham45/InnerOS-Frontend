@@ -3,6 +3,7 @@
  * resident data from a zero-valued, nonresident image fetch. */
 #include <vulkan/vulkan.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,13 +57,15 @@ main(int argc, char **argv)
    VkPhysicalDevice physical = devices[0];
    free(devices);
    VkPhysicalDeviceFeatures available;
+   VkPhysicalDeviceProperties properties;
    vkGetPhysicalDeviceFeatures(physical, &available);
+   vkGetPhysicalDeviceProperties(physical, &properties);
    printf("sparseBinding=%u sparseResidencyImage2D=%u shaderResourceResidency=%u "
           "residencyNonResidentStrict=%u\n", available.sparseBinding,
           available.sparseResidencyImage2D, available.shaderResourceResidency,
-          available.residencyNonResidentStrict);
+          properties.sparseProperties.residencyNonResidentStrict);
    if (!available.sparseBinding || !available.sparseResidencyImage2D ||
-       !available.shaderResourceResidency || !available.residencyNonResidentStrict)
+       !available.shaderResourceResidency || !properties.sparseProperties.residencyNonResidentStrict)
       return 1;
 
    uint32_t nqueues = 0;
@@ -79,7 +82,7 @@ main(int argc, char **argv)
    VkDeviceQueueCreateInfo queue_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority };
    VkPhysicalDeviceFeatures enabled = { .sparseBinding = VK_TRUE, .sparseResidencyImage2D = VK_TRUE,
-      .shaderResourceResidency = VK_TRUE, .residencyNonResidentStrict = VK_TRUE };
+      .shaderResourceResidency = VK_TRUE };
    VkDeviceCreateInfo device_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &enabled };
    VkDevice device;
