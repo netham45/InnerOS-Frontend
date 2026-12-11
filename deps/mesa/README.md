@@ -181,6 +181,20 @@ swapchain availability on the PS5, not proof that a real console frame presents.
 Hardware and host acceptance results belong in `clients/vkcube/README.md`;
 none are implied by this design description.
 
+## PS5 sparse binding without PRT
+
+`0062-ps5-radv-sparse-binding.patch` reserves sparse virtual ranges at the
+CPU/GPU-shared address and maps an accessible scratch backing across unbound
+pages. Fixed-address aliases map and remap bound buffer or image pages. Unbind
+restores scratch; a partial remap failure loses the queue rather than permitting
+GPU work against uncertain mappings. This does not implement hardware PRT:
+shader residency and strict nonresident reads/stores stay disabled.
+
+The host-model alias regression `deps/mesa/tests/radv-sparse-binding.c`
+exercises 16 KiB alignment, bound data, unbind and rebind at both ordinary
+64-bit and descriptor-buffer 32-bit VAs. Host-model success does not establish
+console GPU page-table behavior.
+
 ## PS5 occlusion query regression
 
 The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses

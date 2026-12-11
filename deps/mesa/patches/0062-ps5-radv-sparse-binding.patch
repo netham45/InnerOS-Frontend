@@ -1,0 +1,342 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: reserve sparse VA and remap direct pages over scratch
+
+Sparse binding changes only CPU/GPU-shared mappings. No PRT page-table state or
+residency feature is claimed. Failed remaps lose the queue so neither a partial
+mapping nor its backing can be submitted or recycled.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -421,4 +421,8 @@
+    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
+    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+                         : radv_ps5_vrange_unbind(at, size);
++   /* A fixed remap can fail after earlier pages changed. Never submit or
++    * recycle their old backing if the range is left partially rebound. */
++   if (!done)
++      radv_ps5_queue_mark_lost(queue);
+    simple_mtx_unlock(&queue->submit_lock);
+@@ -427,3 +431,3 @@
+               (void *)at);
+-   return done ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   return done ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -65,6 +65,11 @@
+    struct ps5_balloon_group *balloon;
+    uint32_t balloon_count;
+    uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
++#if !defined(__PROSPERO__)
++   int host_fd; /* shared backing for host-model fixed BO aliases */
++   bool host_backed, host_sparse;
++   struct radv_ps5_memory *host_next_sparse;
++#endif
+ };
+ 
+ /* Initialises AGC once per process (sceAgcInit). */
+@@ -84,5 +89,6 @@
+  * without running it. */
+ bool radv_ps5_platform_runs_gpu(void);
+ 
++__attribute__((visibility("default")))
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+@@ -90,3 +98,4 @@
+ bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter,
+                               struct radv_ps5_memory *out);
++__attribute__((visibility("default")))
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
+@@ -130,7 +137,11 @@
+  * buffers when replayable or replay_va is set. */
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+                              struct radv_ps5_memory *out);
++__attribute__((visibility("default")))
+ void radv_ps5_vrange_release(struct radv_ps5_memory *range);
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
+ uint64_t radv_ps5_vrange_space_bytes(void);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1176,8 +1176,10 @@
+ static bool
+ radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
+ {
+    void *address = at;
+-   return sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, PS5_KERNEL_MAP_FIXED, physical,
+-                                   RADV_PS5_PAGE_BYTES) == 0 &&
+-          address == at;
++   const int result = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION,
++                                               PS5_KERNEL_MAP_FIXED, physical, RADV_PS5_PAGE_BYTES);
++   if (!result && address != at)
++      sceKernelMunmap(address, bytes);
++   return !result && address == at;
+ }
+@@ -1185,8 +1187,10 @@
+ bool
+ radv_ps5_vrange_unbind(void *at, uint64_t bytes)
+ {
++   if (!bytes || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
++      return false;
+    const int64_t zero = radv_ps5_zero_block();
+-   if (zero < 0 || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
++   if (zero < 0)
+       return false;
+    for (uint64_t done = 0; done < bytes;) {
+       const uint64_t piece = MIN2(bytes - done, RADV_PS5_LARGE_BYTES);
+@@ -1200,7 +1204,7 @@
+ bool
+ radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
+ {
+-   if (offset > memory->bytes || bytes > memory->bytes - offset || (uintptr_t)at % RADV_PS5_PAGE_BYTES ||
++   if (!bytes || offset > memory->bytes || bytes > memory->bytes - offset || (uintptr_t)at % RADV_PS5_PAGE_BYTES ||
+        offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+       return false;
+    if (memory->piece_count)
+@@ -1236,6 +1240,8 @@
+    *out = (struct radv_ps5_memory){.physical = -1};
+    if (window32)
+       return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
++   if (bytes > RADV_PS5_REGION_BYTES)
++      return false;
+    const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
+    /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
+    uint32_t granule;
+@@ -1253,9 +1259,17 @@
+          return false;
+    }
+    uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+    const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
++   void *reserved = va;
++   if (sceKernelReserveVirtualRange(&reserved, span, PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
++       reserved != va) {
++      if (reserved != va)
++         sceKernelMunmap(reserved, span);
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      return false;
++   }
+    if (!radv_ps5_vrange_unbind(va, span)) {
+       sceKernelMunmap(va, span);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       return false;
+    }
+@@ -1268,7 +1282,8 @@
+ {
+    if (!range->cpu)
+       return;
+-   sceKernelMunmap(range->cpu, range->bytes);
++   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
++      return; /* A live GPU VA must not be recycled. */
+    radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
+    *range = (struct radv_ps5_memory){.physical = -1};
+ }
+@@ -1631,9 +1649,16 @@
+       uint8_t *const cpu = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_BASE + (uint64_t)first * RADV_PS5_WINDOW_GRANULE);
+       const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+-      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
++      const int fd = radv_ps5_shm_create(span);
++      if (fd < 0) {
+          radv_ps5_granules_give(&radv_ps5_window, first, count);
+          return false;
+       }
+-      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
++      if (mmap(cpu, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
++         close(fd);
++         radv_ps5_granules_give(&radv_ps5_window, first, count);
++         return false;
++      }
++      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count,
++                                       .host_fd = fd, .host_backed = true};
+       return true;
+    }
+@@ -1642,15 +1667,24 @@
+    alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_PAGE_BYTES));
+-   /* Over-allocate so the start can be aligned, then trim. */
++   const int fd = radv_ps5_shm_create(bytes);
++   if (fd < 0)
++      return false;
+    const uint64_t span = bytes + alignment;
+-   uint8_t *const raw = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+-   if (raw == MAP_FAILED)
++   uint8_t *const raw = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++   if (raw == MAP_FAILED) {
++      close(fd);
+       return false;
++   }
+    uint8_t *const cpu = (uint8_t *)align64((uint64_t)(uintptr_t)raw, alignment);
+    if (cpu > raw)
+       munmap(raw, cpu - raw);
+    const uint8_t *const end = raw + span;
+    if (cpu + bytes < end)
+       munmap(cpu + bytes, end - (cpu + bytes));
+-   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
++   if (mmap(cpu, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
++      munmap(cpu, bytes);
++      close(fd);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1, .host_fd = fd, .host_backed = true};
+    return true;
+ }
+@@ -1673,9 +1707,16 @@
+       uint8_t *const cpu = (uint8_t *)(uintptr_t)replay_va;
+       const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+-      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
++      const int fd = radv_ps5_shm_create(span);
++      if (fd < 0) {
+          radv_ps5_granules_give(&radv_ps5_window, first, count);
+          return false;
+       }
+-      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
++      if (mmap(cpu, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
++         close(fd);
++         radv_ps5_granules_give(&radv_ps5_window, first, count);
++         return false;
++      }
++      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count,
++                                       .host_fd = fd, .host_backed = true};
+       return true;
+    }
+@@ -1682,13 +1723,16 @@
+    if (replay_va % RADV_PS5_PAGE_BYTES)
+       return false;
++   const int fd = radv_ps5_shm_create(bytes);
++   if (fd < 0)
++      return false;
+    void *const cpu = mmap((void *)(uintptr_t)replay_va, bytes, PROT_READ | PROT_WRITE,
+-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+-   if (cpu == MAP_FAILED)
+-      return false;
++                          MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+    if (cpu != (void *)(uintptr_t)replay_va) {
+-      munmap(cpu, bytes);
++      if (cpu != MAP_FAILED)
++         munmap(cpu, bytes);
++      close(fd);
+       return false;
+    }
+-   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
++   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1, .host_fd = fd, .host_backed = true};
+    return true;
+ }
+@@ -1736,31 +1776,85 @@
+-/* Sparse ranges in the model: plain memory, which binds leave alone (the
+- * model runs no GPU work to read through them). */
++/* Host aliases model the same fixed mapping changes as the console. Unbound
++ * ranges are writable anonymous scratch pages, not PRT residency pages. */
++static simple_mtx_t radv_ps5_host_sparse_lock = SIMPLE_MTX_INITIALIZER;
++static struct radv_ps5_memory *radv_ps5_host_sparse;
++
++static struct radv_ps5_memory *
++radv_ps5_host_find_sparse(const void *at, uint64_t bytes)
++{
++   const uintptr_t address = (uintptr_t)at;
++   for (struct radv_ps5_memory *range = radv_ps5_host_sparse; range; range = range->host_next_sparse) {
++      const uintptr_t base = (uintptr_t)range->cpu;
++      if (address >= base && bytes <= range->bytes && address - base <= range->bytes - bytes)
++         return range;
++   }
++   return NULL;
++}
++
+ bool
+ radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+                         struct radv_ps5_memory *out)
+ {
+    const uint64_t span = align64(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
+-   return replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
+-                     : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out);
++   if (!(replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
++                    : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out)))
++      return false;
++   if (mmap(out->cpu, out->bytes, PROT_READ | PROT_WRITE,
++            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != out->cpu) {
++      radv_ps5_memory_free(out);
++      return false;
++   }
++   /* Sparse ranges no longer need their initial file after the scratch map. */
++   close(out->host_fd);
++   out->host_backed = false;
++   out->host_sparse = true;
++   simple_mtx_lock(&radv_ps5_host_sparse_lock);
++   out->host_next_sparse = radv_ps5_host_sparse;
++   radv_ps5_host_sparse = out;
++   simple_mtx_unlock(&radv_ps5_host_sparse_lock);
++   return true;
+ }
+ 
+ void
+ radv_ps5_vrange_release(struct radv_ps5_memory *range)
+ {
++   simple_mtx_lock(&radv_ps5_host_sparse_lock);
++   for (struct radv_ps5_memory **link = &radv_ps5_host_sparse; *link; link = &(*link)->host_next_sparse) {
++      if (*link == range) {
++         *link = range->host_next_sparse;
++         break;
++      }
++   }
++   simple_mtx_unlock(&radv_ps5_host_sparse_lock);
+    radv_ps5_memory_free(range);
+ }
+ 
+ bool
+ radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
+ {
+-   (void)at;
+-   return offset <= memory->bytes && bytes <= memory->bytes - offset;
++   if (!bytes || ((uintptr_t)at | bytes | offset) % RADV_PS5_PAGE_BYTES ||
++       offset > memory->bytes || bytes > memory->bytes - offset)
++      return false;
++   simple_mtx_lock(&radv_ps5_host_sparse_lock);
++   struct radv_ps5_memory *range = radv_ps5_host_find_sparse(at, bytes);
++   if (!range || (!memory->shared && !memory->host_backed)) {
++      simple_mtx_unlock(&radv_ps5_host_sparse_lock);
++      return false;
++   }
++   const int fd = memory->shared ? memory->shm_fd : memory->host_fd;
++   const bool mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset) == at;
++   simple_mtx_unlock(&radv_ps5_host_sparse_lock);
++   return mapped;
+ }
+ 
+ bool
+ radv_ps5_vrange_unbind(void *at, uint64_t bytes)
+ {
+-   (void)at;
+-   (void)bytes;
+-   return true;
++   if (!bytes || ((uintptr_t)at | bytes) % RADV_PS5_PAGE_BYTES)
++      return false;
++   simple_mtx_lock(&radv_ps5_host_sparse_lock);
++   struct radv_ps5_memory *range = radv_ps5_host_find_sparse(at, bytes);
++   const bool unmapped = range && mmap(at, bytes, PROT_READ | PROT_WRITE,
++                                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == at;
++   simple_mtx_unlock(&radv_ps5_host_sparse_lock);
++   return unmapped;
+ }
+@@ -1783,4 +1908,6 @@
+       munmap(memory->cpu, memory->bytes);
+    }
++   if (memory->host_backed)
++      close(memory->host_fd);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+--- a/src/vulkan/vulkan.sym
++++ b/src/vulkan/vulkan.sym
+@@ -3,6 +3,13 @@
+ 		vk_icdGetInstanceProcAddr;
+ 		vk_icdGetPhysicalDeviceProcAddr;
+ 		vk_icdNegotiateLoaderICDInterfaceVersion;
++		# Host-model sparse fixed mapping regression; console uses vulkan_ps5.sym.
++		radv_ps5_vrange_reserve;
++		radv_ps5_vrange_release;
++		radv_ps5_vrange_bind;
++		radv_ps5_vrange_unbind;
++		radv_ps5_memory_alloc;
++		radv_ps5_memory_free;
+ 
+ 	local:
+ 		# When static linking LLVM, all its symbols are public API.
