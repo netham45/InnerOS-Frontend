@@ -45,6 +45,22 @@ int main(int argc, char **argv)
         ps5pf_enabled("hcpu") || unsetenv("INNEROS_PF") ||
         !ps5pf_enabled("gpud"))
         return 1;
+#ifdef PS5WL_PS5
+    if (argc > 1 && !strcmp(argv[1], "--drop")) {
+        atomic_store(&window_begin_ns, 1000);
+        atomic_store(&window_width_ns, 1000);
+        for (unsigned i = 0; i <= PF_RING_SIZE; ++i)
+            append(&streams[PF_GPUD], 0x1000, 7, 1001, 1002, 1, 2, 3);
+        atomic_store(&window_begin_ns, 0);
+        drain(PF_GPUD, 1);
+        if (atomic_load(&streams[PF_GPUD].drop[0x1000]) != PF_RING_SIZE + 1 ||
+            atomic_load(&streams[PF_GPUD].tail) != PF_RING_SIZE ||
+            streams[PF_GPUD].sent != 0)
+            return 1;
+        puts("frontend PF overflow accounting: PASS");
+        return 0;
+    }
+#endif
     if (argc > 1 && !strcmp(argv[1], "--stream")) {
         if (ps5log_init("pf-test", 0))
             return 2;
