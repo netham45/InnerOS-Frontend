@@ -107,7 +107,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +static bool radv_ps5_prt_attempted;
 +#endif
  
-@@ -744,3 +781,66 @@
+@@ -744,3 +781,67 @@
  
 +#if defined(__PROSPERO__)
 +static bool
@@ -167,7 +167,8 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +bool
 +radv_ps5_prt_available(void)
 +{
-+   return ps5_prt_available();
++   uint64_t start, end;
++   return ps5_prt_available() && ps5_prt_range(&start, &end);
 +}
 +
 +#endif
