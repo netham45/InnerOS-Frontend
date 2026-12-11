@@ -181,44 +181,6 @@ swapchain availability on the PS5, not proof that a real console frame presents.
 Hardware and host acceptance results belong in `clients/vkcube/README.md`;
 none are implied by this design description.
 
-## PS5 sparse residency and guest-side proof
-
-`0062` orders AGC submissions, `0063` maps sparse virtual ranges through
-libSceAmpr's AMM/PRT path, and `0064` gates strict residency on that path.
-The host-model test in `gpu-server/probes/prt-sparse-proof-host.c` checks
-the AMM-unavailable fallback, error handling, and rejected false-positive
-results; it cannot establish GPU page-table correctness. Experimental
-production enablement permits guest GPU proof, not safe production use.
-
-Build the guest-native Linux proof on kvmhost, using the pinned Mesa Vulkan
-headers; do not compile on the workstation or in the guest:
-
-```sh
-mkdir -p build/host/gpu-probes
-cc -std=c11 -O2 -Wall -Wextra -Werror \
-  -Ibuild/mesa/sources/mesa-26.2.0/include \
-  gpu-server/probes/prt-sparse-proof.c -ldl \
-  -o build/host/gpu-probes/prt-sparse-proof
-scp build/host/gpu-probes/prt-sparse-proof \
-  bazzite@192.168.3.211:/tmp/bl4-prt-sparse-proof
-```
-
-Then, from an SSH shell in the guest with the matching Venus/RADV session:
-
-```sh
-timeout 20 /tmp/bl4-prt-sparse-proof
-```
-
-The proof reports an unbound tile's zero read/nonresident code, a dropped
-unbound store, and two bound-tile GPU write/read round trips. Follow it with
-the guest dEQP-VK `sparse_resources.*` image/buffer cases and the
-vkd3d-proton sparse-resource cases under the same Venus ICD, then query
-D3D12 feature level 12_0 and run BL4. A fence timeout is **not** isolation
-from a GPU page fault: a wrong AMM command or GPU-VA overlap can hang the
-whole console. AMM availability and VA-overlap checks fail closed before
-mapping, but cannot prove that the GPU consumes those page-table entries
-correctly. Stop on any failure; do not substitute a different Vulkan ICD.
-
 ## PS5 occlusion query regression
 
 The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses
