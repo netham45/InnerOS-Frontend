@@ -1,40 +1,27 @@
 From: InnerOS <inneros@local>
-Subject: [PATCH] radv/ps5: radv ampr sparse prt
+Subject: [PATCH] radv/ps5: fixed sparse binds with mapped scratch backing
 
 ---
---- a/src/amd/vulkan/radv_buffer.c
-+++ b/src/amd/vulkan/radv_buffer.c
-@@ -16,6 +16,9 @@
- #include "radv_entrypoints.h"
- #include "radv_instance.h"
- #include "radv_physical_device.h"
-+#ifdef RADV_PS5
-+#include <stdio.h>
-+#endif
- 
- #include "vk_common_entrypoints.h"
- #include "vk_debug_utils.h"
-@@ -63,6 +66,20 @@
-    vk_buffer_init(&device->vk, &buffer->vk, pCreateInfo);
-    buffer->bo = NULL;
-    buffer->range = 0;
-+#ifdef RADV_PS5
-+   /* Descriptor-buffer shaders use the fixed 32-bit VA window, outside
-+    * libSceAmpr's PRT reservation. Sparse binding alone is supported there;
-+    * residency would promise zero reads and dropped stores we cannot give. */
-+   if (pdev->info.has_sparse_prt && (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
-+       (buffer->vk.usage & (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-+                            VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT))) {
-+      static bool warned;
-+      if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
-+         fprintf(stderr, "radv/ps5: sparse-resident descriptor buffers need a 32-bit PRT aperture\n");
-+      radv_destroy_buffer(device, pAllocator, buffer);
-+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-+   }
-+#endif
- 
-    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
-       enum radeon_bo_flag flags = RADEON_FLAG_VIRTUAL;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -419,11 +419,15 @@
+       return VK_ERROR_DEVICE_LOST;
+    }
+    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
+    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+                         : radv_ps5_vrange_unbind(at, size);
++   /* A failed fixed remap may already have changed part of the range. Do not
++    * submit again, or free its old physical backing, after an incomplete bind. */
++   if (!done)
++      radv_ps5_queue_mark_lost(queue);
+    simple_mtx_unlock(&queue->submit_lock);
+    if (!done)
+       fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
+               (void *)at);
+-   return done ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   return done ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
 @@ -27,6 +27,10 @@
@@ -48,11 +35,10 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
  
  /* The GPU reaches full addresses below this, and so does the user half of the
   * CPU's address space. */
-@@ -65,6 +69,14 @@
+@@ -65,6 +69,13 @@
     struct ps5_balloon_group *balloon;
     uint32_t balloon_count;
     uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
-+   bool amm_prt;
 +#if !defined(__PROSPERO__)
 +   /* Host model: BO aliases and sparse residency tracking. */
 +   int host_fd;
@@ -63,101 +49,8 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
  };
  
  /* Initialises AGC once per process (sceAgcInit). */
-@@ -123,10 +135,8 @@
-  * (VK_EXT_external_memory_host). Whole pages. */
- bool radv_ps5_memory_grant_gpu(void *address, uint64_t bytes);
- 
--/* Sparse resources: a range reserved in the device-memory region, or in the
-- * window for one the shaders reach through a 32-bit pointer (a descriptor
-- * buffer), unbound (the shared zero block) until pieces of a buffer's memory
-- * are bound into it. Addresses, sizes and offsets are whole pages. */
-+/* 64-bit sparse resources live in AMM's PRT VA range; non-resident pages
-+ * are not mapped to a writable shared zero page. */
- /* Placed for capture and replay as radv_ps5_memory_alloc_replayable places
-  * buffers when replayable or replay_va is set. */
- bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
-@@ -135,6 +145,24 @@
- bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
- bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
- uint64_t radv_ps5_vrange_space_bytes(void);
-+/* AMM command recording and VA reservation are available. A separate GPU
-+ * probe must succeed before RADV advertises strict sparse residency. */
-+bool radv_ps5_prt_supported(void);
-+/* A sacrificial probe can request PRT before winsys initialization. The
-+ * production path stays unchanged until RADV_PS5_PRT_GPU_PROVEN is set. */
-+bool radv_ps5_prt_probe_requested(void);
-+static inline bool
-+radv_ps5_prt_requested(void)
-+{
-+   return RADV_PS5_PRT_GPU_PROVEN || radv_ps5_prt_probe_requested();
-+}
-+__attribute__((visibility("default"))) bool radv_ps5_prt_enable_for_proof(void);
-+#if !defined(__PROSPERO__)
-+__attribute__((visibility("default"))) bool radv_ps5_host_prt_read(const void *address, uint32_t *value, bool *resident);
-+__attribute__((visibility("default"))) bool radv_ps5_host_prt_write(void *address, uint32_t value);
-+__attribute__((visibility("default"))) uint64_t ps5wl_host_prt_amm_calls(void);
-+__attribute__((visibility("default"))) void ps5wl_host_prt_set_fault(uint32_t fault);
-+#endif
- 
- /* The direct-memory pool and its largest 2 MiB-aligned free extent. */
- uint64_t radv_ps5_memory_pool_bytes(void);
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -155,15 +155,50 @@
-    simple_mtx_unlock(&g->lock);
- }
- 
--/* The device-memory region: 256 GiB at 0x4000000000, handed out in 2 MiB
-- * granules. The GPU reads and writes the whole direct-memory pool there
-- * (PS5_Vulkan R86-R88). */
--#define RADV_PS5_REGION_BASE UINT64_C(0x4000000000)
-+/* Keep the console-verified direct-memory region unless an explicitly
-+ * requested, successful PRT initialization discovers an AMM overlap. */
-+static uint64_t radv_ps5_region_base = UINT64_C(0x4000000000);
-+#define RADV_PS5_REGION_BASE radv_ps5_region_base
- #define RADV_PS5_REGION_BYTES (UINT64_C(256) << 30)
- 
- static struct radv_ps5_granules radv_ps5_region;
- static once_flag radv_ps5_once = ONCE_FLAG_INIT;
- static bool radv_ps5_ready;
-+
-+static simple_mtx_t radv_ps5_prt_probe_lock = SIMPLE_MTX_INITIALIZER;
-+static bool radv_ps5_prt_probe_latched;
-+static bool radv_ps5_platform_started;
-+
-+bool
-+radv_ps5_prt_probe_requested(void)
-+{
-+   return __atomic_load_n(&radv_ps5_prt_probe_latched, __ATOMIC_ACQUIRE);
-+}
-+
-+__attribute__((visibility("default"))) bool
-+radv_ps5_prt_enable_for_proof(void)
-+{
-+   simple_mtx_lock(&radv_ps5_prt_probe_lock);
-+   const bool early = !radv_ps5_platform_started;
-+   if (early)
-+      __atomic_store_n(&radv_ps5_prt_probe_latched, true, __ATOMIC_RELEASE);
-+   simple_mtx_unlock(&radv_ps5_prt_probe_lock);
-+   if (!early)
-+      return false;
-+   if (!radv_ps5_prt_supported()) {
-+      __atomic_store_n(&radv_ps5_prt_probe_latched, false, __ATOMIC_RELEASE);
-+      return false;
-+   }
-+   return true;
-+}
-+
-+static void
-+radv_ps5_prt_platform_begin(void)
-+{
-+   simple_mtx_lock(&radv_ps5_prt_probe_lock);
-+   radv_ps5_platform_started = true;
-+   simple_mtx_unlock(&radv_ps5_prt_probe_lock);
-+}
- 
- uint64_t
- radv_ps5_now_ns(void)
 @@ -569,12 +604,6 @@
        if (taken)
           p_atomic_add(&radv_ps5_balloon_bytes, -(int64_t)PS5_BALLOON_GROUP_BYTES);
@@ -263,317 +156,22 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
        if (groups[i].taken)
           p_atomic_add(&radv_ps5_balloon_bytes, PS5_BALLOON_GROUP_BYTES);
        if (rc) {
-@@ -740,10 +738,211 @@
- {
-    return radv_ps5_window_replay_ready;
- }
-+/* libSceAmpr owns the PRT page tables. Its VA window is separate from the
-+ * ordinary direct-memory region, which the kernel maps at RADV's requested
-+ * address. The command buffer layout follows AnyPS5's AprCommandBuffer.hpp. */
-+struct radv_ps5_amm_command_buffer {
-+   uint16_t type, recording;
-+   uint32_t offset, commands, size;
-+   void *base;
-+};
-+_Static_assert(sizeof(struct radv_ps5_amm_command_buffer) == 0x18, "AMM command-buffer ABI");
-+
-+struct radv_ps5_amm_submit_result {
-+   int32_t result;
-+   uint32_t error_offset;
-+};
-+
-+static struct radv_ps5_amm {
-+   void *module;
-+   bool ready;
-+   uint64_t reservation_start;
-+   uint64_t reservation_end;
-+   uint64_t multimap_start;
-+   uint64_t multimap_end;
-+   uint64_t base;
-+   uint64_t staging;
-+   struct radv_ps5_granules granules;
-+   simple_mtx_t lock;
-+   int (*constructor)(struct radv_ps5_amm_command_buffer *);
-+   int (*destructor)(struct radv_ps5_amm_command_buffer *);
-+   int (*set_buffer)(struct radv_ps5_amm_command_buffer *, void *, uint32_t);
-+   int (*map_as_prt)(struct radv_ps5_amm_command_buffer *, uint64_t, uint64_t);
-+   int (*map_direct)(struct radv_ps5_amm_command_buffer *, uint64_t, uint64_t, uint64_t, int32_t, int32_t);
-+   int (*remap_into_prt)(struct radv_ps5_amm_command_buffer *, uint64_t, uint64_t, uint64_t, int32_t, uint32_t);
-+   int (*unmap_to_prt)(struct radv_ps5_amm_command_buffer *, uint64_t, uint64_t);
-+   int (*unmap)(struct radv_ps5_amm_command_buffer *, uint64_t, uint64_t);
-+   int (*submit)(void *, uint32_t, uint32_t, struct radv_ps5_amm_submit_result *, uint32_t *);
-+   int (*wait)(uint32_t);
-+   int (*get_ranges)(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
-+} radv_ps5_amm;
-+
-+/* The AMM main and multimap reservations can have a usable gap between them.
-+ * Check each actual reservation, never their combined bounding interval. */
-+static bool
-+radv_ps5_interval_overlaps(uint64_t va, uint64_t bytes, uint64_t start, uint64_t end)
-+{
-+   return va < end && (va >= start || bytes > start - va);
-+}
-+
-+static bool
-+radv_ps5_amm_init(void)
-+{
-+   radv_ps5_amm.module = dlopen("libSceAmpr.sprx", RTLD_NOW | RTLD_LOCAL);
-+   if (!radv_ps5_amm.module) {
-+      fprintf(stderr, "radv/ps5: libSceAmpr unavailable; PRT disabled: %s\n", dlerror());
-+      return false;
-+   }
-+#define RADV_PS5_AMM_SYMBOL(member, symbol)                                                         \
-+   do {                                                                                             \
-+      radv_ps5_amm.member = dlsym(radv_ps5_amm.module, "sceAmpr" symbol);                           \
-+      if (!radv_ps5_amm.member) {                                                                    \
-+         fprintf(stderr, "radv/ps5: missing libSceAmpr symbol sceAmpr%s; PRT disabled\n", symbol);   \
-+         goto unavailable;                                                                          \
-+      }                                                                                             \
-+   } while (0)
-+   RADV_PS5_AMM_SYMBOL(constructor, "AmmCommandBufferConstructor");
-+   RADV_PS5_AMM_SYMBOL(destructor, "AmmCommandBufferDestructor");
-+   RADV_PS5_AMM_SYMBOL(set_buffer, "CommandBufferSetBuffer");
-+   RADV_PS5_AMM_SYMBOL(map_as_prt, "AmmCommandBufferMapAsPrt");
-+   RADV_PS5_AMM_SYMBOL(map_direct, "AmmCommandBufferMapDirect");
-+   RADV_PS5_AMM_SYMBOL(remap_into_prt, "AmmCommandBufferRemapIntoPrt");
-+   RADV_PS5_AMM_SYMBOL(unmap_to_prt, "AmmCommandBufferUnmapToPrt");
-+   RADV_PS5_AMM_SYMBOL(unmap, "AmmCommandBufferUnmap");
-+   RADV_PS5_AMM_SYMBOL(submit, "AmmSubmitCommandBuffer2");
-+   RADV_PS5_AMM_SYMBOL(wait, "AmmWaitCommandBufferCompletion");
-+   RADV_PS5_AMM_SYMBOL(get_ranges, "AmmGetVirtualAddressRanges");
-+#undef RADV_PS5_AMM_SYMBOL
-+
-+   uint64_t start = 0, end = 0, multimap_start = 0, multimap_end = 0;
-+   if (radv_ps5_amm.get_ranges(&start, &end, &multimap_start, &multimap_end) ||
-+       end <= start || end - start < (UINT64_C(320) << 30) + RADV_PS5_LARGE_BYTES ||
-+       multimap_start < end || multimap_end < multimap_start || multimap_end > RADV_PS5_GPU_ADDRESS_LIMIT) {
-+      fprintf(stderr, "radv/ps5: invalid AMM virtual address reservation; PRT disabled\n");
-+      goto unavailable;
-+   }
-+   if (radv_ps5_interval_overlaps(RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES, start, end) ||
-+       radv_ps5_interval_overlaps(RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES, multimap_start, multimap_end)) {
-+      fprintf(stderr, "radv/ps5: AMM reservation overlaps 32-bit shader window; PRT disabled\n");
-+      goto unavailable;
-+   }
-+   /* Raise ordinary BO VA only past an AMM interval that actually intersects it. */
-+   uint64_t region_base = RADV_PS5_REGION_BASE;
-+   if (radv_ps5_interval_overlaps(region_base, RADV_PS5_REGION_BYTES, start, end))
-+      region_base = align64(end, RADV_PS5_LARGE_BYTES);
-+   if (radv_ps5_interval_overlaps(region_base, RADV_PS5_REGION_BYTES, multimap_start, multimap_end))
-+      region_base = align64(multimap_end, RADV_PS5_LARGE_BYTES);
-+   if (region_base >= RADV_PS5_GPU_ADDRESS_LIMIT ||
-+       RADV_PS5_REGION_BYTES > RADV_PS5_GPU_ADDRESS_LIMIT - region_base) {
-+      fprintf(stderr, "radv/ps5: no nonoverlapping direct-memory VA region after AMM; PRT disabled\n");
-+      goto unavailable;
-+   }
-+   /* Keep staging below and sparse allocations above 64 GiB from AMM start;
-+    * map commands claim only the actually reserved sparse BO, not 256 GiB of
-+    * page tables up front. */
-+   radv_ps5_amm.staging = start + RADV_PS5_LARGE_BYTES;
-+   radv_ps5_amm.base = start + (UINT64_C(64) << 30);
-+   if (!radv_ps5_granules_init(&radv_ps5_amm.granules, radv_ps5_amm.base,
-+                              RADV_PS5_REGION_BYTES, RADV_PS5_LARGE_BYTES))
-+      goto unavailable;
-+   simple_mtx_init(&radv_ps5_amm.lock, mtx_plain);
-+   radv_ps5_amm.reservation_start = start;
-+   radv_ps5_amm.reservation_end = end;
-+   radv_ps5_amm.multimap_start = multimap_start;
-+   radv_ps5_amm.multimap_end = multimap_end;
-+   if (region_base != RADV_PS5_REGION_BASE) {
-+      fprintf(stderr, "radv/ps5: relocating direct-memory VA region from 0x%" PRIx64 " to 0x%" PRIx64
-+                      " after AMM reservation\n", RADV_PS5_REGION_BASE, region_base);
-+      radv_ps5_region_base = region_base;
-+   }
-+   radv_ps5_amm.ready = true;
-+   return true;
-+
-+unavailable:
-+   dlclose(radv_ps5_amm.module);
-+   radv_ps5_amm.module = NULL;
-+   return false;
-+}
-+
-+bool
-+radv_ps5_prt_supported(void)
-+{
-+   return radv_ps5_platform_init() && radv_ps5_amm.ready;
-+}
-+
-+/* Only one map may use the temporary AMM source VA at a time. The GPU queue's
-+ * submit lock already waits for prior work before changing page tables. */
-+enum radv_ps5_amm_op { RADV_PS5_AMM_RESERVE, RADV_PS5_AMM_BIND, RADV_PS5_AMM_UNBIND, RADV_PS5_AMM_RELEASE };
-+
-+static bool
-+radv_ps5_amm_command(enum radv_ps5_amm_op op, uint64_t va, uint64_t bytes, int64_t physical)
-+{
-+   if (!radv_ps5_amm.ready || bytes == 0 || (bytes > RADV_PS5_LARGE_BYTES && op == RADV_PS5_AMM_BIND))
-+      return false;
-+   uint8_t storage[128] __attribute__((aligned(16)));
-+   struct radv_ps5_amm_command_buffer cb = {0};
-+   struct radv_ps5_amm_submit_result result = {0};
-+   uint32_t id = 0;
-+   simple_mtx_lock(&radv_ps5_amm.lock);
-+   int rc = radv_ps5_amm.constructor(&cb);
-+   if (!rc)
-+      rc = radv_ps5_amm.set_buffer(&cb, storage, sizeof(storage));
-+   if (!rc) {
-+      switch (op) {
-+      case RADV_PS5_AMM_RESERVE:
-+         rc = radv_ps5_amm.map_as_prt(&cb, va, bytes);
-+         break;
-+      case RADV_PS5_AMM_BIND:
-+         rc = radv_ps5_amm.map_direct(&cb, radv_ps5_amm.staging, physical, bytes,
-+                                      RADV_PS5_DIRECT_TYPE, RADV_PS5_PROTECTION);
-+         if (!rc)
-+            rc = radv_ps5_amm.remap_into_prt(&cb, va, radv_ps5_amm.staging, bytes,
-+                                              RADV_PS5_PROTECTION, 0);
-+         break;
-+      case RADV_PS5_AMM_UNBIND:
-+         rc = radv_ps5_amm.unmap_to_prt(&cb, va, bytes);
-+         break;
-+      case RADV_PS5_AMM_RELEASE:
-+         rc = radv_ps5_amm.unmap(&cb, va, bytes);
-+         break;
-+      }
-+   }
-+   if (!rc)
-+      rc = radv_ps5_amm.submit(cb.base, cb.offset, 1, &result, &id);
-+   if (!rc && result.result)
-+      rc = result.result;
-+   if (!rc)
-+      rc = radv_ps5_amm.wait(id);
-+   radv_ps5_amm.destructor(&cb);
-+   simple_mtx_unlock(&radv_ps5_amm.lock);
-+   if (rc)
-+      fprintf(stderr, "radv/ps5: AMM PRT command %u VA=%" PRIx64 " size=%" PRIu64 " rc=0x%08x\n",
-+              (unsigned)op, va, bytes, (unsigned)rc);
-+   return rc == 0;
-+}
-+
-+static bool
-+radv_ps5_amm_contains(uint64_t va, uint64_t bytes)
-+{
-+   return radv_ps5_amm.ready && va >= radv_ps5_amm.base &&
-+          bytes <= RADV_PS5_REGION_BYTES && va - radv_ps5_amm.base <= RADV_PS5_REGION_BYTES - bytes;
-+}
-+
-+/* A malformed bind must never fall through to the legacy mapper if any
-+ * part of its range enters either AMM reservation. */
-+static bool
-+radv_ps5_amm_overlaps(uint64_t va, uint64_t bytes)
-+{
-+   return radv_ps5_amm.ready &&
-+          (radv_ps5_interval_overlaps(va, bytes, radv_ps5_amm.reservation_start, radv_ps5_amm.reservation_end) ||
-+           radv_ps5_interval_overlaps(va, bytes, radv_ps5_amm.multimap_start, radv_ps5_amm.multimap_end));
-+}
-+
- 
- static void
- radv_ps5_platform_once(void)
- {
-+   radv_ps5_prt_platform_begin();
-    /* RADV's shader cache in the title's own folder, as ps5vk kept its compiled
-     * shaders there (ps5vk-shader-cache), in the database form, which needs no
-     * file mapping. A process without a folder of its own to write to (a
-@@ -756,6 +955,8 @@
-    if (radv_ps5_agc_result != 0)
-       fprintf(stderr, "radv/ps5: sceAgcInit(%u) failed: 0x%08x\n", PS5_AGC_INIT_VERSION,
-               (unsigned)radv_ps5_agc_result);
-+   if (radv_ps5_agc_result == 0 && radv_ps5_prt_requested())
-+      (void)radv_ps5_amm_init();
-    radv_ps5_ready = radv_ps5_agc_result == 0 &&
-                     radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, RADV_PS5_REGION_BYTES,
-                                            RADV_PS5_LARGE_BYTES);
-@@ -974,7 +1175,8 @@
-    }
- 
-    const uint64_t va = (uint64_t)(uintptr_t)address;
--   const bool placed = result == 0 && address != NULL &&
-+   const bool non_amm = !radv_ps5_amm_overlaps(va, bytes);
-+   const bool placed = result == 0 && address != NULL && non_amm &&
-                        (window32 ? radv_ps5_window_contains(va, bytes)
-                                  : va < RADV_PS5_GPU_ADDRESS_LIMIT && bytes <= RADV_PS5_GPU_ADDRESS_LIMIT - va);
-    if (!placed) {
-@@ -1185,6 +1387,15 @@
- bool
- radv_ps5_vrange_unbind(void *at, uint64_t bytes)
- {
-+   if (radv_ps5_amm.ready) {
-+      const uint64_t va = (uintptr_t)at;
-+      if (!bytes || va % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES ||
-+          va >= RADV_PS5_GPU_ADDRESS_LIMIT || bytes > RADV_PS5_GPU_ADDRESS_LIMIT - va)
-+         return false;
-+      if (radv_ps5_amm_overlaps(va, bytes))
-+         return radv_ps5_amm_contains(va, bytes) &&
-+                radv_ps5_amm_command(RADV_PS5_AMM_UNBIND, va, bytes, -1);
-+   }
-    const int64_t zero = radv_ps5_zero_block();
-    if (zero < 0 || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
-       return false;
-@@ -1197,9 +1408,38 @@
-    return true;
- }
- 
-+static bool
-+radv_ps5_amm_bind_piece(void *base, uint64_t offset, uint64_t bytes, int64_t physical)
-+{
-+   for (uint64_t done = 0; done < bytes;) {
-+      const uint64_t piece = MIN2(bytes - done, RADV_PS5_LARGE_BYTES);
-+      if (!radv_ps5_amm_command(RADV_PS5_AMM_BIND, (uintptr_t)base + offset + done, piece,
-+                                 physical + (int64_t)done))
-+         return false;
-+      done += piece;
-+   }
-+   return true;
-+}
-+
- bool
- radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
- {
-+   if (radv_ps5_amm.ready) {
-+      const uint64_t va = (uintptr_t)at;
-+      if (!bytes || va >= RADV_PS5_GPU_ADDRESS_LIMIT || bytes > RADV_PS5_GPU_ADDRESS_LIMIT - va)
-+         return false;
-+      if (radv_ps5_amm_overlaps(va, bytes)) {
-+         if (offset > memory->bytes || bytes > memory->bytes - offset ||
-+             va % RADV_PS5_PAGE_BYTES || offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES ||
-+             !radv_ps5_amm_contains(va, bytes))
-+            return false;
-+         if (memory->piece_count)
-+            return radv_ps5_direct_map_range(memory->pieces, memory->piece_count, offset, bytes,
-+                                             radv_ps5_amm_bind_piece, at);
-+         return memory->physical >= 0 &&
-+                radv_ps5_amm_bind_piece(at, 0, bytes, memory->physical + (int64_t)offset);
-+      }
-+   }
-    if (offset > memory->bytes || bytes > memory->bytes - offset || (uintptr_t)at % RADV_PS5_PAGE_BYTES ||
-        offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
-       return false;
-@@ -1207,6 +1447,7 @@
-       return radv_ps5_direct_map_range(memory->pieces, memory->piece_count, offset, bytes, radv_ps5_map_gpu_piece, at);
-    return memory->physical >= 0 && radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
- }
-+
- 
- /* A range in the window: a reservation where the kernel puts one it is given
-  * no address for, or at the captured address if nothing took it since, as
-@@ -1236,30 +1477,37 @@
+@@ -1236,30 +1236,42 @@
     *out = (struct radv_ps5_memory){.physical = -1};
     if (window32)
        return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
-+   if (radv_ps5_amm.ready && bytes > RADV_PS5_REGION_BYTES)
++   if (bytes > RADV_PS5_REGION_BYTES)
 +      return false;
     const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
 -   /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
-+   struct radv_ps5_granules *const region = radv_ps5_amm.ready ? &radv_ps5_amm.granules : &radv_ps5_region;
-+   const uint64_t base = region->base;
++   struct radv_ps5_granules *const region = &radv_ps5_region;
++   const uint64_t base = RADV_PS5_REGION_BASE;
     uint32_t granule;
     if (replay_va) {
 -      if (replay_va < RADV_PS5_REGION_BASE || (replay_va - RADV_PS5_REGION_BASE) % RADV_PS5_LARGE_BYTES ||
 -          (replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES > UINT32_MAX)
 +      if (replay_va < base || (replay_va - base) % RADV_PS5_LARGE_BYTES ||
-+          (radv_ps5_amm.ready ? !radv_ps5_amm_contains(replay_va, (uint64_t)granules * RADV_PS5_LARGE_BYTES)
-+                              : (replay_va - base) / RADV_PS5_LARGE_BYTES > UINT32_MAX))
++          (replay_va - base) / RADV_PS5_LARGE_BYTES > UINT32_MAX)
           return false;
 -      granule = (uint32_t)((replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES);
 -      if (!radv_ps5_granules_take_at(&radv_ps5_region, granule, granules))
@@ -597,80 +195,72 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 -      return false;
 -   }
 -   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
-+   if (radv_ps5_amm.ready ? !radv_ps5_amm_command(RADV_PS5_AMM_RESERVE, (uintptr_t)va, span, -1)
-+                          : !radv_ps5_vrange_unbind(va, span)) {
-+      if (!radv_ps5_amm.ready)
-+         sceKernelMunmap(va, span);
++   void *reserved = va;
++   if (sceKernelReserveVirtualRange(&reserved, span, PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
++       reserved != va) {
++      if (reserved != va)
++         sceKernelMunmap(reserved, span);
++      radv_ps5_granules_give(region, granule, granules);
++      return false;
++   }
++   if (!radv_ps5_vrange_unbind(va, span)) {
++      sceKernelMunmap(va, span);
 +      radv_ps5_granules_give(region, granule, granules);
 +      return false;
 +   }
 +   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1,
-+                                    .granule = granule, .granules = granules, .amm_prt = radv_ps5_amm.ready};
++                                    .granule = granule, .granules = granules};
     return true;
  }
  
-@@ -1268,8 +1516,14 @@
+@@ -1268,8 +1280,9 @@
  {
     if (!range->cpu)
        return;
 -   sceKernelMunmap(range->cpu, range->bytes);
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
-+   if (range->amm_prt) {
-+      if (!radv_ps5_amm_command(RADV_PS5_AMM_RELEASE, (uintptr_t)range->cpu, range->bytes, -1))
-+         return; /* Do not recycle VA while an AMM mapping may still be live. */
-+      radv_ps5_granules_give(&radv_ps5_amm.granules, range->granule, range->granules);
-+   } else {
-+      sceKernelMunmap(range->cpu, range->bytes);
-+      radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
-+   }
++   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
++      return; /* A live mapping must not have its GPU address recycled. */
++   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
     *range = (struct radv_ps5_memory){.physical = -1};
  }
  
-@@ -1573,6 +1827,17 @@
-  * the same high word on both; buffers outside it are ordinary mappings. */
- static struct radv_ps5_granules radv_ps5_window;
- #define RADV_PS5_WINDOW_GRANULE UINT64_C(0x10000)
-+static uint32_t radv_ps5_host_prt_fault;
-+
-+__attribute__((visibility("default"))) void
-+ps5wl_host_prt_set_fault(uint32_t fault)
-+{
-+   simple_mtx_lock(&radv_ps5_prt_probe_lock);
-+   if (!radv_ps5_platform_started && fault <= 2)
-+      radv_ps5_host_prt_fault = fault;
-+   simple_mtx_unlock(&radv_ps5_prt_probe_lock);
-+}
-+
- /* Host-only deterministic gate and failure injection for the submit worker
-  * regression; neither code nor controls exist in the console build. */
- static mtx_t radv_ps5_host_submit_lock;
-@@ -1589,6 +1854,7 @@
- static void
- radv_ps5_platform_once(void)
- {
-+   radv_ps5_prt_platform_begin();
-    void *const window = mmap((void *)(uintptr_t)RADV_PS5_WINDOW_BASE, RADV_PS5_WINDOW_BYTES, PROT_NONE,
-                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (window != (void *)(uintptr_t)RADV_PS5_WINDOW_BASE) {
-@@ -1662,18 +1928,36 @@
+@@ -1650,9 +1650,16 @@
+      uint8_t *const cpu = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_BASE + (uint64_t)first * RADV_PS5_WINDOW_GRANULE);
+      const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+-      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
++      const int fd = radv_ps5_shm_create(span);
++      if (fd < 0) {
+         radv_ps5_granules_give(&radv_ps5_window, first, count);
+         return false;
+      }
+-      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
++      if (mmap(cpu, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
++         close(fd);
++         radv_ps5_granules_give(&radv_ps5_window, first, count);
++         return false;
++      }
++      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count,
++                                       .host_fd = fd, .host_backed = true};
+      return true;
+   }
+
+@@ -1662,18 +1662,29 @@
        return true;
     }
     alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_PAGE_BYTES));
 -   /* Over-allocate so the start can be aligned, then trim. */
-+   const bool alias = radv_ps5_prt_requested();
-+   const int fd = alias ? radv_ps5_shm_create(bytes) : -1;
-+   if (alias && fd < 0)
++   const int fd = radv_ps5_shm_create(bytes);
++   if (fd < 0)
 +      return false;
-+   /* Preserve the baseline anonymous path outside an explicit probe. */
     const uint64_t span = bytes + alignment;
 -   uint8_t *const raw = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 -   if (raw == MAP_FAILED)
 -      return false;
-+   uint8_t *const raw = mmap(NULL, span, alias ? PROT_NONE : PROT_READ | PROT_WRITE,
++   uint8_t *const raw = mmap(NULL, span, PROT_NONE,
 +                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 +   if (raw == MAP_FAILED) {
-+      if (alias)
-+         close(fd);
++      close(fd);
 +      return false;
 +   }
     uint8_t *const cpu = (uint8_t *)align64((uint64_t)(uintptr_t)raw, alignment);
@@ -680,35 +270,44 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
     if (cpu + bytes < end)
        munmap(cpu + bytes, end - (cpu + bytes));
 -   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
-+   if (alias) {
-+      if (mmap(cpu, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
-+         munmap(cpu, bytes);
-+         close(fd);
-+         return false;
-+      }
-+      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1,
-+                                       .host_fd = fd, .host_backed = true};
-+   } else {
-+      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
++   if (mmap(cpu, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
++      munmap(cpu, bytes);
++      close(fd);
++      return false;
 +   }
++   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1,
++                                    .host_fd = fd, .host_backed = true};
     return true;
  }
  
-@@ -1703,15 +1987,26 @@
-    }
-    if (replay_va % RADV_PS5_PAGE_BYTES)
+@@ -1698,7 +1713,14 @@
+      uint8_t *const cpu = (uint8_t *)(uintptr_t)replay_va;
+      const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+-      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
++      const int fd = radv_ps5_shm_create(span);
++      if (fd < 0) {
+         radv_ps5_granules_give(&radv_ps5_window, first, count);
+         return false;
+      }
+-      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
++      if (mmap(cpu, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
++         close(fd);
++         radv_ps5_granules_give(&radv_ps5_window, first, count);
++         return false;
++      }
++      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count,
++                                       .host_fd = fd, .host_backed = true};
+
+@@ -1705,13 +1721,17 @@
        return false;
-+   const bool alias = radv_ps5_prt_requested();
-+   const int fd = alias ? radv_ps5_shm_create(bytes) : -1;
-+   if (alias && fd < 0)
++   const int fd = radv_ps5_shm_create(bytes);
++   if (fd < 0)
 +      return false;
     void *const cpu = mmap((void *)(uintptr_t)replay_va, bytes, PROT_READ | PROT_WRITE,
 -                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
 -   if (cpu == MAP_FAILED)
 -      return false;
-+                          alias ? MAP_SHARED | MAP_FIXED_NOREPLACE :
-+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
-+                          fd, 0);
++                          MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
     if (cpu != (void *)(uintptr_t)replay_va) {
 -      munmap(cpu, bytes);
 -      return false;
@@ -716,52 +315,25 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 -   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
 +      if (cpu != MAP_FAILED)
 +         munmap(cpu, bytes);
-+      if (alias)
-+         close(fd);
++      close(fd);
 +      return false;
 +   }
-+   if (alias)
-+      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1,
-+                                       .host_fd = fd, .host_backed = true};
-+   else
-+      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1};
++   *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = bytes, .physical = -1,
++                                    .host_fd = fd, .host_backed = true};
     return true;
  }
  
-@@ -1754,37 +2049,185 @@
+@@ -1754,35 +1777,148 @@
     (void)bytes;
     return true;
  }
 -
 -/* Sparse ranges in the model: plain memory, which binds leave alone (the
 - * model runs no GPU work to read through them). */
-+bool
-+radv_ps5_prt_supported(void)
-+{
-+   if (!radv_ps5_platform_init())
-+      return false;
-+   if (radv_ps5_host_prt_fault) {
-+      static bool warned;
-+      if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
-+         fprintf(stderr, "radv/ps5 host model: AMM %s; PRT disabled\n",
-+                 radv_ps5_host_prt_fault == 1 ? "unavailable" : "initialization failed");
-+      return false;
-+   }
-+   return true;
-+}
-+
-+
-+/* Sparse host aliases share the BO's file pages. Unbound pages are private
-+ * read-only zero pages; the GPU model handles stores as dropped writes. */
++/* Sparse host aliases share the BO's file pages. Unbound pages are writable
++ * anonymous scratch backing; strict residency is never advertised. */
 +static simple_mtx_t radv_ps5_host_sparse_lock = SIMPLE_MTX_INITIALIZER;
 +static struct radv_ps5_memory *radv_ps5_host_sparse;
-+static uint64_t radv_ps5_host_amm_calls;
-+
-+__attribute__((visibility("default"))) uint64_t
-+ps5wl_host_prt_amm_calls(void)
-+{
-+   return __atomic_load_n(&radv_ps5_host_amm_calls, __ATOMIC_RELAXED);
-+}
 +
 +static struct radv_ps5_memory *
 +radv_ps5_host_find_sparse(const void *at, uint64_t bytes)
@@ -782,29 +354,26 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
     const uint64_t span = align64(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
 -   return replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
 -                     : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out);
-+   if (!radv_ps5_prt_requested() || window32)
-+      return replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
-+                        : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out);
 +   if (!(replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
 +                    : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out)))
 +      return false;
 +   const uint64_t pages = out->bytes / RADV_PS5_PAGE_BYTES;
 +   out->host_residency = calloc(DIV_ROUND_UP(pages, 8), 1);
 +   if (!out->host_residency ||
-+       mmap(out->cpu, out->bytes, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != out->cpu) {
++       mmap(out->cpu, out->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != out->cpu) {
 +      free(out->host_residency);
 +      out->host_residency = NULL;
 +      radv_ps5_memory_free(out);
 +      return false;
 +   }
 +   /* Sparse ranges no longer need their original file after the zero map. */
-+   close(out->host_fd);
++   if (out->host_backed)
++      close(out->host_fd);
 +   out->host_backed = false;
 +   simple_mtx_lock(&radv_ps5_host_sparse_lock);
 +   out->host_next_sparse = radv_ps5_host_sparse;
 +   radv_ps5_host_sparse = out;
 +   simple_mtx_unlock(&radv_ps5_host_sparse_lock);
-+   __atomic_add_fetch(&radv_ps5_host_amm_calls, 1, __ATOMIC_RELAXED);
 +   return true;
  }
  
@@ -815,7 +384,6 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 +      radv_ps5_memory_free(range);
 +      return;
 +   }
-+   __atomic_add_fetch(&radv_ps5_host_amm_calls, 1, __ATOMIC_RELAXED);
 +   simple_mtx_lock(&radv_ps5_host_sparse_lock);
 +   for (struct radv_ps5_memory **link = &radv_ps5_host_sparse; *link; link = &(*link)->host_next_sparse) {
 +      if (*link == range) {
@@ -845,8 +413,6 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
  {
 -   (void)at;
 -   return offset <= memory->bytes && bytes <= memory->bytes - offset;
-+   if (!radv_ps5_prt_requested())
-+      return offset <= memory->bytes && bytes <= memory->bytes - offset;
 +   if (((uintptr_t)at | bytes | offset) % RADV_PS5_PAGE_BYTES ||
 +       offset > memory->bytes || bytes > memory->bytes - offset || !bytes)
 +      return false;
@@ -854,15 +420,14 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 +   struct radv_ps5_memory *range = radv_ps5_host_find_sparse(at, bytes);
 +   if (!range) {
 +      simple_mtx_unlock(&radv_ps5_host_sparse_lock);
-+      return offset <= memory->bytes && bytes <= memory->bytes - offset;
++      return false;
 +   }
 +   if (!memory->shared && !memory->host_backed) {
 +      simple_mtx_unlock(&radv_ps5_host_sparse_lock);
 +      return false;
 +   }
 +   const int fd = memory->shared ? memory->shm_fd : memory->host_fd;
-+   __atomic_add_fetch(&radv_ps5_host_amm_calls, 1, __ATOMIC_RELAXED);
-+   const bool mapped = range && mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset) == at;
++   const bool mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, offset) == at;
 +   if (mapped)
 +      radv_ps5_host_mark_sparse(range, ((uintptr_t)at - (uintptr_t)range->cpu) / RADV_PS5_PAGE_BYTES,
 +                                bytes / RADV_PS5_PAGE_BYTES, true);
@@ -876,18 +441,16 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 -   (void)at;
 -   (void)bytes;
 -   return true;
-+   if (!radv_ps5_prt_requested())
-+      return true;
 +   if (((uintptr_t)at | bytes) % RADV_PS5_PAGE_BYTES || !bytes)
 +      return false;
 +   simple_mtx_lock(&radv_ps5_host_sparse_lock);
 +   struct radv_ps5_memory *range = radv_ps5_host_find_sparse(at, bytes);
 +   if (!range) {
 +      simple_mtx_unlock(&radv_ps5_host_sparse_lock);
-+      return true;
++      return false;
 +   }
-+   __atomic_add_fetch(&radv_ps5_host_amm_calls, 1, __ATOMIC_RELAXED);
-+   const bool unmapped = range && mmap(at, bytes, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == at;
++   const bool unmapped = mmap(at, bytes, PROT_READ | PROT_WRITE,
++                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == at;
 +   if (unmapped)
 +      radv_ps5_host_mark_sparse(range, ((uintptr_t)at - (uintptr_t)range->cpu) / RADV_PS5_PAGE_BYTES,
 +                                bytes / RADV_PS5_PAGE_BYTES, false);
@@ -914,17 +477,13 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 +{
 +   simple_mtx_lock(&radv_ps5_host_sparse_lock);
 +   struct radv_ps5_memory *range = radv_ps5_host_find_sparse(address, sizeof(value));
-+   if (range) {
-+      const uint64_t page = ((uintptr_t)address - (uintptr_t)range->cpu) / RADV_PS5_PAGE_BYTES;
-+      if (range->host_residency[page / 8] & (1u << (page % 8)))
-+         memcpy(address, &value, sizeof(value));
-+   }
++   if (range)
++      memcpy(address, &value, sizeof(value));
 +   simple_mtx_unlock(&radv_ps5_host_sparse_lock);
 +   return range != NULL;
  }
- 
- uint64_t
-@@ -1809,6 +2252,8 @@
+
+@@ -1809,5 +1949,7 @@
     } else {
        munmap(memory->cpu, memory->bytes);
     }
@@ -932,7 +491,7 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 +      close(memory->host_fd);
     *memory = (struct radv_ps5_memory){.physical = -1};
  }
- 
+
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -234,13 +234,11 @@
@@ -1031,8 +590,8 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
 -    * page table's PRT bits, so an unbound page is not known to read zero or
 -    * to report itself non-resident; and a bind is a mapping change made at
 -    * once, after the submission's waits. */
-+   /* PRT mappings alone do not establish strict residency. Patch 0064's GPU
-+    * probe must prove zero reads, dropped writes, and residency codes. */
++    * page table's PRT bits, so strict residency is not advertised; both
++    * bound and scratch-backed pages remain mapped while GPU work runs. */
     info->has_sparse = true;
     /* A compute and transfer queue family, as upstream offers on this family
      * of GPUs, whose queues submit to the graphics ring through the same
@@ -1049,11 +608,3 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
  		ps5wl_radv_direct_free_total;
  		ps5wl_radv_direct_export;
  		ps5wl_radv_direct_drop;
-@@ -23,6 +19,7 @@
- 		ps5wl_radv_shared_map_release;
- 		ps5wl_radv_shared_map_charge;
- 		radv_ps5_cache_profile;
-+		radv_ps5_prt_enable_for_proof;
- 	local:
- 		*;
- };
