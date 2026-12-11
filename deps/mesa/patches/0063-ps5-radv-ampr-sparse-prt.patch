@@ -42,9 +42,9 @@ Subject: [PATCH] radv/ps5: radv ampr sparse prt
  #define RADV_PS5_WINDOW_BASE ((uint64_t)RADV_PS5_ADDRESS32_HI << 32)
  #define RADV_PS5_WINDOW_BYTES (UINT64_C(1) << 32)
 +
-+/* Flip only after the standalone console GPU proof logs all strict-residency
-+ * semantics passing. Until then normal processes retain baseline sparse binds. */
-+#define RADV_PS5_PRT_GPU_PROVEN 0
++/* Experimental guest-side proof authorized with production PRT enabled.
++ * AMM reservation checks are not evidence of GPU page-table correctness. */
++#define RADV_PS5_PRT_GPU_PROVEN 1
  
  /* The GPU reaches full addresses below this, and so does the user half of the
   * CPU's address space. */
