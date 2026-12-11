@@ -16,7 +16,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,500 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -149,6 +149,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   return available;
 +}
 +
++static bool prt_selftest_locked(void);
 +static bool
 +prt_init_locked(void)
 +{
@@ -163,9 +164,12 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +           " multimap_start=0x%016" PRIx64 " multimap_end=0x%016" PRIx64,
 +           prt.start, prt.end, prt.multimap_start, prt.multimap_end);
 +   uint64_t aligned_end = prt.end & ~(PRT_ALIGN - 1);
-+   if (prt.start >= aligned_end || aligned_end > RADV_PS5_GPU_ADDRESS_LIMIT)
++   if (prt.start >= aligned_end || aligned_end > RADV_PS5_GPU_ADDRESS_LIMIT ||
++       aligned_end - prt.start < PRT_ALIGN)
 +      return prt_fail("AMM range has no PRT pages", -1);
 +   prt.end = aligned_end;
++   if (!prt_selftest_locked())
++      return false;
 +   prt.ready = true;
 +   return true;
 +}
@@ -284,11 +288,14 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +
 +static int64_t
 +prt_submit_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical,
-+                  uint32_t *error_offset)
++                  uint32_t *error_offset, const char *selftest_step)
 +{
 +   struct prt_command command = {0};
 +   if (!prt_storage_locked())
 +      return -1;
++   struct timespec before = {0}, after = {0};
++   if (selftest_step)
++      clock_gettime(CLOCK_MONOTONIC, &before);
 +   struct prt_storage *storage = prt.storage;
 +   memset(storage, 0, sizeof(*storage));
 +   prt.construct(&command);
@@ -339,20 +346,57 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +      }
 +   }
 +done:
++   if (selftest_step) {
++      clock_gettime(CLOCK_MONOTONIC, &after);
++      uint64_t us = (uint64_t)((after.tv_sec - before.tv_sec) * 1000000 +
++                               (after.tv_nsec - before.tv_nsec) / 1000);
++      /* A timed-out mapper can still write the result: never read it again. */
++      prt_log("AMM selftest step=%s id=%u rc=0x%08" PRIx32
++              " result=0x%08" PRIx32 " err_off=%u us=%" PRIu64,
++              selftest_step, storage->id, (uint32_t)rc,
++              prt.poisoned ? 0 : (uint32_t)storage->result.result,
++              prt.poisoned ? 0 : storage->result.error_offset, us);
++   }
 +   prt.destroy(&command);
 +   return rc;
++}
++
++/* Exercise the mapper before advertising sparse residency. A failed or
++ * uncompleted unmap leaves scratch physical memory quarantined forever. */
++static bool
++prt_selftest_locked(void)
++{
++   int64_t physical = -1;
++   int64_t rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
++                                               PRT_ALIGN, PRT_ALIGN, PRT_DIRECT_TYPE, &physical);
++   if (rc)
++      return prt_fail("selftest allocate scratch", rc);
++   uint32_t error_offset = UINT32_MAX;
++   if ((rc = prt_submit_locked(PRT_MAP, prt.start, PRT_ALIGN, (uint64_t)physical,
++                               &error_offset, "MapDirect-1")) ||
++       (rc = prt_submit_locked(PRT_RELEASE, prt.start, PRT_ALIGN, 0,
++                               &error_offset, "Unmap")) ||
++       (rc = prt_submit_locked(PRT_MAP, prt.start, PRT_ALIGN, (uint64_t)physical,
++                               &error_offset, "MapDirect-2")) ||
++       (rc = prt_submit_locked(PRT_UNMAP_TO_PRT, prt.start, PRT_ALIGN, 0,
++                               &error_offset, "UnmapToPrt")))
++      return prt_fail("AMM selftest", rc);
++   rc = sceKernelReleaseDirectMemory(physical, PRT_ALIGN);
++   if (rc)
++      return prt_fail("selftest release scratch", rc);
++   return true;
 +}
 +
 +static bool
 +prt_command_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical)
 +{
 +   uint32_t offset = UINT32_MAX;
-+   int64_t rc = prt_submit_locked(op, va, len, physical, &offset);
++   int64_t rc = prt_submit_locked(op, va, len, physical, &offset, NULL);
 +   /* A completion failure on the first packet can mean the AUTO pool ran
 +    * dry. Never replay commands after partial progress. */
 +   if (op == PRT_INTO && (uint32_t)rc == 0x80020004 && offset == 0 &&
 +       prt_donate_locked())
-+      rc = prt_submit_locked(op, va, len, physical, &offset);
++      rc = prt_submit_locked(op, va, len, physical, &offset, NULL);
 +   return rc ? prt_fail(op == PRT_MAP ? "MapDirect" :
 +                        op == PRT_INTO ? "MapAsPrt" :
 +                        op == PRT_RELEASE ? "Unmap" : "UnmapToPrt", rc) : true;

@@ -192,12 +192,15 @@ uses PRT PTEs for nonresident pages. Mapper failure loses the queue and retains
 uncertain VA instead of recycling it.
 
 At device creation, the console resolves AMPR exports without calling AMPR or
-libkernel's mapper. It advertises sparse residency when those exports exist;
-the first sparse VA reservation initializes the mapper under a lock and claims
-GPU-only pages directly through AMPR. It must not call the kernel's CPU virtual
-range reservation on the AMPR aperture: that address is GPU-only and cannot
-be reserved with `MAP_FIXED`. Initialization and reservation failures log the
-failed step and addresses before allocation returns `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
+libkernel's mapper. The first sparse VA reservation initializes the mapper
+under a lock. Before claiming GPU-only PRT pages, it maps a 2 MiB direct-memory
+scratch block into the aperture, unmaps it, maps it again, and transitions it
+to PRT with UnmapToPrt; each command has a bounded five-second wait and logs
+its result. On any timeout the mapper is poisoned, no further command is
+submitted, and potentially mapped scratch memory is retained. It must not
+call the kernel's CPU virtual range reservation on the AMPR aperture: that
+address is GPU-only and cannot be reserved with `MAP_FIXED`. Failed mapper
+initialization or reservation returns `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
 Non-sparse Vulkan never queries the AMM range or submits mapper commands.
 The host model does not claim PRT. Its regression
 `deps/mesa/tests/radv-sparse-binding.c` checks 16 KiB alignment and fixed

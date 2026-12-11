@@ -14,13 +14,14 @@
 #define CHUNK UINT64_C(0x200000)
 #define DONATION UINT64_C(0x4000000)
 static _Alignas(2097152) unsigned char direct_command_page[CHUNK];
-static unsigned command_allocations, command_maps;
+static unsigned command_allocations, command_maps, scratch_allocations, scratch_releases;
 
 struct command { uint32_t type, offset, count, bytes; void *base; };
 struct result { int32_t result; uint32_t error_offset; };
 static uint32_t id, waited_id, waits, maps, prt_maps, unmaps, releases, range_calls, donations;
+static unsigned selftest_step, timeout_step;
 static uint64_t expected_va, expected_direct;
-static bool fail_wait, inject_rc4, injected_rc4, timeout_wait;
+static bool fail_wait, inject_rc4, injected_rc4;
 
 void *mock_dlopen(const char *name, int flags)
 {
@@ -44,6 +45,7 @@ static void *base(const struct command *cb) { return cb->base; }
 static uint32_t offset(const struct command *cb) { return cb->offset; }
 static int64_t map_as_prt(struct command *cb, uint64_t va, uint64_t bytes)
 {
+   assert(selftest_step == 4 && scratch_releases == 1);
    assert(bytes == CHUNK);
    assert(va == expected_va + (unmaps < 2 ? unmaps * CHUNK : 0));
    ++prt_maps; cb->offset += 16; ++cb->count;
@@ -53,22 +55,43 @@ static int64_t map_direct(struct command *cb, uint64_t va, uint64_t physical,
                           uint64_t bytes, int type, int access)
 {
    assert(va == expected_va);
-   assert(physical == expected_direct && bytes == PAGE);
-   assert(type == 12 && access == 0x33);
-   ++maps; cb->offset += 28; ++cb->count;
+   if (bytes == CHUNK) {
+      assert(physical == UINT64_C(0x40200000) && type == 12 && access == 0x33);
+      assert(selftest_step == 0 || selftest_step == 2);
+      ++selftest_step;
+   } else {
+      assert(selftest_step == 4 && physical == expected_direct && bytes == PAGE);
+      assert(type == 12 && access == 0x33);
+      ++maps;
+   }
+   cb->offset += 28; ++cb->count;
    return 0;
 }
 static int64_t unmap_to_prt(struct command *cb, uint64_t va, uint64_t bytes)
 {
-   assert(va == expected_va + (unmaps < 2 ? unmaps * CHUNK : 0));
-   assert(bytes == (unmaps < 2 ? CHUNK : PAGE));
-   ++unmaps; cb->offset += 16; ++cb->count;
+   if (selftest_step == 3) {
+      assert(va == expected_va && bytes == CHUNK);
+      ++selftest_step;
+   } else {
+      assert(selftest_step == 4);
+      assert(va == expected_va + (unmaps < 2 ? unmaps * CHUNK : 0));
+      assert(bytes == (unmaps < 2 ? CHUNK : PAGE));
+      ++unmaps;
+   }
+   cb->offset += 16; ++cb->count;
    return 0;
 }
 static int64_t unmap(struct command *cb, uint64_t va, uint64_t bytes)
 {
-   assert(va == expected_va && bytes == 2 * CHUNK);
-   ++releases; cb->offset += 16; ++cb->count;
+   assert(va == expected_va);
+   if (selftest_step == 1) {
+      assert(bytes == CHUNK);
+      ++selftest_step;
+   } else {
+      assert(selftest_step == 4 && bytes == 2 * CHUNK);
+      ++releases;
+   }
+   cb->offset += 16; ++cb->count;
    return 0;
 }
 static int64_t submit(void *buffer, uint32_t offset_bytes, uint32_t priority,
@@ -87,7 +110,7 @@ static int64_t wait_completion(uint32_t submit_id)
    assert(submit_id == id && submit_id != waited_id);
    waited_id = submit_id;
    ++waits;
-   if (timeout_wait) { sleep(6); return 0; }
+   if (timeout_step == submit_id) { sleep(6); return 0; }
    if (fail_wait) { fail_wait = false; return 0x80020016; }
    return 0;
 }
@@ -96,8 +119,13 @@ int32_t sceKernelAllocateDirectMemory(int64_t start, int64_t end, size_t bytes,
 {
    assert(start == 0 && end == (INT64_C(12) << 30));
    assert(bytes == CHUNK && alignment == CHUNK && type == 12);
-   assert(command_allocations++ == 0);
-   *physical = INT64_C(0x40000000);
+   if (scratch_allocations++ == 0) {
+      assert(!command_allocations && !id);
+      *physical = INT64_C(0x40200000);
+   } else {
+      assert(scratch_allocations == 2 && command_allocations++ == 0);
+      *physical = INT64_C(0x40000000);
+   }
    return 0;
 }
 int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int flags,
@@ -110,9 +138,10 @@ int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, i
 }
 int32_t sceKernelReleaseDirectMemory(int64_t physical, size_t bytes)
 {
-   (void)physical; (void)bytes;
-   assert(!"live AMPR command memory must not be released");
-   return -1;
+   assert(physical == INT64_C(0x40200000) && bytes == CHUNK);
+   assert(selftest_step == 4 && waited_id == 4 && !timeout_step);
+   ++scratch_releases;
+   return 0;
 }
 int32_t sceKernelMunmap(void *address, size_t bytes)
 {
@@ -170,24 +199,30 @@ int main(int argc, char **argv)
    assert(ps5_prt_available());
    assert(ps5_prt_available());
    assert(!range_calls && !waits && !prt_maps && !releases && !donations);
-   assert(ps5_prt_range(&start, &end));
-   assert(start == START && end == END);
-   assert(range_calls == 1 && !prt_maps && !releases && !waits && !donations && !command_allocations);
-   assert(!ps5_prt_into((void *)(uintptr_t)(end - PAGE), 2 * PAGE));
-   assert(!ps5_prt_into((void *)(uintptr_t)start, PAGE - 1));
-   if (argc > 1 && !strcmp(argv[1], "timeout")) {
-      timeout_wait = true;
-      assert(!ps5_prt_into((void *)(uintptr_t)start, CHUNK));
-      assert(command_allocations == 1 && command_maps == 1 && prt_maps == 1 && !unmaps);
+   if (argc > 1 && !strncmp(argv[1], "timeout", 7)) {
+      timeout_step = !strcmp(argv[1], "timeout-unmap") ? 2 :
+                     !strcmp(argv[1], "timeout-map2") ? 3 :
+                     !strcmp(argv[1], "timeout-entry") ? 4 : 1;
+      assert(!ps5_prt_range(&start, &end));
+      assert(waits == timeout_step && id == timeout_step);
+      assert(selftest_step == timeout_step && !prt_maps && !donations);
+      assert(!scratch_releases && command_allocations == 1 && command_maps == 1);
       unsigned char snapshot[PAGE];
       memcpy(snapshot, direct_command_page, sizeof(snapshot));
-      assert(!ps5_prt_into((void *)(uintptr_t)start, CHUNK));
+      assert(!ps5_prt_into((void *)(uintptr_t)START, CHUNK));
       assert(!ps5_prt_wait());
       assert(!ps5_prt_range(&start, &end));
-      assert(!memcmp(snapshot, direct_command_page, sizeof(snapshot)));
-      puts("AMPR bounded timeout poisons pending command storage PASS");
+      assert(id == timeout_step && !memcmp(snapshot, direct_command_page, sizeof(snapshot)));
+      puts("AMPR selftest stops on timeout without releasing scratch PASS");
       return 0;
    }
+   assert(ps5_prt_range(&start, &end));
+   assert(start == START && end == END);
+   assert(range_calls == 1 && selftest_step == 4 && scratch_releases == 1);
+   assert(id == 4 && waits == 4 && !prt_maps && !releases && !donations);
+   assert(command_allocations == 1 && command_maps == 1);
+   assert(!ps5_prt_into((void *)(uintptr_t)(end - PAGE), 2 * PAGE));
+   assert(!ps5_prt_into((void *)(uintptr_t)start, PAGE - 1));
    assert(ps5_prt_into((void *)(uintptr_t)start, 2 * CHUNK));
    assert(command_allocations == 1 && command_maps == 1);
    assert(prt_maps == 2 + (unsigned)inject_rc4 && unmaps == 2);
