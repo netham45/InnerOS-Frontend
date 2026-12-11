@@ -7,7 +7,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 ---
 --- a/src/amd/vulkan/meson.build
 +++ b/src/amd/vulkan/meson.build
-@@ -227,6 +227,7 @@ if with_radv_ps5
+@@ -227,5 +227,6 @@ if with_radv_ps5
    libradv_files += files(
      'winsys/ps5/radv_ps5_bo.c',
      'winsys/ps5/radv_ps5_cs.c',
