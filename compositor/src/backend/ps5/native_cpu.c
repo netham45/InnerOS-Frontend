@@ -66,7 +66,6 @@ static const struct kinfo_proc *next_record(size_t bytes, size_t *off)
     return p;
 }
 
-#if !defined(PS5WL_PF) || !PS5WL_PF
 static int fetch_records(int flavour, pid_t pid, size_t *bytes)
 {
     int mib[] = { CTL_KERN, KERN_PROC, flavour, pid };
