@@ -1,34 +1,300 @@
 From: InnerOS <inneros@local>
-Subject: [PATCH] radv/ps5: report VM map after Vulkan device creation
+Subject: [PATCH] radv/ps5: use Sony AMM commands for hardware PRT residency
 
-The gpud records its process VM map before loading Vulkan and when the
-first VkDevice exists. This callback performs no AMM or PRT operation and
-does not advertise sparse residency.
+The retail libSceAmpr records and submits mapper commands. Never generate A53
+firmware packets in RADV or use the profiler's ordered submit worker.
 
 ---
---- a/src/amd/vulkan/radv_device.c
-+++ b/src/amd/vulkan/radv_device.c
-@@ -9,6 +9,9 @@
- #include <fcntl.h>
- #include <stdbool.h>
- #include <string.h>
-+#if defined(RADV_PS5) && defined(__PROSPERO__)
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -227,6 +227,7 @@ if with_radv_ps5
+   libradv_files += files(
+     'winsys/ps5/radv_ps5_bo.c',
+     'winsys/ps5/radv_ps5_cs.c',
++    'winsys/ps5/radv_ps5_prt.c',
+     'winsys/ps5/radv_ps5_platform.c',
+     'winsys/ps5/radv_ps5_platform.h',
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -0,0 +1,281 @@
++/* SPDX-License-Identifier: MIT */
++#include "radv_ps5_platform.h"
++#include "radv_ps5_direct_ranges.h"
++
++#if defined(__PROSPERO__)
++#include "ps5_sce.h"
 +#include <dlfcn.h>
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { PRT_DIRECT_TYPE = 12, PRT_BUFFER_BYTES = 4096 };
++#define PRT_ALIGN RADV_PS5_LARGE_BYTES
++#define PRT_ACCESS (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | \
++                    PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
++
++/* Only libSceAmpr interprets this storage. Access its base and current offset
++ * through its exported accessors, never by guessing the object's layout. */
++struct prt_command { _Alignas(64) unsigned char opaque[256]; };
++struct prt_result { int32_t result; uint32_t error_offset; };
++
++static struct {
++   pthread_mutex_t lock;
++   bool initialized, ready, tested;
++   void *module;
++   uint64_t start, end, multimap_start, multimap_end, staging;
++   uint32_t last_id;
++   bool have_id;
++   void (*construct)(void *);
++   void (*destroy)(void *);
++   int64_t (*set_buffer)(void *, void *, uint32_t);
++   void *(*base)(const void *);
++   uint32_t (*offset)(const void *);
++   int64_t (*map_as_prt)(void *, uint64_t, uint64_t);
++   int64_t (*map_direct)(void *, uint64_t, uint64_t, uint64_t, int32_t, int32_t);
++   int64_t (*remap_into_prt)(void *, uint64_t, uint64_t, uint64_t, int32_t, uint32_t);
++   int64_t (*unmap_to_prt)(void *, uint64_t, uint64_t);
++   int64_t (*unmap)(void *, uint64_t, uint64_t);
++   int64_t (*submit)(void *, uint32_t, uint32_t, struct prt_result *, uint32_t *);
++   int64_t (*wait)(uint32_t);
++   void (*get_ranges)(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
++} prt = {.lock = PTHREAD_MUTEX_INITIALIZER};
++
++static void
++prt_log(const char *format, ...)
++{
++   char message[320];
++   va_list args;
++   va_start(args, format);
++   vsnprintf(message, sizeof(message), format, args);
++   va_end(args);
++   void (*console_log)(const char *, ...) = dlsym(RTLD_DEFAULT, "ps5log");
++   if (console_log)
++      console_log("radv/ps5: %s", message);
++   else
++      fprintf(stderr, "radv/ps5: %s\n", message);
++}
++
++static bool
++prt_fail(const char *step, int64_t code)
++{
++   prt.ready = false;
++   prt_log("PRT disabled step=%s rc=0x%08" PRIx32, step, (uint32_t)code);
++   return false;
++}
++
++static bool
++prt_init_locked(void)
++{
++   if (prt.initialized)
++      return prt.ready;
++   prt.initialized = true;
++   prt.module = dlopen("libSceAmpr.sprx", RTLD_NOW | RTLD_LOCAL);
++   if (!prt.module) {
++      prt_log("PRT disabled dlopen libSceAmpr.sprx: %s", dlerror());
++      return false;
++   }
++#define PRT_SYMBOL(field, name) do { \
++      prt.field = dlsym(prt.module, "sceAmpr" name); \
++      if (!prt.field) return prt_fail("dlsym sceAmpr" name, -1); \
++   } while (0)
++   PRT_SYMBOL(construct, "AmmCommandBufferConstructor");
++   PRT_SYMBOL(destroy, "AmmCommandBufferDestructor");
++   PRT_SYMBOL(set_buffer, "CommandBufferSetBuffer");
++   PRT_SYMBOL(base, "CommandBufferGetBufferBaseAddress");
++   PRT_SYMBOL(offset, "CommandBufferGetCurrentOffset");
++   PRT_SYMBOL(map_as_prt, "AmmCommandBufferMapAsPrt");
++   PRT_SYMBOL(map_direct, "AmmCommandBufferMapDirect");
++   PRT_SYMBOL(remap_into_prt, "AmmCommandBufferRemapIntoPrt");
++   PRT_SYMBOL(unmap_to_prt, "AmmCommandBufferUnmapToPrt");
++   PRT_SYMBOL(unmap, "AmmCommandBufferUnmap");
++   PRT_SYMBOL(submit, "AmmSubmitCommandBuffer2");
++   PRT_SYMBOL(wait, "AmmWaitCommandBufferCompletion");
++   PRT_SYMBOL(get_ranges, "AmmGetVirtualAddressRanges");
++#undef PRT_SYMBOL
++   prt.get_ranges(&prt.start, &prt.end, &prt.multimap_start, &prt.multimap_end);
++   prt_log("AMM ranges start=0x%016" PRIx64 " end=0x%016" PRIx64
++           " multimap_start=0x%016" PRIx64 " multimap_end=0x%016" PRIx64,
++           prt.start, prt.end, prt.multimap_start, prt.multimap_end);
++   /* The last 2 MiB is a serialized source address for MapDirect+RemapIntoPrt.
++    * The remaining interval, not an emulator-sized 320 GiB guess, is allocable. */
++   uint64_t aligned_end = prt.end & ~(PRT_ALIGN - 1);
++   if (prt.start >= aligned_end || aligned_end - prt.start < 2 * PRT_ALIGN ||
++       aligned_end > RADV_PS5_GPU_ADDRESS_LIMIT)
++      return prt_fail("AMM range has no PRT and staging pages", -1);
++   prt.staging = aligned_end - PRT_ALIGN;
++   prt.end = prt.staging;
++   prt.ready = true;
++   return true;
++}
++
++static bool
++prt_valid_locked(uint64_t va, uint64_t len)
++{
++   return prt_init_locked() && len && !(va & (RADV_PS5_PAGE_BYTES - 1)) &&
++          !(len & (RADV_PS5_PAGE_BYTES - 1)) && va >= prt.start &&
++          va < prt.end && len <= prt.end - va;
++}
++
++enum prt_op { PRT_INTO, PRT_MAP, PRT_UNMAP_TO_PRT, PRT_RELEASE };
++
++static bool
++prt_command_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical)
++{
++   struct prt_command command = {0};
++   _Alignas(64) unsigned char storage[PRT_BUFFER_BYTES] = {0};
++   struct prt_result result = {0};
++   uint32_t id = 0;
++   prt.construct(&command);
++   int64_t rc = prt.set_buffer(&command, storage, sizeof(storage));
++   if (rc)
++      goto done;
++   switch (op) {
++   case PRT_INTO:
++      rc = prt.map_as_prt(&command, va, len);
++      break;
++   case PRT_MAP:
++      rc = prt.map_direct(&command, prt.staging, physical, len, PRT_DIRECT_TYPE, PRT_ACCESS);
++      if (!rc)
++         rc = prt.remap_into_prt(&command, va, prt.staging, len, PRT_ACCESS, 0);
++      break;
++   case PRT_UNMAP_TO_PRT:
++      rc = prt.unmap_to_prt(&command, va, len);
++      break;
++   case PRT_RELEASE:
++      rc = prt.unmap(&command, va, len);
++      break;
++   }
++   if (!rc) {
++      void *base = prt.base(&command);
++      uint32_t offset = prt.offset(&command);
++      if (!base || !offset || offset > sizeof(storage))
++         rc = -1;
++      else
++         rc = prt.submit(base, offset, 1, &result, &id);
++   }
++   if (!rc) {
++      prt.last_id = id;
++      prt.have_id = true;
++      rc = prt.wait(id);
++      if (!rc && result.result)
++         rc = result.result;
++      if (rc)
++         prt_log("mapper completion rc=0x%08" PRIx32 " offset=%u",
++                 (uint32_t)rc, result.error_offset);
++   }
++done:
++   prt.destroy(&command);
++   return rc ? prt_fail(op == PRT_MAP ? "MapDirect+RemapIntoPrt" :
++                        op == PRT_INTO ? "MapAsPrt" :
++                        op == PRT_RELEASE ? "Unmap" : "UnmapToPrt", rc) : true;
++}
++
++bool
++ps5_prt_range(uint64_t *start, uint64_t *end)
++{
++   if (!start || !end)
++      return false;
++   pthread_mutex_lock(&prt.lock);
++   bool ok = prt_init_locked();
++   if (ok && !prt.tested) {
++      prt.tested = true;
++      /* Probe the retail libkernel writer's actual 16 KiB PRT granularity. */
++      ok = prt_command_locked(PRT_INTO, prt.staging, RADV_PS5_PAGE_BYTES, 0) &&
++           prt_command_locked(PRT_RELEASE, prt.staging, RADV_PS5_PAGE_BYTES, 0);
++      if (ok)
++         prt_log("AMM 16 KiB MapAsPrt/Unmap completed");
++   }
++   if (ok) {
++      *start = prt.start;
++      *end = prt.end;
++   }
++   pthread_mutex_unlock(&prt.lock);
++   return ok;
++}
++
++bool
++ps5_prt_into(void *address, uint64_t len)
++{
++   uint64_t va = (uint64_t)(uintptr_t)address;
++   pthread_mutex_lock(&prt.lock);
++   bool ok = prt_valid_locked(va, len) && prt_command_locked(PRT_INTO, va, len, 0);
++   pthread_mutex_unlock(&prt.lock);
++   return ok;
++}
++
++struct prt_map_data { uint64_t va; };
++static bool
++prt_map_piece(void *data, uint64_t offset, uint64_t len, int64_t physical)
++{
++   const struct prt_map_data *map = data;
++   if (physical < 0 || len > UINT64_MAX - (map->va + offset))
++      return prt_fail("invalid BO physical range", -1);
++   uint64_t done = 0;
++   while (done < len) {
++      uint64_t bytes = len - done;
++      if (bytes > PRT_ALIGN)
++         bytes = PRT_ALIGN;
++      if (!prt_command_locked(PRT_MAP, map->va + offset + done, bytes, (uint64_t)physical + done))
++         return false;
++      done += bytes;
++   }
++   return true;
++}
++
++bool
++ps5_prt_map(void *address, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off)
++{
++   uint64_t va = (uint64_t)(uintptr_t)address;
++   pthread_mutex_lock(&prt.lock);
++   bool ok = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
++             len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
++   if (ok) {
++      struct prt_map_data map = {va};
++      if (bo->pieces)
++         ok = radv_ps5_direct_map_range(bo->pieces, bo->piece_count, off, len, prt_map_piece, &map);
++      else
++         ok = bo->physical >= 0 && off <= INT64_MAX - bo->physical &&
++              prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
++   }
++   pthread_mutex_unlock(&prt.lock);
++   return ok;
++}
++
++bool
++ps5_prt_unmap_to_prt(void *address, uint64_t len)
++{
++   uint64_t va = (uint64_t)(uintptr_t)address;
++   pthread_mutex_lock(&prt.lock);
++   bool ok = prt_valid_locked(va, len) && prt_command_locked(PRT_UNMAP_TO_PRT, va, len, 0);
++   pthread_mutex_unlock(&prt.lock);
++   return ok;
++}
++
++bool
++ps5_prt_release(void *address, uint64_t len)
++{
++   uint64_t va = (uint64_t)(uintptr_t)address;
++   pthread_mutex_lock(&prt.lock);
++   bool ok = prt_valid_locked(va, len) && prt_command_locked(PRT_RELEASE, va, len, 0);
++   pthread_mutex_unlock(&prt.lock);
++   return ok;
++}
++
++bool
++ps5_prt_wait(void)
++{
++   pthread_mutex_lock(&prt.lock);
++   bool ok = prt_init_locked() && (!prt.have_id || !prt.wait(prt.last_id));
++   if (!ok && prt.ready)
++      prt_fail("WaitCommandBufferCompletion", -1);
++   pthread_mutex_unlock(&prt.lock);
++   return ok;
++}
++#else
++/* The host sparse model lives in the platform implementation. Native AMM
++ * functions have no host counterpart and are never called by that model. */
 +#endif
- 
- #ifdef __linux__
- #include <sys/inotify.h>
-@@ -1763,7 +1766,13 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCreateInfo,
-       device->capture_replay_arena_vas = _mesa_hash_table_u64_create(NULL);
-    }
- 
-    *pDevice = radv_device_to_handle(device);
-+#if defined(RADV_PS5) && defined(__PROSPERO__)
-+   /* Read-only gpud VM census after VkDevice is live; no AMM initialization. */
-+   void (*vmmap_created)(void) = dlsym(RTLD_DEFAULT, "ps5wl_gpud_vmmap_device_created");
-+   if (vmmap_created)
-+      vmmap_created();
-+#endif
-    return VK_SUCCESS;
- 
- fail:

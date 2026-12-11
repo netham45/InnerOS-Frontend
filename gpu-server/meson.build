@@ -93,9 +93,6 @@ if meson.is_cross_build()
   sources += '../common/ps5log/ps5log.c'
 endif
 pf_link_args = []
-if meson.is_cross_build()
-  pf_link_args += '-Wl,--export-dynamic-symbol=ps5wl_gpud_vmmap_device_created'
-endif
 if get_option('pf_capture')
   if not meson.is_cross_build()
     error('pf_capture is PS5-only')

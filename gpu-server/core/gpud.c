@@ -39,8 +39,6 @@
 #endif
 #ifdef PS5WL_PS5
 #include "ps5log.h"
-#include <sys/sysctl.h>
-#include <sys/user.h>
 /* The compositor watchdog owns SIGUSR2 and writes register/stack samples to the flight log. */
 extern int ps5_safety_sample_thread(pthread_t thread) __attribute__((weak));
 extern void ps5_safety_grace(unsigned ms) __attribute__((weak));
@@ -252,76 +250,6 @@ void gpud_note(const char *format, ...)
     fprintf(stderr, "gpud %s\n", message);
 #endif
 }
-#ifdef PS5WL_PS5
-/* Two read-only VM-map snapshots: before libvulkan is loaded, and after the
- * first successful VkDevice creation. This never opens libSceAmpr. */
-static atomic_bool vmmap_device_reported;
-
-static void gpud_vmmap_dump(const char *stage)
-{
-    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid() };
-    size_t needed = 0;
-    if (sysctl(mib, 4, NULL, &needed, NULL, 0)) {
-        gpud_note("vmmap stage=%s query_errno=%d", stage, errno);
-        return;
-    }
-    /* A bounded snapshot, including headroom for map growth between calls. */
-    enum { VMMAP_MAX_BYTES = 2 * 1024 * 1024, VMMAP_MAX_ENTRIES = 1024 };
-    if (!needed || needed > VMMAP_MAX_BYTES) {
-        gpud_note("vmmap stage=%s size=%zu exceeds_limit=%u", stage, needed, VMMAP_MAX_BYTES);
-        return;
-    }
-    size_t capacity = needed + needed / 4 + 4096;
-    if (capacity > VMMAP_MAX_BYTES) capacity = VMMAP_MAX_BYTES;
-    char *entries = malloc(capacity);
-    if (!entries) {
-        gpud_note("vmmap stage=%s alloc_failed bytes=%zu", stage, capacity);
-        return;
-    }
-    size_t bytes = capacity;
-    if (sysctl(mib, 4, entries, &bytes, NULL, 0)) {
-        gpud_note("vmmap stage=%s read_errno=%d capacity=%zu", stage, errno, capacity);
-        free(entries);
-        return;
-    }
-    if (bytes > capacity) {
-        gpud_note("vmmap stage=%s invalid_size=%zu capacity=%zu", stage, bytes, capacity);
-        free(entries);
-        return;
-    }
-    gpud_note("vmmap stage=%s pid=%d bytes=%zu", stage, (int)getpid(), bytes);
-    size_t offset = 0;
-    unsigned count = 0;
-    const size_t minimum = offsetof(struct kinfo_vmentry, kve_path);
-    while (offset < bytes && count < VMMAP_MAX_ENTRIES) {
-        if (bytes - offset < minimum) break;
-        const struct kinfo_vmentry *entry = (const void *)(entries + offset);
-        if (entry->kve_structsize < (int)minimum ||
-            (size_t)entry->kve_structsize > bytes - offset ||
-            entry->kve_end < entry->kve_start) break;
-        size_t path_bytes = (size_t)entry->kve_structsize - minimum;
-        if (path_bytes > sizeof(entry->kve_path)) path_bytes = sizeof(entry->kve_path);
-        if (path_bytes > 48) path_bytes = 48;
-        const int path_len = (int)strnlen(entry->kve_path, path_bytes);
-        gpud_note("vmmap stage=%s n=%u start=0x%016" PRIx64 " end=0x%016" PRIx64
-                  " prot=0x%x type=%d flags=0x%x path=%.*s", stage, count,
-                  (uint64_t)entry->kve_start, (uint64_t)entry->kve_end,
-                  (unsigned)entry->kve_protection, entry->kve_type,
-                  (unsigned)entry->kve_flags, path_len, entry->kve_path);
-        offset += entry->kve_structsize;
-        count++;
-    }
-    gpud_note("vmmap stage=%s entries=%u truncated=%u malformed=%u", stage, count,
-              offset < bytes && count == VMMAP_MAX_ENTRIES, offset < bytes && count < VMMAP_MAX_ENTRIES);
-    free(entries);
-}
-
-__attribute__((visibility("default"))) void ps5wl_gpud_vmmap_device_created(void)
-{
-    if (!atomic_exchange(&vmmap_device_reported, true))
-        gpud_vmmap_dump("after_vkCreateDevice");
-}
-#endif
 void gpud_mark_wedged(uint32_t ctx, const char *reason)
 {
     atomic_store(&wedged, true);
@@ -1155,10 +1083,6 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
         int fwd = gpud_logfwd_start(&logfwd, logfwd_emit, NULL); /* -EALREADY on a restart: the capture just stays */
         logger(VIRGL_LOG_LEVEL_INFO, fwd && fwd != -EALREADY ? "gpud log forwarding failed to start" : "gpud log forwarding of stderr on", NULL);
     }
-#endif
-#ifdef PS5WL_PS5
-    atomic_store(&vmmap_device_reported, false);
-    gpud_vmmap_dump("before_vulkan");
 #endif
     /* The stock vkr dlopens "libvulkan.so.1": load the PS5 library first so that name resolves to it. */
     if (!ps5wl_vulkan_library()) return -ENODEV;
