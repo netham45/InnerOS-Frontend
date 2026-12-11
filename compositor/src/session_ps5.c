@@ -140,6 +140,7 @@ extern void ps5wl_gpud_log_venus_backing(void) __attribute__((weak));
  * discard the tail (including unrelated snapshot output). */
 /* Guest text forwarding: rate limited, repeats collapsed, kernel-ring/journal echoes dropped (guest_log.h). */
 #include "guest_log.h"
+#include "guest_file_logs.h"
 static struct guest_log guest_text;
 static pthread_once_t guest_text_once = PTHREAD_ONCE_INIT;
 /* Test seam (weak, like ps5_safety_grace; production defines nothing): the clock of the rate-limited forwarder.  The host session test feeds hundreds of guest lines in microseconds,
@@ -1485,6 +1486,22 @@ void ps5wl_session_log_poll(void) {
 		} else {
 			wlr_log(WLR_ERROR, "guest-process: Xorg/SDDM tail unavailable ctl=%d linux_errno=%d pid=%d",
 					rc, xorg.out_linux_errno, xorg.out_pid);
+		}
+		/* Discover per-user Steam, Proton and UE logs as they appear. The
+		 * watcher only reads files and bounds both its followers and output. */
+		struct lkl_ctl_spawn_args game_logs = {
+			.size = sizeof(game_logs), .flags = LKL_SPAWN_F_CONSOLE,
+			.path = "/bin/sh", .argv_buf = guest_file_logs_argv,
+			.argv_len = sizeof(guest_file_logs_argv) - 1, .argc = 3,
+		};
+		rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &game_logs);
+		if (rc == 0 && game_logs.out_linux_errno == 0 && game_logs.out_pid > 0) {
+			guest_output_active = 1;
+			wlr_log(WLR_INFO, "guest-process: read-only Steam/game log follower pid=%d",
+					game_logs.out_pid);
+		} else {
+			wlr_log(WLR_ERROR, "guest-process: Steam/game log follower unavailable ctl=%d linux_errno=%d pid=%d",
+					rc, game_logs.out_linux_errno, game_logs.out_pid);
 		}
 #if PS5WL_PROFILE
 		if (profile_guest) {

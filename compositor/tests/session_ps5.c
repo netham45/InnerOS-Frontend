@@ -27,6 +27,7 @@
 #include "../src/backend/ps5/pad_events.h"
 #include "../src/backend/ps5/guest_clock.h"
 #include "lkl_core_abi.h"
+#include "../src/guest_file_logs.h"
 #include "lkl_bridge_abi.h"
 #include "ml_lib.h"
 #include "ps5wl_donate.h"
@@ -81,7 +82,7 @@ static void halt_seq_begin(void) {
 unsigned ps5wl_session_halt_retry_ms(void) { return halt_retry_override ? halt_retry_override : 1000; }
 
 /* ---- wlroots log stand-in ---- */
-static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls;
+static int guest_log_messages, journal_log_messages, journal_spawn_calls, xorg_spawn_calls, game_log_spawn_calls;
 static int quartet_spawn_calls, quartet_wait_calls, quartet_log_messages, quartet_status_messages, plasma_log_messages;
 static int fbdev_spawn_calls, fbdev_wait_calls, fbdev_status_messages, fbdev_sent, last_snapshot_fbdev;
 static int disk_journal_spawn_calls, disk_journal_wait_calls, last_snapshot_disk_journal;
@@ -568,6 +569,12 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			failed_units_diag_spawn_calls++;
 			a->out_pid = 46;
 			return 0;
+		} else if (strcmp(a->path, "/bin/sh") == 0 && a->argc == 3 &&
+				a->argv_len == sizeof(guest_file_logs_argv) - 1 &&
+				memcmp(a->argv_buf, guest_file_logs_argv, a->argv_len) == 0) {
+			if (core_state != LKL_STATE_RUNNING || !journal_spawn_calls || !xorg_spawn_calls)
+				return -EINVAL;
+			game_log_spawn_calls++;
 		} else if (strcmp(a->path, "/bin/sh") == 0 && a->argc == 3) {
 			static const char quartet[] = "/bin/sh\0-c\0"
 				"/usr/bin/awk 'FNR == 1 { printf \"snapshot-file %s\\n\", FILENAME } "
@@ -1093,7 +1100,7 @@ static void reset(void) {
 	force_high_fail = 0;
 	last_donor_search_start = 0;
 	donor_high_selected = donor_fallback_selected = 0;
-	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = 0;
+	guest_log_messages = journal_log_messages = journal_spawn_calls = xorg_spawn_calls = game_log_spawn_calls = 0;
 	quartet_spawn_calls = quartet_wait_calls = quartet_log_messages = quartet_status_messages = plasma_log_messages = 0;
 	disk_journal_spawn_calls = disk_journal_wait_calls = last_snapshot_disk_journal = 0;
 	disk_nullfs_selected = disk_content_matches = 0;
@@ -1633,7 +1640,7 @@ int main(void) {
 			journal_spawn_calls == 0,
 			"second sampler starts at 20 seconds and is not yet reaped");
 	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
-	CHECK(journal_spawn_calls == 1 && xorg_spawn_calls == 1 && quartet_spawn_calls == 1 &&
+	CHECK(journal_spawn_calls == 1 && xorg_spawn_calls == 1 && game_log_spawn_calls == 1 && quartet_spawn_calls == 1 &&
 			fbdev_spawn_calls == 1 && fbdev_wait_calls == 1 && fbdev_status_messages == 1 &&
 			input_spawn_calls == 1 && input_wait_calls == 1 &&
 			sampler_spawn_calls == 2 && sampler_wait_calls == 12 &&
