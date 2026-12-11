@@ -93,6 +93,10 @@ if meson.is_cross_build()
   sources += '../common/ps5log/ps5log.c'
 endif
 pf_link_args = []
+if meson.is_cross_build()
+  # RADV resolves the gpud logger from its shared object at runtime.
+  pf_link_args += '-Wl,--export-dynamic-symbol=ps5log'
+endif
 if get_option('pf_capture')
   if not meson.is_cross_build()
     error('pf_capture is PS5-only')
