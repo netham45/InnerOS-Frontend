@@ -1,0 +1,34 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: report VM map after Vulkan device creation
+
+The gpud records its process VM map before loading Vulkan and when the
+first VkDevice exists. This callback performs no AMM or PRT operation and
+does not advertise sparse residency.
+
+---
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -9,6 +9,9 @@
+ #include <fcntl.h>
+ #include <stdbool.h>
+ #include <string.h>
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++#include <dlfcn.h>
++#endif
+ 
+ #ifdef __linux__
+ #include <sys/inotify.h>
+@@ -1763,7 +1766,13 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCreateInfo,
+       device->capture_replay_arena_vas = _mesa_hash_table_u64_create(NULL);
+    }
+ 
+    *pDevice = radv_device_to_handle(device);
++#if defined(RADV_PS5) && defined(__PROSPERO__)
++   /* Read-only gpud VM census after VkDevice is live; no AMM initialization. */
++   void (*vmmap_created)(void) = dlsym(RTLD_DEFAULT, "ps5wl_gpud_vmmap_device_created");
++   if (vmmap_created)
++      vmmap_created();
++#endif
+    return VK_SUCCESS;
+ 
+ fail:

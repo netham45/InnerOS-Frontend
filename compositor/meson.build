@@ -31,6 +31,7 @@ if get_option('pf_capture')
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_thread_cpu_tick'
 endif
 if meson.is_cross_build()
+  ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5wl_gpud_vmmap_device_created'
   data_root = get_option('data_root')
   lib_dir = data_root == '/data/ps5wl' ? data_root : data_root / 'lib'
   if pulse.get_variable(pkgconfig: 'ps5wl_data_root', default_value: '/data/ps5wl') != data_root
