@@ -26,6 +26,17 @@ _Static_assert(sizeof(lock_sums) + sizeof(cmd_sums) + sizeof(nested_sums) == 3 *
                "PF aggregate tables must stay bounded");
 _Static_assert(sizeof(ring) + sizeof(lengths) == 256 * 1024 + 256 * sizeof(size_t),
                "TCP logger must not retain a full profiling window");
+static void *read_tcp(void *arg)
+{
+    const int fd = *(int *)arg;
+    char bytes[4096];
+    ssize_t n;
+    while ((n = recv(fd, bytes, sizeof(bytes), 0)) > 0)
+        if (fwrite(bytes, 1, (size_t)n, stdout) != (size_t)n)
+            return (void *)1;
+    return n < 0 ? (void *)1 : NULL;
+}
+
 int main(int argc, char **argv)
 {
     if (setenv("INNEROS_PF", "comp,venus", 1) ||
@@ -35,6 +46,20 @@ int main(int argc, char **argv)
         !ps5pf_enabled("gpud"))
         return 1;
     if (argc > 1 && !strcmp(argv[1], "--stream")) {
+        if (ps5log_init("pf-test", 0))
+            return 2;
+        struct sockaddr_in address;
+        socklen_t address_size = sizeof(address);
+        if (getsockname(listener, (struct sockaddr *)&address, &address_size))
+            return 2;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0 || connect(fd, (struct sockaddr *)&address, address_size))
+            return 2;
+        pthread_t reader;
+        if (pthread_create(&reader, NULL, read_tcp, (void *)&fd) ||
+            ps5log_wait_client(1000))
+            return 2;
         ps5pf_init("gpud");
         struct timespec begin, now, nap = { 0, 1000000 };
         clock_gettime(CLOCK_MONOTONIC, &begin);
@@ -47,7 +72,12 @@ int main(int argc, char **argv)
         } while ((now.tv_sec - begin.tv_sec) * 1000000000L +
                  now.tv_nsec - begin.tv_nsec < 2000000000L);
         ps5log_flush_wait(300);
-        return 0;
+        shutdown(fd, SHUT_RDWR);
+        void *failed = NULL;
+        pthread_join(reader, &failed);
+        close(fd);
+        fflush(stdout);
+        return failed ? 2 : 0;
     }
     puts("frontend PF footprint: PASS");
     return 0;
