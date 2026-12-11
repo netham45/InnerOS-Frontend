@@ -13,6 +13,8 @@ int main(int argc, char **argv)
       return 2;
    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
    CHECK(library);
+   bool (*init)(void) = dlsym(library, "radv_ps5_platform_init");
+   CHECK(init && init());
    bool (*alloc)(uint64_t, uint64_t, bool, struct radv_ps5_memory *) = dlsym(library, "radv_ps5_memory_alloc");
    void (*free_bo)(struct radv_ps5_memory *) = dlsym(library, "radv_ps5_memory_free");
    bool (*reserve)(uint64_t, bool, bool, uint64_t, struct radv_ps5_memory *) = dlsym(library, "radv_ps5_vrange_reserve");

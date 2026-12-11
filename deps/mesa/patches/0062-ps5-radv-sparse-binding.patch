@@ -23,7 +23,7 @@ mapping nor its backing can be submitted or recycled.
  }
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
-@@ -65,6 +65,11 @@
+@@ -65,7 +65,13 @@
     struct ps5_balloon_group *balloon;
     uint32_t balloon_count;
     uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
@@ -35,6 +35,8 @@ mapping nor its backing can be submitted or recycled.
  };
  
  /* Initialises AGC once per process (sceAgcInit). */
++__attribute__((visibility("default")))
+ bool radv_ps5_platform_init(void);
 @@ -84,5 +89,6 @@
   * without running it. */
  bool radv_ps5_platform_runs_gpu(void);
@@ -312,7 +314,7 @@ mapping nor its backing can be submitted or recycled.
  }
 --- a/src/vulkan/vulkan.sym
 +++ b/src/vulkan/vulkan.sym
-@@ -3,6 +3,13 @@
+@@ -3,6 +3,14 @@
  		vk_icdGetInstanceProcAddr;
  		vk_icdGetPhysicalDeviceProcAddr;
  		vk_icdNegotiateLoaderICDInterfaceVersion;
@@ -322,6 +324,7 @@ mapping nor its backing can be submitted or recycled.
 +		radv_ps5_vrange_bind;
 +		radv_ps5_vrange_unbind;
 +		radv_ps5_memory_alloc;
++		radv_ps5_platform_init;
 +		radv_ps5_memory_free;
  
  	local:
