@@ -11,6 +11,8 @@
 #define calloc(...) PF_capture_must_not_allocate
 #define realloc(...) PF_capture_must_not_allocate
 #define pthread_setschedparam(...) PF_capture_must_not_change_priority
+#undef SCHED_RR
+#undef SCHED_FIFO
 #define SCHED_RR PF_capture_must_not_request_realtime
 #define SCHED_FIFO PF_capture_must_not_request_realtime
 #include "../pf.c"
