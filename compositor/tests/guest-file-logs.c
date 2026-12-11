@@ -100,6 +100,7 @@ int main(void)
     if (child == 0) {
         close(pipefd[0]);
         assert(dup2(pipefd[1], STDOUT_FILENO) >= 0);
+        assert(dup2(STDOUT_FILENO, STDERR_FILENO) >= 0);
         close(pipefd[1]);
         assert(setpgid(0, 0) == 0);
         char path[1024];
@@ -110,8 +111,13 @@ int main(void)
     }
     close(pipefd[1]);
     char output[32768] = {0};
-    collect(pipefd[0], output, sizeof(output), 2);
-    assert(strstr(output, "guest-file ") && strstr(output, "fatal proton-start"));
+    collect(pipefd[0], output, sizeof(output), 6);
+    if (!strstr(output, "guest-file ") || !strstr(output, "fatal proton-start")) {
+        fprintf(stderr, "initial follower output: %s\n", output);
+        kill(-child, SIGTERM);
+        waitpid(child, NULL, 0);
+        abort();
+    }
     char file[1200];
     snprintf(file, sizeof(file), "%s/Launch.log", ue);
     append(file, "Fatal error: device initialization failed\n");
