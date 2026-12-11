@@ -425,10 +425,14 @@ and swap diagnostics identify the failed operation, target and underlying errno.
 For an InnerOS build, export `PS5WL_DATA_ROOT=/data/inneros/native` before
 building the compositor, Mesa, GPU server, and PulseAudio. Mesa and the native
 loader use `<root>/lib` under that root; the foreground launcher passes the
-same library directory as `LD_LIBRARY_PATH`. The default `/data/ps5wl` retains
-its flat library layout. The data root contains `autostart.txt`, legacy
-`script-input.sock`, `cache` and PulseAudio's persistent `pulse` state;
-diagnostic logs, including fatal records, go to the PC's TCP collector instead.
+same library directory as `LD_LIBRARY_PATH`. CI packages the Meson-installed
+compositor, whose RUNPATH contains only this absolute library directory (not
+Meson's build-tree `$ORIGIN`). After Vulkan initialization the compositor logs
+each loaded module's path, base and ELF build ID over the network. The default
+`/data/ps5wl` retains its flat library layout. The data root contains
+`autostart.txt`, legacy `script-input.sock`, `cache` and PulseAudio's persistent
+`pulse` state; diagnostic logs, including fatal records, go to the PC's TCP
+collector instead.
 
 Tests (host): `meson test` (keyroute, quitprompt, session), `compositor/tests/session_ps5.sh` (the real PS5 path: session.c + session_ps5.c + the donation library + the BOOT recipe against fakes of the loader library, direct memory and the core; with and without donation; stages sources from the lkl-kernel tree, `LKL_TREE`/`ML_LIB_DIR`) and `compositor/tests/quit-session.sh` (headless compositor, keys
 typed through a virtual keyboard, SIGTERM escalation, SIGUSR1 and unsolicited guest poweroff).

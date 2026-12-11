@@ -14,6 +14,7 @@ deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: stati
 pulse = dependency('ps5wl-pulse', static: true)
 kernel_copy_link_args = []
 ps5wl_only_link_args = []   # args for the ps5wl executable alone
+ps5_install_rpath = ''
 includes = []
 if get_option('mesa_cache_stats') and not meson.is_cross_build()
   error('-Dmesa_cache_stats=true is PS5-only')
@@ -39,6 +40,7 @@ if meson.is_cross_build()
     error('The PulseAudio archive uses a different PS5WL_DATA_ROOT; rebuild it first')
   endif
   ps5_runpath = '-Wl,-rpath,' + lib_dir
+  ps5_install_rpath = lib_dir
   add_project_arguments('-DPS5WL_DATA_ROOT="' + data_root + '"', language: 'c')
   if get_option('videoout_only') and get_option('console_test_seconds') == 0
     error('videoout_only requires a nonzero console_test_seconds safety deadline')
@@ -200,7 +202,9 @@ if not meson.is_cross_build()
 endif
 executable('ps5wl', sources, include_directories: includes,
   dependencies: deps + [pulse],
-  link_args: kernel_copy_link_args + ps5wl_only_link_args, install: true)
+  link_args: kernel_copy_link_args + ps5wl_only_link_args,
+  install_rpath: ps5_install_rpath,
+  install: true)
 if meson.is_cross_build() and get_option('session')
   # E3: 2D zero-copy GPU-access oracle (resident core fixture, no guest).
   zc2d_loader = get_option('loader_src_dir')

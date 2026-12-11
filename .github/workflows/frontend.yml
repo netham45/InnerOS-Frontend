@@ -83,6 +83,10 @@ jobs:
             PS5WL_CORE_ABI_SEAL="$PWD/abi-seal.json" "$GITHUB_WORKSPACE/compositor/build.sh" ps5
           # The standalone target is not part of the compositor's default build.
           "$GITHUB_WORKSPACE/env/run" meson compile -C "$GITHUB_WORKSPACE/build/ps5/compositor-session" videoout-zc-probe.elf
+          # Meson's build-tree RUNPATH includes $ORIGIN for the local SceMouse
+          # import stub. Install to remove it before packaging the BigApp ELF.
+          "$GITHUB_WORKSPACE/env/run" meson install -C "$GITHUB_WORKSPACE/build/ps5/compositor-session" \
+            --destdir "$GITHUB_WORKSPACE/build/ps5/install-session"
       - name: Stage frontend artifacts and receipts
         env:
           CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
@@ -101,11 +105,12 @@ jobs:
 
           core = Path('build/core-release')
           session = Path('build/ps5/compositor-session')
+          installed = Path('build/ps5/install-session/usr/local/bin/ps5wl')
           libs = Path('build/ps5/sysroot/lib')
           output = Path(os.environ['RUNNER_TEMP']) / 'frontend-release'
           output.mkdir()
           artifacts = {
-              'ps5wl-compositor.elf': session / 'ps5wl',
+              'ps5wl-compositor.elf': installed,
               'videoout-zc-probe.elf': session / 'videoout-zc-probe.elf',
               **{name: libs / name for name in (
                   'libvulkan.so.1', 'libgallium-26.2.0.so', 'libEGL.so.1', 'libGL.so.1')},
@@ -117,6 +122,11 @@ jobs:
           for name, source in artifacts.items():
               path = output / name
               shutil.copyfile(source, path)  # Resolve Mesa's SONAME symlinks.
+              if name in ('ps5wl-compositor.elf', 'libgallium-26.2.0.so',
+                          'libvulkan.so.1', 'libEGL.so.1', 'libGL.so.1'):
+                  dynamic = subprocess.check_output(['readelf', '-d', str(path)], text=True)
+                  if '$ORIGIN' in dynamic or '/data/inneros/native/lib' not in dynamic:
+                      raise RuntimeError(f'{name}: shipped native DSO search must use only /data/inneros/native/lib')
               files.append({'name': name, 'size': path.stat().st_size})
           # The session's BOOT recipe parser is compiled from the sealed core's
           # ps5/app/ps5wl_boot_core.c, so advertise striped disks only when that

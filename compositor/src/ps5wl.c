@@ -63,6 +63,8 @@
 #include "ps5_loop.h"
 #endif
 #ifdef PS5WL_PS5
+#include <elf.h>
+#include <link.h>
 #include "backend/ps5/ps5.h"
 #include "backend/ps5/guest_clock.h"
 #include "backend/ps5/zc_scanout.h"
@@ -2460,6 +2462,48 @@ refuse:
 #include "backend/ps5/native_cpu.h"
 #endif
 
+#ifdef PS5WL_PS5
+static int log_loaded_module(struct dl_phdr_info *info, size_t info_size, void *context) {
+    (void)info_size;
+    unsigned *count = context;
+    if (*count >= 128) return 1;
+    ++*count;
+    char build_id[65] = "unknown";
+    for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_NOTE || !ph->p_memsz || ph->p_memsz > 1048576) continue;
+        const unsigned char *cursor = (const void *)(uintptr_t)(info->dlpi_addr + ph->p_vaddr);
+        size_t left = ph->p_memsz;
+        while (left >= sizeof(ElfW(Nhdr))) {
+            ElfW(Nhdr) header;
+            memcpy(&header,cursor,sizeof(header));
+            size_t name = ((size_t)header.n_namesz+3) & ~(size_t)3;
+            size_t data = ((size_t)header.n_descsz+3) & ~(size_t)3;
+            if (name > left-sizeof(header) || data > left-sizeof(header)-name) break;
+            const unsigned char *label = cursor+sizeof(header);
+            const unsigned char *digest = label+name;
+            if (header.n_type == NT_GNU_BUILD_ID && header.n_namesz == 4 &&
+                    !memcmp(label,"GNU",4) && header.n_descsz && header.n_descsz <= 32) {
+                static const char hex[]="0123456789abcdef";
+                for (size_t j=0;j<header.n_descsz;++j) {
+                    build_id[2*j]=hex[digest[j]>>4];
+                    build_id[2*j+1]=hex[digest[j]&15];
+                }
+                build_id[header.n_descsz*2]=0;
+                break;
+            }
+            size_t step=sizeof(header)+name+data;
+            cursor+=step;
+            left-=step;
+        }
+        if (strcmp(build_id,"unknown")) break;
+    }
+    ps5log("loaded module base=%p build_id=%s path=%.700s",
+            (void *)(uintptr_t)info->dlpi_addr,build_id,
+            info->dlpi_name && info->dlpi_name[0] ? info->dlpi_name : "(main executable)");
+    return 0;
+}
+#endif
 static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
@@ -2750,6 +2794,11 @@ static int compositor_main(int argc, char *argv[]) {
 #endif
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
 	if (gpu_renderer) ps5_fault_modules(ps5wl_vulkan_library());
+#endif
+#ifdef PS5WL_PS5
+    unsigned loaded_modules=0;
+    int module_rc=dl_iterate_phdr(log_loaded_module,&loaded_modules);
+    ps5log("loaded module inventory count=%u rc=%d",loaded_modules,module_rc);
 #endif
 
 #if defined(PS5WL_PS5) && PS5WL_PF
