@@ -18,11 +18,7 @@
 #include <unistd.h>
 #include <stdatomic.h>
 
-#if defined(PS5WL_PF) && PS5WL_PF
-#define RING_LINES 16384 /* Retain a complete simultaneous profiling window. */
-#else
 #define RING_LINES 256
-#endif
 #define LINE_BYTES 1024
 #define MAX_CLIENTS 16
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "fatal logger requires lock-free fd slots");
@@ -293,6 +289,57 @@ void ps5log(const char *fmt, ...) {
     fflush(stderr);
 #endif
     pthread_mutex_unlock(&lock);
+}
+/* Profiling is never allowed to turn a slow TCP subscriber into a large
+ * native backlog. Reserve a few slots for the window's clock/drop metadata. */
+int ps5log_pf(const char *fmt, ...) {
+    char message[256];
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= sizeof(message))
+        return 0;
+    pthread_mutex_lock(&lock);
+    unsigned clients = 0;
+    if (active_clients)
+        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+            struct client *client = &active_clients[i];
+            if (client->fd < 0)
+                continue;
+            ++clients;
+            if (next_line - client->next >= RING_LINES - 4) {
+                pthread_mutex_unlock(&lock);
+                return 0;
+            }
+        }
+#ifdef PS5WL_PS5
+    if (!clients) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+#else
+    (void)clients;
+#endif
+    size_t slot = next_line % RING_LINES;
+    int prefix = snprintf(ring[slot], LINE_BYTES, "[%" PRIu64 " ms] %s: ",
+                          monotonic_ms(), log_name);
+    size_t length = (size_t)prefix + (size_t)n + 1;
+    if (length >= LINE_BYTES) {
+        pthread_mutex_unlock(&lock);
+        return 0;
+    }
+    memcpy(ring[slot] + prefix, message, (size_t)n);
+    ring[slot][length - 1] = '\n';
+    ring[slot][length] = '\0';
+    lengths[slot] = length;
+    ++next_line;
+#ifndef PS5WL_PS5
+    fwrite(ring[slot], 1, length, stderr);
+    fflush(stderr);
+#endif
+    pthread_mutex_unlock(&lock);
+    return 1;
 }
 
 void ps5log_flush_wait(int ms) {

@@ -73,7 +73,7 @@ runs:
             cap=150000000
             ;;
           ps5-ci)
-            pf_capture=${PS5WL_PF:-0}
+            pf_capture=${PS5WL_PF:-1}
             [[ "$pf_capture" == 0 || "$pf_capture" == 1 ]]
             echo "PS5WL_PF=$pf_capture" >> "$GITHUB_ENV"
             recipe=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$PS5_RECIPE" "$PS5WL_DATA_ROOT" "$PS5WL_GPU_TIMELINE" "$pf_capture" | sha256sum | cut -d' ' -f1)

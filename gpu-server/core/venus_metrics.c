@@ -92,6 +92,10 @@ static unsigned opcode_every;
 
 void venus_profile_start(void)
 {
+#if PS5WL_PF
+    if (!ps5pf_enabled("venus"))
+        return;
+#endif
     unsigned every = 0, pc = 0, context = 0;
 #ifdef PS5WL_PS5
     FILE *f = fopen("/data/inneros/venus-profile", "r");

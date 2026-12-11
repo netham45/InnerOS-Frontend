@@ -1,0 +1,30 @@
+/* Compile this TU with -DPS5WL_PF=1. Keep assertions against real objects. */
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <sched.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include "../ps5log.c"
+
+/* PF capture must not allocate native record banks or request realtime policy. */
+#define malloc(...) PF_capture_must_not_allocate
+#define calloc(...) PF_capture_must_not_allocate
+#define realloc(...) PF_capture_must_not_allocate
+#define pthread_setschedparam(...) PF_capture_must_not_change_priority
+#define SCHED_RR PF_capture_must_not_request_realtime
+#define SCHED_FIFO PF_capture_must_not_request_realtime
+#include "../pf.c"
+
+_Static_assert(PF_RING_SIZE == 256 && sizeof(struct pf_slot) == 56,
+               "PF record queue must stay in KiB");
+_Static_assert(sizeof(streams) <= 2 * (256 * 56 + 0x1500 * 4 + sizeof(uint64_t) * 2 + sizeof(uint32_t) + 8),
+               "PF streams grew beyond the fixed ring and drop counters");
+_Static_assert(sizeof(lock_sums) + sizeof(cmd_sums) + sizeof(nested_sums) == 3 * 256 * 40,
+               "PF aggregate tables must stay bounded");
+_Static_assert(sizeof(ring) + sizeof(lengths) == 256 * 1024 + 256 * sizeof(size_t),
+               "TCP logger must not retain a full profiling window");
+int main(void)
+{
+    puts("frontend PF footprint: PASS");
+    return 0;
+}

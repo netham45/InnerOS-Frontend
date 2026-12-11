@@ -26,6 +26,8 @@ extern "C" {
 /* Register either or both layers at startup, before installing library sinks.
  * In a combined payload, ps5pf_rec routes comp kinds to the comp stream. */
 void ps5pf_init(const char *layer);
+/* INNEROS_PF comma-separated subsystem names; unset enables all pf sources. */
+int ps5pf_enabled(const char *name);
 uint64_t ps5pf_now_ns(void);
 uint64_t ps5pf_ns_from_tsc(uint64_t tsc);
 /* Test a monotonic stamp against the retained window, including cold drain. */
@@ -61,6 +63,7 @@ static inline int ps5pf_on(uint64_t t)
 }
 #else
 static inline void ps5pf_init(const char *layer) { (void)layer; }
+static inline int ps5pf_enabled(const char *name) { (void)name; return 0; }
 static inline uint64_t ps5pf_now_ns(void) { return 0; }
 static inline uint64_t ps5pf_ns_from_tsc(uint64_t tsc) { (void)tsc; return 0; }
 static inline int ps5pf_sample_contains(uint64_t ns) { (void)ns; return 0; }

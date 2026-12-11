@@ -62,6 +62,18 @@ and separate host/PS5 dependency snapshots in
 authenticated apt package selection. The PS5 snapshot is taken before Core
 selection; the workflow still builds the compositor against the selected
 Core and checks its seal and receipts before publishing the snapshot.
+Profiling release builds default to `PS5WL_PF=1`; `PS5WL_PF=0` excludes
+profiling at compile time. At runtime the launcher passes `INNEROS_PF` as a
+comma-separated list of enabled sources. Unset means all enabled; an empty
+string means all disabled. Frontend sources are `comp` (compositor records),
+`gpud` (server and virgl records), `radv` (GPU timestamps), `venus` (Venus
+lane and optional PC sampling), and `hcpu` (per-thread CPU samples). These map
+to launcher settings `profiling.<name>` (true by default). Core sources
+`core_rec`, `core_prof`, and `core_coord` use the same settings. Records are
+streamed over the existing TCP log connection through fixed queues, not kept
+in full-window banks; overflowing queues or stalled subscribers lose records
+with per-kind drop counters in each window header.
+
 
 ### Development on PS5
 
