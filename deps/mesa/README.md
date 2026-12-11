@@ -181,6 +181,36 @@ swapchain availability on the PS5, not proof that a real console frame presents.
 Hardware and host acceptance results belong in `clients/vkcube/README.md`;
 none are implied by this design description.
 
+## PS5 sparse residency and guest-side proof
+
+`0062` orders AGC submissions, `0063` maps sparse virtual ranges through
+libSceAmpr's AMM/PRT path, and `0064` gates strict residency on that path.
+The host-model test in `gpu-server/probes/prt-sparse-proof-host.c` checks
+default-off behavior, error handling, and rejected false-positive results;
+it cannot establish GPU page-table correctness. The separate production
+enablement change must be tested on the actual device before relying on it.
+
+Stage `prt-sparse-proof.c`, `prt-sparse-proof-check.h`, and
+`prt-sparse-proof-spv.h` together under `/tmp/bl4-prt` in the Linux guest.
+With the guest's Vulkan headers installed, use its ordinary Vulkan loader
+and Venus device, not a PS5 host-side executable:
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -I/tmp/bl4-prt \
+  /tmp/bl4-prt/prt-sparse-proof.c -ldl -o /tmp/bl4-prt/prt-sparse-proof
+timeout 20 /tmp/bl4-prt/prt-sparse-proof
+```
+
+The proof reports an unbound tile's zero read/nonresident code, a dropped
+unbound store, and two bound-tile GPU write/read round trips. Follow it with
+the guest dEQP-VK `sparse_resources.*` image/buffer cases and the
+vkd3d-proton sparse-resource cases under the same Venus ICD, then query
+D3D12 feature level 12_0 and run BL4. A fence timeout is **not** isolation
+from a GPU page fault: a wrong AMM command or GPU-VA overlap can hang the
+whole console. AMM availability and VA-overlap checks fail closed before
+mapping, but cannot prove that the GPU consumes those page-table entries
+correctly. Stop on any failure; do not substitute a different Vulkan ICD.
+
 ## PS5 occlusion query regression
 
 The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses

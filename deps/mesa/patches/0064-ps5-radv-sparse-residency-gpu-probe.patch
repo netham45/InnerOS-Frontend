@@ -1,0 +1,563 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: radv sparse residency gpu probe
+
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -69,6 +69,7 @@
+    cnd_t submit_jobs_ready, submit_jobs_space;
+    thrd_t submit_thread;
+    struct radv_ps5_submit_job submit_jobs[RADV_PS5_SUBMIT_JOBS];
++   bool submit_jobs_stop;
+    unsigned submit_jobs_first, submit_jobs_count;
+ 
+    /* The marker the completion packets write, in its own buffer. */
+@@ -233,6 +234,8 @@
+ /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
+  * clock); false on timeout. */
+ bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
++/* Reap completed BOs only from callers holding neither queue lock. */
++void radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue);
+ /* Transfers ownership of an unreferenced BO to the process queue. */
+ void radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo);
+ /* Poll and release completed BOs; optionally wait for the last submission. */
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -38,6 +38,11 @@
+ static struct radv_ps5_queue radv_ps5_queue_storage;
+ static struct radv_ps5_queue *radv_ps5_queue_instance;
+ static once_flag radv_ps5_queue_once = ONCE_FLAG_INIT;
++/* Serializes last-device shutdown against first-device worker restart. */
++static simple_mtx_t radv_ps5_lifecycle_lock = SIMPLE_MTX_INITIALIZER;
++#if !defined(__PROSPERO__)
++static unsigned radv_ps5_host_worker_alive;
++#endif
+ 
+ /* The live queues, for ps5wl_radv_gpu_retire_state(): read from another thread (the GPU server's watchdog) without the submit lock, which a
+  * submission holds across waits. A queue is registered once it is complete; the process's queue lives as long as the process, so there is no
+@@ -67,10 +72,17 @@
+ radv_ps5_submit_worker(void *opaque)
+ {
+    struct radv_ps5_queue *queue = opaque;
++#if !defined(__PROSPERO__)
++   __atomic_store_n(&radv_ps5_host_worker_alive, 1, __ATOMIC_RELEASE);
++#endif
+    for (;;) {
+       mtx_lock(&queue->submit_jobs_lock);
+-      while (!queue->submit_jobs_count)
++      while (!queue->submit_jobs_count && !queue->submit_jobs_stop)
+          cnd_wait(&queue->submit_jobs_ready, &queue->submit_jobs_lock);
++      if (!queue->submit_jobs_count) {
++         mtx_unlock(&queue->submit_jobs_lock);
++         break;
++      }
+       struct radv_ps5_submit_job job = queue->submit_jobs[queue->submit_jobs_first];
+       queue->submit_jobs_first = (queue->submit_jobs_first + 1) % RADV_PS5_SUBMIT_JOBS;
+       queue->submit_jobs_count--;
+@@ -97,6 +109,9 @@
+       }
+       util_dynarray_fini(&job.starts);
+    }
++#if !defined(__PROSPERO__)
++   __atomic_store_n(&radv_ps5_host_worker_alive, 0, __ATOMIC_RELEASE);
++#endif
+    return 0;
+ }
+ 
+@@ -109,9 +124,10 @@
+                        )
+ {
+    mtx_lock(&queue->submit_jobs_lock);
+-   while (queue->submit_jobs_count == RADV_PS5_SUBMIT_JOBS && !__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
++   while (queue->submit_jobs_count == RADV_PS5_SUBMIT_JOBS &&
++          !queue->submit_jobs_stop && !__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
+       cnd_wait(&queue->submit_jobs_space, &queue->submit_jobs_lock);
+-   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
++   if (queue->submit_jobs_stop || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
+       mtx_unlock(&queue->submit_jobs_lock);
+       return false;
+    }
+@@ -132,6 +148,13 @@
+ 
+ #if !defined(__PROSPERO__)
+ /* Model-only state for deterministic ordering and lost-queue tests. */
++__attribute__((visibility("default"))) unsigned ps5wl_host_submit_worker_alive(void);
++unsigned
++ps5wl_host_submit_worker_alive(void)
++{
++   return __atomic_load_n(&radv_ps5_host_worker_alive, __ATOMIC_ACQUIRE);
++}
++
+ __attribute__((visibility("default"))) unsigned ps5wl_host_submit_pending(void);
+ unsigned
+ ps5wl_host_submit_pending(void)
+@@ -189,21 +212,6 @@
+    mtx_init(&queue->submit_jobs_lock, mtx_plain);
+    cnd_init(&queue->submit_jobs_ready);
+    cnd_init(&queue->submit_jobs_space);
+-   if (thrd_create(&queue->submit_thread, radv_ps5_submit_worker, queue) != thrd_success) {
+-      fprintf(stderr, "radv/ps5: no submission worker; no device\n");
+-      cnd_destroy(&queue->submit_jobs_space);
+-      cnd_destroy(&queue->submit_jobs_ready);
+-      mtx_destroy(&queue->submit_jobs_lock);
+-      cnd_destroy(&queue->sync_cond);
+-      mtx_destroy(&queue->sync_lock);
+-      simple_mtx_destroy(&queue->submit_lock);
+-      simple_mtx_destroy(&queue->balloon_retire_lock);
+-      simple_mtx_destroy(&queue->deferred_lock);
+-      radv_ps5_memory_free(&queue->marker_memory);
+-      radv_ps5_memory_free(&queue->ring);
+-      return;
+-   }
+-   thrd_detach(queue->submit_thread);
+    radv_ps5_queue_register(queue);
+    radv_ps5_queue_instance = queue;
+ }
+@@ -213,6 +221,32 @@
+ {
+    call_once(&radv_ps5_queue_once, radv_ps5_queue_create);
+    return radv_ps5_queue_instance;
++}
++
++/* lifecycle_lock protects this transition, including join against restart.
++ * The worker drains queued kicks even when stop was requested; on device loss
++ * it discards their offsets, never touching the claimed ring or deferred BOs. */
++static bool
++radv_ps5_queue_start_worker(struct radv_ps5_queue *queue)
++{
++   mtx_lock(&queue->submit_jobs_lock);
++   queue->submit_jobs_stop = false;
++   mtx_unlock(&queue->submit_jobs_lock);
++   if (thrd_create(&queue->submit_thread, radv_ps5_submit_worker, queue) == thrd_success)
++      return true;
++   fprintf(stderr, "radv/ps5: no submission worker; no device\n");
++   return false;
++}
++
++static void
++radv_ps5_queue_stop_worker(struct radv_ps5_queue *queue)
++{
++   mtx_lock(&queue->submit_jobs_lock);
++   queue->submit_jobs_stop = true;
++   cnd_broadcast(&queue->submit_jobs_ready);
++   cnd_broadcast(&queue->submit_jobs_space);
++   mtx_unlock(&queue->submit_jobs_lock);
++   thrd_join(queue->submit_thread, NULL);
+ }
+ void
+ radv_ps5_queue_mark_lost(struct radv_ps5_queue *queue)
+@@ -234,11 +268,13 @@
+ #define RADV_PS5_DEFERRED_MAX 256
+ #define RADV_PS5_DEFERRED_MAX_BYTES (UINT64_C(256) << 20)
+ 
++static void radv_ps5_queue_reap_balloon(struct radv_ps5_queue *queue);
++
+ /* Only unlocked callers reap BOs. Poll and wait_seq can run under submit_lock,
+  * so they only observe the marker. Detach the completed prefix under
+  * deferred_lock, then perform the potentially slow OS releases without either
+  * lock held. */
+-static void
++void
+ radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue)
+ {
+    const uint64_t completed = radv_ps5_queue_poll(queue);
+@@ -260,16 +296,66 @@
+    simple_mtx_unlock(&queue->deferred_lock);
+    for (struct radv_ps5_bo *bo = first; last && bo;) {
+       struct radv_ps5_bo *next = bo->retire_next;
+-      /* A queue lost while the prefix was detached must retain the rest. */
++      /* A lost queue keeps the detached tail resident. */
+       if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
+          break;
+-      if (bo->retire_sparse)
++      if (bo->memory.balloon) {
++         simple_mtx_lock(&queue->deferred_lock);
++         bo->balloon_retry.next = queue->balloon_pending;
++         queue->balloon_pending = &bo->balloon_retry;
++         simple_mtx_unlock(&queue->deferred_lock);
++      } else if (bo->retire_sparse) {
+          radv_ps5_vrange_release(&bo->memory);
+-      else
++         free(bo);
++      } else {
+          radv_ps5_memory_free(&bo->memory);
+-      free(bo);
++         free(bo);
++      }
+       bo = next;
+    }
++   radv_ps5_queue_reap_balloon(queue);
++}
++
++static bool
++radv_ps5_retire_balloon_node(struct ps5_balloon_retry_node *node, UNUSED void *opaque)
++{
++   struct radv_ps5_bo *bo = (struct radv_ps5_bo *)((char *)node - offsetof(struct radv_ps5_bo, balloon_retry));
++   if (!radv_ps5_balloon_retire(&bo->memory))
++      return false;
++   free(bo);
++   return true;
++}
++
++/* Only unlocked BO reapers enter here; queue_poll()/wait_seq() may hold
++ * submit_lock but never execute SDK unmap or core PUT. A refusal stays on
++ * a separate retry list and cannot jam the ordinary BO deferred-free cap. */
++static void
++radv_ps5_queue_reap_balloon(struct radv_ps5_queue *queue)
++{
++   simple_mtx_lock(&queue->balloon_retire_lock);
++   simple_mtx_lock(&queue->deferred_lock);
++   struct ps5_balloon_retry_node *nodes = queue->balloon_pending;
++   queue->balloon_pending = NULL;
++   simple_mtx_unlock(&queue->deferred_lock);
++   struct ps5_balloon_retry_node *failed = ps5_balloon_retry_visit(nodes, radv_ps5_retire_balloon_node, NULL);
++   if (failed) {
++      struct ps5_balloon_retry_node *tail = failed;
++      while (tail->next)
++         tail = tail->next;
++      simple_mtx_lock(&queue->deferred_lock);
++      tail->next = queue->balloon_pending;
++      queue->balloon_pending = failed;
++      simple_mtx_unlock(&queue->deferred_lock);
++   }
++   simple_mtx_unlock(&queue->balloon_retire_lock);
++}
++
++__attribute__((visibility("default"))) void
++ps5wl_radv_balloon_reap(void)
++{
++   struct radv_ps5_queue *queue = radv_ps5_queue_get();
++   if (queue)
++      radv_ps5_queue_reap_bos(queue);
+ }
+ 
+ void
+@@ -664,7 +750,7 @@
+     * alongside it, which Vulkan allows. AGC's asynchronous compute queues
+     * would run it alongside; they are not used yet. */
+    info->num_compute_queues_on_gfx = 4;
+-   info->has_sparse_prt = false;
++   info->has_sparse_prt = radv_ps5_prt_requested() && radv_ps5_prt_supported();
+    info->has_sparse_cpu_binds = true;
+    info->max_sparse_va_bytes = radv_ps5_vrange_space_bytes();
+    /* A captured buffer can be placed at its address again
+@@ -814,6 +900,7 @@
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
++   simple_mtx_lock(&radv_ps5_lifecycle_lock);
+    simple_mtx_lock(&queue->submit_lock);
+    /* No cached AGC TF pointer may survive this device generation. */
+    queue->tess_factor_ring_va = 0;
+@@ -821,8 +908,11 @@
+    radv_ps5_queue_retire(queue);
+    const bool last_device = --queue->device_refs == 0;
+    simple_mtx_unlock(&queue->submit_lock);
+-   if (last_device)
++   if (last_device) {
++      radv_ps5_queue_stop_worker(queue);
+       radv_ps5_queue_drain(queue, true);
++   }
++   simple_mtx_unlock(&radv_ps5_lifecycle_lock);
+    simple_mtx_lock(&radv_ps5_devices_lock);
+    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
+       if (radv_ps5_devices[i] == (struct radv_ps5_winsys *)rws)
+@@ -913,9 +1003,14 @@
+    ws->debug_flags = debug_flags;
+    ws->perftest_flags = perftest_flags;
+    ws->queue = queue;
+-   simple_mtx_lock(&queue->submit_lock);
++   simple_mtx_lock(&radv_ps5_lifecycle_lock);
++   if (!queue->device_refs && !radv_ps5_queue_start_worker(queue)) {
++      simple_mtx_unlock(&radv_ps5_lifecycle_lock);
++      free(ws);
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
+    queue->device_refs++;
+-   simple_mtx_unlock(&queue->submit_lock);
++   simple_mtx_unlock(&radv_ps5_lifecycle_lock);
+ #if defined(__PROSPERO__) && PS5WL_PF
+    radv_ps5_pf_init_queue(queue);
+ #endif
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -97,10 +97,12 @@
+  * without running it. */
+ bool radv_ps5_platform_runs_gpu(void);
+ 
++__attribute__((visibility("default")))
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+ bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter,
+                               struct radv_ps5_memory *out);
++__attribute__((visibility("default")))
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);
+ /* Called by the marker-gated deferred-free reaper only. False retains the BO
+  * and its GET tokens so a failed SDK unmap/PUT cannot recycle guest frames. */
+@@ -139,10 +141,16 @@
+  * are not mapped to a writable shared zero page. */
+ /* Placed for capture and replay as radv_ps5_memory_alloc_replayable places
+  * buffers when replayable or replay_va is set. */
++/* The host model exports these six calls for the isolated proof test.
++ * vulkan_ps5.sym still hides them from the console DSO. */
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+                              struct radv_ps5_memory *out);
++__attribute__((visibility("default")))
+ void radv_ps5_vrange_release(struct radv_ps5_memory *range);
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
++__attribute__((visibility("default")))
+ bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
+ uint64_t radv_ps5_vrange_space_bytes(void);
+ /* AMM command recording and VA reservation are available. A separate GPU
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -604,6 +604,12 @@
+       if (taken)
+          p_atomic_add(&radv_ps5_balloon_bytes, -(int64_t)PS5_BALLOON_GROUP_BYTES);
+    }
++   if (memory->balloon_reserved_from < memory->bytes) {
++      if (sceKernelMunmap((uint8_t *)memory->cpu + memory->balloon_reserved_from,
++                          memory->bytes - memory->balloon_reserved_from) != 0)
++         return false;
++      memory->balloon_reserved_from = memory->bytes;
++   }
+    free(memory->balloon);
+    memory->balloon = NULL;
+    /* All mappings are gone and every epoch was accepted by the core. */
+@@ -619,23 +625,38 @@
+    struct radv_ps5_memory memory;
+ };
+ static simple_mtx_t radv_ps5_balloon_orphan_lock = SIMPLE_MTX_INITIALIZER;
++static simple_mtx_t radv_ps5_balloon_orphan_reap_lock = SIMPLE_MTX_INITIALIZER;
+ static struct radv_ps5_balloon_orphan *radv_ps5_balloon_orphans;
+ 
+ static void
+ radv_ps5_balloon_reap_orphans(void)
+ {
++   simple_mtx_lock(&radv_ps5_balloon_orphan_reap_lock);
+    simple_mtx_lock(&radv_ps5_balloon_orphan_lock);
+-   struct radv_ps5_balloon_orphan **link = &radv_ps5_balloon_orphans;
+-   while (*link) {
+-      struct radv_ps5_balloon_orphan *orphan = *link;
++   struct radv_ps5_balloon_orphan *nodes = radv_ps5_balloon_orphans;
++   radv_ps5_balloon_orphans = NULL;
++   simple_mtx_unlock(&radv_ps5_balloon_orphan_lock);
++   struct radv_ps5_balloon_orphan *failed = NULL;
++   while (nodes) {
++      struct radv_ps5_balloon_orphan *orphan = nodes;
++      nodes = nodes->next;
+       if (radv_ps5_balloon_retire(&orphan->memory)) {
+-         *link = orphan->next;
+          free(orphan);
+       } else {
+-         link = &orphan->next;
++         orphan->next = failed;
++         failed = orphan;
+       }
+    }
+-   simple_mtx_unlock(&radv_ps5_balloon_orphan_lock);
++   if (failed) {
++      struct radv_ps5_balloon_orphan *tail = failed;
++      while (tail->next)
++         tail = tail->next;
++      simple_mtx_lock(&radv_ps5_balloon_orphan_lock);
++      tail->next = radv_ps5_balloon_orphans;
++      radv_ps5_balloon_orphans = failed;
++      simple_mtx_unlock(&radv_ps5_balloon_orphan_lock);
++   }
++   simple_mtx_unlock(&radv_ps5_balloon_orphan_reap_lock);
+ }
+ 
+ __attribute__((visibility("default"))) void ps5wl_radv_balloon_reap_orphans(void) { radv_ps5_balloon_reap_orphans(); }
+@@ -646,12 +667,16 @@
+ static bool
+ radv_ps5_balloon_alloc(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
+ {
++   /* BO size is only 16 KiB aligned; reserve/map every complete lent group,
++    * including the final group containing a short BO suffix. */
++   const uint64_t groups_needed = ps5_balloon_group_count(bytes);
+    if (!RADV_PS5_BALLOON_GPU_PROVEN || !radv_ps5_balloon_ctl ||
+-       bytes / PS5_BALLOON_GROUP_BYTES > UINT32_MAX)
++       groups_needed > UINT32_MAX)
+       return false;
+    radv_ps5_balloon_reap_orphans();
+-   const uint32_t count = (uint32_t)(bytes / PS5_BALLOON_GROUP_BYTES);
+-   const uint32_t granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
++   const uint32_t count = (uint32_t)groups_needed;
++   const uint64_t mapped_bytes = groups_needed * PS5_BALLOON_GROUP_BYTES;
++   const uint32_t granules = (uint32_t)DIV_ROUND_UP(mapped_bytes, RADV_PS5_LARGE_BYTES);
+    struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_QUERY};
+    if (radv_ps5_balloon_call(&a))
+       return false;
+@@ -679,12 +704,24 @@
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       return false;
+    }
+-   *out = (struct radv_ps5_memory){.cpu = (uint8_t *)(uintptr_t)base, .bytes = bytes,
++   void *va = (void *)(uintptr_t)base;
++   if (sceKernelReserveVirtualRange(&va, mapped_bytes, PS5_KERNEL_MAP_FIXED, alignment) != 0 ||
++       va != (void *)(uintptr_t)base) {
++      if (va != (void *)(uintptr_t)base)
++         sceKernelMunmap(va, mapped_bytes);
++      free(orphan);
++      free(groups);
++      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){.cpu = va, .bytes = mapped_bytes,
+       .physical = -1, .granule = granule, .granules = granules,
+-      .balloon = groups, .balloon_count = count};
++      .balloon = groups, .balloon_count = count, .balloon_reserved_from = mapped_bytes};
+    for (uint32_t i = 0; i < count; i++) {
+       const int rc = ps5_balloon_take_map(&radv_ps5_balloon_ops, &groups[i],
+                                          out->cpu + (uint64_t)i * PS5_BALLOON_GROUP_BYTES);
++      if (rc)
++         out->balloon_reserved_from = (uint64_t)i * PS5_BALLOON_GROUP_BYTES;
+       if (groups[i].taken)
+          p_atomic_add(&radv_ps5_balloon_bytes, PS5_BALLOON_GROUP_BYTES);
+       if (rc) {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -207,6 +207,8 @@
+       }
+       if (any ? ready > 0 || wait_count == 0 : ready == wait_count) {
+          mtx_unlock(&queue->sync_lock);
++         /* A completed Vulkan wait is an unlocked opportunity to release BOs. */
++         radv_ps5_queue_reap_bos(queue);
+          return VK_SUCCESS;
+       }
+       const uint64_t now = os_time_get_nano();
+--- a/src/amd/vulkan/winsys/ps5/tests/radv_submit_worker.c
++++ b/src/amd/vulkan/winsys/ps5/tests/radv_submit_worker.c
+@@ -1,6 +1,7 @@
+ /* Host-model benchmark and ordered/retirement/loss regression for the
+  * physical AGC submit worker. --benchmark-only also runs on the old ICD. */
+ #define _POSIX_C_SOURCE 200809L
++#include <dirent.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdbool.h>
+@@ -60,9 +61,26 @@
+    return NULL;
+ }
+ 
++static unsigned task_count(void)
++{
++   DIR *tasks = opendir("/proc/self/task");
++   if (!tasks) return 0;
++   unsigned count = 0;
++   struct dirent *entry;
++   while ((entry = readdir(tasks)))
++      if (entry->d_name[0] != '.')
++         count++;
++   closedir(tasks);
++   return count;
++}
++
+ int main(int argc, char **argv)
+ {
+-   if (argc != 2 && (argc != 3 || strcmp(argv[2], "--benchmark-only"))) return 2;
++   if (argc != 2 && (argc != 3 ||
++       (strcmp(argv[2], "--benchmark-only") && strcmp(argv[2], "--lifecycle")))) return 2;
++   const bool lifecycle = argc == 3 && !strcmp(argv[2], "--lifecycle");
++   const unsigned initial_threads = task_count();
++   if (!initial_threads) return 1;
+    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    PFN_vkGetInstanceProcAddr gipa = dlsym(lib, "vk_icdGetInstanceProcAddr");
+@@ -82,6 +100,32 @@
+       .queueFamilyIndex = 0, .queueCount = 2, .pQueuePriorities = (float[]){1.0f, 1.0f}};
+    VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+       .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci};
++   if (lifecycle) {
++      PFN_vkGetDeviceProcAddr device_proc = (void *)gipa(instance, "vkGetDeviceProcAddr");
++      PFN_vkDestroyInstance destroy = (void *)gipa(instance, "vkDestroyInstance");
++      const unsigned baseline = task_count();
++      for (unsigned i = 0; i < 4; i++) {
++         VkDevice transient;
++         VK(create_device(physical, &dci, NULL, &transient));
++         PFN_vkDestroyDevice destroy_device = (void *)device_proc(transient, "vkDestroyDevice");
++         if (!destroy_device || task_count() != baseline + 1) {
++            fprintf(stderr, "missing or extra submit worker on device %u\n", i);
++            return 1;
++         }
++         destroy_device(transient, NULL);
++         if (task_count() != baseline) {
++            fprintf(stderr, "submit worker remains after device %u\n", i);
++            return 1;
++         }
++      }
++      destroy(instance, NULL);
++      if (dlclose(lib) || task_count() != initial_threads) {
++         fprintf(stderr, "worker remains after ICD unload\n");
++         return 1;
++      }
++      puts("PASS repeated device teardown and ICD unload leave no submit worker");
++      return 0;
++   }
+    VkDevice device;
+    VK(create_device(physical, &dci, NULL, &device));
+    PFN_vkGetDeviceProcAddr gdpa = (void *)gipa(instance, "vkGetDeviceProcAddr");
+@@ -236,8 +280,18 @@
+          return 1;
+       printf("PASS lost queue drains queued jobs without releasing deferred BO\n");
+    }
++   unsigned (*worker_alive)(void) =
++      argc == 2 ? dlsym(lib, "ps5wl_host_submit_worker_alive") : NULL;
+    vkDestroyCommandPool(device, pool, NULL);
+    vkDestroyDevice(device, NULL);
++   if (argc == 2 && (!worker_alive || worker_alive())) {
++      fprintf(stderr, "lost queue left submit worker running after device destroy\n");
++      return 1;
++   }
+    destroy_instance(instance, NULL);
++   if (dlclose(lib)) {
++      fprintf(stderr, "ICD unload failed\n");
++      return 1;
++   }
+    return 0;
+ }
+--- a/src/amd/vulkan/winsys/ps5/tests/run_submit_worker.sh
++++ b/src/amd/vulkan/winsys/ps5/tests/run_submit_worker.sh
+@@ -10,4 +10,5 @@
+ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
+ "${CC:-cc}" -O2 -Wall -Wextra "$here/radv_submit_worker.c" -o "$temporary/radv-submit-worker" -ldl -pthread
+ "$temporary/radv-submit-worker" "$1" --benchmark-only
++"$temporary/radv-submit-worker" "$2" --lifecycle
+ "$temporary/radv-submit-worker" "$2"
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -9,6 +9,10 @@
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
+ 		ps5wl_radv_memory_donated;
++		ps5wl_radv_balloon_set_ctl;
++		ps5wl_radv_balloon_lent_bytes;
++		ps5wl_radv_balloon_reap_orphans;
++		ps5wl_radv_balloon_reap;
+ 		ps5wl_radv_direct_free_total;
+ 		ps5wl_radv_direct_export;
+ 		ps5wl_radv_direct_drop;
+--- a/src/vulkan/vulkan.sym
++++ b/src/vulkan/vulkan.sym
+@@ -6,6 +6,18 @@
+ 		# Only the PS5 host model implements these test-only probes.
+ 		ps5wl_host_submit_*;
+ 		ps5wl_host_deferred_count;
++		# Proof-only host model API; the console uses vulkan_ps5.sym.
++		radv_ps5_prt_enable_for_proof;
++		ps5wl_host_prt_amm_calls;
++		ps5wl_host_prt_set_fault;
++		radv_ps5_vrange_reserve;
++		radv_ps5_vrange_release;
++		radv_ps5_vrange_bind;
++		radv_ps5_vrange_unbind;
++		radv_ps5_memory_alloc;
++		radv_ps5_memory_free;
++		radv_ps5_host_prt_read;
++		radv_ps5_host_prt_write;
+ 
+ 	local:
+ 		# When static linking LLVM, all its symbols are public API.
