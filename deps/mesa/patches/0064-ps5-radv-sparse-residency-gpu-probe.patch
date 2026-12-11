@@ -223,15 +223,6 @@ Subject: [PATCH] radv/ps5: radv sparse residency gpu probe
  }
  
  void
-@@ -664,7 +750,7 @@
-     * alongside it, which Vulkan allows. AGC's asynchronous compute queues
-     * would run it alongside; they are not used yet. */
-    info->num_compute_queues_on_gfx = 4;
--   info->has_sparse_prt = false;
-+   info->has_sparse_prt = radv_ps5_prt_requested() && radv_ps5_prt_supported();
-    info->has_sparse_cpu_binds = true;
-    info->max_sparse_va_bytes = radv_ps5_vrange_space_bytes();
-    /* A captured buffer can be placed at its address again
 @@ -814,6 +900,7 @@
  radv_ps5_winsys_destroy(struct radeon_winsys *rws)
  {
@@ -522,25 +513,20 @@ Subject: [PATCH] radv/ps5: radv sparse residency gpu probe
  		ps5wl_radv_direct_drop;
 --- a/src/vulkan/vulkan.sym
 +++ b/src/vulkan/vulkan.sym
-@@ -3,6 +3,21 @@
+@@ -3,6 +3,16 @@
  		vk_icdGetInstanceProcAddr;
  		vk_icdGetPhysicalDeviceProcAddr;
  		vk_icdNegotiateLoaderICDInterfaceVersion;
 +		# Only the PS5 host model implements these test-only probes.
 +		ps5wl_host_submit_*;
 +		ps5wl_host_deferred_count;
-+		# Proof-only host model API; the console uses vulkan_ps5.sym.
-+		radv_ps5_prt_enable_for_proof;
-+		ps5wl_host_prt_amm_calls;
-+		ps5wl_host_prt_set_fault;
++		# Host-model sparse mapping API; the console uses vulkan_ps5.sym.
 +		radv_ps5_vrange_reserve;
 +		radv_ps5_vrange_release;
 +		radv_ps5_vrange_bind;
 +		radv_ps5_vrange_unbind;
 +		radv_ps5_memory_alloc;
 +		radv_ps5_memory_free;
-+		radv_ps5_host_prt_read;
-+		radv_ps5_host_prt_write;
  
  	local:
  		# When static linking LLVM, all its symbols are public API.
