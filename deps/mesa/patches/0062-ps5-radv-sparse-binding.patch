@@ -61,20 +61,6 @@ mapping nor its backing can be submitted or recycled.
  uint64_t radv_ps5_vrange_space_bytes(void);
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -1176,8 +1176,10 @@
- static bool
- radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
- {
-    void *address = at;
--   return sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, PS5_KERNEL_MAP_FIXED, physical,
--                                   RADV_PS5_PAGE_BYTES) == 0 &&
--          address == at;
-+   const int result = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION,
-+                                               PS5_KERNEL_MAP_FIXED, physical, RADV_PS5_PAGE_BYTES);
-+   if (!result && address != at)
-+      sceKernelMunmap(address, bytes);
-+   return !result && address == at;
- }
 @@ -1185,8 +1187,10 @@
  bool
  radv_ps5_vrange_unbind(void *at, uint64_t bytes)
