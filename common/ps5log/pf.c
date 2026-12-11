@@ -48,7 +48,7 @@ struct pf_stream {
 static struct pf_stream streams[PF_LAYERS];
 static const char *const layers[PF_LAYERS] = { "gpud", "comp" };
 enum { PF_SOURCE_GPUD = 1u, PF_SOURCE_RADV = 2u,
-       PF_SOURCE_VENUS = 4u, PF_SOURCE_HCPU = 8u };
+       PF_SOURCE_HCPU = 4u, PF_SOURCE_COMP = 8u };
 static _Atomic unsigned sources;
 static _Atomic unsigned enabled;
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -280,22 +280,21 @@ void ps5pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                uint64_t a, uint64_t b, uint64_t c)
 {
     const unsigned layer = kind >= 0x1300 && kind < 0x1500 ? PF_COMP : PF_GPUD;
-    const unsigned source = kind == 0x1122 ? PF_SOURCE_VENUS :
-        kind >= 0x1200 && kind < 0x1300 ? PF_SOURCE_RADV :
-        kind >= 0x1400 && kind < 0x1500 ? PF_SOURCE_HCPU : PF_SOURCE_GPUD;
+    const unsigned source = kind >= 0x1200 && kind < 0x1300 ? PF_SOURCE_RADV :
+        kind >= 0x1400 && kind < 0x1500 ? PF_SOURCE_HCPU :
+        layer == PF_COMP ? PF_SOURCE_COMP : PF_SOURCE_GPUD;
     if (!(atomic_load_explicit(&enabled, memory_order_relaxed) & (1u << layer)) ||
-        (layer == PF_GPUD && !(atomic_load_explicit(&sources, memory_order_relaxed) & source)) ||
-        (layer == PF_COMP && source == PF_SOURCE_HCPU &&
-         !(atomic_load_explicit(&sources, memory_order_relaxed) & PF_SOURCE_HCPU)))
+        !(atomic_load_explicit(&sources, memory_order_relaxed) & source))
         return;
     append(&streams[layer], kind, tid, t0, t1, a, b, c);
 }
 void ps5pf_rec_comp(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                     uint64_t a, uint64_t b, uint64_t c)
 {
+    const unsigned source = kind >= 0x1400 && kind < 0x1500 ?
+        PF_SOURCE_HCPU : PF_SOURCE_COMP;
     if ((atomic_load_explicit(&enabled, memory_order_relaxed) & (1u << PF_COMP)) &&
-        (kind < 0x1400 || kind >= 0x1500 ||
-         (atomic_load_explicit(&sources, memory_order_relaxed) & PF_SOURCE_HCPU)))
+        (atomic_load_explicit(&sources, memory_order_relaxed) & source))
         append(&streams[PF_COMP], kind, tid, t0, t1, a, b, c);
 }
 static int print_record(unsigned layer, uint64_t w, const struct pf_record *r)
@@ -444,15 +443,15 @@ void ps5pf_init(const char *layer)
 {
     const unsigned bit = !strcmp(layer, "gpud") ? 1u << PF_GPUD :
                          !strcmp(layer, "comp") ? 1u << PF_COMP : 0;
-    if (!bit || (!ps5pf_enabled(bit == (1u << PF_COMP) ? "comp" : "gpud") &&
-                !(bit == (1u << PF_GPUD) &&
-                  (ps5pf_enabled("radv") || ps5pf_enabled("venus")))))
+    if (!bit || (bit == (1u << PF_COMP) ?
+                 !ps5pf_enabled("comp") && !ps5pf_enabled("hcpu") :
+                 !ps5pf_enabled("gpud") && !ps5pf_enabled("radv")))
         return;
     unsigned mask = 0;
     if (ps5pf_enabled("gpud")) mask |= PF_SOURCE_GPUD;
     if (ps5pf_enabled("radv")) mask |= PF_SOURCE_RADV;
-    if (ps5pf_enabled("venus")) mask |= PF_SOURCE_VENUS;
     if (ps5pf_enabled("hcpu")) mask |= PF_SOURCE_HCPU;
+    if (ps5pf_enabled("comp")) mask |= PF_SOURCE_COMP;
     atomic_store_explicit(&sources, mask, memory_order_relaxed);
     pthread_mutex_lock(&init_lock);
     if (atomic_load_explicit(&enabled, memory_order_acquire) & bit) {

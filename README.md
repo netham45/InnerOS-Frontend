@@ -66,8 +66,9 @@ Profiling release builds default to `PS5WL_PF=1`; `PS5WL_PF=0` excludes
 profiling at compile time. At runtime the launcher passes `INNEROS_PF` as a
 comma-separated list of enabled sources. Unset means all enabled; an empty
 string means all disabled. Frontend sources are `comp` (compositor records),
-`gpud` (server and virgl records), `radv` (GPU timestamps), `venus` (Venus
-lane and optional PC sampling), and `hcpu` (per-thread CPU samples). These map
+`gpud` (server and virgl records, including lane drains), `radv` (GPU
+timestamps), `venus` (optional Venus timing and PC sampling), and `hcpu`
+(per-thread compositor CPU samples). These map
 to launcher settings `profiling.<name>` (true by default). Core sources
 `core_rec`, `core_prof`, and `core_coord` use the same settings. Records are
 streamed over the existing TCP log connection through fixed queues, not kept

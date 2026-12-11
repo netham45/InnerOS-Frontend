@@ -48,6 +48,44 @@ int main(int argc, char **argv)
         ps5pf_enabled("hcpu") || unsetenv("INNEROS_PF") ||
         !ps5pf_enabled("gpud"))
         return 1;
+    if (argc > 1 && !strcmp(argv[1], "--hcpu")) {
+        if (setenv("INNEROS_PF", "hcpu", 1))
+            return 1;
+        ps5pf_init("comp");
+        if (!worker_started ||
+            atomic_load(&enabled) != (1u << PF_COMP) ||
+            atomic_load(&sources) != PF_SOURCE_HCPU)
+            return 1;
+        puts("frontend PF hcpu-only worker: PASS");
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--isolation")) {
+        if (setenv("INNEROS_PF", "venus", 1))
+            return 1;
+        ps5pf_init("gpud");
+        if (worker_started || atomic_load(&enabled))
+            return 1;
+        atomic_store(&window_begin_ns, 1000);
+        atomic_store(&window_width_ns, 1000);
+        atomic_store(&enabled, 1u << PF_GPUD);
+        atomic_store(&sources, PF_SOURCE_GPUD);
+        ps5pf_rec(0x1122, 7, 1001, 1002, 1, 2, 3);
+        if (atomic_load(&streams[PF_GPUD].head) != 1)
+            return 1;
+        atomic_store(&sources, PF_SOURCE_RADV);
+        ps5pf_rec(0x1122, 7, 1001, 1002, 1, 2, 3);
+        ps5pf_rec(0x1200, 7, 1001, 1002, 1, 2, 3);
+        if (atomic_load(&streams[PF_GPUD].head) != 2)
+            return 1;
+        atomic_store(&enabled, 1u << PF_COMP);
+        atomic_store(&sources, PF_SOURCE_HCPU);
+        ps5pf_rec_comp(0x1300, 7, 1001, 1002, 1, 2, 3);
+        ps5pf_rec_comp(0x1400, 7, 1001, 1002, 1, 2, 3);
+        if (atomic_load(&streams[PF_COMP].head) != 1)
+            return 1;
+        puts("frontend PF source isolation: PASS");
+        return 0;
+    }
 #ifdef PS5WL_PS5
     if (argc > 1 && !strcmp(argv[1], "--drop")) {
         atomic_store(&window_begin_ns, 1000);

@@ -176,10 +176,12 @@ subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
 ], cwd=ROOT, check=True)
 subprocess.run([str(BUILD / "pf-footprint")], check=True)
 subprocess.run([str(BUILD / "pf-footprint"), "--drop"], check=True)
+subprocess.run([str(BUILD / "pf-footprint"), "--hcpu"], check=True)
+subprocess.run([str(BUILD / "pf-footprint"), "--isolation"], check=True)
 with (BUILD / "pf-stream.log").open("w") as capture:
     subprocess.run([str(BUILD / "pf-footprint"), "--stream"],
                    stdout=capture, check=True, timeout=10)
 stream = (BUILD / "pf-stream.log").read_text()
 assert re.search(r"\bpf gpud 4096 w=\d+ t=\d+ d=\d+", stream), "PF TCP records missing"
 assert re.search(r"\bpf gpud win w=\d+ .*stream=1", stream), "PF TCP window header missing"
-print("PASS: PF fixed footprint, disconnected drop counters, streamed TCP records")
+print("PASS: PF fixed footprint, source isolation, disconnected drops, streamed TCP records")

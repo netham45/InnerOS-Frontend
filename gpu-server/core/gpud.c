@@ -1088,14 +1088,13 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     if (!ps5wl_vulkan_library()) return -ENODEV;
 #if PS5WL_PF
     const bool gpud_pf = ps5pf_enabled("gpud");
-    const bool venus_pf = ps5pf_enabled("venus");
     const bool radv_pf = ps5pf_enabled("radv");
-    if (gpud_pf || venus_pf) {
+    if (gpud_pf) {
         gpud_pf_initialize();
         gpud_pf_thread_start();
     }
     ps5pf_init("gpud");
-    virgl_pf_set_sink(gpud_pf || venus_pf ? ps5pf_rec : NULL);
+    virgl_pf_set_sink(gpud_pf ? ps5pf_rec : NULL);
     void (*radv_set_sink)(ps5pf_rec_fn) = ps5wl_vulkan_symbol("ps5wl_radv_pf_set_sink");
     if (radv_set_sink) radv_set_sink(radv_pf ? ps5pf_rec : NULL);
 #endif
