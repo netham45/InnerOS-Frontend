@@ -18,7 +18,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
  #if !defined(__PROSPERO__)
     int host_fd; /* shared backing for host-model fixed BO aliases */
     bool host_backed, host_sparse;
-@@ -148,2 +151,13 @@
+@@ -148,2 +151,14 @@
  bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
  uint64_t radv_ps5_vrange_space_bytes(void);
 +
@@ -31,6 +31,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
 +bool ps5_prt_release(void *va, uint64_t len);
 +bool ps5_prt_wait(void);
++bool radv_ps5_prt_available(void);
 +#endif
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
@@ -91,7 +92,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +#endif
 +
  /* The device-memory region: 256 GiB at 0x4000000000, handed out in 2 MiB
-@@ -164,4 +190,10 @@
+@@ -164,4 +190,11 @@
  static struct radv_ps5_granules radv_ps5_region;
  static once_flag radv_ps5_once = ONCE_FLAG_INIT;
  static bool radv_ps5_ready;
@@ -100,9 +101,10 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +static uint64_t radv_ps5_prt_start, radv_ps5_prt_end;
 +static uint32_t radv_ps5_prt_first, radv_ps5_prt_last;
 +static bool radv_ps5_prt_shared;
++static bool radv_ps5_prt_ready;
 +#endif
  
-@@ -744,3 +778,54 @@
+@@ -744,3 +778,60 @@
  
 +#if defined(__PROSPERO__)
 +static bool
@@ -153,18 +155,62 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +   radv_ps5_prt_last = radv_ps5_prt_external.count;
 +   return true;
 +}
++bool
++radv_ps5_prt_available(void)
++{
++   return radv_ps5_prt_ready && ps5_prt_wait();
++}
++
 +#endif
 +
  static void
  radv_ps5_platform_once(void)
-@@ -758,6 +855,6 @@
+@@ -758,7 +855,8 @@
     radv_ps5_ready = radv_ps5_agc_result == 0 &&
                      radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, RADV_PS5_REGION_BYTES,
--                                           RADV_PS5_LARGE_BYTES);
-+                                           RADV_PS5_LARGE_BYTES) && radv_ps5_prt_init();
+                                           RADV_PS5_LARGE_BYTES);
+    if (radv_ps5_ready)
++      radv_ps5_prt_ready = radv_ps5_prt_init();
     if (radv_ps5_ready)
        radv_ps5_window_replay_init();
  }
+@@ -1143,33 +1241,3 @@
+-/* A sparse resource is a range of the device-memory region. A bound piece is
+- * a buffer's direct memory mapped there at a fixed address; an unbound piece
+- * is the shared zero block, so an access to it neither faults nor reaches any
+- * buffer. What such a read returns is whatever was written there before,
+- * which Vulkan allows without residencyNonResidentStrict. */
+-static simple_mtx_t radv_ps5_zero_lock = SIMPLE_MTX_INITIALIZER;
+-static int64_t radv_ps5_zero_physical = -1;
+-
+-static int64_t
+-radv_ps5_zero_block(void)
+-{
+-   simple_mtx_lock(&radv_ps5_zero_lock);
+-   if (radv_ps5_zero_physical < 0) {
+-      int64_t physical = -1;
+-      if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), RADV_PS5_LARGE_BYTES,
+-                                        RADV_PS5_LARGE_BYTES, RADV_PS5_DIRECT_TYPE, &physical) == 0) {
+-         void *cpu = NULL;
+-         if (sceKernelMapDirectMemory(&cpu, RADV_PS5_LARGE_BYTES, RADV_PS5_PROTECTION, 0, physical,
+-                                      RADV_PS5_LARGE_BYTES) == 0) {
+-            memset(cpu, 0, RADV_PS5_LARGE_BYTES);
+-            radv_ps5_cpu_flush(cpu, RADV_PS5_LARGE_BYTES);
+-            sceKernelMunmap(cpu, RADV_PS5_LARGE_BYTES);
+-            radv_ps5_zero_physical = physical;
+-         } else {
+-            sceKernelReleaseDirectMemory(physical, RADV_PS5_LARGE_BYTES);
+-         }
+-      }
+-   }
+-   const int64_t zero = radv_ps5_zero_physical;
+-   simple_mtx_unlock(&radv_ps5_zero_lock);
+-   return zero;
+-}
+-
++/* Sparse resources claim GPU-only VA through AMPR, which marks every
++ * unbound page nonresident and supplies the hardware's PRT read behavior. */
++
 @@ -1190,10 +1288,1 @@
 -   const int64_t zero = radv_ps5_zero_block();
 -   if (zero < 0)
@@ -182,10 +228,32 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -      return radv_ps5_direct_map_range(memory->pieces, memory->piece_count, offset, bytes, radv_ps5_map_gpu_piece, at);
 -   return memory->physical >= 0 && radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
 +   return ps5_prt_map(at, bytes, memory, offset);
+@@ -1213,21 +1273,0 @@
+-/* A range in the window: a reservation where the kernel puts one it is given
+- * no address for, or at the captured address if nothing took it since, as
+- * window buffers are placed (radv_ps5_memory_alloc). */
+-static bool
+-radv_ps5_vrange_reserve_window(uint64_t bytes, uint64_t replay_va, struct radv_ps5_memory *out)
+-{
+-   const uint64_t span = align64(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
+-   if (replay_va && (replay_va % RADV_PS5_LARGE_BYTES || !radv_ps5_window_contains(replay_va, span)))
+-      return false;
+-   void *at = (void *)(uintptr_t)replay_va;
+-   if (sceKernelReserveVirtualRange(&at, span, 0, RADV_PS5_LARGE_BYTES) != 0)
+-      return false;
+-   if ((replay_va && at != (void *)(uintptr_t)replay_va) || !radv_ps5_window_contains((uint64_t)(uintptr_t)at, span) ||
+-       !radv_ps5_vrange_unbind(at, span)) {
+-      sceKernelMunmap(at, span);
+-      return false;
+-   }
+-   *out = (struct radv_ps5_memory){.cpu = at, .bytes = span, .physical = -1};
+-   return true;
+-}
+-
 @@ -1232,43 +1323,41 @@
  bool
  radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
-                          struct radv_ps5_memory *out)
+                         struct radv_ps5_memory *out)
  {
     *out = (struct radv_ps5_memory){.physical = -1};
 -   if (window32)
@@ -193,7 +261,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   if (bytes > RADV_PS5_REGION_BYTES)
 +   /* AMPR only owns the main PRT range, not the kernel-selected 32-bit
 +    * direct-memory window. A descriptor buffer there cannot be sparse. */
-+   if (window32 || !bytes || bytes > radv_ps5_prt_end - radv_ps5_prt_start)
++   if (!radv_ps5_prt_ready || window32 || !bytes || bytes > radv_ps5_prt_end - radv_ps5_prt_start)
        return false;
 -   const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
 -   /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
@@ -263,7 +331,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +   return radv_ps5_prt_end - radv_ps5_prt_start;
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -588,7 +588,4 @@
+@@ -588,7 +588,8 @@
 -   /* Sparse resources are ranges of the device-memory region whose pages the
 -    * winsys maps to buffers as they are bound, and to a shared zero block
 -    * while they are not (radv_ps5_vrange_*). No exported function sets the
@@ -273,11 +341,15 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +   /* Console sparse VA is claimed and remapped by the AMPR command mapper;
 +    * its PRT PTEs report nonresidency and strictly read zero. Host-model
 +    * aliases deliberately do not claim hardware PRT support. */
++#if defined(__PROSPERO__)
++   info->has_sparse = radv_ps5_prt_available();
++#else
     info->has_sparse = true;
-@@ -600,3 +596,7 @@
++#endif
+@@ -600,3 +600,7 @@
 -   info->has_sparse_prt = false;
 +#if defined(__PROSPERO__)
-+   info->has_sparse_prt = true; /* platform_init required a working AMPR range */
++   info->has_sparse_prt = info->has_sparse;
 +#else
 +   info->has_sparse_prt = false;
 +#endif

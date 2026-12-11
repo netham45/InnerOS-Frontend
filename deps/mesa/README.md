@@ -181,19 +181,23 @@ swapchain availability on the PS5, not proof that a real console frame presents.
 Hardware and host acceptance results belong in `clients/vkcube/README.md`;
 none are implied by this design description.
 
-## PS5 sparse binding without PRT
+## PS5 sparse PRT residency
 
-`0062-ps5-radv-sparse-binding.patch` reserves sparse virtual ranges at the
-CPU/GPU-shared address and maps an accessible scratch backing across unbound
-pages. Fixed-address aliases map and remap bound buffer or image pages. Unbind
-restores scratch; a partial remap failure loses the queue rather than permitting
-GPU work against uncertain mappings. This does not implement hardware PRT:
-shader residency and strict nonresident reads/stores stay disabled.
+`0062-ps5-radv-sparse-binding.patch` provides the fixed-address sparse bind
+path and the host-model alias regression. On the console,
+`0063-ps5-radv-hw-prt.patch` supplies synchronous retail AMPR mapper commands;
+`0064-ps5-radv-ampr-sparse-residency.patch` allocates GPU-only sparse VA from
+the mapper's reported range, coordinates its granules with ordinary BOs, and
+uses PRT PTEs for nonresident pages. Mapper failure loses the queue and retains
+uncertain VA instead of recycling it.
 
-The host-model alias regression `deps/mesa/tests/radv-sparse-binding.c`
-exercises 16 KiB alignment, bound data, unbind and rebind at both ordinary
-64-bit and descriptor-buffer 32-bit VAs. Host-model success does not establish
-console GPU page-table behavior.
+The console advertises sparse residency and strict nonresident reads only when
+AMPR initialization succeeds; otherwise its sparse features are disabled while
+non-sparse Vulkan remains available.
+The host model does not claim PRT. Its regression
+`deps/mesa/tests/radv-sparse-binding.c` checks 16 KiB alignment and fixed
+bind/unbind/rebind aliases at both ordinary and 32-bit VAs; GPU residency and
+shader feedback require console testing.
 
 ## PS5 occlusion query regression
 
