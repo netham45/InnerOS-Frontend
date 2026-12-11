@@ -11,6 +11,7 @@
 #define calloc(...) PF_capture_must_not_allocate
 #define realloc(...) PF_capture_must_not_allocate
 #define pthread_setschedparam(...) PF_capture_must_not_change_priority
+#define sysctl(...) PF_capture_must_not_sweep_processes
 #undef SCHED_RR
 #undef SCHED_FIFO
 #define SCHED_RR PF_capture_must_not_request_realtime
@@ -27,6 +28,12 @@ _Static_assert(sizeof(ring) + sizeof(lengths) == 256 * 1024 + 256 * sizeof(size_
                "TCP logger must not retain a full profiling window");
 int main(int argc, char **argv)
 {
+    if (setenv("INNEROS_PF", "comp,venus", 1) ||
+        !ps5pf_enabled("comp") || !ps5pf_enabled("venus") ||
+        ps5pf_enabled("gpud") || ps5pf_enabled("radv") ||
+        ps5pf_enabled("hcpu") || unsetenv("INNEROS_PF") ||
+        !ps5pf_enabled("gpud"))
+        return 1;
     if (argc > 1 && !strcmp(argv[1], "--stream")) {
         ps5pf_init("gpud");
         struct timespec begin, now, nap = { 0, 1000000 };
