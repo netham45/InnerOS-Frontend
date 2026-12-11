@@ -35,6 +35,12 @@ static void append(const char *path, const char *text)
     assert(fclose(out) == 0);
 }
 
+static void path_join(char *dst, size_t size, const char *base, const char *suffix)
+{
+    int n = snprintf(dst, size, "%s%s", base, suffix);
+    assert(n >= 0 && (size_t)n < size);
+}
+
 static int collect(int fd, char *buffer, size_t capacity, int seconds)
 {
     size_t used = strlen(buffer);
@@ -58,24 +64,24 @@ int main(void)
     assert(mkdtemp(root));
     char home[512], runtime[512], bin[512], getent[512];
     char steam[1024], logs[1024], ue[1024], crash[1024], proton[1024];
-    snprintf(home, sizeof(home), "%s/home/player", root);
-    snprintf(runtime, sizeof(runtime), "%s/run/user/1000", root);
-    snprintf(bin, sizeof(bin), "%s/bin", root);
+    path_join(home, sizeof(home), root, "/home/player");
+    path_join(runtime, sizeof(runtime), root, "/run/user/1000");
+    path_join(bin, sizeof(bin), root, "/bin");
     directories(runtime);
     directories(bin);
-    snprintf(getent, sizeof(getent), "%s/getent", bin);
+    path_join(getent, sizeof(getent), bin, "/getent");
     FILE *stub = fopen(getent, "w");
     assert(stub);
     fprintf(stub, "#!/bin/sh\nprintf 'player:x:1000:1000::%s:/bin/sh\\n'\n", home);
     assert(fclose(stub) == 0 && chmod(getent, 0700) == 0);
-    snprintf(steam, sizeof(steam), "%s/.local/share/Steam", home);
-    snprintf(logs, sizeof(logs), "%s/logs", steam);
+    path_join(steam, sizeof(steam), home, "/.local/share/Steam");
+    path_join(logs, sizeof(logs), steam, "/logs");
     directories(logs);
-    snprintf(ue, sizeof(ue), "%s/steamapps/compatdata/1285190/pfx/drive_c/users/steamuser/AppData/Local/Oak/Saved/Logs", steam);
+    path_join(ue, sizeof(ue), steam, "/steamapps/compatdata/1285190/pfx/drive_c/users/steamuser/AppData/Local/Oak/Saved/Logs");
     directories(ue);
-    snprintf(crash, sizeof(crash), "%s/steamapps/compatdata/1285190/pfx/drive_c/users/steamuser/AppData/Local/Oak/Saved/Crashes/Dump/nested", steam);
+    path_join(crash, sizeof(crash), steam, "/steamapps/compatdata/1285190/pfx/drive_c/users/steamuser/AppData/Local/Oak/Saved/Crashes/Dump/nested");
     directories(crash);
-    snprintf(proton, sizeof(proton), "%s/steam-1285190.log", home);
+    path_join(proton, sizeof(proton), home, "/steam-1285190.log");
     append(proton, "fatal proton-start\n");
     char *script = strdup(guest_file_logs_argv + sizeof("/bin/sh\0-c"));
     assert(script);
