@@ -26,11 +26,11 @@ int main(int argc, char **argv)
    const uint64_t page = RADV_PS5_PAGE_BYTES;
    struct radv_ps5_memory backing = {0};
    CHECK(alloc(page * 4, page, false, &backing));
-   memset(backing.cpu, 0x15, page);
-   memset(backing.cpu + page, 0x26, page);
-   memset(backing.cpu + 2 * page, 0x37, page);
 
    for (unsigned window32 = 0; window32 < 2; window32++) {
+      memset(backing.cpu, 0x15, page);
+      memset(backing.cpu + page, 0x26, page);
+      memset(backing.cpu + 2 * page, 0x37, page);
       struct radv_ps5_memory sparse = {0};
       CHECK(reserve(page * 4, window32 != 0, false, 0, &sparse));
       CHECK((uintptr_t)sparse.cpu % page == 0 && sparse.bytes >= 4 * page);
