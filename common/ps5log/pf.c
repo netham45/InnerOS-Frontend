@@ -238,8 +238,10 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
 {
     if (!t0)
         return;
+    /* Close seals this SC gate before checking the SC writer count: a
+     * preempted producer cannot read a stale open window after that check. */
     atomic_fetch_add_explicit(&active_writers, 1, memory_order_seq_cst);
-    const uint64_t begin = atomic_load_explicit(&window_begin_ns, memory_order_acquire);
+    const uint64_t begin = atomic_load_explicit(&window_begin_ns, memory_order_seq_cst);
     const uint64_t width = atomic_load_explicit(&window_width_ns, memory_order_relaxed);
     if (!begin || (t0 - begin >= width && t1 - begin >= width))
         goto done;
@@ -400,7 +402,7 @@ static void *worker(void *unused)
         previous = w;
         if (tick() >= tsc0 + PS5PF_WINDOW_TSC)
             continue;
-        atomic_store_explicit(&window_begin_ns, t0, memory_order_release);
+        atomic_store_explicit(&window_begin_ns, t0, memory_order_seq_cst);
         ps5pf_thread_cpu_tick("pf-printer");
         while (tick() < tsc0 + PS5PF_WINDOW_TSC + PF_CLOSE_GRACE_MS * PF_TSC_KHZ) {
             ps5pf_thread_cpu_tick("pf-printer");
