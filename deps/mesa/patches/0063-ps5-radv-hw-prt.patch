@@ -16,7 +16,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,456 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -24,28 +24,45 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +#if defined(__PROSPERO__)
 +#include "ps5_sce.h"
 +#include <dlfcn.h>
++#include <errno.h>
 +#include <inttypes.h>
 +#include <pthread.h>
 +#include <stdarg.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <time.h>
 +
 +enum { PRT_DIRECT_TYPE = 12, PRT_BUFFER_BYTES = 4096, PRT_POOL_CHUNK = 64 * 1024 * 1024,
-+       PRT_POOL_LIMIT = 256 * 1024 * 1024 };
++       PRT_POOL_LIMIT = 256 * 1024 * 1024, PRT_WAIT_SECONDS = 5 };
 +#define PRT_ALIGN RADV_PS5_LARGE_BYTES
 +#define PRT_ACCESS (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | \
 +                    PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
++#define PRT_COMMAND_ACCESS (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | \
++                            PS5_KERNEL_PROT_GPU_READ)
 +
 +/* Only libSceAmpr interprets this storage. Access its base and current offset
 + * through its exported accessors, never by guessing the object's layout. */
 +struct prt_command { _Alignas(64) unsigned char opaque[256]; };
 +struct prt_result { int32_t result; uint32_t error_offset; };
 +
++struct prt_storage {
++   _Alignas(64) unsigned char commands[PRT_BUFFER_BYTES];
++   struct prt_result result;
++   uint32_t id;
++};
++_Static_assert(sizeof(struct prt_storage) <= RADV_PS5_PAGE_BYTES, "AMPR storage exceeds a direct page");
++
 +static struct {
 +   pthread_mutex_t lock;
++   pthread_mutex_t wait_lock;
++   pthread_cond_t wait_cond;
 +   bool initialized, ready, resolved, available;
++   bool wait_started, wait_requested, wait_done, poisoned;
++   int64_t wait_rc;
++   uint32_t wait_id;
 +   void *module;
++   struct prt_storage *storage;
 +   uint64_t start, end, multimap_start, multimap_end;
 +   uint32_t last_id, donated;
 +   bool have_id;
@@ -62,7 +79,8 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   int64_t (*submit)(void *, uint32_t, uint32_t, struct prt_result *, uint32_t *);
 +   int64_t (*wait)(uint32_t);
 +   void (*get_ranges)(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
-+} prt = {.lock = PTHREAD_MUTEX_INITIALIZER};
++} prt = {.lock = PTHREAD_MUTEX_INITIALIZER,
++         .wait_lock = PTHREAD_MUTEX_INITIALIZER, .wait_cond = PTHREAD_COND_INITIALIZER};
 +
 +static void
 +prt_log(const char *format, ...)
@@ -155,7 +173,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +static bool
 +prt_valid_locked(uint64_t va, uint64_t len)
 +{
-+   return prt_init_locked() && len && !(va & (RADV_PS5_PAGE_BYTES - 1)) &&
++   return !prt.poisoned && prt_init_locked() && len && !(va & (RADV_PS5_PAGE_BYTES - 1)) &&
 +          !(len & (RADV_PS5_PAGE_BYTES - 1)) && va >= prt.start &&
 +          va < prt.end && len <= prt.end - va;
 +}
@@ -181,17 +199,100 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   prt.donated += PRT_POOL_CHUNK;
 +   return true;
 +}
++/* The kernel forwards the command VA to the mapper instead of copying bytes.
++ * Keep the GPU-readable command and result storage alive for the process. */
++static bool
++prt_storage_locked(void)
++{
++   if (prt.poisoned)
++      return false;
++   if (prt.storage)
++      return true;
++   int64_t physical = -1;
++   int64_t rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
++                                               RADV_PS5_LARGE_BYTES, RADV_PS5_LARGE_BYTES,
++                                               PRT_DIRECT_TYPE, &physical);
++   if (rc)
++      return prt_fail("allocate command direct memory", rc);
++   void *address = NULL;
++   rc = sceKernelMapDirectMemory(&address, RADV_PS5_LARGE_BYTES, PRT_COMMAND_ACCESS, 0,
++                                 physical, RADV_PS5_LARGE_BYTES);
++   if (rc || !address || ((uintptr_t)address & 63)) {
++      if (address)
++         sceKernelMunmap(address, RADV_PS5_LARGE_BYTES);
++      sceKernelReleaseDirectMemory(physical, RADV_PS5_LARGE_BYTES);
++      return prt_fail("map command direct memory", rc ? rc : -1);
++   }
++   prt.storage = address;
++   memset(prt.storage, 0, sizeof(*prt.storage));
++   return true;
++}
++
++static void *
++prt_wait_worker(void *unused)
++{
++   (void)unused;
++   pthread_mutex_lock(&prt.wait_lock);
++   for (;;) {
++      while (!prt.wait_requested)
++         pthread_cond_wait(&prt.wait_cond, &prt.wait_lock);
++      uint32_t id = prt.wait_id;
++      prt.wait_requested = false;
++      pthread_mutex_unlock(&prt.wait_lock);
++      int64_t rc = prt.wait(id);
++      pthread_mutex_lock(&prt.wait_lock);
++      prt.wait_rc = rc;
++      prt.wait_done = true;
++      pthread_cond_broadcast(&prt.wait_cond);
++   }
++   return NULL;
++}
++
++/* Retail WaitCompletion has no timeout. On timeout, the mapper, direct
++ * storage and worker remain quarantined: firmware may still write the result. */
++static int64_t
++prt_wait_locked(uint32_t id)
++{
++   if (!prt.wait_started) {
++      pthread_t thread;
++      int err = pthread_create(&thread, NULL, prt_wait_worker, NULL);
++      if (err)
++         return err;
++      pthread_detach(thread);
++      prt.wait_started = true;
++   }
++   struct timespec deadline;
++   if (clock_gettime(CLOCK_REALTIME, &deadline))
++      return -1;
++   deadline.tv_sec += PRT_WAIT_SECONDS;
++   pthread_mutex_lock(&prt.wait_lock);
++   prt.wait_done = false;
++   prt.wait_id = id;
++   prt.wait_requested = true;
++   pthread_cond_signal(&prt.wait_cond);
++   int err = 0;
++   while (!prt.wait_done && !err)
++      err = pthread_cond_timedwait(&prt.wait_cond, &prt.wait_lock, &deadline);
++   int64_t rc = err ? err : prt.wait_rc;
++   pthread_mutex_unlock(&prt.wait_lock);
++   if (err) {
++      prt.poisoned = true;
++      prt_log("AMM WaitCompletion timeout id=%u seconds=%d rc=%d", id, PRT_WAIT_SECONDS, err);
++   }
++   return rc;
++}
 +
 +static int64_t
 +prt_submit_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical,
 +                  uint32_t *error_offset)
 +{
 +   struct prt_command command = {0};
-+   _Alignas(64) unsigned char storage[PRT_BUFFER_BYTES] = {0};
-+   struct prt_result result = {0};
-+   uint32_t id = 0;
++   if (!prt_storage_locked())
++      return -1;
++   struct prt_storage *storage = prt.storage;
++   memset(storage, 0, sizeof(*storage));
 +   prt.construct(&command);
-+   int64_t rc = prt.set_buffer(&command, storage, sizeof(storage));
++   int64_t rc = prt.set_buffer(&command, storage->commands, PRT_BUFFER_BYTES);
 +   if (rc)
 +      goto done;
 +   switch (op) {
@@ -211,32 +312,31 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   if (!rc) {
 +      void *base = prt.base(&command);
 +      uint32_t offset = prt.offset(&command);
-+      if (!base || !offset || offset > sizeof(storage))
++      if (base != storage->commands || !offset || offset > PRT_BUFFER_BYTES)
 +         rc = -1;
 +      else
-+         rc = prt.submit(base, offset, 1, &result, &id);
++         rc = prt.submit(base, offset, 1, &storage->result, &storage->id);
 +   }
 +   prt_log("AMM %s submit va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32,
 +           op == PRT_INTO ? "MapAsPrt" : op == PRT_MAP ? "MapDirect" :
 +           op == PRT_RELEASE ? "Unmap" : "UnmapToPrt", va, len, (uint32_t)rc);
 +   if (!rc) {
-+      prt.last_id = id;
++      prt.last_id = storage->id;
 +      prt.have_id = true;
-+      rc = prt.wait(id);
++      rc = prt_wait_locked(storage->id);
 +      prt_log("AMM WaitCompletion va=0x%016" PRIx64 " len=0x%" PRIx64 " id=%u rc=0x%08" PRIx32,
-+              va, len, id, (uint32_t)rc);
++              va, len, storage->id, (uint32_t)rc);
 +      if (!rc)
 +         prt.have_id = false;
 +      if (!rc) {
-+         rc = result.result;
-+         *error_offset = result.error_offset;
-+      }
-+      if (!prt.have_id)
++         rc = storage->result.result;
++         *error_offset = storage->result.error_offset;
 +         prt_log("AMM %s completion va=0x%016" PRIx64 " len=0x%" PRIx64
 +                 " rc=0x%08" PRIx32 " offset=%u",
 +                 op == PRT_INTO ? "MapAsPrt" : op == PRT_MAP ? "MapDirect" :
 +                 op == PRT_RELEASE ? "Unmap" : "UnmapToPrt",
-+                 va, len, (uint32_t)result.result, result.error_offset);
++                 va, len, (uint32_t)storage->result.result, storage->result.error_offset);
++      }
 +   }
 +done:
 +   prt.destroy(&command);
@@ -357,9 +457,9 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +ps5_prt_wait(void)
 +{
 +   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_init_locked();
++   bool ok = !prt.poisoned && prt_init_locked();
 +   if (ok && prt.have_id) {
-+      int64_t rc = prt.wait(prt.last_id);
++      int64_t rc = prt_wait_locked(prt.last_id);
 +      ok = !rc;
 +      if (ok)
 +         prt.have_id = false;

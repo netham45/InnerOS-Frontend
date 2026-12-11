@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "radv_ps5_platform.h"
 
 #define START UINT64_C(0x80000000000)
@@ -12,12 +13,14 @@
 #define PAGE UINT64_C(0x4000)
 #define CHUNK UINT64_C(0x200000)
 #define DONATION UINT64_C(0x4000000)
+static _Alignas(2097152) unsigned char direct_command_page[CHUNK];
+static unsigned command_allocations, command_maps;
 
 struct command { uint32_t type, offset, count, bytes; void *base; };
 struct result { int32_t result; uint32_t error_offset; };
 static uint32_t id, waited_id, waits, maps, prt_maps, unmaps, releases, range_calls, donations;
 static uint64_t expected_va, expected_direct;
-static bool fail_wait, inject_rc4, injected_rc4;
+static bool fail_wait, inject_rc4, injected_rc4, timeout_wait;
 
 void *mock_dlopen(const char *name, int flags)
 {
@@ -71,7 +74,7 @@ static int64_t unmap(struct command *cb, uint64_t va, uint64_t bytes)
 static int64_t submit(void *buffer, uint32_t offset_bytes, uint32_t priority,
                       struct result *res, uint32_t *submit_id)
 {
-   assert(buffer && offset_bytes && offset_bytes <= 4096 && priority == 1);
+   assert(buffer == direct_command_page && offset_bytes && offset_bytes <= 4096 && priority == 1);
    *submit_id = ++id;
    res->result = inject_rc4 && prt_maps == 1 && !injected_rc4
                  ? (int32_t)0x80020004u : 0;
@@ -84,8 +87,38 @@ static int64_t wait_completion(uint32_t submit_id)
    assert(submit_id == id && submit_id != waited_id);
    waited_id = submit_id;
    ++waits;
+   if (timeout_wait) { sleep(6); return 0; }
    if (fail_wait) { fail_wait = false; return 0x80020016; }
    return 0;
+}
+int32_t sceKernelAllocateDirectMemory(int64_t start, int64_t end, size_t bytes,
+                                      size_t alignment, int type, int64_t *physical)
+{
+   assert(start == 0 && end == (INT64_C(12) << 30));
+   assert(bytes == CHUNK && alignment == CHUNK && type == 12);
+   assert(command_allocations++ == 0);
+   *physical = INT64_C(0x40000000);
+   return 0;
+}
+int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, int flags,
+                                 int64_t physical, size_t alignment)
+{
+   assert(bytes == CHUNK && alignment == CHUNK && protection == 0x13 && !flags);
+   assert(physical == INT64_C(0x40000000) && command_maps++ == 0);
+   *address = direct_command_page;
+   return 0;
+}
+int32_t sceKernelReleaseDirectMemory(int64_t physical, size_t bytes)
+{
+   (void)physical; (void)bytes;
+   assert(!"live AMPR command memory must not be released");
+   return -1;
+}
+int32_t sceKernelMunmap(void *address, size_t bytes)
+{
+   (void)address; (void)bytes;
+   assert(!"live AMPR command memory must not be unmapped");
+   return -1;
 }
 int64_t sceKernelGetDirectMemorySize(void) { return INT64_C(12) << 30; }
 static int64_t give_direct(uint64_t start, uint64_t end, uint64_t bytes, uint64_t alignment,
@@ -139,10 +172,24 @@ int main(int argc, char **argv)
    assert(!range_calls && !waits && !prt_maps && !releases && !donations);
    assert(ps5_prt_range(&start, &end));
    assert(start == START && end == END);
-   assert(range_calls == 1 && !prt_maps && !releases && !waits && !donations);
+   assert(range_calls == 1 && !prt_maps && !releases && !waits && !donations && !command_allocations);
    assert(!ps5_prt_into((void *)(uintptr_t)(end - PAGE), 2 * PAGE));
    assert(!ps5_prt_into((void *)(uintptr_t)start, PAGE - 1));
+   if (argc > 1 && !strcmp(argv[1], "timeout")) {
+      timeout_wait = true;
+      assert(!ps5_prt_into((void *)(uintptr_t)start, CHUNK));
+      assert(command_allocations == 1 && command_maps == 1 && prt_maps == 1 && !unmaps);
+      unsigned char snapshot[PAGE];
+      memcpy(snapshot, direct_command_page, sizeof(snapshot));
+      assert(!ps5_prt_into((void *)(uintptr_t)start, CHUNK));
+      assert(!ps5_prt_wait());
+      assert(!ps5_prt_range(&start, &end));
+      assert(!memcmp(snapshot, direct_command_page, sizeof(snapshot)));
+      puts("AMPR bounded timeout poisons pending command storage PASS");
+      return 0;
+   }
    assert(ps5_prt_into((void *)(uintptr_t)start, 2 * CHUNK));
+   assert(command_allocations == 1 && command_maps == 1);
    assert(prt_maps == 2 + (unsigned)inject_rc4 && unmaps == 2);
    assert(donations == 1 + (unsigned)inject_rc4);
    struct radv_ps5_memory bo = {.physical = UINT64_C(0x100000), .bytes = 4 * PAGE};
