@@ -18,13 +18,12 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
  #if !defined(__PROSPERO__)
     int host_fd; /* shared backing for host-model fixed BO aliases */
     bool host_backed, host_sparse;
-@@ -148,2 +151,15 @@
+@@ -148,2 +151,14 @@
  bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
  uint64_t radv_ps5_vrange_space_bytes(void);
 +
-+#if defined(__PROSPERO__)
 +/* AMPR calls are synchronous: success means Submit2 and WaitCompletion both
-+ * succeeded. VA is GPU-only; neither it nor its staging VA is CPU-mapped. */
++ * succeeded. Sparse VA is GPU-only and never CPU-mapped. */
 +bool ps5_prt_range(uint64_t *start, uint64_t *end);
 +bool ps5_prt_available(void); /* resolves symbols only; does not call AMPR */
 +bool ps5_prt_into(void *va, uint64_t len);
@@ -107,7 +106,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +static bool radv_ps5_prt_attempted;
 +#endif
  
-@@ -744,3 +781,80 @@
+@@ -744,3 +781,53 @@
  
 +#if defined(__PROSPERO__)
 +static bool
@@ -121,30 +120,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +   if (end <= start)
 +      return false;
 +
-+   /* The mapper excludes eight 2 MiB staging slots from its reported range.
-+    * Reserve their overlap in the ordinary BO bitmap as well. */
-+   const uint64_t staging_end = end + 8 * RADV_PS5_LARGE_BYTES;
-+   if (staging_end > RADV_PS5_GPU_ADDRESS_LIMIT)
-+      return false;
 +   const uint64_t region_end = RADV_PS5_REGION_BASE + RADV_PS5_REGION_BYTES;
-+   void *staging = (void *)(uintptr_t)end;
-+   if (sceKernelReserveVirtualRange(&staging, 8 * RADV_PS5_LARGE_BYTES,
-+                                    PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
-+       staging != (void *)(uintptr_t)end) {
-+      if (staging != (void *)(uintptr_t)end)
-+         sceKernelMunmap(staging, 8 * RADV_PS5_LARGE_BYTES);
-+      return false;
-+   }
-+   const uint64_t slot_start = MAX2(end, RADV_PS5_REGION_BASE);
-+   const uint64_t slot_end = MIN2(staging_end, region_end);
-+   if (slot_end > slot_start &&
-+       !radv_ps5_granules_take_at(&radv_ps5_region,
-+                                 (uint32_t)((slot_start - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES),
-+                                 (uint32_t)((slot_end - slot_start) / RADV_PS5_LARGE_BYTES))) {
-+      sceKernelMunmap(staging, 8 * RADV_PS5_LARGE_BYTES);
-+      return false;
-+   }
-+
 +   const uint64_t shared_start = MAX2(start, RADV_PS5_REGION_BASE);
 +   const uint64_t shared_end = MIN2(end, region_end);
 +   if (shared_end > shared_start) {
@@ -165,14 +141,10 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +      else
 +         start = MAX2(start, RADV_PS5_WINDOW_BASE + RADV_PS5_WINDOW_BYTES);
 +   }
-+   if (end <= start || end - start > UINT32_MAX * RADV_PS5_LARGE_BYTES) {
-+      sceKernelMunmap(staging, 8 * RADV_PS5_LARGE_BYTES);
++   if (end <= start || end - start > UINT32_MAX * RADV_PS5_LARGE_BYTES)
 +      return false;
-+   }
-+   if (!radv_ps5_granules_init(&radv_ps5_prt_external, start, end - start, RADV_PS5_LARGE_BYTES)) {
-+      sceKernelMunmap(staging, 8 * RADV_PS5_LARGE_BYTES);
++   if (!radv_ps5_granules_init(&radv_ps5_prt_external, start, end - start, RADV_PS5_LARGE_BYTES))
 +      return false;
-+   }
 +   radv_ps5_prt_start = start;
 +   radv_ps5_prt_end = end;
 +   radv_ps5_prt_last = radv_ps5_prt_external.count;
@@ -188,7 +160,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +
  static void
  radv_ps5_platform_once(void)
-@@ -1143,33 +1258,3 @@
+@@ -1143,33 +1231,3 @@
 -/* A sparse resource is a range of the device-memory region. A bound piece is
 - * a buffer's direct memory mapped there at a fixed address; an unbound piece
 - * is the shared zero block, so an access to it neither faults nor reaches any
@@ -225,7 +197,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +/* Sparse resources claim GPU-only VA through AMPR, which marks every
 + * unbound page nonresident and supplies the hardware's PRT read behavior. */
 +
-@@ -1190,10 +1305,1 @@
+@@ -1190,10 +1278,1 @@
 -   const int64_t zero = radv_ps5_zero_block();
 -   if (zero < 0)
 -      return false;
@@ -237,12 +209,12 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   }
 -   return true;
 +   return ps5_prt_unmap_to_prt(at, bytes);
-@@ -1208,3 +1314,1 @@
+@@ -1208,3 +1287,1 @@
 -   if (memory->piece_count)
 -      return radv_ps5_direct_map_range(memory->pieces, memory->piece_count, offset, bytes, radv_ps5_map_gpu_piece, at);
 -   return memory->physical >= 0 && radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
 +   return ps5_prt_map(at, bytes, memory, offset);
-@@ -1213,21 +1290,0 @@
+@@ -1213,21 +1263,0 @@
 -/* A range in the window: a reservation where the kernel puts one it is given
 - * no address for, or at the captured address if nothing took it since, as
 - * window buffers are placed (radv_ps5_memory_alloc). */
@@ -264,7 +236,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   return true;
 -}
 -
-@@ -1238,3 +1346,12 @@
+@@ -1238,3 +1319,12 @@
 -   if (window32)
 -      return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
 -   if (bytes > RADV_PS5_REGION_BYTES)
@@ -280,22 +252,22 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +   const bool ready = radv_ps5_prt_ready;
 +   simple_mtx_unlock(&radv_ps5_prt_lock);
 +   if (!ready || bytes > radv_ps5_prt_end - radv_ps5_prt_start)
-@@ -1243,2 +1360,2 @@
+@@ -1243,2 +1333,2 @@
 -   const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
 -   /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
 +   const uint32_t granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
 +   struct radv_ps5_granules *const allocator = radv_ps5_prt_shared ? &radv_ps5_region : &radv_ps5_prt_external;
-@@ -1247,2 +1364,2 @@
+@@ -1247,2 +1337,2 @@
 -      if (replay_va < RADV_PS5_REGION_BASE || (replay_va - RADV_PS5_REGION_BASE) % RADV_PS5_LARGE_BYTES ||
 -          (replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES > UINT32_MAX)
 +      if (replay_va < radv_ps5_prt_start || replay_va % RADV_PS5_LARGE_BYTES ||
 +          replay_va > radv_ps5_prt_end - (uint64_t)granules * RADV_PS5_LARGE_BYTES)
-@@ -1250,2 +1367,2 @@
+@@ -1250,2 +1340,2 @@
 -      granule = (uint32_t)((replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES);
 -      if (!radv_ps5_granules_take_at(&radv_ps5_region, granule, granules))
 +      granule = (uint32_t)((replay_va - allocator->base) / RADV_PS5_LARGE_BYTES);
 +      if (!radv_ps5_granules_take_at(allocator, granule, granules))
-@@ -1254,2 +1371,5 @@
+@@ -1254,2 +1344,5 @@
 -      granule = replayable ? radv_ps5_granules_take_top(&radv_ps5_region, granules, 1)
 -                           : radv_ps5_granules_take(&radv_ps5_region, granules, 1);
 +      /* Capture/replay takes the highest free address within AMPR's range. */
@@ -303,10 +275,10 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +                                                                 radv_ps5_prt_last, granules)
 +                           : radv_ps5_granules_take_between(allocator, radv_ps5_prt_first,
 +                                                              radv_ps5_prt_last, granules);
-@@ -1259,1 +1380,1 @@
+@@ -1259,1 +1353,1 @@
 -   uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
 +   uint8_t *const va = (uint8_t *)(uintptr_t)(allocator->base + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
-@@ -1261,13 +1382,13 @@
+@@ -1261,13 +1355,13 @@
 -   void *reserved = va;
 -   if (sceKernelReserveVirtualRange(&reserved, span, PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
 -       reserved != va) {
@@ -333,11 +305,11 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +      radv_ps5_queue_mark_lost(radv_ps5_queue_get());
 +      return false;
 +   }
-@@ -1278,1 +1396,2 @@
+@@ -1278,1 +1369,2 @@
 -   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
 +   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
 +                                    .granules = granules, .prt_external = !radv_ps5_prt_shared};
-@@ -1281,3 +1393,10 @@
+@@ -1281,3 +1366,10 @@
 -   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
 -      return; /* A live GPU VA must not be recycled. */
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);

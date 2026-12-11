@@ -10,13 +10,14 @@
 #define START UINT64_C(0x4000000000)
 #define END (START + UINT64_C(0x2000000))
 #define PAGE UINT64_C(0x4000)
-#define STAGING (END - UINT64_C(0x1000000))
+#define CHUNK UINT64_C(0x200000)
+#define DONATION UINT64_C(0x4000000)
 
 struct command { uint32_t type, offset, count, bytes; void *base; };
 struct result { int32_t result; uint32_t error_offset; };
-static uint32_t id, waited_id, waits, maps, prt_maps, remaps, unmaps, releases, range_calls;
+static uint32_t id, waited_id, waits, maps, prt_maps, unmaps, releases, range_calls, donations;
 static uint64_t expected_va, expected_direct;
-static bool fail_wait, vacated, current_cleanup;
+static bool fail_wait, inject_rc4, injected_rc4;
 
 void *mock_dlopen(const char *name, int flags)
 {
@@ -40,43 +41,30 @@ static void *base(const struct command *cb) { return cb->base; }
 static uint32_t offset(const struct command *cb) { return cb->offset; }
 static int64_t map_as_prt(struct command *cb, uint64_t va, uint64_t bytes)
 {
-   assert(bytes == PAGE || bytes == UINT64_C(0x200000));
-   assert(va == STAGING || va == expected_va);
-   current_cleanup = false;
+   assert(bytes == CHUNK);
+   assert(va == expected_va + (unmaps < 2 ? unmaps * CHUNK : 0));
    ++prt_maps; cb->offset += 16; ++cb->count;
    return 0;
 }
 static int64_t map_direct(struct command *cb, uint64_t va, uint64_t physical,
                           uint64_t bytes, int type, int access)
 {
-   assert(va == STAGING + (maps % 8) * UINT64_C(0x200000));
+   assert(va == expected_va);
    assert(physical == expected_direct && bytes == PAGE);
    assert(type == 12 && access == 0x33);
-   current_cleanup = false;
    ++maps; cb->offset += 28; ++cb->count;
-   return 0;
-}
-static int64_t remap_into_prt(struct command *cb, uint64_t va, uint64_t source,
-                               uint64_t bytes, int access, uint32_t opcode)
-{
-   assert(va == expected_va && source == STAGING + ((maps - 1) % 8) * UINT64_C(0x200000) &&
-          bytes == PAGE);
-   assert(access == 0x33 && opcode == 0x3f3);
-   ++remaps; cb->offset += 28; ++cb->count;
    return 0;
 }
 static int64_t unmap_to_prt(struct command *cb, uint64_t va, uint64_t bytes)
 {
-   assert(va == expected_va && bytes == PAGE);
-   current_cleanup = false;
+   assert(va == expected_va + (unmaps < 2 ? unmaps * CHUNK : 0));
+   assert(bytes == (unmaps < 2 ? CHUNK : PAGE));
    ++unmaps; cb->offset += 16; ++cb->count;
    return 0;
 }
 static int64_t unmap(struct command *cb, uint64_t va, uint64_t bytes)
 {
-   assert((va >= STAGING && va < END && bytes == PAGE) ||
-          (va == expected_va && bytes == UINT64_C(0x200000)));
-   current_cleanup = va >= STAGING && maps != 0;
+   assert(va == expected_va && bytes == 2 * CHUNK);
    ++releases; cb->offset += 16; ++cb->count;
    return 0;
 }
@@ -85,7 +73,10 @@ static int64_t submit(void *buffer, uint32_t offset_bytes, uint32_t priority,
 {
    assert(buffer && offset_bytes && offset_bytes <= 4096 && priority == 1);
    *submit_id = ++id;
-   res->result = vacated && current_cleanup ? (int32_t)0x80020002u : 0;
+   res->result = inject_rc4 && prt_maps == 1 && !injected_rc4
+                 ? (int32_t)0x80020004u : 0;
+   if (res->result)
+      injected_rc4 = true;
    return 0;
 }
 static int64_t wait_completion(uint32_t submit_id)
@@ -96,12 +87,22 @@ static int64_t wait_completion(uint32_t submit_id)
    if (fail_wait) { fail_wait = false; return 0x80020016; }
    return 0;
 }
+int64_t sceKernelGetDirectMemorySize(void) { return INT64_C(12) << 30; }
+static int64_t give_direct(uint64_t start, uint64_t end, uint64_t bytes, uint64_t alignment,
+                           uint32_t usage, int64_t *physical)
+{
+   assert(start == 0 && end == (UINT64_C(12) << 30));
+   assert(bytes == DONATION && alignment == CHUNK && usage == 1 && physical);
+   *physical = (int64_t)(UINT64_C(0x20000000) + donations * DONATION);
+   ++donations;
+   return 0;
+}
 static void ranges(uint64_t *start, uint64_t *end, uint64_t *multi_start, uint64_t *multi_end)
 {
    ++range_calls;
    *start = START; *end = END;
-   *multi_start = END + UINT64_C(0x200000);
-   *multi_end = *multi_start + UINT64_C(0x200000);
+   *multi_start = END + CHUNK;
+   *multi_end = *multi_start + CHUNK;
 }
 
 void *mock_dlsym(void *module, const char *symbol)
@@ -116,8 +117,8 @@ void *mock_dlsym(void *module, const char *symbol)
    SYMBOL("CommandBufferGetCurrentOffset", offset);
    SYMBOL("AmmCommandBufferMapAsPrt", map_as_prt);
    SYMBOL("AmmCommandBufferMapDirect", map_direct);
-   SYMBOL("AmmCommandBufferRemapIntoPrt", remap_into_prt);
    SYMBOL("AmmCommandBufferUnmapToPrt", unmap_to_prt);
+   SYMBOL("AmmGiveDirectMemory", give_direct);
    SYMBOL("AmmCommandBufferUnmap", unmap);
    SYMBOL("AmmSubmitCommandBuffer2", submit);
    SYMBOL("AmmWaitCommandBufferCompletion", wait_completion);
@@ -129,31 +130,33 @@ void *mock_dlsym(void *module, const char *symbol)
 
 int main(int argc, char **argv)
 {
-   vacated = argc > 1 && !strcmp(argv[1], "vacated");
+   inject_rc4 = argc > 1 && !strcmp(argv[1], "retry");
    uint64_t start = 0, end = 0;
    expected_va = START;
    expected_direct = UINT64_C(0x100000) + PAGE;
    assert(ps5_prt_available());
    assert(ps5_prt_available());
-   assert(!range_calls && !waits && !prt_maps && !releases);
+   assert(!range_calls && !waits && !prt_maps && !releases && !donations);
    assert(ps5_prt_range(&start, &end));
-   assert(start == START && end == STAGING);
-   assert(range_calls == 1 && !prt_maps && !releases && !waits);
+   assert(start == START && end == END);
+   assert(range_calls == 1 && !prt_maps && !releases && !waits && !donations);
    assert(!ps5_prt_into((void *)(uintptr_t)(end - PAGE), 2 * PAGE));
    assert(!ps5_prt_into((void *)(uintptr_t)start, PAGE - 1));
-   assert(ps5_prt_into((void *)(uintptr_t)start, UINT64_C(0x200000)));
+   assert(ps5_prt_into((void *)(uintptr_t)start, 2 * CHUNK));
+   assert(prt_maps == 2 + (unsigned)inject_rc4 && unmaps == 2);
+   assert(donations == 1 + (unsigned)inject_rc4);
    struct radv_ps5_memory bo = {.physical = UINT64_C(0x100000), .bytes = 4 * PAGE};
    assert(ps5_prt_map((void *)(uintptr_t)start, PAGE, &bo, PAGE));
-   assert(maps == 1 && remaps == 1 && releases == 1);
+   assert(maps == 1 && unmaps == 2 && releases == 0);
    assert(ps5_prt_unmap_to_prt((void *)(uintptr_t)start, PAGE));
    assert(ps5_prt_map((void *)(uintptr_t)start, PAGE, &bo, PAGE));
-   assert(maps == 2 && remaps == 2 && releases == (vacated ? 1u : 2u));
+   assert(maps == 2 && unmaps == 3 && releases == 0);
    assert(ps5_prt_unmap_to_prt((void *)(uintptr_t)start, PAGE));
-   assert(ps5_prt_release((void *)(uintptr_t)start, UINT64_C(0x200000)));
-   assert(ps5_prt_wait());
+   assert(ps5_prt_release((void *)(uintptr_t)start, 2 * CHUNK));
+   assert(unmaps == 4 && releases == 1 && ps5_prt_wait());
    fail_wait = true;
-   assert(!ps5_prt_into((void *)(uintptr_t)start, PAGE));
+   assert(!ps5_prt_into((void *)(uintptr_t)start, CHUNK));
    assert(!ps5_prt_range(&start, &end)); /* no success after hardware failure */
-   puts("AMPR marshaling, alignment, completion, and failure latch PASS");
+   puts("AMPR lazy donation, chunked PRT, direct bind, unbind, retry and failure latch PASS");
    return 0;
 }

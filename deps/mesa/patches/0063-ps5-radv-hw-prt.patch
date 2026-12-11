@@ -16,7 +16,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,353 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -31,7 +31,8 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +#include <stdlib.h>
 +#include <string.h>
 +
-+enum { PRT_DIRECT_TYPE = 12, PRT_BUFFER_BYTES = 4096, PRT_STAGING_SLOTS = 8 };
++enum { PRT_DIRECT_TYPE = 12, PRT_BUFFER_BYTES = 4096, PRT_POOL_CHUNK = 64 * 1024 * 1024,
++       PRT_POOL_LIMIT = 256 * 1024 * 1024 };
 +#define PRT_ALIGN RADV_PS5_LARGE_BYTES
 +#define PRT_ACCESS (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | \
 +                    PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
@@ -45,10 +46,9 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   pthread_mutex_t lock;
 +   bool initialized, ready, resolved, available;
 +   void *module;
-+   uint64_t start, end, multimap_start, multimap_end, staging, current_staging;
-+   uint32_t last_id;
++   uint64_t start, end, multimap_start, multimap_end;
++   uint32_t last_id, donated;
 +   bool have_id;
-+   unsigned next_staging, cleanup_semantics; /* 0 unknown, 1 vacated, 2 retained */
 +   void (*construct)(void *);
 +   void (*destroy)(void *);
 +   int64_t (*set_buffer)(void *, void *, uint32_t);
@@ -56,9 +56,9 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   uint32_t (*offset)(const void *);
 +   int64_t (*map_as_prt)(void *, uint64_t, uint64_t);
 +   int64_t (*map_direct)(void *, uint64_t, uint64_t, uint64_t, int32_t, int32_t);
-+   int64_t (*remap_into_prt)(void *, uint64_t, uint64_t, uint64_t, int32_t, uint32_t);
 +   int64_t (*unmap_to_prt)(void *, uint64_t, uint64_t);
 +   int64_t (*unmap)(void *, uint64_t, uint64_t);
++   int64_t (*give_direct)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, int64_t *);
 +   int64_t (*submit)(void *, uint32_t, uint32_t, struct prt_result *, uint32_t *);
 +   int64_t (*wait)(uint32_t);
 +   void (*get_ranges)(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
@@ -109,9 +109,9 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   PRT_SYMBOL(offset, "CommandBufferGetCurrentOffset");
 +   PRT_SYMBOL(map_as_prt, "AmmCommandBufferMapAsPrt");
 +   PRT_SYMBOL(map_direct, "AmmCommandBufferMapDirect");
-+   PRT_SYMBOL(remap_into_prt, "AmmCommandBufferRemapIntoPrt");
 +   PRT_SYMBOL(unmap_to_prt, "AmmCommandBufferUnmapToPrt");
 +   PRT_SYMBOL(unmap, "AmmCommandBufferUnmap");
++   PRT_SYMBOL(give_direct, "AmmGiveDirectMemory");
 +   PRT_SYMBOL(submit, "AmmSubmitCommandBuffer2");
 +   PRT_SYMBOL(wait, "AmmWaitCommandBufferCompletion");
 +   PRT_SYMBOL(get_ranges, "AmmGetVirtualAddressRanges");
@@ -143,15 +143,10 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   prt_log("AMM ranges start=0x%016" PRIx64 " end=0x%016" PRIx64
 +           " multimap_start=0x%016" PRIx64 " multimap_end=0x%016" PRIx64,
 +           prt.start, prt.end, prt.multimap_start, prt.multimap_end);
-+   /* Keep eight distinct 2 MiB source slots outside the allocable PRT VA
-+    * interval, so another bind cannot reuse a source before cleanup. */
 +   uint64_t aligned_end = prt.end & ~(PRT_ALIGN - 1);
-+   if (prt.start >= aligned_end || aligned_end - prt.start < (PRT_STAGING_SLOTS + 1) * PRT_ALIGN ||
-+       aligned_end > RADV_PS5_GPU_ADDRESS_LIMIT)
-+      return prt_fail("AMM range has no PRT and staging pages", -1);
-+   prt.staging = aligned_end - PRT_STAGING_SLOTS * PRT_ALIGN;
-+   prt.current_staging = prt.staging;
-+   prt.end = prt.staging;
++   if (prt.start >= aligned_end || aligned_end > RADV_PS5_GPU_ADDRESS_LIMIT)
++      return prt_fail("AMM range has no PRT pages", -1);
++   prt.end = aligned_end;
 +   prt.ready = true;
 +   return true;
 +}
@@ -166,8 +161,27 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +
 +enum prt_op { PRT_INTO, PRT_MAP, PRT_UNMAP_TO_PRT, PRT_RELEASE };
 +
++/* GiveDirectMemory allocates and irrevocably assigns physical memory to the
++ * mapper's AUTO pool. It must never be released from this process. */
 +static bool
-+prt_command_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical, bool cleanup)
++prt_donate_locked(void)
++{
++   if (prt.donated >= PRT_POOL_LIMIT)
++      return false;
++   int64_t physical = -1;
++   int64_t rc = prt.give_direct(0, sceKernelGetDirectMemorySize(), PRT_POOL_CHUNK,
++                                PRT_ALIGN, 1, &physical);
++   prt_log("AMM GiveDirectMemory va=0x0 len=0x%x physical=0x%016" PRIx64 " rc=0x%08" PRIx32,
++           (unsigned)PRT_POOL_CHUNK, (uint64_t)physical, (uint32_t)rc);
++   if (rc)
++      return prt_fail("GiveDirectMemory", rc);
++   prt.donated += PRT_POOL_CHUNK;
++   return true;
++}
++
++static int64_t
++prt_submit_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical,
++                  uint32_t *error_offset)
 +{
 +   struct prt_command command = {0};
 +   _Alignas(64) unsigned char storage[PRT_BUFFER_BYTES] = {0};
@@ -182,9 +196,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +      rc = prt.map_as_prt(&command, va, len);
 +      break;
 +   case PRT_MAP:
-+      rc = prt.map_direct(&command, prt.current_staging, physical, len, PRT_DIRECT_TYPE, PRT_ACCESS);
-+      if (!rc)
-+         rc = prt.remap_into_prt(&command, va, prt.current_staging, len, PRT_ACCESS, 0x3f3);
++      rc = prt.map_direct(&command, va, physical, len, PRT_DIRECT_TYPE, PRT_ACCESS);
 +      break;
 +   case PRT_UNMAP_TO_PRT:
 +      rc = prt.unmap_to_prt(&command, va, len);
@@ -201,34 +213,44 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +      else
 +         rc = prt.submit(base, offset, 1, &result, &id);
 +   }
++   prt_log("AMM %s submit va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32,
++           op == PRT_INTO ? "MapAsPrt" : op == PRT_MAP ? "MapDirect" :
++           op == PRT_RELEASE ? "Unmap" : "UnmapToPrt", va, len, (uint32_t)rc);
 +   if (!rc) {
 +      prt.last_id = id;
 +      prt.have_id = true;
 +      rc = prt.wait(id);
++      prt_log("AMM WaitCompletion va=0x%016" PRIx64 " len=0x%" PRIx64 " id=%u rc=0x%08" PRIx32,
++              va, len, id, (uint32_t)rc);
 +      if (!rc)
 +         prt.have_id = false;
 +      if (!rc) {
 +         rc = result.result;
-+         /* ENOENT from this sole Unmap command means RemapIntoPrt already
-+          * removed its source. Do not mask any other mapper failure. */
-+         if (cleanup && op == PRT_RELEASE && (uint32_t)rc == 0x80020002 &&
-+             result.error_offset == 0 && !prt.cleanup_semantics) {
-+            prt.cleanup_semantics = 1;
-+            prt_log("AMM RemapIntoPrt vacates source (Unmap returned ENOENT)");
-+            rc = 0;
-+         }
++         *error_offset = result.error_offset;
 +      }
-+      if (rc)
-+         prt_log("mapper completion rc=0x%08" PRIx32 " offset=%u",
-+                 (uint32_t)rc, result.error_offset);
++      if (!prt.have_id)
++         prt_log("AMM %s completion va=0x%016" PRIx64 " len=0x%" PRIx64
++                 " rc=0x%08" PRIx32 " offset=%u",
++                 op == PRT_INTO ? "MapAsPrt" : op == PRT_MAP ? "MapDirect" :
++                 op == PRT_RELEASE ? "Unmap" : "UnmapToPrt",
++                 va, len, (uint32_t)result.result, result.error_offset);
 +   }
 +done:
 +   prt.destroy(&command);
-+   if (!rc && cleanup && op == PRT_RELEASE && !prt.cleanup_semantics) {
-+      prt.cleanup_semantics = 2;
-+      prt_log("AMM RemapIntoPrt retains source; Unmap cleaned staging VA");
-+   }
-+   return rc ? prt_fail(op == PRT_MAP ? "MapDirect+RemapIntoPrt" :
++   return rc;
++}
++
++static bool
++prt_command_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical)
++{
++   uint32_t offset = UINT32_MAX;
++   int64_t rc = prt_submit_locked(op, va, len, physical, &offset);
++   /* A completion failure on the first packet can mean the AUTO pool ran
++    * dry. Never replay commands after partial progress. */
++   if (op == PRT_INTO && (uint32_t)rc == 0x80020004 && offset == 0 &&
++       prt_donate_locked())
++      rc = prt_submit_locked(op, va, len, physical, &offset);
++   return rc ? prt_fail(op == PRT_MAP ? "MapDirect" :
 +                        op == PRT_INTO ? "MapAsPrt" :
 +                        op == PRT_RELEASE ? "Unmap" : "UnmapToPrt", rc) : true;
 +}
@@ -253,7 +275,17 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +{
 +   uint64_t va = (uint64_t)(uintptr_t)address;
 +   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_valid_locked(va, len) && prt_command_locked(PRT_INTO, va, len, 0, false);
++   bool ok = prt_valid_locked(va, len) && (prt.donated || prt_donate_locked());
++   /* 10.60's MapAsPrt draws AUTO physical backing; immediately return that
++    * backing while keeping the VA in the hardware PRT state. */
++   for (uint64_t done = 0; ok && done < len;) {
++      uint64_t bytes = len - done;
++      if (bytes > PRT_ALIGN)
++         bytes = PRT_ALIGN;
++      ok = prt_command_locked(PRT_INTO, va + done, bytes, 0) &&
++           prt_command_locked(PRT_UNMAP_TO_PRT, va + done, bytes, 0);
++      done += bytes;
++   }
 +   pthread_mutex_unlock(&prt.lock);
 +   return ok;
 +}
@@ -270,12 +302,8 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +      uint64_t bytes = len - done;
 +      if (bytes > PRT_ALIGN)
 +         bytes = PRT_ALIGN;
-+      prt.current_staging = prt.staging + (prt.next_staging++ % PRT_STAGING_SLOTS) * PRT_ALIGN;
 +      if (!prt_command_locked(PRT_MAP, map->va + offset + done, bytes,
-+                              (uint64_t)physical + done, false))
-+         return false;
-+      if (prt.cleanup_semantics != 1 &&
-+          !prt_command_locked(PRT_RELEASE, prt.current_staging, bytes, 0, true))
++                              (uint64_t)physical + done))
 +         return false;
 +      done += bytes;
 +   }
@@ -307,7 +335,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   uint64_t va = (uint64_t)(uintptr_t)address;
 +   pthread_mutex_lock(&prt.lock);
 +   bool ok = prt_valid_locked(va, len) &&
-+             prt_command_locked(PRT_UNMAP_TO_PRT, va, len, 0, false);
++             prt_command_locked(PRT_UNMAP_TO_PRT, va, len, 0);
 +   pthread_mutex_unlock(&prt.lock);
 +   return ok;
 +}
@@ -317,7 +345,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +{
 +   uint64_t va = (uint64_t)(uintptr_t)address;
 +   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_valid_locked(va, len) && prt_command_locked(PRT_RELEASE, va, len, 0, false);
++   bool ok = prt_valid_locked(va, len) && prt_command_locked(PRT_RELEASE, va, len, 0);
 +   pthread_mutex_unlock(&prt.lock);
 +   return ok;
 +}
