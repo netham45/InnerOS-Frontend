@@ -8,15 +8,15 @@
 #include "radv_ps5_platform.h"
 
 #define START UINT64_C(0x4000000000)
-#define END (START + UINT64_C(0x800000))
+#define END (START + UINT64_C(0x2000000))
 #define PAGE UINT64_C(0x4000)
-#define STAGING (END - UINT64_C(0x200000))
+#define STAGING (END - UINT64_C(0x1000000))
 
 struct command { uint32_t type, offset, count, bytes; void *base; };
 struct result { int32_t result; uint32_t error_offset; };
 static uint32_t id, waits, maps, prt_maps, remaps, unmaps, releases;
 static uint64_t expected_va, expected_direct;
-static bool fail_wait;
+static bool fail_wait, vacated, current_cleanup;
 
 void *mock_dlopen(const char *name, int flags)
 {
@@ -42,35 +42,41 @@ static int64_t map_as_prt(struct command *cb, uint64_t va, uint64_t bytes)
 {
    assert(bytes == PAGE || bytes == UINT64_C(0x200000));
    assert(va == STAGING || va == expected_va);
+   current_cleanup = false;
    ++prt_maps; cb->offset += 16; ++cb->count;
    return 0;
 }
 static int64_t map_direct(struct command *cb, uint64_t va, uint64_t physical,
                           uint64_t bytes, int type, int access)
 {
-   assert(va == STAGING && physical == expected_direct && bytes == PAGE);
+   assert(va == STAGING + (maps % 8) * UINT64_C(0x200000));
+   assert(physical == expected_direct && bytes == PAGE);
    assert(type == 12 && access == 0x33);
+   current_cleanup = false;
    ++maps; cb->offset += 28; ++cb->count;
    return 0;
 }
 static int64_t remap_into_prt(struct command *cb, uint64_t va, uint64_t source,
                                uint64_t bytes, int access, uint32_t opcode)
 {
-   assert(va == expected_va && source == STAGING && bytes == PAGE);
-   assert(access == 0x33 && opcode == 0);
+   assert(va == expected_va && source == STAGING + ((maps - 1) % 8) * UINT64_C(0x200000) &&
+          bytes == PAGE);
+   assert(access == 0x33 && opcode == 0x3f3);
    ++remaps; cb->offset += 28; ++cb->count;
    return 0;
 }
 static int64_t unmap_to_prt(struct command *cb, uint64_t va, uint64_t bytes)
 {
    assert(va == expected_va && bytes == PAGE);
+   current_cleanup = false;
    ++unmaps; cb->offset += 16; ++cb->count;
    return 0;
 }
 static int64_t unmap(struct command *cb, uint64_t va, uint64_t bytes)
 {
-   assert((va == STAGING && bytes == PAGE) ||
+   assert((va >= STAGING && va < END && bytes == PAGE) ||
           (va == expected_va && bytes == UINT64_C(0x200000)));
+   current_cleanup = va >= STAGING && maps != 0;
    ++releases; cb->offset += 16; ++cb->count;
    return 0;
 }
@@ -79,7 +85,7 @@ static int64_t submit(void *buffer, uint32_t offset_bytes, uint32_t priority,
 {
    assert(buffer && offset_bytes && offset_bytes <= 4096 && priority == 1);
    *submit_id = ++id;
-   res->result = 0;
+   res->result = vacated && current_cleanup ? (int32_t)0x80020002u : 0;
    return 0;
 }
 static int64_t wait_completion(uint32_t submit_id)
@@ -119,8 +125,9 @@ void *mock_dlsym(void *module, const char *symbol)
    return NULL;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+   vacated = argc > 1 && !strcmp(argv[1], "vacated");
    uint64_t start = 0, end = 0;
    expected_va = START;
    expected_direct = UINT64_C(0x100000) + PAGE;
@@ -132,7 +139,10 @@ int main(void)
    assert(ps5_prt_into((void *)(uintptr_t)start, UINT64_C(0x200000)));
    struct radv_ps5_memory bo = {.physical = UINT64_C(0x100000), .bytes = 4 * PAGE};
    assert(ps5_prt_map((void *)(uintptr_t)start, PAGE, &bo, PAGE));
-   assert(maps == 1 && remaps == 1);
+   assert(maps == 1 && remaps == 1 && releases == 2);
+   assert(ps5_prt_unmap_to_prt((void *)(uintptr_t)start, PAGE));
+   assert(ps5_prt_map((void *)(uintptr_t)start, PAGE, &bo, PAGE));
+   assert(maps == 2 && remaps == 2 && releases == (vacated ? 2u : 3u));
    assert(ps5_prt_unmap_to_prt((void *)(uintptr_t)start, PAGE));
    assert(ps5_prt_release((void *)(uintptr_t)start, UINT64_C(0x200000)));
    assert(ps5_prt_wait());
