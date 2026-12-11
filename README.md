@@ -73,7 +73,7 @@ to launcher settings `profiling.<name>` (true by default). Core sources
 `core_rec`, `core_prof`, and `core_coord` use the same settings. Records are
 streamed over the existing TCP log connection through fixed queues, not kept
 in full-window banks; overflowing queues or stalled subscribers lose records
-with per-kind drop counters in each window header.
+with totals in the window header and per-kind counts in associated drop lines.
 
 
 ### Development on PS5

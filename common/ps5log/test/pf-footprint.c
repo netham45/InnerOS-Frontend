@@ -48,17 +48,6 @@ int main(int argc, char **argv)
         ps5pf_enabled("hcpu") || unsetenv("INNEROS_PF") ||
         !ps5pf_enabled("gpud"))
         return 1;
-    if (argc > 1 && !strcmp(argv[1], "--hcpu")) {
-        if (setenv("INNEROS_PF", "hcpu", 1))
-            return 1;
-        ps5pf_init("comp");
-        if (!worker_started ||
-            atomic_load(&enabled) != (1u << PF_COMP) ||
-            atomic_load(&sources) != PF_SOURCE_HCPU)
-            return 1;
-        puts("frontend PF hcpu-only worker: PASS");
-        return 0;
-    }
     if (argc > 1 && !strcmp(argv[1], "--isolation")) {
         if (setenv("INNEROS_PF", "venus", 1))
             return 1;
@@ -70,10 +59,12 @@ int main(int argc, char **argv)
         atomic_store(&enabled, 1u << PF_GPUD);
         atomic_store(&sources, PF_SOURCE_GPUD);
         ps5pf_rec(0x1122, 7, 1001, 1002, 1, 2, 3);
+        ps5pf_rec(0x1200, 7, 1001, 1002, 1, 2, 3);
         if (atomic_load(&streams[PF_GPUD].head) != 1)
             return 1;
         atomic_store(&sources, PF_SOURCE_RADV);
         ps5pf_rec(0x1122, 7, 1001, 1002, 1, 2, 3);
+        ps5pf_rec(0x1000, 7, 1001, 1002, 1, 2, 3);
         ps5pf_rec(0x1200, 7, 1001, 1002, 1, 2, 3);
         if (atomic_load(&streams[PF_GPUD].head) != 2)
             return 1;
@@ -102,7 +93,7 @@ int main(int argc, char **argv)
         return 0;
     }
 #endif
-    if (argc > 1 && !strcmp(argv[1], "--stream")) {
+    if (argc > 1 && (!strcmp(argv[1], "--stream") || !strcmp(argv[1], "--hcpu"))) {
         if (ps5log_init("pf-test", 0))
             return 2;
         struct sockaddr_in address;
@@ -117,13 +108,24 @@ int main(int argc, char **argv)
         if (pthread_create(&reader, NULL, read_tcp, (void *)&fd) ||
             ps5log_wait_client(1000))
             return 2;
-        ps5pf_init("gpud");
+        const int hcpu = !strcmp(argv[1], "--hcpu");
+        if (hcpu && setenv("INNEROS_PF", "hcpu", 1))
+            return 2;
+        ps5pf_init(hcpu ? "comp" : "gpud");
+        if (hcpu && (!worker_started ||
+                     atomic_load(&enabled) != (1u << PF_COMP) ||
+                     atomic_load(&sources) != PF_SOURCE_HCPU))
+            return 2;
         struct timespec begin, now, nap = { 0, 1000000 };
         clock_gettime(CLOCK_MONOTONIC, &begin);
         do {
-            const uint64_t t = ps5pf_now_ns();
-            if (t)
-                ps5pf_rec(0x1000, 7, t, t + 1000, 1, 2, 3);
+            if (hcpu) {
+                ps5pf_thread_cpu_tick("comp-main");
+            } else {
+                const uint64_t t = ps5pf_now_ns();
+                if (t)
+                    ps5pf_rec(0x1000, 7, t, t + 1000, 1, 2, 3);
+            }
             nanosleep(&nap, NULL);
             clock_gettime(CLOCK_MONOTONIC, &now);
         } while ((now.tv_sec - begin.tv_sec) * 1000000000L +
