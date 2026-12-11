@@ -14,7 +14,7 @@
 
 struct command { uint32_t type, offset, count, bytes; void *base; };
 struct result { int32_t result; uint32_t error_offset; };
-static uint32_t id, waits, maps, prt_maps, remaps, unmaps, releases;
+static uint32_t id, waited_id, waits, maps, prt_maps, remaps, unmaps, releases;
 static uint64_t expected_va, expected_direct;
 static bool fail_wait, vacated, current_cleanup;
 
@@ -90,7 +90,8 @@ static int64_t submit(void *buffer, uint32_t offset_bytes, uint32_t priority,
 }
 static int64_t wait_completion(uint32_t submit_id)
 {
-   assert(submit_id == id);
+   assert(submit_id == id && submit_id != waited_id);
+   waited_id = submit_id;
    ++waits;
    if (fail_wait) { fail_wait = false; return 0x80020016; }
    return 0;
