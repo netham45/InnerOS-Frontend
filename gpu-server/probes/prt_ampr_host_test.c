@@ -14,7 +14,7 @@
 
 struct command { uint32_t type, offset, count, bytes; void *base; };
 struct result { int32_t result; uint32_t error_offset; };
-static uint32_t id, waited_id, waits, maps, prt_maps, remaps, unmaps, releases;
+static uint32_t id, waited_id, waits, maps, prt_maps, remaps, unmaps, releases, range_calls;
 static uint64_t expected_va, expected_direct;
 static bool fail_wait, vacated, current_cleanup;
 
@@ -98,6 +98,7 @@ static int64_t wait_completion(uint32_t submit_id)
 }
 static void ranges(uint64_t *start, uint64_t *end, uint64_t *multi_start, uint64_t *multi_end)
 {
+   ++range_calls;
    *start = START; *end = END;
    *multi_start = END + UINT64_C(0x200000);
    *multi_end = *multi_start + UINT64_C(0x200000);
@@ -132,18 +133,21 @@ int main(int argc, char **argv)
    uint64_t start = 0, end = 0;
    expected_va = START;
    expected_direct = UINT64_C(0x100000) + PAGE;
+   assert(ps5_prt_available());
+   assert(ps5_prt_available());
+   assert(!range_calls && !waits && !prt_maps && !releases);
    assert(ps5_prt_range(&start, &end));
    assert(start == START && end == STAGING);
-   assert(prt_maps == 1 && releases == 1 && waits == 2); /* 16 KiB self-test */
+   assert(range_calls == 1 && !prt_maps && !releases && !waits);
    assert(!ps5_prt_into((void *)(uintptr_t)(end - PAGE), 2 * PAGE));
    assert(!ps5_prt_into((void *)(uintptr_t)start, PAGE - 1));
    assert(ps5_prt_into((void *)(uintptr_t)start, UINT64_C(0x200000)));
    struct radv_ps5_memory bo = {.physical = UINT64_C(0x100000), .bytes = 4 * PAGE};
    assert(ps5_prt_map((void *)(uintptr_t)start, PAGE, &bo, PAGE));
-   assert(maps == 1 && remaps == 1 && releases == 2);
+   assert(maps == 1 && remaps == 1 && releases == 1);
    assert(ps5_prt_unmap_to_prt((void *)(uintptr_t)start, PAGE));
    assert(ps5_prt_map((void *)(uintptr_t)start, PAGE, &bo, PAGE));
-   assert(maps == 2 && remaps == 2 && releases == (vacated ? 2u : 3u));
+   assert(maps == 2 && remaps == 2 && releases == (vacated ? 1u : 2u));
    assert(ps5_prt_unmap_to_prt((void *)(uintptr_t)start, PAGE));
    assert(ps5_prt_release((void *)(uintptr_t)start, UINT64_C(0x200000)));
    assert(ps5_prt_wait());

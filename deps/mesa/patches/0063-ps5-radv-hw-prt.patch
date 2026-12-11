@@ -16,7 +16,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,325 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -43,7 +43,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +
 +static struct {
 +   pthread_mutex_t lock;
-+   bool initialized, ready, tested;
++   bool initialized, ready, resolved, available;
 +   void *module;
 +   uint64_t start, end, multimap_start, multimap_end, staging, current_staging;
 +   uint32_t last_id;
@@ -88,11 +88,11 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +}
 +
 +static bool
-+prt_init_locked(void)
++prt_resolve_locked(void)
 +{
-+   if (prt.initialized)
-+      return prt.ready;
-+   prt.initialized = true;
++   if (prt.resolved)
++      return prt.available;
++   prt.resolved = true;
 +   prt.module = dlopen("libSceAmpr.sprx", RTLD_NOW | RTLD_LOCAL);
 +   if (!prt.module) {
 +      prt_log("PRT disabled dlopen libSceAmpr.sprx: %s", dlerror());
@@ -116,6 +116,29 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   PRT_SYMBOL(wait, "AmmWaitCommandBufferCompletion");
 +   PRT_SYMBOL(get_ranges, "AmmGetVirtualAddressRanges");
 +#undef PRT_SYMBOL
++   prt.available = true;
++   return true;
++}
++
++/* Resolve exports at device creation; defer every AMPR/libkernel call until
++ * the first sparse VA reservation. The caller holds prt.lock throughout. */
++bool
++ps5_prt_available(void)
++{
++   pthread_mutex_lock(&prt.lock);
++   bool available = prt_resolve_locked();
++   pthread_mutex_unlock(&prt.lock);
++   return available;
++}
++
++static bool
++prt_init_locked(void)
++{
++   if (prt.initialized)
++      return prt.ready;
++   prt.initialized = true;
++   if (!prt_resolve_locked())
++      return false;
 +   prt.get_ranges(&prt.start, &prt.end, &prt.multimap_start, &prt.multimap_end);
 +   prt_log("AMM ranges start=0x%016" PRIx64 " end=0x%016" PRIx64
 +           " multimap_start=0x%016" PRIx64 " multimap_end=0x%016" PRIx64,
@@ -217,14 +240,6 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +      return false;
 +   pthread_mutex_lock(&prt.lock);
 +   bool ok = prt_init_locked();
-+   if (ok && !prt.tested) {
-+      prt.tested = true;
-+      /* Probe the retail libkernel writer's actual 16 KiB PRT granularity. */
-+      ok = prt_command_locked(PRT_INTO, prt.staging, RADV_PS5_PAGE_BYTES, 0, false) &&
-+           prt_command_locked(PRT_RELEASE, prt.staging, RADV_PS5_PAGE_BYTES, 0, false);
-+      if (ok)
-+         prt_log("AMM 16 KiB MapAsPrt/Unmap completed");
-+   }
 +   if (ok) {
 +      *start = prt.start;
 +      *end = prt.end;

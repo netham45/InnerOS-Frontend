@@ -191,9 +191,12 @@ the mapper's reported range, coordinates its granules with ordinary BOs, and
 uses PRT PTEs for nonresident pages. Mapper failure loses the queue and retains
 uncertain VA instead of recycling it.
 
-The console advertises sparse residency and strict nonresident reads only when
-AMPR initialization succeeds; otherwise its sparse features are disabled while
-non-sparse Vulkan remains available.
+At device creation, the console resolves AMPR exports without calling AMPR or
+libkernel's mapper. It advertises sparse residency when those exports exist;
+the first sparse VA reservation initializes the mapper under a lock, reserves
+the eight 2 MiB staging slots and the sparse VA with the kernel before mapping
+them, and fails allocation with `VK_ERROR_OUT_OF_DEVICE_MEMORY` if initialization
+fails. Non-sparse Vulkan never queries the AMM range or submits mapper commands.
 The host model does not claim PRT. Its regression
 `deps/mesa/tests/radv-sparse-binding.c` checks 16 KiB alignment and fixed
 bind/unbind/rebind aliases at both ordinary and 32-bit VAs; GPU residency and
