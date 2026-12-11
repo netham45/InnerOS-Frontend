@@ -7,7 +7,7 @@
 #include <string.h>
 #include "radv_ps5_platform.h"
 
-#define START UINT64_C(0x4000000000)
+#define START UINT64_C(0x80000000000)
 #define END (START + UINT64_C(0x2000000))
 #define PAGE UINT64_C(0x4000)
 #define CHUNK UINT64_C(0x200000)

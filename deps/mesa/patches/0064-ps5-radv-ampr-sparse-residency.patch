@@ -107,19 +107,26 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +static bool radv_ps5_prt_attempted;
 +#endif
  
-@@ -744,3 +781,53 @@
+@@ -744,3 +781,66 @@
  
 +#if defined(__PROSPERO__)
 +static bool
 +radv_ps5_prt_init(void)
 +{
-+   uint64_t start, end;
-+   if (!ps5_prt_range(&start, &end) || end <= start || end > RADV_PS5_GPU_ADDRESS_LIMIT)
++   uint64_t start = 0, end = 0;
++   if (!ps5_prt_range(&start, &end) || end <= start || end > RADV_PS5_GPU_ADDRESS_LIMIT) {
++      fprintf(stderr, "radv/ps5: PRT range invalid start=0x%016" PRIx64
++                      " end=0x%016" PRIx64 " limit=0x%016" PRIx64 "\n",
++              start, end, (uint64_t)RADV_PS5_GPU_ADDRESS_LIMIT);
 +      return false;
++   }
 +   start = align64(start, RADV_PS5_LARGE_BYTES);
 +   end &= ~(RADV_PS5_LARGE_BYTES - 1);
-+   if (end <= start)
++   if (end <= start) {
++      fprintf(stderr, "radv/ps5: PRT aligned range empty start=0x%016" PRIx64
++                      " end=0x%016" PRIx64 "\n", start, end);
 +      return false;
++   }
 +
 +   const uint64_t region_end = RADV_PS5_REGION_BASE + RADV_PS5_REGION_BYTES;
 +   const uint64_t shared_start = MAX2(start, RADV_PS5_REGION_BASE);
@@ -142,10 +149,16 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +      else
 +         start = MAX2(start, RADV_PS5_WINDOW_BASE + RADV_PS5_WINDOW_BYTES);
 +   }
-+   if (end <= start || end - start > UINT32_MAX * RADV_PS5_LARGE_BYTES)
++   if (end <= start || end - start > UINT32_MAX * RADV_PS5_LARGE_BYTES) {
++      fprintf(stderr, "radv/ps5: PRT allocator range invalid start=0x%016" PRIx64
++                      " end=0x%016" PRIx64 "\n", start, end);
 +      return false;
-+   if (!radv_ps5_granules_init(&radv_ps5_prt_external, start, end - start, RADV_PS5_LARGE_BYTES))
++   }
++   if (!radv_ps5_granules_init(&radv_ps5_prt_external, start, end - start, RADV_PS5_LARGE_BYTES)) {
++      fprintf(stderr, "radv/ps5: PRT granule init failed start=0x%016" PRIx64
++                      " bytes=0x%016" PRIx64 "\n", start, end - start);
 +      return false;
++   }
 +   radv_ps5_prt_start = start;
 +   radv_ps5_prt_end = end;
 +   radv_ps5_prt_last = radv_ps5_prt_external.count;
@@ -237,14 +250,17 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   return true;
 -}
 -
-@@ -1238,3 +1319,12 @@
+@@ -1238,4 +1319,20 @@
 -   if (window32)
 -      return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
 -   if (bytes > RADV_PS5_REGION_BYTES)
 +   /* AMPR owns the main PRT range, not the kernel-selected 32-bit window. */
 +   /* Descriptor buffers in that window cannot be sparse. */
-+   if (window32 || !bytes)
++   if (window32 || !bytes) {
++      fprintf(stderr, "radv/ps5: PRT unsupported reserve bytes=0x%" PRIx64
++                      " window32=%d replay_va=0x%016" PRIx64 "\n", bytes, window32, replay_va);
 +      return false;
++   }
 +   simple_mtx_lock(&radv_ps5_prt_lock);
 +   if (!radv_ps5_prt_attempted) {
 +      radv_ps5_prt_attempted = true;
@@ -252,7 +268,13 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +   }
 +   const bool ready = radv_ps5_prt_ready;
 +   simple_mtx_unlock(&radv_ps5_prt_lock);
-+   if (!ready || bytes > radv_ps5_prt_end - radv_ps5_prt_start)
++   if (!ready || bytes > radv_ps5_prt_end - radv_ps5_prt_start) {
++      fprintf(stderr, "radv/ps5: PRT reserve unavailable bytes=0x%" PRIx64
++                      " ready=%d start=0x%016" PRIx64 " end=0x%016" PRIx64 "\n",
++              bytes, ready, radv_ps5_prt_start, radv_ps5_prt_end);
++      return false;
++   }
+-      return false;
 @@ -1243,2 +1333,2 @@
 -   const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
 -   /* Placed as radv_ps5_memory_alloc_replayable places buffers. */
@@ -279,7 +301,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 @@ -1259,1 +1353,1 @@
 -   uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
 +   uint8_t *const va = (uint8_t *)(uintptr_t)(allocator->base + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
-@@ -1261,13 +1355,13 @@
+@@ -1261,13 +1355,10 @@
 -   void *reserved = va;
 -   if (sceKernelReserveVirtualRange(&reserved, span, PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
 -       reserved != va) {
@@ -289,15 +311,12 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -      return false;
 -   }
 -   if (!radv_ps5_vrange_unbind(va, span)) {
-+   void *reserved = va;
-+   if (sceKernelReserveVirtualRange(&reserved, span, PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
-+       reserved != va) {
-+      if (reserved != va)
-+         sceKernelMunmap(reserved, span);
-+      radv_ps5_granules_give(allocator, granule, granules);
-+      return false;
-+   }
++   /* The AMPR aperture is GPU-only; reserving it as CPU VA with MAP_FIXED
++    * fails before the mapper ever receives its first command. */
 +   if (!ps5_prt_into(va, span)) {
++      fprintf(stderr, "radv/ps5: PRT MapAsPrt failed va=0x%016" PRIx64
++                      " bytes=0x%" PRIx64 "; retaining GPU VA\n",
++              (uint64_t)(uintptr_t)va, span);
 -      sceKernelMunmap(va, span);
 -      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
 -      return false;
@@ -310,7 +329,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
 +   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
 +                                    .granules = granules, .prt_external = !radv_ps5_prt_shared};
-@@ -1281,3 +1366,10 @@
+@@ -1281,3 +1366,7 @@
 -   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
 -      return; /* A live GPU VA must not be recycled. */
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
@@ -318,10 +337,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +      radv_ps5_queue_mark_lost(radv_ps5_queue_get());
 +      return; /* Retain occupied VA and its mapping after mapper failure. */
 +   }
-+   if (sceKernelMunmap(range->cpu, range->bytes) != 0) {
-+      radv_ps5_queue_mark_lost(radv_ps5_queue_get());
-+      return; /* Keep VA occupied if the kernel still owns it. */
-+   }
++   /* AMPR's GPU-only VA has no kernel CPU mapping to unmap. */
 +   radv_ps5_granules_give(range->prt_external ? &radv_ps5_prt_external : &radv_ps5_region,
 +                          range->granule, range->granules);
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c

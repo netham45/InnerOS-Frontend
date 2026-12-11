@@ -16,7 +16,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,356 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -139,6 +139,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   prt.initialized = true;
 +   if (!prt_resolve_locked())
 +      return false;
++   prt_log("AMM GetRanges begin");
 +   prt.get_ranges(&prt.start, &prt.end, &prt.multimap_start, &prt.multimap_end);
 +   prt_log("AMM ranges start=0x%016" PRIx64 " end=0x%016" PRIx64
 +           " multimap_start=0x%016" PRIx64 " multimap_end=0x%016" PRIx64,
@@ -169,6 +170,8 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   if (prt.donated >= PRT_POOL_LIMIT)
 +      return false;
 +   int64_t physical = -1;
++   prt_log("AMM GiveDirectMemory begin len=0x%x align=0x%" PRIx64,
++           (unsigned)PRT_POOL_CHUNK, (uint64_t)PRT_ALIGN);
 +   int64_t rc = prt.give_direct(0, sceKernelGetDirectMemorySize(), PRT_POOL_CHUNK,
 +                                PRT_ALIGN, 1, &physical);
 +   prt_log("AMM GiveDirectMemory va=0x0 len=0x%x physical=0x%016" PRIx64 " rc=0x%08" PRIx32,
