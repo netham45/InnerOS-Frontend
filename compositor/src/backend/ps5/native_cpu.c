@@ -8,15 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <sys/sysctl.h>
-#if defined(PS5WL_PS5)
-#include <signal.h>
-/* Sony's sys/proc.h requires stack_t even when the SDK hides its typedef. */
-#if !__XSI_VISIBLE
-typedef struct __stack_t stack_t;
-#endif
-#endif
-#include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,6 +17,15 @@ typedef struct __stack_t stack_t;
 #define MAX_THREADS 1024u
 
 #if !defined(PS5WL_PF) || !PS5WL_PF
+#include <sys/sysctl.h>
+#if defined(PS5WL_PS5)
+#include <signal.h>
+/* Sony's sys/proc.h requires stack_t even when the SDK hides its typedef. */
+#if !__XSI_VISIBLE
+typedef struct __stack_t stack_t;
+#endif
+#endif
+#include <sys/user.h>
 #define SAMPLE_MS 15000u
 #define TOP_THREADS 8u
 
