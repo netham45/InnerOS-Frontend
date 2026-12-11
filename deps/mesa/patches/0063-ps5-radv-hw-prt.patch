@@ -279,7 +279,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +      if (bo->pieces)
 +         ok = radv_ps5_direct_map_range(bo->pieces, bo->piece_count, off, len, prt_map_piece, &map);
 +      else
-+         ok = bo->physical >= 0 && off <= INT64_MAX - bo->physical &&
++         ok = bo->physical >= 0 && off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
 +              prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
 +   }
 +   pthread_mutex_unlock(&prt.lock);
