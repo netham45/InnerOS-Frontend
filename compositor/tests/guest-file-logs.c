@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 
 static void directories(const char *path)
 {
@@ -83,6 +84,18 @@ int main(void)
     directories(crash);
     path_join(proton, sizeof(proton), home, "/steam-1285190.log");
     append(proton, "fatal proton-start\n");
+    char old[1200];
+    struct timespec stale[2];
+    assert(clock_gettime(CLOCK_REALTIME, stale) == 0);
+    stale[0].tv_sec -= 3600;
+    stale[1] = stale[0];
+    for (int i = 0; i < 30; i++) {
+        snprintf(old, sizeof(old), "%s/old-%02d.log", ue, i);
+        append(old, "fatal stale log\n");
+        assert(utimensat(AT_FDCWD, old, stale, 0) == 0);
+    }
+    path_join(old, sizeof(old), crash, "/minidump.dmp");
+    append(old, "binary crash placeholder\n");
     char *script = strdup(guest_file_logs_argv + sizeof("/bin/sh\0-c"));
     assert(script);
     char *marker = strstr(script, "/run/user/[0-9]*");
@@ -118,6 +131,8 @@ int main(void)
         waitpid(child, NULL, 0);
         abort();
     }
+    assert(strstr(output, "guest-file crash artifact:") && strstr(output, "minidump.dmp"));
+    assert(!strstr(output, "fatal stale log") && !strstr(output, "binary crash placeholder"));
     char file[1200];
     snprintf(file, sizeof(file), "%s/Launch.log", ue);
     append(file, "Fatal error: device initialization failed\n");
