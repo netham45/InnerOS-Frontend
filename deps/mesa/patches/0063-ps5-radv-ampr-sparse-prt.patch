@@ -4,9 +4,7 @@ Subject: [PATCH] radv/ps5: fixed sparse binds with mapped scratch backing
 ---
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -419,11 +419,15 @@
-       return VK_ERROR_DEVICE_LOST;
-    }
+@@ -421,4 +421,8 @@
     uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
     const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
                          : radv_ps5_vrange_unbind(at, size);
@@ -15,8 +13,7 @@ Subject: [PATCH] radv/ps5: fixed sparse binds with mapped scratch backing
 +   if (!done)
 +      radv_ps5_queue_mark_lost(queue);
     simple_mtx_unlock(&queue->submit_lock);
-    if (!done)
-       fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
+@@ -427,3 +431,3 @@
                (void *)at);
 -   return done ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +   return done ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
@@ -226,14 +223,14 @@ Subject: [PATCH] radv/ps5: fixed sparse binds with mapped scratch backing
  }
  
 @@ -1650,9 +1650,16 @@
-      uint8_t *const cpu = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_BASE + (uint64_t)first * RADV_PS5_WINDOW_GRANULE);
-      const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+       uint8_t *const cpu = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_BASE + (uint64_t)first * RADV_PS5_WINDOW_GRANULE);
+       const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
 -      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
 +      const int fd = radv_ps5_shm_create(span);
 +      if (fd < 0) {
-         radv_ps5_granules_give(&radv_ps5_window, first, count);
-         return false;
-      }
+          radv_ps5_granules_give(&radv_ps5_window, first, count);
+          return false;
+       }
 -      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
 +      if (mmap(cpu, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
 +         close(fd);
@@ -242,8 +239,8 @@ Subject: [PATCH] radv/ps5: fixed sparse binds with mapped scratch backing
 +      }
 +      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count,
 +                                       .host_fd = fd, .host_backed = true};
-      return true;
-   }
+       return true;
+    }
 
 @@ -1662,18 +1662,29 @@
        return true;
@@ -281,14 +278,14 @@ Subject: [PATCH] radv/ps5: fixed sparse binds with mapped scratch backing
  }
  
 @@ -1698,7 +1713,14 @@
-      uint8_t *const cpu = (uint8_t *)(uintptr_t)replay_va;
-      const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
+       uint8_t *const cpu = (uint8_t *)(uintptr_t)replay_va;
+       const uint64_t span = (uint64_t)count * RADV_PS5_WINDOW_GRANULE;
 -      if (mprotect(cpu, span, PROT_READ | PROT_WRITE) != 0) {
 +      const int fd = radv_ps5_shm_create(span);
 +      if (fd < 0) {
-         radv_ps5_granules_give(&radv_ps5_window, first, count);
-         return false;
-      }
+          radv_ps5_granules_give(&radv_ps5_window, first, count);
+          return false;
+       }
 -      *out = (struct radv_ps5_memory){.cpu = cpu, .bytes = span, .physical = -1, .granule = first, .granules = count};
 +      if (mmap(cpu, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != cpu) {
 +         close(fd);
