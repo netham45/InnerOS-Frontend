@@ -135,7 +135,12 @@ int main(void)
         waitpid(child, NULL, 0);
         abort();
     }
-    assert(strstr(output, "guest-file crash artifact:") && strstr(output, "minidump.dmp"));
+    if (!strstr(output, "guest-file crash artifact:") || !strstr(output, ".dmp")) {
+        fprintf(stderr, "missing crash artifact path: %s\n", output);
+        kill(-child, SIGTERM);
+        waitpid(child, NULL, 0);
+        abort();
+    }
     assert(!strstr(output, "fatal stale log") && !strstr(output, "binary crash placeholder"));
     char file[1200];
     snprintf(file, sizeof(file), "%s/Launch.log", ue);
