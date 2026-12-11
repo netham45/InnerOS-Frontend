@@ -12,15 +12,6 @@ Subject: [PATCH] radv/ps5: radv sparse residency gpu probe
     unsigned submit_jobs_first, submit_jobs_count;
  
     /* The marker the completion packets write, in its own buffer. */
-@@ -233,6 +234,8 @@
- /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
-  * clock); false on timeout. */
- bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns);
-+/* Reap completed BOs only from callers holding neither queue lock. */
-+void radv_ps5_queue_reap_bos(struct radv_ps5_queue *queue);
- /* Transfers ownership of an unreferenced BO to the process queue. */
- void radv_ps5_queue_defer_bo(struct radv_ps5_queue *queue, struct radv_ps5_bo *bo);
- /* Poll and release completed BOs; optionally wait for the last submission. */
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -38,6 +38,11 @@
@@ -418,17 +409,6 @@ Subject: [PATCH] radv/ps5: radv sparse residency gpu probe
        if (groups[i].taken)
           p_atomic_add(&radv_ps5_balloon_bytes, PS5_BALLOON_GROUP_BYTES);
        if (rc) {
---- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
-+++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
-@@ -207,6 +207,8 @@
-       }
-       if (any ? ready > 0 || wait_count == 0 : ready == wait_count) {
-          mtx_unlock(&queue->sync_lock);
-+         /* A completed Vulkan wait is an unlocked opportunity to release BOs. */
-+         radv_ps5_queue_reap_bos(queue);
-          return VK_SUCCESS;
-       }
-       const uint64_t now = os_time_get_nano();
 --- a/src/amd/vulkan/winsys/ps5/tests/radv_submit_worker.c
 +++ b/src/amd/vulkan/winsys/ps5/tests/radv_submit_worker.c
 @@ -1,6 +1,7 @@
@@ -542,10 +522,13 @@ Subject: [PATCH] radv/ps5: radv sparse residency gpu probe
  		ps5wl_radv_direct_drop;
 --- a/src/vulkan/vulkan.sym
 +++ b/src/vulkan/vulkan.sym
-@@ -6,6 +6,18 @@
- 		# Only the PS5 host model implements these test-only probes.
- 		ps5wl_host_submit_*;
- 		ps5wl_host_deferred_count;
+@@ -3,6 +3,21 @@
+ 		vk_icdGetInstanceProcAddr;
+ 		vk_icdGetPhysicalDeviceProcAddr;
+ 		vk_icdNegotiateLoaderICDInterfaceVersion;
++		# Only the PS5 host model implements these test-only probes.
++		ps5wl_host_submit_*;
++		ps5wl_host_deferred_count;
 +		# Proof-only host model API; the console uses vulkan_ps5.sym.
 +		radv_ps5_prt_enable_for_proof;
 +		ps5wl_host_prt_amm_calls;
