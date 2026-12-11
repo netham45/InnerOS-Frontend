@@ -18,10 +18,11 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
  #if !defined(__PROSPERO__)
     int host_fd; /* shared backing for host-model fixed BO aliases */
     bool host_backed, host_sparse;
-@@ -148,2 +151,14 @@
+@@ -148,2 +151,15 @@
  bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
  uint64_t radv_ps5_vrange_space_bytes(void);
 +
++#if defined(__PROSPERO__)
 +/* AMPR calls are synchronous: success means Submit2 and WaitCompletion both
 + * succeeded. Sparse VA is GPU-only and never CPU-mapped. */
 +bool ps5_prt_range(uint64_t *start, uint64_t *end);
