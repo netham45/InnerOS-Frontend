@@ -171,15 +171,10 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +
  static void
  radv_ps5_platform_once(void)
-@@ -758,7 +855,8 @@
-    radv_ps5_ready = radv_ps5_agc_result == 0 &&
-                     radv_ps5_granules_init(&radv_ps5_region, RADV_PS5_REGION_BASE, RADV_PS5_REGION_BYTES,
-                                           RADV_PS5_LARGE_BYTES);
-    if (radv_ps5_ready)
+@@ -762,1 +859,3 @@
++   if (radv_ps5_ready)
 +      radv_ps5_prt_ready = radv_ps5_prt_init();
     if (radv_ps5_ready)
-       radv_ps5_window_replay_init();
- }
 @@ -1143,33 +1241,3 @@
 -/* A sparse resource is a range of the device-memory region. A bound piece is
 - * a buffer's direct memory mapped there at a fixed address; an unbound piece
