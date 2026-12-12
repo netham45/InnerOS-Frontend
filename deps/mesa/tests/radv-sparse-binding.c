@@ -1,11 +1,72 @@
 /* Check real host-model aliases for the PS5 winsys fixed sparse bind path. */
-#include "radv_ps5_platform.h"
+#include "radv_ps5_winsys.h"
 #include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #test); return 1; } } while (0)
+
+struct pending_bind {
+   struct radv_ps5_queue *queue;
+   bool (*wait_unlocked)(struct radv_ps5_queue *, uint64_t);
+   atomic_bool started;
+   atomic_bool completed;
+};
+
+static void *
+wait_for_prior_gpu_work(void *opaque)
+{
+   struct pending_bind *bind = opaque;
+   simple_mtx_lock(&bind->queue->submit_lock);
+   atomic_store_explicit(&bind->started, true, memory_order_release);
+   atomic_store_explicit(&bind->completed, bind->wait_unlocked(bind->queue, 1), memory_order_release);
+   simple_mtx_unlock(&bind->queue->submit_lock);
+   return NULL;
+}
+
+static void *
+submit_later_signal(void *opaque)
+{
+   struct pending_bind *bind = opaque;
+   simple_mtx_lock(&bind->queue->submit_lock);
+   *bind->queue->marker = 1; /* Later submission unblocks the prior GPU work. */
+   simple_mtx_unlock(&bind->queue->submit_lock);
+   return NULL;
+}
+
+static int
+test_bind_does_not_block_later_submit(void *library)
+{
+   struct radv_ps5_queue *(*queue_get)(void) = dlsym(library, "radv_ps5_queue_get");
+   bool (*wait_unlocked)(struct radv_ps5_queue *, uint64_t) =
+      dlsym(library, "radv_ps5_queue_wait_unlocked");
+   CHECK(queue_get && wait_unlocked);
+   struct radv_ps5_queue *queue = queue_get();
+   CHECK(queue);
+   simple_mtx_lock(&queue->submit_lock);
+   queue->submitted_seq = 1;
+   *queue->marker = 0; /* Model GPU work stalled on a later submit's signal. */
+   simple_mtx_unlock(&queue->submit_lock);
+   struct pending_bind bind = {.queue = queue, .wait_unlocked = wait_unlocked};
+   pthread_t thread;
+   CHECK(pthread_create(&thread, NULL, wait_for_prior_gpu_work, &bind) == 0);
+   const struct timespec pause = {.tv_nsec = 1000000};
+   for (unsigned i = 0; i < 1000 && !atomic_load_explicit(&bind.started, memory_order_acquire); i++)
+      nanosleep(&pause, NULL);
+   CHECK(atomic_load_explicit(&bind.started, memory_order_acquire));
+   pthread_t signal_thread;
+   CHECK(pthread_create(&signal_thread, NULL, submit_later_signal, &bind) == 0);
+   for (unsigned i = 0; i < 1000 && !atomic_load_explicit(&bind.completed, memory_order_acquire); i++)
+      nanosleep(&pause, NULL);
+   CHECK(atomic_load_explicit(&bind.completed, memory_order_acquire)); /* A lock-held wait blocks later submit. */
+   CHECK(pthread_join(signal_thread, NULL) == 0);
+   CHECK(pthread_join(thread, NULL) == 0);
+   return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -22,6 +83,7 @@ int main(int argc, char **argv)
    bool (*bind)(void *, uint64_t, const struct radv_ps5_memory *, uint64_t) = dlsym(library, "radv_ps5_vrange_bind");
    bool (*unbind)(void *, uint64_t) = dlsym(library, "radv_ps5_vrange_unbind");
    CHECK(alloc && free_bo && reserve && release && bind && unbind);
+   CHECK(test_bind_does_not_block_later_submit(library) == 0);
 
    const uint64_t page = RADV_PS5_PAGE_BYTES;
    struct radv_ps5_memory backing = {0};
@@ -72,6 +134,6 @@ int main(int argc, char **argv)
    }
    free_bo(&backing);
    CHECK(dlclose(library) == 0);
-   puts("PASS sparse fixed bind/unbind/rebind, scratch and 16-KiB alignment");
+   puts("PASS sparse aliases and unlocked GPU completion wait");
    return 0;
 }

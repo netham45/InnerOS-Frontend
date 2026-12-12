@@ -204,14 +204,25 @@ virtual reservation is immediately re-established at the same address to
 prevent unrelated mappings claiming the freed VA. Failure retains the
 allocation and loses the queue rather than reusing an uncertain mapping.
 
+RADV CPU-waits for sparse-submit wait semaphores before changing any mapping
+and signals that submission's semaphores/fence only after the change. Every
+RADV queue shares one process-wide AGC submission timeline. A new bind into
+nonresident PRT pages does not drain earlier GPU work; an unbind or replacement
+waits for the sequence submitted when it begins. GPU completion waits release
+the AGC submit lock so a later submission can provide a GPU-side signal.
+Opaque image binds use linear resource offsets; per-tile binds use RADV's
+surface PRT level, pitch and tile offsets to select GPU VA.
+
 PRT diagnostics stream through `radv/ps5: PRT aperture` console lines:
 failures show VA, length, return code, and physical/protection values when
 available (unbind takes neither a physical address nor a protection argument).
 A first-bind summary and changed-only summaries at most every five seconds
 show bind/unbind attempts, successes and failures, sparse
-create/destroy counts, allocated sparse VA, and currently resident bytes.
-The host-model sparse alias test also covers overlapping binds and independent
-sparse resources; it does not emulate the console's PRT PTEs.
+create/destroy counts, allocated sparse VA, resident bytes, and sparse-bind
+wait count, total and maximum duration in milliseconds. The host-model sparse
+alias test checks overlapping binds, independent resources and that a later
+submission can signal a GPU wait while a sparse bind awaits completion; it
+does not emulate the console's PRT PTEs.
 
 The PS5 process-queue monitor polls the completion marker without taking the
 submission lock. After one second without progress it reports the oldest
