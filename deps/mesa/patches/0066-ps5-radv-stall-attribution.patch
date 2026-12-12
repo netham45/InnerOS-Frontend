@@ -17,7 +17,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
 +struct radv_ps5_stall_record {
 +   uint64_t published_seq, at_ns;
 +   uint32_t device_id, owner_ctx;
-+   bool sparse_seen;
++   bool sparse_seen, venus;
 +};
 +#endif
  
@@ -39,7 +39,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
     struct radv_ps5_queue *queue;
 +#ifdef __PROSPERO__
 +   uint32_t telemetry_id, owner_ctx;
-+   bool sparse_seen;
++   bool sparse_seen, venus;
 +#endif
  #if defined(__PROSPERO__) && PS5WL_PF
     bool pf_comp;
@@ -59,7 +59,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
-@@ -47,6 +53,67 @@
+@@ -47,6 +53,70 @@
  static struct radv_ps5_queue *radv_ps5_queues[RADV_PS5_MAX_QUEUES];
  /* Set once a wait gave up on the GPU (the stall timeout); never cleared. */
  static int radv_ps5_gpu_lost;
@@ -71,23 +71,26 @@ Device sparse history is deliberately conservative: any prior aperture bind.
 +{
 +   struct radv_ps5_queue *queue = data;
 +   uint64_t previous = 0;
++   uint64_t last_progress_ns = os_time_get_nano();
 +   bool reported = false;
 +   for (;;) {
 +      const uint64_t completed = radv_ps5_queue_poll(queue);
 +      const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
++      const uint64_t now = os_time_get_nano();
 +      if (completed != previous) {
 +         previous = completed;
++         last_progress_ns = now;
 +         reported = false;
 +      }
-+      if (completed < submitted && !reported) {
++      if (completed < submitted && !reported && now - last_progress_ns >= UINT64_C(1000000000)) {
 +         const uint64_t oldest_seq = completed + 1;
 +         const struct radv_ps5_stall_record *entry = &queue->stall[oldest_seq % RADV_PS5_MAX_IN_FLIGHT];
 +         if (__atomic_load_n(&entry->published_seq, __ATOMIC_ACQUIRE) == oldest_seq) {
-+            const uint64_t now = os_time_get_nano();
 +            const uint64_t at_ns = __atomic_load_n(&entry->at_ns, __ATOMIC_RELAXED);
 +            if (now > at_ns && now - at_ns >= UINT64_C(1000000000)) {
 +               const uint32_t device = __atomic_load_n(&entry->device_id, __ATOMIC_RELAXED);
 +               const uint32_t ctx = __atomic_load_n(&entry->owner_ctx, __ATOMIC_RELAXED);
++               const bool venus = __atomic_load_n(&entry->venus, __ATOMIC_RELAXED);
 +               const bool sparse = __atomic_load_n(&entry->sparse_seen, __ATOMIC_RELAXED);
 +               uint64_t ctx_submitted = oldest_seq, ctx_completed = 0;
 +               for (uint64_t seq = submitted > RADV_PS5_MAX_IN_FLIGHT ? submitted - RADV_PS5_MAX_IN_FLIGHT + 1 : 1;
@@ -106,13 +109,13 @@ Device sparse history is deliberately conservative: any prior aperture bind.
 +                  log("radv/ps5: GPU stall submitted=%" PRIu64 " completed=%" PRIu64
 +                      " oldest=%" PRIu64 " device=%u owner=%s ctx=%u age_ms=%" PRIu64
 +                      " sparse_seen=%u ctx_submitted=%" PRIu64 " ctx_completed=%" PRIu64,
-+                      submitted, completed, oldest_seq, device, ctx ? "venus" : "virgl",
++                      submitted, completed, oldest_seq, device, venus ? "venus" : "virgl",
 +                      ctx, (now - at_ns) / UINT64_C(1000000), sparse, ctx_submitted, ctx_completed);
 +               else
 +                  fprintf(stderr, "radv/ps5: GPU stall submitted=%" PRIu64 " completed=%" PRIu64
 +                          " oldest=%" PRIu64 " device=%u owner=%s ctx=%u age_ms=%" PRIu64
 +                          " sparse_seen=%u ctx_submitted=%" PRIu64 " ctx_completed=%" PRIu64 "\n",
-+                          submitted, completed, oldest_seq, device, ctx ? "venus" : "virgl",
++                          submitted, completed, oldest_seq, device, venus ? "venus" : "virgl",
 +                          ctx, (now - at_ns) / UINT64_C(1000000), sparse, ctx_submitted, ctx_completed);
 +               ps5_prt_dump_recent();
 +               reported = true;
@@ -127,7 +130,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  
  static void
  radv_ps5_queue_register(struct radv_ps5_queue *queue)
-@@ -94,6 +161,13 @@
+@@ -94,6 +164,13 @@
     cnd_init(&queue->sync_cond);
     radv_ps5_queue_register(queue);
     radv_ps5_queue_instance = queue;
@@ -141,7 +144,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  }
  
  struct radv_ps5_queue *
-@@ -851,6 +925,9 @@
+@@ -851,6 +928,9 @@
     ws->debug_flags = debug_flags;
     ws->perftest_flags = perftest_flags;
     ws->queue = queue;
@@ -153,7 +156,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
     simple_mtx_unlock(&queue->submit_lock);
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
-@@ -1117,6 +1117,14 @@
+@@ -1117,6 +1117,15 @@
     util_dynarray_fini(&units);
  
     const uint64_t copy_end = os_time_get_nano();
@@ -162,6 +165,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
 +   __atomic_store_n(&stall->at_ns, copy_end, __ATOMIC_RELAXED);
 +   __atomic_store_n(&stall->device_id, ctx->ws->telemetry_id, __ATOMIC_RELAXED);
 +   __atomic_store_n(&stall->owner_ctx, __atomic_load_n(&ctx->ws->owner_ctx, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->venus, __atomic_load_n(&ctx->ws->venus, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
 +   __atomic_store_n(&stall->sparse_seen, __atomic_load_n(&ctx->ws->sparse_seen, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
 +   __atomic_store_n(&stall->published_seq, seq, __ATOMIC_RELEASE);
 +#endif
@@ -203,7 +207,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  #if defined(__PROSPERO__) && PS5WL_PF
  #include "winsys/ps5/radv_ps5_pf.h"
  #include "winsys/ps5/radv_ps5_winsys.h"
-@@ -54,6 +57,18 @@
+@@ -54,6 +57,19 @@
  {
     return !!os_get_option("RADV_TRAP_HANDLER");
  }
@@ -215,8 +219,9 @@ Device sparse history is deliberately conservative: any prior aperture bind.
 +   struct radv_device *device = radv_device_from_handle(handle);
 +   struct radv_ps5_winsys *ws = radv_ps5_winsys(device->ws);
 +   __atomic_store_n(&ws->owner_ctx, ctx_id, __ATOMIC_RELEASE);
++   __atomic_store_n(&ws->venus, true, __ATOMIC_RELEASE);
 +   fprintf(stderr, "radv/ps5: device=%u owner=%s ctx=%u\n",
-+           ws->telemetry_id, ctx_id ? "venus" : "virgl", ctx_id);
++           ws->telemetry_id, "venus", ctx_id);
 +}
 +#endif
  
