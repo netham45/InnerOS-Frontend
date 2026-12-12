@@ -38,10 +38,14 @@ struct client {
     uint64_t next;
     /* Unsent bytes owned by the client: the suffix of a line the socket took
      * only partly (the ring slot may be overwritten while it is blocked) and
-     * any lapped-client notice. Flushed before the next ring line, so lines
+     * the lapped-client notice. Flushed before the next ring line, so lines
      * are never spliced. */
     char tail[2 * LINE_BYTES];
     size_t tail_len, tail_off;
+    /* Lines skipped by laps and not yet reported: one notice carries the total
+     * once the tail is empty, so repeated laps can never overflow the buffer
+     * and drop a count. */
+    uint64_t lost_pending;
 };
 
 /* Whole unsent lines that lapped clients skipped, all clients, since start. */
@@ -122,6 +126,7 @@ static void *serve(void *unused) {
                 pthread_mutex_lock(&lock);
                 clients[i].next = next_line > RING_LINES ? next_line - RING_LINES : 0;
                 clients[i].tail_len = clients[i].tail_off = 0;
+                clients[i].lost_pending = 0;
                 clients[i].fd = fd;
                 atomic_store_explicit(&emergency_fds[i], fd + 1, memory_order_relaxed);
                 pthread_mutex_unlock(&lock);
@@ -139,16 +144,10 @@ static void *serve(void *unused) {
             if (next_line - client->next > RING_LINES) {
                 const uint64_t oldest = next_line - RING_LINES;
                 const uint64_t lost = oldest - client->next;
-                int n;
 
                 client->next = oldest;
+                client->lost_pending += lost;
                 atomic_fetch_add_explicit(&relay_lost_lines, lost, memory_order_relaxed);
-                n = snprintf(client->tail + client->tail_len,
-                             sizeof(client->tail) - client->tail_len,
-                             "[%" PRIu64 " ms] %s: ps5log: client lapped, lost %" PRIu64 " lines\n",
-                             monotonic_ms(), log_name, lost);
-                if (n > 0 && (size_t)n < sizeof(client->tail) - client->tail_len)
-                    client->tail_len += (size_t)n;
             }
 #ifdef PS5LOG_TEST
             if (i == 0 && atomic_load_explicit(&test_hold_first, memory_order_relaxed)) {
@@ -159,7 +158,7 @@ static void *serve(void *unused) {
 #if defined(PS5WL_PF) && PS5WL_PF
             unsigned sends = 0;
 #endif
-            while (client->next < next_line || client->tail_len) {
+            while (client->next < next_line || client->tail_len || client->lost_pending) {
 #if defined(PS5WL_PF) && PS5WL_PF
                 /* A large reconnect backlog must not hold the producer lock
                  * across an entire replay, even if every send succeeds. */
@@ -172,6 +171,16 @@ static void *serve(void *unused) {
 #ifdef MSG_NOSIGNAL
                 flags |= MSG_NOSIGNAL;
 #endif
+                if (!client->tail_len && client->lost_pending) {
+                    int n = snprintf(client->tail, sizeof(client->tail),
+                                     "[%" PRIu64 " ms] %s: ps5log: client lapped, lost %" PRIu64 " lines\n",
+                                     monotonic_ms(), log_name, client->lost_pending);
+                    if (n > 0 && (size_t)n < sizeof(client->tail)) {
+                        client->tail_len = (size_t)n;
+                        client->tail_off = 0;
+                    }
+                    client->lost_pending = 0;
+                }
                 if (client->tail_len) {
                     ssize_t done = send(client->fd, client->tail + client->tail_off,
                                         client->tail_len - client->tail_off, flags);

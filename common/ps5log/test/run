@@ -182,7 +182,9 @@ with (BUILD / "lap-stderr.log").open("w+") as stderr:
                 notices.append(int(m[1]))
             else:
                 received.append(text)
-        assert notices, "lapped client was not told it lost lines"
+        # Several laps happened while the client was held; their counts are
+        # aggregated into one notice, which must precede the retained lines.
+        assert len(notices) == 1, f"expected one aggregated lap notice, got {notices}"
         assert received == flood[len(flood) - len(received):], "retained lines are not the newest, in order"
         assert len(received) <= 256
         assert sum(notices) + len(received) == 601, (notices, len(received))
