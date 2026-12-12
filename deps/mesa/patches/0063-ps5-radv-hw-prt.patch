@@ -16,7 +16,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,384 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -52,6 +52,13 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +static atomic_uint_fast64_t unbind_attempts, unbind_success, unbind_failure;
 +static atomic_uint_fast64_t bound_bytes, sparse_bytes, sparse_created, sparse_destroyed;
 +static atomic_uint_fast64_t telemetry_version, reported_version, report_ns;
++/* The writer already holds prt.lock; the stall reader never takes that lock. */
++static struct {
++   atomic_uint_fast64_t published, va, len, at_ns;
++   atomic_int rc;
++   atomic_bool bind;
++} recent[8];
++static atomic_uint_fast64_t recent_next;
 +
 +static void
 +prt_log(const char *format, ...)
@@ -67,6 +74,49 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +   else
 +      fprintf(stderr, "radv/ps5: PRT aperture %s\n", message);
 +}
++static void
++prt_record(bool bind, uint64_t va, uint64_t len, int rc)
++{
++   struct timespec ts;
++   const uint64_t now = clock_gettime(CLOCK_MONOTONIC, &ts) ? 0 :
++                        (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
++   const uint64_t index = atomic_fetch_add_explicit(&recent_next, 1, memory_order_relaxed);
++   __auto_type slot = &recent[index % 8];
++   atomic_store_explicit(&slot->published, 0, memory_order_release);
++   atomic_store_explicit(&slot->va, va, memory_order_relaxed);
++   atomic_store_explicit(&slot->len, len, memory_order_relaxed);
++   atomic_store_explicit(&slot->at_ns, now, memory_order_relaxed);
++   atomic_store_explicit(&slot->rc, rc, memory_order_relaxed);
++   atomic_store_explicit(&slot->bind, bind, memory_order_relaxed);
++   atomic_store_explicit(&slot->published, index + 1, memory_order_release);
++}
++
++void
++ps5_prt_dump_recent(void)
++{
++   const uint64_t end = atomic_load_explicit(&recent_next, memory_order_acquire);
++   prt_log("stall stats bind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64
++           " unbind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64
++           " sparse_va=%" PRIuFAST64 " bound_bytes=%" PRIuFAST64,
++           atomic_load(&bind_attempts), atomic_load(&bind_success), atomic_load(&bind_failure),
++           atomic_load(&unbind_attempts), atomic_load(&unbind_success), atomic_load(&unbind_failure),
++           atomic_load(&sparse_bytes), atomic_load(&bound_bytes));
++   for (uint64_t i = end > 8 ? end - 8 : 0; i < end; i++) {
++      __auto_type slot = &recent[i % 8];
++      if (atomic_load_explicit(&slot->published, memory_order_acquire) != i + 1)
++         continue;
++      const uint64_t va = atomic_load_explicit(&slot->va, memory_order_relaxed);
++      const uint64_t len = atomic_load_explicit(&slot->len, memory_order_relaxed);
++      const uint64_t at_ns = atomic_load_explicit(&slot->at_ns, memory_order_relaxed);
++      const int rc = atomic_load_explicit(&slot->rc, memory_order_relaxed);
++      const bool bind = atomic_load_explicit(&slot->bind, memory_order_relaxed);
++      if (atomic_load_explicit(&slot->published, memory_order_acquire) == i + 1)
++         prt_log("stall recent op=%s va=0x%016" PRIx64 " len=0x%" PRIx64
++                 " mono_ns=%" PRIu64 " rc=0x%08" PRIx32,
++                 bind ? "bind" : "unbind", va, len, at_ns, (uint32_t)rc);
++   }
++}
++
 +/* Residency and summary call sites hold the existing VM lock; sparse resource
 + * creation/destruction counters are atomic and need no additional lock. */
 +static void
@@ -298,6 +348,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +              va, len, physical, PRT_PROTECTION, UINT32_MAX);
 +      prt_fail("bind range", -1);
 +   }
++   prt_record(true, va, len, ok ? 0 : -1);
 +   prt_changed();
 +   prt_summary(atomic_load_explicit(&bind_attempts, memory_order_relaxed) == 1);
 +   pthread_mutex_unlock(&prt.lock);
@@ -337,6 +388,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +   } else {
 +      atomic_fetch_add_explicit(&unbind_success, 1, memory_order_relaxed);
 +   }
++   prt_record(false, va, len, rc);
 +   prt_changed();
 +   prt_summary(false);
 +   pthread_mutex_unlock(&prt.lock);

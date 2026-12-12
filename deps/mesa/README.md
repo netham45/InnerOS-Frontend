@@ -213,6 +213,14 @@ create/destroy counts, allocated sparse VA, and currently resident bytes.
 The host-model sparse alias test also covers overlapping binds and independent
 sparse resources; it does not emulate the console's PRT PTEs.
 
+The PS5 process-queue monitor polls the completion marker without taking the
+submission lock. After one second without progress it reports the oldest
+incomplete sequence, owning device and Venus context (or virgl), per-context
+sequence progress, age, and whether that device has ever bound PRT pages.
+This sparse flag is a conservative device-level proxy, not proof that the
+specific command buffer referenced a sparse resource. One stall report dumps
+current aperture counters and the most recent eight bind/unbind operations.
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at

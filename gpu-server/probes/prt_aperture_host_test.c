@@ -17,8 +17,8 @@
 static bool reserved, aperture, mapped;
 static unsigned reservations, aperture_calls, binds, unbinds;
 static bool fail_set, fail_reserve, fragmented;
-static unsigned stats_lines, failure_lines;
-static char first_stats[320], last_failure[320];
+static unsigned stats_lines, failure_lines, recent_lines, stall_lines;
+static char first_stats[320], last_failure[320], last_recent[384], stall_stats[384];
 
 static void mock_ps5log(const char *format, ...)
 {
@@ -34,6 +34,12 @@ static void mock_ps5log(const char *format, ...)
    } else if (strstr(line, "PRT aperture bind range failed va=")) {
       snprintf(last_failure, sizeof(last_failure), "%s", line);
       failure_lines++;
+   } else if (strstr(line, "PRT aperture stall recent ")) {
+      snprintf(last_recent, sizeof(last_recent), "%s", line);
+      recent_lines++;
+   } else if (strstr(line, "PRT aperture stall stats ")) {
+      snprintf(stall_stats, sizeof(stall_stats), "%s", line);
+      stall_lines++;
    }
 }
 
@@ -131,6 +137,11 @@ int main(int argc, char **argv)
    assert(failure_lines == 1);
    assert(strstr(last_failure, "va=0x0000001000000000 len=0x10000"));
    assert(strstr(last_failure, "physical=0x0000000000100001 prot=0xf3 rc=0xffffffff"));
+   ps5_prt_dump_recent();
+   assert(stall_lines == 1 && recent_lines == 5);
+   assert(strstr(stall_stats, "bind=3/2/1 unbind=2/2/0"));
+   assert(strstr(stall_stats, "sparse_va=0 bound_bytes=0"));
+   assert(strstr(last_recent, "op=bind va=0x0000001000000000 len=0x10000"));
    puts("PRT aperture lazy init, bind, unbind, rebind and release PASS");
    return 0;
 }

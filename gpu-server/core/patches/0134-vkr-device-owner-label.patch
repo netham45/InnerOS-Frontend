@@ -1,0 +1,32 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: label native device with the guest context
+
+---
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include "vkr_device.h"
++#ifdef PS5WL_PS5
++#include "ps5wl_vulkan.h"
++#endif
+ 
+ #include "venus-protocol/vn_protocol_renderer_device.h"
+ 
+@@ -187,6 +190,15 @@
+       free(dev);
+       return;
+    }
++#ifdef PS5WL_PS5
++   /* Renderer devices are one-to-one with guest Venus contexts. The host
++    * RADV process queue uses this label to attribute a stalled submission. */
++   void (*label)(VkDevice, uint32_t) = ps5wl_vulkan_symbol("ps5wl_radv_label_device");
++   if (label)
++      label(dev->base.handle.device, ctx->ctx_id);
++   else
++      vkr_log("venus device context label unavailable ctx=%u", ctx->ctx_id);
++#endif
+ 
+    dev->physical_device = physical_dev;
+ 
