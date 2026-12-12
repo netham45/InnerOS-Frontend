@@ -530,3 +530,12 @@ The aperture is initialized lazily, after ordinary device creation.
     if (!words) {
        simple_mtx_unlock(&queue->submit_lock);
  #if defined(__PROSPERO__) && PS5WL_PF
+--- a/src/vulkan/vulkan.sym
++++ b/src/vulkan/vulkan.sym
+@@ -11,4 +11,6 @@
+ 		radv_ps5_memory_alloc;
+ 		radv_ps5_platform_init;
+ 		radv_ps5_memory_free;
++		radv_ps5_queue_get;
++		radv_ps5_queue_wait_unlocked;
+ 
