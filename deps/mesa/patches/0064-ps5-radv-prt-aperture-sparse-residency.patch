@@ -325,7 +325,7 @@ The aperture is initialized lazily, after ordinary device creation.
 +                          range->granule, range->granules);
 @@ -1292,1 +1351,1 @@
 -   return RADV_PS5_REGION_BYTES;
-+   return radv_ps5_prt_ready ? radv_ps5_prt_end - radv_ps5_prt_start : UINT64_C(0x3000000000);
++   return UINT64_C(0x400000000); /* Advertise only the lazy fallback's guaranteed minimum. */
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 @@ -588,7 +588,7 @@

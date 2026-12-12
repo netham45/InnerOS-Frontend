@@ -16,7 +16,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,211 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -42,6 +42,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +   bool resolved, available, initialized, ready;
 +   uint64_t start, bytes;
 +   int32_t (*set_aperture)(uint32_t, uint64_t, uint64_t);
++} prt = {.lock = PTHREAD_MUTEX_INITIALIZER};
 +
 +static void
 +prt_log(const char *format, ...)

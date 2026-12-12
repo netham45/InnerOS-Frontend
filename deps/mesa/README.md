@@ -213,6 +213,8 @@ at `0x9f4fcc` and `0x9f5153`. GoW uses reservation
 `(0x1000000000, 0x7600000000, 0x80, 0x4000)` at `0x9bd06` and configures
 aperture 0 at `0x9bd8b`; its 2 MiB type-12 fixed map uses `0xf3` at `0x287f6e`.
 The disjoint aperture can be 16–192 GiB without overlapping ordinary RADV BO VA.
+The physical-device sparse VA limit is conservatively advertised as 16 GiB
+before lazy aperture setup, even when the final reserved aperture is larger.
 The host aperture model is `gpu-server/probes/prt_aperture_host_test.c`.
 `deps/mesa/tests/radv-sparse-binding.c` checks host aliases, not GPU PRT.
 
