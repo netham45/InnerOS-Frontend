@@ -183,29 +183,38 @@ none are implied by this design description.
 
 ## PS5 sparse PRT residency
 
-`0062-ps5-radv-sparse-binding.patch` provides the fixed-address sparse bind
-path and the host-model alias regression. On the console,
-`0063-ps5-radv-hw-prt.patch` supplies synchronous retail AMPR mapper commands;
-`0064-ps5-radv-ampr-sparse-residency.patch` allocates GPU-only sparse VA from
-the mapper's reported range, coordinates its granules with ordinary BOs, and
-uses PRT PTEs for nonresident pages. Mapper failure loses the queue and retains
-uncertain VA instead of recycling it.
+`0062-ps5-radv-sparse-binding.patch` supplies fixed-address sparse binds and
+the host-model alias regression. On PS5, `0063-ps5-radv-hw-prt.patch` resolves
+`sceKernelSetPrtAperture` at device creation without invoking it. On first
+sparse VA allocation it tries a 192 GiB range at `0x1000000000` using the
+retail reservation flag `0x80` and 16 KiB alignment. If the process already
+occupies that range, it tries progressively smaller disjoint ranges, to a
+minimum of 16 GiB, before configuring aperture zero. The reserved span never
+overlaps the ordinary BO allocator. `0064-ps5-radv-prt-aperture-sparse-residency.patch`
+allocates sparse buffer and image VA inside that aperture. Failed setup or
+mapping poisons the sparse path; ordinary Vulkan never initializes it.
 
-At device creation, the console resolves AMPR exports without calling AMPR or
-libkernel's mapper. The first sparse VA reservation initializes the mapper
-under a lock. Before claiming GPU-only PRT pages, it maps a 2 MiB direct-memory
-scratch block into the aperture, unmaps it, maps it again, and transitions it
-to PRT with UnmapToPrt; each command has a bounded five-second wait and logs
-its result. On any timeout the mapper is poisoned, no further command is
-submitted, and potentially mapped scratch memory is retained. It must not
-call the kernel's CPU virtual range reservation on the AMPR aperture: that
-address is GPU-only and cannot be reserved with `MAP_FIXED`. Failed mapper
-initialization or reservation returns `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
-Non-sparse Vulkan never queries the AMM range or submits mapper commands.
-The host model does not claim PRT. Its regression
-`deps/mesa/tests/radv-sparse-binding.c` checks 16 KiB alignment and fixed
-bind/unbind/rebind aliases at both ordinary and 32-bit VAs; GPU residency and
-shader feedback require console testing.
+Inside the aperture the kernel installs hardware PRT PTEs (bit 51, zero
+physical address). Nonresident reads return zero, writes are discarded and
+shader residency queries report nonresidency. Binds map type-12 direct memory
+with `MAP_FIXED` and GPU/CPU protection `0xf3`, in 16 KiB-aligned pieces.
+Unbinds `sceKernelMunmap` the bound span; the GPU page-table removal path
+restores PRT PTEs when that VA lies inside the configured aperture. The
+virtual reservation is immediately re-established at the same address to
+prevent unrelated mappings claiming the freed VA. Failure retains the
+allocation and loses the queue rather than reusing an uncertain mapping.
+
+Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
+`0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
+`0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at
+`0x9e8f99`, while partial chunks use 64 KiB fragments and 4 KiB leaf PTEs
+(`0x9e90d8`). The GPU unmap path restores PRT entries for aperture addresses
+at `0x9f4fcc` and `0x9f5153`. GoW uses reservation
+`(0x1000000000, 0x7600000000, 0x80, 0x4000)` at `0x9bd06` and configures
+aperture 0 at `0x9bd8b`; its 2 MiB type-12 fixed map uses `0xf3` at `0x287f6e`.
+The disjoint aperture can be 16–192 GiB without overlapping ordinary RADV BO VA.
+The host aperture model is `gpu-server/probes/prt_aperture_host_test.c`.
+`deps/mesa/tests/radv-sparse-binding.c` checks host aliases, not GPU PRT.
 
 Temporary sparse images used by `vkGetDeviceImageMemoryRequirements` compute
 layout and alignment without reserving GPU VA. If layout creation fails, the

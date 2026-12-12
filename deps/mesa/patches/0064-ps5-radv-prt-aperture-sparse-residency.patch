@@ -1,10 +1,8 @@
 From: InnerOS <inneros@local>
-Subject: [PATCH] radv/ps5: claim AMPR PRT VA and complete sparse mapper operations
+Subject: [PATCH] radv/ps5: allocate sparse VA inside the kernel PRT aperture
 
-The console must not advertise shader residency while ordinary direct-memory
-scratch mappings stand in for PRT. Claim a GPU-only VA in the mapper's own
-range, serialize mapper commands against prior queue work, and publish each
-mapping only after AMPR completion. The host mapping model remains unchanged.
+Only expose shader residency with the hardware nonresident PTEs installed.
+The aperture is initialized lazily, after ordinary device creation.
 ---
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
@@ -13,25 +11,22 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
     uint32_t balloon_count;
     uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
 +#if defined(__PROSPERO__)
-+   bool prt_external; /* sparse VA belongs to the disjoint AMPR-only allocator */
++   bool prt_external; /* sparse VA belongs to the disjoint kernel PRT aperture */
 +#endif
  #if !defined(__PROSPERO__)
     int host_fd; /* shared backing for host-model fixed BO aliases */
     bool host_backed, host_sparse;
-@@ -148,2 +151,15 @@
+@@ -148,2 +151,12 @@
  bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
  uint64_t radv_ps5_vrange_space_bytes(void);
 +
 +#if defined(__PROSPERO__)
-+/* AMPR calls are synchronous: success means Submit2 and WaitCompletion both
-+ * succeeded. Sparse VA is GPU-only and never CPU-mapped. */
++/* Capability discovery resolves the kernel symbol without touching the VM. */
 +bool ps5_prt_range(uint64_t *start, uint64_t *end);
-+bool ps5_prt_available(void); /* resolves symbols only; does not call AMPR */
-+bool ps5_prt_into(void *va, uint64_t len);
++bool ps5_prt_available(void);
 +bool ps5_prt_map(void *va, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off);
 +bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
 +bool ps5_prt_release(void *va, uint64_t len);
-+bool ps5_prt_wait(void);
 +bool radv_ps5_prt_available(void);
 +#endif
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
@@ -174,7 +169,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 +
  static void
  radv_ps5_platform_once(void)
-@@ -1143,33 +1231,3 @@
+@@ -1143,33 +1231,2 @@
 -/* A sparse resource is a range of the device-memory region. A bound piece is
 - * a buffer's direct memory mapped there at a fixed address; an unbound piece
 - * is the shared zero block, so an access to it neither faults nor reaches any
@@ -208,8 +203,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   return zero;
 -}
 -
-+/* Sparse resources claim GPU-only VA through AMPR, which marks every
-+ * unbound page nonresident and supplies the hardware's PRT read behavior. */
++/* Sparse resources use the kernel aperture's nonresident GPU PTEs. */
 +
 @@ -1190,10 +1278,1 @@
 -   const int64_t zero = radv_ps5_zero_block();
@@ -250,12 +244,11 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -   return true;
 -}
 -
-@@ -1238,4 +1319,20 @@
+@@ -1238,4 +1319,19 @@
 -   if (window32)
 -      return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
 -   if (bytes > RADV_PS5_REGION_BYTES)
-+   /* AMPR owns the main PRT range, not the kernel-selected 32-bit window. */
-+   /* Descriptor buffers in that window cannot be sparse. */
++   /* The kernel PRT aperture is separate from the 32-bit descriptor window. */
 +   if (window32 || !bytes) {
 +      fprintf(stderr, "radv/ps5: PRT unsupported reserve bytes=0x%" PRIx64
 +                      " window32=%d replay_va=0x%016" PRIx64 "\n", bytes, window32, replay_va);
@@ -293,7 +286,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 @@ -1254,2 +1344,5 @@
 -      granule = replayable ? radv_ps5_granules_take_top(&radv_ps5_region, granules, 1)
 -                           : radv_ps5_granules_take(&radv_ps5_region, granules, 1);
-+      /* Capture/replay takes the highest free address within AMPR's range. */
++      /* Capture/replay takes the highest free address in the aperture. */
 +      granule = replayable ? radv_ps5_granules_take_between_top(allocator, radv_ps5_prt_first,
 +                                                                 radv_ps5_prt_last, granules)
 +                           : radv_ps5_granules_take_between(allocator, radv_ps5_prt_first,
@@ -301,7 +294,7 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 @@ -1259,1 +1353,1 @@
 -   uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
 +   uint8_t *const va = (uint8_t *)(uintptr_t)(allocator->base + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
-@@ -1261,13 +1355,10 @@
+@@ -1261,13 +1355,1 @@
 -   void *reserved = va;
 -   if (sceKernelReserveVirtualRange(&reserved, span, PS5_KERNEL_MAP_FIXED, RADV_PS5_LARGE_BYTES) != 0 ||
 -       reserved != va) {
@@ -311,47 +304,39 @@ mapping only after AMPR completion. The host mapping model remains unchanged.
 -      return false;
 -   }
 -   if (!radv_ps5_vrange_unbind(va, span)) {
-+   /* The AMPR aperture is GPU-only; reserving it as CPU VA with MAP_FIXED
-+    * fails before the mapper ever receives its first command. */
-+   if (!ps5_prt_into(va, span)) {
-+      fprintf(stderr, "radv/ps5: PRT MapAsPrt failed va=0x%016" PRIx64
-+                      " bytes=0x%" PRIx64 "; retaining GPU VA\n",
-+              (uint64_t)(uintptr_t)va, span);
 -      sceKernelMunmap(va, span);
 -      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
 -      return false;
 -   }
-+      /* The mapper may have claimed PTEs before failing; never reuse VA. */
-+      radv_ps5_queue_mark_lost(radv_ps5_queue_get());
-+      return false;
-+   }
++   /* The reserved aperture already contains nonresident hardware PTEs. */
 @@ -1278,1 +1369,2 @@
 -   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
 +   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
 +                                    .granules = granules, .prt_external = !radv_ps5_prt_shared};
-@@ -1281,3 +1366,7 @@
+@@ -1281,3 +1366,5 @@
 -   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
 -      return; /* A live GPU VA must not be recycled. */
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
 +   if (!ps5_prt_release(range->cpu, range->bytes)) {
 +      radv_ps5_queue_mark_lost(radv_ps5_queue_get());
-+      return; /* Retain occupied VA and its mapping after mapper failure. */
++      return; /* Retain occupied VA after a failed unmap/re-reservation. */
 +   }
-+   /* AMPR's GPU-only VA has no kernel CPU mapping to unmap. */
 +   radv_ps5_granules_give(range->prt_external ? &radv_ps5_prt_external : &radv_ps5_region,
 +                          range->granule, range->granules);
+@@ -1292,1 +1351,1 @@
+-   return RADV_PS5_REGION_BYTES;
++   return radv_ps5_prt_ready ? radv_ps5_prt_end - radv_ps5_prt_start : UINT64_C(0x3000000000);
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -588,7 +588,8 @@
+@@ -588,7 +588,7 @@
 -   /* Sparse resources are ranges of the device-memory region whose pages the
 -    * winsys maps to buffers as they are bound, and to a shared zero block
 -    * while they are not (radv_ps5_vrange_*). No exported function sets the
 -    * page table's PRT bits, so an unbound page is not known to read zero or
 -    * to report itself non-resident; and a bind is a mapping change made at
 -    * once, after the submission's waits. */
-+   /* Console sparse VA is claimed and remapped by the AMPR command mapper;
-+    * its PRT PTEs report nonresidency and strictly read zero. Host-model
-+    * aliases deliberately do not claim hardware PRT support. */
++   /* Kernel PRT PTEs report nonresidency; unbound accesses read zero and
++    * discard writes. Host-model aliases do not claim hardware PRT. */
 +#if defined(__PROSPERO__)
 +   info->has_sparse = radv_ps5_prt_available();
 +#else

@@ -1,8 +1,8 @@
 From: InnerOS <inneros@local>
-Subject: [PATCH] radv/ps5: use Sony AMM commands for hardware PRT residency
+Subject: [PATCH] radv/ps5: reserve a retail kernel PRT aperture for sparse VA
 
-The retail libSceAmpr records and submits mapper commands. Never generate A53
-firmware packets in RADV or use the profiler's ordered submit worker.
+The aperture programs hardware nonresident PTEs. Bind direct memory with
+fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 
 ---
 --- a/src/amd/vulkan/meson.build
@@ -16,7 +16,7 @@ firmware packets in RADV or use the profiler's ordered submit worker.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,210 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -24,63 +24,24 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +#if defined(__PROSPERO__)
 +#include "ps5_sce.h"
 +#include <dlfcn.h>
-+#include <errno.h>
 +#include <inttypes.h>
 +#include <pthread.h>
 +#include <stdarg.h>
 +#include <stdio.h>
-+#include <stdlib.h>
-+#include <string.h>
-+#include <time.h>
 +
-+enum { PRT_DIRECT_TYPE = 12, PRT_BUFFER_BYTES = 4096, PRT_POOL_CHUNK = 64 * 1024 * 1024,
-+       PRT_POOL_LIMIT = 256 * 1024 * 1024, PRT_WAIT_SECONDS = 5 };
-+#define PRT_ALIGN RADV_PS5_LARGE_BYTES
-+#define PRT_ACCESS (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | \
-+                    PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
-+#define PRT_COMMAND_ACCESS (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE | \
-+                            PS5_KERNEL_PROT_GPU_READ)
-+
-+/* Only libSceAmpr interprets this storage. Access its base and current offset
-+ * through its exported accessors, never by guessing the object's layout. */
-+struct prt_command { _Alignas(64) unsigned char opaque[256]; };
-+struct prt_result { int32_t result; uint32_t error_offset; };
-+
-+struct prt_storage {
-+   _Alignas(64) unsigned char commands[PRT_BUFFER_BYTES];
-+   struct prt_result result;
-+   uint32_t id;
-+};
-+_Static_assert(sizeof(struct prt_storage) <= RADV_PS5_PAGE_BYTES, "AMPR storage exceeds a direct page");
++/* Retail's 64-GiB starting address leaves room below ordinary BO VA at
++ * 256 GiB. Do not reserve across that VA: sparse is initialized lazily. */
++#define PRT_START UINT64_C(0x1000000000)
++#define PRT_LIMIT UINT64_C(0x4000000000)
++#define PRT_MIN_BYTES UINT64_C(0x400000000)
++#define PRT_RESERVE_FLAG 0x80
++#define PRT_PROTECTION 0xf3
 +
 +static struct {
 +   pthread_mutex_t lock;
-+   pthread_mutex_t wait_lock;
-+   pthread_cond_t wait_cond;
-+   bool initialized, ready, resolved, available;
-+   bool wait_started, wait_requested, wait_done, poisoned;
-+   int64_t wait_rc;
-+   uint32_t wait_id;
-+   void *module;
-+   struct prt_storage *storage;
-+   uint64_t start, end, multimap_start, multimap_end;
-+   uint32_t last_id, donated;
-+   bool have_id;
-+   void (*construct)(void *);
-+   void (*destroy)(void *);
-+   int64_t (*set_buffer)(void *, void *, uint32_t);
-+   void *(*base)(const void *);
-+   uint32_t (*offset)(const void *);
-+   int64_t (*map_as_prt)(void *, uint64_t, uint64_t);
-+   int64_t (*map_direct)(void *, uint64_t, uint64_t, uint64_t, int32_t, int32_t);
-+   int64_t (*unmap_to_prt)(void *, uint64_t, uint64_t);
-+   int64_t (*unmap)(void *, uint64_t, uint64_t);
-+   int64_t (*give_direct)(uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, int64_t *);
-+   int64_t (*submit)(void *, uint32_t, uint32_t, struct prt_result *, uint32_t *);
-+   int64_t (*wait)(uint32_t);
-+   void (*get_ranges)(uint64_t *, uint64_t *, uint64_t *, uint64_t *);
-+} prt = {.lock = PTHREAD_MUTEX_INITIALIZER,
-+         .wait_lock = PTHREAD_MUTEX_INITIALIZER, .wait_cond = PTHREAD_COND_INITIALIZER};
++   bool resolved, available, initialized, ready;
++   uint64_t start, bytes;
++   int32_t (*set_aperture)(uint32_t, uint64_t, uint64_t);
 +
 +static void
 +prt_log(const char *format, ...)
@@ -92,16 +53,16 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   va_end(args);
 +   void (*console_log)(const char *, ...) = dlsym(RTLD_DEFAULT, "ps5log");
 +   if (console_log)
-+      console_log("radv/ps5: %s", message);
++      console_log("radv/ps5: PRT aperture %s", message);
 +   else
-+      fprintf(stderr, "radv/ps5: %s\n", message);
++      fprintf(stderr, "radv/ps5: PRT aperture %s\n", message);
 +}
 +
 +static bool
-+prt_fail(const char *step, int64_t code)
++prt_fail(const char *step, int32_t rc)
 +{
 +   prt.ready = false;
-+   prt_log("PRT disabled step=%s rc=0x%08" PRIx32, step, (uint32_t)code);
++   prt_log("%s failed rc=0x%08" PRIx32, step, (uint32_t)rc);
 +   return false;
 +}
 +
@@ -111,35 +72,14 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   if (prt.resolved)
 +      return prt.available;
 +   prt.resolved = true;
-+   prt.module = dlopen("libSceAmpr.sprx", RTLD_NOW | RTLD_LOCAL);
-+   if (!prt.module) {
-+      prt_log("PRT disabled dlopen libSceAmpr.sprx: %s", dlerror());
-+      return false;
-+   }
-+#define PRT_SYMBOL(field, name) do { \
-+      prt.field = dlsym(prt.module, "sceAmpr" name); \
-+      if (!prt.field) return prt_fail("dlsym sceAmpr" name, -1); \
-+   } while (0)
-+   PRT_SYMBOL(construct, "AmmCommandBufferConstructor");
-+   PRT_SYMBOL(destroy, "AmmCommandBufferDestructor");
-+   PRT_SYMBOL(set_buffer, "CommandBufferSetBuffer");
-+   PRT_SYMBOL(base, "CommandBufferGetBufferBaseAddress");
-+   PRT_SYMBOL(offset, "CommandBufferGetCurrentOffset");
-+   PRT_SYMBOL(map_as_prt, "AmmCommandBufferMapAsPrt");
-+   PRT_SYMBOL(map_direct, "AmmCommandBufferMapDirect");
-+   PRT_SYMBOL(unmap_to_prt, "AmmCommandBufferUnmapToPrt");
-+   PRT_SYMBOL(unmap, "AmmCommandBufferUnmap");
-+   PRT_SYMBOL(give_direct, "AmmGiveDirectMemory");
-+   PRT_SYMBOL(submit, "AmmSubmitCommandBuffer2");
-+   PRT_SYMBOL(wait, "AmmWaitCommandBufferCompletion");
-+   PRT_SYMBOL(get_ranges, "AmmGetVirtualAddressRanges");
-+#undef PRT_SYMBOL
-+   prt.available = true;
-+   return true;
++   prt.set_aperture = dlsym(RTLD_DEFAULT, "sceKernelSetPrtAperture");
++   prt.available = prt.set_aperture != NULL;
++   if (!prt.available)
++      prt_log("resolve sceKernelSetPrtAperture failed rc=-1");
++   return prt.available;
 +}
 +
-+/* Resolve exports at device creation; defer every AMPR/libkernel call until
-+ * the first sparse VA reservation. The caller holds prt.lock throughout. */
++/* Capability discovery must not reserve a VA or call the aperture setter. */
 +bool
 +ps5_prt_available(void)
 +{
@@ -149,7 +89,6 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   return available;
 +}
 +
-+static bool prt_selftest_locked(void);
 +static bool
 +prt_init_locked(void)
 +{
@@ -158,248 +97,37 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   prt.initialized = true;
 +   if (!prt_resolve_locked())
 +      return false;
-+   prt_log("AMM GetRanges begin");
-+   prt.get_ranges(&prt.start, &prt.end, &prt.multimap_start, &prt.multimap_end);
-+   prt_log("AMM ranges start=0x%016" PRIx64 " end=0x%016" PRIx64
-+           " multimap_start=0x%016" PRIx64 " multimap_end=0x%016" PRIx64,
-+           prt.start, prt.end, prt.multimap_start, prt.multimap_end);
-+   uint64_t aligned_end = prt.end & ~(PRT_ALIGN - 1);
-+   if (prt.start >= aligned_end || aligned_end > RADV_PS5_GPU_ADDRESS_LIMIT ||
-+       aligned_end - prt.start < PRT_ALIGN)
-+      return prt_fail("AMM range has no PRT pages", -1);
-+   prt.end = aligned_end;
-+   if (!prt_selftest_locked())
-+      return false;
-+   prt.ready = true;
-+   return true;
-+}
-+
-+static bool
-+prt_valid_locked(uint64_t va, uint64_t len)
-+{
-+   return !prt.poisoned && prt_init_locked() && len && !(va & (RADV_PS5_PAGE_BYTES - 1)) &&
-+          !(len & (RADV_PS5_PAGE_BYTES - 1)) && va >= prt.start &&
-+          va < prt.end && len <= prt.end - va;
-+}
-+
-+enum prt_op { PRT_INTO, PRT_MAP, PRT_UNMAP_TO_PRT, PRT_RELEASE };
-+
-+/* GiveDirectMemory allocates and irrevocably assigns physical memory to the
-+ * mapper's AUTO pool. It must never be released from this process. */
-+static bool
-+prt_donate_locked(void)
-+{
-+   if (prt.donated >= PRT_POOL_LIMIT)
-+      return false;
-+   int64_t physical = -1;
-+   prt_log("AMM GiveDirectMemory begin len=0x%x align=0x%" PRIx64,
-+           (unsigned)PRT_POOL_CHUNK, (uint64_t)PRT_ALIGN);
-+   int64_t rc = prt.give_direct(0, sceKernelGetDirectMemorySize(), PRT_POOL_CHUNK,
-+                                PRT_ALIGN, 1, &physical);
-+   prt_log("AMM GiveDirectMemory va=0x0 len=0x%x physical=0x%016" PRIx64 " rc=0x%08" PRIx32,
-+           (unsigned)PRT_POOL_CHUNK, (uint64_t)physical, (uint32_t)rc);
-+   if (rc)
-+      return prt_fail("GiveDirectMemory", rc);
-+   prt.donated += PRT_POOL_CHUNK;
-+   return true;
-+}
-+/* The kernel forwards the command VA to the mapper instead of copying bytes.
-+ * Keep the GPU-readable command and result storage alive for the process. */
-+static bool
-+prt_storage_locked(void)
-+{
-+   if (prt.poisoned)
-+      return false;
-+   if (prt.storage)
-+      return true;
-+   int64_t physical = -1;
-+   int64_t rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
-+                                               RADV_PS5_LARGE_BYTES, RADV_PS5_LARGE_BYTES,
-+                                               PRT_DIRECT_TYPE, &physical);
-+   if (rc)
-+      return prt_fail("allocate command direct memory", rc);
-+   void *address = NULL;
-+   rc = sceKernelMapDirectMemory(&address, RADV_PS5_LARGE_BYTES, PRT_COMMAND_ACCESS, 0,
-+                                 physical, RADV_PS5_LARGE_BYTES);
-+   if (rc || !address || ((uintptr_t)address & 63)) {
-+      if (address)
-+         sceKernelMunmap(address, RADV_PS5_LARGE_BYTES);
-+      sceKernelReleaseDirectMemory(physical, RADV_PS5_LARGE_BYTES);
-+      return prt_fail("map command direct memory", rc ? rc : -1);
-+   }
-+   prt.storage = address;
-+   memset(prt.storage, 0, sizeof(*prt.storage));
-+   return true;
-+}
-+
-+static void *
-+prt_wait_worker(void *unused)
-+{
-+   (void)unused;
-+   pthread_mutex_lock(&prt.wait_lock);
-+   for (;;) {
-+      while (!prt.wait_requested)
-+         pthread_cond_wait(&prt.wait_cond, &prt.wait_lock);
-+      uint32_t id = prt.wait_id;
-+      prt.wait_requested = false;
-+      pthread_mutex_unlock(&prt.wait_lock);
-+      int64_t rc = prt.wait(id);
-+      pthread_mutex_lock(&prt.wait_lock);
-+      prt.wait_rc = rc;
-+      prt.wait_done = true;
-+      pthread_cond_broadcast(&prt.wait_cond);
-+   }
-+   return NULL;
-+}
-+
-+/* Retail WaitCompletion has no timeout. On timeout, the mapper, direct
-+ * storage and worker remain quarantined: firmware may still write the result. */
-+static int64_t
-+prt_wait_locked(uint32_t id)
-+{
-+   if (!prt.wait_started) {
-+      pthread_t thread;
-+      int err = pthread_create(&thread, NULL, prt_wait_worker, NULL);
-+      if (err)
-+         return err;
-+      pthread_detach(thread);
-+      prt.wait_started = true;
-+   }
-+   struct timespec deadline;
-+   if (clock_gettime(CLOCK_REALTIME, &deadline))
-+      return -1;
-+   deadline.tv_sec += PRT_WAIT_SECONDS;
-+   pthread_mutex_lock(&prt.wait_lock);
-+   prt.wait_done = false;
-+   prt.wait_id = id;
-+   prt.wait_requested = true;
-+   pthread_cond_signal(&prt.wait_cond);
-+   int err = 0;
-+   while (!prt.wait_done && !err)
-+      err = pthread_cond_timedwait(&prt.wait_cond, &prt.wait_lock, &deadline);
-+   int64_t rc = err ? err : prt.wait_rc;
-+   pthread_mutex_unlock(&prt.wait_lock);
-+   if (err) {
-+      prt.poisoned = true;
-+      prt_log("AMM WaitCompletion timeout id=%u seconds=%d rc=%d", id, PRT_WAIT_SECONDS, err);
-+   }
-+   return rc;
-+}
-+
-+static int64_t
-+prt_submit_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical,
-+                  uint32_t *error_offset, const char *selftest_step)
-+{
-+   struct prt_command command = {0};
-+   if (!prt_storage_locked())
-+      return -1;
-+   struct timespec before = {0}, after = {0};
-+   if (selftest_step)
-+      clock_gettime(CLOCK_MONOTONIC, &before);
-+   struct prt_storage *storage = prt.storage;
-+   memset(storage, 0, sizeof(*storage));
-+   prt.construct(&command);
-+   int64_t rc = prt.set_buffer(&command, storage->commands, PRT_BUFFER_BYTES);
-+   if (rc)
-+      goto done;
-+   switch (op) {
-+   case PRT_INTO:
-+      rc = prt.map_as_prt(&command, va, len);
-+      break;
-+   case PRT_MAP:
-+      rc = prt.map_direct(&command, va, physical, len, PRT_DIRECT_TYPE, PRT_ACCESS);
-+      break;
-+   case PRT_UNMAP_TO_PRT:
-+      rc = prt.unmap_to_prt(&command, va, len);
-+      break;
-+   case PRT_RELEASE:
-+      rc = prt.unmap(&command, va, len);
-+      break;
-+   }
-+   if (!rc) {
-+      void *base = prt.base(&command);
-+      uint32_t offset = prt.offset(&command);
-+      if (base != storage->commands || !offset || offset > PRT_BUFFER_BYTES)
-+         rc = -1;
-+      else
-+         rc = prt.submit(base, offset, 1, &storage->result, &storage->id);
-+   }
-+   prt_log("AMM %s submit va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32,
-+           op == PRT_INTO ? "MapAsPrt" : op == PRT_MAP ? "MapDirect" :
-+           op == PRT_RELEASE ? "Unmap" : "UnmapToPrt", va, len, (uint32_t)rc);
-+   if (!rc) {
-+      prt.last_id = storage->id;
-+      prt.have_id = true;
-+      rc = prt_wait_locked(storage->id);
-+      prt_log("AMM WaitCompletion va=0x%016" PRIx64 " len=0x%" PRIx64 " id=%u rc=0x%08" PRIx32,
-+              va, len, storage->id, (uint32_t)rc);
-+      if (!rc)
-+         prt.have_id = false;
-+      if (!rc) {
-+         rc = storage->result.result;
-+         *error_offset = storage->result.error_offset;
-+         prt_log("AMM %s completion va=0x%016" PRIx64 " len=0x%" PRIx64
-+                 " rc=0x%08" PRIx32 " offset=%u",
-+                 op == PRT_INTO ? "MapAsPrt" : op == PRT_MAP ? "MapDirect" :
-+                 op == PRT_RELEASE ? "Unmap" : "UnmapToPrt",
-+                 va, len, (uint32_t)storage->result.result, storage->result.error_offset);
++   /* Try the largest disjoint span first. Fragmented process VAs may need
++    * smaller contiguous candidates; retain at least 16 GiB of sparse VA. */
++   for (uint64_t span = PRT_LIMIT - PRT_START; span >= PRT_MIN_BYTES;
++        span = span / 2 < PRT_MIN_BYTES ? PRT_MIN_BYTES : span / 2) {
++      for (uint64_t candidate = PRT_START; candidate <= PRT_LIMIT - span; candidate += span) {
++         void *address = (void *)(uintptr_t)candidate;
++         int32_t rc = sceKernelReserveVirtualRange(&address, span, PRT_RESERVE_FLAG,
++                                                    RADV_PS5_PAGE_BYTES);
++         if (!rc && address == (void *)(uintptr_t)candidate) {
++            rc = prt.set_aperture(0, candidate, span);
++            if (rc) {
++               sceKernelMunmap(address, span);
++               return prt_fail("set", rc);
++            }
++            prt.start = candidate;
++            prt.bytes = span;
++            prt.ready = true;
++            prt_log("init va=0x%016" PRIx64 " bytes=0x%016" PRIx64 " rc=0",
++                    candidate, span);
++            return true;
++         }
++         prt_log("reserve va=0x%016" PRIx64 " returned=0x%016" PRIx64
++                 " bytes=0x%016" PRIx64 " rc=0x%08" PRIx32,
++                 candidate, (uint64_t)(uintptr_t)address, span, (uint32_t)(rc ? rc : -1));
++         if (!rc && address)
++            sceKernelMunmap(address, span);
 +      }
++      if (span == PRT_MIN_BYTES)
++         break;
 +   }
-+done:
-+   if (selftest_step) {
-+      clock_gettime(CLOCK_MONOTONIC, &after);
-+      uint64_t us = (uint64_t)((after.tv_sec - before.tv_sec) * 1000000 +
-+                               (after.tv_nsec - before.tv_nsec) / 1000);
-+      /* A timed-out mapper can still write the result: never read it again. */
-+      prt_log("AMM selftest step=%s id=%u rc=0x%08" PRIx32
-+              " result=0x%08" PRIx32 " err_off=%u us=%" PRIu64,
-+              selftest_step, storage->id, (uint32_t)rc,
-+              prt.poisoned ? 0 : (uint32_t)storage->result.result,
-+              prt.poisoned ? 0 : storage->result.error_offset, us);
-+   }
-+   prt.destroy(&command);
-+   return rc;
-+}
-+
-+/* Exercise the mapper before advertising sparse residency. A failed or
-+ * uncompleted unmap leaves scratch physical memory quarantined forever. */
-+static bool
-+prt_selftest_locked(void)
-+{
-+   int64_t physical = -1;
-+   int64_t rc = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
-+                                               PRT_ALIGN, PRT_ALIGN, PRT_DIRECT_TYPE, &physical);
-+   if (rc)
-+      return prt_fail("selftest allocate scratch", rc);
-+   uint32_t error_offset = UINT32_MAX;
-+   if ((rc = prt_submit_locked(PRT_MAP, prt.start, PRT_ALIGN, (uint64_t)physical,
-+                               &error_offset, "MapDirect-1")) ||
-+       (rc = prt_submit_locked(PRT_RELEASE, prt.start, PRT_ALIGN, 0,
-+                               &error_offset, "Unmap")) ||
-+       (rc = prt_submit_locked(PRT_MAP, prt.start, PRT_ALIGN, (uint64_t)physical,
-+                               &error_offset, "MapDirect-2")) ||
-+       (rc = prt_submit_locked(PRT_UNMAP_TO_PRT, prt.start, PRT_ALIGN, 0,
-+                               &error_offset, "UnmapToPrt")))
-+      return prt_fail("AMM selftest", rc);
-+   rc = sceKernelReleaseDirectMemory(physical, PRT_ALIGN);
-+   if (rc)
-+      return prt_fail("selftest release scratch", rc);
-+   return true;
-+}
-+
-+static bool
-+prt_command_locked(enum prt_op op, uint64_t va, uint64_t len, uint64_t physical)
-+{
-+   uint32_t offset = UINT32_MAX;
-+   int64_t rc = prt_submit_locked(op, va, len, physical, &offset, NULL);
-+   /* A completion failure on the first packet can mean the AUTO pool ran
-+    * dry. Never replay commands after partial progress. */
-+   if (op == PRT_INTO && (uint32_t)rc == 0x80020004 && offset == 0 &&
-+       prt_donate_locked())
-+      rc = prt_submit_locked(op, va, len, physical, &offset, NULL);
-+   return rc ? prt_fail(op == PRT_MAP ? "MapDirect" :
-+                        op == PRT_INTO ? "MapAsPrt" :
-+                        op == PRT_RELEASE ? "Unmap" : "UnmapToPrt", rc) : true;
++   return prt_fail("reserve no free 16-GiB aperture", -1);
 +}
 +
 +bool
@@ -411,50 +139,35 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +   bool ok = prt_init_locked();
 +   if (ok) {
 +      *start = prt.start;
-+      *end = prt.end;
++      *end = prt.start + prt.bytes;
 +   }
 +   pthread_mutex_unlock(&prt.lock);
 +   return ok;
 +}
 +
-+bool
-+ps5_prt_into(void *address, uint64_t len)
++static bool
++prt_valid_locked(uint64_t va, uint64_t len)
 +{
-+   uint64_t va = (uint64_t)(uintptr_t)address;
-+   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_valid_locked(va, len) && (prt.donated || prt_donate_locked());
-+   /* 10.60's MapAsPrt draws AUTO physical backing; immediately return that
-+    * backing while keeping the VA in the hardware PRT state. */
-+   for (uint64_t done = 0; ok && done < len;) {
-+      uint64_t bytes = len - done;
-+      if (bytes > PRT_ALIGN)
-+         bytes = PRT_ALIGN;
-+      ok = prt_command_locked(PRT_INTO, va + done, bytes, 0) &&
-+           prt_command_locked(PRT_UNMAP_TO_PRT, va + done, bytes, 0);
-+      done += bytes;
-+   }
-+   pthread_mutex_unlock(&prt.lock);
-+   return ok;
++   return prt.ready && len && !(va & (RADV_PS5_PAGE_BYTES - 1)) &&
++          !(len & (RADV_PS5_PAGE_BYTES - 1)) && va >= prt.start &&
++          va < prt.start + prt.bytes && len <= prt.start + prt.bytes - va;
 +}
 +
 +struct prt_map_data { uint64_t va; };
 +static bool
 +prt_map_piece(void *data, uint64_t offset, uint64_t len, int64_t physical)
 +{
-+   const struct prt_map_data *map = data;
-+   if (physical < 0 || len > UINT64_MAX - (map->va + offset))
-+      return prt_fail("invalid BO physical range", -1);
-+   uint64_t done = 0;
-+   while (done < len) {
-+      uint64_t bytes = len - done;
-+      if (bytes > PRT_ALIGN)
-+         bytes = PRT_ALIGN;
-+      if (!prt_command_locked(PRT_MAP, map->va + offset + done, bytes,
-+                              (uint64_t)physical + done))
-+         return false;
-+      done += bytes;
-+   }
-+   return true;
++   struct prt_map_data *map = data;
++   void *at = (void *)(uintptr_t)(map->va + offset);
++   if (physical < 0 || ((uint64_t)physical | len | (uintptr_t)at) & (RADV_PS5_PAGE_BYTES - 1))
++      return prt_fail("bind invalid direct piece", -1);
++   void *mapped = at;
++   int32_t rc = sceKernelMapDirectMemory(&mapped, len, PRT_PROTECTION, PS5_KERNEL_MAP_FIXED,
++                                         physical, RADV_PS5_PAGE_BYTES);
++   prt_log("bind va=0x%016" PRIx64 " bytes=0x%" PRIx64
++           " physical=0x%016" PRIx64 " rc=0x%08" PRIx32,
++           (uint64_t)(uintptr_t)at, len, (uint64_t)physical, (uint32_t)rc);
++   return !rc && mapped == at ? true : prt_fail("bind", rc ? rc : -1);
 +}
 +
 +bool
@@ -466,23 +179,44 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +             len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
 +   if (ok) {
 +      struct prt_map_data map = {va};
-+      if (bo->pieces)
++      if (bo->piece_count)
 +         ok = radv_ps5_direct_map_range(bo->pieces, bo->piece_count, off, len, prt_map_piece, &map);
 +      else
 +         ok = bo->physical >= 0 && off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
 +              prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
 +   }
++   if (!ok)
++      prt_fail("bind range", -1);
 +   pthread_mutex_unlock(&prt.lock);
 +   return ok;
 +}
 +
++/* Kernel GPU unmap restores the PRT PTE within the configured aperture.
++ * Re-reserve the CPU VA so later MAP_FIXED binds cannot collide with an
++ * unrelated kernel-chosen mapping, without reconfiguring the aperture. */
 +bool
 +ps5_prt_unmap_to_prt(void *address, uint64_t len)
 +{
 +   uint64_t va = (uint64_t)(uintptr_t)address;
 +   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_valid_locked(va, len) &&
-+             prt_command_locked(PRT_UNMAP_TO_PRT, va, len, 0);
++   bool ok = prt_valid_locked(va, len);
++   if (ok) {
++      int32_t rc = sceKernelMunmap(address, len);
++      if (!rc) {
++         void *reserved = address;
++         rc = sceKernelReserveVirtualRange(&reserved, len, PRT_RESERVE_FLAG,
++                                            RADV_PS5_PAGE_BYTES);
++         if (!rc && reserved != address) {
++            sceKernelMunmap(reserved, len);
++            rc = -1;
++         }
++      }
++      prt_log("unbind va=0x%016" PRIx64 " bytes=0x%" PRIx64 " rc=0x%08" PRIx32,
++              va, len, (uint32_t)rc);
++      ok = !rc || prt_fail("unbind", rc);
++   } else {
++      prt_fail("unbind range", -1);
++   }
 +   pthread_mutex_unlock(&prt.lock);
 +   return ok;
 +}
@@ -490,30 +224,6 @@ firmware packets in RADV or use the profiler's ordered submit worker.
 +bool
 +ps5_prt_release(void *address, uint64_t len)
 +{
-+   uint64_t va = (uint64_t)(uintptr_t)address;
-+   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_valid_locked(va, len) && prt_command_locked(PRT_RELEASE, va, len, 0);
-+   pthread_mutex_unlock(&prt.lock);
-+   return ok;
++   return ps5_prt_unmap_to_prt(address, len);
 +}
-+
-+bool
-+ps5_prt_wait(void)
-+{
-+   pthread_mutex_lock(&prt.lock);
-+   bool ok = !prt.poisoned && prt_init_locked();
-+   if (ok && prt.have_id) {
-+      int64_t rc = prt_wait_locked(prt.last_id);
-+      ok = !rc;
-+      if (ok)
-+         prt.have_id = false;
-+      else
-+         prt_fail("WaitCommandBufferCompletion", rc);
-+   }
-+   pthread_mutex_unlock(&prt.lock);
-+   return ok;
-+}
-+#else
-+/* The host sparse model lives in the platform implementation. Native AMM
-+ * functions have no host counterpart and are never called by that model. */
 +#endif
