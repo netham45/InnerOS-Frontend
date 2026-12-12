@@ -53,7 +53,11 @@ runs:
         IMAGE_HIT: ${{ steps.image.outputs.hit }}
         PROFILE: ${{ inputs.profile }}
         HOST_RECIPE: ${{ hashFiles('env/**', 'deps/versions.lock.json', 'deps/host/**', 'deps/ps5/patches/wlroots/**', 'deps/pulseaudio/**', 'deps/sources.py', 'audio/**', 'common/ps5log/**', 'Makefile') }}
-        PS5_RECIPE: ${{ hashFiles('env/**', 'toolchain/**', 'cross/**', 'deps/**', 'audio/**', 'common/ps5log/**', 'Makefile', '.github/actions/ci-dependencies/build-ps5.sh') }}
+        # Each PS5 artefact is keyed only on what it is built from; the layers chain
+        # (the Mesa snapshot includes the base key, the base key never sees Mesa patches).
+        BASE_RECIPE: ${{ hashFiles('toolchain/**', 'cross/**', 'Makefile', 'deps/sources.py', 'deps/host/build.py', 'deps/host/build.sh', 'deps/ps5/build.py', 'deps/ps5/build.sh', 'deps/ps5/patches/**', 'deps/ps5/shim/**', 'deps/pulseaudio/build.py', 'deps/pulseaudio/common-patches/**', 'deps/pulseaudio/patches/**', 'deps/pulseaudio/ps5wl-sink-profile.*', 'audio/*.c', 'audio/*.h', 'audio/meson.build', 'common/ps5log/ps5log.c', 'common/ps5log/ps5log.h', 'common/ps5log/thread_profile.h', '.github/actions/ci-dependencies/build-ps5.sh') }}
+        MESA_RECIPE: ${{ hashFiles('deps/sources.py', 'deps/mesa/build.py', 'deps/mesa/build.sh', 'deps/mesa/patches/**', 'deps/mesa/ps5_syncfd.c', 'deps/mesa/ps5_syncfd.h', 'deps/mesa/ps5_alloc_dso_wrap.c', 'gpu-server/core/ps5_balloon_heap.h', 'common/ps5log/pf.h', 'common/ps5log/pf_kinds_radv.h') }}
+        GPUD_RECIPE: ${{ hashFiles('gpu-server/core/patches/**', 'gpu-server/core/epoxy-patches/**') }}
         SDK_PIN: ${{ hashFiles('toolchain/sdk.lock.json') }}
       run: |
         if [[ "$IMAGE_HIT" == true ]]; then
@@ -68,26 +72,40 @@ runs:
         platform=ubuntu24-${RUNNER_ARCH,,}
         case "$PROFILE" in
           host-ci)
+            deps_version=2
             recipe=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$HOST_RECIPE" 'make deps-host pulse-host' | sha256sum | cut -d' ' -f1)
             paths=$'build/host/sysroot\nbuild/host/pulseaudio'
             cap=150000000
             ;;
           ps5-ci)
+            deps_version=3
             pf_capture=${PS5WL_PF:-1}
             [[ "$pf_capture" == 0 || "$pf_capture" == 1 ]]
             echo "PS5WL_PF=$pf_capture" >> "$GITHUB_ENV"
-            recipe=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$PS5_RECIPE" "$PS5WL_DATA_ROOT" "$PS5WL_GPU_TIMELINE" "$pf_capture" | sha256sum | cut -d' ' -f1)
+            # Pins per artefact: the lock file as a whole is never hashed.
+            pins() { jq -cS --argjson in "$1" --argjson names "$2" '[.dependencies[] | select((.name | IN($names[])) == $in)]' deps/versions.lock.json; }
+            base_pins=$(pins false '["virglrenderer","libepoxy","vulkan-tools","llvm"]')
+            mesa_pins=$(pins true '["mesa","pacbrew-mesa","vulkan-tools","llvm"]')
+            gpud_pins=$(pins true '["virglrenderer","libepoxy"]')
+            base=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$PROFILE" "$BASE_RECIPE" "$base_pins" "$PS5WL_DATA_ROOT" "$pf_capture" | sha256sum | cut -d' ' -f1)
+            recipe=$(printf '%s\n' "$base" "$MESA_RECIPE" "$mesa_pins" "$PS5WL_GPU_TIMELINE" | sha256sum | cut -d' ' -f1)
+            gpud=$(printf '%s\n' "$platform" "$PWD" "$image_id" "$SDK_PIN" "$GPUD_RECIPE" "$gpud_pins" | sha256sum | cut -d' ' -f1)
             paths=$'build/host/sysroot\nbuild/host/sources\nbuild/ps5/sysroot\nbuild/ps5/cross.ini\nbuild/ps5/native.ini\nbuild/ps5/runtime\nbuild/ps5/pulseaudio\nbuild/mesa/sources\nbuild/mesa/tools\nbuild/mesa/ps5'
             cap=300000000
             native=$(printf '%s\n' "$image_id" 'mesa-native' | sha256sum | cut -d' ' -f1)
             cross=$(printf '%s\n' "$image_id" "$SDK_PIN" 'prospero-freebsd' | sha256sum | cut -d' ' -f1)
-            echo "FRONTEND_NATIVE_SEED=cc-v2-frontend-mesa-$platform-$native-" >> "$GITHUB_ENV"
-            echo "FRONTEND_PS5_SEED=cc-v2-frontend-ps5-$platform-$cross-" >> "$GITHUB_ENV"
+            {
+              echo "FRONTEND_NATIVE_SEED=cc-v2-frontend-mesa-$platform-$native-"
+              echo "FRONTEND_PS5_SEED=cc-v2-frontend-ps5-$platform-$cross-"
+              echo "FRONTEND_BASE_KEY=frontend-ps5-base-v3-$base"
+              printf 'FRONTEND_BASE_PATHS<<EOF\n%s\nEOF\n' $'build/host/sysroot\nbuild/host/sources\nbuild/ps5/sysroot\nbuild/ps5/cross.ini\nbuild/ps5/native.ini\nbuild/ps5/pulseaudio'
+              echo "FRONTEND_GPUD_KEY=frontend-ps5-gpud-cc-v1-$gpud"
+            } >> "$GITHUB_ENV"
             make sdk
             ;;
           *) exit 2 ;;
         esac
-        printf 'FRONTEND_DEPS_KEY=frontend-%s-deps-v2-%s\nFRONTEND_DEPS_CAP=%s\nFRONTEND_DEPS_PATHS<<EOF\n%s\nEOF\n' "${PROFILE%-ci}" "$recipe" "$cap" "$paths" >> "$GITHUB_ENV"
+        printf 'FRONTEND_DEPS_KEY=frontend-%s-deps-v%s-%s\nFRONTEND_DEPS_CAP=%s\nFRONTEND_DEPS_PATHS<<EOF\n%s\nEOF\n' "${PROFILE%-ci}" "$deps_version" "$recipe" "$cap" "$paths" >> "$GITHUB_ENV"
         rm -f -- "$FRONTEND_IMAGE_ARCHIVE"
     - name: Restore Frontend dependency outputs
       if: inputs.mode == 'prepare'
@@ -98,6 +116,30 @@ runs:
         key: ${{ env.FRONTEND_DEPS_KEY }}
         paths: ${{ env.FRONTEND_DEPS_PATHS }}
         cap: ${{ env.FRONTEND_DEPS_CAP }}
+    - name: Restore Frontend base dependency outputs
+      if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci' && steps.deps.outputs.hit != 'true'
+      id: base
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      with:
+        mode: restore
+        key: ${{ env.FRONTEND_BASE_KEY }}
+        paths: ${{ env.FRONTEND_BASE_PATHS }}
+        cap: 300000000
+    - name: Restore PS5 renderer compiler objects
+      if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci'
+      id: gpud
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      with:
+        mode: restore
+        key: ${{ env.FRONTEND_GPUD_KEY }}
+        paths: .cache/ccache/gpud
+        cap: 150000000
+    - if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci'
+      shell: bash
+      env:
+        GPUD_HIT: ${{ steps.gpud.outputs.hit }}
+      run: |
+        echo "FRONTEND_GPUD_HIT=$GPUD_HIT" >> "$GITHUB_ENV"
     - name: Restore Mesa native compiler seed
       if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci' && steps.deps.outputs.hit != 'true'
       uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
@@ -116,6 +158,20 @@ runs:
         paths: .cache/ccache/ps5
         seed: 'true'
         cap: 400000000
+    - name: Build uncached base dependency outputs
+      if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci' && steps.deps.outputs.hit != 'true' && steps.base.outputs.hit != 'true'
+      shell: bash
+      run: |
+        bash "$GITHUB_ACTION_PATH/build-ps5.sh" base
+        echo FRONTEND_BASE_MISS=1 >> "$GITHUB_ENV"
+    - name: Stage base dependency snapshot
+      if: inputs.mode == 'prepare' && inputs.profile == 'ps5-ci' && steps.deps.outputs.hit != 'true' && steps.base.outputs.hit != 'true'
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      with:
+        mode: stage
+        key: ${{ env.FRONTEND_BASE_KEY }}
+        paths: ${{ env.FRONTEND_BASE_PATHS }}
+        cap: 300000000
     - name: Build uncached dependency outputs
       if: inputs.mode == 'prepare' && steps.deps.outputs.hit != 'true'
       shell: bash
@@ -123,7 +179,7 @@ runs:
         PROFILE: ${{ inputs.profile }}
       run: |
         if [[ "$PROFILE" == ps5-ci ]]; then
-          bash "$GITHUB_ACTION_PATH/build-ps5.sh"
+          bash "$GITHUB_ACTION_PATH/build-ps5.sh" mesa
         else
           make deps-host pulse-host
         fi
@@ -158,6 +214,22 @@ runs:
         seed: 'true'
         cap: 150000000
         stats: ${{ github.workspace }}/.cache/ccache/spirv-translator/ci.stats
+    - name: Save validated base dependency snapshot
+      if: inputs.mode == 'save' && inputs.profile == 'ps5-ci' && env.FRONTEND_BASE_MISS == '1'
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      with:
+        mode: save-staged
+        key: ${{ env.FRONTEND_BASE_KEY }}
+        paths: ${{ env.FRONTEND_BASE_PATHS }}
+        cap: 300000000
+    - name: Save PS5 renderer compiler objects
+      if: inputs.mode == 'save' && inputs.profile == 'ps5-ci' && env.FRONTEND_GPUD_HIT != 'true'
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      with:
+        mode: save
+        key: ${{ env.FRONTEND_GPUD_KEY }}
+        paths: .cache/ccache/gpud
+        cap: 150000000
     - name: Save validated dependency snapshot
       if: inputs.mode == 'save' && env.FRONTEND_DEPS_MISS == '1'
       uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533

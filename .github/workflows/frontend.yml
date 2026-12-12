@@ -76,7 +76,9 @@ jobs:
           if [[ "$PS5WL_GPUD_PHASE_HIST" == 1 ]]; then
             gpud_flags+=(--phase-hist)
           fi
-          env/run python3 gpu-server/build.py ps5 "${gpud_flags[@]}"
+          # virglrenderer and libepoxy objects come from the renderer ccache restored by ci-dependencies.
+          PS5WL_CI_CCACHE=1 PS5WL_CCACHE_DIR="$GITHUB_WORKSPACE/.cache/ccache/gpud" \
+            env/run python3 gpu-server/build.py ps5 "${gpud_flags[@]}"
           # The portable ABI seal's paths are relative to its own directory.
           cd "$GITHUB_WORKSPACE/build/core-release"
           LKL_TREE="$PWD" PS5WL_CORE_BLOB="$PWD/lkl-core-ps5.blob" \

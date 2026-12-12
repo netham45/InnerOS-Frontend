@@ -10,7 +10,30 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Download and unpack the pinned Core release
+    - id: key
+      shell: bash
+      env:
+        CORE_TAG: ${{ inputs.tag }}
+      run: |
+        # The blob is a pure function of the Kernel tag.
+        echo "key=frontend-core-v1-$(printf '%s' "$CORE_TAG" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        echo 'paths<<EOF
+        build/core-release/lkl-core-ps5.blob
+        build/core-release/abi-seal.json
+        build/core-release/core-abi-headers.tar.gz
+        build/core-release/core.manifest.json
+        build/core-release/frontend-session-src.tar.gz
+        EOF' >> "$GITHUB_OUTPUT"
+    - name: Restore pinned Core release assets
+      id: cache
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      with:
+        mode: restore
+        key: ${{ steps.key.outputs.key }}
+        paths: ${{ steps.key.outputs.paths }}
+        cap: 150000000
+    - name: Download the pinned Core release
+      if: steps.cache.outputs.hit != 'true'
       env:
         CORE_REPO: netham45/InnerOS-Kernel
         CORE_TAG: ${{ inputs.tag }}
@@ -19,7 +42,6 @@ runs:
       shell: bash
       run: |
         core=build/core-release
-        inputs=build/ps5/session-inputs
         assets=(lkl-core-ps5.blob abi-seal.json core-abi-headers.tar.gz
                 core.manifest.json frontend-session-src.tar.gz)
         if [[ -n "$GH_TOKEN" ]]; then
@@ -34,6 +56,21 @@ runs:
               --output "$core/$asset" "https://github.com/$CORE_REPO/releases/download/$tag/$asset"
           done
         fi
+    - name: Publish the Core release assets to the CI cache
+      if: steps.cache.outputs.hit != 'true'
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      with:
+        mode: save
+        key: ${{ steps.key.outputs.key }}
+        paths: ${{ steps.key.outputs.paths }}
+        cap: 150000000
+    - name: Unpack and verify the pinned Core release
+      env:
+        CORE_REPO: netham45/InnerOS-Kernel
+      shell: bash
+      run: |
+        core=build/core-release
+        inputs=build/ps5/session-inputs
         jq -e --arg repo "$CORE_REPO" '.repo == $repo and (.commit | test("^[0-9a-f]{40}$"))' "$core/core.manifest.json" >/dev/null
         tar -xzf "$core/core-abi-headers.tar.gz" -C "$core"
         mkdir -p "$inputs" "$core/ps5"

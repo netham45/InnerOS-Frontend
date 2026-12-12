@@ -15,7 +15,7 @@ for arg in "$@"; do
 done
 if (( ! link )); then
     if [[ ${PS5WL_CI_CCACHE:-0} == 1 ]]; then
-        export CCACHE_DIR="$root/.cache/ccache/ps5"
+        export CCACHE_DIR="${PS5WL_CCACHE_DIR:-$root/.cache/ccache/ps5}"
         exec ccache "$sdk/bin/$compiler" "$@"
     fi
     exec "$sdk/bin/$compiler" "$@"
