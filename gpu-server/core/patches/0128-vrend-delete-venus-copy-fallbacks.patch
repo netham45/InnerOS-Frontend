@@ -36,7 +36,7 @@ and never puts the consumer context into error.
 +         static unsigned copy_skips;
 +         const unsigned seen = __atomic_fetch_add(&copy_skips, 1, __ATOMIC_RELAXED);
 +         if (seen < 32 || (seen & 1023u) == 1023u)
-+            vrend_printf("venus soft-failed source skipped in copy: ctx %u src %u (count %u)\n",
++            virgl_error("venus soft-failed source skipped in copy: ctx %u src %u (count %u)\n",
 +                         ctx->ctx_id, src_handle, seen + 1);
 +      }
 +#else
@@ -53,7 +53,7 @@ and never puts the consumer context into error.
 +         static unsigned blit_skips;
 +         const unsigned seen = __atomic_fetch_add(&blit_skips, 1, __ATOMIC_RELAXED);
 +         if (seen < 32 || (seen & 1023u) == 1023u)
-+            vrend_printf("venus soft-failed source skipped in blit: ctx %u src %u (count %u)\n",
++            virgl_error("venus soft-failed source skipped in blit: ctx %u src %u (count %u)\n",
 +                         ctx->ctx_id, src_handle, seen + 1);
 +      }
 +#else
