@@ -15,13 +15,13 @@ struct gate_job {
     atomic_bool *flag;       /* cleared as the job's last access to its object */
     atomic_int *running;
     atomic_int *order;       /* next start sequence number */
-    atomic_int start_seq;
+    int start_seq;
 };
 
 static void gated(void *data)
 {
     struct gate_job *job = data;
-    atomic_store(&job->start_seq, atomic_fetch_add(job->order, 1));
+    job->start_seq = atomic_fetch_add(job->order, 1);
     atomic_fetch_add(job->running, 1);
     while (atomic_load(job->gate))
         usleep(500);
@@ -105,17 +105,17 @@ int main(void)
     /* Free exactly one worker: the job it takes next is b's, not a's. */
     const int before = atomic_load(&order);
     atomic_store(&hold[0], false);
-    for (int i = 0; i < 4000 && atomic_load(&queued_b.start_seq) < 0; i++)
+    for (int i = 0; i < 4000 && *(volatile int *)&queued_b.start_seq < 0; i++)
         usleep(500);
-    CHECK(atomic_load(&queued_b.start_seq) >= 0);
-    CHECK(atomic_load(&queued_a.start_seq) < 0);
+    CHECK(*(volatile int *)&queued_b.start_seq >= 0);
+    CHECK(*(volatile int *)&queued_a.start_seq < 0);
     for (int i = 1; i < 4; i++)
         atomic_store(&hold[i], false);
     atomic_store(&release_rest, false);
     venus_async_wait_idle(&a);
     venus_async_wait_idle(&b);
     CHECK(atomic_load(&order) == before + 2 + accepted);
-    CHECK(atomic_load(&queued_b.start_seq) < atomic_load(&queued_a.start_seq));
+    CHECK(queued_b.start_seq < queued_a.start_seq);
     CHECK(!atomic_load(&a.pending) && !atomic_load(&b.pending) && !a.running && !b.running);
     puts("ok");
     return 0;
