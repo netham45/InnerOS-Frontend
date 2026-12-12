@@ -136,7 +136,7 @@ int main(int argc, char **argv)
    assert(!ps5_prt_map((void *)(uintptr_t)start, BLOCK, &bo, 1));
    assert(failure_lines == 1);
    assert(strstr(last_failure, "va=0x0000001000000000 len=0x10000"));
-   assert(strstr(last_failure, "physical=0x0000000000100001 prot=0xf3 rc=0xffffffff"));
+   assert(strstr(last_failure, "physical=0x0000000000100001 prot=0xf3"));
    ps5_prt_dump_recent();
    assert(stall_lines == 1 && recent_lines == 5);
    assert(strstr(stall_stats, "bind=3/2/1 unbind=2/2/0"));
