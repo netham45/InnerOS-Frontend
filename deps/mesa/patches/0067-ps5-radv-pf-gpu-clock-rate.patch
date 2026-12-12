@@ -51,7 +51,7 @@ compositor) stay race-free.
  
  void
  radv_ps5_pf_init_queue(struct radv_ps5_queue *queue)
-@@ -584,7 +610,17 @@
+@@ -584,7 +610,18 @@
  {
     if (!ticks || !atomic_load_explicit(&pf_calibrated, memory_order_acquire))
        return 0;
