@@ -51,20 +51,23 @@ compositor) stay race-free.
  
  void
  radv_ps5_pf_init_queue(struct radv_ps5_queue *queue)
-@@ -584,7 +610,15 @@
+@@ -584,7 +610,17 @@
  {
     if (!ticks || !atomic_load_explicit(&pf_calibrated, memory_order_acquire))
        return 0;
 -   return ticks * 10 - pf_gpu_ns + pf_mono_ns;
-+   /* Scale the distance from the calibration point by the measured rate. Only the
-+    * small drift term is multiplied, split so nothing overflows 64 bits. */
-+   const int64_t delta = (int64_t)(ticks * 10 - pf_gpu_ns);
-+   const int64_t drift = (int64_t)(atomic_load_explicit(&pf_rate_q32, memory_order_relaxed) -
-+                                   (UINT64_C(1) << 32));
-+   const uint64_t mag = delta < 0 ? -(uint64_t)delta : (uint64_t)delta;
-+   const uint64_t rate = drift < 0 ? -(uint64_t)drift : (uint64_t)drift;
-+   const int64_t adjust = (int64_t)((mag >> 32) * rate + (((mag & 0xffffffffu) * rate) >> 32));
-+   return pf_mono_ns + (uint64_t)(delta + ((delta < 0) != (drift < 0) ? -adjust : adjust));
++   /* Scale the distance from the calibration point by the measured rate. Sign and
++    * magnitude are explicit (no wrapping casts); only the small drift term is
++    * multiplied, split so nothing overflows 64 bits. */
++   const uint64_t stamp = ticks * 10;
++   const bool earlier = stamp < pf_gpu_ns;
++   const uint64_t mag = earlier ? pf_gpu_ns - stamp : stamp - pf_gpu_ns;
++   const uint64_t rate = atomic_load_explicit(&pf_rate_q32, memory_order_relaxed);
++   const bool slow = rate < (UINT64_C(1) << 32);
++   const uint64_t drift = slow ? (UINT64_C(1) << 32) - rate : rate - (UINT64_C(1) << 32);
++   const uint64_t adjust = (mag >> 32) * drift + (((mag & 0xffffffffu) * drift) >> 32);
++   const uint64_t scaled = slow ? mag - adjust : mag + adjust;
++   return earlier ? pf_mono_ns - scaled : pf_mono_ns + scaled;
  }
  
  /* One physical graphics queue per process. Logical graphics/compute queues

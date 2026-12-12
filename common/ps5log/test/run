@@ -205,6 +205,7 @@ subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
 ], cwd=ROOT, check=True)
 subprocess.run([str(BUILD / "pf-footprint")], check=True)
 subprocess.run([str(BUILD / "pf-footprint"), "--drop"], check=True)
+subprocess.run([str(BUILD / "pf-footprint"), "--aggregate"], check=True)
 with (BUILD / "pf-hcpu.log").open("w") as capture:
     subprocess.run([str(BUILD / "pf-footprint"), "--hcpu"],
                    stdout=capture, check=True, timeout=10)

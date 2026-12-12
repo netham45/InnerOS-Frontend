@@ -31,6 +31,8 @@ _Static_assert(sizeof(lock_sums) + sizeof(cmd_sums) + sizeof(nested_sums) +
                "PF aggregate tables must stay bounded");
 _Static_assert(sizeof(ring) + sizeof(lengths) == 256 * 1024 + 256 * sizeof(size_t),
                "TCP logger must not retain a full profiling window");
+_Static_assert((PF_PACK_RAW + 2) / 3 * 4 + 48 + sizeof(log_name) + 28 < LINE_BYTES,
+               "a packed pfb line must fit a ring line with the worst-case prefix");
 static void *read_tcp(void *arg)
 {
     const int fd = *(int *)arg;
@@ -107,6 +109,41 @@ int main(int argc, char **argv)
         return 0;
     }
 #ifdef PS5WL_PS5
+    if (argc > 1 && !strcmp(argv[1], "--aggregate")) {
+        atomic_store(&window_begin_ns, 1000);
+        atomic_store(&window_width_ns, 1000000000);
+        const uint64_t key = (UINT64_C(4) << 32) | 9; /* class 4, connection 9 */
+        /* GPUD_LOCK a=req b=class<<32|conn c=absolute acquire time. */
+        append(&streams[PF_GPUD], 0x1005, 1, 1001, 1101, 1, key, 1050);      /* 49 ns wait, 51 hold: folded */
+        append(&streams[PF_GPUD], 0x1005, 1, 2000, 402000, 2, key, 302000);  /* 300 us wait: retained */
+        append(&streams[PF_GPUD], 0x1005, 1, 5000, 1105000, 3, key, 5100);   /* 1.0999 ms hold: retained */
+        append(&streams[PF_GPUD], 0x1005, 1, 9000, 9500, 4, key, 9100);      /* folded */
+        append(&streams[PF_GPUD], 0x1005, 1, 12000, 212000, 5, key, 211999); /* 199.999 us wait: folded */
+        if (atomic_load(&streams[PF_GPUD].head) != 2)
+            return 1;
+        unsigned found = 0;
+        for (unsigned i = 0; i < PF_AGG_BUCKETS; ++i) {
+            struct pf_aggregate *entry = &gpud_lock_sums[i];
+            if (atomic_load(&entry->key) != key + 1)
+                continue;
+            ++found;
+            if (atomic_load(&entry->count) != 5 || atomic_load(&entry->first) != 1001 ||
+                atomic_load(&entry->wait) != 49 + 300000 + 100 + 100 + 199999 ||
+                atomic_load(&entry->hold) != 51 + 100000 + 1099900 + 400 + 1)
+                return 1;
+        }
+        if (found != 1)
+            return 1;
+        atomic_store(&window_begin_ns, 0);
+        drain(PF_GPUD, 1, 1);
+        drain_aggregates(1);
+        /* No subscriber: every shipped line fails, and each row is counted by kind. */
+        if (atomic_load(&streams[PF_GPUD].drop[0x1005]) != 2 ||
+            atomic_load(&streams[PF_GPUD].drop[0x1026]) != 1 || streams[PF_GPUD].sent != 0)
+            return 1;
+        puts("frontend PF GPUD_LOCK aggregation: PASS");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--drop")) {
         atomic_store(&window_begin_ns, 1000);
         atomic_store(&window_width_ns, 1000);
