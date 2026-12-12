@@ -70,8 +70,8 @@ string means all disabled. Frontend sources are `comp` (compositor records),
 timestamps), `venus` (optional Venus timing and PC sampling), and `hcpu`
 (host CPU: one sample set per second of the compositor and core native
 threads and processes, `HCPU_*` kinds `0x1400-0x140a`, taken by a
-non-realtime idle-class thread; if that class cannot be set, the sampler does
-not run). These map
+non-realtime thread at the lowest timeshare priority; start and first-set
+outcomes are logged as `pf hcpu start ...` and `pf hcpu first set ...`). These map
 to launcher settings `profiling.<name>` (true by default). Core sources
 `core_rec`, `core_prof`, and `core_coord` use the same settings. Records are
 streamed over the existing TCP log connection through fixed queues, not kept

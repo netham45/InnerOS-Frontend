@@ -26,7 +26,7 @@ enum {
 #define SET_PERIOD_NS UINT64_C(1000000000)
 /* The PF ring holds 256 records and the printer drains it every
  * HCPU_DRAIN_NS between windows, so emit in bursts well under that. */
-#define BURST 64u
+#define BURST 128u
 #define BURST_PAUSE_NS UINT64_C(25000000)
 
 struct observed_thread {
@@ -182,7 +182,7 @@ static void emit_thread(struct emitter *e, const struct observed_thread *o)
     emit(e, HCPU_PACK, t->tid, e->t, e->t, words(t->info | (runtime << 21), 0), 0, 0);
 }
 
-static void emit_set(const struct hcpu_set *set)
+static unsigned emit_set(const struct hcpu_set *set)
 {
     struct emitter e = { .t = set->t };
     emit(&e, HCPU_STATUS, set->source, e.t, e.t, 1, words(set->accepted, set->core_pid),
@@ -204,6 +204,7 @@ static void emit_set(const struct hcpu_set *set)
     }
     for (unsigned i = 0; i < set->threads; ++i)
         emit_thread(&e, &set->thread[i]);
+    return e.sent;
 }
 
 static void sample_set(void)
@@ -231,24 +232,41 @@ static void sample_set(void)
             if (before && o->t.runtime_us >= before->t.runtime_us)
                 o->delta_us = o->t.runtime_us - before->t.runtime_us;
         }
-    emit_set(set);
+    const unsigned sent = emit_set(set);
+    static int first = 1;
+    if (first) {
+        first = 0;
+        ps5log("pf hcpu first set rc=%d source=%u threads=%u processes=%u records=%u",
+               rc, set->source, set->threads, set->processes, sent);
+    }
     if (!rc) {
         have_previous = 1;
         current ^= 1;
     }
 }
 
-/* Below every guest and compositor thread: the idle scheduling class, never a
- * realtime policy. If it cannot be set, the sampler does not run. */
-static int lower_priority(void)
+/* Never a realtime policy. The idle class starves behind a saturated guest and
+ * produced no samples on the console, so use the lowest timeshare level (below
+ * every default-priority thread); if even that is refused the thread keeps the
+ * default timeshare priority. The outcome is logged at start. */
+static const char *lower_priority(int *rc_out)
 {
 #ifdef __FreeBSD__
-    struct rtprio idle = { .type = RTP_PRIO_IDLE, .prio = RTP_PRIO_MAX }, actual = {0};
-    if (rtprio_thread(RTP_SET, 0, &idle) || rtprio_thread(RTP_LOOKUP, 0, &actual))
-        return errno ? errno : EPERM;
-    return actual.type == RTP_PRIO_IDLE ? 0 : EPERM;
+    struct rtprio low = { .type = RTP_PRIO_NORMAL, .prio = RTP_PRIO_MAX }, actual = {0};
+    if (rtprio_thread(RTP_SET, 0, &low)) {
+        *rc_out = errno ? errno : EPERM;
+        return "default";
+    }
+    if (rtprio_thread(RTP_LOOKUP, 0, &actual) || actual.type != RTP_PRIO_NORMAL ||
+        actual.prio != RTP_PRIO_MAX) {
+        *rc_out = errno ? errno : EPERM;
+        return "normal-unverified";
+    }
+    *rc_out = 0;
+    return "normal-lowest";
 #else
-    return 0; /* host test: no scheduling class to change */
+    *rc_out = 0;
+    return "host-test"; /* no scheduling class to change */
 #endif
 }
 
@@ -258,16 +276,20 @@ static void *worker(void *unused)
 #ifdef __FreeBSD__
     pthread_set_name_np(pthread_self(), "pf-hcpu");
 #endif
-    const int rc = lower_priority();
-    if (rc) {
-        ps5log("pf hcpu disabled reason=priority errno=%d", rc);
-        return NULL;
-    }
+    int rc;
+    const char *priority = lower_priority(&rc);
+    ps5log("pf hcpu start priority=%s rc=%d", priority, rc);
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
         sample_set();
         next.tv_sec += 1;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        /* A slow or starved set must not trigger catch-up samples. */
+        if (now.tv_sec > next.tv_sec ||
+            (now.tv_sec == next.tv_sec && now.tv_nsec > next.tv_nsec))
+            next = (struct timespec){ now.tv_sec + 1, now.tv_nsec };
         int err;
         while ((err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL)) == EINTR)
             ;

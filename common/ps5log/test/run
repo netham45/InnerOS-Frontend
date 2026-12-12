@@ -227,6 +227,9 @@ assert all(900_000_000 <= gap <= 1_100_000_000 for gap in gaps), gaps
 for kind, what in ((5121, "NAME"), (5122, "TICKS"), (5123, "PACK"), (5125, "WIDE"),
                    (5129, "PROCESS_NAME"), (5130, "PROCESS")):
     assert sum(row["kind"] == kind for row in records) >= len(status) - 1, f"HCPU_{what} missing"
+assert "pf hcpu start priority=" in sampler, "sampler start line missing"
+assert re.search(r"pf hcpu first set rc=0 source=3 threads=3 processes=1 records=\d+", sampler), \
+    "sampler first-set line missing"
 subprocess.run([str(BUILD / "pf-footprint"), "--isolation"], check=True)
 with (BUILD / "pf-stream.log").open("w") as capture:
     subprocess.run([str(BUILD / "pf-footprint"), "--stream"],
