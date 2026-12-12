@@ -96,7 +96,7 @@ dispatching.
  #endif
  #include "gpud_direct.h"
  #include "vkr_pf.h"
-@@ -220,26 +221,32 @@
+@@ -220,26 +221,41 @@
        count++;
     }
     if (!count) { rc = -ENOENT; goto unlock_rings; }
@@ -117,6 +117,12 @@ dispatching.
 +            seen_cmd = atomic_load_explicit(&ring->cur_cmd, memory_order_relaxed);
 +            seen_status = atomic_load_explicit(ring->control.status, memory_order_relaxed);
 +            ready = vkr_seqno_ge(seen_head, rings[i].tail);
++            /* The guest's Venus driver only sends vkNotifyRingMESA when it sees
++             * IDLE. Commands already in the shared ring may be sitting behind
++             * that notify, which can itself be queued behind this reader. They
++             * are visible to the renderer, so wake the ring thread ourselves. */
++            if (!ready && (seen_status & VK_RING_STATUS_IDLE_BIT_MESA))
++               vkr_ring_notify(ring);
              break;
           }
           if (!found || vkr_context_get_fatal(ctx)) { rc = -EIO; goto unlock_rings; }
@@ -124,9 +130,12 @@ dispatching.
              break;
 -         vkr_alias_wait_log(ctx, wait_start, &next_log);
 +         if (vkr_alias_wait_log(ctx, wait_start, &next_log))
-+            ps5log("gpud Venus producer admission blocked owner=%u ring=%llx head=%u tail=%u status=0x%x ring_cmd_type=%u",
++            ps5log("gpud Venus producer admission blocked owner=%u ring=%llx head=%u tail=%u status=0x%x(%s%s%s) ring_cmd_type=%u",
 +                   ctx->ctx_id, (unsigned long long)rings[i].id, seen_head, rings[i].tail,
-+                   seen_status, seen_cmd);
++                   seen_status,
++                   (seen_status & VK_RING_STATUS_ALIVE_BIT_MESA) ? "ALIVE" : "",
++                   (seen_status & VK_RING_STATUS_IDLE_BIT_MESA) ? "|IDLE" : "",
++                   (seen_status & VK_RING_STATUS_FATAL_BIT_MESA) ? "|FATAL" : "", seen_cmd);
           mtx_unlock(&ctx->ring_mutex);
 -         nanosleep(&nap, NULL);
 +         vkr_alias_nap();
