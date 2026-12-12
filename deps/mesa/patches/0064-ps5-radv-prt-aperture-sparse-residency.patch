@@ -347,14 +347,13 @@ The aperture is initialized lazily, after ordinary device creation.
 +   return UINT64_C(0x400000000); /* Advertise only the lazy fallback's guaranteed minimum. */
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
-@@ -347,8 +347,20 @@
-       if (now < spin_until)
+@@ -348,8 +348,20 @@
           radv_ps5_cpu_pause();
        else
           radv_ps5_sleep_us(1000);
     }
- }
- 
++}
++
 +bool
 +radv_ps5_queue_wait_unlocked(struct radv_ps5_queue *queue, uint64_t seq)
 +{
@@ -365,9 +364,10 @@ The aperture is initialized lazily, after ordinary device creation.
 +   simple_mtx_lock(&queue->submit_lock);
 +   return done && !__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) &&
 +          radv_ps5_queue_poll(queue) >= seq;
-+}
-+
+ }
+ 
  /* ----------------------------------------------------------- the GPU itself */
+ 
 @@ -588,7 +600,7 @@
 -   /* Sparse resources are ranges of the device-memory region whose pages the
 -    * winsys maps to buffers as they are bound, and to a shared zero block
