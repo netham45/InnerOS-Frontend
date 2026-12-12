@@ -4176,7 +4176,7 @@ static int virgl_attach_ref(struct client *c, struct gpud_virgl_resource *resour
     virgl_renderer_ctx_attach_resource(c->virgl_ctx, resource->id);
     return 0;
 }
-static int wait_resource_idle_impl(int fd, unsigned timeout_ms, bool require_owner);
+static int wait_resource_idle_impl(int fd, unsigned timeout_ms, bool require_owner, bool untimed);
 
 /* Import a Venus SHM blob into vrend's global resource table under its
  * existing high-bit resource ID. The renderer owns the descriptor on
@@ -4192,7 +4192,7 @@ static uint32_t virgl_import_venus_shm(struct client *c, uint32_t id,
      * Wait the producer's already-submitted GPU fence before publishing this
      * import, outside the VirGL registry and every client mutex. The virgl
      * importer is not in the owned-FD index, so this waits the Venus owner. */
-    const int wait = wait_resource_idle_impl(*fd, 5000, true);
+    const int wait = wait_resource_idle_impl(*fd, 0, true, true);
     if (wait) {
         ps5log("gpud Venus linear alias refused: producer fence wait fd=%d rc=%d",
                *fd, wait);
@@ -7853,13 +7853,16 @@ static int idle_mark_pending(const struct idle_mark *m, uint64_t deadline, bool 
     return rc;
 }
 
-static int wait_resource_idle_impl(int fd, unsigned timeout_ms, bool require_owner)
+static int wait_resource_idle_impl(int fd, unsigned timeout_ms, bool require_owner, bool untimed)
 {
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) return -EBADF;
     struct idle_mark marks[64];
     unsigned count = 0;
-    uint64_t deadline = now_ms() + timeout_ms;
+    /* untimed: GPU work must never fail on a made-up deadline; log while waiting. */
+    const uint64_t wait_start = now_ms();
+    uint64_t next_log = wait_start + 5000;
+    uint64_t deadline = untimed ? UINT64_MAX : wait_start + timeout_ms;
     int rc = idle_lock_until(&clients_lock, deadline);
     if (rc) return rc;
     for (struct client *c = clients; c && count < 64; c = c->next) {
@@ -7887,14 +7890,19 @@ static int wait_resource_idle_impl(int fd, unsigned timeout_ms, bool require_own
             if (one) pending = true;
         }
         if (!pending) return 0;
-        if (now_ms() >= deadline) return -ETIMEDOUT;
+        const uint64_t now = now_ms();
+        if (now >= deadline) return -ETIMEDOUT;
+        if (untimed && now >= next_log) {
+            ps5log("gpud Venus linear alias waiting %u ms", (unsigned)(now - wait_start));
+            next_log += 5000;
+        }
         const struct timespec nap = {0, 500000};
         nanosleep(&nap, NULL);
     }
 }
 int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms)
 {
-    return wait_resource_idle_impl(fd, timeout_ms, false);
+    return wait_resource_idle_impl(fd, timeout_ms, false, false);
 }
 int gpud_vtest_start(const char *path)
 {
