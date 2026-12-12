@@ -75,8 +75,12 @@ not run). These map
 to launcher settings `profiling.<name>` (true by default). Core sources
 `core_rec`, `core_prof`, and `core_coord` use the same settings. Records are
 streamed over the existing TCP log connection through fixed queues, not kept
-in full-window banks; overflowing queues or stalled subscribers lose records
-with totals in the window header and per-kind counts in associated drop lines.
+in full-window banks. Frontend records travel as packed `pfb` lines (the core's
+wire format: ULEB128 words in base64, about 40 records per line) because the
+log ring holds only 256 lines; `GPUD_LOCK` folds into `GPUD_LOCK_SUMMARY` except
+waits of 200 us or more and holds of 1 ms or more. Overflowing queues or stalled
+subscribers lose records with totals in the window header and per-kind counts in
+associated drop lines.
 
 
 ### Development on PS5
