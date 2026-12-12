@@ -211,6 +211,10 @@ def run(exe):
                   status(a, ATTACH_RUNS, [rid3, (1 << 30) // 4096 + 1, 0, 1] +
                          run_words([(0x400000, 0x1000)])) == errno.EINVAL)
 
+            check('malformed run count exceeds backing-page budget',
+                  status(a, ATTACH_RUNS, [rid3, 3, 0, 3] +
+                         run_words([(0x400000, 1), (0x500000, 1), (0x600000, 1)])) == errno.E2BIG)
+
             check('run beyond guest RAM refused EINVAL',
                   status(a, ATTACH_RUNS, [rid3, 1, 0, 1] + run_words([(RAM - 0x800, 0x1000)])) == errno.EINVAL)
             check('unknown resource refused ENOENT',

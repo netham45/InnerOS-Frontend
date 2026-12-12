@@ -3750,6 +3750,10 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
         }
     }
     if (!rc) res->inplace_received += rq.count;
+    if (!rc && res->inplace_received == res->inplace_total &&
+        res->inplace_total > (res->inplace_bytes + 4095u) / 4096u &&
+        res->inplace_total > 2u)
+        rc = E2BIG; /* resource-sized bound, with two tiny split iovs allowed */
     if (!rc && res->inplace_received == res->inplace_total) {
         void **addresses = calloc(res->inplace_total, sizeof(*addresses));
         struct iovec *iov = calloc(res->inplace_total, sizeof(*iov));
