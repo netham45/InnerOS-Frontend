@@ -1003,7 +1003,11 @@ static void *scanout_reap_main(void *unused)
                 retained = true;
             }
         } else if (image->mesa_ticket) {
+#ifdef PS5WL_PS5
             scanout_mesa_release(image->mesa_ticket);
+#else
+            retained = true; /* host cannot release a PS5-only Mesa ticket */
+#endif
         }
         pthread_mutex_lock(&scanout_lock);
         scanout_reaping_image = NULL;
