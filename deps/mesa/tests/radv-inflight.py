@@ -145,7 +145,7 @@ def main():
         c = Path(tmp) / 'inflight.c'
         exe = Path(tmp) / 'inflight'
         c.write_text(text)
-        subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Werror', '-pthread',
+        subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Werror', '-pthread', '-DHAVE_THRD_CREATE',
                         '-I', str(src / 'src'), '-I', str(src / 'include'), '-I', str(src / 'src/c11'),
                         str(c), '-o', str(exe)],
                        check=True)
