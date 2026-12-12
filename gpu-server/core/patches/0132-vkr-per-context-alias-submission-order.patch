@@ -40,7 +40,7 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#include <time.h>
 +#endif
  
-@@ -185,5 +189,94 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+@@ -185,5 +189,92 @@ vkr_context_submit_fence(struct vkr_context *ctx,
     return ok;
  }
  
@@ -81,8 +81,6 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +   }
 +}
 +
-+/* Returns 0 with the gate held, or -EIO without it when the context is already
-+ * fatal. Never times out and never marks the context lost. */
 +/* Returns 0 with the gate held, or -EIO without it when the context is already
 + * fatal. Never times out and never marks the context lost. */
 +int
