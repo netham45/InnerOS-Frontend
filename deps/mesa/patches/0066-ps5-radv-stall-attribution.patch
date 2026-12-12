@@ -207,12 +207,13 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  #if defined(__PROSPERO__) && PS5WL_PF
  #include "winsys/ps5/radv_ps5_pf.h"
  #include "winsys/ps5/radv_ps5_winsys.h"
-@@ -54,6 +57,19 @@
+@@ -54,6 +57,20 @@
  {
     return !!os_get_option("RADV_TRAP_HANDLER");
  }
 +
 +#ifdef __PROSPERO__
++void ps5wl_radv_label_device(VkDevice handle, uint32_t ctx_id);
 +__attribute__((visibility("default"))) void
 +ps5wl_radv_label_device(VkDevice handle, uint32_t ctx_id)
 +{
