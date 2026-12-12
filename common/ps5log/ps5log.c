@@ -51,6 +51,7 @@ unsigned long long ps5log_relay_lost_lines(void) {
 }
 #ifdef PS5LOG_TEST
 static atomic_int test_hold_first;
+void ps5log_test_hold_first(int hold); /* test-only; declared by test/server.c */
 void ps5log_test_hold_first(int hold) {
     atomic_store_explicit(&test_hold_first, hold, memory_order_relaxed);
 }
