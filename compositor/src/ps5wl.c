@@ -2469,9 +2469,7 @@ static int compositor_main(int argc, char *argv[]) {
 #if PS5WL_PF
 	ps5pf_init("comp");
 #endif
-#if !PS5WL_PF
 	ps5wl_native_cpu_start();
-#endif
 	ps5log("compositor entry pid=%d uid=%d; initializing wlroots logger", getpid(), getuid());
 	ps5log("log archive is the PC's TCP collector; console disk logging disabled");
 	/* Descriptor 2 is inherited from the launcher and may have no reader.

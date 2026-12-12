@@ -4,6 +4,7 @@
 #include <sched.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include "../../../compositor/src/backend/ps5/hcpu.h"
 #include "../ps5log.c"
 
 /* PF capture must not allocate native record banks or request realtime policy. */
@@ -38,6 +39,33 @@ static void *read_tcp(void *arg)
         if (fwrite(bytes, 1, (size_t)n, stdout) != (size_t)n)
             return (void *)1;
     return n < 0 ? (void *)1 : NULL;
+}
+
+/* Synthetic process table: thread 11 gains 1.5 ms per set (packed), thread 12
+ * 250 ms (wide), thread 13 nothing. */
+static int fake_snapshot(struct hcpu_set *set)
+{
+    static unsigned calls;
+    ++calls;
+    const struct hcpu_process process = {
+        .pid = 4242, .ppid = 1, .threads = 3, .runtime_us = 1000000u + calls * 251500u,
+        .name = "fake-host",
+    };
+    hcpu_add_process(set, &process);
+    const struct { uint32_t tid; uint64_t us; const char *name; } rows[] = {
+        { 11, 5000u + calls * 1500u, "fake-small" },
+        { 12, 9000u + calls * 250000u, "fake-large-thread-name" },
+        { 13, 7000u, "fake-idle" },
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        struct hcpu_thread t = { .identity = 0x1000 + rows[i].tid, .runtime_us = rows[i].us,
+                                 .pid = 4242, .tid = rows[i].tid,
+                                 .info = hcpu_pack_info(i == 2 ? 3 : 1, 2, i == 0 ? 2 : -1, 120) };
+        memcpy(t.name, rows[i].name, strnlen(rows[i].name, sizeof(t.name)));
+        hcpu_add_thread(set, &t);
+    }
+    hcpu_set_source(set, 3, 4242);
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -93,7 +121,8 @@ int main(int argc, char **argv)
         return 0;
     }
 #endif
-    if (argc > 1 && (!strcmp(argv[1], "--stream") || !strcmp(argv[1], "--hcpu"))) {
+    if (argc > 1 && (!strcmp(argv[1], "--stream") || !strcmp(argv[1], "--hcpu") ||
+                     !strcmp(argv[1], "--hcpu-sampler"))) {
         if (ps5log_init("pf-test", 0))
             return 2;
         struct sockaddr_in address;
@@ -108,7 +137,8 @@ int main(int argc, char **argv)
         if (pthread_create(&reader, NULL, read_tcp, (void *)&fd) ||
             ps5log_wait_client(1000))
             return 2;
-        const int hcpu = !strcmp(argv[1], "--hcpu");
+        const int sampler = !strcmp(argv[1], "--hcpu-sampler");
+        const int hcpu = sampler || !strcmp(argv[1], "--hcpu");
         if (hcpu && setenv("INNEROS_PF", "hcpu", 1))
             return 2;
         ps5pf_init(hcpu ? "comp" : "gpud");
@@ -116,10 +146,17 @@ int main(int argc, char **argv)
                      atomic_load(&enabled) != (1u << PF_COMP) ||
                      atomic_load(&sources) != PF_SOURCE_HCPU))
             return 2;
+        if (sampler) {
+            static const struct hcpu_source source = { fake_snapshot, NULL };
+            if (hcpu_start(&source))
+                return 2;
+        }
         struct timespec begin, now, nap = { 0, 1000000 };
         clock_gettime(CLOCK_MONOTONIC, &begin);
         do {
-            if (hcpu) {
+            if (sampler) {
+                /* Only the sampler thread produces records. */
+            } else if (hcpu) {
                 ps5pf_thread_cpu_tick("comp-main");
             } else {
                 const uint64_t t = ps5pf_now_ns();
@@ -129,7 +166,7 @@ int main(int argc, char **argv)
             nanosleep(&nap, NULL);
             clock_gettime(CLOCK_MONOTONIC, &now);
         } while ((now.tv_sec - begin.tv_sec) * 1000000000L +
-                 now.tv_nsec - begin.tv_nsec < 2000000000L);
+                 now.tv_nsec - begin.tv_nsec < (sampler ? 5200000000L : 2000000000L));
         ps5log_flush_wait(300);
         shutdown(fd, SHUT_RDWR);
         void *failed = NULL;

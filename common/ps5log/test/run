@@ -172,7 +172,8 @@ subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
     "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-error=unused-result",
     "-pthread", "-DPS5WL_PS5=1", "-DPS5WL_PF=1",
     "-DPF_PERIOD_MS=500", "-DPF_WINDOW_MS=125",
-    "common/ps5log/test/pf-footprint.c", "-ldl", "-o", str(BUILD / "pf-footprint")
+    "common/ps5log/test/pf-footprint.c", "compositor/src/backend/ps5/hcpu.c",
+    "-Icommon/ps5log", "-ldl", "-o", str(BUILD / "pf-footprint")
 ], cwd=ROOT, check=True)
 subprocess.run([str(BUILD / "pf-footprint")], check=True)
 subprocess.run([str(BUILD / "pf-footprint"), "--drop"], check=True)
@@ -182,6 +183,19 @@ with (BUILD / "pf-hcpu.log").open("w") as capture:
 hcpu = (BUILD / "pf-hcpu.log").read_text()
 assert re.search(r"\bpf comp 5360 w=\d+ t=\d+ d=\d+", hcpu), "hcpu-only CPU samples missing"
 assert re.search(r"\bpf comp win w=\d+ .*stream=1", hcpu), "hcpu-only window header missing"
+# One HCPU sample set per second, through the real PF printer and between
+# windows (the 500 ms test period is shorter than the set period).
+with (BUILD / "pf-hcpu-sampler.log").open("w") as capture:
+    subprocess.run([str(BUILD / "pf-footprint"), "--hcpu-sampler"],
+                   stdout=capture, check=True, timeout=15)
+sampler = (BUILD / "pf-hcpu-sampler.log").read_text()
+status = [int(m[1]) for m in re.finditer(r"\bpf comp 5120 w=\d+ t=(\d+) ", sampler)]
+assert len(status) >= 4, f"expected >=4 one-second HCPU sets, got {len(status)}"
+gaps = [b - a for a, b in zip(status, status[1:])]
+assert all(900_000_000 <= gap <= 1_100_000_000 for gap in gaps), gaps
+for kind, what in ((5121, "NAME"), (5122, "TICKS"), (5123, "PACK"), (5125, "WIDE"),
+                   (5129, "PROCESS_NAME"), (5130, "PROCESS")):
+    assert len(re.findall(rf"\bpf comp {kind} w=", sampler)) >= len(status) - 1, f"HCPU_{what} missing"
 subprocess.run([str(BUILD / "pf-footprint"), "--isolation"], check=True)
 with (BUILD / "pf-stream.log").open("w") as capture:
     subprocess.run([str(BUILD / "pf-footprint"), "--stream"],

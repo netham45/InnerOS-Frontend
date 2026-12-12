@@ -243,7 +243,10 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
     atomic_fetch_add_explicit(&active_writers, 1, memory_order_seq_cst);
     const uint64_t begin = atomic_load_explicit(&window_begin_ns, memory_order_seq_cst);
     const uint64_t width = atomic_load_explicit(&window_width_ns, memory_order_relaxed);
-    if (!begin || (t0 - begin >= width && t1 - begin >= width))
+    /* HCPU sample sets are one-per-second, bounded and never window-scoped;
+     * the printer drains them between windows (see worker). */
+    if (!(kind >= 0x1400 && kind < PF_THR_CPU) &&
+        (!begin || (t0 - begin >= width && t1 - begin >= width)))
         goto done;
     if (stream == &streams[PF_GPUD] &&
         (kind == 0x1115 || kind == 0x111a || kind == 0x1107)) {
@@ -394,7 +397,15 @@ static void *worker(void *unused)
         const uint64_t tsc0 = w * PS5PF_PERIOD_TSC;
         while (tick() < tsc0) {
             const uint64_t remaining = scaled_tick(tsc0 - tick(), scale);
-            sleep_ns(remaining < 100 * NS_PER_MS ? remaining : 100 * NS_PER_MS);
+            const int hcpu = (atomic_load_explicit(&enabled, memory_order_relaxed) &
+                              (1u << PF_COMP)) &&
+                (atomic_load_explicit(&sources, memory_order_relaxed) & PF_SOURCE_HCPU);
+            /* HCPU sets arrive between windows; they print as part of the
+             * next window so its header's record count stays exact. */
+            if (hcpu)
+                drain(PF_COMP, w);
+            const uint64_t slice = hcpu ? 20 * NS_PER_MS : 100 * NS_PER_MS;
+            sleep_ns(remaining < slice ? remaining : slice);
         }
         const uint64_t t0 = ps5pf_ns_from_tsc(tsc0);
         const unsigned mask = atomic_load_explicit(&enabled, memory_order_acquire);

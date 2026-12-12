@@ -8,15 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <time.h>
-#include <unistd.h>
-
-#include "ps5log.h"
-
-#define MAX_BYTES (4u * 1024u * 1024u)
-#define MAX_THREADS 1024u
-
-#if !defined(PS5WL_PF) || !PS5WL_PF
 #include <sys/sysctl.h>
 #if defined(PS5WL_PS5)
 #include <signal.h>
@@ -26,6 +17,26 @@ typedef struct __stack_t stack_t;
 #endif
 #endif
 #include <sys/user.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "ps5log.h"
+
+#if defined(PS5WL_PF) && PS5WL_PF
+#include "hcpu.h"
+#include "pf.h"
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#include "lkl_core_abi.h"
+extern int ps5wl_core_ctl(unsigned op, void *args);
+#endif
+#endif
+
+#define MAX_BYTES (4u * 1024u * 1024u)
+#define MAX_THREADS 1024u
+
+#if defined(PS5WL_PF) && PS5WL_PF
+static _Alignas(struct kinfo_proc) unsigned char records[MAX_BYTES];
+#else
 #define SAMPLE_MS 15000u
 #define TOP_THREADS 8u
 
@@ -43,6 +54,7 @@ static size_t capacity;
 static struct native_thread samples[2][MAX_THREADS];
 static unsigned previous_count, which;
 static uint64_t previous_ms;
+#endif
 
 /* The PS5 kernel's record can be larger than the SDK's. Only read known
  * prefix fields, and use the kernel's length to step to the next record. */
@@ -54,6 +66,10 @@ static const struct kinfo_proc *next_record(size_t bytes, size_t *off)
         sizeof(((struct kinfo_proc *)0)->ki_runtime);
     const size_t name_end = offsetof(struct kinfo_proc, ki_tdname) +
         sizeof(((struct kinfo_proc *)0)->ki_tdname);
+#if defined(PS5WL_PF) && PS5WL_PF
+    const size_t identity_end = offsetof(struct kinfo_proc, ki_tdaddr) +
+        sizeof(((struct kinfo_proc *)0)->ki_tdaddr);
+#endif
     if (*off == bytes || *off % _Alignof(struct kinfo_proc) ||
             bytes - *off < sizeof(int))
         return NULL;
@@ -62,10 +78,15 @@ static const struct kinfo_proc *next_record(size_t bytes, size_t *off)
             (size_t)p->ki_structsize < needed || (size_t)p->ki_structsize < runtime_end ||
             (size_t)p->ki_structsize < name_end)
         return NULL;
+#if defined(PS5WL_PF) && PS5WL_PF
+    if ((size_t)p->ki_structsize < identity_end)
+        return NULL;
+#endif
     *off += (size_t)p->ki_structsize;
     return p;
 }
 
+#if !defined(PS5WL_PF) || !PS5WL_PF
 static int fetch_records(int flavour, pid_t pid, size_t *bytes)
 {
     int mib[] = { CTL_KERN, KERN_PROC, flavour, pid };
@@ -245,5 +266,425 @@ void ps5wl_native_cpu_start(void)
         ps5log("native-cpu sampler unavailable pthread_errno=%d", rc);
     else
         pthread_detach(thread);
+}
+#else
+/* PF build: the HCPU_* sampler. hcpu.c owns cadence, storage and emission;
+ * this file only reads the PS5 kernel's process tables into a set. */
+static pid_t found_core;
+
+static void store_thread(struct hcpu_set *set, const struct kinfo_proc *p)
+{
+    struct hcpu_thread t = {
+        .identity = (uintptr_t)p->ki_tdaddr,
+        .runtime_us = p->ki_runtime,
+        .pid = (uint32_t)p->ki_pid,
+        .tid = (uint32_t)p->ki_tid,
+        .info = hcpu_pack_info((unsigned char)p->ki_stat <= SLOCK ?
+            (unsigned char)p->ki_stat : 0, p->ki_lastcpu, p->ki_oncpu,
+            p->ki_pri.pri_level),
+    };
+    const size_t n = strnlen(p->ki_tdname, sizeof(p->ki_tdname));
+    if (n == 0) {
+        memcpy(t.name, p->ki_comm, strnlen(p->ki_comm, sizeof(t.name) - 1));
+    } else {
+        memcpy(t.name, p->ki_tdname, n);
+        if (n == sizeof(p->ki_tdname) - 1)
+            memcpy(t.name + n, p->ki_moretdname,
+                strnlen(p->ki_moretdname, sizeof(t.name) - n - 1));
+    }
+    if (!t.name[0])
+        t.name[0] = '-';
+    hcpu_add_thread(set, &t);
+}
+
+static void store_process(struct hcpu_set *set, const struct kinfo_proc *p)
+{
+    struct hcpu_process process = {
+        .pid = (uint32_t)p->ki_pid, .ppid = (uint32_t)p->ki_ppid,
+        .threads = (uint32_t)p->ki_numthreads, .runtime_us = p->ki_runtime,
+    };
+    memcpy(process.name, p->ki_comm, sizeof(process.name));
+    hcpu_add_process(set, &process);
+}
+
+/* The console rejects kern.proc.proc (ENOENT); process discovery must not
+ * gate the working per-thread sysctls. Discover the core in the thread reply
+ * itself, and use a process-only table solely for the per-PID fallback. */
+static int discover_processes(pid_t self, pid_t *pids, unsigned *count, pid_t *core)
+{
+    static const int flavours[] = { KERN_PROC_ALL, KERN_PROC_PROC, KERN_PROC_UID };
+    size_t bytes = 0;
+    int rc = ENOENT;
+    for (unsigned i = 0; i < sizeof(flavours) / sizeof(*flavours); ++i) {
+        int mib[] = { CTL_KERN, KERN_PROC, flavours[i], (int)geteuid() };
+        bytes = sizeof(records);
+        if (!sysctl(mib, i == 2 ? 4 : 3, records, &bytes, NULL, 0)) {
+            rc = bytes <= sizeof(records) ? 0 : EPROTO;
+            if (!rc)
+                break;
+        } else {
+            rc = errno;
+        }
+    }
+    if (rc)
+        return rc;
+    size_t off = 0;
+    const struct kinfo_proc *p;
+    *core = 0;
+    while ((p = next_record(bytes, &off)) != NULL)
+        if (!memcmp(p->ki_comm, "lkl", sizeof("lkl"))) {
+            *core = p->ki_pid;
+            break;
+        }
+    off = 0;
+    *count = 1;
+    pids[0] = self;
+    while ((p = next_record(bytes, &off)) != NULL) {
+        if (!*core || (p->ki_pid != *core && p->ki_ppid != *core) ||
+                p->ki_pid == self)
+            continue;
+        if (*count == MAX_THREADS)
+            return EOVERFLOW;
+        pids[(*count)++] = p->ki_pid;
+    }
+    return off == bytes ? 0 : EPROTO;
+}
+
+static int fetch_pid_threads(pid_t pid, size_t *total)
+{
+    /* kern.proc.pid_td has a fourth MIB component: the requested PID.
+     * INC_THREAD gives a separate record for each of its native threads. */
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, pid };
+    size_t size = 65536u;
+    for (;;) {
+        if (size > sizeof(records) - *total)
+            size = sizeof(records) - *total;
+        if (!size)
+            return EOVERFLOW;
+        size_t bytes = size;
+        if (!sysctl(mib, 4, records + *total, &bytes, NULL, 0)) {
+            if (!bytes || bytes > size)
+                return EPROTO;
+            *total += bytes;
+            return 0;
+        }
+        if (errno != ENOMEM)
+            return errno;
+        if (size == sizeof(records) - *total)
+            return EOVERFLOW;
+        size = size <= (sizeof(records) - *total) / 2 ? size * 2 :
+            sizeof(records) - *total;
+    }
+}
+
+static int collect_snapshot(struct hcpu_set *set, pid_t self, size_t bytes,
+        int global, pid_t core_hint)
+{
+    /* Two passes: do not add observations until the complete per-thread
+     * reply has been validated, including the own-process thread count. */
+    size_t off = 0;
+    pid_t core = core_hint, pid = 0;
+    const struct kinfo_proc *p;
+    if (!core && global)
+        while ((p = next_record(bytes, &off)) != NULL)
+            if (!memcmp(p->ki_comm, "lkl", sizeof("lkl"))) {
+                core = p->ki_pid;
+                break;
+            }
+    off = 0;
+    int expected = 0, actual = 0, own_seen = 0;
+    while ((p = next_record(bytes, &off)) != NULL) {
+        if (p->ki_pid != self && p->ki_pid != core &&
+                (!core || p->ki_ppid != core)) {
+            if (global)
+                continue;
+            return EPROTO;
+        }
+        if (p->ki_tid <= 0 || p->ki_numthreads <= 0)
+            return EPROTO;
+        if (p->ki_pid != pid) {
+            if (actual != expected)
+                return EPROTO;
+            pid = p->ki_pid;
+            expected = p->ki_numthreads;
+            actual = 0;
+        }
+        own_seen |= p->ki_pid == self;
+        if (p->ki_numthreads != expected || ++actual > expected)
+            return EPROTO;
+    }
+    if (off != bytes || !own_seen || actual != expected)
+        return EPROTO;
+
+    found_core = core;
+    off = 0;
+    while ((p = next_record(bytes, &off)) != NULL)
+        if (p->ki_pid == self || p->ki_pid == core ||
+                (core && p->ki_ppid == core))
+            store_thread(set, p);
+    return 0;
+}
+
+static int fetch_global_threads(int flavour, int uid, size_t *bytes)
+{
+    int mib[] = { CTL_KERN, KERN_PROC, flavour, (int)geteuid() };
+    static size_t length = 1024u * 1024u;
+    for (;;) {
+        *bytes = length;
+        if (!sysctl(mib, uid ? 4 : 3, records, bytes, NULL, 0))
+            return *bytes <= length ? 0 : EPROTO;
+        if (errno != ENOMEM)
+            return errno;
+        if (length == sizeof(records))
+            return EOVERFLOW;
+        length *= 2;
+    }
+}
+
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+/* Core task accounting is independent of kern.proc and includes the native
+ * endpoint carriers. Only the sampler thread accesses this fixed buffer. */
+static union {
+    struct lkl_snap_tasks hdr;
+    unsigned char bytes[sizeof(struct lkl_snap_tasks) +
+        MAX_THREADS * sizeof(struct lkl_snap_task)];
+} task_snapshot;
+
+static int sample_endpoint_tasks(struct hcpu_set *set)
+{
+    struct lkl_ctl_snapshot_args args = {
+        .size = sizeof(args), .kind = LKL_SNAP_TASKS,
+        .buf = &task_snapshot, .buf_len = sizeof(task_snapshot),
+    };
+    int rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &args);
+    if (rc)
+        return -rc;
+    const struct lkl_snap_tasks *snap = &task_snapshot.hdr;
+    if (args.out_len < sizeof(*snap) || args.out_len > sizeof(task_snapshot) ||
+            snap->version != 2 || snap->entry_size != sizeof(struct lkl_snap_task) ||
+            snap->count > MAX_THREADS || snap->count > snap->total ||
+            args.out_len < sizeof(*snap) + snap->count * sizeof(struct lkl_snap_task))
+        return EPROTO;
+    if (snap->total > snap->count)
+        hcpu_note_dropped(set, snap->total - snap->count);
+    struct kinfo_proc p = {0};
+    p.ki_lastcpu = p.ki_oncpu = -1;
+    unsigned appended = 0;
+    for (unsigned i = 0; i < snap->count; ++i) {
+        const struct lkl_snap_task *t = &snap->entries[i];
+        if (t->bsd_pid <= 0 || !t->bsd_tid)
+            continue;
+        /* Prefer native sysctl time for a carrier already observed there. */
+        if (hcpu_has_thread(set, (uint32_t)t->bsd_pid, (uint32_t)t->bsd_tid))
+            continue;
+        p.ki_pid = t->bsd_pid;
+        p.ki_tid = t->bsd_tid;
+        p.ki_tdaddr = (void *)(uintptr_t)t->vmspace_id;
+        p.ki_runtime = (t->utime_ns + t->stime_ns) / 1000;
+        memcpy(p.ki_comm, t->comm, sizeof(p.ki_comm));
+        memcpy(p.ki_tdname, t->comm, sizeof(p.ki_tdname));
+        memcpy(p.ki_moretdname, t->comm + sizeof(p.ki_tdname),
+            sizeof(p.ki_moretdname));
+        store_thread(set, &p);
+        ++appended;
+    }
+    return appended ? 0 : ENOENT;
+}
+#endif
+
+static int sample_plain_processes(struct hcpu_set *set, pid_t self,
+        pid_t *pids, unsigned *count, pid_t *core)
+{
+    int own_error = ENOENT;
+    int core_seen = 0;
+    unsigned sampled = 0;
+    for (unsigned i = 0; i < *count; ++i) {
+        int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pids[i] };
+        size_t bytes = sizeof(records);
+        if (sysctl(mib, 4, records, &bytes, NULL, 0)) {
+            if (pids[i] == self)
+                own_error = errno;
+            continue; /* An endpoint may have exited since enumeration. */
+        }
+        size_t off = 0;
+        const struct kinfo_proc *p = next_record(bytes, &off);
+        if (!p || off != bytes || p->ki_pid != pids[i] || p->ki_numthreads <= 0) {
+            if (pids[i] == self)
+                own_error = EPROTO;
+            continue;
+        }
+        if (pids[i] == *core) {
+            if (memcmp(p->ki_comm, "lkl", sizeof("lkl")))
+                continue;
+            core_seen = 1;
+        }
+        if (!*core && pids[i] != self && p->ki_ppid > 1 &&
+                p->ki_ppid != self && *count < MAX_THREADS) {
+            /* Endpoint native processes are children of the lkl process.
+             * Once an endpoint answers, query its parent by the same
+             * working plain-PID interface even if kern.proc.all failed. */
+            *core = p->ki_ppid;
+            pids[(*count)++] = *core;
+        }
+        store_process(set, p);
+        ++sampled;
+    }
+    found_core = core_seen ? *core : 0;
+    return sampled ? 0 : own_error;
+}
+
+static int snapshot(struct hcpu_set *set)
+{
+    const pid_t self = getpid();
+    /* The plain kern.proc.proc discovery sysctl returned ENOENT on PS5 in
+     * pf7. Query the complete thread table before any process enumeration. */
+    static const struct { int flavour, uid, source; } global[] = {
+        { KERN_PROC_ALL | KERN_PROC_INC_THREAD, 0, 3 },
+        { KERN_PROC_PROC | KERN_PROC_INC_THREAD, 0, 2 },
+        { KERN_PROC_UID | KERN_PROC_INC_THREAD, 1, 4 },
+    };
+    size_t bytes;
+    int rc = ENOENT;
+    found_core = 0;
+    for (unsigned i = 0; i < sizeof(global) / sizeof(*global); ++i) {
+        rc = fetch_global_threads(global[i].flavour, global[i].uid, &bytes);
+        if (!rc)
+            rc = collect_snapshot(set, self, bytes, 1, 0);
+        if (!rc) {
+            unsigned source = (unsigned)global[i].source;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+            /* Enrich native records with endpoint carriers omitted by
+             * kern.proc; deduplication prefers native runtime. */
+            if (!sample_endpoint_tasks(set))
+                source = 6;
+#endif
+            hcpu_set_source(set, source, (uint32_t)found_core);
+            return 0;
+        }
+    }
+
+    pid_t pids[MAX_THREADS] = {self}, core = 0;
+    unsigned count = 1;
+    rc = discover_processes(self, pids, &count, &core);
+    if (!rc) {
+        bytes = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            rc = fetch_pid_threads(pids[i], &bytes);
+            if (rc == ENOENT && pids[i] != self && pids[i] != core) {
+                rc = 0; /* endpoint exited between process and thread queries */
+                continue;
+            }
+            if (rc)
+                break;
+        }
+        if (!rc)
+            rc = collect_snapshot(set, self, bytes, 0, core);
+        if (!rc) {
+            unsigned source = 1;
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+            if (!sample_endpoint_tasks(set))
+                source = 6;
+#endif
+            hcpu_set_source(set, source, (uint32_t)found_core);
+            return 0;
+        }
+    }
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+    int task_rc = sample_endpoint_tasks(set);
+    if (!task_rc) {
+        /* The core's task snapshot supplies endpoint BSD PIDs even when
+         * every global kern.proc enumeration is unavailable on the PS5.
+         * Static scratch: the sampler is the only caller. */
+        static uint16_t pid_slots[2u * MAX_THREADS];
+        memset(pid_slots, 0, sizeof(pid_slots));
+        unsigned unique = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            const uint32_t pid = (uint32_t)pids[i];
+            unsigned slot = ((pid ^ (pid >> 11)) * UINT32_C(2654435761)) >> 21;
+            while (pid_slots[slot] && pids[pid_slots[slot] - 1] != pids[i])
+                slot = (slot + 1) & (2u * MAX_THREADS - 1);
+            if (!pid_slots[slot]) {
+                pids[unique++] = pids[i];
+                pid_slots[slot] = (uint16_t)unique;
+            }
+        }
+        count = unique;
+        const struct lkl_snap_tasks *snap = &task_snapshot.hdr;
+        for (unsigned i = 0; i < snap->count; ++i) {
+            const pid_t pid = snap->entries[i].bsd_pid;
+            if (pid <= 0 || pid == self)
+                continue;
+            unsigned slot = (((uint32_t)pid ^ ((uint32_t)pid >> 11)) *
+                UINT32_C(2654435761)) >> 21;
+            while (pid_slots[slot] && pids[pid_slots[slot] - 1] != pid)
+                slot = (slot + 1) & (2u * MAX_THREADS - 1);
+            if (!pid_slots[slot] && count < MAX_THREADS) {
+                pids[count++] = pid;
+                pid_slots[slot] = (uint16_t)count;
+            }
+        }
+    }
+#endif
+    int plain_rc = sample_plain_processes(set, self, pids, &count, &core);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+    if (!plain_rc || !task_rc) {
+        hcpu_set_source(set, !plain_rc ? (!task_rc ? 8 : 7) : 5, (uint32_t)found_core);
+        return 0;
+    }
+    return plain_rc;
+#else
+    if (!plain_rc)
+        hcpu_set_source(set, 7, (uint32_t)found_core);
+    return plain_rc;
+#endif
+}
+
+#if defined(PS5WL_PS5)
+/* v0.44 libkernel stubs; these calls don't modify clock/power policy.
+ * KERNEL ps5/live/evidence/m85-cpu-probe.txt records their clock ABI. */
+extern int sceKernelGetCpuCoreClock(int *out_mhz);
+extern int sceKernelGetSocClock(uint32_t *out_mhz);
+extern int sceKernelGetCpuTemperature(int *out_celsius);
+extern int sceKernelGetSocSensorTemperature(int sensor, int *out_celsius);
+#endif
+
+static void hardware(struct hcpu_set *set)
+{
+    uint64_t core_mhz[2] = {0, 0}, gfx_mhz = 0;
+    uint64_t cpu_temp = UINT64_MAX, soc_temp = UINT64_MAX;
+    int cpu_rc = ENOSYS, soc_rc = ENOSYS;
+#if defined(PS5WL_PS5)
+    int clocks[8] = {0};
+    uint32_t soc_mhz[26] = {0};
+    int cpu_c = 0, soc_c = 0;
+    if (!sceKernelGetCpuCoreClock(clocks)) {
+        for (unsigned i = 0; i < sizeof(clocks) / sizeof(*clocks); ++i)
+            if (clocks[i] > 0 && clocks[i] <= UINT16_MAX)
+                core_mhz[i / 4] |= (uint64_t)clocks[i] << (16 * (i % 4));
+    }
+    if (!sceKernelGetSocClock(soc_mhz))
+        gfx_mhz = soc_mhz[20]; /* GFXCLK domain, not the GPU timestamp frequency */
+    cpu_rc = sceKernelGetCpuTemperature(&cpu_c);
+    soc_rc = sceKernelGetSocSensorTemperature(0, &soc_c);
+    if (!cpu_rc)
+        cpu_temp = (uint64_t)(int64_t)cpu_c;
+    if (!soc_rc)
+        soc_temp = (uint64_t)(int64_t)soc_c;
+    /* Do not call sceKernelGetSocPowerConsumption (PS5 KNOWN_FACTS #33). */
+#endif
+    hcpu_set_hardware(set, core_mhz[0], core_mhz[1], gfx_mhz, cpu_temp, soc_temp,
+        (uint32_t)cpu_rc | ((uint64_t)(uint32_t)soc_rc << 32));
+}
+
+/* The observer lives as long as the frontend, including HALT and dashboard.
+ * The `hcpu` pf toggle gates it. */
+void ps5wl_native_cpu_start(void)
+{
+    static const struct hcpu_source source = { snapshot, hardware };
+    if (!ps5pf_enabled("hcpu"))
+        return;
+    int rc = hcpu_start(&source);
+    if (rc)
+        ps5log("pf hcpu unavailable pthread_errno=%d", rc);
 }
 #endif
