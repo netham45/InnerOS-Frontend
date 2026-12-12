@@ -51,6 +51,11 @@ subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
     "-Icommon/ps5log", "common/ps5log/ps5log.c",
     "common/ps5log/test/server.c", "-o", str(BUILD / "console-server")
 ], cwd=ROOT, check=True)
+subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-DPS5LOG_TEST=1",
+    "-Icommon/ps5log", "common/ps5log/ps5log.c",
+    "common/ps5log/test/server.c", "-o", str(BUILD / "lap-server")
+], cwd=ROOT, check=True)
 
 with socket.socket() as reservation:
     reservation.bind(("127.0.0.1", 0))
@@ -134,6 +139,66 @@ with (BUILD / "stderr.log").open("w+") as stderr:
         if server.poll() is None:
             server.terminate()
             server.wait(timeout=3)
+
+# A client that falls more than the 256-line ring behind must stay connected,
+# be told how many lines it lost, and then receive the oldest retained lines in
+# order; a caught-up peer must see every line. The first client is held (its
+# sends suppressed) while 601 lines are logged.
+with socket.socket() as reservation:
+    reservation.bind(("127.0.0.1", 0))
+    lap_port = reservation.getsockname()[1]
+with (BUILD / "lap-stderr.log").open("w+") as stderr:
+    lap = subprocess.Popen([str(BUILD / "lap-server"), str(lap_port)], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=stderr, text=True)
+    lap_clients = []
+    try:
+        assert lap.stdout.readline() == "ready\n"
+
+        def command(text, reply=None):
+            lap.stdin.write(text + "\n")
+            lap.stdin.flush()
+            if reply:
+                assert lap.stdout.readline() == reply + "\n"
+
+        lapped = socket.create_connection(("127.0.0.1", lap_port), timeout=5)
+        lap_clients.append(lapped)
+        lapped_reader = lapped.makefile("rb")
+        assert [line(lapped_reader)[1] for _ in range(256)] == [f"backlog-{i:03}" for i in range(44, 300)]
+        peer = socket.create_connection(("127.0.0.1", lap_port), timeout=5)
+        lap_clients.append(peer)
+        peer_reader = peer.makefile("rb")
+        assert [line(peer_reader)[1] for _ in range(256)] == [f"backlog-{i:03}" for i in range(44, 300)]
+        command("hold")
+        command("flood", "flood-ready")
+        flood = [f"flood-{i:03}" for i in range(600)] + ["flood-done"]
+        assert [line(peer_reader)[1] for _ in range(601)] == flood, "caught-up peer lost lines"
+        command("unhold")
+        notices, received = [], []
+        while not received or received[-1] != "flood-done":
+            _, text = line(lapped_reader)
+            m = re.fullmatch(r"ps5log: client lapped, lost ([0-9]+) lines", text)
+            if m:
+                assert not received, "lap notice must precede the retained lines"
+                notices.append(int(m[1]))
+            else:
+                received.append(text)
+        assert notices, "lapped client was not told it lost lines"
+        assert received == flood[len(flood) - len(received):], "retained lines are not the newest, in order"
+        assert len(received) <= 256
+        assert sum(notices) + len(received) == 601, (notices, len(received))
+        command("lost")
+        assert lap.stdout.readline() == f"lost {sum(notices)}\n"
+        command("live")
+        for reader in (lapped_reader, peer_reader):
+            assert [line(reader)[1] for _ in range(2)] == ["live-one", "live-two"]
+        print(f"PASS: lapped client stayed connected, lost {sum(notices)} lines "
+              f"({len(notices)} notice), got newest {len(received)} in order; caught-up peer lost none")
+    finally:
+        for client in lap_clients:
+            client.close()
+        if lap.poll() is None:
+            lap.terminate()
+            lap.wait(timeout=3)
 
 # Port zero must permit simultaneous independent client loggers. Mapping it to
 # a fixed default port makes the second process fail before client startup.

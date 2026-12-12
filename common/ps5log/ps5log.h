@@ -35,6 +35,11 @@ void ps5log_emergency_write(const char *message, size_t length);
  * independent of the compositor event loop. */
 void ps5log_set_tick(void (*tick)(void));
 
+/* Whole unsent lines skipped by relay clients that fell more than one ring
+ * (256 lines) behind. Such a client keeps its connection, is sent a
+ * "ps5log: client lapped, lost N lines" line and then the oldest retained line. */
+unsigned long long ps5log_relay_lost_lines(void);
+
 /* Make descriptor 2 an in-process, non-blocking pipe that a detached thread drains and discards, counting what it saw: nothing in this
  * process can block on, or pour into, whatever descriptor 2 was (on the console nothing reads it; Mesa/RADV and the stderr mirror of
  * ps5log() write there).  A writer that finds the pipe full loses its bytes instead of waiting.  `was` (may be NULL) receives one word

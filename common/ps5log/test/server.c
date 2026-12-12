@@ -6,6 +6,10 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include <time.h>
+#ifdef PS5LOG_TEST
+void ps5log_test_hold_first(int hold);
+#endif
 static atomic_uint ticks;
 static void tick(void) { atomic_fetch_add_explicit(&ticks, 1, memory_order_relaxed); }
 static void emergency(int sig) {
@@ -58,6 +62,25 @@ int main(int argc, char **argv) {
             puts("drain-ready");
             fflush(stdout);
         }
+#ifdef PS5LOG_TEST
+        else if (!strcmp(command, "hold\n")) ps5log_test_hold_first(1);
+        else if (!strcmp(command, "unhold\n")) ps5log_test_hold_first(0);
+        else if (!strcmp(command, "flood\n")) {
+            /* 600 lines in bursts of 100, paced so a caught-up client keeps up. */
+            for (int burst = 0; burst < 6; ++burst) {
+                for (int i = 0; i < 100; ++i) ps5log("flood-%03d", burst * 100 + i);
+                struct timespec pause = { 0, 40 * 1000000L };
+                nanosleep(&pause, NULL);
+            }
+            ps5log("flood-done");
+            puts("flood-ready");
+            fflush(stdout);
+        }
+        else if (!strcmp(command, "lost\n")) {
+            printf("lost %llu\n", ps5log_relay_lost_lines());
+            fflush(stdout);
+        }
+#endif
         else if (!strcmp(command, "quit\n")) break;
     }
     ps5log("goodbye");

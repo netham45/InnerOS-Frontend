@@ -36,8 +36,25 @@ static void (*_Atomic tick_fn)(void);
 struct client {
     int fd;
     uint64_t next;
-    size_t offset;
+    /* Unsent bytes owned by the client: the suffix of a line the socket took
+     * only partly (the ring slot may be overwritten while it is blocked) and
+     * any lapped-client notice. Flushed before the next ring line, so lines
+     * are never spliced. */
+    char tail[2 * LINE_BYTES];
+    size_t tail_len, tail_off;
 };
+
+/* Whole unsent lines that lapped clients skipped, all clients, since start. */
+static atomic_ullong relay_lost_lines;
+unsigned long long ps5log_relay_lost_lines(void) {
+    return atomic_load_explicit(&relay_lost_lines, memory_order_relaxed);
+}
+#ifdef PS5LOG_TEST
+static atomic_int test_hold_first;
+void ps5log_test_hold_first(int hold) {
+    atomic_store_explicit(&test_hold_first, hold, memory_order_relaxed);
+}
+#endif
 
 static uint64_t monotonic_ms(void) {
     struct timespec now;
@@ -103,7 +120,7 @@ static void *serve(void *unused) {
                 }
                 pthread_mutex_lock(&lock);
                 clients[i].next = next_line > RING_LINES ? next_line - RING_LINES : 0;
-                clients[i].offset = 0;
+                clients[i].tail_len = clients[i].tail_off = 0;
                 clients[i].fd = fd;
                 atomic_store_explicit(&emergency_fds[i], fd + 1, memory_order_relaxed);
                 pthread_mutex_unlock(&lock);
@@ -114,16 +131,34 @@ static void *serve(void *unused) {
             if (client->fd < 0)
                 continue;
             pthread_mutex_lock(&lock);
-            /* Never splice a partially sent overwritten line into a new line. */
+            /* A client more than a ring behind lost only whole unsent lines (a
+             * partly sent one lives in its tail). Skip it to the oldest retained
+             * line, keep the connection (a reconnect loses a second or more of
+             * everything, PF window headers included) and tell it how much it lost. */
             if (next_line - client->next > RING_LINES) {
-                disconnect_client(client);
+                const uint64_t oldest = next_line - RING_LINES;
+                const uint64_t lost = oldest - client->next;
+                int n;
+
+                client->next = oldest;
+                atomic_fetch_add_explicit(&relay_lost_lines, lost, memory_order_relaxed);
+                n = snprintf(client->tail + client->tail_len,
+                             sizeof(client->tail) - client->tail_len,
+                             "[%" PRIu64 " ms] %s: ps5log: client lapped, lost %" PRIu64 " lines\n",
+                             monotonic_ms(), log_name, lost);
+                if (n > 0 && (size_t)n < sizeof(client->tail) - client->tail_len)
+                    client->tail_len += (size_t)n;
+            }
+#ifdef PS5LOG_TEST
+            if (i == 0 && atomic_load_explicit(&test_hold_first, memory_order_relaxed)) {
                 pthread_mutex_unlock(&lock);
                 continue;
             }
+#endif
 #if defined(PS5WL_PF) && PS5WL_PF
             unsigned sends = 0;
 #endif
-            while (client->next < next_line) {
+            while (client->next < next_line || client->tail_len) {
 #if defined(PS5WL_PF) && PS5WL_PF
                 /* A large reconnect backlog must not hold the producer lock
                  * across an entire replay, even if every send succeeds. */
@@ -132,13 +167,28 @@ static void *serve(void *unused) {
                     break;
                 }
 #endif
-                size_t slot = client->next % RING_LINES;
                 int flags = 0;
 #ifdef MSG_NOSIGNAL
                 flags |= MSG_NOSIGNAL;
 #endif
-                ssize_t sent = send(client->fd, ring[slot] + client->offset,
-                                    lengths[slot] - client->offset, flags);
+                if (client->tail_len) {
+                    ssize_t done = send(client->fd, client->tail + client->tail_off,
+                                        client->tail_len - client->tail_off, flags);
+                    if (done < 0 && errno == EINTR)
+                        continue;
+                    if (done < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                        break;
+                    if (done <= 0) {
+                        disconnect_client(client);
+                        break;
+                    }
+                    client->tail_off += (size_t)done;
+                    if (client->tail_off == client->tail_len)
+                        client->tail_len = client->tail_off = 0;
+                    continue;
+                }
+                size_t slot = client->next % RING_LINES;
+                ssize_t sent = send(client->fd, ring[slot], lengths[slot], flags);
                 if (sent < 0 && errno == EINTR)
                     continue;
                 if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -147,11 +197,12 @@ static void *serve(void *unused) {
                     disconnect_client(client);
                     break;
                 }
-                client->offset += (size_t)sent;
-                if (client->offset == lengths[slot]) {
-                    client->next++;
-                    client->offset = 0;
+                if ((size_t)sent < lengths[slot]) {
+                    client->tail_len = lengths[slot] - (size_t)sent;
+                    client->tail_off = 0;
+                    memcpy(client->tail, ring[slot] + sent, client->tail_len);
                 }
+                client->next++;
             }
             pthread_mutex_unlock(&lock);
             if (client->fd >= 0) {
