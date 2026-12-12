@@ -86,6 +86,39 @@ static uint64_t time_ns(clockid_t clock_id)
 }
 
 uint64_t venus_mono_ns(void) { return time_ns(CLOCK_MONOTONIC); }
+void venus_sparse_report(uint32_t ctx, struct venus_sparse_stats *s, bool final)
+{
+    const uint64_t version = atomic_load_explicit(&s->version, memory_order_relaxed);
+    if (!final && version == atomic_load_explicit(&s->reported_version, memory_order_relaxed))
+        return;
+    const uint64_t now = venus_mono_ns();
+    uint64_t last = atomic_load_explicit(&s->report_ns, memory_order_relaxed);
+    if (!final && now - last < UINT64_C(5000000000))
+        return;
+    if (!final && !atomic_compare_exchange_strong_explicit(&s->report_ns, &last, now,
+                                                           memory_order_relaxed, memory_order_relaxed))
+        return;
+    atomic_store_explicit(&s->reported_version, version, memory_order_relaxed);
+    ps5log("gpud venus sparse ctx=%u final=%u bind_calls=%" PRIuFAST64
+           " bind_entries=%" PRIuFAST64 " fence_submitted=%" PRIuFAST64
+           " fence_completed=%" PRIuFAST64 " fence_timeouts=%" PRIuFAST64
+           " last_submitted=%" PRIuFAST64 " last_completed=%" PRIuFAST64,
+           ctx, final, atomic_load(&s->bind_calls), atomic_load(&s->bind_entries),
+           atomic_load(&s->fence_submitted), atomic_load(&s->fence_completed),
+           atomic_load(&s->fence_timeouts), atomic_load(&s->last_submitted),
+           atomic_load(&s->last_completed));
+}
+
+void venus_sparse_lost(uint32_t ctx, struct venus_sparse_stats *s,
+                       unsigned source, const char *call, uint64_t fence)
+{
+    const unsigned bit = 1u << source;
+    if (!(atomic_fetch_or_explicit(&s->loss_sources, bit, memory_order_relaxed) & bit))
+        ps5log("gpud venus device_lost ctx=%u source=%s fence=%" PRIu64, ctx, call, fence);
+    atomic_fetch_add_explicit(&s->version, 1, memory_order_relaxed);
+    venus_sparse_report(ctx, s, false);
+}
+
 uint64_t venus_thread_cpu_ns(void) { return time_ns(CLOCK_THREAD_CPUTIME_ID); }
 
 static unsigned opcode_every;

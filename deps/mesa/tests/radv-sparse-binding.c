@@ -33,6 +33,12 @@ int main(int argc, char **argv)
       memset(backing.cpu + 2 * page, 0x37, page);
       struct radv_ps5_memory sparse = {0};
       CHECK(reserve(page * 4, window32 != 0, false, 0, &sparse));
+      /* Model independent aperture occupants and overlapping remaps. */
+      struct radv_ps5_memory second = {0};
+      CHECK(reserve(page * 2, window32 != 0, false, 0, &second));
+      CHECK(second.cpu != sparse.cpu);
+      CHECK(bind(second.cpu, page, &backing, 2 * page));
+      CHECK(second.cpu[0] == 0x37);
       CHECK((uintptr_t)sparse.cpu % page == 0 && sparse.bytes >= 4 * page);
       CHECK(sparse.cpu[0] == 0);
       CHECK(!bind(sparse.cpu + 1, page, &backing, 0));
@@ -44,6 +50,10 @@ int main(int argc, char **argv)
       CHECK(!unbind(sparse.cpu + sparse.bytes, page));
       CHECK(bind(sparse.cpu, 2 * page, &backing, 0));
       CHECK(sparse.cpu[0] == 0x15 && sparse.cpu[page] == 0x26);
+      CHECK(bind(sparse.cpu, page, &backing, 0));
+      CHECK(unbind(sparse.cpu, page));
+      CHECK(sparse.cpu[0] == 0 && second.cpu[0] == 0x37);
+      CHECK(bind(sparse.cpu, page, &backing, 0));
       sparse.cpu[page] = 0x48;
       CHECK(backing.cpu[page] == 0x48);
       CHECK(unbind(sparse.cpu + page, page));
@@ -57,6 +67,8 @@ int main(int argc, char **argv)
       CHECK(unbind(sparse.cpu, 2 * page));
       CHECK(sparse.cpu[0] == 0 && sparse.cpu[page] == 0);
       release(&sparse);
+      CHECK(unbind(second.cpu, page));
+      release(&second);
    }
    free_bo(&backing);
    CHECK(dlclose(library) == 0);

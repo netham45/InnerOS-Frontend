@@ -16,7 +16,7 @@ The aperture is initialized lazily, after ordinary device creation.
  #if !defined(__PROSPERO__)
     int host_fd; /* shared backing for host-model fixed BO aliases */
     bool host_backed, host_sparse;
-@@ -148,2 +151,12 @@
+@@ -148,2 +151,14 @@
  bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
  uint64_t radv_ps5_vrange_space_bytes(void);
 +
@@ -27,6 +27,8 @@ The aperture is initialized lazily, after ordinary device creation.
 +bool ps5_prt_map(void *va, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off);
 +bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
 +bool ps5_prt_release(void *va, uint64_t len);
++void ps5_prt_sparse_created(uint64_t bytes);
++void ps5_prt_sparse_destroyed(uint64_t bytes);
 +bool radv_ps5_prt_available(void);
 +#endif
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
@@ -309,11 +311,12 @@ The aperture is initialized lazily, after ordinary device creation.
 -      return false;
 -   }
 +   /* The reserved aperture already contains nonresident hardware PTEs. */
-@@ -1278,1 +1369,2 @@
+@@ -1278,1 +1369,3 @@
 -   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
 +   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
 +                                    .granules = granules, .prt_external = !radv_ps5_prt_shared};
-@@ -1281,3 +1366,6 @@
++   ps5_prt_sparse_created(span);
+@@ -1281,3 +1367,7 @@
 -   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
 -      return; /* A live GPU VA must not be recycled. */
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
@@ -323,7 +326,8 @@ The aperture is initialized lazily, after ordinary device creation.
 +   }
 +   radv_ps5_granules_give(range->prt_external ? &radv_ps5_prt_external : &radv_ps5_region,
 +                          range->granule, range->granules);
-@@ -1292,1 +1351,1 @@
++   ps5_prt_sparse_destroyed(range->bytes);
+@@ -1292,1 +1353,1 @@
 -   return RADV_PS5_REGION_BYTES;
 +   return UINT64_C(0x400000000); /* Advertise only the lazy fallback's guaranteed minimum. */
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c

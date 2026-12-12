@@ -7,6 +7,18 @@
 #include <stddef.h>
 
 #define VENUS_INTERVAL_NS UINT64_C(15000000000)
+/* Per-context native queue progress, read without taking renderer locks. */
+struct venus_sparse_stats {
+    atomic_uint_fast64_t bind_calls, bind_entries;
+    atomic_uint_fast64_t fence_submitted, fence_completed, fence_timeouts;
+    atomic_uint_fast64_t last_submitted, last_completed;
+    atomic_uint_fast64_t version, reported_version, report_ns;
+    atomic_uint loss_sources;
+};
+void venus_sparse_report(uint32_t ctx, struct venus_sparse_stats *stats, bool final);
+void venus_sparse_lost(uint32_t ctx, struct venus_sparse_stats *stats,
+                       unsigned source, const char *call, uint64_t fence);
+
 
 /* Matches vn_dispatch_table, checked at its ring call site. The extra slot
  * collects malformed opcodes without using them as array indexes. */

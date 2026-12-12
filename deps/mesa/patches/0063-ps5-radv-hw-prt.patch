@@ -7,7 +7,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 ---
 --- a/src/amd/vulkan/meson.build
 +++ b/src/amd/vulkan/meson.build
-@@ -227,5 +227,6 @@ if with_radv_ps5
+@@ -227,6 +227,7 @@ if with_radv_ps5
    libradv_files += files(
      'winsys/ps5/radv_ps5_bo.c',
      'winsys/ps5/radv_ps5_cs.c',
@@ -16,7 +16,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,332 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -28,6 +28,9 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +#include <pthread.h>
 +#include <stdarg.h>
 +#include <stdio.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <time.h>
 +
 +/* Retail's 64-GiB starting address leaves room below ordinary BO VA at
 + * 256 GiB. Do not reserve across that VA: sparse is initialized lazily. */
@@ -41,8 +44,14 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +   pthread_mutex_t lock;
 +   bool resolved, available, initialized, ready;
 +   uint64_t start, bytes;
++   uint64_t *resident; /* One bit per 16-KiB page, protected by the existing VM lock. */
 +   int32_t (*set_aperture)(uint32_t, uint64_t, uint64_t);
 +} prt = {.lock = PTHREAD_MUTEX_INITIALIZER};
++
++static atomic_uint_fast64_t bind_attempts, bind_success, bind_failure;
++static atomic_uint_fast64_t unbind_attempts, unbind_success, unbind_failure;
++static atomic_uint_fast64_t bound_bytes, sparse_bytes, sparse_created, sparse_destroyed;
++static atomic_uint_fast64_t telemetry_version, reported_version, report_ns;
 +
 +static void
 +prt_log(const char *format, ...)
@@ -58,6 +67,79 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +   else
 +      fprintf(stderr, "radv/ps5: PRT aperture %s\n", message);
 +}
++/* Residency and summary call sites hold the existing VM lock; sparse resource
++ * creation/destruction counters are atomic and need no additional lock. */
++static void
++prt_summary(bool first)
++{
++   const uint64_t version = atomic_load_explicit(&telemetry_version, memory_order_relaxed);
++   if (!first && version == atomic_load_explicit(&reported_version, memory_order_relaxed))
++      return;
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts))
++      return;
++   const uint64_t now = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
++   const uint64_t last = atomic_load_explicit(&report_ns, memory_order_relaxed);
++   if (!first && now - last < UINT64_C(5000000000))
++      return;
++   atomic_store_explicit(&report_ns, now, memory_order_relaxed);
++   atomic_store_explicit(&reported_version, version, memory_order_relaxed);
++   prt_log("stats bind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64
++           " unbind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64
++           " sparse_create=%" PRIuFAST64 " sparse_destroy=%" PRIuFAST64
++           " sparse_va=%" PRIuFAST64 " bound_bytes=%" PRIuFAST64,
++           atomic_load(&bind_attempts), atomic_load(&bind_success), atomic_load(&bind_failure),
++           atomic_load(&unbind_attempts), atomic_load(&unbind_success), atomic_load(&unbind_failure),
++           atomic_load(&sparse_created), atomic_load(&sparse_destroyed),
++           atomic_load(&sparse_bytes), atomic_load(&bound_bytes));
++}
++
++static void
++prt_changed(void)
++{
++   atomic_fetch_add_explicit(&telemetry_version, 1, memory_order_relaxed);
++}
++
++void
++ps5_prt_sparse_created(uint64_t bytes)
++{
++   atomic_fetch_add_explicit(&sparse_created, 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&sparse_bytes, bytes, memory_order_relaxed);
++   prt_changed();
++}
++
++void
++ps5_prt_sparse_destroyed(uint64_t bytes)
++{
++   atomic_fetch_add_explicit(&sparse_destroyed, 1, memory_order_relaxed);
++   atomic_fetch_sub_explicit(&sparse_bytes, bytes, memory_order_relaxed);
++   prt_changed();
++}
++
++static void
++prt_residency(uint64_t va, uint64_t len, bool bound)
++{
++   if (!prt.resident || va < prt.start || va - prt.start >= prt.bytes ||
++       len > prt.bytes - (va - prt.start))
++      return;
++   const uint64_t first = (va - prt.start) / RADV_PS5_PAGE_BYTES;
++   const uint64_t end = first + len / RADV_PS5_PAGE_BYTES;
++   for (uint64_t page = first; page < end; page++) {
++      uint64_t *word = &prt.resident[page / 64];
++      const uint64_t bit = UINT64_C(1) << (page % 64);
++      const bool was_bound = (*word & bit) != 0;
++      if (was_bound == bound)
++         continue;
++      if (bound) {
++         *word |= bit;
++         atomic_fetch_add_explicit(&bound_bytes, RADV_PS5_PAGE_BYTES, memory_order_relaxed);
++      } else {
++         *word &= ~bit;
++         atomic_fetch_sub_explicit(&bound_bytes, RADV_PS5_PAGE_BYTES, memory_order_relaxed);
++      }
++   }
++}
++
 +
 +static bool
 +prt_fail(const char *step, int32_t rc)
@@ -112,6 +194,12 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +               sceKernelMunmap(address, span);
 +               return prt_fail("set", rc);
 +            }
++            const uint64_t pages = span / RADV_PS5_PAGE_BYTES;
++            prt.resident = calloc((pages + 63) / 64, sizeof(*prt.resident));
++            if (!prt.resident) {
++               sceKernelMunmap(address, span);
++               return prt_fail("residency bitmap", -1);
++            }
 +            prt.start = candidate;
 +            prt.bytes = span;
 +            prt.ready = true;
@@ -160,15 +248,22 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +{
 +   struct prt_map_data *map = data;
 +   void *at = (void *)(uintptr_t)(map->va + offset);
-+   if (physical < 0 || ((uint64_t)physical | len | (uintptr_t)at) & (RADV_PS5_PAGE_BYTES - 1))
-+      return prt_fail("bind invalid direct piece", -1);
-+   void *mapped = at;
-+   int32_t rc = sceKernelMapDirectMemory(&mapped, len, PRT_PROTECTION, PS5_KERNEL_MAP_FIXED,
-+                                         physical, RADV_PS5_PAGE_BYTES);
-+   prt_log("bind va=0x%016" PRIx64 " bytes=0x%" PRIx64
-+           " physical=0x%016" PRIx64 " rc=0x%08" PRIx32,
-+           (uint64_t)(uintptr_t)at, len, (uint64_t)physical, (uint32_t)rc);
-+   return !rc && mapped == at ? true : prt_fail("bind", rc ? rc : -1);
++   int32_t rc = -1;
++   if (physical >= 0 && !(((uint64_t)physical | len | (uintptr_t)at) & (RADV_PS5_PAGE_BYTES - 1))) {
++      void *mapped = at;
++      rc = sceKernelMapDirectMemory(&mapped, len, PRT_PROTECTION, PS5_KERNEL_MAP_FIXED,
++                                    physical, RADV_PS5_PAGE_BYTES);
++      if (!rc && mapped != at)
++         rc = -1;
++   }
++   if (rc) {
++      prt_log("bind failed va=0x%016" PRIx64 " len=0x%" PRIx64
++              " physical=0x%016" PRIx64 " prot=0x%x rc=0x%08" PRIx32,
++              (uint64_t)(uintptr_t)at, len, (uint64_t)physical, PRT_PROTECTION, (uint32_t)rc);
++      return prt_fail("bind piece", rc);
++   }
++   prt_residency((uint64_t)(uintptr_t)at, len, true);
++   return true;
 +}
 +
 +bool
@@ -176,8 +271,10 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +{
 +   uint64_t va = (uint64_t)(uintptr_t)address;
 +   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
-+             len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
++   atomic_fetch_add_explicit(&bind_attempts, 1, memory_order_relaxed);
++   const bool valid = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
++                      len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
++   bool ok = valid;
 +   if (ok) {
 +      struct prt_map_data map = {va};
 +      if (bo->piece_count)
@@ -186,8 +283,23 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +         ok = bo->physical >= 0 && off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
 +              prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
 +   }
-+   if (!ok)
++   if (ok)
++      atomic_fetch_add_explicit(&bind_success, 1, memory_order_relaxed);
++   else {
++      atomic_fetch_add_explicit(&bind_failure, 1, memory_order_relaxed);
++      char physical[32];
++      if (bo && !bo->piece_count && bo->physical >= 0 &&
++          off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical)
++         snprintf(physical, sizeof(physical), "0x%016" PRIx64, (uint64_t)bo->physical + off);
++      else
++         snprintf(physical, sizeof(physical), "unavailable");
++      prt_log("bind range failed va=0x%016" PRIx64 " len=0x%" PRIx64
++              " physical=%s prot=0x%x rc=0x%08" PRIx32,
++              va, len, physical, PRT_PROTECTION, UINT32_MAX);
 +      prt_fail("bind range", -1);
++   }
++   prt_changed();
++   prt_summary(atomic_load_explicit(&bind_attempts, memory_order_relaxed) == 1);
 +   pthread_mutex_unlock(&prt.lock);
 +   return ok;
 +}
@@ -200,10 +312,13 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +{
 +   uint64_t va = (uint64_t)(uintptr_t)address;
 +   pthread_mutex_lock(&prt.lock);
-+   bool ok = prt_valid_locked(va, len);
-+   if (ok) {
-+      int32_t rc = sceKernelMunmap(address, len);
++   atomic_fetch_add_explicit(&unbind_attempts, 1, memory_order_relaxed);
++   const bool valid = prt_valid_locked(va, len);
++   int32_t rc = -1;
++   if (valid) {
++      rc = sceKernelMunmap(address, len);
 +      if (!rc) {
++         prt_residency(va, len, false);
 +         void *reserved = address;
 +         rc = sceKernelReserveVirtualRange(&reserved, len, PRT_RESERVE_FLAG,
 +                                            RADV_PS5_PAGE_BYTES);
@@ -212,14 +327,20 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +            rc = -1;
 +         }
 +      }
-+      prt_log("unbind va=0x%016" PRIx64 " bytes=0x%" PRIx64 " rc=0x%08" PRIx32,
-+              va, len, (uint32_t)rc);
-+      ok = !rc || prt_fail("unbind", rc);
-+   } else {
-+      prt_fail("unbind range", -1);
 +   }
++   if (rc) {
++      atomic_fetch_add_explicit(&unbind_failure, 1, memory_order_relaxed);
++      prt_log("unbind failed va=0x%016" PRIx64 " len=0x%" PRIx64
++              " physical=unavailable prot=unavailable rc=0x%08" PRIx32,
++              va, len, (uint32_t)rc);
++      prt_fail("unbind", rc);
++   } else {
++      atomic_fetch_add_explicit(&unbind_success, 1, memory_order_relaxed);
++   }
++   prt_changed();
++   prt_summary(false);
 +   pthread_mutex_unlock(&prt.lock);
-+   return ok;
++   return !rc;
 +}
 +
 +bool

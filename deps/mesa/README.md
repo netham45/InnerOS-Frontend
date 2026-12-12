@@ -204,6 +204,15 @@ virtual reservation is immediately re-established at the same address to
 prevent unrelated mappings claiming the freed VA. Failure retains the
 allocation and loses the queue rather than reusing an uncertain mapping.
 
+PRT diagnostics stream through `radv/ps5: PRT aperture` console lines:
+failures show VA, length, return code, and physical/protection values when
+available (unbind takes neither a physical address nor a protection argument).
+A first-bind summary and changed-only summaries at most every five seconds
+show bind/unbind attempts, successes and failures, sparse
+create/destroy counts, allocated sparse VA, and currently resident bytes.
+The host-model sparse alias test also covers overlapping binds and independent
+sparse resources; it does not emulate the console's PRT PTEs.
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at

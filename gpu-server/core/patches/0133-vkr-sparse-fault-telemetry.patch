@@ -1,0 +1,197 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: bounded per-context sparse and device-loss progress
+
+Track native sparse binds and fence progress with context-local atomics.
+Report first source of device loss per Vulkan call, and changed statistics
+at most once per five seconds through the gpud logger.
+---
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -14,6 +14,9 @@
+ #include "virgl_resource.h"
+ 
+ #include "vkr_cs.h"
++#ifdef PS5WL_PS5
++#include "venus_metrics.h"
++#endif
+ 
+ /*
+  * When vkr_context_create_resource or vkr_context_import_resource is called, a
+@@ -62,6 +65,7 @@
+    atomic_uint alias_readers;
+    atomic_uint alias_waiters; /* closes admission after the pre-read ring prefix */
+    atomic_uint alias_refs; /* GL readers pin the ring list during teardown */
++   struct venus_sparse_stats sparse;
+ #endif
+ 
+    struct {
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -751,6 +751,9 @@
+ 
+    vkr_library_unload(&ctx->vulkan_library);
+ 
++#ifdef PS5WL_PS5
++   venus_sparse_report(ctx->ctx_id, &ctx->sparse, true);
++#endif
+    free(ctx->debug_name);
+    free(ctx);
+ }
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -131,6 +131,17 @@
+    VKR_QUEUE_LOCK(queue);
+    VkResult result = VENUS_TIME(VENUS_QUEUE_SUBMIT, vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence));
+    VKR_QUEUE_UNLOCK(queue, 0, 0, fence_id);
++#ifdef PS5WL_PS5
++   struct venus_sparse_stats *stats = &queue->context->sparse;
++   if (result == VK_SUCCESS) {
++      atomic_fetch_add_explicit(&stats->fence_submitted, 1, memory_order_relaxed);
++      atomic_store_explicit(&stats->last_submitted, fence_id, memory_order_relaxed);
++      atomic_fetch_add_explicit(&stats->version, 1, memory_order_relaxed);
++      venus_sparse_report(queue->context->ctx_id, stats, false);
++   } else if (result == VK_ERROR_DEVICE_LOST) {
++      venus_sparse_lost(queue->context->ctx_id, stats, 0, "QueueSubmit(sync)", fence_id);
++   }
++#endif
+ 
+    if (result == VK_ERROR_DEVICE_LOST) {
+       sync->device_lost = true;
+@@ -233,6 +244,20 @@
+ #endif
+       }
+ 
++#ifdef PS5WL_PS5
++      struct venus_sparse_stats *stats = &ctx->sparse;
++      if (result == VK_SUCCESS) {
++         atomic_fetch_add_explicit(&stats->fence_completed, 1, memory_order_relaxed);
++         atomic_store_explicit(&stats->last_completed, sync->fence_id, memory_order_relaxed);
++         atomic_fetch_add_explicit(&stats->version, 1, memory_order_relaxed);
++      } else if (result == VK_TIMEOUT) {
++         atomic_fetch_add_explicit(&stats->fence_timeouts, 1, memory_order_relaxed);
++         atomic_fetch_add_explicit(&stats->version, 1, memory_order_relaxed);
++      } else if (result == VK_ERROR_DEVICE_LOST && !sync->device_lost) {
++         venus_sparse_lost(ctx->ctx_id, stats, 1, "WaitForFences(sync)", sync->fence_id);
++      }
++      venus_sparse_report(ctx->ctx_id, stats, false);
++#endif
+       mtx_lock(&queue->sync_thread.mutex);
+ 
+       if (result == VK_TIMEOUT)
+@@ -431,6 +456,7 @@
+    if (args->submitCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
+       vkr_context_set_fatal(queue->context);
+       args->ret = VK_ERROR_DEVICE_LOST;
++      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 2, "QueueSubmit(alias)", 0);
+       return;
+    }
+ #endif
+@@ -439,6 +465,10 @@
+                          vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence));
+    VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueSubmit_EXT, args->submitCount, 0);
+ #ifdef PS5WL_PS5
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 3, "QueueSubmit", 0);
++#endif
++#ifdef PS5WL_PS5
+    if (args->submitCount)
+       vkr_context_alias_writer_leave(queue->context);
+ #endif
+@@ -453,11 +483,28 @@
+    struct vn_device_proc_table *vk = &queue->device->proc_table;
+ 
+    vn_replace_vkQueueBindSparse_args_handle(args);
++#ifdef PS5WL_PS5
++   uint64_t entries = 0;
++   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
++      const VkBindSparseInfo *info = &args->pBindInfo[i];
++      for (uint32_t j = 0; j < info->bufferBindCount; j++)
++         entries += info->pBufferBinds[j].bindCount;
++      for (uint32_t j = 0; j < info->imageOpaqueBindCount; j++)
++         entries += info->pImageOpaqueBinds[j].bindCount;
++      for (uint32_t j = 0; j < info->imageBindCount; j++)
++         entries += info->pImageBinds[j].bindCount;
++   }
++   atomic_fetch_add_explicit(&queue->context->sparse.bind_calls, 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&queue->context->sparse.bind_entries, entries, memory_order_relaxed);
++   atomic_fetch_add_explicit(&queue->context->sparse.version, 1, memory_order_relaxed);
++   venus_sparse_report(queue->context->ctx_id, &queue->context->sparse, false);
++#endif
+ 
+ #ifdef PS5WL_PS5
+    if (args->bindInfoCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
+       vkr_context_set_fatal(queue->context);
+       args->ret = VK_ERROR_DEVICE_LOST;
++      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 4, "QueueBindSparse(alias)", 0);
+       return;
+    }
+ #endif
+@@ -466,6 +513,10 @@
+                          vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence));
+    VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueBindSparse_EXT, args->bindInfoCount, 0);
+ #ifdef PS5WL_PS5
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 5, "QueueBindSparse", 0);
++#endif
++#ifdef PS5WL_PS5
+    if (args->bindInfoCount)
+       vkr_context_alias_writer_leave(queue->context);
+ #endif
+@@ -494,6 +545,7 @@
+    if (args->submitCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
+       vkr_context_set_fatal(queue->context);
+       args->ret = VK_ERROR_DEVICE_LOST;
++      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 6, "QueueSubmit2(alias)", 0);
+       return;
+    }
+ #endif
+@@ -502,6 +554,10 @@
+                          vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence));
+    VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueSubmit2_EXT, args->submitCount, 0);
+ #ifdef PS5WL_PS5
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 7, "QueueSubmit2", 0);
++#endif
++#ifdef PS5WL_PS5
+    if (args->submitCount)
+       vkr_context_alias_writer_leave(queue->context);
+ #endif
+@@ -554,6 +610,12 @@
+    args->ret = VENUS_TIME(VENUS_FENCE_WAIT,
+                          vk->WaitForFences(args->device, args->fenceCount, args->pFences,
+                                            args->waitAll, args->timeout));
++#ifdef PS5WL_PS5
++   if (args->ret == VK_ERROR_DEVICE_LOST) {
++      struct vkr_context *ctx = dispatch->data;
++      venus_sparse_lost(ctx->ctx_id, &ctx->sparse, 8, "WaitForFences", 0);
++   }
++#endif
+ }
+ 
+ static void
+@@ -616,6 +678,12 @@
+ 
+    vn_replace_vkWaitSemaphores_args_handle(args);
+    args->ret = VENUS_TIME(VENUS_TIMELINE_WAIT, vk->WaitSemaphores(args->device, args->pWaitInfo, args->timeout));
++#ifdef PS5WL_PS5
++   if (args->ret == VK_ERROR_DEVICE_LOST) {
++      struct vkr_context *ctx = dispatch->data;
++      venus_sparse_lost(ctx->ctx_id, &ctx->sparse, 9, "WaitSemaphores", 0);
++   }
++#endif
+ }
+ 
+ static void
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -356,6 +356,10 @@
+    /* only wait if on workder thread to prepare for vk obj cleanup */
+    if (ctx->on_worker_thread) {
+       VkResult result = VENUS_TIME(VENUS_DEVICE_IDLE, vk->DeviceWaitIdle(device));
++#ifdef PS5WL_PS5
++      if (result == VK_ERROR_DEVICE_LOST)
++         venus_sparse_lost(ctx->ctx_id, &ctx->sparse, 10, "DeviceWaitIdle", 0);
++#endif
+       if (result != VK_SUCCESS)
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
