@@ -2,6 +2,8 @@
  * Host-only model of the kernel PRT aperture; no GPU commands are submitted. */
 #include <assert.h>
 #include <stdbool.h>
+#include <inttypes.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,13 +17,32 @@
 static bool reserved, aperture, mapped;
 static unsigned reservations, aperture_calls, binds, unbinds;
 static bool fail_set, fail_reserve, fragmented;
+static unsigned stats_lines, failure_lines;
+static char first_stats[320], last_failure[320];
+
+static void mock_ps5log(const char *format, ...)
+{
+   char line[384];
+   va_list args;
+   va_start(args, format);
+   vsnprintf(line, sizeof(line), format, args);
+   va_end(args);
+   if (strstr(line, "PRT aperture stats ")) {
+      if (!stats_lines)
+         snprintf(first_stats, sizeof(first_stats), "%s", line);
+      stats_lines++;
+   } else if (strstr(line, "PRT aperture bind range failed")) {
+      snprintf(last_failure, sizeof(last_failure), "%s", line);
+      failure_lines++;
+   }
+}
 
 int32_t sceKernelSetPrtAperture(uint32_t index, uint64_t start, uint64_t bytes);
 void *mock_dlsym(void *module, const char *symbol)
 {
    (void)module;
    if (!strcmp(symbol, "ps5log"))
-      return NULL;
+      return (void *)mock_ps5log;
    if (!strcmp(symbol, "sceKernelSetPrtAperture"))
       return (void *)sceKernelSetPrtAperture;
    assert(!"unexpected kernel symbol");
@@ -93,14 +114,23 @@ int main(int argc, char **argv)
    assert(start == START && end == START + APERTURE_BYTES / (fragmented ? 2 : 1));
    assert(reservations == (fragmented ? 2u : 1u) && aperture_calls == 1 && reserved && aperture);
    struct radv_ps5_memory bo = {.physical = INT64_C(0x100000), .bytes = BLOCK + PAGE};
+   ps5_prt_sparse_created(BLOCK);
    assert(ps5_prt_map((void *)(uintptr_t)start, BLOCK, &bo, PAGE));
    assert(binds == 1 && mapped);
+   assert(stats_lines == 1);
+   assert(strstr(first_stats, "bind=1/1/0 unbind=0/0/0"));
+   assert(strstr(first_stats, "sparse_create=1 sparse_destroy=0 sparse_va=65536 bound_bytes=65536"));
    assert(ps5_prt_unmap_to_prt((void *)(uintptr_t)start, BLOCK));
    assert(unbinds == 1 && reservations == (fragmented ? 3u : 2u) && reserved && !mapped && aperture);
    assert(ps5_prt_map((void *)(uintptr_t)start, BLOCK, &bo, PAGE));
    assert(binds == 2 && mapped);
    assert(ps5_prt_release((void *)(uintptr_t)start, BLOCK));
    assert(unbinds == 2 && reservations == (fragmented ? 4u : 3u) && reserved && !mapped);
+   ps5_prt_sparse_destroyed(BLOCK);
+   assert(!ps5_prt_map((void *)(uintptr_t)start, BLOCK, &bo, 1));
+   assert(failure_lines == 1);
+   assert(strstr(last_failure, "va=0x0000001000000000 len=0x10000"));
+   assert(strstr(last_failure, "physical=0x0000000000100001 prot=0xf3 rc=0xffffffff"));
    puts("PRT aperture lazy init, bind, unbind, rebind and release PASS");
    return 0;
 }
