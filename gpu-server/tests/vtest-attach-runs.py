@@ -24,7 +24,7 @@ wire = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wire)
 GET_PARAM, SUBMIT_CMD, CREATE, UNREF_GLOBAL, ATTACH_RUNS, GET_STATUS = 15, 6, 0x102, wire.RES_UNREF, 0x10A, 0x109
 PARAM_ATTACH_RUNS = 0x10A1
-RAM = 64 << 20
+RAM = 1 << 30  # sparse guest RAM: enough separation for 64 MiB of isolated 4 KiB runs
 CCMD_TRANSFER3D, CCMD_COPY_TRANSFER3D = 43, 45
 TO_HOST, FROM_HOST = 1, 2
 
@@ -151,6 +151,27 @@ def run(exe):
                 pos += n
             check('scattered resource round-trips through 3 borrowed windows', ok)
 
+            # A resource with 16384 isolated 4 KiB pages (64 MiB of backing)
+            # crosses the old 8192-segment limit and needs 256 RAMMAP calls.
+            large, pages = 106, (64 << 20) // 4096
+            check('64 MiB fragmented buffer created',
+                  status(a, CREATE, [large, 0, 64, 16, 64 << 20, 1, 1, 1, 0, 0, 0]) == 0)
+            for start in range(0, pages, 128):
+                chunk = [(0x1000000 + i * 0x8000, 4096)
+                         for i in range(start, min(start + 128, pages))]
+                rc = status(a, ATTACH_RUNS,
+                            [large, pages, start, len(chunk)] + run_words(chunk))
+                if rc:
+                    break
+            check('64 MiB fragmented ATTACH_RUNS completes', rc == 0)
+            if rc == 0:
+                put(0x1000000, b'\x31')
+                put(0x1000000 + (pages - 1) * 0x8000, b'\x62')
+                a.send(UNREF_GLOBAL, [large])
+                check('fragmented resource guest pages survive UNREF',
+                      get(0x1000000, 1) == b'\x31' and
+                      get(0x1000000 + (pages - 1) * 0x8000, 1) == b'\x62')
+
             # The core's COPY_TRANSFER3D: GL texture <-> separate staging buffer
             # whose backing is guest RAM.
             tex, stg = 103, 104
@@ -186,6 +207,13 @@ def run(exe):
             maps = mappings_of(server.pid, 'guest-ram')
             check('swapped total/start words (the g37 bug) refused EINVAL',
                   status(a, ATTACH_RUNS, [rid3, 0, 1, 1] + run_words([(0x400000, 0x1000)])) == errno.EINVAL)
+            check('more than 1 GiB / 4 KiB runs refused before allocation',
+                  status(a, ATTACH_RUNS, [rid3, (1 << 30) // 4096 + 1, 0, 1] +
+                         run_words([(0x400000, 0x1000)])) == errno.EINVAL)
+            check('malformed run count exceeds backing pages',
+                  status(a, ATTACH_RUNS, [rid3, 2, 0, 2] +
+                         run_words([(0x400000, 1), (0x500000, 1)])) == errno.E2BIG)
+
             check('run beyond guest RAM refused EINVAL',
                   status(a, ATTACH_RUNS, [rid3, 1, 0, 1] + run_words([(RAM - 0x800, 0x1000)])) == errno.EINVAL)
             check('unknown resource refused ENOENT',

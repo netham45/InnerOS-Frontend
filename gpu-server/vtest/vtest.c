@@ -863,7 +863,7 @@ static struct gpud_virgl_resource *virgl_inplace_head;
 static size_t virgl_inplace_partial_bytes;
 static unsigned virgl_rammap_inflight; /* admitted provider calls; HALT must drain them */
 static unsigned virgl_decodes_inflight; /* includes producer fence spans while the registry is lent */
-#define VIRGL_INPLACE_MAX_RUNS 32768u /* equal core GPU_BACKING_MAX and PS5WL_RAMMAP_MAX_RUNS */
+#define VIRGL_INPLACE_MAX_RUNS (VIRGL_BACKING_RESOURCE_MAX / 4096u) /* one descriptor per 4 KiB guest page */
 #define VIRGL_INPLACE_PARTIAL_MAX (16u * 1024u * 1024u)
 #endif
 static size_t virgl_backing_bytes;
@@ -3746,6 +3746,9 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
         }
     }
     if (!rc) res->inplace_received += rq.count;
+    if (!rc && res->inplace_received == res->inplace_total &&
+        res->inplace_total > (res->inplace_bytes + 4095u) / 4096u)
+        rc = E2BIG; /* malformed count: more runs than guest pages in the backing */
     if (!rc && res->inplace_received == res->inplace_total) {
         void **addresses = calloc(res->inplace_total, sizeof(*addresses));
         struct iovec *iov = calloc(res->inplace_total, sizeof(*iov));
