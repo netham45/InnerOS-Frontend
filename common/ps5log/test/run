@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build and exercise the host logger inside the pinned build environment."""
+import base64
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,33 @@ if os.environ.get("PS5WL_BUILD_ENV") != "1":
     os.execv(str(ROOT / "env/run"), [str(ROOT / "env/run"), str(Path(__file__).resolve())])
 
 BUILD = ROOT / "build/host/ps5log-test"
+
+
+def wire_records(text, layer):
+    """Records of one layer from packed pfb lines: seven ULEB128 words per row."""
+    rows = []
+    for m in re.finditer(rf"\bpfb {layer} w=(\d+) n=(\d+) abs ([A-Za-z0-9+/=]+)", text):
+        data = base64.b64decode(m[3], validate=True)
+        pos = 0
+
+        def varint():
+            nonlocal pos
+            value = shift = 0
+            while True:
+                byte = data[pos]
+                pos += 1
+                value |= (byte & 0x7F) << shift
+                if byte < 128:
+                    return value
+                shift += 7
+
+        for _ in range(int(m[2])):
+            t, d, kind, tid, a, b, c = (varint() for _ in range(7))
+            rows.append(dict(window=int(m[1]), t=t, d=d, kind=kind, tid=tid, a=a, b=b, c=c))
+        assert pos == len(data), "trailing packed bytes"
+    return rows
+
+
 BUILD.mkdir(parents=True, exist_ok=True)
 subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
     "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-Icommon/ps5log",
@@ -181,7 +209,8 @@ with (BUILD / "pf-hcpu.log").open("w") as capture:
     subprocess.run([str(BUILD / "pf-footprint"), "--hcpu"],
                    stdout=capture, check=True, timeout=10)
 hcpu = (BUILD / "pf-hcpu.log").read_text()
-assert re.search(r"\bpf comp 5360 w=\d+ t=\d+ d=\d+", hcpu), "hcpu-only CPU samples missing"
+assert any(row["kind"] == 5360 and row["t"] and row["tid"] for row in wire_records(hcpu, "comp")), \
+    "hcpu-only CPU samples missing"
 assert re.search(r"\bpf comp win w=\d+ .*stream=1", hcpu), "hcpu-only window header missing"
 # One HCPU sample set per second, through the real PF printer and between
 # windows (the 500 ms test period is shorter than the set period).
@@ -189,18 +218,28 @@ with (BUILD / "pf-hcpu-sampler.log").open("w") as capture:
     subprocess.run([str(BUILD / "pf-footprint"), "--hcpu-sampler"],
                    stdout=capture, check=True, timeout=15)
 sampler = (BUILD / "pf-hcpu-sampler.log").read_text()
-status = [int(m[1]) for m in re.finditer(r"\bpf comp 5120 w=\d+ t=(\d+) ", sampler)]
+records = wire_records(sampler, "comp")
+status = [row["t"] for row in records if row["kind"] == 5120]
 assert len(status) >= 4, f"expected >=4 one-second HCPU sets, got {len(status)}"
 gaps = [b - a for a, b in zip(status, status[1:])]
 assert all(900_000_000 <= gap <= 1_100_000_000 for gap in gaps), gaps
 for kind, what in ((5121, "NAME"), (5122, "TICKS"), (5123, "PACK"), (5125, "WIDE"),
                    (5129, "PROCESS_NAME"), (5130, "PROCESS")):
-    assert len(re.findall(rf"\bpf comp {kind} w=", sampler)) >= len(status) - 1, f"HCPU_{what} missing"
+    assert sum(row["kind"] == kind for row in records) >= len(status) - 1, f"HCPU_{what} missing"
 subprocess.run([str(BUILD / "pf-footprint"), "--isolation"], check=True)
 with (BUILD / "pf-stream.log").open("w") as capture:
     subprocess.run([str(BUILD / "pf-footprint"), "--stream"],
                    stdout=capture, check=True, timeout=10)
 stream = (BUILD / "pf-stream.log").read_text()
-assert re.search(r"\bpf gpud 4096 w=\d+ t=\d+ d=\d+", stream), "PF TCP records missing"
+streamed = wire_records(stream, "gpud")
+assert any(row["kind"] == 4096 and row["d"] == 1000 and (row["a"], row["b"], row["c"]) == (1, 2, 3)
+           for row in streamed), "PF TCP records missing"
+headers = {int(m[1]): int(m[2]) for m in re.finditer(r"\bpf gpud win w=(\d+) .*?\brecs=(\d+)", stream)}
+assert headers, "PF TCP window header missing"
 assert re.search(r"\bpf gpud win w=\d+ .*stream=1", stream), "PF TCP window header missing"
+# The header's count is what the packed lines actually delivered, per window.
+for window, recs in headers.items():
+    assert recs == sum(row["window"] == window for row in streamed), (window, recs)
+# Packing carries many records per line (the line ring is only 256 lines deep).
+assert len(streamed) > 3 * len(re.findall(r"\bpfb gpud w=", stream)), "PF lines are not packed"
 print("PASS: PF fixed footprint, source isolation, disconnected drops, streamed TCP records")

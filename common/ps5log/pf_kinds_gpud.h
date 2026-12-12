@@ -38,3 +38,7 @@ PF_KIND(GPUD_VIRGL_RETIRED,    0x1022, "a=VirGL ctx; b=actual vtest fence ID; c=
 PF_KIND(GPUD_VTEST_RESOURCE,   0x1023, "a=req; b=resource ID; c=blob ID for create, retirement nonce for retire, otherwise 0")
 PF_KIND(GPUD_VTEST_SCANOUT,    0x1024, "a=req; b=resource ID or 0; c=scanout handle")
 PF_KIND(GPUD_VTEST_BLOB_SCANOUT, 0x1025, "a=req; b=Venus blob resource ID; c=scanout handle or refusal status")
+/* One per occupied (class, connection) bucket per window. a=(lock class<<32)|connection,
+ * b=sum_wait_ns, c=sum_hold_ns, t=first acquisition in window, tid=count. Includes the
+ * individually retained rows (wait >=200 us or hold >=1 ms). */
+PF_KIND(GPUD_LOCK_SUMMARY,     0x1026, "a=(lock class<<32)|connection; b=sum_wait_ns; c=sum_hold_ns; tid=acquisitions; includes retained long rows")

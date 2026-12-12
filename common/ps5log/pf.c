@@ -197,7 +197,7 @@ static void sleep_ns(uint64_t ns)
 
 struct pf_aggregate { _Atomic uint64_t key, count, first, wait, hold; };
 static struct pf_aggregate lock_sums[PF_AGG_BUCKETS], cmd_sums[PF_AGG_BUCKETS],
-                           nested_sums[PF_AGG_BUCKETS];
+                           nested_sums[PF_AGG_BUCKETS], gpud_lock_sums[PF_AGG_BUCKETS];
 static _Atomic unsigned active_writers;
 extern void *ps5wl_vulkan_symbol(const char *name) __attribute__((weak));
 
@@ -249,12 +249,20 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
         (!begin || (t0 - begin >= width && t1 - begin >= width)))
         goto done;
     if (stream == &streams[PF_GPUD] &&
-        (kind == 0x1115 || kind == 0x111a || kind == 0x1107)) {
+        (kind == 0x1115 || kind == 0x111a || kind == 0x1107 || kind == 0x1005)) {
         const uint64_t duration = t1 >= t0 ? t1 - t0 : 0;
         if (kind == 0x1115) {
             const uint64_t wait = c < duration ? c : duration;
             if (aggregate(lock_sums, (a << 32) | (uint32_t)b, t0, wait,
                           duration - wait) && wait < 200000)
+                goto done;
+        } else if (kind == 0x1005) {
+            /* c is the absolute acquire time; contended or long-held locks stay
+             * individual rows, the rest fold into GPUD_LOCK_SUMMARY per class. */
+            const uint64_t acquired = c < t0 ? t0 : c > t0 + duration ? t0 + duration : c;
+            const uint64_t wait = acquired - t0;
+            if (aggregate(gpud_lock_sums, b, t0, wait, duration - wait) &&
+                wait < 200000 && duration - wait < 1000000)
                 goto done;
         } else if (duration < 100000 &&
                    aggregate(kind == 0x1107 ? nested_sums : cmd_sums,
@@ -302,14 +310,84 @@ void ps5pf_rec_comp(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
         (atomic_load_explicit(&sources, memory_order_relaxed) & source))
         append(&streams[PF_COMP], kind, tid, t0, t1, a, b, c);
 }
-static int print_record(unsigned layer, uint64_t w, const struct pf_record *r)
+/* Frontend rows travel as packed "pfb" lines (the core's wire format): seven
+ * ULEB128 words per record (absolute t, duration, kind, tid, a, b, c) in base64,
+ * decoded by pf_analyze.py. The shared TCP log ring holds 256 lines, so one
+ * record per line capped a whole window at ~250 rows; a line now carries tens.
+ * Only the printer thread touches the pack, so it needs no atomics. */
+#define PF_PACK_ROWS 40u
+#define PF_PACK_RAW 600u
+#define PF_PACK_ROW_MAX 70u
+#define PF_PACK_AGE_NS (4 * NS_PER_MS)
+struct pf_pack {
+    uint8_t raw[PF_PACK_RAW];
+    uint32_t kind[PF_PACK_ROWS];
+    unsigned n, bytes;
+    uint64_t w, first_ns;
+};
+static struct pf_pack packs[PF_LAYERS];
+
+static unsigned put_varint(uint8_t *out, uint64_t v)
 {
-    return ps5log_pf("pf %s %u w=%" PRIu64 " t=%" PRIu64 " d=%" PRIu64
-                     " tid=%" PRIu32 " a=%" PRIu64 " b=%" PRIu64 " c=%" PRIu64,
-                     layers[layer], r->kind, w, r->t0, r->t1 - r->t0,
-                     r->tid, r->a, r->b, r->c);
+    unsigned n = 0;
+    while (v >= 0x80) {
+        out[n++] = (uint8_t)(v | 0x80);
+        v >>= 7;
+    }
+    out[n++] = (uint8_t)v;
+    return n;
 }
-static void drain(unsigned layer, uint64_t w)
+static unsigned base64(char *out, const uint8_t *in, unsigned n)
+{
+    static const char digits[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned o = 0;
+    for (unsigned i = 0; i < n; i += 3) {
+        const uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) |
+                           (i + 2 < n ? in[i + 2] : 0);
+        out[o++] = digits[v >> 18];
+        out[o++] = digits[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? digits[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? digits[v & 63] : '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+static void pack_flush(unsigned layer)
+{
+    struct pf_pack *pack = &packs[layer];
+    struct pf_stream *stream = &streams[layer];
+    char text[(PF_PACK_RAW + 2) / 3 * 4 + 1];
+    if (!pack->n)
+        return;
+    base64(text, pack->raw, pack->bytes);
+    if (ps5log_pf("pfb %s w=%" PRIu64 " n=%u abs %s", layers[layer], pack->w, pack->n, text))
+        stream->sent += pack->n;
+    else
+        for (unsigned i = 0; i < pack->n; ++i)
+            drop_record(stream, pack->kind[i]);
+    pack->n = pack->bytes = 0;
+}
+static void pack_row(unsigned layer, uint64_t w, const struct pf_record *r)
+{
+    struct pf_pack *pack = &packs[layer];
+    if (pack->n && (pack->w != w || pack->n == PF_PACK_ROWS ||
+                    pack->bytes + PF_PACK_ROW_MAX > PF_PACK_RAW))
+        pack_flush(layer);
+    uint8_t *out = pack->raw + pack->bytes;
+    const uint64_t words[7] = { r->t0, r->t1 - r->t0, r->kind, r->tid, r->a, r->b, r->c };
+    for (unsigned i = 0; i < 7; ++i)
+        out += put_varint(out, words[i]);
+    pack->bytes = (unsigned)(out - pack->raw);
+    if (!pack->n) {
+        pack->w = w;
+        pack->first_ns = mono_now();
+    }
+    pack->kind[pack->n++] = r->kind;
+}
+/* Packs are shipped when full, when they have waited PF_PACK_AGE_NS, or when
+ * `final` closes the window; the window header's record count follows `sent`. */
+static void drain(unsigned layer, uint64_t w, int final)
 {
     struct pf_stream *stream = &streams[layer];
     uint64_t tail = atomic_load_explicit(&stream->tail, memory_order_relaxed);
@@ -318,18 +396,17 @@ static void drain(unsigned layer, uint64_t w)
         if (atomic_load_explicit(&slot->published, memory_order_acquire) != tail + 1)
             break;
         const struct pf_record row = slot->record;
-        if (print_record(layer, w, &row))
-            ++stream->sent;
-        else
-            drop_record(stream, row.kind);
+        pack_row(layer, w, &row);
         atomic_store_explicit(&stream->tail, ++tail, memory_order_release);
     }
+    if (packs[layer].n && (final || mono_now() - packs[layer].first_ns >= PF_PACK_AGE_NS))
+        pack_flush(layer);
 }
 static void drain_aggregates(uint64_t w)
 {
-    struct pf_stream *stream = &streams[PF_GPUD];
-    struct pf_aggregate *tables[] = { lock_sums, cmd_sums, nested_sums };
-    for (unsigned which = 0; which < 3; ++which)
+    struct pf_aggregate *tables[] = { lock_sums, cmd_sums, nested_sums, gpud_lock_sums };
+    static const uint32_t summary_kinds[] = { 0x1118, 0x1119, 0x111b, 0x1026 };
+    for (unsigned which = 0; which < 4; ++which)
         for (unsigned i = 0; i < PF_AGG_BUCKETS; ++i) {
             struct pf_aggregate *entry = &tables[which][i];
             const uint64_t key = atomic_exchange_explicit(&entry->key, 0, memory_order_relaxed);
@@ -341,16 +418,14 @@ static void drain_aggregates(uint64_t w)
             const uint64_t hold = atomic_exchange_explicit(&entry->hold, 0, memory_order_relaxed);
             if (!count)
                 continue;
+            const int locks = which == 0 || which == 3;
             const struct pf_record row = {
-                first, first, which == 0 ? 0x1118 : which == 1 ? 0x1119 : 0x111b,
-                which == 0 ? (uint32_t)count : 0, key - 1,
-                which == 0 ? wait : count, hold,
+                first, first, summary_kinds[which], locks ? (uint32_t)count : 0, key - 1,
+                locks ? wait : count, hold,
             };
-            if (print_record(PF_GPUD, w, &row))
-                ++stream->sent;
-            else
-                drop_record(stream, row.kind);
+            pack_row(PF_GPUD, w, &row);
         }
+    pack_flush(PF_GPUD);
 }
 static void print_window(unsigned layer, uint64_t w, uint64_t t0, uint64_t t1,
                          uint64_t tsc0, uint64_t skipped, struct pf_clock_pair clock)
@@ -403,7 +478,7 @@ static void *worker(void *unused)
             /* HCPU sets arrive between windows; they print as part of the
              * next window so its header's record count stays exact. */
             if (hcpu)
-                drain(PF_COMP, w);
+                drain(PF_COMP, w, 1);
             const uint64_t slice = hcpu ? 20 * NS_PER_MS : 100 * NS_PER_MS;
             sleep_ns(remaining < slice ? remaining : slice);
         }
@@ -419,7 +494,7 @@ static void *worker(void *unused)
             ps5pf_thread_cpu_tick("pf-printer");
             for (unsigned layer = 0; layer < PF_LAYERS; ++layer)
                 if (mask & (1u << layer))
-                    drain(layer, w);
+                    drain(layer, w, 0);
             sleep_ns(NS_PER_MS);
         }
         ps5pf_thread_cpu_tick("pf-printer");
@@ -435,12 +510,12 @@ static void *worker(void *unused)
         while (atomic_load_explicit(&active_writers, memory_order_seq_cst)) {
             for (unsigned layer = 0; layer < PF_LAYERS; ++layer)
                 if (mask & (1u << layer))
-                    drain(layer, w);
+                    drain(layer, w, 0);
             sleep_ns(NS_PER_MS);
         }
         for (unsigned layer = 0; layer < PF_LAYERS; ++layer)
             if (mask & (1u << layer))
-                drain(layer, w);
+                drain(layer, w, 1);
         if (mask & (1u << PF_GPUD))
             drain_aggregates(w);
         clock = (struct pf_clock_pair){ mono_now(), tick() };

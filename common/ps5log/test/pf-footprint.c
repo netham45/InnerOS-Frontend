@@ -26,7 +26,8 @@ _Static_assert(sizeof(streams) / sizeof(streams[0]) == 2 &&
                "per-kind drop counters must cover every frontend record kind");
 _Static_assert(sizeof(streams) <= 2 * (256 * 56 + 0x1500 * 4 + sizeof(uint64_t) * 2 + sizeof(uint32_t) + 8),
                "PF streams grew beyond the fixed ring and drop counters");
-_Static_assert(sizeof(lock_sums) + sizeof(cmd_sums) + sizeof(nested_sums) == 3 * 256 * 40,
+_Static_assert(sizeof(lock_sums) + sizeof(cmd_sums) + sizeof(nested_sums) +
+               sizeof(gpud_lock_sums) == 4 * 256 * 40,
                "PF aggregate tables must stay bounded");
 _Static_assert(sizeof(ring) + sizeof(lengths) == 256 * 1024 + 256 * sizeof(size_t),
                "TCP logger must not retain a full profiling window");
@@ -112,7 +113,7 @@ int main(int argc, char **argv)
         for (unsigned i = 0; i <= PF_RING_SIZE; ++i)
             append(&streams[PF_GPUD], 0x1000, 7, 1001, 1002, 1, 2, 3);
         atomic_store(&window_begin_ns, 0);
-        drain(PF_GPUD, 1);
+        drain(PF_GPUD, 1, 1);
         if (atomic_load(&streams[PF_GPUD].drop[0x1000]) != PF_RING_SIZE + 1 ||
             atomic_load(&streams[PF_GPUD].tail) != PF_RING_SIZE ||
             streams[PF_GPUD].sent != 0)

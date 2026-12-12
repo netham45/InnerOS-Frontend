@@ -293,7 +293,7 @@ void ps5log(const char *fmt, ...) {
 /* Profiling is never allowed to turn a slow TCP subscriber into a large
  * native backlog. Reserve a few slots for the window's clock/drop metadata. */
 int ps5log_pf(const char *fmt, ...) {
-    char message[256];
+    char message[960]; /* one packed "pfb" line: fits LINE_BYTES with the prefix */
     va_list args;
     va_start(args, fmt);
     int n = vsnprintf(message, sizeof(message), fmt, args);

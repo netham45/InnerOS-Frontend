@@ -21,8 +21,9 @@ int ps5log_wait_client(unsigned timeout_ms);
  * ring entries. Before-init calls retain backlog under the default "ps5wl".
  */
 void ps5log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-/* One bounded PF record: returns zero instead of buffering when the PC is
- * absent or any TCP subscriber has fallen behind. Metadata uses ps5log(). */
+/* One bounded PF line (a record or a packed "pfb" batch, up to 959 bytes):
+ * returns zero instead of buffering when the PC is absent or any TCP subscriber
+ * has fallen behind. Metadata uses ps5log(). */
 int ps5log_pf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Keep the process alive for ms, allowing late clients to pull its backlog. */
 void ps5log_flush_wait(int ms);
