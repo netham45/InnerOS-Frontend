@@ -4,7 +4,7 @@ Never wait for GPU completion on the compositor thread.
 
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -4373,8 +4373,55 @@
+@@ -4373,8 +4373,57 @@
  static int (*venus_wait_producer)(int fd);
 +static void (*venus_release_producer)(void);
 +static _Thread_local bool venus_read_lease;
@@ -51,6 +51,8 @@ Never wait for GPU completion on the compositor thread.
 +   if (!venus_read_lease)
 +      return;
 +   glFlush();
++   VKR_PF_END(VIRGL_VENUS_READ_LEASE, venus_lease_start,
++              0, venus_lease_bytes, 0);
 +   venus_read_lease = false;
 +   venus_lease_bytes = 0;
 +   if (venus_release_producer)

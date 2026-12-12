@@ -3333,6 +3333,16 @@ static bool venus_lease_open(void)
     return venus_read_producer_count != 0;
 }
 
+/* Admission naps lend virgl_lock (when this thread may lend it) so a producer
+ * blocked in a long guest-dependent wait never stalls other GL clients. */
+static void venus_alias_nap(void)
+{
+    const int lent = virgl_blocking_release(NULL);
+    const struct timespec nap = {0, 500000};
+    nanosleep(&nap, NULL);
+    if (lent) virgl_blocking_reacquire(NULL);
+}
+
 static void venus_alias_gate_release(void)
 {
     for (unsigned i = 0; i < venus_read_producer_count; i++)
@@ -3367,7 +3377,9 @@ static int virgl_venus_wait_producer(int fd)
         if (j != venus_read_producer_count) continue;
         if (venus_read_producer_count == MAX_CLIENTS) { rc = -E2BIG; break; }
         struct vkr_context *context = NULL;
+        vkr_alias_set_nap_hook(venus_alias_nap);
         rc = vkr_renderer_alias_begin(owners[i], &context);
+        vkr_alias_set_nap_hook(NULL);
         if (!rc)
             venus_read_producers[venus_read_producer_count++] =
                 (typeof(venus_read_producers[0])){owners[i], context};
