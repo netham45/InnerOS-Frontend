@@ -40,6 +40,8 @@ static void key_fill(uint8_t *key, uint8_t v) { memset(key, v, BLAKE3_KEY_LEN); 
 static atomic_int cached;
 static atomic_int compiles;
 static atomic_int waiters_seen;
+static atomic_int fail_first;
+static int dev1, dev2;
 
 static int
 create_pipeline(void *arg)
@@ -49,7 +51,7 @@ create_pipeline(void *arg)
    struct radv_pipeline_inflight inflight = {0};
    (void)arg;
    if (!atomic_load(&cached)) {
-      if (radv_pipeline_inflight_begin(&inflight, key)) {
+      if (radv_pipeline_inflight_begin(&inflight, &dev1, key)) {
          atomic_fetch_add(&waiters_seen, 1);
          if (atomic_load(&cached)) {
             radv_pipeline_inflight_end(&inflight);
@@ -58,20 +60,27 @@ create_pipeline(void *arg)
       }
       atomic_fetch_add(&compiles, 1);
       usleep(30000);
-      atomic_store(&cached, 1);
+      /* A failed compile publishes nothing but still wakes the waiters. */
+      if (!atomic_exchange(&fail_first, 0))
+         atomic_store(&cached, 1);
       radv_pipeline_inflight_end(&inflight);
    }
    return 0;
 }
 
 static atomic_int started, done;
+struct wait_arg {
+   const void *device;
+   const uint8_t *key;
+};
 
 static int
 waiter(void *arg)
 {
+   const struct wait_arg *w = arg;
    struct radv_pipeline_inflight inflight = {0};
    atomic_store(&started, 1);
-   bool waited = radv_pipeline_inflight_begin(&inflight, arg);
+   bool waited = radv_pipeline_inflight_begin(&inflight, w->device, w->key);
    atomic_store(&done, waited ? 2 : 1);
    radv_pipeline_inflight_end(&inflight);
    return 0;
@@ -86,26 +95,31 @@ main(void)
 
    /* Alone: no wait; the same thread may register the same key again. */
    struct radv_pipeline_inflight a = {0}, b = {0};
-   CHECK(!radv_pipeline_inflight_begin(&a, k1));
+   CHECK(!radv_pipeline_inflight_begin(&a, &dev1, k1));
    CHECK(a.active);
-   CHECK(!radv_pipeline_inflight_begin(&b, k1));
+   CHECK(!radv_pipeline_inflight_begin(&b, &dev1, k1));
    radv_pipeline_inflight_end(&b);
    radv_pipeline_inflight_end(&a);
    CHECK(!a.active && !b.active);
 
-   /* Different keys never wait. */
-   CHECK(!radv_pipeline_inflight_begin(&a, k1));
+   /* Different keys, and the same key on another device, never wait. */
+   CHECK(!radv_pipeline_inflight_begin(&a, &dev1, k1));
    thrd_t t;
+   struct wait_arg other_key = {&dev1, k2}, other_device = {&dev2, k1}, same = {&dev1, k1};
    atomic_store(&started, 0);
    atomic_store(&done, 0);
-   CHECK(thrd_create(&t, waiter, k2) == thrd_success);
+   CHECK(thrd_create(&t, waiter, &other_key) == thrd_success);
+   CHECK(thrd_join(t, NULL) == thrd_success);
+   CHECK(atomic_load(&done) == 1);
+   atomic_store(&done, 0);
+   CHECK(thrd_create(&t, waiter, &other_device) == thrd_success);
    CHECK(thrd_join(t, NULL) == thrd_success);
    CHECK(atomic_load(&done) == 1);
 
-   /* The same key waits until the owner ends, then reports the wait. */
+   /* The same key and device waits until the owner ends, then reports the wait. */
    atomic_store(&started, 0);
    atomic_store(&done, 0);
-   CHECK(thrd_create(&t, waiter, k1) == thrd_success);
+   CHECK(thrd_create(&t, waiter, &same) == thrd_success);
    while (!atomic_load(&started))
       usleep(1000);
    usleep(100000);
@@ -121,6 +135,16 @@ main(void)
    for (int i = 0; i < 8; i++)
       CHECK(thrd_join(ts[i], NULL) == thrd_success);
    CHECK(atomic_load(&compiles) == 1);
+
+   /* The owner fails without publishing: the waiters wake, one retries and the rest reuse it. */
+   atomic_store(&cached, 0);
+   atomic_store(&compiles, 0);
+   atomic_store(&fail_first, 1);
+   for (int i = 0; i < 8; i++)
+      CHECK(thrd_create(&ts[i], create_pipeline, NULL) == thrd_success);
+   for (int i = 0; i < 8; i++)
+      CHECK(thrd_join(ts[i], NULL) == thrd_success);
+   CHECK(atomic_load(&compiles) == 2);
    printf("ok compiles=%%d waited=%%d\n", atomic_load(&compiles), atomic_load(&waiters_seen));
    return 0;
 }
