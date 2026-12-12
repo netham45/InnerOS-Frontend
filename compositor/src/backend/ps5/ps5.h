@@ -91,6 +91,8 @@ bool ps5_backend_render_done_pending(struct wlr_backend *);
 void ps5_backend_guest_present(struct wlr_backend *);
 /* VideoOut's real CLOCK_MONOTONIC flip-completion time, reported on dispatch. */
 void ps5_backend_set_vblank(struct wlr_backend *, void (*notify)(void *, uint64_t), void *);
+/* Frame watchdog (zc_scanout.c's 50 ms timer, dispatch thread): reports once a commit/flip that has been pending for 100 ms, with the stage and the thread it waits on. */
+bool ps5_backend_stall_report(struct wlr_backend *, uint64_t now_ns);
 struct wlr_allocator;
 struct wlr_renderer;
 struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);

@@ -90,6 +90,7 @@ void ps5_backend_guest_present(struct wlr_backend *backend) {
 	(void)backend;
 	guest_present_calls++;
 }
+bool ps5_backend_stall_report(struct wlr_backend *backend, uint64_t now_ns) { (void)backend; (void)now_ns; return false; }
 void ps5_backend_set_vblank(struct wlr_backend *backend, void (*notify)(void *, uint64_t), void *data) {
 	(void)backend;
 	vblank_notify = notify;
@@ -123,6 +124,10 @@ const void *ps5wl_gpud_scanout_window(const struct ps5wl_gpud_scanout_ticket *t,
 	return table[t->slot].window;
 }
 
+struct stall_arg { uint64_t now, limit; unsigned n; };
+static uint64_t stall_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static struct ps5_zc_scanout *zc;
+static void stall_cb(void *p) { struct stall_arg *a = p; a->n = ps5_zc_scanout_stall_report(zc, a->now, a->limit); }
 /* ---- server side ---- */
 static struct wl_display *display;
 static struct wlr_scene *scene;
@@ -573,6 +578,31 @@ int main(void) {
 		assert(retry->done_count == d0 + 1 && retry->last_done == 700);
 		assert(releases == rel0 + 1);
 		puts("done is sent when the render completes, not at the commit; an image destroyed meanwhile is released then");
+	}
+	/* 10c. the frame watchdog: a present nobody answered is reported once, with its present seq (the core's img_seq), until the frame completes; a younger one is not reported */
+	{
+		struct stall_arg a = {0};
+		unsigned d0 = retry->done_count;
+
+		present(retry, 710);
+		a.now = stall_now_ns(); a.limit = 10ull * 1000000000ull;
+		on_server(stall_cb, &a);
+		assert(a.n == 0);
+		a.now = stall_now_ns() + 1000000ull; a.limit = 0;
+		on_server(stall_cb, &a);
+		assert(a.n == 1);                                                   /* not composed yet: stage present-not-composed */
+		on_server(stall_cb, &a);
+		assert(a.n == 0);                                                   /* once per frame */
+		commit_only(); complete_render(hw_seq);
+		assert(retry->done_count == d0 + 1 && retry->last_done == 710);
+		present(retry, 711);
+		commit_only();                                                      /* composed, its render not complete: the other stage */
+		a.now = stall_now_ns() + 1000000ull;
+		on_server(stall_cb, &a);
+		assert(a.n == 1);                                                   /* a new frame is reported again */
+		complete_render(hw_seq);
+		assert(retry->last_done == 711);
+		puts("frame watchdog: an unanswered present is reported once per frame with its stage");
 	}
 	/* trace: the ring and counters describe the sequence the test just ran (the next field report). */
 	{

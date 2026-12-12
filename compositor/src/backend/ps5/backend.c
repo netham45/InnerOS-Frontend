@@ -96,6 +96,8 @@ struct ps5_backend {
  bool flip_deferred;      /* the commit's flip waits for its render */
  bool done_outstanding;   /* a render-done report for the current commit has not been handled yet */
  unsigned done_seq;       /* the commit_seq that report is for */
+ uint64_t pending_since_ns; /* when the flip/commit in flight was made (frame watchdog) */
+ bool pending_stall_reported;
  void (*vblank_notify)(void *, uint64_t);
  void *vblank_notify_data;
 #if PS5WL_PF
@@ -401,6 +403,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
   b->done_outstanding = b->render_wait != NULL; b->done_seq = output->commit_seq + 1;
   b->pending_buffer = locked;
   b->pending_index = buffer->index; b->pending = true;
+  b->pending_since_ns = mono_ns(); b->pending_stall_reported = false;
   b->commit_seq = output->commit_seq + 1;
   PDISP_BACKEND_COMMIT(b->commit_seq);
   PCOMP_EVENT(COMP_OUTPUT_COMMIT, b->commit_seq, point, buffer->index);
@@ -451,6 +454,7 @@ static bool output_commit(struct wlr_output *output, const struct wlr_output_sta
  b->pending_index = b->next;
  b->next = (b->next + 1) % BUFFER_COUNT;
  b->pending = true;
+ b->pending_since_ns = mono_ns(); b->pending_stall_reported = false;
  b->commit_seq = output->commit_seq + 1;
  b->flight_point = 0;
  flight_record(b, FLIGHT_COMMIT, mono_ns(), b->pending_index, 0, true);
@@ -553,6 +557,7 @@ static int idle_flip(void *data) {
    }
 
    b->pending = true;
+   b->pending_since_ns = mono_ns(); b->pending_stall_reported = false;
    flip_submitted(b, 1);
    /* A hardware flip is pending even without a new wlr_output commit.
     * Prevent client damage from scheduling an idle render before completion. */
@@ -855,6 +860,22 @@ bool ps5_backend_render_done_pending(struct wlr_backend *base) {
 void ps5_backend_guest_present(struct wlr_backend *base) {
  struct ps5_backend *b = wl_container_of(base, b, base);
  b->last_guest_present_ns = mono_ns();
+}
+/* A commit (or idle flip) that is still pending 100 ms after it was made is reported once.  "render" = the flip is submitted only after the commit's render completes, so the render-wait
+ * worker (blocked in vkWaitSemaphores on the commit's timeline point, 2 s bound) owns the wait; "flip" = SubmitFlip returned and the videoout-flip thread waits for the VideoOut event
+ * (sceKernelWaitEqueue, 100 ms slices) to be written to the flip pipe and handled by flip_ready on the dispatch thread. */
+bool ps5_backend_stall_report(struct wlr_backend *base, uint64_t now_ns) {
+ struct ps5_backend *b = wl_container_of(base, b, base);
+ if (!b->pending || b->pending_stall_reported || !b->pending_since_ns || now_ns < b->pending_since_ns ||
+     now_ns - b->pending_since_ns < 100000000ull) return false;
+ b->pending_stall_reported = true;
+ ps5log("frame-stall videoout commit_seq=%u flip_seq=%llu index=%u stage=%s age_ms=%llu flip_deferred=%d done_outstanding=%d done_seq=%u render_point=%llu waiting_on=%s",
+  b->commit_seq, (unsigned long long)(b->flips + 1), b->pending_index, b->flip_deferred ? "render" : "flip",
+  (unsigned long long)((now_ns - b->pending_since_ns) / 1000000ull), b->flip_deferred, b->done_outstanding, b->done_seq,
+  (unsigned long long)b->flight_point,
+  b->flip_deferred ? "render-wait worker: vkWaitSemaphores(timeline point) then render_ready()->SubmitFlip" :
+                     "videoout-flip thread: sceKernelWaitEqueue for the flip event, then flip_ready() on the dispatch thread");
+ return true;
 }
 void ps5_backend_set_vblank(struct wlr_backend *base, void (*notify)(void *, uint64_t), void *data) {
  struct ps5_backend *b = wl_container_of(base, b, base);

@@ -31,6 +31,8 @@ void ps5_zc_scanout_guest_commit(struct ps5_zc_scanout *owner,
 /* The render of the commit `commit_seq` completed (the backend submitted its flip): answer `done` for the frames it composed
  * and release images destroyed while it was in flight. Must follow every output commit that carried a buffer exactly once. */
 void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commit_seq);
+/* Frame watchdog: report (once each, with the stage and what it waits on) every present unanswered for `limit_ns`; returns how many. Runs from the owner's 50 ms timer. */
+unsigned ps5_zc_scanout_stall_report(struct ps5_zc_scanout *owner, uint64_t now_ns, uint64_t limit_ns);
 #if defined(PS5WL_ZC_TRACE) && PS5WL_ZC_TRACE
 void ps5_zc_scanout_trace_report(struct ps5_zc_scanout *owner); /* host tests */
 #endif

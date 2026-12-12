@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <drm_fourcc.h>
 #include <vulkan/vulkan.h>
 #include <wayland-server-core.h>
@@ -69,6 +70,11 @@ struct zc_clock_client {
     struct ps5_zc_scanout *owner;
 };
 
+static uint64_t zc_now_ns(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 
 struct ps5_zc_scanout {
     struct wl_display *display;
@@ -86,6 +92,7 @@ struct ps5_zc_scanout {
     unsigned imported; /* images holding a mapped, acquired buffer (bounded) */
     bool render_inflight;     /* a commit was made whose render has not been reported complete (ps5_zc_scanout_render_complete) */
     struct zc_grave *graveyard;
+    struct wl_event_source *stall_timer;
 #if PS5WL_ZC_TRACE
     struct zc_trace trace;
 #endif
@@ -118,6 +125,8 @@ struct ps5_zc_image {
     uint32_t min_commit_seq;
     bool pending, failed;
     bool composed;            /* the commit listener saw this frame's commit; done waits for its render */
+    uint64_t pending_ns;      /* CLOCK_MONOTONIC when the present arrived (frame watchdog) */
+    bool stall_reported;
     uint32_t render_seq;      /* that commit's sequence */
     struct zc_grave grave;    /* links the destroyed image while an in-flight render may sample it: no allocation can fail there */
 };
@@ -433,6 +442,8 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     image->pending_seq = seq;
     image->min_commit_seq = owner->output->commit_seq + 1;
     image->pending = true;
+    image->pending_ns = zc_now_ns();
+    image->stall_reported = false;
     image->composed = false;
     PDISP_ZC_PRESENT(pdisp_t_recv, seq, image->handle, !zc_buffer_from(image->buffer)->dumb);
     wlr_output_schedule_frame(owner->output);
@@ -624,6 +635,41 @@ static void new_output(struct wl_listener *listener, void *data) {
     ps5_backend_set_vblank(owner->backend, videoout_vblank, owner);
 }
 
+/* Per-frame stall watchdog.  The guest's flush fence id is the frame's sequence id on the core side; the core's present(seq) is this protocol's `seq` (printed as seq=, the core's frame-stall
+ * line carries it as img_seq=).  A present that has not been answered 100 ms after it arrived is reported once with the stage it sits in and the thread/primitive that stage waits on; the
+ * backend reports a VideoOut commit/flip that is pending for 100 ms the same way (ps5_backend_stall_report). */
+#define PS5_ZC_STALL_TICK_MS 50
+unsigned ps5_zc_scanout_stall_report(struct ps5_zc_scanout *owner, uint64_t now_ns, uint64_t limit_ns) {
+    unsigned n = 0;
+    struct ps5_zc_image *image;
+    wl_list_for_each(image, &owner->images, link) {
+        if (!image->pending || image->stall_reported || !image->pending_ns || now_ns < image->pending_ns ||
+                now_ns - image->pending_ns < limit_ns)
+            continue;
+        image->stall_reported = true;
+        n++;
+        ps5log("frame-stall seq=%u handle=%llx stage=%s age_ms=%llu output_commit_seq=%u min_commit_seq=%u render_seq=%u active=%d render_inflight=%d "
+               "waiting_on=%s",
+            image->pending_seq, (unsigned long long)image->handle,
+            !image->composed ? "present-not-composed" : "composed-render-not-complete",
+            (unsigned long long)((now_ns - image->pending_ns) / 1000000ull),
+            owner->output ? owner->output->commit_seq : 0, image->min_commit_seq, image->render_seq,
+            image == owner->active, owner->render_inflight,
+            !image->composed ? "a wl output frame + output commit after this present (main wl loop: output_frame/scene damage; an in-flight flip blocks the commit)"
+                             : "the render-wait worker (vkWaitSemaphores on the commit's timeline point) and render_ready on the main loop");
+    }
+    return n;
+}
+
+static int zc_stall_tick(void *data) {
+    struct ps5_zc_scanout *owner = data;
+    const uint64_t now = zc_now_ns();
+    ps5_zc_scanout_stall_report(owner, now, 100000000ull);
+    ps5_backend_stall_report(owner->backend, now);
+    if (owner->stall_timer) wl_event_source_timer_update(owner->stall_timer, PS5_ZC_STALL_TICK_MS);
+    return 0;
+}
+
 struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
         struct wlr_backend *backend, struct wlr_renderer *renderer,
         struct wlr_scene *scene) {
@@ -647,6 +693,8 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     owner->trace.timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), zc_trace_report, owner);
     if (owner->trace.timer) wl_event_source_timer_update(owner->trace.timer, 15000);
 #endif
+    owner->stall_timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), zc_stall_tick, owner);
+    if (owner->stall_timer) wl_event_source_timer_update(owner->stall_timer, PS5_ZC_STALL_TICK_MS);
     owner->global = wl_global_create(display, &ps5_zc_scanout_interface, 2,
         owner, bind_scanout);
     if (!owner->global) {
@@ -685,5 +733,6 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
 #if PS5WL_ZC_TRACE
     if (owner->trace.timer) wl_event_source_remove(owner->trace.timer);
 #endif
+    if (owner->stall_timer) wl_event_source_remove(owner->stall_timer);
     free(owner);
 }
