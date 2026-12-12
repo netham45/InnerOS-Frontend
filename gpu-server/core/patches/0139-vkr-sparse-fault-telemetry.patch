@@ -37,9 +37,7 @@ at most once per five seconds through the gpud logger.
     free(ctx->debug_name);
     free(ctx);
  }
-@@ -833,6 +836,20 @@
-    atomic_init(&ctx->alias_readers, 0);
-    atomic_init(&ctx->alias_waiters, 0);
+@@ -835,6 +838,20 @@
     atomic_init(&ctx->alias_refs, 0);
  #endif
  
@@ -58,6 +56,8 @@ at most once per five seconds through the gpud logger.
 +#endif
 +
     atomic_init(&ctx->cs_fatal_error, false);
+    ctx->lane_mode = 2;
+    if (ctx->lane_mode) {
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
 @@ -131,6 +131,17 @@
