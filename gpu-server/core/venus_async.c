@@ -68,6 +68,7 @@ static void *worker(void *arg)
         pthread_cond_broadcast(&progress);
         free(item);
     }
+    return NULL;
 }
 
 /* Called with the lock held. */
