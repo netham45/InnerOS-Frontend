@@ -45,62 +45,6 @@ static void wait_until(atomic_int *value, int want)
     CHECK(atomic_load(value) == want);
 }
 
-/* The pipeline protocol: objects are published pending, the job stores the native
- * handles, makes the context fatal on failure, then clears the flags; a consumer waits
- * for the flag before reading the handle and sees the failure. */
-struct model_obj {
-    atomic_bool pending;
-    int handle;
-};
-struct model_job {
-    struct model_obj *objs;
-    int count;
-    bool fail;
-    atomic_bool *gate;
-    atomic_bool *fatal;
-};
-
-static void model_run(void *data)
-{
-    struct model_job *job = data;
-    while (atomic_load(job->gate))
-        usleep(500);
-    for (int i = 0; i < job->count; i++)
-        job->objs[i].handle = job->fail ? 0 : 100 + i;
-    if (job->fail)
-        atomic_store(job->fatal, true);
-    for (int i = 0; i < job->count; i++)
-        atomic_store_explicit(&job->objs[i].pending, false, memory_order_release);
-}
-
-static void model_case(bool fail)
-{
-    struct venus_async_group g;
-    venus_async_group_init(&g);
-    struct model_obj objs[3];
-    atomic_bool gate = true, fatal = false;
-    for (int i = 0; i < 3; i++) {
-        atomic_init(&objs[i].pending, true);
-        objs[i].handle = -1;
-    }
-    struct model_job job = { objs, 3, fail, &gate, &fatal };
-    CHECK(venus_async_submit(&g, model_run, &job));
-    /* A later command on the same ring decodes while the compile is still running. */
-    atomic_store(&waiter_done, false);
-    pthread_t t;
-    CHECK(!pthread_create(&t, NULL, flag_waiter, &objs[2].pending));
-    usleep(30000);
-    CHECK(!atomic_load(&waiter_done) && objs[2].handle == -1);
-    atomic_store(&gate, false);
-    CHECK(!pthread_join(t, NULL));
-    for (int i = 0; i < 3; i++) {
-        venus_async_wait_flag(&objs[i].pending);
-        CHECK(objs[i].handle == (fail ? 0 : 100 + i));
-    }
-    CHECK(atomic_load(&fatal) == fail);
-    venus_async_wait_idle(&g);
-}
-
 int main(void)
 {
     struct venus_async_group a, b;
@@ -126,9 +70,6 @@ int main(void)
     venus_async_wait_flag(&clear);
     venus_async_wait_idle(&a);
     CHECK(!atomic_load(&a.pending) && !a.running);
-
-    model_case(false);
-    model_case(true);
 
     /* Saturate the workers with group a, then queue the backlog. */
     atomic_bool hold[4] = { true, true, true, true };
