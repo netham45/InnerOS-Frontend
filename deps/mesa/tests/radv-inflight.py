@@ -147,7 +147,7 @@ def main():
         c.write_text(text)
         subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Werror', '-pthread',
                         '-DHAVE_PTHREAD', '-DHAVE_THRD_CREATE', '-DHAVE_STRUCT_TIMESPEC',
-                        '-I', str(src / 'src'), '-I', str(src / 'include'), '-I', str(src / 'src/c11'),
+                        '-I', str(src / 'src'), '-I', str(src / 'include'),
                         str(c), '-o', str(exe)],
                        check=True)
         subprocess.run([str(exe)], check=True, timeout=60)
