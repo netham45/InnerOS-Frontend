@@ -55,7 +55,7 @@ int32_t sceKernelMapDirectMemory(void **address, size_t bytes, int protection, i
 {
    assert(aperture && reserved && !mapped && *address == (void *)(uintptr_t)START);
    assert(bytes == BLOCK && alignment == PAGE && protection == 0xf3 && flags == 0x10);
-   assert(physical == INT64_C(0x110000));
+   assert(physical == INT64_C(0x104000));
    reserved = false;
    mapped = true;
    ++binds;
