@@ -37,6 +37,27 @@ at most once per five seconds through the gpud logger.
     free(ctx->debug_name);
     free(ctx);
  }
+@@ -833,6 +836,20 @@
+    atomic_init(&ctx->alias_readers, 0);
+    atomic_init(&ctx->alias_waiters, 0);
+    atomic_init(&ctx->alias_refs, 0);
+ #endif
+ 
++#ifdef PS5WL_PS5
++   atomic_init(&ctx->sparse.bind_calls, 0);
++   atomic_init(&ctx->sparse.bind_entries, 0);
++   atomic_init(&ctx->sparse.fence_submitted, 0);
++   atomic_init(&ctx->sparse.fence_completed, 0);
++   atomic_init(&ctx->sparse.fence_timeouts, 0);
++   atomic_init(&ctx->sparse.last_submitted, 0);
++   atomic_init(&ctx->sparse.last_completed, 0);
++   atomic_init(&ctx->sparse.version, 0);
++   atomic_init(&ctx->sparse.reported_version, 0);
++   atomic_init(&ctx->sparse.report_ns, 0);
++   atomic_init(&ctx->sparse.loss_sources, 0);
++#endif
++
+    atomic_init(&ctx->cs_fatal_error, false);
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
 @@ -131,6 +131,17 @@
