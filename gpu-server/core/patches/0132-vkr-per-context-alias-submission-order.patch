@@ -23,7 +23,7 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#ifdef PS5WL_PS5
 +uint64_t vkr_alias_now_ns(void);
 +int vkr_alias_lock_until(mtx_t *mutex, uint64_t deadline);
-+int vkr_context_alias_writer_enter(struct vkr_context *ctx, unsigned timeout_ms);
++int vkr_context_alias_writer_enter(struct vkr_context *ctx);
 +void vkr_context_alias_writer_leave(struct vkr_context *ctx);
 +#endif
 +
@@ -39,7 +39,7 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#include <time.h>
 +#endif
  
-@@ -185,5 +189,66 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+@@ -185,5 +189,82 @@ vkr_context_submit_fence(struct vkr_context *ctx,
     return ok;
  }
  
@@ -68,26 +68,42 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +   }
 +}
 +
++/* Returns 0 with the gate held, or -EIO without it when the context is already
++ * fatal. Never times out and never marks the context lost. */
++/* Returns 0 with the gate held, or -EIO without it when the context is already
++ * fatal. Never times out and never marks the context lost. */
 +int
-+vkr_context_alias_writer_enter(struct vkr_context *ctx, unsigned timeout_ms)
++vkr_context_alias_writer_enter(struct vkr_context *ctx)
 +{
-+   const uint64_t deadline = vkr_alias_now_ns() + (uint64_t)timeout_ms * 1000000;
 +#if PS5WL_PF
 +   const uint64_t pf_start = vkr_pf_begin();
 +#endif
 +   const struct timespec nap = { .tv_nsec = 500000 };
-+   int rc;
-+   while (!(rc = vkr_alias_lock_until(&ctx->alias_mutex, deadline))) {
++   const uint64_t start = vkr_alias_now_ns();
++   uint64_t next_log = start + UINT64_C(5000000000);
++   int rc = 0;
++   for (;;) {
 +      if (vkr_context_get_fatal(ctx)) {
-+         mtx_unlock(&ctx->alias_mutex);
 +         rc = -EIO;
 +         break;
 +      }
-+      if (!atomic_load_explicit(&ctx->alias_readers, memory_order_acquire) &&
-+          !atomic_load_explicit(&ctx->alias_waiters, memory_order_acquire))
-+         break;
-+      mtx_unlock(&ctx->alias_mutex);
-+      if (vkr_alias_now_ns() >= deadline) { rc = -ETIMEDOUT; break; }
++      if (mtx_trylock(&ctx->alias_mutex) == thrd_success) {
++         if (vkr_context_get_fatal(ctx)) {
++            mtx_unlock(&ctx->alias_mutex);
++            rc = -EIO;
++            break;
++         }
++         if (!atomic_load_explicit(&ctx->alias_readers, memory_order_acquire) &&
++             !atomic_load_explicit(&ctx->alias_waiters, memory_order_acquire))
++            break;
++         mtx_unlock(&ctx->alias_mutex);
++      }
++      const uint64_t now = vkr_alias_now_ns();
++      if (now >= next_log) {
++         vkr_log("venus alias: submit gate waiting %u ms ctx %u",
++                 (unsigned)((now - start) / 1000000), ctx->ctx_id);
++         next_log += UINT64_C(5000000000);
++      }
 +      nanosleep(&nap, NULL);
 +   }
 +#if PS5WL_PF

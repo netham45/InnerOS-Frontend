@@ -99,14 +99,6 @@ at most once per five seconds through the gpud logger.
        mtx_lock(&queue->sync_thread.mutex);
  
        if (result == VK_TIMEOUT)
-@@ -431,6 +456,7 @@
-    if (args->submitCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
-       vkr_context_set_fatal(queue->context);
-       args->ret = VK_ERROR_DEVICE_LOST;
-+      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 2, "QueueSubmit(alias)", 0);
-       return;
-    }
- #endif
 @@ -439,6 +465,10 @@
                           vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence));
     VKR_QUEUE_UNLOCK(queue, VK_COMMAND_TYPE_vkQueueSubmit_EXT, args->submitCount, 0);
@@ -115,10 +107,10 @@ at most once per five seconds through the gpud logger.
 +      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 3, "QueueSubmit", 0);
 +#endif
 +#ifdef PS5WL_PS5
-    if (args->submitCount)
+    if (alias_held)
        vkr_context_alias_writer_leave(queue->context);
  #endif
-@@ -453,11 +483,28 @@
+@@ -453,8 +483,24 @@
     struct vn_device_proc_table *vk = &queue->device->proc_table;
  
     vn_replace_vkQueueBindSparse_args_handle(args);
@@ -140,12 +132,8 @@ at most once per five seconds through the gpud logger.
 +#endif
  
  #ifdef PS5WL_PS5
-    if (args->bindInfoCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
-       vkr_context_set_fatal(queue->context);
-       args->ret = VK_ERROR_DEVICE_LOST;
-+      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 4, "QueueBindSparse(alias)", 0);
-       return;
-    }
+    const bool alias_held = args->bindInfoCount &&
+      !vkr_context_alias_writer_enter(queue->context);
  #endif
 @@ -466,6 +513,10 @@
                           vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence));
@@ -155,16 +143,8 @@ at most once per five seconds through the gpud logger.
 +      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 5, "QueueBindSparse", 0);
 +#endif
 +#ifdef PS5WL_PS5
-    if (args->bindInfoCount)
+    if (alias_held)
        vkr_context_alias_writer_leave(queue->context);
- #endif
-@@ -494,6 +545,7 @@
-    if (args->submitCount && vkr_context_alias_writer_enter(queue->context, 5000)) {
-       vkr_context_set_fatal(queue->context);
-       args->ret = VK_ERROR_DEVICE_LOST;
-+      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 6, "QueueSubmit2(alias)", 0);
-       return;
-    }
  #endif
 @@ -502,6 +554,10 @@
                           vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence));
@@ -174,7 +154,7 @@ at most once per five seconds through the gpud logger.
 +      venus_sparse_lost(queue->context->ctx_id, &queue->context->sparse, 7, "QueueSubmit2", 0);
 +#endif
 +#ifdef PS5WL_PS5
-    if (args->submitCount)
+    if (alias_held)
        vkr_context_alias_writer_leave(queue->context);
  #endif
 @@ -554,6 +610,12 @@

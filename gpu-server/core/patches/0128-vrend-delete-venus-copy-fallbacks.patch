@@ -1,6 +1,7 @@
 Disable the obsolete Venus SHM upload and error-image copy paths only on PS5.
 Host builds retain the original Venus refresh, upload and clear behavior.
-A failed PS5 alias is reported as an invalid resource, never copied or cleared.
+A failed PS5 alias is skipped with a rate-limited log, never copied or cleared,
+and never puts the consumer context into error.
 
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
@@ -27,20 +28,34 @@ A failed PS5 alias is reported as an invalid resource, never copied or cleared.
 +#endif
  
  static int (*venus_wait_producer)(int fd, unsigned timeout_ms);
-@@ -12029,5 +12033,9 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
+@@ -12029,5 +12033,16 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
     if (src_res->venus_soft_failed) {
 +#ifdef PS5WL_PS5
-+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++      {
++         /* Skip this one copy; never put the consumer context in error. */
++         static unsigned copy_skips;
++         const unsigned seen = __atomic_fetch_add(&copy_skips, 1, __ATOMIC_RELAXED);
++         if (seen < 32 || (seen & 1023u) == 1023u)
++            vrend_printf("venus soft-failed source skipped in copy: ctx %u src %u (count %u)\n",
++                         ctx->ctx_id, src_handle, seen + 1);
++      }
 +#else
        if (dst_res->target == GL_TEXTURE_2D)
           vrend_venus_clear(dst_res);
 +#endif
        return;
     }
-@@ -12595,5 +12603,9 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+@@ -12595,5 +12603,16 @@ void vrend_renderer_blit(struct vrend_context *ctx,
     if (src_res->venus_soft_failed) {
 +#ifdef PS5WL_PS5
-+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++      {
++         /* Skip this one copy; never put the consumer context in error. */
++         static unsigned blit_skips;
++         const unsigned seen = __atomic_fetch_add(&blit_skips, 1, __ATOMIC_RELAXED);
++         if (seen < 32 || (seen & 1023u) == 1023u)
++            vrend_printf("venus soft-failed source skipped in blit: ctx %u src %u (count %u)\n",
++                         ctx->ctx_id, src_handle, seen + 1);
++      }
 +#else
        if (dst_res->target == GL_TEXTURE_2D)
           vrend_venus_clear(dst_res);
