@@ -31,7 +31,7 @@ static void mock_ps5log(const char *format, ...)
       if (!stats_lines)
          snprintf(first_stats, sizeof(first_stats), "%s", line);
       stats_lines++;
-   } else if (strstr(line, "PRT aperture bind range failed")) {
+   } else if (strstr(line, "PRT aperture bind range failed va=")) {
       snprintf(last_failure, sizeof(last_failure), "%s", line);
       failure_lines++;
    }
