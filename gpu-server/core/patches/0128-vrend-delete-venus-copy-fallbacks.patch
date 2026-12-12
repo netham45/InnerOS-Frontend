@@ -27,7 +27,7 @@ and never puts the consumer context into error.
  }
 +#endif
  
- static int (*venus_wait_producer)(int fd, unsigned timeout_ms);
+ static int (*venus_wait_producer)(int fd);
 @@ -12029,5 +12033,16 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
     if (src_res->venus_soft_failed) {
 +#ifdef PS5WL_PS5

@@ -3304,7 +3304,6 @@ static bool virgl_cache_capsets(void)
     return true;
 }
 
-static int idle_lock_until(pthread_mutex_t *lock, uint64_t deadline);
 #ifdef PS5WL_PS5
 /* Each sampled backing must bring its own producer through native queue
  * submission. A second view from the same context shares this GL command's
@@ -3322,15 +3321,14 @@ static void venus_alias_gate_release(void)
     venus_read_producer_count = 0;
 }
 
-static int virgl_venus_wait_producer(int fd, unsigned timeout_ms)
+static int virgl_venus_wait_producer(int fd)
 {
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) return -EBADF;
-    const uint64_t deadline = now_ms() + timeout_ms;
     uint32_t owners[MAX_CLIENTS];
     unsigned count = 0;
-    int rc = idle_lock_until(&idle_lock, deadline);
-    if (rc) return rc;
+    int rc = pthread_mutex_lock(&idle_lock);
+    if (rc) return -rc;
     for (struct owned *o = *idle_bucket(st.st_dev, st.st_ino); o; o = o->indexed_next) {
         if (o->dev != st.st_dev || o->ino != st.st_ino || !o->client->ctx ||
             o->client->virgl_ctx)
@@ -3350,10 +3348,7 @@ static int virgl_venus_wait_producer(int fd, unsigned timeout_ms)
         if (j != venus_read_producer_count) continue;
         if (venus_read_producer_count == MAX_CLIENTS) { rc = -E2BIG; break; }
         struct vkr_context *context = NULL;
-        const uint64_t now = now_ms();
-        rc = now < deadline ?
-            vkr_renderer_alias_begin(owners[i], (unsigned)(deadline - now), &context) :
-            -ETIMEDOUT;
+        rc = vkr_renderer_alias_begin(owners[i], &context);
         if (!rc)
             venus_read_producers[venus_read_producer_count++] =
                 (typeof(venus_read_producers[0])){owners[i], context};

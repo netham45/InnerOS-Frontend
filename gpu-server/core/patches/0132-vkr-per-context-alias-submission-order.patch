@@ -17,12 +17,13 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#endif
  
     struct {
-@@ -129,4 +135,11 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+@@ -129,4 +135,12 @@ vkr_context_submit_fence(struct vkr_context *ctx,
                           uint64_t fence_id);
  
 +#ifdef PS5WL_PS5
 +uint64_t vkr_alias_now_ns(void);
-+int vkr_alias_lock_until(mtx_t *mutex, uint64_t deadline);
++void vkr_alias_wait_log(struct vkr_context *ctx, uint64_t start, uint64_t *next_log);
++int vkr_alias_lock(struct vkr_context *ctx, mtx_t *mutex, uint64_t start, uint64_t *next_log);
 +int vkr_context_alias_writer_enter(struct vkr_context *ctx);
 +void vkr_context_alias_writer_leave(struct vkr_context *ctx);
 +#endif
@@ -39,7 +40,7 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#include <time.h>
 +#endif
  
-@@ -185,5 +189,82 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+@@ -185,5 +189,94 @@ vkr_context_submit_fence(struct vkr_context *ctx,
     return ok;
  }
  
@@ -52,18 +53,30 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +   return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
 +}
 +
++/* Rate-limited (every 5 s) notice that producer admission is still waiting. */
++void
++vkr_alias_wait_log(struct vkr_context *ctx, uint64_t start, uint64_t *next_log)
++{
++   const uint64_t now = vkr_alias_now_ns();
++   if (now < *next_log)
++      return;
++   vkr_log("gpud Venus producer admission waiting %u ms owner=%u",
++           (unsigned)((now - start) / 1000000), ctx->ctx_id);
++   *next_log += UINT64_C(5000000000);
++}
++
++/* No deadline: only a context that is already fatal ends the wait. */
 +int
-+vkr_alias_lock_until(mtx_t *mutex, uint64_t deadline)
++vkr_alias_lock(struct vkr_context *ctx, mtx_t *mutex, uint64_t start, uint64_t *next_log)
 +{
 +   const struct timespec nap = { .tv_nsec = 500000 };
 +   for (;;) {
 +      const int rc = mtx_trylock(mutex);
 +      if (rc == thrd_success)
 +         return 0;
-+      if (rc != thrd_busy)
++      if (rc != thrd_busy || vkr_context_get_fatal(ctx))
 +         return -EIO;
-+      if (vkr_alias_now_ns() >= deadline)
-+         return -ETIMEDOUT;
++      vkr_alias_wait_log(ctx, start, next_log);
 +      nanosleep(&nap, NULL);
 +   }
 +}
@@ -163,7 +176,7 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#ifdef PS5WL_PS5
 +struct vkr_context;
 +/* On success out is pinned until alias_end. No GPU-completion waits. */
-+int vkr_renderer_alias_begin(uint32_t ctx_id, unsigned timeout_ms, struct vkr_context **out);
++int vkr_renderer_alias_begin(uint32_t ctx_id, struct vkr_context **out);
 +void vkr_renderer_alias_end(struct vkr_context *ctx);
 +#endif
 +
@@ -181,25 +194,18 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +#include <time.h>
 +#endif
  #include "gpud_direct.h"
-@@ -175,5 +180,113 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
+@@ -175,5 +180,108 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
     return ctx;
  }
  
 +#ifdef PS5WL_PS5
 +int
-+vkr_renderer_alias_begin(uint32_t ctx_id, unsigned timeout_ms, struct vkr_context **out)
++vkr_renderer_alias_begin(uint32_t ctx_id, struct vkr_context **out)
 +{
 +   *out = NULL;
-+   const uint64_t deadline = vkr_alias_now_ns() + (uint64_t)timeout_ms * 1000000;
-+   const struct timespec lock_nap = { .tv_nsec = 500000 };
-+   int rc;
-+   for (;;) {
-+      rc = pthread_mutex_trylock(&context_registry);
-+      if (!rc) break;
-+      if (rc != EBUSY) return -rc;
-+      if (vkr_alias_now_ns() >= deadline) return -ETIMEDOUT;
-+      nanosleep(&lock_nap, NULL);
-+   }
++   int rc = pthread_mutex_lock(&context_registry);
++   if (rc)
++      return -rc;
 +   struct vkr_context *ctx = vkr_renderer_lookup_context_locked(ctx_id);
 +   if (ctx)
 +      atomic_fetch_add_explicit(&ctx->alias_refs, 1, memory_order_acquire);
@@ -212,7 +218,9 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +   unsigned count = 0;
 +   if (vkr_context_get_fatal(ctx)) { rc = -EIO; goto fail; }
 +
-+   rc = vkr_alias_lock_until(&ctx->ring_mutex, deadline);
++   const uint64_t wait_start = vkr_alias_now_ns();
++   uint64_t next_log = wait_start + UINT64_C(5000000000);
++   rc = vkr_alias_lock(ctx, &ctx->ring_mutex, wait_start, &next_log);
 +   if (rc)
 +      goto fail;
 +   /* Snapshot producer positions while holding the list mutex, but never
@@ -247,10 +255,10 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +         if (!found || vkr_context_get_fatal(ctx)) { rc = -EIO; goto unlock_rings; }
 +         if (ready)
 +            break;
-+         if (vkr_alias_now_ns() >= deadline) { rc = -ETIMEDOUT; goto unlock_rings; }
++         vkr_alias_wait_log(ctx, wait_start, &next_log);
 +         mtx_unlock(&ctx->ring_mutex);
 +         nanosleep(&nap, NULL);
-+         rc = vkr_alias_lock_until(&ctx->ring_mutex, deadline);
++         rc = vkr_alias_lock(ctx, &ctx->ring_mutex, wait_start, &next_log);
 +         if (rc)
 +            goto fail;
 +      }
@@ -263,7 +271,7 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +   /* Native writer admission and VkQueueSubmit run under this mutex. A
 +    * submit that acquired it first has already reached the AGC queue before
 +    * this reader is admitted; later submits wait only for this context. */
-+   rc = vkr_alias_lock_until(&ctx->alias_mutex, deadline);
++   rc = vkr_alias_lock(ctx, &ctx->alias_mutex, wait_start, &next_log);
 +   if (rc) {
 +      atomic_fetch_sub_explicit(&ctx->alias_waiters, 1, memory_order_release);
 +      goto fail;

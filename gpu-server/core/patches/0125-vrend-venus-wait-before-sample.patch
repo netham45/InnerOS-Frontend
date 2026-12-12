@@ -9,8 +9,8 @@ read if its owner is gone, the wait hook is absent, or the fence does not retire
  
 -/* VTest waits the Venus producer's submitted fence prefix before import.
 - * Only verified native aliases may be sampled; never upload pixels. */
-+static int (*venus_wait_producer)(int fd, unsigned timeout_ms);
-+void vrend_renderer_set_venus_wait(int (*wait)(int fd, unsigned timeout_ms))
++static int (*venus_wait_producer)(int fd);
++void vrend_renderer_set_venus_wait(int (*wait)(int fd))
 +{
 +   venus_wait_producer = wait;
 +}
@@ -22,7 +22,7 @@ read if its owner is gone, the wait hook is absent, or the fence does not retire
     if (venus_submit_epoch && gr->venus_last_submit == venus_submit_epoch)
        return 0;
 +   const int wait = venus_wait_producer && gr->venus_fd >= 0 ?
-+      venus_wait_producer(gr->venus_fd, 5000) : -ENOSYS;
++      venus_wait_producer(gr->venus_fd) : -ENOSYS;
 +   if (wait) {
 +      virgl_warn("venus linear alias refused: producer fence wait rc=%d\n", wait);
 +      VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id,
@@ -52,6 +52,6 @@ read if its owner is gone, the wait hook is absent, or the fence does not retire
 @@ -67,4 +67,5 @@
  uint32_t vrend_winsys_query_video_memory(void);
  bool vrend_winsys_different_gpu(void);
-+void vrend_renderer_set_venus_wait(int (*wait)(int fd, unsigned timeout_ms));
++void vrend_renderer_set_venus_wait(int (*wait)(int fd));
  
  #endif /* VREND_WINSYS_H */
