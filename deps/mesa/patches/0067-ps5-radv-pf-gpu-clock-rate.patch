@@ -1,0 +1,78 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: derive the PF GPU timestamp rate instead of assuming 100 MHz
+
+The PF converter mapped GPU stamps to the CPU timeline with a fixed 10 ns tick
+and one calibration pair taken at the first drain. pf50 stamps fell behind the
+CPU submit time linearly, 2.31 ms per second since that calibration (250 ms
+after 108 s), so no GPU interval ever overlapped its frame and the frame budget
+had no GPU time. Keep the first pair and measure the rate against it on every
+drain; the converter reads that one atomic word, so other threads (the
+compositor) stay race-free.
+
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -455,6 +455,8 @@
+ static once_flag pf_calibrate_once = ONCE_FLAG_INIT;
+ static uint64_t pf_gpu_ns, pf_mono_ns, pf_bracket_ns;
+ static atomic_bool pf_calibrated;
++/* Mono ns per GPU ns (Q32); exactly 1.0 until a pair at least 1 s past the first exists. */
++static _Atomic uint64_t pf_rate_q32 = UINT64_C(1) << 32;
+ static _Atomic uint64_t pf_next_submit;
+ static pthread_key_t pf_thread_key;
+ static atomic_bool pf_thread_key_ready;
+@@ -543,6 +545,29 @@
+       atomic_store_explicit(&pf_calibrated, true, memory_order_release);
+    }
+ }
++
++/* The GPU stamp counter does not tick at the nominal 100 MHz that
++ * ps5wl_radv_trace_clock_ns assumes. Re-measure a (GPU, mono) pair each drain and
++ * take the rate against the first pair: the first pair's uncertainty (its
++ * bracket) is then the only error, however long the process runs. */
++static void
++radv_ps5_pf_refresh_rate(void)
++{
++   if (!atomic_load_explicit(&pf_calibrated, memory_order_acquire))
++      return;
++   const uint64_t before = radv_ps5_pf_now();
++   const uint64_t gpu_ns = ps5wl_radv_trace_clock_ns();
++   const uint64_t after = radv_ps5_pf_now();
++   if (!before || !gpu_ns || after < before || after - before > 200000)
++      return;
++   const uint64_t mono_ns = before + (after - before) / 2;
++   if (gpu_ns <= pf_gpu_ns || mono_ns < pf_mono_ns + 1000000000ull)
++      return;
++   atomic_store_explicit(&pf_rate_q32,
++                         (uint64_t)(((double)(mono_ns - pf_mono_ns) /
++                                     (double)(gpu_ns - pf_gpu_ns)) * 4294967296.0),
++                         memory_order_relaxed);
++}
+ 
+ void
+ radv_ps5_pf_init_queue(struct radv_ps5_queue *queue)
+@@ -584,7 +610,15 @@
+ {
+    if (!ticks || !atomic_load_explicit(&pf_calibrated, memory_order_acquire))
+       return 0;
+-   return ticks * 10 - pf_gpu_ns + pf_mono_ns;
++   /* Scale the distance from the calibration point by the measured rate. Only the
++    * small drift term is multiplied, split so nothing overflows 64 bits. */
++   const int64_t delta = (int64_t)(ticks * 10 - pf_gpu_ns);
++   const int64_t drift = (int64_t)(atomic_load_explicit(&pf_rate_q32, memory_order_relaxed) -
++                                   (UINT64_C(1) << 32));
++   const uint64_t mag = delta < 0 ? -(uint64_t)delta : (uint64_t)delta;
++   const uint64_t rate = drift < 0 ? -(uint64_t)drift : (uint64_t)drift;
++   const int64_t adjust = (int64_t)((mag >> 32) * rate + (((mag & 0xffffffffu) * rate) >> 32));
++   return pf_mono_ns + (uint64_t)(delta + ((delta < 0) != (drift < 0) ? -adjust : adjust));
+ }
+ 
+ /* One physical graphics queue per process. Logical graphics/compute queues
+@@ -655,6 +691,7 @@
+    if (!queue)
+       return;
+    call_once(&pf_calibrate_once, radv_ps5_pf_calibrate);
++   radv_ps5_pf_refresh_rate();
+    if (ps5pf_on_tsc(ps5pf_tsc()))
+       return;
+    const bool calibrated = atomic_load_explicit(&pf_calibrated, memory_order_acquire);
