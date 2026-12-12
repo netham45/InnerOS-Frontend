@@ -99,6 +99,10 @@ int main(int argc, char **argv)
       struct radv_ps5_memory second = {0};
       CHECK(reserve(page * 2, window32 != 0, false, 0, &second));
       CHECK(second.cpu != sparse.cpu);
+      /* Adjacent sparse ranges are legal: test an address beyond both. */
+      const uintptr_t sparse_end = (uintptr_t)sparse.cpu + sparse.bytes;
+      const uintptr_t second_end = (uintptr_t)second.cpu + second.bytes;
+      void *outside = (void *)(uintptr_t)((sparse_end > second_end ? sparse_end : second_end) + page);
       CHECK(bind(second.cpu, page, &backing, 2 * page));
       CHECK(second.cpu[0] == 0x37);
       CHECK((uintptr_t)sparse.cpu % page == 0 && sparse.bytes >= 4 * page);
@@ -107,9 +111,9 @@ int main(int argc, char **argv)
       CHECK(!bind(sparse.cpu, page - 1, &backing, 0));
       CHECK(!bind(sparse.cpu, page, &backing, 1));
       CHECK(!bind(sparse.cpu, page, &backing, backing.bytes));
-      CHECK(!bind(sparse.cpu + sparse.bytes, page, &backing, 0));
+      CHECK(!bind(outside, page, &backing, 0));
       CHECK(!unbind(sparse.cpu + 1, page));
-      CHECK(!unbind(sparse.cpu + sparse.bytes, page));
+      CHECK(!unbind(outside, page));
       CHECK(bind(sparse.cpu, 2 * page, &backing, 0));
       CHECK(sparse.cpu[0] == 0x15 && sparse.cpu[page] == 0x26);
       CHECK(bind(sparse.cpu, page, &backing, 0));
