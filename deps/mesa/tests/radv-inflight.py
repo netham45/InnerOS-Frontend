@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Patch 0068 host test: concurrent identical pipeline compiles run once.
+
+Extracts radv_pipeline_inflight_{begin,end} and the entry struct from the
+patched Mesa tree (run the full ordered Mesa prepare first) and drives them
+with real threads: a second thread creating the same pipeline waits for the
+owner and sees its result, different pipelines never wait, and a thread never
+waits for an entry it owns itself. From the frontend root, on kvmhost:
+    python3 deps/mesa/tests/radv-inflight.py --src build/mesa/sources/mesa-26.2.0
+"""
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HARNESS = r'''
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "c11/threads.h"
+#include "util/list.h"
+
+#define BLAKE3_KEY_LEN 32
+
+%(struct)s
+
+%(code)s
+
+#define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %%s:%%d %%s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
+
+static void key_fill(uint8_t *key, uint8_t v) { memset(key, v, BLAKE3_KEY_LEN); }
+
+/* Emulates the cache lookup done after a wait: the owner publishes before it ends. */
+static atomic_int cached;
+static atomic_int compiles;
+static atomic_int waiters_seen;
+
+static int
+create_pipeline(void *arg)
+{
+   uint8_t key[BLAKE3_KEY_LEN];
+   key_fill(key, 7);
+   struct radv_pipeline_inflight inflight = {0};
+   (void)arg;
+   if (!atomic_load(&cached)) {
+      if (radv_pipeline_inflight_begin(&inflight, key)) {
+         atomic_fetch_add(&waiters_seen, 1);
+         if (atomic_load(&cached)) {
+            radv_pipeline_inflight_end(&inflight);
+            return 0;
+         }
+      }
+      atomic_fetch_add(&compiles, 1);
+      usleep(30000);
+      atomic_store(&cached, 1);
+      radv_pipeline_inflight_end(&inflight);
+   }
+   return 0;
+}
+
+static atomic_int started, done;
+
+static int
+waiter(void *arg)
+{
+   struct radv_pipeline_inflight inflight = {0};
+   atomic_store(&started, 1);
+   bool waited = radv_pipeline_inflight_begin(&inflight, arg);
+   atomic_store(&done, waited ? 2 : 1);
+   radv_pipeline_inflight_end(&inflight);
+   return 0;
+}
+
+int
+main(void)
+{
+   uint8_t k1[BLAKE3_KEY_LEN], k2[BLAKE3_KEY_LEN];
+   key_fill(k1, 1);
+   key_fill(k2, 2);
+
+   /* Alone: no wait; the same thread may register the same key again. */
+   struct radv_pipeline_inflight a = {0}, b = {0};
+   CHECK(!radv_pipeline_inflight_begin(&a, k1));
+   CHECK(a.active);
+   CHECK(!radv_pipeline_inflight_begin(&b, k1));
+   radv_pipeline_inflight_end(&b);
+   radv_pipeline_inflight_end(&a);
+   CHECK(!a.active && !b.active);
+
+   /* Different keys never wait. */
+   CHECK(!radv_pipeline_inflight_begin(&a, k1));
+   thrd_t t;
+   atomic_store(&started, 0);
+   atomic_store(&done, 0);
+   CHECK(thrd_create(&t, waiter, k2) == thrd_success);
+   CHECK(thrd_join(t, NULL) == thrd_success);
+   CHECK(atomic_load(&done) == 1);
+
+   /* The same key waits until the owner ends, then reports the wait. */
+   atomic_store(&started, 0);
+   atomic_store(&done, 0);
+   CHECK(thrd_create(&t, waiter, k1) == thrd_success);
+   while (!atomic_load(&started))
+      usleep(1000);
+   usleep(100000);
+   CHECK(atomic_load(&done) == 0);
+   radv_pipeline_inflight_end(&a);
+   CHECK(thrd_join(t, NULL) == thrd_success);
+   CHECK(atomic_load(&done) == 2);
+
+   /* Many creators of one pipeline: exactly one compiles, the rest reuse it. */
+   thrd_t ts[8];
+   for (int i = 0; i < 8; i++)
+      CHECK(thrd_create(&ts[i], create_pipeline, NULL) == thrd_success);
+   for (int i = 0; i < 8; i++)
+      CHECK(thrd_join(ts[i], NULL) == thrd_success);
+   CHECK(atomic_load(&compiles) == 1);
+   printf("ok compiles=%%d waited=%%d\n", atomic_load(&compiles), atomic_load(&waiters_seen));
+   return 0;
+}
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--src', required=True, type=Path, help='prepared Mesa source tree')
+    src = parser.parse_args().src.resolve()
+
+    header = (src / 'src/amd/vulkan/radv_pipeline_cache.h').read_text()
+    cfile = (src / 'src/amd/vulkan/radv_pipeline_cache.c').read_text()
+    struct = re.search(r'struct radv_pipeline_inflight \{.*?\n\};\n', header, re.S)
+    protos = re.search(r'bool radv_pipeline_inflight_begin\(.*?\);\n', header, re.S)
+    code = re.search(r'static once_flag radv_inflight_once.*?(?=\nvoid\nradv_hash_graphics_spirv_to_nir)', cfile, re.S)
+    if not (struct and protos and code):
+        sys.exit('patch 0068 is not applied to ' + str(src))
+    text = HARNESS % {'struct': struct.group(0) + protos.group(0) + 'void radv_pipeline_inflight_end(struct radv_pipeline_inflight *inflight);\n',
+                      'code': code.group(0)}
+    with tempfile.TemporaryDirectory() as tmp:
+        c = Path(tmp) / 'inflight.c'
+        exe = Path(tmp) / 'inflight'
+        c.write_text(text)
+        subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Werror', '-pthread',
+                        '-I', str(src / 'src'), '-I', str(src / 'include'), '-I', str(src / 'src/c11'),
+                        str(c), str(src / 'src/c11/impl/threads_posix.c'), '-o', str(exe)],
+                       check=True)
+        subprocess.run([str(exe)], check=True, timeout=60)
+
+
+if __name__ == '__main__':
+    main()

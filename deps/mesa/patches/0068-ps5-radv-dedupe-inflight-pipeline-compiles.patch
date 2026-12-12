@@ -1,0 +1,202 @@
+From: ps5wl contributors
+Subject: [PATCH] radv: compile one pipeline once when several threads create it at once
+
+Zink and the Venus compile rings create the same pipeline from several
+threads (a miss in the shader cache is only filled in when the first compile
+finishes). Every thread missed and compiled the shaders again; on the
+console's saturated CPU each redundant compile also slows the useful ones.
+
+Record the pipeline hash of a graphics or compute compile in progress. A
+thread that misses the cache for a hash another thread is compiling waits for
+it, then searches the cache again (a hit) and compiles only if the owner
+produced nothing. A thread never waits for a hash it owns itself.
+
+--- a/src/amd/vulkan/radv_pipeline_cache.h
++++ b/src/amd/vulkan/radv_pipeline_cache.h
+@@ -11,6 +11,8 @@
+ #ifndef RADV_PIPELINE_CACHE_H
+ #define RADV_PIPELINE_CACHE_H
+ 
++#include "c11/threads.h"
++#include "util/list.h"
+ #include "util/mesa-blake3.h"
+ 
+ #include "vk_pipeline_cache.h"
+@@ -84,6 +86,22 @@
+                                           const unsigned char *blake3, struct util_dynarray *pipeline_binaries,
+                                           uint32_t *num_binaries, bool *found_in_internal_cache);
+ 
++/* A pipeline compile in progress, keyed by the pipeline hash. */
++struct radv_pipeline_inflight {
++   struct list_head link;
++   uint8_t key[BLAKE3_KEY_LEN];
++   thrd_t owner;
++   bool active;
++};
++
++/* Registers the calling thread as the one compiling `key`. Returns true when it
++ * first had to wait for another thread compiling the same key: the caller must
++ * search the cache again. Every call is paired with radv_pipeline_inflight_end().
++ */
++bool radv_pipeline_inflight_begin(struct radv_pipeline_inflight *inflight, const uint8_t *key);
++
++void radv_pipeline_inflight_end(struct radv_pipeline_inflight *inflight);
++
+ enum radv_pipeline_profile_kind {
+    RADV_PROFILE_CACHE_HIT,
+    RADV_PROFILE_CACHE_MISS,
+--- a/src/amd/vulkan/radv_pipeline_cache.c
++++ b/src/amd/vulkan/radv_pipeline_cache.c
+@@ -44,6 +44,60 @@
+ }
+ #endif
+ 
++static once_flag radv_inflight_once = ONCE_FLAG_INIT;
++static mtx_t radv_inflight_lock;
++static cnd_t radv_inflight_cond;
++static struct list_head radv_inflight_entries;
++
++static void
++radv_pipeline_inflight_init(void)
++{
++   mtx_init(&radv_inflight_lock, mtx_plain);
++   cnd_init(&radv_inflight_cond);
++   list_inithead(&radv_inflight_entries);
++}
++
++bool
++radv_pipeline_inflight_begin(struct radv_pipeline_inflight *inflight, const uint8_t *key)
++{
++   bool waited = false;
++
++   call_once(&radv_inflight_once, radv_pipeline_inflight_init);
++
++   mtx_lock(&radv_inflight_lock);
++   for (;;) {
++      bool busy = false;
++      list_for_each_entry (struct radv_pipeline_inflight, other, &radv_inflight_entries, link) {
++         /* A thread never waits for a compile it owns. */
++         if (!memcmp(other->key, key, BLAKE3_KEY_LEN) && !thrd_equal(other->owner, thrd_current())) {
++            busy = true;
++            break;
++         }
++      }
++      if (!busy)
++         break;
++      waited = true;
++      cnd_wait(&radv_inflight_cond, &radv_inflight_lock);
++   }
++   memcpy(inflight->key, key, BLAKE3_KEY_LEN);
++   inflight->owner = thrd_current();
++   inflight->active = true;
++   list_addtail(&inflight->link, &radv_inflight_entries);
++   mtx_unlock(&radv_inflight_lock);
++
++   return waited;
++}
++
++void
++radv_pipeline_inflight_end(struct radv_pipeline_inflight *inflight)
++{
++   mtx_lock(&radv_inflight_lock);
++   list_del(&inflight->link);
++   inflight->active = false;
++   mtx_unlock(&radv_inflight_lock);
++   cnd_broadcast(&radv_inflight_cond);
++}
++
+ void
+ radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_shader_stage *stage,
+                                 const struct radv_spirv_to_nir_options *options)
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -3044,6 +3044,7 @@
+       ((pipeline->base.create_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) && compiler_info->key.no_legacy_gs &&
+        stages[MESA_SHADER_GEOMETRY].stage != MESA_SHADER_NONE);
+    struct radv_retained_shaders *retained_shaders = NULL;
++   struct radv_pipeline_inflight inflight = {0};
+ 
+    int64_t pipeline_start = os_time_get_nano();
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -3076,6 +3077,7 @@
+ 
+    enum radv_pipeline_profile_kind profile_kind = skip_shaders_cache ? RADV_PROFILE_CACHE_BYPASS : RADV_PROFILE_CACHE_MISS;
+    bool found_in_application_cache = true;
++retry_search:
+    if (!skip_shaders_cache &&
+        radv_graphics_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -3095,8 +3097,11 @@
+ 
+          gfx_pipeline_lib->stages = radv_copy_shader_stage_create_info(device, pCreateInfo->stageCount,
+                                                                        pCreateInfo->pStages, gfx_pipeline_lib->mem_ctx);
+-         if (!gfx_pipeline_lib->stages)
+-            return VK_ERROR_OUT_OF_HOST_MEMORY;
++         if (!gfx_pipeline_lib->stages) {
++            if (inflight.active)
++               radv_pipeline_inflight_end(&inflight);
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++         }
+ 
+          gfx_pipeline_lib->stage_count = pCreateInfo->stageCount;
+ 
+@@ -3117,6 +3122,11 @@
+    if (pipeline->base.create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
++   /* Another thread may be compiling this very pipeline: wait for it and search
++    * the cache again instead of compiling it twice. */
++   if (!skip_shaders_cache && !inflight.active && radv_pipeline_inflight_begin(&inflight, pipeline->base.blake3))
++      goto retry_search;
++
+    if (retain_shaders) {
+       struct radv_graphics_lib_pipeline *gfx_pipeline_lib = radv_pipeline_to_graphics_lib(&pipeline->base);
+       retained_shaders = &gfx_pipeline_lib->retained_shaders;
+@@ -3193,6 +3203,8 @@
+    }
+ 
+ done:
++   if (inflight.active)
++      radv_pipeline_inflight_end(&inflight);
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+    radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
+ 
+--- a/src/amd/vulkan/radv_pipeline_compute.c
++++ b/src/amd/vulkan/radv_pipeline_compute.c
+@@ -179,6 +179,7 @@
+       .flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT,
+    };
+    VkResult result = VK_SUCCESS;
++   struct radv_pipeline_inflight inflight = {0};
+ 
+    int64_t pipeline_start = os_time_get_nano();
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -192,6 +193,7 @@
+ 
+    enum radv_pipeline_profile_kind profile_kind = skip_shaders_cache ? RADV_PROFILE_CACHE_BYPASS : RADV_PROFILE_CACHE_MISS;
+    bool found_in_application_cache = true;
++retry_search:
+    if (!skip_shaders_cache &&
+        radv_compute_pipeline_cache_search(device, cache, pipeline, &found_in_application_cache)) {
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -212,6 +214,11 @@
+    if (pipeline->base.create_flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+       return VK_PIPELINE_COMPILE_REQUIRED;
+ 
++   /* Another thread may be compiling this very pipeline: wait for it and search
++    * the cache again instead of compiling it twice. */
++   if (!skip_shaders_cache && !inflight.active && radv_pipeline_inflight_begin(&inflight, pipeline->base.blake3))
++      goto retry_search;
++
+    int64_t stage_start = os_time_get_nano();
+ 
+    const struct radv_shader_stage_key stage_key =
+@@ -253,6 +260,8 @@
+    radv_pipeline_stage_finish(&cs_stage);
+ 
+ done:
++   if (inflight.active)
++      radv_pipeline_inflight_end(&inflight);
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+    radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
+ 
