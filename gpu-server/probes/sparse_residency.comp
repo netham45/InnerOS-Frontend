@@ -9,11 +9,19 @@ layout(set = 0, binding = 2, std430) buffer Results {
     uint unbound_value;
     uint bound_resident;
     uint unbound_resident;
+    uint buffer_unbound_value;
 } result;
+layout(set = 0, binding = 3, std430) readonly buffer SparseBuffer {
+    uint data[];
+} sparse_buffer;
 layout(push_constant) uniform Parameters { int unbound_x; int phase; } params;
 
 void main()
 {
+    if (params.phase == 2) {
+        result.buffer_unbound_value = sparse_buffer.data[params.unbound_x];
+        return;
+    }
     if (params.phase == 0) {
         imageStore(texture_pages, ivec2(0, 0), uvec4(0x12345678u, 0u, 0u, 0u));
         return;

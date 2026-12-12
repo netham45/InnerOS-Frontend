@@ -60,12 +60,14 @@ main(int argc, char **argv)
    VkPhysicalDeviceProperties properties;
    vkGetPhysicalDeviceFeatures(physical, &available);
    vkGetPhysicalDeviceProperties(physical, &properties);
-   printf("sparseBinding=%u sparseResidencyImage2D=%u shaderResourceResidency=%u "
-          "residencyNonResidentStrict=%u\n", available.sparseBinding,
-          available.sparseResidencyImage2D, available.shaderResourceResidency,
+   printf("sparseBinding=%u sparseResidencyImage2D=%u sparseResidencyBuffer=%u "
+          "shaderResourceResidency=%u residencyNonResidentStrict=%u\n",
+          available.sparseBinding, available.sparseResidencyImage2D,
+          available.sparseResidencyBuffer, available.shaderResourceResidency,
           properties.sparseProperties.residencyNonResidentStrict);
    if (!available.sparseBinding || !available.sparseResidencyImage2D ||
-       !available.shaderResourceResidency || !properties.sparseProperties.residencyNonResidentStrict)
+       !available.sparseResidencyBuffer || !available.shaderResourceResidency ||
+       !properties.sparseProperties.residencyNonResidentStrict)
       return 1;
 
    uint32_t nqueues = 0;
@@ -82,7 +84,7 @@ main(int argc, char **argv)
    VkDeviceQueueCreateInfo queue_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority };
    VkPhysicalDeviceFeatures enabled = { .sparseBinding = VK_TRUE, .sparseResidencyImage2D = VK_TRUE,
-      .shaderResourceResidency = VK_TRUE };
+      .sparseResidencyBuffer = VK_TRUE, .shaderResourceResidency = VK_TRUE };
    VkDeviceCreateInfo device_info = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &enabled };
    VkDevice device;
@@ -137,6 +139,29 @@ main(int argc, char **argv)
       .memoryTypeIndex = memory_type(physical, memreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
    VkDeviceMemory memory;
    VK(vkAllocateMemory(device, &alloc, NULL, &memory));
+   VkBuffer sparse_buffer;
+   VkBufferCreateInfo sparse_info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      .size = 2 * 65536, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+   VK(vkCreateBuffer(device, &sparse_info, NULL, &sparse_buffer));
+   VkMemoryRequirements sparse_req;
+   vkGetBufferMemoryRequirements(device, sparse_buffer, &sparse_req);
+   if (sparse_req.alignment > sparse_info.size / 2) {
+      vkDestroyBuffer(device, sparse_buffer, NULL);
+      sparse_info.size = 2 * sparse_req.alignment;
+      VK(vkCreateBuffer(device, &sparse_info, NULL, &sparse_buffer));
+      vkGetBufferMemoryRequirements(device, sparse_buffer, &sparse_req);
+   }
+   VkMemoryAllocateInfo sparse_alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = sparse_req.alignment,
+      .memoryTypeIndex = memory_type(physical, sparse_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+   VkDeviceMemory sparse_memory;
+   VK(vkAllocateMemory(device, &sparse_alloc, NULL, &sparse_memory));
+   VkSparseMemoryBind sparse_page = { .resourceOffset = 0,
+      .size = sparse_req.alignment, .memory = sparse_memory };
+   VkSparseBufferMemoryBindInfo sparse_binding = {
+      .buffer = sparse_buffer, .bindCount = 1, .pBinds = &sparse_page };
    VkSparseImageMemoryBind tiles[4];
    for (uint32_t i = 0; i < 4; ++i) {
       tiles[i] = (VkSparseImageMemoryBind){ .subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 },
@@ -145,16 +170,18 @@ main(int argc, char **argv)
    }
    VkSparseImageMemoryBindInfo image_bind = { .image = image, .bindCount = 4, .pBinds = tiles };
    VkBindSparseInfo bind = { .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+      .bufferBindCount = 1, .pBufferBinds = &sparse_binding,
       .imageBindCount = 1, .pImageBinds = &image_bind };
    VkFence fence;
    VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    VK(vkCreateFence(device, &fence_info, NULL, &fence));
    VK(vkQueueBindSparse(queue, 1, &bind, fence));
-   VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+   VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 2000000000ULL));
+   VK(vkResetFences(device, 1, &fence));
 
    VkBuffer result_buffer;
    VkBufferCreateInfo buffer_info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = 4 * sizeof(uint32_t), .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      .size = 5 * sizeof(uint32_t), .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
    VK(vkCreateBuffer(device, &buffer_info, NULL, &result_buffer));
    VkMemoryRequirements result_req;
@@ -168,7 +195,7 @@ main(int argc, char **argv)
    VK(vkBindBufferMemory(device, result_buffer, result_memory, 0));
    uint32_t *result;
    VK(vkMapMemory(device, result_memory, 0, VK_WHOLE_SIZE, 0, (void **)&result));
-   for (uint32_t i = 0; i < 4; ++i) result[i] = ~0u;
+   for (uint32_t i = 0; i < 5; ++i) result[i] = ~0u;
 
    VkImageView view;
    VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -182,17 +209,18 @@ main(int argc, char **argv)
       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .maxLod = 1.0f };
    VK(vkCreateSampler(device, &sampler_info, NULL, &sampler));
-   VkDescriptorSetLayoutBinding bindings[3] = {
+   VkDescriptorSetLayoutBinding bindings[4] = {
       { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
       { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
-      { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
+      { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
    VkDescriptorSetLayout layout;
    VkDescriptorSetLayoutCreateInfo layout_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 3, .pBindings = bindings };
+      .bindingCount = 4, .pBindings = bindings };
    VK(vkCreateDescriptorSetLayout(device, &layout_info, NULL, &layout));
    VkDescriptorPoolSize sizes[3] = {
       { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
-      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 } };
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 } };
    VkDescriptorPool pool;
    VkDescriptorPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = sizes };
@@ -205,14 +233,17 @@ main(int argc, char **argv)
    VkDescriptorImageInfo sampled = { .sampler = sampler, .imageView = view,
                                       .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
    VkDescriptorBufferInfo result_descriptor = { .buffer = result_buffer, .range = VK_WHOLE_SIZE };
-   VkWriteDescriptorSet writes[3] = {
+   VkDescriptorBufferInfo sparse_descriptor = { .buffer = sparse_buffer, .range = VK_WHOLE_SIZE };
+   VkWriteDescriptorSet writes[4] = {
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &storage },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sampled },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 2,
-        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &result_descriptor } };
-   vkUpdateDescriptorSets(device, 3, writes, 0, NULL);
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &result_descriptor },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 3,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &sparse_descriptor } };
+   vkUpdateDescriptorSets(device, 4, writes, 0, NULL);
 
    VkPushConstantRange push = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(int32_t) };
    VkPipelineLayout pipeline_layout;
@@ -263,14 +294,24 @@ main(int argc, char **argv)
    params[1] = 1;
    vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
    vkCmdDispatch(command, 1, 1, 1);
+   VkMemoryBarrier result_barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT };
+   vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &result_barrier, 0, NULL, 0, NULL);
+   params[0] = (int32_t)(sparse_req.alignment / sizeof(uint32_t));
+   params[1] = 2;
+   vkCmdPushConstants(command, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+   vkCmdDispatch(command, 1, 1, 1);
    VK(vkEndCommandBuffer(command));
    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .commandBufferCount = 1, .pCommandBuffers = &command };
-   VK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
-   VK(vkQueueWaitIdle(queue));
-   printf("bound=0x%08" PRIx32 " resident=%u; unbound=0x%08" PRIx32 " resident=%u\n",
-      result[0], result[2], result[1], result[3]);
-   bool pass = result[0] == 0x12345678u && result[2] == 1 && result[1] == 0 && result[3] == 0;
+   VK(vkQueueSubmit(queue, 1, &submit, fence));
+   VK(vkWaitForFences(device, 1, &fence, VK_TRUE, 2000000000ULL));
+   printf("bound=0x%08" PRIx32 " resident=%u; image_unbound=0x%08" PRIx32
+          " resident=%u; buffer_unbound=0x%08" PRIx32 " sparseResidencyBuffer=%u\n",
+      result[0], result[2], result[1], result[3], result[4], available.sparseResidencyBuffer);
+   bool pass = result[0] == 0x12345678u && result[2] == 1 &&
+               result[1] == 0 && result[3] == 0 && result[4] == 0;
    printf("sparse residency %s\n", pass ? "PASS" : "FAIL");
    return pass ? 0 : 1;
 }
