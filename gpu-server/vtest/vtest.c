@@ -3144,9 +3144,19 @@ static bool virgl_allow_reserved_native(void)
 {
     return virgl_submit_widen;
 }
+#ifdef PS5WL_PS5
+static bool venus_lease_open(void);
+#endif
 static int virgl_blocking_release(void *cookie)
 {
     (void)cookie;
+#ifdef PS5WL_PS5
+    /* A thread holding a Venus read lease gates its producer's native
+     * submits until its GL read is flushed. It must keep virgl_lock until
+     * then: another thread admitted meanwhile would wait on those submits
+     * while the lease owner waits for this lock. */
+    if (venus_lease_open()) return 0;
+#endif
     if (!virgl_unlock_armed) {
 #if PS5WL_GPUD_SLOW_REQUEST
         if (virgl_submit_may_lend) virgl_submit_lock_refusals++;
@@ -3204,6 +3214,10 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
     virgl_unlock_armed = true;
     virgl_submit_widen = widen;
     const int rc = virgl_renderer_submit_cmd(buffer, c->virgl_ctx, ndw);
+#ifdef PS5WL_PS5
+    /* A lease no draw/copy/blit consumed must not outlive this command. */
+    vrend_renderer_venus_lease_close();
+#endif
     virgl_unlock_armed = false;
     virgl_submit_widen = false;
 #if PS5WL_GPUD_SLOW_REQUEST
@@ -3313,6 +3327,11 @@ static _Thread_local struct {
     struct vkr_context *context;
 } venus_read_producers[MAX_CLIENTS];
 static _Thread_local unsigned venus_read_producer_count;
+
+static bool venus_lease_open(void)
+{
+    return venus_read_producer_count != 0;
+}
 
 static void venus_alias_gate_release(void)
 {

@@ -32,15 +32,16 @@ published after the native QueueSubmit returns, including ordered pool lanes.
  vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size);
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
-@@ -30,3 +30,7 @@
+@@ -30,3 +30,8 @@
  #include "vkr_ring.h"
  #include "vkr_transport.h"
 +#ifdef PS5WL_PS5
 +#include <errno.h>
 +#include <time.h>
++#include "ps5log.h"
 +#endif
  
-@@ -185,5 +189,92 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+@@ -185,5 +189,97 @@ vkr_context_submit_fence(struct vkr_context *ctx,
     return ok;
  }
  
@@ -60,8 +61,11 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +   const uint64_t now = vkr_alias_now_ns();
 +   if (now < *next_log)
 +      return;
-+   vkr_log("gpud Venus producer admission waiting %u ms owner=%u",
-+           (unsigned)((now - start) / 1000000), ctx->ctx_id);
++   ps5log("gpud Venus producer admission waiting %u ms owner=%u readers=%u waiters=%u refs=%u",
++          (unsigned)((now - start) / 1000000), ctx->ctx_id,
++          atomic_load_explicit(&ctx->alias_readers, memory_order_relaxed),
++          atomic_load_explicit(&ctx->alias_waiters, memory_order_relaxed),
++          atomic_load_explicit(&ctx->alias_refs, memory_order_relaxed));
 +   *next_log += UINT64_C(5000000000);
 +}
 +
@@ -111,8 +115,10 @@ published after the native QueueSubmit returns, including ordered pool lanes.
 +      }
 +      const uint64_t now = vkr_alias_now_ns();
 +      if (now >= next_log) {
-+         vkr_log("venus alias: submit gate waiting %u ms ctx %u",
-+                 (unsigned)((now - start) / 1000000), ctx->ctx_id);
++         ps5log("venus alias: submit gate waiting %u ms ctx %u readers=%u waiters=%u",
++                (unsigned)((now - start) / 1000000), ctx->ctx_id,
++                atomic_load_explicit(&ctx->alias_readers, memory_order_relaxed),
++                atomic_load_explicit(&ctx->alias_waiters, memory_order_relaxed));
 +         next_log += UINT64_C(5000000000);
 +      }
 +      nanosleep(&nap, NULL);

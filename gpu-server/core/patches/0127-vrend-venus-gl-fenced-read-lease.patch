@@ -4,7 +4,7 @@ Never wait for GPU completion on the compositor thread.
 
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -4373,8 +4373,39 @@
+@@ -4373,8 +4373,55 @@
  static int (*venus_wait_producer)(int fd);
 +static void (*venus_release_producer)(void);
 +static _Thread_local bool venus_read_lease;
@@ -39,6 +39,22 @@ Never wait for GPU completion on the compositor thread.
 +      venus_release_producer();
 +#else
 +   (void)ctx;
++#endif
++}
++
++/* Close a lease the command stream left open (a sampled alias that no draw,
++ * copy, blit or transfer consumed). A lease holds the producer context's
++ * native-submit gate, so it must never outlive its submit command. */
++void vrend_renderer_venus_lease_close(void)
++{
++#ifndef WIN32
++   if (!venus_read_lease)
++      return;
++   glFlush();
++   venus_read_lease = false;
++   venus_lease_bytes = 0;
++   if (venus_release_producer)
++      venus_release_producer();
 +#endif
 +}
  
@@ -117,9 +133,10 @@ Never wait for GPU completion on the compositor thread.
  
 --- a/src/vrend/vrend_winsys.h
 +++ b/src/vrend/vrend_winsys.h
-@@ -68,4 +68,5 @@
+@@ -68,4 +68,6 @@
  bool vrend_winsys_different_gpu(void);
  void vrend_renderer_set_venus_wait(int (*wait)(int fd));
 +void vrend_renderer_set_venus_release(void (*release)(void));
++void vrend_renderer_venus_lease_close(void);
  
  #endif /* VREND_WINSYS_H */
