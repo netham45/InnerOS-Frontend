@@ -16,7 +16,7 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
      'winsys/ps5/radv_ps5_platform.h',
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,426 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "radv_ps5_platform.h"
 +#include "radv_ps5_direct_ranges.h"
@@ -385,9 +385,10 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +      else
 +         snprintf(physical, sizeof(physical), "unavailable");
 +      prt_log("bind range failed va=0x%016" PRIx64 " len=0x%" PRIx64
-+              " physical=%s prot=0x%x rc=0x%08" PRIx32,
-+              va, len, physical, PRT_PROTECTION, UINT32_MAX);
-+      prt_fail("bind range", -1);
++              " physical=%s prot=0x%x",
++              va, len, physical, PRT_PROTECTION);
++      if (prt.ready)
++         prt_fail("bind range", -1); /* Piece failures already logged their real kernel rc. */
 +   }
 +   prt_record(true, va, len, ok ? 0 : -1);
 +   prt_changed();
@@ -423,8 +424,8 @@ fixed kernel mappings; munmap and re-reserve to restore nonresident pages.
 +   if (rc) {
 +      atomic_fetch_add_explicit(&unbind_failure, 1, memory_order_relaxed);
 +      prt_log("unbind failed va=0x%016" PRIx64 " len=0x%" PRIx64
-+              " physical=unavailable prot=unavailable rc=0x%08" PRIx32,
-+              va, len, (uint32_t)rc);
++              " physical=unavailable prot=0x%x rc=0x%08" PRIx32,
++              va, len, PRT_PROTECTION, (uint32_t)rc);
 +      prt_fail("unbind", rc);
 +   } else {
 +      atomic_fetch_add_explicit(&unbind_success, 1, memory_order_relaxed);

@@ -215,7 +215,7 @@ surface PRT level, pitch and tile offsets to select GPU VA.
 
 PRT diagnostics stream through `radv/ps5: PRT aperture` console lines:
 failures show VA, length, return code, and physical/protection values when
-available (unbind takes neither a physical address nor a protection argument).
+available (unbind reports the known PRT mapping protection, but no physical address).
 A first-bind summary and changed-only summaries at most every five seconds
 show bind/unbind attempts, successes and failures, sparse
 create/destroy counts, allocated sparse VA, resident bytes, and sparse-bind
