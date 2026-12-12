@@ -213,7 +213,7 @@ Device sparse history is deliberately conservative: any prior aperture bind.
  }
 +
 +#ifdef __PROSPERO__
-+void
++__attribute__((visibility("default"))) void
 +ps5wl_radv_label_device(VkDevice handle, uint32_t ctx_id)
 +{
 +   struct radv_device *device = radv_device_from_handle(handle);
