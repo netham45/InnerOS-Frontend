@@ -313,7 +313,7 @@ The aperture is initialized lazily, after ordinary device creation.
 -   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
 +   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
 +                                    .granules = granules, .prt_external = !radv_ps5_prt_shared};
-@@ -1281,3 +1366,5 @@
+@@ -1281,3 +1366,6 @@
 -   if (sceKernelMunmap(range->cpu, range->bytes) != 0)
 -      return; /* A live GPU VA must not be recycled. */
 -   radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
