@@ -3,11 +3,12 @@ radv/ps5: a window arena for 32-bit buffers the kernel cannot place in the share
 Path of Exile 2 (vkd3d-proton) exits during loading: a 655488000-byte descriptor pool needs the
 32-bit window, the kernel found no contiguous gap in the window it shares with every other mapping
 of the process and mapped it at 0x300000000. The replay range at the window top becomes the arena
-for such buffers, reserved at startup as large as possible (1.5 GiB down to 256 MiB).
+for such buffers, reserved at startup as large as possible (3.75 GiB down to 256 MiB): Path of
+Exile 2's device alone holds 1.5 GiB of 32-bit memory, and a 1.5 GiB arena filled up.
 
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -771,7 +771,12 @@
+@@ -771,7 +771,13 @@
   * taken when it is replayed. Here the port places them, captures from the top
   * down and replays at their captured addresses; the range stays reserved
   * where nothing is mapped. */
@@ -15,7 +16,8 @@ for such buffers, reserved at startup as large as possible (1.5 GiB down to 256 
 +/* The range is also the arena for window buffers the kernel cannot place in the window it shares
 + * with every other mapping of the process: a 625 MiB descriptor pool (vkd3d-proton, Path of Exile 2)
 + * found no contiguous gap and the kernel put it at 0x300000000. Sized at startup: the largest of
-+ * 1.5 GiB down to 256 MiB that can still be reserved at the window's top. */
++ * 3.75 GiB down to 256 MiB that can still be reserved at the window's top (Path of Exile 2's device
++ * alone holds 1.5 GiB of 32-bit memory; other mappings then go above the window). */
 +static uint64_t radv_ps5_window_replay_bytes;
 +#define RADV_PS5_WINDOW_REPLAY_BYTES radv_ps5_window_replay_bytes
  #define RADV_PS5_WINDOW_REPLAY_BASE  (RADV_PS5_WINDOW_BASE + RADV_PS5_WINDOW_BYTES - RADV_PS5_WINDOW_REPLAY_BYTES)
@@ -28,7 +30,7 @@ for such buffers, reserved at startup as large as possible (1.5 GiB down to 256 
 -   void *at = (void *)(uintptr_t)RADV_PS5_WINDOW_REPLAY_BASE;
 -   if (sceKernelReserveVirtualRange(&at, RADV_PS5_WINDOW_REPLAY_BYTES, 0, RADV_PS5_LARGE_BYTES) != 0)
 +   void *at = NULL;
-+   for (uint64_t bytes = UINT64_C(1536) << 20; bytes >= (UINT64_C(256) << 20); bytes -= UINT64_C(256) << 20) {
++   for (uint64_t bytes = UINT64_C(3840) << 20; bytes >= (UINT64_C(256) << 20); bytes -= UINT64_C(256) << 20) {
 +      radv_ps5_window_replay_bytes = bytes;
 +      at = (void *)(uintptr_t)RADV_PS5_WINDOW_REPLAY_BASE;
 +      if (sceKernelReserveVirtualRange(&at, bytes, 0, RADV_PS5_LARGE_BYTES) == 0) {
