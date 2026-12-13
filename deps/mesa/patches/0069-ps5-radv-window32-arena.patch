@@ -1,0 +1,74 @@
+radv/ps5: a window arena for 32-bit buffers the kernel cannot place in the shared window
+
+Path of Exile 2 (vkd3d-proton) exits during loading: a 655488000-byte descriptor pool needs the
+32-bit window, the kernel found no contiguous gap in the window it shares with every other mapping
+of the process and mapped it at 0x300000000. The replay range at the window top becomes the arena
+for such buffers, reserved at startup as large as possible (1.5 GiB down to 256 MiB).
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -771,7 +771,12 @@
+  * taken when it is replayed. Here the port places them, captures from the top
+  * down and replays at their captured addresses; the range stays reserved
+  * where nothing is mapped. */
+-#define RADV_PS5_WINDOW_REPLAY_BYTES (UINT64_C(256) << 20)
++/* The range is also the arena for window buffers the kernel cannot place in the window it shares
++ * with every other mapping of the process: a 625 MiB descriptor pool (vkd3d-proton, Path of Exile 2)
++ * found no contiguous gap and the kernel put it at 0x300000000. Sized at startup: the largest of
++ * 1.5 GiB down to 256 MiB that can still be reserved at the window's top. */
++static uint64_t radv_ps5_window_replay_bytes;
++#define RADV_PS5_WINDOW_REPLAY_BYTES radv_ps5_window_replay_bytes
+ #define RADV_PS5_WINDOW_REPLAY_BASE  (RADV_PS5_WINDOW_BASE + RADV_PS5_WINDOW_BYTES - RADV_PS5_WINDOW_REPLAY_BYTES)
+ static struct radv_ps5_granules radv_ps5_window_replay;
+ static bool radv_ps5_window_replay_ready;
+@@ -779,9 +784,21 @@
+ static void
+ radv_ps5_window_replay_init(void)
+ {
+-   void *at = (void *)(uintptr_t)RADV_PS5_WINDOW_REPLAY_BASE;
+-   if (sceKernelReserveVirtualRange(&at, RADV_PS5_WINDOW_REPLAY_BYTES, 0, RADV_PS5_LARGE_BYTES) != 0)
++   void *at = NULL;
++   for (uint64_t bytes = UINT64_C(1536) << 20; bytes >= (UINT64_C(256) << 20); bytes -= UINT64_C(256) << 20) {
++      radv_ps5_window_replay_bytes = bytes;
++      at = (void *)(uintptr_t)RADV_PS5_WINDOW_REPLAY_BASE;
++      if (sceKernelReserveVirtualRange(&at, bytes, 0, RADV_PS5_LARGE_BYTES) == 0) {
++         if (at == (void *)(uintptr_t)RADV_PS5_WINDOW_REPLAY_BASE)
++            break;
++         sceKernelMunmap(at, bytes);
++      }
++      at = NULL;
++   }
++   if (at == NULL)
+       return;
++   fprintf(stderr, "radv/ps5: window arena %" PRIu64 " MiB at 0x%" PRIx64 "\n", RADV_PS5_WINDOW_REPLAY_BYTES >> 20,
++           (uint64_t)RADV_PS5_WINDOW_REPLAY_BASE);
+    if (at != (void *)(uintptr_t)RADV_PS5_WINDOW_REPLAY_BASE ||
+        !radv_ps5_granules_init(&radv_ps5_window_replay, RADV_PS5_WINDOW_REPLAY_BASE, RADV_PS5_WINDOW_REPLAY_BYTES,
+                                RADV_PS5_LARGE_BYTES)) {
+@@ -1031,6 +1048,9 @@
+    return false;
+ }
+ 
++static bool radv_ps5_memory_alloc_window_replay(uint64_t bytes, uint64_t alignment, uint64_t replay_va,
++                                                struct radv_ps5_memory *out);
++
+ bool
+ radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, struct radv_ps5_memory *out)
+ {
+@@ -1096,6 +1116,16 @@
+    const bool placed = result == 0 && address != NULL &&
+                        (window32 ? radv_ps5_window_contains(va, bytes)
+                                  : va < RADV_PS5_GPU_ADDRESS_LIMIT && bytes <= RADV_PS5_GPU_ADDRESS_LIMIT - va);
++   if (!placed && window32 && result == 0 && address != NULL) {
++      /* No gap left in the shared window: the arena at its top takes the buffer. */
++      sceKernelMunmap(address, bytes);
++      sceKernelReleaseDirectMemory(physical, bytes);
++      if (radv_ps5_memory_alloc_window_replay(bytes, alignment, 0, out))
++         return true;
++      radv_ps5_memory_fail("the kernel mapped %" PRIu64 " bytes at 0x%" PRIx64 ", outside the 32-bit window, and the window arena (%" PRIu64
++                           " MiB) has no room", bytes, va, RADV_PS5_WINDOW_REPLAY_BYTES >> 20);
++      return false;
++   }
+    if (!placed) {
+       if (result != 0)
+          radv_ps5_memory_fail("sceKernelMapDirectMemory(%" PRIu64 " bytes) failed: 0x%08x", bytes,
