@@ -14,6 +14,7 @@ struct ps5_zc_scanout;
 struct wlr_buffer;
 
 /* PS5 session only: never falls back to a CPU readback or wl_shm upload. */
+void ps5_zc_fit(int bw, int bh, int ow, int oh, int *x, int *y, int *w, int *h); /* guest image -> output rect: scaled to fill, aspect kept */
 struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     struct wlr_backend *backend, struct wlr_renderer *renderer,
     struct wlr_scene *scene);

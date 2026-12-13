@@ -394,6 +394,14 @@ void ps5_zc_scanout_guest_commit(struct ps5_zc_scanout *owner,
     wlr_scene_node_set_enabled(&guest_scene->node, true);
 }
 
+/* KMS plane scaling: the guest image fills the output, aspect preserved (centered bars only if the aspects differ). */
+void ps5_zc_fit(int bw, int bh, int ow, int oh, int *x, int *y, int *w, int *h) {
+    if ((int64_t)ow * bh <= (int64_t)oh * bw) { *w = ow; *h = (int)((int64_t)bh * ow / bw); }
+    else { *h = oh; *w = (int)((int64_t)bw * oh / bh); }
+    *x = (ow - *w) / 2;
+    *y = (oh - *h) / 2;
+}
+
 static void image_present(struct wl_client *client, struct wl_resource *resource,
         uint32_t seq, int32_t x, int32_t y, int32_t width, int32_t height) {
     (void)client;
@@ -436,6 +444,15 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
     ZT(owner, ZT_PRESENT, image->handle, seq, 0);
     pixman_region32_t damage;
     pixman_region32_init_rect(&damage, x, y, width, height);
+    {
+        int ow, oh, fx, fy, fw, fh;
+        wlr_output_effective_resolution(owner->output, &ow, &oh);
+        if (ow > 0 && oh > 0) {
+            ps5_zc_fit(image->buffer->width, image->buffer->height, ow, oh, &fx, &fy, &fw, &fh);
+            wlr_scene_node_set_position(&image->node->node, fx, fy);
+            wlr_scene_buffer_set_dest_size(image->node, fw, fh);
+        }
+    }
     wlr_scene_node_set_enabled(&image->node->node, true);
     wlr_scene_buffer_set_buffer_with_damage(image->node, image->buffer, &damage);
     pixman_region32_fini(&damage);

@@ -395,6 +395,16 @@ static const char *pd_line(const char *needle) { for (unsigned i = 0; i < pd_n; 
 #endif
 
 int main(void) {
+	{
+		int x, y, w, h;
+		ps5_zc_fit(1920, 1080, 3840, 2160, &x, &y, &w, &h);
+		assert(x == 0 && y == 0 && w == 3840 && h == 2160);
+		ps5_zc_fit(1920, 1080, 1920, 1080, &x, &y, &w, &h);
+		assert(x == 0 && y == 0 && w == 1920 && h == 1080);
+		ps5_zc_fit(1440, 1080, 3840, 2160, &x, &y, &w, &h);
+		assert(w == 2880 && h == 2160 && x == 480 && y == 0);
+		printf("fit: 1080p guest image fills a 4K output, aspect kept\n");
+	}
 	setvbuf(stdout, NULL, _IONBF, 0);
 	wlr_log_init(WLR_ERROR, NULL);
 	void *library = dlopen(getenv("PS5WL_VULKAN_LIBRARY"), RTLD_NOW | RTLD_LOCAL);
