@@ -117,7 +117,7 @@ its first layout transition. Never fall back to glTexSubImage2D.
 +{
 +   if (!has_feature(feat_memory_object_fd) || !has_feature(feat_memory_object) ||
 +       args->plane_count != 1 || args->width == 0 || args->height == 0 ||
-+       args->width > 3840 || args->height > 2160 ||
++       args->width > 8192 || args->height > 8192 ||
 +       (args->modifier != 0 && args->modifier != DRM_FORMAT_MOD_INVALID &&
 +        args->modifier != UINT64_MAX) || res->fd < 0 || res->map_size == 0)
 +      return vrend_venus_alias_refuse(ctx, args, "unsupported image or GL extension", EOPNOTSUPP);

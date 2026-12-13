@@ -8,8 +8,8 @@ to interpret a Linux DRM modifier.
 +++ b/src/venus/vkr_linear.h
 @@ -9,8 +9,17 @@
  #define VKR_LINEAR_NATIVE_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
- #define VKR_LINEAR_MAX_WIDTH 3840u
- #define VKR_LINEAR_MAX_HEIGHT 2160u
+ #define VKR_LINEAR_MAX_WIDTH 8192u
+ #define VKR_LINEAR_MAX_HEIGHT 8192u
 +/* Private vkr -> PS5 RADV backing selector; never a guest capability. */
 +#define VKR_LINEAR_NATIVE_SHM_BIT UINT32_C(0x80000000)
  
