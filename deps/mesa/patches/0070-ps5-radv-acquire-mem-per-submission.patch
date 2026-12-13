@@ -1,0 +1,67 @@
+radv/ps5: invalidate all GPU caches at the start of every AGC submission
+
+The completion RELEASE_MEM writes back and invalidates GL2/GLV/GL1/GLM but cannot
+invalidate the scalar or instruction caches, and nothing else did between submissions
+(amdgpu emits this ACQUIRE_MEM before every IB). Descriptors, constants and freshly
+bound sparse pages were read stale; Borderlands 4 hangs the GPU right after binding
+2853 sparse ranges.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -863,6 +863,30 @@
+    return words;
+ }
+ 
++/* Every AGC submission starts by invalidating the GPU caches, as amdgpu's ring does
++ * before each IB (gfx_v10_0_emit_mem_sync): the completion RELEASE_MEM writes back and
++ * invalidates GL2/GLV/GL1/GLM but cannot reach the scalar (K$) or instruction caches, so
++ * descriptors, constants and sparse pages rewritten between submissions were read stale
++ * (Borderlands 4 hangs the GPU on its first frame after 2853 sparse binds). */
++#define RADV_PS5_ACQUIRE_WORDS 8u
++#define RADV_PS5_ACQUIRE_GCR                                                                                  \
++   (1u /* GLI_INV all */ | (1u << 4) /* GLM_WB */ | (1u << 5) /* GLM_INV */ | (1u << 7) /* GLK_INV */ |      \
++    (1u << 8) /* GLV_INV */ | (1u << 9) /* GL1_INV */ | (1u << 14) /* GL2_INV */ | (1u << 15) /* GL2_WB */)
++
++static uint32_t *
++radv_ps5_acquire_words(uint32_t *at)
++{
++   at[0] = PKT3(PKT3_ACQUIRE_MEM, 6, 0);
++   at[1] = 0;          /* CP_COHER_CNTL */
++   at[2] = 0xffffffff; /* CP_COHER_SIZE */
++   at[3] = 0xff;       /* CP_COHER_SIZE_HI */
++   at[4] = 0;          /* CP_COHER_BASE */
++   at[5] = 0;          /* CP_COHER_BASE_HI */
++   at[6] = 0x0000000A; /* POLL_INTERVAL */
++   at[7] = RADV_PS5_ACQUIRE_GCR;
++   return at + RADV_PS5_ACQUIRE_WORDS;
++}
++
+ static uint32_t *
+ radv_ps5_copy_streams(uint32_t *at, struct ac_cmdbuf **streams, unsigned count)
+ {
+@@ -1026,7 +1050,8 @@
+     * completion. The streams and postambles are cut into units; units go
+     * into one AGC submission as long as they fit, and each further AGC
+     * submission starts with the preambles again. */
+-   const uint32_t preamble_words = radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
++   const uint32_t preamble_words =
++      RADV_PS5_ACQUIRE_WORDS + radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+    struct util_dynarray pieces, units;
+    util_dynarray_init(&pieces, NULL);
+    util_dynarray_init(&units, NULL);
+@@ -1134,6 +1159,7 @@
+    if (pf_gpu)
+       at = radv_ps5_pf_gpu_begin(at, queue, pf_part);
+ #endif
++   at = radv_ps5_acquire_words(at);
+    at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+    for (unsigned u = 0; u < unit_count; u++) {
+       const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+@@ -1147,6 +1173,7 @@
+          if (pf_gpu)
+             at = radv_ps5_pf_gpu_begin(at, queue, pf_part);
+ #endif
++         at = radv_ps5_acquire_words(at);
+          at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+       }
+       const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
