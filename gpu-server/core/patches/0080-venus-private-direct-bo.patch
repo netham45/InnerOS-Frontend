@@ -100,7 +100,7 @@ index 4c7d60b..87cdbd0 100644
  
  #include "venus-protocol/vn_protocol_renderer_transport.h"
  
-@@ -277,11 +278,51 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -277,11 +278,54 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
      */
     const uint32_t property_flags =
        physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
@@ -133,6 +133,9 @@ index 4c7d60b..87cdbd0 100644
 +      direct_bo = gpud_direct_route(true, (property_flags & map_flags) == map_flags,
 +                                    external, replay, alias, alloc_info->allocationSize);
 +      if (direct_bo) {
++         /* Direct memory is mapped in 16 KiB pages: a large allocation whose size is not a
++          * multiple (82743296 bytes in Path of Exile 2) gets the rounded size here. */
++         alloc_info->allocationSize = gpud_blob_fd_span(alloc_info->allocationSize);
 +         /* Clear on allocation, not on blob creation: the guest must not
 +          * see a previous Direct owner's bytes, nor lose writes of its own. */
 +         if (flags) {
@@ -153,7 +156,7 @@ index 4c7d60b..87cdbd0 100644
        /* An implementation can support dma_buf import along with opaque fd export/import.
         * If the client driver is using external memory and requesting dma_buf, without
         * dma_buf fd export support, we must use gbm bo import path instead of forcing
-@@ -378,6 +419,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -378,6 +422,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
  
     mem->device = dev;
     mem->might_export = might_export;
@@ -161,7 +164,7 @@ index 4c7d60b..87cdbd0 100644
     mem->property_flags = property_flags;
     mem->valid_fd_types = valid_fd_types;
     mem->udmabuf_fd = udmabuf_fd;
-@@ -527,6 +569,24 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+@@ -527,6 +572,24 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
                                        : VIRGL_RENDERER_MAP_CACHE_WC;
     }
  
@@ -170,7 +173,7 @@ index 4c7d60b..87cdbd0 100644
 +      if (!gpud_direct_blob_matches(blob_size, mem->allocation_size, blob_flags))
 +         return false;
 +      void *hold = gpud_direct_export((uint64_t)(uintptr_t)mem->base.handle.device_memory,
-+                                      blob_size, &handle);
++                                      gpud_blob_fd_span(blob_size), &handle);
 +      if (!hold)
 +         return false;
 +      mem->exported = true;

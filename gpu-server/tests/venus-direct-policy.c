@@ -46,6 +46,11 @@ int main(void)
     assert(!gpud_direct_route(true, true, false, false, true, size));
     assert(!gpud_direct_route(true, true, false, false, false, 0));
     assert(!gpud_direct_route(true, true, false, false, false, 4096));
+    /* Path of Exile 2's 82743296-byte upload heap (4 KiB-aligned only) routes direct, rounded up. */
+    assert(gpud_direct_route(true, true, false, false, false, 82743296));
+    assert(gpud_direct_route(true, true, false, false, false, GPUD_DIRECT_ROUND_MIN));
+    assert(!gpud_direct_route(true, true, false, false, false, GPUD_DIRECT_ROUND_MIN - 4096));
+    assert(!gpud_direct_route(true, true, true, false, false, 82743296));
     assert(gpud_direct_aligned_size(size));
     assert(!gpud_direct_aligned_size(4096));
     assert(gpud_blob_fd_span(4096) == GPUD_DIRECT_PAGE);
@@ -67,6 +72,9 @@ int main(void)
     assert(!gpud_direct_blob_matches(size, size, 0));
     assert(!gpud_direct_blob_matches(0, 0, mappable));
     assert(!gpud_direct_blob_matches(size - 1, size - 1, mappable));
+    assert(gpud_direct_blob_matches(size - 1, size, mappable));           /* rounded allocation */
+    assert(gpud_direct_blob_matches(82743296, 82755584, mappable));
+    assert(!gpud_direct_blob_matches(82743296, 82743296, mappable));
     assert(!gpud_direct_blob_matches(size, size + GPUD_DIRECT_PAGE, mappable));
     assert(!gpud_direct_blob_matches(size + GPUD_DIRECT_PAGE, size, mappable));
     puts("venus-direct-policy: 4 KiB FD-backed map with Direct off/on passed");

@@ -23,18 +23,22 @@ static inline bool gpud_direct_aligned_size(uint64_t size)
 {
     return size && !(size & (GPUD_DIRECT_PAGE - 1));
 }
+/* Below this an allocation whose size is not a 16 KiB multiple stays FD-backed (a 4 KiB uniform
+ * buffer would waste most of a direct page); at or above it the direct allocation is rounded up
+ * to the page (vkr) instead of landing in the PS5's 1 GiB of flexible memory. */
+#define GPUD_DIRECT_ROUND_MIN (UINT64_C(1) << 20)
 
 static inline bool gpud_direct_route(bool enabled, bool visible_coherent, bool external,
                                      bool replay, bool address32, uint64_t size)
 {
     return enabled && visible_coherent && !external && !replay && !address32 &&
-           gpud_direct_aligned_size(size);
+           (gpud_direct_aligned_size(size) || size >= GPUD_DIRECT_ROUND_MIN);
 }
 
-
+/* alloc_size is the rounded size vkr allocated (gpud_blob_fd_span of the guest's size). */
 static inline bool gpud_direct_blob_matches(uint64_t size, uint64_t alloc_size, uint32_t flags)
 {
-    return flags == 1 && gpud_direct_aligned_size(size) && size == alloc_size;
+    return flags == 1 && size && gpud_blob_fd_span(size) == alloc_size;
 }
 
 /* The PS5 RADV memory table enumerates the unrestricted type first, then any
