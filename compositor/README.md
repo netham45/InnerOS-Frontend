@@ -383,12 +383,15 @@ With the default donation, BOOT gets 4928 MiB; `ram.mib` or the existing
 desktop RAM controls require the whole-GiB DMAP build; the small-donation and
 domain-0 bring-up profiles retain their compiled defaults. Flexible memory is
 still 1 GiB. `override_vram_size` is `ceil(1.5 * vram.mib)` (6144 MiB by
-default); it is a ceiling, not a direct-memory reservation. RADV exposes one
-unified device-local heap (`radv_enable_unified_heap_on_apu=true`): device-local
-and host-visible memory come from the same direct pool, and the former static
-2/3 : 1/3 split capped host-visible memory at 960 MiB, which Path of Exile 2
-exceeds. After RAM donation the heap is limited by the direct-pool capacity left
-for the title. Static sizes do not follow transient fragmentation.
+default); it is a ceiling, not a direct-memory reservation. After RAM
+donation, RADV sizes Venus's two static heaps from the direct-pool capacity left
+for the title: device-local keeps the configured target where it fits, and GTT
+advertises the whole capacity, because both draw from the same pool and a fixed
+GTT share (960 MiB) starved games with large upload heaps (Path of Exile 2).
+`VK_EXT_memory_budget` bounds the two together by the real headroom. Heap and
+memory type indices are unchanged (one unified heap made every type
+device-local and broke scanout export). Static sizes do not follow transient
+fragmentation.
 
 `VK_EXT_memory_budget` adds the querying Vulkan instance's tracked allocations
 to its share of current headroom without exceeding the advertised heap sizes.

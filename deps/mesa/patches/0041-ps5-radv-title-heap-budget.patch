@@ -2,7 +2,7 @@ radv/ps5: separate the title heap ceiling from live aligned headroom
 
 --- /dev/null
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,52 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef RADV_PS5_HEAP_BUDGET_H
 +#define RADV_PS5_HEAP_BUDGET_H
@@ -28,11 +28,13 @@ radv/ps5: separate the title heap ceiling from live aligned headroom
 +      return (struct radv_ps5_heap_bytes){.local = total ? total : page};
 +   if (total < 2 * page)
 +      return (struct radv_ps5_heap_bytes){page, page};
-+   /* Keep the configured local target when possible. Both heaps can draw from
-+    * the same direct pool, so do not pretend GTT is an extra allocation pool. */
++   /* Keep the configured local target when possible. Both heaps draw from the
++    * same direct pool: GTT advertises all of it (a fixed GTT share starved games
++    * with large upload heaps), and radv_ps5_heap_budgets bounds the two together
++    * by the live headroom. */
 +   const uint64_t local_target = (configured - configured / 3) & ~(page - 1);
 +   const uint64_t local = radv_ps5_heap_min(local_target, total - page);
-+   return (struct radv_ps5_heap_bytes){local, total - local};
++   return (struct radv_ps5_heap_bytes){local, total};
 +}
 +
 +static inline struct radv_ps5_heap_bytes

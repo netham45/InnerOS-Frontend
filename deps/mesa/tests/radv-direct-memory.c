@@ -124,7 +124,7 @@ main(void)
 
    const struct radv_ps5_heap_bytes empty = {0};
    const struct radv_ps5_heap_bytes size = radv_ps5_heap_sizes(6912 * MIB, (11712 - 6144) * MIB, true);
-   assert(size.local == 4608 * MIB && size.gtt == 960 * MIB);
+   assert(size.local == 4608 * MIB && size.gtt == 5568 * MIB);   /* GTT advertises the whole title capacity */
    struct radv_ps5_heap_bytes fixed = radv_ps5_heap_sizes(6912 * MIB, 0, true);
    assert(fixed.local == RADV_PS5_PAGE_BYTES && fixed.gtt == RADV_PS5_PAGE_BYTES);
    fixed = radv_ps5_heap_sizes(6912 * MIB, (11712 - 6144) * MIB, false);

@@ -2524,20 +2524,15 @@ static int compositor_main(int argc, char *argv[]) {
 		if (setenv("XDG_RUNTIME_DIR", runtime_dir, 1))
 			return 1;
 	}
-	/* One heap. Device-local and host-visible memory come from the same direct pool, and the
-	 * static 2/3 : 1/3 split capped host-visible memory at 960 MiB: Path of Exile 2 holds
-	 * 1.1 GiB of it and VMA (budget-aware) refused the rest with VK_ERROR_OUT_OF_DEVICE_MEMORY. */
-	if (setenv("radv_enable_unified_heap_on_apu", "true", 1)) {
-		ps5log("cannot set radv_enable_unified_heap_on_apu errno=%d", errno);
-		return 1;
-	}
+	/* Keep RADV's split heaps rather than changing Venus's heap layout: one unified heap made
+	 * every memory type device-local and broke the scanout image export (pf74, no display). */
 	char override_vram[16];
 	snprintf(override_vram, sizeof(override_vram), "%u", ps5wl_radv_vram_mib());
 	if (setenv("override_vram_size", override_vram, 1)) {
 		ps5log("cannot set override_vram_size errno=%d", errno);
 		return 1;
 	}
-	ps5log("RADV unified heap target %u MiB (override_vram_size=%s MiB)",
+	ps5log("RADV device-local target %u MiB (override_vram_size=%s MiB)",
 		ps5wl_runtime.vram_mib, override_vram);
 	{
 		/* The title's flexible partition (param.json kernel.flexibleMemorySize): heap, stacks and RADV SHM come from it. */
