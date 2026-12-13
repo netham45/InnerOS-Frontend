@@ -393,7 +393,7 @@ The aperture is initialized lazily, after ordinary device creation.
     info->max_sparse_va_bytes = radv_ps5_vrange_space_bytes();
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
-@@ -413,11 +413,30 @@
+@@ -413,11 +413,29 @@
     /* Rebinding or unbinding changes GPU page tables immediately. The previous
      * binding must not still be used by a submitted command stream. */
     struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
@@ -406,11 +406,10 @@ The aperture is initialized lazily, after ordinary device creation.
 -      simple_mtx_unlock(&queue->submit_lock);
 -      return VK_ERROR_DEVICE_LOST;
 +   uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
-+   bool needs_wait = true;
-+#if defined(__PROSPERO__)
-+   /* A new mapping over PRT pages cannot invalidate earlier GPU reads. */
-+   needs_wait = !bo || ps5_prt_any_resident(at, size);
-+#endif
++   /* Every bind waits for submitted work, PRT pages included: a fixed kernel
++    * mapping replaces the PRT PTE while the GPU may be reading the range, and
++    * Borderlands 4 hangs the GPU right after binding 2853 such ranges unwaited. */
++   const bool needs_wait = true;
 +   uint64_t wait_ns = 0;
 +   if (needs_wait) {
 +      const uint64_t submitted = queue->submitted_seq;
