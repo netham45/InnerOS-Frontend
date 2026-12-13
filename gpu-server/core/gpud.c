@@ -921,7 +921,8 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         /* refused: vkr logged why */
     } else if (!(fd >= 0 && (reply.fd_type == VIRGL_RESOURCE_FD_SHM ||
                              reply.fd_type == VIRGL_RESOURCE_FD_OPAQUE)) &&
-               !(fd < 0 && c->direct && flags == 1 && gpud_direct_aligned_size(size) &&
+               !(fd < 0 && c->direct && flags == 1 &&
+                 (gpud_direct_aligned_size(size) || size >= GPUD_DIRECT_ROUND_MIN) &&   /* vkr rounds these (gpud_direct_route) */
                  reply.fd_type == VIRGL_RESOURCE_PS5_DIRECT &&
                  reply.vulkan_info.direct_handle != 0)) {
         failure = "renderer-fd-type";
