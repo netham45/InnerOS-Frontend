@@ -41,14 +41,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Free space for the cross-build
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
-          docker image prune --all --force
-          df -h .
+        # Detached: a cache-hit build needs little disk, and an uncached one runs long enough for this
+        # to finish underneath it (it took 87 s in the foreground of every run).
+        run: sudo nohup bash -c 'rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup; docker image prune --all --force' >/dev/null 2>&1 &
       - name: Install rootless Podman tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends podman uidmap
+          if ! command -v podman >/dev/null || ! command -v newuidmap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman uidmap
+          fi
       - name: Prepare workspace scratch
         run: |
           scratch="$GITHUB_WORKSPACE/.cache/tmp"
@@ -76,9 +77,12 @@ jobs:
           if [[ "$PS5WL_GPUD_PHASE_HIST" == 1 ]]; then
             gpud_flags+=(--phase-hist)
           fi
-          # virglrenderer and libepoxy objects come from the renderer ccache restored by ci-dependencies.
-          PS5WL_CI_CCACHE=1 PS5WL_CCACHE_DIR="$GITHUB_WORKSPACE/.cache/ccache/gpud" \
+          # virglrenderer and libepoxy objects come from the renderer ccache seed restored by ci-dependencies.
+          gpud_cc="$GITHUB_WORKSPACE/.cache/ccache/gpud"
+          PS5WL_CI_CCACHE=1 env/run bash -c 'mkdir -p "$1" && CCACHE_DIR="$1" ccache --zero-stats' -- "$gpud_cc"
+          PS5WL_CI_CCACHE=1 PS5WL_CCACHE_DIR="$gpud_cc" \
             env/run python3 gpu-server/build.py ps5 "${gpud_flags[@]}"
+          PS5WL_CI_CCACHE=1 env/run bash -c 'CCACHE_DIR="$1" ccache --show-stats' -- "$gpud_cc" > "$RUNNER_TEMP/frontend-gpud.stats"
           # The portable ABI seal's paths are relative to its own directory.
           cd "$GITHUB_WORKSPACE/build/core-release"
           LKL_TREE="$PWD" PS5WL_CORE_BLOB="$PWD/lkl-core-ps5.blob" \

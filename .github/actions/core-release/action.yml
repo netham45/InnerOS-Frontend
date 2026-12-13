@@ -26,7 +26,7 @@ runs:
         EOF' >> "$GITHUB_OUTPUT"
     - name: Restore pinned Core release assets
       id: cache
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
       with:
         mode: restore
         key: ${{ steps.key.outputs.key }}
@@ -58,7 +58,7 @@ runs:
         fi
     - name: Publish the Core release assets to the CI cache
       if: steps.cache.outputs.hit != 'true'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@71e71aafc8eb8219db13e4d711430c1c12e87533
+      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
       with:
         mode: save
         key: ${{ steps.key.outputs.key }}
