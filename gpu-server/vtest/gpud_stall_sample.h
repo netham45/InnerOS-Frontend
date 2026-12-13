@@ -1,7 +1,7 @@
 /* Names where a stalled gpud thread is blocked (compile with PS5WL_GPUD_STALL_SAMPLE=1; default off, no handler or thread otherwise).
  *
  * The watchdog (1 Hz) calls gss_sample() for a worker that has been inside one request for seconds and for whichever thread holds a
- * global lock for seconds.  A signal (SIGUSR1) makes the target thread copy its registers and the top of its stack; the watchdog thread then
+ * global lock for seconds.  A signal (GSS_SIGNAL) makes the target thread copy its registers and the top of its stack; the watchdog thread then
  * resolves the program counter, the rbp frame chain and the words found on the stack with dladdr (module + offset + exported symbol) and
  * logs one line.  The handler allocates nothing and takes no lock (the resolution is done by the caller afterwards).  A library built
  * without frame pointers gives a short chain, so the stack words are scanned as well: a return address of the blocked call shows among them.
@@ -28,6 +28,9 @@
 #define GPUD_STALL_SAMPLE_MS 3000u    /* blocked this long: sample; and again at most every 5 s */
 #define GSS_FRAMES 10u
 #define GSS_WORDS 160u
+/* SIGUSR1 is the compositor's HALT request and is blocked in every thread (ps5wl.c main), so a SIGUSR1 sample was never delivered
+ * ("signal not handled"); SIGUSR2 is the compositor watchdog, SIGRTMAX the LKL bridge kick, SIGRTMIN+8 the Venus PC profiler. */
+#define GSS_SIGNAL (SIGRTMIN + 9)
 
 struct gss_request {
     pthread_t target;
@@ -96,17 +99,17 @@ static void gss_handler(int signal_number, siginfo_t *info, void *context)
     r->done = 1;
 }
 
-/* Only when SIGUSR1 has no other consumer and is not blocked on the calling thread. */
+/* Only when GSS_SIGNAL has no other consumer and is not blocked on the calling thread. */
 static bool gss_install(void)
 {
     struct sigaction previous;
     sigset_t mask;
-    if (sigaction(SIGUSR1, NULL, &previous) || previous.sa_handler != SIG_DFL ||
-        pthread_sigmask(SIG_SETMASK, NULL, &mask) || sigismember(&mask, SIGUSR1) != 0)
+    if (GSS_SIGNAL >= SIGRTMAX || sigaction(GSS_SIGNAL, NULL, &previous) || previous.sa_handler != SIG_DFL ||
+        pthread_sigmask(SIG_SETMASK, NULL, &mask) || sigismember(&mask, GSS_SIGNAL) != 0)
         return false;
     struct sigaction action = { .sa_sigaction = gss_handler, .sa_flags = SA_SIGINFO };
     sigemptyset(&action.sa_mask);
-    if (sigaction(SIGUSR1, &action, NULL)) return false;
+    if (sigaction(GSS_SIGNAL, &action, NULL)) return false;
     gss_installed = true;
     return true;
 }
@@ -118,7 +121,7 @@ static bool gss_sample(pthread_t target, struct gss_request *r, unsigned wait_ms
     memset(r, 0, sizeof(*r));
     r->target = target;
     atomic_store_explicit(&gss_current, r, memory_order_release);
-    bool ok = !pthread_kill(target, SIGUSR1);
+    bool ok = !pthread_kill(target, GSS_SIGNAL);
     for (unsigned waited = 0; ok && !r->done && waited < wait_ms; waited++) {
         struct timespec nap = { .tv_nsec = 1000000 };
         nanosleep(&nap, NULL);
@@ -138,7 +141,7 @@ static bool gss_sample_tid(long tid, struct gss_request *r, unsigned wait_ms)
     r->tid = tid;
     r->use_tid = true;
     atomic_store_explicit(&gss_current, r, memory_order_release);
-    bool ok = !thr_kill(tid, SIGUSR1);
+    bool ok = !thr_kill(tid, GSS_SIGNAL);
     for (unsigned waited = 0; ok && !r->done && waited < wait_ms; waited++) {
         struct timespec nap = { .tv_nsec = 1000000 };
         nanosleep(&nap, NULL);
