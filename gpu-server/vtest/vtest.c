@@ -202,11 +202,11 @@ __attribute__((weak)) void ps5log(const char *fmt, ...)
 #ifndef PS5WL_GPUD_SUBMIT_PC_PROFILE
 #define PS5WL_GPUD_SUBMIT_PC_PROFILE 0
 #endif
-/* The same opt-in (GPU_SUBMIT_PC_PROFILE=1, default off) selects the stall sampler instead of the bare PC histogram: it names where a worker
+/* The stall sampler is always built (it costs nothing until a worker sits in one request for GPUD_STALL_SAMPLE_MS): it names where a worker
  * stalled in one request, and the holder of a global lock, are blocked (rip, frames, stack scan resolved with dladdr): gpud_stall_sample.h.
- * Both use SIGUSR1, so only one is installed. */
+ * The bare PC histogram (GPU_SUBMIT_PC_PROFILE=1) replaces it; both use SIGUSR1, so only one is installed. */
 #ifndef PS5WL_GPUD_STALL_SAMPLE
-#define PS5WL_GPUD_STALL_SAMPLE PS5WL_GPUD_SUBMIT_PC_PROFILE
+#define PS5WL_GPUD_STALL_SAMPLE (!PS5WL_GPUD_SUBMIT_PC_PROFILE)
 #endif
 #if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
 #include "gpud_stall_sample.h"
