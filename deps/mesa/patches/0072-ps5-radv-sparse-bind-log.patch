@@ -1,0 +1,81 @@
+radv/ps5: log every sparse bind, piece and unbind, and each sparse queue submission
+
+Borderlands 4 dies around its first large sparse batch; the stream must show what each
+bind maps (VA, length, backing BO physical/pieces/kind) and when the batch starts and ends.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -334,6 +334,8 @@
+               (uint64_t)(uintptr_t)at, len, (uint64_t)physical, PRT_PROTECTION, (uint32_t)rc);
+       return prt_fail("bind piece", rc);
+    }
++   prt_log("piece va=0x%016" PRIx64 " len=0x%" PRIx64 " phys=0x%016" PRIx64 " rc=0",
++           (uint64_t)(uintptr_t)at, len, (uint64_t)physical);
+    prt_residency((uint64_t)(uintptr_t)at, len, true);
+    return true;
+ }
+@@ -347,6 +349,12 @@
+    const bool valid = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
+                       len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
+    bool ok = valid;
++   prt_log("bind #%" PRIuFAST64 " va=0x%016" PRIx64 " len=0x%" PRIx64 " bo_cpu=0x%016" PRIx64 " bo_bytes=0x%" PRIx64
++           " off=0x%" PRIx64 " bo_phys=0x%016" PRIx64 " pieces=%u shared=%d window=%d balloon=%u valid=%d",
++           atomic_load_explicit(&bind_attempts, memory_order_relaxed), va, len,
++           bo ? (uint64_t)(uintptr_t)bo->cpu : 0, bo ? bo->bytes : 0, off, bo ? (uint64_t)bo->physical : 0,
++           bo ? bo->piece_count : 0, bo ? (int)bo->shared : -1, bo ? (int)bo->window_replay : -1,
++           bo ? bo->balloon_count : 0, (int)valid);
+    if (ok) {
+       struct prt_map_data map = {va};
+       if (bo->piece_count)
+@@ -411,6 +419,7 @@
+    } else {
+       atomic_fetch_add_explicit(&unbind_success, 1, memory_order_relaxed);
+    }
++   prt_log("unbind va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32, va, len, (uint32_t)rc);
+    prt_record(false, va, len, rc);
+    prt_changed();
+    prt_summary(false);
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -9,6 +9,9 @@
+  */
+ 
+ #include "radv_queue.h"
++#include <inttypes.h>
++#include <stdio.h>
++#include "util/os_time.h"
+ #if defined(__PROSPERO__) && PS5WL_PF
+ #include "radv_instance.h"
+ #include "winsys/ps5/radv_ps5_pf.h"
+@@ -194,6 +197,20 @@
+ {
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+ 
++   if (submission->buffer_bind_count || submission->image_opaque_bind_count || submission->image_bind_count) {
++      uint64_t entries = 0;
++      for (uint32_t i = 0; i < submission->buffer_bind_count; ++i)
++         entries += submission->buffer_binds[i].bindCount;
++      for (uint32_t i = 0; i < submission->image_opaque_bind_count; ++i)
++         entries += submission->image_opaque_binds[i].bindCount;
++      for (uint32_t i = 0; i < submission->image_bind_count; ++i)
++         entries += submission->image_binds[i].bindCount;
++      fprintf(stderr, "radv/ps5: sparse submit buffers=%u opaque=%u images=%u entries=%" PRIu64 " waits=%u signals=%u cmdbufs=%u t=%" PRIu64 "\n",
++              submission->buffer_bind_count, submission->image_opaque_bind_count, submission->image_bind_count, entries,
++              submission->wait_count, submission->signal_count, submission->command_buffer_count, os_time_get_nano());
++      fflush(stderr);
++   }
++
+    /* Where a bind changes the mappings at once, the work the waits stand for
+     * must be done with the old ones first. */
+    if (pdev->info.has_sparse_cpu_binds && submission->wait_count &&
+@@ -221,6 +238,10 @@
+          return result;
+    }
+ 
++   if (submission->buffer_bind_count || submission->image_opaque_bind_count || submission->image_bind_count) {
++      fprintf(stderr, "radv/ps5: sparse submit done t=%" PRIu64 "\n", os_time_get_nano());
++      fflush(stderr);
++   }
+    return VK_SUCCESS;
+ }
+ 
