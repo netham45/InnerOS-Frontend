@@ -1,0 +1,153 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: zero-block residency for SMEM-readable sparse buffers
+
+GFX10 SMEM loads from a null PRT page fail or hang. Sparse-residency
+buffers that RADV flags RADEON_FLAG_EMULATE_SPARSE_RESIDENCY (storage,
+uniform or device-address usage: every vkd3d-proton reserved buffer) map
+their unbound pages to one shared zeroed block, GPU-read-only, instead
+of null PRT PTEs, at creation and on every unbind.
+---
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_bo.c src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+index bcf4365..3a97de8 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -133,6 +133,16 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
+       bo->queue = ws->queue;
+       bo->flags = flags;
+       bo->sparse = true;
++#if defined(__PROSPERO__)
++      if ((flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY) && bo->memory.prt_external) {
++         if (!ps5_prt_bind_zero(bo->memory.cpu, bo->memory.bytes)) {
++            radv_ps5_vrange_release(&bo->memory);
++            free(bo);
++            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         }
++         bo->emulate_residency = true;
++      }
++#endif
+       bo->base.va = (uint64_t)(uintptr_t)bo->memory.cpu;
+       bo->base.size = size;
+       bo->base.is_local = true;
+@@ -515,8 +525,14 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo
+ #if defined(__PROSPERO__)
+    ps5_prt_record_bind_wait(wait_ns);
+ #endif
+-   const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
+-                        : radv_ps5_vrange_unbind(at, size);
++   bool done;
++#if defined(__PROSPERO__)
++   if (!bo && range->emulate_residency)
++      done = ps5_prt_bind_zero(at, size);
++   else
++#endif
++      done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
++                : radv_ps5_vrange_unbind(at, size);
+ #ifdef __PROSPERO__
+    if (done && bo)
+       __atomic_store_n(&radv_ps5_winsys(rws)->sparse_seen, true, __ATOMIC_RELAXED);
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_platform.h src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+index 9062406..0eb54cf 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -162,6 +162,8 @@ bool ps5_prt_any_resident(void *va, uint64_t len);
+ void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
+ bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
+ bool ps5_prt_release(void *va, uint64_t len);
++/* Maps every page of a sparse range to the shared zeroed block, GPU-read-only. */
++bool ps5_prt_bind_zero(void *va, uint64_t len);
+ void ps5_prt_dump_recent(void);
+ void ps5_prt_sparse_created(uint64_t bytes);
+ void ps5_prt_sparse_destroyed(uint64_t bytes);
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_prt.c src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+index 5bf9d13..6ed6c76 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -11,6 +11,7 @@
+ #include <stdio.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <time.h>
+ 
+ /* Retail's 64-GiB starting address leaves room below ordinary BO VA at
+@@ -432,4 +433,66 @@ ps5_prt_release(void *address, uint64_t len)
+ {
+    return ps5_prt_unmap_to_prt(address, len);
+ }
++
++/* GFX10 SMEM-on-null-PRT workaround (ac_nir_fixup_smem_loads_null_prt.c:
++ * "SMEM reads on a NULL PRT page fail or hang depending on the hw gen").
++ * Upstream amdgpu keeps a zero-mapped LOW alias of each sparse-residency
++ * buffer and masks a VA control bit in every SMEM load. This winsys maps BOs
++ * at their CPU address, so host-pointer imports can carry any VA bit and no
++ * control bit is safe to mask. Instead, the unbound pages of such a buffer
++ * (RADEON_FLAG_EMULATE_SPARSE_RESIDENCY: sparse residency with storage,
++ * uniform or device-address usage) map one shared zeroed 2-MiB block,
++ * GPU-read-only, rather than null PRT PTEs: SMEM and VMEM reads of them
++ * return zero; a GPU write to an unbound page faults once (no retry) instead
++ * of being discarded. */
++#define PRT_ZERO_BYTES UINT64_C(0x200000)
++#define PRT_ZERO_PROTECTION (0x01 | PS5_KERNEL_PROT_GPU_READ)
++#define PRT_ZERO_DIRECT_TYPE 12
++static int64_t prt_zero_physical = -1;
++
++static bool
++prt_zero_block_locked(void)
++{
++   if (prt_zero_physical >= 0)
++      return true;
++   int64_t physical = -1;
++   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), PRT_ZERO_BYTES, PRT_ZERO_BYTES,
++                                     PRT_ZERO_DIRECT_TYPE, &physical) != 0)
++      return false;
++   void *cpu = NULL;
++   if (sceKernelMapDirectMemory(&cpu, PRT_ZERO_BYTES, PRT_PROTECTION, 0, physical, PRT_ZERO_BYTES) != 0) {
++      sceKernelReleaseDirectMemory(physical, PRT_ZERO_BYTES);
++      return false;
++   }
++   memset(cpu, 0, PRT_ZERO_BYTES);
++   radv_ps5_cpu_flush(cpu, PRT_ZERO_BYTES);
++   sceKernelMunmap(cpu, PRT_ZERO_BYTES);
++   prt_zero_physical = physical;
++   return true;
++}
++
++bool
++ps5_prt_bind_zero(void *address, uint64_t len)
++{
++   uint64_t va = (uint64_t)(uintptr_t)address;
++   pthread_mutex_lock(&prt.lock);
++   int32_t rc = prt_valid_locked(va, len) && prt_zero_block_locked() ? 0 : -1;
++   for (uint64_t done = 0; !rc && done < len;) {
++      const uint64_t at = va + done, offset = at & (PRT_ZERO_BYTES - 1);
++      const uint64_t piece = len - done < PRT_ZERO_BYTES - offset ? len - done : PRT_ZERO_BYTES - offset;
++      void *mapped = (void *)(uintptr_t)at;
++      rc = sceKernelMapDirectMemory(&mapped, piece, PRT_ZERO_PROTECTION, PS5_KERNEL_MAP_FIXED,
++                                    prt_zero_physical + (int64_t)offset, RADV_PS5_PAGE_BYTES);
++      if (!rc && mapped != (void *)(uintptr_t)at)
++         rc = -1;
++      done += piece;
++   }
++   if (!rc)
++      prt_residency(va, len, false);
++   prt_log("zero va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32, va, len, (uint32_t)rc);
++   prt_record(false, va, len, rc);
++   prt_changed();
++   pthread_mutex_unlock(&prt.lock);
++   return !rc;
++}
+ #endif
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index d615324..701d4f9 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -152,6 +152,9 @@ struct radv_ps5_bo {
+    /* A sparse resource's range (RADEON_FLAG_VIRTUAL): memory is the reserved
+     * range, and buffers are bound into it. */
+    bool sparse;
++   /* RADEON_FLAG_EMULATE_SPARSE_RESIDENCY: unbound pages map the shared zero
++    * block instead of null PRT PTEs (GFX10 SMEM-on-null-PRT hang). */
++   bool emulate_residency;
+    /* Host memory the application owns (buffer_from_ptr), which the buffer
+     * does not free. */
+    bool imported;
