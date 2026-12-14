@@ -1,0 +1,17 @@
+radv/ps5: map sparse binds with CPU+GPU read/write only (0x33), like every other GPU mapping
+
+PRT_PROTECTION was 0xf3: the extra 0xc0 bits grant a third agent read/write (kernel
+0xabb38b-0xabb393 pairs 0x40/0x80 like CPU 0x01/0x02 and GPU 0x10/0x20). Borderlands 4 dies
+right after binding ~2000 such ranges.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -19,7 +19,7 @@
+ #define PRT_LIMIT UINT64_C(0x4000000000)
+ #define PRT_MIN_BYTES UINT64_C(0x400000000)
+ #define PRT_RESERVE_FLAG 0x80
+-#define PRT_PROTECTION 0xf3
++#define PRT_PROTECTION 0x33 /* CPU and GPU read/write, as every other GPU mapping; 0xc0 also granted the third agent (AMPR) access */
+ 
+ static struct {
+    pthread_mutex_t lock;
