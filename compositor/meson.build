@@ -205,22 +205,6 @@ executable('ps5wl', sources, include_directories: includes,
   link_args: kernel_copy_link_args + ps5wl_only_link_args,
   install_rpath: ps5_install_rpath,
   install: true)
-if meson.is_cross_build() and get_option('session')
-  # E3: 2D zero-copy GPU-access oracle (resident core fixture, no guest).
-  zc2d_loader = get_option('loader_src_dir')
-  executable('ps5wl-zc2d',
-    ['tests/zc2d-oracle.c', 'src/backend/ps5/safety.c', pdisp_sources, '../common/ps5log/ps5log.c',
-     'src/session_ps5_sys.c', 'src/kernel_copy_sync.c',
-     zc2d_loader / 'ml_lib1060.c', zc2d_loader / 'phase2_router1060.c',
-     zc2d_loader / 'phase3_module1060.c', zc2d_loader / 'firmware_profile1060.c',
-     zc2d_loader / 'kdlsym.c', zc2d_loader / 'paging.c', zc2d_loader / 'util.c',
-     zc2d_loader / 'loader_fw_table.c'] + pf_sources,
-    include_directories: includes + [include_directories('src/backend/ps5'),
-      include_directories('../gpu-server/include')],
-    dependencies: deps,
-    link_args: kernel_copy_link_args + ['-lvulkan'],
-    build_by_default: false)
-endif
 if meson.is_cross_build() and get_option('videoout_zc_probe')
   # Separate console diagnostic, never linked into ps5wl or its session image.
   executable('videoout-zc-probe.elf',
