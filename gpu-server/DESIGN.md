@@ -1432,7 +1432,11 @@ Opt in at gpud startup with `PS5WL_VENUS_PROFILE='64 1 0'`, or the same
 three values in the PS5 host file `/data/inneros/venus-profile`: time every
 Nth batch (2–65536; `0` disables), PC sampling (`1` enables), renderer
 context filter (`0` covers active 128 KiB rings). E.g. `0 1 0` collects PCs
-without timing opcodes. Remove the file before launching a normal run. The
+without timing opcodes. An optional fourth value selects the descriptor/command
+pool lanes for the filtered context: `0` (default) dispatches inline on the ring
+thread, `1` runs the pool-width model inline, `2` runs pools on worker threads.
+Lanes are off unless this value asks for them: forcing workers on every context
+cost native SotTR 5–7× per ring command. Remove the file before launching a normal run. The
 setting is host-only and isn't read by the guest. The PC profiler reserves
 `SIGRTMIN+8` only when its process-wide disposition is default. It targets
 only registered ring pthreads, temporarily unblocking the diagnostic signal

@@ -122,6 +122,7 @@ void venus_sparse_lost(uint32_t ctx, struct venus_sparse_stats *s,
 uint64_t venus_thread_cpu_ns(void) { return time_ns(CLOCK_THREAD_CPUTIME_ID); }
 
 static unsigned opcode_every;
+static unsigned lane_mode, lane_context;
 
 void venus_profile_start(void)
 {
@@ -129,24 +130,32 @@ void venus_profile_start(void)
     if (!ps5pf_enabled("venus"))
         return;
 #endif
-    unsigned every = 0, pc = 0, context = 0;
+    unsigned every = 0, pc = 0, context = 0, lanes = 0;
 #ifdef PS5WL_PS5
     FILE *f = fopen("/data/inneros/venus-profile", "r");
     if (f) {
-        if (fscanf(f, "%u %u %u", &every, &pc, &context) < 1)
-            every = pc = context = 0;
+        /* Optional fourth value: pool-width model (1) or opt-in workers (2). */
+        if (fscanf(f, "%u %u %u %u", &every, &pc, &context, &lanes) < 1)
+            every = pc = context = lanes = 0;
         fclose(f);
     }
 #endif
     const char *env = getenv("PS5WL_VENUS_PROFILE");
     if (env) {
-        every = pc = context = 0;
-        if (sscanf(env, "%u %u %u", &every, &pc, &context) < 1)
-            every = pc = context = 0;
+        every = pc = context = lanes = 0;
+        if (sscanf(env, "%u %u %u %u", &every, &pc, &context, &lanes) < 1)
+            every = pc = context = lanes = 0;
     }
     opcode_every = every >= 2 && every <= 65536 ? every : 0;
     if (opcode_every) ps5log("gpud venus timing enabled one batch in %u", opcode_every);
     if (pc == 1) venus_pc_start(context);
+    lane_mode = lanes <= 2 ? lanes : 0;
+    lane_context = context;
+}
+
+unsigned venus_lane_mode(uint32_t context)
+{
+    return !lane_context || lane_context == context ? lane_mode : 0;
 }
 
 void venus_profile_stop(void)

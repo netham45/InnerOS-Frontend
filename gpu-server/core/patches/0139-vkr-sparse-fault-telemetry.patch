@@ -56,7 +56,7 @@ at most once per five seconds through the gpud logger.
 +#endif
 +
     atomic_init(&ctx->cs_fatal_error, false);
-    ctx->lane_mode = 2;
+    ctx->lane_mode = venus_lane_mode(ctx_id);
     if (ctx->lane_mode) {
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
