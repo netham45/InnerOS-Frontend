@@ -41,23 +41,25 @@ int ps5wl_gpud_rammap_enable(const struct ps5wl_gpud_rammap_ops *ops,
 }
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes);
 int ps5wl_session_rammap_finish(bool boot_failed);
-unsigned long long ps5wl_session_rammap_pick_va(unsigned long long bytes);
+unsigned long long ps5wl_session_rammap_reserve(unsigned long long bytes, unsigned long long align);
 int main(void) {
     fake_ram = RAM;
-    /* g35: windows are raw PTEs the VM map cannot see. Every range handed to
-     * the library is RESERVED: picks never overlap, and unrelated mmaps made
-     * while windows are live (and after UNMAP) never land inside any of them. */
+    /* g35: windows are page tables the VM map cannot see. Every range handed to
+     * the library is RESERVED, 1 GiB aligned: reservations never overlap, and
+     * unrelated mmaps made while windows are live (and after UNMAP) never land
+     * inside any of them. */
     {
-        unsigned long long a = ps5wl_session_rammap_pick_va(32768), b = ps5wl_session_rammap_pick_va(32768),
-                           c = ps5wl_session_rammap_pick_va(2ull << 30);
-        CHECK(a && b && c && !((a | b | c) & 0x3fff));
-        CHECK(a != b && (b >= a + 32768 || a >= b + 32768));
-        struct { unsigned long long va, len; } held[] = {{a, 32768}, {b, 32768}, {c, 2ull << 30}};
+        const unsigned long long gib = 1ull << 30;
+        unsigned long long a = ps5wl_session_rammap_reserve(3 * gib, gib), b = ps5wl_session_rammap_reserve(3 * gib, gib);
+        CHECK(a && b && !((a | b) & (gib - 1)));
+        CHECK(a != b && (b >= a + 3 * gib || a >= b + 3 * gib));
+        CHECK(!ps5wl_session_rammap_reserve(0, gib) && !ps5wl_session_rammap_reserve(gib + 0x1000, gib) && !ps5wl_session_rammap_reserve(gib, 3));
+        struct { unsigned long long va, len; } held[] = {{a, 3 * gib}, {b, 3 * gib}};
         for (unsigned i = 0; i < 4000; i++) {
             size_t len = 4096u * (1 + (i % 64));
             void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
             CHECK(p != MAP_FAILED);
-            for (unsigned h = 0; h < 3; h++)
+            for (unsigned h = 0; h < 2; h++)
                 CHECK((unsigned long long)(uintptr_t)p + len <= held[h].va || held[h].va + held[h].len <= (unsigned long long)(uintptr_t)p);
             if (i % 3) munmap(p, len); /* keep a third live so the address space churns */
         }
@@ -94,7 +96,7 @@ int main(void) {
     void *addresses[3] = {0}, *token = NULL;
     CHECK(callbacks.attach(callback_opaque, runs, 3, addresses, &token) == 0);
     CHECK(token && live == 1 && callbacks.live(callback_opaque) == 1);
-    CHECK((uintptr_t)addresses[0] % 0x4000 == 0x100);
+    CHECK((uintptr_t)addresses[0] % 0x1000 == 0x100);
     /* Unrelated allocations while a window is LIVE must never land on it
      * (its PTEs are invisible to the VM map; only the reservation protects it). */
     for (unsigned i = 0; i < 4000; i++) {

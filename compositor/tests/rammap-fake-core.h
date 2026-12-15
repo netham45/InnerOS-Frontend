@@ -25,6 +25,15 @@ static unsigned barrier;
 #endif
 static unsigned map_hwm;                        /* slots ever used: scans stop here */
 static struct { uint64_t va, length; } mappings[FAKE_MAPPINGS];
+/* The core's windows: 1 GiB of the process's reserved arena whose PDPE the core owns; MAP only inside one. */
+static uint64_t fake_wins[8];
+static unsigned fake_nwins;
+static int fake_win_of(uint64_t va, uint64_t bytes) {
+    for (unsigned w = 0; w < fake_nwins; w++)
+        if (va >= fake_wins[w] && va - fake_wins[w] < LKL_RAMMAP_WINDOW_BYTES && bytes <= LKL_RAMMAP_WINDOW_BYTES - (va - fake_wins[w]))
+            return (int)w;
+    return -1;
+}
 /* The PS5 SDK's reservation (an entry with no backing): host stand-in. */
 int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment) {
     (void)flags; (void)alignment;
@@ -37,6 +46,10 @@ int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, s
     if (p + over > a + length) munmap(a + length, (size_t)(p + over - (a + length)));
     *address = a;
     return 0;
+}
+/* The window range handed back to the core before its first OPEN. */
+int32_t sceKernelMunmap(void *address, size_t length) {
+    return munmap(address, length);
 }
 /* Host HALT model for the gpud quiesce tests, inert unless its env is set.
  * GPUD_HOST_HALT_REQUEST_FILE appearing = core HALT began: the barrier becomes REQUESTED.
@@ -67,6 +80,7 @@ static void fake_core_poll_triggers(void) {
             revoked++;
         }
         live = 0;
+        fake_nwins = 0;
         atomic_store(&frame_ready, false);
         atomic_store(&fake_gone, true);
         fprintf(stderr, "fake core: guest RAM released, %u windows revoked, QUERY now ENXIO\n", revoked);
@@ -77,13 +91,30 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
     struct lkl_ctl_rammap_args *a = argument;
     fake_core_poll_triggers();
     if (operation != LKL_CTL_RAMMAP || a->size != sizeof(*a)) return -EINVAL;
-    if (a->cmd == LKL_RAMMAP_QUERY || a->cmd == LKL_RAMMAP_MAP) {
+    if (a->cmd == LKL_RAMMAP_QUERY || a->cmd == LKL_RAMMAP_MAP || a->cmd == LKL_RAMMAP_WINDOW_OPEN) {
         const char *path = getenv(a->cmd == LKL_RAMMAP_QUERY ?
                                   "GPUD_HOST_BAD_QUERY_FILE" : "GPUD_HOST_DEAD_FILE");
         if (!atomic_load(&frame_ready) || (path && !access(path, F_OK)))
             return -ENXIO;
     }
     switch (a->cmd) {
+    case LKL_RAMMAP_WINDOW_OPEN:
+        if (a->va & (LKL_RAMMAP_WINDOW_BYTES - 1)) return -EINVAL;
+        if (fake_win_of(a->va, 1) >= 0) return -EEXIST;
+        if (fake_nwins == sizeof(fake_wins) / sizeof(fake_wins[0])) return -ENOMEM;
+        fake_wins[fake_nwins++] = a->va;
+        break;
+    case LKL_RAMMAP_WINDOW_CLOSE: {
+        int w = fake_win_of(a->va, 1);
+        if (w < 0 || fake_wins[w] != a->va) return -ENOENT;
+        for (unsigned i = 0; i < map_hwm; i++) if (mappings[i].length && fake_win_of(mappings[i].va, 1) == w) {
+            mmap((void *)(uintptr_t)mappings[i].va, mappings[i].length, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+            mappings[i].length = 0;
+            live--;
+        }
+        fake_wins[w] = fake_wins[--fake_nwins];
+        break;
+    }
     case LKL_RAMMAP_MAP: {
         if (fail_map) { fail_map--; return -EIO; }
         /* Host fault injection for gpud tests: the file named by
@@ -107,14 +138,19 @@ int ps5wl_core_ctl(unsigned operation, void *argument) {
                 }
             }
         }
-        if (!a->count || a->count > LKL_RAMMAP_MAX_SEGS || (a->va & 0x3fff)) return -EINVAL;
+        if (!a->count || a->count > LKL_RAMMAP_MAX_SEGS || (a->va & 0xfff)) return -EINVAL;
+        {
+            uint64_t total_len = 0;
+            for (unsigned i = 0; i < a->count; i++) total_len += a->seg[i].len;
+            if (fake_win_of(a->va, total_len) < 0) return -ENOENT;   /* no open window holds the range */
+        }
         unsigned slot = 0;
         while (slot < map_hwm && mappings[slot].length) slot++;
         if (slot == FAKE_MAPPINGS) return -ENOMEM;
         if (slot == map_hwm) map_hwm++;
         uint64_t at = a->va;
         for (unsigned i = 0; i < a->count; i++) {
-            if (!a->seg[i].len || ((a->seg[i].len | a->seg[i].frame_off) & 0x3fff) ||
+            if (!a->seg[i].len || ((a->seg[i].len | a->seg[i].frame_off) & 0xfff) ||
                 a->seg[i].frame_off > fake_ram || a->seg[i].len > fake_ram - a->seg[i].frame_off)
                 return -EINVAL;
             /* Raw-PTE model: the core enters PTEs into the (reserved) range and

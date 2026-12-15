@@ -41,46 +41,45 @@ static void rammap_log(const char *fmt, ...)
     wlr_log(WLR_INFO, "%s", text);
 }
 
-/* RAMMAP windows are raw PTEs the core enters into the caller's pmap: the
- * kernel's VM map knows nothing about them. A VA that is merely "unmapped"
- * (mmap + munmap, which is all the library's default pick does) is therefore
- * free for ANY other mmap in this process (Mesa, RADV, libc, thread stacks)
- * and was even handed out twice by the self-test itself (g35, step 7). Every
- * range the library may enter PTEs into is RESERVED in the VM map with
- * sceKernelReserveVirtualRange (what RADV uses for its own windows: an entry
- * with no backing and no budget charge) and the reservation is never
- * released while the process lives, so no allocator can land on a live
- * window, before or after it is mapped or unmapped. */
+/* RAMMAP windows are page tables the core owns: it points the PDPE of one 1 GiB-aligned GiB of this process at a page directory of its own, and edits 4 KiB PTEs there. Sony's VM map knows nothing about
+ * them, so before a window is opened the process must hold its VA (nothing else, Mesa, RADV, libc, thread stacks, may take it): the whole arena (the windows and the GiB that holds the anchor beside them) is
+ * RESERVED once with sceKernelReserveVirtualRange (what RADV uses for its own windows: an entry with no backing and no budget charge), 1 GiB aligned. Each window's GiB is given back (ps5wl_session_rammap_release)
+ * just before that window's FIRST open; the core inserts its own vm entry over it (protection NONE: mprotect / madvise / fork-copy cannot make Sony walk into its tables, and a fault in a gap fails cleanly),
+ * keeps it across HALT and drops it at process exit. Nothing may munmap or mremap a window's range meanwhile. */
 extern int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t alignment);
-static struct { uint64_t va, len; } picked[8];
-static unsigned picked_n;
-static pthread_mutex_t pick_lock = PTHREAD_MUTEX_INITIALIZER;
-unsigned long long ps5wl_session_rammap_pick_va(unsigned long long bytes)
+static pthread_mutex_t reserve_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned reserved_n;
+unsigned long long ps5wl_session_rammap_reserve(unsigned long long bytes, unsigned long long align)
 {
-    const uint64_t group = 0x4000;
     unsigned long long result = 0;
-    pthread_mutex_lock(&pick_lock);
-    if (bytes && !(bytes & (group - 1)) && picked_n < sizeof(picked) / sizeof(picked[0])) {
+    pthread_mutex_lock(&reserve_lock);
+    if (bytes && align && !(align & (align - 1)) && !(bytes & (align - 1))) {
         void *at = NULL;
-        if (sceKernelReserveVirtualRange(&at, (size_t)bytes, 0, (size_t)group) == 0 && at &&
-            !((uintptr_t)at & (group - 1))) {
-            picked[picked_n].va = (uint64_t)(uintptr_t)at;
-            picked[picked_n].len = bytes;
-            picked_n++;
+        if (sceKernelReserveVirtualRange(&at, (size_t)bytes, 0, (size_t)align) == 0 && at &&
+            !((uintptr_t)at & (align - 1))) {
+            reserved_n++;
             result = (uintptr_t)at;
         }
     }
-    pthread_mutex_unlock(&pick_lock);
+    pthread_mutex_unlock(&reserve_lock);
     if (!result)
-        wlr_log(WLR_ERROR, "ps5wl rammap: VA reservation of %llu bytes refused (reserved ranges so far: %u)",
-                bytes, picked_n);
+        wlr_log(WLR_ERROR, "ps5wl rammap: VA reservation of %llu bytes (alignment %llu) refused (reserved ranges so far: %u)",
+                bytes, align, reserved_n);
     return result;
+}
+
+/* The window's GiB goes back just before its first WINDOW_OPEN: the core then inserts its own vm entry over the range (object-less, protection NONE), which proves nothing else holds it. */
+extern int32_t sceKernelMunmap(void *address, size_t length);
+static int ps5wl_session_rammap_release(unsigned long long va, unsigned long long bytes)
+{
+    return sceKernelMunmap((void *)(uintptr_t)va, (size_t)bytes) == 0 ? 0 : -EIO;
 }
 
 static const struct ps5wl_rammap_ops core_ops = {
     .ctl = ps5wl_core_ctl,
     .log = rammap_log,
-    .pick_va = ps5wl_session_rammap_pick_va,
+    .reserve = ps5wl_session_rammap_reserve,
+    .release = ps5wl_session_rammap_release,
 };
 
 static int gpud_rammap_attach(void *opaque,
@@ -222,7 +221,9 @@ static void *rammap_boot_worker(void *unused)
         return NULL;
     }
     struct ps5wl_rammap_selftest test = {0};
-    rc = ps5wl_rammap_selftest(&core_ops, preflight.guest_ram_bytes, &test);
+    pthread_mutex_lock(&rammap.lock);                     /* the arena and its windows are the budget's: serialized with attach/detach and the watcher */
+    rc = ps5wl_rammap_selftest(&core_ops, &rammap.budget, preflight.guest_ram_bytes, &test);
+    pthread_mutex_unlock(&rammap.lock);
     if (!rc && (!test.ok || test.leaked_maps)) rc = -EIO;
     if (!rc) rc = ps5wl_rammap_quiesce_arm(&core_ops);
     if (!rc) {
@@ -251,7 +252,7 @@ static void *rammap_boot_worker(void *unused)
 
 int ps5wl_session_rammap_begin(uint64_t guest_ram_bytes)
 {
-    if (!guest_ram_bytes || (guest_ram_bytes & 0x3fffu)) return -EINVAL;
+    if (!guest_ram_bytes || (guest_ram_bytes & 0xfffu)) return -EINVAL;
     if (preflight.started) return -EALREADY;
     preflight.guest_ram_bytes = guest_ram_bytes;
     rammap.guest_ram_bytes = guest_ram_bytes;

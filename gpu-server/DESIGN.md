@@ -839,8 +839,8 @@ legacy copy-based commands `EOPNOTSUPP`. No anonymous, direct, or Venus-pool
 staging allocation is a PS5 fallback.
 
 The BOOT-time preflight waits for the core's guest-RAM frame table (RAMMAP
-QUERY returns `ENXIO` until BOOT reserves it), then probes exactly one 16 KiB
-group with read-only and read-write aliases in the gpud process, unmaps both,
+QUERY returns `ENXIO` until BOOT reserves it), then probes two scattered 4 KiB pages
+(guest frame 0 and the last frame) with read-only and read-write aliases in the gpud process, unmaps both,
 and arms the HALT quiesce barrier. `GET_PARAM(0x10A1)` returns valid=1 only
 after this succeeds. The core gates its first virgl GPU probe on that
 capability, with a bounded BOOT refusal rather than silently booting software
@@ -850,9 +850,10 @@ same accepted donation and guest-RAM length.
 Each `RESOURCE_ATTACH_RUNS(0x10A)` chunk carries the global resource ID,
 total run count, start index, count (at most 128) and 64-bit guest-frame
 offset/32-bit byte length per run. The final chunk maps all runs via bounded
-16 KiB-granule windows packed in a 2 GiB virtual arena and attaches them to
-vrend as borrowed iovs. The library caps live mappings at 1 GiB / 4,000
-calls / 512 page-table pages and validates every guest offset against the
+4 KiB-exact mappings in 1 GiB windows of a reserved arena (the core owns each window's page tables, see
+lkl-freebsd `docs/PS5_OWNED_PAGE_TABLES.md`) and attaches them to
+vrend as borrowed iovs. A run costs exactly the 4 KiB pages it touches. The library caps live mappings at
+1 GiB of real bytes / 32,000 calls and validates every guest offset against the
 BOOT length; refusals return a positive errno for that resource only.
 Failed UNMAP keeps the guest pages pinned and a token for retry; peer EOF
 cannot recycle them. HALT requests quiescence off the Wayland main thread:

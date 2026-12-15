@@ -105,7 +105,7 @@ def run(exe):
                 return conn.recv(GET_STATUS, 1)[0]
 
             # g37's first 3D resources: one 4096 B run, then a scattered one. The
-            # offsets are NOT 16 KiB aligned: the library rounds out to groups.
+            # offsets are NOT 16 KiB aligned: the library widens each run to the 4 KiB pages it touches.
             rid1, runs1 = 101, [(0x21800, 0x1000)]
             size1 = 0x1000
             check('buffer resource created', status(a, CREATE, [rid1, 0, 64, 16, size1, 1, 1, 1, 0, 0, 0]) == 0)
