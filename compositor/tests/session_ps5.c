@@ -39,15 +39,11 @@ uint64_t ps5wl_session_test_core_text_hash(size_t *bytes);
 static int failures;
 #define CHECK(cond, what) do { if (!(cond)) { fprintf(stderr, "FAIL %s (line %d)\n", what, __LINE__); failures++; } } while (0)
 #define QUARTET_REPORT(addr) \
-	"recolour_refused why 6 slot 2 pfn 0 order 0 index 0 flags 0\n" \
-	"range 0\nrehome_failed 0\nretry_exhausted 0\n" \
-	"shared_unaligned_mmap 0\nshared_mixed 0\n" \
-	"quartet_cache_orphans 0\ncache_alloc_fallback 0\n" \
-	"recoloured 0\nsigbus_erange 0\nsigbus_eopnotsupp 0\n" \
+	"fault_calls 0\nsigbus_erange 0\nsigbus_eopnotsupp 0\n" \
 	"sigbus_enomem 0\nsigbus_eio 0\nsigbus_vm_fault 1\n" \
 	"sigbus_last_addr " addr "\nsigbus_last_cause 4\n"
 #define QUARTET_SHMEM_REPORT(addr) \
-	"snapshot-file /proc/lkl_quartet\n" QUARTET_REPORT(addr) \
+	"snapshot-file /proc/lkl_projection\n" QUARTET_REPORT(addr) \
 	"snapshot-file /proc/lkl_shmem\nshmem_alloc_pages 7\n"
 
 /* ---- the trace every fake appends to ---- */
@@ -204,10 +200,10 @@ void _wlr_log(int importance, const char *fmt, ...) {
 		if (strstr(journal_log_line, "Plasma Wayland started"))
 			plasma_log_messages++;
 		{	/* The guest-text forwarder (guest_log.h) logs a snapshot report LINE BY LINE; the checks below compare the whole unabridged quartet/shmem report, so
-			 * rebuild it here: from its first line ("snapshot-file /proc/lkl_quartet") to its last ("shmem_alloc_pages"), each line newline-terminated. */
+			 * rebuild it here: from its first line ("snapshot-file /proc/lkl_projection") to its last ("shmem_alloc_pages"), each line newline-terminated. */
 			static int acc_active;
 			const char *body = strstr(journal_log_line, "guest-process: ");
-			if (body != NULL && strstr(body, "guest-process: snapshot-file /proc/lkl_quartet") == body) {
+			if (body != NULL && strstr(body, "guest-process: snapshot-file /proc/lkl_projection") == body) {
 				acc_active = 1;
 				quartet_last_line[0] = 0;
 			}
@@ -217,7 +213,7 @@ void _wlr_log(int importance, const char *fmt, ...) {
 				if (strstr(body, "shmem_alloc_pages"))
 					acc_active = 0;
 			}
-			if (strstr(journal_log_line, "recolour_refused"))
+			if (strstr(journal_log_line, "fault_calls 0"))
 				quartet_log_messages++;
 		}
 		if (strstr(journal_log_line, "quartet-shmem status=0"))
@@ -580,11 +576,11 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 				"/usr/bin/awk 'FNR == 1 { printf \"snapshot-file %s\\n\", FILENAME } "
 				"{ if (length($0) == 0) { print \"\"; next } "
 				"for (i = 1; i <= length($0); i += 400) print substr($0, i, 400) }' "
-				"/proc/lkl_quartet /proc/lkl_shmem 2>&1; rc=$?; "
+				"/proc/lkl_projection /proc/lkl_shmem 2>&1; rc=$?; "
 				"printf 'quartet-shmem status=%d\\n' \"$rc\"; exit \"$rc\"\0";
 			static const char fbdev[] = "/bin/sh\0-c\0"
 				"printf '\\nfbdev: cmdline meminfo buddyinfo quartet shmem\\n'; "
-				"/usr/bin/cat /proc/cmdline /proc/meminfo /proc/buddyinfo /proc/lkl_quartet /proc/lkl_shmem 2>&1; memrc=$?; "
+				"/usr/bin/cat /proc/cmdline /proc/meminfo /proc/buddyinfo /proc/lkl_projection /proc/lkl_shmem 2>&1; memrc=$?; "
 				"printf '\\nfbdev: vmallocinfo first 50\\n'; "
 				"/usr/bin/head -50 /proc/vmallocinfo 2>&1; vmrc=$?; "
 				"printf '\\nfbdev: warn/err dmesg first 50\\n'; "
@@ -680,7 +676,7 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 		} else if (strcmp(a->path, "/usr/bin/awk") == 0 && a->argc == 12) {
 			static const char *const files[] = {
 				"/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory",
-				"/proc/pressure/io", "/proc/stat", "/proc/lkl_quartet", "/proc/lkl_shmem",
+				"/proc/pressure/io", "/proc/stat", "/proc/lkl_projection", "/proc/lkl_shmem",
 				"/proc/meminfo", "/proc/vmstat", "/proc/buddyinfo",
 			};
 			const char *p = a->argv_buf;
@@ -691,11 +687,11 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			size_t n = strnlen(script, a->argv_len - at);
 			if (n == a->argv_len - at || !strstr(script, "guest-sample %s %s%s") ||
 					!strstr(script, "FNR > 1") || !strstr(script, "> 420") ||
-					!strstr(script, "> 180") || !strstr(script, "/lkl_quartet$/") ||
-					!strstr(script, "/lkl_quartet\\//") ||
+					!strstr(script, "> 180") || !strstr(script, "/lkl_projection$/") ||
+					!strstr(script, "/lkl_projection\\//") ||
 					!strstr(script, "key ~ /^pq_/") ||
-					!strstr(script, "key ~ /^qstage_/") ||
-					!strstr(script, "map2m_") || !strstr(script, "recolour_large_") ||
+					!strstr(script, "key ~ /^pstage_/") ||
+					!strstr(script, "map2m_") ||
 					!strstr(script, "AnonHugePages:") || !strstr(script, "ShmemHugePages:") ||
 					!strstr(script, "MemAvailable:") || !strstr(script, "SUnreclaim:") ||
 					!strstr(script, "pgscan_") || !strstr(script, "pgsteal_") ||
@@ -782,16 +778,16 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			"guest-sample /proc/pressure/memory some=avg10=0.0 full=avg10=0.0\n",
 			"guest-sample /proc/pressure/io some=avg10=2.0 full=avg10=1.0\n",
 			"guest-sample /proc/stat cpu=100=20=30\n",
-			"guest-sample /proc/lkl_quartet/general retry_exhausted=0\n",
-			"guest-sample /proc/lkl_quartet/fault fault_calls=10 fault_anon_w=3 fault_file_x=2 fault_anon_w_2m=1\n",
-			"guest-sample /proc/lkl_quartet/pq pq_anon_w=n=8 lock=1 flush=2 lookup=3 project=4\n",
-			"guest-sample /proc/lkl_quartet/pq pq_anon_r=n=7 lock=1 flush=2 lookup=3 project=4\n",
-			"guest-sample /proc/lkl_quartet/pq pq_file_x=n=6 lock=1 flush=2 lookup=3 project=4\n",
-			"guest-sample /proc/lkl_quartet/pq pq_file_r=n=5 lock=1 flush=2 lookup=3 project=4\n",
-			"guest-sample /proc/lkl_quartet/pq pq_file_w=n=4 lock=1 flush=2 lookup=3 project=4\n",
-			"guest-sample /proc/lkl_quartet/pq pq_shared=n=3 lock=1 flush=2 lookup=3 project=4\n",
-			"guest-sample /proc/lkl_quartet/map2m map2m_capable_attaches=1 map2m_sent=1 map2m_ineligible_native=0\n",
-			"guest-sample /proc/lkl_quartet/recolour_large recolour_large_split_ok=1 recolour_large_split_fail=0\n",
+			"guest-sample /proc/lkl_projection/general sigbus_erange=0\n",
+			"guest-sample /proc/lkl_projection/fault fault_calls=10 fault_anon_w=3 fault_file_x=2 fault_anon_w_2m=1\n",
+			"guest-sample /proc/lkl_projection/pq pq_anon_w=n=8 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_projection/pq pq_anon_r=n=7 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_projection/pq pq_file_x=n=6 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_projection/pq pq_file_r=n=5 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_projection/pq pq_file_w=n=4 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_projection/pq pq_shared=n=3 lock=1 flush=2 lookup=3 project=4\n",
+			"guest-sample /proc/lkl_projection/map2m map2m_capable_attaches=1 map2m_sent=1 map2m_ineligible_native=0\n",
+			"guest-sample /proc/lkl_projection/stages pstage_projection_map n=5 wait=1 hold=2\n",
 			"guest-sample /proc/lkl_shmem alloc_folio=0\n",
 			"guest-sample /proc/meminfo MemFree=800000k MemAvailable=1600000k Cached=240000k Active(file)=60000k Inactive(file)=90000k\n",
 			"guest-sample /proc/meminfo AnonPages=990000k AnonHugePages=2048k ShmemHugePages=0k Slab=75000k SUnreclaim=31000k\n",

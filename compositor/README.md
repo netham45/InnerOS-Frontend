@@ -723,7 +723,7 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    framebuffer's VT1 while leaving `/dev/console` on the core ring. Once,
    30 seconds after BOOT, the guest console follower runs a bounded, read-only
    snapshot of `/proc/cmdline`, `/proc/meminfo`, `/proc/buddyinfo`,
-   `/proc/lkl_quartet`, `/proc/lkl_shmem` (m3ay and later), the first 50
+   `/proc/lkl_projection`, `/proc/lkl_shmem` (m3ay and later), the first 50
    lines of `/proc/vmallocinfo`, `dmesg -l warn,err` (first 50 lines), and
    the graphics device nodes. The snapshot reports its command/WAIT status;
    no guest files or settings are altered. m3ax's
@@ -747,28 +747,28 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    drains 512-byte chunks from both stdout and the kernel printk ring
    (still at most 16 KiB/channel/callback). On the first `LKL SIGBUS`
    printk, even when its marker straddles ring reads, it takes a separate
-   bounded read-only `/proc/lkl_quartet` snapshot immediately rather than
+   bounded read-only `/proc/lkl_projection` snapshot immediately rather than
    waiting for Xorg's Apport exit marker; the existing session-end snapshot
    remains. Every 10 seconds after BOOT, one read-only guest `awk` process
    samples `/proc/loadavg`, `/proc/pressure/{cpu,memory}`, the first
-   `/proc/stat` line, `/proc/lkl_{quartet,shmem}`, `/proc/meminfo`
+   `/proc/stat` line, `/proc/lkl_{projection,shmem}`, `/proc/meminfo`
    (including MemFree, AnonPages, AnonHugePages and ShmemHugePages),
    `/proc/vmstat` (including thp_fault_alloc, thp_fault_fallback,
    thp_split_page and thp_collapse_alloc), and `/proc/buddyinfo`.
    It attempts `/proc/slabinfo` for the top ten slabs by active bytes;
    unreadable slabinfo is reported but does not disable the other samples.
-   The small non-quartet core-counter records retain their explicit
-   420-byte clipping marker; quartet counters are grouped by key family
-   (fault, map2m, recolour, sigbus, rehome, projection-queue, stages and other)
+   The small non-projection core-counter records retain their explicit
+   420-byte clipping marker; projection counters are grouped by key family
+   (fault, map2m, sigbus, projection-queue, stages and other)
    and split only on complete key/value boundaries. Each `pq_*` record
    occupies its own line so lock, flush, lookup and project stay attributable.
    Memory and THP counters likewise split
-   into complete labelled lines below 240 bytes. Each `qstage_*` record is
+   into complete labelled lines below 240 bytes. Each `pstage_*` record is
    relayed separately. Periodic sampling keeps at most one guest child:
    if it outlasts the sampling interval, the diagnostics worker keeps
    polling it without waiting and resumes the cadence once it is reaped. Host replay
-   checks the real awk script against a full quartet and THP fixture,
-   including late map2m and recolour_large counters; production-size
+   checks the real awk script against a full projection and THP fixture,
+   including late map2m counters; production-size
    fake-core tests cover the ten-second cadence.
    All guest console reads and read-only SPAWN/WAIT snapshots run on a
    dedicated diagnostics worker, not ps5wl's Wayland event loop. Its
@@ -780,7 +780,7 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    desktop profile above donates all four 1 GiB extents but BOOTs 4032 MiB;
    the 10-second sampler remains enabled.
    The 12 GiB desktop profile retains the 10-second guest sampler
-   and takes read-only, complete `/proc/lkl_quartet` plus `/proc/lkl_shmem`
+   and takes read-only, complete `/proc/lkl_projection` plus `/proc/lkl_shmem`
    reports after the first kernel `LKL SIGBUS`, 60 one-second polls after
    a live SDDM user-login PAM marker, and before HALT. The journal follower
    uses `--lines=0` so old journal entries cannot fake a current login;

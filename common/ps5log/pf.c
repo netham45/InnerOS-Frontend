@@ -199,6 +199,8 @@ struct pf_aggregate { _Atomic uint64_t key, count, first, wait, hold; };
 static struct pf_aggregate lock_sums[PF_AGG_BUCKETS], cmd_sums[PF_AGG_BUCKETS],
                            nested_sums[PF_AGG_BUCKETS], gpud_lock_sums[PF_AGG_BUCKETS];
 static _Atomic unsigned active_writers;
+static _Atomic uint64_t hb_agc, hb_kick, hb_seq;       /* window-boundary heartbeat counters (see hb_emit) */
+static void (*_Atomic hb_poll)(void);
 extern void *ps5wl_vulkan_symbol(const char *name) __attribute__((weak));
 
 static int aggregate(struct pf_aggregate *table, uint64_t key, uint64_t t0,
@@ -248,6 +250,10 @@ static void append(struct pf_stream *stream, uint32_t kind, uint32_t tid,
     if (!(kind >= 0x1400 && kind < PF_THR_CPU) &&
         (!begin || (t0 - begin >= width && t1 - begin >= width)))
         goto done;
+    if (kind == 0x120d)
+        atomic_fetch_add_explicit(&hb_agc, 1, memory_order_relaxed);
+    else if (kind == 0x120e)
+        atomic_fetch_add_explicit(&hb_kick, 1, memory_order_relaxed);
     if (stream == &streams[PF_GPUD] &&
         (kind == 0x1115 || kind == 0x111a || kind == 0x1107 || kind == 0x1005)) {
         const uint64_t duration = t1 >= t0 ? t1 - t0 : 0;
@@ -448,6 +454,52 @@ static void print_window(unsigned layer, uint64_t w, uint64_t t0, uint64_t t1,
     }
     stream->sent = 0;
 }
+/* ---- window-boundary heartbeat (diagnostic) ---------------------------------------------------------------------
+ * Deaths of PRT/BL4 sessions cluster in the first milliseconds of a pf window.  From 100 ms before a window to 150 ms after it this worker writes
+ * a `pf fe hb` line (every ms from 2 ms before to 30 ms after the open, else every 10 ms) with the gpud/comp producer progress, so the order in which
+ * the layers stop is visible in the main stream:
+ *   g=<head>/<tail> c=<head>/<tail>  records appended / drained per layer ring (a producer that stopped stops advancing head)
+ *   ag/kk   RADV_AGC / RADV_KICK records seen in windows: submissions handed to the kernel and kicks that returned (ag - kk = work in the kernel)
+ *   aw      producers inside append() right now
+ * and polls the core's PF ring through the hook the compositor installs (ps5pf_set_hb_poll), which otherwise reaches the stream only every 50 ms. */
+#define PF_HB_PRE_MS 100u
+#define PF_HB_FAST_BEFORE_MS 2u
+#define PF_HB_FAST_AFTER_MS 30u
+#define PF_HB_SLOW_MS 10u
+#define PF_HB_POLL_END_MS 150u
+
+static void
+hb_poll_core(void)
+{
+    void (*poll)(void) = atomic_load_explicit(&hb_poll, memory_order_acquire);
+    if (poll)
+        poll();
+}
+
+static void
+hb_emit(uint64_t w, uint64_t tsc0)
+{
+    const uint64_t now = tick();
+    const uint64_t scale = atomic_load_explicit(&scale_q32, memory_order_acquire);
+    const int64_t off_us = now >= tsc0 ? (int64_t)(scaled_tick(now - tsc0, scale) / 1000) :
+                                         -(int64_t)(scaled_tick(tsc0 - now, scale) / 1000);
+    ps5log("pf fe hb w=%" PRIu64 " o=%" PRId64 " k=%" PRIu64 " src=%x g=%" PRIu64 "/%" PRIu64 " c=%" PRIu64 "/%" PRIu64
+           " ag=%" PRIu64 " kk=%" PRIu64 " aw=%u tsc=%" PRIu64,
+           w, off_us, atomic_fetch_add_explicit(&hb_seq, 1, memory_order_relaxed),
+           atomic_load_explicit(&sources, memory_order_relaxed) | atomic_load_explicit(&enabled, memory_order_relaxed) << 4,
+           atomic_load_explicit(&streams[PF_GPUD].head, memory_order_relaxed),
+           atomic_load_explicit(&streams[PF_GPUD].tail, memory_order_relaxed),
+           atomic_load_explicit(&streams[PF_COMP].head, memory_order_relaxed),
+           atomic_load_explicit(&streams[PF_COMP].tail, memory_order_relaxed),
+           atomic_load_explicit(&hb_agc, memory_order_relaxed), atomic_load_explicit(&hb_kick, memory_order_relaxed),
+           (unsigned)atomic_load_explicit(&active_writers, memory_order_relaxed), now);
+}
+
+void ps5pf_set_hb_poll(void (*poll)(void))
+{
+    atomic_store_explicit(&hb_poll, poll, memory_order_release);
+}
+
 static void *worker(void *unused)
 {
     (void)unused;
@@ -479,7 +531,13 @@ static void *worker(void *unused)
              * next window so its header's record count stays exact. */
             if (hcpu)
                 drain(PF_COMP, w, 1);
-            const uint64_t slice = hcpu ? 20 * NS_PER_MS : 100 * NS_PER_MS;
+            uint64_t slice = hcpu ? 20 * NS_PER_MS : 100 * NS_PER_MS;
+            if (remaining <= PF_HB_PRE_MS * NS_PER_MS) {
+                hb_emit(w, tsc0);
+                hb_poll_core();
+                slice = remaining > (PF_HB_SLOW_MS + PF_HB_FAST_BEFORE_MS) * NS_PER_MS ? PF_HB_SLOW_MS * NS_PER_MS :
+                        remaining > PF_HB_FAST_BEFORE_MS * NS_PER_MS ? remaining - PF_HB_FAST_BEFORE_MS * NS_PER_MS : NS_PER_MS;
+            }
             sleep_ns(remaining < slice ? remaining : slice);
         }
         const uint64_t t0 = ps5pf_ns_from_tsc(tsc0);
@@ -490,11 +548,21 @@ static void *worker(void *unused)
             continue;
         atomic_store_explicit(&window_begin_ns, t0, memory_order_seq_cst);
         ps5pf_thread_cpu_tick("pf-printer");
+        uint64_t hb_next_ms = PF_HB_FAST_AFTER_MS;
         while (tick() < tsc0 + PS5PF_WINDOW_TSC + PF_CLOSE_GRACE_MS * PF_TSC_KHZ) {
             ps5pf_thread_cpu_tick("pf-printer");
             for (unsigned layer = 0; layer < PF_LAYERS; ++layer)
                 if (mask & (1u << layer))
                     drain(layer, w, 0);
+            const uint64_t hb_ms = (tick() - tsc0) / PF_TSC_KHZ;
+            if (hb_ms < PF_HB_POLL_END_MS) {
+                if (hb_ms < PF_HB_FAST_AFTER_MS || hb_ms >= hb_next_ms) {
+                    hb_emit(w, tsc0);
+                    if (hb_ms >= PF_HB_FAST_AFTER_MS)
+                        hb_next_ms = hb_ms + PF_HB_SLOW_MS;
+                }
+                hb_poll_core();
+            }
             sleep_ns(NS_PER_MS);
         }
         ps5pf_thread_cpu_tick("pf-printer");

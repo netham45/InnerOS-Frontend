@@ -431,7 +431,7 @@ static void quartet_snapshot(const char *phase) {
 		"/usr/bin/awk 'FNR == 1 { printf \"snapshot-file %s\\n\", FILENAME } "
 		"{ if (length($0) == 0) { print \"\"; next } "
 		"for (i = 1; i <= length($0); i += 400) print substr($0, i, 400) }' "
-		"/proc/lkl_quartet /proc/lkl_shmem 2>&1; rc=$?; "
+		"/proc/lkl_projection /proc/lkl_shmem 2>&1; rc=$?; "
 		"printf 'quartet-shmem status=%d\\n' \"$rc\"; exit \"$rc\"\0";
 	guest_snapshot("quartet-shmem", phase, "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
@@ -450,7 +450,7 @@ static void disk_journal_snapshot(const char *phase) {
 static void fbdev_snapshot(void) {
 	static const char argv[] = "/bin/sh\0-c\0"
 		"printf '\\nfbdev: cmdline meminfo buddyinfo quartet shmem\\n'; "
-		"/usr/bin/cat /proc/cmdline /proc/meminfo /proc/buddyinfo /proc/lkl_quartet /proc/lkl_shmem 2>&1; memrc=$?; "
+		"/usr/bin/cat /proc/cmdline /proc/meminfo /proc/buddyinfo /proc/lkl_projection /proc/lkl_shmem 2>&1; memrc=$?; "
 		"printf '\\nfbdev: vmallocinfo first 50\\n'; "
 		"/usr/bin/head -50 /proc/vmallocinfo 2>&1; vmrc=$?; "
 		"printf '\\nfbdev: warn/err dmesg first 50\\n'; "
@@ -480,7 +480,7 @@ static void guest_sample_reap(void) {
 }
 
 static void guest_sample(void) {
-	/* One read-only awk sampler runs every 10 seconds. Split quartet counters
+	/* One read-only awk sampler runs every 10 seconds. Split projection counters
 	 * on key/family boundaries instead of clipping them at 420 bytes. Keep
 	 * every emitted line under the 268-byte relay limit, including the
 	 * guest-sample label. */
@@ -491,7 +491,7 @@ static void guest_sample(void) {
 		"function emit( i) { if (name == \"\") return; "
 			"if (name ~ /slabinfo$/) for (i=1; i<=10 && slab_name[i]!=\"\"; i++) "
 				"chunk(slab_name[i] \"=\" int(slab_bytes[i]/1024) \"k\"); "
-			"if (name ~ /(meminfo|vmstat|buddyinfo|slabinfo)$/ || name ~ /lkl_quartet\\//) { "
+			"if (name ~ /(meminfo|vmstat|buddyinfo|slabinfo)$/ || name ~ /lkl_projection\\//) { "
 				"if (line!=\"\") printf(\"guest-sample %s %s\\n\", name, line); "
 			"} else printf(\"guest-sample %s %s%s\\n\", name, line, clipped ? \" [truncated]\" : \"\") } "
 		"function slab_rank(label, bytes, i, j) { for (i=1; i<=10; i++) "
@@ -499,15 +499,12 @@ static void guest_sample(void) {
 			"for (j=10; j>i; j--) { slab_bytes[j]=slab_bytes[j-1]; slab_name[j]=slab_name[j-1] } "
 			"slab_bytes[i]=bytes; slab_name[i]=substr(label,1,18); break } } "
 		"FNR == 1 { emit(); name=FILENAME; line=\"\"; clipped=0 } "
-		"FILENAME ~ /lkl_quartet$/ { "
+		"FILENAME ~ /lkl_projection$/ { "
 			"key=$1; group=key ~ /^fault_/ ? \"fault\" : "
 				"key ~ /^pq_/ ? \"pq\" : "
-				"key ~ /^qstage_/ ? \"stages\" : "
+				"key ~ /^pstage_/ ? \"stages\" : "
 				"key ~ /^map2m_/ ? \"map2m\" : "
-				"key ~ /^recolour_large_/ ? \"recolour_large\" : "
-				"key ~ /^recolour/ ? \"recolour\" : "
-				"key ~ /^sigbus_/ ? \"sigbus\" : "
-				"key ~ /^rehome_/ ? \"rehome\" : \"general\"; "
+				"key ~ /^sigbus_/ ? \"sigbus\" : \"general\"; "
 			"label=FILENAME \"/\" group; "
 			"if (name != label) { if (line != \"\") emit(); name=label; line=\"\" } "
 			"if ((group == \"pq\" || group == \"stages\") && line != \"\") { emit(); line=\"\" } "
@@ -540,7 +537,7 @@ static void guest_sample(void) {
 			"line=\"\"; gsub(/[[:space:]]+/, \"=\", record); chunk(record); emit() } "
 			"close(name) } close(command) }\0"
 		"/proc/loadavg\0/proc/pressure/cpu\0/proc/pressure/memory\0/proc/pressure/io\0"
-		"/proc/stat\0/proc/lkl_quartet\0/proc/lkl_shmem\0"
+		"/proc/stat\0/proc/lkl_projection\0/proc/lkl_shmem\0"
 		"/proc/meminfo\0/proc/vmstat\0/proc/buddyinfo\0";
 	sampler_pid = guest_snapshot_spawn("sample", "periodic", "/usr/bin/awk",
 		argv, sizeof(argv) - 1, 12);

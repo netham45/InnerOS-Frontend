@@ -1515,6 +1515,40 @@ static void pcomp_submit_end(uint32_t commit_seq, uint64_t point, const uint64_t
 	ps5pf_rec(COMP_NATIVE_SUBMIT, pcomp_pf_tid(), stamp[0], end, commit_seq, point, cpu);
 }
 
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_LOG_READ_PF)
+extern int ps5wl_core_ctl(unsigned op, void *args);
+
+/* Window-boundary heartbeat (common/ps5log/pf.c): the pf worker calls this every millisecond from 100 ms before a window to 150 ms after it.  It reads
+ * the core's PF ring with a cursor of its own (LOG_READ is stateless, so it does not disturb the 50 ms follower in session_ps5.c) and forwards only
+ * the core's `pf core hb` lines to the relay at once; the follower will forward them again later, identical text, which pfview folds by k. */
+static void pcomp_hb_poll(void) {
+	static lkl_u64 cursor = UINT64_MAX; /* clamped to the ring head by the first read */
+	static char carry[512];
+	static size_t carried;
+	if (!ps5wl_session_log_ready()) return;
+	for (unsigned batch = 0; batch < 4; batch++) {
+		char buf[4096];
+		struct lkl_ctl_log_read_args a = {
+			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf),
+			.cursor = cursor, .flags = LKL_LOG_READ_PF,
+		};
+		if (ps5wl_core_ctl(LKL_CTL_LOG_READ, &a) || a.out_len > sizeof(buf)) return;
+		cursor = a.cursor;
+		if (a.out_lost_bytes) carried = 0;
+		for (unsigned i = 0; i < a.out_len; i++) {
+			if (buf[i] != '\n') {
+				if (carried < sizeof(carry) - 1) carry[carried++] = buf[i];
+				continue;
+			}
+			carry[carried] = '\0';
+			if (carried > 11 && !memcmp(carry, "pf core hb ", 11)) ps5log("%s", carry);
+			carried = 0;
+		}
+		if (a.out_len < sizeof(buf) - 511) break;
+	}
+}
+#endif
+
 static void pcomp_radv_init(void) {
 	void (*set_default_sink)(ps5pf_rec_fn) =
 		(void (*)(ps5pf_rec_fn))ps5wl_vulkan_symbol("ps5wl_radv_pf_set_sink");
@@ -1525,6 +1559,9 @@ static void pcomp_radv_init(void) {
 	pcomp_radv_tag = (void (*)(uint64_t))ps5wl_vulkan_symbol("ps5wl_radv_pf_set_tag");
 	pcomp_pf_gpu_clock = (uint64_t (*)(uint64_t))
 		ps5wl_vulkan_symbol("ps5wl_radv_pf_gpu_to_mono_ns");
+#if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_LOG_READ_PF)
+	ps5pf_set_hb_poll(pcomp_hb_poll);
+#endif
 }
 
 #ifdef PS5WL_GUEST_WINDOW

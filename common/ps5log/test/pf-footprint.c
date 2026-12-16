@@ -71,6 +71,9 @@ static int fake_snapshot(struct hcpu_set *set)
     return 0;
 }
 
+static volatile unsigned hb_polls;
+static void count_poll(void) { hb_polls++; }
+
 int main(int argc, char **argv)
 {
     if (setenv("INNEROS_PF", "comp,venus", 1) ||
@@ -179,6 +182,7 @@ int main(int argc, char **argv)
         const int hcpu = sampler || !strcmp(argv[1], "--hcpu");
         if (hcpu && setenv("INNEROS_PF", "hcpu", 1))
             return 2;
+        ps5pf_set_hb_poll(count_poll);
         ps5pf_init(hcpu ? "comp" : "gpud");
         if (hcpu && (!worker_started ||
                      atomic_load(&enabled) != (1u << PF_COMP) ||
@@ -200,6 +204,10 @@ int main(int argc, char **argv)
                 const uint64_t t = ps5pf_now_ns();
                 if (t)
                     ps5pf_rec(0x1000, 7, t, t + 1000, 1, 2, 3);
+                if (t && !hcpu) {
+                    ps5pf_rec(0x120d, 7, t, t + 500, 5, 0, 1);   /* RADV_AGC: a submission handed to the kernel */
+                    ps5pf_rec(0x120e, 7, t, t + 500, 1, 0, 0);   /* RADV_KICK: a kick that returned */
+                }
             }
             nanosleep(&nap, NULL);
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -210,6 +218,8 @@ int main(int argc, char **argv)
         void *failed = NULL;
         pthread_join(reader, &failed);
         close(fd);
+        fflush(stdout);
+        printf("hb-polls=%u\n", hb_polls);
         fflush(stdout);
         return failed ? 2 : 0;
     }

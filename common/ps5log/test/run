@@ -313,4 +313,20 @@ for window, recs in headers.items():
     assert recs == sum(row["window"] == window for row in streamed), (window, recs)
 # Packing carries many records per line (the line ring is only 256 lines deep).
 assert len(streamed) > 3 * len(re.findall(r"\bpfb gpud w=", stream)), "PF lines are not packed"
+# Window-boundary heartbeat: `pf fe hb` lines around each window with rising k, a monotone offset per window, producer progress, RADV counters,
+# and the core-ring poll hook called at least once per heartbeat line in the fast phase.
+hb = [dict(re.findall(r"(\w+)=(\S+)", m[0])) for m in re.finditer(r"\bpf fe hb ([^\n]*)", stream)]
+assert len(hb) >= 20, f"expected heartbeat lines, got {len(hb)}"
+ks = [int(h["k"]) for h in hb]
+assert ks == list(range(ks[0], ks[0] + len(ks))), "heartbeat k is not consecutive"
+by_window = {}
+for h in hb:
+    by_window.setdefault(int(h["w"]), []).append(int(h["o"]))
+assert any(len(v) >= 5 for v in by_window.values()), by_window
+for offsets in by_window.values():
+    assert offsets == sorted(offsets), offsets
+assert any(int(h["ag"]) > 0 and int(h["kk"]) > 0 for h in hb), "RADV_AGC/RADV_KICK counters never advanced"
+assert any(int(h["g"].split("/")[0]) > 0 for h in hb), "gpud head never advanced"
+polls = int(re.search(r"hb-polls=(\d+)", stream)[1])
+assert polls >= len(hb), (polls, len(hb))
 print("PASS: PF fixed footprint, source isolation, disconnected drops, streamed TCP records")
