@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #define PAGE_BYTES 16384u
@@ -224,11 +225,118 @@ static void churn_devices(const char *vtest_path, const char *render_path, unsig
     CHECK(ps5wl_gpud_stop(5000) == 0);
 }
 
+/* Fences on a queue's own ring (ring_idx > 0) retire on that queue's sync thread, which calls the core's retire hook directly instead of waking the
+ * context's fence thread through the wake socket. Retire a burst of them and check each one ran on a "vkr-queue-" thread, in submission order. */
+struct sync_retired {
+    pthread_mutex_t lock;
+    atomic_uint ring0;
+    unsigned ring1, from_sync;
+    uint64_t last;
+    bool in_order;
+};
+static void sync_retire(void *opaque, uint32_t ring, uint64_t fence_id)
+{
+    struct sync_retired *s = opaque;
+    if (ring == 0) {
+        atomic_store_explicit(&s->ring0, (unsigned)fence_id, memory_order_release);
+        return;
+    }
+    char name[32] = "";
+    pthread_getname_np(pthread_self(), name, sizeof(name));
+    pthread_mutex_lock(&s->lock);
+    s->ring1++;
+    if (!strncmp(name, "vkr-queue-", 10)) s->from_sync++;
+    if (fence_id != s->last + 1) s->in_order = false;
+    s->last = fence_id;
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void sync_retire_test(const char *vtest_path, const char *render_path, unsigned fences)
+{
+    struct ps5wl_gpud_config config = {
+        .vtest_path = vtest_path, .render_path = render_path, .max_ctx = 8,
+    };
+    CHECK(ps5wl_gpud_start(&config) == 0);
+    struct sync_retired state = { .lock = PTHREAD_MUTEX_INITIALIZER, .in_order = true };
+    atomic_init(&state.ring0, 0);
+    uint32_t ctx = gpud_core_context_create("sync-retire", sync_retire, NULL, &state, false);
+    CHECK(ctx != 0);
+    uint32_t res_id = gpud_core_new_resource_id();
+    struct gpud_blob blob;
+    CHECK(res_id != 0 && gpud_core_blob(ctx, res_id, 0, PAGE_BYTES, 1, &blob));
+    unsigned char *reply = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, blob.fd, 0);
+    CHECK(reply != MAP_FAILED);
+    close(blob.fd);
+    struct encoder e = {0};
+    command(&e, 178, false); u64(&e, 1); u32(&e, res_id); u64(&e, 0); u64(&e, PAGE_BYTES);
+    command(&e, 0, true); u64(&e, 1); u32(&e, 1); u64(&e, 0); u32(&e, 0);
+    u64(&e, 1); u32(&e, 0); u64(&e, 0); u64(&e, 0); u32(&e, 0);
+    u64(&e, 0); u32(&e, 0); u32(&e, (1u << 22) | (1u << 12));
+    u32(&e, 0); u64(&e, 0); u32(&e, 0); u64(&e, 0);
+    u64(&e, 0); u64(&e, 1); u64(&e, 1);
+    churn_submit(ctx, &e); churn_fence(ctx, &state.ring0, 1); result_ok(reply, 0);
+    seek_reply(&e); command(&e, 2, true); u64(&e, 1); u64(&e, 1);
+    u32(&e, 1); u64(&e, 1); u64(&e, 2);
+    churn_submit(ctx, &e); churn_fence(ctx, &state.ring0, 2); result_ok(reply, 2);
+    seek_reply(&e); command(&e, 11, true); u64(&e, 2); u64(&e, 1);
+    u32(&e, 3); u64(&e, 0); u32(&e, 0); u32(&e, 1); u64(&e, 1);
+    u32(&e, 2); u64(&e, 0); u32(&e, 0); u32(&e, 0); u32(&e, 1); u64(&e, 1); u32(&e, 0x3f800000);
+    u32(&e, 0); u64(&e, 0); u32(&e, 0); u64(&e, 0); u64(&e, 0);
+    u64(&e, 0); u64(&e, 1); u64(&e, 3);
+    churn_submit(ctx, &e); churn_fence(ctx, &state.ring0, 3); result_ok(reply, 11);
+    /* vkGetDeviceQueue2(device 3, {flags 0, family 0, index 0, timeline ring 1}, queue id 4) */
+    command(&e, 155, false); u64(&e, 3);
+    u64(&e, 1); u32(&e, 1000145003);
+    u64(&e, 1); u32(&e, 1000384005); u64(&e, 0); u32(&e, 1);
+    u32(&e, 0); u32(&e, 0); u32(&e, 0);
+    u64(&e, 1); u64(&e, 4);
+    churn_submit(ctx, &e); churn_fence(ctx, &state.ring0, 4);
+    for (unsigned i = 1; i <= fences; i++) CHECK(gpud_core_fence(ctx, 0, 1, i));
+    struct timespec start, now, delay = { .tv_nsec = 1000000 };
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        pthread_mutex_lock(&state.lock);
+        const unsigned done = state.ring1;
+        pthread_mutex_unlock(&state.lock);
+        if (done >= fences) break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        CHECK(now.tv_sec - start.tv_sec < 10);
+        nanosleep(&delay, NULL);
+    }
+    pthread_mutex_lock(&state.lock);
+    printf("SYNC_RETIRE fences=%u retired=%u on_sync_thread=%u in_order=%u\n", fences, state.ring1, state.from_sync, state.in_order);
+    CHECK(state.ring1 == fences && state.from_sync == fences && state.in_order);
+    pthread_mutex_unlock(&state.lock);
+    /* One fence at a time: submit to retire, as the vtest layer sees it (not asserted; it is the number the direct retire is for). */
+    uint64_t lat[200];
+    for (unsigned i = 0; i < 200; i++) {
+        const unsigned want = fences + 1 + i;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        CHECK(gpud_core_fence(ctx, 0, 1, want));
+        while (__atomic_load_n(&state.ring1, __ATOMIC_ACQUIRE) < want) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            CHECK(now.tv_sec - start.tv_sec < 10);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        lat[i] = (uint64_t)(now.tv_sec - start.tv_sec) * 1000000000u + (uint64_t)(now.tv_nsec - start.tv_nsec);
+    }
+    for (unsigned i = 1; i < 200; i++)
+        for (unsigned j = i; j && lat[j - 1] > lat[j]; j--) { uint64_t t = lat[j]; lat[j] = lat[j - 1]; lat[j - 1] = t; }
+    printf("SYNC_RETIRE_LATENCY serial=200 p50_us=%.1f p90_us=%.1f\n", lat[100] / 1000., lat[180] / 1000.);
+    gpud_core_context_destroy(ctx);
+    CHECK(munmap(reply, PAGE_BYTES) == 0);
+    CHECK(ps5wl_gpud_stop(5000) == 0);
+}
+
 
 int main(int argc, char **argv)
 {
     if (argc == 5 && !strcmp(argv[1], "--churn")) {
         churn_devices(argv[2], argv[3], (unsigned)strtoul(argv[4], NULL, 10));
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[1], "--sync-retire")) {
+        sync_retire_test(argv[2], argv[3], (unsigned)strtoul(argv[4], NULL, 10));
         return 0;
     }
     bool close_lane = false;

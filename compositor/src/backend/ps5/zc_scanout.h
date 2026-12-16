@@ -29,6 +29,10 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner);
  * presents also issue a bare wl_surface.commit, which must not select SHM. */
 void ps5_zc_scanout_guest_commit(struct ps5_zc_scanout *owner,
     struct wlr_scene_tree *guest_scene, const struct wlr_surface_state *state);
+/* FL1: "zc live/created/destroyed/fail/graveyard=a/b/c/d/e unmap_fail=n": images holding a gpud ticket and mapping (live), imports and releases since
+ * start, refused or failed images, destroyed images parked until an in-flight render completes, and physical unmaps that failed (leaked pin).
+ * Relaxed counters, any thread. Returns snprintf's length. */
+int ps5_zc_scanout_line(char *buf, size_t n);
 /* The render of the commit `commit_seq` completed (the backend submitted its flip): answer `done` for the frames it composed
  * and release images destroyed while it was in flight. Must follow every output commit that carried a buffer exactly once. */
 void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commit_seq);

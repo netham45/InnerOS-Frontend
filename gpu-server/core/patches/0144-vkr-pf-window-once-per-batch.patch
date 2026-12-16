@@ -1,0 +1,69 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: decide the PF capture window once per ring batch
+
+Every vkr_pf_begin() read the TSC and tested the capture window; the ring
+path does it about four times a command. The ring thread now notes at batch
+start that the window is closed and vkr_pf_begin() returns 0 without reading
+the clock for the rest of that batch. A window that opens mid-batch is taken
+up from the next batch. Capture builds only.
+---
+diff --git a/src/venus/vkr_pf.h b/src/venus/vkr_pf.h
+index a5428d4..c9a3409 100644
+--- a/src/venus/vkr_pf.h
++++ b/src/venus/vkr_pf.h
+@@ -45,6 +45,11 @@ void vkr_pf_thread_init(struct vkr_pf_worker *worker);
+ void vkr_pf_thread_fini(struct vkr_pf_worker *worker);
+ extern _Atomic(ps5pf_rec_fn) vkr_pf_sink;
+ extern pthread_key_t vkr_pf_key;
++/* Set by the ring thread for a batch that began outside the capture window:
++ * every vkr_pf_begin() in it returns 0 without reading the clock. A batch is a
++ * fraction of a millisecond, so a window that opens mid-batch is picked up from
++ * the next batch. */
++extern _Thread_local bool vkr_pf_batch_skip;
+ 
+ /* Register stack-owned worker state before any work reaches the hot path. */
+ #define VKR_PF_THREAD() \
+@@ -69,6 +74,8 @@ vkr_pf_request_id(void)
+ static inline uint64_t
+ vkr_pf_begin(void)
+ {
++   if (vkr_pf_batch_skip)
++      return 0;
+    const uint64_t tick = ps5pf_tsc();
+    return ps5pf_on_tsc(tick) ? ps5pf_ns_from_tsc(tick) : 0;
+ }
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index cb06417..8d892f2 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -38,6 +38,7 @@ static pthread_mutex_t context_registry = PTHREAD_MUTEX_INITIALIZER;
+ _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "Venus PF needs a lock-free sink");
+ _Atomic(ps5pf_rec_fn) vkr_pf_sink;
+ pthread_key_t vkr_pf_key;
++_Thread_local bool vkr_pf_batch_skip;
+ static pthread_once_t vkr_pf_key_once = PTHREAD_ONCE_INIT;
+ static bool vkr_pf_key_valid;
+ 
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 957231b..e56ba30 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -371,6 +371,8 @@ vkr_ring_thread(void *arg)
+          const uint32_t ring_head = ring->buffer.cur;
+ #if PS5WL_PF
+          const uint64_t pf_batch = vkr_pf_begin();
++         /* Decide the capture window once for the whole batch. */
++         vkr_pf_batch_skip = !pf_batch;
+          if (pf_batch && pf_notify && pf_notify <= pf_batch &&
+              ps5pf_sample_contains(pf_batch) && ps5pf_sample_contains(pf_notify))
+             vkr_pf_emit(VIRGL_RING_PICKUP, pf_notify, pf_batch, ctx->ctx_id, ring->id, ring_head);
+@@ -393,6 +395,9 @@ vkr_ring_thread(void *arg)
+          vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
+          VKR_PF_END(VIRGL_RING_COPY, pf_copy, ctx->ctx_id, ring->id, pf_range);
+          const bool ok = vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head, &metrics);
++#if PS5WL_PF
++         vkr_pf_batch_skip = false;
++#endif
+          VKR_PF_MARK(VIRGL_RING_HEAD, ctx->ctx_id, ring->id,
+                      atomic_load_explicit(ring->control.head, memory_order_relaxed));
+          VKR_PF_END(VIRGL_RING_BATCH, pf_batch, ctx->ctx_id, ring->id, pf_range);

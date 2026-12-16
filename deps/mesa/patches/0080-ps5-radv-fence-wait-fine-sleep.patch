@@ -1,0 +1,42 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: poll a fence wait in 100 us steps after the spin
+
+radv_ps5_queue_wait_seq spun for 1.5 ms and then slept 1 ms per poll, so a
+completion landing just after the spin was noticed up to a millisecond late
+(audit: 76 of 239 waits outlived the spin, mean 524 us lag). After the spin it
+now sleeps 100 us per poll for 4 ms, then falls back to 1 ms. The timeout,
+stall detection and progress tracking are unchanged.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+index cff3e6c..b44a074 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -464,6 +464,11 @@ ps5wl_radv_gpu_retire_state(void)
+ /* Before sleeping, the marker is checked in a loop for this long: most waits
+  * end well inside a millisecond (PS5_Vulkan R36). */
+ #define RADV_PS5_SPIN_NS UINT64_C(1500000)
++/* After the spin, sleep in short steps for this long before falling back to
++ * 1 ms ones: a completion that lands just after the spin is then noticed
++ * within ~100 us instead of up to a full millisecond later. */
++#define RADV_PS5_FINE_NS UINT64_C(4000000)
++#define RADV_PS5_FINE_SLEEP_US 100
+ 
+ bool
+ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
+@@ -473,6 +478,7 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+       return true;
+    uint64_t now = os_time_get_nano();
+    const uint64_t spin_until = now + RADV_PS5_SPIN_NS;
++   const uint64_t fine_until = spin_until + RADV_PS5_FINE_NS;
+    uint64_t progress_at = now;
+    uint64_t last = completed;
+    for (;;) {
+@@ -494,7 +500,7 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
+       if (now < spin_until)
+          radv_ps5_cpu_pause();
+       else
+-         radv_ps5_sleep_us(1000);
++         radv_ps5_sleep_us(now < fine_until ? RADV_PS5_FINE_SLEEP_US : 1000);
+    }
+ }
+ 

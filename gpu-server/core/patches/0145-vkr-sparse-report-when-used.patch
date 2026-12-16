@@ -1,0 +1,53 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: report sparse stats on every fence event only when sparse is in use
+
+venus_sparse_report reads a clock before it rate limits, and it ran on every
+fence submit and completion. A context that has bound sparse memory or lost a
+device keeps reporting on every event; any other context is looked at every
+256th event, which still gives its periodic fence-progress line.
+---
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index b2498b8..fa37d2a 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -105,6 +105,22 @@ vkr_pf_queue_unlock(struct vkr_queue *queue, struct vkr_pf_lock lock,
+ #define VKR_QUEUE_UNLOCK(queue, opcode, count, fence_id) mtx_unlock(&(queue)->vk_mutex)
+ #endif
+ 
++#ifdef PS5WL_PS5
++/* The sparse counters ride along on every fence submit and completion, and
++ * venus_sparse_report reads a clock before it rate-limits. A context that has
++ * bound sparse memory (or lost a device) is reported on every event as before;
++ * any other one is looked at every 256th event, which still yields its periodic
++ * fence-progress line. */
++static inline void
++vkr_queue_sparse_report(struct vkr_context *ctx, struct venus_sparse_stats *stats)
++{
++   const bool in_use = atomic_load_explicit(&stats->bind_calls, memory_order_relaxed) ||
++                       atomic_load_explicit(&stats->loss_sources, memory_order_relaxed);
++   if (in_use || !(atomic_load_explicit(&stats->version, memory_order_relaxed) & 255))
++      venus_sparse_report(ctx->ctx_id, stats, false);
++}
++#endif
++
+ static inline void
+ vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+ {
+@@ -137,7 +153,7 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+       atomic_fetch_add_explicit(&stats->fence_submitted, 1, memory_order_relaxed);
+       atomic_store_explicit(&stats->last_submitted, fence_id, memory_order_relaxed);
+       atomic_fetch_add_explicit(&stats->version, 1, memory_order_relaxed);
+-      venus_sparse_report(queue->context->ctx_id, stats, false);
++      vkr_queue_sparse_report(queue->context, stats);
+    } else if (result == VK_ERROR_DEVICE_LOST) {
+       venus_sparse_lost(queue->context->ctx_id, stats, 0, "QueueSubmit(sync)", fence_id);
+    }
+@@ -256,7 +272,7 @@ vkr_queue_thread(void *arg)
+       } else if (result == VK_ERROR_DEVICE_LOST && !sync->device_lost) {
+          venus_sparse_lost(ctx->ctx_id, stats, 1, "WaitForFences(sync)", sync->fence_id);
+       }
+-      venus_sparse_report(ctx->ctx_id, stats, false);
++      vkr_queue_sparse_report(ctx, stats);
+ #endif
+       mtx_lock(&queue->sync_thread.mutex);
+ 

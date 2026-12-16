@@ -12,6 +12,14 @@ size_t gpud_core_capset(void *data);
 uint32_t gpud_core_context_create(const char *name, gpud_retire_fn retire,
                                   gpud_context_lost_fn lost, void *opaque, bool direct);
 void gpud_core_context_destroy(uint32_t ctx);
+/* FN1: venus fence/blob ledger for the watchdog (gpud_core_fe_stats never blocks; busy = locks it skipped). oldest_fence_ns is 0 with no
+ * queued fence. fences_live also counts a fence whose retire callback is running. */
+enum { GPUD_FE_PINS = 64 };
+struct gpud_core_fe_stats {
+    uint32_t contexts, fences_live, oldest_ctx, res_live, blob_infl, busy;
+    uint64_t oldest_fence_ns, fences_enq, lost_ctx;
+};
+void gpud_core_fe_stats(struct gpud_core_fe_stats *out);
 /* The owner and age of the stock render control socket's framing lock. */
 bool gpud_core_lock_owner(pthread_t *thread, uint64_t *since_ms, const char **what);
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t bytes);

@@ -1,0 +1,181 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: PRT aperture state and zero-bind timing (PR1)
+
+Times the 4 GiB zero bind (2048 sceKernelMapDirectMemory calls under the
+aperture lock), tracks the operation holding the lock, its age and its
+waiters, and exports ps5wl_radv_prt_state(). Diagnostics only.
+---
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -275,6 +275,9 @@
+ /* Metrics for the compositor's beacon, read through dlsym (all exported in vulkan_ps5.sym). Each writes at most size bytes
+  * (NUL-terminated) of "<name> key=value ..." text, without the "fe: " prefix the beacon adds, one line per '\n'; returns the number of
+  * lines (0 and an empty string when size is 0). Counters are cumulative; no call takes a lock the GPU or the submit path holds. */
++/* PR1: the PRT aperture and the zero bind. "prt aperture_mib= sparse_mib= bound_mib= bind=attempts/ok/fail unbind=attempts/ok/fail
++ * infl=0|1 infl_op=bind|unbind|zero|none infl_age_ms= waiters= zero_n= zero_us_max= zero_us_sum= init_us=" (one line). */
++__attribute__((visibility("default"))) int ps5wl_radv_prt_state(char *out, size_t size);
+ /* SC1: one line per memory call that moved since the previous call of this function:
+  * "sce call=map|alloc|reserve|munmap|release|mprotect|avail|zeroflush n= fail= us_sum= us_max= hist=lt100us/lt1ms/lt20ms/ge20ms infl=n[@age_ms]". */
+ __attribute__((visibility("default"))) int ps5wl_radv_sce_state(char *out, size_t size);
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_prt.c src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -4,6 +4,7 @@
+ 
+ #if defined(__PROSPERO__)
+ #include "ps5_sce.h"
++#include "radv_ps5_sce_wrap.h"
+ #include <dlfcn.h>
+ #include <inttypes.h>
+ #include <pthread.h>
+@@ -42,6 +43,28 @@
+    atomic_bool bind;
+ } recent[8];
+ static atomic_uint_fast64_t recent_next;
++
++/* PR1: what the aperture lock is doing right now (the bind-zero of a 4 GiB sparse buffer holds it for 2048 map calls), and how long the
++ * zero binds took. infl_op: 0 none, 1 bind, 2 unbind, 3 zero, 4 init; the stall reader never takes the lock. */
++static atomic_uint_fast64_t aperture_bytes, init_us, zero_n, zero_us_sum, zero_us_max, infl_since_ns;
++static atomic_int infl_op, waiters;
++
++static void
++prt_enter(int op)
++{
++   atomic_fetch_add_explicit(&waiters, 1, memory_order_relaxed);
++   pthread_mutex_lock(&prt.lock);
++   atomic_fetch_sub_explicit(&waiters, 1, memory_order_relaxed);
++   atomic_store_explicit(&infl_since_ns, ps5m_now_ns(), memory_order_relaxed);
++   atomic_store_explicit(&infl_op, op, memory_order_release);
++}
++
++static void
++prt_leave(void)
++{
++   atomic_store_explicit(&infl_op, 0, memory_order_relaxed);
++   pthread_mutex_unlock(&prt.lock);
++}
+ 
+ static void
+ prt_log(const char *format, ...)
+@@ -276,13 +299,19 @@
+ {
+    if (!start || !end)
+       return false;
+-   pthread_mutex_lock(&prt.lock);
++   prt_enter(4);
++   const bool first_init = !prt.initialized;
++   const uint64_t init_t0 = ps5m_now_ns();
+    bool ok = prt_init_locked();
++   if (first_init) {
++      atomic_store_explicit(&init_us, (ps5m_now_ns() - init_t0) / 1000, memory_order_relaxed);
++      atomic_store_explicit(&aperture_bytes, ok ? prt.bytes : 0, memory_order_relaxed);
++   }
+    if (ok) {
+       *start = prt.start;
+       *end = prt.start + prt.bytes;
+    }
+-   pthread_mutex_unlock(&prt.lock);
++   prt_leave();
+    return ok;
+ }
+ 
+@@ -345,7 +374,7 @@
+ ps5_prt_map(void *address, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off)
+ {
+    uint64_t va = (uint64_t)(uintptr_t)address;
+-   pthread_mutex_lock(&prt.lock);
++   prt_enter(1);
+    atomic_fetch_add_explicit(&bind_attempts, 1, memory_order_relaxed);
+    const bool valid = prt_valid_locked(va, len) && bo && off <= bo->bytes &&
+                       len <= bo->bytes - off && !(off & (RADV_PS5_PAGE_BYTES - 1));
+@@ -383,7 +412,7 @@
+    prt_record(true, va, len, ok ? 0 : -1);
+    prt_changed();
+    prt_summary(atomic_load_explicit(&bind_attempts, memory_order_relaxed) == 1);
+-   pthread_mutex_unlock(&prt.lock);
++   prt_leave();
+    return ok;
+ }
+ 
+@@ -394,7 +423,7 @@
+ ps5_prt_unmap_to_prt(void *address, uint64_t len)
+ {
+    uint64_t va = (uint64_t)(uintptr_t)address;
+-   pthread_mutex_lock(&prt.lock);
++   prt_enter(2);
+    atomic_fetch_add_explicit(&unbind_attempts, 1, memory_order_relaxed);
+    const bool valid = prt_valid_locked(va, len);
+    int32_t rc = -1;
+@@ -424,7 +453,7 @@
+    prt_record(false, va, len, rc);
+    prt_changed();
+    prt_summary(false);
+-   pthread_mutex_unlock(&prt.lock);
++   prt_leave();
+    return !rc;
+ }
+ 
+@@ -475,7 +504,8 @@
+ ps5_prt_bind_zero(void *address, uint64_t len)
+ {
+    uint64_t va = (uint64_t)(uintptr_t)address;
+-   pthread_mutex_lock(&prt.lock);
++   prt_enter(3);
++   const uint64_t zero_t0 = ps5m_now_ns();
+    int32_t rc = prt_valid_locked(va, len) && prt_zero_block_locked() ? 0 : -1;
+    for (uint64_t done = 0; !rc && done < len;) {
+       const uint64_t at = va + done, offset = at & (PRT_ZERO_BYTES - 1);
+@@ -492,7 +522,40 @@
+    prt_log("zero va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32, va, len, (uint32_t)rc);
+    prt_record(false, va, len, rc);
+    prt_changed();
+-   pthread_mutex_unlock(&prt.lock);
++   const uint64_t zero_us = (ps5m_now_ns() - zero_t0) / 1000;
++   atomic_fetch_add_explicit(&zero_n, 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&zero_us_sum, zero_us, memory_order_relaxed);
++   uint_fast64_t zero_max = atomic_load_explicit(&zero_us_max, memory_order_relaxed);
++   while (zero_us > zero_max &&
++          !atomic_compare_exchange_weak_explicit(&zero_us_max, &zero_max, zero_us, memory_order_relaxed, memory_order_relaxed))
++      ;
++   prt_leave();
+    return !rc;
+ }
++
++/* PR1, for ps5wl_radv_prt_state (radv_ps5_winsys.h). No lock: every field is an atomic, and the aperture lock may be held by a bind that
++ * is the thing being diagnosed. */
++__attribute__((visibility("default"))) int
++ps5wl_radv_prt_state(char *out, size_t size)
++{
++   static const char *const ops[] = {"none", "bind", "unbind", "zero", "init"};
++   if (!size)
++      return 0;
++   const int op = atomic_load_explicit(&infl_op, memory_order_acquire);
++   const uint64_t now = ps5m_now_ns();
++   const uint64_t since = atomic_load_explicit(&infl_since_ns, memory_order_relaxed);
++   snprintf(out, size,
++            "prt aperture_mib=%" PRIu64 " sparse_mib=%" PRIu64 " bound_mib=%" PRIu64 " bind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64
++            " unbind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64 " infl=%d infl_op=%s infl_age_ms=%" PRIu64 " waiters=%d"
++            " zero_n=%" PRIuFAST64 " zero_us_max=%" PRIuFAST64 " zero_us_sum=%" PRIuFAST64 " init_us=%" PRIuFAST64,
++            (uint64_t)atomic_load_explicit(&aperture_bytes, memory_order_relaxed) >> 20,
++            (uint64_t)atomic_load_explicit(&sparse_bytes, memory_order_relaxed) >> 20,
++            (uint64_t)atomic_load_explicit(&bound_bytes, memory_order_relaxed) >> 20,
++            atomic_load(&bind_attempts), atomic_load(&bind_success), atomic_load(&bind_failure),
++            atomic_load(&unbind_attempts), atomic_load(&unbind_success), atomic_load(&unbind_failure),
++            op != 0, ops[op >= 0 && op <= 4 ? op : 0], op && now > since ? (now - since) / UINT64_C(1000000) : 0,
++            atomic_load_explicit(&waiters, memory_order_relaxed),
++            atomic_load(&zero_n), atomic_load(&zero_us_max), atomic_load(&zero_us_sum), atomic_load(&init_us));
++   return 1;
++}
+ #endif
+diff --git src/amd/vulkan/vulkan_ps5.sym src/amd/vulkan/vulkan_ps5.sym
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -9,6 +9,7 @@
+ 		ps5wl_radv_label_device;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
++		ps5wl_radv_prt_state;
+ 		ps5wl_radv_sce_state;
+ 		ps5wl_radv_memory_donated;
+ 		ps5wl_radv_balloon_set_ctl;

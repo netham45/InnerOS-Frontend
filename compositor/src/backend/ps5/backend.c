@@ -1,8 +1,8 @@
 /* VideoOut backend. Tile addressing is an altered scalar implementation of
  * SDL release-2.30.x-ps5 src/video/ps5/SDL_ps5tilemap.c:45-70,
  * Copyright (C) 2026 John Törnblom. See LICENSE.SDL. */
-#if PS5WL_PROFILE
 #include "profile_stats.h"
+#if PS5WL_PROFILE
 #include "thread_profile.h"
 #endif
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -12,6 +12,7 @@
 #include "guest_clock.h"
 #include "ps5log.h"
 #include "ps5wl_gpud.h"
+#include "zc_scanout.h"
 #include "power.h"
 #include "color.h"
 #include "flip_pacing.h"
@@ -123,9 +124,9 @@ struct ps5_backend {
  uint64_t flight_last_impulse_flip;
 
 
-#if PS5WL_PROFILE
  uint64_t profile_prev_flip_ns, profile_prev_scene_ns, profile_window_ns;
  struct ps5wl_profile_stats profile_flips, profile_scenes, profile_input;
+#if PS5WL_PROFILE
  struct gpud_profile profile_main;
  struct gpud_profile_stamp profile_last_main;
 #endif
@@ -133,7 +134,6 @@ struct ps5_backend {
  pixman_region32_t stale[BUFFER_COUNT];
  uint32_t yoff[128], xoff[];
 };
-#if PS5WL_PROFILE
 /* The first input edge since the last committed frame waits for its
  * presentation. Idle re-flips do not claim to display a new input result. */
 static atomic_uint_fast64_t input_first_ms_plus1;
@@ -166,8 +166,11 @@ static void profile_report(struct ps5_backend *b, uint64_t when_ns) {
  memset(&b->profile_scenes, 0, sizeof(b->profile_scenes));
  memset(&b->profile_input, 0, sizeof(b->profile_input));
  b->profile_window_ns = when_ns;
+ {
+  char fl[512];
+  if (ps5_backend_flip_line(fl, sizeof(fl)) > 0) ps5log("%s", fl);
+ }
 }
-#endif
 static struct ps5_backend *from_output(struct wlr_output *output) {
  struct ps5_backend *b = wl_container_of(output, b, output); return b;
 }
@@ -273,12 +276,44 @@ static void pcomp_send_frame(struct wlr_output *output, unsigned reason) {
  wlr_output_send_frame(output);
  if (t) pcomp_frame_event.t = 0;
 }
-#define VIDEOOUT_SUBMIT(b, index, flip_id, commit_seq) pcomp_submit_flip((b), (index), (flip_id), (commit_seq))
+#define VIDEOOUT_SUBMIT_RAW(b, index, flip_id, commit_seq) pcomp_submit_flip((b), (index), (flip_id), (commit_seq))
 #define VIDEOOUT_FRAME(output, reason) pcomp_send_frame((output), (reason))
 #else
-#define VIDEOOUT_SUBMIT(b, index, flip_id, commit_seq) sceVideoOutSubmitFlip((b)->video, (index), 1, (flip_id))
+#define VIDEOOUT_SUBMIT_RAW(b, index, flip_id, commit_seq) sceVideoOutSubmitFlip((b)->video, (index), 1, (flip_id))
 #define VIDEOOUT_FRAME(output, reason) wlr_output_send_frame(output)
 #endif
+/* FL1 ledger (fe: flip line, see ps5_backend_flip_line): relaxed counters, cumulative. Written by the dispatch thread (submit, completion) and the
+ * videoout-flip thread (equeue timeouts); read by the 15 s report and by any thread that asks for the line. */
+static atomic_uint_fast64_t fl_submits, fl_submit_fail, fl_submit_us_max, fl_completed, fl_lat_us_sum, fl_lat_us_max, fl_eq_timeouts, fl_pending_since_ns;
+static int fl_submit(struct ps5_backend *b, unsigned index, uint64_t flip_id, uint32_t commit_seq) {
+ const uint64_t t0 = mono_ns();
+ const int rc = VIDEOOUT_SUBMIT_RAW(b, index, flip_id, commit_seq);
+ const uint64_t t1 = mono_ns();
+ const uint64_t us = t1 > t0 ? (t1 - t0) / 1000 : 0;
+ atomic_fetch_add_explicit(&fl_submits, 1, memory_order_relaxed);
+ if (us > atomic_load_explicit(&fl_submit_us_max, memory_order_relaxed)) atomic_store_explicit(&fl_submit_us_max, us, memory_order_relaxed);
+ if (rc) atomic_fetch_add_explicit(&fl_submit_fail, 1, memory_order_relaxed);
+ else atomic_store_explicit(&fl_pending_since_ns, t1, memory_order_relaxed);
+ return rc;
+}
+#define VIDEOOUT_SUBMIT(b, index, flip_id, commit_seq) fl_submit((b), (index), (flip_id), (commit_seq))
+/* fe: flip n/fail/us_max = SubmitFlip calls, failures, slowest call; pend/age_ms = a submitted flip whose VideoOut event has not arrived, and its age;
+ * eq_to = 100 ms equeue waits that timed out while a flip was pending; lat_us_avg/max = submit to event; zc = the zero-copy image ledger. */
+int ps5_backend_flip_line(char *buf, size_t n) {
+ const uint64_t since = atomic_load_explicit(&fl_pending_since_ns, memory_order_relaxed);
+ const uint64_t now = mono_ns();
+ const uint64_t done = atomic_load_explicit(&fl_completed, memory_order_relaxed);
+ char zc[192];
+ if (ps5_zc_scanout_line(zc, sizeof(zc)) < 0) zc[0] = '\0';
+ return snprintf(buf, n, "fe: flip n/fail/us_max=%llu/%llu/%llu pend/age_ms=%u/%llu eq_to=%llu lat_us_avg/max=%llu/%llu %s",
+  (unsigned long long)atomic_load_explicit(&fl_submits, memory_order_relaxed),
+  (unsigned long long)atomic_load_explicit(&fl_submit_fail, memory_order_relaxed),
+  (unsigned long long)atomic_load_explicit(&fl_submit_us_max, memory_order_relaxed),
+  since ? 1u : 0u, (unsigned long long)(since && now > since ? (now - since) / 1000000ull : 0),
+  (unsigned long long)atomic_load_explicit(&fl_eq_timeouts, memory_order_relaxed),
+  (unsigned long long)(done ? atomic_load_explicit(&fl_lat_us_sum, memory_order_relaxed) / done : 0),
+  (unsigned long long)atomic_load_explicit(&fl_lat_us_max, memory_order_relaxed), zc);
+}
 /* Every successful SubmitFlip: where in the vblank interval it was submitted (flip_timing build only). */
 static void flip_submitted(struct ps5_backend *b, int idle) {
 #if PS5WL_FLIP_TIMING
@@ -510,6 +545,8 @@ static void *flip_thread(void *data) {
   gpud_profile_report(&profile, wait_end.wall_ns, 0);
 #endif
   if (atomic_load(&b->stopping)) break;
+  if ((rc || count == 0) && atomic_load_explicit(&fl_pending_since_ns, memory_order_relaxed))
+   atomic_fetch_add_explicit(&fl_eq_timeouts, 1, memory_order_relaxed);
   if (rc || count == 0) continue;
 #if PS5WL_PROFILE
   const struct gpud_profile_stamp pipe_start = gpud_profile_now();
@@ -609,6 +646,16 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  gpud_profile_report(&b->profile_main, profile_now.wall_ns, 0);
 #endif
  b->pending = false;
+ {
+  const uint64_t since = atomic_exchange_explicit(&fl_pending_since_ns, 0, memory_order_relaxed);
+  const uint64_t event_ns = (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec;
+  atomic_fetch_add_explicit(&fl_completed, 1, memory_order_relaxed);
+  if (since && event_ns > since) {
+   const uint64_t us = (event_ns - since) / 1000;
+   atomic_fetch_add_explicit(&fl_lat_us_sum, us, memory_order_relaxed);
+   if (us > atomic_load_explicit(&fl_lat_us_max, memory_order_relaxed)) atomic_store_explicit(&fl_lat_us_max, us, memory_order_relaxed);
+  }
+ }
  PDISP_FLIP_COMPLETE(&msg.when, b->commit_seq);
  if (b->vblank_notify)
   b->vblank_notify(b->vblank_notify_data,
@@ -664,7 +711,6 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   (unsigned long long)b->flips, b->displayed, (long long)msg.when.tv_sec, msg.when.tv_nsec);
 #endif
  if (b->flips == 1) b->first_flip = msg.when;
-#if PS5WL_PROFILE
  const uint64_t when_ns = profile_time_ns(msg.when);
  const uint64_t flip_gap_ns = b->profile_prev_flip_ns && when_ns >= b->profile_prev_flip_ns ?
   when_ns - b->profile_prev_flip_ns : 0;
@@ -675,7 +721,7 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   if (b->profile_prev_scene_ns && when_ns >= b->profile_prev_scene_ns) {
    const uint64_t scene_gap_ns = when_ns - b->profile_prev_scene_ns;
    ps5wl_profile_add(&b->profile_scenes, scene_gap_ns);
-#if defined(PS5WL_SESSION) && PS5WL_SESSION
+#if PS5WL_PROFILE && defined(PS5WL_SESSION) && PS5WL_SESSION
    /* Idle re-flips keep the display alive; a >100 ms hardware gap on
     * an actual new commit is a real compositor/output stall. */
    if (flip_gap_ns > 100000000)
@@ -691,7 +737,6 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
   }
  }
  profile_report(b, when_ns);
-#endif
  struct timespec guest_when = msg.when;
  ps5_guest_clock_from_host_timespec(&guest_when);
  struct wlr_output_event_present event = { .commit_seq = b->commit_seq,
@@ -875,6 +920,10 @@ bool ps5_backend_stall_report(struct wlr_backend *base, uint64_t now_ns) {
   (unsigned long long)b->flight_point,
   b->flip_deferred ? "render-wait worker: vkWaitSemaphores(timeline point) then render_ready()->SubmitFlip" :
                      "videoout-flip thread: sceKernelWaitEqueue for the flip event, then flip_ready() on the dispatch thread");
+ {
+  char fl[512];
+  if (ps5_backend_flip_line(fl, sizeof(fl)) > 0) ps5log("%s", fl);
+ }
  return true;
 }
 void ps5_backend_set_vblank(struct wlr_backend *base, void (*notify)(void *, uint64_t), void *data) {

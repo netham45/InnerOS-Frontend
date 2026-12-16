@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "ps5log.h"
+#include "bfs_write.h"
 #ifdef PS5WL_PS5
 #include <dlfcn.h>
 #endif
@@ -358,7 +359,7 @@ int ps5wl_vulkan_install(void) {
         return -1;
     }
     size_t length = (size_t)(_binary_driver_so_end - _binary_driver_so_start);
-    size_t written = fwrite(_binary_driver_so_start, 1, length, file);
+    size_t written = ps5wl_bfs_write_all(fileno(file), _binary_driver_so_start, length) ? 0 : length;
     int rc = fclose(file);
     if (written != length || rc) {
         ps5log("%s write bytes=%zu expected=%zu close=%d errno=%d %s",

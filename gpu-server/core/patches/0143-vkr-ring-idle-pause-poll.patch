@@ -1,0 +1,121 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: poll the idle ring tail with pause, then coarser sleeps
+
+While no command is queued the ring thread called thrd_yield 15 times and then
+slept 10..40 us per pass, which is 13-19k voluntary switches a second in light
+phases. It now spins on the tail word with a pause for 20 us from the last
+submission (no syscall, leaves as soon as the tail moves or the ring stops),
+then sleeps 25 us up to 200 us, then 50 us. The idle timeout, the idle status
+bit and the condvar wake for the guest's notify are unchanged.
+---
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 18dab7e..957231b 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -163,25 +163,58 @@ vkr_ring_destroy(struct vkr_ring *ring)
+    free(ring);
+ }
+ 
++#if defined(__x86_64__) || defined(__i386__)
++#define VKR_RING_CPU_PAUSE() __builtin_ia32_pause()
++#elif defined(__aarch64__)
++#define VKR_RING_CPU_PAUSE() __asm__ volatile("yield" ::: "memory")
++#else
++#define VKR_RING_CPU_PAUSE() atomic_signal_fence(memory_order_seq_cst)
++#endif
++
++/* How an idle ring thread waits for the guest's next tail store, by time since
++ * the last submission (all in venus_tick() units): spin on the tail word with
++ * no syscall, then sleep in short steps, then in coarser ones. The guest sets
++ * the ring idle (and notifies through the condvar) only after idle_timeout,
++ * which is longer than all of these. */
++struct vkr_ring_poll {
++   uint64_t spin, fine, fine_sleep_ns, coarse_sleep_ns;
++};
++
++#define VKR_RING_SPIN_NS 20000
++#define VKR_RING_FINE_NS 200000
++#define VKR_RING_FINE_SLEEP_NS 25000
++#define VKR_RING_COARSE_SLEEP_NS 50000
++
+ static void
+-vkr_ring_relax(uint32_t *iter)
++vkr_ring_poll_init(struct vkr_ring_poll *poll)
+ {
+-   /* TODO do better */
+-   const uint32_t busy_wait_order = 4;
+-   const uint32_t base_sleep_us = 10;
++   poll->spin = venus_ns_to_ticks(VKR_RING_SPIN_NS);
++   poll->fine = venus_ns_to_ticks(VKR_RING_FINE_NS);
++   poll->fine_sleep_ns = VKR_RING_FINE_SLEEP_NS;
++   poll->coarse_sleep_ns = VKR_RING_COARSE_SLEEP_NS;
++}
+ 
+-   (*iter)++;
+-   if (*iter < (1u << busy_wait_order)) {
+-      thrd_yield();
++static void
++vkr_ring_relax(struct vkr_ring *ring, uint64_t last_submit, const struct vkr_ring_poll *poll)
++{
++   uint64_t idle = venus_tick() - last_submit;
++   if ((int64_t)idle < 0)
++      idle = 0;
++
++   if (idle < poll->spin) {
++      const uint32_t cur = ring->buffer.cur;
++      do {
++         VKR_RING_CPU_PAUSE();
++         if (vkr_ring_load_tail(ring) != cur ||
++             !__atomic_load_n(&ring->started, __ATOMIC_RELAXED))
++            return;
++         idle = venus_tick() - last_submit;
++      } while ((int64_t)idle >= 0 && idle < poll->spin);
+       return;
+    }
+ 
+-   const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+-   const uint32_t us = base_sleep_us << shift;
+-   const struct timespec ts = {
+-      .tv_sec = us / 1000000,
+-      .tv_nsec = (us % 1000000) * 1000,
+-   };
++   const uint64_t ns = idle < poll->fine ? poll->fine_sleep_ns : poll->coarse_sleep_ns;
++   const struct timespec ts = { .tv_sec = 0, .tv_nsec = ns };
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+ }
+ 
+@@ -285,7 +318,8 @@ vkr_ring_thread(void *arg)
+    const uint64_t idle_ticks = venus_ns_to_ticks(MIN2(ring->idle_timeout, UINT64_C(3600) * 1000000000));
+    const uint64_t flush_ticks = venus_ns_to_ticks(VENUS_INTERVAL_NS);
+    uint64_t last_submit = venus_tick();
+-   uint32_t relax_iter = 0;
++   struct vkr_ring_poll poll;
++   vkr_ring_poll_init(&poll);
+    int ret = 0;
+    while (ring->started) {
+       VKR_PF_TICK("ring-worker");
+@@ -318,7 +352,6 @@ vkr_ring_thread(void *arg)
+             break;
+ 
+          last_submit = venus_tick();
+-         relax_iter = 0;
+       }
+ 
+       const uint32_t cmd_size = vkr_ring_load_tail(ring) - ring->buffer.cur;
+@@ -380,7 +413,6 @@ vkr_ring_thread(void *arg)
+             metrics.max_commands = metrics.command_count;
+ 
+          last_submit = batch_end;
+-         relax_iter = 0;
+       } else {
+          /* Get the active wait_ring seqno first to ensure ordering. */
+          uint32_t wait_ring_seqno = 0;
+@@ -398,7 +430,7 @@ vkr_ring_thread(void *arg)
+             }
+          }
+ 
+-         vkr_ring_relax(&relax_iter);
++         vkr_ring_relax(ring, last_submit, &poll);
+       }
+       const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
+       if (now >= metrics.start_tick + flush_ticks) {

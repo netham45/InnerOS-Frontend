@@ -1,0 +1,117 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: publish the ring head per batch, not per command
+
+The head was stored sequentially consistent after every top-level command,
+on a cache line the guest polls. It is now published after a command that
+wrote a reply, after any command while a wait_ring waiter is registered,
+before any command other than descriptor traffic (so completed commands never
+sit behind a long or blocking one), once 4 KiB (at most 1/8 of the ring) is
+unpublished, and at the end of the batch including the fatal exit. Lane mode
+keeps per-command publication.
+---
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index e56ba30..ee4a09e 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -218,6 +218,37 @@ vkr_ring_relax(struct vkr_ring *ring, uint64_t last_submit, const struct vkr_rin
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+ }
+ 
++/* Commands that finish quickly and never wait on the GPU, the guest or another
++ * thread: the descriptor traffic that dominates a frame. */
++static inline bool
++vkr_ring_cmd_is_bounded(uint32_t cmd_type)
++{
++   switch (cmd_type) {
++   case VK_COMMAND_TYPE_vkResetDescriptorPool_EXT:
++   case VK_COMMAND_TYPE_vkAllocateDescriptorSets_EXT:
++   case VK_COMMAND_TYPE_vkFreeDescriptorSets_EXT:
++   case VK_COMMAND_TYPE_vkUpdateDescriptorSets_EXT:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* The ring head is what the guest reads to find free ring space and to learn
++ * that a command (and so its reply) is done, and what a registered
++ * vkWaitRingSeqnoMESA waits on. Storing it sequentially consistent after every
++ * command costs an atomic and a cache line the guest polls; instead the head
++ * is published
++ *  - after a command that wrote a reply (the guest waits for exactly that),
++ *  - after any command while a wait_ring waiter is registered,
++ *  - before a command that may block (everything but descriptor traffic), so
++ *    completed commands are never held back behind a long or waiting one,
++ *  - once a stride of bytes is unpublished (the guest sees ring space), and
++ *  - at the end of the batch.
++ * A guest only ever waits for a head it has already seen the tail pass, so
++ * every one of its waits is satisfied no later than the end of this batch. */
++#define VKR_RING_HEAD_STRIDE 4096
++
+ static bool
+ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+                     uint32_t ring_head, struct venus_metrics *m)
+@@ -230,11 +261,26 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+ 
+    vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
+    struct vkr_lane_ring *s = vkr_lane_current;
++   struct vkr_context *const head_ctx = ring->dispatch.data;
++   /* Lane mode keeps the per-command publication its sealing relies on. */
++   const bool batch_head = !s;
++   const uint32_t head_stride = MIN2(VKR_RING_HEAD_STRIDE, ring->buffer.size / 8);
++   uint32_t published = ring_head;
++   uint32_t unpublished = ring_head; /* head after the last finished command */
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+       VKR_PF_TICK("ring-worker");
+       if (s && !ring->started)
+          break;
++      if (batch_head && unpublished != published && (size_t)(dec->end - dec->cur) >= sizeof(uint32_t)) {
++         uint32_t cmd_type;
++         memcpy(&cmd_type, dec->cur, sizeof(cmd_type));
++         if (!vkr_ring_cmd_is_bounded(cmd_type)) {
++            vkr_context_publish_ring_head(head_ctx, ring, unpublished);
++            published = unpublished;
++         }
++      }
++      const uint8_t *const reply_before = ring->encoder.cur;
+       const uint64_t command_start = m->sample_batch ? venus_tick() : 0;
+ #if PS5WL_PF
+       const uint64_t pf_cmd = vkr_pf_begin();
+@@ -250,6 +296,8 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+          virgl_error("vkr: ring dispatch fatal ctx=%u ring=%" PRIx64 " opcode=%u batch_head=%u batch_bytes=%zu",
+                      ctx->ctx_id, ring->id, opcode, ring_head, size);
+ 
++         if (batch_head && unpublished != published)
++            vkr_context_publish_ring_head(head_ctx, ring, unpublished);
+          vkr_cs_decoder_reset(dec);
+          return false;
+       }
+@@ -267,8 +315,17 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+             }
+          }
+       }
+-      if (!deferred)
++      if (batch_head) {
++         unpublished = cur_ring_head;
++         if (ring->encoder.cur != reply_before ||
++             atomic_load_explicit(&head_ctx->wait_ring.active, memory_order_seq_cst) ||
++             cur_ring_head - published >= head_stride) {
++            vkr_context_publish_ring_head(head_ctx, ring, cur_ring_head);
++            published = cur_ring_head;
++         }
++      } else if (!deferred) {
+          vkr_context_publish_ring_head(ring->dispatch.data, ring, cur_ring_head);
++      }
+       if (m->sample_batch) {
+          m->seqno = cur_ring_head;
+          venus_command_end(m, false, opcode, command_start, venus_tick());
+@@ -277,6 +334,8 @@ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+       m->command_count++;
+    }
+ 
++   if (batch_head && unpublished != published)
++      vkr_context_publish_ring_head(head_ctx, ring, unpublished);
+    if (s) vkr_lanes_flush(s);
+    vkr_cs_decoder_reset(dec);
+    return !vkr_cs_decoder_get_fatal(dec);

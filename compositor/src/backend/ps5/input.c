@@ -134,9 +134,7 @@ static uint64_t host_now_ns(void) {
 }
 static uint32_t now_ms(void) {
  const uint64_t host_ns = host_now_ns();
-#if PS5WL_PROFILE
  ps5_profile_input_event((uint32_t)(host_ns / 1000000ull));
-#endif
  return (uint32_t)(ps5_guest_clock_from_host_ns(host_ns) / 1000000ull);
 }
 static void key(struct wlr_keyboard *keyboard, uint32_t code, bool down) {
@@ -332,9 +330,7 @@ static bool post_pad(struct ps5_input *in, unsigned slot, const struct ps5wl_pad
    return false;
   }
  }
-#if PS5WL_PROFILE
  if (batches.count) ps5_profile_input_event((uint32_t)(host_now_ns() / 1000000ull));
-#endif
  p->error = 0;
  return true;
 }

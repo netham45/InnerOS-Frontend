@@ -157,7 +157,7 @@ static void ps5log(const char *fmt, ...)
 #endif
 #endif
 #endif /* PS5WL_GPUD_SUBMIT_PC_PROFILE_TEST */
-/* Default-off all-request phase histograms (vtest/gpud_phase_hist.h): per
+/* All-request phase histograms (vtest/gpud_phase_hist.h; on in the CI frontend workflow, off for a bare build.py call): per
  * command wall time and per-stage time, vrend fence submit-to-retire latency
  * and what woke the fence poll. Built with gpu-server/build.py ps5 --phase-hist
  * (or -Dphase_hist=true on the host). It rides on the slow-request stage clock,
@@ -776,6 +776,8 @@ static void capture_reply(struct client *c, uint32_t cmd, const void *head,
 #endif
 #ifdef PS5WL_PS5
 static struct gpud_worker_watch worker_watch[MAX_CLIENTS];
+/* FN1 connection ledger (fe: vtest line): relaxed counters, cumulative since start. */
+static atomic_uint_fast64_t fe_accepted, fe_rejected, fe_closed;
 static pthread_mutex_t watchdog_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t watchdog_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t watchdog_thread;
@@ -2434,6 +2436,89 @@ static void gpud_watch_workers(void)
                (unsigned long long)started, (unsigned long long)(now - started));
     }
 }
+/* FN1/KF1 (compositor side): the fe: lines, every 15 s from the watchdog.  Nothing here blocks: the client registry and each client mutex are
+ * only try-locked (`busy` counts the ones skipped), the venus core ledger is read by gpud_core_fe_stats, worker slots are plain atomic loads.
+ *   fe: fences venus=<core live>/<oldest ms>@<ctx> venus_pend=<vtest pending>/<oldest ms> virgl=<pending>/<oldest ms> waits expired lost_ctx enq busy
+ *   fe: vtest live ph=<poll/recv/command/teardown workers> max_cmd_age_ms (+cmd, ctx, phase of that worker) acc rej cls
+ *   fe: venus ring_max_cmd_bytes near_full ring_batches blob_infl res_live */
+static void gpud_fe_report(uint64_t now)
+{
+    unsigned ph[GPUD_WORKER_TEARDOWN + 1] = {0}, live = 0, age_cmd = 0, age_ctx = 0, age_phase = 0;
+    uint64_t cmd_age = 0;
+    for (unsigned i = 0; i < MAX_CLIENTS; i++) {
+        const struct gpud_worker_watch *w = &worker_watch[i];
+        if (!atomic_load(&w->active)) continue;
+        live++;
+        const unsigned phase = atomic_load(&w->phase);
+        if (phase <= GPUD_WORKER_TEARDOWN) ph[phase]++;
+        if (phase < GPUD_WORKER_RECV || phase > GPUD_WORKER_TEARDOWN) continue;
+        const uint64_t started = atomic_load(&w->phase_ms);
+        if (started && now > started && now - started > cmd_age) {
+            cmd_age = now - started;
+            age_cmd = atomic_load(&w->cmd);
+            age_ctx = atomic_load(&w->ctx);
+            age_phase = phase;
+        }
+    }
+    unsigned vn_n = 0, vg_n = 0, waits = 0, expired = 0, busy = 0;
+    uint64_t vn_old = 0, vg_old = 0;
+    if (pthread_mutex_trylock(&clients_lock)) {
+        busy++;
+    } else {
+        for (struct client *c = clients; c; c = c->next) {
+            if (pthread_mutex_trylock(&c->mutex)) { busy++; continue; }
+#ifdef PS5WL_GPUD
+            const bool virgl = c->virgl_capset != 0;
+#else
+            const bool virgl = false;
+#endif
+            for (const struct pending *p = c->pending; p; p = p->next) {
+                const uint64_t age = now > p->submitted_ms ? now - p->submitted_ms : 0;
+                if (virgl) { vg_n++; if (age > vg_old) vg_old = age; }
+                else { vn_n++; if (age > vn_old) vn_old = age; }
+            }
+            for (const struct waiting *w = c->waiting; w; w = w->next) {
+                waits++;
+                expired += w->deadline != UINT64_MAX && now >= w->deadline;
+            }
+            pthread_mutex_unlock(&c->mutex);
+        }
+        pthread_mutex_unlock(&clients_lock);
+    }
+    struct gpud_core_fe_stats core;
+    gpud_core_fe_stats(&core);
+    busy += core.busy;
+    ps5log("fe: fences venus=%u/%llu@%u venus_pend=%u/%llu virgl=%u/%llu waits=%u expired=%u lost_ctx=%llu enq=%llu busy=%u",
+           core.fences_live, (unsigned long long)(core.oldest_fence_ns / 1000000u), core.oldest_ctx, vn_n,
+           (unsigned long long)vn_old, vg_n, (unsigned long long)vg_old, waits, expired,
+           (unsigned long long)core.lost_ctx, (unsigned long long)core.fences_enq, busy);
+    ps5log("fe: vtest live=%u ph=%u/%u/%u/%u max_cmd_age_ms=%llu cmd=%u ctx=%u phase=%u acc=%llu rej=%llu cls=%llu",
+           live, ph[GPUD_WORKER_POLL], ph[GPUD_WORKER_RECV], ph[GPUD_WORKER_COMMAND], ph[GPUD_WORKER_TEARDOWN],
+           (unsigned long long)cmd_age, age_cmd, age_ctx, age_phase,
+           (unsigned long long)atomic_load(&fe_accepted), (unsigned long long)atomic_load(&fe_rejected),
+           (unsigned long long)atomic_load(&fe_closed));
+    struct venus_fe_ring ring;
+    venus_fe_ring_stats(&ring);
+    ps5log("fe: venus ring_max_cmd_bytes=%u near_full=%llu ring_batches=%llu blob_infl=%u res_live=%u",
+           ring.max_cmd_bytes, (unsigned long long)ring.near_full, (unsigned long long)ring.batches,
+           core.blob_infl, core.res_live);
+}
+/* The 15 s tick of the watchdog: the fe: lines and the thread census (gpud threads by entry function, kernel threads by wait channel). */
+static void gpud_fe_tick(void)
+{
+    static uint64_t next_ms; /* watchdog thread only */
+    const uint64_t now = now_ms();
+    if (!next_ms) next_ms = now + 15000;
+    if (now < next_ms) return;
+    next_ms = now + 15000;
+    gpud_fe_report(now);
+#ifdef PS5WL_GPUD
+    ps5wl_gpud_log_threads();
+#if PS5WL_GPUD_STALL_SAMPLE
+    ps5wl_gpud_log_kernel_threads();
+#endif
+#endif
+}
 #if defined(PS5WL_GPUD) && defined(PS5WL_PS5)
 static void virgl_rammap_quiesce_tick(void);
 #endif
@@ -2465,6 +2550,7 @@ static void *gpud_watchdog_main(void *unused)
 #if defined(PS5WL_GPUD) && defined(PS5WL_PS5)
         virgl_rammap_quiesce_tick();
 #endif
+        gpud_fe_tick();
         pthread_mutex_lock(&watchdog_lock);
     }
 #ifdef PS5WL_GPU_TIMELINE
@@ -7158,7 +7244,24 @@ static void *client_main(void *opaque)
                 close_reason = "payload-alloc"; close_detail = ENOMEM; break;
             }
             got = 0; header = false;
-            if (needed) continue;
+            if (needed) {
+                /* A request's payload normally follows its header in the same write: take what is queued now without another poll. Nothing
+                 * queued yet (or an interrupted call) goes back to the poll at the top. Only this request's own bytes are read, never more:
+                 * a RESOURCE_IMPORT's descriptor message and the next-request peek rely on the bytes after it staying in the socket. */
+#ifdef PS5WL_PS5
+                gpud_worker_phase(c, GPUD_WORKER_RECV, last_cmd);
+#endif
+                const ssize_t more = recv(c->fd, payload, needed, MSG_DONTWAIT);
+                if (more < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+                if (more <= 0) {
+                    close_reason = more == 0 ? "peer-recv-eof" : "recv-error";
+                    close_detail = more < 0 ? errno : 0;
+                    break;
+                }
+                recv_bytes += (uint64_t)more;
+                got = (size_t)more;
+                if (got < needed) continue;
+            }
         }
 #ifdef PS5WL_GPUD
         if (put_header) {
@@ -7478,6 +7581,7 @@ static void *client_main(void *opaque)
     atomic_store(&c->watch->thread_set, false);
 #endif
     atomic_store(&c->watch->active, false);
+    atomic_fetch_add_explicit(&fe_closed, 1, memory_order_relaxed);
 #endif
     pthread_mutex_lock(&clients_lock);
     struct client **p = &clients; while (*p != c) p = &(*p)->next;
@@ -7661,6 +7765,7 @@ static void *accept_main(void *unused)
             ps5wl_gpu_trace_incomplete(capture, "gpu wire capture accepted client rejected by quota");
 #endif
 #ifdef PS5WL_PS5
+            atomic_fetch_add_explicit(&fe_rejected, 1, memory_order_relaxed);
             ps5log("gpud vtest rejected fd=%d reason=connections peers=%u limit=%u",
                    fd, peers, MAX_CLIENTS);
 #endif
@@ -7677,6 +7782,7 @@ static void *accept_main(void *unused)
         if (!watch) {
             ps5wl_gpu_trace_incomplete(capture, "gpu wire capture accepted client rejected by watch slots");
             pthread_mutex_unlock(&clients_lock);
+            atomic_fetch_add_explicit(&fe_rejected, 1, memory_order_relaxed);
             ps5log("gpud vtest rejected fd=%d reason=worker-watch-slots", fd);
             close(fd);
             continue;
@@ -7688,6 +7794,7 @@ static void *accept_main(void *unused)
             ps5wl_gpu_trace_incomplete(capture, "gpu wire capture accepted client allocation failed");
 #endif
 #ifdef PS5WL_PS5
+            atomic_fetch_add_explicit(&fe_rejected, 1, memory_order_relaxed);
             ps5log("gpud vtest rejected fd=%d reason=client-alloc errno=%d",
                    fd, ENOMEM);
 #endif
@@ -7713,6 +7820,9 @@ static void *accept_main(void *unused)
         atomic_store(&watch->active, true);
 #endif
         c->next = clients; clients = c;
+#ifdef PS5WL_PS5
+        atomic_fetch_add_explicit(&fe_accepted, 1, memory_order_relaxed);
+#endif
         pthread_t thread;
 #ifdef PS5WL_PS5
         /* Socket workers may decode large virgl streams and call Gallium.
@@ -7737,6 +7847,7 @@ static void *accept_main(void *unused)
                 ps5wl_gpu_trace_incomplete(capture, "gpu wire capture client worker admission failed");
             }
             atomic_store(&watch->active, false);
+            atomic_fetch_add_explicit(&fe_rejected, 1, memory_order_relaxed);
 #endif
 #ifdef PS5WL_GPUD
             pthread_mutex_destroy(&c->virgl_owner_lock);

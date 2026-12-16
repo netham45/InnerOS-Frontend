@@ -111,6 +111,7 @@ struct resource {
 struct fence {
     uint32_t ring, seqno;
     uint64_t id;
+    uint64_t enq_ns; /* venus_mono_ns() when queued: the oldest-fence age in gpud_core_fe_stats */
     struct fence *next;
 #if PS5WL_PF
     uint64_t pf_enqueued;
@@ -124,6 +125,7 @@ struct context {
 #endif
     pthread_mutex_t io_lock; /* This context's protocol stream and resource list. */
     pthread_mutex_t fence_lock; /* Timeline queue and callback registration. */
+    pthread_mutex_t retire_lock; /* One retiring thread at a time: fences retire in list order whether the fence thread or a queue's sync thread runs them. */
     atomic_uint *timeline;
     uint32_t next_seqno[RING_COUNT];
     struct fence *fences, **fences_tail;
@@ -164,6 +166,13 @@ static pthread_mutex_t server_done_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t server_done_cond = PTHREAD_COND_INITIALIZER;
 static bool server_done;
 static atomic_bool first_blob, first_fence;
+/* FN1 ledger (fe: fences / fe: venus lines): relaxed counters only, read by the watchdog through gpud_core_fe_stats. */
+static atomic_uint_fast64_t fe_fence_enq, fe_lost_ctx;
+static atomic_uint fe_fence_live, fe_res_live, fe_blob_infl;
+static void fe_mark_lost(struct context *c)
+{
+    if (!atomic_exchange(&c->lost, true)) atomic_fetch_add_explicit(&fe_lost_ctx, 1, memory_order_relaxed);
+}
 static bool (*direct_available)(void);
 static uint64_t (*direct_register)(void *, uint64_t);
 static bool (*direct_release)(uint64_t);
@@ -220,6 +229,7 @@ void gpud_direct_drop(void *hold)
 static void drop_resource(struct resource *res)
 {
     if (!res) return;
+    atomic_fetch_sub_explicit(&fe_res_live, 1, memory_order_relaxed);
     if (res->backing_bytes)
         atomic_fetch_sub_explicit(&venus_backing[res->direct], res->backing_bytes, memory_order_relaxed);
     if (res->linear_map_hold) {
@@ -377,6 +387,7 @@ static void retire_one(struct context *c, struct fence *f)
 /* A closed render socket isn't proof that any unreported point executed. */
 static void retire_ready(struct context *c)
 {
+    pthread_mutex_lock(&c->retire_lock);
     for (;;) {
         struct fence *f, **p;
         GPUD_PF_LOCK(&c->fence_lock, GPUD_LOCK_FENCE, c->id);
@@ -388,10 +399,40 @@ static void retire_ready(struct context *c)
             }
         }
         GPUD_PF_UNLOCK(&c->fence_lock, GPUD_LOCK_FENCE);
-        if (!f) return;
+        if (!f) break;
         retire_one(c, f);
+        atomic_fetch_sub_explicit(&fe_fence_live, 1, memory_order_relaxed);
         free(f);
     }
+    pthread_mutex_unlock(&c->retire_lock);
+}
+/* server/render_context.c: see render_context_retire_hook_fn. */
+void render_context_set_retire_hook(bool (*fn)(uint32_t ctx_id));
+/* Called by the render server on a queue's sync thread right after it advanced a timeline: retire what is ready on this thread instead of waking
+ * the context's fence thread through the wake socket. The context is only pinned (users), never io_lock'd: the server's main thread can be
+ * blocked on the sync thread while a vtest thread holds io_lock sending to that main thread. context_destroy unlinks the context first and then
+ * drains the pins, so a context found here stays valid until released. False leaves the wake to the socket (unknown/closing context, test gate). */
+static bool core_retire_hook(uint32_t id)
+{
+    pthread_mutex_lock(&registry_lock);
+    struct context *c = contexts;
+    while (c && c->id != id) c = c->next;
+    if (c) atomic_fetch_add_explicit(&c->users, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&registry_lock);
+    if (!c) return false;
+    bool handled = false;
+#ifndef PS5WL_PS5
+    if (c->test_retire_gate >= 0) goto out;
+#endif
+    if (!atomic_load(&c->closing)) {
+        retire_ready(c);
+        handled = true;
+    }
+#ifndef PS5WL_PS5
+out:
+#endif
+    atomic_fetch_sub_explicit(&c->users, 1, memory_order_release);
+    return handled;
 }
 static void *fence_thread(void *arg)
 {
@@ -441,7 +482,7 @@ static void *fence_thread(void *arg)
     if (!atomic_load(&stopping) && !atomic_load(&c->closing))
         gpud_note("venus context %u lost: render socket or fence watch closed", c->id);
     pthread_mutex_lock(&c->fence_lock);
-    atomic_store(&c->lost, true);
+    fe_mark_lost(c);
     gpud_context_lost_fn fn = c->on_lost;
     void *opaque = c->opaque;
     pthread_mutex_unlock(&c->fence_lock);
@@ -473,6 +514,7 @@ static bool render_server_start(void)
     pthread_mutex_lock(&server_done_lock);
     server_done = false;
     pthread_mutex_unlock(&server_done_lock);
+    render_context_set_retire_hook(core_retire_hook);
     if (pthread_create(&server_thread, NULL, server_main, (void *)(intptr_t)pair[1])) {
         close(pair[0]); close(pair[1]);
         gpud_note("venus render server: thread create failed");
@@ -551,6 +593,12 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
     if (!c || !fn || atomic_load(&stopping)) { free(c); return 0; }
     if (pthread_mutex_init(&c->io_lock, NULL)) { free(c); return 0; }
     if (pthread_mutex_init(&c->fence_lock, NULL)) {
+        pthread_mutex_destroy(&c->io_lock);
+        free(c);
+        return 0;
+    }
+    if (pthread_mutex_init(&c->retire_lock, NULL)) {
+        pthread_mutex_destroy(&c->fence_lock);
         pthread_mutex_destroy(&c->io_lock);
         free(c);
         return 0;
@@ -654,6 +702,7 @@ fail:
         context_count--;
         pthread_mutex_unlock(&registry_lock);
     }
+    pthread_mutex_destroy(&c->retire_lock);
     pthread_mutex_destroy(&c->fence_lock);
     pthread_mutex_destroy(&c->io_lock);
     free(c);
@@ -686,9 +735,10 @@ void gpud_core_context_destroy(uint32_t id)
     render_context_remove(id);
     unsigned resources = 0;
     while (c->resources) { struct resource *r = c->resources; c->resources = r->next; drop_resource(r); resources++; }
-    while (c->fences) { struct fence *f = c->fences; c->fences = f->next; free(f); }
+    while (c->fences) { struct fence *f = c->fences; c->fences = f->next; atomic_fetch_sub_explicit(&fe_fence_live, 1, memory_order_relaxed); free(f); }
     close(c->sock); close(c->wake_r); close(c->stop_r); close(c->stop_w);
     munmap((void *)c->timeline, sizeof(atomic_uint) * RING_COUNT);
+    pthread_mutex_destroy(&c->retire_lock);
     pthread_mutex_destroy(&c->fence_lock);
     pthread_mutex_destroy(&c->io_lock);
     free(c);
@@ -724,7 +774,7 @@ static bool context_live(struct context *c)
 
 static void context_disconnect(struct context *c)
 {
-    atomic_store(&c->lost, true);
+    fe_mark_lost(c);
     shutdown(c->sock, SHUT_RDWR);
 }
 bool gpud_core_submit(uint32_t ctx, void *data, uint32_t size)
@@ -750,7 +800,7 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
     if (context_live(c)) {
         struct fence *f = malloc(sizeof(*f));
         if (f) {
-            f->ring = ring; f->seqno = ++c->next_seqno[ring]; f->id = fence; f->next = NULL;
+            f->ring = ring; f->seqno = ++c->next_seqno[ring]; f->id = fence; f->next = NULL; f->enq_ns = venus_mono_ns();
             const struct render_context_op_submit_fence_request req = {
                 .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE, .flags = flags, .ring_index = ring, .seqno = f->seqno,
             };
@@ -762,6 +812,8 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
             bool queued = context_live(c);
             if (queued) {
                 *c->fences_tail = f; c->fences_tail = &f->next;
+                atomic_fetch_add_explicit(&fe_fence_live, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&fe_fence_enq, 1, memory_order_relaxed);
             }
             GPUD_PF_UNLOCK(&c->fence_lock, GPUD_LOCK_FENCE);
             if (!queued) {
@@ -777,6 +829,41 @@ bool gpud_core_fence(uint32_t ctx, uint32_t flags, uint32_t ring, uint64_t fence
     }
     context_release(c);
     return ok;
+}
+/* Watchdog read of the FN1 ledger. Never blocks: the registry and each context's fence lock are only try-locked, and a busy one is counted in
+ * `busy` and left out of the oldest-fence scan. Contexts are pinned (users) like context_acquire, so context_destroy waits for the scan. */
+void gpud_core_fe_stats(struct gpud_core_fe_stats *out)
+{
+    *out = (struct gpud_core_fe_stats){
+        .fences_live = atomic_load_explicit(&fe_fence_live, memory_order_relaxed),
+        .fences_enq = atomic_load_explicit(&fe_fence_enq, memory_order_relaxed),
+        .lost_ctx = atomic_load_explicit(&fe_lost_ctx, memory_order_relaxed),
+        .res_live = atomic_load_explicit(&fe_res_live, memory_order_relaxed),
+        .blob_infl = atomic_load_explicit(&fe_blob_infl, memory_order_relaxed),
+    };
+    struct context *pins[GPUD_FE_PINS];
+    unsigned n = 0;
+    if (pthread_mutex_trylock(&registry_lock)) { out->busy++; return; }
+    out->contexts = context_count;
+    for (struct context *c = contexts; c && n < GPUD_FE_PINS; c = c->next) {
+        atomic_fetch_add_explicit(&c->users, 1, memory_order_relaxed);
+        pins[n++] = c;
+    }
+    pthread_mutex_unlock(&registry_lock);
+    const uint64_t now = venus_mono_ns();
+    for (unsigned i = 0; i < n; i++) {
+        struct context *c = pins[i];
+        if (pthread_mutex_trylock(&c->fence_lock)) {
+            out->busy++;
+        } else {
+            if (c->fences && now > c->fences->enq_ns && now - c->fences->enq_ns >= out->oldest_fence_ns) {
+                out->oldest_fence_ns = now - c->fences->enq_ns;
+                out->oldest_ctx = c->id;
+            }
+            pthread_mutex_unlock(&c->fence_lock);
+        }
+        atomic_fetch_sub_explicit(&c->users, 1, memory_order_release);
+    }
 }
 /* Flexible (SHM/anonymous) bytes this process can still map; Venus host-visible blobs are RADV SHM mappings charged to it. */
 static long long flexible_available(void)
@@ -884,6 +971,7 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
     const uint64_t backing_size = gpud_blob_fd_span(size);
     const char *failure = "missing-context/duplicate-resource/stopping";
     int fd = -1;
+    atomic_fetch_add_explicit(&fe_blob_infl, 1, memory_order_relaxed);
     uint64_t phases[VENUS_BLOB_PHASE_COUNT] = {0};
     const uint64_t begin = venus_tick();
     struct context *c = context_acquire(ctx);
@@ -949,10 +1037,12 @@ bool gpud_core_blob(uint32_t ctx, uint32_t res, uint64_t blob, uint64_t size, ui
         }
         atomic_fetch_add_explicit(&venus_backing[entry->direct], backing_size, memory_order_relaxed);
         entry->next = c->resources; c->resources = entry;
+        atomic_fetch_add_explicit(&fe_res_live, 1, memory_order_relaxed);
         if (!atomic_exchange(&first_blob, true)) gpud_note("venus first blob ctx=%u res=%u blob_id=%llu size=%llu flags=0x%x", ctx, res, (unsigned long long)blob, (unsigned long long)size, flags);
     }
     if (!ok) { if (fd >= 0) close(fd); fd = -1; free(entry); }
 out:
+    atomic_fetch_sub_explicit(&fe_blob_infl, 1, memory_order_relaxed);
     context_release(c);
     const uint64_t end = venus_tick();
     GPUD_PF_END(GPUD_BLOB_CREATE, pf_blob_start, gpud_pf_request(), gpud_pf_pair(res, ok), size);
@@ -993,6 +1083,7 @@ int gpud_core_import(uint32_t ctx, uint32_t res, int fd, uint64_t size)
     }
     entry->id = res;
     entry->next = c->resources; c->resources = entry;
+    atomic_fetch_add_explicit(&fe_res_live, 1, memory_order_relaxed);
     error = 0;
 out:
     context_release(c);

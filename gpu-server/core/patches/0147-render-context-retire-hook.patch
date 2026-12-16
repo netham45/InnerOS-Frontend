@@ -1,0 +1,89 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] render server: let the embedder retire fences on the sync thread
+
+render_context_update_timeline woke the embedder's fence thread through the
+wake socket after every timeline move. An embedder can now register a hook
+that is called on the thread that moved the timeline (never the context's main
+thread, which keeps the socket wake); when it returns true the wake is not
+sent.
+---
+diff --git a/server/render_context.c b/server/render_context.c
+index 0dfd537..745432f 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -16,6 +16,14 @@
+ #include "venus_metrics.h"
+ #include "vkr_pf.h"
+ 
++static _Atomic(render_context_retire_hook_fn) render_context_retire_hook;
++
++void
++render_context_set_retire_hook(render_context_retire_hook_fn fn)
++{
++   atomic_store_explicit(&render_context_retire_hook, fn, memory_order_release);
++}
++
+ void
+ render_context_update_timeline(struct render_context *ctx,
+                                uint32_t ring_idx,
+@@ -27,6 +35,14 @@ render_context_update_timeline(struct render_context *ctx,
+    if (ctx->fence_eventfd < 0)
+       return;
+ 
++   /* A queue's sync thread retires its own fences: no socket write, no wake of
++    * the peer's fence thread. The main thread keeps the wake, as it is the one
++    * the peer's requests are waiting on. */
++   const render_context_retire_hook_fn hook =
++      atomic_load_explicit(&render_context_retire_hook, memory_order_acquire);
++   if (hook && !pthread_equal(pthread_self(), ctx->main_thread) && hook(ctx->ctx_id))
++      return;
++
+ #if PS5WL_PF
+    const uint64_t pf_wake = vkr_pf_begin();
+ #endif
+@@ -427,6 +443,7 @@ render_context_main(const struct render_context_args *args)
+       return false;
+    }
+ 
++   ctx.main_thread = pthread_self();
+    const bool ok = render_context_run(&ctx);
+    render_context_fini(&ctx);
+ 
+diff --git a/server/render_context.h b/server/render_context.h
+index 2c3c4c1..5779afc 100644
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -8,6 +8,7 @@
+ 
+ #include "render_common.h"
+ 
++#include <pthread.h>
+ #include <stdatomic.h>
+ 
+ struct render_context {
+@@ -18,6 +19,10 @@ struct render_context {
+    struct render_socket socket;
+    struct list_head head;
+ 
++   /* The thread running render_context_main: it reads the context socket, so
++    * it must never wait on a peer that may be sending to that socket. */
++   pthread_t main_thread;
++
+    char *name;
+    size_t name_len;
+ 
+@@ -48,6 +53,14 @@ struct render_context_args {
+ bool
+ render_context_main(const struct render_context_args *args);
+ 
++/* Optional in-process retirement. Called with the context ID after a timeline
++ * moved, on a thread other than the context's main thread; returns true when it
++ * retired every fence the timeline allows, so no wake is sent to the peer. */
++typedef bool (*render_context_retire_hook_fn)(uint32_t ctx_id);
++
++void
++render_context_set_retire_hook(render_context_retire_hook_fn fn);
++
+ void
+ render_context_update_timeline(struct render_context *ctx,
+                                uint32_t ring_idx,

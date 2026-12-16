@@ -1,0 +1,145 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: GPU queue and AGC counters (GQ1)
+
+Submitted/completed sequence, in-flight depth, age of the oldest unretired
+submission, ring head, AGC submit and kick-thread counts, failures, maximum
+durations, coalesced kicks and a depth histogram sampled by the exporter:
+ps5wl_radv_queue_state(). radv_ps5_submit_ns[] becomes atomic. Diagnostics
+only.
+---
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+@@ -95,4 +95,12 @@
+ };
+ extern struct ps5m_obj_stat ps5m_obj;
+ 
++/* GQ1: AGC submissions and the kick thread. */
++struct ps5m_gq_stat {
++   uint64_t agc_n, agc_fail, agc_rc, agc_us_max; /* sceAgcDriverSubmitDcb: calls, nonzero results, last nonzero result, slowest */
++   uint64_t kick_n, kick_coalesced, kick_us_max; /* sceAgcSuspendPoint made by the kick thread, submissions that shared one, slowest */
++   uint64_t occ[5]; /* GPU queue depth (submitted - completed) at each ps5wl_radv_queue_state call: 0, 1-3, 4-15, 16-255, 256+ */
++};
++extern struct ps5m_gq_stat ps5m_gq;
++
+ #endif /* RADV_PS5_METRICS_H */
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -284,6 +284,9 @@
+ /* RV1: "obj radv_dev=created/destroyed bo=created/destroyed/fail sync=created/destroyed defer=count/MiB
+  * defer_wait=waits/us_max/us_sum waiting=n[@age_ms] syncfd=live/oldest_ms" (one line). */
+ __attribute__((visibility("default"))) int ps5wl_radv_obj_state(char *out, size_t size);
++/* GQ1: "gpuq sub= done= infl= oldest_ms= ring_head= defer=count/MiB agc=n/fail/last_rc/us_max kick=n/coalesced/us_max lost=0|1
++ * occ=d0/d1-3/d4-15/d16-255/d256+" (one line; occ counts this function's calls by queue depth). */
++__attribute__((visibility("default"))) int ps5wl_radv_queue_state(char *out, size_t size);
+ 
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+ void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -974,6 +974,7 @@
+ 
+ struct ps5m_sce_stat ps5m_sce[PS5M_SCE_COUNT];
+ struct ps5m_obj_stat ps5m_obj;
++struct ps5m_gq_stat ps5m_gq;
+ 
+ static size_t PRINTFLIKE(4, 5)
+ ps5m_append(char *out, size_t size, size_t used, const char *format, ...)
+@@ -1044,6 +1045,46 @@
+    return 1;
+ }
+ 
++__attribute__((visibility("default"))) int
++ps5wl_radv_queue_state(char *out, size_t size)
++{
++   if (!size)
++      return 0;
++   struct radv_ps5_queue *const queue = __atomic_load_n(&radv_ps5_queue_instance, __ATOMIC_ACQUIRE);
++   uint64_t submitted = 0, completed = 0, oldest_ms = 0, defer_bytes = 0;
++   uint32_t ring_head = 0, defer_count = 0;
++   int lost = 0;
++   if (queue && queue->marker) {
++      /* Neither the marker read nor the counters take a lock: the submit path may hold submit_lock across an AGC call that never returns. */
++      completed = radv_ps5_queue_poll(queue);
++      submitted = MAX2(p_atomic_read(&queue->submitted_seq), completed);
++      ring_head = ps5m_load(&queue->ring_head);
++      defer_count = ps5m_load(&queue->deferred_count);
++      defer_bytes = ps5m_load(&queue->deferred_bytes);
++      lost = __atomic_load_n(&queue->lost, __ATOMIC_RELAXED);
++#ifdef __PROSPERO__
++      if (submitted > completed) {
++         const uint64_t oldest_seq = completed + 1;
++         const struct radv_ps5_stall_record *const entry = &queue->stall[oldest_seq % RADV_PS5_MAX_IN_FLIGHT];
++         const uint64_t at_ns = __atomic_load_n(&entry->at_ns, __ATOMIC_RELAXED);
++         const uint64_t now = os_time_get_nano();
++         if (__atomic_load_n(&entry->published_seq, __ATOMIC_ACQUIRE) == oldest_seq && now > at_ns)
++            oldest_ms = (now - at_ns) / UINT64_C(1000000);
++      }
++#endif
++   }
++   const uint64_t depth = submitted - completed;
++   ps5m_add(&ps5m_gq.occ[depth == 0 ? 0 : depth < 4 ? 1 : depth < 16 ? 2 : depth < 256 ? 3 : 4], 1);
++   snprintf(out, size, "gpuq sub=%" PRIu64 " done=%" PRIu64 " infl=%" PRIu64 " oldest_ms=%" PRIu64 " ring_head=%u defer=%u/%" PRIu64
++            " agc=%" PRIu64 "/%" PRIu64 "/0x%" PRIx64 "/%" PRIu64 " kick=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " lost=%d"
++            " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64,
++            submitted, completed, depth, oldest_ms, ring_head, defer_count, defer_bytes >> 20,
++            ps5m_load(&ps5m_gq.agc_n), ps5m_load(&ps5m_gq.agc_fail), ps5m_load(&ps5m_gq.agc_rc), ps5m_load(&ps5m_gq.agc_us_max),
++            ps5m_load(&ps5m_gq.kick_n), ps5m_load(&ps5m_gq.kick_coalesced), ps5m_load(&ps5m_gq.kick_us_max), lost,
++            ps5m_load(&ps5m_gq.occ[0]), ps5m_load(&ps5m_gq.occ[1]), ps5m_load(&ps5m_gq.occ[2]), ps5m_load(&ps5m_gq.occ[3]),
++            ps5m_load(&ps5m_gq.occ[4]));
++   return 1;
++}
+ 
+ static int
+ radv_ps5_winsys_get_fd(struct radeon_winsys *rws)
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_platform.c src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1485,6 +1485,8 @@
+       const int32_t result = sceAgcSuspendPoint();
+       const uint64_t stopped = os_time_get_nano();
+       p_atomic_add(&radv_ps5_submit_ns[2], stopped - started);
++      ps5m_add(&ps5m_gq.kick_n, 1);
++      ps5m_max(&ps5m_gq.kick_us_max, (stopped - started) / 1000);
+ #if defined(__PROSPERO__) && PS5WL_PF
+       if (cookie) {
+          for (unsigned i = 0; i < ARRAY_SIZE(kick.first); i++) {
+@@ -1536,8 +1538,14 @@
+    };
+    int32_t result = sceAgcDriverSubmitDcb(&description);
+    const uint64_t submitted = os_time_get_nano();
+-   radv_ps5_submit_ns[0] += flushed - started;
+-   radv_ps5_submit_ns[1] += submitted - flushed;
++   p_atomic_add(&radv_ps5_submit_ns[0], flushed - started);
++   p_atomic_add(&radv_ps5_submit_ns[1], submitted - flushed);
++   ps5m_add(&ps5m_gq.agc_n, 1);
++   ps5m_max(&ps5m_gq.agc_us_max, (submitted - flushed) / 1000);
++   if (result != 0) {
++      ps5m_add(&ps5m_gq.agc_fail, 1);
++      ps5m_store(&ps5m_gq.agc_rc, (uint64_t)(uint32_t)result);
++   }
+ #if defined(__PROSPERO__) && PS5WL_PF
+    if (pf)
+       radv_ps5_pf_emit(*pf, RADV_FLUSH, started, flushed, id, part, (uint64_t)count * 4);
+@@ -1563,6 +1571,8 @@
+       }
+    }
+ #endif
++   if (radv_ps5_kick_pending)
++      ps5m_add(&ps5m_gq.kick_coalesced, 1);
+    radv_ps5_kick_pending = true;
+    cnd_signal(&radv_ps5_kick_wanted);
+    mtx_unlock(&radv_ps5_kick_lock);
+diff --git src/amd/vulkan/vulkan_ps5.sym src/amd/vulkan/vulkan_ps5.sym
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -12,6 +12,7 @@
+ 		ps5wl_radv_prt_state;
+ 		ps5wl_radv_sce_state;
+ 		ps5wl_radv_obj_state;
++		ps5wl_radv_queue_state;
+ 		ps5wl_radv_memory_donated;
+ 		ps5wl_radv_balloon_set_ctl;
+ 		ps5wl_radv_balloon_lent_bytes;

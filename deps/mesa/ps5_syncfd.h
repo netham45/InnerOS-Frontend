@@ -25,5 +25,8 @@ int ps5wl_ps5_syncfd_export_pending(uint64_t (*completed)(void *opaque),
 void ps5wl_ps5_syncfd_ticket_signal(struct ps5wl_ps5_syncfd_ticket *ticket,
                                    uint64_t sequence, int imported_fd);
 void ps5wl_ps5_syncfd_ticket_cancel(struct ps5wl_ps5_syncfd_ticket *ticket);
+/* Diagnostics: out = {exports alive, age of the oldest in ms, exports made, pending exports that waited over 2 s for their submission}.
+ * Never blocks on the export lock; returns 1 when the first two are from an earlier call because the lock was busy. */
+int ps5wl_ps5_syncfd_state(uint64_t out[4]);
 
 #endif

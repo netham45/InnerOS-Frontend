@@ -93,6 +93,9 @@ void ps5_backend_guest_present(struct wlr_backend *);
 void ps5_backend_set_vblank(struct wlr_backend *, void (*notify)(void *, uint64_t), void *);
 /* Frame watchdog (zc_scanout.c's 50 ms timer, dispatch thread): reports once a commit/flip that has been pending for 100 ms, with the stage and the thread it waits on. */
 bool ps5_backend_stall_report(struct wlr_backend *, uint64_t now_ns);
+/* FL1: the "fe: flip ..." line (SubmitFlip count/failures/slowest, pending flip and its age, equeue timeouts, submit-to-event latency, zero-copy
+ * image ledger). Lock-free relaxed reads: callable from any thread, e.g. the beacon. Returns snprintf's length. */
+int ps5_backend_flip_line(char *buf, size_t n);
 struct wlr_allocator;
 struct wlr_renderer;
 struct wlr_allocator *ps5_allocator_create(struct wlr_backend *);

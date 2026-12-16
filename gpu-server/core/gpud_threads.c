@@ -50,6 +50,13 @@ void ps5wl_gpud_log_threads(void)
     memcpy(snap, classes, sizeof(snap));
     pthread_mutex_unlock(&lock);
     ps5log("gpud threads: started-by-Mesa/core live=%u created=%u peak=%u entry_classes=%u unclassified=%u", live, created, peak, n, over);
+    /* Called every 15 s by the gpud watchdog: the per-entry detail (dladdr and up to a few log lines) only when a thread started or ended since
+     * the last call, and at least every 8th call, so an idle process pays one summary line. */
+    static unsigned last_live = ~0u, last_created = ~0u, quiet_calls;
+    if (live == last_live && created == last_created && ++quiet_calls < 8) return;
+    last_live = live;
+    last_created = created;
+    quiet_calls = 0;
     char line[700];
     size_t at = 0;
     for (unsigned i = 0; i < n; i++) {

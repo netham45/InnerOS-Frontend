@@ -1,0 +1,186 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: reuse the submit scratch arrays
+
+radv_ps5_cs_submit built three util_dynarrays (stream pieces, units, part
+starts) with a malloc/free cycle per submission while holding submit_lock.
+They now live in the queue and are emptied per submission; a claim that
+drops the lock already makes the submission rebuild them (retry), so no
+reader sees another submitter's contents. Arrays that grew past 256 KiB are
+freed instead of kept.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+index 538d82a..244e78a 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -836,6 +836,21 @@ struct radv_ps5_unit {
+    bool starts_part;
+ };
+ 
++/* A scratch array of the queue, emptied for reuse. A submission that grew it
++ * past this does not keep the memory. Caller holds submit_lock. */
++#define RADV_PS5_SCRATCH_KEEP_BYTES (256u * 1024u)
++static struct util_dynarray *
++radv_ps5_scratch_reset(struct util_dynarray *array)
++{
++   if (array->capacity > RADV_PS5_SCRATCH_KEEP_BYTES) {
++      util_dynarray_fini(array);
++      util_dynarray_init(array, NULL);
++   } else {
++      util_dynarray_clear(array);
++   }
++   return array;
++}
++
+ /* The words of a stream in submission order, as chunks (the current one last). */
+ static void
+ radv_ps5_stream_pieces(const struct radv_ps5_cs *cs, struct util_dynarray *pieces)
+@@ -1052,25 +1067,26 @@ retry:
+     * submission starts with the preambles again. */
+    const uint32_t preamble_words =
+       RADV_PS5_ACQUIRE_WORDS + radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+-   struct util_dynarray pieces, units;
+-   util_dynarray_init(&pieces, NULL);
+-   util_dynarray_init(&units, NULL);
++   /* The queue's scratch arrays: submit_lock is held from here to the last use
++    * below, and a claim that drops the lock returns retry, which rebuilds them. */
++   struct util_dynarray *const pieces = radv_ps5_scratch_reset(&queue->submit_pieces);
++   struct util_dynarray *const units = radv_ps5_scratch_reset(&queue->submit_units);
+    for (unsigned i = 0; i < submit->cs_count + submit->postamble_count; i++) {
+       struct ac_cmdbuf *const stream =
+          i < submit->cs_count ? submit->cs_array[i] : submit->postamble_cs[i - submit->cs_count];
+-      const unsigned first = util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
+-      radv_ps5_stream_pieces(radv_ps5_cs(stream), &pieces);
+-      const unsigned end = util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
++      const unsigned first = util_dynarray_num_elements(pieces, struct radv_ps5_cs_chunk);
++      radv_ps5_stream_pieces(radv_ps5_cs(stream), pieces);
++      const unsigned end = util_dynarray_num_elements(pieces, struct radv_ps5_cs_chunk);
+       for (unsigned p = first; p < end; p++) {
+-         struct radv_ps5_cs_chunk *const piece = util_dynarray_element(&pieces, struct radv_ps5_cs_chunk, p);
++         struct radv_ps5_cs_chunk *const piece = util_dynarray_element(pieces, struct radv_ps5_cs_chunk, p);
+          if (p == first || piece->starts_submission)
+-            util_dynarray_append(&units, ((struct radv_ps5_unit){.first_piece = p}));
+-         util_dynarray_last_ptr(&units, struct radv_ps5_unit)->words += piece->cdw;
++            util_dynarray_append(units, ((struct radv_ps5_unit){.first_piece = p}));
++         util_dynarray_last_ptr(units, struct radv_ps5_unit)->words += piece->cdw;
+       }
+    }
+ 
+    /* Plan: which unit starts each AGC submission, and the words in all. */
+-   const unsigned unit_count = util_dynarray_num_elements(&units, struct radv_ps5_unit);
++   const unsigned unit_count = util_dynarray_num_elements(units, struct radv_ps5_unit);
+    const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS;
+    uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
+    uint32_t fill = preamble_words;
+@@ -1080,7 +1096,7 @@ retry:
+    uint32_t pf_largest = 0;
+ #endif
+    for (unsigned u = 0; u < unit_count; u++) {
+-      struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
++      struct radv_ps5_unit *const unit = util_dynarray_element(units, struct radv_ps5_unit, u);
+       if (preamble_words + unit->words > room)
+          too_large = true;
+       if (fill > preamble_words && fill + unit->words > room) {
+@@ -1126,8 +1142,6 @@ retry:
+ #endif
+    if (retry_claim) {
+       /* Another submit may have claimed the ring while the GPU ran. */
+-      util_dynarray_fini(&pieces);
+-      util_dynarray_fini(&units);
+       simple_mtx_unlock(&queue->submit_lock);
+       goto retry;
+    }
+@@ -1143,16 +1157,13 @@ retry:
+             radv_ps5_pf_emit(pf, RADV_GPU_MISSING, pf.t0, pf.t0, pf_id, pf_parts, 0);
+       }
+ #endif
+-      util_dynarray_fini(&pieces);
+-      util_dynarray_fini(&units);
+       if (too_large)
+          fprintf(stderr, "radv/ps5: a submission holds more words between two splits than one AGC submission can\n");
+       return VK_ERROR_DEVICE_LOST;
+    }
+ 
+-   struct util_dynarray starts;
+-   util_dynarray_init(&starts, NULL);
+-   util_dynarray_append(&starts, 0u);
++   struct util_dynarray *const starts = radv_ps5_scratch_reset(&queue->submit_starts);
++   util_dynarray_append(starts, 0u);
+    uint32_t *at = words;
+ #if defined(__PROSPERO__) && PS5WL_PF
+    uint64_t pf_part = pf_first;
+@@ -1162,13 +1173,13 @@ retry:
+    at = radv_ps5_acquire_words(at);
+    at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+    for (unsigned u = 0; u < unit_count; u++) {
+-      const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
++      const struct radv_ps5_unit *const unit = util_dynarray_element(units, struct radv_ps5_unit, u);
+       if (unit->starts_part) {
+ #if defined(__PROSPERO__) && PS5WL_PF
+          if (pf_gpu)
+             at = radv_ps5_pf_gpu_end(at, queue, pf_part++);
+ #endif
+-         util_dynarray_append(&starts, (uint32_t)(at - words));
++         util_dynarray_append(starts, (uint32_t)(at - words));
+ #if defined(__PROSPERO__) && PS5WL_PF
+          if (pf_gpu)
+             at = radv_ps5_pf_gpu_begin(at, queue, pf_part);
+@@ -1176,10 +1187,10 @@ retry:
+          at = radv_ps5_acquire_words(at);
+          at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+       }
+-      const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
+-                                              : util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
++      const unsigned end = u + 1 < unit_count ? util_dynarray_element(units, struct radv_ps5_unit, u + 1)->first_piece
++                                              : util_dynarray_num_elements(pieces, struct radv_ps5_cs_chunk);
+       for (unsigned p = unit->first_piece; p < end; p++) {
+-         const struct radv_ps5_cs_chunk *const piece = util_dynarray_element(&pieces, struct radv_ps5_cs_chunk, p);
++         const struct radv_ps5_cs_chunk *const piece = util_dynarray_element(pieces, struct radv_ps5_cs_chunk, p);
+          memcpy(at, piece->words, (size_t)piece->cdw * sizeof(uint32_t));
+          at += piece->cdw;
+       }
+@@ -1191,8 +1202,6 @@ retry:
+    radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
+    at += RADV_PS5_COMPLETION_WORDS;
+    assert((uint32_t)(at - words) == count);
+-   util_dynarray_fini(&pieces);
+-   util_dynarray_fini(&units);
+ 
+    const uint64_t copy_end = os_time_get_nano();
+ #ifdef __PROSPERO__
+@@ -1208,10 +1217,10 @@ retry:
+ #endif
+    p_atomic_set(&queue->submitted_seq, seq);
+    int submitted = 0;
+-   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
++   const unsigned parts = util_dynarray_num_elements(starts, uint32_t);
+    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+-      const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
+-      const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
++      const uint32_t start = *util_dynarray_element(starts, uint32_t, i);
++      const uint32_t end = i + 1 < parts ? *util_dynarray_element(starts, uint32_t, i + 1) : count;
+ 
+ #if defined(__PROSPERO__) && PS5WL_PF
+       if (pf.t0)
+@@ -1220,7 +1229,6 @@ retry:
+ #endif
+          submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
+    }
+-   util_dynarray_fini(&starts);
+    radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
+ #if defined(__PROSPERO__) && PS5WL_PF
+    if (pf_gpu) {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+index 46cdef0..ff5a754 100644
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -84,6 +84,10 @@ struct radv_ps5_queue {
+    simple_mtx_t balloon_retire_lock;
+    struct ps5_balloon_retry_node *balloon_pending;
+ 
++   /* Per-submission scratch, reused to keep the allocator off the submit path.
++    * Only a submission holding submit_lock may use them. */
++   struct util_dynarray submit_pieces, submit_units, submit_starts;
++
+    /* The tessellation factor ring AGC holds, and whether it holds RADV's
+     * off-chip parameter (submit_lock). */
+    uint64_t tess_factor_ring_va;

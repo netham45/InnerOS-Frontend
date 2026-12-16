@@ -43,6 +43,13 @@ void ps5pf_rec_comp(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
 /* Window-boundary heartbeat: the compositor installs a function that drains the core's PF ring; the pf worker calls it every millisecond around a
  * window so the core's `pf core hb` lines reach the collector within a millisecond instead of the 50 ms drain period. */
 void ps5pf_set_hb_poll(void (*poll)(void));
+/* Frontend producer progress for the last-gasp stream (common/ps5log/gasp.c): ring heads/tails per layer, RADV_AGC / RADV_KICK counts, producers inside
+ * append(), enabled layers and sources.  Relaxed loads; callable from any thread. */
+struct ps5pf_fe_counters {
+    uint64_t gpud_head, gpud_tail, comp_head, comp_tail, agc, kick, windows;
+    unsigned writers, sources_enabled;
+};
+void ps5pf_fe_counters(struct ps5pf_fe_counters *out);
 
 #ifdef __cplusplus
 }
@@ -83,6 +90,8 @@ static inline void ps5pf_rec_comp(uint32_t kind, uint32_t tid, uint64_t t0, uint
     ps5pf_rec(kind, tid, t0, t1, a, b, c);
 }
 static inline void ps5pf_set_hb_poll(void (*poll)(void)) { (void)poll; }
+struct ps5pf_fe_counters { uint64_t gpud_head, gpud_tail, comp_head, comp_tail, agc, kick, windows; unsigned writers, sources_enabled; };
+static inline void ps5pf_fe_counters(struct ps5pf_fe_counters *out) { *out = (struct ps5pf_fe_counters){0}; }
 #endif
 
 #endif

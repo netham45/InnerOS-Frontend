@@ -29,8 +29,8 @@ _Static_assert(sizeof(streams) <= 2 * (256 * 56 + 0x1500 * 4 + sizeof(uint64_t) 
 _Static_assert(sizeof(lock_sums) + sizeof(cmd_sums) + sizeof(nested_sums) +
                sizeof(gpud_lock_sums) == 4 * 256 * 40,
                "PF aggregate tables must stay bounded");
-_Static_assert(sizeof(ring) + sizeof(lengths) == 256 * 1024 + 256 * sizeof(size_t),
-               "TCP logger must not retain a full profiling window");
+_Static_assert(RING_LINES == 1024 && sizeof(ring) + sizeof(lengths) == 1024 * 1024 + 1024 * sizeof(size_t),
+               "TCP logger ring stays a fixed 1 MiB, not a full profiling window");
 _Static_assert((PF_PACK_RAW + 2) / 3 * 4 + 48 + sizeof(log_name) + 28 < LINE_BYTES,
                "a packed pfb line must fit a ring line with the worst-case prefix");
 static void *read_tcp(void *arg)

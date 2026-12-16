@@ -86,6 +86,32 @@ static uint64_t time_ns(clockid_t clock_id)
 }
 
 uint64_t venus_mono_ns(void) { return time_ns(CLOCK_MONOTONIC); }
+
+/* venus_tick() counts TSC cycles on x86-64, nanoseconds elsewhere. The ring
+ * thread needs deadlines in ticks so its loop reads no clock syscall: convert
+ * against a rate measured over ~2 ms the first time it is asked. */
+#if defined(__x86_64__)
+static pthread_once_t tick_rate_once = PTHREAD_ONCE_INIT;
+static double tick_per_ns;
+
+static void tick_rate_calibrate(void)
+{
+    const uint64_t ns0 = venus_mono_ns(), t0 = venus_tick();
+    struct timespec nap = { .tv_sec = 0, .tv_nsec = 2000000 };
+    nanosleep(&nap, NULL);
+    const uint64_t ns1 = venus_mono_ns(), t1 = venus_tick();
+    tick_per_ns = ns1 > ns0 && t1 > t0 ? (double)(t1 - t0) / (double)(ns1 - ns0) : 1.0;
+}
+
+uint64_t venus_ns_to_ticks(uint64_t ns)
+{
+    pthread_once(&tick_rate_once, tick_rate_calibrate);
+    return (uint64_t)((double)ns * tick_per_ns);
+}
+#else
+uint64_t venus_ns_to_ticks(uint64_t ns) { return ns; }
+#endif
+
 void venus_sparse_report(uint32_t ctx, struct venus_sparse_stats *s, bool final)
 {
     const uint64_t version = atomic_load_explicit(&s->version, memory_order_relaxed);
@@ -422,8 +448,24 @@ void venus_metrics_drain(void)
 }
 #endif
 
+static atomic_uint_fast64_t fe_ring_near_full, fe_ring_batches;
+static atomic_uint fe_ring_max_cmd;
+
+void venus_fe_ring_stats(struct venus_fe_ring *out)
+{
+    out->near_full = atomic_load_explicit(&fe_ring_near_full, memory_order_relaxed);
+    out->batches = atomic_load_explicit(&fe_ring_batches, memory_order_relaxed);
+    out->max_cmd_bytes = atomic_load_explicit(&fe_ring_max_cmd, memory_order_relaxed);
+}
+
 void venus_metrics_flush(struct venus_metrics *m, uint64_t now_ns, bool final)
 {
+    atomic_fetch_add_explicit(&fe_ring_near_full, m->near_full, memory_order_relaxed);
+    atomic_fetch_add_explicit(&fe_ring_batches, m->batch.count, memory_order_relaxed);
+    unsigned seen = atomic_load_explicit(&fe_ring_max_cmd, memory_order_relaxed);
+    while (m->max_bytes > seen &&
+           !atomic_compare_exchange_weak_explicit(&fe_ring_max_cmd, &seen, m->max_bytes,
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
     const uint64_t tick = venus_tick();
     if (m->batch.count) {
         const struct sched_sample sched = sample_sched();

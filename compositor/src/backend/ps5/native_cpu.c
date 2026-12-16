@@ -25,6 +25,7 @@ typedef struct __stack_t stack_t;
 #if defined(PS5WL_PF) && PS5WL_PF
 #include "hcpu.h"
 #include "pf.h"
+#include "gasp.h"
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 #include "lkl_core_abi.h"
 extern int ps5wl_core_ctl(unsigned op, void *args);
@@ -648,7 +649,11 @@ extern int sceKernelGetCpuTemperature(int *out_celsius);
 extern int sceKernelGetSocSensorTemperature(int sensor, int *out_celsius);
 #endif
 
-static void hardware(struct hcpu_set *set)
+struct hw_sample {
+    uint64_t core_mhz[2], gfx_mhz, cpu_temp, soc_temp, thermal_rc;
+};
+
+static void hw_sample(struct hw_sample *out)
 {
     uint64_t core_mhz[2] = {0, 0}, gfx_mhz = 0;
     uint64_t cpu_temp = UINT64_MAX, soc_temp = UINT64_MAX;
@@ -672,15 +677,66 @@ static void hardware(struct hcpu_set *set)
         soc_temp = (uint64_t)(int64_t)soc_c;
     /* Do not call sceKernelGetSocPowerConsumption (PS5 KNOWN_FACTS #33). */
 #endif
-    hcpu_set_hardware(set, core_mhz[0], core_mhz[1], gfx_mhz, cpu_temp, soc_temp,
-        (uint32_t)cpu_rc | ((uint64_t)(uint32_t)soc_rc << 32));
+    out->core_mhz[0] = core_mhz[0];
+    out->core_mhz[1] = core_mhz[1];
+    out->gfx_mhz = gfx_mhz;
+    out->cpu_temp = cpu_temp;
+    out->soc_temp = soc_temp;
+    out->thermal_rc = (uint32_t)cpu_rc | ((uint64_t)(uint32_t)soc_rc << 32);
+}
+
+static void hardware(struct hcpu_set *set)
+{
+    struct hw_sample h;
+    hw_sample(&h);
+    hcpu_set_hardware(set, h.core_mhz[0], h.core_mhz[1], h.gfx_mhz, h.cpu_temp, h.soc_temp, h.thermal_rc);
+}
+
+/* ---- last-gasp sources (common/ps5log/gasp.c): small UDP datagrams the collector keeps even when the TCP stream dies behind a window dump ----
+ * `hw`  once a second: core clocks (MHz, four 16-bit lanes per word, as HCPU_CLOCK), GFX clock, CPU and SoC sensor temperatures (-1: unavailable), the two return codes.
+ *       A thermal or power trip shows as a ramp (or a clock collapse) in the last datagrams; a healthy console with a flat line rules the family out.
+ * `fe`  every 100 ms: the frontend's producers (pf ring heads/tails, RADV AGC/KICK counts, producers inside append, enabled sources), the log relay's lost-line total,
+ *       and the gasp channel's own counters (datagrams sent/dropped, peers). */
+static void gasp_hw(void *ctx)
+{
+    struct hw_sample h;
+
+    (void)ctx;
+    hw_sample(&h);
+    ps5gasp_send("hw", "cpu_c=%lld soc_c=%lld core_mhz=%llx,%llx gfx_mhz=%llu rc=%llx",
+                 (long long)(int64_t)h.cpu_temp, (long long)(int64_t)h.soc_temp, (unsigned long long)h.core_mhz[0],
+                 (unsigned long long)h.core_mhz[1], (unsigned long long)h.gfx_mhz, (unsigned long long)h.thermal_rc);
+}
+
+static void gasp_fe(void *ctx)
+{
+    struct ps5pf_fe_counters c;
+    struct ps5gasp_stats g;
+
+    (void)ctx;
+    ps5pf_fe_counters(&c);
+    ps5gasp_stats(&g);
+    ps5gasp_send("fe", "w=%llu g=%llu/%llu c=%llu/%llu ag=%llu kk=%llu aw=%u src=%x lost=%llu gasp=%llu/%llu/%u tsc=%llu",
+                 (unsigned long long)c.windows, (unsigned long long)c.gpud_head, (unsigned long long)c.gpud_tail,
+                 (unsigned long long)c.comp_head, (unsigned long long)c.comp_tail, (unsigned long long)c.agc,
+                 (unsigned long long)c.kick, c.writers, c.sources_enabled, ps5log_relay_lost_lines(),
+                 (unsigned long long)g.sent, (unsigned long long)g.dropped, g.peers, (unsigned long long)ps5pf_tsc());
 }
 
 /* The observer lives as long as the frontend, including HALT and dashboard.
- * The `hcpu` pf toggle gates it. */
+ * The `hcpu` pf toggle gates the host CPU sampler and the `gasp` toggle the last-gasp channel. */
 void ps5wl_native_cpu_start(void)
 {
     static const struct hcpu_source source = { snapshot, hardware };
+    if (ps5pf_enabled("gasp")) {
+        if (ps5gasp_start(PS5GASP_PORT)) {
+            ps5log("pf gasp unavailable udp_port=%u errno=%d", (unsigned)PS5GASP_PORT, errno);
+        } else {
+            const int hw = ps5gasp_add_source("hw", 1000, gasp_hw, NULL);
+            const int fe = ps5gasp_add_source("fe", 100, gasp_fe, NULL);
+            ps5log("pf gasp start udp_port=%u hw_rc=%d fe_rc=%d", (unsigned)ps5gasp_port(), hw, fe);
+        }
+    }
     if (!ps5pf_enabled("hcpu"))
         return;
     int rc = hcpu_start(&source);

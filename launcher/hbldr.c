@@ -42,6 +42,7 @@ along with this program; see the file COPYING. If not, see
 #include "hbldr.h"
 #include "pt.h"
 #include "ps5log.h"
+#include "bfs_write.h"
 #include <errno.h>
 #define puts(s) ps5log("%s", (s))
 #define perror(s) ps5log("%s: errno=%d (%s)", (s), errno, strerror(errno))
@@ -155,7 +156,7 @@ fakeapp_create_if_missing(void) {
       free(buf);
       return -1;
     }
-    if(write(fd, buf, size) != size) {
+    if(ps5wl_bfs_write_all(fd, buf, size)) {
       free(buf);
       close(fd);
       return -1;

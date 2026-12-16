@@ -14,6 +14,7 @@
 #include <vulkan/vulkan.h>
 #include "ps5_sce.h"
 #include "ps5log.h"
+#include "bfs_write.h"
 #include "app.h"
 
 int sceKernelAvailableFlexibleMemorySize(size_t *available);
@@ -114,7 +115,7 @@ static int instance_only(void) {
     FILE *file = fopen(path, "wb");
     if (!file) { ps5log("RADV fopen errno=%d", errno); return 1; }
     size_t bytes = _binary_radv_so_end - _binary_radv_so_start;
-    size_t written = fwrite(_binary_radv_so_start, 1, bytes, file);
+    size_t written = ps5wl_bfs_write_all(fileno(file), _binary_radv_so_start, bytes) ? 0 : bytes;
     int rc = fclose(file);
     ps5log("RADV extracted path=%s bytes=%zu written=%zu fclose=%d", path, bytes, written, rc);
     if (written != bytes || rc) return 1;

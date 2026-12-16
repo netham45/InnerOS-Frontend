@@ -35,6 +35,9 @@ static int worker_started;
 static thrd_t export_thread;
 static int export_stop;
 
+/* Diagnostics (RV1): exports made and pending exports whose submission took over 2 s. */
+static uint64_t exports_created, exports_late;
+
 static void
 init_exports(void)
 {
@@ -81,6 +84,7 @@ export_worker(void *unused)
                                " submit-not-received t_ns=%llu\n",
                        (void *)item, (unsigned long long)now);
                item->warned = true;
+               __atomic_fetch_add(&exports_late, 1, __ATOMIC_RELAXED);
             }
          } else if (!dead && item->source_fd >= 0) {
             struct pollfd source = {.fd = item->source_fd, .events = POLLIN};
@@ -174,6 +178,7 @@ export_payload(uint64_t sequence, uint64_t (*completed)(void *opaque),
    }
    item->next = exports;
    exports = item;
+   __atomic_fetch_add(&exports_created, 1, __ATOMIC_RELAXED);
    cnd_signal(&export_changed);
    mtx_unlock(&export_lock);
    *fd = pair[0];
@@ -267,4 +272,31 @@ void
 ps5wl_ps5_syncfd_ticket_cancel(struct ps5wl_ps5_syncfd_ticket *ticket)
 {
    ticket_release(ticket, true, 0, -1);
+}
+
+/* The exports alive now: out = {live, oldest age in ms, created, late}. The list lock is only tried, since the worker holds it while it
+ * polls: when it is busy the live count and age of the last successful call stand (returns 1), the counters are always current. */
+int
+ps5wl_ps5_syncfd_state(uint64_t out[4])
+{
+   static uint64_t last_live, last_oldest_ms;
+   int stale = 1;
+   if (export_initialized && mtx_trylock(&export_lock) == thrd_success) {
+      const uint64_t now = monotonic_ns();
+      uint64_t live = 0, oldest = 0;
+      for (const struct exported_sync *item = exports; item; item = item->next) {
+         live++;
+         if (now > item->started_ns && now - item->started_ns > oldest)
+            oldest = now - item->started_ns;
+      }
+      mtx_unlock(&export_lock);
+      last_live = live;
+      last_oldest_ms = oldest / 1000000;
+      stale = 0;
+   }
+   out[0] = last_live;
+   out[1] = last_oldest_ms;
+   out[2] = __atomic_load_n(&exports_created, __ATOMIC_RELAXED);
+   out[3] = __atomic_load_n(&exports_late, __ATOMIC_RELAXED);
+   return stale;
 }

@@ -1,4 +1,4 @@
-/* Default-off gpud phase histograms (compile with PS5WL_GPUD_PHASE_HIST=1).
+/* gpud phase histograms (compile with PS5WL_GPUD_PHASE_HIST=1; on in the CI frontend workflow, off for a bare build.py call).
  *
  * Fixed-size log2 latency histograms updated with relaxed atomics from the
  * vtest worker threads and the vrend fence callback: no lock, no allocation,

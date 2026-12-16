@@ -15,6 +15,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include "ps5log.h"
+#include "bfs_write.h"
 #include "app.h"
 #ifndef PROBE_BYTES
 #define PROBE_BYTES 16384
@@ -181,7 +182,7 @@ int main(void) {
     FILE *file = fopen(path, "wb");
     if (!file) { ps5log("STOP driver fopen errno=%d", errno); goto done; }
     size_t driver_bytes = _binary_radv_so_end - _binary_radv_so_start;
-    size_t written = fwrite(_binary_radv_so_start, 1, driver_bytes, file);
+    size_t written = ps5wl_bfs_write_all(fileno(file), _binary_radv_so_start, driver_bytes) ? 0 : driver_bytes;
     int close_result = fclose(file);
     if (written != driver_bytes || close_result) goto done;
     library = dlopen(path, RTLD_NOW | RTLD_LOCAL);

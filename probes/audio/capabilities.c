@@ -1,5 +1,6 @@
 /* Bounded P2-P8; APIs and limitations are cited in RESULTS.md. */
 #include "ps5log.h"
+#include "bfs_write.h"
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -172,8 +173,7 @@ static int stage(const char *path,const unsigned char *data,size_t size) {
     int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
     ps5log("stage path=%s fd=%d errno=%d bytes=%zu",path,fd,fd<0?errno:0,size);
     if(fd<0)return -1;
-    size_t off=0;
-    while(off<size) { ssize_t n=write(fd,data+off,size-off); if(n<0&&errno==EINTR)continue; if(n<=0){close(fd);unlink(path);return -1;}off+=n; }
+    if(ps5wl_bfs_write_all(fd,data,size)){close(fd);unlink(path);return -1;}
     return close(fd);
 }
 static const char *loader_error(void *handle) {

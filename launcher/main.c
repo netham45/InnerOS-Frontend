@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <ps5/kernel.h>
 #include "ps5log.h"
+#include "bfs_write.h"
 #include "hbldr.h"
 #include "fs.h"
 
@@ -122,14 +123,7 @@ static int save(const char *path, const void *data, size_t size) {
  INSTALL_STEP("installer startup save begin path=%s bytes=%zu", path, size);
  int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
  if (fd < 0) return -1;
- const unsigned char *p = data;
- size_t left = size;
- while (left) {
-  ssize_t n = write(fd, p, left);
-  if (n < 0 && errno == EINTR) continue;
-  if (n <= 0) { close(fd); unlink(tmp); return -1; }
-  p += n; left -= n;
- }
+if (ps5wl_bfs_write_all(fd, data, size)) { close(fd); unlink(tmp); return -1; }
  INSTALL_STEP("installer startup save write done path=%s", path);
  int rc = fsync(fd);
  INSTALL_STEP("installer startup save fsync end path=%s rc=%d errno=%d", path, rc, errno);

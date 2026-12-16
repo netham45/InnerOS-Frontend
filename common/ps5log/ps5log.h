@@ -6,10 +6,11 @@
 
 /*
  * One server per process; lifetime ends at process exit. port == 0 requests
- * an ephemeral OS-selected port. Listens on INADDR_ANY, retains 256 lines of
- * up to 1024 bytes and serves up to 16 clients. Slow clients overtaken by ring
- * wrap disconnect; logging never waits on network clients. Returns 0, or -1
- * with errno.
+ * an ephemeral OS-selected port. Listens on INADDR_ANY, retains 1024 lines of
+ * up to 1024 bytes and serves up to 16 clients. A new client replays at most
+ * the last 256 lines. A slow client overtaken by ring wrap stays connected,
+ * skips to the oldest retained line and is told what it lost; logging never
+ * waits on network clients. Returns 0, or -1 with errno.
  */
 int ps5log_init(const char *name, uint16_t port);
 /* Diagnostic installers may wait for a TCP subscriber before dangerous
@@ -36,9 +37,19 @@ void ps5log_emergency_write(const char *message, size_t length);
 void ps5log_set_tick(void (*tick)(void));
 
 /* Whole unsent lines skipped by relay clients that fell more than one ring
- * (256 lines) behind. Such a client keeps its connection, is sent a
- * "ps5log: client lapped, lost N lines" line and then the oldest retained line. */
+ * (1024 lines) behind. Such a client keeps its connection, is sent a
+ * "ps5log: client lapped, lost N lines (pf P other O) from_ms=A to_ms=B" line
+ * (A..B: monotonic ms stamps of the first and last lost line) and then the
+ * oldest retained line. */
 unsigned long long ps5log_relay_lost_lines(void);
+
+/* Lines a producer may add now without lapping the slowest connected client,
+ * after a reserve kept for ordinary ps5log()/ps5log_pf() traffic. A producer
+ * that can hold its data (the core follower) forwards at most this many lines
+ * and keeps the rest. With no client connected the ring is free. */
+unsigned ps5log_room(void);
+/* Wait until ps5log_room() >= lines or timeout_ms passes; returns the room. */
+unsigned ps5log_wait_room(unsigned lines, unsigned timeout_ms);
 
 /* Make descriptor 2 an in-process, non-blocking pipe that a detached thread drains and discards, counting what it saw: nothing in this
  * process can block on, or pour into, whatever descriptor 2 was (on the console nothing reads it; Mesa/RADV and the stderr mirror of

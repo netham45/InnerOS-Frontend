@@ -83,6 +83,7 @@ int ps5wl_session_virgl_enabled(void); /* authoritative BOOT recipe parser */
 #include <wlr/render/vulkan.h>
 #include "ps5wl_vulkan.h"
 #include "ps5log.h"
+#include "gasp.h"
 #include "ps5wl-keymap.h"
 #if !PS5WL_VIDEOOUT_ONLY
 #include <ps5wl_gpud.h>
@@ -1520,7 +1521,7 @@ extern int ps5wl_core_ctl(unsigned op, void *args);
 
 /* Window-boundary heartbeat (common/ps5log/pf.c): the pf worker calls this every millisecond from 100 ms before a window to 150 ms after it.  It reads
  * the core's PF ring with a cursor of its own (LOG_READ is stateless, so it does not disturb the 50 ms follower in session_ps5.c) and forwards only
- * the core's `pf core hb` lines to the relay at once; the follower will forward them again later, identical text, which pfview folds by k. */
+ * the core's `pf core hb` lines to the relay at once.  This is the only forwarder of those lines: the follower skips them once the hook below is installed. */
 static void pcomp_hb_poll(void) {
 	static lkl_u64 cursor = UINT64_MAX; /* clamped to the ring head by the first read */
 	static char carry[512];
@@ -1547,6 +1548,38 @@ static void pcomp_hb_poll(void) {
 		if (a.out_len < sizeof(buf) - 511) break;
 	}
 }
+
+/* Last-gasp source `core` (common/ps5log/gasp.c), every 5 ms on a thread of its own: reads the core's PF ring with a cursor of its own, like pcomp_hb_poll, and
+ * sends the core's `pf core hb`, `pf core vit`, `pf core crash` and `pf core mt` lines (the between-windows heartbeat, the cumulative vital signs of core/target/ps5/ps5_vitals.c, the
+ * panic/trap/double-fault report of the heartbeat thread's crash detector, and the memory-type change steps of core/target/ps5/ps5_hwdiag.c) as UDP datagrams the moment they are read.  Nothing here touches the relay ring or the TCP stream. */
+static void pcomp_gasp_core(void *ctx) {
+	(void)ctx;
+	static lkl_u64 cursor = UINT64_MAX; /* clamped to the ring head by the first read */
+	static char carry[PS5GASP_LINE_MAX - 64]; /* the vitals line is ~800 bytes; a longer line is cut, never split */
+	static size_t carried;
+	if (!ps5wl_session_log_ready()) return;
+	for (unsigned batch = 0; batch < 4; batch++) {
+		char buf[4096];
+		struct lkl_ctl_log_read_args a = {
+			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf),
+			.cursor = cursor, .flags = LKL_LOG_READ_PF,
+		};
+		if (ps5wl_core_ctl(LKL_CTL_LOG_READ, &a) || a.out_len > sizeof(buf)) return;
+		cursor = a.cursor;
+		if (a.out_lost_bytes) carried = 0;
+		for (unsigned i = 0; i < a.out_len; i++) {
+			if (buf[i] != '\n') {
+				if (carried < sizeof(carry) - 1) carry[carried++] = buf[i];
+				continue;
+			}
+			carry[carried] = '\0';
+			if (carried > 11 && (!memcmp(carry, "pf core hb ", 11) || !memcmp(carry, "pf core vit ", 12) || !memcmp(carry, "pf core crash ", 14) || !memcmp(carry, "pf core mt ", 11)))
+				ps5gasp_send("core", "%s", carry);
+			carried = 0;
+		}
+		if (a.out_len < sizeof(buf) - 511) break;
+	}
+}
 #endif
 
 static void pcomp_radv_init(void) {
@@ -1561,6 +1594,9 @@ static void pcomp_radv_init(void) {
 		ps5wl_vulkan_symbol("ps5wl_radv_pf_gpu_to_mono_ns");
 #if defined(PS5WL_SESSION) && PS5WL_SESSION && defined(LKL_LOG_READ_PF)
 	ps5pf_set_hb_poll(pcomp_hb_poll);
+	ps5wl_session_core_hb_direct();
+	/* 5 ms, not 20: 21 of 38 console deaths in collect-pf46/pf95b fell within -110..+145 ms of a pf window open, so the last hb line has to be at most one tick old (docs/PS5_FIRST_CORE_RUN.md "Death census 2"). */
+	if (ps5pf_enabled("gasp")) ps5gasp_add_source("core", 5, pcomp_gasp_core, NULL);
 #endif
 }
 

@@ -140,10 +140,10 @@ with (BUILD / "stderr.log").open("w+") as stderr:
             server.terminate()
             server.wait(timeout=3)
 
-# A client that falls more than the 256-line ring behind must stay connected,
-# be told how many lines it lost, and then receive the oldest retained lines in
-# order; a caught-up peer must see every line. The first client is held (its
-# sends suppressed) while 601 lines are logged.
+# A client that falls more than the 1024-line ring behind must stay connected,
+# be told how many lines it lost (by kind, with its time span), and then
+# receive the oldest retained lines in order; a caught-up peer must see every
+# line. The first client is held (its sends suppressed) while 1501 lines are logged.
 with socket.socket() as reservation:
     reservation.bind(("127.0.0.1", 0))
     lap_port = reservation.getsockname()[1]
@@ -170,24 +170,29 @@ with (BUILD / "lap-stderr.log").open("w+") as stderr:
         assert [line(peer_reader)[1] for _ in range(256)] == [f"backlog-{i:03}" for i in range(44, 300)]
         command("hold")
         command("flood", "flood-ready")
-        flood = [f"flood-{i:03}" for i in range(600)] + ["flood-done"]
-        assert [line(peer_reader)[1] for _ in range(601)] == flood, "caught-up peer lost lines"
+        flood = [f"pf flood-{i:04}" if i % 4 == 0 else f"flood-{i:04}" for i in range(1500)] + ["flood-done"]
+        assert [line(peer_reader)[1] for _ in range(1501)] == flood, "caught-up peer lost lines"
         command("unhold")
         notices, received = [], []
         while not received or received[-1] != "flood-done":
             _, text = line(lapped_reader)
-            m = re.fullmatch(r"ps5log: client lapped, lost ([0-9]+) lines", text)
+            m = re.fullmatch(r"ps5log: client lapped, lost ([0-9]+) lines \(pf ([0-9]+) other ([0-9]+)\) "
+                             r"from_ms=([0-9]+) to_ms=([0-9]+)", text)
             if m:
                 assert not received, "lap notice must precede the retained lines"
-                notices.append(int(m[1]))
+                notices.append(tuple(int(x) for x in m.groups()))
             else:
                 received.append(text)
         # Several laps happened while the client was held; their counts are
         # aggregated into one notice, which must precede the retained lines.
         assert len(notices) == 1, f"expected one aggregated lap notice, got {notices}"
+        lost, lost_pf, lost_other, from_ms, to_ms = notices[0]
         assert received == flood[len(flood) - len(received):], "retained lines are not the newest, in order"
-        assert len(received) <= 256
-        assert sum(notices) + len(received) == 601, (notices, len(received))
+        assert len(received) <= 1024
+        assert lost + len(received) == 1501, (notices, len(received))
+        assert lost_pf == sum(1 for t in flood[:lost] if t.startswith("pf ")), notices
+        assert lost_pf + lost_other == lost and from_ms <= to_ms, notices
+        notices = [lost]
         command("lost")
         assert lap.stdout.readline() == f"lost {sum(notices)}\n"
         command("live")
@@ -201,6 +206,150 @@ with (BUILD / "lap-stderr.log").open("w+") as stderr:
         if lap.poll() is None:
             lap.terminate()
             lap.wait(timeout=3)
+
+# Back-pressure, ring wrap and POLLOUT, on one test server. Clients are closed
+# between phases so the next one lands in slot 0 (the one `hold` suppresses).
+with socket.socket() as reservation:
+    reservation.bind(("127.0.0.1", 0))
+    bp_port = reservation.getsockname()[1]
+with (BUILD / "bp-stderr.log").open("w+") as stderr:
+    bp = subprocess.Popen([str(BUILD / "lap-server"), str(bp_port)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=stderr, text=True)
+    bp_clients = []
+    try:
+        assert bp.stdout.readline() == "ready\n"
+
+        def bcommand(text, reply=None):
+            bp.stdin.write(text + "\n")
+            bp.stdin.flush()
+            if reply:
+                assert bp.stdout.readline() == reply + "\n"
+
+        def connect(marker, rcvbuf=None):
+            """New client, past its replay, ready to see what follows `marker N`."""
+            sock = socket.socket()
+            if rcvbuf:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            sock.settimeout(10)
+            sock.connect(("127.0.0.1", bp_port))
+            bp_clients.append(sock)
+            reader = sock.makefile("rb")
+            time.sleep(0.2)
+            bcommand(f"marker {marker}")
+            while line(reader)[1] != f"marker-{marker}":
+                pass
+            return sock, reader
+
+        def release(sock, reader):
+            reader.close()
+            sock.close()
+            bp_clients.remove(sock)
+            time.sleep(0.3)
+
+        def read_until(reader, last):
+            lines, notices = [], []
+            while not lines or lines[-1] != last:
+                _, text = line(reader)
+                m = re.fullmatch(r"ps5log: client lapped, lost (\d+) lines \(pf (\d+) other (\d+)\) "
+                                 r"from_ms=(\d+) to_ms=(\d+)", text)
+                if m:
+                    notices.append(tuple(int(x) for x in m.groups()))
+                else:
+                    assert not text.startswith("ps5log:"), text
+                    lines.append(text)
+            return lines, notices
+
+        window = ["pf core win w=7", "pf core clock w=7"] + [f"pf core thr w=7 i={i:03}" for i in range(2, 450)]
+
+        # 1. A slow client (held, 700 lines behind) gets a 450-line window burst
+        # forwarded only as ps5log_room() allows: the burst waits, then arrives
+        # whole, headers first, nothing lapped.
+        sock, reader = connect(1)
+        bcommand("hold")
+        bcommand("fill", "fill-ready")
+        bcommand("burst")
+        time.sleep(0.5)
+        bcommand("burst-state")
+        assert bp.stdout.readline() == "burst running\n", "burst must wait for room, not lap the slow client"
+        bcommand("unhold")
+        for _ in range(100):
+            bcommand("burst-state")
+            state = bp.stdout.readline()
+            if state.startswith("burst done"):
+                break
+            time.sleep(0.05)
+        assert state == "burst done sent=450 dropped=0\n", state
+        bcommand("marker 2")
+        lines, notices = read_until(reader, "marker-2")
+        assert not notices, f"slow client lost lines: {notices}"
+        assert [t for t in lines if t.startswith("fill-")] == [f"fill-{i:03}" for i in range(700)]
+        assert [t for t in lines if t.startswith("pf core")] == window, "window lost or reordered"
+        print("PASS: slow client, 450-line burst held back to ps5log_room(): win/clock/thr all delivered, no lap")
+        release(sock, reader)
+
+        # 2. The same burst forced in without waiting (the old behaviour) laps the
+        # client and its oldest lines, the headers, are the ones lost; the notice
+        # says when and how many were PF.
+        sock, reader = connect(3)
+        bcommand("hold")
+        bcommand("burst-naive")
+        bcommand("fill", "fill-ready")
+        bcommand("unhold")
+        bcommand("marker 4")
+        lines, notices = read_until(reader, "marker-4")
+        assert len(notices) == 1, notices
+        lost, lost_pf, lost_other, from_ms, to_ms = notices[0]
+        assert lost_pf == lost and lost_other == 0 and lost > 0 and from_ms <= to_ms, notices
+        assert "pf core win w=7" not in lines and "pf core clock w=7" not in lines, "headers were the lines lost"
+        assert [t for t in lines if t.startswith("pf core")] == window[lost:]
+        print(f"PASS: unthrottled burst lapped the client: notice lost {lost} (pf {lost_pf}) "
+              f"from_ms={from_ms} to_ms={to_ms}, headers first")
+        release(sock, reader)
+
+        # 3. Ring wrap: 3500 variable-length lines (several wraps of the 1024-line
+        # ring); a caught-up client sees every one intact and in order, and a
+        # client that joins afterwards replays only the bounded newest 256.
+        sock, reader = connect(5)
+        bcommand("wrap", "wrap-ready")
+        lines, notices = read_until(reader, "wrap-done")
+        assert not notices, notices
+        expect = []
+        for i in range(3500):
+            n = (i * 37) % 900
+            expect.append(f"wrap-{i:04} " + chr(ord('a') + i % 26) * n)
+        assert [t for t in lines if t != "wrap-done"] == expect, "wrapped lines corrupted"
+        late = socket.create_connection(("127.0.0.1", bp_port), timeout=5)
+        bp_clients.append(late)
+        late_reader = late.makefile("rb")
+        replay = [line(late_reader)[1] for _ in range(256)]
+        assert replay == expect[-255:] + ["wrap-done"], "reconnect replay is not the bounded newest 256 lines"
+        print("PASS: 3500 variable-length lines wrapped the ring intact; reconnect replay bounded to 256")
+        release(late, late_reader)
+        release(sock, reader)
+
+        # 4. POLLOUT: a client with a tiny receive buffer stalls the socket under
+        # a 700 KB push; the server waits for POLLOUT (counted) and resumes as the
+        # client reads, delivering everything in order.
+        bcommand("smallbuf")
+        sock, reader = connect(6, rcvbuf=4096)
+        bcommand("pollout")
+        before = int(bp.stdout.readline().split()[1])
+        bcommand("push", "push-ready")
+        time.sleep(0.5)  # the client reads nothing: the socket fills and the client blocks
+        pushed, notices = read_until(reader, "push-done")
+        assert not notices, notices
+        assert [t.split()[0] for t in pushed] == [f"push-{i:03}" for i in range(700)] + ["push-done"]
+        bcommand("pollout")
+        after = int(bp.stdout.readline().split()[1])
+        assert after > before, "blocked client was not resumed by POLLOUT"
+        print(f"PASS: blocked client resumed by POLLOUT ({after - before} wakes), 700 lines in order")
+        release(sock, reader)
+    finally:
+        for client in bp_clients:
+            client.close()
+        if bp.poll() is None:
+            bp.terminate()
+            bp.wait(timeout=3)
 
 # Port zero must permit simultaneous independent client loggers. Mapping it to
 # a fixed default port makes the second process fail before client startup.

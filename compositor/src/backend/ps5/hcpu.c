@@ -290,9 +290,22 @@ static void *worker(void *unused)
         if (now.tv_sec > next.tv_sec ||
             (now.tv_sec == next.tv_sec && now.tv_nsec > next.tv_nsec))
             next = (struct timespec){ now.tv_sec + 1, now.tv_nsec };
-        int err;
-        while ((err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL)) == EINTR)
-            ;
+        /* The console's kernel has no clock_nanosleep (ENOSYS, errno 78): the old absolute-time sleep ended this thread right after
+         * "pf hcpu start" in every session, so the host never produced a clock, temperature or per-thread CPU sample.  Sleep to the
+         * same absolute deadline with nanosleep, which the console implements. */
+        int err = 0;
+        for (;;) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            const int64_t left = ((int64_t)next.tv_sec - (int64_t)now.tv_sec) * INT64_C(1000000000) +
+                ((int64_t)next.tv_nsec - (int64_t)now.tv_nsec);
+            if (left <= 0)
+                break;
+            const struct timespec delay = { (time_t)(left / INT64_C(1000000000)), (long)(left % INT64_C(1000000000)) };
+            if (nanosleep(&delay, NULL) != 0 && errno != EINTR) {
+                err = errno;
+                break;
+            }
+        }
         if (err) {
             ps5log("pf hcpu stopped errno=%d", err);
             return NULL;

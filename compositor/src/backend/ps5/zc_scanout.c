@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,18 @@ static uint32_t zc_trace_ms(void) {
 /* A scanout image destroyed while a render that may sample it is still executing: its texture and buffer are released when
  * that render completes (the host-memory render is no longer waited for at submit). */
 struct zc_grave { struct zc_grave *next; struct wlr_texture *texture; struct wlr_buffer *buffer; };
+/* FL1 ledger, one scanout owner per process: relaxed counters behind ps5_zc_scanout_line. */
+static atomic_uint_fast64_t zc_created, zc_destroyed, zc_failed, zc_unmap_failed;
+static atomic_uint zc_graveyard;
+int ps5_zc_scanout_line(char *buf, size_t n) {
+    const uint64_t created = atomic_load_explicit(&zc_created, memory_order_relaxed);
+    const uint64_t destroyed = atomic_load_explicit(&zc_destroyed, memory_order_relaxed);
+    return snprintf(buf, n, "zc live/created/destroyed/fail/graveyard=%llu/%llu/%llu/%llu/%u unmap_fail=%llu",
+        (unsigned long long)(created > destroyed ? created - destroyed : 0), (unsigned long long)created,
+        (unsigned long long)destroyed, (unsigned long long)atomic_load_explicit(&zc_failed, memory_order_relaxed),
+        atomic_load_explicit(&zc_graveyard, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&zc_unmap_failed, memory_order_relaxed));
+}
 struct zc_clock_client {
     struct wl_list link;
     struct wl_resource *resource;
@@ -154,6 +167,7 @@ static void zc_buffer_destroy(struct wlr_buffer *base) {
         if (rc) {
             /* A live GPU import may still reference these physical pages.
              * Retain gpud's ticket rather than reuse an unverified mapping. */
+            atomic_fetch_add_explicit(&zc_unmap_failed, 1, memory_order_relaxed);
             ps5log("zero-copy image unmap failed handle=%llu rc=%#x; retaining gpud pin",
                 (unsigned long long)buffer->handle, rc);
             free(buffer);
@@ -344,12 +358,14 @@ static void zc_free_image_memory(struct ps5_zc_scanout *owner, struct wlr_textur
     if (buffer) {
         wlr_buffer_drop(buffer);
         owner->imported--;
+        atomic_fetch_add_explicit(&zc_destroyed, 1, memory_order_relaxed);
     }
 }
 
 static void image_fail(struct ps5_zc_image *image, uint32_t reason) {
     if (image->failed) return;
     image->failed = true;
+    atomic_fetch_add_explicit(&zc_failed, 1, memory_order_relaxed);
     if (image->pending) PDISP_ZC_DROP(image->handle);
     image->pending = false;
     ZT(image->owner, ZT_FAIL, image->handle, 0, reason);
@@ -494,6 +510,7 @@ static void image_destroy_resource(struct wl_resource *resource) {
         /* the render in flight may still sample this image: release it, and the image, when that render completes */
         image->grave = (struct zc_grave){ .next = image->owner->graveyard, .texture = image->texture, .buffer = image->buffer };
         image->owner->graveyard = &image->grave;
+        atomic_fetch_add_explicit(&zc_graveyard, 1, memory_order_relaxed);
         return;
     }
     zc_free_image_memory(image->owner, image->texture, image->buffer);
@@ -529,6 +546,7 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
      * ticket here; frame sampling and release are ordered by present/done. */
     if (!image->buffer) { image_fail(image, error ? (uint32_t)error : EPROTO); return; }
     owner->imported++;
+    atomic_fetch_add_explicit(&zc_created, 1, memory_order_relaxed);
     PCOMP_START(pf_import);
     image->texture = wlr_texture_from_buffer(owner->renderer, image->buffer);
     PCOMP_END(COMP_ZC_IMPORT, pf_import, image->handle,
@@ -623,6 +641,7 @@ void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commi
         struct zc_grave *grave = owner->graveyard;
         struct ps5_zc_image *dead = wl_container_of(grave, dead, grave);
         owner->graveyard = grave->next;
+        atomic_fetch_sub_explicit(&zc_graveyard, 1, memory_order_relaxed);
         zc_free_image_memory(owner, grave->texture, grave->buffer);
         free(dead);
     }
@@ -738,6 +757,7 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
         struct zc_grave *grave = owner->graveyard;
         struct ps5_zc_image *dead = wl_container_of(grave, dead, grave);
         owner->graveyard = grave->next;
+        atomic_fetch_sub_explicit(&zc_graveyard, 1, memory_order_relaxed);
         zc_free_image_memory(owner, grave->texture, grave->buffer);
         free(dead);
     }

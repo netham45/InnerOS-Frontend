@@ -1,0 +1,54 @@
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -84,7 +84,33 @@
+ 
+ static inline bool mesa_db_write_data(FILE *file, const void *data, size_t size)
+ {
++#if DETECT_OS_FREEBSD || defined(PS5WL_PS5_DISK_CACHE)
++   /* Sony BFS: one write call that may hold a hole block must be one aligned
++    * 64 KiB block or less, otherwise the blocks are mapped without persisting
++    * the free bitmap and an unclean stop leaves BFS inconsistent. The cache
++    * files grow by appending, so every write may hit holes. Feed stdio one
++    * block-sized piece at a time and flush at each block edge: the bytes
++    * pending in the buffer always start inside the same block, so no stdio
++    * write spans two blocks. */
++   const unsigned char *p = data;
++   off_t pos = ftello(file);
++   if (pos < 0)
++      return false;
++   while (size) {
++      size_t room = 65536 - (size_t)(pos % 65536);
++      size_t n = size < room ? size : room;
++      if (fwrite(p, 1, n, file) != n)
++         return false;
++      if (n == room && fflush(file))
++         return false;
++      p += n;
++      pos += n;
++      size -= n;
++   }
++   return true;
++#else
+    return fwrite(data, 1, size, file) == size;
++#endif
+ }
+ #define mesa_db_write(file, var) mesa_db_write_data(file, var, sizeof(*(var)))
+ 
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -501,7 +501,14 @@
+    size_t done;
+ 
+    for (done = 0; done < count; done += written) {
+-      written = write(fd, out + done, count - done);
++      size_t chunk = count - done;
++#if defined(__FreeBSD__) || defined(PS5WL_PS5_DISK_CACHE)
++      /* Sony BFS: a call that may hold a hole must stay inside one aligned
++       * 64 KiB block. Cache files are written once from offset zero. */
++      if (chunk > 65536 - done % 65536)
++         chunk = 65536 - done % 65536;
++#endif
++      written = write(fd, out + done, chunk);
+       if (written == -1)
+          return -1;
+    }

@@ -53,9 +53,15 @@ struct venus_metrics {
 extern _Thread_local struct venus_metrics *venus_ring_metrics;
 
 uint64_t venus_mono_ns(void);
+/* The span of ns nanoseconds in venus_tick() units (calibrates on first use). */
+uint64_t venus_ns_to_ticks(uint64_t ns);
 uint64_t venus_thread_cpu_ns(void);
 void venus_profile_start(void);
 void venus_profile_stop(void);
+/* FN1: ring totals folded in at every window flush (15 s), so a reading lags by up to one window. near_full counts commands of at least 3/4 of
+ * the ring's size; max_cmd_bytes is the largest single command seen; batches counts timed batches. */
+struct venus_fe_ring { uint64_t near_full, batches; uint32_t max_cmd_bytes; };
+void venus_fe_ring_stats(struct venus_fe_ring *out);
 void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t capacity);
 void venus_metrics_drain(void);
 

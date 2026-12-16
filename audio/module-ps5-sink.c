@@ -42,11 +42,16 @@ struct userdata {
     int port;
     pa_usec_t retry_at;
     uint64_t grains;
+    /* AU1: host-side underrun ledger. gap = time between the ends of two consecutive sceAudioOutOutput calls; the hardware queue holds 3 grains,
+     * so a gap of 3 grains or more means the queue ran dry (an audible dropout). Updated and read on the IO thread only. */
+    pa_usec_t last_done, max_gap, max_render, max_out;
+    uint64_t late, dry, errors, opens;
 };
 
 static void close_output(struct userdata *u) {
     if (u->port >= 0) sceAudioOutClose(u->port);
     u->port = -1;
+    u->last_done = 0;
 }
 
 static int open_output(struct userdata *u) {
@@ -65,6 +70,7 @@ static int open_output(struct userdata *u) {
         return -1;
     }
     u->port = port;
+    u->opens++;
     pa_log_notice("sceAudioOut opened port=0x%x rate=%u grain=%u software volume", port, AUDIO_RATE, AUDIO_GRAIN);
     return 0;
 }
@@ -95,17 +101,38 @@ static void thread_func(void *data) {
                 u->retry_at = now + PA_USEC_PER_SEC;
             if (u->port >= 0) {
                 pa_memchunk chunk;
+                const pa_usec_t t0 = pa_rtclock_now();
                 pa_sink_render_full(u->sink, AUDIO_BYTES, &chunk);
+                const pa_usec_t t1 = pa_rtclock_now();
                 const char *samples = pa_memblock_acquire(chunk.memblock);
                 int rc = sceAudioOutOutput(u->port, samples + chunk.index);
+                const pa_usec_t t2 = pa_rtclock_now();
                 pa_memblock_release(chunk.memblock);
                 pa_memblock_unref(chunk.memblock);
+                if (t1 - t0 > u->max_render) u->max_render = t1 - t0;
+                if (t2 - t1 > u->max_out) u->max_out = t2 - t1;
+                if (rc >= 0 && u->last_done) {
+                    const pa_usec_t grain_us = AUDIO_GRAIN * PA_USEC_PER_SEC / AUDIO_RATE, gap = t2 - u->last_done;
+                    if (gap > u->max_gap) u->max_gap = gap;
+                    if (gap > grain_us * 3 / 2) u->late++;
+                    if (gap >= 3 * grain_us && ++u->dry <= 20)
+                        pa_log_notice("fe: audio queue dry gap_us=%llu render_us=%llu out_us=%llu grains=%llu",
+                                      (unsigned long long)gap, (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1),
+                                      (unsigned long long)u->grains);
+                }
+                u->last_done = rc >= 0 ? t2 : 0;
                 if (rc < 0) {
+                    u->errors++;
                     pa_log_error("sceAudioOutOutput failed 0x%x", rc);
                     close_output(u);
                     u->retry_at = now + PA_USEC_PER_SEC;
-                } else if (++u->grains == 1 || u->grains % 11250 == 0)
+                } else if (++u->grains == 1 || u->grains % 11250 == 0) {
                     pa_log_notice("PS5 sink playing direct grains=%llu output=%d", (unsigned long long)u->grains, rc);
+                    pa_log_notice("fe: audio grains=%llu late=%llu dry=%llu max_gap_us=%llu max_render_us=%llu max_out_us=%llu err=%llu opens=%llu",
+                                  (unsigned long long)u->grains, (unsigned long long)u->late, (unsigned long long)u->dry,
+                                  (unsigned long long)u->max_gap, (unsigned long long)u->max_render, (unsigned long long)u->max_out,
+                                  (unsigned long long)u->errors, (unsigned long long)u->opens);
+                }
             }
             /* Output clocks the stream; still service PA messages each grain.
              * Failure retry sleeps are interruptible by the shutdown message. */

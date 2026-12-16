@@ -33,5 +33,20 @@ int main(void)
     assert(strstr(captured, "live=2 created=5 peak=5]"));      /* entry_a: 5 started, 3 ended */
     assert(strstr(captured, "live=2 created=2 peak=2]"));      /* entry_b */
     puts("PASS per-entry thread accounting");
+    /* The watchdog calls it every 15 s: an unchanged process prints the summary only, a change brings the per-entry lines back. */
+    captured[0] = '\0';
+    ps5wl_gpud_log_threads();
+    assert(strstr(captured, "live=4 created=7 peak=7"));
+    assert(!strstr(captured, "threads by entry"));
+    ps5wl_thread_event(1, (void *)entry_b);
+    captured[0] = '\0';
+    ps5wl_gpud_log_threads();
+    assert(strstr(captured, "live=3 created=3 peak=3]"));
+    for (int i = 0; i < 8; i++) {
+        captured[0] = '\0';
+        ps5wl_gpud_log_threads();
+        assert(!strstr(captured, "threads by entry") == (i < 7));   /* forced again on the 8th quiet call */
+    }
+    puts("PASS unchanged census prints the summary only");
     return 0;
 }

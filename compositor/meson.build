@@ -25,7 +25,7 @@ if get_option('pf_capture')
     error('pf_capture is PS5-only')
   endif
   add_project_arguments('-DPS5WL_PF=1', language: 'c')
-  pf_sources += '../common/ps5log/pf.c'
+  pf_sources += ['../common/ps5log/pf.c', '../common/ps5log/gasp.c']
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_now_ns'
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_ns_from_tsc'
   ps5wl_only_link_args += '-Wl,--export-dynamic-symbol=ps5pf_sample_contains'
@@ -81,9 +81,7 @@ if meson.is_cross_build()
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c', 'src/backend/ps5/hcpu.c',
     '../common/ps5log/ps5log.c'] + pdisp_sources + pf_sources
-  if get_option('profile')
-    sources += ['src/backend/ps5/profile_stats.c']
-  endif
+  sources += ['src/backend/ps5/profile_stats.c']
   if get_option('console_test_seconds') > 0
     sources += ['src/backend/ps5/fault.c']
     add_project_arguments('-fno-omit-frame-pointer', language: 'c')

@@ -9,7 +9,45 @@
 #include <unistd.h>
 #include <time.h>
 #ifdef PS5LOG_TEST
+#include <pthread.h>
 void ps5log_test_hold_first(int hold);
+unsigned long long ps5log_test_pollout_wakes(void);
+void ps5log_test_sndbuf(int bytes);
+
+static void flood_line(int i) {
+    if (i % 4 == 0) ps5log("pf flood-%04d", i);
+    else ps5log("flood-%04d", i);
+}
+
+#define BURST_LINES 450
+static atomic_int burst_state; /* 1 running, 2 done */
+static unsigned burst_sent;
+/* One PF window: header, clock, then 448 thr lines. */
+static void burst_line(unsigned i) {
+    if (i == 0) ps5log("pf core win w=7");
+    else if (i == 1) ps5log("pf core clock w=7");
+    else ps5log("pf core thr w=7 i=%03u", i);
+}
+static void *burst_main(void *unused) {
+    (void)unused;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    unsigned next = 0;
+    while (next < BURST_LINES) {
+        unsigned room = ps5log_room();
+        if (!room) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec - start.tv_sec >= 5) break; /* the core's PF_HOLD_MS eviction */
+            (void)ps5log_wait_room(1, 50);
+            continue;
+        }
+        for (; room && next < BURST_LINES; --room) burst_line(next++);
+    }
+    burst_sent = next;
+    atomic_store(&burst_state, 2);
+    return NULL;
+}
 #endif
 static atomic_uint ticks;
 static void tick(void) { atomic_fetch_add_explicit(&ticks, 1, memory_order_relaxed); }
@@ -67,9 +105,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(command, "hold\n")) ps5log_test_hold_first(1);
         else if (!strcmp(command, "unhold\n")) ps5log_test_hold_first(0);
         else if (!strcmp(command, "flood\n")) {
-            /* 600 lines in bursts of 100, paced so a caught-up client keeps up. */
-            for (int burst = 0; burst < 6; ++burst) {
-                for (int i = 0; i < 100; ++i) ps5log("flood-%03d", burst * 100 + i);
+            /* 1500 lines in bursts of 100, paced so a caught-up client keeps up;
+             * every fourth is a PF line so a lap notice can split by kind. */
+            for (int burst = 0; burst < 15; ++burst) {
+                for (int i = 0; i < 100; ++i) flood_line(burst * 100 + i);
                 struct timespec pause = { 0, 40 * 1000000L };
                 nanosleep(&pause, NULL);
             }
@@ -79,6 +118,63 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(command, "lost\n")) {
             printf("lost %llu\n", ps5log_relay_lost_lines());
+            fflush(stdout);
+        }
+        else if (!strncmp(command, "marker ", 7)) {
+            ps5log("marker-%d", atoi(command + 7));
+        }
+        else if (!strcmp(command, "fill\n")) {
+            for (int i = 0; i < 700; ++i) ps5log("fill-%03d", i);
+            puts("fill-ready");
+            fflush(stdout);
+        }
+        else if (!strcmp(command, "burst\n")) {
+            /* The follower's discipline: forward only as ps5log_room() allows. */
+            pthread_t thread;
+            atomic_store(&burst_state, 1);
+            if (pthread_create(&thread, NULL, burst_main, NULL)) return 10;
+            pthread_detach(thread);
+        }
+        else if (!strcmp(command, "burst-naive\n")) {
+            for (unsigned i = 0; i < BURST_LINES; ++i) burst_line(i);
+        }
+        else if (!strcmp(command, "burst-state\n")) {
+            if (atomic_load(&burst_state) == 2)
+                printf("burst done sent=%u dropped=%u\n", burst_sent, BURST_LINES - burst_sent);
+            else
+                puts("burst running");
+            fflush(stdout);
+        }
+        else if (!strcmp(command, "wrap\n")) {
+            /* Variable-length lines (0..~900 bytes) across several ring wraps. */
+            for (int i = 0; i < 3500; ++i) {
+                char pad[901];
+                size_t n = (size_t)(i * 37) % 900;
+                memset(pad, 'a' + i % 26, n);
+                pad[n] = '\0';
+                ps5log("wrap-%04d %s", i, pad);
+                if (i % 100 == 99) {
+                    struct timespec pause = { 0, 30 * 1000000L };
+                    nanosleep(&pause, NULL);
+                }
+            }
+            ps5log("wrap-done");
+            puts("wrap-ready");
+            fflush(stdout);
+        }
+        else if (!strcmp(command, "push\n")) {
+            /* 700 KB at once: more than a client with a tiny receive buffer can take. */
+            char pad[1000];
+            memset(pad, 'p', sizeof(pad) - 1);
+            pad[sizeof(pad) - 1] = '\0';
+            for (int i = 0; i < 700; ++i) ps5log("push-%03d %.960s", i, pad);
+            ps5log("push-done");
+            puts("push-ready");
+            fflush(stdout);
+        }
+        else if (!strcmp(command, "smallbuf\n")) ps5log_test_sndbuf(4096);
+        else if (!strcmp(command, "pollout\n")) {
+            printf("pollout %llu\n", ps5log_test_pollout_wakes());
             fflush(stdout);
         }
 #endif

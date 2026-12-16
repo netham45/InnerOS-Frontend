@@ -17,10 +17,15 @@
 #include <time.h>
 #include <unistd.h>
 #include <stdatomic.h>
+#include <sys/uio.h>
 
-#define RING_LINES 256
+#define RING_LINES 1024   /* 1 MiB of fixed slots */
 #define LINE_BYTES 1024
 #define MAX_CLIENTS 16
+#define REPLAY_LINES 256  /* a new client replays at most this much backlog */
+#define BATCH_LINES 64    /* lines per sendmsg */
+#define META_LINES 4096   /* >= RING_LINES; classified history for lap notices */
+#define ROOM_RESERVE 64   /* ring lines ps5log_room() never offers the core follower */
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "fatal logger requires lock-free fd slots");
 static _Atomic int emergency_fds[MAX_CLIENTS]; /* descriptor+1; zero is empty */
 static struct client *active_clients;
@@ -36,6 +41,8 @@ static void (*_Atomic tick_fn)(void);
 struct client {
     int fd;
     uint64_t next;
+    /* The socket returned EAGAIN or took a short write: wait for POLLOUT. */
+    int blocked;
     /* Unsent bytes owned by the client: the suffix of a line the socket took
      * only partly (the ring slot may be overwritten while it is blocked) and
      * the lapped-client notice. Flushed before the next ring line, so lines
@@ -43,10 +50,18 @@ struct client {
     char tail[2 * LINE_BYTES];
     size_t tail_len, tail_off;
     /* Lines skipped by laps and not yet reported: one notice carries the total
-     * once the tail is empty, so repeated laps can never overflow the buffer
-     * and drop a count. */
-    uint64_t lost_pending;
+     * (and its PF share and time span) once the tail is empty, so repeated
+     * laps can never overflow the buffer and drop a count. */
+    uint64_t lost_pending, lost_pf, lost_from_ms, lost_to_ms;
 };
+
+/* Per-line facts that outlive the ring slot, so a lap notice can say what it lost. */
+struct line_meta {
+    uint64_t ms;
+    uint8_t pf;
+};
+static struct line_meta meta[META_LINES];
+static pthread_cond_t room_cond = PTHREAD_COND_INITIALIZER;
 
 /* Whole unsent lines that lapped clients skipped, all clients, since start. */
 static atomic_ullong relay_lost_lines;
@@ -55,6 +70,16 @@ unsigned long long ps5log_relay_lost_lines(void) {
 }
 #ifdef PS5LOG_TEST
 static atomic_int test_hold_first;
+static atomic_ullong test_pollout_wakes;
+static atomic_int test_sndbuf;
+void ps5log_test_sndbuf(int bytes); /* test-only; declared by test/server.c */
+void ps5log_test_sndbuf(int bytes) {
+    atomic_store_explicit(&test_sndbuf, bytes, memory_order_relaxed);
+}
+unsigned long long ps5log_test_pollout_wakes(void); /* test-only; declared by test/server.c */
+unsigned long long ps5log_test_pollout_wakes(void) {
+    return atomic_load_explicit(&test_pollout_wakes, memory_order_relaxed);
+}
 void ps5log_test_hold_first(int hold); /* test-only; declared by test/server.c */
 void ps5log_test_hold_first(int hold) {
     atomic_store_explicit(&test_hold_first, hold, memory_order_relaxed);
@@ -95,19 +120,32 @@ static void *serve(void *unused) {
     active_clients = clients;
     for (size_t i = 0; i < MAX_CLIENTS; ++i)
         clients[i].fd = -1;
-#if defined(PS5WL_PF) && PS5WL_PF
     int replay_pending = 0;
-#endif
     uint64_t last_tick_ms = monotonic_ms();
     for (;;) {
-        struct pollfd incoming = { .fd = listener, .events = POLLIN };
-#if defined(PS5WL_PF) && PS5WL_PF
-        int ready = poll(&incoming, 1, replay_pending ? 0 : 10);
+        /* The listener, plus POLLOUT for each client whose socket is full: a
+         * blocked client is retried when the kernel can take bytes, not on a
+         * timer. New ring lines are still noticed by the 10 ms timeout. */
+        struct pollfd pfds[1 + MAX_CLIENTS];
+        size_t owner[1 + MAX_CLIENTS];
+        nfds_t nfds = 0;
+        pfds[nfds++] = (struct pollfd){ .fd = listener, .events = POLLIN };
+        for (size_t i = 0; i < MAX_CLIENTS; ++i)
+            if (clients[i].fd >= 0 && clients[i].blocked) {
+                owner[nfds] = i;
+                pfds[nfds++] = (struct pollfd){ .fd = clients[i].fd, .events = POLLOUT };
+            }
+        int ready = poll(pfds, nfds, replay_pending ? 0 : 10);
         replay_pending = 0;
-#else
-        int ready = poll(&incoming, 1, 10);
+        if (ready > 0)
+            for (nfds_t k = 1; k < nfds; ++k)
+                if (pfds[k].revents) {
+                    clients[owner[k]].blocked = 0;
+#ifdef PS5LOG_TEST
+                    atomic_fetch_add_explicit(&test_pollout_wakes, 1, memory_order_relaxed);
 #endif
-        if (ready > 0 && (incoming.revents & POLLIN)) {
+                }
+        if (ready > 0 && (pfds[0].revents & POLLIN)) {
             /* Bounded acceptance keeps a busy listener from starving delivery. */
             for (size_t accepted = 0; accepted < MAX_CLIENTS; ++accepted) {
                 int fd = accept(listener, NULL, NULL);
@@ -117,6 +155,13 @@ static void *serve(void *unused) {
                     close(fd);
                     continue;
                 }
+#ifdef PS5LOG_TEST
+                {
+                    int sndbuf = atomic_load_explicit(&test_sndbuf, memory_order_relaxed);
+                    if (sndbuf)
+                        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+                }
+#endif
                 size_t i;
                 for (i = 0; i < MAX_CLIENTS && clients[i].fd >= 0; ++i) {}
                 if (i == MAX_CLIENTS) {
@@ -124,9 +169,10 @@ static void *serve(void *unused) {
                     continue;
                 }
                 pthread_mutex_lock(&lock);
-                clients[i].next = next_line > RING_LINES ? next_line - RING_LINES : 0;
+                clients[i].next = next_line > REPLAY_LINES ? next_line - REPLAY_LINES : 0;
                 clients[i].tail_len = clients[i].tail_off = 0;
-                clients[i].lost_pending = 0;
+                clients[i].lost_pending = clients[i].lost_pf = 0;
+                clients[i].blocked = 0;
                 clients[i].fd = fd;
                 atomic_store_explicit(&emergency_fds[i], fd + 1, memory_order_relaxed);
                 pthread_mutex_unlock(&lock);
@@ -140,11 +186,20 @@ static void *serve(void *unused) {
             /* A client more than a ring behind lost only whole unsent lines (a
              * partly sent one lives in its tail). Skip it to the oldest retained
              * line, keep the connection (a reconnect loses a second or more of
-             * everything, PF window headers included) and tell it how much it lost. */
+             * everything, PF window headers included) and tell it how much it
+             * lost: when, and how many of them were PF lines. */
             if (next_line - client->next > RING_LINES) {
                 const uint64_t oldest = next_line - RING_LINES;
                 const uint64_t lost = oldest - client->next;
-
+                /* Only META_LINES of history are classified; older loss counts as other. */
+                uint64_t first = client->next;
+                if (oldest - first > META_LINES)
+                    first = oldest - META_LINES;
+                for (uint64_t line = first; line < oldest; ++line)
+                    client->lost_pf += meta[line % META_LINES].pf;
+                if (!client->lost_pending)
+                    client->lost_from_ms = meta[first % META_LINES].ms;
+                client->lost_to_ms = meta[(oldest - 1) % META_LINES].ms;
                 client->next = oldest;
                 client->lost_pending += lost;
                 atomic_fetch_add_explicit(&relay_lost_lines, lost, memory_order_relaxed);
@@ -155,65 +210,94 @@ static void *serve(void *unused) {
                 continue;
             }
 #endif
-#if defined(PS5WL_PF) && PS5WL_PF
-            unsigned sends = 0;
-#endif
-            while (client->next < next_line || client->tail_len || client->lost_pending) {
-#if defined(PS5WL_PF) && PS5WL_PF
-                /* A large reconnect backlog must not hold the producer lock
-                 * across an entire replay, even if every send succeeds. */
-                if (sends++ == 64) {
+            int progress = 0;
+            unsigned rounds = 0;
+            while (!client->blocked &&
+                   (client->next < next_line || client->tail_len || client->lost_pending)) {
+                /* A large backlog must not hold the producer lock across a
+                 * whole replay, even if every send succeeds. */
+                if (rounds++ == 8) {
                     replay_pending = 1;
                     break;
                 }
-#endif
                 int flags = 0;
 #ifdef MSG_NOSIGNAL
                 flags |= MSG_NOSIGNAL;
 #endif
                 if (!client->tail_len && client->lost_pending) {
                     int n = snprintf(client->tail, sizeof(client->tail),
-                                     "[%" PRIu64 " ms] %s: ps5log: client lapped, lost %" PRIu64 " lines\n",
-                                     monotonic_ms(), log_name, client->lost_pending);
+                                     "[%" PRIu64 " ms] %s: ps5log: client lapped, lost %" PRIu64
+                                     " lines (pf %" PRIu64 " other %" PRIu64 ") from_ms=%" PRIu64
+                                     " to_ms=%" PRIu64 "\n",
+                                     monotonic_ms(), log_name, client->lost_pending,
+                                     client->lost_pf, client->lost_pending - client->lost_pf,
+                                     client->lost_from_ms, client->lost_to_ms);
                     if (n > 0 && (size_t)n < sizeof(client->tail)) {
                         client->tail_len = (size_t)n;
                         client->tail_off = 0;
                     }
-                    client->lost_pending = 0;
+                    client->lost_pending = client->lost_pf = 0;
                 }
                 if (client->tail_len) {
                     ssize_t done = send(client->fd, client->tail + client->tail_off,
                                         client->tail_len - client->tail_off, flags);
                     if (done < 0 && errno == EINTR)
                         continue;
-                    if (done < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                        break;
-                    if (done <= 0) {
-                        disconnect_client(client);
+                    if (done < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        client->blocked = 1;
                         break;
                     }
+                    if (done <= 0) {
+                        disconnect_client(client);
+                        progress = 1;
+                        break;
+                    }
+                    progress = 1;
                     client->tail_off += (size_t)done;
                     if (client->tail_off == client->tail_len)
                         client->tail_len = client->tail_off = 0;
                     continue;
                 }
-                size_t slot = client->next % RING_LINES;
-                ssize_t sent = send(client->fd, ring[slot], lengths[slot], flags);
+                /* Gather up to BATCH_LINES whole lines into one syscall. */
+                struct iovec iov[BATCH_LINES];
+                size_t count = 0, total = 0;
+                while (count < BATCH_LINES && client->next + count < next_line) {
+                    size_t slot = (client->next + count) % RING_LINES;
+                    iov[count].iov_base = ring[slot];
+                    iov[count].iov_len = lengths[slot];
+                    total += lengths[slot];
+                    ++count;
+                }
+                struct msghdr message = { .msg_iov = iov, .msg_iovlen = count };
+                ssize_t sent = sendmsg(client->fd, &message, flags);
                 if (sent < 0 && errno == EINTR)
                     continue;
-                if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    client->blocked = 1;
                     break;
+                }
                 if (sent <= 0) {
                     disconnect_client(client);
+                    progress = 1;
                     break;
                 }
-                if ((size_t)sent < lengths[slot]) {
-                    client->tail_len = lengths[slot] - (size_t)sent;
+                progress = 1;
+                size_t left = (size_t)sent, done = 0;
+                while (done < count && left >= iov[done].iov_len)
+                    left -= iov[done++].iov_len;
+                if (done < count && left) {
+                    /* The ring slot may be overwritten while blocked: own the suffix. */
+                    client->tail_len = iov[done].iov_len - left;
                     client->tail_off = 0;
-                    memcpy(client->tail, ring[slot] + sent, client->tail_len);
+                    memcpy(client->tail, (char *)iov[done].iov_base + left, client->tail_len);
+                    ++done;
                 }
-                client->next++;
+                client->next += done;
+                if ((size_t)sent < total)
+                    client->blocked = 1;
             }
+            if (progress)
+                pthread_cond_broadcast(&room_cond);
             pthread_mutex_unlock(&lock);
             if (client->fd >= 0) {
                 char byte;
@@ -317,14 +401,15 @@ void ps5log(const char *fmt, ...) {
     do {
         const char *end = strchr(start, '\n');
         size_t remaining = end ? (size_t)(end - start) : strlen(start);
+        const int pf_line = !strncmp(start, "pf ", 3) || !strncmp(start, "pfb ", 4);
 #if defined(PS5WL_PF) && PS5WL_PF && !defined(PS5WL_PS5)
         const int packed_pf = !strncmp(start, "pfb ", 4);
 #endif
         /* Split oversized physical lines rather than losing their suffixes. */
         do {
             size_t slot = next_line % RING_LINES;
-            int prefix = snprintf(ring[slot], LINE_BYTES, "[%" PRIu64 " ms] %s: ",
-                                  monotonic_ms(), log_name);
+            const uint64_t now = monotonic_ms();
+            int prefix = snprintf(ring[slot], LINE_BYTES, "[%" PRIu64 " ms] %s: ", now, log_name);
             size_t count = LINE_BYTES - (size_t)prefix - 2;
             if (count > remaining)
                 count = remaining;
@@ -338,6 +423,7 @@ void ps5log(const char *fmt, ...) {
 #endif
                 fwrite(ring[slot], 1, lengths[slot], stderr);
 #endif
+            meta[next_line % META_LINES] = (struct line_meta){ now, (uint8_t)pf_line };
             next_line++;
             start += count;
             remaining -= count;
@@ -351,6 +437,46 @@ void ps5log(const char *fmt, ...) {
 #endif
     pthread_mutex_unlock(&lock);
 }
+
+/* Free lines before the slowest connected client would be lapped, keeping
+ * ROOM_RESERVE lines for everything that is not core-follower traffic. */
+static unsigned room_locked(void) {
+    uint64_t behind = 0;
+    if (active_clients)
+        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+            if (active_clients[i].fd < 0)
+                continue;
+            uint64_t b = next_line - active_clients[i].next;
+            if (b > behind)
+                behind = b;
+        }
+    return behind + ROOM_RESERVE >= RING_LINES ? 0 : (unsigned)(RING_LINES - ROOM_RESERVE - behind);
+}
+
+unsigned ps5log_room(void) {
+    pthread_mutex_lock(&lock);
+    unsigned room = room_locked();
+    pthread_mutex_unlock(&lock);
+    return room;
+}
+
+unsigned ps5log_wait_room(unsigned lines, unsigned timeout_ms) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += timeout_ms / 1000;
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&lock);
+    unsigned room;
+    while ((room = room_locked()) < lines &&
+           pthread_cond_timedwait(&room_cond, &lock, &until) == 0) {}
+    pthread_mutex_unlock(&lock);
+    return room;
+}
+
 /* Profiling is never allowed to turn a slow TCP subscriber into a large
  * native backlog. Reserve a few slots for the window's clock/drop metadata. */
 int ps5log_pf(const char *fmt, ...) {
@@ -383,8 +509,8 @@ int ps5log_pf(const char *fmt, ...) {
     (void)clients;
 #endif
     size_t slot = next_line % RING_LINES;
-    int prefix = snprintf(ring[slot], LINE_BYTES, "[%" PRIu64 " ms] %s: ",
-                          monotonic_ms(), log_name);
+    const uint64_t now = monotonic_ms();
+    int prefix = snprintf(ring[slot], LINE_BYTES, "[%" PRIu64 " ms] %s: ", now, log_name);
     size_t length = (size_t)prefix + (size_t)n + 1;
     if (length >= LINE_BYTES) {
         pthread_mutex_unlock(&lock);
@@ -394,6 +520,7 @@ int ps5log_pf(const char *fmt, ...) {
     ring[slot][length - 1] = '\n';
     ring[slot][length] = '\0';
     lengths[slot] = length;
+    meta[next_line % META_LINES] = (struct line_meta){ now, 1 };
     ++next_line;
 #ifndef PS5WL_PS5
     fwrite(ring[slot], 1, length, stderr);

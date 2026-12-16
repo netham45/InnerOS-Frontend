@@ -12,6 +12,7 @@
 #include "fs.h"
 #include "hbldr.h"
 #include "ps5log.h"
+#include "bfs_write.h"
 
 /* Same embedded-asset convention as main.c; no installed asset is replaced. */
 __asm__(".section .rodata\n.global diagnostic_payload\n.global diagnostic_payload_end\n"
@@ -35,13 +36,7 @@ static int stage(char *path, const unsigned char *data, size_t left, bool durabl
  if(fd<0) return -1;
  int error=0;
  if(durable && fchmod(fd,0644)) error=errno;
- while(left && !error) {
-  ssize_t count=write(fd,data,left);
-  if(count<0 && errno==EINTR) continue;
-  if(count<=0) { error=count<0 ? errno : EIO; break; }
-  data+=count;
-  left-=(size_t)count;
- }
+ if(left && !error && ps5wl_bfs_write_all(fd,data,left)) error=errno;
  if(durable && !error && fsync(fd)) error=errno;
  if(close(fd) && !error) error=errno;
  if(error) { unlink(path); errno=error; return -1; }

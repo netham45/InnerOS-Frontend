@@ -837,9 +837,20 @@ static struct core_log_split core_text_split;
 static lkl_u64 core_pf_cursor;
 static pthread_t core_pf_thread;
 static atomic_bool core_pf_stop;
+/* Set when pcomp_hb_poll forwards the core's hb lines itself, so this follower must not. */
+static atomic_bool ps5wl_core_hb_direct;
 #endif
+void ps5wl_session_core_hb_direct(void) {
+#if PS5WL_PF
+	atomic_store_explicit(&ps5wl_core_hb_direct, true, memory_order_relaxed);
+#endif
+}
 static void core_line_network(const char *line) {
 #if PS5WL_PF
+	/* With the window-boundary poll installed it already forwarded this hb. */
+	if (atomic_load_explicit(&ps5wl_core_hb_direct, memory_order_relaxed) &&
+			!strncmp(line, "pf core hb ", 11))
+		return;
 	ps5log("%s", line);
 #else
 	wlr_log(WLR_INFO, "%s", line);
@@ -954,46 +965,114 @@ uint64_t ps5wl_session_test_core_text_hash(size_t *bytes) {
 #endif
 
 #if PS5WL_PF
-static void core_pf_drain(struct core_log_split *split) {
-	for (unsigned batch = 0; batch < 16; batch++) {
-		char buf[16384];
-		struct lkl_ctl_log_read_args a = {
-			.size = sizeof(a), .buf = buf, .buf_len = sizeof(buf),
-			.cursor = core_pf_cursor, .flags = LKL_LOG_READ_PF,
-		};
-		pthread_mutex_lock(&guest_log_ring_lock);
-		int rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &a);
-		pthread_mutex_unlock(&guest_log_ring_lock);
-		if (rc || a.out_len > sizeof(buf))
-			break;
-		core_pf_cursor = a.cursor;
-		if (a.out_lost_bytes) {
-			ps5log("pf transport: core ring lost %u bytes", a.out_lost_bytes);
-			split->used = 0;
-			split->clipped = false;
+/* PF bytes read from the core ring but not yet forwarded because the relay had
+ * no room. Only the follower thread touches them. The core's own 256 KiB ring
+ * holds everything unread; it evicts (and counts per kind in `pf core drop`)
+ * after PF_HOLD_MS, so a slow relay costs counted core drops, never headers. */
+static char core_pf_pending[16384];
+static size_t core_pf_pending_len, core_pf_pending_off;
+
+/* Feed whole lines while *room lasts; a trailing partial line is always taken. */
+static size_t core_pf_feed_room(struct core_log_split *split, const char *p, size_t n,
+		unsigned *room) {
+	size_t used = 0;
+	while (used < n) {
+		const char *end = memchr(p + used, '\n', n - used);
+		size_t len = end ? (size_t)(end - (p + used)) + 1 : n - used;
+		if (end) {
+			if (!*room)
+				break;
+			(*room)--;
 		}
-		core_log_split_feed(split, buf, a.out_len, true);
-		if (a.out_len < sizeof(buf) - 511)
-			break;
+		core_log_split_feed(split, p + used, len, true);
+		used += len;
 	}
+	return used;
+}
+
+/* Returns true when it stopped for lack of relay room (data is waiting).
+ * `force` ignores room (the relay has been stalled past CORE_PF_ROOM_HOLD_MS). */
+static bool core_pf_drain(struct core_log_split *split, bool force) {
+	unsigned room = force ? UINT_MAX : ps5log_room();
+	bool short_read = false;
+	for (unsigned batch = 0; batch < 16 && !short_read; batch++) {
+		if (core_pf_pending_off == core_pf_pending_len) {
+			if (!room)
+				return true;
+			struct lkl_ctl_log_read_args a = {
+				.size = sizeof(a), .buf = core_pf_pending,
+				.buf_len = sizeof(core_pf_pending),
+				.cursor = core_pf_cursor, .flags = LKL_LOG_READ_PF,
+			};
+			pthread_mutex_lock(&guest_log_ring_lock);
+			int rc = ps5wl_core_ctl(LKL_CTL_LOG_READ, &a);
+			pthread_mutex_unlock(&guest_log_ring_lock);
+			if (rc || a.out_len > sizeof(core_pf_pending))
+				break;
+			core_pf_cursor = a.cursor;
+			if (a.out_lost_bytes) {
+				ps5log("pf transport: core ring lost %u bytes", a.out_lost_bytes);
+				split->used = 0;
+				split->clipped = false;
+			}
+			core_pf_pending_len = a.out_len;
+			core_pf_pending_off = 0;
+			short_read = a.out_len < sizeof(core_pf_pending) - 511;
+		}
+		core_pf_pending_off += core_pf_feed_room(split, core_pf_pending + core_pf_pending_off,
+			core_pf_pending_len - core_pf_pending_off, &room);
+		if (core_pf_pending_off < core_pf_pending_len)
+			return true;
+	}
+	return false;
 }
 
 static bool guest_log_ring_drain(unsigned *ledger_match);
+
+/* A relay client that is connected but never reads would hold room at zero
+ * forever and starve every other subscriber. Wait this long (the core's own
+ * PF_HOLD_MS) for room, then forward regardless: the stuck client is lapped
+ * (counted in its lap notice and ps5log_relay_lost_lines) and the rest go on. */
+#define CORE_PF_ROOM_HOLD_MS 3000
 
 static void *core_pf_follow(void *unused) {
 	(void)unused;
 	struct core_log_split split = {0};
 	const struct timespec interval = { .tv_nsec = 50000000 };
+	struct timespec held_since = {0};
+	bool forcing = false;
 	while (!atomic_load_explicit(&core_pf_stop, memory_order_acquire)) {
+		bool held = false;
 		if (ps5wl_session_log_ready()) {
 			(void)guest_log_ring_drain(NULL);
-			core_pf_drain(&split);
+			held = core_pf_drain(&split, forcing);
 		}
-		nanosleep(&interval, NULL);
+		if (!held) {
+			held_since.tv_sec = held_since.tv_nsec = 0;
+			/* Stay forcing while a stuck client still leaves no room. */
+			if (ps5log_room() >= 64)
+				forcing = false;
+		} else if (!forcing) {
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (!held_since.tv_sec && !held_since.tv_nsec) {
+				held_since = now;
+			} else if ((now.tv_sec - held_since.tv_sec) * 1000 +
+					(now.tv_nsec - held_since.tv_nsec) / 1000000 >= CORE_PF_ROOM_HOLD_MS) {
+				forcing = true;
+				ps5log("pf transport: relay stalled %d ms, forwarding without room",
+					CORE_PF_ROOM_HOLD_MS);
+			}
+		}
+		/* Holding lines back: wake as soon as the relay has sent some. */
+		if (held && !forcing)
+			(void)ps5log_wait_room(64, 50);
+		else
+			nanosleep(&interval, NULL);
 	}
 	if (ps5wl_session_log_ready()) {
 		(void)guest_log_ring_drain(NULL);
-		core_pf_drain(&split);
+		(void)core_pf_drain(&split, true);
 	}
 	return NULL;
 }

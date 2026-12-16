@@ -1831,3 +1831,33 @@ occur outside that mutex. Successful explicit free swap-removes
 the active entries and repairs the moved indices; native failure
 leaves the pool and published IDs intact. Publication remains
 transactional, and does not expose partially allocated IDs.
+
+## Frontend ledger lines (`fe:`, every 15 s from the gpud watchdog)
+
+`gpud_fe_tick` in vtest.c, on the existing 1 s watchdog thread. Nothing blocks: the client registry, each client mutex, the Venus registry and
+each context's fence lock are only try-locked (`busy=` counts what was skipped); counters are relaxed atomics.
+
+```
+fe: fences venus=<live>/<oldest_ms>@<ctx> venus_pend=<n>/<oldest_ms> virgl=<n>/<oldest_ms> waits=<n> expired=<n> lost_ctx=<n> enq=<n> busy=<n>
+fe: vtest live=<n> ph=<poll>/<recv>/<command>/<teardown> max_cmd_age_ms=<ms> cmd=<n> ctx=<n> phase=<n> acc=<n> rej=<n> cls=<n>
+fe: venus ring_max_cmd_bytes=<n> near_full=<n> ring_batches=<n> blob_infl=<n> res_live=<n>
+```
+
+`venus=` is the render-server ledger (`gpud_core_fe_stats`, gpud.c): fences queued for a context and not yet retired, and the age of the oldest
+one. `venus_pend`/`virgl` are vtest's own pending lists (guest sync points, vrend fences). `ring_*` totals are folded in when a ring window
+flushes, so they lag by up to 15 s. The same tick calls `ps5wl_gpud_log_threads` (thread census by entry function; per-entry lines only when
+a thread started or ended, or every 8th call) and `ps5wl_gpud_log_kernel_threads` (threads by name and wait channel).
+
+The compositor side has two producers for the beacon: `ps5_backend_flip_line()` (backend.c, also printed with the 15 s `profile frame` window and
+on every `frame-stall videoout`) and `ps5_zc_scanout_line()` (zc_scanout.c, its tail):
+
+```
+fe: flip n/fail/us_max=<submits>/<fail>/<slowest us> pend/age_ms=<0|1>/<ms> eq_to=<n> lat_us_avg/max=<us>/<us> zc live/created/destroyed/fail/graveyard=<a>/<b>/<c>/<d>/<e> unmap_fail=<n>
+```
+
+The PulseAudio sink prints `fe: audio grains=… late=… dry=… max_gap_us=… max_render_us=… max_out_us=… err=… opens=…` every 60 s of playing audio, and
+`fe: audio queue dry gap_us=…` (first 20) when the 3-grain hardware queue ran dry.
+
+`PS5WL_GPUD_PHASE_HIST` is on in the CI frontend workflow: about 6 `ph_record` calls and 7 clock reads per request, 0.06-0.3 us of
+atomics on top of the clock reads (measured on the Linux build host, `tests/gpud-phase-hist.c` header, 1-4 threads on one histogram).
+The compositor's `profile frame/scene/input-to-next-commit` histograms are compiled in without `-Dprofile` (one `ps5wl_profile_add` per flip).

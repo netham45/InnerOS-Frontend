@@ -24,6 +24,9 @@ int main(void) {
    assert(ps5wl_ps5_syncfd_export(100, completed, &completed_seq, &abandoned) == 0);
    close(abandoned); /* Venus vkr closes unused fd without reading it. */
    assert(!readable(first, 20) && !readable(second, 20));
+   uint64_t live_state[4];
+   const int live_stale = ps5wl_ps5_syncfd_state(live_state);
+   assert(live_state[2] == 3 && (live_stale || (live_state[0] == 2 && live_state[1] < 5000)));
    atomic_store_explicit(&completed_seq, 3, memory_order_release);
    assert(readable(first, 300) && !readable(second, 20));
    char byte = 0;
@@ -84,6 +87,10 @@ int main(void) {
    assert(readable(imported_export, 300));
    close(imported[1]);
    close(imported_export);
+   poll(NULL, 0, 50); /* the worker drops the closed readers */
+   uint64_t state[4];
+   int stale = ps5wl_ps5_syncfd_state(state);
+   assert(state[2] == 9 && state[3] == 0 && (stale || state[0] == 0));
    puts("ps5_syncfd: completion snapshots, deferred submit, imported payload, and closed-reader cleanup passed");
    return 0;
 }

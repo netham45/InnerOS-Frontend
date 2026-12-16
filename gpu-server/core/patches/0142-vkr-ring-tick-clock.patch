@@ -1,0 +1,99 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: keep the ring loop's time in venus_tick units
+
+The ring thread read CLOCK_MONOTONIC twice per batch and once per idle
+pass (about 0.9 us a call on the console). Its idle deadline, last-submit time
+and 15 s metrics-window check now use venus_tick() (TSC on x86-64), with the
+guest's idle timeout converted once through venus_ns_to_ticks and capped at an
+hour so the conversion cannot overflow. The wall clock is read only when a
+metrics window is flushed.
+---
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index 5052faa..18dab7e 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -163,16 +163,6 @@ vkr_ring_destroy(struct vkr_ring *ring)
+    free(ring);
+ }
+ 
+-static uint64_t
+-vkr_ring_now(void)
+-{
+-   const uint64_t ns_per_sec = 1000000000llu;
+-   struct timespec now;
+-   if (clock_gettime(CLOCK_MONOTONIC, &now))
+-      return 0;
+-   return ns_per_sec * now.tv_sec + now.tv_nsec;
+-}
+-
+ static void
+ vkr_ring_relax(uint32_t *iter)
+ {
+@@ -290,14 +280,18 @@ vkr_ring_thread(void *arg)
+ #if PS5WL_PF
+    uint64_t pf_notify = 0;
+ #endif
+-   uint64_t last_submit = vkr_ring_now();
++   /* The loop keeps its time in venus_tick() units: no clock syscall per pass.
++    * The guest-supplied idle timeout is capped so the conversion cannot overflow. */
++   const uint64_t idle_ticks = venus_ns_to_ticks(MIN2(ring->idle_timeout, UINT64_C(3600) * 1000000000));
++   const uint64_t flush_ticks = venus_ns_to_ticks(VENUS_INTERVAL_NS);
++   uint64_t last_submit = venus_tick();
+    uint32_t relax_iter = 0;
+    int ret = 0;
+    while (ring->started) {
+       VKR_PF_TICK("ring-worker");
+-      const uint64_t loop_now = vkr_ring_now();
++      const uint64_t loop_now = venus_tick();
+       bool wait = false;
+-      if (loop_now >= last_submit + ring->idle_timeout) {
++      if ((int64_t)(loop_now - last_submit) >= (int64_t)idle_ticks) {
+          ring->pending_notify = false;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          wait = ring->buffer.cur == vkr_ring_load_tail(ring);
+@@ -323,7 +317,7 @@ vkr_ring_thread(void *arg)
+          if (!ring->started)
+             break;
+ 
+-         last_submit = vkr_ring_now();
++         last_submit = venus_tick();
+          relax_iter = 0;
+       }
+ 
+@@ -375,7 +369,8 @@ vkr_ring_thread(void *arg)
+             ret = -EINVAL;
+             break;
+          }
+-         venus_span_add(&metrics.batch, venus_tick() - picked);
++         const uint64_t batch_end = venus_tick();
++         venus_span_add(&metrics.batch, batch_end - picked);
+          metrics.bytes += cmd_size;
+          if (cmd_size > metrics.max_bytes)
+             metrics.max_bytes = cmd_size;
+@@ -384,7 +379,7 @@ vkr_ring_thread(void *arg)
+          if (metrics.command_count > metrics.max_commands)
+             metrics.max_commands = metrics.command_count;
+ 
+-         last_submit = vkr_ring_now();
++         last_submit = batch_end;
+          relax_iter = 0;
+       } else {
+          /* Get the active wait_ring seqno first to ensure ordering. */
+@@ -406,14 +401,14 @@ vkr_ring_thread(void *arg)
+          vkr_ring_relax(&relax_iter);
+       }
+       const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
+-      if (now >= metrics.start_ns + VENUS_INTERVAL_NS) {
++      if (now >= metrics.start_tick + flush_ticks) {
+          if (lanes.queue) vkr_lanes_report(&lanes);
+-         venus_metrics_flush(&metrics, now, false);
++         venus_metrics_flush(&metrics, venus_mono_ns(), false);
+       }
+    }
+ 
+    if (lanes.queue) vkr_lanes_stop(&lanes);
+-   venus_metrics_flush(&metrics, vkr_ring_now(), true);
++   venus_metrics_flush(&metrics, venus_mono_ns(), true);
+    if (ret < 0) {
+       virgl_error("vkr: ring stopped fatal ctx=%u ring=%" PRIx64 " cursor=%u tail=%u",
+                   ctx->ctx_id, ring->id, ring->buffer.cur, vkr_ring_load_tail(ring));

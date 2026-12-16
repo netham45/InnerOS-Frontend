@@ -16,6 +16,8 @@ const struct ps5wl_session_ops *ps5wl_session_ops_default(void);
 /* The startup worker publishes attach/BIND before the event-loop thread
  * reads the core's printk ring; only spawn journalctl after BOOT returns. */
 bool ps5wl_session_log_ready(void);
+/* The caller forwards the core's `pf core hb` lines itself; the PF follower skips them. */
+void ps5wl_session_core_hb_direct(void);
 void ps5wl_session_log_booted(void);
 void ps5wl_session_log_poll(void);
 /* The Wayland timer only queues one diagnostic tick. Core console reads,

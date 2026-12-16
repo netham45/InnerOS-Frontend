@@ -500,6 +500,19 @@ void ps5pf_set_hb_poll(void (*poll)(void))
     atomic_store_explicit(&hb_poll, poll, memory_order_release);
 }
 
+void ps5pf_fe_counters(struct ps5pf_fe_counters *out)
+{
+    out->gpud_head = atomic_load_explicit(&streams[PF_GPUD].head, memory_order_relaxed);
+    out->gpud_tail = atomic_load_explicit(&streams[PF_GPUD].tail, memory_order_relaxed);
+    out->comp_head = atomic_load_explicit(&streams[PF_COMP].head, memory_order_relaxed);
+    out->comp_tail = atomic_load_explicit(&streams[PF_COMP].tail, memory_order_relaxed);
+    out->agc = atomic_load_explicit(&hb_agc, memory_order_relaxed);
+    out->kick = atomic_load_explicit(&hb_kick, memory_order_relaxed);
+    out->windows = tick() / PS5PF_PERIOD_TSC;
+    out->writers = (unsigned)atomic_load_explicit(&active_writers, memory_order_relaxed);
+    out->sources_enabled = atomic_load_explicit(&sources, memory_order_relaxed) | atomic_load_explicit(&enabled, memory_order_relaxed) << 4;
+}
+
 static void *worker(void *unused)
 {
     (void)unused;

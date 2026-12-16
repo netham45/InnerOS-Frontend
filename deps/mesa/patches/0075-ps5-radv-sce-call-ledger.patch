@@ -1,0 +1,282 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: ledger of the console memory calls (SC1)
+
+Counts, times (histogram and maximum), fails and tracks in flight every
+sceKernelMapDirectMemory, AllocateDirectMemory, ReserveVirtualRange, Munmap,
+ReleaseDirectMemory, Mprotect and AvailableDirectMemorySize call of the
+platform and PRT code, plus the zero+flush of fresh buffers, below the 20 ms
+slow-call log threshold. Exported as ps5wl_radv_sce_state(); diagnostics only.
+---
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+@@ -0,0 +1,85 @@
++/*
++ * Copyright © 2026 Mihawk
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_PS5_METRICS_H
++#define RADV_PS5_METRICS_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <time.h>
++
++/* Diagnostic counters of the PS5 winsys (PR1 prt, SC1 sce ledger, RV1 object lifecycle, GQ1 GPU queue). Every counter is a cumulative,
++ * relaxed atomic that nothing reads on a hot path; the compositor's beacon reads them through the ps5wl_radv_*_state() exports
++ * (radv_ps5_winsys.h) once a second. The definitions live in radv_ps5_winsys.c, so the host model links too. */
++
++static inline uint64_t
++ps5m_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
++}
++
++#define ps5m_add(p, v) ((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
++#define ps5m_load(p) __atomic_load_n((p), __ATOMIC_RELAXED)
++#define ps5m_store(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
++
++static inline void
++ps5m_max(uint64_t *p, uint64_t v)
++{
++   uint64_t seen = __atomic_load_n(p, __ATOMIC_RELAXED);
++   while (v > seen && !__atomic_compare_exchange_n(p, &seen, v, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++      ;
++}
++
++/* SC1: the console's memory calls. hist counts calls by duration: <100 us, <1 ms, <20 ms, >=20 ms (the radv_ps5_slow_call threshold). */
++enum ps5m_sce_call {
++   PS5M_SCE_MAP,
++   PS5M_SCE_ALLOC,
++   PS5M_SCE_RESERVE,
++   PS5M_SCE_MUNMAP,
++   PS5M_SCE_RELEASE,
++   PS5M_SCE_MPROTECT,
++   PS5M_SCE_AVAIL,
++   PS5M_SCE_ZEROFLUSH, /* not an sce call: the memset and cache flush of a fresh GTT buffer */
++   PS5M_SCE_COUNT,
++};
++
++struct ps5m_sce_stat {
++   uint64_t n, fail, us_sum, us_max;
++   uint64_t hist[4];
++   /* Calls inside right now, and when the count last left zero (an upper bound of the oldest one's start). */
++   int32_t infl;
++   uint32_t pad;
++   uint64_t infl_since_ns;
++};
++extern struct ps5m_sce_stat ps5m_sce[PS5M_SCE_COUNT];
++
++static inline uint64_t
++ps5m_sce_begin(enum ps5m_sce_call id)
++{
++   struct ps5m_sce_stat *const s = &ps5m_sce[id];
++   const uint64_t t0 = ps5m_now_ns();
++   if (__atomic_fetch_add(&s->infl, 1, __ATOMIC_RELAXED) == 0)
++      ps5m_store(&s->infl_since_ns, t0);
++   return t0;
++}
++
++static inline void
++ps5m_sce_end(enum ps5m_sce_call id, uint64_t t0, int32_t rc)
++{
++   struct ps5m_sce_stat *const s = &ps5m_sce[id];
++   const uint64_t us = (ps5m_now_ns() - t0) / 1000;
++   __atomic_fetch_sub(&s->infl, 1, __ATOMIC_RELAXED);
++   ps5m_add(&s->n, 1);
++   if (rc)
++      ps5m_add(&s->fail, 1);
++   ps5m_add(&s->us_sum, us);
++   ps5m_max(&s->us_max, us);
++   ps5m_add(&s->hist[us < 100 ? 0 : us < 1000 ? 1 : us < 20000 ? 2 : 3], 1);
++}
++
++#endif /* RADV_PS5_METRICS_H */
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_sce_wrap.h src/amd/vulkan/winsys/ps5/radv_ps5_sce_wrap.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sce_wrap.h
+@@ -0,0 +1,27 @@
++/*
++ * Copyright © 2026 Mihawk
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_PS5_SCE_WRAP_H
++#define RADV_PS5_SCE_WRAP_H
++
++/* SC1: counts, times and fails every call of the console's memory functions that follows this include, into ps5m_sce
++ * (radv_ps5_metrics.h). Include it after ps5_sce.h and nowhere else: the macros rewrite the call sites, and a declaration
++ * after them would be rewritten too. A failure is any nonzero result. */
++
++#include "radv_ps5_metrics.h"
++
++#define PS5M_SCE(id, call) \
++   ({ const uint64_t ps5m_t0_ = ps5m_sce_begin(id); const int32_t ps5m_rc_ = (call); ps5m_sce_end(id, ps5m_t0_, ps5m_rc_); ps5m_rc_; })
++
++#define sceKernelMapDirectMemory(...) PS5M_SCE(PS5M_SCE_MAP, sceKernelMapDirectMemory(__VA_ARGS__))
++#define sceKernelAllocateDirectMemory(...) PS5M_SCE(PS5M_SCE_ALLOC, sceKernelAllocateDirectMemory(__VA_ARGS__))
++#define sceKernelReserveVirtualRange(...) PS5M_SCE(PS5M_SCE_RESERVE, sceKernelReserveVirtualRange(__VA_ARGS__))
++#define sceKernelMunmap(...) PS5M_SCE(PS5M_SCE_MUNMAP, sceKernelMunmap(__VA_ARGS__))
++#define sceKernelReleaseDirectMemory(...) PS5M_SCE(PS5M_SCE_RELEASE, sceKernelReleaseDirectMemory(__VA_ARGS__))
++#define sceKernelMprotect(...) PS5M_SCE(PS5M_SCE_MPROTECT, sceKernelMprotect(__VA_ARGS__))
++#define sceKernelAvailableDirectMemorySize(...) PS5M_SCE(PS5M_SCE_AVAIL, sceKernelAvailableDirectMemorySize(__VA_ARGS__))
++
++#endif /* RADV_PS5_SCE_WRAP_H */
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -10,6 +10,7 @@
+ #include "radv_ps5_platform.h"
+ #include "ps5_balloon_heap.h"
+ #include "radv_ps5_winsys_public.h"
++#include "radv_ps5_metrics.h"
+ 
+ #include "c11/threads.h"
+ #include "util/simple_mtx.h"
+@@ -271,6 +272,13 @@
+ /* The direct memory behind a VkDeviceMemory (physical address, byte size): 0, or -1 when it has none. Exported (vulkan_ps5.sym). */
+ __attribute__((visibility("default"))) int ps5wl_radv_memory_direct(VkDeviceMemory handle, uint64_t *physical, uint64_t *size);
+ 
++/* Metrics for the compositor's beacon, read through dlsym (all exported in vulkan_ps5.sym). Each writes at most size bytes
++ * (NUL-terminated) of "<name> key=value ..." text, without the "fe: " prefix the beacon adds, one line per '\n'; returns the number of
++ * lines (0 and an empty string when size is 0). Counters are cumulative; no call takes a lock the GPU or the submit path holds. */
++/* SC1: one line per memory call that moved since the previous call of this function:
++ * "sce call=map|alloc|reserve|munmap|release|mprotect|avail|zeroflush n= fail= us_sum= us_max= hist=lt100us/lt1ms/lt20ms/ge20ms infl=n[@age_ms]". */
++__attribute__((visibility("default"))) int ps5wl_radv_sce_state(char *out, size_t size);
++
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+ void radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws);
+ 
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -15,6 +15,8 @@
+ #include <dlfcn.h>
+ #endif
+ #include <stdio.h>
++#include <stdarg.h>
++#include <inttypes.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -955,6 +957,56 @@
+    return count;
+ }
+ 
++/* ------------------------------------------------------------------ metrics (PR1, SC1, RV1, GQ1) */
++
++struct ps5m_sce_stat ps5m_sce[PS5M_SCE_COUNT];
++
++static size_t PRINTFLIKE(4, 5)
++ps5m_append(char *out, size_t size, size_t used, const char *format, ...)
++{
++   if (used + 1 >= size)
++      return used;
++   va_list args;
++   va_start(args, format);
++   const int n = vsnprintf(out + used, size - used, format, args);
++   va_end(args);
++   return n > 0 ? MIN2(size - 1, used + (size_t)n) : used;
++}
++
++__attribute__((visibility("default"))) int
++ps5wl_radv_sce_state(char *out, size_t size)
++{
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++   static uint64_t reported[PS5M_SCE_COUNT];
++   static const char *const names[PS5M_SCE_COUNT] = {"map", "alloc", "reserve", "munmap", "release", "mprotect", "avail", "zeroflush"};
++   if (!size)
++      return 0;
++   out[0] = 0;
++   size_t used = 0;
++   int lines = 0;
++   const uint64_t now = ps5m_now_ns();
++   simple_mtx_lock(&lock);
++   for (unsigned i = 0; i < PS5M_SCE_COUNT; i++) {
++      const struct ps5m_sce_stat *const s = &ps5m_sce[i];
++      const uint64_t n = ps5m_load(&s->n);
++      const int32_t infl = ps5m_load(&s->infl);
++      if (n == reported[i] && infl <= 0)
++         continue;
++      reported[i] = n;
++      char inflight[32] = "0";
++      if (infl > 0)
++         snprintf(inflight, sizeof(inflight), "%d@%" PRIu64, infl, (now - ps5m_load(&s->infl_since_ns)) / UINT64_C(1000000));
++      used = ps5m_append(out, size, used, "%ssce call=%s n=%" PRIu64 " fail=%" PRIu64 " us_sum=%" PRIu64 " us_max=%" PRIu64
++                         " hist=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 " infl=%s",
++                         lines ? "\n" : "", names[i], n, ps5m_load(&s->fail), ps5m_load(&s->us_sum), ps5m_load(&s->us_max),
++                         ps5m_load(&s->hist[0]), ps5m_load(&s->hist[1]), ps5m_load(&s->hist[2]), ps5m_load(&s->hist[3]), inflight);
++      lines++;
++   }
++   simple_mtx_unlock(&lock);
++   return lines;
++}
++
++
+ static int
+ radv_ps5_winsys_get_fd(struct radeon_winsys *rws)
+ {
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_platform.c src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -40,6 +40,7 @@
+ 
+ #if defined(__PROSPERO__)
+ #include "ps5_sce.h"
++#include "radv_ps5_sce_wrap.h"
+ #endif
+ 
+ /* A first-fit allocator over a range of fixed-size granules, one bit each. The
+diff --git src/amd/vulkan/winsys/ps5/radv_ps5_bo.c src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -196,9 +196,10 @@
+     * (dEQP-VK.api.command_buffers.submit_count_equal_zero read a stale 1).
+     * The GPU reads through the CPU's writes only once they are in memory. */
+    if ((flags & RADEON_FLAG_ZERO_VRAM) || (domain & RADEON_DOMAIN_GTT)) {
+-      const uint64_t zero_started = os_time_get_nano();
++      const uint64_t zero_started = ps5m_sce_begin(PS5M_SCE_ZEROFLUSH);
+       memset(bo->memory.cpu, 0, size);
+       radv_ps5_cpu_flush(bo->memory.cpu, size);
++      ps5m_sce_end(PS5M_SCE_ZEROFLUSH, zero_started, 0);
+       radv_ps5_slow_call("zero+flush", size, zero_started);
+    }
+ 
+@@ -672,6 +673,7 @@
+ 
+ #endif
+ 
++
+ void
+ radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws)
+ {
+diff --git src/amd/vulkan/vulkan_ps5.sym src/amd/vulkan/vulkan_ps5.sym
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -9,6 +9,7 @@
+ 		ps5wl_radv_label_device;
+ 		ps5wl_radv_memory_direct;
+ 		ps5wl_radv_memory_by_device;
++		ps5wl_radv_sce_state;
+ 		ps5wl_radv_memory_donated;
+ 		ps5wl_radv_balloon_set_ctl;
+ 		ps5wl_radv_balloon_lent_bytes;
+diff --git src/amd/vulkan/meson.build src/amd/vulkan/meson.build
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -232,6 +232,8 @@
+     'winsys/ps5/radv_ps5_platform.h',
+     'winsys/ps5/ps5_syncfd.c',
+     'winsys/ps5/radv_ps5_sync.c',
++    'winsys/ps5/radv_ps5_metrics.h',
++    'winsys/ps5/radv_ps5_sce_wrap.h',
+     'winsys/ps5/radv_ps5_winsys.c',
+     'winsys/ps5/radv_ps5_winsys.h',
+     'winsys/ps5/radv_ps5_winsys_public.h',
