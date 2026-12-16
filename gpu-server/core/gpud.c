@@ -876,7 +876,9 @@ static long long flexible_available(void)
 #endif
 }
 
-#define VENUS_LINEAR_FLEX_FLOOR (UINT64_C(192) << 20)
+/* Flexible memory left untouched by exportable images. Game start leaves ~100 MB free for minutes while five 32 MiB 4K images are live;
+ * a 192 MiB floor refused the sixth (169 MB free, errno 12) though the kernel had room. 64 MiB covers allocator and stack growth. */
+#define VENUS_LINEAR_FLEX_FLOOR (UINT64_C(64) << 20)
 #define VENUS_LINEAR_MAX_LIVE (UINT64_C(320) << 20)
 #define VENUS_LINEAR_GRANULE (UINT64_C(2) << 20)
 static pthread_mutex_t linear_lock = PTHREAD_MUTEX_INITIALIZER;

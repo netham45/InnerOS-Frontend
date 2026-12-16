@@ -1173,7 +1173,7 @@ same SHM backing. Either route removes X11 full-frame socket uploads;
 VirGL still uploads from the existing SHM mapping to its native texture.
 
 The console admits at most 320 MiB of live export mappings and preserves a
-192 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
+64 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
 the mapping until the last producer or consumer reference releases it.
 `gpud venus linear shared_live=… pending=… refused=…` reports total charged
 bytes, in-flight allocation bytes (included in `shared_live`), and
