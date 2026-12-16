@@ -65,6 +65,60 @@ set_pgm(uint32_t *at, uint64_t va)
    return at;
 }
 
+static uint32_t *
+set_gfx_pgm(uint32_t *at, uint32_t reg, uint64_t va)
+{
+   *at++ = PKT3(0x76, 2);
+   *at++ = reg;
+   *at++ = (uint32_t)(va >> 8);
+   *at++ = (uint32_t)(va >> 40);
+   return at;
+}
+
+static uint32_t *
+draw_index_2(uint32_t *at, uint32_t index_count)
+{
+   *at++ = PKT3(0x27, 4);
+   *at++ = 0;
+   *at++ = 0;
+   *at++ = 0;
+   *at++ = index_count;
+   *at++ = 2;
+   return at;
+}
+
+static uint32_t *
+wait_equal(uint32_t *at, const uint32_t *slot, uint32_t ref)
+{
+   *at++ = PKT3(0x3c, 5);
+   *at++ = 3 | (1 << 4);
+   *at++ = (uint32_t)(uintptr_t)slot;
+   *at++ = (uint32_t)((uint64_t)(uintptr_t)slot >> 32);
+   *at++ = ref;
+   *at++ = 0xffffffffu;
+   *at++ = 10;
+   return at;
+}
+
+static uint32_t *probe_slot;
+static uint32_t probe_value;
+
+static void
+probe_sleep(void *user, uint32_t us)
+{
+   (void)user;
+   CHECK(us == RADV_PS5_STALL_PROBE_US);
+   if (probe_slot)
+      *probe_slot = probe_value; /* the GPU moves while the dump sleeps */
+}
+
+static uint64_t
+probe_progress(void *user)
+{
+   (void)user;
+   return 7;
+}
+
 int
 main(void)
 {
@@ -210,6 +264,82 @@ main(void)
    CHECK(!has("stall pkt i=2007 "));
    CHECK(count_prefix("radv/ps5: stall wait off=") == 0);
    CHECK(has("stall pkt i=2008 "));
+
+   /* Flush-fence groups and the gap. Slot A has completed its group (references 1..2), slot B is inside its group (10..12, at 10) and slot C has not
+    * reached its first reference (5, at 4): the CP is between B's waits 10 and 11, and only what is drawn there counts. */
+   {
+      uint32_t *const slot_a = (uint32_t *)(known + 3072);
+      uint32_t *const slot_b = (uint32_t *)(known + 3136);
+      uint32_t *const slot_c = (uint32_t *)(known + 3200);
+      *slot_a = 2;
+      *slot_b = 10;
+      *slot_c = 4;
+      static uint32_t stream[512];
+      at = stream;
+      at = set_gfx_pgm(at, 0x008, 0x10000);
+      at = set_gfx_pgm(at, 0x048, 0x20000);
+      at = draw_index_2(at, 100); /* before the gap: not counted */
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      const uint32_t lo = (uint32_t)(at - stream);
+      at = wait_equal(at, slot_b, 10);
+      at = draw_index_2(at, 300);
+      at = set_gfx_pgm(at, 0x008, 0x30000); /* a second pixel shader for the next draw */
+      at = draw_index_2(at, 500);
+      at = set_pgm(at, 0x5000);
+      *at++ = PKT3(0x15, 3); /* DISPATCH_DIRECT */
+      *at++ = 4;
+      *at++ = 5;
+      *at++ = 6;
+      *at++ = 1;
+      const uint32_t hi = (uint32_t)(at - stream);
+      at = wait_equal(at, slot_b, 11);
+      at = wait_equal(at, slot_b, 12);
+      at = wait_equal(at, slot_c, 5);
+      const uint32_t stream_count = (uint32_t)(at - stream);
+
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent};
+      radv_ps5_stall_dump(&env, stream, stream_count);
+      CHECK(line_count == env.lines && env.lines <= RADV_PS5_STALL_MAX_LINES);
+      char groups_line[192];
+      snprintf(groups_line, sizeof(groups_line), "stall groups total=3 done=1 open=1 not_reached=1 unreadable=0 first_open=1 gap_lo=%u gap_hi=%u", lo, hi);
+      CHECK(has(groups_line));
+      CHECK(has("stall group #0 ") && has("state=done") && has("state=open") && has("state=not_reached"));
+      CHECK(has("stall gap lo=") && has(" draws=2 dispatches=1 ") && has(" pipes=2 pipe_overflow=0 tess_draws=0 gs_draws=0 max_count=500 sum_count=800 compute_shaders=1"));
+      CHECK(count_prefix("radv/ps5: stall gap pipe #") == 2);
+      CHECK(has("stall gap pipe #0 n=1 ") && has("ps=0x10000 vs=0x20000") && has("ps=0x30000 vs=0x20000"));
+      CHECK(has("stall gap cs #0 n=1 va=0x5000 max_grid=4x5x6"));
+      CHECK(count_prefix("radv/ps5: stall gap first i=") == 3 && count_prefix("radv/ps5: stall gap last i=") == 3);
+      CHECK(has("stall gap first i=0 off=") && has("name=DRAW_INDEX_2") && has("name=DISPATCH_DIRECT"));
+      /* The lead-in ends at the gap's end, not at the first == wait that fails. */
+      snprintf(want, sizeof(want), "stall before first unsatisfied wait (off=%u)", hi);
+      CHECK(has(want));
+      CHECK(count_prefix("radv/ps5: stall progress ") == 0); /* no sleep hook: no probe */
+
+      /* The progress probe: a slot that moves while the dump sleeps is a GPU that is slow, one that does not is stuck. */
+      probe_slot = NULL;
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent, .sleep_us = probe_sleep, .progress = probe_progress};
+      radv_ps5_stall_dump(&env, stream, stream_count);
+      CHECK(has("stall progress dt_us=250000 slots=3 changed=0 completed=7->7 verdict=stuck"));
+      probe_slot = slot_b;
+      probe_value = 11;
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent, .sleep_us = probe_sleep, .progress = probe_progress};
+      radv_ps5_stall_dump(&env, stream, stream_count);
+      CHECK(has("stall progress slot addr=") && has("0x0000000a->0x0000000b"));
+      CHECK(has("stall progress dt_us=250000 slots=3 changed=1 completed=7->7 verdict=progressing"));
+
+      /* The short form: the groups and the probe, no gap walk. Slot B is at 11 now: the gap moved to between its waits 11 and 12. */
+      probe_slot = NULL;
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent, .sleep_us = probe_sleep, .progress = probe_progress};
+      radv_ps5_stall_recheck(&env, stream, stream_count);
+      CHECK(has("stall groups total=3 done=1 open=1 not_reached=1 ") && has("stall progress dt_us=250000 slots=3 changed=0 "));
+      CHECK(count_prefix("radv/ps5: stall gap ") == 0 && count_prefix("radv/ps5: stall pkt") == 0);
+      *slot_b = 10;
+   }
 
    /* Shader-heavy stream: nothing past the cap, and a cap line says so. */
    line_count = 0;

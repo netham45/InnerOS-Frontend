@@ -1,0 +1,778 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: suspend points the system can use: parts of about 64 Kwords with a suspend point between them, a bounded backlog
+
+Read from the kernel (kernel_1060.bin, offsets in deps/mesa/README.md, "PS5 suspend points"): the
+graphics ring belongs to one process at a time (own_gfx_ring, 0x90ce40; others sleep "GCOW" ten
+seconds a try) and is given up only by sceAgcSuspendPoint (ioctl handler 0xc93890 -> 0x90d0c0).
+That call is what "submitDone" is for an AGC process (the 45 s watchdog at 0xa89950 names it by the
+context's generation). It sleeps until the GPU has reached the suspend point before it, writes a
+marker into the ring after all the work submitted so far (0x68df90 -> 0xbf7220), accepts a pending
+suspend request of the process, and gives the ring up. The process that takes the ring over waits
+200 ms for that marker; a suspend of the process (0xc93c30 for AGC, 0x37d0e0 for Gnm, 1401 tries,
+every try counted at gc softc+0x4116c) is accepted at once if no submission is owed a suspend point,
+else by one, and completes when the marker is reached; out of tries it raises a GPU exception
+("No suspendPoint for %dsec", "GFX pipe is busy"). The "Can't suspend pid. submitDone() is not
+called" text belongs to the Gnm routine; an AGC context prints the other two.
+
+The winsys made one AGC submission of a whole vkQueueSubmit (176 to 349 Kwords, thousands of draws,
+for a heavy Shadow of the Tomb Raider frame; 1 Mword at most), had a kick thread make one suspend
+point after it, and let 4,096 submissions (16 MiB of ring) wait behind it. The marker could only sit
+after a whole frame, and what ran behind the newest suspend point had no bound but the ring.
+
+A submission is now cut into AGC submissions of about RADV_PS5_SUSPEND_PART_DW (64 Kwords) where the
+GPU state is the preamble's (command buffer starts and cs_split, which a stream now asks for every
+64 Kwords, not 512 Kwords); each part after the first starts with the preamble again, as the parts
+of a submission past 1 Mword already did. After every part but the last the submission makes a
+suspend point itself (radv_ps5_suspend_point, serialized with the kick thread's: the kernel keeps a
+single "suspend point in progress" flag), so the system can take the ring or suspend the process
+between parts and no more than about two parts wait behind the newest marker; the last part is
+followed by the kick thread's as before. A claim waits for the oldest submission in flight while
+more than RADV_PS5_BACKLOG_MAX_DW (768 Kwords, two of the heaviest frames) of earlier words would still wait (never when nothing
+is in flight). The planner, the issuing order and the backlog rule are in radv_ps5_suspend.h so
+the host test (deps/mesa/tests/radv-suspend-parts.py) runs them against a fake AGC.
+
+Ordering and fences: the parts of a submission are adjacent words of one claim, made in order under
+the submission's AGC ticket; only the last carries the completion packet (marker write) and the
+sequence number is published before the calls, as before. A refused part stops the submission.
+
+The stall dump prints "stall agc parts= issued= sp_age_ms= backlog_words=" (and parts/sp_age_ms in
+the rechecks) so a stall with the CPU side waiting inside a suspend point is told from one with the
+GPU stopped; the stall record carries the part counts. The beacon's gpuq line gains sp=, parts= and
+backlog= counters. The submissions window's suspend_ms counts the suspend points of both callers.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -6,6 +6,7 @@
+ 
+ #include "radv_ps5_winsys.h"
+ #include "radv_ps5_pf.h"
++#include "radv_ps5_suspend.h"
+ 
+ #include <inttypes.h>
+ #include <stdio.h>
+@@ -49,8 +50,9 @@
+  * only where the GPU state is the preamble's -- where a stream starts, and at
+  * a split RADV asked for (cs_split), after which it re-emits its state -- and
+  * every part after the first starts with the preamble again. A stream asks for
+- * a split once it holds this many words past the last one. */
+-#define RADV_PS5_SPLIT_DUE_DW (512u * 1024)
++ * a split once it holds this many words past the last one: the most the
++ * system is willing to wait for between two suspend points (radv_ps5_suspend.h). */
++#define RADV_PS5_SPLIT_DUE_DW RADV_PS5_SUSPEND_PART_DW
+ 
+ static bool
+ radv_ps5_cs_alloc(struct radv_ps5_cs *cs, uint32_t max_dw)
+@@ -753,6 +755,7 @@
+       if (oldest->seq > completed)
+          break;
+       radv_ps5_memory_free(&oldest->dedicated);
++      queue->in_flight_words -= oldest->words;
+       queue->in_flight_first = (queue->in_flight_first + 1) % RADV_PS5_MAX_IN_FLIGHT;
+       queue->in_flight_count--;
+    }
+@@ -785,14 +788,37 @@
+       *retry = true;
+       return NULL;
+    }
++   /* The words waiting behind the last suspend point stay few: the system waits for them when it takes the graphics ring (or suspends
++    * the process), and gives up on the process when they do not run in time. Wait for the oldest submission, then look again. */
++   while (radv_ps5_backlog_must_wait(queue->in_flight_words, count, queue->in_flight_count, RADV_PS5_BACKLOG_MAX_DW)) {
++      const uint64_t oldest = queue->in_flight[queue->in_flight_first].seq;
++      const uint64_t wait_ns = os_time_get_nano();
++#if defined(__PROSPERO__) && PS5WL_PF
++      const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
++      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
++      if (pf.t0)
++         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, oldest, 3);
++#else
++      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
++#endif
++      const uint64_t waited_us = (os_time_get_nano() - wait_ns) / 1000;
++      ps5m_add(&ps5m_gq.backlog_waits, 1);
++      ps5m_add(&ps5m_gq.backlog_us_sum, waited_us);
++      ps5m_max(&ps5m_gq.backlog_us_max, waited_us);
++      if (!done)
++         return NULL;
++      *retry = true;
++      return NULL;
++   }
+    struct radv_ps5_in_flight *const claim =
+       &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+-   *claim = (struct radv_ps5_in_flight){.seq = seq, .dedicated = {.physical = -1}};
++   *claim = (struct radv_ps5_in_flight){.seq = seq, .words = count, .dedicated = {.physical = -1}};
+ 
+    if (count > RADV_PS5_RING_WORDS / 2) {
+       if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, &claim->dedicated))
+          return NULL;
+       queue->in_flight_count++;
++      queue->in_flight_words += count;
+       return (uint32_t *)claim->dedicated.cpu;
+    }
+ 
+@@ -828,8 +854,9 @@
+     * record; rebuild it in place at the end of the list. */
+    struct radv_ps5_in_flight *const slot =
+       &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+-   *slot = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end, .dedicated = {.physical = -1}};
++   *slot = (struct radv_ps5_in_flight){.seq = seq, .start = start, .end = end, .words = count, .dedicated = {.physical = -1}};
+    queue->in_flight_count++;
++   queue->in_flight_words += count;
+    queue->ring_head = end;
+    return (uint32_t *)queue->ring.cpu + start;
+ }
+@@ -954,6 +981,64 @@
+    radv_ps5_submit_window.window_start = now;
+ }
+ 
++/* What the AGC calls of one submission need (radv_ps5_issue_parts). */
++struct radv_ps5_issue {
++   uint32_t *words;
++   uint64_t seq;
++   volatile uint32_t *marker;
++#if defined(__PROSPERO__) && PS5WL_PF
++   const struct radv_ps5_pf_span *pf;
++   uint64_t pf_id;
++#endif
++#ifdef __PROSPERO__
++   struct radv_ps5_stall_record *stall;
++#endif
++};
++
++static int
++radv_ps5_issue_submit(void *user, unsigned part, unsigned parts, uint32_t start, uint32_t end)
++{
++   const struct radv_ps5_issue *const issue = user;
++   /* The last part is followed by the kick thread's suspend point and carries the marker's host-model write; the others are
++    * followed by the one radv_ps5_issue_suspend_point makes. */
++   const bool last = part + 1 == parts;
++   int result;
++#if defined(__PROSPERO__) && PS5WL_PF
++   if (issue->pf->t0)
++      result = radv_ps5_pf_submit_part(issue->words + start, end - start, issue->pf, issue->pf_id, part, last);
++   else
++#endif
++      result = last ? radv_ps5_submit(issue->words + start, end - start, issue->marker, (uint32_t)issue->seq)
++                    : radv_ps5_submit_part(issue->words + start, end - start);
++#ifdef __PROSPERO__
++   if (result == 0)
++      __atomic_store_n(&issue->stall->parts_issued, part + 1, __ATOMIC_RELAXED);
++#endif
++   return result;
++}
++
++static void
++radv_ps5_issue_suspend_point(void *user, unsigned part)
++{
++   (void)user;
++   (void)part;
++   static bool warned;
++   const uint64_t started = os_time_get_nano();
++   const int result = radv_ps5_suspend_point();
++   ps5m_add(&ps5m_gq.sp_n, 1);
++   ps5m_max(&ps5m_gq.sp_us_max, (os_time_get_nano() - started) / 1000);
++   if (result != 0) {
++      ps5m_add(&ps5m_gq.sp_fail, 1);
++      if (!__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
++         fprintf(stderr, "radv/ps5: sceAgcSuspendPoint between parts failed: 0x%08x\n", (unsigned)result);
++   }
++}
++
++static const struct radv_ps5_agc_ops radv_ps5_issue_ops = {
++   .submit = radv_ps5_issue_submit,
++   .suspend_point = radv_ps5_issue_suspend_point,
++};
++
+ static VkResult
+ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
+                    const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
+@@ -1097,41 +1182,30 @@
+       }
+    }
+ 
+-   /* Plan: which unit starts each AGC submission, and the words in all. */
++   /* Plan: which unit starts each AGC submission, and the words in all. An AGC submission ends where the system can suspend the
++    * process and take the graphics ring (radv_ps5_suspend.h): after about RADV_PS5_SUSPEND_PART_DW words. */
+    const unsigned unit_count = util_dynarray_num_elements(units, struct radv_ps5_unit);
+    const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS;
+-   uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
+-   uint32_t fill = preamble_words;
+-   bool too_large = false;
+-#if defined(__PROSPERO__) && PS5WL_PF
+-   unsigned pf_parts = 1;
+-   uint32_t pf_largest = 0;
+-#endif
++   struct radv_ps5_part_plan plan;
++   radv_ps5_part_plan_init(&plan, preamble_words, RADV_PS5_COMPLETION_WORDS, room, RADV_PS5_SUSPEND_PART_DW);
++   unsigned oversize_units = 0;
+    for (unsigned u = 0; u < unit_count; u++) {
+       struct radv_ps5_unit *const unit = util_dynarray_element(units, struct radv_ps5_unit, u);
+-      if (preamble_words + unit->words > room)
+-         too_large = true;
+-      if (fill > preamble_words && fill + unit->words > room) {
+-         unit->starts_part = true;
++      oversize_units += preamble_words + unit->words > RADV_PS5_SUSPEND_PART_DW;
++      unit->starts_part = radv_ps5_part_plan_add(&plan, unit->words);
++   }
++   uint32_t count = plan.count;
++   const bool too_large = plan.too_large;
+ #if defined(__PROSPERO__) && PS5WL_PF
+-         if (pf.t0) {
+-            pf_largest = MAX2(pf_largest, fill);
+-            pf_parts++;
+-         }
++   const unsigned pf_parts = plan.parts;
+ #endif
+-         count += preamble_words;
+-         fill = preamble_words;
+-      }
+-      fill += unit->words;
+-      count += unit->words;
+-   }
+ 
+    const uint64_t seq = queue->submitted_seq + 1;
+ #if defined(__PROSPERO__) && PS5WL_PF
+    const uint32_t pf_payload = count;
+    uint64_t pf_first = 0;
+    const bool pf_gpu = pf.t0 && !too_large && pf_parts <= RADV_PS5_PF_SLOTS &&
+-                       MAX2(pf_largest, fill) <= room - RADV_PS5_PF_WORDS &&
++                       MAX2(plan.largest, plan.fill) <= room - RADV_PS5_PF_WORDS &&
+                        (pf_first = atomic_load_explicit(&pf_head, memory_order_relaxed)) + pf_parts -
+                        atomic_load_explicit(&pf_tail, memory_order_acquire) <= RADV_PS5_PF_SLOTS;
+    if (pf_gpu)
+@@ -1225,15 +1299,22 @@
+    __atomic_store_n(&stall->sparse_seen, __atomic_load_n(&ctx->ws->sparse_seen, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&stall->words, (const uint32_t *)words, __ATOMIC_RELAXED);
+    __atomic_store_n(&stall->count, count, __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->parts, plan.parts, __ATOMIC_RELAXED);
++   __atomic_store_n(&stall->parts_issued, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&stall->published_seq, seq, __ATOMIC_RELEASE);
+ #endif
+    p_atomic_set(&queue->submitted_seq, seq);
+    const unsigned parts = util_dynarray_num_elements(starts, uint32_t);
++   if (parts > 1) {
++      ps5m_add(&ps5m_gq.split_n, 1);
++      ps5m_add(&ps5m_gq.parts_n, parts);
++   }
++   ps5m_add(&ps5m_gq.oversize_n, oversize_units);
+    /* The scratch array is the next submission's once the lock is dropped: the
+     * part offsets of an ordinary submission are copied out. A submission of
+     * more parts than that (a stream of many MiB) keeps the lock through its
+     * AGC calls, still in the AGC order. */
+-   uint32_t local_starts[8];
++   uint32_t local_starts[32];
+    const bool keep_lock = parts > ARRAY_SIZE(local_starts);
+    const uint32_t *part_starts = util_dynarray_begin(starts);
+    if (!keep_lock) {
+@@ -1258,18 +1339,22 @@
+    if (!keep_lock)
+       simple_mtx_unlock(&queue->submit_lock);
+    radv_ps5_queue_agc_begin(queue, ticket);
+-   int submitted = 0;
+-   for (unsigned i = 0; i < parts && submitted == 0; i++) {
+-      const uint32_t start = part_starts[i];
+-      const uint32_t end = i + 1 < parts ? part_starts[i + 1] : count;
+-
++   /* The AGC calls, part by part: a suspend point after each part but the last, so the system can suspend the process and take the
++    * graphics ring between them (radv_ps5_suspend.h); the kick thread makes the one after the last. */
++   struct radv_ps5_issue issue = {
++      .words = words,
++      .seq = seq,
++      .marker = queue->marker,
+ #if defined(__PROSPERO__) && PS5WL_PF
+-      if (pf.t0)
+-         submitted = radv_ps5_pf_submit_part(words + start, end - start, &pf, pf_id, i);
+-      else
++      .pf = &pf,
++      .pf_id = pf_id,
+ #endif
+-         submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
+-   }
++#ifdef __PROSPERO__
++      .stall = stall,
++#endif
++   };
++   unsigned issued = 0;
++   const int submitted = radv_ps5_issue_parts(&radv_ps5_issue_ops, &issue, part_starts, parts, count, &issued);
+    radv_ps5_queue_agc_end(queue, ticket);
+    if (keep_lock)
+       simple_mtx_unlock(&queue->submit_lock);
+@@ -1283,7 +1368,7 @@
+    }
+ #endif
+    if (submitted != 0) {
+-      fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
++      fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x part=%u/%u\n", (unsigned)submitted, issued + 1, parts);
+       return VK_ERROR_DEVICE_LOST;
+    }
+    ctx->queue_used[submit->ip_type][submit->queue_index] = true;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+@@ -100,6 +100,9 @@
+    uint64_t agc_n, agc_fail, agc_rc, agc_us_max; /* sceAgcDriverSubmitDcb: calls, nonzero results, last nonzero result, slowest */
+    uint64_t kick_n, kick_coalesced, kick_us_max; /* sceAgcSuspendPoint made by the kick thread, submissions that shared one, slowest */
+    uint64_t occ[5]; /* GPU queue depth (submitted - completed) at each ps5wl_radv_queue_state call: 0, 1-3, 4-15, 16-255, 256+ */
++   uint64_t sp_n, sp_fail, sp_us_max;         /* suspend points made between the parts of a submission, nonzero results, slowest (it sleeps until the one before it is reached) */
++   uint64_t split_n, parts_n, oversize_n;     /* submissions of more than one AGC submission, AGC submissions they made in all, units too large for RADV_PS5_SUSPEND_PART_DW */
++   uint64_t backlog_waits, backlog_us_sum, backlog_us_max; /* claims that waited for the GPU to bring the words behind the last suspend point under RADV_PS5_BACKLOG_MAX_DW */
+ };
+ extern struct ps5m_gq_stat ps5m_gq;
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_pf.h
+@@ -44,8 +44,9 @@
+ struct radv_ps5_pf_span radv_ps5_pf_begin(uint64_t tsc, uint64_t now, bool comp);
+ bool radv_ps5_pf_is_comp(const struct radv_device *device);
+ void radv_ps5_pf_init_queue(struct radv_ps5_queue *queue);
++/* kick: the kick thread's suspend point follows (the last part of a submission); else the caller makes the suspend point. */
+ int radv_ps5_pf_submit_part(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *span,
+-                            uint64_t id, unsigned part);
++                            uint64_t id, unsigned part, bool kick);
+ 
+ static inline void
+ radv_ps5_pf_emit(struct radv_ps5_pf_span span, uint32_t kind, uint64_t t0, uint64_t t1,
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1441,11 +1441,42 @@
+  * thread's. */
+ static uint64_t radv_ps5_submit_ns[3];
+ 
++/* sceAgcSuspendPoint, one call at a time: the kernel keeps a single "a suspend point is in progress" flag for the process
++ * (0x37f240/0x37f280 around the ioctl), which a second call would clear under the first. The call sleeps until the GPU has
++ * reached the suspend point before it, so the lock is held that long; radv_ps5_suspend_point_age_ns says how long. */
++static simple_mtx_t radv_ps5_sp_lock = SIMPLE_MTX_INITIALIZER;
++static uint64_t radv_ps5_sp_since_ns;
++
++int
++radv_ps5_suspend_point(void)
++{
++   simple_mtx_lock(&radv_ps5_sp_lock);
++   const uint64_t started = os_time_get_nano();
++   __atomic_store_n(&radv_ps5_sp_since_ns, started, __ATOMIC_RELAXED);
++   const int32_t result = sceAgcSuspendPoint();
++   __atomic_store_n(&radv_ps5_sp_since_ns, 0, __ATOMIC_RELAXED);
++   p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
++   simple_mtx_unlock(&radv_ps5_sp_lock);
++   return result;
++}
++
++uint64_t
++radv_ps5_suspend_point_age_ns(void)
++{
++   const uint64_t since = __atomic_load_n(&radv_ps5_sp_since_ns, __ATOMIC_RELAXED);
++   const uint64_t now = os_time_get_nano();
++   return since && now > since ? now - since : 0;
++}
++
+ /* Without a suspend point after it the console starts a submission up to a
+  * refresh late (PS5_Vulkan R68), and the suspend point took about 0.3 ms a
+  * submission of the submitting thread (RPCS3's renderer: 2,000 of them in
+  * 10 s). A thread of its own makes it instead, as soon as a submission is
+- * made; submissions made while it is at one share the next. */
++ * made; submissions made while it is at one share the next. It sleeps in the
++ * kernel until the GPU has reached the suspend point before its own
++ * (radv_ps5_suspend.h), which the submitting thread does not have to. The
++ * suspend points between the parts of one submission are made by the submission
++ * itself (radv_ps5_cs.c), through the same radv_ps5_suspend_point. */
+ static mtx_t radv_ps5_kick_lock;
+ static cnd_t radv_ps5_kick_wanted;
+ static bool radv_ps5_kick_pending;
+@@ -1482,9 +1513,8 @@
+ #endif
+       mtx_unlock(&radv_ps5_kick_lock);
+       const uint64_t started = os_time_get_nano();
+-      const int32_t result = sceAgcSuspendPoint();
++      const int32_t result = radv_ps5_suspend_point();
+       const uint64_t stopped = os_time_get_nano();
+-      p_atomic_add(&radv_ps5_submit_ns[2], stopped - started);
+       ps5m_add(&ps5m_gq.kick_n, 1);
+       ps5m_max(&ps5m_gq.kick_us_max, (stopped - started) / 1000);
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -1517,17 +1547,17 @@
+       thrd_detach(thread);
+ }
+ 
++/* kick: ask the kick thread for the suspend point that follows the submission; a part that is not the last of a submission is followed
++ * by one its caller makes (radv_ps5_suspend_point). */
+ #if defined(__PROSPERO__) && PS5WL_PF
+ static int
+ radv_ps5_submit_words(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *pf,
+-                      uint64_t id, unsigned part)
++                      uint64_t id, unsigned part, bool kick)
+ {
+ #else
+-int
+-radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
++static int
++radv_ps5_submit_words(uint32_t *words, uint32_t count, bool kick)
+ {
+-   (void)marker;
+-   (void)marker_value;
+ #endif
+    const uint64_t started = os_time_get_nano();
+    radv_ps5_cpu_flush(words, (size_t)count * sizeof(uint32_t));
+@@ -1557,6 +1587,13 @@
+ #endif
+       return result;
+    }
++   if (!kick) {
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf)
++         radv_ps5_pf_emit(*pf, RADV_AGC, flushed, submitted, id, part, 0);
++#endif
++      return 0;
++   }
+    call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
+    mtx_lock(&radv_ps5_kick_lock);
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -1583,20 +1620,34 @@
+    return 0;
+ }
+ 
+-#if defined(__PROSPERO__) && PS5WL_PF
+ int
+ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
+ {
+    (void)marker;
+    (void)marker_value;
+-   return radv_ps5_submit_words(words, count, NULL, 0, 0);
++#if defined(__PROSPERO__) && PS5WL_PF
++   return radv_ps5_submit_words(words, count, NULL, 0, 0, true);
++#else
++   return radv_ps5_submit_words(words, count, true);
++#endif
+ }
+ 
+ int
+-radv_ps5_pf_submit_part(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *span, uint64_t id, unsigned part)
++radv_ps5_submit_part(uint32_t *words, uint32_t count)
+ {
+-   return radv_ps5_submit_words(words, count, span, id, part);
++#if defined(__PROSPERO__) && PS5WL_PF
++   return radv_ps5_submit_words(words, count, NULL, 0, 0, false);
++#else
++   return radv_ps5_submit_words(words, count, false);
++#endif
+ }
++
++#if defined(__PROSPERO__) && PS5WL_PF
++int
++radv_ps5_pf_submit_part(uint32_t *words, uint32_t count, const struct radv_ps5_pf_span *span, uint64_t id, unsigned part, bool kick)
++{
++   return radv_ps5_submit_words(words, count, span, id, part, kick);
++}
+ #endif
+ 
+ void
+@@ -2008,6 +2059,26 @@
+    return 0;
+ }
+ 
++int
++radv_ps5_submit_part(uint32_t *words, uint32_t count)
++{
++   (void)words;
++   (void)count;
++   return 0;
++}
++
++int
++radv_ps5_suspend_point(void)
++{
++   return 0;
++}
++
++uint64_t
++radv_ps5_suspend_point_age_ns(void)
++{
++   return 0;
++}
++
+ void
+ radv_ps5_submit_times(uint64_t times[3])
+ {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -182,6 +182,20 @@
+  * marker once they have run; the host model writes it at once. */
+ int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value);
+ 
++/* The same, for a part of a submission that is followed by a suspend point the caller makes itself
++ * (radv_ps5_suspend_point): no kick thread suspend point is asked for. */
++int radv_ps5_submit_part(uint32_t *words, uint32_t count);
++
++/* sceAgcSuspendPoint: gives the graphics ring up to whoever waits for it, lets the system suspend
++ * the process, and sleeps until the GPU has reached the suspend point before this one. One at
++ * a time (the kernel keeps one "in progress" flag, 0x37f240); any thread. The host model does
++ * nothing. Returns the system software's result. */
++int radv_ps5_suspend_point(void);
++
++/* How long the suspend point call in progress has been in the kernel, in nanoseconds (it sleeps
++ * until the GPU has reached the one before it); 0 when none is. For the stall dump. */
++uint64_t radv_ps5_suspend_point_age_ns(void);
++
+ /* The nanoseconds radv_ps5_submit spent since the last call, in the cache
+  * flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint (called with the
+  * submit lock held, as radv_ps5_submit is). */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -140,6 +140,11 @@
+    }
+    radv_ps5_stall_emit(&env, "radv/ps5: stall submission seq=%" PRIu64 " words=%p count=%u %s", oldest_seq, (const void *)words, count,
+                        in_ring ? "ring" : "dedicated");
++   /* Where the submission's AGC calls are: a part not yet issued, or a suspend point that does not return (it sleeps until the GPU has
++    * reached the one before it), means the CPU side is waiting for the GPU, not the other way round. backlog is the words in flight. */
++   radv_ps5_stall_emit(&env, "radv/ps5: stall agc parts=%u issued=%u sp_age_ms=%" PRIu64 " backlog_words=%" PRIu64,
++                       __atomic_load_n(&entry->parts, __ATOMIC_RELAXED), __atomic_load_n(&entry->parts_issued, __ATOMIC_RELAXED),
++                       radv_ps5_suspend_point_age_ns() / UINT64_C(1000000), __atomic_load_n(&queue->in_flight_words, __ATOMIC_RELAXED));
+    /* The queue at this moment: the completion marker, then the ring position of the stuck words and the tessellation ring AGC holds (a change of it waits
+     * for the GPU to idle). tsc is the clock of the core's `pf core gc` lines (1.596 GHz), to line the two up. */
+    radv_ps5_stall_emit(&env,
+@@ -190,8 +195,11 @@
+                                     .user = &out,
+                                     .sleep_us = radv_ps5_stall_sleep,
+                                     .progress = radv_ps5_stall_progress_token};
+-   radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64, oldest_seq,
+-                       radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq));
++   radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64
++                       " parts=%u/%u sp_age_ms=%" PRIu64, oldest_seq,
++                       radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq),
++                       __atomic_load_n(&entry->parts_issued, __ATOMIC_RELAXED), __atomic_load_n(&entry->parts, __ATOMIC_RELAXED),
++                       radv_ps5_suspend_point_age_ns() / UINT64_C(1000000));
+    radv_ps5_stall_recheck(&env, words, count);
+ }
+ 
+@@ -1238,12 +1246,17 @@
+    ps5m_add(&ps5m_gq.occ[depth == 0 ? 0 : depth < 4 ? 1 : depth < 16 ? 2 : depth < 256 ? 3 : 4], 1);
+    snprintf(out, size, "gpuq sub=%" PRIu64 " done=%" PRIu64 " infl=%" PRIu64 " oldest_ms=%" PRIu64 " ring_head=%u defer=%u/%" PRIu64
+             " agc=%" PRIu64 "/%" PRIu64 "/0x%" PRIx64 "/%" PRIu64 " kick=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " lost=%d"
+-            " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64,
++            " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
++            " sp=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " parts=%" PRIu64 "/%" PRIu64 "/%" PRIu64
++            " backlog=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+             submitted, completed, depth, oldest_ms, ring_head, defer_count, defer_bytes >> 20,
+             ps5m_load(&ps5m_gq.agc_n), ps5m_load(&ps5m_gq.agc_fail), ps5m_load(&ps5m_gq.agc_rc), ps5m_load(&ps5m_gq.agc_us_max),
+             ps5m_load(&ps5m_gq.kick_n), ps5m_load(&ps5m_gq.kick_coalesced), ps5m_load(&ps5m_gq.kick_us_max), lost,
+             ps5m_load(&ps5m_gq.occ[0]), ps5m_load(&ps5m_gq.occ[1]), ps5m_load(&ps5m_gq.occ[2]), ps5m_load(&ps5m_gq.occ[3]),
+-            ps5m_load(&ps5m_gq.occ[4]));
++            ps5m_load(&ps5m_gq.occ[4]),
++            ps5m_load(&ps5m_gq.sp_n), ps5m_load(&ps5m_gq.sp_fail), ps5m_load(&ps5m_gq.sp_us_max),
++            ps5m_load(&ps5m_gq.split_n), ps5m_load(&ps5m_gq.parts_n), ps5m_load(&ps5m_gq.oversize_n),
++            ps5m_load(&ps5m_gq.backlog_waits), ps5m_load(&ps5m_gq.backlog_us_sum), ps5m_load(&ps5m_gq.backlog_us_max));
+    return 1;
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -25,8 +25,8 @@
+ /* The ring the submissions' words are copied into (a PM4 INDIRECT_BUFFER into
+  * title memory faulted the GPU, PS5_Vulkan B8). A submission's words go to the
+  * GPU as one AGC submission, or several in order when they are too many for
+- * one (radv_ps5_cs.c). The ring is large enough for most; a larger one gets a
+- * buffer of its own. */
++ * one or for the system to wait for (radv_ps5_cs.c, radv_ps5_suspend.h). The
++ * ring is large enough for most; a larger one gets a buffer of its own. */
+ #define RADV_PS5_RING_BYTES (UINT64_C(16) << 20)
+ #define RADV_PS5_RING_WORDS ((uint32_t)(RADV_PS5_RING_BYTES / 4))
+ #define RADV_PS5_MAX_IN_FLIGHT 4096
+@@ -36,6 +36,8 @@
+    /* Words [start, end) of the ring, or a buffer of its own. */
+    uint32_t start;
+    uint32_t end;
++   /* Every word the submission carries (the ring range's size, or the dedicated buffer's). */
++   uint32_t words;
+    struct radv_ps5_memory dedicated;
+ };
+ #ifdef __PROSPERO__
+@@ -48,6 +50,9 @@
+    /* The submission's words in the ring (or its dedicated buffer, which dies when the GPU completes it) and their count. */
+    const uint32_t *words;
+    uint32_t count;
++   /* The AGC submissions the words go to, and how many of them AGC has taken (the rest are waiting for a suspend
++    * point or for the graphics ring). */
++   uint32_t parts, parts_issued;
+ };
+ #endif
+ 
+@@ -64,6 +69,8 @@
+    struct radv_ps5_in_flight in_flight[RADV_PS5_MAX_IN_FLIGHT];
+    uint32_t in_flight_first;
+    uint32_t in_flight_count;
++   /* The words of in_flight, to keep the work waiting behind the last suspend point short (radv_ps5_suspend.h). */
++   uint64_t in_flight_words;
+ #ifdef __PROSPERO__
+    struct radv_ps5_stall_record stall[RADV_PS5_MAX_IN_FLIGHT];
+ #endif
+@@ -315,7 +322,10 @@
+  * defer_wait=waits/us_max/us_sum waiting=n[@age_ms] syncfd=live/oldest_ms" (one line). */
+ __attribute__((visibility("default"))) int ps5wl_radv_obj_state(char *out, size_t size);
+ /* GQ1: "gpuq sub= done= infl= oldest_ms= ring_head= defer=count/MiB agc=n/fail/last_rc/us_max kick=n/coalesced/us_max lost=0|1
+- * occ=d0/d1-3/d4-15/d16-255/d256+" (one line; occ counts this function's calls by queue depth). */
++ * occ=d0/d1-3/d4-15/d16-255/d256+ sp=n/fail/us_max parts=split_submissions/parts/oversize_units backlog=waits/us_sum/us_max" (one line;
++ * occ counts this function's calls by queue depth; sp: the suspend points made between the parts of a submission, parts: submissions
++ * of more than one AGC submission, those AGC submissions, units larger than RADV_PS5_SUSPEND_PART_DW; backlog: claims that waited
++ * for the GPU, RADV_PS5_BACKLOG_MAX_DW). */
+ __attribute__((visibility("default"))) int ps5wl_radv_queue_state(char *out, size_t size);
+ 
+ void radv_ps5_bo_init_functions(struct radv_ps5_winsys *ws);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
+new file mode 100644
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
+@@ -0,0 +1,150 @@
++/*
++ * Copyright © 2026 Mihawk
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_PS5_SUSPEND_H
++#define RADV_PS5_SUSPEND_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* How a submission reaches the console's GPU so the system can suspend it, and
++ * take the graphics ring from it, when it asks to (kernel_1060.bin, image
++ * offsets; the notes are in deps/mesa/README.md, "Suspend points").
++ *
++ *  - Every graphics ioctl of a process takes the graphics ring (own_gfx_ring,
++ *    0x90ce40); another process that wants it sleeps 10 s a try (GCOW) until
++ *    the owner gives it up. The owner gives it up in sceAgcSuspendPoint
++ *    (0xc93890 -> 0x90d0c0), nowhere else but a process suspend.
++ *  - sceAgcSuspendPoint is what an AGC title's "submitDone" is (the
++ *    watchdog at 0xa89950 prints "suspendPoint() is not called for 45
++ *    seconds" for an AGC process, "submitDone()" for a Gnm one). It first
++ *    sleeps until the previous suspend point's marker has been reached by the
++ *    GPU (0x68e080, 0x68e250), then writes a new marker into the ring after all
++ *    the work submitted so far (0x68df90 -> 0xbf7220), accepts a pending suspend
++ *    request (ctx+0x1a4 = 1), and releases the ring.
++ *  - A submission marks the process "owes a suspend point" (0x37f0a0, ctx+0x2c4);
++ *    a process suspend (0xc93c30, retried about every 50 ms, 1401 times) is
++ *    accepted at once if nothing is owed, else only by a suspend point, and
++ *    completes only when the GPU has reached the marker. Out of retries it
++ *    raises a GPU exception: "No suspendPoint for %dsec" (none came) or
++ *    "GFX pipe is busy" (it came, the marker was not reached).
++ *  - Whoever takes the ring over waits at most 200 ms for the marker of the
++ *    one before it (0x68e080 from 0x90d06c) and logs "GPU failed to finish the
++ *    works within 200 ms after suspendPoint" if it is not there.
++ *
++ * So the GPU work between two suspend points has to be short, and a suspend
++ * point has to follow every submission. A suspend point sits between two AGC
++ * submissions, never inside one, which makes the size of one AGC submission the
++ * longest stretch the system can be kept waiting for. A submission is therefore
++ * cut into AGC submissions of about RADV_PS5_SUSPEND_PART_DW words, at the places
++ * the GPU state is the preamble's (see radv_ps5_cs.c), with a suspend point after
++ * each but the last (the last is followed by the kick thread's), and the words
++ * waiting to run behind the last suspend point are bounded by
++ * RADV_PS5_BACKLOG_MAX_DW. */
++
++/* Words of one AGC submission the system is willing to wait for. A stream asks to
++ * be split once it holds this many words past its last split. */
++#define RADV_PS5_SUSPEND_PART_DW (64u * 1024)
++
++/* Words of earlier submissions that may still be waiting to run when a new one is
++ * claimed; a new submission waits for the oldest to be run until they fit (it
++ * always goes ahead when nothing is in flight). Two heavy frames (349 Kwords, the
++ * largest seen) in flight, and about four of the usual 176 Kwords: the 200 ms
++ * the system waits for the newest suspend point is some frames, not the 16 MiB
++ * of ring. */
++#define RADV_PS5_BACKLOG_MAX_DW (768u * 1024)
++
++/* Where the AGC submissions of one RADV submission begin. The submission is a
++ * list of units, each from a place the GPU state is the preamble's to the next;
++ * an AGC submission holds whole units after one preamble. */
++struct radv_ps5_part_plan {
++   uint32_t preamble;  /* words every AGC submission starts with */
++   uint32_t hard_room; /* most words one AGC submission carries, the completion not counted */
++   uint32_t soft_room; /* words after which the next unit starts a new AGC submission */
++   uint32_t fill;      /* words in the AGC submission being filled */
++   uint32_t count;     /* words of all of them, the completion included */
++   uint32_t largest;   /* words of the largest AGC submission closed so far */
++   unsigned parts;     /* AGC submissions so far */
++   bool too_large;     /* a unit does not fit in one AGC submission by itself */
++};
++
++static inline void
++radv_ps5_part_plan_init(struct radv_ps5_part_plan *plan, uint32_t preamble_words, uint32_t completion_words,
++                        uint32_t hard_room, uint32_t soft_room)
++{
++   plan->preamble = preamble_words;
++   plan->hard_room = hard_room;
++   plan->soft_room = soft_room < hard_room ? soft_room : hard_room;
++   plan->fill = preamble_words;
++   plan->count = preamble_words + completion_words;
++   plan->largest = 0;
++   plan->parts = 1;
++   plan->too_large = false;
++}
++
++/* Adds the next unit; true when it starts a new AGC submission (which then
++ * starts with the preamble again). */
++static inline bool
++radv_ps5_part_plan_add(struct radv_ps5_part_plan *plan, uint32_t unit_words)
++{
++   bool starts_part = false;
++   if (plan->preamble + unit_words > plan->hard_room)
++      plan->too_large = true;
++   if (plan->fill > plan->preamble && plan->fill + unit_words > plan->soft_room) {
++      starts_part = true;
++      if (plan->fill > plan->largest)
++         plan->largest = plan->fill;
++      plan->parts++;
++      plan->count += plan->preamble;
++      plan->fill = plan->preamble;
++   }
++   plan->fill += unit_words;
++   plan->count += unit_words;
++   return starts_part;
++}
++
++/* Whether a submission of count words has to wait for the oldest one in flight:
++ * more than RADV_PS5_BACKLOG_MAX_DW (cap) words would then wait behind the last
++ * suspend point. */
++static inline bool
++radv_ps5_backlog_must_wait(uint64_t in_flight_words, uint32_t count, unsigned in_flight_count, uint32_t cap)
++{
++   return in_flight_count != 0 && in_flight_words + count > cap;
++}
++
++/* What a submission needs of AGC. */
++struct radv_ps5_agc_ops {
++   /* AGC submission `part` of `parts`, words [start, end) of the submission. Nonzero
++    * is AGC's refusal. The last part is the one the kick thread's suspend point follows. */
++   int (*submit)(void *user, unsigned part, unsigned parts, uint32_t start, uint32_t end);
++   /* The suspend point after a part that is not the last: it sleeps until the one before it
++    * has been reached, so no more than about two parts are ever waiting. Its result is
++    * not the submission's. */
++   void (*suspend_point)(void *user, unsigned part);
++};
++
++/* Makes the AGC calls of a submission in order: every part, a suspend point after each
++ * but the last. starts[i] is the first word of part i, the last part ends at count.
++ * Stops at the first part AGC refuses and returns its result; *issued counts the parts
++ * made. */
++static inline int
++radv_ps5_issue_parts(const struct radv_ps5_agc_ops *ops, void *user, const uint32_t *starts, unsigned parts,
++                     uint32_t count, unsigned *issued)
++{
++   *issued = 0;
++   for (unsigned i = 0; i < parts; i++) {
++      const uint32_t end = i + 1 < parts ? starts[i + 1] : count;
++      const int result = ops->submit(user, i, parts, starts[i], end);
++      if (result != 0)
++         return result;
++      *issued = i + 1;
++      if (i + 1 < parts)
++         ops->suspend_point(user, i);
++   }
++   return 0;
++}
++
++#endif /* RADV_PS5_SUSPEND_H */

@@ -232,6 +232,24 @@ This sparse flag is a conservative device-level proxy, not proof that the
 specific command buffer referenced a sparse resource. One stall report dumps
 current aperture counters and the most recent eight bind/unbind operations.
 
+`0086-ps5-radv-stall-where-and-progress.patch` adds to that report where the GPU is in the stuck
+submission and whether it still moves. RADV's flush fences form groups of consecutive references on
+one slot (`stall groups ... first_open= gap_lo= gap_hi=`, one `stall group #n` line each for the last
+completed group, the first one that is not, and the next): `done` means the slot is at or past the
+group's last reference, `open` inside it, `not_reached` below its first. The gap is the dwords
+between the last completed group's last wait and the first group that is not completed (inside an
+open group, between its waits `now` and `now + 1`); `stall gap` lines tally the draws and dispatches
+there by the PS/VS/GS/ES/HS/LS shaders bound at each draw (`stall gap pipe #n`), index counts,
+tessellation and geometry draws (`tess_draws`, `gs_draws`), compute shaders with their grids and the
+first and last six draws/dispatches. `stall progress ... verdict=` re-reads every slot with the CPU
+cache line dropped and the queue's completed sequence a quarter of a second later: `progressing` is
+a slow GPU, `stuck` a stopped one. The monitor repeats groups plus probe 10 s, 30 s and every 60 s
+while the stall lasts and logs `GPU stall cleared after N ms` when it ends. `stall queue` and
+`stall ring` print the queue at the stall (marker, TSC, ring position, tessellation ring) and
+`stall ring overlaps=` counts uncompleted submissions whose words overlap the stuck ones. The first
+unsatisfied-wait lead-in of 0085 pointed at a group that had completed (a slot past a reference
+fails `==`); it now ends at the gap's end. Decoder test: `deps/mesa/tests/radv-stall-dump.c`.
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at
@@ -250,6 +268,76 @@ Temporary sparse images used by `vkGetDeviceImageMemoryRequirements` compute
 layout and alignment without reserving GPU VA. If layout creation fails, the
 void requirements query zeros its result instead of using an invalid image
 handle; buffer requirements compute directly and allocate no temporary BO.
+
+## PS5 suspend points (patch 0087)
+
+What the kernel needs of a graphics process, read from `kernel_1060.bin` (offsets are file offsets of that image; the same convention as
+the sparse PRT notes above). Anything marked inference is not read from code.
+
+- **There is one graphics ring, owned by one process at a time.** Every graphics ioctl (`gc_ioctl_internal`, `0x734280`, which calls
+  `0x37c3f0` then `own_gfx_ring`, `0x90ce40`) takes it. A process that finds another one the owner sleeps `GCOW`, ten seconds a try
+  (`0x90cfa7`..`0x90cfdb`, "The other pcocess(%d) uses gfx, and current(%d) sleeps", "own_gfx_ring timeout pid=%d" at `0x90cfe7`), and a
+  timeout returns the error from the ioctl. The owner gives the ring up in one place, the suspend point ioctl (`0xc93890` ->
+  `0x90d0c0`); the process-suspend code (`0x37cd20`) is the only other. The one that takes it over waits at most 200 ms for the previous
+  owner's last suspend point (`0x90d05c` -> `0x68e080`, 200 = `0xc8`) and logs "[T-006][Violation] Agc: GPU failed to finish the works
+  within 200 ms after suspendPoint" (`0x17147e0`, `0x68e3e4`) when it is not there.
+- **`submitDone` of an AGC process is `sceAgcSuspendPoint`.** The 45-second watchdog (`0xa89950`, every 5 s, nine misses) picks
+  its word by the context's generation (`ctx+0x35c`): "`suspendPoint()` is not called for 45 seconds" (with "(suspendPoint is waiting
+  for previous)" while the call sleeps, `ctx+0x320`) at generation 2 and over, "`submitDone()` ..." below it, then raises a GPU
+  exception against the process (`0x738f50`, `0x447130`). It is the ioctl `0xc93890` (from `gc_ioctl_internal` at `0x734a79`; the
+  `AndCheckStatus` variant at `0x734d34` returns the status word). It is an ioctl of the GPU device, not a packet the title writes into its
+  DCB. Each graphics submission ioctl marks the process "owes a suspend point" (`0x37f0a0`, `ctx+0x2c4 = 1`, from `0x734917` and
+  three more) and a suspend point clears it (`0x37f170`): a title that calls it once a frame owes one for at most a frame; a
+  winsys that submits work of any size at any time keeps nothing owed by making one after every submission.
+- **What the call does, in order:** sleeps until the GPU has reached the suspend point before it (`0x68e080` with `softc+0x41330` = 0, a
+  sleep without a timeout, `GSP`, woken by `handle_suspendpoint_interrupt`, `0x737da0`; `0x68e250` compares `ctx+0x408` with the label
+  the marker wrote); writes a new marker into the ring after everything submitted so far (`0x68df90` -> `gc_pm4_suspend_point_marker`,
+  `0xbf7220`: a `COND_EXEC` and a `RELEASE_MEM` of the sequence number); accepts a pending suspend request of the process
+  (`ctx+0x1a4 = 1`); gives the ring up. The marker sits between two AGC submissions, never inside one, and no packet of the
+  title's own makes the GPU suspendable (the PM4 stream has no suspend point; the CWSR path `0xc10880` only covers async compute
+  waves, "some acqs are suspended in the middle of shader").
+- **A suspend of the process** (`process_suspend_phase1_gc`, `0x3099c0`) sets `ctx+0x198` and zeroes the retry counter at `gc softc+0x4116c`
+  (`0x37cfe0` for Gnm, `0xc93bb0` for AGC), then calls the check through the ops the context's generation picks (`0x37f560` stores
+  them at `0x3325cf8`..`0x3325d18`: generation 2 and over uses `0xc93c30`, below it `0x37d0e0`) every time round, `0x579` = 1401 times:
+  it is accepted at once when nothing is owed (`0x37f2c0`: `ctx+0x2c4 == 0` and no suspend point in progress), else by the suspend
+  point; it completes when the marker has been reached (`0x68e050`). Out of tries it raises a GPU exception:
+  "Can't suspend pid:%d by timeout. (No suspendPoint for %dsec)" (`0x1a27170`, no suspend point came, exit reason 1) or "(GFX pipe is
+  busy)" (`0x1a271c0`, it came and the marker was not reached, reason 2), "(CWSR failed)". **The string "Can't suspend pid:%d.
+  submitDone() is not called" at `0x37d2a1` belongs to the Gnm routine `0x37d0e0`, which an AGC context does not run**; the counter
+  and the 1401 are the same. 72 s for 1401 tries is about 51 ms a try (inference: the interval is not in the code read).
+
+What the winsys did before: `radv_ps5_submit` copied every command buffer of a `vkQueueSubmit` into one AGC submission (up to
+1,048,512 words, cut only past that) and asked a kick thread for a suspend point after it; a heavy Shadow of the Tomb Raider frame is
+176 Kwords to 349 Kwords, thousands of draws, in one `sceAgcDriverSubmitDcb`, with up to 4,096 submissions (and 16 MiB of ring)
+allowed in flight. So the stretch the system could be kept waiting for was one whole frame, and the work behind the last suspend
+point was bounded by the ring, not by the 200 ms the kernel waits. A suspend point was made (so the 45 s watchdog never fired), but
+late and coarse.
+
+What 0087 changes (constants and rule in `radv_ps5_suspend.h`):
+
+- A submission is cut into AGC submissions of about `RADV_PS5_SUSPEND_PART_DW` (64 Kwords) at the places the GPU state is the
+  preamble's (the start of a command buffer, or a `cs_split`, which a stream now asks for every 64 Kwords instead of 512 Kwords).
+  Every part starts with the preamble again, as the parts of a submission past 1 Mword already did.
+- After each part but the last the winsys makes a suspend point itself (`radv_ps5_suspend_point`, serialized with the kick thread's,
+  because the kernel has one "suspend point in progress" flag, `0x37f240`/`0x37f280`); the last is followed by the kick thread's as
+  before. The call sleeps until the GPU reached the one before it, so a submission never has more than about two parts waiting
+  behind its newest suspend point, and the system can take the ring or suspend the process between parts.
+- A claim waits for the oldest submission in flight while more than `RADV_PS5_BACKLOG_MAX_DW` (768 Kwords: two of the heaviest frames) of earlier words would
+  still be waiting (it never waits when nothing is in flight), the same wait a full ring has always forced.
+- The stall dump says where the submission's AGC calls are (`stall agc parts=n issued=k sp_age_ms= backlog_words=`, and `parts=k/n
+  sp_age_ms=` in the rechecks), and the beacon's `gpuq` line gains `sp=n/fail/us_max` (suspend points between parts),
+  `parts=split_submissions/parts/oversize_units`, `backlog=waits/us_sum/us_max`. `suspend_ms` of the submissions window now counts
+  the suspend points of both callers.
+
+A suspend point blocks its caller until the previous marker is reached; a submission with several parts therefore waits for the
+GPU between its parts (for its own earlier parts) before `vkQueueSubmit` returns. A GPU-side wait on an event the host sets only after
+`vkQueueSubmit` returns would deadlock in that wait, as it already can when the ring is full. A submission of one part, and the
+last part of every submission, are followed by the kick thread's suspend point, which the submitting thread does not wait for.
+
+Console run: the core's `pf core gc` line keeps `susp=` at 0 outside a suspend (it counts tries of one request) and never near 1401;
+no `agc` call longer than 10 s (`agc_ms` of the window, `agc=` `us_max` of `gpuq`, and `fail` 0); `gpuq` shows `parts` growing
+only in heavy scenes, `sp` of the same order, `backlog` waits short. Host tests: `deps/mesa/tests/radv-suspend-parts.py` (the planner, the call
+order against a fake AGC, the backlog rule, the wiring); none of it runs the kernel.
 
 ## PS5 occlusion query regression
 

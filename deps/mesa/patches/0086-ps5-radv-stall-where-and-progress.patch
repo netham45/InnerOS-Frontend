@@ -1,0 +1,633 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the stall dump says where the GPU stopped and whether it still moves
+
+Stall dumps of native Shadow of the Tomb Raider (collect-pf95b, seven of them) all showed the same
+thing: every flush-fence group before some point has completed, the groups after it never started,
+and the dump's "before first unsatisfied wait" lead-in pointed at a group that had long completed
+(a slot that has moved past a reference also fails ==). Nothing said what the CP was executing or
+whether it was still executing it.
+
+The dump now groups the == waits on one slot (consecutive references) in stream order, reads every
+slot and classifies each group done / open / not_reached; the gap is the dwords between the last
+completed group's last wait and the first group that is not completed (or, inside an open group,
+between its waits now and now + 1). It walks the stream from its start (shader registers are state)
+and tallies what the gap draws and dispatches by the pixel/vertex/geometry/hull shaders bound at each
+draw (PS, VS, GS, ES, HS, LS VAs), index counts, tessellation/geometry draws, compute shaders with
+their grids, and the first and last six draws/dispatches. The lead-in packets now end at the gap's end.
+
+A progress probe re-reads every slot with the CPU cache line dropped and the queue's completed
+sequence a quarter of a second later and says "progressing" or "stuck". The stall monitor repeats the
+short form (groups + probe) 10 s, 30 s and every 60 s while the stall lasts and logs when it clears,
+so a stall that ends by itself shows how long it lasted and whether the GPU moved in between.
+
+The winsys prints the queue at the stall (submitted/completed/in flight, marker, TSC, ring position of
+the stuck words, the tessellation ring AGC holds) and checks whether any other
+uncompleted submission's words overlap the stuck ones (a ring reuse bug would show there).
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+@@ -8,9 +8,11 @@
+ #define RADV_PS5_STALL_DUMP_H
+ 
+ /* What the GPU was handed when a submission stalled: the PM4 words of the oldest stuck submission, decoded to a packet histogram, the last
+- * packets, the compute shaders' code, the WAIT_REG_MEM conditions and any chained IB. Nothing here touches the winsys; memory is reached
+- * through the environment's extent callback (the winsys's own VA bookkeeping), and lines leave through its line callback, so the decoder runs
+- * on a PC (deps/mesa/tests/radv-stall-dump.c). */
++ * packets, the compute shaders' code, the WAIT_REG_MEM conditions and any chained IB; where in those words the GPU is (the first flush-fence
++ * group whose slot has not reached it, and the draws and dispatches between the last group that completed and that one, by pipeline); and
++ * whether the GPU still moves (the slots and the completed sequence re-read a quarter of a second later). Nothing here touches the winsys;
++ * memory is reached through the environment's extent callback (the winsys's own VA bookkeeping), and lines leave through its line callback,
++ * so the decoder runs on a PC (deps/mesa/tests/radv-stall-dump.c). */
+ 
+ #include <stdarg.h>
+ #include <stdbool.h>
+@@ -29,7 +31,9 @@
+ #define RADV_PS5_STALL_IB_DWORDS 256
+ #define RADV_PS5_STALL_IB_TAIL 8
+ #define RADV_PS5_STALL_SHADER_BYTES 2048
+-/* Worst case: 1 hist + 40 tail + 256 waits + 1 + 48 pre + 16 probes x 2 + IBs 2 x (1 + 1 + 8) + 2 shaders x 64 = 526. */
++/* Worst case: 1 hist + 40 tail + 256 waits + 1 + 48 pre + 16 probes x 2 + IBs 2 x (1 + 1 + 8) + 2 shaders x 64 = 526, plus the where block
++ * (1 groups + 3 group lines + 2 gap + 8 pipes + 4 compute + 12 edge packets + 4 slots + 1 progress = 35) and the winsys's own lines before the
++ * dump (submission, 2 queue, up to 4 overlaps and their total = 8): 569. */
+ #define RADV_PS5_STALL_MAX_LINES 640
+ 
+ /* SH register offset of COMPUTE_PGM_LO (0x2e0c) from the SH space base (0x2c00); PGM_HI follows. */
+@@ -222,6 +226,10 @@
+    void *user;
+    uint32_t lines;
+    bool capped;
++   /* Optional, both NULL on a PC: sleeps the calling thread, and returns a counter that moves while the GPU completes work (the queue's
++    * completed sequence). Without sleep_us there is no progress probe. */
++   void (*sleep_us)(void *user, uint32_t us);
++   uint64_t (*progress)(void *user);
+ };
+ 
+ #if defined(__GNUC__)
+@@ -344,7 +352,383 @@
+ #endif
+ }
+ 
++/* ---- where the GPU stopped -------------------------------------------------------------------------------------------------------------------- *
++ * RADV flushes with a RELEASE_MEM that writes a counter into the command buffer's fence slot and a WAIT_REG_MEM == that counter, so a stuck
++ * submission shows its progress as groups of consecutive references on one slot. In stream order every group is completed (the slot is at its
++ * last reference or past it), open (inside it) or not reached (below its first reference: the flush in front of its first wait has not
++ * completed). The draws and dispatches between the last completed group and the first one that is not are what the CP is executing. */
++/* A submission has about 110 waits in about 20-40 groups; 128 groups of 40 bytes keep the monitor thread's stack use small (the dump already holds ~30 KiB). */
++#define RADV_PS5_STALL_GROUPS 128
++#define RADV_PS5_STALL_SLOTS 16
++#define RADV_PS5_STALL_PIPES 64
++#define RADV_PS5_STALL_PIPES_SHOWN 8
++#define RADV_PS5_STALL_CS 8
++#define RADV_PS5_STALL_CS_SHOWN 4
++#define RADV_PS5_STALL_EDGE 6
++#define RADV_PS5_STALL_SLOTS_SHOWN 4
++#define RADV_PS5_STALL_PROBE_US 250000u
++
++enum radv_ps5_stall_group_state {
++   RADV_PS5_GROUP_DONE,
++   RADV_PS5_GROUP_OPEN,
++   RADV_PS5_GROUP_NOT_REACHED,
++   RADV_PS5_GROUP_UNREADABLE,
++};
++
++struct radv_ps5_stall_group {
++   uint64_t addr;
++   uint32_t first_off, last_off, first_ref, last_ref, now;
++   uint8_t state;
++};
++
++struct radv_ps5_stall_where {
++   uint32_t groups;
++   uint32_t first_open; /* index of the first group that is not completed, or groups */
++   uint32_t lo, hi;     /* the gap: dwords [lo, hi) of the stream */
++};
++
++static inline const char *
++radv_ps5_stall_group_state_name(uint8_t state)
++{
++   switch (state) {
++   case RADV_PS5_GROUP_DONE: return "done";
++   case RADV_PS5_GROUP_OPEN: return "open";
++   case RADV_PS5_GROUP_NOT_REACHED: return "not_reached";
++   default: return "unreadable";
++   }
++}
++
++/* Groups the scan's == waits on memory in stream order, reads each slot and finds the gap. `groups` holds RADV_PS5_STALL_GROUPS entries. */
+ static void
++radv_ps5_stall_locate(struct radv_ps5_stall_env *env, const struct radv_ps5_pm4_scan *scan, uint32_t count,
++                      struct radv_ps5_stall_group *groups, struct radv_ps5_stall_where *where)
++{
++   const uint32_t waits = scan->wait_total < RADV_PS5_STALL_WAITS ? scan->wait_total : RADV_PS5_STALL_WAITS;
++   uint32_t n = 0;
++   for (uint32_t k = scan->wait_total - waits; k < scan->wait_total; k++) {
++      const struct radv_ps5_pm4_wait *const wait = &scan->waits[k % RADV_PS5_STALL_WAITS];
++      if (((wait->flags >> 4) & 3) != 1 || (wait->flags & 7) != 3 || wait->mask != 0xffffffffu)
++         continue;
++      if (n && groups[n - 1].addr == wait->addr && groups[n - 1].last_ref + 1 == wait->ref) {
++         groups[n - 1].last_off = wait->off;
++         groups[n - 1].last_ref = wait->ref;
++         continue;
++      }
++      if (n == RADV_PS5_STALL_GROUPS)
++         break;
++      groups[n].addr = wait->addr;
++      groups[n].first_off = wait->off;
++      groups[n].last_off = wait->off;
++      groups[n].first_ref = wait->ref;
++      groups[n].last_ref = wait->ref;
++      groups[n].now = 0;
++      groups[n].state = RADV_PS5_GROUP_UNREADABLE;
++      n++;
++   }
++   where->groups = n;
++   where->first_open = n;
++   for (uint32_t i = 0; i < n; i++) {
++      struct radv_ps5_stall_group *const g = &groups[i];
++      uint64_t got;
++      if (!radv_ps5_stall_readable(env, g->addr, 4, &got) || got < 4)
++         continue;
++      g->now = *(const volatile uint32_t *)(uintptr_t)g->addr;
++      if ((int32_t)(g->now - g->last_ref) >= 0)
++         g->state = RADV_PS5_GROUP_DONE;
++      else if ((int32_t)(g->now - g->first_ref) >= 0)
++         g->state = RADV_PS5_GROUP_OPEN;
++      else
++         g->state = RADV_PS5_GROUP_NOT_REACHED;
++      if (g->state != RADV_PS5_GROUP_DONE && where->first_open == n)
++         where->first_open = i;
++   }
++   where->lo = 0;
++   where->hi = count;
++   if (where->first_open < n) {
++      const struct radv_ps5_stall_group *const g = &groups[where->first_open];
++      where->lo = where->first_open ? groups[where->first_open - 1].last_off : 0;
++      where->hi = g->first_off;
++      if (g->state == RADV_PS5_GROUP_OPEN) {
++         /* Between two of the group's waits: from the one that completed (reference now) to the next (now + 1). */
++         for (uint32_t k = scan->wait_total - waits; k < scan->wait_total; k++) {
++            const struct radv_ps5_pm4_wait *const wait = &scan->waits[k % RADV_PS5_STALL_WAITS];
++            if (((wait->flags >> 4) & 3) != 1 || wait->addr != g->addr)
++               continue;
++            if (wait->ref == g->now && wait->off > where->lo)
++               where->lo = wait->off;
++            if (wait->ref == g->now + 1)
++               where->hi = wait->off;
++         }
++      }
++   } else if (n) {
++      where->lo = groups[n - 1].last_off; /* every group is completed: the GPU is past the last wait */
++   }
++}
++
++static void
++radv_ps5_stall_print_where(struct radv_ps5_stall_env *env, const struct radv_ps5_stall_group *groups, const struct radv_ps5_stall_where *where)
++{
++   uint32_t done = 0, open = 0, not_reached = 0, unreadable = 0;
++   for (uint32_t i = 0; i < where->groups; i++) {
++      switch (groups[i].state) {
++      case RADV_PS5_GROUP_DONE: done++; break;
++      case RADV_PS5_GROUP_OPEN: open++; break;
++      case RADV_PS5_GROUP_NOT_REACHED: not_reached++; break;
++      default: unreadable++; break;
++      }
++   }
++   radv_ps5_stall_emit(env, "radv/ps5: stall groups total=%u done=%u open=%u not_reached=%u unreadable=%u first_open=%u gap_lo=%u gap_hi=%u",
++                       where->groups, done, open, not_reached, unreadable, where->first_open, where->lo, where->hi);
++   /* The last completed group, the first that is not, and the one after it. */
++   const uint32_t from = where->first_open > 0 ? where->first_open - 1 : 0;
++   for (uint32_t i = from; i < where->groups && i < from + 3; i++)
++      radv_ps5_stall_emit(env, "radv/ps5: stall group #%u off=%u..%u addr=0x%llx refs=0x%08x..0x%08x now=0x%08x state=%s", i,
++                          groups[i].first_off, groups[i].last_off, (unsigned long long)groups[i].addr, groups[i].first_ref,
++                          groups[i].last_ref, groups[i].now, radv_ps5_stall_group_state_name(groups[i].state));
++}
++
++struct radv_ps5_stall_pipe {
++   uint64_t va[6]; /* the shaders at the draw, by SH register: PS, VS, GS, ES, HS, LS */
++   uint32_t count, first_off, last_off, max_count;
++};
++
++struct radv_ps5_stall_cs {
++   uint64_t va;
++   uint32_t count, max_x, max_y, max_z;
++};
++
++/* SH register offsets (dwords from the SH base 0x2c00) of SPI_SHADER_PGM_LO_PS, _VS, _GS, _ES, _HS, _LS and COMPUTE_PGM_LO; PGM_HI follows each. */
++static const uint16_t radv_ps5_stall_pgm_reg[7] = {0x008, 0x048, 0x088, 0x0c8, 0x108, 0x148, 0x20c};
++
++static void
++radv_ps5_stall_gap_print(struct radv_ps5_stall_env *env, const char *what, uint32_t k, const struct radv_ps5_pm4_pkt *pkt, const uint32_t *w,
++                         uint32_t n)
++{
++   uint32_t body[5] = {0, 0, 0, 0, 0};
++   for (uint32_t i = 0; i < 5 && pkt->off + 1 + i < n; i++)
++      body[i] = w[pkt->off + 1 + i];
++   const uint32_t op = (pkt->hdr >> 8) & 0xff;
++   radv_ps5_stall_emit(env, "radv/ps5: stall gap %s i=%u off=%u op=0x%02x name=%s cnt=%u w1=0x%08x w2=0x%08x w3=0x%08x w4=0x%08x w5=0x%08x",
++                       what, k, pkt->off, op, radv_ps5_pm4_name(op), (pkt->hdr >> 16) & 0x3fff, body[0], body[1], body[2], body[3], body[4]);
++}
++
++/* Walks the stream from its start (the shader registers are state set before the gap) and tallies what [lo, hi) draws and dispatches, by the shaders
++ * bound at each draw. The packet at `lo` and `hi` must be a header (they are wait offsets). */
++static void
++radv_ps5_stall_gap(struct radv_ps5_stall_env *env, const uint32_t *w, uint32_t n, uint32_t lo, uint32_t hi)
++{
++   if (hi > n)
++      hi = n;
++   if (lo >= hi) {
++      radv_ps5_stall_emit(env, "radv/ps5: stall gap empty lo=%u hi=%u", lo, hi);
++      return;
++   }
++   struct radv_ps5_stall_pipe pipes[RADV_PS5_STALL_PIPES];
++   struct radv_ps5_stall_cs css[RADV_PS5_STALL_CS];
++   struct radv_ps5_pm4_pkt first[RADV_PS5_STALL_EDGE], last[RADV_PS5_STALL_EDGE];
++   memset(pipes, 0, sizeof(pipes));
++   memset(css, 0, sizeof(css));
++   uint64_t cur[7] = {0, 0, 0, 0, 0, 0, 0};
++   uint32_t packets = 0, draws = 0, dispatches = 0, dma = 0, events = 0, acquire = 0, release = 0, setsh = 0, setctx = 0, setuc = 0, other = 0;
++   uint32_t tess_draws = 0, gs_draws = 0, overflow = 0, max_count = 0, edge_total = 0, cs_used = 0;
++   uint64_t sum_count = 0;
++   uint32_t at = 0;
++   while (at < hi) {
++      const uint32_t hdr = w[at];
++      const uint32_t type = hdr >> 30;
++      const uint32_t len = type == 2 ? 1 : ((hdr >> 16) & 0x3fff) + 2;
++      if (len > n - at)
++         break;
++      if (type == 3) {
++         const uint32_t op = (hdr >> 8) & 0xff;
++         const uint32_t *const body = w + at + 1;
++         const uint32_t avail = len - 1;
++         const bool in = at >= lo;
++         packets += in;
++         switch (op) {
++         case 0x76:
++            setsh += in;
++            if (avail >= 2) {
++               const uint32_t first_reg = body[0] & 0xffff;
++               const uint32_t values = avail - 1;
++               for (uint32_t k = 0; k < 7; k++) {
++                  const uint32_t reg = radv_ps5_stall_pgm_reg[k];
++                  if (first_reg <= reg && reg + 1 < first_reg + values)
++                     cur[k] = (((uint64_t)body[1 + reg + 1 - first_reg] << 32) | body[1 + reg - first_reg]) << 8;
++               }
++            }
++            break;
++         case 0x24: case 0x25: case 0x27: case 0x2c: case 0x2d: case 0x30: case 0x35: case 0x38:
++         case 0x15: case 0x16:
++            if (!in)
++               break;
++            if (edge_total < RADV_PS5_STALL_EDGE)
++               first[edge_total] = (struct radv_ps5_pm4_pkt){at, hdr};
++            last[edge_total % RADV_PS5_STALL_EDGE] = (struct radv_ps5_pm4_pkt){at, hdr};
++            edge_total++;
++            if (op == 0x15 || op == 0x16) {
++               dispatches++;
++               uint32_t x = 0, y = 0, z = 0;
++               if (op == 0x15 && avail >= 3) {
++                  x = body[0];
++                  y = body[1];
++                  z = body[2];
++               }
++               uint32_t c = 0;
++               while (c < cs_used && css[c].va != cur[6])
++                  c++;
++               if (c == cs_used && cs_used < RADV_PS5_STALL_CS) {
++                  css[c].va = cur[6];
++                  cs_used++;
++               }
++               if (c < cs_used) {
++                  css[c].count++;
++                  css[c].max_x = x > css[c].max_x ? x : css[c].max_x;
++                  css[c].max_y = y > css[c].max_y ? y : css[c].max_y;
++                  css[c].max_z = z > css[c].max_z ? z : css[c].max_z;
++               }
++               break;
++            }
++            draws++;
++            tess_draws += cur[4] != 0;
++            gs_draws += cur[2] != 0 || cur[3] != 0;
++            {
++               /* The vertex or index count where the packet carries it (DRAW_INDEX_2, DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2). */
++               uint32_t cnt = 0;
++               if (op == 0x27 && avail >= 4)
++                  cnt = body[3];
++               else if (op == 0x2d && avail >= 1)
++                  cnt = body[0];
++               else if (op == 0x35 && avail >= 3)
++                  cnt = body[2];
++               sum_count += cnt;
++               max_count = cnt > max_count ? cnt : max_count;
++               uint64_t key = UINT64_C(1469598103934665603);
++               for (uint32_t k = 0; k < 6; k++)
++                  key = (key ^ cur[k]) * UINT64_C(1099511628211);
++               uint32_t slot = (uint32_t)(key % RADV_PS5_STALL_PIPES);
++               uint32_t probes = 0;
++               while (probes < RADV_PS5_STALL_PIPES) {
++                  struct radv_ps5_stall_pipe *const p = &pipes[slot];
++                  if (!p->count || !memcmp(p->va, cur, sizeof(p->va))) {
++                     if (!p->count) {
++                        memcpy(p->va, cur, sizeof(p->va));
++                        p->first_off = at;
++                     }
++                     p->count++;
++                     p->last_off = at;
++                     p->max_count = cnt > p->max_count ? cnt : p->max_count;
++                     break;
++                  }
++                  slot = (slot + 1) % RADV_PS5_STALL_PIPES;
++                  probes++;
++               }
++               overflow += probes == RADV_PS5_STALL_PIPES;
++            }
++            break;
++         case 0x50: dma += in; break;
++         case 0x46: events += in; break;
++         case 0x58: acquire += in; break;
++         case 0x49: release += in; break;
++         case 0x69: setctx += in; break;
++         case 0x79: setuc += in; break;
++         default: other += in; break;
++         }
++      }
++      at += len;
++   }
++   uint32_t pipe_count = 0;
++   for (uint32_t i = 0; i < RADV_PS5_STALL_PIPES; i++)
++      pipe_count += pipes[i].count != 0;
++   radv_ps5_stall_emit(env,
++                       "radv/ps5: stall gap lo=%u hi=%u dwords=%u packets=%u draws=%u dispatches=%u dma=%u events=%u acquire=%u release=%u "
++                       "setsh=%u setctx=%u setuc=%u other=%u",
++                       lo, hi, hi - lo, packets, draws, dispatches, dma, events, acquire, release, setsh, setctx, setuc, other);
++   radv_ps5_stall_emit(env,
++                       "radv/ps5: stall gap mix pipes=%u pipe_overflow=%u tess_draws=%u gs_draws=%u max_count=%u sum_count=%llu "
++                       "compute_shaders=%u",
++                       pipe_count, overflow, tess_draws, gs_draws, max_count, (unsigned long long)sum_count, cs_used);
++   uint64_t shown = 0;
++   for (uint32_t r = 0; r < RADV_PS5_STALL_PIPES_SHOWN; r++) {
++      int best = -1;
++      for (uint32_t i = 0; i < RADV_PS5_STALL_PIPES; i++)
++         if (pipes[i].count && !((shown >> i) & 1) && (best < 0 || pipes[i].count > pipes[best].count))
++            best = (int)i;
++      if (best < 0)
++         break;
++      shown |= UINT64_C(1) << best;
++      const struct radv_ps5_stall_pipe *const p = &pipes[best];
++      radv_ps5_stall_emit(env,
++                          "radv/ps5: stall gap pipe #%u n=%u first=%u last=%u max_count=%u ps=0x%llx vs=0x%llx gs=0x%llx es=0x%llx hs=0x%llx "
++                          "ls=0x%llx",
++                          r, p->count, p->first_off, p->last_off, p->max_count, (unsigned long long)p->va[0], (unsigned long long)p->va[1],
++                          (unsigned long long)p->va[2], (unsigned long long)p->va[3], (unsigned long long)p->va[4], (unsigned long long)p->va[5]);
++   }
++   for (uint32_t c = 0; c < cs_used && c < RADV_PS5_STALL_CS_SHOWN; c++)
++      radv_ps5_stall_emit(env, "radv/ps5: stall gap cs #%u n=%u va=0x%llx max_grid=%ux%ux%u", c, css[c].count, (unsigned long long)css[c].va,
++                          css[c].max_x, css[c].max_y, css[c].max_z);
++   const uint32_t first_shown = edge_total < RADV_PS5_STALL_EDGE ? edge_total : RADV_PS5_STALL_EDGE;
++   for (uint32_t k = 0; k < first_shown; k++)
++      radv_ps5_stall_gap_print(env, "first", k, &first[k], w, n);
++   for (uint32_t k = edge_total - first_shown; k < edge_total; k++)
++      radv_ps5_stall_gap_print(env, "last", k, &last[k % RADV_PS5_STALL_EDGE], w, n);
++}
++
++/* Re-reads every slot and the progress counter after RADV_PS5_STALL_PROBE_US: a slot or the counter that moved means the GPU is slow, not stopped. */
++static void
++radv_ps5_stall_progress(struct radv_ps5_stall_env *env, const struct radv_ps5_stall_group *groups, uint32_t ngroups)
++{
++   if (!env->sleep_us)
++      return;
++   uint64_t addr[RADV_PS5_STALL_SLOTS];
++   uint32_t before[RADV_PS5_STALL_SLOTS];
++   uint32_t slots = 0;
++   for (uint32_t i = 0; i < ngroups; i++) {
++      if (groups[i].state == RADV_PS5_GROUP_UNREADABLE || slots == RADV_PS5_STALL_SLOTS)
++         continue;
++      uint32_t s = 0;
++      while (s < slots && addr[s] != groups[i].addr)
++         s++;
++      if (s == slots) {
++         addr[slots] = groups[i].addr;
++         before[slots] = groups[i].now;
++         slots++;
++      } else if ((int32_t)(groups[i].now - before[s]) > 0) {
++         before[s] = groups[i].now; /* the newest value read from this slot is the baseline */
++      }
++   }
++   const uint64_t completed_before = env->progress ? env->progress(env->user) : 0;
++   env->sleep_us(env->user, RADV_PS5_STALL_PROBE_US);
++   uint32_t changed = 0;
++   for (uint32_t s = 0; s < slots; s++) {
++      const volatile uint32_t *const slot = (const volatile uint32_t *)(uintptr_t)addr[s];
++      radv_ps5_stall_flush_line(slot);
++      const uint32_t after = *slot;
++      if (after == before[s])
++         continue;
++      if (changed++ < RADV_PS5_STALL_SLOTS_SHOWN)
++         radv_ps5_stall_emit(env, "radv/ps5: stall progress slot addr=0x%llx 0x%08x->0x%08x", (unsigned long long)addr[s], before[s], after);
++   }
++   const uint64_t completed_after = env->progress ? env->progress(env->user) : 0;
++   radv_ps5_stall_emit(env, "radv/ps5: stall progress dt_us=%u slots=%u changed=%u completed=%llu->%llu verdict=%s", RADV_PS5_STALL_PROBE_US,
++                       slots, changed, (unsigned long long)completed_before, (unsigned long long)completed_after,
++                       changed || completed_after != completed_before ? "progressing" : "stuck");
++}
++
++/* The short form, for a stall that has not cleared some seconds after the full dump: where the GPU is now and whether it moves. */
++static inline void
++radv_ps5_stall_recheck(struct radv_ps5_stall_env *env, const uint32_t *words, uint32_t count)
++{
++   struct radv_ps5_pm4_scan scan;
++   struct radv_ps5_stall_group groups[RADV_PS5_STALL_GROUPS];
++   struct radv_ps5_stall_where where;
++   radv_ps5_pm4_scan(&scan, words, count);
++   radv_ps5_stall_locate(env, &scan, count, groups, &where);
++   radv_ps5_stall_print_where(env, groups, &where);
++   radv_ps5_stall_progress(env, groups, where.groups);
++}
++
++static void
+ radv_ps5_stall_print_hex(struct radv_ps5_stall_env *env, uint64_t va, uint64_t bytes)
+ {
+    const uint8_t *const code = (const uint8_t *)(uintptr_t)va;
+@@ -395,6 +779,19 @@
+                              (unsigned long long)wait->addr, wait->ref, wait->mask, function, radv_ps5_pm4_wait_function(function));
+    }
+ 
++   /* Where in the stream the GPU is: the flush-fence groups, the gap, what is drawn in it, and whether the slots still move. */
++   struct radv_ps5_stall_group groups[RADV_PS5_STALL_GROUPS];
++   struct radv_ps5_stall_where where;
++   radv_ps5_stall_locate(env, &scan, count, groups, &where);
++   radv_ps5_stall_print_where(env, groups, &where);
++   if (where.groups) {
++      radv_ps5_stall_gap(env, words, count, where.lo, where.hi);
++      /* The first unsatisfied == wait is not the stuck one: a slot that has moved past a group's references also fails ==. The gap's end is. */
++      have_unmet = where.first_open < where.groups;
++      unmet_off = where.hi;
++   }
++   radv_ps5_stall_progress(env, groups, where.groups);
++
+    if (have_unmet)
+       radv_ps5_stall_print_before(env, words, count, unmet_off);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -63,7 +63,7 @@
+ 
+ struct radv_ps5_stall_log {
+    void (*log)(const char *, ...);
+-   const struct radv_ps5_queue *queue;
++   struct radv_ps5_queue *queue;
+ };
+ 
+ static void
+@@ -92,6 +92,31 @@
+    return radv_ps5_va_extent(va, end);
+ }
+ 
++static void
++radv_ps5_stall_sleep(void *user, uint32_t us)
++{
++   (void)user;
++   radv_ps5_sleep_us(us);
++}
++
++/* The queue's completed sequence: it moves while the GPU finishes submissions, and does not when it is stuck. */
++static uint64_t
++radv_ps5_stall_progress_token(void *user)
++{
++   const struct radv_ps5_stall_log *const out = user;
++   return radv_ps5_queue_poll(out->queue);
++}
++
++/* One line to the log relay, or stderr when there is none. */
++static void
++radv_ps5_stall_note(void (*log)(const char *, ...), const char *text)
++{
++   if (log)
++      log("%s", text);
++   else
++      fprintf(stderr, "%s\n", text);
++}
++
+ /* The stuck submission's words, once per stall report. The words live in the ring (never freed) or in a dedicated buffer that goes when the GPU
+  * completes the submission, so a dedicated one is only read while the GPU has still not completed it. */
+ static void
+@@ -104,16 +129,72 @@
+    const uint64_t ring = (uint64_t)(uintptr_t)queue->ring.cpu;
+    const bool in_ring = at >= ring && at - ring < queue->ring.bytes && (uint64_t)count * 4 <= queue->ring.bytes - (at - ring);
+    struct radv_ps5_stall_log out = {log, queue};
+-   struct radv_ps5_stall_env env = {.line = radv_ps5_stall_line, .extent = radv_ps5_stall_extent, .user = &out};
++   struct radv_ps5_stall_env env = {.line = radv_ps5_stall_line,
++                                    .extent = radv_ps5_stall_extent,
++                                    .user = &out,
++                                    .sleep_us = radv_ps5_stall_sleep,
++                                    .progress = radv_ps5_stall_progress_token};
+    if (!words || !count || (!in_ring && radv_ps5_queue_poll(queue) >= oldest_seq)) {
+       radv_ps5_stall_emit(&env, "radv/ps5: stall words unavailable seq=%" PRIu64 " words=%p count=%u", oldest_seq, (const void *)words, count);
+       return;
+    }
+    radv_ps5_stall_emit(&env, "radv/ps5: stall submission seq=%" PRIu64 " words=%p count=%u %s", oldest_seq, (const void *)words, count,
+                        in_ring ? "ring" : "dedicated");
++   /* The queue at this moment: the completion marker, then the ring position of the stuck words and the tessellation ring AGC holds (a change of it waits
++    * for the GPU to idle). tsc is the clock of the core's `pf core gc` lines (1.596 GHz), to line the two up. */
++   radv_ps5_stall_emit(&env,
++                       "radv/ps5: stall queue submitted=%" PRIu64 " completed=%" PRIu64 " in_flight=%u marker=0x%08x lost=%u tsc=%" PRIu64,
++                       p_atomic_read(&queue->submitted_seq), radv_ps5_queue_poll(queue), queue->in_flight_count, *queue->marker,
++                       (unsigned)__atomic_load_n(&queue->lost, __ATOMIC_RELAXED), (uint64_t)__builtin_ia32_rdtsc());
++   radv_ps5_stall_emit(&env,
++                       "radv/ps5: stall ring base=%p bytes=0x%" PRIx64 " at_off=0x%" PRIx64 " head=%u tf_ring=0x%" PRIx64 "/%u hs_offchip_set=%u",
++                       (const void *)queue->ring.cpu, (uint64_t)queue->ring.bytes, in_ring ? at - ring : UINT64_C(0), queue->ring_head,
++                       queue->tess_factor_ring_va, queue->tess_factor_ring_size, (unsigned)queue->hs_offchip_param_set);
++   /* Another submission that has not completed and whose words overlap these would have rewritten what the GPU is executing (a ring reuse bug). */
++   {
++      const uint64_t end = at + (uint64_t)count * 4;
++      const uint64_t completed = radv_ps5_queue_poll(queue);
++      const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
++      uint32_t checked = 0, overlaps = 0;
++      for (uint64_t seq = completed + 1; seq <= submitted && seq <= completed + RADV_PS5_MAX_IN_FLIGHT; seq++) {
++         const struct radv_ps5_stall_record *const other = &queue->stall[seq % RADV_PS5_MAX_IN_FLIGHT];
++         if (seq == oldest_seq || __atomic_load_n(&other->published_seq, __ATOMIC_ACQUIRE) != seq)
++            continue;
++         const uint64_t other_at = (uint64_t)(uintptr_t)__atomic_load_n(&other->words, __ATOMIC_RELAXED);
++         const uint64_t other_end = other_at + (uint64_t)__atomic_load_n(&other->count, __ATOMIC_RELAXED) * 4;
++         checked++;
++         if (other_at && other_at < other_end && other_at < end && at < other_end && overlaps++ < 4)
++            radv_ps5_stall_emit(&env, "radv/ps5: stall overlap with seq=%" PRIu64 " words=%p count=%u", seq, (const void *)(uintptr_t)other_at,
++                                __atomic_load_n(&other->count, __ATOMIC_RELAXED));
++      }
++      radv_ps5_stall_emit(&env, "radv/ps5: stall ring overlaps=%u of %u in-flight submissions", overlaps, checked);
++   }
+    radv_ps5_stall_dump(&env, words, count);
+ }
+ 
++/* The short form of the dump for a stall that is still there some seconds after the full one: where the GPU is now and whether it moves. */
++static void
++radv_ps5_stall_recheck_submission(struct radv_ps5_queue *queue, uint64_t oldest_seq, const struct radv_ps5_stall_record *entry,
++                                  void (*log)(const char *, ...))
++{
++   const uint32_t *const words = __atomic_load_n(&entry->words, __ATOMIC_RELAXED);
++   const uint32_t count = __atomic_load_n(&entry->count, __ATOMIC_RELAXED);
++   const uint64_t at = (uint64_t)(uintptr_t)words;
++   const uint64_t ring = (uint64_t)(uintptr_t)queue->ring.cpu;
++   const bool in_ring = at >= ring && at - ring < queue->ring.bytes && (uint64_t)count * 4 <= queue->ring.bytes - (at - ring);
++   if (!words || !count || (!in_ring && radv_ps5_queue_poll(queue) >= oldest_seq))
++      return;
++   struct radv_ps5_stall_log out = {log, queue};
++   struct radv_ps5_stall_env env = {.line = radv_ps5_stall_line,
++                                    .extent = radv_ps5_stall_extent,
++                                    .user = &out,
++                                    .sleep_us = radv_ps5_stall_sleep,
++                                    .progress = radv_ps5_stall_progress_token};
++   radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64, oldest_seq,
++                       radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq));
++   radv_ps5_stall_recheck(&env, words, count);
++}
++
+ static int
+ radv_ps5_stall_monitor(void *data)
+ {
+@@ -121,11 +202,20 @@
+    uint64_t previous = 0;
+    uint64_t last_progress_ns = os_time_get_nano();
+    bool reported = false;
++   uint64_t stall_ns = 0, next_recheck_ns = 0;
++   uint32_t rechecks = 0;
+    for (;;) {
+       const uint64_t completed = radv_ps5_queue_poll(queue);
+       const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
+       const uint64_t now = os_time_get_nano();
+       if (completed != previous) {
++         if (reported) {
++            char text[160];
++            void (*const clear_log)(const char *, ...) = dlsym(RTLD_DEFAULT, "ps5log");
++            snprintf(text, sizeof(text), "radv/ps5: GPU stall cleared after %" PRIu64 " ms completed=%" PRIu64 "->%" PRIu64, (now - stall_ns) / UINT64_C(1000000),
++                     previous, completed);
++            radv_ps5_stall_note(clear_log, text);
++         }
+          previous = completed;
+          last_progress_ns = now;
+          reported = false;
+@@ -168,9 +258,23 @@
+                radv_ps5_stall_dump_submission(queue, oldest_seq, entry, log);
+                ps5_prt_dump_recent();
+                reported = true;
++               stall_ns = last_progress_ns;
++               next_recheck_ns = now + UINT64_C(10000000000);
++               rechecks = 0;
+             }
+          }
+       }
++      /* Still stuck 10 s, 30 s and then every 60 s after the full dump: the short form says whether the GPU moved in between. */
++      if (reported && completed < submitted && now >= next_recheck_ns) {
++         const uint64_t oldest_seq = completed + 1;
++         const struct radv_ps5_stall_record *entry = &queue->stall[oldest_seq % RADV_PS5_MAX_IN_FLIGHT];
++         if (__atomic_load_n(&entry->published_seq, __ATOMIC_ACQUIRE) == oldest_seq) {
++            void (*const recheck_log)(const char *, ...) = dlsym(RTLD_DEFAULT, "ps5log");
++            radv_ps5_stall_recheck_submission(queue, oldest_seq, entry, recheck_log);
++         }
++         rechecks++;
++         next_recheck_ns = now + (rechecks == 1 ? UINT64_C(20000000000) : UINT64_C(60000000000));
++      }
+       radv_ps5_sleep_us(100000);
+    }
+    return 0;

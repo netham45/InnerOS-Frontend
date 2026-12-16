@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Patch 0087 host test: AGC suspend points of the RADV PS5 winsys.
+
+Compiles and runs radv-suspend-parts.c (the part planner, the call cadence against a fake AGC, the backlog rule, all from
+radv_ps5_suspend.h), then checks on the winsys sources that the console path is wired to them: the only call of
+sceAgcSuspendPoint is radv_ps5_suspend_point, which holds the lock that serializes suspend points; the kick thread makes its suspend
+point through it; a part that is not the last asks for no kick; the submission runs its AGC calls through radv_ps5_issue_parts; the
+in-flight word count is kept by claim and retire. Run the full ordered Mesa prepare first, then from the frontend root:
+    python3 deps/mesa/tests/radv-suspend-parts.py [--src build/mesa/sources/mesa-26.2.0]
+"""
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WINSYS = 'src/amd/vulkan/winsys/ps5'
+failures = 0
+
+
+def check(cond, what):
+    global failures
+    if not cond:
+        failures += 1
+        print('FAIL', what)
+
+
+def function_body(text, name):
+    """The text of the C function that starts at a line `name(` (return type on the line above)."""
+    m = re.search(r'^%s\(' % re.escape(name), text, re.M)
+    if not m:
+        return None
+    start = text.index('{', m.end())
+    depth = 0
+    for i in range(start, len(text)):
+        depth += text[i] == '{'
+        depth -= text[i] == '}'
+        if depth == 0:
+            return text[m.start():i + 1]
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--src', default='build/mesa/sources/mesa-26.2.0')
+    ap.add_argument('--cc', default='cc')
+    args = ap.parse_args()
+    winsys = Path(args.src) / WINSYS
+
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / 'radv-suspend-parts'
+        built = subprocess.run([args.cc, '-O1', '-Wall', '-Wextra', '-Werror', '-I', str(winsys),
+                                str(HERE / 'radv-suspend-parts.c'), '-o', str(exe)], text=True, capture_output=True)
+        check(built.returncode == 0, 'compile radv-suspend-parts.c:\n' + built.stderr)
+        if built.returncode == 0:
+            ran = subprocess.run([str(exe)], text=True, capture_output=True)
+            sys.stdout.write(ran.stdout)
+            sys.stderr.write(ran.stderr)
+            check(ran.returncode == 0, 'radv-suspend-parts.c')
+
+    cs = (winsys / 'radv_ps5_cs.c').read_text()
+    platform = (winsys / 'radv_ps5_platform.c').read_text()
+    header = (winsys / 'radv_ps5_suspend.h').read_text()
+
+    # one sceAgcSuspendPoint call, in radv_ps5_suspend_point, under the lock
+    check(len(re.findall(r'\bsceAgcSuspendPoint\s*\(\s*\)', platform)) == 1, 'sceAgcSuspendPoint is called once in platform.c')
+    sp = function_body(platform, 'radv_ps5_suspend_point')
+    check(sp is not None and 'sceAgcSuspendPoint()' in sp and 'simple_mtx_lock(&radv_ps5_sp_lock)' in sp
+          and 'simple_mtx_unlock(&radv_ps5_sp_lock)' in sp and sp.index('simple_mtx_lock') < sp.index('sceAgcSuspendPoint()')
+          < sp.index('simple_mtx_unlock'), 'radv_ps5_suspend_point calls sceAgcSuspendPoint under radv_ps5_sp_lock')
+    check(not re.search(r'\bsceAgcSuspendPoint\s*\(', cs), 'cs.c makes no suspend point of its own')
+    kick = function_body(platform, 'radv_ps5_kick_body')
+    check(kick is not None and 'radv_ps5_suspend_point()' in kick and not re.search(r'\bsceAgcSuspendPoint\s*\(', kick),
+          'the kick thread makes its suspend point through radv_ps5_suspend_point')
+
+    # a part that is not the last asks for no kick, the last does
+    # (the function has a variant per build, so it is cut out by position, not by braces)
+    first = platform.index('radv_ps5_submit_words(')
+    words = platform[first:platform.index('\nradv_ps5_submit(', first)]
+    check(re.search(r'if \(!kick\) \{.*?return 0;\s*\}\s*call_once\(&radv_ps5_kick_once', words, re.S),
+          'radv_ps5_submit_words returns before the kick when it is not asked for')
+    check(re.search(r'radv_ps5_submit\(.*?\)\s*\{.*?radv_ps5_submit_words\([^;]*true\)', platform, re.S),
+          'radv_ps5_submit kicks')
+    part = function_body(platform, 'radv_ps5_submit_part')
+    check(part is not None and 'false)' in part and 'true)' not in part, 'radv_ps5_submit_part does not kick')
+    issue = function_body(cs, 'radv_ps5_issue_submit')
+    check(issue is not None and 'last' in issue and 'radv_ps5_submit_part(' in issue
+          and re.search(r'radv_ps5_pf_submit_part\([^;]*, last\)', issue), 'only the last part is submitted with a kick')
+    check(issue is not None and 'parts_issued' in issue, 'the stall record learns how many parts AGC took')
+
+    # the submission goes through the planner and the issuing loop
+    check('radv_ps5_part_plan_add(' in cs and 'radv_ps5_part_plan_init(' in cs, 'cs.c plans parts with radv_ps5_part_plan_*')
+    check(len(re.findall(r'radv_ps5_issue_parts\(', cs)) == 1 and 'radv_ps5_submit(words + start' not in cs,
+          'the AGC calls of a submission are made by radv_ps5_issue_parts only')
+    check(re.search(r'#define RADV_PS5_SPLIT_DUE_DW\s+RADV_PS5_SUSPEND_PART_DW', cs), 'streams ask for a split every RADV_PS5_SUSPEND_PART_DW words')
+    sp_between = function_body(cs, 'radv_ps5_issue_suspend_point')
+    check(sp_between is not None and 'radv_ps5_suspend_point()' in sp_between, 'the suspend point between parts is radv_ps5_suspend_point')
+
+    # the in-flight words: claimed in both places a record is made, given back by retire, waited on in claim
+    check(cs.count('queue->in_flight_words += count;') == 2, 'claim adds the words in both claim paths')
+    retire = function_body(cs, 'radv_ps5_queue_retire')
+    check(retire is not None and 'queue->in_flight_words -= oldest->words;' in retire, 'retire gives the words back')
+    claim = function_body(cs, 'radv_ps5_queue_claim')
+    check(claim is not None and 'radv_ps5_backlog_must_wait(queue->in_flight_words, count, queue->in_flight_count, RADV_PS5_BACKLOG_MAX_DW)' in claim
+          and claim.count('.words = count') == 2, 'claim waits on the backlog and records the words')
+
+    check('RADV_PS5_SUSPEND_PART_DW' in header and 'RADV_PS5_BACKLOG_MAX_DW' in header, 'the constants are in radv_ps5_suspend.h')
+
+    if failures:
+        print('%d failure(s)' % failures)
+        return 1
+    print('radv-suspend-parts.py: ok')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

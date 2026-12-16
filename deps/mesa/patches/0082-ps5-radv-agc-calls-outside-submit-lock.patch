@@ -1,0 +1,266 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] ps5 radv: run the AGC calls outside submit_lock, in order
+
+cs_submit held submit_lock through the copy and through sceAgcDriverSubmitDcb,
+which blocked up to about 2 ms at p90 while holding off every claim, bind and
+drain, and radv_ps5_read_gpu_clock busy-polled for up to a second under the
+lock for a timestamp that has to wait for all queued GPU work.
+
+The lock now covers the claim, the copy, the sequence number and the order:
+the submission takes a ticket together with its sequence number (so ticket order
+is sequence order) and drops the lock; its AGC calls run one at a time in ticket
+order. A submission of more AGC parts than fit a local copy of the part
+offsets keeps the lock through its calls, still in order. AGC state changes
+(tessellation factor ring, off-chip parameter) wait for every taken ticket
+first. The clock read takes a ticket for its packet and waits for the value
+under a clock lock of its own, so only another clock read waits for it. The
+per-frame profiling slots are published before the calls, as the drain only
+reports slots whose sequence the marker has passed.
+---
+diff -ruN -x '*.orig' a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-16 04:19:15.050926850 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-16 04:22:33.952727406 -0700
+@@ -388,7 +388,9 @@
+  * PS5_Vulkan, "A readable GPU clock"), submitted alone and waited for. It
+  * lands after whatever the queue still runs, which the caller's CPU clock
+  * readings around it (vkGetCalibratedTimestampsKHR's deviation) include. The
+- * packet and its value live in the marker's page, past the marker. */
++ * packet and its value live in the marker's page, past the marker. The wait
++ * for it holds only clock_lock: the AGC call takes its turn in the queue's
++ * order, so submissions and binds are not held up while the GPU drains. */
+ #define RADV_PS5_CLOCK_WORDS_OFFSET 1024
+ #define RADV_PS5_CLOCK_VALUE_OFFSET 2048
+ 
+@@ -406,7 +408,7 @@
+    volatile uint64_t *const value = (volatile uint64_t *)(page + RADV_PS5_CLOCK_VALUE_OFFSET);
+    const uint64_t va = (uint64_t)(uintptr_t)value;
+ 
+-   simple_mtx_lock(&queue->submit_lock);
++   simple_mtx_lock(&queue->clock_lock);
+    *value = UINT64_MAX;
+    radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+    words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
+@@ -418,7 +420,13 @@
+    words[6] = 0;
+    words[7] = 0;
+    uint64_t clock = 0;
+-   if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
++   simple_mtx_lock(&queue->submit_lock);
++   const uint64_t ticket = radv_ps5_queue_agc_ticket(queue);
++   simple_mtx_unlock(&queue->submit_lock);
++   radv_ps5_queue_agc_begin(queue, ticket);
++   const int submitted = radv_ps5_submit(words, 8, NULL, 0);
++   radv_ps5_queue_agc_end(queue, ticket);
++   if (submitted == 0) {
+       const int64_t deadline = os_time_get_nano() + INT64_C(1000000000);
+       do {
+          radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+@@ -427,7 +435,7 @@
+       if (clock == UINT64_MAX)
+          clock = 0;
+    }
+-   simple_mtx_unlock(&queue->submit_lock);
++   simple_mtx_unlock(&queue->clock_lock);
+    return clock;
+ }
+ 
+@@ -1016,6 +1024,9 @@
+       if (pf.t0)
+          radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, queue->submitted_seq, 2);
+ #endif
++      /* A submission whose AGC call is still to run (made while the lock was
++       * dropped) must not overlap the ring change. */
++      radv_ps5_queue_agc_quiesce(queue);
+       const int set = radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size);
+       if (set != 0) {
+          fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing(0x%llx, %u) failed: 0x%08x\n",
+@@ -1028,6 +1039,7 @@
+    /* The off-chip ring RADV allocated holds as many workgroups as its
+     * OFFCHIP_BUFFERING names; AGC starts with its own. */
+    if (ctx->tess_factor_ring_va && !queue->hs_offchip_param_set) {
++      radv_ps5_queue_agc_quiesce(queue);
+       const uint32_t param = ctx->ws->info.hs_offchip_param;
+       const int set = radv_ps5_set_hs_offchip_param(G_03093C_OFFCHIP_GRANULARITY_GFX103(param),
+                                                     G_03093C_OFFCHIP_BUFFERING_GFX103(param));
+@@ -1216,18 +1228,17 @@
+    __atomic_store_n(&stall->published_seq, seq, __ATOMIC_RELEASE);
+ #endif
+    p_atomic_set(&queue->submitted_seq, seq);
+-   int submitted = 0;
+    const unsigned parts = util_dynarray_num_elements(starts, uint32_t);
+-   for (unsigned i = 0; i < parts && submitted == 0; i++) {
+-      const uint32_t start = *util_dynarray_element(starts, uint32_t, i);
+-      const uint32_t end = i + 1 < parts ? *util_dynarray_element(starts, uint32_t, i + 1) : count;
+-
+-#if defined(__PROSPERO__) && PS5WL_PF
+-      if (pf.t0)
+-         submitted = radv_ps5_pf_submit_part(words + start, end - start, &pf, pf_id, i);
+-      else
+-#endif
+-         submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
++   /* The scratch array is the next submission's once the lock is dropped: the
++    * part offsets of an ordinary submission are copied out. A submission of
++    * more parts than that (a stream of many MiB) keeps the lock through its
++    * AGC calls, still in the AGC order. */
++   uint32_t local_starts[8];
++   const bool keep_lock = parts > ARRAY_SIZE(local_starts);
++   const uint32_t *part_starts = util_dynarray_begin(starts);
++   if (!keep_lock) {
++      memcpy(local_starts, part_starts, parts * sizeof(*local_starts));
++      part_starts = local_starts;
+    }
+    radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -1239,7 +1250,29 @@
+    }
+    const uint64_t unlocked = pf.t0 ? radv_ps5_pf_now() : 0;
+ #endif
+-   simple_mtx_unlock(&queue->submit_lock);
++   /* The words are final and the sequence number is published: take the place
++    * in the AGC order (ticket order is sequence order, both are assigned under
++    * this lock) and leave. The AGC call, which can block for milliseconds, no
++    * longer holds off the next claim, a bind or a drain. */
++   const uint64_t ticket = radv_ps5_queue_agc_ticket(queue);
++   if (!keep_lock)
++      simple_mtx_unlock(&queue->submit_lock);
++   radv_ps5_queue_agc_begin(queue, ticket);
++   int submitted = 0;
++   for (unsigned i = 0; i < parts && submitted == 0; i++) {
++      const uint32_t start = part_starts[i];
++      const uint32_t end = i + 1 < parts ? part_starts[i + 1] : count;
++
++#if defined(__PROSPERO__) && PS5WL_PF
++      if (pf.t0)
++         submitted = radv_ps5_pf_submit_part(words + start, end - start, &pf, pf_id, i);
++      else
++#endif
++         submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
++   }
++   radv_ps5_queue_agc_end(queue, ticket);
++   if (keep_lock)
++      simple_mtx_unlock(&queue->submit_lock);
+ #if defined(__PROSPERO__) && PS5WL_PF
+    if (pf.t0) {
+       radv_ps5_pf_emit(pf, RADV_SUBMIT, pf.t0, unlocked, pf_id, origin.queue,
+diff -ruN -x '*.orig' a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-16 04:19:15.050926850 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-16 04:21:42.407229171 -0700
+@@ -221,6 +221,9 @@
+    simple_mtx_init(&queue->submit_lock, mtx_plain);
+    mtx_init(&queue->sync_lock, mtx_plain);
+    cnd_init(&queue->sync_cond);
++   mtx_init(&queue->agc_lock, mtx_plain);
++   cnd_init(&queue->agc_cond);
++   simple_mtx_init(&queue->clock_lock, mtx_plain);
+    radv_ps5_queue_register(queue);
+    radv_ps5_queue_instance = queue;
+ #ifdef __PROSPERO__
+@@ -516,6 +519,54 @@
+           radv_ps5_queue_poll(queue) >= seq;
+ }
+ 
++uint64_t
++radv_ps5_queue_agc_ticket(struct radv_ps5_queue *queue)
++{
++   return queue->agc_next++;
++}
++
++void
++radv_ps5_queue_agc_begin(struct radv_ps5_queue *queue, uint64_t ticket)
++{
++   /* Only the holder of the serving ticket changes agc_serving, so an
++    * acquire read that matches is enough: the common case takes no lock. */
++   if (__atomic_load_n(&queue->agc_serving, __ATOMIC_ACQUIRE) == ticket)
++      return;
++   mtx_lock(&queue->agc_lock);
++   queue->agc_waiters++;
++   while (queue->agc_serving != ticket)
++      cnd_wait(&queue->agc_cond, &queue->agc_lock);
++   queue->agc_waiters--;
++   mtx_unlock(&queue->agc_lock);
++}
++
++void
++radv_ps5_queue_agc_end(struct radv_ps5_queue *queue, uint64_t ticket)
++{
++   mtx_lock(&queue->agc_lock);
++   assert(queue->agc_serving == ticket);
++   __atomic_store_n(&queue->agc_serving, ticket + 1, __ATOMIC_RELEASE);
++   if (queue->agc_waiters)
++      cnd_broadcast(&queue->agc_cond);
++   mtx_unlock(&queue->agc_lock);
++}
++
++void
++radv_ps5_queue_agc_quiesce(struct radv_ps5_queue *queue)
++{
++   /* Tickets are taken under submit_lock, which the caller holds: the target
++    * cannot move. The calls being waited for need no lock. */
++   const uint64_t target = queue->agc_next;
++   if (__atomic_load_n(&queue->agc_serving, __ATOMIC_ACQUIRE) >= target)
++      return;
++   mtx_lock(&queue->agc_lock);
++   queue->agc_waiters++;
++   while (queue->agc_serving < target)
++      cnd_wait(&queue->agc_cond, &queue->agc_lock);
++   queue->agc_waiters--;
++   mtx_unlock(&queue->agc_lock);
++}
++
+ /* ----------------------------------------------------------- the GPU itself */
+ 
+ /* The console's GPU as the winsys describes it to RADV, in the form the amdgpu
+diff -ruN -x '*.orig' a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-12-16 04:19:15.050926850 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h	2026-12-16 04:21:28.512346779 -0700
+@@ -55,8 +55,9 @@
+  * winsys of its own, but they all submit to the one queue, so the sequence
+  * numbers, the marker and the ring are the process's. */
+ struct radv_ps5_queue {
+-   /* Held while a submission claims ring space, writes its words and submits,
+-    * so sequence numbers reach the GPU in order. */
++   /* Held while a submission claims ring space, writes its words and takes its
++    * place in the AGC order, so sequence numbers reach the GPU in order. It is
++    * not held across the AGC call itself (see agc_next). */
+    simple_mtx_t submit_lock;
+    struct radv_ps5_memory ring;
+    uint32_t ring_head;
+@@ -97,6 +98,21 @@
+    /* Waiters for a sync object to be submitted for signalling. */
+    mtx_t sync_lock;
+    cnd_t sync_cond;
++
++   /* The AGC calls run one at a time in the order their tickets were taken, and
++    * outside submit_lock: a call that blocks for milliseconds holds up the
++    * next call, not the claims, copies, binds and drains that use the lock.
++    * A ticket is taken under submit_lock together with the sequence number,
++    * so ticket order is sequence order. */
++   uint64_t agc_next;    /* the next ticket (submit_lock) */
++   uint64_t agc_serving; /* the ticket whose AGC call may run (agc_lock) */
++   unsigned agc_waiters; /* (agc_lock) */
++   mtx_t agc_lock;
++   cnd_t agc_cond;
++
++   /* One GPU clock read at a time. Held across the read's wait for the GPU,
++    * never together with submit_lock. */
++   simple_mtx_t clock_lock;
+ };
+ 
+ /* The process's queue, created by the first winsys; NULL if it cannot be. */
+@@ -109,6 +125,16 @@
+ void radv_ps5_queue_mark_lost(struct radv_ps5_queue *queue);
+ /* Caller holds submit_lock. A device exit reaps completed dedicated streams. */
+ void radv_ps5_queue_retire(struct radv_ps5_queue *queue);
++/* The AGC order. A ticket is taken with submit_lock held; the holder then
++ * releases that lock, calls agc_begin (which returns once every earlier
++ * ticket's call is done), makes its AGC calls and calls agc_end. Every ticket
++ * must be begun and ended. */
++uint64_t radv_ps5_queue_agc_ticket(struct radv_ps5_queue *queue);
++void radv_ps5_queue_agc_begin(struct radv_ps5_queue *queue, uint64_t ticket);
++void radv_ps5_queue_agc_end(struct radv_ps5_queue *queue, uint64_t ticket);
++/* Caller holds submit_lock: returns once the AGC calls of every ticket taken so far are done, for a call that changes AGC state and must
++ * not overlap a submission. */
++void radv_ps5_queue_agc_quiesce(struct radv_ps5_queue *queue);
+ 
+ /* The GPU's timestamp clock, read through the queue; 0 if it cannot be. */
+ uint64_t radv_ps5_read_gpu_clock(void);
