@@ -1,0 +1,698 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the stall dump names the buffer behind a stuck pointer, keeps a ring of destroyed buffers, and the completion drains compute first
+
+The newest stall (pf112, seq 59436; the same shape in all three dumps since 0086) opens its gap with one
+DISPATCH_DIRECT 48x1x1, the shader a buffer fill (v_lshl_add_u32 v0, s6, 6, v0; global_store_dwordx4 v0, v[4:7],
+s[2:3] with the offset clamped by s4 and the value in s5), its user registers u2=0x54e70000 u3=0x40 u4=0xbff0
+u5=0: a zero fill of 48 KiB at 0x4054e70000, in the device-memory region (0x4000000000, 256 GiB, 2 MiB
+granules). The 0088 pointer lines read every SGPR as a 32-bit pointer under address32_hi, which is wrong for
+this pair, so they said "not in winsys memory" about nothing.
+
+Stall dump:
+- Adjacent user SGPRs are read as a 64-bit address when the high register is 1..0xff (the region above 4 GiB);
+  the register after the pair, when below 64 MiB, is read as the byte extent behind it (a fill's last offset
+  plus a 16-byte store). stall gap dispatch va uK/uK+1=0x... span=0x... bo=<start>+<size> off= alloc_seq= or
+  bo=untracked (sparse=1 for a sparse range). Single registers keep the 32-bit pointer line (address32_hi
+  as high half) and gain the same bo= field.
+- radv_ps5_va_track keeps each live buffer's alloc_seq (the queue's submitted sequence when it was made), and
+  now also tracks sparse ranges, which lookups find and radv_ps5_va_extent never reports (not all of their
+  pages are mapped, so the dump must not read them).
+- A ring of the last 1024 destroyed buffers (radv_ps5_bofree_*): va, size, alloc_seq, time and the
+  submitted/completed sequences when RADV destroyed the buffer (radv_ps5_buffer_destroy), whether it was
+  queued behind a sequence (radv_ps5_queue_defer_bo: retire_seq, the submitted sequence at that moment; a
+  registered direct buffer is queued when its last reference drops, later), whether and when its memory went
+  back (radv_ps5_queue_reap_bos, with the completed sequence then), a placed-mapping unmap. For each pointer the
+  dump asks the ring for buffers overlapping [va, va + span) and prints
+    stall gap dispatch freed bo= alloc_seq= destroyed_ms= destroy_sub= destroy_cmp= retire_seq= deferred=
+      released= release_ms= release_cmp= stuck_seq= waits_for_stuck=0|1|na uaf=0|1
+  uaf=1: the memory was released while the completed sequence was still below the stuck submission's;
+  waits_for_stuck=0: its release waited for a sequence below the stuck one (it was destroyed before the stuck
+  submission was claimed). stall bofree prints the ring's count and age and the deferred queue.
+- ps5wl_radv_stall_active() (exported, vulkan_ps5.sym): 1 from the stall dump until the completed sequence
+  moves, so the compositor can read the core's GPU registers faster while it lasts.
+
+Completion: radv_ps5_completion_words was a bare RELEASE_MEM of CACHE_FLUSH_AND_INV_TS_EVENT. That event waits
+for the draws but not for compute waves (radv_cs.c: "after the CS_PARTIAL_FLUSH before, VS/PS partial flushes
+are always implied"); 0089 gave the part tails and heads the drain (CS, PS, VS partial flushes, PFP_SYNC_ME)
+but the submission's own completion, which is what retires its fences, its buffers (reap compares
+retire_seq with the marker) and its ring words, still had none. It now starts with the same drain
+(RADV_PS5_COMPLETION_WORDS 16, the planner counts it).
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+@@ -32,8 +32,9 @@
+ #define RADV_PS5_STALL_IB_TAIL 8
+ #define RADV_PS5_STALL_SHADER_BYTES 2048
+ /* Worst case: 1 hist + 40 tail + 256 waits + 1 + 48 pre + 16 probes x 2 + IBs 2 x (1 + 1 + 8) + 2 shaders x 64 = 526, plus the where block
+- * (1 groups + 3 group lines + 2 gap + 8 pipes + 4 compute + 12 edge packets + 2 draws + 1 dispatch + 1 user data + 8 pointers + 4 slots + 1 progress
+- * = 46) and the winsys's own lines before the dump (submission, agc, 2 queue, up to 4 overlaps and their total = 9): 581. */
++ * (1 groups + 3 group lines + 2 gap + 8 pipes + 4 compute + 12 edge packets + 2 draws + 1 dispatch + 1 user data + 8 pointers + 4 freed buffers
++ * + 4 slots + 1 progress = 50) and the winsys's own lines before the dump (submission, agc, bofree, 2 queue, up to 4 overlaps and their total = 10):
++ * 586. */
+ #define RADV_PS5_STALL_MAX_LINES 640
+ 
+ /* SH register offset of COMPUTE_PGM_LO (0x2e0c) from the SH space base (0x2c00); PGM_HI follows. */
+@@ -261,6 +262,22 @@
+    s->walked = at;
+ }
+ 
++/* A live buffer, as the winsys's address table knows it. */
++struct radv_ps5_stall_bo {
++   uint64_t start, bytes, alloc_seq; /* alloc_seq: the queue's submitted sequence when the buffer was made */
++   bool sparse;                      /* a sparse range: its pages are not all mapped, so the dump never reads it */
++};
++
++/* A destroyed buffer, from the winsys's ring of the last ones (radv_ps5_bofree_*): what RADV did to it and what the memory release waits for. */
++struct radv_ps5_stall_free {
++   uint64_t va, bytes, alloc_seq;
++   uint64_t destroy_ms_ago;                        /* since RADV destroyed the buffer */
++   uint64_t destroy_submitted, destroy_completed;  /* the queue's sequences at that moment */
++   uint64_t retire_seq;                            /* the sequence the memory release waits for; valid when deferred */
++   uint64_t release_ms_ago, release_completed;     /* when the memory went back, and the completed sequence then; valid when released */
++   bool deferred, released, sparse, imported, direct, placed_unmapped;
++};
++
+ struct radv_ps5_stall_env {
+    /* One finished log line, without a newline. */
+    void (*line)(void *user, const char *text);
+@@ -275,6 +292,11 @@
+    uint64_t (*progress)(void *user);
+    /* The high half of a 32-bit pointer in a user SGPR (the device's address32_hi); 0 on a PC, where the SGPR is the whole address. */
+    uint32_t address32_hi;
++   /* Optional (NULL on a PC): the winsys's table of live buffers, and its ring of destroyed ones that overlap [lo, hi), newest first (at most max). */
++   bool (*bo_lookup)(void *user, uint64_t va, struct radv_ps5_stall_bo *bo);
++   unsigned (*bo_freed)(void *user, uint64_t lo, uint64_t hi, struct radv_ps5_stall_free *out, unsigned max);
++   /* The sequence of the submission being dumped. */
++   uint64_t stuck_seq;
+ };
+ 
+ #if defined(__GNUC__)
+@@ -580,7 +602,55 @@
+ 
+ /* Pointers shown behind the dispatch's user SGPRs. */
+ #define RADV_PS5_STALL_USER_PTRS 8
++/* Destroyed buffers shown behind the pointers, and asked for per pointer. */
++#define RADV_PS5_STALL_FREED_SHOWN 4
++#define RADV_PS5_STALL_FREED_FIND 2
++/* The most a register after a 64-bit pair may say before it stops being read as a byte extent (a fill's last offset, a size). */
++#define RADV_PS5_STALL_SPAN_MAX (64u << 20)
+ 
++static void
++radv_ps5_stall_where_bo(struct radv_ps5_stall_env *env, uint64_t va, char *where, size_t size)
++{
++   struct radv_ps5_stall_bo bo;
++   if (!env->bo_lookup)
++      snprintf(where, size, "bo=unknown");
++   else if (env->bo_lookup(env->user, va, &bo))
++      snprintf(where, size, "bo=0x%llx+0x%llx off=0x%llx alloc_seq=%llu%s", (unsigned long long)bo.start, (unsigned long long)bo.bytes,
++               (unsigned long long)(va - bo.start), (unsigned long long)bo.alloc_seq, bo.sparse ? " sparse=1" : "");
++   else
++      snprintf(where, size, "bo=untracked");
++}
++
++/* The destroyed buffers that overlap [va, va + span): when RADV destroyed each, the sequence its memory release waits for, whether it has been
++ * released, and whether that happened while the submission being dumped was still incomplete (uaf=1). waits_for_stuck is whether the release
++ * waits for a sequence at or past the stuck one (na: not queued yet, the vkr resource still holds the memory). */
++static void
++radv_ps5_stall_describe_freed(struct radv_ps5_stall_env *env, uint64_t va, uint64_t span, uint32_t *left)
++{
++   struct radv_ps5_stall_free f[RADV_PS5_STALL_FREED_FIND];
++   if (!env->bo_freed || !*left)
++      return;
++   const unsigned n = env->bo_freed(env->user, va, va + span, f, RADV_PS5_STALL_FREED_FIND);
++   for (unsigned i = 0; i < n && *left; i++, (*left)--) {
++      char release_ms[24] = "-", release_cmp[24] = "-";
++      const char *waits = !f[i].deferred ? "na" : f[i].retire_seq >= env->stuck_seq ? "1" : "0";
++      if (f[i].released) {
++         snprintf(release_ms, sizeof(release_ms), "%llu", (unsigned long long)f[i].release_ms_ago);
++         snprintf(release_cmp, sizeof(release_cmp), "%llu", (unsigned long long)f[i].release_completed);
++      }
++      radv_ps5_stall_emit(env,
++                          "radv/ps5: stall gap dispatch freed bo=0x%llx+0x%llx alloc_seq=%llu destroyed_ms=%llu destroy_sub=%llu "
++                          "destroy_cmp=%llu retire_seq=%llu deferred=%u released=%u release_ms=%s release_cmp=%s stuck_seq=%llu "
++                          "waits_for_stuck=%s uaf=%u",
++                          (unsigned long long)f[i].va, (unsigned long long)f[i].bytes, (unsigned long long)f[i].alloc_seq,
++                          (unsigned long long)f[i].destroy_ms_ago, (unsigned long long)f[i].destroy_submitted,
++                          (unsigned long long)f[i].destroy_completed, (unsigned long long)f[i].retire_seq, (unsigned)f[i].deferred,
++                          (unsigned)f[i].released, release_ms, release_cmp, (unsigned long long)env->stuck_seq, waits,
++                          (unsigned)(f[i].released && f[i].release_completed < env->stuck_seq));
++   }
++}
++
++
+ /* The first dispatch of the gap: its grid, the compute shader, the user SGPRs written before it, and what each one points at when read as the
+  * low half of a 32-bit pointer (a descriptor set, a push constant buffer, a buffer address): the first four dwords there. */
+ static void
+@@ -607,20 +677,45 @@
+       if ((snap->user_mask >> k) & 1)
+          len += snprintf(text + len, sizeof(text) - (size_t)len, " u%u=0x%08x", k, snap->user[k]);
+    radv_ps5_stall_emit(env, "%s", text);
+-   uint32_t shown = 0;
++   uint32_t shown = 0, freed_left = RADV_PS5_STALL_FREED_SHOWN, paired = 0;
++   /* Adjacent registers as one 64-bit address (RADV passes a buffer address as two SGPRs; a high half of 1..0xff is the device-memory region
++    * at 0x4000000000 and the like). The register after the pair, when small, is read as the byte extent behind it: a fill's last offset. */
++   for (uint32_t k = 0; k + 1 < RADV_PS5_STALL_CS_USER && shown < RADV_PS5_STALL_USER_PTRS; k++) {
++      if (!((snap->user_mask >> k) & 1) || !((snap->user_mask >> (k + 1)) & 1))
++         continue;
++      const uint32_t high = snap->user[k + 1];
++      if (high == 0 || high > 0xff)
++         continue;
++      const uint64_t va = ((uint64_t)high << 32) | snap->user[k];
++      uint64_t span = 1;
++      if (k + 2 < RADV_PS5_STALL_CS_USER && ((snap->user_mask >> (k + 2)) & 1) && snap->user[k + 2] && snap->user[k + 2] < RADV_PS5_STALL_SPAN_MAX)
++         span = (uint64_t)snap->user[k + 2] + 16;
++      char where[160];
++      radv_ps5_stall_where_bo(env, va, where, sizeof(where));
++      radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch va u%u/u%u=0x%llx span=0x%llx %s", k, k + 1, (unsigned long long)va,
++                          (unsigned long long)span, where);
++      radv_ps5_stall_describe_freed(env, va, span, &freed_left);
++      paired |= 3u << k;
++      shown++;
++      k++;
++   }
++   /* The rest as 32-bit pointers: the device's address32_hi is their high half. */
+    for (uint32_t k = 0; k < RADV_PS5_STALL_CS_USER && shown < RADV_PS5_STALL_USER_PTRS; k++) {
+-      if (!((snap->user_mask >> k) & 1) || !snap->user[k])
++      if (!((snap->user_mask >> k) & 1) || !snap->user[k] || ((paired >> k) & 1))
+          continue;
+       shown++;
+       const uint64_t va = ((uint64_t)env->address32_hi << 32) | snap->user[k];
++      char where[160];
++      radv_ps5_stall_where_bo(env, va, where, sizeof(where));
+       if (radv_ps5_stall_readable(env, va, 16, &got) && got >= 16) {
+          const volatile uint32_t *const p = (const volatile uint32_t *)(uintptr_t)va;
+-         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx %08x %08x %08x %08x", k, snap->user[k],
+-                             (unsigned long long)va, p[0], p[1], p[2], p[3]);
++         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx %08x %08x %08x %08x %s", k, snap->user[k],
++                             (unsigned long long)va, p[0], p[1], p[2], p[3], where);
+       } else {
+-         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx not in winsys memory", k, snap->user[k],
+-                             (unsigned long long)va);
++         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx not in winsys memory %s", k, snap->user[k],
++                             (unsigned long long)va, where);
+       }
++      radv_ps5_stall_describe_freed(env, va, 1, &freed_left);
+    }
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -56,6 +56,8 @@
+ static struct radv_ps5_queue *radv_ps5_queues[RADV_PS5_MAX_QUEUES];
+ /* Set once a wait gave up on the GPU (the stall timeout); never cleared. */
+ static int radv_ps5_gpu_lost;
++/* A stall dump has been printed for the oldest submission and the GPU has completed nothing since (ps5wl_radv_stall_active). */
++static int radv_ps5_stall_active_flag;
+ #ifdef __PROSPERO__
+ static uint32_t radv_ps5_next_device_id;
+ 
+@@ -107,6 +109,48 @@
+    return radv_ps5_queue_poll(out->queue);
+ }
+ 
++/* The winsys's table of live buffers and its ring of destroyed ones, for the pointers the dump finds in the stuck gap. */
++static bool
++radv_ps5_stall_bo_lookup(void *user, uint64_t va, struct radv_ps5_stall_bo *bo)
++{
++   (void)user;
++   struct radv_ps5_va_info info;
++   if (!radv_ps5_va_lookup(va, &info))
++      return false;
++   *bo = (struct radv_ps5_stall_bo){.start = info.start, .bytes = info.bytes, .alloc_seq = info.alloc_seq, .sparse = info.sparse};
++   return true;
++}
++
++static unsigned
++radv_ps5_stall_bo_freed(void *user, uint64_t lo, uint64_t hi, struct radv_ps5_stall_free *out, unsigned max)
++{
++   (void)user;
++   struct radv_ps5_bofree records[RADV_PS5_STALL_FREED_FIND];
++   const uint64_t now = os_time_get_nano();
++   const unsigned n = radv_ps5_bofree_find(lo, hi, records, MIN2(max, RADV_PS5_STALL_FREED_FIND));
++   for (unsigned i = 0; i < n; i++) {
++      const struct radv_ps5_bofree *const r = &records[i];
++      out[i] = (struct radv_ps5_stall_free){
++         .va = r->va,
++         .bytes = r->bytes,
++         .alloc_seq = r->alloc_seq,
++         .destroy_ms_ago = (now - r->destroy_ns) / UINT64_C(1000000),
++         .destroy_submitted = r->destroy_submitted,
++         .destroy_completed = r->destroy_completed,
++         .retire_seq = r->retire_seq,
++         .release_ms_ago = r->release_ns ? (now - r->release_ns) / UINT64_C(1000000) : 0,
++         .release_completed = r->release_completed,
++         .deferred = (r->flags & RADV_PS5_BOFREE_DEFERRED) != 0,
++         .released = (r->flags & RADV_PS5_BOFREE_RELEASED) != 0,
++         .sparse = (r->flags & RADV_PS5_BOFREE_SPARSE) != 0,
++         .imported = (r->flags & RADV_PS5_BOFREE_IMPORTED) != 0,
++         .direct = (r->flags & RADV_PS5_BOFREE_DIRECT) != 0,
++         .placed_unmapped = (r->flags & RADV_PS5_BOFREE_PLACED_UNMAPPED) != 0,
++      };
++   }
++   return n;
++}
++
+ /* One line to the log relay, or stderr when there is none. */
+ static void
+ radv_ps5_stall_note(void (*log)(const char *, ...), const char *text)
+@@ -134,7 +178,10 @@
+                                     .user = &out,
+                                     .sleep_us = radv_ps5_stall_sleep,
+                                     .progress = radv_ps5_stall_progress_token,
+-                                    .address32_hi = RADV_PS5_ADDRESS32_HI};
++                                    .address32_hi = RADV_PS5_ADDRESS32_HI,
++                                    .bo_lookup = radv_ps5_stall_bo_lookup,
++                                    .bo_freed = radv_ps5_stall_bo_freed,
++                                    .stuck_seq = oldest_seq};
+    if (!words || !count || (!in_ring && radv_ps5_queue_poll(queue) >= oldest_seq)) {
+       radv_ps5_stall_emit(&env, "radv/ps5: stall words unavailable seq=%" PRIu64 " words=%p count=%u", oldest_seq, (const void *)words, count);
+       return;
+@@ -146,6 +193,14 @@
+    radv_ps5_stall_emit(&env, "radv/ps5: stall agc parts=%u issued=%u sp_age_ms=%" PRIu64 " backlog_words=%" PRIu64,
+                        __atomic_load_n(&entry->parts, __ATOMIC_RELAXED), __atomic_load_n(&entry->parts_issued, __ATOMIC_RELAXED),
+                        radv_ps5_suspend_point_age_ns() / UINT64_C(1000000), __atomic_load_n(&queue->in_flight_words, __ATOMIC_RELAXED));
++   /* The ring of destroyed buffers the pointers of the stuck gap are looked up in, and what waits on the queue for the GPU to release its memory. */
++   {
++      uint64_t freed_total, freed_oldest_ns;
++      radv_ps5_bofree_stats(&freed_total, &freed_oldest_ns);
++      radv_ps5_stall_emit(&env, "radv/ps5: stall bofree destroyed=%" PRIu64 " ring_oldest_ms=%" PRIu64 " deferred=%u/%" PRIu64 "MiB", freed_total,
++                          freed_oldest_ns / UINT64_C(1000000), __atomic_load_n(&queue->deferred_count, __ATOMIC_RELAXED),
++                          __atomic_load_n(&queue->deferred_bytes, __ATOMIC_RELAXED) >> 20);
++   }
+    /* The queue at this moment: the completion marker, then the ring position of the stuck words and the tessellation ring AGC holds (a change of it waits
+     * for the GPU to idle). tsc is the clock of the core's `pf core gc` lines (1.596 GHz), to line the two up. */
+    radv_ps5_stall_emit(&env,
+@@ -229,6 +284,7 @@
+          previous = completed;
+          last_progress_ns = now;
+          reported = false;
++         __atomic_store_n(&radv_ps5_stall_active_flag, 0, __ATOMIC_RELAXED);
+       }
+       if (completed < submitted && !reported && now - last_progress_ns >= UINT64_C(1000000000)) {
+          const uint64_t oldest_seq = completed + 1;
+@@ -268,6 +324,7 @@
+                radv_ps5_stall_dump_submission(queue, oldest_seq, entry, log);
+                ps5_prt_dump_recent();
+                reported = true;
++               __atomic_store_n(&radv_ps5_stall_active_flag, 1, __ATOMIC_RELAXED);
+                stall_ns = last_progress_ns;
+                next_recheck_ns = now + UINT64_C(10000000000);
+                rechecks = 0;
+@@ -400,6 +457,9 @@
+       /* A lost queue keeps the detached tail resident. */
+       if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
+          break;
++#ifdef __PROSPERO__
++      radv_ps5_bofree_released(bo, completed);
++#endif
+       if (bo->memory.balloon) {
+          simple_mtx_lock(&queue->deferred_lock);
+          bo->balloon_retry.next = queue->balloon_pending;
+@@ -474,6 +534,9 @@
+       queue->tess_factor_ring_size = 0;
+    }
+    bo->retire_seq = queue->submitted_seq;
++#ifdef __PROSPERO__
++   radv_ps5_bofree_deferred(bo);
++#endif
+    bo->retire_next = NULL;
+    simple_mtx_lock(&queue->deferred_lock);
+    if (queue->deferred_last)
+@@ -574,6 +637,14 @@
+    return __atomic_load_n(&radv_ps5_gpu_lost, __ATOMIC_RELAXED) ? -1 : state;
+ }
+ 
++/* 1 while a stall dump has been printed for the oldest submission and the GPU has completed nothing since (the compositor reads the core's GPU
++ * registers faster while it lasts); the monitor sets it with the dump and clears it when the completed sequence moves. */
++int
++ps5wl_radv_stall_active(void)
++{
++   return __atomic_load_n(&radv_ps5_stall_active_flag, __ATOMIC_RELAXED);
++}
++
+ /* A marker that makes no progress for this long while work is outstanding
+  * means the GPU is not running it: the device is lost (ps5vk gives up after 2 s;
+  * a conformance run's heaviest cases need more). */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -206,6 +206,10 @@
+    uint64_t retire_seq;
+    struct radv_ps5_bo *retire_next;
+    bool retire_sparse;
++   /* The stall dump's memory history: the queue's submitted sequence when the buffer was made, and its record in the ring of destroyed buffers
++    * (radv_ps5_bofree_*; 0 = none). */
++   uint64_t alloc_seq;
++   uint64_t bofree_id;
+    struct ps5_balloon_retry_node balloon_retry;
+ };
+ 
+@@ -278,11 +282,46 @@
+ void radv_ps5_queue_drain(struct radv_ps5_queue *queue, bool wait);
+ #ifdef __PROSPERO__
+ /* The CPU=GPU address ranges of live BOs, for the stall dump's memory checks: tracked at BO creation and destruction, readable without a lock
+- * (radv_ps5_va_extent never touches memory it did not see recorded; a range freed under it is a race the monitor accepts). */
+-void radv_ps5_va_track(uint64_t va, uint64_t bytes);
++ * (radv_ps5_va_extent never touches memory it did not see recorded; a range freed under it is a race the monitor accepts). alloc_seq is the
++ * queue's submitted sequence when the BO was made. A sparse range is kept apart: lookups find it, extents never report it (not all of its
++ * pages are mapped). */
++struct radv_ps5_va_info {
++   uint64_t start, bytes, alloc_seq;
++   bool sparse;
++};
++void radv_ps5_va_track(uint64_t va, uint64_t bytes, uint64_t alloc_seq, bool sparse);
+ void radv_ps5_va_untrack(uint64_t va);
+ /* True when va lies in a tracked BO; *end is that BO's end. */
+ bool radv_ps5_va_extent(uint64_t va, uint64_t *end);
++/* True when va lies in a tracked BO (a sparse range too); *info is that BO's. */
++bool radv_ps5_va_lookup(uint64_t va, struct radv_ps5_va_info *info);
++
++/* The last buffers RADV destroyed and what became of their memory: destroyed (RADV is done with the buffer: the stall dump looks for a stuck
++ * pointer here), deferred (queued on the queue with the submitted sequence at that moment as the sequence its release waits for; a registered
++ * direct BO is queued when its last reference drops, later), released (the memory went back to the OS, with the completed sequence then). */
++#define RADV_PS5_BOFREE_SPARSE 0x01u
++#define RADV_PS5_BOFREE_IMPORTED 0x02u
++#define RADV_PS5_BOFREE_DIRECT 0x04u
++#define RADV_PS5_BOFREE_PLACED 0x08u
++#define RADV_PS5_BOFREE_DEFERRED 0x10u
++#define RADV_PS5_BOFREE_RELEASED 0x20u
++#define RADV_PS5_BOFREE_PLACED_UNMAPPED 0x40u
++struct radv_ps5_bofree {
++   uint64_t id; /* 1, 2, ... in destruction order; 0 = an empty slot */
++   uint64_t va, bytes, alloc_seq;
++   uint64_t destroy_ns, destroy_submitted, destroy_completed;
++   uint64_t retire_seq, defer_ns;
++   uint64_t release_ns, release_completed;
++   uint32_t flags;
++};
++void radv_ps5_bofree_destroyed(struct radv_ps5_bo *bo, uint32_t flags);
++void radv_ps5_bofree_deferred(struct radv_ps5_bo *bo);
++void radv_ps5_bofree_released(struct radv_ps5_bo *bo, uint64_t completed);
++void radv_ps5_bofree_placed_unmapped(struct radv_ps5_bo *bo);
++/* Copies up to max records whose range overlaps [lo, hi), newest first; returns how many. */
++unsigned radv_ps5_bofree_find(uint64_t lo, uint64_t hi, struct radv_ps5_bofree *out, unsigned max);
++/* How many buffers the ring has seen, and the age in ns of the oldest it still holds. */
++void radv_ps5_bofree_stats(uint64_t *total, uint64_t *oldest_age_ns);
+ #endif
+ 
+ /* The sync object type: binary, signalled by a submission's sequence number or
+@@ -304,6 +343,10 @@
+  * sticky for the life of the process. Exported (vulkan_ps5.sym). */
+ __attribute__((visibility("default"))) int ps5wl_radv_gpu_retire_state(void);
+ 
++/* 1 while a stall dump has been printed for the oldest submission and the GPU has not completed anything since, else 0: lets the compositor
++ * poll the core's GPU registers faster while it lasts. Any thread, no lock. Exported (vulkan_ps5.sym). */
++__attribute__((visibility("default"))) int ps5wl_radv_stall_active(void);
++
+ /* One line per live RADV device in this process: age, direct bytes (VRAM domain and GTT domain) and live buffers. Writes at most
+  * size bytes (NUL-terminated); returns the number of devices. Exported (vulkan_ps5.sym). */
+ __attribute__((visibility("default"))) int ps5wl_radv_memory_by_device(char *out, size_t size);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -40,13 +40,14 @@
+ }
+ 
+ #ifdef __PROSPERO__
+-/* Where live BOs are, for the stall dump (radv_ps5_va_extent): open-addressed by start address, written under a lock, read without one. A slot's
+- * bytes are stored before its start is released, and a freed slot becomes a tombstone before it is reused. A full table drops the BO (the dump
+- * then calls its addresses unknown). */
++/* Where BOs are, for the stall dump (radv_ps5_va_extent, radv_ps5_va_lookup): open-addressed by start address, written under a lock, read without
++ * one. A slot's other fields are stored before its start is released, and a freed slot becomes a tombstone before it is reused. A full table drops
++ * the BO (the dump then calls its addresses unknown). */
+ #define RADV_PS5_VA_SLOTS 65536u
+ #define RADV_PS5_VA_TOMB UINT64_C(1)
+ static struct {
+-   uint64_t start, bytes;
++   uint64_t start, bytes, alloc_seq;
++   uint32_t sparse;
+ } radv_ps5_va_slots[RADV_PS5_VA_SLOTS];
+ static simple_mtx_t radv_ps5_va_lock = SIMPLE_MTX_INITIALIZER;
+ 
+@@ -57,7 +58,7 @@
+ }
+ 
+ void
+-radv_ps5_va_track(uint64_t va, uint64_t bytes)
++radv_ps5_va_track(uint64_t va, uint64_t bytes, uint64_t alloc_seq, bool sparse)
+ {
+    if (va <= RADV_PS5_VA_TOMB || !bytes)
+       return;
+@@ -67,6 +68,8 @@
+       const uint64_t start = radv_ps5_va_slots[slot].start;
+       if (start == 0 || start == RADV_PS5_VA_TOMB) {
+          __atomic_store_n(&radv_ps5_va_slots[slot].bytes, bytes, __ATOMIC_RELAXED);
++         __atomic_store_n(&radv_ps5_va_slots[slot].alloc_seq, alloc_seq, __ATOMIC_RELAXED);
++         __atomic_store_n(&radv_ps5_va_slots[slot].sparse, sparse, __ATOMIC_RELAXED);
+          __atomic_store_n(&radv_ps5_va_slots[slot].start, va, __ATOMIC_RELEASE);
+          break;
+       }
+@@ -92,7 +95,7 @@
+ }
+ 
+ bool
+-radv_ps5_va_extent(uint64_t va, uint64_t *end)
++radv_ps5_va_lookup(uint64_t va, struct radv_ps5_va_info *info)
+ {
+    for (uint32_t slot = 0; slot < RADV_PS5_VA_SLOTS; slot++) {
+       const uint64_t start = __atomic_load_n(&radv_ps5_va_slots[slot].start, __ATOMIC_ACQUIRE);
+@@ -100,12 +103,126 @@
+          continue;
+       const uint64_t bytes = __atomic_load_n(&radv_ps5_va_slots[slot].bytes, __ATOMIC_RELAXED);
+       if (va - start < bytes) {
+-         *end = start + bytes;
++         info->start = start;
++         info->bytes = bytes;
++         info->alloc_seq = __atomic_load_n(&radv_ps5_va_slots[slot].alloc_seq, __ATOMIC_RELAXED);
++         info->sparse = __atomic_load_n(&radv_ps5_va_slots[slot].sparse, __ATOMIC_RELAXED) != 0;
+          return true;
+       }
+    }
+    return false;
+ }
++
++/* The memory the dump may read: a sparse range is not, since not all of its pages are mapped. */
++bool
++radv_ps5_va_extent(uint64_t va, uint64_t *end)
++{
++   struct radv_ps5_va_info info;
++   if (!radv_ps5_va_lookup(va, &info) || info.sparse)
++      return false;
++   *end = info.start + info.bytes;
++   return true;
++}
++
++/* The last RADV_PS5_BOFREE_SLOTS destroyed buffers (struct radv_ps5_bofree): one record per buffer, made when RADV destroys it, completed when
++ * the memory release is queued on the queue and when the memory goes back to the OS. A record is found again through the buffer's bofree_id; a
++ * record that has been overwritten since is not touched. Every update takes the lock, which is a leaf: nothing is called while it is held. */
++#define RADV_PS5_BOFREE_SLOTS 1024u
++static struct radv_ps5_bofree radv_ps5_bofree_ring[RADV_PS5_BOFREE_SLOTS];
++static uint64_t radv_ps5_bofree_total;
++static simple_mtx_t radv_ps5_bofree_lock = SIMPLE_MTX_INITIALIZER;
++
++static struct radv_ps5_bofree *
++radv_ps5_bofree_record(uint64_t id)
++{
++   struct radv_ps5_bofree *const record = &radv_ps5_bofree_ring[id % RADV_PS5_BOFREE_SLOTS];
++   return id && record->id == id ? record : NULL;
++}
++
++void
++radv_ps5_bofree_destroyed(struct radv_ps5_bo *bo, uint32_t flags)
++{
++   struct radv_ps5_queue *const queue = bo->queue;
++   simple_mtx_lock(&radv_ps5_bofree_lock);
++   const uint64_t id = ++radv_ps5_bofree_total;
++   radv_ps5_bofree_ring[id % RADV_PS5_BOFREE_SLOTS] = (struct radv_ps5_bofree){
++      .id = id,
++      .va = bo->base.va,
++      .bytes = bo->memory.bytes ? bo->memory.bytes : bo->base.size,
++      .alloc_seq = bo->alloc_seq,
++      .destroy_ns = os_time_get_nano(),
++      .destroy_submitted = queue ? p_atomic_read(&queue->submitted_seq) : 0,
++      .destroy_completed = queue ? p_atomic_read(&queue->completed_seq) : 0,
++      .flags = flags,
++   };
++   bo->bofree_id = id;
++   simple_mtx_unlock(&radv_ps5_bofree_lock);
++}
++
++void
++radv_ps5_bofree_deferred(struct radv_ps5_bo *bo)
++{
++   simple_mtx_lock(&radv_ps5_bofree_lock);
++   struct radv_ps5_bofree *const record = radv_ps5_bofree_record(bo->bofree_id);
++   if (record) {
++      record->retire_seq = bo->retire_seq;
++      record->defer_ns = os_time_get_nano();
++      record->flags |= RADV_PS5_BOFREE_DEFERRED;
++   }
++   simple_mtx_unlock(&radv_ps5_bofree_lock);
++}
++
++void
++radv_ps5_bofree_released(struct radv_ps5_bo *bo, uint64_t completed)
++{
++   simple_mtx_lock(&radv_ps5_bofree_lock);
++   struct radv_ps5_bofree *const record = radv_ps5_bofree_record(bo->bofree_id);
++   if (record) {
++      record->release_ns = os_time_get_nano();
++      record->release_completed = completed;
++      record->flags |= RADV_PS5_BOFREE_RELEASED;
++   }
++   simple_mtx_unlock(&radv_ps5_bofree_lock);
++}
++
++void
++radv_ps5_bofree_placed_unmapped(struct radv_ps5_bo *bo)
++{
++   simple_mtx_lock(&radv_ps5_bofree_lock);
++   struct radv_ps5_bofree *const record = radv_ps5_bofree_record(bo->bofree_id);
++   if (record)
++      record->flags |= RADV_PS5_BOFREE_PLACED_UNMAPPED;
++   simple_mtx_unlock(&radv_ps5_bofree_lock);
++}
++
++unsigned
++radv_ps5_bofree_find(uint64_t lo, uint64_t hi, struct radv_ps5_bofree *out, unsigned max)
++{
++   unsigned n = 0;
++   simple_mtx_lock(&radv_ps5_bofree_lock);
++   for (uint64_t i = 0; i < RADV_PS5_BOFREE_SLOTS && i < radv_ps5_bofree_total && n < max; i++) {
++      const struct radv_ps5_bofree *const record = radv_ps5_bofree_record(radv_ps5_bofree_total - i);
++      if (record && record->bytes && lo < record->va + record->bytes && hi > record->va)
++         out[n++] = *record;
++   }
++   simple_mtx_unlock(&radv_ps5_bofree_lock);
++   return n;
++}
++
++void
++radv_ps5_bofree_stats(uint64_t *total, uint64_t *oldest_age_ns)
++{
++   simple_mtx_lock(&radv_ps5_bofree_lock);
++   *total = radv_ps5_bofree_total;
++   *oldest_age_ns = 0;
++   if (radv_ps5_bofree_total) {
++      const uint64_t oldest = radv_ps5_bofree_total > RADV_PS5_BOFREE_SLOTS ? radv_ps5_bofree_total - RADV_PS5_BOFREE_SLOTS + 1 : 1;
++      const struct radv_ps5_bofree *const record = radv_ps5_bofree_record(oldest);
++      if (record)
++         *oldest_age_ns = os_time_get_nano() - record->destroy_ns;
++   }
++   simple_mtx_unlock(&radv_ps5_bofree_lock);
++}
+ #endif
+ 
+ static VkResult
+@@ -149,6 +266,10 @@
+       bo->base.use_global_list = true;
+       bo->base.initial_domain = domain;
+       bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
++      bo->alloc_seq = ws->queue ? p_atomic_read(&ws->queue->submitted_seq) : 0;
++#ifdef __PROSPERO__
++      radv_ps5_va_track(bo->base.va, bo->memory.bytes, bo->alloc_seq, true);
++#endif
+       *out_bo = &bo->base;
+       return VK_SUCCESS;
+    }
+@@ -204,8 +325,9 @@
+    }
+ 
+    p_atomic_inc(&ws->live_bos);
++   bo->alloc_seq = ws->queue ? p_atomic_read(&ws->queue->submitted_seq) : 0;
+ #ifdef __PROSPERO__
+-   radv_ps5_va_track(bo->base.va, bo->memory.bytes);
++   radv_ps5_va_track(bo->base.va, bo->memory.bytes, bo->alloc_seq, false);
+ #endif
+    p_atomic_inc(&ws->allocs_total);
+    p_atomic_add(window32 ? &ws->bytes_32bit : (flags & RADEON_FLAG_NO_CPU_ACCESS) ? &ws->bytes_gpu_only : &ws->bytes_cpu,
+@@ -310,7 +432,14 @@
+    struct radv_ps5_bo *const bo = radv_ps5_bo(base);
+    if (!bo)
+       return;
++#ifdef __PROSPERO__
++   radv_ps5_bofree_destroyed(bo, (bo->sparse ? RADV_PS5_BOFREE_SPARSE : 0) | (bo->imported ? RADV_PS5_BOFREE_IMPORTED : 0) |
++                                    (bo->direct_handle ? RADV_PS5_BOFREE_DIRECT : 0) | (bo->placed ? RADV_PS5_BOFREE_PLACED : 0));
++#endif
+    if (bo->sparse) {
++#ifdef __PROSPERO__
++      radv_ps5_va_untrack(bo->base.va);
++#endif
+       bo->retire_sparse = true;
+       radv_ps5_queue_defer_bo(ws->queue, bo);
+       return;
+@@ -336,8 +465,12 @@
+       p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+    else
+       p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
+-   if (bo->placed)
++   if (bo->placed) {
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
++#ifdef __PROSPERO__
++      radv_ps5_bofree_placed_unmapped(bo);
++#endif
++   }
+    if (bo->direct_handle)
+       ps5wl_radv_direct_drop(bo);
+    else
+@@ -439,8 +572,9 @@
+    bo->base.initial_domain = RADEON_DOMAIN_GTT;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
+    p_atomic_inc(&ws->live_bos);
++   bo->alloc_seq = ws->queue ? p_atomic_read(&ws->queue->submitted_seq) : 0;
+ #ifdef __PROSPERO__
+-   radv_ps5_va_track(bo->base.va, bo->memory.bytes);
++   radv_ps5_va_track(bo->base.va, bo->memory.bytes, bo->alloc_seq, false);
+ #endif
+    p_atomic_add(&ws->bytes_cpu, bo->memory.bytes);
+    p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -358,7 +358,11 @@
+  * with (PS5_Vulkan R90: GLV_INV | GL1_INV | GL2_INV).  RADV pairs GLM with every
+  * L2 write-back/invalidate it emits; the packet this replaced (GCR 0x30c) left
+  * the metadata cache untouched at every submission boundary. */
+-#define RADV_PS5_COMPLETION_WORDS 8
++/* The completion is the drain first (CS, PS and VS partial flushes and PFP_SYNC_ME, radv_ps5_drain_words), then the RELEASE_MEM. The
++ * RELEASE_MEM's bottom-of-pipe event waits for the draws, not for compute waves (radv_cs.c: the event is emitted "after the CS_PARTIAL_FLUSH
++ * before, VS/PS partial flushes are always implied"): without the drain the marker, which is what retires a submission's fences, buffers and
++ * ring words, could be written while the last dispatches of the submission still ran. */
++#define RADV_PS5_COMPLETION_WORDS 16
+ #define RADV_PS5_COMPLETION_EVENT 20u
+ /* Bit n of the GCR field is bit 12 + n of the RELEASE_MEM header dword. */
+ #define RADV_PS5_GCR_GLM_WB (1u << 0)
+@@ -372,9 +376,12 @@
+    (RADV_PS5_GCR_GLM_WB | RADV_PS5_GCR_GLM_INV | RADV_PS5_GCR_GLV_INV | RADV_PS5_GCR_GL1_INV |           \
+     RADV_PS5_GCR_GL2_INV | RADV_PS5_GCR_GL2_WB | RADV_PS5_GCR_SEQ_FORWARD)
+ 
++static uint32_t *radv_ps5_drain_words(uint32_t *at);
++
+ static void
+ radv_ps5_completion_words(uint32_t *words, uint64_t marker_address, uint32_t value)
+ {
++   words = radv_ps5_drain_words(words);
+    words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
+    words[1] = (RADV_PS5_COMPLETION_GCR << 12) | (5u << 8) | RADV_PS5_COMPLETION_EVENT;
+    words[2] = 0x20000000u; /* DATA_SEL(1): the 32-bit value; DST_SEL(0): memory */
+@@ -930,6 +937,7 @@
+  *    gives the ring up. */
+ #define RADV_PS5_ACQUIRE_WORDS 8u
+ #define RADV_PS5_DRAIN_WORDS 8u
++_Static_assert(RADV_PS5_COMPLETION_WORDS == RADV_PS5_DRAIN_WORDS + 8, "the completion is the drain and a RELEASE_MEM");
+ #define RADV_PS5_ACQUIRE_GCR                                                                                  \
+    (1u /* GLI_INV all */ | (1u << 4) /* GLM_WB */ | (1u << 5) /* GLM_INV */ | (1u << 7) /* GLK_INV */ |      \
+     (1u << 8) /* GLV_INV */ | (1u << 9) /* GL1_INV */ | (1u << 14) /* GL2_INV */ | (1u << 15) /* GL2_WB */)
+diff --git a/src/amd/vulkan/vulkan_ps5.sym b/src/amd/vulkan/vulkan_ps5.sym
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -27,6 +27,7 @@
+ 		ps5wl_radv_shared_map_retain;
+ 		ps5wl_radv_shared_map_release;
+ 		ps5wl_radv_shared_map_charge;
++		ps5wl_radv_stall_active;
+ 		radv_ps5_cache_profile;
+ 	local:
+ 		*;

@@ -785,12 +785,46 @@ void ps5wl_session_core_hb_direct(void) {
 	atomic_store_explicit(&ps5wl_core_hb_direct, true, memory_order_relaxed);
 #endif
 }
+#if PS5WL_PF
+extern void *ps5wl_vulkan_symbol(const char *name) __attribute__((weak));
+
+/* True when `ns` has passed since *last (CLOCK_MONOTONIC), and moves *last to now then. Only the follower thread calls it. */
+static bool core_line_interval(struct timespec *last, int64_t ns) {
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+		return true;
+	const int64_t delta = (int64_t)(now.tv_sec - last->tv_sec) * 1000000000 + (now.tv_nsec - last->tv_nsec);
+	if (last->tv_sec != 0 && delta < ns)
+		return false;
+	*last = now;
+	return true;
+}
+
+/* The core's `pf core gc` line (GPU registers, ps5_diag/ps5_gpuhang.c, written from a thread of its own whatever the pf layers) reaches the relay once a
+ * second, once per 100 ms while a RADV stall dump is outstanding (ps5wl_radv_stall_active). A `msg=` line (Sony's fault text) and a line with a latched
+ * GCVM fault always pass: they are the evidence. */
+static bool core_gc_line_due(const char *line) {
+	static struct timespec last;
+	static int (*stall_active)(void);
+	if (strstr(line, " msg=\"") != NULL || strstr(line, " gcvm=0@0:0 ") == NULL)
+		return true;
+	if (stall_active == NULL && ps5wl_vulkan_symbol != NULL)
+		stall_active = (int (*)(void))ps5wl_vulkan_symbol("ps5wl_radv_stall_active");
+	return core_line_interval(&last, stall_active != NULL && stall_active() ? 100000000 : 1000000000);
+}
+#endif
 static void core_line_network(const char *line) {
 #if PS5WL_PF
-	/* With the window-boundary poll installed it already forwarded this hb. */
-	if (atomic_load_explicit(&ps5wl_core_hb_direct, memory_order_relaxed) &&
-			!strncmp(line, "pf core hb ", 11))
+	if (!strncmp(line, "pf core gc ", 11) && !core_gc_line_due(line))
 		return;
+	/* With the window-boundary poll installed it already forwarded the hb lines at the window boundaries; between them, and with the pf windows off,
+	 * nobody else does, so one a second still passes. */
+	if (atomic_load_explicit(&ps5wl_core_hb_direct, memory_order_relaxed) &&
+			!strncmp(line, "pf core hb ", 11)) {
+		static struct timespec last_hb;
+		if (!core_line_interval(&last_hb, 1000000000))
+			return;
+	}
 	ps5log("%s", line);
 #else
 	wlr_log(WLR_INFO, "%s", line);

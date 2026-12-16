@@ -110,6 +110,48 @@ wait_equal(uint32_t *at, const uint32_t *slot, uint32_t ref)
    return at;
 }
 
+
+/* Patch 0092: a fake table of live buffers and a fake ring of destroyed ones. */
+static bool fake_live;         /* a live buffer covers 0x4054e00000 + 0x200000 */
+static bool fake_freed_on;     /* a destroyed one is returned for a query that starts at 0x4054e70000 */
+static struct radv_ps5_stall_free fake_freed;
+static unsigned freed_queries;
+
+static bool
+fake_bo_lookup(void *user, uint64_t va, struct radv_ps5_stall_bo *bo)
+{
+   (void)user;
+   if (!fake_live || va < UINT64_C(0x4054e00000) || va >= UINT64_C(0x4054e00000) + 0x200000)
+      return false;
+   *bo = (struct radv_ps5_stall_bo){.start = UINT64_C(0x4054e00000), .bytes = 0x200000, .alloc_seq = 100};
+   return true;
+}
+
+static unsigned
+fake_bo_freed(void *user, uint64_t lo, uint64_t hi, struct radv_ps5_stall_free *out, unsigned max)
+{
+   (void)user;
+   if (lo != UINT64_C(0x4054e70000) || !fake_freed_on || !max)
+      return 0;
+   CHECK(hi == lo + 0xc000); /* the register after the pair, 0xbff0, plus 16: a fill's last offset and its store */
+   freed_queries++;
+   out[0] = fake_freed;
+   return 1;
+}
+
+static void
+run_gap_dump(const uint32_t *stream, uint32_t count)
+{
+   struct radv_ps5_stall_env env = {.line = collect,
+                                    .extent = extent,
+                                    .address32_hi = 2,
+                                    .bo_lookup = fake_bo_lookup,
+                                    .bo_freed = fake_bo_freed,
+                                    .stuck_seq = 59436};
+   line_count = 0;
+   radv_ps5_stall_dump(&env, stream, count);
+   CHECK(line_count == env.lines && env.lines <= RADV_PS5_STALL_MAX_LINES);
+}
 static uint32_t *probe_slot;
 static uint32_t probe_value;
 
@@ -437,6 +479,94 @@ main(void)
       CHECK(has("stall gap dispatch first i=0 ") && has("cs=0x0 code=not_in_winsys"));
       CHECK(has("stall gap dispatch user mask=0x0000 (no user SGPR written before it)"));
       CHECK(count_prefix("radv/ps5: stall gap draw ") == 0 && count_prefix("radv/ps5: stall gap dispatch ptr ") == 0);
+      *slot_b = 0;
+   }
+
+   /* Patch 0092: the dispatch that opens the gap is a buffer fill (the shader's address is the pair u2/u3 = 0x40:54e70000, u4 its last offset,
+    * u5 the value). The pair is read as a 64-bit address and looked up in the live buffers; a destroyed buffer that holds it is listed with
+    * what its release waited for. */
+   {
+      uint32_t *const slot_a = (uint32_t *)(known + 3456);
+      uint32_t *const slot_b = (uint32_t *)(known + 3520);
+      *slot_a = 2;
+      *slot_b = 3;
+      static uint32_t stream[512];
+      at = stream;
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      at = wait_equal(at, slot_b, 3);
+      *at++ = PKT3(0x76, 4); /* COMPUTE_USER_DATA_2..5 */
+      *at++ = RADV_PS5_STALL_CS_USER_REG + 2;
+      *at++ = 0x54e70000u;
+      *at++ = 0x40;
+      *at++ = 0xbff0;
+      *at++ = 0;
+      *at++ = PKT3(0x15, 3); /* DISPATCH_DIRECT 48x1x1, initiator 0x2047 */
+      *at++ = 48;
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 0x2047;
+      at = wait_equal(at, slot_b, 4);
+      const uint32_t stream_count = (uint32_t)(at - stream);
+
+      /* A live buffer holds it. */
+      fake_live = true;
+      fake_freed_on = false;
+      run_gap_dump(stream, stream_count);
+      CHECK(has("stall gap dispatch user mask=0x003c u2=0x54e70000 u3=0x00000040 u4=0x0000bff0 u5=0x00000000"));
+      CHECK(has("stall gap dispatch va u2/u3=0x4054e70000 span=0xc000 bo=0x4054e00000+0x200000 off=0x70000 alloc_seq=100"));
+      CHECK(count_prefix("radv/ps5: stall gap dispatch freed ") == 0);
+      /* The pair's registers are not read again as 32-bit pointers; u4 is, u5 (zero) is not. */
+      CHECK(count_prefix("radv/ps5: stall gap dispatch ptr ") == 1);
+      CHECK(has("stall gap dispatch ptr u4=0x0000bff0 addr=0x20000bff0 not in winsys memory bo=untracked"));
+
+      /* Nothing live holds it, and a destroyed buffer that did had its memory released before the stuck submission completed. */
+      fake_live = false;
+      fake_freed_on = true;
+      fake_freed = (struct radv_ps5_stall_free){.va = UINT64_C(0x4054e00000), .bytes = 0x200000, .alloc_seq = 100, .destroy_ms_ago = 250,
+                                                .destroy_submitted = 59000, .destroy_completed = 58990, .retire_seq = 59000,
+                                                .release_ms_ago = 200, .release_completed = 59010, .deferred = true, .released = true};
+      freed_queries = 0;
+      run_gap_dump(stream, stream_count);
+      CHECK(has("stall gap dispatch va u2/u3=0x4054e70000 span=0xc000 bo=untracked"));
+      CHECK(freed_queries == 1 && count_prefix("radv/ps5: stall gap dispatch freed ") == 1);
+      CHECK(has("stall gap dispatch freed bo=0x4054e00000+0x200000 alloc_seq=100 destroyed_ms=250 destroy_sub=59000 destroy_cmp=58990 "
+                "retire_seq=59000 deferred=1 released=1 release_ms=200 release_cmp=59010 stuck_seq=59436 waits_for_stuck=0 uaf=1"));
+
+      /* Queued for release behind a sequence past the stuck one: waits for it, nothing released. */
+      fake_freed.released = false;
+      fake_freed.retire_seq = 60000;
+      run_gap_dump(stream, stream_count);
+      CHECK(has("retire_seq=60000 deferred=1 released=0 release_ms=- release_cmp=- stuck_seq=59436 waits_for_stuck=1 uaf=0"));
+
+      /* Not queued yet (a registered direct buffer whose vkr resource still holds the memory). */
+      fake_freed.deferred = false;
+      fake_freed.retire_seq = 0;
+      run_gap_dump(stream, stream_count);
+      CHECK(has("deferred=0 released=0 release_ms=- release_cmp=- stuck_seq=59436 waits_for_stuck=na uaf=0"));
+
+      /* A stream whose dispatch has no 64-bit pair prints no va line. */
+      fake_freed_on = false;
+      run_gap_dump(stream, stream_count);
+      CHECK(count_prefix("radv/ps5: stall gap dispatch va ") == 1);
+      uint32_t no_pair[32];
+      at = no_pair;
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      at = wait_equal(at, slot_b, 3);
+      *at++ = PKT3(0x76, 2);
+      *at++ = RADV_PS5_STALL_CS_USER_REG;
+      *at++ = 0x1000;
+      *at++ = 0x1234;
+      *at++ = PKT3(0x15, 3);
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 1;
+      at = wait_equal(at, slot_b, 4);
+      run_gap_dump(no_pair, (uint32_t)(at - no_pair));
+      CHECK(count_prefix("radv/ps5: stall gap dispatch va ") == 0 && count_prefix("radv/ps5: stall gap dispatch ptr ") == 2);
+      fake_live = false;
       *slot_b = 0;
    }
 

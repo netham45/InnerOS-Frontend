@@ -261,6 +261,20 @@ initiator, compute shader), `stall gap dispatch user` (the user SGPRs written be
 `stall gap dispatch ptr uN=... addr= w0 w1 w2 w3` (each SGPR read as the low half of a 32-bit pointer,
 `address32_hi << 32 | SGPR`, and the first four dwords there).
 
+`0092-ps5-radv-stall-dump-bo-history.patch` makes the stall dump name the buffer behind a stuck pointer.
+RADV hands a buffer address to a compute shader as two user SGPRs, so adjacent registers whose high one
+is 1..0xff are read as one 64-bit address (`stall gap dispatch va uK/uK+1= span= bo=<start>+<size> off=
+alloc_seq=`, or `bo=untracked`; the register after the pair, below 64 MiB, is the byte extent behind
+it: a buffer fill's last offset). The winsys keeps a ring of the last 1024 destroyed buffers
+(`radv_ps5_bofree_*`: when RADV destroyed each, the submitted and completed sequences then, the
+sequence its memory release waits for, when the memory went back), and the dump lists destroyed
+buffers overlapping each pointer (`stall gap dispatch freed ... waits_for_stuck= uaf=`; `uaf=1`: the
+memory was released while the completed sequence was below the stuck submission's). `stall bofree`
+prints the ring and the deferred queue; `ps5wl_radv_stall_active()` says whether a stall dump is
+outstanding. The patch also puts the drain (CS, PS and VS partial flushes, `PFP_SYNC_ME`) in front of the
+submission's completion `RELEASE_MEM`: the bottom-of-pipe event does not wait for compute waves, and the
+marker retires the submission's fences, buffers and ring words.
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at
