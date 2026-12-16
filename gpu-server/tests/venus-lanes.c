@@ -19,7 +19,7 @@ struct trace {
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     bool release_first;
-    unsigned finished;
+    unsigned finished, entered;
     unsigned completed[6], ncompleted;
     uint32_t heads[300];
     atomic_uint nheads;
@@ -36,6 +36,8 @@ static void run(void *data)
     const struct action *a = data;
     struct trace *t = a->trace;
     pthread_mutex_lock(&t->mutex);
+    t->entered |= 1u << a->id;
+    pthread_cond_broadcast(&t->cond);
     while (a->hold && !t->release_first) pthread_cond_wait(&t->cond, &t->mutex);
     assert(t->ncompleted < 6);
     t->completed[t->ncompleted++] = a->id;
@@ -596,7 +598,10 @@ static void test_ring(bool stop)
     assert(!clock_gettime(CLOCK_REALTIME, &until));
     until.tv_sec += 2;
     pthread_mutex_lock(&t.mutex);
-    while (!(t.finished & 2)) assert(!pthread_cond_timedwait(&t.cond, &t.mutex, &until));
+    /* Stop only once the held job is running on a worker: a job still queued
+     * when the ring stops is dropped by design, which would race this test. */
+    while (!(t.finished & 2) || !(t.entered & 1))
+        assert(!pthread_cond_timedwait(&t.cond, &t.mutex, &until));
     assert(t.finished == 2 && vkr_ring_load_head(ring) == start);
     struct stop_arg stopping = { .ring = ring };
     pthread_t stopper;

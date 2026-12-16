@@ -157,7 +157,8 @@ static void test_pending_allocation(struct vkr_context *ctx, struct vkr_device *
         alloc_result = fail ? VK_ERROR_OUT_OF_POOL_MEMORY : VK_SUCCESS;
         assert(allocate(ctx, dev, &pool, 1, &id,
                         (VkDescriptorSetLayout)&set_layout) == VK_SUCCESS);
-        VkDescriptorSet named = id;
+        /* The decoder hands a pending ID to the bind tagged. */
+        VkDescriptorSet named = (VkDescriptorSet)((uintptr_t)id | VKR_PENDING_SET_TAG);
         struct vn_command_vkCmdBindDescriptorSets bind = {
             .commandBuffer = (VkCommandBuffer)&cmd,
             .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -279,7 +280,7 @@ static VKAPI_ATTR void VKAPI_CALL fake_wire_update(
 }
 
 struct descriptor_wire {
-    uint8_t bytes[192];
+    uint8_t bytes[256];
     size_t size;
 };
 
@@ -385,6 +386,109 @@ static void test_bind_wire(struct vkr_context *ctx, struct vkr_device *dev)
            !ctx->decoder.native_descriptors);
     atomic_store(&ctx->cs_fatal_error, false);
     ctx->decoder.native_descriptor_payloads = false;
+    assert(vkr_object_table_remove(&ctx->object_table, cmd.base.id, &cmd.base));
+    assert(vkr_object_table_remove(&ctx->object_table, layout.base.id, &layout.base));
+}
+
+static VkDescriptorSet seen_sets[20];
+static uint32_t seen_count;
+
+static VKAPI_ATTR void VKAPI_CALL fake_wire_pending_bind(VkCommandBuffer cmd, VkPipelineBindPoint point,
+        VkPipelineLayout layout, uint32_t first, uint32_t count, const VkDescriptorSet *sets,
+        uint32_t dynamics, const uint32_t *offsets)
+{
+    (void)offsets;
+    assert(cmd == (VkCommandBuffer)(uintptr_t)59 && point == VK_PIPELINE_BIND_POINT_GRAPHICS);
+    assert(layout == (VkPipelineLayout)(uintptr_t)79 && !first && !dynamics);
+    assert(count <= 20);
+    memcpy(seen_sets, sets, count * sizeof(*sets));
+    seen_count = count;
+}
+
+/* Immediate bind of freshly allocated sets, no update: the bind goes through the
+ * real decoder while the allocation is still queued. */
+static struct descriptor_wire pending_bind_wire(uint64_t cmd, uint64_t layout,
+                                                uint64_t first_id, uint32_t count)
+{
+    struct descriptor_wire w = {0};
+    put32(&w, VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT);
+    put32(&w, 0);
+    put64(&w, cmd);
+    put32(&w, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    put64(&w, layout);
+    put32(&w, 0); put32(&w, count); put64(&w, count);
+    for (uint32_t i = 0; i < count; i++) put64(&w, first_id + i);
+    put32(&w, 0); put64(&w, 0);
+    return w;
+}
+
+static void test_pending_bind_wire(struct vkr_context *ctx, struct vkr_device *dev)
+{
+    struct vkr_descriptor_pool pool = { .base = {
+        .id = 960, .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL, .handle.descriptor_pool = native_pool,
+    }, .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT };
+    struct vkr_descriptor_set_layout set_layout = { .base = {
+        .id = 961, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+        .handle.descriptor_set_layout = (VkDescriptorSetLayout)(uintptr_t)211,
+    } };
+    struct vkr_command_pool command_pool = { .base = {
+        .id = 962, .type = VK_OBJECT_TYPE_COMMAND_POOL,
+    } };
+    struct vkr_command_buffer cmd = { .base = {
+        .id = 963, .type = VK_OBJECT_TYPE_COMMAND_BUFFER,
+        .handle.command_buffer = (VkCommandBuffer)(uintptr_t)59,
+    }, .pool = &command_pool, .device = dev };
+    struct vkr_pipeline_layout layout = { .base = {
+        .id = 964, .type = VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+        .handle.pipeline_layout = (VkPipelineLayout)(uintptr_t)79,
+    } };
+    vkr_context_add_object(ctx, &cmd.base);
+    vkr_context_add_object(ctx, &layout.base);
+    struct vkr_ring ring = { .dispatch = ctx->dispatch, .started = true };
+    struct vkr_lane_ring lanes = { .queue = venus_lanes_create(true, &ring.started),
+                                   .ctx = ctx, .ring = &ring, .collect = true };
+    assert(lanes.queue);
+    vkr_lane_current = &lanes;
+    dev->proc_table.CmdBindDescriptorSets = fake_wire_pending_bind;
+    alloc_result = VK_SUCCESS;
+    /* count 1 is recorded behind the allocation; 17 exceeds the record arrays
+     * and runs inline after a drain. */
+    for (unsigned wide = 0; wide < 2; wide++) {
+        const uint32_t count = wide ? 17 : 1;
+        VkDescriptorSet ids[17];
+        for (uint32_t i = 0; i < count; i++) ids[i] = (VkDescriptorSet)(uintptr_t)(970 + i);
+        if (wide) {
+            /* allocate() passes one layout; the published sets use none. */
+            assert(allocate(ctx, dev, &pool, 16, ids + 1, VK_NULL_HANDLE) == VK_SUCCESS);
+            vkr_lanes_flush(&lanes);
+        }
+        assert(allocate(ctx, dev, &pool, 1, ids, (VkDescriptorSetLayout)&set_layout) == VK_SUCCESS);
+        assert(venus_lanes_pending(lanes.queue) && !vkr_context_get_object(ctx, 970));
+        const struct descriptor_wire w = pending_bind_wire(cmd.base.id, layout.base.id, 970, count);
+        seen_count = 0;
+        vkr_cs_decoder_set_buffer_stream(&ctx->decoder, w.bytes, w.size);
+        assert(vkr_cs_decoder_has_command(&ctx->decoder));
+        vn_dispatch_command(&ring.dispatch);
+        assert(!vkr_context_get_fatal(ctx) && !ctx->decoder.pending_descriptors);
+        vkr_cs_decoder_reset(&ctx->decoder);
+        assert(wide ? seen_count == count : !seen_count && venus_lanes_pending(lanes.queue));
+        vkr_lanes_flush(&lanes);
+        assert(seen_count == count && !vkr_context_get_fatal(ctx));
+        for (uint32_t i = 0; i < count; i++) {
+            const struct vkr_descriptor_set *set = vkr_context_get_object(ctx, 970 + i);
+            assert(set && seen_sets[i] == set->base.handle.descriptor_set);
+        }
+        vkr_descriptor_pool_release(ctx, &pool);
+    }
+    /* An ID that is neither published nor pending is still fatal. */
+    const struct descriptor_wire unknown = pending_bind_wire(cmd.base.id, layout.base.id, 990, 1);
+    vkr_cs_decoder_set_buffer_stream(&ctx->decoder, unknown.bytes, unknown.size);
+    vn_dispatch_command(&ring.dispatch);
+    assert(vkr_context_get_fatal(ctx) && !ctx->decoder.pending_descriptors);
+    vkr_cs_decoder_reset(&ctx->decoder);
+    atomic_store(&ctx->cs_fatal_error, false);
+    vkr_lane_current = NULL;
+    venus_lanes_destroy(lanes.queue);
     assert(vkr_object_table_remove(&ctx->object_table, cmd.base.id, &cmd.base));
     assert(vkr_object_table_remove(&ctx->object_table, layout.base.id, &layout.base));
 }
@@ -524,6 +628,7 @@ int main(void)
     venus_ring_metrics = NULL;
     atomic_store(&ctx.cs_fatal_error, false);
     test_pending_allocation(&ctx, &dev);
+    test_pending_bind_wire(&ctx, &dev);
     test_descriptor_lanes(&ctx, &dev, &pool);
     vkr_descriptor_pool_release(&ctx, &pool);
     assert(!ctx.object_table.count);

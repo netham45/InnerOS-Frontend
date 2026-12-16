@@ -1,0 +1,163 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: resolve binds of descriptor sets still pending in a lane
+
+Since 0137 a vkCmdBindDescriptorSets no longer drains the lane queue while an
+allocation is outstanding, but the decoder looked the set up in the object table
+and made the ring fatal for an ID its commit had not inserted yet. While a lane
+bind decodes, an ID the queue holds as pending now comes back tagged instead of
+failing. The bind depends on the allocation as before; if the queue drained
+between decode and record, or the bind runs inline, the tag is resolved through
+the published wrapper.
+
+---
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -73,6 +73,7 @@
+ #endif
+    bool native_descriptors;
+    bool native_descriptor_payloads;
++   bool pending_descriptors;
+ 
+    atomic_bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+@@ -325,6 +326,11 @@
+                  dec->pf_ctx_id, VKR_PF_OBJECT_MUTEX);
+ }
+ 
++/* Descriptor set IDs are counters; bit 63 never names a wrapper pointer. */
++#define VKR_PENDING_SET_TAG (UINT64_C(1) << 63)
++bool
++vkr_lanes_pending_descriptor(uint64_t id);
++
+ static inline uint64_t
+ vkr_cs_decoder_lookup(const struct vkr_cs_decoder *dec,
+                       vkr_object_id id, VkObjectType type, bool native)
+@@ -346,6 +352,15 @@
+    if (likely(actual == type))
+       return value;
+ 
++   /* A lane bind may name a set whose allocation is queued but not yet
++    * committed. Hand back the ID, tagged; the bind resolves it after the
++    * commit.
++    */
++   if (unlikely(!slot && type == VK_OBJECT_TYPE_DESCRIPTOR_SET &&
++                dec->pending_descriptors && !native &&
++                vkr_lanes_pending_descriptor(id)))
++      return id | VKR_PENDING_SET_TAG;
++
+    vkr_log("object %" PRIu64 " has type %d, not %d", id, actual, type);
+    vkr_cs_decoder_set_fatal(dec);
+    return 0;
+--- a/src/venus/vkr_lanes.c
++++ b/src/venus/vkr_lanes.c
+@@ -214,6 +214,16 @@
+ }
+ 
+ bool
++vkr_lanes_pending_descriptor(uint64_t id)
++{
++   const struct vkr_lane_ring *s = vkr_lane_current;
++   const void *native;
++   unsigned lane, ticket;
++   return s && s->queue && !(id & VKR_PENDING_SET_TAG) &&
++          venus_lanes_pending_set(s->queue, id, &native, &lane, &ticket);
++}
++
++bool
+ vkr_lanes_inline(struct vn_dispatch_context *dispatch)
+ {
+    struct vkr_lane_ring *s = collecting(dispatch);
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -377,6 +377,29 @@
+    VKR_CMD_CALL(CmdSetStencilReference, args, args->faceMask, args->reference);
+ }
+ 
++/* Set to NULL, so a job whose pending allocation is lost skips its bind. */
++static const VkDescriptorSet lost_set = VK_NULL_HANDLE;
++
++/* The lane decode tags set IDs whose allocation was still queued. Inline
++ * execution drained the queue first, so the commit has published them. */
++static bool
++resolve_pending_sets(struct vn_dispatch_context *dispatch,
++                     const struct vn_command_vkCmdBindDescriptorSets *args)
++{
++   for (uint32_t i = 0; i < args->descriptorSetCount; i++) {
++      const uint64_t id = (uint64_t)(uintptr_t)args->pDescriptorSets[i];
++      if (!(id & VKR_PENDING_SET_TAG))
++         continue;
++      struct vkr_object *obj = vkr_context_get_object(dispatch->data, id & ~VKR_PENDING_SET_TAG);
++      if (!obj || obj->type != VK_OBJECT_TYPE_DESCRIPTOR_SET) {
++         vkr_context_set_fatal(dispatch->data);
++         return false;
++      }
++      ((VkDescriptorSet *)args->pDescriptorSets)[i] = (VkDescriptorSet)obj;
++   }
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
+                                      struct vn_command_vkCmdBindDescriptorSets *args)
+@@ -401,14 +424,35 @@
+          job->dynamic_count = args->dynamicOffsetCount;
+          uint64_t keys[LANE_CMD_ARRAY];
+          for (uint32_t i = 0; i < job->count; i++) {
+-            const uint64_t id = (uint64_t)(uintptr_t)args->pDescriptorSets[i];
++            uint64_t id = (uint64_t)(uintptr_t)args->pDescriptorSets[i];
+             const void *pending = NULL;
+             unsigned lane = 0, ticket = 0;
+-            if (!args->descriptor_handles_native &&
+-                venus_lanes_pending_set(vkr_lane_current->queue, id, &pending, &lane, &ticket)) {
++            bool unresolved = false;
++            if (!args->descriptor_handles_native && (id & VKR_PENDING_SET_TAG)) {
++               id &= ~VKR_PENDING_SET_TAG;
++               if (!venus_lanes_pending_set(vkr_lane_current->queue, id, &pending, &lane, &ticket)) {
++                  /* A full queue drained since the decode: the commit has published it. */
++                  struct vkr_object *obj = vkr_context_get_object(vkr_lane_current->ctx, id);
++                  if (obj && obj->type == VK_OBJECT_TYPE_DESCRIPTOR_SET) {
++                     ((VkDescriptorSet *)args->pDescriptorSets)[i] = (VkDescriptorSet)obj;
++                     id = 0;
++                  } else {
++                     /* The allocation failed; its commit already made the ring fatal. */
++                     vkr_context_set_fatal(vkr_lane_current->ctx);
++                     pending = &lost_set;
++                     unresolved = true;
++                  }
++               }
++            } else {
++               id = 0;
++            }
++            if (id) {
+                job->sets[i] = VK_NULL_HANDLE;
+                keys[i] = 0;
+                venus_lanes_depend_on_allocation(vkr_lane_current->queue, job, lane, ticket);
++            } else if (unresolved) {
++               job->sets[i] = VK_NULL_HANDLE;
++               keys[i] = 0;
+             } else {
+                if (!args->descriptor_handles_native)
+                   vn_replace_VkDescriptorSet_handle(&((VkDescriptorSet *)args->pDescriptorSets)[i]);
+@@ -423,6 +467,8 @@
+       }
+    }
+    VKR_LANE_FALLBACK();
++   if (!args->descriptor_handles_native && !resolve_pending_sets(dispatch, args))
++      return;
+    vn_replace_vkCmdBindDescriptorSets_args_handle(args);
+    vk->CmdBindDescriptorSets(args->commandBuffer, args->pipelineBindPoint, args->layout,
+                             args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
+--- a/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
++++ b/src/venus/venus-protocol/vn_protocol_renderer_command_buffer.h
+@@ -8491,9 +8491,11 @@
+     struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
+     args.descriptor_handles_native = dec->native_descriptor_payloads;
+     dec->native_descriptors = args.descriptor_handles_native;
++    dec->pending_descriptors = !args.descriptor_handles_native;
+     vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkCmdBindDescriptorSets_args_temp(ctx->decoder, &args);
+     dec->native_descriptors = false;
++    dec->pending_descriptors = false;
+     vn_cs_decoder_unlock_objects(ctx->decoder);
+     if (!args.commandBuffer) {
+         vn_cs_decoder_set_fatal(ctx->decoder);

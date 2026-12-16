@@ -126,10 +126,6 @@ static unsigned lane_mode, lane_context;
 
 void venus_profile_start(void)
 {
-#if PS5WL_PF
-    if (!ps5pf_enabled("venus"))
-        return;
-#endif
     unsigned every = 0, pc = 0, context = 0, lanes = 0;
 #ifdef PS5WL_PS5
     FILE *f = fopen("/data/inneros/venus-profile", "r");
@@ -146,11 +142,21 @@ void venus_profile_start(void)
         if (sscanf(env, "%u %u %u %u", &every, &pc, &context, &lanes) < 1)
             every = pc = context = lanes = 0;
     }
-    opcode_every = every >= 2 && every <= 65536 ? every : 0;
-    if (opcode_every) ps5log("gpud venus timing enabled one batch in %u", opcode_every);
-    if (pc == 1) venus_pc_start(context);
+    /* Lanes are an execution mode, not a profiler: honour them even when the
+     * Venus profiling gate is off. Only timing and PC sampling need the gate. */
+    bool profiling = true;
+#if PS5WL_PF
+    profiling = ps5pf_enabled("venus");
+#endif
+    if (profiling) {
+        opcode_every = every >= 2 && every <= 65536 ? every : 0;
+        if (opcode_every) ps5log("gpud venus timing enabled one batch in %u", opcode_every);
+        if (pc == 1) venus_pc_start(context);
+    }
     lane_mode = lanes <= 2 ? lanes : 0;
     lane_context = context;
+    ps5log("gpud venus lanes mode=%u context=%u profiling=%d", lane_mode, lane_context,
+           profiling);
 }
 
 unsigned venus_lane_mode(uint32_t context)
