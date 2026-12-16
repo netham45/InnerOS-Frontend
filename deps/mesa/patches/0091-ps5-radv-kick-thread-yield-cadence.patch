@@ -1,0 +1,273 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the kick thread yields at most every 6 ms, at once for a sync-fd export or a drained queue
+
+A shipping title yields once per frame, right after the frame's last submission (Gears of War: sceAgcSuspendPoint at 0x54c113 and
+0x54c3ca directly after its submit routine 0xd5ac50, which submits the async compute buffers, the flip, a fence release and one
+sceAgcDriverSubmitDcb, and at 0x5553e4 once at start-up), never once per submission. The kick thread made one after every
+vkQueueSubmit, and Venus makes many a frame. The kernel does not ask for that: a suspend point within 45 s (watchdog 0xa89950),
+for a process suspend within the 1401 tries of 0xc93c30 (about 70 s); a process taking the ring over waits up to 200 ms for the
+marker of the newest suspend point, so what matters is the work behind the marker (bounded by the 64 Kword parts and the backlog
+cap of 0087, whose suspend points between the parts of an oversized submission stay), not how often it is made.
+
+The kick thread now makes its suspend point when RADV_PS5_KICK_INTERVAL_NS (6 ms, radv_ps5_suspend.h, the one constant) has passed
+since the last suspend point of either caller (radv_ps5_kick_delay_ns, host tested), and at once
+- when a submission signals a semaphore whose sync-fd has already been exported (radv_ps5_sync_signals_export, checked in
+  radv_ps5_cs_submit before the AGC calls; radv_ps5_kick_urgent_hint): the frame is leaving for the compositor, whose present is
+  not on this device and so cannot be seen otherwise;
+- when every submission made has run (radv_ps5_queue_poll >= submitted_seq, looked at every millisecond while it waits): nothing is
+  left to wait for.
+Submissions made while it waits share the suspend point, as before (kick_coalesced). A submission may now start up to 6 ms later
+than with a suspend point per submission (the console starts one without a suspend point after it up to a refresh late, PS5_Vulkan
+R68); the interval bounds that.
+
+The beacon's gpuq line gains kickwhy=urgent/idle/timed, the kick thread's suspend points by reason.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1446,6 +1446,7 @@
+  * reached the suspend point before it, so the lock is held that long; radv_ps5_suspend_point_age_ns says how long. */
+ static simple_mtx_t radv_ps5_sp_lock = SIMPLE_MTX_INITIALIZER;
+ static uint64_t radv_ps5_sp_since_ns;
++static uint64_t radv_ps5_sp_last_ns; /* when the newest suspend point of either caller returned */
+ 
+ int
+ radv_ps5_suspend_point(void)
+@@ -1455,6 +1456,7 @@
+    __atomic_store_n(&radv_ps5_sp_since_ns, started, __ATOMIC_RELAXED);
+    const int32_t result = sceAgcSuspendPoint();
+    __atomic_store_n(&radv_ps5_sp_since_ns, 0, __ATOMIC_RELAXED);
++   __atomic_store_n(&radv_ps5_sp_last_ns, os_time_get_nano(), __ATOMIC_RELAXED);
+    p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
+    simple_mtx_unlock(&radv_ps5_sp_lock);
+    return result;
+@@ -1471,17 +1473,32 @@
+ /* Without a suspend point after it the console starts a submission up to a
+  * refresh late (PS5_Vulkan R68), and the suspend point took about 0.3 ms a
+  * submission of the submitting thread (RPCS3's renderer: 2,000 of them in
+- * 10 s). A thread of its own makes it instead, as soon as a submission is
+- * made; submissions made while it is at one share the next. It sleeps in the
+- * kernel until the GPU has reached the suspend point before its own
+- * (radv_ps5_suspend.h), which the submitting thread does not have to. The
+- * suspend points between the parts of one submission are made by the submission
+- * itself (radv_ps5_cs.c), through the same radv_ps5_suspend_point. */
++ * 10 s). A thread of its own makes it instead; submissions made while it is
++ * waiting or at one share the next. A shipping title yields once per frame, right
++ * after the frame's last submission (Gears of War: 0x54c113, 0x54c3ca, after
++ * the submit routine 0xd5ac50), never once per submission, so the thread does
++ * not either: it waits until RADV_PS5_KICK_INTERVAL_NS has passed since the last
++ * suspend point, and makes it at once when a submission exports a sync-fd
++ * (radv_ps5_kick_urgent_hint: the frame leaves for the compositor) or when the
++ * queue has drained. It sleeps in the kernel until the GPU has reached the
++ * suspend point before its own (radv_ps5_suspend.h), which the submitting
++ * thread does not have to. The suspend points between the parts of one
++ * submission are made by the submission itself (radv_ps5_cs.c), through the
++ * same radv_ps5_suspend_point; they bound the work behind the marker. */
++static bool radv_ps5_kick_urgent;
+ static mtx_t radv_ps5_kick_lock;
+ static cnd_t radv_ps5_kick_wanted;
+ static bool radv_ps5_kick_pending;
+ static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
+ 
++/* Nothing is waiting for the GPU: every submission made has run. */
++static bool
++radv_ps5_kick_queue_idle(void)
++{
++   struct radv_ps5_queue *const queue = radv_ps5_queue_get();
++   return !queue || radv_ps5_queue_poll(queue) >= p_atomic_read(&queue->submitted_seq);
++}
++
+ #if defined(__PROSPERO__) && PS5WL_PF
+ static struct radv_ps5_pf_kick {
+    uint64_t cookie;
+@@ -1502,6 +1519,31 @@
+    for (;;) {
+       while (!radv_ps5_kick_pending)
+          cnd_wait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock);
++      /* The cadence of radv_ps5_suspend.h: at once on a submit that exports a sync-fd, or when the queue has drained, else once
++       * RADV_PS5_KICK_INTERVAL_NS has passed since the last suspend point of either caller. A new submission or a hint wakes the
++       * wait; the queue is looked at every millisecond. */
++      enum { KICK_URGENT, KICK_IDLE, KICK_TIMED } why = KICK_TIMED;
++      for (;;) {
++         const bool urgent = radv_ps5_kick_urgent;
++         mtx_unlock(&radv_ps5_kick_lock);
++         const bool idle = !urgent && radv_ps5_kick_queue_idle();
++         const uint64_t delay = radv_ps5_kick_delay_ns(os_time_get_nano(), __atomic_load_n(&radv_ps5_sp_last_ns, __ATOMIC_RELAXED),
++                                                       urgent, idle);
++         mtx_lock(&radv_ps5_kick_lock);
++         if (delay == 0 || radv_ps5_kick_urgent) {
++            why = radv_ps5_kick_urgent ? KICK_URGENT : idle ? KICK_IDLE : KICK_TIMED;
++            break;
++         }
++         struct timespec until;
++         clock_gettime(CLOCK_REALTIME, &until);
++         const uint64_t step = MIN2(delay, UINT64_C(1000000));
++         const uint64_t at_ns = (uint64_t)until.tv_nsec + step;
++         until.tv_sec += (time_t)(at_ns / UINT64_C(1000000000));
++         until.tv_nsec = (long)(at_ns % UINT64_C(1000000000));
++         cnd_timedwait(&radv_ps5_kick_wanted, &radv_ps5_kick_lock, &until);
++      }
++      ps5m_add(why == KICK_URGENT ? &ps5m_gq.kick_urgent : why == KICK_IDLE ? &ps5m_gq.kick_idle : &ps5m_gq.kick_timed, 1);
++      radv_ps5_kick_urgent = false;
+       radv_ps5_kick_pending = false;
+ #if defined(__PROSPERO__) && PS5WL_PF
+       struct radv_ps5_pf_kick kick;
+@@ -1547,6 +1589,17 @@
+       thrd_detach(thread);
+ }
+ 
++/* The next submission's suspend point is made at once (a submission that exports a sync-fd is about to leave for the compositor). */
++void
++radv_ps5_kick_urgent_hint(void)
++{
++   call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
++   mtx_lock(&radv_ps5_kick_lock);
++   radv_ps5_kick_urgent = true;
++   cnd_signal(&radv_ps5_kick_wanted);
++   mtx_unlock(&radv_ps5_kick_lock);
++}
++
+ /* kick: ask the kick thread for the suspend point that follows the submission; a part that is not the last of a submission is followed
+  * by one its caller makes (radv_ps5_suspend_point). */
+ #if defined(__PROSPERO__) && PS5WL_PF
+@@ -2080,6 +2133,11 @@
+ }
+ 
+ void
++radv_ps5_kick_urgent_hint(void)
++{
++}
++
++void
+ radv_ps5_submit_times(uint64_t times[3])
+ {
+    times[0] = times[1] = times[2] = 0;
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -196,6 +196,10 @@
+  * until the GPU has reached the one before it); 0 when none is. For the stall dump. */
+ uint64_t radv_ps5_suspend_point_age_ns(void);
+ 
++/* The kick thread's next suspend point is made at once instead of when RADV_PS5_KICK_INTERVAL_NS has passed
++ * (radv_ps5_suspend.h): the submission about to be made exports a sync-fd, the frame is leaving for the compositor. */
++void radv_ps5_kick_urgent_hint(void);
++
+ /* The nanoseconds radv_ps5_submit spent since the last call, in the cache
+  * flush, in sceAgcDriverSubmitDcb and in sceAgcSuspendPoint (called with the
+  * submit lock held, as radv_ps5_submit is). */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h
+@@ -99,6 +99,7 @@
+ struct ps5m_gq_stat {
+    uint64_t agc_n, agc_fail, agc_rc, agc_us_max; /* sceAgcDriverSubmitDcb: calls, nonzero results, last nonzero result, slowest */
+    uint64_t kick_n, kick_coalesced, kick_us_max; /* sceAgcSuspendPoint made by the kick thread, submissions that shared one, slowest */
++   uint64_t kick_urgent, kick_idle, kick_timed; /* kick thread suspend points made at once for a submit that exports a sync-fd, because the queue had drained, because the interval had passed */
+    uint64_t occ[5]; /* GPU queue depth (submitted - completed) at each ps5wl_radv_queue_state call: 0, 1-3, 4-15, 16-255, 256+ */
+    uint64_t sp_n, sp_fail, sp_us_max;         /* suspend points made between the parts of a submission, nonzero results, slowest (it sleeps until the one before it is reached) */
+    uint64_t split_n, parts_n, oversize_n;     /* submissions of more than one AGC submission, AGC submissions they made in all, units too large for RADV_PS5_SUSPEND_PART_DW */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -1250,7 +1250,7 @@
+             " agc=%" PRIu64 "/%" PRIu64 "/0x%" PRIx64 "/%" PRIu64 " kick=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " lost=%d"
+             " occ=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+             " sp=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " parts=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+-            " backlog=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
++            " backlog=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " kickwhy=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+             submitted, completed, depth, oldest_ms, ring_head, defer_count, defer_bytes >> 20,
+             ps5m_load(&ps5m_gq.agc_n), ps5m_load(&ps5m_gq.agc_fail), ps5m_load(&ps5m_gq.agc_rc), ps5m_load(&ps5m_gq.agc_us_max),
+             ps5m_load(&ps5m_gq.kick_n), ps5m_load(&ps5m_gq.kick_coalesced), ps5m_load(&ps5m_gq.kick_us_max), lost,
+@@ -1258,7 +1258,8 @@
+             ps5m_load(&ps5m_gq.occ[4]),
+             ps5m_load(&ps5m_gq.sp_n), ps5m_load(&ps5m_gq.sp_fail), ps5m_load(&ps5m_gq.sp_us_max),
+             ps5m_load(&ps5m_gq.split_n), ps5m_load(&ps5m_gq.parts_n), ps5m_load(&ps5m_gq.oversize_n),
+-            ps5m_load(&ps5m_gq.backlog_waits), ps5m_load(&ps5m_gq.backlog_us_sum), ps5m_load(&ps5m_gq.backlog_us_max));
++            ps5m_load(&ps5m_gq.backlog_waits), ps5m_load(&ps5m_gq.backlog_us_sum), ps5m_load(&ps5m_gq.backlog_us_max),
++            ps5m_load(&ps5m_gq.kick_urgent), ps5m_load(&ps5m_gq.kick_idle), ps5m_load(&ps5m_gq.kick_timed));
+    return 1;
+ }
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -294,6 +294,8 @@
+ VkResult radv_ps5_sync_wait_submitted(uint32_t wait_count, const struct vk_sync_wait *waits, uint64_t *seq);
+ /* Marks signals as signalled once the GPU has run seq. */
+ void radv_ps5_sync_signal_seq(uint32_t signal_count, const struct vk_sync_signal *signals, uint64_t seq);
++/* Whether any of signals has a sync-fd exported ahead of the submission that signals it: the frame is leaving for another process. */
++bool radv_ps5_sync_signals_export(uint32_t signal_count, const struct vk_sync_signal *signals);
+ VkResult radv_ps5_sync_copy_payloads(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
+                                      uint32_t signal_count, const struct vk_sync_signal *signals);
+ 
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -371,6 +371,20 @@
+    return VK_SUCCESS;
+ }
+ 
++bool
++radv_ps5_sync_signals_export(uint32_t signal_count, const struct vk_sync_signal *signals)
++{
++   if (signal_count == 0)
++      return false;
++   struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
++   bool exported = false;
++   mtx_lock(&queue->sync_lock);
++   for (uint32_t i = 0; i < signal_count && !exported; i++)
++      exported = radv_ps5_sync(signals[i].sync)->exports != NULL;
++   mtx_unlock(&queue->sync_lock);
++   return exported;
++}
++
+ void
+ radv_ps5_sync_signal_seq(uint32_t signal_count, const struct vk_sync_signal *signals, uint64_t seq)
+ {
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1393,6 +1393,10 @@
+    const uint64_t ticket = radv_ps5_queue_agc_ticket(queue);
+    if (!keep_lock)
+       simple_mtx_unlock(&queue->submit_lock);
++   /* A submission that signals a sync-fd already exported (the frame leaves for the compositor) is followed by a suspend point at
++    * once, as a title yields right after its frame's last submission (radv_ps5_suspend.h). */
++   if (radv_ps5_sync_signals_export(signal_count, signals))
++      radv_ps5_kick_urgent_hint();
+    radv_ps5_queue_agc_begin(queue, ticket);
+    /* The AGC calls, part by part: a suspend point after each part but the last, so the system can suspend the process and take the
+     * graphics ring between them (radv_ps5_suspend.h); the kick thread makes the one after the last. */
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
+@@ -61,6 +61,28 @@
+  * then L2 written back and the caches invalidated. The last part ends in the completion instead. */
+ #define RADV_PS5_PART_TAIL_DW 16u
+ 
++/* How often the kick thread makes the suspend point that follows a submission. A title makes one per frame, right after the
++ * frame's last submission (Gears of War: sceAgcSuspendPoint at 0x54c113 and 0x54c3ca, directly after its submit routine
++ * 0xd5ac50), never one per submission; a Venus frame is many submissions, and the compositor's present is not on this device. The
++ * kernel asks little: a suspend point within 45 s (watchdog 0xa89950) and, for a process suspend, within the 1401 tries of
++ * 0xc93c30 (about 70 s); a process taking the ring over waits 200 ms for the marker of the newest suspend point, so what
++ * matters is the work behind it, which the parts (RADV_PS5_SUSPEND_PART_DW) and the backlog cap bound, not how often it is made.
++ * So: at most one suspend point of the kick thread every RADV_PS5_KICK_INTERVAL_NS (about a third of a 60 Hz frame; the
++ * suspend points between the parts of an oversized submission count as the last one), made at once when the submission
++ * exports a sync-fd (the frame leaves for the compositor) or when every submission made has run (nothing is left to wait for). */
++#define RADV_PS5_KICK_INTERVAL_NS UINT64_C(6000000)
++
++/* Nanoseconds the kick thread still waits before its suspend point: 0 to make it now. last_ns is when the newest suspend point of
++ * either caller returned (0: none yet). */
++static inline uint64_t
++radv_ps5_kick_delay_ns(uint64_t now_ns, uint64_t last_ns, bool urgent, bool idle)
++{
++   if (urgent || idle || last_ns == 0 || now_ns < last_ns)
++      return 0;
++   const uint64_t elapsed = now_ns - last_ns;
++   return elapsed >= RADV_PS5_KICK_INTERVAL_NS ? 0 : RADV_PS5_KICK_INTERVAL_NS - elapsed;
++}
++
+ /* Where the AGC submissions of one RADV submission begin. The submission is a
+  * list of units, each from a place the GPU state is the preamble's to the next;
+  * an AGC submission holds whole units after one preamble. */

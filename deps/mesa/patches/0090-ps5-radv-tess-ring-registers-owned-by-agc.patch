@@ -1,0 +1,35 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the preamble leaves the tessellation ring registers to AGC
+
+The system owns VGT_TF_RING_SIZE, VGT_TF_MEMORY_BASE and VGT_HS_OFFCHIP_PARAM on the console. sceAgcDriverSetTFRing (kernel_1060.bin
+0x7357b1) writes 0x2278 (base >> 40), 0x226e (base >> 8) and 0x2262 (size >> 2) by MMIO, sceAgcDriverSetHsOffchipParam (0x7355a3)
+writes 0x226c, both after polling for an idle GPU; the context's copy is written back only at process start and create
+(0x733e60, from 0x37d88a and 0x73cf6d), and nothing writes them back when the graphics ring changes hands (own_gfx_ring 0x90ce40,
+release 0x90d0c0). The winsys already hands AGC the ring (queue->state.tess_rings_bo + tess_offchip_ring_size, tess_factor_ring_size)
+and the off-chip parameter (info->hs_offchip_param) before the first submission that needs them (radv_ps5_cs.c), so the values are
+the ones the preamble wrote: the same address, size and parameter. But the preamble wrote them again with SET_UCONFIG_REG at the start of
+every AGC submission and every part, which leaves our ring in the registers for whoever runs after a suspend point, a process
+that never sets them again after its own start. A shipping title sets them once (Gears of War: 0x555355 and 0x5553d8, then
+sceAgcSuspendPoint) and relies on the system.
+
+radv_emit_tess_factor_ring now adds the ring to the buffer list and emits nothing when the winsys takes the ring itself
+(ws->ctx_set_tess_factor_ring, which only the PS5 winsys sets). Other winsyses are unchanged.
+---
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -441,6 +441,14 @@
+ 
+    radv_cs_add_buffer(device->ws, cs->b, tess_rings_bo);
+ 
++   /* A winsys that takes the ring itself (ctx_set_tess_factor_ring: the PS5's, which hands it to sceAgcDriverSetTFRing and the
++    * off-chip size to sceAgcDriverSetHsOffchipParam) owns VGT_TF_RING_SIZE, VGT_HS_OFFCHIP_PARAM and VGT_TF_MEMORY_BASE: the system
++    * writes them by MMIO, restores them from the process's context only at process start, and writes them back nowhere on a
++    * handoff of the graphics ring. A SET_UCONFIG_REG of ours at the start of every part would leave our ring in the registers
++    * for whoever runs next. The values are the ones the winsys hands over (the same va, size and hs_offchip_param). */
++   if (device->ws->ctx_set_tess_factor_ring)
++      return;
++
+    ac_emit_cp_tess_rings(cs->b, &pdev->info, va);
+ }
+ 

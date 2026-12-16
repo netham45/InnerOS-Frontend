@@ -349,6 +349,34 @@ test_backlog(void)
    CHECK(waits > 0);
 }
 
+/* The kick thread's rule: once per RADV_PS5_KICK_INTERVAL_NS, at once for a sync-fd export or a drained queue. */
+static void
+test_kick_delay(void)
+{
+   const uint64_t last = 1000000000;
+   const uint64_t iv = RADV_PS5_KICK_INTERVAL_NS;
+   CHECK(iv == 6000000);
+   /* nothing since the last suspend point: wait out the rest of the interval */
+   CHECK(radv_ps5_kick_delay_ns(last, last, false, false) == iv);
+   CHECK(radv_ps5_kick_delay_ns(last + 1000000, last, false, false) == iv - 1000000);
+   CHECK(radv_ps5_kick_delay_ns(last + iv - 1, last, false, false) == 1);
+   /* the interval is over: now */
+   CHECK(radv_ps5_kick_delay_ns(last + iv, last, false, false) == 0);
+   CHECK(radv_ps5_kick_delay_ns(last + 10 * iv, last, false, false) == 0);
+   /* a sync-fd export or a drained queue: now, however recent the last one */
+   CHECK(radv_ps5_kick_delay_ns(last, last, true, false) == 0);
+   CHECK(radv_ps5_kick_delay_ns(last, last, false, true) == 0);
+   CHECK(radv_ps5_kick_delay_ns(last + 1, last, true, true) == 0);
+   /* none made yet, or a clock that went back: never wait */
+   CHECK(radv_ps5_kick_delay_ns(last, 0, false, false) == 0);
+   CHECK(radv_ps5_kick_delay_ns(last - 1, last, false, false) == 0);
+   /* never more than the interval, and it falls as time passes */
+   for (uint64_t t = 0; t < 2 * iv; t += 997) {
+      const uint64_t d = radv_ps5_kick_delay_ns(last + t, last, false, false);
+      CHECK(d <= iv && (t >= iv ? d == 0 : d == iv - t));
+   }
+}
+
 int
 main(void)
 {
@@ -359,6 +387,7 @@ main(void)
    test_cadence();
    test_frame();
    test_backlog();
+   test_kick_delay();
    printf("radv-suspend-parts: ok\n");
    return 0;
 }

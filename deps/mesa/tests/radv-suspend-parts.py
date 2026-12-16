@@ -121,6 +121,22 @@ def main():
     check(split is not None and 'cmd_buffer->gang.cs' in split and 'state->dma_is_busy' in split,
           'radv_split_cmd_stream_if_due defers while a gang stream or CP DMA is live')
 
+    # patch 0091: the kick thread makes its suspend point by radv_ps5_kick_delay_ns, at once for a sync-fd export or a drained queue
+    kick = function_body(platform, 'radv_ps5_kick_body')
+    check(kick is not None and 'radv_ps5_kick_delay_ns(' in kick and 'radv_ps5_kick_queue_idle()' in kick
+          and 'cnd_timedwait(' in kick and 'radv_ps5_suspend_point()' in kick, 'the kick thread waits by the cadence rule, then makes the suspend point')
+    check(re.search(r'radv_ps5_kick_urgent = false;\s*radv_ps5_kick_pending = false;', kick or ''),
+          'a suspend point of the kick thread consumes the urgent hint with the pending request')
+    spoint = function_body(platform, 'radv_ps5_suspend_point')
+    check(spoint is not None and 'radv_ps5_sp_last_ns' in spoint, 'both callers of radv_ps5_suspend_point count for the interval')
+    check('radv_ps5_kick_urgent_hint();' in cs and 'radv_ps5_sync_signals_export(signal_count, signals)' in cs,
+          'a submission that signals an exported sync-fd asks for the suspend point at once')
+    sync = function_body((winsys / 'radv_ps5_sync.c').read_text(), 'radv_ps5_sync_signals_export')
+    check(sync is not None and '->exports != NULL' in sync, 'the export probe looks at the sync-fd exports waiting for the signal')
+    check('RADV_PS5_KICK_INTERVAL_NS UINT64_C(6000000)' in header, 'the interval is one constant, 6 ms')
+    # the suspend points between parts stay (they bound the work behind the marker)
+    check(re.search(r'if \(i \+ 1 < parts\)\s*ops->suspend_point\(user, i\);', header), 'the suspend points between parts are kept')
+
     if failures:
         print('%d failure(s)' % failures)
         return 1
