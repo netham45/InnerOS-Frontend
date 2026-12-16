@@ -51,6 +51,7 @@ typedef struct __stack_t stack_t;
 #endif
 #include <sys/sysctl.h>
 #include <sys/user.h>
+#include "fd_census.h"
 /* This SDK ships the FreeBSD header but its Sony libc import library does
  * not export mallctl. Never require a missing symbol just for diagnostics. */
 extern int mallctl(const char *, void *, size_t *, void *, size_t)
@@ -1625,6 +1626,61 @@ static int host_kinfo_proc(pid_t pid, struct kinfo_proc *out, size_t *size) {
 	return 0;
 }
 
+/* The process's own open descriptors by type (kern.proc.filedesc = an array of struct kinfo_file) on the diagnostics worker: a descriptor leak shows as a
+ * growing total, or as a growing count under one vnode path.  Line formats: fd_census.h.  The core and gpud threads live in this process, so one table covers all. */
+#define HOST_FDS_MAP_MAX (64u * 1024u * 1024u)
+_Static_assert(KF_TYPE_VNODE == FD_KF_VNODE && KF_TYPE_SOCKET == FD_KF_SOCKET && KF_TYPE_PIPE == FD_KF_PIPE &&
+		KF_TYPE_FIFO == FD_KF_FIFO && KF_TYPE_KQUEUE == FD_KF_KQUEUE && KF_TYPE_SHM == FD_KF_SHM,
+		"fd_census.h KF_TYPE values differ from the SDK's sys/user.h");
+_Static_assert(offsetof(struct kinfo_file, kf_structsize) == 0, "kf_structsize must lead the kinfo_file record");
+/* Verified against Sony's 10.60 kernel (kernel_1060.bin): the kern.proc.filedesc handler (raw 0x74b940 -> 0x74aa50 with flags 1) fills a 0x570-byte record: kf_type at +4,
+ * kf_fd at +8, kf_path at +0x170, and kf_structsize = ((strlen(path) & ~7) + 0x178) per record (0x570 when no path).  The parser steps by kf_structsize. */
+_Static_assert(offsetof(struct kinfo_file, kf_type) == 4 && offsetof(struct kinfo_file, kf_fd) == 8 && offsetof(struct kinfo_file, kf_path) == 0x170 &&
+		sizeof(struct kinfo_file) == 0x570, "the SDK's kinfo_file differs from the layout verified in Sony's kernel");
+
+static void host_fd_census_sample(void) {
+	static const struct fd_census_layout layout = {
+		.type_off = offsetof(struct kinfo_file, kf_type),
+		.fd_off = offsetof(struct kinfo_file, kf_fd),
+		.path_off = offsetof(struct kinfo_file, kf_path),
+		.path_max = sizeof(((struct kinfo_file *)0)->kf_path),
+	};
+	char line[512];
+	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, getpid()};
+	size_t size = 0;
+	int rc = sysctl(mib, 4, NULL, &size, NULL, 0);
+	if (rc != 0 || size == 0 || size > HOST_FDS_MAP_MAX / 2) {
+		fd_census_format_failure(line, sizeof(line), "host-memory:", rc ? errno : E2BIG, size);
+		wlr_log(WLR_INFO, "%s", line);
+		return;
+	}
+	size += size / 2;   /* descriptors opened between the two calls */
+	char *records = malloc(size);
+	if (!records) {
+		fd_census_format_failure(line, sizeof(line), "host-memory:", ENOMEM, size);
+		wlr_log(WLR_INFO, "%s", line);
+		return;
+	}
+	size_t required = size;
+	struct fd_census census;
+	rc = sysctl(mib, 4, records, &size, NULL, 0) != 0 ? errno : fd_census_parse(records, size, &layout, &census);
+	free(records);
+	if (rc != 0) {
+		fd_census_format_failure(line, sizeof(line), "host-memory:", rc, required);
+		wlr_log(WLR_INFO, "%s", line);
+		return;
+	}
+	struct rlimit nofile;
+	const long long soft = getrlimit(RLIMIT_NOFILE, &nofile) != 0 ? -2 :
+			nofile.rlim_cur == RLIM_INFINITY ? -1 : (long long)nofile.rlim_cur;
+	fd_census_format_summary(line, sizeof(line), "host-memory:", &census, soft);
+	wlr_log(WLR_INFO, "%s", line);
+	for (unsigned rank = 0; rank < census.top_n; rank++) {
+		fd_census_format_top(line, sizeof(line), "host-memory:", &census, rank);
+		wlr_log(WLR_INFO, "%s", line);
+	}
+}
+
 static void host_memory_sample(void) {
 	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
 	size_t length = sizeof(epoch);
@@ -1708,6 +1764,7 @@ static void host_memory_sample(void) {
 	wlr_log(WLR_INFO, "host-memory: own-threads status=%d pid=%d live=%d returned=%zu",
 			thread_valid ? 0 : proc_rc ? proc_rc : EPROTO, pid,
 			thread_valid ? proc.ki_numthreads : -1, proc_size);
+	host_fd_census_sample();
 
 	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid()};
 	size_t size = 0;

@@ -104,7 +104,7 @@ if meson.is_cross_build()
       endif
     endforeach
     add_project_arguments('-DPS5WL_SESSION=1', language: 'c')
-    sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', 'src/kernel_copy_sync.c',
+    sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', 'src/kernel_copy_sync.c', 'src/fd_census.c',
       get_option('session_boot_c')]
     if get_option('rammap_c') == ''
       error('-Dsession=true needs -Drammap_c from the sealed core stage')
@@ -306,6 +306,8 @@ if not meson.is_cross_build()
   flip_pacing_test = executable('flip-pacing-test', 'tests/flip-pacing.c',
     include_directories: include_directories('src/backend/ps5'))
   test('ps5-flip-pacing', flip_pacing_test)
+  fd_census_test = executable('fd-census-test', ['tests/fd-census.c', 'src/fd_census.c'])
+  test('fd-census', fd_census_test)
   keyroute_test = executable('keyroute-test', ['tests/keyroute.c', 'src/keyroute.c'], dependencies: [xkbcommon])
   test('keyroute', keyroute_test)
   guest_clock_test = executable('guest-clock-test',

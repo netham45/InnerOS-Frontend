@@ -402,6 +402,17 @@ fails. Scanout requires a physical address and stays contiguous. The
 `radv/ps5: direct alloc` diagnostics give requested bytes, alignment,
 largest free aligned extent and the scatter result.
 
+The same 15-second `host-memory:` sampler logs the process's open descriptors
+(`kern.proc.filedesc`; the core and gpud threads share this table):
+`host-memory: own-fds status=0 total= vnode= socket= pipe= kqueue= shm= other= special= vnode_paths= nofile_soft=`
+and up to five `host-memory: own-fds vnode-top rank=N count=N path=...` lines (the vnode paths
+held by the most descriptors; `-` = no path from the kernel). `total` counts descriptors and is the
+sum of the six kinds (pipes include fifos); `special` is the cwd/root/text vnode references, which
+have no descriptor number; `nofile_soft` is the `RLIMIT_NOFILE` soft limit (-1 unlimited). A leak is a
+growing `total`, or a growing count under one path. A failed sysctl prints
+`own-fds status=<errno> required=<bytes>`. Parsing and formatting are `src/fd_census.c`
+(`meson test fd-census`).
+
 `native-cpu` logs the eight largest native thread-runtime deltas every 15
 seconds, including in-process gpud and the separate `lkl` kernel process.
 The sampler does not depend on the guest or the Wayland loop. The first
