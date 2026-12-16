@@ -66,7 +66,7 @@ index 18dab7e..957231b 100644
 +      do {
 +         VKR_RING_CPU_PAUSE();
 +         if (vkr_ring_load_tail(ring) != cur ||
-+             !__atomic_load_n(&ring->started, __ATOMIC_RELAXED))
++             !atomic_load_explicit(&ring->started, memory_order_relaxed))
 +            return;
 +         idle = venus_tick() - last_submit;
 +      } while ((int64_t)idle >= 0 && idle < poll->spin);

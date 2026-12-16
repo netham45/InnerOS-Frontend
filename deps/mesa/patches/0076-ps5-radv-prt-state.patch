@@ -126,7 +126,7 @@ diff --git src/amd/vulkan/winsys/ps5/radv_ps5_prt.c src/amd/vulkan/winsys/ps5/ra
     int32_t rc = prt_valid_locked(va, len) && prt_zero_block_locked() ? 0 : -1;
     for (uint64_t done = 0; !rc && done < len;) {
        const uint64_t at = va + done, offset = at & (PRT_ZERO_BYTES - 1);
-@@ -492,7 +522,40 @@
+@@ -492,7 +522,41 @@
     prt_log("zero va=0x%016" PRIx64 " len=0x%" PRIx64 " rc=0x%08" PRIx32, va, len, (uint32_t)rc);
     prt_record(false, va, len, rc);
     prt_changed();
@@ -144,6 +144,7 @@ diff --git src/amd/vulkan/winsys/ps5/radv_ps5_prt.c src/amd/vulkan/winsys/ps5/ra
 +
 +/* PR1, for ps5wl_radv_prt_state (radv_ps5_winsys.h). No lock: every field is an atomic, and the aperture lock may be held by a bind that
 + * is the thing being diagnosed. */
++int ps5wl_radv_prt_state(char *out, size_t size);
 +__attribute__((visibility("default"))) int
 +ps5wl_radv_prt_state(char *out, size_t size)
 +{
