@@ -108,6 +108,19 @@ def main():
 
     check('RADV_PS5_SUSPEND_PART_DW' in header and 'RADV_PS5_BACKLOG_MAX_DW' in header, 'the constants are in radv_ps5_suspend.h')
 
+    # patch 0089: every part starts with the drain and the preamble, every part but the last ends drained and written back, and
+    # a split is deferred while something lives in the hardware that a drain cannot give back
+    check(cs.count('radv_ps5_part_head_words(at)') == 2 and cs.count('radv_ps5_acquire_words(') == 2,
+          'both part starts use radv_ps5_part_head_words (the only other acquire is inside it)')
+    check(re.search(r'if \(unit->starts_part\) \{[^}]*?radv_ps5_part_tail_words\(at\);.*?radv_ps5_part_head_words\(at\);', cs, re.S),
+          'a part that is followed by another ends with radv_ps5_part_tail_words')
+    check('RADV_PS5_PART_TAIL_DW' in header and 'plan->count += RADV_PS5_PART_TAIL_DW + plan->preamble;' in header,
+          'the planner counts the tail of every part but the last')
+    cmdbuf = (Path(args.src) / 'src/amd/vulkan/radv_cmd_buffer.c').read_text()
+    split = function_body(cmdbuf, 'radv_split_cmd_stream_if_due')
+    check(split is not None and 'cmd_buffer->gang.cs' in split and 'state->dma_is_busy' in split,
+          'radv_split_cmd_stream_if_due defers while a gang stream or CP DMA is live')
+
     if failures:
         print('%d failure(s)' % failures)
         return 1

@@ -1,0 +1,347 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the stall dump follows each shader register by itself and prints the stuck gap's draws, first dispatch and its user data
+
+The seven collect-pf95b stall dumps and the newest one (pf110, seq 75031: groups done=2 not_reached=5,
+gap 913 draws and one dispatch, "verdict=stuck" for 30 s) printed vs=0x0 gs=0x0 es=0x0 hs=0x0 ls=0x0
+for every pipeline of the gap and "cs va=0x0" for its dispatch. The decoder took a shader address only
+from a SET_SH_REG that wrote the LO and the HI register of a stage together, but RADV writes
+COMPUTE_PGM_LO, SPI_SHADER_PGM_LO_* and the others one register at a time (a packet with cnt=1 and
+register 0x20c): the HI half is the preamble's (address32_hi >> 8, zero here). Only the pixel shader,
+whose LO, HI, RSRC1 and RSRC2 go out in one packet, showed.
+
+Every shader LO and HI register (PS, VS, GS, ES, HS, LS, compute) and the sixteen compute user-data
+registers are now tracked one by one (radv_ps5_sh_track, radv_ps5_sh_apply), by the stream walk of
+the stall dump (the pipeline table, the compute shader table) and by the packet scan (the compute
+shader of record that is read back as code). A shader address is known once its LO register has been
+written.
+
+For the gap of the stuck submission the dump now also prints
+  stall gap draw first|last i= off= name= count= ps= vs= gs= es= hs= ls=
+  stall gap dispatch first i= off= name= grid=XxYxZ init= cs= code=in_winsys|not_in_winsys
+  stall gap dispatch user mask= u0=... (the user SGPRs written before that dispatch)
+  stall gap dispatch ptr uN=... addr= w0 w1 w2 w3 (up to 8: each SGPR read as the low half of a 32-bit
+    pointer, address32_hi << 32 | SGPR, and the first four dwords there, or "not in winsys memory")
+so the compute dispatch that opens the gap (Shadow of the Tomb Raider's hair simulation runs there),
+its shader, its descriptor and push-constant pointers, and the pixel and vertex-side shaders of its
+first and last draw can be read from one log. The environment carries address32_hi for the pointer
+(the winsys passes RADV_PS5_ADDRESS32_HI; a PC test leaves it 0).
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+@@ -32,14 +32,70 @@
+ #define RADV_PS5_STALL_IB_TAIL 8
+ #define RADV_PS5_STALL_SHADER_BYTES 2048
+ /* Worst case: 1 hist + 40 tail + 256 waits + 1 + 48 pre + 16 probes x 2 + IBs 2 x (1 + 1 + 8) + 2 shaders x 64 = 526, plus the where block
+- * (1 groups + 3 group lines + 2 gap + 8 pipes + 4 compute + 12 edge packets + 4 slots + 1 progress = 35) and the winsys's own lines before the
+- * dump (submission, 2 queue, up to 4 overlaps and their total = 8): 569. */
++ * (1 groups + 3 group lines + 2 gap + 8 pipes + 4 compute + 12 edge packets + 2 draws + 1 dispatch + 1 user data + 8 pointers + 4 slots + 1 progress
++ * = 46) and the winsys's own lines before the dump (submission, agc, 2 queue, up to 4 overlaps and their total = 9): 581. */
+ #define RADV_PS5_STALL_MAX_LINES 640
+ 
+ /* SH register offset of COMPUTE_PGM_LO (0x2e0c) from the SH space base (0x2c00); PGM_HI follows. */
+ #define RADV_PS5_STALL_PGM_LO 0x20cu
+ #define RADV_PS5_STALL_PGM_HI 0x20du
+ 
++/* The shader address and user-data registers the dump follows, as SH register offsets (dwords from the SH base 0x2c00): the LO register of
++ * SPI_SHADER_PGM_*_PS, _VS, _GS, _ES, _HS, _LS and of COMPUTE_PGM; each one's HI register is the next. RADV writes a LO register alone (the HI
++ * half is the preamble's, address32_hi >> 8) or both in one packet, so every register is tracked by itself. */
++#define RADV_PS5_STALL_STAGES 7
++#define RADV_PS5_STALL_CS_STAGE 6
++/* COMPUTE_USER_DATA_0 (0x2e40) and the 15 user SGPRs after it. */
++#define RADV_PS5_STALL_CS_USER_REG 0x240u
++#define RADV_PS5_STALL_CS_USER 16
++static const uint16_t radv_ps5_stall_pgm_reg[RADV_PS5_STALL_STAGES] = {0x008, 0x048, 0x088, 0x0c8, 0x108, 0x148, RADV_PS5_STALL_PGM_LO};
++
++struct radv_ps5_sh_track {
++   uint32_t lo[RADV_PS5_STALL_STAGES], hi[RADV_PS5_STALL_STAGES];
++   uint32_t lo_seen;   /* bit k: stage k's PGM_LO has been written */
++   uint32_t user[RADV_PS5_STALL_CS_USER];
++   uint32_t user_mask; /* bit k: COMPUTE_USER_DATA_k has been written */
++};
++
++/* The stage's shader address, or 0 until its PGM_LO is written. */
++static inline uint64_t
++radv_ps5_sh_va(const struct radv_ps5_sh_track *t, uint32_t k)
++{
++   return ((t->lo_seen >> k) & 1) ? ((((uint64_t)t->hi[k] << 32) | t->lo[k]) << 8) : 0;
++}
++
++/* Applies one SET_SH_REG packet (body: the register offset, then the values) to the tracked registers; returns the stages whose PGM_LO or
++ * PGM_HI it wrote. */
++static uint32_t
++radv_ps5_sh_apply(struct radv_ps5_sh_track *t, const uint32_t *body, uint32_t avail)
++{
++   if (avail < 2)
++      return 0;
++   const uint32_t first = body[0] & 0xffff;
++   const uint32_t values = avail - 1;
++   uint32_t wrote = 0;
++   for (uint32_t k = 0; k < RADV_PS5_STALL_STAGES; k++) {
++      const uint32_t lo_reg = radv_ps5_stall_pgm_reg[k];
++      if (first <= lo_reg && lo_reg - first < values) {
++         t->lo[k] = body[1 + lo_reg - first];
++         t->lo_seen |= 1u << k;
++         wrote |= 1u << k;
++      }
++      if (first <= lo_reg + 1 && lo_reg + 1 - first < values) {
++         t->hi[k] = body[1 + lo_reg + 1 - first];
++         wrote |= 1u << k;
++      }
++   }
++   for (uint32_t k = 0; k < RADV_PS5_STALL_CS_USER; k++) {
++      const uint32_t reg = RADV_PS5_STALL_CS_USER_REG + k;
++      if (first <= reg && reg - first < values) {
++         t->user[k] = body[1 + reg - first];
++         t->user_mask |= 1u << k;
++      }
++   }
++   return wrote;
++}
++
+ struct radv_ps5_pm4_pkt {
+    uint32_t off; /* the header's dword index in the stream */
+    uint32_t hdr;
+@@ -120,6 +176,7 @@
+ {
+    memset(s, 0, sizeof(*s));
+    uint32_t at = 0;
++   struct radv_ps5_sh_track track = {0};
+    while (at < n) {
+       const uint32_t hdr = w[at];
+       const uint32_t type = hdr >> 30;
+@@ -182,33 +239,19 @@
+             s->ib_total++;
+          }
+          break;
+-      case 0x76:
++      case 0x76: {
+          s->setsh++;
+-         if (avail >= 2) {
+-            const uint32_t first = body[0] & 0xffff;
+-            const uint32_t values = avail - 1;
+-            bool have_lo = false, have_hi = false;
+-            uint32_t lo = 0, hi = 0;
+-            for (uint32_t i = 0; i < values; i++) {
+-               if (first + i == RADV_PS5_STALL_PGM_LO) {
+-                  lo = body[1 + i];
+-                  have_lo = true;
+-               } else if (first + i == RADV_PS5_STALL_PGM_HI) {
+-                  hi = body[1 + i];
+-                  have_hi = true;
+-               }
++         const uint32_t wrote = radv_ps5_sh_apply(&track, body, avail);
++         const uint64_t va = radv_ps5_sh_va(&track, RADV_PS5_STALL_CS_STAGE);
++         if (((wrote >> RADV_PS5_STALL_CS_STAGE) & 1) && va) {
++            s->shader_writes++;
++            if (va != s->shader[0]) {
++               s->shader[1] = s->shader[0]; /* a repeat of the older one just swaps the two */
++               s->shader[0] = va;
+             }
+-            /* RADV writes both in one packet; a packet with one of them leaves the other as it was. */
+-            if (have_lo && have_hi) {
+-               const uint64_t va = (((uint64_t)hi << 32) | lo) << 8;
+-               s->shader_writes++;
+-               if (va != s->shader[0]) {
+-                  s->shader[1] = s->shader[0]; /* a repeat of the older one just swaps the two */
+-                  s->shader[0] = va;
+-               }
+-            }
+          }
+          break;
++      }
+       default:
+          s->other++;
+          break;
+@@ -230,6 +273,8 @@
+     * completed sequence). Without sleep_us there is no progress probe. */
+    void (*sleep_us)(void *user, uint32_t us);
+    uint64_t (*progress)(void *user);
++   /* The high half of a 32-bit pointer in a user SGPR (the device's address32_hi); 0 on a PC, where the SGPR is the whole address. */
++   uint32_t address32_hi;
+ };
+ 
+ #if defined(__GNUC__)
+@@ -497,10 +542,89 @@
+    uint32_t count, max_x, max_y, max_z;
+ };
+ 
+-/* SH register offsets (dwords from the SH base 0x2c00) of SPI_SHADER_PGM_LO_PS, _VS, _GS, _ES, _HS, _LS and COMPUTE_PGM_LO; PGM_HI follows each. */
+-static const uint16_t radv_ps5_stall_pgm_reg[7] = {0x008, 0x048, 0x088, 0x0c8, 0x108, 0x148, 0x20c};
++/* The shaders and the compute user data in force at one draw or dispatch of the gap. */
++struct radv_ps5_stall_snap {
++   struct radv_ps5_pm4_pkt pkt;
++   uint32_t index;  /* among the gap's draws and dispatches */
++   uint32_t dim[4]; /* DISPATCH_DIRECT: grid x, y, z and the initiator; a draw: its vertex or index count */
++   uint64_t va[RADV_PS5_STALL_STAGES];
++   uint32_t user[RADV_PS5_STALL_CS_USER];
++   uint32_t user_mask;
++};
+ 
+ static void
++radv_ps5_stall_snap_take(struct radv_ps5_stall_snap *snap, uint32_t at, uint32_t hdr, uint32_t index, const uint32_t *dims, uint32_t ndims,
++                         const uint64_t *va, const struct radv_ps5_sh_track *track)
++{
++   snap->pkt = (struct radv_ps5_pm4_pkt){at, hdr};
++   snap->index = index;
++   for (uint32_t k = 0; k < 4; k++)
++      snap->dim[k] = k < ndims ? dims[k] : 0;
++   for (uint32_t k = 0; k < RADV_PS5_STALL_STAGES; k++)
++      snap->va[k] = va[k];
++   for (uint32_t k = 0; k < RADV_PS5_STALL_CS_USER; k++)
++      snap->user[k] = track->user[k];
++   snap->user_mask = track->user_mask;
++}
++
++static void
++radv_ps5_stall_print_draw_snap(struct radv_ps5_stall_env *env, const char *what, const struct radv_ps5_stall_snap *snap)
++{
++   const uint32_t op = (snap->pkt.hdr >> 8) & 0xff;
++   radv_ps5_stall_emit(env,
++                       "radv/ps5: stall gap draw %s i=%u off=%u name=%s count=%u ps=0x%llx vs=0x%llx gs=0x%llx es=0x%llx hs=0x%llx ls=0x%llx",
++                       what, snap->index, snap->pkt.off, radv_ps5_pm4_name(op), snap->dim[0], (unsigned long long)snap->va[0],
++                       (unsigned long long)snap->va[1], (unsigned long long)snap->va[2], (unsigned long long)snap->va[3],
++                       (unsigned long long)snap->va[4], (unsigned long long)snap->va[5]);
++}
++
++/* Pointers shown behind the dispatch's user SGPRs. */
++#define RADV_PS5_STALL_USER_PTRS 8
++
++/* The first dispatch of the gap: its grid, the compute shader, the user SGPRs written before it, and what each one points at when read as the
++ * low half of a 32-bit pointer (a descriptor set, a push constant buffer, a buffer address): the first four dwords there. */
++static void
++radv_ps5_stall_print_dispatch_snap(struct radv_ps5_stall_env *env, const struct radv_ps5_stall_snap *snap)
++{
++   const uint32_t op = (snap->pkt.hdr >> 8) & 0xff;
++   const uint64_t cs = snap->va[RADV_PS5_STALL_CS_STAGE];
++   uint64_t got;
++   char grid[64];
++   if (op == 0x15)
++      snprintf(grid, sizeof(grid), "%ux%ux%u init=0x%08x", snap->dim[0], snap->dim[1], snap->dim[2], snap->dim[3]);
++   else
++      snprintf(grid, sizeof(grid), "indirect");
++   radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch first i=%u off=%u name=%s grid=%s cs=0x%llx code=%s", snap->index, snap->pkt.off,
++                       radv_ps5_pm4_name(op), grid, (unsigned long long)cs,
++                       radv_ps5_stall_readable(env, cs, 4, &got) ? "in_winsys" : "not_in_winsys");
++   if (!snap->user_mask) {
++      radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch user mask=0x0000 (no user SGPR written before it)");
++      return;
++   }
++   char text[320];
++   int len = snprintf(text, sizeof(text), "radv/ps5: stall gap dispatch user mask=0x%04x", snap->user_mask);
++   for (uint32_t k = 0; k < RADV_PS5_STALL_CS_USER && len > 0 && (size_t)len < sizeof(text); k++)
++      if ((snap->user_mask >> k) & 1)
++         len += snprintf(text + len, sizeof(text) - (size_t)len, " u%u=0x%08x", k, snap->user[k]);
++   radv_ps5_stall_emit(env, "%s", text);
++   uint32_t shown = 0;
++   for (uint32_t k = 0; k < RADV_PS5_STALL_CS_USER && shown < RADV_PS5_STALL_USER_PTRS; k++) {
++      if (!((snap->user_mask >> k) & 1) || !snap->user[k])
++         continue;
++      shown++;
++      const uint64_t va = ((uint64_t)env->address32_hi << 32) | snap->user[k];
++      if (radv_ps5_stall_readable(env, va, 16, &got) && got >= 16) {
++         const volatile uint32_t *const p = (const volatile uint32_t *)(uintptr_t)va;
++         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx %08x %08x %08x %08x", k, snap->user[k],
++                             (unsigned long long)va, p[0], p[1], p[2], p[3]);
++      } else {
++         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx not in winsys memory", k, snap->user[k],
++                             (unsigned long long)va);
++      }
++   }
++}
++
++static void
+ radv_ps5_stall_gap_print(struct radv_ps5_stall_env *env, const char *what, uint32_t k, const struct radv_ps5_pm4_pkt *pkt, const uint32_t *w,
+                          uint32_t n)
+ {
+@@ -528,7 +652,9 @@
+    struct radv_ps5_pm4_pkt first[RADV_PS5_STALL_EDGE], last[RADV_PS5_STALL_EDGE];
+    memset(pipes, 0, sizeof(pipes));
+    memset(css, 0, sizeof(css));
+-   uint64_t cur[7] = {0, 0, 0, 0, 0, 0, 0};
++   uint64_t cur[RADV_PS5_STALL_STAGES] = {0, 0, 0, 0, 0, 0, 0};
++   struct radv_ps5_sh_track track = {0};
++   struct radv_ps5_stall_snap first_draw = {0}, last_draw = {0}, first_dispatch = {0};
+    uint32_t packets = 0, draws = 0, dispatches = 0, dma = 0, events = 0, acquire = 0, release = 0, setsh = 0, setctx = 0, setuc = 0, other = 0;
+    uint32_t tess_draws = 0, gs_draws = 0, overflow = 0, max_count = 0, edge_total = 0, cs_used = 0;
+    uint64_t sum_count = 0;
+@@ -546,18 +672,14 @@
+          const bool in = at >= lo;
+          packets += in;
+          switch (op) {
+-         case 0x76:
++         case 0x76: {
+             setsh += in;
+-            if (avail >= 2) {
+-               const uint32_t first_reg = body[0] & 0xffff;
+-               const uint32_t values = avail - 1;
+-               for (uint32_t k = 0; k < 7; k++) {
+-                  const uint32_t reg = radv_ps5_stall_pgm_reg[k];
+-                  if (first_reg <= reg && reg + 1 < first_reg + values)
+-                     cur[k] = (((uint64_t)body[1 + reg + 1 - first_reg] << 32) | body[1 + reg - first_reg]) << 8;
+-               }
+-            }
++            const uint32_t wrote = radv_ps5_sh_apply(&track, body, avail);
++            for (uint32_t k = 0; k < RADV_PS5_STALL_STAGES; k++)
++               if ((wrote >> k) & 1)
++                  cur[k] = radv_ps5_sh_va(&track, k);
+             break;
++         }
+          case 0x24: case 0x25: case 0x27: case 0x2c: case 0x2d: case 0x30: case 0x35: case 0x38:
+          case 0x15: case 0x16:
+             if (!in)
+@@ -574,6 +696,8 @@
+                   y = body[1];
+                   z = body[2];
+                }
++               if (dispatches == 1)
++                  radv_ps5_stall_snap_take(&first_dispatch, at, hdr, edge_total - 1, body, avail, cur, &track);
+                uint32_t c = 0;
+                while (c < cs_used && css[c].va != cur[6])
+                   c++;
+@@ -603,6 +727,9 @@
+                   cnt = body[2];
+                sum_count += cnt;
+                max_count = cnt > max_count ? cnt : max_count;
++               if (draws == 1)
++                  radv_ps5_stall_snap_take(&first_draw, at, hdr, edge_total - 1, &cnt, 1, cur, &track);
++               radv_ps5_stall_snap_take(&last_draw, at, hdr, edge_total - 1, &cnt, 1, cur, &track);
+                uint64_t key = UINT64_C(1469598103934665603);
+                for (uint32_t k = 0; k < 6; k++)
+                   key = (key ^ cur[k]) * UINT64_C(1099511628211);
+@@ -667,6 +794,12 @@
+    for (uint32_t c = 0; c < cs_used && c < RADV_PS5_STALL_CS_SHOWN; c++)
+       radv_ps5_stall_emit(env, "radv/ps5: stall gap cs #%u n=%u va=0x%llx max_grid=%ux%ux%u", c, css[c].count, (unsigned long long)css[c].va,
+                           css[c].max_x, css[c].max_y, css[c].max_z);
++   if (draws) {
++      radv_ps5_stall_print_draw_snap(env, "first", &first_draw);
++      radv_ps5_stall_print_draw_snap(env, "last", &last_draw);
++   }
++   if (dispatches)
++      radv_ps5_stall_print_dispatch_snap(env, &first_dispatch);
+    const uint32_t first_shown = edge_total < RADV_PS5_STALL_EDGE ? edge_total : RADV_PS5_STALL_EDGE;
+    for (uint32_t k = 0; k < first_shown; k++)
+       radv_ps5_stall_gap_print(env, "first", k, &first[k], w, n);
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -133,7 +133,8 @@
+                                     .extent = radv_ps5_stall_extent,
+                                     .user = &out,
+                                     .sleep_us = radv_ps5_stall_sleep,
+-                                    .progress = radv_ps5_stall_progress_token};
++                                    .progress = radv_ps5_stall_progress_token,
++                                    .address32_hi = RADV_PS5_ADDRESS32_HI};
+    if (!words || !count || (!in_ring && radv_ps5_queue_poll(queue) >= oldest_seq)) {
+       radv_ps5_stall_emit(&env, "radv/ps5: stall words unavailable seq=%" PRIu64 " words=%p count=%u", oldest_seq, (const void *)words, count);
+       return;
+@@ -194,7 +195,8 @@
+                                     .extent = radv_ps5_stall_extent,
+                                     .user = &out,
+                                     .sleep_us = radv_ps5_stall_sleep,
+-                                    .progress = radv_ps5_stall_progress_token};
++                                    .progress = radv_ps5_stall_progress_token,
++                                    .address32_hi = RADV_PS5_ADDRESS32_HI};
+    radv_ps5_stall_emit(&env, "radv/ps5: stall recheck seq=%" PRIu64 " completed=%" PRIu64 " submitted=%" PRIu64
+                        " parts=%u/%u sp_age_ms=%" PRIu64, oldest_seq,
+                        radv_ps5_queue_poll(queue), p_atomic_read(&queue->submitted_seq),

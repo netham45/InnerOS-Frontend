@@ -43,7 +43,7 @@ old_plan_run(struct old_plan *p, uint32_t preamble, const uint32_t *units, unsig
          if (p->fill > p->largest)
             p->largest = p->fill;
          p->parts++;
-         p->count += preamble;
+         p->count += RADV_PS5_PART_TAIL_DW + preamble;
          p->fill = preamble;
       }
       p->fill += units[u];
@@ -88,7 +88,7 @@ test_plan_basic(void)
    const uint32_t three[] = {30000, 30000, 30000};
    CHECK(plan_run(&plan, 100, RADV_PS5_SUSPEND_PART_DW, three, 3, starts) == 1);
    CHECK(!starts[0] && !starts[1] && starts[2]);
-   CHECK(plan.parts == 2 && plan.count == 100 + 90000 + 100 + COMPLETION_WORDS);
+   CHECK(plan.parts == 2 && plan.count == 100 + 90000 + RADV_PS5_PART_TAIL_DW + 100 + COMPLETION_WORDS);
    CHECK(plan.largest == 100 + 60000 && plan.fill == 100 + 30000);
 
    /* a unit that fills the room by itself is a part of its own and never split */
@@ -165,7 +165,7 @@ test_plan_properties(void)
             parts++;
             fill = preamble;
             units_in_part = 0;
-            sum += preamble;
+            sum += RADV_PS5_PART_TAIL_DW + preamble;
             words_in_part = 0;
          }
          fill += units[u];
@@ -174,7 +174,8 @@ test_plan_properties(void)
          sum += units[u];
          CHECK(units_in_part == 1 || fill <= RADV_PS5_SUSPEND_PART_DW);
       }
-      CHECK(parts == plan.parts && sum == plan.count && sum == preamble * parts + total + COMPLETION_WORDS);
+      CHECK(parts == plan.parts && sum == plan.count &&
+            sum == preamble * parts + total + COMPLETION_WORDS + RADV_PS5_PART_TAIL_DW * (parts - 1));
       (void)words_in_part;
       /* a unit goes to the next part only when it would not fit in this one */
       fill = preamble;
@@ -288,6 +289,7 @@ test_frame(void)
    part_starts[0] = 0;
    for (unsigned u = 0; u < 5; u++) {
       if (starts[u]) {
+         at += RADV_PS5_PART_TAIL_DW;
          part_starts[parts++] = at;
          at += 120;
       }

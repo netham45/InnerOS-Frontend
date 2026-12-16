@@ -75,6 +75,16 @@ set_gfx_pgm(uint32_t *at, uint32_t reg, uint64_t va)
    return at;
 }
 
+/* One SET_SH_REG of one register, as RADV writes a LO register. */
+static uint32_t *
+set_sh1(uint32_t *at, uint32_t reg, uint32_t value)
+{
+   *at++ = PKT3(0x76, 1);
+   *at++ = reg;
+   *at++ = value;
+   return at;
+}
+
 static uint32_t *
 draw_index_2(uint32_t *at, uint32_t index_count)
 {
@@ -339,6 +349,95 @@ main(void)
       CHECK(has("stall groups total=3 done=1 open=1 not_reached=1 ") && has("stall progress dt_us=250000 slots=3 changed=0 "));
       CHECK(count_prefix("radv/ps5: stall gap ") == 0 && count_prefix("radv/ps5: stall pkt") == 0);
       *slot_b = 10;
+   }
+
+   /* Patch 0088: the shader registers one at a time, as RADV writes them (a LO register alone, the HI half in a packet of its own or not at
+    * all), the compute user SGPRs and what they point at. Slot A has completed its group, slot B is at the first of its two references: the gap
+    * is between B's waits 3 and 4. */
+   {
+      uint32_t *const slot_a = (uint32_t *)(known + 3328);
+      uint32_t *const slot_b = (uint32_t *)(known + 3392);
+      *slot_a = 2;
+      *slot_b = 3;
+      static uint32_t stream[512];
+      at = stream;
+      at = set_sh1(at, 0x048, 0x200); /* VS 0x20000, LO alone, before the gap */
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      const uint32_t lo = (uint32_t)(at - stream);
+      at = wait_equal(at, slot_b, 3);
+      at = set_sh1(at, 0x008, 0x300); /* PS 0x30000 */
+      at = set_sh1(at, 0x0c8, 0x400); /* ES 0x40000 ... */
+      at = set_sh1(at, 0x0c9, 0);     /* ... and its HI half in a packet of its own */
+      at = set_sh1(at, 0x20d, 1);     /* compute: HI first, then LO alone: (1 << 32 | 0x7000) << 8 = 0x10000700000 */
+      at = set_sh1(at, 0x20c, 0x7000);
+      *at++ = PKT3(0x76, 2); /* COMPUTE_USER_DATA_0, 1: a pointer into the known memory and a small number */
+      *at++ = RADV_PS5_STALL_CS_USER_REG;
+      *at++ = (uint32_t)(uintptr_t)(known + 512);
+      *at++ = 0x1234;
+      *at++ = PKT3(0x15, 3); /* DISPATCH_DIRECT 2x3x4, initiator 1 */
+      *at++ = 2;
+      *at++ = 3;
+      *at++ = 4;
+      *at++ = 1;
+      at = draw_index_2(at, 64);
+      at = set_sh1(at, 0x008, 0x500); /* PS 0x50000 */
+      at = draw_index_2(at, 128);
+      const uint32_t hi = (uint32_t)(at - stream);
+      at = wait_equal(at, slot_b, 4);
+      const uint32_t stream_count = (uint32_t)(at - stream);
+
+      radv_ps5_pm4_scan(&scan, stream, stream_count);
+      CHECK(scan.shader[0] == UINT64_C(0x10000700000) && !scan.shader[1] && scan.shader_writes == 1);
+
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){
+         .line = collect, .extent = extent, .address32_hi = (uint32_t)((uint64_t)(uintptr_t)known >> 32)};
+      radv_ps5_stall_dump(&env, stream, stream_count);
+      CHECK(line_count == env.lines && env.lines <= RADV_PS5_STALL_MAX_LINES);
+      char groups_line[192];
+      snprintf(groups_line, sizeof(groups_line), "stall groups total=2 done=1 open=1 not_reached=0 unreadable=0 first_open=1 gap_lo=%u gap_hi=%u", lo, hi);
+      CHECK(has(groups_line));
+      /* The pipelines carry the ES shader and the compute shader their LO writes set. */
+      CHECK(has("stall gap pipe #0 n=1 ") && has("ps=0x30000 vs=0x20000 gs=0x0 es=0x40000 hs=0x0 ls=0x0"));
+      CHECK(has("ps=0x50000 vs=0x20000 gs=0x0 es=0x40000 hs=0x0 ls=0x0"));
+      CHECK(has("stall gap cs #0 n=1 va=0x10000700000 max_grid=2x3x4"));
+      /* The first and the last draw: their pixel and vertex-side shaders and counts. */
+      CHECK(count_prefix("radv/ps5: stall gap draw ") == 2);
+      CHECK(has("stall gap draw first i=1 off=") && has("name=DRAW_INDEX_2 count=64 ps=0x30000 vs=0x20000 gs=0x0 es=0x40000 hs=0x0 ls=0x0"));
+      CHECK(has("stall gap draw last i=2 off=") && has("name=DRAW_INDEX_2 count=128 ps=0x50000 vs=0x20000 gs=0x0 es=0x40000 hs=0x0 ls=0x0"));
+      /* The dispatch that opens the gap: grid, shader, user SGPRs and what the pointer one points at. */
+      CHECK(count_prefix("radv/ps5: stall gap dispatch first i=0 off=") == 1);
+      CHECK(has("name=DISPATCH_DIRECT grid=2x3x4 init=0x00000001 cs=0x10000700000 code=not_in_winsys"));
+      char text[192];
+      snprintf(text, sizeof(text), "stall gap dispatch user mask=0x0003 u0=0x%08x u1=0x00001234", (uint32_t)(uintptr_t)(known + 512));
+      CHECK(has(text));
+      CHECK(count_prefix("radv/ps5: stall gap dispatch ptr ") == 2);
+      snprintf(text, sizeof(text), "stall gap dispatch ptr u0=0x%08x addr=0x%llx 03020100 07060504 0b0a0908 0f0e0d0c",
+               (uint32_t)(uintptr_t)(known + 512), (unsigned long long)(uintptr_t)(known + 512));
+      CHECK(has(text));
+      CHECK(has("stall gap dispatch ptr u1=0x00001234 addr=0x") && has("not in winsys memory"));
+      CHECK(has("stall shader va=0x10000700000 not in winsys memory"));
+
+      /* A stream that wrote no user SGPR says so, and one without a dispatch or a draw prints none of these lines. */
+      uint32_t bare[32];
+      at = bare;
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      at = wait_equal(at, slot_b, 3);
+      *at++ = PKT3(0x15, 3);
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 1;
+      at = wait_equal(at, slot_b, 4);
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent};
+      radv_ps5_stall_dump(&env, bare, (uint32_t)(at - bare));
+      CHECK(has("stall gap dispatch first i=0 ") && has("cs=0x0 code=not_in_winsys"));
+      CHECK(has("stall gap dispatch user mask=0x0000 (no user SGPR written before it)"));
+      CHECK(count_prefix("radv/ps5: stall gap draw ") == 0 && count_prefix("radv/ps5: stall gap dispatch ptr ") == 0);
+      *slot_b = 0;
    }
 
    /* Shader-heavy stream: nothing past the cap, and a cap line says so. */

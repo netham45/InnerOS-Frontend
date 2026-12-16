@@ -250,6 +250,17 @@ while the stall lasts and logs `GPU stall cleared after N ms` when it ends. `sta
 unsatisfied-wait lead-in of 0085 pointed at a group that had completed (a slot past a reference
 fails `==`); it now ends at the gap's end. Decoder test: `deps/mesa/tests/radv-stall-dump.c`.
 
+`0088-ps5-radv-stall-dump-shader-registers.patch` fixes the shader addresses of that report. The
+decoder took one from a `SET_SH_REG` only when it wrote the LO and the HI register of a stage
+together, but RADV writes `COMPUTE_PGM_LO` and the `SPI_SHADER_PGM_LO_*` registers alone (the HI half
+is the preamble's, `address32_hi >> 8`), so every gap showed `vs=0x0 gs=0x0 es=0x0 hs=0x0 ls=0x0` and
+`cs va=0x0`. Each LO/HI register and the sixteen compute user-data registers are now tracked by
+themselves. The gap also prints `stall gap draw first|last` (the PS/VS/GS/ES/HS/LS shaders and the
+count of the first and last draw), `stall gap dispatch first` (the dispatch that opens the gap: grid,
+initiator, compute shader), `stall gap dispatch user` (the user SGPRs written before it) and
+`stall gap dispatch ptr uN=... addr= w0 w1 w2 w3` (each SGPR read as the low half of a 32-bit pointer,
+`address32_hi << 32 | SGPR`, and the first four dwords there).
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at
@@ -338,6 +349,21 @@ Console run: the core's `pf core gc` line keeps `susp=` at 0 outside a suspend (
 no `agc` call longer than 10 s (`agc_ms` of the window, `agc=` `us_max` of `gpuq`, and `fail` 0); `gpuq` shows `parts` growing
 only in heavy scenes, `sp` of the same order, `backlog` waits short. Host tests: `deps/mesa/tests/radv-suspend-parts.py` (the planner, the call
 order against a fake AGC, the backlog rule, the wiring); none of it runs the kernel.
+
+## PS5 self-contained parts (patch 0089)
+
+The system keeps nothing of ours across a suspend point (`kernel_1060.bin`): `own_gfx_ring` (`0x90ce40`) and its release (`0x90d0c0`) only
+swap the owner and wait for the previous owner's marker; the per-process state routine `0x733a90` runs at process create, resume, CWSR and
+suspend (`0x73cc08`, `0x739e69`, `0xc10cf4`, `0x37d730`/`0xc942a1`), and the tessellation ring / `VGT_HS_OFFCHIP_PARAM` are written back
+from the context (`0x733e60`) only at process start. `SetTFRing` (`0x7357b1`) and `SetHsOffchipParam` (`0x7355a3`) write those registers by
+MMIO at once after polling for an idle GPU. A shipping title (Gears of War, `~/ps5_kernel/gowbins/eboot.bin`) calls `sceAgcSuspendPoint`
+once at start-up (`0x5553e4`, after the one-time `SetTFRing`/`SetHsOffchipParam` at `0x555355`/`0x5553d8`) and once per frame
+(`0x54c113`, `0x54c3ca`) directly after its submit routine (`0xd5ac50`: `SubmitAcb` first, the flip, a fence release at the end of the
+command buffer `0x1348c70`, then one `SubmitDcb` `0xd5adf3`); it resets its register shadow at the start of every frame (`0x1347530`).
+0089 makes a part the same: it starts with CS/PS/VS partial flushes, `PFP_SYNC_ME` and the `ACQUIRE_MEM` (then the full initial preamble,
+as before) and every part a suspend point follows ends with the same drain and a `RELEASE_MEM` of `CACHE_FLUSH_AND_INV_TS` (GL2 written back
+and invalidated, no value written; `RADV_PS5_PART_TAIL_DW`). `cs_split` also defers while a gang stream or CP DMA is live. Host test:
+`deps/mesa/tests/radv-suspend-parts.py`.
 
 ## PS5 occlusion query regression
 

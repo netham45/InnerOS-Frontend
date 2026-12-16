@@ -1,0 +1,212 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: every AGC part starts with a drain and the full preamble and ends drained and written back before the suspend point; no split while a gang stream or CP DMA is live
+
+The system keeps nothing of ours across a suspend point. Read from kernel_1060.bin: the ring is handed over by
+own_gfx_ring (0x90ce40) and its release (0x90d0c0), which only swap the owner (softc+0x412b8), set ctx+0x5a1/0x5a2 and
+wait up to 200 ms for the previous owner's suspend point marker (0x90d05c -> 0x68e080); no context, SH or uconfig register,
+scratch or ring register, GDS/GWS/OA content or cache is saved or restored there. The per-process hardware state routine
+(0x733a90, modes 0..3) runs only from process create (0x73cc08), resume (0x739e69), the CWSR path (0xc10cf4) and process
+suspend (0x37d730, 0xc942a1), and the one place the tessellation ring and VGT_HS_OFFCHIP_PARAM are written back from the
+context (0x733e60, from 0x37d88a and 0x73cf6d) is process start. SetTFRing (0x7357b1) and SetHsOffchipParam (0x7355a3)
+write those registers by MMIO at once (0x2278/0x226e/0x2262 and 0x226c), after polling for an idle GPU up to 100 times and
+going ahead anyway ("GC is still busy at TF_RING"). So whatever another process leaves in the command processor's registers
+is what our next part meets, and nothing orders its shader waves or its cache writes with ours except what our stream says.
+
+What a shipping AGC title does (Gears of War, ~/ps5_kernel/gowbins/eboot.bin; imports found by NID, call sites below):
+- sceAgcSuspendPoint (PLT 0x13fed90) is called at three places only: once at start-up (0x5553e4) right after the one-time
+  sceAgcDriverSetTFRing (0x555355) and sceAgcDriverSetHsOffchipParam (0x5553d8), and once per frame at 0x54c113 and 0x54c3ca,
+  each directly after the submit routine 0xd5ac50. Never inside a command buffer.
+- 0xd5ac50 submits the async compute buffers first (sceAgcDriverSubmitAcb, 0x13fecd0), writes the flip (sceAgcDcbSetFlip,
+  0x13ff260), ends the frame's command buffer with a fence release (0x1348c70, a RELEASE_MEM with cache actions that writes
+  the fence a CPU spin waits for) and only then makes one sceAgcDriverSubmitDcb (0xd5adf3).
+- The frame begins (0xd5ae30) by spinning until the previous frame's fence is written, then resets the command buffer
+  builder, including the register shadow that decides which registers it may leave out (0x1347530): the hardware state
+  is treated as lost at the start of every command buffer.
+
+So a part is made self-contained the same way: it starts from nothing assumed and ends with nothing in flight.
+
+- Head of every part (and of every submission): CS, PS and VS partial flush events and PFP_SYNC_ME, then the ACQUIRE_MEM
+  that was there. The full initial preamble (every ring, scratch and global register of the queue; the winsys never uses
+  the continue preamble) already follows it at the start of every part. The partial flushes are what waits for waves still
+  running before the GL2 invalidate; nothing in the packet says ACQUIRE_MEM does ([INFERENCE]).
+- Tail of every part that a suspend point follows (RADV_PS5_PART_TAIL_DW, 16 words): the same drain, then a RELEASE_MEM of
+  CACHE_FLUSH_AND_INV_TS with the completion's cache actions (GL2 written back and invalidated, metadata cache, vector
+  caches) and no value written. The last part ends in the completion as before. The planner counts the tail of every part
+  but the last; the room it plans with leaves space for it.
+- A compute dispatch followed by draws that read its output can be split across a suspend point: the tail's partial flush
+  waits for the dispatch's waves, the RELEASE_MEM writes L2 back, the next part's head and ACQUIRE_MEM invalidate the vector,
+  scalar and instruction caches, and RADV's own pending barrier flush bits (not yet emitted at a split) are emitted after
+  that. An L2 write-back alone, without the wave drain first, is not enough.
+- RADV's cs_split (radv_split_cmd_stream_if_due) already deferred while streamout (registers and GDS), queries, conditional
+  rendering or a render pass without image views is live. It now also defers while a gang's second stream exists
+  (cmd_buffer->gang.cs: its semaphores pair with this stream) and while CP DMA is running (dma_is_busy: not a shader wave,
+  no partial flush waits for it). The cadence of 0087 (64 Kwords, one suspend point per part, the kick thread's after the
+  last) is unchanged.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -913,12 +913,23 @@
+    return words;
+ }
+ 
+-/* Every AGC submission starts by invalidating the GPU caches, as amdgpu's ring does
+- * before each IB (gfx_v10_0_emit_mem_sync): the completion RELEASE_MEM writes back and
+- * invalidates GL2/GLV/GL1/GLM but cannot reach the scalar (K$) or instruction caches, so
+- * descriptors, constants and sparse pages rewritten between submissions were read stale
+- * (Borderlands 4 hangs the GPU on its first frame after 2853 sparse binds). */
++/* What every AGC submission and every part of one starts and ends with. The system makes no promise about the GPU between two
++ * submissions of ours (kernel_1060.bin: own_gfx_ring 0x90ce40 and the release 0x90d0c0 only swap the owner and wait for the
++ * suspend point marker; nothing is saved or restored, the context switch routine 0x733a90 runs at process start, resume and
++ * suspend only), and a title is shown to treat the state as lost at every submission (Gears of War: it resets its command
++ * buffer's register shadow at 0x1347530 at the start of each frame, and ends the frame's command buffer with a fence release,
++ * 0x1348c70, before its suspend point at 0x54c113/0x54c3ca). So:
++ *
++ *  - the head waits for every shader wave of the part before to be done, then invalidates the GPU caches, as amdgpu's ring does
++ *    before each IB (gfx_v10_0_emit_mem_sync). The completion RELEASE_MEM writes back and invalidates GL2/GLV/GL1/GLM but cannot
++ *    reach the scalar (K$) or instruction caches, so descriptors, constants and sparse pages rewritten between submissions were
++ *    read stale (Borderlands 4 hangs the GPU on its first frame after 2853 sparse binds). Nothing in the packet says ACQUIRE_MEM
++ *    waits for waves still running, and a GL2 invalidate under a dispatch still writing could lose what it writes ([INFERENCE]);
++ *  - the tail of a part that is not the last (the last ends in the completion) waits for the shader waves to finish, then writes
++ *    L2 back and invalidates the caches at the bottom of the pipe, so nothing is in flight or dirty when the suspend point
++ *    gives the ring up. */
+ #define RADV_PS5_ACQUIRE_WORDS 8u
++#define RADV_PS5_DRAIN_WORDS 8u
+ #define RADV_PS5_ACQUIRE_GCR                                                                                  \
+    (1u /* GLI_INV all */ | (1u << 4) /* GLM_WB */ | (1u << 5) /* GLM_INV */ | (1u << 7) /* GLK_INV */ |      \
+     (1u << 8) /* GLV_INV */ | (1u << 9) /* GL1_INV */ | (1u << 14) /* GL2_INV */ | (1u << 15) /* GL2_WB */)
+@@ -937,7 +948,49 @@
+    return at + RADV_PS5_ACQUIRE_WORDS;
+ }
+ 
++/* Every shader wave of every stage done, and the command processor's prefetch behind it. */
+ static uint32_t *
++radv_ps5_drain_words(uint32_t *at)
++{
++   const uint32_t events[3] = {V_028A90_CS_PARTIAL_FLUSH, V_028A90_PS_PARTIAL_FLUSH, V_028A90_VS_PARTIAL_FLUSH};
++   for (unsigned i = 0; i < 3; i++) {
++      *at++ = PKT3(PKT3_EVENT_WRITE, 0, 0);
++      *at++ = EVENT_TYPE(events[i]) | EVENT_INDEX(4);
++   }
++   *at++ = PKT3(PKT3_PFP_SYNC_ME, 0, 0);
++   *at++ = 0;
++   return at;
++}
++
++#define RADV_PS5_PART_HEAD_DW (RADV_PS5_DRAIN_WORDS + RADV_PS5_ACQUIRE_WORDS)
++
++static uint32_t *
++radv_ps5_part_head_words(uint32_t *at)
++{
++   return radv_ps5_acquire_words(radv_ps5_drain_words(at));
++}
++
++/* The end of a part that is followed by a suspend point: the drain, then the completion's cache actions (GL2 written back and
++ * invalidated, with the metadata cache) at the bottom of the pipe, without a value written. */
++static uint32_t *
++radv_ps5_part_tail_words(uint32_t *at)
++{
++   at = radv_ps5_drain_words(at);
++   at[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
++   at[1] = (RADV_PS5_COMPLETION_GCR << 12) | (5u << 8) | RADV_PS5_COMPLETION_EVENT;
++   at[2] = 0; /* DATA_SEL(0): nothing written */
++   at[3] = 0;
++   at[4] = 0;
++   at[5] = 0;
++   at[6] = 0;
++   at[7] = 0;
++   return at + 8;
++}
++
++_Static_assert(RADV_PS5_PART_TAIL_DW == RADV_PS5_DRAIN_WORDS + 8, "radv_ps5_suspend.h's tail is the drain and a RELEASE_MEM");
++
++
++static uint32_t *
+ radv_ps5_copy_streams(uint32_t *at, struct ac_cmdbuf **streams, unsigned count)
+ {
+    for (unsigned i = 0; i < count; i++) {
+@@ -1163,7 +1216,7 @@
+     * into one AGC submission as long as they fit, and each further AGC
+     * submission starts with the preambles again. */
+    const uint32_t preamble_words =
+-      RADV_PS5_ACQUIRE_WORDS + radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
++      RADV_PS5_PART_HEAD_DW + radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+    /* The queue's scratch arrays: submit_lock is held from here to the last use
+     * below, and a claim that drops the lock returns retry, which rebuilds them. */
+    struct util_dynarray *const pieces = radv_ps5_scratch_reset(&queue->submit_pieces);
+@@ -1185,7 +1238,7 @@
+    /* Plan: which unit starts each AGC submission, and the words in all. An AGC submission ends where the system can suspend the
+     * process and take the graphics ring (radv_ps5_suspend.h): after about RADV_PS5_SUSPEND_PART_DW words. */
+    const unsigned unit_count = util_dynarray_num_elements(units, struct radv_ps5_unit);
+-   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS;
++   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS - RADV_PS5_PART_TAIL_DW;
+    struct radv_ps5_part_plan plan;
+    radv_ps5_part_plan_init(&plan, preamble_words, RADV_PS5_COMPLETION_WORDS, room, RADV_PS5_SUSPEND_PART_DW);
+    unsigned oversize_units = 0;
+@@ -1256,11 +1309,13 @@
+    if (pf_gpu)
+       at = radv_ps5_pf_gpu_begin(at, queue, pf_part);
+ #endif
+-   at = radv_ps5_acquire_words(at);
++   at = radv_ps5_part_head_words(at);
+    at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+    for (unsigned u = 0; u < unit_count; u++) {
+       const struct radv_ps5_unit *const unit = util_dynarray_element(units, struct radv_ps5_unit, u);
+       if (unit->starts_part) {
++         /* The part ends drained and written back before the suspend point that follows it. */
++         at = radv_ps5_part_tail_words(at);
+ #if defined(__PROSPERO__) && PS5WL_PF
+          if (pf_gpu)
+             at = radv_ps5_pf_gpu_end(at, queue, pf_part++);
+@@ -1270,7 +1325,7 @@
+          if (pf_gpu)
+             at = radv_ps5_pf_gpu_begin(at, queue, pf_part);
+ #endif
+-         at = radv_ps5_acquire_words(at);
++         at = radv_ps5_part_head_words(at);
+          at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+       }
+       const unsigned end = u + 1 < unit_count ? util_dynarray_element(units, struct radv_ps5_unit, u + 1)->first_piece
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
+@@ -57,6 +57,10 @@
+  * of ring. */
+ #define RADV_PS5_BACKLOG_MAX_DW (768u * 1024)
+ 
++/* Words a part that is followed by a suspend point ends with (radv_ps5_cs.c, radv_ps5_part_tail_words): the shader waves drained,
++ * then L2 written back and the caches invalidated. The last part ends in the completion instead. */
++#define RADV_PS5_PART_TAIL_DW 16u
++
+ /* Where the AGC submissions of one RADV submission begin. The submission is a
+  * list of units, each from a place the GPU state is the preamble's to the next;
+  * an AGC submission holds whole units after one preamble. */
+@@ -98,7 +102,7 @@
+       if (plan->fill > plan->largest)
+          plan->largest = plan->fill;
+       plan->parts++;
+-      plan->count += plan->preamble;
++      plan->count += RADV_PS5_PART_TAIL_DW + plan->preamble;
+       plan->fill = plan->preamble;
+    }
+    plan->fill += unit_words;
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -13943,11 +13943,15 @@
+ 
+    if (likely(!device->ws->cs_split_due) || !device->ws->cs_split_due(cs->b))
+       return;
++   /* A split is a place the system may take the graphics ring and the GPU state is lost (radv_ps5_cs.c): none while something
++    * lives in the hardware or across streams that a drain cannot give back: streamout and queries (their counters sit in
++    * registers and GDS), conditional rendering, a render pass without image views, a gang's second stream (its semaphores
++    * pair with this one), CP DMA still running (it is not a shader wave and no partial flush waits for it). */
+    if (state->streamout.streamout_enabled || state->streamout.hw_enabled_mask || state->cond_render.enabled ||
+        state->active_occlusion_queries || state->active_pipeline_queries || state->active_emulated_pipeline_queries ||
+        state->active_pipeline_ace_queries || state->active_prims_gen_queries || state->active_prims_xfb_queries ||
+        state->active_emulated_prims_gen_queries || state->active_emulated_prims_xfb_queries ||
+-       (state->render.active && !state->render.has_image_views))
++       (state->render.active && !state->render.has_image_views) || cmd_buffer->gang.cs || state->dma_is_busy)
+       return;
+ 
+    device->ws->cs_split(cs->b);
