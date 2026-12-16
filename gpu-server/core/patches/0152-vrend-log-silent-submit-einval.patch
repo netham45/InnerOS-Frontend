@@ -1,0 +1,69 @@
+Subject: [PATCH] vrend: say why a SUBMIT_CMD rejects with EINVAL when vrend itself stays silent
+
+A rejected stream used to leave no reason (renderer_rc=22 and nothing logged): a context that no longer exists, a failed context switch, a header that is not a command, and the sticky
+in_error of an earlier command all return EINVAL without a message.  Each now logs one line naming the context, the dword and the command.
+
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -459,8 +459,13 @@
+ {
+    TRACE_FUNC();
+    struct virgl_context *ctx = virgl_context_lookup(ctx_id);
+-   if (!ctx)
++   if (!ctx) {
++      /* ps5wl: this EINVAL used to be silent: every later command of a destroyed context fails the same way. */
++      static unsigned missing_ctx_logs;
++      if (__atomic_fetch_add(&missing_ctx_logs, 1, __ATOMIC_RELAXED) < 64)
++         virgl_error("virgl_renderer_submit_cmd: context %d does not exist (ndw=%d)\n", ctx_id, ndw);
+       return EINVAL;
++   }
+ 
+    if (ndw < 0 || (unsigned)ndw > UINT32_MAX / sizeof(uint32_t))
+       return EINVAL;
+diff --git a/src/vrend/vrend_decode.c b/src/vrend/vrend_decode.c
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -2073,8 +2073,12 @@
+ #define TRANSFER_HEADER_SIZE 4096
+ 
+    bret = vrend_hw_switch_context(gdctx->grctx, true);
+-   if (bret == false)
++   if (bret == false) {
++      /* ps5wl: silent before; the guest only saw EINVAL for the whole stream. */
++      virgl_error("context %d: vrend_hw_switch_context failed before decoding %zu bytes\n",
++                  gdctx->base.ctx_id, size);
+       return EINVAL;
++   }
+    vrend_renderer_venus_begin_submit();
+ 
+    if (VREND_DEBUG_ENABLED &&
+@@ -2095,8 +2099,12 @@
+       uint32_t len = *buf >> 16;
+       uint32_t cmd = *buf & 0xff;
+ 
+-      if (cmd >= VIRGL_MAX_COMMANDS)
++      if (cmd >= VIRGL_MAX_COMMANDS) {
++         /* ps5wl: silent before. A header that is not a command means the walk lost the stream's command boundaries. */
++         virgl_error("context %d: dword %u of %u has header 0x%08x: command %u is not a virgl command\n",
++                     gdctx->base.ctx_id, cur_offset, buf_total, *buf, cmd);
+          return EINVAL;
++      }
+ 
+       buf_offset += len + 1;
+ 
+@@ -2114,8 +2122,13 @@
+ 
+       uint64_t start = trace ? __builtin_ia32_rdtsc() : 0;
+       ret = decode_table[cmd](gdctx->grctx, buf, len);
+-      if (!vrend_check_no_error(gdctx->grctx) && !ret)
++      if (!vrend_check_no_error(gdctx->grctx) && !ret) {
++         /* ps5wl: the context's sticky in_error turns every later command into EINVAL, including a stream's
++          * first one; say which command first saw it (the error itself was logged when it was latched). */
++         virgl_error("context %d: in_error is set after %s at dword %u of %u (len %u)\n",
++                     gdctx->base.ctx_id, vrend_get_comand_name(cmd), cur_offset, buf_total, len);
+          ret = EINVAL;
++      }
+       if (trace) {
+          uint64_t end = __builtin_ia32_rdtsc();
+          trace(submit_cookie, cmd, vrend_get_comand_name(cmd), len + 1, start, end);

@@ -1550,8 +1550,9 @@ static void pcomp_hb_poll(void) {
 }
 
 /* Last-gasp source `core` (common/ps5log/gasp.c), every 5 ms on a thread of its own: reads the core's PF ring with a cursor of its own, like pcomp_hb_poll, and
- * sends the core's `pf core hb`, `pf core vit`, `pf core crash` and `pf core mt` lines (the between-windows heartbeat, the cumulative vital signs of core/target/ps5/ps5_vitals.c, the
- * panic/trap/double-fault report of the heartbeat thread's crash detector, and the memory-type change steps of core/target/ps5/ps5_hwdiag.c) as UDP datagrams the moment they are read.  Nothing here touches the relay ring or the TCP stream. */
+ * sends the core's `pf core hb`, `pf core vit`, `pf core crash`, `pf core mt` and `pf core gc` lines (the between-windows heartbeat, the cumulative vital signs of core/target/ps5/ps5_vitals.c, the
+ * panic/trap/double-fault report of the heartbeat thread's crash detector, the memory-type change steps of core/target/ps5/ps5_hwdiag.c, and the GPU state line of core/target/ps5_diag/ps5_gpuhang.c:
+ * CP/GRBM/GCVM registers, the gc driver's reset/page-fault counters and gfx ring owner) as UDP datagrams the moment they are read.  Nothing here touches the relay ring or the TCP stream. */
 static void pcomp_gasp_core(void *ctx) {
 	(void)ctx;
 	static lkl_u64 cursor = UINT64_MAX; /* clamped to the ring head by the first read */
@@ -1573,7 +1574,7 @@ static void pcomp_gasp_core(void *ctx) {
 				continue;
 			}
 			carry[carried] = '\0';
-			if (carried > 11 && (!memcmp(carry, "pf core hb ", 11) || !memcmp(carry, "pf core vit ", 12) || !memcmp(carry, "pf core crash ", 14) || !memcmp(carry, "pf core mt ", 11)))
+			if (carried > 11 && (!memcmp(carry, "pf core hb ", 11) || !memcmp(carry, "pf core vit ", 12) || !memcmp(carry, "pf core crash ", 14) || !memcmp(carry, "pf core mt ", 11) || !memcmp(carry, "pf core gc ", 11)))
 				ps5gasp_send("core", "%s", carry);
 			carried = 0;
 		}

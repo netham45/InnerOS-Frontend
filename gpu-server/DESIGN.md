@@ -1449,6 +1449,83 @@ calls from execution and compare with the reported decoder CPU/wall ratio.
 `sampled_ops` counts and inclusive spans describe only timed batches, not
 all work; compare their distributions rather than adding them to batch time.
 
+### Stream-level parallel replay (opt-in, default off)
+
+A fifth `venus-profile` value (`PS5WL_VENUS_PROFILE='0 0 0 0 3'`) enables
+`vkExecuteCommandStreamsMESA` replay on 2–8 stream workers for the filtered
+context's main 128 KiB ring. It excludes lanes (a non-zero fourth value wins)
+and, like lanes, is honoured with profiling off. The audited SotTR window spent
+177 ms of 438 ms of ring time replaying 694 command-buffer streams of ~255 µs
+(244k nested commands) and 261 ms on descriptor, pool and submit commands, all
+on one thread; lanes lost because they synchronised about every 4 commands.
+A stream is the unit here, so a worker runs one for ~255 µs without talking to
+anybody.
+
+The ring thread keeps every descriptor, pool and object command. A stream
+whose first command is `vkBeginCommandBuffer`, `vkEndCommandBuffer` or a
+`vkCmd*` on a live command buffer, with no reply requested, is copied from its
+shared-memory resource (one read of guest memory; the snapshot is also what the
+worker decodes) and queued with its command pool as owner
+(`core/venus_streams.c`, glue in `vkr_streams.c`). Anything else replays inline
+on the ring thread exactly as before: reply positions, more than 8 streams,
+more than 1 MiB, an unknown or non-recording first command, and every stream
+once a secondary command buffer has been allocated (`vkCmdExecuteCommands` names
+buffers of other pools). Each worker owns a private decoder, encoder and
+dispatch copy, takes no object lock (the table reads are lock free since 0148)
+and replays only `vkBegin/EndCommandBuffer` and `vkCmd*`. A worker command that
+is not on that whitelist, asks for a reply, or names a command buffer of
+another pool is a protocol violation: the context goes fatal (the ring notices
+even when idle).
+
+Ordering, all enforced on the ring thread unless noted:
+
+- **Owner FIFO.** Streams of one pool run in submit order and never together
+  (Vulkan externally synchronises a pool); streams of different pools run in
+  any order and concurrently.
+- **Touch.** A ring command that resolves a command buffer or pool of an
+  in-flight stream waits for that pool's streams (hook in
+  `vkr_cs_decoder_lookup`).
+- **Join.** Before `vkQueueSubmit*`, `vkQueueBindSparse`, `vkQueueWaitIdle`,
+  `vkDeviceWaitIdle` and every `vkDestroy*`, `vkFree*`, `vkTrim*` and `vkReset*`
+  (except fences, events, query pools) the ring thread waits for every stream.
+  A join is refused, and the command skipped, once the ring is stopping: streams
+  may then have been cut short.
+- **Descriptor pool reset.** Hot (5.6k per 625 ms), so it does not join unless
+  the pool was created with `FREE_DESCRIPTOR_SET_BIT` (RADV then frees
+  per-set host memory a worker's bind may read). Workers only use the native
+  handles stored in the table, never a wrapper. A bind of a set that a reset
+  removed after the stream was queued is dropped; the reset invalidates the
+  recording, which Vulkan forbids submitting. The decoder tells such a miss from
+  a bogus ID by a reset epoch that the ring bumps before every reset: no
+  reset since the stream was queued means the miss is fatal as in the serial
+  path.
+- **Ordered.** `vkCmdResetQueryPool`, `vkCmdCopyQueryPoolResults` and the
+  acceleration-structure and ray-tracing commands share state between pools
+  (query feedback lists); a worker runs them only after every older stream
+  finished.
+- **Ring head.** It never passes the oldest unfinished stream's start, so the
+  guest cannot reuse ring or stream storage, or see a command done, before its
+  effects are complete. The producer and the worker that retires the oldest
+  stream publish in order under one lock.
+- **Stop and fatal.** Stopping aborts queued streams, lets a running one end at
+  its next command, joins the workers inside the ring thread and leaves the rest
+  of the batch unrun.
+
+Limits: the ring thread still pays the copy, the join before every submit and
+all descriptor work; commands from the context thread (not the ring) are not
+joined, so a guest that destroys objects through the virtqueue while a ring
+stream uses them has the same race it always had. Native recording on several
+pools at once is new for the PS5 RADV winsys: verify it on hardware before
+turning the mode on for a real title. `gpud venus streams ...` logs jobs,
+inline fallbacks by reason, joins, waits, dropped binds and worker busy time.
+
+`tests/venus-streams.c` covers the scheduler alone, replays recorded command
+mixes through the real ring and decoders serially and on workers and compares
+every native command per object, the object table and the ring head (a monitor
+thread checks the head never passes an unfinished stream), and exercises hostile
+guests, the touch, join and reset rules, stop and fatal. `venus-streams --bench`
+measures the ring critical path on the 177/261 ms synthetic mix.
+
 Renderer object IDs use an open-addressed numeric table under the existing
 context object mutex. IDs from recent Mesa are sequential; the index uses the
 high bits of a multiplicative hash so it also handles aligned IDs from older

@@ -58,8 +58,10 @@ extern int mallctl(const char *, void *, size_t *, void *, size_t)
 		__attribute__((weak));
 #if PS5WL_ALLOC_CENSUS
 #include "backend/ps5/alloc_site.h"
+#endif
 /* Sony libc heap totals. The SDK import library exports malloc_stats_fast without a header; the argument follows the SDK's
- * SceLibcMallocManagedSize convention [INFERENCE: layout from that convention]. libc checks size/version and returns nonzero on a mismatch. */
+ * SceLibcMallocManagedSize convention [INFERENCE: layout from that convention]. libc checks size/version and returns nonzero on a mismatch.
+ * Also the allocator sample when mallctl is absent (D4: mallctl answered 78 in every sample). */
 struct ps5wl_libc_malloc_managed_size {
 	uint16_t size;
 	uint16_t version;
@@ -70,7 +72,6 @@ struct ps5wl_libc_malloc_managed_size {
 	size_t current_inuse;
 };
 extern int malloc_stats_fast(struct ps5wl_libc_malloc_managed_size *) __attribute__((weak));
-#endif
 int64_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end,
 		size_t alignment, int64_t *physical_start, size_t *available);
@@ -142,6 +143,51 @@ extern void ps5wl_gpud_log_venus_backing(void) __attribute__((weak));
 /* Guest text forwarding: rate limited, repeats collapsed, kernel-ring/journal echoes dropped (guest_log.h). */
 #include "guest_log.h"
 #include "guest_file_logs.h"
+#include "guest_sampler.h"
+#include "fe_beacon.h"
+#include "deep_trigger.h"
+#include <stdlib.h>
+/* Deep snapshot (metrics plan section 4): the capture is below, next to the pre-halt capture it generalises. */
+void ps5wl_session_deep_request(unsigned cls, const char *reason);
+static struct deep_gate deep_gate = DEEP_GATE_INIT;
+static struct deep_t1 deep_t1;
+/* guest_text_sink runs under the forwarder's lock, one line at a time: the trigger state needs no lock of its own. */
+static struct deep_sample deep_sample_state;
+static uint32_t deep_core_last_id;
+/* What a capture adds to the ctl reads: the last guest-sample lines that matter (about 60 s), and the newest `blk hostwait` / `blkdiag` lines. */
+#define DEEP_RECENT_LINES 72
+#define DEEP_RECENT_BYTES 200
+static struct {
+	pthread_mutex_t mutex;
+	char sample[DEEP_RECENT_LINES][DEEP_RECENT_BYTES];
+	unsigned sample_count;
+	char blk[2][512];
+} deep_recent = { .mutex = PTHREAD_MUTEX_INITIALIZER };
+static void deep_text_line(const char *text) {
+	char why[64];
+	unsigned cls = deep_core_line(text, &deep_core_last_id, why, sizeof(why));
+	if (!cls)
+		cls = deep_marker_line(text, why, sizeof(why));
+	if (!cls)
+		cls = deep_sample_line(&deep_sample_state, text, why, sizeof(why));
+	const char *sample = strstr(text, "guest-sample /proc/");
+	const bool keep_sample = sample && (!strncmp(sample + 19, "stat ", 5) || !strncmp(sample + 19, "vmstat ", 7) ||
+			!strncmp(sample + 19, "meminfo ", 8) || !strncmp(sample + 19, "pressure/", 9));
+	const char *blk = strstr(text, "blk hostwait");
+	const char *blkdiag = blk ? NULL : strstr(text, "blkdiag");
+	if (keep_sample || blk || blkdiag) {
+		pthread_mutex_lock(&deep_recent.mutex);
+		if (keep_sample) {
+			snprintf(deep_recent.sample[deep_recent.sample_count % DEEP_RECENT_LINES], DEEP_RECENT_BYTES, "%s", sample);
+			deep_recent.sample_count++;
+		} else {
+			snprintf(deep_recent.blk[blk ? 0 : 1], sizeof(deep_recent.blk[0]), "%s", blk ? blk : blkdiag);
+		}
+		pthread_mutex_unlock(&deep_recent.mutex);
+	}
+	if (cls)
+		ps5wl_session_deep_request(cls, why);
+}
 static struct guest_log guest_text;
 static pthread_once_t guest_text_once = PTHREAD_ONCE_INIT;
 /* Test seam (weak, like ps5_safety_grace; production defines nothing): the clock of the rate-limited forwarder.  The host session test feeds hundreds of guest lines in microseconds,
@@ -159,6 +205,7 @@ static void guest_text_sink(const char *source, const char *text) {
 		wlr_log(WLR_INFO, "guest-console: %s", text);
 	else
 		wlr_log(WLR_INFO, "guest-process: %s", text);
+	deep_text_line(text);
 }
 static void guest_text_init(void) {
 	guest_log_init(&guest_text, guest_text_sink, "guest-console", "guest-process", guest_text_now_ms());
@@ -185,9 +232,6 @@ static void guest_text_idle(void) {
 static uint64_t guest_log_cursor;
 static unsigned guest_log_polls;
 static unsigned gpu_stats_polls;
-static uint64_t gpu_last_requests;
-static unsigned gpu_last_request_poll, gpu_last_stall_snapshot_poll;
-static bool gpu_last_requests_valid;
 static int guest_output_active;
 static int net_probe_pid;
 static int failed_units_diag_pid;
@@ -256,6 +300,8 @@ void ps5wl_session_log_booted(void) {
 	 * opens the optional recipe socket before its next script tick. */
 	atomic_store_explicit(&guest_boot_setup_pending, true, memory_order_release);
 	atomic_store_explicit(&core_log_booted, true, memory_order_release);
+	/* A new boot: the deep snapshot's per-boot budgets and the stall detector start over. */
+	deep_gate_boot(&deep_gate);
 }
 static void guest_process_drain(void) {
 	if (!guest_output_active)
@@ -481,66 +527,12 @@ static void guest_sample_reap(void) {
 }
 
 static void guest_sample(void) {
-	/* One read-only awk sampler runs every 10 seconds. Split projection counters
+	/* One read-only awk sampler runs every 10 seconds (program and file list: guest_sampler.h). Split projection counters
 	 * on key/family boundaries instead of clipping them at 420 bytes. Keep
 	 * every emitted line under the 268-byte relay limit, including the
 	 * guest-sample label. */
-	static const char argv[] = "/usr/bin/awk\0"
-		"function chunk(t) { if (length(line)+length(t)+1 > 180) { "
-			"printf(\"guest-sample %s %s\\n\", name, line); line=\"\" } "
-			"line=line (line == \"\" ? \"\" : \" \") t } "
-		"function emit( i) { if (name == \"\") return; "
-			"if (name ~ /slabinfo$/) for (i=1; i<=10 && slab_name[i]!=\"\"; i++) "
-				"chunk(slab_name[i] \"=\" int(slab_bytes[i]/1024) \"k\"); "
-			"if (name ~ /(meminfo|vmstat|buddyinfo|slabinfo)$/ || name ~ /lkl_projection\\//) { "
-				"if (line!=\"\") printf(\"guest-sample %s %s\\n\", name, line); "
-			"} else printf(\"guest-sample %s %s%s\\n\", name, line, clipped ? \" [truncated]\" : \"\") } "
-		"function slab_rank(label, bytes, i, j) { for (i=1; i<=10; i++) "
-			"if (bytes > slab_bytes[i]) { "
-			"for (j=10; j>i; j--) { slab_bytes[j]=slab_bytes[j-1]; slab_name[j]=slab_name[j-1] } "
-			"slab_bytes[i]=bytes; slab_name[i]=substr(label,1,18); break } } "
-		"FNR == 1 { emit(); name=FILENAME; line=\"\"; clipped=0 } "
-		"FILENAME ~ /lkl_projection$/ { "
-			"key=$1; group=key ~ /^fault_/ ? \"fault\" : "
-				"key ~ /^pq_/ ? \"pq\" : "
-				"key ~ /^pstage_/ ? \"stages\" : "
-				"key ~ /^map2m_/ ? \"map2m\" : "
-				"key ~ /^sigbus_/ ? \"sigbus\" : \"general\"; "
-			"label=FILENAME \"/\" group; "
-			"if (name != label) { if (line != \"\") emit(); name=label; line=\"\" } "
-			"if ((group == \"pq\" || group == \"stages\") && line != \"\") { emit(); line=\"\" } "
-			"if (NF > 1) chunk($1 \"=\" $2); "
-			"for (i=3; i<=NF; i++) chunk($i); next } "
-		"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemFree:|MemAvailable:|Cached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|AnonHugePages:|ShmemHugePages:|Slab:|SUnreclaim:|KernelStack:|PageTables:|Shmem:)$/) "
-			"{ sub(/:$/, \"\", $1); chunk($1 \"=\" $2 \"k\") } next } "
-		"FILENAME ~ /vmstat$/ { if ($1 ~ /^(pgscan_|pgsteal_|allocstall_|workingset_refault|thp_|nr_(dirty|writeback|file_pages|shmem|free_pages)$)/ || "
-			"$1 == \"pgfault\" || $1 == \"pgmajfault\" || "
-			"$1 == \"workingset_activate_file\" || "
-			"$1 == \"compact_stall\" || $1 == \"compact_fail\" || $1 == \"compact_success\") "
-			"chunk($1 \"=\" $2); next } "
-		"FILENAME ~ /buddyinfo$/ { if (FNR > 0) { "
-			"zone=\"node\" $2 \":\" $4 \"=\"; sub(/,/, \"\", zone); "
-			"for (i=5; i<=NF; i++) zone=zone (i==5 ? \"\" : \",\") $i; chunk(zone) } next } "
-		"FILENAME == \"/proc/stat\" && FNR > 1 { next } "
-		"{ text=$0; gsub(/[[:space:]]+/, \"=\", text); "
-			"if (length(line)+length(text)+1 > 420) { clipped=1; next } "
-			"line=line (line == \"\" ? \"\" : \" \") text } "
-		"END { emit(); name=\"/proc/slabinfo\"; line=\"\"; "
-			"if ((getline slab_record < name) < 0) line=\"unreadable\"; "
-			"else while ((getline slab_record < name) > 0) { "
-			"split(slab_record, fields, /[[:space:]]+/); "
-			"if (fields[1] == \"#\" || fields[2] !~ /^[0-9]+$/) continue; "
-			"slab_rank(fields[1], fields[2]*fields[4]) } "
-			"emit(); close(name); "
-			"command=\"for f in /proc/fs/jbd2/*/info; do [ -r \\\"$f\\\" ] && printf \\\"%s\\\\n\\\" \\\"$f\\\"; done\"; "
-			"while ((command | getline name) > 0) { "
-			"while ((getline record < name) > 0) { "
-			"line=\"\"; gsub(/[[:space:]]+/, \"=\", record); chunk(record); emit() } "
-			"close(name) } close(command) }\0"
-		"/proc/loadavg\0/proc/pressure/cpu\0/proc/pressure/memory\0/proc/pressure/io\0"
-		"/proc/stat\0/proc/lkl_projection\0/proc/lkl_shmem\0"
-		"/proc/meminfo\0/proc/vmstat\0/proc/buddyinfo\0";
-	sampler_pid = guest_snapshot_spawn("sample", "periodic", "/usr/bin/awk",
+	static const char argv[] = GS_BIN "/awk\0" GS_SAMPLE_AWK "\0" GS_SAMPLE_FILES;
+	sampler_pid = guest_snapshot_spawn("sample", "periodic", GS_BIN "/awk",
 		argv, sizeof(argv) - 1, 12);
 	if (sampler_pid) {
 		guest_process_drain();
@@ -548,30 +540,8 @@ static void guest_sample(void) {
 	}
 }
 static void guest_gpu_stall_snapshot(void) {
-	/* Read-only procfs; cap stack lines before the fixed-size CONSOLE relay. */
-	static const char argv[] = "/bin/sh\0-c\0"
-		"n=0; for f in /proc/[0-9]*/comm; do "
-		"IFS= read -r comm < \"$f\" || continue; "
-		"case \"$comm\" in Xorg|kwin_x11|plasmashell|konsole|vkcube) ;; *) continue;; esac; "
-		"p=${f#/proc/}; p=${p%/comm}; "
-		"w=; IFS= read -r w < \"/proc/$p/wchan\" || [ -n \"$w\" ] || w=unavailable; "
-		"s=$(/usr/bin/awk '$1==\"State:\" {print $2;exit}' \"/proc/$p/status\" 2>/dev/null); "
-		"printf 'guest-gpu-stall pid=%s comm=%s state=%s wchan=%.70s\\n' \"$p\" \"$comm\" \"$s\" \"$w\"; "
-		"sys=$(/usr/bin/head -c 180 \"/proc/$p/syscall\" 2>/dev/null); "
-		"printf 'guest-gpu-stall syscall pid=%s values=%.180s\\n' \"$p\" \"$sys\"; "
-		"/usr/bin/head -4 \"/proc/$p/stack\" 2>/dev/null | "
-		"/usr/bin/awk '{print \"guest-gpu-stall stack \" substr($0,1,250)}'; "
-		"n=$((n+1)); [ \"$n\" -lt 12 ] || break; done; "
-		"printf 'guest-gpu-stall summary matched=%s\\n' \"$n\"; "
-		"/usr/bin/ps -eLo tid=,stat= | "
-		"/usr/bin/awk '$2 ~ /^D/ {print $1}' | "
-		"while IFS= read -r p; do "
-		"IFS= read -r comm < \"/proc/$p/comm\" || comm=?; "
-		"sys=$(/usr/bin/head -c 180 \"/proc/$p/syscall\" 2>/dev/null); "
-		"printf 'guest-gpu-stall blocked tid=%s comm=%s syscall=%.180s\\n' \"$p\" \"$comm\" \"$sys\"; "
-		"/usr/bin/head -4 \"/proc/$p/stack\" 2>/dev/null | "
-		"/usr/bin/awk '{print \"guest-gpu-stall blocked-stack \" substr($0,1,250)}'; "
-		"done\0";
+	/* Read-only procfs; cap stack lines before the fixed-size CONSOLE relay (guest_sampler.h). */
+	static const char argv[] = "/bin/sh\0-c\0" GS_GPU_STALL_SH "\0";
 	guest_snapshot("gpu-stall", "no-guest-requests", "/bin/sh",
 		argv, sizeof(argv) - 1, 3);
 }
@@ -579,38 +549,8 @@ static void guest_gpu_stall_snapshot(void) {
 static void guest_soft_renderer_sample(void) {
 	/* One minute, one read-only process. All matches are per-PID (not per
 	 * thread); the summary makes zero offenders distinguishable from a
-	 * sampler that never ran. Keep each line within the console relay. */
-	static const char argv[] = "/bin/sh\0-c\0"
-		"scan=0; mapped=0; offenders=0; "
-		"/usr/bin/awk '"
-		"function pid(path,a,n,i) { n=split(path,a,\"/\"); "
-			"for (i=1; i<n; i++) if (a[i]==\"proc\") return a[i+1]; return \"\" } "
-		"FILENAME ~ /\\/maps$/ { p=pid(FILENAME); seen[p]=1; "
-			"if (index($0,\"/swrast_dri.so\")) sw[p]=1; "
-			"if (index($0,\"/kms_swrast_dri.so\")) kms[p]=1; "
-			"if (index($0,\"libvulkan_lvp.so\")) lvp[p]=1; next } "
-		"FILENAME ~ /\\/comm$/ { p=pid(FILENAME); "
-			"if ($0 ~ /^llvmpipe-/) ll[p]++; "
-			"if ($0 ~ /^(lavapipe|lvp-)/) lv[p]++ } "
-		"END { for (p in seen) { "
-			"name=\"?\"; file=\"/proc/\" p \"/comm\"; "
-			"if ((getline value < file)>0) name=substr(value,1,16); close(file); "
-			"printf \"%s|%s|%u|%u|%u|%u|%u\\n\", "
-			"p,name,ll[p],lv[p],sw[p],kms[p],lvp[p] } }' "
-		"/proc/[0-9]*/maps /proc/[0-9]*/task/[0-9]*/comm 2>/dev/null | { "
-		"while IFS='|' read -r p name ll lv sw kms lvp; do "
-		"scan=$((scan+1)); [ $((ll+lv+sw+kms+lvp)) -ne 0 ] || continue; "
-		"hardware=0; for f in /proc/$p/fd/*; do "
-		"dest=$(/usr/bin/readlink \"$f\" 2>/dev/null) || continue; "
-		"case \"$dest\" in /dev/dri/*) hardware=1; break;; esac; done; "
-		"software=0; if [ $((ll+lv)) -gt 0 ] || "
-		"{ [ $((sw+kms+lvp)) -gt 0 ] && [ \"$hardware\" -eq 0 ]; }; then "
-		"software=1; offenders=$((offenders+1)); else mapped=$((mapped+1)); fi; "
-		"printf 'guest-soft-render pid=%s comm=%s llvmpipe=%s lavapipe=%s "
-		"swrast=%s kms_swrast=%s lvp=%s hardware_fd=%s selected=%s\\n' "
-		"\"$p\" \"$name\" \"$ll\" \"$lv\" \"$sw\" \"$kms\" \"$lvp\" \"$hardware\" \"$software\"; "
-		"done; printf 'guest-soft-render summary scanned=%s mapped_only=%s offenders=%s\\n' "
-		"\"$scan\" \"$mapped\" \"$offenders\"; }\0";
+	 * sampler that never ran, and carries the scan's exit status. Keep each line within the console relay (guest_sampler.h). */
+	static const char argv[] = "/bin/sh\0-c\0" GS_SOFT_RENDER_SH "\0";
 	guest_snapshot("soft-renderers", "minute", "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 static void guest_net_probe_start(void) {
@@ -1217,18 +1157,39 @@ static uint64_t pre_halt_ms(void) {
 	return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
 }
 
-static void *pre_halt_capture(void *unused) {
-	(void)unused;
-	const uint64_t started = pre_halt_ms();
-	const uint64_t deadline = pre_halt.deadline_ms;
+/* One capture, either the HALT one-shot ("pre-halt: ...") or a triggered deep snapshot ("deep id=N reason=...: ..."). */
+struct capture {
+	unsigned id;           /* 0: the pre-halt capture */
+	const char *why;
+	uint64_t deadline;
+};
+
+static void cap_log(const struct capture *c, enum wlr_log_importance level, const char *fmt, ...)
+		__attribute__((format(printf, 3, 4)));
+static void cap_log(const struct capture *c, enum wlr_log_importance level, const char *fmt, ...) {
+	char text[900];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(text, sizeof(text), fmt, ap);
+	va_end(ap);
+	if (c->id)
+		wlr_log(level, "deep id=%u reason=%s: %s", c->id, c->why, text);
+	else
+		wlr_log(level, "pre-halt: %s", text);
+}
+
+/* The ctl-based part, shared by both: STATE, the census (blocked tasks first), the lease of every CPU and the core's thread table. A deep capture
+ * raises the task budget (the pre-halt one keeps its 128 lines) and paces its output so the relay's ring is not lapped by its own burst. */
+static void capture_ctl_locked(const struct capture *c) {
+	const uint64_t deadline = c->deadline;
 	struct lkl_ctl_state_args state = { .size = sizeof(state) };
 	int rc = ps5wl_core_ctl(LKL_CTL_STATE, &state);
-	wlr_log(rc ? WLR_ERROR : WLR_INFO,
-		"pre-halt: state rc=%d state=%u dead_reason=%u generation=%llu flags=%#x",
+	cap_log(c, rc ? WLR_ERROR : WLR_INFO,
+		"state rc=%d state=%u dead_reason=%u generation=%llu flags=%#x",
 		rc, state.state, state.dead_reason, (unsigned long long)state.boot_generation, state.flags);
 
 	/* 1024 records fit in a fixed, one-shot buffer. Log blocked tasks first,
-	 * then runnable tasks up to the bounded 128-line forwarding budget. */
+	 * then runnable tasks up to the bounded forwarding budget. */
 	static union {
 		struct lkl_snap_census hdr;
 		unsigned char bytes[sizeof(struct lkl_snap_census) +
@@ -1254,19 +1215,20 @@ static void *pre_halt_capture(void *unused) {
 			census.hdr.count <= LKL_SNAP_CENSUS_MAX &&
 			a.out_len >= sizeof(census.hdr) +
 				census.hdr.count * sizeof(struct lkl_snap_census_task)) {
+		const unsigned budget = c->id ? 400 : 128;
 		unsigned emitted = 0, blocked = 0;
 		for (unsigned i = 0; i < census.hdr.count; i++)
 			blocked += census.hdr.entries[i].state != 0;
-		wlr_log(WLR_INFO, "pre-halt: census count=%u scanned=%llu overflow=%llu valid=%#x sleep_base=%#llx blocked=%u attempts=%u",
+		cap_log(c, WLR_INFO, "census count=%u scanned=%llu overflow=%llu valid=%#x sleep_base=%#llx blocked=%u attempts=%u",
 			census.hdr.count, (unsigned long long)census.hdr.scanned,
 			(unsigned long long)census.hdr.overflow, census.hdr.valid,
 			(unsigned long long)census.hdr.sleep_base, blocked, attempts);
 		for (unsigned pass = 0; pass < 2 && pre_halt_ms() < deadline; pass++)
-			for (unsigned i = 0; i < census.hdr.count && emitted < 128; i++) {
+			for (unsigned i = 0; i < census.hdr.count && emitted < budget; i++) {
 				const struct lkl_snap_census_task *t = &census.hdr.entries[i];
 				if ((t->state == 0) != (pass == 1))
 					continue;
-				wlr_log(WLR_INFO, "pre-halt: task pid=%d tgid=%d ppid=%d comm=%.*s state=%#x exit=%#x syscall=%d blocked_ms=%u mm=%#llx owner=%d owner_state=%#x waiters=%u pending=%#llx shared=%#llx notify=%u/%u pc=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx",
+				cap_log(c, WLR_INFO, "task pid=%d tgid=%d ppid=%d comm=%.*s state=%#x exit=%#x syscall=%d blocked_ms=%u mm=%#llx owner=%d owner_state=%#x waiters=%u pending=%#llx shared=%#llx notify=%u/%u pc=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx",
 					t->pid, t->tgid, t->ppid, 16, t->comm,
 					t->state, t->exit_state, t->syscall_number, t->blocked_since_ms,
 					(unsigned long long)t->mm_id, t->lock_owner_pid,
@@ -1280,11 +1242,15 @@ static void *pre_halt_capture(void *unused) {
 					(unsigned long long)t->sleep_pc[8], (unsigned long long)t->sleep_pc[9],
 					(unsigned long long)t->sleep_pc[10], (unsigned long long)t->sleep_pc[11]);
 				emitted++;
+				if (c->id && emitted % 16 == 0) {
+					const struct timespec pace = { .tv_nsec = 4000000 };
+					nanosleep(&pace, NULL);
+				}
 			}
-		wlr_log(WLR_INFO, "pre-halt: census emitted=%u omitted=%u", emitted,
+		cap_log(c, WLR_INFO, "census emitted=%u omitted=%u", emitted,
 			census.hdr.count - emitted);
 	} else
-		wlr_log(WLR_ERROR, "pre-halt: census rc=%d out=%u attempts=%u", rc, a.out_len, attempts);
+		cap_log(c, WLR_ERROR, "census rc=%d out=%u attempts=%u", rc, a.out_len, attempts);
 
 	if (pre_halt_ms() < deadline) {
 		static struct lkl_snap_lease_with_bind lease;
@@ -1297,30 +1263,30 @@ static void *pre_halt_capture(void *unused) {
 		if (!rc && a.out_len >= offsetof(struct lkl_snap_lease, cpus) &&
 				lease.lease.version == LKL_SNAP_LEASE_VERSION) {
 			const struct lkl_snap_lease *l = &lease.lease;
-			wlr_log(WLR_INFO, "pre-halt: lease state=%u flags=%#x ncpus=%u threshold=%u trips=%llu host_irq=%#llx out=%u",
+			cap_log(c, WLR_INFO, "lease state=%u flags=%#x ncpus=%u threshold=%u trips=%llu host_irq=%#llx out=%u",
 				l->state, l->flags, l->ncpus, l->threshold_ms,
 				(unsigned long long)l->trips, (unsigned long long)l->host_irq_pending, a.out_len);
 			for (unsigned i = 0; i < l->ncpus && i < LKL_SNAP_LEASE_MAX_CPUS &&
 					pre_halt_ms() < deadline; i++) {
-				const struct lkl_snap_lease_cpu *c = i < LKL_SNAP_LEASE_BASE_CPUS ?
+				const struct lkl_snap_lease_cpu *cpu = i < LKL_SNAP_LEASE_BASE_CPUS ?
 					&l->cpus[i] : &lease.cpus_ext[i - LKL_SNAP_LEASE_BASE_CPUS];
 				size_t end = i < LKL_SNAP_LEASE_BASE_CPUS ?
-					offsetof(struct lkl_snap_lease, cpus) + (i + 1) * sizeof(*c) :
+					offsetof(struct lkl_snap_lease, cpus) + (i + 1) * sizeof(*cpu) :
 					offsetof(struct lkl_snap_lease_with_bind, cpus_ext) +
-						(i - LKL_SNAP_LEASE_BASE_CPUS + 1) * sizeof(*c);
+						(i - LKL_SNAP_LEASE_BASE_CPUS + 1) * sizeof(*cpu);
 				if (a.out_len < end) break;
-				wlr_log(WLR_INFO, "pre-halt: lease cpu=%u owner=%#llx count=%llu sleepers=%llu handoffs=%llu held_ms=%llu cpu_ms=%llu run=%u pid=%d comm=%.*s state=%#x key=%u pc=%#llx caller=%#llx hostop=%#llx,%#llx,%#llx,%#llx,%llu irq=%#llx",
-					i, (unsigned long long)c->owner, (unsigned long long)c->count,
-					(unsigned long long)c->sleepers, (unsigned long long)c->handoffs,
-					(unsigned long long)c->held_ms, (unsigned long long)c->held_cpu_ms,
-					c->holder_run_state, c->cur_pid, 16, c->cur_comm, c->cur_state, c->cur_key,
-					(unsigned long long)c->pc, (unsigned long long)c->caller_pc,
-					(unsigned long long)c->hostop_ph, (unsigned long long)c->hostop_ip,
-					(unsigned long long)c->hostop_a, (unsigned long long)c->hostop_b,
-					(unsigned long long)c->hostop_ms, (unsigned long long)c->irq_flags);
+				cap_log(c, WLR_INFO, "lease cpu=%u owner=%#llx count=%llu sleepers=%llu handoffs=%llu held_ms=%llu cpu_ms=%llu run=%u pid=%d comm=%.*s state=%#x key=%u pc=%#llx caller=%#llx hostop=%#llx,%#llx,%#llx,%#llx,%llu irq=%#llx",
+					i, (unsigned long long)cpu->owner, (unsigned long long)cpu->count,
+					(unsigned long long)cpu->sleepers, (unsigned long long)cpu->handoffs,
+					(unsigned long long)cpu->held_ms, (unsigned long long)cpu->held_cpu_ms,
+					cpu->holder_run_state, cpu->cur_pid, 16, cpu->cur_comm, cpu->cur_state, cpu->cur_key,
+					(unsigned long long)cpu->pc, (unsigned long long)cpu->caller_pc,
+					(unsigned long long)cpu->hostop_ph, (unsigned long long)cpu->hostop_ip,
+					(unsigned long long)cpu->hostop_a, (unsigned long long)cpu->hostop_b,
+					(unsigned long long)cpu->hostop_ms, (unsigned long long)cpu->irq_flags);
 			}
 		} else
-			wlr_log(WLR_ERROR, "pre-halt: lease --cpus rc=%d out=%u version=%u",
+			cap_log(c, WLR_ERROR, "lease --cpus rc=%d out=%u version=%u",
 				rc, a.out_len, lease.lease.version);
 	}
 
@@ -1340,8 +1306,8 @@ static void *pre_halt_capture(void *unused) {
 			.buf_len = sizeof(core), .reserved = { LKL_SNAPF_THREADS },
 		};
 		rc = ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a);
-		wlr_log(rc ? WLR_ERROR : WLR_INFO,
-			"pre-halt: core --threads rc=%d out=%u state=%u live=%u linux_tasks=%u host_threads=%llu parked=%llu waiters=%llu entries=%llu",
+		cap_log(c, rc ? WLR_ERROR : WLR_INFO,
+			"core --threads rc=%d out=%u state=%u live=%u linux_tasks=%u host_threads=%llu parked=%llu waiters=%llu entries=%llu",
 			rc, a.out_len, core.state, core.proc_live, core.linux_user_tasks,
 			(unsigned long long)core.host_nkthread, (unsigned long long)core.host_nparked,
 			(unsigned long long)core.host_nwaiters, (unsigned long long)core.host_entries_open);
@@ -1353,16 +1319,221 @@ static void *pre_halt_capture(void *unused) {
 						!log.out_len || log.out_len > sizeof(text) || log.cursor <= cursor)
 					break;
 				cursor = log.cursor;
-				wlr_log(WLR_INFO, "pre-halt: threads %.*s", (int)log.out_len, text);
+				cap_log(c, WLR_INFO, "threads %.*s", (int)log.out_len, text);
 			}
 	}
-	wlr_log(WLR_INFO, "pre-halt: capture complete elapsed_ms=%llu",
+}
+
+/* The census and lease buffers are static: a HALT capture that arrives while a deep one runs waits for it only until its own deadline. */
+static void capture_ctl(const struct capture *c) {
+	static pthread_mutex_t buffers = PTHREAD_MUTEX_INITIALIZER;
+	while (pthread_mutex_trylock(&buffers)) {
+		if (pre_halt_ms() >= c->deadline) {
+			cap_log(c, WLR_ERROR, "ctl capture skipped: another capture holds the buffers");
+			return;
+		}
+		const struct timespec pause = { .tv_nsec = 5000000 };
+		nanosleep(&pause, NULL);
+	}
+	capture_ctl_locked(c);
+	pthread_mutex_unlock(&buffers);
+}
+
+static void *pre_halt_capture(void *unused) {
+	(void)unused;
+	const uint64_t started = pre_halt_ms();
+	const struct capture c = { .id = 0, .why = "halt", .deadline = pre_halt.deadline_ms };
+	capture_ctl(&c);
+	cap_log(&c, WLR_INFO, "capture complete elapsed_ms=%llu",
 		(unsigned long long)(pre_halt_ms() - started));
 	pthread_mutex_lock(&pre_halt.mutex);
 	pre_halt.state = 2;
 	pthread_cond_broadcast(&pre_halt.done);
 	pthread_mutex_unlock(&pre_halt.mutex);
 	return NULL;
+}
+
+/* ---- the triggered deep snapshot (metrics plan section 4, stages H1 and G) ---- */
+extern size_t ps5wl_fe_beacon_recent(unsigned max, char *buf, size_t cap) __attribute__((weak));
+#ifndef PS5WL_BOOT_RECIPE_TEST
+static void host_fd_census_sample(void);
+static void host_memory_basic(void);
+#endif
+
+/* H1 extras: SNAP_EXT_USER and SNAP_PERF counters, the process's fd census and allocator, the sampler's last minute and the last block-layer
+ * lines, and the frontend's last eight beacons. Reads only; a capture thread makes the ctl calls, the beacon only publishes. */
+static void deep_extras(const struct capture *c) {
+	static struct lkl_snap_ext_user ext;
+	struct lkl_ctl_snapshot_args a = {
+		.size = sizeof(a), .kind = LKL_SNAP_EXT_USER, .buf = &ext, .buf_len = sizeof(ext),
+	};
+	int rc = pre_halt_ms() < c->deadline ? ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a) : -ETIMEDOUT;
+	if (!rc && a.out_len >= offsetof(struct lkl_snap_ext_user, uaccess_bytes)) {
+		cap_log(c, WLR_INFO, "ext_user valid=%#x fault_calls=%llu wait_cyc=%llu lease_cyc=%llu mm_fault_cyc=%llu major=%llu retries=%llu queue_cyc=%llu contended=%llu handoff=%llu "
+			"entry_diag=%llu/%llu/%llu/%llu dead_unwinds=%llu notifiers=%llu lockless_viol=%llu",
+			ext.valid, (unsigned long long)ext.fault_calls, (unsigned long long)ext.fault_wait_cycles,
+			(unsigned long long)ext.fault_lease_cycles, (unsigned long long)ext.fault_mm_fault_cycles,
+			(unsigned long long)ext.fault_major_calls, (unsigned long long)ext.fault_retries,
+			(unsigned long long)ext.fault_queue_cycles, (unsigned long long)ext.fault_contended_calls,
+			(unsigned long long)ext.fault_handoff_calls,
+			(unsigned long long)ext.entry_diag_count[0], (unsigned long long)ext.entry_diag_count[1],
+			(unsigned long long)ext.entry_diag_count[2], (unsigned long long)ext.entry_diag_count[3],
+			(unsigned long long)ext.dead_unwinds, (unsigned long long)ext.mm_notifiers_live,
+			(unsigned long long)ext.lockless_switch_violations);
+	} else
+		cap_log(c, WLR_ERROR, "ext_user rc=%d out=%u", rc, a.out_len);
+
+	static struct lkl_snap_perf perf;
+	a = (struct lkl_ctl_snapshot_args) {
+		.size = sizeof(a), .kind = LKL_SNAP_PERF, .buf = &perf, .buf_len = sizeof(perf),
+	};
+	rc = pre_halt_ms() < c->deadline ? ps5wl_core_ctl(LKL_CTL_SNAPSHOT, &a) : -ETIMEDOUT;
+	if (!rc && a.out_len >= offsetof(struct lkl_snap_perf, entries) + sizeof(perf.entries)) {
+		cap_log(c, WLR_INFO, "perf flags=%#x entries=%llu/%llu/%llu sum=%llu/%llu/%llu/%llu/%llu max=%llu/%llu/%llu/%llu/%llu",
+			perf.flags, (unsigned long long)perf.entries[0], (unsigned long long)perf.entries[1],
+			(unsigned long long)perf.entries[2],
+			(unsigned long long)perf.phase_sum[0], (unsigned long long)perf.phase_sum[1], (unsigned long long)perf.phase_sum[2],
+			(unsigned long long)perf.phase_sum[3], (unsigned long long)perf.phase_sum[4],
+			(unsigned long long)perf.phase_max[0], (unsigned long long)perf.phase_max[1], (unsigned long long)perf.phase_max[2],
+			(unsigned long long)perf.phase_max[3], (unsigned long long)perf.phase_max[4]);
+	} else
+		cap_log(c, WLR_ERROR, "perf rc=%d out=%u", rc, a.out_len);
+
+#ifndef PS5WL_BOOT_RECIPE_TEST
+	host_fd_census_sample();
+	host_memory_basic();
+#endif
+
+	pthread_mutex_lock(&deep_recent.mutex);
+	char blk[2][sizeof(deep_recent.blk[0])];
+	memcpy(blk, deep_recent.blk, sizeof(blk));
+	const unsigned count = deep_recent.sample_count;
+	static char samples[DEEP_RECENT_LINES][DEEP_RECENT_BYTES];
+	const unsigned first = count > DEEP_RECENT_LINES ? count - DEEP_RECENT_LINES : 0;
+	for (unsigned i = first; i < count; i++)
+		memcpy(samples[i - first], deep_recent.sample[i % DEEP_RECENT_LINES], DEEP_RECENT_BYTES);
+	pthread_mutex_unlock(&deep_recent.mutex);
+	for (unsigned i = 0; i < 2; i++)
+		if (blk[i][0])
+			cap_log(c, WLR_INFO, "last-%s %.*s", i ? "blkdiag" : "blk-hostwait", 480, blk[i]);
+	for (unsigned i = 0; i < count - first; i++) {
+		cap_log(c, WLR_INFO, "recent-%.*s", 190, samples[i]);
+		if (i % 16 == 15) {
+			const struct timespec pace = { .tv_nsec = 4000000 };
+			nanosleep(&pace, NULL);
+		}
+	}
+	if (ps5wl_fe_beacon_recent) {
+		static char beacons[FE_BEACON_RECENT * (FE_BEACON_LINE_MAX + 2) + 1];
+		ps5wl_fe_beacon_recent(FE_BEACON_RECENT, beacons, sizeof(beacons));
+		for (char *line = beacons; *line;) {
+			char *end = strchr(line, '\n');
+			if (end)
+				*end = '\0';
+			cap_log(c, WLR_INFO, "%.*s", 700, line);
+			if (!end)
+				break;
+			line = end + 1;
+		}
+	}
+}
+
+/* Stage G: one guest process (guest_sampler.h GS_DEEP_SH), spawned and reaped here. Its output goes to /dev/kmsg and returns through the core ring that
+ * the diagnostics worker drains; this thread never reads the console, so a wedged worker cannot stall the capture, only the delivery of its lines. */
+static void deep_guest_stage(const struct capture *c) {
+	static char argv[sizeof(GS_DEEP_SH) + 192];
+	size_t n = 11;
+	memcpy(argv, "/bin/sh\0-c\0", 11);
+	char why[64];
+	snprintf(why, sizeof(why), "%s", c->why);
+	for (char *p = why; *p; p++)
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '.'))
+			*p = '_';
+	const int w = snprintf(argv + n, sizeof(argv) - n, "id=%u; why='%s';\n", c->id, why);
+	if (w < 0 || n + (size_t)w + sizeof(GS_DEEP_SH) > sizeof(argv)) {
+		cap_log(c, WLR_ERROR, "stage-g script does not fit");
+		return;
+	}
+	n += (size_t)w;
+	memcpy(argv + n, GS_DEEP_SH, sizeof(GS_DEEP_SH));
+	n += sizeof(GS_DEEP_SH);
+	const int pid = guest_snapshot_spawn("deep", "stage-g", "/bin/sh", argv, n, 3);
+	if (!pid)
+		return;
+	for (unsigned i = 0; i < 250; i++) {
+		struct lkl_ctl_wait_args wait = { .size = sizeof(wait), .pid = pid, .options = 1 };
+		const int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &wait);
+		if (rc < 0 || wait.out_linux_errno || wait.out_pid == pid) {
+			cap_log(c, rc == 0 && !wait.out_linux_errno && !wait.out_status ? WLR_INFO : WLR_ERROR,
+				"stage-g wait ctl=%d linux_errno=%d pid=%d status=%d", rc, wait.out_linux_errno, wait.out_pid, wait.out_status);
+			return;
+		}
+		const struct timespec pause = { .tv_nsec = 100000000 };
+		nanosleep(&pause, NULL);
+	}
+	cap_log(c, WLR_ERROR, "stage-g pid=%d not finished in 25 s", pid);
+}
+
+struct deep_job {
+	unsigned cls, id;
+	char why[64];
+};
+
+static void *deep_capture_thread(void *arg) {
+	struct deep_job *job = arg;
+	const uint64_t started = pre_halt_ms();
+	const struct capture c = { .id = job->id, .why = job->why, .deadline = started + 8000 };
+	cap_log(&c, WLR_ERROR, "begin class=T%u", job->cls);
+	capture_ctl(&c);
+	deep_extras(&c);
+	deep_guest_stage(&c);
+	cap_log(&c, WLR_INFO, "capture complete elapsed_ms=%llu", (unsigned long long)(pre_halt_ms() - started));
+	deep_gate_done(&deep_gate);
+	free(job);
+	return NULL;
+}
+
+/* Any thread, never blocking: the rate limits and the single capture in flight are the gate's (deep_trigger.h); the capture runs on its own detached
+ * thread, so a core that does not answer costs that thread, not the caller (the watchdog, the sampler's text sink, the poll worker). */
+void ps5wl_session_deep_request(unsigned cls, const char *reason) {
+	if (!ps5wl_session_log_ready())
+		return;
+	pthread_mutex_lock(&pre_halt.mutex);
+	const unsigned halting = pre_halt.state;
+	pthread_mutex_unlock(&pre_halt.mutex);
+	if (halting)
+		return;
+	const uint64_t now = pre_halt_ms();
+	const unsigned id = deep_gate_admit(&deep_gate, cls, now ? now : 1);
+	if (!id)
+		return;
+	struct deep_job *job = calloc(1, sizeof(*job));
+	if (!job) {
+		deep_gate_done(&deep_gate);
+		return;
+	}
+	job->cls = cls;
+	job->id = id;
+	snprintf(job->why, sizeof(job->why), "%s", reason ? reason : "unspecified");
+#ifdef PS5WL_BOOT_RECIPE_TEST
+	/* The host fake core is single threaded: the capture runs inline there. */
+	deep_capture_thread(job);
+#else
+	pthread_attr_t attr;
+	pthread_t thread;
+	int rc = pthread_attr_init(&attr);
+	if (!rc) {
+		rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		if (!rc)
+			rc = pthread_create(&thread, &attr, deep_capture_thread, job);
+		pthread_attr_destroy(&attr);
+	}
+	if (rc) {
+		wlr_log(WLR_ERROR, "deep id=%u reason=%s: capture thread create rc=%d", id, job->why, rc);
+		deep_gate_done(&deep_gate);
+		free(job);
+	}
+#endif
 }
 
 void ps5wl_session_pre_halt_capture(void) {
@@ -1394,8 +1565,7 @@ void ps5wl_session_pre_halt_capture(void) {
 
 void ps5wl_session_log_poll(void) {
 	if (atomic_exchange_explicit(&guest_boot_setup_pending, false, memory_order_acq_rel)) {
-		gpu_last_requests_valid = false;
-		gpu_last_stall_snapshot_poll = 0;
+		deep_t1_reset(&deep_t1);
 		script_open();
 	}
 	(void)guest_log_ring_drain(NULL);
@@ -1404,13 +1574,15 @@ void ps5wl_session_log_poll(void) {
 		quartet_after_sigbus = true;
 		quartet_snapshot("after-first-sigbus");
 	}
-	if (++gpu_stats_polls <= 12 || gpu_stats_polls % 5 == 0) {
+	++gpu_stats_polls;
+	{
 		struct lkl_ctl_bridge_args a = {
 			.size = sizeof(a), .action = LKL_BRIDGE_A_STATS,
 		};
 		int rc = ps5wl_core_ctl(LKL_CTL_BRIDGE, &a);
 		const struct lkl_gpu_stats *g = &a.stats.gpu;
 		const struct lkl_snd_stats *snd = &a.stats.snd;
+		if (gpu_stats_polls <= 12 || gpu_stats_polls % 5 == 0) {
 		wlr_log(WLR_INFO, "guest-gpu: poll=%u rc=%d req=%llu ok=%llu err=%llu malformed=%llu "
 				"conn=%llu conn_err=%llu io_err=%llu io_to=%llu socket_eof=%llu "
 				"ctx_lost=%llu ctx_lost_live=%u stale_events=%llu fences_failed=%llu ctx_destroyed=%llu "
@@ -1449,26 +1621,19 @@ void ps5wl_session_log_poll(void) {
 		wlr_log(WLR_INFO, "guest-gpu: gpu_handshake_refused=%llu",
 			(unsigned long long)a.gpu_handshake_refused);
 #endif
-		/* A steady greeter is normal. Diagnose only after user login, when
-		 * scanout has already presented frames and GPU requests stop for
-		 * ten poll-seconds; repeat at most once per minute until progress. */
+		}
+		/* T1 (replaces the old "GPU requests flat" rule, which fired 809 times on an idle desktop): after user login, with frames already presented,
+		 * scanout frames flat for 5 polls while GPU requests keep rising means the guest asks for work and nothing reaches the screen. A stall repeats
+		 * once a minute until a frame arrives (deep_trigger.h); the deep capture has its own gate. */
 		if (rc == 0 && login_seen && g->requests && g->sc_frames) {
-			if (!gpu_last_requests_valid || gpu_last_requests != g->requests) {
-				gpu_last_requests = g->requests;
-				gpu_last_request_poll = gpu_stats_polls;
-				gpu_last_stall_snapshot_poll = 0;
-				gpu_last_requests_valid = true;
-			} else if (gpu_stats_polls - gpu_last_request_poll >= 10 &&
-					(!gpu_last_stall_snapshot_poll ||
-					 gpu_stats_polls - gpu_last_stall_snapshot_poll >= 60)) {
-				gpu_last_stall_snapshot_poll = gpu_stats_polls;
-				wlr_log(WLR_ERROR, "guest-gpu: requests stalled req=%llu frames=%u for %u polls; read-only task snapshot",
-					(unsigned long long)g->requests, g->sc_frames,
-					gpu_stats_polls - gpu_last_request_poll);
+			if (deep_t1_step(&deep_t1, g->sc_frames, g->requests)) {
+				wlr_log(WLR_ERROR, "guest-gpu: scanout frames flat for %u polls while requests rise req=%llu frames=%u; read-only task snapshot and deep capture",
+					deep_t1.flat_polls, (unsigned long long)g->requests, g->sc_frames);
 				guest_gpu_stall_snapshot();
+				ps5wl_session_deep_request(DEEP_T1_GPU_STALL, "gpu-frames-flat-requests-rising");
 			}
 		} else {
-			gpu_last_requests_valid = false;
+			deep_t1_reset(&deep_t1);
 		}
 	}
 	if (atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
@@ -1717,6 +1882,39 @@ _Static_assert(offsetof(struct kinfo_file, kf_structsize) == 0, "kf_structsize m
 _Static_assert(offsetof(struct kinfo_file, kf_type) == 4 && offsetof(struct kinfo_file, kf_fd) == 8 && offsetof(struct kinfo_file, kf_path) == 0x170 &&
 		sizeof(struct kinfo_file) == 0x570, "the SDK's kinfo_file differs from the layout verified in Sony's kernel");
 
+/* D1: kern.proc.filedesc is not readable on the console (own-fds status=ENOENT in 164 of 164 samples). The fallback sweeps the descriptor table with
+ * fstat (fd_census.c): the same summary and top lines, bucketed by device/inode instead of path, plus the sockets by listener path. The sweep covers
+ * 0 .. min(RLIMIT_NOFILE, 2 x the highest descriptor seen last time + 256). */
+static _Atomic unsigned host_fd_sweep_highest;
+static void host_fd_census_sweep(void) {
+	char line[512];
+	struct rlimit nofile;
+	const long long soft = getrlimit(RLIMIT_NOFILE, &nofile) != 0 ? -2 :
+			nofile.rlim_cur == RLIM_INFINITY ? -1 : (long long)nofile.rlim_cur;
+	const unsigned limit = fd_census_sweep_limit(soft, atomic_load_explicit(&host_fd_sweep_highest, memory_order_relaxed));
+	struct fd_census census;
+	unsigned highest = 0;
+	const int rc = fd_census_sweep(&census, limit, &highest);
+	if (rc != 0) {
+		fd_census_format_failure(line, sizeof(line), "host-memory: sweep", rc, limit);
+		wlr_log(WLR_INFO, "%s", line);
+		return;
+	}
+	atomic_store_explicit(&host_fd_sweep_highest, highest, memory_order_relaxed);
+	fd_census_format_summary(line, sizeof(line), "host-memory:", &census, soft);
+	wlr_log(WLR_INFO, "%s", line);
+	fd_census_format_sweep(line, sizeof(line), "host-memory:", limit, highest, &census);
+	wlr_log(WLR_INFO, "%s", line);
+	for (unsigned rank = 0; rank < census.top_n; rank++) {
+		fd_census_format_top(line, sizeof(line), "host-memory:", &census, rank);
+		wlr_log(WLR_INFO, "%s", line);
+	}
+	for (unsigned rank = 0; rank < census.sock_top_n; rank++) {
+		fd_census_format_sock_top(line, sizeof(line), "host-memory:", &census, rank);
+		wlr_log(WLR_INFO, "%s", line);
+	}
+}
+
 static void host_fd_census_sample(void) {
 	static const struct fd_census_layout layout = {
 		.type_off = offsetof(struct kinfo_file, kf_type),
@@ -1731,6 +1929,7 @@ static void host_fd_census_sample(void) {
 	if (rc != 0 || size == 0 || size > HOST_FDS_MAP_MAX / 2) {
 		fd_census_format_failure(line, sizeof(line), "host-memory:", rc ? errno : E2BIG, size);
 		wlr_log(WLR_INFO, "%s", line);
+		host_fd_census_sweep();
 		return;
 	}
 	size += size / 2;   /* descriptors opened between the two calls */
@@ -1738,6 +1937,7 @@ static void host_fd_census_sample(void) {
 	if (!records) {
 		fd_census_format_failure(line, sizeof(line), "host-memory:", ENOMEM, size);
 		wlr_log(WLR_INFO, "%s", line);
+		host_fd_census_sweep();
 		return;
 	}
 	size_t required = size;
@@ -1747,6 +1947,7 @@ static void host_fd_census_sample(void) {
 	if (rc != 0) {
 		fd_census_format_failure(line, sizeof(line), "host-memory:", rc, required);
 		wlr_log(WLR_INFO, "%s", line);
+		host_fd_census_sweep();
 		return;
 	}
 	struct rlimit nofile;
@@ -1760,7 +1961,9 @@ static void host_fd_census_sample(void) {
 	}
 }
 
-static void host_memory_sample(void) {
+/* The allocator line and the direct-memory pool line: cheap, so a deep capture takes them too. D4: mallctl answered ENOSYS (78) in every sample, so
+ * the allocator totals now come from Sony libc's malloc_stats_fast when mallctl is absent. */
+static void host_memory_basic(void) {
 	uint64_t epoch = 1, allocated = 0, active = 0, resident = 0, mapped = 0;
 	size_t length = sizeof(epoch);
 	int malloc_rc = mallctl ? mallctl("epoch", &epoch, &length, &epoch, sizeof(epoch)) : ENOSYS;
@@ -1783,14 +1986,12 @@ static void host_memory_sample(void) {
 	wlr_log(WLR_INFO, "host-memory: allocator=mallctl_optional mallctl_rc=%d allocated=%llu active=%llu resident=%llu mapped=%llu",
 			malloc_rc, (unsigned long long)allocated, (unsigned long long)active,
 			(unsigned long long)resident, (unsigned long long)mapped);
-	if (ps5wl_gpud_log_venus_backing)
-		ps5wl_gpud_log_venus_backing();
-#ifdef LKL_DMEMPOOL_QUERY_BO
-	struct lkl_ctl_dmempool_args bo = { .size = sizeof(bo), .cmd = LKL_DMEMPOOL_QUERY_BO };
-	if (!ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &bo))
-		wlr_log(WLR_INFO, "host-memory: venus_direct_bytes=%llu registrations=%u mapped=%u",
-				(unsigned long long)bo.pool_bytes, bo.npools, bo.nslots);
-#endif
+	if (malloc_rc != 0) {
+		struct ps5wl_libc_malloc_managed_size heap = { .size = sizeof(heap), .version = 1 };
+		const int heap_rc = malloc_stats_fast ? malloc_stats_fast(&heap) : ENOSYS;
+		wlr_log(WLR_INFO, "host-memory: allocator=malloc_stats_fast rc=%d inuse=%zu inuse_max=%zu system=%zu system_max=%zu",
+				heap_rc, heap.current_inuse, heap.max_inuse, heap.current_system, heap.max_system);
+	}
 	const int64_t pool = sceKernelGetDirectMemorySize();
 	int64_t physical = -1;
 	size_t largest = 0;
@@ -1799,6 +2000,18 @@ static void host_memory_sample(void) {
 	wlr_log(WLR_INFO, "host-memory: direct_pool_bytes=%lld direct_largest_free=%zu direct_largest_start=0x%llx direct_query_rc=0x%x",
 			(long long)pool, largest,
 			(unsigned long long)physical, direct_rc);
+}
+
+static void host_memory_sample(void) {
+	host_memory_basic();
+	if (ps5wl_gpud_log_venus_backing)
+		ps5wl_gpud_log_venus_backing();
+#ifdef LKL_DMEMPOOL_QUERY_BO
+	struct lkl_ctl_dmempool_args bo = { .size = sizeof(bo), .cmd = LKL_DMEMPOOL_QUERY_BO };
+	if (!ps5wl_core_ctl(LKL_CTL_DMEMPOOL, &bo))
+		wlr_log(WLR_INFO, "host-memory: venus_direct_bytes=%llu registrations=%u mapped=%u",
+				(unsigned long long)bo.pool_bytes, bo.npools, bo.nslots);
+#endif
 	{
 		static uint64_t (*total_free)(int *);
 		static bool resolved;
@@ -1807,10 +2020,15 @@ static void host_memory_sample(void) {
 			resolved = true;
 		}
 		if (total_free) {
-			int complete;
+			/* The scan walks Sony's direct map inside Mesa (complete=0: it stopped early, so bytes is a partial size); its duration is logged so a slow walk shows. */
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			int complete = 0;
 			const uint64_t bytes = total_free(&complete);
-			wlr_log(WLR_INFO, "host-memory: direct_free_sample_bytes=%llu direct_free_sample_complete=%d",
-					(unsigned long long)bytes, complete);
+			clock_gettime(CLOCK_MONOTONIC, &t1);
+			wlr_log(WLR_INFO, "host-memory: direct_free_sample_bytes=%llu direct_free_sample_complete=%d direct_free_sample_partial=%d direct_free_sample_us=%lld",
+					(unsigned long long)bytes, complete, !complete,
+					(long long)((t1.tv_sec - t0.tv_sec) * 1000000ll + (t1.tv_nsec - t0.tv_nsec) / 1000));
 		}
 	}
 	{
@@ -2244,11 +2462,20 @@ void ps5wl_session_halt_drain(void) {
 	ps5wl_session_poll_core_state();
 }
 
+/* Diagnostic ticks that were not queued: the worker was busy or stopped (guest_diag.dropped) or the queue lock was contended (this counter). The
+ * frontend beacon reads their sum without a lock: a worker that stops consuming ticks shows as diag_skipped climbing. */
+static _Atomic unsigned diag_contended;
+unsigned ps5wl_session_diag_skipped(void) {
+	return __atomic_load_n(&guest_diag.dropped, __ATOMIC_RELAXED) + atomic_load_explicit(&diag_contended, memory_order_relaxed);
+}
+
 void ps5wl_session_diag_request(void) {
 	/* A contended producer drops this tick rather than waiting on a
 	 * diagnostics mutex in the compositor's event loop. */
-	if (pthread_mutex_trylock(&guest_diag.mutex) != 0)
+	if (pthread_mutex_trylock(&guest_diag.mutex) != 0) {
+		atomic_fetch_add_explicit(&diag_contended, 1, memory_order_relaxed);
 		return;
+	}
 	if (guest_diag.running && !guest_diag.stop && !guest_diag.busy &&
 			!guest_diag.pending && ps5wl_session_log_ready()) {
 		guest_diag.pending = true;

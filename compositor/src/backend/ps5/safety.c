@@ -20,6 +20,8 @@
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
  ATOMIC_POINTER_LOCK_FREE == 2,
  "watchdog and fatal handlers require lock-free atomics");
+/* The frontend beacon (src/fe_beacon.c) is in the compositor executable only; the standalone oracles that link this file have none. */
+extern void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) __attribute__((weak));
 static _Atomic int video = -1;
 static _Atomic long heartbeat, deadline, grace_until;
 static atomic_bool armed;
@@ -223,6 +225,9 @@ static void *watchdog(void *unused) {
   ps5pf_thread_cpu_tick("comp-watchdog");
 #endif
   struct timespec pause = { .tv_nsec = 100000000 }; nanosleep(&pause, NULL);
+  /* FB1: the frontend beacon is independent of every other thread, and runs while the watchdog is not armed yet. */
+  if (ps5wl_fe_beacon_tick)
+   ps5wl_fe_beacon_tick(milliseconds(), atomic_load_explicit(&heartbeat, memory_order_relaxed));
   if (!atomic_load_explicit(&armed, memory_order_relaxed) &&
       !atomic_load_explicit(&boot_inflight, memory_order_acquire)) continue;
   long now = milliseconds();
@@ -277,13 +282,20 @@ static void *watchdog(void *unused) {
   }
   /* A stalled main loop is reported, never fatal (see safety_phase.h). */
   long stall_ms = 0;
-  switch (ps5wl_safety_stall_step(&stall_track, now, heartbeat_ms, &stall_ms)) {
+  const enum ps5wl_stall_event stall_step = ps5wl_safety_stall_step(&stall_track, now, heartbeat_ms, &stall_ms);
+  switch (stall_step) {
   case PS5WL_STALL_BEGIN: case PS5WL_STALL_ONGOING: {
    char line[128], *at = signal_text(line, "ps5wl WATCHDOG main-loop heartbeat stalled ms=");
    at = marker_number(at, (unsigned long)stall_ms);
    at = signal_text(at, " : not exiting, not closing VideoOut\n");
    ps5log_emergency_write(line, (size_t)(at - line));
    marker_warn(now, heartbeat_ms);
+   /* T2: the main loop's own stall opens a deep capture (once per stall; the session rate-limits it). A detached capture thread, never this one. */
+   if (stall_step == PS5WL_STALL_BEGIN) {
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+    ps5wl_session_deep_request(PS5WL_DEEP_T2_MAIN_STALL, "main-loop-heartbeat-stalled");
+#endif
+   }
    break; }
   case PS5WL_STALL_RECOVERED: {
    char line[96], *at = signal_text(line, "ps5wl WATCHDOG main loop recovered after stall ms=");

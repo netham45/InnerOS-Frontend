@@ -26,6 +26,30 @@ static struct {
     uint64_t guest_ram_bytes;
 } rammap = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
+/* R2: the adapter's own ledger for the frontend beacon (fe: rammap).  Relaxed atomics, written around the calls and never under a lock the beacon takes:
+ * attach/detach counts, failures, latency including the wait for rammap.lock, an attach or detach still running and its age, and the budget as of the
+ * last call.  The core's view (mapped_bytes, mappings, windows, page-table pages, barrier state) comes from the ctl ledger in session_ps5_sys.c. */
+static struct {
+    atomic_ullong att, att_fail, att_us_sum, att_us_max, att_wait_us_max;
+    atomic_ullong det, det_fail, det_us_sum, det_us_max;
+    atomic_ullong inflight_since_ns;   /* 0 = idle; the oldest of the calls inside the adapter is not tracked: the latest start wins */
+    atomic_uint inflight, budget_maps;
+    atomic_ullong budget_bytes;
+} rammap_fe;
+
+static uint64_t rammap_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void rammap_max(atomic_ullong *to, unsigned long long v)
+{
+    unsigned long long seen = atomic_load_explicit(to, memory_order_relaxed);
+    while (v > seen && !atomic_compare_exchange_weak_explicit(to, &seen, v, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
 static void rammap_log(const char *fmt, ...)
 {
     /* Thousands of tiny guest-backed resources are normal in stock KDE;
@@ -101,11 +125,25 @@ static int gpud_rammap_attach(void *opaque,
         frames[i].off = runs[i].offset;
         frames[i].len = runs[i].length;
     }
+    const uint64_t t0 = rammap_now_ns();
+    atomic_fetch_add_explicit(&rammap_fe.inflight, 1, memory_order_relaxed);
+    atomic_store_explicit(&rammap_fe.inflight_since_ns, t0, memory_order_relaxed);
     pthread_mutex_lock(&rammap.lock);
+    const uint64_t t1 = rammap_now_ns();
     int rc = ps5wl_rammap_attach(&core_ops, &rammap.budget,
                                  rammap.guest_ram_bytes, frames, nruns,
                                  res, addresses);
+    atomic_store_explicit(&rammap_fe.budget_maps, rammap.budget.maps, memory_order_relaxed);
+    atomic_store_explicit(&rammap_fe.budget_bytes, rammap.budget.bytes, memory_order_relaxed);
     pthread_mutex_unlock(&rammap.lock);
+    const uint64_t t2 = rammap_now_ns();
+    if (atomic_fetch_sub_explicit(&rammap_fe.inflight, 1, memory_order_relaxed) == 1)
+        atomic_store_explicit(&rammap_fe.inflight_since_ns, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&rammap_fe.att, 1, memory_order_relaxed);
+    if (rc) atomic_fetch_add_explicit(&rammap_fe.att_fail, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&rammap_fe.att_us_sum, (t2 - t0) / 1000u, memory_order_relaxed);
+    rammap_max(&rammap_fe.att_us_max, (t2 - t0) / 1000u);
+    rammap_max(&rammap_fe.att_wait_us_max, (t1 - t0) / 1000u);
     free(frames);
     if (rc && !res->live) {
         free(res);
@@ -119,11 +157,51 @@ static int gpud_rammap_detach(void *opaque, void *token)
 {
     (void)opaque;
     if (!token) return -EINVAL;
+    const uint64_t t0 = rammap_now_ns();
+    atomic_fetch_add_explicit(&rammap_fe.inflight, 1, memory_order_relaxed);
+    atomic_store_explicit(&rammap_fe.inflight_since_ns, t0, memory_order_relaxed);
     pthread_mutex_lock(&rammap.lock);
     int rc = ps5wl_rammap_detach(&core_ops, &rammap.budget, token);
+    atomic_store_explicit(&rammap_fe.budget_maps, rammap.budget.maps, memory_order_relaxed);
+    atomic_store_explicit(&rammap_fe.budget_bytes, rammap.budget.bytes, memory_order_relaxed);
     pthread_mutex_unlock(&rammap.lock);
+    const uint64_t t2 = rammap_now_ns();
+    if (atomic_fetch_sub_explicit(&rammap_fe.inflight, 1, memory_order_relaxed) == 1)
+        atomic_store_explicit(&rammap_fe.inflight_since_ns, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&rammap_fe.det, 1, memory_order_relaxed);
+    if (rc) atomic_fetch_add_explicit(&rammap_fe.det_fail, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&rammap_fe.det_us_sum, (t2 - t0) / 1000u, memory_order_relaxed);
+    rammap_max(&rammap_fe.det_us_max, (t2 - t0) / 1000u);
     if (!rc) free(token);
     return rc; /* a failed UNMAP retains the token and its guest-page pin */
+}
+
+/* The `rammap` line of the frontend beacon (printed behind "fe: "): the adapter's budget and latency ledger plus the core's own RAMMAP counters from the
+ * ctl ledger (session_ps5_sys.c; absent in a host test, then the core fields read 0). */
+extern unsigned long long ps5wl_fe_ctl_rammap_reply(unsigned long long *mapped_bytes, unsigned *nmaps, unsigned *nwindows,
+                                                    unsigned *pt_pages, unsigned *quiesce) __attribute__((weak));
+int ps5wl_fe_rammap_lines(char *buf, size_t cap);
+int ps5wl_fe_rammap_lines(char *buf, size_t cap)
+{
+    unsigned long long core_bytes = 0, replies = 0;
+    unsigned core_maps = 0, windows = 0, ptpages = 0, q = 0;
+    if (ps5wl_fe_ctl_rammap_reply)
+        replies = ps5wl_fe_ctl_rammap_reply(&core_bytes, &core_maps, &windows, &ptpages, &q);
+    const uint64_t now = rammap_now_ns();
+    const uint64_t since = atomic_load_explicit(&rammap_fe.inflight_since_ns, memory_order_relaxed);
+    return snprintf(buf, cap,
+        "rammap maps=%u mib=%llu win=%u ptpages=%u q=%u replies=%llu budget_maps=%u budget_mib=%llu"
+        " att=%llu/%llu/%llu/%llu/%llu det=%llu/%llu/%llu/%llu infl=%u/%llu",
+        core_maps, core_bytes >> 20, windows, ptpages, q, replies,
+        atomic_load_explicit(&rammap_fe.budget_maps, memory_order_relaxed),
+        atomic_load_explicit(&rammap_fe.budget_bytes, memory_order_relaxed) >> 20,
+        atomic_load_explicit(&rammap_fe.att, memory_order_relaxed), atomic_load_explicit(&rammap_fe.att_fail, memory_order_relaxed),
+        atomic_load_explicit(&rammap_fe.att_us_sum, memory_order_relaxed), atomic_load_explicit(&rammap_fe.att_us_max, memory_order_relaxed),
+        atomic_load_explicit(&rammap_fe.att_wait_us_max, memory_order_relaxed),
+        atomic_load_explicit(&rammap_fe.det, memory_order_relaxed), atomic_load_explicit(&rammap_fe.det_fail, memory_order_relaxed),
+        atomic_load_explicit(&rammap_fe.det_us_sum, memory_order_relaxed), atomic_load_explicit(&rammap_fe.det_us_max, memory_order_relaxed),
+        atomic_load_explicit(&rammap_fe.inflight, memory_order_relaxed),
+        since && now > since ? (unsigned long long)((now - since) / 1000000u) : 0ull);
 }
 
 static int gpud_rammap_query(void *opaque, unsigned *state)

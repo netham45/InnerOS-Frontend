@@ -1,0 +1,585 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: direct-indexed lock-free object table
+
+The object table was a scattering hash read under the context's object_mutex:
+1.6 mutex acquisitions per command, and a random slot per consecutive ID.
+Guest IDs come from one counter, so the table is now a direct-mapped array of
+64-slot leaves (ID block -> directory entry): a lookup is the directory load,
+a base check and one seqlock-read slot, with no lock and constant depth.
+Leaves are never freed before the table, so a racing erase gives a hit or a
+miss, never freed memory. A leaf is re-targeted only while empty; an ID whose
+block's leaf serves another block's live objects goes to a small overflow hash
+searched under its own lock, and total leaf memory is bounded by the 8192-entry
+directory. Insert and erase still hold object_mutex.
+---
+diff -ruN a/src/venus/venus-protocol/vn_protocol_renderer_cs.h b/src/venus/venus-protocol/vn_protocol_renderer_cs.h
+--- a/src/venus/venus-protocol/vn_protocol_renderer_cs.h	2026-12-16 04:13:16.504761557 -0700
++++ b/src/venus/venus-protocol/vn_protocol_renderer_cs.h	2026-12-16 04:15:50.659660273 -0700
+@@ -111,7 +111,7 @@
+     if (d->cur && (size_t)(d->end - d->cur) >= 2 * sizeof(uint64_t)) {
+         uint64_t id;
+         memcpy(&id, d->cur + sizeof(id), sizeof(id));
+-        __builtin_prefetch(&d->object_table->slots[vkr_object_table_home(d->object_table, id)]);
++        vkr_object_table_prefetch(d->object_table, id);
+     }
+ }
+ 
+diff -ruN a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+--- a/src/venus/vkr_context.h	2026-12-16 04:13:16.646764262 -0700
++++ b/src/venus/vkr_context.h	2026-12-16 04:15:50.648660277 -0700
+@@ -192,15 +192,12 @@
+ static inline bool
+ vkr_context_validate_object_id(struct vkr_context *ctx, vkr_object_id id)
+ {
+-   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
++   /* Lookups take no lock; only insert and erase hold object_mutex. */
+    if (unlikely(!id || vkr_object_table_lookup(&ctx->object_table, id))) {
+-      VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+       vkr_log("invalid object id %" PRIu64, id);
+       vkr_context_set_fatal(ctx);
+       return false;
+    }
+-   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+-
+    return true;
+ }
+ 
+@@ -265,10 +262,7 @@
+ static inline void *
+ vkr_context_get_object(struct vkr_context *ctx, vkr_object_id obj_id)
+ {
+-   VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+-   struct vkr_object *obj = vkr_object_table_lookup(&ctx->object_table, obj_id);
+-   VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+-   return obj;
++   return vkr_object_table_lookup(&ctx->object_table, obj_id);
+ }
+ 
+ void
+diff -ruN a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+--- a/src/venus/vkr_cs.h	2026-12-16 04:13:16.650764338 -0700
++++ b/src/venus/vkr_cs.h	2026-12-16 04:15:55.305326054 -0700
+@@ -338,25 +338,20 @@
+    if (!id)
+       return 0;
+ 
+-   const bool locked = dec->objects_locked;
+-#if PS5WL_PF
+-   struct vkr_pf_lock pf_lock;
+-#endif
+-   if (!locked)
+-      VKR_PF_RELOCK(pf_lock, mtx_lock(dec->object_mutex));
+-   const struct vkr_object_slot *slot = vkr_object_table_lookup_slot(dec->object_table, id);
+-   const VkObjectType actual = slot ? slot->type : VK_OBJECT_TYPE_UNKNOWN;
+-   const uint64_t value = slot ? (native ? slot->native_handle : (uintptr_t)slot->obj) : 0;
+-   if (!locked)
+-      VKR_PF_UNLOCK(pf_lock, mtx_unlock(dec->object_mutex), dec->pf_ctx_id, VKR_PF_OBJECT_MUTEX);
++   /* The table read takes no lock; a decoder holding the objects lock keeps
++    * a concurrent destroy from freeing what it just resolved.
++    */
++   struct vkr_object_ref ref;
++   const bool found = vkr_object_table_find(dec->object_table, id, &ref);
++   const VkObjectType actual = found ? ref.type : VK_OBJECT_TYPE_UNKNOWN;
+    if (likely(actual == type))
+-      return value;
++      return native ? ref.native_handle : (uintptr_t)ref.obj;
+ 
+    /* A lane bind may name a set whose allocation is queued but not yet
+     * committed. Hand back the ID, tagged; the bind resolves it after the
+     * commit.
+     */
+-   if (unlikely(!slot && type == VK_OBJECT_TYPE_DESCRIPTOR_SET &&
++   if (unlikely(!found && type == VK_OBJECT_TYPE_DESCRIPTOR_SET &&
+                 dec->pending_descriptors && !native &&
+                 vkr_lanes_pending_descriptor(id)))
+       return id | VKR_PENDING_SET_TAG;
+diff -ruN a/src/venus/vkr_object_table.h b/src/venus/vkr_object_table.h
+--- a/src/venus/vkr_object_table.h	2026-12-16 04:13:16.526761976 -0700
++++ b/src/venus/vkr_object_table.h	2026-12-16 04:17:58.729314457 -0700
+@@ -4,179 +4,392 @@
+ 
+ #include "vkr_common.h"
+ 
++/* Guest object IDs come from one counter, so live IDs sit in a narrow moving
++ * window. The table is a direct-mapped array of 64-slot leaves: the leaf for
++ * ID block (id >> 6) is dir[block & (VKR_OT_DIR_SIZE - 1)], and a lookup is
++ * the directory load, the leaf's base check and one slot read. Depth is
++ * constant whatever IDs a hostile guest invents.
++ *
++ * A leaf serves one block at a time; it is re-targeted to another block only
++ * while empty. An ID whose block collides with a leaf still holding another
++ * block's live objects (or whose leaf cannot be allocated) lives in a small
++ * hash that readers search under its own lock. Total leaf memory is bounded
++ * by the directory size.
++ *
++ * Readers take no lock. Leaves are never freed before the table is, and every
++ * slot is read under a seqlock, so a reader racing an erase or an insert
++ * (a guest ordering bug) gets a hit or a miss, never freed memory or a torn
++ * entry. Writers are serialised by the caller (the context's object_mutex).
++ */
++#define VKR_OT_LEAF_BITS 6
++#define VKR_OT_LEAF_SLOTS (1u << VKR_OT_LEAF_BITS)
++#define VKR_OT_DIR_SIZE 8192u
++#define VKR_OT_READ_RETRIES 8
++
+ struct vkr_object_slot {
+    _Alignas(32) uint64_t id; /* zero is empty and not a valid object ID */
+    struct vkr_object *obj;
+    uint64_t native_handle;
+-   VkObjectType type;
++   uint32_t type; /* VkObjectType */
++   uint32_t seq;  /* odd while a writer is changing the slot */
+ };
+ static_assert(sizeof(struct vkr_object_slot) == 32, "one slot must fit in a cache line");
+ 
+-/* Each caller uses the context's object_mutex, including during growth. */
+-struct vkr_object_table {
++struct vkr_object_leaf {
++   _Alignas(64) uint64_t base; /* the ID block this leaf serves */
++   uint32_t live;              /* writers only */
++   struct vkr_object_slot slots[VKR_OT_LEAF_SLOTS] __attribute__((aligned(64)));
++};
++
++/* Open-addressing overflow, a power-of-two array under table->ovf_lock. */
++struct vkr_object_hash {
+    struct vkr_object_slot *slots;
+    size_t mask;
+    size_t count;
+    unsigned shift;
+ };
+ 
++struct vkr_object_table {
++   _Atomic(struct vkr_object_leaf *) *dir;
++   struct vkr_object_hash ovf;
++   mtx_t ovf_lock;
++   atomic_size_t ovf_count;
++   size_t leaves;
++   size_t count;
++};
++
++struct vkr_object_ref {
++   struct vkr_object *obj;
++   uint64_t native_handle;
++   VkObjectType type;
++};
++
+ static inline size_t
+-vkr_object_table_home(const struct vkr_object_table *table, uint64_t id)
++vkr_object_table_dir_index(uint64_t id)
+ {
+-   /* Take the high bits after multiplying by the golden-ratio constant.
+-    * Distribute sequential IDs and older pointer-derived IDs without relying
+-    * on their low bits or calling a generic hash/equality function.
+-    */
+-   return (id * UINT64_C(0x9e3779b97f4a7c15)) >> table->shift;
++   return (size_t)((id >> VKR_OT_LEAF_BITS) & (VKR_OT_DIR_SIZE - 1));
+ }
+ 
+-static inline size_t
+-vkr_object_table_probe(const struct vkr_object_table *table, uint64_t id)
+-{
+-   size_t i = vkr_object_table_home(table, id);
+-   while (table->slots[i].id && table->slots[i].id != id)
+-      i = (i + 1) & table->mask;
+-   return i;
++static inline void
++vkr_object_slot_write(struct vkr_object_slot *slot,
++                      uint64_t id,
++                      struct vkr_object *obj,
++                      uint64_t native,
++                      uint32_t type)
++{
++   const uint32_t seq = __atomic_load_n(&slot->seq, __ATOMIC_RELAXED);
++   __atomic_store_n(&slot->seq, seq + 1, __ATOMIC_RELAXED);
++   atomic_thread_fence(memory_order_release);
++   __atomic_store_n(&slot->id, id, __ATOMIC_RELAXED);
++   __atomic_store_n(&slot->obj, obj, __ATOMIC_RELAXED);
++   __atomic_store_n(&slot->native_handle, native, __ATOMIC_RELAXED);
++   __atomic_store_n(&slot->type, type, __ATOMIC_RELAXED);
++   __atomic_store_n(&slot->seq, seq + 2, __ATOMIC_RELEASE);
++}
++
++static inline bool
++vkr_object_slot_read(const struct vkr_object_slot *slot,
++                     uint64_t id,
++                     struct vkr_object_ref *ref)
++{
++   for (unsigned tries = 0; tries < VKR_OT_READ_RETRIES; tries++) {
++      const uint32_t seq = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
++      if (__atomic_load_n(&slot->id, __ATOMIC_RELAXED) != id)
++         return false;
++      if (seq & 1)
++         continue;
++      ref->obj = __atomic_load_n(&slot->obj, __ATOMIC_RELAXED);
++      ref->native_handle = __atomic_load_n(&slot->native_handle, __ATOMIC_RELAXED);
++      ref->type = (VkObjectType)__atomic_load_n(&slot->type, __ATOMIC_RELAXED);
++      atomic_thread_fence(memory_order_acquire);
++      if (__atomic_load_n(&slot->seq, __ATOMIC_RELAXED) == seq)
++         return true;
++   }
++   return false;
+ }
+ 
+ static inline const struct vkr_object_slot *
+-vkr_object_table_lookup_slot(const struct vkr_object_table *table, uint64_t id)
++vkr_object_table_tree_slot(const struct vkr_object_table *table, uint64_t id)
+ {
+-   if (!id)
++   struct vkr_object_leaf *leaf =
++      atomic_load_explicit(&table->dir[vkr_object_table_dir_index(id)], memory_order_acquire);
++   if (!leaf || __atomic_load_n(&leaf->base, __ATOMIC_ACQUIRE) != (id >> VKR_OT_LEAF_BITS))
+       return NULL;
+-   size_t i = vkr_object_table_home(table, id);
+-   for (;;) {
+-      const struct vkr_object_slot *slot = &table->slots[i];
+-      const uint64_t key = slot->id;
+-      if (likely(key == id))
+-         return slot;
+-      if (!key)
+-         return NULL;
+-      i = (i + 1) & table->mask;
+-   }
++   return &leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)];
+ }
+ 
+-static inline struct vkr_object *
+-vkr_object_table_lookup(const struct vkr_object_table *table, uint64_t id)
++/* Overflow hash. The multiplier spreads sequential and pointer-like IDs. */
++static inline size_t
++vkr_object_hash_home(const struct vkr_object_hash *h, uint64_t id)
+ {
+-   const struct vkr_object_slot *slot = vkr_object_table_lookup_slot(table, id);
+-   return slot ? slot->obj : NULL;
++   return (id * UINT64_C(0x9e3779b97f4a7c15)) >> h->shift;
++}
++
++static inline size_t
++vkr_object_hash_probe(const struct vkr_object_hash *h, uint64_t id)
++{
++   size_t i = vkr_object_hash_home(h, id);
++   while (h->slots[i].id && h->slots[i].id != id)
++      i = (i + 1) & h->mask;
++   return i;
+ }
+ 
+ static inline bool
+-vkr_object_table_resize(struct vkr_object_table *table, size_t capacity, unsigned shift)
++vkr_object_hash_resize(struct vkr_object_hash *h, size_t capacity, unsigned shift)
+ {
+-   if (capacity > SIZE_MAX / sizeof(*table->slots) || capacity - 1 > UINT32_MAX)
++   if (capacity > SIZE_MAX / sizeof(*h->slots) || capacity - 1 > UINT32_MAX)
+       return false;
+ 
+-   struct vkr_object_table next = {
+-      .slots = aligned_alloc(_Alignof(struct vkr_object_slot),
+-                             capacity * sizeof(*table->slots)),
++   struct vkr_object_hash next = {
++      .slots = aligned_alloc(_Alignof(struct vkr_object_slot), capacity * sizeof(*h->slots)),
+       .mask = capacity - 1,
+-      .count = table->count,
++      .count = h->count,
+       .shift = shift,
+    };
+    if (!next.slots)
+       return false;
+-   memset(next.slots, 0, capacity * sizeof(*table->slots));
++   memset(next.slots, 0, capacity * sizeof(*h->slots));
+ 
+-   if (table->slots) {
+-      for (size_t i = 0; i <= table->mask; i++) {
+-         const struct vkr_object_slot slot = table->slots[i];
++   if (h->slots) {
++      for (size_t i = 0; i <= h->mask; i++) {
++         const struct vkr_object_slot slot = h->slots[i];
+          if (slot.id) {
+-            const size_t target = vkr_object_table_probe(&next, slot.id);
++            const size_t target = vkr_object_hash_probe(&next, slot.id);
+             next.slots[target] = slot;
+             slot.obj->table_slot = target;
+          }
+       }
+-      free(table->slots);
++      free(h->slots);
+    }
+-   *table = next;
++   *h = next;
+    return true;
+ }
+ 
++static inline void
++vkr_object_hash_erase(struct vkr_object_hash *h, size_t hole)
++{
++   const size_t mask = h->mask;
++   /* Move entries whose probe path passes through the hole. Circular
++    * distances preserve this test even when the cluster wraps past slot 0.
++    */
++   for (size_t i = (hole + 1) & mask; h->slots[i].id; i = (i + 1) & mask) {
++      const size_t home = vkr_object_hash_home(h, h->slots[i].id);
++      if (((hole - home) & mask) < ((i - home) & mask)) {
++         h->slots[hole] = h->slots[i];
++         h->slots[hole].obj->table_slot = hole;
++         hole = i;
++      }
++   }
++   h->slots[hole].id = 0;
++   h->count--;
++}
++
+ static inline bool
+ vkr_object_table_init(struct vkr_object_table *table)
+ {
+    *table = (struct vkr_object_table){0};
+-   return vkr_object_table_resize(table, 16, 60);
++   table->dir = calloc(VKR_OT_DIR_SIZE, sizeof(*table->dir));
++   if (!table->dir)
++      return false;
++   if (mtx_init(&table->ovf_lock, mtx_plain) != thrd_success) {
++      free(table->dir);
++      table->dir = NULL;
++      return false;
++   }
++   atomic_init(&table->ovf_count, 0);
++   return true;
+ }
+ 
+ static inline void
+ vkr_object_table_fini(struct vkr_object_table *table, void (*destroy)(void *))
+ {
+-   if (destroy) {
+-      for (size_t i = 0; i <= table->mask; i++) {
+-         if (table->slots[i].id)
+-            destroy(table->slots[i].obj);
++   if (!table->dir)
++      return;
++   for (size_t d = 0; d < VKR_OT_DIR_SIZE; d++) {
++      struct vkr_object_leaf *leaf = atomic_load_explicit(&table->dir[d], memory_order_relaxed);
++      if (!leaf)
++         continue;
++      if (destroy) {
++         for (unsigned i = 0; i < VKR_OT_LEAF_SLOTS; i++) {
++            if (leaf->slots[i].id)
++               destroy(leaf->slots[i].obj);
++         }
++      }
++      free(leaf);
++   }
++   if (destroy && table->ovf.slots) {
++      for (size_t i = 0; i <= table->ovf.mask; i++) {
++         if (table->ovf.slots[i].id)
++            destroy(table->ovf.slots[i].obj);
+       }
+    }
+-   free(table->slots);
++   free(table->ovf.slots);
++   free(table->dir);
++   mtx_destroy(&table->ovf_lock);
++   table->dir = NULL;
+ }
+ 
+-/* No replacement: failure (duplicate, zero, or OOM) leaves entries intact. */
++/* Lock-free for tree entries. A miss takes the overflow lock only while the
++ * overflow holds entries. */
+ static inline bool
+-vkr_object_table_insert(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
++vkr_object_table_find(const struct vkr_object_table *table,
++                      uint64_t id,
++                      struct vkr_object_ref *ref)
+ {
+-   size_t i = vkr_object_table_probe(table, id);
+-   if (!id || table->slots[i].id)
++   if (!id)
+       return false;
+ 
+-   const size_t capacity = table->mask + 1;
+-   if (table->count >= capacity - capacity / 4) {
+-      if (!vkr_object_table_resize(table, capacity * 2, table->shift - 1))
+-         return false;
+-      i = vkr_object_table_probe(table, id);
++   const struct vkr_object_slot *slot = vkr_object_table_tree_slot(table, id);
++   if (slot && vkr_object_slot_read(slot, id, ref))
++      return true;
++
++   if (likely(!atomic_load_explicit(&((struct vkr_object_table *)table)->ovf_count,
++                                    memory_order_acquire)))
++      return false;
++
++   struct vkr_object_table *mut = (struct vkr_object_table *)table;
++   bool found = false;
++   mtx_lock(&mut->ovf_lock);
++   if (mut->ovf.slots) {
++      const struct vkr_object_slot *o = &mut->ovf.slots[vkr_object_hash_probe(&mut->ovf, id)];
++      if (o->id == id) {
++         ref->obj = o->obj;
++         ref->native_handle = o->native_handle;
++         ref->type = (VkObjectType)o->type;
++         found = true;
++      }
+    }
+-   table->slots[i] = (struct vkr_object_slot){
+-      .id = id, .obj = obj, .native_handle = obj->handle.u64, .type = obj->type,
+-   };
+-   obj->table_slot = i;
+-   table->count++;
+-   return true;
++   mtx_unlock(&mut->ovf_lock);
++   return found;
+ }
+ 
+-static inline void
+-vkr_object_table_erase_slot(struct vkr_object_table *table, size_t hole)
++static inline struct vkr_object *
++vkr_object_table_lookup(const struct vkr_object_table *table, uint64_t id)
+ {
+-   const size_t mask = table->mask;
+-   /* Move entries whose probe path passes through the hole. Circular
+-    * distances preserve this test even when the cluster wraps past slot 0.
+-    */
+-   for (size_t i = (hole + 1) & mask; table->slots[i].id; i = (i + 1) & mask) {
+-      const size_t home = vkr_object_table_home(table, table->slots[i].id);
+-      if (((hole - home) & mask) < ((i - home) & mask)) {
+-         table->slots[hole] = table->slots[i];
+-         table->slots[hole].obj->table_slot = hole;
+-         hole = i;
+-      }
+-   }
+-   table->slots[hole].id = 0;
+-   table->count--;
++   struct vkr_object_ref ref;
++   return vkr_object_table_find(table, id, &ref) ? ref.obj : NULL;
+ }
+ 
+-/* Descriptor pools own their active wrappers and cannot contain duplicates.
+- * The table maintains the exact reverse index, including through rehash and
+- * backward-shift. Pool retirement does not reload the key for validation. */
+ static inline void
+-vkr_object_table_remove_published(struct vkr_object_table *table, const struct vkr_object *obj)
++vkr_object_table_prefetch(const struct vkr_object_table *table, uint64_t id)
+ {
+-   const size_t index = obj->table_slot;
+-   assert(obj->type == VK_OBJECT_TYPE_DESCRIPTOR_SET &&
+-          index <= table->mask && table->slots[index].obj == obj &&
+-          table->slots[index].id != 0);
+-   vkr_object_table_erase_slot(table, index);
++   const struct vkr_object_leaf *leaf =
++      atomic_load_explicit(&table->dir[vkr_object_table_dir_index(id)], memory_order_relaxed);
++   if (leaf)
++      __builtin_prefetch(&leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)]);
++}
++
++/* No replacement: failure (duplicate, zero, or OOM) leaves entries intact.
++ * Callers hold the context's object_mutex. */
++static inline bool
++vkr_object_table_insert(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
++{
++   if (!id)
++      return false;
++
++   /* Writers are serialised, so the overflow may be read without its lock. */
++   if (table->ovf.slots && table->ovf.slots[vkr_object_hash_probe(&table->ovf, id)].id == id)
++      return false;
++
++   const uint64_t block = id >> VKR_OT_LEAF_BITS;
++   _Atomic(struct vkr_object_leaf *) *entry = &table->dir[vkr_object_table_dir_index(id)];
++   struct vkr_object_leaf *leaf = atomic_load_explicit(entry, memory_order_relaxed);
++
++   if (!leaf) {
++      leaf = aligned_alloc(64, sizeof(*leaf));
++      if (leaf) {
++         memset(leaf, 0, sizeof(*leaf));
++         leaf->base = block;
++         atomic_store_explicit(entry, leaf, memory_order_release);
++         table->leaves++;
++      }
++   } else if (leaf->base != block) {
++      if (leaf->live == 0)
++         __atomic_store_n(&leaf->base, block, __ATOMIC_RELEASE);
++      else
++         leaf = NULL;
++   }
++
++   if (leaf) {
++      struct vkr_object_slot *slot = &leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)];
++      if (slot->id)
++         return false;
++      vkr_object_slot_write(slot, id, obj, obj->handle.u64, obj->type);
++      leaf->live++;
++      table->count++;
++      return true;
++   }
++
++   /* The block's leaf serves live objects of another block (or could not be
++    * allocated): keep this object in the overflow. */
++   struct vkr_object_hash *h = &table->ovf;
++   mtx_lock(&table->ovf_lock);
++   bool ok = true;
++   if (!h->slots)
++      ok = vkr_object_hash_resize(h, 16, 60);
++   else if (h->count >= h->mask + 1 - (h->mask + 1) / 4)
++      ok = vkr_object_hash_resize(h, (h->mask + 1) * 2, h->shift - 1);
++   if (ok) {
++      const size_t i = vkr_object_hash_probe(h, id);
++      h->slots[i] = (struct vkr_object_slot){
++         .id = id, .obj = obj, .native_handle = obj->handle.u64, .type = obj->type,
++      };
++      obj->table_slot = i;
++      h->count++;
++      table->count++;
++      atomic_store_explicit(&table->ovf_count, h->count, memory_order_release);
++   }
++   mtx_unlock(&table->ovf_lock);
++   return ok;
+ }
+ 
++/* Callers hold the context's object_mutex. Fails, changing nothing, unless
++ * the table holds this very object under this ID. */
+ static inline bool
+ vkr_object_table_remove(struct vkr_object_table *table, uint64_t id, struct vkr_object *obj)
+ {
++   if (!id)
++      return false;
++
++   const uint64_t block = id >> VKR_OT_LEAF_BITS;
++   struct vkr_object_leaf *leaf =
++      atomic_load_explicit(&table->dir[vkr_object_table_dir_index(id)], memory_order_relaxed);
++   if (leaf && leaf->base == block) {
++      struct vkr_object_slot *slot = &leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)];
++      if (slot->id == id) {
++         if (slot->obj != obj)
++            return false;
++         vkr_object_slot_write(slot, 0, NULL, 0, 0);
++         leaf->live--;
++         table->count--;
++         return true;
++      }
++      /* An ID placed in the overflow stays there even if its block's leaf
++       * was re-targeted to the block afterwards. */
++   }
++
++   struct vkr_object_hash *h = &table->ovf;
++   if (!h->slots)
++      return false;
+    const size_t index = obj->table_slot;
+-   if (!id || index > table->mask || table->slots[index].id != id ||
+-       table->slots[index].obj != obj)
++   if (index > h->mask || h->slots[index].id != id || h->slots[index].obj != obj)
+       return false;
+-   vkr_object_table_erase_slot(table, index);
++   mtx_lock(&table->ovf_lock);
++   vkr_object_hash_erase(h, index);
++   table->count--;
++   atomic_store_explicit(&table->ovf_count, h->count, memory_order_release);
++   mtx_unlock(&table->ovf_lock);
+    return true;
+ }
+ 
++/* Descriptor pools own their active wrappers and cannot contain duplicates. */
++static inline void
++vkr_object_table_remove_published(struct vkr_object_table *table, const struct vkr_object *obj)
++{
++   assert(obj->type == VK_OBJECT_TYPE_DESCRIPTOR_SET);
++   const bool removed = vkr_object_table_remove(table, obj->id, (struct vkr_object *)obj);
++   assert(removed);
++   (void)removed;
++}
++
+ #endif /* VKR_OBJECT_TABLE_H */

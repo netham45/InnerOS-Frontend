@@ -686,7 +686,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 			const char *script = p + at;
 			size_t n = strnlen(script, a->argv_len - at);
 			if (n == a->argv_len - at || !strstr(script, "guest-sample %s %s%s") ||
-					!strstr(script, "FNR > 1") || !strstr(script, "> 420") ||
+					!strstr(script, "procs_blocked") || !strstr(script, "pswp(in|out)") || !strstr(script, "oom_kill") ||
+					!strstr(script, "dirty_threshold") || !strstr(script, "dirty_background_threshold") || !strstr(script, "> 420") ||
 					!strstr(script, "> 180") || !strstr(script, "/lkl_projection$/") ||
 					!strstr(script, "/lkl_projection\\//") ||
 					!strstr(script, "key ~ /^pq_/") ||
@@ -1695,26 +1696,28 @@ int main(void) {
 	CHECK(quartet_spawn_calls == 3 && quartet_wait_calls == 3 &&
 			strstr(quartet_last_line, QUARTET_SHMEM_REPORT("3000")) != NULL,
 			"login+60 polls snapshots both unabridged proc files once");
+	CHECK(gpu_stall_spawn_calls == 0,
+			"an idle desktop (frames and GPU requests both flat for 60 polls after login) never snapshots");
+	fake_gpu_requests++; /* the guest keeps asking for GPU work while no frame reaches the screen (T1) */
 	ps5wl_session_log_poll();
 	CHECK(gpu_stall_spawn_calls == 1 && gpu_stall_wait_calls == 1,
-			"after login and ten flat-GPU seconds, snapshot reads bounded proc wchan/stack once");
-	fake_gpu_requests++;
-	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
+			"after login, scanout frames flat while GPU requests rise: snapshot reads bounded proc wchan/stack once");
+	for (int i = 0; i < 10; i++) { fake_gpu_requests++; ps5wl_session_log_poll(); }
 	CHECK(gpu_stall_spawn_calls == 1,
-			"fresh GPU requests reset the stuck deadline without a repeated snapshot");
+			"a continuing stall does not repeat the snapshot within the minute");
 	CHECK(failed_units_diag_spawn_calls == 0,
 			"failed-unit report waits until services have reached their boot state");
-	for (int i = 0; i < 10; i++) ps5wl_session_log_poll();
-	CHECK(gpu_stall_spawn_calls == 2 && gpu_stall_wait_calls == 2,
-			"ten seconds without guest GPU progress after resumption capture a new snapshot");
-	for (int i = 0; i < 50; i++) ps5wl_session_log_poll();
+	for (int i = 0; i < 10; i++) { fake_gpu_requests++; ps5wl_session_log_poll(); }
+	CHECK(gpu_stall_spawn_calls == 1 && gpu_stall_wait_calls == 1,
+			"twenty seconds into the stall there is still only the first snapshot");
+	for (int i = 0; i < 50; i++) { fake_gpu_requests++; ps5wl_session_log_poll(); }
 	CHECK(failed_units_diag_spawn_calls == 1 && failed_units_diag_wait_calls == 2,
 			"opt-in failed-unit report runs exactly once and reaps without blocking the poll worker");
-	CHECK(gpu_stall_spawn_calls == 2,
-			"ongoing flat requests cannot flood the guest console before the minute boundary");
-	for (int i = 0; i < 15; i++) ps5wl_session_log_poll();
-	CHECK(gpu_stall_spawn_calls == 3 && gpu_stall_wait_calls == 3,
-			"persistent post-login stall repeats at most once per minute");
+	CHECK(gpu_stall_spawn_calls == 2 && gpu_stall_wait_calls == 2,
+			"a persistent post-login stall repeats once the minute is up");
+	for (int i = 0; i < 15; i++) { fake_gpu_requests++; ps5wl_session_log_poll(); }
+	CHECK(gpu_stall_spawn_calls == 2 && gpu_stall_wait_calls == 2,
+			"and not again before the next minute");
 	CHECK(quartet_spawn_calls == 3, "login+60 snapshot does not repeat");
 	ps5wl_session_quit(s, false);
 	CHECK(disk_journal_spawn_calls == 2 && disk_journal_wait_calls == 2,

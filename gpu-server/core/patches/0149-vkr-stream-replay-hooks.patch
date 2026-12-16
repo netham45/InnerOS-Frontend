@@ -1,0 +1,299 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: hooks for stream-level parallel replay
+
+Groundwork for replaying vkExecuteCommandStreamsMESA on worker threads
+(vkr_streams.h, opt-in per context through vkr_context::stream_workers, 0 = off,
+so nothing changes unless the new profile value asks for it).
+
+The decoder gains a hook that runs when it resolves a command buffer or a
+command pool: on the ring thread it waits for the streams that own the object,
+on a worker it rejects a buffer of another pool. A worker decoder takes no object
+lock (the table reads are lock free) and tolerates one missing descriptor set when
+a pool reset has run since its stream was queued; the bind handlers then skip the
+native call. The context carries the reset epoch, a sticky flag set when a
+secondary command buffer is allocated (vkCmdExecuteCommands names buffers of other
+pools, so streams replay inline from then on) and the last stream statistics.
+vkResetDescriptorPool bumps the epoch before it removes sets and joins the streams
+when the pool can free its sets one by one. vkr_dispatch_ordered picks the stream
+dispatch when the context asks for it; lanes and streams exclude each other.
+---
+--- a/src/venus/vkr_streams.h	1969-12-31 17:00:00.000000000 -0700
++++ b/src/venus/vkr_streams.h	2026-12-16 05:14:07.184460536 -0700
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_STREAMS_H
++#define VKR_STREAMS_H
++
++#include "venus_streams.h"
++#include "vkr_context.h"
++#include "venus-protocol/vn_protocol_renderer_dispatches.h"
++
++/* Stream-level parallel replay of vkExecuteCommandStreamsMESA, opt-in per
++ * context (vkr_context::stream_workers). The ring thread keeps every
++ * descriptor, pool and object command; a stream whose first command records
++ * into a command buffer is copied, handed to a worker with a private decoder,
++ * and replayed there. See venus_streams.h for the ordering rules; the ring
++ * thread applies them here:
++ *
++ *  - ownership: the owner is the command pool of the stream's first buffer.
++ *    A worker accepts only commands of that pool's buffers, a whitelist of
++ *    vkCmd*, vkBeginCommandBuffer and vkEndCommandBuffer, and no replies;
++ *    anything else is a protocol violation and the context goes fatal.
++ *  - touch: a ring command that resolves a buffer or pool of an in-flight
++ *    stream waits for that pool's streams (vkr_streams_check_object).
++ *  - join: queue submits, destroys, frees, trims and resets wait for every
++ *    stream (vkr_streams_dispatch). A descriptor pool reset needs none unless
++ *    the pool can free its sets individually: workers read only native set
++ *    handles, and a bind of a set the reset removed is dropped, which is
++ *    valid because the reset invalidates the recording.
++ *  - ordered: vkCmdResetQueryPool and vkCmdCopyQueryPoolResults share the
++ *    query feedback lists between pools, so a worker runs them only after all
++ *    older streams finished.
++ *
++ * A stream that cannot be classified (not a recording, a reply requested, too
++ * large, secondary buffers exist) replays inline on the ring thread as before.
++ */
++struct vkr_ring;
++struct vkr_streams;
++
++extern _Thread_local struct vkr_streams *vkr_stream_current;
++
++/* Called by the ring thread. Returns NULL when the context does not ask for
++ * streams, the ring is not the main 128 KiB ring, or the first ring already
++ * claimed the context. Sets vkr_stream_current and the ring decoder's hook. */
++struct vkr_streams *vkr_streams_start(struct vkr_ring *ring, uint32_t head);
++void vkr_streams_stop(struct vkr_streams *s);
++void vkr_streams_report(struct vkr_streams *s, bool force);
++
++/* The ring head before the command the ring thread is about to dispatch. */
++void vkr_streams_begin_command(struct vkr_streams *s, uint32_t head);
++/* Publication of the ring head, held back behind unfinished streams. */
++void vkr_streams_publish_head(struct vkr_streams *s, uint32_t head);
++
++/* Per-command entry of the ring's dispatch; applies the join rules. */
++VkCommandTypeEXT vkr_streams_dispatch(struct vn_dispatch_context *dispatch);
++
++/* vkExecuteCommandStreamsMESA on the ring dispatch. True when the call was
++ * consumed (queued, or the context made fatal); false to replay it inline. */
++bool vkr_streams_execute(struct vn_dispatch_context *dispatch,
++                         const struct vn_command_vkExecuteCommandStreamsMESA *args);
++
++/* A descriptor pool is about to reset (before the native call). */
++void vkr_streams_descriptor_pool_reset(struct vn_dispatch_context *dispatch,
++                                       VkDescriptorPoolCreateFlags flags);
++/* A worker dropped a bind whose set a reset removed; true skips the native call. */
++bool vkr_streams_bind_dropped(struct vn_dispatch_context *dispatch);
++/* A secondary command buffer was allocated. */
++void vkr_streams_note_secondary(struct vkr_context *ctx);
++
++#endif
+--- a/src/venus/vkr_cs.h	2026-12-16 05:14:07.074460558 -0700
++++ b/src/venus/vkr_cs.h	2026-12-16 05:14:07.188127202 -0700
+@@ -63,10 +63,20 @@
+    const uint8_t *end;
+ };
+ 
++struct vkr_streams;
++struct vkr_stream_job;
++
+ struct vkr_cs_decoder {
+    const struct vkr_object_table *object_table;
+    mtx_t *object_mutex;
+    bool objects_locked;
++   /* Stream workers hold no object lock: the ring thread joins them before
++    * anything they read can be destroyed (vkr_streams.h). */
++   bool unlocked_objects;
++   /* Set on the decoder of a ring that replays streams in parallel, and on
++    * its workers' decoders; `job` is set on the latter only. */
++   struct vkr_streams *streams;
++   struct vkr_stream_job *job;
+ #if PS5WL_PF
+    uint32_t pf_ctx_id;
+    struct vkr_pf_lock pf_objects_lock;
+@@ -313,7 +323,8 @@
+ vkr_cs_decoder_lock_objects(struct vkr_cs_decoder *dec)
+ {
+    assert(!dec->objects_locked);
+-   VKR_PF_RELOCK(dec->pf_objects_lock, mtx_lock(dec->object_mutex));
++   if (!dec->unlocked_objects)
++      VKR_PF_RELOCK(dec->pf_objects_lock, mtx_lock(dec->object_mutex));
+    dec->objects_locked = true;
+ }
+ 
+@@ -322,10 +333,23 @@
+ {
+    assert(dec->objects_locked);
+    dec->objects_locked = false;
+-   VKR_PF_UNLOCK(dec->pf_objects_lock, mtx_unlock(dec->object_mutex),
+-                 dec->pf_ctx_id, VKR_PF_OBJECT_MUTEX);
++   if (!dec->unlocked_objects)
++      VKR_PF_UNLOCK(dec->pf_objects_lock, mtx_unlock(dec->object_mutex),
++                    dec->pf_ctx_id, VKR_PF_OBJECT_MUTEX);
+ }
+ 
++/* Stream-level parallel replay (vkr_streams.c). The first runs when a decoder
++ * resolves a command buffer or a command pool: the ring decoder joins the
++ * streams that own the object, a worker decoder rejects an object outside its
++ * stream's pool. The second runs when a worker's descriptor set is missing and
++ * says whether a descriptor pool reset since the stream was queued explains it. */
++void
++vkr_streams_check_object(const struct vkr_cs_decoder *dec,
++                         struct vkr_object *obj,
++                         VkObjectType type);
++bool
++vkr_streams_tolerate_set_miss(const struct vkr_cs_decoder *dec);
++
+ /* Descriptor set IDs are counters; bit 63 never names a wrapper pointer. */
+ #define VKR_PENDING_SET_TAG (UINT64_C(1) << 63)
+ bool
+@@ -344,8 +368,12 @@
+    struct vkr_object_ref ref;
+    const bool found = vkr_object_table_find(dec->object_table, id, &ref);
+    const VkObjectType actual = found ? ref.type : VK_OBJECT_TYPE_UNKNOWN;
+-   if (likely(actual == type))
++   if (likely(actual == type)) {
++      if (unlikely(dec->streams) &&
++          (type == VK_OBJECT_TYPE_COMMAND_BUFFER || type == VK_OBJECT_TYPE_COMMAND_POOL))
++         vkr_streams_check_object(dec, ref.obj, type);
+       return native ? ref.native_handle : (uintptr_t)ref.obj;
++   }
+ 
+    /* A lane bind may name a set whose allocation is queued but not yet
+     * committed. Hand back the ID, tagged; the bind resolves it after the
+@@ -356,6 +384,13 @@
+                 vkr_lanes_pending_descriptor(id)))
+       return id | VKR_PENDING_SET_TAG;
+ 
++   /* A stream worker bound a set that a descriptor pool reset has removed
++    * since the stream was queued: the guest reset the pool before submitting
++    * the buffer, so the bind is dead. The caller skips it. */
++   if (unlikely(!found && type == VK_OBJECT_TYPE_DESCRIPTOR_SET && dec->job &&
++                vkr_streams_tolerate_set_miss(dec)))
++      return 0;
++
+    vkr_log("object %" PRIu64 " has type %d, not %d", id, actual, type);
+    vkr_cs_decoder_set_fatal(dec);
+    return 0;
+--- a/src/venus/vkr_context.h	2026-12-16 05:14:07.070793892 -0700
++++ b/src/venus/vkr_context.h	2026-12-16 05:14:07.191793868 -0700
+@@ -14,6 +14,7 @@
+ #include "virgl_resource.h"
+ 
+ #include "vkr_cs.h"
++#include "venus_streams.h"
+ #ifdef PS5WL_PS5
+ #include "venus_metrics.h"
+ #endif
+@@ -104,6 +105,17 @@
+    unsigned lane_mode;
+    atomic_bool lane_claimed;
+    mtx_t lane_guard;
++   /* Stream-level parallel replay (vkr_streams.h); lanes and streams exclude
++    * each other. Worker count, 0 = off. */
++   unsigned stream_workers;
++   atomic_bool stream_claimed;
++   /* A secondary command buffer exists: vkCmdExecuteCommands may name buffers
++    * of other pools, so streams replay inline from then on. */
++   atomic_bool stream_secondary;
++   /* Bumped before a descriptor pool reset removes sets. */
++   atomic_uint stream_epoch;
++   /* The ring thread's latest report; stable once the ring has stopped. */
++   struct venus_stream_stats stream_stats;
+    struct vkr_cs_encoder encoder;
+    struct vkr_cs_decoder decoder;
+    struct vn_dispatch_context dispatch;
+--- a/src/venus/vkr_context.c	2026-12-16 05:14:07.074460558 -0700
++++ b/src/venus/vkr_context.c	2026-12-16 05:14:07.195460535 -0700
+@@ -891,6 +891,10 @@
+          ctx->lane_mode = 0;
+       atomic_init(&ctx->lane_claimed, false);
+    }
++   atomic_init(&ctx->stream_claimed, false);
++   atomic_init(&ctx->stream_secondary, false);
++   atomic_init(&ctx->stream_epoch, 0);
++   ctx->stream_workers = ctx->lane_mode ? 0 : venus_stream_workers(ctx_id);
+    list_inithead(&ctx->rings);
+ 
+    return ctx;
+--- a/src/venus/vkr_command_buffer.c	2026-12-16 05:14:07.074460558 -0700
++++ b/src/venus/vkr_command_buffer.c	2026-12-16 05:14:07.195460535 -0700
+@@ -9,6 +9,7 @@
+ #include "vkr_buffer.h"
+ #include "vkr_query_pool.h"
+ #include "vkr_lanes.h"
++#include "vkr_streams.h"
+ 
+ #ifdef __clang__
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+@@ -226,6 +227,9 @@
+       return;
+    }
+ 
++   if (args->pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
++      vkr_streams_note_secondary(ctx);
++
+    if (vkr_command_buffer_create_array(ctx, args, &arr) != VK_SUCCESS)
+       return;
+ 
+@@ -404,6 +408,8 @@
+ vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
+                                      struct vn_command_vkCmdBindDescriptorSets *args)
+ {
++   if (unlikely(vkr_streams_bind_dropped(dispatch)))
++      return;
+    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+    if (vkr_lane_current && args->descriptorSetCount <= LANE_CMD_ARRAY &&
+@@ -1453,9 +1459,11 @@
+ }
+ 
+ static void
+-vkr_dispatch_vkCmdBindDescriptorSets2(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkCmdBindDescriptorSets2(struct vn_dispatch_context *dispatch,
+                                       struct vn_command_vkCmdBindDescriptorSets2 *args)
+ {
++   if (unlikely(vkr_streams_bind_dropped(dispatch)))
++      return;
+    VKR_CMD_CALL(CmdBindDescriptorSets2, args, args->pBindDescriptorSetsInfo);
+ }
+ 
+--- a/src/venus/vkr_descriptor_set.c	2026-12-16 05:14:07.070793892 -0700
++++ b/src/venus/vkr_descriptor_set.c	2026-12-16 05:14:07.199127199 -0700
+@@ -7,6 +7,7 @@
+ 
+ #include "vkr_descriptor_set_gen.h"
+ #include "vkr_lanes.h"
++#include "vkr_streams.h"
+ 
+ static void
+ vkr_descriptor_set_recycle(struct vkr_descriptor_pool *pool, struct vkr_descriptor_set *set)
+@@ -311,6 +312,8 @@
+       return;
+    }
+ 
++   vkr_streams_descriptor_pool_reset(dispatch, pool->flags);
++
+    struct venus_metrics *m = venus_sampled_ring();
+    const struct venus_cost_stamp total = venus_cost_begin(m);
+    vn_replace_vkResetDescriptorPool_args_handle(args);
+--- a/src/venus/vkr_lanes.h	2026-12-16 05:14:07.074460558 -0700
++++ b/src/venus/vkr_lanes.h	2026-12-16 05:14:07.202793865 -0700
+@@ -4,6 +4,7 @@
+ 
+ #include "venus_lanes.h"
+ #include "vkr_context.h"
++#include "vkr_streams.h"
+ #include "venus-protocol/vn_protocol_renderer_dispatches.h"
+ 
+ struct vkr_ring;
+@@ -30,7 +31,9 @@
+ vkr_dispatch_ordered(struct vn_dispatch_context *dispatch)
+ {
+    const struct vkr_context *ctx = dispatch->data;
+-   return unlikely(ctx->lane_mode) ? vkr_lanes_dispatch(dispatch) : vn_dispatch_command(dispatch);
++   if (unlikely(ctx->lane_mode | ctx->stream_workers))
++      return ctx->lane_mode ? vkr_lanes_dispatch(dispatch) : vkr_streams_dispatch(dispatch);
++   return vn_dispatch_command(dispatch);
+ }
+ 
+ #endif

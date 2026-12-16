@@ -80,7 +80,7 @@ if meson.is_cross_build()
     'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c', 'src/backend/ps5/hcpu.c',
-    '../common/ps5log/ps5log.c'] + pdisp_sources + pf_sources
+    '../common/ps5log/ps5log.c', 'src/fe_beacon.c'] + pdisp_sources + pf_sources
   sources += ['src/backend/ps5/profile_stats.c']
   if get_option('console_test_seconds') > 0
     sources += ['src/backend/ps5/fault.c']
@@ -306,6 +306,14 @@ if not meson.is_cross_build()
   test('ps5-flip-pacing', flip_pacing_test)
   fd_census_test = executable('fd-census-test', ['tests/fd-census.c', 'src/fd_census.c'])
   test('fd-census', fd_census_test)
+  # S8/S11: the frontend beacon and its ledgers, the deep snapshot's triggers, and the guest scripts against a synthetic /proc (mawk and busybox awk)
+  fe_beacon_test = executable('fe-beacon-test', ['tests/fe-beacon.c', 'src/fe_beacon.c', '../common/ps5log/ps5log.c'],
+    include_directories: include_directories('src', '../common/ps5log'),
+    dependencies: [dependency('threads'), cc.find_library('dl', required: false)], export_dynamic: true)
+  test('fe-beacon', fe_beacon_test)
+  deep_trigger_test = executable('deep-trigger-test', 'tests/deep-trigger.c', dependencies: [dependency('threads')])
+  test('deep-trigger', deep_trigger_test)
+  test('guest-sampler', find_program('sh'), args: [files('tests/guest-sampler.sh')], timeout: 120)
   keyroute_test = executable('keyroute-test', ['tests/keyroute.c', 'src/keyroute.c'], dependencies: [xkbcommon])
   test('keyroute', keyroute_test)
   guest_clock_test = executable('guest-clock-test',

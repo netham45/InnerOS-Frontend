@@ -61,7 +61,7 @@ ver.set('VIRGL_MICRO_VERSION', 0)
 configure_file(input: src/'src/virgl-version.h.meson', output: 'virgl-version.h', configuration: ver)
 inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/gallium/auxiliary/util', src/'src/drm/drm-uapi', src/'vtest', src/'server')
 inc = [inc, include_directories('../common/ps5log')]
-venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'transport']
+venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'streams', 'transport']
 sources = []
 foreach name : venus
   sources += src/'src/venus/vkr_' + name + '.c'
@@ -71,6 +71,7 @@ foreach name : ['bitscan', 'hash_table', 'os_file', 'os_misc', 'ralloc', 'u_cpu_
 endforeach
 sources += [src/'src/virgl_resource.c', src/'src/virgl_util.c']
 sources += 'core/venus_lanes.c'
+sources += 'core/venus_streams.c'
 # The embedded render server serves each Venus context on its own worker.
 foreach name : ['render_client', 'render_common', 'render_context', 'render_server', 'render_socket', 'render_state', 'render_worker']
   sources += src/'server/' + name + '.c'
@@ -199,6 +200,9 @@ if not meson.is_cross_build()
   test('venus-object-table', venus_object_table)
   test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
+  venus_streams = executable('venus-streams-test', 'tests/venus-streams.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
+  test('venus-streams', venus_streams, timeout: 180)
   test('venus-render-workers', executable('venus-render-workers-test',
     'tests/venus-render-workers.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']), timeout: 4)
@@ -222,6 +226,8 @@ if not meson.is_cross_build()
     'tests/render-stop-wait.c', dependencies: threads,
     override_options: ['b_ndebug=false']), timeout: 3)
   test('unix-listener', listener_test)
+  test('vtest-submit-diag', executable('vtest-submit-diag-test', 'tests/vtest-submit-diag.c',
+    override_options: ['b_ndebug=false'], include_directories: include_directories('vtest')))
   if host_machine.system() == 'linux'
     trace_test = executable('ps5-wire-trace-test', 'tests/ps5-wire-trace.c',
       'core/gpu_wire_trace.c', include_directories: inc, dependencies: threads)

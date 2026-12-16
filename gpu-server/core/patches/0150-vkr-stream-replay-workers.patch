@@ -1,0 +1,520 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: stream workers for vkExecuteCommandStreamsMESA
+
+A recording stream (its first command is vkBegin/EndCommandBuffer or a vkCmd* on
+a live command buffer, no reply requested) is copied out of its shared-memory
+resource once and queued with the command pool of that buffer as owner; a worker
+with a private decoder, encoder and dispatch copy replays the snapshot. Streams of
+one pool run in order, streams of different pools concurrently.
+
+Workers replay vkBegin/EndCommandBuffer and vkCmd* only (not
+vkCmdExecuteCommands), no replies, and only buffers of the owner's pool; anything
+else makes the context fatal. The query feedback lists are shared between pools, so
+vkCmdResetQueryPool, vkCmdCopyQueryPoolResults and the acceleration structure and
+ray tracing commands wait for every older stream. The ring thread joins every
+stream before vkQueueSubmit*, vkQueueBindSparse, vkQueueWaitIdle,
+vkDeviceWaitIdle and every vkDestroy*, vkFree*, vkTrim* and vkReset* (except
+fences, events, query pools and non-freeing descriptor pools). A join is refused
+once the ring is stopping, so no submit runs on a half-recorded buffer.
+---
+--- a/src/venus/vkr_streams.c	1969-12-31 17:00:00.000000000 -0700
++++ b/src/venus/vkr_streams.c	2026-12-16 05:14:07.287127184 -0700
+@@ -0,0 +1,498 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_streams.h"
++
++#include <pthread.h>
++#include <string.h>
++
++#include "vkr_command_buffer.h"
++#include "vkr_ring.h"
++#include "venus_metrics.h"
++
++_Thread_local struct vkr_streams *vkr_stream_current;
++
++enum { SEGMENTS = 8, MAX_WORKERS = VENUS_STREAMS_MAX_WORKERS };
++
++/* worker_class: what a worker may replay. */
++enum { WORKER_NONE, WORKER_PLAIN, WORKER_ORDERED };
++/* join_class: why the ring thread waits for every stream first. */
++enum { JOIN_NONE, JOIN_SUBMIT, JOIN_DESTROY };
++
++static uint8_t worker_class[VENUS_OPCODE_COUNT];
++static uint8_t join_class[VENUS_OPCODE_COUNT];
++static pthread_once_t tables_once = PTHREAD_ONCE_INIT;
++
++static bool
++starts_with(const char *name, const char *prefix)
++{
++   return !strncmp(name, prefix, strlen(prefix));
++}
++
++static void
++build_tables(void)
++{
++   for (unsigned type = 0; type < VENUS_OPCODE_COUNT; type++) {
++      const char *name = vn_dispatch_command_name((VkCommandTypeEXT)type);
++
++      /* Recording only. vkCmdExecuteCommands names buffers of other pools. */
++      if ((starts_with(name, "vkCmd") && strcmp(name, "vkCmdExecuteCommands")) ||
++          !strcmp(name, "vkBeginCommandBuffer") || !strcmp(name, "vkEndCommandBuffer"))
++         worker_class[type] = WORKER_PLAIN;
++
++      /* Query feedback lists are shared between pools; acceleration structure
++       * and ray tracing commands are not audited. They keep stream order. */
++      if (!strcmp(name, "vkCmdResetQueryPool") || !strcmp(name, "vkCmdCopyQueryPoolResults") ||
++          strstr(name, "Acceleration") || strstr(name, "TraceRays") ||
++          strstr(name, "RayTracing"))
++         worker_class[type] = worker_class[type] ? WORKER_ORDERED : WORKER_NONE;
++
++      if (starts_with(name, "vkQueueSubmit") || !strcmp(name, "vkQueueBindSparse") ||
++          !strcmp(name, "vkQueueWaitIdle") || !strcmp(name, "vkDeviceWaitIdle"))
++         join_class[type] = JOIN_SUBMIT;
++      else if (starts_with(name, "vkDestroy") || starts_with(name, "vkFree") ||
++               starts_with(name, "vkTrim"))
++         join_class[type] = JOIN_DESTROY;
++      else if (starts_with(name, "vkReset") && strcmp(name, "vkResetFences") &&
++               strcmp(name, "vkResetEvent") && strcmp(name, "vkResetQueryPool") &&
++               strcmp(name, "vkResetDescriptorPool"))
++         /* vkResetDescriptorPool decides itself (vkr_streams_descriptor_pool_reset). */
++         join_class[type] = JOIN_DESTROY;
++   }
++}
++
++/* What a worker is replaying. Lives in the worker, read by its decoder hooks. */
++struct vkr_stream_job {
++   struct vkr_streams *s;
++   const struct vkr_command_pool *owner;
++   uint64_t seq;
++   uint32_t epoch;
++   bool soft_miss;
++};
++
++struct stream_payload {
++   const struct vkr_command_pool *owner;
++   uint32_t epoch;
++   uint32_t segments;
++   uint32_t offset[SEGMENTS], size[SEGMENTS];
++   /* the stream bytes follow */
++};
++
++struct stream_worker {
++   struct vkr_cs_decoder dec;
++   struct vkr_cs_encoder enc;
++   struct vn_dispatch_context dispatch;
++   struct vkr_stream_job job;
++   bool named, ready;
++};
++
++struct vkr_streams {
++   struct venus_streams *q;
++   struct vkr_ring *ring;
++   struct vkr_context *ctx;
++   unsigned nworkers;
++   struct stream_worker worker[MAX_WORKERS];
++   uint32_t cmd_start;
++   uint64_t reported;
++   struct venus_stream_stats extra; /* ring thread only */
++   atomic_uint_fast64_t soft_misses;
++};
++
++static void
++stream_head(void *ring_ptr, uint32_t head)
++{
++   struct vkr_ring *ring = ring_ptr;
++   vkr_context_publish_ring_head(ring->dispatch.data, ring, head);
++}
++
++static void
++worker_fini(struct stream_worker *w)
++{
++   if (!w->ready)
++      return;
++   vkr_cs_encoder_fini(&w->enc);
++   vkr_cs_decoder_fini(&w->dec);
++   w->ready = false;
++}
++
++static bool
++worker_init(struct vkr_streams *s, struct stream_worker *w)
++{
++   struct vkr_context *ctx = s->ctx;
++   if (vkr_cs_decoder_init(&w->dec, ctx))
++      return false;
++   if (vkr_cs_encoder_init(&w->enc, &ctx->cs_fatal_error)) {
++      vkr_cs_decoder_fini(&w->dec);
++      return false;
++   }
++   w->dec.native_descriptor_payloads = true;
++   w->dec.unlocked_objects = true;
++   w->dec.streams = s;
++   w->dec.job = &w->job;
++   w->dispatch = ctx->dispatch;
++   w->dispatch.encoder = (struct vn_cs_encoder *)&w->enc;
++   w->dispatch.decoder = (struct vn_cs_decoder *)&w->dec;
++   w->ready = true;
++   return true;
++}
++
++static void stream_run(void *payload, void *user, unsigned index, uint64_t seq);
++
++struct vkr_streams *
++vkr_streams_start(struct vkr_ring *ring, uint32_t head)
++{
++   struct vkr_context *ctx = ring->dispatch.data;
++   if (!ctx->stream_workers || ring->buffer.size != (128u << 10) ||
++       atomic_exchange_explicit(&ctx->stream_claimed, true, memory_order_relaxed))
++      return NULL;
++
++   pthread_once(&tables_once, build_tables);
++
++   struct vkr_streams *s = calloc(1, sizeof(*s));
++   if (!s)
++      goto release;
++   s->ctx = ctx;
++   s->ring = ring;
++   s->nworkers = MIN2(ctx->stream_workers, MAX_WORKERS);
++   atomic_init(&s->soft_misses, 0);
++   for (unsigned i = 0; i < s->nworkers; i++) {
++      if (!worker_init(s, &s->worker[i]))
++         goto fail;
++   }
++   s->q = venus_streams_create(s->nworkers, &ring->started, stream_run, s, ring,
++                               stream_head, head);
++   if (!s->q)
++      goto fail;
++
++   ring->decoder.streams = s;
++   vkr_stream_current = s;
++   return s;
++
++fail:
++   for (unsigned i = 0; i < s->nworkers; i++)
++      worker_fini(&s->worker[i]);
++   free(s);
++release:
++   atomic_store_explicit(&ctx->stream_claimed, false, memory_order_relaxed);
++   return NULL;
++}
++
++void
++vkr_streams_report(struct vkr_streams *s, bool force)
++{
++   struct venus_stream_stats stats = venus_streams_collect(s->q);
++   if (!force && stats.jobs == s->reported)
++      return;
++   s->reported = stats.jobs;
++   stats.inline_reply = s->extra.inline_reply;
++   stats.inline_oversize = s->extra.inline_oversize;
++   stats.inline_ineligible = s->extra.inline_ineligible;
++   stats.inline_secondary = s->extra.inline_secondary;
++   stats.joins_destroy = s->extra.joins_destroy;
++   stats.joins_submit = s->extra.joins_submit;
++   stats.inline_streams = stats.inline_reply + stats.inline_oversize +
++                          stats.inline_ineligible + stats.inline_secondary;
++   stats.soft_set_misses = atomic_load_explicit(&s->soft_misses, memory_order_relaxed);
++   s->ctx->stream_stats = stats;
++   venus_stream_report(s->ctx->ctx_id, s->ring->id, &stats);
++}
++
++void
++vkr_streams_stop(struct vkr_streams *s)
++{
++   /* Queued streams are dropped, running ones end at their next command. */
++   venus_streams_stop(s->q);
++   vkr_streams_report(s, true);
++   s->ring->decoder.streams = NULL;
++   vkr_stream_current = NULL;
++   venus_streams_destroy(s->q);
++   for (unsigned i = 0; i < s->nworkers; i++)
++      worker_fini(&s->worker[i]);
++   atomic_store_explicit(&s->ctx->stream_claimed, false, memory_order_relaxed);
++   free(s);
++}
++
++void
++vkr_streams_begin_command(struct vkr_streams *s, uint32_t head)
++{
++   s->cmd_start = head;
++}
++
++void
++vkr_streams_publish_head(struct vkr_streams *s, uint32_t head)
++{
++   venus_streams_publish(s->q, head);
++}
++
++static bool
++join(struct vkr_streams *s, unsigned reason)
++{
++   if (!venus_streams_idle(s->q)) {
++      if (reason == JOIN_SUBMIT)
++         s->extra.joins_submit++;
++      else
++         s->extra.joins_destroy++;
++   }
++   /* False once the ring is stopping: streams may have been cut short, and a
++    * submit or destroy must not run on a half-recorded buffer. */
++   return venus_streams_join_all(s->q);
++}
++
++VkCommandTypeEXT
++vkr_streams_dispatch(struct vn_dispatch_context *dispatch)
++{
++   struct vkr_streams *s = vkr_stream_current;
++   if (!s || dispatch != &s->ring->dispatch)
++      return vn_dispatch_command(dispatch);
++
++   VkCommandTypeEXT type;
++   VkCommandFlagsEXT flags;
++   /* One decode of the header governs both the join and the dispatch. */
++   vn_decode_VkCommandTypeEXT(dispatch->decoder, &type);
++   vn_decode_VkFlags(dispatch->decoder, &flags);
++
++   if ((unsigned)type < VENUS_OPCODE_COUNT && join_class[type] &&
++       !join(s, join_class[type]))
++      return type; /* stopping */
++   if (!vkr_context_get_fatal(s->ctx))
++      vn_dispatch_command_body(dispatch, type, flags);
++   return type;
++}
++
++/* The command pool a stream records into, from its first command alone. The
++ * worker re-checks every command of its private copy, so a guest that
++ * changes the stream in between only makes its own context fatal. */
++static const struct vkr_command_pool *
++classify(struct vkr_context *ctx, const uint8_t *data, size_t size)
++{
++   if (size < 2 * sizeof(uint32_t) + sizeof(uint64_t))
++      return NULL;
++   uint32_t type, flags;
++   uint64_t id;
++   memcpy(&type, data, sizeof(type));
++   memcpy(&flags, data + 4, sizeof(flags));
++   memcpy(&id, data + 8, sizeof(id));
++   if (type >= VENUS_OPCODE_COUNT || !worker_class[type] ||
++       (flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT))
++      return NULL;
++   const struct vkr_object *obj = vkr_context_get_object(ctx, id);
++   if (!obj || obj->type != VK_OBJECT_TYPE_COMMAND_BUFFER)
++      return NULL;
++   return ((const struct vkr_command_buffer *)obj)->pool;
++}
++
++bool
++vkr_streams_execute(struct vn_dispatch_context *dispatch,
++                    const struct vn_command_vkExecuteCommandStreamsMESA *args)
++{
++   struct vkr_streams *s = vkr_stream_current;
++   if (!s || dispatch != &s->ring->dispatch)
++      return false;
++
++   struct vkr_context *ctx = s->ctx;
++   struct vkr_cs_decoder *dec = &s->ring->decoder;
++   /* Invalid calls take the inline path, which reports them. */
++   if (!args->streamCount || args->streamCount > SEGMENTS || !args->pStreams ||
++       vkr_cs_decoder_has_saved_state(dec) || vkr_context_get_fatal(ctx))
++      return false;
++   if (args->pReplyPositions) {
++      s->extra.inline_reply++;
++      return false;
++   }
++   if (atomic_load_explicit(&ctx->stream_secondary, memory_order_acquire)) {
++      s->extra.inline_secondary++;
++      return false;
++   }
++
++   size_t total = 0;
++   for (uint32_t i = 0; i < args->streamCount; i++) {
++      const size_t size = args->pStreams[i].size;
++      if (size > VENUS_STREAMS_MAX_JOB_BYTES - total) {
++         s->extra.inline_oversize++;
++         return false;
++      }
++      total += size;
++   }
++   if (!total)
++      return false;
++
++   vkr_cs_decoder_save_state(dec);
++
++   const VkCommandStreamDescriptionMESA *first = NULL;
++   for (uint32_t i = 0; i < args->streamCount && !first; i++) {
++      if (args->pStreams[i].size)
++         first = &args->pStreams[i];
++   }
++   if (!vkr_cs_decoder_set_resource_stream(dec, ctx, first->resourceId, first->offset,
++                                           first->size))
++      goto invalid;
++   const struct vkr_command_pool *owner =
++      classify(ctx, dec->cur, (size_t)(dec->end - dec->cur));
++   if (!owner) {
++      vkr_cs_decoder_restore_state(dec);
++      s->extra.inline_ineligible++;
++      return false;
++   }
++
++   struct stream_payload *payload =
++      venus_streams_reserve(s->q, sizeof(*payload) + total);
++   if (!payload) {
++      vkr_cs_decoder_restore_state(dec);
++      /* Stopping: the ring is going away. Otherwise replay inline. */
++      if (venus_streams_cancelled(s->q))
++         return true;
++      s->extra.inline_oversize++;
++      return false;
++   }
++
++   uint8_t *dst = (uint8_t *)(payload + 1);
++   uint32_t used = 0, segments = 0;
++   *payload = (struct stream_payload){
++      .owner = owner,
++      .epoch = atomic_load_explicit(&ctx->stream_epoch, memory_order_acquire),
++   };
++   for (uint32_t i = 0; i < args->streamCount; i++) {
++      const VkCommandStreamDescriptionMESA *stream = &args->pStreams[i];
++      if (!stream->size)
++         continue;
++      if (!vkr_cs_decoder_set_resource_stream(dec, ctx, stream->resourceId, stream->offset,
++                                              stream->size))
++         goto invalid;
++      /* The copy is the only read of guest memory: the worker, the owner
++       * check and the ring head all see one snapshot. */
++      memcpy(dst + used, dec->cur, stream->size);
++      payload->offset[segments] = used;
++      payload->size[segments] = (uint32_t)stream->size;
++      used += (uint32_t)stream->size;
++      segments++;
++   }
++   payload->segments = segments;
++   vkr_cs_decoder_restore_state(dec);
++
++   venus_streams_submit(s->q, owner, s->cmd_start);
++   return true;
++
++invalid:
++   vkr_log("failed to execute command streams: invalid stream res_id");
++   vkr_cs_decoder_restore_state(dec);
++   vkr_context_set_fatal(ctx);
++   return true;
++}
++
++void
++vkr_streams_check_object(const struct vkr_cs_decoder *dec,
++                         struct vkr_object *obj,
++                         VkObjectType type)
++{
++   const void *owner =
++      type == VK_OBJECT_TYPE_COMMAND_BUFFER ? (const void *)((struct vkr_command_buffer *)obj)->pool
++                                            : (const void *)obj;
++   struct vkr_streams *s = dec->streams;
++   if (dec->job) {
++      if (owner != dec->job->owner) {
++         vkr_log("stream %" PRIu64 " names an object of another command pool", dec->job->seq);
++         vkr_cs_decoder_set_fatal(dec);
++      }
++      return;
++   }
++   /* Ring thread. A stopping scheduler ends the ring anyway. */
++   venus_streams_touch(s->q, owner);
++}
++
++bool
++vkr_streams_tolerate_set_miss(const struct vkr_cs_decoder *dec)
++{
++   struct vkr_stream_job *job = dec->job;
++   const struct vkr_context *ctx = job->s->ctx;
++   if (atomic_load_explicit(&ctx->stream_epoch, memory_order_acquire) == job->epoch)
++      return false;
++   job->soft_miss = true;
++   atomic_fetch_add_explicit(&job->s->soft_misses, 1, memory_order_relaxed);
++   return true;
++}
++
++bool
++vkr_streams_bind_dropped(struct vn_dispatch_context *dispatch)
++{
++   const struct vkr_cs_decoder *dec = (const struct vkr_cs_decoder *)dispatch->decoder;
++   struct vkr_stream_job *job = dec->job;
++   if (likely(!job) || !job->soft_miss)
++      return false;
++   job->soft_miss = false;
++   return true;
++}
++
++void
++vkr_streams_descriptor_pool_reset(struct vn_dispatch_context *dispatch,
++                                  VkDescriptorPoolCreateFlags flags)
++{
++   struct vkr_context *ctx = dispatch->data;
++   if (likely(!ctx->stream_workers))
++      return;
++   /* Before the native reset removes anything a worker could look up. */
++   atomic_fetch_add_explicit(&ctx->stream_epoch, 1, memory_order_release);
++   struct vkr_streams *s = vkr_stream_current;
++   /* Pools that free sets one by one may free host memory that a worker's
++    * bind still reads. */
++   if ((flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) && s &&
++       dispatch == &s->ring->dispatch)
++      join(s, JOIN_DESTROY);
++}
++
++void
++vkr_streams_note_secondary(struct vkr_context *ctx)
++{
++   atomic_store_explicit(&ctx->stream_secondary, true, memory_order_release);
++}
++
++static void
++stream_run(void *payload_, void *user, unsigned index, uint64_t seq)
++{
++   struct vkr_streams *s = user;
++   const struct stream_payload *payload = payload_;
++   struct stream_worker *w = &s->worker[index];
++   struct vkr_cs_decoder *dec = &w->dec;
++   struct vkr_context *ctx = s->ctx;
++
++   if (!w->named) {
++      char name[16];
++      snprintf(name, sizeof(name), "vkr-stream-%u", index);
++      u_thread_setname(name);
++      w->named = true;
++   }
++
++   w->job = (struct vkr_stream_job){
++      .s = s, .owner = payload->owner, .seq = seq, .epoch = payload->epoch,
++   };
++   const uint8_t *data = (const uint8_t *)(payload + 1);
++
++   for (uint32_t i = 0; i < payload->segments; i++) {
++      vkr_cs_decoder_set_buffer_stream(dec, data + payload->offset[i], payload->size[i]);
++      while (vkr_cs_decoder_has_command(dec)) {
++         if (venus_streams_cancelled(s->q) || vkr_context_get_fatal(ctx))
++            goto out;
++
++         VkCommandTypeEXT type;
++         VkCommandFlagsEXT flags;
++         vn_decode_VkCommandTypeEXT(w->dispatch.decoder, &type);
++         vn_decode_VkFlags(w->dispatch.decoder, &flags);
++         const unsigned cls = (unsigned)type < VENUS_OPCODE_COUNT ? worker_class[type] : WORKER_NONE;
++         if (vkr_cs_decoder_get_fatal(dec))
++            goto out;
++         if (!cls || (flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT)) {
++            vkr_log("stream %" PRIu64 " holds %s: only recording without replies may run on a worker",
++                    seq, vn_dispatch_command_name(type));
++            vkr_cs_decoder_set_fatal(dec);
++            goto out;
++         }
++         if (cls == WORKER_ORDERED && !venus_streams_ordered(s->q, seq))
++            goto out;
++         vn_dispatch_command_body(&w->dispatch, type, flags);
++         if (vkr_cs_decoder_get_fatal(dec))
++            goto out;
++      }
++   }
++
++out:
++   if (vkr_context_get_fatal(ctx))
++      vkr_ring_notify(s->ring); /* an idle ring thread must notice */
++   vkr_cs_decoder_reset(dec);
++}

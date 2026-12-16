@@ -1,6 +1,7 @@
 #define _GNU_SOURCE 1
 #include "venus_metrics.h"
 #include "venus_lanes.h"
+#include "venus_streams.h"
 #include "../vtest/gpud_dispatch_trace.h"
 
 #include <inttypes.h>
@@ -148,25 +149,26 @@ void venus_sparse_lost(uint32_t ctx, struct venus_sparse_stats *s,
 uint64_t venus_thread_cpu_ns(void) { return time_ns(CLOCK_THREAD_CPUTIME_ID); }
 
 static unsigned opcode_every;
-static unsigned lane_mode, lane_context;
+static unsigned lane_mode, lane_context, stream_workers;
 
 void venus_profile_start(void)
 {
-    unsigned every = 0, pc = 0, context = 0, lanes = 0;
+    unsigned every = 0, pc = 0, context = 0, lanes = 0, streams = 0;
 #ifdef PS5WL_PS5
     FILE *f = fopen("/data/inneros/venus-profile", "r");
     if (f) {
-        /* Optional fourth value: pool-width model (1) or opt-in workers (2). */
-        if (fscanf(f, "%u %u %u %u", &every, &pc, &context, &lanes) < 1)
-            every = pc = context = lanes = 0;
+        /* Optional fourth value: pool-width model (1) or opt-in workers (2).
+         * Optional fifth: stream workers (2..8), exclusive with lanes. */
+        if (fscanf(f, "%u %u %u %u %u", &every, &pc, &context, &lanes, &streams) < 1)
+            every = pc = context = lanes = streams = 0;
         fclose(f);
     }
 #endif
     const char *env = getenv("PS5WL_VENUS_PROFILE");
     if (env) {
-        every = pc = context = lanes = 0;
-        if (sscanf(env, "%u %u %u %u", &every, &pc, &context, &lanes) < 1)
-            every = pc = context = lanes = 0;
+        every = pc = context = lanes = streams = 0;
+        if (sscanf(env, "%u %u %u %u %u", &every, &pc, &context, &lanes, &streams) < 1)
+            every = pc = context = lanes = streams = 0;
     }
     /* Lanes are an execution mode, not a profiler: honour them even when the
      * Venus profiling gate is off. Only timing and PC sampling need the gate. */
@@ -181,13 +183,21 @@ void venus_profile_start(void)
     }
     lane_mode = lanes <= 2 ? lanes : 0;
     lane_context = context;
-    ps5log("gpud venus lanes mode=%u context=%u profiling=%d", lane_mode, lane_context,
-           profiling);
+    /* Like lanes, an execution mode: honoured with profiling off. One worker
+     * only moves the work to another thread, so it counts as off. */
+    stream_workers = !lane_mode && streams >= 2 && streams <= VENUS_STREAMS_MAX_WORKERS ? streams : 0;
+    ps5log("gpud venus lanes mode=%u context=%u profiling=%d streams=%u", lane_mode,
+           lane_context, profiling, stream_workers);
 }
 
 unsigned venus_lane_mode(uint32_t context)
 {
     return !lane_context || lane_context == context ? lane_mode : 0;
+}
+
+unsigned venus_stream_workers(uint32_t context)
+{
+    return !lane_context || lane_context == context ? stream_workers : 0;
 }
 
 void venus_profile_stop(void)
@@ -218,6 +228,21 @@ void venus_lane_report(uint32_t context, uint64_t ring, unsigned mode,
            context, ring, mode, stats->waves, stats->wide, stats->jobs, stats->wide_jobs,
            stats->max_jobs, samples, samples ? head_percentile_us(stats, samples, 50) : 0,
            samples ? head_percentile_us(stats, samples, 99) : 0);
+}
+
+void venus_stream_report(uint32_t context, uint64_t ring, const struct venus_stream_stats *s)
+{
+    ps5log("gpud venus streams ctx=%u ring=%" PRIx64 " workers=%u jobs=%" PRIu64
+           " aborted=%" PRIu64 " kib=%" PRIu64 " max_inflight=%u inline=%" PRIu64
+           " (reply=%" PRIu64 " oversize=%" PRIu64 " ineligible=%" PRIu64
+           " secondary=%" PRIu64 ") touches=%" PRIu64 "/%" PRIu64 " joins=%" PRIu64
+           "/%" PRIu64 " submit_destroy ordered_waits=%" PRIu64 " join_waits=%" PRIu64
+           " set_misses=%" PRIu64 " wait_us=%" PRIu64 " busy_us=%" PRIu64 " heads=%" PRIu64,
+           context, ring, s->workers, s->jobs, s->aborted, s->bytes >> 10, s->max_inflight,
+           s->inline_streams, s->inline_reply, s->inline_oversize, s->inline_ineligible,
+           s->inline_secondary, s->touch_waits, s->touches, s->joins_submit, s->joins_destroy,
+           s->ordered_waits, s->join_waits, s->soft_set_misses, s->wait_ns / 1000,
+           s->busy_ns / 1000, s->publishes);
 }
 
 /* TSC deltas are calibrated to this window's monotonic interval rather than

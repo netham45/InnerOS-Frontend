@@ -45,6 +45,7 @@ static void ps5log(const char *fmt, ...)
 #include "vtest_protocol.h"
 #include "gpud_fair_lock.h"
 #include "gpud_dispatch_trace.h"
+#include "gpud_submit_diag.h"
 #ifdef PS5WL_GPU_TIMELINE
 #include "gpu_timeline.h"
 #endif
@@ -52,6 +53,7 @@ static void ps5log(const char *fmt, ...)
 #ifdef PS5WL_GPUD
 #include "virglrenderer.h"
 #include "virgl_hw.h"
+#include "virgl_protocol.h"
 #include "vrend/vrend_winsys.h"
 #include "pipe/p_state.h"
 #include "util/u_format.h"
@@ -546,6 +548,10 @@ struct client {
     bool transfer_status_enabled; /* opt-in: a status word before each GET/PUT result */
     uint32_t last_submit_words, last_submit_command, submit_status_errors;
     int last_submit_renderer_rc;
+    struct gpud_submit_hist submit_hist;   /* the last SUBMIT_CMD2 batches of this connection: the pieces the core's split sent (gpud_submit_diag.h) */
+    uint64_t submits_ok, prior_vrend_at;   /* accepted batches; the submits_ok at which prior_vrend was written */
+    unsigned reject_diag;                  /* rejected batches whose stream was dumped (the first eight and then powers of two) */
+    char prior_vrend[3 * GPUD_DIAG_MSG + 16]; /* vrend's words of the newest ACCEPTED batch that logged any: a latched context error shows up one batch late */
     struct util_hash_table *virgl_owned;
     struct virgl_ref *virgl_refs;
     bool virgl_submitting, virgl_native_dirty;
@@ -1644,6 +1650,21 @@ static void sync_trace(const char *format, ...)
 #define sync_trace_verbose(...) ((void)0)
 #else
 #define sync_trace_verbose sync_trace
+#endif
+#ifdef PS5WL_GPUD
+/* vrend's words on the submitting thread (virgl_renderer_submit_cmd decodes on its caller's thread): the reason a SUBMIT_CMD2 comes back EINVAL is in the lines it logged during that call.  This
+ * replaces virgl_default_logger (stderr, ERROR and above) and keeps that behaviour. */
+static _Thread_local struct gpud_msgs gpud_vrend_msgs;
+static void gpud_virgl_log(enum virgl_log_level_flags level, const char *message, void *user)
+{
+    (void)user;
+    if (level >= VIRGL_LOG_LEVEL_WARNING)
+        gpud_msgs_add(&gpud_vrend_msgs, message);
+    if (level >= VIRGL_LOG_LEVEL_ERROR) {
+        fputs(message, stderr);
+        fflush(stderr);
+    }
+}
 #endif
 
 static uint64_t now_ms(void)
@@ -3500,6 +3521,7 @@ static bool virgl_initialize(void)
 #endif
             sync_trace("virgl renderer_init begin thread=%p stack=%p",
                        (void *)(uintptr_t)pthread_self(), (void *)&stack_mark);
+            virgl_set_log_callback(gpud_virgl_log, NULL, NULL);
             int rc = virgl_renderer_init(&virgl_resources,
                                          VIRGL_RENDERER_USE_EGL | VIRGL_RENDERER_USE_SURFACELESS |
                                          VIRGL_RENDERER_THREAD_SYNC,
@@ -5710,6 +5732,29 @@ static void slow_submit_detail(const struct client *c, uint32_t words, uint64_t 
            (unsigned long long)radv_delta[3], (unsigned long long)radv_delta[4]);
 }
 #endif
+/* A SUBMIT_CMD2 batch vrend refused: everything that explains it, in four bounded lines (the first eight per connection, then powers of two).  Nothing here may touch the renderer. */
+static void virgl_log_rejected(struct client *c, const uint32_t *p, const uint32_t *b, uint32_t batch, uint32_t nbatch, int rc)
+{
+    const uint32_t *cmd = &p[b[1]];
+    const uint32_t words = b[2];
+    unsigned k = ++c->reject_diag;
+    char msgs[3 * GPUD_DIAG_MSG + 16], hist[160], walk[330], dwords[GPUD_DIAG_DWORDS * 11 + 8];
+
+    if (k > 8 && (k & (k - 1u)) != 0)
+        return;
+    gpud_msgs_text(msgs, sizeof(msgs), &gpud_vrend_msgs);
+    gpud_hist_text(hist, sizeof(hist), &c->submit_hist);
+    gpud_walk_text(walk, sizeof(walk), cmd, words, VIRGL_MAX_COMMANDS);
+    gpud_dwords_text(dwords, sizeof(dwords), cmd, words);
+    sync_trace("virgl submit2 rejected detail ctx=%u client=%.24s renderer_rc=%d words=%u bytes=%u batch=%u/%u cmd_off=%u nsync=%u accepted_before=%llu rejected_dumped=%u",
+               c->virgl_ctx, c->name, rc, words, words * 4u, batch, nbatch, b[1], b[4], (unsigned long long)c->submits_ok, k);
+    sync_trace("virgl submit2 rejected vrend ctx=%u reason=\"%s\" prior_accepted_note(at ok=%llu)=\"%s\"", c->virgl_ctx, msgs,
+               (unsigned long long)c->prior_vrend_at, c->prior_vrend[0] != '\0' ? c->prior_vrend : "(none)");
+    sync_trace("virgl submit2 rejected boundaries ctx=%u %s", c->virgl_ctx, walk);
+    sync_trace("virgl submit2 rejected split ctx=%u earlier_batches(words/first/rc,newest first)=%s", c->virgl_ctx, hist);
+    sync_trace("virgl submit2 rejected dwords ctx=%u first %u of %u: %s", c->virgl_ctx, words < GPUD_DIAG_DWORDS ? words : GPUD_DIAG_DWORDS, words, dwords);
+}
+
 static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 {
     if (!c->virgl_ctx || !n || p[0] > (n - 1) / 8) return false;
@@ -5764,6 +5809,7 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         if (b[2])
             ph_trace_begin(c->virgl_ctx, c->ctx, VCMD_SUBMIT_CMD2, b[2]);
 #endif
+        gpud_msgs_clear(&gpud_vrend_msgs);
         int renderer_rc = b[2] ? virgl_submit_cmd_unlocked_compile(c, &p[b[1]], b[2]) : 0;
 #ifdef PS5WL_GPU_TIMELINE
         ps5wl_gpu_timeline_record('S', "SUBMIT_CMD2", c->virgl_ctx, b[2], timeline,
@@ -5798,6 +5844,8 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
             if (trace_end)
                 ph_trace_commit(c->name, trace_end);
 #endif
+            virgl_log_rejected(c, p, b, i, p[0], renderer_rc);
+            gpud_hist_push(&c->submit_hist, b[2], b[2] ? p[b[1]] : 0, renderer_rc);
             c->last_submit_status = renderer_rc < 0 ?
                                     (uint32_t)-(int64_t)renderer_rc : (uint32_t)renderer_rc;
             sync_trace("virgl submit2 rejected ctx=%u words=%u renderer_rc=%d status=%u",
@@ -5819,6 +5867,12 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
             return true;
         }
         bool ok = true;
+        c->submits_ok++;
+        gpud_hist_push(&c->submit_hist, b[2], b[2] ? p[b[1]] : 0, 0);
+        if (gpud_vrend_msgs.n != 0) {
+            gpud_msgs_text(c->prior_vrend, sizeof(c->prior_vrend), &gpud_vrend_msgs);
+            c->prior_vrend_at = c->submits_ok;
+        }
         if (b[4]) {
             struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
             if (!pending) ok = false;

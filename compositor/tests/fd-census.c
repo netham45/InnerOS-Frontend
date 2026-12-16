@@ -2,9 +2,14 @@
 #include "../src/fd_census.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s (line %d)\n", #cond, __LINE__); failures++; } } while (0)
@@ -178,6 +183,47 @@ static void truncation_and_scale(void) {
 	free(b.data);
 }
 
+/* D1: the fstat sweep on this process's real descriptors: a regular file, a pipe pair, a listener bound to a path, two connections to it (client side
+ * buckets by peer path) and a socketpair (unnamed). */
+static void sweep(void) {
+	char dir[] = "./fd-census-sweep-XXXXXX";
+	CHECK(mkdtemp(dir) != NULL);
+	char sock_path[96];
+	CHECK(snprintf(sock_path, sizeof(sock_path), "%s/listen", dir) < (int)sizeof(sock_path));
+	struct fd_census before;
+	unsigned high = 0;
+	CHECK(fd_census_sweep(&before, 1024, &high) == 0 && high >= 3);
+	int file = open("/dev/null", O_RDONLY), pipes[2], pair[2];
+	CHECK(file >= 0 && pipe(pipes) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+	struct sockaddr_un address = {.sun_family = AF_UNIX};
+	snprintf(address.sun_path, sizeof(address.sun_path), "%s", sock_path);
+	CHECK(listener >= 0 && bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0 && listen(listener, 4) == 0);
+	int clients[2], accepted[2];
+	for (int i = 0; i < 2; i++) {
+		clients[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+		CHECK(clients[i] >= 0 && connect(clients[i], (struct sockaddr *)&address, sizeof(address)) == 0);
+		accepted[i] = accept(listener, NULL, NULL);
+		CHECK(accepted[i] >= 0);
+	}
+	struct fd_census after;
+	CHECK(fd_census_sweep(&after, fd_census_sweep_limit(-1, high), &high) == 0);
+	CHECK(after.total >= before.total + 1 + 2 + 2 + 1 + 4);
+	CHECK(after.kind[FD_CENSUS_PIPE] >= before.kind[FD_CENSUS_PIPE] + 2);
+	CHECK(after.kind[FD_CENSUS_SOCKET] >= before.kind[FD_CENSUS_SOCKET] + 1 + 2 + 2 + 2);
+	/* the listener, both accepted ends and both clients share one bucket: 5 (the accepted ends carry the listener's own path on FreeBSD, the peer path elsewhere) */
+	CHECK(after.sock_top_n >= 1 && after.sock_top[0].count >= 3 && strstr(after.sock_top[0].path, "/listen") != NULL);
+	char line[256];
+	CHECK(fd_census_format_sweep(line, sizeof(line), "host-memory:", 1024, high, &after) > 0 && strstr(line, "via=fstat") != NULL);
+	CHECK(fd_census_format_sock_top(line, sizeof(line), "host-memory:", &after, 0) > 0 && strstr(line, "sock-top rank=1") != NULL);
+	CHECK(fd_census_format_sock_top(line, sizeof(line), "host-memory:", &after, FD_CENSUS_TOP) == 0);
+	CHECK(fd_census_sweep_limit(100, 5000) == 100 && fd_census_sweep_limit(-1, 10) == 276 && fd_census_sweep_limit(-1, 1u << 30) == 65536);
+	for (int i = 0; i < 2; i++) { close(clients[i]); close(accepted[i]); }
+	close(listener); close(pair[0]); close(pair[1]); close(pipes[0]); close(pipes[1]); close(file);
+	unlink(sock_path);
+	rmdir(dir);
+}
+
 int main(void) {
 	mixed();
 	top_five();
@@ -185,6 +231,7 @@ int main(void) {
 	paths();
 	malformed();
 	truncation_and_scale();
+	sweep();
 	if (failures) {
 		fprintf(stderr, "fd-census: %d failure(s)\n", failures);
 		return 1;

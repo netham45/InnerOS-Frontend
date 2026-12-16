@@ -13,6 +13,7 @@
 
 const struct ps5wl_session_ops *ps5wl_session_ops_default(void);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+#include "deep_trigger.h"
 /* The startup worker publishes attach/BIND before the event-loop thread
  * reads the core's printk ring; only spawn journalctl after BOOT returns. */
 bool ps5wl_session_log_ready(void);
@@ -32,6 +33,12 @@ void ps5wl_session_diag_cleanup(void);
 /* One-shot independent STATE/census/lease/core-threads capture. Waits at most
  * five seconds even if the regular diagnostics worker is blocked. */
 void ps5wl_session_pre_halt_capture(void);
+/* Metrics plan section 4: a triggered deep snapshot (STATE, census, leases, core threads, SNAP_EXT_USER/PERF, fd census, the sampler's last minute, the
+ * frontend beacons, and one guest process through /dev/kmsg). Any thread, never blocks: rate-limited once per 60 s per class, three per boot per class,
+ * one at a time (deep_trigger.h). cls is a DEEP_T* class; reason a short [A-Za-z0-9.-] tag. */
+void ps5wl_session_deep_request(unsigned cls, const char *reason);
+/* Diagnostic ticks not queued (worker busy, stopped or queue contended): the frontend beacon's diag_skipped, lock-free. */
+unsigned ps5wl_session_diag_skipped(void);
 /* The independent watchdog asks the attached app's own vector to halt a
  * stalled BOOT; it retries EBUSY before any donation can be returned. */
 int ps5wl_session_halt_boot_once(void);

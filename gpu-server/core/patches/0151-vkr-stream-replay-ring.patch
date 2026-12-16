@@ -1,0 +1,151 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: run recording streams on workers from the ring thread
+
+vkExecuteCommandStreamsMESA hands recording streams to the stream workers; every
+other stream replays inline as before (reply positions, more than 8 streams or
+1 MiB, an unknown or non-recording first command, secondary buffers present).
+
+The ring head the guest reads never passes the oldest unfinished stream, so the
+guest cannot reuse ring or stream storage, or see a command done, before its
+effects complete: the ring thread and the worker that retires the oldest stream
+publish through the scheduler, in order. The ring thread starts the scheduler with
+the main 128 KiB ring, notices a fatal error a worker reported even when idle, and
+on stop or fatal aborts queued streams, lets running ones end at their next
+command, joins the workers and leaves the rest of the batch unrun.
+---
+--- a/src/venus/vkr_transport.c	2026-12-16 05:14:07.265127188 -0700
++++ b/src/venus/vkr_transport.c	2026-12-16 05:14:07.364127166 -0700
+@@ -60,6 +60,10 @@
+       return;
+    }
+ 
++   /* A recording stream may replay on a stream worker (vkr_streams.h). */
++   if (vkr_streams_execute(dispatch, args))
++      return;
++
+    vkr_cs_decoder_save_state(dec);
+ 
+    for (uint32_t i = 0; i < args->streamCount; i++) {
+--- a/src/venus/vkr_ring.c	2026-12-16 05:14:07.246793856 -0700
++++ b/src/venus/vkr_ring.c	2026-12-16 05:14:07.367793833 -0700
+@@ -249,6 +249,20 @@
+  * every one of its waits is satisfied no later than the end of this batch. */
+ #define VKR_RING_HEAD_STRIDE 4096
+ 
++/* With stream workers the head passes through the stream scheduler, which holds
++ * it behind unfinished streams (vkr_streams.h). */
++static inline void
++vkr_ring_publish(struct vkr_ring *ring,
++                 struct vkr_context *ctx,
++                 struct vkr_streams *streams,
++                 uint32_t head)
++{
++   if (streams)
++      vkr_streams_publish_head(streams, head);
++   else
++      vkr_context_publish_ring_head(ctx, ring, head);
++}
++
+ static bool
+ vkr_ring_submit_cmd(struct vkr_ring *ring, const uint8_t *buffer, size_t size,
+                     uint32_t ring_head, struct venus_metrics *m)
+@@ -261,6 +275,7 @@
+ 
+    vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
+    struct vkr_lane_ring *s = vkr_lane_current;
++   struct vkr_streams *const streams = vkr_stream_current;
+    struct vkr_context *const head_ctx = ring->dispatch.data;
+    /* Lane mode keeps the per-command publication its sealing relies on. */
+    const bool batch_head = !s;
+@@ -270,16 +285,19 @@
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+       VKR_PF_TICK("ring-worker");
+-      if (s && !ring->started)
++      /* A stopping ring leaves the rest of the batch: its streams were cut short. */
++      if ((s || streams) && !ring->started)
+          break;
+       if (batch_head && unpublished != published && (size_t)(dec->end - dec->cur) >= sizeof(uint32_t)) {
+          uint32_t cmd_type;
+          memcpy(&cmd_type, dec->cur, sizeof(cmd_type));
+          if (!vkr_ring_cmd_is_bounded(cmd_type)) {
+-            vkr_context_publish_ring_head(head_ctx, ring, unpublished);
++            vkr_ring_publish(ring, head_ctx, streams, unpublished);
+             published = unpublished;
+          }
+       }
++      if (streams)
++         vkr_streams_begin_command(streams, ring_head + (uint32_t)(dec->cur - buffer));
+       const uint8_t *const reply_before = ring->encoder.cur;
+       const uint64_t command_start = m->sample_batch ? venus_tick() : 0;
+ #if PS5WL_PF
+@@ -288,7 +306,7 @@
+       const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
+       VKR_PF_END(VIRGL_RING_CMD, pf_cmd, m->ctx_id, ring->id,
+                  vkr_pf_pair(ring_head + (dec->cur - buffer), opcode));
+-      if (s && !ring->started)
++      if ((s || streams) && !ring->started)
+          break;
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          if (s) vkr_lanes_flush(s);
+@@ -297,7 +315,7 @@
+                      ctx->ctx_id, ring->id, opcode, ring_head, size);
+ 
+          if (batch_head && unpublished != published)
+-            vkr_context_publish_ring_head(head_ctx, ring, unpublished);
++            vkr_ring_publish(ring, head_ctx, streams, unpublished);
+          vkr_cs_decoder_reset(dec);
+          return false;
+       }
+@@ -320,7 +338,7 @@
+          if (ring->encoder.cur != reply_before ||
+              atomic_load_explicit(&head_ctx->wait_ring.active, memory_order_seq_cst) ||
+              cur_ring_head - published >= head_stride) {
+-            vkr_context_publish_ring_head(head_ctx, ring, cur_ring_head);
++            vkr_ring_publish(ring, head_ctx, streams, cur_ring_head);
+             published = cur_ring_head;
+          }
+       } else if (!deferred) {
+@@ -335,7 +353,7 @@
+    }
+ 
+    if (batch_head && unpublished != published)
+-      vkr_context_publish_ring_head(head_ctx, ring, unpublished);
++      vkr_ring_publish(ring, head_ctx, streams, unpublished);
+    if (s) vkr_lanes_flush(s);
+    vkr_cs_decoder_reset(dec);
+    return !vkr_cs_decoder_get_fatal(dec);
+@@ -368,6 +386,7 @@
+    venus_metrics_start(&metrics);
+    struct vkr_lane_ring lanes = {0};
+    vkr_lanes_start(&lanes, ring);
++   struct vkr_streams *streams = vkr_streams_start(ring, ring->buffer.cur);
+    uint64_t notify_tick = 0;
+ #if PS5WL_PF
+    uint64_t pf_notify = 0;
+@@ -382,6 +401,12 @@
+    int ret = 0;
+    while (ring->started) {
+       VKR_PF_TICK("ring-worker");
++      /* A stream worker reports its fatal error here: nothing else runs on this
++       * thread to notice it while the ring is idle. */
++      if (streams && vkr_context_get_fatal(ctx)) {
++         ret = -EINVAL;
++         break;
++      }
+       const uint64_t loop_now = venus_tick();
+       bool wait = false;
+       if ((int64_t)(loop_now - last_submit) >= (int64_t)idle_ticks) {
+@@ -499,10 +524,12 @@
+       const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
+       if (now >= metrics.start_tick + flush_ticks) {
+          if (lanes.queue) vkr_lanes_report(&lanes);
++         if (streams) vkr_streams_report(streams, false);
+          venus_metrics_flush(&metrics, venus_mono_ns(), false);
+       }
+    }
+ 
++   if (streams) vkr_streams_stop(streams);
+    if (lanes.queue) vkr_lanes_stop(&lanes);
+    venus_metrics_flush(&metrics, venus_mono_ns(), true);
+    if (ret < 0) {

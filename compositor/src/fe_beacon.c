@@ -1,0 +1,256 @@
+/* Frontend beacon: see fe_beacon.h. Runs on the safety watchdog thread. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "fe_beacon.h"
+#include "ps5log.h"
+#include "pf.h"
+
+#include <dlfcn.h>
+#include <inttypes.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef PS5WL_PS5
+#include <signal.h>
+/* Sony's sys/proc.h uses stack_t even when this build's SDK signal.h hides its typedef behind __XSI_VISIBLE (as in session_ps5.c). */
+#if !__XSI_VISIBLE
+typedef struct __stack_t stack_t;
+#endif
+#include <errno.h>
+#include <stddef.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
+extern int64_t sceKernelGetDirectMemorySize(void);
+extern int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end, size_t alignment, int64_t *physical_start, size_t *available);
+#endif
+
+/* Producers that live in other translation units; each may be absent (host tests, a build without the session). */
+extern unsigned ps5wl_session_diag_skipped(void) __attribute__((weak));
+extern int ps5wl_fe_ctl_inflight(char *buf, size_t cap) __attribute__((weak));
+extern int ps5wl_fe_ctl_lines(char *buf, size_t cap) __attribute__((weak));
+extern int ps5wl_fe_rammap_lines(char *buf, size_t cap) __attribute__((weak));
+extern int ps5_backend_flip_line(char *buf, size_t cap) __attribute__((weak));
+
+size_t fe_beacon_format(char *buf, size_t cap, const struct fe_beacon_sample *s) {
+	if (!cap)
+		return 0;
+	int n = snprintf(buf, cap,
+		"fe: beacon seq=%" PRIu64 " up_ms=%" PRIu64 " rss_kb=%" PRId64 " vsz_kb=%" PRId64 " thr=%d flex_avail=%" PRId64
+		" diag_skipped=%u hb_age_ms=%" PRId64 " win=%d win_off_ms=%" PRId64 " ring_head=%" PRIu64 " lost_lines=%" PRIu64
+		" stderr_lines=%" PRIu64 " stderr_bytes=%" PRIu64 " ctl_inflight=%s",
+		s->seq, s->up_ms, s->rss_kb, s->vsz_kb, s->thr, s->flex_avail, s->diag_skipped, s->hb_age_ms, s->win, s->win_off_ms,
+		s->ring_head, s->lost_lines, s->stderr_lines, s->stderr_bytes, s->ctl_inflight[0] ? s->ctl_inflight : "0");
+	if (n < 0)
+		return 0;
+	return (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
+/* The last beacons: one writer (the watchdog), any reader. A slot's version is odd while it is being written; a reader keeps a copy only if the
+ * version was even and unchanged around the copy. */
+static struct {
+	_Atomic unsigned ver;
+	char text[FE_BEACON_LINE_MAX + 1];
+} recent[FE_BEACON_RECENT];
+static _Atomic uint64_t recent_count;
+
+static void recent_add(const char *line) {
+	const uint64_t at = atomic_load_explicit(&recent_count, memory_order_relaxed);
+	__typeof__(recent[0]) *slot = &recent[at % FE_BEACON_RECENT];
+	atomic_fetch_add_explicit(&slot->ver, 1, memory_order_acq_rel);
+	snprintf(slot->text, sizeof(slot->text), "%s", line);
+	atomic_fetch_add_explicit(&slot->ver, 1, memory_order_release);
+	atomic_store_explicit(&recent_count, at + 1, memory_order_release);
+}
+
+size_t ps5wl_fe_beacon_recent(unsigned max, char *buf, size_t cap) {
+	if (!cap)
+		return 0;
+	buf[0] = '\0';
+	const uint64_t count = atomic_load_explicit(&recent_count, memory_order_acquire);
+	if (max > FE_BEACON_RECENT)
+		max = FE_BEACON_RECENT;
+	uint64_t first = count > max ? count - max : 0;
+	size_t used = 0;
+	for (uint64_t i = first; i < count; i++) {
+		char copy[FE_BEACON_LINE_MAX + 1];
+		const __typeof__(recent[0]) *slot = &recent[i % FE_BEACON_RECENT];
+		const unsigned before = atomic_load_explicit(&slot->ver, memory_order_acquire);
+		if (before & 1)
+			continue;
+		memcpy(copy, slot->text, sizeof(copy));
+		if (atomic_load_explicit(&slot->ver, memory_order_acquire) != before)
+			continue;
+		copy[sizeof(copy) - 1] = '\0';
+		const size_t len = strlen(copy);
+		if (used + len + 2 > cap)
+			break;
+		memcpy(buf + used, copy, len);
+		used += len;
+		buf[used++] = '\n';
+		buf[used] = '\0';
+	}
+	return used;
+}
+
+#ifdef PS5WL_PS5
+/* Own process, on the beacon thread only (the buffer is not shared). Sizes follow the KERNEL's record, as session_ps5.c's host_kinfo_proc. */
+static void read_own_proc(int64_t *rss_kb, int64_t *vsz_kb, int *thr) {
+	static char buffer[4096];
+	const pid_t pid = getpid();
+	int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+	size_t length = sizeof(buffer);
+	if (sysctl(mib, 4, buffer, &length, NULL, 0))
+		return;
+	struct kinfo_proc proc;
+	memset(&proc, 0, sizeof(proc));
+	memcpy(&proc, buffer, length < sizeof(proc) ? length : sizeof(proc));
+	const size_t rss_end = offsetof(struct kinfo_proc, ki_rssize) + sizeof(proc.ki_rssize);
+	const size_t size_end = offsetof(struct kinfo_proc, ki_size) + sizeof(proc.ki_size);
+	const size_t thr_end = offsetof(struct kinfo_proc, ki_numthreads) + sizeof(proc.ki_numthreads);
+	if (proc.ki_pid != pid)
+		return;
+	if (length >= rss_end && proc.ki_structsize >= (int)rss_end && proc.ki_rssize >= 0)
+		*rss_kb = (int64_t)proc.ki_rssize * (int64_t)getpagesize() / 1024;
+	if (length >= size_end && proc.ki_structsize >= (int)size_end)
+		*vsz_kb = (int64_t)(proc.ki_size / 1024u);
+	if (length >= thr_end && proc.ki_structsize >= (int)thr_end && proc.ki_numthreads >= 0)
+		*thr = proc.ki_numthreads;
+}
+#endif
+
+/* ps5wl_radv_*_state(char *out, size_t size): Mesa patches 0075-0078, found by dlsym. A symbol is looked up again every 10th beacon until it is
+ * found, so a Mesa loaded late is picked up and an older Mesa costs one lookup per 10 s. */
+struct radv_state {
+	const char *symbol;
+	int (*fn)(char *, size_t);
+};
+static struct radv_state radv_prt = {"ps5wl_radv_prt_state", NULL}, radv_gpuq = {"ps5wl_radv_queue_state", NULL},
+		radv_sce = {"ps5wl_radv_sce_state", NULL}, radv_obj = {"ps5wl_radv_obj_state", NULL};
+
+static void radv_resolve(struct radv_state *s) {
+	if (!s->fn)
+		*(void **)&s->fn = dlsym(RTLD_DEFAULT, s->symbol);
+}
+
+/* One `fe: <state lines>`: the export fills one or more '\n' separated lines that already begin with their family word (sce, prt, obj, gpuq). */
+static void emit_state_lines(char *text, size_t used_max) {
+	(void)used_max;
+	for (char *line = text; *line;) {
+		char *end = strchr(line, '\n');
+		if (end)
+			*end = '\0';
+		if (*line)
+			ps5log("fe: %.*s", FE_BEACON_LINE_MAX - 4, line);
+		if (!end)
+			break;
+		line = end + 1;
+	}
+}
+
+static void emit_radv(struct radv_state *s) {
+	if (!s->fn)
+		return;
+	char text[1024];
+	text[0] = '\0';
+	const int lines = s->fn(text, sizeof(text));
+	text[sizeof(text) - 1] = '\0';
+	if (lines > 0)
+		emit_state_lines(text, sizeof(text));
+}
+
+static void emit_producer(int (*fn)(char *, size_t)) {
+	if (!fn)
+		return;
+	char text[1536];
+	text[0] = '\0';
+	const int n = fn(text, sizeof(text));
+	text[sizeof(text) - 1] = '\0';
+	if (n > 0 && text[0])
+		emit_state_lines(text, sizeof(text));
+}
+
+#if defined(PS5WL_PF) && PS5WL_PF
+static void pf_window(int *in_window, int64_t *off_ms) {
+	const uint64_t phase = ps5pf_tsc() % PS5PF_PERIOD_TSC;
+	if (phase < PS5PF_WINDOW_TSC) {
+		*in_window = 1;
+		*off_ms = 0;
+	} else {
+		*in_window = 0;
+		*off_ms = (int64_t)((phase - PS5PF_WINDOW_TSC) / (uint64_t)PF_TSC_KHZ);
+	}
+}
+#endif
+
+void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
+	static long last_ms = -1, base_ms;
+	static uint64_t seq;
+	if (last_ms >= 0 && now_ms - last_ms < 1000)
+		return;
+	if (last_ms < 0)
+		base_ms = now_ms;
+	last_ms = now_ms;
+	seq++;
+
+	struct fe_beacon_sample s = {
+		.seq = seq, .up_ms = (uint64_t)(now_ms - base_ms), .rss_kb = -1, .vsz_kb = -1, .thr = -1, .flex_avail = -1,
+		.hb_age_ms = heartbeat_ms > 0 && now_ms >= heartbeat_ms ? now_ms - heartbeat_ms : 0,
+	};
+#ifdef PS5WL_PS5
+	read_own_proc(&s.rss_kb, &s.vsz_kb, &s.thr);
+	size_t flex = 0;
+	if (sceKernelAvailableFlexibleMemorySize(&flex) == 0)
+		s.flex_avail = (int64_t)flex;
+#endif
+	if (ps5wl_session_diag_skipped)
+		s.diag_skipped = ps5wl_session_diag_skipped();
+#if defined(PS5WL_PF) && PS5WL_PF
+	pf_window(&s.win, &s.win_off_ms);
+#endif
+	s.ring_head = ps5log_ring_head();
+	s.lost_lines = ps5log_relay_lost_lines();
+	ps5log_stderr_counts(&s.stderr_bytes, &s.stderr_lines);
+	if (ps5wl_fe_ctl_inflight)
+		(void)ps5wl_fe_ctl_inflight(s.ctl_inflight, sizeof(s.ctl_inflight));
+
+	char line[FE_BEACON_LINE_MAX + 1];
+	fe_beacon_format(line, sizeof(line), &s);
+	recent_add(line);
+	ps5log("%s", line);
+
+	if (seq % 10 == 1) {
+		radv_resolve(&radv_prt);
+		radv_resolve(&radv_gpuq);
+		radv_resolve(&radv_sce);
+		radv_resolve(&radv_obj);
+	}
+	emit_radv(&radv_prt);
+	emit_radv(&radv_gpuq);
+
+	if (seq % 5 != 0)
+		return;
+#ifdef PS5WL_PS5
+	/* The direct-memory scan walks Sony's map: every fifth second only. */
+	int64_t physical = -1;
+	size_t largest = 0;
+	const int64_t pool = sceKernelGetDirectMemorySize();
+	const int rc = pool > 0 ? sceKernelAvailableDirectMemorySize(0, pool, 16384, &physical, &largest) : -1;
+	ps5log("fe: beacon-map seq=%" PRIu64 " direct_pool=%" PRId64 " direct_largest_free=%zu direct_largest_start=0x%" PRIx64 " direct_rc=0x%x",
+		seq, pool, largest, (uint64_t)physical, (unsigned)rc);
+#endif
+	emit_radv(&radv_sce);
+	emit_radv(&radv_obj);
+	if (ps5_backend_flip_line) {
+		char flip[FE_BEACON_LINE_MAX + 1];
+		const int n = ps5_backend_flip_line(flip, sizeof(flip));
+		if (n > 0)
+			ps5log("%s", flip);
+	}
+	emit_producer(ps5wl_fe_ctl_lines);
+	emit_producer(ps5wl_fe_rammap_lines);
+}

@@ -60,6 +60,7 @@ static inline bool guest_log_capture_line(const char *line)
     if (line[0] == '[') { const char *q = strchr(line, ']'); if (q) line = q + 1; }
     while (*line == ' ') line++;
     return !strncmp(line, "ps5: blkdiag ", 13) ||
+        !strncmp(line, "ps5: deep ", 10) ||   /* stage G of the deep snapshot: every line is unique (it carries its own tid or key) and none may collapse */
         !strncmp(line, "ps5: ft blk.", 12) ||
         !strncmp(line, "ps5: gpu SET_SCANOUT rejected", 29) ||
         !strncmp(line, "ps5: gpu ctx create ", sizeof("ps5: gpu ctx create ") - 1) ||

@@ -68,6 +68,12 @@ static atomic_ullong relay_lost_lines;
 unsigned long long ps5log_relay_lost_lines(void) {
     return atomic_load_explicit(&relay_lost_lines, memory_order_relaxed);
 }
+
+/* Ring head (lines ever produced), mirrored lock-free for the frontend beacon: a producer count that keeps moving while the ring laps. */
+static atomic_ullong ring_head_pub;
+uint64_t ps5log_ring_head(void) {
+    return atomic_load_explicit(&ring_head_pub, memory_order_relaxed);
+}
 #ifdef PS5LOG_TEST
 static atomic_int test_hold_first;
 static atomic_ullong test_pollout_wakes;
@@ -425,6 +431,7 @@ void ps5log(const char *fmt, ...) {
 #endif
             meta[next_line % META_LINES] = (struct line_meta){ now, (uint8_t)pf_line };
             next_line++;
+            atomic_store_explicit(&ring_head_pub, next_line, memory_order_relaxed);
             start += count;
             remaining -= count;
         } while (remaining);
@@ -522,6 +529,7 @@ int ps5log_pf(const char *fmt, ...) {
     lengths[slot] = length;
     meta[next_line % META_LINES] = (struct line_meta){ now, 1 };
     ++next_line;
+    atomic_store_explicit(&ring_head_pub, next_line, memory_order_relaxed);
 #ifndef PS5WL_PS5
     fwrite(ring[slot], 1, length, stderr);
     fflush(stderr);
@@ -661,4 +669,11 @@ void ps5log_stderr_stats(uint64_t *bytes, uint64_t *lines, char *last, size_t la
         snprintf(last, last_size, "%s", drain_last);
         pthread_mutex_unlock(&drain_lock);
     }
+}
+
+void ps5log_stderr_counts(uint64_t *bytes, uint64_t *lines) {
+    if (bytes)
+        *bytes = atomic_load_explicit(&drain_bytes, memory_order_relaxed);
+    if (lines)
+        *lines = atomic_load_explicit(&drain_lines, memory_order_relaxed);
 }

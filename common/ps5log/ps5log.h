@@ -42,6 +42,9 @@ void ps5log_set_tick(void (*tick)(void));
  * (A..B: monotonic ms stamps of the first and last lost line) and then the
  * oldest retained line. */
 unsigned long long ps5log_relay_lost_lines(void);
+/* Lines ever produced into the ring (all producers, including lines no client has read yet). Relaxed load, no lock: readable from the watchdog
+ * and the beacon while a thread holds the ring lock. Differences between beacons give the production rate; a lap is a rate above 1024 per reader window. */
+uint64_t ps5log_ring_head(void);
 
 /* Lines a producer may add now without lapping the slowest connected client,
  * after a reserve kept for ordinary ps5log()/ps5log_pf() traffic. A producer
@@ -58,4 +61,6 @@ unsigned ps5log_wait_room(unsigned lines, unsigned timeout_ms);
 int ps5log_drain_stderr(char *was, size_t was_size);
 /* What the drain discarded so far: bytes, newline-terminated lines, and the latest complete line (NUL-terminated, cut to last_size - 1). */
 void ps5log_stderr_stats(uint64_t *bytes, uint64_t *lines, char *last, size_t last_size);
+/* The same two totals without taking the drain's lock (no copy of the last line): for the beacon. */
+void ps5log_stderr_counts(uint64_t *bytes, uint64_t *lines);
 #endif

@@ -410,7 +410,9 @@ held by the most descriptors; `-` = no path from the kernel). `total` counts des
 sum of the six kinds (pipes include fifos); `special` is the cwd/root/text vnode references, which
 have no descriptor number; `nofile_soft` is the `RLIMIT_NOFILE` soft limit (-1 unlimited). A leak is a
 growing `total`, or a growing count under one path. A failed sysctl prints
-`own-fds status=<errno> required=<bytes>`. Parsing and formatting are `src/fd_census.c`
+`own-fds status=<errno> required=<bytes>`; the console answers ENOENT, and then the same lines come from an `fstat` sweep of descriptors 0 ..
+min(`RLIMIT_NOFILE`, 2 x the highest seen last time + 256) (`own-fds via=fstat limit= highest= sock_paths=`): vnodes are bucketed by device/inode instead of path
+(character devices by rdev) and sockets by listener path (`own-fds sock-top rank=N count=N path=...`). Parsing and formatting are `src/fd_census.c`
 (`meson test fd-census`).
 
 `native-cpu` logs the eight largest native thread-runtime deltas every 15
@@ -1079,14 +1081,40 @@ the native CONSOLE follower once per minute. `guest-soft-render pid=...` names
 each process with those same software drivers/threads; `guest-soft-render
 summary scanned=... offenders=...` prints even when no offender was found.
 The stock guest image and its environment are unchanged.
-After a real SDDM user login and at least one presented guest frame, if guest
-GPU requests stop for ten one-second polls, ps5wl also takes a bounded
-read-only `/proc` snapshot of Xorg, KWin, Plasma and Konsole states,
-wait channels and first four kernel-stack lines, plus up to 16 D-state tasks.
-`guest-gpu-stall summary matched=...` distinguishes no matching processes
+After a real SDDM user login and at least one presented guest frame, if the scanout frame counter stays flat for five one-second polls while guest
+GPU requests keep rising since the last frame (the guest asks for work and nothing reaches the screen; an idle desktop, with both flat, never
+qualifies), ps5wl takes a bounded read-only `/proc` snapshot of the X and Wayland servers, KWin, Plasma, Steam, Wine and the game (`Xorg`,
+`kwin_x11`, `kwin_wayland`, `Xwayland`, `plasmashell`, `steam`, `wine*`, `*Shipping*`, ...): state, wait channel and syscall of the process and
+of every one of its threads (at most 96), the first four kernel-stack lines, plus up to 16 D-state tasks.
+`guest-gpu-stall summary matched=... threads=...` distinguishes no matching processes
 from missing diagnostics. It repeats no faster than once per 60 seconds while
-requests remain stalled, and resets the deadline when requests resume;
-the greeter's normal idle does not trigger it. No SysRq writes are issued.
+the stall lasts, and re-arms when a frame is presented. No SysRq writes are issued.
+`guest-soft-render summary ... awk_rc=N` carries the scan's own exit status: the scan builds its path list in the shell with every operand tested
+readable and the awk reads each file itself, so a thread that exits mid-scan costs one skipped file (mawk aborted the whole run, `scanned=0`).
+
+The periodic guest sampler (`guest-sample /proc/...` every ten seconds) reads `/proc/stat` in full (`cpu=`, per-cpu `cpuN=user,system,idle`,
+`ctxt`, `btime`, `processes`, `procs_running`, `procs_blocked`, `intr`/`softirq` totals) and `/proc/vmstat` with `pswpin`/`pswpout`, `oom_kill`
+and the dirty counters and thresholds. The guest scripts live in `src/guest_sampler.h`; `tests/guest-sampler.sh` runs each of them with mawk
+and busybox awk against a synthetic `/proc` and `/sys` (`meson test guest-sampler`).
+
+Deep snapshot (metrics plan section 4). A trigger (T1 above; T2 the main-loop heartbeat stalled, from the watchdog; T3 the core's own
+`ps5: trail a: ... deep=<id>/<mask>` dump; T4 memory PSI full avg10 >= 1, an allocstall delta >= 20 per sample or MemFree < 32 MiB with direct
+reclaim rising; T5 io PSI some avg10 >= 10; T6 `procs_blocked >= 8` in two samples; T7 the journal markers `main thread was hanging`,
+`Key repeat discarded`, `Out of memory: Killed`) starts a capture on its own detached thread, once per 60 s per class, three per class per
+boot, one at a time (`src/deep_trigger.h`, `meson test deep-trigger`). It logs, tagged `deep id=N reason=...:`, the core STATE, the guest task
+census (blocked tasks first, up to 400 lines), the lease of every CPU, the core thread table, `SNAP_EXT_USER` and `SNAP_PERF` counters, the
+process's fd census and allocator, the last minute of guest-sample lines, the last `blk hostwait`/`blkdiag` lines and the last eight frontend
+beacons; then spawns one guest process (`GS_DEEP_SH`) whose at most 300 lines (threads in D state and of the six largest processes with
+state/wchan/syscall/stack, blocking write/fsync fds resolved to paths, fd types, block-layer inflight and debugfs, virtio-gpu irq fence, kwin's
+poll array, futex groups, cgroup PSI) return as `<6>ps5: deep id=N ...` through `/dev/kmsg` and the core's text ring.
+
+Frontend beacon (`src/fe_beacon.c`, the watchdog thread, no lock and no ctl call): one `fe: beacon seq= up_ms= rss_kb= vsz_kb= thr= flex_avail=
+diag_skipped= hb_age_ms= win= win_off_ms= ring_head= lost_lines= stderr_lines= stderr_bytes= ctl_inflight=` line per second, so the last state before
+an unclean end does not depend on the diagnostics worker. Every second also `fe: prt` and `fe: gpuq` from Mesa's `ps5wl_radv_prt_state` and
+`ps5wl_radv_queue_state`; every fifth second `fe: beacon-map` (direct memory), `fe: sce`, `fe: obj` (`ps5wl_radv_sce_state`,
+`ps5wl_radv_obj_state`), `fe: flip`, `fe: ctl op=... n err us_sum us_max` (every core ctl call; `session_ps5_sys.c`) and `fe: rammap` (the core's
+RAMMAP reply counters and the adapter's attach/detach latency). The RADV exports are found by `dlsym` and skipped when a Mesa build has none.
+`meson test fe-beacon`.
 
 The native GPU server now admits at most 64 simultaneous vtest sockets
 (including anchors and short-lived probes) and 64 active Venus contexts;

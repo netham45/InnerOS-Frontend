@@ -48,6 +48,8 @@ struct fd_census {
 	unsigned vnode_paths;                       /* distinct vnode paths (an unnamed vnode counts as one path) */
 	unsigned top_n;
 	struct fd_census_top top[FD_CENSUS_TOP];    /* by count, then by path */
+	unsigned sock_paths, sock_top_n;            /* fstat sweep only: distinct socket buckets (bound path, else peer path) and the top few by count */
+	struct fd_census_top sock_top[FD_CENSUS_TOP];
 };
 
 /* Walks `size` bytes of kinfo_file records.  0, or EPROTO (a record shorter than its own header, longer than the buffer, or a partial tail) / ENOMEM; *out is zeroed
@@ -58,5 +60,15 @@ int fd_census_parse(const void *buf, size_t size, const struct fd_census_layout 
 size_t fd_census_format_summary(char *out, size_t cap, const char *prefix, const struct fd_census *census, long long nofile_soft);
 size_t fd_census_format_top(char *out, size_t cap, const char *prefix, const struct fd_census *census, unsigned rank /* 0-based, < top_n */);
 size_t fd_census_format_failure(char *out, size_t cap, const char *prefix, int status, size_t required);
+
+/* D1: the fallback when kern.proc.filedesc is not readable (own-fds returned ENOENT in 164 of 164 samples).  Sweeps descriptors 0 .. limit - 1 with fstat and
+ * classifies by st_mode: regular files and directories (bucketed by device and inode: there is no path), character and block devices (by rdev), sockets
+ * (bucketed by listener path: getsockname, else getpeername), pipes and fifos, and mode 0 as a kqueue [INFERENCE: FreeBSD's kqueue_stat leaves st_mode 0].
+ * Fills the same struct as fd_census_parse (special stays 0). *highest = one past the highest open descriptor found, to size the next sweep:
+ * fd_census_sweep_limit(nofile_soft, last_highest). 0, or ENOMEM. */
+int fd_census_sweep(struct fd_census *out, unsigned limit, unsigned *highest);
+unsigned fd_census_sweep_limit(long long nofile_soft, unsigned last_highest);
+size_t fd_census_format_sweep(char *out, size_t cap, const char *prefix, unsigned limit, unsigned highest, const struct fd_census *census);
+size_t fd_census_format_sock_top(char *out, size_t cap, const char *prefix, const struct fd_census *census, unsigned rank);
 
 #endif

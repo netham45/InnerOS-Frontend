@@ -56,6 +56,13 @@ subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
     "-Icommon/ps5log", "common/ps5log/ps5log.c",
     "common/ps5log/test/server.c", "-o", str(BUILD / "lap-server")
 ], cwd=ROOT, check=True)
+subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
+    "-Icommon/ps5log", "common/ps5log/ps5log.c",
+    "common/ps5log/test/counters.c", "-o", str(BUILD / "counters")
+], cwd=ROOT, check=True)
+# the beacon's lock-free counters (ps5log_ring_head, ps5log_stderr_counts)
+subprocess.run([str(BUILD / "counters")], cwd=BUILD, check=True)
 
 with socket.socket() as reservation:
     reservation.bind(("127.0.0.1", 0))
