@@ -1,0 +1,51 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: give GPU-written upload slots their own cache lines
+
+The PS5 upload BOs are mapped CPU-cached. The GFX9 flush fence (and the
+EOP-bug scratch and the MEC inverted-predication slot) are written by the
+GPU but were packed by radv_cmd_buffer_upload_alloc into the same 64-byte
+line as CPU-written descriptors and push constants. A dirty CPU copy of that
+line written back after the GPU's write (or a CP poll that hits the stale
+copy) leaves WAIT_REG_MEM == ref unsatisfiable. Each of these slots now gets
+its own 256-byte, 256-byte-aligned reservation in radv_BeginCommandBuffer.
+---
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -7998,12 +7998,15 @@
+    radv_init_default_state(cmd_buffer);
+ 
+    if (cmd_buffer->qf == RADV_QUEUE_COMPUTE || device->vk.enabled_features.taskShader) {
+-      uint32_t pred_value = 0;
++      /* The GPU rewrites this slot (inverted predication), so it gets its own 256-byte, 256-byte-aligned reservation: no CPU-written upload
++       * data may share its cache line (the PS5 upload BOs are CPU-cached and a stale dirty line would overwrite the GPU's write). */
+       uint32_t pred_offset;
+-      if (!radv_cmd_buffer_upload_data(cmd_buffer, 4, &pred_value, &pred_offset)) {
++      void *pred_ptr;
++      if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, 256, 256, &pred_offset, &pred_ptr)) {
+          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+       }
++      memset(pred_ptr, 0, 256);
+ 
+       cmd_buffer->state.cond_render.mec_inv_pred_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + pred_offset;
+    }
+@@ -8014,7 +8017,8 @@
+       if (!is_secure) {
+          unsigned fence_offset;
+ 
+-         if (!radv_cmd_buffer_upload_alloc(cmd_buffer, 8, &fence_offset, NULL)) {
++         /* GPU-written flush fence: its own 256-byte, 256-byte-aligned reservation (see the predication slot above). */
++         if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, 256, 256, &fence_offset, NULL)) {
+             vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+          }
+@@ -8047,7 +8051,7 @@
+          if (!is_secure) {
+             /* Allocate a buffer for the EOP bug on GFX9. */
+             unsigned eop_bug_offset;
+-            if (!radv_cmd_buffer_upload_alloc(cmd_buffer, eop_bug_bo_size, &eop_bug_offset, NULL)) {
++            if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, align(eop_bug_bo_size, 256), 256, &eop_bug_offset, NULL)) {
+                vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+             }

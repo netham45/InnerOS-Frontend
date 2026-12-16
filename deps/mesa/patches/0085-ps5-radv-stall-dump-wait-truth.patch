@@ -1,0 +1,202 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: stall dump shows every wait and the post-flush truth
+
+Stall dump: print every WAIT_REG_MEM (offset, address, reference, current
+value, whether the condition holds) instead of the newest six; print the 48
+packets before the first unsatisfied wait; and for each unsatisfied memory
+wait (up to 16) read the value, clflushopt its line with sfence/mfence, read
+it again and log pre, post and the 64-byte line as 16 words. Lines stay
+under the 320-byte line buffer; the total is capped at 640 lines (worst
+case 526).
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+@@ -19,12 +19,18 @@
+ #include <string.h>
+ 
+ #define RADV_PS5_STALL_TAIL 40
+-#define RADV_PS5_STALL_WAITS 6
++/* Every WAIT_REG_MEM is kept (a submission has ~110; the newest ones are kept past this many). */
++#define RADV_PS5_STALL_WAITS 256
++/* Packets printed before the first unsatisfied wait. */
++#define RADV_PS5_STALL_PRE 48
++/* Unsatisfied waits whose memory is re-read after a CPU cache flush. */
++#define RADV_PS5_STALL_PROBES 16
+ #define RADV_PS5_STALL_IBS 2
+ #define RADV_PS5_STALL_IB_DWORDS 256
+ #define RADV_PS5_STALL_IB_TAIL 8
+ #define RADV_PS5_STALL_SHADER_BYTES 2048
+-#define RADV_PS5_STALL_MAX_LINES 200
++/* Worst case: 1 hist + 40 tail + 256 waits + 1 + 48 pre + 16 probes x 2 + IBs 2 x (1 + 1 + 8) + 2 shaders x 64 = 526. */
++#define RADV_PS5_STALL_MAX_LINES 640
+ 
+ /* SH register offset of COMPUTE_PGM_LO (0x2e0c) from the SH space base (0x2c00); PGM_HI follows. */
+ #define RADV_PS5_STALL_PGM_LO 0x20cu
+@@ -263,6 +269,18 @@
+                        (unsigned)s->truncated);
+ }
+ 
++static void
++radv_ps5_stall_print_pkt(struct radv_ps5_stall_env *env, const char *what, uint32_t k, const struct radv_ps5_pm4_pkt *pkt,
++                         const uint32_t *w, uint32_t n)
++{
++   const uint32_t op = (pkt->hdr >> 8) & 0xff;
++   uint32_t body[3] = {0, 0, 0};
++   for (uint32_t i = 0; i < 3 && pkt->off + 1 + i < n; i++)
++      body[i] = w[pkt->off + 1 + i];
++   radv_ps5_stall_emit(env, "radv/ps5: stall pkt%s i=%u off=%u op=0x%02x name=%s cnt=%u w1=0x%08x w2=0x%08x w3=0x%08x", what, k,
++                       pkt->off, op, radv_ps5_pm4_name(op), (pkt->hdr >> 16) & 0x3fff, body[0], body[1], body[2]);
++}
++
+ /* The newest `limit` packets of the scan, oldest first. */
+ static void
+ radv_ps5_stall_print_tail(struct radv_ps5_stall_env *env, const char *what, const struct radv_ps5_pm4_scan *s, const uint32_t *w,
+@@ -271,18 +289,62 @@
+    const uint32_t held = s->total < RADV_PS5_STALL_TAIL ? s->total : RADV_PS5_STALL_TAIL;
+    const uint32_t shown = held < limit ? held : limit;
+    for (uint32_t k = s->total - shown; k < s->total; k++) {
+-      const struct radv_ps5_pm4_pkt *const pkt = &s->tail[k % RADV_PS5_STALL_TAIL];
+-      const uint32_t op = (pkt->hdr >> 8) & 0xff;
+-      uint32_t body[3] = {0, 0, 0};
+-      for (uint32_t i = 0; i < 3 && pkt->off + 1 + i < n; i++)
+-         body[i] = w[pkt->off + 1 + i];
+-      radv_ps5_stall_emit(env,
+-                          "radv/ps5: stall pkt%s i=%u off=%u op=0x%02x name=%s cnt=%u w1=0x%08x w2=0x%08x w3=0x%08x", what, k,
+-                          pkt->off, op, radv_ps5_pm4_name(op), (pkt->hdr >> 16) & 0x3fff, body[0], body[1], body[2]);
++      radv_ps5_stall_print_pkt(env, what, k, &s->tail[k % RADV_PS5_STALL_TAIL], w, n);
+    }
+ }
+ 
++/* The RADV_PS5_STALL_PRE type 3 packets that start before dword `stop`, oldest first (i is the packet's index in the stream). */
+ static void
++radv_ps5_stall_print_before(struct radv_ps5_stall_env *env, const uint32_t *w, uint32_t n, uint32_t stop)
++{
++   struct radv_ps5_pm4_pkt ring[RADV_PS5_STALL_PRE];
++   uint32_t total = 0;
++   uint32_t at = 0;
++   while (at < n && at < stop) {
++      const uint32_t hdr = w[at];
++      const uint32_t type = hdr >> 30;
++      const uint32_t len = type == 2 ? 1 : ((hdr >> 16) & 0x3fff) + 2;
++      if (type == 3)
++         ring[total++ % RADV_PS5_STALL_PRE] = (struct radv_ps5_pm4_pkt){at, hdr};
++      if (len > n - at)
++         break;
++      at += len;
++   }
++   const uint32_t shown = total < RADV_PS5_STALL_PRE ? total : RADV_PS5_STALL_PRE;
++   radv_ps5_stall_emit(env, "radv/ps5: stall before first unsatisfied wait (off=%u): %u packets", stop, shown);
++   for (uint32_t k = total - shown; k < total; k++)
++      radv_ps5_stall_print_pkt(env, " pre", k, &ring[k % RADV_PS5_STALL_PRE], w, n);
++}
++
++/* Whether (now & mask) <function> ref holds, the condition the CP polls for. */
++static bool
++radv_ps5_stall_wait_met(const struct radv_ps5_pm4_wait *wait, uint32_t now)
++{
++   const uint32_t v = now & wait->mask;
++   switch (wait->flags & 7) {
++   case 0: return true;
++   case 1: return v < wait->ref;
++   case 2: return v <= wait->ref;
++   case 3: return v == wait->ref;
++   case 4: return v != wait->ref;
++   case 5: return v >= wait->ref;
++   case 6: return v > wait->ref;
++   default: return false;
++   }
++}
++
++/* Writes the CPU's cached copy of the line holding p back and drops it, and orders that before the next load. */
++static inline void
++radv_ps5_stall_flush_line(const volatile void *p)
++{
++#if defined(__x86_64__) || defined(__i386__)
++   __asm__ volatile("clflushopt %0\n\tsfence\n\tmfence" : : "m"(*(const volatile char *)p) : "memory");
++#else
++#error "radv_ps5_stall_dump.h: the stall dump's cache probe needs an x86 CPU"
++#endif
++}
++
++static void
+ radv_ps5_stall_print_hex(struct radv_ps5_stall_env *env, uint64_t va, uint64_t bytes)
+ {
+    const uint8_t *const code = (const uint8_t *)(uintptr_t)va;
+@@ -304,24 +366,69 @@
+    radv_ps5_stall_print_hist(env, "", &scan, count);
+    radv_ps5_stall_print_tail(env, "", &scan, words, count, RADV_PS5_STALL_TAIL);
+ 
+-   /* The newest waits, oldest first, and what their addresses hold now. */
++   /* Every wait, oldest first, and what its address holds now; the first unsatisfied one marks where the GPU is stuck. */
+    const uint32_t waits = scan.wait_total < RADV_PS5_STALL_WAITS ? scan.wait_total : RADV_PS5_STALL_WAITS;
+-   for (uint32_t k = scan.wait_total - waits; k < scan.wait_total; k++) {
++   const uint32_t first_wait = scan.wait_total - waits;
++   bool have_unmet = false;
++   uint32_t unmet_off = 0;
++   if (first_wait)
++      radv_ps5_stall_emit(env, "radv/ps5: stall waits: the oldest %u of %u are not kept", first_wait, scan.wait_total);
++   for (uint32_t k = first_wait; k < scan.wait_total; k++) {
+       const struct radv_ps5_pm4_wait *const wait = &scan.waits[k % RADV_PS5_STALL_WAITS];
+       const uint32_t function = wait->flags & 7;
+       uint64_t got;
+       if (((wait->flags >> 4) & 3) != 1)
+          radv_ps5_stall_emit(env, "radv/ps5: stall wait off=%u reg=0x%llx ref=0x%08x mask=0x%08x func=%u(%s)", wait->off,
+                              (unsigned long long)wait->addr, wait->ref, wait->mask, function, radv_ps5_pm4_wait_function(function));
+-      else if (radv_ps5_stall_readable(env, wait->addr, 4, &got) && got >= 4)
+-         radv_ps5_stall_emit(env, "radv/ps5: stall wait off=%u addr=0x%llx ref=0x%08x mask=0x%08x func=%u(%s) now=0x%08x", wait->off,
+-                             (unsigned long long)wait->addr, wait->ref, wait->mask, function, radv_ps5_pm4_wait_function(function),
+-                             *(const volatile uint32_t *)(uintptr_t)wait->addr);
+-      else
++      else if (radv_ps5_stall_readable(env, wait->addr, 4, &got) && got >= 4) {
++         const uint32_t now = *(const volatile uint32_t *)(uintptr_t)wait->addr;
++         const bool met = radv_ps5_stall_wait_met(wait, now);
++         if (!met && !have_unmet) {
++            have_unmet = true;
++            unmet_off = wait->off;
++         }
++         radv_ps5_stall_emit(env, "radv/ps5: stall wait off=%u addr=0x%llx ref=0x%08x mask=0x%08x func=%u(%s) now=0x%08x met=%u",
++                             wait->off, (unsigned long long)wait->addr, wait->ref, wait->mask, function,
++                             radv_ps5_pm4_wait_function(function), now, (unsigned)met);
++      } else
+          radv_ps5_stall_emit(env, "radv/ps5: stall wait off=%u addr=0x%llx ref=0x%08x mask=0x%08x func=%u(%s) now=unreadable", wait->off,
+                              (unsigned long long)wait->addr, wait->ref, wait->mask, function, radv_ps5_pm4_wait_function(function));
+    }
+ 
++   if (have_unmet)
++      radv_ps5_stall_print_before(env, words, count, unmet_off);
++
++   /* Each unsatisfied memory wait again, with the CPU's copy of its cache line dropped first: a value that changes means the CPU was
++    * holding a stale line; one that does not means the GPU memory itself never got the value. */
++   uint32_t probes = 0;
++   for (uint32_t k = first_wait; k < scan.wait_total && probes < RADV_PS5_STALL_PROBES; k++) {
++      const struct radv_ps5_pm4_wait *const wait = &scan.waits[k % RADV_PS5_STALL_WAITS];
++      uint64_t got;
++      if (((wait->flags >> 4) & 3) != 1 || !radv_ps5_stall_readable(env, wait->addr, 4, &got) || got < 4)
++         continue;
++      const volatile uint32_t *const slot = (const volatile uint32_t *)(uintptr_t)wait->addr;
++      const uint32_t pre = *slot;
++      if (radv_ps5_stall_wait_met(wait, pre))
++         continue;
++      probes++;
++      radv_ps5_stall_flush_line(slot);
++      const uint32_t post = *slot;
++      radv_ps5_stall_emit(env, "radv/ps5: stall flushprobe off=%u addr=0x%llx ref=0x%08x mask=0x%08x pre=0x%08x post=0x%08x changed=%u met_after=%u",
++                          wait->off, (unsigned long long)wait->addr, wait->ref, wait->mask, pre, post, (unsigned)(pre != post),
++                          (unsigned)radv_ps5_stall_wait_met(wait, post));
++      const uint64_t line = wait->addr & ~UINT64_C(63);
++      if (radv_ps5_stall_readable(env, line, 64, &got) && got >= 64) {
++         const volatile uint32_t *const l = (const volatile uint32_t *)(uintptr_t)line;
++         radv_ps5_stall_emit(env,
++                             "radv/ps5: stall flushline addr=0x%llx %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
++                             "%08x %08x",
++                             (unsigned long long)line, l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8], l[9], l[10], l[11], l[12],
++                             l[13], l[14], l[15]);
++      } else {
++         radv_ps5_stall_emit(env, "radv/ps5: stall flushline addr=0x%llx not fully in winsys memory", (unsigned long long)line);
++      }
++   }
++
+    /* The newest chained IBs: each one's first words, decoded the same way. */
+    struct radv_ps5_pm4_scan ib_scan[RADV_PS5_STALL_IBS];
+    const uint32_t ibs = scan.ib_total < RADV_PS5_STALL_IBS ? scan.ib_total : RADV_PS5_STALL_IBS;

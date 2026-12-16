@@ -26,14 +26,14 @@ extent(void *user, uint64_t va, uint64_t *end)
    return true;
 }
 
-static char lines[512][320];
+static char lines[1024][320];
 static unsigned line_count;
 
 static void
 collect(void *user, const char *text)
 {
    (void)user;
-   CHECK(line_count < 512);
+   CHECK(line_count < 1024);
    snprintf(lines[line_count++], sizeof(lines[0]), "%s", text);
 }
 
@@ -159,6 +159,12 @@ main(void)
    CHECK(has("stall pkts ib total=3 "));
    CHECK(has("stall pkt ib i=0 off=0 op=0x76 name=SET_SH_REG"));
    /* shader_b is cut at the end of its memory (1 KiB = 32 lines); shader_out is not winsys memory; shader_a (2 KiB) is not among the last two. */
+   /* Every wait is printed; the unmet one (flag 0xdeadbeef != 7) gets the 48-packet lead-in and a flush probe with its whole line. */
+   CHECK(count_prefix("radv/ps5: stall wait off=") == 2);
+   CHECK(has("now=0xdeadbeef met=0"));
+   CHECK(count_prefix("radv/ps5: stall pkt pre i=") == 8);
+   CHECK(count_prefix("radv/ps5: stall flushprobe ") == 1 && has("pre=0xdeadbeef post=0xdeadbeef changed=0"));
+   CHECK(count_prefix("radv/ps5: stall flushline ") == 1);
    CHECK(count_prefix("radv/ps5: stall shader va=") == 32 + 1);
    char want[96];
    snprintf(want, sizeof(want), "stall shader va=0x%llx not in winsys memory", (unsigned long long)shader_out);
@@ -202,12 +208,13 @@ main(void)
    CHECK(count_prefix("radv/ps5: stall pkt i=") == RADV_PS5_STALL_TAIL);
    CHECK(has("stall pkt i=2047 off=4094 "));
    CHECK(!has("stall pkt i=2007 "));
+   CHECK(count_prefix("radv/ps5: stall wait off=") == 0);
    CHECK(has("stall pkt i=2008 "));
 
-   /* Shader-heavy stream: nothing past 200 lines, and a cap line says so. */
+   /* Shader-heavy stream: nothing past the cap, and a cap line says so. */
    line_count = 0;
    env = (struct radv_ps5_stall_env){.line = collect, .extent = extent};
-   for (unsigned i = 0; i < 300; i++)
+   for (unsigned i = 0; i < RADV_PS5_STALL_MAX_LINES + 100; i++)
       radv_ps5_stall_emit(&env, "radv/ps5: stall filler %u", i);
    CHECK(env.lines == RADV_PS5_STALL_MAX_LINES && line_count == RADV_PS5_STALL_MAX_LINES + 1);
    CHECK(!strcmp(lines[RADV_PS5_STALL_MAX_LINES], "radv/ps5: stall dump line cap reached"));
