@@ -25,8 +25,9 @@ The beacon's gpuq line gains kickwhy=urgent/idle/timed, the kick thread's suspen
 diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -1446,6 +1446,7 @@
+@@ -1446,6 +1446,8 @@
   * reached the suspend point before it, so the lock is held that long; radv_ps5_suspend_point_age_ns says how long. */
++#include "radv_ps5_suspend.h" /* radv_ps5_kick_delay_ns, RADV_PS5_KICK_INTERVAL_NS */
  static simple_mtx_t radv_ps5_sp_lock = SIMPLE_MTX_INITIALIZER;
  static uint64_t radv_ps5_sp_since_ns;
 +static uint64_t radv_ps5_sp_last_ns; /* when the newest suspend point of either caller returned */
