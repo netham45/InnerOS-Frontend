@@ -26,7 +26,7 @@ mapping, never a GPU address), the window's replay arena (released to a reservat
 
 --- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
 +++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
-@@ -159,6 +159,14 @@
+@@ -159,6 +159,15 @@
     simple_mtx_unlock(&g->lock);
  }
  
@@ -34,6 +34,7 @@ mapping, never a GPU address), the window's replay arena (released to a reservat
 + * the offset 0xFF000 of a freed granule, the submission after the free), which on the console is a GCVM protection fault that stalls the GPU for
 + * good. A released range is backed by one shared dummy direct-memory block until a placement takes the granule again. The console
 + * implementation is below, the host model keeps its mappings as they were. */
++static void radv_ps5_dummy_clear(uint32_t first, uint32_t count);
 +static bool radv_ps5_dummy_prepare(uint32_t first, uint32_t count);
 +static void radv_ps5_dummy_settle(uint32_t first, uint32_t count, bool over_dummy, bool mapped);
 +static void radv_ps5_va_release(uint32_t first, uint32_t count);
