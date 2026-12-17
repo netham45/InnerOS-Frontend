@@ -11,6 +11,10 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <sys/mman.h>
 
 #define CLASSES 48u
 static struct { void *func; unsigned live, created, peak; } classes[CLASSES];
@@ -41,6 +45,8 @@ void ps5wl_thread_event(int started, void *func)
     pthread_mutex_unlock(&lock);
 }
 
+static void log_thread_stacks(void);
+
 void ps5wl_gpud_log_threads(void)
 {
     struct { void *func; unsigned live, created, peak; } snap[CLASSES];
@@ -50,6 +56,7 @@ void ps5wl_gpud_log_threads(void)
     memcpy(snap, classes, sizeof(snap));
     pthread_mutex_unlock(&lock);
     ps5log("gpud threads: started-by-Mesa/core live=%u created=%u peak=%u entry_classes=%u unclassified=%u", live, created, peak, n, over);
+    log_thread_stacks();
     /* Called every 15 s by the gpud watchdog: the per-entry detail (dladdr and up to a few log lines) only when a thread started or ended since
      * the last call, and at least every 8th call, so an idle process pays one summary line. */
     static unsigned last_live = ~0u, last_created = ~0u, quiet_calls;
@@ -78,4 +85,265 @@ void ps5wl_gpud_log_threads(void)
         at += (size_t)w;
     }
     if (at) ps5log("gpud threads by entry:%s", line);
+}
+
+/* ---- pooled thread stacks (ps5wl_gpud.h) ----
+ * A stack slot is 2 MiB of direct memory, the PS5 default stack size, with its lowest 16 KiB made inaccessible as the guard. Slots are
+ * never returned to the SDK: the pool stays at its high-water mark in direct memory (the GPU pool), not in flexible memory, and a slot
+ * is reused only after pthread_join of its last thread has returned, when that thread can no longer run on it. */
+#define STACK_BYTES (UINT64_C(2) << 20)
+#define STACK_GUARD UINT64_C(16384)
+#define STACK_SLOTS 512u
+
+struct stack_slot {
+    struct stack_slot *next;
+    void *base;
+};
+struct pooled_thread {
+    struct pooled_thread *next;
+    pthread_t id;
+    struct stack_slot *stack;      /* NULL: the thread runs on a libthr default stack */
+    void *(*entry)(void *);
+    void *arg;
+    bool adopted, finished;
+};
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t reap_cond = PTHREAD_COND_INITIALIZER;
+static struct stack_slot *free_slots;
+static struct pooled_thread *threads, *reap_queue;
+static unsigned slots_made, slots_failed;
+static bool reaper_started;
+
+#ifdef PS5WL_PS5
+int64_t sceKernelGetDirectMemorySize(void);
+int sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_t, int, int64_t *);
+int sceKernelMapDirectMemory(void **, size_t, int, int, intptr_t, size_t);
+int sceKernelReleaseDirectMemory(intptr_t, size_t);
+int sceKernelMprotect(const void *, size_t, int);
+/* CPU read/write direct memory of the type and protection the virgl iov storage uses (vtest/ps5_direct_backing.h). */
+#define STACK_DIRECT_TYPE 12
+#define STACK_DIRECT_PROT 0x33
+
+static void *stack_map(void)
+{
+    const int64_t pool = sceKernelGetDirectMemorySize();
+    int64_t physical = 0;
+    int rc = pool > 0 ? sceKernelAllocateDirectMemory(0, pool, STACK_BYTES, STACK_BYTES, STACK_DIRECT_TYPE, &physical) : -1;
+    if (rc) {
+        ps5log("gpud thread stacks: direct allocation refused rc=0x%08x slots=%u; default stack", (unsigned)rc, slots_made);
+        return NULL;
+    }
+    void *base = NULL;
+    rc = sceKernelMapDirectMemory(&base, STACK_BYTES, STACK_DIRECT_PROT, 0, physical, STACK_BYTES);
+    if (rc) {
+        ps5log("gpud thread stacks: direct map refused rc=0x%08x slots=%u; default stack", (unsigned)rc, slots_made);
+        (void)sceKernelReleaseDirectMemory(physical, STACK_BYTES);
+        return NULL;
+    }
+    rc = sceKernelMprotect(base, STACK_GUARD, 0);
+    if (rc && !slots_made)
+        ps5log("gpud thread stacks: guard refused rc=0x%08x; stacks run unguarded", (unsigned)rc);
+    return base;
+}
+#else
+static void *stack_map(void)
+{
+    /* 2 MiB-aligned like the console's direct slots. */
+    char *raw = mmap(NULL, 2 * STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED)
+        return NULL;
+    char *base = (char *)(((uintptr_t)raw + STACK_BYTES - 1) & ~(uintptr_t)(STACK_BYTES - 1));
+    if (base > raw) munmap(raw, (size_t)(base - raw));
+    munmap(base + STACK_BYTES, (size_t)(raw + 2 * STACK_BYTES - (base + STACK_BYTES)));
+    (void)mprotect(base, STACK_GUARD, PROT_NONE);
+    return base;
+}
+#endif
+
+/* Called with pool_lock held. */
+static struct stack_slot *stack_take(void)
+{
+    struct stack_slot *slot = free_slots;
+    if (slot) {
+        free_slots = slot->next;
+        return slot;
+    }
+    if (slots_made >= STACK_SLOTS)
+        return NULL;
+    slot = calloc(1, sizeof(*slot));
+    if (slot && !(slot->base = stack_map())) {
+        free(slot);
+        slot = NULL;
+    }
+    if (slot) slots_made++;
+    else slots_failed++;
+    return slot;
+}
+
+/* Called with pool_lock held, after pthread_join of the slot's thread returned. */
+static void thread_retire(struct pooled_thread *t)
+{
+    for (struct pooled_thread **at = &threads; *at; at = &(*at)->next)
+        if (*at == t) {
+            *at = t->next;
+            break;
+        }
+    if (t->stack) {
+        t->stack->next = free_slots;
+        free_slots = t->stack;
+    }
+    free(t);
+}
+
+static struct pooled_thread *thread_find(pthread_t id)
+{
+    for (struct pooled_thread *t = threads; t; t = t->next)
+        if (pthread_equal(t->id, id)) return t;
+    return NULL;
+}
+
+static void *reaper_main(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&pool_lock);
+    for (;;) {
+        while (!reap_queue)
+            pthread_cond_wait(&reap_cond, &pool_lock);
+        struct pooled_thread *t = reap_queue;
+        reap_queue = t->next;
+        t->next = NULL;
+        pthread_mutex_unlock(&pool_lock);
+        const int rc = pthread_join(t->id, NULL);   /* it has returned from its entry: this waits only for its exit */
+        pthread_mutex_lock(&pool_lock);
+        if (rc) {
+            ps5log("gpud thread stacks: reaper join failed rc=%d; slot retained", rc);
+            free(t);
+        } else {
+            if (t->stack) {
+                t->stack->next = free_slots;
+                free_slots = t->stack;
+            }
+            free(t);
+        }
+    }
+    return NULL;
+}
+
+/* Called with pool_lock held: t was unlinked from threads. */
+static void reap_queue_push(struct pooled_thread *t)
+{
+    t->next = reap_queue;
+    reap_queue = t;
+    if (!reaper_started) {
+        pthread_t reaper;
+        if (pthread_create(&reaper, NULL, reaper_main, NULL) == 0) {
+            pthread_detach(reaper);
+            reaper_started = true;
+        } else {
+            ps5log("gpud thread stacks: reaper thread refused; adopted threads keep their slots");
+        }
+    }
+    pthread_cond_signal(&reap_cond);
+}
+
+static void unlink_thread(struct pooled_thread *t)
+{
+    for (struct pooled_thread **at = &threads; *at; at = &(*at)->next)
+        if (*at == t) {
+            *at = t->next;
+            return;
+        }
+}
+
+static void *pooled_main(void *p)
+{
+    struct pooled_thread *t = p;
+    void *result = t->entry(t->arg);
+    pthread_mutex_lock(&pool_lock);
+    t->finished = true;
+    if (t->adopted) {
+        unlink_thread(t);
+        reap_queue_push(t);
+    }
+    pthread_mutex_unlock(&pool_lock);
+    return result;
+}
+
+int ps5wl_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg)
+{
+    struct pooled_thread *t = calloc(1, sizeof(*t));
+    if (!t) return ENOMEM;
+    t->entry = entry;
+    t->arg = arg;
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc) {
+        free(t);
+        return rc;
+    }
+    pthread_mutex_lock(&pool_lock);
+    t->stack = stack_take();
+    if (t->stack)
+        rc = pthread_attr_setstack(&attr, (char *)t->stack->base + STACK_GUARD, STACK_BYTES - STACK_GUARD);
+    else
+        rc = pthread_attr_setstacksize(&attr, STACK_BYTES);
+    /* Under pool_lock: a joiner that learns the id cannot look the record up before it is listed. */
+    if (!rc) rc = pthread_create(&t->id, &attr, pooled_main, t);
+    if (rc) {
+        if (t->stack) {
+            t->stack->next = free_slots;
+            free_slots = t->stack;
+        }
+        free(t);
+    } else {
+        t->next = threads;
+        threads = t;
+        *thread = t->id;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    pthread_attr_destroy(&attr);
+    return rc;
+}
+
+int ps5wl_thread_join(pthread_t thread, void **result)
+{
+    const int rc = pthread_join(thread, result);
+    if (rc) return rc;
+    pthread_mutex_lock(&pool_lock);
+    struct pooled_thread *t = thread_find(thread);
+    if (t) thread_retire(t);
+    pthread_mutex_unlock(&pool_lock);
+    return 0;
+}
+
+int ps5wl_thread_adopt(pthread_t thread)
+{
+    pthread_mutex_lock(&pool_lock);
+    struct pooled_thread *t = thread_find(thread);
+    if (t) {
+        if (t->finished) {
+            unlink_thread(t);
+            reap_queue_push(t);
+        } else {
+            t->adopted = true;
+        }
+    }
+    pthread_mutex_unlock(&pool_lock);
+    return t ? 0 : pthread_detach(thread);
+}
+
+static void log_thread_stacks(void)
+{
+    unsigned free_count = 0, live = 0;
+    pthread_mutex_lock(&pool_lock);
+    if (!slots_made && !slots_failed) {
+        pthread_mutex_unlock(&pool_lock);
+        return;
+    }
+    for (struct stack_slot *s = free_slots; s; s = s->next) free_count++;
+    for (struct pooled_thread *t = threads; t; t = t->next) live++;
+    const unsigned made = slots_made, failed = slots_failed;
+    pthread_mutex_unlock(&pool_lock);
+    ps5log("gpud thread stacks: direct_slots=%u free=%u pooled_threads=%u fallback=%u slot_bytes=%llu",
+           made, free_count, live, failed, (unsigned long long)STACK_BYTES);
 }

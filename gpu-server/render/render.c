@@ -1,6 +1,7 @@
 #include "render.h"
 #include "wire.h"
 #include "gpud_core.h"
+#include "ps5wl_gpud.h"
 #include "unix_listener.h"
 #include "thread_profile.h"
 #include "ps5wl_fpmode.h"
@@ -58,24 +59,16 @@ static struct {
     atomic_bool accept_done;
     char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 } server = { .lock = PTHREAD_MUTEX_INITIALIZER, .listener = -1, .wake = { -1, -1 } };
-/* Native render control/context workers scale with guest GPU clients. Avoid
- * reserving an unknown SDK-default stack for each of the 64 allowed contexts. */
+/* Native render control/context workers scale with guest GPU clients: their
+ * stacks come from the direct-memory pool, not flexible memory (ps5wl_gpud.h). */
 static int render_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg)
 {
+    const int error = ps5wl_thread_create(thread, entry, arg);
 #ifdef PS5WL_PS5
-    pthread_attr_t attr;
-    int error = pthread_attr_init(&attr);
-    if (error) return error;
-    error = pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
-    if (!error) error = pthread_create(thread, &attr, entry, arg);
-    pthread_attr_destroy(&attr);
     if (error)
-        ps5log("gpud render worker thread-create refused rc=%d stack_bytes=%u",
-               error, 2u * 1024u * 1024u);
-    return error;
-#else
-    return pthread_create(thread, NULL, entry, arg);
+        ps5log("gpud render worker thread-create refused rc=%d", error);
 #endif
+    return error;
 }
 
 #if defined(PS5WL_PS5) && defined(PS5WL_PROFILE) && PS5WL_PROFILE
@@ -282,7 +275,7 @@ static void reap_contexts(struct client *client, bool wait)
             continue;
         }
         *link = ctx->next;
-        pthread_join(ctx->thread, NULL);
+        ps5wl_thread_join(ctx->thread, NULL);
         close(ctx->wire.fd);
         free(ctx);
         client->context_count--;
@@ -432,7 +425,7 @@ static void reap_clients(bool all)
     while (retired) {
         struct client *client = retired;
         retired = client->next;
-        pthread_join(client->thread, NULL);
+        ps5wl_thread_join(client->thread, NULL);
         close(client->wire.fd);
         free(client);
     }
@@ -567,7 +560,7 @@ int gpud_render_drain(unsigned drain_ms)
     /* accept_done is published only after the accept loop leaves its last
      * client insertion. Client done is published after all its context joins
      * and GPU resource destruction; timeout above preserves every live owner. */
-    pthread_join(server.accept_thread, NULL);
+    ps5wl_thread_join(server.accept_thread, NULL);
     reap_clients(true);
     close(server.listener);
     close(server.wake[0]); close(server.wake[1]);

@@ -1,5 +1,6 @@
 #ifndef PS5WL_GPUD_H
 #define PS5WL_GPUD_H
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -27,6 +28,13 @@ struct ps5wl_gpud_memory_usage {
     uint64_t backing_live;
     uint64_t virgl_contexts_created, virgl_contexts_destroyed, virgl_contexts_live;
 };
+/* Threads on pooled stacks (gpud_threads.c). A PS5 default thread stack is 2 MiB of the process's flexible memory, and libthr keeps
+ * a freed stack cached at the high-water mark: Steam's 15 parallel fossilize_replay contexts left 181 stacks (362 MiB) of flexible
+ * memory that the game's 4K images then could not get. Pooled stacks are direct memory and are reused once their thread is joined.
+ * Join with ps5wl_thread_join; a thread that would be detached goes to ps5wl_thread_adopt, whose reaper joins it after it returns. */
+int ps5wl_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg);
+int ps5wl_thread_join(pthread_t thread, void **result);
+int ps5wl_thread_adopt(pthread_t thread);
 #ifdef PS5WL_PS5
 /* Reap native backing held past disconnect and log Venus bytes by backing. */
 void ps5wl_gpud_log_venus_backing(void);

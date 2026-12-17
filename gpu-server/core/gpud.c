@@ -661,7 +661,7 @@ uint32_t gpud_core_context_create(const char *name, gpud_retire_fn fn,
     c->on_lost = lost;
     c->opaque = opaque;
     c->fences_tail = &c->fences;
-    if (pthread_create(&c->thread, NULL, fence_thread, c)) { c->retire = NULL; goto fail; }
+    if (ps5wl_thread_create(&c->thread, fence_thread, c)) { c->retire = NULL; goto fail; }
     watcher_started = true;
     pthread_mutex_lock(&registry_lock);
     if (atomic_load(&stopping)) {
@@ -684,7 +684,7 @@ fail:
         shutdown(c->sock, SHUT_RDWR);
         ssize_t n;
         do { n = write(c->stop_w, "x", 1); } while (n < 0 && errno == EINTR);
-        pthread_join(c->thread, NULL);
+        ps5wl_thread_join(c->thread, NULL);
     }
     if (c->sock >= 0) {
         close(c->sock);
@@ -731,7 +731,7 @@ void gpud_core_context_destroy(uint32_t id)
     const struct timespec pin_nap = {0, 500000};
     while (atomic_load_explicit(&c->users, memory_order_acquire))
         nanosleep(&pin_nap, NULL);
-    pthread_join(c->thread, NULL);
+    ps5wl_thread_join(c->thread, NULL);
     render_context_remove(id);
     unsigned resources = 0;
     while (c->resources) { struct resource *r = c->resources; c->resources = r->next; drop_resource(r); resources++; }

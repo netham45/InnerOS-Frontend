@@ -1,6 +1,6 @@
 --- a/src/c11/impl/threads_posix.c
 +++ b/src/c11/impl/threads_posix.c
-@@ -2,6 +2,11 @@
+@@ -2,6 +2,17 @@
   * SPDX-License-Identifier: BSL-1.0
   * Copyright yohhoy 2012.
   */
@@ -9,10 +9,16 @@
 +#endif
 +/* Optional thread-accounting hook: the PS5 gpud exports it (gpu-server/core/gpud_threads.c); absent elsewhere. */
 +extern void ps5wl_thread_event(int started, void *func) __attribute__((weak));
++/* Optional pooled stacks: the PS5 gpud exports these (gpu-server/core/gpud_threads.c); a default thread stack there is 2 MiB of the
++ * process's flexible memory, cached by libthr forever, and a pooled one is direct memory reused after the join. */
++#include <pthread.h>
++extern int ps5wl_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg) __attribute__((weak));
++extern int ps5wl_thread_join(pthread_t thread, void **result) __attribute__((weak));
++extern int ps5wl_thread_adopt(pthread_t thread) __attribute__((weak));
  #include <stdlib.h>
  #include <assert.h>
  #include <limits.h>
-@@ -40,7 +45,16 @@
+@@ -40,7 +51,16 @@
  {
      struct impl_thrd_param pack = *((struct impl_thrd_param *)p);
      free(p);
@@ -30,3 +36,31 @@
  }
  
  
+@@ -252,7 +272,8 @@
+     if (!pack) return thrd_nomem;
+     pack->func = func;
+     pack->arg = arg;
+-    if (pthread_create(thr, NULL, impl_thrd_routine, pack) != 0) {
++    if ((ps5wl_thread_create ? ps5wl_thread_create(thr, impl_thrd_routine, pack)
++                             : pthread_create(thr, NULL, impl_thrd_routine, pack)) != 0) {
+         free(pack);
+         return thrd_error;
+     }
+@@ -270,7 +291,7 @@
+ int
+ thrd_detach(thrd_t thr)
+ {
+-    return (pthread_detach(thr) == 0) ? thrd_success : thrd_error;
++    return ((ps5wl_thread_adopt ? ps5wl_thread_adopt(thr) : pthread_detach(thr)) == 0) ? thrd_success : thrd_error;
+ }
+ 
+ // 7.25.5.4
+@@ -293,7 +314,7 @@
+ thrd_join(thrd_t thr, int *res)
+ {
+     void *code;
+-    if (pthread_join(thr, &code) != 0)
++    if ((ps5wl_thread_join ? ps5wl_thread_join(thr, &code) : pthread_join(thr, &code)) != 0)
+         return thrd_error;
+     if (res)
+         *res = (int)(intptr_t)code;

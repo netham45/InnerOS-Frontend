@@ -131,8 +131,11 @@ if meson.is_cross_build()
       # Mesa's Zink (libgallium) resolves the scanout-resource hint by dlsym;
       # without it every SET_SCANOUT is refused (no copy fallback).
       '-Wl,--export-dynamic-symbol=ps5wl_scanout_wanted',
-      # Mesa's/the core tree's thread starters report thread begin/end here (weak reference; gpud_threads.c).
-      '-Wl,--export-dynamic-symbol=ps5wl_thread_event']
+      # Mesa's/the core tree's thread starters report thread begin/end here and take pooled direct-memory stacks (weak references; gpud_threads.c).
+      '-Wl,--export-dynamic-symbol=ps5wl_thread_event',
+      '-Wl,--export-dynamic-symbol=ps5wl_thread_create',
+      '-Wl,--export-dynamic-symbol=ps5wl_thread_join',
+      '-Wl,--export-dynamic-symbol=ps5wl_thread_adopt']
     sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
     foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c', 'loader_fw_table.c']

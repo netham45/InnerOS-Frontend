@@ -21,6 +21,7 @@
 #include "gpud_core.h"
 #include "gpud_direct.h"
 #include "gpud_limits.h"
+#include "gpud_shm.h"
 #include "venus_metrics.h"
 #ifdef PS5WL_PS5
 #include "ps5log.h"
@@ -936,6 +937,7 @@ struct ps5wl_scanout_export {
     void *dumb_va, *dumb_token;
     bool blob;
     void *blob_va;
+    void *blob_hold;  /* borrowed RADV shared mapping; NULL when blob_va is our own mmap */
     size_t blob_bytes;
     size_t dumb_bytes;
 };
@@ -995,7 +997,9 @@ static void *scanout_reap_main(void *unused)
         pthread_mutex_unlock(&scanout_lock);
         bool retained = false;
         if (image->blob) {
-            if (munmap(image->blob_va, image->blob_bytes)) {
+            if (image->blob_hold) {
+                gpud_shared_map_release(image->blob_hold);
+            } else if (munmap(image->blob_va, image->blob_bytes)) {
                 ps5log("gpud blob scanout unmap failed handle=%llu errno=%d; pin retained",
                        (unsigned long long)image->handle, errno);
                 retained = true;
@@ -1428,29 +1432,37 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
     struct ps5wl_scanout_export *image = calloc(1, sizeof(*image));
     if (!image) { close(backing.fd); return ENOMEM; }
     const size_t bytes = (size_t)backing.bytes;
-    /* mmap's ordinary page alignment is not necessarily the 16 KiB alignment
-     * required for Vulkan host-memory import. Reserve enough VA for a
-     * 16 KiB-aligned subrange, then replace only that reservation with the
-     * SHM mapping. MAP_FIXED never touches an unreserved address. */
-    const size_t reserved_bytes = bytes + GPUD_DIRECT_PAGE - 1;
-    void *reservation = mmap(NULL, reserved_bytes, PROT_NONE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    int map_error = errno;
-    void *map = MAP_FAILED;
-    if (reservation != MAP_FAILED) {
-        uintptr_t base = (uintptr_t)reservation;
-        uintptr_t aligned = (base + GPUD_DIRECT_PAGE - 1) &
-                            ~(uintptr_t)(GPUD_DIRECT_PAGE - 1);
-        size_t prefix = aligned - base;
-        map = mmap((void *)aligned, bytes, PROT_READ | PROT_WRITE,
-                   MAP_SHARED | MAP_FIXED, backing.fd, 0);
+    /* Borrow the mapping RADV already holds for a linear export: a second
+     * MAP_SHARED view of the same SHM object is charged to flexible memory
+     * again (31.6 MiB per 4K image), which refused the game's next image. */
+    const void *shared_va = NULL;
+    void *hold = gpud_shared_map_retain(backing.fd, bytes, &shared_va);
+    void *map = hold ? (void *)(uintptr_t)shared_va : MAP_FAILED;
+    int map_error = 0;
+    if (!hold) {
+        /* mmap's ordinary page alignment is not necessarily the 16 KiB alignment
+         * required for Vulkan host-memory import. Reserve enough VA for a
+         * 16 KiB-aligned subrange, then replace only that reservation with the
+         * SHM mapping. MAP_FIXED never touches an unreserved address. */
+        const size_t reserved_bytes = bytes + GPUD_DIRECT_PAGE - 1;
+        void *reservation = mmap(NULL, reserved_bytes, PROT_NONE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         map_error = errno;
-        if (map == MAP_FAILED) {
-            munmap(reservation, reserved_bytes);
-        } else {
-            if (prefix) munmap(reservation, prefix);
-            size_t suffix = reserved_bytes - prefix - bytes;
-            if (suffix) munmap((void *)(aligned + bytes), suffix);
+        if (reservation != MAP_FAILED) {
+            uintptr_t base = (uintptr_t)reservation;
+            uintptr_t aligned = (base + GPUD_DIRECT_PAGE - 1) &
+                                ~(uintptr_t)(GPUD_DIRECT_PAGE - 1);
+            size_t prefix = aligned - base;
+            map = mmap((void *)aligned, bytes, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_FIXED, backing.fd, 0);
+            map_error = errno;
+            if (map == MAP_FAILED) {
+                munmap(reservation, reserved_bytes);
+            } else {
+                if (prefix) munmap(reservation, prefix);
+                size_t suffix = reserved_bytes - prefix - bytes;
+                if (suffix) munmap((void *)(aligned + bytes), suffix);
+            }
         }
     }
     close(backing.fd);
@@ -1472,7 +1484,7 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
     d[22] = 4; /* gpud-owned Venus blob host-memory window */
     image->owner = c; image->owner_ctx = c->ctx;
     image->resource_id = id; image->resource_serial = backing.serial;
-    image->blob = true; image->blob_va = map; image->blob_bytes = bytes;
+    image->blob = true; image->blob_va = map; image->blob_bytes = bytes; image->blob_hold = hold;
     image->core_ref = true;
     pthread_mutex_lock(&scanout_lock);
     status = scanout_count == PS5WL_SCANOUT_MAX ||
@@ -1486,7 +1498,11 @@ static uint32_t scanout_blob_export(struct client *c, const uint32_t *p,
         memcpy(out + 4, d, sizeof(image->desc));
     }
     pthread_mutex_unlock(&scanout_lock);
-    if (status) { munmap(map, bytes); free(image); }
+    if (status) {
+        if (hold) gpud_shared_map_release(hold);
+        else munmap(map, bytes);
+        free(image);
+    }
     return status;
 }
 #endif
@@ -7878,21 +7894,10 @@ static void *accept_main(void *unused)
         atomic_fetch_add_explicit(&fe_accepted, 1, memory_order_relaxed);
 #endif
         pthread_t thread;
-#ifdef PS5WL_PS5
-        /* Socket workers may decode large virgl streams and call Gallium.
-         * Bound their per-client stack reservation instead of inheriting an
-         * opaque SDK default as the guest creates more GPU contexts. */
-        pthread_attr_t attr;
-        int error = pthread_attr_init(&attr);
-        if (!error) {
-            error = pthread_attr_setstacksize(&attr, 2u * 1024u * 1024u);
-            if (!error)
-                error = pthread_create(&thread, &attr, client_main, c);
-            pthread_attr_destroy(&attr);
-        }
-#else
-        int error = pthread_create(&thread, NULL, client_main, c);
-#endif
+        /* Socket workers may decode large virgl streams and call Gallium. A
+         * 2 MiB pooled direct-memory stack, adopted below so it is reused
+         * once the worker returns (ps5wl_gpud.h), never cached in flexible. */
+        int error = ps5wl_thread_create(&thread, client_main, c);
         if (error) {
 #ifdef PS5WL_PS5
             if (capture && c->capture_id) {
@@ -7907,7 +7912,7 @@ static void *accept_main(void *unused)
             pthread_mutex_destroy(&c->virgl_owner_lock);
 #endif
             clients = c->next; close(fd); pthread_mutex_destroy(&c->mutex); free(c);
-        } else pthread_detach(thread);
+        } else ps5wl_thread_adopt(thread);
         pthread_mutex_unlock(&clients_lock);
 #ifdef PS5WL_PS5
         if (error)
