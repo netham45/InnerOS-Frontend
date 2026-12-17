@@ -813,6 +813,66 @@ static bool core_gc_line_due(const char *line) {
 	return core_line_interval(&last, stall_active != NULL && stall_active() ? 100000000 : 1000000000);
 }
 
+/* The command stream the CP is inside when the fault latches.  The core's line carries the CP's IB1 (`ib1=<base hi>:<base lo>+<offset>/<size in dwords>`);
+ * the RADV stall dump looks at the first unsatisfied wait of the submission instead, which is a different place (collect-pf95b: the CP sat at dword 160543 of a
+ * 347805-dword submission while the dump described dwords 212873..252651).  The IB lies in a live RADV buffer (the submission ring) mapped at its GPU address, so
+ * its dwords are copied (through a pipe: an unmapped page is an EFAULT here, not a crash of this thread) and logged raw, 88 dwords a line, for offline decoding:
+ * every draw, state packet and shader address the CP can be in is there.  At most GC_IB1_MAX_DWORDS, once per distinct fault page. */
+#define GC_IB1_MAX_DWORDS 8192u
+#define GC_IB1_LINE_DWORDS 88u
+static int core_gc_copy_safely(void *dst, const void *src, size_t bytes) {
+	static int fds[2] = {-1, -1};
+	if (fds[0] < 0 && pipe(fds) != 0) {
+		fds[0] = fds[1] = -1;
+		return -1;
+	}
+	for (size_t done = 0; done < bytes;) {
+		const size_t chunk = bytes - done < 4096 ? bytes - done : 4096;
+		const ssize_t w = write(fds[1], (const char *)src + done, chunk);
+		if (w <= 0)
+			return -1;
+		size_t got = 0;
+		while (got < (size_t)w) {
+			const ssize_t r = read(fds[0], (char *)dst + done + got, (size_t)w - got);
+			if (r <= 0)
+				return -1;
+			got += (size_t)r;
+		}
+		done += (size_t)w;
+	}
+	return 0;
+}
+
+static void core_gc_ib1_dump(const char *line, int (*describe)(uint64_t, char *, size_t)) {
+	static uint32_t dwords[GC_IB1_MAX_DWORDS];
+	const char *at = strstr(line, " ib1=");
+	unsigned hi = 0, lo = 0, off = 0, size = 0;
+	if (at == NULL || sscanf(at, " ib1=%x:%x+%x/%x", &hi, &lo, &off, &size) != 4 || size == 0)
+		return;
+	const uint64_t va = ((uint64_t)hi << 32) | lo;
+	const unsigned count = size < GC_IB1_MAX_DWORDS ? size : GC_IB1_MAX_DWORDS;
+	char text[512];
+	unsigned long long start = 0, bytes = 0;
+	if (describe == NULL || describe(va, text, sizeof(text)) < 0 ||
+			sscanf(text, "live bo=0x%llx+0x%llx", &start, &bytes) != 2 || va < start || va - start + (uint64_t)count * 4 > bytes) {
+		ps5log("pf core gc ib1 va=0x%llx off=0x%x size=0x%x: not inside one live RADV buffer (%.200s)", (unsigned long long)va, off, size, describe ? text : "no ps5wl_radv_describe_va");
+		return;
+	}
+	if (core_gc_copy_safely(dwords, (const void *)(uintptr_t)va, (size_t)count * 4) != 0) {
+		ps5log("pf core gc ib1 va=0x%llx off=0x%x size=0x%x: the dwords could not be read", (unsigned long long)va, off, size);
+		return;
+	}
+	ps5log("pf core gc ib1 va=0x%llx off=0x%x size=0x%x dwords=%u bo=0x%llx+0x%llx at_bo_off=0x%llx lines=%u of %u dwords each",
+		(unsigned long long)va, off, size, count, start, bytes, (unsigned long long)(va - start), (count + GC_IB1_LINE_DWORDS - 1) / GC_IB1_LINE_DWORDS, GC_IB1_LINE_DWORDS);
+	for (unsigned i = 0; i < count; i += GC_IB1_LINE_DWORDS) {
+		char out[GC_IB1_LINE_DWORDS * 9 + 1];
+		size_t n = 0;
+		for (unsigned j = i; j < count && j < i + GC_IB1_LINE_DWORDS; j++)
+			n += (size_t)snprintf(out + n, sizeof(out) - n, "%08x ", dwords[j]);
+		ps5log("pf core gc ib1 +%u %s", i, out);
+	}
+}
+
 /* A latched GCVM fault (`gcvm=<status>@<vmid>:<page>`, the page in 4 KiB units) names a GPU address; RADV's buffer tables say what lived there:
  * the live buffer holding it, or its live neighbours and the destroyed buffers around it (ps5wl_radv_describe_va). Once per distinct page. */
 static void core_gc_fault_describe(const char *line) {
@@ -833,6 +893,7 @@ static void core_gc_fault_describe(const char *line) {
 	char text[2048];
 	const int freed = describe((uint64_t)page << 12, text, sizeof(text));
 	ps5log("pf core gc fault va=0x%llx status=0x%x vmid=%u freed_near=%d %s", page << 12, status, vmid, freed, text);
+	core_gc_ib1_dump(line, describe);
 }
 #endif
 static void core_line_network(const char *line) {
