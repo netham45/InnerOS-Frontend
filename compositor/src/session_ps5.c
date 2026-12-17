@@ -812,11 +812,36 @@ static bool core_gc_line_due(const char *line) {
 		stall_active = (int (*)(void))ps5wl_vulkan_symbol("ps5wl_radv_stall_active");
 	return core_line_interval(&last, stall_active != NULL && stall_active() ? 100000000 : 1000000000);
 }
+
+/* A latched GCVM fault (`gcvm=<status>@<vmid>:<page>`, the page in 4 KiB units) names a GPU address; RADV's buffer tables say what lived there:
+ * the live buffer holding it, or its live neighbours and the destroyed buffers around it (ps5wl_radv_describe_va). Once per distinct page. */
+static void core_gc_fault_describe(const char *line) {
+	static uint64_t last_page;
+	static int (*describe)(uint64_t, char *, size_t);
+	const char *at = strstr(line, " gcvm=");
+	unsigned status = 0, vmid = 0;
+	unsigned long long page = 0;
+	if (at == NULL || sscanf(at, " gcvm=%x@%x:%llx", &status, &vmid, &page) != 3 || status == 0 || page == 0 || page == last_page)
+		return;
+	last_page = page;
+	if (describe == NULL && ps5wl_vulkan_symbol != NULL)
+		describe = (int (*)(uint64_t, char *, size_t))ps5wl_vulkan_symbol("ps5wl_radv_describe_va");
+	if (describe == NULL) {
+		ps5log("pf core gc fault va=0x%llx status=0x%x vmid=%u: no ps5wl_radv_describe_va", page << 12, status, vmid);
+		return;
+	}
+	char text[2048];
+	const int freed = describe((uint64_t)page << 12, text, sizeof(text));
+	ps5log("pf core gc fault va=0x%llx status=0x%x vmid=%u freed_near=%d %s", page << 12, status, vmid, freed, text);
+}
 #endif
 static void core_line_network(const char *line) {
 #if PS5WL_PF
-	if (!strncmp(line, "pf core gc ", 11) && !core_gc_line_due(line))
-		return;
+	if (!strncmp(line, "pf core gc ", 11)) {
+		core_gc_fault_describe(line);
+		if (!core_gc_line_due(line))
+			return;
+	}
 	/* With the window-boundary poll installed it already forwarded the hb lines at the window boundaries; between them, and with the pf windows off,
 	 * nobody else does, so one a second still passes. */
 	if (atomic_load_explicit(&ps5wl_core_hb_direct, memory_order_relaxed) &&

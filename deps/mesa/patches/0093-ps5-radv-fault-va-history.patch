@@ -1,0 +1,76 @@
+radv/ps5: ps5wl_radv_describe_va, the buffer history of one GPU address. The compositor calls it with the GCVM fault address the
+core's GPU-register reader latches, so a protection fault names the live buffer holding it (or the live neighbours) and the destroyed
+buffers around it with their destruction, retirement and release points.
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -223,6 +223,59 @@
+    }
+    simple_mtx_unlock(&radv_ps5_bofree_lock);
+ }
++
++/* The memory history of one GPU address, for the core's GCVM fault address (the compositor calls it when `pf core gc` latches a fault): the live
++ * buffer holding it, else the nearest live buffers below and above it, and every destroyed buffer of the ring within 2 MiB of it, newest first,
++ * with its destruction, retirement and release points. Any thread; reads the tables like the stall dump does. Exported (vulkan_ps5.sym). */
++__attribute__((visibility("default"))) int ps5wl_radv_describe_va(uint64_t va, char *out, size_t size);
++int
++ps5wl_radv_describe_va(uint64_t va, char *out, size_t size)
++{
++   if (!out || !size)
++      return -1;
++   size_t used = 0;
++#define RADV_PS5_DESCRIBE(...)                                                                                     \
++   do {                                                                                                            \
++      const int n_ = used < size ? snprintf(out + used, size - used, __VA_ARGS__) : 0;                            \
++      if (n_ > 0)                                                                                                  \
++         used = used + (size_t)n_ < size ? used + (size_t)n_ : size - 1;                                           \
++   } while (0)
++   struct radv_ps5_va_info info;
++   if (radv_ps5_va_lookup(va, &info)) {
++      RADV_PS5_DESCRIBE("live bo=0x%" PRIx64 "+0x%" PRIx64 " off=0x%" PRIx64 " alloc_seq=%" PRIu64 " sparse=%u", info.start, info.bytes,
++                        va - info.start, info.alloc_seq, info.sparse ? 1u : 0u);
++   } else {
++      uint64_t below = 0, below_bytes = 0, above = UINT64_MAX, above_bytes = 0;
++      for (uint32_t slot = 0; slot < RADV_PS5_VA_SLOTS; slot++) {
++         const uint64_t start = __atomic_load_n(&radv_ps5_va_slots[slot].start, __ATOMIC_ACQUIRE);
++         if (start <= RADV_PS5_VA_TOMB)
++            continue;
++         const uint64_t bytes = __atomic_load_n(&radv_ps5_va_slots[slot].bytes, __ATOMIC_RELAXED);
++         if (start <= va && start > below) {
++            below = start;
++            below_bytes = bytes;
++         } else if (start > va && start < above) {
++            above = start;
++            above_bytes = bytes;
++         }
++      }
++      RADV_PS5_DESCRIBE("live=none below=0x%" PRIx64 "+0x%" PRIx64 "(end 0x%" PRIx64 ") above=0x%" PRIx64 "+0x%" PRIx64, below, below_bytes,
++                        below + below_bytes, above == UINT64_MAX ? 0 : above, above_bytes);
++   }
++   struct radv_ps5_bofree freed[8];
++   const uint64_t window = UINT64_C(2) << 20;
++   const unsigned n = radv_ps5_bofree_find(va > window ? va - window : 0, va + window, freed, 8);
++   const uint64_t now = os_time_get_nano();
++   for (unsigned i = 0; i < n; i++) {
++      const struct radv_ps5_bofree *f = &freed[i];
++      RADV_PS5_DESCRIBE(" | freed id=%" PRIu64 " bo=0x%" PRIx64 "+0x%" PRIx64 " holds=%u alloc_seq=%" PRIu64 " destroyed_ms_ago=%" PRIu64
++                        " at_sub/cmp=%" PRIu64 "/%" PRIu64 " retire_seq=%" PRIu64 " released_cmp=%" PRIu64 " flags=0x%x",
++                        f->id, f->va, f->bytes, va - f->va < f->bytes ? 1u : 0u, f->alloc_seq, (now - f->destroy_ns) / 1000000,
++                        f->destroy_submitted, f->destroy_completed, f->retire_seq, f->release_completed, f->flags);
++   }
++#undef RADV_PS5_DESCRIBE
++   return (int)n;
++}
+ #endif
+ 
+ static VkResult
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -28,6 +28,7 @@
+ 		ps5wl_radv_shared_map_release;
+ 		ps5wl_radv_shared_map_charge;
+ 		ps5wl_radv_stall_active;
++		ps5wl_radv_describe_va;
+ 		radv_ps5_cache_profile;
+ 	local:
+ 		*;
