@@ -1,0 +1,392 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: freed device-memory VA is never left unmapped; a shared dummy direct-memory block backs it until a placement reuses the granule
+
+Native SotTR (Linux build, through Venus) frees about 75 GPU-only BOs while the GPU is idle; RADV unmaps them at once
+(radv_ps5_queue_defer_bo with retire_seq <= completed). The next submission (107076) still issues a shader scalar read
+(SQC data, read) into one of those ranges, at offset 0xFF000 of a 2 MiB granule (VA 0x40f80ff000; earlier 0x40f58ff000).
+On Linux amdgpu a stale read of an unmapped VA is dropped or reads the dummy page and the game never notices; on the PS5
+the GCVM protection fault stalls the GPU forever.
+
+A range of the device-memory region (0x4000000000, 256 GiB, 2 MiB granules) that is released is now mapped again, MAP_FIXED,
+granule by granule, to one process-wide 2 MiB direct-memory block (type 12, zeroed and flushed, allocated on the first
+release; GPU and CPU read/write, so a stale write lands too and does not fault). It is a block of its own, not the sparse
+residency zero block of radv_ps5_prt.c (GPU read-only, and its zeros must stay zero). The same physical block is mapped at
+many addresses, as ps5_prt_bind_zero already does for every unbound page of every sparse buffer.
+
+Hooks: radv_ps5_memory_free (direct, scattered and balloon-less paths), the last put of a shared (shm) mapping
+(radv_ps5_shm_put), radv_ps5_balloon_retire. A per-granule bit says "backed by the dummy block". The placements that take
+granules later replace the mapping: radv_ps5_memory_alloc_bo and radv_ps5_memory_alloc_replayable map with
+PS5_KERNEL_MAP_FIXED when every granule is backed (a plain address hint is refused where something is mapped), the shm
+placement mmaps MAP_FIXED, the scattered path already reserves its range FIXED, and a sparse range taken from the shared
+region first gets its aperture back (ps5_prt_release). A partly backed range is unmapped and placed as before. If the
+dummy mapping fails it is logged once, counted, the range stays unmapped as it was, and nothing else changes. The stall
+dump prints "stall dummy maps= live=MiB failures=". Not touched: radv_ps5_memory_unmap_at (the CPU's placed second
+mapping, never a GPU address), the window's replay arena (released to a reservation, not unmapped), the kernel-placed
+32-bit window (no granule bookkeeping; a dummy there would never be replaced and would eat the window).
+
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -159,6 +159,14 @@
+    simple_mtx_unlock(&g->lock);
+ }
+ 
++/* A device-memory region range RADV releases must not be left unmapped: the GPU can still issue a stale read into it (SotTR: a scalar read at
++ * the offset 0xFF000 of a freed granule, the submission after the free), which on the console is a GCVM protection fault that stalls the GPU for
++ * good. A released range is backed by one shared dummy direct-memory block until a placement takes the granule again. The console
++ * implementation is below, the host model keeps its mappings as they were. */
++static bool radv_ps5_dummy_prepare(uint32_t first, uint32_t count);
++static void radv_ps5_dummy_settle(uint32_t first, uint32_t count, bool over_dummy, bool mapped);
++static void radv_ps5_va_release(uint32_t first, uint32_t count);
++
+ #if defined(__PROSPERO__)
+ /* The ordinary BO bitmap also owns the PRT/ordinary overlap; taking a
+  * bounded run prevents the two GPU address classes from colliding. */
+@@ -383,17 +391,21 @@
+       return false;
+    }
+    void *const at = (void *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+-   void *const mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++   /* Granules still backed by the dummy block are replaced, not mapped into: a plain address hint is refused where something is mapped. */
++   const bool over_dummy = radv_ps5_dummy_prepare(granule, granules);
++   void *const mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | (over_dummy ? MAP_FIXED : 0), fd, 0);
+    if (mapped != at) {
+       if (mapped != MAP_FAILED)
+          munmap(mapped, bytes);
++      radv_ps5_dummy_settle(granule, granules, over_dummy, false);
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       radv_ps5_memory_fail("shared memory of %" PRIu64 " bytes not mapped at %p (errno %d)", bytes, at, errno);
+       return false;
+    }
++   radv_ps5_dummy_settle(granule, granules, over_dummy, true);
+    if (!radv_ps5_memory_grant_gpu(at, bytes)) {
+       munmap(at, bytes);
+-      radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++      radv_ps5_va_release(granule, granules);
+       radv_ps5_memory_fail("GPU access to shared memory of %" PRIu64 " bytes refused", bytes);
+       return false;
+    }
+@@ -495,7 +507,7 @@
+    if (map->next)
+       map->next->link = map->link;
+    if (munmap(map->memory.cpu, map->memory.bytes) == 0)
+-      radv_ps5_granules_give(&radv_ps5_region, map->memory.granule, map->memory.granules);
++      radv_ps5_va_release(map->memory.granule, map->memory.granules);
+    else
+       fprintf(stderr, "radv/ps5: shared memory unmap failed: %s\n", strerror(errno));
+    close(map->memory.shm_fd);
+@@ -635,7 +647,7 @@
+    free(memory->balloon);
+    memory->balloon = NULL;
+    /* All mappings are gone and every epoch was accepted by the core. */
+-   radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
++   radv_ps5_va_release(memory->granule, memory->granules);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+    return true;
+ }
+@@ -1014,6 +1026,175 @@
+    return physical;
+ }
+ 
++/* ------------------------------------------------- freed device-memory VA */
++
++/* The one block behind every freed range: 2 MiB of direct memory, type 12, zeroed, as the sparse residency zero block is (radv_ps5_prt.c,
++ * PRT_ZERO_BYTES), but mapped for the GPU read and write: a stale write must land too, and the sparse block is shared with the null-PRT
++ * reads that expect zeros. The same physical block is mapped at many addresses, as ps5_prt_bind_zero maps its block at every unbound page of
++ * every sparse buffer (radv_ps5_prt.c, ps5_prt_bind_zero). Whole 2 MiB granules are backed, because the allocator hands out whole granules. */
++#define RADV_PS5_REGION_GRANULES ((uint32_t)(RADV_PS5_REGION_BYTES / RADV_PS5_LARGE_BYTES))
++
++/* One bit per region granule: backed by the dummy block now. Set by radv_ps5_va_backfill, cleared when a placement replaces the mapping. */
++static uint64_t radv_ps5_dummy_bits[RADV_PS5_REGION_GRANULES / 64];
++static int64_t radv_ps5_dummy_physical = -1;
++static simple_mtx_t radv_ps5_dummy_lock = SIMPLE_MTX_INITIALIZER;
++/* Backings made, bytes backed now, and backings that failed (the range stayed unmapped). */
++static uint64_t radv_ps5_dummy_maps, radv_ps5_dummy_live, radv_ps5_dummy_failures;
++
++void
++radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures)
++{
++   *maps = p_atomic_read(&radv_ps5_dummy_maps);
++   *live_bytes = p_atomic_read(&radv_ps5_dummy_live);
++   *failures = p_atomic_read(&radv_ps5_dummy_failures);
++}
++
++static bool
++radv_ps5_dummy_in_region(uint32_t first, uint32_t count)
++{
++   return count && first < RADV_PS5_REGION_GRANULES && count <= RADV_PS5_REGION_GRANULES - first;
++}
++
++static bool
++radv_ps5_dummy_test(uint32_t granule)
++{
++   return (__atomic_load_n(&radv_ps5_dummy_bits[granule / 64], __ATOMIC_RELAXED) & (UINT64_C(1) << (granule % 64))) != 0;
++}
++
++static void
++radv_ps5_dummy_clear(uint32_t first, uint32_t count)
++{
++   if (!radv_ps5_dummy_in_region(first, count))
++      return;
++   for (uint32_t i = first; i < first + count; i++) {
++      const uint64_t bit = UINT64_C(1) << (i % 64);
++      if (__atomic_fetch_and(&radv_ps5_dummy_bits[i / 64], ~bit, __ATOMIC_RELAXED) & bit)
++         p_atomic_add(&radv_ps5_dummy_live, -(int64_t)RADV_PS5_LARGE_BYTES);
++   }
++}
++
++static bool
++radv_ps5_dummy_any(uint32_t first, uint32_t count)
++{
++   if (!radv_ps5_dummy_in_region(first, count))
++      return false;
++   for (uint32_t i = first; i < first + count; i++) {
++      if (radv_ps5_dummy_test(i))
++         return true;
++   }
++   return false;
++}
++
++/* The block's physical address, allocated, zeroed and flushed on the first call (at va, a range the caller owns); -1 if it cannot be had. */
++static int64_t
++radv_ps5_dummy_block(uint64_t va)
++{
++   simple_mtx_lock(&radv_ps5_dummy_lock);
++   if (radv_ps5_dummy_physical < 0) {
++      int64_t physical = -1;
++      if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), RADV_PS5_LARGE_BYTES, RADV_PS5_LARGE_BYTES,
++                                        RADV_PS5_DIRECT_TYPE, &physical) == 0) {
++         void *const cpu = (void *)(uintptr_t)va;
++         if (radv_ps5_map_direct_piece(cpu, 0, RADV_PS5_LARGE_BYTES, physical, RADV_PS5_PROTECTION)) {
++            memset(cpu, 0, RADV_PS5_LARGE_BYTES);
++            radv_ps5_cpu_flush(cpu, RADV_PS5_LARGE_BYTES);
++            radv_ps5_dummy_physical = physical;
++         } else {
++            sceKernelReleaseDirectMemory(physical, RADV_PS5_LARGE_BYTES);
++         }
++      }
++   }
++   const int64_t physical = radv_ps5_dummy_physical;
++   simple_mtx_unlock(&radv_ps5_dummy_lock);
++   return physical;
++}
++
++/* Maps the dummy block over the whole granules first to first+count-1, replacing whatever they hold. On failure the range is left unmapped, which
++ * is what a release did before, and the failure is logged once. */
++static void
++radv_ps5_va_backfill(uint32_t first, uint32_t count)
++{
++   if (!radv_ps5_dummy_in_region(first, count))
++      return;
++   const uint64_t started = os_time_get_nano();
++   const uint64_t va = RADV_PS5_REGION_BASE + (uint64_t)first * RADV_PS5_LARGE_BYTES;
++   const uint64_t bytes = (uint64_t)count * RADV_PS5_LARGE_BYTES;
++   const int64_t physical = radv_ps5_dummy_block(va);
++   bool ok = physical >= 0;
++   for (uint32_t i = 0; ok && i < count; i++)
++      ok = radv_ps5_map_direct_piece((void *)(uintptr_t)va, (uint64_t)i * RADV_PS5_LARGE_BYTES, RADV_PS5_LARGE_BYTES, physical,
++                                     RADV_PS5_PROTECTION);
++   if (ok) {
++      for (uint32_t i = first; i < first + count; i++) {
++         const uint64_t bit = UINT64_C(1) << (i % 64);
++         if (!(__atomic_fetch_or(&radv_ps5_dummy_bits[i / 64], bit, __ATOMIC_RELAXED) & bit))
++            p_atomic_add(&radv_ps5_dummy_live, (int64_t)RADV_PS5_LARGE_BYTES);
++      }
++      p_atomic_inc(&radv_ps5_dummy_maps);
++   } else {
++      static bool logged;
++      if (!__atomic_exchange_n(&logged, true, __ATOMIC_RELAXED))
++         fprintf(stderr, "radv/ps5: the dummy block could not back the freed range 0x%016" PRIx64 "+0x%" PRIx64
++                         " (physical %" PRId64 "); freed ranges stay unmapped\n", va, bytes, physical);
++      p_atomic_inc(&radv_ps5_dummy_failures);
++      sceKernelMunmap((void *)(uintptr_t)va, bytes);
++      radv_ps5_dummy_clear(first, count);
++   }
++   radv_ps5_slow_call("dummy", bytes, started);
++}
++
++/* Unmaps the dummy-backed granules of a range (the ones a plain placement would find occupied). */
++static void
++radv_ps5_dummy_drop(uint32_t first, uint32_t count)
++{
++   for (uint32_t i = first; i < first + count; i++) {
++      if (radv_ps5_dummy_test(i)) {
++         sceKernelMunmap((void *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)i * RADV_PS5_LARGE_BYTES), RADV_PS5_LARGE_BYTES);
++         radv_ps5_dummy_clear(i, 1);
++      }
++   }
++}
++
++/* Before a placement at granules first..first+count-1 (just taken from the allocator): true when every one is dummy-backed, so the placement
++ * must replace the mapping (a fixed mapping; the kernel refuses an address hint where something is mapped). A partly backed range has its backed
++ * granules unmapped and is placed as before. */
++static bool
++radv_ps5_dummy_prepare(uint32_t first, uint32_t count)
++{
++   if (!radv_ps5_dummy_in_region(first, count))
++      return false;
++   uint32_t backed = 0;
++   for (uint32_t i = first; i < first + count; i++)
++      backed += radv_ps5_dummy_test(i);
++   if (backed == count)
++      return true;
++   if (backed)
++      radv_ps5_dummy_drop(first, count);
++   return false;
++}
++
++/* After the placement prepare() announced: the new mapping replaced the dummy (mapped), or the replacing map failed and the range is backed
++ * again. */
++static void
++radv_ps5_dummy_settle(uint32_t first, uint32_t count, bool over_dummy, bool mapped)
++{
++   if (!over_dummy)
++      return;
++   if (mapped)
++      radv_ps5_dummy_clear(first, count);
++   else
++      radv_ps5_va_backfill(first, count);
++}
++
++/* The release of device-memory region granules whose mapping has just been removed: the dummy block takes the address space, then the
++ * allocator may hand it out. */
++static void
++radv_ps5_va_release(uint32_t first, uint32_t count)
++{
++   radv_ps5_va_backfill(first, count);
++   radv_ps5_granules_give(&radv_ps5_region, first, count);
++}
++
+ /* Only tried when the normal physical allocation failed. The 2 MiB
+  * granule determines VA placement, not the minimum useful BO size. */
+ static bool
+@@ -1032,6 +1213,7 @@
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       return false;
+    }
++   radv_ps5_dummy_clear(granule, granules);
+ 
+    struct radv_ps5_direct_piece pieces[RADV_PS5_MAX_DIRECT_PIECES];
+    unsigned count;
+@@ -1048,7 +1230,7 @@
+    }
+    sceKernelMunmap(va, bytes);
+    radv_ps5_release_pieces(pieces, count);
+-   radv_ps5_granules_give(&radv_ps5_region, granule, granules);
++   radv_ps5_va_release(granule, granules);
+    return false;
+ }
+ 
+@@ -1102,9 +1284,12 @@
+    }
+ 
+    void *address = hint;
++   const bool over_dummy = hint != NULL && radv_ps5_dummy_prepare(granule, granules);
+    const uint64_t map_started = os_time_get_nano();
+-   int32_t result = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, 0, physical, alignment);
++   int32_t result = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, over_dummy ? PS5_KERNEL_MAP_FIXED : 0, physical,
++                                             alignment);
+    radv_ps5_slow_call("map", bytes, map_started);
++   radv_ps5_dummy_settle(granule, granules, over_dummy, result == 0 && address == hint);
+    if (result != 0 && hint != NULL) {
+       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
+       granules = 0;
+@@ -1272,7 +1457,10 @@
+     * anything else it chose is given back. */
+    void *const hint = (void *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+    void *address = hint;
+-   const int32_t result = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, 0, physical, alignment);
++   const bool over_dummy = radv_ps5_dummy_prepare(granule, granules);
++   const int32_t result = sceKernelMapDirectMemory(&address, bytes, RADV_PS5_PROTECTION, over_dummy ? PS5_KERNEL_MAP_FIXED : 0, physical,
++                                                   alignment);
++   radv_ps5_dummy_settle(granule, granules, over_dummy, result == 0 && address == hint);
+    if (result != 0 || address != hint) {
+       if (result == 0 && address != NULL)
+          sceKernelMunmap(address, bytes);
+@@ -1366,6 +1554,14 @@
+    }
+    uint8_t *const va = (uint8_t *)(uintptr_t)(allocator->base + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
+    const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
++   if (allocator == &radv_ps5_region && radv_ps5_dummy_any(granule, granules)) {
++      /* An ordinary buffer was freed here and left the dummy block behind; the aperture's nonresident PTEs come back first. */
++      if (!ps5_prt_release(va, span)) {
++         radv_ps5_granules_give(allocator, granule, granules);
++         return false;
++      }
++      radv_ps5_dummy_clear(granule, granules);
++   }
+    /* The reserved aperture already contains nonresident hardware PTEs. */
+    *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule,
+                                     .granules = granules, .prt_external = !radv_ps5_prt_shared};
+@@ -1426,13 +1622,14 @@
+    if (unmapped != 0)
+       fprintf(stderr, "radv/ps5: sceKernelMunmap(%p, %" PRIu64 ") failed: 0x%08x\n", (void *)memory->cpu,
+               memory->bytes, (unsigned)unmapped);
+-   radv_ps5_granules_give(&radv_ps5_region, memory->granule, memory->granules);
+    if (memory->piece_count) {
+       radv_ps5_release_pieces(memory->pieces, memory->piece_count);
+       free(memory->pieces);
+    } else if (memory->physical >= 0) {
+       sceKernelReleaseDirectMemory(memory->physical, memory->bytes);
+    }
++   /* After the physical memory is back in the pool (the dummy block may need its 2 MiB), before the granules are. */
++   radv_ps5_va_release(memory->granule, memory->granules);
+    radv_ps5_slow_call("free", memory->bytes, free_started);
+    *memory = (struct radv_ps5_memory){.physical = -1};
+ }
+@@ -1791,6 +1988,32 @@
+    (void)started_ns;
+ }
+ 
++/* The host model's mappings are the host's own: a released range is simply unmapped. */
++static bool
++radv_ps5_dummy_prepare(UNUSED uint32_t first, UNUSED uint32_t count)
++{
++   return false;
++}
++
++static void
++radv_ps5_dummy_settle(UNUSED uint32_t first, UNUSED uint32_t count, UNUSED bool over_dummy, UNUSED bool mapped)
++{
++}
++
++static void
++radv_ps5_va_release(uint32_t first, uint32_t count)
++{
++   radv_ps5_granules_give(&radv_ps5_region, first, count);
++}
++
++void
++radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures)
++{
++   *maps = 0;
++   *live_bytes = 0;
++   *failures = 0;
++}
++
+ /* The window is reserved at the console's address, so 32-bit pointers carry
+  * the same high word on both; buffers outside it are ordinary mappings. */
+ static struct radv_ps5_granules radv_ps5_window;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -82,6 +82,8 @@
+  * (ps5log when the host provides it, else stderr), with the sizes, so a stall of the whole process (these calls hold the kernel's map
+  * lock) can be tied to the allocation that caused it. */
+ void radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns);
++/* The freed device-memory VA backed by the shared dummy block (radv_ps5_platform.c): backings made, bytes backed now, backings that failed. */
++void radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures);
+ 
+ /* Why this thread's last radv_ps5_memory_alloc failed, or "" (console only). */
+ const char *radv_ps5_memory_error(void);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -200,6 +200,10 @@
+       radv_ps5_stall_emit(&env, "radv/ps5: stall bofree destroyed=%" PRIu64 " ring_oldest_ms=%" PRIu64 " deferred=%u/%" PRIu64 "MiB", freed_total,
+                           freed_oldest_ns / UINT64_C(1000000), __atomic_load_n(&queue->deferred_count, __ATOMIC_RELAXED),
+                           __atomic_load_n(&queue->deferred_bytes, __ATOMIC_RELAXED) >> 20);
++      uint64_t dummy_maps, dummy_bytes, dummy_failures;
++      radv_ps5_dummy_stats(&dummy_maps, &dummy_bytes, &dummy_failures);
++      radv_ps5_stall_emit(&env, "radv/ps5: stall dummy maps=%" PRIu64 " live=%" PRIu64 "MiB failures=%" PRIu64, dummy_maps, dummy_bytes >> 20,
++                          dummy_failures);
+    }
+    /* The queue at this moment: the completion marker, then the ring position of the stuck words and the tessellation ring AGC holds (a change of it waits
+     * for the GPU to idle). tsc is the clock of the core's `pf core gc` lines (1.596 GHz), to line the two up. */
