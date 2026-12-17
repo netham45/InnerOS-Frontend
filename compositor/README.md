@@ -681,17 +681,7 @@ validation timeout; releasing VideoOut` and `compositor clean shutdown`.
    one ordinary, one error, and two fatal lines per second; UE crash text is
    followed and up to eight binary crash artifacts are reported by pathname,
    not dumped into the text console. Nothing is written to the guest.
-   For an explicitly requested Bazzite service diagnosis, set
-   `PS5WL_FAILED_UNIT_DIAG=1` in the compositor's native launch environment.
-   At the 117th post-BOOT poll the attached compositor spawns one fixed,
-   read-only `systemctl show`/`journalctl -b -u` report for the eight known
-   failed units, a bounded boot-entry listing, and network device state,
-   pacing each unit by one second to preserve the console log.
-   `/usr/bin/timeout` caps the guest process at 30 seconds;
-   `WAIT` is polled without blocking the compositor worker, and output uses the existing
-   console ring. The default is off, and neither this option nor the report
-   modifies the guest or its disk.
-   For PS5 quartet diagnostics it also spawns a read-only `/bin/sh -c` that
+   For PS5 quartet diagnostics the compositor spawns a read-only `/bin/sh -c` that
    runs `/usr/bin/cat /proc/lkl_quartet 2>&1`, prints `quartet-cat status=N`,
    and exits with that status, once after the journal reports Xorg's death
    (the Apport executable line, matched across console reads), and once

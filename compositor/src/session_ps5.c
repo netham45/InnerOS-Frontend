@@ -234,8 +234,6 @@ static unsigned guest_log_polls;
 static unsigned gpu_stats_polls;
 static int guest_output_active;
 static int net_probe_pid;
-static int failed_units_diag_pid;
-static bool failed_units_diag_enabled;
 #if PS5WL_PROFILE
 static int trace_pid;
 static bool profile_guest;
@@ -400,74 +398,6 @@ static void guest_snapshot(const char *kind, const char *phase, const char *path
 	if (!complete)
 		wlr_log(WLR_ERROR, "guest-process: %s snapshot %s not complete before shutdown", kind, phase);
 	guest_process_drain();
-}
-
-/* An explicitly requested, one-shot guest service report. The command and
- * unit names are fixed here, not accepted from the host or from guest input.
- * timeout bounds the process, while WNOHANG keeps the compositor worker free. */
-static void failed_units_diag_start(void) {
-	static const char argv[] = "/usr/bin/timeout\0" "30s\0/bin/sh\0-c\0"
-		"for unit in cardwired.service rpm-ostreed.service "
-		"rpm-ostree-fix-shadow-mode.service bazzite-hardware-setup.service "
-		"bootloader-update.service lm_sensors.service "
-		"greenboot-healthcheck.service NetworkManager-wait-online.service; do "
-		"printf 'guest-unit %s\\n' \"$unit\"; "
-		"/usr/bin/systemctl show \"$unit\" --no-pager "
-		"-p Id -p Result -p ExecMainStatus; "
-		"/usr/bin/journalctl -b -u \"$unit\" -n 6 --no-pager "
-		"-o short-monotonic; /usr/bin/sleep 1; done; "
-		"printf 'guest-boot-loader\\n'; "
-		"/usr/bin/ls -ld /boot /sysroot/boot /boot/loader "
-		"/boot/loader/entries /boot/loader.0/entries "
-		"/boot/loader.1/entries /boot/ostree 2>&1; "
-		"/usr/bin/find /boot/loader/entries /boot/loader.0/entries "
-		"/boot/loader.1/entries -maxdepth 1 -type f -name '*.conf' "
-		"-print 2>&1 | /usr/bin/head -n 16; "
-		"printf 'guest-network-devices\\n'; "
-		"nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device status "
-		"2>&1 | /usr/bin/head -n 12; "
-		"ip -br addr 2>&1 | /usr/bin/head -n 12; "
-		"printf 'guest-network-connection\\n'; "
-		"nmcli -t -f ipv4.method,ipv4.may-fail,ipv6.method,ipv6.may-fail "
-		"connection show 'Wired connection 1' 2>&1 | /usr/bin/head -n 12; "
-		"for sample in 1 2; do "
-		"printf 'guest-network-sample %s\\n' \"$sample\"; "
-		"nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,"
-		"IP4.GATEWAY,IP6.ADDRESS device show eth0 "
-		"2>&1 | /usr/bin/head -n 20; "
-		"ip -4 -br addr show dev eth0 2>&1 | /usr/bin/head -n 4; "
-		"ip -4 route show dev eth0 2>&1 | /usr/bin/head -n 8; "
-		"if [ \"$sample\" -eq 1 ]; then /usr/bin/sleep 8; fi; "
-		"done\0";
-	struct lkl_ctl_spawn_args a = {
-		.size = sizeof(a), .flags = LKL_SPAWN_F_CONSOLE,
-		.path = "/usr/bin/timeout", .argv_buf = argv,
-		.argv_len = sizeof(argv) - 1, .argc = 5,
-	};
-	int rc = ps5wl_core_ctl(LKL_CTL_SPAWN, &a);
-	if (rc || a.out_linux_errno || a.out_pid <= 0) {
-		wlr_log(WLR_ERROR, "guest-process: failed-unit diagnostic spawn ctl=%d linux_errno=%d pid=%d",
-			rc, a.out_linux_errno, a.out_pid);
-		return;
-	}
-	failed_units_diag_pid = a.out_pid;
-	guest_output_active = 1;
-	wlr_log(WLR_INFO, "guest-process: failed-unit diagnostic started pid=%d", failed_units_diag_pid);
-}
-
-static void failed_units_diag_reap(void) {
-	if (failed_units_diag_pid <= 0)
-		return;
-	struct lkl_ctl_wait_args w = {
-		.size = sizeof(w), .pid = failed_units_diag_pid, .options = 1,
-	};
-	int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
-	if (rc || w.out_linux_errno || w.out_pid == failed_units_diag_pid) {
-		wlr_log(rc == 0 && !w.out_linux_errno && w.out_status == 0 ? WLR_INFO : WLR_ERROR,
-			"guest-process: failed-unit diagnostic done ctl=%d linux_errno=%d pid=%d status=%d",
-			rc, w.out_linux_errno, w.out_pid, w.out_status);
-		failed_units_diag_pid = 0;
-	}
 }
 
 static void quartet_snapshot(const char *phase) {
@@ -1798,8 +1728,6 @@ void ps5wl_session_log_poll(void) {
 			quartet_snapshot("login-plus-60s");
 		}
 	}
-	if (guest_log_polls == 117 && failed_units_diag_enabled)
-		failed_units_diag_start();
 	if (guest_log_polls == 30) {
 		/* Capture small proc reports before the followers start replaying
 		 * logs into the same destructive stdout console ring. */
@@ -1884,7 +1812,6 @@ void ps5wl_session_log_poll(void) {
 		guest_net_probe_start();
 	}
 	guest_process_drain();
-	failed_units_diag_reap();
 	if (net_probe_pid > 0) {
 		struct lkl_ctl_wait_args w = {
 			.size = sizeof(w), .pid = net_probe_pid, .options = 1,
@@ -2681,9 +2608,6 @@ static int ps5_attach(void *ctx) {
 	guest_log_polls = 0;
 	gpu_stats_polls = 0;
 	net_probe_pid = 0;
-	failed_units_diag_pid = 0;
-	const char *failed_units_diag = getenv("PS5WL_FAILED_UNIT_DIAG");
-	failed_units_diag_enabled = failed_units_diag && !strcmp(failed_units_diag, "1");
 	sampler_pid = 0;
 #if PS5WL_PROFILE
 	profile_polls = 0;
