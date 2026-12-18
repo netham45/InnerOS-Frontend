@@ -1,0 +1,404 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: a buffer the direct pool cannot place spills to flexible memory (amdgpu's VRAM -> GTT), and the memory budget counts every buffer of the device (SotTR crashed to the desktop at +60 s)
+
+Shadow of the Tomb Raider (native Linux, Venus) aborted at about +60 s of the benchmark in both captured sessions of 2026-12-18 (08:58 and
+09:25): the guest dies in vn_ring_submit ("vn_ring_submit abort on fatal", libvulkan_virtio.so +0x9959e/+0x996bd/+0x45ac4) because the host
+ring went fatal. In both host logs, in the same millisecond the ring stops (ctx=16):
+
+  radv/ps5: direct alloc bytes=622592 align=65536 largest=589824 rc=0x80020023 scatter=0 scattered_pieces=0
+  MESA: error: radv/ps5: BO allocation failed: size=607232 align=32 domain=4 flags=1c0 priority=30: sceKernelAllocateDirectMemory(622592 bytes)
+  failed: 0x80020023 (pool 12280922112 bytes)
+
+The failing buffer is a descriptor pool's, from the code: domain 4 is RADEON_DOMAIN_VRAM, flags 0x1c0 are NO_INTERPROCESS_SHARING | READ_ONLY |
+32BIT, priority 30 is RADV_BO_PRIORITY_DESCRIPTOR, alignment 32, and radv_create_descriptor_pool (radv_descriptor_pool.c) is the one place that
+asks for exactly that (the other RADV_BO_PRIORITY_DESCRIPTOR users differ: radv_queue.c's descriptor BO is 304 bytes with CPU_ACCESS and
+4096 alignment, radv_dgc.c's has no 32BIT flag and 8 alignment). 607232 bytes is its bo_size.
+
+Why that kills the ring (the same in the stock renderer; only the cause differs from Linux): vn_CreateDescriptorPool in the guest is
+asynchronous (the guest sees VK_SUCCESS and keeps the pool's id), vkr_dispatch_vkCreateDescriptorPool -> vkr_descriptor_pool_create_and_add
+(generated from vkr_device_object.py's SIMPLE_OBJECT_CREATE_AND_ADD_TEMPL) returns NULL without registering anything when the native
+vkCreateDescriptorPool fails, and the next command that names the id (vkAllocateDescriptorSets, vkResetDescriptorPool, ...) goes through
+vkr_cs_decoder_lookup(), whose "object %" PRIu64 " has type %d, not %d" branch calls vkr_cs_decoder_set_fatal(). The ring stops, the guest
+sets VK_RING_STATUS_FATAL and aborts on its next submit. A real Venus host on amdgpu never reaches this: its VRAM allocation of a
+descriptor pool does not fail, because the kernel places the buffer in GTT when VRAM is full (and evicts).
+
+Why the direct pool was empty: it is 12.28 GB, 5120 MiB of it the guest's RAM, and the compositor's devices (~1.1 GB), the Venus blobs
+(~370 MB), the scanout aliases and the page tables come out of the same pool as the title's device, whose budget SotTR respects: it grew from
+1.2 GB to 5.0 GB at the stage change and stopped with 71 MB free (largest block 48 MB). Thirty seconds later the driver's own small
+allocations had taken the pool to 24 MB free in pieces of less than 600 KiB, and the next 593 KiB buffer failed. A reserve in the budget
+(an earlier 0103 held 768 MiB back) only moves the point at which this happens, and costs every title the memory.
+
+What amdgpu does, and what this does:
+
+1. Spill (radv_ps5_platform.c). When the direct pool cannot place a buffer (the scatter and balloon fallbacks already tried), and the buffer
+   is at most 16 MiB, it is placed on a shared-memory object, flexible memory the GPU reaches the way it reaches any exportable buffer
+   (radv_ps5_memory_alloc_shared: mapped in the device-memory region, GPU access granted): VRAM -> GTT. A 32-bit window buffer (the
+   descriptor pool) goes to the window arena (the range the port places 32-bit window buffers in itself) over a shared-memory object:
+   mmap MAP_FIXED over the reserved range, GPU access granted, and on free unmapped and reserved again. Flexible memory is about 1 GiB
+   and shared with the Venus linear aliases (which keep a 64 MiB floor of it), so the spill leaves at least 128 MiB of it free and holds at
+   most 256 MiB at a time; past that, or when the placement fails, the allocation fails as before. The log line of a failed direct
+   allocation now says "spilled=<0|1> window32=<0|1>" and the live and total spill. The buffer's initial_domain becomes GTT (what
+   RADV and RMV read as its placement), and its bytes are counted as GTT.
+
+2. Budget (radv_ps5_winsys.h, radv_device.c, radv_device_memory.[ch]). pdev->ps5_heap_usage counted only the application's
+   vkAllocateMemory sizes; the driver's own buffers (descriptor pools, uploads, command-buffer chunks, rings, shaders) reduced the headroom
+   but not the usage. The winsys now adds every buffer it creates and takes it back when it is freed (radv_ps5_account_bo, the same bytes
+   as allocated_vram/allocated_gtt, in the domain it is placed in) to the physical device's heap counters, as RADV's amdgpu budget counts
+   all of a process's buffers; radv_ps5_winsys_set_heap_usage hands the device's winsys the counters when the device is created, and the
+   per-allocation accounting of radv_device_memory.c goes.
+
+Console only, untested on the console: the spill needs mmap MAP_FIXED over the arena reservation (any failure leaves the allocation failing
+as before) and GPU access to a shared-memory mapping at an arena address in the window. The non-window path is the exportable-buffer path
+that Venus host-visible memory already runs.
+
+Host check: Mesa 26.2.0 + the recipe + every patch applies; the touched files compile with the host-model flags, and radv_ps5_platform.c
+also with __PROSPERO__ (the console blocks), where only the existing SHM_ANON use fails (a FreeBSD macro).
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -61,6 +61,9 @@
+    bool shared;
+    int shm_fd;
+    struct radv_ps5_shm_map *shm_map; /* owns the shared VA and descriptor ref */
++   /* Flexible-memory spill (radv_ps5_memory_alloc_spill): the direct pool could not place the buffer, so a shared-memory object backs it
++    * (shared: its mapping is the shared one above; window_replay: a window arena range over the object shm_fd). */
++   bool spilled;
+    /* GET pins, not new direct allocations; released only by deferred BO reap. */
+    struct ps5_balloon_group *balloon;
+    uint32_t balloon_count;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1312,6 +1312,105 @@
+ static bool radv_ps5_memory_alloc_window_replay(uint64_t bytes, uint64_t alignment, uint64_t replay_va,
+                                                 struct radv_ps5_memory *out);
+ 
++/* --------------------------------------------------------- flexible spill */
++
++/* amdgpu never fails a driver buffer because VRAM is full: the kernel places it in GTT, system memory the GPU reads through its page
++ * tables (a descriptor pool, an upload buffer, a command buffer chunk, a ring). The console has one GPU-visible pool, direct memory,
++ * shared by the guest's RAM, the compositor's devices and every title buffer, and a title that has taken its budget leaves it with
++ * nothing: a 593 KiB descriptor-pool buffer failed (0x80020023) with 24 MiB free in pieces under 600 KiB, which the Venus renderer's
++ * decoder turns into a fatal ring (the guest's vkCreateDescriptorPool is asynchronous and the pool's id is then looked up and missing).
++ * The GPU also reaches flexible memory: an exportable buffer is a shared-memory object mapped with GPU access
++ * (radv_ps5_memory_alloc_shared). A buffer the direct pool cannot place, and which is small, goes there, like VRAM -> GTT.
++ * Flexible memory is small (about 1 GiB, and the Venus linear aliases keep a 64 MiB floor of it), so the spill is bounded: per buffer,
++ * in total, and by a floor of flexible memory it leaves free. */
++extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
++#define RADV_PS5_SPILL_MAX_BYTES (UINT64_C(16) << 20)
++#define RADV_PS5_SPILL_MAX_LIVE (UINT64_C(256) << 20)
++#define RADV_PS5_SPILL_FLEX_FLOOR (UINT64_C(128) << 20)
++static uint64_t radv_ps5_spill_live, radv_ps5_spill_total;
++
++static bool
++radv_ps5_window_rereserve(void *at, uint64_t bytes)
++{
++   void *again = at;
++   if (sceKernelReserveVirtualRange(&again, bytes, PS5_KERNEL_MAP_FIXED, RADV_PS5_PAGE_BYTES) == 0 && again == at)
++      return true;
++   fprintf(stderr, "radv/ps5: the window's replay range at %p could not be reserved again\n", at);
++   return false;
++}
++
++/* A 32-bit window buffer (a descriptor pool) on a shared-memory object, in the window's arena, which the port places itself. */
++static bool
++radv_ps5_memory_spill_window(uint64_t bytes, uint64_t alignment, struct radv_ps5_memory *out)
++{
++   if (!radv_ps5_window_replay_ready)
++      return false;
++   alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_WINDOW_ARENA_GRANULE));
++   const uint32_t granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_WINDOW_ARENA_GRANULE);
++   const uint32_t granule = radv_ps5_granules_take_top(&radv_ps5_window_replay, granules,
++                                                       (uint32_t)(alignment / RADV_PS5_WINDOW_ARENA_GRANULE));
++   if (granule == UINT32_MAX)
++      return false;
++   const uint64_t span = (uint64_t)granules * RADV_PS5_WINDOW_ARENA_GRANULE;
++   uint8_t *const at = (uint8_t *)(uintptr_t)(RADV_PS5_WINDOW_REPLAY_BASE + (uint64_t)granule * RADV_PS5_WINDOW_ARENA_GRANULE);
++   const int fd = radv_ps5_shm_create(span);
++   if (fd < 0) {
++      radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
++      return false;
++   }
++   void *const mapped = mmap(at, span, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
++   if (mapped != at) {
++      if (mapped != MAP_FAILED)
++         munmap(mapped, span);
++      radv_ps5_window_rereserve(at, span);
++      close(fd);
++      radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
++      return false;
++   }
++   if (!radv_ps5_memory_grant_gpu(at, span)) {
++      munmap(at, span);
++      radv_ps5_window_rereserve(at, span);
++      close(fd);
++      radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
++      return false;
++   }
++   *out = (struct radv_ps5_memory){
++      .cpu = at,
++      .bytes = span,
++      .physical = -1,
++      .granule = granule,
++      .granules = granules,
++      .window_replay = true,
++      .shm_fd = fd,
++   };
++   return true;
++}
++
++static bool
++radv_ps5_memory_alloc_spill(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
++{
++   if (bytes > RADV_PS5_SPILL_MAX_BYTES)
++      return false;
++   size_t flexible = 0;
++   if (sceKernelAvailableFlexibleMemorySize(&flexible) != 0 || flexible < RADV_PS5_SPILL_FLEX_FLOOR + bytes)
++      return false;
++   const uint64_t charge = align64(bytes, RADV_PS5_WINDOW_ARENA_GRANULE);
++   if (p_atomic_add_return(&radv_ps5_spill_live, charge) > RADV_PS5_SPILL_MAX_LIVE) {
++      p_atomic_add(&radv_ps5_spill_live, -(int64_t)charge);
++      return false;
++   }
++   if (!(window32 ? radv_ps5_memory_spill_window(bytes, alignment, out)
++                  : radv_ps5_memory_alloc_shared(bytes, alignment, out))) {
++      p_atomic_add(&radv_ps5_spill_live, -(int64_t)charge);
++      return false;
++   }
++   /* The live charge is what radv_ps5_memory_free gives back: the placed size. */
++   p_atomic_add(&radv_ps5_spill_live, (int64_t)out->bytes - (int64_t)charge);
++   out->spilled = true;
++   p_atomic_inc(&radv_ps5_spill_total);
++   return true;
++}
++
+ bool
+ radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, struct radv_ps5_memory *out)
+ {
+@@ -1334,13 +1433,15 @@
+       const bool try_scatter = scatter && !window32;
+       const bool mapped = (try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out)) ||
+                           (!window32 && radv_ps5_balloon_alloc(bytes, alignment, out));
++      const bool spilled = !mapped && radv_ps5_memory_alloc_spill(bytes, alignment, window32, out);
+       fprintf(stderr, "radv/ps5: direct alloc bytes=%" PRIu64 " align=%" PRIu64 " largest=%" PRIu64
+-                      " rc=0x%08x scatter=%u scattered_pieces=%u\n",
+-              bytes, alignment, free, (unsigned)allocated, (unsigned)try_scatter, out->piece_count);
+-      if (!mapped)
++                      " rc=0x%08x scatter=%u scattered_pieces=%u spilled=%u window32=%u (flexible spill live %" PRIu64 " KiB, %" PRIu64 " total)\n",
++              bytes, alignment, free, (unsigned)allocated, (unsigned)try_scatter, out->piece_count, (unsigned)spilled,
++              (unsigned)window32, p_atomic_read(&radv_ps5_spill_live) >> 10, p_atomic_read(&radv_ps5_spill_total));
++      if (!mapped && !spilled)
+          radv_ps5_memory_fail("sceKernelAllocateDirectMemory(%" PRIu64 " bytes) failed: 0x%08x (pool %" PRIu64 " bytes)",
+                               bytes, (unsigned)allocated, pool);
+-      return mapped;
++      return mapped || spilled;
+    }
+ 
+    /* A window buffer goes where the kernel puts a mapping it is given no
+@@ -1679,7 +1780,22 @@
+       return;
+    }
+    if (memory->shared) {
++      const bool spilled = memory->spilled;
++      const uint64_t bytes = memory->bytes;
+       radv_ps5_shm_release(memory);
++      if (spilled)
++         p_atomic_add(&radv_ps5_spill_live, -(int64_t)bytes);
++      return;
++   }
++   if (memory->window_replay && memory->spilled) {
++      /* A shared-memory object over the arena range: unmapped, the range reserved again for the next buffer. */
++      const uint64_t bytes = memory->bytes;
++      munmap(memory->cpu, bytes);
++      radv_ps5_window_rereserve(memory->cpu, bytes);
++      radv_ps5_granules_give(&radv_ps5_window_replay, memory->granule, memory->granules);
++      close(memory->shm_fd);
++      p_atomic_add(&radv_ps5_spill_live, -(int64_t)bytes);
++      *memory = (struct radv_ps5_memory){.physical = -1};
+       return;
+    }
+    if (memory->window_replay) {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -361,7 +361,8 @@
+    bo->base.size = size;
+    bo->base.is_local = true;
+    bo->base.use_global_list = true;
+-   bo->base.initial_domain = domain;
++   /* A buffer the direct pool could not place and a shared-memory object backs (radv_ps5_memory_alloc_spill) is system memory: GTT. */
++   bo->base.initial_domain = bo->memory.spilled ? RADEON_DOMAIN_GTT : domain;
+    bo->base.obj_id = p_atomic_inc_return(&radv_ps5_next_obj_id);
+ 
+    /* Direct memory arrives with whatever the pool held. amdgpu gives GTT
+@@ -390,10 +391,7 @@
+       p_atomic_inc(&ws->gpu_only_hist[hb]);
+       p_atomic_add(&ws->gpu_only_hist_bytes[hb], bo->memory.bytes);
+    }
+-   if (domain & RADEON_DOMAIN_VRAM)
+-      p_atomic_add(&ws->allocated_vram, bo->memory.bytes);
+-   else
+-      p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
++   radv_ps5_account_bo(ws, bo->base.initial_domain, (int64_t)bo->memory.bytes);
+ 
+    *out_bo = &bo->base;
+    return VK_SUCCESS;
+@@ -514,10 +512,7 @@
+       p_atomic_dec(&ws->gpu_only_hist[hb]);
+       p_atomic_add(&ws->gpu_only_hist_bytes[hb], -(int64_t)bo->memory.bytes);
+    }
+-   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM)
+-      p_atomic_add(&ws->allocated_vram, -(int64_t)bo->memory.bytes);
+-   else
+-      p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
++   radv_ps5_account_bo(ws, bo->base.initial_domain, -(int64_t)bo->memory.bytes);
+    if (bo->placed) {
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+ #ifdef __PROSPERO__
+@@ -630,7 +625,7 @@
+    radv_ps5_va_track(bo->base.va, bo->memory.bytes, bo->alloc_seq, false);
+ #endif
+    p_atomic_add(&ws->bytes_cpu, bo->memory.bytes);
+-   p_atomic_add(&ws->allocated_gtt, bo->memory.bytes);
++   radv_ps5_account_bo(ws, RADEON_DOMAIN_GTT, (int64_t)bo->memory.bytes);
+    if (alloc_size)
+       *alloc_size = bo->memory.bytes;
+    *out_bo = &bo->base;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -169,6 +169,10 @@
+    uint32_t gpu_only_hist[18];
+    uint64_t gpu_only_hist_bytes[18];
+    uint64_t created_ms; /* creation time: tells the compositor, gpud Zink and Venus devices apart */
++   /* The physical device's heap usage for the memory budget (VK_EXT_memory_budget), set by radv_create_winsys: the device-local and the
++    * GTT heap's counters, which are the same one when the heaps are unified. Every buffer of the device counts, the driver's own as well
++    * as the application's, as amdgpu's allocated_vram/allocated_gtt do. NULL until set. */
++   uint64_t *usage_vram, *usage_gtt;
+ };
+ 
+ static inline struct radv_ps5_winsys *
+@@ -177,6 +181,17 @@
+    return (struct radv_ps5_winsys *)base;
+ }
+ 
++/* A buffer of bytes (negative: freed) in the domain it is placed in. */
++static inline void
++radv_ps5_account_bo(struct radv_ps5_winsys *ws, enum radeon_bo_domain domain, int64_t bytes)
++{
++   const bool vram = domain & RADEON_DOMAIN_VRAM;
++   __atomic_fetch_add(vram ? &ws->allocated_vram : &ws->allocated_gtt, (uint64_t)bytes, __ATOMIC_SEQ_CST);
++   uint64_t *const usage = vram ? ws->usage_vram : ws->usage_gtt;
++   if (usage)
++      __atomic_fetch_add(usage, (uint64_t)bytes, __ATOMIC_SEQ_CST);
++}
++
+ struct radv_ps5_bo {
+    struct radeon_winsys_bo base;
+    struct radv_ps5_winsys *ws;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys_public.h
+@@ -30,4 +30,7 @@
+ VkResult radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uint64_t perftest_flags,
+                                 struct radeon_winsys **winsys);
+ 
++/* The counters of the physical device's heaps (device-local, GTT) the device's buffers are added to and taken from, for the memory budget. */
++void radv_ps5_winsys_set_heap_usage(struct radeon_winsys *winsys, uint64_t *usage_vram, uint64_t *usage_gtt);
++
+ #endif /* RADV_PS5_WINSYS_PUBLIC_H */
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1333,16 +1333,18 @@
+ radv_create_winsys(struct radv_device *device)
+ {
+ #if defined(RADV_PS5)
+-   const struct radv_physical_device *pdev = radv_device_physical(device);
++   struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+-#if defined(__PROSPERO__) && PS5WL_PF
+    VkResult result = radv_ps5_winsys_create(&pdev->info, instance->debug_flags, instance->perftest_flags, &device->ws);
+-   if (result == VK_SUCCESS)
+-      radv_ps5_winsys(device->ws)->pf_comp = radv_ps5_pf_is_comp(device);
+-   return result;
+-#else
+-   return radv_ps5_winsys_create(&pdev->info, instance->debug_flags, instance->perftest_flags, &device->ws);
++   if (result != VK_SUCCESS)
++      return result;
++   /* The memory budget counts every buffer of the physical device's devices: the heap's, then the GTT heap's (the same one when unified). */
++   const uint32_t local = pdev->memory_properties.memoryHeapCount - 1;
++   radv_ps5_winsys_set_heap_usage(device->ws, &pdev->ps5_heap_usage[local], &pdev->ps5_heap_usage[local ? 0 : local]);
++#if defined(__PROSPERO__) && PS5WL_PF
++   radv_ps5_winsys(device->ws)->pf_comp = radv_ps5_pf_is_comp(device);
+ #endif
++   return VK_SUCCESS;
+ #elif defined(_WIN32)
+    return VK_ERROR_INCOMPATIBLE_DRIVER;
+ #else
+--- a/src/amd/vulkan/radv_device_memory.c
++++ b/src/amd/vulkan/radv_device_memory.c
+@@ -69,12 +69,6 @@
+       mem->bo = NULL;
+    }
+ 
+-#ifdef RADV_PS5
+-   if (mem->ps5_budget_accounted) {
+-      struct radv_physical_device *pdev = radv_device_physical(device);
+-      p_atomic_add(&pdev->ps5_heap_usage[mem->heap_index], -(int64_t)mem->alloc_size);
+-   }
+-#endif
+    radv_rmv_log_resource_destroy(device, (uint64_t)radv_device_memory_to_handle(mem));
+    vk_object_base_finish(&mem->base);
+    vk_free2(&device->vk.alloc, pAllocator, mem);
+@@ -337,15 +331,6 @@
+          goto fail;
+    }
+ 
+-#ifdef RADV_PS5
+-   /* Imports alias elsewhere-owned memory and do not have alloc_size. Internal
+-    * BOs reduce physical headroom but should not be charged to the app. */
+-   if (!is_internal && mem->alloc_size) {
+-      struct radv_physical_device *pdev = radv_device_physical(device);
+-      p_atomic_add(&pdev->ps5_heap_usage[mem->heap_index], mem->alloc_size);
+-      mem->ps5_budget_accounted = true;
+-   }
+-#endif
+    *pMem = radv_device_memory_to_handle(mem);
+    radv_rmv_log_heap_create(device, *pMem, is_internal, flags_info ? flags_info->flags : 0);
+ 
+--- a/src/amd/vulkan/radv_device_memory.h
++++ b/src/amd/vulkan/radv_device_memory.h
+@@ -24,9 +24,6 @@
+    struct radv_image *image;
+    struct radv_buffer *buffer;
+    uint32_t heap_index;
+-#ifdef RADV_PS5
+-   bool ps5_budget_accounted;
+-#endif
+    uint64_t alloc_size;
+    void *map;
+    void *user_ptr;
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -147,7 +147,7 @@
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
+ #ifdef RADV_PS5
+-   uint64_t ps5_heap_usage[2]; /* GTT (if present), then device-local. */
++   uint64_t ps5_heap_usage[2]; /* GTT (if present), then device-local: every buffer of the devices (the winsys adds and takes them). */
+ #endif
+    enum radeon_bo_domain memory_domains[VK_MAX_MEMORY_TYPES];
+    enum radeon_bo_flag memory_flags[VK_MAX_MEMORY_TYPES];
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -1386,6 +1386,14 @@
+    (void)rws;
+ }
+ 
++void
++radv_ps5_winsys_set_heap_usage(struct radeon_winsys *rws, uint64_t *usage_vram, uint64_t *usage_gtt)
++{
++   struct radv_ps5_winsys *const ws = radv_ps5_winsys(rws);
++   ws->usage_vram = usage_vram;
++   ws->usage_gtt = usage_gtt;
++}
++
+ VkResult
+ radv_ps5_winsys_create(const struct radeon_info *info, uint64_t debug_flags, uint64_t perftest_flags,
+                        struct radeon_winsys **winsys)
