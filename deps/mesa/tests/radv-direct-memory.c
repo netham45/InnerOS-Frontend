@@ -136,8 +136,9 @@ main(void)
    assert(budget.local == 1 && budget.gtt == 1); /* No usage attributed from another instance. */
    budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){size.local, 128 * MIB}, 328 * MIB);
    assert(budget.local == size.local && budget.gtt == 392 * MIB);
-   budget = radv_ps5_heap_budgets_lent(size, usage, 33 * MIB, 64 * MIB);
-   assert(budget.local + budget.gtt == usage.local + usage.gtt + 64 * MIB);
+   /* Groups the guest's balloon lent are in usage already and add no headroom: only the free direct pool does. */
+   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){usage.local + 64 * MIB, usage.gtt}, 33 * MIB);
+   assert(budget.local == usage.local + 64 * MIB && budget.gtt == usage.gtt);
    assert(budget.local <= size.local && budget.gtt <= size.gtt);
    for (uint64_t largest = 0; largest < 5000 * MIB; largest += 13 * MIB + 79) {
       budget = radv_ps5_heap_budgets(size, usage, largest);

@@ -3,6 +3,8 @@
 #include "gpud_core.h"
 #include "gpud_direct.h"
 #include "gpud_limits.h"
+#include "ps5_balloon_heap.h"
+#include "ps5_balloon_policy.h"
 #include "gpud_shm.h"
 #include "ps5wl_vulkan.h"
 #include "ps5wl_render_server.h"
@@ -179,6 +181,13 @@ static bool (*direct_release)(uint64_t);
 static uint64_t (*balloon_lent_bytes)(void);
 static void (*balloon_reap_orphans)(void);
 static void (*balloon_reap_queue)(void);
+static int (*balloon_ctl_fn)(unsigned, void *);
+static uint64_t (*balloon_take_starved)(void);
+static uint64_t (*direct_free_total)(int *);
+static pthread_t balloon_policy_thread;
+static bool balloon_policy_running;
+static atomic_bool balloon_policy_stop;
+static void balloon_policy_halt(void);
 static void *(*direct_export)(uint64_t, uint64_t, uint64_t (*)(void *, uint64_t),
                              bool (*)(uint64_t), uint64_t *);
 static void (*direct_drop)(void *);
@@ -1161,6 +1170,69 @@ static void gpud_start_cleanup_pause(void)
     const struct timespec pause = {.tv_sec = 1};
     nanosleep(&pause, NULL);
 }
+
+/* ---- the guest balloon's standing reserve (gpu-server/core/ps5_balloon_policy.h) ----------------------------------------------------------------------------
+ * One thread, one job: from the direct pool's free bytes, the live Venus contexts and the allocations the balloon could not serve, decide how big the guest's
+ * balloon should be and TARGET it.  Buffer allocations never wait for the guest (RADV falls through to the flexible spill when no group is ready); the core's
+ * worker is the other thread: it lowers the target under guest pressure.  The loop ends in ps5wl_gpud_stop, before the contexts drain. */
+static void *balloon_policy_main(void *unused)
+{
+    (void)unused;
+    struct ps5_balloon_policy policy = {0};
+    while (!atomic_load(&balloon_policy_stop)) {
+        struct ps5_balloon_ctl query = {.size = sizeof(query), .cmd = PS5_BALLOON_QUERY};
+        int complete = 0;
+        const uint64_t free_bytes = direct_free_total(&complete);
+        if (complete && balloon_ctl_fn(PS5_BALLOON_CTL_OP, &query) == 0) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            pthread_mutex_lock(&registry_lock);
+            const unsigned contexts = context_count;
+            pthread_mutex_unlock(&registry_lock);
+            const struct ps5_balloon_policy_in in = {
+                .now_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000,
+                .direct_free_bytes = free_bytes,
+                .lent_bytes = balloon_lent_bytes(),
+                .target_pages = query.target_pages,
+                .actual_pages = query.actual_pages,
+                .starved_bytes = balloon_take_starved(),
+                .contexts = contexts,
+            };
+            uint64_t want = 0;
+            if (ps5_balloon_policy_step(&policy, &in, &want)) {
+                struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
+                const int rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
+                gpud_note("balloon policy: target %" PRIu64 " -> %" PRIu64 " pages (kept %" PRIu64 ", rc=%d) actual=%" PRIu64 " lent=%" PRIu64
+                          " MiB free_direct=%" PRIu64 " MiB contexts=%u starved=%" PRIu64 " KiB",
+                          in.target_pages, want, target.target_pages, rc, in.actual_pages, in.lent_bytes >> 20,
+                          in.direct_free_bytes >> 20, in.contexts, in.starved_bytes >> 10);
+            }
+        }
+        for (int slice = 0; slice < 5 && !atomic_load(&balloon_policy_stop); slice++) {
+            const struct timespec pause = {.tv_nsec = 50 * 1000 * 1000};
+            nanosleep(&pause, NULL);
+        }
+    }
+    return NULL;
+}
+
+static void balloon_policy_start(void)
+{
+    if (balloon_policy_running || !balloon_ctl_fn || !direct_free_total || !balloon_lent_bytes || !balloon_take_starved)
+        return;
+    atomic_store(&balloon_policy_stop, false);
+    balloon_policy_running = pthread_create(&balloon_policy_thread, NULL, balloon_policy_main, NULL) == 0;
+    gpud_note("balloon policy %s", balloon_policy_running ? "started" : "not started: pthread_create failed");
+}
+
+static void balloon_policy_halt(void)
+{
+    if (!balloon_policy_running) return;
+    atomic_store(&balloon_policy_stop, true);
+    pthread_join(balloon_policy_thread, NULL);
+    balloon_policy_running = false;
+}
+
 int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
 {
     const struct ps5wl_gpud_config zero = {0};
@@ -1215,6 +1287,9 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     balloon_lent_bytes = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_lent_bytes") : NULL;
     balloon_reap_orphans = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_reap_orphans") : NULL;
     balloon_reap_queue = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_reap") : NULL;
+    balloon_ctl_fn = config->balloon_ctl;
+    balloon_take_starved = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_take_starved") : NULL;
+    direct_free_total = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_direct_free_total") : NULL;
     if (direct_available) {
         direct_export = ps5wl_vulkan_symbol("ps5wl_radv_direct_export");
         direct_drop = ps5wl_vulkan_symbol("ps5wl_radv_direct_drop");
@@ -1242,6 +1317,7 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
             gpud_start_cleanup_pause();
         }
     }
+    if (!result) balloon_policy_start();
     return result;
 }
 int ps5wl_gpud_stop(unsigned drain_ms)
@@ -1249,6 +1325,7 @@ int ps5wl_gpud_stop(unsigned drain_ms)
     if (!started) return 0;
     gpud_note("HALT: gpud stop begin");
     atomic_store(&stopping, true);
+    balloon_policy_halt();
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
     int shutdown_result = gpud_vtest_shutdown(drain_ms);
