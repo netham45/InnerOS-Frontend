@@ -1609,7 +1609,7 @@ ring thread's own span per nested command, in-window) are not the host's 5–25 
 `vkCmdPushConstants` 126, blend constants 127, scissor 169. The commands that name no object but their command buffer cost 100–170 ns (the floor of one
 pf-timed command, about 3× the host's); the ones that name a pipeline, a buffer, a layout or a descriptor set cost 4–14× that. The cost follows the number of
 distinct objects named, not the work: the host model measures a hot working set (the same few objects in a loop), the console reads objects the guest wrote
-frames ago, from memory with a far higher latency than the host's, on the 3 logical CPUs (internal 0–2, two cores; KNOWN_FACTS 28–29 and PS5_AFFINITY_ARGUMENT, static analysis, not probed) the SYSTEM-class gpud and compositor are confined to. The ring thread is not preempted (thread CPU
+frames ago, from memory with a far higher latency than the host's, shared with the guest's threads on the same CPUs (the placement section below: the guest's and gpud's threads are not confined to a few CPUs, as an earlier static reading of the loader's SYSTEM cpuset suggested). The ring thread is not preempted (thread CPU
 time 14.8–15.0 s of every 15 s window, about 500 involuntary switches a window), and the pf clock reads are not what makes it slow: pf windows are open 3 % of the
 time, and the ring's CPU per command over whole windows (1.07 µs, top-level and nested) matches what the in-window spans say.
 
@@ -1625,6 +1625,41 @@ without the prefetch, for an A/B on the console.
 not reached by the commands that matter; `stream_run` now offers every command to the same run path first. A worker takes a command only when the buffer's pool is the
 job's owner (another pool is left to the generic path, which reports it and goes fatal as before), leaves a descriptor set the table does not hold to the generic path's
 soft-miss rule, and takes no objects lock. The ring decoder with streams enabled still does not use it (its lookup joins the streams that own the buffer first).
+
+#### Where the ring thread and the workers run (core/venus_place.c, patch 0160)
+
+What the repositories and the captures say about CPUs, in the order of how sure it is:
+- **Numbering.** The kernel's cpuset numbering is the reverse of the user's: internal = 15 − user (KNOWN_FACTS 28). BIG_APP/NATIVE_GAME may use user 0–12 (internal 3–15,
+  "Game cores"), a SYSTEM payload user 9, 11, 13, 14, 15 (internal 0, 1, 2, 4, 6); internal 0–2 are the system-only cores where Sony's services run, and the CPU-mode gate
+  refuses a class-0 thread internal 4 and 6 (PS5_AFFINITY_TEST §1; static analysis of kernel_1060.bin, the SMT pairs are not in the image: "(2k, 2k+1)" is the usual
+  homebrew measurement). Clock: `HCPU_CLOCK` reports 3200 MHz on every reported core all through the SotTR session (pf129).
+- **Not confined.** The core ran with `PS5WL_CPUS=all` (`ps5: stats: cpu-game state=all`: nothing narrowed, the guest advertises `lkl_vcpus = mp_ncpus` = 16). The lease
+  sampler's `lease-long-running/-sched` lines name the CPU (`oncpu=`) of the host thread that holds a long lease: the core's kthreads (priority 68, FIFO), the lent
+  holders (710), the guest's game and Wine threads (740–746) were seen on every internal CPU from 0 to 15 in the SotTR captures. So an earlier reading of the loader's
+  SYSTEM set (gpud confined to internal 0, 1, 2: three logical CPUs, two cores) does not hold for this build: the guest and gpud share all the machine's CPUs under
+  one run queue with exact priorities (PS5_SCHEDULER_RE). The ring thread's priority 700 beats every guest thread (740, lent 710) and loses only to the core's kthreads (68).
+- **Unknown, and not measurable from any capture to date:** where the ring thread runs and how often it moves (its set was never read: `affinity_rc=34`, fixed in 53f32a5),
+  which logical CPUs are SMT siblings, and what runs on the sibling of the ring's CPU (the pf host-thread samples carry no CPU or priority for the guest's threads: every
+  `HCPU_WIDE` word is the "unavailable" value).
+
+What gpud can do about it, and what it cannot. It can narrow its own threads' CPU sets (a plain affinity call on itself; a thread's set can only shrink, a CPU the gate refuses
+would strand it, and Sony's services live on internal 0–2, so those are never requested and never fewer than two CPUs). It cannot keep the guest's threads off a CPU: they
+belong to the core's kproc and endpoint processes, whose cpuset binding is deliberately unbound until it is console-proven (docs/ps5_p3/cpu_affinity.md: a wrong guess is a
+kernel fault). So the placement below gives the ring thread and the workers a core of their own choosing and keeps the ring in one place (a warm L2 for its working set, no
+migration cost, a core whose sibling the ring's own workers use rather than a guest thread); at priority 700 it takes the CPU from a guest thread the moment it wakes. It does
+not make the ring's core exclusive.
+
+Off by default. `PS5WL_VENUS_PLACE` or the line of `/data/inneros/venus-place`: `ring=<mask>|auto|off workers=<mask>|auto|off`, masks in the kernel's numbering (what the
+`gpud venus sched` line's `cpuset_low64` prints), `auto` = the highest clean SMT pair of the thread's Game CPUs for the ring (internal 14, 15) and the two pairs below it for the
+workers (12–13, 10–11; the gated 4 and 6 are never part of a pair offered). Every ring and worker start logs `gpud venus place role= verdict= current= request= rc= now= cpu= apic=
+core= threads_per_core=`: the CPUID leaf 0x8000001E core id and threads per core of the CPU the thread is on, so a capture builds the sibling map the `auto` pairs assume. Each
+15 s ring window also logs `gpud venus cpus ctx= ring= cpu=batches/busy_us/kib ...` (patch 0160: the CPU number rdtscp returns at every batch end): several CPUs mean migration, a CPU
+whose busy_us per KiB is worse than the rest is a slower one. A/B on the console: one run with the file absent, one with `ring=auto workers=auto`, same scene, and compare the ring
+window's cpu_us per command, the `cpus` lines and the frame rate.
+
+`tests/venus-place.c` (meson test `venus-place`): the parser, the pair choice, 30 decisions (the system CPUs, the gate, too few CPUs, a request wider than the thread's set, a
+set the thread already has), the real affinity calls on a Linux thread (narrowed, a one-CPU and a wider request refused, rdtscp's number equal to `sched_getcpu`), and the tally;
+mutants that keep the system CPUs, drop the two-CPU floor, allow widening, offer gated pairs or miss "already inside" are caught.
 
 ### Ordered pool lanes
 

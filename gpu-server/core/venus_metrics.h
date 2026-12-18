@@ -37,6 +37,8 @@ enum venus_cost_phase {
 };
 struct venus_cost { struct venus_span wall, cpu; };
 struct venus_cost_stamp { uint64_t wall, cpu; };
+enum { VENUS_CPU_SLOTS = 32 };
+struct venus_cpu_stat { uint64_t batches, ticks, bytes; };
 struct venus_metrics {
     uint64_t ring_id, start_ns, start_tick, start_cpu, start_block, start_switch;
     uint32_t ctx_id, capacity, seqno, pending_bytes;
@@ -49,6 +51,7 @@ struct venus_metrics {
     uint64_t bytes, top, nested;
     uint32_t max_bytes, max_commands, near_full, command_count;
     unsigned opcode_every, batch_sequence, sampled_batches;
+    struct venus_cpu_stat cpu[VENUS_CPU_SLOTS];
 };
 extern _Thread_local struct venus_metrics *venus_ring_metrics;
 
@@ -74,6 +77,32 @@ static inline uint64_t venus_tick(void)
 #else
     return venus_mono_ns();
 #endif
+}
+
+/* venus_tick() and the number the kernel gives the CPU it ran on (rdtscp's IA32_TSC_AUX; 0 where there is none): the same ordering, one
+ * instruction, no syscall. */
+static inline uint64_t venus_tick_cpu(unsigned *cpu)
+{
+#if defined(__x86_64__)
+    unsigned lo, hi, aux;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux) : : "memory");
+    __asm__ volatile("lfence" ::: "memory");
+    *cpu = aux & 0xfff;
+    return ((uint64_t)hi << 32) | lo;
+#else
+    *cpu = 0;
+    return venus_mono_ns();
+#endif
+}
+
+/* A batch that ended on CPU cpu: where the ring thread spends its time and how fast it is there (ticks per KiB by CPU show a slow SMT
+ * sibling or a migration a capture could not see before). Slot VENUS_CPU_SLOTS - 1 also takes every CPU number past it. */
+static inline void venus_cpu_note(struct venus_metrics *m, unsigned cpu, uint64_t ticks, uint32_t bytes)
+{
+    struct venus_cpu_stat *s = &m->cpu[cpu < VENUS_CPU_SLOTS ? cpu : VENUS_CPU_SLOTS - 1];
+    s->batches++;
+    s->ticks += ticks;
+    s->bytes += bytes;
 }
 
 static inline void venus_span_add(struct venus_span *span, uint64_t elapsed)

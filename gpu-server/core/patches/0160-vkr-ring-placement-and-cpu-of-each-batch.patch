@@ -1,0 +1,42 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring notes the CPU each batch ended on (rdtscp), for the per-CPU line of the ring window
+
+The ring thread's cost per command on the console is several times the host's and nothing has said where it runs: its CPU set was never read (affinity_rc=34), and a
+thread the scheduler moves about, or leaves on the SMT sibling of a busy guest thread, looks the same in every counter the ring window prints.  Each batch end now reads
+the TSC with rdtscp instead of the lfence + rdtsc it used, which also returns the kernel's CPU number, and venus_cpu_note adds the batch's ticks and bytes to that CPU's
+slot.  The 15 s ring window logs `gpud venus cpus ctx= ring= cpu=batches/busy_us/kib ...` for the slots in use: several CPUs mean migration, and a CPU whose
+microseconds per KiB are worse than the others' is a slower one.  One instruction replaces one instruction; nothing else is added to the batch.
+---
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -10,6 +10,7 @@
+ #include <time.h>
+ 
+ #include "vkr_lanes.h"
++#include "venus_place.h"
+ 
+ static inline void *
+ get_resource_pointer(const struct vkr_resource *res, size_t offset)
+@@ -387,6 +388,10 @@
+    struct vkr_lane_ring lanes = {0};
+    vkr_lanes_start(&lanes, ring);
+    struct vkr_streams *streams = vkr_streams_start(ring, ring->buffer.cur);
++   /* After the stream workers exist: a thread inherits its creator's CPU set and a set can only shrink, so workers made by a ring thread that had
++    * already taken its CPUs could never leave them. The main ring (the guest's 128 KiB one) only, not the small per-context rings. */
++   if (ring->buffer.size >= 65536)
++      venus_place_apply(VENUS_PLACE_RING, ctx->ctx_id);
+    uint64_t notify_tick = 0;
+ #if PS5WL_PF
+    uint64_t pf_notify = 0;
+@@ -491,8 +496,10 @@
+             ret = -EINVAL;
+             break;
+          }
+-         const uint64_t batch_end = venus_tick();
++         unsigned batch_cpu;
++         const uint64_t batch_end = venus_tick_cpu(&batch_cpu);
+          venus_span_add(&metrics.batch, batch_end - picked);
++         venus_cpu_note(&metrics, batch_cpu, batch_end - picked, cmd_size);
+          metrics.bytes += cmd_size;
+          if (cmd_size > metrics.max_bytes)
+             metrics.max_bytes = cmd_size;

@@ -72,6 +72,7 @@ endforeach
 sources += [src/'src/virgl_resource.c', src/'src/virgl_util.c']
 sources += 'core/venus_lanes.c'
 sources += 'core/venus_streams.c'
+sources += 'core/venus_place.c'
 # The embedded render server serves each Venus context on its own worker.
 foreach name : ['render_client', 'render_common', 'render_context', 'render_server', 'render_socket', 'render_state', 'render_worker']
   sources += src/'server/' + name + '.c'
@@ -206,6 +207,8 @@ if not meson.is_cross_build()
   venus_streams = executable('venus-streams-test', 'tests/venus-streams.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
   test('venus-streams', venus_streams, timeout: 180)
+  test('venus-place', executable('venus-place-test', 'tests/venus-place.c', 'core/venus_place.c',
+    include_directories: inc, dependencies: threads, override_options: ['b_ndebug=false']))
   test('venus-render-workers', executable('venus-render-workers-test',
     'tests/venus-render-workers.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']), timeout: 4)

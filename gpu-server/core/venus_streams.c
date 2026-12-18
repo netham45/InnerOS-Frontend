@@ -1,4 +1,5 @@
 #include "venus_streams.h"
+#include "venus_place.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -131,6 +132,8 @@ static void *worker_main(void *arg)
 {
     struct worker *w = arg;
     struct venus_streams *q = w->q;
+    /* Off the ring thread's CPUs, on a pair of their own (venus_place.h); a no-op unless PS5WL_VENUS_PLACE or the venus-place file asks. */
+    venus_place_apply(VENUS_PLACE_WORKER, w->index);
     pthread_mutex_lock(&q->lock);
     for (;;) {
         struct sjob *j = claim_locked(q);

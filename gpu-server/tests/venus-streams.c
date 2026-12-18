@@ -10,6 +10,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "venus_streams.h"
+#include "venus_place.h"
 #include "vkr_command_buffer.h"
 #include "vkr_descriptor_set.h"
 #include "vkr_device.h"
@@ -2789,12 +2790,68 @@ static void test_nested_fast_ids(void)
     assert(refused > 20);
 }
 
+/* venus_place.h on the real threads: with ring=auto workers=auto the main ring thread takes the highest SMT pair of the CPUs it has, and each stream worker (made by
+ * the ring thread before it narrowed itself, so it still has them all) a pair of its own below it; a native call made by a replayed stream runs on that worker. A ring thread
+ * that narrowed itself first would leave its workers on its pair (the set they inherit): the two masks differ only if the order is right. Needs 8 usable CPUs. */
+static uint64_t place_worker_seen;
+static VKAPI_ATTR void VKAPI_CALL place_draw(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e)
+{
+    (void)c; (void)a; (void)b; (void)d; (void)e;
+    size_t size;
+    uint64_t mask;
+    if (venus_place_get(&mask, &size)) place_worker_seen = mask;
+}
+
+static void test_place_workers(void)
+{
+    uint64_t cur;
+    size_t size;
+    assert(venus_place_get(&cur, &size));
+    struct venus_place_config c = {0};
+    c.automatic[VENUS_PLACE_RING] = c.automatic[VENUS_PLACE_WORKER] = true;
+    const struct venus_place_decision ring = venus_place_decide(&c, VENUS_PLACE_RING, cur);
+    const struct venus_place_decision worker = venus_place_decide(&c, VENUS_PLACE_WORKER, cur);
+    if (ring.verdict != PLACE_REQUEST || worker.verdict != PLACE_REQUEST) {
+        puts("venus-streams: placement of the ring and workers skipped (fewer than 3 clean CPU pairs here)");
+        return;
+    }
+    assert(!(ring.request & worker.request));
+    venus_place_configure(&c);
+    struct fixture *f = fx_create(2, 0);
+    f->dev->proc_table.CmdDraw = place_draw;
+    fx_start(f);
+    struct wire body = {0}, exec = {0}, join = {0};
+    w_draw(&body, 0, 1);
+    const size_t off = arena_put(&f->arena, &body), sz = body.n;
+    w_exec(&exec, 1, &off, &sz, false);
+    w_join_barrier(&join);
+    place_worker_seen = 0;
+    assert(guest_write(f, exec.p, exec.n));
+    assert(guest_write(f, join.p, join.n));
+    assert(guest_wait_drained(f, 10000));
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    assert(!pthread_getaffinity_np(f->ring->thread, sizeof(set), &set));
+    uint64_t ring_now = 0;
+    for (unsigned i = 0; i < 64; i++)
+        if (CPU_ISSET(i, &set)) ring_now |= UINT64_C(1) << i;
+    venus_place_configure(&(struct venus_place_config){0}); /* the other tests run unplaced */
+    fx_stop_ring(f);
+    fx_destroy(f);
+    free(body.p); free(exec.p); free(join.p);
+    assert(ring_now == ring.request);
+    assert(place_worker_seen == worker.request);
+    printf("venus-streams: the ring thread took %llx and a stream worker %llx, apart\n", (unsigned long long)ring_now,
+           (unsigned long long)place_worker_seen);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--parity")) {
         test_nested_fast_parity();
         test_nested_fast_ids();
         test_nested_fast_workers();
+        test_place_workers();
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--cmdcost")) {
@@ -2839,5 +2896,6 @@ int main(int argc, char **argv)
     test_nested_fast_parity();
     test_nested_fast_ids();
     test_nested_fast_workers();
+    test_place_workers();
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "venus_metrics.h"
 #include "venus_lanes.h"
 #include "venus_streams.h"
+#include "venus_place.h"
 #include "../vtest/gpud_dispatch_trace.h"
 
 #include <inttypes.h>
@@ -348,28 +349,7 @@ void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t cap
     const int prio_rc = pthread_getschedparam(pthread_self(), &policy, &param);
     uint64_t mask = 0;
     size_t affinity_size = 0;
-#ifdef PS5WL_PS5
-    /* The console's kernel refused the SDK's 32-byte cpuset_t with ERANGE in every ring line of the SotTR captures (affinity_rc=34), so where
-     * the ring thread runs was never read. Ask with the sizes a smaller kernel set takes, smallest first, and log the one that worked. */
-    uint64_t raw[16] = {0};
-    int affinity_rc = -1;
-    for (size_t size = 8; size <= sizeof(raw) && affinity_rc; size *= 2) {
-        memset(raw, 0, sizeof(raw));
-        affinity_rc = pthread_getaffinity_np(pthread_self(), size, (cpuset_t *)raw);
-        affinity_size = size;
-    }
-    if (!affinity_rc)
-        mask = raw[0];
-#elif defined(__linux__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    affinity_size = sizeof(set);
-    const int affinity_rc = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
-    if (!affinity_rc) for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; i++)
-        if (CPU_ISSET(i, &set)) mask |= UINT64_C(1) << i;
-#else
-    const int affinity_rc = -1;
-#endif
+    const int affinity_rc = venus_place_get(&mask, &affinity_size) ? 0 : -1;
 #ifdef PS5WL_PS5
     const int tid = pthread_getthreadid_np();
 #elif defined(__linux__)
@@ -424,6 +404,22 @@ static void report_commands(const struct venus_metrics *m, double scale, unsigne
                    m->ctx_id, m->ring_id, nested, line);
 }
 
+
+/* Where the ring thread's batches ended (rdtscp's CPU number) in the window: batches / busy microseconds / KiB, per CPU. A thread the scheduler
+ * moves about shows several, and a CPU whose microseconds per KiB are worse than the others' is a slower one (an SMT sibling at work). */
+static void ring_report_cpus(const struct venus_metrics *m, double scale)
+{
+    char line[480];
+    size_t at = 0;
+    for (unsigned i = 0; i < VENUS_CPU_SLOTS; i++) {
+        const struct venus_cpu_stat *s = &m->cpu[i];
+        if (!s->batches || sizeof(line) - at < 64) continue;
+        at += snprintf(line + at, sizeof(line) - at, " %u=%" PRIu64 "/%" PRIu64 "/%" PRIu64, i, s->batches,
+                       (uint64_t)(s->ticks * scale + .5), s->bytes >> 10);
+    }
+    if (at) ps5log("gpud venus cpus ctx=%u ring=%" PRIx64 " cpu=batches/busy_us/kib%s", m->ctx_id, m->ring_id, line);
+}
+
 static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t tick, struct sched_sample sched, bool final)
 {
     const uint64_t elapsed = ELAPSED(now_ns, m->start_ns);
@@ -442,6 +438,7 @@ static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.involuntary, m->start_switch) : INT64_C(-1),
                m->capacity, m->bytes, m->max_bytes, m->near_full, m->top, m->nested,
                m->max_commands, batch, notify, m->sampled_batches, m->opcode_every);
+        ring_report_cpus(m, scale);
         if (m->sampled_batches) {
             report_commands(m, scale, false);
             report_commands(m, scale, true);
@@ -531,6 +528,7 @@ void venus_metrics_flush(struct venus_metrics *m, uint64_t now_ns, bool final)
     m->batch = m->notify = (struct venus_span){0};
     m->bytes = m->top = m->nested = 0;
     m->max_bytes = m->max_commands = m->near_full = 0;
+    memset(m->cpu, 0, sizeof(m->cpu));
     if (m->sampled_batches) {
         memset(m->op, 0, sizeof(m->op));
         memset(m->stage, 0, sizeof(m->stage));
