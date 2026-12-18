@@ -1,0 +1,40 @@
+/* Small-object heap in front of the SDK allocator.  The SDK's libc heap is one mspace behind one mutex: the Venus compile rings (ACO, NIR and ralloc allocate
+ * and free small objects by the million from a dozen threads) spent about 80% of their in-batch time asleep in pthread_mutex_lock under sceLibcMspaceCalloc
+ * (10k voluntary context switches a second per ring).  glibc avoids that with per-thread arenas; this layer does it for blocks of up to 2 KiB without
+ * thread-local storage (the SDK's emulated TLS allocates on first touch) and without a call into the SDK on the hot path:
+ *
+ *  - 32 shards, a thread's shard is a hash of pthread_self(); each shard has its own spin lock held for a few instructions and, per size class (24 classes,
+ *    16 B .. 2 KiB, at most 25% apart), a list of spans that have a free slot.
+ *  - a span is 16 KiB from the SDK allocator (the only SDK call, one per ~8-1000 objects), 16 KiB aligned, with a 64 byte header; the objects are carved from it
+ *    by a bump index and recycled through the span's own free list.  A free goes to the shard that owns the span (a block may be freed by any thread).
+ *  - ownership is by ADDRESS (a pointer's 16 KiB page is looked up in a lock-free registry of spans, validated by a sequence counter), so free, realloc and
+ *    usable_size route exactly like the large-block heap's, and a pointer from the SDK allocator or from the large-block heap is simply not ours.
+ *  - a span that becomes empty goes back to the SDK allocator unless it is the shard's only span of that class; a byte cap bounds what the layer holds.
+ *
+ * The layer only ever adds capacity: ps5wl_slab_alloc returns NULL whenever it does not serve a request (not initialised, size above 2 KiB, byte cap, the SDK
+ * refused a span) and the caller then asks the next allocator.  No libc allocation, no thread-local storage, no printing.  Portable C11; host tests supply
+ * __real_memalign / __real_free. */
+#ifndef PS5WL_SLAB_H
+#define PS5WL_SLAB_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define PS5WL_SLAB_SPAN ((size_t)16384)
+#define PS5WL_SLAB_MAX ((size_t)2048)
+#define PS5WL_SLAB_ALIGN ((size_t)16)   /* every block is 16 byte aligned: what the SDK allocator promises */
+
+struct ps5wl_slab_stats {
+	uint64_t alloc_n, free_n, span_new, span_released, span_live, span_peak, max_bytes, double_frees, fallback_cap, fallback_sdk, registry_full;
+};
+
+/* Enable the layer; max_bytes caps the span memory held at once.  Idempotent: the first call wins.  Returns false (layer stays off) for a zero cap. */
+bool ps5wl_slab_init(uint64_t max_bytes);
+
+void *ps5wl_slab_alloc(size_t size);       /* NULL: not served (size 0 is served as one byte) */
+size_t ps5wl_slab_usable(const void *ptr);   /* 0 for a pointer that is not a block of ours */
+bool ps5wl_slab_free(void *ptr);           /* false: not ours, nothing done */
+void ps5wl_slab_stats(struct ps5wl_slab_stats *out);
+
+#endif

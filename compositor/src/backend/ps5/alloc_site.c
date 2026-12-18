@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../../../../common/bigheap/ps5wl_slab.h"
+
 extern const char __ehdr_start;
 
 void *__real_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset);
@@ -40,6 +42,15 @@ __attribute__((constructor)) static void bigheap_start(void) {
 	const char *cap = getenv("PS5WL_BIGHEAP_MIB"), *reserve = getenv("PS5WL_BIGHEAP_RESERVE_MIB");
 	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 1536, reserve_mib = reserve ? strtoull(reserve, NULL, 10) : 1024;
 	if (cap_mib) ps5wl_bigheap_init(&ps5wl_bigheap_ps5_backend, cap_mib << 20, reserve_mib << 20);
+}
+
+/* Blocks of up to 2 KiB from the sharded small-object heap (common/bigheap/ps5wl_slab.c) unless PS5WL_SLAB_MIB=0: the SDK allocator is one mspace behind one
+ * mutex and the Venus compile rings slept on it for ~80% of their in-batch time.  The cap (default 64 MiB) is the span memory the layer may hold at once;
+ * beyond it the SDK allocator serves, as it does for everything else. */
+__attribute__((constructor)) static void slab_start(void) {
+	const char *cap = getenv("PS5WL_SLAB_MIB");
+	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 64;
+	if (cap_mib) ps5wl_slab_init(cap_mib << 20);
 }
 
 static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) {
@@ -177,6 +188,16 @@ void ps5wl_alloc_site_report(void) {
 		(unsigned long long)b.live_peak, (unsigned long long)b.alloc_n, (unsigned long long)b.free_n, (unsigned long long)b.map_n,
 		(unsigned long long)b.unmap_n, (unsigned long long)b.map_failed, (unsigned long long)b.fallback_cap, (unsigned long long)b.fallback_headroom,
 		(unsigned long long)b.fallback_busy, (unsigned long long)b.fallback_full, (unsigned long long)b.max_bytes, (unsigned long long)b.reserve_bytes);
+	emit(NULL, line);
+	struct ps5wl_slab_stats s;
+	ps5wl_slab_stats(&s);
+	snprintf(line, sizeof(line),
+		"heap-slab: allocs=%llu frees=%llu live_blocks=%llu spans_live=%llu spans_peak=%llu span_kib=%llu span_new=%llu span_released=%llu cap_mib=%llu "
+		"fb_cap=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu",
+		(unsigned long long)s.alloc_n, (unsigned long long)s.free_n, (unsigned long long)(s.alloc_n - s.free_n), (unsigned long long)s.span_live,
+		(unsigned long long)s.span_peak, (unsigned long long)(s.span_live * (PS5WL_SLAB_SPAN >> 10)), (unsigned long long)s.span_new,
+		(unsigned long long)s.span_released, (unsigned long long)(s.max_bytes >> 20), (unsigned long long)s.fallback_cap,
+		(unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full, (unsigned long long)s.double_frees);
 	emit(NULL, line);
 	/* Write-after-free evidence: the first stamp found changed when a freed block was handed out again (the address, the value found, the free call that
 	 * released the block as module+offset), and frees of a block already freed.  A stale pointer into a freed block is the only thing that changes one. */

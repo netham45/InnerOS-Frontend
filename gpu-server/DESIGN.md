@@ -2247,3 +2247,39 @@ over 12, +165 over 24, +41 over 48, +14 over 96 (a warm-up that converges, not a
 The ledger: a slot was one `pthread_self()` value for ever, so a new thread on a reused pthread structure inherited the old thread's counters and owner.  `ps5wl_census_thread_exit` (called when a
 pooled or wrapped thread ends) now turns the slot into an orphan keyed `pthread_self()|1`: it keeps its owner, role and the bytes its blocks still hold (a `dead=1` heap-thread row: what a finished
 thread left behind), the next thread on the structure claims a fresh slot and starts from zero, and an orphan whose blocks are freed is recycled (`tests/thread-slots.c` in common/census).
+
+## The Venus compile rings sleep on the SDK allocator's mutex; a sharded small-object heap in front of it (2026-12-18)
+
+What the always-on ring profile (`9de5d22f04`) showed.  Sampling every ring of the first Venus-profile sessions (`tools/venus-pc-readout.py --ring-class compile`): the 12-13 compile rings
+(16 KiB, `vkCreateGraphicsPipelines` op 65 and `vkCreateComputePipelines` op 66) were not running during their batches.  In the 7.50-7.77 Ms BL4 shader-compile phase, 72% of
+the 11,774 compile-ring samples (63% of op 65, 98% of op 66) are the signature `libkernel_sys+0xc761` (return chain `+0x3ef1a`, `+0x14e39`), which FreezeLive resolved from freeze stacks to
+`pthread_mutex_lock`'s wait path under libSceLibcInternal `calloc` -> `sceLibcMspaceCalloc`: the SDK libc heap is one mspace behind one mutex.  A further 28% (all op 65) are in
+`pthread_cond_wait` (`+0x67db`), which this change does not touch.  The same phase, per compile ring over 15 s windows: in-batch 38% of wall, CPU 22% of wall, 4,610 voluntary context
+switches a second (3-5% in-batch and 370-630 csw/s outside the load); the `slow pipeline` lines of the phase: 2,096 creates, 1,306 s of wall for 739 s of CPU (57%), 299 s of it the
+in-flight dedupe wait.  (The sampler records two frames, both inside libkernel for this signature, so the allocation sites above `calloc` are not in the samples; ACO and NIR/ralloc
+allocate from every compile thread, which is what the contention itself says.)
+
+The change (`common/bigheap/ps5wl_slab.{c,h}`, hooked first in `ps5wl_heap_route.c`, so the executable and, through the `ps5wl_*` exports, the Mesa DSOs get it):
+- blocks of up to 2 KiB (24 classes, 16 B to 2 KiB, at most 25% apart, 16-byte aligned) come from 32 shards; a thread's shard is a hash of `pthread_self()` (no thread-local storage: the
+  SDK's emulated TLS allocates on first touch); each shard has a spin lock (256 spins, then `sched_yield`) held for a few instructions and, per class, a list of spans with a free slot.
+- a span is 16 KiB from `__real_memalign(16 KiB, 16 KiB)` (the only SDK call, one per 7-250 blocks, outside the shard lock), a 64-byte header and a bump index plus its own free list.  A
+  free goes to the span's shard whichever thread frees; a span that becomes empty is given back unless it is the only span of its class in the shard.
+- ownership is by address: the span's 16 KiB page is looked up in a registry (16384 slots, linear probing, backward-shift deletion, entries written under a lock and read without one, a
+  sequence counter makes a reader retry when a removal moved entries), so `free`, `realloc` and `malloc_usable_size` route as the large-block heap's do; a pointer of the SDK allocator or of
+  the large-block heap is simply not a slab block.  `usable_size` becomes a lookup instead of an SDK call (the census calls it on every allocation).
+- `PS5WL_SLAB_MIB` (default 64) caps the span memory held at once; 0 turns the layer off; past the cap, or when the SDK refuses a span, the request goes down the old path.  The census
+  report gains a `heap-slab:` line (allocs, frees, spans live/peak/new/released, fallbacks, double frees).
+- Behaviour change to know about: small blocks are reused at once (LIFO per span), like the SDK allocator's; the large-block heap's quarantine does not cover them.  A pointer of ours handed
+  to an SDK-internal function that frees or reallocs it (a `getline` buffer made by our `malloc`, say) is now a bad pointer for the SDK allocator at 16 B..2 KiB as it already was at
+  64 KiB and up; callers that hand libc their own buffers to grow are the exposure (no `getline`, `getdelim`, `open_memstream` or `fmemopen` in the compositor, gpud or common code; the
+  statically linked wlroots and the Mesa DSOs were not searched).
+
+Host test `common/bigheap/test/slab.c` (kvmhost, glibc behind one mutex as the "SDK allocator"; gcc -O2, ASan/UBSan clean, clang -Wall -Wextra -Werror syntax clean): class sizes and waste
+bounds, every size 0..2048, recycling and trimming, the byte cap, 12 threads x 300k mixed-size operations with a quarter of the frees made by another thread (stamp-verified, no
+overlap, spans trimmed back to the one-per-class bound), registry churn with readers that must never miss a live block, the registry alone in its worst shape (a 300-entry probe cluster,
+readers stalled mid-probe right after a key the writer is about to remove), the router (calloc of a recycled block, realloc across the class and the 2 KiB edge, alignment <= 16 versus
+more, SDK pointers).  12 mutants killed (registry sequence retry, backward shift, free to the caller's shard instead of the span's, class off by one, release without unlinking, no cap,
+full spans never re-listed, usable size off by one, calloc not zeroing a recycled block, realloc not copying, router free skipping the slab, spans never released).  The same router storm
+(12 threads, 300k operations each) takes 1.4-1.6 s through a mutex-guarded glibc and 0.15 s with the slab in front (9-10x; a host's lock is cheaper than the console's, so this is a
+floor on the contention, not a prediction); the SDK allocator is called 8,000 times of 2.4 million operations.  Console untested: the gain is to be read from the next sampled run
+(compile-ring `libkernel_sys+0xc761` share, csw/s, in-batch fraction, `heap-slab:` line; before-figures above).

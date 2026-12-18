@@ -1,9 +1,11 @@
-/* The process heap: blocks of 64 KiB and more come from the large-block heap (direct memory on the console), everything else from the SDK allocator
+/* The process heap: blocks of up to 2 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock, the SDK allocator's one mspace mutex was what
+ * the Venus compile rings slept on), blocks of 64 KiB and more from the large-block heap (direct memory on the console), everything else from the SDK allocator
  * (__real_*: GNU ld --wrap of malloc & co.; the host test supplies them).  free, realloc and usable_size route by address.  The compositor's census
  * wrappers (compositor/src/backend/ps5/alloc_site.c) and, through the dynamic exports, the Mesa DSOs (deps/mesa/ps5_alloc_dso_wrap.c) call these, so a
- * pointer may be allocated in one and freed in the other.  The large-block heap only ever adds capacity: whenever it declines, the SDK allocator serves. */
+ * pointer may be allocated in one and freed in the other.  The slab and the large-block heap only ever add capacity: whenever one declines, the next serves. */
 #include "ps5wl_heap_route.h"
 #include "ps5wl_bigheap.h"
+#include "ps5wl_slab.h"
 
 #include <stdbool.h>
 #include <string.h>
@@ -23,12 +25,17 @@ PS5WL_HEAP_ROUTE_EXPORT size_t ps5wl_malloc_usable_size(void *ptr)
 {
 	if (!ptr)
 		return 0;
+	const size_t small = ps5wl_slab_usable(ptr);
+	if (small)
+		return small;
 	return ps5wl_bigheap_owns(ptr) ? ps5wl_bigheap_usable(ptr) : __real_malloc_usable_size(ptr);
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_malloc(size_t size)
 {
-	void *ptr = ps5wl_bigheap_alloc(size, 0);
+	void *ptr = ps5wl_slab_alloc(size);
+	if (!ptr)
+		ptr = ps5wl_bigheap_alloc(size, 0);
 	return ptr ? ptr : __real_malloc(size);
 }
 
@@ -36,7 +43,9 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_calloc(size_t count, size_t size)
 {
 	size_t bytes;
 	if (!__builtin_mul_overflow(count, size, &bytes)) {
-		void *ptr = ps5wl_bigheap_alloc(bytes, 0);
+		void *ptr = ps5wl_slab_alloc(bytes);
+		if (!ptr)
+			ptr = ps5wl_bigheap_alloc(bytes, 0);
 		if (ptr)
 			return memset(ptr, 0, bytes);   /* a recycled block is dirty, and fresh direct memory is not promised zero */
 	}
@@ -45,7 +54,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_calloc(size_t count, size_t size)
 
 PS5WL_HEAP_ROUTE_EXPORT void ps5wl_free(void *ptr)
 {
-	if (!ptr || ps5wl_bigheap_free_site(ptr, (uintptr_t)__builtin_return_address(0)))
+	if (!ptr || ps5wl_slab_free(ptr) || ps5wl_bigheap_free_site(ptr, (uintptr_t)__builtin_return_address(0)))
 		return;
 	__real_free(ptr);
 }
@@ -54,6 +63,21 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
 {
 	if (!old)
 		return ps5wl_malloc(size);
+	const size_t slab_have = ps5wl_slab_usable(old);
+	if (slab_have) {   /* a small block: it stays while the new size still fits its class without wasting more than half of it */
+		if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
+			ps5wl_slab_free(old);
+			return NULL;
+		}
+		if (size <= slab_have && size >= slab_have / 2)
+			return old;
+		void *ptr = ps5wl_malloc(size);
+		if (!ptr)
+			return NULL;
+		memcpy(ptr, old, slab_have < size ? slab_have : size);
+		ps5wl_slab_free(old);
+		return ptr;
+	}
 	if (ps5wl_bigheap_owns(old)) {
 		const size_t have = ps5wl_bigheap_usable(old);
 		if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
@@ -85,6 +109,13 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
 
 PS5WL_HEAP_ROUTE_EXPORT int ps5wl_posix_memalign(void **out, size_t alignment, size_t size)
 {
+	if (pow2(alignment) && alignment >= sizeof(void *) && alignment <= PS5WL_SLAB_ALIGN) {
+		void *small = ps5wl_slab_alloc(size);
+		if (small) {
+			*out = small;
+			return 0;
+		}
+	}
 	if (pow2(alignment) && alignment >= sizeof(void *)) {
 		void *ptr = ps5wl_bigheap_alloc(size, alignment);
 		if (ptr) {
@@ -97,12 +128,18 @@ PS5WL_HEAP_ROUTE_EXPORT int ps5wl_posix_memalign(void **out, size_t alignment, s
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_aligned_alloc(size_t alignment, size_t size)
 {
-	void *ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
+	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN ? ps5wl_slab_alloc(size) : NULL;
+	if (ptr)
+		return ptr;
+	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
 	return ptr ? ptr : __real_aligned_alloc(alignment, size);
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
 {
-	void *ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
+	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN ? ps5wl_slab_alloc(size) : NULL;
+	if (ptr)
+		return ptr;
+	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
 	return ptr ? ptr : __real_memalign(alignment, size);
 }

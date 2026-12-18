@@ -116,7 +116,7 @@ if meson.is_cross_build()
       # --wrap rewrites only references linked into this executable (compositor, wlroots, libwayland, pixman, gpud, vrend), never
       # relocations already bound inside the Mesa shared objects or libc.
       sources += ['src/backend/ps5/alloc_site.c', '../common/census/ps5wl_census.c', '../common/census/ps5wl_heap_account.c', 'src/mmap_census.c',
-        '../common/bigheap/ps5wl_bigheap.c', '../common/bigheap/ps5wl_bigheap_ps5.c', '../common/bigheap/ps5wl_heap_route.c']
+        '../common/bigheap/ps5wl_bigheap.c', '../common/bigheap/ps5wl_bigheap_ps5.c', '../common/bigheap/ps5wl_heap_route.c', '../common/bigheap/ps5wl_slab.c']
       includes += include_directories('../common/census', '../common/bigheap')
       add_project_arguments('-fno-omit-frame-pointer', language: 'c')
       ps5wl_only_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=malloc_usable_size',

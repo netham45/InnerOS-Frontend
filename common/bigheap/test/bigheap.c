@@ -1,6 +1,6 @@
 /* Host test of the large-block heap and the heap router (common/bigheap).  Each scenario runs in a forked child because the heap is process-global.
  *   cc -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -I common/bigheap -o bigheap common/bigheap/test/bigheap.c common/bigheap/ps5wl_bigheap.c \
- *      common/bigheap/ps5wl_heap_route.c && ./bigheap
+ *      common/bigheap/ps5wl_heap_route.c common/bigheap/ps5wl_slab.c && ./bigheap   (the slab is linked but not enabled here: the router then skips it; test/slab.c covers it)
  * The backend is mmap; the SDK allocator the router falls back to is glibc's (__real_* below). */
 #define _GNU_SOURCE
 #include "ps5wl_bigheap.h"
