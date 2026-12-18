@@ -1979,10 +1979,14 @@ allocation + map and `pthread_create`.
   blocking call inside) before the id is returned, so a joiner holding the id always finds it.  Frees (join, reaper) and the reaper's `pthread_create` are
   outside the lock too.  `tests/gpud-threads.c`: with a 300 ms slot make, adopt and the 15 s log complete in 0.01 ms (old code: 240 ms); 16 threads x 300
   create/exit/join/adopt cycles return every slot.  (Its adopted-slot check now waits for the reaper deterministically; it failed intermittently before.)
-- ctx0 bind: ctx0 is a lease under `virgl_lock` everywhere in vrend (its own `force_ctx_0` calls included), so the bind cannot move off the lock without
-  patching every vrend entry.  Instead the lock is not taken into a bind that will wait: Mesa patch 0109 exports `ps5wl_egl_display_busy()` (threads waiting for
-  or holding a display mutex), `gpud_egl_gate_before_lock` asks it in `virgl_enter` before `virgl_lock` for binds: the proof thread and the idle poll skip the
-  turn, a request waits off the lock (2 s bound).  Guest-lane users (no ctx0 bind) keep the lock.  `tests/gpud-egl-gate.c`: with the display held 600 ms the
-  ungated proof thread holds the registry 580 ms and a guest-lane user waits 550 ms; gated it skips (0 ms) and the guest-lane user waits 0 ms.  Not covered: the
-  unbind in `virgl_end` and vrend's own context switches inside a lock hold still take the display mutex under `virgl_lock`; the 15 s ledger prints
-  `gpud egl gate: skipped= waited= waited_ms= timed_out=`.
+- The display mutex: `eglMakeCurrent` waits for it, so whoever holds it for long blocks every bind, and ctx0 is bound under `virgl_lock` (a lease in all of
+  vrend, its own `force_ctx_0` calls included), so a bind parked on the mutex parks every lock waiter.  A probe-and-skip gate in front of the bind was tried and
+  dropped (it hides who holds the mutex).  Mesa's `egl_relax` already releases the mutex around the driver call of most entry points; six were left holding
+  it across the whole call: `eglCreateContext` (Zink creates a Vulkan device context), `eglDestroyContext` (Zink waits for the context's batches to retire),
+  `eglDestroyImage`, and `MesaGLInteropEGLExportObject`/`FlushObjects` (flush and wait for the object).  Mesa patch 0109 relaxes them the way their siblings are:
+  a context or image is unlinked before its destroy (no other thread can look it up; `eglDestroySurface` is the model), the share context and the interop
+  context are held by a resource reference across the call, and the driver already runs a context's destruction unlocked when the last reference drops inside
+  `eglMakeCurrent`.  The patch dry-run applies on the patched tree and the patched `eglapi.c` has no compile error beyond the missing Mesa build
+  configuration (checked with clang in the build container); the console run is the proof.  Left as they are: `eglInitialize`/`eglTerminate` (once per
+  display) and `eglReleaseThread` (takes `TerminateLock` for reading, not the display mutex).  `virgl_end`'s unbind and vrend's context switches still take the
+  mutex under `virgl_lock`, so a driver call that waits inside `eglMakeCurrent` itself (relaxed, so not holding the mutex) can still hold `virgl_lock`.

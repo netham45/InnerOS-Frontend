@@ -23,7 +23,6 @@
 #include "gpud_limits.h"
 #include "gpud_shm.h"
 #include "venus_metrics.h"
-#include "gpud_egl_gate.h"
 #ifdef PS5WL_PS5
 #include "ps5log.h"
 #include "venus/vkr_renderer.h"
@@ -2531,13 +2530,6 @@ static void gpud_fe_tick(void)
     gpud_fe_report(now);
 #ifdef PS5WL_GPUD
     ps5wl_gpud_log_threads();
-    {
-        struct gpud_egl_gate_stats g;
-        gpud_egl_gate_stats(&g);
-        if (g.skipped || g.waited)
-            ps5log("gpud egl gate: skipped=%llu waited=%llu waited_ms=%llu timed_out=%llu (binds held off the renderer lock while an EGL display mutex was busy)",
-                   (unsigned long long)g.skipped, (unsigned long long)g.waited, (unsigned long long)g.waited_ms, (unsigned long long)g.timed_out);
-    }
 #if PS5WL_GPUD_STALL_SAMPLE
     ps5wl_gpud_log_kernel_threads();
 #endif
@@ -2973,9 +2965,6 @@ static bool virgl_enter(bool try_only, bool bind_ctx0)
 #if PS5WL_GPUD_PHASE_HIST
     const uint64_t ph_lock_t0 = ph_now_ns();
 #endif
-    /* A bind takes Mesa's display mutex; do not take virgl_lock into a wait for it (gpud_egl_gate.h).  Optional workers skip this turn, requests wait off the lock. */
-    if (bind_ctx0 && !gpud_egl_gate_before_lock(try_only))
-        return false;
     if (try_only) {
         if (virgl_registry_trylock())
             return false;

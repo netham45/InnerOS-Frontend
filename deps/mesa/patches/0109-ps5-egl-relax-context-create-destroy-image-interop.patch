@@ -1,0 +1,88 @@
+From: InnerOS
+Subject: [PATCH] egl: do not hold the display mutex across context creation/destruction, image destruction and GL interop
+
+Mesa's egl_relax drops the display mutex around the driver call of most entry points (eglMakeCurrent, eglCreateImage, eglCreateWindowSurface,
+eglDestroySurface, eglWaitClient, sync objects, ...).  Six were left holding it for the whole driver call:
+
+  eglCreateContext   Zink creates a Vulkan device context (descriptor pools, caches, a command buffer) and can wait on pages or the GPU
+  eglDestroyContext  Zink waits for the context's batches to retire before it destroys them
+  eglDestroyImage    the driver releases the image's GPU memory
+  MesaGLInteropEGLExportObject / FlushObjects   flush the context and wait for the exported object
+
+While one of them waits, every other EGL call of the process queues behind the display mutex, eglMakeCurrent included.  gpud runs one GL context per
+guest client plus ctx0 in one process, and binds ctx0 under its renderer lock: collect-pf95b session 63 had virgl_proof_main parked in
+eglMakeCurrent -> _eglLockDisplay with that lock held, every other lock waiter behind it, and the host block workers asleep in vmwait.
+
+The change is the one the other entry points already have.  A context is already unlinked (so no other thread can look it up) before its driver call
+in eglDestroyContext, exactly like eglDestroySurface; an image the same; a context being created is not yet linked and the share context is held
+(a resource reference) across the call, like the context eglCreateImage names; the interop calls hold their context the same way.  The driver already
+runs context destruction unlocked when the last reference drops inside eglMakeCurrent (dri2_make_current -> dri2_destroy_context).
+---
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -900,7 +900,10 @@
+       RETURN_EGL_ERROR(disp, EGL_BAD_MATCH, EGL_NO_CONTEXT);
+    }
+ 
+-   context = disp->Driver->CreateContext(disp, conf, share, attrib_list);
++   /* ps5wl: the driver's context creation can wait (pages, the GPU); the share context is held across it, the new one is not linked yet. */
++   egl_relax (disp, share ? &share->Resource : NULL) {
++      context = disp->Driver->CreateContext(disp, conf, share, attrib_list);
++   }
+    ret = (context) ? _eglLinkContext(context) : EGL_NO_CONTEXT;
+ 
+    RETURN_EGL_EVAL(disp, ret);
+@@ -918,6 +921,9 @@
+    _EGL_CHECK_CONTEXT(disp, context, EGL_FALSE);
+    _eglUnlinkContext(context);
+-   ret = disp->Driver->DestroyContext(disp, context);
++   /* ps5wl: unlinked above, so no other thread can look it up; destroying it waits for the context's batches. */
++   egl_relax (disp) {
++      ret = disp->Driver->DestroyContext(disp, context);
++   }
+ 
+    RETURN_EGL_EVAL(disp, ret);
+ }
+@@ -1886,6 +1892,9 @@
+ 
+    _eglUnlinkImage(img);
+-   ret = disp->Driver->DestroyImageKHR(disp, img);
++   /* ps5wl: unlinked above; releasing the image's memory can wait. */
++   egl_relax (disp) {
++      ret = disp->Driver->DestroyImageKHR(disp, img);
++   }
+ 
+    RETURN_EGL_EVAL(disp, ret);
+ }
+@@ -2847,10 +2856,12 @@
+    if (ret != MESA_GLINTEROP_SUCCESS)
+       return ret;
+ 
+-   if (disp->Driver->GLInteropExportObject)
+-      ret = disp->Driver->GLInteropExportObject(disp, ctx, in, out);
+-   else
++   if (disp->Driver->GLInteropExportObject) {
++      egl_relax (disp, ctx ? &ctx->Resource : NULL) {
++         ret = disp->Driver->GLInteropExportObject(disp, ctx, in, out);
++      }
++   } else
+       ret = MESA_GLINTEROP_UNSUPPORTED;
+ 
+    _eglUnlockDisplay(disp);
+    return ret;
+@@ -2869,10 +2880,12 @@
+    if (ret != MESA_GLINTEROP_SUCCESS)
+       return ret;
+ 
+-   if (disp->Driver->GLInteropFlushObjects)
+-      ret = disp->Driver->GLInteropFlushObjects(disp, ctx, count, objects, out);
+-   else
++   if (disp->Driver->GLInteropFlushObjects) {
++      egl_relax (disp, ctx ? &ctx->Resource : NULL) {
++         ret = disp->Driver->GLInteropFlushObjects(disp, ctx, count, objects, out);
++      }
++   } else
+       ret = MESA_GLINTEROP_UNSUPPORTED;
+ 
+    _eglUnlockDisplay(disp);
+    return ret;
