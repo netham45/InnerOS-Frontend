@@ -1,0 +1,21 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: a core without balloon runs is not demand (0126 against an older core)
+
+0126 asks the core for ONE balloon run (GET_RUN) for an exportable buffer the pool cannot place.  A core without runs answers EINVAL (its control entry rejects cmds above QUERY),
+and one without a balloon ENXIO / ENOSYS: the allocation falls through to the flexible spill exactly as before 0126, but 0126 also added the buffer's bytes to the starved counter, which
+raises gpud's standing reserve (up to 2 GiB for a minute) for demand no reserve can serve.  Only a refusal that more inflated groups would cure (EBUSY: no stretch of that many consecutive
+ready groups) counts.  ps5wl_radv_direct_fits asks RUNS first and says no on EINVAL, so routing is unchanged on an older core.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -829,7 +829,9 @@
+    if (run) {
+       rc = ps5_balloon_take_run(&radv_ps5_balloon_ops, groups, (uint32_t)groups_needed, out->cpu);
+       taken = groups[0].taken ? (uint32_t)groups_needed : 0;
+-      if (rc && !taken)             /* no run of that many consecutive groups ready: the policy raises the reserve (the guest inflates 2 MiB blocks) */
++      /* No run of that many consecutive groups ready: the policy raises the reserve (the guest inflates 2 MiB blocks).  A core without runs (EINVAL) or no balloon
++       * (ENXIO / ENOSYS) is not demand: counting it would raise the reserve for an allocation no reserve can serve. */
++      if (rc && !taken && rc != -EINVAL && rc != -ENXIO && rc != -ENOSYS && rc != EINVAL && rc != ENXIO && rc != ENOSYS)
+          __atomic_fetch_add(&radv_ps5_balloon_starved, mapped_bytes, __ATOMIC_RELAXED);
+    } else {
+       rc = ps5_balloon_take_many(&radv_ps5_balloon_ops, groups, count, out->cpu, &taken);
