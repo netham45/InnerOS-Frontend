@@ -446,9 +446,9 @@ GPU-side wait on something the host does after submitting (an event set after `v
 first form of this patch blocked the submitter in `radv_ps5_queue_claim` at the limit, where that wait deadlocks with the third
 `vkQueueSubmit`. It is now the same structure as `drm_sched`:
 
-- `radv_ps5_cs_submit` copies the words into the ring as before, fills the submission's slot (`radv_ps5_jobs[seq % 4096]`: the offsets of
-  its parts, its ticket in the AGC order, its stall record) and publishes it (`radv_ps5_feeder_publish`, under `submit_lock`, so in sequence
-  order), and returns. It makes no AGC call and does not wait for the GPU on the count or the words in flight.
+- `radv_ps5_cs_submit` copies the words into the ring as before, fills a job (the offsets of its parts, its stall record; since 0114 also
+  the tessellation ring change it carries) and publishes it (`radv_ps5_feeder_publish`, under `submit_lock`, so in sequence order), and
+  returns. It makes no AGC call and does not wait for the GPU on the count or the words in flight.
 - One feeder thread (`radv_ps5_feeder_body`) makes the AGC calls in sequence order (`radv_ps5_issue_parts`: the parts, a suspend point
   between them). The rule is `radv_ps5_feed_decide` in `radv_ps5_suspend.h`: while `RADV_PS5_HW_SUBMISSION_LIMIT` (2) submissions handed
   over are incomplete, or the words behind the last suspend point would pass `RADV_PS5_BACKLOG_MAX_DW`, it asks the kick thread for the
@@ -461,11 +461,8 @@ first form of this patch blocked the submitter in `radv_ps5_queue_claim` at the 
   their tickets still taken in turn; the refusing submission's own `vkQueueSubmit` has returned `VK_SUCCESS` by then.
 - The queue is shared by every device of the process (`device_refs`), so the limit is the process's, not each device's.
 
-What can still block a submitter: a claim waits when 4096 submissions are unfinished or when the ring range it needs is still held by an
-unfinished one (16 MiB of unfinished words, about 4 Mwords, where the word backlog used to stop it at 768 Kwords); a tessellation factor
-ring change waits for the queue to drain (it did); a clock read (`vkGetCalibratedTimestampsKHR`) takes its turn in the AGC order behind
-the published submissions, so it can wait for the queued work to be handed over. An application that queues more than 16 MiB of work
-ahead of a GPU-side wait on a host event can therefore still deadlock, as on a full ring of any size.
+What can still block a submitter: nothing waits for the GPU any more, see "PS5 vkQueueSubmit never waits for the GPU" below (patch 0114;
+0113 alone left the ring claim, a tessellation factor ring change and a clock read).
 
 Throughput, in the host model of `radv-suspend-parts.c` (the submitter publishes without waiting; the feeder hands over by the rule above and
 asks for the suspend point when it waits, otherwise the kick cadence applies; a GPU that runs submissions in order once a suspend point
@@ -491,6 +488,45 @@ sets the event and everything runs in order (a submitter blocked at the limit wo
 parts each, 1,000
 submissions in order, at most 2 in flight, a suspend point after every part but the last; AGC refusing the third submission marks the queue
 lost, drops the rest and ends every ticket. Mutants (limit 3, no suspend point request before the wait, no limit) fail.
+
+## PS5 vkQueueSubmit never waits for the GPU (patch 0114)
+
+After 0113 a submitter still waited for the GPU in four places, so a GPU-side wait on a host event set after `vkQueueSubmit` returns could
+deadlock it once the application had queued more than the ring holds (16 MiB, about 4 Mwords). On amdgpu a submission's IBs are
+referenced from the ring by pointer, not copied into it, so the ring cannot make `vkQueueSubmit` block. AGC takes the words of each part
+in one contiguous range, so they are still copied (referencing the command buffers' own memory would need indirect-buffer packets to
+chain their pieces, which nothing here has run on the console); what changed is where the copy waits:
+
+- **Ring space.** `radv_ps5_queue_place` (`submit_lock` held) claims a ring range or a buffer of its own without waiting
+  (`radv_ps5_queue_claim(..., may_wait = false)` returns `would_block` when all 4096 records are in use, the range is still held by an
+  unfinished submission, or no memory for a large buffer), and otherwise puts the words in host memory ("staged"). The feeder copies a
+  staged submission into the ring when it hands it to AGC, and makes the claim's wait there (`may_wait = true`, lock dropped; the
+  submissions before it are all handed over, so they complete). Ring ranges are given out in sequence order: a later submission holding
+  a range an earlier one needs could never complete before the earlier is handed to AGC, so while any submission is staged
+  (`queue->staged_pending`) every later one is too. Staged words are not bounded (the job queue of `drm_sched` is not either), so an
+  application that never waits for its work grows host memory; the 4096 record limit no longer limits submissions (jobs are
+  malloc'ed, not slots by sequence number).
+- **Tessellation factor ring.** `sceAgcDriverSetTFRing` waits for an idle GPU, so the submitter no longer calls it. The first submission
+  that needs a ring (or RADV's off-chip parameter) carries the call (`job->set_tf_ring`, `set_hs_offchip`; the queue's bookkeeping is
+  updated when it is published); the feeder makes it in order, after every submission before it has completed and before it hands the
+  submission over. A submission with no command stream does not trigger it any more (the next one does; it draws nothing).
+- **AGC order.** The tickets (`radv_ps5_queue_agc_ticket/begin/end/quiesce`) are gone: the feeder is the only AGC caller in sequence
+  order, and one mutex (`radv_ps5_agc_lock`) keeps its calls (not the suspend point, which waits for the GPU) apart from the clock read's.
+- **Clock read** (`vkGetCalibratedTimestampsKHR`): it makes its AGC call at once, without a ticket behind the published submissions and
+  without `submit_lock`. It still waits for its value, which the GPU writes after the (at most two) submissions it has been handed;
+  amdgpu reads a register here and AGC has none, so that wait cannot go. A caller no longer waits for the software queue.
+- The pf `RING_WAIT` spans of the claim are no longer emitted (it does not wait on the submitter's thread).
+
+What can still fail a submitter: `malloc` (for staged words the submission fails with `VK_ERROR_DEVICE_LOST`, for the job the queue is also marked lost). Nothing in `vkQueueSubmit`
+waits for the GPU.
+
+Host tests (`deps/mesa/tests/radv-suspend-parts.py` cuts `radv_ps5_queue_retire`/`claim`/`place` and the feeder out of `radv_ps5_cs.c` and
+runs them with real threads against a fake AGC and GPU, `radv-ps5-feeder.c`; the GPU fake checks that the words it runs are still what was
+written): with the first submission's GPU work waiting for an event the host sets only after the last `vkQueueSubmit` returned, all return
+and AGC holds 2 and no more, then everything runs in order, for 12 small submissions, for 20 of 1.2 MiB (24 MiB, more than the ring), for
+submissions too large to share the ring, for 5,000 of 64 words (more than 4096 records); the staging rule (a submission that would fit
+waits behind a staged one); the tessellation ring change (not made while an earlier submission is incomplete, made before the next is
+handed over). Mutants (the claim waits, the staging rule dropped, the tessellation call without the idle wait) fail.
 
 ## PS5 GC 10.1 geometry-engine hang workarounds (patch 0101)
 

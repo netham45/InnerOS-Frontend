@@ -64,20 +64,24 @@ def main():
     platform = (winsys / 'radv_ps5_platform.c').read_text()
     header = (winsys / 'radv_ps5_suspend.h').read_text()
 
-    # patch 0113: the software queue and its feeder thread, run for real. The code from the issue calls to radv_ps5_cs_submit is cut out of
-    # radv_ps5_cs.c and compiled into radv-ps5-feeder.c with the AGC, the GPU and the queue services faked.
-    begin = cs.find('/* What the AGC calls of one submission need (radv_ps5_issue_parts). */')
-    end = cs.find('static VkResult\nradv_ps5_cs_submit(')
-    check(0 <= begin < end, 'radv_ps5_cs.c: the issue calls and the feeder lie before radv_ps5_cs_submit')
-    if 0 <= begin < end:
+    # patches 0113 and 0114: the ring and its records (retire, claim, place) and the software queue with its feeder thread, run for real.
+    # Both pieces are cut out of radv_ps5_cs.c and compiled into radv-ps5-feeder.c with the AGC, the GPU and the queue services faked.
+    ring_begin = cs.find('/* Forgets the ring records the GPU has finished with.')
+    ring_end = cs.find("/* A run of a submission's words that must go to the GPU in one AGC submission:")
+    feeder_begin = cs.find('/* What the AGC calls of one submission need (radv_ps5_issue_parts). */')
+    feeder_end = cs.find('static VkResult\nradv_ps5_cs_submit(')
+    check(0 <= ring_begin < ring_end < feeder_begin < feeder_end,
+          'radv_ps5_cs.c: the ring code and the issue calls with the feeder lie before radv_ps5_cs_submit')
+    if 0 <= ring_begin < ring_end < feeder_begin < feeder_end:
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / 'radv-ps5-feeder.inc').write_text(cs[begin:end])
+            (Path(tmp) / 'radv-ps5-ring.inc').write_text(cs[ring_begin:ring_end])
+            (Path(tmp) / 'radv-ps5-feeder.inc').write_text(cs[feeder_begin:feeder_end])
             exe = Path(tmp) / 'radv-ps5-feeder'
             built = subprocess.run([args.cc, '-O1', '-Wall', '-Werror', '-pthread', '-I', str(winsys), '-I', tmp,
                                     str(HERE / 'radv-ps5-feeder.c'), '-o', str(exe)], text=True, capture_output=True)
             check(built.returncode == 0, 'compile radv-ps5-feeder.c:\n' + built.stderr)
             if built.returncode == 0:
-                ran = subprocess.run([str(exe)], text=True, capture_output=True, timeout=120)
+                ran = subprocess.run([str(exe)], text=True, capture_output=True, timeout=300)
                 sys.stdout.write(ran.stdout)
                 sys.stderr.write(ran.stderr)
                 check(ran.returncode == 0, 'radv-ps5-feeder.c')
@@ -129,11 +133,40 @@ def main():
     check(claim is not None and 'radv_ps5_backlog_must_wait' not in claim and 'radv_ps5_feed_decide' not in claim
           and 'radv_ps5_hw_queue_full' not in claim, 'claim does not wait for the hardware queue')
     submit = function_body(cs, 'radv_ps5_cs_submit')
-    check(submit is not None and 'radv_ps5_issue_parts(' not in submit and 'radv_ps5_queue_agc_begin(' not in submit
-          and 'radv_ps5_queue_agc_end(' not in submit, 'radv_ps5_cs_submit makes no AGC call')
-    check(submit is not None and re.search(r'job->ticket = radv_ps5_queue_agc_ticket\(queue\);.*?radv_ps5_feeder_publish\(queue, seq\);\s*'
-                                           r'simple_mtx_unlock\(&queue->submit_lock\);', submit, re.S),
-          'the submission takes its ticket and is published to the feeder under submit_lock')
+    check(submit is not None and 'radv_ps5_issue_parts(' not in submit and 'radv_ps5_queue_agc' not in submit, 'radv_ps5_cs_submit makes no AGC call')
+    check(submit is not None and re.search(r'radv_ps5_feeder_publish\(queue, job\);\s*simple_mtx_unlock\(&queue->submit_lock\);', submit),
+          'the submission is published to the feeder under submit_lock')
+
+    # patch 0114: nothing in vkQueueSubmit waits for the GPU. The words are placed without waiting (a ring range or host memory the feeder
+    # copies from), the tessellation factor ring change rides on the submission and is made by the feeder, the clock read takes no place
+    # in a queue order, and the ticket machinery is gone.
+    check(submit is not None and 'radv_ps5_queue_place(queue, count, seq, &staged)' in submit and 'radv_ps5_queue_wait' not in submit
+          and 'radv_ps5_queue_claim(' not in submit and 'goto retry' not in submit,
+          'radv_ps5_cs_submit places its words without waiting and has no wait for the GPU')
+    check(submit is not None and 'radv_ps5_set_tess_factor_ring(' not in submit and 'radv_ps5_set_hs_offchip_param(' not in submit
+          and 'job->set_tf_ring = change_tf_ring;' in submit and 'job->set_hs_offchip = set_hs_offchip;' in submit,
+          'the tessellation factor ring and off-chip parameter calls are carried by the submission, not made by it')
+    check(claim is not None and len(re.findall(r'radv_ps5_queue_wait_unlocked\(', claim)) == 2
+          and len(re.findall(r'if \(!may_wait\) \{\s*\*would_block = true;\s*return NULL;\s*\}\s*(?:if \(!)?radv_ps5_queue_wait_unlocked\(', claim)) == 2,
+          'claim waits for the GPU only when it may, and says it would block otherwise')
+    place = function_body(cs, 'radv_ps5_queue_place')
+    check(place is not None and 'radv_ps5_queue_claim(queue, count, seq, false, &retry, &would_block)' in place and 'staged_pending' in place
+          and 'malloc(' in place, 'radv_ps5_queue_place claims without waiting and falls back to host memory, in sequence order')
+    feeder = function_body(cs, 'radv_ps5_feeder_body')
+    check(feeder is not None and 'radv_ps5_queue_claim(queue, count, job->issue.seq, true, &retry, &would_block)' in feeder
+          and 'radv_ps5_feed_newest(' in feeder and 'radv_ps5_set_tess_factor_ring(' in feeder and 'radv_ps5_set_hs_offchip_param(' in feeder
+          and feeder.index('radv_ps5_feed_newest(') < feeder.index('radv_ps5_set_tess_factor_ring(') < feeder.index('radv_ps5_issue_parts('),
+          'the feeder gives staged words their ring range and sets the tessellation ring after the GPU has idled, before the parts')
+    clock = function_body(cs, 'radv_ps5_read_gpu_clock')
+    check(clock is not None and 'submit_lock' not in clock and 'agc_ticket' not in clock and 'simple_mtx_lock(&radv_ps5_agc_lock)' in clock,
+          'the clock read takes no place in the submission order and no submit_lock')
+    winsys_c = (winsys / 'radv_ps5_winsys.c').read_text()
+    winsys_h = (winsys / 'radv_ps5_winsys.h').read_text()
+    check('agc_ticket' not in winsys_c + winsys_h + cs and 'agc_quiesce' not in winsys_c + winsys_h + cs and 'agc_serving' not in winsys_c + winsys_h,
+          'the AGC ticket machinery is gone')
+    check('simple_mtx_lock(&radv_ps5_agc_lock);' in (function_body(cs, 'radv_ps5_issue_submit') or '')
+          and 'radv_ps5_agc_lock' in (function_body(cs, 'radv_ps5_feeder_body') or ''),
+          'the feeder\'s AGC calls and the clock read exclude one another by radv_ps5_agc_lock')
     feeder = function_body(cs, 'radv_ps5_feeder_body')
     check(feeder is not None and 'radv_ps5_feed_decide(' in feeder and 'radv_ps5_issue_parts(' in feeder
           and feeder.index('radv_ps5_kick_urgent_hint();') < feeder.index('radv_ps5_queue_wait_seq(queue, wait_seq, OS_TIMEOUT_INFINITE)')
