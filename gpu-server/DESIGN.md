@@ -1962,7 +1962,7 @@ keeps 1.001x its SPIR-V (`vk_common_CreateShaderModule`) until it is destroyed, 
 - Large-block heap (`common/bigheap`): blocks >= 64 KiB (<= 32 MiB, alignment <= 16 KiB) of the executable and, through `ps5wl_malloc & co.` (dynamic
   exports, weak in `deps/mesa/ps5_alloc_dso_wrap.c`), of the Mesa DSOs come from 32 MiB chunks of direct memory (type 12, prot 0x33, the thread-stack
   mapping), the pool that has ~2.7 GB free, instead of the SDK allocator's domain-0 / flexible memory.  Everything else, and every request it declines
-  (cap `PS5WL_BIGHEAP_MIB` default 1024, `PS5WL_BIGHEAP_RESERVE_MIB` default 1024 of direct memory left to the GPU/guest/stacks, headroom or backend refusal,
+  (cap `PS5WL_BIGHEAP_MIB` default 1536, `PS5WL_BIGHEAP_RESERVE_MIB` default 1024 of direct memory left to the GPU/guest/stacks, headroom or backend refusal,
   another thread growing), stays on the SDK allocator; free/realloc/usable_size route by address.  A fully free chunk is returned while the other chunks hold
   half a chunk free; the last chunk stays.  `heap-big:` line with the memory sample (chunks, mapped, live, peak, fallbacks by reason).  Host test
   `common/bigheap/test/bigheap.c` (gcc -O2, ASan/UBSan, clang): first fit and coalescing, cap, release, headroom back-off, router semantics (calloc, realloc
@@ -2006,3 +2006,11 @@ allocation + map and `pthread_create`.
 - Mesa's threads already have pooled direct-memory stacks: `u_thread_create` and every `util_queue` thread go through `thrd_create`, which patch 0023 sends to
   `ps5wl_thread_create` (2 MiB direct slots reused after the join); the console ledger shows `direct_slots=141 free=0 pooled_threads=141 fallback=0` during the
   burst (no default-stack fallback).  The only Mesa `pthread_create` calls left are the display-WSI wait/hotplug threads, which a headless gpud never starts.
+- `PS5WL_BIGHEAP_MIN` (64 KiB) kept, cap raised from 1024 to 1536 MiB.  From the pf95b session data: in the session-62 burst (15 new contexts) the anonymous map
+  grew +539 MiB in regions of 64-256 KiB and +114 MiB in 256 KiB-1 MiB, but only +31 MiB in regions of 16-64 KiB and +10 MiB in the >8 MiB regions that hold the
+  small-block arenas (231 -> 241 MiB); malloc_stats inuse grew 233 -> 821 MB.  So at most ~10-40 MB of the ~590 MB burst growth is below 64 KiB: a 32 KiB
+  threshold could move part of that, and pays up to 16 KiB of page rounding per block (17% on average for a block of 32-64 KiB, 33% at 48 KiB) plus a run-table
+  scan per block; the data does not show a gain worth that.  The 233 MB baseline is small-block arena (the >8 MiB regions: 231 MiB at 185 s) and does not grow in
+  bursts.  The 1024 MiB cap was at the measured demand (session 63: ~1.0 GB above the baseline) and HangLive's 09:05 death had 39 RADV devices (~2 GB at ~55 MB
+  each), so the cap is 1536 MiB; the reserve, not the cap, bounds the heap against the GPU.  `heap-big:` `fb_cap` / `fb_headroom` / `fb_full` on the console say
+  which limit binds; a request-size histogram below 64 KiB needs the census run (`heap-site:` / census size classes), which no existing run has.

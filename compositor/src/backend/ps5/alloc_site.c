@@ -33,11 +33,12 @@ int __real_munmap(void *address, size_t size);
 
 /* The executable's heap is common/bigheap/ps5wl_heap_route.c (large blocks from direct memory, the rest from the SDK allocator); these wrappers add
  * the census on top, and the Mesa DSOs call the same ps5wl_* entry points through the dynamic exports (deps/mesa/ps5_alloc_dso_wrap.c). */
-/* Large blocks from direct memory unless PS5WL_BIGHEAP_MIB=0.  The cap is what the heap may hold at once (default 1024 MiB: the flexible pool it
- * replaces is 1 GiB); PS5WL_BIGHEAP_RESERVE_MIB (default 1024) is the direct memory left to the GPU, the guest and the thread stacks. */
+/* Large blocks from direct memory unless PS5WL_BIGHEAP_MIB=0.  The cap is what the heap may hold at once (default 1536 MiB: the pf95b bursts held 0.85-1.0 GB of
+ * blocks >= 64 KiB with 12-15 new Venus contexts, and a run with 39 devices would want ~2 GB); PS5WL_BIGHEAP_RESERVE_MIB (default 1024) is the direct memory
+ * left to the GPU, the guest and the thread stacks, and is what actually bounds the heap while direct memory is short (largest free run 2.6-3.0 GB in the logs). */
 __attribute__((constructor)) static void bigheap_start(void) {
 	const char *cap = getenv("PS5WL_BIGHEAP_MIB"), *reserve = getenv("PS5WL_BIGHEAP_RESERVE_MIB");
-	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 1024, reserve_mib = reserve ? strtoull(reserve, NULL, 10) : 1024;
+	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 1536, reserve_mib = reserve ? strtoull(reserve, NULL, 10) : 1024;
 	if (cap_mib) ps5wl_bigheap_init(&ps5wl_bigheap_ps5_backend, cap_mib << 20, reserve_mib << 20);
 }
 
