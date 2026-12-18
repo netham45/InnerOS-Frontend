@@ -71,9 +71,13 @@ void ps5wl_census_reset(void);
  * probe and a few relaxed atomics; no lock, no allocation, no thread-local. */
 void ps5wl_census_thread_set(unsigned owner, unsigned role);   /* role 0 keeps the current role */
 unsigned ps5wl_census_thread_owner(void);
+/* The calling thread is ending: its slot is freed when nothing it allocated is outstanding, otherwise kept as a `dead` row (owner, role and the bytes its blocks
+ * still hold: what a finished thread left behind) until those blocks are freed, so the next thread on the same pthread structure starts from zero. */
+void ps5wl_census_thread_exit(void);
 struct ps5wl_census_thread_row {
     unsigned slot, owner, role;
-    uintptr_t key;                              /* pthread_self() of the thread (a reused thread struct keeps its slot) */
+    uintptr_t key;                              /* pthread_self() of the thread (| 1 for a dead row) */
+    unsigned dead;                              /* 1: the thread has ended; live is what its blocks still hold */
     uint64_t live, peak, alloc_n, alloc_bytes, free_n, xfree_bytes;   /* bytes are malloc_usable_size; xfree = bytes of its blocks freed by another thread */
 };
 /* Threads that have allocated, up to max rows; returns the count. */

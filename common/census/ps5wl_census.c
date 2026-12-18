@@ -103,12 +103,36 @@ static inline uint64_t mix(uint64_t x)
     return x;
 }
 
-/* Ledger slot + 1 of the calling thread (0 when the table is full).  pthread_self() reads the thread pointer: no allocation, no thread-local
- * variable.  A thread struct the allocator reuses for a new thread keeps its slot and counters. */
+/* Ledger slot + 1 of the calling thread (0 when the table is full).  pthread_self() reads the thread pointer: no allocation, no thread-local variable.
+ * The allocator reuses a thread structure for a new thread, so a thread that ends calls ps5wl_census_thread_exit: its slot is freed when nothing it
+ * allocated is outstanding, and otherwise kept as an orphan under the key (pthread_self() | 1, never a thread pointer) so that the next thread on the
+ * same structure claims a fresh slot and starts from zero; the orphan keeps its owner and role and what its blocks still hold (the heap a finished thread
+ * left behind), and is recycled once those blocks are freed.  A slot being recycled holds RESERVED_KEY while its counters are zeroed. */
+#define ORPHAN_BIT ((uintptr_t)1)
+#define RESERVED_KEY UINTPTR_MAX
+static void slot_zero(struct tslot *t)
+{
+    atomic_store_explicit(&t->owner, 0, RELAXED);
+    atomic_store_explicit(&t->role, 0, RELAXED);
+    atomic_store_explicit(&t->live, 0, RELAXED);
+    atomic_store_explicit(&t->peak, 0, RELAXED);
+    atomic_store_explicit(&t->alloc_n, 0, RELAXED);
+    atomic_store_explicit(&t->alloc_bytes, 0, RELAXED);
+    atomic_store_explicit(&t->free_n, 0, RELAXED);
+    atomic_store_explicit(&t->free_bytes, 0, RELAXED);
+    atomic_store_explicit(&t->xfree_bytes, 0, RELAXED);
+}
 static inline uint32_t thread_tag(void)
 {
     const uintptr_t me = (uintptr_t)pthread_self();
     const uint64_t h = mix((uint64_t)me);
+    /* the thread's own slot first: a recyclable orphan earlier in the chain must not shadow it */
+    for (unsigned n = 0; n < THREAD_PROBES; ++n) {
+        const unsigned i = (unsigned)((h + n) & (THREADS - 1u));
+        const uintptr_t k = atomic_load_explicit(&tslots[i].key, RELAXED);
+        if (k == me) return i + 1u;
+        if (k == 0) break;                        /* a slot is never emptied again (an ended thread's slot becomes an orphan), so the chain ends here */
+    }
     for (unsigned n = 0; n < THREAD_PROBES; ++n) {
         const unsigned i = (unsigned)((h + n) & (THREADS - 1u));
         struct tslot *t = &tslots[i];
@@ -118,6 +142,14 @@ static inline uint32_t thread_tag(void)
             uintptr_t expected = 0;
             if (atomic_compare_exchange_strong_explicit(&t->key, &expected, me, memory_order_acq_rel, RELAXED) || expected == me)
                 return i + 1u;
+        } else if ((k & ORPHAN_BIT) && k != RESERVED_KEY && atomic_load_explicit(&t->live, RELAXED) == 0) {
+            /* an orphan whose blocks are all freed: recycle it for this thread */
+            uintptr_t expected = k;
+            if (atomic_compare_exchange_strong_explicit(&t->key, &expected, RESERVED_KEY, memory_order_acq_rel, RELAXED)) {
+                slot_zero(t);
+                atomic_store_explicit(&t->key, me, memory_order_release);
+                return i + 1u;
+            }
         }
     }
     atomic_fetch_add_explicit(&tslot_full, 1, RELAXED);
@@ -696,6 +728,23 @@ unsigned ps5wl_census_thread_owner(void)
     return tag ? atomic_load_explicit(&tslots[tag - 1u].owner, RELAXED) : 0;
 }
 
+/* The calling thread is ending (gpud_threads.c, the pthread_create wrapper): see thread_tag.  Looks the slot up, never claims one. */
+void ps5wl_census_thread_exit(void)
+{
+    const uintptr_t me = (uintptr_t)pthread_self();
+    const uint64_t h = mix((uint64_t)me);
+    for (unsigned n = 0; n < THREAD_PROBES; ++n) {
+        struct tslot *t = &tslots[(unsigned)((h + n) & (THREADS - 1u))];
+        const uintptr_t k = atomic_load_explicit(&t->key, RELAXED);
+        if (k == 0) return;
+        if (k != me) continue;
+        if ((long long)atomic_load_explicit(&t->live, RELAXED) == 0)
+            slot_zero(t);                                           /* nothing outstanding: a clean orphan, no row, recycled by the next claim */
+        atomic_store_explicit(&t->key, me | ORPHAN_BIT, memory_order_release);   /* never 0: a probe chain must not get a gap */
+        return;
+    }
+}
+
 static uint64_t nonneg(uint64_t v) { return (int64_t)v < 0 ? 0 : v; }   /* a free can be counted a moment before its allocation */
 
 unsigned ps5wl_census_threads(struct ps5wl_census_thread_row *rows, unsigned max)
@@ -708,7 +757,7 @@ unsigned ps5wl_census_threads(struct ps5wl_census_thread_row *rows, unsigned max
         rows[n++] = (struct ps5wl_census_thread_row){
             .slot = i, .key = key,
             .owner = atomic_load_explicit(&t->owner, RELAXED), .role = atomic_load_explicit(&t->role, RELAXED),
-            .live = nonneg(atomic_load_explicit(&t->live, RELAXED)), .peak = atomic_load_explicit(&t->peak, RELAXED),
+            .dead = (key & ORPHAN_BIT) != 0, .live = nonneg(atomic_load_explicit(&t->live, RELAXED)), .peak = atomic_load_explicit(&t->peak, RELAXED),
             .alloc_n = atomic_load_explicit(&t->alloc_n, RELAXED), .alloc_bytes = atomic_load_explicit(&t->alloc_bytes, RELAXED),
             .free_n = atomic_load_explicit(&t->free_n, RELAXED), .xfree_bytes = atomic_load_explicit(&t->xfree_bytes, RELAXED),
         };

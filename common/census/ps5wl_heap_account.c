@@ -201,8 +201,8 @@ static unsigned text_locked(struct snapshot *s, ps5wl_census_emit_fn emit, void 
         qsort(s->th, s->nth, sizeof(s->th[0]), by_live_thread);
         for (unsigned i = 0; i < s->nth && i < 24u; ++i) {
             const struct ps5wl_census_thread_row *r = &s->th[i];
-            snprintf(line, sizeof(line), "heap-thread: slot=%u owner=%u role=%u live=%llu peak=%llu allocs=%llu xfree=%llu", r->slot, r->owner, r->role,
-                     (unsigned long long)r->live, (unsigned long long)r->peak, (unsigned long long)r->alloc_n, (unsigned long long)r->xfree_bytes);
+            snprintf(line, sizeof(line), "heap-thread: slot=%u owner=%u role=%u live=%llu peak=%llu allocs=%llu xfree=%llu dead=%u", r->slot, r->owner, r->role,
+                     (unsigned long long)r->live, (unsigned long long)r->peak, (unsigned long long)r->alloc_n, (unsigned long long)r->xfree_bytes, r->dead ? 1u : 0u);
             emit(ctx, line); ++lines;
         }
         for (unsigned i = 0; i < s->nsite; ++i) {

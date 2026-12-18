@@ -51,7 +51,8 @@ void wire_setup(struct wire *w, const struct wire_ids *ids)
     VkDevice device = (VkDevice)H(ids->device);
     vn_encode_vkCreateDevice(&enc, 0, phys, &dci, NULL, &device);
 
-    const VkDeviceQueueInfo2 qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, .queueFamilyIndex = 0, .queueIndex = 0 };
+    const VkDeviceQueueTimelineInfoMESA timeline = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_TIMELINE_INFO_MESA, .ringIdx = 1 };
+    const VkDeviceQueueInfo2 qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, .pNext = &timeline, .queueFamilyIndex = 0, .queueIndex = 0 };
     VkQueue queue = (VkQueue)H(ids->queue);
     vn_encode_vkGetDeviceQueue2(&enc, 0, device, &qi, &queue);
     end(w, &enc);
@@ -142,7 +143,8 @@ void wire_record_submit(struct wire *w, const struct wire_ids *ids)
     vn_encode_vkEndCommandBuffer(&enc, 0, cb);
     const VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
     vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 1, &si, (VkFence)H(ids->fence));
-    vn_encode_vkDeviceWaitIdle(&enc, 0, device);
+    const VkFence fence = (VkFence)H(ids->fence);
+    vn_encode_vkWaitForFences(&enc, 0, device, 1, &fence, VK_TRUE, UINT64_MAX);   /* the renderer refuses vkDeviceWaitIdle and vkQueueWaitIdle */
     end(w, &enc);
 }
 

@@ -25,7 +25,7 @@ void wire_setup(struct wire *w, const struct wire_ids *ids);
 /* a command pool and two command buffers, a buffer with memory bound, a descriptor set layout, pool and set (updated), a compute shader module, a pipeline layout and
  * pipeline, a fence */
 void wire_objects(struct wire *w, const struct wire_ids *ids);
-/* record a dispatch on cb[0], submit it with the fence, vkDeviceWaitIdle */
+/* record a dispatch on cb[0], submit it with the fence, vkWaitForFences */
 void wire_record_submit(struct wire *w, const struct wire_ids *ids);
 /* destroy the objects of wire_objects, then the device and the instance */
 void wire_teardown(struct wire *w, const struct wire_ids *ids);

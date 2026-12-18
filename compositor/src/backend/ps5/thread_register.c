@@ -14,6 +14,7 @@ struct registered_start {
     void *(*start)(void *);
     void *arg;
 };
+extern void ps5wl_census_thread_exit(void) __attribute__((weak));
 
 static void *registered_main(void *p)
 {
@@ -22,6 +23,7 @@ static void *registered_main(void *p)
     if (gpud_thread_register_entry) gpud_thread_register_entry("thread", (void *)s.start);
     void *result = s.start(s.arg);
     if (gpud_thread_unregister) gpud_thread_unregister();
+    if (ps5wl_census_thread_exit) ps5wl_census_thread_exit();   /* the ledger slot of this thread (common/census): freed, or kept as a dead row */
     return result;
 }
 

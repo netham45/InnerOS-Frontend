@@ -2226,3 +2226,16 @@ starting its helpers): `st_create_context` 41.7 MB in 49 blocks (0.85 MB each), 
 `zink_context_create` 5.3 MB (49), `create_batch_state` 3.8 MB (63): 85 MB, about 1.7 MB per guest GL context.  The 344 command buffers stay while no Venus context is alive
 (they are Zink's, not a Venus device's), and the heap is flat once the context count is.  The thread-by-entry census shows 11 constant long-lived `thread_routine` threads and no
 thread outliving its context.  No per-context leak is established; a real-code teardown test with a Vulkan instance would need the guest wire for vkCreateInstance and the device children.
+
+### Full-lifecycle test on a real Vulkan driver, and the ledger slot fix (2026-12-18)
+
+`tests/venus-context-lifecycle.c` (meson option `-Dvenus_driver_dir=<a Mesa source tree>`; `tests/venus-wire.c` encodes the guest's stream with the Venus driver's own generated encoders from
+that tree, over `tests/venus-driver-shim`) runs real Venus contexts on lavapipe (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`): vkCreateInstance, vkEnumeratePhysicalDevices,
+vkCreateDevice with a queue (vkGetDeviceQueue2 with a timeline ring index), a command pool and two command buffers, a buffer with memory bound, a descriptor set layout, pool and
+updated set, a shader module, a pipeline layout and compute pipeline, a fence, a recorded dispatch, a vkQueueSubmit and vkWaitForFences (the renderer refuses vkDeviceWaitIdle and
+vkQueueWaitIdle); half of the contexts then destroy everything, the other half leave every object to `vkr_context_destroy` (the killed guest process); 8 contexts in a burst, destroyed
+at one barrier.  LeakSanitizer (ASan build): no leak report.  ThreadSanitizer (c11 shim): clean.  Resident set over the later rounds, plain build: +1906 KiB per context over 6 rounds, +684
+over 12, +165 over 24, +41 over 48, +14 over 96 (a warm-up that converges, not a per-context cost): no per-context leak in vkr or our patches on this driver.  RADV-PS5 itself cannot run on the host.
+The ledger: a slot was one `pthread_self()` value for ever, so a new thread on a reused pthread structure inherited the old thread's counters and owner.  `ps5wl_census_thread_exit` (called when a
+pooled or wrapped thread ends) now turns the slot into an orphan keyed `pthread_self()|1`: it keeps its owner, role and the bytes its blocks still hold (a `dead=1` heap-thread row: what a finished
+thread left behind), the next thread on the structure claims a fresh slot and starts from zero, and an orphan whose blocks are freed is recycled (`tests/thread-slots.c` in common/census).
