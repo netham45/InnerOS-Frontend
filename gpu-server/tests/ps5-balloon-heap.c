@@ -4,59 +4,74 @@
 #include <stdio.h>
 #include <string.h>
 
+#define G PS5_BALLOON_GROUP_BYTES
+#define N 64u
+
+/* The core and the SDK as one model: the guest owns a group until TAKE, the buffer's view exists between map and unmap, PUT needs the view gone. */
 struct model {
-    unsigned calls;
-    bool guest_owns, gpu_busy, mapped, unmap_fails;
-    uint64_t sdk_offset, guest_off, epoch;
-    uint8_t cpu[PS5_BALLOON_GROUP_BYTES], gpu[PS5_BALLOON_GROUP_BYTES];
+    unsigned next, ready;                /* the core hands out groups 0..ready-1 in this order */
+    uint64_t sdk[N];                     /* the SDK offset of each handed-out group */
+    uint8_t guest_owns[N], view[N];      /* per group index in hand-out order */
+    unsigned maps, unmaps, puts, gets;
+    bool gpu_busy, unmap_fails, put_fails;
+    unsigned taken_by_off[N];
 };
 
-enum { TAKE = 1, MAP = 2, GPU = 3, RETIRE = 4, UNMAP = 5, PUT = 6 };
+static unsigned index_of(struct model *m, uint64_t off) { (void)m; return (unsigned)(off / G); }
+
 static int take(void *opaque, struct ps5_balloon_group *g)
 {
     struct model *m = opaque;
-    assert(m->guest_owns && !m->mapped);
-    m->calls = m->calls * 10 + TAKE;
-    m->guest_owns = false;
-    *g = (struct ps5_balloon_group){.guest_off = m->guest_off, .epoch = m->epoch,
-        .sdk_offset = m->sdk_offset, .pa = UINT64_C(0x400000)};
+    if (m->next >= m->ready) return -EBUSY;
+    const unsigned i = m->next++;
+    assert(m->guest_owns[i]);
+    m->guest_owns[i] = 0;
+    m->gets++;
+    *g = (struct ps5_balloon_group){.guest_off = (uint64_t)i * G, .epoch = 100 + i, .sdk_offset = m->sdk[i], .pa = 0x4000000 + (uint64_t)i * G};
     return 0;
 }
-static int map(void *opaque, void *va, uint64_t sdk_offset)
+static int map(void *opaque, void *va, uint64_t bytes, uint64_t sdk_offset)
 {
     struct model *m = opaque;
-    assert(va && sdk_offset == m->sdk_offset && !m->guest_owns && !m->mapped);
-    m->mapped = true;
-    m->calls = m->calls * 10 + MAP;
+    assert(va && bytes && bytes % G == 0);
+    unsigned first = N;
+    for (unsigned i = 0; i < N; i++) if (m->sdk[i] == sdk_offset && !m->guest_owns[i]) first = i;
+    assert(first != N);
+    for (uint64_t k = 0; k < bytes / G; k++) {
+        assert(m->sdk[first + k] == sdk_offset + k * G);      /* a run is consecutive in the SDK */
+        assert(!m->view[first + k] && !m->guest_owns[first + k]);
+        m->view[first + k] = 1;
+    }
+    m->maps++;
     return 0;
 }
-static int unmap(void *opaque, void *va)
+static int unmap(void *opaque, void *va, uint64_t bytes)
 {
     struct model *m = opaque;
-    assert(va && m->mapped && !m->gpu_busy);
+    assert(va && bytes % G == 0 && !m->gpu_busy);
     if (m->unmap_fails) return -EIO;
-    m->mapped = false;
-    m->calls = m->calls * 10 + UNMAP;
+    /* the run is named by its address: groups are in buffer order, so the first group of this run is (va - base) / G */
+    extern uint8_t *g_base;
+    const unsigned first = (unsigned)(((uint8_t *)va - g_base) / G);
+    for (uint64_t k = 0; k < bytes / G; k++) {
+        assert(m->view[first + k]);
+        m->view[first + k] = 0;
+    }
+    m->unmaps++;
     return 0;
 }
 static int put(void *opaque, uint64_t guest_off, uint64_t epoch)
 {
     struct model *m = opaque;
-    assert(guest_off == m->guest_off && epoch == m->epoch);
-    assert(!m->mapped && !m->guest_owns && !m->gpu_busy);
-    m->guest_owns = true;
-    m->calls = m->calls * 10 + PUT;
+    const unsigned i = index_of(m, guest_off);
+    assert(epoch == 100 + i && !m->view[i] && !m->guest_owns[i] && !m->gpu_busy);
+    if (m->put_fails) return -EBUSY;
+    m->guest_owns[i] = 1;
+    m->puts++;
     return 0;
 }
-static void gpu_use(struct model *m)
-{
-    assert(m->mapped && !m->guest_owns);
-    memcpy(m->gpu, m->cpu, sizeof(m->cpu)); /* GPU reads the lent mapping. */
-    for (unsigned i = 0; i < sizeof(m->gpu); i++) m->gpu[i] ^= 0x5a;
-    memcpy(m->cpu, m->gpu, sizeof(m->gpu)); /* GPU writes the lent mapping. */
-    m->gpu_busy = true;
-    m->calls = m->calls * 10 + GPU;
-}
+uint8_t *g_base;
+
 struct retry_bo {
     struct ps5_balloon_retry_node node;
     bool refuse;
@@ -72,37 +87,74 @@ static bool retire_bo(struct ps5_balloon_retry_node *node, void *opaque)
     return true;
 }
 
+static void fresh(struct model *m, unsigned ready)
+{
+    memset(m, 0, sizeof(*m));
+    m->ready = ready;
+    for (unsigned i = 0; i < N; i++) {
+        m->guest_owns[i] = 1;
+        /* groups 0-3 are one run, 4-5 another, 6 alone, 7-10 consecutive again, the rest scattered */
+        m->sdk[i] = i < 4 ? 0x2000000 + i * G : i < 6 ? 0x6000000 + (i - 4) * G : i == 6 ? 0x9000000 :
+                    i < 11 ? 0xa000000 + (i - 7) * G : 0x20000000 + (uint64_t)i * 3 * G;
+    }
+}
+
 int main(void)
 {
-    assert(ps5_balloon_group_count(PS5_BALLOON_GROUP_BYTES + 4096) == 2);
-    assert(ps5_balloon_group_count(PS5_BALLOON_GROUP_BYTES) == 1);
-    struct model m = {.guest_owns = true, .guest_off = 0x8000, .epoch = 77,
-        .sdk_offset = UINT64_C(0x2060000)};
+    static uint8_t area[N * G];
+    struct ps5_balloon_group groups[N];
+    struct model m;
+    uint32_t taken = 0;
+
+    g_base = area;
+    assert(ps5_balloon_group_count(G + 4096) == 2 && ps5_balloon_group_count(G) == 1 && ps5_balloon_group_count(32u << 20) == 2048);
+
+    /* A buffer of 12 groups: taken one by one, mapped in runs (0-3, 4-5, 6, 7-10, 11), unmapped in one call, returned one by one. */
+    fresh(&m, N);
     struct ps5_balloon_ops ops = {take, map, unmap, put, &m};
-    struct ps5_balloon_group group = {0};
-    memset(m.cpu, 0xa5, sizeof(m.cpu));
-    assert(ps5_balloon_take_map(&ops, &group, m.cpu) == 0);
-    gpu_use(&m);
-    /* Mutant: reversing retire and return MUST fail without even an unmap. */
-    assert(ps5_balloon_retire_return(&ops, &group, false) == -EBUSY);
-    assert(m.calls == 123 && m.mapped && !m.guest_owns);
+    memset(groups, 0, sizeof(groups));
+    assert(ps5_balloon_take_many(&ops, groups, 12, area, &taken) == 0 && taken == 12 && m.gets == 12);
+    for (unsigned i = 0; i < 12; i++) assert(groups[i].va == area + i * G && groups[i].taken && !groups[i].mapped);
+    assert(ps5_balloon_map_many(&ops, groups, 12) == 0);
+    assert(m.maps == 5);                                         /* not 12 */
+    for (unsigned i = 0; i < 12; i++) assert(groups[i].mapped && m.view[i]);
+    /* GPU use, then the marker has not passed: nothing may be unmapped or returned. */
+    m.gpu_busy = true;
+    assert(ps5_balloon_retire_many(&ops, groups, 12, false) == -EBUSY && m.unmaps == 0 && m.puts == 0);
     m.gpu_busy = false;
-    m.calls = m.calls * 10 + RETIRE;
+    /* A refused unmap keeps the views and returns nothing; a refused PUT keeps the token; both retry. */
     m.unmap_fails = true;
-    assert(ps5_balloon_retire_return(&ops, &group, true) == -EIO);
-    assert(m.mapped && !m.guest_owns && m.calls == 1234);
+    assert(ps5_balloon_retire_many(&ops, groups, 12, true) == -EIO && m.puts == 0);
+    for (unsigned i = 0; i < 12; i++) assert(groups[i].mapped && groups[i].taken && m.view[i]);
     m.unmap_fails = false;
-    assert(ps5_balloon_retire_return(&ops, &group, true) == 0);
-    assert(m.guest_owns && !m.mapped && !group.taken && m.calls == 123456);
-    for (unsigned i = 0; i < sizeof(m.gpu); i++)
-        assert(m.gpu[i] == (0xa5 ^ 0x5a) && m.cpu[i] == m.gpu[i]);
-    /* A permanently refusing loan moves to the separate retry list. It
-     * cannot hold up a completed ordinary BO or keep a cap loop spinning. */
+    m.put_fails = true;
+    assert(ps5_balloon_retire_many(&ops, groups, 12, true) == -EBUSY);
+    assert(m.unmaps == 1 && m.puts == 0);                        /* one call unmapped the whole contiguous buffer */
+    for (unsigned i = 0; i < 12; i++) assert(!groups[i].mapped && groups[i].taken && !m.view[i]);
+    m.put_fails = false;
+    assert(ps5_balloon_retire_many(&ops, groups, 12, true) == 0 && m.puts == 12);
+    for (unsigned i = 0; i < 12; i++) assert(!groups[i].taken && m.guest_owns[i]);
+    assert(ps5_balloon_retire_many(&ops, groups, 12, true) == 0 && m.puts == 12);   /* idempotent */
+
+    /* Not enough groups ready: the take stops, what was taken is retired, nothing leaks. */
+    fresh(&m, 5);
+    memset(groups, 0, sizeof(groups));
+    assert(ps5_balloon_take_many(&ops, groups, 12, area, &taken) == -EBUSY && taken == 5);
+    assert(ps5_balloon_retire_many(&ops, groups, 12, true) == 0 && m.puts == 5 && m.unmaps == 0);
+    for (unsigned i = 0; i < 5; i++) assert(m.guest_owns[i]);
+
+    /* A group that fails the alignment checks is refused after TAKE, and is still returned. */
+    fresh(&m, N);
+    memset(groups, 0, sizeof(groups));
+    m.sdk[1] += 4096;
+    assert(ps5_balloon_take_many(&ops, groups, 4, area, &taken) == -EINVAL && taken == 2);
+    assert(ps5_balloon_retire_many(&ops, groups, 4, true) == 0 && m.puts == 2);
+
+    /* A permanently refusing loan moves to the separate retry list. It cannot hold up a completed ordinary BO or keep a cap loop spinning. */
     struct retry_bo stuck = {.refuse = true}, following = {0};
     stuck.node.next = &following.node;
     unsigned retired_bos = 0;
-    struct ps5_balloon_retry_node *retry =
-        ps5_balloon_retry_visit(&stuck.node, retire_bo, &retired_bos);
+    struct ps5_balloon_retry_node *retry = ps5_balloon_retry_visit(&stuck.node, retire_bo, &retired_bos);
     assert(retry == &stuck.node && !retry->next);
     assert(retired_bos == 1 && following.attempts == 1 && stuck.attempts == 1);
     for (unsigned i = 0; i < 100; i++)
@@ -111,6 +163,6 @@ int main(void)
     stuck.refuse = false;
     assert(!ps5_balloon_retry_visit(retry, retire_bo, &retired_bos));
     assert(retired_bos == 2);
-    puts("PS5_BALLOON_HEAP PASS: take/map/use/retire/unmap/put; early-return and stuck-retire mutants blocked");
+    puts("PS5_BALLOON_HEAP PASS: many-group take/map in SDK runs, one-call unmap, marker-gated return, refused unmap/PUT retained, partial take rolled back");
     return 0;
 }

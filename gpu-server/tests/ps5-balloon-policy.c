@@ -99,16 +99,19 @@ int main(void)
     assert(!tick(&w, 250));                                 /* steady */
 
     /* Direct memory runs down: the reserve follows, immediately, in tiers. */
+    w.p.last_ms = 0, w.p.drain_bps = 0;                      /* a step in free memory, not a drain: isolate the tier */
     w.in.direct_free_bytes = 1500 * MIB;
     assert(tick(&w, 250) && w.in.target_pages == PG(256 * MIB * 17 / 16));
+    w.p.last_ms = 0, w.p.drain_bps = 0;                      /* a step in free memory, not a drain: isolate the tier */
     w.in.direct_free_bytes = 800 * MIB;
     assert(tick(&w, 250) && w.in.target_pages == PG(512 * MIB * 17 / 16));
+    w.p.last_ms = 0, w.p.drain_bps = 0;                      /* a step in free memory, not a drain: isolate the tier */
     w.in.direct_free_bytes = 100 * MIB;
-    assert(tick(&w, 250) && w.in.target_pages == PG(768 * MIB * 17 / 16));
+    assert(tick(&w, 250) && w.in.target_pages == PG(1024 * MIB * 17 / 16));
 
     /* Buffers borrowed groups: the target is lent + reserve, the reserve is not eaten by the loans. */
     w.in.lent_bytes = 200 * MIB;
-    assert(tick(&w, 250) && w.in.target_pages == PG(200 * MIB + 768 * MIB * 17 / 16));
+    assert(tick(&w, 250) && w.in.target_pages == PG(200 * MIB + 1024 * MIB * 17 / 16));
 
     /* The core's guest-pressure hold refuses a raise: the policy backs off instead of asking every tick. */
     w.hold = true;
@@ -118,16 +121,16 @@ int main(void)
     assert(!tick(&w, 5000));
     w.hold = false;
     assert(tick(&w, 6000));                                 /* window over: asks again and is granted */
-    assert(w.in.target_pages == PG(300 * MIB + 768 * MIB * 17 / 16));
+    assert(w.in.target_pages == PG(300 * MIB + 1024 * MIB * 17 / 16));
 
     /* Starvation raises the reserve even when direct memory looks fine, for a while. */
     {
         struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1}};
 
         assert(tick(&s, 250) && s.in.target_pages == PG(128 * MIB * 17 / 16));
-        s.in.starved_bytes = 400 * MIB;
+        s.in.starved_bytes = 1200 * MIB;
         assert(tick(&s, 250));
-        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_MAX * 17 / 16));   /* 128 + 2 * 400 caps at the maximum */
+        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_MAX * 17 / 16));   /* 128 + 2 * 1200 caps at the maximum */
         assert(!tick(&s, 30000));                           /* still boosted, nothing to change */
         assert(!tick(&s, 20000));                           /* ... but lowering waits for calm memory AND the boost to end */
         assert(s.p.boost_until_ms > s.in.now_ms);
@@ -185,6 +188,24 @@ int main(void)
         for (int i = 0; i < 100; i++)
             tick(&s, 2000);
         assert(s.in.target_pages == PG(128 * MIB * 17 / 16));
+    }
+    /* A pool that drains fast gets a reserve for what the next 30 s will take (BL4: ~2 GiB in 90 s), before the tiers say so. */
+    {
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 6000 * MIB, .free_exact = true, .contexts = 1}};
+
+        assert(tick(&s, 1000) && s.in.target_pages == PG(128 * MIB * 17 / 16));
+        for (int i = 0; i < 12; i++) {
+            s.in.direct_free_bytes -= 23 * MIB;                    /* 23 MiB/s, one tick a second */
+            tick(&s, 1000);
+        }
+        assert(s.p.drain_bps > 15 * MIB && s.p.drain_bps < 30 * MIB);
+        assert(s.in.target_pages >= PG(500 * MIB) && s.in.target_pages <= PG(PS5_BALLOON_RESERVE_MAX * 17 / 16));
+        assert(s.in.direct_free_bytes > PS5_BALLOON_FREE_LOW);     /* free memory itself still says "plenty" */
+        /* a truncated walk gives no rate (lower bounds jitter) */
+        s.in.free_exact = false;
+        s.in.direct_free_bytes = 1;
+        tick(&s, 1000);
+        assert(s.p.last_ms == 0);
     }
     puts("PS5 balloon policy passed");
     return 0;

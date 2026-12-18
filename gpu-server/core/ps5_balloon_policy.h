@@ -23,7 +23,8 @@
 #define PS5_BALLOON_RESERVE_BASE   (128 * PS5_BALLOON_MIB)    /* a live Venus context, plenty of direct memory */
 #define PS5_BALLOON_RESERVE_LOW    (256 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_LOW */
 #define PS5_BALLOON_RESERVE_TIGHT  (512 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_TIGHT */
-#define PS5_BALLOON_RESERVE_MAX    (768 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_DRY, or after starvation */
+#define PS5_BALLOON_RESERVE_DRY    (1024 * PS5_BALLOON_MIB)   /* below PS5_BALLOON_FREE_DRY */
+#define PS5_BALLOON_RESERVE_MAX    (2048 * PS5_BALLOON_MIB)   /* after starvation, or a pool draining fast: device-local overflow of large buffers goes to the balloon (the core caps it at a quarter of the guest's RAM) */
 #define PS5_BALLOON_FREE_LOW       (2048 * PS5_BALLOON_MIB)
 #define PS5_BALLOON_FREE_TIGHT     (1024 * PS5_BALLOON_MIB)
 #define PS5_BALLOON_FREE_DRY       (256 * PS5_BALLOON_MIB)
@@ -36,6 +37,7 @@
 #define PS5_BALLOON_LOWER_EVERY_MS 2000u
 #define PS5_BALLOON_BOOST_MS       60000u   /* a starved allocation keeps the reserve up this long */
 #define PS5_BALLOON_CLAMP_RETRY_MS 10000u   /* the core refused a raise (guest pressure hold): ask again after this */
+#define PS5_BALLOON_HORIZON_MS     30000u   /* hold what the pool's measured drain would take in this long (Borderlands 4: ~2 GiB in 90 s = 23 MiB/s -> 700 MiB) */
 
 struct ps5_balloon_policy_in {
     uint64_t now_ms;
@@ -56,6 +58,8 @@ struct ps5_balloon_policy {
     uint64_t retry_ms;              /* no raise before this time */
     uint64_t lowered_ms;            /* time of the last step down */
     uint64_t asked_pages;           /* what the last TARGET asked for */
+    uint64_t last_free, last_ms;    /* the previous exact sample of the free pool */
+    uint64_t drain_bps;             /* smoothed rate at which the free pool shrinks, bytes per second */
     bool have_asked;
 };
 
@@ -63,7 +67,7 @@ static inline uint64_t
 ps5_balloon_policy_reserve(uint64_t direct_free_bytes)
 {
     if (direct_free_bytes < PS5_BALLOON_FREE_DRY)
-        return PS5_BALLOON_RESERVE_MAX;
+        return PS5_BALLOON_RESERVE_DRY;
     if (direct_free_bytes < PS5_BALLOON_FREE_TIGHT)
         return PS5_BALLOON_RESERVE_TIGHT;
     if (direct_free_bytes < PS5_BALLOON_FREE_LOW)
@@ -92,6 +96,22 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
         p->retry_ms = in->now_ms + PS5_BALLOON_CLAMP_RETRY_MS;
         p->asked_pages = in->target_pages;
     }
+    /* How fast is the pool draining?  Two exact samples; a rise or a quiet pool decays the rate. */
+    if (in->free_exact) {
+        if (p->last_ms != 0 && in->now_ms > p->last_ms) {
+            const uint64_t dt = in->now_ms - p->last_ms;
+            const uint64_t drop = in->direct_free_bytes < p->last_free ? p->last_free - in->direct_free_bytes : 0;
+            const uint64_t instant = drop / dt * 1000u;
+            p->drain_bps = (3 * p->drain_bps + instant) / 4;
+        }
+        p->last_free = in->direct_free_bytes;
+        p->last_ms = in->now_ms;
+    } else {
+        p->last_ms = 0;
+    }
+    if (in->contexts != 0 && p->drain_bps * (PS5_BALLOON_HORIZON_MS / 1000u) > reserve)
+        reserve = p->drain_bps * (PS5_BALLOON_HORIZON_MS / 1000u) > PS5_BALLOON_RESERVE_MAX ? PS5_BALLOON_RESERVE_MAX
+                                                                                           : p->drain_bps * (PS5_BALLOON_HORIZON_MS / 1000u);
     if (in->contexts != 0)
         p->idle_since_ms = 0;
     else if (p->idle_since_ms == 0)

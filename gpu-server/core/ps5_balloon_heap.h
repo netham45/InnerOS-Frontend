@@ -36,46 +36,76 @@ struct ps5_balloon_group {
     bool taken, mapped;
 };
 
+/* map / unmap cover `bytes` (a whole number of groups): runs of groups whose SDK offsets are consecutive are one SDK call. */
 struct ps5_balloon_ops {
     int (*take)(void *, struct ps5_balloon_group *);
-    int (*map)(void *, void *, uint64_t);
-    int (*unmap)(void *, void *);
+    int (*map)(void *, void *va, uint64_t bytes, uint64_t sdk_offset);
+    int (*unmap)(void *, void *va, uint64_t bytes);
     int (*put)(void *, uint64_t, uint64_t);
     void *opaque;
 };
 
-/* No GPU work can be submitted until the entire BO has been mapped.  A failed
- * map keeps the ownership token so rollback can retry a failed unmap/PUT. */
+/* TAKE `count` groups for one buffer at base + i * group (stops at the first refusal; the groups taken so far stay taken and must be retired).  A buffer is
+ * a chain of 16 KiB groups of the guest's RAM at one contiguous GPU address: the GPU translates per page, so the pieces need no physical adjacency. */
 static inline int
-ps5_balloon_take_map(const struct ps5_balloon_ops *ops, struct ps5_balloon_group *group, void *va)
+ps5_balloon_take_many(const struct ps5_balloon_ops *ops, struct ps5_balloon_group *groups, uint32_t count, void *base, uint32_t *taken)
 {
-    int rc = ops->take(ops->opaque, group);
-    if (rc) return rc;
-    group->taken = true;
-    group->va = va;
-    if (!group->epoch || group->guest_off % PS5_BALLOON_GROUP_BYTES ||
-        group->sdk_offset % PS5_BALLOON_GROUP_BYTES || group->pa % PS5_BALLOON_GROUP_BYTES)
-        return -EINVAL;
-    rc = ops->map(ops->opaque, va, group->sdk_offset);
-    if (!rc) group->mapped = true;
-    return rc;
+    *taken = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        struct ps5_balloon_group *group = &groups[i];
+        const int rc = ops->take(ops->opaque, group);
+        if (rc) return rc;
+        group->taken = true;
+        group->va = (uint8_t *)base + (uint64_t)i * PS5_BALLOON_GROUP_BYTES;
+        ++*taken;
+        if (!group->epoch || group->guest_off % PS5_BALLOON_GROUP_BYTES ||
+            group->sdk_offset % PS5_BALLOON_GROUP_BYTES || group->pa % PS5_BALLOON_GROUP_BYTES)
+            return -EINVAL;
+    }
+    return 0;
 }
 
-/* Caller proves the marker passed every submission using the BO, normally by
- * the RADV deferred-free queue.  False is an absolute ban on unmap and PUT. */
+/* Map every taken group; a run whose SDK offsets are consecutive is mapped with one call.  No GPU work can be submitted until the entire buffer is mapped.  A
+ * failed map leaves the groups before it mapped and every group's ownership token, so the rollback can retry a failed unmap/PUT. */
 static inline int
-ps5_balloon_retire_return(const struct ps5_balloon_ops *ops, struct ps5_balloon_group *group, bool retired)
+ps5_balloon_map_many(const struct ps5_balloon_ops *ops, struct ps5_balloon_group *groups, uint32_t count)
 {
-    if (!group->taken) return 0;
-    if (!retired) return -EBUSY;
-    if (group->mapped) {
-        const int rc = ops->unmap(ops->opaque, group->va);
+    for (uint32_t i = 0; i < count;) {
+        uint32_t j = i + 1;
+        while (j < count && groups[j].sdk_offset == groups[j - 1].sdk_offset + PS5_BALLOON_GROUP_BYTES)
+            j++;
+        const int rc = ops->map(ops->opaque, groups[i].va, (uint64_t)(j - i) * PS5_BALLOON_GROUP_BYTES, groups[i].sdk_offset);
         if (rc) return rc;
-        group->mapped = false;
+        for (uint32_t k = i; k < j; k++) groups[k].mapped = true;
+        i = j;
     }
-    const int rc = ops->put(ops->opaque, group->guest_off, group->epoch);
-    if (!rc) group->taken = false;
-    return rc;
+    return 0;
+}
+
+/* Caller proves the marker passed every submission using the buffer, normally by the RADV deferred-free queue.  False is an absolute ban on unmap and PUT.
+ * Unmaps each run of mapped groups with one call, then PUTs every taken group whose view is gone.  Idempotent: a refused unmap or PUT leaves exactly the
+ * groups it names, and the first error is returned. */
+static inline int
+ps5_balloon_retire_many(const struct ps5_balloon_ops *ops, struct ps5_balloon_group *groups, uint32_t count, bool retired)
+{
+    int first = 0;
+    if (!retired) return -EBUSY;
+    for (uint32_t i = 0; i < count;) {
+        if (!groups[i].mapped) { i++; continue; }
+        uint32_t j = i + 1;
+        while (j < count && groups[j].mapped) j++;
+        const int rc = ops->unmap(ops->opaque, groups[i].va, (uint64_t)(j - i) * PS5_BALLOON_GROUP_BYTES);
+        if (rc) { if (!first) first = rc; }
+        else for (uint32_t k = i; k < j; k++) groups[k].mapped = false;
+        i = j;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (!groups[i].taken || groups[i].mapped) continue;
+        const int rc = ops->put(ops->opaque, groups[i].guest_off, groups[i].epoch);
+        if (rc) { if (!first) first = rc; }
+        else groups[i].taken = false;
+    }
+    return first;
 }
 
 /* The GPU queue detaches completed loans under its short deferred mutex,
