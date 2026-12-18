@@ -1,0 +1,25 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: a host-visible allocation is a direct BO only when the direct pool can place it as one extent (else FD-backed): a spilled direct BO cannot be exported and the blob was refused after vkAllocateMemory succeeded
+
+Borderlands 4 crashed to the desktop on 2026-12-18 (the guest at 8000 MiB): the pool's largest free extent was 2 MiB, an 8 MiB host-visible allocation of the Venus
+context was a direct BO, RADV placed it in the flexible spill (spilled=1) so vkAllocateMemory succeeded, ps5wl_radv_direct_export refused the shared memory, the
+blob was refused with ENOMEM and the guest kernel logged response 0x1201 (RESOURCE_CREATE_BLOB) for the game's render thread; ten milliseconds later the game died
+in free().  See Mesa 0117.  The direct route now also asks gpud_direct_fits (RADV's ps5wl_radv_direct_fits: one aligned extent holds the size); an allocation it
+says no to takes the FD-backed path that smaller and unaligned allocations take already (225 MiB of live blobs in the same log).  An older RADV without the query
+answers yes (the previous behaviour).
+---
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -429,8 +429,11 @@
+       const bool external = might_export || res_info ||
+          vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) ||
+          vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++      /* A direct BO the pool cannot place as one extent falls to RADV's balloon or flexible spill, and neither can be exported as a direct blob: vkAllocateMemory
++       * would succeed and the blob be refused afterwards (the guest gets OUT_OF_MEMORY on a blob it already counts as made).  FD-backed instead. */
+       direct_bo = gpud_direct_route(true, (property_flags & map_flags) == map_flags,
+-                                    external, replay, alias, alloc_info->allocationSize);
++                                    external, replay, alias, alloc_info->allocationSize) &&
++                  gpud_direct_fits(alloc_info->allocationSize);
+       if (direct_bo) {
+          /* Direct memory is mapped in 16 KiB pages: a large allocation whose size is not a
+           * multiple (82743296 bytes in Path of Exile 2) gets the rounded size here. */

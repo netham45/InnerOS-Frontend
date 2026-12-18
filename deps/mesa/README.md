@@ -916,3 +916,15 @@ description and a Mesa-owned lifetime ticket; `ps5wl_mesa_scanout_release` drops
 it. Anything else is an ordinary Zink image and refuses the export. gpud's
 header `gpu-server/include/ps5wl_venus_direct.h` is taken with `-iquote` from
 the source tree, never from the sysroot copy.
+
+## A host-visible Venus allocation is direct only when the pool can place it (patches 0117 and virglrenderer 0154)
+
+Borderlands 4 crashed to the desktop on 2026-12-18 with the guest at 8000 MiB (the pool's largest free extent was 2 MiB). A private direct BO of the Venus
+context (an 8 MiB host-visible allocation) that the direct pool cannot place falls through `radv_ps5_memory_alloc_bo`'s scatter (a CPU-accessible BO is never
+scattered), the balloon and the flexible spill: the spill placed it (`spilled=1`), `vkAllocateMemory` succeeded, and `ps5wl_radv_direct_export` then refused the
+shared memory, so gpud refused the blob with ENOMEM and the guest kernel logged `response 0x1201` (RESOURCE_CREATE_BLOB) for the game's render thread; the game died
+in `free()` ten milliseconds later. `ps5wl_radv_direct_fits(bytes)` (0117) answers whether one aligned free extent holds the allocation (the same size and 2 MiB
+alignment rules as the allocation; one kernel query), `gpud_direct_fits` hands it to vkr, and vkr's direct route (0154) is taken only when it says yes: otherwise the
+allocation is FD-backed, the path every small or unaligned allocation takes already. An older RADV without the symbol answers yes (the previous behaviour). Console
+only, untested on the console. Host test: `deps/mesa/tests/radv-direct-memory.c` (the refused 8 MiB blob against a 2 MiB pool, the alignment, the rounding, an empty
+pool; three mutants of `radv_ps5_direct_fits` fail it).

@@ -1,0 +1,96 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: ps5wl_radv_direct_fits: can the direct pool place this allocation as one extent (a spilled or balloon-backed host-visible BO cannot be exported, so gpud must route such an allocation FD-backed up front)
+
+Borderlands 4 (Wine/vkd3d over Venus) crashed to the desktop at +2 min on 2026-12-18 with the guest at 8000 MiB.  One chain, in the collector log:
+
+  radv/ps5: direct alloc bytes=8388608 align=2097152 largest=2097152 rc=0x80020023 scatter=0 scattered_pieces=0 spilled=1 window32=0
+  gpud venus blob refuse ctx=15 res=2147483769 size=8388608 flags=0x1 stage=render-server-create-resource flexible_available=557842432
+  gpu blob refused by server ctx=28 res=2064 size=800000 flags=1 errno=12
+  [drm:virtio_gpu_dequeue_ctrl_func] *ERROR* response 0x1201 (command 0x10c) from pid 2969 (RenderThread 0)
+  steam[1540]: free(): double free detected in tcache 2          (10 ms later)
+
+An 8 MiB host-visible allocation of the Venus context is a private direct BO (vkr direct_bo, vkr patch 0080).  The pool had no free extent above 2 MiB, so
+radv_ps5_memory_alloc_bo fell through the scatter (a CPU-accessible BO is not scattered), the balloon and the flexible spill, and the spill placed it: 'spilled=1',
+the one spill of the session.  vkAllocateMemory therefore succeeded.  The blob export then refused it: ps5wl_radv_direct_export returns NULL for shared
+memory, balloon-backed memory and memory without one physical address, vkr failed the resource, gpud answered ENOMEM, and the guest kernel reported
+VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY on a blob create the guest Venus driver had already counted as made.  The game aborted ten milliseconds later.  The
+flexible memory that could have backed the blob had 532 MiB free; the FD-backed route (225 MiB of live blobs in the same log) would have served it.
+
+This adds the question gpud needs before it routes: ps5wl_radv_direct_fits(bytes) is true when the kernel's largest aligned free extent holds the allocation
+(the size rounded to the page, the 2 MiB boundary for 2 MiB and larger, as radv_ps5_memory_alloc_bo places it).  gpud's vkr routing (gpu-server/core,
+patch 0154) takes the direct route only when it says yes; a no sends the allocation down the FD-backed path.
+
+Console only, untested on the console.  Host check: radv_ps5_direct_fits is a pure function over the kernel query and deps/mesa/tests/radv-direct-memory.c
+runs it (the refused 8 MiB blob against a pool whose largest extent is 2 MiB, the 2 MiB alignment, rounding, an empty pool), three mutants of it fail the test; the file
+compiles in the host model, where the symbol answers yes.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_direct_ranges.h
+@@ -76,6 +76,19 @@
+    return total;
+ }
+ 
++/* Could a single aligned direct extent of `bytes` be allocated right now?  The same size and alignment rules as radv_ps5_memory_alloc_bo (an allocation of
++ * 2 MiB or more is placed on a 2 MiB boundary); `alignment` is the already normalized power of two the caller would pass.  The kernel's query returns the
++ * largest aligned extent in the range, so one call answers it. */
++static inline bool
++radv_ps5_direct_fits(uint64_t pool, radv_ps5_find_direct find, void *data, uint64_t bytes, uint64_t alignment)
++{
++   struct radv_ps5_direct_piece largest;
++   bytes = (bytes + RADV_PS5_PAGE_BYTES - 1) & ~(RADV_PS5_PAGE_BYTES - 1);
++   if (bytes >= RADV_PS5_LARGE_BYTES && alignment < RADV_PS5_LARGE_BYTES)
++      alignment = RADV_PS5_LARGE_BYTES;
++   return bytes && find(data, 0, pool, alignment, &largest) && largest.bytes >= bytes;
++}
++
+ /* Walk a virtual range over its physical extents. Used for sparse binding and
+  * for a second CPU mapping, not only when initially creating the BO. */
+ typedef bool (*radv_ps5_map_direct)(void *data, uint64_t offset, uint64_t bytes, int64_t physical);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -997,6 +997,19 @@
+    return total;
+ }
+ 
++/* gpud's routing question for a host-visible Venus allocation: can the direct pool place it as one extent now?  A direct BO that the pool cannot place falls
++ * to the balloon or the flexible spill, and neither can be exported as a direct blob (radv_ps5_bo.c ps5wl_radv_direct_export refuses shared and
++ * balloon-backed memory): the blob is refused after vkAllocateMemory succeeded and the guest gets VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY on a blob it already
++ * believes exists.  When this says no, gpud routes the allocation to the FD-backed (flexible memory) path instead. */
++__attribute__((visibility("default"))) bool ps5wl_radv_direct_fits(uint64_t bytes);
++
++bool
++ps5wl_radv_direct_fits(uint64_t bytes)
++{
++   return radv_ps5_direct_fits(radv_ps5_memory_pool_bytes(), radv_ps5_find_free_direct, NULL, bytes,
++                               util_next_power_of_two64(MAX2((uint64_t)RADV_PS5_PAGE_BYTES, (uint64_t)PS5_KERNEL_DIRECT_ALIGNMENT)));
++}
++
+ void
+ radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns)
+ {
+@@ -2427,7 +2440,15 @@
+    return radv_ps5_memory_pool_bytes();
+ }
+ 
++__attribute__((visibility("default"))) bool ps5wl_radv_direct_fits(UNUSED uint64_t bytes);
++
+ bool
++ps5wl_radv_direct_fits(UNUSED uint64_t bytes)
++{
++   return true;
++}
++
++bool
+ radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, UNUSED bool scatter,
+                          struct radv_ps5_memory *out)
+ {
+--- a/src/amd/vulkan/vulkan_ps5.sym
++++ b/src/amd/vulkan/vulkan_ps5.sym
+@@ -20,6 +20,7 @@
+ 		ps5wl_radv_balloon_reap;
+ 		ps5wl_radv_balloon_take_starved;
+ 		ps5wl_radv_direct_free_total;
++		ps5wl_radv_direct_fits;
+ 		ps5wl_radv_direct_export;
+ 		ps5wl_radv_direct_drop;
+ 		ps5wl_radv_direct_reap;

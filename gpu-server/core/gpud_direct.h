@@ -50,6 +50,7 @@ static inline bool gpud_direct_any_duplicate(uint32_t flags, uint32_t heap,
 }
 
 bool gpud_direct_available(void);
+bool gpud_direct_fits(uint64_t size);
 void *gpud_direct_export(uint64_t memory, uint64_t size, uint64_t *handle);
 void gpud_direct_drop(void *hold);
 

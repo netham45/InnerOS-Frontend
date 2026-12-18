@@ -12,11 +12,23 @@ static const struct radv_ps5_direct_piece holes[] = {
    {290 * MIB, 9 * MIB}, {322 * MIB, 13 * MIB},
 };
 
+static uint64_t last_alignment;
+
+/* The pool as the 2026-12-18 Borderlands 4 crash found it: no free extent above 2 MiB. */
+static bool
+find_two_mib(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct radv_ps5_direct_piece *piece)
+{
+   (void)data; (void)start; (void)end; (void)alignment;
+   *piece = (struct radv_ps5_direct_piece){64 * MIB, 2 * MIB};
+   return true;
+}
+
 static bool
 find_hole(void *data, uint64_t start, uint64_t end, uint64_t alignment, struct radv_ps5_direct_piece *piece)
 {
    (void)data;
-   assert(alignment == RADV_PS5_PAGE_BYTES);
+   assert(alignment == RADV_PS5_PAGE_BYTES || alignment == RADV_PS5_LARGE_BYTES);
+   last_alignment = alignment;
    *piece = (struct radv_ps5_direct_piece){0};
    for (unsigned i = 0; i < sizeof(holes) / sizeof(holes[0]); ++i) {
       const uint64_t base = (uint64_t)holes[i].physical;
@@ -91,6 +103,18 @@ main(void)
    assert(complete && !total);
    total = radv_ps5_direct_free_total(1000 * MIB, find_page, NULL, &complete);
    assert(!complete && total > 0 && total <= RADV_PS5_MAX_DIRECT_PIECES * RADV_PS5_PAGE_BYTES);
+
+   /* gpud routes a host-visible Venus allocation to a direct BO only when one extent can hold it: a BO the pool cannot place spills or balloons, and
+    * neither can be exported as a direct blob. */
+   assert(radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, 41 * MIB, RADV_PS5_PAGE_BYTES));
+   assert(last_alignment == RADV_PS5_LARGE_BYTES);                          /* 2 MiB and larger are placed on a 2 MiB boundary, as the allocation is */
+   assert(!radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, 41 * MIB + 1, RADV_PS5_PAGE_BYTES)); /* rounded up to the page: one page over the extent */
+   assert(radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, MIB, RADV_PS5_PAGE_BYTES));
+   assert(last_alignment == RADV_PS5_PAGE_BYTES);
+   assert(!radv_ps5_direct_fits(1000 * MIB, find_hole, NULL, 0, RADV_PS5_PAGE_BYTES));
+   assert(!radv_ps5_direct_fits(0, find_hole, NULL, RADV_PS5_PAGE_BYTES, RADV_PS5_PAGE_BYTES)); /* nothing free */
+   assert(!radv_ps5_direct_fits(12280922112ull, find_two_mib, NULL, 8 * MIB, RADV_PS5_PAGE_BYTES)); /* the refused 8 MiB blob */
+   assert(radv_ps5_direct_fits(12280922112ull, find_two_mib, NULL, 2 * MIB, RADV_PS5_PAGE_BYTES));
 
    struct fragmented f = {.fail_at = 2};
    struct radv_ps5_direct_piece acquired[RADV_PS5_MAX_DIRECT_PIECES];

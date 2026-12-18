@@ -192,6 +192,7 @@ static void *(*direct_export)(uint64_t, uint64_t, uint64_t (*)(void *, uint64_t)
                              bool (*)(uint64_t), uint64_t *);
 static void (*direct_drop)(void *);
 static unsigned (*direct_reap)(void);
+static bool (*direct_fits)(uint64_t);
 static atomic_uint_fast64_t venus_backing[2], direct_refusals;
 static void *(*shared_map_retain)(int, uint64_t, const void **);
 static void (*shared_map_release)(void *);
@@ -220,6 +221,14 @@ bool gpud_direct_available(void)
 {
     return direct_export && direct_drop && direct_reap && direct_register && direct_release &&
            direct_available && direct_available();
+}
+
+/* RADV's ps5wl_radv_direct_fits: the direct pool has one aligned extent that holds the allocation.  vkr routes a host-visible allocation direct only when it does
+ * (a direct BO the pool cannot place falls to the balloon or the flexible spill, and the blob export refuses both).  No query (older RADV, FreeBSD
+ * qualification): yes, as before. */
+bool gpud_direct_fits(uint64_t size)
+{
+    return !direct_fits || direct_fits(gpud_blob_fd_span(size));
 }
 
 void *gpud_direct_export(uint64_t memory, uint64_t size, uint64_t *handle)
@@ -1294,6 +1303,7 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
         direct_export = ps5wl_vulkan_symbol("ps5wl_radv_direct_export");
         direct_drop = ps5wl_vulkan_symbol("ps5wl_radv_direct_drop");
         direct_reap = ps5wl_vulkan_symbol("ps5wl_radv_direct_reap");
+        direct_fits = ps5wl_vulkan_symbol("ps5wl_radv_direct_fits");
     }
     if (!render_server_start()) {
         while (render_server_stop(1000)) {
