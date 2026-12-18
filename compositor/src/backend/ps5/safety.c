@@ -124,6 +124,11 @@ static char *signal_hex(char *out, uintptr_t value) {
   *out++ = digits[(value >> shift) & 15];
  return out;
 }
+/* What the handler below saw of the stuck main thread: its pc and, for a thread blocked in _umtx_op, the wait object (rdi) and operation (rsi).
+ * The watchdog thread reads them once the stall is seconds old and hands them to gpud's stall sampler, which follows the mutex to its owner. */
+static _Atomic uintptr_t main_sample_rip, main_sample_rdi, main_sample_rsi;
+static _Atomic unsigned main_sample_seq;
+extern void ps5wl_gpud_stall_main_waiter(uintptr_t rip, uintptr_t rdi, uintptr_t rsi) __attribute__((weak));
 static void main_stack_signal(int sig, siginfo_t *info, void *context) {
  (void)sig; (void)info;
  char text[384], *at = signal_text(text, "ps5wl WATCHDOG interrupted main thread");
@@ -137,6 +142,13 @@ static void main_stack_signal(int sig, siginfo_t *info, void *context) {
   at = signal_hex(signal_text(at, " rip=0x"), rip);
   at = signal_hex(signal_text(at, " rsp=0x"), rsp);
   at = signal_hex(signal_text(at, " rbp=0x"), frame);
+  at = signal_hex(signal_text(at, " rdi=0x"), (uintptr_t)mc->mc_rdi);
+  at = signal_hex(signal_text(at, " rsi=0x"), (uintptr_t)mc->mc_rsi);
+  at = signal_hex(signal_text(at, " rdx=0x"), (uintptr_t)mc->mc_rdx);
+  atomic_store_explicit(&main_sample_rip, rip, memory_order_relaxed);
+  atomic_store_explicit(&main_sample_rdi, (uintptr_t)mc->mc_rdi, memory_order_relaxed);
+  atomic_store_explicit(&main_sample_rsi, (uintptr_t)mc->mc_rsi, memory_order_relaxed);
+  atomic_fetch_add_explicit(&main_sample_seq, 1, memory_order_release);
   /* Never follow a saved frame outside the interrupted RSP's 16-KiB page. */
   uintptr_t page_end = (rsp & ~(uintptr_t)0x3fff) + 0x4000;
   for (unsigned depth = 0; depth < 6 && page_end >= 16; ++depth) {
@@ -220,6 +232,8 @@ static void *watchdog(void *unused) {
  long warned_heartbeat = 0;
  bool warned = false;
  struct ps5wl_stall_track stall_track = {0};
+ unsigned sample_seq_at_kill = 0;
+ long owner_report_ms = 0;
  for (;;) {
 #if PS5WL_PF
   ps5pf_thread_cpu_tick("comp-watchdog");
@@ -269,6 +283,7 @@ static void *watchdog(void *unused) {
   long heartbeat_ms = atomic_load_explicit(&heartbeat, memory_order_relaxed);
   if (heartbeat_ms != warned_heartbeat) warned = false;
   if (!warned && now - heartbeat_ms > 1000) {
+   sample_seq_at_kill = atomic_load_explicit(&main_sample_seq, memory_order_acquire);
    int signal_rc = pthread_kill(main_thread, SIGUSR2);
    if (signal_rc) {
     char failure[96], *at = signal_text(failure, "ps5wl WATCHDOG main thread signal failed rc=0x");
@@ -290,6 +305,14 @@ static void *watchdog(void *unused) {
    at = signal_text(at, " : not exiting, not closing VideoOut\n");
    ps5log_emergency_write(line, (size_t)(at - line));
    marker_warn(now, heartbeat_ms);
+   /* Stuck for 5 s: the owner of the mutex the main thread waits on, from the registers the handler recorded at the first second (no further signal to the
+    * main thread).  gpud samples that one owner thread; once per 10 s while the stall lasts. */
+   if (stall_ms >= 5000 && now - owner_report_ms >= 10000 && ps5wl_gpud_stall_main_waiter &&
+       atomic_load_explicit(&main_sample_seq, memory_order_acquire) != sample_seq_at_kill) {
+    owner_report_ms = now;
+    ps5wl_gpud_stall_main_waiter(atomic_load_explicit(&main_sample_rip, memory_order_relaxed),
+     atomic_load_explicit(&main_sample_rdi, memory_order_relaxed), atomic_load_explicit(&main_sample_rsi, memory_order_relaxed));
+   }
    /* T2: the main loop's own stall opens a deep capture (once per stall; the session rate-limits it). A detached capture thread, never this one. */
    if (stall_step == PS5WL_STALL_BEGIN) {
 #if defined(PS5WL_SESSION) && PS5WL_SESSION

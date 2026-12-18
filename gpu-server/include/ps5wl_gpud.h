@@ -42,6 +42,9 @@ void ps5wl_gpud_log_venus_backing(void);
 void ps5wl_gpud_log_threads(void);
 /* Kernel view of this process's threads by name and wait channel (vtest/gpud_stall_kproc.h). */
 void ps5wl_gpud_log_kernel_threads(void);
+/* The compositor watchdog, once the main loop has been stuck for seconds: the registers (pc, _umtx_op object and operation) its signal handler recorded
+ * from the main thread.  Logs the owner of the mutex it waits on and samples that one thread (vtest/gpud_stall_sample.h).  Present in builds with the stall sampler. */
+void ps5wl_gpud_stall_main_waiter(uintptr_t rip, uintptr_t rdi, uintptr_t rsi);
 #endif
 #if defined(PS5WL_PS5) || defined(PS5WL_GPUD_INPLACE_TEST)   /* the host in-place test drives the same registry (tests/host-inplace.c) */
 /* An untrusted Wayland descriptor is NOT permission to map direct memory.

@@ -2299,6 +2299,7 @@ static const struct gpud_worker_watch *stall_worker_of(pthread_t thread)
             return &worker_watch[i];
     return NULL;
 }
+static void stall_emit(const char *line) { ps5log("gpud %s", line); }
 static void stall_log_sample(const char *who, pthread_t thread)
 {
     if (!gss_sample(thread, &stall_request, 200)) {
@@ -2309,6 +2310,14 @@ static void stall_log_sample(const char *who, pthread_t thread)
     gss_format(&stall_request, head, sizeof(head), scan, sizeof(scan));
     ps5log("gpud stall-sample %s %s", who, head);
     ps5log("gpud stall-sample %s %s", who, scan);
+    /* Who owns what this thread is blocked on (a libthr mutex's owner is in the umutex word), and where that one thread is.  Only the owner
+     * is signalled, never a sweep; the idle sweep workers are followed only when they turn out to wait on an owned mutex. */
+    gss_follow_owners(who, stall_request.rdi, stall_request.rsi, stall_request.rip, !strncmp(who, "sweep", 5), stall_emit);
+}
+/* The compositor watchdog, when the main loop has been stuck for seconds: the registers its SIGUSR2 handler recorded from the stuck main thread. */
+void ps5wl_gpud_stall_main_waiter(uintptr_t rip, uintptr_t rdi, uintptr_t rsi)
+{
+    gss_follow_owners("main thread", rdi, rsi, rip, false, stall_emit);
 }
 static void stall_describe(char *out, size_t size, pthread_t thread)
 {
