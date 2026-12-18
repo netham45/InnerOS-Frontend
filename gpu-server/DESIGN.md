@@ -2283,3 +2283,45 @@ full spans never re-listed, usable size off by one, calloc not zeroing a recycle
 (12 threads, 300k operations each) takes 1.4-1.6 s through a mutex-guarded glibc and 0.15 s with the slab in front (9-10x; a host's lock is cheaper than the console's, so this is a
 floor on the contention, not a prediction); the SDK allocator is called 8,000 times of 2.4 million operations.  Console untested: the gain is to be read from the next sampled run
 (compile-ring `libkernel_sys+0xc761` share, csw/s, in-batch fraction, `heap-slab:` line; before-figures above).
+
+### Audit: can a slab block reach an SDK or system routine that frees or reallocs it? (2026-12-18)
+
+Which code allocates through the router: everything statically linked into the compositor (wlroots, libwayland, pixman, xkbcommon, libdrm, libffi, libepoxy, epoll-shim, PulseAudio with speexdsp and libsndfile,
+zlib, virglrenderer, gpud; `deps/ps5/README.md`: every dependency is a static, position-independent library) through `--wrap` of the malloc family, and the Mesa DSOs (libvulkan, libgallium, libEGL and friends,
+one meson build) through `ps5_alloc_dso_wrap.c`.  Not wrapped: libSceLibcInternal (Sony's libc heap, `strdup`, `asprintf`, `realpath`, `getcwd`, `setenv`, `putenv`, `setvbuf`, `reallocf`, the C++
+runtime's operator new/delete), libkernel and the other SDK libraries.  A block of the SDK's is always safe (the router misses it by address and hands it to the SDK's `free`/`realloc`).  The only unsafe
+direction is a block of ours that unwrapped code frees, reallocs or sizes.  Searched (sources of every library above, unpatched, plus our patches and code): `getline`, `getdelim`, `reallocarray`,
+`reallocf`, `recallocarray`, `setvbuf`, `setbuffer`, `putenv`, `fopencookie`, `funopen`, `tdestroy`, `open_memstream`, `fmemopen`, `wordexp`, `hsearch`, `environ`, and every `sce*` call of the compositor,
+gpud, common code, the shims and our Mesa patches.
+- `getline`: wlroots `xcursor.c`, libffi `closures.c`, libdrm `amdgpu_asic_id.c`/`xf86drm.c` all start with `line = NULL`, so libc allocates (an SDK block) and the code frees it through the router: safe.
+  `open_memstream` (Mesa `util/memstream.c`, wlroots `backend/drm/atomic.c`, libwayland `connection.c`, libdrm): libc allocates and grows its own buffer, the caller frees it: safe.
+- `reallocarray` is Mesa's own inline (`util/reallocarray.h`, calls the wrapped `realloc`) and only llvmpipe calls it (not in the console's build); libc.a's `reallocarray.o` is a static member that links
+  against the wrapped `realloc`.  `reallocf`: no caller.  `setvbuf(NULL)` only (Mesa hud).  `putenv` (PulseAudio `core-util.c`) keeps the pointer and never frees it: the leak is the API's.
+- No `sce*` API the code calls takes ownership of a caller's heap block (`sceKernel*Memory`, `sceVideoOut*`, `scePad*`, `sceUserService*`, `sceSystemService*`, `sceAgc*`: handles and out-parameters
+  only; `sceSystemServiceLoadExec` does not return).
+- pthread-key destructors and `atexit` handlers that name `free` are references the `--wrap` rewrites (statically linked code) or the DSO link rewrites; blocks crossing between the executable and the Mesa DSOs
+  use one router.  The lavapipe ICD (a separate build, `deps/mesa/lavapipe.py`) is the one DSO whose link is not wrapped; gpud loads `libvulkan.so.1`, which is RADV, and passes NULL Vulkan allocator callbacks, so no block of ours is freed by it.
+- Found: the SDK's C++ allocation functions (`_Znwm` ... `_ZdlPv...`, 24 forms, all exported by libSceLibcInternal; libc++.a has none) are not malloc/free references, so ACO's containers and every other
+  `new` of the Mesa DSOs bypassed the router and still slept on the SDK mutex.  Not a bad-free hazard (the pair was self-consistent) but the part of the compile traffic the slab did not reach.
+
+The fix for that: `ps5_alloc_dso_wrap.c` wraps the 8 `new` and 14 `delete` forms the SDK exports (names in `deps/mesa/build.py`, so the DSO links carry `--wrap` for each).  A `new` of up to 2 KiB with alignment
+<= 16 is `ps5wl_cxx_new` (the slab, exported by the compositor next to the other `ps5wl_*` entries); every other `new`, and any failure, is the SDK's own operator new (its bad_alloc / new_handler behaviour is
+kept).  Every `delete` form first asks `ps5wl_free_owned` (slab or large-block heap, so a `malloc` block deleted by `delete` is freed correctly too) and otherwise calls the SDK's operator delete, which is what a
+block of the SDK's operator new needs.  All delete forms are wrapped on purpose: a slab block must never reach an unwrapped one.  The census is not told about C++ blocks, as before.  Remaining exposure, same
+kind as above: an object made by `new` in our code and destroyed by Sony-internal code (a `std::thread` state, say, if the shared libstdc++ were used; the console links libc++.a statically, so the C++ runtime
+is inside the wrapped link).
+
+Host test `common/bigheap/test/slab_cxx.cpp` (`run-slab-cxx.sh`, kvmhost; the wrap names are read from `build.py`; static libstdc++ like libc++.a; the SDK's operators emulated over glibc's unwrapped malloc in
+`slab_cxx_sdk.cpp` so a slab block that reaches one unwrapped is a real bad free): all forms (sized, aligned, nothrow, array, zero size, bad_alloc kept), mixed `new`/`free`/`malloc`/`delete`, a block of the SDK's
+(foreign) deleted through the wrapper, STL containers, and 12 threads x 200k new/delete with cross-thread deletes.  9 mutants killed (owned check removed, `new` never slab, alignment ignored, sized / array /
+aligned deletes left unwrapped in `build.py`, nothrow new unwrapped, no SDK fallback in `new`, `ps5wl_free_owned` false).
+
+### The other 28%: the graphics creates in `pthread_cond_wait` are Mesa 0068's in-flight dedupe wait (2026-12-18)
+
+The compile-ring samples in `pthread_cond_wait` (`libkernel_sys+0x67db`, caller `libvulkan.so.1+0x3a940a`; 231 sample bins, all `op=65`, none `op=66`) are the wait of `radv_pipeline_inflight_begin` (patch 0068):
+a thread that misses the cache for a pipeline hash another thread is compiling waits on `radv_inflight_cond`, then searches the cache again.  Evidence: only graphics creates wait (compute: 0 of 995 slow
+creates, 0 samples); in the 7.50-7.77 Ms window the `slow pipeline` lines book 299 s of `wait_ms` against about 380 s of in-batch time implied by 28% of the compile-ring samples (2,096 creates, 1,306 s wall); over
+the later 300 MB of log 210 of 2,580 slow graphics creates waited (8%), 105 s of 1,588 s, median wait 470 ms starting 524 ms into the owner's compile (p90 726/839 ms), always for a compile of 3 distinct owner
+threads.  This is not lock contention: the waiter costs no CPU and waits exactly the owner's remaining compile, which is what a duplicate compile would cost in wall time (plus the CPU of a second compile on a
+saturated console).  There is nothing to change in the wait; it shrinks as the owner's compile does, which is what the slab and the C++ `new` coverage are for (the mutex the owner sleeps on).  (The mapping of
+`libvulkan+0x3a940a` to `radv_pipeline_inflight_begin` rests on the numbers above and the patch's structure; no libvulkan with symbols is available off the CI build.)

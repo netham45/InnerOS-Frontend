@@ -124,7 +124,8 @@ if meson.is_cross_build()
         '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event', '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_module',
         '-Wl,--export-dynamic-symbol=ps5wl_malloc', '-Wl,--export-dynamic-symbol=ps5wl_calloc', '-Wl,--export-dynamic-symbol=ps5wl_realloc',
         '-Wl,--export-dynamic-symbol=ps5wl_free', '-Wl,--export-dynamic-symbol=ps5wl_posix_memalign', '-Wl,--export-dynamic-symbol=ps5wl_aligned_alloc',
-        '-Wl,--export-dynamic-symbol=ps5wl_memalign', '-Wl,--export-dynamic-symbol=ps5wl_malloc_usable_size']
+        '-Wl,--export-dynamic-symbol=ps5wl_memalign', '-Wl,--export-dynamic-symbol=ps5wl_malloc_usable_size',
+        '-Wl,--export-dynamic-symbol=ps5wl_cxx_new', '-Wl,--export-dynamic-symbol=ps5wl_free_owned']
     endif
     includes += include_directories(fs.parent(get_option('rammap_c')))
     ps5wl_only_link_args += ['-Wl,--wrap=wl_display_terminate']   # every terminate call names its caller (ps5wl.c)

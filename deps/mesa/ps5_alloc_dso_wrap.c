@@ -155,6 +155,55 @@ size_t __wrap_malloc_usable_size(void *ptr)
 {
     return ps5wl_malloc_usable_size ? ps5wl_malloc_usable_size(ptr) : __real_malloc_usable_size(ptr);
 }
+
+/* C++ operator new / delete.  The SDK's live in libSceLibcInternal beside malloc, on the same mspace behind the same mutex, and they are not malloc/free references
+ * the wraps above can reach: ACO's std containers and every other `new` of the Mesa DSOs went straight to that mutex (the compile rings sleep on it).  A `new` of
+ * up to 2 KiB, 16-byte aligned, is served by the payload's slab (ps5wl_cxx_new); everything else, and every failure, is the SDK's own operator new (which keeps its
+ * new_handler / bad_alloc behaviour).  A `delete` first asks whether the block is the payload's (slab or large-block heap: ps5wl_free_owned, so a block of `malloc`
+ * deleted by `delete` is freed right too) and otherwise calls the SDK's operator delete, which is what a block of the SDK's operator new needs.  Every delete form the SDK
+ * exports is wrapped (a slab block must never reach one of them unwrapped); the census is not told about C++ blocks, as before. */
+extern void *ps5wl_cxx_new(size_t) __attribute__((weak));
+extern _Bool ps5wl_free_owned(void *) __attribute__((weak));
+static inline void *cxx_small(size_t n, size_t align) { return ps5wl_cxx_new && align <= 16 ? ps5wl_cxx_new(n) : (void *)0; }
+static inline int cxx_owned(void *p) { return ps5wl_free_owned && ps5wl_free_owned(p); }
+
+#define CXX_NEW(m) extern void *__real_##m(size_t); void *__wrap_##m(size_t n) { void *p = cxx_small(n, 1); return p ? p : __real_##m(n); }
+#define CXX_NEW_NT(m) extern void *__real_##m(size_t, const void *); \
+    void *__wrap_##m(size_t n, const void *nt) { void *p = cxx_small(n, 1); return p ? p : __real_##m(n, nt); }
+#define CXX_NEW_AL(m) extern void *__real_##m(size_t, size_t); \
+    void *__wrap_##m(size_t n, size_t al) { void *p = cxx_small(n, al); return p ? p : __real_##m(n, al); }
+#define CXX_NEW_AL_NT(m) extern void *__real_##m(size_t, size_t, const void *); \
+    void *__wrap_##m(size_t n, size_t al, const void *nt) { void *p = cxx_small(n, al); return p ? p : __real_##m(n, al, nt); }
+CXX_NEW(_Znwm)
+CXX_NEW(_Znam)
+CXX_NEW_NT(_ZnwmRKSt9nothrow_t)
+CXX_NEW_NT(_ZnamRKSt9nothrow_t)
+CXX_NEW_AL(_ZnwmSt11align_val_t)
+CXX_NEW_AL(_ZnamSt11align_val_t)
+CXX_NEW_AL_NT(_ZnwmSt11align_val_tRKSt9nothrow_t)
+CXX_NEW_AL_NT(_ZnamSt11align_val_tRKSt9nothrow_t)
+
+#define CXX_DEL(m) extern void __real_##m(void *); void __wrap_##m(void *p) { if (p && !cxx_owned(p)) __real_##m(p); }
+#define CXX_DEL_SZ(m) extern void __real_##m(void *, size_t); void __wrap_##m(void *p, size_t s) { if (p && !cxx_owned(p)) __real_##m(p, s); }
+#define CXX_DEL_NT(m) extern void __real_##m(void *, const void *); void __wrap_##m(void *p, const void *nt) { if (p && !cxx_owned(p)) __real_##m(p, nt); }
+#define CXX_DEL_SZ_NT(m) extern void __real_##m(void *, size_t, const void *); \
+    void __wrap_##m(void *p, size_t s, const void *nt) { if (p && !cxx_owned(p)) __real_##m(p, s, nt); }
+#define CXX_DEL_SZ_SZ(m) extern void __real_##m(void *, size_t, size_t); \
+    void __wrap_##m(void *p, size_t s, size_t a) { if (p && !cxx_owned(p)) __real_##m(p, s, a); }
+CXX_DEL(_ZdlPv)
+CXX_DEL(_ZdaPv)
+CXX_DEL_SZ(_ZdlPvm)
+CXX_DEL_SZ(_ZdaPvm)
+CXX_DEL_NT(_ZdlPvRKSt9nothrow_t)
+CXX_DEL_NT(_ZdaPvRKSt9nothrow_t)
+CXX_DEL_SZ(_ZdlPvSt11align_val_t)      /* (void *, align_val_t) */
+CXX_DEL_SZ(_ZdaPvSt11align_val_t)
+CXX_DEL_SZ_NT(_ZdlPvSt11align_val_tRKSt9nothrow_t)
+CXX_DEL_SZ_NT(_ZdaPvSt11align_val_tRKSt9nothrow_t)
+CXX_DEL_SZ_NT(_ZdlPvmRKSt9nothrow_t)
+CXX_DEL_SZ_NT(_ZdaPvmRKSt9nothrow_t)
+CXX_DEL_SZ_SZ(_ZdlPvmSt11align_val_t)  /* (void *, size_t, align_val_t) */
+CXX_DEL_SZ_SZ(_ZdaPvmSt11align_val_t)
 #endif
 
 #if PS5WL_DSO_CENSUS

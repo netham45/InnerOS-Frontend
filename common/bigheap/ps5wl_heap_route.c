@@ -143,3 +143,18 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
 	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
 	return ptr ? ptr : __real_memalign(alignment, size);
 }
+
+/* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c).  The SDK's operator new and delete live in libSceLibcInternal next to malloc and
+ * serve the same mspace behind the same mutex: ACO's containers and every other `new` in the DSOs slept on it too.  ps5wl_cxx_new serves a block of up to 2 KiB from
+ * the slab and returns NULL for anything else (the caller then asks the SDK's operator new, which also keeps its failure semantics: new_handler, bad_alloc);
+ * ps5wl_free_owned frees a block of the slab or of the large-block heap and returns false for any other pointer (the caller then asks the SDK's operator delete,
+ * which is what a block of the SDK's operator new needs). */
+PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_cxx_new(size_t size)
+{
+	return ps5wl_slab_alloc(size);
+}
+
+PS5WL_HEAP_ROUTE_EXPORT bool ps5wl_free_owned(void *ptr)
+{
+	return ptr && (ps5wl_slab_free(ptr) || ps5wl_bigheap_free_site(ptr, (uintptr_t)__builtin_return_address(0)));
+}

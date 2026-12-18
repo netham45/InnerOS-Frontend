@@ -252,7 +252,15 @@ def main():
         run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC', '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
              '-DPS5WL_DSO_CENSUS=1', '-DPS5WL_DSO_ROUTE=1', ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
         env['PS5WL_MESA_ALLOC_DSO_WRAP'] = str(wrapper)
-        env['PS5WL_MESA_ALLOC_DSO_WRAP_NAMES'] = 'malloc,calloc,realloc,free,posix_memalign,aligned_alloc,memalign,malloc_usable_size,mmap,munmap'
+        # The C++ operator new / delete forms the SDK exports (libSceLibcInternal) are wrapped too: ps5_alloc_dso_wrap.c sends a small `new` to the payload's slab and
+        # every delete form first asks whether the block is the payload's.  All delete forms must be here: a slab block must never reach an unwrapped one.
+        cxx_new = ['_Znwm', '_Znam', '_ZnwmRKSt9nothrow_t', '_ZnamRKSt9nothrow_t', '_ZnwmSt11align_val_t', '_ZnamSt11align_val_t',
+                   '_ZnwmSt11align_val_tRKSt9nothrow_t', '_ZnamSt11align_val_tRKSt9nothrow_t']
+        cxx_delete = ['_ZdlPv', '_ZdaPv', '_ZdlPvm', '_ZdaPvm', '_ZdlPvRKSt9nothrow_t', '_ZdaPvRKSt9nothrow_t', '_ZdlPvSt11align_val_t', '_ZdaPvSt11align_val_t',
+                      '_ZdlPvSt11align_val_tRKSt9nothrow_t', '_ZdaPvSt11align_val_tRKSt9nothrow_t', '_ZdlPvmRKSt9nothrow_t', '_ZdaPvmRKSt9nothrow_t',
+                      '_ZdlPvmSt11align_val_t', '_ZdaPvmSt11align_val_t']
+        env['PS5WL_MESA_ALLOC_DSO_WRAP_NAMES'] = ','.join(
+            ['malloc', 'calloc', 'realloc', 'free', 'posix_memalign', 'aligned_alloc', 'memalign', 'malloc_usable_size', 'mmap', 'munmap'] + cxx_new + cxx_delete)
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':
