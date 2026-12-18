@@ -154,13 +154,15 @@ static unsigned lane_mode, lane_context, stream_workers, nested_fast_mode = 2;
 void venus_profile_start(void)
 {
     unsigned every = 0, pc = 0, context = 0, lanes = 0, streams = 0, no_fast = 0;
+    int given = 0; /* how many values the file or the environment carried */
 #ifdef PS5WL_PS5
     FILE *f = fopen("/data/inneros/venus-profile", "r");
     if (f) {
         /* Optional fourth value: pool-width model (1) or opt-in workers (2).
-         * Optional fifth: stream workers (2..8), exclusive with lanes.
+         * Optional fifth: stream workers (2..8), 0 or 1 = off; absent = VENUS_STREAMS_DEFAULT_WORKERS, exclusive with lanes.
          * Optional sixth: 1 turns the nested fast path off (vkr_transport.c). */
-        if (fscanf(f, "%u %u %u %u %u %u", &every, &pc, &context, &lanes, &streams, &no_fast) < 1)
+        given = fscanf(f, "%u %u %u %u %u %u", &every, &pc, &context, &lanes, &streams, &no_fast);
+        if (given < 1)
             every = pc = context = lanes = streams = no_fast = 0;
         fclose(f);
     }
@@ -168,7 +170,8 @@ void venus_profile_start(void)
     const char *env = getenv("PS5WL_VENUS_PROFILE");
     if (env) {
         every = pc = context = lanes = streams = no_fast = 0;
-        if (sscanf(env, "%u %u %u %u %u %u", &every, &pc, &context, &lanes, &streams, &no_fast) < 1)
+        given = sscanf(env, "%u %u %u %u %u %u", &every, &pc, &context, &lanes, &streams, &no_fast);
+        if (given < 1)
             every = pc = context = lanes = streams = no_fast = 0;
     }
     /* Lanes are an execution mode, not a profiler: honour them even when the
@@ -185,7 +188,10 @@ void venus_profile_start(void)
     lane_mode = lanes <= 2 ? lanes : 0;
     lane_context = context;
     /* Like lanes, an execution mode: honoured with profiling off. One worker
-     * only moves the work to another thread, so it counts as off. */
+     * only moves the work to another thread, so it counts as off. The workers are the default: a profile that names
+     * no fifth value gets VENUS_STREAMS_DEFAULT_WORKERS, a fifth value of 0 or 1 turns them off. */
+    if (given < 5)
+        streams = VENUS_STREAMS_DEFAULT_WORKERS;
     stream_workers = !lane_mode && streams >= 2 && streams <= VENUS_STREAMS_MAX_WORKERS ? streams : 0;
     nested_fast_mode = no_fast == 1 ? 0 : no_fast == 2 ? 1 : 2;
     ps5log("gpud venus lanes mode=%u context=%u profiling=%d streams=%u nested_fast=%u", lane_mode,

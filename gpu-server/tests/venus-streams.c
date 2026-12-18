@@ -585,6 +585,16 @@ static VKAPI_ATTR void VKAPI_CALL fake_destroy_cpool(VkDevice dev, VkCommandPool
     check_snapshot("pool destroy", k, &M.expect_destroy[k], p);
 }
 
+/* A queue submit no longer joins the streams, and Venus refuses vkQueueWaitIdle, so an empty vkQueueBindSparse (which does join
+ * every stream) is the barrier of the tests that need one. */
+static VKAPI_ATTR VkResult VKAPI_CALL fake_bind_sparse(VkQueue queue, uint32_t count, const VkBindSparseInfo *infos, VkFence fence)
+{
+    (void)queue; (void)infos; (void)fence;
+    assert(!count);
+    note_thread(true);
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL fake_submit(VkQueue queue, uint32_t count,
                                                  const VkSubmitInfo *submits, VkFence fence)
 {
@@ -730,6 +740,13 @@ static void w_submit(struct wire *w, unsigned n, const unsigned *cbs)
     put32(w, 0); put64(w, 0);
     put64(w, 0); /* no fence */
 }
+static void w_join_barrier(struct wire *w)
+{
+    head(w, VK_COMMAND_TYPE_vkQueueBindSparse_EXT, 0);
+    put64(w, ID_QUEUE);
+    put32(w, 0); put64(w, 0); /* no bind infos */
+    put64(w, 0);              /* no fence */
+}
 
 /* Stream storage: one big shared-memory resource, appended to. */
 struct arena { uint8_t *mem; size_t used; };
@@ -818,7 +835,7 @@ static struct fixture *fx_create(unsigned workers, uint32_t start_head)
         .CmdDraw = fake_draw, .CmdBindPipeline = fake_pipe, .CmdSetScissor = fake_scissor,
         .CmdBindDescriptorSets = fake_bind, .EndCommandBuffer = fake_end,
         .ResetCommandPool = fake_reset_cpool, .DestroyCommandPool = fake_destroy_cpool,
-        .QueueSubmit = fake_submit, .UpdateDescriptorSets = fake_update,
+        .QueueSubmit = fake_submit, .QueueBindSparse = fake_bind_sparse, .UpdateDescriptorSets = fake_update,
         .AllocateDescriptorSets = fake_alloc, .ResetDescriptorPool = fake_reset_dpool,
     };
     assert(mtx_init(&f->dev->object_mutex, mtx_plain) == thrd_success);
@@ -1173,6 +1190,99 @@ static void gen_mix(struct script *s, struct arena *arena, uint64_t seed, unsign
     }
 }
 
+/* A random walk over the same vocabulary, in any order the guest could emit it: descriptor updates and allocations on two
+ * pools, recordings of any buffer in any of the five shapes (binding sets of either pool, buffers recorded twice before a
+ * submit, a pool reset under a pending buffer), submits of any subset, resets of a descriptor pool only once no pending
+ * buffer bound its sets (the rule that makes the reset's invalidation harmless), command pool resets anywhere. The model
+ * expectations are written as in gen_mix, so every run is checked against them as well as against the serial replay. */
+static void gen_fuzz(struct script *s, struct arena *arena, uint64_t seed, unsigned ops)
+{
+    rng_state = seed;
+    s->frames = ops;
+    struct live { uint64_t id; unsigned native; } live[2][8];
+    unsigned nlive[2] = {0, 0}, next_set_id = 1, alloc_index = 1;
+    bool pending[NCB] = {0};
+    unsigned bound[NCB] = {0};
+    for (unsigned op = 0; op < ops; op++) {
+        const unsigned r = rnd() % 100;
+        if (r < 15) {
+            for (unsigned i = 0, n = 1 + rnd() % 3; i < n; i++) w_update(chunk_new(s, 0));
+        } else if (r < 35) {
+            const unsigned d = rnd() & 1, n = 1 + rnd() % 2;
+            if (nlive[d] + n > 8) continue;
+            uint64_t ids[2];
+            for (unsigned i = 0; i < n; i++) {
+                ids[i] = ID_SET + next_set_id++;
+                live[d][nlive[d]++] = (struct live){ ids[i], alloc_index++ };
+            }
+            w_alloc(chunk_new(s, 0), d, n, ids);
+        } else if (r < 68) {
+            const unsigned cb = rnd() % NCB, pool = cb / CBPP;
+            unsigned d = rnd() & 1;
+            if (!nlive[d]) d ^= 1;
+            if (!nlive[d]) continue;
+            if (s->expect_n[cb] && (rnd() & 1)) {
+                snap(&s->cpool_reset, &s->ncpool_reset, s);
+                for (unsigned i = pool * CBPP; i < (pool + 1) * CBPP; i++) {
+                    expect(s, i, ev(EV_RESET, s->ncpool_reset - 1));
+                    pending[i] = false;
+                    bound[i] = 0;
+                }
+                w_reset_cpool(chunk_new(s, 0), pool);
+            }
+            const unsigned nsets = nlive[d] > 1 && (rnd() & 1) ? 2 : 1;
+            const unsigned first = rnd() % (nlive[d] - nsets + 1);
+            uint64_t ids[2], h = 0;
+            for (unsigned i = 0; i < nsets; i++) {
+                ids[i] = live[d][first + i].id;
+                h = h * 1000003u + (uint64_t)(ID_SET * 10 + live[d][first + i].native);
+            }
+            record(s, arena, cb, rnd() % 5, op, ids, nsets, h);
+            pending[cb] = true;
+            bound[cb] |= 1u << d;
+        } else if (r < 75) {
+            const unsigned d = rnd() & 1;
+            bool busy = false;
+            for (unsigned cb = 0; cb < NCB; cb++) busy |= pending[cb] && (bound[cb] & (1u << d));
+            if (busy) continue;
+            w_reset_dpool(chunk_new(s, 0), d);
+            nlive[d] = 0;
+        } else if (r < 92) {
+            unsigned list[4], n = 0;
+            if (rnd() % 4 == 0) { /* a fence or semaphore signal: names no buffer, waits for no stream */
+                snap(&s->submit, &s->nsubmit, s);
+                w_submit(chunk_new(s, 0), 0, NULL);
+                continue;
+            }
+            const unsigned want = 1 + rnd() % 4;
+            for (unsigned k = 0, cb = rnd() % NCB; k < NCB && n < want; k++, cb = (cb + 1) % NCB)
+                if (pending[cb]) list[n++] = cb;
+            if (!n) continue;
+            snap(&s->submit, &s->nsubmit, s);
+            w_submit(chunk_new(s, 0), n, list);
+            for (unsigned i = 0; i < n; i++) { pending[list[i]] = false; bound[list[i]] = 0; }
+        } else {
+            const unsigned pool = rnd() % NPOOL;
+            snap(&s->cpool_reset, &s->ncpool_reset, s);
+            for (unsigned i = pool * CBPP; i < (pool + 1) * CBPP; i++) {
+                expect(s, i, ev(EV_RESET, s->ncpool_reset - 1));
+                pending[i] = false;
+                bound[i] = 0;
+            }
+            w_reset_cpool(chunk_new(s, 0), pool);
+        }
+    }
+    for (;;) {
+        unsigned list[4], n = 0;
+        for (unsigned cb = 0; cb < NCB && n < 4; cb++)
+            if (pending[cb]) list[n++] = cb;
+        if (!n) break;
+        snap(&s->submit, &s->nsubmit, s);
+        w_submit(chunk_new(s, 0), n, list);
+        for (unsigned i = 0; i < n; i++) pending[list[i]] = false;
+    }
+}
+
 static void expect_install(struct script *s)
 {
     M.expect_submit = s->submit;
@@ -1227,12 +1337,17 @@ static uint64_t hash_events(const uint64_t *e, unsigned n)
     return h;
 }
 
+static bool mix_fuzz; /* run_mix replays a gen_fuzz script instead of a gen_mix one */
+
 static struct mix_result run_mix(unsigned workers, uint64_t seed, unsigned frames, bool verify,
                                  uint32_t start_head)
 {
     struct fixture *f = fx_create(workers, start_head);
     struct script s = {0};
-    gen_mix(&s, &f->arena, seed, frames);
+    if (mix_fuzz)
+        gen_fuzz(&s, &f->arena, seed, frames);
+    else
+        gen_mix(&s, &f->arena, seed, frames);
     expect_install(&s);
     fx_start(f);
 
@@ -1304,6 +1419,33 @@ static void test_replay_equivalence(void)
         }
     }
 }
+
+/* The random walks of gen_fuzz, serial against 2 to 4 workers: the same native calls per buffer in the same order with the
+ * same sets, the same submits (each of which saw every call of its buffers: check_snapshot), the same object table, and a
+ * head that ends where the guest's tail does. `seeds` walks of `ops` operations each. */
+static void fuzz_equivalence(unsigned seeds, unsigned ops, unsigned first_workers, unsigned last_workers)
+{
+    static const uint32_t starts[] = { 0, UINT32_MAX - 4093 };
+    mix_fuzz = true;
+    for (uint64_t seed = 1; seed <= seeds; seed++) {
+        const uint32_t start = starts[seed & 1];
+        const struct mix_result serial = run_mix(0, 7000 + seed, ops, true, start);
+        assert(!serial.offthread);
+        for (unsigned workers = first_workers; workers <= last_workers; workers++) {
+            const struct mix_result par = run_mix(workers, 7000 + seed, ops, true, start);
+            assert(par.final_head == serial.final_head);
+            assert(!memcmp(par.cb_hash, serial.cb_hash, sizeof(par.cb_hash)));
+            assert(!memcmp(par.cb_n, serial.cb_n, sizeof(par.cb_n)));
+            assert(par.submit_n == serial.submit_n &&
+                   !memcmp(par.submit_hash, serial.submit_hash, sizeof(uint64_t) * par.submit_n));
+            assert(par.objects == serial.objects && par.updates == serial.updates &&
+                   par.allocs == serial.allocs && par.dpool_resets == serial.dpool_resets);
+        }
+    }
+    mix_fuzz = false;
+}
+
+static void test_fuzz_equivalence(void) { fuzz_equivalence(60, 250, 2, 4); }
 
 /* ------------------------------------------------------------- hostile */
 
@@ -1538,29 +1680,36 @@ static void test_ring_rules(void)
         free(a.p); free(tail.p); free(probe.p);
         fx_destroy(f);
     }
-    /* join: queue submit and pool reset wait for every stream. */
-    for (unsigned which = 0; which < 3; which++) {
+    /* join: a pool reset and a destroy wait for every stream; a queue submit waits for the streams of the pools of the buffers
+     * it names and for nothing else (which 0: an empty list, 4: a buffer of another pool run at once; 3: the buffer the stream
+     * records waits). */
+    for (unsigned which = 0; which < 5; which++) {
+        const bool submit = which == 0 || which >= 3, ahead = which == 0 || which == 4;
         struct fixture *f = fx_create(3, 0);
         struct script s = {0};
-        s.expect_n[1] = 1; /* the one draw */
-        for (unsigned cb = 0; cb < NCB; cb++) if (cb != 1) s.expect_n[cb] = 0;
-        if (which == 0) snap(&s.submit, &s.nsubmit, &s);
+        s.expect_n[1] = which >= 3 ? 2 : 1; /* the draw, and the end of a buffer that is submitted */
+        for (unsigned cb = 0; cb < NCB; cb++) if (cb != 1) s.expect_n[cb] = which == 4 && cb == 4 ? 2 : 0;
+        if (submit) snap(&s.submit, &s.nsubmit, &s);
         if (which == 1) { snap(&s.cpool_reset, &s.ncpool_reset, &s); }
         if (which == 2) { snap(&s.destroy, &s.ndestroy, &s); }
         expect_install(&s);
         struct wire a = {0}, tail = {0}, probe = {0};
         w_update(&probe);
+        if (which == 4) { w_draw(&probe, 4, 7); w_end(&probe, 4, 0); } /* a recorded buffer of the other pool */
         w_draw(&a, 1, 5);
+        if (which >= 3) w_end(&a, 1, 0);
         size_t off = arena_put(&f->arena, &a), size = a.n;
         w_exec(&tail, 1, &off, &size, false);
         w_update(&tail); /* work that overlaps the stream */
         if (which == 0) {
-            /* submit of an unrelated empty list: still a join point */
             w_submit(&tail, 0, NULL);
         } else if (which == 1) {
             w_reset_cpool(&tail, 0 /* cb 1 is in pool 0 */);
-        } else {
+        } else if (which == 2) {
             w_destroy_cpool(&tail, 0);
+        } else {
+            const unsigned named = which == 3 ? 1 : 4;
+            w_submit(&tail, 1, &named);
         }
         M.hold_cb = 1;
         fx_start(f);
@@ -1568,12 +1717,14 @@ static void test_ring_rules(void)
         assert(guest_write(f, tail.p, tail.n));
         wait_held();
         WAIT_UNTIL(atomic_load(&M.updates) == 2, 5000); /* ring ran ahead of the stream */
+        if (ahead) WAIT_UNTIL(atomic_load(&M.submits) == 1, 5000);
         sleep_ms(30);
-        assert(!atomic_load(&M.submits) && !atomic_load(&M.cpool_resets) && !atomic_load(&M.destroys));
+        assert(atomic_load(&M.submits) == (ahead ? 1u : 0u) && !atomic_load(&M.cpool_resets) && !atomic_load(&M.destroys));
+        assert(!atomic_load(&M.cb_n[1])); /* the stream is still held in the middle of its first call */
         release_hold();
         assert(guest_wait_drained(f, 5000));
         assert(!vkr_context_get_fatal(&f->c));
-        assert(atomic_load(&M.submits) == (which == 0) && atomic_load(&M.cpool_resets) == (which == 1) &&
+        assert(atomic_load(&M.submits) == (submit ? 1u : 0u) && atomic_load(&M.cpool_resets) == (which == 1) &&
                atomic_load(&M.destroys) == (which == 2));
         free(a.p); free(tail.p); free(probe.p); free(s.submit); free(s.cpool_reset); free(s.destroy);
         if (which == 2) {
@@ -1742,7 +1893,7 @@ static void test_stop_and_fatal(void)
     {
         struct fixture *f = fx_create(2, 0);
         struct script s = {0};
-        snap(&s.submit, &s.nsubmit, &s);
+        snap(&s.cpool_reset, &s.ncpool_reset, &s);
         expect_install(&s);
         struct wire a = {0}, tail = {0}, probe = {0};
         w_update(&probe);
@@ -1750,18 +1901,18 @@ static void test_stop_and_fatal(void)
         w_destroy_cpool(&a, 1); /* not recording: the worker refuses */
         size_t off = arena_put(&f->arena, &a), size = a.n;
         w_exec(&tail, 1, &off, &size, false);
-        w_submit(&tail, 0, NULL); /* the ring thread joins here */
+        w_reset_cpool(&tail, 0); /* the ring thread joins here */
         M.hold_cb = 0;
         fx_start(f);
         assert(guest_write(f, probe.p, probe.n));
         assert(guest_write(f, tail.p, tail.n));
         wait_held();
         sleep_ms(30);
-        assert(!atomic_load(&M.submits));
+        assert(!atomic_load(&M.cpool_resets));
         release_hold();
         WAIT_UNTIL(fatal_status(f), 5000);
-        assert(vkr_context_get_fatal(&f->c) && !atomic_load(&M.submits) && !atomic_load(&M.destroys));
-        free(a.p); free(tail.p); free(probe.p); free(s.submit);
+        assert(vkr_context_get_fatal(&f->c) && !atomic_load(&M.cpool_resets) && !atomic_load(&M.destroys));
+        free(a.p); free(tail.p); free(probe.p); free(s.cpool_reset);
         fx_destroy(f);
     }
     /* Fatal while the ring is idle: the ring thread still notices. */
@@ -1989,6 +2140,36 @@ static void bench(void)
             qsort(best, 3, sizeof(*best), cmp_u64);
             printf("  workers=%u: %.1f ms median, speedup %.2fx (bound 1.68x)\n", w, best[1] / 1e6,
                    (double)serial[1] / best[1]);
+        }
+    }
+}
+
+
+/* One pa-stage frame of SotTR as the pf134 session measured it (ring batch 37 ms): 70 command buffers of 280 recorded
+ * commands (19.6k nested commands), 6.8k descriptor updates, 4.3k allocations, 306 descriptor pool resets and 7 queue
+ * submits, none naming a buffer (the bench's submits do not; the real frame's big one names its buffers and waits for their
+ * streams), with the per-call costs of the console that run_bench pads the fake natives to. A submit sits directly behind the
+ * stream that reaches its share (submit_at 1) or after the descriptor work that follows it (2); streams of 1 or 3 per pool. */
+static void bench_frame(void)
+{
+    double over[4] = { measure_class(0), measure_class(1), 0, measure_cmd() };
+    over[2] = measure_class(2) - 8 * over[1];
+    if (over[2] < 0) over[2] = 0;
+    struct bench_counts c = { .streams = 70, .updates = 6800, .allocs = 4300, .resets = 306, .submits = 7,
+                              .per_stream = 280 };
+    uint64_t serial[5];
+    for (unsigned i = 0; i < 5; i++) serial[i] = run_bench(0, over, &c, 1 + i);
+    qsort(serial, 5, sizeof(*serial), cmp_u64);
+    printf("frame serial: %.1f ms (median of 5)\n", serial[2] / 1e6);
+    for (unsigned shape = 0; shape < 4; shape++) {
+        c.submit_at = 1 + (shape & 1);
+        c.pool_run = shape < 2 ? 3 : 1;
+        printf("frame, submit_at %u, %u streams per pool:\n", c.submit_at, c.pool_run);
+        for (unsigned w = 2; w <= 6; w++) {
+            uint64_t t[5];
+            for (unsigned i = 0; i < 5; i++) t[i] = run_bench(w, over, &c, 1 + i);
+            qsort(t, 5, sizeof(*t), cmp_u64);
+            printf("FRAME workers=%u: %.1f ms median, speedup %.2fx\n", w, t[2] / 1e6, (double)serial[2] / t[2]);
         }
     }
 }
@@ -2379,9 +2560,9 @@ struct nested_result {
     uint32_t head;
 };
 
-static struct nested_result nested_run(unsigned fast, const uint8_t *bytes, size_t size)
+static struct nested_result nested_run_w(unsigned workers, unsigned fast, const uint8_t *bytes, size_t size)
 {
-    struct fixture *f = fx_create(0, 0);
+    struct fixture *f = fx_create(workers, 0);
     /* a corrupted command can name any type: every native the fixture and the log below leave out does nothing */
     void (**natives)(void) = (void (**)(void))&f->dev->proc_table;
     for (size_t i = 0; i < sizeof(f->dev->proc_table) / sizeof(*natives); i++)
@@ -2423,16 +2604,85 @@ static struct nested_result nested_run(unsigned fast, const uint8_t *bytes, size
     struct wire exec = {0};
     w_exec(&exec, 1, &off, &sz, false);
     assert(guest_write(f, exec.p, exec.n));
+    if (workers) {
+        /* an empty vkQueueBindSparse joins every stream: the ring reaches the end of its own only once the workers are done with theirs */
+        struct wire idle = {0};
+        w_join_barrier(&idle);
+        assert(guest_write(f, idle.p, idle.n));
+        free(idle.p);
+    }
     const uint64_t until = now_ns() + UINT64_C(10) * 1000000000;
     while (vkr_ring_load_head(f->ring) != f->tail && !vkr_context_get_fatal(&f->c) && now_ns() < until) sched_yield();
     assert(now_ns() < until);
-    struct nested_result r = { .calln = calln, .fatal = vkr_context_get_fatal(&f->c), .head = vkr_ring_load_head(f->ring) };
+    const bool fatal = vkr_context_get_fatal(&f->c);
+    const uint32_t ring_head = vkr_ring_load_head(f->ring);
+    if (workers)
+        fx_stop_ring(f); /* joins the workers: the log is complete after it */
+    struct nested_result r = { .calln = calln, .fatal = fatal, .head = ring_head };
     r.log = malloc((calln ? calln : 1) * sizeof(uint64_t));
     assert(r.log);
     memcpy(r.log, calllog, calln * sizeof(uint64_t));
     free(exec.p);
     fx_destroy(f);
     return r;
+}
+
+static struct nested_result nested_run(unsigned fast, const uint8_t *bytes, size_t size)
+{
+    return nested_run_w(0, fast, bytes, size);
+}
+
+/* The same on stream workers (vkr_streams.c). A worker replays a stream through its own decoder, so what the run path decodes there must give the
+ * native calls, in order, and the fatal flag of the generic worker, whatever the bytes (a stream is one pool's: one in flight, one order). A clean
+ * stream must also give those of the serial ring replay. A buffer of another pool is the worker's to refuse: the run path must leave it to the
+ * generic path, which reports it. */
+static void test_nested_fast_workers(void)
+{
+    unsigned compared = 0, calls = 0, fatal_cases = 0;
+    for (unsigned seed = 1; seed <= 120; seed++) {
+        struct wire body = {0};
+        if (seed % 6 == 0) {
+            w_draw(&body, 0, seed); w_draw(&body, 1, seed + 1); w_draw(&body, 3, seed + 2); w_draw(&body, 0, seed + 3);
+        } else {
+            nested_script(&body, 5000 + seed, 20 + seed % 60, -1);
+        }
+        for (unsigned variant = 0; variant < 4; variant++) {
+            uint8_t *bytes = malloc(body.n);
+            assert(bytes);
+            memcpy(bytes, body.p, body.n);
+            size_t size = body.n;
+            rng_state = (uint64_t)seed * 1000 + variant + 3;
+            if (variant == 1) size = rnd() % body.n + 1;
+            for (unsigned i = 1; variant >= 2 && i <= variant; i++) bytes[rnd() % body.n] ^= (uint8_t)(1u << (rnd() % 8));
+            struct nested_result on = nested_run_w(2, 2, bytes, size);
+            struct nested_result off = nested_run_w(2, 0, bytes, size);
+            if (on.calln != off.calln || memcmp(on.log, off.log, on.calln * sizeof(uint64_t)) || on.fatal != off.fatal) {
+                fprintf(stderr, "nested run path on a worker differs: seed %u variant %u: calls %u/%u fatal %d/%d\n", seed, variant,
+                        on.calln / 2, off.calln / 2, on.fatal, off.fatal);
+                abort();
+            }
+            if (!variant && seed % 6) {
+                struct nested_result ring = nested_run(0, bytes, size);
+                if (ring.fatal || on.fatal || ring.calln != on.calln || memcmp(ring.log, on.log, ring.calln * sizeof(uint64_t))) {
+                    fprintf(stderr, "worker replay differs from the ring's: seed %u: calls %u/%u fatal %d/%d\n", seed, on.calln / 2,
+                            ring.calln / 2, on.fatal, ring.fatal);
+                    abort();
+                }
+                free(ring.log);
+            }
+            compared++;
+            calls += on.calln / 2;
+            fatal_cases += on.fatal;
+            free(on.log);
+            free(off.log);
+            free(bytes);
+        }
+        free(body.p);
+    }
+    printf("venus-streams: nested run path on workers equals the generic worker on %u streams (%u native calls, %u refused)\n", compared,
+           calls, fatal_cases);
+    fflush(stdout);
+    assert(calls > 3000 && fatal_cases > 20 && fatal_cases < compared);
 }
 
 static void test_nested_fast_parity(void)
@@ -2544,6 +2794,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "--parity")) {
         test_nested_fast_parity();
         test_nested_fast_ids();
+        test_nested_fast_workers();
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--cmdcost")) {
@@ -2559,6 +2810,10 @@ int main(int argc, char **argv)
         const unsigned ops = argc > 3 ? (unsigned)atoi(argv[3]) : 400;
         fuzz_equivalence(seeds, ops, 2, 8);
         printf("venus-streams: %u random walks of %u operations, serial against 2 to 8 workers, agree\n", seeds, ops);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--frame")) {
+        bench_frame();
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--bench")) {
@@ -2583,5 +2838,6 @@ int main(int argc, char **argv)
     puts("venus-streams: stop and fatal passed");
     test_nested_fast_parity();
     test_nested_fast_ids();
+    test_nested_fast_workers();
     return 0;
 }

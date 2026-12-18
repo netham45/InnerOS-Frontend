@@ -1,0 +1,59 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: a queue submit waits only for the streams of the buffers it names; a touch that finds the scheduler cancelled is fatal
+
+The stream workers (0149-0151) joined every stream before every vkQueueSubmit*. A SotTR frame has about seven submits (the fence and
+semaphore signals that name no buffer, and the frame's own), so the ring thread could overlap the descriptor work with the workers'
+recording only up to the next submit: the venus-streams bench measured 1.4x for the serial ring against workers with a submit behind
+every third stream. A submit does not need the join: it names its command buffers, resolving one in the decoder already waits for the
+streams of that buffer's pool (the touch rule, vkr_streams_check_object), and nothing a recording stream does is read by the submit of
+another pool's buffer. vkQueueBindSparse, vkQueueWaitIdle and vkDeviceWaitIdle keep the join.
+
+The join was also what stopped a submit from running on a half-recorded buffer when the ring stops (streams cut short count as finished
+for the scheduler): a touch that waited, or finds the scheduler stopping or cancelled, now makes the command fatal, so the submit is
+skipped as the join skipped it. (tests/venus-streams.c: stop with a submit queued behind cut-short streams.)
+---
+--- a/src/venus/vkr_streams.c	2026-12-18 12:53:15.045667623 +0000
++++ b/src/venus/vkr_streams.c	2026-12-18 12:53:15.050667723 +0000
+@@ -45,8 +45,12 @@
+           strstr(name, "RayTracing"))
+          worker_class[type] = worker_class[type] ? WORKER_ORDERED : WORKER_NONE;
+ 
+-      if (starts_with(name, "vkQueueSubmit") || !strcmp(name, "vkQueueBindSparse") ||
+-          !strcmp(name, "vkQueueWaitIdle") || !strcmp(name, "vkDeviceWaitIdle"))
++      /* A queue submit is not a join: it names its command buffers, and resolving one waits for the streams of its pool
++       * (vkr_streams_check_object), which is all a submit needs; a submit that names none (a fence or a semaphore signal, a
++       * frame has about seven of them) runs at once. Nothing a recording stream touches is read by the submit path of another
++       * pool's buffer. Sparse binds and idle waits still see every stream finished. */
++      if (!strcmp(name, "vkQueueBindSparse") || !strcmp(name, "vkQueueWaitIdle") ||
++          !strcmp(name, "vkDeviceWaitIdle"))
+          join_class[type] = JOIN_SUBMIT;
+       else if (starts_with(name, "vkDestroy") || starts_with(name, "vkFree") ||
+                starts_with(name, "vkTrim"))
+@@ -393,8 +397,10 @@
+       }
+       return;
+    }
+-   /* Ring thread. A stopping scheduler ends the ring anyway. */
+-   venus_streams_touch(s->q, owner);
++   /* Ring thread. A stopping scheduler ends the ring anyway, but the streams may have been cut short: the command that named
++    * this buffer (a queue submit above all, which no longer joins every stream) must not run on a half-recorded buffer. */
++   if (!venus_streams_touch(s->q, owner) || venus_streams_cancelled(s->q))
++      vkr_cs_decoder_set_fatal(dec);
+ }
+ 
+ bool
+--- a/src/venus/vkr_streams.h	2026-12-18 12:53:15.047667664 +0000
++++ b/src/venus/vkr_streams.h	2026-12-18 12:53:15.052667763 +0000
+@@ -19,8 +19,10 @@
+  *    anything else is a protocol violation and the context goes fatal.
+  *  - touch: a ring command that resolves a buffer or pool of an in-flight
+  *    stream waits for that pool's streams (vkr_streams_check_object).
+- *  - join: queue submits, destroys, frees, trims and resets wait for every
+- *    stream (vkr_streams_dispatch). A descriptor pool reset needs none unless
++ *  - join: sparse binds, idle waits, destroys, frees, trims and resets wait for
++ *    every stream (vkr_streams_dispatch); a queue submit waits only for the
++ *    streams of the pools of the buffers it names (touch, and fatal if the
++ *    scheduler is cancelled). A descriptor pool reset needs none unless
+  *    the pool can free its sets individually: workers read only native set
+  *    handles, and a bind of a set the reset removed is dropped, which is
+  *    valid because the reset invalidates the recording.

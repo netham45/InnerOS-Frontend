@@ -1490,7 +1490,7 @@ Ordering, all enforced on the ring thread unless noted:
   every `vkDestroy*`, `vkFree*`, `vkTrim*` and `vkReset*` (except fences, events,
   query pools) the ring thread waits for every stream. A join is refused, and the
   command skipped, once the ring is stopping: streams may then have been cut short.
-- **Queue submit is not a join** (0157). A `vkQueueSubmit*` waits only for the
+- **Queue submit is not a join** (0158). A `vkQueueSubmit*` waits only for the
   streams of the pools of the command buffers it names (the touch rule fires when
   the decoder resolves them), and a submit that names none (the fence and semaphore
   signals, about seven a SotTR frame) runs at once; a frame's streams therefore

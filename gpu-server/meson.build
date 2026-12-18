@@ -91,8 +91,9 @@ if meson.is_cross_build()
   if get_option('ps5_profile')
     add_project_arguments('-DPS5WL_PROFILE=1', language: 'c')
   endif
-  sources += '../common/ps5log/ps5log.c'
 endif
+# gpud_threads.c and the stream tests call ps5log: host builds link it too
+sources += '../common/ps5log/ps5log.c'
 pf_link_args = []
 if meson.is_cross_build()
   # RADV resolves the gpud logger from its shared object at runtime.
