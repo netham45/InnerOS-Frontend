@@ -206,6 +206,8 @@ if not meson.is_cross_build()
   test('venus-object-table', venus_object_table)
   test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
+  test('venus-ring-pc-op', executable('venus-ring-pc-op-test', 'tests/venus-ring-pc-op.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
   venus_streams = executable('venus-streams-test', 'tests/venus-streams.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
   test('venus-streams', venus_streams, timeout: 600) # ~160 s under MALLOC_PERTURB_ (a 40 MiB arena per fixture)

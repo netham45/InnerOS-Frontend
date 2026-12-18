@@ -22,6 +22,8 @@ import sys
 
 PC_LINE = re.compile(r'\[(\d+) ms\].*gpud venus pc tid=(\d+) ctx=(\d+) ring=([0-9a-f]+) op=(\d+) n=(\d+) pc=(\S+) sym=(\S+) example_frames=(\S+?),(\S+?) ')
 SCHED = re.compile(r'gpud venus sched role=ring tid=\d+ ctx=(\d+) ring=([0-9a-f]+) cap=(\d+)')
+BETWEEN = 0xffffffff   # VENUS_PC_OP_BETWEEN (venus_metrics.h, vkr 0166): the ring thread in a batch but not in a command: the batch copy, the head publication, the batch end
+BETWEEN_NAME = 'between commands (batch copy, head publish, batch end)'
 LOC = re.compile(r'^(.+)\+0x([0-9a-fA-F]+)$')
 MODULE_LINE = re.compile(r'census: module name=(\S+) base=0x[0-9a-f]+ end=0x[0-9a-f]+ build_id=([0-9a-f]+|-)')
 
@@ -172,7 +174,7 @@ def main():
     print(f'{len(samples)} bins, {total} samples in the log window, {used} in the selected rings ({a.ring_class})')
     if not used:
         return 1
-    name = lambda op: ops.get(op, f'op{op}')
+    name = lambda op: BETWEEN_NAME if op == BETWEEN else ops.get(op, f'op{op}')
     for op, counter in sorted(per_op.items(), key=lambda kv: -sum(kv[1].values())):
         sub = sum(counter.values())
         print(f'\n{name(op)} ({op}): {sub} samples = {100 * sub / used:.1f}%')

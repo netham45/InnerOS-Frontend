@@ -469,7 +469,7 @@ static void venus_pc_register(struct venus_metrics *m)
 #endif
         t->ctx = m->ctx_id;
         t->ring = m->ring_id;
-        atomic_store_explicit(&t->op, 0, memory_order_relaxed);
+        atomic_store_explicit(&t->op, VENUS_PC_OP_BETWEEN, memory_order_relaxed);
         atomic_store_explicit(&t->in_batch, false, memory_order_relaxed);
         atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
         atomic_store_explicit(&pc_self, t, memory_order_relaxed);

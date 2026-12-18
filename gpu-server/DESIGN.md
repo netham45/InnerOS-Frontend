@@ -2356,6 +2356,20 @@ before the frame is submitted, not in the flip.  The compositor's own flips stay
   measured call and the measuring was most of the rest.  With the syscalls gone the same line reports the wrapper's own cost (decode, lookup, publish) and `cpu_count=0`; compare `update` against `update_native`
   in the next gameplay log before changing the op-79 decode or dispatch.  Host test: `gpu-server/tests/venus-cost-clock.c` (the thread-clock reads are counted by an interposed `clock_gettime`: none by
   default, one at each end with the switch; the unconditional read fails it).
+- **Where the 2211 ns of `update` went (no fast path was built)** (vkr 0166, same log).  The clock syscalls are most of it.  `update_native` cost 1150 ns of thread CPU against 126 ns of wall, so one `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`
+  is about 1.0 us here; `update` holds two of them in its wall time (2 x 1.0 + 0.126 leaves about 40 ns for the wrapper: handle replacement and the prefetch loop) and three in its CPU time (3.43 us - 3 x 1.02 - 0.126 leaves
+  about 230 ns).  The host model (OcclusionFix's cold-object bench, `/root/ocfix/bench`, every table slot, wrapper and ring line flushed from the caches, the 60 ns native replaced by a spin) puts the whole
+  top-level update at 143 / 239 / 168 ns for its three kinds (1 UBO, UBO + 2 CIS, 4 sampled images), `update_total - update_native` at 31 ns, and a prefetch of the batch's ring lines no better than none.
+  So a decode-and-dispatch fast path for vkd3d's pattern (0156's approach: slot handles, prefetch, batched runs) would be cutting about 0.1 us of a command that costs about 1 us on the console, and nothing in the 738
+  PC samples the BL4 profile named `vkUpdateDescriptorSets` points at it: the radv call and its memcpy are a fifth, the table finds and `vn_decode_VkDescriptorSet_lookup` 6 %, the clock syscalls 143
+  samples (19 %, gone with `PS5WL_VENUS_COST_CPU` off), and over a third (149 in the `xchg` of `vkr_context_publish_ring_head` via `venus_streams_publish`, 95 in the libc `memcpy` under `vkr_ring_thread` that copies the batch out of
+  the guest's ring, 35 in a per-batch pf tick) are not the command at all: the slot that names the command was never cleared, so the ring thread's batch copy and head publication were credited to the command before
+  (patch 0166, `VENUS_PC_OP_BETWEEN`, shown as `between commands` by `tools/venus-pc-readout.py`; host test `gpu-server/tests/venus-ring-pc-op.c` runs a real ring thread with the sampler on and fails without it).
+  What is left is per batch, not per command: the ring averages 1.7 commands a batch (about 2.2 us a batch at 59-72 % busy), and each batch pulls the guest's tail line, copies its bytes, and publishes the head
+  with a sequentially consistent store while the guest reads that head line on every submit (`vn_ring_has_space`, stock userland): two cache-line transfers between the cores per batch.  Publishing the head lazily (only for a
+  reply, a registered waiter, a stride of 4096 bytes, or once the ring has been idle a few microseconds, and always before blocking or stopping) would remove most of them, but it changes when the guest sees ring space
+  and is a protocol timing change that no host test can price (a host has no console's cross-core latencies): it needs a console run to decide, so it is not in this change.  Read the next gameplay log's
+  `between commands` share first: if the batch copy and publication are small there, nothing about the ring's per-command cost needs touching.
 
 ### Guest memory by process, BL4 load and gameplay (collector pf95b, guest-procmem + meminfo, 2026-12-18)
 

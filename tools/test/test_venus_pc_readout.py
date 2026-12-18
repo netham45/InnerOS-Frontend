@@ -76,6 +76,14 @@ class Readout(unittest.TestCase):
         self.assertNotIn('nir_opt_dce', section.split('aco_live_var_analysis')[0].split('\n', 1)[1])   # the larger bin is listed first
         self.assertIn('vkQueueSubmit (18): 9 samples', out)
 
+    def test_between_commands_has_its_own_section(self):
+        a = self.off['nir_opt_dce']
+        lines = [pc_line(1000, '7f01', 4294967295, 40, f'libvulkan.so.1+{a + 4:#x}'), pc_line(1000, '7f01', 18, 9, f'libvulkan.so.1+{a + 4:#x}')]
+        rc, out = self.run_tool(lines)
+        self.assertEqual(rc, 0)
+        self.assertIn('between commands (batch copy, head publish, batch end) (4294967295): 40 samples', out)
+        self.assertIn('vkQueueSubmit (18): 9 samples', out)
+
     def test_wait_is_attributed_to_the_caller(self):
         a = self.off['radv_pipeline_cache_lookup']
         lines = [pc_line(1000, '7f01', 66, 12, 'libkernel_sys.sprx+0x4d10', frames=(f'libvulkan.so.1+{a + 6:#x}', 'libvulkan.so.1+0x1'))]
@@ -146,6 +154,7 @@ MUTANTS = {
     'build-id-mismatch-undetected': ("if have and have != ran:", "if False:"),
     'build-id-mismatch-not-refused': ("            return 2\n    print(f'{len(samples)} bins", "            pass\n    print(f'{len(samples)} bins"),
     'no-samples-ok': ("        print('no `gpud venus pc` lines in the window')\n        return 1", "        print('no `gpud venus pc` lines in the window')\n        return 0"),
+    'between-not-named': ("if op == BETWEEN else ops.get", "if False else ops.get"),
 }
 
 

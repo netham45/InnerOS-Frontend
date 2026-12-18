@@ -1,0 +1,22 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the PC sampler's op slot says "between commands" once a command has been dispatched
+
+0164 stores the type of the command being dispatched in the sampler's slot and nothing ever cleared it, so a sample taken in the ring thread after a command (the head
+publication, the end of the batch, and the copy of the next batch out of the guest's ring, which runs before the first command with the sampler's in_batch flag already
+set) carried the type of the command before.  In the BL4 gameplay profile (pf184, 738 samples named vkUpdateDescriptorSets) that was 149 samples in the xchg of
+vkr_context_publish_ring_head (via venus_streams_publish), 95 in Sony's memcpy under vkr_ring_thread (the batch copy), and 35 in a per-batch tick: over a third of "op 79" was
+the cost of a batch of 1.7 commands, not of a descriptor update.  The slot now holds VENUS_PC_OP_BETWEEN (UINT32_MAX: vkCreateInstance is type 0) from the end of each
+dispatch, and from the start; tools/venus-pc-readout.py names it.  One relaxed store per command when the ring is sampled.
+---
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -311,6 +311,9 @@
+          atomic_store_explicit(m->pc_op, op_type, memory_order_relaxed);
+       }
+       const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
++      /* Between commands (the head publication below, the end of the batch, the copy of the next one): not this command's. */
++      if (m->pc_op)
++         atomic_store_explicit(m->pc_op, VENUS_PC_OP_BETWEEN, memory_order_relaxed);
+       VKR_PF_END(VIRGL_RING_CMD, pf_cmd, m->ctx_id, ring->id,
+                  vkr_pf_pair(ring_head + (dec->cur - buffer), opcode));
+       if ((s || streams) && !ring->started)

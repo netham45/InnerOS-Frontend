@@ -41,6 +41,10 @@ struct venus_cost { struct venus_span wall, cpu; };
 struct venus_cost_stamp { uint64_t wall, cpu; };
 enum { VENUS_CPU_SLOTS = 32 };
 struct venus_cpu_stat { uint64_t batches, ticks, bytes; };
+/* The PC sampler's op slot (venus_metrics.pc_op) holds the type of the command being dispatched, and this between commands: the ring thread copies the batch out of
+ * the guest's ring before the first command and publishes the head after each, and a sample taken there used to carry the command before it (vkCreateInstance is
+ * type 0, so 0 would not do).  In the BL4 profile that put the batch copy and the head publish (33 % of the samples "in" vkUpdateDescriptorSets) under that command. */
+#define VENUS_PC_OP_BETWEEN UINT32_MAX
 struct venus_metrics {
     uint64_t ring_id, start_ns, start_tick, start_cpu, start_block, start_switch;
     uint32_t ctx_id, capacity, seqno, pending_bytes;

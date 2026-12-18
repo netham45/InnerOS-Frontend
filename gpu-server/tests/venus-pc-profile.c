@@ -72,6 +72,7 @@ static void *ring(void *arg)
     }
     /* Every ring of the selected context registers, the 16 KiB compile rings too. */
     assert(metrics.pc_in_batch && metrics.pc_op && !blocked(pc_signal));
+    assert(atomic_load_explicit(metrics.pc_op, memory_order_relaxed) == VENUS_PC_OP_BETWEEN); /* before any command */
     atomic_store_explicit(metrics.pc_op, a->op, memory_order_relaxed);
     assert(blocked(SIGUSR1) && blocked(SIGUSR2));
     atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
