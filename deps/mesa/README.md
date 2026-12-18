@@ -969,12 +969,42 @@ The native cache is `PS5WL_DATA_ROOT/cache` (`/data/inneros/native/cache` on the
 `/data` and survived 83 launches and reboots in the pf95b run; a launch of the same build hits it (the SotTR pf160 session: 1782 of 1930 sampled creates hit, a lookup is 0.01 ms at the median
 and 0.5 ms at p99; the 148 misses compile at about 100 ms each). It is not too small: the 2026-12-18 copy holds 271,630 entries in 457 MB.
 
-What costs a load is the key. RADV's cache id is `-Dradv-build-id` = sha256 of the Mesa tarball, every patch and the winsys sources (`deps/mesa/build.py`), and every entry carries it, so a new
-build finds nothing of the old ones. The copy holds ten ids, in file order: six SotTR-only builds of 14.3k to 15.3k entries each (the same game's set, compiled again each time), then 50.5k, 22.1k,
-31.1k and 78.8k entries; 193k entries (71%, 316 MB) belong to builds that no longer run. The first launch of a game after a new build compiles all of it again, with the compile rings on a saturated
-CPU. A build id that ignored patches which cannot change a shader binary would save some of those: replaying the 58 commits that touched the patches since 12-13 under a rule excluding every
-queue, memory, command-buffer, device and instance file gives 33 distinct ids instead of 56, and the rule is not safe (the shader-hazard patches, 0101 to 0112, live in the same files as the
-queue ones), so the id stays as it is: a stale shader of a hang fix is worse than a cold launch.
+What costs a load is the key. RADV's cache id (`-Dradv-build-id`) was a sha256 of the Mesa tarball, every patch and the winsys sources, and every entry carries it, so a new build found nothing of
+the old ones. The copy holds ten ids, in file order: six SotTR-only builds of 14.3k to 15.3k entries each (the same game's set, compiled again each time), then 50.5k, 22.1k, 31.1k and 78.8k entries;
+193k entries (71%, 316 MB) belong to builds that no longer run. The first launch of a game after a new build compiled all of it again, with the compile rings on a saturated CPU.
+
+### The id covers what can change a shader binary (`deps/mesa/cache_id.py`)
+
+The key of every entry already holds the run-time compiler inputs: `device->cache_hash` hashes `ac_compiler_info`, the compiler's `hw` values and its `key` bits (`radv_device_init_cache_key`), and
+the winsys fills them (the `radeon_info` subset, `hw.address_prt_wa_control_bit`, ...). So the id has to cover the code that turns (SPIR-V, state, those inputs) into a binary, and the build flags:
+`-Dradv-build-id` is now a hash of the flags that reach the compiler (C and C++ flags, the drivers, the RADV options, the compiler's version, on the console the cross toolchain files), of every
+non-C file under `include`, `src/amd`, `src/c11`, `src/compiler`, `src/gallium/include`, `src/poly`, `src/util` and `src/vulkan` (generator scripts, XML registries, `.cl` shaders, build files), and of
+every C and C++ source there plus every file the textual `#include` closure reaches (a superset of what a compiler reads), except the C files of the PS5 winsys, `radv_queue.c`,
+`radv_cmd_buffer.c` and the disk cache's storage code (`disk_cache.c`, `mesa_cache_db.c`, ...): submission, waiting, memory and bytes in and out, through which no shader binary passes. A winsys
+header a compile file includes counts (the closure), so does the physical device (it fills the compiler inputs). A change that only touches the denied files keeps the cache; any change to ACO, NIR,
+the RADV compile files, a header they read, a generator, the flags, or a new source file, changes it. The environment debug switches (`ACO_DEBUG`, `RADV_PS5_GS_COMPUTE`, ...) are not part of it, as
+upstream.
+
+Replaying the 60 commits that touched the patches since 12-13 gives 32 distinct ids, where the patch-byte id gave one per commit that changed a patch (56 for the first 58).
+
+Proof, on kvmhost, in the host-model RADV (the PS5 winsys on Linux, built in the frontend's build container): `deps/mesa/tests/radv-cache-id-corpus.py` makes 139 pipelines (graphics with geometry
+and tessellation, and compute) from 310 GLSL shaders (the SaschaWillems/Vulkan shaders compiled to SPIR-V; the SotTR and BL4 shaders are not in the copied cache, which holds the compiled binaries
+and not their SPIR-V) and compares the pipeline cache data of two builds object by object, by key. The corpus is deterministic (two runs of one build: 343 objects, all identical).
+
+| pair | ids | result |
+| --- | --- | --- |
+| 0095 vs 0099 (patches 0096 to 0099: tess-ring recheck, TF preamble and AGC once, GPU-written upload slots, stall dump) | equal | all 343 objects (134 pipeline objects, 209 shader binaries) have the same keys and the same bytes |
+| 0112 vs 0113 reworked (the flexible spill limits, the disk cache write-backlog cap, the software queue with its feeder thread) | equal | all 343 objects have the same keys and the same bytes |
+| 0106 vs 0109 (0107 `spi_cu_en` all ones, the EGL context-create relaxation) | equal | all 343 objects have the same keys and the same bytes |
+| 0105 vs 0106 (the SMEM null-PRT control bit, a winsys value that is a compiler input) | equal | the 209 shader binaries are byte-identical (none uses the mitigation); the 134 pipeline objects have other keys, because the input is in `cache_hash`, so the old ones are never read |
+| before 0102 vs 0102 (ACO shader hazards, which also add compiler inputs) | different | the 35 shader binaries it leaves alone are byte-identical; 174 binaries and all 134 pipelines have other keys |
+| 0102 vs 0102 with the ACO scheduler's move limits changed | different | 134 of the 209 shader binaries change (other keys); all 134 pipeline keys stay and 113 of those pipelines now point at other binaries: under one id, the old entries would have been wrong |
+
+`deps/mesa/tests/radv-cache-id.py` tests the rules on a small tree (the denied files keep the id, 17 kinds of change to compile inputs change it, a header in a disabled `#if` or with a name that
+exists twice counts, an `#include` of a macro is refused) and, with `--src` and `--build`, checks against the build graph: the 656 compile units of the host-model build (`ninja -t deps`) and the
+1656 inputs of `libvulkan_radeon.so` (`ninja -t inputs`) read no file of the hashed roots that is not hashed, and none outside them (except the Wayland loader and two generators of the git hash
+and Windows module definitions): it found `src/poly` (the geometry-shader-as-compute lowering), the packet headers that a script reads, and the headers of `.cl` shaders, which are now covered.
+The first build with this id has a new id, so it starts empty once.
 
 When the data file is full, the database evicts the half used longest ago, under the lock every cache read and write of the process takes, while it rewrites the file. Two things made that
 wrong here. The access times were `os_time_get_nano()`, CLOCK_MONOTONIC from boot: an entry used in a boot that had run for a day carried a larger time than one used a minute ago in the next

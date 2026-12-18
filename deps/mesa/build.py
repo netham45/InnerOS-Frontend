@@ -15,6 +15,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'deps'))
 from sources import fetch as fetch_archive
+from cache_id import cache_id
 
 BASE = ROOT / 'build/mesa'
 PINS = {p['name']: p for p in json.loads((ROOT / 'deps/versions.lock.json').read_text())['dependencies']}
@@ -75,6 +76,36 @@ def prepare(driver='radv'):
             shutil.copyfile(file, destination / 'src/amd/vulkan/winsys/ps5' / file.name)
         stamp.write_text(digest)
     return destination, digest
+
+
+# The options that reach the compiler: the C and C++ flags, which drivers and which compiler back end, the RADV options. Link options, prefixes and the
+# platform list do not change a shader binary.
+ID_OPTION_PREFIXES = ('-Dc_args=', '-Dcpp_args=', '-Dllvm=', '-Dvulkan-drivers=', '-Dradv-', '-Dshader-cache=', '-Dzlib=')
+
+
+def radv_cache_id(src, target, options, env):
+    """RADV's shader cache id (-Dradv-build-id): a hash of the compiler's sources and of the build flags, so that it changes when the compiled output can
+    change and not when a patch only touches the queue, the memory or the winsys (deps/mesa/cache_id.py says what is hashed and why)."""
+    flags = ['target=' + target, 'buildtype=release']
+    for option in options:
+        text = str(option)
+        if text.startswith(ID_OPTION_PREFIXES) and not text.startswith('-Dradv-build-id='):
+            flags.append(text.replace(str(ROOT), '<root>'))
+    if target == 'ps5':
+        flags += ['-Doptimization=2', '-Db_ndebug=true']
+        for name in ('cross/compiler.sh', 'cross/public-loader.dyn'):
+            flags.append(name + '=' + hashlib.sha256((ROOT / name).read_bytes()).hexdigest())
+        compiler = Path(env.get('PS5_PAYLOAD_SDK', ROOT / '.sdk')) / 'bin/prospero-clang'
+    else:
+        compiler = Path(env.get('CC', 'cc'))
+    try:
+        version = subprocess.check_output([str(compiler), '--version'], text=True, env=env).splitlines()[0]
+    except (OSError, subprocess.CalledProcessError, IndexError):
+        version = 'unknown'
+    flags.append('compiler=' + version.replace(str(ROOT), '<root>'))
+    build_id = cache_id(src, flags)
+    print('radv shader cache id', build_id, flush=True)
+    return build_id
 
 
 def install_ps5_headers(src, prefix):
@@ -198,8 +229,7 @@ def main():
     if args.target == 'host-model':
         if args.driver != 'radv':
             parser.error('host-model requires --driver=radv')
-        options += ['-Dvulkan-drivers=amd', '-Dradv-winsys=ps5', '-Dllvm=disabled',
-                    '-Dradv-build-id=' + digest[:40]]
+        options += ['-Dvulkan-drivers=amd', '-Dradv-winsys=ps5', '-Dllvm=disabled']
     elif target == 'ps5':
         options += ['--cross-file', ROOT / 'build/ps5/cross.ini', '--native-file',
                     ROOT / 'build/ps5/native.ini', '-Dllvm=disabled',
@@ -224,8 +254,7 @@ def main():
             options += ['-Dgallium-drivers=zink', '-Dplatforms=',
                         '-Degl-native-platform=surfaceless', '-Degl=enabled',
                         '-Dopengl=true', '-Dgles1=enabled', '-Dgles2=enabled',
-                        '-Dvulkan-drivers=amd', '-Dradv-winsys=ps5',
-                        '-Dradv-build-id=' + digest[:40]]
+                        '-Dvulkan-drivers=amd', '-Dradv-winsys=ps5']
             options = [x for x in options if not isinstance(x, str) or
                        not x.startswith(('-Dc_args=', '-Dcpp_args='))]
             # heap accounting (common/census + the pf HEAP_* records): the production PS5 RADV/Zink build carries the DSO allocation wrappers too, so the heap of
@@ -239,6 +268,9 @@ def main():
     else:
         drivers = 'virtio,swrast' if args.driver == 'venus' else 'swrast'
         options += ['-Dvulkan-drivers=' + drivers, '-Dllvm=enabled', '-Dshared-llvm=enabled']
+    if args.driver == 'radv' and args.target in ('host-model', 'ps5'):
+        # The cache id covers what can change a shader binary, not every patch byte (deps/mesa/cache_id.py).
+        options += ['-Dradv-build-id=' + radv_cache_id(src, args.target, options, env)]
     name = ('ps5-alloc-site' if args.profile_dso_alloc else
             'host-model' if args.target == 'host-model' else
             target + '-venus' if args.driver == 'venus' else target)
