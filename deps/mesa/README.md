@@ -503,8 +503,25 @@ register-shadowing tables (`ac_shadowed_regs.c`, every register a chip has) diff
 those two and `GE_VRS_RATE` (a uconfig register of the geometry engine) and `DB_VRS_OVERRIDE_CNTL` (0x028064, unassigned on GC 10.1) on the console because they test the level, not `has_vrs` / `rbplus_allowed`.
 `0111-ps5-radv-no-gfx103-vrs-or-downconvert-registers-without-the-hardware.patch` guards them (`radv_emit_fsr_state`, `radv_emit_override_vrs_state`, EN_VRS_RATE, the preamble's `SX_PS_DOWNCONVERT_CONTROL`); GFX10.3 chips have
 both features and are unchanged. Left alone: `DB_RENDER_OVERRIDE2.CENTROID_COMPUTATION_MODE`, `PA_SC_AA_CONFIG.COVERED_CENTROID_IS_CENTER` (reserved bits of registers Navi10 has, possibly implemented by the console) and the PS
-CU mask `ac_gfx103_get_cu_mask_ps` (9 CUs a SA, with 0107's `spi_cu_en` it now reaches the hardware: PS stays off the tenth CU, power only). Whether the unassigned-register writes had any part in the GE/SC deadlocks is
+CU mask `ac_gfx103_get_cu_mask_ps` (`min_good_cu_per_sa` is 8 for 36 CUs: with 0107's `spi_cu_en` the mask now reaches the hardware and PS stays off two CUs a SA, power only). Whether the unassigned-register writes had any part in the GE/SC deadlocks is
 [INFERENCE] (they are in the blocks the deadlocks show busy). Host test: `deps/mesa/tests/radv-ps5-no-gfx103-vrs-regs.py`.
+
+### GFX10.3 tests audited (patch 0112)
+
+Every `GFX10_3` level test and `CHIP_NAVI21`..`CHIP_RAPHAEL_MENDOCINO` family test in `src/amd/vulkan`, `common` and `compiler` (212 lines in 54 files; none in `vulkan/meta`; no `>= CHIP_NAVI21` range test exists) was classified:
+
+- **A feature the model already turns off** (`radv_ps5_take_gc_10_1_3_traits`): `has_vrs`, `rbplus_allowed`, `has_cs_wave_id` (`ac_nir_lower_intrinsics_to_args.c`), `has_ngg_per_prim_params`, `has_accelerated_dot_product`, `has_rgb9e5_color_target`
+  (`radv_formats.c` and `ac_formats.c` follow it or sit behind it), `has_ps_strict_vertex_order`; `has_ngg_passthru_no_msg` and `has_image_load_dcc_bug` key on families above NAVI21, false here as on Navi10.
+- **Guarded by this series**: the VRS/FSR registers and `SX_PS_DOWNCONVERT_CONTROL` (0111); the NGG hang rules, `VERTEX_REUSE_DEPTH`, NSA width, `s_inst_prefetch`, the POS0 export mask and the side bus (0101, 0102, 0104); the subgroup shader clock, which read GFX10.3's SHADER_CYCLES
+  hardware register where Navi10 uses `s_memtime` (`aco_select_nir_intrinsics.cpp`, 0112).
+- **Conservative values** (occupancy or allocation only, see the radeon_info table above): `max_waves_per_simd` 16, the VGPR and LDS allocation granules, `has_mad32`, `min_esverts` 29 (above GFX10's 26), `hs_offchip_param` (AGC takes the values), the pipeline-statistics query layout (14 results, the hardware writes 11).
+- **Never taken on the console**: mesh and task rings and queries (`radv_queue.c`, `radv_query.c`, `radv_physical_device.c`), perf counters, SQTT/RGP/SPM/RMV, the LLVM backend, radeonsi's blit and clear shaders (`ac_nir_meta_cs_*`), DRM format modifiers and the DCN displayable-DCC rules (`ac_surface.c`: the scanout images carry
+  `RADEON_SURF_DISABLE_DCC`), `radv_rra_gfx10_3.c`, GFX10.3's SADDR-less scratch (`has_flat_scratch` is false, scratch goes through buffer instructions).
+- **The same on GFX10 and GFX10.3**: `<= GFX10_3` ranges, `case GFX10: case GFX10_3:` labels, asserts and the descriptor, DCC and swizzle code behind them (the only GFX10.3-specific descriptor field is the custom pitch of linear images, set when an imported pitch differs).
+- **Considered and left**: the centroid reserved bits and the PS CU mask (above); `load_grid_size_from_user_sgpr` (indirect dispatches load their grid size with `PKT3_LOAD_SH_REG_INDEX`, where GFX10 reads it with scalar loads: upstream's comment says the packet is supported on GFX8+ and hangs only on compute queues, the console
+  submits on the graphics ring; the BL4 1901 s stall's gap holds 594 indirect dispatches and 597 "other" packets, so one such packet each [INFERENCE]; no evidence ties it to a hang); `v_fma_legacy_f32` / `v_fmac_legacy_f32` (the same encodings as GFX10's `v_mad_legacy_f32` / `v_mac_legacy_f32`, the two differ only in fused rounding).
+
+Host test: `deps/mesa/tests/radv-ps5-gfx103-sites.py` counts the matching lines per file against `radv-ps5-gfx103-sites.json` (so a Mesa update that adds a test fails until it is classified; `--write` regenerates the list) and checks the 0111 and 0112 guards.
 
 
 ## PS5 SMEM null-PRT control bit (patch 0106)

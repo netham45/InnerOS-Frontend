@@ -1,0 +1,27 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] aco/ps5: the subgroup shader clock of GFX10 silicon is s_memtime, not GFX10.3's SHADER_CYCLES hardware register
+
+nir_intrinsic_shader_clock with subgroup scope reads the SHADER_CYCLES hardware register (s_getreg_b32, register 29) when the GFX level is GFX10.3 or later; every earlier
+level, Navi10's GFX10 included, uses s_memtime. The console is described as GFX10.3 while its silicon is GC 10.1.3, Navi10's (ac_compiler_info::is_gfx10_silicon, 0102,
+copied from the GFX1013 model), so a shader using the subgroup clock (VK_KHR_shader_clock shaderSubgroupClock) read a register Navi10 does not have. The branch now
+needs !is_gfx10_silicon, the rule 0102 applied to the other GFX10.3 paths ACO takes on the level alone; GFX10.3 chips are unchanged.
+
+This is the last of a pass over every GFX10_3 and CHIP_NAVI21..CHIP_RAPHAEL_MENDOCINO test in src/amd/vulkan, src/amd/common and src/amd/compiler (README, "GFX10.3 tests
+audited"): the others are features the model already switches off (has_vrs, rbplus_allowed, has_cs_wave_id, has_ngg_per_prim_params, has_accelerated_dot_product,
+has_rgb9e5_color_target, has_ps_strict_vertex_order), conservative values, registers 0111 guards, paths the console never takes, or tests the same on GFX10 and GFX10.3.
+---
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -4724,8 +4724,9 @@
+          Temp hi_eq = bld.sopc(aco_opcode::s_cmp_eq_u32, bld.def(s1, scc), hi0, hi1);
+          lo = bld.sop2(aco_opcode::s_cselect_b32, bld.def(s1), lo, Operand::zero(), bld.scc(hi_eq));
+          bld.pseudo(aco_opcode::p_create_vector, Definition(dst), lo, hi1);
+-      } else if (nir_intrinsic_memory_scope(instr) == SCOPE_SUBGROUP &&
+-                 ctx->options->gfx_level >= GFX10_3) {
++      } else if (nir_intrinsic_memory_scope(instr) == SCOPE_SUBGROUP && ctx->options->gfx_level >= GFX10_3 &&
++                 !bld.program->dev.is_gfx10_silicon) {
++         /* SHADER_CYCLES (hardware register 29) is GFX10.3's; GFX10 silicon (Navi10, the console's GFX1013) reads the subgroup clock with s_memtime. */
+          /* "((size - 1) << 11) | register" (SHADER_CYCLES is encoded as register 29) */
+          Temp clock = bld.sopk(aco_opcode::s_getreg_b32, bld.def(s1), ((20 - 1) << 11) | 29);
+          bld.pseudo(aco_opcode::p_create_vector, Definition(dst), clock, Operand::zero());
