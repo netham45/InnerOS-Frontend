@@ -110,9 +110,7 @@ static struct vkr_context *build_context(uint32_t ctx_id, struct vkr_ring **ring
     assert(vkr_context_ring_monitor_init(ctx, 5));   /* the monitor wakes every 5 us and locks ring_mutex */
     ring->monitor = true;
     vkr_ring_start(ring);
-    /* A monitor that is stopped before its thread first runs trips the thread's own assert(started) in a build with assertions (a context torn down within
-     * microseconds of its ring: not the console's case); let it run once. */
-    usleep(2000);
+    /* No pause here: a monitor stopped before its thread first ran is a case of the handshake (patch 0165), and the burst below reaches it as often as the load allows. */
 
     uint32_t tail = 0;
     const struct wire cmd = bind_sparse();

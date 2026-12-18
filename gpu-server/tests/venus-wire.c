@@ -1,0 +1,165 @@
+/* Guest-side Venus wire for the lifecycle test: the Venus driver's generated protocol encoders (Mesa's src/virtio/venus-protocol), over the shim in
+ * venus-driver-shim/vn_cs.h.  See venus-wire.h. */
+#include "venus-wire.h"
+
+#include "vn_protocol_driver.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define H(id) ((uintptr_t)(id))
+
+void wire_ids_init(struct wire_ids *ids)
+{
+    *ids = (struct wire_ids){ .instance = 1, .phys = 2, .device = 3, .queue = 4, .pool = 5, .cb = { 6, 7 }, .buffer = 8, .memory = 9, .dsl = 10, .dpool = 11,
+                              .dset = 12, .shader = 13, .playout = 14, .pipeline = 15, .fence = 16 };
+}
+void wire_reset(struct wire *w) { w->n = 0; }
+void wire_free(struct wire *w)
+{
+    free(w->p);
+    *w = (struct wire){ 0 };
+}
+
+/* an encoder that appends to the wire */
+static struct vn_cs_encoder begin(struct wire *w)
+{
+    return (struct vn_cs_encoder){ .data = w->p, .len = w->n, .cap = w->cap };
+}
+static void end(struct wire *w, struct vn_cs_encoder *enc)
+{
+    w->p = enc->data;
+    w->n = enc->len;
+    w->cap = enc->cap;
+}
+
+void wire_setup(struct wire *w, const struct wire_ids *ids)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "venus-context-lifecycle", .apiVersion = VK_API_VERSION_1_1 };
+    const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    VkInstance instance = (VkInstance)H(ids->instance);
+    vn_encode_vkCreateInstance(&enc, 0, &ici, NULL, &instance);
+
+    uint32_t count = 1;
+    VkPhysicalDevice phys = (VkPhysicalDevice)H(ids->phys);
+    vn_encode_vkEnumeratePhysicalDevices(&enc, 0, instance, &count, &phys);
+
+    const float priority = 1.0f;
+    const VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority };
+    const VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
+    VkDevice device = (VkDevice)H(ids->device);
+    vn_encode_vkCreateDevice(&enc, 0, phys, &dci, NULL, &device);
+
+    const VkDeviceQueueInfo2 qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, .queueFamilyIndex = 0, .queueIndex = 0 };
+    VkQueue queue = (VkQueue)H(ids->queue);
+    vn_encode_vkGetDeviceQueue2(&enc, 0, device, &qi, &queue);
+    end(w, &enc);
+}
+
+/* a compute shader that returns: OpCapability Shader, OpMemoryModel Logical GLSL450, OpEntryPoint GLCompute %3 "main", OpExecutionMode %3 LocalSize 1 1 1, a void function */
+static const uint32_t spirv[] = {
+    0x07230203, 0x00010000, 0, 5, 0,
+    0x00020011, 1,
+    0x0003000e, 0, 1,
+    0x0005000f, 5, 3, 0x6e69616d, 0,
+    0x00060010, 3, 17, 1, 1, 1,
+    0x00020013, 1,
+    0x00030021, 2, 1,
+    0x00050036, 1, 3, 0, 2,
+    0x000200f8, 4,
+    0x000100fd,
+    0x00010038,
+};
+
+void wire_objects(struct wire *w, const struct wire_ids *ids)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+
+    const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0 };
+    VkCommandPool pool = (VkCommandPool)H(ids->pool);
+    vn_encode_vkCreateCommandPool(&enc, 0, device, &pci, NULL, &pool);
+    const VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2 };
+    VkCommandBuffer cbs[2] = { (VkCommandBuffer)H(ids->cb[0]), (VkCommandBuffer)H(ids->cb[1]) };
+    vn_encode_vkAllocateCommandBuffers(&enc, 0, device, &cbai, cbs);
+
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 65536,
+                                     .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer buffer = (VkBuffer)H(ids->buffer);
+    vn_encode_vkCreateBuffer(&enc, 0, device, &bci, NULL, &buffer);
+    const VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 65536, .memoryTypeIndex = 0 };
+    VkDeviceMemory memory = (VkDeviceMemory)H(ids->memory);
+    vn_encode_vkAllocateMemory(&enc, 0, device, &mai, NULL, &memory);
+    vn_encode_vkBindBufferMemory(&enc, 0, device, buffer, memory, 0);
+
+    const VkDescriptorSetLayoutBinding binding = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
+    const VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding };
+    VkDescriptorSetLayout dsl = (VkDescriptorSetLayout)H(ids->dsl);
+    vn_encode_vkCreateDescriptorSetLayout(&enc, 0, device, &dslci, NULL, &dsl);
+    const VkDescriptorPoolSize psize = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4 };
+    const VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4, .poolSizeCount = 1, .pPoolSizes = &psize };
+    VkDescriptorPool dpool = (VkDescriptorPool)H(ids->dpool);
+    vn_encode_vkCreateDescriptorPool(&enc, 0, device, &dpci, NULL, &dpool);
+    const VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    VkDescriptorSet dset = (VkDescriptorSet)H(ids->dset);
+    vn_encode_vkAllocateDescriptorSets(&enc, 0, device, &dsai, &dset);
+    const VkDescriptorBufferInfo dbi = { .buffer = buffer, .offset = 0, .range = VK_WHOLE_SIZE };
+    const VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset, .dstBinding = 0, .descriptorCount = 1,
+                                         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi };
+    vn_encode_vkUpdateDescriptorSets(&enc, 0, device, 1, &write, 0, NULL);
+
+    const VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof(spirv), .pCode = spirv };
+    VkShaderModule shader = (VkShaderModule)H(ids->shader);
+    vn_encode_vkCreateShaderModule(&enc, 0, device, &smci, NULL, &shader);
+    const VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl };
+    VkPipelineLayout playout = (VkPipelineLayout)H(ids->playout);
+    vn_encode_vkCreatePipelineLayout(&enc, 0, device, &plci, NULL, &playout);
+    const VkComputePipelineCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                               .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" },
+                                               .layout = playout, .basePipelineIndex = -1 };
+    VkPipeline pipeline = (VkPipeline)H(ids->pipeline);
+    vn_encode_vkCreateComputePipelines(&enc, 0, device, VK_NULL_HANDLE, 1, &cpci, NULL, &pipeline);
+
+    const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence = (VkFence)H(ids->fence);
+    vn_encode_vkCreateFence(&enc, 0, device, &fci, NULL, &fence);
+    end(w, &enc);
+}
+
+void wire_record_submit(struct wire *w, const struct wire_ids *ids)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    const VkCommandBuffer cb = (VkCommandBuffer)H(ids->cb[0]);
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    vn_encode_vkBeginCommandBuffer(&enc, 0, cb, &bi);
+    vn_encode_vkCmdBindPipeline(&enc, 0, cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)H(ids->pipeline));
+    const VkDescriptorSet dset = (VkDescriptorSet)H(ids->dset);
+    vn_encode_vkCmdBindDescriptorSets(&enc, 0, cb, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipelineLayout)H(ids->playout), 0, 1, &dset, 0, NULL);
+    vn_encode_vkCmdDispatch(&enc, 0, cb, 1, 1, 1);
+    vn_encode_vkEndCommandBuffer(&enc, 0, cb);
+    const VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    vn_encode_vkQueueSubmit(&enc, 0, (VkQueue)H(ids->queue), 1, &si, (VkFence)H(ids->fence));
+    vn_encode_vkDeviceWaitIdle(&enc, 0, device);
+    end(w, &enc);
+}
+
+void wire_teardown(struct wire *w, const struct wire_ids *ids)
+{
+    struct vn_cs_encoder enc = begin(w);
+    const VkDevice device = (VkDevice)H(ids->device);
+    vn_encode_vkDestroyFence(&enc, 0, device, (VkFence)H(ids->fence), NULL);
+    vn_encode_vkDestroyPipeline(&enc, 0, device, (VkPipeline)H(ids->pipeline), NULL);
+    vn_encode_vkDestroyPipelineLayout(&enc, 0, device, (VkPipelineLayout)H(ids->playout), NULL);
+    vn_encode_vkDestroyShaderModule(&enc, 0, device, (VkShaderModule)H(ids->shader), NULL);
+    vn_encode_vkDestroyDescriptorPool(&enc, 0, device, (VkDescriptorPool)H(ids->dpool), NULL);
+    vn_encode_vkDestroyDescriptorSetLayout(&enc, 0, device, (VkDescriptorSetLayout)H(ids->dsl), NULL);
+    vn_encode_vkDestroyBuffer(&enc, 0, device, (VkBuffer)H(ids->buffer), NULL);
+    vn_encode_vkFreeMemory(&enc, 0, device, (VkDeviceMemory)H(ids->memory), NULL);
+    vn_encode_vkDestroyCommandPool(&enc, 0, device, (VkCommandPool)H(ids->pool), NULL);
+    vn_encode_vkDestroyDevice(&enc, 0, device, NULL);
+    vn_encode_vkDestroyInstance(&enc, 0, (VkInstance)H(ids->instance), NULL);
+    end(w, &enc);
+}

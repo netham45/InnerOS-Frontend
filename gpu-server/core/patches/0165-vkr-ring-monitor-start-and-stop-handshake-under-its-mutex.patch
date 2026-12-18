@@ -1,0 +1,58 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring monitor thread reads its started flag under the monitor mutex, tolerates a stop that came before it first ran, and does not sleep through one
+
+The monitor thread began with assert(ctx->ring_monitor.started) and tested the flag in its loop condition without the mutex that vkr_context_ring_monitor_fini writes it under. Three
+consequences, only the first visible in a build with assertions:
+- A context torn down before its monitor thread first ran (stop requested, flag false) made the thread assert; a release build compiles the assert out and the loop is skipped, so
+  the logic is right there but the flag is a data race (a plain bool written under the mutex and read without it).
+- The flag was tested before the mutex was taken for the wait: a stop requested between the test and the wait was signalled to nobody, and the monitor slept a whole report
+  period (the guest sets it to seconds) before it saw the flag, which vkr_context_ring_monitor_fini then waited for in thrd_join, in the middle of a context teardown.
+- A failed thrd_create left started true with the mutex and condition destroyed, so vkr_context_destroy would have stopped a thread that does not exist.
+The thread now reads the flag under the mutex at start and again under it before every wait, and the failed create clears it.
+
+---
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -658,8 +658,12 @@
+ 
+    struct timespec ts;
+    int ret = thrd_busy;
+-   assert(ctx->ring_monitor.started);
+-   while (ctx->ring_monitor.started) {
++   /* started is written by the context thread under ring_monitor.mutex (stop) and read here under it: a monitor stopped before its thread first runs
++    * finds it false and returns (the assert that was here fired for a context torn down right after its ring monitor started). */
++   mtx_lock(&ctx->ring_monitor.mutex);
++   bool running = ctx->ring_monitor.started;
++   mtx_unlock(&ctx->ring_monitor.mutex);
++   while (running) {
+       VKR_PF_TICK("ring-monitor");
+       /* only notify at the configured rate, not faster. */
+       if (ret == thrd_busy) {
+@@ -674,6 +678,11 @@
+          break;
+ 
+       mtx_lock(&ctx->ring_monitor.mutex);
++      /* stop is requested under this mutex: a stop that came while the rings were walked is seen here, not slept through for a period */
++      if (!ctx->ring_monitor.started) {
++         mtx_unlock(&ctx->ring_monitor.mutex);
++         break;
++      }
+       if ((ret = clock_gettime(CLOCK_REALTIME, &ts))) {
+          mtx_unlock(&ctx->ring_monitor.mutex);
+          break;
+@@ -683,6 +692,7 @@
+       ts = timespec_add(
+          ts, (struct timespec){ period_us / 1000000, (period_us % 1000000) * 1000 });
+       ret = cnd_timedwait(&ctx->ring_monitor.cond, &ctx->ring_monitor.mutex, &ts);
++      running = ctx->ring_monitor.started;
+       mtx_unlock(&ctx->ring_monitor.mutex);
+    }
+ 
+@@ -710,6 +720,7 @@
+    return true;
+ 
+ err_monitor_thrd_create:
++   ctx->ring_monitor.started = false;   /* no thread: vkr_context_destroy must not stop one */
+    cnd_destroy(&ctx->ring_monitor.cond);
+ err_cnd_init:
+    mtx_destroy(&ctx->ring_monitor.mutex);

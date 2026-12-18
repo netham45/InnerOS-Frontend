@@ -220,6 +220,16 @@ if not meson.is_cross_build()
     foreach burst : ['8', '12', '15']   # the console closes 8 to 15 contexts within a few hundred milliseconds
       test('venus-context-teardown-' + burst, context_teardown, args: [burst, '30'], timeout: 300)
     endforeach
+    if get_option('venus_driver_dir') != ''
+      # Guest-side encoders: the Venus driver's generated protocol headers and Mesa's newer Vulkan headers, in their own translation unit (tests/venus-wire.c).
+      driver = get_option('venus_driver_dir')
+      venus_wire = static_library('venus-wire', 'tests/venus-wire.c', c_args: ['-w'],
+        include_directories: [include_directories('tests/venus-driver-shim'), include_directories(driver / 'src/virtio/venus-protocol', driver / 'include')])
+      lifecycle = executable('venus-context-lifecycle-test', 'tests/venus-context-lifecycle.c',
+        link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
+        override_options: ['b_ndebug=false'])
+      test('venus-context-lifecycle', lifecycle, args: ['8', '4'], timeout: 600)
+    endif
   endif
   test('venus-place', executable('venus-place-test', 'tests/venus-place.c', 'core/venus_place.c',
     include_directories: inc, dependencies: threads, override_options: ['b_ndebug=false']))
