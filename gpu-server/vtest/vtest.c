@@ -2994,12 +2994,23 @@ static void virgl_begin(void) { (void)virgl_enter(false, true); }
 /* Guest commands, transfers and query owners select their own EGL context
  * through vrend. They need the registry, not a detour through ctx0. */
 static void virgl_begin_guest(void) { (void)virgl_enter(false, false); }
+/* Release the EGL context this thread holds, if it holds one.  A lock hold that never bound a GL context (the closing client's 1 ms idle poll, a registry or
+ * metadata section) has nothing to release: no eglMakeCurrent, so no display-mutex round trip under virgl_lock.  eglGetCurrentContext reads only the
+ * thread's own EGL state (no display lock). */
+static void virgl_unbind_current(void)
+{
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+    if (eglGetCurrentContext() == EGL_NO_CONTEXT)
+        return;
+#endif
+    vrend_winsys_make_context_current(NULL);
+}
 static void virgl_end(void)
 {
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VREND_UNBIND);
 #endif
-    vrend_winsys_make_context_current(NULL);
+    virgl_unbind_current();
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
@@ -4091,7 +4102,7 @@ static bool virgl_rammap_core_released(void)
         }
         res = next;
     }
-    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) vrend_winsys_make_context_current(NULL);
+    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_unbind_current();
     virgl_registry_unlock();
     if (retained) {
         ps5log("gpud virgl RAMMAP core release: %u windows have no RAMMAP token; retrying", retained);
@@ -4193,7 +4204,7 @@ static void virgl_rammap_quiesce_tick(void)
         }
         res = next;
     }
-    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) vrend_winsys_make_context_current(NULL);
+    if (atomic_load(&virgl_init_phase) == VIRGL_AVAILABLE) virgl_unbind_current();
     virgl_registry_unlock();
     if (!virgl_rammap_ops.live(virgl_rammap_opaque)) {
         rc = virgl_rammap_ops.done(virgl_rammap_opaque);

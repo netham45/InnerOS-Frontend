@@ -1988,5 +1988,10 @@ allocation + map and `pthread_create`.
   context are held by a resource reference across the call, and the driver already runs a context's destruction unlocked when the last reference drops inside
   `eglMakeCurrent`.  The patch dry-run applies on the patched tree and the patched `eglapi.c` has no compile error beyond the missing Mesa build
   configuration (checked with clang in the build container); the console run is the proof.  Left as they are: `eglInitialize`/`eglTerminate` (once per
-  display) and `eglReleaseThread` (takes `TerminateLock` for reading, not the display mutex).  `virgl_end`'s unbind and vrend's context switches still take the
-  mutex under `virgl_lock`, so a driver call that waits inside `eglMakeCurrent` itself (relaxed, so not holding the mutex) can still hold `virgl_lock`.
+  display) and `eglReleaseThread` (takes `TerminateLock` for reading, not the display mutex).  With 0109 the unbind in `virgl_end` and vrend's context switches
+  (`force_ctx_0`, `vrend_hw_switch_context`) take the display mutex only for the entry's bookkeeping (lookup, checks, the re-lock after the relaxed driver call),
+  never across a driver call.  `virgl_end` and the two RAMMAP release paths now unbind only when the thread has an EGL context current
+  (`virgl_unbind_current`: `eglGetCurrentContext` reads the thread's own state, no display lock), so a hold that never bound one (the closing client's 1 ms idle
+  poll, registry and metadata sections) makes no `eglMakeCurrent` at all.  A hold that bound ctx0 must still unbind before it releases `virgl_lock` (EGL lets a
+  context be current on one thread only, and every other ctx0 user binds it under the lock), and the driver's own bind/unbind work still runs under `virgl_lock`:
+  that is the ctx0 lease and stays.  `SLOW_VREND_BIND`/`SLOW_VREND_UNBIND` slow-request stages and `ph_lock_hold` time it on the console.
