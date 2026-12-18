@@ -1,0 +1,84 @@
+Subject: [PATCH] vrend: a Venus alias that cannot be read at its use is skipped, never a context error (PS5)
+
+The desktop froze every time a game exited.  kwin keeps compositing the game's last window frame (close animation, until the client's wl_buffer goes
+away), and that frame is a Venus linear alias whose producer context just closed.  vrend_venus_refresh (0125/0127: producer fence wait before every
+sampled use) returns EINVAL when the producer is gone ("Venus producer admission failed ... owners=0 rc=-2"), and the draw/copy/blit callers turned
+that EINVAL into a sticky context error (vrend_report_buffer_error / VIRGL_ERROR_CTX_ILLEGAL_RESOURCE).  From then on vrend_hw_switch_context refused
+every SUBMIT_CMD of kwin's context (renderer_rc=22, no message), every TRANSFER GET failed ("context in error"), the guest polled its GL query result
+buffer forever (TRANSFER_FROM_HOST_3D answered 0x1205 about 14.7k times a second) and never presented another frame.
+
+0128 already set the rule for a failed PS5 alias: it is skipped with a rate-limited log and never puts the consumer context into error.  This applies
+it to the use-time refusal too: draw skips the draw, copy and blit skip the copy.  A skipped first draw of a program re-marks its legacy constants dirty
+so the next draw of that program still uploads them.  Transfer GET keeps returning EINVAL (a failed request, not a latched context error).  Host builds
+are unchanged.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -4511,6 +4511,22 @@
+    return 0;
+ }
+ 
++#ifdef PS5WL_PS5
++/* A Venus alias that cannot be read at this use (its producer context is gone or fatal, the wait hook refused, no verified shared storage) is a
++ * condition of that one resource, not a fault in the consumer's stream.  Skip the use and leave the consumer context healthy: a context error is
++ * sticky, every later stream of that context is rejected, and the guest then polls the failed replies forever (kwin's compositing context after
++ * the game that produced its window's image exited). */
++static void vrend_venus_skip_use(struct vrend_context *ctx, const char *what,
++                                 const struct vrend_resource *res)
++{
++   static unsigned skips;
++   const unsigned seen = __atomic_fetch_add(&skips, 1, __ATOMIC_RELAXED);
++   if (seen < 32 || (seen & 1023u) == 1023u)
++      virgl_error("venus alias unreadable, %s skipped: ctx %u gl %u %ux%u (count %u)\n",
++                  what, ctx->ctx_id, res->gl_id, (unsigned)res->base.width0, (unsigned)res->base.height0, seen + 1);
++}
++#endif
++
+ void vrend_set_single_sampler_view(struct vrend_context *ctx,
+                                    uint32_t shader_type,
+                                    uint32_t index,
+@@ -6930,8 +6946,19 @@
+       while (used) {
+          const unsigned i = u_bit_scan(&used);
+          struct vrend_sampler_view *view = sub_ctx->views[type].views[i];
+-         if (view && view->texture && vrend_venus_refresh(ctx, view->texture))
++         if (view && view->texture && vrend_venus_refresh(ctx, view->texture)) {
++#ifdef PS5WL_PS5
++            vrend_venus_skip_use(ctx, "draw", view->texture);
++            /* The program was selected for this draw: when it was the program's first, its legacy constants (uploaded only on a new program or
++             * when dirty) must still reach the next draw that uses it. */
++            if (program_select_result == PROGRAMM_NEW)
++               for (int stage = PIPE_SHADER_VERTEX; stage <= sub_ctx->last_shader_idx; stage++)
++                  sub_ctx->const_dirty[stage] = true;
++            return 0;
++#else
+             return EINVAL;
++#endif
++         }
+       }
+    }
+ 
+@@ -12100,7 +12127,11 @@
+       return;
+    }
+    if (vrend_venus_refresh(ctx, src_res)) {
++#ifdef PS5WL_PS5
++      vrend_venus_skip_use(ctx, "copy", src_res);
++#else
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++#endif
+       return;
+    }
+ 
+@@ -12666,7 +12697,11 @@
+       return;
+    }
+    if (vrend_venus_refresh(ctx, src_res)) {
++#ifdef PS5WL_PS5
++      vrend_venus_skip_use(ctx, "blit", src_res);
++#else
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, src_handle);
++#endif
+       return;
+    }
+ 

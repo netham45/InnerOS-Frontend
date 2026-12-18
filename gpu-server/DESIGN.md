@@ -1604,6 +1604,14 @@ and repeated-run hit rates establish actual cache persistence.
   receives the same wire ID. Venus SHM aliases share their file-identity
   reservation across IDs. Query publication advances a context-specific
   watermark before its covering fence can retire.
+- A sampled Venus alias is read only after its producer context admits the
+  read (0125/0127/0132). When it cannot (the producer context is gone, e.g. the
+  game exited while the compositor still draws its last window frame, or it is
+  fatal), that one use is skipped (0153: the draw, or the copy/blit) and the
+  consumer context stays healthy. It is never a vrend context error: that error
+  is sticky, every later stream of kwin's context is rejected, the guest polls
+  its failed GL query read-backs (TRANSFER_FROM_HOST_3D, 0x1205) at ~14.7k/s
+  and the desktop never presents another frame.
 - The owner does ordinary draws, copies, clears, inline uploads and native
   fencing; the shader fallback blitter instead owns its shared EGL
   context/program cache. The registry still guards unmodeled native access:
