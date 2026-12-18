@@ -341,13 +341,23 @@ void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t cap
     int policy = 0;
     const int prio_rc = pthread_getschedparam(pthread_self(), &policy, &param);
     uint64_t mask = 0;
-#if defined(PS5WL_PS5) || defined(__linux__)
+    size_t affinity_size = 0;
 #ifdef PS5WL_PS5
-    cpuset_t set;
-#else
+    /* The console's kernel refused the SDK's 32-byte cpuset_t with ERANGE in every ring line of the SotTR captures (affinity_rc=34), so where
+     * the ring thread runs was never read. Ask with the sizes a smaller kernel set takes, smallest first, and log the one that worked. */
+    uint64_t raw[16] = {0};
+    int affinity_rc = -1;
+    for (size_t size = 8; size <= sizeof(raw) && affinity_rc; size *= 2) {
+        memset(raw, 0, sizeof(raw));
+        affinity_rc = pthread_getaffinity_np(pthread_self(), size, (cpuset_t *)raw);
+        affinity_size = size;
+    }
+    if (!affinity_rc)
+        mask = raw[0];
+#elif defined(__linux__)
     cpu_set_t set;
-#endif
     CPU_ZERO(&set);
+    affinity_size = sizeof(set);
     const int affinity_rc = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
     if (!affinity_rc) for (unsigned i = 0; i < 64 && i < CPU_SETSIZE; i++)
         if (CPU_ISSET(i, &set)) mask |= UINT64_C(1) << i;
@@ -366,8 +376,8 @@ void venus_log_sched(const char *role, uint32_t ctx, uint64_t ring, uint32_t cap
      * and ring workers use this existing startup hook. */
     if (strcmp(role, "vtest") != 0) gpud_pf_attach(tid > 0 ? (uint32_t)tid : 0);
 #endif
-    ps5log("gpud venus sched role=%s tid=%d ctx=%u ring=%" PRIx64 " cap=%u policy_rc=%d policy=%d priority=%d affinity_rc=%d cpuset_low64=%" PRIx64,
-           role, tid, ctx, ring, capacity, prio_rc, policy, param.sched_priority, affinity_rc, mask);
+    ps5log("gpud venus sched role=%s tid=%d ctx=%u ring=%" PRIx64 " cap=%u policy_rc=%d policy=%d priority=%d affinity_rc=%d affinity_size=%zu cpuset_low64=%" PRIx64,
+           role, tid, ctx, ring, capacity, prio_rc, policy, param.sched_priority, affinity_rc, affinity_size, mask);
 }
 
 void venus_metrics_start(struct venus_metrics *m)
