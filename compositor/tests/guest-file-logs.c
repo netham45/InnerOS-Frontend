@@ -153,6 +153,18 @@ int main(void)
     assert(strstr(output, "Fatal error: device initialization failed"));
     assert(strstr(output, "unhandled exception in renderer"));
     assert(strstr(output, "steam-error-late"));
+    /* Steam's bootstrap log: the startup/verify lines of one second all come through (the full-checksum verify is the one that costs seconds of reads) */
+    snprintf(file, sizeof(file), "%s/bootstrap_log.txt", logs);
+    append(file, "[2026-12-18 13:36:17] Startup - Steam Client launched with: 'steam'\n"
+                 "[2026-12-18 13:36:17] Checking for update on startup\n"
+                 "[2026-12-18 13:36:18] Verifying installation...\n"
+                 "[2026-12-18 13:36:18] Verifying all executable checksums\n"
+                 "[2026-12-18 13:36:27] Verification complete\n");
+    collect(pipefd[0], output, sizeof(output), 7);
+    assert(strstr(output, "Checking for update on startup"));
+    assert(strstr(output, "Verifying all executable checksums"));
+    assert(strstr(output, "Verification complete"));
+    assert(strstr(output, "bootstrap_log.txt"));
     int artifact_lines = 0;
     for (const char *p = output; (p = strstr(p, "guest-file crash artifact:")) != NULL; p++)
         artifact_lines++;

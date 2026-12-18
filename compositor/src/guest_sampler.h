@@ -165,7 +165,9 @@
  * Every 20 s, one read-only process: /proc/<pid>/status of every process (a path list built with each operand tested readable; the awk reads the files itself with
  * getline, so a process that exits mid-scan costs one skipped file). Kernel threads have no VmRSS and are skipped. Prints the guest-wide totals (RSS split into
  * anon / file / shmem, plus swapped-out anon+shmem), the eight processes with the most anon+swap, and the six process names (Wine renames its processes after the
- * exe) with the most anon+swap summed, so "what the guest's memory went to" is answered by name and by pid at the moment MemAvailable collapses. */
+ * exe) with the most anon+swap summed, so "what the guest's memory went to" is answered by name and by pid at the moment MemAvailable collapses.
+ * The same pass reads /proc/<pid>/io: `guest-procmem io total_read=` (read_bytes of every process that is alive, KiB) and the six processes that read most (at least 20 MiB):
+ * which process the guest's block reads belong to (the Steam start reads 1.2 to 2.2 GiB, and a start that verifies every executable reads 0.6 GiB more). */
 #define GS_PROCMEM_SH \
 	"list() { for f in " GS_PROC "/[0-9]*/status; do [ -r \"$f\" ] && printf '%s\\n' \"$f\"; done; }; " \
 	"list | " GS_BIN "/awk '" \
@@ -179,10 +181,20 @@
 			"else if (l ~ /^VmSwap:/) { split(l, v, /[[:space:]]+/); sw=v[2]+0 } } " \
 		"close(f); if (rss + sw == 0) next; if (nm == \"\") nm=\"?\"; " \
 		"procs++; Trss+=rss; Tan+=an; Tfl+=fl; Tsh+=sh; Tsw+=sw; ga[nm]+=an; gs[nm]+=sw; gh[nm]+=sh; gn[nm]++; k=an+sw; " \
+		"io=f; sub(/status$/, \"io\", io); rb=0; rch=0; " \
+		"while ((getline l < io) > 0) { " \
+			"if (l ~ /^read_bytes:/) { split(l, v, /[[:space:]]+/); rb=int(v[2]/1024) } " \
+			"else if (l ~ /^rchar:/) { split(l, v, /[[:space:]]+/); rch=int(v[2]/1024) } } " \
+		"close(io); Trb+=rb; " \
+		"for (i=1; i<=6; i++) if (rb >= 20480 && rb > rk[i]) { " \
+			"for (j=6; j>i; j--) { rk[j]=rk[j-1]; rp[j]=rp[j-1]; rn[j]=rn[j-1]; rcs[j]=rcs[j-1] } " \
+			"rk[i]=rb; rp[i]=p; rn[i]=nm; rcs[i]=rch; break } " \
 		"for (i=1; i<=8; i++) if (k > pk[i]) { " \
 			"for (j=8; j>i; j--) { pk[j]=pk[j-1]; pp[j]=pp[j-1]; pl[j]=pl[j-1] } " \
 			"pk[i]=k; pp[i]=p; pl[i]=an \" \" sh \" \" fl \" \" sw \" \" nm; break } } " \
 	"END { printf \"guest-procmem total procs=%d rss=%dk anon=%dk file=%dk shmem=%dk swap=%dk\\n\", procs, Trss, Tan, Tfl, Tsh, Tsw; " \
+		"printf \"guest-procmem io total_read=%dk\\n\", Trb; " \
+		"for (i=1; i<=6 && rk[i] > 0; i++) printf \"guest-procmem io pid=%s comm=%s read=%dk rchar=%dk\\n\", rp[i], rn[i], rk[i], rcs[i]; " \
 		"for (i=1; i<=8 && pk[i] > 0; i++) { split(pl[i], q, \" \"); " \
 			"printf \"guest-procmem proc pid=%s comm=%s anon=%dk shmem=%dk file=%dk swap=%dk\\n\", pp[i], q[5], q[1], q[2], q[3], q[4] } " \
 		"for (g in gn) { k=ga[g]+gs[g]; for (i=1; i<=6; i++) if (k > gk[i]) { " \

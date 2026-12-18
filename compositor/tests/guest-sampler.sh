@@ -313,6 +313,9 @@ run_for_awk() {
 	pm 704 "Proton wine" 100 80 10 10 0
 	pm 705 idle 0 0 0 0 7000                                                          # everything swapped out: still counted
 	mkdir -p $P/706; ln -sf /nonexistent/status $P/706/status                         # gone by the time it would be read
+	printf 'rchar: 6442450944\nread_bytes: 3221225472\n' > $P/702/io                      # 3 GiB read through the block layer, 6 GiB passed through read()
+	printf 'rchar: 1126400\nread_bytes: 1073741824\n' > $P/700/io
+	printf 'rchar: 10240000\nread_bytes: 10240000\n' > $P/701/io                          # under the 20 MiB listing threshold, still in the total
 	"$T/dump" procmem > "$O/procmem.sh"
 	"$SH" "$O/procmem.sh" > "$O/procmem.out" 2> "$O/procmem.err"
 	has "procmem: guest-wide totals" "$O/procmem.out" "guest-procmem total procs=5 rss=3500100k anon=2800080k file=250010k shmem=450010k swap=3157000k"
@@ -322,6 +325,10 @@ run_for_awk() {
 	has "procmem: a name with a space is one word" "$O/procmem.out" "comm=Proton_wine"
 	hasnt "procmem: kernel thread not listed" "$O/procmem.out" "pid=703"
 	has "procmem: same-name processes summed" "$O/procmem.out" "guest-procmem group comm=bl4 n=2 anon=2000000k shmem=400000k swap=3100000k"
+	has "procmem io: guest-wide read_bytes of the processes alive" "$O/procmem.out" "guest-procmem io total_read=4204304k"
+	has "procmem io: the biggest reader first, with its rchar" "$O/procmem.out" "guest-procmem io pid=702 comm=steamwebhelper read=3145728k rchar=6291456k"
+	has "procmem io: the second reader" "$O/procmem.out" "guest-procmem io pid=700 comm=bl4 read=1048576k rchar=1100k"
+	hasnt "procmem io: a reader under 20 MiB is not listed" "$O/procmem.out" "io pid=701"
 	longest=$(awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }' "$O/procmem.out")
 	[ "$longest" -le 200 ] && ok "procmem: longest line $longest bytes" || bad "procmem: line of $longest bytes"
 	sed 's/\[ -r \\"\$f\\" \] && //; s/\[ -r "\$f" \] && //' "$O/procmem.sh" > "$O/procmem-noguard.sh"
