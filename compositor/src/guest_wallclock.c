@@ -129,12 +129,14 @@ int gwc_sntp_offset(const char *const *hosts, int nhosts, const char *port, int 
 }
 
 size_t gwc_build_argv(char *buf, size_t cap, int64_t target_unix_ns) {
-	char script[256];
+	char script[512];
+	const long long sec = target_unix_ns / 1000000000LL, ns = target_unix_ns % 1000000000LL;
 	int n = snprintf(script, sizeof(script),
+		"d=$(( $(date +%%s) - %lld )); "
+		"if [ \"$d\" -ge -2 ] && [ \"$d\" -le 2 ]; then printf 'guest-clock: already within 2 s of NTP\\n'; else "
 		"date -u -s @%lld.%09lld >/dev/null && "
-		"printf 'guest-clock: set to @%lld.%09lld, the PS5 clock corrected by NTP, before the guest network is up\\n'",
-		(long long)(target_unix_ns / 1000000000LL), (long long)(target_unix_ns % 1000000000LL),
-		(long long)(target_unix_ns / 1000000000LL), (long long)(target_unix_ns % 1000000000LL));
+		"printf 'guest-clock: was %%s s off, set to @%lld.%09lld from NTP before the guest network is up\\n' \"$d\"; fi",
+		sec, sec, ns, sec, ns);
 	if (n <= 0 || (size_t)n >= sizeof(script)) return 0;
 	static const char head[] = "/bin/sh\0-c\0";
 	if (cap < sizeof(head) - 1 + (size_t)n + 1) return 0;

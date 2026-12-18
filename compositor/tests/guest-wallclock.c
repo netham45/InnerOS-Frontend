@@ -123,7 +123,7 @@ int main(void) {
 	char path[256], cmd[512];
 	snprintf(path, sizeof(path), "%s/date", dir);
 	FILE *f = fopen(path, "w");
-	fprintf(f, "#!/bin/sh\ncase \"$1\" in -u) shift; shift; echo \"$1\" > %s/set;; esac\n", dir);
+	fprintf(f, "#!/bin/sh\ncase \"$1\" in +%%s) echo $GWC_NOW;; -u) shift; shift; echo \"$1\" > %s/set;; esac\n", dir);
 	fclose(f);
 	chmod(path, 0755);
 	char argv[1024];
@@ -136,7 +136,7 @@ int main(void) {
 	/* the script contains single quotes (printf's format): write it to a file instead of quoting it */
 	snprintf(path, sizeof(path), "%s/run.sh", dir);
 	f = fopen(path, "w"); fputs(full, f); fclose(f);
-	snprintf(runner, sizeof(runner), "/bin/sh %s > %s/out", path, dir);
+	snprintf(runner, sizeof(runner), "GWC_NOW=1797602887 /bin/sh %s > %s/out", path, dir);		/* the guest is 2901.5 s ahead: stepped */
 	assert(system(runner) == 0);
 	char buf[256] = { 0 };
 	snprintf(path, sizeof(path), "%s/set", dir);
@@ -144,7 +144,16 @@ int main(void) {
 	assert(!strcmp(buf, "@1797599985.500000000\n"));
 	snprintf(path, sizeof(path), "%s/out", dir);
 	f = fopen(path, "r"); assert(f && fgets(buf, sizeof(buf), f)); fclose(f);
-	assert(strstr(buf, "guest-clock: set to @1797599985.500000000"));
+	assert(strstr(buf, "guest-clock: was 2902 s off, set to @1797599985.500000000"));
+	/* a guest already within 2 s (the core booted it on the network clock): no step */
+	snprintf(path, sizeof(path), "%s/set", dir);
+	unlink(path);
+	snprintf(runner, sizeof(runner), "GWC_NOW=1797599986 /bin/sh %s/run.sh > %s/out", dir, dir);
+	assert(system(runner) == 0);
+	assert(access(path, F_OK) != 0);
+	snprintf(path, sizeof(path), "%s/out", dir);
+	f = fopen(path, "r"); assert(f && fgets(buf, sizeof(buf), f)); fclose(f);
+	assert(strstr(buf, "already within 2 s of NTP"));
 	assert(gwc_build_argv(argv, 16, 1) == 0);
 	snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
 	assert(system(cmd) == 0);

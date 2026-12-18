@@ -577,6 +577,17 @@ static void *guest_wall_ask(void *arg) {
 	int agree = gwc_sntp_offset(servers, 6, "123", 2500, &off, &answered);
 	if (agree > 0) {
 		wlr_log(WLR_INFO, "guest-clock: ntp answered=%u agree=%d: the PS5 clock is %+.3f s off the real time", answered, agree, off / 1e9);
+		/* Which PS5 clock is the real time?  The core boots the guest on Sony's network clock (id 19, host_timer.c); log it next to CLOCK_REALTIME against the NTP answer. */
+		struct timespec rt, net;
+		clock_gettime(CLOCK_REALTIME, &rt);
+		const int64_t ntp_now = (int64_t)rt.tv_sec * 1000000000LL + rt.tv_nsec + off;
+		for (int id = 16; id <= 19; id += 3) {
+			if (clock_gettime(id, &net) == 0)
+				wlr_log(WLR_INFO, "guest-clock: PS5 clock id %d is %+.3f s from NTP (CLOCK_REALTIME %+.3f s)", id,
+					((int64_t)net.tv_sec * 1000000000LL + net.tv_nsec - ntp_now) / 1e9, -off / 1e9);
+			else
+				wlr_log(WLR_INFO, "guest-clock: PS5 clock id %d unavailable (errno %d)", id, errno);
+		}
 		guest_wall_offset_ns = off;
 		atomic_store_explicit(&guest_wall_state, 2, memory_order_release);
 	} else {

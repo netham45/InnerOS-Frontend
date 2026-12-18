@@ -22,7 +22,7 @@
  * two or more answered and no two agree.  *answered gets the number of valid replies.  Blocks in getaddrinfo: call it from a thread. */
 int gwc_sntp_offset(const char *const *hosts, int nhosts, const char *port, int timeout_ms, int64_t *offset_ns, unsigned *answered);
 
-/* The argv_buf of `/bin/sh -c <script>` for LKL_CTL_SPAWN (three NUL terminated strings): the guest sets its CLOCK_REALTIME to target_unix_ns.  An absolute time, so a
+/* The argv_buf of `/bin/sh -c <script>` for LKL_CTL_SPAWN (three NUL terminated strings): the guest sets its CLOCK_REALTIME to target_unix_ns unless it is already within 2 s of it (the core now boots the guest on the PS5 network clock).  An absolute time, so a
  * second run (a compositor that re-attaches to a guest whose clock timesyncd already corrected) does not add the offset twice.  Returns the length (the strings with
  * their NULs), 0 when buf is too small. */
 size_t gwc_build_argv(char *buf, size_t cap, int64_t target_unix_ns);
