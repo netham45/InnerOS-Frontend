@@ -8,8 +8,8 @@ option('videoout_zc_probe', type: 'boolean', value: false,
   description: 'Expose the separate VideoOut zero-copy probe target for explicit builds (default off)')
 option('power', type: 'boolean', value: true,
   description: 'Enable PS5 compositor PowerTick, remaining-seconds queries and idle timer')
-option('power_trace', type: 'boolean', value: false,
-  description: 'Log the PS5 auto-power-down remaining seconds before/after each PowerTick once a minute (default off: the 10 s refresh is silent)')
+option('power_trace', type: 'boolean', value: true,
+  description: 'Log the PS5 auto-power-down remaining seconds before/after each PowerTick once a minute (default on since the 10 h idle death of 15 Dec had no precursor in the log; false = the 10 s refresh is silent)')
 option('ps5_renderer', type: 'combo', choices: ['pixman', 'vulkan'], value: 'vulkan',
   description: 'PS5 renderer default; pixman is an explicit recovery option')
 option('console_log_port', type: 'integer', value: 9530, min: 1, max: 65535,
