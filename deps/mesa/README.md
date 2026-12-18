@@ -275,6 +275,14 @@ outstanding. The patch also puts the drain (CS, PS and VS partial flushes, `PFP_
 submission's completion `RELEASE_MEM`: the bottom-of-pipe event does not wait for compute waves, and the
 marker retires the submission's fences, buffers and ring words.
 
+`0094-ps5-radv-freed-va-dummy-backing.patch` and `0095-ps5-radv-live-buffer-slack-dummy-backing.patch` answer a GPU access to an
+unmapped device-memory page the way Linux amdgpu does (its default dummy page) instead of the console's permanent GCVM
+protection fault. 0094 backs the granules of freed buffers with one shared 2 MiB direct-memory block; 0095 backs the slack of
+live ones, the bytes between a buffer's end and the end of its last 2 MiB granule (collect-pf95b: SotTR reads granule+0xFF000 of a
+704 KiB texture allocation; every allocation path keeps the application's size, so the read is the application's). The ledger is
+`radv_ps5_dummy_slack.h` (host test `deps/mesa/tests/radv-dummy-slack.c`); the slack is dropped before a release or a placement
+touches its granules, and the stall dump prints `stall dummy slack maps= live=KiB drops= failures=`.
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at

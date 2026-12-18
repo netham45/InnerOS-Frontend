@@ -1,0 +1,321 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the slack behind a live device-memory buffer is backed by the dummy block too, so a read past the end of a buffer is answered as on Linux
+
+SotTR (native Linux build through Venus) reads past the end of a 704 KiB texture allocation: GCVM faults at granule+0xFF000 of a granule whose
+first 704 KiB are a live buffer (collect-pf95b 22:57:22: va=0x40f2aff000, status=0x101431, six pixel-shader waves with TRAPSTS.MEM_VIOL, the geometry
+waves waiting on their allocation, the command processor waiting for them; the 03:26 wedge: 0x40fa2ff000, the same shape), with nothing destroyed within
+2 MiB of it. Every allocation path of the stack keeps the size the application asked for (guest vn_AllocateMemory and the buffer/image requirement
+caches, vkr, radv_device_memory.c, radv_ps5_buffer_create, radv_ps5_memory_alloc_bo: sizes only ever round up), so the access is the application's. On
+Linux amdgpu answers an access to an unmapped page from its default dummy page and the game never notices; the console stops the GPU for good, the
+frontend holds the graphics ring, and the system UI starves until its watchdog restarts it.
+
+0094 backs the granules of FREED buffers with one shared dummy block. The device-memory region hands out whole 2 MiB granules, so a live buffer
+owns the bytes behind it up to the end of its last granule and nothing else is ever placed there: that slack is now backed by the same dummy block,
+one mapping of its first bytes (GPU and CPU read/write, so a stale write lands harmlessly) over [end of buffer, end of granule), made when the placement
+has succeeded (radv_ps5_memory_alloc_bo, alloc_replayable, the scattered path, radv_ps5_shm_place; the balloon, window and sparse placements get none).
+
+radv_ps5_dummy_slack.h is the ledger (one byte per granule: the slack in 16 KiB units) and is the whole truth about what is mapped: radv_ps5_slack_drop
+unmaps the tail and gives the counter back, and runs first in radv_ps5_va_release (before 0094 backfills the whole granule over the freed buffer) and
+in radv_ps5_dummy_prepare (before a placement into granules just taken, which a plain mapping would be refused in), so a granule never carries a stale
+tail into its next life and a placement never finds a dummy tail it did not expect. The block is made on a granule taken for the purpose when no
+buffer has been released yet. A failed slack mapping is counted and logged once and leaves the slack unmapped, as before.
+
+The counters are separate from 0094 live= so both stay exact: radv_ps5_dummy_slack_stats, printed by the stall dump as
+"stall dummy slack maps= live=KiB drops= failures=" (live is the bytes of slack backed now, maps - drops the granules holding one).
+Host test: deps/mesa/tests/radv-dummy-slack.c (the ledger against a page-by-page model of the region, 20000 random placements and releases with failing maps).
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_dummy_slack.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_dummy_slack.h
+@@ -0,0 +1,96 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_DUMMY_SLACK_H
++#define RADV_PS5_DUMMY_SLACK_H
++
++#include "radv_ps5_platform.h"
++
++/* The slack of a live device-memory buffer: the bytes between its end and the end of the last 2 MiB granule it holds.
++ *
++ * The region hands out whole 2 MiB granules, so a 704 KiB buffer owns 1344 KiB behind it that nothing else will ever be placed in. A GPU
++ * read or write there (SotTR: a scalar read at granule+0xFF000 of a 704 KiB texture allocation, with nothing freed anywhere near)
++ * is a GCVM protection fault on the console, which stops the GPU for good; on Linux amdgpu answers the same access from its default dummy
++ * page and the game never notices. Patch 0094 backs the granules of FREED buffers with one shared dummy block; this ledger does the same for the
++ * slack of LIVE ones, one mapping of the dummy block (physical offset 0, zeroed) over [end of buffer, end of granule).
++ *
++ * A granule slack is recorded in 16 KiB units (at most 127) so the drop knows how much to unmap and the counter stays exact. Only the last
++ * granule of a buffer has any. The ledger is the whole truth about what is mapped: filled after a successful placement, dropped (the tail
++ * unmapped, the counter given back) before the granules are released or placed again.
++ *
++ * Mapping and unmapping are the caller's (struct radv_ps5_slack_ops), so the placement logic runs on a PC against a model of the region
++ * (deps/mesa/tests/radv-dummy-slack.c). */
++
++struct radv_ps5_slack_ops {
++   /* The dummy block over [va, va + bytes). */
++   bool (*map)(void *ctx, uint64_t va, uint64_t bytes);
++   /* Whatever is mapped over [va, va + bytes) removed. */
++   void (*unmap)(void *ctx, uint64_t va, uint64_t bytes);
++   void *ctx;
++};
++
++struct radv_ps5_slack {
++   uint8_t *units;     /* per granule: slack in RADV_PS5_PAGE_BYTES units, 0 = none */
++   uint64_t base;      /* GPU address of granule 0 */
++   uint32_t granules;
++   uint64_t live;      /* bytes of slack backed now */
++   uint64_t maps;      /* slack mappings made */
++   uint64_t drops;     /* slack mappings removed */
++   uint64_t failures;  /* slack mappings that could not be made (the slack stays unmapped, as before this ledger) */
++};
++
++/* The bytes behind a buffer of `bytes` bytes (a multiple of RADV_PS5_PAGE_BYTES) up to the end of its last granule. */
++static inline uint64_t
++radv_ps5_slack_bytes(uint64_t bytes)
++{
++   const uint64_t rest = bytes % RADV_PS5_LARGE_BYTES;
++   return rest ? RADV_PS5_LARGE_BYTES - rest : 0;
++}
++
++static inline uint64_t
++radv_ps5_slack_granule_va(const struct radv_ps5_slack *s, uint32_t granule)
++{
++   return s->base + (uint64_t)granule * RADV_PS5_LARGE_BYTES;
++}
++
++/* Backs the slack of a buffer of `bytes` bytes that holds granules first .. first + count - 1 (count is what DIV_ROUND_UP(bytes, 2 MiB) gives; any other
++ * count is a buffer whose granules are not simply its bytes rounded up, which gets none). True when there is nothing to back or it is backed. */
++static inline bool
++radv_ps5_slack_fill(struct radv_ps5_slack *s, const struct radv_ps5_slack_ops *ops, uint32_t first, uint32_t count, uint64_t bytes)
++{
++   const uint64_t len = radv_ps5_slack_bytes(bytes);
++   if (!len || !count || first >= s->granules || count > s->granules - first ||
++       count != (bytes + RADV_PS5_LARGE_BYTES - 1) / RADV_PS5_LARGE_BYTES)
++      return true;
++   const uint32_t last = first + count - 1;
++   if (s->units[last])
++      return true;
++   const uint64_t at = radv_ps5_slack_granule_va(s, last) + (RADV_PS5_LARGE_BYTES - len);
++   if (!ops->map(ops->ctx, at, len)) {
++      __atomic_fetch_add(&s->failures, 1, __ATOMIC_RELAXED);
++      return false;
++   }
++   s->units[last] = (uint8_t)(len / RADV_PS5_PAGE_BYTES);
++   __atomic_fetch_add(&s->live, len, __ATOMIC_RELAXED);
++   __atomic_fetch_add(&s->maps, 1, __ATOMIC_RELAXED);
++   return true;
++}
++
++/* Removes the slack of granules first .. first + count - 1: the tail unmapped, the counter given back. Before the granules are released (the dummy
++ * block then takes the whole granule) and before they are placed in again (a plain placement is refused where something is mapped). */
++static inline void
++radv_ps5_slack_drop(struct radv_ps5_slack *s, const struct radv_ps5_slack_ops *ops, uint32_t first, uint32_t count)
++{
++   if (!count || first >= s->granules)
++      return;
++   const uint32_t end = count > s->granules - first ? s->granules : first + count;
++   for (uint32_t g = first; g < end; g++) {
++      if (!s->units[g])
++         continue;
++      const uint64_t len = (uint64_t)s->units[g] * RADV_PS5_PAGE_BYTES;
++      ops->unmap(ops->ctx, radv_ps5_slack_granule_va(s, g) + (RADV_PS5_LARGE_BYTES - len), len);
++      s->units[g] = 0;
++      __atomic_fetch_sub(&s->live, len, __ATOMIC_RELAXED);
++      __atomic_fetch_add(&s->drops, 1, __ATOMIC_RELAXED);
++   }
++}
++
++#endif
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -16,6 +16,7 @@
+ #include <pthread_np.h>
+ #endif
+ #include "radv_ps5_direct_ranges.h"
++#include "radv_ps5_dummy_slack.h"
+ 
+ #include <assert.h>
+ #include <dlfcn.h>
+@@ -167,6 +168,9 @@
+ static bool radv_ps5_dummy_prepare(uint32_t first, uint32_t count);
+ static void radv_ps5_dummy_settle(uint32_t first, uint32_t count, bool over_dummy, bool mapped);
+ static void radv_ps5_va_release(uint32_t first, uint32_t count);
++/* The slack of a live buffer holding granules first .. first + count - 1 (`bytes` bytes of it): the bytes behind it up to the end of the last granule are backed by the
++ * same dummy block (radv_ps5_dummy_slack.h), so an access past the end of the buffer is answered as on Linux instead of faulting. Called once the placement has succeeded. */
++static void radv_ps5_slack_fill_range(uint32_t first, uint32_t count, uint64_t bytes);
+ 
+ #if defined(__PROSPERO__)
+ /* The ordinary BO bitmap also owns the PRT/ordinary overlap; taking a
+@@ -419,6 +423,7 @@
+       .shared = true,
+       .shm_fd = fd,
+    };
++   radv_ps5_slack_fill_range(granule, granules, bytes);
+    return true;
+ }
+ 
+@@ -1042,6 +1047,14 @@
+ static simple_mtx_t radv_ps5_dummy_lock = SIMPLE_MTX_INITIALIZER;
+ /* Backings made, bytes backed now, and backings that failed (the range stayed unmapped). */
+ static uint64_t radv_ps5_dummy_maps, radv_ps5_dummy_live, radv_ps5_dummy_failures;
++/* The slack of live buffers (radv_ps5_dummy_slack.h): its own counters, so `live` above stays the whole granules of freed buffers. */
++static uint8_t radv_ps5_slack_units[RADV_PS5_REGION_GRANULES];
++static struct radv_ps5_slack radv_ps5_slack_ledger = {
++   .units = radv_ps5_slack_units, .base = RADV_PS5_REGION_BASE, .granules = RADV_PS5_REGION_GRANULES,
++};
++static bool radv_ps5_slack_map(void *ctx, uint64_t va, uint64_t bytes);
++static void radv_ps5_slack_unmap(void *ctx, uint64_t va, uint64_t bytes);
++static const struct radv_ps5_slack_ops radv_ps5_slack_ops = {.map = radv_ps5_slack_map, .unmap = radv_ps5_slack_unmap};
+ 
+ void
+ radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures)
+@@ -1051,6 +1064,15 @@
+    *failures = p_atomic_read(&radv_ps5_dummy_failures);
+ }
+ 
++void
++radv_ps5_dummy_slack_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *drops, uint64_t *failures)
++{
++   *maps = p_atomic_read(&radv_ps5_slack_ledger.maps);
++   *live_bytes = p_atomic_read(&radv_ps5_slack_ledger.live);
++   *drops = p_atomic_read(&radv_ps5_slack_ledger.drops);
++   *failures = p_atomic_read(&radv_ps5_slack_ledger.failures);
++}
++
+ static bool
+ radv_ps5_dummy_in_region(uint32_t first, uint32_t count)
+ {
+@@ -1165,6 +1187,8 @@
+ {
+    if (!radv_ps5_dummy_in_region(first, count))
+       return false;
++   /* Granules the allocator has just handed out hold no slack (it is dropped when they are released); anything left is unmapped before the placement. */
++   radv_ps5_slack_drop(&radv_ps5_slack_ledger, &radv_ps5_slack_ops, first, count);
+    uint32_t backed = 0;
+    for (uint32_t i = first; i < first + count; i++)
+       backed += radv_ps5_dummy_test(i);
+@@ -1193,10 +1217,58 @@
+ static void
+ radv_ps5_va_release(uint32_t first, uint32_t count)
+ {
++   /* The slack of the buffer that held them: unmapped and given back to the counter, then the dummy block takes the whole granule. */
++   radv_ps5_slack_drop(&radv_ps5_slack_ledger, &radv_ps5_slack_ops, first, count);
+    radv_ps5_va_backfill(first, count);
+    radv_ps5_granules_give(&radv_ps5_region, first, count);
+ }
+ 
++/* The dummy block's physical address for a slack mapping. It is normally there already (the first release made it); before any buffer was ever released it is made
++ * on a granule taken for the purpose, which then goes back through va_release like any other. -1 if it cannot be had. */
++static int64_t
++radv_ps5_dummy_physical_for_slack(void)
++{
++   const int64_t known = __atomic_load_n(&radv_ps5_dummy_physical, __ATOMIC_ACQUIRE);
++   if (known >= 0)
++      return known;
++   const uint32_t granule = radv_ps5_granules_take(&radv_ps5_region, 1, 1);
++   if (granule == UINT32_MAX)
++      return -1;
++   const int64_t physical = radv_ps5_dummy_block(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
++   if (physical < 0)
++      radv_ps5_granules_give(&radv_ps5_region, granule, 1);
++   else
++      radv_ps5_va_release(granule, 1);
++   return physical;
++}
++
++static bool
++radv_ps5_slack_map(UNUSED void *ctx, uint64_t va, uint64_t bytes)
++{
++   const int64_t physical = radv_ps5_dummy_physical_for_slack();
++   return physical >= 0 && radv_ps5_map_direct_piece((void *)(uintptr_t)va, 0, bytes, physical, RADV_PS5_PROTECTION);
++}
++
++static void
++radv_ps5_slack_unmap(UNUSED void *ctx, uint64_t va, uint64_t bytes)
++{
++   sceKernelMunmap((void *)(uintptr_t)va, bytes);
++}
++
++static void
++radv_ps5_slack_fill_range(uint32_t first, uint32_t count, uint64_t bytes)
++{
++   const uint64_t started = os_time_get_nano();
++   const uint64_t before = p_atomic_read(&radv_ps5_slack_ledger.maps);
++   if (!radv_ps5_slack_fill(&radv_ps5_slack_ledger, &radv_ps5_slack_ops, first, count, bytes)) {
++      static bool logged;
++      if (!__atomic_exchange_n(&logged, true, __ATOMIC_RELAXED))
++         fprintf(stderr, "radv/ps5: the dummy block could not back the slack of a buffer of %" PRIu64 " bytes at granule %u; its slack stays unmapped\n", bytes, first);
++   }
++   if (p_atomic_read(&radv_ps5_slack_ledger.maps) != before)
++      radv_ps5_slow_call("dummy-slack", radv_ps5_slack_bytes(bytes), started);
++}
++
+ /* Only tried when the normal physical allocation failed. The 2 MiB
+  * granule determines VA placement, not the minimum useful BO size. */
+ static bool
+@@ -1227,6 +1299,7 @@
+          memcpy(owned, pieces, count * sizeof(*owned));
+          *out = (struct radv_ps5_memory){.cpu = va, .bytes = bytes, .physical = -1,
+                                        .pieces = owned, .piece_count = count, .granule = granule, .granules = granules};
++         radv_ps5_slack_fill_range(granule, granules, bytes);
+          return true;
+       }
+    }
+@@ -1338,6 +1411,7 @@
+       .granule = granule,
+       .granules = granules,
+    };
++   radv_ps5_slack_fill_range(granule, granules, bytes);
+    return true;
+ }
+ 
+@@ -1478,6 +1552,7 @@
+       .granule = granule,
+       .granules = granules,
+    };
++   radv_ps5_slack_fill_range(granule, granules, bytes);
+    return true;
+ }
+ 
+@@ -2008,6 +2083,20 @@
+    radv_ps5_granules_give(&radv_ps5_region, first, count);
+ }
+ 
++static void
++radv_ps5_slack_fill_range(UNUSED uint32_t first, UNUSED uint32_t count, UNUSED uint64_t bytes)
++{
++}
++
++void
++radv_ps5_dummy_slack_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *drops, uint64_t *failures)
++{
++   *maps = 0;
++   *live_bytes = 0;
++   *drops = 0;
++   *failures = 0;
++}
++
+ void
+ radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures)
+ {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -84,6 +84,8 @@
+ void radv_ps5_slow_call(const char *what, uint64_t bytes, uint64_t started_ns);
+ /* The freed device-memory VA backed by the shared dummy block (radv_ps5_platform.c): backings made, bytes backed now, backings that failed. */
+ void radv_ps5_dummy_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *failures);
++/* The same for the slack of live buffers (radv_ps5_dummy_slack.h): slack mappings made, bytes of slack backed now, mappings removed, mappings that failed. */
++void radv_ps5_dummy_slack_stats(uint64_t *maps, uint64_t *live_bytes, uint64_t *drops, uint64_t *failures);
+ 
+ /* Why this thread's last radv_ps5_memory_alloc failed, or "" (console only). */
+ const char *radv_ps5_memory_error(void);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -204,6 +204,10 @@
+       radv_ps5_dummy_stats(&dummy_maps, &dummy_bytes, &dummy_failures);
+       radv_ps5_stall_emit(&env, "radv/ps5: stall dummy maps=%" PRIu64 " live=%" PRIu64 "MiB failures=%" PRIu64, dummy_maps, dummy_bytes >> 20,
+                           dummy_failures);
++      uint64_t slack_maps, slack_bytes, slack_drops, slack_failures;
++      radv_ps5_dummy_slack_stats(&slack_maps, &slack_bytes, &slack_drops, &slack_failures);
++      radv_ps5_stall_emit(&env, "radv/ps5: stall dummy slack maps=%" PRIu64 " live=%" PRIu64 "KiB drops=%" PRIu64 " failures=%" PRIu64, slack_maps,
++                          slack_bytes >> 10, slack_drops, slack_failures);
+    }
+    /* The queue at this moment: the completion marker, then the ring position of the stuck words and the tessellation ring AGC holds (a change of it waits
+     * for the GPU to idle). tsc is the clock of the core's `pf core gc` lines (1.596 GHz), to line the two up. */
