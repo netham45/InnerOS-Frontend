@@ -1,0 +1,102 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the vkd3d and UnrealEngine zero-VRAM workaround Mesa applies through driconf, and a zeroed descriptor pool
+
+Mesa's 00-radv-defaults.conf carries per-engine workarounds that RADV picks up through driconf. The console build is configured with
+-Dxmlconfig=disabled, so radv_parse_dri_options() keeps its compiled-in defaults and no engine or application block is ever matched: Borderlands 4
+(UE5 on vkd3d-proton, engine name "vkd3d") ran without vk_zero_vram, which the file sets for engine "vkd3d", "^UnrealEngine" and "Quantic Dream
+Engine" because D3D12 hands out zeroed memory and vkd3d-proton leaves that to the driver. amdgpu's kernel gives every VRAM buffer zeroed pages;
+the console's direct memory arrives with whatever the pool held (radv_ps5_bo.c zeroes only GTT buffers and VRAM ones that ask for it).
+
+The collect-pf95b BL4 stall at 1587 s has every wave of the stalled compute dispatch holding RGBA8-looking dwords in s4..s15 (0xff5e4935 0xff231e20
+0xff43392d 0xff211c25 0xffffffff ...), loaded through a user-data pointer into a live 4 MiB VRAM buffer; four waves carry TRAPSTS.MEM_VIOL and
+the GCVM fault registers are 0. Stale texture pixels where a descriptor or a constant should be is what unzeroed VRAM looks like.
+
+- radv_ps5_drirc.h: radv_ps5_engine_zero_vram(engine_name), the three engine matches of the conf file that set vk_zero_vram; radv_init_dri_options()
+  sets drirc->debug.zero_vram for them (when the application does not take over zeroing itself, radv_device_should_clear_vram() already steps aside
+  for zeroInitializeDeviceMemory). One stderr line per instance, "radv/ps5: drirc engine=<engine> app=<app> zero_vram=<0|1>", says what the host
+  renderer saw, so the log shows whether Venus forwards the engine name.
+- radv_descriptor_pool.c: the pool's buffer is always created with RADEON_FLAG_ZERO_VRAM on the console. It is a driver buffer, not the
+  application's memory, so zeroInitializeDeviceMemory does not cover it, and a descriptor heap slot nobody wrote would otherwise hold old pixels
+  where Linux has a null descriptor.
+
+Host test: deps/mesa/tests/radv-ps5-drirc.c.
+---
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -24,6 +24,9 @@
+ 
+ #include "vk_instance.h"
+ #include "vk_log.h"
++#ifdef RADV_PS5
++#include "winsys/ps5/radv_ps5_drirc.h"
++#endif
+ 
+ static const struct debug_control radv_debug_options[] = {
+    {"nofastclears", RADV_DEBUG_NO_FAST_CLEARS},
+@@ -201,6 +204,15 @@
+ 
+       drirc->debug.disable_trunc_coord &= !is_d3d9;
+    }
++
++#ifdef RADV_PS5
++   /* -Dxmlconfig=disabled: the engine blocks of 00-radv-defaults.conf never matched (radv_ps5_drirc.h). */
++   if (radv_ps5_engine_zero_vram(instance->vk.app_info.engine_name))
++      drirc->debug.zero_vram = true;
++   fprintf(stderr, "radv/ps5: drirc engine=%s app=%s zero_vram=%d\n",
++           instance->vk.app_info.engine_name ? instance->vk.app_info.engine_name : "(none)",
++           instance->vk.app_info.app_name ? instance->vk.app_info.app_name : "(none)", (int)drirc->debug.zero_vram);
++#endif
+ }
+ 
+ bool
+--- a/src/amd/vulkan/radv_descriptor_pool.c
++++ b/src/amd/vulkan/radv_descriptor_pool.c
+@@ -174,8 +174,16 @@
+       if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT)) {
+          enum radeon_bo_flag flags = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY | RADEON_FLAG_32BIT;
+ 
++#ifdef RADV_PS5
++         /* amdgpu hands out zeroed VRAM pages, so a descriptor an application never wrote reads as a null descriptor on Linux. The console's
++          * direct memory arrives with whatever the pool held (radv_ps5_bo.c): a heap slot nobody wrote would hold old pixels, and a shader that
++          * loads it as a descriptor gets a wild base address. The pool is zeroed whether or not the application took over zeroing of its own
++          * memory (zeroInitializeDeviceMemory), which this buffer is not. */
++         flags |= RADEON_FLAG_ZERO_VRAM;
++#else
+          if (radv_device_should_clear_vram(device))
+             flags |= RADEON_FLAG_ZERO_VRAM;
++#endif
+ 
+          result = radv_bo_create(device, &pool->base, bo_size, 32, RADEON_DOMAIN_VRAM, flags,
+                                  RADV_BO_PRIORITY_DESCRIPTOR, 0, false, &pool->bo);
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_drirc.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_DRIRC_H
++#define RADV_PS5_DRIRC_H
++
++#include <stdbool.h>
++#include <string.h>
++
++/* The engine workarounds of Mesa's 00-radv-defaults.conf that the console build lost.
++ *
++ * Mesa applies them through driconf (an <engine engine_name_match=...> block of the system's drirc), and the console build is configured with
++ * -Dxmlconfig=disabled: radv_parse_dri_options() then keeps the compiled-in defaults and no engine or application block is ever matched. The
++ * vkd3d block sets vk_zero_vram, because D3D12 hands out zeroed memory (heaps, committed resources, descriptor heaps) and vkd3d-proton leaves
++ * that to the driver; amdgpu's kernel gives every VRAM buffer zeroed pages, the console's direct memory arrives with whatever the pool held
++ * (radv_ps5_bo.c). The same file sets vk_zero_vram for "^UnrealEngine" (UE4/5 Vulkan RHI) and "Quantic Dream Engine".
++ *
++ * Borderlands 4 (UE5 on vkd3d-proton) stalls with the stalled dispatch reading RGBA8-looking dwords through a user-data pointer into a VRAM buffer
++ * that no CPU or GPU write of the title explains (collect-pf95b 1587 s: s4..s15 of every wave = 0xff5e4935 0xff231e20 ...).
++ *
++ * The engine_name_match values are regular expressions searched unanchored (xmlconfig.c); "^" anchors. These three are the ones with vk_zero_vram. */
++static inline bool
++radv_ps5_engine_zero_vram(const char *engine_name)
++{
++   if (!engine_name)
++      return false;
++   return strstr(engine_name, "vkd3d") || !strncmp(engine_name, "UnrealEngine", sizeof("UnrealEngine") - 1) ||
++          strstr(engine_name, "Quantic Dream Engine");
++}
++
++#endif /* RADV_PS5_DRIRC_H */

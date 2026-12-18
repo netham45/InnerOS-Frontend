@@ -291,6 +291,13 @@ the first dispatch already had, labelled `stall gap cs#N dispatch ...`. Behind e
 pairs per dispatch) it prints `stall gap [cs#N ]dispatch mem uK/uK+1 va= off= <64 bytes hex>`: 256 bytes as the CPU reads them (or `not in
 winsys memory`). Host test: `deps/mesa/tests/radv-stall-dump.c`.
 
+`0100-ps5-radv-engine-zero-vram-and-zeroed-descriptor-pools.patch` applies in code the engine workarounds that Mesa's
+`00-radv-defaults.conf` carries and the console build loses: it is configured with `-Dxmlconfig=disabled`, so driconf never matches an engine
+or application block. The conf file sets `vk_zero_vram` for engines `vkd3d`, `^UnrealEngine` and `Quantic Dream Engine` (D3D12 hands out
+zeroed memory and vkd3d-proton leaves that to the driver; amdgpu's kernel zeroes VRAM, the console's direct memory arrives with old contents),
+and `radv_instance.c` now sets it for them (`winsys/ps5/radv_ps5_drirc.h`), logging `radv/ps5: drirc engine= app= zero_vram=` once per
+instance. The descriptor pool's buffer is always created zeroed on the console. Host test: `deps/mesa/tests/radv-ps5-drirc.c`.
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at
