@@ -2377,8 +2377,8 @@ three processes are steamwebhelper (0.57 GiB), plasmashell (0.26) and a second s
 
 What this says: the game's footprint is the game's (5.5-5.9 GiB anon+swap; its `shmem` peaks at 41-64 MiB, so Venus rings, command-stream shmem and blob shadows are small in the process; wine's own helpers are
 under 100 MiB), and `Borderlands 4` on a PC is a 16 GB-RAM title ([INFERENCE]: nothing here measures native), so the process is not larger than native; the guest is just smaller than its working set (game 5.5 +
-Steam 0.9 + desktop 0.3 GiB against 3.8-4.8 GiB of RAM).  The kernel side is a fixed 0.6-0.8 GiB: Unevictable 281 MiB (288248 kB at every session of every RAM size: pinned guest-RAM objects, most likely DRM/virtio-gpu
-buffers; not identified from these logs), Slab 230-315 MiB, PageTables 33 MiB, vmalloc 33 MiB, plus Shmem 290-800 MiB (tmpfs and GEM objects).  SwapCached is 0.4-1.6 GiB of the 3.8 GiB at any moment (pages both
+Steam 0.9 + desktop 0.3 GiB against 3.8-4.8 GiB of RAM).  The kernel side is a fixed 0.6-0.8 GiB: Unevictable 253-334 MiB (281 MiB at most samples; it follows the guest's virtio-gpu GEM memory, see the next
+paragraph), Slab 230-315 MiB, PageTables 33 MiB, vmalloc 33 MiB, plus Shmem 290-800 MiB (tmpfs and GEM objects).  SwapCached is 0.4-1.6 GiB of the 3.8 GiB at any moment (pages both
 in RAM and in swap: the thrash signature, reclaimable at once but counted as not free), and 3.0 M file refaults / 1.4 M anon refaults in the 9 minutes after the guest boot (the 8.545 Ms vmstat) say the page cache
 (0.5 GiB) is far below the game's mapped asset set.  zswap: the log has `zswap.enabled=1` on the command line but no zswap counter anywhere (the sampler read neither `Zswap:` nor debugfs), so the pool size was not observable.
 
@@ -2387,3 +2387,16 @@ What was added so the next run answers the rest (`compositor/src/guest_sampler.h
 processes), `guest-memclass pid= comm= class= vmas= size= rss= anon= swap=` for the biggest process's mappings by class (heap, anon, stack, `dri` = the virtio-gpu/DRM device mapped into the process, `shm`
 = memfd/dev-shm/SysV, `assets` = .pak/.utoc/.ucas, `lib`, `pe` = Windows images, `cache`, `file`), and the zswap counters and parameters (`zswap-counters`, `zswap-params`, `na` where unreadable).  Nothing in the stack
 was found that inflates a process's footprint beyond native; the levers left are the guest/host memory split (a setting), Steam's web UI (0.5-0.9 GiB incl. swap, started by the guest image), and the guest kernel.
+
+#### The guest's Unevictable memory is the virtio-gpu guest backing (2026-12-18)
+
+Unevictable (253-334 MiB, 281 MiB at most samples, whatever the guest RAM size) is the guest-RAM backing of the virtio-gpu shmem GEM objects: sampled together over the whole 2.4 h collector log, the guest
+kernel's own `ps5: vgpu ... gem mib=` is always Unevictable + 31-32 MiB (that difference is one 4K dumb buffer, [INFERENCE]: its contiguous scanout pages are not on the unevictable LRU), and gpud's `backing_live` equals Unevictable to the MiB
+(313 / 281 / 281; 307 / 275 / 275; 284 / 253 / 253; 357 / 326 / 326; 336 / 304 / 305; 223 / 192 / 192 at the 5-context boot state).  The mechanism is upstream's: `drm_gem_get_pages` (drivers/gpu/drm/drm_gem.c)
+calls `mapping_set_unevictable` for every shmem-backed GEM object, and the host reads and writes those pages in place (RAMMAP / in-place iovs), so they must stay resident and cannot be swapped; none of this
+tree's other `unevictable` sources applies (`mlock`, `shmem_lock`/SHM_LOCK, secretmem, ramfs, i915/panfrost/lima are not in the PS5 guest's path; Mlocked was not sampled until now; HOST3D blobs are VRAM objects with no guest pages).  It
+is what a QEMU virgl guest pins too: nothing is wrong, but it is memory the game does not get.  What it is made of is not in the logs (the gem line has only a total, 370-720 objects, 22-24 live contexts):
+a few 4K-class 3D render targets / pixmaps (the 5-context boot state is 30 objects holding 223 MiB, 192 of it pinned: about six 4K buffers) and a few hundred small Venus guest shmem objects (stock Mesa: an 8 MiB command-stream pool and a
+1 MiB reply pool per Venus instance) are the candidates, [INFERENCE] until the next run.  The kernel now prints `ps5: vgpu kinds n/KiB/bigKiB blob= virgl= res2d= dumb= cold virgl= res2d=` (lkl-freebsd
+`virtgpu_gemkind.h`): per kind the live count / KiB / KiB of objects at least 1 MiB, and for the 3D and 2D resources the part never the target of a TRANSFER_TO_HOST / FROM_HOST ("cold": GPU-only render targets
+and textures).  If `cold` is most of `virgl`, attaching the guest backing lazily (on the first transfer, mmap, vmap or export) would hand that memory back; if `blob` dominates, it is stock Venus pool sizing in the guest image.
