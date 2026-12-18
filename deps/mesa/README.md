@@ -476,10 +476,24 @@ Genuine hangs are the dumps with `unchanged_ms=1500` (an earlier false one was c
 
 | Signature | Seen | Covered by |
 |---|---|---|
-| GCVM fault by a scalar read (CID 10 SQC data, `status=0x101431`) a few KiB behind a live buffer in its 2 MiB granule; the waves on that shader carry `TRAPSTS` MEM_VIOL + XNACK_ERROR, then every wave of the VMID is HALTed (not by us) and the CP waits for them | SotTR 682 s (`0x40f2aff000`) and 7064 s (`0x40fa2ff000`); a sparse-using game (device 22) 1956 s (`0x4004500000`); each stall follows the fault within one second | 0094/0095 (dummy backing of freed buffers and of the slack of live ones) |
+| GCVM fault by a scalar read (CID 10 SQC data, `status=0x101431`) a few KiB behind a live buffer in its 2 MiB granule; the waves on that shader carry `TRAPSTS` MEM_VIOL + XNACK_ERROR, then every wave of the VMID is HALTed (not by us) and the CP waits for them | SotTR 682 s (`0x40f2aff000`) and 7064 s (`0x40fa2ff000`); a sparse-using game (device 22) 1956 s (`0x4004500000`); each stall follows the fault within one second | 0106 (the cause: the buffer sits at that address plus 4 GiB and its scalar loads lost address bit 32); 0094/0095 only back the slack the wrong address landed in |
 | GCVM write fault (CID 8 TCP, `status=0x1c1041`, "Read Only page access") into an unbound page of the sparse aperture (`0x100f5e0000`, `sparse=1`): a store to a non-resident tile of a vkd3d reserved buffer hit the GPU-read-only zero block (176 MiB of the 4 GiB buffer ever bound) | Borderlands 4 (device 7) 1584 s, stall dump 1587 s | 0105 (the block is GPU read-write and scrubbed to zero) |
 | ME blocked on `GFX_CNTX_NOT_AVAIL_TO_ME` (`CP_STALLED_STAT2` 0x10802) with GE busy and no waves or a few PS waves, SPI/SX/SC/PA/DB/CB busy, no fault, TA/TCP/RMI idle | Warframe 1492 s, SotTR 2965 s | 0101 and 0102 (Navi10 NGG/GE hang workarounds); [INFERENCE] until a console run |
-| ME waiting on `ME_WAITING_ON_PARTIAL_FLUSH` with hundreds of live compute waves running normally (at 847 s the HP3D pixel waves of VMID 3 starve behind them) | sparse-using games (devices 7 and 9) 484 s, 492 s, 847 s | [INFERENCE] 0100 (unzeroed VRAM); compute, not a graphics-pipe hang |
+| ME waiting on `ME_WAITING_ON_PARTIAL_FLUSH` with hundreds of live compute waves running normally (at 847 s the HP3D pixel waves of VMID 3 starve behind them) | sparse-using games (devices 7 and 9) 484 s, 492 s, 847 s | [INFERENCE] 0106 (scalar loads from the wrong 4 GiB: the BL4 stall's RGBA8-looking dwords in s4..s15) and 0100; compute, not a graphics-pipe hang |
+
+## PS5 SMEM null-PRT control bit (patch 0106)
+
+RADV works around GFX10 scalar loads from null PRT pages by splitting the VA space in two halves told apart by one address bit (`address_prt_wa_control_bit`,
+which amdgpu reports); `ac_nir_fixup_smem_loads_null_prt` masks it out of every scalar load address, and `radv_write_buffer_descriptor` out of a UBO's. The pass runs on
+the console (`has_smem_with_null_prt_bug`, `has_sparse` and `has_sparse_prt` are set) but nothing reported the bit, so it was 0. For `load_ssbo` (every
+`s_buffer_load`: uniform buffers, uniform SSBOs) the mask is `~(1u << (control_bit - 32))` on the descriptor's high base dword: a shift by -32, which x86 takes as 0,
+so address bit 32 went. The device-memory region starts at 0x4000000000 and the games hold more than 4 GiB of it (stall dumps: `0x411c4004d4`, `0x414fe00004`,
+`0x4229500000`), so every uniform buffer in an odd 4 GiB (0x41..., 0x43...) was read 4 GiB lower: another buffer's bytes, or an unmapped page. [INFERENCE] The five SotTR/BL4
+scalar-read faults (`0x40f2aff000`, `0x40f58ff000`, `0x40f80ff000`, `0x40fa2ff000`, `0x4004500000`) are such reads: each is in the 2 MiB slack of a small buffer, at the address a real buffer
+has minus 4 GiB. The bit is now 47 (`RADV_PS5_GPU_ADDRESS_LIMIT` is `1 << 47`), above every mapped address, so the pass and the UBO mask do nothing, as on a LOW buffer
+under amdgpu. Host test: `deps/mesa/tests/radv-ps5-smem-prt-control-bit.py` (the pass's two masks compiled for the bit the winsys sets and for 0). Not proved on the console:
+that no live buffer sat at the faulting address plus 4 GiB is not in the logs; the stall dumps carry no buffer table for it. Console check: no `Protection fault` at `0x40...ff000`, and
+`gc fault` lines stop naming slack behind a live buffer.
 
 ## PS5 occlusion query regression
 
