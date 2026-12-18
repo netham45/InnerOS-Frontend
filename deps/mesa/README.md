@@ -402,6 +402,21 @@ as before) and every part a suspend point follows ends with the same drain and a
 and invalidated, no value written; `RADV_PS5_PART_TAIL_DW`). `cs_split` also defers while a gang stream or CP DMA is live. Host test:
 `deps/mesa/tests/radv-suspend-parts.py`.
 
+## PS5 GC 10.1 geometry-engine hang workarounds (patch 0101)
+
+The winsys describes the console as GFX10.3 (ACO and register programming run that way) and takes the traits it measured from Mesa's GFX1013 model; those
+traits (no dot product, no wave ID in TG_SIZE, no per-primitive NGG parameters, no strict vertex order, no VRS, no RB+) are Navi10's. Mesa keys Navi10's
+documented hangs on the GFX10 level, so with a GFX10.3 level RADV omitted all of them: `has_ngg_fully_culled_bug` (a culling NGG workgroup that culls everything
+exports nothing and the GE hangs; RADV enables NGG culling on GFX10 and GFX10.3), the late-alloc rules of `ac_compute_late_alloc` (CU2 and CU3 out of the
+late-alloc CU mask, LATE_ALLOC_GS at most 64 waves), `GE_CNTL.VERT_GRP_SIZE = ES verts - 5`, no zero-count last draw in a NOT_EOP run, `has_zero_index_buffer_bug`
+and `has_two_planes_iterate256_bug`. The console's graphics hangs (collect-pf95b, Warframe 20261218T082336Z, Shadow of the Tomb Raider 2965 s) leave exactly a
+geometry-engine deadlock's registers: `CP_STALLED_STAT2` GFX_CNTX_NOT_AVAIL_TO_ME, SPI/SX/SC/DB/CB/GE busy, zero or two live waves, TA/TCP/RMI idle, no GCVM
+fault, in streams of NGG draws only. That the console's GE has the fully-culled bug is [INFERENCE] (Mesa's rule for GFX10 and GFX1013; the console's
+fixed-function traits are GFX1013's). `radeon_info::has_gfx10_ge_hang_bugs` (gfx_level == GFX10: other GPUs unchanged) now covers the three level tests, and
+`radv_ps5_take_gc_10_1_3_traits` copies it and the four bug flags from the model, asserting them. The shader cache key changes (ac_compiler_info), so cached
+pipelines are rebuilt once. Host test: `deps/mesa/tests/radv-ps5-gfx10-ge-hang.py` (source checks plus the real `ac_compute_late_alloc` compiled against stub
+types for native GFX10, native GFX10.3 and the console). Console check: the hangs stop; `ps5: gpuhang regs mem` shows the UTCL status if one still happens.
+
 ## PS5 occlusion query regression
 
 The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses
