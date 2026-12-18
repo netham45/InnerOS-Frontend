@@ -1,0 +1,37 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: spi_cu_en, the mask every CU_EN field is ANDed with, is all ones as ac_query_gpu_info leaves it; at 0 every CU mask the driver programs was 0
+
+ac_query_gpu_info ends with set_custom_cu_en_mask(), whose first statement sets info->spi_cu_en = ~0 (AMD_CU_MASK may narrow it afterwards). ac_apply_cu_en
+ANDs every CU_EN field the driver programs with it: SPI_SHADER_PGM_RSRC3 and RSRC4 of every stage (radv_shader.c, ac_cmdbuf.c), the PS/GS/HS/ES late-alloc CU
+masks (ac_compute_late_alloc), COMPUTE_STATIC_THREAD_MGMT_SE0/1 (ac_cmdbuf.c). The console describes its GPU by calling ac_fill_* itself and copying the
+derivations ac_query_gpu_info makes (scratch waves, gflops, instr_prefetch_distance, se_tile_repeat ...); set_custom_cu_en_mask was not among them, radeon_info
+is zeroed, so spi_cu_en was 0 and every one of those masks was written as 0 (a diff of the console's ac_print_gpu_info against ac_query_gpu_info's steps found
+this and 0106's address_prt_wa_control_bit as the only fields left behind; the other differences from the GFX1013 model are the deliberate platform ones and the
+GFX10.3 identity's conservative values: waves per SIMD, VGPR granule, LDS allocation granule, mad32, three extra workaround flags, the unused L3 size).
+
+The hardware ignores the non-compute CU masks once any of them is 0 (ac_gpu_info.c, set_custom_cu_en_mask's own validation: "The hw ignores all non-compute
+CU masks if any of them is 0"), so every restriction expressed in those masks never reached it. The one that matters here is the GFX10 late-alloc rule of
+ac_compute_late_alloc, "Gfx10: CU2 & CU3 must be disabled to prevent a hw deadlock" (0101 gates it on the silicon): the NGG geometry waves' late allocation could
+run on the CUs the hang list names, the zero-wave GE deadlock the Warframe and SotTR dumps show (CP_STALLED_STAT2 0x10802, GE busy, no live waves) [INFERENCE:
+no console run yet]. What a zero COMPUTE_STATIC_THREAD_MGMT mask did on the console is not known (compute ran).
+
+spi_cu_en is now ~0 and spi_cu_en_has_effect stays false, exactly the state ac_query_gpu_info leaves without AMD_CU_MASK. It is not part of the compiler key: the registers are precomputed from radeon_info when a shader is created or loaded, so cached shaders pick it up without a rebuild.
+---
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -613,6 +613,14 @@
+     * be, or an unmapped page. The first bit above every address the console maps makes the pass the no-op it is on a LOW buffer. */
+    info->address_prt_wa_control_bit = 47;
+    assert(UINT64_C(1) << info->address_prt_wa_control_bit >= RADV_PS5_GPU_ADDRESS_LIMIT);
++
++   /* The last step of ac_query_gpu_info, set_custom_cu_en_mask: spi_cu_en, the mask every CU_EN field the driver programs (the SPI_SHADER_PGM_RSRC3/RSRC4
++    * of every stage, the late-alloc CU masks, COMPUTE_STATIC_THREAD_MGMT_SE*) is ANDed with in ac_apply_cu_en. It starts as all ones and only AMD_CU_MASK
++    * narrows it. Nothing here ran that step, so it was 0: every CU_EN was written as 0, and the hardware ignores the non-compute CU masks once any is
++    * 0 ("The hw ignores all non-compute CU masks if any of them is 0", ac_gpu_info.c), so the late-alloc workarounds that live in those masks (GFX10:
++    * CU2 and CU3 out of the late-alloc mask, "to prevent a hw deadlock") never reached the hardware. */
++   info->spi_cu_en = ~0u;
++   info->spi_cu_en_has_effect = false;
+ }
+ 
+ /* The GPU's fixed-function blocks are GC 10.1.3's, the chip of the AMD BC-250

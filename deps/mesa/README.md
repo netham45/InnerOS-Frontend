@@ -478,7 +478,7 @@ Genuine hangs are the dumps with `unchanged_ms=1500` (an earlier false one was c
 |---|---|---|
 | GCVM fault by a scalar read (CID 10 SQC data, `status=0x101431`) a few KiB behind a live buffer in its 2 MiB granule; the waves on that shader carry `TRAPSTS` MEM_VIOL + XNACK_ERROR, then every wave of the VMID is HALTed (not by us) and the CP waits for them | SotTR 682 s (`0x40f2aff000`) and 7064 s (`0x40fa2ff000`); a sparse-using game (device 22) 1956 s (`0x4004500000`); each stall follows the fault within one second | 0106 (the cause: the buffer sits at that address plus 4 GiB and its scalar loads lost address bit 32); 0094/0095 only back the slack the wrong address landed in |
 | GCVM write fault (CID 8 TCP, `status=0x1c1041`, "Read Only page access") into an unbound page of the sparse aperture (`0x100f5e0000`, `sparse=1`): a store to a non-resident tile of a vkd3d reserved buffer hit the GPU-read-only zero block (176 MiB of the 4 GiB buffer ever bound) | Borderlands 4 (device 7) 1584 s, stall dump 1587 s | 0105 (the block is GPU read-write and scrubbed to zero) |
-| ME blocked on `GFX_CNTX_NOT_AVAIL_TO_ME` (`CP_STALLED_STAT2` 0x10802) with GE busy and no waves or a few PS waves, SPI/SX/SC/PA/DB/CB busy, no fault, TA/TCP/RMI idle | Warframe 1492 s, SotTR 2965 s | 0101 and 0102 (Navi10 NGG/GE hang workarounds); [INFERENCE] until a console run |
+| ME blocked on `GFX_CNTX_NOT_AVAIL_TO_ME` (`CP_STALLED_STAT2` 0x10802) with GE busy and no waves or a few PS waves, SPI/SX/SC/PA/DB/CB busy, no fault, TA/TCP/RMI idle | Warframe 1492 s, SotTR 2965 s | 0101, 0102 and 0107 (Navi10 NGG/GE hang workarounds; 0107 lets the late-alloc CU mask reach the hardware); [INFERENCE] until a console run |
 | ME waiting on `ME_WAITING_ON_PARTIAL_FLUSH` with hundreds of live compute waves running normally (at 847 s the HP3D pixel waves of VMID 3 starve behind them) | sparse-using games (devices 7 and 9) 484 s, 492 s, 847 s | [INFERENCE] 0106 (scalar loads from the wrong 4 GiB: the BL4 stall's RGBA8-looking dwords in s4..s15) and 0100; compute, not a graphics-pipe hang |
 
 ## PS5 SMEM null-PRT control bit (patch 0106)
@@ -494,6 +494,24 @@ has minus 4 GiB. The bit is now 47 (`RADV_PS5_GPU_ADDRESS_LIMIT` is `1 << 47`), 
 under amdgpu. Host test: `deps/mesa/tests/radv-ps5-smem-prt-control-bit.py` (the pass's two masks compiled for the bit the winsys sets and for 0). Not proved on the console:
 that no live buffer sat at the faulting address plus 4 GiB is not in the logs; the stall dumps carry no buffer table for it. Console check: no `Protection fault` at `0x40...ff000`, and
 `gc fault` lines stop naming slack behind a live buffer.
+
+## PS5 radeon_info audit (patches 0106 and 0107)
+
+`radv_ps5_fill_info` describes the console by calling `ac_fill_*` itself, so every step `ac_query_gpu_info` does on its own is a chance to be left out. Diffing the
+console's `ac_print_gpu_info` (harness over the real `ac_gpu_info.c`, `radv_ps5_describe_gpu` and the GFX1013 model) and walking `ac_query_gpu_info` step by step found two
+fields left behind: `address_prt_wa_control_bit` (0106) and `spi_cu_en` (0107: `set_custom_cu_en_mask` sets it to all ones and nothing ran it, so every CU_EN field the driver
+programs, the late-alloc CU masks included, was written as 0, and the hardware ignores the non-compute masks once one is 0). Everything else is deliberate or harmless:
+
+| Field | Console | GFX1013 model | Decision |
+|---|---|---|---|
+| `address32_hi`, `has_dedicated_vram`, `has_legacy_gs`, `has_gpu_written_ibs`, `has_perf_counters`, `has_timeline_syncobj`, `has_vm_always_valid`, `max_submitted_ibs`, sparse and VA fields | the winsys's platform values | kernel defaults | measured platform differences (comments in `radv_ps5_describe_gpu`) |
+| `max_waves_per_simd` 16, `num_physical_sgprs_per_simd` 1728, `wave64_vgpr_alloc_granularity` 8, `min_wave64_vgpr_alloc` 8, `lds_alloc_granularity` 1024 | GFX10.3 | 20, 2160, 4, 4, 512 | conservative (occupancy only; coarser granules are multiples of the silicon's) |
+| `has_mad32` 0 | GFX10.3 | 1 | ACO uses FMA/mul+add instead; GFX10's `v_mad_f32` is simply unused |
+| `has_sqtt_auto_flush_mode_bug`, `has_taskmesh_indirect0_bug`, `has_vrs_frag_pos_z_bug`, `use_display_dcc_with_retile_blit` 1 | NAVI21 family rules | 0 | extra workarounds, or features the platform never uses (SQTT, mesh indirect, VRS; scanout images carry `RADEON_SURF_DISABLE_DCC`) |
+| `l3_cache_size`, `high_va_offset/max`, `pci_rev_id`, `me/mec/pfp_fw_*`, `sqc_*`/`tcp`/`gl1c`/`gl2c` cache sizes, `pa_sc_tile_steering_override`, `num_pkrs` | 0 or NAVI21's | | only RGP and GFX6-9/GFX11 paths read them (GFX10 gets its tile steering from CLEAR_STATE) |
+| `memory_bandwidth` 896 GB/s | | | the GDDR6 operations-per-clock factor doubles the console's 448 GB/s; informational only |
+
+Host test: `deps/mesa/tests/radv-ps5-spi-cu-en.py` (the real `ac_apply_cu_en` for 0 and for all ones).
 
 ## PS5 occlusion query regression
 
