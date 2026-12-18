@@ -154,18 +154,18 @@ main(void)
    fixed = radv_ps5_heap_sizes(6912 * MIB, (11712 - 6144) * MIB, false);
    assert(fixed.local == 5568 * MIB && fixed.gtt == 0);
    const struct radv_ps5_heap_bytes usage = {.local = 2600 * MIB, .gtt = 230 * MIB};
-   struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, 33 * MIB);
+   struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, 33 * MIB, 0);
    assert(budget.local == usage.local && budget.gtt == usage.gtt);
-   budget = radv_ps5_heap_budgets(size, empty, 33 * MIB);
+   budget = radv_ps5_heap_budgets(size, empty, 33 * MIB, 0);
    assert(budget.local == 1 && budget.gtt == 1); /* No usage attributed from another instance. */
-   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){size.local, 128 * MIB}, 328 * MIB);
+   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){size.local, 128 * MIB}, 328 * MIB, 0);
    assert(budget.local == size.local && budget.gtt == 392 * MIB);
    /* Groups the guest's balloon lent are in usage already and add no headroom: only the free direct pool does. */
-   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){usage.local + 64 * MIB, usage.gtt}, 33 * MIB);
+   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){usage.local + 64 * MIB, usage.gtt}, 33 * MIB, 0);
    assert(budget.local == usage.local + 64 * MIB && budget.gtt == usage.gtt);
    assert(budget.local <= size.local && budget.gtt <= size.gtt);
    for (uint64_t largest = 0; largest < 5000 * MIB; largest += 13 * MIB + 79) {
-      budget = radv_ps5_heap_budgets(size, usage, largest);
+      budget = radv_ps5_heap_budgets(size, usage, largest, 0);
       assert(budget.local >= usage.local && budget.local <= size.local);
       assert(budget.gtt >= usage.gtt && budget.gtt <= size.gtt);
       const uint64_t headroom = largest > 64 * MIB ? largest - 64 * MIB : 0;
@@ -186,8 +186,46 @@ main(void)
    assert(stat.local == 2560 * MIB && stat.gtt == 3520 * MIB);                            /* what the game was told */
    assert(live.local <= 1962 * MIB && live.gtt <= 1962 * MIB && live.local > 1900 * MIB); /* what was there */
    /* The budget counts every free extent, not the one a 2 MiB-aligned allocation would take: a fragmented pool (3 MiB largest, 400 MiB in pieces) is not 0. */
-   budget = radv_ps5_heap_budgets(live, (struct radv_ps5_heap_bytes){0}, 464 * MIB);
+   budget = radv_ps5_heap_budgets(live, (struct radv_ps5_heap_bytes){0}, 464 * MIB, 0);
    assert(budget.local + budget.gtt == 400 * MIB);                                         /* 464 free - the 64 MiB reserve, in the same pool */
+   /* The guest's balloon as system RAM: capacity in the GTT-like heap, headroom in its budget, counted once. */
+   {
+      const uint64_t cap = radv_ps5_balloon_capacity(8192 * MIB);
+      assert(cap == 2048 * MIB);                                   /* a quarter of the guest's RAM, the core's cap */
+      const struct radv_ps5_heap_bytes split_size = {.local = 2560 * MIB, .gtt = 3520 * MIB};
+      struct radv_ps5_heap_bytes sized = radv_ps5_heap_sizes_balloon(split_size, cap);
+      assert(sized.local == split_size.local && sized.gtt == split_size.gtt + cap);
+      sized = radv_ps5_heap_sizes_balloon((struct radv_ps5_heap_bytes){.local = 3000 * MIB}, cap);
+      assert(sized.local == 3000 * MIB + cap && sized.gtt == 0);   /* unified: the only heap */
+      sized = radv_ps5_heap_sizes_balloon(split_size, cap);
+      /* headroom: held minus lent, a sixteenth less for dust, never beyond the capacity left */
+      assert(radv_ps5_balloon_headroom(cap, 0, 0) == 0);
+      assert(radv_ps5_balloon_headroom(cap, (544 * MIB) / 4096, 0) == 512 * MIB);
+      assert(radv_ps5_balloon_headroom(cap, (544 * MIB) / 4096, 272 * MIB) == 256 * MIB);       /* half is lent */
+      assert(radv_ps5_balloon_headroom(cap, (4096 * MIB) / 4096, 0) == cap);                    /* the capacity bounds it */
+      assert(radv_ps5_balloon_headroom(cap, 10, 1 * MIB) == 0 && radv_ps5_balloon_headroom(0, 1000000, 0) == 0);
+      /* the budget: the pool's headroom as before, the balloon's on top in the GTT-like heap */
+      const struct radv_ps5_heap_bytes u = {.local = 1000 * MIB, .gtt = 200 * MIB};
+      const struct radv_ps5_heap_bytes plain = radv_ps5_heap_budgets(sized, u, 600 * MIB, 0);
+      const struct radv_ps5_heap_bytes with = radv_ps5_heap_budgets(sized, u, 600 * MIB, 512 * MIB);
+      assert(with.local == plain.local && with.gtt == plain.gtt + 512 * MIB);
+      /* no double count: a 128 MiB buffer is lent (usage up 128 MiB in the GTT heap, headroom down 128 MiB): the budget does not move */
+      const uint64_t held_pages = (544 * MIB) / 4096;
+      const uint64_t before = radv_ps5_balloon_headroom(cap, held_pages, 0);
+      const uint64_t after = radv_ps5_balloon_headroom(cap, held_pages, 128 * MIB);
+      assert(before - after >= 120 * MIB && before - after <= 136 * MIB);
+      const struct radv_ps5_heap_bytes b0 = radv_ps5_heap_budgets(sized, u, 600 * MIB, before);
+      const struct radv_ps5_heap_bytes b1 = radv_ps5_heap_budgets(sized, (struct radv_ps5_heap_bytes){u.local, u.gtt + 128 * MIB}, 600 * MIB, after);
+      assert(b0.gtt + 16 * MIB >= b1.gtt && b1.gtt + 16 * MIB >= b0.gtt);         /* equal to within the dust rounding of a sixteenth */
+      /* never above the heap size, whatever the balloon holds */
+      const struct radv_ps5_heap_bytes full = radv_ps5_heap_budgets(sized, (struct radv_ps5_heap_bytes){u.local, sized.gtt - 10 * MIB}, 600 * MIB, cap);
+      assert(full.gtt <= sized.gtt && full.local <= sized.local);
+      /* unified heaps: the balloon extends the only heap */
+      const struct radv_ps5_heap_bytes one = radv_ps5_heap_sizes_balloon((struct radv_ps5_heap_bytes){.local = 3000 * MIB}, cap);
+      const struct radv_ps5_heap_bytes ub = radv_ps5_heap_budgets(one, (struct radv_ps5_heap_bytes){.local = 1000 * MIB}, 600 * MIB, 512 * MIB);
+      assert(ub.gtt == 0 || ub.gtt == 1);
+      assert(ub.local == 1000 * MIB + 536 * MIB + 512 * MIB);
+   }
    puts("PS5 RADV memory: sampled extents, scattered range mapping and heap budget passed");
    return 0;
 }
