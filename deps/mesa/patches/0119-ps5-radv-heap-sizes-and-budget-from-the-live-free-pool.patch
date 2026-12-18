@@ -1,0 +1,126 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the heap sizes of a new device and the memory budget come from what the direct pool has free now, all extents (Borderlands 4 was told 2560 MiB local / 3520 MiB GTT with 1962 MiB free)
+
+2026-12-18, Borderlands 4 with the guest at 8000 MiB: the pool is 12280922112 bytes, the guest takes 8192 MiB, so `capacity_mib=3520`.  The heap snapshot of every device
+said `capacity_mib=3520 device_local_mib=2560 gtt_mib=3520` however much of it the desktop (the compositor's devices, 22 guest GL contexts, the guest's 4K scanout
+buffers) already held: 1962 MiB were free when the game's instance was created at 372 s (the pre-BL4 desktop had taken 1558 MiB, `fe: beacon-map
+direct_largest_free`), 1020 MiB after its first allocations, 3 MiB at the crash.  On amdgpu a title sees the kernel's global VRAM usage; here it saw a constant.
+
+1. Heap sizes (radv_physical_device_init_mem_types).  The capacity is now min(pool - donated, the free estimate), via radv_ps5_heap_capacity: a device created while the
+   desktop holds 1.5 GiB advertises what is there.  A failed query (0) leaves the static capacity.  The sizes of a device are fixed at its creation, as before, so a
+   Venus context (a guest process's VkInstance) sees the pool as of its start.
+2. Budget.  radv_ps5_heap_budgets still adds this device's usage to the free memory, but the free memory is now radv_ps5_memory_free_estimate(): the sum of all
+   free extents from the bounded walk (radv_ps5_direct_free_total; a truncated walk is a lower bound that counts the largest extents first), cached 250 ms because a title
+   polls its budget every frame.  It was the one largest 2 MiB-aligned extent: 3 MiB at the crash with the rest in pieces the scattered allocations use.
+
+Console only, untested on the console.  [INFERENCE] that BL4's streaming pool follows the budget: the game took 1.96 GiB against a budget that was already under 1 GiB
+at 377 s, so the budget alone does not stop it.  Host test: deps/mesa/tests/radv-direct-memory.c (the BL4 numbers: 3520 MiB static against 1962 MiB live, a failed query, one
+page floor, no underflow, a budget over a fragmented pool); the files compile in the host model.
+---
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -533,9 +533,10 @@
+ #ifdef RADV_PS5
+    const uint64_t pool = radv_ps5_memory_pool_bytes();
+    const uint64_t donated = MIN2(pool, p_atomic_read(&radv_ps5_donated_bytes));
+-   /* The guest's donated RAM is not GPU memory: the heaps are what the direct pool has left.  What the balloon lends (small buffers, from a standing
+-    * reserve) is not advertised, and not promised in the budget below. */
+-   const uint64_t capacity = pool - donated;
++   /* The guest's donated RAM is not GPU memory: the heaps are what the direct pool has left, as of now (the compositor's devices, the other guests' contexts
++    * and the Venus blobs hold the rest; a title that sizes its pools from the heap sizes sees what is there, as it would see the kernel's global VRAM usage on
++    * amdgpu).  What the balloon lends (small buffers, from a standing reserve) is not advertised, and not promised in the budget below. */
++   const uint64_t capacity = radv_ps5_heap_capacity(pool, donated, radv_ps5_memory_free_estimate());
+    const struct radv_ps5_heap_bytes size = radv_ps5_heap_sizes(
+       gtt_size + visible_vram_size,
+       capacity, !instance->drirc.performance.enable_unified_heap_on_apu);
+@@ -3394,9 +3395,13 @@
+       .local = p_atomic_read(&pdev->ps5_heap_usage[local]),
+       .gtt = local ? p_atomic_read(&pdev->ps5_heap_usage[0]) : 0,
+    };
+-   /* Honest: the free direct pool and nothing more.  Groups the balloon lent are already part of this device's usage; the reserve behind them backs
+-    * small buffers only, so a large allocation the budget promised could not be served from it. */
+-   const struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, radv_ps5_memory_available_bytes());
++   /* Honest: the free direct pool, all extents (every device of the process, the Venus blobs and the compositor already took theirs out of it), and nothing
++    * more.  Groups the balloon lent are already part of this device's usage; the reserve behind them backs small buffers only, so a large allocation the
++    * budget promised could not be served from it. */
++   uint64_t free_bytes = radv_ps5_memory_free_estimate();
++   if (!free_bytes)
++      free_bytes = radv_ps5_memory_available_bytes();
++   const struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, free_bytes);
+    memoryBudget->heapUsage[local] = usage.local;
+    memoryBudget->heapBudget[local] = budget.local;
+    if (local) {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -985,6 +985,26 @@
+              ? largest.bytes : 0;
+ }
+ 
++/* What the direct pool has free now, all extents: the budget and the heap sizes want the memory a client can still get, not the one extent the next
++ * 2 MiB-aligned allocation would take (a fragmented pool has little of the second and plenty of the first, and scattered buffers use the pieces).  The walk
++ * is bounded (radv_ps5_direct_free_total: a truncated result is a lower bound that still counts the largest extents first), so the answer is kept for
++ * 250 ms: a title polls its budget every frame.  0 means the query failed. */
++uint64_t
++radv_ps5_memory_free_estimate(void)
++{
++   static uint64_t cached, stamp;
++   const uint64_t now = os_time_get_nano();
++   const uint64_t at = p_atomic_read(&stamp);
++
++   if (at && now - at < UINT64_C(250000000))
++      return p_atomic_read(&cached);
++   bool done;
++   const uint64_t total = radv_ps5_direct_free_total(radv_ps5_memory_pool_bytes(), radv_ps5_find_free_direct, NULL, &done);
++   p_atomic_set(&cached, total);
++   p_atomic_set(&stamp, now ? now : 1);
++   return total;
++}
++
+ /* Sample on the compositor diagnostic worker, not on the BO or budget hot path. */
+ __attribute__((visibility("default"))) uint64_t ps5wl_radv_direct_free_total(int *complete);
+ 
+@@ -2323,6 +2343,12 @@
+    return radv_ps5_memory_pool_bytes();
+ }
+ 
++uint64_t
++radv_ps5_memory_free_estimate(void)
++{
++   return radv_ps5_memory_pool_bytes();
++}
++
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -185,6 +185,8 @@
+ /* The direct-memory pool and its largest 2 MiB-aligned free extent. */
+ uint64_t radv_ps5_memory_pool_bytes(void);
+ uint64_t radv_ps5_memory_available_bytes(void);
++/* All free extents (a bounded, 250 ms cached walk; a lower bound when truncated), 0 when the query fails. */
++uint64_t radv_ps5_memory_free_estimate(void);
+ 
+ /* Writes back and invalidates the CPU cache lines of a range, and orders the
+  * evictions before what follows. */
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+@@ -14,6 +14,18 @@
+    return a < b ? a : b;
+ }
+ 
++/* The memory a device created now can be promised: what the pool has beyond the guest's donated RAM, and no more than the direct pool has free at this moment
++ * (the compositor's devices, the other guests' contexts and the Venus blobs already hold the rest of it).  A free estimate of 0 is a failed query, not an empty
++ * pool: the static capacity stands.  Never below one page. */
++static inline uint64_t
++radv_ps5_heap_capacity(uint64_t pool, uint64_t donated, uint64_t free_estimate)
++{
++   const uint64_t shared = pool > donated ? pool - donated : 0;
++   const uint64_t capacity = free_estimate ? radv_ps5_heap_min(shared, free_estimate) : shared;
++
++   return capacity < RADV_PS5_PAGE_BYTES ? RADV_PS5_PAGE_BYTES : capacity;
++}
++
+ static inline struct radv_ps5_heap_bytes
+ radv_ps5_heap_sizes(uint64_t configured, uint64_t capacity, bool split)
+ {

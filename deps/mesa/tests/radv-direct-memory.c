@@ -171,6 +171,23 @@ main(void)
       const uint64_t headroom = largest > 64 * MIB ? largest - 64 * MIB : 0;
       assert(budget.local + budget.gtt - usage.local - usage.gtt <= headroom);
    }
+
+   /* The heap sizes of a device created now: what the pool has beyond the donated RAM, and no more than is free this moment.  The 2026-12-18 Borderlands 4
+    * run: pool 12280922112, guest 8192 MiB, configured 3840 MiB, 1962 MiB free when the game's instance was created (2560 local / 3520 GTT advertised). */
+   const uint64_t pool = 12280922112ull, donated = 8192 * MIB;
+   assert(radv_ps5_heap_capacity(pool, donated, 4000 * MIB) == (pool - donated));          /* plenty free: the static capacity (3520 MiB) stands */
+   assert(radv_ps5_heap_capacity(pool, donated, 1962 * MIB) == 1962 * MIB);                /* the desktop already holds the rest */
+   assert(radv_ps5_heap_capacity(pool, donated, 0) == pool - donated);                     /* a failed query is not an empty pool */
+   assert(radv_ps5_heap_capacity(pool, donated, 1) == RADV_PS5_PAGE_BYTES);               /* never below one page */
+   assert(radv_ps5_heap_capacity(pool, pool + 1, 500 * MIB) == RADV_PS5_PAGE_BYTES);       /* donated beyond the pool (the caller clamps; no underflow here either) */
+   assert(radv_ps5_heap_capacity(pool, pool, 500 * MIB) == RADV_PS5_PAGE_BYTES);           /* the whole pool donated: one page, never zero */
+   struct radv_ps5_heap_bytes live = radv_ps5_heap_sizes(3840 * MIB, radv_ps5_heap_capacity(pool, donated, 1962 * MIB), true);
+   struct radv_ps5_heap_bytes stat = radv_ps5_heap_sizes(3840 * MIB, radv_ps5_heap_capacity(pool, donated, 0), true);
+   assert(stat.local == 2560 * MIB && stat.gtt == 3520 * MIB);                            /* what the game was told */
+   assert(live.local <= 1962 * MIB && live.gtt <= 1962 * MIB && live.local > 1900 * MIB); /* what was there */
+   /* The budget counts every free extent, not the one a 2 MiB-aligned allocation would take: a fragmented pool (3 MiB largest, 400 MiB in pieces) is not 0. */
+   budget = radv_ps5_heap_budgets(live, (struct radv_ps5_heap_bytes){0}, 464 * MIB);
+   assert(budget.local + budget.gtt == 400 * MIB);                                         /* 464 free - the 64 MiB reserve, in the same pool */
    puts("PS5 RADV memory: sampled extents, scattered range mapping and heap budget passed");
    return 0;
 }

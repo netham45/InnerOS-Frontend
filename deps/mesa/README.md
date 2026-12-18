@@ -928,3 +928,13 @@ alignment rules as the allocation; one kernel query), `gpud_direct_fits` hands i
 allocation is FD-backed, the path every small or unaligned allocation takes already. An older RADV without the symbol answers yes (the previous behaviour). Console
 only, untested on the console. Host test: `deps/mesa/tests/radv-direct-memory.c` (the refused 8 MiB blob against a 2 MiB pool, the alignment, the rounding, an empty
 pool; three mutants of `radv_ps5_direct_fits` fail it).
+
+## Heap sizes and budget from the live free pool (patch 0119)
+
+The heap snapshot of every device said `capacity_mib=3520 device_local_mib=2560 gtt_mib=3520` (pool minus the donated RAM) however much of it the desktop already held: in
+the 2026-12-18 Borderlands 4 run 1962 MiB were free when the game's instance was created, 1020 MiB after its first allocations and 3 MiB at the crash. A new device now
+advertises min(pool - donated, the free estimate) (`radv_ps5_heap_capacity`), and `VK_EXT_memory_budget` adds this device's usage to the same estimate:
+`radv_ps5_memory_free_estimate()`, the sum of all free extents from the bounded `radv_ps5_direct_free_total` walk (a lower bound when truncated), cached 250 ms. The
+budget used the one largest 2 MiB-aligned extent before, 3 MiB at the crash with the rest in pieces scattered allocations use. Console only, untested on the console; the
+budget alone does not stop a title that allocates past it (BL4 took 1.96 GiB against a budget already under 1 GiB). Host test: `deps/mesa/tests/radv-direct-memory.c` (the
+BL4 numbers, a failed query, the page floor, no underflow, a budget over a fragmented pool; four mutants of `radv_ps5_heap_capacity` fail it).
