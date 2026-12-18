@@ -7,43 +7,62 @@ eglDestroySurface, eglWaitClient, sync objects, ...).  Six were left holding it 
   eglCreateContext   Zink creates a Vulkan device context (descriptor pools, caches, a command buffer) and can wait on pages or the GPU
   eglDestroyContext  Zink waits for the context's batches to retire before it destroys them
   eglDestroyImage    the driver releases the image's GPU memory
-  MesaGLInteropEGLExportObject / FlushObjects   flush the context and wait for the exported object
+  MesaGLInteropEGLExportObject / FlushObjects   flush the context and wait for the object
 
 While one of them waits, every other EGL call of the process queues behind the display mutex, eglMakeCurrent included.  gpud runs one GL context per
 guest client plus ctx0 in one process, and binds ctx0 under its renderer lock: collect-pf95b session 63 had virgl_proof_main parked in
 eglMakeCurrent -> _eglLockDisplay with that lock held, every other lock waiter behind it, and the host block workers asleep in vmwait.
 
-The change is the one the other entry points already have.  A context is already unlinked (so no other thread can look it up) before its driver call
-in eglDestroyContext, exactly like eglDestroySurface; an image the same; a context being created is not yet linked and the share context is held
-(a resource reference) across the call, like the context eglCreateImage names; the interop calls hold their context the same way.  The driver already
-runs context destruction unlocked when the last reference drops inside eglMakeCurrent (dri2_make_current -> dri2_destroy_context).
+The display mutex was also what kept the driver's context creation, destruction and interop export one at a time.  Nothing upstream is written for two
+eglDestroyContext (or a create beside a destroy) running in the driver at once, and gpud closes several Venus contexts in a burst (eight within 340 ms in the
+pf160 BL4 run), so the one-at-a-time rule moves to a mutex of its own, taken inside the relaxed region: the display mutex is free for every other entry point
+while these wait, and they still do not overlap each other.
+
+A context is already unlinked (so no other thread can look it up) before its driver call in eglDestroyContext, exactly like eglDestroySurface; an image the
+same; a context being created is not yet linked and the share context is held (a resource reference) across the call, like the context eglCreateImage names;
+the interop calls hold their context the same way.  The driver already runs context destruction unlocked when the last reference drops inside
+eglMakeCurrent (dri2_make_current -> dri2_destroy_context).
 ---
 --- a/src/egl/main/eglapi.c
 +++ b/src/egl/main/eglapi.c
-@@ -900,7 +900,10 @@
+@@ -107,6 +107,9 @@
+ #include "egltypedefs.h"
+ 
+ #include "GL/mesa_glinterop.h"
++
++/* ps5wl: context create/destroy and GL interop run in the driver one at a time (the display mutex used to see to that; it is released around them now). */
++static simple_mtx_t ps5wl_egl_context_driver_mtx = SIMPLE_MTX_INITIALIZER;
+ 
+ /**
+  * Macros to help return an API entrypoint.
+@@ -900,7 +903,12 @@
        RETURN_EGL_ERROR(disp, EGL_BAD_MATCH, EGL_NO_CONTEXT);
     }
  
 -   context = disp->Driver->CreateContext(disp, conf, share, attrib_list);
 +   /* ps5wl: the driver's context creation can wait (pages, the GPU); the share context is held across it, the new one is not linked yet. */
 +   egl_relax (disp, share ? &share->Resource : NULL) {
++      simple_mtx_lock(&ps5wl_egl_context_driver_mtx);
 +      context = disp->Driver->CreateContext(disp, conf, share, attrib_list);
++      simple_mtx_unlock(&ps5wl_egl_context_driver_mtx);
 +   }
     ret = (context) ? _eglLinkContext(context) : EGL_NO_CONTEXT;
  
     RETURN_EGL_EVAL(disp, ret);
-@@ -918,6 +921,9 @@
+@@ -918,6 +926,11 @@
     _EGL_CHECK_CONTEXT(disp, context, EGL_FALSE);
     _eglUnlinkContext(context);
 -   ret = disp->Driver->DestroyContext(disp, context);
 +   /* ps5wl: unlinked above, so no other thread can look it up; destroying it waits for the context's batches. */
 +   egl_relax (disp) {
++      simple_mtx_lock(&ps5wl_egl_context_driver_mtx);
 +      ret = disp->Driver->DestroyContext(disp, context);
++      simple_mtx_unlock(&ps5wl_egl_context_driver_mtx);
 +   }
  
     RETURN_EGL_EVAL(disp, ret);
  }
-@@ -1886,6 +1892,9 @@
+@@ -1886,6 +1899,9 @@
  
     _eglUnlinkImage(img);
 -   ret = disp->Driver->DestroyImageKHR(disp, img);
@@ -54,7 +73,7 @@ runs context destruction unlocked when the last reference drops inside eglMakeCu
  
     RETURN_EGL_EVAL(disp, ret);
  }
-@@ -2847,10 +2856,12 @@
+@@ -2847,10 +2863,14 @@
     if (ret != MESA_GLINTEROP_SUCCESS)
        return ret;
  
@@ -63,14 +82,16 @@ runs context destruction unlocked when the last reference drops inside eglMakeCu
 -   else
 +   if (disp->Driver->GLInteropExportObject) {
 +      egl_relax (disp, ctx ? &ctx->Resource : NULL) {
++         simple_mtx_lock(&ps5wl_egl_context_driver_mtx);
 +         ret = disp->Driver->GLInteropExportObject(disp, ctx, in, out);
++         simple_mtx_unlock(&ps5wl_egl_context_driver_mtx);
 +      }
 +   } else
        ret = MESA_GLINTEROP_UNSUPPORTED;
  
     _eglUnlockDisplay(disp);
     return ret;
-@@ -2869,10 +2880,12 @@
+@@ -2869,10 +2889,14 @@
     if (ret != MESA_GLINTEROP_SUCCESS)
        return ret;
  
@@ -79,7 +100,9 @@ runs context destruction unlocked when the last reference drops inside eglMakeCu
 -   else
 +   if (disp->Driver->GLInteropFlushObjects) {
 +      egl_relax (disp, ctx ? &ctx->Resource : NULL) {
++         simple_mtx_lock(&ps5wl_egl_context_driver_mtx);
 +         ret = disp->Driver->GLInteropFlushObjects(disp, ctx, count, objects, out);
++         simple_mtx_unlock(&ps5wl_egl_context_driver_mtx);
 +      }
 +   } else
        ret = MESA_GLINTEROP_UNSUPPORTED;

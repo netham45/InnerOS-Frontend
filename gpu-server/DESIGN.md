@@ -1449,12 +1449,13 @@ calls from execution and compare with the reported decoder CPU/wall ratio.
 `sampled_ops` counts and inclusive spans describe only timed batches, not
 all work; compare their distributions rather than adding them to batch time.
 
-### Stream-level parallel replay (opt-in, default off)
+### Stream-level parallel replay (default on, 3 workers)
 
-A fifth `venus-profile` value (`PS5WL_VENUS_PROFILE='0 0 0 0 3'`) enables
-`vkExecuteCommandStreamsMESA` replay on 2–8 stream workers for the filtered
-context's main 128 KiB ring. It excludes lanes (a non-zero fourth value wins)
-and, like lanes, is honoured with profiling off. The audited SotTR window spent
+`vkExecuteCommandStreamsMESA` replays on stream workers for every Venus context's
+main 128 KiB ring: `VENUS_STREAMS_DEFAULT_WORKERS` (3) when the profile names no
+fifth value, 2–8 for a fifth `venus-profile` value (`PS5WL_VENUS_PROFILE='0 0 0 0 5'`),
+and 0 or 1 turn it off (`'0 0 0 0 0'`, the kill switch). It excludes lanes (a
+non-zero fourth value wins) and, like lanes, is honoured with profiling off. The audited SotTR window spent
 177 ms of 438 ms of ring time replaying 694 command-buffer streams of ~255 µs
 (244k nested commands) and 261 ms on descriptor, pool and submit commands, all
 on one thread; lanes lost because they synchronised about every 4 commands.
@@ -1485,11 +1486,17 @@ Ordering, all enforced on the ring thread unless noted:
 - **Touch.** A ring command that resolves a command buffer or pool of an
   in-flight stream waits for that pool's streams (hook in
   `vkr_cs_decoder_lookup`).
-- **Join.** Before `vkQueueSubmit*`, `vkQueueBindSparse`, `vkQueueWaitIdle`,
-  `vkDeviceWaitIdle` and every `vkDestroy*`, `vkFree*`, `vkTrim*` and `vkReset*`
-  (except fences, events, query pools) the ring thread waits for every stream.
-  A join is refused, and the command skipped, once the ring is stopping: streams
-  may then have been cut short.
+- **Join.** Before `vkQueueBindSparse`, `vkQueueWaitIdle`, `vkDeviceWaitIdle` and
+  every `vkDestroy*`, `vkFree*`, `vkTrim*` and `vkReset*` (except fences, events,
+  query pools) the ring thread waits for every stream. A join is refused, and the
+  command skipped, once the ring is stopping: streams may then have been cut short.
+- **Queue submit is not a join** (0157). A `vkQueueSubmit*` waits only for the
+  streams of the pools of the command buffers it names (the touch rule fires when
+  the decoder resolves them), and a submit that names none (the fence and semaphore
+  signals, about seven a SotTR frame) runs at once; a frame's streams therefore
+  overlap the ring's descriptor work up to the one submit of their buffers. A touch
+  that finds the scheduler stopping or cancelled makes the command fatal, as the
+  join skipped it, so a submit never runs on a half-recorded buffer.
 - **Descriptor pool reset.** Hot (5.6k per 625 ms), so it does not join unless
   the pool was created with `FREE_DESCRIPTOR_SET_BIT` (RADV then frees
   per-set host memory a worker's bind may read). Workers only use the native
@@ -1511,20 +1518,29 @@ Ordering, all enforced on the ring thread unless noted:
   its next command, joins the workers inside the ring thread and leaves the rest
   of the batch unrun.
 
-Limits: the ring thread still pays the copy, the join before every submit and
+Limits: the ring thread still pays the copy, the joins of destroys and resets and
 all descriptor work; commands from the context thread (not the ring) are not
 joined, so a guest that destroys objects through the virtqueue while a ring
 stream uses them has the same race it always had. Native recording on several
-pools at once is new for the PS5 RADV winsys: verify it on hardware before
-turning the mode on for a real title. `gpud venus streams ...` logs jobs,
+pools at once is new for the PS5 RADV winsys and has not run on hardware before the
+mode became the default: the `gpud venus streams ...` line of the first run is the
+check, and `venus-profile` `0 0 0 0 0` the way back. `gpud venus streams ...` logs jobs,
 inline fallbacks by reason, joins, waits, dropped binds and worker busy time.
 
 `tests/venus-streams.c` covers the scheduler alone, replays recorded command
 mixes through the real ring and decoders serially and on workers and compares
 every native command per object, the object table and the ring head (a monitor
 thread checks the head never passes an unfinished stream), and exercises hostile
-guests, the touch, join and reset rules, stop and fatal. `venus-streams --bench`
-measures the ring critical path on the 177/261 ms synthetic mix.
+guests, the touch, join and reset rules, stop and fatal. `venus-streams --fuzz [walks [ops]]`
+replays random walks over updates, allocations, recordings in every shape,
+command pool and descriptor pool resets and submits (also empty ones) serially and
+on 2–8 workers and compares them (1500 walks of 400 operations agree; the tests also
+run clean under ThreadSanitizer: `setarch x86_64 -R`, a `-Db_sanitize=thread` build
+of the gpud tree). `venus-streams --bench` measures the ring critical path on the
+177/261 ms synthetic mix (1.4x serial to workers with a submit behind every third
+stream), `--frame` on one pa-stage frame of SotTR (70 streams of 280 commands, 6.8k
+updates, 4.3k allocations, 306 pool resets and 7 submits, calibrated to the
+console's per-call costs).
 
 Renderer object IDs use an open-addressed numeric table under the existing
 context object mutex. IDs from recent Mesa are sequential; the index uses the
@@ -2074,3 +2090,21 @@ allocation + map and `pthread_create`.
   bursts.  The 1024 MiB cap was at the measured demand (session 63: ~1.0 GB above the baseline) and HangLive's 09:05 death had 39 RADV devices (~2 GB at ~55 MB
   each), so the cap is 1536 MiB; the reserve, not the cap, bounds the heap against the GPU.  `heap-big:` `fb_cap` / `fb_headroom` / `fb_full` on the console say
   which limit binds; a request-size histogram below 64 KiB needs the census run (`heap-site:` / census size classes), which no existing run has.
+
+## pf160 BL4 SIGSEGV in `aco::live_var_analysis`: audit (2026-12-18)
+
+The instruction pointer read by ACO was 0x31c0aa2f0 with bit 31 of its low dword set (0x39c0aa2f0): 0x80000000 is UMUTEX_CONTESTED, the bit the kernel sets in a
+umutex's `m_owner` (libthr `pthread_mutex_lock` on a held mutex) when a thread is about to sleep on it.  A one-bit set like that is what a thread that locks a mutex
+whose memory has been freed and reused does to the new owner's data; a stale memcpy or GPU write would change more than one bit.  So the writer is a late locker of a
+destroyed object, or a driver that mutates freed state, not an allocator handing one block out twice.
+- `common/bigheap` audited line by line (boundary tags and merges, release hysteresis, `grow` and `take` under the lock, calloc zeroing, aligned/memalign/posix_memalign
+  routing, realloc across the threshold, address-routed free/usable_size) and re-run under its 8-thread stress (gcc -O2, and TSan with ASLR off: no race): no path hands a block out twice, a
+  clean run reports no poison hit or double free; the only code that writes into a user block is the router's `memset` (calloc) and `memcpy` (realloc), both of the
+  block's own size.  What bigheap does change is reuse distance: a freed >= 64 KiB block is reused at once, where the SDK allocator kept it out of play longer, so a
+  use-after-free that was harmless before lands in the next compile.  The quarantine (25e2ff3383) widens that distance and counts the writes.
+- Mesa 0109 (this audit's finding about my own change): relaxing the display mutex around `eglCreateContext`/`eglDestroyContext` removed the only thing that kept
+  the driver's context creation and destruction one at a time (upstream never runs two `eglDestroyContext` in the driver at once), and gpud closes Venus contexts in
+  bursts (eight within 340 ms before the crash; each destroys a Zink context, a >= 64 KiB object full of mutexes).  0109 now takes a mutex of its own inside the
+  relaxed region (`ps5wl_egl_context_driver_mtx`, around context create/destroy and the interop calls): the display mutex is still free for every other entry
+  point while they wait, and they do not overlap each other.  Not proven to be the writer; it is the one change in that build that created a new concurrency in
+  a path that frees such objects.
