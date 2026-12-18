@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -93,6 +94,12 @@ struct ps5_input {
  uint32_t primary_epoch;
  struct ps5_pad_data previous_pad;
  unsigned polls;       /* reader-owned: foreground / open cadence */
+ /* ps5_input_revalidate (any thread) bumps request; the reader folds it in at the top of its next poll. */
+ _Atomic unsigned revalidate_request;
+ _Atomic bool revalidate_hard;
+ unsigned revalidate_seen;      /* reader-owned */
+ unsigned keyboard_errors, mouse_errors; /* reader-owned: consecutive failed reads */
+ bool devices_dirty;            /* reader-owned: a handle was closed, reopen at the next discovery poll */
 #if PS5WL_INPUT_THREAD
  pthread_t thread;
  pthread_mutex_t mu;
@@ -427,11 +434,49 @@ static void hid_edge(void *data, unsigned usage, uint16_t code, bool down, bool 
 #endif
  if (send) key(&log->in->keyboard, code, down);
 }
+/* A handle that fails this many consecutive reads (about a second at the 250 Hz poll) is dead, not merely idle:
+ * close it and let discovery reopen it. */
+#define INPUT_READ_ERRORS_BEFORE_REOPEN 250
+
+/* Reader side of ps5_input_revalidate. Re-resolves the profile the devices open under (a profile can change while
+ * the system UI is away) and asks for an immediate foreground query and discovery pass. A hard request, made once
+ * the display was re-established (or the foreground profile changed), also drops the keyboard and mouse handles so
+ * they are opened afresh. Pads keep
+ * their handles: closing one is a guest-visible unplug, and a dead pad handle already fails its next read, which
+ * closes it and reopens it (sample_pad). */
+static void revalidate_devices(struct ps5_input *in, bool hard) {
+ ps5log("input revalidate hard=%u: user=%#x keyboard=%#x mouse=%#x", hard, in->user, in->keyboard_fd, in->mouse_fd);
+ int foreground = -1;
+ const int user_rc = sceUserServiceGetForegroundUser(&foreground);
+ if (user_rc == 0 && valid_user(foreground) && foreground != in->user) {
+  /* The keyboard and mouse were opened under the old profile; the player-one pad follows in->user. */
+  ps5log("input foreground user changed %#x -> %#x", in->user, foreground);
+  in->user = foreground;
+  hard = true;
+ }
+ if (hard) {
+  if (in->keyboard_fd >= 0) { int rc = sceKeyboardClose(in->keyboard_fd); in->keyboard_fd = -1; ps5log("sceKeyboardClose rc=%#x", rc); }
+  if (in->mouse_fd >= 0) { int rc = sceMouseClose(in->mouse_fd); in->mouse_fd = -1; ps5log("sceMouseClose rc=%#x", rc); }
+  in->keyboard_errors = in->mouse_errors = 0;
+ }
+ in->startup_user_valid = false;
+ in->user_unresolved_logged = false;
+ in->devices_dirty = true;
+ in->polls = 0;       /* the foreground query and device discovery both run on poll 0 */
+}
+
 /* SDK side: may block for seconds; touches no wlroots object and no compositor hook. */
 static void sample_devices(struct ps5_input *in, struct input_snap *snap,
  const struct pad_feedback feedback[PS5WL_PAD_COUNT]) {
  memset(snap, 0, sizeof(*snap));
  snap->valid = true;
+ {
+  const unsigned request = atomic_load(&in->revalidate_request);
+  if (request != in->revalidate_seen) {
+   in->revalidate_seen = request;
+   revalidate_devices(in, atomic_exchange(&in->revalidate_hard, false));
+  }
+ }
 #if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
  /* One host clock sample labels both SDK reads in this poll. SDK timestamps
   * are logged separately: their units/epoch need not match this clock. */
@@ -450,7 +495,10 @@ static void sample_devices(struct ps5_input *in, struct input_snap *snap,
  if (snap->foreground && poll % 125 == 0) {
   int users[PS5WL_PAD_COUNT] = { -1, -1, -1, -1 };
   int *logged_in = sceUserServiceGetLoginUserIdList(users) == 0 ? users : NULL;
-  if (poll % 1250 == 0) open_devices(in, logged_in);
+  if (poll % 1250 == 0 || in->devices_dirty) {
+   in->devices_dirty = false;
+   open_devices(in, logged_in);
+  }
   discover_pads(in, logged_in);
  }
  snap->kb_source = snap->foreground ? "unopened" : "background";
@@ -459,6 +507,12 @@ static void sample_devices(struct ps5_input *in, struct input_snap *snap,
   int rc = sceKeyboardReadState(in->keyboard_fd, state);
   snap->kb_read = true;
   snap->kb_source = rc != 0 ? "read-error" : state[16] ? "sample" : "disconnected";
+  if (rc == 0) in->keyboard_errors = 0;
+  else if (++in->keyboard_errors == INPUT_READ_ERRORS_BEFORE_REOPEN) {
+   int crc = sceKeyboardClose(in->keyboard_fd);
+   ps5log("sceKeyboardReadState rc=%#x for %u polls: closed handle=%#x rc=%#x, reopening", rc, in->keyboard_errors, in->keyboard_fd, crc);
+   in->keyboard_fd = -1; in->keyboard_errors = 0; in->devices_dirty = true;
+  }
   if (rc == 0 && state[16]) {
    snap->kb_valid = true;
    snap->kb_count = i32(state + 20);
@@ -484,6 +538,14 @@ static void sample_devices(struct ps5_input *in, struct input_snap *snap,
  if (in->mouse_fd >= 0) {
   unsigned char records[64 * 40] = {0};
   int count = sceMouseRead(in->mouse_fd, records, 64);
+  if (count < 0) {
+   if (++in->mouse_errors == INPUT_READ_ERRORS_BEFORE_REOPEN) {
+    int crc = sceMouseClose(in->mouse_fd);
+    ps5log("sceMouseRead rc=%#x for %u polls: closed handle=%#x rc=%#x, reopening", count, in->mouse_errors, in->mouse_fd, crc);
+    in->mouse_fd = -1; in->mouse_errors = 0; in->devices_dirty = true;
+   }
+   count = 0;
+  } else in->mouse_errors = 0;
   if (count > 64) count = 64;
   uint64_t newest = 0;
   snap->mouse_have = true;
@@ -747,6 +809,11 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
 #endif
  if (!in->source) { ps5_input_destroy(in); return NULL; }
  return in;
+}
+void ps5_input_revalidate(struct ps5_input *in, const char *reason, bool hard) {
+ ps5log("input revalidate requested: %s hard=%u", reason, hard);
+ if (hard) atomic_store(&in->revalidate_hard, true);
+ atomic_fetch_add(&in->revalidate_request, 1);
 }
 void ps5_input_start(struct ps5_input *in) {
  wl_signal_emit_mutable(&in->backend->events.new_input, &in->keyboard.base);

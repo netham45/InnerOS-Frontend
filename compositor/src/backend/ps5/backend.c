@@ -18,6 +18,8 @@
 #include "flip_pacing.h"
 #include "display_pipe.h"
 #include "render_wait.h"
+#include "sysevent.h"
+#include "video_recover.h"
 #include "thread_priority.h"
 #include <drm_fourcc.h>
 #include <sys/event.h>
@@ -85,6 +87,15 @@ struct ps5_backend {
  struct wlr_buffer *current_buffer, *pending_buffer;
  struct kevent *queue;
  struct wl_event_source *flip_source, *idle_flip_source;
+ /* VideoOut recovery (video_recover.h). While video_down is set no flip is submitted: commits that finish rendering
+  * keep their flip pending, and recovery resubmits it on the fresh handle. */
+ bool video_down;
+ struct ps5_video_recovery recovery;
+ struct wl_event_source *recover_source, *system_source;
+ struct ps5_sysevent_monitor *sysmon;
+ uint64_t sysevent_seen;          /* sysmon generation already acted on */
+ uint64_t next_stall_probe_ns;
+ unsigned stall_reopens;          /* forced re-opens since the last completed flip */
  struct ps5_flip_pacing pacing;
  uint64_t last_guest_present_ns; /* dispatch-thread receipt of the latest guest scanout frame */
  /* Host-memory render completion (render_wait.h): the dispatch thread submits, a worker waits, render_ready() flips and
@@ -285,15 +296,19 @@ static void pcomp_send_frame(struct wlr_output *output, unsigned reason) {
 /* FL1 ledger (fe: flip line, see ps5_backend_flip_line): relaxed counters, cumulative. Written by the dispatch thread (submit, completion) and the
  * videoout-flip thread (equeue timeouts); read by the 15 s report and by any thread that asks for the line. */
 static atomic_uint_fast64_t fl_submits, fl_submit_fail, fl_submit_us_max, fl_completed, fl_lat_us_sum, fl_lat_us_max, fl_eq_timeouts, fl_pending_since_ns;
+static void video_failed(struct ps5_backend *b, const char *why, int rc);
 static int fl_submit(struct ps5_backend *b, unsigned index, uint64_t flip_id, uint32_t commit_seq) {
+ if (b->video_down) return -1;   /* held until VideoOut recovery resubmits */
  const uint64_t t0 = mono_ns();
  const int rc = VIDEOOUT_SUBMIT_RAW(b, index, flip_id, commit_seq);
  const uint64_t t1 = mono_ns();
  const uint64_t us = t1 > t0 ? (t1 - t0) / 1000 : 0;
  atomic_fetch_add_explicit(&fl_submits, 1, memory_order_relaxed);
  if (us > atomic_load_explicit(&fl_submit_us_max, memory_order_relaxed)) atomic_store_explicit(&fl_submit_us_max, us, memory_order_relaxed);
- if (rc) atomic_fetch_add_explicit(&fl_submit_fail, 1, memory_order_relaxed);
- else atomic_store_explicit(&fl_pending_since_ns, t1, memory_order_relaxed);
+ if (rc) {
+  atomic_fetch_add_explicit(&fl_submit_fail, 1, memory_order_relaxed);
+  video_failed(b, "SubmitFlip", rc);
+ } else atomic_store_explicit(&fl_pending_since_ns, t1, memory_order_relaxed);
  return rc;
 }
 #define VIDEOOUT_SUBMIT(b, index, flip_id, commit_seq) fl_submit((b), (index), (flip_id), (commit_seq))
@@ -571,6 +586,7 @@ static void *flip_thread(void *data) {
 static int idle_flip(void *data) {
  struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_idle_flip");
  struct ps5_backend *b = data;
+ if (b->video_down) { ps5_safety_marker_leave(marker); return 0; }   /* recovery re-arms the idle flip */
  if (b->output.enabled &&
      ps5_flip_guest_active(b->last_guest_present_ns, mono_ns(), b->pacing.period_ns)) {
   /* During a continuous stream an idle flip would occupy VideoOut exactly
@@ -610,6 +626,159 @@ static void idle_flip_arm(struct ps5_backend *b) {
  const unsigned ms = ps5_flip_idle_delay_ms(&b->pacing, mono_ns(), PS5WL_IDLE_FLIP_LEAD_NS);
  wl_event_source_timer_update(b->idle_flip_source, (int)ms);
 }
+/* ---- VideoOut recovery and system-event revalidation (video_recover.h, sysevent.h) ----
+ * Everything below runs on the dispatch thread except the sysevent poller, which only publishes a generation. */
+#define VIDEO_STALL_PROBE_NS 1500000000ull   /* a submitted flip this old with no event: probe the handle */
+#define VIDEO_STALL_REOPEN_NS 3000000000ull  /* ... and this old: re-open even if the probe passes */
+#define VIDEO_STALL_REOPEN_MAX 3             /* forced re-opens without a completed flip in between */
+#define SYSTEM_TICK_MS 250
+#define SYSEVENT_POLL_MS 100
+static void recover_log(void *ctx, const char *line) { (void)ctx; ps5log("%s", line); }
+static int recover_foreground(void *ctx) {
+ (void)ctx;
+ struct ps5_app_info app = {0};
+ const int big = sceSystemServiceGetAppIdOfRunningBigApp();
+ if (sceKernelGetAppInfo(getpid(), &app) || big <= 0) return -1;   /* unknown, e.g. while the system UI restarts */
+ return app.app_id == (uint32_t)big;
+}
+static int recover_probe(void *ctx, int video) {
+ (void)ctx;
+ uint64_t status[16] = {0};
+ return sceVideoOutGetFlipStatus(video, status);
+}
+static int recover_open(void *ctx) {
+ (void)ctx;
+ const int video = sceVideoOutOpen(0xff, 0, 0, NULL);
+ ps5log("VideoOut recovery: SYSTEM open=%#x", video);
+ if (video >= 0) ps5_safety_video(video);   /* the watchdog and fatal paths close the current handle */
+ return video;
+}
+static int recover_close(void *ctx, int video) { (void)ctx; (void)video; return ps5_safety_close(); }
+static int recover_add_flip_event(void *ctx, int video) {
+ struct ps5_backend *b = ctx;
+ const int rc = sceVideoOutAddFlipEvent(b->queue, video, NULL);
+ ps5log("VideoOut recovery: AddFlipEvent rc=%#x", rc);
+ return rc;
+}
+static int recover_set_flip_rate(void *ctx, int video) {
+ (void)ctx;
+ const int rc = sceVideoOutSetFlipRate(video, 0);
+ ps5log("VideoOut recovery: SetFlipRate rc=%#x", rc);
+ return rc;
+}
+static int recover_register_buffers(void *ctx, int video) {
+ struct ps5_backend *b = ctx;
+ /* The registered buffers are sized for the original mode; a re-negotiated display cannot take them. */
+ struct ps5_video_resolution_status status = {0};
+ const int src = sceVideoOutGetResolutionStatus(video, &status);
+ const struct ps5_video_mode mode = ps5_video_mode_from_status(src, &status);
+ if (mode.width != b->mode.width || mode.height != b->mode.height) {
+  ps5log("VideoOut recovery: display mode is now %dx%d, registered buffers are %dx%d",
+   mode.width, mode.height, b->mode.width, b->mode.height);
+  return -1;
+ }
+ struct ps5_video_attr attr = {0};
+ sceVideoOutSetBufferAttribute2(&attr, 0x8000000022000000ULL, 0, b->mode.width, b->mode.height, 0, 0, 0);
+ const int rc = sceVideoOutRegisterBuffers2(video, 0, 0, b->buffers, BUFFER_COUNT, &attr, 0, NULL);
+ ps5log("VideoOut recovery: RegisterBuffers2 rc=%#x %dx%d", rc, b->mode.width, b->mode.height);
+ return rc;
+}
+static const struct ps5_video_ops video_ops = {
+ .foreground = recover_foreground, .probe = recover_probe, .open = recover_open, .close = recover_close,
+ .add_flip_event = recover_add_flip_event, .set_flip_rate = recover_set_flip_rate,
+ .register_buffers = recover_register_buffers, .log = recover_log,
+};
+static int sysevent_get_status(void *ctx, void *status) { (void)ctx; return sceSystemServiceGetStatus(status); }
+static int sysevent_receive(void *ctx, void *event) { (void)ctx; return sceSystemServiceReceiveEvent(event); }
+static const struct ps5_sysevent_api sysevent_sdk = {
+ .get_status = sysevent_get_status, .receive = sysevent_receive, .log = recover_log,
+};
+static void sysevent_thread_init(void) {
+ if (ps5_safety_thread_stack(6)) ps5log("sysevent thread sigaltstack failed errno=%d", errno);
+}
+
+/* The handle can no longer be trusted (a SubmitFlip failed, or revalidation found it dead): stop submitting and let
+ * the recovery timer re-establish it. Idempotent. A failure on a freshly recovered handle counts against it. */
+static void video_failed(struct ps5_backend *b, const char *why, int rc) {
+ ps5_video_recovery_note_failure(&b->recovery);
+ if (!b->video_down) {
+  b->video_down = true;
+  ps5log("VideoOut down: %s rc=%#x handle=%d flips=%llu pending=%d deferred=%d; recovering",
+   why, (unsigned)rc, b->video, (unsigned long long)b->flips, b->pending, b->flip_deferred);
+ }
+ if (b->recover_source) wl_event_source_timer_update(b->recover_source, 1);
+}
+static void video_fatal(struct ps5_backend *b) {
+ static const char failed[] = "STOP VideoOut recovery failed; preserving GPU mappings\n";
+ ps5log("VideoOut recovery failed after %u attempts, handle=%d; exiting", b->recovery.failures, b->video);
+ ps5log_emergency_write(failed, sizeof(failed) - 1);
+ ps5log_flush_wait(250);
+ ps5_process_exit(2);
+}
+/* The new handle is registered: whatever flip was in flight on the old one is lost, so submit the pending one again
+ * (a commit still waiting for its render submits on its own when the render lands); with nothing pending, restart
+ * the idle flips and the frame clock. */
+static void video_recovered(struct ps5_backend *b) {
+ b->video_down = false;
+ atomic_store_explicit(&fl_pending_since_ns, 0, memory_order_relaxed);
+ ps5log("VideoOut recovered: handle=%d pending=%d deferred=%d index=%u", b->video, b->pending, b->flip_deferred,
+  b->pending_index);
+ if (b->input) ps5_input_revalidate(b->input, "videoout-recovered", true);
+ if (b->pending && !b->flip_deferred) {
+  if (VIDEOOUT_SUBMIT(b, b->pending_index, b->flips + 1, b->commit_seq)) return;   /* down again, retry armed */
+  flip_submitted(b, 0);
+  b->pending_since_ns = mono_ns(); b->pending_stall_reported = false;
+ } else if (!b->pending && b->output.enabled) {
+  idle_flip_arm(b);
+  wlr_output_schedule_frame(&b->output);
+ }
+}
+static int video_recover_tick(void *data) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_recover");
+ struct ps5_backend *b = data;
+ if (!b->video_down) return 0;
+ int video = b->video;
+ const enum ps5_video_step step = ps5_video_recover_step(&b->recovery, &video_ops, b, mono_ns() / 1000000ull, &video);
+ b->video = video;
+ if (step == PS5_VIDEO_FATAL) video_fatal(b);
+ if (step == PS5_VIDEO_RETRY) wl_event_source_timer_update(b->recover_source, (int)ps5_video_retry_delay_ms(&b->recovery));
+ else video_recovered(b);
+ return 0;
+}
+/* A system event or a stalled flip asks whether the display is still ours. Healthy: nothing happens. */
+static void video_revalidate(struct ps5_backend *b, const char *why, bool force) {
+ const enum ps5_video_check check = ps5_video_check(&video_ops, b, b->video);
+ ps5log("VideoOut revalidate (%s): %s handle=%d%s", why,
+  check == PS5_VIDEO_ALIVE ? "alive" : check == PS5_VIDEO_NOT_FOREGROUND ? "not-foreground" : "dead", b->video,
+  force ? " forced" : "");
+ if (check == PS5_VIDEO_ALIVE && !force) return;
+ video_failed(b, why, 0);
+}
+static int system_tick(void *data) {
+ PS5_SAFETY_MARK_CALLBACK("videoout_system_tick");
+ struct ps5_backend *b = data;
+ const char *why = NULL;
+ bool force = false;
+ const uint64_t generation = b->sysmon ? ps5_sysevent_monitor_generation(b->sysmon) : 0;
+ if (generation != b->sysevent_seen) {
+  b->sysevent_seen = generation;
+  why = "system-event";
+  if (b->input) ps5_input_revalidate(b->input, "system-event", false);
+ }
+ /* A flip that was submitted but never completes: either the handle died silently or the display is gone. */
+ const uint64_t since = atomic_load_explicit(&fl_pending_since_ns, memory_order_relaxed), now = mono_ns();
+ if (!b->video_down && b->pending && !b->flip_deferred && since && now > since &&
+     now - since >= VIDEO_STALL_PROBE_NS && now >= b->next_stall_probe_ns) {
+  b->next_stall_probe_ns = now + 1000000000ull;
+  if (!why) why = "flip-stall";
+  if (now - since >= VIDEO_STALL_REOPEN_NS && b->stall_reopens < VIDEO_STALL_REOPEN_MAX) {
+   force = true; ++b->stall_reopens;
+  }
+ }
+ if (why && !b->video_down) video_revalidate(b, why, force);
+ wl_event_source_timer_update(b->system_source, SYSTEM_TICK_MS);
+ return 0;
+}
 static int flip_ready(int fd, uint32_t mask, void *data) {
  struct ps5_safety_marker marker = ps5_safety_marker_enter("videoout_flip_ready");
  (void)mask;
@@ -646,6 +815,8 @@ static int flip_ready(int fd, uint32_t mask, void *data) {
  gpud_profile_report(&b->profile_main, profile_now.wall_ns, 0);
 #endif
  b->pending = false;
+ ps5_video_recovery_confirmed(&b->recovery);
+ b->stall_reopens = 0;
  {
   const uint64_t since = atomic_exchange_explicit(&fl_pending_since_ns, 0, memory_order_relaxed);
   const uint64_t event_ns = (uint64_t)msg.when.tv_sec * 1000000000ull + (uint64_t)msg.when.tv_nsec;
@@ -805,13 +976,10 @@ static int render_ready(int fd, uint32_t mask, void *data) {
    b->flip_deferred = false;
    int rc = VIDEOOUT_SUBMIT(b, b->pending_index, b->flips + 1, b->commit_seq);
    if (rc) {
-    static const char failed[] = "STOP VideoOut flip submit failed; preserving GPU mappings\n";
-    ps5log("GPU SubmitFlip rc=%#x", rc);
-    ps5log_emergency_write(failed, sizeof(failed) - 1);
-    ps5log_flush_wait(250);
-    ps5_process_exit(2);
-   }
-   flip_submitted(b, 0);
+    /* The render is done, so its report goes out below; the flip stays pending and VideoOut recovery
+     * (video_failed, armed by the submit) resubmits it on a fresh handle. */
+    ps5log("GPU SubmitFlip rc=%#x; flip held for VideoOut recovery", rc);
+   } else flip_submitted(b, 0);
   }
   if (done.commit_seq == b->done_seq) b->done_outstanding = false;
   if (!done.ok) {
@@ -865,6 +1033,11 @@ static bool backend_start(struct wlr_backend *base) {
  struct ps5_backend *b = wl_container_of(base, b, base);
  if (pthread_create(&b->thread, NULL, flip_thread, b)) return false;
  b->thread_started = true;
+ /* Receive and log every SystemService event (a SceShellUI restart included) and revalidate on it. */
+ b->sysmon = ps5_sysevent_monitor_start(&sysevent_sdk, NULL, SYSEVENT_POLL_MS, sysevent_thread_init);
+ if (!b->sysmon) ps5log("sysevent monitor thread failed: system events are not received");
+ b->sysevent_seen = b->sysmon ? ps5_sysevent_monitor_generation(b->sysmon) : 0;
+ wl_event_source_timer_update(b->system_source, SYSTEM_TICK_MS);
 #if PS5WL_VIDEOOUT_ONLY
  b->output.enabled = true;
  for (int y = 0; y < b->mode.height; ++y) for (int x = 0; x < b->mode.width; ++x) {
@@ -947,6 +1120,9 @@ static void backend_destroy(struct wlr_backend *base) {
  PS5_SAFETY_MARK_CALLBACK("videoout_backend_destroy");
  struct ps5_backend *b = wl_container_of(base, b, base);
  atomic_store(&b->stopping, true);
+ ps5_sysevent_monitor_stop(b->sysmon); b->sysmon = NULL;
+ if (b->system_source) wl_event_source_remove(b->system_source);
+ if (b->recover_source) wl_event_source_remove(b->recover_source);
 #if PS5WL_POWER
  if (b->power_source) wl_event_source_remove(b->power_source);
 #endif
@@ -1068,6 +1244,12 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  b->idle_flip_source = wl_event_loop_add_timer(b->loop, idle_flip, b);
  if (!b->idle_flip_source) {
   ps5log("idle flip timer initialization failed errno=%d", errno);
+  goto fail;
+ }
+ b->recover_source = wl_event_loop_add_timer(b->loop, video_recover_tick, b);
+ b->system_source = wl_event_loop_add_timer(b->loop, system_tick, b);
+ if (!b->recover_source || !b->system_source) {
+  ps5log("VideoOut recovery timer initialization failed errno=%d", errno);
   goto fail;
  }
  int64_t pool = sceKernelGetDirectMemorySize(), available_start = -1;

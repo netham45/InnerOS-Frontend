@@ -160,6 +160,41 @@ the bounded waiter, unmaps/releases memory and deletes the equeue. Registration
 ownership follows SDL_ps5video.c@ee4c47d's close-only contract; explicit
 unregister of the currently displayed buffers is not required.
 These are best-effort userspace safeguards, not recovery from a kernel deadlock.
+
+## System events and VideoOut recovery (`sysevent.{h,c}`, `video_recover.{h,c}`)
+
+When a guest's GPU work hangs, Sony's LncService kills SceShellUI about a second after it misses its heartbeat and
+restarts it, while this foreground BigApp keeps running. The backend used to exit on the first failed `SubmitFlip`;
+it now revalidates and re-establishes what the restart may have taken.
+
+* **Events.** A thread (`sysevent.c`, 100 ms) polls `sceSystemServiceGetStatus` then drains `eventNum` events with
+  `sceSystemServiceReceiveEvent`, as the God of War eboot does (`@0x54d019`, `@0x54d084`). Every event is logged raw
+  (`sysevent event i/n type=0x… data=<32 bytes>`) and the status is logged whenever its leading bytes change
+  (`eventNum`, `isSystemUiOverlaid` at +4, `isInBackgroundExecution` at +5), so a log of a restart shows what the
+  console sends. The thread publishes a generation that rises on an event, a UI-flag change or a status failure.
+* **Revalidation** (`system_tick`, 250 ms, dispatch thread). A new generation, or a submitted flip with no completion
+  for 1.5 s, runs `ps5_video_check`: the foreground BigApp is still us, and `sceVideoOutGetFlipStatus` answers on the
+  handle. A healthy display is left alone. A flip still pending after 3 s is re-opened even when the probe passes
+  (at most 3 times without a completed flip in between).
+* **Recovery** (`video_recover_tick`). A failed `SubmitFlip`, or a dead handle, sets `video_down`: no flip is submitted,
+  a commit that finishes rendering keeps its flip pending, and recovery closes the old handle, opens a new one,
+  re-attaches the existing equeue (`AddFlipEvent`), sets the flip rate and re-registers the existing buffers. The
+  direct memory, the buffers and the equeue outlive the handle, so the flip thread never restarts. The pending flip is
+  resubmitted on the new handle; with nothing pending the idle flips and frame clock restart. If another BigApp owns
+  the foreground, or ownership cannot be read, recovery waits (it is not a failure; an unreadable ownership is waited
+  out for 30 s, then attempted). A changed display mode cannot reuse the registered buffers and fails the attempt. The
+  process exits through `ps5_process_exit` only after 5 consecutive failed attempts, counting a recovered handle that
+  fails its first submit; a completed flip clears the streak.
+* **Input.** The revalidation requests `ps5_input_revalidate`: the foreground profile is re-read at once (it was read
+  at start only), discovery runs off its 5 s cadence, and after a recovery or a profile change the keyboard and mouse
+  handles are reopened. A pad handle is not closed (that is a guest-visible unplug); one that fails a read closes and
+  reopens itself, and a keyboard or mouse handle failing 250 consecutive reads does the same.
+* **Audio** keeps its own retry (`audio/module-ps5-sink.c`: a failed `sceAudioOutOutput` closes the port and reopens
+  it once a second).
+
+Host tests: `sysevent-test` (scripted status/events, cap, failures, polling thread), `video-recover-test` (the policy
+against a mock SDK), and `input-path-host.sh` (`test_input_revalidate`). What a restart really sends is unknown until
+the first log; the receiver exists to find out.
 Owned foreground applications terminate through shipping SDL's
 `sceSystemServiceLoadExec("exit", NULL)`, not raw `_exit`: PS5_RetroArch's native
 entry point documents raw kernel exit raising SIGSYS. SIGSYS is also contained

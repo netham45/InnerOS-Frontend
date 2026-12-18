@@ -13,6 +13,9 @@ struct ps5_video_buffer { void *data; uint64_t reserved[3]; };
 struct ps5_video_resolution_status;
 struct ps5_video_attr { uint8_t reserved[80]; };
 int sceSystemServiceHideSplashScreen(void);
+/* Buffers are not SDK-typed here: layouts are in sysevent.h. */
+int sceSystemServiceGetStatus(void *status);
+int sceSystemServiceReceiveEvent(void *event);
 /* Payload Manager v0.5.2 src/process_mgr.c; natural SDK alignment. */
 struct ps5_app_info {
  uint32_t app_id; uint64_t unknown1; char title_id[14]; char unknown2[0x3c];
@@ -123,6 +126,9 @@ struct ps5_input *ps5_input_create(struct wlr_backend *, struct wl_display *);
 void ps5_input_start(struct ps5_input *);
 void ps5_input_dispatch_pending(struct ps5_input *);
 void ps5_input_destroy(struct ps5_input *);
+/* The system state may have changed under us (system event, display re-established): re-resolve the foreground
+ * profile and re-discover devices now, off the normal 5 s cadence. hard: also reopen the keyboard and mouse. Any thread. */
+void ps5_input_revalidate(struct ps5_input *, const char *reason, bool hard);
 struct ps5_capture;
 struct ps5_capture *ps5_capture_create(struct wl_event_loop *, unsigned, unsigned,
  uint32_t (*)(void *, unsigned, unsigned), void *);

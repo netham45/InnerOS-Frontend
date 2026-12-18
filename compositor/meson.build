@@ -78,6 +78,7 @@ if meson.is_cross_build()
   sources += [zc_server_header, zc_protocol_code]
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
     'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c',
+    'src/backend/ps5/sysevent.c', 'src/backend/ps5/video_recover.c',
     'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c', 'src/backend/ps5/hcpu.c',
     '../common/ps5log/ps5log.c', 'src/fe_beacon.c'] + pdisp_sources + pf_sources
@@ -363,6 +364,12 @@ if not meson.is_cross_build()
   test('kernel-copy-sync', kernel_copy_test)
   safety_phase_test = executable('safety-phase-test', 'tests/safety-phase.c')
   test('safety-session-phase', safety_phase_test)
+  sysevent_test = executable('sysevent-test', ['tests/sysevent.c', 'src/backend/ps5/sysevent.c'],
+    include_directories: include_directories('src/backend/ps5'), dependencies: [dependency('threads')])
+  test('ps5-sysevent', sysevent_test, timeout: 60)
+  video_recover_test = executable('video-recover-test', ['tests/video-recover.c', 'src/backend/ps5/video_recover.c'],
+    include_directories: include_directories('src/backend/ps5'))
+  test('ps5-video-recover', video_recover_test)
   g17_replay = executable('session-g17-replay',
     ['tests/session-g17-replay.c', 'src/session.c', 'src/session_start_async.c'],
     dependencies: [wlroots, wayland_server, dependency('threads')])

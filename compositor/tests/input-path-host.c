@@ -52,14 +52,16 @@ int sceKeyboardOpen(int user, int b, int c, void *d) {
 	keyboard_opens++; keyboard_user = user;
 	return user == keyboard_fail_user ? -1 : 3;
 }
-int sceKeyboardClose(int h) { (void)h; return 0; }
-int sceKeyboardReadState(int h, void *s) { (void)h; memset(s, 0, 96); return 0; }
+static unsigned keyboard_closes, mouse_closes;
+static int keyboard_read_rc, mouse_read_rc;     /* nonzero / negative: the SDK read fails */
+int sceKeyboardClose(int h) { (void)h; keyboard_closes++; return 0; }
+int sceKeyboardReadState(int h, void *s) { (void)h; if (keyboard_read_rc) return keyboard_read_rc; memset(s, 0, 96); return 0; }
 int sceMouseInit(void) { return 0; }
 int sceMouseOpen(int user, int b, int c, void *d) {
 	(void)b; (void)c; (void)d;
 	mouse_opens++; mouse_user = user; return 4;
 }
-int sceMouseClose(int h) { (void)h; return 0; }
+int sceMouseClose(int h) { (void)h; mouse_closes++; return 0; }
 int scePadInit(void) { return 0; }
 static bool pad_open[10];
 static unsigned lights[10], vibration_modes[10];
@@ -98,6 +100,7 @@ static struct step *cur(void) { return script_pos ? &script[script_pos - 1] : NU
 
 int sceMouseRead(int h, void *records, int max) {
 	(void)h;
+	if (mouse_read_rc) return mouse_read_rc;
 	struct step *s = &script[script_pos];
 	if (script_pos >= script_len) { done = true; return 0; }
 	script_pos++;
@@ -278,11 +281,71 @@ static void test_input_user(struct wlr_backend *backend) {
 	puts("input user: sole login fallback, multiple login deferral, foreground recovery, fallback logout retry");
 }
 
+/* The system UI went away and came back: the profile, keyboard and mouse are re-established without a restart. */
+static void dispatch_until(struct wl_event_loop *loop, bool (*done_)(void), unsigned max) {
+	for (unsigned i = 0; i < max && !done_(); i++) assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(done_());
+}
+static unsigned want_keyboard_closes, want_keyboard_opens, want_mouse_closes, want_mouse_opens;
+static bool keyboard_cycled(void) { return keyboard_closes >= want_keyboard_closes && keyboard_opens >= want_keyboard_opens; }
+static bool mouse_cycled(void) { return mouse_closes >= want_mouse_closes && mouse_opens >= want_mouse_opens; }
+
+static void test_input_revalidate(struct wlr_backend *backend) {
+	struct wl_event_loop *loop = wl_display_get_event_loop(display);
+	foreground_user = 1;
+	struct ps5_input *in = ps5_input_create(backend, display);
+	assert(in);
+	ps5_input_start(in);
+	assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(keyboard_user == 1 && mouse_user == 1);
+	unsigned ko = keyboard_opens, mo = mouse_opens, kc = keyboard_closes, mc = mouse_closes, q = foreground_queries;
+
+	/* Same profile, soft request: the foreground profile is re-read, healthy handles are left alone. */
+	ps5_input_revalidate(in, "test", false);
+	assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(foreground_queries == q + 1);
+	assert(keyboard_opens == ko && mouse_opens == mo && keyboard_closes == kc && mouse_closes == mc);
+
+	/* A different profile is in the foreground: keyboard and mouse follow it. */
+	foreground_user = 5;
+	ps5_input_revalidate(in, "test", false);
+	assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(keyboard_closes == kc + 1 && mouse_closes == mc + 1);
+	assert(keyboard_opens == ko + 1 && mouse_opens == mo + 1 && keyboard_user == 5 && mouse_user == 5);
+
+	/* Hard request (display re-established): handles are reopened under the same profile. */
+	ko = keyboard_opens; mo = mouse_opens; kc = keyboard_closes; mc = mouse_closes;
+	ps5_input_revalidate(in, "test", true);
+	assert(wl_event_loop_dispatch(loop, 20) == 0);
+	assert(keyboard_closes == kc + 1 && mouse_closes == mc + 1 && keyboard_opens == ko + 1 && mouse_opens == mo + 1);
+	assert(keyboard_user == 5 && mouse_user == 5);
+
+	/* A handle that only ever fails is closed and reopened on its own. */
+	ko = keyboard_opens; kc = keyboard_closes;
+	keyboard_read_rc = -1;
+	want_keyboard_closes = kc + 1; want_keyboard_opens = ko;
+	dispatch_until(loop, keyboard_cycled, 2000);
+	keyboard_read_rc = 0;
+	want_keyboard_opens = ko + 1;
+	dispatch_until(loop, keyboard_cycled, 2000);
+	mo = mouse_opens; mc = mouse_closes;
+	mouse_read_rc = -1;
+	want_mouse_closes = mc + 1; want_mouse_opens = mo;
+	dispatch_until(loop, mouse_cycled, 2000);
+	mouse_read_rc = 0;
+	want_mouse_opens = mo + 1;
+	dispatch_until(loop, mouse_cycled, 2000);
+	ps5_input_destroy(in);
+	foreground_user = 1;
+	puts("input revalidate: profile re-read, follows a new foreground profile, hard reopen, dead handles reopen themselves");
+}
+
 int main(void) {
 	display = wl_display_create();
 	struct wlr_backend backend; memset(&backend, 0, sizeof(backend));
 	wl_signal_init(&backend.events.new_input); wl_signal_init(&backend.events.destroy);
 	test_input_user(&backend);
+	test_input_revalidate(&backend);
 	wl_signal_add(&backend.events.new_input, &l_new_input);
 	static const struct ps5_input_hooks hooks = {.quit_request = h_quit, .guest_ready = h_guest_ready,
 		.guest_running = h_guest_running, .guest_pad_present = h_guest_present,
