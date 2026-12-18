@@ -1,0 +1,58 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: context teardown ends the ring monitor thread before it frees the rings and destroys ring_mutex; device teardown destroys object_mutex after the objects that lock it
+
+vkr_context_destroy freed every ring and destroyed ctx->ring_mutex, and only then stopped the ring monitor thread. That thread walks ctx->rings
+under ring_mutex every report period (it sets the alive bit of each monitored ring), and the Venus guest monitors its main ring in every context.
+So a monitor that woke during the teardown locked a destroyed mutex and then read, and set status bits through, rings that had just been freed.
+Under libthr a pthread_mutex_t is a pointer to a separate allocation that pthread_mutex_destroy frees, so a lock that was already inside the
+mutex when it was destroyed works on freed memory; the umtx kernel code sets UMUTEX_CONTESTED (bit 31 of the owner word) in whatever word it finds
+there when a lock finds it nonzero. The monitor is stopped first now, while ring_mutex and the rings are alive.
+
+vkr_device_destroy destroyed dev->object_mutex and then destroyed the device's objects, each of which removes itself under that mutex
+(vkr_device_remove_object): every removal locked a destroyed mutex. The mutex is destroyed after the objects.
+
+---
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -752,6 +752,12 @@
+    /* TODO Move the entire teardown process to a separate thread so that the main thread
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+     */
++   /* The monitor thread walks ctx->rings under ring_mutex: it ends before a ring is
++    * freed and before ring_mutex is destroyed (a destroyed pthread mutex is freed
++    * memory under libthr, and a ring it still reached is a freed ring). */
++   if (ctx->ring_monitor.started)
++      vkr_context_ring_monitor_fini(ctx);
++
+    list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head) {
+       vkr_ring_stop(ring);
+       vkr_ring_destroy(ring);
+@@ -762,9 +768,6 @@
+ 
+    vkr_context_wait_ring_fini(ctx);
+ 
+-   if (ctx->ring_monitor.started)
+-      vkr_context_ring_monitor_fini(ctx);
+-
+    if (ctx->instance) {
+       vkr_log("destroying context %d (%s) with a valid instance", ctx->ctx_id,
+               vkr_context_get_name(ctx));
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -376,13 +376,14 @@
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
+ 
+-   mtx_destroy(&dev->object_mutex);
+-
++   /* vkr_device_object_destroy removes each object under object_mutex. */
+    if (!list_is_empty(&dev->objects)) {
+       list_for_each_entry_safe (struct vkr_object, obj, &dev->objects, track_head)
+          vkr_device_object_destroy(ctx, dev, obj);
+    }
+ 
++   mtx_destroy(&dev->object_mutex);
++
+    list_for_each_entry_safe (struct vkr_queue, queue, &dev->queues, base.track_head)
+       vkr_queue_destroy(ctx, queue);
+ 
