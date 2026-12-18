@@ -49,7 +49,7 @@
 		"if ((group == \"pq\" || group == \"stages\") && line != \"\") { emit(); line=\"\" } " \
 		"if (NF > 1) chunk($1 \"=\" $2); " \
 		"for (i=3; i<=NF; i++) chunk($i); next } " \
-	"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemFree:|MemAvailable:|Cached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|AnonHugePages:|ShmemHugePages:|Slab:|SUnreclaim:|KernelStack:|PageTables:|Shmem:|Dirty:|Writeback:)$/) " \
+	"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemTotal:|MemFree:|MemAvailable:|Buffers:|Cached:|SwapCached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|Mapped:|AnonHugePages:|ShmemHugePages:|Slab:|SReclaimable:|SUnreclaim:|KernelStack:|PageTables:|Percpu:|VmallocUsed:|Unevictable:|SwapTotal:|SwapFree:|Shmem:|Dirty:|Writeback:)$/) " \
 		"{ sub(/:$/, \"\", $1); chunk($1 \"=\" $2 \"k\") } next } " \
 	"FILENAME ~ /vmstat$/ { if ($1 ~ /^(pgscan_|pgsteal_|allocstall_|workingset_refault|thp_|pswp(in|out)$|nr_(dirty|writeback|file_pages|shmem|free_pages|dirty_threshold|dirty_background_threshold|written|dirtied)$)/ || " \
 		"$1 == \"pgfault\" || $1 == \"pgmajfault\" || $1 == \"oom_kill\" || " \
@@ -160,6 +160,35 @@
 	"\"$p\" \"$name\" \"$ll\" \"$lv\" \"$sw\" \"$kms\" \"$lvp\" \"$hardware\" \"$software\"; " \
 	"done; printf 'guest-soft-render summary scanned=%s mapped_only=%s offenders=%s awk_rc=%s\\n' " \
 	"\"$scan\" \"$mapped\" \"$offenders\" \"$rc\"; }"
+
+/* ---- the per-process memory scan ----
+ * Every 20 s, one read-only process: /proc/<pid>/status of every process (a path list built with each operand tested readable; the awk reads the files itself with
+ * getline, so a process that exits mid-scan costs one skipped file). Kernel threads have no VmRSS and are skipped. Prints the guest-wide totals (RSS split into
+ * anon / file / shmem, plus swapped-out anon+shmem), the eight processes with the most anon+swap, and the six process names (Wine renames its processes after the
+ * exe) with the most anon+swap summed, so "what the guest's memory went to" is answered by name and by pid at the moment MemAvailable collapses. */
+#define GS_PROCMEM_SH \
+	"list() { for f in " GS_PROC "/[0-9]*/status; do [ -r \"$f\" ] && printf '%s\\n' \"$f\"; done; }; " \
+	"list | " GS_BIN "/awk '" \
+	"{ f=$0; n=split(f, seg, \"/\"); p=seg[n-1]; nm=\"\"; rss=0; an=0; fl=0; sh=0; sw=0; " \
+		"while ((getline l < f) > 0) { " \
+			"if (l ~ /^Name:/) { nm=l; sub(/^Name:[[:space:]]*/, \"\", nm); gsub(/[[:space:]]/, \"_\", nm) } " \
+			"else if (l ~ /^VmRSS:/) { split(l, v, /[[:space:]]+/); rss=v[2]+0 } " \
+			"else if (l ~ /^RssAnon:/) { split(l, v, /[[:space:]]+/); an=v[2]+0 } " \
+			"else if (l ~ /^RssFile:/) { split(l, v, /[[:space:]]+/); fl=v[2]+0 } " \
+			"else if (l ~ /^RssShmem:/) { split(l, v, /[[:space:]]+/); sh=v[2]+0 } " \
+			"else if (l ~ /^VmSwap:/) { split(l, v, /[[:space:]]+/); sw=v[2]+0 } } " \
+		"close(f); if (rss + sw == 0) next; if (nm == \"\") nm=\"?\"; " \
+		"procs++; Trss+=rss; Tan+=an; Tfl+=fl; Tsh+=sh; Tsw+=sw; ga[nm]+=an; gs[nm]+=sw; gh[nm]+=sh; gn[nm]++; k=an+sw; " \
+		"for (i=1; i<=8; i++) if (k > pk[i]) { " \
+			"for (j=8; j>i; j--) { pk[j]=pk[j-1]; pp[j]=pp[j-1]; pl[j]=pl[j-1] } " \
+			"pk[i]=k; pp[i]=p; pl[i]=an \" \" sh \" \" fl \" \" sw \" \" nm; break } } " \
+	"END { printf \"guest-procmem total procs=%d rss=%dk anon=%dk file=%dk shmem=%dk swap=%dk\\n\", procs, Trss, Tan, Tfl, Tsh, Tsw; " \
+		"for (i=1; i<=8 && pk[i] > 0; i++) { split(pl[i], q, \" \"); " \
+			"printf \"guest-procmem proc pid=%s comm=%s anon=%dk shmem=%dk file=%dk swap=%dk\\n\", pp[i], q[5], q[1], q[2], q[3], q[4] } " \
+		"for (g in gn) { k=ga[g]+gs[g]; for (i=1; i<=6; i++) if (k > gk[i]) { " \
+			"for (j=6; j>i; j--) { gk[j]=gk[j-1]; gname[j]=gname[j-1] } gk[i]=k; gname[i]=g; break } } " \
+		"for (i=1; i<=6 && gk[i] > 0; i++) { g=gname[i]; " \
+			"printf \"guest-procmem group comm=%s n=%d anon=%dk shmem=%dk swap=%dk\\n\", g, gn[g], ga[g], gh[g], gs[g] } }'"
 
 /* ---- the deep snapshot, stage G (metrics plan section 4) ----
  * One process, at most 300 lines of at most 240 bytes, written to /dev/kmsg as `<6>ps5: deep id=N ...` (level 6 reaches the core's text ring, which drains

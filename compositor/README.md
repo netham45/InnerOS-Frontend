@@ -1087,6 +1087,13 @@ The periodic guest sampler (`guest-sample /proc/...` every ten seconds) reads `/
 and the dirty counters and thresholds. The guest scripts live in `src/guest_sampler.h`; `tests/guest-sampler.sh` runs each of them with mawk
 and busybox awk against a synthetic `/proc` and `/sys` (`meson test guest-sampler`).
 
+Per-process guest memory (`guest-procmem`, every 20 seconds, one read-only process, `GS_PROCMEM_SH`): `guest-procmem total procs=N rss=... anon=... file=... shmem=...
+swap=...` (kB, summed over every process with a `VmRSS` or `VmSwap`), `guest-procmem proc pid=... comm=... anon=... shmem=... file=... swap=...` for the eight
+processes holding the most anonymous memory plus swap, and `guest-procmem group comm=... n=... anon=... shmem=... swap=...` for the six process names doing so summed
+(Wine renames its processes after the exe). The periodic sampler's meminfo line also carries `MemTotal`, `Buffers`, `Mapped`, `SReclaimable`, `Percpu`,
+`VmallocUsed`, `Unevictable`, `SwapTotal`, `SwapFree`, `SwapCached`, so kernel memory outside slab and page tables is visible. Before this scan the deep census's `top pid=`
+lines were the only per-process memory the logs carried, and the line budget cut them from every census after the first.
+
 Deep snapshot (metrics plan section 4). A trigger (T1 above; T2 the main-loop heartbeat stalled, from the watchdog; T3 the core's own
 `ps5: trail a: ... deep=<id>/<mask>` dump; T4 memory PSI full avg10 >= 1, an allocstall delta >= 20 per sample or MemFree < 32 MiB with direct
 reclaim rising; T5 io PSI some avg10 >= 10; T6 `procs_blocked >= 8` in two samples; T7 the journal markers `main thread was hanging`,

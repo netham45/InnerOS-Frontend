@@ -304,6 +304,30 @@ run_for_awk() {
 	has "soft-render: a vanished file is skipped by the awk itself" "$O/soft2.out" "awk_rc=0"
 	has "soft-render: scan still finds the offender" "$O/soft2.out" "guest-soft-render pid=610"
 
+	# ---- the per-process memory scan ----
+	pm() { mkdir -p "$P/$1"; printf 'Name:\t%s\nVmRSS:\t%s kB\nRssAnon:\t%s kB\nRssFile:\t%s kB\nRssShmem:\t%s kB\nVmSwap:\t%s kB\n' "$2" "$3" "$4" "$5" "$6" "$7" > "$P/$1/status"; }
+	pm 700 bl4 2000000 1500000 100000 400000 3000000
+	pm 701 bl4 600000 500000 100000 0 100000
+	pm 702 steamwebhelper 900000 800000 50000 50000 50000
+	mkdir -p $P/703; printf 'Name:\tkworker/0:1\nState:\tI (idle)\n' > $P/703/status      # a kernel thread has no Vm lines: not counted
+	pm 704 "Proton wine" 100 80 10 10 0
+	pm 705 idle 0 0 0 0 7000                                                          # everything swapped out: still counted
+	mkdir -p $P/706; ln -sf /nonexistent/status $P/706/status                         # gone by the time it would be read
+	"$T/dump" procmem > "$O/procmem.sh"
+	"$SH" "$O/procmem.sh" > "$O/procmem.out" 2> "$O/procmem.err"
+	has "procmem: guest-wide totals" "$O/procmem.out" "guest-procmem total procs=5 rss=3500100k anon=2800080k file=250010k shmem=450010k swap=3157000k"
+	has "procmem: the process with the most anon+swap first" "$O/procmem.out" "guest-procmem proc pid=700 comm=bl4 anon=1500000k shmem=400000k file=100000k swap=3000000k"
+	has "procmem: ranked by anon+swap, not by rss" "$O/procmem.out" "guest-procmem proc pid=702 comm=steamwebhelper anon=800000k shmem=50000k file=50000k swap=50000k"
+	has "procmem: a fully swapped process is listed" "$O/procmem.out" "guest-procmem proc pid=705 comm=idle anon=0k shmem=0k file=0k swap=7000k"
+	has "procmem: a name with a space is one word" "$O/procmem.out" "comm=Proton_wine"
+	hasnt "procmem: kernel thread not listed" "$O/procmem.out" "pid=703"
+	has "procmem: same-name processes summed" "$O/procmem.out" "guest-procmem group comm=bl4 n=2 anon=2000000k shmem=400000k swap=3100000k"
+	longest=$(awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }' "$O/procmem.out")
+	[ "$longest" -le 200 ] && ok "procmem: longest line $longest bytes" || bad "procmem: line of $longest bytes"
+	sed 's/\[ -r \\"\$f\\" \] && //; s/\[ -r "\$f" \] && //' "$O/procmem.sh" > "$O/procmem-noguard.sh"
+	"$SH" "$O/procmem-noguard.sh" > "$O/procmem2.out" 2> "$O/procmem2.err"
+	has "procmem: a vanished status file is skipped by the awk itself" "$O/procmem2.out" "guest-procmem total procs=5"
+
 	# ---- stage G of the deep snapshot ----
 	: > "$K"
 	"$T/dump" deep > "$O/deep.sh"
