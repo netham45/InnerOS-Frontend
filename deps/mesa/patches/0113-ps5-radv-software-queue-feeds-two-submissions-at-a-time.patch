@@ -1,0 +1,360 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: vkQueueSubmit puts a submission into a software queue and returns; a feeder thread hands AGC at most two at a time, as amdgpu's drm_sched hands a ring (amdgpu_sched_hw_submission = 2)
+
+The winsys let up to RADV_PS5_MAX_IN_FLIGHT (4096) submissions wait on the one physical queue, bounded only by the words (RADV_PS5_BACKLOG_MAX_DW, 768 Kwords), which many small
+submissions do not reach: hang captures show 10 to 29 in flight (gpuq infl=, Warframe 10, earlier runs 29) with the oldest stuck. Everything that shares the graphics ring (the
+compositor's and the desktop's work, other processes) waits behind all of them, and the CP stays busy with ours that much longer.
+
+amdgpu hands a ring at most amdgpu_sched_hw_submission jobs (module parameter, default 2, minimum 2) through drm_sched and runs the next only when the oldest has signalled its
+fence; a shipped title keeps about two frames in flight (it waits for the previous frame's label after every sceAgcSuspendPoint). drm_sched never blocks the submitter: a job
+goes into the software queue of its entity and the scheduler thread feeds the ring, so a GPU-side wait on something the host does after submitting (an event set after
+vkQueueSubmit returns) cannot deadlock the submitter. Blocking the submitter at the limit (the first form of this patch) could.
+
+radv_ps5_cs_submit now fills the submission's slot (the offsets of its parts, its ticket in the AGC order, its stall record) and publishes it (radv_ps5_feeder_publish, under
+submit_lock, in sequence order) and returns; one feeder thread makes the AGC calls (radv_ps5_issue_parts: the parts with a suspend point between them) in sequence order, through
+the rule in radv_ps5_suspend.h (radv_ps5_feed_decide): while RADV_PS5_HW_SUBMISSION_LIMIT (2) handed-over submissions are incomplete, or the words behind the last suspend point
+would pass RADV_PS5_BACKLOG_MAX_DW, it asks for the suspend point of what it handed over (radv_ps5_kick_urgent_hint: a title makes it right after its submit, and the oldest may be
+waiting for the kick thread's timed one) and waits for the oldest. The word backlog wait moves from radv_ps5_queue_claim into the feeder; the gpuq backlog= counters count the
+feeder's waits. A submission that signals an exported sync-fd gets its suspend point when it has been handed over. An AGC refusal marks the queue lost (as a lost queue is
+reported to later submitters) and the published submissions behind it are dropped, their tickets still taken in turn.
+
+What still blocks a submitter: a claim waits when RADV_PS5_MAX_IN_FLIGHT submissions are unfinished or the ring range it needs is still held by an unfinished one (16 MiB of
+unfinished words), a tessellation factor ring change waits for the queue to drain (it did), and a clock read (vkGetCalibratedTimestamps) takes its turn in the AGC order behind
+the published submissions.
+
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h
+@@ -141,6 +141,73 @@
+    return in_flight_count != 0 && in_flight_words + count > cap;
+ }
+ 
++/* The software queue and the hardware queue. amdgpu's scheduler (drm_sched) never blocks the submitter: a job goes into the software
++ * queue of its entity and the scheduler hands the ring at most amdgpu_sched_hw_submission jobs (module parameter, default 2, minimum 2),
++ * the next one when the oldest has signalled its fence. So whatever else uses the ring waits behind at most two jobs, and a job that
++ * waits for something the host does after submitting (an event set after vkQueueSubmit returns) cannot deadlock the submitter. A shipped
++ * title keeps about two frames in flight the same way (it waits for the previous frame's label after every suspend point).
++ *
++ * radv_ps5_cs_submit publishes a submission (its words are final, its sequence number taken) and returns; the feeder thread of
++ * radv_ps5_cs.c hands the published submissions to AGC in sequence order through this state, in the sense of the rule above. The words
++ * of the submissions it has handed to AGC and that have not completed are counted for RADV_PS5_BACKLOG_MAX_DW. */
++#define RADV_PS5_HW_SUBMISSION_LIMIT 2u
++
++struct radv_ps5_feed {
++   uint64_t next;                                /* the next sequence number to hand to AGC (the first is 1) */
++   uint64_t seq[RADV_PS5_HW_SUBMISSION_LIMIT];   /* handed to AGC, not yet seen complete, oldest first */
++   uint32_t words[RADV_PS5_HW_SUBMISSION_LIMIT];
++   unsigned first, count;
++   uint64_t sum_words;
++};
++
++static inline void
++radv_ps5_feed_init(struct radv_ps5_feed *feed)
++{
++   *feed = (struct radv_ps5_feed){.next = 1};
++}
++
++enum radv_ps5_feed_step {
++   RADV_PS5_FEED_ISSUE, /* hand submission feed->next to AGC now */
++   RADV_PS5_FEED_WAIT,  /* first wait for *wait_seq to complete (and ask for its suspend point), then decide again */
++};
++
++/* What to do with submission feed->next (words long) given the newest completed sequence number: forget what has completed, then wait
++ * for the oldest handed over while RADV_PS5_HW_SUBMISSION_LIMIT are in flight or while the words behind the last suspend point would
++ * exceed the backlog cap (never when nothing is in flight). */
++static inline enum radv_ps5_feed_step
++radv_ps5_feed_decide(struct radv_ps5_feed *feed, uint64_t completed, uint32_t words, uint64_t *wait_seq)
++{
++   while (feed->count && feed->seq[feed->first] <= completed) {
++      feed->sum_words -= feed->words[feed->first];
++      feed->first = (feed->first + 1) % RADV_PS5_HW_SUBMISSION_LIMIT;
++      feed->count--;
++   }
++   if (feed->count >= RADV_PS5_HW_SUBMISSION_LIMIT ||
++       radv_ps5_backlog_must_wait(feed->sum_words, words, feed->count, RADV_PS5_BACKLOG_MAX_DW)) {
++      *wait_seq = feed->seq[feed->first];
++      return RADV_PS5_FEED_WAIT;
++   }
++   return RADV_PS5_FEED_ISSUE;
++}
++
++/* Submission feed->next was handed to AGC. */
++static inline void
++radv_ps5_feed_issued(struct radv_ps5_feed *feed, uint32_t words)
++{
++   const unsigned at = (feed->first + feed->count) % RADV_PS5_HW_SUBMISSION_LIMIT;
++   feed->seq[at] = feed->next++;
++   feed->words[at] = words;
++   feed->count++;
++   feed->sum_words += words;
++}
++
++/* Submission feed->next was dropped (the queue is lost): it never runs and is not waited for. */
++static inline void
++radv_ps5_feed_dropped(struct radv_ps5_feed *feed)
++{
++   feed->next++;
++}
++
+ /* What a submission needs of AGC. */
+ struct radv_ps5_agc_ops {
+    /* AGC submission `part` of `parts`, words [start, end) of the submission. Nonzero
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -795,28 +795,6 @@
+       *retry = true;
+       return NULL;
+    }
+-   /* The words waiting behind the last suspend point stay few: the system waits for them when it takes the graphics ring (or suspends
+-    * the process), and gives up on the process when they do not run in time. Wait for the oldest submission, then look again. */
+-   while (radv_ps5_backlog_must_wait(queue->in_flight_words, count, queue->in_flight_count, RADV_PS5_BACKLOG_MAX_DW)) {
+-      const uint64_t oldest = queue->in_flight[queue->in_flight_first].seq;
+-      const uint64_t wait_ns = os_time_get_nano();
+-#if defined(__PROSPERO__) && PS5WL_PF
+-      const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
+-      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
+-      if (pf.t0)
+-         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, oldest, 3);
+-#else
+-      const bool done = radv_ps5_queue_wait_unlocked(queue, oldest);
+-#endif
+-      const uint64_t waited_us = (os_time_get_nano() - wait_ns) / 1000;
+-      ps5m_add(&ps5m_gq.backlog_waits, 1);
+-      ps5m_add(&ps5m_gq.backlog_us_sum, waited_us);
+-      ps5m_max(&ps5m_gq.backlog_us_max, waited_us);
+-      if (!done)
+-         return NULL;
+-      *retry = true;
+-      return NULL;
+-   }
+    struct radv_ps5_in_flight *const claim =
+       &queue->in_flight[(queue->in_flight_first + queue->in_flight_count) % RADV_PS5_MAX_IN_FLIGHT];
+    *claim = (struct radv_ps5_in_flight){.seq = seq, .words = count, .dedicated = {.physical = -1}};
+@@ -1100,6 +1078,123 @@
+    .suspend_point = radv_ps5_issue_suspend_point,
+ };
+ 
++/* A published submission: what its AGC calls need, in the slot of its sequence number. At most RADV_PS5_MAX_IN_FLIGHT submissions are
++ * unfinished (a claim waits otherwise) and a submission is handed to AGC before it finishes, so a slot is free again when its next
++ * sequence number is claimed. Written under submit_lock before the submission is published, read by the feeder after. */
++struct radv_ps5_job {
++   struct radv_ps5_issue issue;
++   uint64_t ticket;
++   uint32_t count;
++   unsigned parts;
++   bool urgent;         /* its suspend point is made at once (it signals an exported sync-fd) */
++   uint32_t *starts;    /* the offsets of the parts: inline_starts, or malloc'ed for more */
++   uint32_t inline_starts[32];
++#if defined(__PROSPERO__) && PS5WL_PF
++   struct radv_ps5_pf_span pf;
++#endif
++};
++static struct radv_ps5_job radv_ps5_jobs[RADV_PS5_MAX_IN_FLIGHT];
++
++/* The software queue's consumer (radv_ps5_suspend.h). One thread hands the published submissions to AGC in sequence order, at most
++ * RADV_PS5_HW_SUBMISSION_LIMIT of them in flight, and waits (after asking for the suspend point of what it has handed over, as a title
++ * makes it right after its submit and before it waits) for the oldest when the hardware queue is full. The submitters never wait for it. */
++static struct {
++   once_flag once;
++   mtx_t lock;
++   cnd_t cond;
++   uint64_t published; /* the newest sequence number in the software queue (lock) */
++   struct radv_ps5_queue *queue;
++} radv_ps5_feeder = {.once = ONCE_FLAG_INIT};
++
++static int
++radv_ps5_feeder_body(void *unused)
++{
++   (void)unused;
++   struct radv_ps5_queue *const queue = radv_ps5_feeder.queue;
++   struct radv_ps5_feed feed;
++   radv_ps5_feed_init(&feed);
++   for (;;) {
++      mtx_lock(&radv_ps5_feeder.lock);
++      while (radv_ps5_feeder.published < feed.next)
++         cnd_wait(&radv_ps5_feeder.cond, &radv_ps5_feeder.lock);
++      mtx_unlock(&radv_ps5_feeder.lock);
++      struct radv_ps5_job *const job = &radv_ps5_jobs[feed.next % RADV_PS5_MAX_IN_FLIGHT];
++
++      /* A lost queue runs nothing more: the published submissions are dropped, their tickets still taken in turn. */
++      bool lost = __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE);
++      while (!lost) {
++         uint64_t wait_seq;
++         if (radv_ps5_feed_decide(&feed, radv_ps5_queue_poll(queue), job->count, &wait_seq) == RADV_PS5_FEED_ISSUE)
++            break;
++         radv_ps5_kick_urgent_hint();
++         const uint64_t wait_ns = os_time_get_nano();
++         const bool done = radv_ps5_queue_wait_seq(queue, wait_seq, OS_TIMEOUT_INFINITE);
++         const uint64_t waited_us = (os_time_get_nano() - wait_ns) / 1000;
++         ps5m_add(&ps5m_gq.backlog_waits, 1);
++         ps5m_add(&ps5m_gq.backlog_us_sum, waited_us);
++         ps5m_max(&ps5m_gq.backlog_us_max, waited_us);
++         lost = !done || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE);
++      }
++
++      /* What the loop needs of the slot after the AGC calls is read before them: once the last part is handed over the submission can
++       * complete, and its slot is the next claim's (the calls themselves read the part offsets and the issue record before the last
++       * part goes). */
++      const uint32_t count = job->count;
++      const unsigned parts = job->parts;
++      const bool urgent = job->urgent;
++      const uint64_t ticket = job->ticket;
++      uint32_t *const starts = job->starts;
++      const bool heap_starts = starts != job->inline_starts;
++      radv_ps5_queue_agc_begin(queue, ticket);
++      int submitted = 0;
++      unsigned issued = 0;
++      if (!lost)
++         submitted = radv_ps5_issue_parts(&radv_ps5_issue_ops, &job->issue, starts, parts, count, &issued);
++      radv_ps5_queue_agc_end(queue, ticket);
++      if (!lost && submitted == 0 && urgent)
++         radv_ps5_kick_urgent_hint();
++      if (heap_starts)
++         free(starts);
++      if (!lost && submitted == 0) {
++         radv_ps5_feed_issued(&feed, count);
++         continue;
++      }
++      if (!lost) {
++         fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x part=%u/%u\n", (unsigned)submitted, issued + 1, parts);
++         radv_ps5_queue_mark_lost(queue);
++      }
++      radv_ps5_feed_dropped(&feed);
++   }
++   return 0;
++}
++
++static void
++radv_ps5_feeder_start(void)
++{
++   mtx_init(&radv_ps5_feeder.lock, mtx_plain);
++   cnd_init(&radv_ps5_feeder.cond);
++   thrd_t thread;
++   if (thrd_create(&thread, radv_ps5_feeder_body, NULL) == thrd_success) {
++      thrd_detach(thread);
++   } else {
++      fprintf(stderr, "radv/ps5: the submission feeder could not start\n");
++      radv_ps5_queue_mark_lost(radv_ps5_feeder.queue);
++   }
++}
++
++/* Puts submission seq (its slot filled, its ticket taken) into the software queue. Caller holds submit_lock, which also keeps the
++ * published sequence numbers in order. */
++static void
++radv_ps5_feeder_publish(struct radv_ps5_queue *queue, uint64_t seq)
++{
++   radv_ps5_feeder.queue = queue;
++   call_once(&radv_ps5_feeder.once, radv_ps5_feeder_start);
++   mtx_lock(&radv_ps5_feeder.lock);
++   radv_ps5_feeder.published = seq;
++   cnd_signal(&radv_ps5_feeder.cond);
++   mtx_unlock(&radv_ps5_feeder.lock);
++}
++
+ static VkResult
+ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
+                    const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
+@@ -1143,6 +1238,10 @@
+ #if defined(__PROSPERO__)
+    ps5_prt_zero_scrub();
+ #endif
++   /* A submission that signals a sync-fd already exported (the frame leaves for the compositor) is followed by a suspend point at
++    * once, as a title yields right after its frame's last submission (radv_ps5_suspend.h): the feeder asks for it when it has handed
++    * the submission to AGC. */
++   const bool urgent = radv_ps5_sync_signals_export(signal_count, signals);
+ 
+ retry:
+    simple_mtx_lock(&queue->submit_lock);
+@@ -1392,17 +1491,6 @@
+       ps5m_add(&ps5m_gq.parts_n, parts);
+    }
+    ps5m_add(&ps5m_gq.oversize_n, oversize_units);
+-   /* The scratch array is the next submission's once the lock is dropped: the
+-    * part offsets of an ordinary submission are copied out. A submission of
+-    * more parts than that (a stream of many MiB) keeps the lock through its
+-    * AGC calls, still in the AGC order. */
+-   uint32_t local_starts[32];
+-   const bool keep_lock = parts > ARRAY_SIZE(local_starts);
+-   const uint32_t *part_starts = util_dynarray_begin(starts);
+-   if (!keep_lock) {
+-      memcpy(local_starts, part_starts, parts * sizeof(*local_starts));
+-      part_starts = local_starts;
+-   }
+    radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
+ #if defined(__PROSPERO__) && PS5WL_PF
+    if (pf_gpu) {
+@@ -1413,50 +1501,48 @@
+    }
+    const uint64_t unlocked = pf.t0 ? radv_ps5_pf_now() : 0;
+ #endif
+-   /* The words are final and the sequence number is published: take the place
+-    * in the AGC order (ticket order is sequence order, both are assigned under
+-    * this lock) and leave. The AGC call, which can block for milliseconds, no
+-    * longer holds off the next claim, a bind or a drain. */
+-   const uint64_t ticket = radv_ps5_queue_agc_ticket(queue);
+-   if (!keep_lock)
++   /* The words are final and the sequence number is taken: the submission goes into the software queue and this call returns, as
++    * amdgpu's scheduler takes a job (radv_ps5_suspend.h). The scratch array of part offsets is the next submission's once the lock
++    * is dropped, so they are copied into the submission's slot of the feeder; the ticket (ticket order is sequence order, both are
++    * assigned under this lock) is the submission's place among the other AGC calls (a clock read, a ring change). */
++   struct radv_ps5_job *const job = &radv_ps5_jobs[seq % RADV_PS5_MAX_IN_FLIGHT];
++   job->starts = parts <= ARRAY_SIZE(job->inline_starts) ? job->inline_starts : malloc(parts * sizeof(uint32_t));
++   if (!job->starts) {
++      fprintf(stderr, "radv/ps5: no memory for the %u part offsets of a submission\n", parts);
++      radv_ps5_queue_mark_lost(queue);
+       simple_mtx_unlock(&queue->submit_lock);
+-   /* A submission that signals a sync-fd already exported (the frame leaves for the compositor) is followed by a suspend point at
+-    * once, as a title yields right after its frame's last submission (radv_ps5_suspend.h). */
+-   if (radv_ps5_sync_signals_export(signal_count, signals))
+-      radv_ps5_kick_urgent_hint();
+-   radv_ps5_queue_agc_begin(queue, ticket);
+-   /* The AGC calls, part by part: a suspend point after each part but the last, so the system can suspend the process and take the
+-    * graphics ring between them (radv_ps5_suspend.h); the kick thread makes the one after the last. */
+-   struct radv_ps5_issue issue = {
++      return VK_ERROR_DEVICE_LOST;
++   }
++   memcpy(job->starts, util_dynarray_begin(starts), parts * sizeof(uint32_t));
++   job->parts = parts;
++   job->count = count;
++   job->urgent = urgent;
++   job->ticket = radv_ps5_queue_agc_ticket(queue);
++   job->issue = (struct radv_ps5_issue){
+       .words = words,
+       .seq = seq,
+       .marker = queue->marker,
+ #if defined(__PROSPERO__) && PS5WL_PF
+-      .pf = &pf,
++      .pf = &job->pf,
+       .pf_id = pf_id,
+ #endif
+ #ifdef __PROSPERO__
+       .stall = stall,
+ #endif
+    };
+-   unsigned issued = 0;
+-   const int submitted = radv_ps5_issue_parts(&radv_ps5_issue_ops, &issue, part_starts, parts, count, &issued);
+-   radv_ps5_queue_agc_end(queue, ticket);
+-   if (keep_lock)
+-      simple_mtx_unlock(&queue->submit_lock);
+ #if defined(__PROSPERO__) && PS5WL_PF
++   job->pf = pf;
++#endif
++   radv_ps5_feeder_publish(queue, seq);
++   simple_mtx_unlock(&queue->submit_lock);
++#if defined(__PROSPERO__) && PS5WL_PF
+    if (pf.t0) {
+       radv_ps5_pf_emit(pf, RADV_SUBMIT, pf.t0, unlocked, pf_id, origin.queue,
+                        ((uint64_t)submit->cs_count << 32) | pf_payload);
+-      radv_ps5_pf_emit(pf, RADV_LOCK_HOLD, pf_locked, unlocked, pf_id, origin.queue,
+-                       submitted == 0 ? VK_SUCCESS : (uint32_t)VK_ERROR_DEVICE_LOST);
++      radv_ps5_pf_emit(pf, RADV_LOCK_HOLD, pf_locked, unlocked, pf_id, origin.queue, VK_SUCCESS);
+       radv_ps5_pf_emit(pf, RADV_COPY, copy_start, copy_end, pf_id, parts, pf_payload);
+    }
+ #endif
+-   if (submitted != 0) {
+-      fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x part=%u/%u\n", (unsigned)submitted, issued + 1, parts);
+-      return VK_ERROR_DEVICE_LOST;
+-   }
+    ctx->queue_used[submit->ip_type][submit->queue_index] = true;
+    radv_ps5_sync_signal_seq(signal_count, signals, seq);
+    return VK_SUCCESS;

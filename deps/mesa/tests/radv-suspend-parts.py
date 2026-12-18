@@ -64,6 +64,24 @@ def main():
     platform = (winsys / 'radv_ps5_platform.c').read_text()
     header = (winsys / 'radv_ps5_suspend.h').read_text()
 
+    # patch 0113: the software queue and its feeder thread, run for real. The code from the issue calls to radv_ps5_cs_submit is cut out of
+    # radv_ps5_cs.c and compiled into radv-ps5-feeder.c with the AGC, the GPU and the queue services faked.
+    begin = cs.find('/* What the AGC calls of one submission need (radv_ps5_issue_parts). */')
+    end = cs.find('static VkResult\nradv_ps5_cs_submit(')
+    check(0 <= begin < end, 'radv_ps5_cs.c: the issue calls and the feeder lie before radv_ps5_cs_submit')
+    if 0 <= begin < end:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'radv-ps5-feeder.inc').write_text(cs[begin:end])
+            exe = Path(tmp) / 'radv-ps5-feeder'
+            built = subprocess.run([args.cc, '-O1', '-Wall', '-Werror', '-pthread', '-I', str(winsys), '-I', tmp,
+                                    str(HERE / 'radv-ps5-feeder.c'), '-o', str(exe)], text=True, capture_output=True)
+            check(built.returncode == 0, 'compile radv-ps5-feeder.c:\n' + built.stderr)
+            if built.returncode == 0:
+                ran = subprocess.run([str(exe)], text=True, capture_output=True, timeout=120)
+                sys.stdout.write(ran.stdout)
+                sys.stderr.write(ran.stderr)
+                check(ran.returncode == 0, 'radv-ps5-feeder.c')
+
     # one sceAgcSuspendPoint call, in radv_ps5_suspend_point, under the lock
     check(len(re.findall(r'\bsceAgcSuspendPoint\s*\(\s*\)', platform)) == 1, 'sceAgcSuspendPoint is called once in platform.c')
     sp = function_body(platform, 'radv_ps5_suspend_point')
@@ -103,16 +121,25 @@ def main():
     retire = function_body(cs, 'radv_ps5_queue_retire')
     check(retire is not None and 'queue->in_flight_words -= oldest->words;' in retire, 'retire gives the words back')
     claim = function_body(cs, 'radv_ps5_queue_claim')
-    check(claim is not None and 'radv_ps5_backlog_must_wait(queue->in_flight_words, count, queue->in_flight_count, RADV_PS5_BACKLOG_MAX_DW)' in claim
-          and claim.count('.words = count') == 2, 'claim waits on the backlog and records the words')
+    check(claim is not None and claim.count('.words = count') == 2, 'claim records the words')
 
-    # patch 0113: at most RADV_PS5_HW_SUBMISSION_LIMIT (amdgpu_sched_hw_submission's default, 2) submissions wait on the queue; the blocked
-    # submitter asks for its suspend point at once, in the loop that waits for the oldest
-    loop = re.search(r'while \(radv_ps5_hw_queue_full\(queue->in_flight_count\) \|\|\s*radv_ps5_backlog_must_wait\([^)]*\)\) \{(.*?)\n   \}\n', claim or '', re.S)
-    check(loop is not None and 'radv_ps5_kick_urgent_hint();' in loop.group(1) and 'radv_ps5_queue_wait_unlocked(queue, oldest)' in loop.group(1)
-          and 'queue->in_flight[queue->in_flight_first].seq' in loop.group(1),
-          'claim waits for the oldest submission, after asking for the suspend point, while the hw submission limit is reached')
-    check(re.search(r'#define RADV_PS5_HW_SUBMISSION_LIMIT 2u', header) and 'radv_ps5_hw_queue_full(unsigned in_flight_count)' in header,
+    # patch 0113: vkQueueSubmit never waits for the GPU on the count or the words in flight; it puts the submission into the software
+    # queue (radv_ps5_feeder_publish) and a feeder thread hands at most RADV_PS5_HW_SUBMISSION_LIMIT (amdgpu_sched_hw_submission's
+    # default, 2) submissions to AGC at a time, waiting for the oldest (after asking for its suspend point) otherwise
+    check(claim is not None and 'radv_ps5_backlog_must_wait' not in claim and 'radv_ps5_feed_decide' not in claim
+          and 'radv_ps5_hw_queue_full' not in claim, 'claim does not wait for the hardware queue')
+    submit = function_body(cs, 'radv_ps5_cs_submit')
+    check(submit is not None and 'radv_ps5_issue_parts(' not in submit and 'radv_ps5_queue_agc_begin(' not in submit
+          and 'radv_ps5_queue_agc_end(' not in submit, 'radv_ps5_cs_submit makes no AGC call')
+    check(submit is not None and re.search(r'job->ticket = radv_ps5_queue_agc_ticket\(queue\);.*?radv_ps5_feeder_publish\(queue, seq\);\s*'
+                                           r'simple_mtx_unlock\(&queue->submit_lock\);', submit, re.S),
+          'the submission takes its ticket and is published to the feeder under submit_lock')
+    feeder = function_body(cs, 'radv_ps5_feeder_body')
+    check(feeder is not None and 'radv_ps5_feed_decide(' in feeder and 'radv_ps5_issue_parts(' in feeder
+          and feeder.index('radv_ps5_kick_urgent_hint();') < feeder.index('radv_ps5_queue_wait_seq(queue, wait_seq, OS_TIMEOUT_INFINITE)')
+          and 'radv_ps5_feed_issued(' in feeder and 'radv_ps5_feed_dropped(' in feeder and 'radv_ps5_queue_mark_lost(queue)' in feeder,
+          'the feeder decides by radv_ps5_feed_decide, asks for the suspend point before it waits, and marks the queue lost when AGC refuses')
+    check(re.search(r'#define RADV_PS5_HW_SUBMISSION_LIMIT 2u', header) and 'radv_ps5_feed_decide(' in header,
           'the limit is 2, amdgpu_sched_hw_submission\'s default')
 
     check('RADV_PS5_SUSPEND_PART_DW' in header and 'RADV_PS5_BACKLOG_MAX_DW' in header, 'the constants are in radv_ps5_suspend.h')

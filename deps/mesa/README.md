@@ -398,17 +398,18 @@ What 0087 changes (constants and rule in `radv_ps5_suspend.h`):
   because the kernel has one "suspend point in progress" flag, `0x37f240`/`0x37f280`); the last is followed by the kick thread's as
   before. The call sleeps until the GPU reached the one before it, so a submission never has more than about two parts waiting
   behind its newest suspend point, and the system can take the ring or suspend the process between parts.
-- A claim waits for the oldest submission in flight while more than `RADV_PS5_BACKLOG_MAX_DW` (768 Kwords: two of the heaviest frames) of earlier words would
-  still be waiting (it never waits when nothing is in flight), the same wait a full ring has always forced.
+- A claim used to wait for the oldest submission in flight while more than `RADV_PS5_BACKLOG_MAX_DW` (768 Kwords: two of the heaviest frames) of earlier words would
+  still be waiting; since patch 0113 the feeder thread makes that wait before it hands a submission to AGC (the submitter no longer waits for it).
 - The stall dump says where the submission's AGC calls are (`stall agc parts=n issued=k sp_age_ms= backlog_words=`, and `parts=k/n
   sp_age_ms=` in the rechecks), and the beacon's `gpuq` line gains `sp=n/fail/us_max` (suspend points between parts),
   `parts=split_submissions/parts/oversize_units`, `backlog=waits/us_sum/us_max`. `suspend_ms` of the submissions window now counts
   the suspend points of both callers.
 
 A suspend point blocks its caller until the previous marker is reached; a submission with several parts therefore waits for the
-GPU between its parts (for its own earlier parts) before `vkQueueSubmit` returns. A GPU-side wait on an event the host sets only after
-`vkQueueSubmit` returns would deadlock in that wait, as it already can when the ring is full. A submission of one part, and the
-last part of every submission, are followed by the kick thread's suspend point, which the submitting thread does not wait for.
+GPU between its parts (for its own earlier parts). Until patch 0113 the caller was the thread in `vkQueueSubmit`, and a GPU-side wait on an
+event the host sets only after `vkQueueSubmit` returns deadlocked in that wait; since 0113 the caller is the feeder thread and
+`vkQueueSubmit` returns without waiting (see "PS5 software queue" below). A submission of one part, and the last part of every
+submission, are followed by the kick thread's suspend point, which no thread of the submission waits for.
 
 Console run: the core's `pf core gc` line keeps `susp=` at 0 outside a suspend (it counts tries of one request) and never near 1401;
 no `agc` call longer than 10 s (`agc_ms` of the window, `agc=` `us_max` of `gpuq`, and `fail` 0); `gpuq` shows `parts` growing
@@ -430,7 +431,7 @@ as before) and every part a suspend point follows ends with the same drain and a
 and invalidated, no value written; `RADV_PS5_PART_TAIL_DW`). `cs_split` also defers while a gang stream or CP DMA is live. Host test:
 `deps/mesa/tests/radv-suspend-parts.py`.
 
-## PS5 hardware submission limit (patch 0113)
+## PS5 software queue, two submissions on the hardware queue (patch 0113)
 
 The winsys let up to `RADV_PS5_MAX_IN_FLIGHT` (4096) submissions wait on the one physical queue; the only brake was the word backlog
 (`RADV_PS5_BACKLOG_MAX_DW`, 768 Kwords), which many small submissions never reach, and the hang captures show it: `gpuq infl=` 10 in the
@@ -440,31 +441,56 @@ through `drm_sched` at most `amdgpu_sched_hw_submission` jobs (module parameter,
 oldest's fence has signalled. A shipped title does the same by hand (God of War: one `sceAgcSuspendPoint` per frame right after
 `SubmitDcb`, then a wait for the previous frame's label, about two frames in flight; `docs/PS5_FIRST_CORE_RUN.md` in the core repo).
 
-`radv_ps5_queue_claim` now waits for the oldest submission, with the lock dropped as for a full ring, while `RADV_PS5_HW_SUBMISSION_LIMIT`
-(2, `radv_ps5_suspend.h`) submissions are in flight, in the same loop as the word backlog rule; the `backlog=waits/us_sum/us_max` of the
-`gpuq` line counts both. Before it waits it asks the kick thread for its suspend point at once (`radv_ps5_kick_urgent_hint`): the oldest
-submission may be waiting for the kick thread's timed suspend point (`RADV_PS5_KICK_INTERVAL_NS` after the last one), and a title makes
-its suspend point right after its submit, before the wait. The queue is shared by every device of the process (`device_refs`), so the
-limit is the process's, not each device's. A GPU-side wait on an event the host sets only after `vkQueueSubmit` returns can now deadlock
-with one submission in flight instead of 4096 (the same constraint as a full ring and as amdgpu's scheduler).
+`drm_sched` never blocks the submitter: a job goes into the software queue of its entity and the scheduler thread feeds the ring, so a
+GPU-side wait on something the host does after submitting (an event set after `vkQueueSubmit` returns) cannot deadlock the submitter. The
+first form of this patch blocked the submitter in `radv_ps5_queue_claim` at the limit, where that wait deadlocks with the third
+`vkQueueSubmit`. It is now the same structure as `drm_sched`:
 
-Throughput cost, in the host model of `radv-suspend-parts.c` (one submitting thread, the kick cadence, a GPU that runs submissions in order
-once a suspend point made them visible; 1,000 submissions; makespan against the unbounded queue):
+- `radv_ps5_cs_submit` copies the words into the ring as before, fills the submission's slot (`radv_ps5_jobs[seq % 4096]`: the offsets of
+  its parts, its ticket in the AGC order, its stall record) and publishes it (`radv_ps5_feeder_publish`, under `submit_lock`, so in sequence
+  order), and returns. It makes no AGC call and does not wait for the GPU on the count or the words in flight.
+- One feeder thread (`radv_ps5_feeder_body`) makes the AGC calls in sequence order (`radv_ps5_issue_parts`: the parts, a suspend point
+  between them). The rule is `radv_ps5_feed_decide` in `radv_ps5_suspend.h`: while `RADV_PS5_HW_SUBMISSION_LIMIT` (2) submissions handed
+  over are incomplete, or the words behind the last suspend point would pass `RADV_PS5_BACKLOG_MAX_DW`, it asks the kick thread for the
+  suspend point of what it handed over (`radv_ps5_kick_urgent_hint`: a title makes it right after its submit, and the oldest submission
+  may be waiting for the kick thread's timed one, `RADV_PS5_KICK_INTERVAL_NS`) and waits for the oldest. The word backlog wait moved from
+  `radv_ps5_queue_claim` into the feeder; the `backlog=waits/us_sum/us_max` counters of the `gpuq` line count the feeder's waits, and
+  `infl=` counts the software queue too (published and not completed), so it can exceed 2 while the hardware holds at most 2.
+- A submission that signals an exported sync-fd gets its suspend point when it has been handed over. When AGC refuses a submission the
+  queue is marked lost (later submitters get `VK_ERROR_DEVICE_LOST`, as before) and the published submissions behind it are dropped,
+  their tickets still taken in turn; the refusing submission's own `vkQueueSubmit` has returned `VK_SUCCESS` by then.
+- The queue is shared by every device of the process (`device_refs`), so the limit is the process's, not each device's.
+
+What can still block a submitter: a claim waits when 4096 submissions are unfinished or when the ring range it needs is still held by an
+unfinished one (16 MiB of unfinished words, about 4 Mwords, where the word backlog used to stop it at 768 Kwords); a tessellation factor
+ring change waits for the queue to drain (it did); a clock read (`vkGetCalibratedTimestampsKHR`) takes its turn in the AGC order behind
+the published submissions, so it can wait for the queued work to be handed over. An application that queues more than 16 MiB of work
+ahead of a GPU-side wait on a host event can therefore still deadlock, as on a full ring of any size.
+
+Throughput, in the host model of `radv-suspend-parts.c` (the submitter publishes without waiting; the feeder hands over by the rule above and
+asks for the suspend point when it waits, otherwise the kick cadence applies; a GPU that runs submissions in order once a suspend point
+made them visible; 1,000 submissions; makespan against an unbounded queue; the model is mine, not a measurement):
 
 | workload | limit 2 | limit 4 | limit 29 | longest wait of a newcomer behind our queue (limit 2 / unbounded) |
 |---|---|---|---|---|
 | GPU-bound frames (4 ms CPU, 16 ms GPU) | +0.00% | +0.00% | +0.00% | 16 ms / 12.0 s |
 | CPU-bound frames (16 ms, 4 ms), balanced (8 ms, 8 ms) | +0.00% | +0.00% | +0.00% | 0 / 0 |
-| random frames (1 to 20 ms each) | +11.5% | +4.0% | +0.00% | 19.9 ms / 578 ms |
-| tiny submissions (0.1 ms CPU, 0.3 ms GPU) | -0.07% | -0.20% | -0.98% | 0.2 ms / 203 ms |
-| a frame of ten small submissions and one 9 ms one | +8.95% | +2.03% | +0.00% | 8.9 ms / 1,134 ms |
+| random frames (1 to 20 ms each) | +0.00% | +0.00% | +0.00% | 19.9 ms / 578 ms |
+| tiny submissions (0.1 ms CPU, 0.3 ms GPU) | -0.10% | -0.23% | -0.98% | 0.3 ms / 203 ms |
+| a frame of ten small submissions and one 9 ms one | -0.05% | -0.14% | +0.00% | 9.0 ms / 1,134 ms |
 
-Where the submitter or the GPU alone sets the pace the limit costs nothing; where the two vary against each other the queue no longer banks
-slack across frames, which costs up to about a tenth in the model (an application that blocks on its presents is bounded the same way
-already). Without the immediate suspend point the same limit would cost +881% for tiny submissions and +125% for the frame of small ones,
-which is why the wait asks for it. Whether this changes what the console does to SceShellUI while a long submission runs is not
-established: a single long submission (the BL4 and Warframe hangs) is one submission however many are allowed. Host test:
-`deps/mesa/tests/radv-suspend-parts.py` (the model and its bounds, the wiring).
+The software queue keeps the slack that blocking the submitter at the limit lost (+11.5% on random frames and +9% on the frame of small
+submissions in the blocking form), so the limit costs nothing in the model while a newcomer waits behind at most one of our submissions
+where the unbounded queue made it wait for seconds. Whether this changes what the console does to SceShellUI while a long submission
+runs is not established: a single long submission (the BL4 and Warframe hangs) is one submission however many are allowed.
+
+Host tests, `deps/mesa/tests/radv-suspend-parts.py` (it runs `radv-suspend-parts.c`, the rule and the model, and `radv-ps5-feeder.c`):
+the feeder code is cut out of `radv_ps5_cs.c` and run with real threads against a fake AGC and GPU: with the first submission's GPU
+work waiting for an event the host sets only after the 12th `vkQueueSubmit` returned, all 12 return, AGC holds 2 and no more, the host
+sets the event and everything runs in order (a submitter blocked at the limit would not return from the third); four submitters of 1 to 4
+parts each, 1,000
+submissions in order, at most 2 in flight, a suspend point after every part but the last; AGC refusing the third submission marks the queue
+lost, drops the rest and ends every ticket. Mutants (limit 3, no suspend point request before the wait, no limit) fail.
 
 ## PS5 GC 10.1 geometry-engine hang workarounds (patch 0101)
 
