@@ -1,0 +1,217 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the stall dump prints the code of every compute shader of the gap, the first dispatch of each, and the bytes behind a user-data address pair
+
+Borderlands 4 stalls with the command processor behind a run of compute dispatches of several shaders (collect-pf95b 1585 s: gap cs #0..#3, the
+GPU wave dump names pgm=0x2f06ced00 = cs #3, whose first 0x778 bytes the waves are in) while the dump printed the code of the last two PGM_LO
+writes of the stream only (two small internal shaders, not any of the four). The shader could not be identified, and the wave dump's SGPRs (all
+waves the same, RGBA8-looking dwords behind s0:s1 = 0x4022c0ff00 in a live 4 MiB buffer) could not be compared with what the CPU holds there,
+because the dump printed the user data and the memory behind it only for the first dispatch of the gap, and only four dwords behind a
+32-bit pointer and nothing behind a 64-bit pair.
+
+Per compute shader of the gap (the first RADV_PS5_STALL_CS_SHOWN = 4):
+
+  stall gap cs #<n> code va=<shader va> off=<offset> <64 bytes hex>       the first 2 KiB of the code (cut at the end of the winsys memory; "not in
+                                                                         winsys memory" when it is not), the bytes a shader cache entry holds after
+                                                                         its statistics block
+  stall gap cs#<n> dispatch first|user mask|va|ptr|freed ...             the first dispatch of every compute shader after the first one, with the same
+                                                                         lines the first dispatch of the gap already had ("stall gap dispatch ...")
+
+Behind each 64-bit address pair of a dispatch's user data (the first RADV_PS5_STALL_MEM_PAIRS = 2 pairs of a dispatch):
+
+  stall gap [cs#<n> ]dispatch mem u<k>/u<k+1> va=<va> off=<offset> <64 bytes hex>
+                                                                         the first 256 bytes there as the CPU reads them (the u4:u5 descriptor
+                                                                         table of the stalled BL4 dispatch), or "... not in winsys memory"
+
+The line budget grows to 896 (4 x 56 lines more than the old worst case, 795); lines carry 64 bytes (128 hex digits) so a shader is 32 lines. Existing
+lines and their formats are unchanged (the first dispatch of the gap keeps its "stall gap dispatch ..." prefix). Host test: deps/mesa/tests/radv-stall-dump.c
+(memory behind pairs: 256 bytes, the clipped 128, the cap of two pairs, a pair outside winsys memory; per-shader code including a cut one and a shader
+outside winsys memory; labelled first dispatches; six shaders, four shown; the line cap).
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_stall_dump.h
+@@ -31,11 +31,19 @@
+ #define RADV_PS5_STALL_IB_DWORDS 256
+ #define RADV_PS5_STALL_IB_TAIL 8
+ #define RADV_PS5_STALL_SHADER_BYTES 2048
++/* The compute shaders of the gap: the first RADV_PS5_STALL_CS_CODE_BYTES of each one's code, and the user data of each one's first dispatch;
++ * and, behind each 64-bit address pair in that user data (at most RADV_PS5_STALL_MEM_PAIRS per dispatch), the first RADV_PS5_STALL_MEM_BYTES bytes as
++ * the CPU reads them. One line carries RADV_PS5_STALL_HEX_PER_LINE bytes. */
++#define RADV_PS5_STALL_CS_CODE_BYTES 2048
++#define RADV_PS5_STALL_MEM_BYTES 256
++#define RADV_PS5_STALL_MEM_PAIRS 2
++#define RADV_PS5_STALL_HEX_PER_LINE 64
+ /* Worst case: 1 hist + 40 tail + 256 waits + 1 + 48 pre + 16 probes x 2 + IBs 2 x (1 + 1 + 8) + 2 shaders x 64 = 526, plus the where block
+  * (1 groups + 3 group lines + 2 gap + 8 pipes + 4 compute + 12 edge packets + 2 draws + 1 dispatch + 1 user data + 8 pointers + 4 freed buffers
+  * + 4 slots + 1 progress = 50) and the winsys's own lines before the dump (submission, agc, bofree, 2 queue, up to 4 overlaps and their total = 10):
+- * 586. */
+-#define RADV_PS5_STALL_MAX_LINES 640
++ * 586; the gap's compute shaders add 4 x (32 code lines + 1 header + the first dispatch's 3 + 8 pointers + 4 freed + 2 x 4 memory lines) = 224,
++ * of which the first dispatch's 15 were counted already: 795. */
++#define RADV_PS5_STALL_MAX_LINES 896
+ 
+ /* SH register offset of COMPUTE_PGM_LO (0x2e0c) from the SH space base (0x2c00); PGM_HI follows. */
+ #define RADV_PS5_STALL_PGM_LO 0x20cu
+@@ -621,11 +629,26 @@
+       snprintf(where, size, "bo=untracked");
+ }
+ 
++/* The bytes [va, va + bytes) as the CPU reads them, RADV_PS5_STALL_HEX_PER_LINE to a line (the caller has checked they lie in winsys memory):
++ * "stall <what> va=<va> off=<offset> <hex>". */
++static void
++radv_ps5_stall_print_mem(struct radv_ps5_stall_env *env, const char *what, uint64_t va, uint64_t bytes)
++{
++   const volatile uint8_t *const mem = (const volatile uint8_t *)(uintptr_t)va;
++   for (uint64_t off = 0; off < bytes; off += RADV_PS5_STALL_HEX_PER_LINE) {
++      char hex[2 * RADV_PS5_STALL_HEX_PER_LINE + 1];
++      const uint64_t take = bytes - off < RADV_PS5_STALL_HEX_PER_LINE ? bytes - off : RADV_PS5_STALL_HEX_PER_LINE;
++      for (uint64_t i = 0; i < take; i++)
++         snprintf(hex + 2 * i, 3, "%02x", mem[off + i]);
++      radv_ps5_stall_emit(env, "radv/ps5: stall %s va=0x%llx off=0x%llx %s", what, (unsigned long long)va, (unsigned long long)off, hex);
++   }
++}
++
+ /* The destroyed buffers that overlap [va, va + span): when RADV destroyed each, the sequence its memory release waits for, whether it has been
+  * released, and whether that happened while the submission being dumped was still incomplete (uaf=1). waits_for_stuck is whether the release
+  * waits for a sequence at or past the stuck one (na: not queued yet, the vkr resource still holds the memory). */
+ static void
+-radv_ps5_stall_describe_freed(struct radv_ps5_stall_env *env, uint64_t va, uint64_t span, uint32_t *left)
++radv_ps5_stall_describe_freed(struct radv_ps5_stall_env *env, const char *tag, uint64_t va, uint64_t span, uint32_t *left)
+ {
+    struct radv_ps5_stall_free f[RADV_PS5_STALL_FREED_FIND];
+    if (!env->bo_freed || !*left)
+@@ -639,10 +662,10 @@
+          snprintf(release_cmp, sizeof(release_cmp), "%llu", (unsigned long long)f[i].release_completed);
+       }
+       radv_ps5_stall_emit(env,
+-                          "radv/ps5: stall gap dispatch freed bo=0x%llx+0x%llx alloc_seq=%llu destroyed_ms=%llu destroy_sub=%llu "
++                          "radv/ps5: stall gap %sdispatch freed bo=0x%llx+0x%llx alloc_seq=%llu destroyed_ms=%llu destroy_sub=%llu "
+                           "destroy_cmp=%llu retire_seq=%llu deferred=%u released=%u release_ms=%s release_cmp=%s stuck_seq=%llu "
+                           "waits_for_stuck=%s uaf=%u",
+-                          (unsigned long long)f[i].va, (unsigned long long)f[i].bytes, (unsigned long long)f[i].alloc_seq,
++                          tag, (unsigned long long)f[i].va, (unsigned long long)f[i].bytes, (unsigned long long)f[i].alloc_seq,
+                           (unsigned long long)f[i].destroy_ms_ago, (unsigned long long)f[i].destroy_submitted,
+                           (unsigned long long)f[i].destroy_completed, (unsigned long long)f[i].retire_seq, (unsigned)f[i].deferred,
+                           (unsigned)f[i].released, release_ms, release_cmp, (unsigned long long)env->stuck_seq, waits,
+@@ -651,10 +674,12 @@
+ }
+ 
+ 
+-/* The first dispatch of the gap: its grid, the compute shader, the user SGPRs written before it, and what each one points at when read as the
+- * low half of a 32-bit pointer (a descriptor set, a push constant buffer, a buffer address): the first four dwords there. */
++/* One dispatch of the gap: its grid, the compute shader, the user SGPRs written before it, and what each one points at: a 64-bit pair (a buffer
++ * address) in its buffer, with the first RADV_PS5_STALL_MEM_BYTES bytes there as the CPU reads them (the first RADV_PS5_STALL_MEM_PAIRS pairs), and
++ * a lone register read as the low half of a 32-bit pointer (a descriptor set, a push constant buffer): the first four dwords there. The first
++ * dispatch of the gap is printed with an empty tag, the first dispatch of every further compute shader with "cs#<n> " in front of "dispatch". */
+ static void
+-radv_ps5_stall_print_dispatch_snap(struct radv_ps5_stall_env *env, const struct radv_ps5_stall_snap *snap)
++radv_ps5_stall_print_dispatch_snap(struct radv_ps5_stall_env *env, const char *tag, const struct radv_ps5_stall_snap *snap)
+ {
+    const uint32_t op = (snap->pkt.hdr >> 8) & 0xff;
+    const uint64_t cs = snap->va[RADV_PS5_STALL_CS_STAGE];
+@@ -664,20 +689,20 @@
+       snprintf(grid, sizeof(grid), "%ux%ux%u init=0x%08x", snap->dim[0], snap->dim[1], snap->dim[2], snap->dim[3]);
+    else
+       snprintf(grid, sizeof(grid), "indirect");
+-   radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch first i=%u off=%u name=%s grid=%s cs=0x%llx code=%s", snap->index, snap->pkt.off,
++   radv_ps5_stall_emit(env, "radv/ps5: stall gap %sdispatch first i=%u off=%u name=%s grid=%s cs=0x%llx code=%s", tag, snap->index, snap->pkt.off,
+                        radv_ps5_pm4_name(op), grid, (unsigned long long)cs,
+                        radv_ps5_stall_readable(env, cs, 4, &got) ? "in_winsys" : "not_in_winsys");
+    if (!snap->user_mask) {
+-      radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch user mask=0x0000 (no user SGPR written before it)");
++      radv_ps5_stall_emit(env, "radv/ps5: stall gap %sdispatch user mask=0x0000 (no user SGPR written before it)", tag);
+       return;
+    }
+    char text[320];
+-   int len = snprintf(text, sizeof(text), "radv/ps5: stall gap dispatch user mask=0x%04x", snap->user_mask);
++   int len = snprintf(text, sizeof(text), "radv/ps5: stall gap %sdispatch user mask=0x%04x", tag, snap->user_mask);
+    for (uint32_t k = 0; k < RADV_PS5_STALL_CS_USER && len > 0 && (size_t)len < sizeof(text); k++)
+       if ((snap->user_mask >> k) & 1)
+          len += snprintf(text + len, sizeof(text) - (size_t)len, " u%u=0x%08x", k, snap->user[k]);
+    radv_ps5_stall_emit(env, "%s", text);
+-   uint32_t shown = 0, freed_left = RADV_PS5_STALL_FREED_SHOWN, paired = 0;
++   uint32_t shown = 0, freed_left = RADV_PS5_STALL_FREED_SHOWN, paired = 0, mem_pairs = 0;
+    /* Adjacent registers as one 64-bit address (RADV passes a buffer address as two SGPRs; a high half of 1..0xff is the device-memory region
+     * at 0x4000000000 and the like). The register after the pair, when small, is read as the byte extent behind it: a fill's last offset. */
+    for (uint32_t k = 0; k + 1 < RADV_PS5_STALL_CS_USER && shown < RADV_PS5_STALL_USER_PTRS; k++) {
+@@ -692,9 +717,18 @@
+          span = (uint64_t)snap->user[k + 2] + 16;
+       char where[160];
+       radv_ps5_stall_where_bo(env, va, where, sizeof(where));
+-      radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch va u%u/u%u=0x%llx span=0x%llx %s", k, k + 1, (unsigned long long)va,
++      radv_ps5_stall_emit(env, "radv/ps5: stall gap %sdispatch va u%u/u%u=0x%llx span=0x%llx %s", tag, k, k + 1, (unsigned long long)va,
+                           (unsigned long long)span, where);
+-      radv_ps5_stall_describe_freed(env, va, span, &freed_left);
++      radv_ps5_stall_describe_freed(env, tag, va, span, &freed_left);
++      if (mem_pairs < RADV_PS5_STALL_MEM_PAIRS) {
++         char what[64];
++         mem_pairs++;
++         snprintf(what, sizeof(what), "gap %sdispatch mem u%u/u%u", tag, k, k + 1);
++         if (radv_ps5_stall_readable(env, va, RADV_PS5_STALL_MEM_BYTES, &got))
++            radv_ps5_stall_print_mem(env, what, va, got);
++         else
++            radv_ps5_stall_emit(env, "radv/ps5: stall %s va=0x%llx not in winsys memory", what, (unsigned long long)va);
++      }
+       paired |= 3u << k;
+       shown++;
+       k++;
+@@ -709,13 +743,13 @@
+       radv_ps5_stall_where_bo(env, va, where, sizeof(where));
+       if (radv_ps5_stall_readable(env, va, 16, &got) && got >= 16) {
+          const volatile uint32_t *const p = (const volatile uint32_t *)(uintptr_t)va;
+-         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx %08x %08x %08x %08x %s", k, snap->user[k],
++         radv_ps5_stall_emit(env, "radv/ps5: stall gap %sdispatch ptr u%u=0x%08x addr=0x%llx %08x %08x %08x %08x %s", tag, k, snap->user[k],
+                              (unsigned long long)va, p[0], p[1], p[2], p[3], where);
+       } else {
+-         radv_ps5_stall_emit(env, "radv/ps5: stall gap dispatch ptr u%u=0x%08x addr=0x%llx not in winsys memory %s", k, snap->user[k],
++         radv_ps5_stall_emit(env, "radv/ps5: stall gap %sdispatch ptr u%u=0x%08x addr=0x%llx not in winsys memory %s", tag, k, snap->user[k],
+                              (unsigned long long)va, where);
+       }
+-      radv_ps5_stall_describe_freed(env, va, 1, &freed_left);
++      radv_ps5_stall_describe_freed(env, tag, va, 1, &freed_left);
+    }
+ }
+ 
+@@ -749,7 +783,8 @@
+    memset(css, 0, sizeof(css));
+    uint64_t cur[RADV_PS5_STALL_STAGES] = {0, 0, 0, 0, 0, 0, 0};
+    struct radv_ps5_sh_track track = {0};
+-   struct radv_ps5_stall_snap first_draw = {0}, last_draw = {0}, first_dispatch = {0};
++   struct radv_ps5_stall_snap first_draw = {0}, last_draw = {0}, first_dispatch = {0}, cs_first[RADV_PS5_STALL_CS_SHOWN];
++   memset(cs_first, 0, sizeof(cs_first));
+    uint32_t packets = 0, draws = 0, dispatches = 0, dma = 0, events = 0, acquire = 0, release = 0, setsh = 0, setctx = 0, setuc = 0, other = 0;
+    uint32_t tess_draws = 0, gs_draws = 0, overflow = 0, max_count = 0, edge_total = 0, cs_used = 0;
+    uint64_t sum_count = 0;
+@@ -798,6 +833,8 @@
+                   c++;
+                if (c == cs_used && cs_used < RADV_PS5_STALL_CS) {
+                   css[c].va = cur[6];
++                  if (c < RADV_PS5_STALL_CS_SHOWN)
++                     radv_ps5_stall_snap_take(&cs_first[c], at, hdr, edge_total - 1, body, avail, cur, &track);
+                   cs_used++;
+                }
+                if (c < cs_used) {
+@@ -894,7 +931,23 @@
+       radv_ps5_stall_print_draw_snap(env, "last", &last_draw);
+    }
+    if (dispatches)
+-      radv_ps5_stall_print_dispatch_snap(env, &first_dispatch);
++      radv_ps5_stall_print_dispatch_snap(env, "", &first_dispatch);
++   /* Every further compute shader of the gap: the user data of its first dispatch, and then the first bytes of each one's code, to be matched
++    * against the shader cache (RADV's cache entries hold the same bytes after the 112-byte statistics block). */
++   for (uint32_t c = 1; c < cs_used && c < RADV_PS5_STALL_CS_SHOWN; c++) {
++      char tag[16];
++      snprintf(tag, sizeof(tag), "cs#%u ", c);
++      radv_ps5_stall_print_dispatch_snap(env, tag, &cs_first[c]);
++   }
++   for (uint32_t c = 0; c < cs_used && c < RADV_PS5_STALL_CS_SHOWN; c++) {
++      char what[32];
++      uint64_t got;
++      snprintf(what, sizeof(what), "gap cs #%u code", c);
++      if (radv_ps5_stall_readable(env, css[c].va, RADV_PS5_STALL_CS_CODE_BYTES, &got))
++         radv_ps5_stall_print_mem(env, what, css[c].va, got);
++      else
++         radv_ps5_stall_emit(env, "radv/ps5: stall %s va=0x%llx not in winsys memory", what, (unsigned long long)css[c].va);
++   }
+    const uint32_t first_shown = edge_total < RADV_PS5_STALL_EDGE ? edge_total : RADV_PS5_STALL_EDGE;
+    for (uint32_t k = 0; k < first_shown; k++)
+       radv_ps5_stall_gap_print(env, "first", k, &first[k], w, n);

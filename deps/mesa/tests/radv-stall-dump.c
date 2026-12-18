@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "radv_ps5_stall_dump.h"
 
@@ -15,10 +16,16 @@
 static uint8_t *known;
 static uint64_t known_bytes;
 
+static uint64_t mem_base, mem_bytes; /* a second region of winsys memory, at a fixed address (the memory a user-data pair points at) */
+
 static bool
 extent(void *user, uint64_t va, uint64_t *end)
 {
    (void)user;
+   if (mem_bytes && va >= mem_base && va - mem_base < mem_bytes) {
+      *end = mem_base + mem_bytes;
+      return true;
+   }
    const uint64_t start = (uint64_t)(uintptr_t)known;
    if (va < start || va - start >= known_bytes)
       return false;
@@ -169,6 +176,14 @@ probe_progress(void *user)
 {
    (void)user;
    return 7;
+}
+
+/* A run of bytes as lower-case hex. */
+static void
+hex_of(char *out, const uint8_t *bytes, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++)
+      snprintf(out + 2 * i, 3, "%02x", bytes[i]);
 }
 
 int
@@ -567,6 +582,150 @@ main(void)
       run_gap_dump(no_pair, (uint32_t)(at - no_pair));
       CHECK(count_prefix("radv/ps5: stall gap dispatch va ") == 0 && count_prefix("radv/ps5: stall gap dispatch ptr ") == 2);
       fake_live = false;
+      *slot_b = 0;
+   }
+
+   /* Patch 0099: the compute shaders of the gap. Three dispatches: shader_a with three 64-bit address pairs in its user data (the first two are read
+    * as memory: 256 bytes, then the 128 bytes that are left of a 4 KiB region; the third is not, the cap is two), shader_b (cut at the end of its memory:
+    * 1 KiB) with a pair outside any memory, and shader_a again. Every shader's code and every first dispatch's user data are printed once. */
+   {
+      uint32_t *const slot_a = (uint32_t *)(known + 3584);
+      uint32_t *const slot_b = (uint32_t *)(known + 3648);
+      *slot_a = 2;
+      *slot_b = 3;
+      static uint32_t stream[512];
+      at = stream;
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      at = wait_equal(at, slot_b, 3);
+      at = set_pgm(at, shader_a);
+      *at++ = PKT3(0x76, 6); /* COMPUTE_USER_DATA_0..5: three pairs, the high halves are 0x40 */
+      *at++ = RADV_PS5_STALL_CS_USER_REG;
+      *at++ = 0x54e70000u;
+      *at++ = 0x40;
+      *at++ = 0x54e70f80u;
+      *at++ = 0x40;
+      *at++ = 0x54e70100u;
+      *at++ = 0x40;
+      *at++ = PKT3(0x15, 3);
+      *at++ = 7;
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 0x2045;
+      at = set_pgm(at, shader_b);
+      *at++ = PKT3(0x76, 2); /* COMPUTE_USER_DATA_0, 1: outside the region */
+      *at++ = RADV_PS5_STALL_CS_USER_REG;
+      *at++ = 0x54e80000u;
+      *at++ = 0x40;
+      *at++ = PKT3(0x15, 3);
+      *at++ = 9;
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 0x2045;
+      at = set_pgm(at, shader_a);
+      *at++ = PKT3(0x15, 3);
+      *at++ = 11;
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 0x2045;
+      at = wait_equal(at, slot_b, 4);
+      const uint32_t stream_count = (uint32_t)(at - stream);
+
+      const uint64_t mem_va = UINT64_C(0x4054e70000);
+      uint8_t *const region = mmap((void *)(uintptr_t)mem_va, 4096, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      CHECK(region == (uint8_t *)(uintptr_t)mem_va);
+      for (unsigned i = 0; i < 4096; i++)
+         region[i] = (uint8_t)(i * 7 + 3);
+      mem_base = mem_va;
+      mem_bytes = 4096;
+
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent, .address32_hi = 2};
+      radv_ps5_stall_dump(&env, stream, stream_count);
+      CHECK(line_count == env.lines && env.lines <= RADV_PS5_STALL_MAX_LINES && !has("line cap reached"));
+      CHECK(has("stall gap lo=") && has(" dispatches=3 ") && has("compute_shaders=2"));
+      CHECK(has("stall gap cs #0 n=2 ") && has("stall gap cs #1 n=1 "));
+      char want[400], hex[129];
+      /* The first dispatch's pairs: memory behind the first two, 64 bytes a line, and nothing behind the third. */
+      CHECK(count_prefix("radv/ps5: stall gap dispatch mem u0/u1 va=0x4054e70000 off=") == 4);
+      hex_of(hex, region, 64);
+      snprintf(want, sizeof(want), "radv/ps5: stall gap dispatch mem u0/u1 va=0x4054e70000 off=0x0 %s", hex);
+      CHECK(count_prefix(want) == 1);
+      hex_of(hex, region + 192, 64);
+      snprintf(want, sizeof(want), "radv/ps5: stall gap dispatch mem u0/u1 va=0x4054e70000 off=0xc0 %s", hex);
+      CHECK(count_prefix(want) == 1);
+      CHECK(count_prefix("radv/ps5: stall gap dispatch mem u2/u3 va=0x4054e70f80 off=") == 2);
+      hex_of(hex, region + 0xf80 + 64, 64);
+      snprintf(want, sizeof(want), "radv/ps5: stall gap dispatch mem u2/u3 va=0x4054e70f80 off=0x40 %s", hex);
+      CHECK(count_prefix(want) == 1);
+      CHECK(count_prefix("radv/ps5: stall gap dispatch mem u4/u5") == 0 && has("stall gap dispatch va u4/u5=0x4054e70100 "));
+      /* The next compute shader's first dispatch is labelled; its pair is outside winsys memory. */
+      CHECK(count_prefix("radv/ps5: stall gap cs#1 dispatch first i=") == 1 &&
+            has("stall gap cs#1 dispatch user mask=0x003f u0=0x54e80000 u1=0x00000040 u2=0x54e70f80 u3=0x00000040"));
+      CHECK(has("stall gap cs#1 dispatch va u0/u1=0x4054e80000 "));
+      CHECK(count_prefix("radv/ps5: stall gap cs#1 dispatch mem u0/u1 va=0x4054e80000 not in winsys memory") == 1);
+      CHECK(count_prefix("radv/ps5: stall gap cs#0 ") == 0);
+      /* The code of each compute shader: 2 KiB for the first, the 1 KiB that is left of the memory for the second. */
+      CHECK(count_prefix("radv/ps5: stall gap cs #0 code va=") == 32 && count_prefix("radv/ps5: stall gap cs #1 code va=") == 16);
+      hex_of(hex, known, 64);
+      snprintf(want, sizeof(want), "radv/ps5: stall gap cs #0 code va=0x%llx off=0x0 %s", (unsigned long long)shader_a, hex);
+      CHECK(count_prefix(want) == 1);
+      hex_of(hex, known + 7168 + 960, 64);
+      snprintf(want, sizeof(want), "radv/ps5: stall gap cs #1 code va=0x%llx off=0x3c0 %s", (unsigned long long)shader_b, hex);
+      CHECK(count_prefix(want) == 1);
+
+      /* A shader outside winsys memory says so, once. */
+      uint32_t out_stream[64];
+      at = out_stream;
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      at = wait_equal(at, slot_b, 3);
+      at = set_pgm(at, shader_out);
+      *at++ = PKT3(0x15, 3);
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 1;
+      *at++ = 0x2045;
+      at = wait_equal(at, slot_b, 4);
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent, .address32_hi = 2};
+      radv_ps5_stall_dump(&env, out_stream, (uint32_t)(at - out_stream));
+      CHECK(count_prefix("radv/ps5: stall gap cs #0 code va=0x123400 not in winsys memory") == 1);
+
+      /* More compute shaders than are shown: the first four get their dispatch and code, the rest only the count line. */
+      uint32_t many[512];
+      at = many;
+      at = wait_equal(at, slot_a, 1);
+      at = wait_equal(at, slot_a, 2);
+      at = wait_equal(at, slot_b, 3);
+      for (unsigned c = 0; c < 6; c++) {
+         at = set_pgm(at, shader_a + 256 * c);
+         *at++ = PKT3(0x76, 2);
+         *at++ = RADV_PS5_STALL_CS_USER_REG;
+         *at++ = 0x54e70000u;
+         *at++ = 0x40;
+         *at++ = PKT3(0x15, 3);
+         *at++ = 1 + c;
+         *at++ = 1;
+         *at++ = 1;
+         *at++ = 0x2045;
+      }
+      at = wait_equal(at, slot_b, 4);
+      line_count = 0;
+      env = (struct radv_ps5_stall_env){.line = collect, .extent = extent, .address32_hi = 2};
+      radv_ps5_stall_dump(&env, many, (uint32_t)(at - many));
+      CHECK(env.lines <= RADV_PS5_STALL_MAX_LINES && !has("line cap reached"));
+      CHECK(has("compute_shaders=6") && has("stall gap cs #3 n=1 ") && !has("stall gap cs #4 "));
+      CHECK(count_prefix("radv/ps5: stall gap cs#1 dispatch first") == 1 && count_prefix("radv/ps5: stall gap cs#3 dispatch first") == 1 &&
+            count_prefix("radv/ps5: stall gap cs#4 ") == 0);
+      CHECK(count_prefix("radv/ps5: stall gap cs #0 code va=") + count_prefix("radv/ps5: stall gap cs #1 code va=") +
+               count_prefix("radv/ps5: stall gap cs #2 code va=") + count_prefix("radv/ps5: stall gap cs #3 code va=") ==
+            32 + 32 + 32 + 32 - 0);
+      CHECK(count_prefix("radv/ps5: stall gap cs #4 code") == 0);
+
+      munmap(region, 4096);
+      mem_bytes = 0;
       *slot_b = 0;
    }
 

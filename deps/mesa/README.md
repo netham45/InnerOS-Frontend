@@ -283,6 +283,14 @@ live ones, the bytes between a buffer's end and the end of its last 2 MiB granul
 `radv_ps5_dummy_slack.h` (host test `deps/mesa/tests/radv-dummy-slack.c`); the slack is dropped before a release or a placement
 touches its granules, and the stall dump prints `stall dummy slack maps= live=KiB drops= failures=`.
 
+`0099-ps5-radv-stall-dump-gap-shader-code-and-user-memory.patch` makes the stall dump enough to identify the compute shader a wave dump
+names and to compare what the GPU read with what the CPU holds. For each of the first four compute shaders of the gap it prints
+`stall gap cs #N code va= off= <64 bytes hex>` (the first 2 KiB of the code: the bytes a RADV shader-cache entry holds after its statistics
+block, so a cache copy can be searched for them), and the user data of the first dispatch of every shader after the first as the lines
+the first dispatch already had, labelled `stall gap cs#N dispatch ...`. Behind each 64-bit address pair of a dispatch's user data (two
+pairs per dispatch) it prints `stall gap [cs#N ]dispatch mem uK/uK+1 va= off= <64 bytes hex>`: 256 bytes as the CPU reads them (or `not in
+winsys memory`). Host test: `deps/mesa/tests/radv-stall-dump.c`.
+
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at
 `0x9e93b0`; full 2 MiB chunks receive PRT entry `0xc8000000000486` at
