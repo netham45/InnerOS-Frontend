@@ -1946,3 +1946,25 @@ The PulseAudio sink prints `fe: audio grains=… late=… dry=… max_gap_us=…
 `PS5WL_GPUD_PHASE_HIST` is on in the CI frontend workflow: about 6 `ph_record` calls and 7 clock reads per request, 0.06-0.3 us of
 atomics on top of the clock reads (measured on the Linux build host, `tests/gpud-phase-hist.c` header, 1-4 threads on one histogram).
 The compositor's `profile frame/scene/input-to-next-commit` histograms are compiled in without `-Dprofile` (one `ps5wl_profile_add` per flip).
+
+## Host heap accounting and the large-block heap (2026-12-18)
+
+Class-B stalls (a burst of ~15 `fossilize_replay` Venus contexts): the anonymous map gains ~197 regions of ~190 KiB (64 KiB..1 MiB) and ~36 MiB per new
+context, the heap grows 2-4 MB/s per live context while it lives and is released when it is destroyed.  Not RADV device creation (host-model RADV: +0.2 MB per
+instance+device, +0.0 for property/format queries), not the vkr decoder temp pool (gc'd per ring batch), not the object table (64 KiB directory per context),
+not the disk-cache backlog (16 MiB cap, 0 queued), not pipelines (23 KB each retained).  Host-model RADV measured with real SPIR-V: a `VkShaderModule`
+keeps 1.001x its SPIR-V (`vk_common_CreateShaderModule`) until it is destroyed, and Fossilize keeps modules for the whole replay.
+
+- Heap accounting (`common/census`, `ps5wl_heap_account.c`): live bytes by thread, owner (Venus/virgl context id) and module (RADV, Zink/GL, EGL, gpud);
+  pf `HEAP_*` records 0x140b-0x1412 from the hcpu sampler, `fe: heap` every 5 s, `heap:`/`heap-owner:`/`heap-module:`/`heap-thread:`/`heap-site:` with the
+  15 s memory sample, `heap-stall` at gpud and main-loop stalls.  pfview: "host heap" group.  Census on by default (`-Dalloc_census`);
+  `PS5WL_HEAP_ACCOUNTING=0` builds Mesa without the DSO wrappers.
+- Large-block heap (`common/bigheap`): blocks >= 64 KiB (<= 32 MiB, alignment <= 16 KiB) of the executable and, through `ps5wl_malloc & co.` (dynamic
+  exports, weak in `deps/mesa/ps5_alloc_dso_wrap.c`), of the Mesa DSOs come from 32 MiB chunks of direct memory (type 12, prot 0x33, the thread-stack
+  mapping), the pool that has ~2.7 GB free, instead of the SDK allocator's domain-0 / flexible memory.  Everything else, and every request it declines
+  (cap `PS5WL_BIGHEAP_MIB` default 1024, `PS5WL_BIGHEAP_RESERVE_MIB` default 1024 of direct memory left to the GPU/guest/stacks, headroom or backend refusal,
+  another thread growing), stays on the SDK allocator; free/realloc/usable_size route by address.  A fully free chunk is returned while the other chunks hold
+  half a chunk free; the last chunk stays.  `heap-big:` line with the memory sample (chunks, mapped, live, peak, fallbacks by reason).  Host test
+  `common/bigheap/test/bigheap.c` (gcc -O2, ASan/UBSan, clang): first fit and coalescing, cap, release, headroom back-off, router semantics (calloc, realloc
+  across the threshold, realloc(p,0), aligned entry points), 8-thread stress, ~150-200 ns per big malloc+free pair.  Console proof is open: direct-memory map
+  cost and CPU cache attributes of type-12 memory for ordinary heap data, and whether any non-wrapped library frees a pointer it was handed.

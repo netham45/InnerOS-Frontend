@@ -27,6 +27,7 @@ static atomic_flag lock = ATOMIC_FLAG_INIT;
 static const struct ps5wl_bigheap_backend *backend;
 static uint64_t cap_bytes, reserve_bytes;
 static unsigned live_chunks;                  /* under lock */
+static uint64_t free_total;                   /* free pages over all live chunks, under lock */
 static atomic_bool enabled, growing;
 static atomic_uint map_backoff;
 static _Atomic uintptr_t range_lo = UINTPTR_MAX, range_hi;
@@ -81,6 +82,7 @@ static void *take(unsigned pages)
 					run_set(c, i + pages, len - pages, false);
 				run_set(c, i, pages, true);
 				c->free_pages -= pages;
+				free_total -= pages;
 				return (char *)atomic_load_explicit(&c->base, memory_order_relaxed) + (size_t)i * PS5WL_BIGHEAP_PAGE;
 			}
 			i += len;
@@ -140,6 +142,7 @@ static bool grow(void)
 	run_set(c, 0, PAGES, false);
 	c->state = SLOT_LIVE;
 	atomic_store_explicit(&c->base, (uintptr_t)base, memory_order_release);
+	free_total += PAGES;
 	const unsigned now = ++live_chunks;
 	lock_drop();
 	for (uintptr_t lo = atomic_load(&range_lo); (uintptr_t)base < lo && !atomic_compare_exchange_weak(&range_lo, &lo, (uintptr_t)base););
@@ -241,13 +244,17 @@ bool ps5wl_bigheap_free(void *ptr)
 	}
 	run_set(c, page, len, false);
 	c->free_pages += freed;
+	free_total += freed;
 	void *release_base = NULL;
 	uint64_t release_cookie = 0;
-	if (c->free_pages == PAGES && live_chunks > 1) {
+	/* A completely free chunk goes back to the backend only while the other chunks hold at least half a chunk of free space (so a heap that is
+	 * mostly full does not map and unmap a chunk around every burst), and never the last chunk. */
+	if (c->free_pages == PAGES && live_chunks > 1 && free_total - PAGES >= PAGES / 2) {
 		release_base = (void *)atomic_load_explicit(&c->base, memory_order_relaxed);
 		release_cookie = c->cookie;
 		atomic_store_explicit(&c->base, 0, memory_order_release);
 		c->state = SLOT_BUSY;
+		free_total -= PAGES;
 		live_chunks--;
 	}
 	lock_drop();

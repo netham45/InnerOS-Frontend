@@ -1,0 +1,18 @@
+/* The process heap entry points (ps5wl_heap_route.c); exported from the compositor for the Mesa DSOs. */
+#ifndef PS5WL_HEAP_ROUTE_H
+#define PS5WL_HEAP_ROUTE_H
+
+#include <stddef.h>
+
+#define PS5WL_HEAP_ROUTE_EXPORT __attribute__((visibility("default"), noinline))
+
+void *ps5wl_malloc(size_t size);
+void *ps5wl_calloc(size_t count, size_t size);
+void *ps5wl_realloc(void *old, size_t size);
+void ps5wl_free(void *ptr);
+int ps5wl_posix_memalign(void **out, size_t alignment, size_t size);
+void *ps5wl_aligned_alloc(size_t alignment, size_t size);
+void *ps5wl_memalign(size_t alignment, size_t size);
+size_t ps5wl_malloc_usable_size(void *ptr);
+
+#endif

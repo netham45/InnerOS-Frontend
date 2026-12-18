@@ -35,15 +35,33 @@
 #endif
 
 #if PS5WL_DSO_ROUTE
-extern void *ps5wl_malloc(size_t);
-extern void *ps5wl_calloc(size_t, size_t);
-extern void *ps5wl_realloc(void *, size_t);
-extern void ps5wl_free(void *);
-extern int ps5wl_posix_memalign(void **, size_t, size_t);
-extern void *ps5wl_aligned_alloc(size_t, size_t);
-extern void *ps5wl_memalign(size_t, size_t);
-extern size_t ps5wl_malloc_usable_size(void *);
-#define HEAP(name) ps5wl_##name
+/* The executable's heap (compositor/src/backend/ps5/alloc_site.c: blocks of 64 KiB and more from direct memory, the rest from the SDK allocator, free and
+ * realloc routed by address).  Weak: a payload that does not export it leaves every DSO allocation on the SDK allocator, which is then also what frees it,
+ * so the pair is consistent either way.  The census event (below) is reported after the operation like with the SDK allocator. */
+extern void *ps5wl_malloc(size_t) __attribute__((weak));
+extern void *ps5wl_calloc(size_t, size_t) __attribute__((weak));
+extern void *ps5wl_realloc(void *, size_t) __attribute__((weak));
+extern void ps5wl_free(void *) __attribute__((weak));
+extern int ps5wl_posix_memalign(void **, size_t, size_t) __attribute__((weak));
+extern void *ps5wl_aligned_alloc(size_t, size_t) __attribute__((weak));
+extern void *ps5wl_memalign(size_t, size_t) __attribute__((weak));
+extern size_t ps5wl_malloc_usable_size(void *) __attribute__((weak));
+extern void *__real_malloc(size_t);
+extern void *__real_calloc(size_t, size_t);
+extern void *__real_realloc(void *, size_t);
+extern void __real_free(void *);
+extern int __real_posix_memalign(void **, size_t, size_t);
+extern void *__real_aligned_alloc(size_t, size_t);
+extern void *__real_memalign(size_t, size_t);
+extern size_t __real_malloc_usable_size(void *);
+static inline void *heap_malloc(size_t n) { return ps5wl_malloc ? ps5wl_malloc(n) : __real_malloc(n); }
+static inline void *heap_calloc(size_t c, size_t n) { return ps5wl_calloc ? ps5wl_calloc(c, n) : __real_calloc(c, n); }
+static inline void *heap_realloc(void *p, size_t n) { return ps5wl_realloc ? ps5wl_realloc(p, n) : __real_realloc(p, n); }
+static inline void heap_free(void *p) { if (ps5wl_free) ps5wl_free(p); else __real_free(p); }
+static inline int heap_posix_memalign(void **o, size_t a, size_t n) { return ps5wl_posix_memalign ? ps5wl_posix_memalign(o, a, n) : __real_posix_memalign(o, a, n); }
+static inline void *heap_aligned_alloc(size_t a, size_t n) { return ps5wl_aligned_alloc ? ps5wl_aligned_alloc(a, n) : __real_aligned_alloc(a, n); }
+static inline void *heap_memalign(size_t a, size_t n) { return ps5wl_memalign ? ps5wl_memalign(a, n) : __real_memalign(a, n); }
+#define HEAP(name) heap_##name
 #else
 extern void *__real_malloc(size_t);
 extern void *__real_calloc(size_t, size_t);
@@ -135,7 +153,7 @@ __attribute__((noinline)) void *__wrap_memalign(size_t alignment, size_t size)
 /* A DSO that asks for a block's size must ask the allocator that owns it. */
 size_t __wrap_malloc_usable_size(void *ptr)
 {
-    return ps5wl_malloc_usable_size(ptr);
+    return ps5wl_malloc_usable_size ? ps5wl_malloc_usable_size(ptr) : __real_malloc_usable_size(ptr);
 }
 #endif
 

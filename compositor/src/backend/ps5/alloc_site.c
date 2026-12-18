@@ -21,97 +21,18 @@
 #include "../../../../common/census/ps5wl_heap_account.h"
 
 #include "../../../../common/bigheap/ps5wl_bigheap.h"
+#include "../../../../common/bigheap/ps5wl_heap_route.h"
 
+#include <stdio.h>
 #include <string.h>
 
-/* the SDK header's prototype (const or not) is irrelevant here: bind the symbol under a private name */
-extern size_t libc_usable_size(void *ptr) __asm__("malloc_usable_size");
 extern const char __ehdr_start;
 
-void *__real_malloc(size_t size);
-void *__real_calloc(size_t count, size_t size);
-void *__real_realloc(void *ptr, size_t size);
-void __real_free(void *ptr);
-int __real_posix_memalign(void **out, size_t alignment, size_t size);
-void *__real_aligned_alloc(size_t alignment, size_t size);
-void *__real_memalign(size_t alignment, size_t size);
 void *__real_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset);
 int __real_munmap(void *address, size_t size);
 
-/* The process heap: blocks of 64 KiB and more come from direct memory (common/bigheap), everything else from the SDK allocator; free, realloc and
- * usable_size route by address.  The Mesa DSOs reach the same functions through the exports below (deps/mesa/ps5_alloc_dso_wrap.c), so a pointer may
- * be allocated in one and freed in the other.  The big heap only ever adds capacity: whenever it declines, the SDK allocator serves the request. */
-#define PS5WL_BIG_VIS __attribute__((visibility("default"), noinline))
-
-static inline bool pow2(size_t v) { return v && !(v & (v - 1)); }
-
-PS5WL_BIG_VIS size_t ps5wl_malloc_usable_size(void *ptr) {
-	if (!ptr) return 0;
-	return ps5wl_bigheap_owns(ptr) ? ps5wl_bigheap_usable(ptr) : libc_usable_size(ptr);
-}
-PS5WL_BIG_VIS void *ps5wl_malloc(size_t size) {
-	void *ptr = ps5wl_bigheap_alloc(size, 0);
-	return ptr ? ptr : __real_malloc(size);
-}
-PS5WL_BIG_VIS void *ps5wl_calloc(size_t count, size_t size) {
-	size_t bytes;
-	if (!__builtin_mul_overflow(count, size, &bytes)) {
-		void *ptr = ps5wl_bigheap_alloc(bytes, 0);
-		if (ptr) return memset(ptr, 0, bytes);   /* a recycled block is dirty, and fresh direct memory is not promised zero */
-	}
-	return __real_calloc(count, size);
-}
-PS5WL_BIG_VIS void ps5wl_free(void *ptr) {
-	if (!ptr || ps5wl_bigheap_free(ptr)) return;
-	__real_free(ptr);
-}
-PS5WL_BIG_VIS void *ps5wl_realloc(void *old, size_t size) {
-	if (!old) return ps5wl_malloc(size);
-	if (ps5wl_bigheap_owns(old)) {
-		const size_t have = ps5wl_bigheap_usable(old);
-		if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
-			ps5wl_bigheap_free(old);
-			return NULL;
-		}
-		if (size <= have && size >= have / 2 && size >= PS5WL_BIGHEAP_MIN) return old;
-		void *ptr = ps5wl_malloc(size);
-		if (!ptr) return NULL;
-		memcpy(ptr, old, have < size ? have : size);
-		ps5wl_bigheap_free(old);
-		return ptr;
-	}
-	if (size >= PS5WL_BIGHEAP_MIN) {   /* a libc block that outgrows the threshold moves to the big heap; a big block never moves back except by shrinking */
-		const size_t have = libc_usable_size(old);
-		if (size > have) {
-			void *ptr = ps5wl_bigheap_alloc(size, 0);
-			if (ptr) {
-				memcpy(ptr, old, have);
-				__real_free(old);
-				return ptr;
-			}
-		}
-	}
-	return __real_realloc(old, size);
-}
-PS5WL_BIG_VIS int ps5wl_posix_memalign(void **out, size_t alignment, size_t size) {
-	if (pow2(alignment) && alignment >= sizeof(void *)) {
-		void *ptr = ps5wl_bigheap_alloc(size, alignment);
-		if (ptr) {
-			*out = ptr;
-			return 0;
-		}
-	}
-	return __real_posix_memalign(out, alignment, size);
-}
-PS5WL_BIG_VIS void *ps5wl_aligned_alloc(size_t alignment, size_t size) {
-	void *ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
-	return ptr ? ptr : __real_aligned_alloc(alignment, size);
-}
-PS5WL_BIG_VIS void *ps5wl_memalign(size_t alignment, size_t size) {
-	void *ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
-	return ptr ? ptr : __real_memalign(alignment, size);
-}
-
+/* The executable's heap is common/bigheap/ps5wl_heap_route.c (large blocks from direct memory, the rest from the SDK allocator); these wrappers add
+ * the census on top, and the Mesa DSOs call the same ps5wl_* entry points through the dynamic exports (deps/mesa/ps5_alloc_dso_wrap.c). */
 /* Large blocks from direct memory unless PS5WL_BIGHEAP_MIB=0.  The cap is what the heap may hold at once (default 1024 MiB: the flexible pool it
  * replaces is 1 GiB); PS5WL_BIGHEAP_RESERVE_MIB (default 1024) is the direct memory left to the GPU, the guest and the thread stacks. */
 __attribute__((constructor)) static void bigheap_start(void) {
@@ -237,4 +158,15 @@ void ps5wl_alloc_site_report(void) {
 	/* The 15 s memory sample: the by-site census (eight sites per ranking) and the heap accounting lines (totals, owners, modules, threads, top sites). */
 	ps5wl_census_report(emit, NULL, NULL, 8);
 	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
+	struct ps5wl_bigheap_stats b;
+	ps5wl_bigheap_stats(&b);
+	char line[512];
+	snprintf(line, sizeof(line),
+		"heap-big: chunks=%llu peak_chunks=%llu mapped=%llu live=%llu live_peak=%llu allocs=%llu frees=%llu maps=%llu unmaps=%llu map_failed=%llu "
+		"fb_cap=%llu fb_headroom=%llu fb_busy=%llu fb_full=%llu cap=%llu reserve=%llu",
+		(unsigned long long)b.chunks, (unsigned long long)b.chunks_peak, (unsigned long long)b.mapped_bytes, (unsigned long long)b.live_bytes,
+		(unsigned long long)b.live_peak, (unsigned long long)b.alloc_n, (unsigned long long)b.free_n, (unsigned long long)b.map_n,
+		(unsigned long long)b.unmap_n, (unsigned long long)b.map_failed, (unsigned long long)b.fallback_cap, (unsigned long long)b.fallback_headroom,
+		(unsigned long long)b.fallback_busy, (unsigned long long)b.fallback_full, (unsigned long long)b.max_bytes, (unsigned long long)b.reserve_bytes);
+	emit(NULL, line);
 }

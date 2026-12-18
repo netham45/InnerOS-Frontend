@@ -243,14 +243,15 @@ def main():
             target + '-venus' if args.driver == 'venus' else target)
     binary = configure(name, src, options, env)
     if census_dso:
-        # Only the shared Mesa links get the wrapper object (cross/compiler.sh).  Its references to the census compositor's exports are weak
-        # (a payload without them loads and does not report), so the links keep --no-undefined.
+        # Only the shared Mesa links get the wrapper object (cross/compiler.sh).  Its references to the compositor's exports (census events, the
+        # big-heap allocator ps5wl_malloc & co.) are weak: a payload without them loads, does not report, and keeps every DSO allocation on the SDK
+        # allocator; so the links keep --no-undefined.
         wrapper = binary / 'ps5_alloc_dso_wrap.o'
         sdk = Path(env.get('PS5_PAYLOAD_SDK', ROOT / '.sdk'))
         run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC', '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
-             '-DPS5WL_DSO_CENSUS=1', '-DPS5WL_DSO_ROUTE=0', ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
+             '-DPS5WL_DSO_CENSUS=1', '-DPS5WL_DSO_ROUTE=1', ROOT / 'deps/mesa/ps5_alloc_dso_wrap.c', '-o', wrapper], env=env)
         env['PS5WL_MESA_ALLOC_DSO_WRAP'] = str(wrapper)
-        env['PS5WL_MESA_ALLOC_DSO_WRAP_NAMES'] = 'malloc,calloc,realloc,free,posix_memalign,aligned_alloc,memalign,mmap,munmap'
+        env['PS5WL_MESA_ALLOC_DSO_WRAP_NAMES'] = 'malloc,calloc,realloc,free,posix_memalign,aligned_alloc,memalign,malloc_usable_size,mmap,munmap'
     run(['meson', 'compile', '-C', binary, '-j', JOBS], env=env)
     run(['meson', 'install', '-C', binary, '--no-rebuild'], env=env)
     if target == 'ps5':

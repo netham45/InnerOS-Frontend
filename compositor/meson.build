@@ -112,12 +112,16 @@ if meson.is_cross_build()
     if get_option('alloc_census')
       # --wrap rewrites only references linked into this executable (compositor, wlroots, libwayland, pixman, gpud, vrend), never
       # relocations already bound inside the Mesa shared objects or libc.
-      sources += ['src/backend/ps5/alloc_site.c', '../common/census/ps5wl_census.c', '../common/census/ps5wl_heap_account.c', 'src/mmap_census.c']
-      includes += include_directories('../common/census')
+      sources += ['src/backend/ps5/alloc_site.c', '../common/census/ps5wl_census.c', '../common/census/ps5wl_heap_account.c', 'src/mmap_census.c',
+        '../common/bigheap/ps5wl_bigheap.c', '../common/bigheap/ps5wl_bigheap_ps5.c', '../common/bigheap/ps5wl_heap_route.c']
+      includes += include_directories('../common/census', '../common/bigheap')
       add_project_arguments('-fno-omit-frame-pointer', language: 'c')
-      ps5wl_only_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free',
+      ps5wl_only_link_args += ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-Wl,--wrap=free', '-Wl,--wrap=malloc_usable_size',
         '-Wl,--wrap=mmap', '-Wl,--wrap=munmap', '-Wl,--wrap=posix_memalign', '-Wl,--wrap=aligned_alloc', '-Wl,--wrap=memalign',
-        '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event', '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_module']
+        '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_event', '-Wl,--export-dynamic-symbol=ps5wl_alloc_site_dso_module',
+        '-Wl,--export-dynamic-symbol=ps5wl_malloc', '-Wl,--export-dynamic-symbol=ps5wl_calloc', '-Wl,--export-dynamic-symbol=ps5wl_realloc',
+        '-Wl,--export-dynamic-symbol=ps5wl_free', '-Wl,--export-dynamic-symbol=ps5wl_posix_memalign', '-Wl,--export-dynamic-symbol=ps5wl_aligned_alloc',
+        '-Wl,--export-dynamic-symbol=ps5wl_memalign', '-Wl,--export-dynamic-symbol=ps5wl_malloc_usable_size']
     endif
     includes += include_directories(fs.parent(get_option('rammap_c')))
     ps5wl_only_link_args += ['-Wl,--wrap=wl_display_terminate']   # every terminate call names its caller (ps5wl.c)
