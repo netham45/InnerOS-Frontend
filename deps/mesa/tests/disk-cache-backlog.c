@@ -1,4 +1,4 @@
-/* Host test of patch 0110 (process-wide disk-cache write backlog cap).  disk-cache-backlog.sh cuts the real cache_release_put_bytes /
+/* Host test of patch 0114 (process-wide disk-cache write backlog cap).  disk-cache-backlog.sh cuts the real cache_release_put_bytes /
  * cache_reserve_put_bytes out of the patched src/util/disk_cache.c into backlog.inc and builds this file around it, so the code under test is the
  * patched Mesa code, not a copy. */
 #include <assert.h>

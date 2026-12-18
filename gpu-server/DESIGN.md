@@ -1999,7 +1999,7 @@ allocation + map and `pthread_create`.
 ## Host domain-0 exposures left after the large-block heap (2026-12-18)
 
 - Mesa disk-cache write backlog: 0056 bounds each cache to 16 MiB of queued copies, but a Vulkan instance has two caches and gpud runs one RADV instance per Venus
-  context, so 15 contexts could queue 15 x 2 x 16 MiB = 480 MB in the small VM domain when the disk is slow.  Mesa patch 0110 adds one bound for all caches of a
+  context, so 15 contexts could queue 15 x 2 x 16 MiB = 480 MB in the small VM domain when the disk is slow.  Mesa patch 0114 adds one bound for all caches of a
   library image (64 MiB, a compare-exchange counter that never exceeds it); a write past it is dropped and counted in `write_drops` exactly like one past its own
   cache's bound.  `deps/mesa/tests/disk-cache-backlog.sh` builds the host test around the real functions cut out of the patched `disk_cache.c`: 30 undrained caches
   hold 64 MiB (480 MiB before), 16 producers over 8 caches never push the counter over the cap and it returns to zero.
