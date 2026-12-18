@@ -1966,8 +1966,11 @@ keeps 1.001x its SPIR-V (`vk_common_CreateShaderModule`) until it is destroyed, 
   another thread growing), stays on the SDK allocator; free/realloc/usable_size route by address.  A fully free chunk is returned while the other chunks hold
   half a chunk free; the last chunk stays.  `heap-big:` line with the memory sample (chunks, mapped, live, peak, fallbacks by reason).  Host test
   `common/bigheap/test/bigheap.c` (gcc -O2, ASan/UBSan, clang): first fit and coalescing, cap, release, headroom back-off, router semantics (calloc, realloc
-  across the threshold, realloc(p,0), aligned entry points), 8-thread stress, ~150-200 ns per big malloc+free pair.  Console proof is open: direct-memory map
-  cost and CPU cache attributes of type-12 memory for ordinary heap data, and whether any non-wrapped library frees a pointer it was handed.
+  across the threshold, realloc(p,0), aligned entry points), 8-thread stress, ~150-200 ns per big malloc+free pair.  CPU cache attributes of type-12 memory:
+  write-back through a process mapping (`lkl-freebsd` `core/target/ps5/ps5_ram.c`: the donor's view of type-12 pages is write-back while the kernel DMAP alias of the same
+  pages is UC; the thread stacks have always been type 12), and measured on the SotTR pf134 run: the Venus ring worker copies batches out of the ring (guest RAM, type 12)
+  at 8.8 GB/s on average (up to 15 GB/s) and RADV writes its submissions into type-12 buffers at 7 GB/s; uncached or write-combined reads would be 0.1-0.5 GB/s.
+  Console proof still open: direct-memory map cost, and whether any non-wrapped library frees a pointer it was handed.
 
 ## Lock scope in the thread pool and the ctx0 bind (2026-12-18)
 
