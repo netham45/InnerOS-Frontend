@@ -1467,6 +1467,11 @@ calls from execution and compare with the reported decoder CPU/wall ratio.
 `sampled_ops` counts and inclusive spans describe only timed batches, not
 all work; compare their distributions rather than adding them to batch time.
 
+The stall sampler (`vtest/gpud_stall_sample.h`, built in by default, `SIGRTMIN+9`, handler without `SA_RESTART`) signals a worker or a lock holder that has sat in one request for
+3 s, once per 5 s: with a hung GPU that is the thread waiting in `sceAgcDriverSubmitDcb` or `sceAgcSuspendPoint`, a kernel sleep whose EINTR handling is Sony's.
+`ps5_sampler_shield_*` (`core/ps5_sampler_signal.h`, used by the Mesa winsys around those calls) holds off both samplers' signals, so such a thread is not interrupted: its sample
+reports "signal not handled within 200 ms" and the signal is taken when the call returns. Test: `tests/ps5-sampler-shield.c`. Not run on the console.
+
 ### Stream-level parallel replay (default on, 3 workers)
 
 `vkExecuteCommandStreamsMESA` replays on stream workers for every Venus context's

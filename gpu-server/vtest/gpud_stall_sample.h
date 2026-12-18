@@ -39,8 +39,11 @@
 #define GSS_FRAMES 10u
 #define GSS_WORDS 160u
 /* SIGUSR1 is the compositor's HALT request and is blocked in every thread (ps5wl.c main), so a SIGUSR1 sample was never delivered
- * ("signal not handled"); SIGUSR2 is the compositor watchdog, SIGRTMAX the LKL bridge kick, SIGRTMIN+8 the Venus PC profiler. */
-#define GSS_SIGNAL (SIGRTMIN + 9)
+ * ("signal not handled"); SIGUSR2 is the compositor watchdog, SIGRTMAX the LKL bridge kick, SIGRTMIN+8 the Venus PC profiler.  The number is shared with the Mesa winsys
+ * (gpu-server/core/ps5_sampler_signal.h), which holds it off around the console calls that sleep in the kernel: a worker blocked in one of those is not interrupted (the
+ * sample then reports "signal not handled within 200 ms") and takes the signal when the call returns. */
+#include "../core/ps5_sampler_signal.h"
+#define GSS_SIGNAL (SIGRTMIN + PS5_STALL_SIGNAL_OFFSET)
 
 struct gss_request {
     pthread_t target;

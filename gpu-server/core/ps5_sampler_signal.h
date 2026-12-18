@@ -21,6 +21,9 @@
 
 /* SIGUSR1 is the compositor's HALT, SIGUSR2 its watchdog and SIGRTMAX the LKL bridge kick: the sampler's is SIGRTMIN + this, private to gpud. */
 #define PS5_SAMPLER_SIGNAL_OFFSET 8
+/* gpud's stall sampler (gpu-server/vtest/gpud_stall_sample.h, built in by default) interrupts a worker or a lock holder that has sat in one request for seconds, without SA_RESTART:
+ * exactly the thread that waits in sceAgcDriverSubmitDcb / sceAgcSuspendPoint while the GPU is hung.  Its signal is held off by the same shield. */
+#define PS5_STALL_SIGNAL_OFFSET 9
 
 struct ps5_sampler_shield {
    sigset_t previous;
@@ -33,19 +36,29 @@ static inline void ps5_sampler_shield_enter(struct ps5_sampler_shield *shield)
 
    sigemptyset(&set);
    sigaddset(&set, SIGRTMIN + PS5_SAMPLER_SIGNAL_OFFSET);
+   sigaddset(&set, SIGRTMIN + PS5_STALL_SIGNAL_OFFSET);
    shield->blocked = pthread_sigmask(SIG_BLOCK, &set, &shield->previous) == 0;
 }
 
-/* Back to what the thread had: a thread that already had the signal blocked (every thread but the sampled ring threads) keeps it blocked. */
+/* Back to what the thread had: a signal the thread already had blocked (the Venus one in every thread but the sampled ring threads) stays blocked. */
 static inline void ps5_sampler_shield_leave(const struct ps5_sampler_shield *shield)
 {
-   if (!shield->blocked || sigismember(&shield->previous, SIGRTMIN + PS5_SAMPLER_SIGNAL_OFFSET) == 1)
+   if (!shield->blocked)
       return;
    sigset_t set;
+   bool any = false;
 
    sigemptyset(&set);
-   sigaddset(&set, SIGRTMIN + PS5_SAMPLER_SIGNAL_OFFSET);
-   pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+   if (sigismember(&shield->previous, SIGRTMIN + PS5_SAMPLER_SIGNAL_OFFSET) != 1) {
+      sigaddset(&set, SIGRTMIN + PS5_SAMPLER_SIGNAL_OFFSET);
+      any = true;
+   }
+   if (sigismember(&shield->previous, SIGRTMIN + PS5_STALL_SIGNAL_OFFSET) != 1) {
+      sigaddset(&set, SIGRTMIN + PS5_STALL_SIGNAL_OFFSET);
+      any = true;
+   }
+   if (any)
+      pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 }
 
 /* nanosleep for the whole time: a signal ends nanosleep early with the time left, which this sleeps out. */
