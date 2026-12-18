@@ -513,6 +513,18 @@ static int module_resolve(uintptr_t pc, char *out, size_t n)
     return 0;
 }
 
+int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset)
+{
+    const unsigned mc = atomic_load_explicit(&module_count, memory_order_acquire);
+    for (unsigned i = 0; i < mc; ++i)
+        if (pc >= modules[i].base && pc < modules[i].end) {
+            *name = modules[i].name;
+            *offset = pc - modules[i].base;
+            return 1;
+        }
+    return 0;
+}
+
 /* ---- report ---- */
 
 struct pick {

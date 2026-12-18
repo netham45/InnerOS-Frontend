@@ -37,6 +37,10 @@ struct ps5wl_bigheap_stats {
 	uint64_t map_n, unmap_n, map_failed;
 	uint64_t fallback_cap, fallback_headroom, fallback_busy, fallback_full;   /* requests handed back to the process allocator, by reason */
 	uint64_t max_bytes, reserve_bytes;
+	/* Quarantine and write-after-free detection: a freed block is held back from reuse (up to 16 MiB) and carries stamp words (one per 64 KiB) that are read back
+	 * when its pages are handed out again.  poison_hits counts stamps found changed; the first one is kept (address, value found, return address of the free
+	 * call that released the block).  double_frees counts frees of a block that was freed and is still in the quarantine. */
+	uint64_t quarantine_pages, poison_hits, poison_addr, poison_val, poison_site, double_frees;
 };
 
 /* Enable the layer; max_bytes caps the chunks mapped at once, reserve_bytes is the headroom left to the rest of the system.  Idempotent: the first call wins.
@@ -46,7 +50,9 @@ bool ps5wl_bigheap_init(const struct ps5wl_bigheap_backend *backend, uint64_t ma
 void *ps5wl_bigheap_alloc(size_t size, size_t alignment);
 bool ps5wl_bigheap_owns(const void *ptr);
 size_t ps5wl_bigheap_usable(const void *ptr);   /* 0 for a pointer that is not a block start of ours */
-bool ps5wl_bigheap_free(void *ptr);             /* false: not ours, nothing done */
+bool ps5wl_bigheap_free(void *ptr);             /* false: not ours, nothing done; the free site recorded is the caller's return address */
+bool ps5wl_bigheap_free_site(void *ptr, uintptr_t site);   /* the same, with the caller's own free site (the router passes its caller's) */
+void ps5wl_bigheap_flush(void);                  /* the quarantine gives every block back now (host tests; the heap also drains it when it runs out of room) */
 void ps5wl_bigheap_stats(struct ps5wl_bigheap_stats *out);
 
 /* The console backend (ps5wl_bigheap_ps5.c, direct memory of the type thread stacks and the virgl iov storage use). */

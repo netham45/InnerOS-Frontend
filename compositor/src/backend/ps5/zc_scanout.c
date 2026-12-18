@@ -506,6 +506,12 @@ static void image_destroy_resource(struct wl_resource *resource) {
     }
     ZT(image->owner, ZT_DESTROY, image->handle, 0, image->pending);
     if (image->pending) ZT(image->owner, ZT_DROP, image->handle, image->pending_seq, 0);
+    /* The pair of "zero-copy image imported": the guest released the resource (the core drops a cached image when its resource is unreferenced). deferred = freed when
+     * the render in flight completes; imported is the count before this image goes (it is still held until then). */
+    ps5log("zero-copy image destroyed handle=%llu deferred=%d imported=%u graveyard=%u",
+        (unsigned long long)image->handle,
+        image->owner->render_inflight && (image->texture || image->buffer),
+        image->owner->imported, atomic_load_explicit(&zc_graveyard, memory_order_relaxed));
     if (image->owner->render_inflight && (image->texture || image->buffer)) {
         /* the render in flight may still sample this image: release it, and the image, when that render completes */
         image->grave = (struct zc_grave){ .next = image->owner->graveyard, .texture = image->texture, .buffer = image->buffer };

@@ -45,7 +45,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_calloc(size_t count, size_t size)
 
 PS5WL_HEAP_ROUTE_EXPORT void ps5wl_free(void *ptr)
 {
-	if (!ptr || ps5wl_bigheap_free(ptr))
+	if (!ptr || ps5wl_bigheap_free_site(ptr, (uintptr_t)__builtin_return_address(0)))
 		return;
 	__real_free(ptr);
 }
@@ -57,7 +57,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
 	if (ps5wl_bigheap_owns(old)) {
 		const size_t have = ps5wl_bigheap_usable(old);
 		if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
-			ps5wl_bigheap_free(old);
+			ps5wl_bigheap_free_site(old, (uintptr_t)__builtin_return_address(0));
 			return NULL;
 		}
 		if (size <= have && size >= have / 2 && size >= PS5WL_BIGHEAP_MIN)
@@ -66,7 +66,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
 		if (!ptr)
 			return NULL;
 		memcpy(ptr, old, have < size ? have : size);
-		ps5wl_bigheap_free(old);
+		ps5wl_bigheap_free_site(old, (uintptr_t)__builtin_return_address(0));
 		return ptr;
 	}
 	if (size >= PS5WL_BIGHEAP_MIN) {   /* a libc block that outgrows the threshold moves to the big heap; a big block moves back when it shrinks below it */

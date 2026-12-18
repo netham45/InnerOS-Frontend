@@ -173,6 +173,7 @@ static int close_video(void) {
  int handle = atomic_exchange_explicit(&video, -1, memory_order_relaxed);
  return handle >= 0 ? sceVideoOutClose(handle) : 0;
 }
+extern int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset) __attribute__((weak));
 static void fatal_signal(int sig, siginfo_t *info, void *context) {
  char text[704]; size_t n = 0;
  const char prefix[] = "ps5wl FATAL signal=0x";
@@ -219,6 +220,36 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
   }
  }
  text[n++] = '\n'; ps5log_emergency_write(text, n);
+ /* Where it died: rip and the frame-pointer chain as module+offset (the census module table: the executable and every Mesa DSO, whose load addresses move
+  * from run to run and were not in the log).  The chain goes up to 64 KiB above rsp, further than the register line above dares to; this line is written
+  * on its own, so a fault on a garbage frame loses only itself. */
+ if (mc->mc_len >= 256 && mc->mc_len <= 2048 && ps5wl_census_pc_module) {
+  char where[1100], *at = signal_text(where, "ps5wl FATAL where");
+  uintptr_t pcs[14]; unsigned np = 0;
+  pcs[np++] = (uintptr_t)mc->mc_rip;
+  uintptr_t chain = (uintptr_t)mc->mc_rbp, sp = (uintptr_t)mc->mc_rsp;
+  while (np < 14 && !(chain & 7) && chain >= sp && chain <= sp + 0x10000) {
+   const uintptr_t *fp = (const uintptr_t *)chain;
+   const uintptr_t next = fp[0];
+   pcs[np++] = fp[1];
+   if (next <= chain) break;
+   chain = next;
+  }
+  for (unsigned k = 0; k < np; k++) {
+   const char *module = NULL; uintptr_t offset = 0;
+   at = signal_text(at, k ? " pc" : " rip");
+   if (k) *at++ = (char)('0' + (k < 10 ? k : k - 10)), *at++ = '=';
+   else *at++ = '=';
+   if (ps5wl_census_pc_module(pcs[k], &module, &offset)) {
+    for (unsigned i = 0; module[i] && i < 40; i++) *at++ = module[i];
+    at = signal_hex(signal_text(at, "+0x"), offset);
+   } else {
+    at = signal_hex(signal_text(at, "0x"), pcs[k]);
+   }
+  }
+  *at++ = '\n';
+  ps5log_emergency_write(where, (size_t)(at - where));
+ }
 #if PS5WL_TEST_SECONDS > 0
  ps5_fault_capture(mc, sig);
 #endif

@@ -79,6 +79,7 @@ static void sc_basic(void)
 	/* coalescing: free the middle, then both neighbours; the whole 3-block span is one run again */
 	CHECK(ps5wl_bigheap_free(b));
 	CHECK(ps5wl_bigheap_free(a));
+	ps5wl_bigheap_flush();   /* freed blocks wait in the quarantine; the merge is what this scenario checks */
 	char *ab = ps5wl_bigheap_alloc(7 * PS5WL_BIGHEAP_PAGE + MIB, 0);
 	CHECK(ab == a);   /* a and b merged into one free run at the start of the chunk */
 	CHECK(ps5wl_bigheap_free(ab) && ps5wl_bigheap_free(c));
@@ -102,6 +103,7 @@ static void sc_cap_and_release(void)
 	ps5wl_bigheap_stats(&s);
 	CHECK(s.chunks == 2 && s.unmap_n == 0);
 	CHECK(ps5wl_bigheap_free(blocks[0]));   /* now the other chunk is free too: one goes back, the last stays */
+	ps5wl_bigheap_flush();
 	ps5wl_bigheap_stats(&s);
 	CHECK(s.chunks == 1 && s.unmap_n == 1 && s.mapped_bytes == PS5WL_BIGHEAP_CHUNK);
 	void *again = ps5wl_bigheap_alloc(MIB, 0);
@@ -240,7 +242,10 @@ static void sc_stress(void)
 	}
 	struct ps5wl_bigheap_stats s;
 	ps5wl_bigheap_stats(&s);
+	ps5wl_bigheap_flush();
+	ps5wl_bigheap_stats(&s);
 	CHECK(s.live_bytes == 0 && s.chunks == 1);
+	CHECK(s.poison_hits == 0 && s.double_frees == 0);   /* a heap used correctly never sees a changed stamp */
 	CHECK(s.alloc_n > 20000 && s.alloc_n == s.free_n);
 	printf("  stress: %llu big allocs, peak %llu MiB live, %llu chunk maps, %llu unmaps, fallbacks cap/headroom/busy/full %llu/%llu/%llu/%llu\n",
 	       (unsigned long long)s.alloc_n, (unsigned long long)(s.live_peak >> 20), (unsigned long long)s.map_n, (unsigned long long)s.unmap_n,
@@ -265,9 +270,69 @@ static void sc_cost(void)
 	for (int k = 0; k < 64; k++) ps5wl_free(p[k]);
 }
 
+
+/* A freed block is held back and stamped: a stale write into it is seen when its pages are handed out again, and the write cannot reach live data meanwhile. */
+static void sc_quarantine(void)
+{
+	CHECK(ps5wl_bigheap_init(&backend, 64 * MIB, 0));
+	struct ps5wl_bigheap_stats s;
+	char *a = ps5wl_bigheap_alloc(MIB, 0), *keep = ps5wl_bigheap_alloc(MIB, 0);
+	CHECK(a && keep && keep == a + MIB);
+	memset(keep, 0x11, MIB);
+	CHECK(ps5wl_bigheap_free_site(a, 0x1234));
+	char *b = ps5wl_bigheap_alloc(MIB, 0);
+	CHECK(b && b != a && b != keep);   /* the freed block is not handed out again while it is quarantined */
+	ps5wl_bigheap_stats(&s);
+	CHECK(s.quarantine_pages == MIB / PS5WL_BIGHEAP_PAGE && s.poison_hits == 0);
+	CHECK(ps5wl_bigheap_usable(a) == 0);   /* and it is not a live block any more */
+	memset(a, 0x77, MIB);   /* the stale write */
+	CHECK(keep[0] == 0x11 && keep[MIB - 1] == 0x11 && b[5] != 0x77);   /* it hit nothing live */
+	ps5wl_bigheap_flush();
+	ps5wl_bigheap_stats(&s);
+	CHECK(s.quarantine_pages == 0 && s.poison_hits == 0);   /* nobody has looked yet: the stamps are checked when the pages are handed out */
+	char *again = ps5wl_bigheap_alloc(MIB, 0);
+	CHECK(again == a);
+	ps5wl_bigheap_stats(&s);
+	CHECK(s.poison_hits >= 1 && s.poison_val == 0x7777777777777777ull && s.poison_site == 0x1234);
+	CHECK(s.poison_addr >= (uint64_t)(uintptr_t)a && s.poison_addr < (uint64_t)(uintptr_t)a + MIB);
+	const uint64_t hits = s.poison_hits;
+	/* a block freed and not written is not a hit, and a block that is written by its new owner before the next free is not either */
+	memset(again, 0x33, MIB);
+	CHECK(ps5wl_bigheap_free(again));
+	ps5wl_bigheap_flush();
+	char *third = ps5wl_bigheap_alloc(MIB, 0);
+	CHECK(third == a);
+	ps5wl_bigheap_stats(&s);
+	CHECK(s.poison_hits == hits);
+	/* a double free while quarantined is counted and ignored: the block stays free exactly once */
+	CHECK(ps5wl_bigheap_free(third));
+	CHECK(ps5wl_bigheap_free(third));
+	ps5wl_bigheap_stats(&s);
+	CHECK(s.double_frees == 1);
+	ps5wl_bigheap_flush();
+	ps5wl_bigheap_stats(&s);
+	CHECK(s.quarantine_pages == 0);
+	/* the quarantine never costs capacity: with every other page taken, an allocation that fits only in quarantined space drains it */
+	ps5wl_bigheap_free(keep);
+	ps5wl_bigheap_free(b);
+	ps5wl_bigheap_flush();
+	char *whole = ps5wl_bigheap_alloc(PS5WL_BIGHEAP_CHUNK, 0);   /* the whole chunk */
+	CHECK(whole);
+	CHECK(ps5wl_bigheap_free(whole));   /* quarantined: 2048 pages is over the 1024-page bound, so it is handed back at once */
+	ps5wl_bigheap_stats(&s);
+	CHECK(s.quarantine_pages == 0);
+	unsigned maps_before = (unsigned)s.map_n;
+	char *x = ps5wl_bigheap_alloc(PS5WL_BIGHEAP_CHUNK / 2, 0), *y = ps5wl_bigheap_alloc(PS5WL_BIGHEAP_CHUNK / 2, 0);
+	CHECK(x && y);
+	CHECK(ps5wl_bigheap_free(x));   /* x is quarantined; y holds the rest of the chunk */
+	char *z = ps5wl_bigheap_alloc(PS5WL_BIGHEAP_CHUNK / 2, 0);   /* fits only where x was: the quarantine drains, no new chunk is mapped */
+	CHECK(z == x);
+	ps5wl_bigheap_stats(&s);
+	CHECK((unsigned)s.map_n == maps_before && s.chunks == 1);
+}
 static const struct { const char *name; void (*fn)(void); } scenarios[] = {
 	{ "basic", sc_basic }, { "cap-and-release", sc_cap_and_release }, { "headroom", sc_headroom },
-	{ "router", sc_router }, { "stress", sc_stress }, { "cost", sc_cost },
+	{ "router", sc_router }, { "stress", sc_stress }, { "cost", sc_cost }, { "quarantine", sc_quarantine },
 };
 
 int main(void)

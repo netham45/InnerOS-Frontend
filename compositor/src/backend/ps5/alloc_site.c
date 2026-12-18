@@ -170,4 +170,18 @@ void ps5wl_alloc_site_report(void) {
 		(unsigned long long)b.unmap_n, (unsigned long long)b.map_failed, (unsigned long long)b.fallback_cap, (unsigned long long)b.fallback_headroom,
 		(unsigned long long)b.fallback_busy, (unsigned long long)b.fallback_full, (unsigned long long)b.max_bytes, (unsigned long long)b.reserve_bytes);
 	emit(NULL, line);
+	/* Write-after-free evidence: the first stamp found changed when a freed block was handed out again (the address, the value found, the free call that
+	 * released the block as module+offset), and frees of a block already freed.  A stale pointer into a freed block is the only thing that changes one. */
+	char site[96] = "-";
+	Dl_info info;
+	if (b.poison_site && dladdr((const void *)(uintptr_t)b.poison_site, &info) && info.dli_fname && info.dli_fbase)
+		snprintf(site, sizeof(site), "%.60s+0x%llx", info.dli_fname,
+			(unsigned long long)((uintptr_t)b.poison_site - (uintptr_t)info.dli_fbase));
+	else if (b.poison_site)
+		snprintf(site, sizeof(site), "0x%llx", (unsigned long long)b.poison_site);
+	snprintf(line, sizeof(line),
+		"heap-big-uaf: quarantine_pages=%llu poison_hits=%llu first_addr=0x%llx first_val=0x%llx free_site=%s double_frees=%llu",
+		(unsigned long long)b.quarantine_pages, (unsigned long long)b.poison_hits, (unsigned long long)b.poison_addr,
+		(unsigned long long)b.poison_val, site, (unsigned long long)b.double_frees);
+	emit(NULL, line);
 }

@@ -89,6 +89,12 @@ static void test_ledger(void)
     ps5wl_heap_account_reset();
     ps5wl_census_module("ps5wl", 0x1000, 0x10000);
     ps5wl_census_module("/lib/libvulkan.so.1", 0x20000, 0x30000);
+    {   /* the fatal handler's lookup: module name and offset, [base, end), nothing for a pc outside every module */
+        const char *name = NULL; uintptr_t off = 0;
+        if (!ps5wl_census_pc_module(0x20000 + 0x1234, &name, &off) || strcmp(name, "/lib/libvulkan.so.1") || off != 0x1234) { fprintf(stderr, "FAIL pc_module vulkan\n"); exit(1); }
+        if (!ps5wl_census_pc_module(0x1000, &name, &off) || strcmp(name, "ps5wl") || off != 0) { fprintf(stderr, "FAIL pc_module exe base\n"); exit(1); }
+        if (ps5wl_census_pc_module(0x30000, &name, &off) || ps5wl_census_pc_module(0x500, &name, &off)) { fprintf(stderr, "FAIL pc_module outside\n"); exit(1); }
+    }
     pthread_barrier_t done, go;
     pthread_barrier_init(&done, NULL, 3);
     pthread_barrier_init(&go, NULL, 3);

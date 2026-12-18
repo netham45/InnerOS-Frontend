@@ -34,6 +34,8 @@ void ps5wl_census_unmap(const void *addr, size_t len);
 void ps5wl_census_module(const char *name, uintptr_t base, uintptr_t end);
 /* ELF image at `ehdr` (e.g. &__ehdr_start): registers it under DT_SONAME or `fallback`, end = highest PT_LOAD end. 0 on success. */
 int ps5wl_census_module_from_elf(const void *ehdr, const char *fallback);
+/* pc -> registered module name and offset, no allocation, no lock, no stdio: for a fatal signal handler.  `*name` points into the module table.  0 when no module holds pc. */
+int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset);
 
 typedef void (*ps5wl_census_emit_fn)(void *ctx, const char *line);
 /* Optional symbolizer: write "module+0xoffset" or a symbol name for pc into out; return nonzero when it did. Default: the module table. */
