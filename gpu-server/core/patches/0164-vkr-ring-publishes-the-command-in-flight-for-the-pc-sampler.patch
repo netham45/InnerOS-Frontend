@@ -1,0 +1,23 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] venus: the ring thread publishes the command it is dispatching, so each PC sample names its Vulkan command
+
+The Venus PC sampler (gpu-server/core/venus_pc_profile.h) signals a ring thread inside a batch and records where it was.  A pipeline compile, a fence wait and a
+queue submit then look alike by their PCs alone.  The ring thread now stores the type of the command it is about to dispatch (the first dword of the command) in
+the sampler's slot (venus_metrics.pc_op, NULL when the ring is not sampled); the handler copies it with the PC and the report carries op=<VK_COMMAND_TYPE>.  One
+branch per command when the ring is not sampled, one relaxed store when it is.
+---
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -304,6 +304,12 @@
+ #if PS5WL_PF
+       const uint64_t pf_cmd = vkr_pf_begin();
+ #endif
++      /* The PC sampler (venus_pc_profile.h) reports which command each sample was taken in: the command type is the first dword of the command. */
++      if (m->pc_op && (size_t)(dec->end - dec->cur) >= sizeof(uint32_t)) {
++         uint32_t op_type;
++         memcpy(&op_type, dec->cur, sizeof(op_type));
++         atomic_store_explicit(m->pc_op, op_type, memory_order_relaxed);
++      }
+       const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
+       VKR_PF_END(VIRGL_RING_CMD, pf_cmd, m->ctx_id, ring->id,
+                  vkr_pf_pair(ring_head + (dec->cur - buffer), opcode));

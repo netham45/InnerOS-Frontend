@@ -13,6 +13,7 @@
 static unsigned valid_samples;
 static unsigned exported_mutex;
 static unsigned spin_valid, spin_expected, spin_getcontext, mutex_valid;
+static unsigned op_samples[512]; /* samples the report carried per Vulkan command type */
 
 static void ps5log(const char *format, ...)
 {
@@ -21,9 +22,11 @@ static void ps5log(const char *format, ...)
     char line[256];
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
-    unsigned requests, valid;
+    unsigned requests, valid, op, n;
     if (sscanf(line, "gpud venus pc window requests=%u valid=%u", &requests, &valid) == 2)
         valid_samples += valid;
+    if (sscanf(line, "gpud venus pc tid=%*u ctx=%*u ring=%*x op=%u n=%u", &op, &n) == 2 && op < 512)
+        op_samples[op] += n;
     if (sscanf(line, "gpud venus pc calibration mode=spin requests=%u valid=%u spin=%u getcontext=%u",
                &requests, &spin_valid, &spin_expected, &spin_getcontext) == 4) return;
     if (sscanf(line, "gpud venus pc calibration mode=mutex requests=%u valid=%u",
@@ -55,16 +58,21 @@ static void unrelated(int signo)
     (void)signo;
 }
 
+struct ring_arg { unsigned ctx, capacity, ring, op; };
+
 static void *ring(void *arg)
 {
-    struct venus_metrics metrics = { .ctx_id = *(const unsigned *)arg, .ring_id = 1, .capacity = 131072 };
+    const struct ring_arg *a = arg;
+    struct venus_metrics metrics = { .ctx_id = a->ctx, .ring_id = a->ring, .capacity = a->capacity };
     assert(blocked(SIGUSR1) && blocked(SIGUSR2) && blocked(pc_signal));
     venus_pc_register(&metrics);
     if (metrics.ctx_id != 7) {
-        assert(!metrics.pc_in_batch && blocked(pc_signal));
+        assert(!metrics.pc_in_batch && !metrics.pc_op && blocked(pc_signal));
         return NULL;
     }
-    assert(metrics.pc_in_batch && !blocked(pc_signal));
+    /* Every ring of the selected context registers, the 16 KiB compile rings too. */
+    assert(metrics.pc_in_batch && metrics.pc_op && !blocked(pc_signal));
+    atomic_store_explicit(metrics.pc_op, a->op, memory_order_relaxed);
     assert(blocked(SIGUSR1) && blocked(SIGUSR2));
     atomic_store_explicit(metrics.pc_in_batch, true, memory_order_relaxed);
     const uint64_t end = venus_mono_ns() + UINT64_C(250000000);
@@ -82,6 +90,7 @@ int main(void)
 {
     const int diagnostic = SIGRTMIN + VENUS_PC_SIGNAL_OFFSET;
     const unsigned selected = 7, other = 8;
+    struct ring_arg main_ring = { selected, 131072, 1, 18 }, compile_ring = { selected, 16384, 2, 66 }, other_ring = { other, 131072, 3, 21 };
     struct sigaction action = { .sa_handler = unrelated }, current;
     sigemptyset(&action.sa_mask);
     assert(sigaction(SIGUSR1, &action, NULL) == 0);
@@ -106,13 +115,17 @@ int main(void)
     venus_pc_calibrate(true, 32, artifact);
     assert(spin_valid >= 16 && spin_expected + 1 >= spin_valid &&
            !spin_getcontext && !artifact[0] && mutex_valid >= 16);
-    pthread_t in_scope, out_of_scope;
-    assert(pthread_create(&in_scope, NULL, ring, (void *)&selected) == 0);
-    assert(pthread_create(&out_of_scope, NULL, ring, (void *)&other) == 0);
+    pthread_t in_scope, compile, out_of_scope;
+    assert(pthread_create(&in_scope, NULL, ring, &main_ring) == 0);
+    assert(pthread_create(&compile, NULL, ring, &compile_ring) == 0);
+    assert(pthread_create(&out_of_scope, NULL, ring, &other_ring) == 0);
     assert(pthread_join(in_scope, NULL) == 0);
+    assert(pthread_join(compile, NULL) == 0);
     assert(pthread_join(out_of_scope, NULL) == 0);
     venus_pc_stop();
     assert(valid_samples > 0);
+    /* Each sample names the command its ring thread was in; the out-of-scope ring contributes none. */
+    assert(op_samples[18] > 0 && op_samples[66] > 0 && !op_samples[21]);
     assert(exported_mutex == 1);
     assert(blocked(SIGUSR1) && blocked(SIGUSR2) && blocked(diagnostic));
     assert(sigaction(diagnostic, NULL, &current) == 0 && current.sa_handler == SIG_DFL);

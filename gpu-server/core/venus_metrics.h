@@ -29,6 +29,8 @@ enum venus_stage {
 };
 struct venus_span { uint64_t ticks, max; uint32_t count; };
 struct venus_slow_cmd { uint64_t ticks, end; uint32_t seqno, bytes; unsigned op; };
+/* Timing of one batch in this many on a ring with a steady stream of them (the main ring: tens of thousands a second); the rings that batch rarely are timed in full. */
+#define VENUS_DEFAULT_OPCODE_EVERY 256
 enum venus_cost_phase {
     VENUS_DESCRIPTOR_ALLOC_TOTAL, VENUS_DESCRIPTOR_WRAPPERS, VENUS_DESCRIPTOR_ALLOC_NATIVE,
     VENUS_DESCRIPTOR_PUBLISH, VENUS_DESCRIPTOR_RESET_TOTAL, VENUS_DESCRIPTOR_RESET_NATIVE,
@@ -44,6 +46,7 @@ struct venus_metrics {
     uint32_t ctx_id, capacity, seqno, pending_bytes;
     bool cpu_valid, sched_valid, sample_batch;
     _Atomic bool *pc_in_batch;
+    _Atomic uint32_t *pc_op; /* the PC sampler's slot for the command being dispatched (venus_pc_profile.h); NULL when this ring is not sampled */
     struct venus_span op[2][VENUS_OPCODE_COUNT + 1], stage[VENUS_STAGE_COUNT];
     struct venus_cost cost[VENUS_COST_COUNT];
     struct venus_slow_cmd slow[2][VENUS_TOP];

@@ -156,9 +156,11 @@ void venus_profile_start(void)
 {
     unsigned every = 0, pc = 0, context = 0, lanes = 0, streams = 0, no_fast = 0;
     int given = 0; /* how many values the file or the environment carried */
+    bool configured = false; /* a file or the environment said something, "0" included: that is not the default */
 #ifdef PS5WL_PS5
     FILE *f = fopen("/data/inneros/venus-profile", "r");
     if (f) {
+        configured = true;
         /* Optional fourth value: pool-width model (1) or opt-in workers (2).
          * Optional fifth: stream workers (2..8), 0 or 1 = off; absent = VENUS_STREAMS_DEFAULT_WORKERS, exclusive with lanes.
          * Optional sixth: 1 turns the nested fast path off (vkr_transport.c). */
@@ -170,10 +172,18 @@ void venus_profile_start(void)
 #endif
     const char *env = getenv("PS5WL_VENUS_PROFILE");
     if (env) {
+        configured = true;
         every = pc = context = lanes = streams = no_fast = 0;
         given = sscanf(env, "%u %u %u %u %u %u", &every, &pc, &context, &lanes, &streams, &no_fast);
         if (given < 1)
             every = pc = context = lanes = streams = no_fast = 0;
+    }
+    /* The profile is always on unless told otherwise (as power_trace is): timing of one batch in VENUS_DEFAULT_OPCODE_EVERY (the compile rings, which batch rarely,
+     * are timed in full: venus_metrics_start) and the PC sampler over every ring (venus_pc_profile.h), about 125 samples a second in all, each a signal to a
+     * thread inside a batch.  PS5WL_VENUS_PROFILE=0 (or the file) turns both off; INNEROS_PF with no "venus" does too. */
+    if (!configured) {
+        every = VENUS_DEFAULT_OPCODE_EVERY;
+        pc = 1;
     }
     /* Lanes are an execution mode, not a profiler: honour them even when the
      * Venus profiling gate is off. Only timing and PC sampling need the gate. */
@@ -373,7 +383,8 @@ void venus_metrics_start(struct venus_metrics *m)
     const uint64_t now_ns = venus_mono_ns();
     begin_window(m, now_ns, venus_tick(), sched);
     venus_ring_metrics = m;
-    m->opcode_every = opcode_every;
+    /* A ring that batches rarely (the 16 KiB compile rings: a batch is a pipeline compile) is timed in full: one batch in N would miss most of it. */
+    m->opcode_every = opcode_every && m->capacity < 65536 ? 1 : opcode_every;
     venus_pc_register(m);
 }
 

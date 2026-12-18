@@ -8,9 +8,12 @@
 /* SIGUSR1 is compositor HALT, SIGUSR2 is its watchdog, and PS5
  * SIGRTMAX is the LKL bridge kick. Keep this reservation private to gpud. */
 #define VENUS_PC_SIGNAL_OFFSET 8
-#define VENUS_PC_TARGETS 32
-#define VENUS_PC_BINS 512
-#define VENUS_PC_REPORT 32
+/* Every ring registers (the compile rings are the 16 KiB ones), not only the main one. */
+#define VENUS_PC_TARGETS 96
+#define VENUS_PC_BINS 2048
+#define VENUS_PC_REPORT 24
+/* One report per window, so the profile is always-on: about 2 log lines a second. */
+#define VENUS_PC_REPORT_NS UINT64_C(10000000000)
 
 /* Each registered target owns its slot until it leaves the ring thread.
  * A request can be delivered late; the handler never writes through a
@@ -26,6 +29,10 @@ struct venus_pc_target {
     _Atomic bool in_batch;
     _Atomic int state;
     uint32_t ctx, tid;
+    /* The command the ring thread is dispatching (its first dword, VK_COMMAND_TYPE_*), stored by the ring thread before each command;
+     * the handler copies it into op_at with the PC, so every sample says which Vulkan command it was in. */
+    _Atomic uint32_t op;
+    uint32_t op_at;
     uint64_t ring;
     uintptr_t pc[3];
     uintptr_t stack_top;
@@ -35,7 +42,7 @@ struct venus_pc_bin {
     uintptr_t pc[3];
     uint64_t ring;
     uintptr_t stack_candidate;
-    uint32_t ctx, tid, count;
+    uint32_t ctx, tid, count, op;
 };
 
 static struct venus_pc_target pc_targets[VENUS_PC_TARGETS];
@@ -146,6 +153,7 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
             fp = frame[0] > fp ? frame[0] : 0;
         }
     }
+    t->op_at = atomic_load_explicit(&t->op, memory_order_relaxed);
     t->pc[0] = ip;
     atomic_store_explicit(&t->state, VENUS_PC_READY, memory_order_release);
 }
@@ -168,16 +176,16 @@ static bool venus_pc_add(struct venus_pc_bin *bins, const struct venus_pc_target
     const uintptr_t candidate = split_caller ? venus_pc_stack_candidate(t->stack_top) : 0;
     const uintptr_t site = split_caller ? t->pc[1] : 0;
     const size_t start = ((leaf >> 2) ^ (leaf >> 12) ^ (site >> 4) ^
-                          (candidate >> 4) ^ t->tid) % VENUS_PC_BINS;
+                          (candidate >> 4) ^ t->tid ^ ((size_t)t->op_at << 7)) % VENUS_PC_BINS;
     for (size_t i = 0; i < VENUS_PC_BINS; i++) {
         struct venus_pc_bin *b = &bins[(start + i) % VENUS_PC_BINS];
         if (!b->count) {
             *b = (struct venus_pc_bin){ .pc = {leaf, t->pc[1], t->pc[2]},
-                                      .stack_candidate = candidate,
+                                      .stack_candidate = candidate, .op = t->op_at,
                                       .ring = t->ring, .ctx = t->ctx, .tid = t->tid, .count = 1 };
             return true;
         }
-        if (b->tid == t->tid && b->ring == t->ring && b->pc[0] == leaf &&
+        if (b->tid == t->tid && b->ring == t->ring && b->op == t->op_at && b->pc[0] == leaf &&
             (!split_caller || (b->pc[1] == site && b->stack_candidate == candidate))) {
             b->count++;
             return true;
@@ -331,9 +339,9 @@ static void venus_pc_report(struct venus_pc_bin *bins, unsigned sent, unsigned r
         }
         venus_pc_label(candidate, sizeof(candidate), b->stack_candidate, NULL, 0);
         shown += b->count;
-        ps5log("gpud venus pc tid=%u ctx=%u ring=%" PRIx64 " n=%u pc=%s sym=%s"
+        ps5log("gpud venus pc tid=%u ctx=%u ring=%" PRIx64 " op=%u n=%u pc=%s sym=%s"
                " example_frames=%s,%s stack_top_candidate=%s frame_syms=%s,%s",
-               b->tid, b->ctx, b->ring, b->count, leaf, symbol, caller, parent, candidate,
+               b->tid, b->ctx, b->ring, b->op, b->count, leaf, symbol, caller, parent, candidate,
                frame_sym, parent_sym);
     }
     ps5log("gpud venus pc window requests=%u valid=%u outside_or_invalid=%u overflow=%u shown=%u"
@@ -349,10 +357,10 @@ static void *venus_pc_main(void *unused)
     venus_pc_calibrate(false, 160, artifact);
     venus_pc_calibrate(true, 160, artifact);
 #endif
-    struct venus_pc_bin bins[VENUS_PC_BINS] = {0};
+    static struct venus_pc_bin bins[VENUS_PC_BINS];   /* static: 2048 bins are too much for a thread's stack */
     unsigned sent = 0, received = 0, outside = 0, overflow = 0, artifacts = 0, next = 0;
     uint32_t random = UINT32_C(0x8257946d);
-    uint64_t report_at = venus_mono_ns() + UINT64_C(4000000000);
+    uint64_t report_at = venus_mono_ns() + VENUS_PC_REPORT_NS;
     while (!atomic_load_explicit(&pc_stop, memory_order_relaxed)) {
         pthread_mutex_lock(&pc_lock);
         for (unsigned i = 0; i < VENUS_PC_TARGETS; i++) {
@@ -383,7 +391,7 @@ static void *venus_pc_main(void *unused)
         if (now >= report_at) {
             venus_pc_report(bins, sent, received, outside, overflow, artifacts);
             sent = received = outside = overflow = artifacts = 0;
-            report_at = now + UINT64_C(4000000000);
+            report_at = now + VENUS_PC_REPORT_NS;
         }
         /* Jitter avoids a fixed phase relative to Present or ring batches. */
         random = random * UINT32_C(1664525) + UINT32_C(1013904223);
@@ -417,7 +425,8 @@ static void venus_pc_start(unsigned context)
         return;
     }
     pc_started = true;
-    ps5log("gpud venus pc enabled ctx=%u cap=131072 signal=%d", context, pc_signal);
+    ps5log("gpud venus pc enabled ctx=%u signal=%d report_s=%u targets=%u", context, pc_signal,
+           (unsigned)(VENUS_PC_REPORT_NS / UINT64_C(1000000000)), VENUS_PC_TARGETS);
     venus_pc_report_exports();
 }
 
@@ -435,7 +444,7 @@ static void venus_pc_stop(void)
 
 static void venus_pc_register(struct venus_metrics *m)
 {
-    if (!pc_started || m->capacity != 131072 || (pc_context && pc_context != m->ctx_id)) return;
+    if (!pc_started || (pc_context && pc_context != m->ctx_id)) return;
     sigset_t signal, previous;
     sigemptyset(&signal);
     sigaddset(&signal, pc_signal);
@@ -458,10 +467,12 @@ static void venus_pc_register(struct venus_metrics *m)
 #endif
         t->ctx = m->ctx_id;
         t->ring = m->ring_id;
+        atomic_store_explicit(&t->op, 0, memory_order_relaxed);
         atomic_store_explicit(&t->in_batch, false, memory_order_relaxed);
         atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
         atomic_store_explicit(&pc_self, t, memory_order_relaxed);
         m->pc_in_batch = &t->in_batch;
+        m->pc_op = &t->op;
         t->live = true;
         break;
     }
