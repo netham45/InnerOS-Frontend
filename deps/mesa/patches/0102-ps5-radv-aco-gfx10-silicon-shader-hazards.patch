@@ -1,0 +1,254 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/aco/ps5: the GFX10 silicon's shader hazards and hangs follow the console's silicon: s_barrier before GS_ALLOC_REQ, the NOP hazards, the 0x3f branch bug, NSA and prefetch limits, POS0 export valid mask, vertex reuse depth
+
+0101 moved the GE/SPI hang workarounds RADV keys on the GFX10 level onto the silicon. The shader compiler has the same class, and ACO and the NIR lowering are keyed on
+gfx_level == GFX10 as well, so with the console described as GFX10.3 (its fixed-function blocks and traits are GFX1013's, i.e. Navi10's) none of them was
+emitted. Audit of every gfx_level / GFX10_3 / GFX10 / family decision in src/amd (ac, RADV, ACO, NIR); the table is in deps/mesa/README.md. The ones that
+are hardware hazards or hangs of the GFX10 silicon, and cost nothing on a GFX10.3 one, now follow ac_compiler_info::is_gfx10_silicon (gfx_level == GFX10,
+copied by the winsys from the GFX1013 model; the struct grows to 64 bytes, the shader cache key changes again):
+- aco_select_nir.cpp: "Workaround for Navi1x HW bug to ensure that all NGG waves launch before s_sendmsg(GS_ALLOC_REQ)": an s_barrier. Without it the GE is
+  asked to allocate for a subgroup whose waves have not all launched: the deadlock with no live shader wave that the console's graphics hangs show.
+- aco_insert_NOPs.cpp: VMEMtoScalarWriteHazard, VcmpxPermlaneHazard, SMEMtoVectorWriteHazard, LdsBranchVmemWARHazard, VcmpxExecWARHazard and the rest of the GFX10
+  hazards (everything after the two `gfx_level != GFX10` returns).
+- aco_assembler.cpp: fix_branches_gfx10 (a branch whose offset is 0x3f dwords hangs GFX10: an s_nop is inserted), the s_waitcnt_vscnt for a chained branch, and
+  s_inst_prefetch is not used ("as it might cause hangs"; GFX10.3 and up change the loop prefetch mode).
+- aco_form_hard_clauses.cpp: NSA image instructions stay out of VMEM clauses; aco_ir.cpp: at most one NSA dword (max_nsa_vgprs 5, "to avoid stability issues"),
+  not GFX10.3's three; aco_select_nir_intrinsics.cpp: image_bvh*_intersect_ray takes one contiguous vector, GFX10 cannot use NSA there.
+- aco_optimizer.cpp: the negative unaligned scratch offset bug.
+- ac_nir_prerast_utils.c: "GFX10 (Navi1x) skip POS0 exports if EXEC=0 and DONE=0, causing a hang. Setting valid_mask=1 prevents it and has no other effect": set on
+  GFX10.3 too.
+- radv_queue.c: PA_CL_NGG_CNTL.VERTEX_REUSE_DEPTH is 30 on GFX10.3 and 0 on GFX10 (0 is the reset value).
+The winsys also takes has_htile_stencil_mipmap_bug (Navi10: stencil texturing with HTILE and mipmaps).
+
+Left as the console's GFX10.3 behaviour on purpose, with the reason in the README table: v_fmac/v_fma_legacy_f32 (same opcode as GFX10's mac/mad legacy, only fused or not), the
+VRS, mesh and per-primitive paths (the traits already say there are none), centroid computation modes (reserved bits on GFX10, harmless), wave and VGPR
+granularities (coarser than the silicon needs, never wrong), min_esverts 29 (above GFX10's 26), and everything keyed >= GFX10.
+---
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -244,7 +244,7 @@
+ {
+    /* We use ac_compiler_info for shader cache keys, so make sure there is no padding. */
+    STATIC_ASSERT(sizeof(enum amd_gfx_level) == 4);
+-   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 60);
++   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 64);
+ 
+    struct ac_compiler_info *out = &info->compiler_info;
+ 
+@@ -334,6 +334,7 @@
+    out->has_flat_scratch = info->gfx_level >= GFX9;
+    out->has_cs_wave_id = info->gfx_level >= GFX10_3;
+    out->has_ngg_per_prim_params = info->gfx_level >= GFX10_3;
++   out->is_gfx10_silicon = info->gfx_level == GFX10;
+    out->has_fast_fma32 = info->gfx_level >= GFX9 || info->family == CHIP_TAHITI ||
+                          info->family == CHIP_HAWAII || info->family == CHIP_CARRIZO;
+    out->has_fma_mix = info->gfx_level >= GFX10 || info->family == CHIP_VEGA12 ||
+diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
+--- a/src/amd/common/ac_gpu_info.h
++++ b/src/amd/common/ac_gpu_info.h
+@@ -216,6 +216,10 @@
+     * (SPI_PS_INPUT_CNTL PRIM_ATTR, GFX10.3+), as it does a VS's implicit
+     * primitive ID; without them the ID goes per vertex, as on GFX10.1. */
+    uint32_t has_ngg_per_prim_params : 1;
++   /* The silicon is a GFX10 (Navi10 / GC 10.1) one, whatever level the driver compiles and programs it for: the hazards and hangs Mesa works around
++    * "on GFX10" (s_barrier before GS_ALLOC_REQ, the VcmpxPermlane / VMEMtoScalarWrite / LdsBranchVmemWAR hazards, the 0x3f branch bug, NSA limits,
++    * no s_inst_prefetch, no NSA for BVH) follow the silicon. Set for gfx_level == GFX10. */
++   uint32_t is_gfx10_silicon : 1;
+ };
+ 
+ struct radeon_info {
+diff --git a/src/amd/common/nir/ac_nir_prerast_utils.c b/src/amd/common/nir/ac_nir_prerast_utils.c
+--- a/src/amd/common/nir/ac_nir_prerast_utils.c
++++ b/src/amd/common/nir/ac_nir_prerast_utils.c
+@@ -336,9 +336,10 @@
+ 
+    if (outputs_written & VARYING_BIT_POS) {
+       /* GFX10 (Navi1x) skip POS0 exports if EXEC=0 and DONE=0, causing a hang.
+-      * Setting valid_mask=1 prevents it and has no other effect.
++      * Setting valid_mask=1 prevents it and has no other effect (so GFX10.3, which the GFX10
++      * silicon of the console is compiled as, gets it too).
+       */
+-      const unsigned pos_flags = gfx_level == GFX10 ? AC_EXP_FLAG_VALID_MASK : 0;
++      const unsigned pos_flags = gfx_level == GFX10 || gfx_level == GFX10_3 ? AC_EXP_FLAG_VALID_MASK : 0;
+       nir_def *pos = get_pos0_output(b, out->outputs[VARYING_SLOT_POS]);
+ 
+       exp[exp_num] = export(b, pos, row, V_008DFC_SQ_EXP_POS + exp_num, pos_flags, 0xf);
+diff --git a/src/amd/compiler/aco_assembler.cpp b/src/amd/compiler/aco_assembler.cpp
+--- a/src/amd/compiler/aco_assembler.cpp
++++ b/src/amd/compiler/aco_assembler.cpp
+@@ -1654,7 +1654,7 @@
+       }
+ 
+       /* Since we insert a branch into existing code, mitigate LdsBranchVmemWARHazard on GFX10. */
+-      if (ctx.program->gfx_level == GFX10) {
++      if (ctx.program->dev.is_gfx10_silicon) {
+          emit_sopk_instruction(
+             ctx, code, bld.sopk(aco_opcode::s_waitcnt_vscnt, Operand(sgpr_null, s1), 0).instr);
+       }
+@@ -1687,7 +1687,7 @@
+    do {
+       repeat = false;
+ 
+-      if (ctx.gfx_level == GFX10)
++      if (ctx.program->dev.is_gfx10_silicon)
+          fix_branches_gfx10(ctx, out);
+ 
+       for (branch_info& branch : ctx.branches) {
+@@ -1746,7 +1746,7 @@
+       /* On GFX10.3+, change the prefetch mode if the loop fits into 2 or 3 cache lines.
+        * Don't use the s_inst_prefetch instruction on GFX10 as it might cause hangs.
+        */
+-      const bool change_prefetch = ctx.program->gfx_level >= GFX10_3 &&
++      const bool change_prefetch = ctx.program->gfx_level >= GFX10_3 && !ctx.program->dev.is_gfx10_silicon &&
+                                    ctx.program->gfx_level <= GFX11 && loop_num_cl > 1 &&
+                                    loop_num_cl <= 3;
+ 
+diff --git a/src/amd/compiler/aco_form_hard_clauses.cpp b/src/amd/compiler/aco_form_hard_clauses.cpp
+--- a/src/amd/compiler/aco_form_hard_clauses.cpp
++++ b/src/amd/compiler/aco_form_hard_clauses.cpp
+@@ -85,7 +85,7 @@
+          return clause_other;
+ 
+       if (instr->isVMEM() && !instr->operands.empty()) {
+-         if (program->gfx_level == GFX10 && instr->isMIMG() && get_mimg_nsa_dwords(instr.get()) > 0)
++         if (program->dev.is_gfx10_silicon && instr->isMIMG() && get_mimg_nsa_dwords(instr.get()) > 0)
+             return clause_other;
+          else
+             return clause_vmem;
+diff --git a/src/amd/compiler/aco_insert_NOPs.cpp b/src/amd/compiler/aco_insert_NOPs.cpp
+--- a/src/amd/compiler/aco_insert_NOPs.cpp
++++ b/src/amd/compiler/aco_insert_NOPs.cpp
+@@ -922,7 +922,7 @@
+          bld.sopp(aco_opcode::s_nop, 0);
+    }
+ 
+-   if (state.program->gfx_level != GFX10)
++   if (!state.program->dev.is_gfx10_silicon)
+       return; /* no other hazards/bugs to mitigate */
+ 
+    /* VMEMtoScalarWriteHazard
+@@ -1095,7 +1095,7 @@
+    if (ctx.waits_since_fp_atomic < 3)
+       bld.sopp(aco_opcode::s_nop, 3 - ctx.waits_since_fp_atomic - 1);
+ 
+-   if (state.program->gfx_level != GFX10)
++   if (!state.program->dev.is_gfx10_silicon)
+       return; /* no other hazards/bugs to mitigate */
+ 
+    /* VcmpxPermlaneHazard */
+diff --git a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+--- a/src/amd/compiler/aco_ir.cpp
++++ b/src/amd/compiler/aco_ir.cpp
+@@ -116,6 +116,7 @@
+    program->dev.mubuf_scratch = program->gfx_level < GFX9 ||
+                                 (program->gfx_level <= GFX10_3 && !options->compiler_info->has_flat_scratch);
+    program->dev.has_gfx6_mrt_export_bug = options->compiler_info->has_gfx6_mrt_export_bug;
++   program->dev.is_gfx10_silicon = options->compiler_info->is_gfx10_silicon;
+ 
+    program->dev.has_fast_fma32 = options->compiler_info->has_fast_fma32;
+    program->dev.has_mac_legacy32 = program->gfx_level <= GFX7 || program->gfx_level == GFX10;
+@@ -162,11 +163,11 @@
+        * rest of the address.
+        */
+       program->dev.max_nsa_vgprs = 4;
+-   } else if (program->gfx_level >= GFX10_3) {
++   } else if (program->gfx_level >= GFX10_3 && !program->dev.is_gfx10_silicon) {
+       /* GFX10.3 can have up to 3 NSA dwords. */
+       program->dev.max_nsa_vgprs = 13;
+    } else if (program->gfx_level >= GFX10) {
+-      /* Limit NSA instructions to 1 NSA dword on GFX10 to avoid stability issues. */
++      /* Limit NSA instructions to 1 NSA dword on GFX10 (silicon included) to avoid stability issues. */
+       program->dev.max_nsa_vgprs = 5;
+    } else {
+       program->dev.max_nsa_vgprs = 0;
+diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
+--- a/src/amd/compiler/aco_ir.h
++++ b/src/amd/compiler/aco_ir.h
+@@ -2307,6 +2307,8 @@
+     * and GFX9-GFX10.3 where a shader cannot set FLAT_SCRATCH), not scratch_*. */
+    bool mubuf_scratch = false;
+    bool has_gfx6_mrt_export_bug = false;
++   /* GFX10 silicon (ac_compiler_info::is_gfx10_silicon), which may be compiled for as GFX10.3. */
++   bool is_gfx10_silicon = false;
+    bool has_desc_resource_level = false;
+ 
+    int32_t scratch_global_offset_min;
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+--- a/src/amd/compiler/aco_optimizer.cpp
++++ b/src/amd/compiler/aco_optimizer.cpp
+@@ -2098,7 +2098,7 @@
+ bool
+ is_scratch_offset_valid(opt_ctx& ctx, Instruction* instr, int64_t offset0, int64_t offset1)
+ {
+-   bool negative_unaligned_scratch_offset_bug = ctx.program->gfx_level == GFX10;
++   bool negative_unaligned_scratch_offset_bug = ctx.program->dev.is_gfx10_silicon;
+    int32_t min = ctx.program->dev.scratch_global_offset_min;
+    int32_t max = ctx.program->dev.scratch_global_offset_max;
+ 
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir.cpp b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+--- a/src/amd/compiler/instruction_selection/aco_select_nir.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+@@ -1501,7 +1501,7 @@
+       split_arguments(&ctx, startpgm);
+    }
+ 
+-   if (program->gfx_level == GFX10 && program->stage.hw == AC_HW_NEXT_GEN_GEOMETRY_SHADER &&
++   if (program->dev.is_gfx10_silicon && program->stage.hw == AC_HW_NEXT_GEN_GEOMETRY_SHADER &&
+        !program->stage.has(SWStage::GS)) {
+       /* Workaround for Navi1x HW bug to ensure that all NGG waves launch before
+        * s_sendmsg(GS_ALLOC_REQ).
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -1575,11 +1575,11 @@
+    for (Temp tmp : args) {
+       for (unsigned i = 0; i < tmp.size(); i++) {
+          scalar_args.push_back(Operand(emit_extract_vector(ctx, tmp, i, v1)));
+-         if (bld.program->gfx_level >= GFX11 || bld.program->gfx_level < GFX10_3)
++         if (bld.program->gfx_level >= GFX11 || bld.program->gfx_level < GFX10_3 || bld.program->dev.is_gfx10_silicon)
+             scalar_args.back().setVectorAligned(true);
+       }
+       /* GFX10: cannot use NSA and must treat all Operands as one large vector. */
+-      scalar_args.back().setVectorAligned(bld.program->gfx_level < GFX10_3);
++      scalar_args.back().setVectorAligned(bld.program->gfx_level < GFX10_3 || bld.program->dev.is_gfx10_silicon);
+    }
+    scalar_args.back().setVectorAligned(false);
+ 
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -771,7 +771,7 @@
+        * need to prevent drawing lines on internal edges of
+        * decomposed primitives (such as quads) with polygon mode = lines.
+        */
+-      unsigned vertex_reuse_depth = pdev->info.gfx_level >= GFX10_3 ? 30 : 0;
++      unsigned vertex_reuse_depth = pdev->info.gfx_level >= GFX10_3 && !pdev->info.compiler_info.is_gfx10_silicon ? 30 : 0;
+       ac_pm4_set_reg(pm4, R_028838_PA_CL_NGG_CNTL,
+                      S_028838_INDEX_BUF_EDGE_FLAG_ENA(0) | S_028838_VERTEX_REUSE_DEPTH(vertex_reuse_depth));
+    }
+diff --git a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -667,6 +667,11 @@
+    info->has_two_planes_iterate256_bug = model.has_two_planes_iterate256_bug;
+    info->has_vgt_flush_ngg_legacy_bug = model.has_vgt_flush_ngg_legacy_bug;
+    info->has_gfx10_ge_hang_bugs = model.has_gfx10_ge_hang_bugs;
++   /* The same silicon in the compiler: s_barrier before GS_ALLOC_REQ (Navi1x launches NGG waves late), the VMEM/SMEM/LDS-branch/Vcmpx hazards, the 0x3f branch
++    * bug, one NSA dword, no s_inst_prefetch ("might cause hangs"), no NSA for BVH, the PA_CL_NGG_CNTL vertex reuse depth of GFX10 (0), and the HTILE
++    * stencil texturing bug with mipmaps. */
++   info->compiler_info.is_gfx10_silicon = model.compiler_info.is_gfx10_silicon;
++   info->has_htile_stencil_mipmap_bug = model.has_htile_stencil_mipmap_bug;
+    info->compiler_info.has_cs_wave_id = model.compiler_info.has_cs_wave_id;
+    info->compiler_info.has_ngg_per_prim_params = model.compiler_info.has_ngg_per_prim_params;
+    info->has_ps_strict_vertex_order = model.has_ps_strict_vertex_order;
+@@ -682,7 +687,8 @@
+           !info->rbplus_allowed && !info->has_rgb9e5_color_target && info->has_htile_tc_z_clear_bug_without_stencil &&
+           info->has_htile_tc_z_clear_bug_with_stencil && info->chip_external_rev == RADV_PS5_GFX1013_REV &&
+           info->compiler_info.has_ngg_fully_culled_bug && info->has_zero_index_buffer_bug && info->has_two_planes_iterate256_bug &&
+-          info->has_vgt_flush_ngg_legacy_bug && info->has_gfx10_ge_hang_bugs);
++          info->has_vgt_flush_ngg_legacy_bug && info->has_gfx10_ge_hang_bugs && info->compiler_info.is_gfx10_silicon &&
++          info->has_htile_stencil_mipmap_bug);
+ }
+ 
+ static void

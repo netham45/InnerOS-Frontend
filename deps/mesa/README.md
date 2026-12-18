@@ -426,6 +426,37 @@ fixed-function traits are GFX1013's). `radeon_info::has_gfx10_ge_hang_bugs` (gfx
 pipelines are rebuilt once. Host test: `deps/mesa/tests/radv-ps5-gfx10-ge-hang.py` (source checks plus the real `ac_compute_late_alloc` compiled against stub
 types for native GFX10, native GFX10.3 and the console). Console check: the hangs stop; `ps5: gpuhang regs mem` shows the UTCL status if one still happens.
 
+## PS5 GFX10 silicon audit (patches 0101 and 0102)
+
+Every `gfx_level`, `GFX10_3`, `GFX10`, family and `has_*bug` decision in `src/amd` (ac, RADV, ACO, NIR) was read for the console, which is described to
+RADV as GFX10.3 while its fixed-function blocks and measured traits are GFX1013's (Navi10's). Applied, with `radeon_info::has_gfx10_ge_hang_bugs` (0101) and
+`ac_compiler_info::is_gfx10_silicon` (0102; both are `gfx_level == GFX10`, so every other GPU is unchanged, and the winsys copies them from the GFX1013 model):
+
+| Site | GFX10 behaviour now followed |
+|---|---|
+| `ac_nir_lower_ngg.c`, `ac_nir_lower_ngg_gs.c` (`has_ngg_fully_culled_bug`) | a fully culled NGG workgroup exports one degenerate triangle (the GE hangs on zero) |
+| `ac_shader_util.c` `ac_compute_late_alloc` | CU2/CU3 out of the late-alloc CU mask, `LATE_ALLOC_GS` at most 64 |
+| `radv_cmd_buffer.c` GE_CNTL, NOT_EOP multi draw | `VERT_GRP_SIZE = ES verts - 5`; no zero-count last draw |
+| `radv_device.c` / `radv_cmd_buffer.c` (`has_zero_index_buffer_bug`), `ac_descriptors.c` (`has_two_planes_iterate256_bug`) | dummy index buffer for 0-size draws; DB `ITERATE_256` workaround |
+| `aco_select_nir.cpp` | `s_barrier` before `GS_ALLOC_REQ` (Navi1x launches NGG waves late) |
+| `aco_insert_NOPs.cpp` (two `!= GFX10` gates) | VMEMtoScalarWrite, VcmpxPermlane, VcmpxExecWAR, SMEMtoVectorWrite, LdsBranchVmemWAR hazards |
+| `aco_assembler.cpp` | `fix_branches_gfx10` (branch offset 0x3f), vscnt for chained branches, no `s_inst_prefetch` ("might cause hangs") |
+| `aco_ir.cpp`, `aco_form_hard_clauses.cpp`, `aco_select_nir_intrinsics.cpp` | one NSA dword, NSA images out of clauses, no NSA for BVH |
+| `aco_optimizer.cpp` | negative unaligned scratch offset bug |
+| `ac_nir_prerast_utils.c` | POS0 export valid mask (GFX10 skips POS0 exports with EXEC=0 and hangs) |
+| `radv_queue.c` | `PA_CL_NGG_CNTL.VERTEX_REUSE_DEPTH` 0 (GFX10.3: 30) |
+| `ac_gpu_info.c` `has_htile_stencil_mipmap_bug` | no HTILE with stencil texturing and mipmaps |
+
+Left as GFX10.3 on purpose: `v_fmac_legacy_f32` / `v_fma_legacy_f32` (ACO's GFX10 and GFX10.3 share one opcode table; only fused or unfused differs), VRS / mesh /
+FSR / per-primitive parameters / RGB9E5 / wave ID / dot products (the traits already say none; `has_vrs`, `has_ngg_per_prim_params` ... are the model's), centroid
+computation (`DB_RENDER_OVERRIDE2.CENTROID_COMPUTATION_MODE`, `PA_SC_AA_CONFIG.COVERED_CENTROID_IS_CENTER`: reserved bits on GFX10, harmless; open if centroid
+interpolation ever differs), `VS_OUT_MISC_SIDE_BUS_ENA` for several position exports (GFX10.3 bit; open), 16 waves a SIMD and the coarser VGPR granularity (only occupancy),
+`min_esverts` 29 (above GFX10's 26, so satisfied), `NUM_INTERP` (equal without per-primitive inputs), `hs_offchip_param` (AGC takes the values, the formula is
+the same), the VGT_REUSE_OFF tess+GS hang workaround and the PS CU mask (harmless or power only), `SX_PS_DOWNCONVERT_CONTROL` (RB+, absent), the family tests
+(`NAVI21`: `has_vgt_flush_ngg_legacy_bug` taken, the VRS ones moot). Not reachable: radeonsi-only blit/clear shaders (`ac_nir_meta_cs_*`), the LLVM backend (its
+`s_barrier` workaround is ACO's above). Zink keys on Vulkan capabilities and the driver id, not on `gfx_level`. Host test: `deps/mesa/tests/radv-ps5-gfx10-silicon.py`.
+Whether the console's silicon has each bug is [INFERENCE] (Mesa's rule for GFX10 and GFX1013); all are cheap on silicon that does not.
+
 ## PS5 occlusion query regression
 
 The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses
