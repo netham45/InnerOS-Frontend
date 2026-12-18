@@ -143,6 +143,7 @@ extern void ps5wl_gpud_log_venus_backing(void) __attribute__((weak));
  * discard the tail (including unrelated snapshot output). */
 /* Guest text forwarding: rate limited, repeats collapsed, kernel-ring/journal echoes dropped (guest_log.h). */
 #include "guest_log.h"
+#include "guest_wallclock.h"
 #include "guest_file_logs.h"
 #include "guest_sampler.h"
 #include "fe_beacon.h"
@@ -557,6 +558,57 @@ static void guest_procmem_sample(void) {
 	 * memory plus swap (guest_sampler.h GS_PROCMEM_SH). The periodic sampler's meminfo shows MemAvailable collapsing; this names who holds it. */
 	static const char argv[] = "/bin/sh\0-c\0" GS_PROCMEM_SH "\0";
 	guest_snapshot("procmem", "20s", "/bin/sh", argv, sizeof(argv) - 1, 3);
+}
+
+/* The guest's wall clock (guest_wallclock.h).  A thread asks NTP from the PS5 while the guest boots; the first polls after the boot flag step the guest's clock by the
+ * answer.  state: 0 idle, 1 asking, 2 answer in hand, 3 no answer, 4 stepped (or the clock is already right). */
+static atomic_int guest_wall_state;
+static int64_t guest_wall_offset_ns;
+static pthread_t guest_wall_thread;
+
+static void *guest_wall_ask(void *arg) {
+	static const char *const servers[] = {
+		"time.cloudflare.com", "time.google.com", "ntp.ubuntu.com",
+		"162.159.200.1", "216.239.35.0", "185.125.190.57",
+	};
+	int64_t off = 0;
+	unsigned answered = 0;
+	(void)arg;
+	int agree = gwc_sntp_offset(servers, 6, "123", 2500, &off, &answered);
+	if (agree > 0) {
+		wlr_log(WLR_INFO, "guest-clock: ntp answered=%u agree=%d: the PS5 clock is %+.3f s off the real time", answered, agree, off / 1e9);
+		guest_wall_offset_ns = off;
+		atomic_store_explicit(&guest_wall_state, 2, memory_order_release);
+	} else {
+		wlr_log(WLR_INFO, "guest-clock: no usable ntp answer (replies=%u): the guest clock is left to its own time sync", answered);
+		atomic_store_explicit(&guest_wall_state, 3, memory_order_release);
+	}
+	return NULL;
+}
+
+static void guest_wall_start(void) {
+	if (atomic_load_explicit(&guest_wall_state, memory_order_acquire) == 1) return;	/* a re-attach while the first ask still runs */
+	atomic_store_explicit(&guest_wall_state, 1, memory_order_release);
+	if (pthread_create(&guest_wall_thread, NULL, guest_wall_ask, NULL) != 0) {
+		atomic_store_explicit(&guest_wall_state, 3, memory_order_release);
+		return;
+	}
+	pthread_detach(guest_wall_thread);
+}
+
+static void guest_wall_poll(void) {
+	if (atomic_load_explicit(&guest_wall_state, memory_order_acquire) != 2) return;
+	atomic_store_explicit(&guest_wall_state, 4, memory_order_relaxed);
+	if (guest_wall_offset_ns < GWC_MIN_STEP_NS && guest_wall_offset_ns > -GWC_MIN_STEP_NS) {
+		wlr_log(WLR_INFO, "guest-clock: offset %+.3f s is inside the 2 s tolerance, no step", guest_wall_offset_ns / 1e9);
+		return;
+	}
+	struct timespec wall;
+	clock_gettime(CLOCK_REALTIME, &wall);
+	char argv[768];
+	size_t len = gwc_build_argv(argv, sizeof(argv), (int64_t)wall.tv_sec * 1000000000LL + wall.tv_nsec + guest_wall_offset_ns);
+	if (!len) return;
+	guest_snapshot("clock", "step", "/bin/sh", argv, len, 3);
 }
 
 static void guest_net_probe_start(void) {
@@ -1764,6 +1816,8 @@ void ps5wl_session_log_poll(void) {
 	}
 	if (atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
 		++guest_log_polls;
+		if (guest_log_polls <= 120)
+			guest_wall_poll();
 		if (guest_log_polls == 1) {
 			disk_journal_snapshot("session-start");
 #if PS5WL_PROFILE
@@ -2684,6 +2738,7 @@ static int ps5_attach(void *ctx) {
 	(void)ctx;
 	guest_log_cursor = 0;
 	guest_log_polls = 0;
+	guest_wall_start();
 	gpu_stats_polls = 0;
 	net_probe_pid = 0;
 	sampler_pid = 0;
