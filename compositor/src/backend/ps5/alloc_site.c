@@ -157,6 +157,14 @@ __attribute__((constructor)) static void register_executable(void) {
 
 void ps5wl_alloc_site_report(void) {
 	/* The 15 s memory sample: the by-site census (eight sites per ranking) and the heap accounting lines (totals, owners, modules, threads, top sites). */
+	/* The module table comes from the dynamic loader's object list (the ELF-header registration never took on the console: every module row was "other"): objects
+	 * loaded since the last sample (the Mesa and Vulkan DSOs load with the first guest context) join the table, so sites and fatal frames read as module+offset. */
+	const unsigned modules_added = ps5wl_census_modules_from_loader();
+	if (modules_added) {
+		char modules_line[96];
+		snprintf(modules_line, sizeof(modules_line), "census: modules registered from the loader +%u", modules_added);
+		emit(NULL, modules_line);
+	}
 	ps5wl_census_report(emit, NULL, NULL, 8);
 	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
 	struct ps5wl_bigheap_stats b;

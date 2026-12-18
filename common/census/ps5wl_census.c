@@ -1,6 +1,11 @@
 /* Allocation census core; see ps5wl_census.h for the contract. No allocation, no printing, no thread-local storage on the hook paths
  * (the PS5 SDK's emulated TLS allocates on first touch: a TLS access inside a malloc hook would recurse). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "ps5wl_census.h"
+
+#include <link.h>
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -500,6 +505,44 @@ int ps5wl_census_module_from_elf(const void *ehdr_ptr, const char *fallback)
     }
     ps5wl_census_module(name ? name : "?", base, base + (uintptr_t)hi);
     return 0;
+}
+
+/* Every object the dynamic loader lists (dl_iterate_phdr: the load bias and the PT_LOAD segments, which a loader that does not map the ELF header at
+ * __ehdr_start still provides: no module was ever registered through ps5wl_census_module_from_elf on the console, so every heap-module row was "other" and every
+ * site and fatal frame a raw address).  Not for a signal handler or an allocation hook: the loader walk takes its own lock.  Objects already in the table (by base)
+ * are skipped; the SDK's own libraries (libSce*, libkernel) are left out so the 64 slots hold the executable and the Mesa and Vulkan objects.  Returns the
+ * number of modules the table gained. */
+struct loader_walk {
+    unsigned added;
+};
+static int loader_module(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    struct loader_walk *walk = data;
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type != 1) continue;
+        const uintptr_t start = (uintptr_t)info->dlpi_addr + (uintptr_t)info->dlpi_phdr[i].p_vaddr;
+        const uintptr_t end = start + (uintptr_t)info->dlpi_phdr[i].p_memsz;
+        if (start < lo) lo = start;
+        if (end > hi) hi = end;
+    }
+    if (lo == UINTPTR_MAX) return 0;
+    const char *name = info->dlpi_name && info->dlpi_name[0] ? info->dlpi_name : "ps5wl";
+    for (const char *p = name; *p; ++p)
+        if (*p == '/') name = p + 1;
+    if (!strncmp(name, "libSce", 6) || !strncmp(name, "libkernel", 9)) return 0;
+    const unsigned before = atomic_load_explicit(&module_count, memory_order_acquire);
+    ps5wl_census_module(name, lo, hi);
+    if (atomic_load_explicit(&module_count, memory_order_acquire) != before) walk->added++;
+    return 0;
+}
+#pragma weak dl_iterate_phdr
+unsigned ps5wl_census_modules_from_loader(void)
+{
+    struct loader_walk walk = { 0 };
+    if (dl_iterate_phdr) dl_iterate_phdr(loader_module, &walk);
+    return walk.added;
 }
 
 static int module_resolve(uintptr_t pc, char *out, size_t n)

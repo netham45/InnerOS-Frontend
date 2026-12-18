@@ -34,6 +34,9 @@ void ps5wl_census_unmap(const void *addr, size_t len);
 void ps5wl_census_module(const char *name, uintptr_t base, uintptr_t end);
 /* ELF image at `ehdr` (e.g. &__ehdr_start): registers it under DT_SONAME or `fallback`, end = highest PT_LOAD end. 0 on success. */
 int ps5wl_census_module_from_elf(const void *ehdr, const char *fallback);
+/* Registers every object the dynamic loader lists (dl_iterate_phdr), skipping the SDK's libSce and libkernel objects and objects already registered; returns the
+ * number added (0 when the loader has no dl_iterate_phdr).  Not async-signal-safe and not for an allocation hook: call it from the periodic report. */
+unsigned ps5wl_census_modules_from_loader(void);
 /* pc -> registered module name and offset, no allocation, no lock, no stdio: for a fatal signal handler.  `*name` points into the module table.  0 when no module holds pc. */
 int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset);
 
