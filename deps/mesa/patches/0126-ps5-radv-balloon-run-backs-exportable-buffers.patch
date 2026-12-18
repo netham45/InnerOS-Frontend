@@ -1,0 +1,270 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: a balloon RUN backs a buffer the Venus renderer exports to the guest: one contiguous direct-memory range, pinned by its registration
+
+The balloon lent only scattered 16 KiB groups, which cannot be exported: ps5wl_radv_direct_export (the Venus direct blob, the guest's mapping of a host-visible allocation)
+registers ONE contiguous direct-memory range (LKL_CTL_DMEMPOOL EXPORT_BO).  So every exportable allocation the direct pool could not place went to the flexible spill (capped at
+1 GiB, shared with the host heap) or was refused, while the guest's donated RAM sat in the balloon.  SotTR made ~566 blobs of 1.1 MB in 3 s, drained direct and flexible memory
+and aborted on a 5.6 MB blob with 844 MiB inflated and 48 MiB lent.
+
+Guest RAM is one donation, so groups that are consecutive in guest RAM are a contiguous range of direct memory, and the guest driver (kernel/drivers/virtio/virtio_balloon.c,
+feature F_LKL_RUNS) now inflates whole 2 MiB blocks.  The core lends N consecutive groups as ONE unit (LKL_BALLOON_GET_RUN / PUT_RUN / RUNS, counts in groups): contiguous in
+physical memory and in the SDK's offsets, one epoch, returned whole.
+
+1. ps5_balloon_heap.h (gpu-server/core/ps5_balloon_heap.h, copied into the winsys by deps/mesa/build.py, not part of this diff): PS5_BALLOON_GET_RUN / PUT_RUN / RUNS; a group entry may be a run (run_groups, ps5_balloon_extent_bytes); ps5_balloon_take_run; map_many and
+   retire_many use the entry's bytes (one SDK mapping and one unmap for the whole run) and return it with put_run.  The ops table gains take_run / put_run (NULL for a caller
+   that takes none); ps5_balloon_take_many and PUT are unchanged.
+2. radv_ps5_balloon_alloc(..., run): one GET_RUN, one SDK map, rolled back and retired like the group chain.  The demand it cannot serve is recorded for gpud's policy.  A run is
+   never a 32-bit window buffer.  radv_ps5_memory_alloc_bo takes RADV_PS5_BALLOON_NONE / GROUPS / RUN instead of a bool; memory.balloon_run marks a run-backed buffer.
+3. radv_ps5_buffer_create: a buffer ps5wl_radv_direct_export could export (CPU access + ZERO_VRAM + not interprocess-shared, not 32-bit window) takes a balloon RUN when the
+   direct pool cannot place it, instead of never touching the balloon; everything else stays on scattered groups.
+4. ps5wl_radv_direct_export accepts a run-backed buffer (memory.physical < 0 but balloon_run): the core registers its mapping and pins the run (PUT_RUN is EBUSY while the
+   registration exists); the registration's release (the blob's lifetime) comes before the deferred BO free, which returns the run after unmapping it.
+5. ps5wl_radv_direct_fits (gpud's routing question) also says yes when the core's RUNS reports a stretch of consecutive ready groups long enough, so such an allocation is
+   not routed to the FD-backed path.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -341,12 +341,13 @@
+    const bool exportable = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && (flags & RADEON_FLAG_CPU_ACCESS) && !window32 && !replayable;
+    const bool scatter = (flags & RADEON_FLAG_NO_CPU_ACCESS) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
+                         !(flags & RADEON_FLAG_PS5_CONTIGUOUS);
+-   /* Lent guest groups are scattered 16 KiB pieces with no single direct-memory allocation: ps5wl_radv_direct_export (the Venus direct blob, the guest's
+-    * mapping of a host-visible allocation) needs one (memory.physical >= 0), so a buffer it could export never goes to the balloon.  It takes the flexible
+-    * spill (a shared-memory object the renderer can map and export) like any buffer the direct pool cannot place; gpud routes such an allocation FD-backed up
+-    * front (ps5wl_radv_direct_fits).  The test is the export predicate's flags: CPU access + zero-initialised + not interprocess-shared, not a 32-bit window
+-    * buffer.  Descriptor pools, uploads and command chunks lack ZERO_VRAM and stay balloon-eligible. */
+-   const bool balloon = !((flags & RADEON_FLAG_CPU_ACCESS) && (flags & RADEON_FLAG_ZERO_VRAM) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !window32);
++   /* ps5wl_radv_direct_export (the Venus direct blob, the guest's mapping of a host-visible allocation) needs ONE contiguous direct-memory range.  A buffer it
++    * could export is therefore never a chain of scattered 16 KiB groups; it is backed by one balloon RUN (consecutive groups of the guest's RAM, one
++    * contiguous range: the core registers it and pins it for the blob's life) or, failing that, by the flexible spill (not exportable; gpud routes such an
++    * allocation FD-backed up front, ps5wl_radv_direct_fits).  The test is the export predicate's flags: CPU access + zero-initialised + not
++    * interprocess-shared, not a 32-bit window buffer.  Descriptor pools, uploads and command chunks lack ZERO_VRAM and stay on scattered groups. */
++   const bool export_candidate = (flags & RADEON_FLAG_CPU_ACCESS) && (flags & RADEON_FLAG_ZERO_VRAM) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !window32;
++   const unsigned balloon = export_candidate ? RADV_PS5_BALLOON_RUN : RADV_PS5_BALLOON_GROUPS;
+    if (exportable) {
+       if (!radv_ps5_memory_alloc_shared(size, alignment, &bo->memory)) {
+          mesa_loge("radv/ps5: exportable allocation size=%" PRIu64 ": %s", size, radv_ps5_memory_error());
+@@ -426,7 +427,7 @@
+                              RADEON_FLAG_ZERO_VRAM;
+    if (!bo || (bo->flags & required) != required ||
+        (bo->flags & (RADEON_FLAG_32BIT | RADEON_FLAG_REPLAYABLE | RADEON_FLAG_PS5_CONTIGUOUS)) ||
+-       bo->sparse || bo->imported || bo->memory.shared || bo->memory.physical < 0 ||
++       bo->sparse || bo->imported || bo->memory.shared || (bo->memory.physical < 0 && !bo->memory.balloon_run) ||
+        bo->memory.piece_count || bo->direct_handle || size != bo->memory.bytes)
+       return NULL;
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -656,8 +656,33 @@
+    return radv_ps5_balloon_call(&a);
+ }
+ 
++static int
++radv_ps5_balloon_take_run(UNUSED void *opaque, struct ps5_balloon_group *group, uint32_t groups)
++{
++   struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_GET_RUN, .target_pages = groups};
++   const int rc = radv_ps5_balloon_call(&a);
++   if (rc)
++      return rc;
++   if (a.actual_pages != groups)
++      return -EIO;
++   group->guest_off = a.guest_off;
++   group->epoch = a.epoch;
++   group->sdk_offset = a.sdk_offset;
++   group->pa = a.pa;
++   return 0;
++}
++
++static int
++radv_ps5_balloon_put_run(UNUSED void *opaque, uint64_t guest_off, uint32_t groups, uint64_t epoch)
++{
++   struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_PUT_RUN, .target_pages = groups,
++                               .guest_off = guest_off, .epoch = epoch};
++   return radv_ps5_balloon_call(&a);
++}
++
+ static const struct ps5_balloon_ops radv_ps5_balloon_ops = {
+-   radv_ps5_balloon_take, radv_ps5_balloon_map, radv_ps5_balloon_unmap, radv_ps5_balloon_put, NULL
++   .take = radv_ps5_balloon_take, .map = radv_ps5_balloon_map, .unmap = radv_ps5_balloon_unmap, .put = radv_ps5_balloon_put,
++   .take_run = radv_ps5_balloon_take_run, .put_run = radv_ps5_balloon_put_run,
+ };
+ 
+ bool
+@@ -665,13 +690,13 @@
+ {
+    if (!memory->balloon)
+       return true;
+-   uint32_t taken_before = 0, taken_after = 0;
++   uint64_t taken_before = 0, taken_after = 0;
+    for (uint32_t i = 0; i < memory->balloon_count; i++)
+-      taken_before += memory->balloon[i].taken;
++      taken_before += memory->balloon[i].taken ? ps5_balloon_extent_bytes(&memory->balloon[i]) : 0;
+    const int retired = ps5_balloon_retire_many(&radv_ps5_balloon_ops, memory->balloon, memory->balloon_count, true);
+    for (uint32_t i = 0; i < memory->balloon_count; i++)
+-      taken_after += memory->balloon[i].taken;
+-   p_atomic_add(&radv_ps5_balloon_bytes, -(int64_t)(taken_before - taken_after) * (int64_t)PS5_BALLOON_GROUP_BYTES);
++      taken_after += memory->balloon[i].taken ? ps5_balloon_extent_bytes(&memory->balloon[i]) : 0;
++   p_atomic_add(&radv_ps5_balloon_bytes, -(int64_t)(taken_before - taken_after));
+    if (retired)
+       return false;
+    if (!memory->balloon_window && memory->balloon_reserved_from < memory->bytes) {
+@@ -739,16 +764,17 @@
+  * window32 buffer (a descriptor pool).  Nothing here waits for the guest: no complete group ready means the allocation falls through to the flexible spill,
+  * and the demand is recorded (ps5wl_radv_balloon_take_starved) so the policy grows the reserve. */
+ static bool
+-radv_ps5_balloon_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
++radv_ps5_balloon_alloc(uint64_t bytes, uint64_t alignment, bool window32, bool run, struct radv_ps5_memory *out)
+ {
+    /* BO size is only 16 KiB aligned; reserve/map every complete lent group,
+     * including the final group containing a short BO suffix. */
+    const uint64_t groups_needed = ps5_balloon_group_count(bytes);
+    if (!RADV_PS5_BALLOON_GPU_PROVEN || !radv_ps5_balloon_ctl || bytes > RADV_PS5_BALLOON_MAX_BYTES ||
+-       groups_needed > UINT32_MAX || (window32 && !radv_ps5_window_replay_ready))
++       groups_needed > UINT32_MAX || (window32 && (run || !radv_ps5_window_replay_ready)))
+       return false;
+    radv_ps5_balloon_reap_orphans();
+-   const uint32_t count = (uint32_t)groups_needed;
++   /* A run is ONE entry: one GET_RUN, one SDK mapping, one PUT_RUN. */
++   const uint32_t count = run ? 1 : (uint32_t)groups_needed;
+    const uint64_t mapped_bytes = groups_needed * PS5_BALLOON_GROUP_BYTES;
+    {
+       /* The guest holds actual pages (whole groups and dust); what is not on loan already is the most a take can get.  A take that cannot succeed is thousands of
+@@ -797,20 +823,28 @@
+    *out = (struct radv_ps5_memory){.cpu = va, .bytes = mapped_bytes,
+       .physical = -1, .granule = granule, .granules = granules,
+       .balloon = groups, .balloon_count = count, .balloon_reserved_from = mapped_bytes,
+-      .balloon_window = window32};
++      .balloon_window = window32, .balloon_run = run};
+    uint32_t taken = 0;
+-   int rc = ps5_balloon_take_many(&radv_ps5_balloon_ops, groups, count, out->cpu, &taken);
++   int rc;
++   if (run) {
++      rc = ps5_balloon_take_run(&radv_ps5_balloon_ops, groups, (uint32_t)groups_needed, out->cpu);
++      taken = groups[0].taken ? (uint32_t)groups_needed : 0;
++      if (rc && !taken)             /* no run of that many consecutive groups ready: the policy raises the reserve (the guest inflates 2 MiB blocks) */
++         __atomic_fetch_add(&radv_ps5_balloon_starved, mapped_bytes, __ATOMIC_RELAXED);
++   } else {
++      rc = ps5_balloon_take_many(&radv_ps5_balloon_ops, groups, count, out->cpu, &taken);
++      if (rc && taken < count)      /* no complete group ready: the demand the policy raises the reserve for */
++         __atomic_fetch_add(&radv_ps5_balloon_starved, (uint64_t)(count - taken) * PS5_BALLOON_GROUP_BYTES, __ATOMIC_RELAXED);
++   }
+    p_atomic_add(&radv_ps5_balloon_bytes, (int64_t)taken * (int64_t)PS5_BALLOON_GROUP_BYTES);
+-   if (rc && taken < count)         /* no complete group ready: the demand the policy raises the reserve for */
+-      __atomic_fetch_add(&radv_ps5_balloon_starved, (uint64_t)(count - taken) * PS5_BALLOON_GROUP_BYTES, __ATOMIC_RELAXED);
+    if (!rc)
+       rc = ps5_balloon_map_many(&radv_ps5_balloon_ops, groups, count);
+    if (rc) {
+       /* The mapped groups are a prefix: everything after it is still the reservation (the region path gives that tail back to the kernel when it retires). */
+-      uint32_t mapped = 0;
+-      while (mapped < count && groups[mapped].mapped)
+-         mapped++;
+-      out->balloon_reserved_from = (uint64_t)mapped * PS5_BALLOON_GROUP_BYTES;
++      uint64_t mapped_to = 0;
++      for (uint32_t i = 0; i < count && groups[i].mapped; i++)
++         mapped_to += ps5_balloon_extent_bytes(&groups[i]);
++      out->balloon_reserved_from = mapped_to;
+       if (!radv_ps5_balloon_retire(out)) {
+          orphan->memory = *out;
+          simple_mtx_lock(&radv_ps5_balloon_orphan_lock);
+@@ -1058,17 +1092,30 @@
+    return total;
+ }
+ 
+-/* gpud's routing question for a host-visible Venus allocation: can the direct pool place it as one extent now?  A direct BO that the pool cannot place falls
+- * to the balloon or the flexible spill, and neither can be exported as a direct blob (radv_ps5_bo.c ps5wl_radv_direct_export refuses shared and
+- * balloon-backed memory): the blob is refused after vkAllocateMemory succeeded and the guest gets VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY on a blob it already
+- * believes exists.  When this says no, gpud routes the allocation to the FD-backed (flexible memory) path instead. */
++/* Could the balloon lend `bytes` as ONE run of consecutive groups now (the core's RUNS: the longest stretch of consecutive ready groups)?  The guest driver
++ * inflates 2 MiB blocks, so the standing reserve is mostly long runs; a run is one contiguous direct-memory range, which the core registers for the guest's blob
++ * mapping (radv_ps5_bo.c ps5wl_radv_direct_export). */
++static bool
++radv_ps5_balloon_run_fits(uint64_t bytes)
++{
++   if (!RADV_PS5_BALLOON_GPU_PROVEN || !radv_ps5_balloon_ctl || bytes > RADV_PS5_BALLOON_MAX_BYTES)
++      return false;
++   struct ps5_balloon_ctl query = {.size = sizeof(query), .cmd = PS5_BALLOON_RUNS};
++   return radv_ps5_balloon_call(&query) == 0 && query.target_pages >= ps5_balloon_group_count(bytes);
++}
++
++/* gpud's routing question for a host-visible Venus allocation: can the direct pool place it as one extent now, or the balloon as one run?  A direct BO that
++ * neither can place falls to the flexible spill, which is not exportable as a direct blob (radv_ps5_bo.c ps5wl_radv_direct_export refuses shared memory): the
++ * blob would be refused after vkAllocateMemory succeeded and the guest would get VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY on a blob it already believes exists.  When
++ * this says no, gpud routes the allocation to the FD-backed (flexible memory) path instead. */
+ __attribute__((visibility("default"))) bool ps5wl_radv_direct_fits(uint64_t bytes);
+ 
+ bool
+ ps5wl_radv_direct_fits(uint64_t bytes)
+ {
+    return radv_ps5_direct_fits(radv_ps5_memory_pool_bytes(), radv_ps5_find_free_direct, NULL, bytes,
+-                               util_next_power_of_two64(MAX2((uint64_t)RADV_PS5_PAGE_BYTES, (uint64_t)PS5_KERNEL_DIRECT_ALIGNMENT)));
++                               util_next_power_of_two64(MAX2((uint64_t)RADV_PS5_PAGE_BYTES, (uint64_t)PS5_KERNEL_DIRECT_ALIGNMENT))) ||
++          radv_ps5_balloon_run_fits(bytes);
+ }
+ 
+ void
+@@ -1517,7 +1564,7 @@
+ }
+ 
+ bool
+-radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, bool balloon, struct radv_ps5_memory *out)
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, unsigned balloon, struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
+    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
+@@ -1537,7 +1584,8 @@
+       const uint64_t free = radv_ps5_find_free_direct(NULL, 0, pool, alignment, &largest) ? largest.bytes : 0;
+       const bool try_scatter = scatter && !window32;
+       const bool mapped = (try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out)) ||
+-                          (balloon && radv_ps5_balloon_alloc(bytes, alignment, window32, out));
++                          (balloon != RADV_PS5_BALLOON_NONE &&
++                           radv_ps5_balloon_alloc(bytes, alignment, window32, balloon == RADV_PS5_BALLOON_RUN, out));
+       const bool spilled = !mapped && radv_ps5_memory_alloc_spill(bytes, alignment, window32, out);
+       fprintf(stderr, "radv/ps5: direct alloc bytes=%" PRIu64 " align=%" PRIu64 " largest=%" PRIu64
+                       " rc=0x%08x scatter=%u scattered_pieces=%u spilled=%u window32=%u (flexible spill live %" PRIu64 " KiB, %" PRIu64 " total)\n",
+@@ -1624,7 +1672,7 @@
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+-   return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, false, out);
++   return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, RADV_PS5_BALLOON_NONE, out);
+ }
+ 
+ static bool radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical);
+@@ -2523,7 +2571,7 @@
+ }
+ 
+ bool
+-radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, UNUSED bool scatter, UNUSED bool balloon,
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, UNUSED bool scatter, UNUSED unsigned balloon,
+                          struct radv_ps5_memory *out)
+ {
+    return radv_ps5_memory_alloc(bytes, alignment, window32, out);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -68,6 +68,7 @@
+    struct ps5_balloon_group *balloon;
+    uint32_t balloon_count;
+    uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
++   bool balloon_run;    /* RADV_PS5_BALLOON_RUN: balloon[0] is ONE run of consecutive groups, a single contiguous direct-memory range the core can register (ps5wl_radv_direct_export) */
+    bool balloon_window; /* the groups are mapped into the 32-bit window's arena (a window32 BO), not the device-memory region */
+ #if defined(__PROSPERO__)
+    bool prt_external; /* sparse VA belongs to the disjoint kernel PRT aperture */
+@@ -105,8 +106,16 @@
+ __attribute__((visibility("default")))
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+-/* balloon: the buffer may be backed by lent guest groups (never a buffer the Venus renderer exports to the guest: see radv_ps5_buffer_create). */
+-bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, bool balloon,
++/* balloon: whether lent guest groups may back a buffer the direct pool cannot place.
++ *   RADV_PS5_BALLOON_NONE   never.
++ *   RADV_PS5_BALLOON_GROUPS a chain of 16 KiB groups at one GPU address (no physical adjacency): any buffer the renderer does not export to the guest.
++ *   RADV_PS5_BALLOON_RUN    ONE run of consecutive groups (GET_RUN): contiguous in direct memory, so one range the core can register for the guest's blob mapping
++ *                           (ps5wl_radv_direct_export).  Its lifetime is the buffer's: the core pins the run while the registration exists.
++ * See radv_ps5_buffer_create. */
++#define RADV_PS5_BALLOON_NONE 0u
++#define RADV_PS5_BALLOON_GROUPS 1u
++#define RADV_PS5_BALLOON_RUN 2u
++bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, unsigned balloon,
+                               struct radv_ps5_memory *out);
+ __attribute__((visibility("default")))
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);

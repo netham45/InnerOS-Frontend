@@ -223,9 +223,10 @@ bool gpud_direct_available(void)
            direct_available && direct_available();
 }
 
-/* RADV's ps5wl_radv_direct_fits: the direct pool has one aligned extent that holds the allocation.  vkr routes a host-visible allocation direct only when it does
- * (a direct BO the pool cannot place falls to the balloon or the flexible spill, and the blob export refuses both).  No query (older RADV, FreeBSD
- * qualification): yes, as before. */
+/* RADV's ps5wl_radv_direct_fits: the direct pool has one aligned extent that holds the allocation, or the guest's balloon has a run of consecutive lent-able
+ * groups that long (Mesa 0126: one contiguous range, which the core registers and pins for the blob).  vkr routes a host-visible allocation direct only when it
+ * does (a direct BO neither can place falls to the flexible spill, and the blob export refuses that).  No query (older RADV, FreeBSD qualification): yes, as
+ * before. */
 bool gpud_direct_fits(uint64_t size)
 {
     return !direct_fits || direct_fits(gpud_blob_fd_span(size));

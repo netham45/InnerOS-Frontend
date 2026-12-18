@@ -20,8 +20,9 @@
 #define PS5_BALLOON_PAGE_BYTES UINT64_C(4096)
 
 /* Reserve (held, not lent) by how much direct memory is free. */
-#define PS5_BALLOON_RESERVE_BASE   (128 * PS5_BALLOON_MIB)    /* a live Venus context, plenty of direct memory */
-#define PS5_BALLOON_RESERVE_LOW    (256 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_LOW */
+#define PS5_BALLOON_RESERVE_BASE   (256 * PS5_BALLOON_MIB)    /* the standing floor: plenty of direct memory, a live Venus context or none.  A game's first allocations come within milliseconds of its context, long before a guest can inflate */
+#define PS5_BALLOON_RESERVE_IDLE   PS5_BALLOON_RESERVE_BASE
+#define PS5_BALLOON_RESERVE_LOW    (384 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_LOW */
 #define PS5_BALLOON_RESERVE_TIGHT  (512 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_TIGHT */
 #define PS5_BALLOON_RESERVE_DRY    (1024 * PS5_BALLOON_MIB)   /* below PS5_BALLOON_FREE_DRY */
 #define PS5_BALLOON_RESERVE_MAX    (2048 * PS5_BALLOON_MIB)   /* after starvation, or a pool draining fast: device-local overflow of large buffers goes to the balloon (the core caps it at a quarter of the guest's RAM) */
@@ -143,6 +144,10 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
         const bool idle = p->idle_since_ms != 0 && in->now_ms - p->idle_since_ms >= PS5_BALLOON_IDLE_MS;
 
         reserve = idle ? 0 : (p->reserve_bytes < reserve ? p->reserve_bytes : reserve);
+        /* Never below a standing floor: the first allocations of a game that starts find groups ready.  The RADV allocator never waits for the guest, and the
+         * balloon's observed life (BL4, SotTR) was a reserve raised a tick after the context, inflating while the first big buffers already failed. */
+        if (reserve < PS5_BALLOON_RESERVE_IDLE)
+            reserve = PS5_BALLOON_RESERVE_IDLE;
     }
     {
         const uint64_t floor_pages = ps5_balloon_policy_pages(in->lent_bytes, 0);
@@ -159,7 +164,7 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
         }
         /* Lower: only when memory has been calm (or nothing is running), a step at a time, never below what is lent. */
         if (pages < in->target_pages &&
-            ((in->contexts == 0 && reserve == 0) ||
+            ((in->contexts == 0 && reserve <= PS5_BALLOON_RESERVE_IDLE && p->idle_since_ms != 0 && in->now_ms - p->idle_since_ms >= PS5_BALLOON_IDLE_MS) ||
              (p->calm_since_ms != 0 && in->now_ms - p->calm_since_ms >= PS5_BALLOON_CALM_MS)) &&
             in->now_ms - p->lowered_ms >= PS5_BALLOON_LOWER_EVERY_MS) {
             const uint64_t step = PS5_BALLOON_LOWER_STEP / PS5_BALLOON_PAGE_BYTES;

@@ -99,6 +99,56 @@ static void fresh(struct model *m, unsigned ready)
     }
 }
 
+/* A run: one take_run entry of n consecutive groups, one map, one unmap, one put_run; the entry's bytes are the run's. */
+struct runmodel { unsigned takes, maps, unmaps, puts; uint64_t last_map_bytes, last_unmap_bytes, put_off, put_epoch; uint32_t put_groups; bool refuse_take, put_fails; };
+static int take_run(void *opaque, struct ps5_balloon_group *g, uint32_t groups)
+{
+    struct runmodel *m = opaque;
+    if (m->refuse_take) return -EBUSY;
+    m->takes++;
+    g->guest_off = 40 * G; g->epoch = 7; g->sdk_offset = 0x30000000; g->pa = 0x5000000;
+    assert(g->run_groups == groups);
+    return 0;
+}
+static int put_run(void *opaque, uint64_t off, uint32_t groups, uint64_t epoch)
+{
+    struct runmodel *m = opaque;
+    if (m->put_fails) return -EBUSY;
+    m->puts++; m->put_off = off; m->put_groups = groups; m->put_epoch = epoch;
+    return 0;
+}
+static int run_map(void *opaque, void *va, uint64_t bytes, uint64_t sdk_offset) { struct runmodel *m = opaque; assert(va && sdk_offset == 0x30000000); m->maps++; m->last_map_bytes = bytes; return 0; }
+static int run_unmap(void *opaque, void *va, uint64_t bytes) { struct runmodel *m = opaque; assert(va); m->unmaps++; m->last_unmap_bytes = bytes; return 0; }
+static int run_put(void *opaque, uint64_t off, uint64_t epoch) { (void)opaque; (void)off; (void)epoch; assert(!"a run is returned by put_run, never put"); return 0; }
+
+static void test_run(void)
+{
+    static uint8_t area[N * G];
+    struct runmodel m = {0};
+    struct ps5_balloon_ops ops = {.take = 0, .map = run_map, .unmap = run_unmap, .put = run_put, .opaque = &m, .take_run = take_run, .put_run = put_run};
+    struct ps5_balloon_group g;
+
+    memset(&g, 0, sizeof(g));
+    assert(ps5_balloon_extent_bytes(&g) == G);
+    /* 40 consecutive groups (640 KiB): one take, one map of the whole run, one unmap, one put_run with the run's first offset, count and epoch. */
+    assert(ps5_balloon_take_run(&ops, &g, 40, area) == 0 && g.taken && g.run_groups == 40 && g.va == area && m.takes == 1);
+    assert(ps5_balloon_extent_bytes(&g) == 40 * G);
+    assert(ps5_balloon_map_many(&ops, &g, 1) == 0 && g.mapped && m.maps == 1 && m.last_map_bytes == 40 * G);
+    assert(ps5_balloon_retire_many(&ops, &g, 1, false) == -EBUSY && m.unmaps == 0 && m.puts == 0);
+    m.put_fails = true;
+    assert(ps5_balloon_retire_many(&ops, &g, 1, true) == -EBUSY && m.unmaps == 1 && m.last_unmap_bytes == 40 * G && !g.mapped && g.taken);   /* the view is gone, the loan stays */
+    m.put_fails = false;
+    assert(ps5_balloon_retire_many(&ops, &g, 1, true) == 0 && m.unmaps == 1 && m.puts == 1 && m.put_off == 40 * G && m.put_groups == 40 && m.put_epoch == 7 && !g.taken);
+    assert(ps5_balloon_retire_many(&ops, &g, 1, true) == 0 && m.puts == 1);                                  /* idempotent */
+    /* No run of that many groups: nothing taken, nothing to retire; a core without runs is refused up front. */
+    memset(&g, 0, sizeof(g));
+    m.refuse_take = true;
+    assert(ps5_balloon_take_run(&ops, &g, 40, area) == -EBUSY && !g.taken && g.run_groups == 0);
+    assert(ps5_balloon_retire_many(&ops, &g, 1, true) == 0 && m.puts == 1);
+    ops.take_run = 0;
+    assert(ps5_balloon_take_run(&ops, &g, 40, area) == -EINVAL);
+}
+
 int main(void)
 {
     static uint8_t area[N * G];
@@ -111,7 +161,7 @@ int main(void)
 
     /* A buffer of 12 groups: taken one by one, mapped in runs (0-3, 4-5, 6, 7-10, 11), unmapped in one call, returned one by one. */
     fresh(&m, N);
-    struct ps5_balloon_ops ops = {take, map, unmap, put, &m};
+    struct ps5_balloon_ops ops = {.take = take, .map = map, .unmap = unmap, .put = put, .opaque = &m};
     memset(groups, 0, sizeof(groups));
     assert(ps5_balloon_take_many(&ops, groups, 12, area, &taken) == 0 && taken == 12 && m.gets == 12);
     for (unsigned i = 0; i < 12; i++) assert(groups[i].va == area + i * G && groups[i].taken && !groups[i].mapped);
@@ -163,6 +213,7 @@ int main(void)
     stuck.refuse = false;
     assert(!ps5_balloon_retry_visit(retry, retire_bo, &retired_bos));
     assert(retired_bos == 2);
-    puts("PS5_BALLOON_HEAP PASS: many-group take/map in SDK runs, one-call unmap, marker-gated return, refused unmap/PUT retained, partial take rolled back");
+    test_run();
+    puts("PS5_BALLOON_HEAP PASS: many-group take/map in SDK runs, one-call unmap, marker-gated return, refused unmap/PUT retained, partial take rolled back, a run is one take / map / unmap / put_run");
     return 0;
 }

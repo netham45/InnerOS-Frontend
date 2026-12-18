@@ -73,7 +73,7 @@ static void poll_retries(void)
     assert(f.queries == 40 && f.targets == 0);            /* 40 ticks before the balloon exists: asked every tick, nothing set */
     assert(f.notes_query == 1 && f.query_rc == -6);       /* the failure is reported once, not 40 times */
     ps5_balloon_policy_poll(&p, &io, &last);              /* the guest booted: the next tick works, no restart needed */
-    assert(f.targets == 1 && f.target == PG(128 * MIB * 17 / 16) && f.query_rc == 0 && f.notes_query == 2);
+    assert(f.targets == 1 && f.target == PG(256 * MIB * 17 / 16) && f.query_rc == 0 && f.notes_query == 2);
     /* a truncated free-memory walk is still acted on */
     struct fake g = {.now = 100000, .free_bytes = 4000 * MIB, .exact = false};
     io.ctx = &g;
@@ -88,20 +88,21 @@ int main(void)
     poll_retries();
     struct world w = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true}};
 
-    /* No context, nothing held: the balloon stays out of the way. */
-    assert(!tick(&w, 250));
-    assert(w.in.target_pages == 0);
-
-    /* A Venus context appears with plenty of direct memory: the base reserve, with the dust margin. */
-    w.in.contexts = 1;
+    /* No context yet: the standing reserve is held anyway (a game's first buffers come within milliseconds of its context, before a guest can inflate). */
     assert(tick(&w, 250));
-    assert(w.in.target_pages == PG(128 * MIB * 17 / 16));
+    assert(w.in.target_pages == PG(256 * MIB * 17 / 16));
+    assert(!tick(&w, 250));
+
+    /* A Venus context appears with plenty of direct memory: the base reserve is what is already held. */
+    w.in.contexts = 1;
+    assert(!tick(&w, 250));
+    assert(w.in.target_pages == PG(256 * MIB * 17 / 16));
     assert(!tick(&w, 250));                                 /* steady */
 
     /* Direct memory runs down: the reserve follows, immediately, in tiers. */
     w.p.last_ms = 0, w.p.drain_bps = 0;                      /* a step in free memory, not a drain: isolate the tier */
     w.in.direct_free_bytes = 1500 * MIB;
-    assert(tick(&w, 250) && w.in.target_pages == PG(256 * MIB * 17 / 16));
+    assert(tick(&w, 250) && w.in.target_pages == PG(384 * MIB * 17 / 16));
     w.p.last_ms = 0, w.p.drain_bps = 0;                      /* a step in free memory, not a drain: isolate the tier */
     w.in.direct_free_bytes = 800 * MIB;
     assert(tick(&w, 250) && w.in.target_pages == PG(512 * MIB * 17 / 16));
@@ -149,10 +150,10 @@ int main(void)
     {
         struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1}};
 
-        assert(tick(&s, 250) && s.in.target_pages == PG(128 * MIB * 17 / 16));
+        assert(tick(&s, 250) && s.in.target_pages == PG(256 * MIB * 17 / 16));
         s.in.starved_bytes = 1200 * MIB;
         assert(tick(&s, 250));
-        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_MAX * 17 / 16));   /* 128 + 2 * 1200 caps at the maximum */
+        assert(s.in.target_pages == PG(PS5_BALLOON_RESERVE_MAX * 17 / 16));   /* 256 + 2 * 1200 caps at the maximum */
         assert(!tick(&s, 30000));                           /* still boosted, nothing to change */
         assert(!tick(&s, 20000));                           /* ... but lowering waits for calm memory AND the boost to end */
         assert(s.p.boost_until_ms > s.in.now_ms);
@@ -167,7 +168,7 @@ int main(void)
                 steps++;
             }
         }
-        assert(s.in.target_pages == PG(128 * MIB * 17 / 16));
+        assert(s.in.target_pages == PG(256 * MIB * 17 / 16));
         assert(steps >= 9);
     }
 
@@ -179,24 +180,25 @@ int main(void)
         for (int i = 0; i < 200; i++)
             tick(&s, 2000);
         assert(s.in.target_pages >= PG(400 * MIB));
-        assert(s.in.target_pages == PG(400 * MIB + 128 * MIB * 17 / 16));
+        assert(s.in.target_pages == PG(400 * MIB + 256 * MIB * 17 / 16));
         /* the last context goes: the reserve is kept for the idle time, then given back down to the loans */
         s.in.contexts = 0;
-        assert(!tick(&s, 10000) && s.in.target_pages == PG(400 * MIB + 128 * MIB * 17 / 16));
+        assert(!tick(&s, 10000) && s.in.target_pages == PG(400 * MIB + 256 * MIB * 17 / 16));
         for (int i = 0; i < 100; i++)
             tick(&s, 2000);
-        assert(s.in.target_pages == PG(400 * MIB));
+        assert(s.in.target_pages == PG(400 * MIB + 256 * MIB * 17 / 16));        /* no context for 30 s: down to the standing floor above the loans, not to nothing */
         s.in.lent_bytes = 0;
         for (int i = 0; i < 100; i++)
             tick(&s, 2000);
-        assert(s.in.target_pages == 0);
+        assert(s.in.target_pages == PG(256 * MIB * 17 / 16));
     }
 
-    /* Tight memory with no context: nothing is raised for nobody. */
+    /* Tight memory with no context: only the standing floor is raised, not the tight tiers for nobody. */
     {
         struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 10 * MIB, .free_exact = true}};
 
-        assert(!tick(&s, 250) && s.in.target_pages == 0);
+        assert(tick(&s, 250) && s.in.target_pages == PG(256 * MIB * 17 / 16));
+        assert(!tick(&s, 250));
     }
     /* The free-memory walk gave up (a fragmented pool): the bytes are a lower bound, the pool is tight, and memory is never "calm". */
     {
@@ -209,13 +211,13 @@ int main(void)
         s.in.free_exact = true;
         for (int i = 0; i < 100; i++)
             tick(&s, 2000);
-        assert(s.in.target_pages == PG(128 * MIB * 17 / 16));
+        assert(s.in.target_pages == PG(256 * MIB * 17 / 16));
     }
     /* A pool that drains fast gets a reserve for what the next 30 s will take (BL4: ~2 GiB in 90 s), before the tiers say so. */
     {
         struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 6000 * MIB, .free_exact = true, .contexts = 1}};
 
-        assert(tick(&s, 1000) && s.in.target_pages == PG(128 * MIB * 17 / 16));
+        assert(tick(&s, 1000) && s.in.target_pages == PG(256 * MIB * 17 / 16));
         for (int i = 0; i < 12; i++) {
             s.in.direct_free_bytes -= 23 * MIB;                    /* 23 MiB/s, one tick a second */
             tick(&s, 1000);
