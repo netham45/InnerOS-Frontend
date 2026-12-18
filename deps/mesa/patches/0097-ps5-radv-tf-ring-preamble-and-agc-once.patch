@@ -1,0 +1,71 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the tessellation ring registers are written by every part's preamble again; AGC is handed a ring once, not on every device switch
+
+0090 left VGT_TF_RING_SIZE / VGT_HS_OFFCHIP_PARAM / VGT_TF_MEMORY_BASE to AGC alone (sceAgcDriverSetTFRing) and stopped writing them in
+the preamble. AGC's call needs an idle GPU, the registers are global and the ring is per device (the HS/LS shaders write their tessellation
+factors through ring descriptors that name this device's ring; the fixed-function tessellator reads the register's ring), and a process
+has several devices (SotTR: four). So every switch between devices drained the GPU (0096 made that wait correct, and expensive: Launcher
+pf129), and between a switch and the next the system may take the ring at a suspend point between two parts and leave other values in the
+registers (the GPU state is lost there, see radv_split_cmd_stream_if_due), after which nothing writes this device's ring back.
+
+The preamble, which every part starts with, writes the three registers again (as stock RADV does, in every IB's preamble), so the registers
+are the submitting device's own in stream order with no idle GPU and no AGC call. AGC is still handed a ring, but only while it holds none:
+the first use, and after the ring it was given was freed (radv_ps5_queue_defer_bo forgets it). 0096's re-check after the unlocked wait stays
+for that call. Not changed: the one-time sceAgcDriverSetHsOffchipParam.
+---
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -441,14 +441,11 @@
+ 
+    radv_cs_add_buffer(device->ws, cs->b, tess_rings_bo);
+ 
+-   /* A winsys that takes the ring itself (ctx_set_tess_factor_ring: the PS5's, which hands it to sceAgcDriverSetTFRing and the
+-    * off-chip size to sceAgcDriverSetHsOffchipParam) owns VGT_TF_RING_SIZE, VGT_HS_OFFCHIP_PARAM and VGT_TF_MEMORY_BASE: the system
+-    * writes them by MMIO, restores them from the process's context only at process start, and writes them back nowhere on a
+-    * handoff of the graphics ring. A SET_UCONFIG_REG of ours at the start of every part would leave our ring in the registers
+-    * for whoever runs next. The values are the ones the winsys hands over (the same va, size and hs_offchip_param). */
+-   if (device->ws->ctx_set_tess_factor_ring)
+-      return;
+-
++   /* A ring register write is part of every part's preamble on every winsys, the PS5's included: the registers are global, the ring
++    * (and with it the tessellation factor ring this queue's shaders write through their ring descriptors) is per device, and the
++    * system writes the registers back nowhere on a handoff of the graphics ring. The PS5 winsys also hands a ring to AGC
++    * (ctx_set_tess_factor_ring) once, while it holds none, but that call needs an idle GPU, so it cannot follow every switch between
++    * the devices of a process. */
+    ac_emit_cp_tess_rings(cs->b, &pdev->info, va);
+ }
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1152,22 +1152,18 @@
+    if (pf.t0)
+       radv_ps5_pf_emit(pf, RADV_LOCK_WAIT, pf_wait_lock, pf_locked, pf_id, origin.queue, 0);
+ #endif
+-   /* AGC owns the tessellation factor ring's registers: the ring is handed to
+-    * it, after the GPU has finished with the one it held.
++   /* AGC is handed a tessellation factor ring once, while it holds none (the first use, and after the ring it was given was freed:
++    * radv_ps5_queue_defer_bo forgets it). The registers the draws use are written by the preamble of every part
++    * (radv_emit_tess_factor_ring), so a switch to another device's ring needs no AGC call and no idle GPU: the CP writes them in
++    * stream order. sceAgcDriverSetTFRing itself waits for an idle GPU, so calling it on every switch between the devices of a
++    * process (SotTR has four) serialised the GPU.
+     *
+-    * The registers are global, and radv_ps5_queue_wait_unlocked drops
+-    * submit_lock while the GPU drains. A submitter whose ring is still the
+-    * cached one sees no change and may claim and run in that window, and a
+-    * submitter that changed the ring may have set the cache meanwhile. So the
+-    * change is decided again after every wait: only when nothing was submitted
+-    * and the cached ring did not move since the wait began is the GPU idle
+-    * under the lock, and only then is the ring handed over (the upstream PS5
+-    * recipe waited with the lock held, which this is equivalent to). */
++    * radv_ps5_queue_wait_unlocked drops submit_lock while the GPU drains. Another submitter may take the lock meanwhile, claim and run,
++    * or hand AGC a ring itself. So the decision is made again after every wait: AGC is called only when nothing was submitted since the
++    * wait began and it still holds none (the upstream PS5 recipe waited with the lock held, which this is equivalent to). */
+    bool change_tf_ring;
+    for (;;) {
+-      change_tf_ring = ctx->tess_factor_ring_va &&
+-         (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
+-          ctx->tess_factor_ring_size != queue->tess_factor_ring_size);
++      change_tf_ring = ctx->tess_factor_ring_va && !queue->tess_factor_ring_va;
+       if (!change_tf_ring)
+          break;
+       const uint64_t waited_seq = queue->submitted_seq;
