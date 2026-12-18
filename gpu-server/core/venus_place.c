@@ -87,8 +87,11 @@ bool venus_place_parse(const char *text, struct venus_place_config *cfg)
     return true;
 }
 
+#include <stdatomic.h>
 #if defined(PS5WL_PS5) || defined(__FreeBSD__)
-static size_t place_size; /* the set size the kernel took for a read; the same is used to write */
+/* The set size the kernel took for a read; the same is used to write.  Every ring thread and stream worker reads its mask at start, so concurrent first calls
+ * store the same value (found by ThreadSanitizer in tests/venus-context-teardown.c). */
+static _Atomic size_t place_size;
 #endif
 
 bool venus_place_get(uint64_t *mask, size_t *size)
@@ -102,7 +105,7 @@ bool venus_place_get(uint64_t *mask, size_t *size)
     for (size_t sz = 8; sz <= sizeof(raw); sz *= 2) {
         memset(raw, 0, sizeof(raw));
         if (!pthread_getaffinity_np(pthread_self(), sz, (cpuset_t *)raw)) {
-            place_size = sz;
+            atomic_store_explicit(&place_size, sz, memory_order_relaxed);
             *size = sz;
             *mask = raw[0];
             return true;
@@ -125,14 +128,14 @@ bool venus_place_get(uint64_t *mask, size_t *size)
 int venus_place_set(uint64_t mask)
 {
 #if defined(PS5WL_PS5) || defined(__FreeBSD__)
-    if (!place_size) {
+    if (!atomic_load_explicit(&place_size, memory_order_relaxed)) {
         uint64_t cur;
         size_t sz;
         if (!venus_place_get(&cur, &sz)) return EINVAL;
     }
     uint64_t raw[16] = {0};
     raw[0] = mask;
-    return pthread_setaffinity_np(pthread_self(), place_size, (const cpuset_t *)raw);
+    return pthread_setaffinity_np(pthread_self(), atomic_load_explicit(&place_size, memory_order_relaxed), (const cpuset_t *)raw);
 #elif defined(__linux__)
     cpu_set_t set;
     CPU_ZERO(&set);

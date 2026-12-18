@@ -2195,3 +2195,15 @@ and fatal; its only reports are the test's own global `calln`, read before the r
   ring decoders (`resource_mutex` destroyed with the ring under ring_mutex), `wait_ring` (ring threads joined first), the per-context gpud fence thread and context
   record (unlinked, callbacks cleared, pins drained, thread joined, render context removed, then freed), `pool_lock`, and the 0113/0115 feeder (it touches the singleton
   queue, its own job and ring words only: no per-device object, so a device destroy leaves it nothing to lock).
+
+### The real-code teardown test (`tests/venus-context-teardown.c`)
+
+12 (or 8, or 15) threads each build a real `vkr_context` (the pinned libvulkan loader is dlopened; no instance), import a shared-memory resource for the ring, create a ring as
+`vkCreateRingMESA` does, start a ring monitor with a 5 us period and the ring thread (which starts the stream workers), write 300 empty `vkQueueBindSparse` commands (each takes the
+submit gate on the ring thread) on a fake device and queue, meet at a barrier with the commands still queued and call `vkr_context_destroy` together, 30 to 40 rounds.  The PS5
+variant of the renderer is built for the Linux host for it (`-DPS5WL_PS5=1`, `-DPS5WL_HOST_PS5_VKR=1`, `tests/host-ps5-stubs`: the submit gate and the rest of the
+PS5WL_PS5 code of the vkr sources are not in the plain host build).  Results on kvmhost: clean under ThreadSanitizer (with `tests/tsan-c11-shim.c`), under ASan/UBSan and plain, at
+8, 12 and 15.  With 0159 and 0162 reverted the same test fails at once: 228 locks and 228 unlocks of destroyed mutexes, races on the ring list, a destroy of a locked mutex, and
+`assert(ring == __next && "use _safe iterator")` in the monitor thread walking freed rings (the pf160/pf167 writer, in the real code).  The run also found one race in gpud's own
+code, now fixed: `place_size` in `venus_place.c` was written unsynchronized by every ring thread's first `venus_place_get` (same value; now atomic).
+Exit 77 (skipped) when libvulkan cannot be loaded.

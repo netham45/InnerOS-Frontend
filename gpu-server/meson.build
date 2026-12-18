@@ -207,6 +207,20 @@ if not meson.is_cross_build()
   venus_streams = executable('venus-streams-test', 'tests/venus-streams.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
   test('venus-streams', venus_streams, timeout: 600) # ~160 s under MALLOC_PERTURB_ (a 40 MiB arena per fixture)
+  if host_machine.system() == 'linux'
+    # The PS5 variant of the renderer (the submit gate and the other PS5WL_PS5 code of the vkr sources) built for the Linux host: real contexts torn down in bursts
+    # (tests/venus-context-teardown.c; run under ThreadSanitizer for 0159/0162).  Skipped (exit 77) when libvulkan cannot be loaded.
+    ps5_host_args = ['-DPS5WL_PS5=1', '-DPS5WL_HOST_PS5_VKR=1']
+    ps5_host_inc = [inc, include_directories('tests/host-ps5-stubs')]
+    vkr_ps5_host = static_library('vkr-ps5-host', sources, gen, 'core/gpud_threads.c', 'core/venus_metrics.c', 'tests/host-ps5-stubs/host_ps5_stubs.c',
+      c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps)
+    context_teardown = executable('venus-context-teardown-test', 'tests/venus-context-teardown.c',
+      link_with: vkr_ps5_host, c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
+      override_options: ['b_ndebug=false'])
+    foreach burst : ['8', '12', '15']   # the console closes 8 to 15 contexts within a few hundred milliseconds
+      test('venus-context-teardown-' + burst, context_teardown, args: [burst, '30'], timeout: 300)
+    endforeach
+  endif
   test('venus-place', executable('venus-place-test', 'tests/venus-place.c', 'core/venus_place.c',
     include_directories: inc, dependencies: threads, override_options: ['b_ndebug=false']))
   test('venus-render-workers', executable('venus-render-workers-test',

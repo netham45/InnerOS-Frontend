@@ -112,7 +112,8 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
     uintptr_t ip = 0, sp = 0, fp = 0;
     t->stack_top = 0;
     if (context && atomic_load_explicit(&t->in_batch, memory_order_relaxed)) {
-#ifdef PS5WL_PS5
+/* PS5WL_HOST_PS5_VKR: the host build of the PS5 variant of the renderer (tests/venus-context-teardown.c) decodes the Linux ucontext */
+#if defined(PS5WL_PS5) && !defined(PS5WL_HOST_PS5_VKR)
         /* Firmware sigaction prefix also used by gpud_stall_sample.h. */
         const mcontext_t *mc = &((const struct {
             unsigned char native_prefix[64]; mcontext_t machine;
