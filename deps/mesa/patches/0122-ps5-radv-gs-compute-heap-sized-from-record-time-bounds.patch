@@ -1,0 +1,481 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the heap of a geometry shader run as compute draw whose demand is known at record time is sized from that bound, never dropping a draw the 64 MiB heap would have drawn
+
+Every command buffer that ran a GS-as-compute draw (pacbrew recipe patch 0004, radv_gs_compute_heap) kept a 64 MiB BO until it was destroyed: 256 MiB over four devices
+in the Borderlands 4 run of 2026-12-18 (the exact 65536K buckets of the host-memory radv devices line), 7% of the 3.5 GiB host pool.
+
+The heap is a GPU bump allocator and a draw that does not fit draws nothing, so the heap may only be smaller where a draw's demand is known when it is recorded.  That is
+the primitive restart draw of CPU-known counts (radv_gs_compute_draw_view): the unrolled index buffer and the setup pass's vertex outputs, count buffer and output indices
+are bounded by the counts alone (restarts only shorten the unrolled draw).  Indirect draws, byte-count draws and tessellation (their counts are written by the GPU) keep
+the 64 MiB heap, shared as before.
+
+winsys/ps5/radv_ps5_gs_heap.h (pure, host-tested): the bound (aligned as poly_heap_alloc_offs does), the bounded heap's bookkeeping and sizing.  radv_cmd_buffer.c:
+radv_gs_compute_heap takes the draw's bound; a bounded draw is promised its bytes of the command buffer's bounded heap, and one that does not fit what is left gets a new
+heap, at least twice the old one and at least the draw, the old one kept until reset (the earlier draws still read it, each draw having its own heap address); the first
+heap of a recording is the device's peak at least.  radv_gs_compute_bheaps_reset (reset, destroy) frees the heaps a recording outgrew, keeps a single one unless it is more than
+twice what the peak asks for, and raises the device's peak.  Restart draws no longer share the 64 MiB heap, so draws that shared it with them have more room, not less.  A
+bound above what the 64 MiB heap can hold goes to it, as ever (that draw is dropped there too).
+
+Console only, untested on the console; radv_cmd_buffer.c, radv_cmd_buffer.h and radv_device.h were not compiled here (generated Mesa headers).  [INFERENCE] that the model of
+the two shaders' allocations in the host test is the shaders' (read from cl/radv_gs_compute.cl, not run).
+---
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -27,6 +27,7 @@
+ #include "radv_radeon_winsys.h"
+ #include "radv_sdma.h"
+ #include "radv_shader.h"
++#include "util/u_atomic.h"
+ #include "radv_shader_object.h"
+ #include "radv_tracepoints.h"
+ #include "sid.h"
+@@ -1198,6 +1199,7 @@
+ }
+ 
+ static void radv_destroy_msrtss_transients(struct radv_cmd_buffer *cmd_buffer);
++static void radv_gs_compute_bheaps_reset(struct radv_cmd_buffer *cmd_buffer, bool destroy);
+ 
+ static void
+ radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+@@ -1238,6 +1240,9 @@
+       if (cmd_buffer->gs_compute_heap)
+          radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gs_compute_heap);
+ 
++      radv_gs_compute_bheaps_reset(cmd_buffer, true);
++      util_dynarray_fini(&cmd_buffer->gs_compute_old_heaps);
++
+       if (cmd_buffer->gfx9_eop_bug_bo_tmz) {
+          radv_rmv_log_command_buffer_bo_destroy(device, cmd_buffer->gfx9_eop_bug_bo_tmz);
+          radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gfx9_eop_bug_bo_tmz);
+@@ -1303,6 +1308,7 @@
+ 
+       cmd_buffer->accel_struct_buffers = _mesa_pointer_set_create(NULL);
+       cmd_buffer->ray_history = UTIL_DYNARRAY_INIT;
++      cmd_buffer->gs_compute_old_heaps = UTIL_DYNARRAY_INIT;
+       list_inithead(&cmd_buffer->msrtss_transients);
+    }
+ 
+@@ -1356,6 +1362,7 @@
+    }
+ 
+    util_dynarray_clear(&cmd_buffer->ray_history);
++   radv_gs_compute_bheaps_reset(cmd_buffer, false);
+ 
+    radv_destroy_msrtss_transients(cmd_buffer);
+ 
+@@ -14238,8 +14245,9 @@
+ static void radv_gs_compute_meta_pass(struct radv_cmd_buffer *cmd_buffer, enum radv_gs_compute_meta meta,
+                                       uint64_t args_va, uint32_t x);
+ 
+-#define RADV_GS_COMPUTE_HEAP_SIZE   (64u << 20)
++#define RADV_GS_COMPUTE_HEAP_SIZE   RADV_PS5_GS_HEAP_MAX
+ #define RADV_GS_COMPUTE_HEAP_HEADER 256u
++#define RADV_GS_COMPUTE_HEAP_OVERHEAD (RADV_GS_COMPUTE_HEAP_HEADER + RADV_GS_COMPUTE_HEAP_GUARD)
+ 
+ static uint64_t
+ radv_gs_compute_upload(struct radv_cmd_buffer *cmd_buffer, unsigned size, const void *data, void **ptr)
+@@ -14271,43 +14279,100 @@
+    return cmd_buffer->state.shader_query_buf_va;
+ }
+ 
+-/* The command buffer's heap, its header (struct poly_heap) first. Each
+- * recording sets it up at its first use, once the work of an earlier
+- * execution of the command buffer, which may still read it, is done. */
++/* The heap a draw takes its space from, its header (struct poly_heap) first, and the header's size.  Each recording sets a heap up at its first use, once the work of
++ * an earlier execution of the command buffer, which may still read it, is done.
++ *
++ * A draw whose demand is bounded at record time (heap_bound, radv_ps5_gs_heap.h) takes it from the command buffer's bounded heap, sized from those bounds, so it is
++ * never dropped for want of room that the 64 MiB heap would have had; every other draw (heap_bound RADV_PS5_GS_HEAP_UNBOUNDED) takes it from the 64 MiB heap, as ever.
++ * A bounded draw that does not fit what is left of the bounded heap gets a new, larger one: the old one is kept until reset, the earlier draws still read it. */
+ static uint64_t
+-radv_gs_compute_heap(struct radv_cmd_buffer *cmd_buffer)
++radv_gs_compute_heap(struct radv_cmd_buffer *cmd_buffer, uint64_t heap_bound, uint32_t *heap_size)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const bool bounded = heap_bound != RADV_PS5_GS_HEAP_UNBOUNDED;
++   struct radeon_winsys_bo **heap = bounded ? &cmd_buffer->gs_compute_bheap : &cmd_buffer->gs_compute_heap;
++   bool *ready = bounded ? &cmd_buffer->state.gs_compute_bheap_ready : &cmd_buffer->state.gs_compute_heap_ready;
++   uint32_t bytes = RADV_GS_COMPUTE_HEAP_SIZE;
+ 
+-   if (!cmd_buffer->gs_compute_heap) {
+-      VkResult result = radv_bo_create(device, &cmd_buffer->vk.base, RADV_GS_COMPUTE_HEAP_SIZE, 4096,
+-                                       RADEON_DOMAIN_VRAM, RADEON_FLAG_NO_INTERPROCESS_SHARING,
+-                                       RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &cmd_buffer->gs_compute_heap);
++   if (bounded) {
++      bytes = radv_ps5_gs_bheap_next_size(&cmd_buffer->gs_compute_bslot, heap_bound,
++                                          p_atomic_read(&device->ps5_gs_bheap_peak), RADV_GS_COMPUTE_HEAP_OVERHEAD);
++      if (bytes && *heap) {
++         util_dynarray_append(&cmd_buffer->gs_compute_old_heaps, *heap);
++         *heap = NULL;
++         cmd_buffer->gs_compute_bslot = (struct radv_ps5_gs_bheap){0};
++      }
++      if (bytes)
++         *ready = false;
++   }
++
++   if (!*heap) {
++      VkResult result = radv_bo_create(device, &cmd_buffer->vk.base, bytes, 4096, RADEON_DOMAIN_VRAM,
++                                       RADEON_FLAG_NO_INTERPROCESS_SHARING, RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true,
++                                       heap);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd_buffer->vk, result);
+          return 0;
+       }
++      if (bounded)
++         radv_ps5_gs_bheap_adopt(&cmd_buffer->gs_compute_bslot, (*heap)->size, RADV_GS_COMPUTE_HEAP_OVERHEAD);
+    }
++   if (bounded) {
++      radv_ps5_gs_bheap_take(&cmd_buffer->gs_compute_bslot, heap_bound);
++      cmd_buffer->gs_compute_bneed = radv_ps5_gs_heap_sat_add(cmd_buffer->gs_compute_bneed, heap_bound);
++   }
+ 
+-   const uint64_t va = radv_buffer_get_va(cmd_buffer->gs_compute_heap);
+-   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, cmd_buffer->gs_compute_heap);
++   const uint64_t va = radv_buffer_get_va(*heap);
++   const uint32_t size = (uint32_t)((*heap)->size - RADV_GS_COMPUTE_HEAP_OVERHEAD);
++   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, *heap);
+ 
+-   if (!cmd_buffer->state.gs_compute_heap_ready) {
++   if (!*ready) {
+       cmd_buffer->state.flush_bits |=
+          RADV_CMD_FLAG_PS_PARTIAL_FLUSH | RADV_CMD_FLAG_VS_PARTIAL_FLUSH | RADV_CMD_FLAG_CS_PARTIAL_FLUSH;
+       radv_emit_cache_flush(cmd_buffer);
+ 
+       const struct poly_heap header = {
+          .base = va + RADV_GS_COMPUTE_HEAP_HEADER,
+-         .size = RADV_GS_COMPUTE_HEAP_SIZE - RADV_GS_COMPUTE_HEAP_HEADER - RADV_GS_COMPUTE_HEAP_GUARD,
++         .size = size,
+       };
+       radv_write_data(cmd_buffer, V_371_MICRO_ENGINE, va, sizeof(header) / 4, (const uint32_t *)&header, false);
+       cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_INV_VCACHE | RADV_CMD_FLAG_INV_SCACHE;
+-      cmd_buffer->state.gs_compute_heap_ready = true;
++      *ready = true;
+    }
++   if (heap_size)
++      *heap_size = size;
+    return va;
+ }
+ 
++/* At reset or destroy (the GPU is done with the heaps): the bounded heaps of the recording go, except the one of a recording that needed only one, which the next
++ * recording of the same size reuses.  What the recording's bounded draws promised sets the device's peak, the next first heap's size; a kept heap that is twice
++ * what the peak asks for goes too. */
++static void
++radv_gs_compute_bheaps_reset(struct radv_cmd_buffer *cmd_buffer, bool destroy)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const bool chunked = util_dynarray_num_elements(&cmd_buffer->gs_compute_old_heaps, struct radeon_winsys_bo *) != 0;
++
++   util_dynarray_foreach (&cmd_buffer->gs_compute_old_heaps, struct radeon_winsys_bo *, old)
++      radv_bo_destroy(device, &cmd_buffer->vk.base, *old);
++   util_dynarray_clear(&cmd_buffer->gs_compute_old_heaps);
++
++   const uint32_t peak = radv_ps5_gs_heap_peak(p_atomic_read(&device->ps5_gs_bheap_peak), cmd_buffer->gs_compute_bneed);
++   p_atomic_set(&device->ps5_gs_bheap_peak, peak);
++   cmd_buffer->gs_compute_bneed = 0;
++
++   if (!cmd_buffer->gs_compute_bheap)
++      return;
++   if (destroy || chunked ||
++       !radv_ps5_gs_bheap_keep(cmd_buffer->gs_compute_bheap->size, peak, RADV_GS_COMPUTE_HEAP_OVERHEAD)) {
++      radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gs_compute_bheap);
++      cmd_buffer->gs_compute_bheap = NULL;
++      cmd_buffer->gs_compute_bslot = (struct radv_ps5_gs_bheap){0};
++   } else {
++      cmd_buffer->gs_compute_bslot.avail = cmd_buffer->gs_compute_bslot.cap;
++   }
++}
++
+ /* A graphics stage's descriptor sets, heaps, push constants and dynamic
+  * descriptors, for the stage run as a compute dispatch. */
+ static void
+@@ -14701,16 +14766,16 @@
+ radv_gs_compute_draw_gpu(struct radv_cmd_buffer *cmd_buffer, const struct radv_gs_compute_pipeline *gsc,
+                          bool indexed, uint64_t draw_va, uint64_t draw_count_va, uint32_t draw_index,
+                          uint64_t byte_count_va, uint32_t byte_offset, uint32_t byte_stride,
+-                         const struct radv_gs_compute_tess_stream *tess)
++                         const struct radv_gs_compute_tess_stream *tess, uint64_t heap_bound)
+ {
+    struct radv_cmd_state *state = &cmd_buffer->state;
+    const struct radv_dynamic_state *d = &state->dynamic;
+ 
+-   const uint64_t heap_va = radv_gs_compute_heap(cmd_buffer);
++   uint32_t heap_size;
++   const uint64_t heap_va = radv_gs_compute_heap(cmd_buffer, heap_bound, &heap_size);
+    if (!heap_va)
+       return;
+    const uint64_t heap_base = heap_va + RADV_GS_COMPUTE_HEAP_HEADER;
+-   const uint32_t heap_size = RADV_GS_COMPUTE_HEAP_SIZE - RADV_GS_COMPUTE_HEAP_HEADER - RADV_GS_COMPUTE_HEAP_GUARD;
+ 
+    enum mesa_prim mode = tess ? tess->mode : radv_gs_compute_input_prim(d->vk.ia.primitive_topology);
+    uint64_t index_va = 0;
+@@ -14843,7 +14908,7 @@
+    const struct radv_dynamic_state *d = &state->dynamic;
+    const struct radv_gs_compute_tess_info *tess = &gsc->tess;
+ 
+-   const uint64_t heap_va = radv_gs_compute_heap(cmd_buffer);
++   const uint64_t heap_va = radv_gs_compute_heap(cmd_buffer, RADV_PS5_GS_HEAP_UNBOUNDED, NULL);
+    if (!heap_va)
+       return;
+ 
+@@ -14952,7 +15017,8 @@
+                                                        : MESA_PRIM_TRIANGLES,
+       .params_va = params_va,
+    };
+-   radv_gs_compute_draw_gpu(cmd_buffer, gsc, false, out_draw_va, 0, draw_index, 0, 0, 0, &stream);
++   radv_gs_compute_draw_gpu(cmd_buffer, gsc, false, out_draw_va, 0, draw_index, 0, 0, 0, &stream,
++                            RADV_PS5_GS_HEAP_UNBOUNDED);
+ }
+ 
+ static const struct radv_gs_compute_pipeline *
+@@ -14962,6 +15028,28 @@
+    return pipeline ? pipeline->base.gs_compute : radv_gs_compute_objects(cmd_buffer);
+ }
+ 
++/* The most a primitive restart draw (radv_gs_compute_draw_view) takes from a heap (radv_ps5_gs_heap.h), or RADV_PS5_GS_HEAP_UNBOUNDED when the 64 MiB heap could not
++ * hold it either.  The same counts as radv_gs_compute_unroll and radv_gs_compute_setup use, from the CPU's. */
++static uint64_t
++radv_gs_compute_restart_heap_bound(const struct radv_cmd_buffer *cmd_buffer, const struct radv_gs_compute_pipeline *gsc,
++                                   const struct radv_draw_info *info)
++{
++   const struct radv_cmd_state *state = &cmd_buffer->state;
++   const enum mesa_prim mode = radv_gs_compute_input_prim(state->dynamic.vk.ia.primitive_topology);
++   const uint32_t verts_per_prim = mesa_vertices_per_prim(mode);
++   const uint64_t max_prims = info->count <= INT32_MAX ? u_decomposed_prims_for_vertices(mode, info->count) : 0;
++   const uint64_t max_verts = max_prims * verts_per_prim;
++   const uint64_t out_prims =
++      max_verts <= INT32_MAX ? u_decomposed_prims_for_vertices(u_decomposed_prim(mode), (int)max_verts) : 0;
++
++   return radv_ps5_gs_heap_bound(
++      radv_ps5_gs_heap_restart_need(max_prims, verts_per_prim, radv_get_vgt_index_size(state->index_buffer.index_type),
++                                    out_prims, info->instance_count, util_bitcount64(gsc->vs_outputs),
++                                    gsc->info.count_words * 4, gsc->info.max_indices,
++                                    gsc->info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED),
++      RADV_GS_COMPUTE_HEAP_OVERHEAD);
++}
++
+ /* A draw whose counts the CPU knows, for one view (radv_gs_compute_draw). */
+ static void
+ radv_gs_compute_draw_view(struct radv_cmd_buffer *cmd_buffer, const struct radv_gs_compute_pipeline *gsc,
+@@ -14992,7 +15080,7 @@
+       const VkDrawIndexedIndirectCommand args = {info->count, info->instance_count, first, vertex_offset,
+                                                  info->first_instance};
+       radv_gs_compute_draw_gpu(cmd_buffer, gsc, true, radv_gs_compute_upload(cmd_buffer, sizeof(args), &args, NULL),
+-                               0, draw_id, 0, 0, 0, NULL);
++                               0, draw_id, 0, 0, 0, NULL, radv_gs_compute_restart_heap_bound(cmd_buffer, gsc, info));
+       return;
+    }
+ 
+@@ -15082,7 +15170,8 @@
+          if (gsc->tess.used)
+             radv_gs_compute_draw_tess(cmd_buffer, gsc, info->indexed, draw_va, info->count_va, i, 0, 0, 0);
+          else
+-            radv_gs_compute_draw_gpu(cmd_buffer, gsc, info->indexed, draw_va, info->count_va, i, 0, 0, 0, NULL);
++            radv_gs_compute_draw_gpu(cmd_buffer, gsc, info->indexed, draw_va, info->count_va, i, 0, 0, 0, NULL,
++                                     RADV_PS5_GS_HEAP_UNBOUNDED);
+       }
+    }
+    cmd_buffer->state.gs_compute_view = 0;
+@@ -18160,7 +18249,7 @@
+                                       counterOffset, vertexStride);
+          else
+             radv_gs_compute_draw_gpu(cmd_buffer, gsc, false, args_va, 0, 0, pCounterInfo->addressRange.address,
+-                                     counterOffset, vertexStride, NULL);
++                                     counterOffset, vertexStride, NULL, RADV_PS5_GS_HEAP_UNBOUNDED);
+       }
+       cmd_buffer->state.gs_compute_view = 0;
+       return;
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -22,6 +22,7 @@
+ #include "radv_gs_compute.h"
+ #include "radv_pipeline_graphics.h"
+ #include "radv_video.h"
++#include "winsys/ps5/radv_ps5_gs_heap.h"
+ 
+ extern const struct vk_command_buffer_ops radv_cmd_buffer_ops;
+ 
+@@ -363,6 +364,8 @@
+ 
+    /* Whether this recording has set up gs_compute_heap. */
+    bool gs_compute_heap_ready;
++   /* Whether this recording has set up gs_compute_bheap. */
++   bool gs_compute_bheap_ready;
+    /* Whether the draw is a geometry shader's rasterization copy (its compute
+     * passes counted for the queries). */
+    bool gs_compute_rasterizing;
+@@ -584,6 +587,12 @@
+    /* The GPU heap of geometry shader draws run as compute whose counts live
+     * in memory (radv_gs_compute_abi.h). */
+    struct radeon_winsys_bo *gs_compute_heap;
++   /* The heap of the geometry shader draws run as compute whose demand is known when they are recorded (winsys/ps5/radv_ps5_gs_heap.h), what is left of it, the
++    * bytes those draws promised this recording, and the heaps it outgrew, kept until reset. */
++   struct radeon_winsys_bo *gs_compute_bheap;
++   struct radv_ps5_gs_bheap gs_compute_bslot;
++   uint64_t gs_compute_bneed;
++   struct util_dynarray gs_compute_old_heaps;
+    uint64_t gfx9_fence_va;
+    uint32_t gfx9_fence_idx;
+    uint64_t gfx9_eop_bug_va;
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -187,6 +187,9 @@
+     * time (RADV_TASK_EMU_*). */
+    struct radeon_winsys_bo *task_emu_bo;
+ 
++   /* The most the bounded GS-as-compute draws of one recording promised of a heap: sizes the next first heap (winsys/ps5/radv_ps5_gs_heap.h). */
++   uint32_t ps5_gs_bheap_peak;
++
+    struct radeon_winsys_bo *trace_bo;
+    struct radv_trace_data *trace_data;
+ 
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_gs_heap.h
+@@ -0,0 +1,148 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_GS_HEAP_H
++#define RADV_PS5_GS_HEAP_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The heaps of the geometry shaders run as compute (radv_cmd_buffer.c radv_gs_compute_heap) are GPU bump allocators, 64 MiB each however little they hold, and one
++ * per command buffer that ever ran such a draw.  A draw that does not fit draws nothing, so a heap may only be made smaller than 64 MiB for draws whose demand is
++ * known when they are recorded: then the heap is sized from that bound and the draw can never be dropped for want of room that the 64 MiB heap would have had.
++ *
++ * Known at record time: a draw of CPU-known counts with primitive restart (the GPU unrolls the index buffer, then sets up the draw): the unrolled index buffer and the
++ * setup pass's three allocations (vertex outputs, count buffer, output indices) are bounded by the counts alone, the restarts only shortening the unrolled draw.
++ * Not known: indirect draws, byte-count draws and tessellation (their counts are written by the GPU): these keep the 64 MiB heap, shared as before.
++ *
++ * The bounded draws of a recording take their space from one bounded heap, sized from the largest bounded demand a recording of this device had (a peak, the
++ * recordings repeat) and never less than the draw asks; a draw that does not fit what is left of it gets a larger heap of its own, the earlier one staying alive
++ * until the command buffer is reset (the earlier draws still read it). */
++
++#define RADV_PS5_GS_HEAP_MAX       (64u << 20)
++#define RADV_PS5_GS_HEAP_MIN       (1u << 20)
++#define RADV_PS5_GS_HEAP_STEP      (1u << 20)
++#define RADV_PS5_GS_HEAP_UNBOUNDED UINT64_MAX
++
++/* The bounded heap of a command buffer: cap is what its header's size says, avail what the bounded draws recorded so far have not yet been promised. */
++struct radv_ps5_gs_bheap {
++   uint32_t cap;
++   uint64_t avail;
++};
++
++static inline uint64_t
++radv_ps5_gs_heap_sat_mul(uint64_t a, uint64_t b)
++{
++   return a && b > UINT64_MAX / a ? UINT64_MAX : a * b;
++}
++
++static inline uint64_t
++radv_ps5_gs_heap_sat_add(uint64_t a, uint64_t b)
++{
++   return b > UINT64_MAX - a ? UINT64_MAX : a + b;
++}
++
++/* poly_heap_alloc_offs takes align(size, 16). */
++static inline uint64_t
++radv_ps5_gs_heap_alloc_bytes(uint64_t size)
++{
++   return size > UINT64_MAX - 15 ? UINT64_MAX : (size + 15) & ~UINT64_C(15);
++}
++
++/* The most a restart draw takes from the heap (radv_gs_compute_unroll, then radv_gs_compute_setup), in the order of the allocations.
++ *   max_prims      the unroll's bound: the input topology's primitives for the draw's count (0 above INT32_MAX, which the unroll refuses),
++ *   verts_per_prim of the input topology, index_size_B the draw's, instances the draw's,
++ *   out_prims      the decomposed topology's primitives for max_prims * verts_per_prim vertices (the longest the unrolled draw can be; unused above INT32_MAX),
++ *   vs_slots       the vertex shader's output slots, count_stride and max_indices the geometry shader's, dynamic_indexed its shape.
++ * The unrolled draw is no longer than max_prims * verts_per_prim and its decomposed primitive count no larger than out_prims, so each allocation of the setup is at
++ * most the one computed from them.  Above INT32_MAX vertices the setup refuses the draw before it allocates. */
++static inline uint64_t
++radv_ps5_gs_heap_restart_need(uint64_t max_prims, uint32_t verts_per_prim, uint32_t index_size_B, uint64_t out_prims,
++                              uint32_t instances, uint32_t vs_slots, uint32_t count_stride, uint32_t max_indices,
++                              bool dynamic_indexed)
++{
++   const uint64_t max_verts = radv_ps5_gs_heap_sat_mul(max_prims, verts_per_prim);
++   uint64_t need = radv_ps5_gs_heap_alloc_bytes(radv_ps5_gs_heap_sat_mul(max_verts, index_size_B));
++
++   if (max_verts > INT32_MAX)
++      return need;
++
++   const uint64_t input_prims = radv_ps5_gs_heap_sat_mul(out_prims, instances);
++   const uint64_t vs_B =
++      radv_ps5_gs_heap_sat_mul(radv_ps5_gs_heap_sat_mul(max_verts, instances), (uint64_t)vs_slots * 16);
++   const uint64_t count_B = radv_ps5_gs_heap_sat_mul(input_prims, count_stride);
++   const uint64_t index_B = dynamic_indexed ? radv_ps5_gs_heap_sat_mul(radv_ps5_gs_heap_sat_mul(input_prims, max_indices), 4) : 0;
++
++   need = radv_ps5_gs_heap_sat_add(need, radv_ps5_gs_heap_alloc_bytes(vs_B));
++   need = radv_ps5_gs_heap_sat_add(need, radv_ps5_gs_heap_alloc_bytes(count_B));
++   return radv_ps5_gs_heap_sat_add(need, radv_ps5_gs_heap_alloc_bytes(index_B));
++}
++
++/* A demand the 64 MiB heap cannot hold either (its draw is dropped there too) goes to the 64 MiB heap, as it always did. */
++static inline uint64_t
++radv_ps5_gs_heap_bound(uint64_t need, uint32_t overhead)
++{
++   return need > RADV_PS5_GS_HEAP_MAX - overhead ? RADV_PS5_GS_HEAP_UNBOUNDED : need;
++}
++
++/* The BO size, in whole steps and in [MIN, MAX], whose header size holds bytes. */
++static inline uint32_t
++radv_ps5_gs_bheap_size_for(uint64_t bytes, uint32_t overhead)
++{
++   const uint64_t want = radv_ps5_gs_heap_sat_add(bytes, overhead);
++
++   if (want >= RADV_PS5_GS_HEAP_MAX)
++      return RADV_PS5_GS_HEAP_MAX;
++   const uint64_t rounded = (want + RADV_PS5_GS_HEAP_STEP - 1) / RADV_PS5_GS_HEAP_STEP * RADV_PS5_GS_HEAP_STEP;
++   return rounded < RADV_PS5_GS_HEAP_MIN ? RADV_PS5_GS_HEAP_MIN : (uint32_t)rounded;
++}
++
++/* Whether the bounded draw (need < 64 MiB - overhead, see radv_ps5_gs_heap_bound) fits what is left of the heap: 0.  Else the size of the BO to create for it, the
++ * one in use (if any) being kept by the caller until reset.  The first heap of a recording is the device's peak at least; a replacement twice the one it replaces at
++ * least (a first recording of many small draws makes few heaps, not one per MiB). */
++static inline uint32_t
++radv_ps5_gs_bheap_next_size(const struct radv_ps5_gs_bheap *heap, uint64_t need, uint32_t peak, uint32_t overhead)
++{
++   if (heap->cap && need <= heap->avail)
++      return 0;
++
++   uint64_t want = need;
++   if (heap->cap) {
++      if (2 * (uint64_t)heap->cap > want)
++         want = 2 * (uint64_t)heap->cap;
++   } else if (peak > want) {
++      want = peak;
++   }
++   return radv_ps5_gs_bheap_size_for(want, overhead);
++}
++
++/* The heap just created at bo_size: nothing promised yet. */
++static inline void
++radv_ps5_gs_bheap_adopt(struct radv_ps5_gs_bheap *heap, uint32_t bo_size, uint32_t overhead)
++{
++   heap->cap = bo_size - overhead;
++   heap->avail = heap->cap;
++}
++
++/* Promises need bytes of the heap (the caller made sure it fits: radv_ps5_gs_bheap_next_size). */
++static inline void
++radv_ps5_gs_bheap_take(struct radv_ps5_gs_bheap *heap, uint64_t need)
++{
++   heap->avail -= need;
++}
++
++/* At reset, whether the one heap a recording used is kept for the next: not when it is twice what the peak asks for. */
++static inline bool
++radv_ps5_gs_bheap_keep(uint32_t bo_size, uint32_t peak, uint32_t overhead)
++{
++   return bo_size <= 2 * (uint64_t)radv_ps5_gs_bheap_size_for(peak, overhead);
++}
++
++/* The device's peak after a recording whose bounded draws promised total bytes. */
++static inline uint32_t
++radv_ps5_gs_heap_peak(uint32_t peak, uint64_t total)
++{
++   if (total > RADV_PS5_GS_HEAP_MAX)
++      total = RADV_PS5_GS_HEAP_MAX;
++   return total > peak ? (uint32_t)total : peak;
++}
++
++#endif

@@ -939,13 +939,15 @@ budget used the one largest 2 MiB-aligned extent before, 3 MiB at the crash with
 budget alone does not stop a title that allocates past it (BL4 took 1.96 GiB against a budget already under 1 GiB). Host test: `deps/mesa/tests/radv-direct-memory.c` (the
 BL4 numbers, a failed query, the page floor, no underflow, a budget over a fragmented pool; four mutants of `radv_ps5_heap_capacity` fail it).
 
-## The geometry-shader-as-compute heap is sized from measured use (patch 0122)
+## The geometry-shader-as-compute heap is sized from record-time bounds (patch 0122)
 
 Every command buffer that ran a GS-as-compute draw kept a 64 MiB heap BO (`radv_gs_compute_heap`, recipe patch 0004) until it was destroyed: 256 MiB across four devices in the
-2026-12-18 Borderlands 4 run, 7% of the 3.5 GiB host pool (the `65536K:1/64M` buckets of the `host-memory: radv devices` line). The heap is a GPU bump allocator
-(`poly_heap {base, bottom, size}`); a draw that does not fit draws nothing and leaves `bottom` past `size`, which is also the overflow signal, and, when nothing overflowed, the
-exact bytes the recording took. `winsys/ps5/radv_ps5_gs_heap.h` keeps the device's peak of those measurements: the next heap is 2 x peak + the header and guard, rounded up to
-1 MiB, 4 MiB at least, 64 MiB at most (64 MiB before any measurement); a heap that overflowed doubles a floor for the device up to 64 MiB and is replaced; the silent drop stays.
-`radv_gs_compute_heap_retire` reads the 16-byte header on the CPU when the command buffer is reset or destroyed (idle; direct memory is CPU-mapped), only for a recording that
-used the heap, and replaces a heap that is twice the target. One log line when the target or the overflow count changes. Console only, untested on the console; the command
-buffer and device files were not compiled here. Host test: `deps/mesa/tests/radv-gs-heap.c` (eight mutants of the policy fail it).
+2026-12-18 Borderlands 4 run, 7% of the 3.5 GiB host pool (the `65536K:1/64M` buckets of the `host-memory: radv devices` line). The heap is a GPU bump allocator and a draw that does
+not fit draws nothing, so a heap is smaller than 64 MiB only for draws whose demand is known when they are recorded: the primitive restart draw of CPU-known counts, whose unrolled
+index buffer and setup allocations (vertex outputs, count buffer, output indices) are bounded by the counts alone (`radv_ps5_gs_heap_restart_need`, aligned as `poly_heap_alloc_offs`
+does). Indirect, byte-count and tessellated draws (counts written by the GPU) keep the 64 MiB heap, shared as before; a bound the 64 MiB heap cannot hold goes there too. Bounded draws
+are promised their bytes of the command buffer's bounded heap; one that does not fit what is left gets a new heap (at least twice the old one and at least the draw), the old one kept
+until reset because earlier draws read it. The first heap of a recording is the device's peak of such recordings at least; reset frees outgrown heaps and keeps a single one unless it
+is over twice the peak. Restart draws no longer share the 64 MiB heap, so draws that did have more room, never less. Console only, untested on the console; the command buffer and device
+files were not compiled here. Host test: `deps/mesa/tests/radv-gs-heap.c` models the shaders' allocations (read from `cl/radv_gs_compute.cl`, not run) over 3000 random recordings: no bounded draw
+is dropped and nothing the 64 MiB heap draws is; fifteen mutants of the header fail it.
