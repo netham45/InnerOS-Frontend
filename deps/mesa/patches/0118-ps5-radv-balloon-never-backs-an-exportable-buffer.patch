@@ -1,0 +1,90 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: a buffer the Venus renderer may export to the guest is never balloon-backed
+
+Borderlands 4 died at +2 min (2026-12-18): a host-visible Venus allocation the direct pool could not place was backed by something ps5wl_radv_direct_export cannot
+export (it refuses shared, balloon-backed and multi-piece memory: it needs one direct-memory allocation, memory.physical >= 0), vkr failed the guest's blob and the
+guest game aborted (0117 has the chain and gpud's up-front FD-backed routing).  The balloon would produce the same failure: its groups are scattered 16 KiB pieces
+of the guest's own RAM, they cannot be registered as a blob (docs/PS5_GPU_BALLOON.md: the core's page-ownership ledger requires window pages to lie outside the
+donated runs, a blob's lifetime is the guest's, and the groups are retired through the GPU marker queue, not the blob's release).
+
+radv_ps5_memory_alloc_bo gets a `balloon` argument; radv_ps5_buffer_create passes false for a buffer with the export predicate's flags (CPU access, zero-initialised,
+not interprocess-shared, not a 32-bit window buffer).  Such a buffer takes the flexible spill like any buffer the pool cannot place.  Descriptor pools, uploads and
+command chunks do not have ZERO_VRAM and stay balloon-eligible.
+---
+diff -r a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -341,6 +341,12 @@
+    const bool exportable = !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && (flags & RADEON_FLAG_CPU_ACCESS) && !window32 && !replayable;
+    const bool scatter = (flags & RADEON_FLAG_NO_CPU_ACCESS) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) &&
+                         !(flags & RADEON_FLAG_PS5_CONTIGUOUS);
++   /* Lent guest groups are scattered 16 KiB pieces with no single direct-memory allocation: ps5wl_radv_direct_export (the Venus direct blob, the guest's
++    * mapping of a host-visible allocation) needs one (memory.physical >= 0), so a buffer it could export never goes to the balloon.  It takes the flexible
++    * spill (a shared-memory object the renderer can map and export) like any buffer the direct pool cannot place; gpud routes such an allocation FD-backed up
++    * front (ps5wl_radv_direct_fits).  The test is the export predicate's flags: CPU access + zero-initialised + not interprocess-shared, not a 32-bit window
++    * buffer.  Descriptor pools, uploads and command chunks lack ZERO_VRAM and stay balloon-eligible. */
++   const bool balloon = !((flags & RADEON_FLAG_CPU_ACCESS) && (flags & RADEON_FLAG_ZERO_VRAM) && (flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) && !window32);
+    if (exportable) {
+       if (!radv_ps5_memory_alloc_shared(size, alignment, &bo->memory)) {
+          mesa_loge("radv/ps5: exportable allocation size=%" PRIu64 ": %s", size, radv_ps5_memory_error());
+@@ -348,7 +354,7 @@
+          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+       }
+    } else if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
+-                         : !radv_ps5_memory_alloc_bo(size, alignment, window32, scatter, &bo->memory)) {
++                         : !radv_ps5_memory_alloc_bo(size, alignment, window32, scatter, balloon, &bo->memory)) {
+       mesa_loge("radv/ps5: BO allocation failed: size=%" PRIu64 " align=%u domain=%x flags=%x priority=%u: %s",
+                 size, alignment, (unsigned)domain, (unsigned)flags, (unsigned)priority, radv_ps5_memory_error());
+       free(bo);
+diff -r a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -1456,7 +1456,7 @@
+ }
+ 
+ bool
+-radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, struct radv_ps5_memory *out)
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, bool balloon, struct radv_ps5_memory *out)
+ {
+    *out = (struct radv_ps5_memory){.physical = -1};
+    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
+@@ -1476,7 +1476,7 @@
+       const uint64_t free = radv_ps5_find_free_direct(NULL, 0, pool, alignment, &largest) ? largest.bytes : 0;
+       const bool try_scatter = scatter && !window32;
+       const bool mapped = (try_scatter && radv_ps5_memory_alloc_scattered(bytes, alignment, pool, out)) ||
+-                          radv_ps5_balloon_alloc(bytes, alignment, window32, out);
++                          (balloon && radv_ps5_balloon_alloc(bytes, alignment, window32, out));
+       const bool spilled = !mapped && radv_ps5_memory_alloc_spill(bytes, alignment, window32, out);
+       fprintf(stderr, "radv/ps5: direct alloc bytes=%" PRIu64 " align=%" PRIu64 " largest=%" PRIu64
+                       " rc=0x%08x scatter=%u scattered_pieces=%u spilled=%u window32=%u (flexible spill live %" PRIu64 " KiB, %" PRIu64 " total)\n",
+@@ -1563,7 +1563,7 @@
+ bool
+ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+ {
+-   return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, out);
++   return radv_ps5_memory_alloc_bo(bytes, alignment, window32, false, false, out);
+ }
+ 
+ static bool radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical);
+@@ -2449,7 +2449,7 @@
+ }
+ 
+ bool
+-radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, UNUSED bool scatter,
++radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, UNUSED bool scatter, UNUSED bool balloon,
+                          struct radv_ps5_memory *out)
+ {
+    return radv_ps5_memory_alloc(bytes, alignment, window32, out);
+diff -r a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -105,7 +105,8 @@
+ __attribute__((visibility("default")))
+ bool radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32,
+                            struct radv_ps5_memory *out);
+-bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter,
++/* balloon: the buffer may be backed by lent guest groups (never a buffer the Venus renderer exports to the guest: see radv_ps5_buffer_create). */
++bool radv_ps5_memory_alloc_bo(uint64_t bytes, uint64_t alignment, bool window32, bool scatter, bool balloon,
+                               struct radv_ps5_memory *out);
+ __attribute__((visibility("default")))
+ void radv_ps5_memory_free(struct radv_ps5_memory *memory);

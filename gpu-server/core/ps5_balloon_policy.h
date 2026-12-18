@@ -40,6 +40,7 @@
 struct ps5_balloon_policy_in {
     uint64_t now_ms;
     uint64_t direct_free_bytes;     /* free direct memory of the pool (ps5wl_radv_direct_free_total) */
+    bool free_exact;                /* false: the walk gave up (more than its 64 pieces) and the bytes are only a lower bound: a pool that fragmented is a tight one */
     uint64_t lent_bytes;            /* groups on loan to buffers right now (ps5wl_radv_balloon_lent_bytes) */
     uint64_t target_pages;          /* the core's QUERY: current target and what the guest holds, in 4 KiB pages */
     uint64_t actual_pages;
@@ -83,6 +84,9 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
 {
     uint64_t reserve = ps5_balloon_policy_reserve(in->direct_free_bytes);
 
+    if (!in->free_exact && reserve < PS5_BALLOON_RESERVE_TIGHT)
+        reserve = PS5_BALLOON_RESERVE_TIGHT;
+
     /* The core clamped the last request (cap, guest pressure hold): the target it keeps is below what was asked. */
     if (p->have_asked && in->target_pages < p->asked_pages) {
         p->retry_ms = in->now_ms + PS5_BALLOON_CLAMP_RETRY_MS;
@@ -100,7 +104,7 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
     }
     if (in->now_ms < p->boost_until_ms && p->boost_bytes > reserve)
         reserve = p->boost_bytes;
-    if (in->direct_free_bytes >= PS5_BALLOON_FREE_LOW) {
+    if (in->free_exact && in->direct_free_bytes >= PS5_BALLOON_FREE_LOW) {
         if (p->calm_since_ms == 0)
             p->calm_since_ms = in->now_ms ? in->now_ms : 1;
     } else {

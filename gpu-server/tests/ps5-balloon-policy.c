@@ -30,7 +30,7 @@ static bool tick(struct world *w, uint64_t advance_ms)
 
 int main(void)
 {
-    struct world w = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB}};
+    struct world w = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true}};
 
     /* No context, nothing held: the balloon stays out of the way. */
     assert(!tick(&w, 250));
@@ -66,7 +66,7 @@ int main(void)
 
     /* Starvation raises the reserve even when direct memory looks fine, for a while. */
     {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .contexts = 1}};
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1}};
 
         assert(tick(&s, 250) && s.in.target_pages == PG(128 * MIB * 17 / 16));
         s.in.starved_bytes = 400 * MIB;
@@ -92,7 +92,7 @@ int main(void)
 
     /* Lowering never goes below the loans. */
     {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .contexts = 1, .lent_bytes = 400 * MIB}};
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1, .lent_bytes = 400 * MIB}};
 
         assert(tick(&s, 250));
         for (int i = 0; i < 200; i++)
@@ -113,9 +113,22 @@ int main(void)
 
     /* Tight memory with no context: nothing is raised for nobody. */
     {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 10 * MIB}};
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 10 * MIB, .free_exact = true}};
 
         assert(!tick(&s, 250) && s.in.target_pages == 0);
+    }
+    /* The free-memory walk gave up (a fragmented pool): the bytes are a lower bound, the pool is tight, and memory is never "calm". */
+    {
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = false, .contexts = 1}};
+
+        assert(tick(&s, 250) && s.in.target_pages == PG(512 * MIB * 17 / 16));
+        for (int i = 0; i < 100; i++)
+            assert(!tick(&s, 2000));                        /* no calm, no lowering */
+        assert(s.p.calm_since_ms == 0);
+        s.in.free_exact = true;
+        for (int i = 0; i < 100; i++)
+            tick(&s, 2000);
+        assert(s.in.target_pages == PG(128 * MIB * 17 / 16));
     }
     puts("PS5 balloon policy passed");
     return 0;
