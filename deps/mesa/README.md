@@ -962,3 +962,23 @@ Every graphics and compute create now times its in-flight wait (naming the threa
 reads the thread's CPU clock; one that took 250 ms or more prints `radv/ps5 slow pipeline: type= hash= wall_ms= cpu_ms= wait_ms= owner= owner_age_ms= compile_ms= create_ms= result=`
 on stderr. `wait_ms` near `wall_ms` is the dedupe wait; `cpu_ms` far below `wall_ms` with small `wait_ms`, `compile_ms` and `create_ms` is a block elsewhere in the create (the cache
 insert, an allocator or a lock). Nothing else changes. Host test: `deps/mesa/tests/radv-inflight.py` (wait accounting and the line).
+
+## The shader cache: what persists, what a new build costs, and eviction in real time (patch 0124)
+
+The native cache is `PS5WL_DATA_ROOT/cache` (`/data/inneros/native/cache` on the console): Mesa's database type, one part, two databases (`RADV` and the 32 MiB `radv_builtin_shaders`). It is on
+`/data` and survived 83 launches and reboots in the pf95b run; a launch of the same build hits it (the SotTR pf160 session: 1782 of 1930 sampled creates hit, a lookup is 0.01 ms at the median
+and 0.5 ms at p99; the 148 misses compile at about 100 ms each). It is not too small: the 2026-12-18 copy holds 271,630 entries in 457 MB.
+
+What costs a load is the key. RADV's cache id is `-Dradv-build-id` = sha256 of the Mesa tarball, every patch and the winsys sources (`deps/mesa/build.py`), and every entry carries it, so a new
+build finds nothing of the old ones. The copy holds ten ids, in file order: six SotTR-only builds of 14.3k to 15.3k entries each (the same game's set, compiled again each time), then 50.5k, 22.1k,
+31.1k and 78.8k entries; 193k entries (71%, 316 MB) belong to builds that no longer run. The first launch of a game after a new build compiles all of it again, with the compile rings on a saturated
+CPU. A build id that ignored patches which cannot change a shader binary would save some of those: replaying the 58 commits that touched the patches since 12-13 under a rule excluding every
+queue, memory, command-buffer, device and instance file gives 33 distinct ids instead of 56, and the rule is not safe (the shader-hazard patches, 0101 to 0112, live in the same files as the
+queue ones), so the id stays as it is: a stale shader of a hang fix is worse than a cold launch.
+
+When the data file is full, the database evicts the half used longest ago, under the lock every cache read and write of the process takes, while it rewrites the file. Two things made that
+wrong here. The access times were `os_time_get_nano()`, CLOCK_MONOTONIC from boot: an entry used in a boot that had run for a day carried a larger time than one used a minute ago in the next
+boot (the copy's per-build maxima are 66591 s, 18757 s, 5682 s, in no order of age), so the eviction would have taken the current build's entries first and kept the dead ones; they are wall-clock
+now, entries written before this are older than any wall-clock time and go first. And the cap was 8 GiB, a pause of rewriting up to 4 GiB: it is 1 GiB, Mesa's own default (the half rewritten is
+at most 512 MiB; one build is about 150 MB). Host test: `deps/mesa/tests/cache-db-time.sh` runs the real `mesa_cache_db.c` through two boots with faked clocks (the current build's entries all
+survive; the monotonic clock loses them).

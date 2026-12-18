@@ -2439,8 +2439,13 @@ static void destroy_backend(struct wlr_backend *backend) {
  * path before either RADV or Zink is loaded, never in the Linux guest. Mesa's
  * PS5 winsys has a fallback outside our app tree when this variable is unset.
  * The cache is Mesa's database type with ONE part: a single index file and a
- * single data file under /data/ps5wl/cache, capped at 64 MiB (Mesa compacts
- * the data file when it is full). The multi-file type creates, renames and
+ * single data file under PS5WL_DATA_ROOT/cache, capped at 1 GiB, Mesa's own
+ * default (a full cache evicts the half used longest ago: a pause of the
+ * whole process while the data file is rewritten, so the cap bounds it; one
+ * build's entries are ~150 MB, and every new build starts with its own, the
+ * older builds' entries being dead until evicted: ten builds in five days
+ * filled 460 MB, 71% of it dead; patch 0124 makes "longest ago" real time
+ * across boots). The multi-file type creates, renames and
  * unlinks thousands of small files per run and the default database type
  * spreads over 50 parts: both are metadata writes on the console's /data that
  * a shader cache does not need. Nothing is written here at start: no probe
@@ -2503,7 +2508,7 @@ static int configure_native_mesa_cache(void) {
 			setenv("MESA_DISK_CACHE_DATABASE", "1", 1) ||
 			setenv("MESA_DISK_CACHE_MULTI_FILE", "0", 1) ||
 			setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "1", 1) ||
-			setenv("MESA_SHADER_CACHE_MAX_SIZE", "8G", 1) ||
+			setenv("MESA_SHADER_CACHE_MAX_SIZE", "1G", 1) ||
 			setenv("MESA_SHADER_CACHE_SHOW_STATS", PS5WL_MESA_CACHE_STATS ? "1" : "0", 1) ||
 			setenv("MESA_SHADER_CACHE_DISABLE", "0", 1)) {
 		error = errno;
@@ -2512,7 +2517,7 @@ static int configure_native_mesa_cache(void) {
 	}
 	/* A writable path does not establish a hit. Mesa reports real hits and
 	 * misses when each native disk cache is destroyed, not at startup. */
-	ps5log("native Mesa cache Zink+RADV requested path=%s private writable, database type 1 part max 8G, stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
+	ps5log("native Mesa cache Zink+RADV requested path=%s private writable, database type 1 part max 1G, stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
 			cache, PS5WL_MESA_CACHE_STATS ? "enabled" : "disabled");
 	return 0;
 

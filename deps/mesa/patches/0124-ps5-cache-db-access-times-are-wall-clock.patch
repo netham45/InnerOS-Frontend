@@ -1,0 +1,85 @@
+From: ps5wl contributors
+Subject: [PATCH] mesa_cache_db: access times are wall-clock, so the eviction is in real age order
+
+The cache DB stores each entry's last access time in the index file and, when
+the data file is full, evicts the oldest entries until half of the limit is
+free. The time was os_time_get_nano(): CLOCK_MONOTONIC, counted from boot. The
+console reboots, and the clock restarts at zero: an entry last used in a boot
+that ran for a day carried a larger time than one used a minute ago in the next
+boot, so a full cache evicted the entries of the current build first and kept
+the dead ones of old builds. (The console's RADV cache holds ten builds'
+entries: 71% of its entries belong to builds that no longer run.)
+
+Use CLOCK_REALTIME for the stored access times and the eviction score's age
+(os_time_get_nano() if the clock cannot be read). Entries written before this
+change carry boot-relative times: they are far older than any wall-clock time,
+so they go first, which is what dead entries deserve.
+---
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -17,6 +17,7 @@
+ #include <string.h>
+ #include <sys/file.h>
+ #include <sys/stat.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "crc32.h"
+@@ -167,7 +168,21 @@
+    return hash;
+ }
+ 
++/* The access times live in the index file and the eviction removes the oldest: they must be comparable across boots. os_time_get_nano() is CLOCK_MONOTONIC,
++ * counted from boot: an entry last used in a boot that ran for a day looked newer than one used a minute ago in the next boot, so a full cache evicted the
++ * entries of the current build first and kept the dead ones of old builds. */
+ static uint64_t
++mesa_cache_db_now_ns(void)
++{
++   struct timespec ts;
++
++   if (clock_gettime(CLOCK_REALTIME, &ts))
++      return os_time_get_nano();
++
++   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++static uint64_t
+ mesa_db_generate_uuid(void)
+ {
+    /* This simple UUID implementation is sufficient for our needs
+@@ -937,7 +952,7 @@
+       /* The index file's copy of the access time is written in batches: a
+        * write at every hit, under the lock, made readers on other threads
+        * wait for it. */
+-      hash_entry->last_access_time = os_time_get_nano();
++      hash_entry->last_access_time = mesa_cache_db_now_ns();
+       if (!hash_entry->time_dirty) {
+          hash_entry->time_dirty = true;
+          db->dirty_times++;
+@@ -952,7 +967,7 @@
+           index_entry.size != hash_entry->size)
+          goto fail_fatal;
+ 
+-      index_entry.last_access_time = os_time_get_nano();
++      index_entry.last_access_time = mesa_cache_db_now_ns();
+       hash_entry->last_access_time = index_entry.last_access_time;
+ 
+       if (!mesa_db_seek(db->index.file, hash_entry->index_db_file_offset) ||
+@@ -1041,7 +1056,7 @@
+ 
+    index_entry.hash = hash;
+    index_entry.size = blob_size;
+-   index_entry.last_access_time = os_time_get_nano();
++   index_entry.last_access_time = mesa_cache_db_now_ns();
+    index_entry.cache_db_file_offset = ftell(db->cache.file);
+ 
+    hash_entry = ralloc(db->mem_ctx, struct mesa_index_db_hash_entry);
+@@ -1191,7 +1206,7 @@
+                 entry_sort_lru, db);
+ 
+    for (i = 0; eviction_size > 0 && i < num_entries; i++) {
+-      uint64_t entry_age = os_time_get_nano() - entries[i]->last_access_time;
++      uint64_t entry_age = mesa_cache_db_now_ns() - entries[i]->last_access_time;
+       unsigned entry_size = blob_file_size(entries[i]->size);
+ 
+       /* Eviction score is a sum of weighted cache entry sizes,
