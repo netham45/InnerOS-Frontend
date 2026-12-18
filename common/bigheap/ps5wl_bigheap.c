@@ -150,6 +150,79 @@ static void *take(unsigned pages)
 	return NULL;
 }
 
+/* Under lock.  The run [page, page+freed) is free for good now: merge it with its free neighbours, and when that leaves its chunk completely free (and
+ * the others hold at least half a chunk of free space, so a mostly full heap does not map and unmap a chunk around every burst, and never the last
+ * chunk) hand the chunk to `rel` for the caller to unmap once the lock is dropped.  Returns whether it did. */
+static bool release_run(struct chunk *c, unsigned page, unsigned freed, struct release *rel)
+{
+	unsigned len = freed;
+
+	if (page + len < PAGES && !(c->hd[page + len] & USED)) {
+		const unsigned next = LEN(c->hd[page + len]);
+		c->hd[page + len] = 0;
+		len += next;
+	}
+	if (page > 0) {
+		const unsigned before = c->ft[page - 1], start = page - before;
+		if (before && !(c->hd[start] & USED)) {
+			c->hd[page] = 0;
+			page = start;
+			len += before;
+		}
+	}
+	run_set(c, page, len, false);
+	c->free_pages += freed;
+	free_total += freed;
+	if (c->free_pages == PAGES && live_chunks > 1 && free_total - PAGES >= PAGES / 2) {
+		rel->base = (void *)atomic_load_explicit(&c->base, memory_order_relaxed);
+		rel->cookie = c->cookie;
+		rel->chunk = c;
+		atomic_store_explicit(&c->base, 0, memory_order_release);
+		c->state = SLOT_BUSY;
+		free_total -= PAGES;
+		live_chunks--;
+		return true;
+	}
+	return false;
+}
+
+/* Under lock.  The oldest quarantined block becomes free. */
+static bool quar_pop(struct release *rel)
+{
+	const struct quar q = quar_ring[quar_head];
+	struct chunk *c = &chunks[q.slot];
+
+	quar_head = (quar_head + 1) % QUAR_ENTRIES;
+	quar_count--;
+	quar_pages -= q.len;
+	atomic_fetch_sub_explicit(&st_quar_pages, q.len, memory_order_relaxed);
+	c->hd[q.page] = (uint16_t)q.len;   /* the USED and QUAR marks go: release_run merges the run with its free neighbours */
+	return release_run(c, q.page, q.len, rel);
+}
+
+/* Under lock.  Every quarantined block becomes free: the heap is out of room, or it is being flushed. */
+static unsigned quar_drain(struct release *rels)
+{
+	unsigned n = 0;
+
+	while (quar_count && n < MAX_RELEASES)
+		if (quar_pop(&rels[n]))
+			n++;
+	return n;
+}
+
+static void do_releases(struct release *rels, unsigned n)
+{
+	for (unsigned k = 0; k < n; k++) {
+		backend->unmap(rels[k].base, PS5WL_BIGHEAP_CHUNK, rels[k].cookie);
+		atomic_fetch_add_explicit(&st_unmap, 1, memory_order_relaxed);
+		atomic_fetch_sub_explicit(&st_mapped, PS5WL_BIGHEAP_CHUNK, memory_order_relaxed);
+		lock_take();
+		rels[k].chunk->state = SLOT_EMPTY;
+		lock_drop();
+	}
+}
+
 /* One thread at a time maps a chunk; the others fall back to the process allocator for that request instead of queueing behind a kernel call. */
 static bool grow(void)
 {
