@@ -1,0 +1,57 @@
+From: InnerOS
+Subject: [PATCH] disk cache: one write-backlog bound for the whole process
+
+The bounded write queue (0056) caps each disk_cache at 16 MiB of queued copies.  Every Vulkan instance has two caches (the pipeline cache and the builtin
+shader cache), and the gpud host runs one RADV instance per Venus context in one process: 15 fossilize_replay contexts can queue 15 x 2 x 16 MiB = 480 MB
+of shader copies in the process's small VM domain when the disk is slow.  The backlog is now also bounded per DSO image (all caches of libvulkan share
+one counter): a write that would take the whole backlog past 64 MiB is dropped like one that exceeds its own cache's bound (counted in write_drops, the
+cache entry is only not persisted).
+---
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -516,30 +516,44 @@
+    }
+ }
+ 
+ #define DISK_CACHE_QUEUED_BYTES_MAX (16u << 20)
++/* ps5wl: all caches of this library together (one RADV instance per Venus context, two caches each). */
++#define DISK_CACHE_PROCESS_QUEUED_BYTES_MAX (64u << 20)
++static size_t disk_cache_process_backlog_bytes;
+ 
+ static void
+ cache_release_put_bytes(struct disk_cache *cache, size_t size)
+ {
+    mtx_lock(&cache->backlog_lock);
+    cache->backlog_bytes -= size;
+    mtx_unlock(&cache->backlog_lock);
++   __atomic_fetch_sub(&disk_cache_process_backlog_bytes, size, __ATOMIC_RELAXED);
+ }
+ 
+ static bool
+ cache_reserve_put_bytes(struct disk_cache *cache, size_t size)
+ {
+    mtx_lock(&cache->backlog_lock);
+-   if (size > DISK_CACHE_QUEUED_BYTES_MAX - cache->backlog_bytes) {
++   bool ok = size <= DISK_CACHE_QUEUED_BYTES_MAX - cache->backlog_bytes;
++   size_t total = __atomic_load_n(&disk_cache_process_backlog_bytes, __ATOMIC_RELAXED);
++   while (ok) {
++      if (size > DISK_CACHE_PROCESS_QUEUED_BYTES_MAX - total) {
++         ok = false;
++      } else if (__atomic_compare_exchange_n(&disk_cache_process_backlog_bytes, &total, total + size, true,
++                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++         break;
++      }
++   }
++   if (!ok) {
+       mtx_unlock(&cache->backlog_lock);
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
+       PROFILE_INC(failures);
+       return false;
+    }
+    cache->backlog_bytes += size;
+    mtx_unlock(&cache->backlog_lock);
+    return true;
+ }
+ 
+ /* Queue slots contain drainers, not individual writes. A producer never waits
+  * for a queue slot: at most four drainers can exist for this four-slot queue.

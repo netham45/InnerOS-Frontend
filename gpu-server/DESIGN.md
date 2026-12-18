@@ -1995,3 +1995,14 @@ allocation + map and `pthread_create`.
   poll, registry and metadata sections) makes no `eglMakeCurrent` at all.  A hold that bound ctx0 must still unbind before it releases `virgl_lock` (EGL lets a
   context be current on one thread only, and every other ctx0 user binds it under the lock), and the driver's own bind/unbind work still runs under `virgl_lock`:
   that is the ctx0 lease and stays.  `SLOW_VREND_BIND`/`SLOW_VREND_UNBIND` slow-request stages and `ph_lock_hold` time it on the console.
+
+## Host domain-0 exposures left after the large-block heap (2026-12-18)
+
+- Mesa disk-cache write backlog: 0056 bounds each cache to 16 MiB of queued copies, but a Vulkan instance has two caches and gpud runs one RADV instance per Venus
+  context, so 15 contexts could queue 15 x 2 x 16 MiB = 480 MB in the small VM domain when the disk is slow.  Mesa patch 0110 adds one bound for all caches of a
+  library image (64 MiB, a compare-exchange counter that never exceeds it); a write past it is dropped and counted in `write_drops` exactly like one past its own
+  cache's bound.  `deps/mesa/tests/disk-cache-backlog.sh` builds the host test around the real functions cut out of the patched `disk_cache.c`: 30 undrained caches
+  hold 64 MiB (480 MiB before), 16 producers over 8 caches never push the counter over the cap and it returns to zero.
+- Mesa's threads already have pooled direct-memory stacks: `u_thread_create` and every `util_queue` thread go through `thrd_create`, which patch 0023 sends to
+  `ps5wl_thread_create` (2 MiB direct slots reused after the join); the console ledger shows `direct_slots=141 free=0 pooled_threads=141 fallback=0` during the
+  burst (no default-stack fallback).  The only Mesa `pthread_create` calls left are the display-WSI wait/hotplug threads, which a headless gpud never starts.
