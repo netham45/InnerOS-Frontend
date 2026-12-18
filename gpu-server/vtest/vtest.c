@@ -2264,9 +2264,14 @@ static void gpud_worker_phase(struct client *c, unsigned phase, uint32_t cmd)
     const uint32_t ctx_id = c->ctx;
 #endif
     atomic_store(&watch->ctx, ctx_id);
-    /* role 6 = vtest-worker (pf THR_CPU role IDs); the threads this worker starts (Venus ring/queue, RADV queues) inherit the owner (gpud_threads.c) */
-    if (ps5wl_census_thread_set && ps5wl_census_thread_owner() != ctx_id)
-        ps5wl_census_thread_set(ctx_id, 6);
+    /* role 6 = vtest-worker (pf THR_CPU role IDs); the threads this worker starts (Venus ring/queue, RADV queues) inherit the owner (gpud_threads.c).
+     * A Venus core context id and a guest virgl context id are numbers from two counters: the heap ledger's owner for a virgl client is its id plus
+     * GPUD_CENSUS_VIRGL_OWNER, so "heap-owner: ctx=100015" is guest GL context 15 and "ctx=15" the Venus context 15 (a ledger that gave both the number 15 made
+     * live GL contexts look like destroyed Venus contexts that kept their heap). */
+#define GPUD_CENSUS_VIRGL_OWNER 100000u
+    const uint32_t owner = c->virgl_ctx ? GPUD_CENSUS_VIRGL_OWNER + c->virgl_ctx : c->ctx;
+    if (ps5wl_census_thread_set && ps5wl_census_thread_owner() != owner)
+        ps5wl_census_thread_set(owner, 6);
     atomic_store(&watch->phase_ms, now_ms());
     atomic_store(&watch->phase, phase);
 }

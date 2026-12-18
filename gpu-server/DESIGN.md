@@ -1428,10 +1428,16 @@ near-full pickup and matched notify-to-pickup, without timestamps on individual
 commands or object/seqno locks. A window still reports native thread CPU time.
 Vulkan output and per-command head/seqno publication are unchanged.
 
-Opt in at gpud startup with `PS5WL_VENUS_PROFILE='64 1 0'`, or the same
-three values in the PS5 host file `/data/inneros/venus-profile`: time every
+The profile is **on by default** (as the pf `power_trace` is), so a slow or hung load's log already says where the ring threads spent it: one batch in 256 is timed
+(`gpud venus sampled_ops`/`sampled_slow`; a ring that batches rarely, the 16 KiB compile rings, is timed in full; a timed batch does not use the nested fast path
+below, so 1/256 of the main ring's batches take the generic path) and the PC sampler covers every ring (`gpud venus pc ... op=<VK_COMMAND_TYPE>`: about 125
+samples a second over all rings, each a signal to a ring thread inside a batch, reported every 10 s as the 24 hottest (ring thread, command, leaf PC) bins).
+Measured on the Linux host (`tests/venus-pc-overhead.c`, 1 and 12 busy ring threads): the sampled threads' slowdown is 0.35% with all 133 samples/s on one thread
+and within the ±1% run-to-run noise with twelve; not measured on the console. `tools/venus-pc-readout.py LOG --symbols DIR` turns the offsets into functions per command.
+Change it at gpud startup with `PS5WL_VENUS_PROFILE='64 1 0'`, or the same
+three values in the PS5 host file `/data/inneros/venus-profile` (either one, even `0`, replaces the default; `0` is the way off): time every
 Nth batch (2–65536; `0` disables), PC sampling (`1` enables), renderer
-context filter (`0` covers active 128 KiB rings). E.g. `0 1 0` collects PCs
+context filter (`0` covers every ring, the compile rings included). E.g. `0 1 0` collects PCs
 without timing opcodes. An optional fourth value selects the descriptor/command
 pool lanes for the filtered context: `0` (default) dispatches inline on the ring
 thread, `1` runs the pool-width model inline, `2` runs pools on worker threads.
@@ -2207,3 +2213,16 @@ PS5WL_PS5 code of the vkr sources are not in the plain host build).  Results on 
 `assert(ring == __next && "use _safe iterator")` in the monitor thread walking freed rings (the pf160/pf167 writer, in the real code).  The run also found one race in gpud's own
 code, now fixed: `place_size` in `venus_place.c` was written unsynchronized by every ring thread's first `venus_place_get` (same value; now atomic).
 Exit 77 (skipped) when libvulkan cannot be loaded.
+
+### "Destroyed contexts keep their heap" was an artifact; the host heap growth of a Steam start is live guest GL contexts (2026-12-18)
+
+The pf167 run's `heap-owner` rows showed 84 MB under ids of Venus contexts that gpud logged as destroyed (ctx 15: 18.3 MB 3.8 s after a 62 ms life; ctx 2: 12.9 MB, 40 s).
+Two readings of the ledger were wrong.  (1) An owner id came from `c->virgl_ctx ? c->virgl_ctx : c->ctx`: the guest's virgl context ids and gpud's Venus core ids are two counters, so
+"ctx=15" was mostly guest GL context 15, live (the slot already carried owner 15 at 1160758 ms, 42 s before Venus context 15 was created).  Virgl owners are now
+`100000 + id`.  (2) A slot is one `pthread_self()` value: libthr reuses a thread structure, and the slot keeps its counters, so a slot's `live` is the outstanding bytes of every
+thread that ever ran on it.
+What grew the heap (58.9 MB to 244 MB between 1130 and 1206 s) is the sites that scale with the live guest GL contexts (the guest's `gpu ctx` live count went from 1 to 34, Steam
+starting its helpers): `st_create_context` 41.7 MB in 49 blocks (0.85 MB each), RADV command streams 27.7 MB and command buffers 6.3 MB in 344 blocks (7 per Zink context: 49 x 7),
+`zink_context_create` 5.3 MB (49), `create_batch_state` 3.8 MB (63): 85 MB, about 1.7 MB per guest GL context.  The 344 command buffers stay while no Venus context is alive
+(they are Zink's, not a Venus device's), and the heap is flat once the context count is.  The thread-by-entry census shows 11 constant long-lived `thread_routine` threads and no
+thread outliving its context.  No per-context leak is established; a real-code teardown test with a Vulkan instance would need the guest wire for vkCreateInstance and the device children.
