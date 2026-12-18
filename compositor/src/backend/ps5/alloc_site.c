@@ -20,23 +20,12 @@
 #include "../../../../common/census/ps5wl_census.h"
 #include "../../../../common/census/ps5wl_heap_account.h"
 
-#if PS5WL_PROCESS_ALLOC
-/* -Dprocess_alloc=true with the census: the census wrappers are the executable's only heap wrap, and the heap itself is the process
- * allocator layer (gpu-server/alloc), which routes foreign (libc/DSO) pointers to the SDK allocator by address. */
-#include "ps5wl_alloc.h"
-#define __real_malloc ps5wl_malloc
-#define __real_calloc ps5wl_calloc
-#define __real_realloc ps5wl_realloc
-#define __real_free ps5wl_free
-#define __real_posix_memalign ps5wl_posix_memalign
-#define __real_aligned_alloc ps5wl_aligned_alloc
-#define __real_memalign ps5wl_memalign
-#define census_usable_size ps5wl_malloc_usable_size
-size_t __wrap_malloc_usable_size(void *ptr) { return ps5wl_malloc_usable_size(ptr); }
-#else
+#include "../../../../common/bigheap/ps5wl_bigheap.h"
+
+#include <string.h>
+
 /* the SDK header's prototype (const or not) is irrelevant here: bind the symbol under a private name */
-extern size_t census_usable_size(void *ptr) __asm__("malloc_usable_size");
-#endif
+extern size_t libc_usable_size(void *ptr) __asm__("malloc_usable_size");
 extern const char __ehdr_start;
 
 void *__real_malloc(size_t size);
@@ -49,26 +38,109 @@ void *__real_memalign(size_t alignment, size_t size);
 void *__real_mmap(void *address, size_t size, int prot, int flags, int fd, off_t offset);
 int __real_munmap(void *address, size_t size);
 
+/* The process heap: blocks of 64 KiB and more come from direct memory (common/bigheap), everything else from the SDK allocator; free, realloc and
+ * usable_size route by address.  The Mesa DSOs reach the same functions through the exports below (deps/mesa/ps5_alloc_dso_wrap.c), so a pointer may
+ * be allocated in one and freed in the other.  The big heap only ever adds capacity: whenever it declines, the SDK allocator serves the request. */
+#define PS5WL_BIG_VIS __attribute__((visibility("default"), noinline))
+
+static inline bool pow2(size_t v) { return v && !(v & (v - 1)); }
+
+PS5WL_BIG_VIS size_t ps5wl_malloc_usable_size(void *ptr) {
+	if (!ptr) return 0;
+	return ps5wl_bigheap_owns(ptr) ? ps5wl_bigheap_usable(ptr) : libc_usable_size(ptr);
+}
+PS5WL_BIG_VIS void *ps5wl_malloc(size_t size) {
+	void *ptr = ps5wl_bigheap_alloc(size, 0);
+	return ptr ? ptr : __real_malloc(size);
+}
+PS5WL_BIG_VIS void *ps5wl_calloc(size_t count, size_t size) {
+	size_t bytes;
+	if (!__builtin_mul_overflow(count, size, &bytes)) {
+		void *ptr = ps5wl_bigheap_alloc(bytes, 0);
+		if (ptr) return memset(ptr, 0, bytes);   /* a recycled block is dirty, and fresh direct memory is not promised zero */
+	}
+	return __real_calloc(count, size);
+}
+PS5WL_BIG_VIS void ps5wl_free(void *ptr) {
+	if (!ptr || ps5wl_bigheap_free(ptr)) return;
+	__real_free(ptr);
+}
+PS5WL_BIG_VIS void *ps5wl_realloc(void *old, size_t size) {
+	if (!old) return ps5wl_malloc(size);
+	if (ps5wl_bigheap_owns(old)) {
+		const size_t have = ps5wl_bigheap_usable(old);
+		if (!size) {   /* what this platform's realloc(p, 0) does: free and return NULL */
+			ps5wl_bigheap_free(old);
+			return NULL;
+		}
+		if (size <= have && size >= have / 2 && size >= PS5WL_BIGHEAP_MIN) return old;
+		void *ptr = ps5wl_malloc(size);
+		if (!ptr) return NULL;
+		memcpy(ptr, old, have < size ? have : size);
+		ps5wl_bigheap_free(old);
+		return ptr;
+	}
+	if (size >= PS5WL_BIGHEAP_MIN) {   /* a libc block that outgrows the threshold moves to the big heap; a big block never moves back except by shrinking */
+		const size_t have = libc_usable_size(old);
+		if (size > have) {
+			void *ptr = ps5wl_bigheap_alloc(size, 0);
+			if (ptr) {
+				memcpy(ptr, old, have);
+				__real_free(old);
+				return ptr;
+			}
+		}
+	}
+	return __real_realloc(old, size);
+}
+PS5WL_BIG_VIS int ps5wl_posix_memalign(void **out, size_t alignment, size_t size) {
+	if (pow2(alignment) && alignment >= sizeof(void *)) {
+		void *ptr = ps5wl_bigheap_alloc(size, alignment);
+		if (ptr) {
+			*out = ptr;
+			return 0;
+		}
+	}
+	return __real_posix_memalign(out, alignment, size);
+}
+PS5WL_BIG_VIS void *ps5wl_aligned_alloc(size_t alignment, size_t size) {
+	void *ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
+	return ptr ? ptr : __real_aligned_alloc(alignment, size);
+}
+PS5WL_BIG_VIS void *ps5wl_memalign(size_t alignment, size_t size) {
+	void *ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
+	return ptr ? ptr : __real_memalign(alignment, size);
+}
+
+/* Large blocks from direct memory unless PS5WL_BIGHEAP_MIB=0.  The cap is what the heap may hold at once (default 1024 MiB: the flexible pool it
+ * replaces is 1 GiB); PS5WL_BIGHEAP_RESERVE_MIB (default 1024) is the direct memory left to the GPU, the guest and the thread stacks. */
+__attribute__((constructor)) static void bigheap_start(void) {
+	const char *cap = getenv("PS5WL_BIGHEAP_MIB"), *reserve = getenv("PS5WL_BIGHEAP_RESERVE_MIB");
+	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 1024, reserve_mib = reserve ? strtoull(reserve, NULL, 10) : 1024;
+	if (cap_mib) ps5wl_bigheap_init(&ps5wl_bigheap_ps5_backend, cap_mib << 20, reserve_mib << 20);
+}
+
 static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) {
 	if (!ptr) return;
 	uintptr_t pcs[PS5WL_CENSUS_DEPTH];
 	ps5wl_census_walk(frame, pcs);
-	const size_t usable = census_usable_size((void *)ptr);
+	const size_t usable = ps5wl_malloc_usable_size((void *)ptr);
 	ps5wl_census_alloc(ptr, usable ? usable : size, pcs);
 }
 
+size_t __wrap_malloc_usable_size(void *ptr) { return ps5wl_malloc_usable_size(ptr); }
 __attribute__((noinline)) void *__wrap_malloc(size_t size) {
-	void *ptr = __real_malloc(size);
+	void *ptr = ps5wl_malloc(size);
 	note_alloc(ptr, size, (uintptr_t)__builtin_frame_address(0));
 	return ptr;
 }
 __attribute__((noinline)) void *__wrap_calloc(size_t count, size_t size) {
-	void *ptr = __real_calloc(count, size);
+	void *ptr = ps5wl_calloc(count, size);
 	note_alloc(ptr, count * size, (uintptr_t)__builtin_frame_address(0));
 	return ptr;
 }
 __attribute__((noinline)) void *__wrap_realloc(void *old, size_t size) {
-	void *ptr = __real_realloc(old, size);
+	void *ptr = ps5wl_realloc(old, size);
 	/* A failed nonzero resize leaves old live; a zero-size NULL result consumes old on this FreeBSD allocator. */
 	if (ptr || size == 0) {
 		if (old) ps5wl_census_free(old);
@@ -78,20 +150,20 @@ __attribute__((noinline)) void *__wrap_realloc(void *old, size_t size) {
 }
 __attribute__((noinline)) void __wrap_free(void *ptr) {
 	if (ptr) ps5wl_census_free(ptr);
-	__real_free(ptr);
+	ps5wl_free(ptr);
 }
 __attribute__((noinline)) int __wrap_posix_memalign(void **out, size_t alignment, size_t size) {
-	int rc = __real_posix_memalign(out, alignment, size);
+	int rc = ps5wl_posix_memalign(out, alignment, size);
 	if (!rc) note_alloc(*out, size, (uintptr_t)__builtin_frame_address(0));
 	return rc;
 }
 __attribute__((noinline)) void *__wrap_aligned_alloc(size_t alignment, size_t size) {
-	void *ptr = __real_aligned_alloc(alignment, size);
+	void *ptr = ps5wl_aligned_alloc(alignment, size);
 	note_alloc(ptr, size, (uintptr_t)__builtin_frame_address(0));
 	return ptr;
 }
 __attribute__((noinline)) void *__wrap_memalign(size_t alignment, size_t size) {
-	void *ptr = __real_memalign(alignment, size);
+	void *ptr = ps5wl_memalign(alignment, size);
 	note_alloc(ptr, size, (uintptr_t)__builtin_frame_address(0));
 	return ptr;
 }

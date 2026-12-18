@@ -84,7 +84,7 @@ static atomic_ullong heap_live, heap_peak, tslot_full;
 
 static inline void peak_max(atomic_ullong *p, uint64_t v)
 {
-    uint64_t old = atomic_load_explicit(p, RELAXED);
+    unsigned long long old = atomic_load_explicit(p, RELAXED);
     while (v > old && !atomic_compare_exchange_weak_explicit(p, &old, v, RELAXED, RELAXED)) {}
 }
 
