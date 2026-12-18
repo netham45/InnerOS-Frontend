@@ -938,3 +938,14 @@ advertises min(pool - donated, the free estimate) (`radv_ps5_heap_capacity`), an
 budget used the one largest 2 MiB-aligned extent before, 3 MiB at the crash with the rest in pieces scattered allocations use. Console only, untested on the console; the
 budget alone does not stop a title that allocates past it (BL4 took 1.96 GiB against a budget already under 1 GiB). Host test: `deps/mesa/tests/radv-direct-memory.c` (the
 BL4 numbers, a failed query, the page floor, no underflow, a budget over a fragmented pool; four mutants of `radv_ps5_heap_capacity` fail it).
+
+## The geometry-shader-as-compute heap is sized from measured use (patch 0122)
+
+Every command buffer that ran a GS-as-compute draw kept a 64 MiB heap BO (`radv_gs_compute_heap`, recipe patch 0004) until it was destroyed: 256 MiB across four devices in the
+2026-12-18 Borderlands 4 run, 7% of the 3.5 GiB host pool (the `65536K:1/64M` buckets of the `host-memory: radv devices` line). The heap is a GPU bump allocator
+(`poly_heap {base, bottom, size}`); a draw that does not fit draws nothing and leaves `bottom` past `size`, which is also the overflow signal, and, when nothing overflowed, the
+exact bytes the recording took. `winsys/ps5/radv_ps5_gs_heap.h` keeps the device's peak of those measurements: the next heap is 2 x peak + the header and guard, rounded up to
+1 MiB, 4 MiB at least, 64 MiB at most (64 MiB before any measurement); a heap that overflowed doubles a floor for the device up to 64 MiB and is replaced; the silent drop stays.
+`radv_gs_compute_heap_retire` reads the 16-byte header on the CPU when the command buffer is reset or destroyed (idle; direct memory is CPU-mapped), only for a recording that
+used the heap, and replaces a heap that is twice the target. One log line when the target or the overflow count changes. Console only, untested on the console; the command
+buffer and device files were not compiled here. Host test: `deps/mesa/tests/radv-gs-heap.c` (eight mutants of the policy fail it).

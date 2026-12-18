@@ -1,0 +1,243 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the geometry-shader-as-compute heap of a command buffer is sized from what the device's heaps used (64 MiB each was 256 MiB of the 3.5 GiB host pool in the Borderlands 4 run)
+
+Every command buffer that ran a GS-as-compute draw (pacbrew recipe patch 0004, radv_gs_compute_heap) kept a 64 MiB BO until it was destroyed: one on BL4's device,
+two on the compositor's, one on the host GL device (host-memory lines of 2026-12-18, buckets of exactly 65536K) - 256 MiB of a pool that had 1962 MiB free when the game
+started.  The heap is a GPU bump allocator (poly_heap {base, bottom, size}); a draw that does not fit draws nothing and leaves bottom past size, which is also the
+overflow signal and, when it did not overflow, the exact number of bytes the recording took.
+
+winsys/ps5/radv_ps5_gs_heap.h (pure, host-tested): the device keeps the peak of the non-overflowing uses; the next heap is 2 x peak + header and guard, rounded up to
+1 MiB, 4 MiB at least, 64 MiB at most, and 64 MiB before anything is measured.  A heap that overflowed doubles a floor for the device (up to 64 MiB) and is replaced; the
+silent drop of a draw that does not fit stays as it is.  A heap is replaced at its command buffer's reset when it is twice the target or more.
+
+radv_cmd_buffer.c: radv_gs_compute_heap_retire reads the header on the CPU when the command buffer is reset or destroyed (idle then; direct memory is mapped for the CPU,
+and its cache lines of the header are written back first), only when the recording used the heap.  A fresh heap's header is zeroed so a heap that never ran teaches nothing.
+The two places that used the fixed size take the BO's.  One line is logged when the target or the overflow count changes.
+
+Console only, untested on the console; radv_cmd_buffer.c and radv_device.h were not compiled here (they need generated Mesa headers): the policy header is, and its test runs.
+[INFERENCE] that 2 x the measured peak is enough for the next frames: a frame that needs more overflows once (its GS draws drop for that frame), which doubles the floor.
+---
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -27,6 +27,8 @@
+ #include "radv_radeon_winsys.h"
+ #include "radv_sdma.h"
+ #include "radv_shader.h"
++#include "winsys/ps5/radv_ps5_gs_heap.h"
++#include "winsys/ps5/radv_ps5_platform.h"
+ #include "radv_shader_object.h"
+ #include "radv_tracepoints.h"
+ #include "sid.h"
+@@ -1198,6 +1200,7 @@
+ }
+ 
+ static void radv_destroy_msrtss_transients(struct radv_cmd_buffer *cmd_buffer);
++static void radv_gs_compute_heap_retire(struct radv_cmd_buffer *cmd_buffer, bool destroy);
+ 
+ static void
+ radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
+@@ -1235,8 +1238,7 @@
+          radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gfx9_fence_bo_tmz);
+       }
+ 
+-      if (cmd_buffer->gs_compute_heap)
+-         radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gs_compute_heap);
++      radv_gs_compute_heap_retire(cmd_buffer, true);
+ 
+       if (cmd_buffer->gfx9_eop_bug_bo_tmz) {
+          radv_rmv_log_command_buffer_bo_destroy(device, cmd_buffer->gfx9_eop_bug_bo_tmz);
+@@ -1368,6 +1370,7 @@
+    cmd_buffer->gang.sem.follower_value = 0;
+    cmd_buffer->gang.sem.emitted_follower_value = 0;
+    cmd_buffer->gang.sem.va = 0;
++   radv_gs_compute_heap_retire(cmd_buffer, false);
+    memset(&cmd_buffer->queue_state, 0, sizeof(cmd_buffer->queue_state));
+    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
+ 
+@@ -14238,7 +14241,7 @@
+ static void radv_gs_compute_meta_pass(struct radv_cmd_buffer *cmd_buffer, enum radv_gs_compute_meta meta,
+                                       uint64_t args_va, uint32_t x);
+ 
+-#define RADV_GS_COMPUTE_HEAP_SIZE   (64u << 20)
++/* The heap's size is the device's (radv_ps5_gs_heap.h): 64 MiB until a recording has been measured, then 2 x the peak use, 4 MiB at least. */
+ #define RADV_GS_COMPUTE_HEAP_HEADER 256u
+ 
+ static uint64_t
+@@ -14280,13 +14283,19 @@
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+ 
+    if (!cmd_buffer->gs_compute_heap) {
+-      VkResult result = radv_bo_create(device, &cmd_buffer->vk.base, RADV_GS_COMPUTE_HEAP_SIZE, 4096,
++      const uint32_t heap_bytes = radv_ps5_gs_heap_bytes(&device->ps5_gs_heap);
++      VkResult result = radv_bo_create(device, &cmd_buffer->vk.base, heap_bytes, 4096,
+                                        RADEON_DOMAIN_VRAM, RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                                        RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &cmd_buffer->gs_compute_heap);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd_buffer->vk, result);
+          return 0;
+       }
++      /* Nothing has run on it yet: a header of zeros tells the measurement at reset that there is nothing to learn.  Direct memory is mapped for the CPU. */
++      struct poly_heap *fresh = (struct poly_heap *)(uintptr_t)radv_buffer_get_va(cmd_buffer->gs_compute_heap);
++      fresh->bottom = 0;
++      fresh->size = 0;
++      radv_ps5_cpu_flush(fresh, sizeof(*fresh));
+    }
+ 
+    const uint64_t va = radv_buffer_get_va(cmd_buffer->gs_compute_heap);
+@@ -14299,7 +14308,7 @@
+ 
+       const struct poly_heap header = {
+          .base = va + RADV_GS_COMPUTE_HEAP_HEADER,
+-         .size = RADV_GS_COMPUTE_HEAP_SIZE - RADV_GS_COMPUTE_HEAP_HEADER - RADV_GS_COMPUTE_HEAP_GUARD,
++         .size = (uint32_t)(cmd_buffer->gs_compute_heap->size - RADV_GS_COMPUTE_HEAP_HEADER - RADV_GS_COMPUTE_HEAP_GUARD),
+       };
+       radv_write_data(cmd_buffer, V_371_MICRO_ENGINE, va, sizeof(header) / 4, (const uint32_t *)&header, false);
+       cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_INV_VCACHE | RADV_CMD_FLAG_INV_SCACHE;
+@@ -14308,6 +14317,36 @@
+    return va;
+ }
+ 
++/* The heap's use, read when its command buffer is reset or destroyed (it is idle then): what the device's next heaps are sized from (radv_ps5_gs_heap.h).
++ * Direct memory is mapped for the CPU; its cache lines of the header are written back and dropped before the read.  Only a recording that used the heap
++ * (gs_compute_heap_ready) is read, so a heap is not counted twice.  Releases the heap when it is the wrong size for the device's target, or on destroy. */
++static void
++radv_gs_compute_heap_retire(struct radv_cmd_buffer *cmd_buffer, bool destroy)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   struct radeon_winsys_bo *bo = cmd_buffer->gs_compute_heap;
++   bool release = destroy;
++
++   if (!bo)
++      return;
++   if (cmd_buffer->state.gs_compute_heap_ready) {
++      const struct poly_heap *header = (const struct poly_heap *)(uintptr_t)radv_buffer_get_va(bo);
++      const uint32_t target = device->ps5_gs_heap.target, overflows = device->ps5_gs_heap.overflows;
++
++      radv_ps5_cpu_flush(header, sizeof(*header));
++      release |= radv_ps5_gs_heap_observe(&device->ps5_gs_heap, header->bottom, header->size, bo->size,
++                                          RADV_GS_COMPUTE_HEAP_HEADER + RADV_GS_COMPUTE_HEAP_GUARD);
++      if (device->ps5_gs_heap.target != target || device->ps5_gs_heap.overflows != overflows)
++         mesa_logi("radv/ps5: gs-compute heap target %u KiB (peak %u KiB, overflows %u, heaps %u; this heap %u KiB used %u KiB of %u)",
++                   device->ps5_gs_heap.target >> 10, device->ps5_gs_heap.peak >> 10, device->ps5_gs_heap.overflows,
++                   device->ps5_gs_heap.heaps, (unsigned)(bo->size >> 10), header->bottom >> 10, header->size >> 10);
++   }
++   if (release) {
++      radv_bo_destroy(device, &cmd_buffer->vk.base, bo);
++      cmd_buffer->gs_compute_heap = NULL;
++   }
++}
++
+ /* A graphics stage's descriptor sets, heaps, push constants and dynamic
+  * descriptors, for the stage run as a compute dispatch. */
+ static void
+@@ -14710,7 +14749,8 @@
+    if (!heap_va)
+       return;
+    const uint64_t heap_base = heap_va + RADV_GS_COMPUTE_HEAP_HEADER;
+-   const uint32_t heap_size = RADV_GS_COMPUTE_HEAP_SIZE - RADV_GS_COMPUTE_HEAP_HEADER - RADV_GS_COMPUTE_HEAP_GUARD;
++   const uint32_t heap_size =
++      (uint32_t)(cmd_buffer->gs_compute_heap->size - RADV_GS_COMPUTE_HEAP_HEADER - RADV_GS_COMPUTE_HEAP_GUARD);
+ 
+    enum mesa_prim mode = tess ? tess->mode : radv_gs_compute_input_prim(d->vk.ia.primitive_topology);
+    uint64_t index_va = 0;
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -25,6 +25,8 @@
+ #include "radv_radeon_winsys.h"
+ #include "radv_shader.h"
+ 
++#include "winsys/ps5/radv_ps5_gs_heap.h"
++
+ #include "vk_acceleration_structure.h"
+ #include "vk_device.h"
+ #include "vk_meta.h"
+@@ -187,6 +189,9 @@
+     * time (RADV_TASK_EMU_*). */
+    struct radeon_winsys_bo *task_emu_bo;
+ 
++   /* What this device's command buffers used of their geometry-shader-as-compute heaps: sizes the next ones (winsys/ps5/radv_ps5_gs_heap.h). */
++   struct radv_ps5_gs_heap_stats ps5_gs_heap;
++
+    struct radeon_winsys_bo *trace_bo;
+    struct radv_trace_data *trace_data;
+ 
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_gs_heap.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_GS_HEAP_H
++#define RADV_PS5_GS_HEAP_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* The heap of a command buffer that runs geometry shaders as compute (radv_cmd_buffer.c radv_gs_compute_heap) is a bump allocator the GPU fills; a draw that
++ * does not fit draws nothing and leaves heap->bottom past heap->size.  Its size was a fixed 64 MiB per command buffer that ever ran a GS draw: one per device in
++ * the Borderlands 4 run, two on the compositor's, 256 MiB of a 3.5 GiB pool.  It is now sized from what the device's command buffers used:
++ *
++ *   - a heap whose recording did not overflow reports its exact use (heap->bottom, bytes taken): the device keeps the peak of those;
++ *   - the next heap is 2 x peak + the header and guard, rounded up to 1 MiB, at least 4 MiB and at most 64 MiB; before any measurement it is 64 MiB;
++ *   - a heap that overflowed (bottom past size: the draws that did not fit were dropped) doubles the floor for the device, up to 64 MiB, and is replaced.
++ *
++ * Measured when the command buffer is reset or destroyed (it is idle then), by the CPU, from the heap's first 16 bytes, which direct memory maps for it. */
++#define RADV_PS5_GS_HEAP_MAX (UINT32_C(64) << 20)
++#define RADV_PS5_GS_HEAP_MIN (UINT32_C(4) << 20)
++#define RADV_PS5_GS_HEAP_STEP (UINT32_C(1) << 20)
++
++struct radv_ps5_gs_heap_stats {
++   uint32_t target;      /* bytes for the next heap; 0 = nothing measured yet (the maximum) */
++   uint32_t floor;       /* bytes below which the target never goes again: doubled by an overflow */
++   uint32_t peak;        /* the largest use any recording of this device was measured at, bytes */
++   uint32_t overflows;   /* recordings that overflowed */
++   uint32_t heaps;       /* heaps created */
++};
++
++static inline uint32_t
++radv_ps5_gs_heap_round(uint64_t bytes)
++{
++   const uint64_t r = (bytes + RADV_PS5_GS_HEAP_STEP - 1) / RADV_PS5_GS_HEAP_STEP * RADV_PS5_GS_HEAP_STEP;
++   return r < RADV_PS5_GS_HEAP_MIN ? RADV_PS5_GS_HEAP_MIN : r > RADV_PS5_GS_HEAP_MAX ? RADV_PS5_GS_HEAP_MAX : (uint32_t)r;
++}
++
++/* Bytes of the next heap of this device. */
++static inline uint32_t
++radv_ps5_gs_heap_bytes(struct radv_ps5_gs_heap_stats *s)
++{
++   const uint32_t target = __atomic_load_n(&s->target, __ATOMIC_RELAXED);
++
++   __atomic_fetch_add(&s->heaps, 1, __ATOMIC_RELAXED);
++   return target ? target : RADV_PS5_GS_HEAP_MAX;
++}
++
++/* A heap of `bo_bytes` whose header reads `bottom` and `size` (0 / 0: its recording never ran, nothing to learn).  `overhead` is the header and guard the heap
++ * reserves inside its BO.  Updates the device's numbers and returns whether the heap should be released and made anew at the next use: it overflowed and the
++ * target is now bigger than it, or it is at least twice what the target says. */
++static inline bool
++radv_ps5_gs_heap_observe(struct radv_ps5_gs_heap_stats *s, uint32_t bottom, uint32_t size, uint64_t bo_bytes, uint32_t overhead)
++{
++   if (!size)
++      return false;
++   const bool overflowed = bottom > size;
++   uint32_t lowest = __atomic_load_n(&s->floor, __ATOMIC_RELAXED);
++   uint32_t peak = __atomic_load_n(&s->peak, __ATOMIC_RELAXED);
++
++   if (overflowed) {
++      __atomic_fetch_add(&s->overflows, 1, __ATOMIC_RELAXED);
++      /* What the recording wanted is not known (nothing is added once the heap is full): double what it had. */
++      const uint32_t grown = radv_ps5_gs_heap_round(bo_bytes * 2);
++      while (grown > lowest && !__atomic_compare_exchange_n(&s->floor, &lowest, grown, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++         ;
++      lowest = lowest > grown ? lowest : grown;
++   } else if (bottom) {
++      while (bottom > peak && !__atomic_compare_exchange_n(&s->peak, &peak, bottom, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++         ;
++      peak = peak > bottom ? peak : bottom;
++   }
++   const uint32_t wanted = peak ? radv_ps5_gs_heap_round(2 * (uint64_t)peak + overhead) : RADV_PS5_GS_HEAP_MAX;
++   const uint32_t target = wanted > lowest ? wanted : lowest;
++
++   __atomic_store_n(&s->target, target, __ATOMIC_RELAXED);
++   return (overflowed && target > bo_bytes) || (uint64_t)target * 2 <= bo_bytes;
++}
++
++#endif
