@@ -1621,6 +1621,11 @@ naming a fresh random 170 of each: generic 303–327 ns a command, runs 92–106
 is expected there, but nothing measured yet). `ctx->nested_fast` is a mode: 0 generic, 1 runs, 2 runs and prefetch (default); the sixth profile value 2 selects runs
 without the prefetch, for an A/B on the console.
 
+0157: with the stream workers on by default (`VENUS_STREAMS_DEFAULT_WORKERS`) the ring thread queues a stream instead of replaying it, so the ring's run path above was
+not reached by the commands that matter; `stream_run` now offers every command to the same run path first. A worker takes a command only when the buffer's pool is the
+job's owner (another pool is left to the generic path, which reports it and goes fatal as before), leaves a descriptor set the table does not hold to the generic path's
+soft-miss rule, and takes no objects lock. The ring decoder with streams enabled still does not use it (its lookup joins the streams that own the buffer first).
+
 ### Ordered pool lanes
 
 The first 128 KiB ring per context uses ordered pool lanes unconditionally.
