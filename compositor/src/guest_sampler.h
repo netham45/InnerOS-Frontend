@@ -49,7 +49,7 @@
 		"if ((group == \"pq\" || group == \"stages\") && line != \"\") { emit(); line=\"\" } " \
 		"if (NF > 1) chunk($1 \"=\" $2); " \
 		"for (i=3; i<=NF; i++) chunk($i); next } " \
-	"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemTotal:|MemFree:|MemAvailable:|Buffers:|Cached:|SwapCached:|Active\\(file\\):|Inactive\\(file\\):|AnonPages:|Mapped:|AnonHugePages:|ShmemHugePages:|Slab:|SReclaimable:|SUnreclaim:|KernelStack:|PageTables:|Percpu:|VmallocUsed:|Unevictable:|SwapTotal:|SwapFree:|Shmem:|Dirty:|Writeback:)$/) " \
+	"FILENAME ~ /meminfo$/ { if ($1 ~ /^(MemTotal:|MemFree:|MemAvailable:|Buffers:|Cached:|SwapCached:|Active\\(file\\):|Inactive\\(file\\):|Active\\(anon\\):|Inactive\\(anon\\):|AnonPages:|Mapped:|AnonHugePages:|ShmemHugePages:|Slab:|SReclaimable:|SUnreclaim:|KernelStack:|PageTables:|Percpu:|VmallocUsed:|Unevictable:|Mlocked:|Zswap:|Zswapped:|SwapTotal:|SwapFree:|Shmem:|Dirty:|Writeback:)$/) " \
 		"{ sub(/:$/, \"\", $1); chunk($1 \"=\" $2 \"k\") } next } " \
 	"FILENAME ~ /vmstat$/ { if ($1 ~ /^(pgscan_|pgsteal_|allocstall_|workingset_refault|thp_|pswp(in|out)$|nr_(dirty|writeback|file_pages|shmem|free_pages|dirty_threshold|dirty_background_threshold|written|dirtied)$)/ || " \
 		"$1 == \"pgfault\" || $1 == \"pgmajfault\" || $1 == \"oom_kill\" || " \
@@ -201,6 +201,60 @@
 			"for (j=6; j>i; j--) { gk[j]=gk[j-1]; gname[j]=gname[j-1] } gk[i]=k; gname[i]=g; break } } " \
 		"for (i=1; i<=6 && gk[i] > 0; i++) { g=gname[i]; " \
 			"printf \"guest-procmem group comm=%s n=%d anon=%dk shmem=%dk swap=%dk\\n\", g, gn[g], ga[g], gh[g], gs[g] } }'"
+
+/* ---- the memory-class scan ----
+ * Every 3 minutes, one read-only process, to answer "what is the biggest process's memory": the three processes with the most anon+swap get their /proc/<pid>/smaps_rollup
+ * (Pss split into anon / file / shmem, swap), and the biggest one's /proc/<pid>/smaps is summed by what each mapping is (heap, anon, stack, the virtio-gpu / DRM device
+ * (`dri`: blobs and dumb buffers mapped into the process), shared memory (memfd, /dev/shm, SysV), game assets (.pak/.utoc/.ucas), libraries, Windows images, cache files, other
+ * files): `guest-memclass pid= comm= class= vmas= size= rss= anon= swap=` for the ten biggest classes by rss+swap.  The smaps read is bounded by `timeout -s KILL 30` when it exists
+ * (seq_file hands the kernel's mmap lock back every few mappings, but a game with tens of thousands of mappings is a long read on a guest that is swapping).  The last line is the
+ * guest's zswap (debugfs counters and module parameters, `na` where unreadable: the kernel may not have zswap, or debugfs may not be mounted): the pool's size against what it holds. */
+#define GS_MEMCLASS_SH \
+	"exec 2>/dev/null\n" \
+	"list() { for f in " GS_PROC "/[0-9]*/status; do [ -r \"$f\" ] && printf '%s\\n' \"$f\"; done; }\n" \
+	"top=$(list | " GS_BIN "/awk '" \
+	"{ f=$0; n=split(f, seg, \"/\"); p=seg[n-1]; an=0; sw=0; " \
+		"while ((getline l < f) > 0) { " \
+			"if (l ~ /^RssAnon:/) { split(l, v, /[[:space:]]+/); an=v[2]+0 } " \
+			"else if (l ~ /^VmSwap:/) { split(l, v, /[[:space:]]+/); sw=v[2]+0 } } " \
+		"close(f); k=an+sw; for (i=1; i<=3; i++) if (k > pk[i]) { " \
+			"for (j=3; j>i; j--) { pk[j]=pk[j-1]; pp[j]=pp[j-1] } pk[i]=k; pp[i]=p; break } } " \
+	"END { for (i=1; i<=3; i++) if (pk[i] > 0) printf \"%s \", pp[i]; printf \"\\n\" }')\n" \
+	"first=\n" \
+	"for p in $top; do\n" \
+	"[ -r " GS_PROC "/$p/smaps_rollup ] || continue\n" \
+	"[ -n \"$first\" ] || first=$p\n" \
+	"c=; IFS= read -r c < " GS_PROC "/$p/comm\n" \
+	GS_BIN "/awk -v p=\"$p\" -v c=\"$c\" '" \
+		"$1 == \"Rss:\" { rss=$2 } $1 == \"Pss:\" { pss=$2 } $1 == \"Pss_Anon:\" { pa=$2 } $1 == \"Pss_File:\" { pf=$2 } " \
+		"$1 == \"Pss_Shmem:\" { ps=$2 } $1 == \"Swap:\" { sw=$2 } " \
+		"END { gsub(/[[:space:]]/, \"_\", c); printf \"guest-memclass rollup pid=%s comm=%s rss=%dk pss=%dk anon=%dk file=%dk shmem=%dk swap=%dk\\n\", " \
+			"p, c, rss, pss, pa, pf, ps, sw }' " GS_PROC "/$p/smaps_rollup\n" \
+	"done\n" \
+	"if [ -n \"$first\" ] && [ -r " GS_PROC "/$first/smaps ]; then\n" \
+	"c=; IFS= read -r c < " GS_PROC "/$first/comm\n" \
+	"t=; [ -x " GS_BIN "/timeout ] && t=\"" GS_BIN "/timeout -s KILL 30\"\n" \
+	"$t " GS_BIN "/awk -v p=\"$first\" -v c=\"$c\" '" \
+		"function cls(path) { " \
+			"if (path == \"\") return \"anon\"; if (path == \"[heap]\") return \"heap\"; if (path ~ /^\\[stack/) return \"stack\"; " \
+			"if (path ~ /^\\[/) return \"special\"; if (path ~ /^\\/dev\\/dri\\//) return \"dri\"; " \
+			"if (path ~ /^\\/dev\\/shm\\// || path ~ /^\\/memfd:/ || path ~ /^\\/SYSV/ || path ~ /^\\/dev\\/zero/) return \"shm\"; " \
+			"if (path ~ /\\.(pak|utoc|ucas)/) return \"assets\"; if (path ~ /\\.so(\\.[0-9.]+)?$/) return \"lib\"; " \
+			"if (path ~ /\\.(dll|exe|drv|sys)(\\.so)?$/) return \"pe\"; if (path ~ /(cache|shader|\\.idx$|\\.db$)/) return \"cache\"; " \
+			"return \"file\" } " \
+		"$1 ~ /^[0-9a-f]+-[0-9a-f]+$/ { path=\"\"; for (i=6; i<=NF; i++) path=path (i > 6 ? \" \" : \"\") $i; k=cls(path); vm[k]++; next } " \
+		"$1 == \"Size:\" { sz[k]+=$2 } $1 == \"Rss:\" { rs[k]+=$2 } $1 == \"Anonymous:\" { an[k]+=$2 } $1 == \"Swap:\" { sw[k]+=$2 } " \
+		"END { gsub(/[[:space:]]/, \"_\", c); for (g in vm) { v=rs[g]+sw[g]; for (i=1; i<=10; i++) if (v > tv[i]) { " \
+			"for (j=10; j>i; j--) { tv[j]=tv[j-1]; tn[j]=tn[j-1] } tv[i]=v; tn[i]=g; break } } " \
+		"for (i=1; i<=10 && tv[i] > 0; i++) { g=tn[i]; " \
+			"printf \"guest-memclass pid=%s comm=%s class=%s vmas=%d size=%dk rss=%dk anon=%dk swap=%dk\\n\", p, c, g, vm[g], sz[g], rs[g], an[g], sw[g] } }' " \
+		GS_PROC "/$first/smaps\n" \
+	"fi\n" \
+	"z=; for f in pool_total_size stored_pages written_back_pages pool_limit_hit reject_compress_poor reject_alloc_fail; do v=; " \
+		"[ -r " GS_SYS "/kernel/debug/zswap/$f ] && IFS= read -r v < " GS_SYS "/kernel/debug/zswap/$f; z=\"$z $f=${v:-na}\"; done\n" \
+	"printf 'guest-memclass zswap-counters%s\\n' \"$z\"\n" \
+	"z=; for f in enabled max_pool_percent compressor zpool; do v=; [ -r " GS_SYS "/module/zswap/parameters/$f ] && IFS= read -r v < " GS_SYS "/module/zswap/parameters/$f; z=\"$z $f=${v:-na}\"; done\n" \
+	"printf 'guest-memclass zswap-params%s\\n' \"$z\"\n"
 
 /* ---- the deep snapshot, stage G (metrics plan section 4) ----
  * One process, at most 300 lines of at most 240 bytes, written to /dev/kmsg as `<6>ps5: deep id=N ...` (level 6 reaches the core's text ring, which drains

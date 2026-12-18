@@ -70,6 +70,10 @@ Writeback:             0 kB
 AnonPages:        990000 kB
 Slab:              75000 kB
 SUnreclaim:        31000 kB
+Zswap:              4096 kB
+Zswapped:          12288 kB
+Mlocked:          281000 kB
+Active(anon):        500 kB
 E
 w $P/vmstat <<'E'
 nr_free_pages 8000
@@ -262,6 +266,10 @@ run_for_awk() {
 	has "sample: nr_dirtied" "$O/sample.out" "nr_dirtied=123999"
 	has "sample: allocstall" "$O/sample.out" "allocstall_normal=40"
 	has "sample: Dirty from meminfo" "$O/sample.out" "Dirty=2048k"
+	has "sample: Zswap from meminfo" "$O/sample.out" "Zswap=4096k"
+	has "sample: Zswapped from meminfo" "$O/sample.out" "Zswapped=12288k"
+	has "sample: Mlocked from meminfo" "$O/sample.out" "Mlocked=281000k"
+	has "sample: Active(anon) from meminfo" "$O/sample.out" "Active(anon)=500k"
 	has "sample: slab ranking" "$O/sample.out" "dentry="
 	has "sample: jbd2" "$O/sample.out" "guest-sample $P/fs/jbd2/vda-8/info"
 	hasnt "sample: stat not truncated" "$O/sample.out" "[truncated]"
@@ -334,6 +342,129 @@ run_for_awk() {
 	sed 's/\[ -r \\"\$f\\" \] && //; s/\[ -r "\$f" \] && //' "$O/procmem.sh" > "$O/procmem-noguard.sh"
 	"$SH" "$O/procmem-noguard.sh" > "$O/procmem2.out" 2> "$O/procmem2.err"
 	has "procmem: a vanished status file is skipped by the awk itself" "$O/procmem2.out" "guest-procmem total procs=5"
+
+	# ---- the memory-class scan ----
+	for pid in 700 701 702; do printf 'bl4\n' > $P/$pid/comm; done
+	printf 'helper702\n' > $P/702/comm   # not a name the GPU-stall script selects (the fixture tree is shared between the awk implementations)
+	w $P/700/smaps_rollup <<'E'
+00400000-7ffff000 ---p 00000000 00:00 0                                  [rollup]
+Rss:             2000000 kB
+Pss:             1900000 kB
+Pss_Anon:        1500000 kB
+Pss_File:         300000 kB
+Pss_Shmem:        100000 kB
+Swap:            3000000 kB
+E
+	w $P/701/smaps_rollup <<'E'
+Rss:              600000 kB
+Pss:              590000 kB
+Pss_Anon:         500000 kB
+Pss_File:          90000 kB
+Pss_Shmem:             0 kB
+Swap:             100000 kB
+E
+	# pid 702 has no smaps_rollup (a kernel without it, or the process just exited): skipped
+	w $P/700/smaps <<'E'
+00400000-00401000 r-xp 00000000 08:01 1                                  /games/bl4/Borderlands4.exe
+Size:               1000 kB
+Rss:                 800 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+VmFlags: rd ex mr mw me
+10000000-20000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+Rss:              100000 kB
+Anonymous:        100000 kB
+Swap:             150000 kB
+30000000-38000000 rw-p 00000000 00:00 0
+Size:             131072 kB
+Rss:               50000 kB
+Anonymous:         50000 kB
+Swap:              20000 kB
+50000000-50001000 rw-p 00000000 00:00 0                                  [heap]
+Size:               1000 kB
+Rss:                 900 kB
+Anonymous:           900 kB
+Swap:                100 kB
+7ffe0000-7ffe2000 rw-p 00000000 00:00 0                                  [stack]
+Size:               8192 kB
+Rss:                 100 kB
+Anonymous:           100 kB
+Swap:                  0 kB
+60000000-64000000 rw-s 00000000 00:05 9                                  /dev/dri/renderD128
+Size:              65536 kB
+Rss:               65536 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+65000000-66000000 rw-s 00000000 00:01 7                                  /memfd:vk-staging (deleted)
+Size:              32768 kB
+Rss:               20000 kB
+Anonymous:             0 kB
+Swap:               5000 kB
+70000000-78000000 r--s 00000000 08:01 3                                  /games/My Game/Content/Paks/pakchunk0.pak
+Size:             500000 kB
+Rss:              300000 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+7f000000-7f001000 r-xp 00000000 08:01 4                                  /usr/lib/x86_64-linux-gnu/libc.so.6
+Size:               2000 kB
+Rss:                1500 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+7f100000-7f101000 r--p 00000000 08:01 5                                  /home/u/.cache/mesa_shader_cache_db/mesa_cache.idx
+Size:               4096 kB
+Rss:                4000 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+7f200000-7f201000 r--p 00000000 08:01 6                                  /etc/passwd
+Size:                  4 kB
+Rss:                   4 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+7f300000-7f301000 r-xp 00000000 08:01 8                                  /games/bl4/wine/ntdll.dll
+Size:                 40 kB
+Rss:                  30 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+7fff0000-7fff2000 r-xp 00000000 00:00 0                                  [vdso]
+Size:                  8 kB
+Rss:                   2 kB
+Anonymous:             0 kB
+Swap:                  0 kB
+E
+	w $S/kernel/debug/zswap/pool_total_size <<'E'
+268435456
+E
+	printf '1048576\n' > $S/kernel/debug/zswap/stored_pages; printf '0\n' > $S/kernel/debug/zswap/written_back_pages; printf '3\n' > $S/kernel/debug/zswap/pool_limit_hit
+	mkdir -p $S/module/zswap/parameters; printf 'Y\n' > $S/module/zswap/parameters/enabled; printf '20\n' > $S/module/zswap/parameters/max_pool_percent
+	printf 'zstd\n' > $S/module/zswap/parameters/compressor; printf 'zsmalloc\n' > $S/module/zswap/parameters/zpool
+	"$T/dump" memclass > "$O/memclass.sh"
+	"$SH" "$O/memclass.sh" > "$O/memclass.out" 2> "$O/memclass.err"
+	has "memclass: the rollup of the biggest process" "$O/memclass.out" "guest-memclass rollup pid=700 comm=bl4 rss=2000000k pss=1900000k anon=1500000k file=300000k shmem=100000k swap=3000000k"
+	has "memclass: the third-ranked process's rollup" "$O/memclass.out" "guest-memclass rollup pid=701 comm=bl4 rss=600000k pss=590000k anon=500000k file=90000k shmem=0k swap=100000k"
+	hasnt "memclass: a process without smaps_rollup is skipped" "$O/memclass.out" "pid=702"
+	has "memclass: anonymous mappings are one class" "$O/memclass.out" "pid=700 comm=bl4 class=anon vmas=2 size=393216k rss=150000k anon=150000k swap=170000k"
+	has "memclass: a path with a space is one path (assets)" "$O/memclass.out" "class=assets vmas=1 size=500000k rss=300000k anon=0k swap=0k"
+	has "memclass: the virtio-gpu / DRM device" "$O/memclass.out" "class=dri vmas=1 size=65536k rss=65536k anon=0k swap=0k"
+	has "memclass: memfd (deleted) is shared memory" "$O/memclass.out" "class=shm vmas=1 size=32768k rss=20000k anon=0k swap=5000k"
+	has "memclass: a cache file" "$O/memclass.out" "class=cache vmas=1 size=4096k rss=4000k anon=0k swap=0k"
+	has "memclass: a library" "$O/memclass.out" "class=lib vmas=1 size=2000k rss=1500k anon=0k swap=0k"
+	has "memclass: the heap" "$O/memclass.out" "class=heap vmas=1 size=1000k rss=900k anon=900k swap=100k"
+	has "memclass: a Windows image" "$O/memclass.out" "class=pe vmas=2 size=1040k rss=830k anon=0k swap=0k"
+	has "memclass: the stack" "$O/memclass.out" "class=stack vmas=1 size=8192k rss=100k anon=100k swap=0k"
+	hasnt "memclass: only the ten biggest classes (the smallest, special, is cut)" "$O/memclass.out" "class=special"
+	first=$(grep 'class=' "$O/memclass.out" | head -1)
+	case "$first" in *class=anon*) ok "memclass: ranked by rss+swap (anon 320000 before assets 300000)";; *) bad "memclass: ranking: '$first'";; esac
+	has "memclass: zswap counters (one that is not there reads na)" "$O/memclass.out" "guest-memclass zswap-counters pool_total_size=268435456 stored_pages=1048576 written_back_pages=0 pool_limit_hit=3 reject_compress_poor=na reject_alloc_fail=na"
+	has "memclass: zswap parameters" "$O/memclass.out" "guest-memclass zswap-params enabled=Y max_pool_percent=20 compressor=zstd zpool=zsmalloc"
+	longest=$(awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }' "$O/memclass.out")
+	[ "$longest" -le 200 ] && ok "memclass: longest line $longest bytes" || bad "memclass: line of $longest bytes"
+	sed 's/\[ -r \\"\$f\\" \] && //; s/\[ -r "\$f" \] && //' "$O/memclass.sh" > "$O/memclass-noguard.sh"
+	"$SH" "$O/memclass-noguard.sh" > "$O/memclass2.out" 2> "$O/memclass2.err"
+	has "memclass: a vanished status file is skipped by the awk itself" "$O/memclass2.out" "guest-memclass rollup pid=700"
+	rm -f $P/700/smaps $P/700/smaps_rollup $S/kernel/debug/zswap/pool_total_size
+	"$SH" "$O/memclass.sh" > "$O/memclass3.out" 2> "$O/memclass3.err"
+	has "memclass: no smaps and no zswap debugfs counter: the zswap line says na for it" "$O/memclass3.out" "guest-memclass zswap-counters pool_total_size=na stored_pages=1048576"
 
 	# ---- stage G of the deep snapshot ----
 	: > "$K"

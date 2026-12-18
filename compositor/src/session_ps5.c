@@ -559,6 +559,37 @@ static void guest_procmem_sample(void) {
 	guest_snapshot("procmem", "20s", "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 
+static int memclass_pid;
+static void guest_memclass_reap(void) {
+	if (!memclass_pid)
+		return;
+	struct lkl_ctl_wait_args w = {
+		.size = sizeof(w), .pid = memclass_pid, .options = 1, /* Linux WNOHANG */
+	};
+	int rc = ps5wl_core_ctl(LKL_CTL_WAIT, &w);
+	if (rc != 0 || (!w.out_linux_errno && !w.out_pid))
+		return;
+	if (w.out_pid != memclass_pid && w.out_linux_errno != ECHILD)
+		return; /* Cannot prove that the child was reaped. */
+	wlr_log(!w.out_status && !w.out_linux_errno ? WLR_INFO : WLR_ERROR,
+		"guest-process: memclass snapshot 3min wait ctl=%d linux_errno=%d pid=%d status=%d",
+		rc, w.out_linux_errno, memclass_pid, w.out_status);
+	memclass_pid = 0;
+}
+
+static void guest_memclass_sample(void) {
+	/* Every 3 minutes, one read-only process (guest_sampler.h GS_MEMCLASS_SH): the biggest processes' smaps_rollup, the biggest one's mappings summed by class (heap, anon,
+	 * the DRM device, shared memory, assets, libraries, Windows images, caches) and the guest's zswap counters.  A game with tens of thousands of mappings is a long
+	 * smaps read on a swapping guest, so it is not waited for here (the script bounds itself with timeout) and is reaped by later polls, like the periodic sampler;
+	 * a previous one still running means this one is skipped. */
+	if (memclass_pid)
+		return;
+	static const char argv[] = "/bin/sh\0-c\0" GS_MEMCLASS_SH "\0";
+	memclass_pid = guest_snapshot_spawn("memclass", "3min", "/bin/sh", argv, sizeof(argv) - 1, 3);
+	if (memclass_pid)
+		guest_process_drain();
+}
+
 /* The guest's wall clock comes from the core (core/host/host_timer.c host_op_wall_time: Sony's network clock, id 19, nanotime when the kernel does not answer it).
  * The compositor only reads: one line per boot with the PS5 clocks side by side, so the core's choice can be checked against the dashboard time.  Nothing is
  * written to the guest and nothing goes over the network. */
@@ -1817,6 +1848,9 @@ void ps5wl_session_log_poll(void) {
 			guest_soft_renderer_sample();
 		if (guest_log_polls % 20 == 7)
 			guest_procmem_sample();
+		guest_memclass_reap();
+		if (guest_log_polls % 180 == 41)
+			guest_memclass_sample();
 #if PS5WL_PROFILE
 		if (++profile_polls % 60 == 0)
 			profile_snapshot();

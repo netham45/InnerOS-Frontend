@@ -2350,3 +2350,34 @@ before the frame is submitted, not in the flip.  The compositor's own flips stay
 - **What follows**: the ring's per-command cost is worth cutting only where the game outruns it (the burst windows, 8.43-8.53 Ms, ~10 fps); the long gaps in windows with a quiet ring (8.55-8.76 Ms, 1-3 fps) are
   the game waiting for something the host does not show: pipelines (the cache lock), memory (refaults and swap), or the guest's own threads.  The descriptor volume (26-48 k updates a frame) is decided by
   the guest's vkd3d-proton and Venus encoder, stock userland: no update-template or push-descriptor path reaches the host as anything but vkUpdateDescriptorSets writes.
+
+### Guest memory by process, BL4 load and gameplay (collector pf95b, guest-procmem + meminfo, 2026-12-18)
+
+Two guest-RAM configurations with the same game: mem=4837 MiB (6.6-7.9 Ms) and mem=3835 MiB (8.08-8.94 Ms); the balloon never inflated in either (`actual=0`).  MiB; "resident" = anon + shmem of the process
+group, "swapped" = its VmSwap; one sample about every 100 s through the load (first 2-3 minutes) and the gameplay after it.
+
+| 3835 MiB guest | boot desktop (8.08 Ms) | load (8.19 Ms) | gameplay (8.47-8.85 Ms) |
+|---|---|---|---|
+| BL4 process (comm `GameThread`/`Borderlands4.ex`, one pid) resident / swapped | 279 / 0 | 1587 / 1938 | 1250-1730 / 1940-3500 |
+| Steam + steamwebhelper x3 resident / swapped | 967 / 0 | 326 / 483 | 170-320 / 450-630 |
+| Wine helpers (xalia.exe, wineserver, ...) | 75 / 0 | 6 / 44 | 2-4 / 45-50 |
+| desktop (plasmashell, kwin, Xwayland, kded, ...) | 180 / 0 | 12 / 171 | 8-12 / 170-180 |
+| guest-wide: AnonPages / Cached / SwapCached / Shmem / Slab / Unevictable | 1602 / 1834 / 0 / 714 / 228 / 277 | 1769 / 661 / 650 / 322 / 279 / 283 | 1800-2100 / 470-660 / 740-1310 / 290-300 / 290-300 / 281-283 |
+| MemAvailable, swap used | 1192, 0.1 GiB | 401, 4.0 GiB | 155-337, 4.7-6.2 GiB |
+
+The 4837 MiB session is the same picture (the game 2.0-2.8 GiB resident + 1.3-2.9 GiB swapped, MemAvailable 200-600 MiB, swap 3-6 GiB).  Peak anon+swap of the one game process: 5.5-5.9 GiB in every session; the next
+three processes are steamwebhelper (0.57 GiB), plasmashell (0.26) and a second steamwebhelper (0.23); fossilize_replay was 16 processes of ~6 MiB each in the early sessions and absent in these.  The game grows about
+1.0 GiB in 20 minutes (4837 MiB guest) and 1.6 GiB in 11 minutes (3835 MiB guest) of gameplay.
+
+What this says: the game's footprint is the game's (5.5-5.9 GiB anon+swap; its `shmem` peaks at 41-64 MiB, so Venus rings, command-stream shmem and blob shadows are small in the process; wine's own helpers are
+under 100 MiB), and `Borderlands 4` on a PC is a 16 GB-RAM title ([INFERENCE]: nothing here measures native), so the process is not larger than native; the guest is just smaller than its working set (game 5.5 +
+Steam 0.9 + desktop 0.3 GiB against 3.8-4.8 GiB of RAM).  The kernel side is a fixed 0.6-0.8 GiB: Unevictable 281 MiB (288248 kB at every session of every RAM size: pinned guest-RAM objects, most likely DRM/virtio-gpu
+buffers; not identified from these logs), Slab 230-315 MiB, PageTables 33 MiB, vmalloc 33 MiB, plus Shmem 290-800 MiB (tmpfs and GEM objects).  SwapCached is 0.4-1.6 GiB of the 3.8 GiB at any moment (pages both
+in RAM and in swap: the thrash signature, reclaimable at once but counted as not free), and 3.0 M file refaults / 1.4 M anon refaults in the 9 minutes after the guest boot (the 8.545 Ms vmstat) say the page cache
+(0.5 GiB) is far below the game's mapped asset set.  zswap: the log has `zswap.enabled=1` on the command line but no zswap counter anywhere (the sampler read neither `Zswap:` nor debugfs), so the pool size was not observable.
+
+What was added so the next run answers the rest (`compositor/src/guest_sampler.h`, host test `compositor/tests/guest-sampler.sh`, mawk and busybox awk): the periodic meminfo now carries `Zswap`, `Zswapped`,
+`Mlocked`, `Active(anon)`, `Inactive(anon)`; a 3-minute read-only scan (`GS_MEMCLASS_SH`, not waited for, `timeout -s KILL 30`) prints `guest-memclass rollup` (smaps_rollup Pss anon/file/shmem + swap of the three biggest
+processes), `guest-memclass pid= comm= class= vmas= size= rss= anon= swap=` for the biggest process's mappings by class (heap, anon, stack, `dri` = the virtio-gpu/DRM device mapped into the process, `shm`
+= memfd/dev-shm/SysV, `assets` = .pak/.utoc/.ucas, `lib`, `pe` = Windows images, `cache`, `file`), and the zswap counters and parameters (`zswap-counters`, `zswap-params`, `na` where unreadable).  Nothing in the stack
+was found that inflates a process's footprint beyond native; the levers left are the guest/host memory split (a setting), Steam's web UI (0.5-0.9 GiB incl. swap, started by the guest image), and the guest kernel.
