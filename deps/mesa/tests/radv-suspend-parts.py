@@ -64,7 +64,7 @@ def main():
     platform = (winsys / 'radv_ps5_platform.c').read_text()
     header = (winsys / 'radv_ps5_suspend.h').read_text()
 
-    # patches 0113 and 0114: the ring and its records (retire, claim, place) and the software queue with its feeder thread, run for real.
+    # patches 0113 and 0115: the ring and its records (retire, claim, place) and the software queue with its feeder thread, run for real.
     # Both pieces are cut out of radv_ps5_cs.c and compiled into radv-ps5-feeder.c with the AGC, the GPU and the queue services faked.
     ring_begin = cs.find('/* Forgets the ring records the GPU has finished with.')
     ring_end = cs.find("/* A run of a submission's words that must go to the GPU in one AGC submission:")
@@ -137,7 +137,7 @@ def main():
     check(submit is not None and re.search(r'radv_ps5_feeder_publish\(queue, job\);\s*simple_mtx_unlock\(&queue->submit_lock\);', submit),
           'the submission is published to the feeder under submit_lock')
 
-    # patch 0114: nothing in vkQueueSubmit waits for the GPU. The words are placed without waiting (a ring range or host memory the feeder
+    # patch 0115: nothing in vkQueueSubmit waits for the GPU. The words are placed without waiting (a ring range or host memory the feeder
     # copies from), the tessellation factor ring change rides on the submission and is made by the feeder, the clock read takes no place
     # in a queue order, and the ticket machinery is gone.
     check(submit is not None and 'radv_ps5_queue_place(queue, count, seq, &staged)' in submit and 'radv_ps5_queue_wait' not in submit

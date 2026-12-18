@@ -446,7 +446,7 @@ GPU-side wait on something the host does after submitting (an event set after `v
 first form of this patch blocked the submitter in `radv_ps5_queue_claim` at the limit, where that wait deadlocks with the third
 `vkQueueSubmit`. It is now the same structure as `drm_sched`:
 
-- `radv_ps5_cs_submit` copies the words into the ring as before, fills a job (the offsets of its parts, its stall record; since 0114 also
+- `radv_ps5_cs_submit` copies the words into the ring as before, fills a job (the offsets of its parts, its stall record; since 0115 also
   the tessellation ring change it carries) and publishes it (`radv_ps5_feeder_publish`, under `submit_lock`, so in sequence order), and
   returns. It makes no AGC call and does not wait for the GPU on the count or the words in flight.
 - One feeder thread (`radv_ps5_feeder_body`) makes the AGC calls in sequence order (`radv_ps5_issue_parts`: the parts, a suspend point
@@ -461,7 +461,7 @@ first form of this patch blocked the submitter in `radv_ps5_queue_claim` at the 
   their tickets still taken in turn; the refusing submission's own `vkQueueSubmit` has returned `VK_SUCCESS` by then.
 - The queue is shared by every device of the process (`device_refs`), so the limit is the process's, not each device's.
 
-What can still block a submitter: nothing waits for the GPU any more, see "PS5 vkQueueSubmit never waits for the GPU" below (patch 0114;
+What can still block a submitter: nothing waits for the GPU any more, see "PS5 vkQueueSubmit never waits for the GPU" below (patch 0115;
 0113 alone left the ring claim, a tessellation factor ring change and a clock read).
 
 Throughput, in the host model of `radv-suspend-parts.c` (the submitter publishes without waiting; the feeder hands over by the rule above and
@@ -489,7 +489,7 @@ parts each, 1,000
 submissions in order, at most 2 in flight, a suspend point after every part but the last; AGC refusing the third submission marks the queue
 lost, drops the rest and ends every ticket. Mutants (limit 3, no suspend point request before the wait, no limit) fail.
 
-## PS5 vkQueueSubmit never waits for the GPU (patch 0114)
+## PS5 vkQueueSubmit never waits for the GPU (patch 0115)
 
 After 0113 a submitter still waited for the GPU in four places, so a GPU-side wait on a host event set after `vkQueueSubmit` returns could
 deadlock it once the application had queued more than the ring holds (16 MiB, about 4 Mwords). On amdgpu a submission's IBs are

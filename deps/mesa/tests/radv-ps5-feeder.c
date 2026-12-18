@@ -1,4 +1,4 @@
-/* Patches 0113 and 0114 host test: the software queue, its feeder thread and the non-blocking placement of a submission's words in
+/* Patches 0113 and 0115 host test: the software queue, its feeder thread and the non-blocking placement of a submission's words in
  * radv_ps5_cs.c, run for real.
  *
  * radv-suspend-parts.py cuts two pieces out of radv_ps5_cs.c: radv-ps5-ring.inc (radv_ps5_queue_retire, radv_ps5_queue_claim,
