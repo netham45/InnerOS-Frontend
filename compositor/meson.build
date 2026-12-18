@@ -103,7 +103,7 @@ if meson.is_cross_build()
       endif
     endforeach
     add_project_arguments('-DPS5WL_SESSION=1', language: 'c')
-    sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', 'src/kernel_copy_sync.c', 'src/fd_census.c', 'src/guest_wallclock.c',
+    sources += ['src/session_ps5.c', 'src/session_ps5_sys.c', 'src/kernel_copy_sync.c', 'src/fd_census.c',
       get_option('session_boot_c')]
     if get_option('rammap_c') == ''
       error('-Dsession=true needs -Drammap_c from the sealed core stage')
@@ -325,8 +325,6 @@ if not meson.is_cross_build()
   deep_trigger_test = executable('deep-trigger-test', 'tests/deep-trigger.c', dependencies: [dependency('threads')])
   test('deep-trigger', deep_trigger_test)
   test('guest-sampler', find_program('sh'), args: [files('tests/guest-sampler.sh')], timeout: 120)
-  guest_wallclock_test = executable('guest-wallclock-test', ['tests/guest-wallclock.c', 'src/guest_wallclock.c'], dependencies: [dependency('threads')])
-  test('guest-wallclock', guest_wallclock_test)
   keyroute_test = executable('keyroute-test', ['tests/keyroute.c', 'src/keyroute.c'], dependencies: [xkbcommon])
   test('keyroute', keyroute_test)
   # the wave PCs of a GPU hang capture and the code windows the compositor logs for them

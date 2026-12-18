@@ -143,7 +143,6 @@ extern void ps5wl_gpud_log_venus_backing(void) __attribute__((weak));
  * discard the tail (including unrelated snapshot output). */
 /* Guest text forwarding: rate limited, repeats collapsed, kernel-ring/journal echoes dropped (guest_log.h). */
 #include "guest_log.h"
-#include "guest_wallclock.h"
 #include "guest_file_logs.h"
 #include "guest_sampler.h"
 #include "fe_beacon.h"
@@ -560,66 +559,24 @@ static void guest_procmem_sample(void) {
 	guest_snapshot("procmem", "20s", "/bin/sh", argv, sizeof(argv) - 1, 3);
 }
 
-/* The guest's wall clock (guest_wallclock.h).  A thread asks NTP from the PS5 while the guest boots; the first polls after the boot flag step the guest's clock by the
- * answer.  state: 0 idle, 1 asking, 2 answer in hand, 3 no answer, 4 stepped (or the clock is already right). */
-static atomic_int guest_wall_state;
-static int64_t guest_wall_offset_ns;
-static pthread_t guest_wall_thread;
+/* The guest's wall clock comes from the core (core/host/host_timer.c host_op_wall_time: Sony's network clock, id 19, nanotime when the kernel does not answer it).
+ * The compositor only reads: one line per boot with the PS5 clocks side by side, so the core's choice can be checked against the dashboard time.  Nothing is
+ * written to the guest and nothing goes over the network. */
+static void ps5_clock_report(void) {
+	struct timespec rt, net;
+	char line[256];
+	int n = 0;
 
-static void *guest_wall_ask(void *arg) {
-	static const char *const servers[] = {
-		"time.cloudflare.com", "time.google.com", "ntp.ubuntu.com",
-		"162.159.200.1", "216.239.35.0", "185.125.190.57",
-	};
-	int64_t off = 0;
-	unsigned answered = 0;
-	(void)arg;
-	int agree = gwc_sntp_offset(servers, 6, "123", 2500, &off, &answered);
-	if (agree > 0) {
-		wlr_log(WLR_INFO, "guest-clock: ntp answered=%u agree=%d: the PS5 clock is %+.3f s off the real time", answered, agree, off / 1e9);
-		/* Which PS5 clock is the real time?  The core boots the guest on Sony's network clock (id 19, host_timer.c); log it next to CLOCK_REALTIME against the NTP answer. */
-		struct timespec rt, net;
-		clock_gettime(CLOCK_REALTIME, &rt);
-		const int64_t ntp_now = (int64_t)rt.tv_sec * 1000000000LL + rt.tv_nsec + off;
-		for (int id = 16; id <= 19; id += 3) {
-			if (clock_gettime(id, &net) == 0)
-				wlr_log(WLR_INFO, "guest-clock: PS5 clock id %d is %+.3f s from NTP (CLOCK_REALTIME %+.3f s)", id,
-					((int64_t)net.tv_sec * 1000000000LL + net.tv_nsec - ntp_now) / 1e9, -off / 1e9);
-			else
-				wlr_log(WLR_INFO, "guest-clock: PS5 clock id %d unavailable (errno %d)", id, errno);
-		}
-		guest_wall_offset_ns = off;
-		atomic_store_explicit(&guest_wall_state, 2, memory_order_release);
-	} else {
-		wlr_log(WLR_INFO, "guest-clock: no usable ntp answer (replies=%u): the guest clock is left to its own time sync", answered);
-		atomic_store_explicit(&guest_wall_state, 3, memory_order_release);
+	clock_gettime(CLOCK_REALTIME, &rt);
+	n += snprintf(line, sizeof(line), "realtime=%lld.%03ld", (long long)rt.tv_sec, rt.tv_nsec / 1000000);
+	for (int id = 16; id <= 19; id += 3) {
+		if (clock_gettime(id, &net) == 0)
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " id%d=%lld.%03ld (%+.3f s from realtime)", id, (long long)net.tv_sec,
+				net.tv_nsec / 1000000, ((net.tv_sec - rt.tv_sec) * 1000000000.0 + (net.tv_nsec - rt.tv_nsec)) / 1e9);
+		else
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " id%d=errno%d", id, errno);
 	}
-	return NULL;
-}
-
-static void guest_wall_start(void) {
-	if (atomic_load_explicit(&guest_wall_state, memory_order_acquire) == 1) return;	/* a re-attach while the first ask still runs */
-	atomic_store_explicit(&guest_wall_state, 1, memory_order_release);
-	if (pthread_create(&guest_wall_thread, NULL, guest_wall_ask, NULL) != 0) {
-		atomic_store_explicit(&guest_wall_state, 3, memory_order_release);
-		return;
-	}
-	pthread_detach(guest_wall_thread);
-}
-
-static void guest_wall_poll(void) {
-	if (atomic_load_explicit(&guest_wall_state, memory_order_acquire) != 2) return;
-	atomic_store_explicit(&guest_wall_state, 4, memory_order_relaxed);
-	if (guest_wall_offset_ns < GWC_MIN_STEP_NS && guest_wall_offset_ns > -GWC_MIN_STEP_NS) {
-		wlr_log(WLR_INFO, "guest-clock: offset %+.3f s is inside the 2 s tolerance, no step", guest_wall_offset_ns / 1e9);
-		return;
-	}
-	struct timespec wall;
-	clock_gettime(CLOCK_REALTIME, &wall);
-	char argv[768];
-	size_t len = gwc_build_argv(argv, sizeof(argv), (int64_t)wall.tv_sec * 1000000000LL + wall.tv_nsec + guest_wall_offset_ns);
-	if (!len) return;
-	guest_snapshot("clock", "step", "/bin/sh", argv, len, 3);
+	wlr_log(WLR_INFO, "ps5-clock: %s", line);
 }
 
 static void guest_net_probe_start(void) {
@@ -1827,8 +1784,6 @@ void ps5wl_session_log_poll(void) {
 	}
 	if (atomic_load_explicit(&core_log_booted, memory_order_acquire)) {
 		++guest_log_polls;
-		if (guest_log_polls <= 120)
-			guest_wall_poll();
 		if (guest_log_polls == 1) {
 			disk_journal_snapshot("session-start");
 #if PS5WL_PROFILE
@@ -2749,7 +2704,7 @@ static int ps5_attach(void *ctx) {
 	(void)ctx;
 	guest_log_cursor = 0;
 	guest_log_polls = 0;
-	guest_wall_start();
+	ps5_clock_report();
 	gpu_stats_polls = 0;
 	net_probe_pid = 0;
 	sampler_pid = 0;
