@@ -63,6 +63,13 @@ subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
 ], cwd=ROOT, check=True)
 # the beacon's lock-free counters (ps5log_ring_head, ps5log_stderr_counts)
 subprocess.run([str(BUILD / "counters")], cwd=BUILD, check=True)
+# ps5log_wait_client counts real elapsed time: a signal storm must not shorten it
+subprocess.run(shlex.split(os.environ.get("CC", "cc")) + [
+    "-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-pthread",
+    "-Icommon/ps5log", "common/ps5log/ps5log.c",
+    "common/ps5log/test/wait-client-storm.c", "-o", str(BUILD / "wait-client-storm")
+], cwd=ROOT, check=True)
+subprocess.run([str(BUILD / "wait-client-storm")], cwd=BUILD, check=True)
 
 with socket.socket() as reservation:
     reservation.bind(("127.0.0.1", 0))

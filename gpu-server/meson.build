@@ -253,6 +253,10 @@ if not meson.is_cross_build()
       c_args: ['-D_POSIX_C_SOURCE=200809L'], override_options: ['b_ndebug=false'],
       include_directories: [inc, include_directories('vtest')], dependencies: threads))
   endif
+  if host_machine.system() == 'linux'
+    test('timeline-send', executable('timeline-send-test', 'tests/timeline-send.c',
+      c_args: ['-D_GNU_SOURCE'], override_options: ['b_ndebug=false'], include_directories: inc, dependencies: threads), timeout: 30)
+  endif
   listener_test = executable('unix-listener-test', 'tests/unix-listener.c', 'core/unix_listener.c',
     override_options: ['b_ndebug=false'], include_directories: inc)
   test('render-stop-wait', executable('render-stop-wait-test',

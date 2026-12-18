@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "ps5log.h"
+#include "timeline_send.h"
 
 #define NAME_SIZE 64
 #define EVENT_CAP (1u << 18)
@@ -61,31 +62,6 @@ static int timeline_listener(unsigned port)
         return -1;
     }
     return fd;
-}
-
-/* One deadline for the entire CPU artifact, not a fresh timeout per row. */
-static bool timeline_send(int fd, const char *data, size_t length, uint64_t deadline_ns)
-{
-    while (length) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t now = (uint64_t)ts.tv_sec * SECOND + ts.tv_nsec;
-        if (now >= deadline_ns) return false;
-        ssize_t n = send(fd, data, length, MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n > 0) {
-            data += n;
-            length -= (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-            unsigned wait_ms = (unsigned)((deadline_ns - now + 999999) / 1000000);
-            if (poll(&pfd, 1, (int)wait_ms) <= 0) return false;
-        } else {
-            return false;
-        }
-    }
-    return true;
 }
 
 /* Mesa owns the write end of this socketpair. Socket buffers bound RAM while

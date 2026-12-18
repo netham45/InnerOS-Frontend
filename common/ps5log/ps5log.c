@@ -379,18 +379,20 @@ fail:;
 }
 
 int ps5log_wait_client(unsigned timeout_ms) {
-    unsigned waited = 0;
+    /* Real elapsed time, not ten milliseconds per poll: a signal ends poll early (EINTR), and counting the full interval each time made a signalled process see
+     * ETIMEDOUT after a fraction of what it asked for. */
+    const uint64_t start = monotonic_ms();
     for (;;) {
         for (size_t i = 0; i < MAX_CLIENTS; ++i)
             if (atomic_load_explicit(&emergency_fds[i], memory_order_relaxed))
                 return 0;
+        const uint64_t waited = monotonic_ms() - start;
         if (waited >= timeout_ms) {
             errno = ETIMEDOUT;
             return -1;
         }
-        int interval = timeout_ms - waited > 10 ? 10 : (int)(timeout_ms - waited);
-        (void)poll(NULL, 0, interval);
-        waited += (unsigned)interval;
+        const uint64_t left = timeout_ms - waited;
+        (void)poll(NULL, 0, left > 10 ? 10 : (int)left);
     }
 }
 
