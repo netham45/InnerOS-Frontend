@@ -1,0 +1,71 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: a tessellation ring change is decided again after the unlocked wait for the GPU
+
+The graphics queue and AGC's tessellation factor ring registers are process wide, the ring a submission needs is per radv_queue (per
+radv_ps5_ctx), and radv_ps5_cs_submit hands a different ring to AGC (sceAgcDriverSetTFRing, which also waits for an idle GPU) only after the
+GPU has drained everything submitted so far. The upstream PS5 recipe waited for that with submit_lock held. Since 0064 the wait is
+radv_ps5_queue_wait_unlocked, which drops submit_lock while the GPU drains, and the change was still decided once, before the wait:
+
+  A (ring A): the cached ring is X, so A changes it, snapshots submitted_seq and drops the lock to wait;
+  C (ring X): the cached ring is still X, no change, takes the lock, claims a sequence number and submits;
+  A: the wait returned (it covers only what was submitted before its snapshot), AGC is told ring A while C's work, or the parts of it still to
+     run, uses the registers: C's tessellated draws then read and write A's factor ring.
+
+The same window lets a second changer find the cache moved by the first. The change is now decided in a loop: after every wait the lock is
+held again, and the ring is handed over only when nothing has been submitted since the snapshot and the cached ring is the one that was seen
+before the wait; otherwise the decision is made again against the new state and the GPU is waited for again. With a single ring owner nothing
+changes (one wait, no repeat). It needs two queues that own tessellation rings to matter.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1153,23 +1153,43 @@
+       radv_ps5_pf_emit(pf, RADV_LOCK_WAIT, pf_wait_lock, pf_locked, pf_id, origin.queue, 0);
+ #endif
+    /* AGC owns the tessellation factor ring's registers: the ring is handed to
+-    * it, after the GPU has finished with the one it held. */
+-   const bool change_tf_ring = ctx->tess_factor_ring_va &&
+-      (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
+-       ctx->tess_factor_ring_size != queue->tess_factor_ring_size);
+-   if (change_tf_ring) {
++    * it, after the GPU has finished with the one it held.
++    *
++    * The registers are global, and radv_ps5_queue_wait_unlocked drops
++    * submit_lock while the GPU drains. A submitter whose ring is still the
++    * cached one sees no change and may claim and run in that window, and a
++    * submitter that changed the ring may have set the cache meanwhile. So the
++    * change is decided again after every wait: only when nothing was submitted
++    * and the cached ring did not move since the wait began is the GPU idle
++    * under the lock, and only then is the ring handed over (the upstream PS5
++    * recipe waited with the lock held, which this is equivalent to). */
++   bool change_tf_ring;
++   for (;;) {
++      change_tf_ring = ctx->tess_factor_ring_va &&
++         (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
++          ctx->tess_factor_ring_size != queue->tess_factor_ring_size);
++      if (!change_tf_ring)
++         break;
++      const uint64_t waited_seq = queue->submitted_seq;
++      const uint64_t cached_va = queue->tess_factor_ring_va;
++      const uint32_t cached_size = queue->tess_factor_ring_size;
+ #if defined(__PROSPERO__) && PS5WL_PF
+       const uint64_t wait_start = pf.t0 ? radv_ps5_pf_now() : 0;
+ #endif
+-      if (!radv_ps5_queue_wait_unlocked(queue, queue->submitted_seq)) {
++      if (!radv_ps5_queue_wait_unlocked(queue, waited_seq)) {
+          radv_ps5_queue_mark_lost(queue);
+          simple_mtx_unlock(&queue->submit_lock);
+          return VK_ERROR_DEVICE_LOST;
+       }
+ #if defined(__PROSPERO__) && PS5WL_PF
+       if (pf.t0)
+-         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, queue->submitted_seq, 2);
++         radv_ps5_pf_emit(pf, RADV_RING_WAIT, wait_start, radv_ps5_pf_now(), pf_id, waited_seq, 2);
+ #endif
++      if (queue->submitted_seq == waited_seq && queue->tess_factor_ring_va == cached_va &&
++          queue->tess_factor_ring_size == cached_size)
++         break;
++   }
++   if (change_tf_ring) {
+       /* A submission whose AGC call is still to run (made while the lock was
+        * dropped) must not overlap the ring change. */
+       radv_ps5_queue_agc_quiesce(queue);
