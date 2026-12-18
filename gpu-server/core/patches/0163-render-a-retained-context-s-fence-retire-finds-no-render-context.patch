@@ -1,0 +1,24 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] render: a fence retired for a context whose render_context is gone returns instead of dereferencing it
+
+vkr_context_destroy gives up after 5 s when GL readers still pin the context (alias_refs) and returns without stopping anything ("retaining pinned context"): the vkr context
+stays alive with its ring and queue-sync threads, but render_state_destroy_context goes on to remove the render_context from the state list and render_context_fini
+unmaps its timelines, closes its eventfd and frees it. The queue sync threads of the retained context then retire their fences through render_state_cb_retire_fence, whose
+lookup finds nothing: assert(ctx) is compiled out of the release build and render_context_update_timeline dereferences NULL. A retained context has no client left to tell.
+(No run in the collector log has taken the retained path; this is the first thing it would hit.)
+
+---
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -119,7 +119,10 @@
+ render_state_cb_retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
+ {
+    struct render_context *ctx = render_state_lookup_context(ctx_id);
+-   assert(ctx);
++   /* A context that vkr_context_destroy retained (GL readers still pinned after the 5 s wait) keeps its queue threads, which still retire fences, while its
++    * render_context is gone: there is nobody to tell. */
++   if (!ctx)
++      return;
+ 
+    const uint32_t seqno = (uint32_t)fence_id;
+    render_context_update_timeline(ctx, ring_idx, seqno);

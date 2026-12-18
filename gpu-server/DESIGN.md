@@ -2178,3 +2178,20 @@ The monitor wakes every period and locks `ctx->ring_mutex`; upstream's `vkr_cont
 (vkr 0159 reverses that, fceb72ae72; frontend pf171 and later have it, pf167 and pf160 do not).  The model `tests/vkr-teardown-order.c` shows the old order locking a
 destroyed mutex in 298 of 300 teardowns under TSan (with a short period) and the new order clean.  Heap evidence from the same run: no `heap-big-uaf` poison hit or double free (the block
 was a small SDK-heap block, not a bigheap block), so bigheap is not involved in this crash.
+
+### Teardown audit of every Venus/gpud path with a thread and a mutex (2026-12-18)
+
+Method: every `mtx_destroy`/`pthread_mutex_destroy`/`cnd_destroy` in the patched virglrenderer (src/venus, server, vrend) and gpud (core, vtest) read against the threads
+that lock it; the real host tests run under ThreadSanitizer (gpu-server built with `-Db_sanitize=thread`, run with `setarch -R`; `tests/tsan-c11-shim.c` LD_PRELOADed:
+glibc's `thrd_create`/`mtx_*` are not intercepted by TSan).  Clean under TSan: venus-lanes, venus-render-workers (real render workers creating and destroying
+contexts, joining the workers), render-worker-progress, venus-object-table, venus-descriptor-pool, venus-streams (ring, stream workers and lanes through create, stop
+and fatal; its only reports are the test's own global `calln`, read before the ring is joined when the run has no workers).
+- Proved destroy-before-stop, fixed: the ring monitor (0159), and the submit gate `alias_mutex`, destroyed before the ring threads that lock it on every native queue
+  submit (0162: the trylock loop of `vkr_context_alias_writer_enter` can never succeed on a destroyed mutex, so `vkr_ring_stop` would wait for it forever; `tests/vkr-teardown-order.c gate-old|gate-new`).
+- Latent crash, fixed (0163): a context that `vkr_context_destroy` retains after the 5 s alias wait keeps its queue threads while its `render_context` is freed; the next
+  fence retire dereferenced NULL (never observed in the collector log, which has no "retaining pinned context" line).
+- Read and found in order: queue sync threads (`vkr_queue_sync_thread_fini` joins before the mutex and condition are destroyed; the device frees `free_sync_mutex` after
+  its queues), vkr_device (`object_mutex` after the objects, 0159), lanes and stream workers (joined by the ring thread before their queue and mutex are destroyed),
+  ring decoders (`resource_mutex` destroyed with the ring under ring_mutex), `wait_ring` (ring threads joined first), the per-context gpud fence thread and context
+  record (unlinked, callbacks cleared, pins drained, thread joined, render context removed, then freed), `pool_lock`, and the 0113/0115 feeder (it touches the singleton
+  queue, its own job and ring words only: no per-device object, so a device destroy leaves it nothing to lock).

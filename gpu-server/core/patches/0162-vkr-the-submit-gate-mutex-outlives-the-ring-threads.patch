@@ -1,0 +1,36 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: vkr_context_destroy destroys the submit gate (alias_mutex) after the ring threads have stopped, not before
+
+vkr_context_destroy waited for the GL readers that pinned the context (alias_refs), destroyed ctx->alias_mutex, and only then stopped the ring threads. Every native
+queue submit of a ring thread (vkQueueSubmit, vkQueueSubmit2, vkQueueBindSparse) takes that mutex through vkr_context_alias_writer_enter (a trylock loop that ends
+only when the lock is taken or the context is fatal) and releases it with vkr_context_alias_writer_leave, and a ring thread that is still draining the commands the
+guest published before it closed can reach a submit after the mutex was destroyed: the trylock on the destroyed mutex fails every time, so the loop never ends
+and vkr_ring_stop waits for that thread forever; under libthr the destroyed mutex is freed memory, so a lock that was already inside it writes the locker's thread id into
+whatever the heap hands out next (the pf160 and pf167 crashes were that writer, reached through the ring monitor: vkr 0159).
+
+The readers are gone before the ring threads stop (alias_refs is zero and the context was unlinked from the registry, so no new reader can pin it), so the mutex is
+destroyed with the ring mutex, after every ring thread has been joined.
+
+---
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -747,7 +747,6 @@
+       vkr_log("venus alias: retaining pinned context %u after timed teardown", ctx->ctx_id);
+       return;
+    }
+-   mtx_destroy(&ctx->alias_mutex);
+ #endif
+    /* TODO Move the entire teardown process to a separate thread so that the main thread
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+@@ -763,6 +762,11 @@
+       vkr_ring_destroy(ring);
+    }
+    mtx_destroy(&ctx->ring_mutex);
++#ifdef PS5WL_PS5
++   /* A ring thread takes the submit gate (alias_mutex) for every native queue submit, so the mutex outlives every ring thread; the GL readers that pinned
++    * the context are gone (alias_refs is zero and the context is no longer in the registry). */
++   mtx_destroy(&ctx->alias_mutex);
++#endif
+    if (ctx->lane_mode)
+       mtx_destroy(&ctx->lane_guard);
+ 
