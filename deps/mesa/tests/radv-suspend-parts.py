@@ -106,6 +106,15 @@ def main():
     check(claim is not None and 'radv_ps5_backlog_must_wait(queue->in_flight_words, count, queue->in_flight_count, RADV_PS5_BACKLOG_MAX_DW)' in claim
           and claim.count('.words = count') == 2, 'claim waits on the backlog and records the words')
 
+    # patch 0113: at most RADV_PS5_HW_SUBMISSION_LIMIT (amdgpu_sched_hw_submission's default, 2) submissions wait on the queue; the blocked
+    # submitter asks for its suspend point at once, in the loop that waits for the oldest
+    loop = re.search(r'while \(radv_ps5_hw_queue_full\(queue->in_flight_count\) \|\|\s*radv_ps5_backlog_must_wait\([^)]*\)\) \{(.*?)\n   \}\n', claim or '', re.S)
+    check(loop is not None and 'radv_ps5_kick_urgent_hint();' in loop.group(1) and 'radv_ps5_queue_wait_unlocked(queue, oldest)' in loop.group(1)
+          and 'queue->in_flight[queue->in_flight_first].seq' in loop.group(1),
+          'claim waits for the oldest submission, after asking for the suspend point, while the hw submission limit is reached')
+    check(re.search(r'#define RADV_PS5_HW_SUBMISSION_LIMIT 2u', header) and 'radv_ps5_hw_queue_full(unsigned in_flight_count)' in header,
+          'the limit is 2, amdgpu_sched_hw_submission\'s default')
+
     check('RADV_PS5_SUSPEND_PART_DW' in header and 'RADV_PS5_BACKLOG_MAX_DW' in header, 'the constants are in radv_ps5_suspend.h')
 
     # patch 0089: every part starts with the drain and the preamble, every part but the last ends drained and written back, and

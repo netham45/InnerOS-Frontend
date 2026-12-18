@@ -349,6 +349,134 @@ test_backlog(void)
    CHECK(waits > 0);
 }
 
+/* The throughput cost of RADV_PS5_HW_SUBMISSION_LIMIT, in a model of one submitting thread, the kick thread's cadence (a suspend point
+ * once RADV_PS5_KICK_INTERVAL_NS after the last, at once for a drained queue, at once when the submitter is blocked and asks) and a
+ * GPU that runs submissions in order once a suspend point made them visible. Times in microseconds. */
+#define SIM_MAX 4096
+#define SIM_NONE UINT64_MAX
+struct sim {
+   uint64_t makespan;     /* when the last submission completed */
+   uint64_t behind_max;   /* the most a newcomer's work waited behind our earlier submissions (visible to the GPU, not yet run) */
+   unsigned depth_max;    /* the most submissions in flight when one was claimed */
+   uint64_t blocked_us;   /* time the submitter spent in claim */
+};
+
+static struct sim
+sim_queue(unsigned limit, bool hint, const uint32_t *cpu, const uint32_t *gpu, unsigned n)
+{
+   const uint64_t kick_iv = RADV_PS5_KICK_INTERVAL_NS / 1000;
+   uint64_t submit_t[SIM_MAX], start[SIM_MAX], done[SIM_MAX], visible[SIM_MAX];
+   unsigned pending_first = 0, pending_end = 0; /* submissions not yet made visible by a suspend point */
+   uint64_t pending_kt = SIM_NONE, last_kick = 0, gpu_free = 0, t = 0;
+   struct sim r = {0, 0, 0, 0};
+   unsigned oldest = 0; /* first submission not retired */
+
+#define FIRE(at) do { \
+      for (unsigned j = pending_first; j < pending_end; j++) { \
+         visible[j] = (at); \
+         start[j] = gpu_free > (at) ? gpu_free : (at); \
+         done[j] = start[j] + gpu[j]; \
+         gpu_free = done[j]; \
+         const uint64_t vis = visible[j] > submit_t[j] ? visible[j] : submit_t[j]; \
+         if (start[j] - vis > r.behind_max) \
+            r.behind_max = start[j] - vis; \
+      } \
+      pending_first = pending_end; \
+      last_kick = (at); \
+      pending_kt = SIM_NONE; \
+   } while (0)
+
+   for (unsigned i = 0; i < n; i++) {
+      t += cpu[i];
+      if (pending_kt != SIM_NONE && pending_kt <= t)
+         FIRE(pending_kt);
+      const uint64_t blocked_from = t;
+      for (;;) {
+         while (oldest < pending_first && done[oldest] <= t)
+            oldest++;
+         if (i - oldest < limit)
+            break;
+         if (hint && pending_first < pending_end && t < pending_kt)
+            pending_kt = t;
+         if (oldest >= pending_first) {
+            /* the oldest has not been made visible: its suspend point is the next kick */
+            t = pending_kt > t ? pending_kt : t;
+            FIRE(t);
+         }
+         t = done[oldest] > t ? done[oldest] : t;
+         if (pending_kt != SIM_NONE && pending_kt <= t)
+            FIRE(pending_kt);
+      }
+      r.blocked_us += t - blocked_from;
+      if (i - oldest > r.depth_max)
+         r.depth_max = i - oldest;
+      submit_t[i] = t;
+      pending_end = i + 1;
+      if (pending_kt == SIM_NONE) {
+         const bool idle = pending_first == i && gpu_free <= t;
+         pending_kt = idle ? t : (last_kick + kick_iv > t ? last_kick + kick_iv : t);
+      }
+   }
+   if (pending_first < pending_end)
+      FIRE(pending_kt);
+#undef FIRE
+   r.makespan = gpu_free;
+   return r;
+}
+
+static void
+test_hw_limit(void)
+{
+   CHECK(RADV_PS5_HW_SUBMISSION_LIMIT == 2); /* amdgpu_sched_hw_submission's default */
+   CHECK(!radv_ps5_hw_queue_full(0) && !radv_ps5_hw_queue_full(1));
+   CHECK(radv_ps5_hw_queue_full(2) && radv_ps5_hw_queue_full(3) && radv_ps5_hw_queue_full(4096));
+
+   static uint32_t cpu[SIM_MAX], gpu[SIM_MAX];
+   const unsigned n = 1000;
+   const unsigned limits[] = {RADV_PS5_HW_SUBMISSION_LIMIT, 4, 29, 4096 - 1};
+   const char *const names[] = {"gpu-bound frames", "cpu-bound frames", "balanced frames", "random frames", "tiny submits", "frame of small submits"};
+   printf("hw submission limit model (us; makespan / newcomer behind-max / depth-max), %u submissions\n", n);
+   for (unsigned c = 0; c < 6; c++) {
+      for (unsigned i = 0; i < n; i++) {
+         switch (c) {
+         case 0: cpu[i] = 4000; gpu[i] = 16000; break;
+         case 1: cpu[i] = 16000; gpu[i] = 4000; break;
+         case 2: cpu[i] = 8000; gpu[i] = 8000; break;
+         case 3: cpu[i] = 1000 + rnd(19000); gpu[i] = 1000 + rnd(19000); break;
+         case 4: cpu[i] = 100; gpu[i] = 300; break;
+         default: cpu[i] = (i % 11) == 10 ? 2000 : 150; gpu[i] = (i % 11) == 10 ? 9000 : 700; break;
+         }
+      }
+      struct sim ref = sim_queue(4095, true, cpu, gpu, n);
+      printf("  %-22s unbounded %9llu / %9llu / %4u\n", names[c], (unsigned long long)ref.makespan, (unsigned long long)ref.behind_max,
+             ref.depth_max + 1);
+      for (unsigned l = 0; l < 3; l++) {
+         /* the model's limit is the production one only for l == 0; the others are for the table */
+         struct sim s = sim_queue(limits[l], true, cpu, gpu, n);
+         struct sim nh = sim_queue(limits[l], false, cpu, gpu, n);
+         printf("    limit %-4u hint %9llu / %9llu / %4u  (%+.2f%%)   no hint %9llu (%+.2f%%)\n", limits[l], (unsigned long long)s.makespan,
+                (unsigned long long)s.behind_max, s.depth_max + 1, 100.0 * ((double)s.makespan / (double)ref.makespan - 1.0),
+                (unsigned long long)nh.makespan, 100.0 * ((double)nh.makespan / (double)ref.makespan - 1.0));
+      }
+      /* The production limit. Where the submitter or the GPU alone sets the pace (steady frames) it costs nothing; where the two
+       * vary against each other (random frames, bursts of small submissions) the queue no longer banks slack and it costs less than
+       * 15%; a newcomer waits behind at most one of our submissions (the longest is 20 ms) where the unbounded queue made it wait
+       * for seconds; and the blocked submitter's immediate suspend point is what keeps tiny submissions from taking a kick interval
+       * each. */
+      struct sim s = sim_queue(RADV_PS5_HW_SUBMISSION_LIMIT, true, cpu, gpu, n);
+      struct sim nh = sim_queue(RADV_PS5_HW_SUBMISSION_LIMIT, false, cpu, gpu, n);
+      CHECK(s.depth_max + 1 <= RADV_PS5_HW_SUBMISSION_LIMIT);
+      CHECK(s.behind_max <= 20000);
+      CHECK(c < 3 ? s.makespan == ref.makespan : (double)s.makespan <= 1.15 * (double)ref.makespan);
+      if (c == 0)
+         CHECK(ref.behind_max > 100 * s.behind_max);
+      if (c >= 4) {
+         CHECK(ref.behind_max > 10 * s.behind_max);
+         CHECK((double)nh.makespan > 2.0 * (double)ref.makespan);
+      }
+   }
+}
+
 /* The kick thread's rule: once per RADV_PS5_KICK_INTERVAL_NS, at once for a sync-fd export or a drained queue. */
 static void
 test_kick_delay(void)
@@ -388,6 +516,7 @@ main(void)
    test_frame();
    test_backlog();
    test_kick_delay();
+   test_hw_limit();
    printf("radv-suspend-parts: ok\n");
    return 0;
 }
