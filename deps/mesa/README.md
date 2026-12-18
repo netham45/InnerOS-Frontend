@@ -426,7 +426,7 @@ fixed-function traits are GFX1013's). `radeon_info::has_gfx10_ge_hang_bugs` (gfx
 pipelines are rebuilt once. Host test: `deps/mesa/tests/radv-ps5-gfx10-ge-hang.py` (source checks plus the real `ac_compute_late_alloc` compiled against stub
 types for native GFX10, native GFX10.3 and the console). Console check: the hangs stop; `ps5: gpuhang regs mem` shows the UTCL status if one still happens.
 
-## PS5 GFX10 silicon audit (patches 0101 and 0102)
+## PS5 GFX10 silicon audit (patches 0101, 0102 and 0104)
 
 Every `gfx_level`, `GFX10_3`, `GFX10`, family and `has_*bug` decision in `src/amd` (ac, RADV, ACO, NIR) was read for the console, which is described to
 RADV as GFX10.3 while its fixed-function blocks and measured traits are GFX1013's (Navi10's). Applied, with `radeon_info::has_gfx10_ge_hang_bugs` (0101) and
@@ -445,17 +445,29 @@ RADV as GFX10.3 while its fixed-function blocks and measured traits are GFX1013'
 | `aco_optimizer.cpp` | negative unaligned scratch offset bug |
 | `ac_nir_prerast_utils.c` | POS0 export valid mask (GFX10 skips POS0 exports with EXEC=0 and hangs) |
 | `radv_queue.c` | `PA_CL_NGG_CNTL.VERTEX_REUSE_DEPTH` 0 (GFX10.3: 30) |
+| `radv_shader.c` `PA_CL_VS_OUT_CNTL.VS_OUT_MISC_SIDE_BUS_ENA` (0104) | with several position exports the bit follows misc vector data only (GFX10.3: also with more than one export) |
 | `ac_gpu_info.c` `has_htile_stencil_mipmap_bug` | no HTILE with stencil texturing and mipmaps |
 
 Left as GFX10.3 on purpose: `v_fmac_legacy_f32` / `v_fma_legacy_f32` (ACO's GFX10 and GFX10.3 share one opcode table; only fused or unfused differs), VRS / mesh /
 FSR / per-primitive parameters / RGB9E5 / wave ID / dot products (the traits already say none; `has_vrs`, `has_ngg_per_prim_params` ... are the model's), centroid
 computation (`DB_RENDER_OVERRIDE2.CENTROID_COMPUTATION_MODE`, `PA_SC_AA_CONFIG.COVERED_CENTROID_IS_CENTER`: reserved bits on GFX10, harmless; open if centroid
-interpolation ever differs), `VS_OUT_MISC_SIDE_BUS_ENA` for several position exports (GFX10.3 bit; open), 16 waves a SIMD and the coarser VGPR granularity (only occupancy),
+interpolation ever differs), 16 waves a SIMD and the coarser VGPR granularity (only occupancy),
 `min_esverts` 29 (above GFX10's 26, so satisfied), `NUM_INTERP` (equal without per-primitive inputs), `hs_offchip_param` (AGC takes the values, the formula is
 the same), the VGT_REUSE_OFF tess+GS hang workaround and the PS CU mask (harmless or power only), `SX_PS_DOWNCONVERT_CONTROL` (RB+, absent), the family tests
 (`NAVI21`: `has_vgt_flush_ngg_legacy_bug` taken, the VRS ones moot). Not reachable: radeonsi-only blit/clear shaders (`ac_nir_meta_cs_*`), the LLVM backend (its
 `s_barrier` workaround is ACO's above). Zink keys on Vulkan capabilities and the driver id, not on `gfx_level`. Host test: `deps/mesa/tests/radv-ps5-gfx10-silicon.py`.
 Whether the console's silicon has each bug is [INFERENCE] (Mesa's rule for GFX10 and GFX1013); all are cheap on silicon that does not.
+
+### GPU hang signatures in the collector logs (collect-pf95b, hangsnaps) and what covers each
+
+Genuine hangs are the dumps with `unchanged_ms=1500` (an earlier false one was clock skew between the sampler and the submitter, core pf102):
+
+| Signature | Seen | Covered by |
+|---|---|---|
+| GCVM fault by a scalar read (CID 10 SQC data, `status=0x101431`) a few KiB behind a live buffer in its 2 MiB granule; the waves on that shader carry `TRAPSTS` MEM_VIOL + XNACK_ERROR, then every wave of the VMID is HALTed (not by us) and the CP waits for them | SotTR 682 s (`0x40f2aff000`) and 7064 s (`0x40fa2ff000`); a sparse-using game (device 22) 1956 s (`0x4004500000`); each stall follows the fault within one second | 0094/0095 (dummy backing of freed buffers and of the slack of live ones) |
+| GCVM write fault (CID 8 TCP, `status=0x1c1041`, "Read Only page access") into an unbound page of the sparse aperture (`0x100f5e0000`, `sparse=1`) | a sparse-using game (device 7) 1584 s | the sparse/PRT work (not these patches) |
+| ME blocked on `GFX_CNTX_NOT_AVAIL_TO_ME` (`CP_STALLED_STAT2` 0x10802) with GE busy and no waves or a few PS waves, SPI/SX/SC/PA/DB/CB busy, no fault, TA/TCP/RMI idle | Warframe 1492 s, SotTR 2965 s | 0101 and 0102 (Navi10 NGG/GE hang workarounds); [INFERENCE] until a console run |
+| ME waiting on `ME_WAITING_ON_PARTIAL_FLUSH` with hundreds of live compute waves running normally (at 847 s the HP3D pixel waves of VMID 3 starve behind them) | sparse-using games (devices 7 and 9) 484 s, 492 s, 847 s | [INFERENCE] 0100 (unzeroed VRAM); compute, not a graphics-pipe hang |
 
 ## PS5 occlusion query regression
 

@@ -1,0 +1,45 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: PA_CL_VS_OUT_CNTL.VS_OUT_MISC_SIDE_BUS_ENA with several position exports follows the console's silicon, as on GFX10
+
+RADV sets VS_OUT_MISC_SIDE_BUS_ENA for a shader with more than one position export (clip or cull distances) only from GFX10.3 on; on GFX10, the
+level of Navi10 and of the GFX1013 silicon the console's traits come from (radv_ps5_take_gc_10_1_3_traits), the bit follows misc vector data alone
+(point size, layer, viewport index, shading rate). The winsys' GFX10.3 level took the GFX10.3 rule: the side bus was enabled for every clip-distance
+shader of the legacy VS and the NGG path, with no misc vector to send on it. Both sites now ask radv_gfx10_3_pos_side_bus(), which is the GFX10.3 rule
+unless ac_compiler_info::is_gfx10_silicon (0102) is set. Other GPUs are unchanged.
+---
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1664,6 +1664,14 @@
+    return num;
+ }
+ 
++/* GFX10.3 and later need the side bus with more than one position export; GFX10 (Navi10, and the console's GFX1013 silicon, which Mesa runs through the
++ * GFX10 path) enables it only with misc vector data. */
++static bool
++radv_gfx10_3_pos_side_bus(const struct radv_physical_device *pdev)
++{
++   return pdev->info.gfx_level >= GFX10_3 && !pdev->info.compiler_info.is_gfx10_silicon;
++}
++
+ static void
+ radv_precompute_registers_hw_vs(struct radv_device *device, struct radv_shader *shader)
+ {
+@@ -1696,7 +1704,7 @@
+       S_02881C_USE_VTX_VIEWPORT_INDX(info->outinfo.writes_viewport_index) |
+       S_02881C_USE_VTX_VRS_RATE(info->outinfo.writes_primitive_shading_rate) |
+       S_02881C_VS_OUT_MISC_VEC_ENA(misc_vec_ena) |
+-      S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(misc_vec_ena || (pdev->info.gfx_level >= GFX10_3 && num_pos_exports > 1)) |
++      S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(misc_vec_ena || (radv_gfx10_3_pos_side_bus(pdev) && num_pos_exports > 1)) |
+       S_02881C_VS_OUT_CCDIST0_VEC_ENA((total_mask & 0x0f) != 0) |
+       S_02881C_VS_OUT_CCDIST1_VEC_ENA((total_mask & 0xf0) != 0) | total_mask << 8 | clip_dist_mask;
+ 
+@@ -1891,7 +1899,7 @@
+       S_02881C_USE_VTX_VIEWPORT_INDX(info->outinfo.writes_viewport_index) |
+       S_02881C_USE_VTX_VRS_RATE(info->outinfo.writes_primitive_shading_rate) |
+       S_02881C_VS_OUT_MISC_VEC_ENA(misc_vec_ena) |
+-      S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(misc_vec_ena || (pdev->info.gfx_level >= GFX10_3 && num_pos_exports > 1)) |
++      S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(misc_vec_ena || (radv_gfx10_3_pos_side_bus(pdev) && num_pos_exports > 1)) |
+       S_02881C_VS_OUT_CCDIST0_VEC_ENA((total_mask & 0x0f) != 0) |
+       S_02881C_VS_OUT_CCDIST1_VEC_ENA((total_mask & 0xf0) != 0) | total_mask << 8 | clip_dist_mask;
+ 
