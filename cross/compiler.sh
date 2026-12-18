@@ -24,15 +24,12 @@ fi
 loader_flags=()
 if (( shared )); then loader_flags+=("-Wl,--dynamic-list=$root/cross/public-loader.dyn"); fi
 if (( shared )) && [[ -n ${PS5WL_MESA_ALLOC_DSO_WRAP:-} ]]; then
-    # The allocation builds alone (deps/mesa/build.py --profile-dso-alloc /
-    # --process-alloc) supply this object and the names it wraps (comma list).
-    # Meson links shared outputs with --no-undefined; leave the root entry
-    # points unresolved for the compositor's exported .dynsym, and audit them
-    # after installation.
+    # deps/mesa/build.py supplies this object (heap accounting, --profile-dso-alloc) and the names it wraps (comma list).
+    # Its only references into the payload (ps5wl_alloc_site_dso_event/_module) are weak, so the shared links keep
+    # --no-undefined: a real undefined symbol fails the build.
     wrap_names=${PS5WL_MESA_ALLOC_DSO_WRAP_NAMES:?PS5WL_MESA_ALLOC_DSO_WRAP needs PS5WL_MESA_ALLOC_DSO_WRAP_NAMES}
     loader_flags+=("$PS5WL_MESA_ALLOC_DSO_WRAP"
-        "-Wl,--wrap=${wrap_names//,/,--wrap=}"
-        -Wl,--unresolved-symbols=ignore-in-object-files)
+        "-Wl,--wrap=${wrap_names//,/,--wrap=}")
 fi
 exec "$sdk/bin/$compiler" "$@" "${loader_flags[@]}" "$root/build/ps5/runtime/libps5wl-fd-compat.a" \
     -Wl,--wrap=fcntl,--wrap=dup3,--wrap=open,--wrap=openat,--wrap=shm_open \

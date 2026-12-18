@@ -243,8 +243,8 @@ def main():
             target + '-venus' if args.driver == 'venus' else target)
     binary = configure(name, src, options, env)
     if census_dso:
-        # Only the shared Mesa links get the wrapper object (cross/compiler.sh); the root entry points stay strong UND until the
-        # payload's loader binds them to the census compositor's exports.
+        # Only the shared Mesa links get the wrapper object (cross/compiler.sh).  Its references to the census compositor's exports are weak
+        # (a payload without them loads and does not report), so the links keep --no-undefined.
         wrapper = binary / 'ps5_alloc_dso_wrap.o'
         sdk = Path(env.get('PS5_PAYLOAD_SDK', ROOT / '.sdk'))
         run([sdk / 'bin/prospero-clang', '-c', '-O2', '-fPIC', '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls',
