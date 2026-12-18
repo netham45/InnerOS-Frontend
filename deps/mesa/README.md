@@ -1013,6 +1013,19 @@ now, entries written before this are older than any wall-clock time and go first
 at most 512 MiB; one build is about 150 MB). Host test: `deps/mesa/tests/cache-db-time.sh` runs the real `mesa_cache_db.c` through two boots with faked clocks (the current build's entries all
 survive; the monotonic clock loses them).
 
+### A hit does its file read outside the lock (patch 0129, needs 0124)
+
+BL4's ring PC samples put 3428 samples in `mesa_db_lock` and 3079 more in a `read`/`write` system call made under it, and 1211 pipeline creations of 250 ms or more used no CPU: the one `flock_mtx`
+of the owned database was held across the file read of a hit, the write-back of its access time to the index file, and every other thread's write and compaction, so the compile rings queued behind
+each other (a convoy: one slow read, all the others wait).  A hit now takes the lock for the hash lookup alone (offset, size, the database's `generation`), reads the entry with `pread` on the data
+file's descriptor without it and checks key and CRC; a compaction or a zap bumps the generation, so a read that raced one is a miss, not a zap.  A hit's access time is queued on a list of the dirty
+entries (no walk of the table) and written to the index file in batches of 256 by `pwrite` outside the lock; a compaction, a zap and the close wait for a batch in flight.  The write path and the
+databases of several processes are unchanged.  The hash entries are zero-initialised now: `time_dirty` was never set where an entry is made, so an entry could start "dirty" and its access time was
+never queued (UBSAN: `load of value 190, which is not a valid value for type '_Bool'`).  A hit still reads its blob from the file (page cache) rather than from memory: the data is about 150 MB per build and
+a shader is read once per process.  Host test: `deps/mesa/tests/cache-db-reads.sh` (the real `mesa_cache_db.c` with a 300 ms `pread` injected: a lookup meanwhile takes 0.0 to 0.1 ms, and fails on the tree
+without 0129 at 300 ms; six readers racing a writer with compactions; the index file's access times; run clean under `SAN=address,undefined` and, with `setarch x86_64 -R`, `SAN=thread`; a `ralloc`
+in place of the `rzalloc` fails it under `MALLOC_PERTURB_`).
+
 ## A buffer the balloon should back waits for it, bounded; the spill takes 64 MiB (patch 0128)
 
 BL4's first frame died on a 64 MiB device-local buffer (`flags=644`: not exportable, scatter allowed) with the direct pool dry: it took 0120's balloon path (a chain of 16 KiB groups) and the balloon

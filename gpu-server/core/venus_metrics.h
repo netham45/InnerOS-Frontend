@@ -121,10 +121,15 @@ static inline struct venus_metrics *venus_sampled_ring(void)
     return m && m->sample_batch ? m : NULL;
 }
 
+/* The wall time of a descriptor phase is two venus_tick() reads.  Its thread CPU time is a clock_gettime(CLOCK_THREAD_CPUTIME_ID) system call at each end.  A
+ * sampled batch of the BL4 main ring showed vkUpdateDescriptorSets at 2.2 us a call, 126 ns of it the native call, so those system calls inflated what the
+ * always-on timing measures: the CPU time is read only when PS5WL_VENUS_COST_CPU=1 (venus_cost_cpu), and the phases' cpu_count is 0 in the log otherwise. */
+extern bool venus_cost_cpu;
+
 static inline struct venus_cost_stamp venus_cost_begin(const struct venus_metrics *m)
 {
     if (!m) return (struct venus_cost_stamp){0};
-    const uint64_t cpu = venus_thread_cpu_ns();
+    const uint64_t cpu = venus_cost_cpu ? venus_thread_cpu_ns() : 0;
     return (struct venus_cost_stamp){venus_tick(), cpu};
 }
 
@@ -133,9 +138,11 @@ static inline void venus_cost_end(struct venus_metrics *m, enum venus_cost_phase
 {
     if (!m) return;
     const uint64_t wall = venus_tick();
-    const uint64_t cpu = venus_thread_cpu_ns();
     venus_span_add(&m->cost[phase].wall, wall - begin.wall);
-    if (begin.cpu && cpu >= begin.cpu) venus_span_add(&m->cost[phase].cpu, cpu - begin.cpu);
+    if (begin.cpu) {
+        const uint64_t cpu = venus_thread_cpu_ns();
+        if (cpu >= begin.cpu) venus_span_add(&m->cost[phase].cpu, cpu - begin.cpu);
+    }
 }
 
 /* Record inclusive call time (may itself execute, wait or be descheduled).

@@ -196,6 +196,8 @@ if not meson.is_cross_build()
     override_options: ['b_ndebug=false'], include_directories: inc))
   test('ps5-balloon-policy', executable('ps5-balloon-policy-test', 'tests/ps5-balloon-policy.c',
     override_options: ['b_ndebug=false'], include_directories: inc))
+  test('venus-cost-clock', executable('venus-cost-clock-test', 'tests/venus-cost-clock.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
   test('venus-descriptor-pool', executable('venus-descriptor-pool-test',
     'tests/venus-descriptor-pool.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))

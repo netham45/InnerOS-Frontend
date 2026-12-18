@@ -2350,6 +2350,12 @@ before the frame is submitted, not in the flip.  The compositor's own flips stay
 - **What follows**: the ring's per-command cost is worth cutting only where the game outruns it (the burst windows, 8.43-8.53 Ms, ~10 fps); the long gaps in windows with a quiet ring (8.55-8.76 Ms, 1-3 fps) are
   the game waiting for something the host does not show: pipelines (the cache lock), memory (refaults and swap), or the guest's own threads.  The descriptor volume (26-48 k updates a frame) is decided by
   the guest's vkd3d-proton and Venus encoder, stock userland: no update-template or push-descriptor path reaches the host as anything but vkUpdateDescriptorSets writes.
+- **Fixes that followed** (frontend after pf184).  (1) Mesa patch 0129: a cache hit takes the owned DB's lock for the lookup only (pread and the access-time write-back outside it); see `deps/mesa/README.md`.
+  (2) `venus_cost_begin/end` read the thread CPU clock (a syscall) only with `PS5WL_VENUS_COST_CPU=1`.  The `gpud venus descriptor` lines of the 8.43-8.94 Ms windows (444,638 sampled updates, ctx 45 main ring) gave
+  `update` 2211 ns wall a call and `update_native` 126 ns, thread CPU 3432 and 1150 ns a call: the phase pair held four clock syscalls, so the native `radv_UpdateDescriptorSets` was about 6 % of the
+  measured call and the measuring was most of the rest.  With the syscalls gone the same line reports the wrapper's own cost (decode, lookup, publish) and `cpu_count=0`; compare `update` against `update_native`
+  in the next gameplay log before changing the op-79 decode or dispatch.  Host test: `gpu-server/tests/venus-cost-clock.c` (the thread-clock reads are counted by an interposed `clock_gettime`: none by
+  default, one at each end with the switch; the unconditional read fails it).
 
 ### Guest memory by process, BL4 load and gameplay (collector pf95b, guest-procmem + meminfo, 2026-12-18)
 
