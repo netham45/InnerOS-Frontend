@@ -123,6 +123,28 @@ int main(void)
     assert(tick(&w, 6000));                                 /* window over: asks again and is granted */
     assert(w.in.target_pages == PG(300 * MIB + 1024 * MIB * 17 / 16));
 
+    /* A guest under repeated pressure: each clamped raise doubles the wait before the next ask (10 s, 20 s, 40 s, then 80 s), a kept raise resets it. */
+    {
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1}, .hold = true};
+        uint64_t asked_at[5];
+        int asks = 0;
+
+        s.in.target_pages = 0;
+        for (int t = 0; t < 400 && asks < 5; t++) {
+            if (tick(&s, 1000)) asked_at[asks++] = s.in.now_ms;     /* the core refuses every raise (hold) */
+        }
+        assert(asks == 5);
+        assert(asked_at[1] - asked_at[0] >= 10000 && asked_at[1] - asked_at[0] < 12000);
+        assert(asked_at[2] - asked_at[1] >= 20000 && asked_at[2] - asked_at[1] < 22000);
+        assert(asked_at[3] - asked_at[2] >= 40000 && asked_at[3] - asked_at[2] < 42000);
+        assert(asked_at[4] - asked_at[3] >= 80000 && asked_at[4] - asked_at[3] < 82000);
+        s.hold = false;
+        for (int t = 0; t < 200 && s.in.target_pages == 0; t++) tick(&s, 1000);
+        assert(s.in.target_pages != 0);
+        for (int t = 0; t < 5; t++) tick(&s, 1000);
+        assert(s.p.clamp_streak == 0);                            /* kept: the window is back to 10 s */
+    }
+
     /* Starvation raises the reserve even when direct memory looks fine, for a while. */
     {
         struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true, .contexts = 1}};

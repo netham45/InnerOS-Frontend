@@ -58,6 +58,8 @@ struct ps5_balloon_policy {
     uint64_t retry_ms;              /* no raise before this time */
     uint64_t lowered_ms;            /* time of the last step down */
     uint64_t asked_pages;           /* what the last TARGET asked for */
+    bool raise_pending;             /* the last TARGET was a raise whose outcome the next tick reads */
+    unsigned clamp_streak;          /* consecutive raises the core clamped (the guest is under pressure): the retry window doubles, up to 8x */
     uint64_t last_free, last_ms;    /* the previous exact sample of the free pool */
     uint64_t drain_bps;             /* smoothed rate at which the free pool shrinks, bytes per second */
     bool have_asked;
@@ -92,10 +94,16 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
         reserve = PS5_BALLOON_RESERVE_TIGHT;
 
     /* The core clamped the last request (cap, guest pressure hold): the target it keeps is below what was asked. */
-    if (p->have_asked && in->target_pages < p->asked_pages) {
-        p->retry_ms = in->now_ms + PS5_BALLOON_CLAMP_RETRY_MS;
+    if (p->raise_pending && in->target_pages < p->asked_pages) {
+        const unsigned shift = p->clamp_streak < 3 ? p->clamp_streak : 3;
+
+        p->retry_ms = in->now_ms + ((uint64_t)PS5_BALLOON_CLAMP_RETRY_MS << shift);
+        p->clamp_streak++;
         p->asked_pages = in->target_pages;
+    } else if (p->raise_pending) {
+        p->clamp_streak = 0;
     }
+    p->raise_pending = false;
     /* How fast is the pool draining?  Two exact samples; a rise or a quiet pool decays the rate. */
     if (in->free_exact) {
         if (p->last_ms != 0 && in->now_ms > p->last_ms) {
@@ -146,6 +154,7 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
             p->reserve_bytes = reserve;
             p->asked_pages = *want_pages = pages;
             p->have_asked = true;
+            p->raise_pending = true;
             return true;
         }
         /* Lower: only when memory has been calm (or nothing is running), a step at a time, never below what is lent. */
