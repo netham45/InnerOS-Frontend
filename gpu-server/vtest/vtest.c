@@ -2287,14 +2287,23 @@ void gpud_thread_register_entry(const char *name, void *entry)
 {
     const long tid = gss_self_tid();
     pthread_mutex_lock(&stall_threads_lock);
+    /* A thread registered twice (the pthread_create wrapper, then ps5wl_thread_create's pool entry) keeps one slot with the later name and entry; the slot
+     * is withdrawn while it is rewritten, so the lock-free fatal report never reads a half-written name. */
+    unsigned slot = STALL_THREADS;
     for (unsigned i = 0; i < STALL_THREADS; i++)
-        if (!atomic_load_explicit(&stall_threads[i].used, memory_order_relaxed)) {
-            stall_threads[i].tid = tid;
-            stall_threads[i].entry = entry;
-            snprintf(stall_threads[i].name, sizeof(stall_threads[i].name), "%s", name);
-            atomic_store_explicit(&stall_threads[i].used, true, memory_order_release);
+        if (atomic_load_explicit(&stall_threads[i].used, memory_order_relaxed) && stall_threads[i].tid == tid) {
+            slot = i;
+            atomic_store_explicit(&stall_threads[i].used, false, memory_order_release);
             break;
         }
+    for (unsigned i = 0; slot == STALL_THREADS && i < STALL_THREADS; i++)
+        if (!atomic_load_explicit(&stall_threads[i].used, memory_order_relaxed)) slot = i;
+    if (slot < STALL_THREADS) {
+        stall_threads[slot].tid = tid;
+        stall_threads[slot].entry = entry;
+        snprintf(stall_threads[slot].name, sizeof(stall_threads[slot].name), "%s", name);
+        atomic_store_explicit(&stall_threads[slot].used, true, memory_order_release);
+    }
     pthread_mutex_unlock(&stall_threads_lock);
 }
 void gpud_thread_register(const char *name) { gpud_thread_register_entry(name, NULL); }

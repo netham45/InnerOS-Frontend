@@ -109,6 +109,9 @@ if meson.is_cross_build()
       error('-Dsession=true needs -Drammap_c from the sealed core stage')
     endif
     sources += ['src/session_ps5_rammap.c', 'src/session_ps5_dumb.c', get_option('rammap_c')]
+    # every thread this executable creates registers with gpud's stall registry (fatal-signal wait report, stall sampler): thread_register.c
+    sources += ['src/backend/ps5/thread_register.c']
+    ps5wl_only_link_args += ['-Wl,--wrap=pthread_create']
     if get_option('alloc_census')
       # --wrap rewrites only references linked into this executable (compositor, wlroots, libwayland, pixman, gpud, vrend), never
       # relocations already bound inside the Mesa shared objects or libc.
