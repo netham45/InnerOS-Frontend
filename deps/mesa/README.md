@@ -951,3 +951,14 @@ until reset because earlier draws read it. The first heap of a recording is the 
 is over twice the peak. Restart draws no longer share the 64 MiB heap, so draws that did have more room, never less. Console only, untested on the console; the command buffer and device
 files were not compiled here. Host test: `deps/mesa/tests/radv-gs-heap.c` models the shaders' allocations (read from `cl/radv_gs_compute.cl`, not run) over 3000 random recordings: no bounded draw
 is dropped and nothing the 64 MiB heap draws is; fifteen mutants of the header fail it.
+
+## A pipeline create of 250 ms or more says where the time went (patch 0123)
+
+The SotTR pf160 load had one native `vkCreateGraphicsPipelines` (ctx 20, compile ring `7f98b825c760`) take 4001 ms. Its `RADV_CACHE` record ended 0.2 ms into the call as a miss, no
+`RADV_COMPILE` record followed (the pf window had closed 21 ms in, so a compile record would have been dropped), the GPU ran normal short jobs, the host had free direct memory, and
+the thread's CPU clock did not move in the next window: it was blocked, not computing. The code leaves three places that block after a miss with no CPU use: the in-flight wait of
+patch 0068 (another thread compiling the same key), the shader arena and upload waits in `radv_shader_create`, and the shader cache DB locks. The profile cannot tell them apart.
+Every graphics and compute create now times its in-flight wait (naming the thread it waited for and how long that one had been compiling), its compile and its shader creation, and
+reads the thread's CPU clock; one that took 250 ms or more prints `radv/ps5 slow pipeline: type= hash= wall_ms= cpu_ms= wait_ms= owner= owner_age_ms= compile_ms= create_ms= result=`
+on stderr. `wait_ms` near `wall_ms` is the dedupe wait; `cpu_ms` far below `wall_ms` with small `wait_ms`, `compile_ms` and `create_ms` is a block elsewhere in the create (the cache
+insert, an allocator or a lock). Nothing else changes. Host test: `deps/mesa/tests/radv-inflight.py` (wait accounting and the line).

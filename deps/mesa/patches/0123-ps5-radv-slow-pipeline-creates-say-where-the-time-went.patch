@@ -1,0 +1,219 @@
+From: ps5wl contributors
+Subject: [PATCH] radv/ps5: a pipeline create of 250 ms or more says where the time went
+
+The console's SotTR load had one native vkCreateGraphicsPipelines take 4001 ms:
+the shader cache lookup ended 0.2 ms into the call as a miss, no compile record
+followed, the GPU was idle and the host had plenty of memory, and the thread's
+CPU clock did not move. Nothing in the profile says what it was blocked on
+(waiting for another thread's compile of the same key under 0068, making or
+uploading the shaders, or something else).
+
+Time the in-flight wait (and name the thread it waited for and how long that one
+had been compiling), the compile and the shader creation of every graphics and
+compute create, and read the thread's CPU clock at its start and end. A create
+that took 250 ms or more prints one stderr line:
+  radv/ps5 slow pipeline: type=graphics hash=... wall_ms= cpu_ms= wait_ms=
+  owner= owner_age_ms= compile_ms= create_ms= result=
+wall far above cpu with wait_ms near wall is the dedupe wait; with compile and
+create small it is a block elsewhere in the create. Nothing else changes.
+---
+--- a/src/amd/vulkan/radv_pipeline_cache.c
++++ b/src/amd/vulkan/radv_pipeline_cache.c
+@@ -5,8 +5,11 @@
+  */
+ 
+ #include "radv_pipeline_cache.h"
++#include <inttypes.h>
++#include <time.h>
+ #include "util/macros.h"
+ #include "util/mesa-blake3.h"
++#include "util/os_time.h"
+ #include "util/u_atomic.h"
+ #include "nir.h"
+ #include "nir_serialize.h"
+@@ -61,6 +64,9 @@
+ radv_pipeline_inflight_begin(struct radv_pipeline_inflight *inflight, const void *device, const uint8_t *key)
+ {
+    bool waited = false;
++   const struct radv_pipeline_inflight *busy_entry = NULL;
++   int64_t wait_start = 0, waited_on_begun = 0;
++   uint64_t waited_on = 0;
+ 
+    call_once(&radv_inflight_once, radv_pipeline_inflight_init);
+ 
+@@ -72,17 +78,27 @@
+          if (other->device == device && !memcmp(other->key, key, BLAKE3_KEY_LEN) &&
+              !thrd_equal(other->owner, thrd_current())) {
+             busy = true;
++            busy_entry = other;
+             break;
+          }
+       }
+       if (!busy)
+          break;
++      if (!waited) {
++         wait_start = os_time_get_nano();
++         waited_on_begun = busy_entry->begun_ns;
++         waited_on = (uint64_t)(uintptr_t)busy_entry->owner;
++      }
+       waited = true;
+       cnd_wait(&radv_inflight_cond, &radv_inflight_lock);
+    }
+    memcpy(inflight->key, key, BLAKE3_KEY_LEN);
+    inflight->device = device;
+    inflight->owner = thrd_current();
++   inflight->begun_ns = os_time_get_nano();
++   inflight->waited_ns = waited ? inflight->begun_ns - wait_start : 0;
++   inflight->waited_on_age_ns = waited ? inflight->begun_ns - waited_on_begun : 0;
++   inflight->waited_on = waited_on;
+    inflight->active = true;
+    list_addtail(&inflight->link, &radv_inflight_entries);
+    mtx_unlock(&radv_inflight_lock);
+@@ -100,7 +116,38 @@
+    cnd_broadcast(&radv_inflight_cond);
+ }
+ 
++int64_t
++radv_pipeline_thread_cpu_ns(void)
++{
++   struct timespec ts;
++
++   if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
++      return 0;
++   return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
++}
++
+ void
++radv_pipeline_report_slow(const char *type, uint64_t hash, int64_t start_ns, int64_t cpu_start_ns,
++                          const struct radv_pipeline_inflight *inflight, int64_t compile_ns, int64_t create_ns,
++                          int result)
++{
++   const int64_t wall_ns = os_time_get_nano() - start_ns;
++
++   if (wall_ns < RADV_PS5_SLOW_PIPELINE_NS)
++      return;
++
++   /* cpu_ms is -1 when the thread clock is unavailable. */
++   const int64_t cpu_ns = cpu_start_ns ? radv_pipeline_thread_cpu_ns() - cpu_start_ns : -1000000;
++
++   fprintf(stderr,
++           "radv/ps5 slow pipeline: type=%s hash=%016" PRIx64 " wall_ms=%u cpu_ms=%d wait_ms=%u owner=%" PRIx64
++           " owner_age_ms=%u compile_ms=%u create_ms=%u result=%d\n",
++           type, hash, (unsigned)(wall_ns / 1000000), (int)(cpu_ns / 1000000), (unsigned)(inflight->waited_ns / 1000000),
++           inflight->waited_on, (unsigned)(inflight->waited_on_age_ns / 1000000), (unsigned)(compile_ns / 1000000),
++           (unsigned)(create_ns / 1000000), result);
++}
++
++void
+ radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_shader_stage *stage,
+                                 const struct radv_spirv_to_nir_options *options)
+ {
+--- a/src/amd/vulkan/radv_pipeline_cache.h
++++ b/src/amd/vulkan/radv_pipeline_cache.h
+@@ -93,6 +93,10 @@
+    const void *device;
+    thrd_t owner;
+    bool active;
++   int64_t begun_ns;         /* when this thread became the owner of the key */
++   int64_t waited_ns;        /* how long begin() waited for another thread's compile of the same key */
++   int64_t waited_on_age_ns; /* how long that thread had been compiling when the wait ended */
++   uint64_t waited_on;       /* that thread, thrd_current() as an integer */
+ };
+ 
+ /* Registers the calling thread as the one compiling `key` on `device`. Returns true
+@@ -103,6 +107,16 @@
+ 
+ void radv_pipeline_inflight_end(struct radv_pipeline_inflight *inflight);
+ 
++/* PS5: a create that takes RADV_PS5_SLOW_PIPELINE_NS or more says on stderr where the time went: waiting for another
++ * thread's compile of the same key (whose, and for how long that one had been running), compiling, making the shaders,
++ * or none of those while using no CPU (blocked on something else). The console's loads had single creates blocked for
++ * 4 s with no CPU use and no way to tell why. */
++#define RADV_PS5_SLOW_PIPELINE_NS INT64_C(250000000)
++int64_t radv_pipeline_thread_cpu_ns(void);
++void radv_pipeline_report_slow(const char *type, uint64_t hash, int64_t start_ns, int64_t cpu_start_ns,
++                               const struct radv_pipeline_inflight *inflight, int64_t compile_ns, int64_t create_ns,
++                               int result);
++
+ enum radv_pipeline_profile_kind {
+    RADV_PROFILE_CACHE_HIT,
+    RADV_PROFILE_CACHE_MISS,
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -3047,6 +3047,8 @@
+    struct radv_pipeline_inflight inflight = {0};
+ 
+    int64_t pipeline_start = os_time_get_nano();
++   const int64_t cpu_start = radv_pipeline_thread_cpu_ns();
++   int64_t compile_start, create_start, compile_ns = 0, create_ns = 0;
+ #if defined(__PROSPERO__) && PS5WL_PF
+    const uint64_t pf_tsc = ps5pf_tsc(), pf_start = ps5pf_on_tsc(pf_tsc) ? radv_ps5_pf_ns_from_tsc(pf_tsc) : 0;
+    const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(pf_tsc, pf_start, pf_start && radv_ps5_pf_is_comp(device));
+@@ -3141,15 +3143,19 @@
+ #if defined(__PROSPERO__) && PS5WL_PF
+    const uint64_t pf_compile = pf.t0 ? radv_ps5_pf_now() : 0;
+ #endif
++   compile_start = os_time_get_nano();
+    radv_graphics_shaders_compile(compiler_info, cache, stages, &gfx_state->key.gfx_state, pipeline->base.is_internal,
+                                  retained_shaders, noop_fs, debug, binaries, &gs_copy_debug, &gs_copy_binary,
+                                  &gs_compute);
++   compile_ns = os_time_get_nano() - compile_start;
+ #if defined(__PROSPERO__) && PS5WL_PF
+    if (pf_compile)
+       radv_ps5_pf_emit(pf, RADV_COMPILE, pf_compile, radv_ps5_pf_now(), 0, pipeline->base.pipeline_hash, 0);
+ #endif
++   create_start = os_time_get_nano();
+    result = radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
+                                          &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
++   create_ns = os_time_get_nano() - create_start;
+    if (result != VK_SUCCESS) {
+       /* A shader could not get device memory (a refused BO for its arena): fail this pipeline cleanly. The shaders that were
+        * made are owned by the pipeline and released with it. */
+@@ -3208,6 +3214,8 @@
+       radv_pipeline_inflight_end(&inflight);
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+    radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
++   radv_pipeline_report_slow("graphics", pipeline->base.pipeline_hash, pipeline_start, cpu_start, &inflight, compile_ns,
++                             create_ns, result);
+ 
+    if (creation_feedback) {
+       *creation_feedback->pPipelineCreationFeedback = pipeline_feedback;
+--- a/src/amd/vulkan/radv_pipeline_compute.c
++++ b/src/amd/vulkan/radv_pipeline_compute.c
+@@ -182,6 +182,8 @@
+    struct radv_pipeline_inflight inflight = {0};
+ 
+    int64_t pipeline_start = os_time_get_nano();
++   const int64_t cpu_start = radv_pipeline_thread_cpu_ns();
++   int64_t compile_start, create_start, compile_ns = 0, create_ns = 0;
+ #if defined(__PROSPERO__) && PS5WL_PF
+    const uint64_t pf_tsc = ps5pf_tsc(), pf_start = ps5pf_on_tsc(pf_tsc) ? radv_ps5_pf_ns_from_tsc(pf_tsc) : 0;
+    const struct radv_ps5_pf_span pf = radv_ps5_pf_begin(pf_tsc, pf_start, pf_start && radv_ps5_pf_is_comp(device));
+@@ -231,14 +233,18 @@
+ #if defined(__PROSPERO__) && PS5WL_PF
+    const uint64_t pf_compile = pf.t0 ? radv_ps5_pf_now() : 0;
+ #endif
++   compile_start = os_time_get_nano();
+    struct radv_shader_binary *cs_binary =
+       radv_compile_cs(compiler_info, &cs_stage, pipeline->base.is_internal, &cs_dbg);
++   compile_ns = os_time_get_nano() - compile_start;
+ #if defined(__PROSPERO__) && PS5WL_PF
+    if (pf_compile)
+       radv_ps5_pf_emit(pf, RADV_COMPILE, pf_compile, radv_ps5_pf_now(), 1, pipeline->base.pipeline_hash, 0);
+ #endif
++   create_start = os_time_get_nano();
+    pipeline->base.shaders[MESA_SHADER_COMPUTE] =
+       radv_shader_create(device, cache, cs_binary, skip_shaders_cache, &cs_dbg);
++   create_ns = os_time_get_nano() - create_start;
+ 
+    cs_stage.feedback.duration += os_time_get_nano() - stage_start;
+ 
+@@ -265,6 +271,8 @@
+       radv_pipeline_inflight_end(&inflight);
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+    radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
++   radv_pipeline_report_slow("compute", pipeline->base.pipeline_hash, pipeline_start, cpu_start, &inflight, compile_ns,
++                             create_ns, result);
+ 
+    if (creation_feedback) {
+       *creation_feedback->pPipelineCreationFeedback = pipeline_feedback;

@@ -23,12 +23,22 @@ HARNESS = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <inttypes.h>
+#include <time.h>
 #include "c11/threads.h"
 #include "util/list.h"
 
 #define BLAKE3_KEY_LEN 32
 
 %(struct)s
+
+static int64_t
+os_time_get_nano(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
 
 %(code)s
 
@@ -72,15 +82,20 @@ static atomic_int started, done;
 struct wait_arg {
    const void *device;
    const uint8_t *key;
+   int64_t waited_ns, age_ns;
+   uint64_t on;
 };
 
 static int
 waiter(void *arg)
 {
-   const struct wait_arg *w = arg;
+   struct wait_arg *w = arg;
    struct radv_pipeline_inflight inflight = {0};
    atomic_store(&started, 1);
    bool waited = radv_pipeline_inflight_begin(&inflight, w->device, w->key);
+   w->waited_ns = inflight.waited_ns;
+   w->age_ns = inflight.waited_on_age_ns;
+   w->on = inflight.waited_on;
    atomic_store(&done, waited ? 2 : 1);
    radv_pipeline_inflight_end(&inflight);
    return 0;
@@ -127,6 +142,10 @@ main(void)
    radv_pipeline_inflight_end(&a);
    CHECK(thrd_join(t, NULL) == thrd_success);
    CHECK(atomic_load(&done) == 2);
+   CHECK(same.waited_ns >= 90000000 && same.waited_ns < 5000000000);
+   CHECK(same.age_ns >= same.waited_ns && same.age_ns < 5000000000);
+   CHECK(same.on == (uint64_t)(uintptr_t)thrd_current());
+   struct radv_pipeline_inflight same_inflight = {.waited_ns = same.waited_ns, .waited_on_age_ns = same.age_ns, .waited_on = same.on};
 
    /* Many creators of one pipeline: exactly one compiles, the rest reuse it. */
    thrd_t ts[8];
@@ -145,6 +164,25 @@ main(void)
    for (int i = 0; i < 8; i++)
       CHECK(thrd_join(ts[i], NULL) == thrd_success);
    CHECK(atomic_load(&compiles) == 2);
+
+   /* A create under the threshold says nothing; one over it names where its time went. */
+   char line[512] = "";
+   struct radv_pipeline_inflight none = {0};
+   int saved = dup(2);
+   FILE *cap = tmpfile();
+   CHECK(saved >= 0 && cap);
+   dup2(fileno(cap), 2);
+   radv_pipeline_report_slow("graphics", 0x1234, os_time_get_nano() - 10000000, radv_pipeline_thread_cpu_ns(), &none, 0, 0, 0);
+   radv_pipeline_report_slow("compute", 0xabcdef, os_time_get_nano() - 4001000000, radv_pipeline_thread_cpu_ns(), &same_inflight,
+                             1000000, 2000000, -3);
+   fflush(stderr);
+   dup2(saved, 2);
+   rewind(cap);
+   CHECK(fgets(line, sizeof(line), cap));
+   CHECK(strstr(line, "radv/ps5 slow pipeline: type=compute hash=0000000000abcdef wall_ms=40"));
+   CHECK(strstr(line, " cpu_ms=0 wait_ms=") && strstr(line, " compile_ms=1 create_ms=2 result=-3"));
+   CHECK(!fgets(line, sizeof(line), cap));
+   fclose(cap);
    printf("ok compiles=%%d waited=%%d\n", atomic_load(&compiles), atomic_load(&waiters_seen));
    return 0;
 }
@@ -160,10 +198,11 @@ def main():
     cfile = (src / 'src/amd/vulkan/radv_pipeline_cache.c').read_text()
     struct = re.search(r'struct radv_pipeline_inflight \{.*?\n\};\n', header, re.S)
     protos = re.search(r'bool radv_pipeline_inflight_begin\(.*?\);\n', header, re.S)
+    slow = re.search(r'#define RADV_PS5_SLOW_PIPELINE_NS.*?int result\);\n', header, re.S)
     code = re.search(r'static once_flag radv_inflight_once.*?(?=\nvoid\nradv_hash_graphics_spirv_to_nir)', cfile, re.S)
-    if not (struct and protos and code):
-        sys.exit('patch 0068 is not applied to ' + str(src))
-    text = HARNESS % {'struct': struct.group(0) + protos.group(0) + 'void radv_pipeline_inflight_end(struct radv_pipeline_inflight *inflight);\n',
+    if not (struct and protos and slow and code):
+        sys.exit('patch 0068 and 0123 are not applied to ' + str(src))
+    text = HARNESS % {'struct': struct.group(0) + protos.group(0) + 'void radv_pipeline_inflight_end(struct radv_pipeline_inflight *inflight);\n' + slow.group(0),
                       'code': code.group(0)}
     with tempfile.TemporaryDirectory() as tmp:
         c = Path(tmp) / 'inflight.c'
