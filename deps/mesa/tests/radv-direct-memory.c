@@ -134,7 +134,7 @@ main(void)
    assert(budget.local == usage.local && budget.gtt == usage.gtt);
    budget = radv_ps5_heap_budgets(size, empty, 33 * MIB);
    assert(budget.local == 1 && budget.gtt == 1); /* No usage attributed from another instance. */
-   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){size.local, 128 * MIB}, RADV_PS5_HEAP_RESERVE_BYTES + 264 * MIB);
+   budget = radv_ps5_heap_budgets(size, (struct radv_ps5_heap_bytes){size.local, 128 * MIB}, 328 * MIB);
    assert(budget.local == size.local && budget.gtt == 392 * MIB);
    budget = radv_ps5_heap_budgets_lent(size, usage, 33 * MIB, 64 * MIB);
    assert(budget.local + budget.gtt == usage.local + usage.gtt + 64 * MIB);
@@ -143,7 +143,7 @@ main(void)
       budget = radv_ps5_heap_budgets(size, usage, largest);
       assert(budget.local >= usage.local && budget.local <= size.local);
       assert(budget.gtt >= usage.gtt && budget.gtt <= size.gtt);
-      const uint64_t headroom = largest > RADV_PS5_HEAP_RESERVE_BYTES ? largest - RADV_PS5_HEAP_RESERVE_BYTES : 0;
+      const uint64_t headroom = largest > 64 * MIB ? largest - 64 * MIB : 0;
       assert(budget.local + budget.gtt - usage.local - usage.gtt <= headroom);
    }
    puts("PS5 RADV memory: sampled extents, scattered range mapping and heap budget passed");
