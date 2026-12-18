@@ -1012,3 +1012,12 @@ boot (the copy's per-build maxima are 66591 s, 18757 s, 5682 s, in no order of a
 now, entries written before this are older than any wall-clock time and go first. And the cap was 8 GiB, a pause of rewriting up to 4 GiB: it is 1 GiB, Mesa's own default (the half rewritten is
 at most 512 MiB; one build is about 150 MB). Host test: `deps/mesa/tests/cache-db-time.sh` runs the real `mesa_cache_db.c` through two boots with faked clocks (the current build's entries all
 survive; the monotonic clock loses them).
+
+## A buffer the balloon should back waits for it, bounded; the spill takes 64 MiB (patch 0128)
+
+BL4's first frame died on a 64 MiB device-local buffer (`flags=644`: not exportable, scatter allowed) with the direct pool dry: it took 0120's balloon path (a chain of 16 KiB groups) and the balloon
+held nothing (the core had kept a target of 0 while the guest thrashed), `radv_ps5_balloon_alloc` returned at once, and the flexible spill refused anything over 16 MiB with 325 MB of flexible memory
+free.  Now (`winsys/ps5/radv_ps5_placement.h`): the order is `radv_ps5_place_fallbacks` (scatter, balloon, spill); the balloon path records the demand when the reserve is short and waits, bounded
+(600 ms until the core's kept target is seen to be below what is needed, 1.5 s without inflation progress, 3 s at most; `PS5WL_BALLOON_WAIT_MS` overrides, 0 = old behaviour; a run waits for the core's
+RUNS stretch; a core without runs does not wait); the spill's per-buffer limit is 64 MiB (live 128 MiB and the 256 MiB floor unchanged).  A guest under pressure still wins: the balloon is given up at
+600 ms and the spill is the only relief.  Host test: `deps/mesa/tests/radv-balloon-place.c` (the header's real functions against gpud's real policy and a model of the core, 11 mutants killed).

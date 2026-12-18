@@ -3,8 +3,9 @@
  * ps5_balloon_policy.h - gpud's half of the guest balloon (docs/PS5_GPU_BALLOON.md): what size the balloon should be, from the host's GPU-memory pressure.
  *
  * Two threads own two jobs (user ruling 2026-12-07).  This policy, in gpud's thread, RAISES the balloon's target and holds a STANDING RESERVE of inflated
- * groups the buffer allocator can lend at once; a RADV allocation never waits for the guest to inflate, and the first buffer that found nothing ready
- * would be the one that kills the Venus ring.  The core's balloon worker LOWERS the target under guest pressure and clamps every request (cap, floor under
+ * groups the buffer allocator can lend at once; a RADV allocation does not depend on this thread being fast: it waits for the guest to inflate only a bounded
+ * time (Mesa 0128: 600 ms until the core's kept target shows a refusal, 3 s at most), and the first buffer that found nothing ready used to be the one that killed the
+ * Venus ring (BL4's first frame).  The core's balloon worker LOWERS the target under guest pressure and clamps every request (cap, floor under
  * lent groups, hold after pressure); this policy only reads what the core did and backs off.
  *
  * The reserve is sized by how little the direct pool has left: a title that has taken its budget leaves nothing for the driver's own small buffers
