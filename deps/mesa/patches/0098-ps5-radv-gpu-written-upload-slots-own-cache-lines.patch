@@ -1,0 +1,113 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: every GPU-written upload slot gets its own cache line (the emulated conditional-rendering predicate first)
+
+0084 gave the flush fence, the GFX9 EOP-bug scratch and the MEC inverted-predication slot their own 256-byte lines, because the PS5 upload BOs
+are CPU-cached and a dirty CPU copy of a cache line that is written back after the GPU's write puts the old bytes over it. Other GPU-written
+slots in the same BOs were still packed next to descriptors, push constants and vertex-buffer descriptors:
+
+ - the conditional-rendering predicate (radv_begin_conditional_rendering): ac_gpu_info derives has_32bit_predication from the ME firmware
+   feature version, which the PS5 winsys never sets, so it is false on this GPU and EVERY vkCmdBeginConditionalRenderingEXT takes the
+   emulated path: a zero 64-bit slot is uploaded (8 bytes, wherever the upload pointer is), the CP's COPY_DATA writes the 32-bit predicate into
+   it, and SET_PREDICATION reads it. When the line of that slot is written back from the CPU cache after the COPY_DATA, the predicate is zero
+   again and the draws and dispatches inside the conditional block are discarded for that frame. It is intermittent (it depends on when the
+   line is evicted) and load dependent, and it hides geometry or lighting drawn under a visibility predicate (what an occlusion query result
+   feeds), which is what a flickering lighting pass looks like;
+ - the gang semaphore (task/mesh, SDMA follower), the task/mesh MEC-bug condition, the streamout ordered-id state and the geometry-shader-as-
+   compute sink, counters and offsets (radv_gs_compute_upload padded to 4 bytes) are written by the GPU the same way.
+
+Each now gets a 256-byte, 256-byte-aligned reservation, zeroed by the CPU in full before the GPU writes (radv_gs_compute_upload pads every
+request to a line). Nothing else changes.
+---
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -1616,12 +1616,15 @@
+     *   - for transfer queues: when ACE is working on a transfer that SDMA needs to wait for
+     *   - for task/mesh: no needed yet
+     */
+-   uint64_t sem_init = 0;
++   /* The GPU writes this semaphore: its own cache line (see radv_BeginCommandBuffer), or a dirty CPU copy of the line it shares with
++    * descriptors and push constants, written back later, overwrites the GPU's write. */
+    uint32_t va_off = 0;
+-   if (!radv_cmd_buffer_upload_data(cmd_buffer, sizeof(uint64_t), &sem_init, &va_off)) {
++   void *sem_ptr;
++   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, 256, 256, &va_off, &sem_ptr)) {
+       vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+       return false;
+    }
++   memset(sem_ptr, 0, 256);
+ 
+    cmd_buffer->gang.sem.va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + va_off;
+    return true;
+@@ -14237,12 +14240,14 @@
+    unsigned offset;
+    void *map;
+ 
+-   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, align(MAX2(size, 4), 4), 256, &offset, &map))
++   /* A GPU written slot (the sink, the counters, the streamout offsets) must not share a cache line with the CPU written data that follows
++    * it: every request is padded to a whole 256-byte line. */
++   const unsigned padded = align(MAX2(size, 4), 256);
++   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, padded, 256, &offset, &map))
+       return 0;
++   memset(map, 0, padded);
+    if (data)
+       memcpy(map, data, size);
+-   else
+-      memset(map, 0, align(MAX2(size, 4), 4));
+    if (ptr)
+       *ptr = map;
+    return radv_buffer_get_va(cmd_buffer->upload.upload_bo) + offset;
+@@ -15793,14 +15798,16 @@
+ 
+       if (pdev->info.has_taskmesh_indirect0_bug && info.count_va) {
+          /* Allocate a 32-bit value for the MEC firmware bug workaround. */
+-         uint32_t workaround_cond_init = 0;
++         /* The GPU writes it: its own cache line. */
+          uint32_t workaround_cond_off;
++         void *workaround_cond_ptr;
+ 
+-         if (!radv_cmd_buffer_upload_data(cmd_buffer, 4, &workaround_cond_init, &workaround_cond_off)) {
++         if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, 256, 256, &workaround_cond_off, &workaround_cond_ptr)) {
+             vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+             return;
+          }
+ 
++         memset(workaround_cond_ptr, 0, 256);
+          workaround_cond_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + workaround_cond_off;
+       }
+ 
+@@ -17538,8 +17545,8 @@
+       if (pdev->info.has_32bit_predication) {
+          radv_emit_set_predication_state(cmd_buffer, draw_visible, pred_op, va);
+       } else {
+-         uint64_t pred_value = 0;
+          unsigned pred_offset;
++         void *pred_ptr;
+ 
+          /* From the Vulkan spec 1.1.107:
+           *
+@@ -17567,11 +17574,15 @@
+           * Based on the conditionalrender demo, it's faster to do the
+           * COPY_DATA in ME  (+ sync PFP) instead of PFP.
+           */
+-         if (!radv_cmd_buffer_upload_data(cmd_buffer, 8, &pred_value, &pred_offset)) {
++         /* The GPU's COPY_DATA writes the 32-bit predicate into this slot: its own 256-byte, 256-byte-aligned reservation, so a dirty CPU
++          * copy of a shared cache line (the PS5 upload BOs are CPU-cached; has_32bit_predication is false there, so every conditional
++          * rendering takes this path) written back after the GPU's write cannot reset the predicate to zero and discard the commands. */
++         if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, 256, 256, &pred_offset, &pred_ptr)) {
+             vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+             return;
+          }
+ 
++         memset(pred_ptr, 0, 256);
+          emulated_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + pred_offset;
+ 
+          radeon_check_space(device->ws, cs->b, 8);
+@@ -17782,7 +17793,7 @@
+     * The buffer must be initialized to 0 and the address must be aligned to 64
+     * because it's faster when the atomic doesn't straddle a 64B block boundary.
+     */
+-   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, MAX_SO_BUFFERS * 8, 64, &offset, NULL))
++   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, 256, 256, &offset, NULL))
+       return;
+ 
+    so->state_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo);
