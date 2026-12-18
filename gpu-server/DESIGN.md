@@ -2161,3 +2161,20 @@ destroyed object, or a driver that mutates freed state, not an allocator handing
   relaxed region (`ps5wl_egl_context_driver_mtx`, around context create/destroy and the interop calls): the display mutex is still free for every other entry
   point while they wait, and they do not overlap each other.  Not proven to be the writer; it is the one change in that build that created a new concurrency in
   a path that frees such objects.
+
+### pf167 SotTR SIGSEGV (crash 2), symbolized offline: the late locker is the ring monitor
+
+Frontend pf167 (its `fatal_signal` is at +0x29d60, matching the boot's `fatal_handler`).  The faulting rip `0x205482e3b` is not in libgallium (base 0x203aec000, 22 MB);
+libvulkan loaded at 0x204ea8000 (the base where all six return addresses of the chain follow a call instruction), so rip = libvulkan+0x5dae3b =
+`aco::insert_waitcnt+0x1d1b`, called from `aco_postprocess_shader`, `aco_compile_shader`, `radv_shader_nir_to_asm`, `radv_graphics_shaders_compile`,
+`radv_graphics_pipeline_compile`, `radv_CreateGraphicsPipelines` (RADV in a Venus ring thread, not Zink).  The instruction is `mov %rcx,0x10(%rdx)` in an inlined
+red-black-tree rebalance (a `std::map` of ACO's wait contexts); the fault address 0x18e86 is rdx+0x10, so a node's child pointer held `0x18e76` = 102006, which is a
+kernel thread id (the log's tids at that time are 101919..102434): the word was a umutex `m_owner` written by `pthread_mutex_lock` of the thread with tid 102006
+on a heap block (the freed libthr mutex of a destroyed ring_mutex) that the allocator had already given to ACO as a tree node.  pf160's value (bit 31 set on a
+nonzero word) is the same writer meeting a nonzero word: the kernel marks the umutex contested.  [INFERENCE, not read from the log: no log line names tid 102006] Tid 102006 is the ring monitor thread of Venus context 34 (the
+ring thread of ctx 34 is 102007, the next tid, and a context creates its monitor right before its ring thread); the crash came 5 ms after `gpu ctx destroy id=34`.
+
+The monitor wakes every period and locks `ctx->ring_mutex`; upstream's `vkr_context_destroy` destroyed that mutex and freed the rings before it stopped the monitor
+(vkr 0159 reverses that, fceb72ae72; frontend pf171 and later have it, pf167 and pf160 do not).  The model `tests/vkr-teardown-order.c` shows the old order locking a
+destroyed mutex in 298 of 300 teardowns under TSan (with a short period) and the new order clean.  Heap evidence from the same run: no `heap-big-uaf` poison hit or double free (the block
+was a small SDK-heap block, not a bigheap block), so bigheap is not involved in this crash.
