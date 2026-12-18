@@ -513,6 +513,27 @@ programs, the late-alloc CU masks included, was written as 0, and the hardware i
 
 Host test: `deps/mesa/tests/radv-ps5-spi-cu-en.py` (the real `ac_apply_cu_en` for 0 and for all ones).
 
+## PS5 GPU init below Mesa: what amdgpu programs, and Sony's kernel (read from kernel_1060.bin, no console run)
+
+Mesa leans on four things amdgpu's gfx_v10_0 leaves behind: the CLEAR_STATE buffer (RADV emits CLEAR_STATE and tracks registers from its values), the golden registers, GRBM_GFX_INDEX
+broadcast, and the per-VMID SH_MEM_CONFIG/SH_MEM_BASES. The Sony kernel image carries amdgpu-format copies of the first two, so they can be compared without the console:
+
+- **CLEAR_STATE.** The `gfx10_SECT_CONTEXT_def_*` arrays of `clearstate_gfx10.h` are in the image twice. The copy at 0x180c370 (and its sections at 0x180c970, 0x180c6e0, 0x180cdb0,
+  0x180cec0) is identical to Linux's. The copy at 0x171b6d0 differs only in `DB_RMI_L2_CACHE_CONTROL` (0 instead of 0x150055), which `ac_init_graphics_preamble_state` writes
+  unconditionally. So CLEAR_STATE gives the defaults Mesa's tracked registers start from.
+- **Golden registers.** Two tables of records (absolute dword register, segment, AND mask, OR value) at 0x1800860 and 0x1805000 are Sony's. Both are Cyan Skillfish (GC 10.1.3, the BC-250)
+  lineage: CH_PIPE_STEER 0xd8d8d8d8, GL2_PIPE_STEER 0x21302130, GB_ADDR_CONFIG 0x44, DB_LAST_OF_BURST_CONFIG 0x03860210, CB_HW_CONTROL_4 0x003c8014, CP_SD_CNTL, GRBM_GFX_INDEX 0xe0000000,
+  which is the model `radv_ps5_take_gc_10_1_3_traits` takes. Against Linux's `golden_settings_gc_10_0_cyan_skillfish`: different values for GE_FAST_CLKS (0x0493924f), TA_CNTL_AUX (0x01030008 /
+  0x0103000a: reserved bit 3 set), UTCL1_CTRL (MH_DISABLE_REQUEST_SQUASHING instead of MH_DISABLE_RECENT_BUFFER), DB_DEBUG4 (0x04900000, Navi10's value), CGTT_SPI_CLK_CTRL, CH_VC5_ENABLE;
+  Sony-only: GFX_PIPE_CONTROL.CONTEXT_SUSPEND_EN, GE_PRIV_CONTROL 0x181fe, SQ_CONFIG, SX_DEBUG_1, SPI_CONFIG_CNTL_1 0x70104, PA_SC_BINNER_TIMEOUT_COUNTER 0x1000, DB_DFSM_*; Linux-only:
+  DB_DEBUG (0x20000000, FORCE_MISS_IF_NOT_INFLIGHT, a DB depth-cache setting), the clock-gating overrides, DRAM burst controls, SQ_LDS_CLK_CTRL. None of them is something Mesa programs or
+  assumes; open lead: DB_DEBUG, since the SotTR 2965 s dump has DB, SC, SX and CB busy with no live waves (the register is a config register, not one a PM4 stream can safely write).
+- **GC 10.1 versus 10.3 registers.** Registers in the GC 10.3 headers but not in 10.1's that Mesa writes: DB_VRS_OVERRIDE_CNTL, PA_CL_VRS_CNTL (VRS, absent on the console) and
+  SX_PS_DOWNCONVERT_CONTROL (RB+): none of the three absolute addresses is a 10.1 register. Fields present only in 10.3 in registers Mesa writes (`S_<addr>_<field>` against both sh_mask
+  headers): none. The ES/LS stage registers (10.1-only) are used only below GFX9-style legacy pipelines.
+- **Not determinable here:** the per-VMID SH_MEM_CONFIG (Linux: 64-bit address mode, unaligned access, retry all, initial instruction prefetch 3 = 0xc018) and SH_MEM_BASES, the queue
+  MQD/ring state, and the value the hardware holds for any of the above at run time (no write of 0xc018 to register 0x230d was found in the image). That needs a register read on the console.
+
 ## PS5 occlusion query regression
 
 The PS5 RADV backport in `0043-ps5-radv-occlusion-query-eop.patch` uses
