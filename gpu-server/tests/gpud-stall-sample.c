@@ -13,6 +13,28 @@ static atomic_int entered;
 static atomic_long worker_tid;
 static char emitted[8192];
 static void emit(const char *line) { strncat(emitted, line, sizeof(emitted) - strlen(emitted) - 2); strcat(emitted, "\n"); }
+#include <linux/futex.h>
+
+static atomic_long fatal_waiter_tid;
+static char fatal_out[4096];
+static void fatal_emit(const char *text, size_t length)
+{
+    size_t used = strlen(fatal_out);
+    if (used + length < sizeof(fatal_out)) memcpy(fatal_out + used, text, length), fatal_out[used + length] = 0;
+}
+static int fatal_module(uintptr_t pc, const char **module, uintptr_t *offset)
+{
+    *module = "testmod";
+    *offset = pc & 0xfff;
+    return 1;
+}
+static void *fatal_waiter(void *word)
+{
+    atomic_store(&fatal_waiter_tid, (long)syscall(SYS_gettid));
+    while (*(volatile uint32_t *)word != 1)
+        syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, *(volatile uint32_t *)word, NULL, NULL, 0);
+    return NULL;
+}
 
 __attribute__((noinline)) void blocked_here_in_the_lock(void)
 {
@@ -99,6 +121,39 @@ int main(void)
     assert(gss_sample_tid(owner, &r, 500) && r.rip && r.nwords > 0);
     assert(!gss_sample_tid(0, &r, 50));
 
+    {   /* The fatal-signal report: a thread blocked in a raw futex wait on a known word is named with that word's address, its value and its tid. */
+        static atomic_long fatal_tid;
+        static volatile uint32_t fatal_word __attribute__((aligned(16)));
+        pthread_t waiter;
+        pthread_create(&waiter, NULL, fatal_waiter, (void *)&fatal_word);
+        usleep(50000);
+        fatal_tid = atomic_load(&fatal_waiter_tid);
+        assert(fatal_tid > 0);
+        fatal_out[0] = 0;
+        assert(gss_fatal_one("pool", fatal_tid, (uintptr_t)&blocked_here_in_the_lock, fatal_emit, fatal_module, 500));
+        printf("%s", fatal_out);
+        char needle[96];
+        snprintf(needle, sizeof(needle), " tid=%ld entry=testmod+0x", (long)fatal_tid);
+        assert(strstr(fatal_out, "ps5wl FATAL wait pool") && strstr(fatal_out, needle));
+        snprintf(needle, sizeof(needle), " rdi=0x%lx ", (unsigned long)(uintptr_t)&fatal_word);
+        assert(strstr(fatal_out, needle));                 /* the wait object */
+        assert(strstr(fatal_out, " word=0x0"));            /* the word read through the pipe */
+        assert(strstr(fatal_out, " rip=testmod+0x"));
+        fatal_word = 0x1c0aa2f0u;                          /* a word that looks like half a pointer: read through the pipe as it is */
+        uint32_t peeked = 0;
+        assert(gss_peek32_on(gss_fatal_pipe, (uintptr_t)&fatal_word, &peeked) && peeked == 0x1c0aa2f0u);
+        fatal_out[0] = 0;
+        assert(gss_fatal_one("pool", fatal_tid, 0, fatal_emit, NULL, 500));   /* no module callback: bare addresses; no entry */
+        assert(strstr(fatal_out, " rip=0x") && !strstr(fatal_out, " entry=") && strstr(fatal_out, " word="));
+        fatal_out[0] = 0;                                  /* a tid that does not exist is a line, not a crash; an unmapped wait object is refused by the kernel */
+        assert(!gss_fatal_one("gone", 0x7ffffff0, 0, fatal_emit, NULL, 20));
+        assert(strstr(fatal_out, "ps5wl FATAL wait gone tid=2147483632 no registers\n"));
+        uint32_t unused;
+        assert(!gss_peek32_on(gss_fatal_pipe, 0x10, &unused));
+        fatal_word = 1;                                    /* the waiter leaves its loop once it is woken */
+        syscall(SYS_futex, &fatal_word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        pthread_join(waiter, NULL);
+    }
     pthread_mutex_unlock(&gate);
     pthread_join(t, NULL);
     assert(atomic_load(&entered) == 2);

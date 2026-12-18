@@ -17,6 +17,7 @@
 #include <ucontext.h>
 #include <ps5/kernel.h>
 #include <unistd.h>
+#include <sys/thr.h>
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
  ATOMIC_POINTER_LOCK_FREE == 2,
  "watchdog and fatal handlers require lock-free atomics");
@@ -33,6 +34,7 @@ static _Atomic int boot_abort_state; /* 0 idle, 1 HALT running, 2 HALT finished 
 static unsigned char signal_stacks[7][65536];
 static struct wl_event_source *heartbeat_timer;
 static pthread_t main_thread;
+static long main_tid; /* the main thread's kernel thread id: the fatal handler signals it with thr_kill, which takes no libthr lock */
 /* Only the main event-loop thread writes these. The sequence brackets the
  * pair so a watchdog sample never combines a new name with an old timestamp.
  * A stalled writer between stores is reported as a transition, not as a
@@ -174,6 +176,8 @@ static int close_video(void) {
  return handle >= 0 ? sceVideoOutClose(handle) : 0;
 }
 extern int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset) __attribute__((weak));
+/* gpud's stall sampler (vtest.c): one line per registered gpud thread with its _umtx_op wait object. Async-signal-safe; absent without gpud. */
+extern void ps5wl_gpud_fatal_waits(void (*emit)(const char *, size_t), int (*module_of)(uintptr_t, const char **, uintptr_t *)) __attribute__((weak));
 static void fatal_signal(int sig, siginfo_t *info, void *context) {
  char text[704]; size_t n = 0;
  const char prefix[] = "ps5wl FATAL signal=0x";
@@ -249,6 +253,18 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
   }
   *at++ = '\n';
   ps5log_emergency_write(where, (size_t)(at - where));
+ }
+ /* What every thread was waiting on when this one died: a word the crash corrupted (a umutex whose owner word a late locker overwrote) is paired with the
+  * threads blocked on its address.  The main thread is interrupted with its watchdog signal (its handler writes the registers it saw: rdi/rsi/rdx are the
+  * _umtx_op wait object, operation and value), the gpud threads by gpud's sampler; thr_kill and nanosleep are async-signal-safe and take no lock. */
+ {
+  long self = 0;
+  if (main_tid && !thr_self(&self) && self != main_tid && !thr_kill(main_tid, SIGUSR2)) {
+   struct timespec nap = { .tv_nsec = 30000000 };
+   nanosleep(&nap, NULL);
+  }
+  if (ps5wl_gpud_fatal_waits)
+   ps5wl_gpud_fatal_waits(ps5log_emergency_write, ps5wl_census_pc_module);
  }
 #if PS5WL_TEST_SECONDS > 0
  ps5_fault_capture(mc, sig);
@@ -391,6 +407,7 @@ static int tick(void *data) {
 int ps5_safety_init(struct wl_event_loop *loop) {
  if (ps5_safety_thread_stack(0)) return -1;
  main_thread = pthread_self();
+ { long id = 0; main_tid = thr_self(&id) ? 0 : id; }
  /* Respect a preexisting SIGUSR2 consumer rather than silently replacing it. */
  struct sigaction old_stack_action;
  if (sigaction(SIGUSR2, NULL, &old_stack_action) ||

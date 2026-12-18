@@ -45,6 +45,9 @@ void ps5wl_gpud_log_kernel_threads(void);
 /* The compositor watchdog, once the main loop has been stuck for seconds: the registers (pc, _umtx_op object and operation) its signal handler recorded
  * from the main thread.  Logs the owner of the mutex it waits on and samples that one thread (vtest/gpud_stall_sample.h).  Present in builds with the stall sampler. */
 void ps5wl_gpud_stall_main_waiter(uintptr_t rip, uintptr_t rdi, uintptr_t rsi);
+/* The compositor's fatal-signal handler, before it exits: one raw line per registered gpud thread (pool threads, request workers) with the registers of a thread
+ * blocked in _umtx_op (wait object rdi, operation rsi, value rdx) and the word at the wait object.  Async-signal-safe, once per process (vtest/gpud_stall_sample.h). */
+void ps5wl_gpud_fatal_waits(void (*emit)(const char *text, size_t length), int (*module_of)(uintptr_t pc, const char **module, uintptr_t *offset));
 #endif
 #if defined(PS5WL_PS5) || defined(PS5WL_GPUD_INPLACE_TEST)   /* the host in-place test drives the same registry (tests/host-inplace.c) */
 /* An untrusted Wayland descriptor is NOT permission to map direct memory.

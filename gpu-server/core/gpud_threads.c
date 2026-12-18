@@ -98,6 +98,9 @@ void ps5wl_gpud_log_threads(void)
 /* Heap accounting (common/census/ps5wl_census.c): weak, absent in a build without the census. */
 extern void ps5wl_census_thread_set(unsigned owner, unsigned role) __attribute__((weak));
 extern unsigned ps5wl_census_thread_owner(void) __attribute__((weak));
+/* The stall sampler's thread registry (vtest.c): the fatal-signal report names what each registered thread waits on. Absent in a host test. */
+extern void gpud_thread_register_entry(const char *name, void *entry) __attribute__((weak));
+extern void gpud_thread_unregister(void) __attribute__((weak));
 struct stack_slot {
     struct stack_slot *next;
     void *base;
@@ -286,7 +289,11 @@ static void *pooled_main(void *p)
     /* heap accounting (common/census): the threads a context's worker starts (Venus ring/queue, RADV and Zink helpers) work for that context */
     if (t->owner && ps5wl_census_thread_set)
         ps5wl_census_thread_set(t->owner, 0);
+    if (gpud_thread_register_entry)
+        gpud_thread_register_entry("pool", (void *)t->entry);
     void *result = t->entry(t->arg);
+    if (gpud_thread_unregister)
+        gpud_thread_unregister();
     bool launch = false;
     pthread_mutex_lock(&pool_lock);
     t->finished = true;

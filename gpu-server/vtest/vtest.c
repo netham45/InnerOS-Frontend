@@ -508,6 +508,7 @@ struct gpud_worker_watch {
 #if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_GPUD)
     pthread_t thread;                            /* the worker, valid while thread_set */
     atomic_bool thread_set;
+    long tid;                                    /* its kernel thread id (the fatal report signals by id), valid while thread_set */
     uint64_t sampled_ms;                         /* watchdog thread only: last stall sample of this worker */
 #endif
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && defined(PS5WL_GPUD)
@@ -2276,28 +2277,82 @@ static void gpud_worker_phase(struct client *c, unsigned phase, uint32_t cmd)
 static struct gss_request stall_request;     /* watchdog thread only */
 static uint64_t stall_lock_sampled_ms[2], stall_sweep_ms;
 
-/* Threads that are not request workers but can hold things up (the Venus ring workers and monitors register themselves, see gpud_thread_register). */
-#define STALL_THREADS 64u
-static struct { pthread_t thread; char name[24]; bool used; } stall_threads[STALL_THREADS];
+/* Threads that are not request workers but can hold things up: every thread ps5wl_thread_create starts (the Venus ring, queue and monitor threads,
+ * Mesa's and RADV's helpers; gpud_threads.c registers each around its entry), and whatever else calls gpud_thread_register.  The fatal-signal report
+ * (ps5wl_gpud_fatal_waits) reads this table without a lock, so a slot is filled before `used` is published and the kernel thread id is what it signals. */
+#define STALL_THREADS 256u
+static struct { long tid; void *entry; char name[24]; _Atomic bool used; } stall_threads[STALL_THREADS];
 static pthread_mutex_t stall_threads_lock = PTHREAD_MUTEX_INITIALIZER;
-void gpud_thread_register(const char *name)
+void gpud_thread_register_entry(const char *name, void *entry)
 {
+    const long tid = gss_self_tid();
     pthread_mutex_lock(&stall_threads_lock);
     for (unsigned i = 0; i < STALL_THREADS; i++)
-        if (!stall_threads[i].used) {
-            stall_threads[i].used = true;
-            stall_threads[i].thread = pthread_self();
+        if (!atomic_load_explicit(&stall_threads[i].used, memory_order_relaxed)) {
+            stall_threads[i].tid = tid;
+            stall_threads[i].entry = entry;
             snprintf(stall_threads[i].name, sizeof(stall_threads[i].name), "%s", name);
+            atomic_store_explicit(&stall_threads[i].used, true, memory_order_release);
             break;
         }
     pthread_mutex_unlock(&stall_threads_lock);
 }
+void gpud_thread_register(const char *name) { gpud_thread_register_entry(name, NULL); }
 void gpud_thread_unregister(void)
 {
+    const long tid = gss_self_tid();
     pthread_mutex_lock(&stall_threads_lock);
     for (unsigned i = 0; i < STALL_THREADS; i++)
-        if (stall_threads[i].used && pthread_equal(stall_threads[i].thread, pthread_self())) stall_threads[i].used = false;
+        if (atomic_load_explicit(&stall_threads[i].used, memory_order_relaxed) && stall_threads[i].tid == tid)
+            atomic_store_explicit(&stall_threads[i].used, false, memory_order_release);
     pthread_mutex_unlock(&stall_threads_lock);
+}
+
+/* The compositor's fatal-signal handler (safety.c) calls this on the crashing thread before it exits: one line per registered thread with its
+ * _umtx_op wait object, so a corrupted word's address can be paired with a thread blocked on it.  Async-signal-safe (gpud_stall_sample.h): no lock,
+ * no stdio, no allocation.  One report per process; at most GPUD_FATAL_WAITS_BUDGET_MS in all, 3 ms for a thread to answer. */
+#define GPUD_FATAL_WAITS_BUDGET_MS 400u
+void ps5wl_gpud_fatal_waits(gss_raw_emit_fn emit, gss_pc_fn module_of)
+{
+    static atomic_flag started = ATOMIC_FLAG_INIT;
+    if (!gss_installed || atomic_flag_test_and_set(&started)) return;
+    const long self = gss_self_tid();
+    const uint64_t begin = gss_now_ms();
+    unsigned listed = 0, answered = 0, skipped = 0;
+    for (unsigned i = 0; i < STALL_THREADS + MAX_CLIENTS; i++) {
+        long tid;
+        const char *name;
+        uintptr_t entry = 0;
+        if (i < STALL_THREADS) {
+            if (!atomic_load_explicit(&stall_threads[i].used, memory_order_acquire)) continue;
+            tid = stall_threads[i].tid;
+            name = stall_threads[i].name;
+            entry = (uintptr_t)stall_threads[i].entry;
+        } else {
+            const struct gpud_worker_watch *w = &worker_watch[i - STALL_THREADS];
+            if (!atomic_load(&w->active) || !atomic_load(&w->thread_set)) continue;
+            tid = w->tid;
+            name = "worker";
+            bool registered = false;
+            for (unsigned k = 0; k < STALL_THREADS && !registered; k++)
+                registered = atomic_load_explicit(&stall_threads[k].used, memory_order_acquire) && stall_threads[k].tid == tid;
+            if (registered) continue;
+        }
+        if (tid <= 0 || tid == self) continue;
+        if (gss_now_ms() - begin > GPUD_FATAL_WAITS_BUDGET_MS) { skipped++; continue; }
+        listed++;
+        if (gss_fatal_one(name, tid, entry, emit, module_of, 3)) answered++;
+    }
+    char line[96];
+    struct gss_text t = { line, line + sizeof(line) - 2 };
+    gss_text_str(&t, "ps5wl FATAL waits listed=");
+    gss_text_dec(&t, listed);
+    gss_text_str(&t, " answered=");
+    gss_text_dec(&t, answered);
+    gss_text_str(&t, " over_budget=");
+    gss_text_dec(&t, skipped);
+    *t.at++ = '\n';
+    emit(line, (size_t)(t.at - line));
 }
 
 static const struct gpud_worker_watch *stall_worker_of(pthread_t thread)
@@ -2408,6 +2463,7 @@ static void gpud_stall_scan(uint64_t now)
 }
 #endif
 #if !(PS5WL_GPUD_STALL_SAMPLE) && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+void gpud_thread_register_entry(const char *name, void *entry) { (void)name; (void)entry; }
 void gpud_thread_register(const char *name) { (void)name; }
 void gpud_thread_unregister(void) {}
 #endif
@@ -7120,6 +7176,7 @@ static void *client_main(void *opaque)
     }
 #if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     c->watch->thread = pthread_self();
+    c->watch->tid = gss_self_tid();
     atomic_store(&c->watch->thread_set, true);
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST

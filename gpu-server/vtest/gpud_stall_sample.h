@@ -175,21 +175,22 @@ static bool gss_sample_tid(long tid, struct gss_request *r, unsigned wait_ms)
 }
 
 /* Read one 32-bit word of the target's memory without risking a fault: the kernel copies it out of the address into a pipe and reports
- * EFAULT for an unmapped one.  One caller at a time (the stall watchdog). */
+ * EFAULT for an unmapped one.  One caller at a time per pipe (the stall watchdog has one, the fatal report its own). */
 static int gss_peek_pipe[2] = { -1, -1 };
-static bool gss_peek32(uintptr_t addr, uint32_t *out)
+static bool gss_peek32_on(int fds[2], uintptr_t addr, uint32_t *out)
 {
     if (!addr || (addr & 3)) return false;
-    if (gss_peek_pipe[0] < 0) {
-        if (pipe(gss_peek_pipe)) {
-            gss_peek_pipe[0] = gss_peek_pipe[1] = -1;
+    if (fds[0] < 0) {
+        if (pipe(fds)) {
+            fds[0] = fds[1] = -1;
             return false;
         }
-        for (int i = 0; i < 2; i++) fcntl(gss_peek_pipe[i], F_SETFL, fcntl(gss_peek_pipe[i], F_GETFL) | O_NONBLOCK);
+        for (int i = 0; i < 2; i++) fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
     }
-    if (write(gss_peek_pipe[1], (const void *)addr, sizeof(*out)) != (ssize_t)sizeof(*out)) return false;
-    return read(gss_peek_pipe[0], out, sizeof(*out)) == (ssize_t)sizeof(*out);
+    if (write(fds[1], (const void *)addr, sizeof(*out)) != (ssize_t)sizeof(*out)) return false;
+    return read(fds[0], out, sizeof(*out)) == (ssize_t)sizeof(*out);
 }
+static bool gss_peek32(uintptr_t addr, uint32_t *out) { return gss_peek32_on(gss_peek_pipe, addr, out); }
 
 /* What a thread blocked in _umtx_op waits on.  libthr's mutex slow path is _umtx_op(&m->m_lock, UMTX_OP_MUTEX_LOCK/WAIT): rdi is the
  * struct umutex (sys/_umtx.h), whose first word is the owner's kernel thread id with the contention bit on top.  A futex-style wait
@@ -354,5 +355,123 @@ static void gss_follow_owners(const char *who, uintptr_t obj, uintptr_t op, uint
         op = gss_owner_request.rsi;
     }
     pthread_mutex_unlock(&gss_follow_lock);
+}
+
+/* The fatal-signal report: for one registered thread, the registers of a thread blocked in _umtx_op (rdi the wait object, rsi the operation, rdx the
+ * expected value) and the word at the wait object, written with the caller's raw emitter.  Runs in the fatal handler of the crashing thread, so
+ * everything here is async-signal-safe: syscalls (thr_kill/tgkill, nanosleep, clock_gettime, the peek pipe's write and read) and stores into static
+ * and stack buffers; no stdio, no dladdr, no lock, no allocation.  The threads are named by kernel thread id (thr_kill takes no libthr lock; pthread_kill
+ * locks the thread list, which the crashing thread may hold).  The point is to pair the address of a corrupted word with a thread blocked on it. */
+typedef void (*gss_raw_emit_fn)(const char *text, size_t length);
+typedef int (*gss_pc_fn)(uintptr_t pc, const char **module, uintptr_t *offset);
+struct gss_text {
+    char *at, *end;
+};
+static void gss_text_str(struct gss_text *t, const char *s)
+{
+    while (*s && t->at < t->end) *t->at++ = *s++;
+}
+static void gss_text_hex(struct gss_text *t, uintptr_t value)
+{
+    static const char digits[] = "0123456789abcdef";
+    unsigned shift = (unsigned)sizeof(value) * 8u - 4u;
+    while (shift && !((value >> shift) & 15u)) shift -= 4u;
+    for (;; shift -= 4u) {
+        if (t->at < t->end) *t->at++ = digits[(value >> shift) & 15u];
+        if (!shift) break;
+    }
+}
+static void gss_text_dec(struct gss_text *t, unsigned long value)
+{
+    char tmp[24];
+    unsigned n = 0;
+    do tmp[n++] = (char)('0' + value % 10u); while ((value /= 10u) && n < sizeof(tmp));
+    while (n && t->at < t->end) *t->at++ = tmp[--n];
+}
+static void gss_text_pc(struct gss_text *t, uintptr_t pc, gss_pc_fn module_of)
+{
+    const char *module = NULL;
+    uintptr_t offset = 0;
+    if (module_of && module_of(pc, &module, &offset) && module) {
+        for (unsigned i = 0; module[i] && i < 40; i++)
+            if (t->at < t->end) *t->at++ = module[i];
+        gss_text_str(t, "+0x");
+        gss_text_hex(t, offset);
+    } else {
+        gss_text_str(t, "0x");
+        gss_text_hex(t, pc);
+    }
+}
+
+static struct gss_request gss_fatal_request;
+static int gss_fatal_pipe[2] = { -1, -1 };
+#define GSS_FATAL_FRAMES 3u
+
+/* One line for the thread `tid`; false when it did not answer within wait_ms (the line says so). */
+static bool gss_fatal_one(const char *name, long tid, uintptr_t entry, gss_raw_emit_fn emit, gss_pc_fn module_of, unsigned wait_ms)
+{
+    char line[640];
+    struct gss_text t = { line, line + sizeof(line) - 2 };
+    gss_text_str(&t, "ps5wl FATAL wait ");
+    gss_text_str(&t, name ? name : "?");
+    gss_text_str(&t, " tid=");
+    gss_text_dec(&t, (unsigned long)tid);
+    if (entry) {
+        gss_text_str(&t, " entry=");
+        gss_text_pc(&t, entry, module_of);
+    }
+    const bool ok = tid > 0 && gss_sample_target((pthread_t)0, tid, &gss_fatal_request, wait_ms);
+    if (!ok) {
+        gss_text_str(&t, " no registers\n");
+        emit(line, (size_t)(t.at - line));
+        return false;
+    }
+    const struct gss_request *r = &gss_fatal_request;
+    gss_text_str(&t, " rip=");
+    gss_text_pc(&t, r->rip, module_of);
+    gss_text_str(&t, " rdi=0x");
+    gss_text_hex(&t, r->rdi);
+    gss_text_str(&t, " rsi=0x");
+    gss_text_hex(&t, r->rsi);
+    gss_text_str(&t, " rdx=0x");
+    gss_text_hex(&t, r->rdx);
+    const char *kind = NULL;
+    bool umutex = false;
+    switch ((unsigned)r->rsi) {
+    case GSS_UMTX_OP_MUTEX_LOCK:
+    case GSS_UMTX_OP_MUTEX_TRYLOCK:
+    case GSS_UMTX_OP_MUTEX_WAIT:
+        kind = " umutex";
+        umutex = true;
+        break;
+    case GSS_UMTX_OP_WAIT:
+    case GSS_UMTX_OP_WAIT_UINT:
+    case GSS_UMTX_OP_WAIT_UINT_PRIVATE:
+        kind = " futex-word";
+        break;
+    default:
+        break;
+    }
+    if (kind) gss_text_str(&t, kind);
+    uint32_t word;
+    if (gss_peek32_on(gss_fatal_pipe, r->rdi, &word)) {
+        gss_text_str(&t, " word=0x");
+        gss_text_hex(&t, word);
+        if (umutex && (word & ~GSS_UMUTEX_CONTESTED) > GSS_UMUTEX_MARKER_MAX) {
+            gss_text_str(&t, " owner_tid=");
+            gss_text_dec(&t, (unsigned long)(word & ~GSS_UMUTEX_CONTESTED));
+        }
+    } else {
+        gss_text_str(&t, " word=unreadable");
+    }
+    for (sig_atomic_t i = 0; i < r->nframes && i < (sig_atomic_t)GSS_FATAL_FRAMES; i++) {
+        gss_text_str(&t, " f");
+        gss_text_dec(&t, (unsigned long)i);
+        gss_text_str(&t, "=");
+        gss_text_pc(&t, r->frames[i], module_of);
+    }
+    *t.at++ = '\n';
+    emit(line, (size_t)(t.at - line));
+    return true;
 }
 #endif
