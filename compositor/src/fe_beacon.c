@@ -29,6 +29,38 @@ extern int64_t sceKernelGetDirectMemorySize(void);
 extern int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end, size_t alignment, int64_t *physical_start, size_t *available);
 #endif
 
+#ifdef PS5WL_PS5
+
+/* One sysctl as a number (4 or 8 bytes), -1 when the console lacks it. Lock-free counters: this cannot wait on a page. */
+static int64_t fe_sysctl_number(const char *name) {
+	uint64_t value = 0;
+	size_t length = sizeof(value);
+	if (sysctlbyname(name, &value, &length, NULL, 0) != 0)
+		return -1;
+	if (length == sizeof(uint32_t))
+		return (int64_t)(uint32_t)value;
+	return length == sizeof(uint64_t) ? (int64_t)value : -1;
+}
+
+/* Where the console's physical pages are, every second: the host ran out of free pages (every host thread asleep in `vmwait`, 100 % of the sampled block
+ * workers, in the freeze of 2026-12-18) with the compositor's RSS at 3-12 GB and the guest holding its own 4.9 GB wired, and nothing in the log said who
+ * had the pages or how far the pagedaemon got.  Pages here are the console's (16 KiB each).  Runs on the watchdog thread, which must never wait: kernel
+ * counters only, no allocator call (the allocator totals are in host-memory's malloc_stats_fast line; rss_kb above is the 1 Hz heap proxy). */
+static void fe_emit_vm_line(uint64_t seq) {
+	ps5log("fe: beacon-vm seq=%" PRIu64 " pages=%" PRId64 " free=%" PRId64 " wire=%" PRId64 " act=%" PRId64
+		" inact=%" PRId64 " cache=%" PRId64 " fmin=%" PRId64 " fres=%" PRId64 " ftgt=%" PRId64 " pdwake=%" PRId64 " pdpages=%" PRId64
+		" bufspace=%" PRId64 " dirtybufs=%" PRId64 " physmem=%" PRId64,
+		seq,
+		fe_sysctl_number("vm.stats.vm.v_page_count"), fe_sysctl_number("vm.stats.vm.v_free_count"),
+		fe_sysctl_number("vm.stats.vm.v_wire_count"), fe_sysctl_number("vm.stats.vm.v_active_count"),
+		fe_sysctl_number("vm.stats.vm.v_inactive_count"), fe_sysctl_number("vm.stats.vm.v_cache_count"),
+		fe_sysctl_number("vm.stats.vm.v_free_min"), fe_sysctl_number("vm.stats.vm.v_free_reserved"),
+		fe_sysctl_number("vm.stats.vm.v_free_target"), fe_sysctl_number("vm.stats.vm.v_pdwakeups"),
+		fe_sysctl_number("vm.stats.vm.v_pdpages"), fe_sysctl_number("vfs.bufspace"), fe_sysctl_number("vfs.numdirtybuffers"),
+		fe_sysctl_number("hw.physmem"));
+}
+#endif
+
 /* Producers that live in other translation units; each may be absent (host tests, a build without the session). */
 extern unsigned ps5wl_session_diag_skipped(void) __attribute__((weak));
 extern int ps5wl_fe_ctl_inflight(char *buf, size_t cap) __attribute__((weak));
@@ -222,6 +254,9 @@ void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 	fe_beacon_format(line, sizeof(line), &s);
 	recent_add(line);
 	ps5log("%s", line);
+#ifdef PS5WL_PS5
+	fe_emit_vm_line(seq);
+#endif
 
 	if (seq % 10 == 1) {
 		radv_resolve(&radv_prt);
