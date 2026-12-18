@@ -115,8 +115,9 @@ static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t reap_cond = PTHREAD_COND_INITIALIZER;
 static struct stack_slot *free_slots;
 static struct pooled_thread *threads, *reap_queue;
-static unsigned slots_made, slots_failed;
-static bool reaper_started;
+static unsigned slots_made, slots_failed, slots_making;
+enum { REAPER_NONE, REAPER_STARTING, REAPER_STARTED };
+static int reaper_state;
 
 #ifdef PS5WL_PS5
 int64_t sceKernelGetDirectMemorySize(void);
@@ -164,39 +165,52 @@ static void *stack_map(void)
 }
 #endif
 
-/* Called with pool_lock held. */
-static struct stack_slot *stack_take(void)
+/* pool_lock guards only the lists and counters below; nothing that can block (calloc/free, the direct-memory allocation and mapping, pthread_create,
+ * pthread_join, logging) runs under it.  Past incident: the lock was held across all of those, so one slow allocator or kernel call stalled every
+ * thread creation, exit and join in the process behind it.
+ *
+ * Joiner guarantee: a thread's id is published to the caller only when ps5wl_thread_create returns, and the record is listed (under the lock, no blocking
+ * call inside) before it returns, so a joiner that holds the id always finds it.  A thread that finishes before it is listed only sets t->finished. */
+
+/* Called with pool_lock held: a free slot, or (*make) permission to map one (counted in slots_making so concurrent creators cannot exceed STACK_SLOTS). */
+static struct stack_slot *stack_reserve(bool *make)
 {
     struct stack_slot *slot = free_slots;
+    *make = false;
     if (slot) {
         free_slots = slot->next;
         return slot;
     }
-    if (slots_made >= STACK_SLOTS)
-        return NULL;
-    slot = calloc(1, sizeof(*slot));
+    if (slots_made + slots_making < STACK_SLOTS)
+        *make = true, slots_making++;
+    else
+        slots_failed++;
+    return NULL;
+}
+
+/* No lock held. */
+static struct stack_slot *stack_make(void)
+{
+    struct stack_slot *slot = calloc(1, sizeof(*slot));
     if (slot && !(slot->base = stack_map())) {
         free(slot);
         slot = NULL;
     }
+    pthread_mutex_lock(&pool_lock);
+    slots_making--;
     if (slot) slots_made++;
     else slots_failed++;
+    pthread_mutex_unlock(&pool_lock);
     return slot;
 }
 
-/* Called with pool_lock held, after pthread_join of the slot's thread returned. */
-static void thread_retire(struct pooled_thread *t)
+/* Called with pool_lock held. */
+static void slot_return(struct stack_slot *slot)
 {
-    for (struct pooled_thread **at = &threads; *at; at = &(*at)->next)
-        if (*at == t) {
-            *at = t->next;
-            break;
-        }
-    if (t->stack) {
-        t->stack->next = free_slots;
-        free_slots = t->stack;
+    if (slot) {
+        slot->next = free_slots;
+        free_slots = slot;
     }
-    free(t);
 }
 
 static struct pooled_thread *thread_find(pthread_t id)
@@ -204,6 +218,15 @@ static struct pooled_thread *thread_find(pthread_t id)
     for (struct pooled_thread *t = threads; t; t = t->next)
         if (pthread_equal(t->id, id)) return t;
     return NULL;
+}
+
+static void unlink_thread(struct pooled_thread *t)
+{
+    for (struct pooled_thread **at = &threads; *at; at = &(*at)->next)
+        if (*at == t) {
+            *at = t->next;
+            return;
+        }
 }
 
 static void *reaper_main(void *unused)
@@ -218,45 +241,43 @@ static void *reaper_main(void *unused)
         t->next = NULL;
         pthread_mutex_unlock(&pool_lock);
         const int rc = pthread_join(t->id, NULL);   /* it has returned from its entry: this waits only for its exit */
-        pthread_mutex_lock(&pool_lock);
         if (rc) {
             ps5log("gpud thread stacks: reaper join failed rc=%d; slot retained", rc);
-            free(t);
         } else {
-            if (t->stack) {
-                t->stack->next = free_slots;
-                free_slots = t->stack;
-            }
-            free(t);
+            pthread_mutex_lock(&pool_lock);
+            slot_return(t->stack);
+            pthread_mutex_unlock(&pool_lock);
         }
+        free(t);
+        pthread_mutex_lock(&pool_lock);
     }
     return NULL;
 }
 
-/* Called with pool_lock held: t was unlinked from threads. */
-static void reap_queue_push(struct pooled_thread *t)
+/* Called with pool_lock held: t was unlinked from threads.  Returns true when the caller must start the reaper (after it drops the lock). */
+static bool reap_queue_push(struct pooled_thread *t)
 {
     t->next = reap_queue;
     reap_queue = t;
-    if (!reaper_started) {
-        pthread_t reaper;
-        if (pthread_create(&reaper, NULL, reaper_main, NULL) == 0) {
-            pthread_detach(reaper);
-            reaper_started = true;
-        } else {
-            ps5log("gpud thread stacks: reaper thread refused; adopted threads keep their slots");
-        }
-    }
     pthread_cond_signal(&reap_cond);
+    if (reaper_state != REAPER_NONE)
+        return false;
+    reaper_state = REAPER_STARTING;
+    return true;
 }
 
-static void unlink_thread(struct pooled_thread *t)
+/* No lock held. */
+static void reaper_launch(void)
 {
-    for (struct pooled_thread **at = &threads; *at; at = &(*at)->next)
-        if (*at == t) {
-            *at = t->next;
-            return;
-        }
+    pthread_t reaper;
+    const bool ok = pthread_create(&reaper, NULL, reaper_main, NULL) == 0;
+    if (ok)
+        pthread_detach(reaper);
+    else
+        ps5log("gpud thread stacks: reaper thread refused; adopted threads keep their slots");
+    pthread_mutex_lock(&pool_lock);
+    reaper_state = ok ? REAPER_STARTED : REAPER_NONE;   /* a refusal is retried by the next exit */
+    pthread_mutex_unlock(&pool_lock);
 }
 
 static void *pooled_main(void *p)
@@ -266,13 +287,15 @@ static void *pooled_main(void *p)
     if (t->owner && ps5wl_census_thread_set)
         ps5wl_census_thread_set(t->owner, 0);
     void *result = t->entry(t->arg);
+    bool launch = false;
     pthread_mutex_lock(&pool_lock);
     t->finished = true;
     if (t->adopted) {
         unlink_thread(t);
-        reap_queue_push(t);
+        launch = reap_queue_push(t);
     }
     pthread_mutex_unlock(&pool_lock);
+    if (launch) reaper_launch();
     return result;
 }
 
@@ -289,27 +312,28 @@ int ps5wl_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg)
         free(t);
         return rc;
     }
+    bool make = false;
     pthread_mutex_lock(&pool_lock);
-    t->stack = stack_take();
+    t->stack = stack_reserve(&make);
+    pthread_mutex_unlock(&pool_lock);
+    if (!t->stack && make)
+        t->stack = stack_make();
     if (t->stack)
         rc = pthread_attr_setstack(&attr, (char *)t->stack->base + STACK_GUARD, STACK_BYTES - STACK_GUARD);
     else
         rc = pthread_attr_setstacksize(&attr, STACK_BYTES);
-    /* Under pool_lock: a joiner that learns the id cannot look the record up before it is listed. */
     if (!rc) rc = pthread_create(&t->id, &attr, pooled_main, t);
+    pthread_attr_destroy(&attr);
+    pthread_mutex_lock(&pool_lock);
     if (rc) {
-        if (t->stack) {
-            t->stack->next = free_slots;
-            free_slots = t->stack;
-        }
-        free(t);
+        slot_return(t->stack);
     } else {
         t->next = threads;
         threads = t;
         *thread = t->id;
     }
     pthread_mutex_unlock(&pool_lock);
-    pthread_attr_destroy(&attr);
+    if (rc) free(t);
     return rc;
 }
 
@@ -319,24 +343,30 @@ int ps5wl_thread_join(pthread_t thread, void **result)
     if (rc) return rc;
     pthread_mutex_lock(&pool_lock);
     struct pooled_thread *t = thread_find(thread);
-    if (t) thread_retire(t);
+    if (t) {
+        unlink_thread(t);
+        slot_return(t->stack);
+    }
     pthread_mutex_unlock(&pool_lock);
+    free(t);
     return 0;
 }
 
 int ps5wl_thread_adopt(pthread_t thread)
 {
+    bool launch = false;
     pthread_mutex_lock(&pool_lock);
     struct pooled_thread *t = thread_find(thread);
     if (t) {
         if (t->finished) {
             unlink_thread(t);
-            reap_queue_push(t);
+            launch = reap_queue_push(t);
         } else {
             t->adopted = true;
         }
     }
     pthread_mutex_unlock(&pool_lock);
+    if (launch) reaper_launch();
     return t ? 0 : pthread_detach(thread);
 }
 

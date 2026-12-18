@@ -1,0 +1,93 @@
+From: InnerOS
+Subject: [PATCH] egl: ps5wl_egl_display_busy, so an embedder does not take its own lock into an EGL call that will wait
+
+Every display-locked EGL entry point (eglMakeCurrent, eglCreateContext, ...) takes the display's mutex; one that waits inside the driver (pages, a
+flush) keeps every other EGL call of the process behind it.  gpud binds its ctx0 EGL context while it holds its renderer lock (virgl_lock), so a
+thread that found the display mutex held parked there with virgl_lock held and every other lock waiter queued behind it (collect-pf95b session 63: the
+virgl_proof_main thread at eglMakeCurrent -> _eglLockDisplay, host block workers asleep in vmwait).
+
+ps5wl_egl_display_busy() is nonzero while any thread is between _eglLockDisplay (before it takes the mutex: waiters count) and _eglUnlockDisplay.  It is
+a hint, not a lock: gpud asks it before taking virgl_lock for a bind and waits (or skips the work) off the lock while it is set.
+---
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -91,6 +91,7 @@
+ #include "util/macros.h"
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_debug.h"
++#include "util/u_atomic.h"
+ 
+ #include "eglconfig.h"
+ #include "eglcontext.h"
+@@ -276,14 +277,26 @@
+    return cur;
+ }
+ 
++/**
++ * Threads inside a display-locked EGL call: waiting for a display's mutex or holding it.
++ */
++static int ps5wl_egl_display_users;
++
++PUBLIC int
++ps5wl_egl_display_busy(void)
++{
++   return p_atomic_read(&ps5wl_egl_display_users) != 0;
++}
++
+ /**
+  * Lookup and lock a display.
+  */
+ _EGLDisplay *
+ _eglLockDisplay(EGLDisplay dpy)
+ {
+    _EGLDisplay *disp = _eglLookupDisplay(dpy);
+    if (disp) {
++      p_atomic_inc(&ps5wl_egl_display_users);
+       u_rwlock_rdlock(&disp->TerminateLock);
+       simple_mtx_lock(&disp->Mutex);
+    }
+@@ -299,6 +312,7 @@
+ {
+    _EGLDisplay *disp = _eglLookupDisplay(dpy);
+    if (disp) {
++      p_atomic_inc(&ps5wl_egl_display_users);
+       u_rwlock_wrlock(&disp->TerminateLock);
+       simple_mtx_lock(&disp->Mutex);
+    }
+@@ -313,6 +327,7 @@
+ {
+    simple_mtx_unlock(&disp->Mutex);
+    u_rwlock_rdunlock(&disp->TerminateLock);
++   p_atomic_dec(&ps5wl_egl_display_users);
+ }
+ 
+ static void
+@@ -780,5 +795,6 @@
+    simple_mtx_unlock(&disp->Mutex);
+    u_rwlock_wrunlock(&disp->TerminateLock);
++   p_atomic_dec(&ps5wl_egl_display_users);
+ 
+    RETURN_EGL_SUCCESS(NULL, EGL_TRUE);
+ }
+--- a/src/egl/egl.sym
++++ b/src/egl/egl.sym
+@@ -2,6 +2,7 @@
+ 	global:
+ 		egl*;
+ 		MesaGLInteropEGL*;
++		ps5wl_egl_display_busy;
+ 	local:
+ 		*;
+ };
+--- a/src/egl/egl-glvnd.sym
++++ b/src/egl/egl-glvnd.sym
+@@ -2,8 +2,9 @@
+ 	global:
+ 		__egl_Main;
+ 		MesaGLInteropEGLQueryDeviceInfo;
+ 		MesaGLInteropEGLExportObject;
+ 		MesaGLInteropEGLFlushObjects;
++		ps5wl_egl_display_busy;
+ 	local:
+ 		*;
+ };

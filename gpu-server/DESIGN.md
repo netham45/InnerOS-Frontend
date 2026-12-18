@@ -1968,3 +1968,21 @@ keeps 1.001x its SPIR-V (`vk_common_CreateShaderModule`) until it is destroyed, 
   `common/bigheap/test/bigheap.c` (gcc -O2, ASan/UBSan, clang): first fit and coalescing, cap, release, headroom back-off, router semantics (calloc, realloc
   across the threshold, realloc(p,0), aligned entry points), 8-thread stress, ~150-200 ns per big malloc+free pair.  Console proof is open: direct-memory map
   cost and CPU cache attributes of type-12 memory for ordinary heap data, and whether any non-wrapped library frees a pointer it was handed.
+
+## Lock scope in the thread pool and the ctx0 bind (2026-12-18)
+
+Session 63 of the pf95b run: `virgl_lock` held by `virgl_proof_main` parked in `eglMakeCurrent -> _eglLockDisplay` (a futex wait on Mesa's display mutex) while
+the host block workers slept in vmwait; the same shape applies to `pool_lock` of `gpud_threads.c`, which was held across `calloc`, the direct-memory
+allocation + map and `pthread_create`.
+- `ps5wl_thread_create`: `pool_lock` now guards only the lists and counters.  A free stack slot is popped (or permission to map one is counted in
+  `slots_making`) under it; the record, the slot mapping, the attribute setup and `pthread_create` run unlocked; the record is listed under the lock (no
+  blocking call inside) before the id is returned, so a joiner holding the id always finds it.  Frees (join, reaper) and the reaper's `pthread_create` are
+  outside the lock too.  `tests/gpud-threads.c`: with a 300 ms slot make, adopt and the 15 s log complete in 0.01 ms (old code: 240 ms); 16 threads x 300
+  create/exit/join/adopt cycles return every slot.  (Its adopted-slot check now waits for the reaper deterministically; it failed intermittently before.)
+- ctx0 bind: ctx0 is a lease under `virgl_lock` everywhere in vrend (its own `force_ctx_0` calls included), so the bind cannot move off the lock without
+  patching every vrend entry.  Instead the lock is not taken into a bind that will wait: Mesa patch 0109 exports `ps5wl_egl_display_busy()` (threads waiting for
+  or holding a display mutex), `gpud_egl_gate_before_lock` asks it in `virgl_enter` before `virgl_lock` for binds: the proof thread and the idle poll skip the
+  turn, a request waits off the lock (2 s bound).  Guest-lane users (no ctx0 bind) keep the lock.  `tests/gpud-egl-gate.c`: with the display held 600 ms the
+  ungated proof thread holds the registry 580 ms and a guest-lane user waits 550 ms; gated it skips (0 ms) and the guest-lane user waits 0 ms.  Not covered: the
+  unbind in `virgl_end` and vrend's own context switches inside a lock hold still take the display mutex under `virgl_lock`; the 15 s ledger prints
+  `gpud egl gate: skipped= waited= waited_ms= timed_out=`.
