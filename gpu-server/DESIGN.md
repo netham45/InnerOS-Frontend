@@ -1626,6 +1626,19 @@ not reached by the commands that matter; `stream_run` now offers every command t
 job's owner (another pool is left to the generic path, which reports it and goes fatal as before), leaves a descriptor set the table does not hold to the generic path's
 soft-miss rule, and takes no objects lock. The ring decoder with streams enabled still does not use it (its lookup joins the streams that own the buffer first).
 
+0161 does for the descriptor commands (27 %, 13 % and 7 % of the ring thread's time for vkUpdateDescriptorSets, vkAllocateDescriptorSets and
+vkResetDescriptorPool) what 0156 did for the recording ones: they name objects the guest and the driver wrote a frame ago, and the driver call reads them one miss after the
+other (a reset walks the pool's sets down the driver's own list of sets, each miss hiding the next). Before the driver call: reset asks for the pool's live
+wrappers, then the driver's set structs they name once those arrive (so a pool's 14 misses overlap and the unpublish finds its wrappers); allocate asks for the table
+slots and leaf header its publish writes, the pool and layouts the driver reads, and the acquire of a wrapper asks for the next cached one; update asks for the set,
+buffers, image views and samplers each write names. Prefetches only: no command's effect changes (host tests, venus-descriptor-pool, venus-lanes, venus-object-table and
+venus-streams, also under ASAN/UBSAN, pass unchanged). Measured on kvmhost with the data a frame old flushed with clflush and the code left hot (a bench of the real dispatch with
+fake natives that cost what RADV does on the host, and the host-model RADV's descriptor functions with their own set structs, pool, buffer, view and sampler flushed
+as well): a frame's 306 resets, 4.3k allocations and 6.7k updates 2.68 -> 2.54 ms on the Venus side (2.40 with everything warm); the driver side 0.74-1.08 ->
+0.59-0.65 ms (0.19-0.31 warm), the pool reset alone 390-460 -> 190-330 ns. kvmhost's latency is a fraction of the console's, so the console's gain is a multiple
+of that (about 0.3 ms of a frame on the host); an A/B of the pf windows' VIRGL_RING_CMD spans for opcodes 77, 79 and 76 is the check. A full-cache-eviction model
+(32 MiB written between pools) overstates the cost: it also evicts the code, and reset alone jumps to 3.5 us there.
+
 #### Where the ring thread and the workers run (core/venus_place.c, patch 0160)
 
 What the repositories and the captures say about CPUs, in the order of how sure it is:

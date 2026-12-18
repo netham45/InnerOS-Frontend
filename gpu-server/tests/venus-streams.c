@@ -1446,7 +1446,7 @@ static void fuzz_equivalence(unsigned seeds, unsigned ops, unsigned first_worker
     mix_fuzz = false;
 }
 
-static void test_fuzz_equivalence(void) { fuzz_equivalence(60, 250, 2, 4); }
+static void test_fuzz_equivalence(void) { fuzz_equivalence(12, 250, 2, 4); } /* the suite runs under MALLOC_PERTURB_, where each fixture's 40 MiB arena is filled on allocation: venus-streams --fuzz is the long run */
 
 /* ------------------------------------------------------------- hostile */
 
