@@ -1,0 +1,211 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: sparse zero block is GPU read-write, scrubbed back to zero
+
+A store to a non-resident page of an emulated-residency sparse buffer (every
+vkd3d-proton reserved buffer, patch 0074) hit the shared zero block, which was
+mapped GPU-read-only. The console answers that with a GCVM protection fault
+("Read Only page access", CID 8 TCP, status 0x1c1041, no retry) and then halts
+every wave of the VMID. Borderlands 4, collect-pf95b, 1584969 ms: fault at
+0x100f5e0000, offset 0xf5e0000 into the live 4 GiB sparse buffer at
+0x1000000000, of which only 176 MiB (0x1000000000..0x100b000000, 11 of 2853
+binds) was ever bound; the GPU stall dump followed at 1587 s, with MEM_VIOL
+waves on a compute shader and every fault register clean. Vulkan and D3D12
+discard such a write.
+
+The block is now mapped GPU read-write. The CPU keeps its view of it and
+ps5_prt_zero_scrub(), called by every submit and doing its work once per
+100 ms, drops the CPU's lines over the block, zeroes the 4 KiB pages that are
+not zero and writes them back, so a later read of a non-resident page returns
+zero again within one interval. The scrub logs "zero block written by the GPU
+pages=N" when it finds a write (the application's own store: the one that was
+a fault), and the prt state line gains zero_scrub=<scrubs>/<dirty>/<pages>pages
+us_max=. A read of a non-resident page within the same interval as another
+page's write can see that write instead of zero.
+
+Host test: deps/mesa/tests/radv-prt-zero.c (the scrub against a model of the
+block: exact page counts, write-back only when something was zeroed, one
+caller per interval under racing threads) and radv-prt-zero.py (source rules).
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "radv_ps5_platform.h"
+ #include "radv_ps5_direct_ranges.h"
++#include "radv_ps5_prt_zero.h"
+ 
+ #if defined(__PROSPERO__)
+ #include "ps5_sce.h"
+@@ -471,13 +472,18 @@
+  * control bit is safe to mask. Instead, the unbound pages of such a buffer
+  * (RADEON_FLAG_EMULATE_SPARSE_RESIDENCY: sparse residency with storage,
+  * uniform or device-address usage) map one shared zeroed 2-MiB block,
+- * GPU-read-only, rather than null PRT PTEs: SMEM and VMEM reads of them
+- * return zero; a GPU write to an unbound page faults once (no retry) instead
+- * of being discarded. */
+-#define PRT_ZERO_BYTES UINT64_C(0x200000)
+-#define PRT_ZERO_PROTECTION (0x01 | PS5_KERNEL_PROT_GPU_READ)
++ * GPU read-write, rather than null PRT PTEs: SMEM and VMEM reads of them
++ * return zero. A GPU write to an unbound page lands in the block and is
++ * scrubbed back to zero (radv_ps5_prt_zero.h): a read-only block answered it
++ * with a GCVM protection fault that stops the GPU for good (Borderlands 4,
++ * 1585 s), where Vulkan discards the write. */
++#define PRT_ZERO_BYTES RADV_PS5_PRT_ZERO_BYTES
++#define PRT_ZERO_PROTECTION (0x01 | PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE)
+ #define PRT_ZERO_DIRECT_TYPE 12
+ static int64_t prt_zero_physical = -1;
++/* The CPU's view of the block, kept for the scrub; NULL until the block exists. */
++static void *prt_zero_cpu;
++static atomic_uint_fast64_t zero_scrub_last_ns, zero_scrub_n, zero_scrub_dirty_n, zero_scrub_dirty_pages, zero_scrub_us_max;
+ 
+ static bool
+ prt_zero_block_locked(void)
+@@ -495,11 +501,34 @@
+    }
+    memset(cpu, 0, PRT_ZERO_BYTES);
+    radv_ps5_cpu_flush(cpu, PRT_ZERO_BYTES);
+-   sceKernelMunmap(cpu, PRT_ZERO_BYTES);
++   __atomic_store_n(&prt_zero_cpu, cpu, __ATOMIC_RELEASE);
+    prt_zero_physical = physical;
+    return true;
+ }
+ 
++/* Puts the zeros back after GPU writes to non-resident pages. Every submit calls it; one in 100 ms does the work. No lock: the block is
++ * only ever zero or a write the GPU made, and a page zeroed twice is zero. */
++void
++ps5_prt_zero_scrub(void)
++{
++   void *const block = __atomic_load_n(&prt_zero_cpu, __ATOMIC_ACQUIRE);
++   if (!block || !radv_ps5_prt_zero_scrub_due(ps5m_now_ns(), &zero_scrub_last_ns, RADV_PS5_PRT_ZERO_INTERVAL_NS))
++      return;
++   const uint64_t t0 = ps5m_now_ns();
++   const uint64_t dirty = radv_ps5_prt_zero_scrub(block, PRT_ZERO_BYTES, radv_ps5_cpu_flush);
++   const uint64_t us = (ps5m_now_ns() - t0) / 1000;
++   atomic_fetch_add_explicit(&zero_scrub_n, 1, memory_order_relaxed);
++   uint_fast64_t max = atomic_load_explicit(&zero_scrub_us_max, memory_order_relaxed);
++   while (us > max && !atomic_compare_exchange_weak_explicit(&zero_scrub_us_max, &max, us, memory_order_relaxed, memory_order_relaxed))
++      ;
++   if (dirty) {
++      atomic_fetch_add_explicit(&zero_scrub_dirty_n, 1, memory_order_relaxed);
++      atomic_fetch_add_explicit(&zero_scrub_dirty_pages, dirty, memory_order_relaxed);
++      /* The GPU wrote to a page nothing was bound to: the application's own write, the one that was a protection fault. */
++      prt_log("zero block written by the GPU pages=%" PRIu64 " scrub_us=%" PRIu64, dirty, us);
++   }
++}
++
+ bool
+ ps5_prt_bind_zero(void *address, uint64_t len)
+ {
+@@ -548,7 +577,8 @@
+    snprintf(out, size,
+             "prt aperture_mib=%" PRIu64 " sparse_mib=%" PRIu64 " bound_mib=%" PRIu64 " bind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64
+             " unbind=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64 " infl=%d infl_op=%s infl_age_ms=%" PRIu64 " waiters=%d"
+-            " zero_n=%" PRIuFAST64 " zero_us_max=%" PRIuFAST64 " zero_us_sum=%" PRIuFAST64 " init_us=%" PRIuFAST64,
++            " zero_n=%" PRIuFAST64 " zero_us_max=%" PRIuFAST64 " zero_us_sum=%" PRIuFAST64 " init_us=%" PRIuFAST64
++            " zero_scrub=%" PRIuFAST64 "/%" PRIuFAST64 "/%" PRIuFAST64 "pages us_max=%" PRIuFAST64,
+             (uint64_t)atomic_load_explicit(&aperture_bytes, memory_order_relaxed) >> 20,
+             (uint64_t)atomic_load_explicit(&sparse_bytes, memory_order_relaxed) >> 20,
+             (uint64_t)atomic_load_explicit(&bound_bytes, memory_order_relaxed) >> 20,
+@@ -556,7 +586,9 @@
+             atomic_load(&unbind_attempts), atomic_load(&unbind_success), atomic_load(&unbind_failure),
+             op != 0, ops[op >= 0 && op <= 4 ? op : 0], op && now > since ? (now - since) / UINT64_C(1000000) : 0,
+             atomic_load_explicit(&waiters, memory_order_relaxed),
+-            atomic_load(&zero_n), atomic_load(&zero_us_max), atomic_load(&zero_us_sum), atomic_load(&init_us));
++            atomic_load(&zero_n), atomic_load(&zero_us_max), atomic_load(&zero_us_sum), atomic_load(&init_us),
++            atomic_load(&zero_scrub_n), atomic_load(&zero_scrub_dirty_n), atomic_load(&zero_scrub_dirty_pages),
++            atomic_load(&zero_scrub_us_max));
+    return 1;
+ }
+ #endif
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+@@ -169,8 +169,10 @@
+ void ps5_prt_record_bind_wait(uint64_t elapsed_ns);
+ bool ps5_prt_unmap_to_prt(void *va, uint64_t len);
+ bool ps5_prt_release(void *va, uint64_t len);
+-/* Maps every page of a sparse range to the shared zeroed block, GPU-read-only. */
++/* Maps every page of a sparse range to the shared zeroed block, GPU read-write (a write to a non-resident page is discarded by the scrub). */
+ bool ps5_prt_bind_zero(void *va, uint64_t len);
++/* Zeroes what the GPU wrote to that block since the last call; cheap but for one call in 100 ms. Every submit calls it. */
++void ps5_prt_zero_scrub(void);
+ void ps5_prt_dump_recent(void);
+ void ps5_prt_sparse_created(uint64_t bytes);
+ void ps5_prt_sparse_destroyed(uint64_t bytes);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1140,6 +1140,9 @@
+ #endif
+    if (result != VK_SUCCESS)
+       return result;
++#if defined(__PROSPERO__)
++   ps5_prt_zero_scrub();
++#endif
+ 
+ retry:
+    simple_mtx_lock(&queue->submit_lock);
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt_zero.h
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RADV_PS5_PRT_ZERO_H
++#define RADV_PS5_PRT_ZERO_H
++
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++/* The sparse residency zero block (radv_ps5_prt.c, ps5_prt_bind_zero): the one 2 MiB block every unbound page of an emulated-residency
++ * buffer (vkd3d-proton's reserved buffers) is mapped to.
++ *
++ * It is mapped for the GPU to read AND write. Vulkan and D3D12 both discard a write to a non-resident sparse page, and the console answers
++ * a write to a read-only page with a GCVM protection fault ("Read Only page access", CID 8 TCP, status 0x1c1041) that stops the GPU for good:
++ * Borderlands 4 at 1585 s, a store to 0x100f5e0000 in the 4 GiB buffer at 0x1000000000 of which 176 MiB had ever been bound. A writable block
++ * takes the write, and the scrub below puts the zeros back, so a later read of a non-resident page returns zero again within one interval.
++ *
++ * The scrub reads the block through the CPU after dropping the CPU's lines (the GPU is not coherent with them), zeroes the 4 KiB pages that
++ * are not zero, and writes those back. Mapping and cache maintenance are the caller's, so the logic runs on a PC (deps/mesa/tests/radv-prt-zero.c). */
++
++#define RADV_PS5_PRT_ZERO_BYTES UINT64_C(0x200000)
++/* The page the GCVM faults and reports at. */
++#define RADV_PS5_PRT_ZERO_PAGE UINT64_C(0x1000)
++/* Between scrubs: a submit is every ~14 ms; a scrub flushes 2 MiB (about 32 K cache lines) and is not worth that often. */
++#define RADV_PS5_PRT_ZERO_INTERVAL_NS UINT64_C(100000000)
++
++/* True for exactly one of the callers racing at `now_ns`, and only when `interval_ns` has passed since the last one that got true. */
++static inline bool
++radv_ps5_prt_zero_scrub_due(uint64_t now_ns, atomic_uint_fast64_t *last_ns, uint64_t interval_ns)
++{
++   uint_fast64_t last = atomic_load_explicit(last_ns, memory_order_relaxed);
++   if (last && now_ns - last < interval_ns)
++      return false;
++   return atomic_compare_exchange_strong_explicit(last_ns, &last, now_ns, memory_order_relaxed, memory_order_relaxed);
++}
++
++/* Zeroes every non-zero 4 KiB page of [block, block + bytes). `flush` writes back and drops the CPU's lines over a range (radv_ps5_cpu_flush).
++ * Returns the number of pages that were not zero: the pages the GPU wrote since the last scrub. */
++static inline uint64_t
++radv_ps5_prt_zero_scrub(void *block, uint64_t bytes, void (*flush)(const void *, size_t))
++{
++   uint64_t dirty = 0;
++   flush(block, bytes);
++   for (uint64_t offset = 0; offset < bytes; offset += RADV_PS5_PRT_ZERO_PAGE) {
++      uint8_t *const page = (uint8_t *)block + offset;
++      uint64_t any = 0;
++      for (uint64_t i = 0; i < RADV_PS5_PRT_ZERO_PAGE; i += sizeof(uint64_t)) {
++         uint64_t word;
++         memcpy(&word, page + i, sizeof(word));
++         any |= word;
++      }
++      if (any) {
++         memset(page, 0, RADV_PS5_PRT_ZERO_PAGE);
++         dirty++;
++      }
++   }
++   if (dirty)
++      flush(block, bytes);
++   return dirty;
++}
++
++#endif

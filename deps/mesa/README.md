@@ -224,6 +224,18 @@ alias test checks overlapping binds, independent resources and that a later
 submission can signal a GPU wait while a sparse bind awaits completion; it
 does not emulate the console's PRT PTEs.
 
+`0074-ps5-radv-zero-block-smem-sparse-residency.patch` maps the unbound pages of an emulated-residency buffer (vkd3d-proton's reserved
+buffers: storage, uniform or device-address usage) to one shared zeroed 2 MiB block instead of PRT PTEs, because GFX10 SMEM reads of a
+PRT page fail. The block was GPU-read-only, so a store to a non-resident page (which Vulkan and D3D12 discard) was a GCVM "Read Only
+page access" fault that halts the VMID: Borderlands 4, 1584969 ms, `0x100f5e0000` in the 4 GiB buffer at `0x1000000000`, of which
+176 MiB (11 of 2853 binds) had ever been bound; the stall dump followed at 1587 s.
+`0105-ps5-radv-sparse-zero-block-gpu-writable-scrubbed.patch` maps the block GPU read-write; the CPU keeps its view, and every submit calls
+`ps5_prt_zero_scrub()` (`radv_ps5_prt_zero.h`), which once per 100 ms drops the CPU's lines over the block, zeroes the 4 KiB pages that are
+not zero and writes them back. A read of a non-resident page returns zero again within one interval (a read in the same interval as another
+page's write can see that write). The scrub logs `zero block written by the GPU pages=N` when it finds one, and the prt state line gains
+`zero_scrub=<scrubs>/<dirty>/<pages>pages us_max=`; no such line after the patch means the stall had another cause. Host tests:
+`deps/mesa/tests/radv-prt-zero.c` (the scrub against a model of the block) and `radv-prt-zero.py` (source rules).
+
 The PS5 process-queue monitor polls the completion marker without taking the
 submission lock. After one second without progress it reports the oldest
 incomplete sequence, owning device and Venus context (or virgl), per-context
@@ -465,7 +477,7 @@ Genuine hangs are the dumps with `unchanged_ms=1500` (an earlier false one was c
 | Signature | Seen | Covered by |
 |---|---|---|
 | GCVM fault by a scalar read (CID 10 SQC data, `status=0x101431`) a few KiB behind a live buffer in its 2 MiB granule; the waves on that shader carry `TRAPSTS` MEM_VIOL + XNACK_ERROR, then every wave of the VMID is HALTed (not by us) and the CP waits for them | SotTR 682 s (`0x40f2aff000`) and 7064 s (`0x40fa2ff000`); a sparse-using game (device 22) 1956 s (`0x4004500000`); each stall follows the fault within one second | 0094/0095 (dummy backing of freed buffers and of the slack of live ones) |
-| GCVM write fault (CID 8 TCP, `status=0x1c1041`, "Read Only page access") into an unbound page of the sparse aperture (`0x100f5e0000`, `sparse=1`) | a sparse-using game (device 7) 1584 s | the sparse/PRT work (not these patches) |
+| GCVM write fault (CID 8 TCP, `status=0x1c1041`, "Read Only page access") into an unbound page of the sparse aperture (`0x100f5e0000`, `sparse=1`): a store to a non-resident tile of a vkd3d reserved buffer hit the GPU-read-only zero block (176 MiB of the 4 GiB buffer ever bound) | Borderlands 4 (device 7) 1584 s, stall dump 1587 s | 0105 (the block is GPU read-write and scrubbed to zero) |
 | ME blocked on `GFX_CNTX_NOT_AVAIL_TO_ME` (`CP_STALLED_STAT2` 0x10802) with GE busy and no waves or a few PS waves, SPI/SX/SC/PA/DB/CB busy, no fault, TA/TCP/RMI idle | Warframe 1492 s, SotTR 2965 s | 0101 and 0102 (Navi10 NGG/GE hang workarounds); [INFERENCE] until a console run |
 | ME waiting on `ME_WAITING_ON_PARTIAL_FLUSH` with hundreds of live compute waves running normally (at 847 s the HP3D pixel waves of VMID 3 starve behind them) | sparse-using games (devices 7 and 9) 484 s, 492 s, 847 s | [INFERENCE] 0100 (unzeroed VRAM); compute, not a graphics-pipe hang |
 
