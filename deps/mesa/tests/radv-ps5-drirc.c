@@ -1,5 +1,5 @@
-/* Patch 0100 host test: the engine matches of 00-radv-defaults.conf that set vk_zero_vram, which the console build (-Dxmlconfig=disabled) applies in
- * code, and the patch's wiring: radv_init_dri_options() applies them under RADV_PS5, the descriptor pool is always created zeroed on the console.
+/* Patch 0100/0102 host test: the engine matches of 00-radv-defaults.conf that set vk_zero_vram, which radv_init_dri_options() repeats as a guard (Mesa
+ * 26.2's static driconf already applies them), and the wiring: the guard under RADV_PS5, the startup line saying what the table set, and the descriptor pool always created zeroed on the console.
  * Run the full ordered Mesa prepare first, then from the frontend root, on kvmhost:
  *    cc -O1 -Wall -Werror -I build/mesa/sources/mesa-26.2.0/src/amd/vulkan/winsys/ps5 \
  *       -DMESA_SRC=\"build/mesa/sources/mesa-26.2.0\" deps/mesa/tests/radv-ps5-drirc.c -o /tmp/radv-ps5-drirc && /tmp/radv-ps5-drirc */
@@ -64,7 +64,10 @@ main(void)
    CHECK(strstr(init, "#ifdef RADV_PS5"));
    CHECK(strstr(init, "radv_ps5_engine_zero_vram(instance->vk.app_info.engine_name)"));
    CHECK(strstr(init, "drirc->debug.zero_vram = true;"));
-   CHECK(strstr(init, "radv/ps5: drirc engine=%s app=%s zero_vram=%d"));
+   CHECK(strstr(init, "radv/ps5: drirc engine=%s app=%s zero_vram=%d driconf=%d"));
+   /* The driconf value is read before the guard can change it. */
+   CHECK(strstr(init, "const bool zero_vram_driconf = drirc->debug.zero_vram;") < strstr(init, "drirc->debug.zero_vram = true;"));
+   CHECK(strstr(init, "(int)zero_vram_driconf"));
    CHECK(strstr(instance, "#include \"winsys/ps5/radv_ps5_drirc.h\""));
    /* After the parse, so the application-level option cannot switch it back off. */
    CHECK(strstr(init, "radv_parse_dri_options") < strstr(init, "radv_ps5_engine_zero_vram"));

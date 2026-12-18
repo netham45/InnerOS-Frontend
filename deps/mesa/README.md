@@ -292,11 +292,20 @@ pairs per dispatch) it prints `stall gap [cs#N ]dispatch mem uK/uK+1 va= off= <6
 winsys memory`). Host test: `deps/mesa/tests/radv-stall-dump.c`.
 
 `0100-ps5-radv-engine-zero-vram-and-zeroed-descriptor-pools.patch` applies in code the engine workarounds that Mesa's
-`00-radv-defaults.conf` carries and the console build loses: it is configured with `-Dxmlconfig=disabled`, so driconf never matches an engine
+`00-radv-defaults.conf` carries (see `0102` below: the premise that the console build loses them was wrong, Mesa 26.2 compiles them in): the build is configured with `-Dxmlconfig=disabled`, and the 0100 text said driconf never matches an engine
 or application block. The conf file sets `vk_zero_vram` for engines `vkd3d`, `^UnrealEngine` and `Quantic Dream Engine` (D3D12 hands out
 zeroed memory and vkd3d-proton leaves that to the driver; amdgpu's kernel zeroes VRAM, the console's direct memory arrives with old contents),
 and `radv_instance.c` now sets it for them (`winsys/ps5/radv_ps5_drirc.h`), logging `radv/ps5: drirc engine= app= zero_vram=` once per
 instance. The descriptor pool's buffer is always created zeroed on the console. Host test: `deps/mesa/tests/radv-ps5-drirc.c`.
+
+`0102-ps5-radv-drirc-static-table-is-live-log-which-set-zero-vram.patch` corrects 0100. Mesa 26.2 builds `driconf_static.h` from the conf files of the
+enabled drivers (`util/driconf_static.py`: `00-mesa-defaults.conf`, `00-radv-defaults.conf`, `00-zink-defaults.conf`, ...) and `xmlconfig.c` parses it
+when xmlconfig is off, so the engine and application-name blocks do apply on the console: the Venus guest passes `VkApplicationInfo` through, vkr copies
+it whole into `vkCreateInstance`, and RADV matches it (engine `vkd3d` -> `vk_zero_vram`, `radv_disable_trunc_coord`, ...; `DXVK`; `mesa zink`;
+`ShadowOfTheTomb` and `SOTTR.exe` by application name). What the table cannot match are rules keyed by `executable`, which sees the host process (the
+compositor), never the guest program; none of them names a title run here. The 0100 guard stays, and the startup line now reads
+`radv/ps5: drirc engine= app= zero_vram= driconf=`, `driconf` being what the static table set. Host tests: `deps/mesa/tests/radv-ps5-driconf-static.py`
+(the generated table, with mutants) and `radv-ps5-drirc.c`.
 
 Kernel 10.60, file offset plus `0xffffffff80860000`: the aperture setter at
 `0x9e8cb0` accepts selector 0–3 and rejects VA/size misaligned to 8 KiB at

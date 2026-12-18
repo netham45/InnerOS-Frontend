@@ -1,0 +1,71 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: correct 0100: Mesa 26.2's static driconf is live on the console, so the engine zero-VRAM rule was already applied; the startup line says which set it
+
+0100 said the console build, configured with -Dxmlconfig=disabled, never matches the engine and application blocks of Mesa's drirc files. That is
+wrong for Mesa 26.2: with xmlconfig off, xmlconfig.c's driParseConfigFiles() calls parseStaticConfig(), which walks driconf_static.h, a table
+util/driconf_static.py generates at build time from 00-mesa-defaults.conf and the conf file of every enabled driver (radv, zink, ...), and applies
+it through the same attribute parsers the XML path uses (parseEngineAttr, parseAppAttr, parseOptConfAttr). Generating the table from the 26.2
+sources shows `engine_name_match = "vkd3d"` with its 5 options (vk_zero_vram, radv_disable_aniso_single_level, radv_disable_trunc_coord,
+radv_cooperative_matrix2_nv, radv_device_coherent_memory) and the DXVK, "mesa zink", UnrealEngine and Quantic Dream Engine blocks.
+
+So the engine and application-name workarounds of radv are live on the console: the guest Venus driver passes VkApplicationInfo through (it only
+raises apiVersion), vkr copies it whole into vkCreateInstance, and RADV matches it against the static table. What the table cannot match are rules
+keyed by `executable` (00-mesa-defaults.conf, 00-zink-defaults.conf): they see the host process, the compositor, never the guest program; none of
+them names a title run here (SotTR native is matched by application_name_match "ShadowOfTheTomb", Warframe by the DXVK/vkd3d engines, BL4 by vkd3d).
+
+The 0100 guard stays (it repeats the three zero-VRAM engines, harmless), and the descriptor pool is still always created zeroed. The startup line
+becomes "radv/ps5: drirc engine=<engine> app=<app> zero_vram=<final> driconf=<what the static table set>", so the log shows whether the table
+matched. Because the zero-VRAM rule was probably already in force, the unwritten-VRAM explanation of the BL4 stall's pixel-looking SGPRs loses its
+support: only a run that logs driconf=0 for engine vkd3d would bring it back.
+---
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -206,12 +206,17 @@
+    }
+ 
+ #ifdef RADV_PS5
+-   /* -Dxmlconfig=disabled: the engine blocks of 00-radv-defaults.conf never matched (radv_ps5_drirc.h). */
++   /* Mesa 26.2 compiles the drirc files of the enabled drivers into the binary (util/driconf_static.py -> driconf_static.h) and parses that table when
++    * xmlconfig is off, so the engine and application-name blocks of 00-radv-defaults.conf do apply here, through the VkApplicationInfo the Venus
++    * guest forwards and vkr hands to vkCreateInstance unchanged. Rules keyed by `executable` see the host process (the compositor), never the
++    * title. The guard below repeats the zero-VRAM engines (radv_ps5_drirc.h) in case the static table does not match; the line says which
++    * of the two set it. */
++   const bool zero_vram_driconf = drirc->debug.zero_vram;
+    if (radv_ps5_engine_zero_vram(instance->vk.app_info.engine_name))
+       drirc->debug.zero_vram = true;
+-   fprintf(stderr, "radv/ps5: drirc engine=%s app=%s zero_vram=%d\n",
++   fprintf(stderr, "radv/ps5: drirc engine=%s app=%s zero_vram=%d driconf=%d\n",
+            instance->vk.app_info.engine_name ? instance->vk.app_info.engine_name : "(none)",
+-           instance->vk.app_info.app_name ? instance->vk.app_info.app_name : "(none)", (int)drirc->debug.zero_vram);
++           instance->vk.app_info.app_name ? instance->vk.app_info.app_name : "(none)", (int)drirc->debug.zero_vram, (int)zero_vram_driconf);
+ #endif
+ }
+ 
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_drirc.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_drirc.h
+@@ -5,18 +5,15 @@
+ #include <stdbool.h>
+ #include <string.h>
+ 
+-/* The engine workarounds of Mesa's 00-radv-defaults.conf that the console build lost.
++/* The engines of Mesa's 00-radv-defaults.conf that set vk_zero_vram: "vkd3d", "^UnrealEngine" and "Quantic Dream Engine".
+  *
+- * Mesa applies them through driconf (an <engine engine_name_match=...> block of the system's drirc), and the console build is configured with
+- * -Dxmlconfig=disabled: radv_parse_dri_options() then keeps the compiled-in defaults and no engine or application block is ever matched. The
+- * vkd3d block sets vk_zero_vram, because D3D12 hands out zeroed memory (heaps, committed resources, descriptor heaps) and vkd3d-proton leaves
+- * that to the driver; amdgpu's kernel gives every VRAM buffer zeroed pages, the console's direct memory arrives with whatever the pool held
+- * (radv_ps5_bo.c). The same file sets vk_zero_vram for "^UnrealEngine" (UE4/5 Vulkan RHI) and "Quantic Dream Engine".
++ * D3D12 hands out zeroed memory and vkd3d-proton leaves that to the driver (Venus does not expose VK_EXT_zero_initialize_device_memory, so the
++ * title cannot ask); amdgpu's kernel gives every VRAM buffer zeroed pages, the console's direct memory arrives with whatever the pool held
++ * (radv_ps5_bo.c). Mesa 26.2's static driconf (driconf_static.h, built from the conf files when xmlconfig is off) already carries these rules
++ * and radv_init_dri_options() reads them; this function is the guard that repeats them, and radv_init_dri_options() logs whether the table or the
++ * guard set the option.
+  *
+- * Borderlands 4 (UE5 on vkd3d-proton) stalls with the stalled dispatch reading RGBA8-looking dwords through a user-data pointer into a VRAM buffer
+- * that no CPU or GPU write of the title explains (collect-pf95b 1587 s: s4..s15 of every wave = 0xff5e4935 0xff231e20 ...).
+- *
+- * The engine_name_match values are regular expressions searched unanchored (xmlconfig.c); "^" anchors. These three are the ones with vk_zero_vram. */
++ * The engine_name_match values are regular expressions searched unanchored (xmlconfig.c); "^" anchors. */
+ static inline bool
+ radv_ps5_engine_zero_vram(const char *engine_name)
+ {
