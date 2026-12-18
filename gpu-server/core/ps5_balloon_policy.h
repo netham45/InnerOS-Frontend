@@ -149,4 +149,44 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
     return false;
 }
 
+/* One poll of the policy thread, over the things it reads and sets, so the retry behaviour is host-tested: the core's QUERY fails until the guest has booted (no
+ * balloon device yet, or no BIND yet) and the poll just returns; it never gives up, the next tick asks again.  `*last_rc` is the last QUERY result the caller
+ * reported; `note` is called with the QUERY result when it changes and with each TARGET it sets. */
+struct ps5_balloon_io {
+    void *ctx;
+    int (*query)(void *ctx, uint64_t *target_pages, uint64_t *actual_pages);               /* the core's QUERY: 0 or an error */
+    int (*set_target)(void *ctx, uint64_t want_pages, uint64_t *kept_pages);               /* the core's TARGET */
+    uint64_t (*free_bytes)(void *ctx, bool *exact);                                        /* the direct pool's free bytes; exact=false: a lower bound */
+    uint64_t (*lent_bytes)(void *ctx);
+    uint64_t (*starved_bytes)(void *ctx);                                                  /* read and cleared */
+    unsigned (*contexts)(void *ctx);
+    uint64_t (*now_ms)(void *ctx);
+    void (*note)(void *ctx, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in);
+};
+
+static inline void
+ps5_balloon_policy_poll(struct ps5_balloon_policy *p, const struct ps5_balloon_io *io, int *last_rc)
+{
+    struct ps5_balloon_policy_in in = {0};
+    bool exact = false;
+    in.direct_free_bytes = io->free_bytes(io->ctx, &exact);
+    in.free_exact = exact;
+    const int qrc = io->query(io->ctx, &in.target_pages, &in.actual_pages);
+    if (qrc != *last_rc) {
+        io->note(io->ctx, "query", qrc, in.target_pages, in.actual_pages, &in);
+        *last_rc = qrc;
+    }
+    if (qrc != 0)
+        return;                          /* no balloon yet: ask again next tick */
+    in.now_ms = io->now_ms(io->ctx);
+    in.lent_bytes = io->lent_bytes(io->ctx);
+    in.starved_bytes = io->starved_bytes(io->ctx);
+    in.contexts = io->contexts(io->ctx);
+    uint64_t want = 0, kept = 0;
+    if (ps5_balloon_policy_step(p, &in, &want)) {
+        const int rc = io->set_target(io->ctx, want, &kept);
+        io->note(io->ctx, "target", rc, want, kept, &in);
+    }
+}
+
 #endif

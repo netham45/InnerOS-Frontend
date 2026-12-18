@@ -1184,49 +1184,81 @@ static void gpud_start_cleanup_pause(void)
  * One thread, one job: from the direct pool's free bytes, the live Venus contexts and the allocations the balloon could not serve, decide how big the guest's
  * balloon should be and TARGET it.  Buffer allocations never wait for the guest (RADV falls through to the flexible spill when no group is ready); the core's
  * worker is the other thread: it lowers the target under guest pressure.  The loop ends in ps5wl_gpud_stop, before the contexts drain. */
+static int balloon_io_query(void *ctx, uint64_t *target, uint64_t *actual)
+{
+    (void)ctx;
+    struct ps5_balloon_ctl query = {.size = sizeof(query), .cmd = PS5_BALLOON_QUERY};
+    const int rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &query);
+    *target = query.target_pages;
+    *actual = query.actual_pages;
+    return rc;
+}
+
+static int balloon_io_set_target(void *ctx, uint64_t want, uint64_t *kept)
+{
+    (void)ctx;
+    struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
+    const int rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
+    *kept = target.target_pages;
+    return rc;
+}
+
+/* The core's QUERY does not depend on the free-memory walk, and the walk may give up (a pool in more than its 64 pieces): its total is then a lower bound, which
+ * the policy reads as a tight pool, not as "no data". */
+static uint64_t balloon_io_free(void *ctx, bool *exact)
+{
+    (void)ctx;
+    int complete = 0;
+    const uint64_t bytes = direct_free_total(&complete);
+    *exact = complete != 0;
+    return bytes;
+}
+
+static uint64_t balloon_io_lent(void *ctx) { (void)ctx; return balloon_lent_bytes(); }
+static uint64_t balloon_io_starved(void *ctx) { (void)ctx; return balloon_take_starved(); }
+
+static unsigned balloon_io_contexts(void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&registry_lock);
+    const unsigned contexts = context_count;
+    pthread_mutex_unlock(&registry_lock);
+    return contexts;
+}
+
+static uint64_t balloon_io_now(void *ctx)
+{
+    (void)ctx;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void balloon_io_note(void *ctx, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in)
+{
+    (void)ctx;
+    if (what[0] == 'q')
+        gpud_note("balloon policy: core QUERY rc=%d (target %" PRIu64 " actual %" PRIu64 " pages)%s", rc, in->target_pages, in->actual_pages,
+                  rc ? "; no balloon yet, retrying every tick" : "");
+    else
+        gpud_note("balloon policy: target %" PRIu64 " -> %" PRIu64 " pages (kept %" PRIu64 ", rc=%d) actual=%" PRIu64 " lent=%" PRIu64
+                  " MiB free_direct=%" PRIu64 " MiB%s contexts=%u starved=%" PRIu64 " KiB",
+                  in->target_pages, a, b, rc, in->actual_pages, in->lent_bytes >> 20, in->direct_free_bytes >> 20,
+                  in->free_exact ? "" : "+ (walk truncated)", in->contexts, in->starved_bytes >> 10);
+}
+
 static void *balloon_policy_main(void *unused)
 {
     (void)unused;
+    static const struct ps5_balloon_io io = {
+        .query = balloon_io_query, .set_target = balloon_io_set_target, .free_bytes = balloon_io_free, .lent_bytes = balloon_io_lent,
+        .starved_bytes = balloon_io_starved, .contexts = balloon_io_contexts, .now_ms = balloon_io_now, .note = balloon_io_note,
+    };
     struct ps5_balloon_policy policy = {0};
-    int last_rc = 1;       /* the last QUERY result logged: a failure is logged when it changes, not every tick */
+    int last_rc = 1;       /* a QUERY result is logged when it changes, not every tick; the first one always */
+    /* The thread starts with gpud, before the guest BOOT: QUERY fails until the balloon device exists, and the loop never gives up. */
     while (!atomic_load(&balloon_policy_stop)) {
-        struct ps5_balloon_ctl query = {.size = sizeof(query), .cmd = PS5_BALLOON_QUERY};
-        /* The core's QUERY does not depend on the free-memory walk, and the walk may give up (a pool in more than its 64 pieces): its total is then a lower bound, which
-         * the policy reads as a tight pool, not as "no data".  The first ticks run before the guest boots (no balloon device yet): QUERY fails until it does. */
-        int complete = 0;
-        const uint64_t free_bytes = direct_free_total(&complete);
-        const int qrc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &query);
-        if (qrc != last_rc) {
-            gpud_note("balloon policy: core QUERY rc=%d (target %" PRIu64 " actual %" PRIu64 " pages)%s", qrc, query.target_pages, query.actual_pages,
-                      qrc ? "; no balloon yet, retrying" : "");
-            last_rc = qrc;
-        }
-        if (qrc == 0) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            pthread_mutex_lock(&registry_lock);
-            const unsigned contexts = context_count;
-            pthread_mutex_unlock(&registry_lock);
-            const struct ps5_balloon_policy_in in = {
-                .now_ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000,
-                .direct_free_bytes = free_bytes,
-                .free_exact = complete != 0,
-                .lent_bytes = balloon_lent_bytes(),
-                .target_pages = query.target_pages,
-                .actual_pages = query.actual_pages,
-                .starved_bytes = balloon_take_starved(),
-                .contexts = contexts,
-            };
-            uint64_t want = 0;
-            if (ps5_balloon_policy_step(&policy, &in, &want)) {
-                struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
-                const int rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
-                gpud_note("balloon policy: target %" PRIu64 " -> %" PRIu64 " pages (kept %" PRIu64 ", rc=%d) actual=%" PRIu64 " lent=%" PRIu64
-                          " MiB free_direct=%" PRIu64 " MiB%s contexts=%u starved=%" PRIu64 " KiB",
-                          in.target_pages, want, target.target_pages, rc, in.actual_pages, in.lent_bytes >> 20,
-                          in.direct_free_bytes >> 20, in.free_exact ? "" : "+ (walk truncated)", in.contexts, in.starved_bytes >> 10);
-            }
-        }
+        ps5_balloon_policy_poll(&policy, &io, &last_rc);
         for (int slice = 0; slice < 5 && !atomic_load(&balloon_policy_stop); slice++) {
             const struct timespec pause = {.tv_nsec = 50 * 1000 * 1000};
             nanosleep(&pause, NULL);

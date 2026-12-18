@@ -28,8 +28,64 @@ static bool tick(struct world *w, uint64_t advance_ms)
     return true;
 }
 
+
+/* The poll loop's retry behaviour: the core's QUERY fails (no BIND, no balloon device) until the guest has booted; the poll never gives up. */
+struct fake {
+    int fail_ticks, queries, targets, notes_query, notes_target, query_rc;
+    uint64_t now, target, free_bytes, kept_limit;
+    bool exact;
+};
+static int f_query(void *c, uint64_t *t, uint64_t *a)
+{
+    struct fake *f = c;
+    f->queries++;
+    *t = *a = f->target;
+    return f->fail_ticks-- > 0 ? -6 : 0;
+}
+static int f_set(void *c, uint64_t want, uint64_t *kept)
+{
+    struct fake *f = c;
+    f->targets++;
+    f->target = *kept = want;
+    return 0;
+}
+static uint64_t f_free(void *c, bool *exact) { struct fake *f = c; *exact = f->exact; return f->free_bytes; }
+static uint64_t f_zero(void *c) { (void)c; return 0; }
+static unsigned f_ctx(void *c) { (void)c; return 1; }
+static uint64_t f_now(void *c) { struct fake *f = c; return f->now += 250; }
+static void f_note(void *c, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in)
+{
+    struct fake *f = c;
+    (void)a; (void)b; (void)in;
+    if (what[0] == 'q') { f->notes_query++; f->query_rc = rc; } else f->notes_target++;
+}
+
+static void poll_retries(void)
+{
+    struct fake f = {.fail_ticks = 40, .now = 100000, .free_bytes = 4000 * MIB, .exact = true};
+    struct ps5_balloon_io io = {.ctx = &f, .query = f_query, .set_target = f_set, .free_bytes = f_free, .lent_bytes = f_zero,
+                                .starved_bytes = f_zero, .contexts = f_ctx, .now_ms = f_now, .note = f_note};
+    struct ps5_balloon_policy p = {0};
+    int last = 1;
+
+    for (int i = 0; i < 40; i++)
+        ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.queries == 40 && f.targets == 0);            /* 40 ticks before the balloon exists: asked every tick, nothing set */
+    assert(f.notes_query == 1 && f.query_rc == -6);       /* the failure is reported once, not 40 times */
+    ps5_balloon_policy_poll(&p, &io, &last);              /* the guest booted: the next tick works, no restart needed */
+    assert(f.targets == 1 && f.target == PG(128 * MIB * 17 / 16) && f.query_rc == 0 && f.notes_query == 2);
+    /* a truncated free-memory walk is still acted on */
+    struct fake g = {.now = 100000, .free_bytes = 4000 * MIB, .exact = false};
+    io.ctx = &g;
+    p = (struct ps5_balloon_policy){0};
+    last = 1;
+    ps5_balloon_policy_poll(&p, &io, &last);
+    assert(g.targets == 1 && g.target == PG(512 * MIB * 17 / 16));
+}
+
 int main(void)
 {
+    poll_retries();
     struct world w = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true}};
 
     /* No context, nothing held: the balloon stays out of the way. */
