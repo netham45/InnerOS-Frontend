@@ -303,6 +303,13 @@ the first dispatch already had, labelled `stall gap cs#N dispatch ...`. Behind e
 pairs per dispatch) it prints `stall gap [cs#N ]dispatch mem uK/uK+1 va= off= <64 bytes hex>`: 256 bytes as the CPU reads them (or `not in
 winsys memory`). Host test: `deps/mesa/tests/radv-stall-dump.c`.
 
+The shaders a stuck wave runs are not the shaders the stall dump shows (collect-pf95b BL4, 1901 s: 21 compute waves at PCs 0x2f1098914 .. 0x2f10e5720, the dump's
+gap shaders at 0x2f1db....). The compositor (`compositor/src/session_ps5.c` `core_gpuhang_pc_code`, `gpuhang_pc.h`) therefore watches the core's capture lines
+(`ps5: gpuhang regs n=` starts a capture, `ps5: gpuhang wave ... pc=0x` is one wave) and, for each PC not covered by an earlier window of the same capture (at most
+eight), copies 0x400 bytes (256-byte blocks, starting 0x100 below the PC's block; unmapped blocks are skipped or end the copy) out of the RADV arena it is mapped
+in and logs `pf core gc pc=0x<pc> window=0x<base>+0x<len> hang=<n> dwords= lines= of 88 dwords each`, then `pf core gc pc +<dword> <hex>...` lines, for offline
+disassembly (gfx1030). Host tests: `compositor/tests/gpuhang-pc.c`, `gpuhang-pc-sink.py`.
+
 `0100-ps5-radv-engine-zero-vram-and-zeroed-descriptor-pools.patch` applies in code the engine workarounds that Mesa's
 `00-radv-defaults.conf` carries (see `0102` below: the premise that the console build loses them was wrong, Mesa 26.2 compiles them in): the build is configured with `-Dxmlconfig=disabled`, and the 0100 text said driconf never matches an engine
 or application block. The conf file sets `vk_zero_vram` for engines `vkd3d`, `^UnrealEngine` and `Quantic Dream Engine` (D3D12 hands out

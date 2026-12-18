@@ -324,6 +324,10 @@ if not meson.is_cross_build()
   test('guest-sampler', find_program('sh'), args: [files('tests/guest-sampler.sh')], timeout: 120)
   keyroute_test = executable('keyroute-test', ['tests/keyroute.c', 'src/keyroute.c'], dependencies: [xkbcommon])
   test('keyroute', keyroute_test)
+  # the wave PCs of a GPU hang capture and the code windows the compositor logs for them
+  gpuhang_pc_test = executable('gpuhang-pc-test', 'tests/gpuhang-pc.c', include_directories: include_directories('src'))
+  test('gpuhang-pc', gpuhang_pc_test)
+  test('gpuhang-pc-sink', find_program('python3'), args: [files('tests/gpuhang-pc-sink.py')], timeout: 120)
   guest_clock_test = executable('guest-clock-test',
     ['tests/guest_clock.c', 'src/backend/ps5/guest_clock.c'])
   test('guest-clock', guest_clock_test)

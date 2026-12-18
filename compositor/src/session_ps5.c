@@ -91,6 +91,7 @@ int32_t sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_
 #if PS5WL_PF
 #include "ps5log.h"
 #endif
+#include "gpuhang_pc.h"
 
 #define CORE_ARG_MAGIC 0x3145524f434c4b4cULL    /* "LKLCORE1" */
 #define STAGE_CONTROL 5u
@@ -200,11 +201,78 @@ static uint64_t guest_text_now_ms(void) {
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
+#if PS5WL_PF
+/* The code around the PC of every live wave of a GPU hang capture (src/gpuhang_pc.h): the capture's `ps5: gpuhang wave ... pc=0x...` lines pass through here, the shaders are mapped at their
+ * GPU address in this process, and nothing else says which shader a stuck wave runs.  A pipe copies the bytes (an unmapped page is an EFAULT, not a crash).  One window of 0x400 bytes per
+ * distinct 256-byte block, at most eight a capture, logged raw: `pf core gc pc=0x<pc> window=0x<base>+0x400 hang=<n> dwords=<n> lines=<n> of 88 dwords each`, then `pf core gc pc +<dword> <hex>...`. */
+static pthread_mutex_t gh_pc_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct gh_pc_plan gh_pc_plan;
+static int gh_pc_pipe[2] = {-1, -1};
+#define GH_PC_LINE_DWORDS 88u
+static void core_gpuhang_pc_code(const char *text) {
+	unsigned hang = 0;
+	uint64_t pc = 0, base = 0;
+	if (strncmp(text, "ps5: gpuhang ", 13) != 0)
+		return;
+	pthread_mutex_lock(&gh_pc_lock);
+	if (gh_pc_hang_line(text, &hang)) {
+		gh_pc_reset(&gh_pc_plan, hang);
+	} else if (gh_pc_wave_line(text, &pc) && gh_pc_window(&gh_pc_plan, pc, &base)) {
+		static uint32_t dwords[GH_PC_WINDOW_BYTES / 4];
+		size_t got = 0, len;
+		if (gh_pc_pipe[0] < 0 && pipe(gh_pc_pipe) != 0)
+			gh_pc_pipe[0] = gh_pc_pipe[1] = -1;
+		/* 256-byte blocks never straddle a page: the readable ones are kept, the unreadable ones before the first readable one (the PC is near the start of its arena) are skipped,
+		 * and the copy ends at the first unreadable one after it (near the end). */
+		const uint64_t window = base;
+		for (uint64_t b = window; gh_pc_pipe[0] >= 0 && b < window + GH_PC_WINDOW_BYTES; b += 0x100) {
+			const ssize_t w = write(gh_pc_pipe[1], (const void *)(uintptr_t)b, 0x100);
+			size_t block = 0;
+			while (w > 0 && block < (size_t)w) {
+				const ssize_t r = read(gh_pc_pipe[0], (char *)dwords + got + block, (size_t)w - block);
+				if (r <= 0)
+					break;
+				block += (size_t)r;
+			}
+			if (block != 0x100) {
+				if (got == 0)
+					continue;
+				break;
+			}
+			if (got == 0)
+				base = b;
+			got += block;
+		}
+		len = got;
+		const unsigned count = (unsigned)(got / 4);
+		if (count == 0) {
+			ps5log("pf core gc pc=0x%llx window=0x%llx+0x%x hang=%u: the code could not be read", (unsigned long long)pc, (unsigned long long)base, (unsigned)len, gh_pc_plan.hang);
+		} else {
+			ps5log("pf core gc pc=0x%llx window=0x%llx+0x%x hang=%u dwords=%u lines=%u of %u dwords each", (unsigned long long)pc, (unsigned long long)base, (unsigned)len, gh_pc_plan.hang,
+				count, (count + GH_PC_LINE_DWORDS - 1) / GH_PC_LINE_DWORDS, GH_PC_LINE_DWORDS);
+			for (unsigned i = 0; i < count; i += GH_PC_LINE_DWORDS) {
+				char out[GH_PC_LINE_DWORDS * 9 + 1];
+				size_t n = 0;
+				for (unsigned j = i; j < count && j < i + GH_PC_LINE_DWORDS; j++)
+					n += (size_t)snprintf(out + n, sizeof(out) - n, "%08x ", dwords[j]);
+				ps5log("pf core gc pc +%u %s", i, out);
+			}
+		}
+	}
+	pthread_mutex_unlock(&gh_pc_lock);
+}
+#else
+static void core_gpuhang_pc_code(const char *text) {
+	(void)text;
+}
+#endif
 static void guest_text_sink(const char *source, const char *text) {
 	if (source[6] == 'c')
 		wlr_log(WLR_INFO, "guest-console: %s", text);
 	else
 		wlr_log(WLR_INFO, "guest-process: %s", text);
+	if (source[6] == 'c')
+		core_gpuhang_pc_code(text);
 	deep_text_line(text);
 }
 static void guest_text_init(void) {
