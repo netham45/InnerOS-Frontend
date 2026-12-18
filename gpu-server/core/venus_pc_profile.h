@@ -4,10 +4,12 @@
 #include <stdlib.h>
 #include <ucontext.h>
 
+#include "ps5_sampler_signal.h"
+
 #if defined(PS5WL_PS5) || (defined(__linux__) && defined(__x86_64__))
-/* SIGUSR1 is compositor HALT, SIGUSR2 is its watchdog, and PS5
- * SIGRTMAX is the LKL bridge kick. Keep this reservation private to gpud. */
-#define VENUS_PC_SIGNAL_OFFSET 8
+/* The signal number is ps5_sampler_signal.h's, which the Mesa winsys shares to shield the console calls that sleep in the kernel.  The handler calls nothing of libc, so
+ * errno is never touched; the handler is installed with SA_RESTART (venus_pc_start). */
+#define VENUS_PC_SIGNAL_OFFSET PS5_SAMPLER_SIGNAL_OFFSET
 /* Every ring registers (the compile rings are the 16 KiB ones), not only the main one. */
 #define VENUS_PC_TARGETS 96
 #define VENUS_PC_BINS 2048

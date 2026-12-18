@@ -243,6 +243,9 @@ if not meson.is_cross_build()
     test('venus-pc-profile', executable('venus-pc-profile-test', 'tests/venus-pc-profile.c',
       dependencies: [threads, meson.get_compiler('c').find_library('dl')],
       include_directories: inc, override_options: ['b_ndebug=false']))
+    test('venus-pc-eintr', executable('venus-pc-eintr-test', 'tests/venus-pc-eintr.c',
+      dependencies: [threads, meson.get_compiler('c').find_library('dl')],
+      include_directories: inc, override_options: ['b_ndebug=false']), timeout: 30)
   endif
   executable('pending-client', 'tests/pending-client.c', include_directories: inc, dependencies: deps)
   if host_machine.system() == 'linux'

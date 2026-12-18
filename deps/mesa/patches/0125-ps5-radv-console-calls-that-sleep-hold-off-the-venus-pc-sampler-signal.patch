@@ -1,0 +1,83 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: the console calls that sleep in the kernel run with the Venus PC sampler's signal held off, and a sleep takes its whole time
+
+The Venus PC sampler (gpu-server/core/venus_pc_profile.h, always on) interrupts a ring thread inside a batch with SIGRTMIN+8.  A signal that arrives while the thread
+sleeps in a call that is not restarted ends it early with EINTR.  The winsys' calls into the console driver that may sleep were written for a quiet process:
+sceAgcSuspendPoint sleeps until the GPU reaches the suspend point (and holds the process's one suspend-point flag meanwhile), sceAgcDriverSubmitDcb waits for ring space.
+They (and the two short AGC setters) now run through RADV_PS5_SHIELDED: the signal is blocked around the call (ps5_sampler_signal.h, shared with gpud: one signal number,
+copied into the winsys by deps/mesa/build.py) and unblocked after it if the thread did not already have it blocked; a signal sent meanwhile stays pending and is taken
+when the call returns.  radv_ps5_sleep_us, the poll loops' sleep, now sleeps out the remainder after EINTR (ps5_sleep_full) instead of returning early and spinning faster.
+The other blocking calls of the winsys already tolerate EINTR (the sync-file wait loops it, libthr's mutexes and condition variables return spuriously, the memory calls
+are VM operations the kernel does not interrupt).  Console only, untested on the console.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c
+@@ -9,6 +9,7 @@
+ #include "radv_ps5_winsys.h"
+ #endif
+ #include "ps5_balloon_heap.h"
++#include "ps5_sampler_signal.h"
+ #include "radv_ps5_pf.h"
+ #if defined(__PROSPERO__) && PS5WL_PF
+ #include <dlfcn.h>
+@@ -243,6 +244,17 @@
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+ }
+ 
++/* A console call that may sleep in the kernel runs with the Venus PC sampler's signal held off (ps5_sampler_signal.h): it must not see an EINTR the
++ * driver was never written for.  A sample requested meanwhile is taken when the call returns. */
++#define RADV_PS5_SHIELDED(call)                                                                                       \
++   ({                                                                                                                  \
++      struct ps5_sampler_shield shield_;                                                                               \
++      ps5_sampler_shield_enter(&shield_);                                                                              \
++      __typeof__(call) shielded_result_ = (call);                                                                      \
++      ps5_sampler_shield_leave(&shield_);                                                                              \
++      shielded_result_;                                                                                                \
++   })
++
+ void
+ radv_ps5_sleep_us(unsigned microseconds)
+ {
+@@ -250,7 +262,7 @@
+       .tv_sec = microseconds / 1000000u,
+       .tv_nsec = (long)(microseconds % 1000000u) * 1000l,
+    };
+-   nanosleep(&delay, NULL);
++   ps5_sleep_full(&delay);
+ }
+ 
+ void
+@@ -1950,7 +1962,7 @@
+    simple_mtx_lock(&radv_ps5_sp_lock);
+    const uint64_t started = os_time_get_nano();
+    __atomic_store_n(&radv_ps5_sp_since_ns, started, __ATOMIC_RELAXED);
+-   const int32_t result = sceAgcSuspendPoint();
++   const int32_t result = RADV_PS5_SHIELDED(sceAgcSuspendPoint());
+    __atomic_store_n(&radv_ps5_sp_since_ns, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&radv_ps5_sp_last_ns, os_time_get_nano(), __ATOMIC_RELAXED);
+    p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - started);
+@@ -2115,7 +2127,7 @@
+       .words = words,
+       .word_count = count,
+    };
+-   int32_t result = sceAgcDriverSubmitDcb(&description);
++   int32_t result = RADV_PS5_SHIELDED(sceAgcDriverSubmitDcb(&description));
+    const uint64_t submitted = os_time_get_nano();
+    p_atomic_add(&radv_ps5_submit_ns[0], flushed - started);
+    p_atomic_add(&radv_ps5_submit_ns[1], submitted - flushed);
+@@ -2209,13 +2221,13 @@
+ int
+ radv_ps5_set_tess_factor_ring(uint64_t va, uint32_t size)
+ {
+-   return sceAgcDriverSetTFRing((uintptr_t)va, size);
++   return RADV_PS5_SHIELDED(sceAgcDriverSetTFRing((uintptr_t)va, size));
+ }
+ 
+ int
+ radv_ps5_set_hs_offchip_param(uint32_t granularity, uint32_t buffering)
+ {
+-   return sceAgcDriverSetHsOffchipParam(granularity, buffering);
++   return RADV_PS5_SHIELDED(sceAgcDriverSetHsOffchipParam(granularity, buffering));
+ }
+ 
+ static bool

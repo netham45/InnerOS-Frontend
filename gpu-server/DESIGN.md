@@ -1434,6 +1434,14 @@ below, so 1/256 of the main ring's batches take the generic path) and the PC sam
 samples a second over all rings, each a signal to a ring thread inside a batch, reported every 10 s as the 24 hottest (ring thread, command, leaf PC) bins).
 Measured on the Linux host (`tests/venus-pc-overhead.c`, 1 and 12 busy ring threads): the sampled threads' slowdown is 0.35% with all 133 samples/s on one thread
 and within the ±1% run-to-run noise with twelve; not measured on the console. `tools/venus-pc-readout.py LOG --symbols DIR` turns the offsets into functions per command.
+The sampler's signal reaches ring threads inside any blocking call, so every call a ring or compile thread can be in was audited (`ps5_sampler_signal.h` has the rules):
+pthread mutexes and condition variables (libthr return spuriously on a signal), `poll` loops (the sync-file wait retries), pipe/file reads and writes (SA_RESTART; the
+log writers loop on EINTR) and the renderer's own `nanosleep`s (early return only re-checks a condition) tolerate it. `radv_ps5_sleep_us` (the winsys' poll-loop sleep,
+Mesa 0125) now sleeps out the remainder. The console driver calls that may sleep in the kernel and whose EINTR handling is not ours, `sceAgcSuspendPoint` (it sleeps until
+the GPU reaches the suspend point) and `sceAgcDriverSubmitDcb` (ring space) and the two AGC setters, run with the signal blocked (`RADV_PS5_SHIELDED`; a sample requested
+meanwhile stays pending and is taken when the call returns); the direct-memory calls are VM operations that the kernel does not interrupt [INFERENCE: FreeBSD's vm_map lock
+is not signal-interruptible; not checked against the console kernel]. Not audited: the console libraries' own internal waits (no source). `tests/venus-pc-eintr.c` sends the
+signal 125 000 times a second to a ring thread inside each of those calls (5 mutants of the shield, the retry and SA_RESTART fail it).
 Change it at gpud startup with `PS5WL_VENUS_PROFILE='64 1 0'`, or the same
 three values in the PS5 host file `/data/inneros/venus-profile` (either one, even `0`, replaces the default; `0` is the way off): time every
 Nth batch (2–65536; `0` disables), PC sampling (`1` enables), renderer
