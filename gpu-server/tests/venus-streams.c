@@ -2053,7 +2053,7 @@ static void w_push(struct wire *w, unsigned cb)
     for (unsigned i = 0; i < 4; i++) put32(w, i);
 }
 
-static double cmdcost_run(unsigned kind, bool nested_fast)
+static double cmdcost_run(unsigned kind, unsigned nested_fast)
 {
     struct fixture *f = fx_create(0, 0);
     f->dev->proc_table.CmdDraw = nop_draw;
@@ -2115,16 +2115,108 @@ static double cmdcost_run(unsigned kind, bool nested_fast)
 
 static void cmdcost(void)
 {
-    printf("%-20s %12s %12s\n", "nested command", "generic ns", "fast ns");
+    printf("%-20s %12s %12s %12s\n", "nested command", "generic ns", "runs ns", "+prefetch ns");
     for (unsigned k = 0; k < sizeof(cmd_kinds) / sizeof(cmd_kinds[0]); k++) {
-        double best[2] = { 1e9, 1e9 };
-        for (unsigned v = 0; v < 2; v++)
+        double best[3] = { 1e9, 1e9, 1e9 };
+        for (unsigned v = 0; v < 3; v++)
             for (unsigned i = 0; i < 5; i++) {
                 const double x = cmdcost_run(k, v);
                 if (x < best[v]) best[v] = x;
             }
-        printf("%-20s %12.1f %12.1f\n", cmd_kinds[k], best[0], best[1]);
+        printf("%-20s %12.1f %12.1f %12.1f\n", cmd_kinds[k], best[0], best[1], best[2]);
     }
+}
+
+/* The second table: the same kind of commands with objects that are in no cache. A frame names thousands of pipelines, buffers and sets,
+ * each written when the guest created it and untouched since, so the console's driver (and the lookup that finds it) reads cold memory
+ * for every one. Here 300 thousand pipelines and 300 thousand buffers (a Venus object each, and a 256-byte stand-in for the driver's
+ * own object at a random address) and streams of [bind pipeline, bind index buffer, draw indexed] naming a fresh random 170 of each; the
+ * stand-in natives read the lines the driver would (4 of a pipeline, 2 of a buffer). ns per command, generic / runs / runs + prefetch. */
+enum { COLD_N = 300000, COLD_TRIPLES = 170, COLD_STREAMS = 120, ID_COLD = 1000000 };
+static volatile uint64_t cold_sink;
+static VKAPI_ATTR void VKAPI_CALL cold_pipe(VkCommandBuffer c, VkPipelineBindPoint p, VkPipeline pl)
+{
+    (void)c; (void)p;
+    const volatile uint64_t *o = (const volatile uint64_t *)(uintptr_t)pl;
+    cold_sink += o[0] + o[8] + o[16] + o[24];
+}
+static VKAPI_ATTR void VKAPI_CALL cold_index(VkCommandBuffer c, VkBuffer b, VkDeviceSize off, VkIndexType t)
+{
+    (void)c; (void)off; (void)t;
+    const volatile uint64_t *o = (const volatile uint64_t *)(uintptr_t)b;
+    cold_sink += o[0] + o[8];
+}
+
+static double cmdcold_run(unsigned mode, uint64_t (*native)[32], const uint32_t *perm)
+{
+    struct fixture *f = fx_create(0, 0);
+    f->dev->proc_table.CmdDrawIndexed = nop_draw_indexed;
+    f->dev->proc_table.CmdBindPipeline = cold_pipe;
+    f->dev->proc_table.CmdBindIndexBuffer = cold_index;
+    f->dev->proc_table.EndCommandBuffer = nop_end;
+    for (uint32_t i = 0; i < 2 * COLD_N; i++) {
+        struct vkr_object *o = calloc(1, sizeof(*o));
+        assert(o);
+        obj(o, i < COLD_N ? VK_OBJECT_TYPE_PIPELINE : VK_OBJECT_TYPE_BUFFER, ID_COLD + i, (uintptr_t)&native[perm[i]]);
+        vkr_context_add_object(&f->c, o);
+    }
+    f->c.nested_fast = mode;
+    fx_start(f);
+    struct script s = {0};
+    rng_state = 12345;
+    uint64_t total = 0;
+    struct wire *execs = calloc(COLD_STREAMS, sizeof(*execs));
+    assert(execs);
+    for (unsigned r = 0; r < COLD_STREAMS; r++) {
+        struct wire body = {0};
+        for (unsigned i = 0; i < COLD_TRIPLES; i++) {
+            head(&body, VK_COMMAND_TYPE_vkCmdBindPipeline_EXT, 0);
+            put64(&body, ID_CB); put32(&body, VK_PIPELINE_BIND_POINT_GRAPHICS); put64(&body, ID_COLD + rnd() % COLD_N);
+            head(&body, VK_COMMAND_TYPE_vkCmdBindIndexBuffer_EXT, 0);
+            put64(&body, ID_CB); put64(&body, ID_COLD + COLD_N + rnd() % COLD_N); put64(&body, 0); put32(&body, VK_INDEX_TYPE_UINT16);
+            w_draw_indexed(&body, 0, i);
+        }
+        w_end(&body, 0, 0);
+        const size_t off = arena_put(&f->arena, &body), size = body.n;
+        w_exec(&execs[r], 1, &off, &size, false);
+        total += 3 * COLD_TRIPLES + 1;
+        free(body.p);
+    }
+    expect_install(&s);
+    const uint64_t begin = now_ns();
+    for (unsigned r = 0; r < COLD_STREAMS; r++) assert(guest_write(f, execs[r].p, execs[r].n));
+    assert(guest_wait_drained(f, 60000));
+    const double per = (double)(now_ns() - begin) / (double)total;
+    assert(!vkr_context_get_fatal(&f->c));
+    for (unsigned r = 0; r < COLD_STREAMS; r++) free(execs[r].p);
+    free(execs);
+    fx_destroy(f);
+    return per;
+}
+
+static void cmdcold(void)
+{
+    uint64_t (*native)[32] = aligned_alloc(64, (size_t)2 * COLD_N * sizeof(*native));
+    uint32_t *perm = malloc((size_t)2 * COLD_N * sizeof(*perm));
+    assert(native && perm);
+    memset(native, 1, (size_t)2 * COLD_N * sizeof(*native));
+    for (uint32_t i = 0; i < 2 * COLD_N; i++) perm[i] = i;
+    rng_state = 99;
+    for (uint32_t i = 2 * COLD_N - 1; i > 0; i--) {
+        const uint32_t j = rnd() % (i + 1), t = perm[i];
+        perm[i] = perm[j];
+        perm[j] = t;
+    }
+    printf("%-34s %12s %12s %12s\n", "cold objects, per nested command", "generic ns", "runs ns", "+prefetch ns");
+    double best[3] = { 1e9, 1e9, 1e9 };
+    for (unsigned v = 0; v < 3; v++)
+        for (unsigned i = 0; i < 4; i++) {
+            const double x = cmdcold_run(v, native, perm);
+            if (x < best[v]) best[v] = x;
+        }
+    printf("%-34s %12.1f %12.1f %12.1f\n", "pipeline + index buffer + draw", best[0], best[1], best[2]);
+    free(native);
+    free(perm);
 }
 
 /* ----------------------------------------------------- nested fast path parity */
@@ -2287,7 +2379,7 @@ struct nested_result {
     uint32_t head;
 };
 
-static struct nested_result nested_run(bool fast, const uint8_t *bytes, size_t size)
+static struct nested_result nested_run(unsigned fast, const uint8_t *bytes, size_t size)
 {
     struct fixture *f = fx_create(0, 0);
     /* a corrupted command can name any type: every native the fixture and the log below leave out does nothing */
@@ -2350,8 +2442,8 @@ static void test_nested_fast_parity(void)
     for (int kind = 0; kind < 12; kind++) {
         struct wire body = {0};
         nested_script(&body, 99 + kind, 6, kind);
-        struct nested_result on = nested_run(true, body.p, body.n);
-        struct nested_result off = nested_run(false, body.p, body.n);
+        struct nested_result on = nested_run(2, body.p, body.n);
+        struct nested_result off = nested_run(0, body.p, body.n);
         if (on.fatal || off.fatal || on.calln != 12 || off.calln != 12 || memcmp(on.log, off.log, 12 * sizeof(uint64_t))) {
             fprintf(stderr, "nested kind %d: fatal %d/%d calls %u/%u\n", kind, on.fatal, off.fatal, on.calln / 2, off.calln / 2);
             abort();
@@ -2372,8 +2464,16 @@ static void test_nested_fast_parity(void)
             rng_state = (uint64_t)seed * 1000 + variant + 7;
             if (variant == 1) size = rnd() % body.n + 1;
             for (unsigned i = 1; variant >= 2 && i <= variant; i++) bytes[rnd() % body.n] ^= (uint8_t)(1u << (rnd() % 8));
-            struct nested_result on = nested_run(true, bytes, size);
-            struct nested_result off = nested_run(false, bytes, size);
+            struct nested_result on = nested_run(2, bytes, size);
+            struct nested_result off = nested_run(0, bytes, size);
+            /* the run without the prefetch is the same decoder: it must agree too */
+            struct nested_result mid = nested_run(1, bytes, size);
+            if (mid.calln != off.calln || memcmp(mid.log, off.log, mid.calln * sizeof(uint64_t)) || mid.fatal != off.fatal ||
+                mid.head != off.head) {
+                fprintf(stderr, "nested fast path (no prefetch) differs: seed %u variant %u\n", seed, variant);
+                abort();
+            }
+            free(mid.log);
             if (on.calln != off.calln || memcmp(on.log, off.log, on.calln * sizeof(uint64_t)) || on.fatal != off.fatal ||
                 on.head != off.head) {
                 fprintf(stderr, "nested fast path differs: seed %u variant %u: calls %u/%u fatal %d/%d head %u/%u\n", seed,
@@ -2419,8 +2519,8 @@ static void test_nested_fast_ids(void)
             nested_script(&body, 6, 1, fields[i].kind);
             nested_script(&body, 7, 1, 0);
             memcpy(body.p + at + fields[i].at, &bad[b], sizeof(bad[b]));
-            struct nested_result on = nested_run(true, body.p, body.n);
-            struct nested_result off = nested_run(false, body.p, body.n);
+            struct nested_result on = nested_run(2, body.p, body.n);
+            struct nested_result off = nested_run(0, body.p, body.n);
             if (on.calln != off.calln || memcmp(on.log, off.log, on.calln * sizeof(uint64_t)) || on.fatal != off.fatal ||
                 on.head != off.head) {
                 fprintf(stderr, "nested fast path differs on %s = %llu: calls %u/%u fatal %d/%d head %u/%u\n", fields[i].what,
@@ -2450,6 +2550,17 @@ int main(int argc, char **argv)
         cmdcost();
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--cmdcold")) {
+        cmdcold();
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--fuzz")) {
+        const unsigned seeds = argc > 2 ? (unsigned)atoi(argv[2]) : 500;
+        const unsigned ops = argc > 3 ? (unsigned)atoi(argv[3]) : 400;
+        fuzz_equivalence(seeds, ops, 2, 8);
+        printf("venus-streams: %u random walks of %u operations, serial against 2 to 8 workers, agree\n", seeds, ops);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--bench")) {
         bench();
         return 0;
@@ -2462,6 +2573,8 @@ int main(int argc, char **argv)
     puts("venus-streams: scheduler ownership, head hold-back, touch, join, ordered, stop and capacity passed");
     test_replay_equivalence();
     puts("venus-streams: serial and parallel replay of recorded mixes agree on every command and object");
+    test_fuzz_equivalence();
+    puts("venus-streams: random walks over updates, allocations, recordings, resets and submits agree serial against parallel");
     test_hostile();
     test_ring_rules();
     test_descriptor_reset_race();

@@ -149,7 +149,7 @@ void venus_sparse_lost(uint32_t ctx, struct venus_sparse_stats *s,
 uint64_t venus_thread_cpu_ns(void) { return time_ns(CLOCK_THREAD_CPUTIME_ID); }
 
 static unsigned opcode_every;
-static unsigned lane_mode, lane_context, stream_workers, nested_fast_off;
+static unsigned lane_mode, lane_context, stream_workers, nested_fast_mode = 2;
 
 void venus_profile_start(void)
 {
@@ -187,9 +187,9 @@ void venus_profile_start(void)
     /* Like lanes, an execution mode: honoured with profiling off. One worker
      * only moves the work to another thread, so it counts as off. */
     stream_workers = !lane_mode && streams >= 2 && streams <= VENUS_STREAMS_MAX_WORKERS ? streams : 0;
-    nested_fast_off = no_fast == 1;
+    nested_fast_mode = no_fast == 1 ? 0 : no_fast == 2 ? 1 : 2;
     ps5log("gpud venus lanes mode=%u context=%u profiling=%d streams=%u nested_fast=%u", lane_mode,
-           lane_context, profiling, stream_workers, !nested_fast_off);
+           lane_context, profiling, stream_workers, nested_fast_mode);
 }
 
 unsigned venus_lane_mode(uint32_t context)
@@ -204,7 +204,7 @@ unsigned venus_stream_workers(uint32_t context)
 
 unsigned venus_nested_fast(uint32_t context)
 {
-    return !(nested_fast_off && (!lane_context || lane_context == context));
+    return !lane_context || lane_context == context ? nested_fast_mode : 2;
 }
 
 void venus_profile_stop(void)

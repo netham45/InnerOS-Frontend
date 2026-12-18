@@ -1585,6 +1585,26 @@ take) as they are, cut short, and with 1–3 flipped bits, 1500 streams (52 k na
 native call and its arguments; the logs, the fatal flag and the ring head must match. A second case swaps each handle field of each kind for a wrong-type, unknown,
 null and set id. Mutants that drop the push-constants marker check or the type check are caught. `--cmdcost` prints the table above.
 
+#### Console per-opcode costs, and what the host model cannot see (patch 0156)
+
+The first console numbers for that table (SotTR benchmark, frontend pf160, the pf windows of the steady frames; `VIRGL_RING_NESTED_CMD_SUMMARY`, which is the
+ring thread's own span per nested command, in-window) are not the host's 5–25 ns: `vkCmdBindPipeline` 1415 ns, `vkCmdBindDescriptorSets` 682,
+`vkCmdBindIndexBuffer` 584, `vkCmdDrawIndexed` 458, `vkCmdBeginRenderPass` 4619, `vkCmdPipelineBarrier` 1989, against `vkCmdSetStencilReference` 101,
+`vkCmdPushConstants` 126, blend constants 127, scissor 169. The commands that name no object but their command buffer cost 100–170 ns (the floor of one
+pf-timed command, about 3× the host's); the ones that name a pipeline, a buffer, a layout or a descriptor set cost 4–14× that. The cost follows the number of
+distinct objects named, not the work: the host model measures a hot working set (the same few objects in a loop), the console reads objects the guest wrote
+frames ago, from memory with a far higher latency than the host's, on the 3 logical CPUs (internal 0–2, two cores; KNOWN_FACTS 28–29 and PS5_AFFINITY_ARGUMENT, static analysis, not probed) the SYSTEM-class gpud and compositor are confined to. The ring thread is not preempted (thread CPU
+time 14.8–15.0 s of every 15 s window, about 500 involuntary switches a window), and the pf clock reads are not what makes it slow: pf windows are open 3 % of the
+time, and the ring's CPU per command over whole windows (1.07 µs, top-level and nested) matches what the in-window spans say.
+
+0156 takes the two reads of cold memory the Venus side itself made out of the run. The native handle comes from the object table slot the lookup has just read
+(`ref.native_handle`, the same value as `obj->handle.u64`), not from the Venus object (one dependent miss per pipeline, buffer, layout and set), and the run
+(now up to 32 commands) starts the native objects' first lines (pipeline 4, layout 2, buffer 2, set 2) on their way while it decodes the rest, so the driver's
+first reads overlap instead of stalling one object after another. `--cmdcold` replays 300 thousand pipelines and 300 thousand buffers at random addresses and streams
+naming a fresh random 170 of each: generic 303–327 ns a command, runs 92–106, runs plus prefetch 82–88 on kvmhost (DDR4; the console's latency is higher, so more
+is expected there, but nothing measured yet). `ctx->nested_fast` is a mode: 0 generic, 1 runs, 2 runs and prefetch (default); the sixth profile value 2 selects runs
+without the prefetch, for an A/B on the console.
+
 ### Ordered pool lanes
 
 The first 128 KiB ring per context uses ordered pool lanes unconditionally.

@@ -1,0 +1,153 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the hot-command runs read a native handle from the object table slot, not the Venus object, and prefetch the native objects the run hands to the driver
+
+0155 decoded a run of hot recording commands before making their native calls, but took each native handle from `ref.obj->handle.u64`, a read of the
+Venus object, a heap block written when the guest created the object and cold ever since.  The table slot already carries the same handle
+(`ref.native_handle`, the slot the lookup has just read), so the run no longer touches the Venus object at all: one dependent miss less for every pipeline,
+buffer, layout and descriptor set a command names.
+
+The driver is the other reader of cold memory.  The console's SotTR benchmark (pf160, 38 pf windows of the steady frames, VIRGL_RING_NESTED_CMD_SUMMARY)
+spends, per nested command: vkCmdBindPipeline 1415 ns, vkCmdBindDescriptorSets 682, vkCmdBindIndexBuffer 584, vkCmdDrawIndexed 458, against 101 for
+vkCmdSetStencilReference, 126 for vkCmdPushConstants and 127-169 for blend constants and scissor, the commands that name no object but the command
+buffer.  The cost follows the number of distinct objects named, not the work done: the host model records the same commands in 5-25 ns with a hot
+working set.  A run decodes up to FAST_RUN (now 32) commands before its first native call, so the loads for the pipelines (4 lines), layouts (2), buffers (2)
+and descriptor sets (2) it names can be started while the rest of the run decodes and overlap, instead of stalling the ring thread one object at a time.  A
+prefetch never faults and changes no state; the decode, the order of the native calls and every fatal and log path are those of 0155.
+
+ctx->nested_fast is now a mode: 0 generic, 1 runs, 2 runs and prefetch (the default).  The sixth PS5WL_VENUS_PROFILE value: 1 = 0, 2 = 1, else 2.
+gpu-server/tests/venus-streams --cmdcold (300 thousand pipelines and buffers at random addresses, streams naming a fresh random 170 of each, stand-in
+natives reading the lines the driver would) on kvmhost, ns per command: generic 303-327, runs 92-106, runs + prefetch 82-88.
+---
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -51,7 +51,7 @@
+  * which then reports it as it always did. It is used for the serial replay only: not with lanes or stream workers (their handlers
+  * capture the command), not when the batch is timed, and not while a pf command span is being taken.
+  */
+-enum { FAST_RUN = 16, FAST_ARRAY = 8, FAST_PUSH = 128 };
++enum { FAST_RUN = 32, FAST_ARRAY = 8, FAST_PUSH = 128 };
+ 
+ struct fast_cmd {
+    uint32_t type;
+@@ -73,6 +73,7 @@
+ struct fast_cb {
+    uint64_t id;
+    const struct vkr_command_buffer *cmd;
++   bool prefetch;
+ };
+ 
+ static inline uint32_t
+@@ -117,6 +118,20 @@
+    return id && vkr_object_table_find(dec->object_table, id, ref) && ref->type == type;
+ }
+ 
++/* A native object a command is about to hand to the driver is usually cold: it was written when the guest created it, frames ago, and
++ * the console's DRAM is far from the core. The driver's first read of it would stall the ring thread for a full memory latency, one
++ * object after another. The run decodes up to FAST_RUN commands before the first native call, so starting every object's lines on
++ * their way here gives the loads FAST_RUN commands of lead and lets them overlap. A prefetch never faults and changes no state. */
++static inline void
++fast_touch(const struct fast_cb *cache, uint64_t native, unsigned lines)
++{
++   if (!cache->prefetch)
++      return;
++   const char *const p = (const char *)(uintptr_t)native;
++   for (unsigned i = 0; i < lines; i++)
++      __builtin_prefetch(p + 64 * i);
++}
++
+ /* Decodes the command at *cursor into c and moves *cursor past it; false (nothing changed) when the generic path has to take it.
+  * The objects lock is held by the caller. */
+ static bool
+@@ -157,7 +172,8 @@
+       if (!fast_find(dec, fast_u64(p + 20), VK_OBJECT_TYPE_PIPELINE, &ref))
+          return false;
+       c->u.pipe.point = fast_u32(p + 16);
+-      c->u.pipe.pipeline = (VkPipeline)(uintptr_t)ref.obj->handle.u64;
++      c->u.pipe.pipeline = (VkPipeline)(uintptr_t)ref.native_handle;
++      fast_touch(cache, ref.native_handle, 4);
+       used = 28;
+       break;
+    case VK_COMMAND_TYPE_vkCmdSetViewport_EXT: {
+@@ -197,7 +213,8 @@
+       for (uint32_t i = 0; i < count; i++) {
+          if (!fast_find(dec, fast_u64(p + 32 + (size_t)i * 8), VK_OBJECT_TYPE_BUFFER, &ref))
+             return false;
+-         c->u.vertex.buffer[i] = (VkBuffer)(uintptr_t)ref.obj->handle.u64;
++         c->u.vertex.buffer[i] = (VkBuffer)(uintptr_t)ref.native_handle;
++         fast_touch(cache, ref.native_handle, 2);
+          c->u.vertex.offset[i] = fast_u64(p + 40 + (size_t)count * 8 + (size_t)i * 8);
+       }
+       c->u.vertex.first = fast_u32(p + 16);
+@@ -208,7 +225,8 @@
+       FAST_NEED(36);
+       if (!fast_find(dec, fast_u64(p + 16), VK_OBJECT_TYPE_BUFFER, &ref))
+          return false;
+-      c->u.index.buffer = (VkBuffer)(uintptr_t)ref.obj->handle.u64;
++      c->u.index.buffer = (VkBuffer)(uintptr_t)ref.native_handle;
++      fast_touch(cache, ref.native_handle, 2);
+       c->u.index.offset = fast_u64(p + 24);
+       c->u.index.type = fast_u32(p + 32);
+       used = 36;
+@@ -222,7 +240,8 @@
+       FAST_NEED(used);
+       if (!fast_find(dec, fast_u64(p + 16), VK_OBJECT_TYPE_PIPELINE_LAYOUT, &ref))
+          return false;
+-      c->u.push.layout = (VkPipelineLayout)(uintptr_t)ref.obj->handle.u64;
++      c->u.push.layout = (VkPipelineLayout)(uintptr_t)ref.native_handle;
++      fast_touch(cache, ref.native_handle, 2);
+       c->u.push.stages = fast_u32(p + 24);
+       c->u.push.offset = fast_u32(p + 28);
+       c->u.push.size = size;
+@@ -247,11 +266,13 @@
+       FAST_NEED(used);
+       if (!fast_find(dec, fast_u64(p + 20), VK_OBJECT_TYPE_PIPELINE_LAYOUT, &ref))
+          return false;
+-      c->u.bind.layout = (VkPipelineLayout)(uintptr_t)ref.obj->handle.u64;
++      c->u.bind.layout = (VkPipelineLayout)(uintptr_t)ref.native_handle;
++      fast_touch(cache, ref.native_handle, 2);
+       for (uint32_t i = 0; i < count; i++) {
+          if (!fast_find(dec, fast_u64(p + 44 + (size_t)i * 8), VK_OBJECT_TYPE_DESCRIPTOR_SET, &ref))
+             return false;
+          c->u.bind.sets[i] = (VkDescriptorSet)(uintptr_t)ref.native_handle;
++         fast_touch(cache, ref.native_handle, 2);
+       }
+       for (uint32_t i = 0; i < dyn; i++)
+          c->u.bind.dynamic[i] = fast_u32(p + dyn_at + 12 + (size_t)i * 4);
+@@ -310,12 +331,12 @@
+ 
+ /* Replays the run of fast commands at the decoder's position; returns how many. */
+ static unsigned
+-vkr_nested_fast_run(struct vkr_cs_decoder *dec)
++vkr_nested_fast_run(struct vkr_cs_decoder *dec, bool prefetch)
+ {
+    if ((size_t)(dec->end - dec->cur) < 16 || !fast_command(fast_u32(dec->cur)))
+       return 0;
+    struct fast_cmd run[FAST_RUN];
+-   struct fast_cb cache = {0};
++   struct fast_cb cache = { .prefetch = prefetch };
+    const uint8_t *cursor = dec->cur;
+    unsigned n = 0;
+    vkr_cs_decoder_lock_objects(dec);
+@@ -394,7 +415,7 @@
+             /* while a capture window is open every command takes its own span, on the generic path */
+             if (!vkr_pf_begin()) {
+ #endif
+-               const unsigned fast = vkr_nested_fast_run(dec);
++               const unsigned fast = vkr_nested_fast_run(dec, ctx->nested_fast >= 2);
+                if (fast) {
+                   nested_count += fast;
+                   if (vkr_context_get_fatal(ctx))
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -108,8 +108,9 @@
+    /* Stream-level parallel replay (vkr_streams.h); lanes and streams exclude
+     * each other. Worker count, 0 = off. */
+    unsigned stream_workers;
+-   /* Hot recording commands of a replayed stream are decoded in runs without the generic dispatcher (vkr_transport.c). */
+-   bool nested_fast;
++   /* Hot recording commands of a replayed stream are decoded in runs without the generic dispatcher (vkr_transport.c): 0 off, 1 on,
++    * 2 on and prefetching the native objects the run will hand to the driver. */
++   unsigned nested_fast;
+    atomic_bool stream_claimed;
+    /* A secondary command buffer exists: vkCmdExecuteCommands may name buffers
+     * of other pools, so streams replay inline from then on. */

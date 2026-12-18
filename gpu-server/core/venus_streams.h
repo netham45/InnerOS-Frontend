@@ -34,6 +34,9 @@ struct venus_streams;
 
 enum {
     VENUS_STREAMS_MAX_WORKERS = 8,
+    /* Workers a Venus context gets when the profile does not name a fifth value (venus_profile_start): the bench's
+     * speedup is the same for 2, 3 and 4, and the console keeps cores for the game's own threads. */
+    VENUS_STREAMS_DEFAULT_WORKERS = 3,
     VENUS_STREAMS_JOBS = 64,
     /* Snapshot bytes allowed in flight. A job larger than this runs inline. */
     VENUS_STREAMS_MAX_BYTES = 16u << 20,
@@ -90,8 +93,9 @@ struct venus_stream_stats venus_streams_collect(const struct venus_streams *q);
 
 /* Number of stream workers requested for a context: 0 (default) disables. */
 unsigned venus_stream_workers(uint32_t context);
-/* 1 (default) lets the ring decode the hot commands of a replayed stream in runs (vkr_transport.c); 0 sends every command through the
- * generic dispatcher (PS5WL_VENUS_PROFILE sixth value, or /data/inneros/venus-profile). */
+/* How the ring replays the hot commands of a stream (vkr_transport.c): 2 (default) decodes them in runs and prefetches the native objects
+ * the run hands to the driver, 1 decodes them in runs only, 0 sends every command through the generic dispatcher. Sixth value of
+ * PS5WL_VENUS_PROFILE or /data/inneros/venus-profile: 1 = 0, 2 = 1, anything else = 2. */
 unsigned venus_nested_fast(uint32_t context);
 void venus_stream_report(uint32_t context, uint64_t ring, const struct venus_stream_stats *stats);
 
