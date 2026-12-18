@@ -14,13 +14,13 @@
 #define SITE_PROBES 256u
 #define MAP_SEGS 8192u
 #define MAX_MODULES 64u
-#define LOCK_SPINS 16384u
+#define LOCK_SPINS 1024u        /* ~20-40 us: a busy shard drops the event (counted) instead of holding a hot path */
 
 #define RELAXED memory_order_relaxed
 
 struct entry {
     uintptr_t ptr;      /* 0 = empty */
-    uint32_t site;      /* site index (low 16 bits) | the allocating thread's tag (high 16 bits) */
+    uint32_t site;      /* site index (low 16 bits) | the allocating thread's ledger slot + 1 (high 16 bits; 0: no slot) */
     uint32_t usable;
 };
 #define SITE_OF(v) ((v) & 0xffffu)
@@ -69,6 +69,25 @@ static atomic_uint module_count, module_lock;
 static atomic_flag reporting = ATOMIC_FLAG_INIT;
 static atomic_ullong missed_lock, table_full, site_full, unmatched_free, replaced, xfree_n, xfree_bytes;
 
+/* Per-thread ledger: one slot per pthread_self() value, claimed lock-free on a thread's first hooked call (no allocation, no thread-local).
+ * A block's slot travels in its table entry, so a free by another thread still releases the allocating thread's bytes.  An owner id (the
+ * gpud/Venus context a thread works for; 0 = the process) is set by ps5wl_census_thread_set and inherited by threads a thread starts. */
+#define THREADS 512u
+#define THREAD_PROBES 32u
+struct tslot {
+    atomic_uintptr_t key;           /* pthread_self(); 0 = free */
+    atomic_uint owner, role;
+    atomic_ullong live, peak, alloc_n, alloc_bytes, free_n, free_bytes, xfree_bytes;
+};
+static struct tslot tslots[THREADS];
+static atomic_ullong heap_live, heap_peak, tslot_full;
+
+static inline void peak_max(atomic_ullong *p, uint64_t v)
+{
+    uint64_t old = atomic_load_explicit(p, RELAXED);
+    while (v > old && !atomic_compare_exchange_weak_explicit(p, &old, v, RELAXED, RELAXED)) {}
+}
+
 static inline uint64_t mix(uint64_t x)
 {
     x ^= x >> 33;
@@ -79,11 +98,25 @@ static inline uint64_t mix(uint64_t x)
     return x;
 }
 
-/* 16-bit tag of the calling thread: pthread_self() reads the thread pointer (no allocation, no thread-local variable). Two threads may
- * share a tag; a cross-thread free between them then counts as same-thread (an undercount, never an invented cross-thread free). */
+/* Ledger slot + 1 of the calling thread (0 when the table is full).  pthread_self() reads the thread pointer: no allocation, no thread-local
+ * variable.  A thread struct the allocator reuses for a new thread keeps its slot and counters. */
 static inline uint32_t thread_tag(void)
 {
-    return (uint32_t)(mix((uint64_t)(uintptr_t)pthread_self()) >> 48);
+    const uintptr_t me = (uintptr_t)pthread_self();
+    const uint64_t h = mix((uint64_t)me);
+    for (unsigned n = 0; n < THREAD_PROBES; ++n) {
+        const unsigned i = (unsigned)((h + n) & (THREADS - 1u));
+        struct tslot *t = &tslots[i];
+        uintptr_t k = atomic_load_explicit(&t->key, RELAXED);
+        if (k == me) return i + 1u;
+        if (k == 0) {
+            uintptr_t expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&t->key, &expected, me, memory_order_acq_rel, RELAXED) || expected == me)
+                return i + 1u;
+        }
+    }
+    atomic_fetch_add_explicit(&tslot_full, 1, RELAXED);
+    return 0;
 }
 
 static inline void cpu_pause(void)
@@ -188,6 +221,13 @@ static void release_entry(uint32_t site, uint32_t usable)
     site_sub(&sites[SITE_OF(site)], usable, cls);
     atomic_fetch_sub_explicit(&classes[cls].n, 1, RELAXED);
     atomic_fetch_sub_explicit(&classes[cls].bytes, usable, RELAXED);
+    atomic_fetch_sub_explicit(&heap_live, usable, RELAXED);
+    if (TAG_OF(site)) {
+        struct tslot *t = &tslots[TAG_OF(site) - 1u];
+        atomic_fetch_sub_explicit(&t->live, usable, RELAXED);
+        atomic_fetch_add_explicit(&t->free_n, 1, RELAXED);
+        atomic_fetch_add_explicit(&t->free_bytes, usable, RELAXED);
+    }
 }
 
 void ps5wl_census_alloc(const void *ptr, size_t usable, const uintptr_t pcs[PS5WL_CENSUS_DEPTH])
@@ -250,6 +290,13 @@ void ps5wl_census_alloc(const void *ptr, size_t usable, const uintptr_t pcs[PS5W
     site_add(&sites[si], usable, cls);
     atomic_fetch_add_explicit(&classes[cls].n, 1, RELAXED);
     atomic_fetch_add_explicit(&classes[cls].bytes, usable, RELAXED);
+    peak_max(&heap_peak, atomic_fetch_add_explicit(&heap_live, usable, RELAXED) + usable);
+    if (TAG_OF(key)) {
+        struct tslot *t = &tslots[TAG_OF(key) - 1u];
+        peak_max(&t->peak, atomic_fetch_add_explicit(&t->live, usable, RELAXED) + usable);
+        atomic_fetch_add_explicit(&t->alloc_n, 1, RELAXED);
+        atomic_fetch_add_explicit(&t->alloc_bytes, usable, RELAXED);
+    }
 }
 
 void ps5wl_census_free(const void *ptr)
@@ -295,6 +342,7 @@ void ps5wl_census_free(const void *ptr)
         return;
     }
     if (TAG_OF(site) != thread_tag()) {
+        if (TAG_OF(site)) atomic_fetch_add_explicit(&tslots[TAG_OF(site) - 1u].xfree_bytes, usable, RELAXED);
         struct site *s = &sites[SITE_OF(site)];
         atomic_fetch_add_explicit(&s->xfree_n, 1, RELAXED);
         atomic_fetch_add_explicit(&s->xfree_bytes, usable, RELAXED);
@@ -556,6 +604,10 @@ void ps5wl_census_totals(struct ps5wl_census_totals *t)
     t->replaced = atomic_load_explicit(&replaced, RELAXED);
     t->xfree_n = atomic_load_explicit(&xfree_n, RELAXED);
     t->xfree_bytes = atomic_load_explicit(&xfree_bytes, RELAXED);
+    t->live_peak = atomic_load_explicit(&heap_peak, RELAXED);
+    t->thread_slots_full = atomic_load_explicit(&tslot_full, RELAXED);
+    for (unsigned i = 0; i < THREADS; ++i)
+        if (atomic_load_explicit(&tslots[i].key, RELAXED)) t->thread_slots_used++;
 }
 
 int ps5wl_census_site_live(const uintptr_t pcs[PS5WL_CENSUS_DEPTH], int map, uint64_t *live_n, uint64_t *live_bytes, uint64_t *alloc_n, uint64_t *free_n)
@@ -571,6 +623,98 @@ int ps5wl_census_site_live(const uintptr_t pcs[PS5WL_CENSUS_DEPTH], int map, uin
         return 1;
     }
     return 0;
+}
+
+/* ---- per-thread ledger readers and owner tags ---- */
+
+void ps5wl_census_thread_set(unsigned owner, unsigned role)
+{
+    const uint32_t tag = thread_tag();
+    if (!tag) return;
+    atomic_store_explicit(&tslots[tag - 1u].owner, owner, RELAXED);
+    if (role) atomic_store_explicit(&tslots[tag - 1u].role, role, RELAXED);
+}
+
+unsigned ps5wl_census_thread_owner(void)
+{
+    const uint32_t tag = thread_tag();
+    return tag ? atomic_load_explicit(&tslots[tag - 1u].owner, RELAXED) : 0;
+}
+
+static uint64_t nonneg(uint64_t v) { return (int64_t)v < 0 ? 0 : v; }   /* a free can be counted a moment before its allocation */
+
+unsigned ps5wl_census_threads(struct ps5wl_census_thread_row *rows, unsigned max)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < THREADS && n < max; ++i) {
+        struct tslot *t = &tslots[i];
+        const uintptr_t key = atomic_load_explicit(&t->key, RELAXED);
+        if (!key || !atomic_load_explicit(&t->alloc_n, RELAXED)) continue;
+        rows[n++] = (struct ps5wl_census_thread_row){
+            .slot = i, .key = key,
+            .owner = atomic_load_explicit(&t->owner, RELAXED), .role = atomic_load_explicit(&t->role, RELAXED),
+            .live = nonneg(atomic_load_explicit(&t->live, RELAXED)), .peak = atomic_load_explicit(&t->peak, RELAXED),
+            .alloc_n = atomic_load_explicit(&t->alloc_n, RELAXED), .alloc_bytes = atomic_load_explicit(&t->alloc_bytes, RELAXED),
+            .free_n = atomic_load_explicit(&t->free_n, RELAXED), .xfree_bytes = atomic_load_explicit(&t->xfree_bytes, RELAXED),
+        };
+    }
+    return n;
+}
+
+/* module index of pc (modules[] order), or module_count when none holds it */
+static unsigned module_index(uintptr_t pc)
+{
+    const unsigned mc = atomic_load_explicit(&module_count, memory_order_acquire);
+    for (unsigned i = 0; i < mc; ++i)
+        if (pc >= modules[i].base && pc < modules[i].end) return i;
+    return mc;
+}
+
+unsigned ps5wl_census_modules_live(struct ps5wl_census_module_row *rows, unsigned max)
+{
+    const unsigned mc = atomic_load_explicit(&module_count, memory_order_acquire);
+    if (max < mc + 1u) return 0;
+    memset(rows, 0, (mc + 1u) * sizeof(*rows));
+    for (unsigned i = 0; i < mc; ++i) {
+        memcpy(rows[i].name, modules[i].name, sizeof(rows[i].name));
+        rows[i].name[sizeof(rows[i].name) - 1u] = '\0';
+    }
+    snprintf(rows[mc].name, sizeof(rows[mc].name), "other");
+    for (unsigned i = 0; i < SITES; ++i) {
+        struct site *s = &sites[i];
+        if (atomic_load_explicit(&s->state, memory_order_acquire) != 2 || s->kind) continue;
+        struct ps5wl_census_module_row *r = &rows[module_index(s->pcs[0])];
+        r->live_n += nonneg(atomic_load_explicit(&s->live_n, RELAXED));
+        r->live_bytes += nonneg(atomic_load_explicit(&s->live_bytes, RELAXED));
+        r->alloc_n += atomic_load_explicit(&s->alloc_n, RELAXED);
+    }
+    return mc + 1u;
+}
+
+unsigned ps5wl_census_top_sites(struct ps5wl_census_site_row *rows, unsigned top_n)
+{
+    if (top_n > 32) top_n = 32;
+    if (!top_n) return 0;
+    struct pick top[32];
+    memset(top, 0, sizeof(top));
+    for (unsigned i = 0; i < SITES; ++i) {
+        struct site *s = &sites[i];
+        if (atomic_load_explicit(&s->state, memory_order_acquire) != 2 || s->kind) continue;
+        pick_insert(top, top_n, i, nonneg(atomic_load_explicit(&s->live_bytes, RELAXED)));
+    }
+    unsigned n = 0;
+    for (; n < top_n && top[n].key; ++n) {
+        struct site *s = &sites[top[n].site];
+        const unsigned m0 = module_index(s->pcs[0]), m1 = module_index(s->pcs[1]);
+        const unsigned mc = atomic_load_explicit(&module_count, memory_order_acquire);
+        rows[n] = (struct ps5wl_census_site_row){
+            .mod0 = m0 < mc ? m0 : 0xffffu, .mod1 = m1 < mc ? m1 : 0xffffu,
+            .off0 = m0 < mc ? s->pcs[0] - modules[m0].base : s->pcs[0], .off1 = m1 < mc ? s->pcs[1] - modules[m1].base : s->pcs[1],
+            .live_n = nonneg(atomic_load_explicit(&s->live_n, RELAXED)), .live_bytes = top[n].key,
+            .alloc_n = atomic_load_explicit(&s->alloc_n, RELAXED),
+        };
+    }
+    return n;
 }
 
 unsigned ps5wl_census_report(ps5wl_census_emit_fn emit, void *ctx, ps5wl_census_resolve_fn resolve, unsigned top_n)
@@ -647,6 +791,10 @@ void ps5wl_census_reset(void)
     memset(segs, 0, sizeof(segs));
     memset(classes, 0, sizeof(classes));
     memset(xclasses, 0, sizeof(xclasses));
+    memset(tslots, 0, sizeof(tslots));
+    atomic_store(&heap_live, 0);
+    atomic_store(&heap_peak, 0);
+    atomic_store(&tslot_full, 0);
     atomic_store(&missed_lock, 0);
     atomic_store(&table_full, 0);
     atomic_store(&site_full, 0);

@@ -13,8 +13,8 @@ enum ps5wl_alloc_site_op {
 };
 
 /* Allocation census (common/census/ps5wl_census.c): the executable's own malloc family and mmap calls are routed here by GNU ld --wrap, the
- * instrumented Mesa/RADV/Zink DSOs (deps/mesa/ps5_alloc_dso_wrap.c, built with `deps/mesa/build.sh ps5 --profile-dso-alloc`) call the two
- * functions below, which the executable exports in its .dynsym. Default-off: only -Dalloc_site_profile=true builds any of this.
+ * instrumented Mesa/RADV/Zink DSOs (deps/mesa/ps5_alloc_dso_wrap.c, built by deps/mesa/build.py; PS5WL_HEAP_ACCOUNTING=0 leaves them out) call the two
+ * functions below, which the executable exports in its .dynsym. On by default (-Dalloc_census); the DSO event hooks are weak, so a payload without them still loads.
  *
  * ps5wl_alloc_site_dso_event: called by a DSO wrapper AFTER the real operation succeeded. old_ptr is used by realloc/free/munmap, new_ptr by
  * malloc/calloc/realloc/memalign/anonymous mmap; size is the requested bytes (mmap: the length), flags the mmap flags. `frame` is the wrapper's own

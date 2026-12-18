@@ -1,6 +1,6 @@
 /* Allocation census: every malloc-family and anonymous-mmap call of a process attributed to its call site (three return addresses), with live
- * count and live bytes per site, size-class histograms, alloc/free counts, and a periodic report. Default-off diagnostic (the compositor builds
- * it with -Dalloc_site_profile=true, host tests preload it); portable C11, no libc allocation, no printing and no blocking from the hooks.
+ * count and live bytes per site, size-class histograms, alloc/free counts, and a periodic report. It is also the ledger behind the host heap accounting
+ * (ps5wl_heap_account.c: live bytes per thread, owner and module). On in the compositor builds (-Dalloc_census, default true), host tests preload it; portable C11, no libc allocation, no printing and no blocking from the hooks.
  *
  * Why it exists (R43t/R45): the process's anonymous map grew by ~10,000 regions of ~120 KiB that no gpud/RADV/Zink counter owned. The census says
  * which call site holds the live bytes, and the sum of live usable bytes against the process's anonymous bytes says whether the regions are live
@@ -50,11 +50,40 @@ struct ps5wl_census_totals {
     uint64_t map_live_n, map_live_bytes;
     uint64_t missed_lock, table_full, site_full, unmatched_free, replaced, sites_used;
     uint64_t xfree_n, xfree_bytes;
+    uint64_t live_peak;                         /* highest heap_live_bytes seen by any hook */
+    uint64_t thread_slots_used, thread_slots_full;
 };
 void ps5wl_census_totals(struct ps5wl_census_totals *out);
 /* Live count/bytes of the site that holds pcs (tests). Returns 0 when no such site. */
 int ps5wl_census_site_live(const uintptr_t pcs[PS5WL_CENSUS_DEPTH], int map, uint64_t *live_n, uint64_t *live_bytes, uint64_t *alloc_n, uint64_t *free_n);
 /* Tests only: forget everything. */
 void ps5wl_census_reset(void);
+
+/* ---- heap accounting by thread, owner and module (the pf/beacon heap lines, common/census/ps5wl_heap_account.c) ----
+ * Every hooked heap block is booked to the thread that allocated it (a lock-free slot per pthread_self()), whoever frees it. A thread has an owner id
+ * (gpud: the Venus/virgl context it works for, 0 = the process) and a role id (pf THREAD_ROLES); set at the thread's start or when its context
+ * changes, and inherited by the threads it starts (ps5wl_census_thread_owner at creation, ps5wl_census_thread_set in the child). Hook cost: one hash
+ * probe and a few relaxed atomics; no lock, no allocation, no thread-local. */
+void ps5wl_census_thread_set(unsigned owner, unsigned role);   /* role 0 keeps the current role */
+unsigned ps5wl_census_thread_owner(void);
+struct ps5wl_census_thread_row {
+    unsigned slot, owner, role;
+    uintptr_t key;                              /* pthread_self() of the thread (a reused thread struct keeps its slot) */
+    uint64_t live, peak, alloc_n, alloc_bytes, free_n, xfree_bytes;   /* bytes are malloc_usable_size; xfree = bytes of its blocks freed by another thread */
+};
+/* Threads that have allocated, up to max rows; returns the count. */
+unsigned ps5wl_census_threads(struct ps5wl_census_thread_row *rows, unsigned max);
+struct ps5wl_census_module_row {
+    char name[48];
+    uint64_t live_n, live_bytes, alloc_n;       /* heap blocks whose allocating call site (pc0) lies in the module */
+};
+/* One row per registered module, in registration order, then "other"; returns the rows written (0 when max is too small). */
+unsigned ps5wl_census_modules_live(struct ps5wl_census_module_row *rows, unsigned max);
+struct ps5wl_census_site_row {
+    uint32_t mod0, mod1;                        /* module index of pc0/pc1, 0xffff when unresolved (offset then holds the raw pc) */
+    uint64_t off0, off1, live_n, live_bytes, alloc_n;
+};
+/* The top_n (<= 32) heap sites by live bytes. */
+unsigned ps5wl_census_top_sites(struct ps5wl_census_site_row *rows, unsigned top_n);
 
 #endif

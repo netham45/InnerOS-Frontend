@@ -15,6 +15,10 @@
 #include "pf.h"
 #include "ps5log.h"
 
+/* Heap accounting (common/census/ps5wl_heap_account.c): its pf HEAP_* record set is taken on this non-realtime sampler thread, every 2 s.  Weak: absent in a
+ * build without the allocation census. */
+extern void ps5wl_heap_account_tick(uint64_t now_ns) __attribute__((weak));
+
 enum {
 #define PF_KIND(name, value, fields) name = value,
 #include "pf_kinds_hcpu.h"
@@ -283,6 +287,8 @@ static void *worker(void *unused)
     clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
         sample_set();
+        if (ps5wl_heap_account_tick)
+            ps5wl_heap_account_tick(ps5pf_now_ns());
         next.tv_sec += 1;
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);

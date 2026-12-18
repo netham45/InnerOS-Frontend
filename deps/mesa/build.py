@@ -193,6 +193,7 @@ def main():
             options += ['-Dradv-u_trace=true']
         else:
             options += ['-Dradv-u_trace=false']
+    census_dso = bool(args.profile_dso_alloc)
     if args.target == 'host-model':
         if args.driver != 'radv':
             parser.error('host-model requires --driver=radv')
@@ -226,8 +227,12 @@ def main():
                         '-Dradv-build-id=' + digest[:40]]
             options = [x for x in options if not isinstance(x, str) or
                        not x.startswith(('-Dc_args=', '-Dcpp_args='))]
+            # heap accounting (common/census + the pf HEAP_* records): the production PS5 RADV/Zink build carries the DSO allocation wrappers too, so the heap of
+            # libvulkan/libgallium/libEGL is booked to the thread and Venus context that allocated it.  The wrapper reports to the payload's exports (weak: a payload
+            # without them just does not report).  PS5WL_HEAP_ACCOUNTING=0 builds without; --profile-dso-alloc is the separate prefix for the census compositor.
+            census_dso = census_dso or os.environ.get('PS5WL_HEAP_ACCOUNTING', '1') == '1'
             # census build: the DSO wrapper walks the frame-pointer chain of the allocating Mesa function
-            frame = ' -fno-omit-frame-pointer -fno-optimize-sibling-calls' if args.profile_dso_alloc else ''
+            frame = ' -fno-omit-frame-pointer -fno-optimize-sibling-calls' if census_dso else ''
             options += ['-Dc_args=' + options_scanout + frame,
                         '-Dcpp_args=-I' + str(dependencies / 'include') + ' ' + options_scanout + frame]
     else:
@@ -237,7 +242,7 @@ def main():
             'host-model' if args.target == 'host-model' else
             target + '-venus' if args.driver == 'venus' else target)
     binary = configure(name, src, options, env)
-    if args.profile_dso_alloc:
+    if census_dso:
         # Only the shared Mesa links get the wrapper object (cross/compiler.sh); the root entry points stay strong UND until the
         # payload's loader binds them to the census compositor's exports.
         wrapper = binary / 'ps5_alloc_dso_wrap.o'

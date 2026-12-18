@@ -56,18 +56,21 @@ extern void *__real_memalign(size_t, size_t);
 #endif
 
 #if PS5WL_DSO_CENSUS
-extern void ps5wl_alloc_site_dso_event(void *old_ptr, void *new_ptr, size_t size, uintptr_t frame, unsigned op, int flags);
-extern void ps5wl_alloc_site_dso_module(const void *ehdr);
+/* Weak: the heap accounting build ships these DSOs in the production sysroot, where a payload that does not export the census entry points (a probe, a
+ * client that loads libvulkan) must still load and simply not report. */
+extern void ps5wl_alloc_site_dso_event(void *old_ptr, void *new_ptr, size_t size, uintptr_t frame, unsigned op, int flags) __attribute__((weak));
+extern void ps5wl_alloc_site_dso_module(const void *ehdr) __attribute__((weak));
 extern const char __ehdr_start;
 extern void *__real_mmap(void *, size_t, int, int, int, off_t);
 extern int __real_munmap(void *, size_t);
 
 #define FRAME ((uintptr_t)__builtin_frame_address(0))
-#define EVENT(old_ptr, new_ptr, size, op, flags) ps5wl_alloc_site_dso_event(old_ptr, new_ptr, size, FRAME, op, flags)
+#define EVENT(old_ptr, new_ptr, size, op, flags) do { if (ps5wl_alloc_site_dso_event) ps5wl_alloc_site_dso_event(old_ptr, new_ptr, size, FRAME, op, flags); } while (0)
 
 __attribute__((constructor)) static void ps5wl_alloc_dso_register(void)
 {
-    ps5wl_alloc_site_dso_module(&__ehdr_start);
+    if (ps5wl_alloc_site_dso_module)
+        ps5wl_alloc_site_dso_module(&__ehdr_start);
 }
 #else
 #define EVENT(old_ptr, new_ptr, size, op, flags) ((void)0)

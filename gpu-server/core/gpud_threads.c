@@ -95,6 +95,9 @@ void ps5wl_gpud_log_threads(void)
 #define STACK_GUARD UINT64_C(16384)
 #define STACK_SLOTS 512u
 
+/* Heap accounting (common/census/ps5wl_census.c): weak, absent in a build without the census. */
+extern void ps5wl_census_thread_set(unsigned owner, unsigned role) __attribute__((weak));
+extern unsigned ps5wl_census_thread_owner(void) __attribute__((weak));
 struct stack_slot {
     struct stack_slot *next;
     void *base;
@@ -106,6 +109,7 @@ struct pooled_thread {
     void *(*entry)(void *);
     void *arg;
     bool adopted, finished;
+    unsigned owner;                /* heap accounting owner of the creating thread (the Venus/virgl context it works for), 0 = none */
 };
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t reap_cond = PTHREAD_COND_INITIALIZER;
@@ -258,6 +262,9 @@ static void unlink_thread(struct pooled_thread *t)
 static void *pooled_main(void *p)
 {
     struct pooled_thread *t = p;
+    /* heap accounting (common/census): the threads a context's worker starts (Venus ring/queue, RADV and Zink helpers) work for that context */
+    if (t->owner && ps5wl_census_thread_set)
+        ps5wl_census_thread_set(t->owner, 0);
     void *result = t->entry(t->arg);
     pthread_mutex_lock(&pool_lock);
     t->finished = true;
@@ -275,6 +282,7 @@ int ps5wl_thread_create(pthread_t *thread, void *(*entry)(void *), void *arg)
     if (!t) return ENOMEM;
     t->entry = entry;
     t->arg = arg;
+    t->owner = ps5wl_census_thread_owner ? ps5wl_census_thread_owner() : 0;
     pthread_attr_t attr;
     int rc = pthread_attr_init(&attr);
     if (rc) {

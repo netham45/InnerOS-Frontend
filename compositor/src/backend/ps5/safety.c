@@ -129,6 +129,8 @@ static char *signal_hex(char *out, uintptr_t value) {
 static _Atomic uintptr_t main_sample_rip, main_sample_rdi, main_sample_rsi;
 static _Atomic unsigned main_sample_seq;
 extern void ps5wl_gpud_stall_main_waiter(uintptr_t rip, uintptr_t rdi, uintptr_t rsi) __attribute__((weak));
+/* Heap accounting at a stall point (common/census/ps5wl_heap_account.c): census atomics and log lines only, no allocator call on this thread. */
+extern void ps5wl_heap_account_stall(const char *why) __attribute__((weak));
 static void main_stack_signal(int sig, siginfo_t *info, void *context) {
  (void)sig; (void)info;
  char text[384], *at = signal_text(text, "ps5wl WATCHDOG interrupted main thread");
@@ -234,6 +236,7 @@ static void *watchdog(void *unused) {
  struct ps5wl_stall_track stall_track = {0};
  unsigned sample_seq_at_kill = 0;
  long owner_report_ms = 0;
+ long heap_report_ms = 0;
  for (;;) {
 #if PS5WL_PF
   ps5pf_thread_cpu_tick("comp-watchdog");
@@ -312,6 +315,11 @@ static void *watchdog(void *unused) {
     owner_report_ms = now;
     ps5wl_gpud_stall_main_waiter(atomic_load_explicit(&main_sample_rip, memory_order_relaxed),
      atomic_load_explicit(&main_sample_rdi, memory_order_relaxed), atomic_load_explicit(&main_sample_rsi, memory_order_relaxed));
+   }
+   /* The heap at the stall, by owner/thread/module/site: at its start and every 10 s after (the allocator is the usual suspect: nothing here calls it). */
+   if (ps5wl_heap_account_stall && (stall_step == PS5WL_STALL_BEGIN || now - heap_report_ms >= 10000)) {
+    heap_report_ms = now;
+    ps5wl_heap_account_stall("main-loop stall");
    }
    /* T2: the main loop's own stall opens a deep capture (once per stall; the session rate-limits it). A detached capture thread, never this one. */
    if (stall_step == PS5WL_STALL_BEGIN) {

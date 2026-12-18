@@ -2249,15 +2249,23 @@ static void *ph_host_main(void *unused)
 #ifdef PS5WL_PS5
 enum { GPUD_WORKER_POLL = 1, GPUD_WORKER_RECV, GPUD_WORKER_COMMAND,
        GPUD_WORKER_TEARDOWN };
+/* Heap accounting (common/census): a thread's heap is booked to the context it works for.  Weak: absent in a build without the census. */
+extern void ps5wl_census_thread_set(unsigned owner, unsigned role) __attribute__((weak));
+extern unsigned ps5wl_census_thread_owner(void) __attribute__((weak));
+extern void ps5wl_heap_account_stall(const char *why) __attribute__((weak));
 static void gpud_worker_phase(struct client *c, unsigned phase, uint32_t cmd)
 {
     struct gpud_worker_watch *watch = c->watch;
     atomic_store(&watch->cmd, cmd);
 #ifdef PS5WL_GPUD
-    atomic_store(&watch->ctx, c->virgl_ctx ? c->virgl_ctx : c->ctx);
+    const uint32_t ctx_id = c->virgl_ctx ? c->virgl_ctx : c->ctx;
 #else
-    atomic_store(&watch->ctx, c->ctx);
+    const uint32_t ctx_id = c->ctx;
 #endif
+    atomic_store(&watch->ctx, ctx_id);
+    /* role 6 = vtest-worker (pf THR_CPU role IDs); the threads this worker starts (Venus ring/queue, RADV queues) inherit the owner (gpud_threads.c) */
+    if (ps5wl_census_thread_set && ps5wl_census_thread_owner() != ctx_id)
+        ps5wl_census_thread_set(ctx_id, 6);
     atomic_store(&watch->phase_ms, now_ms());
     atomic_store(&watch->phase, phase);
 }
@@ -2386,6 +2394,8 @@ static void gpud_stall_scan(uint64_t now)
     if (triggered && (!stall_sweep_ms || now - stall_sweep_ms >= 10000)) {
         stall_sweep_ms = now;
         stall_kernel_threads();
+        /* where the heap is at this stall, by owner, thread, module and site (kernel counters and census atomics only: no allocator call on this thread) */
+        if (ps5wl_heap_account_stall) ps5wl_heap_account_stall("gpud stall");
         for (unsigned i = 0; i < MAX_CLIENTS; i++) {
             struct gpud_worker_watch *w = &worker_watch[i];
             if (!atomic_load(&w->active) || !atomic_load(&w->thread_set) || w->sampled_ms == now) continue;

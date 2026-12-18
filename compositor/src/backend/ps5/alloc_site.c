@@ -18,6 +18,7 @@
 #include <wlr/util/log.h>
 
 #include "../../../../common/census/ps5wl_census.h"
+#include "../../../../common/census/ps5wl_heap_account.h"
 
 #if PS5WL_PROCESS_ALLOC
 /* -Dprocess_alloc=true with the census: the census wrappers are the executable's only heap wrap, and the heap itself is the process
@@ -155,11 +156,13 @@ static void emit(void *ctx, const char *line) {
 	wlr_log(WLR_INFO, "%s", line);
 }
 
+/* The executable is module 0 of the census: registered before main so every site and ledger row resolves to it from the first allocation. */
+__attribute__((constructor)) static void register_executable(void) {
+	ps5wl_census_module_from_elf(&__ehdr_start, "ps5wl");
+}
+
 void ps5wl_alloc_site_report(void) {
-	static bool registered;
-	if (!registered) {
-		registered = true;
-		ps5wl_census_module_from_elf(&__ehdr_start, "ps5wl");
-	}
-	ps5wl_census_report(emit, NULL, NULL, 24);
+	/* The 15 s memory sample: the by-site census (eight sites per ranking) and the heap accounting lines (totals, owners, modules, threads, top sites). */
+	ps5wl_census_report(emit, NULL, NULL, 8);
+	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
 }

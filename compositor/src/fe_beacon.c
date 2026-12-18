@@ -67,6 +67,8 @@ extern int ps5wl_fe_ctl_inflight(char *buf, size_t cap) __attribute__((weak));
 extern int ps5wl_fe_ctl_lines(char *buf, size_t cap) __attribute__((weak));
 extern int ps5wl_fe_rammap_lines(char *buf, size_t cap) __attribute__((weak));
 extern int ps5_backend_flip_line(char *buf, size_t cap) __attribute__((weak));
+/* Heap accounting (common/census/ps5wl_heap_account.c): one summary line with the 5 s beacon. */
+extern size_t ps5wl_heap_account_summary(char *buf, size_t cap) __attribute__((weak));
 
 size_t fe_beacon_format(char *buf, size_t cap, const struct fe_beacon_sample *s) {
 	if (!cap)
@@ -269,6 +271,11 @@ void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 
 	if (seq % 5 != 0)
 		return;
+	if (ps5wl_heap_account_summary) {
+		char heap[FE_BEACON_LINE_MAX + 1];
+		if (ps5wl_heap_account_summary(heap, sizeof(heap)))
+			ps5log("fe: %s", heap);
+	}
 #ifdef PS5WL_PS5
 	/* The direct-memory scan walks Sony's map: every fifth second only. */
 	int64_t physical = -1;

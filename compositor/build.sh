@@ -134,7 +134,7 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Dlog_verbose=${PS5WL_LOG_VERBOSE:-false}")
     args+=("-Dzc_trace=${PS5WL_ZC_TRACE:-false}" "-Dradv_debug=${PS5WL_RADV_DEBUG:-}")
     args+=("-Ddisplay_pipe=${PS5WL_DISPLAY_PIPE:-false}")
-    args+=("-Dalloc_census=${PS5WL_ALLOC_CENSUS:-false}")
+    args+=("-Dalloc_census=${PS5WL_ALLOC_CENSUS:-true}")   # heap accounting by thread/owner/module (common/census), on in releases; PS5WL_ALLOC_CENSUS=false for a build without
     args+=("-Dflip_timing=${PS5WL_FLIP_TIMING:-false}")
     if [[ ${PS5WL_SESSION:-false} == true ]]; then
         # Guest-session build (ps5wl owns the Linux guest; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).  Inputs come from the lkl-kernel tree and the patched loader
