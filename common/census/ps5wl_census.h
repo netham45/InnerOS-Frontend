@@ -37,6 +37,9 @@ int ps5wl_census_module_from_elf(const void *ehdr, const char *fallback);
 /* Registers every object the dynamic loader lists (dl_iterate_phdr), skipping the SDK's libSce and libkernel objects and objects already registered; returns the
  * number added (0 when the loader has no dl_iterate_phdr).  Not async-signal-safe and not for an allocation hook: call it from the periodic report. */
 unsigned ps5wl_census_modules_from_loader(void);
+/* "census: module name=<n> base=0x<b> end=0x<e> build_id=<hex or ->" for the module at `index` of the table (registration order); 0 when there is none.  The GNU build id is what tells a
+ * readout which release's unstripped object a module+offset in the log belongs to (tools/venus-pc-readout.py checks it). */
+int ps5wl_census_module_line(unsigned index, char *out, size_t n);
 /* pc -> registered module name and offset, no allocation, no lock, no stdio: for a fatal signal handler.  `*name` points into the module table.  0 when no module holds pc. */
 int ps5wl_census_pc_module(uintptr_t pc, const char **name, uintptr_t *offset);
 

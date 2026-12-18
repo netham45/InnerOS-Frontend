@@ -56,6 +56,8 @@ struct seg {
 struct mod {
     char name[48];
     uintptr_t base, end;
+    unsigned char build_id[20];
+    uint8_t build_id_len;       /* 0: unknown (a loader that maps no PT_NOTE, or an ELF-header registration) */
 };
 
 struct class_counter {
@@ -475,19 +477,44 @@ void ps5wl_census_map(const void *addr, size_t len, const uintptr_t pcs[PS5WL_CE
 
 /* ---- modules ---- */
 
-void ps5wl_census_module(const char *name, uintptr_t base, uintptr_t end)
+static void module_add(const char *name, uintptr_t base, uintptr_t end, const unsigned char *build_id, unsigned build_id_len)
 {
     while (!trylock(&module_lock)) {}
     unsigned n = atomic_load_explicit(&module_count, RELAXED);
     for (unsigned i = 0; i < n; ++i)
-        if (modules[i].base == base) { unlock(&module_lock); return; }
+        if (modules[i].base == base) {
+            if (!modules[i].build_id_len && build_id_len) {          /* registered without an id (the ELF-header path): the loader walk supplies it */
+                memcpy(modules[i].build_id, build_id, build_id_len);
+                modules[i].build_id_len = (uint8_t)build_id_len;
+            }
+            unlock(&module_lock);
+            return;
+        }
     if (n < MAX_MODULES) {
         snprintf(modules[n].name, sizeof(modules[n].name), "%s", name ? name : "?");
         modules[n].base = base;
         modules[n].end = end;
+        modules[n].build_id_len = (uint8_t)(build_id_len <= sizeof(modules[n].build_id) ? build_id_len : 0);
+        if (modules[n].build_id_len) memcpy(modules[n].build_id, build_id, modules[n].build_id_len);
         atomic_store_explicit(&module_count, n + 1, memory_order_release);
     }
     unlock(&module_lock);
+}
+
+void ps5wl_census_module(const char *name, uintptr_t base, uintptr_t end)
+{
+    module_add(name, base, end, NULL, 0);
+}
+
+int ps5wl_census_module_line(unsigned index, char *out, size_t n)
+{
+    if (index >= atomic_load_explicit(&module_count, memory_order_acquire)) return 0;
+    char hex[2 * sizeof(modules[0].build_id) + 1] = "-";
+    for (unsigned i = 0; i < modules[index].build_id_len; ++i)
+        snprintf(hex + 2 * i, sizeof(hex) - 2 * i, "%02x", modules[index].build_id[i]);
+    snprintf(out, n, "census: module name=%s base=0x%llx end=0x%llx build_id=%s", modules[index].name, (unsigned long long)modules[index].base,
+             (unsigned long long)modules[index].end, hex);
+    return 1;
 }
 
 struct elf_ehdr {
@@ -547,6 +574,32 @@ int ps5wl_census_module_from_elf(const void *ehdr_ptr, const char *fallback)
 struct loader_walk {
     unsigned added;
 };
+/* The GNU build id of a loaded object: the PT_NOTE segments' NT_GNU_BUILD_ID note.  Offsets in a sampler line (module+0xoff) only mean something against the exact build, and a
+ * log carried no way to tell which release's unstripped objects to use: a readout against the wrong build names plausible functions (pf189 symbols on a pf184 run put a
+ * descriptor update in vkr_context_create_resource).  Best effort, bounded by each note segment; 0 bytes when the loader maps no notes. */
+static unsigned loader_build_id(const struct dl_phdr_info *info, unsigned char out[20])
+{
+    for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type != 4) continue;
+        const unsigned char *p = (const unsigned char *)((uintptr_t)info->dlpi_addr + (uintptr_t)info->dlpi_phdr[i].p_vaddr);
+        const unsigned char *end = p + (uintptr_t)info->dlpi_phdr[i].p_memsz;
+        while ((size_t)(end - p) >= 12) {
+            uint32_t namesz, descsz, type;
+            memcpy(&namesz, p, 4);
+            memcpy(&descsz, p + 4, 4);
+            memcpy(&type, p + 8, 4);
+            const size_t name_len = ((size_t)namesz + 3u) & ~(size_t)3u, desc_len = ((size_t)descsz + 3u) & ~(size_t)3u;
+            if (name_len > (size_t)(end - p) - 12 || desc_len > (size_t)(end - p) - 12 - name_len) break;
+            if (type == 3 && namesz == 4 && !memcmp(p + 12, "GNU", 4) && descsz && descsz <= 20) {
+                memcpy(out, p + 12 + name_len, descsz);
+                return descsz;
+            }
+            p += 12 + name_len + desc_len;
+        }
+    }
+    return 0;
+}
+
 static int loader_module(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
@@ -565,7 +618,9 @@ static int loader_module(struct dl_phdr_info *info, size_t size, void *data)
         if (*p == '/') name = p + 1;
     if (!strncmp(name, "libSce", 6) || !strncmp(name, "libkernel", 9)) return 0;
     const unsigned before = atomic_load_explicit(&module_count, memory_order_acquire);
-    ps5wl_census_module(name, lo, hi);
+    unsigned char id[20];
+    const unsigned id_len = loader_build_id(info, id);
+    module_add(name, lo, hi, id, id_len);
     if (atomic_load_explicit(&module_count, memory_order_acquire) != before) walk->added++;
     return 0;
 }

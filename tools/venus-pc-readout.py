@@ -23,6 +23,34 @@ import sys
 PC_LINE = re.compile(r'\[(\d+) ms\].*gpud venus pc tid=(\d+) ctx=(\d+) ring=([0-9a-f]+) op=(\d+) n=(\d+) pc=(\S+) sym=(\S+) example_frames=(\S+?),(\S+?) ')
 SCHED = re.compile(r'gpud venus sched role=ring tid=\d+ ctx=(\d+) ring=([0-9a-f]+) cap=(\d+)')
 LOC = re.compile(r'^(.+)\+0x([0-9a-fA-F]+)$')
+MODULE_LINE = re.compile(r'census: module name=(\S+) base=0x[0-9a-f]+ end=0x[0-9a-f]+ build_id=([0-9a-f]+|-)')
+
+
+def file_build_id(path):
+    """The GNU build id of an ELF file ('' when it has none or readelf is missing)."""
+    try:
+        out = subprocess.run(['readelf', '-n', path], capture_output=True, text=True, errors='replace').stdout
+    except OSError:
+        return ''
+    m = re.search(r'Build ID: *([0-9a-f]+)', out)
+    return m.group(1) if m else ''
+
+
+def check_build_ids(symbols, used_ids):
+    """Lines naming every module whose symbols are not the build that ran (empty when they all match or the log carries no ids).  A readout against the wrong release's
+    unstripped objects names plausible functions: pf189's symbols on a pf184 run put a descriptor update in vkr_context_create_resource."""
+    lines, unchecked = [], set()
+    for (name, ran), n in sorted(used_ids.items(), key=lambda kv: -kv[1]):
+        path = os.path.join(symbols.directory, name) if symbols.directory else ''
+        if not ran:
+            unchecked.add(name)
+        elif path and os.path.exists(path):
+            have = file_build_id(path)
+            if have and have != ran:
+                lines.append(f'BUILD MISMATCH {name}: the log ran build id {ran}, the symbols file is {have} ({n} samples)')
+    if unchecked and not lines:
+        print('note: the log names no build id for ' + ', '.join(sorted(unchecked)) + ' (runs before the `census: module` lines): the symbols are not verified', file=sys.stderr)
+    return lines
 
 
 class Module:
@@ -88,19 +116,25 @@ def main():
     ap.add_argument('--ring-class', choices=('compile', 'main', 'all'), default='all')
     ap.add_argument('--from-ms', type=int, default=0)
     ap.add_argument('--to-ms', type=int, default=1 << 62)
+    ap.add_argument('--force', action='store_true', help='read the samples against symbols whose build id differs from the one the log names')
     a = ap.parse_args()
 
     symbols, ops = Symbols(a.symbols), read_ops(a.ops)
     caps = {}
     samples = []
+    cur_ids = {}                     # module name -> build id of the last `census: module` line seen (the run that logged the samples after it)
     for line in open(a.log, errors='replace'):
         s = SCHED.search(line)
         if s:
             caps[(int(s.group(1)), s.group(2))] = int(s.group(3))
             continue
+        mod = MODULE_LINE.search(line)
+        if mod:
+            cur_ids[mod.group(1)] = None if mod.group(2) == '-' else mod.group(2)
+            continue
         m = PC_LINE.search(line)
         if m and a.from_ms <= int(m.group(1)) <= a.to_ms:
-            samples.append(m)
+            samples.append((m, dict(cur_ids)))
     if not samples:
         print('no `gpud venus pc` lines in the window')
         return 1
@@ -108,7 +142,8 @@ def main():
     per_op = collections.defaultdict(lambda: collections.Counter())
     overall = collections.Counter()
     total = used = 0
-    for m in samples:
+    used_ids = collections.Counter()
+    for m, ids in samples:
         n = int(m.group(6))
         total += n
         cap = caps.get((int(m.group(3)), m.group(4)))
@@ -122,7 +157,18 @@ def main():
             where = 'WAIT in ' + symbols.resolve(m.group(9)) + f' (via {leaf})'
         per_op[op][where] += n
         overall[where] += n
+        for loc in ((m.group(9),) if is_wait(leaf) else (leaf,)):
+            lm = LOC.match(loc)
+            if lm:
+                used_ids[(lm.group(1), ids.get(lm.group(1)))] += n
 
+    mismatch = check_build_ids(symbols, used_ids)
+    if mismatch:
+        for line in mismatch:
+            print(line, file=sys.stderr)
+        if not a.force:
+            print('refusing to attribute samples to the wrong build (--force prints them anyway)', file=sys.stderr)
+            return 2
     print(f'{len(samples)} bins, {total} samples in the log window, {used} in the selected rings ({a.ring_class})')
     if not used:
         return 1

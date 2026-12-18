@@ -176,6 +176,13 @@ void ps5wl_alloc_site_report(void) {
 		snprintf(modules_line, sizeof(modules_line), "census: modules registered from the loader +%u", modules_added);
 		emit(NULL, modules_line);
 	}
+	/* One line per module, once, with its build id: the offsets of the Venus PC sampler and of a fatal frame are read against the release's unstripped objects. */
+	static unsigned modules_logged;
+	char module_line[192];
+	while (ps5wl_census_module_line(modules_logged, module_line, sizeof(module_line))) {
+		emit(NULL, module_line);
+		modules_logged++;
+	}
 	ps5wl_census_report(emit, NULL, NULL, 8);
 	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
 	struct ps5wl_bigheap_stats b;

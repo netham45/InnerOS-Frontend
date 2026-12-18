@@ -46,7 +46,7 @@ class Readout(unittest.TestCase):
         src.write_text(LIB_C)
         cls.sym = cls.tmp / 'sym'
         cls.sym.mkdir()
-        subprocess.run(['gcc', '-shared', '-fPIC', '-O1', '-o', str(cls.sym / 'libvulkan.so.1'), str(src)], check=True)
+        subprocess.run(['gcc', '-shared', '-fPIC', '-O1', '-Wl,--build-id=sha1', '-o', str(cls.sym / 'libvulkan.so.1'), str(src)], check=True)
         cls.off = symbol_offsets(cls.sym / 'libvulkan.so.1')
         (cls.tmp / 'defs.h').write_text(DEFINES)
 
@@ -59,6 +59,7 @@ class Readout(unittest.TestCase):
         log.write_text('\n'.join(lines) + '\n')
         r = subprocess.run([sys.executable, str(self.tool), str(log), '--symbols', str(self.sym), '--ops', str(self.tmp / 'defs.h'), *args],
                            capture_output=True, text=True)
+        self.err = r.stderr
         return r.returncode, r.stdout
 
     def test_functions_per_command(self):
@@ -105,12 +106,45 @@ class Readout(unittest.TestCase):
         self.assertIn('libunknown.so+0x10', out)
         self.assertIn('libvulkan.so.1+0x7fffff', out)
 
+    def build_id(self):
+        out = subprocess.run(['readelf', '-n', str(self.sym / 'libvulkan.so.1')], capture_output=True, text=True, check=True).stdout
+        return re.search(r'Build ID: *([0-9a-f]+)', out).group(1)
+
+    def test_build_id_of_the_run_must_match_the_symbols(self):
+        a = self.off['aco_live_var_analysis']
+        sample = pc_line(1000, '7f01', 66, 30, f'libvulkan.so.1+{a + 8:#x}')
+        module = '[900 ms] ps5wl-compositor: census: module name=libvulkan.so.1 base=0x4000000 end=0x5000000 build_id=%s'
+        rc, out = self.run_tool([module % self.build_id(), sample])
+        self.assertEqual(rc, 0)                                    # the run is the build the symbols are from
+        self.assertNotIn('MISMATCH', self.err)
+        self.assertIn('aco_live_var_analysis', out)
+        rc, out = self.run_tool([module % ('ab' * 20), sample])
+        self.assertEqual(rc, 2)                                    # another release's objects: refused, nothing attributed
+        self.assertIn('BUILD MISMATCH libvulkan.so.1', self.err)
+        self.assertNotIn('aco_live_var_analysis', out)
+        rc, out = self.run_tool([module % ('ab' * 20), sample], '--force')
+        self.assertEqual(rc, 0)
+        self.assertIn('BUILD MISMATCH', self.err)
+        self.assertIn('aco_live_var_analysis', out)
+
+    def test_log_without_build_ids_is_read_with_a_note(self):
+        a = self.off['aco_live_var_analysis']
+        rc, out = self.run_tool([pc_line(1000, '7f01', 66, 30, f'libvulkan.so.1+{a + 8:#x}')])
+        self.assertEqual(rc, 0)
+        self.assertIn('names no build id for libvulkan.so.1', self.err)
+        rc, out = self.run_tool(['[900 ms] ps5wl-compositor: census: module name=libvulkan.so.1 base=0x4000000 end=0x5000000 build_id=-',
+                                 pc_line(1000, '7f01', 66, 30, f'libvulkan.so.1+{a + 8:#x}')])
+        self.assertEqual(rc, 0)
+        self.assertIn('names no build id', self.err)
+
 
 MUTANTS = {
     'symbol-after-its-end': ("i = bisect.bisect_right(self.addrs, offset) - 1", "i = bisect.bisect_right(self.addrs, offset)"),
     'wait-not-attributed': ("if is_wait(leaf):", "if False:"),
     'ring-class-ignored': ("if (a.ring_class == 'compile' and (cap is None or cap >= 65536))", "if (False and (cap is None or cap >= 65536))"),
     'window-ignored': ("a.from_ms <= int(m.group(1)) <= a.to_ms", "True"),
+    'build-id-mismatch-undetected': ("if have and have != ran:", "if False:"),
+    'build-id-mismatch-not-refused': ("            return 2\n    print(f'{len(samples)} bins", "            pass\n    print(f'{len(samples)} bins"),
     'no-samples-ok': ("        print('no `gpud venus pc` lines in the window')\n        return 1", "        print('no `gpud venus pc` lines in the window')\n        return 0"),
 }
 

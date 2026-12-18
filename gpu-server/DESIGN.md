@@ -1434,6 +1434,10 @@ below, so 1/256 of the main ring's batches take the generic path) and the PC sam
 samples a second over all rings, each a signal to a ring thread inside a batch, reported every 10 s as the 24 hottest (ring thread, command, leaf PC) bins).
 Measured on the Linux host (`tests/venus-pc-overhead.c`, 1 and 12 busy ring threads): the sampled threads' slowdown is 0.35% with all 133 samples/s on one thread
 and within the ±1% run-to-run noise with twelve; not measured on the console. `tools/venus-pc-readout.py LOG --symbols DIR` turns the offsets into functions per command.
+The offsets only mean something against the exact build that ran: the compositor logs one `census: module name=<n> base=0x.. end=0x.. build_id=<GNU build id>` line per loaded object (`ps5wl_census_module_line`,
+once, from the 15 s memory sample) and the readout compares each module it symbolizes with the build id of the file in `--symbols`, refusing (exit 2, `BUILD MISMATCH` on stderr; `--force` overrides) when they differ.
+It was added after a BL4 readout against pf189's objects of a pf184 run put a descriptor update in `vkr_context_create_resource` and sent a profile review down the wrong functions (the run's own `Bundle: build frontend`
+line in the manager log, and the symbols that put the hot offsets in `vkr_dispatch_vkUpdateDescriptorSets`, gave pf184).  A log from before the lines is read with a note that nothing is verified.
 The sampler's signal reaches ring threads inside any blocking call, so every call a ring or compile thread can be in was audited (`ps5_sampler_signal.h` has the rules):
 pthread mutexes and condition variables (libthr return spuriously on a signal), `poll` loops (the sync-file wait retries), pipe/file reads and writes (SA_RESTART; the
 log writers loop on EINTR) and the renderer's own `nanosleep`s (early return only re-checks a condition) tolerate it. `radv_ps5_sleep_us` (the winsys' poll-loop sleep,
@@ -2325,3 +2329,24 @@ the later 300 MB of log 210 of 2,580 slow graphics creates waited (8%), 105 s of
 threads.  This is not lock contention: the waiter costs no CPU and waits exactly the owner's remaining compile, which is what a duplicate compile would cost in wall time (plus the CPU of a second compile on a
 saturated console).  There is nothing to change in the wait; it shrinks as the owner's compile does, which is what the slab and the C++ `new` coverage are for (the mutex the owner sleeps on).  (The mapping of
 `libvulkan+0x3a940a` to `radv_pipeline_inflight_begin` rests on the numbers above and the patch's structure; no libvulkan with symbols is available off the CI build.)
+
+#### BL4 in game on pf184 (collector pf95b, compositor clock 8.35-8.94 Ms): what the ring, the guest and the cache say
+
+Binaries: the run's manager log names frontend pf184 (launcher pf150), and only pf184's unstripped objects put the hot offsets in the right functions (pf189's did not).  Frames (`gpipe f`, one
+per game frame): 16.7 ms apart while the menu runs, then 80-500 ms apart for most of the 9 minutes in game (2-10 fps, 19 at best); end-to-end latency per frame stays 1-5 ms, so the time is
+before the frame is submitted, not in the flip.  The compositor's own flips stay at 55-60 a second throughout.
+
+- **The main ring (ctx 45, 128 KiB) is busy, not saturated.**  In the heaviest windows it moves 0.97 GB and 7.3 M top-level commands per 15 s (65 MB/s, 480 k commands/s, 133 B each), `batch_wall`
+  59-72 % of the window, thread CPU 66-89 % (the rest polling), 1.7 commands per batch on average, 1.2 us per command all-in.  A batch as large as the whole ring (131 k, 1100-1400 commands) happens,
+  so bursts fill it; the average batch is two commands, so the consumer mostly waits for the guest.  `sampled_ops`: vkUpdateDescriptorSets (79) is 94 % of the timed time at 4.9 us a call, but those
+  are the timed batches: each timed command pays two `venus_thread_cpu_ns` syscalls (15 % of the op-79 PC samples sit in them), so 4.9 us is the cost of being measured; the all-in figure above is the real one.
+- **The PC samples of op 79** (pf184 symbols): `vkr_context_publish_ring_head` after the `xchg` that publishes the head 20 %, memcpy/memset in Sony's libc 24 %, the timing calls 15 %, object table
+  lookups and `vn_decode_VkDescriptorSet_lookup` 10 %, the native `radv_UpdateDescriptorSets` 8 %.  The driver call is the smallest part; the rest is per-batch cost with batches of two commands.
+- **Pipeline creation** is 74 % of all ring PC samples (compile rings of ctx 45) and almost all of it is waiting: 3428 samples in `mesa_db_lock` (the owned DB's `flock_mtx`) from
+  `mesa_cache_db_read_entry`, 3079 in a write/read syscall under that lock, `mesa_db_write_times` every 256 hits.  1211 `radv/ps5 slow pipeline` lines (>= 250 ms; median 289 ms wall, 0 CPU, no
+  compile, no wait) are cache hits queued behind one another; from 8.76 Ms real compiles follow (compile_ms 74 s in one 30 s window: the new build's cache id, every pipeline a miss).
+- **The guest is memory starved** (mem=3904 MiB, `MemTotal` 3835 MiB for the whole window: the balloon did not move): MemAvailable 190-470 MiB, page cache 430-680 MiB, 1-5 k major faults and 2-10 k file refaults a second, 5-25 MiB/s
+  of swap, PSI memory some 3-36 % (avg10), iowait 5-35 % of all CPUs.  Guest CPU is 5-12 % overall (about 1.5 cores): no guest thread is CPU-bound.
+- **What follows**: the ring's per-command cost is worth cutting only where the game outruns it (the burst windows, 8.43-8.53 Ms, ~10 fps); the long gaps in windows with a quiet ring (8.55-8.76 Ms, 1-3 fps) are
+  the game waiting for something the host does not show: pipelines (the cache lock), memory (refaults and swap), or the guest's own threads.  The descriptor volume (26-48 k updates a frame) is decided by
+  the guest's vkd3d-proton and Venus encoder, stock userland: no update-template or push-descriptor path reaches the host as anything but vkUpdateDescriptorSets writes.

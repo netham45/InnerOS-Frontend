@@ -25,6 +25,26 @@ int main(void)
     assert(ps5wl_census_pc_module((uintptr_t)&getppid, &libc_name, &libc_offset) && strstr(libc_name, "libc"));
     printf("getppid -> %s+0x%lx\n", libc_name, (unsigned long)libc_offset);
     assert(ps5wl_census_modules_from_loader() == 0);                        /* already registered by base */
+    /* Every registered object has a log line; the executable's (built with --build-id) carries its GNU build id, which must equal the one the file says. */
+    {
+        char line[192], want[64] = "", cmd[160];
+        snprintf(cmd, sizeof(cmd), "readelf -n /proc/%d/exe 2>/dev/null | sed -n 's/.*Build ID: *//p'", (int)getpid());
+        FILE *p = popen(cmd, "r");
+        if (p) { if (fgets(want, sizeof(want), p)) want[strcspn(want, "\n")] = 0; pclose(p); }
+        unsigned lines = 0, exe_with_id = 0;
+        for (unsigned i = 0; ps5wl_census_module_line(i, line, sizeof(line)); ++i) {
+            lines++;
+            assert(!strncmp(line, "census: module name=", 20) && strstr(line, " base=0x") && strstr(line, " end=0x") && strstr(line, " build_id="));
+            if (strstr(line, "modules-loader") || strstr(line, "name=ps5wl ")) {
+                const char *id = strstr(line, "build_id=") + 9;
+                printf("%s\n", line);
+                assert(want[0] && !strcmp(id, want));       /* not "-": the note was found and read whole */
+                exe_with_id++;
+            }
+        }
+        assert(lines >= added && exe_with_id == 1);
+        assert(!ps5wl_census_module_line(lines, line, sizeof(line)));
+    }
     assert(!ps5wl_census_pc_module(0x10, &name, &offset));
     struct ps5wl_census_module_row rows[72];
     const unsigned n = ps5wl_census_modules_live(rows, 72);
