@@ -10,6 +10,7 @@
  *
  *    cc -O1 -Wall -Werror -pthread -I <winsys/ps5 dir> -I <dir of the .inc files> radv-ps5-feeder.c -o radv-ps5-feeder && ./radv-ps5-feeder */
 #define _GNU_SOURCE
+#include <assert.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -27,6 +28,7 @@
 #define RADV_PS5_RING_WORDS (4u * 1024u * 1024u) /* the 16 MiB ring */
 #define RADV_PS5_LARGE_BYTES UINT64_C(0x200000)
 #define OS_TIMEOUT_INFINITE UINT64_MAX
+#define MAX2(a, b) ((a) > (b) ? (a) : (b))
 #define align(v, a) (((v) + (a) - 1) & ~((a) - 1))
 
 typedef pthread_mutex_t simple_mtx_t;
@@ -72,9 +74,14 @@ struct radv_ps5_queue {
    uint32_t in_flight_count;
    uint64_t in_flight_words;
    uint32_t staged_pending;
+   uint64_t submitted_seq;
    bool lost;
    volatile uint32_t *marker;
 };
+/* radv_ps5_winsys.h */
+bool radv_ps5_queue_hold(struct radv_ps5_queue *queue);
+void radv_ps5_queue_release(struct radv_ps5_queue *queue);
+
 static struct radv_ps5_queue the_queue = {.submit_lock = PTHREAD_MUTEX_INITIALIZER};
 static uint32_t marker_word;
 static unsigned dedicated_live;
@@ -274,7 +281,6 @@ static simple_mtx_t radv_ps5_agc_lock = SIMPLE_MTX_INITIALIZER;
 #include "radv-ps5-feeder.inc"
 
 /* What radv_ps5_cs_submit does once a submission is planned, under submit_lock. */
-static uint64_t submitted_seq;
 
 struct submit_opts {
    unsigned parts;
@@ -286,8 +292,8 @@ fake_submit(uint32_t count, struct submit_opts o)
 {
    struct radv_ps5_queue *const queue = &the_queue;
    simple_mtx_lock(&queue->submit_lock);
-   const uint64_t seq = submitted_seq + 1;
-   submitted_seq = seq;
+   const uint64_t seq = the_queue.submitted_seq + 1;
+   the_queue.submitted_seq = seq;
    bool staged = false;
    uint32_t *const words = radv_ps5_queue_place(queue, count, seq, &staged);
    CHECK(words);
@@ -382,7 +388,7 @@ static unsigned
 event_after_submit(unsigned n, uint32_t count, bool pattern)
 {
    reset();
-   const uint64_t base = submitted_seq;
+   const uint64_t base = the_queue.submitted_seq;
    mtx_lock(&gpu_lock);
    gate_seq = base + 1;
    verify_words = pattern;
@@ -444,7 +450,7 @@ static void
 test_event_after_submit_large(void)
 {
    reset();
-   const uint64_t base = submitted_seq;
+   const uint64_t base = the_queue.submitted_seq;
    mtx_lock(&gpu_lock);
    gate_seq = base + 1;
    verify_words = true;
@@ -477,7 +483,7 @@ static void
 test_staging_keeps_sequence_order(void)
 {
    reset();
-   const uint64_t base = submitted_seq;
+   const uint64_t base = the_queue.submitted_seq;
    mtx_lock(&gpu_lock);
    gate_seq = base + 1;
    verify_words = true;
@@ -513,7 +519,7 @@ static void
 test_many_submitters(void)
 {
    reset();
-   const uint64_t base = submitted_seq;
+   const uint64_t base = the_queue.submitted_seq;
    enum { THREADS = 4, EACH = 250 };
    struct app apps[THREADS];
    thrd_t threads[THREADS];
@@ -537,13 +543,95 @@ test_many_submitters(void)
    mtx_unlock(&gpu_lock);
 }
 
+/* A sparse bind holds the queue (radv_ps5_queue_hold): the hold returns once every submission published before it has completed, the
+ * feeder hands over nothing published meanwhile, and the submitters are not held up. */
+static volatile bool hold_returned, hold_release, hold_ok;
+static uint64_t bind_completed, bind_handed;
+
+static int
+hold_body(void *unused)
+{
+   (void)unused;
+   const bool ok = radv_ps5_queue_hold(&the_queue);
+   mtx_lock(&gpu_lock);
+   bind_completed = gpu_completed;
+   bind_handed = handed;
+   mtx_unlock(&gpu_lock);
+   hold_ok = ok;
+   hold_returned = true;
+   while (!hold_release)
+      usleep(1000);
+   if (ok)
+      radv_ps5_queue_release(&the_queue);
+   return 0;
+}
+
+static void
+test_hold_orders_binds(void)
+{
+   reset();
+   const uint64_t base = the_queue.submitted_seq;
+   mtx_lock(&gpu_lock);
+   gate_seq = base + 1;
+   mtx_unlock(&gpu_lock);
+   const struct submit_opts one = {.parts = 1};
+   fake_submit(1000, one); /* base + 1, stuck until the event */
+   fake_submit(1000, one); /* base + 2 */
+   hold_returned = hold_release = hold_ok = false;
+   thrd_t holder;
+   CHECK(thrd_create(&holder, hold_body, NULL) == thrd_success);
+   usleep(100000);
+   CHECK(!hold_returned); /* the submissions before it have not completed */
+   /* the submitters are not held up, by the hold or by the wait for it */
+   fake_submit(1000, one); /* base + 3 */
+   fake_submit(1000, one); /* base + 4 */
+   usleep(100000);
+   CHECK(!hold_returned);
+   set_event();
+   const uint64_t until = os_time_get_nano() + UINT64_C(10000000000);
+   while (!hold_returned && os_time_get_nano() < until)
+      usleep(1000);
+   CHECK(hold_returned && hold_ok);
+   CHECK(bind_completed >= base + 2); /* what was published before the hold has run... */
+   CHECK(bind_handed == 2);           /* ... and nothing published after it was handed over */
+   /* while the hold lasts the GPU is given nothing: the queue is idle for the bind */
+   usleep(100000);
+   mtx_lock(&gpu_lock);
+   CHECK(handed == 2 && gpu_completed == base + 2);
+   mtx_unlock(&gpu_lock);
+   fake_submit(1000, one); /* base + 5, published during the hold */
+   usleep(50000);
+   mtx_lock(&gpu_lock);
+   CHECK(handed == 2);
+   mtx_unlock(&gpu_lock);
+   hold_release = true;
+   thrd_join(holder, NULL);
+   CHECK(wait_completed(base + 5, 10));
+   mtx_lock(&gpu_lock);
+   CHECK(handed == 5);
+   for (unsigned i = 0; i < handed; i++)
+      CHECK(handed_seq[i] == base + i + 1);
+   mtx_unlock(&gpu_lock);
+   /* an idle queue is held and released at once, and two holds are two */
+   CHECK(radv_ps5_queue_hold(&the_queue));
+   CHECK(radv_ps5_queue_hold(&the_queue));
+   radv_ps5_queue_release(&the_queue);
+   fake_submit(1000, one);
+   usleep(50000);
+   mtx_lock(&gpu_lock);
+   CHECK(handed == 5);
+   mtx_unlock(&gpu_lock);
+   radv_ps5_queue_release(&the_queue);
+   CHECK(wait_completed(base + 6, 10));
+}
+
 /* The first use of a tessellation factor ring rides on a submission: the submitter does not wait, the feeder makes the AGC calls once
  * every submission before it has completed and before it is handed over. */
 static void
 test_tess_ring_change(void)
 {
    reset();
-   const uint64_t base = submitted_seq;
+   const uint64_t base = the_queue.submitted_seq;
    mtx_lock(&gpu_lock);
    gate_seq = base + 2;
    mtx_unlock(&gpu_lock);
@@ -573,7 +661,7 @@ static void
 test_agc_refuses(void)
 {
    reset();
-   const uint64_t base = submitted_seq;
+   const uint64_t base = the_queue.submitted_seq;
    mtx_lock(&gpu_lock);
    fail_seq = base + 3;
    mtx_unlock(&gpu_lock);
@@ -609,6 +697,7 @@ main(void)
    test_staging_keeps_sequence_order();
    test_event_after_submit_over_records();
    test_many_submitters();
+   test_hold_orders_binds();
    test_tess_ring_change();
    test_agc_refuses();
 

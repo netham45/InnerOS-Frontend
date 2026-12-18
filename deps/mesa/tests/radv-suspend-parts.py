@@ -175,6 +175,25 @@ def main():
     check(re.search(r'#define RADV_PS5_HW_SUBMISSION_LIMIT 2u', header) and 'radv_ps5_feed_decide(' in header,
           'the limit is 2, amdgpu_sched_hw_submission\'s default')
 
+    # patch 0116: a sparse bind holds the queue (the GPU runs only what was published before, the feeder hands over nothing later) instead
+    # of waiting once for a snapshot of the published submissions
+    bo = (winsys / 'radv_ps5_bo.c').read_text()
+    begin = function_body(bo, 'radv_ps5_sparse_bind_begin') or ''
+    end_ = function_body(bo, 'radv_ps5_sparse_bind_end') or ''
+    bind = function_body(bo, 'radv_ps5_buffer_virtual_bind') or ''
+    check('radv_ps5_queue_hold(queue)' in begin and 'radv_ps5_queue_release(queue)' in end_ and 'radv_ps5_queue_wait' not in begin + end_ + bind,
+          'the bind scope holds and releases the queue and waits for no snapshot')
+    check(re.search(r'if \(!scoped\) \{[^}]*radv_ps5_queue_hold\(queue\)', bind) and bind.count('radv_ps5_queue_release(queue)') == 2
+          and 'bind_scope.waited' not in bo, 'a bind outside a scope holds the queue itself, and releases it on every path')
+    hold = function_body(cs, 'radv_ps5_queue_hold') or ''
+    check('queue->submitted_seq' in hold and 'simple_mtx_lock(&queue->submit_lock)' in hold and 'holds++' in hold
+          and 'radv_ps5_queue_wait_seq(queue, target, OS_TIMEOUT_INFINITE)' in hold and 'radv_ps5_queue_release(queue)' in hold,
+          'the hold registers under submit_lock, then waits for everything published or committed before it')
+    feeder = function_body(cs, 'radv_ps5_feeder_body') or ''
+    check(re.search(r'while \(radv_ps5_feeder\.holds && job->issue\.seq > radv_ps5_feeder\.hold_seq\)\s*cnd_wait', feeder)
+          and 'radv_ps5_feeder.handing = job->issue.seq;' in feeder and feeder.index('radv_ps5_feeder.holds') < feeder.index('radv_ps5_feed_decide('),
+          'the feeder hands over nothing published after a hold until it is released')
+
     check('RADV_PS5_SUSPEND_PART_DW' in header and 'RADV_PS5_BACKLOG_MAX_DW' in header, 'the constants are in radv_ps5_suspend.h')
 
     # patch 0089: every part starts with the drain and the preamble, every part but the last ends drained and written back, and

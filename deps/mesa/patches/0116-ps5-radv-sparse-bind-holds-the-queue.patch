@@ -1,0 +1,236 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] radv/ps5: a sparse bind holds the queue: the GPU runs only what was published before it and the feeder hands over nothing published meanwhile
+
+A sparse bind changes the GPU's page tables at once (a fixed kernel remap), so the GPU must have run everything that could see the old mapping and must run nothing while
+the remap is made (Borderlands 4 hangs the GPU right after 2853 binds made unwaited). The winsys waited once, at the start of the bind scope, for the sequence number published
+at that moment (and again in a bind that found a later one). A submission published by another thread after that snapshot, while the wait was in progress or while the binds
+were made, was handed to AGC at once and could run during the remap; since the software queue (0113, 0115) the wait is also for a queue of any depth.
+
+radv_ps5_queue_hold (radv_ps5_cs.c) registers a hold under submit_lock (so every submission published before it has a sequence number up to the one it records), then waits for
+the GPU to complete everything published before it and everything the feeder had already committed to hand to AGC. Until radv_ps5_queue_release the feeder hands over nothing
+published later; the submitters are not held up, what they publish waits in the software queue. amdgpu orders a VM update with the jobs of the ring the same way. The bind scope
+(radv_ps5_sparse_bind_begin/end) is one hold; a bind outside a scope holds the queue for itself. Binds in a scope no longer wait again when another thread publishes.
+
+The bind path was otherwise ordered correctly with the feeder and staging: a bind is a CPU-synchronous remap in the calling thread, a submission that depends on it is published
+after its signal (a CPU wait for the signal to be submitted), and what a bind's wait semaphores stand for is waited for before the scope (radv_queue_submit_bind_sparse_memory).
+
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h
+@@ -126,6 +126,10 @@
+ void radv_ps5_queue_mark_lost(struct radv_ps5_queue *queue);
+ /* Caller holds submit_lock. A device exit reaps completed dedicated streams. */
+ void radv_ps5_queue_retire(struct radv_ps5_queue *queue);
++/* Between hold and release the GPU runs only what was published before the hold (a sparse bind changes its page tables meanwhile);
++ * hold waits for that to have completed, false when the queue is lost. Callers hold no queue lock. See radv_ps5_cs.c. */
++bool radv_ps5_queue_hold(struct radv_ps5_queue *queue);
++void radv_ps5_queue_release(struct radv_ps5_queue *queue);
+ 
+ /* The GPU's timestamp clock, read through the queue; 0 if it cannot be. */
+ uint64_t radv_ps5_read_gpu_clock(void);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+@@ -673,48 +673,38 @@
+    *md = radv_ps5_bo(base)->metadata;
+ }
+ 
+-/* The binds of one vkQueueBindSparse share one wait for the GPU. Every bind
+- * still needs the GPU to have run all that was submitted when it changes the
+- * mapping (Borderlands 4 hangs the GPU right after 2853 binds made unwaited),
+- * so the scope records the sequence it waited for and a bind that finds a
+- * later submission waits again. The scope belongs to the calling thread. */
+-static _Thread_local struct {
+-   const struct radv_ps5_queue *queue;
+-   uint64_t waited; /* the GPU has run every submission up to this one */
+-} radv_ps5_bind_scope;
++/* The binds of one vkQueueBindSparse share one hold of the queue (radv_ps5_queue_hold). A bind changes the GPU's page tables at once,
++ * so the GPU must have run all that was published before it and must run nothing published meanwhile (Borderlands 4 hangs the GPU
++ * right after 2853 binds made unwaited). The hold waits for the first, and the feeder keeps back the second until the release: the
++ * submitters are not blocked, and no submission that another thread publishes while the binds are made can reach the GPU during
++ * them (waiting once for what was published when the scope began, as this used to, let one through). The scope belongs to the calling
++ * thread. */
++static _Thread_local const struct radv_ps5_queue *radv_ps5_bind_scope_queue;
+ 
+ static VkResult
+ radv_ps5_sparse_bind_begin(struct radeon_winsys *rws)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
+-   simple_mtx_lock(&queue->submit_lock);
+-   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
+-      simple_mtx_unlock(&queue->submit_lock);
+-      return VK_ERROR_DEVICE_LOST;
+-   }
+-   const uint64_t submitted = queue->submitted_seq;
+    const uint64_t start = os_time_get_nano();
+-   const bool completed = radv_ps5_queue_wait_unlocked(queue, submitted);
+-   const uint64_t wait_ns = os_time_get_nano() - start;
+-   simple_mtx_unlock(&queue->submit_lock);
+-   if (!completed)
++   if (!radv_ps5_queue_hold(queue))
+       return VK_ERROR_DEVICE_LOST;
+ #if defined(__PROSPERO__)
+-   ps5_prt_record_bind_wait(wait_ns);
++   ps5_prt_record_bind_wait(os_time_get_nano() - start);
+ #else
+-   (void)wait_ns;
++   (void)start;
+ #endif
+-   radv_ps5_bind_scope.queue = queue;
+-   radv_ps5_bind_scope.waited = submitted;
++   radv_ps5_bind_scope_queue = queue;
+    return VK_SUCCESS;
+ }
+ 
+ static void
+ radv_ps5_sparse_bind_end(struct radeon_winsys *rws)
+ {
+-   (void)rws;
+-   radv_ps5_bind_scope.queue = NULL;
+-   radv_ps5_bind_scope.waited = 0;
++   struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
++   if (radv_ps5_bind_scope_queue == queue) {
++      radv_ps5_bind_scope_queue = NULL;
++      radv_ps5_queue_release(queue);
++   }
+ }
+ 
+ static VkResult
+@@ -726,37 +716,32 @@
+    if (!range->sparse || offset > range->memory.bytes || size > range->memory.bytes - offset)
+       return VK_ERROR_UNKNOWN;
+    /* Rebinding or unbinding changes GPU page tables immediately. The previous
+-    * binding must not still be used by a submitted command stream. */
++    * binding must not still be used by a submitted command stream, and nothing
++    * published meanwhile may run. */
+    struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
+-   simple_mtx_lock(&queue->submit_lock);
+-   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
+-      simple_mtx_unlock(&queue->submit_lock);
+-      return VK_ERROR_DEVICE_LOST;
+-   }
+-   uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
+-   /* Every bind waits for submitted work, PRT pages included: a fixed kernel
+-    * mapping replaces the PRT PTE while the GPU may be reading the range, and
+-    * Borderlands 4 hangs the GPU right after binding 2853 such ranges unwaited.
+-    * Inside a bind scope the scope's wait covers it unless a submission was
+-    * made since. */
+-   const uint64_t submitted = queue->submitted_seq;
+-   const bool scoped = radv_ps5_bind_scope.queue == queue;
+-   if (!scoped || submitted > radv_ps5_bind_scope.waited) {
++   /* Every bind holds the queue, PRT pages included: a fixed kernel mapping
++    * replaces the PRT PTE while the GPU may be reading the range, and
++    * Borderlands 4 hangs the GPU right after binding 2853 such ranges
++    * unwaited. Inside a bind scope the scope's hold covers it. */
++   const bool scoped = radv_ps5_bind_scope_queue == queue;
++   if (!scoped) {
+       const uint64_t start = os_time_get_nano();
+-      const bool completed = radv_ps5_queue_wait_unlocked(queue, submitted);
+-      const uint64_t wait_ns = os_time_get_nano() - start;
+-      if (!completed) {
+-         simple_mtx_unlock(&queue->submit_lock);
++      if (!radv_ps5_queue_hold(queue))
+          return VK_ERROR_DEVICE_LOST;
+-      }
+-      if (scoped)
+-         radv_ps5_bind_scope.waited = submitted;
+ #if defined(__PROSPERO__)
+-      ps5_prt_record_bind_wait(wait_ns);
++      ps5_prt_record_bind_wait(os_time_get_nano() - start);
+ #else
+-      (void)wait_ns;
++      (void)start;
+ #endif
+    }
++   simple_mtx_lock(&queue->submit_lock);
++   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
++      simple_mtx_unlock(&queue->submit_lock);
++      if (!scoped)
++         radv_ps5_queue_release(queue);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
+    bool done;
+ #if defined(__PROSPERO__)
+    if (!bo && range->emulate_residency)
+@@ -774,6 +759,8 @@
+    if (!done)
+       radv_ps5_queue_mark_lost(queue);
+    simple_mtx_unlock(&queue->submit_lock);
++   if (!scoped)
++      radv_ps5_queue_release(queue);
+    if (!done)
+       fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
+               (void *)at);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c
+@@ -1129,6 +1129,10 @@
+    cnd_t cond;
+    struct radv_ps5_job *head, *tail; /* the software queue, in sequence order (lock) */
+    struct radv_ps5_queue *queue;
++   /* radv_ps5_queue_hold (lock): the holds taken, the newest sequence number that may still be handed over while one is, and the newest
++    * the feeder has committed to hand over. */
++   unsigned holds;
++   uint64_t hold_seq, handing;
+ } radv_ps5_feeder = {.once = ONCE_FLAG_INIT};
+ 
+ static int
+@@ -1146,6 +1150,10 @@
+       radv_ps5_feeder.head = job->next;
+       if (!radv_ps5_feeder.head)
+          radv_ps5_feeder.tail = NULL;
++      /* While a hold is taken (radv_ps5_queue_hold) the submissions published after it are not handed to AGC. */
++      while (radv_ps5_feeder.holds && job->issue.seq > radv_ps5_feeder.hold_seq)
++         cnd_wait(&radv_ps5_feeder.cond, &radv_ps5_feeder.lock);
++      radv_ps5_feeder.handing = job->issue.seq;
+       mtx_unlock(&radv_ps5_feeder.lock);
+       const uint32_t count = job->count;
+       const unsigned parts = job->parts;
+@@ -1279,6 +1287,48 @@
+    mtx_unlock(&radv_ps5_feeder.lock);
+ }
+ 
++/* A sparse bind changes the GPU's page tables at once, so the GPU must not run anything that could see the old mappings while it does,
++ * and must not start what should see the new ones before. Between radv_ps5_queue_hold and radv_ps5_queue_release the GPU runs only
++ * what was published before the hold: hold returns once every submission published before it, and every one the feeder had already
++ * committed to hand to AGC, has completed, and the feeder hands over nothing published later until the release. Submitters are not
++ * held up (what they publish waits in the software queue), and no submission published while binds are made can run during them; amdgpu
++ * orders a VM update with the jobs of the ring the same way. False when the queue is lost (nothing is held then). */
++bool
++radv_ps5_queue_hold(struct radv_ps5_queue *queue)
++{
++   simple_mtx_lock(&queue->submit_lock);
++   if (__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
++      simple_mtx_unlock(&queue->submit_lock);
++      return false;
++   }
++   /* Under submit_lock, so every submission published before this point has a sequence number up to `published`. */
++   const uint64_t published = queue->submitted_seq;
++   radv_ps5_feeder.queue = queue;
++   call_once(&radv_ps5_feeder.once, radv_ps5_feeder_start);
++   mtx_lock(&radv_ps5_feeder.lock);
++   radv_ps5_feeder.hold_seq = radv_ps5_feeder.holds++ ? MAX2(radv_ps5_feeder.hold_seq, published) : published;
++   const uint64_t target = MAX2(published, radv_ps5_feeder.handing);
++   mtx_unlock(&radv_ps5_feeder.lock);
++   simple_mtx_unlock(&queue->submit_lock);
++   if (!radv_ps5_queue_wait_seq(queue, target, OS_TIMEOUT_INFINITE) || __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
++      radv_ps5_queue_release(queue);
++      return false;
++   }
++   return true;
++}
++
++void
++radv_ps5_queue_release(struct radv_ps5_queue *queue)
++{
++   (void)queue;
++   mtx_lock(&radv_ps5_feeder.lock);
++   assert(radv_ps5_feeder.holds);
++   if (!--radv_ps5_feeder.holds)
++      radv_ps5_feeder.hold_seq = 0;
++   cnd_broadcast(&radv_ps5_feeder.cond);
++   mtx_unlock(&radv_ps5_feeder.lock);
++}
++
+ static VkResult
+ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
+                    const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)

@@ -528,6 +528,32 @@ submissions too large to share the ring, for 5,000 of 64 words (more than 4096 r
 waits behind a staged one); the tessellation ring change (not made while an earlier submission is incomplete, made before the next is
 handed over). Mutants (the claim waits, the staging rule dropped, the tessellation call without the idle wait) fail.
 
+## PS5 sparse binds against the software queue (patch 0116)
+
+Path, end to end (Venus `vkQueueBindSparse` → vkr → RADV): the guest's bind and submit commands are replayed in order on the ring thread
+(`gpu-server/DESIGN.md`, "Join" before every `vkQueueSubmit*` and `vkQueueBindSparse`); `radv_queue_submit_bind_sparse_memory` first waits
+on the CPU for the submission's wait semaphores (the work they stand for runs with the old mappings), opens the winsys's bind scope
+(`sparse_bind_begin`), makes every bind (`radv_ps5_buffer_virtual_bind`: a CPU-synchronous kernel remap, `ps5_prt_bind_zero` or
+`radv_ps5_vrange_bind/unbind`, in the calling thread) and closes the scope; then the signal semaphores are signalled. A submission that
+depends on the bind waits (CPU, `radv_ps5_sync_wait_submitted`) for that signal before it is published. So the feeder and staging
+(0113, 0115) do not reorder a bind against what depends on it: the bind is complete before the signal, the dependent submission is
+published after, and the feeder hands over in publication order.
+
+What was not exact, and is not new with the feeder: the bind scope waited once for the sequence number published when it began (a bind
+that found a later one waited again). A submission published by another thread after that snapshot, while the wait was running or the
+binds were made, was handed to AGC at once and could run during a remap; with a software queue of any depth the wait itself also
+became longer and could be followed by more such submissions. `radv_ps5_queue_hold` (`radv_ps5_cs.c`) closes it: it registers under
+`submit_lock`, waits until everything published before it and everything the feeder had already committed to hand over has
+completed, and until `radv_ps5_queue_release` the feeder hands over nothing published later. Submitters are not blocked; their
+submissions wait in the software queue (amdgpu orders a VM update with the jobs of the ring the same way). The bind scope is one hold,
+so the 2,853 binds of a burst cost one wait for the earlier work and none more, whatever another thread publishes meanwhile; a bind
+outside a scope holds for itself. Host test (`radv-suspend-parts.py`, `radv-ps5-feeder.c`): the hold does not return while an earlier
+submission is stuck, the submitters publish during the wait and the hold, nothing published after the hold is handed over until the
+release (the GPU sees an idle queue for the "bind"), then everything runs in order; two holds are two. Mutants (the feeder ignoring
+the hold, a hold that does not wait) fail. Untested on the console: hold time while a long submission runs delays the bind exactly as
+the old wait did, and a scope that is never closed would stop the feeder (`sparse_bind_end` runs on every path of
+`radv_queue_submit_bind_sparse_memory` after a successful begin).
+
 ## PS5 GC 10.1 geometry-engine hang workarounds (patch 0101)
 
 The winsys describes the console as GFX10.3 (ACO and register programming run that way) and takes the traits it measured from Mesa's GFX1013 model; those
