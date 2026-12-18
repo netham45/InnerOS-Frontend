@@ -1993,8 +1993,463 @@ static void bench(void)
     }
 }
 
+/* ------------------------------------------------------------ command cost */
+
+/* What the ring thread spends per nested command before and after the native call, with native calls that do
+ * nothing: the cost Venus adds to a recorded command. `venus-streams --cmdcost` replays one kind of command (340 of them in
+ * a stream, repeated) for each kind and prints ns per command; the native call is a non-inlined function that bumps a
+ * counter, the cost of any call through the device table. */
+static unsigned nop_calls;
+static VKAPI_ATTR void VKAPI_CALL nop_draw(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e)
+{ (void)c; (void)a; (void)b; (void)d; (void)e; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_draw_indexed(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t g)
+{ (void)c; (void)a; (void)b; (void)d; (void)e; (void)g; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_pipe(VkCommandBuffer c, VkPipelineBindPoint p, VkPipeline pl)
+{ (void)c; (void)p; (void)pl; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_viewport(VkCommandBuffer c, uint32_t f, uint32_t n, const VkViewport *v)
+{ (void)c; (void)f; (void)n; (void)v; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_scissor(VkCommandBuffer c, uint32_t f, uint32_t n, const VkRect2D *v)
+{ (void)c; (void)f; (void)n; (void)v; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_vertex(VkCommandBuffer c, uint32_t f, uint32_t n, const VkBuffer *b, const VkDeviceSize *o)
+{ (void)c; (void)f; (void)n; (void)b; (void)o; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_index(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkIndexType t)
+{ (void)c; (void)b; (void)o; (void)t; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_push(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags f, uint32_t o, uint32_t n, const void *v)
+{ (void)c; (void)l; (void)f; (void)o; (void)n; (void)v; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR void VKAPI_CALL nop_bind(VkCommandBuffer c, VkPipelineBindPoint p, VkPipelineLayout l, uint32_t f, uint32_t n,
+                                          const VkDescriptorSet *s, uint32_t d, const uint32_t *o)
+{ (void)c; (void)p; (void)l; (void)f; (void)n; (void)s; (void)d; (void)o; nop_calls++; __asm__ volatile("" ::: "memory"); }
+static VKAPI_ATTR VkResult VKAPI_CALL nop_end(VkCommandBuffer c) { (void)c; nop_calls++; return VK_SUCCESS; }
+
+enum { ID_BUF = 800 };
+static const char *const cmd_kinds[] = { "draw", "draw-indexed", "bind-pipeline", "bind-sets x1", "bind-sets x4",
+                                          "set-viewport", "set-scissor", "bind-vertex x1", "bind-index", "push-constants 16B" };
+
+static void w_viewport(struct wire *w, unsigned cb)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdSetViewport_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, 0); put32(w, 1); put64(w, 1);
+    for (unsigned i = 0; i < 6; i++) put32(w, 0x3f800000);
+}
+static void w_vertex(struct wire *w, unsigned cb)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdBindVertexBuffers_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, 0); put32(w, 1); put64(w, 1); put64(w, ID_BUF); put64(w, 1); put64(w, 0);
+}
+static void w_index(struct wire *w, unsigned cb)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdBindIndexBuffer_EXT, 0);
+    put64(w, ID_CB + cb); put64(w, ID_BUF); put64(w, 0); put32(w, VK_INDEX_TYPE_UINT16);
+}
+static void w_draw_indexed(struct wire *w, unsigned cb, uint32_t n)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdDrawIndexed_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, n); put32(w, 1); put32(w, 0); put32(w, 0); put32(w, 0);
+}
+static void w_push(struct wire *w, unsigned cb)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdPushConstants_EXT, 0);
+    put64(w, ID_CB + cb); put64(w, ID_LAYOUT); put32(w, 1); put32(w, 0); put32(w, 16); put64(w, 16);
+    for (unsigned i = 0; i < 4; i++) put32(w, i);
+}
+
+static double cmdcost_run(unsigned kind, bool nested_fast)
+{
+    struct fixture *f = fx_create(0, 0);
+    f->dev->proc_table.CmdDraw = nop_draw;
+    f->dev->proc_table.CmdDrawIndexed = nop_draw_indexed;
+    f->dev->proc_table.CmdBindPipeline = nop_pipe;
+    f->dev->proc_table.CmdSetViewport = nop_viewport;
+    f->dev->proc_table.CmdSetScissor = nop_scissor;
+    f->dev->proc_table.CmdBindVertexBuffers = nop_vertex;
+    f->dev->proc_table.CmdBindIndexBuffer = nop_index;
+    f->dev->proc_table.CmdPushConstants = nop_push;
+    f->dev->proc_table.CmdBindDescriptorSets = nop_bind;
+    f->dev->proc_table.EndCommandBuffer = nop_end;
+    struct vkr_object *buf = calloc(1, sizeof(*buf));
+    assert(buf);
+    obj(buf, VK_OBJECT_TYPE_BUFFER, ID_BUF, ID_BUF + 1);
+    vkr_context_add_object(&f->c, buf);
+    f->c.nested_fast = nested_fast;
+    fx_start(f);
+    /* four sets for the bind commands */
+    struct wire a = {0};
+    const uint64_t ids[4] = { ID_SET + 1, ID_SET + 2, ID_SET + 3, ID_SET + 4 };
+    w_alloc(&a, 0, 4, ids);
+    assert(guest_write(f, a.p, a.n));
+    assert(guest_wait_drained(f, 10000));
+    free(a.p);
+
+    struct script s = {0};
+    struct wire body = {0};
+    enum { N = 340, REPEAT = 400 };
+    w_pipe(&body, 0, 0);
+    for (unsigned i = 0; i < N; i++) {
+        switch (kind) {
+        case 0: w_draw(&body, 0, i); break;
+        case 1: w_draw_indexed(&body, 0, i); break;
+        case 2: w_pipe(&body, 0, i & 3); break;
+        case 3: w_bind(&body, 0, 0, 1, ids); break;
+        case 4: w_bind(&body, 0, 0, 4, ids); break;
+        case 5: w_viewport(&body, 0); break;
+        case 6: w_scissor(&body, 0, 0, 100); break;
+        case 7: w_vertex(&body, 0); break;
+        case 8: w_index(&body, 0); break;
+        default: w_push(&body, 0); break;
+        }
+    }
+    w_end(&body, 0, 0);
+    const size_t off = arena_put(&f->arena, &body), size = body.n;
+    struct wire exec = {0};
+    w_exec(&exec, 1, &off, &size, false);
+    expect_install(&s);
+    const uint64_t begin = now_ns();
+    for (unsigned i = 0; i < REPEAT; i++) assert(guest_write(f, exec.p, exec.n));
+    assert(guest_wait_drained(f, 60000));
+    const double per = (double)(now_ns() - begin) / REPEAT / (N + 2);
+    assert(!vkr_context_get_fatal(&f->c));
+    free(body.p); free(exec.p);
+    fx_destroy(f);
+    return per;
+}
+
+static void cmdcost(void)
+{
+    printf("%-20s %12s %12s\n", "nested command", "generic ns", "fast ns");
+    for (unsigned k = 0; k < sizeof(cmd_kinds) / sizeof(cmd_kinds[0]); k++) {
+        double best[2] = { 1e9, 1e9 };
+        for (unsigned v = 0; v < 2; v++)
+            for (unsigned i = 0; i < 5; i++) {
+                const double x = cmdcost_run(k, v);
+                if (x < best[v]) best[v] = x;
+            }
+        printf("%-20s %12.1f %12.1f\n", cmd_kinds[k], best[0], best[1]);
+    }
+}
+
+/* ----------------------------------------------------- nested fast path parity */
+
+/* The fast path (vkr_transport.c) must decode what the generated decoder decodes and make the same native calls in the same
+ * order, whatever the stream holds: valid commands of every supported kind, unsupported commands between them, counts past what
+ * it takes, and streams that have been corrupted or cut. Every native call logs a hash of its arguments; the same stream is
+ * replayed with the fast path on and off and the logs, the fatal flag and the ring head must be equal. */
+static uint64_t calllog[1 << 18];
+static unsigned calln;
+static uint64_t hmix(uint64_t h, uint64_t v) { return (h ^ v) * UINT64_C(0x100000001b3) + (h >> 29); }
+static void log_call(uint64_t kind, VkCommandBuffer cb, uint64_t h)
+{
+    if (calln + 1 < sizeof(calllog) / sizeof(calllog[0])) {
+        calllog[calln++] = (kind << 48) ^ (uint64_t)(uintptr_t)cb;
+        calllog[calln++] = h;
+    }
+}
+#define LOGH(k, cb, ...) do { \
+        uint64_t h_ = 1469598103934665603ull; \
+        const uint64_t v_[] = { __VA_ARGS__, 0 }; \
+        for (unsigned i_ = 0; i_ < sizeof(v_) / sizeof(v_[0]); i_++) \
+            h_ = hmix(h_, v_[i_]); \
+        log_call(k, cb, h_); \
+    } while (0)
+
+static VKAPI_ATTR void VKAPI_CALL log_draw(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, uint32_t e) { LOGH(1, c, a, b, d, e); }
+static VKAPI_ATTR void VKAPI_CALL log_draw_indexed(VkCommandBuffer c, uint32_t a, uint32_t b, uint32_t d, int32_t e, uint32_t g)
+{ LOGH(2, c, a, b, d, (uint32_t)e, g); }
+static VKAPI_ATTR void VKAPI_CALL log_pipe(VkCommandBuffer c, VkPipelineBindPoint p, VkPipeline pl) { LOGH(3, c, p, (uintptr_t)pl); }
+static VKAPI_ATTR void VKAPI_CALL log_viewport(VkCommandBuffer c, uint32_t f, uint32_t n, const VkViewport *v)
+{
+    uint64_t h = hmix(f, n);
+    if (!v) h = hmix(h, 0xdead);
+    for (uint32_t i = 0; v && i < n; i++) {
+        uint32_t w[6];
+        memcpy(w, &v[i], sizeof(w));
+        for (unsigned j = 0; j < 6; j++) h = hmix(h, w[j]);
+    }
+    LOGH(4, c, h);
+}
+static VKAPI_ATTR void VKAPI_CALL log_scissor(VkCommandBuffer c, uint32_t f, uint32_t n, const VkRect2D *v)
+{
+    uint64_t h = hmix(f, n);
+    if (!v) h = hmix(h, 0xdead);
+    for (uint32_t i = 0; v && i < n; i++) {
+        uint32_t w[4];
+        memcpy(w, &v[i], sizeof(w));
+        for (unsigned j = 0; j < 4; j++) h = hmix(h, w[j]);
+    }
+    LOGH(5, c, h);
+}
+static VKAPI_ATTR void VKAPI_CALL log_vertex(VkCommandBuffer c, uint32_t f, uint32_t n, const VkBuffer *b, const VkDeviceSize *o)
+{
+    uint64_t h = hmix(f, n);
+    if (!b || !o) h = hmix(h, 0xdead);
+    for (uint32_t i = 0; b && o && i < n; i++) h = hmix(hmix(h, (uintptr_t)b[i]), o[i]);
+    LOGH(6, c, h);
+}
+static VKAPI_ATTR void VKAPI_CALL log_index(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkIndexType t) { LOGH(7, c, (uintptr_t)b, o, t); }
+static VKAPI_ATTR void VKAPI_CALL log_push(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags f, uint32_t o, uint32_t n, const void *v)
+{
+    uint64_t h = hmix(hmix(hmix((uintptr_t)l, f), o), n);
+    if (!v) h = hmix(h, 0xdead);
+    for (uint32_t i = 0; v && i < n; i++) h = hmix(h, ((const uint8_t *)v)[i]);
+    LOGH(8, c, h);
+}
+static VKAPI_ATTR void VKAPI_CALL log_bind(VkCommandBuffer c, VkPipelineBindPoint p, VkPipelineLayout l, uint32_t f, uint32_t n,
+                                          const VkDescriptorSet *s, uint32_t d, const uint32_t *o)
+{
+    uint64_t h = hmix(hmix(hmix(p, (uintptr_t)l), f), n);
+    if (!s) h = hmix(h, 0xdead);
+    for (uint32_t i = 0; s && i < n; i++) h = hmix(h, (uintptr_t)s[i]);
+    h = hmix(h, d);
+    if (!o) h = hmix(h, 0xbeef);
+    for (uint32_t i = 0; o && i < d; i++) h = hmix(h, o[i]);
+    LOGH(9, c, h);
+}
+static VKAPI_ATTR void VKAPI_CALL log_line(VkCommandBuffer c, float w) { uint32_t b; memcpy(&b, &w, 4); LOGH(10, c, b); }
+static VKAPI_ATTR VkResult VKAPI_CALL log_end(VkCommandBuffer c) { LOGH(11, c, 0); return VK_SUCCESS; }
+
+static void nop_native(void) {}
+
+static void w_line(struct wire *w, unsigned cb, float width)
+{
+    uint32_t b;
+    memcpy(&b, &width, 4);
+    head(w, VK_COMMAND_TYPE_vkCmdSetLineWidth_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, b);
+}
+static void w_viewport_n(struct wire *w, unsigned cb, unsigned n, uint32_t seed)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdSetViewport_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, seed & 3); put32(w, n); put64(w, n);
+    for (unsigned i = 0; i < n * 6; i++) put32(w, seed * 2654435761u + i);
+}
+static void w_scissor_n(struct wire *w, unsigned cb, unsigned n, uint32_t seed)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdSetScissor_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, seed & 3); put32(w, n); put64(w, n);
+    for (unsigned i = 0; i < n * 4; i++) put32(w, seed * 40503u + i);
+}
+static void w_vertex_n(struct wire *w, unsigned cb, unsigned n, uint32_t seed)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdBindVertexBuffers_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, seed & 3); put32(w, n); put64(w, n);
+    for (unsigned i = 0; i < n; i++) put64(w, ID_BUF + (seed + i) % 3);
+    put64(w, n);
+    for (unsigned i = 0; i < n; i++) put64(w, (uint64_t)seed << 8 | i);
+}
+static void w_index2(struct wire *w, unsigned cb, uint32_t seed)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdBindIndexBuffer_EXT, 0);
+    put64(w, ID_CB + cb); put64(w, ID_BUF + seed % 3); put64(w, (uint64_t)seed * 2); put32(w, seed & 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+}
+static void w_push_n(struct wire *w, unsigned cb, unsigned size, uint32_t seed)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdPushConstants_EXT, 0);
+    put64(w, ID_CB + cb); put64(w, ID_LAYOUT); put32(w, 1 + (seed & 0x7f)); put32(w, seed & 0xfc); put32(w, size); put64(w, size);
+    for (unsigned i = 0; i < ((size + 3) & ~3u) / 4; i++) put32(w, seed + i * 0x01010101u);
+}
+static void w_bind_n(struct wire *w, unsigned cb, unsigned n, unsigned dyn, uint32_t seed)
+{
+    head(w, VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT, 0);
+    put64(w, ID_CB + cb); put32(w, seed & 1); put64(w, ID_LAYOUT); put32(w, seed & 3); put32(w, n); put64(w, n);
+    for (unsigned i = 0; i < n; i++) put64(w, ID_SET + 1 + (seed + i) % 8);
+    put32(w, dyn); put64(w, dyn);
+    for (unsigned i = 0; i < dyn; i++) put32(w, seed * 7 + i);
+}
+
+static void nested_script(struct wire *body, uint64_t seed, unsigned commands, int forced)
+{
+    rng_state = seed * 0x9e3779b97f4a7c15ull + 1;
+    for (unsigned i = 0; i < commands; i++) {
+        const unsigned cb = rnd() % 3, k = forced >= 0 ? (unsigned)forced : rnd() % 14;
+        const uint32_t s = rnd();
+        /* counts reach one past what the fast path takes */
+        switch (k) {
+        case 0: w_draw(body, cb, s); break;
+        case 1: w_draw_indexed(body, cb, s); break;
+        case 2: w_pipe(body, cb, s & 3); break;
+        case 3: w_viewport_n(body, cb, 1 + rnd() % 9, s); break;
+        case 4: w_scissor_n(body, cb, 1 + rnd() % 9, s); break;
+        case 5: w_vertex_n(body, cb, 1 + rnd() % 9, s); break;
+        case 6: w_index2(body, cb, s); break;
+        case 7: w_push_n(body, cb, 1 + rnd() % 140, s); break;
+        case 8: case 9: { const unsigned dyn = rnd() % 10 == 0 ? 9 : rnd() % 3 == 0 ? rnd() % 9 : 0;
+                          w_bind_n(body, cb, 1 + rnd() % 9, dyn, s); break; }
+        case 10: w_line(body, cb, (float)(s & 15)); break;
+        case 11: w_end(body, cb, 0); break;
+        default: w_draw(body, cb, s); break;
+        }
+    }
+}
+
+struct nested_result {
+    unsigned calln;
+    uint64_t *log;
+    bool fatal;
+    uint32_t head;
+};
+
+static struct nested_result nested_run(bool fast, const uint8_t *bytes, size_t size)
+{
+    struct fixture *f = fx_create(0, 0);
+    /* a corrupted command can name any type: every native the fixture and the log below leave out does nothing */
+    void (**natives)(void) = (void (**)(void))&f->dev->proc_table;
+    for (size_t i = 0; i < sizeof(f->dev->proc_table) / sizeof(*natives); i++)
+        if (!natives[i])
+            natives[i] = nop_native;
+    f->dev->proc_table.CmdDraw = log_draw;
+    f->dev->proc_table.CmdDrawIndexed = log_draw_indexed;
+    f->dev->proc_table.CmdBindPipeline = log_pipe;
+    f->dev->proc_table.CmdSetViewport = log_viewport;
+    f->dev->proc_table.CmdSetScissor = log_scissor;
+    f->dev->proc_table.CmdBindVertexBuffers = log_vertex;
+    f->dev->proc_table.CmdBindIndexBuffer = log_index;
+    f->dev->proc_table.CmdPushConstants = log_push;
+    f->dev->proc_table.CmdBindDescriptorSets = log_bind;
+    f->dev->proc_table.CmdSetLineWidth = log_line;
+    f->dev->proc_table.EndCommandBuffer = log_end;
+    for (unsigned i = 0; i < 3; i++) {
+        struct vkr_object *buf = calloc(1, sizeof(*buf));
+        assert(buf);
+        obj(buf, VK_OBJECT_TYPE_BUFFER, ID_BUF + i, ID_BUF + 100 + i);
+        vkr_context_add_object(&f->c, buf);
+    }
+    f->c.nested_fast = fast;
+    fx_start(f);
+    /* sets 1..8 */
+    struct wire a = {0};
+    for (unsigned i = 0; i < 8; i++) {
+        const uint64_t id = ID_SET + 1 + i;
+        w_alloc(&a, 0, 1, &id);
+    }
+    assert(guest_write(f, a.p, a.n));
+    assert(guest_wait_drained(f, 10000));
+    free(a.p);
+    calln = 0;
+    assert(size <= ARENA_BYTES);
+    memcpy(f->arena.mem, bytes, size);
+    f->arena.used = size;
+    const size_t off = 0, sz = size;
+    struct wire exec = {0};
+    w_exec(&exec, 1, &off, &sz, false);
+    assert(guest_write(f, exec.p, exec.n));
+    const uint64_t until = now_ns() + UINT64_C(10) * 1000000000;
+    while (vkr_ring_load_head(f->ring) != f->tail && !vkr_context_get_fatal(&f->c) && now_ns() < until) sched_yield();
+    assert(now_ns() < until);
+    struct nested_result r = { .calln = calln, .fatal = vkr_context_get_fatal(&f->c), .head = vkr_ring_load_head(f->ring) };
+    r.log = malloc((calln ? calln : 1) * sizeof(uint64_t));
+    assert(r.log);
+    memcpy(r.log, calllog, calln * sizeof(uint64_t));
+    free(exec.p);
+    fx_destroy(f);
+    return r;
+}
+
+static void test_nested_fast_parity(void)
+{
+    unsigned compared = 0, fatal_cases = 0, calls = 0;
+    /* each kind of command alone replays whole: one native call each, no fatal, on both paths */
+    for (int kind = 0; kind < 12; kind++) {
+        struct wire body = {0};
+        nested_script(&body, 99 + kind, 6, kind);
+        struct nested_result on = nested_run(true, body.p, body.n);
+        struct nested_result off = nested_run(false, body.p, body.n);
+        if (on.fatal || off.fatal || on.calln != 12 || off.calln != 12 || memcmp(on.log, off.log, 12 * sizeof(uint64_t))) {
+            fprintf(stderr, "nested kind %d: fatal %d/%d calls %u/%u\n", kind, on.fatal, off.fatal, on.calln / 2, off.calln / 2);
+            abort();
+        }
+        free(on.log);
+        free(off.log);
+        free(body.p);
+    }
+    for (unsigned seed = 1; seed <= 300; seed++) {
+        struct wire body = {0};
+        nested_script(&body, seed, 20 + seed % 80, -1);
+        /* 0: as recorded; 1: cut short at a random byte; 2..4: that many random bytes changed (a stream that lies) */
+        for (unsigned variant = 0; variant < 5; variant++) {
+            uint8_t *bytes = malloc(body.n);
+            assert(bytes);
+            memcpy(bytes, body.p, body.n);
+            size_t size = body.n;
+            rng_state = (uint64_t)seed * 1000 + variant + 7;
+            if (variant == 1) size = rnd() % body.n + 1;
+            for (unsigned i = 1; variant >= 2 && i <= variant; i++) bytes[rnd() % body.n] ^= (uint8_t)(1u << (rnd() % 8));
+            struct nested_result on = nested_run(true, bytes, size);
+            struct nested_result off = nested_run(false, bytes, size);
+            if (on.calln != off.calln || memcmp(on.log, off.log, on.calln * sizeof(uint64_t)) || on.fatal != off.fatal ||
+                on.head != off.head) {
+                fprintf(stderr, "nested fast path differs: seed %u variant %u: calls %u/%u fatal %d/%d head %u/%u\n", seed,
+                        variant, on.calln / 2, off.calln / 2, on.fatal, off.fatal, on.head, off.head);
+                abort();
+            }
+            compared++;
+            fatal_cases += on.fatal;
+            calls += on.calln / 2;
+            free(on.log);
+            free(off.log);
+            free(bytes);
+        }
+        free(body.p);
+    }
+    /* the corpus must hold what it is meant to: many native calls, and streams the decoders refuse */
+    printf("venus-streams: nested fast path equals the generic dispatcher on %u streams (%u native calls, %u refused)\n", compared,
+           calls, fatal_cases);
+    fflush(stdout);
+    assert(calls > 20000 && fatal_cases > 100 && fatal_cases < compared);
+}
+
+/* A handle the decoder refuses (the wrong kind of object, one that does not exist, or null where the generic path takes it) must
+ * leave the fast path's native calls, fatal flag and ring head exactly where the generic dispatcher leaves them. */
+static void test_nested_fast_ids(void)
+{
+    static const struct { int kind; size_t at; uint64_t wrong; const char *what; } fields[] = {
+        { 0, 8, ID_BUF, "draw cb" },        { 1, 8, ID_BUF, "draw-indexed cb" }, { 2, 8, ID_BUF, "bind-pipeline cb" },
+        { 2, 20, ID_BUF, "pipeline" },      { 3, 8, ID_BUF, "viewport cb" },     { 4, 8, ID_POOL, "scissor cb" },
+        { 5, 8, ID_PIPE, "vertex cb" },     { 5, 32, ID_PIPE, "vertex buffer" }, { 6, 8, ID_DEV, "index cb" },
+        { 6, 16, ID_PIPE, "index buffer" }, { 7, 8, ID_BUF, "push cb" },         { 7, 16, ID_BUF, "push layout" },
+        { 8, 8, ID_BUF, "bind cb" },        { 8, 20, ID_BUF, "bind layout" },    { 8, 44, ID_BUF, "bind set" },
+    };
+    unsigned refused = 0, compared = 0;
+    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        const uint64_t bad[] = { fields[i].wrong, 0, UINT64_C(77777), ID_SET + 1 };
+        for (unsigned b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+            if (!bad[b] && fields[i].at == 8)
+                continue; /* a null command buffer is no valid stream: the generic handler dereferences it */
+            struct wire body = {0};
+            nested_script(&body, 5, 1, 0);
+            const size_t at = body.n;
+            nested_script(&body, 6, 1, fields[i].kind);
+            nested_script(&body, 7, 1, 0);
+            memcpy(body.p + at + fields[i].at, &bad[b], sizeof(bad[b]));
+            struct nested_result on = nested_run(true, body.p, body.n);
+            struct nested_result off = nested_run(false, body.p, body.n);
+            if (on.calln != off.calln || memcmp(on.log, off.log, on.calln * sizeof(uint64_t)) || on.fatal != off.fatal ||
+                on.head != off.head) {
+                fprintf(stderr, "nested fast path differs on %s = %llu: calls %u/%u fatal %d/%d head %u/%u\n", fields[i].what,
+                        (unsigned long long)bad[b], on.calln / 2, off.calln / 2, on.fatal, off.fatal, on.head, off.head);
+                abort();
+            }
+            compared++;
+            refused += on.fatal;
+            free(on.log);
+            free(off.log);
+            free(body.p);
+        }
+    }
+    printf("venus-streams: nested fast path leaves %u bad handles to the generic path (%u of them refused)\n", compared, refused);
+    fflush(stdout);
+    assert(refused > 20);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--parity")) {
+        test_nested_fast_parity();
+        test_nested_fast_ids();
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--cmdcost")) {
+        cmdcost();
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--bench")) {
         bench();
         return 0;
@@ -2013,5 +2468,7 @@ int main(int argc, char **argv)
     puts("venus-streams: hostile guests, touch/join rules and the reset race passed");
     test_stop_and_fatal();
     puts("venus-streams: stop and fatal passed");
+    test_nested_fast_parity();
+    test_nested_fast_ids();
     return 0;
 }

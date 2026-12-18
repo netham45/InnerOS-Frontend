@@ -1548,6 +1548,43 @@ These phases nest under their respective dispatcher totals; opcode timing
 also includes wire decoding. Keep this diagnostic sparse: it calls the
 thread clock only in selected batches and includes its measurement overhead.
 
+### Hot recording commands of a replayed stream in runs (patch 0155, default on)
+
+SotTR's frame rate is bounded by the one Venus ring thread (73–92 % busy). Stage 3 of its frame, `vkExecuteCommandStreamsMESA`, replays about 70 streams and
+19.6 k nested `vkCmd*` commands (0.4–1.4 µs each on the console, ~14 ms). Where does the per-command cost go? Two host measurements on kvmhost (Ryzen 7 5700G,
+`gpu-server/tests/venus-streams --cmdcost`, the native calls stubbed to nothing, and a RADV build whose PS5 winsys runs on Linux without a GPU recording the same
+commands, ns per command):
+
+| command | Venus decode + dispatch (generic) | RADV recording (host model) | Venus, fast path |
+|---|---|---|---|
+| draw | 26 | 26 | 5 |
+| bind pipeline | 28 | 60 (alternating) | 9 |
+| bind descriptor sets, 1 / 4 | 52 / 68 | 8 | 15 / 29 |
+| set viewport | 25 | 8 | 11 |
+| set scissor | 24 | 6 | 11 |
+| bind vertex / index buffers | 32 / 28 | 9 / 4 | 12 / 10 |
+| push constants, 16 B | 29 | 5 | 11 |
+
+The generic path (generated dispatcher: header, switch, args struct, the objects lock taken and dropped, temp-pool reset, reply and fatal checks, handle replacement,
+the handler's lane hooks) costs as much as RADV spends recording a simple command, and the sampler shows no one function in it: about 14 % is `memcpy` of the
+arguments, the rest is thin spread over decode, lookup and table reads, and the objects mutex is ~6 ns a command. The console's 0.4–1.4 µs per nested command is
+therefore mostly what RADV does on the console's CPU, caches and real command mix (the host model has no PS5 timing; no per-opcode PS5 profile exists yet), not
+Venus decode: this change takes at most the dispatch share, an estimated 15–40 ns of every nested command (about 0.3–0.8 ms of the 14 ms, 2–6 %), and will not
+by itself move SotTR's frame rate much.
+
+What it does: `vkr_transport.c` decodes a run of up to 16 consecutive draw, draw-indexed, bind-pipeline, set-viewport/scissor, bind-vertex/index-buffer,
+push-constants and bind-descriptor-sets commands straight from the stream into an array under one objects lock, and then makes their native calls in order. A
+command is taken only whole and only exactly as the generated decoder would decode it: flags 0, a known handle of the right type, array markers equal to their counts,
+counts up to 8 (push constants up to 128 bytes), the stream long enough. Anything else, and anything the decoder would refuse (unknown or mistyped handle, a marker
+that lies, a short stream), ends the run before that command, and the generic dispatcher reads it, so its logging and fatal handling are unchanged. It is not used
+with lanes, stream workers, a timed batch or while a pf capture window is open. `PS5WL_VENUS_PROFILE` (and `/data/inneros/venus-profile`) takes a sixth value, 1, to
+turn it off. Descriptor sets are native handles on the ring decoder (`native_descriptor_payloads`), which the path requires.
+
+Tests (`venus-streams`): `--parity` replays 300 random recorded scripts (valid commands of every kind, counts one past what the path takes, commands it does not
+take) as they are, cut short, and with 1–3 flipped bits, 1500 streams (52 k native calls, ~1 000 refused by the decoder), with the path on and off, with a log of every
+native call and its arguments; the logs, the fatal flag and the ring head must match. A second case swaps each handle field of each kind for a wrong-type, unknown,
+null and set id. Mutants that drop the push-constants marker check or the type check are caught. `--cmdcost` prints the table above.
+
 ### Ordered pool lanes
 
 The first 128 KiB ring per context uses ordered pool lanes unconditionally.

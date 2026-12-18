@@ -90,6 +90,9 @@ struct venus_stream_stats venus_streams_collect(const struct venus_streams *q);
 
 /* Number of stream workers requested for a context: 0 (default) disables. */
 unsigned venus_stream_workers(uint32_t context);
+/* 1 (default) lets the ring decode the hot commands of a replayed stream in runs (vkr_transport.c); 0 sends every command through the
+ * generic dispatcher (PS5WL_VENUS_PROFILE sixth value, or /data/inneros/venus-profile). */
+unsigned venus_nested_fast(uint32_t context);
 void venus_stream_report(uint32_t context, uint64_t ring, const struct venus_stream_stats *stats);
 
 #endif

@@ -149,26 +149,27 @@ void venus_sparse_lost(uint32_t ctx, struct venus_sparse_stats *s,
 uint64_t venus_thread_cpu_ns(void) { return time_ns(CLOCK_THREAD_CPUTIME_ID); }
 
 static unsigned opcode_every;
-static unsigned lane_mode, lane_context, stream_workers;
+static unsigned lane_mode, lane_context, stream_workers, nested_fast_off;
 
 void venus_profile_start(void)
 {
-    unsigned every = 0, pc = 0, context = 0, lanes = 0, streams = 0;
+    unsigned every = 0, pc = 0, context = 0, lanes = 0, streams = 0, no_fast = 0;
 #ifdef PS5WL_PS5
     FILE *f = fopen("/data/inneros/venus-profile", "r");
     if (f) {
         /* Optional fourth value: pool-width model (1) or opt-in workers (2).
-         * Optional fifth: stream workers (2..8), exclusive with lanes. */
-        if (fscanf(f, "%u %u %u %u %u", &every, &pc, &context, &lanes, &streams) < 1)
-            every = pc = context = lanes = streams = 0;
+         * Optional fifth: stream workers (2..8), exclusive with lanes.
+         * Optional sixth: 1 turns the nested fast path off (vkr_transport.c). */
+        if (fscanf(f, "%u %u %u %u %u %u", &every, &pc, &context, &lanes, &streams, &no_fast) < 1)
+            every = pc = context = lanes = streams = no_fast = 0;
         fclose(f);
     }
 #endif
     const char *env = getenv("PS5WL_VENUS_PROFILE");
     if (env) {
-        every = pc = context = lanes = streams = 0;
-        if (sscanf(env, "%u %u %u %u %u", &every, &pc, &context, &lanes, &streams) < 1)
-            every = pc = context = lanes = streams = 0;
+        every = pc = context = lanes = streams = no_fast = 0;
+        if (sscanf(env, "%u %u %u %u %u %u", &every, &pc, &context, &lanes, &streams, &no_fast) < 1)
+            every = pc = context = lanes = streams = no_fast = 0;
     }
     /* Lanes are an execution mode, not a profiler: honour them even when the
      * Venus profiling gate is off. Only timing and PC sampling need the gate. */
@@ -186,8 +187,9 @@ void venus_profile_start(void)
     /* Like lanes, an execution mode: honoured with profiling off. One worker
      * only moves the work to another thread, so it counts as off. */
     stream_workers = !lane_mode && streams >= 2 && streams <= VENUS_STREAMS_MAX_WORKERS ? streams : 0;
-    ps5log("gpud venus lanes mode=%u context=%u profiling=%d streams=%u", lane_mode,
-           lane_context, profiling, stream_workers);
+    nested_fast_off = no_fast == 1;
+    ps5log("gpud venus lanes mode=%u context=%u profiling=%d streams=%u nested_fast=%u", lane_mode,
+           lane_context, profiling, stream_workers, !nested_fast_off);
 }
 
 unsigned venus_lane_mode(uint32_t context)
@@ -198,6 +200,11 @@ unsigned venus_lane_mode(uint32_t context)
 unsigned venus_stream_workers(uint32_t context)
 {
     return !lane_context || lane_context == context ? stream_workers : 0;
+}
+
+unsigned venus_nested_fast(uint32_t context)
+{
+    return !(nested_fast_off && (!lane_context || lane_context == context));
 }
 
 void venus_profile_stop(void)

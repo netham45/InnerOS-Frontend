@@ -1,0 +1,375 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring replays a stream's hot recording commands (draw, bind, viewport, scissor, push constants) in runs, without the generated dispatcher: 5 to 15 ns a command instead of 25 to 70 on the Venus ring thread
+
+SotTR's frame rate is bounded by the single Venus ring thread (73 to 92 percent busy), and the biggest piece of its ring time is vkExecuteCommandStreamsMESA replaying
+the recorded streams: about 70 streams and 19.6 thousand nested commands a frame, 0.4 to 1.4 us each on the console.  Measured on kvmhost with the host model
+(gpu-server/tests/venus-streams --cmdcost, native calls stubbed to nothing), the generic path costs 25 to 30 ns for a draw, bind-pipeline, viewport or push-constants
+and 50 to 70 ns for vkCmdBindDescriptorSets before the native call: the generated dispatcher reads the header, switches, fills an args struct, takes and drops the
+objects lock, resets the temp pool, and checks reply and fatal flags, and the handler runs its lane hooks.  The same RADV recording on the host costs 5 to 25 ns for these
+commands, so the dispatch was as large as the work.
+Hot commands of a serial replay are now decoded in runs of up to 16 straight from the stream under one objects lock, and their native calls are made in order after it
+is dropped.  A command is taken only whole and only as the generated decoder would decode it (flags 0, handle known and of the right type, array markers equal to their
+counts, counts up to 8, push constants up to 128 bytes, the stream long enough); everything else, and anything the decoder would refuse, is left for the generic path
+unread, so its logging and fatal handling are unchanged.  Not used with lanes, stream workers, a timed batch or an open pf capture window.  PS5WL_VENUS_PROFILE (or
+/data/inneros/venus-profile) takes a sixth value, 1, to turn it off.
+Measured (ns per nested command, generic then fast): draw 26 / 5, bind-pipeline 28 / 9, bind-sets x1 52 / 15, bind-sets x4 68 / 29, viewport 25 / 11, push constants 30 / 11.
+---
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -10,6 +10,8 @@
+ 
+ #include "vkr_context.h"
+ #include "vkr_ring.h"
++#include "vkr_command_buffer.h"
++#include "vkr_device.h"
+ 
+ static void
+ vkr_dispatch_vkSetReplyCommandStreamMESA(
+@@ -37,6 +39,299 @@
+    vkr_cs_encoder_seek_stream(enc, args->position);
+ }
+ 
++/* Fast path for the hot recording commands of a replayed stream.
++ *
++ * A recorded frame is mostly vkCmdDraw*, vkCmdBind*, vkCmdSet{Viewport,Scissor} and vkCmdPushConstants. The generic path decodes
++ * each through the generated dispatcher (header, switch, an args struct, the objects lock taken and dropped, reset of the temp pool,
++ * reply and fatal checks, handle replacement, the handler's lane hooks) for 20 to 60 ns a command before the native call, as much
++ * as RADV spends recording one. The fast path decodes a run of up to FAST_RUN of these commands under one objects lock, straight
++ * from the stream into a small array, and then makes their native calls in order. What it decodes is exactly what the generated
++ * decoder would: any command it does not take whole (other types, a reply asked for, an unknown or mistyped or null handle, an
++ * array whose size marker is not its count, a short stream, an array longer than FAST_ARRAY) is left untouched for the generic path,
++ * which then reports it as it always did. It is used for the serial replay only: not with lanes or stream workers (their handlers
++ * capture the command), not when the batch is timed, and not while a pf command span is being taken.
++ */
++enum { FAST_RUN = 16, FAST_ARRAY = 8, FAST_PUSH = 128 };
++
++struct fast_cmd {
++   uint32_t type;
++   VkCommandBuffer cb;
++   const struct vn_device_proc_table *vk;
++   union {
++      struct { uint32_t a[5]; } draw;
++      struct { uint32_t point; VkPipeline pipeline; } pipe;
++      struct { uint32_t first, count; VkViewport v[FAST_ARRAY]; } viewport;
++      struct { uint32_t first, count; VkRect2D r[FAST_ARRAY]; } scissor;
++      struct { uint32_t first, count; VkBuffer buffer[FAST_ARRAY]; VkDeviceSize offset[FAST_ARRAY]; } vertex;
++      struct { VkBuffer buffer; VkDeviceSize offset; uint32_t type; } index;
++      struct { VkPipelineLayout layout; uint32_t stages, offset, size; const void *values; } push;
++      struct { uint32_t point, first, count, dynamic_count; VkPipelineLayout layout; VkDescriptorSet sets[FAST_ARRAY];
++               uint32_t dynamic[FAST_ARRAY]; } bind;
++   } u;
++};
++
++struct fast_cb {
++   uint64_t id;
++   const struct vkr_command_buffer *cmd;
++};
++
++static inline uint32_t
++fast_u32(const uint8_t *p)
++{
++   uint32_t v;
++   memcpy(&v, p, sizeof(v));
++   return v;
++}
++
++static inline uint64_t
++fast_u64(const uint8_t *p)
++{
++   uint64_t v;
++   memcpy(&v, p, sizeof(v));
++   return v;
++}
++
++static inline bool
++fast_command(uint32_t type)
++{
++   switch (type) {
++   case VK_COMMAND_TYPE_vkCmdDraw_EXT:
++   case VK_COMMAND_TYPE_vkCmdDrawIndexed_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindPipeline_EXT:
++   case VK_COMMAND_TYPE_vkCmdSetViewport_EXT:
++   case VK_COMMAND_TYPE_vkCmdSetScissor_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindVertexBuffers_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindIndexBuffer_EXT:
++   case VK_COMMAND_TYPE_vkCmdPushConstants_EXT:
++   case VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* The object a valid, non-null id of this type names, or NULL: no logging and no fatal flag, the generic path does both. */
++static inline bool
++fast_find(const struct vkr_cs_decoder *dec, uint64_t id, VkObjectType type, struct vkr_object_ref *ref)
++{
++   return id && vkr_object_table_find(dec->object_table, id, ref) && ref->type == type;
++}
++
++/* Decodes the command at *cursor into c and moves *cursor past it; false (nothing changed) when the generic path has to take it.
++ * The objects lock is held by the caller. */
++static bool
++fast_decode(const struct vkr_cs_decoder *dec, struct fast_cmd *c, struct fast_cb *cache, const uint8_t **cursor)
++{
++   const uint8_t *const p = *cursor;
++   const size_t left = (size_t)(dec->end - p);
++#define FAST_NEED(n) do { if (left < (size_t)(n)) return false; } while (0)
++   FAST_NEED(16);
++   const uint32_t type = fast_u32(p);
++   if (!fast_command(type) || fast_u32(p + 4) != 0)
++      return false;
++   const uint64_t cb_id = fast_u64(p + 8);
++   if (!cache->cmd || cache->id != cb_id) {
++      struct vkr_object_ref ref;
++      if (!fast_find(dec, cb_id, VK_OBJECT_TYPE_COMMAND_BUFFER, &ref))
++         return false;
++      cache->id = cb_id;
++      cache->cmd = (const struct vkr_command_buffer *)ref.obj;
++   }
++   struct vkr_object_ref ref;
++   size_t used;
++   switch (type) {
++   case VK_COMMAND_TYPE_vkCmdDraw_EXT:
++      FAST_NEED(32);
++      for (unsigned i = 0; i < 4; i++)
++         c->u.draw.a[i] = fast_u32(p + 16 + 4 * i);
++      used = 32;
++      break;
++   case VK_COMMAND_TYPE_vkCmdDrawIndexed_EXT:
++      FAST_NEED(36);
++      for (unsigned i = 0; i < 5; i++)
++         c->u.draw.a[i] = fast_u32(p + 16 + 4 * i);
++      used = 36;
++      break;
++   case VK_COMMAND_TYPE_vkCmdBindPipeline_EXT:
++      FAST_NEED(28);
++      if (!fast_find(dec, fast_u64(p + 20), VK_OBJECT_TYPE_PIPELINE, &ref))
++         return false;
++      c->u.pipe.point = fast_u32(p + 16);
++      c->u.pipe.pipeline = (VkPipeline)(uintptr_t)ref.obj->handle.u64;
++      used = 28;
++      break;
++   case VK_COMMAND_TYPE_vkCmdSetViewport_EXT: {
++      FAST_NEED(32);
++      const uint32_t count = fast_u32(p + 20);
++      if (!count || count > FAST_ARRAY || fast_u64(p + 24) != count)
++         return false;
++      used = 32 + (size_t)count * sizeof(VkViewport);
++      FAST_NEED(used);
++      c->u.viewport.first = fast_u32(p + 16);
++      c->u.viewport.count = count;
++      memcpy(c->u.viewport.v, p + 32, (size_t)count * sizeof(VkViewport));
++      break;
++   }
++   case VK_COMMAND_TYPE_vkCmdSetScissor_EXT: {
++      FAST_NEED(32);
++      const uint32_t count = fast_u32(p + 20);
++      if (!count || count > FAST_ARRAY || fast_u64(p + 24) != count)
++         return false;
++      used = 32 + (size_t)count * sizeof(VkRect2D);
++      FAST_NEED(used);
++      c->u.scissor.first = fast_u32(p + 16);
++      c->u.scissor.count = count;
++      memcpy(c->u.scissor.r, p + 32, (size_t)count * sizeof(VkRect2D));
++      break;
++   }
++   case VK_COMMAND_TYPE_vkCmdBindVertexBuffers_EXT: {
++      FAST_NEED(32);
++      const uint32_t count = fast_u32(p + 20);
++      if (!count || count > FAST_ARRAY || fast_u64(p + 24) != count)
++         return false;
++      /* markers and arrays: ids, then the offsets' marker, then the offsets */
++      used = 32 + (size_t)count * 8 + 8 + (size_t)count * 8;
++      FAST_NEED(used);
++      if (fast_u64(p + 32 + (size_t)count * 8) != count)
++         return false;
++      for (uint32_t i = 0; i < count; i++) {
++         if (!fast_find(dec, fast_u64(p + 32 + (size_t)i * 8), VK_OBJECT_TYPE_BUFFER, &ref))
++            return false;
++         c->u.vertex.buffer[i] = (VkBuffer)(uintptr_t)ref.obj->handle.u64;
++         c->u.vertex.offset[i] = fast_u64(p + 40 + (size_t)count * 8 + (size_t)i * 8);
++      }
++      c->u.vertex.first = fast_u32(p + 16);
++      c->u.vertex.count = count;
++      break;
++   }
++   case VK_COMMAND_TYPE_vkCmdBindIndexBuffer_EXT:
++      FAST_NEED(36);
++      if (!fast_find(dec, fast_u64(p + 16), VK_OBJECT_TYPE_BUFFER, &ref))
++         return false;
++      c->u.index.buffer = (VkBuffer)(uintptr_t)ref.obj->handle.u64;
++      c->u.index.offset = fast_u64(p + 24);
++      c->u.index.type = fast_u32(p + 32);
++      used = 36;
++      break;
++   case VK_COMMAND_TYPE_vkCmdPushConstants_EXT: {
++      FAST_NEED(44);
++      const uint32_t size = fast_u32(p + 32);
++      if (!size || size > FAST_PUSH || fast_u64(p + 36) != size)
++         return false;
++      used = 44 + (((size_t)size + 3) & ~(size_t)3);
++      FAST_NEED(used);
++      if (!fast_find(dec, fast_u64(p + 16), VK_OBJECT_TYPE_PIPELINE_LAYOUT, &ref))
++         return false;
++      c->u.push.layout = (VkPipelineLayout)(uintptr_t)ref.obj->handle.u64;
++      c->u.push.stages = fast_u32(p + 24);
++      c->u.push.offset = fast_u32(p + 28);
++      c->u.push.size = size;
++      c->u.push.values = p + 44; /* in the stream, as the generic decoder hands it */
++      break;
++   }
++   case VK_COMMAND_TYPE_vkCmdBindDescriptorSets_EXT: {
++      /* sets are native handles only where the decoder carries native payloads (no lanes) */
++      if (!dec->native_descriptor_payloads)
++         return false;
++      FAST_NEED(44);
++      const uint32_t count = fast_u32(p + 32);
++      if (!count || count > FAST_ARRAY || fast_u64(p + 36) != count)
++         return false;
++      const size_t dyn_at = 44 + (size_t)count * 8;
++      FAST_NEED(dyn_at + 12);
++      const uint32_t dyn = fast_u32(p + dyn_at);
++      const uint64_t dyn_marker = fast_u64(p + dyn_at + 4);
++      if (dyn > FAST_ARRAY || dyn_marker != (dyn ? dyn : 0))
++         return false;
++      used = dyn_at + 12 + (size_t)dyn * 4;
++      FAST_NEED(used);
++      if (!fast_find(dec, fast_u64(p + 20), VK_OBJECT_TYPE_PIPELINE_LAYOUT, &ref))
++         return false;
++      c->u.bind.layout = (VkPipelineLayout)(uintptr_t)ref.obj->handle.u64;
++      for (uint32_t i = 0; i < count; i++) {
++         if (!fast_find(dec, fast_u64(p + 44 + (size_t)i * 8), VK_OBJECT_TYPE_DESCRIPTOR_SET, &ref))
++            return false;
++         c->u.bind.sets[i] = (VkDescriptorSet)(uintptr_t)ref.native_handle;
++      }
++      for (uint32_t i = 0; i < dyn; i++)
++         c->u.bind.dynamic[i] = fast_u32(p + dyn_at + 12 + (size_t)i * 4);
++      c->u.bind.point = fast_u32(p + 16);
++      c->u.bind.first = fast_u32(p + 28);
++      c->u.bind.count = count;
++      c->u.bind.dynamic_count = dyn;
++      break;
++   }
++   default:
++      return false;
++   }
++#undef FAST_NEED
++   c->type = type;
++   c->cb = (VkCommandBuffer)(uintptr_t)cache->cmd->base.handle.u64;
++   c->vk = &cache->cmd->device->proc_table;
++   *cursor = p + used;
++   return true;
++}
++
++static inline void
++fast_execute(const struct fast_cmd *c)
++{
++   const struct vn_device_proc_table *vk = c->vk;
++   switch (c->type) {
++   case VK_COMMAND_TYPE_vkCmdDraw_EXT:
++      vk->CmdDraw(c->cb, c->u.draw.a[0], c->u.draw.a[1], c->u.draw.a[2], c->u.draw.a[3]);
++      break;
++   case VK_COMMAND_TYPE_vkCmdDrawIndexed_EXT:
++      vk->CmdDrawIndexed(c->cb, c->u.draw.a[0], c->u.draw.a[1], c->u.draw.a[2], (int32_t)c->u.draw.a[3], c->u.draw.a[4]);
++      break;
++   case VK_COMMAND_TYPE_vkCmdBindPipeline_EXT:
++      vk->CmdBindPipeline(c->cb, (VkPipelineBindPoint)c->u.pipe.point, c->u.pipe.pipeline);
++      break;
++   case VK_COMMAND_TYPE_vkCmdSetViewport_EXT:
++      vk->CmdSetViewport(c->cb, c->u.viewport.first, c->u.viewport.count, c->u.viewport.v);
++      break;
++   case VK_COMMAND_TYPE_vkCmdSetScissor_EXT:
++      vk->CmdSetScissor(c->cb, c->u.scissor.first, c->u.scissor.count, c->u.scissor.r);
++      break;
++   case VK_COMMAND_TYPE_vkCmdBindVertexBuffers_EXT:
++      vk->CmdBindVertexBuffers(c->cb, c->u.vertex.first, c->u.vertex.count, c->u.vertex.buffer, c->u.vertex.offset);
++      break;
++   case VK_COMMAND_TYPE_vkCmdBindIndexBuffer_EXT:
++      vk->CmdBindIndexBuffer(c->cb, c->u.index.buffer, c->u.index.offset, (VkIndexType)c->u.index.type);
++      break;
++   case VK_COMMAND_TYPE_vkCmdPushConstants_EXT:
++      vk->CmdPushConstants(c->cb, c->u.push.layout, c->u.push.stages, c->u.push.offset, c->u.push.size, c->u.push.values);
++      break;
++   default: /* vkCmdBindDescriptorSets */
++      vk->CmdBindDescriptorSets(c->cb, (VkPipelineBindPoint)c->u.bind.point, c->u.bind.layout, c->u.bind.first, c->u.bind.count,
++                                c->u.bind.sets, c->u.bind.dynamic_count, c->u.bind.dynamic_count ? c->u.bind.dynamic : NULL);
++      break;
++   }
++}
++
++/* Replays the run of fast commands at the decoder's position; returns how many. */
++static unsigned
++vkr_nested_fast_run(struct vkr_cs_decoder *dec)
++{
++   if ((size_t)(dec->end - dec->cur) < 16 || !fast_command(fast_u32(dec->cur)))
++      return 0;
++   struct fast_cmd run[FAST_RUN];
++   struct fast_cb cache = {0};
++   const uint8_t *cursor = dec->cur;
++   unsigned n = 0;
++   vkr_cs_decoder_lock_objects(dec);
++   while (n < FAST_RUN && fast_decode(dec, &run[n], &cache, &cursor))
++      n++;
++   vkr_cs_decoder_unlock_objects(dec);
++   dec->cur = cursor;
++   for (unsigned i = 0; i < n; i++) {
++      /* the generic path drops a command once the decoder is fatal */
++      if (vkr_cs_decoder_get_fatal(dec))
++         break;
++      fast_execute(&run[i]);
++   }
++   return n;
++}
++
+ static void
+ vkr_dispatch_vkExecuteCommandStreamsMESA(
+    struct vn_dispatch_context *dispatch,
+@@ -90,7 +385,26 @@
+       struct venus_metrics *m = venus_ring_metrics;
+       const bool timed = m && m->sample_batch;
+       unsigned nested_count = 0;
++      /* serial replay only: lanes and stream workers capture commands in their handlers, a timed batch measures each */
++      const bool fast_ok = ctx->nested_fast && !timed && !ctx->lane_mode && !ctx->stream_workers && !dec->streams &&
++                           !dec->job && !vkr_lane_current;
+       while (vkr_cs_decoder_has_command(dec)) {
++         if (fast_ok) {
++#if PS5WL_PF
++            /* while a capture window is open every command takes its own span, on the generic path */
++            if (!vkr_pf_begin()) {
++#endif
++               const unsigned fast = vkr_nested_fast_run(dec);
++               if (fast) {
++                  nested_count += fast;
++                  if (vkr_context_get_fatal(ctx))
++                     break;
++                  continue;
++               }
++#if PS5WL_PF
++            }
++#endif
++         }
+          const uint64_t start = timed ? venus_tick() : 0;
+ #if PS5WL_PF
+          const uint64_t pf_cmd = vkr_pf_begin();
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -108,6 +108,8 @@
+    /* Stream-level parallel replay (vkr_streams.h); lanes and streams exclude
+     * each other. Worker count, 0 = off. */
+    unsigned stream_workers;
++   /* Hot recording commands of a replayed stream are decoded in runs without the generic dispatcher (vkr_transport.c). */
++   bool nested_fast;
+    atomic_bool stream_claimed;
+    /* A secondary command buffer exists: vkCmdExecuteCommands may name buffers
+     * of other pools, so streams replay inline from then on. */
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -895,6 +895,7 @@
+    atomic_init(&ctx->stream_secondary, false);
+    atomic_init(&ctx->stream_epoch, 0);
+    ctx->stream_workers = ctx->lane_mode ? 0 : venus_stream_workers(ctx_id);
++   ctx->nested_fast = venus_nested_fast(ctx_id);
+    list_inithead(&ctx->rings);
+ 
+    return ctx;
