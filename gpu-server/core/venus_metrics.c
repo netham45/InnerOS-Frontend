@@ -168,6 +168,25 @@ static bool env_on(const char *name)
 
 unsigned venus_ring_opts;
 
+unsigned venus_pipeline_workers(void)
+{
+    if (env_off("PS5WL_VENUS_PIPELINE_JOBS"))
+        return 0;
+    const char *v = getenv("PS5WL_VENUS_PIPELINE_WORKERS");
+    unsigned n = v && *v ? (unsigned)strtoul(v, NULL, 10) : 3;
+    return n > 8 ? 8 : n;
+}
+
+void venus_pjobs_report(uint32_t ctx, uint64_t ring, unsigned workers, const struct venus_pjob_stats *s)
+{
+    ps5log("gpud venus pjobs ctx=%u ring=%" PRIx64 " workers=%u jobs=%" PRIu64 " mib=%.1f run_ms=%.1f run_max_ms=%.1f queue_ms=%.1f queue_max_ms=%.1f max_queued=%u failed=%u"
+           " touch_waits=%" PRIu64 " touch_ms=%.1f touch_max_ms=%.1f destroy_waits=%" PRIu64 " destroy_ms=%.1f destroy_max_ms=%.1f all_waits=%" PRIu64 " all_ms=%.1f"
+           " full_waits=%" PRIu64 " inline=%" PRIu64 " inline_reply=%" PRIu64 " deferred_destroys=%" PRIu64,
+           ctx, ring, workers, s->jobs, s->bytes / 1048576., s->run_ns / 1e6, s->run_max_ns / 1e6, s->queue_ns / 1e6, s->queue_max_ns / 1e6, s->max_queued, s->failed,
+           s->touch_waits, s->touch_ns / 1e6, s->touch_max_ns / 1e6, s->destroy_waits, s->destroy_ns / 1e6, s->destroy_max_ns / 1e6, s->all_waits, s->all_ns / 1e6,
+           s->full_waits, s->inline_commands, s->inline_reply, s->deferred);
+}
+
 void venus_profile_start(void)
 {
     const char *cost_cpu = getenv("PS5WL_VENUS_COST_CPU");
@@ -419,6 +438,7 @@ void venus_metrics_start(struct venus_metrics *m)
     /* A ring that batches rarely (the 16 KiB compile rings: a batch is a pipeline compile) is timed in full: one batch in N would miss most of it. */
     m->opcode_every = opcode_every && m->capacity < 65536 ? 1 : opcode_every;
     venus_pc_register(m);
+    m->inl_slow_ticks = venus_ns_to_ticks(1000000);
 }
 
 static void report_commands(const struct venus_metrics *m, double scale, unsigned nested)
@@ -506,6 +526,9 @@ static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.minflt, m->start_minflt) : INT64_C(-1),
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.majflt, m->start_majflt) : INT64_C(-1));
         ring_report_cpus(m, scale, elapsed);
+        if (m->inl_count)
+            ps5log("gpud venus inline ctx=%u ring=%" PRIx64 " cmds=%" PRIu64 " total_us=%.0f max_us=%.0f max_op=%u over1ms=%" PRIu64 " over1ms_us=%.0f", m->ctx_id, m->ring_id, m->inl_count,
+                   m->inl_ticks * scale, m->inl_max * scale, m->inl_max_op, m->inl_over, m->inl_over_ticks * scale);
         if (m->sampled_batches) {
             report_commands(m, scale, false);
             report_commands(m, scale, true);
@@ -596,6 +619,8 @@ void venus_metrics_flush(struct venus_metrics *m, uint64_t now_ns, bool final)
     m->bytes = m->top = m->nested = 0;
     m->max_bytes = m->max_commands = m->near_full = 0;
     memset(m->cpu, 0, sizeof(m->cpu));
+    m->inl_count = m->inl_ticks = m->inl_max = m->inl_over = m->inl_over_ticks = 0;
+    m->inl_max_op = 0;
     { const unsigned last = m->place.last_plus1; memset(&m->place, 0, sizeof(m->place)); m->place.last_plus1 = last; }
     if (m->sampled_batches) {
         memset(m->op, 0, sizeof(m->op));

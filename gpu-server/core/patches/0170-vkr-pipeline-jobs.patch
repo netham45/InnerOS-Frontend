@@ -1,0 +1,1166 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: pipeline creation beside the main ring (pipeline jobs)
+
+A guest thread that created a device, command pool or descriptor pool sends its
+vkCreateGraphicsPipelines / vkCreateComputePipelines asynchronously, with no
+reply, on the context's shared main ring.  The ring thread ran every one of them
+to completion before it read the next command, so one compile of 100-300 ms held
+up the commands of every recording thread behind it (native RADV compiles on the
+thread that called it and blocks only that thread).
+
+With stream workers on, such a create is now decoded once on the ring thread to
+learn its extent, the pipeline ids it makes and the object ids it names (layout,
+render pass, base pipeline, shader modules, cache, pipeline libraries), then its
+bytes are copied and queued for vkr_pipeline_jobs workers (default 3,
+PS5WL_VENUS_PIPELINE_WORKERS, at most 8; PS5WL_VENUS_PIPELINE_JOBS=0 is the kill
+switch).  A worker re-decodes the copy and runs the normal handler, so the object
+is added to the table when the native call returns, as before; there are no
+placeholder objects.  Order is kept where an object is used or ended:
+
+- a decoder lookup that misses a pipeline id waits for the job making it;
+- vkDestroyPipeline waits for jobs naming it as base or library;
+- vkGetPipelineCacheData, vkMergePipelineCaches, vkDestroyRenderPass and
+  vkDestroyDevice wait for the jobs naming that object, or all of them;
+- vkDestroyShaderModule and vkDestroyPipelineLayout, which DXVK/vkd3d send right
+  after the create, are deferred behind the naming jobs (the native destroy and
+  the table removal run when the last one ends) instead of waiting on the ring;
+- a create with a reply (FAIL_ON_PIPELINE_COMPILE_REQUIRED / EARLY_RETURN probes),
+  ray tracing, a duplicate id or a saved decoder state runs inline as before.
+
+Backpressure at 256 queued jobs or 16 MiB of copied commands.  Stopping the
+context runs the queue down.  Every non-descriptor command on the main ring is now
+timed, for the "gpud venus inline" window line (longest inline op).
+---
+diff -r base2/src/venus/vkr_context.c chk/src/venus/vkr_context.c
+--- a/src/venus/vkr_context.c	2026-12-18 19:53:35.755122697 -0700
++++ b/src/venus/vkr_context.c	2026-12-18 19:53:20.794586435 -0700
+@@ -798,6 +798,7 @@
+ 
+    vkr_cs_encoder_fini(&ctx->encoder);
+    vkr_cs_decoder_fini(&ctx->decoder);
++   vkr_pjobs_fini(&ctx->pjobs);
+ 
+    vkr_library_unload(&ctx->vulkan_library);
+ 
+@@ -866,6 +867,8 @@
+    if (!ctx->resource_table)
+       goto err_ctx_resource_table;
+ 
++   vkr_pjobs_init(&ctx->pjobs);
++
+    if (vkr_cs_decoder_init(&ctx->decoder, ctx))
+       goto err_cs_decoder_init;
+ 
+@@ -913,6 +916,7 @@
+    atomic_init(&ctx->stream_secondary, false);
+    atomic_init(&ctx->stream_epoch, 0);
+    ctx->stream_workers = ctx->lane_mode ? 0 : venus_stream_workers(ctx_id);
++   ctx->pipeline_workers = ctx->stream_workers ? venus_pipeline_workers() : 0;
+    ctx->nested_fast = venus_nested_fast(ctx_id);
+    list_inithead(&ctx->rings);
+ 
+@@ -923,6 +927,7 @@
+ err_cs_encoder_init:
+    vkr_cs_decoder_fini(&ctx->decoder);
+ err_cs_decoder_init:
++   vkr_pjobs_fini(&ctx->pjobs);
+    _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+ err_ctx_resource_table:
+    mtx_destroy(&ctx->resource_mutex);
+diff -r base2/src/venus/vkr_context.h chk/src/venus/vkr_context.h
+--- a/src/venus/vkr_context.h	2026-12-18 19:53:35.758722697 -0700
++++ b/src/venus/vkr_context.h	2026-12-18 19:53:20.794586435 -0700
+@@ -18,6 +18,7 @@
+ #ifdef PS5WL_PS5
+ #include "venus_metrics.h"
+ #endif
++#include "vkr_pipeline_jobs.h"
+ 
+ /*
+  * When vkr_context_create_resource or vkr_context_import_resource is called, a
+@@ -108,6 +109,9 @@
+    /* Stream-level parallel replay (vkr_streams.h); lanes and streams exclude
+     * each other. Worker count, 0 = off. */
+    unsigned stream_workers;
++   /* Pipeline creation beside the main ring (vkr_pipeline_jobs.h): worker count, 0 = off; the state every decoder of the context reads. */
++   unsigned pipeline_workers;
++   struct vkr_pjobs pjobs;
+    /* Hot recording commands of a replayed stream are decoded in runs without the generic dispatcher (vkr_transport.c): 0 off, 1 on,
+     * 2 on and prefetching the native objects the run will hand to the driver. */
+    unsigned nested_fast;
+diff -r base2/src/venus/vkr_cs.c chk/src/venus/vkr_cs.c
+--- a/src/venus/vkr_cs.c	2026-12-18 19:53:35.758722697 -0700
++++ b/src/venus/vkr_cs.c	2026-12-18 19:53:20.798186435 -0700
+@@ -56,6 +56,8 @@
+    dec->fatal_error = &ctx->cs_fatal_error;
+    dec->object_table = &ctx->object_table;
+    dec->object_mutex = &ctx->object_mutex;
++   dec->pjobs = &ctx->pjobs;
++   dec->pjobs_pending = &ctx->pjobs.pending;
+ #if PS5WL_PF
+    dec->pf_ctx_id = ctx->ctx_id;
+ #endif
+diff -r base2/src/venus/vkr_cs.h chk/src/venus/vkr_cs.h
+--- a/src/venus/vkr_cs.h	2026-12-18 19:53:35.747922698 -0700
++++ b/src/venus/vkr_cs.h	2026-12-18 19:53:20.798186435 -0700
+@@ -65,6 +65,7 @@
+ 
+ struct vkr_streams;
+ struct vkr_stream_job;
++struct vkr_pjobs;
+ 
+ struct vkr_cs_decoder {
+    const struct vkr_object_table *object_table;
+@@ -77,6 +78,9 @@
+     * its workers' decoders; `job` is set on the latter only. */
+    struct vkr_streams *streams;
+    struct vkr_stream_job *job;
++   /* The context's pipeline jobs (vkr_pipeline_jobs.h): a lookup of a pipeline id the table lacks waits for the job that makes it. */
++   struct vkr_pjobs *pjobs;
++   const atomic_uint *pjobs_pending;
+ #if PS5WL_PF
+    uint32_t pf_ctx_id;
+    struct vkr_pf_lock pf_objects_lock;
+@@ -350,6 +354,10 @@
+ bool
+ vkr_streams_tolerate_set_miss(const struct vkr_cs_decoder *dec);
+ 
++/* True when a lookup of pipeline `id` should be made again: a pending job made it, or may have. */
++bool
++vkr_pjobs_touch(const struct vkr_cs_decoder *dec, uint64_t id);
++
+ /* Descriptor set IDs are counters; bit 63 never names a wrapper pointer. */
+ #define VKR_PENDING_SET_TAG (UINT64_C(1) << 63)
+ bool
+@@ -366,7 +374,11 @@
+     * a concurrent destroy from freeing what it just resolved.
+     */
+    struct vkr_object_ref ref;
+-   const bool found = vkr_object_table_find(dec->object_table, id, &ref);
++   bool found = vkr_object_table_find(dec->object_table, id, &ref);
++   if (unlikely(!found && type == VK_OBJECT_TYPE_PIPELINE && dec->pjobs_pending &&
++                atomic_load_explicit(dec->pjobs_pending, memory_order_acquire)) &&
++       vkr_pjobs_touch(dec, id))
++      found = vkr_object_table_find(dec->object_table, id, &ref);
+    const VkObjectType actual = found ? ref.type : VK_OBJECT_TYPE_UNKNOWN;
+    if (likely(actual == type)) {
+       if (unlikely(dec->streams) &&
+diff -r base2/src/venus/vkr_device.c chk/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c	2026-12-18 19:53:35.762322696 -0700
++++ b/src/venus/vkr_device.c	2026-12-18 19:53:20.798186435 -0700
+@@ -424,6 +424,9 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+    VkDevice device = dev->base.handle.device;
+ 
++   /* the pipelines the pending jobs make belong to the device (vkr_pipeline_jobs.h) */
++   vkr_pjobs_wait_all(ctx);
++
+    if (!list_is_empty(&dev->objects))
+       vkr_log("destroying device with valid objects");
+ 
+diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
+--- a/src/venus/vkr_pipeline.c	2026-12-18 19:53:35.762322696 -0700
++++ b/src/venus/vkr_pipeline.c	2026-12-18 19:53:31.129122656 -0700
+@@ -6,6 +6,7 @@
+ #include "vkr_pipeline.h"
+ 
+ #include "vkr_pipeline_gen.h"
++#include "vkr_pipeline_jobs.h"
+ 
+ #include "vkr_physical_device.h"
+ 
+@@ -95,7 +96,28 @@
+       STAT_ADD(retain_lto, 1);
+ }
+ 
++/* The destroys a pipeline job's naming of an object puts off (vkr_pjobs_defer): the native destroy and the removal from the table, after the jobs that name it have
++ * decoded and compiled; the device outlives them (its destroy waits for every job). */
++pjob_destroy_shader_module(struct vkr_context *ctx, void *dev_ptr, void *obj_ptr)
++{
++   struct vkr_device *dev = dev_ptr;
++   struct vkr_object *obj = obj_ptr;
++
++   dev->proc_table.DestroyShaderModule(dev->base.handle.device, obj->handle.shader_module, NULL);
++   vkr_device_remove_object(ctx, dev, obj);
++}
++
+ static void
++pjob_destroy_pipeline_layout(struct vkr_context *ctx, void *dev_ptr, void *obj_ptr)
++{
++   struct vkr_device *dev = dev_ptr;
++   struct vkr_object *obj = obj_ptr;
++
++   dev->proc_table.DestroyPipelineLayout(dev->base.handle.device, obj->handle.pipeline_layout, NULL);
++   vkr_device_remove_object(ctx, dev, obj);
++}
++
++static void
+ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCreateShaderModule *args)
+ {
+@@ -136,7 +158,18 @@
+ vkr_dispatch_vkDestroyShaderModule(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkDestroyShaderModule *args)
+ {
+-   vkr_shader_module_destroy_and_remove(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_shader_module *module = vkr_shader_module_from_handle(args->shaderModule);
++
++   /* A pipeline job may still be compiling with this module (DXVK and vkd3d destroy it right after the create): the object goes now, the native destroy after the jobs
++    * that name it (vkr_pjobs_defer); the ring thread does not wait for the compile. */
++   if (module && atomic_load_explicit(&ctx->pjobs.pending, memory_order_relaxed)) {
++      struct vkr_device *dev = vkr_device_from_handle(args->device);
++
++      if (vkr_pjobs_defer(ctx, module->base.id, pjob_destroy_shader_module, dev, &module->base))
++         return;
++   }
++   vkr_shader_module_destroy_and_remove(ctx, args);
+ }
+ 
+ static void
+@@ -150,7 +183,16 @@
+ vkr_dispatch_vkDestroyPipelineLayout(struct vn_dispatch_context *dispatch,
+                                      struct vn_command_vkDestroyPipelineLayout *args)
+ {
+-   vkr_pipeline_layout_destroy_and_remove(dispatch->data, args);
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_pipeline_layout *layout = vkr_pipeline_layout_from_handle(args->pipelineLayout);
++
++   if (layout && atomic_load_explicit(&ctx->pjobs.pending, memory_order_relaxed)) {
++      struct vkr_device *dev = vkr_device_from_handle(args->device);
++
++      if (vkr_pjobs_defer(ctx, layout->base.id, pjob_destroy_pipeline_layout, dev, &layout->base))
++         return;
++   }
++   vkr_pipeline_layout_destroy_and_remove(ctx, args);
+ }
+ 
+ static void
+@@ -190,14 +232,17 @@
+ vkr_dispatch_vkDestroyPipelineCache(struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkDestroyPipelineCache *args)
+ {
++   vkr_pjobs_wait_handle(dispatch->data, (uint64_t)(uintptr_t)args->pipelineCache);
+    vkr_pipeline_cache_destroy_and_remove(dispatch->data, args);
+ }
+ 
+ static void
+-vkr_dispatch_vkGetPipelineCacheData(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkGetPipelineCacheData(struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkGetPipelineCacheData *args)
+ {
+    TRACE_FUNC();
++   /* the data of a cache includes the pipelines the pending jobs on it are making */
++   vkr_pjobs_wait_handle(dispatch->data, (uint64_t)(uintptr_t)args->pipelineCache);
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+@@ -212,10 +257,13 @@
+ }
+ 
+ static void
+-vkr_dispatch_vkMergePipelineCaches(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkMergePipelineCaches(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkMergePipelineCaches *args)
+ {
+    TRACE_FUNC();
++   vkr_pjobs_wait_handle(dispatch->data, (uint64_t)(uintptr_t)args->dstCache);
++   for (uint32_t i = 0; args->pSrcCaches && i < args->srcCacheCount; i++)
++      vkr_pjobs_wait_handle(dispatch->data, (uint64_t)(uintptr_t)args->pSrcCaches[i]);
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+@@ -287,6 +335,8 @@
+ vkr_dispatch_vkDestroyPipeline(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkDestroyPipeline *args)
+ {
++   /* a pending job may name this pipeline as a base or a library; the id itself is waited for by the decoder's lookup */
++   vkr_pjobs_wait_handle(dispatch->data, (uint64_t)(uintptr_t)args->pipeline);
+    vkr_pipeline_destroy_and_remove(dispatch->data, args);
+ }
+ 
+diff -r base2/src/venus/vkr_pipeline_jobs.c chk/src/venus/vkr_pipeline_jobs.c
+--- a/src/venus/vkr_pipeline_jobs.c	1969-12-31 17:00:00.000000000 -0700
++++ b/src/venus/vkr_pipeline_jobs.c	2026-12-18 19:53:20.798186435 -0700
+@@ -0,0 +1,637 @@
++/* SPDX-License-Identifier: MIT */
++#include "vkr_pipeline_jobs.h"
++
++#include "vkr_context.h"
++#include "vkr_cs.h"
++
++/* The command a worker runs is the guest's own bytes, decoded and dispatched by the generic handler (vkr_pipeline.c), so a job makes exactly what the ring thread
++ * would have made.  See vkr_pipeline_jobs.h for what waits for what. */
++
++struct vkr_pjob_worker {
++   struct vkr_context *ctx;
++   thrd_t thread;
++   bool started;
++   struct vkr_cs_decoder dec;
++   struct vkr_cs_encoder enc;
++   struct vn_dispatch_context dispatch;
++};
++
++void
++vkr_pjobs_init(struct vkr_pjobs *p)
++{
++   memset(p, 0, sizeof(*p));
++   atomic_init(&p->pending, 0);
++   list_inithead(&p->jobs);
++   if (mtx_init(&p->mtx, mtx_plain) != thrd_success)
++      return;
++   if (cnd_init(&p->cv_work) != thrd_success) {
++      mtx_destroy(&p->mtx);
++      return;
++   }
++   if (cnd_init(&p->cv_done) != thrd_success) {
++      cnd_destroy(&p->cv_work);
++      mtx_destroy(&p->mtx);
++      return;
++   }
++   p->inited = true;
++}
++
++void
++vkr_pjobs_fini(struct vkr_pjobs *p)
++{
++   if (!p->inited)
++      return;
++   assert(!p->started && list_is_empty(&p->jobs));
++   cnd_destroy(&p->cv_done);
++   cnd_destroy(&p->cv_work);
++   mtx_destroy(&p->mtx);
++   p->inited = false;
++}
++
++static void
++job_free(struct vkr_pjob *job)
++{
++   free(job->pipelines);
++   free(job->bytes);
++   free(job);
++}
++
++static void
++job_run_deferred(struct vkr_context *ctx, struct vkr_pjobs *p, struct vkr_pjob *job);
++
++/* ---- the worker ---- */
++
++static void
++run_job(struct vkr_pjob_worker *w, const struct vkr_pjob *job)
++{
++   vkr_cs_decoder_set_buffer_stream(&w->dec, job->bytes, job->size);
++   vn_dispatch_command(&w->dispatch);
++   if (w->dec.cur != w->dec.end)
++      vkr_log("pipeline job: %zu bytes of the command were not read", (size_t)(w->dec.end - w->dec.cur));
++   vkr_cs_decoder_reset(&w->dec);
++}
++
++static int
++worker_main(void *arg)
++{
++   struct vkr_pjob_worker *w = arg;
++   struct vkr_context *ctx = w->ctx;
++   struct vkr_pjobs *p = &ctx->pjobs;
++   char name[16];
++
++   snprintf(name, sizeof(name), "vkr-pipe-%u", ctx->ctx_id);
++   u_thread_setname(name);
++
++   mtx_lock(&p->mtx);
++   for (;;) {
++      struct vkr_pjob *job = NULL;
++
++      if (!p->stopping) {
++         list_for_each_entry (struct vkr_pjob, j, &p->jobs, head) {
++            if (!j->running) {
++               job = j;
++               break;
++            }
++         }
++      }
++      if (!job) {
++         if (p->stopping)
++            break;
++         cnd_wait(&p->cv_work, &p->mtx);
++         continue;
++      }
++
++      job->running = true;
++      job->start_ns = venus_mono_ns();
++      const uint64_t queued = job->start_ns - job->enq_ns;
++      p->stats.queue_ns += queued;
++      p->stats.queue_max_ns = MAX2(p->stats.queue_max_ns, queued);
++      mtx_unlock(&p->mtx);
++
++      run_job(w, job);
++
++      mtx_lock(&p->mtx);
++      const uint64_t ran = venus_mono_ns() - job->start_ns;
++      p->stats.run_ns += ran;
++      p->stats.run_max_ns = MAX2(p->stats.run_max_ns, ran);
++      /* the destroys that waited for this job go first: the job stays listed, so a device destroy that waits for the list waits for them too */
++      job_run_deferred(ctx, p, job);
++      list_del(&job->head);
++      p->queued_bytes -= job->size;
++      atomic_fetch_sub_explicit(&p->pending, 1, memory_order_release);
++      cnd_broadcast(&p->cv_done);
++      job_free(job);
++   }
++   mtx_unlock(&p->mtx);
++   return 0;
++}
++
++static void
++worker_fini(struct vkr_pjob_worker *w)
++{
++   vkr_cs_encoder_fini(&w->enc);
++   vkr_cs_decoder_fini(&w->dec);
++}
++
++static bool
++worker_init(struct vkr_context *ctx, struct vkr_pjob_worker *w)
++{
++   w->ctx = ctx;
++   if (vkr_cs_decoder_init(&w->dec, ctx))
++      return false;
++   if (vkr_cs_encoder_init(&w->enc, &ctx->cs_fatal_error)) {
++      vkr_cs_decoder_fini(&w->dec);
++      return false;
++   }
++   /* No object lock: what a job names is kept alive by the waits of vkr_pipeline_jobs.h. */
++   w->dec.unlocked_objects = true;
++   w->dispatch = ctx->dispatch;
++   w->dispatch.encoder = (struct vn_cs_encoder *)&w->enc;
++   w->dispatch.decoder = (struct vn_cs_decoder *)&w->dec;
++   return true;
++}
++
++bool
++vkr_pjobs_start(struct vkr_context *ctx, unsigned nworkers)
++{
++   struct vkr_pjobs *p = &ctx->pjobs;
++
++   nworkers = MIN2(nworkers, VKR_PJOBS_MAX_WORKERS);
++   if (!nworkers || !p->inited || p->started)
++      return false;
++
++   p->workers = calloc(nworkers, sizeof(*p->workers));
++   if (!p->workers)
++      return false;
++
++   for (unsigned i = 0; i < nworkers; i++) {
++      struct vkr_pjob_worker *w = &p->workers[i];
++
++      if (!worker_init(ctx, w))
++         break;
++      if (thrd_create(&w->thread, worker_main, w) != thrd_success) {
++         worker_fini(w);
++         break;
++      }
++      w->started = true;
++      p->nworkers++;
++   }
++   if (!p->nworkers) {
++      free(p->workers);
++      p->workers = NULL;
++      return false;
++   }
++   p->started = true;
++   return true;
++}
++
++void
++vkr_pjobs_stop(struct vkr_context *ctx)
++{
++   struct vkr_pjobs *p = &ctx->pjobs;
++
++   if (!p->started)
++      return;
++
++   mtx_lock(&p->mtx);
++   p->stopping = true;
++   cnd_broadcast(&p->cv_work);
++   cnd_broadcast(&p->cv_done);
++   mtx_unlock(&p->mtx);
++
++   /* a job that runs finishes (a native compile cannot be called off); the queued ones are dropped below */
++   for (unsigned i = 0; i < p->nworkers; i++) {
++      thrd_join(p->workers[i].thread, NULL);
++      worker_fini(&p->workers[i]);
++   }
++   free(p->workers);
++   p->workers = NULL;
++   p->nworkers = 0;
++
++   mtx_lock(&p->mtx);
++   list_for_each_entry_safe (struct vkr_pjob, job, &p->jobs, head) {
++      /* the workers are gone: nothing names an object a dropped job named */
++      while (job->deferred) {
++         struct vkr_pjob_deferred *d = job->deferred;
++
++         job->deferred = d->next;
++         d->fn(ctx, d->a, d->b);
++         free(d);
++      }
++      list_del(&job->head);
++      p->queued_bytes -= job->size;
++      p->stats.failed++;
++      atomic_fetch_sub_explicit(&p->pending, 1, memory_order_release);
++      job_free(job);
++   }
++   p->started = false;
++   p->stopping = false;
++   cnd_broadcast(&p->cv_done);
++   mtx_unlock(&p->mtx);
++}
++
++/* ---- the ring thread: decode once to learn the extent, the ids and the references ---- */
++
++struct pjob_capture {
++   bool got;
++   uint32_t npipelines;
++   uint64_t *pipelines;
++   uint32_t nrefs;
++   uint64_t refs[VKR_PJOB_REFS];
++   bool refs_all;
++};
++
++static _Thread_local struct pjob_capture *capture_current;
++
++static void
++capture_ref(struct pjob_capture *c, uint64_t handle)
++{
++   /* decoded input handles are object pointers (vn_decode_*_lookup) */
++   const struct vkr_object *obj = (const struct vkr_object *)(uintptr_t)handle;
++
++   if (!obj)
++      return;
++   for (uint32_t i = 0; i < c->nrefs; i++) {
++      if (c->refs[i] == obj->id)
++         return;
++   }
++   if (c->nrefs == VKR_PJOB_REFS) {
++      c->refs_all = true;
++      return;
++   }
++   c->refs[c->nrefs++] = obj->id;
++}
++
++static bool
++capture_ids(struct pjob_capture *c, uint32_t count, VkPipeline *pipelines)
++{
++   if (!count || !pipelines)
++      return false;
++   c->pipelines = malloc(count * sizeof(*c->pipelines));
++   if (!c->pipelines)
++      return false;
++   for (uint32_t i = 0; i < count; i++)
++      c->pipelines[i] = vkr_cs_handle_load_id((const void **)&pipelines[i], VK_OBJECT_TYPE_PIPELINE);
++   c->npipelines = count;
++   return true;
++}
++
++static void
++capture_graphics(UNUSED struct vn_dispatch_context *dispatch, struct vn_command_vkCreateGraphicsPipelines *args)
++{
++   struct pjob_capture *c = capture_current;
++
++   if (!c || !args->pCreateInfos || !capture_ids(c, args->createInfoCount, args->pPipelines))
++      return;
++   capture_ref(c, (uint64_t)(uintptr_t)args->pipelineCache);
++   for (uint32_t i = 0; i < args->createInfoCount; i++) {
++      const VkGraphicsPipelineCreateInfo *ci = &args->pCreateInfos[i];
++
++      capture_ref(c, (uint64_t)(uintptr_t)ci->layout);
++      capture_ref(c, (uint64_t)(uintptr_t)ci->renderPass);
++      capture_ref(c, (uint64_t)(uintptr_t)ci->basePipelineHandle);
++      for (uint32_t j = 0; ci->pStages && j < ci->stageCount; j++)
++         capture_ref(c, (uint64_t)(uintptr_t)ci->pStages[j].module);
++      const VkPipelineLibraryCreateInfoKHR *lib =
++         vkr_find_struct(ci->pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
++      for (uint32_t k = 0; lib && lib->pLibraries && k < lib->libraryCount; k++)
++         capture_ref(c, (uint64_t)(uintptr_t)lib->pLibraries[k]);
++   }
++   c->got = true;
++}
++
++static void
++capture_compute(UNUSED struct vn_dispatch_context *dispatch, struct vn_command_vkCreateComputePipelines *args)
++{
++   struct pjob_capture *c = capture_current;
++
++   if (!c || !args->pCreateInfos || !capture_ids(c, args->createInfoCount, args->pPipelines))
++      return;
++   capture_ref(c, (uint64_t)(uintptr_t)args->pipelineCache);
++   for (uint32_t i = 0; i < args->createInfoCount; i++) {
++      const VkComputePipelineCreateInfo *ci = &args->pCreateInfos[i];
++
++      capture_ref(c, (uint64_t)(uintptr_t)ci->layout);
++      capture_ref(c, (uint64_t)(uintptr_t)ci->basePipelineHandle);
++      capture_ref(c, (uint64_t)(uintptr_t)ci->stage.module);
++   }
++   c->got = true;
++}
++
++/* with p->mtx: the oldest job that makes pipeline `id` */
++static struct vkr_pjob *
++job_making(struct vkr_pjobs *p, uint64_t id)
++{
++   list_for_each_entry (struct vkr_pjob, job, &p->jobs, head) {
++      for (uint32_t i = 0; i < job->npipelines; i++) {
++         if (job->pipelines[i] == id)
++            return job;
++      }
++   }
++   return NULL;
++}
++
++/* with p->mtx: a job that names object `id` (and is not past needing it) */
++static struct vkr_pjob *
++job_naming(struct vkr_pjobs *p, uint64_t id)
++{
++   list_for_each_entry (struct vkr_pjob, job, &p->jobs, head) {
++      if (job->refs_all)
++         return job;
++      for (uint32_t i = 0; i < job->nrefs; i++) {
++         if (job->refs[i] == id)
++            return job;
++      }
++   }
++   return NULL;
++}
++
++/* with p->mtx: another job than `except` that names object `id` */
++static struct vkr_pjob *
++job_naming_other(struct vkr_pjobs *p, uint64_t id, const struct vkr_pjob *except, bool newest)
++{
++   struct vkr_pjob *found = NULL;
++
++   list_for_each_entry (struct vkr_pjob, job, &p->jobs, head) {
++      bool names = job->refs_all;
++      for (uint32_t i = 0; !names && i < job->nrefs; i++)
++         names = job->refs[i] == id;
++      if (names && job != except) {
++         found = job;
++         if (!newest)
++            break;
++      }
++   }
++   return found;
++}
++
++bool
++vkr_pjobs_defer(struct vkr_context *ctx, uint64_t id, vkr_pjob_action fn, void *a, void *b)
++{
++   struct vkr_pjobs *p = &ctx->pjobs;
++   struct vkr_pjob_deferred *d;
++
++   if (!atomic_load_explicit(&p->pending, memory_order_acquire))
++      return false;
++   d = malloc(sizeof(*d));
++   if (!d)
++      return false;
++   *d = (struct vkr_pjob_deferred){ .id = id, .fn = fn, .a = a, .b = b };
++
++   mtx_lock(&p->mtx);
++   struct vkr_pjob *job = p->stopping ? NULL : job_naming_other(p, id, NULL, true);
++   if (job) {
++      d->next = job->deferred;
++      job->deferred = d;
++      p->stats.deferred++;
++   }
++   mtx_unlock(&p->mtx);
++   if (!job)
++      free(d);
++   return job != NULL;
++}
++
++/* with p->mtx held, returns with it held: the deferred destroys of `job` that no other job still needs are run (the mutex is let go for them), the others move on to a
++ * job that does. */
++static void
++job_run_deferred(struct vkr_context *ctx, struct vkr_pjobs *p, struct vkr_pjob *job)
++{
++   while (job->deferred) {
++      struct vkr_pjob_deferred *run = NULL, *d = job->deferred;
++
++      job->deferred = NULL;
++      while (d) {
++         struct vkr_pjob_deferred *next = d->next;
++         struct vkr_pjob *other = job_naming_other(p, d->id, job, true);
++
++         if (other) {
++            d->next = other->deferred;
++            other->deferred = d;
++         } else {
++            d->next = run;
++            run = d;
++         }
++         d = next;
++      }
++      if (!run)
++         continue;
++      mtx_unlock(&p->mtx);
++      while (run) {
++         struct vkr_pjob_deferred *next = run->next;
++
++         run->fn(ctx, run->a, run->b);
++         free(run);
++         run = next;
++      }
++      mtx_lock(&p->mtx);
++   }
++}
++
++bool
++vkr_pjobs_offload(struct vkr_context *ctx,
++                  struct vn_dispatch_context *dispatch,
++                  VkCommandTypeEXT type,
++                  VkCommandFlagsEXT flags)
++{
++   struct vkr_pjobs *p = &ctx->pjobs;
++   struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)dispatch->decoder;
++   const uint8_t *const header = dec->cur - 2 * sizeof(uint32_t);
++
++   if (!p->started || (type != VK_COMMAND_TYPE_vkCreateGraphicsPipelines_EXT &&
++                       type != VK_COMMAND_TYPE_vkCreateComputePipelines_EXT) ||
++       vkr_cs_decoder_has_saved_state(dec) || vkr_context_get_fatal(ctx))
++      return false;
++   if (flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT) {
++      /* the guest waits for the handles (a probe with FAIL_ON_PIPELINE_COMPILE_REQUIRED, a create of a thread that does not record): it stays on the ring thread; counted */
++      mtx_lock(&p->mtx);
++      p->stats.inline_reply++;
++      mtx_unlock(&p->mtx);
++      return false;
++   }
++
++   /* The first decode: the extent of the command, the ids it makes, what it names.  A copy of the dispatch table with the two handlers replaced by the capture. */
++   struct pjob_capture cap = {0};
++   struct vn_dispatch_context probe = *dispatch;
++
++   probe.dispatch_vkCreateGraphicsPipelines = capture_graphics;
++   probe.dispatch_vkCreateComputePipelines = capture_compute;
++   capture_current = &cap;
++   vn_dispatch_command_body(&probe, type, flags);
++   capture_current = NULL;
++
++   const uint8_t *const end = dec->cur;
++   if (!cap.got) {
++      free(cap.pipelines);
++      if (vkr_cs_decoder_get_fatal(dec))
++         return true; /* the decode failed as it would have inline: the context is fatal */
++      dec->cur = header + 2 * sizeof(uint32_t);
++      return false;
++   }
++
++   bool inline_instead = end <= header || end > dec->end;
++   for (uint32_t i = 0; !inline_instead && i < cap.npipelines; i++) {
++      /* an id that is in use (a guest bug) goes the old way, which says so */
++      inline_instead = !cap.pipelines[i] || vkr_context_get_object(ctx, cap.pipelines[i]);
++   }
++   struct vkr_pjob *job = NULL;
++   if (!inline_instead) {
++      job = calloc(1, sizeof(*job));
++      if (job) {
++         job->size = (uint32_t)(end - header);
++         job->bytes = malloc(job->size);
++         if (!job->bytes) {
++            free(job);
++            job = NULL;
++         }
++      }
++   }
++   if (!job) {
++      free(cap.pipelines);
++      mtx_lock(&p->mtx);
++      p->stats.inline_commands++;
++      mtx_unlock(&p->mtx);
++      dec->cur = header + 2 * sizeof(uint32_t);
++      return false;
++   }
++
++   memcpy(job->bytes, header, job->size);
++   job->type = type;
++   job->npipelines = cap.npipelines;
++   job->pipelines = cap.pipelines;
++   job->nrefs = cap.nrefs;
++   memcpy(job->refs, cap.refs, sizeof(cap.refs));
++   job->refs_all = cap.refs_all;
++
++   mtx_lock(&p->mtx);
++   /* A guest that queues faster than the workers compile waits here (the ring is where it would have waited, and the memory is bounded). */
++   while (!p->stopping &&
++          (atomic_load_explicit(&p->pending, memory_order_relaxed) >= VKR_PJOBS_MAX_QUEUED ||
++           p->queued_bytes + job->size > VKR_PJOBS_MAX_BYTES)) {
++      p->stats.full_waits++;
++      cnd_wait(&p->cv_done, &p->mtx);
++   }
++   if (p->stopping) {
++      mtx_unlock(&p->mtx);
++      job_free(job);
++      dec->cur = header + 2 * sizeof(uint32_t);
++      return false;
++   }
++   job->enq_ns = venus_mono_ns();
++   list_addtail(&job->head, &p->jobs);
++   p->queued_bytes += job->size;
++   const unsigned pending = atomic_fetch_add_explicit(&p->pending, 1, memory_order_release) + 1;
++   p->stats.jobs++;
++   p->stats.bytes += job->size;
++   p->stats.max_queued = MAX2(p->stats.max_queued, pending);
++   cnd_signal(&p->cv_work);
++   mtx_unlock(&p->mtx);
++   return true;
++}
++
++/* ---- the waits ---- */
++
++static void
++note_wait(uint64_t *waits, uint64_t *total, uint64_t *max, uint64_t start_ns)
++{
++   const uint64_t ns = venus_mono_ns() - start_ns;
++
++   (*waits)++;
++   *total += ns;
++   *max = MAX2(*max, ns);
++}
++
++bool
++vkr_pjobs_touch(const struct vkr_cs_decoder *dec, uint64_t id)
++{
++   struct vkr_pjobs *p = dec->pjobs;
++   bool relock = false;
++   bool waited = false;
++   uint64_t start = 0;
++
++   /* a decoder that holds the context's object lock (the virtqueue's) lets go while it waits: the job takes it to publish its objects */
++   if (dec->objects_locked && !dec->unlocked_objects) {
++      mtx_unlock(dec->object_mutex);
++      relock = true;
++   }
++   mtx_lock(&p->mtx);
++   while (!p->stopping && job_making(p, id)) {
++      if (!waited) {
++         waited = true;
++         start = venus_mono_ns();
++      }
++      cnd_wait(&p->cv_done, &p->mtx);
++   }
++   const bool stopping = p->stopping;
++   if (waited)
++      note_wait(&p->stats.touch_waits, &p->stats.touch_ns, &p->stats.touch_max_ns, start);
++   mtx_unlock(&p->mtx);
++   if (relock)
++      mtx_lock(dec->object_mutex);
++   /* the job may have ended between the lookup and here: look again either way */
++   return !stopping;
++}
++
++void
++vkr_pjobs_wait_object(struct vkr_context *ctx, uint64_t id)
++{
++   struct vkr_pjobs *p = &ctx->pjobs;
++   bool waited = false;
++   uint64_t start = 0;
++
++   if (!atomic_load_explicit(&p->pending, memory_order_acquire))
++      return;
++   mtx_lock(&p->mtx);
++   while (!p->stopping && job_naming(p, id)) {
++      if (!waited) {
++         waited = true;
++         start = venus_mono_ns();
++      }
++      cnd_wait(&p->cv_done, &p->mtx);
++   }
++   if (waited)
++      note_wait(&p->stats.destroy_waits, &p->stats.destroy_ns, &p->stats.destroy_max_ns, start);
++   mtx_unlock(&p->mtx);
++}
++
++void
++vkr_pjobs_wait_all(struct vkr_context *ctx)
++{
++   struct vkr_pjobs *p = &ctx->pjobs;
++   bool waited = false;
++   uint64_t start = 0;
++
++   if (!atomic_load_explicit(&p->pending, memory_order_acquire))
++      return;
++   mtx_lock(&p->mtx);
++   while (!p->stopping && !list_is_empty(&p->jobs)) {
++      if (!waited) {
++         waited = true;
++         start = venus_mono_ns();
++      }
++      cnd_wait(&p->cv_done, &p->mtx);
++   }
++   if (waited)
++      note_wait(&p->stats.all_waits, &p->stats.all_ns, &(uint64_t){0}, start);
++   mtx_unlock(&p->mtx);
++}
++
++void
++vkr_pjobs_report(struct vkr_context *ctx, uint64_t ring_id, bool force)
++{
++   struct vkr_pjobs *p = &ctx->pjobs;
++   struct venus_pjob_stats snapshot;
++   unsigned workers;
++
++   if (!p->inited)
++      return;
++   mtx_lock(&p->mtx);
++   snapshot = p->stats;
++   workers = p->nworkers;
++   const bool moved = snapshot.jobs != p->reported_jobs ||
++                      snapshot.touch_waits + snapshot.destroy_waits + snapshot.all_waits + snapshot.inline_commands + snapshot.inline_reply != p->reported_waits;
++   p->reported_jobs = snapshot.jobs;
++   p->reported_waits = snapshot.touch_waits + snapshot.destroy_waits + snapshot.all_waits + snapshot.inline_commands + snapshot.inline_reply;
++   mtx_unlock(&p->mtx);
++   if (moved || (force && (snapshot.jobs || snapshot.inline_reply)))
++      venus_pjobs_report(ctx->ctx_id, ring_id, workers, &snapshot);
++}
+diff -r base2/src/venus/vkr_pipeline_jobs.h chk/src/venus/vkr_pipeline_jobs.h
+--- a/src/venus/vkr_pipeline_jobs.h	1969-12-31 17:00:00.000000000 -0700
++++ b/src/venus/vkr_pipeline_jobs.h	2026-12-18 19:53:20.798186435 -0700
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_PIPELINE_JOBS_H
++#define VKR_PIPELINE_JOBS_H
++
++#include "vkr_common.h"
++#include "venus_metrics.h"
++#include "venus-protocol/vn_protocol_renderer_dispatches.h"
++
++/* Pipeline creation beside the main ring.
++ *
++ * The guest sends the vkCreate{Graphics,Compute}Pipelines of a thread that records frames (one that created a device, a command pool or a descriptor pool) on the
++ * main ring, as an asynchronous command: the guest thread goes on at once (vn_get_target_ring), and it is the ring thread that waits for the compile, with every
++ * other command of every thread behind it on that ring (BL4, 2026-12-19: the main ring was in vkCreateComputePipelines for 240 s of one 20 minute run, at 2 fps,
++ * with an idle guest).  Natively only the calling thread waits for a compile.  Here the ring thread decodes such a command once (to learn its extent, the ids of the
++ * pipelines it makes and the objects it names), copies its bytes, registers the pipeline ids as pending and goes on; a worker thread decodes the copy and runs the
++ * command as the ring thread would have, with the generic handler, so the objects appear in the table when the native call returns.
++ *
++ * What waits for what (nothing else does):
++ *  - A lookup that names a pipeline id the table does not have yet but a pending job makes waits for that job (the decoder's lookup, vkr_cs.h): a bind in a recording
++ *    stream (a stream worker waits, not the ring), a vkDestroyPipeline, a pipeline that names it as a base or a library.
++ *  - The destruction of an object a pending job names (a shader module, a pipeline layout, a render pass, a pipeline cache, a base pipeline: the ids are collected
++ *    when the command is decoded) waits for those jobs; so do vkGetPipelineCacheData and vkMergePipelineCaches on a cache a job uses.
++ *  - vkDestroyDevice and vkDestroyInstance wait for every job; so does the teardown of the ring.
++ *  - Jobs are taken in order, so a job that waits for another waits for an older one, which a worker already has.
++ * A command with a reply (the guest waits for it), a ray tracing pipeline, a command run from a nested stream and any command while the jobs are off run inline as
++ * before.  PS5WL_VENUS_PIPELINE_JOBS=0 turns the jobs off, PS5WL_VENUS_PIPELINE_WORKERS=n sets the worker count (default 3). */
++
++#define VKR_PJOBS_MAX_WORKERS 8
++#define VKR_PJOB_REFS 24
++/* A guest that queues more than this blocks the ring thread until a job ends. */
++#define VKR_PJOBS_MAX_QUEUED 256
++#define VKR_PJOBS_MAX_BYTES (16u << 20)
++
++struct vkr_context;
++struct vkr_cs_decoder;
++struct vkr_pjob_worker;
++
++/* A native destroy that waits for the jobs that name the object (vkr_pjobs_defer). */
++typedef void (*vkr_pjob_action)(struct vkr_context *ctx, void *a, void *b);
++struct vkr_pjob_deferred {
++   struct vkr_pjob_deferred *next;
++   uint64_t id;
++   vkr_pjob_action fn;
++   void *a, *b;
++};
++
++struct vkr_pjob {
++   struct list_head head;
++   struct vkr_pjob_deferred *deferred;
++   uint8_t *bytes;
++   uint32_t size;
++   uint32_t type;
++   uint32_t npipelines;
++   uint64_t *pipelines;               /* the ids the command makes */
++   uint32_t nrefs;
++   uint64_t refs[VKR_PJOB_REFS];      /* the objects it names that a destroy must not take from under it */
++   bool refs_all;                     /* more than that: every destroy that could matter waits */
++   bool running;
++   uint64_t enq_ns, start_ns;
++};
++
++
++struct vkr_pjobs {
++   /* read by every decoder without the mutex: how many jobs are queued or running */
++   atomic_uint pending;
++   mtx_t mtx;
++   cnd_t cv_work, cv_done;
++   struct list_head jobs;             /* oldest first, queued and running */
++   struct vkr_pjob_worker *workers;
++   unsigned nworkers;
++   bool inited, started, stopping;
++   uint64_t queued_bytes;
++   struct venus_pjob_stats stats;
++   uint64_t reported_jobs, reported_waits;
++};
++
++void
++vkr_pjobs_init(struct vkr_pjobs *p);
++
++void
++vkr_pjobs_fini(struct vkr_pjobs *p);
++
++/* Starts nworkers worker threads for the context (the main ring's streams do, vkr_streams_start); false when none could be made. */
++bool
++vkr_pjobs_start(struct vkr_context *ctx, unsigned nworkers);
++
++/* Ends the workers: a job that runs finishes, the queued ones are dropped, every waiter is released. */
++void
++vkr_pjobs_stop(struct vkr_context *ctx);
++
++/* The ring thread, with the header of a command decoded (type, flags): true when the command was taken as a job (its bytes consumed), false when the caller
++ * dispatches it inline, the decoder where it was. */
++bool
++vkr_pjobs_offload(struct vkr_context *ctx,
++                  struct vn_dispatch_context *dispatch,
++                  VkCommandTypeEXT type,
++                  VkCommandFlagsEXT flags);
++
++/* A lookup of pipeline `id` found nothing: true when a pending job makes it and it is done now (look again). */
++bool
++vkr_pjobs_touch(const struct vkr_cs_decoder *dec, uint64_t id);
++
++/* The destruction (or the reading) of object `id` waits for the jobs that name it. */
++void
++vkr_pjobs_wait_object(struct vkr_context *ctx, uint64_t id);
++
++/* The destruction of object `id` (the whole of it: the native destroy and the removal from the table, which the jobs that name it still need to decode) is handed to the
++ * newest job that names it and runs, as fn(ctx, a, b), after that job and every other job that names it has ended; true when it was handed over.  False when no job
++ * names it (any more): destroy it now.  The ring thread does not wait for a compile to destroy a shader module the compile uses, the order DXVK and vkd3d create,
++ * compile, destroy in. */
++bool
++vkr_pjobs_defer(struct vkr_context *ctx, uint64_t id, vkr_pjob_action fn, void *a, void *b);
++
++/* The same for a decoded input handle (an object pointer, or null). */
++static inline void
++vkr_pjobs_wait_handle(struct vkr_context *ctx, uint64_t handle)
++{
++   const struct vkr_object *obj = (const struct vkr_object *)(uintptr_t)handle;
++
++   if (obj)
++      vkr_pjobs_wait_object(ctx, obj->id);
++}
++
++/* Every job done. */
++void
++vkr_pjobs_wait_all(struct vkr_context *ctx);
++
++/* One log line when the counters moved since the last one (venus_pjobs_report, venus_metrics.c). */
++void
++vkr_pjobs_report(struct vkr_context *ctx, uint64_t ring_id, bool force);
++
++#endif /* VKR_PIPELINE_JOBS_H */
+diff -r base2/src/venus/vkr_render_pass.c chk/src/venus/vkr_render_pass.c
+--- a/src/venus/vkr_render_pass.c	2026-12-18 19:53:35.758722697 -0700
++++ b/src/venus/vkr_render_pass.c	2026-12-18 19:53:20.798186435 -0700
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "vkr_render_pass.h"
++#include "vkr_pipeline_jobs.h"
+ 
+ #include "vkr_render_pass_gen.h"
+ 
+@@ -44,6 +45,7 @@
+ vkr_dispatch_vkDestroyRenderPass(struct vn_dispatch_context *dispatch,
+                                  struct vn_command_vkDestroyRenderPass *args)
+ {
++   vkr_pjobs_wait_handle(dispatch->data, (uint64_t)(uintptr_t)args->renderPass);
+    vkr_render_pass_destroy_and_remove(dispatch->data, args);
+ }
+ 
+diff -r base2/src/venus/vkr_ring.c chk/src/venus/vkr_ring.c
+--- a/src/venus/vkr_ring.c	2026-12-18 19:53:35.758722697 -0700
++++ b/src/venus/vkr_ring.c	2026-12-18 19:53:20.798186435 -0700
+@@ -294,13 +294,13 @@
+       /* A stopping ring leaves the rest of the batch: its streams were cut short. */
+       if ((s || streams) && !ring->started)
+          break;
+-      if (batch_head && unpublished != published && (size_t)(dec->end - dec->cur) >= sizeof(uint32_t)) {
+-         uint32_t cmd_type;
++      uint32_t cmd_type = UINT32_MAX;
++      if ((size_t)(dec->end - dec->cur) >= sizeof(uint32_t))
+          memcpy(&cmd_type, dec->cur, sizeof(cmd_type));
+-         if (!vkr_ring_cmd_is_bounded(cmd_type)) {
+-            vkr_ring_publish(ring, head_ctx, streams, unpublished);
+-            published = unpublished;
+-         }
++      const bool inline_timed = !vkr_ring_cmd_is_bounded(cmd_type);
++      if (batch_head && unpublished != published && inline_timed && cmd_type != UINT32_MAX) {
++         vkr_ring_publish(ring, head_ctx, streams, unpublished);
++         published = unpublished;
+       }
+       if (streams)
+          vkr_streams_begin_command(streams, ring_head + (uint32_t)(dec->cur - buffer));
+@@ -315,7 +315,11 @@
+          memcpy(&op_type, dec->cur, sizeof(op_type));
+          atomic_store_explicit(m->pc_op, op_type, memory_order_relaxed);
+       }
++      /* Every command that is not descriptor traffic is timed (two tick reads): the longest of them in a window is what the ring thread was away for (venus_inline_note). */
++      const uint64_t inline_start = inline_timed ? venus_tick() : 0;
+       const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
++      if (inline_timed)
++         venus_inline_note(m, cmd_type, venus_tick() - inline_start);
+       /* Between commands (the head publication below, the end of the batch, the copy of the next one): not this command's. */
+       if (m->pc_op)
+          atomic_store_explicit(m->pc_op, VENUS_PC_OP_BETWEEN, memory_order_relaxed);
+diff -r base2/src/venus/vkr_streams.c chk/src/venus/vkr_streams.c
+--- a/src/venus/vkr_streams.c	2026-12-18 19:53:35.758722697 -0700
++++ b/src/venus/vkr_streams.c	2026-12-18 19:53:20.798186435 -0700
+@@ -5,6 +5,7 @@
+ #include <string.h>
+ 
+ #include "vkr_command_buffer.h"
++#include "vkr_pipeline_jobs.h"
+ #include "vkr_ring.h"
+ #include "venus_metrics.h"
+ 
+@@ -168,6 +169,9 @@
+ 
+    ring->decoder.streams = s;
+    vkr_stream_current = s;
++   /* Pipeline creation beside this ring (vkr_pipeline_jobs.h), where the streams are. */
++   if (ctx->pipeline_workers && !vkr_pjobs_start(ctx, ctx->pipeline_workers))
++      vkr_log("pipeline jobs: no worker started, pipelines are created on the ring thread");
+    return s;
+ 
+ fail:
+@@ -182,6 +186,7 @@
+ void
+ vkr_streams_report(struct vkr_streams *s, bool force)
+ {
++   vkr_pjobs_report(s->ctx, s->ring->id, force);
+    struct venus_stream_stats stats = venus_streams_collect(s->q);
+    if (!force && stats.jobs == s->reported)
+       return;
+@@ -202,6 +207,9 @@
+ void
+ vkr_streams_stop(struct vkr_streams *s)
+ {
++   /* Pipeline jobs end first: a running compile cannot be called off, the queued ones are dropped. */
++   vkr_pjobs_report(s->ctx, s->ring->id, true);
++   vkr_pjobs_stop(s->ctx);
+    /* Queued streams are dropped, running ones end at their next command. */
+    venus_streams_stop(s->q);
+    vkr_streams_report(s, true);
+@@ -256,8 +264,13 @@
+    if ((unsigned)type < VENUS_OPCODE_COUNT && join_class[type] &&
+        !join(s, join_class[type]))
+       return type; /* stopping */
+-   if (!vkr_context_get_fatal(s->ctx))
++   if (!vkr_context_get_fatal(s->ctx)) {
++      /* A pipeline create with no reply becomes a job and the ring goes on (vkr_pipeline_jobs.h). */
++      if ((type == VK_COMMAND_TYPE_vkCreateGraphicsPipelines_EXT || type == VK_COMMAND_TYPE_vkCreateComputePipelines_EXT) &&
++          vkr_pjobs_offload(s->ctx, dispatch, type, flags))
++         return type;
+       vn_dispatch_command_body(dispatch, type, flags);
++   }
+    return type;
+ }
+ 

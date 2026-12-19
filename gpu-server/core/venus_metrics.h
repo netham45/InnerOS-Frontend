@@ -48,6 +48,19 @@ struct venus_cpu_stat { uint64_t batches, ticks, bytes; };
  * default): a batch that does not wrap is decoded from the guest's ring, not copied out first (on a host with the guest on another core it measured no faster than the copy). */
 enum { VENUS_RING_NO_LAZY_HEAD = 1, VENUS_RING_INPLACE = 2 };
 extern unsigned venus_ring_opts;
+/* Pipeline creation beside the main ring (vkr_pipeline_jobs.h, vkr 0170): the worker count, 0 = off.  PS5WL_VENUS_PIPELINE_JOBS=0 is the kill switch, PS5WL_VENUS_PIPELINE_WORKERS=n sets
+ * the count (default 3, at most 8); read once per context. */
+unsigned venus_pipeline_workers(void);
+/* The jobs' counters since the context's main ring started (the log line is `gpud venus pjobs`). */
+struct venus_pjob_stats {
+    uint64_t jobs, bytes, run_ns, run_max_ns, queue_ns, queue_max_ns;
+    uint64_t touch_waits, touch_ns, touch_max_ns;
+    uint64_t destroy_waits, destroy_ns, destroy_max_ns;
+    uint64_t all_waits, all_ns;
+    uint64_t full_waits, inline_commands, inline_reply, deferred;
+    uint32_t max_queued, failed;
+};
+void venus_pjobs_report(uint32_t ctx, uint64_t ring, unsigned workers, const struct venus_pjob_stats *stats);
 /* The PC sampler's op slot (venus_metrics.pc_op) holds the type of the command being dispatched, and this between commands: the ring thread copies the batch out of
  * the guest's ring before the first command and publishes the head after each, and a sample taken there used to carry the command before it (vkCreateInstance is
  * type 0, so 0 would not do).  In the BL4 profile that put the batch copy and the head publish (33 % of the samples "in" vkUpdateDescriptorSets) under that command. */
@@ -68,8 +81,26 @@ struct venus_metrics {
     unsigned opcode_every, batch_sequence, sampled_batches;
     struct venus_cpu_stat cpu[VENUS_CPU_SLOTS];
     struct venus_place_tally place; /* where the batches ended: reset each window, last_plus1 kept */
+    /* The commands the ring thread ran inline that are not descriptor traffic, timed one by one (venus_inline_note): what the ring was away from the guest for, per window. */
+    uint64_t inl_count, inl_ticks, inl_max, inl_over, inl_over_ticks, inl_slow_ticks;
+    uint32_t inl_max_op;
 };
 extern _Thread_local struct venus_metrics *venus_ring_metrics;
+
+/* One command of the ring thread that took `elapsed` ticks; the window's longest, its type, and how many took 1 ms or more are kept. */
+static inline void venus_inline_note(struct venus_metrics *m, uint32_t op, uint64_t elapsed)
+{
+    m->inl_count++;
+    m->inl_ticks += elapsed;
+    if (elapsed > m->inl_max) {
+        m->inl_max = elapsed;
+        m->inl_max_op = op;
+    }
+    if (m->inl_slow_ticks && elapsed >= m->inl_slow_ticks) {
+        m->inl_over++;
+        m->inl_over_ticks += elapsed;
+    }
+}
 
 uint64_t venus_mono_ns(void);
 /* The span of ns nanoseconds in venus_tick() units (calibrates on first use). */
