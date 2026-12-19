@@ -1049,3 +1049,28 @@ the shorter stage, at best (balanced stages 105 to 63-69 ms; pixel-heavy 78 to 6
 compiles unchanged.  The console's stage split (the number that decides it) is unknown until a run prints `stage_ms=`.  What the original ask also looked at: the compile rings run FIFO 700 like the main ring
 and the compositor (`gpud venus sched` lines), the machine is not CPU-bound in either phase (the load phase uses 3.6 of the game's 13 CPUs), so a priority change between the rings has no evidence behind it.
 It changes RADV's shader cache id.  Host tests: `tests/radv-stage-pool-model.c` (the real file, ASan/UBSan and TSan, 13 mutants) and the ISA equality check in `run.sh`.
+
+## A lost GPU queue is recovered, a failed bind loses only its device (patches 0140, 0141, 0142)
+
+pf183: a game context's sparse bind of a balloon-backed buffer failed, the compositor's next submit answered `VK_ERROR_DEVICE_LOST`, the compositor ended and every Linux process with it. pf184: the same
+loss left the queue lost for good (`fe: gpuq lost=1`, `sub=done` frozen for 830 s) and a Quit could not complete: the guest's HALT waits for gpud's GPU-retire proof, which a lost queue never gave.
+
+- **0140** `ps5_prt_map` maps balloon-backed buffers (group by group, each at its own SDK offset); host test `tests/radv-balloon-prt-map.c`.
+- **0141** a failed sparse bind or unbind loses its own device (`radv_ps5_device_lost_{mark,test,forget}`, keyed by winsys, in `radv_ps5_prt.c`; kept out of `struct radv_ps5_winsys`, whose header is hashed into
+  the RADV cache id) and no longer clears the shared PRT aperture or marks the process's one queue lost; host test `tests/radv-prt-isolation.c` (the real `radv_ps5_prt.c` over mocked SDK calls).
+- **0142** queue recovery (`radv_ps5_queue_recover.h` has the design). A lost queue (a stall of `RADV_PS5_STALL_NS`, AGC refusing a submission, no memory for a job) used to be lost for the life of the process. Now, and only
+  after a loss: the feeder has dropped what was published (bounded wait), the queue gets a **new ring and a new completion marker** (the old ones are kept, never reused or freed: a GPU that was only wedged may still run
+  the old words and write the old marker), the sequence numbers go on (completed := submitted), the deferred frees of the lost queue stay resident, the tessellation/off-chip state AGC holds is forgotten, every **device with a
+  published, unfinished submission is lost** (the stall records name it; the others had nothing in flight and go on), and a **probe** (the GPU clock packet, submitted through AGC and waited for) must land before the queue is let
+  go: the GPU runs in order, so a probe that lands also proves nothing of the old queue still runs. A probe that does not land leaves the queue lost and is retried (the ring was already swapped: no second swap). The generation
+  (`ps5wl_radv_queue_generation`) counts recoveries; at most 3 per process (each keeps a 16 MiB ring and a marker page). `ps5wl_radv_gpu_retire_state()` (-1 after a loss) goes back to normal when a recovery succeeded.
+  Triggers: the winsys arms a background recovery when it marks the queue lost (after 1 s, 5 s, 15 s), and the compositor calls `ps5wl_radv_queue_recover()` when its renderer is lost (it also reads `ps5wl_radv_queue_lost()`).
+  gpud drops its own lost latch when the generation changes (`gpud_gpu_retire_state`), so guest windows can be released and the HALT can complete again.
+  **Kill switch: `PS5WL_RADV_QUEUE_RECOVERY=0`** (read at every attempt, by the arm and by the exports) makes a lost queue lost for good again, exactly as before. The normal queue creation (`radv_ps5_queue_create`,
+  `radv_ps5_winsys_create`, `radv_ps5_queue_get`) and the cache-id headers are byte-identical to before the patch (the test hashes them).
+  What Sony's GPU reset leaves usable for a process is not known; the patch assumes only that a new submission through the calls that worked before the loss is accepted again, and the probe checks it at every recovery.
+  Not done: amdgpu also resubmits an innocent context's dropped jobs; here a device with unfinished work is lost, whoever it is (the compositor then makes a new device: `compositor/README.md`, "Renderer loss").
+  Host test `tests/radv-queue-recover.py` (`radv-queue-recover.c`): the real ring, feeder, recovery, per-device registry and guilty selection cut out of the sources, over a fake GPU/AGC; four devices submit from their own
+  threads, the GPU wedges, the stall check marks the queue lost mid-submit, the recovery swaps ring and marker (probe fails, then lands after the GPU takes work again: old submissions finish late from the old ring into the old
+  marker, intact), devices 0 and 1 (unfinished work) are lost and 2 and 3 (nothing in flight) submit on; kill switch, stuck feeder, the bound of 3 recoveries; 4 mutants killed (no guilty marking, old marker kept, old ring freed,
+  queue never unlost). Untested on the console.

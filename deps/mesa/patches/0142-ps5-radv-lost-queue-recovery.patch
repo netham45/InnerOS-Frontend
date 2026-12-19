@@ -1,0 +1,415 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: a lost queue is recovered: a new ring and completion marker, the devices with unfinished work lost, a probe that must land
+
+pf183/pf184: a lost queue (a stall of RADV_PS5_STALL_NS, AGC refusing a submission, no memory for a job) stayed lost for the life of the process: every device answered VK_ERROR_DEVICE_LOST, gpud refused to
+release the guest's windows (the GPU-retire proof never came) and a Quit could not complete.  Like amdgpu after a GPU reset, and only after a loss (radv_ps5_queue_create and radv_ps5_winsys_create are
+untouched; radv_ps5_winsys.h, hashed into the RADV cache id, is untouched):
+ - the feeder drops what was published (bounded wait); the queue gets a new ring and a new marker (the old ones are kept for good: a wedged GPU may still run the old words and write the old marker), the
+   sequence numbers go on, the deferred frees of the lost queue stay resident, AGC's tessellation/off-chip state is forgotten;
+ - every device with a published, unfinished submission is lost (radv_ps5_queue_mark_guilty: the stall records name it), the others go on;
+ - a probe (the GPU clock packet through AGC) must land before the queue is let go; one that does not leaves it lost and is retried without a second swap;
+ - ps5wl_radv_queue_recover / _lost / _generation exports for the compositor and gpud; the winsys also arms a background recovery (1 s, 5 s, 15 s) when it marks the queue lost; at most 3 recoveries;
+   the sticky ps5wl_radv_gpu_retire_state() == -1 is cleared by a recovery.  Kill switch: PS5WL_RADV_QUEUE_RECOVERY=0.
+Host test: deps/mesa/tests/radv-queue-recover.py (the real ring, feeder, recovery, registry and guilty selection over a fake GPU).  Untested on the console.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-19 02:28:50.385311917 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-19 02:28:50.385311917 -0700
+@@ -7,6 +7,7 @@
+ #include "radv_ps5_winsys.h"
+ #include "radv_ps5_pf.h"
+ #include "radv_ps5_suspend.h"
++#include "radv_ps5_queue_recover.h"
+ 
+ #include <inttypes.h>
+ #include <stdio.h>
+@@ -1133,6 +1134,8 @@ static struct {
+     * the feeder has committed to hand over. */
+    unsigned holds;
+    uint64_t hold_seq, handing;
++   /* Jobs published and jobs the feeder is done with (handed to AGC or dropped): equal when it is idle (radv_ps5_queue_recover waits for that). Atomics, no lock. */
++   uint64_t published, finished;
+ } radv_ps5_feeder = {.once = ONCE_FLAG_INIT};
+ 
+ static int
+@@ -1242,6 +1245,7 @@ radv_ps5_feeder_body(void *unused)
+       if (!lost && submitted == 0 && urgent)
+          radv_ps5_kick_urgent_hint();
+       free(job);
++      __atomic_fetch_add(&radv_ps5_feeder.finished, 1, __ATOMIC_RELEASE);
+       if (!lost && submitted == 0) {
+          radv_ps5_feed_issued(&feed, count);
+          continue;
+@@ -1277,6 +1281,7 @@ radv_ps5_feeder_publish(struct radv_ps5_
+    radv_ps5_feeder.queue = queue;
+    call_once(&radv_ps5_feeder.once, radv_ps5_feeder_start);
+    job->next = NULL;
++   __atomic_fetch_add(&radv_ps5_feeder.published, 1, __ATOMIC_RELEASE);
+    mtx_lock(&radv_ps5_feeder.lock);
+    if (radv_ps5_feeder.tail)
+       radv_ps5_feeder.tail->next = job;
+@@ -1630,6 +1635,206 @@ radv_ps5_cs_submit(struct radeon_winsys_
+    return VK_SUCCESS;
+ }
+ 
++/* ---- queue recovery (patch 0142; radv_ps5_queue_recover.h) ---- */
++
++static simple_mtx_t radv_ps5_recover_lock = SIMPLE_MTX_INITIALIZER;
++static unsigned radv_ps5_recover_swaps;   /* rings swapped so far: each keeps the old ring and marker page for good */
++static bool radv_ps5_recover_fresh;       /* the ring and marker were swapped and the probe has not landed yet */
++static unsigned radv_ps5_queue_generation_n;
++static struct radv_ps5_memory radv_ps5_quarantine[2 * RADV_PS5_RECOVER_MAX];
++static unsigned radv_ps5_quarantine_n;
++
++static bool
++radv_ps5_recovery_enabled(void)
++{
++   const char *const e = getenv("PS5WL_RADV_QUEUE_RECOVERY");
++   return !(e && e[0] == '0');
++}
++
++/* Waits (bounded) until the feeder is done with every job published so far: a lost queue drops them all, so this ends quickly unless the feeder is stuck in an AGC call. */
++static bool
++radv_ps5_feeder_wait_idle(uint64_t timeout_ns)
++{
++   const uint64_t end = os_time_get_nano() + timeout_ns;
++   for (;;) {
++      const uint64_t finished = __atomic_load_n(&radv_ps5_feeder.finished, __ATOMIC_ACQUIRE);
++      if (finished == __atomic_load_n(&radv_ps5_feeder.published, __ATOMIC_ACQUIRE))
++         return true;
++      if (os_time_get_nano() >= end)
++         return false;
++      radv_ps5_sleep_us(1000);
++   }
++}
++
++/* True when the queue is usable: it was not lost, or it was and has been recovered. False: it stays lost (disabled, too many recoveries, the feeder is stuck, no memory, the probe did not
++ * land). Safe to call from any thread, any number of times; recoveries are serialized and the second caller sees the first one's result. A recovery whose probe did not land has already
++ * swapped the ring and the marker (radv_ps5_recover_fresh): the next attempt only quiesces and probes again. */
++bool
++radv_ps5_queue_recover(struct radv_ps5_queue *queue)
++{
++   if (!__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE))
++      return true;
++   if (!radv_ps5_recovery_enabled()) {
++      static bool said;
++      if (!__atomic_exchange_n(&said, true, __ATOMIC_RELAXED))
++         fprintf(stderr, "radv/ps5: the queue is lost and its recovery is off (PS5WL_RADV_QUEUE_RECOVERY=0)\n");
++      return false;
++   }
++   bool recovered = false;
++   struct radv_ps5_memory ring = {.physical = -1}, marker = {.physical = -1};
++   bool have_ring = false, have_marker = false, locked = false;
++   unsigned guilty = 0;
++   uint64_t submitted = 0, completed = 0;
++   simple_mtx_lock(&radv_ps5_recover_lock);
++   if (!__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE)) {
++      recovered = true;
++      goto out;
++   }
++   if (!radv_ps5_recover_fresh) {
++      if (radv_ps5_recover_swaps >= RADV_PS5_RECOVER_MAX) {
++         fprintf(stderr, "radv/ps5: the queue is lost and %u recoveries were made already: not again\n", radv_ps5_recover_swaps);
++         goto out;
++      }
++      fprintf(stderr, "radv/ps5: queue lost: recovering (generation %u)\n", radv_ps5_queue_generation_n + 1);
++      /* The new ring and marker first: nothing is touched when they cannot be had. */
++      have_ring = radv_ps5_memory_alloc(RADV_PS5_RING_BYTES, RADV_PS5_LARGE_BYTES, true, &ring);
++      uint64_t marker_bytes = RADV_PS5_PAGE_BYTES;
++#if defined(__PROSPERO__) && PS5WL_PF
++      marker_bytes += RADV_PS5_PF_SLOTS * RADV_PS5_PF_STAMP_BYTES;
++#endif
++      have_marker = have_ring && radv_ps5_memory_alloc(marker_bytes, RADV_PS5_PAGE_BYTES, true, &marker);
++      if (!have_marker) {
++         fprintf(stderr, "radv/ps5: queue recovery: no memory for a new ring\n");
++         goto out;
++      }
++   }
++   /* Quiesce: everything published is dropped by the feeder (the queue is lost); with the submit lock held nothing new can be published. */
++   for (;;) {
++      if (!radv_ps5_feeder_wait_idle(RADV_PS5_RECOVER_DRAIN_NS)) {
++         fprintf(stderr, "radv/ps5: queue recovery: the feeder did not finish %" PRIu64 " published submissions in time\n",
++                 __atomic_load_n(&radv_ps5_feeder.published, __ATOMIC_ACQUIRE) - __atomic_load_n(&radv_ps5_feeder.finished, __ATOMIC_ACQUIRE));
++         goto out;
++      }
++      simple_mtx_lock(&queue->submit_lock);
++      locked = true;
++      if (__atomic_load_n(&radv_ps5_feeder.finished, __ATOMIC_ACQUIRE) == __atomic_load_n(&radv_ps5_feeder.published, __ATOMIC_ACQUIRE))
++         break;
++      simple_mtx_unlock(&queue->submit_lock);
++      locked = false;
++   }
++   if (!radv_ps5_recover_fresh) {
++      submitted = p_atomic_read(&queue->submitted_seq);
++      completed = radv_ps5_queue_poll(queue);
++      guilty = radv_ps5_queue_mark_guilty(queue, completed, submitted);
++      /* The old ring and marker stay as they are, for good. */
++      radv_ps5_quarantine[radv_ps5_quarantine_n++] = queue->ring;
++      radv_ps5_quarantine[radv_ps5_quarantine_n++] = queue->marker_memory;
++      simple_mtx_lock(&queue->deferred_lock);
++      queue->deferred_first = queue->deferred_last = NULL; /* the lost queue's deferred frees stay resident: the GPU may still read them */
++      queue->deferred_count = 0;
++      queue->deferred_bytes = 0;
++      simple_mtx_unlock(&queue->deferred_lock);
++      queue->ring = ring;
++      queue->marker_memory = marker;
++      queue->marker = (volatile uint32_t *)marker.cpu;
++      *queue->marker = (uint32_t)submitted;
++      radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
++      queue->ring_head = 0;
++      queue->in_flight_first = 0;
++      queue->in_flight_count = 0; /* dedicated buffers of the dropped submissions are not freed either */
++      queue->in_flight_words = 0;
++      __atomic_store_n(&queue->staged_pending, 0, __ATOMIC_RELAXED);
++      p_atomic_set(&queue->completed_seq, submitted);
++      queue->tess_factor_ring_va = 0; /* AGC's own state may be gone with the reset: set again at the next use */
++      queue->tess_factor_ring_size = 0;
++      queue->hs_offchip_param_set = false;
++      radv_ps5_recover_swaps++;
++      radv_ps5_recover_fresh = true;
++      have_ring = have_marker = false; /* owned by the queue now */
++   }
++   simple_mtx_unlock(&queue->submit_lock);
++   locked = false;
++   /* The probe: the GPU takes a new submission and runs it. It runs after everything the GPU had been handed. */
++   if (radv_ps5_read_gpu_clock() == 0) {
++      fprintf(stderr, "radv/ps5: queue recovery: the probe did not land (the GPU takes no new work); the queue stays lost (%u devices lost)\n", guilty);
++      goto out;
++   }
++   radv_ps5_gpu_lost_clear();
++   radv_ps5_recover_fresh = false;
++   radv_ps5_queue_generation_n++;
++   __atomic_store_n(&queue->lost, false, __ATOMIC_RELEASE);
++   fprintf(stderr, "radv/ps5: queue recovered: generation %u, %u ring swaps, the others go on\n", radv_ps5_queue_generation_n, radv_ps5_recover_swaps);
++   recovered = true;
++out:
++   if (locked)
++      simple_mtx_unlock(&queue->submit_lock);
++   if (have_marker)
++      radv_ps5_memory_free(&marker);
++   if (have_ring)
++      radv_ps5_memory_free(&ring);
++   simple_mtx_unlock(&radv_ps5_recover_lock);
++   return recovered;
++}
++
++static bool radv_ps5_recover_armed;
++
++static int
++radv_ps5_recover_thread(void *data)
++{
++   struct radv_ps5_queue *const queue = data;
++   static const unsigned delays_ms[] = RADV_PS5_RECOVER_DELAYS_MS;
++   for (unsigned i = 0; i < sizeof(delays_ms) / sizeof(delays_ms[0]); i++) {
++      radv_ps5_sleep_us(delays_ms[i] * 1000u);
++      if (!__atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) || radv_ps5_queue_recover(queue))
++         break;
++   }
++   __atomic_store_n(&radv_ps5_recover_armed, false, __ATOMIC_RELEASE);
++   return 0;
++}
++
++/* radv_ps5_queue_mark_lost: a background recovery, so devices that were not in flight go on and new ones can be made even when nobody asks. */
++void
++radv_ps5_queue_recovery_arm(struct radv_ps5_queue *queue)
++{
++   if (!radv_ps5_recovery_enabled())
++      return;
++   if (__atomic_exchange_n(&radv_ps5_recover_armed, true, __ATOMIC_ACQ_REL))
++      return;
++   thrd_t thread;
++   if (thrd_create(&thread, radv_ps5_recover_thread, queue) == thrd_success)
++      thrd_detach(thread);
++   else
++      __atomic_store_n(&radv_ps5_recover_armed, false, __ATOMIC_RELEASE);
++}
++
++/* For the compositor (and gpud): ps5wl_radv_queue_lost() is the queue's state right now (ps5wl_radv_gpu_retire_state() stays -1 until a recovery succeeded), ps5wl_radv_queue_recover()
++ * returns 1 when the queue is usable (recovering it if it was lost), 0 when it is not and will not be; the generation counts the recoveries. */
++__attribute__((visibility("default"))) int ps5wl_radv_queue_recover(void);
++__attribute__((visibility("default"))) int ps5wl_radv_queue_lost(void);
++__attribute__((visibility("default"))) unsigned ps5wl_radv_queue_generation(void);
++
++int
++ps5wl_radv_queue_recover(void)
++{
++   struct radv_ps5_queue *const queue = radv_ps5_queue_get();
++   return queue && radv_ps5_queue_recover(queue) ? 1 : 0;
++}
++
++int
++ps5wl_radv_queue_lost(void)
++{
++   struct radv_ps5_queue *const queue = radv_ps5_queue_get();
++   return queue && __atomic_load_n(&queue->lost, __ATOMIC_ACQUIRE) ? 1 : 0;
++}
++
++unsigned
++ps5wl_radv_queue_generation(void)
++{
++   return __atomic_load_n(&radv_ps5_queue_generation_n, __ATOMIC_ACQUIRE);
++}
++
++/* ---- end queue recovery ---- */
++
+ void
+ radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws)
+ {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-19 02:28:50.385311917 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-19 02:28:50.385311917 -0700
+@@ -28,6 +28,7 @@
+ #include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "util/simple_mtx.h"
++#include "radv_ps5_queue_recover.h"
+ #include "ac_linux_drm.h"
+ #include "sid.h"
+ 
+@@ -423,6 +424,15 @@ radv_ps5_queue_mark_lost(struct radv_ps5
+ {
+    __atomic_store_n(&queue->lost, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&radv_ps5_gpu_lost, 1, __ATOMIC_RELAXED);
++   radv_ps5_queue_recovery_arm(queue); /* patch 0142: a background recovery, unless PS5WL_RADV_QUEUE_RECOVERY=0 */
++}
++
++/* A recovery succeeded (radv_ps5_queue_recover): its probe also proved that nothing of the old queue still runs, so the retire proof reported to gpud (ps5wl_radv_gpu_retire_state) is
++ * valid again. */
++void
++radv_ps5_gpu_lost_clear(void)
++{
++   __atomic_store_n(&radv_ps5_gpu_lost, 0, __ATOMIC_RELAXED);
+ }
+ 
+ 
+@@ -1145,6 +1155,50 @@ static simple_mtx_t radv_ps5_devices_loc
+ static struct radv_ps5_winsys *radv_ps5_devices[RADV_PS5_MAX_DEVICES];
+ static struct radv_ps5_pri_acct radv_ps5_pri[RADV_PS5_MAX_DEVICES];
+ 
++#ifdef __PROSPERO__
++static bool
++radv_ps5_guilty_record(void *user, uint64_t seq, uint32_t *device)
++{
++   const struct radv_ps5_queue *const queue = user;
++   const struct radv_ps5_stall_record *const record = &queue->stall[seq % RADV_PS5_MAX_IN_FLIGHT];
++   if (__atomic_load_n(&record->published_seq, __ATOMIC_ACQUIRE) != seq)
++      return false;
++   *device = __atomic_load_n(&record->device_id, __ATOMIC_RELAXED);
++   return true;
++}
++
++static void
++radv_ps5_guilty_mark(void *user, uint32_t device)
++{
++   (void)user;
++   for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
++      if (radv_ps5_devices[i] && radv_ps5_devices[i]->telemetry_id == device)
++         radv_ps5_device_lost_mark(radv_ps5_devices[i]);
++}
++#endif
++
++/* Patch 0142: the devices with a published submission the GPU has not finished lose their device (VK_ERROR_DEVICE_LOST from now on); a device with nothing in flight is not touched. */
++unsigned
++radv_ps5_queue_mark_guilty(struct radv_ps5_queue *queue, uint64_t completed, uint64_t submitted)
++{
++   unsigned count = 0;
++   simple_mtx_lock(&radv_ps5_devices_lock);
++#ifdef __PROSPERO__
++   count = radv_ps5_guilty_scan(completed, submitted, RADV_PS5_MAX_IN_FLIGHT, radv_ps5_guilty_record, radv_ps5_guilty_mark, queue);
++#else
++   /* The host model keeps no per-submission device: every device is guilty. */
++   (void)queue; (void)completed; (void)submitted;
++   for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
++      if (radv_ps5_devices[i]) {
++         radv_ps5_device_lost_mark(radv_ps5_devices[i]);
++         count++;
++      }
++   }
++#endif
++   simple_mtx_unlock(&radv_ps5_devices_lock);
++   return count;
++}
++
+ /* The counters of the device this winsys is (see radv_ps5_pri_class); NULL before the device is registered. */
+ struct radv_ps5_pri_acct *
+ radv_ps5_pri_acct_of(const void *winsys)
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_queue_recover.h	1969-12-31 17:00:00.000000000 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_queue_recover.h	2026-12-19 02:28:50.385311917 -0700
+@@ -0,0 +1,79 @@
++/* Queue recovery (patch 0142): what a lost queue needs to be usable again, the way amdgpu recovers from a GPU reset.
++ *
++ * Until now a lost queue was lost for good (radv_ps5_queue_mark_lost: a stall of RADV_PS5_STALL_NS, AGC refusing a submission, no memory for a job): every device of the process answered
++ * VK_ERROR_DEVICE_LOST for the rest of the process's life, gpud refused to release the guest's windows (the GPU-retire proof never came, pf184: "gpu retire proof still waiting
++ * ... waited_ms=805486") and the compositor could not even be quit.  amdgpu, after a reset, loses the guilty context, resubmits or drops the innocent jobs and carries on.  Here, when the
++ * queue is lost (and not before, and only if PS5WL_RADV_QUEUE_RECOVERY is not 0):
++ *   1. the feeder has dropped everything published (a lost queue runs nothing; it is waited for, bounded);
++ *   2. under the submit lock the queue gets a NEW ring and a NEW completion marker (the old ones are kept, never reused and never freed: a GPU that was only wedged may still run the old
++ *      words and write the old marker), the sequence numbers go on from where they were (completed := submitted: the dropped submissions are over), the in-flight records and the
++ *      tessellation / off-chip state AGC holds are forgotten, the deferred frees of the lost queue are left resident for good;
++ *   3. every device that had a published, unfinished submission is lost (radv_ps5_device_lost_mark: its binds and submits answer VK_ERROR_DEVICE_LOST); the others, with nothing in flight,
++ *      are innocent and go on;
++ *   4. a probe: the GPU clock packet (radv_ps5_read_gpu_clock) is submitted through AGC and its result waited for. The GPU runs in order, so a probe that lands also proves that nothing of
++ *      the old queue is still running; only then is the queue let go (lost := false).  A probe that does not land leaves the queue lost.
++ * What Sony's GPU reset leaves usable for a process is not known; steps 1 to 4 assume only that a new submission through the calls that worked before the loss is accepted again, and the
++ * probe checks it every time.  The generation counts the recoveries (ps5wl_radv_queue_generation).
++ *
++ * Triggers: the winsys itself arms a background recovery when the queue is marked lost (radv_ps5_queue_recovery_arm: after 1 s, 5 s and 15 s), and the compositor asks for one
++ * (ps5wl_radv_queue_recover) when its renderer was lost. At most RADV_PS5_RECOVER_MAX recoveries per process (each keeps a 16 MiB ring and a marker page). Kill switch:
++ * PS5WL_RADV_QUEUE_RECOVERY=0 (read at every attempt) makes the queue lost for good again, exactly as before this patch. Normal start-up (radv_ps5_queue_create) is untouched.
++ * This header is only included by winsys .c files: it is not part of the RADV cache id. */
++#ifndef RADV_PS5_QUEUE_RECOVER_H
++#define RADV_PS5_QUEUE_RECOVER_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct radv_ps5_queue;
++
++#ifndef RADV_PS5_RECOVER_MAX
++#define RADV_PS5_RECOVER_MAX 3u
++#endif
++/* How long the feeder gets to drop what was published before the recovery gives up (AGC calls that wait for a hung GPU do not return). */
++#ifndef RADV_PS5_RECOVER_DRAIN_NS
++#define RADV_PS5_RECOVER_DRAIN_NS (UINT64_C(5) * 1000000000)
++#endif
++/* The background recovery's attempts: this long after the queue was marked lost, then after each of the next delays. */
++#ifndef RADV_PS5_RECOVER_DELAYS_MS
++#define RADV_PS5_RECOVER_DELAYS_MS {1000, 5000, 15000}
++#endif
++
++/* radv_ps5_cs.c */
++bool radv_ps5_queue_recover(struct radv_ps5_queue *queue);
++void radv_ps5_queue_recovery_arm(struct radv_ps5_queue *queue);
++/* radv_ps5_winsys.c: the devices with a published, unfinished submission in (completed, submitted] are lost; returns how many; the sticky "the GPU was lost" the winsys reports to gpud
++ * (ps5wl_radv_gpu_retire_state() == -1) is cleared when a recovery succeeded. */
++unsigned radv_ps5_queue_mark_guilty(struct radv_ps5_queue *queue, uint64_t completed, uint64_t submitted);
++void radv_ps5_gpu_lost_clear(void);
++
++/* The distinct devices of the unfinished submissions (completed, submitted], from the queue's per-submission records: `get` returns the device of submission seq, false when the record
++ * of seq is gone or was never published; `mark` is called once per distinct device. Returns the number of distinct devices. A device whose only unfinished submissions are older than
++ * `window` submissions is not seen (its records are gone); with that much unfinished work every active device has newer ones. */
++typedef bool (*radv_ps5_unfinished_device_fn)(void *user, uint64_t seq, uint32_t *device);
++
++static inline unsigned
++radv_ps5_guilty_scan(uint64_t completed, uint64_t submitted, uint64_t window, radv_ps5_unfinished_device_fn get,
++                     void (*mark)(void *user, uint32_t device), void *user)
++{
++   uint32_t seen[64];
++   unsigned count = 0;
++   /* The records are a ring of `window` slots: with more than that unfinished, the oldest ones were overwritten by newer submissions; the newest `window` are what is there. */
++   const uint64_t first = submitted - completed > window ? submitted - window + 1 : completed + 1;
++   for (uint64_t seq = first; seq <= submitted; seq++) {
++      uint32_t device;
++      if (!get(user, seq, &device))
++         continue;
++      bool known = false;
++      for (unsigned i = 0; i < count && !known; i++)
++         known = seen[i] == device;
++      if (known)
++         continue;
++      if (count < sizeof(seen) / sizeof(seen[0]))
++         seen[count++] = device;
++      mark(user, device);
++   }
++   return count;
++}
++
++#endif
