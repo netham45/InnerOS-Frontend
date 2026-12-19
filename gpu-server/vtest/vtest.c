@@ -1676,6 +1676,10 @@ static _Thread_local struct gpud_msgs gpud_vrend_msgs;
 static void gpud_virgl_log(enum virgl_log_level_flags level, const char *message, void *user)
 {
     (void)user;
+    /* The Venus renderer's own periodic counters and device lines ("vkr: venus pipelines ...", "vkr: venus pipeline-caches ...", the guest's device extensions: gpu-server patch 0169)
+     * are INFO: they were dropped here, so the log never carried them.  Only that prefix is forwarded; the rest of INFO stays quiet. */
+    if (level == VIRGL_LOG_LEVEL_INFO && !strncmp(message, "vkr: venus ", 11))
+        ps5log("gpud %s", message);
     if (level >= VIRGL_LOG_LEVEL_WARNING)
         gpud_msgs_add(&gpud_vrend_msgs, message);
     if (level >= VIRGL_LOG_LEVEL_ERROR) {
@@ -2396,6 +2400,21 @@ static void stall_log_sample(const char *who, pthread_t thread)
 void ps5wl_gpud_stall_main_waiter(uintptr_t rip, uintptr_t rdi, uintptr_t rsi)
 {
     gss_follow_owners("main thread", rdi, rsi, rip, false, stall_emit);
+}
+/* The registered name of the thread with this kernel thread id (the table above), for the stall lines. */
+static const char *stall_thread_name(long tid)
+{
+    for (unsigned i = 0; i < STALL_THREADS; i++)
+        if (atomic_load_explicit(&stall_threads[i].used, memory_order_acquire) && stall_threads[i].tid == tid)
+            return stall_threads[i].name;
+    return NULL;
+}
+/* The Venus PC sampler (core/venus_pc_profile.h): a ring thread found asleep on one _umtx_op object for a second or more, in a command or between its samples.  The
+ * owner of a libthr mutex (the SDK allocator's among them) is in the object: it is named, sampled (registers, frames, stack words) and followed to what it waits for,
+ * whichever thread it is.  Called on the sampler's thread, at most once per ring per 5 s, and each owner at most once per 5 s. */
+void ps5wl_gpud_stall_ring_waiter(const char *who, uintptr_t rip, uintptr_t rdi, uintptr_t rsi)
+{
+    gss_follow_owners(who, rdi, rsi, rip, false, stall_emit);
 }
 static void stall_describe(char *out, size_t size, pthread_t thread)
 {
@@ -8229,10 +8248,13 @@ int gpud_vtest_start(const char *path)
     }
 #endif
 #if PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
-    if (!gss_install())
+    if (!gss_install()) {
         ps5log("gpud stall-sample disabled: SIGUSR1 consumer, blocked mask or sigaction failure");
-    else
-        ps5log("gpud stall-sample enabled: SIGUSR1, a worker blocked >=%u ms in one request or a global lock held that long is sampled (rip, frames, stack scan)", GPUD_STALL_SAMPLE_MS);
+    } else {
+        gss_thread_name_fn = stall_thread_name;
+        ps5log("gpud stall-sample enabled: SIGUSR1, a worker blocked >=%u ms in one request or a global lock held that long is sampled (rip, frames, stack scan); a Venus ring asleep on one wait object for a second has its owner sampled (stall-wait, stall-owner)",
+               GPUD_STALL_SAMPLE_MS);
+    }
 #endif
 #if PS5WL_GPUD_SUBMIT_PC_PROFILE && !PS5WL_GPUD_STALL_SAMPLE && defined(PS5WL_PS5) && defined(PS5WL_GPUD)
     if (!gpud_submit_pc_install())
