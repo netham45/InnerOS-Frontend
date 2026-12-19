@@ -58,7 +58,8 @@ SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.cxx')
 HEADER_SUFFIXES = ('.h', '.hpp', '.hh', '.inl', '.inc')
 # Files that are neither compiled nor read by one that is: documentation and tests.
 IGNORED_PARTS = ('/tests/', '/test/', '/docs/')
-IGNORED_SUFFIXES = ('.md', '.rst', '.txt', '.orig', '.rej', '.pyc')
+# '.sym' is the linker's export list (vulkan_ps5.sym): which symbols the driver library exports, not a byte of a shader.
+IGNORED_SUFFIXES = ('.md', '.rst', '.txt', '.orig', '.rej', '.pyc', '.sym')
 
 INCLUDE = re.compile(rb'^[ \t]*#[ \t]*(?:include|include_next|import)[ \t]*([<"])([^>"\n]+)[>"]|^[ \t]*#[ \t]*include[ \t]+([A-Za-z_]\w*)', re.M)
 

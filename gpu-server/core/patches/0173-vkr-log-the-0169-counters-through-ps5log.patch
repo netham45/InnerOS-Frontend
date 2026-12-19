@@ -1,0 +1,112 @@
+vkr: log the 0169 pipeline / device counters through ps5log
+
+The pipeline, pipeline-cache and device lines of patch 0169 went through vkr_log -> virgl_prefixed_logv -> the virgl log callback; nothing of them ever reached the console log (no
+"vkr:" line in any collector log, with or without the callback forwarding INFO).  They are written with ps5log directly now ("gpud vkr: venus ..."), as the other vkr patches
+(0132) already do.  Logging only.
+---
+diff -r a/src/venus/vkr_common.c b/src/venus/vkr_common.c
+--- a/src/venus/vkr_common.c	2026-12-19 02:17:30.983349532 -0700
++++ b/src/venus/vkr_common.c	2026-12-19 02:17:30.983349532 -0700
+@@ -8,6 +8,8 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ 
++#include "ps5log.h"
++
+ #include "util/u_debug.h"
+ #include "venus-protocol/vn_protocol_renderer_info.h"
+ 
+@@ -230,7 +232,21 @@
+    va_end(va);
+ }
+ 
++/* A line for the host's log (the process's ps5log), not for the virgl log callback: the INFO messages of vkr_log never reached the console log, so patch 0169's pipeline and
++ * device counters were invisible.  Same domain prefix, so a reader greps "gpud vkr: venus". */
+ void
++vkr_ps5_log(const char *fmt, ...)
++{
++   char line[1400];
++   va_list va;
++
++   va_start(va, fmt);
++   vsnprintf(line, sizeof(line), fmt, va);
++   va_end(va);
++   ps5log("gpud vkr: %s", line);
++}
++
++void
+ vkr_extension_table_init(struct vn_info_extension_table *table,
+                          const char *const *exts,
+                          uint32_t count)
+diff -r a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+--- a/src/venus/vkr_common.h	2026-12-19 02:17:30.983349532 -0700
++++ b/src/venus/vkr_common.h	2026-12-19 02:17:30.983349532 -0700
+@@ -186,6 +186,9 @@
+ void
+ vkr_log(const char *fmt, ...);
+ 
++void
++vkr_ps5_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++
+ bool
+ vkr_device_memory_alloc_refused(const struct vkr_object *obj);
+ 
+diff -r a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c	2026-12-19 02:17:30.983349532 -0700
++++ b/src/venus/vkr_device.c	2026-12-19 02:17:30.983349532 -0700
+@@ -113,8 +113,8 @@
+       physical_dev->proc_table.GetPhysicalDeviceProperties(physical_dev->base.handle.physical_device, &props);
+       for (unsigned i = 0; i < VK_UUID_SIZE; i++)
+          snprintf(uuid + 2 * i, 3, "%02x", props.pipelineCacheUUID[i]);
+-      vkr_log("venus device ctx=%u host vendor=0x%x device=0x%x driverVersion=0x%x apiVersion=0x%x pipelineCacheUUID=%s", ctx->ctx_id, props.vendorID, props.deviceID,
+-              props.driverVersion, props.apiVersion, uuid);
++      vkr_ps5_log("venus device ctx=%u host vendor=0x%x device=0x%x driverVersion=0x%x apiVersion=0x%x pipelineCacheUUID=%s", ctx->ctx_id, props.vendorID, props.deviceID,
++                  props.driverVersion, props.apiVersion, uuid);
+    }
+    char line[1000];
+    int n = snprintf(line, sizeof(line), "venus device ctx=%u host_exts=%u enabled=%u graphics_pipeline_library=%s pipeline_creation_cache_control=%s:", ctx->ctx_id,
+@@ -126,12 +126,12 @@
+          binary = true;
+       const size_t len = strlen(name);
+       if ((size_t)n + len + 2 >= sizeof(line)) {
+-         vkr_log("%s", line);
++         vkr_ps5_log("%s", line);
+          n = snprintf(line, sizeof(line), "venus device ctx=%u (cont):", ctx->ctx_id);
+       }
+       n += snprintf(line + n, sizeof(line) - (size_t)n, " %s", name);
+    }
+-   vkr_log("%s", line);
++   vkr_ps5_log("%s", line);
+    /* What the host offers and the guest did not enable: the pipeline extensions only (the whole host list is the next line's host_exts count). */
+    char offered[400];
+    int m = 0;
+@@ -141,7 +141,7 @@
+       if (strstr(name, "pipeline") || strstr(name, "shader_object") || strstr(name, "shader_module_identifier"))
+          m += snprintf(offered + m, sizeof(offered) - (size_t)m, " %s", name);
+    }
+-   vkr_log("venus device ctx=%u host offers (pipeline related):%s; guest enabled pipeline_binary=%s", ctx->ctx_id, offered, binary ? "yes" : "no");
++   vkr_ps5_log("venus device ctx=%u host offers (pipeline related):%s; guest enabled pipeline_binary=%s", ctx->ctx_id, offered, binary ? "yes" : "no");
+ }
+ 
+ static void
+diff -r a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+--- a/src/venus/vkr_pipeline.c	2026-12-19 02:17:30.983349532 -0700
++++ b/src/venus/vkr_pipeline.c	2026-12-19 02:17:30.983349532 -0700
+@@ -49,7 +49,7 @@
+    if (now - last < UINT64_C(10000000000) ||
+        !atomic_compare_exchange_strong(&vkr_pipeline_stats.last_log_ns, &last, now))
+       return;
+-   vkr_log("venus pipelines ctx=%u calls g/c/rt=%llu/%llu/%llu creates g/c/rt=%llu/%llu/%llu library=%llu linked=%llu gpl_stages=%llu fail_on_compile=%llu early_return=%llu "
++   vkr_ps5_log("venus pipelines ctx=%u calls g/c/rt=%llu/%llu/%llu creates g/c/rt=%llu/%llu/%llu library=%llu linked=%llu gpl_stages=%llu fail_on_compile=%llu early_return=%llu "
+            "lto=%llu retain_lto=%llu flags2=%llu with_cache=%llu results compile_required=%llu failed=%llu",
+            ctx_id, (unsigned long long)STAT_GET(calls[0]), (unsigned long long)STAT_GET(calls[1]), (unsigned long long)STAT_GET(calls[2]),
+            (unsigned long long)STAT_GET(creates[0]), (unsigned long long)STAT_GET(creates[1]), (unsigned long long)STAT_GET(creates[2]),
+@@ -57,7 +57,7 @@
+            (unsigned long long)STAT_GET(fail_on_compile), (unsigned long long)STAT_GET(early_return), (unsigned long long)STAT_GET(lto),
+            (unsigned long long)STAT_GET(retain_lto), (unsigned long long)STAT_GET(flags2), (unsigned long long)STAT_GET(with_cache),
+            (unsigned long long)STAT_GET(compile_required), (unsigned long long)STAT_GET(failed));
+-   vkr_log("venus pipeline-caches ctx=%u created=%llu with_initial_data=%llu (%llu bytes: accepted=%llu wrong_uuid=%llu other_device=%llu bad_header=%llu) "
++   vkr_ps5_log("venus pipeline-caches ctx=%u created=%llu with_initial_data=%llu (%llu bytes: accepted=%llu wrong_uuid=%llu other_device=%llu bad_header=%llu) "
+            "GetPipelineCacheData calls=%llu with_data=%llu bytes=%llu merges=%llu",
+            ctx_id, (unsigned long long)STAT_GET(cache_creates), (unsigned long long)STAT_GET(cache_data_creates), (unsigned long long)STAT_GET(cache_data_bytes),
+            (unsigned long long)STAT_GET(cache_data_accepted), (unsigned long long)STAT_GET(cache_data_wrong_uuid), (unsigned long long)STAT_GET(cache_data_other_device),

@@ -100,6 +100,7 @@ def rules():
         'the disk cache': edit('src/util/disk_cache.c'),
         'a new winsys file': add('src/amd/vulkan/winsys/ps5/radv_ps5_new.c'),
         'a README': add('src/amd/vulkan/README.md'),
+        'a linker export list': add('src/amd/vulkan/vulkan_ps5.sym'),
         'a test': add('src/amd/vulkan/tests/t.c'),
     }
     for name, change in kept.items():
