@@ -31,9 +31,9 @@ Backpressure at 256 queued jobs or 16 MiB of copied commands.  Stopping the
 context runs the queue down.  Every non-descriptor command on the main ring is now
 timed, for the "gpud venus inline" window line (longest inline op).
 ---
-diff -r base2/src/venus/vkr_context.c chk/src/venus/vkr_context.c
+diff -r base2/src/venus/vkr_context.c v2/src/venus/vkr_context.c
 --- a/src/venus/vkr_context.c	2026-12-18 19:53:35.755122697 -0700
-+++ b/src/venus/vkr_context.c	2026-12-18 19:53:20.794586435 -0700
++++ b/src/venus/vkr_context.c	2026-12-18 19:53:35.794722698 -0700
 @@ -798,6 +798,7 @@
  
     vkr_cs_encoder_fini(&ctx->encoder);
@@ -67,9 +67,9 @@ diff -r base2/src/venus/vkr_context.c chk/src/venus/vkr_context.c
     _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
  err_ctx_resource_table:
     mtx_destroy(&ctx->resource_mutex);
-diff -r base2/src/venus/vkr_context.h chk/src/venus/vkr_context.h
+diff -r base2/src/venus/vkr_context.h v2/src/venus/vkr_context.h
 --- a/src/venus/vkr_context.h	2026-12-18 19:53:35.758722697 -0700
-+++ b/src/venus/vkr_context.h	2026-12-18 19:53:20.794586435 -0700
++++ b/src/venus/vkr_context.h	2026-12-18 19:53:35.794722698 -0700
 @@ -18,6 +18,7 @@
  #ifdef PS5WL_PS5
  #include "venus_metrics.h"
@@ -88,9 +88,9 @@ diff -r base2/src/venus/vkr_context.h chk/src/venus/vkr_context.h
     /* Hot recording commands of a replayed stream are decoded in runs without the generic dispatcher (vkr_transport.c): 0 off, 1 on,
      * 2 on and prefetching the native objects the run will hand to the driver. */
     unsigned nested_fast;
-diff -r base2/src/venus/vkr_cs.c chk/src/venus/vkr_cs.c
+diff -r base2/src/venus/vkr_cs.c v2/src/venus/vkr_cs.c
 --- a/src/venus/vkr_cs.c	2026-12-18 19:53:35.758722697 -0700
-+++ b/src/venus/vkr_cs.c	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_cs.c	2026-12-18 19:53:35.794722698 -0700
 @@ -56,6 +56,8 @@
     dec->fatal_error = &ctx->cs_fatal_error;
     dec->object_table = &ctx->object_table;
@@ -100,9 +100,9 @@ diff -r base2/src/venus/vkr_cs.c chk/src/venus/vkr_cs.c
  #if PS5WL_PF
     dec->pf_ctx_id = ctx->ctx_id;
  #endif
-diff -r base2/src/venus/vkr_cs.h chk/src/venus/vkr_cs.h
+diff -r base2/src/venus/vkr_cs.h v2/src/venus/vkr_cs.h
 --- a/src/venus/vkr_cs.h	2026-12-18 19:53:35.747922698 -0700
-+++ b/src/venus/vkr_cs.h	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_cs.h	2026-12-18 19:53:35.794722698 -0700
 @@ -65,6 +65,7 @@
  
  struct vkr_streams;
@@ -145,9 +145,9 @@ diff -r base2/src/venus/vkr_cs.h chk/src/venus/vkr_cs.h
     const VkObjectType actual = found ? ref.type : VK_OBJECT_TYPE_UNKNOWN;
     if (likely(actual == type)) {
        if (unlikely(dec->streams) &&
-diff -r base2/src/venus/vkr_device.c chk/src/venus/vkr_device.c
+diff -r base2/src/venus/vkr_device.c v2/src/venus/vkr_device.c
 --- a/src/venus/vkr_device.c	2026-12-18 19:53:35.762322696 -0700
-+++ b/src/venus/vkr_device.c	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_device.c	2026-12-18 19:53:35.794722698 -0700
 @@ -424,6 +424,9 @@
     struct vn_device_proc_table *vk = &dev->proc_table;
     VkDevice device = dev->base.handle.device;
@@ -158,9 +158,9 @@ diff -r base2/src/venus/vkr_device.c chk/src/venus/vkr_device.c
     if (!list_is_empty(&dev->objects))
        vkr_log("destroying device with valid objects");
  
-diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
+diff -r base2/src/venus/vkr_pipeline.c v2/src/venus/vkr_pipeline.c
 --- a/src/venus/vkr_pipeline.c	2026-12-18 19:53:35.762322696 -0700
-+++ b/src/venus/vkr_pipeline.c	2026-12-18 19:53:31.129122656 -0700
++++ b/src/venus/vkr_pipeline.c	2026-12-18 20:26:59.455104144 -0700
 @@ -6,6 +6,7 @@
  #include "vkr_pipeline.h"
  
@@ -169,12 +169,13 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
  
  #include "vkr_physical_device.h"
  
-@@ -95,7 +96,28 @@
+@@ -95,7 +96,29 @@
        STAT_ADD(retain_lto, 1);
  }
  
 +/* The destroys a pipeline job's naming of an object puts off (vkr_pjobs_defer): the native destroy and the removal from the table, after the jobs that name it have
 + * decoded and compiled; the device outlives them (its destroy waits for every job). */
+ static void
 +pjob_destroy_shader_module(struct vkr_context *ctx, void *dev_ptr, void *obj_ptr)
 +{
 +   struct vkr_device *dev = dev_ptr;
@@ -184,7 +185,7 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
 +   vkr_device_remove_object(ctx, dev, obj);
 +}
 +
- static void
++static void
 +pjob_destroy_pipeline_layout(struct vkr_context *ctx, void *dev_ptr, void *obj_ptr)
 +{
 +   struct vkr_device *dev = dev_ptr;
@@ -198,7 +199,7 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
  vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCreateShaderModule *args)
  {
-@@ -136,7 +158,18 @@
+@@ -136,7 +159,18 @@
  vkr_dispatch_vkDestroyShaderModule(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkDestroyShaderModule *args)
  {
@@ -218,7 +219,7 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
  }
  
  static void
-@@ -150,7 +183,16 @@
+@@ -150,7 +184,16 @@
  vkr_dispatch_vkDestroyPipelineLayout(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkDestroyPipelineLayout *args)
  {
@@ -236,7 +237,7 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
  }
  
  static void
-@@ -190,14 +232,17 @@
+@@ -190,14 +233,17 @@
  vkr_dispatch_vkDestroyPipelineCache(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkDestroyPipelineCache *args)
  {
@@ -255,7 +256,7 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
-@@ -212,10 +257,13 @@
+@@ -212,10 +258,13 @@
  }
  
  static void
@@ -270,7 +271,7 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
-@@ -287,6 +335,8 @@
+@@ -287,6 +336,8 @@
  vkr_dispatch_vkDestroyPipeline(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkDestroyPipeline *args)
  {
@@ -279,9 +280,9 @@ diff -r base2/src/venus/vkr_pipeline.c chk/src/venus/vkr_pipeline.c
     vkr_pipeline_destroy_and_remove(dispatch->data, args);
  }
  
-diff -r base2/src/venus/vkr_pipeline_jobs.c chk/src/venus/vkr_pipeline_jobs.c
+diff -r base2/src/venus/vkr_pipeline_jobs.c v2/src/venus/vkr_pipeline_jobs.c
 --- a/src/venus/vkr_pipeline_jobs.c	1969-12-31 17:00:00.000000000 -0700
-+++ b/src/venus/vkr_pipeline_jobs.c	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_pipeline_jobs.c	2026-12-18 19:53:35.794722698 -0700
 @@ -0,0 +1,637 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "vkr_pipeline_jobs.h"
@@ -920,9 +921,9 @@ diff -r base2/src/venus/vkr_pipeline_jobs.c chk/src/venus/vkr_pipeline_jobs.c
 +   if (moved || (force && (snapshot.jobs || snapshot.inline_reply)))
 +      venus_pjobs_report(ctx->ctx_id, ring_id, workers, &snapshot);
 +}
-diff -r base2/src/venus/vkr_pipeline_jobs.h chk/src/venus/vkr_pipeline_jobs.h
+diff -r base2/src/venus/vkr_pipeline_jobs.h v2/src/venus/vkr_pipeline_jobs.h
 --- a/src/venus/vkr_pipeline_jobs.h	1969-12-31 17:00:00.000000000 -0700
-+++ b/src/venus/vkr_pipeline_jobs.h	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_pipeline_jobs.h	2026-12-18 19:53:35.794722698 -0700
 @@ -0,0 +1,132 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef VKR_PIPELINE_JOBS_H
@@ -1056,9 +1057,9 @@ diff -r base2/src/venus/vkr_pipeline_jobs.h chk/src/venus/vkr_pipeline_jobs.h
 +vkr_pjobs_report(struct vkr_context *ctx, uint64_t ring_id, bool force);
 +
 +#endif /* VKR_PIPELINE_JOBS_H */
-diff -r base2/src/venus/vkr_render_pass.c chk/src/venus/vkr_render_pass.c
+diff -r base2/src/venus/vkr_render_pass.c v2/src/venus/vkr_render_pass.c
 --- a/src/venus/vkr_render_pass.c	2026-12-18 19:53:35.758722697 -0700
-+++ b/src/venus/vkr_render_pass.c	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_render_pass.c	2026-12-18 19:53:35.794722698 -0700
 @@ -4,6 +4,7 @@
   */
  
@@ -1075,9 +1076,9 @@ diff -r base2/src/venus/vkr_render_pass.c chk/src/venus/vkr_render_pass.c
     vkr_render_pass_destroy_and_remove(dispatch->data, args);
  }
  
-diff -r base2/src/venus/vkr_ring.c chk/src/venus/vkr_ring.c
+diff -r base2/src/venus/vkr_ring.c v2/src/venus/vkr_ring.c
 --- a/src/venus/vkr_ring.c	2026-12-18 19:53:35.758722697 -0700
-+++ b/src/venus/vkr_ring.c	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_ring.c	2026-12-18 19:53:35.794722698 -0700
 @@ -294,13 +294,13 @@
        /* A stopping ring leaves the rest of the batch: its streams were cut short. */
        if ((s || streams) && !ring->started)
@@ -1110,9 +1111,9 @@ diff -r base2/src/venus/vkr_ring.c chk/src/venus/vkr_ring.c
        /* Between commands (the head publication below, the end of the batch, the copy of the next one): not this command's. */
        if (m->pc_op)
           atomic_store_explicit(m->pc_op, VENUS_PC_OP_BETWEEN, memory_order_relaxed);
-diff -r base2/src/venus/vkr_streams.c chk/src/venus/vkr_streams.c
+diff -r base2/src/venus/vkr_streams.c v2/src/venus/vkr_streams.c
 --- a/src/venus/vkr_streams.c	2026-12-18 19:53:35.758722697 -0700
-+++ b/src/venus/vkr_streams.c	2026-12-18 19:53:20.798186435 -0700
++++ b/src/venus/vkr_streams.c	2026-12-18 19:53:35.794722698 -0700
 @@ -5,6 +5,7 @@
  #include <string.h>
  

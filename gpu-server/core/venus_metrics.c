@@ -513,7 +513,7 @@ static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t
         report_span(notify, sizeof(notify), &m->notify, scale);
         ps5log("gpud venus ring ctx=%u ring=%" PRIx64 " final=%u end_mono_ns=%" PRIu64 " wall_us=%" PRIu64 " cpu_us=%" PRId64
                " vcsw=%" PRId64 " ivcsw=%" PRId64 " cap=%u bytes=%" PRIu64
-               " max_bytes=%u near_full=%u top=%" PRIu64 " nested=%" PRIu64 " max_batch_cmds=%u cnt/total_us/max_us batch_wall=%s notify_pickup=%s sampled_batches=%u opcode_every=%u user_us=%" PRId64 " sys_us=%" PRId64 " minflt=%" PRId64 " majflt=%" PRId64,
+               " max_bytes=%u near_full=%u top=%" PRIu64 " nested=%" PRIu64 " max_batch_cmds=%u cnt/total_us/max_us batch_wall=%s notify_pickup=%s sampled_batches=%u opcode_every=%u user_us=%" PRId64 " sys_us=%" PRId64 " minflt=%" PRId64 " majflt=%" PRId64 " replies=%" PRIu64,
                m->ctx_id, m->ring_id, final, now_ns, elapsed / 1000,
                m->cpu_valid && sched.cpu ? (int64_t)(ELAPSED(sched.cpu, m->start_cpu) / 1000) : INT64_C(-1),
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.voluntary, m->start_block) : INT64_C(-1),
@@ -524,7 +524,8 @@ static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.user_us, m->start_user_us) : INT64_C(-1),
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.sys_us, m->start_sys_us) : INT64_C(-1),
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.minflt, m->start_minflt) : INT64_C(-1),
-               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.majflt, m->start_majflt) : INT64_C(-1));
+               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.majflt, m->start_majflt) : INT64_C(-1),
+               m->replies);
         ring_report_cpus(m, scale, elapsed);
         if (m->inl_count)
             ps5log("gpud venus inline ctx=%u ring=%" PRIx64 " cmds=%" PRIu64 " total_us=%.0f max_us=%.0f max_op=%u over1ms=%" PRIu64 " over1ms_us=%.0f", m->ctx_id, m->ring_id, m->inl_count,
@@ -621,6 +622,7 @@ void venus_metrics_flush(struct venus_metrics *m, uint64_t now_ns, bool final)
     memset(m->cpu, 0, sizeof(m->cpu));
     m->inl_count = m->inl_ticks = m->inl_max = m->inl_over = m->inl_over_ticks = 0;
     m->inl_max_op = 0;
+    m->replies = 0;
     { const unsigned last = m->place.last_plus1; memset(&m->place, 0, sizeof(m->place)); m->place.last_plus1 = last; }
     if (m->sampled_batches) {
         memset(m->op, 0, sizeof(m->op));

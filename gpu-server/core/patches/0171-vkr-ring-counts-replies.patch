@@ -1,0 +1,19 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring counts the commands that wrote a reply
+
+The guest waits for each of them (Mesa vn_relax yields a syscall every round, ~5.6 us each on the console), so the count per window sizes what the ring's reply latency costs the guest.
+Counted at the dispatch (`ring->encoder.cur` moved); printed as `replies=` on the `gpud venus ring` line.
+---
+diff -r a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+--- a/src/venus/vkr_ring.c	2026-12-18 20:27:53.917797284 -0700
++++ b/src/venus/vkr_ring.c	2026-12-18 20:27:53.932197282 -0700
+@@ -320,6 +320,9 @@
+       const unsigned opcode = vkr_dispatch_ordered(&ring->dispatch);
+       if (inline_timed)
+          venus_inline_note(m, cmd_type, venus_tick() - inline_start);
++      /* A command that wrote a reply: the guest waits for it (vn_relax yields a syscall each round on the console), counted per window (venus_metrics replies). */
++      if (ring->encoder.cur != reply_before)
++         m->replies++;
+       /* Between commands (the head publication below, the end of the batch, the copy of the next one): not this command's. */
+       if (m->pc_op)
+          atomic_store_explicit(m->pc_op, VENUS_PC_OP_BETWEEN, memory_order_relaxed);

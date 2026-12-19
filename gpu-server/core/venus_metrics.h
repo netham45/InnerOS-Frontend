@@ -84,6 +84,8 @@ struct venus_metrics {
     /* The commands the ring thread ran inline that are not descriptor traffic, timed one by one (venus_inline_note): what the ring was away from the guest for, per window. */
     uint64_t inl_count, inl_ticks, inl_max, inl_over, inl_over_ticks, inl_slow_ticks;
     uint32_t inl_max_op;
+    /* The commands of the window that wrote a reply (the guest waits for each: a wait is a yield syscall per ~6 us on the console, Mesa vn_relax); counted at the dispatch by vkr_ring.c. */
+    uint64_t replies;
 };
 extern _Thread_local struct venus_metrics *venus_ring_metrics;
 
