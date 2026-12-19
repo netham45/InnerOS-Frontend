@@ -107,7 +107,7 @@ static void sc_basic(void)
 	}
 	ps5wl_slab_stats(&st);
 	CHECK(st.alloc_n == st.free_n);
-	CHECK(st.span_live <= 24 + 2 + 19 * 16);   /* emptied spans went back; at most the retained spare of each of the 24 small classes (the loop above) and the 48 byte class's, and of the 19 large ones (16 units each) */
+	CHECK(st.span_live - st.pool_spans <= 24 + 2 + 19 * 16);   /* emptied spans went back; at most the retained spare of each of the 24 small classes (the loop above) and the 48 byte class's, and of the 19 large ones (16 units each) */
 	CHECK(st.span_released > 0);
 }
 
@@ -176,6 +176,26 @@ static void sc_large_cap(void)
 	for (int i = 0; i < 1000; i++) CHECK((small[i] = ps5wl_slab_alloc(100)));   /* the rest of the cap is still the small classes' */
 	for (int i = 0; i < 1000; i++) CHECK(ps5wl_slab_free(small[i]));
 	for (unsigned i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
+}
+
+/* Empty spans are pooled, not handed back: the second round of the same work asks the SDK allocator for nothing (a VM call per span on the console), and the pool is bounded. */
+static void sc_pool(void)
+{
+	CHECK(ps5wl_slab_init(512 * MIB));
+	static void *held[20000];
+	struct ps5wl_slab_stats a, b, c;
+	for (int round = 0; round < 3; round++) {
+		for (int i = 0; i < 3000; i++) { held[i] = ps5wl_slab_alloc(i % 3 ? 100 : 30000); CHECK(held[i]); }
+		for (int i = 0; i < 3000; i++) CHECK(ps5wl_slab_free(held[i]));
+		if (round == 0) ps5wl_slab_stats(&a);
+		if (round == 1) ps5wl_slab_stats(&b);
+	}
+	ps5wl_slab_stats(&c);
+	CHECK(a.span_new > 0 && a.pool_spans > 0);                   /* the first round's empty spans were kept */
+	CHECK(b.span_new == a.span_new && b.span_reused > 0);        /* the second round made no SDK call for spans: it reused them */
+	CHECK(c.span_new == a.span_new && c.span_reused >= b.span_reused);
+	CHECK(c.pool_spans <= 2048u + 256u * 16u);                   /* and the pool is bounded: 32 MiB of 16 KiB spans + 64 MiB of 256 KiB spans */
+	CHECK(c.span_live - c.pool_spans <= 24 + 19 * 16 + 40);
 }
 
 static void sc_cap(void)
@@ -291,8 +311,8 @@ static void sc_storm_large(void)
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
 	CHECK(st.alloc_n == st.free_n && st.double_frees == 0 && st.registry_full == 0 && st.fallback_sdk == 0);
-	CHECK(st.span_new > st.span_released);
-	CHECK(st.span_live <= 32u * 24u + 4u * 19u * 16u);   /* everything is free: the retained span per shard and class, large ones in 4 shards */
+	CHECK(st.span_new + st.span_reused > st.span_released);
+	CHECK(st.span_live - st.pool_spans <= 32u * 24u + 4u * 19u * 16u);   /* everything is free: the retained span per shard and class, large ones in 4 shards */
 	fprintf(stderr, "storm-large: %llu allocs in %.3f s, %llu spans created, %llu released, peak %llu (16 KiB units)\n", (unsigned long long)st.alloc_n, secs,
 		(unsigned long long)st.span_new, (unsigned long long)st.span_released, (unsigned long long)st.span_peak);
 }
@@ -306,8 +326,8 @@ static void sc_storm(void)
 	ps5wl_slab_stats(&st);
 	CHECK(st.alloc_n == st.free_n && st.alloc_n >= 12u * 300000u * 9 / 10);
 	CHECK(st.double_frees == 0 && st.registry_full == 0 && st.fallback_sdk == 0);
-	CHECK(st.span_live <= 32u * 24u);          /* everything is free: at most the one retained span per shard and class */
-	CHECK(st.span_new > st.span_released);
+	CHECK(st.span_live - st.pool_spans <= 32u * 24u);   /* everything is free: at most the one retained span per shard and class (the pool's empty spans are not live) */
+	CHECK(st.span_new + st.span_reused > st.span_released);
 	fprintf(stderr, "storm: %llu allocs in %.3f s, %llu spans created, %llu released, peak %llu\n", (unsigned long long)st.alloc_n, secs,
 		(unsigned long long)st.span_new, (unsigned long long)st.span_released, (unsigned long long)st.span_peak);
 }
@@ -546,6 +566,7 @@ int main(int argc, char **argv)
 	if (argc > 1) only = argv[1];
 	bad += run(sc_basic, "basic");
 	bad += run(sc_cap, "cap");
+	bad += run(sc_pool, "pool");
 	bad += run(sc_large_cap, "large-cap");
 	bad += run(sc_big_cap, "big-cap");
 	bad += run(sc_route_stats, "route-stats");

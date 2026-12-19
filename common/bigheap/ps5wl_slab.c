@@ -53,6 +53,15 @@ _Static_assert(sizeof(class_size) / sizeof(class_size[0]) == NCLASS, "class tabl
 
 static atomic_bool enabled;
 static atomic_ullong max_span_bytes, span_bytes, large_bytes;
+/* Empty spans are kept, not handed back: the SDK allocator (and on Linux glibc) serves a 256 KiB or 16 KiB aligned block with a VM call (mmap / brk, trim, munmap) and the
+ * next compile phase faults every page of it in again.  A compile of one pipeline creates and empties ~500 spans; on kvmhost's model the large classes' 256 KiB spans alone were
+ * 44 mmap + 44 munmap and 3,000 minor faults per pipeline (9x glibc's own 350).  The pool keeps up to 32 MiB of 16 KiB spans and 64 MiB of 256 KiB spans, counted in the cap. */
+#define POOL_MAX_SMALL 2048u
+#define POOL_MAX_LARGE 256u
+static atomic_uint pool_lock;
+static struct span *pool_head[2];
+static unsigned pool_n[2];
+static atomic_ullong span_reused_n, span_pooled_n;
 static atomic_ullong span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_sdk, registry_full_n;
 
 static inline void relax(void)
@@ -233,10 +242,45 @@ static void partial_unlink(struct shard *sh, struct span *sp)
 
 static inline unsigned cls_order(unsigned cls) { return cls >= NSMALL ? LARGE_ORDER : 0u; }
 
+static void span_init(struct span *sp, unsigned shard, unsigned cls, unsigned order, unsigned long long bytes)
+{
+	memset(sp, 0, HDR);
+	sp->magic = SPAN_MAGIC;
+	sp->shard = (uint16_t)shard;
+	sp->cls = (uint8_t)cls;
+	sp->order = (uint8_t)order;
+	sp->objsize = class_size[cls];
+	sp->capacity = (uint32_t)((bytes - HDR) / sp->objsize);
+}
+
 static struct span *span_new(unsigned shard, unsigned cls)
 {
 	const unsigned order = cls_order(cls);
 	const unsigned long long bytes = (unsigned long long)PS5WL_SLAB_SPAN << order;
+	{   /* a pooled span: already counted in the cap, already in memory, no VM call */
+		const unsigned pi = order ? 1u : 0u;
+		struct span *sp;
+		lock(&pool_lock);
+		sp = pool_head[pi];
+		if (sp) {
+			pool_head[pi] = sp->next;
+			pool_n[pi]--;
+		}
+		unlock(&pool_lock);
+		if (sp) {
+			span_init(sp, shard, cls, order, bytes);
+			if (reg_insert_span((uintptr_t)sp, order)) {
+				atomic_fetch_add_explicit(&span_reused_n, 1, memory_order_relaxed);
+				return sp;
+			}
+			__real_free(sp);   /* the registry is full: this span is gone, its bytes are not held any more */
+			atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
+			if (order)
+				atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
+			atomic_fetch_add_explicit(&registry_full_n, 1, memory_order_relaxed);
+			return NULL;
+		}
+	}
 	const unsigned long long cap = atomic_load_explicit(&max_span_bytes, memory_order_relaxed);
 	const unsigned long long held = atomic_fetch_add_explicit(&span_bytes, bytes, memory_order_relaxed) + bytes;
 	/* The large spans may hold a quarter of the cap at most: a few classes of 256 KiB spans must not crowd the 16 KiB spans every small block needs. */
@@ -258,13 +302,7 @@ static struct span *span_new(unsigned shard, unsigned cls)
 		atomic_fetch_add_explicit(&fallback_sdk, 1, memory_order_relaxed);
 		return NULL;
 	}
-	memset(sp, 0, HDR);
-	sp->magic = SPAN_MAGIC;
-	sp->shard = (uint16_t)shard;
-	sp->cls = (uint8_t)cls;
-	sp->order = (uint8_t)order;
-	sp->objsize = class_size[cls];
-	sp->capacity = (uint32_t)((bytes - HDR) / sp->objsize);
+	span_init(sp, shard, cls, order, bytes);
 	if (!reg_insert_span((uintptr_t)sp, order)) {
 		__real_free(sp);
 		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
@@ -288,6 +326,23 @@ static void span_release(struct span *sp)
 	for (unsigned k = 0; k < (1u << order); k++)
 		reg_remove_page((uintptr_t)sp + (uintptr_t)k * PS5WL_SLAB_SPAN);
 	sp->magic = 0;
+	{
+		const unsigned pi = order ? 1u : 0u;
+		bool kept = false;
+		lock(&pool_lock);
+		if (pool_n[pi] < (order ? POOL_MAX_LARGE : POOL_MAX_SMALL)) {
+			sp->next = pool_head[pi];
+			pool_head[pi] = sp;
+			pool_n[pi]++;
+			kept = true;
+		}
+		unlock(&pool_lock);
+		if (kept) {
+			atomic_fetch_add_explicit(&span_released_n, 1, memory_order_relaxed);
+			atomic_fetch_add_explicit(&span_pooled_n, 1, memory_order_relaxed);
+			return;
+		}
+	}
 	__real_free(sp);
 	atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
 	if (order)
@@ -396,6 +451,10 @@ void ps5wl_slab_stats(struct ps5wl_slab_stats *out)
 		out->free_n += shards[i].free_n;
 		unlock(&shards[i].lock);
 	}
+	out->span_reused = atomic_load(&span_reused_n);
+	lock(&pool_lock);
+	out->pool_spans = pool_n[0] + (uint64_t)pool_n[1] * (1u << LARGE_ORDER);   /* in 16 KiB units */
+	unlock(&pool_lock);
 	out->span_new = atomic_load(&span_new_n);
 	out->span_released = atomic_load(&span_released_n);
 	out->span_live = atomic_load(&span_bytes) / PS5WL_SLAB_SPAN;

@@ -33,6 +33,7 @@
 
 struct ps5wl_slab_stats {
 	uint64_t alloc_n, free_n, span_new, span_released, span_live, span_peak, max_bytes, double_frees, fallback_cap, fallback_sdk, registry_full;
+	uint64_t span_reused, pool_spans;   /* spans taken from the pool of empty ones (no SDK call) and 16 KiB units held empty in it (counted in span_live and the cap) */
 };
 
 /* Enable the layer; max_bytes caps the span memory held at once.  Idempotent: the first call wins.  Returns false (layer stays off) for a zero cap. */

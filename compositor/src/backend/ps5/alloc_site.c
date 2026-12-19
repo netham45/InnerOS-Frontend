@@ -201,11 +201,12 @@ void ps5wl_alloc_site_report(void) {
 	ps5wl_slab_stats(&s);
 	snprintf(line, sizeof(line),
 		"heap-slab: allocs=%llu frees=%llu live_blocks=%llu spans_live=%llu spans_peak=%llu span_kib=%llu span_new=%llu span_released=%llu cap_mib=%llu "
-		"fb_cap=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu",
+		"fb_cap=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu span_reused=%llu pooled_kib=%llu",
 		(unsigned long long)s.alloc_n, (unsigned long long)s.free_n, (unsigned long long)(s.alloc_n - s.free_n), (unsigned long long)s.span_live,
 		(unsigned long long)s.span_peak, (unsigned long long)(s.span_live * (PS5WL_SLAB_SPAN >> 10)), (unsigned long long)s.span_new,
 		(unsigned long long)s.span_released, (unsigned long long)(s.max_bytes >> 20), (unsigned long long)s.fallback_cap,
-		(unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full, (unsigned long long)s.double_frees);
+		(unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full, (unsigned long long)s.double_frees,
+		(unsigned long long)s.span_reused, (unsigned long long)(s.pool_spans * (PS5WL_SLAB_SPAN >> 10)));
 	emit(NULL, line);
 	/* What still reaches the SDK allocator's one mutex, and the TSC ticks inside it (the wait for the mutex included): the cost the Venus compile rings pay per size class. */
 	struct ps5wl_route_stats r;
