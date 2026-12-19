@@ -292,6 +292,13 @@ static void gss_format(const struct gss_request *r, char *head, size_t head_size
 #define GSS_OWNER_DEPTH 4u
 #define GSS_OWNER_RATE_MS 5000u
 typedef void (*gss_emit_fn)(const char *line);
+/* The registered name of a thread by kernel thread id (gpud_thread_register), "?" for one that never registered: the log names the owner, not only its id. */
+static const char *(*gss_thread_name_fn)(long tid);
+static const char *gss_name_of(long tid)
+{
+    const char *name = gss_thread_name_fn && tid > 0 ? gss_thread_name_fn(tid) : NULL;
+    return name && *name ? name : "?";
+}
 static pthread_mutex_t gss_follow_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct gss_request gss_owner_request;
 static struct { long tid; uint64_t ms; } gss_owner_seen[8];
@@ -318,8 +325,8 @@ static void gss_follow_owners(const char *who, uintptr_t obj, uintptr_t op, uint
         if (w.word_ok) snprintf(word, sizeof(word), "0x%x", (unsigned)w.word);
         else snprintf(word, sizeof(word), "unreadable");
         if (!quiet || w.owner) {
-            snprintf(line, sizeof(line), "stall-wait %s depth=%u kind=%s obj=0x%llx op=%u word=%s owner_tid=%ld%s", who, depth, w.kind,
-                     (unsigned long long)w.obj, w.op, word, w.owner,
+            snprintf(line, sizeof(line), "stall-wait %s depth=%u kind=%s obj=0x%llx op=%u word=%s owner_tid=%ld owner_name=%s%s", who, depth, w.kind,
+                     (unsigned long long)w.obj, w.op, word, w.owner, gss_name_of(w.owner),
                      w.kind && !strcmp(w.kind, "futex-word") ? " (futex word: no owner field)" : "");
             emit(line);
         }
@@ -344,9 +351,9 @@ static void gss_follow_owners(const char *who, uintptr_t obj, uintptr_t op, uint
             break;
         }
         gss_format(&gss_owner_request, head, sizeof(head), scan, sizeof(scan));
-        snprintf(line, sizeof(line), "stall-owner %s depth=%u tid=%ld %s", who, depth, w.owner, head);
+        snprintf(line, sizeof(line), "stall-owner %s depth=%u tid=%ld name=%s %s", who, depth, w.owner, gss_name_of(w.owner), head);
         emit(line);
-        snprintf(line, sizeof(line), "stall-owner %s depth=%u tid=%ld %s", who, depth, w.owner, scan);
+        snprintf(line, sizeof(line), "stall-owner %s depth=%u tid=%ld name=%s %s", who, depth, w.owner, gss_name_of(w.owner), scan);
         emit(line);
         Dl_info here;
         if (have_ref && (!dladdr((void *)gss_owner_request.rip, &here) || here.dli_fbase != ref.dli_fbase)) {
