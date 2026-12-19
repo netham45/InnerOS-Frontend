@@ -76,7 +76,7 @@ static void poll_retries(void)
     ps5_balloon_policy_poll(&p, &io, &last);              /* the guest booted: the next tick works, no restart needed */
     assert(f.targets == 1 && f.target == PG(256 * MIB * 17 / 16) && f.query_rc == 0 && f.notes_query == 2);
     /* a truncated free-memory walk is still acted on */
-    struct fake g = {.now = 100000, .free_bytes = 4000 * MIB, .exact = false};
+    struct fake g = {.now = 100000, .free_bytes = 1500 * MIB, .exact = false};
     io.ctx = &g;
     p = (struct ps5_balloon_policy){0};
     last = 1;
@@ -351,18 +351,31 @@ int main(void)
         assert(tick(&s, 250) && s.in.target_pages == PG(256 * MIB * 17 / 16));
         assert(!tick(&s, 250));
     }
-    /* The free-memory walk gave up (a fragmented pool): the bytes are a lower bound, the pool is tight, and memory is never "calm". */
+    /* The free-memory walk gave up (a fragmented pool) with under FREE_LOW free in the part it counted: the bytes are a lower bound, the pool is tight, and memory is never "calm". */
     {
-        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = false, .contexts = 1}};
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 1500 * MIB, .free_exact = false, .contexts = 1}};
 
         assert(tick(&s, 250) && s.in.target_pages == PG(512 * MIB * 17 / 16));
         for (int i = 0; i < 100; i++)
             assert(!tick(&s, 2000));                        /* no calm, no lowering */
         assert(s.p.calm_since_ms == 0);
         s.in.free_exact = true;
+        s.in.direct_free_bytes = 4000 * MIB;
         for (int i = 0; i < 100; i++)
             tick(&s, 2000);
         assert(s.in.target_pages == PG(256 * MIB * 17 / 16));
+    }
+    /* A truncated walk whose counted part already holds FREE_LOW or more (the console log: 2716 MiB+ free at the start of a BL4 load, which took 544 MiB of the guest instead of 272): the largest
+     * extents are counted first, so that much is really free; the ordinary tiers apply, memory still is never "calm". */
+    {
+        struct world s = {.in = {.now_ms = 100000, .direct_free_bytes = 2716 * MIB, .free_exact = false, .contexts = 1}};
+
+        assert(tick(&s, 250) && s.in.target_pages == PG(256 * MIB * 17 / 16));
+        for (int i = 0; i < 100; i++)
+            assert(!tick(&s, 2000));
+        assert(s.p.calm_since_ms == 0);
+        s.in.direct_free_bytes = PS5_BALLOON_FREE_LOW - MIB;           /* just under: tight again */
+        assert(tick(&s, 2000) && s.in.target_pages == PG(512 * MIB * 17 / 16));
     }
     /* A pool that drains fast gets a reserve for what the next 30 s will take (BL4: ~2 GiB in 90 s), before the tiers say so. */
     {
