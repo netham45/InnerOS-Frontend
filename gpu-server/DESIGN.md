@@ -1172,6 +1172,25 @@ modifier, stock Mesa may use a dedicated PRIME transfer buffer, with the
 same SHM backing. Either route removes X11 full-frame socket uploads;
 VirGL still uploads from the existing SHM mapping to its native texture.
 
+Which formats carry the LINEAR modifier. `vkGetPhysicalDeviceFormatProperties2`
+answers one entry, LINEAR with the native driver's own linear-tiling features,
+for every single-plane colour format the native device can make a linear image
+of (`vkr_linear_format()`, `vkr_linear_modifier_lists()` in `vkr_linear.h`);
+depth/stencil, block-compressed and multi-planar formats and formats without
+linear tiling answer none. Until 2026-12-19 the list was the four 8-bit
+R8G8B8A8/B8G8R8A8 formats and every other format reported no modifier at all.
+Mesa's Wayland WSI offers every format the compositor offers (KWin: A2R10G10B10
+first) without looking at the driver's list, and `wsi_configure_native_image`
+turns an empty modifier list into `VK_ERROR_OUT_OF_HOST_MEMORY`: vkcube, which
+takes the first format, got a NULL swapchain and crashed in
+`vkGetSwapchainImagesKHR` (Bazzite guest, Mesa 26.3.2: formats 58, 64, 97, 91
+and 4 failed, 37/43/44/50 worked). `tests/venus-linear-modifiers.c` queries
+those five formats (the count query and the array) and checks that the four
+8-bit answers are unchanged. The compositor side is separate: the opaque linear
+alias (0123) and the soft import (0024) take 32-bit formats only, so a 16-bit or
+64-bit swapchain image now exists but KWin's import of it can still be refused;
+that was not tested on the console.
+
 The console admits at most 320 MiB of live export mappings and preserves a
 64 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
 the mapping until the last producer or consumer reference releases it.

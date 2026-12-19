@@ -97,7 +97,7 @@ flexible memory again for CPU uploads.
        vkr_physical_device_init_id_properties(physical_dev);
        vkr_physical_device_init_queue_family_properties(physical_dev);
  
-@@ -699,8 +773,43 @@
+@@ -699,8 +773,21 @@
     struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
  
     vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
@@ -115,33 +115,11 @@ flexible memory again for CPU uploads.
 +   const uint32_t capacity2 = list2 ? list2->drmFormatModifierCount : 0;
     vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
                                            args->pFormatProperties);
-+   const bool supported = vkr_linear_format(args->format) &&
-+                          args->pFormatProperties->formatProperties.linearTilingFeatures;
-+   if (list) {
-+      if (supported && capacity && list->pDrmFormatModifierProperties)
-+         list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
-+            .drmFormatModifier = VKR_LINEAR_MODIFIER, .drmFormatModifierPlaneCount = 1,
-+            .drmFormatModifierTilingFeatures = args->pFormatProperties->formatProperties.linearTilingFeatures,
-+         };
-+      list->drmFormatModifierCount = supported &&
-+         (!list->pDrmFormatModifierProperties || capacity);
-+   }
-+   if (list2) {
-+      const VkFormatProperties3 *props3 = vkr_find_struct(
-+         args->pFormatProperties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
-+      if (supported && capacity2 && list2->pDrmFormatModifierProperties)
-+         list2->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierProperties2EXT){
-+            .drmFormatModifier = VKR_LINEAR_MODIFIER, .drmFormatModifierPlaneCount = 1,
-+            .drmFormatModifierTilingFeatures = props3 ? props3->linearTilingFeatures :
-+               args->pFormatProperties->formatProperties.linearTilingFeatures,
-+         };
-+      list2->drmFormatModifierCount = supported &&
-+         (!list2->pDrmFormatModifierProperties || capacity2);
-+   }
++   vkr_linear_modifier_lists(args->format, args->pFormatProperties, capacity, capacity2);
  }
  
  static void
-@@ -713,8 +822,57 @@
+@@ -713,8 +800,57 @@
     struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
  
     vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
@@ -691,7 +669,7 @@ flexible memory again for CPU uploads.
     size_t venus_charge;
 --- /dev/null
 +++ b/src/venus/vkr_linear.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,86 @@
 +/* SPDX-License-Identifier: MIT */
 +#ifndef VKR_LINEAR_H
 +#define VKR_LINEAR_H
@@ -708,13 +686,19 @@ flexible memory again for CPU uploads.
 +vkr_linear_format(VkFormat format)
 +{
 +   switch (format) {
-+   case VK_FORMAT_B8G8R8A8_UNORM:
-+   case VK_FORMAT_B8G8R8A8_SRGB:
-+   case VK_FORMAT_R8G8B8A8_UNORM:
-+   case VK_FORMAT_R8G8B8A8_SRGB:
++   case VK_FORMAT_UNDEFINED:
++      return false;
++   case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
++   case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
++   case VK_FORMAT_A1B5G5R5_UNORM_PACK16:
++   case VK_FORMAT_A8_UNORM:
 +      return true;
 +   default:
-+      return false;
++      /* Every single-plane colour format of the core list (R4G4 to E5B9G9R9);
++       * depth/stencil, block-compressed and multi-planar formats have no linear
++       * WSI image. Whether the host can draw to one is the host's own answer
++       * (linearTilingFeatures, vkGetPhysicalDeviceImageFormatProperties2). */
++      return format < VK_FORMAT_D16_UNORM;
 +   }
 +}
 +
@@ -731,6 +715,44 @@ flexible memory again for CPU uploads.
 +   VkBaseInStructure *prev = vkr_find_prev_struct(chain, type);
 +   if (prev)
 +      prev->pNext = prev->pNext->pNext;
++}
++
++/* The guest's VkDrmFormatModifierPropertiesList(2)EXT for FORMAT, after the
++ * host answered PROPS: the virtual LINEAR modifier, with the host's own linear
++ * tiling features, when the host can make a linear image of the format, none
++ * otherwise. CAPACITY and CAPACITY2 are the guest's list sizes, read before
++ * the host's answer overwrote them. */
++static inline void
++vkr_linear_modifier_lists(VkFormat format, VkFormatProperties2 *props,
++                          uint32_t capacity, uint32_t capacity2)
++{
++   VkDrmFormatModifierPropertiesListEXT *list = vkr_find_struct(
++      props->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++   VkDrmFormatModifierPropertiesList2EXT *list2 = vkr_find_struct(
++      props->pNext, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++   const bool supported = vkr_linear_format(format) &&
++                          props->formatProperties.linearTilingFeatures;
++   if (list) {
++      if (supported && capacity && list->pDrmFormatModifierProperties)
++         list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
++            .drmFormatModifier = VKR_LINEAR_MODIFIER, .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = props->formatProperties.linearTilingFeatures,
++         };
++      list->drmFormatModifierCount = supported &&
++         (!list->pDrmFormatModifierProperties || capacity);
++   }
++   if (list2) {
++      const VkFormatProperties3 *props3 = vkr_find_struct(
++         props->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++      if (supported && capacity2 && list2->pDrmFormatModifierProperties)
++         list2->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierProperties2EXT){
++            .drmFormatModifier = VKR_LINEAR_MODIFIER, .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = props3 ? props3->linearTilingFeatures :
++               props->formatProperties.linearTilingFeatures,
++         };
++      list2->drmFormatModifierCount = supported &&
++         (!list2->pDrmFormatModifierProperties || capacity2);
++   }
 +}
 +
 +#endif
