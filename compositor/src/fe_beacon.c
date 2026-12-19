@@ -63,6 +63,63 @@ static void fe_emit_vm_line(uint64_t seq) {
 		fe_sysctl_number("vm.stats.vm.v_pdpages"), fe_sysctl_number("vfs.bufspace"), fe_sysctl_number("vfs.numdirtybuffers"),
 		fe_sysctl_number("hw.physmem"));
 }
+
+/* A per-process sysctl of the kernel's appmgr node (kern.app.<name>.<pid>): the number for this process, -1 when the console lacks it. */
+static int64_t fe_sysctl_pid_number(const char *name, int pid) {
+	int mib[CTL_MAXNAME];
+	size_t count = CTL_MAXNAME;
+	if (sysctlnametomib(name, mib, &count) != 0 || count >= CTL_MAXNAME)
+		return -1;
+	mib[count++] = pid;
+	uint64_t value = 0;
+	size_t length = sizeof(value);
+	if (sysctl(mib, (u_int)count, &value, &length, NULL, 0) != 0)
+		return -1;
+	if (length == sizeof(uint32_t))
+		return (int64_t)(uint32_t)value;
+	return length == sizeof(uint64_t) ? (int64_t)value : -1;
+}
+
+/* A struct-valued sysctl as little-endian 64-bit words in hex (at most 12), "-" when unreadable; *bytes is the length the kernel returned. */
+static void fe_sysctl_words(const char *name, char *out, size_t cap, long *bytes) {
+	uint64_t buffer[32];
+	size_t length = sizeof(buffer);
+	size_t used = 0;
+	*bytes = -1;
+	out[0] = '-';
+	out[1] = '\0';
+	if (sysctlbyname(name, buffer, &length, NULL, 0) != 0)
+		return;
+	*bytes = (long)length;
+	out[0] = '\0';
+	for (size_t i = 0; i < length / sizeof(uint64_t) && i < 12; i++) {
+		const int n = snprintf(out + used, cap - used, "%s%" PRIx64, i ? "," : "", buffer[i]);
+		if (n < 0 || (size_t)n >= cap - used)
+			break;
+		used += (size_t)n;
+	}
+}
+
+/* What the kernel says about this title's memory budget, once a minute (the kernel's own names, from kernel_1060: appmgr's sysctl node kern.app, debug.systemfmem; docs/PS5_MEMORY_MAP.md).
+ * max_ext is the largest extendedDirectMemorySizeInMiB param.json may ask for (0 or 220 MiB by memconf), ext what this title has, dmem/fmem the pid's configured direct and flexible
+ * sizes and the flexible still available; memconf and sysfmem are the raw application_memory_configuration structs (the first words: name pointer, RAM size, DMEM size, ...). */
+static void fe_emit_budget_line(uint64_t seq) {
+	char memconf[12 * 17 + 1], sysfmem[12 * 17 + 1];
+	long memconf_bytes, sysfmem_bytes;
+	const int pid = (int)getpid();
+	size_t flex_avail = 0;
+
+	fe_sysctl_words("kern.app.memconf", memconf, sizeof(memconf), &memconf_bytes);
+	fe_sysctl_words("debug.systemfmem", sysfmem, sizeof(sysfmem), &sysfmem_bytes);
+	if (sceKernelAvailableFlexibleMemorySize(&flex_avail) != 0)
+		flex_avail = 0;
+	ps5log("fe: beacon-budget seq=%" PRIu64 " max_ext=%" PRId64 " ext=%" PRId64 " dmem_pid=%" PRId64 " fmem_pid=%" PRId64 " fmem_avail_pid=%" PRId64
+		" dmem_total=%" PRId64 " flex_avail=%zu memconf_bytes=%ld memconf=%s sysfmem_bytes=%ld sysfmem=%s",
+		seq, fe_sysctl_number("kern.app.max_ext_dmem_size"), fe_sysctl_number("kern.app.ext_dmem_size"),
+		fe_sysctl_pid_number("kern.app.dmem_size_pid", pid), fe_sysctl_pid_number("kern.app.fmem_size_pid", pid),
+		fe_sysctl_pid_number("kern.app.fmem_avail_pid", pid), sceKernelGetDirectMemorySize(), flex_avail, memconf_bytes, memconf,
+		sysfmem_bytes, sysfmem);
+}
 #endif
 
 /* Producers that live in other translation units; each may be absent (host tests, a build without the session). */
@@ -349,6 +406,8 @@ void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 	ps5log("%s", line);
 #ifdef PS5WL_PS5
 	fe_emit_vm_line(seq);
+	if (seq % 60 == 1)
+		fe_emit_budget_line(seq);
 #endif
 
 	if (seq % 10 == 1) {
