@@ -211,6 +211,10 @@ or Circle cancels the prompt. All other keys are swallowed. When the guest is st
 Shut down, reopen the same prompt with any Quit shortcut: **Force off remains available**, while
 Enter/Cross cannot send another power key or force HALT. The guest's desktop dialog is not bypassed:
 cancel the compositor prompt to choose its power-off action in the guest, keep waiting, or explicitly select Force off.
+While the prompt is up it owns the pointer (no client keeps pointer focus, a pointer lock/confine or a move/resize;
+the guest's held mouse buttons are released). Shut down, Force off and Cancel all hand the pointer back through one
+path: to the guest while it is still alive (RUNNING or waiting after the power button, so its shutdown dialog stays
+clickable) or else to the surface under the cursor.
 
 There is no automatic 60-second shutdown timeout. When the guest stops itself, the compositor
 HALTs the stopped core, returns donated RAM, DETACHes and exits; a guest that remains at a dialog

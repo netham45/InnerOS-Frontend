@@ -105,6 +105,8 @@ int main(void) {
 	CHECK(ps5wl_session_start(s) == -EALREADY, "second start refused");
 	ps5wl_session_quit(s, false);
 	CHECK(ps5wl_session_state(s) == PS5WL_SESSION_POWERING_OFF, "powering off");
+	/* The guest still owns pointer/keyboard/pad while it shuts down (its own dialog, or an ignored power button). */
+	CHECK(ps5wl_session_guest_alive(ps5wl_session_state(s)), "powering off: guest still gets input");
 	ps5wl_session_quit(s, false);   /* a second unforced request changes nothing */
 	CHECK(!f.done_called, "not done before the guest stops");
 	run_until_done(loop, &f, 3000);

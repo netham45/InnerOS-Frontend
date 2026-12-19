@@ -569,6 +569,11 @@ static void session_done(void *data, bool clean) {
 #ifdef PS5WL_GUEST_WINDOW
 static void guest_cursor_reenter(struct tinywl_server *server);
 #endif
+static void server_restore_pointer(struct tinywl_server *server);
+static void reset_cursor_mode(struct tinywl_server *server);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+static void guest_mouse_release_all(struct tinywl_server *server);
+#endif
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 static void session_start_finished(void *data, int result) {
@@ -625,6 +630,8 @@ static void session_start_finished(void *data, int result) {
 }
 #endif
 
+/* The prompt is modal and owns the pointer while it is up: no client keeps a pointer focus, constraint (lock/confine) or
+ * half-finished move/resize, and the guest has no button down. server_hide_quit_prompt hands all of it back. */
 static void server_show_quit_prompt(struct tinywl_server *server) {
 	if (server->quit_prompt == NULL) {
 		server_quit(server, false);     /* no overlay available: do not strand the user */
@@ -634,10 +641,19 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 	keyboard_release_all(server);
 	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL,
 		server->session != NULL && ps5wl_session_state(server->session) == PS5WL_SESSION_POWERING_OFF);
+	reset_cursor_mode(server);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	wlr_seat_pointer_clear_focus(server->seat); /* the prompt, not the guest, owns pointer focus */
-	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+	guest_mouse_release_all(server);
 #endif
+	wlr_seat_pointer_clear_focus(server->seat);
+	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+}
+
+/* Every way out of the prompt (confirm, force, cancel, pad confirm) goes through here, so the pointer always returns to the guest
+ * or to the surface under the cursor, whatever the session does next (a refused or ignored power button leaves the guest running). */
+static void server_hide_quit_prompt(struct tinywl_server *server) {
+	ps5wl_quit_prompt_hide(server->quit_prompt);
+	server_restore_pointer(server);
 }
 
 static bool quit_prompt_modal(void *data) {
@@ -653,8 +669,8 @@ static void quit_prompt_request(void *data) {
 
 	/* Options+Share while modal confirms Shut down; Square explicitly forces off. */
 	if (quit_prompt_modal(server)) {
-		ps5wl_quit_prompt_hide(server->quit_prompt);
 		server_quit(server, false);
+		server_hide_quit_prompt(server);
 		return;
 	}
 	server_show_quit_prompt(server);
@@ -682,7 +698,7 @@ static struct tinywl_toplevel *guest_core_toplevel(struct tinywl_server *server)
 
 static bool guest_cursor_owned(struct tinywl_server *server) {
 	return server->pad_input_booted && server->session != NULL &&
-		ps5wl_session_state(server->session) == PS5WL_SESSION_RUNNING &&
+		ps5wl_session_guest_alive(ps5wl_session_state(server->session)) &&
 		!quit_prompt_modal(server) && focused_is_core(server) &&
 		guest_core_toplevel(server) != NULL;
 }
@@ -693,7 +709,7 @@ static bool guest_cursor_owned(struct tinywl_server *server) {
 static bool ps5_pad_guest_running(void *data) {
 	struct tinywl_server *server = data;
 	return server->pad_input_booted && server->session != NULL &&
-		ps5wl_session_state(server->session) == PS5WL_SESSION_RUNNING;
+		ps5wl_session_guest_alive(ps5wl_session_state(server->session));
 }
 
 static bool ps5_pad_guest_ready(void *data) {
@@ -787,18 +803,15 @@ static void keyboard_handle_key(
 			}
 			if (answer == PS5WL_PROMPT_CONFIRM) {
 				wlr_log(WLR_INFO, "quit prompt confirmed");
-				ps5wl_quit_prompt_hide(server->quit_prompt);
 				server_quit(server, false);
+				server_hide_quit_prompt(server);
 			} else if (answer == PS5WL_PROMPT_FORCE && server->session != NULL) {
 				wlr_log(WLR_INFO, "quit prompt force off");
-				ps5wl_quit_prompt_hide(server->quit_prompt);
 				server_quit(server, true);
+				server_hide_quit_prompt(server);
 			} else if (answer == PS5WL_PROMPT_CANCEL) {
 				wlr_log(WLR_INFO, "quit prompt cancelled");
-				ps5wl_quit_prompt_hide(server->quit_prompt);
-#ifdef PS5WL_GUEST_WINDOW
-				guest_cursor_reenter(server);
-#endif
+				server_hide_quit_prompt(server);
 			}
 		}
 		/* An answer may hide the modal; its key still belongs to the prompt. */
@@ -1360,6 +1373,21 @@ static void guest_cursor_reenter(struct tinywl_server *server) {
 		server->guest_input.x - left, server->guest_input.y - top);
 }
 #endif
+
+/* The prompt is gone: the pointer goes back to the guest when it owns it again, else to whatever is under the cursor. */
+static void server_restore_pointer(struct tinywl_server *server) {
+	struct timespec t;
+
+#ifdef PS5WL_GUEST_WINDOW
+	if (guest_cursor_owned(server)) {
+		guest_cursor_reenter(server);
+		return;
+	}
+#endif
+	reset_cursor_mode(server);
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	process_cursor_motion(server, (uint32_t)((uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u));
+}
 
 static void server_cursor_motion(struct wl_listener *listener, void *data) {
 	PS5WL_MARK_CALLBACK("cursor_motion");

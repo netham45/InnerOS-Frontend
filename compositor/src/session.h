@@ -69,6 +69,12 @@ enum ps5wl_session_state {
 	PS5WL_SESSION_DONE,         /* torn down; the done callback has run */
 };
 
+/* The guest kernel is up and its desktop can still take input: the power button only asks it to stop (a desktop shows its own
+ * "Shut down?" dialog, or ignores the button), so the pointer, keyboard and pad stay the guest's until it has really stopped. */
+static inline bool ps5wl_session_guest_alive(enum ps5wl_session_state state) {
+	return state == PS5WL_SESSION_RUNNING || state == PS5WL_SESSION_POWERING_OFF;
+}
+
 struct ps5wl_session;
 
 /* done(data, clean) runs exactly once, after the last teardown op; clean is false if any teardown op failed. */
