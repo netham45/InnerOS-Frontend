@@ -1685,17 +1685,48 @@ kernel fault). So the placement below gives the ring thread and the workers a co
 migration cost, a core whose sibling the ring's own workers use rather than a guest thread); at priority 700 it takes the CPU from a guest thread the moment it wakes. It does
 not make the ring's core exclusive.
 
-Off by default. `PS5WL_VENUS_PLACE` or the line of `/data/inneros/venus-place`: `ring=<mask>|auto|off workers=<mask>|auto|off`, masks in the kernel's numbering (what the
-`gpud venus sched` line's `cpuset_low64` prints), `auto` = the highest clean SMT pair of the thread's Game CPUs for the ring (internal 14, 15) and the two pairs below it for the
-workers (12–13, 10–11; the gated 4 and 6 are never part of a pair offered). Every ring and worker start logs `gpud venus place role= verdict= current= request= rc= now= cpu= apic=
-core= threads_per_core=`: the CPUID leaf 0x8000001E core id and threads per core of the CPU the thread is on, so a capture builds the sibling map the `auto` pairs assume. Each
-15 s ring window also logs `gpud venus cpus ctx= ring= cpu=batches/busy_us/kib ...` (patch 0160: the CPU number rdtscp returns at every batch end): several CPUs mean migration, a CPU
-whose busy_us per KiB is worse than the rest is a slower one. A/B on the console: one run with the file absent, one with `ring=auto workers=auto`, same scene, and compare the ring
-window's cpu_us per command, the `cpus` lines and the frame rate.
+**The CPU is a Zen 2 with two CCXs, and the placement now follows them (default on, console only).**  The PS5's CPU is 8 cores in two 4-core CCXs, each with its own 4 MB of L3
+(8 MB in all, against the 16 MB of one Zen 3 CCX of the host model's 5700G), the two joined by the Infinity Fabric, in front of GDDR6 [INFERENCE: the console's own CPUID has not been read;
+this is the Zen 2 part's published layout].  A thread that changes CCX leaves a warm L3 behind; a line shared by threads on both CCXs (the ring's head and tail, the descriptor wrappers and
+table slots the ring writes and a worker or a submit reads, a command buffer a worker writes) crosses the fabric; and the working set of a frame's descriptors (4.3 k sets, their
+wrappers, table slots and the driver's set structs, a few MB [INFERENCE: sizes not measured], with the buffers and views each update names) is of the size of one CCX's whole L3, which the game's own threads and the guest share.
+This fits the cold-object pattern of the console costs above (objects 4-14x the cost of ones that name none); nothing here measures it yet.  The host model has one CCX with four times the
+L3 and a fraction of the memory latency: **every host number in this file is an upper bound for the console's gain from anything that saves instructions and says nothing about what a CCX move costs**.
 
-`tests/venus-place.c` (meson test `venus-place`): the parser, the pair choice, 30 decisions (the system CPUs, the gate, too few CPUs, a request wider than the thread's set, a
-set the thread already has), the real affinity calls on a Linux thread (narrowed, a one-CPU and a wider request refused, rdtscp's number equal to `sched_getcpu`), and the tally;
-mutants that keep the system CPUs, drop the two-CPU floor, allow widening, offer gated pairs or miss "already inside" are caught.
+By default the ring and the workers are kept in one CCX.  `venus_place_apply` (the first ring thread or worker to ask) starts a one-shot probe: a helper thread moves itself to each CPU the
+thread may use (never a system-only CPU 0-2, never the gated 4 and 6; it is waited for 100 ms at most) and asks the CPU what it is: rdtscp's IA32_TSC_AUX (which must equal the number it was
+moved to, or the numbering is not the one the masks use and the map is refused), the core and node of CPUID 0x8000001E, and the CCX: the logical processors that share the L3 (CPUID
+0x8000001D, cache level 3) give the shift of the APIC id.  One `gpud venus topo cpu= aux= apic= core= ccx= node= l3_share=` line per CPU and a `gpud venus topo probed= cpus= numbering_mismatches=`
+summary say what the console reported.  `auto` then takes the CCX that holds the most CPUs the thread may use (a tie: the higher id), gives the ring that CCX's highest core (both SMT
+threads), the workers the next two cores of the same CCX, and logs `gpud venus place role= ... ccx= node= topology=ccx ccx_set= best_ccx= default=`.  Without a map (CPUID leaves absent,
+the probe not done in 100 ms, a CPU of the pool unknown) it falls back to the old guess of SMT pairs (internal 2k, 2k+1: ring 14-15, workers 12-13 and 10-11), which on the numbering the
+documents suggest (CCX 0 = internal 0-7, CCX 1 = 8-15) is the same answer.
+
+`PS5WL_VENUS_PLACE` or the line of `/data/inneros/venus-place` (either one, even an empty one, replaces the default): `off` (the kill switch: nothing probed, no thread moved), `auto`,
+`ccx` (each role the whole CCX), or per role `ring=<mask>|auto|ccx|off workers=<mask>|auto|ccx|off`, masks in the kernel's numbering (what the `gpud venus sched` line's `cpuset_low64`
+prints).  Elsewhere than the console nothing is on unless asked.  Placement keeps a thread in a CCX; it does not make the CCX exclusive.
+
+**The proof on the first run.**  Each 15 s ring window logs `gpud venus cpus ctx= ring= cpu=batches/busy_us/kib... ccx=batches/busy_us/kib... place: samples= migrations= (x/s)
+cross_ccx= (y% of migrations) unknown_ccx= ccx=0:n,1:n` (the CPU rdtscp reports at every batch end; a CPU no thread had been on is asked what it is the first time, so `ccx=` is by the map
+and `?` only where the CPUID leaf is missing), and the streams report adds `gpud venus workers place ctx= ring= up_s= samples= migrations= ...` for the workers' jobs, all workers together,
+since the scheduler started.  What the ring and the workers must show: one CCX in `ccx=`, `cross_ccx=0`, migrations only between the CPUs of one core or CCX (`migrations` per second
+is the cost of what is left).  What these lines cannot show is the guest threads that write the ring.
+
+**The guest's threads (what the core can and cannot do).**  The guest's vCPU threads (endpoint and lease threads, 740/710) and its kthreads are the core's: `PS5WL_CPUS=game` (default)
+confines them at BOOT to the 13 Game CPUs (internal 3-15, docs/PS5_AFFINITY_TEST.md), `all` to nothing; the policy only ever intersects a thread's own set, and a per-thread cpuset call on
+another thread (what would pin the game's render thread's vCPU next to the ring) is the thing docs/ps5_p3/cpu_affinity.md says not to bind until a lock-safe peer-target call is proven.
+So today nothing keeps the thread that writes the ring in the ring's CCX: it shares the 13 Game CPUs with everything else (the ring's CCX has the 8 CPUs 8-15, the other the Game CPUs
+3, 5, 7 and the gated 4 and 6 [INFERENCE from the numbering]).  The options, in order of how much they ask of the core: (1) none, the ring's CCX is where most of the Game CPUs are anyway; (2) a BOOT set that is one CCX
+(`PS5WL_CPUS` taking a CCX mask: the guest would advertise 8 CPUs, not 13) so the writer, the ring and the workers share an L3, at the price of the game's other threads; (3) the
+peer-target call.  (2) is a core change and a game-parallelism trade, so it is an experiment for after the first logs, not a default; see local://venus-dispatcher-plan.md.
+
+`tests/venus-place.c` (meson test `venus-place`): the parser (the bare words, `ccx`, the kill switch), the pair guess, 30 decisions, the topology rule over six synthetic layouts (the numbering
+as expected, CCXs alternating by core, reversed ids, no SMT, three CCXs) and seven CPU sets (the ring and the workers always in one CCX, the CCX with the most CPUs, a core never split
+between ring and workers while there is another, a partial map refused), the tallies (migrations, crossings, an unknown CPU never a crossing, the format, the ring's per-batch note), the real
+affinity calls on a Linux thread, and the probe against the machine it runs on (every answer's number is its own, and two CPUs share a CCX exactly when the kernel's
+`cache/index3/shared_cpu_list` says they share an L3: 24 CPUs of a WSL guest, 14 of kvmhost's 5700G; neither host has two CCXs, so the multi-CCX grouping is covered by the synthetic layouts only).
+Seven mutants (the map ignored, a partial map accepted, the tie to the lower id, crossings never counted, a one-CPU ring, workers on the ring's core, a wrong APIC shift) are caught; one,
+the unchecked TSC_AUX numbering, is not (no host fails that check).
 
 ### Ordered pool lanes
 
@@ -2273,10 +2304,10 @@ The change (`common/bigheap/ps5wl_slab.{c,h}`, hooked first in `ps5wl_heap_route
   SDK's emulated TLS allocates on first touch); each shard has a spin lock (256 spins, then `sched_yield`) held for a few instructions and, per class, a list of spans with a free slot.
 - a span is 16 KiB from `__real_memalign(16 KiB, 16 KiB)` (the only SDK call, one per 7-250 blocks, outside the shard lock), a 64-byte header and a bump index plus its own free list.  A
   free goes to the span's shard whichever thread frees; a span that becomes empty is given back unless it is the only span of its class in the shard.
-- ownership is by address: the span's 16 KiB page is looked up in a registry (16384 slots, linear probing, backward-shift deletion, entries written under a lock and read without one, a
+- ownership is by address: the span's 16 KiB page is looked up in a registry (65536 slots since the cap rose to 384 MiB, linear probing, backward-shift deletion, entries written under a lock and read without one, a
   sequence counter makes a reader retry when a removal moved entries), so `free`, `realloc` and `malloc_usable_size` route as the large-block heap's do; a pointer of the SDK allocator or of
   the large-block heap is simply not a slab block.  `usable_size` becomes a lookup instead of an SDK call (the census calls it on every allocation).
-- `PS5WL_SLAB_MIB` (default 64) caps the span memory held at once; 0 turns the layer off; past the cap, or when the SDK refuses a span, the request goes down the old path.  The census
+- `PS5WL_SLAB_MIB` (default 384; it was 64 until the BL4 load log showed the layer full after two minutes and 88-100% of small allocations back on the SDK mutex) caps the span memory held at once; 0 turns the layer off; past the cap, or when the SDK refuses a span, the request goes down the old path.  The census
   report gains a `heap-slab:` line (allocs, frees, spans live/peak/new/released, fallbacks, double frees).
 - Behaviour change to know about: small blocks are reused at once (LIFO per span), like the SDK allocator's; the large-block heap's quarantine does not cover them.  A pointer of ours handed
   to an SDK-internal function that frees or reallocs it (a `getline` buffer made by our `malloc`, say) is now a bad pointer for the SDK allocator at 16 B..2 KiB as it already was at

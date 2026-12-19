@@ -13,7 +13,7 @@ void __real_free(void *ptr);
 #define NSHARD 32u
 #define SHARD_BITS 5u
 #define NCLASS 24u
-#define REG_BITS 14u
+#define REG_BITS PS5WL_SLAB_REG_BITS
 #define REG_SIZE (1u << REG_BITS)
 #define REG_MAX_SPANS (REG_SIZE / 2)   /* half full at most: probes stay short */
 #define SPAN_MAGIC 0x5350414eu

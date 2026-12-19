@@ -111,6 +111,30 @@ static void sc_basic(void)
 	CHECK(st.span_released > 0);
 }
 
+/* The production cap (384 MiB = 24576 spans): the registry takes every span, none is refused, and the layer serves until the cap.  (The 64 MiB default was full
+ * two minutes into a BL4 load and every later small block went back to the SDK allocator's one mutex.) */
+static void sc_big_cap(void)
+{
+	const unsigned long spans = 24576;
+	CHECK(ps5wl_slab_init(384ull << 20));
+	static void *held[24576 * 7 + 100];
+	unsigned long n = 0;
+	for (;;) {
+		void *p = ps5wl_slab_alloc(2048);   /* 7 blocks to a span */
+		if (!p) break;
+		CHECK(n < sizeof(held) / sizeof(held[0]));
+		held[n++] = p;
+	}
+	struct ps5wl_slab_stats st;
+	ps5wl_slab_stats(&st);
+	CHECK(st.span_live == spans && st.registry_full == 0 && st.fallback_sdk == 0 && st.fallback_cap > 0);
+	CHECK(n >= spans * 7 - 64);                    /* shards each leave a partly filled span per class: nothing more is lost */
+	for (unsigned long i = 0; i < n; i++) CHECK(ps5wl_slab_usable(held[i]) >= 2048);
+	for (unsigned long i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
+	ps5wl_slab_stats(&st);
+	CHECK(st.alloc_n == st.free_n && st.registry_full == 0);
+}
+
 static void sc_cap(void)
 {
 	CHECK(ps5wl_slab_init(8 * PS5WL_SLAB_SPAN));   /* eight spans */
@@ -376,7 +400,7 @@ bool ps5wl_slab_test_reg_find(uintptr_t base);
 static atomic_bool raw_stop;
 static atomic_uint raw_failures;
 static uintptr_t cluster_key[CLUSTER + 1];   /* [CLUSTER] is never inserted */
-static unsigned home_of(uintptr_t base) { return ((uint32_t)(base >> 14) * 2654435761u) >> 18; }   /* the registry's hash (REG_BITS 14) */
+static unsigned home_of(uintptr_t base) { return ((uint32_t)(base >> 14) * 2654435761u) >> (32u - PS5WL_SLAB_REG_BITS); }   /* the registry's hash */
 static __thread bool slow_probe;
 static bool is_churned(uintptr_t b)   /* the keys the writer removes and re-inserts: every third, in address order */
 {
@@ -454,6 +478,7 @@ int main(void)
 	int bad = 0;
 	bad += run(sc_basic, "basic");
 	bad += run(sc_cap, "cap");
+	bad += run(sc_big_cap, "big-cap");
 	bad += run(sc_storm, "storm");
 	bad += run(sc_registry, "registry");
 	bad += run(sc_registry_raw, "registry-raw");

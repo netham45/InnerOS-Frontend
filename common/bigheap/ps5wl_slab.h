@@ -24,6 +24,9 @@
 #define PS5WL_SLAB_SPAN ((size_t)16384)
 #define PS5WL_SLAB_MAX ((size_t)2048)
 #define PS5WL_SLAB_ALIGN ((size_t)16)   /* every block is 16 byte aligned: what the SDK allocator promises */
+/* The span registry has 2^PS5WL_SLAB_REG_BITS slots and is filled to half at most: 32768 spans = 512 MiB at 16 KiB (a 64 MiB registry of 16384 slots capped the layer at
+ * 128 MiB, and its default cap of 64 MiB was full two minutes into a game load). */
+#define PS5WL_SLAB_REG_BITS 16u
 
 struct ps5wl_slab_stats {
 	uint64_t alloc_n, free_n, span_new, span_released, span_live, span_peak, max_bytes, double_frees, fallback_cap, fallback_sdk, registry_full;
