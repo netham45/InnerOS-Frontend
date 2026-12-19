@@ -5,6 +5,7 @@
 #include "gpud_limits.h"
 #include "ps5_balloon_heap.h"
 #include "ps5_balloon_policy.h"
+#include "ps5_balloon_gpud.h"
 #include "gpud_shm.h"
 #include "ps5wl_vulkan.h"
 #include "ps5wl_render_server.h"
@@ -1199,25 +1200,25 @@ static int balloon_io_query(void *ctx, uint64_t *target, uint64_t *actual)
     return rc;
 }
 
-/* Whether the next TARGET carries PS5_BALLOON_F_STARVED (the policy sets it before each one).  A core without the flag answers EINVAL: then it is sent without, for good. */
-static bool balloon_target_starved;
-static bool balloon_starved_flag_refused;
-static void balloon_io_starved_mode(void *ctx, bool starved) { (void)ctx; balloon_target_starved = starved; }
+/* TARGET glue (the STARVED flag and its fall-back for an old core) and the policy thread's nap: gpu-server/core/ps5_balloon_gpud.h, shared with the end-to-end test. */
+static struct ps5_balloon_gpud balloon_gpud;
 
 static int balloon_io_set_target(void *ctx, uint64_t want, uint64_t *kept)
 {
-    (void)ctx;
-    const bool flagged = balloon_target_starved && !balloon_starved_flag_refused;
-    struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .flags = flagged ? PS5_BALLOON_F_STARVED : 0, .target_pages = want};
-    int rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
-    if (flagged && (rc == -EINVAL || rc == EINVAL)) {
-        balloon_starved_flag_refused = true;
+    bool refused_now = false;
+    const int rc = ps5_balloon_gpud_set_target(ctx, want, kept, &refused_now);
+    if (refused_now)
         gpud_note("balloon policy: the core does not know the STARVED flag; targets go out without it");
-        target = (struct ps5_balloon_ctl){.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
-        rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
-    }
-    *kept = target.target_pages;
     return rc;
+}
+
+static bool balloon_nap_stopped(void *ctx) { (void)ctx; return atomic_load(&balloon_policy_stop); }
+static uint64_t balloon_nap_pending(void *ctx) { (void)ctx; return balloon_starved_pending ? balloon_starved_pending() : 0; }
+static void balloon_nap_sleep(void *ctx, unsigned ms)
+{
+    (void)ctx;
+    const struct timespec pause = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000 * 1000};
+    nanosleep(&pause, NULL);
 }
 
 /* The core's QUERY does not depend on the free-memory walk, and the walk may give up (a pool in more than its 64 pieces): its total is then a lower bound, which
@@ -1268,22 +1269,17 @@ static void *balloon_policy_main(void *unused)
 {
     (void)unused;
     static const struct ps5_balloon_io io = {
+        .ctx = &balloon_gpud,
         .query = balloon_io_query, .set_target = balloon_io_set_target, .free_bytes = balloon_io_free, .lent_bytes = balloon_io_lent,
-        .starved_bytes = balloon_io_starved, .contexts = balloon_io_contexts, .now_ms = balloon_io_now, .note = balloon_io_note, .starved = balloon_io_starved_mode,
+        .starved_bytes = balloon_io_starved, .contexts = balloon_io_contexts, .now_ms = balloon_io_now, .note = balloon_io_note, .starved = ps5_balloon_gpud_starved_mode,
     };
+    static const struct ps5_balloon_nap nap = {.stopped = balloon_nap_stopped, .pending = balloon_nap_pending, .sleep_ms = balloon_nap_sleep};
     struct ps5_balloon_policy policy = {0};
     int last_rc = 1;       /* a QUERY result is logged when it changes, not every tick; the first one always */
     /* The thread starts with gpud, before the guest BOOT: QUERY fails until the balloon device exists, and the loop never gives up. */
     while (!atomic_load(&balloon_policy_stop)) {
         ps5_balloon_policy_poll(&policy, &io, &last_rc);
-        /* 10 ms slices (was 5 x 50 ms): a buffer that found the balloon short records its demand in a counter (ps5wl_radv_balloon_starved_pending, Mesa 0132) and the poll runs within 50 ms
-         * instead of up to 250 ms later (at most 20 polls a second: each walks the direct pool).  Only while the balloon answers: a failing QUERY clears nothing, and the counter would spin the poll. */
-        for (int slice = 0; slice < 25 && !atomic_load(&balloon_policy_stop); slice++) {
-            const struct timespec pause = {.tv_nsec = 10 * 1000 * 1000};
-            nanosleep(&pause, NULL);
-            if (slice >= 4 && last_rc == 0 && balloon_starved_pending && balloon_starved_pending() != 0)
-                break;
-        }
+        ps5_balloon_gpud_nap(&nap, last_rc);
     }
     return NULL;
 }
@@ -1292,6 +1288,7 @@ static void balloon_policy_start(void)
 {
     if (balloon_policy_running || !balloon_ctl_fn)      /* no core ctl: no guest session, no balloon */
         return;
+    balloon_gpud.ctl = balloon_ctl_fn;
     if (!direct_free_total || !balloon_lent_bytes || !balloon_take_starved) {
         gpud_note("balloon policy not started: direct_free_total %s, lent_bytes %s, take_starved %s (a libvulkan without Mesa 0108?)",
                   direct_free_total ? "yes" : "NO", balloon_lent_bytes ? "yes" : "NO", balloon_take_starved ? "yes" : "NO");

@@ -1,5 +1,6 @@
 /* cc -std=c11 -Wall -Wextra -Werror -o /tmp/ps5-balloon-policy gpu-server/tests/ps5-balloon-policy.c && /tmp/ps5-balloon-policy */
 #include "../core/ps5_balloon_policy.h"
+#include "../core/ps5_balloon_gpud.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -142,9 +143,99 @@ static void poll_starved(void)
     assert(f.flagged_sets == flagged && !f.flag);                  /* the demand lapsed: nothing is flagged any more */
 }
 
+/* A streak of clamped raises (the guest was under pressure before the GPU needed anything) backs the next ask off by up to 80 s; a starved demand does not wait for it. */
+static void starved_overrides_backoff(void)
+{
+    struct ps5_balloon_policy p = {0};
+    struct ps5_balloon_policy_in in = {.now_ms = 100000, .direct_free_bytes = 100 * MIB, .free_exact = true, .contexts = 1};
+    uint64_t want = 0;
+
+    assert(ps5_balloon_policy_step(&p, &in, &want));              /* the standing reserve is asked for */
+    in.target_pages = 0;                                            /* the core clamped it (guest pressure) */
+    in.now_ms += 250;
+    assert(!ps5_balloon_policy_step(&p, &in, &want));              /* the clamp is read: a retry window opens */
+    in.now_ms += 2000;
+    assert(!ps5_balloon_policy_step(&p, &in, &want));              /* nothing is asked inside it */
+    in.starved_bytes = 64 * MIB;                                    /* a buffer could not be served */
+    in.now_ms += 250;
+    assert(ps5_balloon_policy_step(&p, &in, &want));               /* the demand is asked at once */
+    assert(want > PG(256 * MIB));
+    assert(p.clamp_streak == 0 && p.retry_ms == 0);
+}
+
+/* gpud's TARGET glue: flagged while starved, retried without the flag on an old core, and the policy thread's nap. */
+struct glue_world {
+    bool refuse_flag;
+    int calls, flagged_calls;
+    uint32_t last_flags;
+};
+
+static struct glue_world *glue_current;
+
+static int glue_ctl(unsigned op, void *args)
+{
+    struct ps5_balloon_ctl *c = args;
+    struct glue_world *w = glue_current;
+
+    assert(op == PS5_BALLOON_CTL_OP && c->cmd == PS5_BALLOON_TARGET);
+    w->calls++;
+    w->last_flags = c->flags;
+    if (c->flags & PS5_BALLOON_F_STARVED) {
+        w->flagged_calls++;
+        if (w->refuse_flag)
+            return -EINVAL;
+    }
+    return 0;
+}
+
+struct nap_world {
+    unsigned slept;
+    unsigned pending_after_slices;   /* the counter is nonzero from this many slices on */
+};
+
+static bool nap_stopped(void *ctx) { (void)ctx; return false; }
+static uint64_t nap_pending(void *ctx) { struct nap_world *n = ctx; return n->slept >= n->pending_after_slices; }
+static void nap_sleep(void *ctx, unsigned ms) { struct nap_world *n = ctx; assert(ms == 10); n->slept++; }
+
+static void gpud_glue(void)
+{
+    struct glue_world w = {0};
+    struct ps5_balloon_gpud g = {.ctl = glue_ctl};
+    uint64_t kept = 0;
+    bool refused = true;
+
+    glue_current = &w;
+    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && !refused && w.calls == 1 && w.last_flags == 0);    /* not starved: no flag */
+    ps5_balloon_gpud_starved_mode(&g, true);
+    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && !refused && w.calls == 2 && w.last_flags == PS5_BALLOON_F_STARVED);
+    w.refuse_flag = true;                                           /* a core that does not know the flag */
+    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && refused && w.calls == 4 && w.last_flags == 0 && g.flag_refused);
+    assert(ps5_balloon_gpud_set_target(&g, 1000, &kept, &refused) == 0 && !refused && w.calls == 5 && w.last_flags == 0);       /* and from then on it is not sent */
+    {
+        static const int last_rc[] = {0, 1};
+        struct nap_world n = {.pending_after_slices = 0};
+        struct ps5_balloon_nap nap = {.ctx = &n, .stopped = nap_stopped, .pending = nap_pending, .sleep_ms = nap_sleep};
+
+        ps5_balloon_gpud_nap(&nap, last_rc[0]);
+        assert(n.slept == 5);                                        /* a recorded demand ends the nap after 50 ms, not before */
+        n = (struct nap_world){.pending_after_slices = 1000};
+        ps5_balloon_gpud_nap(&nap, last_rc[0]);
+        assert(n.slept == 25);                                       /* no demand: the full 250 ms tick */
+        n = (struct nap_world){.pending_after_slices = 0};
+        ps5_balloon_gpud_nap(&nap, last_rc[1]);
+        assert(n.slept == 25);                                       /* the core does not answer: a pending counter must not spin the poll */
+        nap.pending = NULL;
+        n = (struct nap_world){0};
+        ps5_balloon_gpud_nap(&nap, last_rc[0]);
+        assert(n.slept == 25);                                       /* a libvulkan without the symbol: the old tick */
+    }
+}
+
 int main(void)
 {
     poll_retries();
+    starved_overrides_backoff();
+    gpud_glue();
     poll_starved();
     struct world w = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true}};
 

@@ -1,0 +1,51 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: DEVICE_LOCAL is the pool plus what the guest's balloon can serve; the balloon capacity is 60 % of the guest's RAM
+
+The goal is a small fixed VRAM carve-out (2 GB) with the rest of what the GPU needs served from guest RAM by the balloon on demand: the balloon is the main GPU memory path.  A title sizes
+its pools from the DEVICE_LOCAL heap and its budget, so those must report what can really be placed: radv_ps5_memory_alloc_bo falls back to the balloon whatever the buffer's domain, which makes the
+console's memory one memory.  0121/0138 added the balloon to the GTT-like heap only (a 512 MiB-2 GiB DEVICE_LOCAL heap at a 6-10 GiB guest).  Now:
+ - radv_ps5_heap_sizes_balloon adds the capacity to the device-local heap as well as the GTT-like one (an APU's unified heap, as amdgpu reports on an APU);
+ - radv_ps5_heap_budgets gives every heap the balloon's headroom (the capacity not on loan), within that heap's size; a placed buffer raises its heap's usage by what the headroom falls, and the
+   other heap's budget falls by the same bytes (they share the balloon), so nothing is counted twice;
+ - radv_ps5_balloon_capacity is 60 % of the donated RAM, the core's cap while the GPU is starved (BALLOON_MAX_PCT_STARVED, lkl-freebsd): a 2 GB split on a 12 GiB console is a ~8.5 GiB guest giving the GPU ~3.9 GiB.
+Console only, untested on the console.  Host check: deps/mesa/tests/radv-direct-memory.c.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+@@ -52,17 +52,17 @@
+ static inline uint64_t
+ radv_ps5_balloon_capacity(uint64_t donated)
+ {
+-   return (donated / 2) & ~(RADV_PS5_PAGE_BYTES - 1);
++   return (donated / 5 * 3) & ~(RADV_PS5_PAGE_BYTES - 1);
+ }
+ 
+-/* Add the balloon's capacity to the GTT-like heap (the only heap when the heaps are unified). */
++/* Add the balloon's capacity to the heaps the title sizes its pools from.  The console has one memory: a buffer the device-local heap cannot place goes to guest RAM through the balloon
++ * (radv_ps5_memory_alloc_bo falls back whatever the domain), so DEVICE_LOCAL is the pool plus what the balloon can serve, exactly as an APU's unified heap, and so is the GTT-like heap. */
+ static inline struct radv_ps5_heap_bytes
+ radv_ps5_heap_sizes_balloon(struct radv_ps5_heap_bytes size, uint64_t capacity)
+ {
++   size.local += capacity;
+    if (size.gtt)
+       size.gtt += capacity;
+-   else
+-      size.local += capacity;
+    return size;
+ }
+ 
+@@ -88,12 +88,10 @@
+    uint64_t new_gtt = radv_ps5_heap_min((headroom / 3) & ~(RADV_PS5_PAGE_BYTES - 1), size.gtt - used_gtt);
+    const uint64_t new_local = radv_ps5_heap_min(headroom - new_gtt, size.local - used_local);
+    new_gtt = radv_ps5_heap_min(headroom - new_local, size.gtt - used_gtt);
+-   /* The balloon's lendable memory is extra to the pool's: it is the GTT-like heap's (the only heap when unified), within that heap's size. */
+-   uint64_t extra_local = 0, extra_gtt = 0;
++   /* The balloon's lendable memory is extra to the pool's: every heap the title looks at (device-local, and the GTT-like one when there is one) can place a buffer in it, within that heap's size. */
++   uint64_t extra_local = radv_ps5_heap_min(balloon_headroom, size.local - used_local - new_local), extra_gtt = 0;
+    if (size.gtt)
+       extra_gtt = radv_ps5_heap_min(balloon_headroom, size.gtt - used_gtt - new_gtt);
+-   else
+-      extra_local = radv_ps5_heap_min(balloon_headroom, size.local - used_local - new_local);
+    const uint64_t local = used_local + new_local + extra_local, gtt = used_gtt + new_gtt + extra_gtt;
+    /* The extension requires a nonzero budget for active heaps. */
+    return (struct radv_ps5_heap_bytes){local ? local : 1, gtt ? gtt : !!size.gtt};

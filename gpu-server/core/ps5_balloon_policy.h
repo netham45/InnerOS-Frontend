@@ -130,6 +130,10 @@ ps5_balloon_policy_step(struct ps5_balloon_policy *p, const struct ps5_balloon_p
     else if (p->idle_since_ms == 0)
         p->idle_since_ms = in->now_ms ? in->now_ms : 1;
     if (in->starved_bytes != 0) {
+        /* A buffer that could not be served is waiting NOW: the backoff after earlier clamps (the guest under pressure before the GPU needed anything) does not apply to a starved TARGET, which the
+         * core takes past its protections.  Without this a streak of clamps made a starved raise wait up to 80 s. */
+        p->retry_ms = 0;
+        p->clamp_streak = 0;
         uint64_t boost = p->reserve_bytes + (2 * in->starved_bytes > 64 * PS5_BALLOON_MIB ? 2 * in->starved_bytes : 64 * PS5_BALLOON_MIB);
 
         p->boost_bytes = boost > PS5_BALLOON_RESERVE_MAX ? PS5_BALLOON_RESERVE_MAX : boost;
