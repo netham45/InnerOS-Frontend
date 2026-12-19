@@ -6,12 +6,14 @@
 #include "ps5log.h"
 #include "pf.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -267,6 +269,48 @@ static void pf_window(int *in_window, int64_t *off_ms) {
 }
 #endif
 
+/* Bytes in Mesa's shader cache directory (MESA_SHADER_CACHE_DIR: the mesa-db files of RADV and Zink), once a minute.  The cap (MESA_SHADER_CACHE_MAX_SIZE, 1G) is
+ * what the database compacts to half of when it is reached: a cache that sits near it is evicting the entries of earlier sessions, which the next launch compiles
+ * again.  Every logged slow pipeline of a load is a miss; this line says whether the cache that should have answered it fit. */
+static void cache_dir_bytes(const char *path, unsigned depth, uint64_t *bytes, unsigned *files, unsigned *budget)
+{
+	DIR *dir = opendir(path);
+	if (!dir)
+		return;
+	struct dirent *entry;
+	while ((entry = readdir(dir)) && *budget) {
+		if (entry->d_name[0] == '.' && (!entry->d_name[1] || (entry->d_name[1] == '.' && !entry->d_name[2])))
+			continue;
+		(*budget)--;
+		char child[512];
+		if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int)sizeof(child))
+			continue;
+		struct stat st;
+		if (stat(child, &st))
+			continue;
+		if (S_ISDIR(st.st_mode)) {
+			if (depth < 4)
+				cache_dir_bytes(child, depth + 1, bytes, files, budget);
+		} else if (S_ISREG(st.st_mode)) {
+			*bytes += (uint64_t)st.st_size;
+			(*files)++;
+		}
+	}
+	closedir(dir);
+}
+
+static void emit_shader_cache_size(void)
+{
+	const char *dir = getenv("MESA_SHADER_CACHE_DIR");
+	if (!dir || !*dir)
+		return;
+	uint64_t bytes = 0;
+	unsigned files = 0, budget = 4096;
+	cache_dir_bytes(dir, 0, &bytes, &files, &budget);
+	const char *max = getenv("MESA_SHADER_CACHE_MAX_SIZE");
+	ps5log("fe: shader-cache dir=%s bytes=%" PRIu64 " files=%u max=%s", dir, bytes, files, max ? max : "-");
+}
+
 void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 	static long last_ms = -1, base_ms;
 	static uint64_t seq;
@@ -315,6 +359,8 @@ void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 	emit_prt(s.rss_kb);
 	emit_radv(&radv_gpuq);
 
+	if (seq % 60 == 1)
+		emit_shader_cache_size();
 	if (seq % 5 != 0)
 		return;
 	if (ps5wl_heap_account_summary) {

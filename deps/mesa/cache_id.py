@@ -44,6 +44,16 @@ DENIED_FILES = ('src/amd/vulkan/radv_queue.c', 'src/amd/vulkan/radv_cmd_buffer.c
 # Directories of generator inputs whose headers are data (read by a script, never #included): hashed whatever their suffix.
 DATA_PREFIXES = ('src/amd/packets/',)
 
+# Winsys headers that hold only memory management and diagnostics: the allocation API and the balloon (radv_ps5_platform.h, ps5_balloon_heap.h,
+# radv_ps5_heap_budget.h), the profiling and counter hooks (radv_ps5_pf.h, radv_ps5_metrics.h).  A compile file may include one (through radv_ps5_winsys.h, or the
+# profiler's hook in radv_shader.c) but no shader binary depends on a byte of them: the hardware values that change a shader come from the winsys's C files at run
+# time (ac_compiler_info, in the cache key) and from the headers that stay hashed (radv_ps5_winsys.h, radv_ps5_drirc.h, radv_ps5_gs_heap.h).  They were hashed
+# through the include closure, so every balloon / heap-budget patch (0108, 0118, 0120, 0121, 0126: a field, a macro, a declaration in radv_ps5_platform.h or
+# ps5_balloon_heap.h) changed the id and every release of those emptied the console's shader cache: the next launch of each game compiled its whole set again.
+NEUTRAL_HEADERS = ('src/amd/vulkan/winsys/ps5/radv_ps5_platform.h', 'src/amd/vulkan/winsys/ps5/ps5_balloon_heap.h',
+                   'src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h', 'src/amd/vulkan/winsys/ps5/radv_ps5_pf.h',
+                   'src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h')
+
 SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.cxx')
 HEADER_SUFFIXES = ('.h', '.hpp', '.hh', '.inl', '.inc')
 # Files that are neither compiled nor read by one that is: documentation and tests.
@@ -64,7 +74,7 @@ def _walk(src):
             for name in names:
                 path = Path(directory) / name
                 rel = path.relative_to(src).as_posix()
-                if name.endswith(IGNORED_SUFFIXES) or any(part in '/' + rel for part in IGNORED_PARTS):
+                if name.endswith(IGNORED_SUFFIXES) or any(part in '/' + rel for part in IGNORED_PARTS) or rel in NEUTRAL_HEADERS:
                     continue
                 if path.is_symlink() or not path.is_file():
                     continue

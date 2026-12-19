@@ -1,0 +1,67 @@
+From: InnerOS
+Subject: [PATCH] disk cache: say why a write was dropped, when it happens
+
+0056/0054 drop a write when the backlog is full (16 MiB a cache, 64 MiB for all caches of the library) or when the worker's write fails, and counted it in
+write_drops, which was reported only when the cache was destroyed.  A console that stops or dies never destroys it, and a dropped write is a shader the next session
+compiles again (~0.2-0.4 s of CPU each in a BL4 load).  The first drop and every 256th is now a mesa_logw with the reason and the backlog it found, so the collector log
+shows whether the load's write rate outran the writer.  disk_cache.c is not hashed into the shader cache id (cache_id.py DENIED_FILES): the id is unchanged.
+---
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -450,7 +450,23 @@
+    return NULL;
+ }
+ 
++static size_t disk_cache_process_backlog_bytes;   /* all caches of this library together (limit below) */
++
++/* ps5wl: a dropped write is a shader the next session compiles again (a BL4 load: ~0.2-0.4 s of CPU each), and the count was reported only when the cache was
++ * destroyed, which a console that stops or dies never reaches.  The first drop and every 256th say why: the backlog the write found, or the writer's failure. */
++static unsigned disk_cache_drops_logged;
+ static void
++disk_cache_log_drop(const struct disk_cache *cache, const char *why, size_t size)
++{
++   const unsigned n = __atomic_fetch_add(&disk_cache_drops_logged, 1, __ATOMIC_RELAXED);
++   if (n == 0 || n % 256 == 0)
++      mesa_logw("disk shader cache: dropped write #%u (%s, %zu bytes; this cache's backlog %zu of %u bytes, the process's %zu of %u bytes)", n + 1, why, size,
++                cache->backlog_bytes, (unsigned)(16u << 20), __atomic_load_n(&disk_cache_process_backlog_bytes, __ATOMIC_RELAXED),
++                (unsigned)(64u << 20));
++}
++
++
++static void
+ destroy_put_job(void *job, void *gdata, int thread_index)
+ {
+    if (job) {
+@@ -487,6 +503,7 @@
+       if (!disk_cache_write_item_to_disk_foz(dc_job)) {
+          __atomic_fetch_add(&dc_job->cache->write_drops, 1, __ATOMIC_RELAXED);
+          PROFILE_INC(failures);
++         disk_cache_log_drop(dc_job->cache, "the foz write failed", dc_job->size);
+       } else {
+          PROFILE_INC(writes);
+       }
+@@ -494,6 +511,7 @@
+       if (!disk_cache_db_write_item_to_disk(dc_job)) {
+          __atomic_fetch_add(&dc_job->cache->write_drops, 1, __ATOMIC_RELAXED);
+          PROFILE_INC(failures);
++         disk_cache_log_drop(dc_job->cache, "the database write failed", dc_job->size);
+       } else {
+          PROFILE_INC(writes);
+       }
+@@ -519,8 +537,6 @@
+ #define DISK_CACHE_QUEUED_BYTES_MAX (16u << 20)
+ /* ps5wl: all caches of this library together (one RADV instance per Venus context, two caches each). */
+ #define DISK_CACHE_PROCESS_QUEUED_BYTES_MAX (64u << 20)
+-static size_t disk_cache_process_backlog_bytes;
+-
+ static void
+ cache_release_put_bytes(struct disk_cache *cache, size_t size)
+ {
+@@ -548,6 +564,7 @@
+       mtx_unlock(&cache->backlog_lock);
+       __atomic_fetch_add(&cache->write_drops, 1, __ATOMIC_RELAXED);
+       PROFILE_INC(failures);
++      disk_cache_log_drop(cache, "the write backlog is full", size);
+       return false;
+    }
+    cache->backlog_bytes += size;

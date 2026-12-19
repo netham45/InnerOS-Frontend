@@ -2,7 +2,8 @@
 """Host test of deps/mesa/cache_id.py, RADV's shader cache id.
 
 The id changes when something that can change a compiled shader changes and not otherwise:
-  - a change to the queue, the command buffer, the PS5 winsys or the disk cache's C files (and to a winsys header no compile file includes) keeps it;
+  - a change to the queue, the command buffer, the PS5 winsys or the disk cache's C files (and to a winsys header no compile file includes, and to the memory / balloon /
+    counter headers cache_id.NEUTRAL_HEADERS names) keeps it;
   - a change to ACO, NIR, the RADV compile files, a header a compile file includes (also through a winsys header), a generator script, an XML registry,
     a .cl shader, a build file, a new source file, or the flags, changes it.
 
@@ -31,7 +32,7 @@ FILES = {
     'src/amd/compiler/aco_ir.h': '',
     'src/amd/common/ac_gpu_info.c': '#include "ac_gpu_info.h"\n',
     'src/amd/common/ac_gpu_info.h': '',
-    'src/amd/vulkan/radv_shader.c': '#include "radv_shader.h"\n#include "winsys/ps5/radv_ps5_pf.h"\n',
+    'src/amd/vulkan/radv_shader.c': '#include "radv_shader.h"\n#include "winsys/ps5/radv_ps5_pf.h"\n#include "winsys/ps5/radv_ps5_winsys.h"\n#include "winsys/ps5/radv_ps5_heap_budget.h"\n#include "winsys/ps5/radv_ps5_metrics.h"\n',
     'src/amd/vulkan/radv_shader.h': '#include "vulkan/vulkan_core.h"\n',
     'src/amd/vulkan/radv_physical_device.c': '#include "radv_shader.h"\n',
     'src/amd/vulkan/radv_queue.c': '#include "winsys/ps5/radv_ps5_suspend.h"\n#include "radv_shader.h"\n',
@@ -39,6 +40,11 @@ FILES = {
     'src/amd/vulkan/cl/radv_gs_compute.cl': 'kernel\n',
     'src/amd/vulkan/meson.build': "radv_files = ['radv_shader.c']\n",
     'src/amd/vulkan/winsys/ps5/radv_ps5_pf.h': '/* pf */\n',
+    'src/amd/vulkan/winsys/ps5/radv_ps5_platform.h': '/* memory API and the balloon */\n',
+    'src/amd/vulkan/winsys/ps5/ps5_balloon_heap.h': '/* balloon groups and runs */\n',
+    'src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h': '/* heap sizes and budgets */\n',
+    'src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h': '/* counters */\n',
+    'src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h': '#include "radv_ps5_platform.h"\n#include "ps5_balloon_heap.h"\n/* the winsys interface a compile file sees */\n',
     'src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h': '/* suspend: only the queue includes it */\n',
     'src/amd/vulkan/winsys/ps5/radv_ps5_cs.c': '#include "radv_ps5_suspend.h"\n',
     'src/amd/vulkan/winsys/ps5/radv_ps5_platform.c': '#include "radv_ps5_suspend.h"\n',
@@ -85,6 +91,12 @@ def rules():
         'command buffer': edit('src/amd/vulkan/radv_cmd_buffer.c'),
         'winsys C file': edit('src/amd/vulkan/winsys/ps5/radv_ps5_cs.c'),
         'a winsys header only the queue includes': edit('src/amd/vulkan/winsys/ps5/radv_ps5_suspend.h'),
+        # the balloon patches' headers: a compile file reaches them (through the winsys interface, the profiler hook) and no shader binary depends on them
+        'the memory API and the balloon header (platform.h)': edit('src/amd/vulkan/winsys/ps5/radv_ps5_platform.h'),
+        'the balloon heap header': edit('src/amd/vulkan/winsys/ps5/ps5_balloon_heap.h'),
+        'the heap budget header': edit('src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h'),
+        'the counters header': edit('src/amd/vulkan/winsys/ps5/radv_ps5_metrics.h'),
+        'the profiler hook header (pf.h)': edit('src/amd/vulkan/winsys/ps5/radv_ps5_pf.h'),
         'the disk cache': edit('src/util/disk_cache.c'),
         'a new winsys file': add('src/amd/vulkan/winsys/ps5/radv_ps5_new.c'),
         'a README': add('src/amd/vulkan/README.md'),
@@ -101,7 +113,7 @@ def rules():
         'a RADV compile file': edit('src/amd/vulkan/radv_shader.c'),
         'a RADV header': edit('src/amd/vulkan/radv_shader.h'),
         'the physical device (it fills the compiler inputs)': edit('src/amd/vulkan/radv_physical_device.c'),
-        'a winsys header a compile file includes': edit('src/amd/vulkan/winsys/ps5/radv_ps5_pf.h'),
+        'the winsys interface header a compile file includes': edit('src/amd/vulkan/winsys/ps5/radv_ps5_winsys.h'),
         'a .cl shader': edit('src/amd/vulkan/cl/radv_gs_compute.cl'),
         'a build file': edit('src/amd/vulkan/meson.build'),
         'the Vulkan runtime': edit('src/vulkan/runtime/vk_pipeline_cache.c'),
@@ -183,7 +195,7 @@ def real(src, build, target):
                 d = Path(path).relative_to(src).as_posix()
             except ValueError:
                 continue
-            if d.startswith(cid.ROOTS) and d.endswith(cid.SOURCE_SUFFIXES + cid.HEADER_SUFFIXES) and d not in hashed:
+            if d.startswith(cid.ROOTS) and d.endswith(cid.SOURCE_SUFFIXES + cid.HEADER_SUFFIXES) and d not in hashed and d not in cid.NEUTRAL_HEADERS:
                 missed.setdefault(d, obj)
             elif not d.startswith(cid.ROOTS) and not d.startswith(cid.OUTSIDE_OK):
                 outside.setdefault(d, obj)
@@ -197,7 +209,7 @@ def real(src, build, target):
         if d.startswith(cid.ROOTS):
             if os.path.normpath(build / line) in denied_reads and d not in missed:
                 continue  # read by the denied units only (a header of the queue)
-            if not cid.denied(d) and d not in hashed and not d.endswith(cid.IGNORED_SUFFIXES) and not any(p in '/' + d for p in cid.IGNORED_PARTS):
+            if not cid.denied(d) and d not in cid.NEUTRAL_HEADERS and d not in hashed and not d.endswith(cid.IGNORED_SUFFIXES) and not any(p in '/' + d for p in cid.IGNORED_PARTS):
                 missed.setdefault(d, 'the inputs of ' + target)
         elif not d.startswith(cid.OUTSIDE_OK):
             outside.setdefault(d, 'the inputs of ' + target)

@@ -2531,12 +2531,14 @@ static int configure_native_mesa_cache(void) {
 		reason = "app cache directory is not writable";
 		goto refuse;
 	}
+	/* The cap is 2G: the database compacts to half of it when it is reached, dropping the oldest entries, and one BL4 load compiles ~10k pipelines (RADV) next to the Zink
+	 * shaders of the same directory; at 1G a few games' worth of shaders were evicted by the next.  fe: shader-cache (fe_beacon.c) logs the size once a minute. */
 	if (setenv("MESA_SHADER_CACHE_DIR", cache, 1) ||
 			setenv("XDG_CACHE_HOME", cache, 1) ||
 			setenv("MESA_DISK_CACHE_DATABASE", "1", 1) ||
 			setenv("MESA_DISK_CACHE_MULTI_FILE", "0", 1) ||
 			setenv("MESA_DISK_CACHE_DATABASE_NUM_PARTS", "1", 1) ||
-			setenv("MESA_SHADER_CACHE_MAX_SIZE", "1G", 1) ||
+			setenv("MESA_SHADER_CACHE_MAX_SIZE", "2G", 1) ||
 			setenv("MESA_SHADER_CACHE_SHOW_STATS", PS5WL_MESA_CACHE_STATS ? "1" : "0", 1) ||
 			setenv("MESA_SHADER_CACHE_DISABLE", "0", 1)) {
 		error = errno;
@@ -2545,7 +2547,7 @@ static int configure_native_mesa_cache(void) {
 	}
 	/* A writable path does not establish a hit. Mesa reports real hits and
 	 * misses when each native disk cache is destroyed, not at startup. */
-	ps5log("native Mesa cache Zink+RADV requested path=%s private writable, database type 1 part max 1G, stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
+	ps5log("native Mesa cache Zink+RADV requested path=%s private writable, database type 1 part max 2G, stats=%s (Mesa reports hits/misses at cache destroy); actual driver cache writes/reuse not yet verified",
 			cache, PS5WL_MESA_CACHE_STATS ? "enabled" : "disabled");
 	return 0;
 
