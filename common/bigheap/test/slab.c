@@ -107,7 +107,7 @@ static void sc_basic(void)
 	}
 	ps5wl_slab_stats(&st);
 	CHECK(st.alloc_n == st.free_n);
-	CHECK(st.span_live - st.pool_spans <= 24 + 2 + 19 * 16);   /* emptied spans went back; at most the retained spare of each of the 24 small classes (the loop above) and the 48 byte class's, and of the 19 large ones (16 units each) */
+	CHECK(st.span_live - st.pool_spans <= 24 + 2 + 20 * 16);   /* emptied spans went back; at most the retained spare of each of the 24 small classes (the loop above) and the 48 byte class's, and of the 20 large ones (16 units each) */
 	CHECK(st.span_released > 0);
 }
 
@@ -122,17 +122,22 @@ static void sc_route_stats(void)
 	void *p[40];
 	for (int i = 0; i < 10; i++) p[i] = ps5wl_malloc(100);          /* the slab */
 	for (int i = 10; i < 20; i++) p[i] = ps5wl_malloc(4096);        /* a large slab class: not the SDK */
-	for (int i = 20; i < 30; i++) p[i] = ps5wl_calloc(10, 6000);    /* 60000: above the slab's top class (56 KiB), below the large-block heap's threshold: the SDK, bucket 3 */
+	for (int i = 20; i < 30; i++) p[i] = ps5wl_calloc(10, 6000);    /* 60000: the slab's top class (64 KiB), nothing between it and the large-block heap's threshold is the SDK's */
 	for (int i = 30; i < 40; i++) p[i] = ps5wl_malloc(70000);       /* the large-block heap is off here: the SDK, bucket 4 */
 	for (int i = 0; i < 40; i++) CHECK(p[i]);
 	for (int i = 0; i < 40; i++) ps5wl_free(p[i]);
-	CHECK(!ps5wl_cxx_new(60000) && ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
+	CHECK(ps5wl_cxx_new(60000) && !ps5wl_cxx_new(70000) && ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
 	ps5wl_route_stats_get(&b);
 	CHECK(b.calls[0] == a.calls[0] && b.calls[1] == a.calls[1] && b.calls[2] == a.calls[2]);
-	CHECK(b.calls[3] - a.calls[3] == 10 && b.calls[4] - a.calls[4] == 10);
-	CHECK(b.calls[5] - a.calls[5] == 20);                           /* the 20 frees of SDK blocks */
-	CHECK(b.ticks[3] > a.ticks[3] && b.max_ticks[3] > 0);
-	CHECK(b.cxx_declined[3] - a.cxx_declined[3] == 1);
+	CHECK(b.calls[3] == a.calls[3] && b.calls[4] - a.calls[4] == 10);
+	CHECK(b.calls[5] - a.calls[5] == 10);                           /* the 10 frees of SDK blocks (the 70000 ones) */
+	CHECK(b.ticks[4] > a.ticks[4] && b.max_ticks[4] > 0);
+	CHECK(b.cxx_declined[3] == a.cxx_declined[3] && b.cxx_declined[4] - a.cxx_declined[4] == 1);
+	/* who spent the time: this one thread, and two call sites (the malloc loop's and the free loop's), 20 calls in all */
+	struct ps5wl_route_who w[4];
+	CHECK(ps5wl_route_who_threads(w, 4) == 1 && w[0].key == (uintptr_t)pthread_self() && w[0].calls == 20 && w[0].ticks > 0 && w[0].max_ticks > 0);
+	const unsigned ns = ps5wl_route_who_sites(w, 4);
+	CHECK(ns == 2 && w[0].calls + w[1].calls == 20 && w[0].ticks >= w[1].ticks && ps5wl_route_who_dropped() == 0);
 }
 
 static void sc_big_cap(void)
@@ -402,7 +407,7 @@ static void sc_router(void)
 {
 	CHECK(ps5wl_slab_init(64 * MIB));
 	/* the router serves small blocks from the slab and everything else from the SDK allocator, and frees each where it came from */
-	void *s = ps5wl_malloc(100), *c = ps5wl_calloc(10, 10), *m = ps5wl_malloc(60000);
+	void *s = ps5wl_malloc(100), *c = ps5wl_calloc(10, 10), *m = ps5wl_malloc(70000);
 	CHECK(s && c && m);
 	CHECK(ps5wl_slab_usable(s) && ps5wl_slab_usable(c) && !ps5wl_slab_usable(m));
 	for (int i = 0; i < 100; i++) CHECK(((unsigned char *)c)[i] == 0);
@@ -423,7 +428,7 @@ static void sc_router(void)
 	r = ps5wl_realloc(r, 5000);   /* into a large slab class (5120) */
 	CHECK(ps5wl_slab_usable(r) == 5120);
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
-	r = ps5wl_realloc(r, 60000);   /* above the slab's top class: out to the SDK allocator */
+	r = ps5wl_realloc(r, 70000);   /* above the slab's top class: out to the SDK allocator */
 	CHECK(!ps5wl_slab_usable(r));
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
 	r = ps5wl_realloc(r, 40);   /* an SDK block that shrinks stays with the SDK allocator */

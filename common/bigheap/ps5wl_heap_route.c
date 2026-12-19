@@ -1,4 +1,4 @@
-/* The process heap: blocks of up to 56 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock, the SDK allocator's one mspace mutex was what
+/* The process heap: blocks of up to 64 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock, the SDK allocator's one mspace mutex was what
  * the Venus compile rings slept on), blocks of 64 KiB and more from the large-block heap (direct memory on the console), everything else from the SDK allocator
  * (__real_*: GNU ld --wrap of malloc & co.; the host test supplies them).  free, realloc and usable_size route by address.  The compositor's census
  * wrappers (compositor/src/backend/ps5/alloc_site.c) and, through the dynamic exports, the Mesa DSOs (deps/mesa/ps5_alloc_dso_wrap.c) call these, so a
@@ -10,6 +10,8 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
+#include <stdlib.h>
+#include <pthread.h>
 
 void *__real_malloc(size_t size);
 void *__real_calloc(size_t count, size_t size);
@@ -41,7 +43,41 @@ static inline unsigned rs_bucket(size_t size)
 	return size <= 2048 ? 0 : size <= 8192 ? 1 : size <= 32768 ? 2 : size <= 65536 ? 3 : 4;
 }
 
-static inline void rs_note(unsigned b, uint64_t t0)
+/* Who calls the SDK allocator and how long they stay in it: two small open-addressing tables, one keyed by the caller's pthread_self() (the key the census thread rows use,
+ * so the report can name the thread's role and owner) and one by the caller's return address, filled by a compare-and-swap on the key (no lock, no allocation, no
+ * thread-local storage).  A full table drops the sample (rs_who_dropped). */
+#define WHO_SLOTS 128u
+struct who_slot { _Atomic uintptr_t key; _Atomic uint64_t calls, ticks, slow_ticks, max_ticks; };
+static struct who_slot who_thread[WHO_SLOTS], who_site[WHO_SLOTS];
+static _Atomic uint64_t rs_who_dropped;
+
+static inline uintptr_t who_tid(void) { return (uintptr_t)pthread_self(); }
+
+static void who_note(struct who_slot *table, uintptr_t key, uint64_t d)
+{
+	if (!key)
+		return;
+	uint64_t h = (uint64_t)key * UINT64_C(0x9E3779B97F4A7C15);
+	for (unsigned probe = 0; probe < WHO_SLOTS; probe++) {
+		struct who_slot *s = &table[((unsigned)(h >> 40) + probe) & (WHO_SLOTS - 1u)];
+		uintptr_t have = atomic_load_explicit(&s->key, memory_order_relaxed);
+		if (!have && atomic_compare_exchange_strong_explicit(&s->key, &have, key, memory_order_relaxed, memory_order_relaxed))
+			have = key;
+		if (have == key) {
+			atomic_fetch_add_explicit(&s->calls, 1, memory_order_relaxed);
+			atomic_fetch_add_explicit(&s->ticks, d, memory_order_relaxed);
+			if (d > PS5WL_ROUTE_SLOW_TICKS)
+				atomic_fetch_add_explicit(&s->slow_ticks, d, memory_order_relaxed);
+			uint64_t m = atomic_load_explicit(&s->max_ticks, memory_order_relaxed);
+			while (d > m && !atomic_compare_exchange_weak_explicit(&s->max_ticks, &m, d, memory_order_relaxed, memory_order_relaxed))
+				;
+			return;
+		}
+	}
+	atomic_fetch_add_explicit(&rs_who_dropped, 1, memory_order_relaxed);
+}
+
+static inline void rs_note(unsigned b, uint64_t t0, uintptr_t site)
 {
 	const uint64_t d = rs_now() - t0;
 	atomic_fetch_add_explicit(&rs_calls[b], 1, memory_order_relaxed);
@@ -53,7 +89,36 @@ static inline void rs_note(unsigned b, uint64_t t0)
 	uint64_t m = atomic_load_explicit(&rs_max[b], memory_order_relaxed);
 	while (d > m && !atomic_compare_exchange_weak_explicit(&rs_max[b], &m, d, memory_order_relaxed, memory_order_relaxed))
 		;
+	who_note(who_thread, who_tid(), d);
+	who_note(who_site, site, d);
 }
+
+static int who_cmp(const void *a, const void *b)
+{
+	const struct ps5wl_route_who *x = a, *y = b;
+	return x->ticks < y->ticks ? 1 : x->ticks > y->ticks ? -1 : 0;
+}
+
+static unsigned who_top(struct who_slot *table, struct ps5wl_route_who *out, unsigned n)
+{
+	struct ps5wl_route_who all[WHO_SLOTS];
+	unsigned have = 0;
+	for (unsigned i = 0; i < WHO_SLOTS; i++) {
+		const uintptr_t key = atomic_load_explicit(&table[i].key, memory_order_relaxed);
+		if (!key)
+			continue;
+		all[have++] = (struct ps5wl_route_who){ key, atomic_load(&table[i].calls), atomic_load(&table[i].ticks), atomic_load(&table[i].slow_ticks), atomic_load(&table[i].max_ticks) };
+	}
+	qsort(all, have, sizeof(all[0]), who_cmp);
+	if (have > n)
+		have = n;
+	memcpy(out, all, have * sizeof(all[0]));
+	return have;
+}
+
+unsigned ps5wl_route_who_threads(struct ps5wl_route_who *out, unsigned n) { return who_top(who_thread, out, n); }
+unsigned ps5wl_route_who_sites(struct ps5wl_route_who *out, unsigned n) { return who_top(who_site, out, n); }
+uint64_t ps5wl_route_who_dropped(void) { return atomic_load(&rs_who_dropped); }
 
 void ps5wl_route_stats_get(struct ps5wl_route_stats *out)
 {
@@ -68,7 +133,7 @@ void ps5wl_route_stats_get(struct ps5wl_route_stats *out)
 }
 
 /* The SDK allocator call for a request of `size`, timed. */
-#define SDK_TIMED(bucket, call) ({ const uint64_t t0_ = rs_now(); __typeof__(call) r_ = (call); rs_note((bucket), t0_); r_; })
+#define SDK_TIMED(bucket, call) ({ const uint64_t t0_ = rs_now(); __typeof__(call) r_ = (call); rs_note((bucket), t0_, (uintptr_t)__builtin_return_address(0)); r_; })
 
 PS5WL_HEAP_ROUTE_EXPORT size_t ps5wl_malloc_usable_size(void *ptr)
 {
@@ -108,7 +173,7 @@ PS5WL_HEAP_ROUTE_EXPORT void ps5wl_free(void *ptr)
 	{
 		const uint64_t t0 = rs_now();
 		__real_free(ptr);
-		rs_note(5, t0);
+		rs_note(5, t0, (uintptr_t)__builtin_return_address(0));
 	}
 }
 
@@ -198,13 +263,16 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
 }
 
 /* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c).  The SDK's operator new and delete live in libSceLibcInternal next to malloc and
- * serve the same mspace behind the same mutex: ACO's containers and every other `new` in the DSOs slept on it too.  ps5wl_cxx_new serves a block of up to 2 KiB from
- * the slab and returns NULL for anything else (the caller then asks the SDK's operator new, which also keeps its failure semantics: new_handler, bad_alloc);
+ * serve the same mspace behind the same mutex: ACO's containers and every other `new` in the DSOs slept on it too.  ps5wl_cxx_new serves a block of up to 64 KiB
+ * from the slab and a larger one from the large-block heap, and returns NULL for anything else (the caller then asks the SDK's operator new, which also keeps its
+ * failure semantics: new_handler, bad_alloc);
  * ps5wl_free_owned frees a block of the slab or of the large-block heap and returns false for any other pointer (the caller then asks the SDK's operator delete,
  * which is what a block of the SDK's operator new needs). */
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_cxx_new(size_t size)
 {
 	void *ptr = ps5wl_slab_alloc(size);
+	if (!ptr)
+		ptr = ps5wl_bigheap_alloc(size, 0);
 	if (!ptr)
 		atomic_fetch_add_explicit(&rs_cxx[rs_bucket(size)], 1, memory_order_relaxed);
 	return ptr;

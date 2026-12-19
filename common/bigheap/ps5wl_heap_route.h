@@ -16,7 +16,7 @@ int ps5wl_posix_memalign(void **out, size_t alignment, size_t size);
 void *ps5wl_aligned_alloc(size_t alignment, size_t size);
 void *ps5wl_memalign(size_t alignment, size_t size);
 size_t ps5wl_malloc_usable_size(void *ptr);
-void *ps5wl_cxx_new(size_t size);        /* the slab's block of up to 2 KiB, NULL when it does not serve the request */
+void *ps5wl_cxx_new(size_t size);        /* the slab's block of up to 64 KiB or the large-block heap's, NULL when neither serves the request */
 bool ps5wl_free_owned(void *ptr);        /* frees a slab or large-block heap block; false (nothing done) for any other pointer */
 
 /* What reached the SDK allocator (its one mspace mutex) and how long the calls took, by request size: bucket 0 up to 2 KiB (the slab declined: cap or SDK refusal), 1 up to 8 KiB,
@@ -30,4 +30,11 @@ struct ps5wl_route_stats {
 };
 void ps5wl_route_stats_get(struct ps5wl_route_stats *out);
 
+/* Who spends the time in the SDK allocator: the callers that went to it, the most ticks first, by pthread_self() and by the return address into the code that called the router
+ * (a module+offset the census prints).  ticks include the wait for the mutex, slow_ticks only the calls over PS5WL_ROUTE_SLOW_TICKS.  A caller whose calls are few and whose
+ * max_ticks is large is a thread that kept the mutex while it did something slow (a VM call); many calls with small ticks each are the queue behind it. */
+struct ps5wl_route_who { uintptr_t key; uint64_t calls, ticks, slow_ticks, max_ticks; };
+unsigned ps5wl_route_who_threads(struct ps5wl_route_who *out, unsigned n);
+unsigned ps5wl_route_who_sites(struct ps5wl_route_who *out, unsigned n);
+uint64_t ps5wl_route_who_dropped(void);
 #endif

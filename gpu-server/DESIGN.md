@@ -2375,6 +2375,25 @@ full spans never re-listed, usable size off by one, calloc not zeroing a recycle
 floor on the contention, not a prediction); the SDK allocator is called 8,000 times of 2.4 million operations.  Console untested: the gain is to be read from the next sampled run
 (compile-ring `libkernel_sys+0xc761` share, csw/s, in-batch fraction, `heap-slab:` line; before-figures above).
 
+### The menu phase: one thread compiling, 65% of its samples on the SDK mutex (2026-12-19)
+
+BL4 session of the 86-minute log (menu 4890-5130 s, 240 s; the earlier session's menu is 450 s): the main Venus ring (128 KiB) is 98% in-batch and 87% CPU while the 15 compile rings are
+8% in-batch and 2% CPU; the ring's 20,328 PC samples are op 66 (`vkCreateComputePipelines`), 65% in the SDK allocator's mutex wait (`libkernel_sys+0xc761`) and 20% in the stage pool's condition wait.  So the
+holder is not another compile ring.  What the log can say (that build, `heap-slab` cap 64 MiB, no pool): between 4913 s and 5096 s the layer made 42.8M allocations and **164,167 new spans and as many releases
+(900 a second)**; every one is an SDK `memalign` and `free` (a VM call and page-ins inside the mutex), made by whichever thread's shard filled or emptied: the ring thread and its stage helpers, the only busy
+threads.  `f015071` (the span pool) removes that; on the kvmhost model the same compile dropped from 10,838 new spans to 300.
+
+What else still reached the SDK mutex on the compile path, found with the host harness (`/root/sizetrace/ph`, glibc as the SDK, 20 pipelines of the benchmark's SPIR-V): 1,925 allocations of 56-64 KiB and
+their frees (the slab stopped at 56 KiB, the large-block heap starts at 64 KiB; the SDK served the gap, and a first touch or a trim of a block that size is a VM call inside the lock), and a `new` above the
+slab's classes (`ps5wl_cxx_new` did not try the large-block heap).  Both are closed: the slab has a 20th class (64 KiB, 3 to a 256 KiB span, requests up to 65,535 bytes) and `ps5wl_cxx_new` falls
+through to the large-block heap; the harness now reports 0 SDK calls and 0 SDK frees for the same run.  Not routed, by measurement: libc entry points that allocate inside libc (the SDK's own
+internals cannot be wrapped from here): per 20 pipelines `strdup` 60 (start-up), `fopen` 8, `realpath` 4, `qsort` (no allocation in FreeBSD's) -- nothing per compile worth a wrapper; aligned requests above 16 bytes
+under 64 KiB: 0 in the run.  LLVM is off in the PS5 Mesa build (`-Dllvm=disabled`), so there is no LLVM allocator to route.
+
+To read the holder from the next log instead of inferring it: `heap-sdk-thread:` and `heap-sdk-site:` lines (six each, every 15 s) name the pthread (owner = Venus context, role = pf thread role of the census row)
+and the call site (module+offset) that spent the most ticks in the SDK allocator, with calls, ticks, ticks over 100 us and the longest call (`ps5wl_route_who_*`).  A thread with few calls and a huge max
+is the holder (a VM call under vmwait); many calls with small ticks each are the queue behind it.
+
 ### Audit: can a slab block reach an SDK or system routine that frees or reallocs it? (2026-12-18)
 
 Which code allocates through the router: everything statically linked into the compositor (wlroots, libwayland, pixman, xkbcommon, libdrm, libffi, libepoxy, epoll-shim, PulseAudio with speexdsp and libsndfile,

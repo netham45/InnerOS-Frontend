@@ -217,6 +217,40 @@ void ps5wl_alloc_site_report(void) {
 		len += snprintf(line + len, sizeof(line) - (size_t)len, " %s=%llu/%llu/%llu/%llu/%llu/%llu", names[i], (unsigned long long)r.calls[i], (unsigned long long)(r.ticks[i] >> 10),
 		                (unsigned long long)r.slow[i], (unsigned long long)(r.slow_ticks[i] >> 10), (unsigned long long)(r.max_ticks[i] >> 10), (unsigned long long)r.cxx_declined[i]);
 	emit(NULL, line);
+	/* Who is in the SDK allocator: the threads and the call sites that spend the most ticks there (waiting for the mutex included), six of each.  A thread with few calls and a
+	 * large max is one that held the mutex through something slow; the census row of the same pthread says which role and Venus context it is. */
+	{
+		struct ps5wl_route_who who[6];
+		static struct ps5wl_census_thread_row rows[256];
+		const unsigned nrows = ps5wl_census_threads(rows, 256);
+		unsigned n = ps5wl_route_who_threads(who, 6);
+		for (unsigned i = 0; i < n; i++) {
+			unsigned owner = 0, role = 0;
+			for (unsigned k = 0; k < nrows; k++)
+				if ((rows[k].key & ~(uintptr_t)1) == who[i].key && !rows[k].dead) {
+					owner = rows[k].owner;
+					role = rows[k].role;
+					break;
+				}
+			snprintf(line, sizeof(line), "heap-sdk-thread: pthread=0x%llx owner=%u role=%u calls=%llu ticks_k=%llu slow_k=%llu max_k=%llu",
+			         (unsigned long long)who[i].key, owner, role, (unsigned long long)who[i].calls, (unsigned long long)(who[i].ticks >> 10),
+			         (unsigned long long)(who[i].slow_ticks >> 10), (unsigned long long)(who[i].max_ticks >> 10));
+			emit(NULL, line);
+		}
+		n = ps5wl_route_who_sites(who, 6);
+		for (unsigned i = 0; i < n; i++) {
+			const char *mod = NULL;
+			uintptr_t off = 0;
+			if (!ps5wl_census_pc_module(who[i].key, &mod, &off) || !mod) {
+				mod = "?";
+				off = who[i].key;
+			}
+			snprintf(line, sizeof(line), "heap-sdk-site: %.48s+0x%llx calls=%llu ticks_k=%llu slow_k=%llu max_k=%llu dropped=%llu", mod, (unsigned long long)off,
+			         (unsigned long long)who[i].calls, (unsigned long long)(who[i].ticks >> 10), (unsigned long long)(who[i].slow_ticks >> 10),
+			         (unsigned long long)(who[i].max_ticks >> 10), (unsigned long long)ps5wl_route_who_dropped());
+			emit(NULL, line);
+		}
+	}
 	/* Write-after-free evidence: the first stamp found changed when a freed block was handed out again (the address, the value found, the free call that
 	 * released the block as module+offset), and frees of a block already freed.  A stale pointer into a freed block is the only thing that changes one. */
 	char site[96] = "-";

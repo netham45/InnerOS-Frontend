@@ -43,8 +43,8 @@ static void sc_forms(void)
 	char *top = new char[50000];
 	CHECK(slab_owned(top));                                      /* up to 56 KiB */
 	delete[] top;
-	char *big = new char[60000];
-	CHECK(!slab_owned(big));                                     /* above the top class: the SDK's operator new */
+	char *big = new char[70000];
+	CHECK(!slab_owned(big));                                     /* above the top class (the large-block heap is off here): the SDK's operator new */
 	delete[] big;
 	int *nt = new (std::nothrow) int[10];
 	CHECK(nt && slab_owned(nt));

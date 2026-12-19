@@ -13,7 +13,7 @@ void __real_free(void *ptr);
 #define NSHARD 32u
 #define SHARD_BITS 5u
 #define NSMALL 24u                    /* 16 B .. 2 KiB, 16 KiB spans */
-#define NLARGE 19u                    /* 2.5 KiB .. 56 KiB, 256 KiB spans (the size histogram of ACO / NIR / RADV compiles: 98% of the allocations are up to 2 KiB, 1.9% up to 64 KiB) */
+#define NLARGE 20u                    /* 2.5 KiB .. 64 KiB (65535), 256 KiB spans (the size histogram of ACO / NIR / RADV compiles: 98% of the allocations are up to 2 KiB, 1.9% up to 64 KiB) */
 #define NCLASS (NSMALL + NLARGE)
 #define LARGE_ORDER 4u                /* a large span is 16 pages of 16 KiB = 256 KiB, aligned to its size */
 #define LARGE_SHARDS 4u               /* large classes spread over 4 shards, not 32: an idle partly filled 256 KiB span per shard per class is the memory cost */
@@ -47,7 +47,7 @@ static const uint32_t class_size[NCLASS] = {
 	640, 768, 896, 1024, 1280, 1536, 1792, 2048,
 	2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
 	10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768,
-	40960, 49152, 57344,
+	40960, 49152, 57344, 65536,
 };
 _Static_assert(sizeof(class_size) / sizeof(class_size[0]) == NCLASS, "class table");
 

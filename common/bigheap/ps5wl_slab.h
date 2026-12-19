@@ -25,7 +25,7 @@
 #include <stdint.h>
 
 #define PS5WL_SLAB_SPAN ((size_t)16384)
-#define PS5WL_SLAB_MAX ((size_t)57344)
+#define PS5WL_SLAB_MAX ((size_t)65535)   /* just under the large-block heap's 64 KiB minimum: nothing is left between the two for the SDK allocator */
 #define PS5WL_SLAB_ALIGN ((size_t)16)   /* every block is 16 byte aligned: what the SDK allocator promises */
 /* The span registry has 2^PS5WL_SLAB_REG_BITS slots and is filled to half at most: 32768 spans = 512 MiB at 16 KiB (a 64 MiB registry of 16384 slots capped the layer at
  * 128 MiB, and its default cap of 64 MiB was full two minutes into a game load). */
