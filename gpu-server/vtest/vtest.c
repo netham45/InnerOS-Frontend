@@ -45,6 +45,7 @@ static void ps5log(const char *fmt, ...)
 #include "unix_listener.h"
 #include "vtest_protocol.h"
 #include "gpud_fair_lock.h"
+#include "gpud_renderer_wait.h"
 #include "gpud_dispatch_trace.h"
 #include "gpud_submit_diag.h"
 #ifdef PS5WL_GPU_TIMELINE
@@ -2501,21 +2502,6 @@ void gpud_thread_register_entry(const char *name, void *entry) { (void)name; (vo
 void gpud_thread_register(const char *name) { (void)name; }
 void gpud_thread_unregister(void) {}
 #endif
-#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
-/* RADV (Mesa 0136, radv_ps5_balloon_alloc) asks whether the calling thread holds one of the process-wide renderer locks before it waits for the guest's balloon: a thread
- * that does makes every other client of the renderer wait with it (the 2026-12-19 BL4 guest shutdown: one GL texture after another, 607 ms of balloon wait each, held
- * virgl_lock for 13 s while the guest's control queue filled and its ioctls hung).  Exported to the Mesa DSOs (compositor/meson.build). */
-__attribute__((visibility("default"))) int ps5wl_gpud_thread_holds_renderer_lock(void)
-{
-    pthread_t owner;
-    uint64_t since;
-    unsigned waiting;
-    const char *what;
-    if (gpud_fair_owner(&virgl_lock, &owner, &since, &waiting) && pthread_equal(owner, pthread_self())) return 1;
-    if (gpud_core_lock_owner(&owner, &since, &what) && pthread_equal(owner, pthread_self())) return 1;
-    return 0;
-}
-#endif
 /* Fixed slots live for the server's lifetime. The watcher never locks a
  * client registry, a client mutex or vrend: a renderer stall stays visible. */
 static void gpud_watch_workers(void)
@@ -3410,6 +3396,30 @@ static void virgl_blocking_reacquire(void *cookie)
     virgl_lock_held++;
 #endif
 }
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+/* RADV's wait for the guest's balloon (Mesa 0136, radv_ps5_balloon_wait_for) lets go of the renderer lock for its length (gpud_renderer_wait.h): a client that waits for
+ * memory does not hold every other client, and the guest's control queue behind them, for the 13 s of the 2026-12-19 BL4 guest shutdown.  vrend decides whether this thread
+ * is at a point where that is safe (virgl_renderer_wait_begin), the release hook whether this path allows it.  Exported to the Mesa DSOs (compositor/meson.build). */
+static struct gpud_renderer_wait_stats renderer_wait_stats;
+static bool renderer_wait_vrend_begin(void) { return virgl_renderer_wait_begin(); }
+static void renderer_wait_vrend_end(void) { virgl_renderer_wait_end(); }
+static _Thread_local char renderer_wait_token;
+__attribute__((visibility("default"))) void *ps5wl_gpud_renderer_wait_begin(void)
+{
+    if (!gpud_renderer_wait_begin(&virgl_lock, renderer_wait_vrend_begin, &renderer_wait_stats)) {
+        const unsigned refused = atomic_load_explicit(&renderer_wait_stats.refused, memory_order_relaxed);
+        if (refused && (refused & (refused - 1)) == 0)   /* the 1st, 2nd, 4th, 8th ... refusal */
+            ps5log("gpud renderer-wait: lock kept for a balloon wait (refused=%u released=%u unheld=%u): vrend or the embedder did not allow a release here", refused,
+                   atomic_load_explicit(&renderer_wait_stats.released, memory_order_relaxed), atomic_load_explicit(&renderer_wait_stats.unheld, memory_order_relaxed));
+        return NULL;
+    }
+    return &renderer_wait_token;
+}
+__attribute__((visibility("default"))) void ps5wl_gpud_renderer_wait_end(void *token)
+{
+    if (token) gpud_renderer_wait_end(renderer_wait_vrend_end);
+}
+#endif
 /* Track work even in a stream without guest sync points. The lifetime path
  * must observe a real native fence, not just the absence of guest waits. */
 static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int ndw)
