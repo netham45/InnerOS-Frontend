@@ -7,6 +7,7 @@
 #include "ps5wl_bigheap.h"
 #include "ps5wl_slab.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -20,6 +21,54 @@ void *__real_memalign(size_t alignment, size_t size);
 size_t __real_malloc_usable_size(void *ptr);
 
 static inline bool pow2(size_t v) { return v && !(v & (v - 1)); }
+
+/* Time spent in the SDK allocator, by request size (see ps5wl_heap_route.h).  The calls are serialised by the SDK's mutex, so a few relaxed atomics beside them cost nothing
+ * the lock does not already; the ticks include the wait for it. */
+static _Atomic uint64_t rs_calls[PS5WL_ROUTE_BUCKETS], rs_ticks[PS5WL_ROUTE_BUCKETS], rs_slow[PS5WL_ROUTE_BUCKETS], rs_slow_ticks[PS5WL_ROUTE_BUCKETS], rs_max[PS5WL_ROUTE_BUCKETS],
+	rs_cxx[PS5WL_ROUTE_BUCKETS];
+
+static inline uint64_t rs_now(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+	return __builtin_ia32_rdtsc();
+#else
+	return 0;
+#endif
+}
+
+static inline unsigned rs_bucket(size_t size)
+{
+	return size <= 2048 ? 0 : size <= 8192 ? 1 : size <= 32768 ? 2 : size <= 65536 ? 3 : 4;
+}
+
+static inline void rs_note(unsigned b, uint64_t t0)
+{
+	const uint64_t d = rs_now() - t0;
+	atomic_fetch_add_explicit(&rs_calls[b], 1, memory_order_relaxed);
+	atomic_fetch_add_explicit(&rs_ticks[b], d, memory_order_relaxed);
+	if (d > PS5WL_ROUTE_SLOW_TICKS) {
+		atomic_fetch_add_explicit(&rs_slow[b], 1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&rs_slow_ticks[b], d, memory_order_relaxed);
+	}
+	uint64_t m = atomic_load_explicit(&rs_max[b], memory_order_relaxed);
+	while (d > m && !atomic_compare_exchange_weak_explicit(&rs_max[b], &m, d, memory_order_relaxed, memory_order_relaxed))
+		;
+}
+
+void ps5wl_route_stats_get(struct ps5wl_route_stats *out)
+{
+	for (unsigned i = 0; i < PS5WL_ROUTE_BUCKETS; i++) {
+		out->calls[i] = atomic_load(&rs_calls[i]);
+		out->ticks[i] = atomic_load(&rs_ticks[i]);
+		out->slow[i] = atomic_load(&rs_slow[i]);
+		out->slow_ticks[i] = atomic_load(&rs_slow_ticks[i]);
+		out->max_ticks[i] = atomic_load(&rs_max[i]);
+		out->cxx_declined[i] = atomic_load(&rs_cxx[i]);
+	}
+}
+
+/* The SDK allocator call for a request of `size`, timed. */
+#define SDK_TIMED(bucket, call) ({ const uint64_t t0_ = rs_now(); __typeof__(call) r_ = (call); rs_note((bucket), t0_); r_; })
 
 PS5WL_HEAP_ROUTE_EXPORT size_t ps5wl_malloc_usable_size(void *ptr)
 {
@@ -36,7 +85,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_malloc(size_t size)
 	void *ptr = ps5wl_slab_alloc(size);
 	if (!ptr)
 		ptr = ps5wl_bigheap_alloc(size, 0);
-	return ptr ? ptr : __real_malloc(size);
+	return ptr ? ptr : SDK_TIMED(rs_bucket(size), __real_malloc(size));
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_calloc(size_t count, size_t size)
@@ -49,14 +98,18 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_calloc(size_t count, size_t size)
 		if (ptr)
 			return memset(ptr, 0, bytes);   /* a recycled block is dirty, and fresh direct memory is not promised zero */
 	}
-	return __real_calloc(count, size);
+	return SDK_TIMED(rs_bucket(count * size), __real_calloc(count, size));
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void ps5wl_free(void *ptr)
 {
 	if (!ptr || ps5wl_slab_free(ptr) || ps5wl_bigheap_free_site(ptr, (uintptr_t)__builtin_return_address(0)))
 		return;
-	__real_free(ptr);
+	{
+		const uint64_t t0 = rs_now();
+		__real_free(ptr);
+		rs_note(5, t0);
+	}
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
@@ -104,7 +157,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
 			}
 		}
 	}
-	return __real_realloc(old, size);
+	return SDK_TIMED(rs_bucket(size), __real_realloc(old, size));
 }
 
 PS5WL_HEAP_ROUTE_EXPORT int ps5wl_posix_memalign(void **out, size_t alignment, size_t size)
@@ -123,7 +176,7 @@ PS5WL_HEAP_ROUTE_EXPORT int ps5wl_posix_memalign(void **out, size_t alignment, s
 			return 0;
 		}
 	}
-	return __real_posix_memalign(out, alignment, size);
+	return SDK_TIMED(rs_bucket(size), __real_posix_memalign(out, alignment, size));
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_aligned_alloc(size_t alignment, size_t size)
@@ -132,7 +185,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_aligned_alloc(size_t alignment, size_t size)
 	if (ptr)
 		return ptr;
 	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
-	return ptr ? ptr : __real_aligned_alloc(alignment, size);
+	return ptr ? ptr : SDK_TIMED(rs_bucket(size), __real_aligned_alloc(alignment, size));
 }
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
@@ -141,7 +194,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
 	if (ptr)
 		return ptr;
 	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
-	return ptr ? ptr : __real_memalign(alignment, size);
+	return ptr ? ptr : SDK_TIMED(rs_bucket(size), __real_memalign(alignment, size));
 }
 
 /* For the Mesa DSOs' C++ operator new / delete (deps/mesa/ps5_alloc_dso_wrap.c).  The SDK's operator new and delete live in libSceLibcInternal next to malloc and
@@ -151,7 +204,10 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
  * which is what a block of the SDK's operator new needs). */
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_cxx_new(size_t size)
 {
-	return ps5wl_slab_alloc(size);
+	void *ptr = ps5wl_slab_alloc(size);
+	if (!ptr)
+		atomic_fetch_add_explicit(&rs_cxx[rs_bucket(size)], 1, memory_order_relaxed);
+	return ptr;
 }
 
 PS5WL_HEAP_ROUTE_EXPORT bool ps5wl_free_owned(void *ptr)

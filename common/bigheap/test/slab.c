@@ -113,6 +113,28 @@ static void sc_basic(void)
 
 /* The production cap (384 MiB = 24576 spans): the registry takes every span, none is refused, and the layer serves until the cap.  (The 64 MiB default was full
  * two minutes into a BL4 load and every later small block went back to the SDK allocator's one mutex.) */
+/* The router counts what reaches the SDK allocator by size, with its time, and what the operator new path declined. */
+static void sc_route_stats(void)
+{
+	CHECK(ps5wl_slab_init(1ull << 20));
+	struct ps5wl_route_stats a, b;
+	ps5wl_route_stats_get(&a);
+	void *p[40];
+	for (int i = 0; i < 10; i++) p[i] = ps5wl_malloc(100);          /* the slab */
+	for (int i = 10; i < 20; i++) p[i] = ps5wl_malloc(4096);        /* above the slab: the SDK, bucket 1 */
+	for (int i = 20; i < 30; i++) p[i] = ps5wl_calloc(10, 2500);    /* 25000: bucket 2 */
+	for (int i = 30; i < 40; i++) p[i] = ps5wl_malloc(50000);       /* below the large-block heap's threshold: bucket 3 */
+	for (int i = 0; i < 40; i++) CHECK(p[i]);
+	for (int i = 0; i < 40; i++) ps5wl_free(p[i]);
+	CHECK(!ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
+	ps5wl_route_stats_get(&b);
+	CHECK(b.calls[0] == a.calls[0]);
+	CHECK(b.calls[1] - a.calls[1] == 10 && b.calls[2] - a.calls[2] == 10 && b.calls[3] - a.calls[3] == 10);
+	CHECK(b.calls[5] - a.calls[5] == 30);                           /* the 30 frees of SDK blocks */
+	CHECK(b.ticks[1] > a.ticks[1] && b.max_ticks[1] > 0);
+	CHECK(b.cxx_declined[1] - a.cxx_declined[1] == 1);
+}
+
 static void sc_big_cap(void)
 {
 	const unsigned long spans = 24576;
@@ -479,6 +501,7 @@ int main(void)
 	bad += run(sc_basic, "basic");
 	bad += run(sc_cap, "cap");
 	bad += run(sc_big_cap, "big-cap");
+	bad += run(sc_route_stats, "route-stats");
 	bad += run(sc_storm, "storm");
 	bad += run(sc_registry, "registry");
 	bad += run(sc_registry_raw, "registry-raw");

@@ -188,7 +188,7 @@ void ps5wl_alloc_site_report(void) {
 	ps5wl_heap_account_text(emit, NULL, 3);   /* the diagnostics worker may wait: include Sony libc's in-use total */
 	struct ps5wl_bigheap_stats b;
 	ps5wl_bigheap_stats(&b);
-	char line[512];
+	char line[768];
 	snprintf(line, sizeof(line),
 		"heap-big: chunks=%llu peak_chunks=%llu mapped=%llu live=%llu live_peak=%llu allocs=%llu frees=%llu maps=%llu unmaps=%llu map_failed=%llu "
 		"fb_cap=%llu fb_headroom=%llu fb_busy=%llu fb_full=%llu cap=%llu reserve=%llu",
@@ -206,6 +206,15 @@ void ps5wl_alloc_site_report(void) {
 		(unsigned long long)s.span_peak, (unsigned long long)(s.span_live * (PS5WL_SLAB_SPAN >> 10)), (unsigned long long)s.span_new,
 		(unsigned long long)s.span_released, (unsigned long long)(s.max_bytes >> 20), (unsigned long long)s.fallback_cap,
 		(unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full, (unsigned long long)s.double_frees);
+	emit(NULL, line);
+	/* What still reaches the SDK allocator's one mutex, and the TSC ticks inside it (the wait for the mutex included): the cost the Venus compile rings pay per size class. */
+	struct ps5wl_route_stats r;
+	ps5wl_route_stats_get(&r);
+	static const char *const names[PS5WL_ROUTE_BUCKETS] = {"le2k", "le8k", "le32k", "le64k", "gt64k", "free"};
+	int len = snprintf(line, sizeof(line), "heap-sdk:");
+	for (unsigned i = 0; i < PS5WL_ROUTE_BUCKETS && len > 0 && (size_t)len < sizeof(line); i++)
+		len += snprintf(line + len, sizeof(line) - (size_t)len, " %s=%llu/%llu/%llu/%llu/%llu/%llu", names[i], (unsigned long long)r.calls[i], (unsigned long long)(r.ticks[i] >> 10),
+		                (unsigned long long)r.slow[i], (unsigned long long)(r.slow_ticks[i] >> 10), (unsigned long long)(r.max_ticks[i] >> 10), (unsigned long long)r.cxx_declined[i]);
 	emit(NULL, line);
 	/* Write-after-free evidence: the first stamp found changed when a freed block was handed out again (the address, the value found, the free call that
 	 * released the block as module+offset), and frees of a block already freed.  A stale pointer into a freed block is the only thing that changes one. */
