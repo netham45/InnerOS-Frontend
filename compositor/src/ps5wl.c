@@ -164,6 +164,10 @@ struct tinywl_server {
 	uint64_t renderer_recover_since_ms;  /* when this loss was seen */
 	uint64_t renderer_recoveries[3];     /* times of the last recoveries (budget: RENDERER_RECOVER_MAX per window) */
 	unsigned renderer_recovered;         /* losses survived since start */
+	/* An unrecoverable GPU loss (server_gpu_dead): the guest is shut down through its own power button, not killed. */
+	bool gpu_dead;
+	unsigned gpu_dead_stage;
+	struct wl_event_source *gpu_dead_timer;
 	struct wlr_scene *scene;
 	struct wlr_scene_output_layout *scene_layout;
 #ifdef PS5WL_PS5
@@ -1737,13 +1741,16 @@ static void server_render_done(void *data, uint32_t commit_seq) {
  * the scene's own buffers (the guest's scanout images, the cursor) are imported again by the new renderer when it draws them. The guest is not touched: its GPU contexts that were
  * lost have their own error (gpud), the session stays.
  * Runs from a timer, never inside the render pass that reported the loss. At most RENDERER_RECOVER_MAX losses per RENDERER_RECOVER_WINDOW_MS: a device that is lost again at once
- * takes the old way out.
+ * is an unrecoverable loss (server_gpu_dead).
  * Console: the process's RADV queue is shared by every device in it and its loss is for good (ps5wl_radv_gpu_retire_state() == -1): a new device would be lost on its first submit,
- * so then nothing is attempted and the failed frame ends the process as before. The old renderer is never destroyed (its imports of VideoOut buffers and guest memory may still be
+ * so then nothing is attempted and the guest is shut down (server_gpu_dead). The old renderer is never destroyed (its imports of VideoOut buffers and guest memory may still be
  * read by the lost device's work); the textures that refer to it are detached through its destroy signal. */
 #define RENDERER_RECOVER_MAX 3
 #define RENDERER_RECOVER_WINDOW_MS 60000
 #define RENDERER_RECOVER_SETTLE_MS 4000
+/* After an unrecoverable loss: the guest gets its own power-button policy for this long, then Force off (HALT) for this long, then the process ends as it always did. */
+#define GPU_DEAD_SHUTDOWN_MS 30000
+#define GPU_DEAD_FORCE_MS 30000
 
 static uint64_t server_now_ms(void) {
 	struct timespec t;
@@ -1751,8 +1758,9 @@ static uint64_t server_now_ms(void) {
 	return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
 
+/* Whether the process's GPU queue is lost for good. Console: the RADV winsys says so (ps5wl_radv_gpu_retire_state() == -1). Host: only the tests' switch. */
+static bool server_gpu_queue_lost(void) {
 #ifdef PS5WL_PS5
-static bool ps5_gpu_queue_lost(void) {
 	static int (*state)(void);
 	static bool looked;
 	if (!looked) {
@@ -1760,34 +1768,69 @@ static bool ps5_gpu_queue_lost(void) {
 		looked = true;
 	}
 	return state != NULL && state() < 0;
-}
+#else
+	return getenv("PS5WL_TEST_QUEUE_LOST") != NULL;
 #endif
+}
 
-static void server_renderer_unrecoverable(struct tinywl_server *server, const char *why) {
+static int server_gpu_dead_tick(void *data) {
+	struct tinywl_server *server = data;
+	if (server->gpu_dead_stage == 0) {
+		server->gpu_dead_stage = 1;
 #ifdef PS5WL_PS5
-	/* As the failed frame always did: a failed host-memory submit may still be in flight, so neither imports nor direct mappings are released here. */
-	static const char failed[] = "STOP Vulkan renderer recovery failed; preserving GPU mappings\n";
-	(void)server;
-	ps5log("renderer recovery: %s", why);
+		ps5log("GPU lost: the guest did not shut down in %d s; Force off", GPU_DEAD_SHUTDOWN_MS / 1000);
+#else
+		wlr_log(WLR_ERROR, "GPU lost: the guest did not shut down in %d s; Force off", GPU_DEAD_SHUTDOWN_MS / 1000);
+#endif
+		server_quit(server, true);
+		wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_FORCE_MS);
+		return 0;
+	}
+#ifdef PS5WL_PS5
+	/* Last resort, what the failed frame always did: a failed host-memory submit may still be in flight, so neither imports nor direct mappings are released here. */
+	static const char failed[] = "STOP GPU lost and the guest did not stop; preserving GPU mappings\n";
+	ps5log("GPU lost: the guest did not stop after Force off; ending the process");
 	ps5log_emergency_write(failed, sizeof(failed) - 1);
 	ps5log_flush_wait(250);
 	ps5_process_exit(2);
 #else
-	wlr_log(WLR_ERROR, "renderer recovery: %s; stopping", why);
+	wlr_log(WLR_ERROR, "GPU lost: the guest did not stop; ending");
 	wl_display_terminate(server->wl_display);
+	return 0;
 #endif
+}
+
+/* The GPU cannot be used again in this process (the queue is lost for good, or no new renderer could be made, or it was lost again and again). Nothing renders from here on. The Linux guest is
+ * not killed: it gets its power button (server_quit, as the Quit prompt does) so it syncs its disks and stops its services; when it ends, session_done leaves the compositor through the normal
+ * teardown, which keeps the GPU mappings when the drain is refused. If it does not stop, Force off after GPU_DEAD_SHUTDOWN_MS and the old exit after GPU_DEAD_FORCE_MS more. */
+static void server_gpu_dead(struct tinywl_server *server, const char *why) {
+	if (server->gpu_dead)
+		return;
+	server->gpu_dead = true;
+#ifdef PS5WL_PS5
+	ps5log("GPU lost for good (%s): shutting the guest down; no more rendering", why);
+#else
+	wlr_log(WLR_ERROR, "GPU lost for good (%s): shutting the guest down; no more rendering", why);
+#endif
+	wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_SHUTDOWN_MS);
+	server_quit(server, false);
+}
+
+static void server_renderer_unrecoverable(struct tinywl_server *server, const char *why) {
+	server->renderer_recovering = false;
+	server_gpu_dead(server, why);
 }
 
 static void server_renderer_lost(struct wl_listener *listener, void *data) {
 	struct tinywl_server *server = wl_container_of(listener, server, renderer_lost);
 	(void)data;
-	if (server->renderer_recovering)
+	if (server->renderer_recovering || server->gpu_dead)
 		return;
-#ifdef PS5WL_PS5
-	if (ps5_gpu_queue_lost()) {
-		ps5log("renderer lost: the process's GPU queue is lost for good; no new device can submit, not recovering");
+	if (server_gpu_queue_lost()) {
+		server_gpu_dead(server, "the process's GPU queue is lost for good; no new device can submit");
 		return;
 	}
+#ifdef PS5WL_PS5
 	ps5log("renderer lost: VK_ERROR_DEVICE_LOST; replacing the renderer");
 #else
 	wlr_log(WLR_ERROR, "renderer lost: VK_ERROR_DEVICE_LOST; replacing the renderer");
@@ -1941,7 +1984,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #if PS5WL_PF
 	const uint32_t commit_seq = output->wlr_output->commit_seq + 1;
 #endif
-	if (!output->server->renderer_recovering && wlr_scene_output_needs_frame(scene_output)) {
+	if (!output->server->renderer_recovering && !output->server->gpu_dead && wlr_scene_output_needs_frame(scene_output)) {
 		struct wlr_output_state state;
 		wlr_output_state_init(&state);
 #if PS5WL_PF
@@ -1986,19 +2029,12 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #if PS5WL_PF
 	else PCOMP_AT(COMP_FRAME_EVENT, frame_event.t, 0, frame_event.reason, 0);
 #endif
-	/* A lost renderer being replaced (server_renderer_lost) is not a failed frame: the next renderer draws it. */
-	if (!committed && !output->server->renderer_recovering && wlr_renderer_is_vk(output->server->renderer)) {
-		/* A failed host-memory submit may still be in flight. Do not release
-		 * renderer imports or direct mappings on the normal teardown path. */
-		static const char build_failed[] = "STOP Vulkan scene build failed; preserving GPU mappings\n";
-		static const char commit_failed[] = "STOP Vulkan output commit failed; preserving GPU mappings\n";
-		ps5log_emergency_write(built ? commit_failed : build_failed,
-			built ? sizeof(commit_failed) - 1 : sizeof(build_failed) - 1);
-		ps5log_flush_wait(250);
-		ps5_process_exit(2);
-	}
+	/* A lost renderer being replaced (server_renderer_lost) is not a failed frame: the next renderer draws it. Any other failed frame means the GPU cannot be trusted any more: the guest is shut
+	 * down through its power button (server_gpu_dead), where it used to be killed with the process (STOP ..., exit 2). */
+	if (!committed && !output->server->renderer_recovering && !output->server->gpu_dead && wlr_renderer_is_vk(output->server->renderer))
+		server_gpu_dead(output->server, built ? "Vulkan output commit failed" : "Vulkan scene build failed");
 #else
-	if (!output->server->renderer_recovering)
+	if (!output->server->renderer_recovering && !output->server->gpu_dead)
 		wlr_scene_output_commit(scene_output, NULL);
 #endif
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
@@ -3114,6 +3150,11 @@ static int compositor_main(int argc, char *argv[]) {
 		wlr_log(WLR_ERROR, "renderer recovery timer unavailable");
 		return 1;
 	}
+	server.gpu_dead_timer = wl_event_loop_add_timer(loop, server_gpu_dead_tick, &server);
+	if (server.gpu_dead_timer == NULL) {
+		wlr_log(WLR_ERROR, "GPU-loss shutdown timer unavailable");
+		return 1;
+	}
 	wlr_subcompositor_create(server.wl_display);
 	wlr_data_device_manager_create(server.wl_display);
 	wlr_screencopy_manager_v1_create(server.wl_display);
@@ -3547,6 +3588,7 @@ native_virgl_continue:
 	wlr_cursor_destroy(server.cursor);
 	wl_list_remove(&server.renderer_lost.link);
 	wl_event_source_remove(server.renderer_recover_timer);
+	wl_event_source_remove(server.gpu_dead_timer);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY

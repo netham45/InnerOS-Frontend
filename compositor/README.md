@@ -214,18 +214,23 @@ on the event loop, replaces the renderer the way sway and kwin do after a GPU re
 - the scene's own buffers, the cursor and the clients' client buffers drop their textures of the old renderer when it announces its destruction; a client's surface gets a new texture from
   its **next commit**. A client that is idle at the moment of the loss shows nothing until it commits again (the guest's display does not depend on it: its frames are scanout images);
 - the whole scene is damaged and a frame scheduled. While the replacement is pending nothing renders and a failed frame is not an error (`renderer_recovering`);
-- at most three recoveries per minute; the next loss takes the old way out (log, exit 2 on the console), so a device that is lost again at once does not spin.
+- at most three recoveries per minute; the next loss is an unrecoverable one (below), so a device that is lost again at once does not spin.
+
+**Unrecoverable loss** (`server_gpu_dead`: the process's queue is lost for good, no new renderer could be made, the budget is spent, or any other failed frame): nothing renders from then on and
+the guest is **not killed**. It gets its power button (`server_quit`, as the Quit prompt does) so it syncs its disks and stops its services; when it ends, `session_done` leaves the compositor
+through the normal teardown, which keeps the GPU mappings when the drain is refused (exit 1). A guest that has not stopped after `GPU_DEAD_SHUTDOWN_MS` (30 s) gets Force off (HALT), and after
+`GPU_DEAD_FORCE_MS` (30 s) more the process ends as the failed frame always did (`STOP ..., exit 2`). Not run on the console: the host has no session, so only the no-session path (the compositor ends) is tested.
 
 Console only: the old renderer is never destroyed (its imports of VideoOut buffers and guest memory may still be read by the lost device's work; textures that refer to it are detached through its
 destroy signal instead, the device and the imports stay until the process ends), and the replacement waits until the backend has been told the lost device's in-flight render failed (the
 waiter's 2 s bound; `RENDERER_RECOVER_SETTLE_MS`). The process's RADV queue is shared by every device in it and its loss is for good (`ps5wl_radv_gpu_retire_state() == -1`: the 10 s stall check,
-a refused AGC submission): a new device would be lost on its first submit, so then nothing is attempted and the failed frame ends the process as before. What this recovers is a device
+a refused AGC submission): a new device would be lost on its first submit, so then nothing is attempted and the guest is shut down gracefully. What this recovers is a device
 that is lost while the queue is not: a device's own failure (Mesa 0141: a failed sparse bind loses only its device). **Untested on the console.**
 
 Host test: `env/run compositor/tests/renderer-lost.sh`. `tests/renderer-lost.c` includes the real `ps5wl.c` (headless backend, host-memory Vulkan renderer over lavapipe, the wl_shm demo
 client, screencopy); `tests/renderer-lost-vk.c` (`LD_PRELOAD`) makes the first `VkDevice` answer `VK_ERROR_DEVICE_LOST` after N submissions and leaves the next ones alone. Scenarios: *control*
 (no loss), *recover* (device 1 lost after 40 submissions: new renderer, the client finishes 500 frames with `failed=0`, a screencopy taken after the loss shows the demo, device 2 carries the
-frames with none refused, clean exit) and *budget* (every device lost: three recoveries, then the old way out).
+frames with none refused, clean exit), *recover-keep* (the lost renderer detached and kept), *budget* (every device lost: three recoveries, then the graceful shutdown) and *queue-lost* (no recovery attempted, graceful shutdown).
 
 
 ## Guest session and Quit

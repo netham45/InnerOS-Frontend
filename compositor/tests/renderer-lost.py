@@ -12,7 +12,8 @@ Scenarios (every one checks the log, the shim's counts and the compositor's exit
   recover   the first device lost after 40 submissions: a new renderer is made, the client finishes every frame (failed=0), a screencopy taken AFTER the loss shows the demo
             (its two checkerboard colours and title glyphs), the new device's submissions run (ok > 0, refused 0), the compositor ends cleanly on SIGTERM.
   recover-keep  the same with the lost renderer detached and kept alive (PS5WL_KEEP_LOST_RENDERER: the console's way, nothing of the lost device is destroyed).
-  budget    every device lost after 10 submissions: three recoveries, then the compositor takes the old way out ("lost again and again"), it does not spin."""
+  budget    every device lost after 10 submissions: three recoveries, then an unrecoverable loss: the guest is shut down through its power button (server_gpu_dead), it does not spin.
+  queue-lost    the device and the process's queue lost for good (PS5WL_TEST_QUEUE_LOST, the host's stand-in for ps5wl_radv_gpu_retire_state() == -1): no recovery is attempted, graceful shutdown."""
 import os
 from pathlib import Path
 import re
@@ -53,14 +54,17 @@ run('clang', '-g', '-O1', '-I' + str(OUT), ROOT / 'compositor/tests/vulkan-host-
     '-o', OUT / 'capture', *shlex.split(client_flags), '-Wl,-rpath,' + str(prefix / 'lib'))
 
 
-def scenario(name, after, devices, frames, capture=False, wait_exit=False, keep=False):
-    """One compositor run. Returns (log text, exit status, the demo capture or None). keep: the lost renderer is detached, not destroyed (the console's way)."""
+def scenario(name, after, devices, frames, capture=False, wait_exit=False, keep=False, queue_lost=False):
+    """One compositor run. Returns (log text, exit status, the demo capture or None). keep: the lost renderer is detached, not destroyed (the console's way). queue_lost: the process's
+    GPU queue is lost for good (the host's stand-in for ps5wl_radv_gpu_retire_state() == -1)."""
     env = dict(os.environ, PKG_CONFIG_PATH='', LD_LIBRARY_PATH=str(prefix / 'lib'), PS5WL_NO_EXTERNAL_FD='true',
                XKB_CONFIG_ROOT=str(prefix / 'share/xkeyboard-config-2'), VK_ICD_FILENAMES='/usr/share/vulkan/icd.d/lvp_icd.json',
                WLR_BACKENDS='headless', WLR_RENDERER='vulkan', WLR_HEADLESS_OUTPUTS='1', WLR_SCENE_DISABLE_DIRECT_SCANOUT='1',
                LD_PRELOAD=str(COMP / 'librenderer-lost-vk.so'), RLOST_AFTER=str(after), RLOST_DEVICES=str(devices))
     if keep:
         env['PS5WL_KEEP_LOST_RENDERER'] = '1'
+    if queue_lost:
+        env['PS5WL_TEST_QUEUE_LOST'] = '1'
     ppm = None
     with tempfile.TemporaryDirectory(prefix='ps5wl-rl-', dir=BUILD) as runtime:
         env.update(XDG_RUNTIME_DIR=runtime, WAYLAND_DISPLAY='rl-test')
@@ -141,9 +145,18 @@ for name, keep in (('recover', False), ('recover-keep', True)):
     print(f'PASS {name}: device 1 lost, renderer replaced, {second[0]} submissions on device 2 (0 refused), '
           f'capture after the loss shows the demo, client finished 500 frames failed=0, clean exit')
 
-# budget: every device lost after 10 submissions: three recoveries, the fourth loss ends the compositor deliberately
+# budget: every device lost after 10 submissions: three recoveries, the fourth loss is an unrecoverable one: the guest is shut down gracefully (no session on the host: the compositor ends)
 log, status, _ = scenario('budget', 10, 8, 100000, wait_exit=True)
+assert status == 0, status
 assert log.count('renderer replaced') == 3, log.count('renderer replaced')
-assert 'renderer recovery: the renderer was lost again and again; stopping' in log
+assert 'GPU lost for good (the renderer was lost again and again): shutting the guest down; no more rendering' in log
 assert 'renderers_made=4' in log
-print('PASS budget: three recoveries, then the old way out (no spin)')
+print('PASS budget: three recoveries, then a graceful shutdown (no spin)')
+
+# queue-lost: the device is lost and so is the process's queue for good: nothing can be recovered, no new renderer is made, the guest is shut down gracefully, not killed
+log, status, _ = scenario('queue-lost', 40, 1, 100000, wait_exit=True, queue_lost=True)
+assert status == 0, status
+assert 'renderer lost: VK_ERROR_DEVICE_LOST; replacing' not in log and 'renderer replaced' not in log
+assert 'GPU lost for good (the process\'s GPU queue is lost for good; no new device can submit): shutting the guest down' in log
+assert 'renderers_made=1' in log
+print('PASS queue-lost: no recovery attempted, graceful shutdown, no process kill')
