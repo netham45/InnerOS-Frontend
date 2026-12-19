@@ -54,7 +54,7 @@ run('clang', '-g', '-O1', '-I' + str(OUT), ROOT / 'compositor/tests/vulkan-host-
     '-o', OUT / 'capture', *shlex.split(client_flags), '-Wl,-rpath,' + str(prefix / 'lib'))
 
 
-def scenario(name, after, devices, frames, capture=False, wait_exit=False, keep=False, queue_lost=False):
+def scenario(name, after, devices, frames, capture=False, wait_exit=False, keep=False, queue_lost=False, term_after=None, extra_env=None):
     """One compositor run. Returns (log text, exit status, the demo capture or None). keep: the lost renderer is detached, not destroyed (the console's way). queue_lost: the process's
     GPU queue is lost for good (the host's stand-in for ps5wl_radv_gpu_retire_state() == -1)."""
     env = dict(os.environ, PKG_CONFIG_PATH='', LD_LIBRARY_PATH=str(prefix / 'lib'), PS5WL_NO_EXTERNAL_FD='true',
@@ -65,6 +65,7 @@ def scenario(name, after, devices, frames, capture=False, wait_exit=False, keep=
         env['PS5WL_KEEP_LOST_RENDERER'] = '1'
     if queue_lost:
         env['PS5WL_TEST_QUEUE_LOST'] = '1'
+    env.update(extra_env or {})
     ppm = None
     with tempfile.TemporaryDirectory(prefix='ps5wl-rl-', dir=BUILD) as runtime:
         env.update(XDG_RUNTIME_DIR=runtime, WAYLAND_DISPLAY='rl-test')
@@ -90,6 +91,9 @@ def scenario(name, after, devices, frames, capture=False, wait_exit=False, keep=
                 assert server.poll() is None, f'{name}: the compositor died with the lost device'
                 run(OUT / 'capture', OUT / f'{name}.ppm', env=dict(env, LD_PRELOAD=''), timeout=20)
                 ppm = (OUT / f'{name}.ppm').read_bytes()
+            if term_after is not None:
+                time.sleep(term_after)
+                server.send_signal(signal.SIGTERM)       # the user's Quit / the launcher's kill
             if wait_exit:
                 server.wait(timeout=60)
             else:
@@ -160,3 +164,13 @@ assert 'renderer lost: VK_ERROR_DEVICE_LOST; replacing' not in log and 'renderer
 assert 'GPU lost for good (the process\'s GPU queue is lost for good; no new device can submit): shutting the guest down' in log
 assert 'renderers_made=1' in log
 print('PASS queue-lost: no recovery attempted, graceful shutdown, no process kill')
+
+# quit-lost: the queue is lost (nobody noticed: no frame failed) and the user quits. The guest's HALT never completes with a lost queue (gpud refuses to release its windows, pf186: "gpu retire proof still
+# waiting" for 800 s, the compositor could not be quit or killed). Here the quit does not complete either (PS5WL_TEST_QUIT_HANGS): the compositor must still end by itself: power button, then Force off, then the end.
+log, status, _ = scenario('quit-lost', 100000000, 1, 100000, wait_exit=True, queue_lost=True, term_after=1.0,
+                          extra_env={'PS5WL_TEST_QUIT_HANGS': '1', 'PS5WL_TEST_GPU_DEAD_MS': '700'})
+assert status == 0, status
+assert 'GPU lost for good (quit requested while the GPU queue is lost: the guest\'s HALT cannot complete)' in log
+assert 'the guest did not shut down' in log and 'Force off' in log and 'the guest did not stop; ending' in log
+assert 'quit requested (force=1)' in log, 'Force off was not asked'
+print('PASS quit-lost: a quit with a lost queue ends by itself (power button, Force off, end)')

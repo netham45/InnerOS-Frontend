@@ -167,6 +167,7 @@ struct tinywl_server {
 	/* An unrecoverable GPU loss (server_gpu_dead): the guest is shut down through its own power button, not killed. */
 	bool gpu_dead;
 	unsigned gpu_dead_stage;
+	uint64_t gpu_dead_since_ms;
 	struct wl_event_source *gpu_dead_timer;
 	struct wlr_scene *scene;
 	struct wlr_scene_output_layout *scene_layout;
@@ -515,8 +516,19 @@ static void write_session_result(void) {
 			ps5wl_runtime.result_path, strerror(-rc));
 }
 
+static void server_gpu_dead_watch(struct tinywl_server *server);
+
 /* Quit first offers the guest its own power-button policy. Only an explicit Force off HALTs a still-running guest. */
 static void server_quit(struct tinywl_server *server, bool force) {
+	/* A quit with the GPU queue lost cannot complete by itself: the guest's HALT (and Force off) waits for the GPU's retire proof, which a lost queue never gives (gpud refuses to release the guest's
+	 * windows). Start the bounded exit before anything else (server_gpu_dead_watch). */
+	server_gpu_dead_watch(server);
+#ifndef PS5WL_PS5
+	if (getenv("PS5WL_TEST_QUIT_HANGS") != NULL) {   /* host tests: a quit that never completes, as the HALT does with a lost queue */
+		wlr_log(WLR_INFO, "quit requested (force=%d): test: it does not complete", (int)force);
+		return;
+	}
+#endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (server->session_start_job != NULL) {
 		ps5log("quit deferred: BOOT worker still in flight force=%u", (unsigned)force);
@@ -1748,9 +1760,12 @@ static void server_render_done(void *data, uint32_t commit_seq) {
 #define RENDERER_RECOVER_MAX 3
 #define RENDERER_RECOVER_WINDOW_MS 60000
 #define RENDERER_RECOVER_SETTLE_MS 4000
-/* After an unrecoverable loss: the guest gets its own power-button policy for this long, then Force off (HALT) for this long, then the process ends as it always did. */
+/* After a loss that cannot be recovered, or a quit while the queue is lost: the guest gets its own power-button policy for this long, then Force off (HALT) for this long, then the process ends
+ * as it always did. */
 #define GPU_DEAD_SHUTDOWN_MS 30000
 #define GPU_DEAD_FORCE_MS 30000
+/* While a quit is in progress the queue is checked this often. */
+#define GPU_DEAD_WATCH_MS 1000
 
 static uint64_t server_now_ms(void) {
 	struct timespec t;
@@ -1773,31 +1788,77 @@ static bool server_gpu_queue_lost(void) {
 #endif
 }
 
+/* The stage lengths. Host tests shorten them (PS5WL_TEST_GPU_DEAD_MS: both). */
+static uint64_t server_gpu_dead_stage_ms(uint64_t ms) {
+#ifndef PS5WL_PS5
+	const char *test = getenv("PS5WL_TEST_GPU_DEAD_MS");
+	if (test != NULL)
+		return (uint64_t)strtoull(test, NULL, 10);
+#endif
+	return ms;
+}
+
+/* Nothing renders from here on: the GPU cannot be used again in this process. Starts the clock of the bounded exit. */
+static void server_gpu_dead_begin(struct tinywl_server *server, const char *why) {
+	if (server->gpu_dead)
+		return;
+	server->gpu_dead = true;
+	server->gpu_dead_since_ms = server_now_ms();
+#ifdef PS5WL_PS5
+	ps5log("GPU lost for good (%s): shutting the guest down; no more rendering", why);
+#else
+	wlr_log(WLR_ERROR, "GPU lost for good (%s): shutting the guest down; no more rendering", why);
+#endif
+	wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
+}
+
 static int server_gpu_dead_tick(void *data) {
 	struct tinywl_server *server = data;
-	if (server->gpu_dead_stage == 0) {
-		server->gpu_dead_stage = 1;
-#ifdef PS5WL_PS5
-		ps5log("GPU lost: the guest did not shut down in %d s; Force off", GPU_DEAD_SHUTDOWN_MS / 1000);
-#else
-		wlr_log(WLR_ERROR, "GPU lost: the guest did not shut down in %d s; Force off", GPU_DEAD_SHUTDOWN_MS / 1000);
-#endif
-		server_quit(server, true);
-		wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_FORCE_MS);
+	if (!server->gpu_dead) {
+		/* a quit is in progress and the queue is fine so far: it may be lost while the guest HALTs */
+		if (server_gpu_queue_lost())
+			server_gpu_dead_begin(server, "the GPU queue was lost while the guest was being stopped: its HALT cannot complete");
+		else
+			wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
 		return 0;
 	}
+	const uint64_t elapsed = server_now_ms() - server->gpu_dead_since_ms;
+	const uint64_t shutdown_ms = server_gpu_dead_stage_ms(GPU_DEAD_SHUTDOWN_MS);
+	const uint64_t force_ms = server_gpu_dead_stage_ms(GPU_DEAD_FORCE_MS);
+	if (server->gpu_dead_stage == 0 && elapsed >= shutdown_ms) {
+		server->gpu_dead_stage = 1;
 #ifdef PS5WL_PS5
-	/* Last resort, what the failed frame always did: a failed host-memory submit may still be in flight, so neither imports nor direct mappings are released here. */
-	static const char failed[] = "STOP GPU lost and the guest did not stop; preserving GPU mappings\n";
-	ps5log("GPU lost: the guest did not stop after Force off; ending the process");
-	ps5log_emergency_write(failed, sizeof(failed) - 1);
-	ps5log_flush_wait(250);
-	ps5_process_exit(2);
+		ps5log("GPU lost: the guest did not shut down in %llu s; Force off", (unsigned long long)(shutdown_ms / 1000));
 #else
-	wlr_log(WLR_ERROR, "GPU lost: the guest did not stop; ending");
-	wl_display_terminate(server->wl_display);
-	return 0;
+		wlr_log(WLR_ERROR, "GPU lost: the guest did not shut down in %llu ms; Force off", (unsigned long long)shutdown_ms);
 #endif
+		server_quit(server, true);
+	} else if (server->gpu_dead_stage == 1 && elapsed >= shutdown_ms + force_ms) {
+		server->gpu_dead_stage = 2;
+#ifdef PS5WL_PS5
+		/* Last resort, what the failed frame always did: a failed host-memory submit may still be in flight, so neither imports nor direct mappings are released here. */
+		static const char failed[] = "STOP GPU lost and the guest did not stop; preserving GPU mappings\n";
+		ps5log("GPU lost: the guest did not stop after Force off; ending the process");
+		ps5log_emergency_write(failed, sizeof(failed) - 1);
+		ps5log_flush_wait(250);
+		ps5_process_exit(2);
+#else
+		wlr_log(WLR_ERROR, "GPU lost: the guest did not stop; ending");
+		wl_display_terminate(server->wl_display);
+#endif
+	}
+	wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
+	return 0;
+}
+
+/* server_quit: with the queue lost the bounded exit starts now; otherwise the queue is watched while the quit is in progress. */
+static void server_gpu_dead_watch(struct tinywl_server *server) {
+	if (server->gpu_dead || server->gpu_dead_timer == NULL)
+		return;
+	if (server_gpu_queue_lost())
+		server_gpu_dead_begin(server, "quit requested while the GPU queue is lost: the guest's HALT cannot complete");
+	else
+		wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
 }
 
 /* The GPU cannot be used again in this process (the queue is lost for good, or no new renderer could be made, or it was lost again and again). Nothing renders from here on. The Linux guest is
@@ -1806,13 +1867,7 @@ static int server_gpu_dead_tick(void *data) {
 static void server_gpu_dead(struct tinywl_server *server, const char *why) {
 	if (server->gpu_dead)
 		return;
-	server->gpu_dead = true;
-#ifdef PS5WL_PS5
-	ps5log("GPU lost for good (%s): shutting the guest down; no more rendering", why);
-#else
-	wlr_log(WLR_ERROR, "GPU lost for good (%s): shutting the guest down; no more rendering", why);
-#endif
-	wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_SHUTDOWN_MS);
+	server_gpu_dead_begin(server, why);
 	server_quit(server, false);
 }
 
