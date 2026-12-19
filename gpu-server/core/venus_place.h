@@ -39,7 +39,8 @@
  * residency tallies below cannot say about them; see DESIGN.md. */
 enum venus_place_role { VENUS_PLACE_RING, VENUS_PLACE_WORKER, VENUS_PLACE_ROLES };
 
-enum { VENUS_PLACE_MIN_CPUS = 2, VENUS_PLACE_SYSTEM_CPUS = 0xe000 /* 13-15 (internal 0-2) */, VENUS_PLACE_GATED_CPUS = 0x0a00 /* 9 and 11 (internal 6 and 4) */ };
+enum { VENUS_PLACE_MIN_CPUS = 2, VENUS_PLACE_SYSTEM_CPUS = 0xe000 /* 13-15 (internal 0-2) */, VENUS_PLACE_GATED_CPUS = 0x0a00 /* 9 and 11 (internal 6 and 4) */,
+       VENUS_PLACE_GUESS_CCX = 0x00ff /* CPUs 0-7: the CCX the console's numbering gives, used when the topology is unknown */ };
 
 enum { VENUS_TOPO_CPUS = 64, VENUS_TOPO_NONE = 0xff, VENUS_TALLY_CCX = 4 };
 

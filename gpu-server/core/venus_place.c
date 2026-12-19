@@ -126,7 +126,10 @@ struct venus_place_decision venus_place_decide(const struct venus_place_config *
         struct venus_place_auto a;
         if (venus_place_auto(cfg->topo, pool, &a)) {
             want = cfg->whole_ccx[role] ? a.ccx_set : role == VENUS_PLACE_RING ? a.ring : a.workers;
-        } else if (!cfg->whole_ccx[role]) {
+        } else if (cfg->whole_ccx[role]) {
+            /* no topology: the CCX the console's CPUs 0-7 make (the BL4 run's place lines: aux 0-7 are CCX 1), which holds the pairs the workers' guess uses below */
+            want = pool & VENUS_PLACE_GUESS_CCX;
+        } else {
             /* no topology: the guess of the numbering, SMT pairs 2k, 2k+1 */
             want = role == VENUS_PLACE_RING ? venus_place_pairs(pool, 0, 1) : venus_place_pairs(pool, 1, 2);
         }

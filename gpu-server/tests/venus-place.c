@@ -269,7 +269,7 @@ static void test_topology(void)
     struct venus_place_auto a;
     assert(!venus_place_auto(&t, 0x15ff, &a));
     expect(&aut, VENUS_PLACE_RING, game, PLACE_REQUEST, 0x00c0);   /* the guess */
-    expect(&ccx, VENUS_PLACE_RING, game, PLACE_EMPTY, 0);           /* `ccx` has no guess */
+    expect(&ccx, VENUS_PLACE_RING, game, PLACE_REQUEST, 0x00ff);    /* `ccx` guesses the console's CCX of CPUs 0-7 */
     aut.topo = NULL;
     assert(!venus_place_auto(NULL, game, &a) && !venus_place_auto(&t, 0, &a));
 
