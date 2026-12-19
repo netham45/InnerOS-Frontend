@@ -24,6 +24,42 @@ enum venus_pc_state { VENUS_PC_IDLE, VENUS_PC_ARMED, VENUS_PC_READY };
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2 && ATOMIC_POINTER_LOCK_FREE == 2,
                "signal sampling requires lock-free atomics");
 
+/* A sampled thread asleep in _umtx_op on one object for this long is reported once per VENUS_PC_OWNER_RATE_NS (ps5wl_gpud_stall_ring_waiter, vtest.c: the owner of a
+ * libthr mutex is the first word of the object; the owner's registers and stack are taken there, for any thread, not only a ring).  A ring that sits in a command for
+ * seconds on the SDK allocator's mutex (BL4, 2026-12-19: 61 % of the main ring's samples for 240 s) is the case this was made for. */
+#define VENUS_PC_OWNER_NS UINT64_C(1000000000)
+#define VENUS_PC_OWNER_RATE_NS UINT64_C(5000000000)
+struct venus_pc_wait {
+    uintptr_t obj;
+    uint64_t since_ns, reported_ns;
+};
+
+extern void ps5wl_gpud_stall_ring_waiter(const char *who, uintptr_t rip, uintptr_t rdi, uintptr_t rsi) __attribute__((weak));
+
+/* The _umtx_op operations a thread sleeps in (sys/umtx.h): WAIT 2, MUTEX_LOCK 5, WAIT_UINT 11, WAIT_UINT_PRIVATE 15, MUTEX_WAIT 17; rdi is the object, rsi the operation. */
+static bool venus_pc_umtx_op(uintptr_t op)
+{
+    return op == 2 || op == 5 || op == 11 || op == 15 || op == 17;
+}
+
+/* One sample of a thread: true when it completes VENUS_PC_OWNER_NS of consecutive samples that all sleep on the same object and none was reported lately. */
+static bool venus_pc_wait_note(struct venus_pc_wait *w, bool kernel_leaf, uintptr_t obj, uintptr_t op, uint64_t now_ns)
+{
+    if (!kernel_leaf || !obj || !venus_pc_umtx_op(op)) {
+        w->obj = 0;
+        return false;
+    }
+    if (w->obj != obj) {
+        w->obj = obj;
+        w->since_ns = now_ns;
+        return false;
+    }
+    if (now_ns - w->since_ns < VENUS_PC_OWNER_NS || (w->reported_ns && now_ns - w->reported_ns < VENUS_PC_OWNER_RATE_NS))
+        return false;
+    w->reported_ns = now_ns;
+    return true;
+}
+
 struct venus_pc_target {
     pthread_t thread;
     bool live;
@@ -38,6 +74,8 @@ struct venus_pc_target {
     uint64_t ring;
     uintptr_t pc[3];
     uintptr_t stack_top;
+    uintptr_t rdi, rsi;   /* the syscall arguments at the sample (a thread asleep in _umtx_op: the object and the operation) */
+    struct venus_pc_wait wait;   /* the sampler thread's */
 };
 
 struct venus_pc_bin {
@@ -119,6 +157,7 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
     if (!t || atomic_load_explicit(&t->state, memory_order_acquire) != VENUS_PC_ARMED) return;
 
     uintptr_t ip = 0, sp = 0, fp = 0;
+    t->rdi = t->rsi = 0;
     t->stack_top = 0;
     if (context && atomic_load_explicit(&t->in_batch, memory_order_relaxed)) {
 /* PS5WL_HOST_PS5_VKR: the host build of the PS5 variant of the renderer (tests/venus-context-teardown.c) decodes the Linux ucontext */
@@ -131,6 +170,8 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
             ip = mc->mc_rip;
             sp = mc->mc_rsp;
             fp = mc->mc_rbp;
+            t->rdi = mc->mc_rdi;
+            t->rsi = mc->mc_rsi;
         }
         const uintptr_t page_mask = 0x3fff;
 #else
@@ -138,6 +179,8 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
         ip = uc->uc_mcontext.gregs[REG_RIP];
         sp = uc->uc_mcontext.gregs[REG_RSP];
         fp = uc->uc_mcontext.gregs[REG_RBP];
+        t->rdi = uc->uc_mcontext.gregs[REG_RDI];
+        t->rsi = uc->uc_mcontext.gregs[REG_RSI];
         const uintptr_t page_mask = 0xfff;
 #endif
         /* The interrupted SP proves only the current page is accessible. */
@@ -361,9 +404,11 @@ static void *venus_pc_main(void *unused)
 #endif
     static struct venus_pc_bin bins[VENUS_PC_BINS];   /* static: 2048 bins are too much for a thread's stack */
     unsigned sent = 0, received = 0, outside = 0, overflow = 0, artifacts = 0, next = 0;
+    struct { bool set; char who[160]; uintptr_t rip, rdi, rsi; } waiter;
     uint32_t random = UINT32_C(0x8257946d);
     uint64_t report_at = venus_mono_ns() + VENUS_PC_REPORT_NS;
     while (!atomic_load_explicit(&pc_stop, memory_order_relaxed)) {
+        waiter.set = false;
         pthread_mutex_lock(&pc_lock);
         for (unsigned i = 0; i < VENUS_PC_TARGETS; i++) {
             struct venus_pc_target *t = &pc_targets[i];
@@ -373,6 +418,15 @@ static void *venus_pc_main(void *unused)
             else {
                 received++;
                 if (!venus_pc_add(bins, t)) overflow++;
+                const uint64_t sample_ns = venus_mono_ns();
+                if (venus_pc_wait_note(&t->wait, venus_pc_kernel_leaf(t->pc[0]), t->rdi, t->rsi, sample_ns) && !waiter.set) {
+                    waiter.set = true;
+                    snprintf(waiter.who, sizeof(waiter.who), "ring ctx=%u ring=%" PRIx64 " tid=%u op=%u waited_ms=%" PRIu64, t->ctx, t->ring, t->tid,
+                             t->op_at, (sample_ns - t->wait.since_ns) / UINT64_C(1000000));
+                    waiter.rip = t->pc[0];
+                    waiter.rdi = t->rdi;
+                    waiter.rsi = t->rsi;
+                }
             }
             atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
         }
@@ -388,6 +442,9 @@ static void *venus_pc_main(void *unused)
             break;
         }
         pthread_mutex_unlock(&pc_lock);
+        /* outside the lock: the owner's sample takes up to 200 ms a thread */
+        if (waiter.set && ps5wl_gpud_stall_ring_waiter)
+            ps5wl_gpud_stall_ring_waiter(waiter.who, waiter.rip, waiter.rdi, waiter.rsi);
 
         const uint64_t now = venus_mono_ns();
         if (now >= report_at) {
@@ -469,6 +526,7 @@ static void venus_pc_register(struct venus_metrics *m)
 #endif
         t->ctx = m->ctx_id;
         t->ring = m->ring_id;
+        memset(&t->wait, 0, sizeof(t->wait));
         atomic_store_explicit(&t->op, VENUS_PC_OP_BETWEEN, memory_order_relaxed);
         atomic_store_explicit(&t->in_batch, false, memory_order_relaxed);
         atomic_store_explicit(&t->state, VENUS_PC_IDLE, memory_order_relaxed);
