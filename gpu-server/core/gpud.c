@@ -898,7 +898,10 @@ static long long flexible_available(void)
 /* Flexible memory left untouched by exportable images. Game start leaves ~100 MB free for minutes while five 32 MiB 4K images are live;
  * a 192 MiB floor refused the sixth (169 MB free, errno 12) though the kernel had room. 64 MiB covers allocator and stack growth. */
 #define VENUS_LINEAR_FLEX_FLOOR (UINT64_C(64) << 20)
-#define VENUS_LINEAR_MAX_LIVE (UINT64_C(320) << 20)
+/* 480 MiB = fifteen 4K images.  It was 320 MiB (ten): BL4 on the 2026-12-19 00:03 launch had 9 live (the desktop's five plus its first swapchain), recreated its swapchain while the old
+ * one was alive, was refused the eleventh image 162 times in a row (`gpud venus linear ... shared_live=335544320 refused=162`, 0.5 s apart, flexible memory 267 MiB free) and Unreal's
+ * "GameThread timed out waiting for RenderThread after 120 seconds" ended the run.  The flexible-memory floor above is what really bounds the images; the cap is only a backstop. */
+#define VENUS_LINEAR_MAX_LIVE (UINT64_C(480) << 20)
 #define VENUS_LINEAR_GRANULE (UINT64_C(2) << 20)
 static pthread_mutex_t linear_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t linear_live, linear_pending, linear_refusals;
