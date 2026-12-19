@@ -181,6 +181,10 @@ bool venus_place_parse(const char *text, struct venus_place_config *cfg)
  * store the same value (found by ThreadSanitizer in tests/venus-context-teardown.c). */
 static _Atomic size_t place_size;
 #endif
+/* How the last set that worked was made: 1 the SDK's pthread_setaffinity_np, 2 the raw cpuset call in venus_place_set (0: none has yet).  The first console run of this
+ * placement (pf166, 2026-12-19 BL4) had every pthread_setaffinity_np refused with rc=1 (EPERM) while pthread_getaffinity_np answered: nothing was placed, the probe moved no
+ * thread (cpus=0) and the ring went on over all 13 CPUs. */
+static _Atomic int place_via;
 
 bool venus_place_get(uint64_t *mask, size_t *size)
 {
@@ -223,7 +227,24 @@ int venus_place_set(uint64_t mask)
     }
     uint64_t raw[16] = {0};
     raw[0] = mask;
-    return pthread_setaffinity_np(pthread_self(), atomic_load_explicit(&place_size, memory_order_relaxed), (const cpuset_t *)raw);
+    const int rc = pthread_setaffinity_np(pthread_self(), atomic_load_explicit(&place_size, memory_order_relaxed), (const cpuset_t *)raw);
+    if (!rc) {
+        atomic_store_explicit(&place_via, 1, memory_order_relaxed);
+        return 0;
+    }
+    /* What ps5_module_loader's pin_to_core does, which works on the console: the kernel's own call for the calling thread (CPU_LEVEL_WHICH, CPU_WHICH_TID, id -1) with a 16
+     * byte set in the KERNEL's numbering (internal = 15 - user, docs/PS5_AFFINITY_TEST.md).  A mask that holds no system-only (user 13-15) and no gated CPU (user 9, 11) has
+     * none of the kernel's 0, 1, 2, 4 and 6 either, so a wrong guess of the numbering can put the thread on other Game CPUs but never where it cannot run. */
+#ifndef __linux__ /* the Linux host build of this variant has no such call */
+    uint64_t kernel[2] = {0};
+    for (unsigned user = 0; user < 16; user++)
+        if (mask & (UINT64_C(1) << user)) kernel[0] |= UINT64_C(1) << (15 - user);
+    if (!(mask >> 16) && kernel[0] && !cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, 16, (const cpuset_t *)kernel)) {
+        atomic_store_explicit(&place_via, 2, memory_order_relaxed);
+        return 0;
+    }
+#endif
+    return rc;
 #elif defined(__linux__)
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -488,9 +509,9 @@ void venus_place_apply(enum venus_place_role role, unsigned index)
     }
     const struct venus_place_cpu cpu = venus_place_cpu_here();
     venus_topo_set(cpu.aux, cpu.ccx);
-    ps5log("gpud venus place role=%s index=%u verdict=%s current=%" PRIx64 " request=%" PRIx64 " rc=%d now=%" PRIx64
+    ps5log("gpud venus place role=%s index=%u verdict=%s current=%" PRIx64 " request=%" PRIx64 " rc=%d via=%d now=%" PRIx64
            " size=%zu cpu=%u apic=%u core=%u threads_per_core=%u ccx=%u node=%u l3_share=%u topology=%s ccx_set=%" PRIx64 " best_ccx=%d default=%d",
-           role == VENUS_PLACE_RING ? "ring" : "worker", index, verdict_name[d.verdict], current, d.request, rc, now, size,
+           role == VENUS_PLACE_RING ? "ring" : "worker", index, verdict_name[d.verdict], current, d.request, rc, atomic_load_explicit(&place_via, memory_order_relaxed), now, size,
            cpu.aux, cpu.apic, cpu.core, cpu.threads_per_core, cpu.ccx, cpu.node, cpu.share, grouped ? "ccx" : "guess",
            grouped ? autoset.ccx_set : 0, grouped ? (int)autoset.ccx : -1, place_default);
 }
