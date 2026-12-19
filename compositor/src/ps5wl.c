@@ -156,6 +156,14 @@ struct tinywl_server {
 	struct wlr_backend *backend;
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
+	struct wlr_compositor *compositor;
+	/* Renderer loss (server_renderer_lost): the Vulkan device answered VK_ERROR_DEVICE_LOST. */
+	struct wl_listener renderer_lost;
+	struct wl_event_source *renderer_recover_timer;
+	bool renderer_recovering;            /* a lost renderer is waiting to be replaced: nothing renders meanwhile */
+	uint64_t renderer_recover_since_ms;  /* when this loss was seen */
+	uint64_t renderer_recoveries[3];     /* times of the last recoveries (budget: RENDERER_RECOVER_MAX per window) */
+	unsigned renderer_recovered;         /* losses survived since start */
 	struct wlr_scene *scene;
 	struct wlr_scene_output_layout *scene_layout;
 #ifdef PS5WL_PS5
@@ -1722,6 +1730,184 @@ static void server_render_done(void *data, uint32_t commit_seq) {
 }
 #endif
 
+/* ---- Renderer loss -------------------------------------------------------------------------------------------------------------------
+ * wlroots' Vulkan renderer emits renderer->events.lost when a queue submit answered VK_ERROR_DEVICE_LOST (render/vulkan/pass.c); nothing listened. On the console the failed frame
+ * ended the process ("STOP Vulkan scene build failed", exit 2) and the Linux guest with it. A Linux compositor survives a GPU reset the way sway and kwin do on a robustness reset:
+ * it makes a new renderer and a new allocator, hands them to the compositor global and to every output, and carries on. Clients' surfaces get new textures from their next commit,
+ * the scene's own buffers (the guest's scanout images, the cursor) are imported again by the new renderer when it draws them. The guest is not touched: its GPU contexts that were
+ * lost have their own error (gpud), the session stays.
+ * Runs from a timer, never inside the render pass that reported the loss. At most RENDERER_RECOVER_MAX losses per RENDERER_RECOVER_WINDOW_MS: a device that is lost again at once
+ * takes the old way out.
+ * Console: the process's RADV queue is shared by every device in it and its loss is for good (ps5wl_radv_gpu_retire_state() == -1): a new device would be lost on its first submit,
+ * so then nothing is attempted and the failed frame ends the process as before. The old renderer is never destroyed (its imports of VideoOut buffers and guest memory may still be
+ * read by the lost device's work); the textures that refer to it are detached through its destroy signal. */
+#define RENDERER_RECOVER_MAX 3
+#define RENDERER_RECOVER_WINDOW_MS 60000
+#define RENDERER_RECOVER_SETTLE_MS 4000
+
+static uint64_t server_now_ms(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+#ifdef PS5WL_PS5
+static bool ps5_gpu_queue_lost(void) {
+	static int (*state)(void);
+	static bool looked;
+	if (!looked) {
+		state = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_gpu_retire_state");
+		looked = true;
+	}
+	return state != NULL && state() < 0;
+}
+#endif
+
+static void server_renderer_unrecoverable(struct tinywl_server *server, const char *why) {
+#ifdef PS5WL_PS5
+	/* As the failed frame always did: a failed host-memory submit may still be in flight, so neither imports nor direct mappings are released here. */
+	static const char failed[] = "STOP Vulkan renderer recovery failed; preserving GPU mappings\n";
+	(void)server;
+	ps5log("renderer recovery: %s", why);
+	ps5log_emergency_write(failed, sizeof(failed) - 1);
+	ps5log_flush_wait(250);
+	ps5_process_exit(2);
+#else
+	wlr_log(WLR_ERROR, "renderer recovery: %s; stopping", why);
+	wl_display_terminate(server->wl_display);
+#endif
+}
+
+static void server_renderer_lost(struct wl_listener *listener, void *data) {
+	struct tinywl_server *server = wl_container_of(listener, server, renderer_lost);
+	(void)data;
+	if (server->renderer_recovering)
+		return;
+#ifdef PS5WL_PS5
+	if (ps5_gpu_queue_lost()) {
+		ps5log("renderer lost: the process's GPU queue is lost for good; no new device can submit, not recovering");
+		return;
+	}
+	ps5log("renderer lost: VK_ERROR_DEVICE_LOST; replacing the renderer");
+#else
+	wlr_log(WLR_ERROR, "renderer lost: VK_ERROR_DEVICE_LOST; replacing the renderer");
+#endif
+	server->renderer_recovering = true;
+	server->renderer_recover_since_ms = server_now_ms();
+	wl_event_source_timer_update(server->renderer_recover_timer, 1);
+}
+
+/* A new renderer and allocator for the compositor, outputs and (console) backend and zero-copy scanout; the old pair goes. False when it could not be done. */
+static bool server_renderer_replace(struct tinywl_server *server) {
+	bool gpu = false;
+#ifdef PS5WL_PS5
+	struct wlr_renderer *renderer = ps5_renderer_create(&gpu);
+	if (renderer != NULL && !gpu) {
+		wlr_renderer_destroy(renderer);   /* the session needs Vulkan: a CPU renderer is no replacement */
+		return false;
+	}
+#else
+	struct wlr_renderer *renderer = wlr_renderer_autocreate(server->backend);
+	(void)gpu;
+#endif
+	if (renderer == NULL)
+		return false;
+#ifdef PS5WL_PS5
+	struct wlr_allocator *allocator = ps5_allocator_create(server->backend);
+#else
+	struct wlr_allocator *allocator = wlr_allocator_autocreate(server->backend, renderer);
+#endif
+	if (allocator == NULL) {
+		wlr_renderer_destroy(renderer);
+		return false;
+	}
+	struct tinywl_output *output;
+	wl_list_for_each(output, &server->outputs, link) {
+		if (!wlr_output_init_render(output->wlr_output, allocator, renderer))
+			return false;   /* outputs already switched point at the new pair: the caller ends the process, nothing is destroyed */
+	}
+	struct wlr_renderer *old = server->renderer;
+	struct wlr_allocator *old_allocator = server->allocator;
+	wl_list_remove(&server->renderer_lost.link);
+	wlr_compositor_set_renderer(server->compositor, renderer);   /* before the old one's destroy signal: it would clear it */
+#ifdef PS5WL_PS5
+	ps5_backend_set_render(server->backend, renderer, server_render_done, server);
+	if (server->zc_scanout != NULL)
+		ps5_zc_scanout_set_renderer(server->zc_scanout, renderer, true);   /* the lost renderer is kept: so are its textures */
+#if PS5WL_PF
+	wlr_vk_renderer_pf_init(renderer, pcomp_submit_begin, pcomp_submit_end);
+#endif
+#endif
+	server->renderer = renderer;
+	server->allocator = allocator;
+	server->renderer_lost.notify = server_renderer_lost;
+	wl_signal_add(&renderer->events.lost, &server->renderer_lost);
+	wlr_allocator_destroy(old_allocator);
+	/* Console: detach, do not destroy. Scene buffers, client buffers and the cursor drop their textures of the old renderer when it announces its destruction; the device and its imports
+	 * stay until the process ends. Host: the renderer is destroyed, unless PS5WL_KEEP_LOST_RENDERER is set (the test of the console's way). */
+#ifdef PS5WL_PS5
+	const bool keep = true;
+#else
+	const bool keep = getenv("PS5WL_KEEP_LOST_RENDERER") != NULL;
+#endif
+	if (keep) {
+		wl_signal_emit_mutable(&old->events.destroy, old);
+#ifdef PS5WL_PS5
+		ps5log("renderer replaced; the lost renderer's device and imports are kept until the process ends");
+#else
+		wlr_log(WLR_INFO, "renderer replaced (the lost one is kept)");
+#endif
+	} else {
+		wlr_renderer_destroy(old);
+#ifdef PS5WL_PS5
+		ps5log("renderer replaced");
+#else
+		wlr_log(WLR_INFO, "renderer replaced");
+#endif
+	}
+	wl_list_for_each(output, &server->outputs, link) {
+		struct wlr_scene_output *scene_output = wlr_scene_get_scene_output(server->scene, output->wlr_output);
+		if (scene_output != NULL)
+			wlr_damage_ring_add_whole(&scene_output->damage_ring);
+		wlr_output_schedule_frame(output->wlr_output);
+	}
+	return true;
+}
+
+static int server_recover_renderer(void *data) {
+	struct tinywl_server *server = data;
+	const uint64_t now = server_now_ms();
+#ifdef PS5WL_PS5
+	/* A render in flight on the lost device is reported (failed, after its bounded wait) before the backend is given another renderer. */
+	if (ps5_backend_render_done_pending(server->backend) && now - server->renderer_recover_since_ms < RENDERER_RECOVER_SETTLE_MS) {
+		wl_event_source_timer_update(server->renderer_recover_timer, 20);
+		return 0;
+	}
+#endif
+	const unsigned budget = sizeof(server->renderer_recoveries) / sizeof(server->renderer_recoveries[0]);
+	unsigned recent = 0;
+	for (unsigned i = 0; i < budget; i++)
+		if (server->renderer_recoveries[i] != 0 && now - server->renderer_recoveries[i] < RENDERER_RECOVER_WINDOW_MS)
+			recent++;
+	if (recent >= RENDERER_RECOVER_MAX) {
+		server_renderer_unrecoverable(server, "the renderer was lost again and again");
+		return 0;
+	}
+	if (!server_renderer_replace(server)) {
+		server_renderer_unrecoverable(server, "no new renderer could be made");
+		return 0;
+	}
+	/* oldest slot first */
+	unsigned oldest = 0;
+	for (unsigned i = 1; i < budget; i++)
+		if (server->renderer_recoveries[i] < server->renderer_recoveries[oldest])
+			oldest = i;
+	server->renderer_recoveries[oldest] = now;
+	server->renderer_recovered++;
+	server->renderer_recovering = false;
+	return 0;
+}
+
 static void output_frame(struct wl_listener *listener, void *data) {
 #ifdef PS5WL_PS5
 	struct ps5_safety_marker marker = ps5_safety_marker_enter("output_frame");
@@ -1755,7 +1941,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #if PS5WL_PF
 	const uint32_t commit_seq = output->wlr_output->commit_seq + 1;
 #endif
-	if (wlr_scene_output_needs_frame(scene_output)) {
+	if (!output->server->renderer_recovering && wlr_scene_output_needs_frame(scene_output)) {
 		struct wlr_output_state state;
 		wlr_output_state_init(&state);
 #if PS5WL_PF
@@ -1800,7 +1986,8 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #if PS5WL_PF
 	else PCOMP_AT(COMP_FRAME_EVENT, frame_event.t, 0, frame_event.reason, 0);
 #endif
-	if (!committed && wlr_renderer_is_vk(output->server->renderer)) {
+	/* A lost renderer being replaced (server_renderer_lost) is not a failed frame: the next renderer draws it. */
+	if (!committed && !output->server->renderer_recovering && wlr_renderer_is_vk(output->server->renderer)) {
 		/* A failed host-memory submit may still be in flight. Do not release
 		 * renderer imports or direct mappings on the normal teardown path. */
 		static const char build_failed[] = "STOP Vulkan scene build failed; preserving GPU mappings\n";
@@ -1811,7 +1998,8 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		ps5_process_exit(2);
 	}
 #else
-	wlr_scene_output_commit(scene_output, NULL);
+	if (!output->server->renderer_recovering)
+		wlr_scene_output_commit(scene_output, NULL);
 #endif
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
 	cpu_clock_valid &= clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_end) == 0;
@@ -2918,7 +3106,14 @@ static int compositor_main(int argc, char *argv[]) {
 	 * to dig your fingers in and play with their behavior if you want. Note that
 	 * the clients cannot set the selection directly without compositor approval,
 	 * see the handling of the request_set_selection event below.*/
-	wlr_compositor_create(server.wl_display, 5, server.renderer);
+	server.compositor = wlr_compositor_create(server.wl_display, 5, server.renderer);
+	server.renderer_lost.notify = server_renderer_lost;
+	wl_signal_add(&server.renderer->events.lost, &server.renderer_lost);
+	server.renderer_recover_timer = wl_event_loop_add_timer(loop, server_recover_renderer, &server);
+	if (server.renderer_recover_timer == NULL) {
+		wlr_log(WLR_ERROR, "renderer recovery timer unavailable");
+		return 1;
+	}
 	wlr_subcompositor_create(server.wl_display);
 	wlr_data_device_manager_create(server.wl_display);
 	wlr_screencopy_manager_v1_create(server.wl_display);
@@ -3350,6 +3545,8 @@ native_virgl_continue:
 	wlr_scene_node_destroy(&server.scene->tree.node);
 	wlr_xcursor_manager_destroy(server.cursor_mgr);
 	wlr_cursor_destroy(server.cursor);
+	wl_list_remove(&server.renderer_lost.link);
+	wl_event_source_remove(server.renderer_recover_timer);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY

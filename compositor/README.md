@@ -201,6 +201,33 @@ These samples establish successful calls and residency, not a positive countdown
 being reset or prevention through the console's full auto-rest timeout.
 
 
+## Renderer loss
+
+The Linux guest lives and dies with this process, and until now a lost Vulkan device ended it: a queue submit that answered `VK_ERROR_DEVICE_LOST` made the scene build fail,
+`output_frame` logged `STOP Vulkan scene build failed; preserving GPU mappings` and exited 2 (the pf183 chain: a guest context's failed sparse bind, the compositor's next submit lost, every
+Linux process gone). wlroots' Vulkan renderer already announces the loss (`renderer->events.lost`, `render/vulkan/pass.c`); `ps5wl.c` now listens (`server_renderer_lost`) and, from a timer
+on the event loop, replaces the renderer the way sway and kwin do after a GPU reset (`server_renderer_replace`):
+
+- a new `wlr_renderer` on the same `VkInstance` (a new `VkDevice`) and a new allocator, handed to the `wlr_compositor` global, to every output (`wlr_output_init_render`: a new
+  swapchain, so VideoOut's registered buffers are imported again by the new device), and on the console to the backend (`ps5_backend_set_render`) and the zero-copy scanout
+  (`ps5_zc_scanout_set_renderer`: every live guest image is imported again);
+- the scene's own buffers, the cursor and the clients' client buffers drop their textures of the old renderer when it announces its destruction; a client's surface gets a new texture from
+  its **next commit**. A client that is idle at the moment of the loss shows nothing until it commits again (the guest's display does not depend on it: its frames are scanout images);
+- the whole scene is damaged and a frame scheduled. While the replacement is pending nothing renders and a failed frame is not an error (`renderer_recovering`);
+- at most three recoveries per minute; the next loss takes the old way out (log, exit 2 on the console), so a device that is lost again at once does not spin.
+
+Console only: the old renderer is never destroyed (its imports of VideoOut buffers and guest memory may still be read by the lost device's work; textures that refer to it are detached through its
+destroy signal instead, the device and the imports stay until the process ends), and the replacement waits until the backend has been told the lost device's in-flight render failed (the
+waiter's 2 s bound; `RENDERER_RECOVER_SETTLE_MS`). The process's RADV queue is shared by every device in it and its loss is for good (`ps5wl_radv_gpu_retire_state() == -1`: the 10 s stall check,
+a refused AGC submission): a new device would be lost on its first submit, so then nothing is attempted and the failed frame ends the process as before. What this recovers is a device
+that is lost while the queue is not: a device's own failure (Mesa 0141: a failed sparse bind loses only its device). **Untested on the console.**
+
+Host test: `env/run compositor/tests/renderer-lost.sh`. `tests/renderer-lost.c` includes the real `ps5wl.c` (headless backend, host-memory Vulkan renderer over lavapipe, the wl_shm demo
+client, screencopy); `tests/renderer-lost-vk.c` (`LD_PRELOAD`) makes the first `VkDevice` answer `VK_ERROR_DEVICE_LOST` after N submissions and leaves the next ones alone. Scenarios: *control*
+(no loss), *recover* (device 1 lost after 40 submissions: new renderer, the client finishes 500 frames with `failed=0`, a screencopy taken after the loss shows the demo, device 2 carries the
+frames with none refused, clean exit) and *budget* (every device lost: three recoveries, then the old way out).
+
+
 ## Guest session and Quit
 
 The Linux guest lives and dies with this process (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2), so Alt+Escape,

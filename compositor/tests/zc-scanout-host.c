@@ -394,6 +394,18 @@ static unsigned pd_below(const struct pdisp_hist *h, uint64_t us) { unsigned n =
 static const char *pd_line(const char *needle) { for (unsigned i = 0; i < pd_n; i++) if (strstr(pd_lines[i], needle)) return pd_lines[i]; return NULL; }
 #endif
 
+struct replace_arg { struct wlr_renderer *replacement; struct wlr_compositor *compositor; };
+static void replace_renderer_cb(void *p) {
+	struct replace_arg *a = p;
+	struct wlr_renderer *old = renderer;
+	wlr_compositor_set_renderer(a->compositor, a->replacement);
+	renderer = a->replacement;
+#ifndef ZCR_MUTANT_NO_REBIND
+	ps5_zc_scanout_set_renderer(zc, a->replacement, false);
+#endif
+	wlr_renderer_destroy(old);
+}
+
 int main(void) {
 	{
 		int x, y, w, h;
@@ -513,6 +525,20 @@ int main(void) {
 	present(img[0], 10); flip();
 	assert(img[0]->last_done == 10);
 	puts("second present on one image: failed(EBUSY) for that image only");
+
+	/* 5b. the compositor's renderer was lost and replaced (ps5wl.c server_renderer_replace): the new renderer imports every image again. The old one is destroyed here (the console keeps it), so
+	 * a texture left on it would be freed through a dead renderer (ASan). No gpud ticket is taken or released, no image fails, frames go on. Mutant: -DZCR_MUTANT_NO_REBIND. */
+	{
+		struct replace_arg a = { .replacement = wlr_vk_renderer_create_with_instance(instance, physical), .compositor = compositor };
+		assert(a.replacement && a.replacement != renderer);
+		const unsigned acq = acquires, rel = releases;
+		on_server(replace_renderer_cb, &a);
+		assert(acquires == acq && releases == rel);
+		assert(!img[0]->failed && !img[1]->failed && img[2]->failed && img[2]->reason == EBUSY);
+		present(img[0], 14); flip();
+		assert(img[0]->last_done == 14 && !img[0]->failed);
+		puts("renderer replaced: every image imported again, no ticket taken or released, frames go on");
+	}
 
 	/* 6. destroy with a present pending: no done, no failed, others unaffected. */
 	present(img[1], 11);

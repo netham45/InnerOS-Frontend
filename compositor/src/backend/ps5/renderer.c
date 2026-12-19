@@ -16,17 +16,21 @@ struct wlr_renderer *ps5_renderer_create(bool *gpu) {
  ps5log("renderer selection PS5WL_RENDERER=%s", choice);
  if (!strcmp(choice, "pixman")) return wlr_pixman_renderer_create();
  if (strcmp(choice, "vulkan")) { ps5log("invalid renderer; choose vulkan or pixman"); return NULL; }
- VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-  .pApplicationName = "ps5wl", .apiVersion = VK_API_VERSION_1_1};
- VkInstanceCreateInfo create = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
- VkResult result = vkCreateInstance(&create, NULL, &instance);
- ps5log("renderer vkCreateInstance result=%d", result);
- if (result != VK_SUCCESS) return NULL;
+ /* A replacement after a device loss (ps5wl.c server_renderer_replace) makes a new device on the same instance: the lost renderer, kept alive on purpose, still uses it. */
+ const bool first = instance == VK_NULL_HANDLE;
+ if (first) {
+  VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+   .pApplicationName = "ps5wl", .apiVersion = VK_API_VERSION_1_1};
+  VkInstanceCreateInfo create = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+  VkResult result = vkCreateInstance(&create, NULL, &instance);
+  ps5log("renderer vkCreateInstance result=%d", result);
+  if (result != VK_SUCCESS) return NULL;
+ }
  VkPhysicalDevice physical; uint32_t count = 1;
- result = vkEnumeratePhysicalDevices(instance, &count, &physical);
- if (result != VK_SUCCESS || !count) { ps5_renderer_finish(); return NULL; }
+ VkResult result = vkEnumeratePhysicalDevices(instance, &count, &physical);
+ if (result != VK_SUCCESS || !count) { if (first) ps5_renderer_finish(); return NULL; }
  struct wlr_renderer *renderer = wlr_vk_renderer_create_with_instance(instance, physical);
- if (!renderer) { ps5_renderer_finish(); return NULL; }
+ if (!renderer) { if (first) ps5_renderer_finish(); return NULL; }
  *gpu = true;
  return renderer;
 }

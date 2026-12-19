@@ -218,6 +218,20 @@ executable('ps5wl', sources, include_directories: includes,
   link_args: kernel_copy_link_args + ps5wl_only_link_args,
   install_rpath: ps5_install_rpath,
   install: true)
+if not meson.is_cross_build()
+  # Host test of the renderer-loss recovery (tests/renderer-lost.py): the whole compositor in one translation unit with the test's renderer constructors,
+  # and the LD_PRELOAD shim that makes the first VkDevice lost. Neither is built by default.
+  renderer_lost_sources = []
+  foreach source : sources
+    if source != 'src/ps5wl.c'
+      renderer_lost_sources += source
+    endif
+  endforeach
+  executable('renderer-lost-test', ['tests/renderer-lost.c'] + renderer_lost_sources, include_directories: includes,
+    dependencies: deps + [pulse, dependency('vulkan')], build_by_default: false)
+  shared_library('renderer-lost-vk', 'tests/renderer-lost-vk.c',
+    dependencies: [dependency('vulkan').partial_dependency(compile_args: true), cc.find_library('dl')], build_by_default: false)
+endif
 if meson.is_cross_build() and get_option('videoout_zc_probe')
   # Separate console diagnostic, never linked into ps5wl or its session image.
   executable('videoout-zc-probe.elf',

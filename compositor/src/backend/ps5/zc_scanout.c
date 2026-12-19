@@ -747,6 +747,18 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     return owner;
 }
 
+void ps5_zc_scanout_set_renderer(struct ps5_zc_scanout *owner, struct wlr_renderer *renderer, bool keep_old) {
+    owner->renderer = renderer;
+    struct ps5_zc_image *image;
+    wl_list_for_each(image, &owner->images, link) {
+        if (!image->buffer || !image->texture) continue;   /* a failed image keeps its buffer and texture until it is destroyed: it follows too */
+        struct wlr_texture *old = image->texture;
+        image->texture = wlr_texture_from_buffer(renderer, image->buffer);
+        if (!keep_old) wlr_texture_destroy(old);
+        if (!image->texture) image_fail(image, EINVAL);
+    }
+}
+
 void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
     if (!owner) return;
     ps5_backend_set_vblank(owner->backend, NULL, NULL);

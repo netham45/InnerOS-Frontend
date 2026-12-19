@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 struct wl_display;
 struct wlr_backend;
@@ -36,6 +37,10 @@ int ps5_zc_scanout_line(char *buf, size_t n);
 /* The render of the commit `commit_seq` completed (the backend submitted its flip): answer `done` for the frames it composed
  * and release images destroyed while it was in flight. Must follow every output commit that carried a buffer exactly once. */
 void ps5_zc_scanout_render_complete(struct ps5_zc_scanout *owner, uint32_t commit_seq);
+/* The renderer was replaced after a device loss: every live image's import texture is made again by the new renderer. keep_old: the lost renderer's texture is not destroyed (the console: its
+ * device may still read the image and the renderer is kept for the life of the process; the texture keeps the image's buffer, so its gpud ticket stays until then). Without it the old texture
+ * is destroyed (the old renderer must still be alive: destroy it afterwards). An image the new renderer cannot import is failed like any other (the guest's present is answered with failed). */
+void ps5_zc_scanout_set_renderer(struct ps5_zc_scanout *owner, struct wlr_renderer *renderer, bool keep_old);
 /* Frame watchdog: report (once each, with the stage and what it waits on) every present unanswered for `limit_ns`; returns how many. Runs from the owner's 50 ms timer. */
 unsigned ps5_zc_scanout_stall_report(struct ps5_zc_scanout *owner, uint64_t now_ns, uint64_t limit_ns);
 #if defined(PS5WL_ZC_TRACE) && PS5WL_ZC_TRACE
