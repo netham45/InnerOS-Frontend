@@ -1,0 +1,64 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: an optional ceiling on the DEVICE_LOCAL heap a title is told about (PS5WL_RADV_LOCAL_CAP_MIB)
+
+Unreal sizes its texture-streaming pool from the reported video memory.  Borderlands 4 (collector log collect-pf95b, dev2 of the host-memory line) used 3.4-3.8 GiB of device memory against a
+4.3 GiB DEVICE_LOCAL report, 3.7-5.1 GiB against 5.8-5.9 GiB, 4.1-4.9 GiB against 5.4-6.6 GiB after Mesa 0139 (DEVICE_LOCAL = pool + balloon), and 5.4 GiB after half an hour: about 0.8 MiB of GPU
+memory per reported MiB.  The guest gives that memory up through the balloon, and the whole title has to fit in about 12.7 GiB with Linux, the desktop and the host in it.
+PS5WL_RADV_LOCAL_CAP_MIB=<MiB> caps the heap SIZE (and so the budget) that radv_ps5_heap_sizes_balloon reports for DEVICE_LOCAL; 0 or unset changes nothing.  The GTT-like heap and what the driver can
+place are untouched.  radv_ps5_heap_budget.h is in cache_id.NEUTRAL_HEADERS: the RADV cache id does not change.  Host check: deps/mesa/tests/radv-local-cap.c.
+Console only, untested on the console; off unless the variable is set.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+@@ -4,6 +4,8 @@
+ 
+ #include "radv_ps5_platform.h"
+ 
++#include <stdlib.h>
++
+ struct radv_ps5_heap_bytes {
+    uint64_t local, gtt;
+ };
+@@ -55,17 +57,41 @@
+    return (donated / 5 * 3) & ~(RADV_PS5_PAGE_BYTES - 1);
+ }
+ 
++/* An optional ceiling on the DEVICE_LOCAL heap a title is told about (PS5WL_RADV_LOCAL_CAP_MIB, whole MiB, 0 or unset = none).  Unreal sizes its texture-streaming pool from the reported
++ * video memory: Borderlands 4 used 3.4-3.8 GiB of device memory against a 4.3 GiB report and 4.6-5.4 GiB against 5.4-6.9 GiB (the collector log, collect-pf95b), roughly 0.8 MiB of GPU
++ * memory per reported MiB, and the guest has to give that memory up through the balloon.  The cap changes what is REPORTED (the heap size and so the budget); what the driver can place
++ * is unchanged.  Parsed from the text so the host test can drive it. */
++static inline uint64_t
++radv_ps5_local_cap_bytes(const char *text)
++{
++   if (!text || !*text)
++      return 0;
++   char *end = NULL;
++   const unsigned long long mib = strtoull(text, &end, 10);
++   if (end == text || *end || mib > (UINT64_MAX >> 20))
++      return 0;
++   return (uint64_t)mib << 20;
++}
++
+ /* Add the balloon's capacity to the heaps the title sizes its pools from.  The console has one memory: a buffer the device-local heap cannot place goes to guest RAM through the balloon
+  * (radv_ps5_memory_alloc_bo falls back whatever the domain), so DEVICE_LOCAL is the pool plus what the balloon can serve, exactly as an APU's unified heap, and so is the GTT-like heap. */
+ static inline struct radv_ps5_heap_bytes
+-radv_ps5_heap_sizes_balloon(struct radv_ps5_heap_bytes size, uint64_t capacity)
++radv_ps5_heap_sizes_balloon_capped(struct radv_ps5_heap_bytes size, uint64_t capacity, uint64_t local_cap)
+ {
+    size.local += capacity;
+    if (size.gtt)
+       size.gtt += capacity;
++   if (local_cap && size.local > local_cap)
++      size.local = (local_cap & ~(RADV_PS5_PAGE_BYTES - 1)) ? (local_cap & ~(RADV_PS5_PAGE_BYTES - 1)) : RADV_PS5_PAGE_BYTES;
+    return size;
+ }
+ 
++static inline struct radv_ps5_heap_bytes
++radv_ps5_heap_sizes_balloon(struct radv_ps5_heap_bytes size, uint64_t capacity)
++{
++   return radv_ps5_heap_sizes_balloon_capped(size, capacity, radv_ps5_local_cap_bytes(getenv("PS5WL_RADV_LOCAL_CAP_MIB")));
++}
++
+ /* What the balloon can be asked for beyond the groups already on loan: the capacity left.  A lent group is in the device's usage already (it is a buffer) and is out
+  * of this number: counted once, as usage, never again as headroom. */
+ static inline uint64_t
