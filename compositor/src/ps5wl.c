@@ -53,6 +53,7 @@
 #include "backend/ps5/keyboard_state.h"
 #include "keyroute.h"
 #include "quitprompt.h"
+#include "build_identity.h"
 #include "guest_pointer.h"
 #include "guest_cursor_follow.h"
 #include "guest_mouse.h"
@@ -2852,6 +2853,11 @@ static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
 	if (ps5log_init("ps5wl-compositor", PS5WL_LOG_PORT)) return 1;
+	{
+		char identity[256];
+		ps5wl_build_identity(identity, sizeof(identity));
+		ps5log("%s", identity);   /* the first line of every log: which launcher, kernel and frontend wrote it */
+	}
 	/* The TCP ring and connected PC collector receive every log record.
 	 * Fatal handlers send directly to nonblocking sockets without disk I/O. */
 #if PS5WL_PF
@@ -2893,6 +2899,11 @@ static int compositor_main(int argc, char *argv[]) {
 	ps5log("wlroots logger initialized");
 #else
 	wlr_log_init(WLR_DEBUG, NULL);
+	{
+		char identity[256];
+		ps5wl_build_identity(identity, sizeof(identity));
+		wlr_log(WLR_INFO, "%s", identity);
+	}
 #endif
 	char config_error[256];
 	int config_rc = ps5wl_runtime_load(config_error, sizeof(config_error));

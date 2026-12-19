@@ -73,6 +73,9 @@ jobs:
           PS5WL_SESSION: 'true'
           PS5WL_RUNTIME_DIR: ${{ env.INNEROS_RUNTIME_DIR }}
           PS5WL_VIDEOOUT_ZC_PROBE: 'true'
+          PS5WL_BUILD_VERSION: ${{ github.ref_name }}
+          PS5WL_BUILD_COMMIT: ${{ github.sha }}
+          PS5WL_CORE_TAG: ${{ inputs.core_tag || env.CORE_TAG }}
         run: |
           gpud_flags=(--host3d)
           if [[ "$PS5WL_GPUD_PHASE_HIST" == 1 ]]; then

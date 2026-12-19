@@ -126,6 +126,7 @@ int main(void) {
 		CHECK(count(log, "fe: sce call=map") == 2 && count(log, "fe: sce call=alloc") == 2);   /* seq 5 and 10 */
 		CHECK(count(log, "fe: ctl op=state") == 2 && count(log, "fe: ctl op=boot") == 2);
 		CHECK(count(log, "fe: rammap maps=3") == 2);
+		CHECK(count(log, "fe: ps5wl identity: launcher=") == 1);           /* seq 1 of the 12: once a minute */
 		CHECK(strstr(log, "diag_skipped=7") != NULL && strstr(log, "ctl_inflight=boot/0@1a2b:4321") != NULL);
 		CHECK(strstr(log, "hb_age_ms=40") != NULL);
 		CHECK(strstr(log, "up_ms=0 ") != NULL && strstr(log, "up_ms=11000 ") != NULL);
@@ -143,8 +144,8 @@ int main(void) {
 		}
 		CHECK(longest < FE_BEACON_LINE_MAX + 40);
 	}
-	/* 12 beacons + 12 prt + 12 gpuq + 4 sce + 4 ctl + 2 rammap, no flip line (not linked) */
-	CHECK(lines == 12 + 12 + 12 + 4 + 4 + 2);
+	/* 12 beacons + 12 prt + 12 gpuq + 4 sce + 4 ctl + 2 rammap + 1 identity, no flip line (not linked) */
+	CHECK(lines == 12 + 12 + 12 + 4 + 4 + 2 + 1);
 
 	/* the ring of recent beacons: the last 8, oldest first, newline-terminated */
 	static char recent[8 * (FE_BEACON_LINE_MAX + 2) + 1];

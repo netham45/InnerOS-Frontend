@@ -54,3 +54,11 @@ option('radv_debug', type: 'string', value: '',
   description: 'PS5 diagnostic: RADV_DEBUG set in the ps5wl process before any Vulkan device exists (gpud/Zink and the compositor renderer share it), e.g. nodcc; empty = unset, the default')
 option('alloc_census', type: 'boolean', value: true,
   description: 'Heap accounting: every malloc/mmap of the executable (and of the Mesa DSOs built with the allocation wrappers) booked to its call site, thread and owner context (common/census), reported as pf HEAP_* records, fe/host-memory heap lines and stall dumps; on by default, false builds without')
+option('build_version', type: 'string', value: 'dev',
+  description: 'The frontend release tag, printed in the first log line and every minute (ps5wl identity); CI passes the tag')
+option('build_commit', type: 'string', value: '',
+  description: 'The frontend commit, part of the identity line')
+option('core_tag', type: 'string', value: 'unknown',
+  description: 'The core (InnerOS-Kernel) tag this frontend was built against, part of the identity line')
+option('core_blob_sha', type: 'string', value: '',
+  description: 'sha256 of the core blob the session build seals against, part of the identity line')

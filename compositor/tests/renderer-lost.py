@@ -124,6 +124,7 @@ assert status == 0, status
 assert 'client-exit frames=120 failed=0' in log
 assert 'renderer lost' not in log and 'renderer replaced' not in log
 assert 'renderers_made=1' in log
+assert 'ps5wl identity: launcher=unknown frontend=dev commit=- kernel=unknown blob=-' in log, 'the identity line is missing'
 print('PASS control: no loss, no recovery')
 
 # recover: the first device lost after 40 submissions; once with the lost renderer destroyed (host) and once detached and kept (the console's way)

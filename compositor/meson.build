@@ -4,6 +4,9 @@ project('ps5wl', 'c', version: '0.1.0', license: 'MIT',
 fs = import('fs')
 cc = meson.get_compiler('c')
 add_project_arguments('-D_POSIX_C_SOURCE=200809L', '-DWLR_USE_UNSTABLE', language: 'c')
+# The identity line (src/build_identity.h): which frontend and kernel this executable is.
+add_project_arguments('-DPS5WL_BUILD_VERSION="' + get_option('build_version') + '"', '-DPS5WL_BUILD_COMMIT="' + get_option('build_commit') + '"',
+  '-DPS5WL_CORE_TAG="' + get_option('core_tag') + '"', '-DPS5WL_CORE_BLOB_SHA="' + get_option('core_blob_sha') + '"', language: 'c')
 static_deps = meson.is_cross_build()
 wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)

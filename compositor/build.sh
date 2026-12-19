@@ -136,6 +136,8 @@ if [[ $MODE == ps5 ]]; then
     args+=("-Ddisplay_pipe=${PS5WL_DISPLAY_PIPE:-false}")
     args+=("-Dalloc_census=${PS5WL_ALLOC_CENSUS:-true}")   # heap accounting by thread/owner/module (common/census), on in releases; PS5WL_ALLOC_CENSUS=false for a build without
     args+=("-Dflip_timing=${PS5WL_FLIP_TIMING:-false}")
+    # The identity line of the log (src/build_identity.h); every option set explicitly, Meson retains omitted prior ones.
+    args+=("-Dbuild_version=${PS5WL_BUILD_VERSION:-dev}" "-Dbuild_commit=${PS5WL_BUILD_COMMIT:-}" "-Dcore_tag=${PS5WL_CORE_TAG:-unknown}" "-Dcore_blob_sha=${PS5WL_CORE_BLOB_SHA:-}")
     if [[ ${PS5WL_SESSION:-false} == true ]]; then
         # Guest-session build (ps5wl owns the Linux guest; docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 6.2).  Inputs come from the lkl-kernel tree and the patched loader
         # tree; compositor/tools/stage-session.sh copies them into build/ps5/session-inputs (the build container only mounts this repository).

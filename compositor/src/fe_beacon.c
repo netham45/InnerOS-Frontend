@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "fe_beacon.h"
+#include "build_identity.h"
 #include "ps5log.h"
 #include "pf.h"
 
@@ -359,8 +360,12 @@ void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 	emit_prt(s.rss_kb);
 	emit_radv(&radv_gpuq);
 
-	if (seq % 60 == 1)
+	if (seq % 60 == 1) {
+		char identity[256];
+		ps5wl_build_identity(identity, sizeof(identity));
+		ps5log("fe: %s", identity);   /* once a minute: any log segment says which build wrote it */
 		emit_shader_cache_size();
+	}
 	if (seq % 5 != 0)
 		return;
 	if (ps5wl_heap_account_summary) {
