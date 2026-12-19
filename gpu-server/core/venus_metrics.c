@@ -351,7 +351,7 @@ void venus_command_end(struct venus_metrics *m, bool nested, unsigned op, uint64
     top[i] = (struct venus_slow_cmd){ elapsed, end, m->seqno, m->pending_bytes, op };
 }
 
-struct sched_sample { uint64_t cpu, voluntary, involuntary; bool switches; };
+struct sched_sample { uint64_t cpu, voluntary, involuntary, user_us, sys_us, minflt, majflt; bool switches; };
 static struct sched_sample sample_sched(void)
 {
     struct sched_sample s = { .cpu = venus_thread_cpu_ns() };
@@ -361,6 +361,10 @@ static struct sched_sample sample_sched(void)
         s.switches = true;
         s.voluntary = usage.ru_nvcsw;
         s.involuntary = usage.ru_nivcsw;
+        s.user_us = (uint64_t)usage.ru_utime.tv_sec * 1000000u + (uint64_t)usage.ru_utime.tv_usec;
+        s.sys_us = (uint64_t)usage.ru_stime.tv_sec * 1000000u + (uint64_t)usage.ru_stime.tv_usec;
+        s.minflt = (uint64_t)usage.ru_minflt;
+        s.majflt = (uint64_t)usage.ru_majflt;
     }
 #endif
     return s;
@@ -373,6 +377,10 @@ static void begin_window(struct venus_metrics *m, uint64_t now_ns, uint64_t tick
     m->start_cpu = sched.cpu;
     m->start_block = sched.voluntary;
     m->start_switch = sched.involuntary;
+    m->start_user_us = sched.user_us;
+    m->start_sys_us = sched.sys_us;
+    m->start_minflt = sched.minflt;
+    m->start_majflt = sched.majflt;
     m->cpu_valid = sched.cpu != 0;
     m->sched_valid = sched.switches;
 }
@@ -485,13 +493,18 @@ static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t
         report_span(notify, sizeof(notify), &m->notify, scale);
         ps5log("gpud venus ring ctx=%u ring=%" PRIx64 " final=%u end_mono_ns=%" PRIu64 " wall_us=%" PRIu64 " cpu_us=%" PRId64
                " vcsw=%" PRId64 " ivcsw=%" PRId64 " cap=%u bytes=%" PRIu64
-               " max_bytes=%u near_full=%u top=%" PRIu64 " nested=%" PRIu64 " max_batch_cmds=%u cnt/total_us/max_us batch_wall=%s notify_pickup=%s sampled_batches=%u opcode_every=%u",
+               " max_bytes=%u near_full=%u top=%" PRIu64 " nested=%" PRIu64 " max_batch_cmds=%u cnt/total_us/max_us batch_wall=%s notify_pickup=%s sampled_batches=%u opcode_every=%u user_us=%" PRId64 " sys_us=%" PRId64 " minflt=%" PRId64 " majflt=%" PRId64,
                m->ctx_id, m->ring_id, final, now_ns, elapsed / 1000,
                m->cpu_valid && sched.cpu ? (int64_t)(ELAPSED(sched.cpu, m->start_cpu) / 1000) : INT64_C(-1),
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.voluntary, m->start_block) : INT64_C(-1),
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.involuntary, m->start_switch) : INT64_C(-1),
                m->capacity, m->bytes, m->max_bytes, m->near_full, m->top, m->nested,
-               m->max_commands, batch, notify, m->sampled_batches, m->opcode_every);
+               m->max_commands, batch, notify, m->sampled_batches, m->opcode_every,
+               /* where the CPU went: user vs system (page faults, mmap, the kernel side of a mutex) and the thread's faults; -1 without RUSAGE_THREAD */
+               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.user_us, m->start_user_us) : INT64_C(-1),
+               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.sys_us, m->start_sys_us) : INT64_C(-1),
+               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.minflt, m->start_minflt) : INT64_C(-1),
+               m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.majflt, m->start_majflt) : INT64_C(-1));
         ring_report_cpus(m, scale, elapsed);
         if (m->sampled_batches) {
             report_commands(m, scale, false);

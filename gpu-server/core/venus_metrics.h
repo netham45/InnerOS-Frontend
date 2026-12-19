@@ -54,6 +54,7 @@ extern unsigned venus_ring_opts;
 #define VENUS_PC_OP_BETWEEN UINT32_MAX
 struct venus_metrics {
     uint64_t ring_id, start_ns, start_tick, start_cpu, start_block, start_switch;
+    uint64_t start_user_us, start_sys_us, start_minflt, start_majflt;   /* RUSAGE_THREAD at the window's start: the thread's user / system CPU and its page faults */
     uint32_t ctx_id, capacity, seqno, pending_bytes;
     bool cpu_valid, sched_valid, sample_batch;
     _Atomic bool *pc_in_batch;

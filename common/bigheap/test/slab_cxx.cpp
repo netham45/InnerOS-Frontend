@@ -37,8 +37,14 @@ static void sc_forms(void)
 	Small *s = new Small{1, 2};
 	CHECK(slab_owned(s) && s->a == 1 && s->b == 2);
 	delete s;                                                    /* sized delete: -fsized-deallocation */
-	char *big = new char[4096];
-	CHECK(!slab_owned(big));                                     /* above 2 KiB: the SDK's operator new */
+	char *mid = new char[4096];
+	CHECK(slab_owned(mid) && ps5wl_slab_usable(mid) == 4096);    /* a large slab class (ACO / NIR vectors and chunks) */
+	delete[] mid;
+	char *top = new char[50000];
+	CHECK(slab_owned(top));                                      /* up to 56 KiB */
+	delete[] top;
+	char *big = new char[60000];
+	CHECK(!slab_owned(big));                                     /* above the top class: the SDK's operator new */
 	delete[] big;
 	int *nt = new (std::nothrow) int[10];
 	CHECK(nt && slab_owned(nt));

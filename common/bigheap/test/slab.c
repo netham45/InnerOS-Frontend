@@ -66,11 +66,11 @@ static void sc_basic(void)
 {
 	CHECK(!ps5wl_slab_alloc(64));   /* off until initialised */
 	CHECK(!ps5wl_slab_init(0));
-	CHECK(ps5wl_slab_init(8 * MIB));
+	CHECK(ps5wl_slab_init(64 * MIB));
 	CHECK(ps5wl_slab_init(1 * MIB));   /* the first call wins */
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
-	CHECK(st.max_bytes == 8 * MIB);
+	CHECK(st.max_bytes == 64 * MIB);
 	CHECK(!ps5wl_slab_alloc(PS5WL_SLAB_MAX + 1));
 	for (size_t n = 0; n <= PS5WL_SLAB_MAX; n++) {
 		void *p = ps5wl_slab_alloc(n);
@@ -89,7 +89,7 @@ static void sc_basic(void)
 	CHECK(!ps5wl_slab_usable(NULL));
 	free(sdk);
 	/* the sizes of the classes themselves: a block of exactly a class size is that class, one byte more is the next */
-	static const size_t edges[] = { 16, 32, 128, 160, 256, 320, 512, 640, 1024, 1280, 2048 };
+	static const size_t edges[] = { 16, 32, 128, 160, 256, 320, 512, 640, 1024, 1280, 2048, 2560, 4096, 8192, 10240, 32768, 40960, 57344 };
 	for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
 		void *a = ps5wl_slab_alloc(edges[i]), *b = ps5wl_slab_alloc(edges[i] + 1);
 		CHECK(a && ps5wl_slab_usable(a) == edges[i]);
@@ -107,7 +107,7 @@ static void sc_basic(void)
 	}
 	ps5wl_slab_stats(&st);
 	CHECK(st.alloc_n == st.free_n);
-	CHECK(st.span_live <= 24 + 2);   /* emptied spans went back; at most the retained spare of each of the 24 classes (the loop above) and the 48 byte class's */
+	CHECK(st.span_live <= 24 + 2 + 19 * 16);   /* emptied spans went back; at most the retained spare of each of the 24 small classes (the loop above) and the 48 byte class's, and of the 19 large ones (16 units each) */
 	CHECK(st.span_released > 0);
 }
 
@@ -116,23 +116,23 @@ static void sc_basic(void)
 /* The router counts what reaches the SDK allocator by size, with its time, and what the operator new path declined. */
 static void sc_route_stats(void)
 {
-	CHECK(ps5wl_slab_init(1ull << 20));
+	CHECK(ps5wl_slab_init(16ull << 20));
 	struct ps5wl_route_stats a, b;
 	ps5wl_route_stats_get(&a);
 	void *p[40];
 	for (int i = 0; i < 10; i++) p[i] = ps5wl_malloc(100);          /* the slab */
-	for (int i = 10; i < 20; i++) p[i] = ps5wl_malloc(4096);        /* above the slab: the SDK, bucket 1 */
-	for (int i = 20; i < 30; i++) p[i] = ps5wl_calloc(10, 2500);    /* 25000: bucket 2 */
-	for (int i = 30; i < 40; i++) p[i] = ps5wl_malloc(50000);       /* below the large-block heap's threshold: bucket 3 */
+	for (int i = 10; i < 20; i++) p[i] = ps5wl_malloc(4096);        /* a large slab class: not the SDK */
+	for (int i = 20; i < 30; i++) p[i] = ps5wl_calloc(10, 6000);    /* 60000: above the slab's top class (56 KiB), below the large-block heap's threshold: the SDK, bucket 3 */
+	for (int i = 30; i < 40; i++) p[i] = ps5wl_malloc(70000);       /* the large-block heap is off here: the SDK, bucket 4 */
 	for (int i = 0; i < 40; i++) CHECK(p[i]);
 	for (int i = 0; i < 40; i++) ps5wl_free(p[i]);
-	CHECK(!ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
+	CHECK(!ps5wl_cxx_new(60000) && ps5wl_cxx_new(5000) && ps5wl_cxx_new(64));
 	ps5wl_route_stats_get(&b);
-	CHECK(b.calls[0] == a.calls[0]);
-	CHECK(b.calls[1] - a.calls[1] == 10 && b.calls[2] - a.calls[2] == 10 && b.calls[3] - a.calls[3] == 10);
-	CHECK(b.calls[5] - a.calls[5] == 30);                           /* the 30 frees of SDK blocks */
-	CHECK(b.ticks[1] > a.ticks[1] && b.max_ticks[1] > 0);
-	CHECK(b.cxx_declined[1] - a.cxx_declined[1] == 1);
+	CHECK(b.calls[0] == a.calls[0] && b.calls[1] == a.calls[1] && b.calls[2] == a.calls[2]);
+	CHECK(b.calls[3] - a.calls[3] == 10 && b.calls[4] - a.calls[4] == 10);
+	CHECK(b.calls[5] - a.calls[5] == 20);                           /* the 20 frees of SDK blocks */
+	CHECK(b.ticks[3] > a.ticks[3] && b.max_ticks[3] > 0);
+	CHECK(b.cxx_declined[3] - a.cxx_declined[3] == 1);
 }
 
 static void sc_big_cap(void)
@@ -155,6 +155,27 @@ static void sc_big_cap(void)
 	for (unsigned long i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
 	ps5wl_slab_stats(&st);
 	CHECK(st.alloc_n == st.free_n && st.registry_full == 0);
+}
+
+/* The large classes' 256 KiB spans may hold a quarter of the cap at most: the 16 KiB spans every small block needs are never crowded out by them. */
+static void sc_large_cap(void)
+{
+	CHECK(ps5wl_slab_init(16 * MIB));
+	static void *held[4096];
+	unsigned n = 0;
+	while (n < 4096) {
+		void *p = ps5wl_slab_alloc(32768);   /* 7 blocks to a 256 KiB span */
+		if (!p) break;
+		held[n++] = p;
+	}
+	struct ps5wl_slab_stats st;
+	ps5wl_slab_stats(&st);
+	CHECK(n == 16u * 7u);                                     /* 4 MiB of large spans: 16 spans of 256 KiB, 7 blocks each */
+	CHECK(st.span_live == 4 * MIB / PS5WL_SLAB_SPAN && st.fallback_cap > 0);
+	void *small[1000];
+	for (int i = 0; i < 1000; i++) CHECK((small[i] = ps5wl_slab_alloc(100)));   /* the rest of the cap is still the small classes' */
+	for (int i = 0; i < 1000; i++) CHECK(ps5wl_slab_free(small[i]));
+	for (unsigned i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
 }
 
 static void sc_cap(void)
@@ -190,6 +211,7 @@ struct storm {
 	bool use_router;
 };
 
+static bool storm_large;   /* sc_storm_large: a quarter of the blocks are of the large classes */
 static void *storm_worker(void *arg)
 {
 	struct { struct storm *s; unsigned id; } *a = arg;
@@ -219,7 +241,8 @@ static void *storm_worker(void *arg)
 			w[i].p = NULL;
 		}
 		const uint64_t k = rng_next(&seed);
-		const size_t n = (k & 7) == 0 ? 1 + (k >> 8) % 2048 : 1 + (k >> 8) % 256;
+		size_t n = (k & 7) == 0 ? 1 + (k >> 8) % 2048 : 1 + (k >> 8) % 256;
+		if (storm_large && (k & 24) == 0) n = 2049 + (k >> 8) % (PS5WL_SLAB_MAX - 2048);   /* every fourth block: a large class (2.5 .. 56 KiB) */
 		void *p = s->use_router ? ps5wl_malloc(n) : ps5wl_slab_alloc(n);
 		if (!p) { atomic_fetch_add(&s->failures, 1); continue; }
 		if (((uintptr_t)p & 15) || (s->use_router ? ps5wl_malloc_usable_size(p) : ps5wl_slab_usable(p)) < n) atomic_fetch_add(&s->failures, 1);
@@ -256,6 +279,22 @@ static void run_storm(unsigned threads, unsigned rounds, bool router, double *se
 	if (seconds) *seconds = now_s() - t0;
 	for (unsigned x = 0; x < 64; x++) if (s.xptr[x]) { CHECK(stamp_ok(s.xptr[x], s.xsize[x], s.xtag[x])); if (router) ps5wl_free(s.xptr[x]); else ps5wl_slab_free(s.xptr[x]); }
 	CHECK(atomic_load(&s.failures) == 0);
+}
+
+/* The large classes under threads: 256 KiB spans registered page by page, blocks freed by another thread, spans released and created again, nothing overlapping. */
+static void sc_storm_large(void)
+{
+	CHECK(ps5wl_slab_init(512 * MIB));
+	storm_large = true;
+	double secs;
+	run_storm(12, 150000, false, &secs);
+	struct ps5wl_slab_stats st;
+	ps5wl_slab_stats(&st);
+	CHECK(st.alloc_n == st.free_n && st.double_frees == 0 && st.registry_full == 0 && st.fallback_sdk == 0);
+	CHECK(st.span_new > st.span_released);
+	CHECK(st.span_live <= 32u * 24u + 4u * 19u * 16u);   /* everything is free: the retained span per shard and class, large ones in 4 shards */
+	fprintf(stderr, "storm-large: %llu allocs in %.3f s, %llu spans created, %llu released, peak %llu (16 KiB units)\n", (unsigned long long)st.alloc_n, secs,
+		(unsigned long long)st.span_new, (unsigned long long)st.span_released, (unsigned long long)st.span_peak);
 }
 
 static void sc_storm(void)
@@ -343,11 +382,11 @@ static void sc_router(void)
 {
 	CHECK(ps5wl_slab_init(64 * MIB));
 	/* the router serves small blocks from the slab and everything else from the SDK allocator, and frees each where it came from */
-	void *s = ps5wl_malloc(100), *c = ps5wl_calloc(10, 10), *m = ps5wl_malloc(4096);
+	void *s = ps5wl_malloc(100), *c = ps5wl_calloc(10, 10), *m = ps5wl_malloc(60000);
 	CHECK(s && c && m);
 	CHECK(ps5wl_slab_usable(s) && ps5wl_slab_usable(c) && !ps5wl_slab_usable(m));
 	for (int i = 0; i < 100; i++) CHECK(((unsigned char *)c)[i] == 0);
-	CHECK(ps5wl_malloc_usable_size(s) >= 100 && ps5wl_malloc_usable_size(m) >= 4096);
+	CHECK(ps5wl_malloc_usable_size(s) >= 100 && ps5wl_malloc_usable_size(m) >= 60000);
 	memset(s, 0x11, 100);
 	/* calloc zeroes a recycled block */
 	memset(c, 0xAA, 100);
@@ -355,13 +394,16 @@ static void sc_router(void)
 	void *c2 = ps5wl_calloc(10, 10);
 	CHECK(c2 == c);
 	for (int i = 0; i < 100; i++) CHECK(((unsigned char *)c2)[i] == 0);
-	/* realloc: within the class it stays, it grows into the next class (contents kept), and out of the slab past 2 KiB, and back */
+	/* realloc: within the class it stays, it grows into the next class (contents kept), and out of the slab past 56 KiB, and back */
 	void *r = ps5wl_realloc(s, 90);
 	CHECK(r == s);
 	r = ps5wl_realloc(r, 500);
 	CHECK(r != s && ps5wl_slab_usable(r) >= 500);
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
-	r = ps5wl_realloc(r, 5000);
+	r = ps5wl_realloc(r, 5000);   /* into a large slab class (5120) */
+	CHECK(ps5wl_slab_usable(r) == 5120);
+	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
+	r = ps5wl_realloc(r, 60000);   /* above the slab's top class: out to the SDK allocator */
 	CHECK(!ps5wl_slab_usable(r));
 	for (int i = 0; i < 90; i++) CHECK(((unsigned char *)r)[i] == 0x11);
 	r = ps5wl_realloc(r, 40);   /* an SDK block that shrinks stays with the SDK allocator */
@@ -483,8 +525,11 @@ static void sc_registry_raw(void)
 	for (unsigned i = 0; i < CLUSTER; i++) ps5wl_slab_test_reg_remove(cluster_key[i]);
 	for (unsigned i = 0; i <= CLUSTER; i++) CHECK(!ps5wl_slab_test_reg_find(cluster_key[i]));
 }
+static const char *only;   /* argv[1]: run just the scenarios whose name contains it (the sanitizer runs are slow) */
+
 static int run(void (*fn)(void), const char *name)
 {
+	if (only && !strstr(name, only)) return 0;
 	fflush(NULL);
 	const pid_t pid = fork();
 	if (!pid) { fn(); _exit(0); }
@@ -495,14 +540,17 @@ static int run(void (*fn)(void), const char *name)
 	return ok ? 0 : 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	int bad = 0;
+	if (argc > 1) only = argv[1];
 	bad += run(sc_basic, "basic");
 	bad += run(sc_cap, "cap");
+	bad += run(sc_large_cap, "large-cap");
 	bad += run(sc_big_cap, "big-cap");
 	bad += run(sc_route_stats, "route-stats");
 	bad += run(sc_storm, "storm");
+	bad += run(sc_storm_large, "storm-large");
 	bad += run(sc_registry, "registry");
 	bad += run(sc_registry_raw, "registry-raw");
 	bad += run(sc_router, "router");

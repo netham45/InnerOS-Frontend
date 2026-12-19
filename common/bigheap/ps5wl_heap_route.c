@@ -1,4 +1,4 @@
-/* The process heap: blocks of up to 2 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock, the SDK allocator's one mspace mutex was what
+/* The process heap: blocks of up to 56 KiB come from the sharded small-object heap (ps5wl_slab.c: no global lock, the SDK allocator's one mspace mutex was what
  * the Venus compile rings slept on), blocks of 64 KiB and more from the large-block heap (direct memory on the console), everything else from the SDK allocator
  * (__real_*: GNU ld --wrap of malloc & co.; the host test supplies them).  free, realloc and usable_size route by address.  The compositor's census
  * wrappers (compositor/src/backend/ps5/alloc_site.c) and, through the dynamic exports, the Mesa DSOs (deps/mesa/ps5_alloc_dso_wrap.c) call these, so a

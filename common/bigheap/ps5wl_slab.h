@@ -1,13 +1,16 @@
 /* Small-object heap in front of the SDK allocator.  The SDK's libc heap is one mspace behind one mutex: the Venus compile rings (ACO, NIR and ralloc allocate
  * and free small objects by the million from a dozen threads) spent about 80% of their in-batch time asleep in pthread_mutex_lock under sceLibcMspaceCalloc
- * (10k voluntary context switches a second per ring).  glibc avoids that with per-thread arenas; this layer does it for blocks of up to 2 KiB without
+ * (10k voluntary context switches a second per ring).  glibc avoids that with per-thread arenas; this layer does it for blocks of up to 56 KiB without
  * thread-local storage (the SDK's emulated TLS allocates on first touch) and without a call into the SDK on the hot path:
  *
  *  - 32 shards, a thread's shard is a hash of pthread_self(); each shard has its own spin lock held for a few instructions and, per size class (24 classes,
  *    16 B .. 2 KiB, at most 25% apart), a list of spans that have a free slot.
  *  - a span is 16 KiB from the SDK allocator (the only SDK call, one per ~8-1000 objects), 16 KiB aligned, with a 64 byte header; the objects are carved from it
- *    by a bump index and recycled through the span's own free list.  A free goes to the shard that owns the span (a block may be freed by any thread).
- *  - ownership is by ADDRESS (a pointer's 16 KiB page is looked up in a lock-free registry of spans, validated by a sequence counter), so free, realloc and
+ *    by a bump index and recycled through the span's own free list.  The 19 large classes (2.5 .. 56 KiB, four per power of two) use 256 KiB spans aligned to 256 KiB (a
+ *    block is at least 4 to a span, 10% tail waste at worst), spread over 4 shards, and may hold a quarter of the byte cap in all: a size histogram of RADV / ACO / NIR
+ *    compiles (kvmhost, 12 threads) has 97.9% of the allocations up to 2 KiB and 1.9% between 2 and 64 KiB, with the 32 KiB class (ACO's chunks) the largest in bytes.  A free goes to the shard that owns the span (a block may be freed by any thread).
+ *  - ownership is by ADDRESS (a pointer's 16 KiB page is looked up in a lock-free registry, validated by a sequence counter; a span registers every one of its pages with
+ *    its size order, so a pointer anywhere in a large span finds it), so free, realloc and
  *    usable_size route exactly like the large-block heap's, and a pointer from the SDK allocator or from the large-block heap is simply not ours.
  *  - a span that becomes empty goes back to the SDK allocator unless it is the shard's only span of that class; a byte cap bounds what the layer holds.
  *
@@ -22,7 +25,7 @@
 #include <stdint.h>
 
 #define PS5WL_SLAB_SPAN ((size_t)16384)
-#define PS5WL_SLAB_MAX ((size_t)2048)
+#define PS5WL_SLAB_MAX ((size_t)57344)
 #define PS5WL_SLAB_ALIGN ((size_t)16)   /* every block is 16 byte aligned: what the SDK allocator promises */
 /* The span registry has 2^PS5WL_SLAB_REG_BITS slots and is filled to half at most: 32768 spans = 512 MiB at 16 KiB (a 64 MiB registry of 16384 slots capped the layer at
  * 128 MiB, and its default cap of 64 MiB was full two minutes into a game load). */

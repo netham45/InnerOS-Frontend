@@ -2294,6 +2294,31 @@ The ledger: a slot was one `pthread_self()` value for ever, so a new thread on a
 pooled or wrapped thread ends) now turns the slot into an orphan keyed `pthread_self()|1`: it keeps its owner, role and the bytes its blocks still hold (a `dead=1` heap-thread row: what a finished
 thread left behind), the next thread on the structure claims a fresh slot and starts from zero, and an orphan whose blocks are freed is recycled (`tests/thread-slots.c` in common/census).
 
+## The slab was full after two minutes; large classes; where the compile CPU goes (2026-12-19)
+
+BL4 load log (86 min, four sessions, 12,326 slow pipelines, 171,636 compile-ring PC samples): 72% of the samples are still the SDK allocator's mutex (`libkernel_sys+0xc761`), 98-100% in every load minute,
+because the slab's 64 MiB cap was full (`spans_live=4096`) two minutes into each load: `fb_cap` 7.4M of 9.0M allocations at t=274 s, 19.8M against 19.0M slab allocations at t=395 s.  Ring windows of the same phase
+(`gpud venus ring`, 16 KiB rings): in-batch 84-99% of wall, CPU 35-42% of wall, **11-13 thousand voluntary context switches a second per ring** (an outside-the-load ring: 100-600).
+Fix 1: default cap 384 MiB, registry 65,536 slots (4b05889).  Fix 2 (this change): classes up to 56 KiB.
+
+Size histogram (kvmhost, the real RADV/ACO of the host model compiling the benchmark's UE-style pair with `LD_PRELOAD` counting malloc/calloc/realloc/memalign; operator new ends in malloc):
+91,000 allocations per pipeline (94 MB allocated); by usable size 97.9% up to 2 KiB, 98.4% up to 4 KiB, 98.8% up to 8 KiB, 99.0% up to 16 KiB, **99.6% up to 32 KiB (3,415 calls of the 32 KiB class = ACO's
+chunk size, 111 MB: the largest in bytes)**, 99.8% up to 64 KiB, the last 0.2% above (bigheap).  12 threads for 10 s (197 pipelines): 340,687 calls between 2 KiB and 64 KiB, the sum of the per-class peaks of live bytes
+in that range 168 MB, of which the 32 KiB class alone 12.6 MB live at peak.  So the small classes carry ~98% of the mutex traffic and the large ones ~2% of the calls but half the bytes, and the memory cost of covering
+them is a few partly used spans: 19 large classes x 4 shards x 256 KiB = 19 MiB worst case, bounded by a quarter of the cap (96 MiB at 384 MiB).
+The change (`ps5wl_slab.c`): 19 large classes (2.5, 3, 3.5, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56 KiB), 256 KiB spans aligned to 256 KiB, large classes in shards 0-3, the registry stores every
+16 KiB page of a span with the span's order in the entry's low bits (a pointer anywhere in a large span finds its span from the page it lies in; the span's base is the page rounded down to the span size).
+`ps5wl_cxx_new` (the Mesa DSOs' operator new) follows the slab's range, so ACO's containers up to 56 KiB leave the SDK mutex too; a `delete` of a block above that still reaches the SDK's.
+Host tests (`common/bigheap/test/slab.c`): every size 0..56 KiB, class edges, the quarter cap (`large-cap`), 12 threads x 150k operations with a quarter of the blocks large and a quarter of the frees by another
+thread (`storm-large`), the registry churn and probe-cluster scenarios as before, the router and C++ forms; ASan/UBSan clean; mutants (register only a span's first page, ignore the order on lookup, release only the first
+page, capacity without the header, no quarter cap) each fail a scenario.
+What the console log did NOT give and the benchmark did: kvmhost (Ryzen 7 5700G, Zen 3, 8 cores / 16 threads) compiles one pipeline in 182 ms of CPU with one thread, 213 ms with 4, 363 ms with 8, 511 ms with 12
+(throughput 5.5 / 18 / 21 / 21 pipelines a second): **per-compile CPU grows 2.8x with 12 threads on 8 cores because the SMT siblings and the shared L3 share the work**, with glibc's per-thread arenas and no mutex.
+The console's 382 ms mean CPU per logged create, taken with 12-13 compile rings on 8 cores, is that curve, not an extra cost.  What the mutex costs is the other 55% of wall: the rings were 3.6 of 13 CPUs busy.
+The attainable speed-up from removing the wait is bounded by the machine's compile throughput: about 2x on the console, not more; beyond it only less work helps (fewer variants compiled, a warm persistent cache).
+New in the ring line: `user_us= sys_us= minflt= majflt=` (RUSAGE_THREAD deltas of the ring thread: where the CPU goes, and the page faults); CPU residency per core and CCX was already logged (`gpud venus cpus`), and the
+`census: module` build ids (0af22f9) are in every build since that commit (the log read here predates it).
+
 ## The Venus compile rings sleep on the SDK allocator's mutex; a sharded small-object heap in front of it (2026-12-18)
 
 What the always-on ring profile (`9de5d22f04`) showed.  Sampling every ring of the first Venus-profile sessions (`tools/venus-pc-readout.py --ring-class compile`): the 12-13 compile rings
@@ -2542,3 +2567,44 @@ map calls) maps ONE 2 MiB zero block under every unbound page of vkd3d-proton's 
 the rest, 11.5-12 GiB, is an upper bound on what the process holds ([INFERENCE]: other aliases, such as guest RAM mapped through more than one window, are not excluded; the vmmap census does not itemise direct regions).  Nothing grows without bound: after the last step (2.69 Ms) RSS rises 0.07 GiB in 8 minutes (RADV's game device
 3356 -> 3468 MiB VRAM, win32 buffers +73 MiB, `prt bound` flat at 466 MiB, 155 threads flat).  The beacon now prints `fe: rss-split rss_kb= prt_zero_alias_kb= rss_less_alias_kb=` (the alias is sparse_mib - bound_mib); the compositor's
 `VideoOut pressure` / `own-rss` lines keep reporting the raw RSS, which is why they say 16 GB on a console that cannot hold that much.
+
+### Every way a SUBMIT_3D, or a whole context, fails with 0x1200, and what now says which (2026-12-19)
+
+The BL4 crash at 01:45:36 (guest clock) was one burst of `response 0x1200 (command 0x207)` from the `vkd3d_queue` and `vn_wsi[0,0]` threads of one process within a microsecond.  Stock Linux prints only the response code, so a lost
+context, a context destroyed under a submit, a refusing renderer and a transport error looked alike, and no host log of that time was found (the collector's file has the two `ctx LOST` lines of an earlier ctx 28 and none after; the compositor's ring replays 13 s).  `[INFERENCE]` the
+cause was a host Venus context ending at once; which way is exactly what could not be told.  The error answer now carries the reason, the host and the guest both print it, and `gpud` names the check that closed a connection.
+
+**On the wire.**  The error response's header has 3 spare bytes (`virtio_gpu_ctrl_hdr.padding`, zero before): `padding[0]` = why THIS command failed (`GW_*`), `padding[1]` = why the context it belongs to is gone (`GL_*`), values in
+`core/dev/dev_gpu_why.h` (append only, `tests/virtgpu_why_host.c` checks the guest's name table against the core's).  The guest driver prints both names with the pid in its (rate-limited) error line and keeps a ledger, printed with
+the 15 s `ps5: vgpu fences` line: `ps5: vgpu resp-err n=N lost_ctx=M last resp=0x1200 cmd=0x207 why=ctx-not-live lost=server-eof pid=P`.  That line is in the guest journal, so it survives a collector that was not running.
+
+| path (core, `dev_gpu.c` unless noted) | answer | `why` / `lost` | host line |
+|---|---|---|---|
+| SUBMIT_3D header, size or segment list invalid (`do_submit`) | 0x1205 | bad-submit | counted (`malformed`) |
+| no context with that id (never created or destroyed) | 0x1204 | ctx-unknown | `ps5: gpu SUBMIT_3D refused ctx=N why=ctx-unknown` (1st, 2nd, 4th... within the budget) |
+| context lost earlier | 0x1200 | ctx-not-live / the kind that took it | `ps5: gpu SUBMIT_3D refused ctx=N why=ctx-not-live lost=K origin=func:line refused=R`; at CTX_DESTROY `ps5: gpu ctx destroyed id=N after loss ... refused_submits=R` |
+| ring index beyond the context's rings | 0x1205 | bad-ring | counted |
+| virgl renderer quarantined (sticky vrend error) | 0x1205 | renderer-quarantined | `ps5: gpu virgl renderer quarantined` (existing) |
+| segment list allocation failed | 0x1201 | no-memory | counted |
+| renderer refused the stream, context lives | 0x1205 | stream-rejected | `gpud virgl submit2 rejected` (existing) |
+| malformed virgl stream, context lives | 0x1205 | stream-invalid | counted (`malformed`) |
+| Venus ring sync could not be created | 0x1200 | sync-create / the kind of the errno | `ps5: gpu ctx LOST ... why=` |
+| the submit's wire exchange or fence wait failed | 0x1200 | submit-failed / server-eof, server-timeout, protocol, wire-io, cancelled | `ps5: gpu ctx LOST id cap origin=func:line why=K [wire phase err]` |
+| waiting for the server (SUBMIT_STATUS, attach, blob) when the context was lost or destroyed (`ctx_release`) | 0x1200 | pending-lost / the kind, or `destroyed` | the LOST line, or none for a guest CTX_DESTROY |
+| pending fence completed with failure (`ctx_fail_fences`) | 0x1200 | fence-lost / the kind | same |
+
+Loss kinds (`GL_*`): server-eof (gpud closed the connection), server-timeout, protocol (unsolicited bytes, bad reply), wire-io, cancelled, watch-arm (kqueue registration failed), poller-broken (the kqueue wait failed for good:
+every context goes), doorbell-eof, socket-eof (idle socket hit EOF), renderer-reset (the virgl renderer connection was re-established: every virgl context of the old one), retire-proof, blob, attach, transfer, scanout,
+scanout-queue-full, destroyed (CTX_DESTROY with commands still waiting: the guest's process ended under its submits).  Every `ctx_lose()` call site passes its kind; the origin `func:line` is in the host line.
+The host lines share one budget of 8 per 10 s (`GPU_WHY_LINES`); the lines that did not get through are counted into `suppressed=` of the next.  A context that fails at CTX_CREATE (connect, handshake) is in the table as lost with the same
+reason and a `ps5: gpu ctx LOST ... origin=ctx-create` line.
+
+**gpud.**  The core sees only EOF when gpud closes a connection, so gpud's own closing line is the reason: `gpud vtest closing ... reason=R why=W`.  `why` is new and names the check that failed a SUBMIT_CMD2 handler:
+submit-bad-args, submit-bad-batch, submit-pending-limit (4096 unretired fences on one connection), submit-fence-exhausted, submit-sync-invalid, submit-alloc, vrend-fence, core-submit-refused (the Venus context is gone),
+core-fence-refused.  `venus context N lost: render socket or fence watch closed` (the render worker's end) and `venus_context_lost` (shutdown of the connection) are unchanged.  A connection that closes with pending fences or waits is
+now always logged (the first 32, then one per power of two) even when its reason is the routine `peer-recv-eof`: that is the guest's process ending under its submits.
+Correlate a core `ctx LOST` with the gpud line by time and by `name` (the guest process, `lkl-gpu` for the compositor).
+
+Checks (kvmhost): `tests/core_gpu_host.py --only why` (every refusal and the loss kinds from a killed connection), `--only why_storm` (12 lost contexts, 8 lines), `--only lost`, `--only virgl_stream_status_abort`; also with
+`--ctx-trace` and `--asan`; mutants (reason not written, not rate-limited, destroy kind dropped, kinds swapped, ...) each fail one of them.  `[INFERENCE]` the gpud change is untested on the console and was only syntax-checked on the Venus-only
+configuration of `vtest.c` (the virgl configuration needs generated headers the host does not have).

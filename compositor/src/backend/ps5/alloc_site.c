@@ -44,7 +44,7 @@ __attribute__((constructor)) static void bigheap_start(void) {
 	if (cap_mib) ps5wl_bigheap_init(&ps5wl_bigheap_ps5_backend, cap_mib << 20, reserve_mib << 20);
 }
 
-/* Blocks of up to 2 KiB from the sharded small-object heap (common/bigheap/ps5wl_slab.c) unless PS5WL_SLAB_MIB=0: the SDK allocator is one mspace behind one
+/* Blocks of up to 56 KiB from the sharded small-object heap (common/bigheap/ps5wl_slab.c) unless PS5WL_SLAB_MIB=0: the SDK allocator is one mspace behind one
  * mutex and the Venus compile rings slept on it for ~80% of their in-batch time.  The cap (default 384 MiB) is the span memory the layer may hold at once;
  * beyond it the SDK allocator serves, as it does for everything else.  The old 64 MiB default was full two minutes into a BL4 load (heap-slab: spans_live=4096,
  * fb_cap 7.4M of 9.0M allocations at t=274 s, 19.8M of 19.0M at t=395 s): from then on every small block went back to the one mutex the layer exists to avoid. */
