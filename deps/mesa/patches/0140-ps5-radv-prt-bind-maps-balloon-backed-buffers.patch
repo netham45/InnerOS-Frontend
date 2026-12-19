@@ -1,0 +1,53 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: a sparse bind of a balloon-backed buffer maps its groups into the PRT aperture
+
+A BO the balloon lent (guest RAM in 16 KiB groups, or runs of them) has no `pieces` and no single `physical`.  ps5_prt_map() only knew those two, so the bind of such a buffer
+failed ("PRT aperture bind range failed ... balloon=1024 pieces=0"), prt_fail() latched the aperture as broken, the Venus ring answered QueueBindSparse with device_lost and every
+Vulkan device of the process, the compositor's own included, returned VK_ERROR_DEVICE_LOST: "Vulkan scene build failed", the compositor exited and every Linux process died with it
+(pf183).  The balloon only serves BOs since the STARVED path works, which is why this was never seen.  The bind now maps each SDK-adjacent range of the groups under the bound range with
+its own sceKernelMapDirectMemory (ps5_balloon_visit_range, gpu-server/core/ps5_balloon_heap.h; host-tested).
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c	2026-12-19 01:24:20.478020261 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c	2026-12-19 01:24:20.478020261 -0700
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "radv_ps5_platform.h"
+ #include "radv_ps5_direct_ranges.h"
++#include "ps5_balloon_heap.h"
+ #include "radv_ps5_prt_zero.h"
+ 
+ #if defined(__PROSPERO__)
+@@ -371,6 +372,15 @@
+    return true;
+ }
+ 
++/* A buffer the balloon lent (guest RAM in 16 KiB groups, or runs of them: `balloon`, no `pieces`, no single `physical`) is bound the same way a piece buffer is: each maximal range of
++ * SDK-adjacent groups under the bound range is one sceKernelMapDirectMemory at its own offset.  Without this the bind of a balloon-backed sparse buffer failed, prt_fail() latched the PRT
++ * aperture as broken and every Vulkan device in the process (the compositor's own among them) answered VK_ERROR_DEVICE_LOST: the desktop stopped. */
++static bool
++prt_map_balloon_range(void *data, uint64_t offset, uint64_t len, uint64_t sdk_offset)
++{
++   return prt_map_piece(data, offset, len, (int64_t)sdk_offset);
++}
++
+ bool
+ ps5_prt_map(void *address, uint64_t len, const struct radv_ps5_memory *bo, uint64_t off)
+ {
+@@ -390,6 +400,8 @@
+       struct prt_map_data map = {va};
+       if (bo->piece_count)
+          ok = radv_ps5_direct_map_range(bo->pieces, bo->piece_count, off, len, prt_map_piece, &map);
++      else if (bo->balloon_count)
++         ok = ps5_balloon_visit_range(bo->balloon, bo->balloon_count, off, len, prt_map_balloon_range, &map);
+       else
+          ok = bo->physical >= 0 && off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical &&
+               prt_map_piece(&map, 0, len, bo->physical + (int64_t)off);
+@@ -399,7 +411,7 @@
+    else {
+       atomic_fetch_add_explicit(&bind_failure, 1, memory_order_relaxed);
+       char physical[32];
+-      if (bo && !bo->piece_count && bo->physical >= 0 &&
++      if (bo && !bo->piece_count && !bo->balloon_count && bo->physical >= 0 &&
+           off <= (uint64_t)INT64_MAX - (uint64_t)bo->physical)
+          snprintf(physical, sizeof(physical), "0x%016" PRIx64, (uint64_t)bo->physical + off);
+       else

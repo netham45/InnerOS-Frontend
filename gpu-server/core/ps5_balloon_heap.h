@@ -169,4 +169,37 @@ ps5_balloon_retry_visit(struct ps5_balloon_retry_node *list,
     return failed;
 }
 
+/* Visit the SDK ranges that back bytes [off, off + len) of a balloon buffer, in order: `visit(data, offset_in_range, bytes, sdk_offset)` with offset_in_range counted from `off`.  The buffer is its
+ * groups end to end (a group is 16 KiB, a run is one entry of run_groups groups); the 16 KiB pieces are not adjacent in the SDK's direct memory except where the core lent consecutive ones, so a
+ * second mapping of the same pages (the PRT aperture of a sparse bind) is one call per maximal piece-adjacent range, never one physical address.  False when a visit refuses, the range
+ * leaves the buffer, or a group in it is not taken.  Pure: no SDK call here (host-testable). */
+static inline bool
+ps5_balloon_visit_range(const struct ps5_balloon_group *groups, uint32_t count, uint64_t off, uint64_t len,
+                        bool (*visit)(void *, uint64_t, uint64_t, uint64_t), void *data)
+{
+    uint64_t pos = 0, done = 0, run_off = 0, run_len = 0, run_sdk = 0;
+    if (!groups || !len) return false;
+    for (uint32_t i = 0; i < count && done < len; i++) {
+        const uint64_t extent = ps5_balloon_extent_bytes(&groups[i]);
+        const uint64_t from = off + done > pos ? off + done : pos;
+        if (from >= pos + extent) { pos += extent; continue; }
+        if (!groups[i].taken) return false;
+        uint64_t bytes = pos + extent - from;
+        if (bytes > len - done) bytes = len - done;
+        const uint64_t sdk = groups[i].sdk_offset + (from - pos);
+        if (run_len && sdk == run_sdk + run_len) {
+            run_len += bytes;
+        } else {
+            if (run_len && !visit(data, run_off, run_len, run_sdk)) return false;
+            run_off = done;
+            run_len = bytes;
+            run_sdk = sdk;
+        }
+        done += bytes;
+        pos += extent;
+    }
+    if (done != len) return false;
+    return visit(data, run_off, run_len, run_sdk);
+}
+
 #endif
