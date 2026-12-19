@@ -376,7 +376,7 @@ settings (unlisted keys are left to the BOOT recipe):
 | Key | Desktop default | Meaning |
 | --- | --- | --- |
 | `ram.donate_mib` | `5120` | Direct memory to donate, in multiples of 1024 MiB |
-| `ram.boot_slack_mib` | `192` | Keep this much of the donation outside BOOT for hosted page tables |
+| `ram.boot_slack_mib` | `192` (ceiling) | Keep this much of the donation outside BOOT for hosted page tables.  Unset, the app keeps only what the core's page-table reserve needs, max(96 MiB, 1/64 of the donation) (lkl-freebsd `dfcfde539`), at most 192: a 4 GiB donation boots 4000 MiB of guest RAM instead of 3904 |
 | `ram.adaptive` | `1` | `0` requires the full target; `1` may retry progressively smaller whole-GiB donations down to 2 GiB |
 | `vram.mib` | `4096` | Device-local heap target in MiB |
 | `sock.dir` | `/system_tmp` | Socket directory for `wayland-0`, `ps5wl-gpu-0`, `ps5wl-gpu-lkl` and `pulse/native` |
