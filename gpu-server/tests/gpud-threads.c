@@ -61,6 +61,14 @@ static void *churn(void *arg)
     return NULL;
 }
 
+static void *deep_entry(void *unused)
+{
+    volatile char buf[300 * 1024];
+    (void)unused;
+    for (size_t i = 0; i < sizeof(buf); i += 512) buf[i] = 1;
+    return (void *)(uintptr_t)buf[0];
+}
+
 static char captured[4096];
 void ps5log(const char *fmt, ...)
 {
@@ -212,5 +220,22 @@ int main(void)
     printf("after churn: %u slots made, %u free, %u pooled threads left\n", made, freed, live);
     assert(live == 0 && made == freed && made <= 512);
     puts("PASS 16 threads x 300 create/exit/join/adopt cycles: no error, every slot returned");
+
+    /* The slots are painted when they are made and the log line reads the deepest any thread went: a thread that uses 300 KiB shows as 300-500, the quick threads of the
+     * churn as far less than 256. */
+    captured[0] = '\0';
+    ps5wl_gpud_log_threads();
+    unsigned used = 0, over256 = 0;
+    const char *hw = strstr(captured, "used_max_kib=");
+    assert(hw && sscanf(hw, "used_max_kib=%u slots_over_256k=%u", &used, &over256) == 2);
+    assert(used < 150 && over256 == 0);
+    pthread_t deep;
+    assert(!ps5wl_thread_create(&deep, deep_entry, NULL) && !ps5wl_thread_join(deep, NULL));
+    captured[0] = '\0';
+    ps5wl_gpud_log_threads();
+    hw = strstr(captured, "used_max_kib=");
+    assert(hw && sscanf(hw, "used_max_kib=%u slots_over_256k=%u", &used, &over256) == 2);
+    assert(used >= 300 && used < 500 && over256 == 1);
+    puts("PASS stack high-water: a 300 KiB thread reads back as 300-500 KiB (glibc thread start itself is ~70), the others under 150");
     return 0;
 }

@@ -1,4 +1,7 @@
 /* Host heap accounting by owner; see ps5wl_heap_account.h. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE   /* dladdr, Dl_info */
+#endif
 #include "ps5wl_heap_account.h"
 
 #include "pf.h"
@@ -8,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef PS5WL_PS5
+#include <dlfcn.h>
+#endif
 
 enum {
 #define PF_KIND(name, value, fields) name = value,
@@ -169,9 +175,23 @@ void ps5wl_heap_account_tick(uint64_t now_ns)
 
 /* ---- text ---- */
 
-static const char *mod_name(const struct snapshot *s, uint32_t mod)
+/* A site's pc as module+offset.  The census table holds the modules the loader lists; the Mesa DSOs the root loader maps are not in it (their sites came out as "?+0x205...": the
+ * raw pc), but dladdr finds them, as the Venus PC sampler's does, so an unresolved pc is asked of dladdr. */
+static void pc_text(const struct snapshot *s, uint32_t mod, uint64_t off, char *out, size_t n)
 {
-    return mod < s->nmod ? s->mod[mod].name : "?";
+    if (mod < s->nmod) {
+        snprintf(out, n, "%s+0x%llx", s->mod[mod].name, (unsigned long long)off);
+        return;
+    }
+#ifdef PS5WL_PS5
+    Dl_info info;
+    if (off && dladdr((const void *)(uintptr_t)off, &info) && info.dli_fname && info.dli_fbase) {
+        const char *base = strrchr(info.dli_fname, '/');
+        snprintf(out, n, "%.48s+0x%llx", base ? base + 1 : info.dli_fname, (unsigned long long)(off - (uint64_t)(uintptr_t)info.dli_fbase));
+        return;
+    }
+#endif
+    snprintf(out, n, "?+0x%llx", (unsigned long long)off);
 }
 
 static unsigned text_locked(struct snapshot *s, ps5wl_census_emit_fn emit, void *ctx, unsigned level)
@@ -206,9 +226,11 @@ static unsigned text_locked(struct snapshot *s, ps5wl_census_emit_fn emit, void 
             emit(ctx, line); ++lines;
         }
         for (unsigned i = 0; i < s->nsite; ++i) {
-            snprintf(line, sizeof(line), "heap-site: rank=%u pc0=%s+0x%llx pc1=%s+0x%llx live=%llu blocks=%llu", i + 1u,
-                     mod_name(s, s->site[i].mod0), (unsigned long long)s->site[i].off0, mod_name(s, s->site[i].mod1),
-                     (unsigned long long)s->site[i].off1, (unsigned long long)s->site[i].live_bytes, (unsigned long long)s->site[i].live_n);
+            char pc0[96], pc1[96];
+            pc_text(s, s->site[i].mod0, s->site[i].off0, pc0, sizeof(pc0));
+            pc_text(s, s->site[i].mod1, s->site[i].off1, pc1, sizeof(pc1));
+            snprintf(line, sizeof(line), "heap-site: rank=%u pc0=%s pc1=%s live=%llu blocks=%llu", i + 1u, pc0, pc1,
+                     (unsigned long long)s->site[i].live_bytes, (unsigned long long)s->site[i].live_n);
             emit(ctx, line); ++lines;
         }
     }

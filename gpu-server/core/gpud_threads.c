@@ -88,12 +88,38 @@ void ps5wl_gpud_log_threads(void)
 }
 
 /* ---- pooled thread stacks (ps5wl_gpud.h) ----
- * A stack slot is 2 MiB of direct memory, the PS5 default stack size, with its lowest 16 KiB made inaccessible as the guard. Slots are
+ * A stack slot is 1 MiB of direct memory (the PS5 default is 2 MiB, resident in full either way), with its lowest 16 KiB made inaccessible as the guard. Slots are
  * never returned to the SDK: the pool stays at its high-water mark in direct memory (the GPU pool), not in flexible memory, and a slot
- * is reused only after pthread_join of its last thread has returned, when that thread can no longer run on it. */
-#define STACK_BYTES (UINT64_C(2) << 20)
+ * is reused only after pthread_join of its last thread has returned, when that thread can no longer run on it.  The stacks of the threads Mesa and the core start (the
+ * compile rings and workers, the stream workers, the Zink and vrend threads) were measured on the host model at under 100 KiB for the 300 KiB UE-style shaders of the
+ * benchmark (ulimit -s: the compile threads fail at 80 KiB, pass at 96 KiB); used_max_kib on the pool's log line is the real number on the console. */
+#define STACK_BYTES (UINT64_C(1) << 20)
 #define STACK_GUARD UINT64_C(16384)
 #define STACK_SLOTS 512u
+
+/* A new slot is painted with STACK_PAINT from the guard to the top, so the deepest a thread of the slot ever went can be read back (stack_highwater): a stack grows down
+ * from the top, so the untouched part is the bottom and the first word that is not the pattern, scanned from the bottom, is the deepest frame.  The scan reads every
+ * word up to it (about 1 MiB a slot, ~120 slots, every 15 s: some 20 ms of one core); a coarser stride can step over a sparsely written word. */
+#define STACK_PAINT UINT64_C(0xC5A5C5A5DEADC0DE)
+static void stack_paint(void *base)
+{
+    uint64_t *p = (uint64_t *)((char *)base + STACK_GUARD);
+    const uint64_t *end = (uint64_t *)((char *)base + STACK_BYTES);
+    while (p < end) *p++ = STACK_PAINT;
+}
+
+/* KiB of the slot's stack a thread has ever used, folded into the maximum and the counts of slots past 256 KiB and 512 KiB. */
+static void stack_highwater(const void *base, unsigned *max_kib, unsigned *over256, unsigned *over512)
+{
+    const char *low = (const char *)base + STACK_GUARD;
+    const char *top = (const char *)base + STACK_BYTES;
+    const char *at = low;
+    while (at < top && *(const uint64_t *)at == STACK_PAINT) at += sizeof(uint64_t);
+    const unsigned kib = (unsigned)((size_t)(top - at) >> 10);
+    if (kib > *max_kib) *max_kib = kib;
+    if (kib >= 256) ++*over256;
+    if (kib >= 512) ++*over512;
+}
 
 /* Heap accounting (common/census/ps5wl_census.c): weak, absent in a build without the census. */
 extern void ps5wl_census_thread_set(unsigned owner, unsigned role) __attribute__((weak));
@@ -200,6 +226,7 @@ static struct stack_slot *stack_make(void)
         free(slot);
         slot = NULL;
     }
+    if (slot) stack_paint(slot->base);
     pthread_mutex_lock(&pool_lock);
     slots_making--;
     if (slot) slots_made++;
@@ -392,6 +419,11 @@ static void log_thread_stacks(void)
     for (struct pooled_thread *t = threads; t; t = t->next) live++;
     const unsigned made = slots_made, failed = slots_failed;
     pthread_mutex_unlock(&pool_lock);
-    ps5log("gpud thread stacks: direct_slots=%u free=%u pooled_threads=%u fallback=%u slot_bytes=%llu",
-           made, free_count, live, failed, (unsigned long long)STACK_BYTES);
+    unsigned hw_max = 0, hw_ge256 = 0, hw_ge512 = 0;
+    pthread_mutex_lock(&pool_lock);
+    for (struct stack_slot *s = free_slots; s; s = s->next) stack_highwater(s->base, &hw_max, &hw_ge256, &hw_ge512);
+    for (struct pooled_thread *t = threads; t; t = t->next) if (t->stack) stack_highwater(t->stack->base, &hw_max, &hw_ge256, &hw_ge512);
+    pthread_mutex_unlock(&pool_lock);
+    ps5log("gpud thread stacks: direct_slots=%u free=%u pooled_threads=%u fallback=%u slot_bytes=%llu used_max_kib=%u slots_over_256k=%u slots_over_512k=%u",
+           made, free_count, live, failed, (unsigned long long)STACK_BYTES, hw_max, hw_ge256, hw_ge512);
 }

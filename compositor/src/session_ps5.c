@@ -2219,7 +2219,7 @@ static void host_memory_sample(void) {
 			resolved = true;
 		}
 		if (by_device) {
-			char line[2048];
+			char line[4096];
 			const int devices = by_device(line, sizeof(line));
 			wlr_log(WLR_INFO, "host-memory: radv devices=%d %s", devices, line);
 		} else {

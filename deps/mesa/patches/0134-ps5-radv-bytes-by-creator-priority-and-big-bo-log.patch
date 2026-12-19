@@ -1,0 +1,134 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: count a device's buffers by their creator's priority class; log each buffer of 16 MiB or more
+
+The by-device memory line (host-memory: radv devices=) only had sizes: the compositor's and the desktop Zink device each hold two 64 MiB buffers and the log could not say
+who asked for them.  It now carries id= (the device creation ms) and pri[app, query, descr+upload, shader+scratch], the live MiB and buffers by the creator's BO priority
+class (application 0..28, query pools 29, descriptor pools / upload buffers / fences / GS-compute heaps 30, shader arenas / scratch / task rings / command streams 31),
+and the first 400 buffers of 16 MiB or more are logged with size, priority, flags and domain (radv/ps5: big bo ...).  The counters live in radv_ps5_platform.h and
+radv_ps5_winsys.c, so the shader cache id (cache_id.py: NEUTRAL_HEADERS, winsys/ not hashed) does not change.
+---
+diff -r a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-18 20:05:39.768232689 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-18 20:05:39.775432689 -0700
+@@ -399,6 +399,23 @@
+       p_atomic_add(&ws->gpu_only_hist_bytes[hb], bo->memory.bytes);
+    }
+    radv_ps5_account_bo(ws, bo->base.initial_domain, (int64_t)bo->memory.bytes);
++   {
++      /* Who made the bytes: the priority class the caller passed (radv_ps5_pri_class), counted until the buffer dies. */
++      struct radv_ps5_pri_acct *const acct = radv_ps5_pri_acct_of(ws);
++      const unsigned cls = radv_ps5_pri_class(priority);
++      if (acct) {
++         bo->memory.pri_acct = acct;
++         bo->memory.pri_class = (uint8_t)cls;
++         p_atomic_add(&acct->bytes[cls], bo->memory.bytes);
++         p_atomic_inc(&acct->live[cls]);
++      }
++      /* A buffer of 16 MiB or more, the first 400 of the process: its size, priority and flags say which part of the driver or the application asked for it
++       * (the by-device line only has the classes). */
++      static int big_logged;
++      if (bo->memory.bytes >= (UINT64_C(16) << 20) && p_atomic_inc_return(&big_logged) <= 400)
++         fprintf(stderr, "radv/ps5: big bo dev=%llu bytes=%llu priority=%u flags=0x%x domain=0x%x spilled=%u\n", (unsigned long long)ws->created_ms,
++                 (unsigned long long)bo->memory.bytes, priority, (unsigned)flags, (unsigned)bo->base.initial_domain, (unsigned)bo->memory.spilled);
++   }
+ 
+    *out_bo = &bo->base;
+    return VK_SUCCESS;
+@@ -520,6 +537,10 @@
+       p_atomic_add(&ws->gpu_only_hist_bytes[hb], -(int64_t)bo->memory.bytes);
+    }
+    radv_ps5_account_bo(ws, bo->base.initial_domain, -(int64_t)bo->memory.bytes);
++   if (bo->memory.pri_acct) {
++      p_atomic_add(&bo->memory.pri_acct->bytes[bo->memory.pri_class], -(int64_t)bo->memory.bytes);
++      p_atomic_dec(&bo->memory.pri_acct->live[bo->memory.pri_class]);
++   }
+    if (bo->placed) {
+       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+ #ifdef __PROSPERO__
+diff -r a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-12-18 20:05:39.768232689 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-12-18 20:05:39.775432689 -0700
+@@ -42,6 +42,20 @@
+ 
+ struct radv_ps5_shm_map;
+ 
++/* Live bytes and buffers of a device by the priority class of the buffer's creator: the application's (0..28), query pools (29), descriptor pools / upload buffers /
++ * fences, the GS-compute heaps among them (30), shader arenas / scratch / task rings / command streams (31).  Kept per device in radv_ps5_winsys.c
++ * (radv_ps5_pri_acct_of), printed by ps5wl_radv_memory_by_device.  This header is outside the shader cache id (cache_id.py NEUTRAL_HEADERS). */
++struct radv_ps5_pri_acct {
++   uint64_t bytes[4];
++   uint32_t live[4];
++};
++static inline unsigned
++radv_ps5_pri_class(unsigned priority)
++{
++   return priority < 29 ? 0 : priority - 28 > 3 ? 3 : priority - 28;
++}
++struct radv_ps5_pri_acct *radv_ps5_pri_acct_of(const void *winsys);
++
+ struct radv_ps5_memory {
+    /* The CPU mapping, which is also the GPU address. */
+    uint8_t *cpu;
+@@ -70,6 +84,9 @@
+    uint64_t balloon_reserved_from; /* failed GET/map leaves a reserved, unmapped tail */
+    bool balloon_run;    /* RADV_PS5_BALLOON_RUN: balloon[0] is ONE run of consecutive groups, a single contiguous direct-memory range the core can register (ps5wl_radv_direct_export) */
+    bool balloon_window; /* the groups are mapped into the 32-bit window's arena (a window32 BO), not the device-memory region */
++   /* The creator's priority class (radv_ps5_pri_class) and the device's counters it is counted in, while the buffer counts (radv_ps5_buffer_create); NULL: not counted. */
++   struct radv_ps5_pri_acct *pri_acct;
++   uint8_t pri_class;
+ #if defined(__PROSPERO__)
+    bool prt_external; /* sparse VA belongs to the disjoint kernel PRT aperture */
+ #endif
+diff -r a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-18 20:05:39.768232689 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-18 20:05:39.775432689 -0700
+@@ -1141,7 +1141,21 @@
+ #define RADV_PS5_MAX_DEVICES 32
+ static simple_mtx_t radv_ps5_devices_lock = SIMPLE_MTX_INITIALIZER;
+ static struct radv_ps5_winsys *radv_ps5_devices[RADV_PS5_MAX_DEVICES];
++static struct radv_ps5_pri_acct radv_ps5_pri[RADV_PS5_MAX_DEVICES];
+ 
++/* The counters of the device this winsys is (see radv_ps5_pri_class); NULL before the device is registered. */
++struct radv_ps5_pri_acct *
++radv_ps5_pri_acct_of(const void *winsys)
++{
++   struct radv_ps5_pri_acct *acct = NULL;
++   simple_mtx_lock(&radv_ps5_devices_lock);
++   for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++)
++      if (radv_ps5_devices[i] == winsys)
++         acct = &radv_ps5_pri[i];
++   simple_mtx_unlock(&radv_ps5_devices_lock);
++   return acct;
++}
++
+ static void
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
+@@ -1191,6 +1205,19 @@
+                              (unsigned long long)p_atomic_read(&ws->allocs_total));
+       if (n > 0)
+          used = MIN2(size - 1, used + (size_t)n);
++      /* By who asked: app = the application's (priority 0..28), query pools, descr+upload = descriptor pools, upload buffers, fences and the GS-compute heaps (30),
++       * shader+scratch = shader arenas, scratch and task rings, command streams (31); live MiB/buffers.  id is the device's creation time in ms, the one printed with the
++       * "big bo" lines. */
++      if (used + 1 < size) {
++         const struct radv_ps5_pri_acct *const pa = &radv_ps5_pri[i];
++         const int pn = snprintf(out + used, size - used, " id=%llu pri[app=%llu/%u query=%llu/%u descr+upload=%llu/%u shader+scratch=%llu/%u]", (unsigned long long)ws->created_ms,
++                                 (unsigned long long)(p_atomic_read(&pa->bytes[0]) >> 20), p_atomic_read(&pa->live[0]),
++                                 (unsigned long long)(p_atomic_read(&pa->bytes[1]) >> 20), p_atomic_read(&pa->live[1]),
++                                 (unsigned long long)(p_atomic_read(&pa->bytes[2]) >> 20), p_atomic_read(&pa->live[2]),
++                                 (unsigned long long)(p_atomic_read(&pa->bytes[3]) >> 20), p_atomic_read(&pa->live[3]));
++         if (pn > 0)
++            used = MIN2(size - 1, used + (size_t)pn);
++      }
+       for (unsigned b = 0; b < 18 && used + 1 < size; b++) {
+          const uint32_t count = p_atomic_read(&ws->gpu_only_hist[b]);
+          if (!count)
+@@ -1391,6 +1418,7 @@
+    for (unsigned i = 0; i < RADV_PS5_MAX_DEVICES; i++) {
+       if (!radv_ps5_devices[i]) {
+          radv_ps5_devices[i] = ws;
++         memset(&radv_ps5_pri[i], 0, sizeof(radv_ps5_pri[i]));
+          break;
+       }
+    }
