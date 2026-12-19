@@ -19,8 +19,8 @@ hasnt() { if grep -qF -- "$3" "$2"; then bad "$1: unexpected '$3'"; else ok "$1"
 P=$T/proc S=$T/sys B=$T/bin K=$T/kmsg
 mkdir -p "$P" "$S" "$B"
 : > "$K"
-${CC:-cc} -w "-DGS_PROC=\"$P\"" "-DGS_SYS=\"$S\"" "-DGS_BIN=\"$B\"" "-DGS_KMSG=\"$K\"" "$HERE/guest-sampler-dump.c" -o "$T/dump" || exit 2
-for tool in readlink dd od sort uniq ls head timeout tr cat; do ln -s "$(command -v $tool)" "$B/$tool"; done
+${CC:-cc} -w "-DGS_PROC=\"$P\"" "-DGS_SYS=\"$S\"" "-DGS_BIN=\"$B\"" "-DGS_KMSG=\"$K\"" "-DGS_TMPFS_DIRS=\"$T/shm\"" "-DGS_ASSET_ROOT=\"$T/none\"" "$HERE/guest-sampler-dump.c" -o "$T/dump" || exit 2
+for tool in readlink dd od sort uniq ls head timeout tr cat du; do ln -s "$(command -v $tool)" "$B/$tool"; done
 
 # ---- fixtures ----
 w() { mkdir -p "$(dirname "$1")"; cat > "$1"; }
@@ -438,6 +438,15 @@ E
 	printf '1048576\n' > $S/kernel/debug/zswap/stored_pages; printf '0\n' > $S/kernel/debug/zswap/written_back_pages; printf '3\n' > $S/kernel/debug/zswap/pool_limit_hit
 	mkdir -p $S/module/zswap/parameters; printf 'Y\n' > $S/module/zswap/parameters/enabled; printf '20\n' > $S/module/zswap/parameters/max_pool_percent
 	printf 'zstd\n' > $S/module/zswap/parameters/compressor; printf 'zsmalloc\n' > $S/module/zswap/parameters/zpool
+	cat >> $S/kernel/debug/dma_buf/bufinfo <<'E'
+33177600        00000002        00080007        00000006        virtio_gpu        00000316        <none>
+	Attached Devices:
+Total 0 devices attached
+
+33177600        00000002        00080007        00000006        virtio_gpu        00000315        <none>
+4096            00000002        00080007        00000001        udmabuf        00000317        <none>
+E
+	mkdir -p "$T/shm"; head -c 2097152 /dev/zero > "$T/shm/big pool"; head -c 4096 /dev/zero > "$T/shm/small"
 	"$T/dump" memclass > "$O/memclass.sh"
 	"$SH" "$O/memclass.sh" > "$O/memclass.out" 2> "$O/memclass.err"
 	has "memclass: the rollup of the biggest process" "$O/memclass.out" "guest-memclass rollup pid=700 comm=bl4 rss=2000000k pss=1900000k anon=1500000k file=300000k shmem=100000k swap=3000000k"
@@ -457,6 +466,11 @@ E
 	case "$first" in *class=anon*) ok "memclass: ranked by rss+swap (anon 320000 before assets 300000)";; *) bad "memclass: ranking: '$first'";; esac
 	has "memclass: zswap counters (one that is not there reads na)" "$O/memclass.out" "guest-memclass zswap-counters pool_total_size=268435456 stored_pages=1048576 written_back_pages=0 pool_limit_hit=3 reject_compress_poor=na reject_alloc_fail=na"
 	has "memclass: zswap parameters" "$O/memclass.out" "guest-memclass zswap-params enabled=Y max_pool_percent=20 compressor=zstd zpool=zsmalloc"
+	has "memclass: dma-bufs summed by exporter" "$O/memclass.out" "guest-memclass dmabuf exporter=virtio_gpu n=2 total=64800k"
+	has "memclass: another exporter is its own line" "$O/memclass.out" "guest-memclass dmabuf exporter=udmabuf n=1 total=4k"
+	has "memclass: the biggest tmpfs file" "$O/memclass.out" "guest-memclass tmpfs-top 2048k $T/shm/big pool"
+	has "memclass: its directory total" "$O/memclass.out" "guest-memclass tmpfs-top 2052k $T/shm"
+	hasnt "memclass: a host without fincore prints no assets line" "$O/memclass.out" "assets-cache"
 	longest=$(awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }' "$O/memclass.out")
 	[ "$longest" -le 200 ] && ok "memclass: longest line $longest bytes" || bad "memclass: line of $longest bytes"
 	sed 's/\[ -r \\"\$f\\" \] && //; s/\[ -r "\$f" \] && //' "$O/memclass.sh" > "$O/memclass-noguard.sh"

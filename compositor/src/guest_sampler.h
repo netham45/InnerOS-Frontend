@@ -209,6 +209,13 @@
  * files): `guest-memclass pid= comm= class= vmas= size= rss= anon= swap=` for the ten biggest classes by rss+swap.  The smaps read is bounded by `timeout -s KILL 30` when it exists
  * (seq_file hands the kernel's mmap lock back every few mappings, but a game with tens of thousands of mappings is a long read on a guest that is swapping).  The last line is the
  * guest's zswap (debugfs counters and module parameters, `na` where unreadable: the kernel may not have zswap, or debugfs may not be mounted): the pool's size against what it holds. */
+/* Where the tmpfs scan looks and where the game's assets live (the host test points both at its fixture tree). */
+#ifndef GS_TMPFS_DIRS
+#define GS_TMPFS_DIRS "/dev/shm /run /tmp"
+#endif
+#ifndef GS_ASSET_ROOT
+#define GS_ASSET_ROOT "/home"
+#endif
 #define GS_MEMCLASS_SH \
 	"exec 2>/dev/null\n" \
 	"list() { for f in " GS_PROC "/[0-9]*/status; do [ -r \"$f\" ] && printf '%s\\n' \"$f\"; done; }\n" \
@@ -254,7 +261,17 @@
 		"[ -r " GS_SYS "/kernel/debug/zswap/$f ] && IFS= read -r v < " GS_SYS "/kernel/debug/zswap/$f; z=\"$z $f=${v:-na}\"; done\n" \
 	"printf 'guest-memclass zswap-counters%s\\n' \"$z\"\n" \
 	"z=; for f in enabled max_pool_percent compressor zpool; do v=; [ -r " GS_SYS "/module/zswap/parameters/$f ] && IFS= read -r v < " GS_SYS "/module/zswap/parameters/$f; z=\"$z $f=${v:-na}\"; done\n" \
-	"printf 'guest-memclass zswap-params%s\\n' \"$z\"\n"
+	"printf 'guest-memclass zswap-params%s\\n' \"$z\"\n" \
+	/* Who holds the memory that no process owns (meminfo Shmem and Unevictable against the processes' own shmem): dma-bufs by exporter, the biggest tmpfs directories and the assets' page cache. */ \
+	"if [ -r " GS_SYS "/kernel/debug/dma_buf/bufinfo ]; then " GS_BIN "/awk '$1 ~ /^[0-9]+$/ && NF >= 5 { n[$5]++; t[$5]+=$1 } " \
+		"END { for (e in n) printf \"guest-memclass dmabuf exporter=%s n=%d total=%dk\\n\", e, n[e], t[e]/1024 }' " GS_SYS "/kernel/debug/dma_buf/bufinfo; fi\n" \
+	"if [ -x " GS_BIN "/du ] && [ -x " GS_BIN "/sort ] && [ -x " GS_BIN "/head ]; then t=; [ -x " GS_BIN "/timeout ] && t=\"" GS_BIN "/timeout -s KILL 20\"\n" \
+	"$t " GS_BIN "/du -ak " GS_TMPFS_DIRS " | " GS_BIN "/sort -rn | " GS_BIN "/head -n 8 | " GS_BIN "/awk '{ k=$1; sub(/^[0-9]+[ \\t]+/, \"\"); printf \"guest-memclass tmpfs-top %dk %s\\n\", k, substr($0, 1, 120) }'\n" \
+	"fi\n" \
+	"if [ -x " GS_BIN "/fincore ] && [ -x " GS_BIN "/find ] && [ -x " GS_BIN "/xargs ] && [ -x " GS_BIN "/head ]; then t=; [ -x " GS_BIN "/timeout ] && t=\"" GS_BIN "/timeout -s KILL 20\"\n" \
+	"$t " GS_BIN "/find " GS_ASSET_ROOT " -maxdepth 9 -type f \\( -name '*.pak' -o -name '*.utoc' -o -name '*.ucas' \\) | " GS_BIN "/head -n 400 | " GS_BIN "/xargs -r " GS_BIN "/fincore -b -n -o RES,SIZE 2>/dev/null | " \
+		GS_BIN "/awk '{ r+=$1; s+=$2; n++ } END { printf \"guest-memclass assets-cache files=%d resident=%dk size=%dk\\n\", n, r/1024, s/1024 }'\n" \
+	"fi\n"
 
 /* ---- the deep snapshot, stage G (metrics plan section 4) ----
  * One process, at most 300 lines of at most 240 bytes, written to /dev/kmsg as `<6>ps5: deep id=N ...` (level 6 reaches the core's text ring, which drains
