@@ -2427,6 +2427,15 @@ so the next log names them.  (4) Thread stacks: the compile path measured on the
 slot is now 1 MiB (10x the measured need, 117 MiB less direct memory; the SDK default is 2 MiB resident in full either way), slots are painted when made and the `gpud thread stacks:` line reports `used_max_kib` and
 the number of slots past 256 / 512 KiB, so a smaller slot or a larger one is decided from the console's numbers.
 
+**Mesa patch 0135 (the cache-id bump spent on both, 2026-12-19).**  Lazy mesh/task rings: `radv_device.c` no longer makes the 16 MiB mesh publish ring and the 69 MiB emulated task memory at device creation; the first
+command buffer that records a draw needing them makes them (`radv_cmd_buffer.c`, one process-wide lock, an error on the command buffer if the 32-bit-window allocation fails), as upstream makes its rings when a shader
+needs them.  No machine-code copy: `radv_shader_binary_upload` calloc'd `shader->code` for every shader; the serialiser (`radv_shader_code()`) now reads the arena's own bytes where the CPU can read the arena, and the copy
+is kept only for invisible-VRAM uploads, replayable/replayed arenas (the re-upload to a new block), SQTT and fault detection.  Proof on the host model (the benchmark's pipelines through a VkPipelineCache,
+`vkGetPipelineCacheData`): the data of 8 pipelines is byte-identical after its 32-byte header to the unpatched driver's, reloads with 8 cache hits, and the allocator harness counts 43 fewer allocations for 20 pipelines;
+the mesh/task path has no host test (no mesh-shader workload on the model), it is reviewed against its four use sites.  The RADV cache id changes (5515613d... -> 24041650...): the next launch of each game compiles
+its set once more, so ship this together with any other pending hashed Mesa change.  GS-compute heaps are not changed: `radv_cmd_buffer.c` is outside the cache id, so they are not part of this bump, and the next log's
+`pri[...]` line says whether the 64 MiB pairs are GS heaps before a release policy for them is written (a heap per command buffer is kept across resets today).
+
 ### Audit: can a slab block reach an SDK or system routine that frees or reallocs it? (2026-12-18)
 
 Which code allocates through the router: everything statically linked into the compositor (wlroots, libwayland, pixman, xkbcommon, libdrm, libffi, libepoxy, epoll-shim, PulseAudio with speexdsp and libsndfile,

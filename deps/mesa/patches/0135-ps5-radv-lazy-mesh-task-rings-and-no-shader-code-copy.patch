@@ -1,0 +1,280 @@
+From: InnerOS
+Subject: [PATCH] radv: mesh/task rings on first use; no system-memory copy of a shader's code where the arena is readable
+
+CHANGES THE RADV SHADER CACHE ID (radv_shader.c, radv_shader.h, radv_pipeline_cache.c, radv_device.c are in cache_id.py's hash): the first launch after a release with this
+patch compiles every pipeline again.  Batch it with any other pending hashed Mesa change.
+
+1. radv_device.c made the mesh publish ring (16 MiB, zeroed) and the emulated task shaders' memory (69 MiB) at device creation whenever the device enabled meshShader or
+taskShader; upstream makes its task/mesh rings in the queue preamble when a shader needs them.  They are now made by the first command buffer that records a draw that needs
+them (radv_cmd_buffer.c: radv_ms_publish_ring, radv_task_emu_bo, one process-wide lock, a failure sets the command buffer's error).
+2. radv_shader_binary_upload kept a calloc'd copy of every shader's machine code (shader->code: 82 KiB x 1,789 shaders = 147 MB of the console's direct-memory bigheap in a BL4 load).
+It is read by the pipeline cache serialiser, by the re-upload of a shader moved to a replayed address and by the SQTT layer.  Where the shader sits in an arena the CPU
+can read, the arena holds the same bytes: radv_shader_code() returns the copy or the arena bytes, and the copy is kept only for invisible-VRAM uploads, replayable /
+replayed arenas, SQTT and fault detection / keep_shader_info.
+Host model check: the serialised pipeline cache of 8 pipelines is byte-identical to the unpatched driver's after its 32-byte header, and it reloads (8 cache hits).
+---
+diff -r a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+--- a/src/amd/vulkan/radv_cmd_buffer.c	2026-12-18 20:15:14.586896756 -0700
++++ b/src/amd/vulkan/radv_cmd_buffer.c	2026-12-18 20:15:14.586896756 -0700
+@@ -50,6 +50,7 @@
+ #include "util/compiler.h"
+ #include "util/fast_idiv_by_const.h"
+ #include "util/perf/u_trace.h"
++#include "util/simple_mtx.h"
+ 
+ enum {
+    RADV_PREFETCH_VBO_DESCRIPTORS = (1 << 0),
+@@ -11606,6 +11607,70 @@
+    radeon_end();
+ }
+ 
++/* The mesh publish ring (AC_MS_PUBLISH_RING_BYTES) and the emulated task shaders' memory (RADV_TASK_EMU_BYTES): made by the first command buffer that records a draw that
++ * needs them, not at device creation (radv_device.c), so a device that enables mesh or task shaders and never draws with one holds neither (85 MiB of direct memory on the
++ * console).  The ring is zeroed (RADEON_FLAG_ZERO_VRAM), as every draw packet leaves it, and both are read through 32-bit addresses (RADEON_FLAG_32BIT).  A failure sets the
++ * command buffer's error, as a failed device creation would have failed the device. */
++static simple_mtx_t radv_ps5_rings_lock = SIMPLE_MTX_INITIALIZER;
++
++static struct radeon_winsys_bo *
++radv_device_lazy_ring(struct radv_cmd_buffer *cmd_buffer, struct radeon_winsys_bo **slot, uint64_t bytes, enum radeon_bo_flag extra_flags)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   struct radeon_winsys_bo *bo = p_atomic_read(slot);
++   if (bo)
++      return bo;
++
++   simple_mtx_lock(&radv_ps5_rings_lock);
++   bo = *slot;
++   if (!bo) {
++      VkResult result = radv_bo_create(device, NULL, bytes, 4096, RADEON_DOMAIN_VRAM,
++                                       RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT | extra_flags,
++                                       RADV_BO_PRIORITY_SCRATCH, 0, true, &bo);
++      if (result == VK_SUCCESS) {
++         result = device->ws->buffer_make_resident(device->ws, bo, true);
++         if (result != VK_SUCCESS) {
++            radv_bo_destroy(device, NULL, bo);
++            bo = NULL;
++         }
++      } else {
++         bo = NULL;
++      }
++      if (bo)
++         p_atomic_set(slot, bo);
++      else
++         vk_command_buffer_set_error(&cmd_buffer->vk, result);
++   }
++   simple_mtx_unlock(&radv_ps5_rings_lock);
++   return bo;
++}
++
++static struct radeon_winsys_bo *
++radv_ms_publish_ring(struct radv_cmd_buffer *cmd_buffer)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   return radv_device_lazy_ring(cmd_buffer, &device->ms_publish_ring, AC_MS_PUBLISH_RING_BYTES, RADEON_FLAG_ZERO_VRAM);
++}
++
++static uint64_t
++radv_ms_publish_ring_va(struct radv_cmd_buffer *cmd_buffer)
++{
++   const struct radeon_winsys_bo *ring = radv_ms_publish_ring(cmd_buffer);
++   return ring ? radv_buffer_get_va(ring) : 0;
++}
++
++static struct radeon_winsys_bo *
++radv_task_emu_bo(struct radv_cmd_buffer *cmd_buffer)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   if (!device->vk.enabled_features.taskShader || !radv_task_emulated(pdev)) {
++      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return NULL;
++   }
++   return radv_device_lazy_ring(cmd_buffer, &device->task_emu_bo, RADV_TASK_EMU_BYTES, 0);
++}
++
+ ALWAYS_INLINE static void
+ radv_emit_userdata_mesh(struct radv_cmd_buffer *cmd_buffer, const uint32_t x, const uint32_t y, const uint32_t z)
+ {
+@@ -11616,10 +11681,10 @@
+    const bool uses_grid_size = mesh_shader->info.cs.uses_grid_size;
+ 
+    if (mesh_shader->info.ms.draw_records) {
+-      const struct radeon_winsys_bo *ring = radv_cmd_buffer_device(cmd_buffer)->ms_publish_ring;
++      const uint64_t publish_ring = radv_ms_publishes(&mesh_shader->info) ? radv_ms_publish_ring_va(cmd_buffer) : 0;
+       const struct radv_mesh_draw_record record = {
+          .grid = {x, y, z},
+-         .publish_ring = radv_ms_publishes(&mesh_shader->info) ? radv_buffer_get_va(ring) : 0,
++         .publish_ring = publish_ring,
+          .workgroups = (uint64_t)x * y * z,
+       };
+       uint32_t offset;
+@@ -14132,7 +14197,9 @@
+    const struct radv_shader *mesh_shader = cmd_buffer->state.shaders[MESA_SHADER_MESH];
+    if (mesh_shader && radv_ms_publishes(&mesh_shader->info)) {
+       cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_VS_PARTIAL_FLUSH;
+-      radv_cs_add_buffer(device->ws, cs->b, device->ms_publish_ring);
++      struct radeon_winsys_bo *ring = radv_ms_publish_ring(cmd_buffer);
++      if (ring)
++         radv_cs_add_buffer(device->ws, cs->b, ring);
+    }
+ 
+    const VkShaderStageFlags stages =
+@@ -15500,10 +15567,9 @@
+    const struct radv_shader *mesh_shader = cmd_buffer->state.shaders[MESA_SHADER_MESH];
+    assert(mesh_shader);
+ 
+-   const struct radeon_winsys_bo *ring = radv_cmd_buffer_device(cmd_buffer)->ms_publish_ring;
+    return radv_meta_mesh_draw_records(cmd_buffer, info->indirect_va, info->stride, info->count_va, info->count,
+                                       MAX2(mesh_shader->info.ms.prim_parts, 1),
+-                                      radv_ms_publishes(&mesh_shader->info) ? radv_buffer_get_va(ring) : 0, 0, 0, 0);
++                                      radv_ms_publishes(&mesh_shader->info) ? radv_ms_publish_ring_va(cmd_buffer) : 0, 0, 0, 0);
+ }
+ 
+ /* Emulated task shaders (radv_task_emulated). A task draw goes in chunks of up
+@@ -15537,15 +15603,14 @@
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radv_shader *task = cmd_buffer->state.shaders[MESA_SHADER_TASK];
+ 
+-   if (!device->task_emu_bo) {
+-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++   struct radeon_winsys_bo *task_emu_bo = radv_task_emu_bo(cmd_buffer);
++   if (!task_emu_bo)
+       return false;
+-   }
+ 
+    const uint32_t stride = align(MAX2(task->info.cs.task_payload_size, 16), 16);
+    emu->entries = MIN2(RADV_TASK_EMU_MAX_ENTRIES, 1u << util_logbase2(RADV_TASK_EMU_PAYLOAD_BYTES / stride));
+ 
+-   const uint64_t va = radv_buffer_get_va(device->task_emu_bo);
++   const uint64_t va = radv_buffer_get_va(task_emu_bo);
+    emu->records_va = va + RADV_TASK_EMU_RECORDS_OFFSET;
+    emu->draw_ring_va = va + RADV_TASK_EMU_DRAW_RING_OFFSET;
+ 
+@@ -15564,7 +15629,7 @@
+    }
+    emu->rings_va = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + offset;
+ 
+-   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, device->task_emu_bo);
++   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, task_emu_bo);
+    return true;
+ }
+ 
+@@ -15649,7 +15714,7 @@
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+    const struct radv_shader *mesh_shader = cmd_buffer->state.shaders[MESA_SHADER_MESH];
+    const uint64_t publish_ring =
+-      radv_ms_publishes(&mesh_shader->info) ? radv_buffer_get_va(device->ms_publish_ring) : 0;
++      radv_ms_publishes(&mesh_shader->info) ? radv_ms_publish_ring_va(cmd_buffer) : 0;
+ 
+    radv_meta_mesh_draw_records(cmd_buffer, emu->draw_ring_va, AC_TASK_DRAW_ENTRY_BYTES, count_va, count,
+                                MAX2(mesh_shader->info.ms.prim_parts, 1), publish_ring, emu->records_va,
+diff -r a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+--- a/src/amd/vulkan/radv_device.c	2026-12-18 20:15:14.586896756 -0700
++++ b/src/amd/vulkan/radv_device.c	2026-12-18 20:15:14.586896756 -0700
+@@ -1740,35 +1740,11 @@
+          goto fail;
+    }
+ 
+-   /* Zeroed, as every draw packet leaves it; its address goes in a record's
+-    * 32 bits. */
+-   if (device->vk.enabled_features.meshShader && radv_mesh_draw_records_enabled(pdev) &&
+-       !pdev->info.compiler_info.has_ngg_per_prim_params) {
+-      result = radv_bo_create(device, NULL, AC_MS_PUBLISH_RING_BYTES, 4096, RADEON_DOMAIN_VRAM,
+-                              RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_ZERO_VRAM |
+-                                 RADEON_FLAG_32BIT,
+-                              RADV_BO_PRIORITY_SCRATCH, 0, true, &device->ms_publish_ring);
+-      if (result != VK_SUCCESS)
+-         goto fail;
++   /* The mesh publish ring (AC_MS_PUBLISH_RING_BYTES, 16 MiB) and the emulated task shaders' memory (RADV_TASK_EMU_BYTES, 69 MiB) are made by the first command buffer
++    * that needs them (radv_cmd_buffer.c, radv_ms_publish_ring and radv_task_emu_bo), not at device creation as every device that enabled the feature did: a game that
++    * enables mesh shaders and never draws with one, or draws without a task shader, no longer holds 85 MiB of direct memory, as upstream's rings (made in the queue
++    * preamble when a shader needs them) do not. */
+ 
+-      result = device->ws->buffer_make_resident(device->ws, device->ms_publish_ring, true);
+-      if (result != VK_SUCCESS)
+-         goto fail;
+-   }
+-
+-   /* Its records are read through a 32-bit address. */
+-   if (device->vk.enabled_features.taskShader && radv_task_emulated(pdev)) {
+-      result = radv_bo_create(device, NULL, RADV_TASK_EMU_BYTES, 4096, RADEON_DOMAIN_VRAM,
+-                              RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT,
+-                              RADV_BO_PRIORITY_SCRATCH, 0, true, &device->task_emu_bo);
+-      if (result != VK_SUCCESS)
+-         goto fail;
+-
+-      result = device->ws->buffer_make_resident(device->ws, device->task_emu_bo, true);
+-      if (result != VK_SUCCESS)
+-         goto fail;
+-   }
+-
+    if (pdev->info.has_graphics && !(instance->debug_flags & RADV_DEBUG_NO_IB_CHAINING))
+       radv_create_gfx_preamble(device);
+ 
+diff -r a/src/amd/vulkan/radv_pipeline_cache.c b/src/amd/vulkan/radv_pipeline_cache.c
+--- a/src/amd/vulkan/radv_pipeline_cache.c	2026-12-18 20:15:14.586896756 -0700
++++ b/src/amd/vulkan/radv_pipeline_cache.c	2026-12-18 20:15:14.586896756 -0700
+@@ -282,7 +282,7 @@
+ 
+    blob_write_bytes(blob, &binary, sizeof(struct radv_shader_binary_legacy));
+    blob_write_bytes(blob, shader->dbg.statistics, stats_size);
+-   blob_write_bytes(blob, shader->code, code_size);
++   blob_write_bytes(blob, radv_shader_code(shader), code_size);
+    blob_write_bytes(blob, shader->dbg.ir_string, binary.ir_size);
+    blob_write_bytes(blob, shader->dbg.disasm_string, binary.disasm_size);
+    blob_write_bytes(blob, shader->dbg.debug_info, binary.debug_info_size);
+diff -r a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+--- a/src/amd/vulkan/radv_shader.c	2026-12-18 20:15:14.586896756 -0700
++++ b/src/amd/vulkan/radv_shader.c	2026-12-18 20:15:14.586896756 -0700
+@@ -2714,14 +2714,34 @@
+    return layout;
+ }
+ 
++/* A copy of the shader's machine code in system memory (shader->code) is what a pipeline cache is serialised from, what a shader moved to a replayed address is uploaded
++ * from, and what the SQTT layer reads.  Where the shader sits in an arena the CPU can read (no invisible-VRAM upload, device->shader_use_invisible_vram false: the console,
++ * and a GPU with a visible aperture), the arena already holds the same bytes: the serialiser reads them from there (radv_shader_code), and no second copy is made.  The copy
++ * stays when the arena is not readable, when the shader is in a replayable arena (it is re-uploaded to a new block), and when tracing or fault detection read it. */
+ static bool
++radv_shader_keeps_code(const struct radv_device *device, const struct radv_shader *shader)
++{
++   return device->shader_use_invisible_vram || shader->alloc->arena->type != RADV_SHADER_ARENA_DEFAULT || shader->alloc->arena->ptr == NULL ||
++          device->keep_shader_info || device->sqtt.bo;
++}
++
++/* The machine code of a shader: its copy, or the arena's bytes. */
++const void *
++radv_shader_code(const struct radv_shader *shader)
++{
++   return shader->code ? (const void *)shader->code : (const void *)(shader->alloc->arena->ptr + shader->alloc->offset);
++}
++
++static bool
+ radv_shader_binary_upload(struct radv_device *device, const struct radv_shader_binary *binary,
+                           struct radv_shader *shader, void *dest_ptr)
+ {
+-   shader->code = calloc(shader->code_size, 1);
+-   if (!shader->code) {
+-      radv_shader_unref(device, shader);
+-      return false;
++   if (radv_shader_keeps_code(device, shader)) {
++      shader->code = calloc(shader->code_size, 1);
++      if (!shader->code) {
++         radv_shader_unref(device, shader);
++         return false;
++      }
+    }
+ 
+    if (binary->type == RADV_BINARY_TYPE_RTLD) {
+diff -r a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+--- a/src/amd/vulkan/radv_shader.h	2026-12-18 20:15:14.586896756 -0700
++++ b/src/amd/vulkan/radv_shader.h	2026-12-18 20:15:14.586896756 -0700
+@@ -793,6 +793,9 @@
+ /* Returns true on success and false on failure */
+ bool radv_shader_reupload(struct radv_device *device, struct radv_shader *shader);
+ 
++/* The shader's machine code: its system-memory copy, or the arena's bytes when no copy is kept (radv_shader.c, radv_shader_keeps_code). */
++const void *radv_shader_code(const struct radv_shader *shader);
++
+ extern const struct vk_pipeline_cache_object_ops radv_shader_ops;
+ 
+ static inline struct radv_shader *
