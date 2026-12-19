@@ -191,32 +191,29 @@ main(void)
    /* The guest's balloon as system RAM: capacity in the GTT-like heap, headroom in its budget, counted once. */
    {
       const uint64_t cap = radv_ps5_balloon_capacity(8192 * MIB);
-      assert(cap == 2048 * MIB);                                   /* a quarter of the guest's RAM, the core's cap */
+      assert(cap == 4096 * MIB);                                   /* half of the guest's RAM: the core's cap while the GPU is starved, amdgpu's default GTT size */
       const struct radv_ps5_heap_bytes split_size = {.local = 2560 * MIB, .gtt = 3520 * MIB};
       struct radv_ps5_heap_bytes sized = radv_ps5_heap_sizes_balloon(split_size, cap);
       assert(sized.local == split_size.local && sized.gtt == split_size.gtt + cap);
       sized = radv_ps5_heap_sizes_balloon((struct radv_ps5_heap_bytes){.local = 3000 * MIB}, cap);
       assert(sized.local == 3000 * MIB + cap && sized.gtt == 0);   /* unified: the only heap */
       sized = radv_ps5_heap_sizes_balloon(split_size, cap);
-      /* headroom: held minus lent, a sixteenth less for dust, never beyond the capacity left */
-      assert(radv_ps5_balloon_headroom(cap, 0, 0) == 0);
-      assert(radv_ps5_balloon_headroom(cap, (544 * MIB) / 4096, 0) == 512 * MIB);
-      assert(radv_ps5_balloon_headroom(cap, (544 * MIB) / 4096, 272 * MIB) == 256 * MIB);       /* half is lent */
-      assert(radv_ps5_balloon_headroom(cap, (4096 * MIB) / 4096, 0) == cap);                    /* the capacity bounds it */
-      assert(radv_ps5_balloon_headroom(cap, 10, 1 * MIB) == 0 && radv_ps5_balloon_headroom(0, 1000000, 0) == 0);
+      /* headroom: the capacity not on loan, whatever the balloon holds now (the guest supplies the pages when a buffer asks), never negative */
+      assert(radv_ps5_balloon_headroom(cap, 0) == cap);                                          /* an empty balloon still promises the guest's RAM */
+      assert(radv_ps5_balloon_headroom(cap, 272 * MIB) == cap - 272 * MIB);
+      assert(radv_ps5_balloon_headroom(cap, cap) == 0 && radv_ps5_balloon_headroom(cap, cap + MIB) == 0 && radv_ps5_balloon_headroom(0, 0) == 0);
       /* the budget: the pool's headroom as before, the balloon's on top in the GTT-like heap */
       const struct radv_ps5_heap_bytes u = {.local = 1000 * MIB, .gtt = 200 * MIB};
       const struct radv_ps5_heap_bytes plain = radv_ps5_heap_budgets(sized, u, 600 * MIB, 0);
       const struct radv_ps5_heap_bytes with = radv_ps5_heap_budgets(sized, u, 600 * MIB, 512 * MIB);
       assert(with.local == plain.local && with.gtt == plain.gtt + 512 * MIB);
       /* no double count: a 128 MiB buffer is lent (usage up 128 MiB in the GTT heap, headroom down 128 MiB): the budget does not move */
-      const uint64_t held_pages = (544 * MIB) / 4096;
-      const uint64_t before = radv_ps5_balloon_headroom(cap, held_pages, 0);
-      const uint64_t after = radv_ps5_balloon_headroom(cap, held_pages, 128 * MIB);
-      assert(before - after >= 120 * MIB && before - after <= 136 * MIB);
+      const uint64_t before = radv_ps5_balloon_headroom(cap, 0);
+      const uint64_t after = radv_ps5_balloon_headroom(cap, 128 * MIB);
+      assert(before - after == 128 * MIB);
       const struct radv_ps5_heap_bytes b0 = radv_ps5_heap_budgets(sized, u, 600 * MIB, before);
       const struct radv_ps5_heap_bytes b1 = radv_ps5_heap_budgets(sized, (struct radv_ps5_heap_bytes){u.local, u.gtt + 128 * MIB}, 600 * MIB, after);
-      assert(b0.gtt + 16 * MIB >= b1.gtt && b1.gtt + 16 * MIB >= b0.gtt);         /* equal to within the dust rounding of a sixteenth */
+      assert(b0.gtt == b1.gtt && b0.local == b1.local);                           /* the budget does not move */
       /* never above the heap size, whatever the balloon holds */
       const struct radv_ps5_heap_bytes full = radv_ps5_heap_budgets(sized, (struct radv_ps5_heap_bytes){u.local, sized.gtt - 10 * MIB}, 600 * MIB, cap);
       assert(full.gtt <= sized.gtt && full.local <= sized.local);
