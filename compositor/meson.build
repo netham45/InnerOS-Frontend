@@ -144,9 +144,7 @@ if meson.is_cross_build()
       '-Wl,--export-dynamic-symbol=ps5wl_thread_event',
       '-Wl,--export-dynamic-symbol=ps5wl_thread_create',
       '-Wl,--export-dynamic-symbol=ps5wl_thread_join',
-      '-Wl,--export-dynamic-symbol=ps5wl_thread_adopt',
-      # RADV asks before a balloon wait whether this thread holds a renderer lock (Mesa 0136; weak reference; vtest.c).
-      '-Wl,--export-dynamic-symbol=ps5wl_gpud_thread_holds_renderer_lock']
+      '-Wl,--export-dynamic-symbol=ps5wl_thread_adopt']
     sources += ['src/session_start_async.c']
     loader = get_option('loader_src_dir')
     foreach f : ['ml_lib1060.c', 'phase2_router1060.c', 'phase3_module1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c', 'loader_fw_table.c']
