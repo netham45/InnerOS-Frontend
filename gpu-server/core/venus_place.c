@@ -442,9 +442,12 @@ static void load_locked(void)
         memset(&place_cfg, 0, sizeof(place_cfg));
     }
 #ifdef PS5WL_PS5
-    /* On the console the ring and its workers are kept inside one CCX unless the environment or the file says otherwise (`off` is the kill switch). */
+    /* On the console the ring and its workers are kept inside one CCX unless the environment or the file says otherwise (`off` is the kill switch).  The ring gets the whole
+     * CCX and the workers their two cores of it: tests/ring-bench/place-bench.c (kvmhost, a ring at a priority above 14 vCPU-like threads) finds a ring pinned to one SMT pair
+     * 3-7% slower than a free one (it never migrates anyway, and a free ring takes an idle core instead of the pair whose sibling is busy), and a CCX-sized set the same as free. */
     if (!text) {
-        for (unsigned role = 0; role < VENUS_PLACE_ROLES; role++) place_cfg.automatic[role] = true;
+        place_cfg.whole_ccx[VENUS_PLACE_RING] = true;
+        place_cfg.automatic[VENUS_PLACE_WORKER] = true;
         place_default = true;
     }
 #endif

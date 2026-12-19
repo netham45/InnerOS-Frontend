@@ -1702,6 +1702,20 @@ threads), the workers the next two cores of the same CCX, and logs `gpud venus p
 the probe not done in 100 ms, a CPU of the pool unknown) it falls back to the old guess of SMT pairs (CPUs 2k, 2k+1: ring 6-7, workers 4-5 and 2-3 on the console's 0-12 less the gated 9 and 11), which is
 what the console's own map gives (next paragraph).
 
+**Does pinning the ring to a core pair cut its per-command cost?  No, in the model; the default is now the whole CCX for the ring (`tests/ring-bench/place-bench.c`).**  A ring thread replays frames
+of commands (a table slot, a 96-byte object, the driver's 192-byte struct, a store, ~100 ns of arithmetic, a frame touching a random 4000 of 30000 objects, so most lines are a frame old), sleeping 20 us
+between batches of 32 while 0, 8 or 14 vCPU-like threads (3 MiB walked for 400 us, asleep 200 us) run, on kvmhost (Ryzen 7 5700G, 14 online CPUs, the SMT pair 5/13 for the pinned ring).  Per command, ns:
+free / pinned to the pair / pinned to a CCX-sized set of 8 CPUs, the ring at a priority above the competitors (the console's 700 against 740) and the layout compact: 8 competitors 388-394 / 395-422 / 394-405;
+14 competitors 407-449 / 433-462 / 384-457.  Pinned to the pair it is 0-7% slower, never faster; at default priority 8 competitors cost it 4-15%, 14 are within 2%; with no competitor the pair loses up to 20% (a busy
+sibling thread of the pair; the host's background load).  The ring migrates 0.5-0.9 times per 1000 batches at the higher priority anyway (up to 77 per 1000 at the same priority), so there is no L2 to keep warm that
+the scheduler does not already keep, and a free ring picks an idle core where a pinned one shares the pair with whatever runs on the sibling.  Only a competitor-free pair (pin-excl, which gpud cannot arrange:
+it cannot narrow the guest's threads) helps, 10-15% at the same priority.  The host has one L3, so this says nothing about what crossing a CCX costs on the console: that is why the ring is still kept in a CCX
+(L3 locality), but now gets the whole CCX instead of one core pair (`ring=auto` still gives the pair; the workers keep their two cores); `off` remains the kill switch.  The same bench's layout runs, ns per
+command with 8 competitors: objects scattered by a fragmented heap 588-694, objects and driver structs in two contiguous arrays (what size-class slabs give) 483, one arena with each object next to its driver
+struct 372-417: the slab recovers about half of what a compact layout could, the rest needs the driver's own struct next to ours, which Mesa allocates (not ours to place).  A ring-owned arena for the vkr
+objects and wrappers alone is therefore not worth a lifetime change in vkr; size-class slabs in front of the heap (the small-object slab) are the part that is.  All numbers are a model on a host with a
+quiet-ish background (load 3-4): repeat runs differ by up to 10%.
+
 **The console's numbering** (read from the `gpud venus place` lines of the BL4 run, which log the rdtscp number and the APIC id of the CPU each thread was on, verdict=off): `current=1fff` is the numbering of the SDK's pthread affinity calls
 (user CPUs 0-12); rdtscp's aux is that same number; the APIC id is 15 - aux (aux 0 -> apic 15 core 7, aux 2 -> apic 13 core 6, aux 4 -> apic 11 core 5), so CCX 1 (APIC 8-15) is CPUs 0-7, CCX 0 is CPUs 8-15, the SMT pairs are
 (2k, 2k+1), the system-only CPUs are 13-15 and the gated ones 9 and 11 (internal 0-2 and 4, 6 in `docs/PS5_AFFINITY_TEST.md`, whose raw cpuset syscall counts the other way).  The first version of this change had both masks in
