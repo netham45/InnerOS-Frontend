@@ -271,6 +271,12 @@
 	"if [ -x " GS_BIN "/fincore ] && [ -x " GS_BIN "/find ] && [ -x " GS_BIN "/xargs ] && [ -x " GS_BIN "/head ]; then t=; [ -x " GS_BIN "/timeout ] && t=\"" GS_BIN "/timeout -s KILL 20\"\n" \
 	"$t " GS_BIN "/find " GS_ASSET_ROOT " -maxdepth 9 -type f \\( -name '*.pak' -o -name '*.utoc' -o -name '*.ucas' \\) | " GS_BIN "/head -n 400 | " GS_BIN "/xargs -r " GS_BIN "/fincore -b -n -o RES,SIZE 2>/dev/null | " \
 		GS_BIN "/awk '{ r+=$1; s+=$2; n++ } END { printf \"guest-memclass assets-cache files=%d resident=%dk size=%dk\\n\", n, r/1024, s/1024 }'\n" \
+	"fi\n" \
+	/* What the game decided about memory: the engine's own log (OakGame.log under the Proton prefix), the lines about the RHI adapter and its memory, the streaming pool, memory stats and the memory bucket. */ \
+	"if [ -x " GS_BIN "/find ] && [ -x " GS_BIN "/head ]; then t=; [ -x " GS_BIN "/timeout ] && t=\"" GS_BIN "/timeout -s KILL 20\"\n" \
+	"u=$($t " GS_BIN "/find " GS_ASSET_ROOT " -maxdepth 14 -type f -name OakGame.log | " GS_BIN "/head -n 1)\n" \
+	"if [ -n \"$u\" ] && [ -r \"$u\" ]; then $t " GS_BIN "/awk 'BEGIN { n=0 } n < 28 && /(LogRHI|LogD3D12|LogVulkan|LogMemory|LogStreaming|LogTextureStreaming|LogSynthBenchmark|LogInit).*(VRAM|Video|Memory|memory|Pool|pool|Adapter|Physical|Bucket|bucket|GB|MB)|r\\.Streaming|PoolSize/ " \
+		"{ l=$0; sub(/^\\[[^]]*\\]\\[[ 0-9]*\\]/, \"\", l); printf \"guest-memclass uelog %s\\n\", substr(l, 1, 170); n++ }' \"$u\"; fi\n" \
 	"fi\n"
 
 /* ---- the deep snapshot, stage G (metrics plan section 4) ----
