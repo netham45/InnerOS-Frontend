@@ -83,9 +83,69 @@ static void poll_retries(void)
     assert(g.targets == 1 && g.target == PG(512 * MIB * 17 / 16));
 }
 
+/* The GPU is short (an allocation could not get its groups): the TARGETs of the next minute carry the STARVED flag; while the guest has not inflated to the target the same TARGET is sent again every
+ * PS5_BALLOON_REASSERT_MS (the core's own starved window is short); after the minute no flag and no repeats. */
+struct sfake {
+    uint64_t now, target, actual, starve_once;
+    unsigned sets, flagged_sets;
+    bool flag;
+};
+static int s_query(void *c, uint64_t *t, uint64_t *a) { struct sfake *f = c; *t = f->target; *a = f->actual; return 0; }
+static int s_set(void *c, uint64_t want, uint64_t *kept)
+{
+    struct sfake *f = c;
+    f->sets++;
+    f->flagged_sets += f->flag;
+    f->target = *kept = want;
+    return 0;
+}
+static uint64_t s_free(void *c, bool *exact) { (void)c; *exact = true; return 4000 * MIB; }
+static uint64_t s_starved(void *c) { struct sfake *f = c; const uint64_t v = f->starve_once; f->starve_once = 0; return v; }
+static uint64_t s_now(void *c) { struct sfake *f = c; return f->now += 250; }
+static void s_mode(void *c, bool starved) { struct sfake *f = c; f->flag = starved; }
+static void s_note(void *c, const char *w, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in) { (void)c; (void)w; (void)rc; (void)a; (void)b; (void)in; }
+
+static void poll_starved(void)
+{
+    struct sfake f = {.now = 100000};
+    struct ps5_balloon_io io = {.ctx = &f, .query = s_query, .set_target = s_set, .free_bytes = s_free, .lent_bytes = f_zero, .starved_bytes = s_starved,
+                                .contexts = f_ctx, .now_ms = s_now, .note = s_note, .starved = s_mode};
+    struct ps5_balloon_policy p = {0};
+    int last = 1;
+
+    ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == 1 && f.flagged_sets == 0);                    /* the standing reserve: not a starved target */
+    f.actual = f.target;                                           /* the guest inflated it */
+    for (int i = 0; i < 20; i++)
+        ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == 1);                                           /* steady: nothing sent, nothing repeated */
+    f.starve_once = 300 * MIB;                                     /* an allocation found the reserve short */
+    ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == 2 && f.flagged_sets == 1);                    /* the boosted target goes out flagged */
+    const unsigned sent = f.sets;
+    for (int i = 0; i < 19; i++)                                   /* 4.75 s: the guest holds less than the target, but it is too soon to repeat */
+        ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == sent);
+    ps5_balloon_policy_poll(&p, &io, &last);
+    ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == sent + 1 && f.flagged_sets == 2);             /* 5 s: the same target again, flagged */
+    f.actual = f.target;                                           /* inflated: no more repeats */
+    for (int i = 0; i < 40; i++)
+        ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.sets == sent + 1);
+    f.actual = 0;                                                  /* the guest gave pages back (its own pressure) after the window */
+    for (int i = 0; i < 280; i++)                                  /* past the 60 s window (70 s) */
+        ps5_balloon_policy_poll(&p, &io, &last);
+    const unsigned flagged = f.flagged_sets;
+    for (int i = 0; i < 80; i++)
+        ps5_balloon_policy_poll(&p, &io, &last);
+    assert(f.flagged_sets == flagged && !f.flag);                  /* the demand lapsed: nothing is flagged any more */
+}
+
 int main(void)
 {
     poll_retries();
+    poll_starved();
     struct world w = {.in = {.now_ms = 100000, .direct_free_bytes = 4000 * MIB, .free_exact = true}};
 
     /* No context yet: the standing reserve is held anyway (a game's first buffers come within milliseconds of its context, before a guest can inflate). */

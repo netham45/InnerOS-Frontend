@@ -2647,3 +2647,24 @@ Correlate a core `ctx LOST` with the gpud line by time and by `name` (the guest 
 Checks (kvmhost): `tests/core_gpu_host.py --only why` (every refusal and the loss kinds from a killed connection), `--only why_storm` (12 lost contexts, 8 lines), `--only lost`, `--only virgl_stream_status_abort`; also with
 `--ctx-trace` and `--asan`; mutants (reason not written, not rate-limited, destroy kind dropped, kinds swapped, ...) each fail one of them.  `[INFERENCE]` the gpud change is untested on the console and was only syntax-checked on the Venus-only
 configuration of `vtest.c` (the virgl configuration needs generated headers the host does not have).
+
+### Why "spill to guest memory" did not engage: what the live collector shows at each guest size (2026-12-19)
+
+The guest's RAM and the GPU's direct memory are one 12.28 GB pool (`pool 12280922112 bytes` in every `BO allocation failed`).  RADV's device-local heap is what the guest's donation leaves: **guest RAM 2880 / 3904 / 4928 / 5952 / 6976 / 8000 / 10048 MiB
+gives `RADV device-local target` 7680 / 6656 / 5632 / 4608 / 3584 / 2560 / 512 MiB** (`override_vram_size` 1.5x that).  The spill is the same pool seen from the other side, so there are exactly two ways to place a buffer when the direct pool is dry:
+the SDK's *flexible* memory (`flexible memory configured=1073741824 available=939524096`: 0.9 GiB, per buffer at most 64 MiB, 128 MiB live, and 256 MiB of it left free for the 4K swapchain images: `radv_ps5_spill_fits`)
+and the guest's balloon (groups of guest RAM the guest gave up).  Nothing else exists, and the balloon is the only one that scales with the guest.  What each log shows:
+
+* **10048 MiB guest, device-local 512 MiB** (collector, session at 5377 s): 14 identical 57,638,912-byte allocations and then 33/67 MB ones fail at once: `radv/ps5: direct alloc bytes=57638912 ... largest=37748736 rc=0x80020023 scatter=0
+  scattered_pieces=0 spilled=0 ... (flexible spill live 0 KiB, 0 total)`, `zink: couldn't allocate memory: heap=4`; the balloon was empty (`QUERY target 0 actual 0`), each allocation made one QUERY and returned (13 extra `ctl op=balloon` calls) and there is no
+  `balloon gave up` line: [INFERENCE] this is the build before Mesa 0128 (the allocator read QUERY once, recorded the demand and returned false; no bounded wait).  The heap snapshot at the same time says `balloon_mib=2560 gtt_mib=2871`: RADV advertised
+  2560 MiB of GTT that the guest had not inflated.  The balloon stood at 544 MiB 200 s later, `lent=9 MiB free_direct=2 MiB`: it works, but only after the failures.
+* **3904 MiB guest, live now** (session at 1687 s): the policy asks `target 0 -> 278528 pages (kept 16384 / kept 0)` every 80 s with `free_direct` 59-92 MiB and 6 contexts; the core refuses because the guest is the thing that is short (MemAvailable 421 MiB of 3835,
+  6 GB of 12 GB swap used, `Out of puff! Can't get 1 pages` from the guest driver); RADV logs `balloon gave up after 609 ms: can lend 0 target 0 lent 0` (8 lines).  The core's protections (cap 25 %, the pressure hold, the AIMD ceiling, the
+  MemAvailable raise guard, soft pressure, the inflation give-up after 2 s) are all designed so that the guest wins, and in a swap-bound guest every one of them is true: **the balloon can never engage exactly when the GPU needs it.**
+* BalloonHeapReview's accounting of the 4096 MiB donation session agrees: a balloon of 0 pages, MemTotal 3835 MiB from boot, the game + Wine + Steam + kwin wanting 8-9 GB.
+
+What changed (untested on the console): gpud flags the balloon TARGET `STARVED` for 60 s after an allocation could not be served, and the core then lets the GPU win (cap 50 %, no hold / ceiling / guard, no soft pressure, no give-up; an OOM kill
+still wins), see docs/PS5_GPU_BALLOON.md in lkl-freebsd; RADV's bounded wait is 12 s with a 4 s stall bound (Mesa 0131, was 3 s / 1.5 s).  What it cannot do: take memory the guest does not have without the guest swapping harder.  A guest with less
+RAM than the game's working set stays slow; the donation size is the lever (3649 MiB of direct memory were free after the 4096 MiB donation).  Not done: a kvmhost test with real Vulkan allocations through Venus (kvmhost has no console GPU, no Venus guest);
+what exists is the host model of the allocator + policy (`deps/mesa/tests/radv-balloon-place.c`), the policy's poll test and the core balloon host tests.  Also seen: the root filesystem of kvmhost is 100 % full (the collector's 21 GB log), which will stop the collector.

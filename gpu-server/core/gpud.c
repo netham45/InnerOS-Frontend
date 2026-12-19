@@ -1198,11 +1198,23 @@ static int balloon_io_query(void *ctx, uint64_t *target, uint64_t *actual)
     return rc;
 }
 
+/* Whether the next TARGET carries PS5_BALLOON_F_STARVED (the policy sets it before each one).  A core without the flag answers EINVAL: then it is sent without, for good. */
+static bool balloon_target_starved;
+static bool balloon_starved_flag_refused;
+static void balloon_io_starved_mode(void *ctx, bool starved) { (void)ctx; balloon_target_starved = starved; }
+
 static int balloon_io_set_target(void *ctx, uint64_t want, uint64_t *kept)
 {
     (void)ctx;
-    struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
-    const int rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
+    const bool flagged = balloon_target_starved && !balloon_starved_flag_refused;
+    struct ps5_balloon_ctl target = {.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .flags = flagged ? PS5_BALLOON_F_STARVED : 0, .target_pages = want};
+    int rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
+    if (flagged && (rc == -EINVAL || rc == EINVAL)) {
+        balloon_starved_flag_refused = true;
+        gpud_note("balloon policy: the core does not know the STARVED flag; targets go out without it");
+        target = (struct ps5_balloon_ctl){.size = sizeof(target), .cmd = PS5_BALLOON_TARGET, .target_pages = want};
+        rc = balloon_ctl_fn(PS5_BALLOON_CTL_OP, &target);
+    }
     *kept = target.target_pages;
     return rc;
 }
@@ -1256,7 +1268,7 @@ static void *balloon_policy_main(void *unused)
     (void)unused;
     static const struct ps5_balloon_io io = {
         .query = balloon_io_query, .set_target = balloon_io_set_target, .free_bytes = balloon_io_free, .lent_bytes = balloon_io_lent,
-        .starved_bytes = balloon_io_starved, .contexts = balloon_io_contexts, .now_ms = balloon_io_now, .note = balloon_io_note,
+        .starved_bytes = balloon_io_starved, .contexts = balloon_io_contexts, .now_ms = balloon_io_now, .note = balloon_io_note, .starved = balloon_io_starved_mode,
     };
     struct ps5_balloon_policy policy = {0};
     int last_rc = 1;       /* a QUERY result is logged when it changes, not every tick; the first one always */

@@ -40,6 +40,8 @@
 #define PS5_BALLOON_BOOST_MS       60000u   /* a starved allocation keeps the reserve up this long */
 #define PS5_BALLOON_CLAMP_RETRY_MS 10000u   /* the core refused a raise (guest pressure hold): ask again after this */
 #define PS5_BALLOON_HORIZON_MS     30000u   /* hold what the pool's measured drain would take in this long (Borderlands 4: ~2 GiB in 90 s = 23 MiB/s -> 700 MiB) */
+#define PS5_BALLOON_STARVED_MS     60000u   /* allocations the balloon could not serve: the TARGETs of this long are flagged STARVED (the core lets the GPU win over its guest protections, LKL_BALLOON_F_STARVED) */
+#define PS5_BALLOON_REASSERT_MS    5000u    /* while starved and the guest has not inflated to the target yet, the same TARGET is sent again this often: the core's own starved window is short */
 
 struct ps5_balloon_policy_in {
     uint64_t now_ms;
@@ -60,6 +62,7 @@ struct ps5_balloon_policy {
     uint64_t retry_ms;              /* no raise before this time */
     uint64_t lowered_ms;            /* time of the last step down */
     uint64_t asked_pages;           /* what the last TARGET asked for */
+    uint64_t starved_until_ms, starved_sent_ms;   /* the GPU is starved until / the last TARGET that was sent while it was */
     bool raise_pending;             /* the last TARGET was a raise whose outcome the next tick reads */
     unsigned clamp_streak;          /* consecutive raises the core clamped (the guest is under pressure): the retry window doubles, up to 8x */
     uint64_t last_free, last_ms;    /* the previous exact sample of the free pool */
@@ -197,6 +200,7 @@ struct ps5_balloon_io {
     unsigned (*contexts)(void *ctx);
     uint64_t (*now_ms)(void *ctx);
     void (*note)(void *ctx, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in);
+    void (*starved)(void *ctx, bool starved);                                              /* optional: whether the next TARGET carries the STARVED flag (set before every set_target) */
 };
 
 static inline void
@@ -217,9 +221,21 @@ ps5_balloon_policy_poll(struct ps5_balloon_policy *p, const struct ps5_balloon_i
     in.lent_bytes = io->lent_bytes(io->ctx);
     in.starved_bytes = io->starved_bytes(io->ctx);
     in.contexts = io->contexts(io->ctx);
+    if (in.starved_bytes != 0)
+        p->starved_until_ms = in.now_ms + PS5_BALLOON_STARVED_MS;
+    const bool starved = in.now_ms < p->starved_until_ms;
+    if (io->starved)
+        io->starved(io->ctx, starved);
     uint64_t want = 0, kept = 0;
-    if (ps5_balloon_policy_step(p, &in, &want)) {
+    bool send = ps5_balloon_policy_step(p, &in, &want);
+    if (!send && starved && p->have_asked && in.actual_pages < p->asked_pages && in.now_ms - p->starved_sent_ms >= PS5_BALLOON_REASSERT_MS) {
+        want = p->asked_pages;           /* nothing new to ask, but the guest is still inflating a target the core has to keep honouring while the GPU is short */
+        send = true;
+    }
+    if (send) {
         const int rc = io->set_target(io->ctx, want, &kept);
+        if (starved)
+            p->starved_sent_ms = in.now_ms;
         io->note(io->ctx, "target", rc, want, kept, &in);
     }
 }
