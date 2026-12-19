@@ -2302,6 +2302,10 @@ the guest sees them when its own Venus driver supports them (the guest's Mesa is
 `VK_KHR_pipeline_executable_properties` are offered by the host RADV but are NOT in the allowlist because the Venus protocol (`venus-protocol/vn_protocol_renderer_*.h`, 1.2.0) has no encoder or decoder for them
 (only the generic `vulkan_core.h` types): exposing them needs a newer venus-protocol on both sides, which the guest image would also have to speak.  The extension filter is the intersection of the host list and the allowlist
 (`vkr_physical_device_init_extensions`), nothing of ours removes an extension.
+The guest's Venus is Mesa 26.2.4 (Steam's own `gpu_topology` query in the collector log: `Virtio-GPU Venus (PlayStation 5 GPU (RADV NAVI21))`, `driver_id: k_EGpuDriverId_MesaVenus`, driver_version 26.2.4; llvmpipe LLVM 22.1.2 beside it).
+Our pinned Mesa 26.2.0 (`src/virtio/vulkan/vn_physical_device.c`, `src/virtio/venus-protocol`) is the same series: its Venus driver supports `VK_EXT_graphics_pipeline_library` (on unless `VN_DEBUG=no_gpl`) and
+`VK_EXT_pipeline_creation_cache_control`, and its venus-protocol has no pipeline-binary, shader-module-identifier or pipeline-executable-properties structures or commands, so the guest cannot encode them: the gap is upstream
+Venus's, not ours, and there is nothing to update on the host until a Mesa release adds them to the protocol (the allowlist entry would then be one line plus the regenerated decoders).
 Identity the guest keys its caches by (Steam's Fossilize replay for its pre-cache, vkd3d-proton's pipeline library, DXVK's state cache): vendorID / deviceID / driverVersion pass through from the host RADV (constants of
 the Mesa version and the PS5 device); `pipelineCacheUUID` is RADV's `pdev->cache_uuid`, a hash of `-Dradv-build-id` alone (`radv_device_get_cache_uuid`), which the guest's Venus hashes into its own; the device UUID is
 `ac_compute_device_uuid` over a fixed (invalid) PCI address, the same every boot.  So the guest's caches are valid exactly as long as the RADV cache id is, and nothing is per boot.  Before deps/mesa/cache_id.py ignored the
