@@ -1,0 +1,842 @@
+From: ps5wl contributors
+Subject: [PATCH] mesa_cache_db: an owned database's writes and compactions run beside the lookups
+
+The 2026-12-19 BL4 capture (pf205): at 623-640 s eleven pipeline creates finished together with 17.4 s of wall and 0.2 s of CPU each, and 97 % of the Venus
+main ring's PC samples of that window were in mesa_db_lock; in the 797-1037 s block (2 fps, an idle guest) 9 % of the ring's samples were in it too, in
+mesa_cache_db_read_entry.  Patch 0129 took the file read out of the lookup, but the other things an owned database did under the same lock are slow:
+
+ - the compaction (the database is at its size limit: it drops the least recently used half and rewrites the rest in place): a read and a write of up to half the
+   limit, 512 MiB at the 1 GiB limit, through stdio, with every lookup of the process waiting for it (about 17 s at 60 MB/s);
+ - every write: two write(2) calls (the data file, the index file) and two fflush, with the lookups waiting behind them, on a disk the guest's O_DIRECT swap
+   traffic keeps at 5-15 ms a write;
+ - the eviction score, which sorts every entry of the database under the lock, before every write to a full database.
+
+Now, for an owned database (the console's: one process holds it):
+ - A write takes write_mtx (one writer or compaction at a time) and the database lock only to look for the entry and a place at the end of the files, and to
+   publish the entry in the hash table when both files are written (pwrite, without the lock).  The entry is in the table last: no lookup sees half of it.
+ - A compaction copies the entries that stay (the old order, runs of neighbours in one read) to files of their own, "mesa_cache.db.compact" and ".idx.compact",
+   while the lookups go on reading the old ones, paced to at most MESA_CACHE_DB_COMPACT_MBPS (default 64, 0 = unpaced) so that it does not take the whole disk from
+   the guest; the new files are locked, renamed over the old ones, and only then is the lock taken, for the swap: the hash entries get their new offsets and the
+   evicted ones go, the new streams and descriptors take the old ones' place, the generation moves (a reader or a batch of access times that began before it is
+   dropped or finishes on the old inode, which is whole).  The old files are closed when the readers that took them are gone (reads_busy by file generation).  The
+   writers wait for the compaction, they are background threads.  A copy that fails leaves the old database as it was (the old compaction zapped it) and is not tried
+   again for 30 s; a removal (entry_remove) is the same compaction.
+ - The eviction score copies the times and sizes under the lock and sorts without it.  has_space reads the end of the data file from memory.
+ - The access times of the close are written with pread/pwrite.
+The databases of several processes (not owned) and the file format are unchanged.
+
+Host test: deps/mesa/tests/cache-db-compact.c (cache-db-reads.sh): a database at its limit on real files, readers of the entries that survive (and of ones that go), three
+writers behind the compaction: no lookup waits for it, none misses or returns another entry's bytes, the writers' entries read back, the old descriptors are closed,
+the files hold exactly the survivors and the new entries, a reopened database serves them, a removal drops only its entry.
+---
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -422,6 +422,13 @@
+          goto fail;
+    }
+ 
++   if (db->owned) {
++      /* where the next entry goes (an owned database's writes and compactions work on offsets, not on stream positions) */
++      if (!mesa_db_seek_end(db->cache.file))
++         goto fail;
++      db->data_end = ftell(db->cache.file);
++   }
++
+    if (!reload)
+       mesa_db_unlock(db);
+ 
+@@ -460,11 +467,12 @@
+ }
+ 
+ /* Writes the access times read hits changed in memory to the index file
+- * (owned databases, which do not write one at every hit). */
++ * (owned databases, which do not write one at every hit; with the lock held, at the close). */
+ static bool
+ mesa_db_write_times(struct mesa_cache_db *db)
+ {
+    struct mesa_index_db_file_entry index_entry;
++   const int fd = fileno(db->index.file);
+    bool success = true;
+ 
+    if (!db->dirty_times)
+@@ -476,8 +484,7 @@
+       if (!hash_entry->time_dirty)
+          continue;
+ 
+-      if (!mesa_db_seek(db->index.file, hash_entry->index_db_file_offset) ||
+-          !mesa_db_read(db->index.file, &index_entry) ||
++      if (pread(fd, &index_entry, sizeof(index_entry), hash_entry->index_db_file_offset) != sizeof(index_entry) ||
+           index_entry.cache_db_file_offset != hash_entry->cache_db_file_offset) {
+          success = false;
+          break;
+@@ -485,8 +492,7 @@
+ 
+       index_entry.last_access_time = hash_entry->last_access_time;
+ 
+-      if (!mesa_db_seek(db->index.file, hash_entry->index_db_file_offset) ||
+-          !mesa_db_write(db->index.file, &index_entry)) {
++      if (pwrite(fd, &index_entry, sizeof(index_entry), hash_entry->index_db_file_offset) != sizeof(index_entry)) {
+          success = false;
+          break;
+       }
+@@ -494,7 +500,6 @@
+       hash_entry->time_dirty = false;
+    }
+ 
+-   fflush(db->index.file);
+    if (success)
+       db->dirty_times = 0;
+ 
+@@ -640,17 +645,8 @@
+    void *buffer = NULL;
+    unsigned int i = 0;
+ 
+-   /* An owned database's readers hold no lock: what they read may be about to move (the generation says so), and a batch of access times may be going into
+-    * the index file, which must be done before the files are rewritten. */
+-   if (db->owned) {
+-      p_atomic_inc(&db->generation);
+-      while (p_atomic_read(&db->times_busy))
+-         usleep(200);
+-   }
+ 
+    /* reload index to sync the last access times */
+-   if (db->owned && !mesa_db_write_times(db))
+-      return false;
+    if (!remove_entry && !mesa_db_reload(db))
+       return false;
+ 
+@@ -787,14 +783,6 @@
+       fclose(compacted_cache);
+    free(entries);
+ 
+-   /* An owned database's streams outlive the compaction, which wrote the
+-    * files through others: reopen them, so no buffer holds what was there. */
+-   if (db->owned) {
+-      mesa_db_close_file(&db->cache);
+-      mesa_db_close_file(&db->index);
+-      if (!mesa_db_reopen_file(&db->cache) || !mesa_db_reopen_file(&db->index))
+-         success = false;
+-   }
+ 
+    /* reload compacted index */
+    if (success && !mesa_db_reload(db))
+@@ -832,6 +820,7 @@
+       goto close_locks;
+ 
+    simple_mtx_init(&db->flock_mtx, mtx_plain);
++   simple_mtx_init(&db->write_mtx, mtx_plain);
+ 
+    db->index_db = _mesa_hash_table_u64_create(NULL);
+    if (!db->index_db)
+@@ -845,6 +834,7 @@
+ destroy_hash:
+    _mesa_hash_table_u64_destroy(db->index_db);
+ destroy_mtx:
++   simple_mtx_destroy(&db->write_mtx);
+    simple_mtx_destroy(&db->flock_mtx);
+ 
+    ralloc_free(db->mem_ctx);
+@@ -894,6 +884,12 @@
+ mesa_cache_db_close(struct mesa_cache_db *db)
+ {
+    if (db->owned) {
++      /* a write or a compaction in flight ends first */
++      simple_mtx_lock(&db->write_mtx);
++      simple_mtx_unlock(&db->write_mtx);
++   }
++
++   if (db->owned) {
+       while (p_atomic_read(&db->times_busy))
+          usleep(200);
+    }
+@@ -907,6 +903,7 @@
+    free(db->dirty_list);
+ 
+    _mesa_hash_table_u64_destroy(db->index_db);
++   simple_mtx_destroy(&db->write_mtx);
+    simple_mtx_destroy(&db->flock_mtx);
+    ralloc_free(db->mem_ctx);
+ 
+@@ -962,9 +959,10 @@
+    db->dirty_list[db->dirty_times++] = hash_entry;
+ }
+ 
+-/* With the lock: takes the batch when it is 256 entries and none is being written. Returns its length (0: none). */
++/* With the lock: takes the batch when it is 256 entries and none is being written. Returns its length (0: none). The batch counts as a reader of the files of the
++ * current generation (*slot) until mesa_db_put_times: a compaction's swap waits for those before it closes the old files. */
+ static unsigned
+-mesa_db_take_times(struct mesa_cache_db *db, struct mesa_db_time_update **updates, int *fd, uint32_t *generation)
++mesa_db_take_times(struct mesa_cache_db *db, struct mesa_db_time_update **updates, int *fd, uint32_t *generation, unsigned *slot)
+ {
+    const unsigned count = db->dirty_times;
+ 
+@@ -985,14 +983,16 @@
+    db->dirty_times = 0;
+    *fd = fileno(db->index.file);
+    *generation = p_atomic_read(&db->generation);
++   *slot = db->fgen & 1;
++   p_atomic_inc(&db->reads_busy[*slot]);
+    p_atomic_set(&db->times_busy, 1);
+ 
+    return count;
+ }
+ 
+-/* Without the lock. A compaction that starts meanwhile bumps the generation and waits for times_busy: the rest of the batch is dropped (the times stay in memory). */
++/* Without the lock. A compaction's swap that happens meanwhile bumps the generation: the rest of the batch is dropped (the times stay in memory). */
+ static void
+-mesa_db_put_times(struct mesa_cache_db *db, struct mesa_db_time_update *updates, unsigned count, int fd, uint32_t generation)
++mesa_db_put_times(struct mesa_cache_db *db, struct mesa_db_time_update *updates, unsigned count, int fd, uint32_t generation, unsigned slot)
+ {
+    for (unsigned i = 0; i < count && p_atomic_read(&db->generation) == generation; i++) {
+       ssize_t n = pwrite(fd, &updates[i].time, sizeof(updates[i].time),
+@@ -1002,6 +1002,7 @@
+ 
+    free(updates);
+    p_atomic_set(&db->times_busy, 0);
++   p_atomic_dec(&db->reads_busy[slot]);
+ }
+ 
+ static bool
+@@ -1024,9 +1025,306 @@
+    return true;
+ }
+ 
++static bool
++mesa_db_pwrite(int fd, const void *buffer, size_t size, uint64_t offset)
++{
++   const char *p = buffer;
++
++   while (size) {
++      ssize_t n = pwrite(fd, p, size, offset);
++
++      if (n < 0 && errno == EINTR)
++         continue;
++      if (n <= 0)
++         return false;
++      p += n;
++      size -= n;
++      offset += n;
++   }
++
++   return true;
++}
++
++/* An owned database's compaction (patch 0131).  The old one rewrote the files in place under the database lock: every lookup of the process (the Venus main ring's
++ * pipeline creates among them) waited for a copy of half the cache (512 MiB at the 1 GiB cap), 17 s in the 2026-12-19 BL4 capture (eleven creates finished together
++ * with 17.4 s of wall and 0.2 s of CPU, 97 % of the ring's samples in mesa_db_lock).  Now the kept entries are copied to files of their own (".compact") while the
++ * lookups go on reading the old ones, and the lock is taken for the swap only: the hash entries get their new offsets and the evicted ones go, the new streams and
++ * descriptors take the old ones' place.  The writers wait (write_mtx), they are background threads.  The copy is paced (MESA_CACHE_DB_COMPACT_MBPS, default 64
++ * MiB/s at most, 0 = unpaced) so it does not take the whole disk from the guest.  A copy that fails leaves the old database as it was; the old one zapped it.
++ *
++ * Called with write_mtx and without the database lock. */
++struct mesa_db_snap {
++   struct mesa_index_db_hash_entry *entry;
++   uint64_t hash, time, cache_offset, index_offset, new_cache_offset, new_index_offset;
++   uint32_t size;
++   bool evicted;
++};
++
++static int
++snap_sort_lru(const void *_a, const void *_b, void *arg)
++{
++   const struct mesa_db_snap *a = _a, *b = _b;
++
++   if (a->time == b->time)
++      return 0;
++
++   return a->time > b->time ? 1 : -1;
++}
++
++static int
++snap_sort_offset(const void *_a, const void *_b, void *arg)
++{
++   const struct mesa_db_snap *a = _a, *b = _b;
++
++   if (a->cache_offset == b->cache_offset)
++      return 0;
++
++   return a->cache_offset > b->cache_offset ? 1 : -1;
++}
++
++static bool
++mesa_db_compact_owned(struct mesa_cache_db *db, int64_t free_size,
++                      struct mesa_index_db_hash_entry *remove_entry)
++{
++   const uint64_t header_size = sizeof(struct mesa_db_file_header);
++   struct mesa_index_db_file_entry *old_index = NULL, *new_index = NULL;
++   struct mesa_db_snap *snap = NULL;
++   unsigned n = 0, kept = 0, i;
++   char *tmp_cache_path = NULL, *tmp_index_path = NULL;
++   FILE *new_cache = NULL, *new_index_file = NULL;
++   int new_locks[2] = { -1, -1 };
++   uint64_t index_bytes, out = header_size, uuid, buffer_size = 4u << 20, paced = 0;
++   const uint64_t rate = (uint64_t)debug_get_num_option("MESA_CACHE_DB_COMPACT_MBPS", 64) << 20;
++   uint32_t generation;
++   void *buffer = NULL;
++   bool success = false, renamed = false, corrupt = false;
++   int old_cache_fd, old_index_fd;
++
++   simple_mtx_lock(&db->flock_mtx);
++   if (!db->alive) {
++      simple_mtx_unlock(&db->flock_mtx);
++      return false;
++   }
++   n = _mesa_hash_table_num_entries(&db->index_db->table);
++   snap = n ? calloc(n, sizeof(*snap)) : NULL;
++   if (!snap) {
++      simple_mtx_unlock(&db->flock_mtx);
++      return !n;
++   }
++   i = 0;
++   hash_table_foreach(&db->index_db->table, entry) {
++      struct mesa_index_db_hash_entry *hash_entry = entry->data;
++
++      snap[i++] = (struct mesa_db_snap){
++         .entry = hash_entry, .time = hash_entry->last_access_time, .cache_offset = hash_entry->cache_db_file_offset,
++         .index_offset = hash_entry->index_db_file_offset, .size = hash_entry->size, .evicted = hash_entry == remove_entry,
++      };
++   }
++   index_bytes = db->index.offset - header_size;
++   old_cache_fd = db->lock_fds[0];
++   old_index_fd = db->lock_fds[1];
++   generation = p_atomic_read(&db->generation);
++   simple_mtx_unlock(&db->flock_mtx);
++
++   util_qsort_r(snap, n, sizeof(*snap), snap_sort_lru, NULL);
++   for (i = 0; free_size > 0 && i < n; i++) {
++      free_size -= blob_file_size(snap[i].size);
++      snap[i].evicted = true;
++   }
++   util_qsort_r(snap, n, sizeof(*snap), snap_sort_offset, NULL);
++   for (i = 1; i < n; i++) {
++      if (snap[i].cache_offset == snap[i - 1].cache_offset) {
++         corrupt = true;
++         goto cleanup;
++      }
++   }
++
++   old_index = malloc(index_bytes ? index_bytes : 1);
++   new_index = malloc(n * sizeof(*new_index));
++   if (!old_index || !new_index || !mesa_db_pread(old_index_fd, old_index, index_bytes, header_size))
++      goto cleanup;
++   for (i = 0; i < n; i++) {
++      const uint64_t slot = (snap[i].index_offset - header_size) / sizeof(*old_index);
++
++      if (snap[i].index_offset < header_size || (slot + 1) * sizeof(*old_index) > index_bytes ||
++          !mesa_db_index_entry_valid(&old_index[slot]) ||
++          old_index[slot].cache_db_file_offset != snap[i].cache_offset || old_index[slot].size != snap[i].size)
++         goto cleanup;
++      snap[i].hash = old_index[slot].hash;
++      buffer_size = MAX2(buffer_size, blob_file_size(snap[i].size));
++   }
++   buffer = malloc(buffer_size);
++   if (!buffer)
++      goto cleanup;
++
++   if (asprintf(&tmp_cache_path, "%s.compact", db->cache.path) == -1 ||
++       asprintf(&tmp_index_path, "%s.compact", db->index.path) == -1) {
++      tmp_cache_path = tmp_index_path = NULL;
++      goto cleanup;
++   }
++   new_cache = mesa_db_fopen(tmp_cache_path);
++   new_index_file = mesa_db_fopen(tmp_index_path);
++   if (!new_cache || !new_index_file ||
++       !mesa_db_truncate(new_cache, 0) || !mesa_db_truncate(new_index_file, 0))
++      goto cleanup;
++   uuid = mesa_db_generate_uuid();
++   {
++      struct mesa_cache_db_file header_cache = { .file = new_cache }, header_index = { .file = new_index_file };
++
++      if (!mesa_db_write_header(&header_cache, uuid, false) ||
++          !mesa_db_write_header(&header_index, uuid, false))
++         goto cleanup;
++   }
++
++   /* the kept entries, in file order, a run of neighbours in the old file at a time */
++   for (i = 0; i < n;) {
++      uint64_t run_bytes = 0, at = 0;
++      unsigned j = i;
++
++      if (snap[i].evicted) {
++         i++;
++         continue;
++      }
++      while (j < n && !snap[j].evicted && snap[j].cache_offset == snap[i].cache_offset + run_bytes &&
++             run_bytes + blob_file_size(snap[j].size) <= buffer_size)
++         run_bytes += blob_file_size(snap[j++].size);
++
++      if (!mesa_db_pread(old_cache_fd, buffer, run_bytes, snap[i].cache_offset))
++         goto cleanup;
++      for (unsigned k = i; k < j; k++) {
++         const struct mesa_cache_db_file_entry *cache_entry = (const void *)((const char *)buffer + at);
++         struct mesa_index_db_file_entry index_entry = old_index[(snap[k].index_offset - header_size) / sizeof(*old_index)];
++
++         if (!mesa_db_cache_entry_valid((struct mesa_cache_db_file_entry *)cache_entry) || cache_entry->size != snap[k].size)
++            goto cleanup;
++         index_entry.cache_db_file_offset = out + at;
++         index_entry.last_access_time = snap[k].time;
++         snap[k].new_cache_offset = out + at;
++         snap[k].new_index_offset = header_size + (uint64_t)kept * sizeof(index_entry);
++         new_index[kept++] = index_entry;
++         at += blob_file_size(snap[k].size);
++      }
++      if (!mesa_db_pwrite(fileno(new_cache), buffer, run_bytes, out))
++         goto cleanup;
++      out += run_bytes;
++      i = j;
++
++      paced += run_bytes;
++      if (rate && paced >= (1u << 20)) {
++         usleep(paced * 1000000ull / rate);
++         paced = 0;
++      }
++   }
++   if (!mesa_db_pwrite(fileno(new_index_file), new_index, (uint64_t)kept * sizeof(*new_index), header_size))
++      goto cleanup;
++
++   /* the new files are locked before they take the names, so no other process can have them */
++   new_locks[0] = open(tmp_cache_path, O_RDONLY | O_CLOEXEC);
++   new_locks[1] = open(tmp_index_path, O_RDONLY | O_CLOEXEC);
++   if (new_locks[0] < 0 || new_locks[1] < 0 ||
++       flock(new_locks[0], LOCK_EX | LOCK_NB) < 0 || flock(new_locks[1], LOCK_EX | LOCK_NB) < 0)
++      goto cleanup;
++
++   /* zapped meanwhile (a reader found a bad entry): the files are emptied, there is nothing to swap in */
++   if (p_atomic_read(&db->generation) != generation)
++      goto cleanup;
++   if (rename(tmp_cache_path, db->cache.path))
++      goto cleanup;
++   renamed = true;
++   if (rename(tmp_index_path, db->index.path)) {
++      /* the data file is the new one and the index the old: not a database any more */
++      corrupt = true;
++      goto cleanup;
++   }
++
++   {
++      FILE *old_cache_file, *old_index_file;
++      int old_locks[2];
++      unsigned old_slot, j = 0;
++
++      simple_mtx_lock(&db->flock_mtx);
++      old_slot = db->fgen & 1;
++      db->fgen++;
++      p_atomic_inc(&db->generation);
++
++      for (i = 0; i < n; i++) {
++         if (snap[i].evicted) {
++            snap[i].entry->evicted = true;
++         } else {
++            snap[i].entry->cache_db_file_offset = snap[i].new_cache_offset;
++            snap[i].entry->index_db_file_offset = snap[i].new_index_offset;
++         }
++      }
++      /* the list of entries whose access times are not in the index file yet must not name an entry that is about to go */
++      for (unsigned k = 0; k < db->dirty_times; k++) {
++         if (!db->dirty_list[k]->evicted)
++            db->dirty_list[j++] = db->dirty_list[k];
++      }
++      db->dirty_times = j;
++      for (i = 0; i < n; i++) {
++         if (!snap[i].evicted)
++            continue;
++         _mesa_hash_table_u64_remove(db->index_db, snap[i].hash);
++         ralloc_free(snap[i].entry);
++      }
++
++      old_cache_file = db->cache.file;
++      old_index_file = db->index.file;
++      db->cache.file = new_cache;
++      db->index.file = new_index_file;
++      new_cache = new_index_file = NULL;
++      old_locks[0] = db->lock_fds[0];
++      old_locks[1] = db->lock_fds[1];
++      db->lock_fds[0] = new_locks[0];
++      db->lock_fds[1] = new_locks[1];
++      new_locks[0] = new_locks[1] = -1;
++      db->uuid = db->cache.uuid = db->index.uuid = uuid;
++      db->data_end = out;
++      db->index.offset = header_size + (uint64_t)kept * sizeof(*new_index);
++      simple_mtx_unlock(&db->flock_mtx);
++
++      /* the readers (and the batch of access times) that took the old files before the swap finish; new ones take the new */
++      while (p_atomic_read(&db->reads_busy[old_slot]))
++         usleep(200);
++      fclose(old_cache_file);
++      fclose(old_index_file);
++      close(old_locks[0]);
++      close(old_locks[1]);
++   }
++   success = true;
++
++cleanup:
++   if (corrupt) {
++      simple_mtx_lock(&db->flock_mtx);
++      if (db->alive)
++         mesa_db_zap(db);
++      simple_mtx_unlock(&db->flock_mtx);
++   }
++   if (new_cache)
++      fclose(new_cache);
++   if (new_index_file)
++      fclose(new_index_file);
++   for (i = 0; i < 2; i++) {
++      if (new_locks[i] >= 0)
++         close(new_locks[i]);
++   }
++   if (!renamed && tmp_cache_path) {
++      unlink(tmp_cache_path);
++      unlink(tmp_index_path);
++   }
++   free(tmp_cache_path);
++   free(tmp_index_path);
++   free(buffer);
++   free(old_index);
++   free(new_index);
++   free(snap);
++
++   return success;
++}
++
+ /* An owned database holds the lock only to find the entry and to note the hit; the entry is read from the data file with pread on the descriptor that locks it
+- * (the same file: a compaction rewrites it in place), and what is read is checked by the entry's own key and CRC, so a read that raced a compaction (the generation
+- * says so) is a miss, and one that did not, with a bad entry, is a corrupt database. The lock was held across the fseek and fread, and every other lookup of the
++ * (a compaction (patch 0131) writes new files and swaps them in, so the old file is whole under a read that began before the swap), and what is read is checked by
++ * the entry's own key and CRC; a bad entry is a corrupt database. The lock was held across the fseek and fread, and every other lookup of the
+  * process waited for the file system (3428 of the 7000 samples in the compile rings' creates of the 2026-12-18 BL4 capture were in that lock). */
+ static void *
+ mesa_cache_db_read_owned(struct mesa_cache_db *db, const uint8_t *cache_key_160bit, size_t *size)
+@@ -1035,12 +1333,12 @@
+    struct mesa_cache_db_file_entry cache_entry;
+    struct mesa_index_db_hash_entry *hash_entry;
+    struct mesa_db_time_update *updates = NULL;
+-   unsigned update_count = 0;
++   unsigned update_count = 0, slot, time_slot = 0;
+    uint32_t generation, time_generation = 0;
+    uint64_t offset;
+    uint32_t blob_size;
+-   int fd = -1;
+-   bool fatal = false;
++   int fd = -1, read_fd;
++   bool fatal = false, read_ok;
+    char *buffer;
+ 
+    if (!mesa_db_lock(db))
+@@ -1054,13 +1352,21 @@
+    offset = hash_entry->cache_db_file_offset;
+    blob_size = hash_entry->size;
+    generation = p_atomic_read(&db->generation);
++   /* the descriptor and its generation go together: a compaction's swap closes the old files only when none of this generation's readers is left (patch 0131) */
++   read_fd = db->lock_fds[0];
++   slot = db->fgen & 1;
++   p_atomic_inc(&db->reads_busy[slot]);
+    mesa_db_unlock(db);
+ 
+    buffer = malloc(blob_file_size(blob_size));
+-   if (!buffer)
++   if (!buffer) {
++      p_atomic_dec(&db->reads_busy[slot]);
+       return NULL;
++   }
+ 
+-   if (!mesa_db_pread(db->lock_fds[0], buffer, blob_file_size(blob_size), offset)) {
++   read_ok = mesa_db_pread(read_fd, buffer, blob_file_size(blob_size), offset);
++   p_atomic_dec(&db->reads_busy[slot]);
++   if (!read_ok) {
+       fatal = true;
+       goto fail;
+    }
+@@ -1087,12 +1393,12 @@
+          hash_entry = _mesa_hash_table_u64_search(db->index_db, hash);
+          if (hash_entry)
+             mesa_db_note_hit(db, hash_entry);
+-         update_count = mesa_db_take_times(db, &updates, &fd, &time_generation);
++         update_count = mesa_db_take_times(db, &updates, &fd, &time_generation, &time_slot);
+       }
+       mesa_db_unlock(db);
+    }
+    if (update_count)
+-      mesa_db_put_times(db, updates, update_count, fd, time_generation);
++      mesa_db_put_times(db, updates, update_count, fd, time_generation, time_slot);
+ 
+    *size = blob_size;
+ 
+@@ -1187,7 +1493,9 @@
+ static bool
+ mesa_cache_db_has_space_locked(struct mesa_cache_db *db, size_t blob_size)
+ {
+-   return ftell(db->cache.file) + blob_file_size(blob_size) -
++   const uint64_t end = db->owned ? db->data_end : (uint64_t)ftell(db->cache.file);
++
++   return end + blob_file_size(blob_size) -
+           sizeof(struct mesa_db_file_header) <= db->max_cache_size;
+ }
+ 
+@@ -1197,6 +1505,125 @@
+    return db->max_cache_size / 2 - sizeof(struct mesa_db_file_header);
+ }
+ 
++/* An owned database's write (patch 0131): one writer at a time (write_mtx, which a compaction holds as well), and the database lock only to look, to take the place at
++ * the end of the files and to publish the entry: the two writes to the files (the data file's entry, the index file's) go without it, so a write that waits for the
++ * file system no longer holds every lookup of the process up behind it.  A reader never sees the entry before it is complete (it is in the hash table last). */
++static bool
++mesa_cache_db_entry_write_owned(struct mesa_cache_db *db, const uint8_t *cache_key_160bit,
++                                const void *blob, size_t blob_size)
++{
++   const uint64_t hash = to_mesa_cache_db_hash(cache_key_160bit);
++   struct mesa_index_db_hash_entry *hash_entry;
++   struct mesa_cache_db_file_entry cache_entry;
++   struct mesa_index_db_file_entry index_entry;
++   uint64_t data_offset, index_offset;
++   uint32_t generation;
++   int cache_fd, index_fd;
++   bool ok = false, failed;
++
++   simple_mtx_lock(&db->write_mtx);
++
++   for (unsigned attempt = 0;; attempt++) {
++      bool space;
++
++      simple_mtx_lock(&db->flock_mtx);
++      if (!db->alive) {
++         simple_mtx_unlock(&db->flock_mtx);
++         goto out;
++      }
++      if (_mesa_hash_table_u64_search(db->index_db, hash)) {
++         /* The same shader may be queued more than once. A matching key already
++          * in the database is a successful cache put, not a failed write. */
++         simple_mtx_unlock(&db->flock_mtx);
++         ok = true;
++         goto out;
++      }
++      space = mesa_cache_db_has_space_locked(db, blob_size);
++      data_offset = db->data_end;
++      index_offset = db->index.offset;
++      generation = p_atomic_read(&db->generation);
++      cache_fd = fileno(db->cache.file);
++      index_fd = fileno(db->index.file);
++      simple_mtx_unlock(&db->flock_mtx);
++
++      if (space)
++         break;
++      if (attempt)
++         goto out;
++      /* a compaction that failed (no room for the copy, say) is not tried again at every write */
++      if (db->compact_failed_ns && mesa_cache_db_now_ns() - db->compact_failed_ns < 30000000000ull)
++         goto out;
++      if (!mesa_db_compact_owned(db, MAX2(blob_size, mesa_cache_db_eviction_size(db)), NULL)) {
++         db->compact_failed_ns = mesa_cache_db_now_ns();
++         goto out;
++      }
++   }
++
++   memcpy(cache_entry.key, cache_key_160bit, sizeof(cache_entry.key));
++   cache_entry.crc = util_hash_crc32(blob, blob_size);
++   cache_entry.size = blob_size;
++
++   index_entry.hash = hash;
++   index_entry.size = blob_size;
++   index_entry.last_access_time = mesa_cache_db_now_ns();
++   index_entry.cache_db_file_offset = data_offset;
++
++   failed = !mesa_db_pwrite(cache_fd, &cache_entry, sizeof(cache_entry), data_offset) ||
++            !mesa_db_pwrite(cache_fd, blob, blob_size, data_offset + sizeof(cache_entry)) ||
++            !mesa_db_pwrite(index_fd, &index_entry, sizeof(index_entry), index_offset);
++
++   simple_mtx_lock(&db->flock_mtx);
++   if (db->alive && generation == p_atomic_read(&db->generation)) {
++      if (failed) {
++         mesa_db_zap(db);
++      } else if ((hash_entry = rzalloc(db->mem_ctx, struct mesa_index_db_hash_entry))) {
++         hash_entry->cache_db_file_offset = data_offset;
++         hash_entry->index_db_file_offset = index_offset;
++         hash_entry->last_access_time = index_entry.last_access_time;
++         hash_entry->size = index_entry.size;
++         db->data_end = data_offset + blob_file_size(blob_size);
++         db->index.offset = index_offset + sizeof(index_entry);
++         _mesa_hash_table_u64_insert(db->index_db, hash, hash_entry);
++         ok = true;
++      }
++   }
++   simple_mtx_unlock(&db->flock_mtx);
++
++out:
++   simple_mtx_unlock(&db->write_mtx);
++
++   return ok;
++}
++
++/* An owned database's removal: the same compaction, so it too is a copy beside the readers, and it too waits its turn behind the writers. */
++static bool
++mesa_cache_db_entry_remove_owned(struct mesa_cache_db *db, const uint8_t *cache_key_160bit)
++{
++   const uint64_t hash = to_mesa_cache_db_hash(cache_key_160bit);
++   struct mesa_cache_db_file_entry cache_entry;
++   struct mesa_index_db_hash_entry *hash_entry;
++   uint64_t offset;
++   bool ok = false;
++
++   simple_mtx_lock(&db->write_mtx);
++
++   simple_mtx_lock(&db->flock_mtx);
++   hash_entry = db->alive ? _mesa_hash_table_u64_search(db->index_db, hash) : NULL;
++   offset = hash_entry ? hash_entry->cache_db_file_offset : 0;
++   simple_mtx_unlock(&db->flock_mtx);
++
++   /* no writer or compaction is running (write_mtx), so the files do not move under this read */
++   if (hash_entry &&
++       mesa_db_pread(db->lock_fds[0], &cache_entry, sizeof(cache_entry), offset) &&
++       mesa_db_cache_entry_valid(&cache_entry) &&
++       !memcmp(cache_entry.key, cache_key_160bit, sizeof(cache_entry.key)))
++      ok = mesa_db_compact_owned(db, 0, hash_entry);
++
++   simple_mtx_unlock(&db->write_mtx);
++
++   return ok;
++}
++
+ bool
+ mesa_cache_db_entry_write(struct mesa_cache_db *db,
+                           const uint8_t *cache_key_160bit,
+@@ -1207,13 +1634,16 @@
+    struct mesa_cache_db_file_entry cache_entry;
+    struct mesa_index_db_file_entry index_entry;
+ 
++   if (db->owned)
++      return mesa_cache_db_entry_write_owned(db, cache_key_160bit, blob, blob_size);
++
+    if (!mesa_db_lock(db))
+       return false;
+ 
+    if (!db->alive)
+       goto fail;
+ 
+-   if (!db->owned && mesa_db_uuid_changed(db) && !mesa_db_reload(db))
++   if (mesa_db_uuid_changed(db) && !mesa_db_reload(db))
+       goto fail_fatal;
+ 
+    if (!mesa_db_seek_end(db->cache.file))
+@@ -1223,7 +1653,7 @@
+       if (!mesa_db_compact(db, MAX2(blob_size, mesa_cache_db_eviction_size(db)),
+                            NULL))
+          goto fail_fatal;
+-   } else if (!db->owned) {
++   } else {
+       if (!mesa_db_update_index(db))
+          goto fail_fatal;
+    }
+@@ -1293,6 +1723,9 @@
+    struct mesa_cache_db_file_entry cache_entry;
+    struct mesa_index_db_hash_entry *hash_entry;
+ 
++   if (db->owned)
++      return mesa_cache_db_entry_remove_owned(db, cache_key_160bit);
++
+    if (!mesa_db_lock(db))
+       return NULL;
+ 
+@@ -1334,6 +1767,14 @@
+ {
+    bool has_space;
+ 
++   if (db->owned) {
++      simple_mtx_lock(&db->flock_mtx);
++      has_space = mesa_cache_db_has_space_locked(db, blob_size);
++      simple_mtx_unlock(&db->flock_mtx);
++
++      return has_space;
++   }
++
+    if (!mesa_db_lock(db))
+       return false;
+ 
+@@ -1368,6 +1809,47 @@
+    return period;
+ }
+ 
++/* An owned database's score: the entries' times and sizes are copied under the lock, the sort and the sum go without it. */
++static double
++mesa_cache_db_eviction_score_owned(struct mesa_cache_db *db)
++{
++   int64_t eviction_size = mesa_cache_db_eviction_size(db);
++   struct mesa_db_snap *snap;
++   unsigned n, i = 0;
++   double eviction_score = 0;
++
++   simple_mtx_lock(&db->flock_mtx);
++   n = db->alive ? _mesa_hash_table_num_entries(&db->index_db->table) : 0;
++   snap = n ? calloc(n, sizeof(*snap)) : NULL;
++   if (snap) {
++      hash_table_foreach(&db->index_db->table, entry) {
++         const struct mesa_index_db_hash_entry *hash_entry = entry->data;
++
++         snap[i].time = hash_entry->last_access_time;
++         snap[i++].size = hash_entry->size;
++      }
++   }
++   simple_mtx_unlock(&db->flock_mtx);
++   if (!snap)
++      return 0;
++
++   util_qsort_r(snap, n, sizeof(*snap), snap_sort_lru, NULL);
++
++   for (i = 0; eviction_size > 0 && i < n; i++) {
++      uint64_t entry_age = mesa_cache_db_now_ns() - snap[i].time;
++      unsigned entry_size = blob_file_size(snap[i].size);
++      uint64_t period = mesa_cache_db_eviction_2x_score_period();
++      double entry_scale = 1 + (double)entry_age / period;
++
++      eviction_score += entry_size * entry_scale;
++      eviction_size -= entry_size;
++   }
++
++   free(snap);
++
++   return eviction_score;
++}
++
+ double
+ mesa_cache_db_eviction_score(struct mesa_cache_db *db)
+ {
+@@ -1376,6 +1858,9 @@
+    unsigned num_entries, i = 0;
+    double eviction_score = 0;
+ 
++   if (db->owned)
++      return mesa_cache_db_eviction_score_owned(db);
++
+    if (!mesa_db_lock(db))
+       return 0;
+ 
+--- a/src/util/mesa_cache_db.h
++++ b/src/util/mesa_cache_db.h
+@@ -51,12 +51,25 @@
+    unsigned dirty_times;
+    unsigned dirty_cap;
+    /* An owned database's hits read the data file without the lock (pread on
+-    * lock_fds[0]): generation is bumped whenever the files are rewritten under
+-    * them (compaction, zap), and times_busy is set while a batch of access
+-    * times is being written to the index file without the lock, which a
+-    * compaction waits for. */
++    * lock_fds[0]): generation is bumped whenever the files are replaced or
++    * emptied under them (a compaction's swap, zap), and times_busy is set
++    * while a batch of access times is being written to the index file without
++    * the lock. */
+    uint32_t generation;
+    uint32_t times_busy;
++   /* Patch 0131.  An owned database's writes and compactions run beside the
++    * lookups: write_mtx admits one writer or compaction at a time (taken before
++    * flock_mtx, never the other way round), data_end is where the next entry
++    * goes in the data file (index.offset for the index file), compact_failed_ns
++    * the time of the last failed compaction.  A compaction writes new files and
++    * swaps them in; fgen counts the swaps, and reads_busy[fgen & 1] the readers
++    * (and the batch of access times) that took the descriptors of that
++    * generation, which the swap waits for before it closes them. */
++   simple_mtx_t write_mtx;
++   uint64_t data_end;
++   uint64_t compact_failed_ns;
++   uint32_t fgen;
++   uint32_t reads_busy[2];
+ };
+ 
+ #if DETECT_OS_WINDOWS == 0

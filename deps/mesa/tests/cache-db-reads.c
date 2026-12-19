@@ -93,6 +93,7 @@ key_of(uint8_t key[32], unsigned i)
    memset(key, 0, 32);
    memcpy(key, &i, sizeof(i));
    key[8] = 0x5a;
+   key[5] = 0xa5; /* the hash is the first 8 bytes: an index entry with hash 0 is invalid, key 0 included */
 }
 
 static void
