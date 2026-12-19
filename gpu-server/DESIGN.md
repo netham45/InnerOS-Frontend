@@ -1694,17 +1694,23 @@ This fits the cold-object pattern of the console costs above (objects 4-14x the 
 L3 and a fraction of the memory latency: **every host number in this file is an upper bound for the console's gain from anything that saves instructions and says nothing about what a CCX move costs**.
 
 By default the ring and the workers are kept in one CCX.  `venus_place_apply` (the first ring thread or worker to ask) starts a one-shot probe: a helper thread moves itself to each CPU the
-thread may use (never a system-only CPU 0-2, never the gated 4 and 6; it is waited for 100 ms at most) and asks the CPU what it is: rdtscp's IA32_TSC_AUX (which must equal the number it was
+thread may use (never a system-only CPU 13-15, never the gated 9 and 11; it is waited for 100 ms at most) and asks the CPU what it is: rdtscp's IA32_TSC_AUX (which must equal the number it was
 moved to, or the numbering is not the one the masks use and the map is refused), the core and node of CPUID 0x8000001E, and the CCX: the logical processors that share the L3 (CPUID
 0x8000001D, cache level 3) give the shift of the APIC id.  One `gpud venus topo cpu= aux= apic= core= ccx= node= l3_share=` line per CPU and a `gpud venus topo probed= cpus= numbering_mismatches=`
 summary say what the console reported.  `auto` then takes the CCX that holds the most CPUs the thread may use (a tie: the higher id), gives the ring that CCX's highest core (both SMT
 threads), the workers the next two cores of the same CCX, and logs `gpud venus place role= ... ccx= node= topology=ccx ccx_set= best_ccx= default=`.  Without a map (CPUID leaves absent,
-the probe not done in 100 ms, a CPU of the pool unknown) it falls back to the old guess of SMT pairs (internal 2k, 2k+1: ring 14-15, workers 12-13 and 10-11), which on the numbering the
-documents suggest (CCX 0 = internal 0-7, CCX 1 = 8-15) is the same answer.
+the probe not done in 100 ms, a CPU of the pool unknown) it falls back to the old guess of SMT pairs (CPUs 2k, 2k+1: ring 6-7, workers 4-5 and 2-3 on the console's 0-12 less the gated 9 and 11), which is
+what the console's own map gives (next paragraph).
+
+**The console's numbering** (read from the `gpud venus place` lines of the BL4 run, which log the rdtscp number and the APIC id of the CPU each thread was on, verdict=off): `current=1fff` is the numbering of the SDK's pthread affinity calls
+(user CPUs 0-12); rdtscp's aux is that same number; the APIC id is 15 - aux (aux 0 -> apic 15 core 7, aux 2 -> apic 13 core 6, aux 4 -> apic 11 core 5), so CCX 1 (APIC 8-15) is CPUs 0-7, CCX 0 is CPUs 8-15, the SMT pairs are
+(2k, 2k+1), the system-only CPUs are 13-15 and the gated ones 9 and 11 (internal 0-2 and 4, 6 in `docs/PS5_AFFINITY_TEST.md`, whose raw cpuset syscall counts the other way).  The first version of this change had both masks in
+the kernel's numbering (0x7 and 0x50): on this numbering it would have excluded three real Game CPUs and could have put the ring on the gated CPU 11.  Fixed (0xe000 and 0x0a00) with the tests below, which fail on the old
+masks.  With the map the rule gives CCX 1 (eight usable CPUs against three: 8, 10, 12), the ring on CPUs 6-7, the workers on 4-5 and 2-3.
 
 `PS5WL_VENUS_PLACE` or the line of `/data/inneros/venus-place` (either one, even an empty one, replaces the default): `off` (the kill switch: nothing probed, no thread moved), `auto`,
-`ccx` (each role the whole CCX), or per role `ring=<mask>|auto|ccx|off workers=<mask>|auto|ccx|off`, masks in the kernel's numbering (what the `gpud venus sched` line's `cpuset_low64`
-prints).  Elsewhere than the console nothing is on unless asked.  Placement keeps a thread in a CCX; it does not make the CCX exclusive.
+`ccx` (each role the whole CCX), or per role `ring=<mask>|auto|ccx|off workers=<mask>|auto|ccx|off`, masks in the SDK's numbering (what `current=` of the place line prints; the Game CPUs are 0-12).
+Elsewhere than the console nothing is on unless asked.  Placement keeps a thread in a CCX; it does not make the CCX exclusive.
 
 **The proof on the first run.**  Each 15 s ring window logs `gpud venus cpus ctx= ring= cpu=batches/busy_us/kib... ccx=batches/busy_us/kib... place: samples= migrations= (x/s)
 cross_ccx= (y% of migrations) unknown_ccx= ccx=0:n,1:n` (the CPU rdtscp reports at every batch end; a CPU no thread had been on is asked what it is the first time, so `ccx=` is by the map
@@ -1713,15 +1719,15 @@ since the scheduler started.  What the ring and the workers must show: one CCX i
 is the cost of what is left).  What these lines cannot show is the guest threads that write the ring.
 
 **The guest's threads (what the core can and cannot do).**  The guest's vCPU threads (endpoint and lease threads, 740/710) and its kthreads are the core's: `PS5WL_CPUS=game` (default)
-confines them at BOOT to the 13 Game CPUs (internal 3-15, docs/PS5_AFFINITY_TEST.md), `all` to nothing; the policy only ever intersects a thread's own set, and a per-thread cpuset call on
+confines them at BOOT to the 13 Game CPUs (user 0-12, internal 3-15, docs/PS5_AFFINITY_TEST.md), `all` to nothing; the policy only ever intersects a thread's own set, and a per-thread cpuset call on
 another thread (what would pin the game's render thread's vCPU next to the ring) is the thing docs/ps5_p3/cpu_affinity.md says not to bind until a lock-safe peer-target call is proven.
-So today nothing keeps the thread that writes the ring in the ring's CCX: it shares the 13 Game CPUs with everything else (the ring's CCX has the 8 CPUs 8-15, the other the Game CPUs
-3, 5, 7 and the gated 4 and 6 [INFERENCE from the numbering]).  The options, in order of how much they ask of the core: (1) none, the ring's CCX is where most of the Game CPUs are anyway; (2) a BOOT set that is one CCX
+So today nothing keeps the thread that writes the ring in the ring's CCX: it shares the 13 Game CPUs with everything else (the ring's CCX has the 8 CPUs 0-7, the other the Game CPUs 8, 10, 12 and the gated 9 and 11).
+The options, in order of how much they ask of the core: (1) none, the ring's CCX is where most of the Game CPUs are anyway; (2) a BOOT set that is one CCX
 (`PS5WL_CPUS` taking a CCX mask: the guest would advertise 8 CPUs, not 13) so the writer, the ring and the workers share an L3, at the price of the game's other threads; (3) the
 peer-target call.  (2) is a core change and a game-parallelism trade, so it is an experiment for after the first logs, not a default; see local://venus-dispatcher-plan.md.
 
-`tests/venus-place.c` (meson test `venus-place`): the parser (the bare words, `ccx`, the kill switch), the pair guess, 30 decisions, the topology rule over six synthetic layouts (the numbering
-as expected, CCXs alternating by core, reversed ids, no SMT, three CCXs) and seven CPU sets (the ring and the workers always in one CCX, the CCX with the most CPUs, a core never split
+`tests/venus-place.c` (meson test `venus-place`): the parser (the bare words, `ccx`, the kill switch), the pair guess, 30 decisions on the console's numbering (system 13-15, gated 9 and 11), the topology rule over six synthetic layouts (the console's
+CCXs, CCXs alternating by core, reversed ids, no SMT, three CCXs) and seven CPU sets (the ring and the workers always in one CCX, the CCX with the most CPUs, a core never split
 between ring and workers while there is another, a partial map refused), the tallies (migrations, crossings, an unknown CPU never a crossing, the format, the ring's per-batch note), the real
 affinity calls on a Linux thread, and the probe against the machine it runs on (every answer's number is its own, and two CPUs share a CCX exactly when the kernel's
 `cache/index3/shared_cpu_list` says they share an L3: 24 CPUs of a WSL guest, 14 of kvmhost's 5700G; neither host has two CCXs, so the multi-CCX grouping is covered by the synthetic layouts only).
@@ -2414,6 +2420,47 @@ before the frame is submitted, not in the flip.  The compositor's own flips stay
   20,000 paced commands against 17,628).  In-place decode: the ring's busy time +3 to +7 % without a prefetch, -2 to -1 % with one (noise), so it is opt-in: a console run of `PS5WL_VENUS_RING_INPLACE=1` is the
   only measurement that can say what the copy costs there.  The host cannot price the console's cross-core latency: the 20 % of op-79 samples in the head's `xchg` may be worth more there than the 4 % here.
   Read the next gameplay log's `between commands` share (0166) against this.
+- **Lazy head with the stream workers on** (the first bench and head test did not set them; corrected): busy ns per command, base against lazy, medians of 5, native calls spun: 5900X 301 against 288 (-4 %) at 300 ns of guest work and
+  357 against 336 (-6 %) at 1500 ns; kvmhost 294 against 275 (-6 %) and 332 against 309 (-7 %); stalls unchanged, `wait_all` p50 0.3 -> 2.4 us.  The 0167 figures above stand (-4 %) to a few points.
+
+#### BL4 gameplay on pf205 (collector pf95b, compositor clock 4.109-5.312 Ms, 2026-12-19 00:32-00:52 UTC): 18.8 fps on average, and where the lost 824 s went
+
+Source: `logs-9530.log` segment of the run (64 k lines), the 15 s windows of the compositor's `profile scene` (the game's surface commits; `profile frame` is the 58 Hz VideoOut re-flip and says nothing about the game), the main
+ring (ctx 51, 128 KiB, `gpud venus ring`/`cpus`/`pc`/`sampled_ops`), the `slow pipeline` lines, `heap-slab`/`heap`, and the guest's `/proc` samples every 6 s.  Symbols from the pf203/pf205 `libvulkan.so.1` (the two resolve the hot
+offsets to the same functions; the log has no build id).  [C] = read from this log, [I] = inference.
+
+- **Frame rate** [C]: 22,579 commits in 1200 s = 18.8 fps; 80 windows of 15 s: median 9.8 fps, 25th percentile 2.1, 75th 36.7; 540 s under 5 fps, 240 s at 5-20, 225 s at 20-50, 195 s at 50-60.  Stretches at 60 fps exist (271-301 s,
+  376-421 s, 541-556 s at 50-55): there the main ring is 7 % busy (11.7 k commands/s, 6 commands a batch, 0.9 MB/s) and nothing is waiting.  Lost frame time (60 fps minus the window's rate, 824 s of 1200) by what the guest and the
+  compile lines show in the window: **compile only** (no swap: PSI memory some < 10, 10+ slow pipelines) 310 s (38 %, 28 windows); **neither** 263 s (32 %: the 797-1037 s block at 2.0 fps and 1127-1202 s); swap and compile 161 s
+  (20 %); swap only 90 s (11 %).
+- **The main ring is not the bottleneck at any point** [C].  At 665-790 s (about 12 fps) it takes 700 k commands/s (55 k a frame, 69 % of the timed op time vkUpdateDescriptorSets at 0.4 us each), 1.6 commands a batch, **41 % busy**
+  by `batch_wall` (0.56 us a command in a batch), the thread 90 % on CPU (polling for the next batch), the guest at one vCPU (6.6 % of 13): the producer is the bound, as in the 12 fps burst of pf184.  `between commands` (0166) holds
+  50 of 23,343 main-ring PC samples (0.2 %) over the run: the per-batch work (head `xchg`, copy) is not where time goes in this build; lazy head (0167) was not what BL4 needed.  The ring is slow only when a command blocks it (below).
+- **The ring thread migrates on nearly every batch** [C].  `gpud venus cpus` at 700 s: each of the CPUs 0-12 ran 130 k-700 k batches in 15 s (CPU 6 700 k, CPU 0 141 k); at 273 s (60 fps) the same spread; the place lines of this
+  build say `verdict=off`, `current=1fff`, ring first seen on CPU 2, workers on 0 and 4.  This is what the placement change (this commit, default on) keeps in one CCX.
+- **The compile phases sleep on the SDK allocator's mutex** [C].  Signature `libkernel_sys+0xc761` (DESIGN, "compile rings sleep on the SDK allocator's mutex"): compile-ring samples 88-98 % in it in every window from 76 s to 782 s
+  and 93-100 % at 1037-1127 s; the main ring 65-100 % in 571-782 s.  The `slow pipeline` lines (3,307): compute 2.6x and 3.5-4.3x (665-790 s) wall over CPU; `heap-slab` is pinned at 4,096 spans (the 64 MiB cap) from 90 s,
+  71.6 M of 149 M allocations (48 %) went back to the SDK, 28.5 M of them in the 90 s from 636 s (317 k/s).  `4b05889` (cap 384 MiB) and `2b19062` (the `heap-sdk` line: calls and ticks inside the SDK allocator by size)
+  answer this and are not in pf205.  **They do not explain the longest block**: from 726 s `fb_cap` is flat (the slab had room) and the main ring still sleeps in the heap mutex.
+- **The 797-1037 s block (2.0 fps, the commit period a flat 500 ms)** [C].  The guest is idle (CPU 2-5 %, PSI 0, load 3, no swap), the main ring 100 % busy with 90 % thread CPU, 150-400 commands/s in batches of ~1000 behind
+  one command that takes 4-10 s; every PC sample is in vkCreateComputePipelines (15,197): 61 % the heap mutex, 9 % `mesa_db_lock` from `mesa_cache_db_read_entry` (the DB's mutex, held by the writers: 0129 moved the reads out of
+  it), the rest compile (nir_opt_algebraic, nir_opt_dead_write_vars, ...).  The sampled slow commands say cache-miss creates of 100-270 ms each, serialised on the ring that carries the render thread; compile rings are mostly idle
+  (condition waits).  The game is waiting for the host.  **Who holds the heap mutex is not in the log**: the PC sampler records two frames and only ring threads, and the stall sampler fires at 3 s for a worker (once, below).
+  [I] a holder outside the rings (a stage helper, the disk-cache writer, the census) that is slow in the allocator.  The `heap-sdk` line will say which sizes and how long.
+- **One 17 s freeze of the compile side** [C]: at 623-640 s eleven creates finished together with 17.4 s of wall and 0.2 s of CPU each, and the main ring's samples of that window are 97 % `mesa_db_lock`: the DB's mutex was held
+  for about 17 s.  [I] a compaction (the cache is 1 GiB and drops half when full: ~512 MiB read and rewritten through stdio under the lock, which at 60 MB/s is 17 s); the log has no DB size, so this is a guess to check.
+- **Guest swap and disk** [C].  MemTotal 3,836 MiB from 61 s; swap used 1.1 GB at 135 s and 4.4-5.5 GB from 300 s; zswap held up to 2.4 GB in 785 MB.  In the 30 windows with PSI memory some >= 10 %: 2-10 k pages/s swapped,
+  1-4 k major faults/s, allocstalls to 1.3 k/s, PSI io some 12-62 %; the guest's block host wait (`last-blk-hostwait`) 1.0-1.7 ms before 180 s and **17-44 ms a read and 5-15 ms a write** at 197-431 s (27-65 calls in ~125 ms:
+  the disk saturated, O_DIRECT) while the guest's CPU stays at 2-10 % of 13: its game threads wait on I/O.  A reclaim storm at 524 s (allocstall 7,089/s, major faults 23.9 k/s).  At 1037-1127 s PSI memory some 24-53 %, the worst
+  gap (20.2 s at 1082 s, then 8.4, 6.8, 4.6) and the stall sampler's one record (1072 s: a client worker 3.1 s in `context_send` from `gpud_core_submit`, the core not answering): the guest, not the host, froze.
+- **Balloon and the feeder** [C].  The GPU balloon stood at 1024 MiB from 70 s (device-local 6.1 of 11.6 GB), the guest's MemTotal never moved, the log has no balloon-wait line: no balloon stall.  `near_full` is 0 at 60 fps and
+  2-359 per window only while the ring is blocked in a create: ring-full is the symptom of those blocks.
+- **Each gap of 3 s or more** (the max commit gap of a window): 16-46 s (3.3, 2.0, 2.7): the load's compiles (one VS took 8.1 s for 1.1 s of CPU) [I: the main ring's windows start at 167 s]; 151 s (3.7): swap (PSI 11.7, 1.1 k pages/s,
+  1.1 k faults/s); 331, 361, 466, 511 s (3.7, 7.4, 4.1, 9.6): swap and reclaim (PSI 32-43 %, 3-8 k pages/s; 361 and 511 with 84 and 180 slow creates); 640 s (17 s of the compile side): the DB lock; 1052, 1082, 1097, 1112, 1127 s
+  (8.4, 20.2, 4.1, 6.8, 4.6): the guest frozen by swap.  The 2 fps blocks: 571-662 s (compile, PSI 5-12 %), 797-1037 s (host: compute creates on the ring, no swap), 1127-1202 s (host: ring 98-100 % busy in creates, `mesa_db_lock`
+  17-61 %, heap mutex 17-49 %).
+- **What this run was** [I]: the first launch after the shader-key changes of 0102/0106/0112 and 0130 (the stage pool changes the cache id), so the compile counts (3.3 k slow creates) are a cold cache; a second run on the same id
+  has them as hits (0.01 ms at the median in the SotTR pf160 session).  Run it again on the same build before judging the compile blocks.
 
 ### Guest memory by process, BL4 load and gameplay (collector pf95b, guest-procmem + meminfo, 2026-12-18)
 

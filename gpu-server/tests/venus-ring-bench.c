@@ -176,12 +176,16 @@ int main(int argc, char **argv)
     const unsigned sync_every = argc > 5 ? atoi(argv[5]) : 1000;
     calibrate();
     if (getenv("NATIVE")) { spin_reset = 1800; spin_alloc = 70; spin_update = 60; }
+    if (getenv("RESET_NS")) spin_reset = atoi(getenv("RESET_NS"));
+    if (getenv("ALLOC_NS")) spin_alloc = atoi(getenv("ALLOC_NS"));
+    if (getenv("UPDATE_NS")) spin_update = atoi(getenv("UPDATE_NS"));
     setenv("PS5WL_VENUS_PROFILE", "0 0 0 0 3", 0); /* no timing, no PC sampler, the stream workers as shipped */
     venus_profile_start();
 
     struct vkr_context *c = calloc(1, sizeof(*c));
     assert(c);
     c->ctx_id = 45;
+    c->stream_workers = venus_stream_workers(c->ctx_id); /* what vkr_context_create does: the shipped profile's workers (3) */
     assert(mtx_init(&c->object_mutex, mtx_plain) == thrd_success);
     assert(mtx_init(&c->resource_mutex, mtx_plain) == thrd_success);
     assert(mtx_init(&c->lane_guard, mtx_plain) == thrd_success);

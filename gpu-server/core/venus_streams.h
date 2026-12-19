@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "venus_place.h"
+
 /* Stream-level parallel replay of vkExecuteCommandStreamsMESA.
  *
  * One producer (the ring thread) hands whole command streams, about 255 us
@@ -88,6 +90,9 @@ struct venus_stream_stats {
     /* Counted by the renderer glue. */
     uint64_t inline_streams, inline_reply, inline_oversize, inline_ineligible,
         inline_secondary, joins_destroy, joins_submit, soft_set_misses;
+    /* Where the workers' jobs ended since the scheduler started (venus_place.h), and how long ago that was. */
+    struct venus_place_tally workers_place;
+    uint64_t up_ns;
 };
 struct venus_stream_stats venus_streams_collect(const struct venus_streams *q);
 

@@ -89,6 +89,7 @@ static struct rig *rig_start(uint32_t ring_bytes, unsigned streams, unsigned opt
     struct vkr_context *c = r->c = calloc(1, sizeof(*c));
     assert(r && c);
     c->ctx_id = 45;
+    c->stream_workers = venus_stream_workers(c->ctx_id); /* what vkr_context_create does: the profile's workers (0 when its fifth value is 0) */
     assert(mtx_init(&c->object_mutex, mtx_plain) == thrd_success);
     assert(mtx_init(&c->resource_mutex, mtx_plain) == thrd_success);
     assert(mtx_init(&c->lane_guard, mtx_plain) == thrd_success);
@@ -138,10 +139,11 @@ static struct rig *rig_start(uint32_t ring_bytes, unsigned streams, unsigned opt
     return r;
 }
 
-static void rig_stop(struct rig *r)
+static void rig_stop(struct rig *r, bool head_is_tail)
 {
     assert(vkr_ring_stop(r->ring));
-    assert(atomic_load((atomic_uint *)(r->mem + 0)) == atomic_load((atomic_uint *)(r->mem + 64))); /* stopped: the head has reached the tail */
+    if (head_is_tail) /* stopped: the head has reached the tail */
+        assert(atomic_load((atomic_uint *)(r->mem + 0)) == atomic_load((atomic_uint *)(r->mem + 64)));
     vkr_cs_encoder_fini(&r->ring->encoder);
     vkr_cs_decoder_fini(&r->ring->decoder);
     vkr_ring_destroy(r->ring);
@@ -211,7 +213,7 @@ static unsigned paced(unsigned streams, unsigned opts, unsigned commands)
     assert(atomic_load(&resets) == commands && !atomic_load(&violations));
     printf("  paced   streams=%u lazy=%d: %u commands, %u head values seen, head reached the tail %.2f ms after the last command\n", streams,
            !(opts & VENUS_RING_NO_LAZY_HEAD), commands, w.changes, idle_ms);
-    rig_stop(r);
+    rig_stop(r, true);
     return w.changes;
 }
 
@@ -237,7 +239,7 @@ static void reply_is_immediate(unsigned streams, unsigned opts)
     assert(!atomic_load(&violations));
     printf("  reply   streams=%u lazy=%d: head %.2f ms after the batch was written, the 300 ms command after the reply still running\n", streams,
            !(opts & VENUS_RING_NO_LAZY_HEAD), reply_ms);
-    rig_stop(r);
+    rig_stop(r, true);
 }
 
 /* 3. a guest much faster than the ring fills it and still finishes: the head comes at a stride */
@@ -252,7 +254,7 @@ static void flood(unsigned streams, unsigned opts, uint32_t ring_bytes, unsigned
     assert(atomic_load(&resets) == commands && !atomic_load(&violations));
     printf("  flood   streams=%u lazy=%d ring=%u: %u commands through a ring that holds %u, %.0f ms\n", streams, !(opts & VENUS_RING_NO_LAZY_HEAD), ring_bytes,
            commands, ring_bytes / RESET_BYTES, now_ms() - t0);
-    rig_stop(r);
+    rig_stop(r, true);
 }
 
 /* 4. the ring is stopped while its last command runs: the head of what it finished is shown on the way out (no idle pass comes) */
@@ -268,7 +270,13 @@ static void stop_in_command(unsigned streams, unsigned opts)
     for (double t0 = now_ms(); atomic_load(&resets) < 3;)
         assert(now_ms() - t0 < 2000);
     printf("  stop    streams=%u lazy=%d: stopping the ring inside its third command\n", streams, !(opts & VENUS_RING_NO_LAZY_HEAD));
-    rig_stop(r); /* asserts head == tail once the thread has gone */
+    /* Without workers the command that was running finishes and counts: head == tail.  With workers a ring that is stopping leaves the rest of its batch (the command
+     * that ended after the stop was asked for is not recorded, as before 0167), so the head is the two commands before it. */
+    rig_stop(r, !streams);
+    {
+        const uint32_t head = atomic_load((atomic_uint *)(r->mem + 0));
+        assert(head >= 2 * RESET_BYTES && head % RESET_BYTES == 0 && head <= r->cur);
+    }
     assert(!atomic_load(&violations));
 }
 

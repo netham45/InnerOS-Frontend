@@ -6,6 +6,8 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
+#include "venus_place.h"
+
 #define VENUS_INTERVAL_NS UINT64_C(15000000000)
 /* Per-context native queue progress, read without taking renderer locks. */
 struct venus_sparse_stats {
@@ -64,6 +66,7 @@ struct venus_metrics {
     uint32_t max_bytes, max_commands, near_full, command_count;
     unsigned opcode_every, batch_sequence, sampled_batches;
     struct venus_cpu_stat cpu[VENUS_CPU_SLOTS];
+    struct venus_place_tally place; /* where the batches ended: reset each window, last_plus1 kept */
 };
 extern _Thread_local struct venus_metrics *venus_ring_metrics;
 
@@ -115,6 +118,7 @@ static inline void venus_cpu_note(struct venus_metrics *m, unsigned cpu, uint64_
     s->batches++;
     s->ticks += ticks;
     s->bytes += bytes;
+    venus_place_tally_note(&m->place, cpu); /* migrations and CCX residency of the ring thread (venus_place.h) */
 }
 
 static inline void venus_span_add(struct venus_span *span, uint64_t elapsed)

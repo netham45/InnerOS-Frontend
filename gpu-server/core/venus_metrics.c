@@ -287,6 +287,11 @@ void venus_stream_report(uint32_t context, uint64_t ring, const struct venus_str
            s->inline_secondary, s->touch_waits, s->touches, s->joins_submit, s->joins_destroy,
            s->ordered_waits, s->join_waits, s->soft_set_misses, s->wait_ns / 1000,
            s->busy_ns / 1000, s->publishes);
+    /* Where the workers' jobs ended, all workers together since the scheduler started: a job that ended on another CPU than the worker's last one is a
+     * migration, on another CCX a cross-CCX one (venus_place.h). */
+    char place[240];
+    venus_place_tally_format(&s->workers_place, s->up_ns / 1e9, place, sizeof(place));
+    ps5log("gpud venus workers place ctx=%u ring=%" PRIx64 " up_s=%.1f%s", context, ring, s->up_ns / 1e9, place);
 }
 
 /* TSC deltas are calibrated to this window's monotonic interval rather than
@@ -437,18 +442,36 @@ static void report_commands(const struct venus_metrics *m, double scale, unsigne
 
 
 /* Where the ring thread's batches ended (rdtscp's CPU number) in the window: batches / busy microseconds / KiB, per CPU. A thread the scheduler
- * moves about shows several, and a CPU whose microseconds per KiB are worse than the others' is a slower one (an SMT sibling at work). */
-static void ring_report_cpus(const struct venus_metrics *m, double scale)
+ * moves about shows several, and a CPU whose microseconds per KiB are worse than the others' is a slower one (an SMT sibling at work).  Then the
+ * same by CCX (the L3 the CPU shares, venus_place.h; "?" a CPU whose CCX no thread has learned), and how often the thread changed CPU and CCX
+ * in the window (migrations, per second, and the share of them that crossed a CCX): the check that the placement keeps the ring in one CCX. */
+static void ring_report_cpus(const struct venus_metrics *m, double scale, uint64_t elapsed_ns)
 {
-    char line[480];
-    size_t at = 0;
+    char line[480], ccxs[160], tally[240];
+    size_t at = 0, cat = 0;
+    uint64_t busy[VENUS_TALLY_CCX + 1] = {0}, kib[VENUS_TALLY_CCX + 1] = {0}, batches[VENUS_TALLY_CCX + 1] = {0};
     for (unsigned i = 0; i < VENUS_CPU_SLOTS; i++) {
         const struct venus_cpu_stat *s = &m->cpu[i];
-        if (!s->batches || sizeof(line) - at < 64) continue;
+        if (!s->batches) continue;
+        const unsigned ccx = venus_topo_ccx(i);
+        const unsigned slot = ccx == VENUS_TOPO_NONE ? VENUS_TALLY_CCX : ccx < VENUS_TALLY_CCX ? ccx : VENUS_TALLY_CCX - 1;
+        batches[slot] += s->batches;
+        busy[slot] += (uint64_t)(s->ticks * scale + .5);
+        kib[slot] += s->bytes >> 10;
+        if (sizeof(line) - at < 64) continue;
         at += snprintf(line + at, sizeof(line) - at, " %u=%" PRIu64 "/%" PRIu64 "/%" PRIu64, i, s->batches,
                        (uint64_t)(s->ticks * scale + .5), s->bytes >> 10);
     }
-    if (at) ps5log("gpud venus cpus ctx=%u ring=%" PRIx64 " cpu=batches/busy_us/kib%s", m->ctx_id, m->ring_id, line);
+    for (unsigned c = 0; c <= VENUS_TALLY_CCX && sizeof(ccxs) - cat > 48; c++) {
+        if (!batches[c]) continue;
+        if (c == VENUS_TALLY_CCX)
+            cat += snprintf(ccxs + cat, sizeof(ccxs) - cat, " ?=%" PRIu64 "/%" PRIu64 "/%" PRIu64, batches[c], busy[c], kib[c]);
+        else
+            cat += snprintf(ccxs + cat, sizeof(ccxs) - cat, " %u=%" PRIu64 "/%" PRIu64 "/%" PRIu64, c, batches[c], busy[c], kib[c]);
+    }
+    venus_place_tally_format(&m->place, elapsed_ns / 1e9, tally, sizeof(tally));
+    if (at)
+        ps5log("gpud venus cpus ctx=%u ring=%" PRIx64 " cpu=batches/busy_us/kib%s ccx=batches/busy_us/kib%s place:%s", m->ctx_id, m->ring_id, line, ccxs, tally);
 }
 
 static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t tick, struct sched_sample sched, bool final)
@@ -469,7 +492,7 @@ static void ring_report(const struct venus_metrics *m, uint64_t now_ns, uint64_t
                m->sched_valid && sched.switches ? (int64_t)ELAPSED(sched.involuntary, m->start_switch) : INT64_C(-1),
                m->capacity, m->bytes, m->max_bytes, m->near_full, m->top, m->nested,
                m->max_commands, batch, notify, m->sampled_batches, m->opcode_every);
-        ring_report_cpus(m, scale);
+        ring_report_cpus(m, scale, elapsed);
         if (m->sampled_batches) {
             report_commands(m, scale, false);
             report_commands(m, scale, true);
@@ -560,6 +583,7 @@ void venus_metrics_flush(struct venus_metrics *m, uint64_t now_ns, bool final)
     m->bytes = m->top = m->nested = 0;
     m->max_bytes = m->max_commands = m->near_full = 0;
     memset(m->cpu, 0, sizeof(m->cpu));
+    { const unsigned last = m->place.last_plus1; memset(&m->place, 0, sizeof(m->place)); m->place.last_plus1 = last; }
     if (m->sampled_batches) {
         memset(m->op, 0, sizeof(m->op));
         memset(m->stage, 0, sizeof(m->stage));

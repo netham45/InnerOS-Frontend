@@ -28,6 +28,7 @@ struct worker {
     struct venus_streams *q;
     pthread_t thread;
     unsigned index;
+    struct venus_place_tally tally; /* this thread's; the collector reads snapshots */
 };
 
 struct venus_streams {
@@ -50,6 +51,7 @@ struct venus_streams {
     struct sjob job[VENUS_STREAMS_JOBS];
     struct sowner owner[OWNERS];
     uint32_t ring_head, published;
+    uint64_t started_ns;
     struct venus_stream_stats stats;
 };
 
@@ -153,6 +155,7 @@ static void *worker_main(void *arg)
             q->run(j->buf, q->user, w->index, seq);
         }
         const uint64_t busy = run ? now_ns() - begin : 0;
+        if (run) venus_place_tally_note(&w->tally, venus_place_aux()); /* where the job ended */
         pthread_mutex_lock(&q->lock);
         q->stats.busy_ns += busy;
         if (!run) q->stats.aborted++;
@@ -183,6 +186,7 @@ struct venus_streams *venus_streams_create(unsigned workers, const atomic_bool *
     q->head_seq = q->tail_seq = 1;
     q->ring_head = q->published = head0;
     q->stats.workers = workers;
+    q->started_ns = now_ns();
     for (unsigned i = 0; i < workers; i++) {
         q->worker[i].q = q;
         q->worker[i].index = i;
@@ -393,7 +397,15 @@ struct venus_stream_stats venus_streams_collect(const struct venus_streams *q)
 {
     struct venus_streams *m = (struct venus_streams *)q;
     pthread_mutex_lock(&m->lock);
-    const struct venus_stream_stats stats = q->stats;
+    struct venus_stream_stats stats = q->stats;
     pthread_mutex_unlock(&m->lock);
+    /* The workers' placement since the scheduler started: a snapshot of each worker's tally (their writers are the workers, no lock is held). */
+    memset(&stats.workers_place, 0, sizeof(stats.workers_place));
+    for (unsigned i = 0; i < q->started; i++) {
+        struct venus_place_tally t;
+        venus_place_tally_snapshot(&q->worker[i].tally, &t);
+        venus_place_tally_add(&stats.workers_place, &t);
+    }
+    stats.up_ns = now_ns() - q->started_ns;
     return stats;
 }
