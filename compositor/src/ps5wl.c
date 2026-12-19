@@ -1774,18 +1774,38 @@ static uint64_t server_now_ms(void) {
 	return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
 
-/* Whether the process's GPU queue is lost for good. Console: the RADV winsys says so (ps5wl_radv_gpu_retire_state() == -1). Host: only the tests' switch. */
+/* Whether the process's GPU queue is lost right now. Console: the RADV winsys says so (ps5wl_radv_queue_lost, Mesa 0142; an older winsys only has ps5wl_radv_gpu_retire_state() == -1, which stays -1
+ * for good). Host: only the tests' switch. */
 static bool server_gpu_queue_lost(void) {
 #ifdef PS5WL_PS5
-	static int (*state)(void);
+	static int (*lost)(void), (*state)(void);
 	static bool looked;
 	if (!looked) {
+		lost = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_queue_lost");
 		state = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_gpu_retire_state");
 		looked = true;
 	}
+	if (lost != NULL)
+		return lost() != 0;
 	return state != NULL && state() < 0;
 #else
 	return getenv("PS5WL_TEST_QUEUE_LOST") != NULL;
+#endif
+}
+
+/* Asks the winsys to make a lost queue usable again (Mesa 0142: a new ring and marker, the devices with unfinished work lost, a probe that proves the GPU takes work). It can take seconds
+ * (the feeder is given 5 s, the probe 1 s). True when the queue is usable. An older winsys has no such call: a lost queue stays lost. Host: the tests' switch. */
+static bool server_gpu_queue_recover(void) {
+#ifdef PS5WL_PS5
+	static int (*recover)(void);
+	static bool looked;
+	if (!looked) {
+		recover = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_queue_recover");
+		looked = true;
+	}
+	return recover != NULL && recover() != 0;
+#else
+	return getenv("PS5WL_TEST_QUEUE_RECOVER") != NULL;
 #endif
 }
 
@@ -1882,10 +1902,7 @@ static void server_renderer_lost(struct wl_listener *listener, void *data) {
 	(void)data;
 	if (server->renderer_recovering || server->gpu_dead)
 		return;
-	if (server_gpu_queue_lost()) {
-		server_gpu_dead(server, "the process's GPU queue is lost for good; no new device can submit");
-		return;
-	}
+	/* Whether the queue is lost for good is decided from the timer (server_recover_renderer asks the winsys to recover it): never here, inside the render pass. */
 #ifdef PS5WL_PS5
 	ps5log("renderer lost: VK_ERROR_DEVICE_LOST; replacing the renderer");
 #else
@@ -1983,6 +2000,18 @@ static int server_recover_renderer(void *data) {
 		return 0;
 	}
 #endif
+	/* The queue first: a lost queue would lose the new device on its first submit. The winsys recovers it (new ring, the devices that had unfinished work lost) or it stays lost for good. */
+	if (server_gpu_queue_lost()) {
+#ifdef PS5WL_PS5
+		ps5log("renderer lost and the process's GPU queue with it: asking the winsys to recover it");
+#else
+		wlr_log(WLR_ERROR, "renderer lost and the process's GPU queue with it: asking the winsys to recover it");
+#endif
+		if (!server_gpu_queue_recover()) {
+			server_renderer_unrecoverable(server, "the process's GPU queue is lost and could not be recovered; no new device can submit");
+			return 0;
+		}
+	}
 	const unsigned budget = sizeof(server->renderer_recoveries) / sizeof(server->renderer_recoveries[0]);
 	unsigned recent = 0;
 	for (unsigned i = 0; i < budget; i++)

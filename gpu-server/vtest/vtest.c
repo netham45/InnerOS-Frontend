@@ -3759,12 +3759,20 @@ static atomic_int virgl_orphans;       /* quarantined resources whose window rel
 static int gpud_gpu_retire_state(void)
 {
     static int (*fn)(void);
+    static unsigned (*gen_fn)(void);
+    static unsigned latched_gen;
     static bool looked;
     static atomic_bool lost_latched;
     int s;
-    if (atomic_load(&lost_latched)) return GPUD_RETIRE_LOST;
+    if (atomic_load(&lost_latched)) {
+        /* Mesa 0142: a recovered queue (a new generation) proved with its probe that nothing of the lost one still runs: the latch goes and the winsys is asked again. A winsys without the
+         * export never recovers: latched for good, as before. */
+        if (gen_fn == NULL || gen_fn() == latched_gen) return GPUD_RETIRE_LOST;
+        atomic_store(&lost_latched, false);
+    }
     if (!looked) {
         fn = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_gpu_retire_state");
+        gen_fn = (unsigned (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_radv_queue_generation");
         looked = true;
     }
 #if defined(PS5WL_GPUD_INPLACE_TEST) && !defined(PS5WL_PS5)
@@ -3778,13 +3786,13 @@ static int gpud_gpu_retire_state(void)
             if (fscanf(f, "%d", &v) == 1) s = v;
             fclose(f);
         }
-        if (s == GPUD_RETIRE_LOST) atomic_store(&lost_latched, true);
+        if (s == GPUD_RETIRE_LOST) { latched_gen = gen_fn ? gen_fn() : 0; atomic_store(&lost_latched, true); }
         return s;
     }
 #endif
     if (!fn) return GPUD_RETIRE_UNKNOWN;
     s = fn();
-    if (s == GPUD_RETIRE_LOST) atomic_store(&lost_latched, true);
+    if (s == GPUD_RETIRE_LOST) { latched_gen = gen_fn ? gen_fn() : 0; atomic_store(&lost_latched, true); }
     return s == GPUD_RETIRE_RETIRED || s == GPUD_RETIRE_BUSY || s == GPUD_RETIRE_LOST ? s : GPUD_RETIRE_BUSY;   /* an answer outside the contract proves nothing: not retired */
 }
 /* May a guest window be released by a client's UNREF / exit?  Refused only once the device is lost: the GPU may still write those pages and the lost device's waits were skipped

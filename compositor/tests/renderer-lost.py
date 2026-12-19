@@ -13,7 +13,8 @@ Scenarios (every one checks the log, the shim's counts and the compositor's exit
             (its two checkerboard colours and title glyphs), the new device's submissions run (ok > 0, refused 0), the compositor ends cleanly on SIGTERM.
   recover-keep  the same with the lost renderer detached and kept alive (PS5WL_KEEP_LOST_RENDERER: the console's way, nothing of the lost device is destroyed).
   budget    every device lost after 10 submissions: three recoveries, then an unrecoverable loss: the guest is shut down through its power button (server_gpu_dead), it does not spin.
-  queue-lost    the device and the process's queue lost for good (PS5WL_TEST_QUEUE_LOST, the host's stand-in for ps5wl_radv_gpu_retire_state() == -1): no recovery is attempted, graceful shutdown."""
+  queue-lost    the device and the process's queue lost and the winsys cannot recover the queue (PS5WL_TEST_QUEUE_LOST, the host's stand-in for ps5wl_radv_queue_lost()): no new renderer is made, graceful shutdown.
+  queue-recovered   the same but the winsys recovers the queue (PS5WL_TEST_QUEUE_RECOVER, the stand-in for ps5wl_radv_queue_recover(), Mesa 0142): the renderer is replaced and the client finishes."""
 import os
 from pathlib import Path
 import re
@@ -158,13 +159,22 @@ assert 'GPU lost for good (the renderer was lost again and again): shutting the 
 assert 'renderers_made=4' in log
 print('PASS budget: three recoveries, then a graceful shutdown (no spin)')
 
-# queue-lost: the device is lost and so is the process's queue for good: nothing can be recovered, no new renderer is made, the guest is shut down gracefully, not killed
+# queue-lost: the device is lost and so is the process's queue and the winsys cannot recover it: no new renderer is made, the guest is shut down gracefully, not killed
 log, status, _ = scenario('queue-lost', 40, 1, 100000, wait_exit=True, queue_lost=True)
 assert status == 0, status
-assert 'renderer lost: VK_ERROR_DEVICE_LOST; replacing' not in log and 'renderer replaced' not in log
-assert 'GPU lost for good (the process\'s GPU queue is lost for good; no new device can submit): shutting the guest down' in log
+assert 'renderer replaced' not in log
+assert 'asking the winsys to recover it' in log
+assert 'GPU lost for good (the process\'s GPU queue is lost and could not be recovered; no new device can submit): shutting the guest down' in log
 assert 'renderers_made=1' in log
-print('PASS queue-lost: no recovery attempted, graceful shutdown, no process kill')
+print('PASS queue-lost: recovery asked, refused: graceful shutdown, no process kill')
+
+# queue-recovered: the same loss, the winsys recovers the queue (a new ring, the devices with unfinished work lost): the compositor makes its new renderer and carries on
+log, status, _ = scenario('queue-recovered', 40, 1, 300, queue_lost=True, extra_env={'PS5WL_TEST_QUEUE_RECOVER': '1'})
+assert status == 0, status
+assert 'asking the winsys to recover it' in log and log.count('renderer replaced') == 1
+assert 'could not be recovered' not in log and 'renderer recovery:' not in log     # (the closing SIGTERM finds the host's switch still saying lost: that bounded exit is not what is tested here)
+assert 'client-exit frames=300 failed=0' in log and 'renderers_made=2' in log
+print('PASS queue-recovered: the winsys recovered the queue, the renderer was replaced, the client finished')
 
 # quit-lost: the queue is lost (nobody noticed: no frame failed) and the user quits. The guest's HALT never completes with a lost queue (gpud refuses to release its windows, pf186: "gpu retire proof still
 # waiting" for 800 s, the compositor could not be quit or killed). Here the quit does not complete either (PS5WL_TEST_QUIT_HANGS): the compositor must still end by itself: power button, then Force off, then the end.

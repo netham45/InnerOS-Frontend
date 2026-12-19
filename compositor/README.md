@@ -223,14 +223,15 @@ through the normal teardown, which keeps the GPU mappings when the drain is refu
 
 Console only: the old renderer is never destroyed (its imports of VideoOut buffers and guest memory may still be read by the lost device's work; textures that refer to it are detached through its
 destroy signal instead, the device and the imports stay until the process ends), and the replacement waits until the backend has been told the lost device's in-flight render failed (the
-waiter's 2 s bound; `RENDERER_RECOVER_SETTLE_MS`). The process's RADV queue is shared by every device in it and its loss is for good (`ps5wl_radv_gpu_retire_state() == -1`: the 10 s stall check,
-a refused AGC submission): a new device would be lost on its first submit, so then nothing is attempted and the guest is shut down gracefully. What this recovers is a device
-that is lost while the queue is not: a device's own failure (Mesa 0141: a failed sparse bind loses only its device). **Untested on the console.**
+waiter's 2 s bound; `RENDERER_RECOVER_SETTLE_MS`). The process's RADV queue is shared by every device in it. When it is lost too (the 10 s stall check, a refused AGC submission) a new device would be lost on its first
+submit, so the recovery asks the winsys to recover the queue first (`ps5wl_radv_queue_recover`, Mesa 0142: a new ring and marker, the devices with unfinished work lost, a probe through AGC that must land; the winsys
+also tries on its own after 1 s). If it cannot (an older winsys without the export, the kill switch `PS5WL_RADV_QUEUE_RECOVERY=0`, a probe that does not land, three recoveries already) the guest is shut down gracefully. The
+host stand-ins are `PS5WL_TEST_QUEUE_LOST` and `PS5WL_TEST_QUEUE_RECOVER`. **Untested on the console.**
 
 Host test: `env/run compositor/tests/renderer-lost.sh`. `tests/renderer-lost.c` includes the real `ps5wl.c` (headless backend, host-memory Vulkan renderer over lavapipe, the wl_shm demo
 client, screencopy); `tests/renderer-lost-vk.c` (`LD_PRELOAD`) makes the first `VkDevice` answer `VK_ERROR_DEVICE_LOST` after N submissions and leaves the next ones alone. Scenarios: *control*
 (no loss), *recover* (device 1 lost after 40 submissions: new renderer, the client finishes 500 frames with `failed=0`, a screencopy taken after the loss shows the demo, device 2 carries the
-frames with none refused, clean exit), *recover-keep* (the lost renderer detached and kept), *budget* (every device lost: three recoveries, then the graceful shutdown) and *queue-lost* (no recovery attempted, graceful shutdown).
+frames with none refused, clean exit), *recover-keep* (the lost renderer detached and kept), *budget* (every device lost: three recoveries, then the graceful shutdown), *queue-lost* (the queue is lost and cannot be recovered: graceful shutdown), *queue-recovered* (the winsys recovers the queue: the renderer is replaced and the client finishes) and *quit-lost* (a quit with a lost queue ends by itself).
 
 
 ## Guest session and Quit
