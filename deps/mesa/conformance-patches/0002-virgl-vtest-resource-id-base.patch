@@ -1,0 +1,24 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] virgl vtest (gpud dialect, test client only): each client starts its resource ids at VTEST_RES_ID_BASE
+
+Clients that share one gpud share its resource id space (the guest kernel allocates them globally); the winsys counts from 1 in every process, so a second client's
+first resource is refused (CREATE_GLOBAL: 17).  tests/vrend-wait runs several clients against one gpud-host and gives each its own base.  Applies after 0001.
+---
+--- a/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c
++++ b/src/gallium/winsys/virgl/vtest/virgl_vtest_winsys.c
+@@ -396,7 +396,14 @@
+ {
+    struct virgl_vtest_winsys *vtws = virgl_vtest_winsys(vws);
+    struct virgl_hw_res *res;
+-   static uint32_t handle = 1;
++   /* ps5wl (test client only): several clients of one gpud share its resource id space, so each starts at its own base (VTEST_RES_ID_BASE) */
++   static uint32_t handle;
++   if (!handle) {
++      const char *base = os_get_option("VTEST_RES_ID_BASE");
++      handle = base ? (uint32_t)strtoul(base, NULL, 0) : 1;
++      if (!handle)
++         handle = 1;
++   }
+    uint32_t new_handle = handle;
+    int fd = -1;
+    struct virgl_resource_params params = { .size = size,

@@ -3396,7 +3396,7 @@ static void virgl_blocking_reacquire(void *cookie)
     virgl_lock_held++;
 #endif
 }
-#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+#ifdef PS5WL_GPUD
 /* RADV's wait for the guest's balloon (Mesa 0136, radv_ps5_balloon_wait_for) lets go of the renderer lock for its length (gpud_renderer_wait.h): a client that waits for
  * memory does not hold every other client, and the guest's control queue behind them, for the 13 s of the 2026-12-19 BL4 guest shutdown.  vrend decides whether this thread
  * is at a point where that is safe (virgl_renderer_wait_begin), the release hook whether this path allows it.  Exported to the Mesa DSOs (compositor/meson.build). */
@@ -3406,14 +3406,16 @@ static void renderer_wait_vrend_end(void) { virgl_renderer_wait_end(); }
 static _Thread_local char renderer_wait_token;
 __attribute__((visibility("default"))) void *ps5wl_gpud_renderer_wait_begin(void)
 {
-    if (!gpud_renderer_wait_begin(&virgl_lock, renderer_wait_vrend_begin, &renderer_wait_stats)) {
-        const unsigned refused = atomic_load_explicit(&renderer_wait_stats.refused, memory_order_relaxed);
-        if (refused && (refused & (refused - 1)) == 0)   /* the 1st, 2nd, 4th, 8th ... refusal */
-            ps5log("gpud renderer-wait: lock kept for a balloon wait (refused=%u released=%u unheld=%u): vrend or the embedder did not allow a release here", refused,
-                   atomic_load_explicit(&renderer_wait_stats.released, memory_order_relaxed), atomic_load_explicit(&renderer_wait_stats.unheld, memory_order_relaxed));
-        return NULL;
-    }
-    return &renderer_wait_token;
+    const enum gpud_renderer_wait_verdict verdict = gpud_renderer_wait_begin(&virgl_lock, renderer_wait_vrend_begin, &renderer_wait_stats);
+    if (verdict == GPUD_WAIT_RELEASED)
+        return &renderer_wait_token;
+    /* the 1st, 2nd, 4th, 8th ... of each kind is logged: a refusal means vrend or the embedder did not allow a release at a point where the thread holds the lock */
+    const unsigned n = atomic_load_explicit(verdict == GPUD_WAIT_REFUSED ? &renderer_wait_stats.refused : &renderer_wait_stats.unheld, memory_order_relaxed);
+    if (n && (n & (n - 1)) == 0)
+        ps5log("gpud renderer-wait: %s (refused=%u released=%u unheld=%u)", verdict == GPUD_WAIT_REFUSED ? "lock kept for a balloon wait: vrend or the embedder did not allow a release here" : "the thread does not hold the lock",
+               atomic_load_explicit(&renderer_wait_stats.refused, memory_order_relaxed), atomic_load_explicit(&renderer_wait_stats.released, memory_order_relaxed),
+               atomic_load_explicit(&renderer_wait_stats.unheld, memory_order_relaxed));
+    return NULL;
 }
 __attribute__((visibility("default"))) void ps5wl_gpud_renderer_wait_end(void *token)
 {

@@ -26,8 +26,10 @@ struct gpud_renderer_wait_stats {
     atomic_uint unheld;     /* the calling thread did not hold the lock (a Venus ring thread, or a native span already let it go): nothing to do */
 };
 
-/* True: the lock is released; the caller must call gpud_renderer_wait_end() when the wait is over. */
-static inline bool gpud_renderer_wait_begin(struct gpud_fair_lock *lock, bool (*vrend_begin)(void), struct gpud_renderer_wait_stats *stats)
+enum gpud_renderer_wait_verdict { GPUD_WAIT_UNHELD = -1, GPUD_WAIT_REFUSED = 0, GPUD_WAIT_RELEASED = 1 };
+
+/* GPUD_WAIT_RELEASED: the lock is released; the caller must call gpud_renderer_wait_end() when the wait is over. */
+static inline enum gpud_renderer_wait_verdict gpud_renderer_wait_begin(struct gpud_fair_lock *lock, bool (*vrend_begin)(void), struct gpud_renderer_wait_stats *stats)
 {
     pthread_t owner;
     uint64_t since;
@@ -35,14 +37,14 @@ static inline bool gpud_renderer_wait_begin(struct gpud_fair_lock *lock, bool (*
     /* Only the holder may let it go; a thread that does not hold it (its draw span released it, or it never took it) must not touch it. */
     if (!gpud_fair_owner(lock, &owner, &since, &waiting) || !pthread_equal(owner, pthread_self())) {
         atomic_fetch_add_explicit(&stats->unheld, 1, memory_order_relaxed);
-        return false;
+        return GPUD_WAIT_UNHELD;
     }
     if (!vrend_begin()) {
         atomic_fetch_add_explicit(&stats->refused, 1, memory_order_relaxed);
-        return false;
+        return GPUD_WAIT_REFUSED;
     }
     atomic_fetch_add_explicit(&stats->released, 1, memory_order_relaxed);
-    return true;
+    return GPUD_WAIT_RELEASED;
 }
 
 /* Takes the lock back (vrend's reacquire hook: the same FIFO as every other acquisition). */

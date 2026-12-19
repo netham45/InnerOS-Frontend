@@ -88,7 +88,7 @@ static void a_note(void *c, bool gave_up, uint64_t w, uint64_t h, uint64_t t, ui
 static void *a_pause(void *c)
 {
    struct a_ctx *a = c;
-   if (!gpud_renderer_wait_begin(&lock, model_vrend_begin, &stats))
+   if (gpud_renderer_wait_begin(&lock, model_vrend_begin, &stats) != GPUD_WAIT_RELEASED)
       return NULL;
    a->paused_seen = true;
    a->paused_at = now_ms();
