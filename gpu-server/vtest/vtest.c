@@ -529,6 +529,7 @@ struct client {
     uint64_t capture_id;
     uint64_t next_wait_slot;
     char name[256];
+    const char *fail_why;                     /* why the last command handler returned false (a string literal): the closing line names it, the core sees only EOF */
     bool created, version;
     bool dmem_reply;                          /* negotiated before CONTEXT_INIT */
     pthread_mutex_t mutex;
@@ -2790,6 +2791,8 @@ static int recv_fd(struct client *c)
     return fd;
 }
 static bool valid_sync(struct client *c, uint32_t id) { return id && id < c->sync_count && c->syncs[id].live; }
+/* A command handler that fails closes the connection (the core then loses the guest's context and fails every command of it): say which check it was. */
+#define CMD_FAIL(c, why) do { (c)->fail_why = (why); return false; } while (0)
 
 #if PS5WL_PF
 static void gpud_pf_signal(const struct waiting *w, uint64_t at, uint64_t fence, bool ok)
@@ -5833,7 +5836,7 @@ static void virgl_log_rejected(struct client *c, const uint32_t *p, const uint32
 
 static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 {
-    if (!c->virgl_ctx || !n || p[0] > (n - 1) / 8) return false;
+    if (!c->virgl_ctx || !n || p[0] > (n - 1) / 8) CMD_FAIL(c, "submit-bad-args");
     /* A SUBMIT2 starts a new status. Decoder failures are reported to this
      * connection's next 0x109 query, not as socket errors. */
     c->last_submit_status = 0;
@@ -5846,13 +5849,13 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
 #endif
         if (b[0] != VCMD_SUBMIT_CMD2_FLAG_RING_IDX || b[5] || b[6] || b[7] ||
             b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 ||
-            b[4] > LIMIT) return false;
+            b[4] > LIMIT) CMD_FAIL(c, "submit-bad-batch");
         CLIENT_LOCK(c);
         bool can_submit = c->pending_count < LIMIT && c->fence != UINT64_MAX;
         for (uint32_t j = 0; j < b[4] && can_submit; j++)
             can_submit = valid_sync(c, p[b[3] + j * 3]);
         CLIENT_UNLOCK(c);
-        if (!can_submit) return false;
+        if (!can_submit) CMD_FAIL(c, c->pending_count >= LIMIT ? "submit-pending-limit" : c->fence == UINT64_MAX ? "submit-fence-exhausted" : "submit-sync-invalid");
 #ifdef PS5WL_GPU_TIMELINE
         const uint64_t timeline = ps5wl_gpu_timeline_begin();
 #endif
@@ -5951,7 +5954,7 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         }
         if (b[4]) {
             struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
-            if (!pending) ok = false;
+            if (!pending) { ok = false; c->fail_why = "submit-alloc"; }
             else {
                 pending->count = b[4];
                 pending->ring = 0;
@@ -6017,7 +6020,8 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
                     uint64_t fence_t0 = b[2] ? __builtin_ia32_rdtsc() : 0;
 #endif
                     ok = !virgl_issue_owner_fence(c, pending->fence);
-                    if (ok) atomic_store(&c->deferred_fence, 0);
+                    if (!ok) c->fail_why = "vrend-fence";
+                    else atomic_store(&c->deferred_fence, 0);
 #if PS5WL_GPUD_PHASE_HIST && defined(PS5WL_PS5)
                     if (fence_t0)
                         gst_native(&ph_trace_local, 27, "vrend_create_fence", 0, fence_t0, __builtin_ia32_rdtsc());
@@ -6059,15 +6063,15 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
 #ifdef PS5WL_GPUD
     if (c->virgl_ctx) return virgl_submit(c, p, n);
 #endif
-    if (!c->ctx || !n || p[0] > (n - 1) / 8) return false;
+    if (!c->ctx || !n || p[0] > (n - 1) / 8) CMD_FAIL(c, "submit-bad-args");
     for (uint32_t i = 0; i < p[0]; i++) {
         uint32_t *b = &p[1 + i * 8];
         if (b[0] != VCMD_SUBMIT_CMD2_FLAG_RING_IDX || b[5] >= 64 || b[6] || b[7] ||
-            b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 || b[4] > LIMIT) return false;
+            b[1] > n || b[2] > n - b[1] || b[3] > n || b[4] > (n - b[3]) / 3 || b[4] > LIMIT) CMD_FAIL(c, "submit-bad-batch");
         uint64_t fence = 0;
         if (b[4]) {
             struct pending *pending = calloc(1, sizeof(*pending) + b[4] * sizeof(struct point));
-            if (!pending) return false;
+            if (!pending) CMD_FAIL(c, "submit-alloc");
             CLIENT_LOCK(c);
             bool ok = c->pending_count < LIMIT && c->fence != UINT64_MAX;
             pending->count = b[4];
@@ -6089,7 +6093,7 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
                 GPUD_PF_UNLOCK(&idle_lock, GPUD_LOCK_IDLE);
             }
             CLIENT_UNLOCK(c);
-            if (!ok) { free(pending); return false; }
+            if (!ok) { free(pending); CMD_FAIL(c, c->pending_count >= LIMIT ? "submit-pending-limit" : c->fence == UINT64_MAX ? "submit-fence-exhausted" : "submit-sync-invalid"); }
         }
 #if PS5WL_PF
         gpud_pf_submit_batch(c, b, p, b[5], fence);
@@ -6102,7 +6106,7 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_SLOW_REQUEST
             slow_stage_set(SLOW_DISPATCH);
 #endif
-            if (!submitted) return false;
+            if (!submitted) CMD_FAIL(c, "core-submit-refused");
         }
         if (!fence) continue;
         sync_trace_verbose("submit ctx=%u ring=%u fence=%llu points=%u", c->ctx, b[5],
@@ -6114,7 +6118,7 @@ static bool submit(struct client *c, uint32_t *p, uint32_t n)
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_stage_set(SLOW_DISPATCH);
 #endif
-        if (!fenced) return false;
+        if (!fenced) CMD_FAIL(c, "core-fence-refused");
     }
     return true;
 }
@@ -7554,11 +7558,11 @@ static void *client_main(void *opaque)
 #endif
         if (!ok) {
 #if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
-            ps5log("gpud vtest handshake/command failed fd=%d name=%s cmd=%u length=%u version=%u ctx=%u virgl=%u",
-                   c->fd, c->name, h[1], h[0], c->version, c->ctx, c->virgl_ctx);
+            ps5log("gpud vtest handshake/command failed fd=%d name=%s cmd=%u length=%u version=%u ctx=%u virgl=%u why=%s",
+                   c->fd, c->name, h[1], h[0], c->version, c->ctx, c->virgl_ctx, c->fail_why ? c->fail_why : "unspecified");
 #elif defined(PS5WL_PS5)
-            ps5log("gpud vtest handshake/command failed fd=%d name=%s cmd=%u length=%u version=%u ctx=%u",
-                   c->fd, c->name, h[1], h[0], c->version, c->ctx);
+            ps5log("gpud vtest handshake/command failed fd=%d name=%s cmd=%u length=%u version=%u ctx=%u why=%s",
+                   c->fd, c->name, h[1], h[0], c->version, c->ctx, c->fail_why ? c->fail_why : "unspecified");
 #else
             fprintf(stderr, "gpud vtest disconnect: command=%u length=%u\n", h[1], h[0]);
 #endif
@@ -7612,10 +7616,18 @@ static void *client_main(void *opaque)
     pending_count = c->pending_count;
     waiting_count = c->waiting_count;
     pthread_mutex_unlock(&c->mutex);
+    if (!record_exit && (pending_count != 0 || waiting_count != 0)) {
+        static _Atomic unsigned inflight_closes;
+        const unsigned n = atomic_fetch_add(&inflight_closes, 1) + 1;
+
+        /* A connection that ends with work in flight (the guest destroyed its context under a submit, or the core dropped it) is never routine: one line each for the first 32, then one per
+         * power of two, so a game quitting is visible and a storm is not a flood. */
+        record_exit = n <= 32 || (n & (n - 1)) == 0;
+    }
     if (record_exit)
-        ps5log("gpud vtest closing fd=%d name=%s ctx=%u virgl=%u capset=%u reason=%s detail=%d cmd=%u words=%u commands=%llu recv_bytes=%llu rammap_refs=%zu rammap_total=%zu guest_ram_limit=%llu resources=%u sync_slots=%u pending=%u waits=%u",
+        ps5log("gpud vtest closing fd=%d name=%s ctx=%u virgl=%u capset=%u reason=%s why=%s detail=%d cmd=%u words=%u commands=%llu recv_bytes=%llu rammap_refs=%zu rammap_total=%zu guest_ram_limit=%llu resources=%u sync_slots=%u pending=%u waits=%u",
                c->fd, c->name, c->ctx, c->virgl_ctx, c->virgl_capset,
-               close_reason, close_detail, last_cmd, last_words,
+               close_reason, c->fail_why ? c->fail_why : "none", close_detail, last_cmd, last_words,
                (unsigned long long)commands, (unsigned long long)recv_bytes,
                backing_live, backing_total, (unsigned long long)virgl_rammap_guest_bytes,
                c->resources, c->sync_count - 1, pending_count, waiting_count);
