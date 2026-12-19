@@ -1034,3 +1034,18 @@ free.  Now (`winsys/ps5/radv_ps5_placement.h`): the order is `radv_ps5_place_fal
 (600 ms until the core's kept target is seen to be below what is needed, 1.5 s without inflation progress, 3 s at most; `PS5WL_BALLOON_WAIT_MS` overrides, 0 = old behaviour; a run waits for the core's
 RUNS stretch; a core without runs does not wait); the spill's per-buffer limit is 64 MiB (live 128 MiB and the 256 MiB floor unchanged).  A guest under pressure still wins: the balloon is given up at
 600 ms and the spill is the only relief.  Host test: `deps/mesa/tests/radv-balloon-place.c` (the header's real functions against gpud's real policy and a model of the core, 11 mutants killed).
+
+## The stages of a graphics pipeline compile on idle helper threads (patch 0130)
+
+The compile rings compile one pipeline at a time per ring thread, stage after stage (SPIR-V to NIR, the NIR optimise / lowering loops, ACO).  RADV has no thread pool and no deferred operations in this tree (the
+premise that upstream RADV compiles a pipeline's stages in parallel is wrong: it does not), so `radv_ps5_stage_pool.{c,h}` adds one: `radv_ps5_par_for(n, fn, ctx)` runs the independent per-stage units
+of five loops of `radv_graphics_shaders_compile` / `radv_graphics_shaders_nir_to_asm` on the caller and up to `PS5WL_RADV_STAGE_WORKERS` helper threads (default 3, 0 = off).  The caller claims units
+from one counter, fragment stage first, and never waits for a helper that has not started one; a job is offered only while fewer than `PS5WL_RADV_COMPILE_CAP` (default 4) threads compile, so a
+compile phase with many rings gets no helpers and the in-game case (1-3 compiles at a time on an idle machine, 0.4-0.7 s each) does.  The helpers keep the callers' scheduling priority (a lower one
+invites an inversion: the caller would wait for a claimed unit behind busy FIFO threads).  The slow-pipeline line gains `stage_ms=` and `par=` fields.
+
+What it is worth, measured with the real RADV/ACO on a Linux host over Mesa's AMDGPU noop DRM shim (`deps/mesa/tests/radv-stage-pool/run.sh`, which also lists how to build that): one create at a time the saving is
+the shorter stage, at best (balanced stages 105 to 63-69 ms; pixel-heavy 78 to 60 ms; vertex-heavy 272 to 231-250 ms); 2 concurrent compiles +45% throughput, 3 compiles with 4 spinning threads +2-6% (a higher cap buys 8-10% there and a 3 ms wake delay for other threads), 4 or more
+compiles unchanged.  The console's stage split (the number that decides it) is unknown until a run prints `stage_ms=`.  What the original ask also looked at: the compile rings run FIFO 700 like the main ring
+and the compositor (`gpud venus sched` lines), the machine is not CPU-bound in either phase (the load phase uses 3.6 of the game's 13 CPUs), so a priority change between the rings has no evidence behind it.
+It changes RADV's shader cache id.  Host tests: `tests/radv-stage-pool-model.c` (the real file, ASan/UBSan and TSan, 13 mutants) and the ISA equality check in `run.sh`.

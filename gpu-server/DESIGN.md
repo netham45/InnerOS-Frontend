@@ -2419,3 +2419,23 @@ a few 4K-class 3D render targets / pixmaps (the 5-context boot state is 30 objec
 1 MiB reply pool per Venus instance) are the candidates, [INFERENCE] until the next run.  The kernel now prints `ps5: vgpu kinds n/KiB/bigKiB blob= virgl= res2d= dumb= cold virgl= res2d=` (lkl-freebsd
 `virtgpu_gemkind.h`): per kind the live count / KiB / KiB of objects at least 1 MiB, and for the 3D and 2D resources the part never the target of a TRANSFER_TO_HOST / FROM_HOST ("cold": GPU-only render targets
 and textures).  If `cold` is most of `virgl`, attaching the guest backing lazily (on the first transfer, mmap, vmap or export) would hand that memory back; if `blob` dominates, it is stock Venus pool sizing in the guest image.
+
+### Shader-compile throughput of BL4: where a compile ring's time goes, and what the stage pool can and cannot do (collector pf95b, 2026-12-18)
+
+From the `radv/ps5 slow pipeline` lines (10,864 of them), the ring profile and the guest `/proc/stat` samples.  **Load phase** (7.60-7.90 Ms): 2,243 slow graphics creates took 1,560 s of wall (avg 695 ms): 1,068 s
+compile, 489 s the in-flight dedupe wait, and only 672 s of CPU; 883 of the 2,243 (39%) were waiters (compile under 50 ms: they waited for another ring's compile of the same pipeline), 476 computes 424 s wall /
+272 s CPU.  In the 7.80-7.86 Ms minute: 826 creates, 10.7 rings busy on average, the compile threads' CPU 3.6 cores of the game's 13 logical CPUs, 4.2 ring-equivalents sleeping in the dedupe wait; a ring's wall is 0.78 s
+against 0.26 s of CPU, and 10.7 busy rings of the 12-13 (about 85% occupancy) at 0.78 s each is the 13.8 creates a second the minute did (826 in 60 s): the rings are saturated, the CPUs are not.  The off-CPU share of a compile (37% of the graphics compile
+time, 35% of the compute) is the allocator mutex the slab (`253c85760d`) and the C++ `new` wrap (`ac7de81751`) take away; those are not measured yet (the log predates them).  **In game** (8.75-8.95 Ms): 392
+graphics creates in 180 s, 1.4 compiles in flight, 0.84 cores of compile CPU, 630 ms wall against 374 ms CPU each, the guest almost idle (`/proc/stat`: 0.2-0.6 cores busy, 8 idle, 4 in iowait: swap); the machine
+has room, each pipeline's latency is what the game waits for.
+
+What there is to change: (1) **ring count** is the guest's (one Venus thread-local ring per pipeline-creating thread: 12-13, set by the game's compile pool and the 13 vCPUs); the host cannot raise it, and a host-side
+asynchronous create is not an option (the guest waits for the result).  (2) **Priority**: the compile rings and the main ring are all FIFO 700 (`gpud venus sched ... policy=1 priority=700`), the guest's vCPUs
+740, the core's kthreads 680; neither phase is CPU-bound, so there is no evidence for changing it; the contention that could cost the main ring is an SMT sibling shared with a compile thread (`venus_place`, off by
+default; the log shows SMT pairs exist, threads_per_core=2, but no run used `ring=auto`).  (3) **Pool size**: RADV and ACO have no thread pool in this tree (no `util_queue`, no deferred operations; upstream
+RADV does not compile a pipeline's stages in parallel either), so the pool is new: Mesa patch 0130, `radv_ps5_stage_pool.{c,h}`.  (4) **Per-stage parallelism** is bounded by the shorter stage of a pipeline: on
+the host (real RADV/ACO over the AMDGPU noop DRM shim, navi10) one create at a time goes 105 to 63-69 ms with balanced stages, 78 to 60 ms pixel-heavy, 272 to 231-250 ms vertex-heavy; two concurrent compile
+threads gain 45% (the in-game case), three with four spinning threads 2-6%, four or more nothing (the cap of 4 keeps the helpers out of a busy machine: a cap of 5-8 buys 8-10% there and a 3 ms wake delay for other
+threads).  The console's VS:FS split is not known: the slow line now carries `stage_ms=` for it.  Expected [INFERENCE]: a pixel-heavy UE split saves 15-25% of an in-game create's CPU part; the load phase is rings-
+and-dedupe-bound and gains from the allocator work, not from this.

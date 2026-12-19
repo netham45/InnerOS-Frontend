@@ -1,0 +1,865 @@
+From: InnerOS
+Subject: [PATCH] radv/ps5: the stages of a graphics pipeline compile on idle helper threads (opportunistic, capped)
+
+BL4's compile rings (one per guest pipeline-creating thread, 12-13 of them) each compile a pipeline's stages one after the other on their own thread: SPIR-V to NIR,
+the NIR optimisation and lowering loops, then ACO, vertex stage then pixel stage.  The console's 2026-12-18 run (collector pf95b): in the BL4 load the compile
+rings used 3.6 CPUs of the game's 13 (the rest of each ring's time was the allocator mutex and the in-flight dedupe wait), and in game 1-3 compiles run at a time
+on an otherwise idle machine, 0.4-0.7 s each: the pixel stage waits for the vertex stage's compile although nothing else needs the CPUs.
+
+radv_ps5_par_for() (new radv_ps5_stage_pool.{c,h}) runs the independent per-stage units of five loops of radv_graphics_shaders_compile (SPIR-V to NIR, the
+optimise loop, the indirect-deref lowering loop, radv_postprocess_nir, and the NIR-to-ACO loop of radv_graphics_shaders_nir_to_asm) on the calling thread plus up to
+PS5WL_RADV_STAGE_WORKERS (default 3, 0 = as before) helper threads.  The caller claims units from one shared counter, fragment stage first, and never waits for a
+helper that has not started a unit: a helper that is not scheduled finds nothing left.  A job is offered to helpers only while fewer than PS5WL_RADV_COMPILE_CAP
+(default 4) threads are compiling (callers counted in radv_graphics_shaders_compile and radv_compile_cs, plus running helpers), so a compile phase with many rings
+compiling gets no extra threads and the game's own threads are not crowded out.  The helpers inherit the callers' scheduling priority (a lower one could leave a
+claimed unit behind busy FIFO threads with the caller waiting for it).  Every unit reads and writes only its own stage's NIR, key, info, feedback and debug entries;
+the shared compiler info and graphics state are read-only.  The slow-pipeline line (0123) gains `stage_ms=fs:..,vs:..` (each stage's own time) and
+`par=jobs/helper units/caller units/declined/helpers`, so the first console run says what the stage split really is.
+
+Measured on a Linux host (Ryzen 7 5700G, 8 cores / 16 threads; the benchmark pinned to 13 logical CPUs like the console's game set) with this tree's real RADV and ACO
+on Mesa's AMDGPU noop DRM shim (navi10: GFX10.1, the console's GFX1013 generation), a UE-style skinned/wind vertex shader and a PBR pixel shader with parallax, PCF
+and a 40-light GGX loop (deps/mesa/tests/radv-stage-pool/), every pipeline a distinct compile.  One create at a time: balanced stages (vs 42 ms, fs 59 ms) 105 ->
+63-69 ms; pixel-heavy (vs 15, fs 59) 78 -> 60 ms; vertex-heavy (vs 235, fs 34) 272 -> 231-250 ms: the saving is the shorter stage, at best.  Concurrent creates,
+interleaved A/B, 2-3 rounds: 2 compile threads 101-115 -> 147-164 pipelines per 6 s (+45%, mean 105-120 -> 73-82 ms); 3 compile threads + 4 spinning threads +2-6% with
+cap 4 (a cap of 5 or more gets +8-10% but raises a 1 ms sleeper's p99 wake delay from 0.1 to 2.5-3 ms, cap 4 keeps it at 0.1-0.9 ms); 4 or more compile threads: no change (the cap
+declines the jobs).  ISA of every stage of 12 variants identical with 0 and 3 helpers.  Host test deps/mesa/tests/radv-stage-pool-model.c (the real file, ASan/UBSan
+and TSan clean, 13 mutants killed).  Console untested.  This changes RADV's shader cache id (radv_pipeline_graphics.c is hashed): the first launch after it recompiles.
+---
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -36,6 +36,7 @@
+ #include "ac_nir.h"
+ #include "ac_shader_util.h"
+ #include "aco_interface.h"
++#include "radv_ps5_stage_pool.h"
+ 
+ static bool
+ radv_is_static_vrs_enabled(const struct vk_graphics_pipeline_state *state)
+@@ -2147,87 +2148,262 @@
+    return gs_copy_binary;
+ }
+ 
++/* The per-stage loops of a graphics pipeline compile (SPIR-V to NIR, NIR optimisation and lowering, ACO) run through radv_ps5_par_for (radv_ps5_stage_pool.h): idle helper
++ * threads take some of the stages while the calling thread compiles the others.  A unit reads and writes only its own stage's NIR, key, info, feedback and debug entries (and
++ * the shared, read-only compiler info and graphics state), so units can run on any thread in any order. */
++struct radv_gfx_par {
++   const struct radv_compiler_info *compiler_info;
++   struct vk_pipeline_cache *cache;
++   struct radv_shader_stage *stages;
++   const struct radv_graphics_state_key *gfx_state;
++   bool is_internal;
++   bool nir_cache;
++   struct radv_shader_debug_info *debug;
++   struct radv_shader_binary **binaries;
++   struct radv_shader_debug_info *gs_copy_debug;
++   struct radv_shader_binary **gs_copy_binary;
++   unsigned count;
++   mesa_shader_stage stage[MESA_VULKAN_SHADER_STAGES];     /* the stage of each unit */
++   mesa_shader_stage pre_stage[MESA_VULKAN_SHADER_STAGES]; /* nir_to_asm: the stage merged into it (GFX9+: VS into TCS or GS, TES into GS), else MESA_SHADER_NONE */
++};
++
++/* The stages of `mask` (bits of mesa_shader_stage), highest first: the fragment shader, usually the longest compile, comes before the vertex shader. */
+ static void
++radv_gfx_par_units(struct radv_gfx_par *par, unsigned mask)
++{
++   par->count = 0;
++   for (int s = MESA_VULKAN_SHADER_STAGES - 1; s >= 0; s--) {
++      if (mask & RADV_STAGE_MASK & (1u << s)) {
++         par->stage[par->count] = s;
++         par->pre_stage[par->count] = MESA_SHADER_NONE;
++         par->count++;
++      }
++   }
++}
++
++static void
++radv_gfx_par_spirv_to_nir(void *data, unsigned unit)
++{
++   struct radv_gfx_par *par = data;
++   struct radv_shader_stage *stages = par->stages;
++   const unsigned s = par->stage[unit];
++   int64_t stage_start = os_time_get_nano();
++
++   /* NIR might already have been imported from a library. */
++   if (!stages[s].nir) {
++      struct radv_spirv_to_nir_options options = {
++         .lower_view_index_to_zero = !par->gfx_state->has_multiview_view_index,
++         .lower_view_index_to_device_index = stages[s].key.view_index_from_device_index,
++      };
++      blake3_hash key;
++
++      if (par->nir_cache) {
++         radv_hash_graphics_spirv_to_nir(key, &stages[s], &options);
++         stages[s].nir = radv_pipeline_cache_lookup_nir(par->compiler_info, par->cache, s, key);
++      }
++      if (!stages[s].nir) {
++         stages[s].nir = radv_shader_spirv_to_nir(par->compiler_info, &stages[s], &options, par->is_internal);
++         if (par->nir_cache)
++            radv_pipeline_cache_insert_nir(par->compiler_info, par->cache, key, stages[s].nir);
++      }
++   }
++
++   stages[s].feedback.duration += os_time_get_nano() - stage_start;
++}
++
++static void
++radv_gfx_par_optimize(void *data, unsigned unit)
++{
++   struct radv_gfx_par *par = data;
++   struct radv_shader_stage *stages = par->stages;
++   const unsigned i = par->stage[unit];
++   int64_t stage_start = os_time_get_nano();
++
++   ac_nir_lower_indirect_derefs_early(stages[i].nir);
++   NIR_PASS(_, stages[i].nir, nir_lower_vars_to_ssa);
++
++   radv_optimize_nir(stages[i].nir, stages[i].key.optimisations_disabled);
++
++   stages[i].feedback.duration += os_time_get_nano() - stage_start;
++}
++
++static void
++radv_gfx_par_lower_indirect(void *data, unsigned unit)
++{
++   struct radv_gfx_par *par = data;
++   struct radv_shader_stage *stages = par->stages;
++   const unsigned i = par->stage[unit];
++   int64_t stage_start = os_time_get_nano();
++
++   /* Indirect lowering must be called after the radv_optimize_nir() loop
++    * has been called at least once. Otherwise indirect lowering can
++    * bloat the instruction count of the loop and cause it to be
++    * considered too large for unrolling.
++    *
++    * We want to do this as late as possible because scratch access isn't
++    * very optimizable. We lower smaller arrays to SSA earlier with
++    * ac_nir_lower_indirect_derefs_early, because that can actually enable
++    * optimizations.
++    */
++   bool indirect_derefs_lowered = false;
++   NIR_PASS(indirect_derefs_lowered, stages[i].nir, ac_nir_lower_indirect_derefs);
++   NIR_PASS(_, stages[i].nir, nir_lower_vars_to_ssa);
++   if (indirect_derefs_lowered && !stages[i].key.optimisations_disabled)
++      radv_optimize_nir(stages[i].nir, false);
++
++   stages[i].feedback.duration += os_time_get_nano() - stage_start;
++}
++
++static void
++radv_gfx_par_postprocess(void *data, unsigned unit)
++{
++   struct radv_gfx_par *par = data;
++   struct radv_shader_stage *stages = par->stages;
++   const unsigned i = par->stage[unit];
++   int64_t stage_start = os_time_get_nano();
++
++   radv_postprocess_nir(par->compiler_info, par->gfx_state, &stages[i]);
++
++   stages[i].feedback.duration += os_time_get_nano() - stage_start;
++}
++
++static void
++radv_gfx_par_nir_to_asm(void *data, unsigned unit)
++{
++   struct radv_gfx_par *par = data;
++   const struct radv_compiler_info *compiler_info = par->compiler_info;
++   struct radv_shader_stage *stages = par->stages;
++   struct radv_shader_debug_info *debug = par->debug;
++   const unsigned s = par->stage[unit];
++   const mesa_shader_stage pre_stage = par->pre_stage[unit];
++
++   nir_shader *nir_shaders[2] = {stages[s].nir, NULL};
++   unsigned shader_count = 1;
++
++   /* On GFX9+, TES is merged with GS and VS is merged with TCS or GS. */
++   if (pre_stage != MESA_SHADER_NONE) {
++      nir_shaders[0] = stages[pre_stage].nir;
++      nir_shaders[1] = stages[s].nir;
++      shader_count = 2;
++   }
++
++   int64_t stage_start = os_time_get_nano();
++
++   for (unsigned i = 0; i < shader_count; ++i)
++      debug[s].dump_shader |= radv_can_dump_shader(compiler_info, nir_shaders[i]);
++
++   bool dump_nir = debug[s].dump_shader && compiler_info->debug.dump_nir;
++
++   if (debug[s].dump_shader) {
++      simple_mtx_lock(compiler_info->debug.shader_dump_mtx);
++
++      if (dump_nir) {
++         for (uint32_t i = 0; i < shader_count; i++)
++            nir_print_shader(nir_shaders[i], stderr);
++      }
++   }
++
++   par->binaries[s] = radv_shader_nir_to_asm(compiler_info, &stages[s], nir_shaders, shader_count, par->gfx_state);
++
++   /* Dump NIR after nir_to_asm, because ACO modifies it. */
++   char *nir_string = NULL;
++   if (stages[s].key.keep_executable_info)
++      nir_string = radv_dump_nir_shaders(compiler_info, nir_shaders, shader_count);
++
++   debug[s].nir_string = nir_string;
++   for (uint32_t i = 0; i < shader_count; i++)
++      debug[s].stages |= 1 << nir_shaders[i]->info.stage;
++
++   radv_shader_dump_asm(compiler_info, &debug[s], par->binaries[s], &stages[s].info);
++
++   if (debug[s].dump_shader)
++      simple_mtx_unlock(compiler_info->debug.shader_dump_mtx);
++
++   if (stages[s].key.keep_executable_info && stages[s].spirv.size) {
++      debug[s].spirv = malloc(stages[s].spirv.size);
++      memcpy(debug[s].spirv, stages[s].spirv.data, stages[s].spirv.size);
++      debug[s].spirv_size = stages[s].spirv.size;
++   }
++
++   if (s == MESA_SHADER_GEOMETRY && !stages[s].info.is_ngg) {
++      *par->gs_copy_binary =
++         radv_create_gs_copy_shader(compiler_info, par->cache, &stages[MESA_SHADER_GEOMETRY], par->gfx_state, par->gs_copy_debug);
++   }
++
++   stages[s].feedback.duration += os_time_get_nano() - stage_start;
++}
++
++static void
+ radv_graphics_shaders_nir_to_asm(const struct radv_compiler_info *compiler_info, struct vk_pipeline_cache *cache,
+                                  struct radv_shader_stage *stages, const struct radv_graphics_state_key *gfx_state,
+                                  VkShaderStageFlagBits active_nir_stages, struct radv_shader_debug_info *debug,
+                                  struct radv_shader_binary **binaries, struct radv_shader_debug_info *gs_copy_debug,
+                                  struct radv_shader_binary **gs_copy_binary)
+ {
++   struct radv_gfx_par par = {.compiler_info = compiler_info,
++                              .cache = cache,
++                              .stages = stages,
++                              .gfx_state = gfx_state,
++                              .debug = debug,
++                              .binaries = binaries,
++                              .gs_copy_debug = gs_copy_debug,
++                              .gs_copy_binary = gs_copy_binary};
++   unsigned remaining = active_nir_stages;
++
+    for (int s = MESA_VULKAN_SHADER_STAGES - 1; s >= 0; s--) {
+-      if (!(active_nir_stages & (1 << s)))
++      if (!(remaining & (1u << s)))
+          continue;
+ 
+-      nir_shader *nir_shaders[2] = {stages[s].nir, NULL};
+-      unsigned shader_count = 1;
++      par.stage[par.count] = s;
++      par.pre_stage[par.count] = MESA_SHADER_NONE;
+ 
+       /* On GFX9+, TES is merged with GS and VS is merged with TCS or GS. */
+       if (compiler_info->ac->gfx_level >= GFX9 &&
+           ((s == MESA_SHADER_GEOMETRY &&
+-            (active_nir_stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT))) ||
+-           (s == MESA_SHADER_TESS_CTRL && (active_nir_stages & VK_SHADER_STAGE_VERTEX_BIT)))) {
++            (remaining & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT))) ||
++           (s == MESA_SHADER_TESS_CTRL && (remaining & VK_SHADER_STAGE_VERTEX_BIT)))) {
+          mesa_shader_stage pre_stage;
+ 
+-         if (s == MESA_SHADER_GEOMETRY && (active_nir_stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) {
++         if (s == MESA_SHADER_GEOMETRY && (remaining & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) {
+             pre_stage = MESA_SHADER_TESS_EVAL;
+          } else {
+             pre_stage = MESA_SHADER_VERTEX;
+          }
+ 
+-         nir_shaders[0] = stages[pre_stage].nir;
+-         nir_shaders[1] = stages[s].nir;
+-         shader_count = 2;
++         par.pre_stage[par.count] = pre_stage;
++         remaining &= ~(1u << pre_stage);
+       }
+ 
+-      int64_t stage_start = os_time_get_nano();
++      remaining &= ~(1u << s);
++      par.count++;
++   }
+ 
+-      for (unsigned i = 0; i < shader_count; ++i)
+-         debug[s].dump_shader |= radv_can_dump_shader(compiler_info, nir_shaders[i]);
++   radv_ps5_par_for(par.count, radv_gfx_par_nir_to_asm, &par);
++}
+ 
+-      bool dump_nir = debug[s].dump_shader && compiler_info->debug.dump_nir;
++/* The tail of a slow graphics create's line: each stage's time through the compile (the stage's own thread time, whichever thread ran it) and the stage pool's counters since the
++ * process began (par=jobs offered / units helpers ran / units callers ran / calls declined / helper threads).  A pipeline whose stages overlapped has a wall time below their sum. */
++static void
++radv_gfx_slow_detail(char *buf, size_t size, const struct radv_shader_stage *stages)
++{
++   struct radv_ps5_par_stats stats;
++   size_t at = 0;
++   int written = snprintf(buf, size, "stage_ms=");
+ 
+-      if (debug[s].dump_shader) {
+-         simple_mtx_lock(compiler_info->debug.shader_dump_mtx);
+-
+-         if (dump_nir) {
+-            for (uint32_t i = 0; i < shader_count; i++)
+-               nir_print_shader(nir_shaders[i], stderr);
+-         }
+-      }
+-
+-      binaries[s] = radv_shader_nir_to_asm(compiler_info, &stages[s], nir_shaders, shader_count, gfx_state);
+-
+-      /* Dump NIR after nir_to_asm, because ACO modifies it. */
+-      char *nir_string = NULL;
+-      if (stages[s].key.keep_executable_info)
+-         nir_string = radv_dump_nir_shaders(compiler_info, nir_shaders, shader_count);
+-
+-      debug[s].nir_string = nir_string;
+-      for (uint32_t i = 0; i < shader_count; i++)
+-         debug[s].stages |= 1 << nir_shaders[i]->info.stage;
+-
+-      radv_shader_dump_asm(compiler_info, &debug[s], binaries[s], &stages[s].info);
+-
+-      if (debug[s].dump_shader)
+-         simple_mtx_unlock(compiler_info->debug.shader_dump_mtx);
+-
+-      if (stages[s].key.keep_executable_info && stages[s].spirv.size) {
+-         debug[s].spirv = malloc(stages[s].spirv.size);
+-         memcpy(debug[s].spirv, stages[s].spirv.data, stages[s].spirv.size);
+-         debug[s].spirv_size = stages[s].spirv.size;
+-      }
+-
+-      if (s == MESA_SHADER_GEOMETRY && !stages[s].info.is_ngg) {
+-         *gs_copy_binary =
+-            radv_create_gs_copy_shader(compiler_info, cache, &stages[MESA_SHADER_GEOMETRY], gfx_state, gs_copy_debug);
+-      }
+-
+-      stages[s].feedback.duration += os_time_get_nano() - stage_start;
+-
+-      active_nir_stages &= ~(1 << nir_shaders[0]->info.stage);
+-      if (nir_shaders[1])
+-         active_nir_stages &= ~(1 << nir_shaders[1]->info.stage);
++   if (written > 0)
++      at = MIN2((size_t)written, size - 1);
++   for (int s = MESA_VULKAN_SHADER_STAGES - 1; s >= 0 && at < size - 1; s--) {
++      if (stages[s].stage == MESA_SHADER_NONE)
++         continue;
++      written = snprintf(buf + at, size - at, "%s%s:%u", buf[at - 1] == '=' ? "" : ",", _mesa_shader_stage_to_abbrev(s),
++                         (unsigned)(stages[s].feedback.duration / 1000000));
++      if (written > 0)
++         at = MIN2(at + (size_t)written, size - 1);
+    }
++   radv_ps5_par_stats_get(&stats);
++   if (at < size - 1)
++      snprintf(buf + at, size - at, " par=%llu/%llu/%llu/%llu/%u", stats.jobs, stats.helper_units, stats.inline_units,
++               stats.declined, stats.workers);
+ }
+ 
+ static void
+@@ -2471,32 +2647,23 @@
+ {
+    const bool nir_cache = compiler_info->enable_nir_cache;
+ 
+-   for (unsigned s = 0; s < MESA_VULKAN_SHADER_STAGES; s++) {
+-      if (stages[s].stage == MESA_SHADER_NONE)
+-         continue;
++   radv_ps5_compile_enter();
+ 
+-      int64_t stage_start = os_time_get_nano();
++   {
++      struct radv_gfx_par par = {.compiler_info = compiler_info,
++                                 .cache = cache,
++                                 .stages = stages,
++                                 .gfx_state = gfx_state,
++                                 .is_internal = is_internal,
++                                 .nir_cache = nir_cache};
++      unsigned present = 0;
+ 
+-      /* NIR might already have been imported from a library. */
+-      if (!stages[s].nir) {
+-         struct radv_spirv_to_nir_options options = {
+-            .lower_view_index_to_zero = !gfx_state->has_multiview_view_index,
+-            .lower_view_index_to_device_index = stages[s].key.view_index_from_device_index,
+-         };
+-         blake3_hash key;
+-
+-         if (nir_cache) {
+-            radv_hash_graphics_spirv_to_nir(key, &stages[s], &options);
+-            stages[s].nir = radv_pipeline_cache_lookup_nir(compiler_info, cache, s, key);
+-         }
+-         if (!stages[s].nir) {
+-            stages[s].nir = radv_shader_spirv_to_nir(compiler_info, &stages[s], &options, is_internal);
+-            if (nir_cache)
+-               radv_pipeline_cache_insert_nir(compiler_info, cache, key, stages[s].nir);
+-         }
++      for (unsigned s = 0; s < MESA_VULKAN_SHADER_STAGES; s++) {
++         if (stages[s].stage != MESA_SHADER_NONE)
++            present |= 1u << s;
+       }
+-
+-      stages[s].feedback.duration += os_time_get_nano() - stage_start;
++      radv_gfx_par_units(&par, present);
++      radv_ps5_par_for(par.count, radv_gfx_par_spirv_to_nir, &par);
+    }
+ 
+    if (retained_shaders) {
+@@ -2709,15 +2876,11 @@
+       break;
+    }
+ 
+-   radv_foreach_stage (i, active_nir_stages) {
+-      int64_t stage_start = os_time_get_nano();
++   {
++      struct radv_gfx_par par = {.stages = stages};
+ 
+-      ac_nir_lower_indirect_derefs_early(stages[i].nir);
+-      NIR_PASS(_, stages[i].nir, nir_lower_vars_to_ssa);
+-
+-      radv_optimize_nir(stages[i].nir, stages[i].key.optimisations_disabled);
+-
+-      stages[i].feedback.duration += os_time_get_nano() - stage_start;
++      radv_gfx_par_units(&par, active_nir_stages);
++      radv_ps5_par_for(par.count, radv_gfx_par_optimize, &par);
+    }
+ 
+    /* Optimize varyings on lowered shader I/O (more efficient than optimizing I/O derefs). */
+@@ -2739,26 +2902,11 @@
+       stages[i].feedback.duration += os_time_get_nano() - stage_start;
+    }
+ 
+-   radv_foreach_stage (i, active_nir_stages) {
+-      int64_t stage_start = os_time_get_nano();
++   {
++      struct radv_gfx_par par = {.stages = stages};
+ 
+-      /* Indirect lowering must be called after the radv_optimize_nir() loop
+-       * has been called at least once. Otherwise indirect lowering can
+-       * bloat the instruction count of the loop and cause it to be
+-       * considered too large for unrolling.
+-       *
+-       * We want to do this as late as possible because scratch access isn't
+-       * very optimizable. We lower smaller arrays to SSA earlier with
+-       * ac_nir_lower_indirect_derefs_early, because that can actually enable
+-       * optimizations.
+-       */
+-      bool indirect_derefs_lowered = false;
+-      NIR_PASS(indirect_derefs_lowered, stages[i].nir, ac_nir_lower_indirect_derefs);
+-      NIR_PASS(_, stages[i].nir, nir_lower_vars_to_ssa);
+-      if (indirect_derefs_lowered && !stages[i].key.optimisations_disabled)
+-         radv_optimize_nir(stages[i].nir, false);
+-
+-      stages[i].feedback.duration += os_time_get_nano() - stage_start;
++      radv_gfx_par_units(&par, active_nir_stages);
++      radv_ps5_par_for(par.count, radv_gfx_par_lower_indirect, &par);
+    }
+ 
+    radv_fill_shader_info(compiler_info, RADV_PIPELINE_GRAPHICS, gfx_state, stages, active_nir_stages);
+@@ -2797,12 +2945,11 @@
+    if (gs_compute_rast)
+       radv_gs_compute_lower_sysvals(stages[MESA_SHADER_VERTEX].nir, compiler_info, &stages[MESA_SHADER_VERTEX]);
+ 
+-   radv_foreach_stage (i, active_nir_stages) {
+-      int64_t stage_start = os_time_get_nano();
++   {
++      struct radv_gfx_par par = {.compiler_info = compiler_info, .stages = stages, .gfx_state = gfx_state};
+ 
+-      radv_postprocess_nir(compiler_info, gfx_state, &stages[i]);
+-
+-      stages[i].feedback.duration += os_time_get_nano() - stage_start;
++      radv_gfx_par_units(&par, active_nir_stages);
++      radv_ps5_par_for(par.count, radv_gfx_par_postprocess, &par);
+    }
+ 
+    if (stages[MESA_SHADER_VERTEX].nir || stages[MESA_SHADER_TESS_EVAL].nir) {
+@@ -2853,6 +3000,8 @@
+       gs_compute->tess = gs_compute_nir.tess;
+       gs_compute->used = true;
+    }
++
++   radv_ps5_compile_leave();
+ }
+ 
+ VkResult
+@@ -3214,8 +3363,10 @@
+       radv_pipeline_inflight_end(&inflight);
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+    radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
++   char slow_detail[200];
++   radv_gfx_slow_detail(slow_detail, sizeof(slow_detail), stages);
+    radv_pipeline_report_slow("graphics", pipeline->base.pipeline_hash, pipeline_start, cpu_start, &inflight, compile_ns,
+-                             create_ns, result);
++                             create_ns, result, slow_detail);
+ 
+    if (creation_feedback) {
+       *creation_feedback->pPipelineCreationFeedback = pipeline_feedback;
+--- a/src/amd/vulkan/radv_pipeline_compute.c
++++ b/src/amd/vulkan/radv_pipeline_compute.c
+@@ -18,6 +18,7 @@
+ #include "radv_pipeline_binary.h"
+ #include "radv_pipeline_cache.h"
+ #include "winsys/ps5/radv_ps5_pf.h"
++#include "radv_ps5_stage_pool.h"
+ #include "radv_shader.h"
+ #include "radv_shader_args.h"
+ #include "vk_pipeline.h"
+@@ -90,6 +91,7 @@
+ radv_compile_cs(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *cs_stage, bool is_internal,
+                 struct radv_shader_debug_info *dbg)
+ {
++   radv_ps5_compile_enter();
+ 
+    /* Compile SPIR-V shader to NIR. */
+    cs_stage->nir = radv_shader_spirv_to_nir(compiler_info, cs_stage, NULL, is_internal);
+@@ -145,6 +147,8 @@
+       dbg->spirv_size = cs_stage->spirv.size;
+    }
+ 
++   radv_ps5_compile_leave();
++
+    return cs_binary;
+ }
+ 
+@@ -272,7 +276,7 @@
+    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
+    radv_pipeline_profile_note(profile_kind, pipeline_feedback.duration);
+    radv_pipeline_report_slow("compute", pipeline->base.pipeline_hash, pipeline_start, cpu_start, &inflight, compile_ns,
+-                             create_ns, result);
++                             create_ns, result, NULL);
+ 
+    if (creation_feedback) {
+       *creation_feedback->pPipelineCreationFeedback = pipeline_feedback;
+--- a/src/amd/vulkan/radv_pipeline_cache.c
++++ b/src/amd/vulkan/radv_pipeline_cache.c
+@@ -129,7 +129,7 @@
+ void
+ radv_pipeline_report_slow(const char *type, uint64_t hash, int64_t start_ns, int64_t cpu_start_ns,
+                           const struct radv_pipeline_inflight *inflight, int64_t compile_ns, int64_t create_ns,
+-                          int result)
++                          int result, const char *detail)
+ {
+    const int64_t wall_ns = os_time_get_nano() - start_ns;
+ 
+@@ -141,10 +141,10 @@
+ 
+    fprintf(stderr,
+            "radv/ps5 slow pipeline: type=%s hash=%016" PRIx64 " wall_ms=%u cpu_ms=%d wait_ms=%u owner=%" PRIx64
+-           " owner_age_ms=%u compile_ms=%u create_ms=%u result=%d\n",
++           " owner_age_ms=%u compile_ms=%u create_ms=%u result=%d%s%s\n",
+            type, hash, (unsigned)(wall_ns / 1000000), (int)(cpu_ns / 1000000), (unsigned)(inflight->waited_ns / 1000000),
+            inflight->waited_on, (unsigned)(inflight->waited_on_age_ns / 1000000), (unsigned)(compile_ns / 1000000),
+-           (unsigned)(create_ns / 1000000), result);
++           (unsigned)(create_ns / 1000000), result, detail && *detail ? " " : "", detail ? detail : "");
+ }
+ 
+ void
+--- a/src/amd/vulkan/radv_pipeline_cache.h
++++ b/src/amd/vulkan/radv_pipeline_cache.h
+@@ -115,7 +115,7 @@
+ int64_t radv_pipeline_thread_cpu_ns(void);
+ void radv_pipeline_report_slow(const char *type, uint64_t hash, int64_t start_ns, int64_t cpu_start_ns,
+                                const struct radv_pipeline_inflight *inflight, int64_t compile_ns, int64_t create_ns,
+-                               int result);
++                               int result, const char *detail);
+ 
+ enum radv_pipeline_profile_kind {
+    RADV_PROFILE_CACHE_HIT,
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -199,6 +199,8 @@
+   'radv_pipeline_layout.h',
+   'radv_pipeline_rt.c',
+   'radv_pipeline_rt.h',
++  'radv_ps5_stage_pool.c',
++  'radv_ps5_stage_pool.h',
+   'radv_queue.c',
+   'radv_queue.h',
+   'radv_radeon_winsys.h',
+--- /dev/null
++++ b/src/amd/vulkan/radv_ps5_stage_pool.c
+@@ -0,0 +1,237 @@
++/*
++ * Copyright © 2026 ps5wl contributors
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "radv_ps5_stage_pool.h"
++
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdlib.h>
++
++#include "c11/threads.h"
++
++#define RADV_PS5_STAGE_WORKERS_MAX     8u
++#define RADV_PS5_STAGE_WORKERS_DEFAULT 3u
++#define RADV_PS5_COMPILE_CAP_DEFAULT   4u
++
++struct par_job {
++   radv_ps5_par_fn fn;
++   void *ctx;
++   unsigned n;
++   atomic_uint next; /* the next unclaimed index (grows past n once everything is claimed) */
++   atomic_uint done; /* units that have returned */
++   unsigned refs;    /* helpers attached to this job (pool.lock) */
++   bool queued;      /* in pool.jobs (pool.lock) */
++   struct par_job *link;
++   cnd_t finished; /* signalled under pool.lock when refs drops to 0 */
++};
++
++static struct {
++   once_flag once;
++   mtx_t lock;
++   cnd_t work;
++   struct par_job *jobs; /* jobs that were offered and may still have unclaimed units (pool.lock) */
++   unsigned workers;     /* helper threads started (pool.lock) */
++   unsigned idle;        /* of those, waiting for a job (pool.lock) */
++   atomic_uint max_workers;
++   atomic_uint cap;
++   atomic_uint active; /* compile callers inside radv_ps5_compile_enter + helpers running units */
++   atomic_ullong jobs_offered, helper_units, inline_units, declined;
++} pool = {.once = ONCE_FLAG_INIT};
++
++static unsigned
++env_uint(const char *name, unsigned def, unsigned max)
++{
++   const char *text = getenv(name);
++   char *end;
++   unsigned long value;
++
++   if (!text || !*text)
++      return def;
++   value = strtoul(text, &end, 10);
++   if (*end)
++      return def;
++   return value > max ? max : (unsigned)value;
++}
++
++static void
++pool_init(void)
++{
++   mtx_init(&pool.lock, mtx_plain);
++   cnd_init(&pool.work);
++   atomic_store(&pool.max_workers,
++                env_uint("PS5WL_RADV_STAGE_WORKERS", RADV_PS5_STAGE_WORKERS_DEFAULT, RADV_PS5_STAGE_WORKERS_MAX));
++   atomic_store(&pool.cap, env_uint("PS5WL_RADV_COMPILE_CAP", RADV_PS5_COMPILE_CAP_DEFAULT, 1024u));
++}
++
++/* Claims and runs units until none is left; returns how many this thread ran. */
++static unsigned
++claim_loop(struct par_job *job)
++{
++   unsigned ran = 0;
++
++   for (;;) {
++      const unsigned index = atomic_fetch_add_explicit(&job->next, 1, memory_order_relaxed);
++
++      if (index >= job->n)
++         return ran;
++      job->fn(job->ctx, index);
++      atomic_fetch_add_explicit(&job->done, 1, memory_order_release);
++      ran++;
++   }
++}
++
++static int
++worker_main(void *arg)
++{
++   (void)arg;
++
++   mtx_lock(&pool.lock);
++   for (;;) {
++      struct par_job *job = NULL;
++
++      for (struct par_job *j = pool.jobs; j; j = j->link) {
++         if (atomic_load_explicit(&j->next, memory_order_relaxed) < j->n) {
++            job = j;
++            break;
++         }
++      }
++      if (!job) {
++         pool.idle++;
++         cnd_wait(&pool.work, &pool.lock);
++         pool.idle--;
++         continue;
++      }
++
++      job->refs++;
++      mtx_unlock(&pool.lock);
++
++      atomic_fetch_add(&pool.active, 1);
++      claim_loop(job);
++      atomic_fetch_sub(&pool.active, 1);
++
++      /* The caller may return (and free the job) as soon as refs is 0 and it holds the lock: touch nothing after the unlock. */
++      mtx_lock(&pool.lock);
++      if (--job->refs == 0)
++         cnd_signal(&job->finished);
++   }
++   return 0;
++}
++
++static void
++run_inline(unsigned n, radv_ps5_par_fn fn, void *ctx)
++{
++   for (unsigned i = 0; i < n; i++)
++      fn(ctx, i);
++   atomic_fetch_add_explicit(&pool.inline_units, n, memory_order_relaxed);
++}
++
++void
++radv_ps5_par_for(unsigned n, radv_ps5_par_fn fn, void *ctx)
++{
++   unsigned want = 0;
++
++   if (n == 0)
++      return;
++   if (n == 1) {
++      fn(ctx, 0);
++      return;
++   }
++
++   call_once(&pool.once, pool_init);
++
++   const unsigned max_workers = atomic_load(&pool.max_workers);
++   if (max_workers) {
++      const unsigned cap = atomic_load(&pool.cap), active = atomic_load(&pool.active);
++      const unsigned avail = cap > active ? cap - active : 0;
++
++      want = n - 1;
++      if (want > avail)
++         want = avail;
++      if (want > max_workers)
++         want = max_workers;
++   }
++   if (!want) {
++      atomic_fetch_add_explicit(&pool.declined, 1, memory_order_relaxed);
++      run_inline(n, fn, ctx);
++      return;
++   }
++
++   struct par_job job = {.fn = fn, .ctx = ctx, .n = n};
++   atomic_init(&job.next, 0);
++   atomic_init(&job.done, 0);
++   cnd_init(&job.finished);
++
++   mtx_lock(&pool.lock);
++   for (unsigned grow = want > pool.idle ? want - pool.idle : 0; grow && pool.workers < max_workers; grow--) {
++      thrd_t thread;
++
++      if (thrd_create(&thread, worker_main, NULL) != thrd_success)
++         break;
++      thrd_detach(thread);
++      pool.workers++;
++   }
++   job.link = pool.jobs;
++   pool.jobs = &job;
++   job.queued = true;
++   mtx_unlock(&pool.lock);
++
++   for (unsigned i = 0; i < want; i++)
++      cnd_signal(&pool.work);
++
++   const unsigned ran = claim_loop(&job);
++
++   mtx_lock(&pool.lock);
++   if (job.queued) {
++      for (struct par_job **at = &pool.jobs; *at; at = &(*at)->link) {
++         if (*at == &job) {
++            *at = job.link;
++            break;
++         }
++      }
++      job.queued = false;
++   }
++   while (atomic_load_explicit(&job.done, memory_order_acquire) < n || job.refs)
++      cnd_wait(&job.finished, &pool.lock);
++   mtx_unlock(&pool.lock);
++   cnd_destroy(&job.finished);
++
++   atomic_fetch_add_explicit(&pool.jobs_offered, 1, memory_order_relaxed);
++   atomic_fetch_add_explicit(&pool.inline_units, ran, memory_order_relaxed);
++   atomic_fetch_add_explicit(&pool.helper_units, n - ran, memory_order_relaxed);
++}
++
++void
++radv_ps5_compile_enter(void)
++{
++   atomic_fetch_add(&pool.active, 1);
++}
++
++void
++radv_ps5_compile_leave(void)
++{
++   atomic_fetch_sub(&pool.active, 1);
++}
++
++void
++radv_ps5_par_stats_get(struct radv_ps5_par_stats *out)
++{
++   call_once(&pool.once, pool_init);
++   out->jobs = atomic_load(&pool.jobs_offered);
++   out->helper_units = atomic_load(&pool.helper_units);
++   out->inline_units = atomic_load(&pool.inline_units);
++   out->declined = atomic_load(&pool.declined);
++   mtx_lock(&pool.lock);
++   out->workers = pool.workers;
++   mtx_unlock(&pool.lock);
++}
++
++void
++radv_ps5_par_configure(unsigned max_workers, unsigned compile_cap)
++{
++   call_once(&pool.once, pool_init);
++   atomic_store(&pool.max_workers, max_workers > RADV_PS5_STAGE_WORKERS_MAX ? RADV_PS5_STAGE_WORKERS_MAX : max_workers);
++   atomic_store(&pool.cap, compile_cap);
++}
+--- /dev/null
++++ b/src/amd/vulkan/radv_ps5_stage_pool.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright © 2026 ps5wl contributors
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_PS5_STAGE_POOL_H
++#define RADV_PS5_STAGE_POOL_H
++
++/* Opportunistic helpers for the per-stage loops of a graphics pipeline compile.
++ *
++ * A pipeline's stages (vertex, fragment, ...) go through NIR and ACO one after the other on the thread that called
++ * vkCreateGraphicsPipelines (the Venus ring thread).  The console has idle CPUs while its compile rings wait, so
++ * radv_ps5_par_for() lets other threads run some of those per-stage calls: the CALLER always takes units itself, claims
++ * them from one shared counter, and never waits for a helper that has not started a unit (a helper that is not
++ * scheduled simply finds nothing left).  It waits only for units a helper is running right now.
++ *
++ * A job is offered to helpers only while fewer than the compile cap threads are compiling (compile callers counted by
++ * radv_ps5_compile_enter/leave, plus the helpers running units).  The helpers run at the callers' own scheduling
++ * priority (a lower one could leave a claimed unit waiting behind busy FIFO threads, with the caller waiting for it), so
++ * the cap is what keeps them from crowding the game: a full compile phase gets few or no extra threads.
++ *
++ * PS5WL_RADV_STAGE_WORKERS: helper threads at most (default 3, 0 = every loop runs inline, as before; at most 8).
++ * PS5WL_RADV_COMPILE_CAP: compile threads (callers + helpers) above which no job is offered (default 4: the in-game case of one to three compiles at a time).
++ */
++
++typedef void (*radv_ps5_par_fn)(void *ctx, unsigned index);
++
++struct radv_ps5_par_stats {
++   unsigned long long jobs;         /* par_for calls that offered units to helpers */
++   unsigned long long helper_units; /* units a helper ran */
++   unsigned long long inline_units; /* units the calling threads ran (for a declined call, all of them) */
++   unsigned long long declined;     /* calls of 2 or more units that offered nothing (cap reached or no workers) */
++   unsigned workers;                /* helper threads started */
++};
++
++/* Runs fn(ctx, i) once for each i in [0, n).  Returns when all have returned.  The units must be independent of each
++ * other (no unit may wait for another one), and every unit must tolerate running on another thread. */
++void radv_ps5_par_for(unsigned n, radv_ps5_par_fn fn, void *ctx);
++
++/* Brackets the compile work of one pipeline on the calling thread (counted against the cap). */
++void radv_ps5_compile_enter(void);
++void radv_ps5_compile_leave(void);
++
++void radv_ps5_par_stats_get(struct radv_ps5_par_stats *out);
++
++/* Test hook: sets the limits (replaces the environment); helpers already started stay. */
++void radv_ps5_par_configure(unsigned max_workers, unsigned compile_cap);
++
++#endif
