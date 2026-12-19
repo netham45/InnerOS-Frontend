@@ -1,0 +1,254 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: a failed sparse bind loses its own device only; the PRT aperture and the shared queue stay usable for the others
+
+pf183: a game context's sparse bind failed and the compositor's own Zink device answered VK_ERROR_DEVICE_LOST a few ms later: the Vulkan scene build stopped, the compositor exited and every Linux
+process died.  Two process-wide latches carried one device's failure to all of them:
+ - prt_fail() on a failed bind or unbind cleared prt.ready, the shared PRT aperture, so every later bind of every device was invalid.  Only the aperture's own setup failures latch now; a failed
+   bind or unbind returns false and logs (prt_op_failed).
+ - radv_ps5_buffer_virtual_bind() (a fixed remap that failed halfway) and a sparse range that could not be unmapped (radv_ps5_vrange_release) marked the process's ONE queue lost: every winsys
+   submits to radv_ps5_queue_get().  The failure is the device's: radv_ps5_device_lost_{mark,test,forget} (radv_ps5_prt.c, keyed by the winsys); that device's binds and submits return
+   VK_ERROR_DEVICE_LOST, the queue is untouched and the other devices (the compositor's Zink, gpud's, the other guest contexts) keep submitting.  The state is not a field of struct
+   radv_ps5_winsys: that header is hashed into the RADV cache id.
+Host check: deps/mesa/tests/radv-prt-isolation.c compiles the real radv_ps5_prt.c (-D__PROSPERO__) against mocked SDK calls.  Untested on the console.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c	2026-12-19 01:29:35.695548291 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_prt.c	2026-12-19 01:29:35.695548291 -0700
+@@ -3,6 +3,56 @@
+ #include "radv_ps5_direct_ranges.h"
+ #include "ps5_balloon_heap.h"
+ #include "radv_ps5_prt_zero.h"
++#include <stdatomic.h>
++#include <stdbool.h>
++
++/* ---- per-device lost state (radv_ps5_platform.h) ---- */
++#define RADV_PS5_LOST_MAX 128
++static const void *_Atomic radv_ps5_lost_devices[RADV_PS5_LOST_MAX];
++static atomic_uint radv_ps5_lost_count;
++
++void
++radv_ps5_device_lost_mark(const void *device)
++{
++   if (!device)
++      return;
++   for (unsigned i = 0; i < RADV_PS5_LOST_MAX; i++) {
++      const void *expected = NULL;
++      if (atomic_load_explicit(&radv_ps5_lost_devices[i], memory_order_acquire) == device)
++         return;
++      if (atomic_compare_exchange_strong_explicit(&radv_ps5_lost_devices[i], &expected, device, memory_order_acq_rel,
++                                                  memory_order_acquire)) {
++         atomic_fetch_add_explicit(&radv_ps5_lost_count, 1, memory_order_release);
++         return;
++      }
++      if (expected == device)
++         return;
++   }
++   /* More lost devices than slots: nothing sensible is left to isolate; the caller's own failure result still reaches its application. */
++}
++
++bool
++radv_ps5_device_lost_test(const void *device)
++{
++   if (!atomic_load_explicit(&radv_ps5_lost_count, memory_order_acquire))
++      return false; /* the submit path's cost while no device is lost: one load */
++   for (unsigned i = 0; i < RADV_PS5_LOST_MAX; i++)
++      if (atomic_load_explicit(&radv_ps5_lost_devices[i], memory_order_acquire) == device)
++         return true;
++   return false;
++}
++
++/* The winsys is going away: its address may be reused by the next device. */
++void
++radv_ps5_device_lost_forget(const void *device)
++{
++   for (unsigned i = 0; i < RADV_PS5_LOST_MAX; i++) {
++      const void *expected = device;
++      if (atomic_compare_exchange_strong_explicit(&radv_ps5_lost_devices[i], &expected, NULL, memory_order_acq_rel,
++                                                  memory_order_acquire))
++         atomic_fetch_sub_explicit(&radv_ps5_lost_count, 1, memory_order_release);
++   }
++}
+ 
+ #if defined(__PROSPERO__)
+ #include "ps5_sce.h"
+@@ -218,6 +268,7 @@
+ }
+ 
+ 
++/* The aperture could not be set up: nothing can be bound, for anyone. */
+ static bool
+ prt_fail(const char *step, int32_t rc)
+ {
+@@ -226,6 +277,15 @@
+    return false;
+ }
+ 
++/* One bind or unbind failed: that call returns false and the device that made it decides what to do (a lost device).  The aperture is the process's, shared by the compositor's devices and
++ * every guest context's; it stays ready for the others (pf183: one game context's failed bind latched it for the whole process). */
++static bool
++prt_op_failed(const char *step, int32_t rc)
++{
++   prt_log("%s failed rc=0x%08" PRIx32, step, (uint32_t)rc);
++   return false;
++}
++
+ static bool
+ prt_resolve_locked(void)
+ {
+@@ -364,7 +424,7 @@
+       prt_log("bind failed va=0x%016" PRIx64 " len=0x%" PRIx64
+               " physical=0x%016" PRIx64 " prot=0x%x rc=0x%08" PRIx32,
+               (uint64_t)(uintptr_t)at, len, (uint64_t)physical, PRT_PROTECTION, (uint32_t)rc);
+-      return prt_fail("bind piece", rc);
++      return prt_op_failed("bind piece", rc);
+    }
+    prt_log("piece va=0x%016" PRIx64 " len=0x%" PRIx64 " phys=0x%016" PRIx64 " rc=0",
+            (uint64_t)(uintptr_t)at, len, (uint64_t)physical);
+@@ -419,8 +479,7 @@
+       prt_log("bind range failed va=0x%016" PRIx64 " len=0x%" PRIx64
+               " physical=%s prot=0x%x",
+               va, len, physical, PRT_PROTECTION);
+-      if (prt.ready)
+-         prt_fail("bind range", -1); /* Piece failures already logged their real kernel rc. */
++      prt_op_failed("bind range", -1); /* Piece failures already logged their real kernel rc. */
+    }
+    prt_record(true, va, len, ok ? 0 : -1);
+    prt_changed();
+@@ -458,7 +517,7 @@
+       prt_log("unbind failed va=0x%016" PRIx64 " len=0x%" PRIx64
+               " physical=unavailable prot=0x%x rc=0x%08" PRIx32,
+               va, len, PRT_PROTECTION, (uint32_t)rc);
+-      prt_fail("unbind", rc);
++      prt_op_failed("unbind", rc);
+    } else {
+       atomic_fetch_add_explicit(&unbind_success, 1, memory_order_relaxed);
+    }
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-19 01:29:35.695548291 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_bo.c	2026-12-19 01:29:35.695548291 -0700
+@@ -306,7 +306,8 @@
+ #if defined(__PROSPERO__)
+       if ((flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY) && bo->memory.prt_external) {
+          if (!ps5_prt_bind_zero(bo->memory.cpu, bo->memory.bytes)) {
+-            radv_ps5_vrange_release(&bo->memory);
++            if (!radv_ps5_vrange_release(&bo->memory))
++               radv_ps5_device_lost_mark(ws);
+             free(bo);
+             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+          }
+@@ -743,6 +744,8 @@
+    struct radv_ps5_bo *const range = radv_ps5_bo(parent);
+    if (!range->sparse || offset > range->memory.bytes || size > range->memory.bytes - offset)
+       return VK_ERROR_UNKNOWN;
++   if (radv_ps5_device_lost_test(radv_ps5_winsys(rws)))
++      return VK_ERROR_DEVICE_LOST;
+    /* Rebinding or unbinding changes GPU page tables immediately. The previous
+     * binding must not still be used by a submitted command stream, and nothing
+     * published meanwhile may run. */
+@@ -783,9 +786,10 @@
+       __atomic_store_n(&radv_ps5_winsys(rws)->sparse_seen, true, __ATOMIC_RELAXED);
+ #endif
+    /* A fixed remap can fail after earlier pages changed. Never submit or
+-    * recycle their old backing if the range is left partially rebound. */
++    * recycle their old backing if the range is left partially rebound: this device never submits or binds again.  The queue is the
++    * process's (the compositor's devices submit to it too) and nothing is wrong with it: only the device that failed is lost. */
+    if (!done)
+-      radv_ps5_queue_mark_lost(queue);
++      radv_ps5_device_lost_mark(radv_ps5_winsys(rws));
+    simple_mtx_unlock(&queue->submit_lock);
+    if (!scoped)
+       radv_ps5_queue_release(queue);
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-19 01:29:35.695548291 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_cs.c	2026-12-19 01:29:35.699148291 -0700
+@@ -1336,6 +1336,9 @@
+    struct radv_ps5_ctx *const ctx = (struct radv_ps5_ctx *)rctx;
+    struct radv_ps5_queue *const queue = ctx->ws->queue;
+ 
++   /* This device's own failure (a sparse bind left a range half rebound): it submits nothing more; the others share the queue and go on. */
++   if (radv_ps5_device_lost_test(ctx->ws))
++      return VK_ERROR_DEVICE_LOST;
+    if (submit->ip_type != AMD_IP_GFX)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+    for (unsigned i = 0; i < submit->cs_count; i++) {
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-19 01:29:35.699148291 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c	2026-12-19 01:29:35.699148291 -0700
+@@ -472,7 +472,9 @@
+          queue->balloon_pending = &bo->balloon_retry;
+          simple_mtx_unlock(&queue->deferred_lock);
+       } else if (bo->retire_sparse) {
+-         radv_ps5_vrange_release(&bo->memory);
++         /* A range that cannot be unmapped keeps its VA; the device it belonged to is lost (not the process's queue, which the other devices use). */
++         if (!radv_ps5_vrange_release(&bo->memory) && bo->ws)
++            radv_ps5_device_lost_mark(bo->ws);
+          free(bo);
+       } else {
+          radv_ps5_memory_free(&bo->memory);
+@@ -1160,6 +1162,7 @@
+ radv_ps5_winsys_destroy(struct radeon_winsys *rws)
+ {
+    struct radv_ps5_queue *const queue = radv_ps5_winsys(rws)->queue;
++   radv_ps5_device_lost_forget(rws); /* the address may be the next device's */
+    simple_mtx_lock(&queue->submit_lock);
+    /* No cached AGC TF pointer may survive this device generation. */
+    queue->tess_factor_ring_va = 0;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-12-19 01:29:35.699148291 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.c	2026-12-19 01:29:35.699148291 -0700
+@@ -2019,19 +2019,18 @@
+    return true;
+ }
+ 
+-void
++bool
+ radv_ps5_vrange_release(struct radv_ps5_memory *range)
+ {
+    if (!range->cpu)
+-      return;
+-   if (!ps5_prt_release(range->cpu, range->bytes)) {
+-      radv_ps5_queue_mark_lost(radv_ps5_queue_get());
+-      return; /* Retain occupied VA after a failed unmap/re-reservation. */
+-   }
++      return true;
++   if (!ps5_prt_release(range->cpu, range->bytes))
++      return false; /* Retain occupied VA after a failed unmap/re-reservation. */
+    radv_ps5_granules_give(range->prt_external ? &radv_ps5_prt_external : &radv_ps5_region,
+                           range->granule, range->granules);
+    ps5_prt_sparse_destroyed(range->bytes);
+    *range = (struct radv_ps5_memory){.physical = -1};
++   return true;
+ }
+ 
+ uint64_t
+@@ -2754,7 +2753,7 @@
+    return true;
+ }
+ 
+-void
++bool
+ radv_ps5_vrange_release(struct radv_ps5_memory *range)
+ {
+    simple_mtx_lock(&radv_ps5_host_sparse_lock);
+@@ -2766,6 +2765,7 @@
+    }
+    simple_mtx_unlock(&radv_ps5_host_sparse_lock);
+    radv_ps5_memory_free(range);
++   return true;
+ }
+ 
+ bool
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-12-19 01:29:35.699148291 -0700
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_platform.h	2026-12-19 01:29:35.699148291 -0700
+@@ -183,7 +183,15 @@
+ bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+                              struct radv_ps5_memory *out);
+ __attribute__((visibility("default")))
+-void radv_ps5_vrange_release(struct radv_ps5_memory *range);
++/* One device's own "lost" state, keyed by its winsys.  Every RADV device of the process (the compositor's Zink device, gpud's Zink, each Venus context's) has a winsys of its own but they all
++ * submit to ONE queue (radv_ps5_queue_get), so a lost queue is lost for all of them.  A failure that is one device's own (a sparse bind that failed halfway, pf183: a game context's bind of a
++ * balloon-backed buffer) loses that device only, the way amdgpu loses the guilty context: its binds and submissions return VK_ERROR_DEVICE_LOST, the queue and the PRT aperture stay usable for
++ * everyone else.  Kept outside struct radv_ps5_winsys on purpose: that header is hashed into the RADV cache id, a field there would empty every shader cache. */
++void radv_ps5_device_lost_mark(const void *device);
++bool radv_ps5_device_lost_test(const void *device);
++void radv_ps5_device_lost_forget(const void *device);
++/* False when the range could not be unmapped / re-reserved (its VA stays occupied); the caller owns the consequence: the device the range belonged to is lost, the process's queue is not. */
++bool radv_ps5_vrange_release(struct radv_ps5_memory *range);
+ __attribute__((visibility("default")))
+ bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
+ __attribute__((visibility("default")))
