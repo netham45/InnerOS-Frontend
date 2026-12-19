@@ -1,0 +1,396 @@
+vkr: audit what each guest context asked for against what the driver needs (images) and allocated (device memory)
+
+For the desktop device (the guest's kwin and Steam contexts hold about 1.8 GiB of GPU memory while BL4 runs) nothing joined the guest's vkCreateImage parameters to the memory the host
+spent on them.  Per Venus context (ctx id and the guest's debug name) the audit counts images created / destroyed / live / not yet bound, the bytes vkGetImageMemoryRequirements says they
+need, and vkAllocateMemory / vkFreeMemory counts and bytes; per image class (format, width x height x depth, mips, layers, samples, tiling, usage) the live count, required MiB, KiB each and
+the base-level KiB a 4- or 8-byte format would need ("ideal_base_kib"), so a widened format, a mip chain the guest did not ask for, or a leak (created minus destroyed growing) shows in the
+log.  Every 15 s, from whichever call finds the time gone, as `gpud vkr: venus images ...` and `venus image-class ...` through ps5log.  Logging only; one spin lock around a few additions.
+---
+--- a/src/venus/vkr_image.h	2026-12-19 03:21:22.118040711 -0700
++++ b/src/venus/vkr_image.h	2026-12-19 03:22:33.824671316 -0700
+@@ -12,6 +12,10 @@
+    struct vkr_object base;
+    bool virtual_linear;
+    bool shareable_linear;
++   /* the desktop-memory audit (patch 0174): the guest's create info, the driver's required size, whether it has been counted */
++   struct vkr_ps5_image_key ps5_key;
++   uint64_t ps5_required;
++   bool ps5_created, ps5_sized;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+--- a/src/venus/vkr_image.c	2026-12-19 03:21:22.118040711 -0700
++++ b/src/venus/vkr_image.c	2026-12-19 03:22:33.824671316 -0700
+@@ -50,7 +50,35 @@
+    return VK_SUCCESS;
+ }
+ 
++/* The desktop-memory audit (patch 0174): remember what the guest asked for. */
+ static void
++vkr_ps5_image_note_create(struct vkr_context *ctx, struct vkr_image *img, const VkImageCreateInfo *info)
++{
++   if (!img)
++      return;
++   img->ps5_key = (struct vkr_ps5_image_key){
++      .format = (uint32_t)info->format, .width = info->extent.width, .height = info->extent.height, .depth = info->extent.depth,
++      .mips = info->mipLevels, .layers = info->arrayLayers, .samples = (uint32_t)info->samples, .tiling = (uint32_t)info->tiling,
++      .usage = (uint32_t)info->usage,
++   };
++   img->ps5_created = true;
++   vkr_ps5_image_created(ctx->ctx_id, ctx->debug_name);
++}
++
++/* ... and what the driver says it needs, once, at the first bind (before the handles are replaced). */
++static void
++vkr_ps5_image_size(struct vkr_context *ctx, struct vkr_device *dev, struct vkr_image *img)
++{
++   if (!img || !img->ps5_created || img->ps5_sized)
++      return;
++   VkMemoryRequirements req;
++   dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device, img->base.handle.image, &req);
++   img->ps5_required = req.size;
++   img->ps5_sized = true;
++   vkr_ps5_image_sized(ctx->ctx_id, ctx->debug_name, &img->ps5_key, req.size);
++}
++
++static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+ {
+@@ -78,7 +106,7 @@
+    const VkImageCreateInfo *original = args->pCreateInfo;
+    if (!dev->physical_device->linear_memory_types ||
+        original->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+-      vkr_image_create_and_add(ctx, args);
++      vkr_ps5_image_note_create(ctx, vkr_image_create_and_add(ctx, args), original);
+       return;
+    }
+ 
+@@ -108,6 +136,7 @@
+    }
+    image->virtual_linear = true;
+    image->shareable_linear = shareable;
++   vkr_ps5_image_note_create(ctx, image, original);
+    vkr_device_add_object(ctx, dev, &image->base);
+ }
+ 
+@@ -115,6 +144,11 @@
+ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkDestroyImage *args)
+ {
++   struct vkr_context *ctx = dispatch->data;
++   struct vkr_image *img = vkr_image_from_handle(args->image);
++
++   if (img && img->ps5_created)
++      vkr_ps5_image_destroyed(ctx->ctx_id, &img->ps5_key, img->ps5_required, img->ps5_sized);
+    vkr_image_destroy_and_remove(dispatch->data, args);
+ }
+ 
+@@ -178,24 +212,27 @@
+ }
+ 
+ static void
+-vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkBindImageMemory(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkBindImageMemory *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   vkr_ps5_image_size(dispatch->data, dev, vkr_image_from_handle(args->image));
+    vn_replace_vkBindImageMemory_args_handle(args);
+    args->ret =
+       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
+ }
+ 
+ static void
+-vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkBindImageMemory2(struct vn_dispatch_context *dispatch,
+                                 struct vn_command_vkBindImageMemory2 *args)
+ {
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   for (uint32_t i = 0; args->pBindInfos && i < args->bindInfoCount; i++)
++      vkr_ps5_image_size(dispatch->data, dev, vkr_image_from_handle(args->pBindInfos[i].image));
+    vn_replace_vkBindImageMemory2_args_handle(args);
+    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+ }
+--- a/src/venus/vkr_device_memory.c	2026-12-19 03:21:22.118040711 -0700
++++ b/src/venus/vkr_device_memory.c	2026-12-19 03:22:45.315871418 -0700
+@@ -619,6 +619,7 @@
+    mem->gbm_bo = gbm_bo;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = mem_type_index;
++   vkr_ps5_memory_changed(ctx->ctx_id, ctx->debug_name, (int64_t)alloc_info->allocationSize, 1);
+ }
+ 
+ static void
+@@ -653,6 +654,10 @@
+       return;
+    }
+ #endif
++   {
++      struct vkr_context *audit_ctx = dispatch->data;
++      vkr_ps5_memory_changed(audit_ctx->ctx_id, audit_ctx->debug_name, -(int64_t)mem->allocation_size, -1);
++   }
+    vkr_device_memory_release(mem);
+    vkr_device_memory_destroy_and_remove(dispatch->data, args);
+ }
+--- a/src/venus/vkr_common.h	2026-12-19 03:21:22.121640711 -0700
++++ b/src/venus/vkr_common.h	2026-12-19 03:21:56.485007017 -0700
+@@ -189,6 +189,24 @@
+ void
+ vkr_ps5_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ 
++/* The desktop-memory audit (patch 0174): what a guest process asked for (vkCreateImage) against what the driver says it needs (vkGetImageMemoryRequirements at the first
++ * bind) and what it allocated (vkAllocateMemory), per Venus context, summarised every 15 s as `venus images ...` and `venus image-class ...` lines. */
++struct vkr_ps5_image_key {
++   uint32_t format, width, height, depth, mips, layers, samples, tiling, usage;
++};
++
++void
++vkr_ps5_image_created(uint32_t ctx_id, const char *name);
++
++void
++vkr_ps5_image_sized(uint32_t ctx_id, const char *name, const struct vkr_ps5_image_key *key, uint64_t required);
++
++void
++vkr_ps5_image_destroyed(uint32_t ctx_id, const struct vkr_ps5_image_key *key, uint64_t required, bool sized);
++
++void
++vkr_ps5_memory_changed(uint32_t ctx_id, const char *name, int64_t bytes, int count);
++
+ bool
+ vkr_device_memory_alloc_refused(const struct vkr_object *obj);
+ 
+--- a/src/venus/vkr_common.c	2026-12-19 03:21:22.121640711 -0700
++++ b/src/venus/vkr_common.c	2026-12-19 03:22:04.977407094 -0700
+@@ -5,8 +5,12 @@
+ 
+ #include "vkr_common.h"
+ 
++#include <inttypes.h>
+ #include <stdarg.h>
++#include <stdatomic.h>
+ #include <stdio.h>
++#include <string.h>
++#include <time.h>
+ 
+ #include "ps5log.h"
+ 
+@@ -246,7 +250,214 @@
+    ps5log("gpud vkr: %s", line);
+ }
+ 
++/* ---- the desktop-memory audit (patch 0174) ----
++ * Per context: images created / destroyed / live and the bytes the driver says they need, device memory allocated / freed / live; per image class (format, extent, mips, layers,
++ * samples, tiling, usage): how many are live and their required bytes.  One spin lock (the calls are a few additions); the report is printed by whichever call finds 15 s gone. */
++#define VKR_PS5_AUDIT_CTX 32
++#define VKR_PS5_AUDIT_CLASS 128
++#define VKR_PS5_AUDIT_TOP 12
++
++struct vkr_ps5_audit_ctx {
++   uint32_t id;
++   char name[24];
++   uint32_t created, destroyed, live, unsized, allocs, frees, mem_live;
++   uint64_t required, mem_bytes;
++};
++
++struct vkr_ps5_audit_class {
++   uint32_t ctx_id, live;
++   struct vkr_ps5_image_key key;
++   uint64_t required;
++};
++
++static atomic_flag vkr_ps5_audit_lock = ATOMIC_FLAG_INIT;
++static struct vkr_ps5_audit_ctx vkr_ps5_audit_ctxs[VKR_PS5_AUDIT_CTX];
++static struct vkr_ps5_audit_class vkr_ps5_audit_classes[VKR_PS5_AUDIT_CLASS];
++static uint32_t vkr_ps5_audit_nctx, vkr_ps5_audit_nclass, vkr_ps5_audit_dropped;
++static uint64_t vkr_ps5_audit_last_s;
++
++static struct vkr_ps5_audit_ctx *
++vkr_ps5_audit_ctx_get(uint32_t id, const char *name)
++{
++   for (uint32_t i = 0; i < vkr_ps5_audit_nctx; i++) {
++      if (vkr_ps5_audit_ctxs[i].id == id)
++         return &vkr_ps5_audit_ctxs[i];
++   }
++   if (vkr_ps5_audit_nctx == VKR_PS5_AUDIT_CTX) {
++      vkr_ps5_audit_dropped++;
++      return NULL;
++   }
++   struct vkr_ps5_audit_ctx *c = &vkr_ps5_audit_ctxs[vkr_ps5_audit_nctx++];
++   memset(c, 0, sizeof(*c));
++   c->id = id;
++   snprintf(c->name, sizeof(c->name), "%s", name ? name : "?");
++   return c;
++}
++
++static struct vkr_ps5_audit_class *
++vkr_ps5_audit_class_get(uint32_t ctx_id, const struct vkr_ps5_image_key *key)
++{
++   for (uint32_t i = 0; i < vkr_ps5_audit_nclass; i++) {
++      struct vkr_ps5_audit_class *c = &vkr_ps5_audit_classes[i];
++      if (c->ctx_id == ctx_id && !memcmp(&c->key, key, sizeof(*key)))
++         return c;
++   }
++   if (vkr_ps5_audit_nclass == VKR_PS5_AUDIT_CLASS) {
++      vkr_ps5_audit_dropped++;
++      return NULL;
++   }
++   struct vkr_ps5_audit_class *c = &vkr_ps5_audit_classes[vkr_ps5_audit_nclass++];
++   memset(c, 0, sizeof(*c));
++   c->ctx_id = ctx_id;
++   c->key = *key;
++   return c;
++}
++
++/* Bytes per texel of the formats that matter on a desktop (R8G8B8A8 and B8G8R8A8 UNORM/SRGB 4, R16G16B16A16_SFLOAT 8, A2B10G10R10 4); 0 = not known here. */
++static uint32_t
++vkr_ps5_audit_texel_bytes(uint32_t format)
++{
++   switch (format) {
++   case 37: case 43: case 44: case 50: case 51: case 57: case 58: case 64: /* R8G8B8A8 / B8G8R8A8 UNORM and SRGB, A8B8G8R8 PACK32 UNORM and SRGB, A2R10G10B10 and A2B10G10R10 */
++      return 4;
++   case 97: /* R16G16B16A16_SFLOAT */
++      return 8;
++   default:
++      return 0;
++   }
++}
++
++static void
++vkr_ps5_audit_report(void)
++{
++   for (uint32_t i = 0; i < vkr_ps5_audit_nctx; i++) {
++      const struct vkr_ps5_audit_ctx *c = &vkr_ps5_audit_ctxs[i];
++      vkr_ps5_log("venus images ctx=%u name=%s created=%u destroyed=%u live=%u unsized=%u required_mib=%.1f mem_allocs=%u mem_frees=%u mem_live=%u mem_mib=%.1f dropped=%u",
++                  c->id, c->name, c->created, c->destroyed, c->live, c->unsized, (double)c->required / 1048576.0, c->allocs, c->frees, c->mem_live,
++                  (double)c->mem_bytes / 1048576.0, vkr_ps5_audit_dropped);
++   }
++   bool printed[VKR_PS5_AUDIT_CLASS] = {false};
++   for (uint32_t n = 0; n < VKR_PS5_AUDIT_TOP; n++) {
++      int best = -1;
++      for (uint32_t i = 0; i < vkr_ps5_audit_nclass; i++) {
++         if (!printed[i] && vkr_ps5_audit_classes[i].live &&
++             (best < 0 || vkr_ps5_audit_classes[i].required > vkr_ps5_audit_classes[best].required))
++            best = (int)i;
++      }
++      if (best < 0)
++         break;
++      printed[best] = true;
++      const struct vkr_ps5_audit_class *c = &vkr_ps5_audit_classes[best];
++      const uint32_t bpp = vkr_ps5_audit_texel_bytes(c->key.format);
++      const uint64_t ideal = (uint64_t)c->key.width * c->key.height * c->key.depth * c->key.layers * bpp;
++      const char *name = "?";
++      for (uint32_t i = 0; i < vkr_ps5_audit_nctx; i++) {
++         if (vkr_ps5_audit_ctxs[i].id == c->ctx_id)
++            name = vkr_ps5_audit_ctxs[i].name;
++      }
++      vkr_ps5_log("venus image-class ctx=%u name=%s fmt=%u %ux%ux%u mips=%u layers=%u samples=%u tiling=%u usage=0x%x live=%u required_mib=%.1f each_kib=%" PRIu64
++                  " ideal_base_kib=%" PRIu64,
++                  c->ctx_id, name, c->key.format, c->key.width, c->key.height, c->key.depth, c->key.mips, c->key.layers, c->key.samples, c->key.tiling,
++                  c->key.usage, c->live, (double)c->required / 1048576.0, c->live ? c->required / c->live / 1024 : 0, ideal / 1024);
++   }
++}
++
++static void
++vkr_ps5_audit_unlock(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   const bool due = (uint64_t)now.tv_sec >= vkr_ps5_audit_last_s + 15;
++   if (due) {
++      vkr_ps5_audit_last_s = (uint64_t)now.tv_sec;
++      vkr_ps5_audit_report();
++   }
++   atomic_flag_clear_explicit(&vkr_ps5_audit_lock, memory_order_release);
++}
++
++static void
++vkr_ps5_audit_lock_take(void)
++{
++   while (atomic_flag_test_and_set_explicit(&vkr_ps5_audit_lock, memory_order_acquire)) {
++   }
++}
++
+ void
++vkr_ps5_image_created(uint32_t ctx_id, const char *name)
++{
++   vkr_ps5_audit_lock_take();
++   struct vkr_ps5_audit_ctx *c = vkr_ps5_audit_ctx_get(ctx_id, name);
++   if (c) {
++      c->created++;
++      c->live++;
++      c->unsized++;
++   }
++   vkr_ps5_audit_unlock();
++}
++
++void
++vkr_ps5_image_sized(uint32_t ctx_id, const char *name, const struct vkr_ps5_image_key *key, uint64_t required)
++{
++   vkr_ps5_audit_lock_take();
++   struct vkr_ps5_audit_ctx *c = vkr_ps5_audit_ctx_get(ctx_id, name);
++   struct vkr_ps5_audit_class *k = vkr_ps5_audit_class_get(ctx_id, key);
++   if (c) {
++      c->required += required;
++      if (c->unsized)
++         c->unsized--;
++   }
++   if (k) {
++      k->live++;
++      k->required += required;
++   }
++   vkr_ps5_audit_unlock();
++}
++
++void
++vkr_ps5_image_destroyed(uint32_t ctx_id, const struct vkr_ps5_image_key *key, uint64_t required, bool sized)
++{
++   vkr_ps5_audit_lock_take();
++   struct vkr_ps5_audit_ctx *c = vkr_ps5_audit_ctx_get(ctx_id, NULL);
++   if (c) {
++      c->destroyed++;
++      if (c->live)
++         c->live--;
++      if (sized)
++         c->required -= required < c->required ? required : c->required;
++      else if (c->unsized)
++         c->unsized--;
++   }
++   if (sized) {
++      struct vkr_ps5_audit_class *k = vkr_ps5_audit_class_get(ctx_id, key);
++      if (k) {
++         if (k->live)
++            k->live--;
++         k->required -= required < k->required ? required : k->required;
++      }
++   }
++   vkr_ps5_audit_unlock();
++}
++
++void
++vkr_ps5_memory_changed(uint32_t ctx_id, const char *name, int64_t bytes, int count)
++{
++   vkr_ps5_audit_lock_take();
++   struct vkr_ps5_audit_ctx *c = vkr_ps5_audit_ctx_get(ctx_id, name);
++   if (c) {
++      if (count > 0) {
++         c->allocs += (uint32_t)count;
++         c->mem_live += (uint32_t)count;
++         c->mem_bytes += (uint64_t)bytes;
++      } else {
++         c->frees += (uint32_t)-count;
++         c->mem_live -= (uint32_t)-count < c->mem_live ? (uint32_t)-count : c->mem_live;
++         c->mem_bytes -= (uint64_t)-bytes < c->mem_bytes ? (uint64_t)-bytes : c->mem_bytes;
++      }
++   }
++   vkr_ps5_audit_unlock();
++}
++
++void
+ vkr_extension_table_init(struct vn_info_extension_table *table,
+                          const char *const *exts,
+                          uint32_t count)
