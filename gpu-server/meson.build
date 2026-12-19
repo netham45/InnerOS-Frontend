@@ -61,7 +61,7 @@ ver.set('VIRGL_MICRO_VERSION', 0)
 configure_file(input: src/'src/virgl-version.h.meson', output: 'virgl-version.h', configuration: ver)
 inc = include_directories('.', 'include', 'core', src/'src', src/'src/venus', src/'src/mesa', src/'src/mesa/compat', src/'src/mesa/pipe', src/'src/mesa/util', src/'src/gallium/include', src/'src/gallium/auxiliary', src/'src/gallium/auxiliary/util', src/'src/drm/drm-uapi', src/'vtest', src/'server')
 inc = [inc, include_directories('../common/ps5log')]
-venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'pipeline_jobs', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'streams', 'transport']
+venus = ['acceleration_structure', 'buffer', 'command_buffer', 'common', 'context', 'cs', 'descriptor_set', 'device', 'device_memory', 'host_copy', 'image', 'instance', 'lanes', 'library', 'physical_device', 'pipeline', 'query_pool', 'queue', 'render_pass', 'renderer', 'ring', 'streams', 'transport']
 sources = []
 foreach name : venus
   sources += src/'src/venus/vkr_' + name + '.c'
@@ -242,9 +242,6 @@ if not meson.is_cross_build()
         ring_bench = executable('venus-ring-bench', 'tests/venus-ring-bench.c', link_with: ring_bench_enc, dependencies: gpud_dep,
           include_directories: [inc, include_directories('tests/ring-bench')], override_options: ['b_ndebug=false'])
         test('venus-ring-bench-smoke', ring_bench, args: ['0.3', '300', '-1', '-1', '1000'], timeout: 120)
-        # Pipeline creation beside the main ring (vkr 0170): the real ring, pipeline handlers and decoder against a fake driver that compiles for a while.
-        test('venus-pipeline-jobs', executable('venus-pipeline-jobs', 'tests/venus-pipeline-jobs.c', link_with: ring_bench_enc, dependencies: gpud_dep,
-          include_directories: [inc, include_directories('tests/ring-bench')], override_options: ['b_ndebug=false']), timeout: 120)
       endif
     endif
   endif
