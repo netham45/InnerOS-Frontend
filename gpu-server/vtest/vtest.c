@@ -2501,6 +2501,21 @@ void gpud_thread_register_entry(const char *name, void *entry) { (void)name; (vo
 void gpud_thread_register(const char *name) { (void)name; }
 void gpud_thread_unregister(void) {}
 #endif
+#if defined(PS5WL_PS5) && defined(PS5WL_GPUD)
+/* RADV (Mesa 0136, radv_ps5_balloon_alloc) asks whether the calling thread holds one of the process-wide renderer locks before it waits for the guest's balloon: a thread
+ * that does makes every other client of the renderer wait with it (the 2026-12-19 BL4 guest shutdown: one GL texture after another, 607 ms of balloon wait each, held
+ * virgl_lock for 13 s while the guest's control queue filled and its ioctls hung).  Exported to the Mesa DSOs (compositor/meson.build). */
+__attribute__((visibility("default"))) int ps5wl_gpud_thread_holds_renderer_lock(void)
+{
+    pthread_t owner;
+    uint64_t since;
+    unsigned waiting;
+    const char *what;
+    if (gpud_fair_owner(&virgl_lock, &owner, &since, &waiting) && pthread_equal(owner, pthread_self())) return 1;
+    if (gpud_core_lock_owner(&owner, &since, &what) && pthread_equal(owner, pthread_self())) return 1;
+    return 0;
+}
+#endif
 /* Fixed slots live for the server's lifetime. The watcher never locks a
  * client registry, a client mutex or vrend: a renderer stall stays visible. */
 static void gpud_watch_workers(void)

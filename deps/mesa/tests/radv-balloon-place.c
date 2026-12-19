@@ -360,6 +360,53 @@ static void test_property(void)
    assert(served > 1000 && refused_with_pressure > 100);
 }
 
+/* ---- 6. a thread that holds gpud's renderer lock does not hold every other client behind a balloon wait (Mesa 0136) ---- */
+static void test_locked_cap(void)
+{
+   const uint64_t max = RADV_PS5_BALLOON_WAIT_MAX_MS;
+   /* the pure rule */
+   assert(radv_ps5_balloon_wait_cap(false, max, 100000, 99999) == max);                    /* no lock: as before, whatever happened */
+   assert(radv_ps5_balloon_wait_cap(true, max, 100000, 0) == RADV_PS5_BALLOON_WAIT_LOCKED_MS);
+   assert(radv_ps5_balloon_wait_cap(true, 100, 100000, 0) == 100);                         /* never more than the configured wait (0 = no wait stays 0) */
+   assert(radv_ps5_balloon_wait_cap(true, 0, 100000, 0) == 0);
+   assert(radv_ps5_balloon_wait_cap(true, max, 100000, 100000 - 1) == 0);                  /* a locked wait just gave up: none */
+   assert(radv_ps5_balloon_wait_cap(true, max, 100000, 100000 - RADV_PS5_BALLOON_LOCKED_BACKOFF_MS + 1) == 0);
+   assert(radv_ps5_balloon_wait_cap(true, max, 100000, 100000 - RADV_PS5_BALLOON_LOCKED_BACKOFF_MS) == RADV_PS5_BALLOON_WAIT_LOCKED_MS);   /* the back-off ends */
+   /* the live shape: a guest that cannot inflate (the 7834 s line), one allocation after another under the lock: the time held in balloon waits over 13 s */
+   struct world w;
+   world_init(&w, GUEST_RAM, 2048 * MIB, 100);
+   w.pressure = true;
+   advance(&w, 3000);
+   uint64_t held_ms = 0, last_giveup = 0;
+   const uint64_t t0 = w.now_ms;
+   unsigned allocs = 0;
+   while (w.now_ms - t0 < 13000) {
+      const uint64_t cap = radv_ps5_balloon_wait_cap(true, max, w.now_ms, last_giveup);
+      const struct outcome o = alloc_dry(&w, 2 * MIB, false, false, cap);
+      held_ms += o.waited_ms;
+      allocs++;
+      if (w.gave_up) last_giveup = w.now_ms;
+      advance(&w, 20);                                                                    /* the client's next allocation */
+   }
+   unsigned uncapped_allocs = 0;
+   struct world u;
+   world_init(&u, GUEST_RAM, 2048 * MIB, 100);
+   u.pressure = true;
+   advance(&u, 3000);
+   uint64_t uncapped_held = 0;
+   const uint64_t u0 = u.now_ms;
+   while (u.now_ms - u0 < 13000) {
+      const struct outcome o = alloc_dry(&u, 2 * MIB, false, false, max);
+      uncapped_held += o.waited_ms;
+      uncapped_allocs++;
+      advance(&u, 20);
+   }
+   printf("locked: %llu ms of 13 s held in balloon waits over %u allocations (uncapped: %llu ms over %u)\n", (unsigned long long)held_ms, allocs,
+          (unsigned long long)uncapped_held, uncapped_allocs);
+   assert(uncapped_held > 9000);                                                          /* what the live run did: the lock was held for the waits */
+   assert(held_ms < 13000 / 10);                                                          /* now under a tenth of the time */
+}
+
 int main(void)
 {
    test_order();
@@ -369,6 +416,7 @@ int main(void)
    test_slow_and_stalled();
    test_runs();
    test_property();
+   test_locked_cap();
    puts("radv-balloon-place: ok");
    return 0;
 }
