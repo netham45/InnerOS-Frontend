@@ -10,6 +10,7 @@
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -208,6 +209,51 @@ static void emit_producer(int (*fn)(char *, size_t)) {
 		emit_state_lines(text, sizeof(text));
 }
 
+/* `fe: rss-split rss_kb= prt_zero_alias_kb= rss_less_alias_kb=` from the RADV prt line's sparse_mib / bound_mib.  The kernel's RSS (ki_rssize) counts every page table entry of a
+ * direct-memory mapping, and Mesa's sparse emulation (radv_ps5_prt.c) maps ONE 2 MiB zero block under every unbound page of a sparse buffer: BL4's 4 GiB sparse buffer added
+ * 4,275,027,968 bytes to direct_virtual and 3.6 GiB to RSS the second it was created, for 2 MiB of memory (2026-12-19 launch: rss 11.70 -> 15.30 GiB with prt sparse_mib 0 -> 4096,
+ * back to 11.14 when the game ended).  The alias estimate is (sparse - bound); what is left is what the process holds, give or take other aliases.  Returns the length, 0 when the
+ * prt line has no sparse_mib / bound_mib or RSS was not read. */
+size_t fe_rss_split_format(char *buf, size_t cap, int64_t rss_kb, const char *prt) {
+	if (!cap)
+		return 0;
+	buf[0] = '\0';
+	if (rss_kb < 0 || !prt)
+		return 0;
+	const char *sp = strstr(prt, "sparse_mib="), *bd = strstr(prt, "bound_mib=");
+	if (!sp || !bd)
+		return 0;
+	char *end;
+	const unsigned long long sparse = strtoull(sp + 11, &end, 10);
+	if (end == sp + 11)
+		return 0;
+	const unsigned long long bound = strtoull(bd + 10, &end, 10);
+	if (end == bd + 10)
+		return 0;
+	const int64_t alias_kb = sparse > bound ? (int64_t)(sparse - bound) * 1024 : 0;
+	const int64_t less = rss_kb > alias_kb ? rss_kb - alias_kb : 0;
+	int n = snprintf(buf, cap, "fe: rss-split rss_kb=%" PRId64 " prt_zero_alias_kb=%" PRId64 " rss_less_alias_kb=%" PRId64, rss_kb, alias_kb, less);
+	if (n < 0)
+		return 0;
+	return (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
+static void emit_prt(int64_t rss_kb) {
+	if (!radv_prt.fn)
+		return;
+	char text[1024];
+	text[0] = '\0';
+	const int lines = radv_prt.fn(text, sizeof(text));
+	text[sizeof(text) - 1] = '\0';
+	if (lines <= 0)
+		return;
+	char split[160];
+	const size_t n = fe_rss_split_format(split, sizeof(split), rss_kb, text);
+	emit_state_lines(text, sizeof(text));
+	if (n)
+		ps5log("%s", split);
+}
+
 #if defined(PS5WL_PF) && PS5WL_PF
 static void pf_window(int *in_window, int64_t *off_ms) {
 	const uint64_t phase = ps5pf_tsc() % PS5PF_PERIOD_TSC;
@@ -266,7 +312,7 @@ void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 		radv_resolve(&radv_sce);
 		radv_resolve(&radv_obj);
 	}
-	emit_radv(&radv_prt);
+	emit_prt(s.rss_kb);
 	emit_radv(&radv_gpuq);
 
 	if (seq % 5 != 0)

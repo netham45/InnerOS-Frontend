@@ -2447,3 +2447,20 @@ the host (real RADV/ACO over the AMDGPU noop DRM shim, navi10) one create at a t
 threads gain 45% (the in-game case), three with four spinning threads 2-6%, four or more nothing (the cap of 4 keeps the helpers out of a busy machine: a cap of 5-8 buys 8-10% there and a 3 ms wake delay for other
 threads).  The console's VS:FS split is not known: the slow line now carries `stage_ms=` for it.  Expected [INFERENCE]: a pixel-heavy UE split saves 15-25% of an in-game create's CPU part; the load phase is rings-
 and-dedupe-bound and gains from the allocator work, not from this.
+
+### BL4 "application hang detected" (2026-12-19 00:03 launch) and what the host process's 16.5 GB RSS is (collector pf95b)
+
+**The hang.**  The guest's UE crash context (`Saved/Crashes/UECC-...C159868041EC80D259BD309B2081C029_0000/CrashContext.runtime-xml`): `CrashType=Hang`, `GameThread timed out waiting for RenderThread after 120.00 seconds`, 621 s after start; the
+render thread's stack is a plain `ntdll` wait.  The gpud log: from 2.644 Ms `venus linear shared_live=335544320 refused=35 -> 162` and 160 `venus blob refuse ctx=40 size=33177600 flags=0x3 reason=backing-unavailable status=12` (a 4K image, one per
+0.5 s) with 267 MiB of flexible memory free: `shared_live` was exactly `VENUS_LINEAR_MAX_LIVE` (320 MiB, ten images; nine were live before the game recreated its swapchain), the swapchain recreation never got its images, the main ring went quiet
+from 2.70 Ms (`ring_batches` +0.1 M in six minutes, +6 M before) and Unreal's watchdog ended the run.  The cap is now 480 MiB (the flexible-memory floor, still enforced, is what bounds the images).  Backing the images by balloon runs or direct memory was
+examined with BalloonHeapReview and is not sound: a run is 32 MiB of pinned guest RAM per image from a guest the core protects (BL4 runs it at 3.8 GiB, swap-bound: no run would be offered), nothing consumes a run's pointer for the zero-copy window (the
+flexible route hands the compositor an shm fd, the direct route returns -1 for runs) and VideoOut accepting a sub-range of the guest donation was never tried.
+
+**The 16.5 GB RSS is mostly one 2 MiB block.**  `ki_rssize` counts page-table entries of direct-memory mappings, not distinct memory.  Over the same session `own-vmmap` says resident pages of default+file+other regions are 1.4 GiB and
+`direct_resident` 32 KiB (device-backed, not counted there), and rss = default_resident + direct_virtual to the percent (2979 s: direct_virtual 15.68 GB = 14.6 GiB, + 1.28 GiB = 15.9 GiB = rss 15.92 GiB).  The step that made it 15.3 GiB:
+at 2.25-2.37 Ms (BL4 start) `direct_virtual` grew 10,787,405,824 -> 15,062,433,792 (+4,275,027,968) and RSS 11.70 -> 15.30 GiB while `fe: prt sparse_mib` went 0 -> 4096: Mesa's sparse emulation (`radv_ps5_prt.c`, `ps5_prt_bind_zero`, 2048
+map calls) maps ONE 2 MiB zero block under every unbound page of vkd3d-proton's 4 GiB reserved buffer; when the game ended `direct_virtual` fell 15.90 -> 10.86 GB and RSS to 11.14 GiB.  So 4 GiB of the RSS is the same 2 MiB mapped 2048 times;
+the rest, 11.5-12 GiB, is an upper bound on what the process holds ([INFERENCE]: other aliases, such as guest RAM mapped through more than one window, are not excluded; the vmmap census does not itemise direct regions).  Nothing grows without bound: after the last step (2.69 Ms) RSS rises 0.07 GiB in 8 minutes (RADV's game device
+3356 -> 3468 MiB VRAM, win32 buffers +73 MiB, `prt bound` flat at 466 MiB, 155 threads flat).  The beacon now prints `fe: rss-split rss_kb= prt_zero_alias_kb= rss_less_alias_kb=` (the alias is sparse_mib - bound_mib); the compositor's
+`VideoOut pressure` / `own-rss` lines keep reporting the raw RSS, which is why they say 16 GB on a console that cannot hold that much.

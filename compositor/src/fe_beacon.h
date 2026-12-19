@@ -33,6 +33,9 @@ struct fe_beacon_sample {
 /* The `fe: beacon` line, without a newline; returns the length (snprintf-style, never more than cap - 1). */
 size_t fe_beacon_format(char *buf, size_t cap, const struct fe_beacon_sample *s);
 
+/* The `fe: rss-split` line (RSS less the sparse zero-block aliases) from a RADV `prt` line, without a newline; 0 when it cannot be made. See fe_beacon.c. */
+size_t fe_rss_split_format(char *buf, size_t cap, int64_t rss_kb, const char *prt);
+
 /* Called by the watchdog roughly every 100 ms; emits when a second has passed since the last beacon. now_ms/heartbeat_ms: CLOCK_MONOTONIC ms. */
 void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms);
 

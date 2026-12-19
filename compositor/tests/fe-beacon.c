@@ -79,8 +79,35 @@ static void format(void) {
 	CHECK(strstr(line, "ctl_inflight=0") != NULL);   /* an empty in-flight record reads 0 */
 }
 
+/* The RSS split: BL4's 2026-12-19 numbers (rss 16,733,184 kB, prt sparse_mib=4394 bound_mib=466), the clamps and every way the input can be missing. */
+static void rss_split(void) {
+	char out[200];
+	size_t n = fe_rss_split_format(out, sizeof(out), 16733184, "prt aperture_mib=196608 sparse_mib=4394 bound_mib=466 bind=2853/2853/0");
+	CHECK(n == strlen(out));
+	CHECK(!strcmp(out, "fe: rss-split rss_kb=16733184 prt_zero_alias_kb=4022272 rss_less_alias_kb=12710912"));
+	/* nothing sparse: no alias */
+	CHECK(fe_rss_split_format(out, sizeof(out), 11702272, "prt aperture_mib=4096 sparse_mib=0 bound_mib=0") > 0);
+	CHECK(strstr(out, "prt_zero_alias_kb=0 rss_less_alias_kb=11702272") != NULL);
+	/* bound above sparse (a bound page of a buffer already destroyed): clamped, never negative */
+	CHECK(fe_rss_split_format(out, sizeof(out), 1000, "prt sparse_mib=1 bound_mib=9") > 0 && strstr(out, "prt_zero_alias_kb=0 rss_less_alias_kb=1000") != NULL);
+	/* alias larger than RSS: clamped at zero */
+	CHECK(fe_rss_split_format(out, sizeof(out), 1000, "prt sparse_mib=4096 bound_mib=0") > 0 && strstr(out, "rss_less_alias_kb=0") != NULL);
+	/* missing or malformed input: no line */
+	CHECK(fe_rss_split_format(out, sizeof(out), -1, "prt sparse_mib=1 bound_mib=0") == 0 && out[0] == '\0');
+	CHECK(fe_rss_split_format(out, sizeof(out), 5, "prt aperture_mib=1 bound_mib=0") == 0);
+	CHECK(fe_rss_split_format(out, sizeof(out), 5, "prt sparse_mib=1") == 0);
+	CHECK(fe_rss_split_format(out, sizeof(out), 5, "prt sparse_mib=x bound_mib=0") == 0);
+	CHECK(fe_rss_split_format(out, sizeof(out), 5, "prt sparse_mib=1 bound_mib=") == 0);
+	CHECK(fe_rss_split_format(out, sizeof(out), 5, NULL) == 0);
+	/* a tiny buffer: cut, terminated */
+	char tiny[20];
+	CHECK(fe_rss_split_format(tiny, sizeof(tiny), 1000, "prt sparse_mib=4 bound_mib=0") == sizeof(tiny) - 1 && tiny[sizeof(tiny) - 1] == '\0');
+	CHECK(fe_rss_split_format(tiny, 0, 1000, "prt sparse_mib=4 bound_mib=0") == 0);
+}
+
 int main(void) {
 	format();
+	rss_split();
 	CHECK(freopen("fe-beacon-test.log", "w", stderr) != NULL);
 	(void)stubs_enabled;
 
