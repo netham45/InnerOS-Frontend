@@ -2294,6 +2294,22 @@ The ledger: a slot was one `pthread_self()` value for ever, so a new thread on a
 pooled or wrapped thread ends) now turns the slot into an orphan keyed `pthread_self()|1`: it keeps its owner, role and the bytes its blocks still hold (a `dead=1` heap-thread row: what a finished
 thread left behind), the next thread on the structure claims a fresh slot and starts from zero, and an orphan whose blocks are freed is recycled (`tests/thread-slots.c` in common/census).
 
+## What the guest asks of the pipeline path, and what identifies the host's caches to it (2026-12-19)
+
+Venus exposure, read from the tree (virglrenderer 1.2.0 + our patches, `src/venus/vkr_common.c` allowlist) and the host RADV (`radv_physical_device.c`): `VK_EXT_graphics_pipeline_library`,
+`VK_KHR_pipeline_library` and `VK_EXT_pipeline_creation_cache_control` (also core in 1.3) are in the allowlist and RADV offers them (GPL is on unless `RADV_DEBUG=nogpl`; nothing in our tree sets it), so
+the guest sees them when its own Venus driver supports them (the guest's Mesa is the image's, not ours).  `VK_KHR_pipeline_binary`, `VK_EXT_shader_module_identifier` and
+`VK_KHR_pipeline_executable_properties` are offered by the host RADV but are NOT in the allowlist because the Venus protocol (`venus-protocol/vn_protocol_renderer_*.h`, 1.2.0) has no encoder or decoder for them
+(only the generic `vulkan_core.h` types): exposing them needs a newer venus-protocol on both sides, which the guest image would also have to speak.  The extension filter is the intersection of the host list and the allowlist
+(`vkr_physical_device_init_extensions`), nothing of ours removes an extension.
+Identity the guest keys its caches by (Steam's Fossilize replay for its pre-cache, vkd3d-proton's pipeline library, DXVK's state cache): vendorID / deviceID / driverVersion pass through from the host RADV (constants of
+the Mesa version and the PS5 device); `pipelineCacheUUID` is RADV's `pdev->cache_uuid`, a hash of `-Dradv-build-id` alone (`radv_device_get_cache_uuid`), which the guest's Venus hashes into its own; the device UUID is
+`ac_compute_device_uuid` over a fixed (invalid) PCI address, the same every boot.  So the guest's caches are valid exactly as long as the RADV cache id is, and nothing is per boot.  Before deps/mesa/cache_id.py ignored the
+memory / balloon / counter winsys headers, every balloon patch changed the id: each such release invalidated the shader cache on the console AND the guest's own caches (Steam re-processes its Fossilize set, vkd3d-proton
+discards its library), i.e. compiled the whole game twice.  Patch 0169 logs, per vkCreateDevice, the host identity (`pipelineCacheUUID=`), the enabled extensions and the GPL / cache-control feature state, and every 10 s the
+pipeline counters (creates, libraries, links, FAIL_ON_PIPELINE_COMPILE_REQUIRED probes and COMPILE_REQUIRED answers, pipeline-cache creates with initial data classified accepted / wrong UUID / other device / bad header,
+GetPipelineCacheData bytes) as `venus pipelines` / `venus pipeline-caches` lines.
+
 ## The slab was full after two minutes; large classes; where the compile CPU goes (2026-12-19)
 
 BL4 load log (86 min, four sessions, 12,326 slow pipelines, 171,636 compile-ring PC samples): 72% of the samples are still the SDK allocator's mutex (`libkernel_sys+0xc761`), 98-100% in every load minute,

@@ -1,0 +1,304 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: log what the guest enables at vkCreateDevice and what it asks of the pipeline path (every 10 s)
+
+The load of a game is ~10k pipeline compiles.  Is that the count native asks for, and does the guest reuse its own caches?  Both are properties of how the guest drives
+Vulkan, which the host log did not show.  Now:
+ - vkCreateDevice: the enabled extensions (lines of ~800 bytes), the state of VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT and of pipelineCreationCacheControl
+   (the 1.3 features struct or its own), the host's pipeline-related extensions, and whether the guest enabled VK_KHR_pipeline_binary.
+ - every 10 s (process-wide): calls and creates of graphics / compute / ray tracing pipelines, how many are libraries (VK_PIPELINE_CREATE_LIBRARY_BIT_KHR), links of libraries
+   (VkPipelineLibraryCreateInfoKHR), GPL stage libraries, FAIL_ON_PIPELINE_COMPILE_REQUIRED probes and how many came back COMPILE_REQUIRED, early-return, LTO / retain-LTO, how
+   many pass a pipeline cache; and the pipeline caches: vkCreatePipelineCache with initial data (the file the guest saved last run) classified by its header against the host
+   device (accepted / wrong cache UUID / other device / bad header), vkGetPipelineCacheData calls and bytes, merges.
+The host's identity the guest keys its caches by is logged too (vendor, device, driverVersion, pipelineCacheUUID).
+Counters are relaxed atomics on the create path; nothing changes what is created.
+---
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -7,6 +7,94 @@
+ 
+ #include "vkr_pipeline_gen.h"
+ 
++#include "vkr_physical_device.h"
++
++#include <stdatomic.h>
++#include <string.h>
++#include <time.h>
++
++/* ps5wl: what the guest asks of the pipeline path, summed over every context of the process and logged every 10 s (the first load of a game compiles ~10k pipelines: is that the
++ * count native would ask?  does the guest's vkd3d-proton / DXVK / Steam's Fossilize replay reuse its own caches?).  Counters are relaxed atomics on the create path. */
++struct vkr_pipeline_stats {
++   _Atomic uint64_t calls[3];             /* vkCreateGraphicsPipelines / Compute / RayTracing calls */
++   _Atomic uint64_t creates[3];           /* pipelines asked for */
++   _Atomic uint64_t library, linked, gpl_stages, fail_on_compile, early_return, lto, retain_lto, with_cache, flags2;
++   _Atomic uint64_t compile_required, failed;   /* results */
++   _Atomic uint64_t cache_creates, cache_data_creates, cache_data_bytes, cache_data_accepted, cache_data_wrong_uuid, cache_data_other_device, cache_data_bad_header;
++   _Atomic uint64_t cache_get_calls, cache_get_data_calls, cache_get_bytes, cache_merges;
++   _Atomic uint64_t last_log_ns;
++};
++static struct vkr_pipeline_stats vkr_pipeline_stats;
++#define STAT_ADD(field, n) atomic_fetch_add_explicit(&vkr_pipeline_stats.field, (n), memory_order_relaxed)
++#define STAT_GET(field) atomic_load_explicit(&vkr_pipeline_stats.field, memory_order_relaxed)
++
++static uint64_t
++vkr_pipeline_now_ns(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
++}
++
++static void
++vkr_pipeline_stats_maybe_log(uint32_t ctx_id)
++{
++   const uint64_t now = vkr_pipeline_now_ns();
++   uint64_t last = STAT_GET(last_log_ns);
++   if (last == 0) {
++      atomic_compare_exchange_strong(&vkr_pipeline_stats.last_log_ns, &last, now);
++      return;
++   }
++   if (now - last < UINT64_C(10000000000) ||
++       !atomic_compare_exchange_strong(&vkr_pipeline_stats.last_log_ns, &last, now))
++      return;
++   vkr_log("venus pipelines ctx=%u calls g/c/rt=%llu/%llu/%llu creates g/c/rt=%llu/%llu/%llu library=%llu linked=%llu gpl_stages=%llu fail_on_compile=%llu early_return=%llu "
++           "lto=%llu retain_lto=%llu flags2=%llu with_cache=%llu results compile_required=%llu failed=%llu",
++           ctx_id, (unsigned long long)STAT_GET(calls[0]), (unsigned long long)STAT_GET(calls[1]), (unsigned long long)STAT_GET(calls[2]),
++           (unsigned long long)STAT_GET(creates[0]), (unsigned long long)STAT_GET(creates[1]), (unsigned long long)STAT_GET(creates[2]),
++           (unsigned long long)STAT_GET(library), (unsigned long long)STAT_GET(linked), (unsigned long long)STAT_GET(gpl_stages),
++           (unsigned long long)STAT_GET(fail_on_compile), (unsigned long long)STAT_GET(early_return), (unsigned long long)STAT_GET(lto),
++           (unsigned long long)STAT_GET(retain_lto), (unsigned long long)STAT_GET(flags2), (unsigned long long)STAT_GET(with_cache),
++           (unsigned long long)STAT_GET(compile_required), (unsigned long long)STAT_GET(failed));
++   vkr_log("venus pipeline-caches ctx=%u created=%llu with_initial_data=%llu (%llu bytes: accepted=%llu wrong_uuid=%llu other_device=%llu bad_header=%llu) "
++           "GetPipelineCacheData calls=%llu with_data=%llu bytes=%llu merges=%llu",
++           ctx_id, (unsigned long long)STAT_GET(cache_creates), (unsigned long long)STAT_GET(cache_data_creates), (unsigned long long)STAT_GET(cache_data_bytes),
++           (unsigned long long)STAT_GET(cache_data_accepted), (unsigned long long)STAT_GET(cache_data_wrong_uuid), (unsigned long long)STAT_GET(cache_data_other_device),
++           (unsigned long long)STAT_GET(cache_data_bad_header), (unsigned long long)STAT_GET(cache_get_calls), (unsigned long long)STAT_GET(cache_get_data_calls),
++           (unsigned long long)STAT_GET(cache_get_bytes), (unsigned long long)STAT_GET(cache_merges));
++}
++
++/* The flags of one create info, and the pNext structures that say how the guest uses pipeline libraries. */
++static void
++vkr_pipeline_stats_note(const void *pnext, VkPipelineCreateFlags flags, bool is_graphics)
++{
++   uint64_t all = flags;
++   bool flags2 = false;
++   for (const VkBaseInStructure *in = pnext; in; in = in->pNext) {
++      if (in->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
++         all = ((const VkPipelineCreateFlags2CreateInfo *)in)->flags;
++         flags2 = true;
++      } else if (in->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
++         if (((const VkPipelineLibraryCreateInfoKHR *)in)->libraryCount)
++            STAT_ADD(linked, 1);
++      } else if (in->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT && is_graphics) {
++         STAT_ADD(gpl_stages, 1);
++      }
++   }
++   if (flags2)
++      STAT_ADD(flags2, 1);
++   if (all & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)
++      STAT_ADD(library, 1);
++   if (all & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
++      STAT_ADD(fail_on_compile, 1);
++   if (all & VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT)
++      STAT_ADD(early_return, 1);
++   if (all & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT)
++      STAT_ADD(lto, 1);
++   if (all & VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT)
++      STAT_ADD(retain_lto, 1);
++}
++
+ static void
+ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCreateShaderModule *args)
+@@ -69,7 +157,33 @@
+ vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCreatePipelineCache *args)
+ {
++   STAT_ADD(cache_creates, 1);
++   const VkPipelineCacheCreateInfo *info = args->pCreateInfo;
++   if (info && info->initialDataSize) {
++      /* The cache the guest saved last time: does the host recognise it?  A header of another cache UUID (a driver build the host no longer is) is ignored by RADV and the
++       * guest compiles everything the file held again. */
++      STAT_ADD(cache_data_creates, 1);
++      STAT_ADD(cache_data_bytes, info->initialDataSize);
++      struct vkr_device *dev = vkr_device_from_handle(args->device);
++      uint32_t header[8];
++      if (info->initialDataSize < 32 || !info->pInitialData) {
++         STAT_ADD(cache_data_bad_header, 1);
++      } else {
++         memcpy(header, info->pInitialData, sizeof(header));
++         VkPhysicalDeviceProperties props;
++         dev->physical_device->proc_table.GetPhysicalDeviceProperties(dev->physical_device->base.handle.physical_device, &props);
++         if (header[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || header[0] < 32)
++            STAT_ADD(cache_data_bad_header, 1);
++         else if (header[2] != props.vendorID || header[3] != props.deviceID)
++            STAT_ADD(cache_data_other_device, 1);
++         else if (memcmp(&header[4], props.pipelineCacheUUID, VK_UUID_SIZE))
++            STAT_ADD(cache_data_wrong_uuid, 1);
++         else
++            STAT_ADD(cache_data_accepted, 1);
++      }
++   }
+    vkr_pipeline_cache_create_and_add(dispatch->data, args);
++   vkr_pipeline_stats_maybe_log(((struct vkr_context *)dispatch->data)->ctx_id);
+ }
+ 
+ static void
+@@ -90,6 +204,11 @@
+    vn_replace_vkGetPipelineCacheData_args_handle(args);
+    args->ret = vk->GetPipelineCacheData(args->device, args->pipelineCache,
+                                         args->pDataSize, args->pData);
++   STAT_ADD(cache_get_calls, 1);
++   if (args->pData && args->pDataSize) {
++      STAT_ADD(cache_get_data_calls, 1);
++      STAT_ADD(cache_get_bytes, *args->pDataSize);
++   }
+ }
+ 
+ static void
+@@ -101,6 +220,7 @@
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    vn_replace_vkMergePipelineCaches_args_handle(args);
++   STAT_ADD(cache_merges, 1);
+    args->ret = vk->MergePipelineCaches(args->device, args->dstCache, args->srcCacheCount,
+                                        args->pSrcCaches);
+ }
+@@ -114,10 +234,24 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   STAT_ADD(calls[0], 1);
++   STAT_ADD(creates[0], args->createInfoCount);
++   if (args->pipelineCache)
++      STAT_ADD(with_cache, args->createInfoCount);
++   for (uint32_t i = 0; i < args->createInfoCount; i++)
++      vkr_pipeline_stats_note(args->pCreateInfos[i].pNext, args->pCreateInfos[i].flags, true);
++   const VkResult created = vkr_graphics_pipeline_create_array(ctx, args, &arr);
++   if (args->ret == VK_PIPELINE_COMPILE_REQUIRED)   /* the guest asked FAIL_ON_PIPELINE_COMPILE_REQUIRED and the host had no cached binary */
++      STAT_ADD(compile_required, 1);
++   else if (args->ret < VK_SUCCESS)
++      STAT_ADD(failed, 1);
++   if (created < VK_SUCCESS) {
++      vkr_pipeline_stats_maybe_log(ctx->ctx_id);
+       return;
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   vkr_pipeline_stats_maybe_log(ctx->ctx_id);
+ }
+ 
+ static void
+@@ -129,10 +263,24 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   STAT_ADD(calls[1], 1);
++   STAT_ADD(creates[1], args->createInfoCount);
++   if (args->pipelineCache)
++      STAT_ADD(with_cache, args->createInfoCount);
++   for (uint32_t i = 0; i < args->createInfoCount; i++)
++      vkr_pipeline_stats_note(args->pCreateInfos[i].pNext, args->pCreateInfos[i].flags, false);
++   const VkResult created = vkr_compute_pipeline_create_array(ctx, args, &arr);
++   if (args->ret == VK_PIPELINE_COMPILE_REQUIRED)   /* the guest asked FAIL_ON_PIPELINE_COMPILE_REQUIRED and the host had no cached binary */
++      STAT_ADD(compile_required, 1);
++   else if (args->ret < VK_SUCCESS)
++      STAT_ADD(failed, 1);
++   if (created < VK_SUCCESS) {
++      vkr_pipeline_stats_maybe_log(ctx->ctx_id);
+       return;
++   }
+ 
+    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   vkr_pipeline_stats_maybe_log(ctx->ctx_id);
+ }
+ 
+ static void
+@@ -152,6 +300,8 @@
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
++   STAT_ADD(calls[2], 1);
++   STAT_ADD(creates[2], args->createInfoCount);
+    if (vkr_ray_tracing_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+       return;
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -84,6 +84,66 @@
+                                   api_version, &ext_table, &dev->proc_table);
+ }
+ 
++/* ps5wl: what the guest enables on its device, once per vkCreateDevice: the extensions and the features that decide how it compiles (graphics pipeline libraries: a
++ * pipeline is a few small library compiles and a link instead of one big compile, pipeline_creation_cache_control: the guest may ask "is it cached?" and skip the compile,
++ * pipeline binaries).  The list goes out in lines of ~800 bytes. */
++static void
++vkr_log_device_create(const struct vkr_context *ctx,
++                      const struct vkr_physical_device *physical_dev,
++                      const VkDeviceCreateInfo *info)
++{
++   bool gpl = false, cache_control = false, gpl_feature_seen = false, cache_feature_seen = false, binary = false;
++   for (const VkBaseInStructure *in = info->pNext; in; in = in->pNext) {
++      if (in->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT) {
++         gpl_feature_seen = true;
++         gpl = ((const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *)in)->graphicsPipelineLibrary;
++      } else if (in->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES) {
++         cache_feature_seen = true;
++         cache_control = ((const VkPhysicalDevicePipelineCreationCacheControlFeatures *)in)->pipelineCreationCacheControl;
++      } else if (in->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
++         cache_feature_seen = true;
++         cache_control = ((const VkPhysicalDeviceVulkan13Features *)in)->pipelineCreationCacheControl;
++      }
++   }
++   /* The identity the guest's caches are keyed by (Steam's Fossilize replay, vkd3d-proton's library, DXVK's state cache): the host RADV's pipeline cache UUID is derived from its
++    * build id and nothing else, and the guest's Venus hashes it into its own; it must not change between releases that do not change compiled code. */
++   {
++      VkPhysicalDeviceProperties props;
++      char uuid[2 * VK_UUID_SIZE + 1];
++      physical_dev->proc_table.GetPhysicalDeviceProperties(physical_dev->base.handle.physical_device, &props);
++      for (unsigned i = 0; i < VK_UUID_SIZE; i++)
++         snprintf(uuid + 2 * i, 3, "%02x", props.pipelineCacheUUID[i]);
++      vkr_log("venus device ctx=%u host vendor=0x%x device=0x%x driverVersion=0x%x apiVersion=0x%x pipelineCacheUUID=%s", ctx->ctx_id, props.vendorID, props.deviceID,
++              props.driverVersion, props.apiVersion, uuid);
++   }
++   char line[1000];
++   int n = snprintf(line, sizeof(line), "venus device ctx=%u host_exts=%u enabled=%u graphics_pipeline_library=%s pipeline_creation_cache_control=%s:", ctx->ctx_id,
++                    physical_dev->extension_count, info->enabledExtensionCount, gpl_feature_seen ? (gpl ? "on" : "off") : "unset",
++                    cache_feature_seen ? (cache_control ? "on" : "off") : "unset");
++   for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
++      const char *name = info->ppEnabledExtensionNames[i];
++      if (!strcmp(name, "VK_KHR_pipeline_binary"))
++         binary = true;
++      const size_t len = strlen(name);
++      if ((size_t)n + len + 2 >= sizeof(line)) {
++         vkr_log("%s", line);
++         n = snprintf(line, sizeof(line), "venus device ctx=%u (cont):", ctx->ctx_id);
++      }
++      n += snprintf(line + n, sizeof(line) - (size_t)n, " %s", name);
++   }
++   vkr_log("%s", line);
++   /* What the host offers and the guest did not enable: the pipeline extensions only (the whole host list is the next line's host_exts count). */
++   char offered[400];
++   int m = 0;
++   offered[0] = 0;
++   for (uint32_t i = 0; i < physical_dev->extension_count && m < (int)sizeof(offered) - 64; i++) {
++      const char *name = physical_dev->extensions[i].extensionName;
++      if (strstr(name, "pipeline") || strstr(name, "shader_object") || strstr(name, "shader_module_identifier"))
++         m += snprintf(offered + m, sizeof(offered) - (size_t)m, " %s", name);
++   }
++   vkr_log("venus device ctx=%u host offers (pipeline related):%s; guest enabled pipeline_binary=%s", ctx->ctx_id, offered, binary ? "yes" : "no");
++}
++
+ static void
+ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateDevice *args)
+@@ -134,6 +194,8 @@
+          return;
+    }
+ 
++   vkr_log_device_create(ctx, physical_dev, args->pCreateInfo);
++
+    /* append extensions for our own use */
+    const char **exts = NULL;
+    uint32_t ext_count = args->pCreateInfo->enabledExtensionCount;
