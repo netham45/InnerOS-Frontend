@@ -206,6 +206,8 @@ if not meson.is_cross_build()
   test('venus-object-table', venus_object_table)
   test('venus-lanes', executable('venus-lanes-test', 'tests/venus-lanes.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
+  test('venus-ring-head', executable('venus-ring-head-test', 'tests/venus-ring-head.c',
+    dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
   test('venus-ring-pc-op', executable('venus-ring-pc-op-test', 'tests/venus-ring-pc-op.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false']))
   venus_streams = executable('venus-streams-test', 'tests/venus-streams.c',
@@ -233,6 +235,14 @@ if not meson.is_cross_build()
         link_with: [vkr_ps5_host, venus_wire], c_args: ps5_host_args, include_directories: ps5_host_inc, dependencies: deps,
         override_options: ['b_ndebug=false'])
       test('venus-context-lifecycle', lifecycle, args: ['8', '4'], timeout: 600)
+      if host_machine.cpu_family() == 'x86_64'
+        # The main ring as the guest feeds it (tests/venus-ring-bench.c, A/B runner tests/ring-bench/ab.py): the smoke run only checks that it runs.
+        ring_bench_enc = static_library('venus-ring-bench-enc', 'tests/ring-bench/enc.c', c_args: ['-w'],
+          include_directories: [include_directories('tests/venus-driver-shim', 'tests/ring-bench'), include_directories(driver / 'src/virtio/venus-protocol', driver / 'include')])
+        ring_bench = executable('venus-ring-bench', 'tests/venus-ring-bench.c', link_with: ring_bench_enc, dependencies: gpud_dep,
+          include_directories: [inc, include_directories('tests/ring-bench')], override_options: ['b_ndebug=false'])
+        test('venus-ring-bench-smoke', ring_bench, args: ['0.3', '300', '-1', '-1', '1000'], timeout: 120)
+      endif
     endif
   endif
   test('venus-place', executable('venus-place-test', 'tests/venus-place.c', 'core/venus_place.c',

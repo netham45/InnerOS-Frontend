@@ -41,6 +41,11 @@ struct venus_cost { struct venus_span wall, cpu; };
 struct venus_cost_stamp { uint64_t wall, cpu; };
 enum { VENUS_CPU_SLOTS = 32 };
 struct venus_cpu_stat { uint64_t batches, ticks, bytes; };
+/* The main Venus ring's per-batch work.  PS5WL_VENUS_LAZY_HEAD=0 at gpud start turns lazy head publication off (vkr 0167, on by default): a batch that ends with nothing to show
+ * leaves the ring head unpublished until a publication point or the ring idles (see vkr_ring.c).  PS5WL_VENUS_RING_INPLACE=1 turns decoding in place on (vkr 0168, off by
+ * default): a batch that does not wrap is decoded from the guest's ring, not copied out first (on a host with the guest on another core it measured no faster than the copy). */
+enum { VENUS_RING_NO_LAZY_HEAD = 1, VENUS_RING_INPLACE = 2 };
+extern unsigned venus_ring_opts;
 /* The PC sampler's op slot (venus_metrics.pc_op) holds the type of the command being dispatched, and this between commands: the ring thread copies the batch out of
  * the guest's ring before the first command and publishes the head after each, and a sample taken there used to carry the command before it (vkCreateInstance is
  * type 0, so 0 would not do).  In the BL4 profile that put the batch copy and the head publish (33 % of the samples "in" vkUpdateDescriptorSets) under that command. */

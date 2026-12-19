@@ -1,0 +1,171 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring shows its head lazily: a batch with nothing to show leaves it unpublished until a publication point or the ring idles
+
+The ring thread published the head at the end of every batch: a sequentially consistent store (an xchg), the stream scheduler's mutex with stream workers on, and a
+transfer of the head's cache line to the guest, which reads it on every submit (vn_ring_has_space).  The main ring of BL4 runs about 1.7 commands a batch; 149 of the 738
+PC samples named vkUpdateDescriptorSets (0166) were that xchg.
+
+The head's state now lives across batches (ring->head_published / head_pending / head_lazy).  A batch that ends with nothing to show (no command with a reply, no registered
+vkWaitRingSeqnoMESA waiter, less than a stride unpublished) leaves it; the existing rules still publish it: before a command that may block, after a reply, while a waiter is
+registered, once a stride (4096 bytes, 1/8 of a small ring) is unpublished, and now also when the thread has seen no new work for VKR_RING_HEAD_IDLE_NS (2 us; a waiter
+is not made to wait for that), before it sets the ring's idle status bit, and when it stops.  The guest therefore sees at most a stride less free space than before and a
+synchronous wait (vn_ring_wait_all) for a head the tail has passed ends at most 2 us later.  Lane mode keeps its per-command publication.  PS5WL_VENUS_LAZY_HEAD=0
+turns it off (venus_ring_opts, venus_metrics.h).
+
+gpu-server/tests/venus-ring-head.c, a real ring thread with and without stream workers: the head never passes a command that has not finished; it reaches the tail once the
+ring idles and after it stops (also when stopped inside a command); a reply shows its head while a 300 ms command after it in the batch still runs; a producer much faster
+than a slow ring (128 KiB and 16 KiB) finishes; and the guest sees 390 head values for 20,000 paced commands against 17,628 with the switch off.  Mutants (no idle
+publication, no flush on stop) fail it.  gpu-server/tests/venus-ring-bench.c + tests/ring-bench/ab.py: guest and ring on two cores, the driver's own encoder (kvmhost,
+Ryzen 7 5700G, medians of 5): at 1.33 commands a batch the ring's busy time per command is 266 ns against 277 (-4 %), guest stalls (count and time) unchanged, a
+wait_all 2.4 us (p50) against 0.3; saturated (300 commands a batch) no difference in throughput (4.34 M against 4.37 M commands/s) or stalls.
+---
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -245,10 +245,14 @@
+  *  - before a command that may block (everything but descriptor traffic), so
+  *    completed commands are never held back behind a long or waiting one,
+  *  - once a stride of bytes is unpublished (the guest sees ring space), and
+- *  - at the end of the batch.
+- * A guest only ever waits for a head it has already seen the tail pass, so
+- * every one of its waits is satisfied no later than the end of this batch. */
++ *  - at the end of the batch, unless lazy publication is on (venus_ring_opts), and
++ *  - when the ring thread has seen no new work for VKR_RING_HEAD_IDLE_NS (vkr_ring_idle_head), or is about to block or stop.
++ * With lazy publication a batch that ends with nothing to show (no reply, no waiter, under a stride) leaves its head unpublished: the guest reads the head
++ * word on every submit (vn_ring_has_space), so each publication is a transfer of that line between the cores and a sequentially consistent store (and, with stream
++ * workers, the scheduler's mutex) for a batch of 1.7 commands.  The guest sees at most a stride (4096 bytes, 1/8 of a small ring) less free space than before;
++ * a guest waiting for a head it has seen the tail pass (a reply, vn_ring_wait_all) waits for at most VKR_RING_HEAD_IDLE_NS more than the end of the batch. */
+ #define VKR_RING_HEAD_STRIDE 4096
++#define VKR_RING_HEAD_IDLE_NS 2000
+ 
+ /* With stream workers the head passes through the stream scheduler, which holds
+  * it behind unfinished streams (vkr_streams.h). */
+@@ -281,7 +285,8 @@
+    /* Lane mode keeps the per-command publication its sealing relies on. */
+    const bool batch_head = !s;
+    const uint32_t head_stride = MIN2(VKR_RING_HEAD_STRIDE, ring->buffer.size / 8);
+-   uint32_t published = ring_head;
++   const bool lazy = batch_head && !(venus_ring_opts & VENUS_RING_NO_LAZY_HEAD);
++   uint32_t published = batch_head ? ring->head_published : ring_head; /* what has been shown, from earlier batches too */
+    uint32_t unpublished = ring_head; /* head after the last finished command */
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+@@ -324,8 +329,12 @@
+          virgl_error("vkr: ring dispatch fatal ctx=%u ring=%" PRIx64 " opcode=%u batch_head=%u batch_bytes=%zu",
+                      ctx->ctx_id, ring->id, opcode, ring_head, size);
+ 
+-         if (batch_head && unpublished != published)
+-            vkr_ring_publish(ring, head_ctx, streams, unpublished);
++         if (batch_head) {
++            if (unpublished != published)
++               vkr_ring_publish(ring, head_ctx, streams, unpublished);
++            ring->head_published = ring->head_pending = unpublished;
++            ring->head_lazy = false;
++         }
+          vkr_cs_decoder_reset(dec);
+          return false;
+       }
+@@ -362,13 +371,53 @@
+       m->command_count++;
+    }
+ 
+-   if (batch_head && unpublished != published)
+-      vkr_ring_publish(ring, head_ctx, streams, unpublished);
++   if (batch_head) {
++      /* The finished commands' head is shown now only when lazy publication is off or a waiter is registered; otherwise it waits for the next
++       * publication point or for the thread to idle (vkr_ring_idle_head), at most a stride of bytes behind. */
++      if (unpublished != published &&
++          !(lazy && !atomic_load_explicit(&head_ctx->wait_ring.active, memory_order_seq_cst))) {
++         vkr_ring_publish(ring, head_ctx, streams, unpublished);
++         published = unpublished;
++      }
++      ring->head_published = published;
++      ring->head_pending = unpublished;
++      ring->head_lazy = published != unpublished;
++   }
+    if (s) vkr_lanes_flush(s);
+    vkr_cs_decoder_reset(dec);
+    return !vkr_cs_decoder_get_fatal(dec);
+ }
+ 
++/* The head the finished commands of earlier batches have not shown yet (lazy publication) is shown: through the stream scheduler when there is one. */
++static void
++vkr_ring_flush_head(struct vkr_ring *ring, struct vkr_context *ctx, struct vkr_streams *streams)
++{
++   if (!ring->head_lazy)
++      return;
++   vkr_ring_publish(ring, ctx, streams, ring->head_pending);
++   ring->head_published = ring->head_pending;
++   ring->head_lazy = false;
++}
++
++/* The ring has no new work and a head not shown: give the guest's next batch of commands VKR_RING_HEAD_IDLE_NS (one that arrives sooner is
++ * processed and its publication rules apply), then show it.  A registered wait_ring waiter is not made to wait at all. */
++static void
++vkr_ring_idle_head(struct vkr_ring *ring, struct vkr_context *ctx, struct vkr_streams *streams, uint64_t last_submit,
++                   uint64_t head_idle_ticks)
++{
++   const uint32_t cur = ring->buffer.cur;
++   while (!atomic_load_explicit(&ctx->wait_ring.active, memory_order_seq_cst)) {
++      const int64_t idle = (int64_t)(venus_tick() - last_submit);
++      if (idle >= (int64_t)head_idle_ticks)
++         break;
++      VKR_RING_CPU_PAUSE();
++      if (vkr_ring_load_tail(ring) != cur || !atomic_load_explicit(&ring->started, memory_order_relaxed))
++         return;
++   }
++   if (vkr_ring_load_tail(ring) == cur)
++      vkr_ring_flush_head(ring, ctx, streams);
++}
++
+ static int
+ vkr_ring_thread(void *arg)
+ {
+@@ -413,6 +462,9 @@
+    struct vkr_ring_poll poll;
+    vkr_ring_poll_init(&poll);
+    int ret = 0;
++   const uint64_t head_idle_ticks = venus_ns_to_ticks(VKR_RING_HEAD_IDLE_NS);
++   ring->head_published = ring->head_pending = ring->buffer.cur;
++   ring->head_lazy = false;
+    while (ring->started) {
+       VKR_PF_TICK("ring-worker");
+       /* A stream worker reports its fatal error here: nothing else runs on this
+@@ -424,6 +476,7 @@
+       const uint64_t loop_now = venus_tick();
+       bool wait = false;
+       if ((int64_t)(loop_now - last_submit) >= (int64_t)idle_ticks) {
++         vkr_ring_flush_head(ring, ctx, streams);
+          ring->pending_notify = false;
+          vkr_ring_set_status_bits(ring, VK_RING_STATUS_IDLE_BIT_MESA);
+          wait = ring->buffer.cur == vkr_ring_load_tail(ring);
+@@ -535,6 +588,8 @@
+             }
+          }
+ 
++         if (ring->head_lazy)
++            vkr_ring_idle_head(ring, ctx, streams, last_submit, head_idle_ticks);
+          vkr_ring_relax(ring, last_submit, &poll);
+       }
+       const uint64_t now = last_submit > loop_now ? last_submit : loop_now;
+@@ -545,6 +600,7 @@
+       }
+    }
+ 
++   vkr_ring_flush_head(ring, ctx, streams);
+    if (streams) vkr_streams_stop(streams);
+    if (lanes.queue) vkr_lanes_stop(&lanes);
+    venus_metrics_flush(&metrics, venus_mono_ns(), true);
+--- a/src/venus/vkr_ring.h
++++ b/src/venus/vkr_ring.h
+@@ -107,6 +107,11 @@
+    atomic_bool pending_notify;
+    atomic_bool monitor;
+    uint64_t virtqueue_seqno;
++
++   /* Ring thread only (vkr_ring.c, the head publication across batches): the last head shown to the guest (or the stream
++    * scheduler), and, when head_lazy, the head of the commands finished since, which no one has been told about yet. */
++   uint32_t head_published, head_pending;
++   bool head_lazy;
+ };
+ 
+ struct vkr_ring *

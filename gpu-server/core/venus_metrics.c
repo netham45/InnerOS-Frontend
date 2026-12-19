@@ -154,10 +154,26 @@ static unsigned lane_mode, lane_context, stream_workers, nested_fast_mode = 2;
 
 bool venus_cost_cpu;
 
+static bool env_off(const char *name)
+{
+    const char *v = getenv(name);
+    return v && v[0] == '0';
+}
+
+static bool env_on(const char *name)
+{
+    const char *v = getenv(name);
+    return v && v[0] == '1';
+}
+
+unsigned venus_ring_opts;
+
 void venus_profile_start(void)
 {
     const char *cost_cpu = getenv("PS5WL_VENUS_COST_CPU");
     venus_cost_cpu = cost_cpu && cost_cpu[0] == '1';
+    venus_ring_opts = (env_off("PS5WL_VENUS_LAZY_HEAD") ? VENUS_RING_NO_LAZY_HEAD : 0) |
+                      (env_on("PS5WL_VENUS_RING_INPLACE") ? VENUS_RING_INPLACE : 0);
     unsigned every = 0, pc = 0, context = 0, lanes = 0, streams = 0, no_fast = 0;
     int given = 0; /* how many values the file or the environment carried */
     bool configured = false; /* a file or the environment said something, "0" included: that is not the default */

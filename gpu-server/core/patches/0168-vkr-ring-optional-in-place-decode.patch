@@ -1,0 +1,38 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: optional in-place decode of a ring batch that does not wrap (PS5WL_VENUS_RING_INPLACE=1, off by default)
+
+The ring thread copies every batch out of the guest's ring before decoding it (vkr_ring_read_buffer; 95 of the 738 BL4 samples named vkUpdateDescriptorSets were that
+memcpy).  With PS5WL_VENUS_RING_INPLACE=1 a batch that does not wrap is decoded where the guest wrote it, with the first 4 KiB of it prefetched: the decoder only reads
+(const), streams and lane jobs copy what they keep, and the guest does not write the bytes before the head passes their commands.  A wrapping batch, and lane mode, keep
+the copy.  The guest's memory is then read while it can still write it (a guest that rewrites a command mid-decode is not defended against any more), which is why it
+is a switch and not the default: it did not pay.  tests/venus-ring-bench.c on kvmhost (5700G) and a 5900X, guest and ring on two cores, the ring's busy time per
+command: without the prefetch +3 to +7 % (decoding pulls the lines one command at a time), with it -2 to -1 % (noise level); the copy's cost on those machines is a few ns.  The
+console's cross-core latency is what a run of the switch there would measure.  tests/venus-ring-head.c runs its scenarios with it on, including 16 KiB rings that wrap
+every few commands (without the wrap check every one of them fails).
+---
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -543,9 +543,21 @@
+          const uint64_t pf_copy = pf_batch ? ps5pf_now_ns() : 0;
+          const uint64_t pf_range = vkr_pf_pair(ring_head, ring_head + cmd_size);
+ #endif
+-         vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
++         /* A batch that does not wrap is decoded where the guest wrote it (0168; PS5WL_VENUS_RING_INPLACE=1): the decoder only reads it (const), a stream or a lane job copies
++          * what it keeps, and the guest does not touch the bytes before the head passes them (the head is published after their commands finished).  Lane mode keeps the copy.
++          * The copy pulled the guest's lines one after another with the hardware prefetcher's help; decoding from them one command at a time would wait for each, so the first
++          * 4 KiB of the batch is asked for at once. */
++         const uint8_t *batch = ring->cmd;
++         if (!lanes.queue && (venus_ring_opts & VENUS_RING_INPLACE) &&
++             (ring->buffer.cur & ring->buffer.mask) + cmd_size <= ring->buffer.size) {
++            batch = ring->buffer.data + (ring->buffer.cur & ring->buffer.mask);
++            for (uint32_t o = 0; o < cmd_size && o < 4096; o += 64) __builtin_prefetch(batch + o, 0, 3);
++            ring->buffer.cur += cmd_size;
++         } else {
++            vkr_ring_read_buffer(ring, ring->cmd, cmd_size);
++         }
+          VKR_PF_END(VIRGL_RING_COPY, pf_copy, ctx->ctx_id, ring->id, pf_range);
+-         const bool ok = vkr_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head, &metrics);
++         const bool ok = vkr_ring_submit_cmd(ring, batch, cmd_size, ring_head, &metrics);
+ #if PS5WL_PF
+          vkr_pf_batch_skip = false;
+ #endif

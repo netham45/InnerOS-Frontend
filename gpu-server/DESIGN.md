@@ -2371,10 +2371,18 @@ before the frame is submitted, not in the flip.  The compositor's own flips stay
   the guest's ring, 35 in a per-batch pf tick) are not the command at all: the slot that names the command was never cleared, so the ring thread's batch copy and head publication were credited to the command before
   (patch 0166, `VENUS_PC_OP_BETWEEN`, shown as `between commands` by `tools/venus-pc-readout.py`; host test `gpu-server/tests/venus-ring-pc-op.c` runs a real ring thread with the sampler on and fails without it).
   What is left is per batch, not per command: the ring averages 1.7 commands a batch (about 2.2 us a batch at 59-72 % busy), and each batch pulls the guest's tail line, copies its bytes, and publishes the head
-  with a sequentially consistent store while the guest reads that head line on every submit (`vn_ring_has_space`, stock userland): two cache-line transfers between the cores per batch.  Publishing the head lazily (only for a
-  reply, a registered waiter, a stride of 4096 bytes, or once the ring has been idle a few microseconds, and always before blocking or stopping) would remove most of them, but it changes when the guest sees ring space
-  and is a protocol timing change that no host test can price (a host has no console's cross-core latencies): it needs a console run to decide, so it is not in this change.  Read the next gameplay log's
-  `between commands` share first: if the batch copy and publication are small there, nothing about the ring's per-command cost needs touching.
+  with a sequentially consistent store while the guest reads that head line on every submit (`vn_ring_has_space`, stock userland): two cache-line transfers between the cores per batch.
+- **Lazy head publication (vkr 0167, on; `PS5WL_VENUS_LAZY_HEAD=0` turns it off) and in-place decode (vkr 0168, off; `PS5WL_VENUS_RING_INPLACE=1` turns it on).**  A batch that ends with nothing to show
+  (no reply, no registered waiter, under a stride of 4096 bytes) leaves the head unpublished; it is shown at the next publication point (before a command that may block, after a reply, a stride, a waiter), when the
+  ring thread has seen no new work for 2 us, before the ring's idle status bit, and on stop.  The guest sees at most a stride less free space; a `vn_ring_wait_all` ends up to 2 us later (0.3 -> 2.4 us p50).
+  Measured with `tests/venus-ring-bench.c` (the real ring thread, stream workers on, the real descriptor handlers over a fake driver, fed by a producer that submits as `vn_ring_submit` does with the driver's own
+  encoder; `tests/ring-bench/ab.py` runs the variants interleaved; build with `-Dvenus_driver_dir=<mesa tree>`), kvmhost Ryzen 7 5700G, guest and ring on two cores, medians of 5, native calls spun
+  at 1800/70/60 ns: at 1.33 commands a batch the ring's busy time per command is 266 ns against 277 (-4 %; a 5900X: 267 against 278), the producer's stalls (count and time) unchanged, 1.7 ms once at start;
+  saturated (300 commands a batch, ring 99 % busy) throughput 4.34 M against 4.37 M commands/s, stalls 81 k against 80 k: no change, as the head is then published a stride at a time either way.  Throughput does not
+  rise because the guest, not the ring, is the slower side at 1.3 commands a batch: what falls is the ring's busy time (and the head line's transfers; `tests/venus-ring-head.c`: the guest sees 390 head values for
+  20,000 paced commands against 17,628).  In-place decode: the ring's busy time +3 to +7 % without a prefetch, -2 to -1 % with one (noise), so it is opt-in: a console run of `PS5WL_VENUS_RING_INPLACE=1` is the
+  only measurement that can say what the copy costs there.  The host cannot price the console's cross-core latency: the 20 % of op-79 samples in the head's `xchg` may be worth more there than the 4 % here.
+  Read the next gameplay log's `between commands` share (0166) against this.
 
 ### Guest memory by process, BL4 load and gameplay (collector pf95b, guest-procmem + meminfo, 2026-12-18)
 
