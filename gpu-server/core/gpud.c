@@ -183,6 +183,7 @@ static void (*balloon_reap_orphans)(void);
 static void (*balloon_reap_queue)(void);
 static int (*balloon_ctl_fn)(unsigned, void *);
 static uint64_t (*balloon_take_starved)(void);
+static uint64_t (*balloon_starved_pending)(void);   /* optional: Mesa 0132; NULL leaves the policy on its 250 ms tick */
 static uint64_t (*direct_free_total)(int *);
 static pthread_t balloon_policy_thread;
 static bool balloon_policy_running;
@@ -1275,9 +1276,13 @@ static void *balloon_policy_main(void *unused)
     /* The thread starts with gpud, before the guest BOOT: QUERY fails until the balloon device exists, and the loop never gives up. */
     while (!atomic_load(&balloon_policy_stop)) {
         ps5_balloon_policy_poll(&policy, &io, &last_rc);
-        for (int slice = 0; slice < 5 && !atomic_load(&balloon_policy_stop); slice++) {
-            const struct timespec pause = {.tv_nsec = 50 * 1000 * 1000};
+        /* 10 ms slices (was 5 x 50 ms): a buffer that found the balloon short records its demand in a counter (ps5wl_radv_balloon_starved_pending, Mesa 0132) and the poll runs within 50 ms
+         * instead of up to 250 ms later (at most 20 polls a second: each walks the direct pool).  Only while the balloon answers: a failing QUERY clears nothing, and the counter would spin the poll. */
+        for (int slice = 0; slice < 25 && !atomic_load(&balloon_policy_stop); slice++) {
+            const struct timespec pause = {.tv_nsec = 10 * 1000 * 1000};
             nanosleep(&pause, NULL);
+            if (slice >= 4 && last_rc == 0 && balloon_starved_pending && balloon_starved_pending() != 0)
+                break;
         }
     }
     return NULL;
@@ -1361,6 +1366,7 @@ int ps5wl_gpud_start(const struct ps5wl_gpud_config *config)
     balloon_reap_queue = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_reap") : NULL;
     balloon_ctl_fn = config->balloon_ctl;
     balloon_take_starved = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_take_starved") : NULL;
+    balloon_starved_pending = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_balloon_starved_pending") : NULL;
     direct_free_total = config->balloon_ctl ? ps5wl_vulkan_symbol("ps5wl_radv_direct_free_total") : NULL;
     if (direct_available) {
         direct_export = ps5wl_vulkan_symbol("ps5wl_radv_direct_export");

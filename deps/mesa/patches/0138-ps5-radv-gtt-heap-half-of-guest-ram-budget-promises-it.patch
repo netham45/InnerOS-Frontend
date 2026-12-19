@@ -1,0 +1,77 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: the GTT-like heap is half of the guest's RAM and its budget promises it all (the guest supplies the pages when a buffer asks)
+
+0121 advertised a quarter of the guest's RAM as the GTT-like heap and promised in the budget only the pages the balloon already held, less what was lent.  With an empty
+balloon (the guest holds nothing until something asks) the budget was the direct pool alone: a title sized its pools from a 512 MiB device-local budget at a 10 GiB guest
+and the rest of the guest's RAM was idle.  The ruling is that system RAM and VRAM are the same memory on this platform, and the guest's driver now reclaims for the pages
+GPU buffers ask for (VIRTIO_BALLOON_F_LKL_GTT, lkl-freebsd), so:
+ - radv_ps5_balloon_capacity: half of the donated RAM (the core's cap while the GPU is starved, BALLOON_MAX_PCT_STARVED; amdgpu's default GTT is half of system RAM);
+ - radv_ps5_balloon_headroom: the capacity not on loan (was: pages held, a sixteenth less, minus the loans).  A lent group is in the device's usage already, so the
+   budget does not move when a buffer is placed (checked by deps/mesa/tests/radv-direct-memory.c).
+Heap size and budget are still zero without a balloon (no ctl, or the core's QUERY not answering).  Console only, untested on the console.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_heap_budget.h
+@@ -44,13 +44,15 @@
+    return (struct radv_ps5_heap_bytes){local, total};
+ }
+ 
+-/* The guest's balloon as system RAM (amdgpu's GTT).  The most it can lend is the core's cap, a quarter of the guest's RAM (core/dev/dev_balloon.c
+- * BALLOON_MAX_PCT).  It backs buffers the renderer does not export (0118), which is what GTT-heap allocations are; device-local overflow goes to it by way of
+- * the GTT heap, as it does on amdgpu.  The heap SIZE advertises the capacity; the BUDGET promises only what is lendable now (below). */
++/* The guest's balloon as system RAM (amdgpu's GTT).  The most it can lend is the core's cap while the GPU is starved, half of the guest's RAM (core/dev/dev_balloon.c
++ * BALLOON_MAX_PCT_STARVED, amdgpu's own default GTT size is half of system RAM too).  It backs buffers the renderer does not export (0118), which is what GTT-heap
++ * allocations are; device-local overflow goes to it by way of the GTT heap, as it does on amdgpu.  The heap SIZE advertises the capacity, and so does the BUDGET
++ * (below): the guest supplies the pages when a buffer asks (its driver reclaims for them, swapping if it must), exactly as a PC's GTT is system RAM that the kernel
++ * finds when a buffer is validated; promising only what the balloon already holds made a title shrink its pools to the direct pool and left the guest RAM idle. */
+ static inline uint64_t
+ radv_ps5_balloon_capacity(uint64_t donated)
+ {
+-   return (donated / 4) & ~(RADV_PS5_PAGE_BYTES - 1);
++   return (donated / 2) & ~(RADV_PS5_PAGE_BYTES - 1);
+ }
+ 
+ /* Add the balloon's capacity to the GTT-like heap (the only heap when the heaps are unified). */
+@@ -64,16 +66,12 @@
+    return size;
+ }
+ 
+-/* What the balloon can lend right now: the pages the guest holds that are not on loan (whole groups and dust: a sixteenth less than that is whole groups),
+- * and never more than the capacity beyond what is lent.  A lent group is in the device's usage already (it is a buffer) and is out of this number: counted
+- * once, as usage, never again as headroom. */
++/* What the balloon can be asked for beyond the groups already on loan: the capacity left.  A lent group is in the device's usage already (it is a buffer) and is out
++ * of this number: counted once, as usage, never again as headroom. */
+ static inline uint64_t
+-radv_ps5_balloon_headroom(uint64_t capacity, uint64_t actual_pages, uint64_t lent_bytes)
++radv_ps5_balloon_headroom(uint64_t capacity, uint64_t lent_bytes)
+ {
+-   const uint64_t held = actual_pages * UINT64_C(4096);
+-   const uint64_t unlent = held > lent_bytes ? held - lent_bytes : 0;
+-   const uint64_t room = capacity > lent_bytes ? capacity - lent_bytes : 0;
+-   return radv_ps5_heap_min(unlent / 17 * 16, room) & ~(RADV_PS5_PAGE_BYTES - 1);
++   return (capacity > lent_bytes ? capacity - lent_bytes : 0) & ~(RADV_PS5_PAGE_BYTES - 1);
+ }
+ 
+ static inline struct radv_ps5_heap_bytes
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -3399,16 +3399,14 @@
+       .local = p_atomic_read(&pdev->ps5_heap_usage[local]),
+       .gtt = local ? p_atomic_read(&pdev->ps5_heap_usage[0]) : 0,
+    };
+-   /* Honest: the free direct pool, all extents (every device of the process, the Venus blobs and the compositor already took theirs out of it), and nothing
+-    * more.  Groups the balloon lent are already part of this device's usage; the reserve behind them backs small buffers only, so a large allocation the
+-    * budget promised could not be served from it. */
++   /* The free direct pool, all extents (every device of the process, the Venus blobs and the compositor already took theirs out of it), plus the guest RAM the
++    * balloon can still be asked for (the GTT-like heap's, radv_ps5_heap_budget.h).  Groups the balloon lent are already part of this device's usage. */
+    uint64_t free_bytes = radv_ps5_memory_free_estimate();
+    if (!free_bytes)
+       free_bytes = radv_ps5_memory_available_bytes();
+    uint64_t balloon_actual = 0, balloon_lent = 0;
+    const uint64_t balloon_headroom = radv_ps5_balloon_state(&balloon_actual, &balloon_lent)
+-      ? radv_ps5_balloon_headroom(radv_ps5_balloon_capacity(MIN2(radv_ps5_memory_pool_bytes(), p_atomic_read(&radv_ps5_donated_bytes))), balloon_actual,
+-                                  balloon_lent) : 0;
++      ? radv_ps5_balloon_headroom(radv_ps5_balloon_capacity(MIN2(radv_ps5_memory_pool_bytes(), p_atomic_read(&radv_ps5_donated_bytes))), balloon_lent) : 0;
+    const struct radv_ps5_heap_bytes budget = radv_ps5_heap_budgets(size, usage, free_bytes, balloon_headroom);
+    memoryBudget->heapUsage[local] = usage.local;
+    memoryBudget->heapBudget[local] = budget.local;
