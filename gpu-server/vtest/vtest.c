@@ -578,9 +578,16 @@ struct client {
     struct virgl_resource_waiter *virgl_submit_waiters;
     uint64_t virgl_proof_fence;        /* protected by virgl_lock; distinct from guest sync points */
     atomic_uint_fast64_t virgl_proof_signaled;
+    /* Snapshot proofs (virgl_native_ready_snap): virgl_work_seq counts the native work this stream has started (a submit, a transfer: each sets
+     * virgl_native_dirty); virgl_proof_fence_seq is the count the outstanding proof marker covers (every earlier span ran before it was created);
+     * virgl_covered_seq is the count a retired marker covered.  All three change under virgl_lock. */
+    uint64_t virgl_work_seq, virgl_proof_fence_seq, virgl_covered_seq;
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+    uint64_t virgl_test_hold_until;    /* native host test: the proof marker of the "slow-fence" client reads as unretired for 2 s (the GPU is still busy with the span it follows) */
+#endif
     bool virgl_retire_enabled;
     struct {
-        uint64_t nonce, serial;
+        uint64_t nonce, serial, snap;      /* snap: virgl_work_seq when the request arrived (stream order: every earlier span has run) */
         uint32_t kind, id, status;
     } virgl_retire;                    /* one active proof per ordered client stream */
     struct client *virgl_proof_next;
@@ -1961,6 +1968,7 @@ static void slow_finish(struct slow_request *s, struct client *c, uint32_t cmd,
 #define VCMD_SCANOUT_DUMB_BEGIN 0x10eu
 #define VCMD_SCANOUT_DUMB_RUNS 0x10fu
 #define VCMD_PARAM_RETIRE_PROOF 0x10a5u
+#define VCMD_RETIRE_PROOF_SNAPSHOT 2u
 #define VCMD_PARAM_TRANSFER_STATUS 0x10a6u
 #define VCMD_RESOURCE_RETIRE 0x110u
 #define VCMD_SCANOUT_BLOB_EXPORT 0x111u
@@ -3461,6 +3469,7 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
     virgl_decodes_inflight++;
 #endif
     c->virgl_submitting = c->virgl_native_dirty = true;
+    c->virgl_work_seq++;
     const bool widen = virgl_claim_shared(c, true);
 #if PS5WL_GPUD_SLOW_REQUEST
     virgl_submit_lock_lends = virgl_submit_lock_refusals = 0;
@@ -5673,6 +5682,7 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
     if (!ok) TRANSFER_NOTE(size[0] ? "resource layout refused (unknown/foreign resource or bad box)" : "requested bytes differ from the layout size", size[0], size[1], 0);
     if (ok) {
         c->virgl_native_dirty = true;
+        c->virgl_work_seq++;
         /* Transfers have one explicit operand. The connection's attachment
          * pins its generation until that native use returns. */
         const bool lend = !res->external_alias && !res->retained_bindings &&
@@ -6295,17 +6305,28 @@ static void owned_remove(struct client *c, uint32_t id)
 }
 #ifdef PS5WL_GPUD
 /* virgl_lock held; clients_lock must NOT be held when issuing the marker:
- * an immediate native retirement callback can take it. */
-static uint32_t virgl_native_ready(struct client *c)
+ * an immediate native retirement callback can take it.
+ *
+ * DONE when every native span this stream had STARTED by `snap` (a virgl_work_seq value) has retired on the GPU.  A span that starts after `snap` is not waited
+ * for: with a snapshot taken when the proof request arrived (the stream is ordered, so every earlier span has already run) a stream that keeps submitting
+ * cannot postpone its own proof for ever, and one marker covers every proof whose snapshot it postdates.  A marker is created only with no span in
+ * progress and covers every span started so far (the work counter cannot move while virgl_lock is held). */
+static uint32_t virgl_native_ready_snap(struct client *c, uint64_t snap)
 {
     if (c->virgl_submitting)
         return VR_PROOF_PENDING;
     if (c->virgl_proof_fence) {
         if (atomic_load_explicit(&c->virgl_proof_signaled, memory_order_acquire) < c->virgl_proof_fence)
             return VR_PROOF_PENDING;
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+        if (c->virgl_test_hold_until && now_ms() < c->virgl_test_hold_until)
+            return VR_PROOF_PENDING;
+#endif
+        if (c->virgl_proof_fence_seq > c->virgl_covered_seq)
+            c->virgl_covered_seq = c->virgl_proof_fence_seq;
         c->virgl_proof_fence = 0;
     }
-    if (!c->virgl_native_dirty)
+    if (c->virgl_covered_seq >= snap)
         return VR_PROOF_DONE;
     if (c->fence >= UINT64_MAX - 1)
         return VR_PROOF_REFUSED;
@@ -6314,7 +6335,17 @@ static uint32_t virgl_native_ready(struct client *c)
         return VR_PROOF_REFUSED;        /* synthetic error callbacks never satisfy a proof */
     c->virgl_native_dirty = false;
     c->virgl_proof_fence = fence;
+    c->virgl_proof_fence_seq = c->virgl_work_seq;
+#if defined(PS5WL_GPUD_TEST_SLOW_GL_FENCE) && !defined(PS5WL_PS5)
+    c->virgl_test_hold_until = !strcmp(c->name, "slow-fence") ? now_ms() + 2000 : 0;
+#endif
     return VR_PROOF_PENDING;
+}
+
+/* Everything started so far (a moving target: the closing and the foreign-producer paths that need the stream idle). */
+static uint32_t virgl_native_ready(struct client *c)
+{
+    return virgl_native_ready_snap(c, c->virgl_work_seq);
 }
 
 /* Lost sockets are not proof that the last submit retired. Give even an
@@ -6422,7 +6453,9 @@ static uint32_t virgl_retire_step(struct client *c)
 #endif
     }
 
-    const uint32_t ready = virgl_native_ready(c);
+    /* The closing proof destroys the context: it waits for everything the stream started.  The others (importer detach, backing detach,
+     * final owner release) wait for the work started before their request arrived. */
+    const uint32_t ready = kind == VR_PROOF_CLOSE ? virgl_native_ready(c) : virgl_native_ready_snap(c, c->virgl_retire.snap);
     if (ready != VR_PROOF_DONE)
         return ready;
     if (kind == VR_PROOF_CLOSE) {
@@ -6606,6 +6639,7 @@ static bool virgl_retire_command(struct client *c, const uint32_t *p, uint32_t n
         c->virgl_retire.kind = kind;
         c->virgl_retire.id = id;
         c->virgl_retire.serial = 0;
+        c->virgl_retire.snap = c->virgl_work_seq;
         c->virgl_retire.status = VR_PROOF_PENDING;
     }
     if (c->virgl_retire.status == VR_PROOF_PENDING && !c->virgl_proof_queued && !c->virgl_proof_running) {
@@ -6698,6 +6732,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
 #endif
 #endif
         r[1] = p[0] == VCMD_PARAM_MAX_TIMELINE_COUNT ? 64 : r[0];
+#ifdef PS5WL_GPUD
+        if (p[0] == VCMD_PARAM_RETIRE_PROOF && r[0])
+            r[1] = VCMD_RETIRE_PROOF_SNAPSHOT;     /* [1, 2]: proofs wait for the work started before their request (virgl_native_ready_snap) */
+#endif
 #ifdef PS5WL_GPUD_SCANOUT_REG
         /* GET_PARAM(0x10A4) -> [valid, value]: value 2 = 3D images and dumb windows. */
         if (p[0] == VCMD_PARAM_SCANOUT_EXPORT && r[0] > 1) r[0] = 1;

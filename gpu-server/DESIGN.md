@@ -1040,7 +1040,7 @@ refusals are resource-scoped, and UNREF unmaps every window.
 ### Matching VirGL retirement proof
 
 Core and gpud ship together. VirGL boots only after `GET_PARAM(0x10A5)`
-returns `[1, 1]`. The private `RESOURCE_RETIRE(0x110)` command identifies
+returns `[1, 2]` (2: snapshot proofs). The private `RESOURCE_RETIRE(0x110)` command identifies
 the operation (importer detach, backing detach, final owner release,
 context close or dumb alias release), resource ID and transaction nonce.
 The reply echoes that identity and reports `DONE`, `PENDING` or `REFUSED`.
@@ -1055,6 +1055,21 @@ ownership proof still uses the guarded path. `PENDING` releases
 the core's wire slot, not its ID. EOF is not a release certificate. Unresolved
 work or failed UNMAP prevents reuse; HALT can reap quarantined mappings only
 with a separate release proof.
+
+Snapshot proofs: a proof is DONE when every native span (submit, transfer) its
+stream had started when the request arrived has retired on the GPU, and not
+before; spans that start after the request are not waited for
+(`virgl_native_ready_snap`, `virgl_work_seq`). The request arrives in stream
+order, so every earlier span has already run. One marker fence covers every
+proof whose snapshot it postdates. A stream that keeps submitting therefore
+cannot postpone its own detach/unref proof for ever (the earlier proof chased
+the newest work: `tests/vtest-snapshot-proof.py` shows 267,000 later submits
+without a DONE on the old code), and the core need not hold the context's
+later commands while a proof is pending. Guest pages are still returned only
+after the proof, which also needs every importer's reference dropped.
+`tests/snapshot-proof-mutants.py` must fail for a proof that skips the wait, a
+snapshot that forgets earlier work, an owner release that ignores an importer,
+a proof that chases the newest work, and a marker that covers nothing.
 
 `tests/vtest-retirement-proof.py` tests this with real vrend, native mapped
 windows, a compositor ticket, an unfenced producer EOF and injected scoped
