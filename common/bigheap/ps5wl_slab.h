@@ -28,9 +28,10 @@
 #define PS5WL_SLAB_SPAN ((size_t)16384)
 #define PS5WL_SLAB_MAX ((size_t)65535)   /* just under the large-block heap's 64 KiB minimum: nothing is left between the two for the SDK allocator */
 #define PS5WL_SLAB_ALIGN ((size_t)16)   /* every block is 16 byte aligned: what the SDK allocator promises */
-/* The span registry has 2^PS5WL_SLAB_REG_BITS slots and is filled to half at most: 65536 spans = 1 GiB at 16 KiB (a 64 MiB registry of 16384 slots capped the layer at
- * 128 MiB, 2^16 slots at 512 MiB, and its default cap of 64 MiB was full two minutes into a game load). */
-#define PS5WL_SLAB_REG_BITS 17u
+#define PS5WL_SLAB_ALIGN_MAX ((size_t)4096)   /* ps5wl_slab_alloc_aligned serves alignments up to this */
+/* The span registry has 2^PS5WL_SLAB_REG_BITS slots and is filled to half at most: 2^17 spans = 2 GiB at 16 KiB with 18 bits (a 64 MiB registry of 16384 slots capped the layer at
+ * 128 MiB, 2^16 slots at 512 MiB, 2^17 at 1 GiB, and its default cap of 64 MiB was full two minutes into a game load). */
+#define PS5WL_SLAB_REG_BITS 18u
 
 struct ps5wl_slab_stats {
 	uint64_t alloc_n, free_n, span_new, span_released, span_live, span_peak, max_bytes, double_frees, fallback_cap, fallback_sdk, registry_full;
@@ -45,6 +46,7 @@ bool ps5wl_slab_init(uint64_t max_bytes);
 /* A new span (not one from the pool of empty ones) is made only while `available()` (bytes the SDK allocator's pool can still grow by) stays at or above floor_bytes plus the span.
  * The cap is a bound on what the layer holds, not a reservation: nothing is taken before a block asks for it.  Without a hook (the host tests) only the cap applies. */
 void ps5wl_slab_set_headroom(uint64_t (*available)(void), uint64_t floor_bytes);
+void *ps5wl_slab_alloc_aligned(size_t size, size_t alignment);   /* NULL: not served; a power of two alignment up to PS5WL_SLAB_ALIGN_MAX, the block is bigger than size */
 
 void *ps5wl_slab_alloc(size_t size);       /* NULL: not served (size 0 is served as one byte) */
 size_t ps5wl_slab_usable(const void *ptr);   /* 0 for a pointer that is not a block of ours */

@@ -287,11 +287,11 @@ static struct span *span_new(unsigned shard, unsigned cls)
 	}
 	const unsigned long long cap = atomic_load_explicit(&max_span_bytes, memory_order_relaxed);
 	const unsigned long long held = atomic_fetch_add_explicit(&span_bytes, bytes, memory_order_relaxed) + bytes;
-	/* The large spans may hold half of the cap at most: a few classes of 256 KiB spans must not crowd the 16 KiB spans every small block needs.  (A quarter, 96 MiB at the old
-	 * 384 MiB cap, was full before the pf95b Fossilize replay started and every 2.5-56 KiB block of its 12 compile rings went to the SDK allocator's mutex: 303,000 calls
-	 * of 270 us each, 173 s of the rings' ~200 s of wall in 17 s.  12 compile threads want ~170 MB of live blocks in these classes.) */
+	/* The large spans may hold three quarters of the cap at most: a few classes of 256 KiB spans must not crowd the 16 KiB spans every small block needs.  (A quarter, 96 MiB at the
+	 * old 384 MiB cap, was full before the pf95b Fossilize replay started and every 2.5-56 KiB block of its 12 compile rings went to the SDK allocator's mutex; half of 768 MiB was
+	 * full 100 s into the pf222 replay of Half-Life 2's shader database: 630,000 blocks through that mutex, single waits of 2.6 s, 7 s and 17 s, the renderer lock held through them.) */
 	const unsigned long long big = order ? atomic_fetch_add_explicit(&large_bytes, bytes, memory_order_relaxed) + bytes : 0;
-	if (held > cap || (order && big > cap / 2)) {
+	if (held > cap || (order && big > cap / 4 * 3)) {
 		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
 		if (order)
 			atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
@@ -456,15 +456,38 @@ static struct span *span_of(const void *ptr)
 	return (struct span *)(page & ~(((uintptr_t)PS5WL_SLAB_SPAN << order) - 1));
 }
 
+/* The start of the block `ptr` lies in: an aligned request returns an address inside its block (see ps5wl_slab_alloc_aligned), every other pointer is the block's start. */
+static inline char *block_start(const struct span *sp, const void *ptr)
+{
+	const uintptr_t base = (uintptr_t)sp + HDR;
+	const uintptr_t off = (uintptr_t)ptr - base;
+	return (char *)(base + off - off % sp->objsize);
+}
+
 size_t ps5wl_slab_usable(const void *ptr)
 {
 	const struct span *sp = span_of(ptr);
-	return sp ? sp->objsize : 0;
+	return sp ? sp->objsize - (size_t)((const char *)ptr - block_start(sp, ptr)) : 0;
+}
+
+/* A block of `size` bytes at an address that is a multiple of `alignment` (a power of two up to 4 KiB): a block of size + alignment, the address rounded up inside it.  free,
+ * realloc and usable_size find the block from the span's geometry, so the interior address frees like any other.  NULL when the request does not fit the classes (the caller
+ * asks the next allocator).  Without this every aligned allocation (Mesa's 64-byte aligned ones among them) went to the SDK allocator's one mutex. */
+void *ps5wl_slab_alloc_aligned(size_t size, size_t alignment)
+{
+	if (alignment <= PS5WL_SLAB_ALIGN)
+		return ps5wl_slab_alloc(size);
+	if (alignment > PS5WL_SLAB_ALIGN_MAX || (alignment & (alignment - 1)) || size > PS5WL_SLAB_MAX - alignment)
+		return NULL;
+	char *p = ps5wl_slab_alloc(size + alignment);
+	return p ? (void *)(((uintptr_t)p + alignment - 1) & ~(uintptr_t)(alignment - 1)) : NULL;
 }
 
 bool ps5wl_slab_free(void *ptr)
 {
 	struct span *sp = span_of(ptr);
+	if (sp)
+		ptr = block_start(sp, ptr);
 	if (!sp)
 		return false;
 	struct shard *sh = &shards[sp->shard];

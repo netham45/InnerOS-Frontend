@@ -227,8 +227,8 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_realloc(void *old, size_t size)
 
 PS5WL_HEAP_ROUTE_EXPORT int ps5wl_posix_memalign(void **out, size_t alignment, size_t size)
 {
-	if (pow2(alignment) && alignment >= sizeof(void *) && alignment <= PS5WL_SLAB_ALIGN) {
-		void *small = ps5wl_slab_alloc(size);
+	if (pow2(alignment) && alignment >= sizeof(void *) && alignment <= PS5WL_SLAB_ALIGN_MAX) {
+		void *small = ps5wl_slab_alloc_aligned(size, alignment);
 		if (small) {
 			*out = small;
 			return 0;
@@ -246,7 +246,7 @@ PS5WL_HEAP_ROUTE_EXPORT int ps5wl_posix_memalign(void **out, size_t alignment, s
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_aligned_alloc(size_t alignment, size_t size)
 {
-	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN ? ps5wl_slab_alloc(size) : NULL;
+	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
 	if (ptr)
 		return ptr;
 	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;
@@ -255,7 +255,7 @@ PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_aligned_alloc(size_t alignment, size_t size)
 
 PS5WL_HEAP_ROUTE_EXPORT void *ps5wl_memalign(size_t alignment, size_t size)
 {
-	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN ? ps5wl_slab_alloc(size) : NULL;
+	void *ptr = pow2(alignment) && alignment <= PS5WL_SLAB_ALIGN_MAX ? ps5wl_slab_alloc_aligned(size, alignment) : NULL;
 	if (ptr)
 		return ptr;
 	ptr = pow2(alignment) ? ps5wl_bigheap_alloc(size, alignment) : NULL;

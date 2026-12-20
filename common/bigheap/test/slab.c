@@ -175,12 +175,72 @@ static void sc_large_cap(void)
 	}
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
-	CHECK(n == 32u * 7u);                                     /* 8 MiB of large spans: 32 spans of 256 KiB, 7 blocks each */
-	CHECK(st.span_live == 8 * MIB / PS5WL_SLAB_SPAN && st.fallback_cap > 0 && st.large_bytes == 8 * MIB);
+	CHECK(n == 48u * 7u);                                     /* 12 MiB of large spans (three quarters of the cap): 48 spans of 256 KiB, 7 blocks each */
+	CHECK(st.span_live == 12 * MIB / PS5WL_SLAB_SPAN && st.fallback_cap > 0 && st.large_bytes == 12 * MIB);
 	void *small[1000];
 	for (int i = 0; i < 1000; i++) CHECK((small[i] = ps5wl_slab_alloc(100)));   /* the rest of the cap is still the small classes' */
 	for (int i = 0; i < 1000; i++) CHECK(ps5wl_slab_free(small[i]));
 	for (unsigned i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
+}
+
+/* Aligned allocations come from the slab (the SDK allocator's mutex otherwise): the address is a multiple of the alignment, the size is ours, usable_size covers it, the interior
+ * address frees, reallocs and counts like any block, and nothing reaches the SDK allocator. */
+static void sc_aligned(void)
+{
+	CHECK(ps5wl_slab_init(64 * MIB));
+	static const size_t sizes[] = { 1, 7, 24, 100, 1000, 2048, 3000, 5000, 20000, 40000, 60000 };
+	enum { NS = sizeof(sizes) / sizeof(sizes[0]), NA = 8 };
+	static void *held[NA][NS];
+	size_t al = 32;
+	for (unsigned ai = 0; ai < NA; ai++, al *= 2) {
+		for (unsigned si = 0; si < NS; si++) {
+			void *p = ps5wl_slab_alloc_aligned(sizes[si], al);
+			if (sizes[si] + al > PS5WL_SLAB_MAX) { CHECK(!p); held[ai][si] = NULL; continue; }
+			CHECK(p && ((uintptr_t)p & (al - 1)) == 0 && ps5wl_slab_usable(p) >= sizes[si]);
+			memset(p, 0xA5, sizes[si]);
+			stamp(p, sizes[si], (uint64_t)(ai * 31 + si));
+			held[ai][si] = p;
+		}
+	}
+	CHECK(!ps5wl_slab_alloc_aligned(100, 8192) && !ps5wl_slab_alloc_aligned(100, 48));   /* above the maximum, and not a power of two */
+	al = 32;
+	for (unsigned ai = 0; ai < NA; ai++, al *= 2)
+		for (unsigned si = 0; si < NS; si++)
+			if (held[ai][si]) CHECK(stamp_ok(held[ai][si], sizes[si], (uint64_t)(ai * 31 + si)));   /* no block overlaps another */
+	for (unsigned ai = 0; ai < NA; ai++)
+		for (unsigned si = 0; si < NS; si++)
+			if (held[ai][si]) CHECK(ps5wl_slab_free(held[ai][si]));
+	struct ps5wl_slab_stats st;
+	ps5wl_slab_stats(&st);
+	CHECK(st.alloc_n == st.free_n && st.double_frees == 0);
+	/* the freed blocks go back to their lists whole: ordinary blocks of every class taken now, stamped, do not overlap (an interior address pushed on a free list would hand out half a block) */
+	static void *again[NS][200];
+	for (unsigned si = 0; si < NS; si++)
+		for (unsigned i = 0; i < 200; i++) {
+			again[si][i] = ps5wl_slab_alloc(sizes[si] + 64);
+			CHECK(again[si][i]);
+			stamp(again[si][i], sizes[si] + 64, (uint64_t)(si * 1000 + i));
+		}
+	for (unsigned si = 0; si < NS; si++)
+		for (unsigned i = 0; i < 200; i++) {
+			CHECK(stamp_ok(again[si][i], sizes[si] + 64, (uint64_t)(si * 1000 + i)));
+			CHECK(ps5wl_slab_free(again[si][i]));
+		}
+	/* through the router: no SDK call, free and realloc find the block */
+	const unsigned long long sdk0 = atomic_load(&sdk_calls);
+	void *m = ps5wl_memalign(64, 100), *q = NULL, *r = NULL;
+	CHECK(m && ((uintptr_t)m & 63) == 0);
+	memset(m, 0x5A, 100);
+	q = ps5wl_realloc(m, 5000);                               /* grows into another class: the 100 bytes come along */
+	CHECK(q);
+	for (int i = 0; i < 100; i++) CHECK(((unsigned char *)q)[i] == 0x5A);
+	ps5wl_free(q);
+	CHECK(!ps5wl_posix_memalign(&r, 256, 3000) && r && ((uintptr_t)r & 255) == 0);
+	ps5wl_free(r);
+	r = ps5wl_aligned_alloc(4096, 8192);
+	CHECK(r && ((uintptr_t)r & 4095) == 0);
+	ps5wl_free(r);
+	CHECK(atomic_load(&sdk_calls) == sdk0);
 }
 
 /* A span cannot be made (the byte cap): a thread whose shard holds no span of the class is served from another shard's span of it, not by the SDK allocator's mutex.  One thread
@@ -614,9 +674,9 @@ static void sc_router(void)
 	ps5wl_free(m);
 	ps5wl_free(c2);
 	ps5wl_free(NULL);
-	/* alignment: up to 16 bytes is the slab's, more is the SDK allocator's */
+	/* alignment: up to 4 KiB is the slab's (an address inside a block), more is the SDK allocator's */
 	void *p16 = ps5wl_memalign(16, 40), *p64 = ps5wl_memalign(64, 40), *q;
-	CHECK(p16 && ps5wl_slab_usable(p16) && p64 && !ps5wl_slab_usable(p64) && ((uintptr_t)p64 & 63) == 0);
+	CHECK(p16 && ps5wl_slab_usable(p16) && p64 && ps5wl_slab_usable(p64) && ((uintptr_t)p64 & 63) == 0);
 	CHECK(ps5wl_posix_memalign(&q, 8, 24) == 0 && ps5wl_slab_usable(q));
 	ps5wl_free(q);
 	void *al = ps5wl_aligned_alloc(16, 48);
@@ -743,6 +803,7 @@ int main(int argc, char **argv)
 	bad += run(sc_steal_large, "steal-large");
 	bad += run(sc_steal_small, "steal-small");
 	bad += run(sc_headroom, "headroom");
+	bad += run(sc_aligned, "aligned");
 	bad += run(sc_wave, "wave");
 	bad += run(sc_big_cap, "big-cap");
 	bad += run(sc_route_stats, "route-stats");
