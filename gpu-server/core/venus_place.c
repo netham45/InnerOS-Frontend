@@ -188,6 +188,7 @@ static _Atomic size_t place_size;
  * placement (pf166, 2026-12-19 BL4) had every pthread_setaffinity_np refused with rc=1 (EPERM) while pthread_getaffinity_np answered: nothing was placed, the probe moved no
  * thread (cpus=0) and the ring went on over all 13 CPUs. */
 static _Atomic int place_via;
+static _Atomic int place_err[3]; /* the errno of the last refused attempt: the SDK's pthread_setaffinity_np (its return), the raw call with id -1, the raw call with the thread's id */
 
 bool venus_place_get(uint64_t *mask, size_t *size)
 {
@@ -231,20 +232,31 @@ int venus_place_set(uint64_t mask)
     uint64_t raw[16] = {0};
     raw[0] = mask;
     const int rc = pthread_setaffinity_np(pthread_self(), atomic_load_explicit(&place_size, memory_order_relaxed), (const cpuset_t *)raw);
+    atomic_store_explicit(&place_err[0], rc, memory_order_relaxed);
     if (!rc) {
         atomic_store_explicit(&place_via, 1, memory_order_relaxed);
         return 0;
     }
     /* What ps5_module_loader's pin_to_core does, which works on the console: the kernel's own call for the calling thread (CPU_LEVEL_WHICH, CPU_WHICH_TID, id -1) with a 16
      * byte set in the KERNEL's numbering (internal = 15 - user, docs/PS5_AFFINITY_TEST.md).  A mask that holds no system-only (user 13-15) and no gated CPU (user 9, 11) has
-     * none of the kernel's 0, 1, 2, 4 and 6 either, so a wrong guess of the numbering can put the thread on other Game CPUs but never where it cannot run. */
+     * none of the kernel's 0, 1, 2, 4 and 6 either, so a wrong guess of the numbering can put the thread on other Game CPUs but never where it cannot run.
+     * pf244: both calls failed on every ring and worker (`rc=1 now=1fff`, the thread never moved; the ring changed CPU 1800 times a second, half of them across the CCXs).  The errno of each
+     * attempt is in the place line now (err=), and a third attempt names the thread by its id instead of -1. */
 #ifndef __linux__ /* the Linux host build of this variant has no such call */
     uint64_t kernel[2] = {0};
     for (unsigned user = 0; user < 16; user++)
         if (mask & (UINT64_C(1) << user)) kernel[0] |= UINT64_C(1) << (15 - user);
-    if (!(mask >> 16) && kernel[0] && !cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, 16, (const cpuset_t *)kernel)) {
-        atomic_store_explicit(&place_via, 2, memory_order_relaxed);
-        return 0;
+    if (!(mask >> 16) && kernel[0]) {
+        if (!cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, 16, (const cpuset_t *)kernel)) {
+            atomic_store_explicit(&place_via, 2, memory_order_relaxed);
+            return 0;
+        }
+        atomic_store_explicit(&place_err[1], errno, memory_order_relaxed);
+        if (!cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, (id_t)pthread_getthreadid_np(), 16, (const cpuset_t *)kernel)) {
+            atomic_store_explicit(&place_via, 3, memory_order_relaxed);
+            return 0;
+        }
+        atomic_store_explicit(&place_err[2], errno, memory_order_relaxed);
     }
 #endif
     return rc;
@@ -515,9 +527,10 @@ void venus_place_apply(enum venus_place_role role, unsigned index)
     }
     const struct venus_place_cpu cpu = venus_place_cpu_here();
     venus_topo_set(cpu.aux, cpu.ccx);
-    ps5log("gpud venus place role=%s index=%u verdict=%s current=%" PRIx64 " request=%" PRIx64 " rc=%d via=%d now=%" PRIx64
+    ps5log("gpud venus place role=%s index=%u verdict=%s current=%" PRIx64 " request=%" PRIx64 " rc=%d via=%d err=%d/%d/%d now=%" PRIx64
            " size=%zu cpu=%u apic=%u core=%u threads_per_core=%u ccx=%u node=%u l3_share=%u topology=%s ccx_set=%" PRIx64 " best_ccx=%d default=%d",
-           role == VENUS_PLACE_RING ? "ring" : "worker", index, verdict_name[d.verdict], current, d.request, rc, atomic_load_explicit(&place_via, memory_order_relaxed), now, size,
+           role == VENUS_PLACE_RING ? "ring" : "worker", index, verdict_name[d.verdict], current, d.request, rc, atomic_load_explicit(&place_via, memory_order_relaxed),
+           atomic_load_explicit(&place_err[0], memory_order_relaxed), atomic_load_explicit(&place_err[1], memory_order_relaxed), atomic_load_explicit(&place_err[2], memory_order_relaxed), now, size,
            cpu.aux, cpu.apic, cpu.core, cpu.threads_per_core, cpu.ccx, cpu.node, cpu.share, grouped ? "ccx" : "guess",
            grouped ? autoset.ccx_set : 0, grouped ? (int)autoset.ccx : -1, place_default);
 }
