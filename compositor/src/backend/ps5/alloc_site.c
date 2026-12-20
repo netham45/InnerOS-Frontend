@@ -49,10 +49,24 @@ __attribute__((constructor)) static void bigheap_start(void) {
  * beyond it the SDK allocator serves, as it does for everything else.  The old 64 MiB default was full two minutes into a BL4 load (heap-slab: spans_live=4096,
  * fb_cap 7.4M of 9.0M allocations at t=274 s, 19.8M of 19.0M at t=395 s), and the 384 MiB one (96 MiB for the large classes) before the pf95b Fossilize replay (fb_cap 8442 at
  * 5218 s, 311,817 at 5341 s: every 2.5-56 KiB block of the 12 compile rings, 173 s of mutex wait in 17 s): from then on every such block went back to the one mutex the layer exists to avoid. */
+extern int sceKernelAvailableFlexibleMemorySize(size_t *size);
+
+/* The SDK allocator's pool is the console's flexible memory (1 GiB in all, shared with the 4K image spill, whose floor is 256 MiB, the gpud's exportable images, which keep 64 MiB free,
+ * and thread stacks).  The slab cap above only bounds what the layer may hold: it reserves nothing, a span is taken when a block asks for one.  A new span is made only while the
+ * flexible memory left afterwards stays at 384 MiB (the spill's 256 MiB floor and 128 MiB of margin) or more, so the layer can never be what takes the pool under the 64 MiB the images
+ * keep (the pf95b replay took flexible memory 738 -> 603 MiB in 17 s through the SDK allocator alone).  A failed query leaves the layer under its cap only. */
+static uint64_t slab_flex_available(void) {
+	size_t available = 0;
+	return sceKernelAvailableFlexibleMemorySize(&available) == 0 ? (uint64_t)available : UINT64_MAX;
+}
+
 __attribute__((constructor)) static void slab_start(void) {
 	const char *cap = getenv("PS5WL_SLAB_MIB");
 	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 768;
-	if (cap_mib) ps5wl_slab_init(cap_mib << 20);
+	if (cap_mib) {
+		ps5wl_slab_set_headroom(slab_flex_available, (uint64_t)384 << 20);
+		ps5wl_slab_init(cap_mib << 20);
+	}
 }
 
 static inline void note_alloc(const void *ptr, size_t size, uintptr_t frame) {
@@ -202,11 +216,12 @@ void ps5wl_alloc_site_report(void) {
 	ps5wl_slab_stats(&s);
 	snprintf(line, sizeof(line),
 		"heap-slab: allocs=%llu frees=%llu live_blocks=%llu spans_live=%llu spans_peak=%llu span_kib=%llu span_new=%llu span_released=%llu cap_mib=%llu "
-		"fb_cap=%llu steal=%llu large_kib=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu span_reused=%llu pooled_kib=%llu",
+		"fb_cap=%llu steal=%llu fb_flex=%llu large_kib=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu span_reused=%llu pooled_kib=%llu",
 		(unsigned long long)s.alloc_n, (unsigned long long)s.free_n, (unsigned long long)(s.alloc_n - s.free_n), (unsigned long long)s.span_live,
 		(unsigned long long)s.span_peak, (unsigned long long)(s.span_live * (PS5WL_SLAB_SPAN >> 10)), (unsigned long long)s.span_new,
 		(unsigned long long)s.span_released, (unsigned long long)(s.max_bytes >> 20), (unsigned long long)s.fallback_cap, (unsigned long long)s.steal,
-		(unsigned long long)(s.large_bytes >> 10), (unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full, (unsigned long long)s.double_frees,
+		(unsigned long long)s.fallback_flex, (unsigned long long)(s.large_bytes >> 10), (unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full,
+		(unsigned long long)s.double_frees,
 		(unsigned long long)s.span_reused, (unsigned long long)(s.pool_spans * (PS5WL_SLAB_SPAN >> 10)));
 	emit(NULL, line);
 	/* What still reaches the SDK allocator's one mutex, and the TSC ticks inside it (the wait for the mutex included): the cost the Venus compile rings pay per size class. */

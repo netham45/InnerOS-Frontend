@@ -235,6 +235,47 @@ static void steal_scenario(size_t cap, size_t size)
 static void sc_steal_large(void) { steal_scenario(16 * MIB, 32768); }
 static void sc_steal_small(void) { steal_scenario(4 * MIB, 256); }
 
+/* The flexible-pool headroom hook: the cap is only a cap.  The hook reports the pool's free bytes as floor + 6 spans minus the spans the layer holds (a pending span included), so five
+ * spans may be made and the sixth is refused; spans of the pool of empty ones are not asked about, and the layer is back in service once the hook says there is room. */
+static const uint64_t flex_floor_test = 100 * MIB;
+static uint64_t flex_extra_spans = 6;
+static bool flex_below_floor;
+static uint64_t flex_test_available(void)
+{
+	struct ps5wl_slab_stats st;
+	ps5wl_slab_stats(&st);
+	if (flex_below_floor)
+		return flex_floor_test - MIB;               /* a pool with more than a span free, but under the floor */
+	return flex_extra_spans > st.span_live ? flex_floor_test + (flex_extra_spans - st.span_live) * PS5WL_SLAB_SPAN : 0;
+}
+static void sc_headroom(void)
+{
+	CHECK(ps5wl_slab_init(768 * MIB));                       /* the cap is far away: only the hook can stop it */
+	ps5wl_slab_set_headroom(flex_test_available, flex_floor_test);
+	void *held[64];
+	unsigned n = 0;
+	while (n < 64) {
+		void *p = ps5wl_slab_alloc(2048);                    /* 7 blocks to a 16 KiB span */
+		if (!p) break;
+		held[n++] = p;
+	}
+	struct ps5wl_slab_stats st;
+	ps5wl_slab_stats(&st);
+	CHECK(n == 5 * 7 && st.span_live == 5 && st.fallback_flex > 0 && st.fallback_cap == 0);
+	CHECK(!ps5wl_slab_alloc(100) && !ps5wl_slab_alloc(40000));   /* another class and a 256 KiB span: refused too, nothing taken */
+	ps5wl_slab_stats(&st);
+	CHECK(st.span_live == 5);
+	for (unsigned i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));   /* the emptied spans go to the pool: they are held already and need no headroom */
+	for (unsigned i = 0; i < 5 * 7; i++) CHECK((held[i % 64] = ps5wl_slab_alloc(2048)));
+	for (unsigned i = 0; i < 5 * 7; i++) CHECK(ps5wl_slab_free(held[i]));
+	flex_extra_spans = 40;                                   /* the pool has room again */
+	flex_below_floor = true;
+	CHECK(!ps5wl_slab_alloc(40000));                          /* 1 MiB under the floor: refused although a span would fit (the large pool is empty: a new span is asked for) */
+	flex_below_floor = false;
+	CHECK((held[0] = ps5wl_slab_alloc(100)));
+	CHECK(ps5wl_slab_free(held[0]));
+}
+
 /* The pf95b Fossilize replay's shape: before it, one thread leaves survivors (every eighth block) in large spans up to ~100 MiB, which are never empty and so are never given back;
  * then 12 compile threads hold ~14 MiB each of 2.5-56 KiB blocks (the benchmark's 168 MB peak) while they allocate and free.  With a quarter of the cap for large spans (96 MiB) almost
  * every block of the compile went to the SDK allocator's mutex (303,000 calls, 270 us each on the console); with half of 768 MiB none does. */
@@ -701,6 +742,7 @@ int main(int argc, char **argv)
 	bad += run(sc_large_cap, "large-cap");
 	bad += run(sc_steal_large, "steal-large");
 	bad += run(sc_steal_small, "steal-small");
+	bad += run(sc_headroom, "headroom");
 	bad += run(sc_wave, "wave");
 	bad += run(sc_big_cap, "big-cap");
 	bad += run(sc_route_stats, "route-stats");

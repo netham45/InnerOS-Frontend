@@ -63,6 +63,10 @@ static struct span *pool_head[2];
 static unsigned pool_n[2];
 static atomic_ullong span_reused_n, span_pooled_n;
 static atomic_ullong span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_sdk, registry_full_n, steal_n;
+/* The memory the SDK allocator hands out comes from the console's flexible pool (1 GiB in all, shared with the 4K image spill, the gpud image reservations that keep 64 MiB free,
+ * thread stacks): a new span asks it first.  Set once at start-up; a span is not made while the pool would be left below `flex_floor`. */
+static _Atomic(uint64_t (*)(void)) flex_available;
+static atomic_ullong flex_floor, fallback_flex;
 
 static inline void relax(void)
 {
@@ -294,6 +298,16 @@ static struct span *span_new(unsigned shard, unsigned cls)
 		atomic_fetch_add_explicit(&fallback_cap, 1, memory_order_relaxed);
 		return NULL;
 	}
+	{
+		uint64_t (*const avail)(void) = atomic_load_explicit(&flex_available, memory_order_relaxed);
+		if (avail && avail() < atomic_load_explicit(&flex_floor, memory_order_relaxed) + bytes) {
+			atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
+			if (order)
+				atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
+			atomic_fetch_add_explicit(&fallback_flex, 1, memory_order_relaxed);
+			return NULL;
+		}
+	}
 	struct span *sp = __real_memalign((size_t)bytes, (size_t)bytes);
 	if (!sp || ((uintptr_t)sp & (bytes - 1))) {
 		if (sp)
@@ -350,6 +364,12 @@ static void span_release(struct span *sp)
 	if (order)
 		atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
 	atomic_fetch_add_explicit(&span_released_n, 1, memory_order_relaxed);
+}
+
+void ps5wl_slab_set_headroom(uint64_t (*available)(void), uint64_t floor_bytes)
+{
+	atomic_store_explicit(&flex_floor, floor_bytes, memory_order_relaxed);
+	atomic_store_explicit(&flex_available, available, memory_order_release);
 }
 
 bool ps5wl_slab_init(uint64_t max_bytes)
@@ -493,6 +513,7 @@ void ps5wl_slab_stats(struct ps5wl_slab_stats *out)
 	out->double_frees = atomic_load(&double_frees);
 	out->fallback_cap = atomic_load(&fallback_cap);
 	out->steal = atomic_load(&steal_n);
+	out->fallback_flex = atomic_load(&fallback_flex);
 	out->large_bytes = atomic_load(&large_bytes);
 	out->fallback_sdk = atomic_load(&fallback_sdk);
 	out->registry_full = atomic_load(&registry_full_n);

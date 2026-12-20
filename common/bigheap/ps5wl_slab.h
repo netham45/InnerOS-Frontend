@@ -35,11 +35,16 @@
 struct ps5wl_slab_stats {
 	uint64_t alloc_n, free_n, span_new, span_released, span_live, span_peak, max_bytes, double_frees, fallback_cap, fallback_sdk, registry_full;
 	uint64_t steal, large_bytes;        /* blocks served from another shard's span after a span could not be made; bytes of 256 KiB spans held (the large classes' share of the cap) */
+	uint64_t fallback_flex;             /* spans not made because the headroom hook said the flexible pool would fall below its floor */
 	uint64_t span_reused, pool_spans;   /* spans taken from the pool of empty ones (no SDK call) and 16 KiB units held empty in it (counted in span_live and the cap) */
 };
 
 /* Enable the layer; max_bytes caps the span memory held at once.  Idempotent: the first call wins.  Returns false (layer stays off) for a zero cap. */
 bool ps5wl_slab_init(uint64_t max_bytes);
+
+/* A new span (not one from the pool of empty ones) is made only while `available()` (bytes the SDK allocator's pool can still grow by) stays at or above floor_bytes plus the span.
+ * The cap is a bound on what the layer holds, not a reservation: nothing is taken before a block asks for it.  Without a hook (the host tests) only the cap applies. */
+void ps5wl_slab_set_headroom(uint64_t (*available)(void), uint64_t floor_bytes);
 
 void *ps5wl_slab_alloc(size_t size);       /* NULL: not served (size 0 is served as one byte) */
 size_t ps5wl_slab_usable(const void *ptr);   /* 0 for a pointer that is not a block of ours */
