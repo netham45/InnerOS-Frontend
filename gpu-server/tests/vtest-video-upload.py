@@ -40,6 +40,8 @@ spec.loader.exec_module(wire)
 SUBMIT2, SYNC_CREATE, SYNC_WAIT = 24, 19, 23
 GET_PARAM, CREATE, UNREF_GLOBAL, ATTACH_RUNS, GET_STATUS = 15, 0x102, wire.RES_UNREF, 0x10A, 0x109
 PARAM_ATTACH_RUNS = 0x10A1
+PARAM_TRANSFER_STATUS = 0x10A6               # a status word before every TRANSFER_GET / TRANSFER_PUT result
+TRANSFER_GET, TRANSFER_PUT = 4, 5
 CCMD_COPY_TRANSFER3D = 45
 COPY_SYNC, COPY_FROM_HOST = 1, 2
 F_R8, F_RG8, F_RGBA8, F_BUFFER = 64, 65, 67, 64
@@ -437,7 +439,7 @@ def run(exe, args):
             op = 'op=TRANSFER3D' if args.buffers else 'op=COPY_TRANSFER3D'
             xfers = [x for x in res_lines if op in x]
             to_flags, from_flags = ('flags=', 'flags=') if args.buffers else ('flags=0x1', 'flags=0x3')   # COPY_TRANSFER3D: synchronized / synchronized + read from host
-            trace_ok = (all(kinds.get(k) for k in ('create', 'attach', 'unref', 'xfer'))
+            trace_ok = args.puts or (all(kinds.get(k) for k in ('create', 'attach', 'unref', 'xfer'))
                         and all(n <= 32 + 4 * (elapsed + 1) + 2 for n in per_ctx.values())     # the bucket of a kind: a burst, then 4 a second
                         and any('to-host' in x and to_flags in x and 'stride=' in x for x in xfers)
                         and any('from-host' in x and from_flags in x for x in xfers))
@@ -474,6 +476,7 @@ if __name__ == '__main__':
     ap.add_argument('--hazard', action='store_true')
     ap.add_argument('--big', action='store_true', help='also 1920x1080')
     ap.add_argument('--reread', action='store_true', help='on a mismatch, read the texture again after 300 ms (late data or lost data)')
+    ap.add_argument('--puts', action='store_true', help='instead of frames: vtest TRANSFER_PUT / TRANSFER_GET round trips of whole textures at padded row pitches (the core\'s TRANSFER_TO_HOST_3D path)')
     ap.add_argument('--buffers', type=int, help='instead of frames: round trips of one scattered buffer of this many bytes (TRANSFER3D to the host and back)')
     ap.add_argument('--only', help='WxH:kind (i420, nv12, rgba): only that frame shape')
     a = ap.parse_args()
