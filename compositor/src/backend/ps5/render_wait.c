@@ -19,6 +19,8 @@ struct ps5_render_wait {
     uint64_t timeout_ns;
     void (*thread_init)(void);
     int fd[2];
+    void (*on_done)(void *ctx, uint32_t commit_seq, bool ok); /* worker thread, before the pipe is written */
+    void *on_done_ctx;
 };
 
 static bool write_result(int fd, const struct ps5_render_done *done) {
@@ -47,6 +49,9 @@ static void *worker(void *arg) {
         PCOMP_START(pf_wait);
         struct ps5_render_done done = { commit_seq, rw->wait(rw->ctx, point, rw->timeout_ns) ? 1 : 0 };
         PCOMP_END(COMP_RENDER_DONE, pf_wait, commit_seq, point, done.ok);
+        /* The flip is released from here, on this thread, so nothing sits between "render complete" and VideoOut: the pipe below only tells the dispatch
+         * thread to report the render done (guest image, frame callbacks). */
+        if (rw->on_done) rw->on_done(rw->on_done_ctx, commit_seq, done.ok != 0);
         write_result(rw->fd[1], &done);
         pthread_mutex_lock(&rw->lock);
     }
@@ -81,6 +86,10 @@ fail:;
 }
 
 int ps5_render_wait_fd(const struct ps5_render_wait *rw) { return rw->fd[0]; }
+
+void ps5_render_wait_set_on_done(struct ps5_render_wait *rw, void (*on_done)(void *, uint32_t, bool), void *ctx) {
+    rw->on_done_ctx = ctx; rw->on_done = on_done;   /* before the first ps5_render_wait_submit */
+}
 
 bool ps5_render_wait_submit(struct ps5_render_wait *rw, uint32_t commit_seq, uint64_t point) {
     PCOMP_START(pf_queue);

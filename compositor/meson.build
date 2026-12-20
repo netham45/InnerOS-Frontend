@@ -82,7 +82,7 @@ if meson.is_cross_build()
   sources += ['src/backend/ps5/backend.c', 'src/backend/ps5/guest_clock.c', 'src/backend/ps5/renderer.c', 'src/backend/ps5/input.c',
     'src/backend/ps5/zc_scanout.c', 'src/backend/ps5/render_wait.c', 'src/backend/ps5/pad_events.c', 'src/backend/ps5/guest_lane.c',
     'src/backend/ps5/sysevent.c', 'src/backend/ps5/video_recover.c',
-    'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c',
+    'src/backend/ps5/autostart.c', 'src/backend/ps5/capture.c', 'src/backend/ps5/display_thread.c',
     'src/backend/ps5/safety.c', 'src/backend/ps5/native_cpu.c', 'src/backend/ps5/hcpu.c',
     '../common/ps5log/ps5log.c', 'src/fe_beacon.c'] + pdisp_sources + pf_sources
   sources += ['src/backend/ps5/profile_stats.c']
@@ -374,6 +374,9 @@ if not meson.is_cross_build()
   test('ps5-guest-lane', guest_lane_test)
   input_latency_test = executable('input-latency-test', 'tests/input-latency.c', dependencies: [dependency('threads')])
   test('ps5-input-latency', input_latency_test)
+  display_thread_test = executable('display-thread-test', ['tests/display-thread-host.c', 'src/backend/ps5/display_thread.c'],
+    include_directories: include_directories('src/backend/ps5'), dependencies: [dependency('threads')])
+  test('ps5-display-thread', display_thread_test, timeout: 60, is_parallel: false)   # timing test
   render_wait_test = executable('render-wait-test', ['tests/render-wait-host.c', 'src/backend/ps5/render_wait.c'],
     include_directories: include_directories('src/backend/ps5'), dependencies: [wayland_server, dependency('threads')])
   test('ps5-render-wait', render_wait_test, timeout: 60, is_parallel: false) # timing test: needs an otherwise idle core

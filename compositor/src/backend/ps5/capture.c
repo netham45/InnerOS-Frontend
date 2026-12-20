@@ -35,11 +35,8 @@ static int chunk(int fd, const char type[4], const unsigned char *data, size_t s
  be32(footer, crc32(data, size, crc) ^ 0xffffffffu);
  return send_all(fd, header, sizeof(header)) || send_all(fd, data, size) || send_all(fd, footer, sizeof(footer));
 }
-static int capture_ready(int fd, uint32_t mask, void *data) {
-#if defined(PS5WL_PS5) && !defined(SCANOUT_STAGE)
- PS5_SAFETY_MARK_CALLBACK("ps5_capture_ready");
-#endif
- (void)mask; struct ps5_capture *capture = data;
+static int capture_serve(struct ps5_capture *capture) {
+ int fd = capture->fd;
  int client = accept(fd, NULL, NULL); if (client < 0) return 0;
  fcntl(client, F_SETFD, FD_CLOEXEC);
  int flags = fcntl(client, F_GETFL);
@@ -75,8 +72,17 @@ static int capture_ready(int fd, uint32_t mask, void *data) {
  ps5log("scanout PNG capture %ux%u rc=%d errno=%d (system overlays excluded)", capture->width, capture->height, rc, rc ? errno : 0);
  close(client); return 0;
 }
-struct ps5_capture *ps5_capture_create(struct wl_event_loop *loop,
- unsigned width, unsigned height, uint32_t (*pixel)(void *, unsigned, unsigned), void *data) {
+static int capture_ready(int fd, uint32_t mask, void *data) {
+#if defined(PS5WL_PS5) && !defined(SCANOUT_STAGE)
+ PS5_SAFETY_MARK_CALLBACK("ps5_capture_ready");
+#endif
+ (void)fd; (void)mask;
+ return capture_serve(data);
+}
+/* The display thread serves the socket itself (display_thread.h): it owns the scanout this reads. */
+void ps5_capture_serve(struct ps5_capture *capture) { (void)capture_serve(capture); }
+int ps5_capture_fd(const struct ps5_capture *capture) { return capture->fd; }
+struct ps5_capture *ps5_capture_listen(unsigned width, unsigned height, uint32_t (*pixel)(void *, unsigned, unsigned), void *data) {
  if (width > CAPTURE_MAX_WIDTH) return NULL;
  struct ps5_capture *capture = calloc(1, sizeof(*capture)); if (!capture) return NULL;
  capture->fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -90,12 +96,19 @@ struct ps5_capture *ps5_capture_create(struct wl_event_loop *loop,
 #endif
  if (bind(capture->fd, (struct sockaddr *)&address, sizeof(address)) || listen(capture->fd, 2)) { close(capture->fd); free(capture); return NULL; }
  capture->width = width; capture->height = height; capture->pixel = pixel; capture->data = data;
+ ps5log("scanout debug PNG pull listening TCP 9531");
+ return capture;
+}
+struct ps5_capture *ps5_capture_create(struct wl_event_loop *loop,
+ unsigned width, unsigned height, uint32_t (*pixel)(void *, unsigned, unsigned), void *data) {
+ struct ps5_capture *capture = ps5_capture_listen(width, height, pixel, data);
+ if (!capture) return NULL;
  capture->source = wl_event_loop_add_fd(loop, capture->fd, WL_EVENT_READABLE, capture_ready, capture);
  if (!capture->source) { close(capture->fd); free(capture); return NULL; }
- ps5log("scanout debug PNG pull listening TCP 9531");
  return capture;
 }
 void ps5_capture_destroy(struct ps5_capture *capture) {
  if (!capture) return;
- wl_event_source_remove(capture->source); close(capture->fd); free(capture);
+ if (capture->source) wl_event_source_remove(capture->source);
+ close(capture->fd); free(capture);
 }
