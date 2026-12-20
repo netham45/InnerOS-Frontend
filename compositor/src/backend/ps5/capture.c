@@ -11,6 +11,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #define CAPTURE_MAX_WIDTH 3840
 struct ps5_capture {
  int fd;
@@ -18,6 +21,11 @@ struct ps5_capture {
  uint32_t (*pixel)(void *, unsigned, unsigned);
  void *data;
  unsigned width, height;
+ /* Snapshot mode (ps5_capture_listen_snapshot): the serving thread copies the scanout once (`snap`), a thread of its own encodes the copy. */
+ size_t snap_bytes;
+ void (*snap)(void *data, void *dst);
+ uint32_t (*snap_pixel)(const void *snapshot, void *data, unsigned x, unsigned y);
+ atomic_bool busy;
 };
 static int send_all(int fd, const void *data, size_t size) {
  const unsigned char *p = data;
@@ -35,6 +43,41 @@ static int chunk(int fd, const char type[4], const unsigned char *data, size_t s
  be32(footer, crc32(data, size, crc) ^ 0xffffffffu);
  return send_all(fd, header, sizeof(header)) || send_all(fd, data, size) || send_all(fd, footer, sizeof(footer));
 }
+struct capture_job { struct ps5_capture *capture; int client; void *snapshot; };
+static void capture_encode(struct ps5_capture *capture, int client, const void *snapshot) {
+ static const unsigned char signature[] = {137,80,78,71,13,10,26,10};
+ unsigned char ihdr[13] = {0}; be32(ihdr, capture->width); be32(ihdr + 4, capture->height); ihdr[8] = 8; ihdr[9] = 2;
+ int rc = send_all(client, signature, sizeof(signature)) || chunk(client, "IHDR", ihdr, sizeof(ihdr));
+ /* One RGB row + filter fits a single stored DEFLATE block. Without a snapshot the serving thread does not mutate either scanout during this read. */
+ unsigned char row[2 + 5 + 1 + capture->width * 3 + 4]; uint32_t a = 1, b = 0;
+ for (unsigned y = 0; !rc && y < capture->height; ++y) {
+  size_t at = 0;
+  if (y == 0) { row[at++] = 0x78; row[at++] = 0x01; }
+  unsigned bytes = 1 + capture->width * 3;
+  row[at++] = y + 1 == capture->height ? 1 : 0;
+  row[at++] = bytes; row[at++] = bytes >> 8;
+  row[at++] = ~bytes; row[at++] = ~bytes >> 8;
+  size_t start = at; row[at++] = 0;
+  for (unsigned x = 0; x < capture->width; ++x) {
+   uint32_t pixel = snapshot ? capture->snap_pixel(snapshot, capture->data, x, y) : capture->pixel(capture->data, x, y);
+   row[at++] = pixel >> 16; row[at++] = pixel >> 8; row[at++] = pixel;
+  }
+  for (size_t i = start; i < at; ++i) { a = (a + row[i]) % 65521; b = (b + a) % 65521; }
+  if (y + 1 == capture->height) { be32(row + at, (b << 16) | a); at += 4; }
+  rc = chunk(client, "IDAT", row, at);
+ }
+ if (!rc) rc = chunk(client, "IEND", NULL, 0);
+ ps5log("scanout PNG capture %ux%u rc=%d errno=%d (system overlays excluded)", capture->width, capture->height, rc, rc ? errno : 0);
+ close(client);
+}
+static void *capture_thread(void *arg) {
+ struct capture_job *job = arg;
+ capture_encode(job->capture, job->client, job->snapshot);
+ free(job->snapshot);
+ atomic_store(&job->capture->busy, false);
+ free(job);
+ return NULL;
+}
 static int capture_serve(struct ps5_capture *capture) {
  int fd = capture->fd;
  int client = accept(fd, NULL, NULL); if (client < 0) return 0;
@@ -46,31 +89,27 @@ static int capture_serve(struct ps5_capture *capture) {
 #ifdef SO_NOSIGPIPE
  int yes = 1; setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
- static const unsigned char signature[] = {137,80,78,71,13,10,26,10};
- unsigned char ihdr[13] = {0}; be32(ihdr, capture->width); be32(ihdr + 4, capture->height); ihdr[8] = 8; ihdr[9] = 2;
- int rc = send_all(client, signature, sizeof(signature)) || chunk(client, "IHDR", ihdr, sizeof(ihdr));
- /* One RGB row + filter fits a single stored DEFLATE block. The event
-  * loop does not mutate either scanout during this synchronous read. */
- unsigned char row[2 + 5 + 1 + capture->width * 3 + 4]; uint32_t a = 1, b = 0;
- for (unsigned y = 0; !rc && y < capture->height; ++y) {
-  size_t at = 0;
-  if (y == 0) { row[at++] = 0x78; row[at++] = 0x01; }
-  unsigned bytes = 1 + capture->width * 3;
-  row[at++] = y + 1 == capture->height ? 1 : 0;
-  row[at++] = bytes; row[at++] = bytes >> 8;
-  row[at++] = ~bytes; row[at++] = ~bytes >> 8;
-  size_t start = at; row[at++] = 0;
-  for (unsigned x = 0; x < capture->width; ++x) {
-   uint32_t pixel = capture->pixel(capture->data, x, y);
-   row[at++] = pixel >> 16; row[at++] = pixel >> 8; row[at++] = pixel;
-  }
-  for (size_t i = start; i < at; ++i) { a = (a + row[i]) % 65521; b = (b + a) % 65521; }
-  if (y + 1 == capture->height) { be32(row + at, (b << 16) | a); at += 4; }
-  rc = chunk(client, "IDAT", row, at);
+ if (!capture->snap) { capture_encode(capture, client, NULL); return 0; }
+ /* The encode (about a second) must not hold up the thread that serves flips: it copies the scanout once and a thread of its own encodes the copy. One at a time. */
+ bool expected = false;
+ struct capture_job *job = malloc(sizeof(*job));
+ void *snapshot = malloc(capture->snap_bytes);
+ pthread_t thread;
+ if (!job || !snapshot || !atomic_compare_exchange_strong(&capture->busy, &expected, true)) {
+  ps5log("scanout PNG capture refused: %s", job && snapshot ? "another capture is running" : "no memory");
+  free(job); free(snapshot); close(client); return 0;
  }
- if (!rc) rc = chunk(client, "IEND", NULL, 0);
- ps5log("scanout PNG capture %ux%u rc=%d errno=%d (system overlays excluded)", capture->width, capture->height, rc, rc ? errno : 0);
- close(client); return 0;
+ capture->snap(capture->data, snapshot);
+ *job = (struct capture_job){ capture, client, snapshot };
+ pthread_attr_t attr;
+ pthread_attr_init(&attr);
+ pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+ if (pthread_create(&thread, &attr, capture_thread, job)) {
+  atomic_store(&capture->busy, false);
+  free(job); free(snapshot); close(client);
+ }
+ pthread_attr_destroy(&attr);
+ return 0;
 }
 static int capture_ready(int fd, uint32_t mask, void *data) {
 #if defined(PS5WL_PS5) && !defined(SCANOUT_STAGE)
@@ -99,6 +138,14 @@ struct ps5_capture *ps5_capture_listen(unsigned width, unsigned height, uint32_t
  ps5log("scanout debug PNG pull listening TCP 9531");
  return capture;
 }
+/* Snapshot mode: `snap` copies the scanout (snap_bytes) on the serving thread, `snap_pixel` reads the copy on the thread that encodes it. */
+struct ps5_capture *ps5_capture_listen_snapshot(unsigned width, unsigned height, size_t snap_bytes, void (*snap)(void *, void *),
+ uint32_t (*snap_pixel)(const void *, void *, unsigned, unsigned), void *data) {
+ struct ps5_capture *capture = ps5_capture_listen(width, height, NULL, data);
+ if (!capture) return NULL;
+ capture->snap_bytes = snap_bytes; capture->snap = snap; capture->snap_pixel = snap_pixel;
+ return capture;
+}
 struct ps5_capture *ps5_capture_create(struct wl_event_loop *loop,
  unsigned width, unsigned height, uint32_t (*pixel)(void *, unsigned, unsigned), void *data) {
  struct ps5_capture *capture = ps5_capture_listen(width, height, pixel, data);
@@ -110,5 +157,8 @@ struct ps5_capture *ps5_capture_create(struct wl_event_loop *loop,
 void ps5_capture_destroy(struct ps5_capture *capture) {
  if (!capture) return;
  if (capture->source) wl_event_source_remove(capture->source);
- close(capture->fd); free(capture);
+ close(capture->fd);
+ for (unsigned i = 0; i < 300 && atomic_load(&capture->busy); i++) { struct timespec t = { .tv_nsec = 10000000 }; nanosleep(&t, NULL); }   /* an encode still running owns it */
+ if (atomic_load(&capture->busy)) return;     /* never free under it */
+ free(capture);
 }

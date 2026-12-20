@@ -147,6 +147,9 @@ void ps5_input_destroy(struct ps5_input *);
  * profile and re-discover devices now, off the normal 5 s cadence. hard: also reopen the keyboard and mouse. Any thread. */
 void ps5_input_revalidate(struct ps5_input *, const char *reason, bool hard);
 struct ps5_capture;
+/* Snapshot variant: the serving thread copies the scanout (snap_bytes) once; a thread of its own encodes the copy (the PNG takes about a second). */
+struct ps5_capture *ps5_capture_listen_snapshot(unsigned, unsigned, size_t, void (*)(void *, void *),
+ uint32_t (*)(const void *, void *, unsigned, unsigned), void *);
 struct ps5_capture *ps5_capture_create(struct wl_event_loop *, unsigned, unsigned,
  uint32_t (*)(void *, unsigned, unsigned), void *);
 void ps5_capture_destroy(struct ps5_capture *);

@@ -1152,9 +1152,17 @@ static void backend_destroy(struct wlr_backend *base) {
  free(b);
 }
 static const struct wlr_backend_impl backend_impl = { .start = backend_start, .destroy = backend_destroy };
-static uint32_t scanout_pixel(void *data, unsigned x, unsigned y) {
+/* The debug capture: the display thread copies the displayed scanout once (a 64-bit read loop over the WC memory: far cheaper than a pixel at a time), and a
+ * thread of its own encodes the copy, so the PNG's second of work never holds up a flip. */
+static void scanout_snapshot(void *data, void *dst) {
  struct ps5_backend *b = data;
- const uint32_t *pixels = b->buffers[ps5_display_displayed(b->disp)].data;
+ const volatile uint64_t *src = (const volatile uint64_t *)b->buffers[ps5_display_displayed(b->disp)].data;
+ uint64_t *out = dst;
+ for (size_t i = 0; i < b->mode.buffer_bytes / 8; i++) out[i] = src[i];
+}
+static uint32_t scanout_snapshot_pixel(const void *snapshot, void *data, unsigned x, unsigned y) {
+ struct ps5_backend *b = data;
+ const uint32_t *pixels = snapshot;
  return ps5_videoout_swap_red_blue(
   pixels[(y / 128) * (128 * b->mode.width) + (b->xoff[x] ^ b->yoff[y % 128])]);
 }
@@ -1279,7 +1287,7 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
 #if !PS5WL_VIDEOOUT_ONLY
  b->input = ps5_input_create(&b->base, display);
  if (!b->input) goto fail;
- b->capture = ps5_capture_listen(mode.width, mode.height, scanout_pixel, b);
+ b->capture = ps5_capture_listen_snapshot(mode.width, mode.height, mode.buffer_bytes & ~(size_t)7, scanout_snapshot, scanout_snapshot_pixel, b);
  if (b->capture && !ps5_display_add_fd(b->disp, ps5_capture_fd(b->capture), capture_ready_d, b->capture)) {
   ps5_capture_destroy(b->capture); b->capture = NULL;
  }

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import zlib
 
-process = subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE)
+process = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE)     # capture-test [snapshot]
 try:
     assert process.stdout.readline() == b"READY\n"
     with socket.create_connection(("127.0.0.1", 9531), timeout=5) as client:
@@ -35,7 +35,7 @@ try:
     expected = b"".join(b"\0" + bytes(v for x in range(17) for v in (x * 11, y * 23, x ^ y)) for y in range(9))
     assert pixels == expected, "RGB pixel order/filter/row data mismatch"
     assert process.wait(timeout=5) == 0
-    print(f"PASS capture PNG: 17x9 RGB, {len(png)} bytes, all chunk CRCs, DEFLATE/Adler32 and 153 pixels")
+    print(f"PASS capture PNG ({'snapshot, encoded off the serving thread' if 'snapshot' in sys.argv[2:] else 'live'}): 17x9 RGB, {len(png)} bytes, all chunk CRCs, DEFLATE/Adler32 and 153 pixels")
 finally:
     if process.poll() is None:
         process.kill()
