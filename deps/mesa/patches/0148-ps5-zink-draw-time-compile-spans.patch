@@ -1,0 +1,152 @@
+From: ps5wl contributors
+Subject: [PATCH] zink/ps5: trace the draw-time compiles (Vulkan pipelines and shaders, program replacement, pipeline creation)
+
+The 0.4-0.8 s draws left in the console log once vrend no longer compiles on the submit path (pf285: slow-submit draws=.. max_draw_ms=342-552 with
+shaders=0 links=0) are inside Zink. These spans name what the drawing thread does there, in the submit-trace lines the gpud already writes
+(layer=native): vkCreateGfxPipeline / OutputLib / InputLib / Library / Link and vkCreateShader (the Vulkan calls that compile), zink_gfx_replace (a
+separable or incompatible program replaced by a full one on the draw; arg = the optimal shader key, 0x80000000 set when the program could not be
+used as it was, 0x40000000 for a non-separable one), zink_gfx_new_prog (a program made on the draw; arg 1 = separable) and zink_gfx_pipeline_new
+(arg 1 = shader-object program, 2 = graphics pipeline libraries, 3 = a whole pipeline).  Only the threads that have a trace sink record anything.
+
+diff -r a/src/gallium/drivers/zink/zink_compiler.c b/src/gallium/drivers/zink/zink_compiler.c
+--- a/src/gallium/drivers/zink/zink_compiler.c	2026-12-20 06:38:31.358219343 -0700
++++ b/src/gallium/drivers/zink/zink_compiler.c	2026-12-20 06:38:56.278116536 -0700
+@@ -3581,9 +3581,9 @@
+    VkResult ret;
+    struct zink_shader_object obj = {0};
+    if (!can_shobj || !screen->info.have_EXT_shader_object)
+-      ret = VKSCR(CreateShaderModule)(screen->dev, &smci, NULL, &obj.mod);
++      ret = ZINK_SPAN(vkCreateShader, VKSCR(CreateShaderModule)(screen->dev, &smci, NULL, &obj.mod));
+    else
+-      ret = VKSCR(CreateShadersEXT)(screen->dev, 1, &sci, NULL, &obj.obj);
++      ret = ZINK_SPAN(vkCreateShader, VKSCR(CreateShadersEXT)(screen->dev, 1, &sci, NULL, &obj.obj));
+    ASSERTED bool success = zink_screen_handle_vkresult(screen, ret);
+    assert(success);
+    return obj;
+diff -r a/src/gallium/drivers/zink/zink_pipeline.c b/src/gallium/drivers/zink/zink_pipeline.c
+--- a/src/gallium/drivers/zink/zink_pipeline.c	2026-12-20 06:38:31.358219343 -0700
++++ b/src/gallium/drivers/zink/zink_pipeline.c	2026-12-20 06:38:50.514117254 -0700
+@@ -418,7 +418,7 @@
+    u_rwlock_wrlock(&prog->base.pipeline_cache_lock);
+    VkResult result;
+    VRAM_ALLOC_LOOP(result,
+-      VKSCR(CreateGraphicsPipelines)(screen->dev, prog->base.pipeline_cache, 1, &pci, NULL, &pipeline),
++      ZINK_SPAN(vkCreateGfxPipeline, VKSCR(CreateGraphicsPipelines)(screen->dev, prog->base.pipeline_cache, 1, &pci, NULL, &pipeline)),
+       u_rwlock_wrunlock(&prog->base.pipeline_cache_lock);
+       if (result != VK_SUCCESS) {
+          mesa_loge("ZINK: vkCreateGraphicsPipelines failed (%s)", vk_Result_to_str(result));
+@@ -624,7 +624,7 @@
+    VkPipeline pipeline;
+    VkResult result;
+    VRAM_ALLOC_LOOP(result,
+-      VKSCR(CreateGraphicsPipelines)(screen->dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipeline),
++      ZINK_SPAN(vkCreateGfxOutputLib, VKSCR(CreateGraphicsPipelines)(screen->dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipeline)),
+       if (result != VK_SUCCESS) {
+          mesa_loge("ZINK: vkCreateGraphicsPipelines failed (%s)", vk_Result_to_str(result));
+          return VK_NULL_HANDLE;
+@@ -705,7 +705,7 @@
+    VkPipeline pipeline;
+    VkResult result;
+    VRAM_ALLOC_LOOP(result,
+-      VKSCR(CreateGraphicsPipelines)(screen->dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipeline),
++      ZINK_SPAN(vkCreateGfxInputLib, VKSCR(CreateGraphicsPipelines)(screen->dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipeline)),
+       if (result != VK_SUCCESS) {
+          mesa_loge("ZINK: vkCreateGraphicsPipelines failed (%s)", vk_Result_to_str(result));
+          return VK_NULL_HANDLE;
+@@ -874,7 +874,7 @@
+    VkPipeline pipeline;
+    VkResult result;
+    VRAM_ALLOC_LOOP(result,
+-      VKSCR(CreateGraphicsPipelines)(screen->dev, pipeline_cache, 1, &pci, NULL, &pipeline),
++      ZINK_SPAN(vkCreateGfxLibrary, VKSCR(CreateGraphicsPipelines)(screen->dev, pipeline_cache, 1, &pci, NULL, &pipeline)),
+       if (result != VK_SUCCESS) {
+          mesa_loge("ZINK: vkCreateGraphicsPipelines failed");
+          return VK_NULL_HANDLE;
+@@ -941,7 +941,7 @@
+    u_rwlock_wrlock(&prog->base.pipeline_cache_lock);
+    VkResult result;
+    VRAM_ALLOC_LOOP(result,
+-      VKSCR(CreateGraphicsPipelines)(screen->dev, prog->base.pipeline_cache, 1, &pci, NULL, &pipeline),
++      ZINK_SPAN(vkCreateGfxLink, VKSCR(CreateGraphicsPipelines)(screen->dev, prog->base.pipeline_cache, 1, &pci, NULL, &pipeline)),
+       u_rwlock_wrunlock(&prog->base.pipeline_cache_lock);
+       if (result != VK_SUCCESS && result != VK_PIPELINE_COMPILE_REQUIRED) {
+          mesa_loge("ZINK: vkCreateGraphicsPipelines failed");
+diff -r a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+--- a/src/gallium/drivers/zink/zink_program.c	2026-12-20 06:38:07.183889018 -0700
++++ b/src/gallium/drivers/zink/zink_program.c	2026-12-20 06:39:07.791448438 -0700
+@@ -787,12 +787,16 @@
+             if (util_queue_fence_is_signalled(&prog->base.cache_fence) &&
+                 /* but only if needed for ZINK_DEBUG=noopt */
+                 (!(zink_debug & ZINK_DEBUG_NOOPT) || !ZINK_SHADER_KEY_OPTIMAL_IS_DEFAULT(ctx->gfx_pipeline_state.optimal_key) || must_replace)) {
++               const uint64_t zs_start = ZINK_SPAN_START();
+                prog = replace_separable_prog(ctx, entry, prog);
++               ZINK_SPAN_END(zink_gfx_replace, ctx->gfx_pipeline_state.optimal_key | (must_replace ? 0x80000000u : 0), zs_start);
+             }
+          } else if (must_replace) {
+             /* this is a non-separable, incompatible prog which needs replacement */
++            const uint64_t zs_start = ZINK_SPAN_START();
+             struct zink_gfx_program *real = zink_create_gfx_program(ctx, ctx->gfx_stages, ctx->gfx_pipeline_state.dyn_state2.vertices_per_patch, ctx->gfx_hash, false);
+             generate_gfx_program_modules_optimal(ctx, screen, real, &ctx->gfx_pipeline_state);
++            ZINK_SPAN_END(zink_gfx_replace, ctx->gfx_pipeline_state.optimal_key | 0x40000000u, zs_start);
+             entry->data = real;
+             entry->key = real->shaders;
+             real->base.removed = false;
+@@ -804,6 +808,7 @@
+          update_gfx_program_optimal(ctx, prog);
+       } else {
+          ctx->dirty_gfx_stages |= ctx->shader_stages;
++         const uint64_t zs_start = ZINK_SPAN_START();
+          prog = create_gfx_program_separable(ctx, ctx->gfx_stages, ctx->gfx_pipeline_state.dyn_state2.vertices_per_patch, false);
+          prog->base.removed = false;
+          _mesa_hash_table_insert_pre_hashed(ht, hash, prog->shaders, prog);
+@@ -812,6 +817,7 @@
+             perf_debug(ctx, "zink[gfx_compile]: new program created (probably legacy GL features in use)\n");
+             generate_gfx_program_modules_optimal(ctx, screen, prog, &ctx->gfx_pipeline_state);
+          }
++         ZINK_SPAN_END(zink_gfx_new_prog, prog->is_separable ? 1 : 0, zs_start);
+       }
+       simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
+       if (prog && prog != ctx->curr_program)
+@@ -834,7 +840,9 @@
+          const uint32_t hash = ctx->gfx_hash;
+          simple_mtx_lock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
+          struct hash_entry *entry = _mesa_hash_table_search_pre_hashed(ht, hash, ctx->gfx_stages);
++         const uint64_t zs_start = ZINK_SPAN_START();
+          ctx->curr_program = replace_separable_prog(ctx, entry, prog);
++         ZINK_SPAN_END(zink_gfx_replace, ctx->gfx_pipeline_state.optimal_key | (must_replace ? 0x80000000u : 0), zs_start);
+          simple_mtx_unlock(&ctx->program_lock[zink_program_cache_stages(ctx->shader_stages)]);
+       }
+       update_gfx_program_optimal(ctx, ctx->curr_program);
+diff -r a/src/gallium/drivers/zink/zink_program_state.hpp b/src/gallium/drivers/zink/zink_program_state.hpp
+--- a/src/gallium/drivers/zink/zink_program_state.hpp	2026-12-20 06:38:07.183889018 -0700
++++ b/src/gallium/drivers/zink/zink_program_state.hpp	2026-12-20 06:39:22.174039169 -0700
+@@ -219,6 +219,7 @@
+       bool can_gpl = IS_MESH ? zink_can_use_pipeline_libs_mesh(ctx) : zink_can_use_pipeline_libs(ctx);
+       /* always wait on async precompile/cache fence */
+       ZINK_SPAN_VOID(zink_program_wait, util_queue_fence_wait(&prog->base.cache_fence));
++      const uint64_t zs_start = ZINK_SPAN_START();
+       struct zink_gfx_pipeline_cache_entry *pc_entry = CALLOC_STRUCT(zink_gfx_pipeline_cache_entry);
+       if (!pc_entry)
+          return VK_NULL_HANDLE;
+@@ -283,6 +284,7 @@
+             /* trigger async optimized pipeline compile if this was an unoptimized pipeline */
+             zink_gfx_program_compile_queue(ctx, pc_entry);
+       }
++      ZINK_SPAN_END(zink_gfx_pipeline_new, (prog->base.uses_shobj && !prog->is_separable) ? 1 : (HAVE_LIB && can_gpl) ? 2 : 3, zs_start);
+       if (pc_entry->pipeline == VK_NULL_HANDLE)
+          return VK_NULL_HANDLE;
+ 
+diff -r a/src/gallium/drivers/zink/zink_screen.h b/src/gallium/drivers/zink/zink_screen.h
+--- a/src/gallium/drivers/zink/zink_screen.h	2026-12-20 06:38:31.358219343 -0700
++++ b/src/gallium/drivers/zink/zink_screen.h	2026-12-20 06:39:27.366038524 -0700
+@@ -39,6 +39,10 @@
+    ZSP_zink_submit_thread_wait, ZSP_zink_cross_context_wait, ZSP_zink_read_map,
+    ZSP_zink_write_map, ZSP_zink_staging_copy, ZSP_zink_buffer_subdata,
+    ZSP_zink_image_subdata,
++   /* the draw-time compiles (patch 0148): Vulkan pipelines and shaders made by the thread that draws, and the program replacement / creation / pipeline lookup around them */
++   ZSP_vkCreateGfxPipeline, ZSP_vkCreateGfxOutputLib, ZSP_vkCreateGfxInputLib,
++   ZSP_vkCreateGfxLibrary, ZSP_vkCreateGfxLink, ZSP_vkCreateShader,
++   ZSP_zink_gfx_replace, ZSP_zink_gfx_new_prog, ZSP_zink_gfx_pipeline_new,
+ };
+ 
+ #ifdef __PROSPERO__
