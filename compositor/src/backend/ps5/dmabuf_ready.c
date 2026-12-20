@@ -178,6 +178,10 @@ int ps5_dmabuf_ready_arm(int fd, void **token, int *event_fd) {
 	*token = NULL;
 	*event_fd = -1;
 	if (!r) return -ENODEV;
+	if (r->ops.try_ready) {
+		const int quick = r->ops.try_ready(fd);
+		if (quick == 0 || (quick < 0 && quick != -EAGAIN)) return quick;     /* ready at once, or refused: no relay round trip */
+	}
 	struct job *j = calloc(1, sizeof(*j));
 	if (!j) return -ENOMEM;
 	int pair[2];

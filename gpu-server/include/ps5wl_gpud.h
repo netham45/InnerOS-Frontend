@@ -145,6 +145,9 @@ int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms);
 struct ps5wl_gpud_idle_watch;
 int ps5wl_gpud_resource_ready_v1(int fd, struct ps5wl_gpud_idle_watch **watch, int *event_fd);
 void ps5wl_gpud_resource_ready_cancel_v1(struct ps5wl_gpud_idle_watch *watch);
+/* The same check without blocking: 0 ready (also an unrelated FD), 1 a producer is still pending (use ps5wl_gpud_resource_ready_v1 for a watch),
+ * -EAGAIN gpud's idle lock is held right now (ask again through the blocking call), other negative errno: refused. */
+int ps5wl_gpud_resource_ready_try_v1(int fd);
 #ifdef __cplusplus
 }
 #endif

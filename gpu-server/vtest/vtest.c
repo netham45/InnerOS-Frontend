@@ -8530,6 +8530,17 @@ int ps5wl_gpud_resource_ready_v1(int fd, struct ps5wl_gpud_idle_watch **watch, i
     return 1;
 }
 
+/* The non-blocking half of ps5wl_gpud_resource_ready_v1 (see ps5wl_gpud.h): the same answer without waiting for idle_lock, a malloc or a socketpair. */
+int ps5wl_gpud_resource_ready_try_v1(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st)) return -EBADF;
+    if (pthread_mutex_trylock(&idle_lock)) return -EAGAIN;
+    const int pending = idle_snapshot(st.st_dev, st.st_ino, NULL);
+    pthread_mutex_unlock(&idle_lock);
+    return pending < 0 ? pending : pending > 0 ? 1 : 0;
+}
+
 void ps5wl_gpud_resource_ready_cancel_v1(struct ps5wl_gpud_idle_watch *w)
 {
     pthread_mutex_lock(&idle_lock);

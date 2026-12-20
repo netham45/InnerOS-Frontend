@@ -18,6 +18,9 @@ struct ps5_dmabuf_ready_ops {
 	/* ps5wl_gpud_resource_ready_v1 / ps5wl_gpud_resource_ready_cancel_v1; called on the relay thread */
 	int (*arm)(int fd, void **watch, int *event_fd);
 	void (*cancel)(void *watch);
+	/* ps5wl_gpud_resource_ready_try_v1, called inline on the wlroots thread (optional): 0 ready -> answered at once, no thread involved; another negative errno
+	 * except -EAGAIN: refused at once; 1 (a producer is pending) or -EAGAIN (gpud's lock is busy): the relay answers, so this thread never waits for it. */
+	int (*try_ready)(int fd);
 };
 
 struct ps5_dmabuf_ready *ps5_dmabuf_ready_create(const struct ps5_dmabuf_ready_ops *ops);

@@ -2571,6 +2571,9 @@ static int gpud_ready_arm(int fd, void **watch, int *event_fd) {
 	*watch = w;
 	return result;
 }
+static int gpud_ready_try(int fd) {
+	return ps5wl_gpud_resource_ready_try_v1(fd);
+}
 static void gpud_ready_cancel(void *watch) {
 	ps5wl_gpud_resource_ready_cancel_v1(watch);
 }
@@ -3251,7 +3254,7 @@ static int compositor_main(int argc, char *argv[]) {
 	if (wlr_renderer_get_drm_fd(server.renderer) < 0 && !getenv("PS5WL_NO_LINUX_DMABUF")) {
 #ifdef PS5WL_PS5
 		{
-			const struct ps5_dmabuf_ready_ops relay_ops = { .arm = gpud_ready_arm, .cancel = gpud_ready_cancel };
+			const struct ps5_dmabuf_ready_ops relay_ops = { .arm = gpud_ready_arm, .cancel = gpud_ready_cancel, .try_ready = gpud_ready_try };
 			dmabuf_relay = ps5_dmabuf_ready_create(&relay_ops);
 			if (dmabuf_relay) ps5_dmabuf_ready_set_default(dmabuf_relay);
 			else wlr_log(WLR_ERROR, "dmabuf ready relay unavailable: dmabuf commits are not parked");
