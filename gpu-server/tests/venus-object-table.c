@@ -393,8 +393,112 @@ static void bench(const char *label, uint64_t base, uint64_t stride, bool old)
     free(objects);
 }
 
+
+/* The decoder's lookup cache (vkr_object_cache): a hit is what the table would answer, and a removal of a cacheable object is never answered from the cache afterwards. */
+static void test_cache(void)
+{
+    struct vkr_object_table t;
+    struct vkr_object_cache *c = calloc(1, sizeof(*c));
+    struct vkr_object view, sampler, other, set;
+    struct vkr_object_ref ref;
+    assert(c && vkr_object_table_init(&t));
+    init_object(&view, 100);
+    view.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+    init_object(&sampler, 101);
+    sampler.type = VK_OBJECT_TYPE_SAMPLER;
+    init_object(&other, 100);
+    other.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+    other.handle.u64 = 0x1234;
+    init_object(&set, 102);
+    set.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
+    assert(vkr_object_table_insert(&t, 100, &view) && vkr_object_table_insert(&t, 101, &sampler) && vkr_object_table_insert(&t, 102, &set));
+    assert(!vkr_object_cache_find(c, &t, 0, &ref) && !vkr_object_cache_find(c, &t, 7, &ref));      /* zero and absent: misses, nothing cached */
+    for (unsigned i = 0; i < 3; i++) {                                                         /* the second and third are hits */
+        assert(vkr_object_cache_find(c, &t, 100, &ref) && ref.obj == &view && ref.type == VK_OBJECT_TYPE_IMAGE_VIEW && ref.native_handle == view.handle.u64);
+        assert(vkr_object_cache_find(c, &t, 101, &ref) && ref.obj == &sampler);
+    }
+    /* a descriptor set is never cached: its removal bumps nothing, and it is not answered afterwards */
+    assert(vkr_object_cache_find(c, &t, 102, &ref) && ref.obj == &set);
+    const uint64_t gen = t.erase_gen;
+    vkr_object_table_remove_published(&t, &set);
+    assert(t.erase_gen == gen && !vkr_object_cache_find(c, &t, 102, &ref));
+    /* a cacheable object that goes is not answered from the cache; the ID taken by another object answers that one */
+    assert(vkr_object_table_remove(&t, 100, &view) && t.erase_gen == gen + 1);
+    assert(!vkr_object_cache_find(c, &t, 100, &ref));
+    assert(vkr_object_table_insert(&t, 100, &other));
+    assert(vkr_object_cache_find(c, &t, 100, &ref) && ref.obj == &other && ref.native_handle == 0x1234);
+    assert(vkr_object_cache_find(c, &t, 101, &ref) && ref.obj == &sampler);                  /* the flush only dropped the entries: the others are found again */
+    /* two IDs that share a cache slot replace each other, and both stay right */
+    struct vkr_object many[2000];
+    for (unsigned i = 0; i < 2000; i++) {
+        init_object(&many[i], 1000 + i);
+        many[i].type = i & 1 ? VK_OBJECT_TYPE_BUFFER : VK_OBJECT_TYPE_IMAGE_VIEW;
+        assert(vkr_object_table_insert(&t, many[i].id, &many[i]));
+    }
+    for (unsigned round = 0; round < 3; round++)
+        for (unsigned i = 0; i < 2000; i++)
+            assert(vkr_object_cache_find(c, &t, many[i].id, &ref) && ref.obj == &many[i] && ref.type == many[i].type);
+    for (unsigned i = 0; i < 2000; i += 3)
+        assert(vkr_object_table_remove(&t, many[i].id, &many[i]));
+    for (unsigned i = 0; i < 2000; i++)
+        assert(vkr_object_cache_find(c, &t, many[i].id, &ref) == (i % 3 != 0));
+    for (unsigned i = 0; i < 2000; i++)
+        if (i % 3)
+            assert(vkr_object_table_remove(&t, many[i].id, &many[i]));
+    vkr_object_table_remove(&t, 100, &other);
+    vkr_object_table_remove(&t, 101, &sampler);
+    vkr_object_table_fini(&t, NULL);
+    free(c);
+}
+
+/* Lookups of objects a frame ago, the way a descriptor write meets them: the main ring streams megabytes of commands between two uses, so the table's lines are cold. */
+static void bench_cold(void)
+{
+    enum { LIVE = 3000, ROUNDS = 3000, PER = 400, FLUSH = 3u << 20 };
+    struct vkr_object_table t;
+    struct vkr_object_cache *c = calloc(1, sizeof(*c));
+    struct vkr_object *objects = calloc(LIVE, sizeof(*objects));
+    volatile uint8_t *noise = malloc(FLUSH);
+    struct vkr_object_ref ref;
+    assert(c && objects && noise && vkr_object_table_init(&t));
+    for (unsigned i = 0; i < LIVE; i++) {
+        init_object(&objects[i], 5000 + i * 3);
+        objects[i].type = VK_OBJECT_TYPE_IMAGE_VIEW;
+        assert(vkr_object_table_insert(&t, objects[i].id, &objects[i]));
+    }
+    for (unsigned cached = 0; cached < 2; cached++) {
+        uint32_t random = 0x2468ace1;
+        uint64_t total = 0, sum = 0;
+        for (unsigned r = 0; r < ROUNDS; r++) {
+            for (size_t i = 0; i < FLUSH; i += 64)
+                noise[i] = (uint8_t)(noise[i] + r);
+            const uint64_t start = now();
+            for (unsigned i = 0; i < PER; i++) {
+                const uint64_t id = objects[((uint64_t)random_next(&random) * (LIVE / 8)) >> 32].id;   /* a hot set of a few hundred, as a frame's views */
+                if (cached)
+                    assert(vkr_object_cache_find(c, &t, id, &ref));
+                else
+                    assert(vkr_object_table_find(&t, id, &ref));
+                sum += (uintptr_t)ref.obj;
+            }
+            total += now() - start;
+        }
+        printf("cold lookups: %-6s %.1f ns each (sum=%" PRIuPTR ")\n", cached ? "cached" : "table", (double)total / ((double)ROUNDS * PER), (uintptr_t)sum);
+    }
+    for (unsigned i = 0; i < LIVE; i++)
+        assert(vkr_object_table_remove(&t, objects[i].id, &objects[i]));
+    vkr_object_table_fini(&t, NULL);
+    free(c);
+    free(objects);
+    free((void *)noise);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--bench-cold")) {
+        bench_cold();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bench")) {
         for (unsigned old = 0; old < 2; old++) {
             bench("sequential", 1, 1, old);
@@ -407,6 +511,7 @@ int main(int argc, char **argv)
     test_churn();
     test_sliding_window();
     test_concurrency();
-    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window and concurrency passed");
+    test_cache();
+    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window, concurrency and the lookup cache passed");
     return 0;
 }

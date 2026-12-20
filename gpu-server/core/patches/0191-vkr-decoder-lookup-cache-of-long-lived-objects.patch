@@ -1,0 +1,148 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: the ring decoder keeps the objects its commands name again and again in a cache of its own
+
+pf244 SotTR, heavy scene (Venus main ring ctx 23, collector log 1455-1490 s): ring thread CPU 90-92%, batch wall 72-73%, near_full 711-722, the render thread waiting 2.1-2.9 s of
+15 and the GPU 33% busy, 30-33 fps.  vkUpdateDescriptorSets is 55-57% of the ring's time at 1.7-1.8 us a command (the native call 0.48 us), vkAllocateDescriptorSets 30%.  The PC sampler puts
+38% of vkUpdateDescriptorSets' samples (61% of the ones that are not a wait) in vkr_object_table_find, on the directory load, the leaf header (base check) and the slot: three dependent cold
+cache lines per object, for the set, buffers, views and samplers every write names, a few thousand objects a frame.
+
+A decoder that holds the objects lock (the ring's, around the decode of a descriptor write or a command buffer command) now resolves through vkr_object_cache: 2048 entries of
+(id, obj, native handle, type), one line each, direct mapped.  Only long-lived types are kept (buffer, buffer view, image, image view, sampler, pipeline layout; never descriptor sets,
+command buffers or pools, pipelines).  The table counts removals of those types in erase_gen under object_mutex; the cache is dropped when its generation differs, and a decoder uses it
+only while it holds object_mutex (which every removal holds), so a hit is what the table would answer.  Stream workers and pipeline job decoders (unlocked_objects) use the table as before.
+Host model (tests/venus-object-table.c --bench-cold, 96 MiB of noise between 400-lookup rounds so every line is cold, the cache's too): 61 -> 42 ns a lookup; hot, 7 ns.
+---
+diff -r pa/src/venus/vkr_cs.h pb/src/venus/vkr_cs.h
+--- a/src/venus/vkr_cs.h	2026-12-20 08:46:11.601139028 -0700
++++ b/src/venus/vkr_cs.h	2026-12-20 08:46:11.601139028 -0700
+@@ -92,6 +92,9 @@
+    atomic_bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+ 
++   /* Resolved references of the objects the ring's commands name again and again (vkr_object_cache); used only while objects_locked and not unlocked_objects. */
++   struct vkr_object_cache lookup_cache;
++
+    /* Support vkExecuteCommandStreamsMESA for command buffer recording and indirect
+     * submission. Only a single level nested decoder state is needed. Base level is
+     * always from context or ring submit buffer, and no resource tracking is needed.
+@@ -374,7 +377,11 @@
+     * a concurrent destroy from freeing what it just resolved.
+     */
+    struct vkr_object_ref ref;
+-   bool found = vkr_object_table_find(dec->object_table, id, &ref);
++   bool found;
++   if (likely(dec->objects_locked && !dec->unlocked_objects))
++      found = vkr_object_cache_find((struct vkr_object_cache *)&dec->lookup_cache, dec->object_table, id, &ref);
++   else
++      found = vkr_object_table_find(dec->object_table, id, &ref);
+    if (unlikely(!found && type == VK_OBJECT_TYPE_PIPELINE && dec->pjobs_pending &&
+                 atomic_load_explicit(dec->pjobs_pending, memory_order_acquire)) &&
+        vkr_pjobs_touch(dec, id))
+diff -r pa/src/venus/vkr_object_table.h pb/src/venus/vkr_object_table.h
+--- a/src/venus/vkr_object_table.h	2026-12-20 08:46:11.601139028 -0700
++++ b/src/venus/vkr_object_table.h	2026-12-20 08:46:11.601139028 -0700
+@@ -56,6 +56,8 @@
+    atomic_size_t ovf_count;
+    size_t leaves;
+    size_t count;
++   /* Bumped by every removal of an object of a cacheable type (vkr_object_cacheable), under the caller's object_mutex. */
++   uint64_t erase_gen;
+ };
+ 
+ struct vkr_object_ref {
+@@ -343,6 +345,32 @@
+    return ok;
+ }
+ 
++/* Object types a decoder may keep a resolved reference to (vkr_object_cache): the long-lived objects descriptor writes and binds name over and over.  Descriptor sets, command
++ * buffers and pools, and pipelines (a pending job may make one) are never cached: they come and go every frame or have rules of their own in vkr_cs_decoder_lookup. */
++static inline bool
++vkr_object_cacheable(VkObjectType type)
++{
++   switch (type) {
++   case VK_OBJECT_TYPE_BUFFER:
++   case VK_OBJECT_TYPE_BUFFER_VIEW:
++   case VK_OBJECT_TYPE_IMAGE:
++   case VK_OBJECT_TYPE_IMAGE_VIEW:
++   case VK_OBJECT_TYPE_SAMPLER:
++   case VK_OBJECT_TYPE_PIPELINE_LAYOUT:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* A cacheable object leaves the table: every cache is stale.  Callers hold the context's object_mutex. */
++static inline void
++vkr_object_table_note_erase(struct vkr_object_table *table, const struct vkr_object *obj)
++{
++   if (vkr_object_cacheable(obj->type))
++      __atomic_store_n(&table->erase_gen, table->erase_gen + 1, __ATOMIC_RELAXED);
++}
++
+ /* Callers hold the context's object_mutex. Fails, changing nothing, unless
+  * the table holds this very object under this ID. */
+ static inline bool
+@@ -362,6 +390,7 @@
+          vkr_object_slot_write(slot, 0, NULL, 0, 0);
+          leaf->live--;
+          table->count--;
++         vkr_object_table_note_erase(table, obj);
+          return true;
+       }
+       /* An ID placed in the overflow stays there even if its block's leaf
+@@ -379,6 +408,7 @@
+    table->count--;
+    atomic_store_explicit(&table->ovf_count, h->count, memory_order_release);
+    mtx_unlock(&table->ovf_lock);
++   vkr_object_table_note_erase(table, obj);
+    return true;
+ }
+ 
+@@ -392,4 +422,46 @@
+    (void)removed;
+ }
+ 
++/* A decoder's private cache of resolved references (the main ring's): a table lookup of an object that has not been named for a while touches three cold cache lines (directory
++ * entry, leaf header, slot), and a frame's descriptor writes name a few thousand views, samplers and buffers over and over.  Entries are valid while `gen` equals the table's
++ * erase_gen: every removal of a cacheable object bumps it, and the caller holds the context's object_mutex (which removals also hold) for as long as it uses the cache, so a
++ * hit is what the table would answer.  A decoder that does not hold the lock (a stream worker's) must not use it. */
++#define VKR_OBJECT_CACHE_SLOTS 2048u
++struct vkr_object_cache {
++   uint64_t gen;
++   struct {
++      uint64_t id;
++      struct vkr_object *obj;
++      uint64_t native_handle;
++      uint32_t type;
++      uint32_t pad;
++   } e[VKR_OBJECT_CACHE_SLOTS];
++};
++
++static inline bool
++vkr_object_cache_find(struct vkr_object_cache *c, const struct vkr_object_table *table, uint64_t id, struct vkr_object_ref *ref)
++{
++   const uint64_t gen = __atomic_load_n(&table->erase_gen, __ATOMIC_RELAXED);
++   if (unlikely(c->gen != gen)) {
++      memset(c->e, 0, sizeof(c->e));
++      c->gen = gen;
++   }
++   __typeof__(c->e[0]) *e = &c->e[(id * UINT64_C(0x9e3779b97f4a7c15)) >> 53];
++   if (e->id == id && id) {
++      ref->obj = e->obj;
++      ref->native_handle = e->native_handle;
++      ref->type = (VkObjectType)e->type;
++      return true;
++   }
++   if (!vkr_object_table_find(table, id, ref))
++      return false;
++   if (vkr_object_cacheable(ref->type)) {
++      e->id = id;
++      e->obj = ref->obj;
++      e->native_handle = ref->native_handle;
++      e->type = (uint32_t)ref->type;
++   }
++   return true;
++}
++
+ #endif /* VKR_OBJECT_TABLE_H */
