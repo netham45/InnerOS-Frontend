@@ -3164,6 +3164,7 @@ static _Thread_local uint64_t virgl_hold_long_ns;       /* a hold of at least VI
 #define VIRGL_HOLD_LONG_NS 5000000ull
 static atomic_uint virgl_hold_long_count;
 static atomic_uint_fast64_t virgl_hold_long_max_ns;
+static atomic_uint virgl_decodes_outside, virgl_decodes_inside;   /* streams decoded without / under the lock (virgl_submit_cmd_unlocked_compile: a claim the lock must keep is virgl_claim_shared's !widen) */
 #if PS5WL_GPUD_PHASE_HIST
 /* Ends the hold segment's accounting (before the unlock); virgl_hold_report logs a long one after it: nothing is written while the lock is held. */
 static inline void virgl_hold_close(void)
@@ -3185,8 +3186,9 @@ static void virgl_hold_report(void)
     while (ns > max && !atomic_compare_exchange_weak_explicit(&virgl_hold_long_max_ns, &max, ns, memory_order_relaxed, memory_order_relaxed)) {}
     /* the 1st, 2nd, 4th, 8th ... hold of 5 ms or more, and every one of 250 ms or more */
     if ((n & (n - 1)) == 0 || ns >= 250000000ull)
-        ps5log("gpud lock-hold: %llu us by %s (holds over 5 ms: %u, longest %llu us)", (unsigned long long)(ns / 1000), virgl_owner_req ? virgl_owner_req->name : "a non-request thread", n,
-               (unsigned long long)(atomic_load_explicit(&virgl_hold_long_max_ns, memory_order_relaxed) / 1000));
+        ps5log("gpud lock-hold: %llu us by %s (holds over 5 ms: %u, longest %llu us; streams decoded outside the lock %u, under it %u)", (unsigned long long)(ns / 1000),
+               virgl_owner_req ? virgl_owner_req->name : "a non-request thread", n, (unsigned long long)(atomic_load_explicit(&virgl_hold_long_max_ns, memory_order_relaxed) / 1000),
+               atomic_load_explicit(&virgl_decodes_outside, memory_order_relaxed), atomic_load_explicit(&virgl_decodes_inside, memory_order_relaxed));
 }
 static void virgl_prebind(struct client *c)
 {
@@ -3494,6 +3496,9 @@ static void virgl_wait_shared_use(struct gpud_virgl_resource *res, enum virgl_wa
  * is taken back before the caller resumes registry work. */
 static _Thread_local bool virgl_unlock_armed;
 static _Thread_local bool virgl_submit_widen;
+/* The connection's stream is decoded with virgl_lock released (virgl_submit_cmd_unlocked_compile): the lock is not held, so vrend's release hook answers "released" without releasing
+ * anything and its reacquire hook does nothing; every native span inside the stream then runs as it does after a real release. */
+static _Thread_local bool virgl_decode_unlocked;
 #if PS5WL_GPUD_SLOW_REQUEST
 /* The vrend release hook is on the submit's own thread. Reset before each
  * decoder call; no cross-context atomics or lock needed for these counters. */
@@ -3518,9 +3523,34 @@ static bool virgl_allow_reserved_native(void)
 #ifdef PS5WL_PS5
 static bool venus_lease_open(void);
 #endif
+/* This thread's lock section goes on without the lock: the hold segment ends (a hold of 5 ms or more is reported after the unlock), and virgl_lock_relend takes it back through the FIFO. */
+static void virgl_lock_lend(void)
+{
+#if PS5WL_GPUD_LOG_FWD
+    virgl_lock_held--;
+#endif
+    virgl_hold_close();
+    virgl_registry_unlock();
+    virgl_hold_report();
+}
+static void virgl_lock_relend(void)
+{
+#if PS5WL_GPUD_PHASE_HIST
+    const uint64_t ph_lock_t0 = ph_now_ns();
+#endif
+    virgl_registry_lock();
+#if PS5WL_GPUD_PHASE_HIST
+    ph_lock_acquired_ns = ph_now_ns();
+    ph_record(&ph_lock_wait, ph_lock_acquired_ns - ph_lock_t0);
+#endif
+#if PS5WL_GPUD_LOG_FWD
+    virgl_lock_held++;
+#endif
+}
 static int virgl_blocking_release(void *cookie)
 {
     (void)cookie;
+    if (virgl_decode_unlocked) return 1;     /* already not held: vrend's native spans run as they do after a release (a draw, a read-back, a compile on a helper), and the reacquire is a no-op */
 #ifdef PS5WL_PS5
     /* A thread holding a Venus read lease gates its producer's native
      * submits until its GL read is flushed. It must keep virgl_lock until
@@ -3537,28 +3567,14 @@ static int virgl_blocking_release(void *cookie)
 #if PS5WL_GPUD_SLOW_REQUEST
     if (virgl_submit_may_lend) virgl_submit_lock_lends++;
 #endif
-#if PS5WL_GPUD_LOG_FWD
-    virgl_lock_held--;
-#endif
-    virgl_hold_close();
-    virgl_registry_unlock();
-    virgl_hold_report();
+    virgl_lock_lend();
     return 1;
 }
 static void virgl_blocking_reacquire(void *cookie)
 {
     (void)cookie;
-#if PS5WL_GPUD_PHASE_HIST
-    const uint64_t ph_lock_t0 = ph_now_ns();
-#endif
-    virgl_registry_lock();
-#if PS5WL_GPUD_PHASE_HIST
-    ph_lock_acquired_ns = ph_now_ns();
-    ph_record(&ph_lock_wait, ph_lock_acquired_ns - ph_lock_t0);
-#endif
-#if PS5WL_GPUD_LOG_FWD
-    virgl_lock_held++;
-#endif
+    if (virgl_decode_unlocked) return;
+    virgl_lock_relend();
 }
 #ifdef PS5WL_GPUD
 /* RADV's wait for the guest's balloon (Mesa 0136, radv_ps5_balloon_wait_for) lets go of the renderer lock for its length (gpud_renderer_wait.h): a client that waits for
@@ -3629,11 +3645,25 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
 #endif
     virgl_unlock_armed = true;
     virgl_submit_widen = widen;
+    /* A claim that covers everything the stream can touch (widen) lets the whole decode run without the lock: another connection reaches that set only through the claim (it waits for
+     * the owner flag), every other table the decoder reads is vrend's own and locked there (vrend 0183), and this thread's GL context is current (virgl_prebind).  Anything the claim
+     * cannot name (a retained binding, a blob, an alias, a retiring resource, a backing with bindings) still decodes under the lock, as before. */
+    const bool outside = widen;
+    atomic_fetch_add_explicit(outside ? &virgl_decodes_outside : &virgl_decodes_inside, 1, memory_order_relaxed);
+    if (outside) {
+        virgl_lock_lend();
+        virgl_decode_unlocked = true;
+    }
     const int rc = virgl_renderer_submit_cmd(buffer, c->virgl_ctx, ndw);
 #ifdef PS5WL_PS5
-    /* A lease no draw/copy/blit consumed must not outlive this command. */
+    /* A lease no draw/copy/blit consumed must not outlive this command.  Closed before the lock is taken again: a thread that waits for the lock while it holds a lease gates the
+     * producers' submits that another thread, holding the lock, may be waiting for. */
     vrend_renderer_venus_lease_close();
 #endif
+    if (outside) {
+        virgl_decode_unlocked = false;
+        virgl_lock_relend();
+    }
     virgl_unlock_armed = false;
     virgl_submit_widen = false;
 #if PS5WL_GPUD_SLOW_REQUEST

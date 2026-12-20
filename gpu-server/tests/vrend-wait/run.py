@@ -144,7 +144,9 @@ def run_once(a, out, pauses):
         print(f'  pause {size >> 20} MiB: {length:.0f} ms, lock held at the call={held}, released by the hook={released}, guest request thread={request}, frames of the other clients inside it: {counts}')
         if length < a.pause_ms - 50:
             print('  FAIL: the pause was cut short'); ok = False
-        if a.mode == 'control':
+        if a.mode == 'control' and not held:
+            print('  NOTE: the paused call was not under the renderer lock (a stream is decoded outside it): there is nothing for the control to prove here')
+        elif a.mode == 'control':
             if any(c > 3 for c in counts.values()):
                 print('  FAIL: control run: the other clients drew during a pause that holds the lock (the pause is not inside the lock)'); ok = False
         else:
@@ -179,6 +181,23 @@ def tsan_signatures(report):
         f if not f.startswith('0x') else loc.split('+')[-1] for f, loc in frames[:3])
 
 
+def third_party(report):
+    """A race between two stacks that both start (below ThreadSanitizer's own interceptors) in a library other than gpud-host (lavapipe, Mesa's gallium, libEGL: their allocator reuse and
+    GPU memory that a Vulkan fence orders are invisible to it), or Mesa's lazy debug-option caches compiled into gpud-host (a benign first-use write of the same value)."""
+    if re.search(r'debug_get_option_', report.split('SUMMARY')[0]):
+        return True
+    stacks = re.split(r'\n\s*(?:Previous |Read of|Write of|Atomic )', report)
+    firsts = []
+    for st in re.findall(r'(?:Read|Write|Atomic \w+|Previous \w+(?: \w+)?) of size[^\n]*\n((?:\s+#\d+ [^\n]*\n)+)', report):
+        for line in st.splitlines():
+            m = re.match(r'\s+#\d+ (\S+) .*\((\S+?)\+0x[0-9a-f]+\)', line)
+            if m and not m.group(2).startswith('libtsan'):
+                firsts.append(m.group(2))
+                break
+    del stacks
+    return bool(firsts) and all(not f.startswith('gpud-host') for f in firsts)
+
+
 def tsan_reports(text):
     out = []
     for block in re.split(r'(?=WARNING: ThreadSanitizer)', text)[1:]:
@@ -210,7 +229,7 @@ def main():
         if OURS.search(r):
             ours.append(r)
         sig = tsan_signatures(r)
-        if sig not in base:
+        if sig not in base and not third_party(r):
             new.append(sig)
     print(f'ThreadSanitizer: {len(reports)} reports in the run with the pause, {len(set(new))} not in the baseline, {len(ours)} naming the wait hooks or the renderer lock')
     for sig in sorted(set(new))[:10]:

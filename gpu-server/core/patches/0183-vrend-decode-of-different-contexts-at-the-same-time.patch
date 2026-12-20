@@ -1,0 +1,95 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: the context table has its own mutex and the Venus submit serials are atomic, so streams of different contexts can be decoded at the same time
+
+gpud used to hold its renderer lock through the whole decode of a stream; with the lock released for a stream whose claim covers everything it can touch, several threads look their contexts up and decode at once. virgl_context_table gets a mutex (add, take, lookup; the destroy callback runs outside it), venus_submit_serial and venus_soft_fail_count become atomics (they were incremented under the embedder's lock).
+---
+--- a/src/virgl_context.c
++++ b/src/virgl_context.c
+@@ -25,6 +25,7 @@
+ #include "virgl_context.h"
+ 
+ #include <errno.h>
++#include <pthread.h>
+ 
+ #ifndef WIN32
+ #include "util/libsync.h"
+@@ -35,6 +36,9 @@
+ #include "virgl_util.h"
+ 
+ static struct util_hash_table *virgl_context_table;
++/* ps5wl: the embedder creates and destroys contexts under its own lock while other threads decode streams of other contexts without it (each looks its context up here); the table is
++ * this mutex's. A looked-up context is the embedder's to keep alive: a context is destroyed only by the thread that owns its connection. */
++static pthread_mutex_t virgl_context_table_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static void
+ virgl_context_destroy_func(void *val)
+@@ -72,15 +76,19 @@
+ int
+ virgl_context_add(struct virgl_context *ctx)
+ {
++   pthread_mutex_lock(&virgl_context_table_lock);
+    const enum pipe_error err = util_hash_table_set(
+          virgl_context_table, uintptr_to_pointer(ctx->ctx_id), ctx);
++   pthread_mutex_unlock(&virgl_context_table_lock);
+    return err == PIPE_OK ? 0 : ENOMEM;
+ }
+ 
+ void
+ virgl_context_remove(uint32_t ctx_id)
+ {
++   pthread_mutex_lock(&virgl_context_table_lock);
+    struct virgl_context *ctx = util_hash_table_take(virgl_context_table, uintptr_to_pointer(ctx_id));
++   pthread_mutex_unlock(&virgl_context_table_lock);
+    if (ctx)
+       virgl_context_destroy_func(ctx);
+ }
+@@ -88,8 +96,11 @@
+ struct virgl_context *
+ virgl_context_lookup(uint32_t ctx_id)
+ {
+-   return util_hash_table_get(virgl_context_table,
+-                              uintptr_to_pointer(ctx_id));
++   pthread_mutex_lock(&virgl_context_table_lock);
++   struct virgl_context *ctx = util_hash_table_get(virgl_context_table,
++                                                   uintptr_to_pointer(ctx_id));
++   pthread_mutex_unlock(&virgl_context_table_lock);
++   return ctx;
+ }
+ 
+ static enum pipe_error
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -182,9 +182,9 @@
+ /* Only GL texture storage is persistent; SHM is mapped for each source
+  * upload and immediately unmapped.  This quota bounds imported GL images. */
+ static atomic_size_t venus_import_bytes;
+-static uint64_t venus_submit_serial;
++static atomic_uint_fast64_t venus_submit_serial;   /* ps5wl: decodes of different contexts run at the same time (the embedder does not hold its lock for a stream) */
+ static _Thread_local uint64_t venus_submit_epoch;
+-static uint64_t venus_soft_fail_count;
++static atomic_uint_fast64_t venus_soft_fail_count;
+ #define VENUS_IMPORT_LIMIT (128u << 20)
+ #define VENUS_IMAGE_LIMIT (64u << 20)
+ 
+@@ -5228,16 +5228,17 @@
+ {
+    /* Allocate under the decoder registry, but keep the chosen token
+     * on the owner. Another thread may decode while this owner lends it. */
+-   if (++venus_submit_serial == 0)
+-      ++venus_submit_serial;
+-   venus_submit_epoch = venus_submit_serial;
++   uint64_t serial = atomic_fetch_add(&venus_submit_serial, 1) + 1;
++   if (serial == 0)
++      serial = atomic_fetch_add(&venus_submit_serial, 1) + 1;
++   venus_submit_epoch = serial;
+ }
+ 
+ static void vrend_venus_soft_fail(struct vrend_resource *gr, const char *reason)
+ {
+    if (gr)
+       gr->venus_soft_failed = true;
+-   uint64_t count = ++venus_soft_fail_count;
++   uint64_t count = atomic_fetch_add(&venus_soft_fail_count, 1) + 1;
+    if ((count & (count - 1)) == 0)
+       fprintf(stderr, "venus import_soft_fail=%llu reason=%s\n",
+                  (unsigned long long)count, reason);
