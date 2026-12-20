@@ -3038,6 +3038,16 @@ Mesa client's draw is flushed by the submit's fence before its `TRANSFER_GET`.  
 Mesa 0144 lets go only after 20 ms.  With one short wait per read-back the hold is the read-back's own GPU time; if the next log still shows `lockq` waits of other contexts behind read-backs, lowering that
 threshold for read-backs is the next step.
 
+**The stall this was: the pf216 session that ended at the PS5 dash (2026-12-20, launcher pf216, frontend pf267 = before 0145/0146).**  The guest's own watchdog and the core's frame watchdog fired 29 times in that session (20 `ps5: frame-stall ... stage=RECV` with `pending_flush=1 writers=1 infl_idx=-1`, 9 `virtgpu-fence-stall`), from 2794 s, steadily from 2891 s: a scanout flip fence (the
+guest's flip fence context, e.g. fence 65224) whose RESOURCE_FLUSH waits in `sc_wait_writers` for the ring-0 fence of the writer, ctx 2 (the desktop's GL context [INFERENCE: KWin; the log names no process]).  Its `SUBMIT_3D` was not slow on the GPU: `gpipe cmd-slow type=0x207 ctx=2` shows 0.5 s to 2.1 s, all of it in the fence stage (2,092,119 us of 2,098,475
+at 3034.8 s).  The renderer was serialised behind HL2's texture read-backs: in the 15 s windows at 3010 s and 3025 s the gpud renderer lock was busy 908 and 947 permille (`virgl-lock busy_permille`, hold p95 16 ms), `SUBMIT_CMD2` wall p50 8.2 ms with the `submit` stage p50 8,192 us, and the 3025 s window holds
+`COPY_TRANSFER3D n=5082 total 13.77 s`, `zink_read_map n=1705 avg 7,971 us`, `zink_finish n=1705 avg 4,150 us`, `vkWaitSemaphores n=3410 avg 3,918 us` (DRAW_VBO 0.6 s).  Everything else queued behind that: retirements (`gpu retire kind=owner total=2075/4197 ms avg/max` at 2980 s, `gpu retire proof still waiting ... waited_ms=5000` for
+about 50 resources at 3002 s), RESOURCE_UNREF answers of 4.2 s to 8.5 s (`cmd-slow type=0x102`), and the frame fences.  That is the premise of 0145/0146, measured at its worst.  The same session then died of an unrelated guest bug: the watchdog's `sched_show_task` of the ctrlq worker read address 8 (the guest kernel's
+`copy_from_kernel_nofault` has no fixup; core commit 418b26a65, kernel pf156), which is the only reason the stall ended the session.
+
+**Console check of 0145/0146 (pf217, frontend pf270, same collector log, 3507-3778 s, no HL2 load in it yet).**  `vkWaitSemaphores avg_us` 4-105 (3,918 before), `zink_read_map avg_us` 84-283 (7,971), `kickwhy` urgent 21,079 of 42,023 kicks (3,306 of 35,564 before), `virgl-lock busy_permille=87` in a 15 s window with normal desktop load, and no
+stall line.  This is not yet the HL2 proof: the next HL2 load must show `virgl-lock busy_permille` well under the 821-947 of these windows and no `frame-stall`; if it still shows `lockq` waits of other contexts behind read-backs, the 20 ms threshold of 0144 for read-backs is the next change (see "Not changed").
+
 ## A guest texture the host could not allocate was created anyway (2026-12-20; vrend patch 0178, Mesa 0147, `vtest/gpud_res_watch.h`)
 
 **What the log of the pf197-pf213 sessions holds.**  `radv/ps5: BO allocation failed: size=N ... sceKernelAllocateDirectMemory(N bytes) failed: 0x80020023 (pool 12280922112 bytes)` and `zink: couldn't allocate memory: heap=H size=N`
