@@ -31,9 +31,9 @@ size_t enc_reset(uint8_t *buf, uint64_t dev, uint64_t pool)
 /* kind 0: one UBO; 1: UBO + 2 combined image samplers (3 writes); 2: 4 sampled images (1 write, count 4) */
 size_t enc_update(uint8_t *buf, uint64_t dev, uint64_t set, unsigned kind, uint64_t res)
 {
-   VkDescriptorBufferInfo bi = { .buffer = H(VkBuffer, 700 + (res & 7)), .offset = 256, .range = 1024 };
+   VkDescriptorBufferInfo bi = { .buffer = H(VkBuffer, ENC_BUFFER + res), .offset = 256, .range = 1024 };
    VkDescriptorImageInfo ii[4];
-   for (int i = 0; i < 4; i++) ii[i] = (VkDescriptorImageInfo){ .sampler = H(VkSampler, 800 + i + (res & 7)), .imageView = H(VkImageView, 900 + i + (res & 7)), .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   for (int i = 0; i < 4; i++) ii[i] = (VkDescriptorImageInfo){ .sampler = H(VkSampler, ENC_SAMPLER + i + res), .imageView = H(VkImageView, ENC_VIEW + i + res), .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
    VkWriteDescriptorSet w[3] = {0};
    unsigned n = 0;
    if (kind == 0 || kind == 1) {

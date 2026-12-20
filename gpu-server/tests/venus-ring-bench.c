@@ -8,6 +8,7 @@
  * a batch on the console when the guest, not the ring, is the slower side).
  *
  * usage: venus-ring-bench [seconds] [work_ns] [consumer_cpu] [producer_cpu] [sync_every]
+ *   RESN=3000 updates name 3000 resources at random (default: 8), COLD=1 flushes their table lines from every cache before each update (the console's per-lookup miss).
  *   PS5WL_VENUS_LAZY_HEAD=0 switches lazy head publication off (vkr 0167, the default is on), PS5WL_VENUS_RING_INPLACE=1 decoding in place on (vkr 0168, off).  NATIVE=1 spins the fake driver calls (1800/70/60 ns).
  * Prints one line "RESULT key=value ..."; the ring's own "gpud venus ring" line (batches, busy time) goes to stderr when the ring stops. */
 #define _GNU_SOURCE
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <time.h>
 #include <x86intrin.h>
+#include <emmintrin.h>
 
 #include "venus_metrics.h"
 #include "vkr_context.h"
@@ -85,7 +87,22 @@ struct guest {
     uint64_t commands, bytes, stalls, stall_ticks, stall_max_ticks, submit_ticks;
     uint64_t *sync_ticks;
     unsigned syncs;
+    /* RESN > 8: the updates name RESN resources at random (the default is the 8 that every update named before), and with COLD=1 the producer flushes the object table's lines
+     * of every ID an update names from all caches just before submitting it, so the ring finds each one in memory, as it does on the console (a lookup there costs ~110 ns). */
+    unsigned resn;
+    bool cold;
+    const struct vkr_object_table *table;
 };
+
+static void flush_id(const struct vkr_object_table *t, uint64_t id)
+{
+    const size_t d = vkr_object_table_dir_index(id);
+    _mm_clflush(&t->dir[d]);
+    const struct vkr_object_leaf *leaf = atomic_load_explicit(&t->dir[d], memory_order_relaxed);
+    if (!leaf) return;
+    _mm_clflush(leaf);
+    _mm_clflush(&leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)]);
+}
 
 static void guest_submit(struct guest *g, const uint8_t *data, size_t n)
 {
@@ -124,12 +141,21 @@ static void guest_wait_all(struct guest *g, bool record)
     if (record && g->syncs < 1u << 20) g->sync_ticks[g->syncs++] = now_tsc() - t0;
 }
 
+static unsigned rnd_next(uint32_t *s)
+{
+    *s ^= *s << 13;
+    *s ^= *s >> 17;
+    *s ^= *s << 5;
+    return *s;
+}
+
 static void *guest_thread(void *arg)
 {
     struct guest *g = arg;
     pin(g->cpu);
     uint8_t scratch[4096];
     uint64_t next_id = 1000000;
+    uint32_t rng = 0x2545f491u;
     const uint64_t end = now_tsc() + (uint64_t)(g->seconds * 1e9 / ns_per_tsc);
     unsigned until_sync = g->sync_every;
     for (;;) {
@@ -147,7 +173,17 @@ static void *guest_thread(void *arg)
             }
             for (unsigned u = 0; u < UPD_PER_POOL; u++) {
                 const unsigned kind = u % 5 == 4 ? 2 : (u % 5 == 3 ? 1 : 0);
-                n = enc_update(scratch, 513, ids[u % SETS_PER_POOL], kind, u % 2 ? 800 : 700);
+                const unsigned res = g->resn > 8 ? (unsigned)(rnd_next(&rng) % (g->resn - 4)) : (u % 2 ? 0 : 4);
+                if (g->cold) {
+                    flush_id(g->table, ids[u % SETS_PER_POOL]);
+                    flush_id(g->table, ENC_BUFFER + res);
+                    for (unsigned i = 0; i < 4; i++) {
+                        flush_id(g->table, ENC_SAMPLER + res + i);
+                        flush_id(g->table, ENC_VIEW + res + i);
+                    }
+                    _mm_mfence();
+                }
+                n = enc_update(scratch, 513, ids[u % SETS_PER_POOL], kind, res);
                 spin_ns(g->work_ns);
                 guest_submit(g, scratch, n);
                 if (g->sync_every && !--until_sync) {
@@ -208,12 +244,12 @@ int main(int argc, char **argv)
     vkr_context_add_object(c, &dev.base);
     struct vkr_object layout = { .id = 600, .type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, .handle.u64 = 211 };
     vkr_context_add_object(c, &layout);
-    enum { RES = 64 };
+    const unsigned RES = getenv("RESN") ? (unsigned)atoi(getenv("RESN")) + 4 : 64;
     struct vkr_object *res = calloc(RES * 3, sizeof(*res));
     for (unsigned i = 0; i < RES; i++) {
-        res[i] = (struct vkr_object){ .id = 700 + i, .type = VK_OBJECT_TYPE_BUFFER, .handle.u64 = 3000 + i };
-        res[RES + i] = (struct vkr_object){ .id = 800 + i, .type = VK_OBJECT_TYPE_SAMPLER, .handle.u64 = 4000 + i };
-        res[2 * RES + i] = (struct vkr_object){ .id = 900 + i, .type = VK_OBJECT_TYPE_IMAGE_VIEW, .handle.u64 = 5000 + i };
+        res[i] = (struct vkr_object){ .id = ENC_BUFFER + i, .type = VK_OBJECT_TYPE_BUFFER, .handle.u64 = 3000 + i };
+        res[RES + i] = (struct vkr_object){ .id = ENC_SAMPLER + i, .type = VK_OBJECT_TYPE_SAMPLER, .handle.u64 = 4000 + i };
+        res[2 * RES + i] = (struct vkr_object){ .id = ENC_VIEW + i, .type = VK_OBJECT_TYPE_IMAGE_VIEW, .handle.u64 = 5000 + i };
     }
     for (unsigned i = 0; i < RES * 3; i++) vkr_context_add_object(c, &res[i]);
     struct vkr_descriptor_pool *pools = calloc(POOLS, sizeof(*pools));
@@ -242,7 +278,8 @@ int main(int argc, char **argv)
     vkr_ring_start(ring);
     assert(ring->started);
     struct guest g = { .head = (atomic_uint *)(mem + HEAD_OFF), .tail = (atomic_uint *)(mem + TAIL_OFF), .buffer = mem + BUFFER_OFF,
-                       .work_ns = work_ns, .sync_every = sync_every, .cpu = producer_cpu, .seconds = seconds };
+                       .work_ns = work_ns, .sync_every = sync_every, .cpu = producer_cpu, .seconds = seconds,
+                       .resn = getenv("RESN") ? (unsigned)atoi(getenv("RESN")) : 0, .cold = getenv("COLD") != NULL, .table = &c->object_table };
     g.sync_ticks = calloc(1u << 20, sizeof(uint64_t));
     pthread_t t;
     struct timespec w0, w1;

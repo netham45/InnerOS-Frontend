@@ -3315,3 +3315,15 @@ The user's crash report for the "crashes to the dashboard": SIGSEGV on thread `v
 ## The Zink draw-time spans on the console, first numbers (pf302 = Mesa 0148; Mesa 0191 adds the key to the pipeline span)
 
 pf302 (launcher pf243, commit 7f62229dcd, 0177/0179/0190 in) over its first ~900 s, desktop and Shadow of the Tomb Raider: no `slow-submit`; the draw-time Zink pieces are small: `vkCreateGfxLibrary` n=1-75 per 15 s window with averages 0.25-4.5 ms, `vkCreateGfxLink` 40-370 us, `vkCreateShader` 6-13 us, `zink_gfx_new_prog` 1-8.5 ms, no `zink_gfx_replace` at all (the shader-object replacement of a non-default key did not occur).  One exception: a `vkCreateGfxLibrary` of **189.75 ms** inside `zink_gfx_pipeline_new` (kind 2, the libraries path) at 850,910 ms, once in 55 library creations: the library of a shader the drawing thread made under `prog->libs->lock` because its key was not one the program's precompile had made, or a cold RADV compile (the span cannot tell which).  Mesa 0191 puts the optimal key (vs bits at bit 2, fs bits at bit 10) and bit 26 (library made on the draw) in the span's arg, so the next such line says whether it is a state combination, which would be fixed by precompiling that key's library at link, or one big shader's compile, which only a warm RADV cache helps.  [INFERENCE] about the 190 ms event; nothing else of this log is.
+
+### The object table lookup of a descriptor write (vkr 0191 / 0192, pf244 heavy SotTR scene)
+
+The Venus main ring spent 90-92 % of a core there (vkUpdateDescriptorSets 1.7-1.8 us, vkAllocateDescriptorSets 1.5 us, together 85-90 % of the ring); 38 % of op 79's PC samples sat in
+`vkr_object_table_find`.  The table is the 0148 directory -> leaf -> slot one (still the one the console runs; 0110 and 0148 replaced stock virglrenderer's hash table); a lookup is a directory
+load, then the leaf header and the slot, and the decode stalled on each ID of a write in turn.  `tests/venus-ring-bench.c` now reproduces the console's miss cost: `RESN=3000 COLD=1 NATIVE=1`
+(the producer clflushes every table line of the IDs an update names; 3000 buffers/views/samplers at random).  Per command (sampled): 0148 as shipped op79 1.25-1.28 us / op77 0.85-0.87; 0191 (a
+2048-entry cache of resolved objects in front of the table) 1.28-1.35 / 0.83-0.88, **no gain, dropped**; 0192 0.90-0.94 / 0.75-0.78 (op79 -28 %, op77 -12 %): the IDs of a write are read out of the
+stream before the decode and asked for at once (directory loads first, so the misses overlap), a lookup no longer reads the leaf header, and the fields the ring writes on every insert sit on
+their own lines.  Measured and left alone: taking object_mutex off the ring's decode (0.04 us an op uncontended on kvmhost; the console's contention is unmeasured, `outer=` of the PC sampler names it),
+dropping the seqlock (same line as the ID), a flat per-ID array (IDs are counters that grow by 4.5k a frame, so the range is not bounded).  The prefetches of 0155/0156/0161 cannot be judged here (the
+fake driver's handles are not addresses).

@@ -5,6 +5,7 @@
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 
+#include <emmintrin.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <time.h>
@@ -394,103 +395,103 @@ static void bench(const char *label, uint64_t base, uint64_t stride, bool old)
 }
 
 
-/* The decoder's lookup cache (vkr_object_cache): a hit is what the table would answer, and a removal of a cacheable object is never answered from the cache afterwards. */
-static void test_cache(void)
+/* The leaf header is not read by a lookup: a slot answers for the ID it holds and no other, whatever block its leaf serves now. */
+static void test_leaf_retarget(void)
 {
     struct vkr_object_table t;
-    struct vkr_object_cache *c = calloc(1, sizeof(*c));
-    struct vkr_object view, sampler, other, set;
+    struct vkr_object a, b, c;
     struct vkr_object_ref ref;
-    assert(c && vkr_object_table_init(&t));
-    init_object(&view, 100);
-    view.type = VK_OBJECT_TYPE_IMAGE_VIEW;
-    init_object(&sampler, 101);
-    sampler.type = VK_OBJECT_TYPE_SAMPLER;
-    init_object(&other, 100);
-    other.type = VK_OBJECT_TYPE_IMAGE_VIEW;
-    other.handle.u64 = 0x1234;
-    init_object(&set, 102);
-    set.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
-    assert(vkr_object_table_insert(&t, 100, &view) && vkr_object_table_insert(&t, 101, &sampler) && vkr_object_table_insert(&t, 102, &set));
-    assert(!vkr_object_cache_find(c, &t, 0, &ref) && !vkr_object_cache_find(c, &t, 7, &ref));      /* zero and absent: misses, nothing cached */
-    for (unsigned i = 0; i < 3; i++) {                                                         /* the second and third are hits */
-        assert(vkr_object_cache_find(c, &t, 100, &ref) && ref.obj == &view && ref.type == VK_OBJECT_TYPE_IMAGE_VIEW && ref.native_handle == view.handle.u64);
-        assert(vkr_object_cache_find(c, &t, 101, &ref) && ref.obj == &sampler);
-    }
-    /* a descriptor set is never cached: its removal bumps nothing, and it is not answered afterwards */
-    assert(vkr_object_cache_find(c, &t, 102, &ref) && ref.obj == &set);
-    const uint64_t gen = t.erase_gen;
-    vkr_object_table_remove_published(&t, &set);
-    assert(t.erase_gen == gen && !vkr_object_cache_find(c, &t, 102, &ref));
-    /* a cacheable object that goes is not answered from the cache; the ID taken by another object answers that one */
-    assert(vkr_object_table_remove(&t, 100, &view) && t.erase_gen == gen + 1);
-    assert(!vkr_object_cache_find(c, &t, 100, &ref));
-    assert(vkr_object_table_insert(&t, 100, &other));
-    assert(vkr_object_cache_find(c, &t, 100, &ref) && ref.obj == &other && ref.native_handle == 0x1234);
-    assert(vkr_object_cache_find(c, &t, 101, &ref) && ref.obj == &sampler);                  /* the flush only dropped the entries: the others are found again */
-    /* two IDs that share a cache slot replace each other, and both stay right */
-    struct vkr_object many[2000];
-    for (unsigned i = 0; i < 2000; i++) {
-        init_object(&many[i], 1000 + i);
-        many[i].type = i & 1 ? VK_OBJECT_TYPE_BUFFER : VK_OBJECT_TYPE_IMAGE_VIEW;
-        assert(vkr_object_table_insert(&t, many[i].id, &many[i]));
-    }
-    for (unsigned round = 0; round < 3; round++)
-        for (unsigned i = 0; i < 2000; i++)
-            assert(vkr_object_cache_find(c, &t, many[i].id, &ref) && ref.obj == &many[i] && ref.type == many[i].type);
-    for (unsigned i = 0; i < 2000; i += 3)
-        assert(vkr_object_table_remove(&t, many[i].id, &many[i]));
-    for (unsigned i = 0; i < 2000; i++)
-        assert(vkr_object_cache_find(c, &t, many[i].id, &ref) == (i % 3 != 0));
-    for (unsigned i = 0; i < 2000; i++)
-        if (i % 3)
-            assert(vkr_object_table_remove(&t, many[i].id, &many[i]));
-    vkr_object_table_remove(&t, 100, &other);
-    vkr_object_table_remove(&t, 101, &sampler);
+    assert(vkr_object_table_init(&t));
+    const uint64_t block_a = 5, block_b = block_a + VKR_OT_DIR_SIZE;      /* the same directory entry */
+    init_object(&a, block_a << VKR_OT_LEAF_BITS | 3);
+    init_object(&b, block_b << VKR_OT_LEAF_BITS | 3);                    /* the same slot of the leaf */
+    init_object(&c, block_b << VKR_OT_LEAF_BITS | 4);
+    assert(vkr_object_table_insert(&t, a.id, &a));
+    assert(!vkr_object_table_find(&t, b.id, &ref));                       /* the slot holds a's ID: a miss, not a's object */
+    assert(vkr_object_table_remove(&t, a.id, &a));
+    assert(!vkr_object_table_find(&t, a.id, &ref) && !vkr_object_table_find(&t, b.id, &ref));   /* the leaf is empty: both miss */
+    assert(vkr_object_table_insert(&t, b.id, &b));                        /* the empty leaf now serves block b */
+    assert(!vkr_object_table_find(&t, a.id, &ref));                       /* a's block no longer: still a miss */
+    assert(vkr_object_table_find(&t, b.id, &ref) && ref.obj == &b);
+    assert(!vkr_object_table_find(&t, c.id, &ref));                       /* a slot of the leaf that holds no ID */
+    assert(vkr_object_table_insert(&t, c.id, &c) && vkr_object_table_find(&t, c.id, &ref) && ref.obj == &c);
+    assert(vkr_object_table_insert(&t, a.id, &a));                        /* block a's leaf is taken: the overflow serves it */
+    assert(vkr_object_table_find(&t, a.id, &ref) && ref.obj == &a);
+    assert(vkr_object_table_tree_slot(&t, a.id) != NULL);                 /* the slot is handed out unchecked: whoever uses it compares the ID */
+    assert(vkr_object_table_remove(&t, a.id, &a) && vkr_object_table_remove(&t, b.id, &b) && vkr_object_table_remove(&t, c.id, &c));
     vkr_object_table_fini(&t, NULL);
-    free(c);
 }
 
-/* Lookups of objects a frame ago, the way a descriptor write meets them: the main ring streams megabytes of commands between two uses, so the table's lines are cold. */
+/* prefetch_batch is a prefetch: any IDs, none of them present, more than it takes, change and fault nothing. */
+static void test_prefetch_batch(void)
+{
+    struct vkr_object_table t;
+    struct vkr_object o[4];
+    uint64_t ids[VKR_OT_PREFETCH_MAX + 8];
+    assert(vkr_object_table_init(&t));
+    for (unsigned i = 0; i < 4; i++) {
+        init_object(&o[i], 100 + i * 70);
+        assert(vkr_object_table_insert(&t, o[i].id, &o[i]));
+    }
+    for (unsigned i = 0; i < VKR_OT_PREFETCH_MAX + 8; i++)
+        ids[i] = i % 5 == 0 ? 0 : i % 5 == 1 ? UINT64_MAX - i : i % 5 == 2 ? 100 + (i % 4) * 70 : (uint64_t)i * 0x9e3779b97f4a7c15ull;
+    vkr_object_table_prefetch_batch(&t, ids, 0);
+    vkr_object_table_prefetch_batch(&t, ids, 3);
+    vkr_object_table_prefetch_batch(&t, ids, VKR_OT_PREFETCH_MAX + 8);
+    for (unsigned i = 0; i < 4; i++)
+        assert(vkr_object_table_lookup(&t, o[i].id) == &o[i] && vkr_object_table_remove(&t, o[i].id, &o[i]));
+    vkr_object_table_fini(&t, NULL);
+}
+
+/* Lookups of the objects a command names, every line of them out of the caches (clflush), the way the console meets them: one at a time, as the decode stalls on each, and with the
+ * table's slots asked for together first (vkr_object_table_prefetch_batch), as vkr_cs_decoder_prefetch_update does for a descriptor write. */
 static void bench_cold(void)
 {
-    enum { LIVE = 3000, ROUNDS = 3000, PER = 400, FLUSH = 3u << 20 };
+    enum { LIVE = 3000, CMDS = 20000, K = 6 };
     struct vkr_object_table t;
-    struct vkr_object_cache *c = calloc(1, sizeof(*c));
     struct vkr_object *objects = calloc(LIVE, sizeof(*objects));
-    volatile uint8_t *noise = malloc(FLUSH);
     struct vkr_object_ref ref;
-    assert(c && objects && noise && vkr_object_table_init(&t));
+    assert(objects && vkr_object_table_init(&t));
     for (unsigned i = 0; i < LIVE; i++) {
         init_object(&objects[i], 5000 + i * 3);
         objects[i].type = VK_OBJECT_TYPE_IMAGE_VIEW;
         assert(vkr_object_table_insert(&t, objects[i].id, &objects[i]));
     }
-    for (unsigned cached = 0; cached < 2; cached++) {
+    for (unsigned batch = 0; batch < 2; batch++) {
         uint32_t random = 0x2468ace1;
         uint64_t total = 0, sum = 0;
-        for (unsigned r = 0; r < ROUNDS; r++) {
-            for (size_t i = 0; i < FLUSH; i += 64)
-                noise[i] = (uint8_t)(noise[i] + r);
+        for (unsigned c = 0; c < CMDS; c++) {
+            uint64_t ids[K];
+            for (unsigned k = 0; k < K; k++) {
+                ids[k] = objects[((uint64_t)random_next(&random) * LIVE) >> 32].id;
+                const size_t d = vkr_object_table_dir_index(ids[k]);
+                const struct vkr_object_leaf *leaf = atomic_load(&t.dir[d]);
+                _mm_clflush(&t.dir[d]);
+                _mm_clflush(leaf);
+                _mm_clflush(&leaf->slots[ids[k] & (VKR_OT_LEAF_SLOTS - 1)]);
+            }
+            _mm_mfence();
             const uint64_t start = now();
-            for (unsigned i = 0; i < PER; i++) {
-                const uint64_t id = objects[((uint64_t)random_next(&random) * (LIVE / 8)) >> 32].id;   /* a hot set of a few hundred, as a frame's views */
-                if (cached)
-                    assert(vkr_object_cache_find(c, &t, id, &ref));
-                else
-                    assert(vkr_object_table_find(&t, id, &ref));
-                sum += (uintptr_t)ref.obj;
+            if (batch)
+                vkr_object_table_prefetch_batch(&t, ids, K);
+            uint64_t x = 0;
+            for (unsigned k = 0; k < K; k++) {
+                x = x * 0x9e3779b97f4a7c15ull + k;                     /* the decode between two lookups */
+                for (unsigned w = 0; w < 12; w++)
+                    x = x * 0x9e3779b97f4a7c15ull + w;
+                assert(vkr_object_table_find(&t, ids[k], &ref));
+                x += (uintptr_t)ref.obj;
             }
             total += now() - start;
+            sum += x;
         }
-        printf("cold lookups: %-6s %.1f ns each (sum=%" PRIuPTR ")\n", cached ? "cached" : "table", (double)total / ((double)ROUNDS * PER), (uintptr_t)sum);
+        printf("cold lookups: %-8s %.0f ns a command of %d (%.0f ns each, decode work included; sum=%" PRIuPTR ")\n", batch ? "batched" : "serial", (double)total / CMDS, K,
+               (double)total / CMDS / K, (uintptr_t)sum);
     }
     for (unsigned i = 0; i < LIVE; i++)
         assert(vkr_object_table_remove(&t, objects[i].id, &objects[i]));
     vkr_object_table_fini(&t, NULL);
-    free(c);
     free(objects);
-    free((void *)noise);
 }
 
 int main(int argc, char **argv)
@@ -511,7 +512,8 @@ int main(int argc, char **argv)
     test_churn();
     test_sliding_window();
     test_concurrency();
-    test_cache();
-    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window, concurrency and the lookup cache passed");
+    test_leaf_retarget();
+    test_prefetch_batch();
+    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window, concurrency, leaf retargeting and batch prefetch passed");
     return 0;
 }

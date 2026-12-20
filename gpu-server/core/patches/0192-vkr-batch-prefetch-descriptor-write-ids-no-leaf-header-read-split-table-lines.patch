@@ -1,0 +1,294 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: a descriptor write asks for the object table lines of all its IDs together; a lookup reads no leaf header; the table's written fields are off the lines lookups read (replaces 0191's cache)
+
+Why (pf244 SotTR heavy scene, Venus main ring 90-92% CPU, vkUpdateDescriptorSets 1.7-1.8 us a command against 0.48 us native): the PC samples put 38% of op 79 in vkr_object_table_find, and a lookup is
+three loads: the directory entry, the leaf header (the base check) and the slot.  The decode then stalls on each ID of a write in turn (the set, then every buffer, view and sampler).
+Measured on kvmhost with the real ring and the real handlers against a fake driver (tests/venus-ring-bench.c, RESN=3000 COLD=1: the producer flushes the table lines of every ID of an
+update from all caches, so the ring meets them in memory as it does on the console; sampled per-command costs, 3 runs each):
+  0148 as shipped          op79 1.25-1.28 us   op77 0.85-0.87   ring busy 1056 ns / command (all commands)
+  0191 (a 2048-entry cache in front)   1.28-1.35   0.83-0.88   1081   (no gain: dropped here)
+  this patch               0.90-0.94   0.75-0.78    920   (op79 -28%, op77 -12%)
+and tests/venus-object-table --bench-cold (six cold lookups with the decode work between): 100 ns each serial, 51 ns with the slots asked for together.
+1. vkr_cs_decoder_prefetch_update reads the IDs out of a vkUpdateDescriptorSets stream before it is decoded, the way the generated decoder lays them out, and issues every directory load
+   before any slot prefetch (vkr_object_table_prefetch_batch), so the misses overlap.  Read-only on the stream and bounded (16 writes, 64 IDs); it stops at a pNext chain or an odd count.
+2. A lookup no longer reads the leaf header: a slot answers for the ID it holds (the seqlock read compares it), and a slot of a leaf that serves another block holds that block's IDs or none.
+   The prefetch of the slots a vkAllocateDescriptorSets publishes (0161) went through tree_slot, whose base check was a demand load of the header; it is a prefetch now.
+3. struct vkr_object_table: `dir` and ovf_count on a line of their own, the overflow hash and its lock on another, `leaves` and `count` (written on every insert and erase) on a third: the stream
+   workers and the ring read the first line on every lookup and it was pulled away by every set the ring inserted.
+Removes 0191's vkr_object_cache and erase_gen.  Host: venus-object-table (new leaf-retarget and batch-prefetch tests), venus-descriptor-pool, venus-lanes, venus-ring-head, venus-streams (and --fuzz 300 300),
+venus-pipeline-jobs pass against the patched tree.
+---
+diff -r qa/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h qb/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h
+--- a/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h	2026-12-20 09:05:45.362761983 -0700
++++ b/src/venus/venus-protocol/vn_protocol_renderer_descriptor_set.h	2026-12-20 09:05:45.362761983 -0700
+@@ -472,6 +472,7 @@
+ 
+     struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)ctx->decoder;
+     args.descriptor_handles_native = dec->native_descriptor_payloads;
++    vkr_cs_decoder_prefetch_update(dec);
+     vn_cs_decoder_lock_objects(ctx->decoder);
+     vn_decode_vkUpdateDescriptorSets_args_temp(ctx->decoder, &args);
+     dec->native_descriptors = false;
+diff -r qa/src/venus/vkr_cs.h qb/src/venus/vkr_cs.h
+--- a/src/venus/vkr_cs.h	2026-12-20 09:05:45.359161981 -0700
++++ b/src/venus/vkr_cs.h	2026-12-20 09:05:45.359161981 -0700
+@@ -92,9 +92,6 @@
+    atomic_bool *fatal_error;
+    struct vkr_cs_decoder_temp_pool temp_pool;
+ 
+-   /* Resolved references of the objects the ring's commands name again and again (vkr_object_cache); used only while objects_locked and not unlocked_objects. */
+-   struct vkr_object_cache lookup_cache;
+-
+    /* Support vkExecuteCommandStreamsMESA for command buffer recording and indirect
+     * submission. Only a single level nested decoder state is needed. Base level is
+     * always from context or ring submit buffer, and no resource tracking is needed.
+@@ -377,11 +374,7 @@
+     * a concurrent destroy from freeing what it just resolved.
+     */
+    struct vkr_object_ref ref;
+-   bool found;
+-   if (likely(dec->objects_locked && !dec->unlocked_objects))
+-      found = vkr_object_cache_find((struct vkr_object_cache *)&dec->lookup_cache, dec->object_table, id, &ref);
+-   else
+-      found = vkr_object_table_find(dec->object_table, id, &ref);
++   bool found = vkr_object_table_find(dec->object_table, id, &ref);
+    if (unlikely(!found && type == VK_OBJECT_TYPE_PIPELINE && dec->pjobs_pending &&
+                 atomic_load_explicit(dec->pjobs_pending, memory_order_acquire)) &&
+        vkr_pjobs_touch(dec, id))
+@@ -422,7 +415,81 @@
+    return (struct vkr_object *)(uintptr_t)vkr_cs_decoder_lookup(dec, id, type, false);
+ }
+ 
++/* The IDs a vkUpdateDescriptorSets names, read ahead of its decode and asked for from the object table all at once.  A descriptor write is a stream of lookups (the set, then each
++ * buffer, view and sampler), and each one stalls the decode on its own cold lines; the pass reads the IDs out of the stream the way the generated decoder lays them out (device,
++ * count, array, then per write: type, pNext, set, binding, element, count, descriptor type, and the image / buffer / texel-buffer arrays) and issues every directory load before any
++ * slot prefetch, so the misses overlap.  Read-only on the stream, bounded, and it stops at anything it does not recognise (a pNext chain, an odd count): the decode that follows
++ * is unchanged, only its lookups find their lines closer. */
+ static inline void
++vkr_cs_decoder_prefetch_update(const struct vkr_cs_decoder *dec)
++{
++   const uint8_t *p = dec->cur, *const end = dec->end;
++   uint64_t ids[VKR_OT_PREFETCH_MAX];
++   unsigned n = 0;
++   uint32_t u32;
++   uint64_t u64;
++
++   if (!p || end - p < 8 + 4 + 8)
++      return;
++   p += 8; /* device */
++   memcpy(&u32, p, 4);
++   p += 4;
++   const uint32_t writes = u32;
++   memcpy(&u64, p, 8);
++   p += 8;
++   if (!u64 || u64 != writes)
++      return;
++   for (uint32_t w = 0; w < writes && w < 16; w++) {
++      if (end - p < 4 + 8 + 8 + 16 + 8)
++         break;
++      p += 4; /* sType */
++      memcpy(&u64, p, 8);
++      p += 8;
++      if (u64)
++         break; /* a pNext chain */
++      memcpy(&u64, p, 8);
++      p += 8;
++      if (n < VKR_OT_PREFETCH_MAX)
++         ids[n++] = u64; /* dstSet */
++      p += 8; /* binding, array element */
++      memcpy(&u32, p, 4);
++      p += 8; /* descriptorCount, descriptorType */
++      const uint32_t count = u32;
++      if (count > 32)
++         break;
++      memcpy(&u64, p, 8);
++      p += 8;
++      if (u64) { /* pImageInfo: sampler, view, layout */
++         if (u64 != count || (size_t)(end - p) < (size_t)count * 20 + 8)
++            break;
++         for (uint32_t i = 0; i < count && n + 2 <= VKR_OT_PREFETCH_MAX; i++, p += 20) {
++            memcpy(&ids[n], p, 8);
++            memcpy(&ids[n + 1], p + 8, 8);
++            n += 2;
++         }
++      }
++      memcpy(&u64, p, 8);
++      p += 8;
++      if (u64) { /* pBufferInfo: buffer, offset, range */
++         if (u64 != count || (size_t)(end - p) < (size_t)count * 24 + 8)
++            break;
++         for (uint32_t i = 0; i < count && n < VKR_OT_PREFETCH_MAX; i++, p += 24)
++            memcpy(&ids[n++], p, 8);
++      }
++      memcpy(&u64, p, 8);
++      p += 8;
++      if (u64) { /* pTexelBufferView */
++         if (u64 != count || (size_t)(end - p) < (size_t)count * 8)
++            break;
++         for (uint32_t i = 0; i < count && n < VKR_OT_PREFETCH_MAX; i++, p += 8)
++            memcpy(&ids[n++], p, 8);
++      }
++   }
++   if (n)
++      vkr_object_table_prefetch_batch(dec->object_table, ids, n);
++}
++
++static inline void
+ vkr_cs_decoder_reset_temp_pool(struct vkr_cs_decoder *dec)
+ {
+    struct vkr_cs_decoder_temp_pool *pool = &dec->temp_pool;
+diff -r qa/src/venus/vkr_object_table.h qb/src/venus/vkr_object_table.h
+--- a/src/venus/vkr_object_table.h	2026-12-20 09:05:45.359161981 -0700
++++ b/src/venus/vkr_object_table.h	2026-12-20 09:05:45.359161981 -0700
+@@ -49,15 +49,15 @@
+    unsigned shift;
+ };
+ 
++/* Every lookup reads `dir` (and a miss reads ovf_count); insert and erase write `leaves` and `count`.  They sit on lines of their own: the stream workers and the ring decode
++ * through the first line all the time, and a line the ring thread writes on every insert and erase is pulled away from them each time (4.5k sets a frame in, 4.5k out). */
+ struct vkr_object_table {
+-   _Atomic(struct vkr_object_leaf *) *dir;
+-   struct vkr_object_hash ovf;
+-   mtx_t ovf_lock;
++   _Alignas(64) _Atomic(struct vkr_object_leaf *) *dir;
+    atomic_size_t ovf_count;
+-   size_t leaves;
++   _Alignas(64) struct vkr_object_hash ovf;
++   mtx_t ovf_lock;
++   _Alignas(64) size_t leaves;
+    size_t count;
+-   /* Bumped by every removal of an object of a cacheable type (vkr_object_cacheable), under the caller's object_mutex. */
+-   uint64_t erase_gen;
+ };
+ 
+ struct vkr_object_ref {
+@@ -115,7 +115,9 @@
+ {
+    struct vkr_object_leaf *leaf =
+       atomic_load_explicit(&table->dir[vkr_object_table_dir_index(id)], memory_order_acquire);
+-   if (!leaf || __atomic_load_n(&leaf->base, __ATOMIC_ACQUIRE) != (id >> VKR_OT_LEAF_BITS))
++   /* The leaf header is not read: a slot answers only for the ID it holds (vkr_object_slot_read compares it), and a slot of a leaf that serves another block holds that block's IDs
++    * or none, so the base check was one more cold line per lookup for an answer it could not change.  Whoever writes the slot checks the base itself (insert does). */
++   if (!leaf)
+       return NULL;
+    return &leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)];
+ }
+@@ -281,6 +283,22 @@
+       __builtin_prefetch(&leaf->slots[id & (VKR_OT_LEAF_SLOTS - 1)]);
+ }
+ 
++/* The slots of `n` IDs asked for at once: the directory entries first (independent loads, so their misses overlap), then the slots they lead to.  A lookup that follows finds its
++ * line on the way or about to be.  A prefetch only: an ID that is none changes nothing. */
++#define VKR_OT_PREFETCH_MAX 64u
++static inline void
++vkr_object_table_prefetch_batch(const struct vkr_object_table *table, const uint64_t *ids, unsigned n)
++{
++   const struct vkr_object_leaf *leaf[VKR_OT_PREFETCH_MAX];
++   if (n > VKR_OT_PREFETCH_MAX)
++      n = VKR_OT_PREFETCH_MAX;
++   for (unsigned i = 0; i < n; i++)
++      leaf[i] = atomic_load_explicit(&table->dir[vkr_object_table_dir_index(ids[i])], memory_order_relaxed);
++   for (unsigned i = 0; i < n; i++)
++      if (leaf[i])
++         __builtin_prefetch(&leaf[i]->slots[ids[i] & (VKR_OT_LEAF_SLOTS - 1)]);
++}
++
+ /* No replacement: failure (duplicate, zero, or OOM) leaves entries intact.
+  * Callers hold the context's object_mutex. */
+ static inline bool
+@@ -345,32 +363,6 @@
+    return ok;
+ }
+ 
+-/* Object types a decoder may keep a resolved reference to (vkr_object_cache): the long-lived objects descriptor writes and binds name over and over.  Descriptor sets, command
+- * buffers and pools, and pipelines (a pending job may make one) are never cached: they come and go every frame or have rules of their own in vkr_cs_decoder_lookup. */
+-static inline bool
+-vkr_object_cacheable(VkObjectType type)
+-{
+-   switch (type) {
+-   case VK_OBJECT_TYPE_BUFFER:
+-   case VK_OBJECT_TYPE_BUFFER_VIEW:
+-   case VK_OBJECT_TYPE_IMAGE:
+-   case VK_OBJECT_TYPE_IMAGE_VIEW:
+-   case VK_OBJECT_TYPE_SAMPLER:
+-   case VK_OBJECT_TYPE_PIPELINE_LAYOUT:
+-      return true;
+-   default:
+-      return false;
+-   }
+-}
+-
+-/* A cacheable object leaves the table: every cache is stale.  Callers hold the context's object_mutex. */
+-static inline void
+-vkr_object_table_note_erase(struct vkr_object_table *table, const struct vkr_object *obj)
+-{
+-   if (vkr_object_cacheable(obj->type))
+-      __atomic_store_n(&table->erase_gen, table->erase_gen + 1, __ATOMIC_RELAXED);
+-}
+-
+ /* Callers hold the context's object_mutex. Fails, changing nothing, unless
+  * the table holds this very object under this ID. */
+ static inline bool
+@@ -390,7 +382,6 @@
+          vkr_object_slot_write(slot, 0, NULL, 0, 0);
+          leaf->live--;
+          table->count--;
+-         vkr_object_table_note_erase(table, obj);
+          return true;
+       }
+       /* An ID placed in the overflow stays there even if its block's leaf
+@@ -408,7 +399,6 @@
+    table->count--;
+    atomic_store_explicit(&table->ovf_count, h->count, memory_order_release);
+    mtx_unlock(&table->ovf_lock);
+-   vkr_object_table_note_erase(table, obj);
+    return true;
+ }
+ 
+@@ -422,46 +412,4 @@
+    (void)removed;
+ }
+ 
+-/* A decoder's private cache of resolved references (the main ring's): a table lookup of an object that has not been named for a while touches three cold cache lines (directory
+- * entry, leaf header, slot), and a frame's descriptor writes name a few thousand views, samplers and buffers over and over.  Entries are valid while `gen` equals the table's
+- * erase_gen: every removal of a cacheable object bumps it, and the caller holds the context's object_mutex (which removals also hold) for as long as it uses the cache, so a
+- * hit is what the table would answer.  A decoder that does not hold the lock (a stream worker's) must not use it. */
+-#define VKR_OBJECT_CACHE_SLOTS 2048u
+-struct vkr_object_cache {
+-   uint64_t gen;
+-   struct {
+-      uint64_t id;
+-      struct vkr_object *obj;
+-      uint64_t native_handle;
+-      uint32_t type;
+-      uint32_t pad;
+-   } e[VKR_OBJECT_CACHE_SLOTS];
+-};
+-
+-static inline bool
+-vkr_object_cache_find(struct vkr_object_cache *c, const struct vkr_object_table *table, uint64_t id, struct vkr_object_ref *ref)
+-{
+-   const uint64_t gen = __atomic_load_n(&table->erase_gen, __ATOMIC_RELAXED);
+-   if (unlikely(c->gen != gen)) {
+-      memset(c->e, 0, sizeof(c->e));
+-      c->gen = gen;
+-   }
+-   __typeof__(c->e[0]) *e = &c->e[(id * UINT64_C(0x9e3779b97f4a7c15)) >> 53];
+-   if (e->id == id && id) {
+-      ref->obj = e->obj;
+-      ref->native_handle = e->native_handle;
+-      ref->type = (VkObjectType)e->type;
+-      return true;
+-   }
+-   if (!vkr_object_table_find(table, id, ref))
+-      return false;
+-   if (vkr_object_cacheable(ref->type)) {
+-      e->id = id;
+-      e->obj = ref->obj;
+-      e->native_handle = ref->native_handle;
+-      e->type = (uint32_t)ref->type;
+-   }
+-   return true;
+-}
+-
+ #endif /* VKR_OBJECT_TABLE_H */
