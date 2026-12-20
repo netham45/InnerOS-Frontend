@@ -581,7 +581,7 @@ struct client {
     struct virgl_ref *virgl_shared_refs;
     /* Detached resources of this connection that may still be referenced by renderer state (virgl_drop_ref could not model them): the connection's streams stay under the lock until
      * every one of them has resolved (virgl_retained_prune).  A full table keeps the connection under the lock for good. */
-    struct { uint32_t id; uint64_t serial; } virgl_retained[8];
+    struct { uint32_t id; uint64_t serial; unsigned cls; } virgl_retained[64];
     unsigned virgl_retained_n;
     bool virgl_retained_overflow;
     struct virgl_resource_waiter *virgl_submit_waiters;
@@ -3176,6 +3176,10 @@ static atomic_uint virgl_decodes_outside, virgl_decodes_inside;   /* streams dec
  * bindings, one retiring, a backing with bindings.  Counted per stream that was not widen and logged with the long holds: they say which class keeps the lock. */
 enum { VIRGL_NW_CLIENT, VIRGL_NW_ALIAS, VIRGL_NW_BLOB, VIRGL_NW_RETAINED, VIRGL_NW_RETIRING, VIRGL_NW_BACKING, VIRGL_NW_COUNT };
 static atomic_uint virgl_nonwide_why[VIRGL_NW_COUNT];
+/* what kept connections under the lock through virgl_retained: detached resources marked by class (alias, blob, backing, other), resolved, and how often the table was full */
+static atomic_uint virgl_retain_marks[4], virgl_retain_resolved, virgl_retain_overflows;
+static _Thread_local unsigned virgl_widen_list_n, virgl_widen_list_cls;
+static _Thread_local bool virgl_widen_list_full;
 static _Thread_local unsigned virgl_widen_why;
 static _Thread_local const char *virgl_hold_stage;    /* what the thread was doing when the long hold ended (the slow-request stage) */
 #if PS5WL_GPUD_PHASE_HIST
@@ -3211,6 +3215,12 @@ static void virgl_hold_report(void)
                atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_CLIENT], memory_order_relaxed), atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_ALIAS], memory_order_relaxed),
                atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_BLOB], memory_order_relaxed), atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_RETAINED], memory_order_relaxed),
                atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_RETIRING], memory_order_relaxed), atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_BACKING], memory_order_relaxed));
+    if ((n & (n - 1)) == 0 || ns >= 250000000ull)
+        ps5log("gpud lock-hold: retained detached resources marked: alias %u, blob %u, backing %u, other %u; resolved %u; table full %u times; the connection of this stream held %u (first: class %u, full %d)",
+               atomic_load_explicit(&virgl_retain_marks[0], memory_order_relaxed), atomic_load_explicit(&virgl_retain_marks[1], memory_order_relaxed),
+               atomic_load_explicit(&virgl_retain_marks[2], memory_order_relaxed), atomic_load_explicit(&virgl_retain_marks[3], memory_order_relaxed),
+               atomic_load_explicit(&virgl_retain_resolved, memory_order_relaxed), atomic_load_explicit(&virgl_retain_overflows, memory_order_relaxed),
+               virgl_widen_list_n, virgl_widen_list_cls, (int)virgl_widen_list_full);
 }
 static void virgl_prebind(struct client *c)
 {
@@ -3514,6 +3524,7 @@ static void virgl_retained_prune(struct client *c)
         if (same && res->retained_bindings && virgl_renderer_resource_may_have_bindings(res->id)) { i++; continue; }
         if (same) res->retained_bindings = false;
         c->virgl_retained[i] = c->virgl_retained[--c->virgl_retained_n];
+        atomic_fetch_add_explicit(&virgl_retain_resolved, 1, memory_order_relaxed);
     }
 }
 
@@ -3521,6 +3532,11 @@ static bool virgl_claim_shared(struct client *c, bool decode)
 {
     if (c->virgl_retained_n) virgl_retained_prune(c);
     unsigned why = c->virgl_retained_n || c->virgl_retained_overflow ? 1u << VIRGL_NW_CLIENT : 0;
+    if (decode) {
+        virgl_widen_list_n = c->virgl_retained_n;
+        virgl_widen_list_cls = c->virgl_retained_n ? c->virgl_retained[0].cls : 0;
+        virgl_widen_list_full = c->virgl_retained_overflow;
+    }
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
         struct gpud_virgl_resource *res = ref->resource;
         *virgl_access_owner(res) = c;
@@ -4430,12 +4446,17 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
             retain = virgl_watch_binding(resource);
             if (!retain) {
                 /* Keep unresolved classes on the old narrow path. */
-                if (c->virgl_retained_n < 8) {
+                const unsigned cls = (resource->external_alias && !resource->venus_import) ? 0 : resource->blob_size ? 1 :
+                                     (resource->backing_attached || resource->backing_busy) ? 2 : 3;
+                atomic_fetch_add_explicit(&virgl_retain_marks[cls], 1, memory_order_relaxed);
+                if (c->virgl_retained_n < 64) {
                     c->virgl_retained[c->virgl_retained_n].id = resource->id;
                     c->virgl_retained[c->virgl_retained_n].serial = resource->serial;
+                    c->virgl_retained[c->virgl_retained_n].cls = cls;
                     c->virgl_retained_n++;
                 } else {
                     c->virgl_retained_overflow = true;
+                    atomic_fetch_add_explicit(&virgl_retain_overflows, 1, memory_order_relaxed);
                 }
                 resource->retained_bindings = true;
             }
