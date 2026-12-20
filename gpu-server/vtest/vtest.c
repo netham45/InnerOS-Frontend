@@ -45,6 +45,7 @@ static void ps5log(const char *fmt, ...)
 #include "unix_listener.h"
 #include "vtest_protocol.h"
 #include "gpud_fair_lock.h"
+#include "gpud_query_retry.h"
 #include "gpud_renderer_wait.h"
 #include "gpud_dispatch_trace.h"
 #include "gpud_submit_diag.h"
@@ -1870,6 +1871,8 @@ static struct ph_hist ph_lock_wait;                     /* virgl_lock: every acq
 static struct ph_hist ph_lock_hold;                     /* virgl_lock: every hold segment (acquire -> release; a compile release ends a segment) */
 static struct ph_hist ph_poll_rt;                       /* accept thread: fence queue dispatch and any ctx0 query work */
 static atomic_uint_fast64_t ph_poll_pipe, ph_poll_timeout_pending, ph_poll_timeout_idle, ph_poll_other;
+static atomic_uint_fast64_t ph_qpoll_ok, ph_qpoll_busy, ph_qpoll_blocked;   /* an owner's poll of its query-gated fences: retired / the renderer lock was not free / a query had no result yet */
+static struct ph_hist ph_qpoll_wait;                    /* owner: the first poll that retired nothing -> the poll that retired the fences (query-gated fences only) */
 static atomic_uint_fast64_t ph_fences_retired, ph_retire_callbacks;
 static atomic_uint_fast64_t ph_gl_sec_ns[6];   /* vrend_draw_vbo_impl sections, see patch 0058 */
 static atomic_uint_fast64_t ph_gl_submits, ph_gl_submit_ns, ph_gl_draw_n, ph_gl_draw_ns, ph_gl_gldraw_ns, ph_gl_shader_n, ph_gl_shader_ns, ph_gl_link_n, ph_gl_link_ns;
@@ -2240,6 +2243,18 @@ static void ph_report(uint64_t interval_ms)
                (unsigned long long)callbacks, (unsigned long long)retired,
                (unsigned long long)pipe, (unsigned long long)tmo_pending, (unsigned long long)tmo_idle,
                (unsigned long long)other, atomic_load(&virgl_pending_fences));
+    {   /* the query-gated fences' owner polls (gpud_query_retry.h): how many ran, how many found the renderer lock taken or a query without a result, and how long a fence waited for the poll that retired it */
+        struct ph_snapshot qw;
+        ph_take(&ph_qpoll_wait, &qw);
+        const uint64_t qok = atomic_exchange_explicit(&ph_qpoll_ok, 0, memory_order_relaxed);
+        const uint64_t qbusy = atomic_exchange_explicit(&ph_qpoll_busy, 0, memory_order_relaxed);
+        const uint64_t qblocked = atomic_exchange_explicit(&ph_qpoll_blocked, 0, memory_order_relaxed);
+        if (qok || qbusy || qblocked)
+            PH_LOG("gpud phase-hist interval_ms=%llu query-poll retired=%llu lock_busy=%llu blocked=%llu | retry_wait_us n=%llu p50=%llu p95=%llu max=%llu",
+                   (unsigned long long)interval_ms, (unsigned long long)qok, (unsigned long long)qbusy, (unsigned long long)qblocked,
+                   (unsigned long long)qw.n, (unsigned long long)ph_percentile_us(&qw, 50), (unsigned long long)ph_percentile_us(&qw, 95),
+                   (unsigned long long)(qw.max_ns / 1000u));
+    }
     {   /* the renderer lock: its queue, its holders, and what the retire poll pays for it */
         struct ph_snapshot lw, lh, pr;
         ph_take(&ph_lock_wait, &lw);
@@ -7485,6 +7500,10 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
     bool put_header = false, push_header = false;
     uint64_t virgl_query_due = 0;
+    unsigned virgl_query_failures = 0;   /* owner polls in a row that retired nothing (gpud_query_retry.h) */
+#if PS5WL_GPUD_PHASE_HIST
+    uint64_t virgl_query_first_fail_ns = 0;
+#endif
 #endif
 #if PS5WL_GPUD_VTEST_TRACE
     uint64_t last_started_ms = now_ms(), last_ended_ms = last_started_ms;
@@ -7554,7 +7573,22 @@ static void *client_main(void *opaque)
         if ((pfd[1].revents & POLLIN) || (virgl_query_due && virgl_query_due <= now_ms())) {
             bool retry = false;
             const bool serviced = virgl_poll_client_queries(c, &retry);
-            virgl_query_due = !serviced || retry ? now_ms() + 20 : 0;
+#if PS5WL_GPUD_PHASE_HIST
+            if (!serviced) atomic_fetch_add_explicit(&ph_qpoll_busy, 1, memory_order_relaxed);
+            else if (retry) atomic_fetch_add_explicit(&ph_qpoll_blocked, 1, memory_order_relaxed);
+            else atomic_fetch_add_explicit(&ph_qpoll_ok, 1, memory_order_relaxed);
+            if (serviced && !retry && virgl_query_failures) ph_record(&ph_qpoll_wait, ph_now_ns() - virgl_query_first_fail_ns);
+            if (!virgl_query_failures && (!serviced || retry)) virgl_query_first_fail_ns = ph_now_ns();
+#endif
+            if (serviced && !retry) {
+                virgl_query_failures = 0;
+                virgl_query_due = 0;
+            } else {
+                /* the poll retired nothing: the renderer lock was not free (a short wait: its holder is in the middle of a submit) or a query had no
+                 * result yet (a backed-off wait).  A fixed 20 ms here made every KWin composite beside a game two vblanks late. */
+                virgl_query_failures += virgl_query_failures < 64;
+                virgl_query_due = now_ms() + gpud_query_retry_ms(virgl_query_failures, !serviced);
+            }
         }
 #endif
         if (!(pfd[0].revents & POLLIN)) {

@@ -278,6 +278,8 @@ if not meson.is_cross_build()
     test('fair-lock', executable('fair-lock-test', 'tests/fair-lock.c',
       c_args: ['-D_POSIX_C_SOURCE=200809L'], override_options: ['b_ndebug=false'],
       include_directories: [inc, include_directories('vtest')], dependencies: threads))
+    test('query-retry', executable('query-retry-test', 'tests/query-retry.c',
+      override_options: ['b_ndebug=false'], include_directories: [inc, include_directories('vtest')]))
   endif
   if host_machine.system() == 'linux'
     test('timeline-send', executable('timeline-send-test', 'tests/timeline-send.c',
