@@ -2909,3 +2909,29 @@ Fix: Mesa 0144 (`deps/mesa/README.md`): a sync wait of 20 ms and more lets go of
 (`gpud renderer-wait:`), RADV says what a wait of 2 s waits for.  What the next log must show after a freeze: `radv/ps5: a wait on 1 sync(s) has lasted ... a signal has not been
 submitted ...` (the cause: a signal nobody submits, with the lock `let go`), no `stall-sample virgl_lock held_ms>5000`, KWin's submits continuing.  If a `lock kept` line comes with it,
 the path did not allow the release (`virgl_unlock_armed` / vrend's conditions) and the lock is still held.
+
+## The second freeze family: a declined import quarantined KWin's context (collector pf95b, the two sessions with `vgpu fences emitted` 400 -> 13 000 a second, 2026-12-19/20)
+
+Cause: vrend declined a client's 500x500 B10G10R10X2 (format 233) dmabuf (`PIPE_RESOURCE_SET_TYPE`, `SUBMIT_STATUS` errno 45, gpud `virgl submit2 rejected ... renderer_rc=45`) once per frame; four in a
+row were counted by the core as four consecutive renderer errors and quarantined KWin's context 2 until CTX_DESTROY (`gpu virgl renderer quarantined id=2 consecutive=4 last_status=45`, every later
+submit answered 0x1205 `renderer-quarantined`).  KWin then retried TRANSFER_FROM_HOST_3D (0x206, gpud `TRANSFER_GET` 176 000-206 000 per 15 s against 60, `fences answered=191 493`, max_ctx=2) with
+nothing presented (`gpipe pump writ=0`).  The core now treats errno 45 as a DECLINE (lkl-freebsd 4f51377dd9: logged `gpu virgl renderer declined`, never counted; four EINVAL-type errors still
+quarantine).  Quarantines of the other kind (EINVAL, 12 in the log) are older sessions' and unchanged.
+
+## Spotify's video, what the collector log and the guest's read-only data say (2026-12-20)
+
+Not diagnosed.  What was checked, and found clean, in the 41-minute Spotify session (pf199, session 108): no `submit2 rejected`, `first refusal`, `submit error`, `renderer quarantined`, no failed Venus
+blob (`fail=0` everywhere), `guest-gpu err=2` for the whole session (two kworker errors at boot: command 0x104, `why=none`), no `virtio_gpu` kernel error during playback in the guest's journal
+(boots -5 to -3 hold none from Spotify's boots; the `kwin_wayland ... stream-rejected` lines are the vkcube imports of the other sessions), `linear shared_live=0` (no Venus alias), Spotify's four
+GL contexts (id 22, 23, 18 and one 4 s Venus context at 231 s that is the probe) create 700-900 resources per 15 s (about 50 a second: a new texture and staging buffer per video frame) and
+`COPY_TRANSFER3D` of 1.7 ms average, all answered.  Spotify's own `chrome_debug.log` (flatpak data dir) holds one line: `PipelineStatus::DEMUXER_ERROR_NO_SUPPORTED_STREAMS` (media/filters/
+ffmpeg_demuxer.cc), the Steam webhelper logs `ffmpeg_common.cc: Unsupported pixel format: -1` in three of the boots: Chromium's own media pipeline reports a stream it cannot demux; a
+video that never reaches the GPU would show only its preview.  [INFERENCE: not shown that this is the video the user means.]  The flatpak (`com.spotify.Client`, runtime 25.08, Mesa 26.2.8) lists
+`org.freedesktop.Platform.codecs-extra` 25.08-extra and `org.chromium.Chromium.Codecs`; no ffmpeg-full extension.
+
+Host check of the upload path that a video takes (what a failing allocation or a wrong stride would corrupt): `tests/vrend-video/run.py` (`client.c`): Mesa 26.2.0's virgl driver (the two
+conformance patches) -> gpud-host (every `core/patches` patch, vrend on Zink over lavapipe): I420 and NV12 planes (R8, RG8) and RGBA8, BGRA8, RGB565, R16 frames at 8 frame sizes (odd chroma,
+widths that are not multiples of 4, 1920x1080) under ROW_LENGTH (plain, 16- and 64-padded), alignment 1 and 4, SKIP_PIXELS/ROWS, glTexImage2D and glTexSubImage2D, from memory and from a
+pixel-unpack buffer, a new texture per frame and the old one deleted, every texel read back through a shader: 144 cases x 3-40 frames, 0 mismatches; the control (one expected texel wrong) is
+caught in all 144.  So the vtest path of vrend uploads and samples these frames correctly.  Not covered: the guest's virtio-gpu path (the core's resource backings, ATTACH_RUNS, staging and
+COPY_TRANSFER3D, which the vtest winsys does not use), Chromium's own code, and the console's RADV.
