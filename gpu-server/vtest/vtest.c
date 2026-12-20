@@ -3159,7 +3159,10 @@ static _Thread_local uint64_t ph_lock_acquired_ns;      /* this thread's current
  * deferred-fence flush), so the context is never current on two threads. */
 static _Thread_local struct client *virgl_owner_req;   /* the connection this thread is serving between virgl_owner_enter and virgl_owner_leave */
 static _Thread_local void *virgl_prebound_gl;           /* vrend's handle of the context this thread bound ahead of the lock, NULL: none */
-static _Thread_local bool virgl_lane_ctx0;              /* the current lock section is a ctx0 one (virgl_begin) */
+/* Which context serves the current lock section (virgl_enter_for / virgl_end): a guest section (the connection's own context, or none), a host section on the owner thread's guest context, on
+ * the thread's own host context (a thread with no guest context: a retire worker, the accept thread's poll), or, when that context cannot be made, ctx0's under the lock (the old lease). */
+enum virgl_lane { VIRGL_LANE_GUEST, VIRGL_LANE_HOST_ON_GUEST, VIRGL_LANE_HOST_HELPER, VIRGL_LANE_CTX0 };
+static _Thread_local enum virgl_lane virgl_lane;
 static _Thread_local uint64_t virgl_hold_long_ns;       /* a hold of at least VIRGL_HOLD_LONG_NS ended: reported after the unlock */
 #define VIRGL_HOLD_LONG_NS 5000000ull
 static atomic_uint virgl_hold_long_count;
@@ -3204,8 +3207,23 @@ static bool virgl_enter_for(bool try_only, bool bind_ctx0, unsigned wait_ms)
 #if PS5WL_GPUD_PHASE_HIST
     const uint64_t ph_lock_t0 = ph_now_ns();
 #endif
-    if (!try_only && !bind_ctx0 && virgl_owner_req && !virgl_prebound_gl && virgl_owner_req->virgl_gl)
-        virgl_prebind(virgl_owner_req);      /* off the lock */
+    /* A host section (virgl_begin: a resource publication, an unref's storage, a context's teardown: work that needs some GL context and no particular one) is served by the owner
+     * thread's own guest context, which stays current, or by a context of the thread's own: either is bound before the lock is taken, so no EGL call runs under it and no thread shares
+     * ctx0's context.  A guest section binds the connection's context ahead of the lock as before. */
+    enum virgl_lane lane = VIRGL_LANE_GUEST;
+    if (bind_ctx0) {
+        lane = VIRGL_LANE_CTX0;
+        if (virgl_owner_req && virgl_owner_req->virgl_gl) {
+            if (!virgl_prebound_gl) virgl_prebind(virgl_owner_req);
+            if (virgl_prebound_gl) lane = VIRGL_LANE_HOST_ON_GUEST;
+        }
+        if (lane == VIRGL_LANE_CTX0 && virgl_renderer_thread_gl_prepare()) {
+            virgl_renderer_thread_gl_bind();
+            lane = VIRGL_LANE_HOST_HELPER;
+        }
+    } else if (!try_only && virgl_owner_req && !virgl_prebound_gl && virgl_owner_req->virgl_gl) {
+        virgl_prebind(virgl_owner_req);
+    }
     if (try_only) {
         if (wait_ms ? virgl_registry_timedlock(wait_ms) : virgl_registry_trylock())
             return false;
@@ -3219,8 +3237,8 @@ static bool virgl_enter_for(bool try_only, bool bind_ctx0, unsigned wait_ms)
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held++;
 #endif
-    virgl_lane_ctx0 = bind_ctx0;
-    if (bind_ctx0) {
+    virgl_lane = lane;
+    if (lane == VIRGL_LANE_CTX0) {
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_stage_set(SLOW_VREND_BIND);
 #endif
@@ -3268,16 +3286,19 @@ static void virgl_end(void)
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VREND_UNBIND);
 #endif
-    /* A thread that bound its connection's context ahead of the lock keeps it through guest sections; a ctx0 section, or a thread that did not, unbinds under the lock. */
-    const bool lane0 = virgl_lane_ctx0;
-    if (lane0 || !virgl_prebound_gl) virgl_unbind_current();
+    /* A thread that bound a context ahead of the lock keeps it through the section (a guest section's own, a host section's own or its helper); only the old ctx0 lease, or a section on
+     * a thread that bound nothing (or whose context was destroyed in it), unbinds under the lock. */
+    const enum virgl_lane lane = virgl_lane;
+    if ((lane == VIRGL_LANE_CTX0 || (lane != VIRGL_LANE_HOST_HELPER && !virgl_prebound_gl)) && !virgl_renderer_thread_gl_is_current())
+        virgl_unbind_current();      /* (a thread whose own host context is the one current has nothing to give up) */
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
     virgl_hold_close();
     virgl_registry_unlock();
     virgl_hold_report();
-    if (lane0 && virgl_prebound_gl) (void)virgl_renderer_bind_gl_handle(virgl_prebound_gl);   /* the ctx0 section took it away: back, off the lock */
+    if (lane != VIRGL_LANE_HOST_HELPER && virgl_prebound_gl) (void)virgl_renderer_bind_gl_handle(virgl_prebound_gl);   /* a no-op unless vrend switched elsewhere inside the section (ctx0, another context): back, off the lock */
+    else if (lane == VIRGL_LANE_HOST_HELPER) virgl_renderer_thread_gl_bind();                                             /* and a retire's fence bound a guest context: the helper again */
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -3718,6 +3739,9 @@ static void virgl_destroy_guest_context(struct client *c)
     virgl_unlock_armed = true;
     virgl_renderer_context_destroy(c->virgl_ctx);
     while (c->virgl_shared_refs) virgl_drop_binding_ref(c->virgl_shared_refs);
+    /* the context is gone: no thread may bind its handle again */
+    if (virgl_prebound_gl == c->virgl_gl) virgl_prebound_gl = NULL;
+    c->virgl_gl = NULL;
     virgl_unlock_armed = false;
     c->virgl_submitting = false;
     virgl_contexts_destroyed++;
@@ -6105,12 +6129,17 @@ again:;
             sync_trace("virgl deferred fence refused ctx=%u fence=%llu rc=%d", todo[i].ctx, (unsigned long long)todo[i].fence, rc);
             virgl_write_context_fence(NULL, todo[i].ctx, 0, UINT64_MAX);
         }
-        pthread_mutex_unlock(&todo[i].owner->virgl_owner_lock);
+    }
+    if (n) {
+        /* vrend bound those contexts on this thread: free the last before an owner can run (its context may not be current on two threads) */
+        virgl_unbind_current();
+        for (unsigned i = 0; i < n; i++)
+            pthread_mutex_unlock(&todo[i].owner->virgl_owner_lock);
     }
     if (busy) {
         virgl_end();                 /* the busy owner is in a request: let it finish it, without the lock */
         usleep(200);
-        virgl_begin();
+        virgl_begin_guest();
         goto again;
     }
 }
@@ -6807,11 +6836,20 @@ static void *virgl_proof_main(void *unused)
         c->virgl_proof_running = true;
         pthread_mutex_unlock(&virgl_proof_lock);
 
+        (void)virgl_renderer_thread_gl_prepare();     /* this worker's host context, made off the lock: a context's destroy binds one (vrend), and with its own it can let the lock go for that */
         uint32_t status = VR_PROOF_PENDING;
         if (!pthread_mutex_trylock(&c->virgl_owner_lock)) {
-            if (virgl_enter(true, true)) {
+            /* The retire step runs on the connection's own context, bound before the lock and released after it (the owner is idle: it holds nothing while we hold its lock); with none,
+             * on this thread's own host context. */
+            const bool own = c->virgl_gl && virgl_renderer_bind_gl_handle(c->virgl_gl);
+            if (own) virgl_prebound_gl = c->virgl_gl;
+            if (virgl_enter(true, !own)) {
                 status = virgl_retire_step(c);
                 virgl_end();
+            }
+            if (own) {
+                virgl_prebound_gl = NULL;
+                virgl_unbind_current();
             }
             pthread_mutex_unlock(&c->virgl_owner_lock);
         }
@@ -7077,7 +7115,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             /* The private EGL context just needs the live display and share
              * root. The client is joined before renderer teardown. */
             virgl_renderer_gl_context prepared = virgl_renderer_prepare_guest_gl(c->name);
-            virgl_begin();
+            virgl_begin_guest();      /* nothing to bind: the new context binds itself in publish */
             uint32_t id = virgl_next_ctx < 0x80000000u ? virgl_next_ctx++ : 0;
             int rc = virgl_renderer_publish_guest_gl(id, p[0], strlen(c->name),
                                                      c->name, prepared);
@@ -8115,7 +8153,8 @@ static void *client_main(void *opaque)
     if (c->ctx) gpud_core_context_destroy(c->ctx);
 #ifdef PS5WL_GPUD
     if (c->virgl_ctx) {
-        pthread_mutex_lock(&c->virgl_owner_lock);
+        virgl_owner_enter(c);
+        (void)virgl_renderer_thread_gl_prepare();     /* off the lock; see virgl_proof_main */
         const bool peer_idle = !c->virgl_retire_enabled ||
             (!c->virgl_refs && !c->virgl_shared_refs) || virgl_peer_idle(c);
         virgl_begin();
@@ -8155,7 +8194,7 @@ static void *client_main(void *opaque)
         c->virgl_owned = NULL;
         c->virgl_ctx = 0;
         virgl_end();
-        pthread_mutex_unlock(&c->virgl_owner_lock);
+        virgl_owner_leave(c);
     }
 #endif
     pthread_mutex_lock(&c->mutex);

@@ -1,0 +1,208 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: a thread without a guest context has a GL context of its own for the embedder's host sections; force_ctx_0 binds it, not ctx0's
+
+virgl_renderer_thread_gl_prepare() makes a surfaceless context in the share group once per thread (without the embedder's lock), virgl_renderer_thread_gl_bind() makes it current and drops vrend's notion of a current guest context. vrend_renderer_force_ctx_0() uses it on a thread that has one. The contexts are destroyed in vrend_renderer_fini. A context's destroy lends the embedder's lock for the bind that frees the rest, on a thread that has a host context of its own (ctx0's is one for the process, and the lock is what keeps two threads from binding it). Host tests: PS5WL_TEST_HOST_BIND_LOG logs, per bind of a host-section context after the arm, whether the binding thread held the embedder's lock.
+---
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -655,6 +655,22 @@
+    return handle && vrend_hw_switch_context(handle, true);
+ }
+ 
++bool virgl_renderer_thread_gl_prepare(void)
++{
++   return state.vrend_initialized && vrend_thread_gl_prepare();
++}
++
++void virgl_renderer_thread_gl_bind(void)
++{
++   if (state.vrend_initialized)
++      vrend_thread_gl_bind();
++}
++
++bool virgl_renderer_thread_gl_is_current(void)
++{
++   return state.vrend_initialized && vrend_thread_gl_is_current();
++}
++
+ void virgl_renderer_ctx_attach_resource(int ctx_id, int res_handle)
+ {
+    TRACE_FUNC();
+@@ -832,8 +848,22 @@
+ #include <dlfcn.h>
+ #include <stdatomic.h>
+ #include <time.h>
++static void test_bind_log(void)
++{
++   const char *path = getenv("PS5WL_TEST_HOST_BIND_LOG"), *arm = getenv("PS5WL_TEST_WAIT_ARM");
++   if (!vrend_binding_host || !path || (arm && access(arm, F_OK)))
++      return;
++   int (*state_fn)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_gpud_test_lock_state");
++   FILE *f = fopen(path, "a");
++   if (f) {
++      fprintf(f, "%d\n", state_fn ? (state_fn() & 1) : 0);     /* one line per bind of a host-section context: whether this thread held the embedder's lock */
++      fclose(f);
++   }
++}
++
+ static void test_bind_stall(void)
+ {
++   test_bind_log();
+    static atomic_int done;
+    const char *ms = getenv("PS5WL_TEST_BIND_STALL_MS"), *arm = getenv("PS5WL_TEST_WAIT_ARM");
+    if (!ms || !arm || access(arm, F_OK) || atomic_exchange(&done, 1))
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -350,6 +350,13 @@
+  * so and unbinds it (vrend_winsys_make_context_current(NULL)) before another thread may use it. */
+ VIRGL_EXPORT void *virgl_renderer_context_gl_handle(uint32_t ctx_id);
+ VIRGL_EXPORT bool virgl_renderer_bind_gl_handle(void *handle);
++/* ps5wl: a GL context of the calling thread's own, for a thread that serves embedder work and has no guest context (a retire worker, a poll): prepare makes it once (call it without the
++ * embedder's lock: it creates an EGL context), bind makes it current and drops vrend's notion of a current guest context (call it without the lock too).  virgl_renderer_force_ctx_0
++ * binds it, not ctx0's context, on a thread that has one. */
++VIRGL_EXPORT bool virgl_renderer_thread_gl_prepare(void);
++VIRGL_EXPORT void virgl_renderer_thread_gl_bind(void);
++/* True when the calling thread's own host context is the one current on it. */
++VIRGL_EXPORT bool virgl_renderer_thread_gl_is_current(void);
+ 
+ VIRGL_EXPORT void virgl_renderer_ctx_attach_resource(int ctx_id, int res_handle);
+ VIRGL_EXPORT void virgl_renderer_ctx_detach_resource(int ctx_id, int res_handle);
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -9983,6 +9983,9 @@
+    return EINVAL;
+ }
+ 
++static void vrend_thread_gl_fini(void);
++static bool vrend_thread_gl_valid(void);
++
+ void
+ vrend_renderer_fini(void)
+ {
+@@ -10002,6 +10005,7 @@
+ 
+    vrend_async_fini();
+    vrend_blocking_pool_fini();
++   vrend_thread_gl_fini();
+    vrend_destroy_context(vrend_state.ctx0);
+ 
+    current_ctx = NULL;
+@@ -10184,8 +10188,14 @@
+    ctx->sub = NULL;
+    ctx->sub0 = NULL;
+ 
+-   if (ctx->ctx_id)
++   if (ctx->ctx_id) {
++      /* ps5wl: the bind of a context to free the rest with is an EGL call: the embedder's lock is let go for it when its hook allows (a connection's teardown arms it) */
++      /* only for a thread that has a host context of its own: ctx0's context is one for the whole process, and the lock is what keeps two threads from binding it at once */
++      const bool lent = vrend_thread_gl_valid() && vrend_blocking.release && vrend_blocking.release(vrend_blocking.cookie);
+       vrend_renderer_force_ctx_0();
++      if (lent)
++         vrend_blocking.reacquire(vrend_blocking.cookie);
++   }
+ 
+    vrend_free_fences_for_context(ctx);
+ 
+@@ -15784,11 +15794,89 @@
+ }
+ 
+ 
++/* ps5wl: a thread that has no guest context of its own and still needs a GL context for a section of embedder work (a retire worker, the accept thread's poll) has one of its own,
++ * made before the embedder's lock is taken (virgl_renderer_thread_gl_prepare) and made current before it too (virgl_renderer_thread_gl_bind): no EGL call runs under the lock for it and
++ * no thread ever shares ctx0's context.  It is in the share group; GL objects that are not shared (FBOs, VAOs, queries) are not ctx0's and are not used through it.  The contexts are
++ * destroyed at vrend_renderer_fini (a thread that outlives that makes a new one: the generation). */
++static virgl_gl_context vrend_create_sub_gl_context(bool shared);
++static pthread_mutex_t vrend_thread_gl_lock = PTHREAD_MUTEX_INITIALIZER;
++static virgl_gl_context *vrend_thread_gl_list;
++static unsigned vrend_thread_gl_count, vrend_thread_gl_cap, vrend_thread_gl_gen = 1;
++static _Thread_local virgl_gl_context vrend_thread_gl;
++static _Thread_local unsigned vrend_thread_gl_my_gen;
++_Thread_local bool vrend_binding_host;      /* the bind in progress is a host-section one (host tests: gpu-server/tests/vrend-wait) */
++
++static bool vrend_thread_gl_valid(void)
++{
++   return vrend_thread_gl && vrend_thread_gl_my_gen == __atomic_load_n(&vrend_thread_gl_gen, __ATOMIC_ACQUIRE);
++}
++
++bool vrend_thread_gl_prepare(void)
++{
++   if (vrend_thread_gl_valid())
++      return true;
++   virgl_gl_context gl = vrend_create_sub_gl_context(true);
++   if (!gl)
++      return false;
++   pthread_mutex_lock(&vrend_thread_gl_lock);
++   if (vrend_thread_gl_count == vrend_thread_gl_cap) {
++      const unsigned cap = vrend_thread_gl_cap ? vrend_thread_gl_cap * 2 : 8;
++      virgl_gl_context *list = realloc(vrend_thread_gl_list, cap * sizeof(*list));
++      if (!list) {
++         pthread_mutex_unlock(&vrend_thread_gl_lock);
++         vrend_clicbs->destroy_gl_context(gl);
++         return false;
++      }
++      vrend_thread_gl_list = list;
++      vrend_thread_gl_cap = cap;
++   }
++   vrend_thread_gl_list[vrend_thread_gl_count++] = gl;
++   vrend_thread_gl_my_gen = vrend_thread_gl_gen;
++   pthread_mutex_unlock(&vrend_thread_gl_lock);
++   vrend_thread_gl = gl;
++   return true;
++}
++
++void vrend_thread_gl_bind(void)
++{
++   if (!vrend_thread_gl_valid())
++      return;
++   vrend_forget_current_context();
++   if (eglGetCurrentContext() == (EGLContext)vrend_thread_gl)
++      return;
++   vrend_binding_host = true;
++   vrend_clicbs->make_current(vrend_thread_gl);
++   vrend_binding_host = false;
++}
++
++bool vrend_thread_gl_is_current(void)
++{
++   return vrend_thread_gl_valid() && eglGetCurrentContext() == (EGLContext)vrend_thread_gl;
++}
++
++static void vrend_thread_gl_fini(void)
++{
++   pthread_mutex_lock(&vrend_thread_gl_lock);
++   for (unsigned i = 0; i < vrend_thread_gl_count; i++)
++      vrend_clicbs->destroy_gl_context(vrend_thread_gl_list[i]);
++   free(vrend_thread_gl_list);
++   vrend_thread_gl_list = NULL;
++   vrend_thread_gl_count = vrend_thread_gl_cap = 0;
++   __atomic_add_fetch(&vrend_thread_gl_gen, 1, __ATOMIC_RELEASE);
++   pthread_mutex_unlock(&vrend_thread_gl_lock);
++}
++
+ void vrend_renderer_force_ctx_0(void)
+ {
+    TRACE_FUNC();
++   if (vrend_thread_gl_valid()) {      /* ps5wl: a thread with its own host context uses it, not ctx0's */
++      vrend_thread_gl_bind();
++      return;
++   }
+    vrend_forget_current_context();
++   vrend_binding_host = true;
+    vrend_hw_switch_context(vrend_state.ctx0, true);
++   vrend_binding_host = false;
+ }
+ 
+ void vrend_renderer_get_rect(struct pipe_resource *pres,
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -561,6 +561,10 @@
+ 
+ void vrend_renderer_force_ctx_0(void);
+ void vrend_forget_current_context(void);
++bool vrend_thread_gl_prepare(void);
++void vrend_thread_gl_bind(void);
++bool vrend_thread_gl_is_current(void);
++extern _Thread_local bool vrend_binding_host;
+ 
+ void vrend_renderer_get_rect(struct pipe_resource *pres,
+                              const struct iovec *iov, unsigned int num_iovs,
