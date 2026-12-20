@@ -46,6 +46,7 @@ CCMD_COPY_TRANSFER3D = 45
 COPY_SYNC, COPY_FROM_HOST = 1, 2
 F_R8, F_RG8, F_RGBA8, F_BUFFER = 64, 65, 67, 64
 F_RGB10 = 8                                   # VIRGL_FORMAT_R10G10B10A2_UNORM: the 426x320 / 480x360 frames of Spotify's video (collector pf209, `gpud res create`)
+BIND_RENDER_TARGET = 1 << 1
 BIND_SAMPLER_VIEW = 1 << 3
 BIND_SPOTIFY_VIDEO = 0x14000a                 # render target | sampler view | scanout | shared: the bind flags those frames are created with
 PAGE = 4096
@@ -296,6 +297,41 @@ class Client(threading.Thread):
             data.extend(part)
         return bytes(data)
 
+    def clear_frame(self, w, h, fmt, bind, n):
+        """The render half of Spotify's overlay frames, on the host's GL: a surface of the texture as the framebuffer, a CLEAR to a colour whose 10-bit (or 8-bit) channels are known, then the texture
+        copied back (COPY_TRANSFER3D FROM_HOST) and every texel compared with the packed colour: R in the low bits for R10G10B10A2, bytes R G B A for R8G8B8A8."""
+        tex, truns = self.create(2, fmt, bind | BIND_RENDER_TARGET, w, h, w * h * 4)
+        rb, rb_runs = self.create(0, F_BUFFER, 16, w * h * 4, 1, w * h * 4)
+        if fmt == F_RGB10:
+            chan = [self.rng.randrange(1024), self.rng.randrange(1024), self.rng.randrange(1024), self.rng.randrange(4)]
+            colour = [chan[0] / 1023.0, chan[1] / 1023.0, chan[2] / 1023.0, chan[3] / 3.0]
+            texel = chan[0] | chan[1] << 10 | chan[2] << 20 | chan[3] << 30
+            want = struct.pack('=I', texel) * (w * h)
+        else:
+            chan = [self.rng.randrange(256) for _ in range(4)]
+            colour = [c / 255.0 for c in chan]
+            want = bytes(chan) * (w * h)
+        self.surfaces = getattr(self, 'surfaces', 0) + 1
+        surf = 7000 + self.surfaces
+        words = [1 | (8 << 8) | (5 << 16), surf, tex, fmt, 0, 0,                                         # CREATE_OBJECT SURFACE: handle, resource, format, level, layers
+                 5 | (3 << 16), 1, 0, surf,                                                           # SET_FRAMEBUFFER_STATE: one colour buffer, no depth
+                 7 | (8 << 16), 0x4] + [struct.unpack('=I', struct.pack('=f', c))[0] for c in colour] + [0, 0, 0]   # CLEAR PIPE_CLEAR_COLOR0
+        if self.submit(words) != 0:
+            raise RuntimeError('clear submit refused (fmt %d)' % fmt)
+        if self.submit([cmd0(CCMD_COPY_TRANSFER3D, 14), tex, 0, 0, w * 4, 0, 0, 0, 0, w, h, 1, rb, 0, COPY_SYNC | COPY_FROM_HOST]) != 0:
+            raise RuntimeError('read-back refused (fmt %d)' % fmt)
+        got = self.guest.read(rb_runs, 0, w * h * 4)
+        self.planes += 1
+        if got != want:
+            self.bad += 1
+            k = next(j for j in range(len(got)) if got[j] != want[j])
+            self.first = self.first or 'clear fmt %d %dx%d bind %#x: texel %d reads 0x%s, expected 0x%s (%d texels differ)' % (
+                fmt, w, h, bind, k // 4, got[k // 4 * 4:k // 4 * 4 + 4][::-1].hex(), want[:4][::-1].hex(), sum(1 for i in range(0, len(got), 4) if got[i:i + 4] != want[i:i + 4]))
+        if self.submit([3 | (8 << 8) | (1 << 16), surf]) != 0:        # DESTROY_OBJECT SURFACE
+            raise RuntimeError('surface destroy refused (fmt %d)' % fmt)
+        self.release(tex, truns)
+        self.release(rb, rb_runs)
+
     def buffer_roundtrip(self, nbytes, n):
         """TRANSFER3D to the host and back on one scattered PIPE_BUFFER: the in-place windows alone, no texture and no staging (what a failure of the texture case is compared with)."""
         rid, runs = self.create(0, F_BUFFER, 16, nbytes, 1, nbytes)
@@ -319,6 +355,12 @@ class Client(threading.Thread):
 
     def run(self):
         try:
+            if self.args.clears:
+                for n in range(self.args.frames):
+                    for (w, h) in ((426, 320), (480, 360), (1898, 1029)):
+                        for fmt, bind in ((F_RGB10, BIND_SPOTIFY_VIDEO), (F_RGB10, BIND_SAMPLER_VIEW | BIND_RENDER_TARGET), (F_RGBA8, BIND_SPOTIFY_VIDEO)):
+                            self.clear_frame(w, h, fmt, bind, n)
+                return
             if self.args.puts:
                 for n in range(self.args.frames):
                     for (w, h) in ((426, 320), (480, 360), (1898, 1029), (640, 360), (1000, 562)):
@@ -439,7 +481,7 @@ def run(exe, args):
             op = 'op=TRANSFER3D' if args.buffers else 'op=COPY_TRANSFER3D'
             xfers = [x for x in res_lines if op in x]
             to_flags, from_flags = ('flags=', 'flags=') if args.buffers else ('flags=0x1', 'flags=0x3')   # COPY_TRANSFER3D: synchronized / synchronized + read from host
-            trace_ok = args.puts or (all(kinds.get(k) for k in ('create', 'attach', 'unref', 'xfer'))
+            trace_ok = args.puts or args.clears or (all(kinds.get(k) for k in ('create', 'attach', 'unref', 'xfer'))
                         and all(n <= 32 + 4 * (elapsed + 1) + 2 for n in per_ctx.values())     # the bucket of a kind: a burst, then 4 a second
                         and any('to-host' in x and to_flags in x and 'stride=' in x for x in xfers)
                         and any('from-host' in x and from_flags in x for x in xfers))
@@ -476,6 +518,7 @@ if __name__ == '__main__':
     ap.add_argument('--hazard', action='store_true')
     ap.add_argument('--big', action='store_true', help='also 1920x1080')
     ap.add_argument('--reread', action='store_true', help='on a mismatch, read the texture again after 300 ms (late data or lost data)')
+    ap.add_argument('--clears', action='store_true', help='instead of frames: a CLEAR into R10G10B10A2 / R8G8B8A8 textures (shared, scanout, render target) and a read-back of every texel')
     ap.add_argument('--puts', action='store_true', help='instead of frames: vtest TRANSFER_PUT / TRANSFER_GET round trips of whole textures at padded row pitches (the core\'s TRANSFER_TO_HOST_3D path)')
     ap.add_argument('--buffers', type=int, help='instead of frames: round trips of one scattered buffer of this many bytes (TRANSFER3D to the host and back)')
     ap.add_argument('--only', help='WxH:kind (i420, nv12, rgba): only that frame shape')
