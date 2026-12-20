@@ -579,7 +579,11 @@ struct client {
     struct virgl_ref *virgl_refs;
     bool virgl_submitting, virgl_native_dirty;
     struct virgl_ref *virgl_shared_refs;
-    bool virgl_retained_bindings; /* unresolved detached external, mapped or pinned storage */
+    /* Detached resources of this connection that may still be referenced by renderer state (virgl_drop_ref could not model them): the connection's streams stay under the lock until
+     * every one of them has resolved (virgl_retained_prune).  A full table keeps the connection under the lock for good. */
+    struct { uint32_t id; uint64_t serial; } virgl_retained[8];
+    unsigned virgl_retained_n;
+    bool virgl_retained_overflow;
     struct virgl_resource_waiter *virgl_submit_waiters;
     uint64_t virgl_proof_fence;        /* protected by virgl_lock; distinct from guest sync points */
     atomic_uint_fast64_t virgl_proof_signaled;
@@ -3413,6 +3417,10 @@ static void virgl_binding_released(void *opaque)
 
 static bool virgl_watch_binding(struct gpud_virgl_resource *res)
 {
+#ifndef PS5WL_PS5
+    /* host tests (tests/vtest-retained-bindings.py): the unresolved classes (a scanout alias, a blob, mapped backing) cannot be made on this host, so this makes an ordinary shared resource one */
+    if (getenv("PS5WL_TEST_NO_WATCH")) return false;
+#endif
     if ((res->external_alias && !res->venus_import) || res->blob_size ||
         res->backing_attached || res->backing_busy)
         return false;
@@ -3495,14 +3503,31 @@ static struct gpud_virgl_resource *virgl_shared_blocker(struct client *c)
     return NULL;
 }
 
+/* Called with virgl_lock.  A detached resource that no renderer state references any more (its pipe resource has the registry's reference only) is resolved: the flags that kept streams
+ * under the lock go away with it.  This is what the sticky per-connection flag was: it never cleared, so one scanout image dropped while bound kept every later stream of the
+ * compositor's connection under the lock. */
+static void virgl_retained_prune(struct client *c)
+{
+    for (unsigned i = 0; i < c->virgl_retained_n;) {
+        struct gpud_virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(c->virgl_retained[i].id));
+        const bool same = res && res->serial == c->virgl_retained[i].serial;
+        if (same && res->retained_bindings && virgl_renderer_resource_may_have_bindings(res->id)) { i++; continue; }
+        if (same) res->retained_bindings = false;
+        c->virgl_retained[i] = c->virgl_retained[--c->virgl_retained_n];
+    }
+}
+
 static bool virgl_claim_shared(struct client *c, bool decode)
 {
-    unsigned why = c->virgl_retained_bindings ? 1u << VIRGL_NW_CLIENT : 0;
+    if (c->virgl_retained_n) virgl_retained_prune(c);
+    unsigned why = c->virgl_retained_n || c->virgl_retained_overflow ? 1u << VIRGL_NW_CLIENT : 0;
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
         struct gpud_virgl_resource *res = ref->resource;
         *virgl_access_owner(res) = c;
         ref->may_have_bindings |= decode;
-        if (res->external_alias && !res->venus_import) why |= 1u << VIRGL_NW_ALIAS;
+        /* (a non-Venus external alias, a scanout image, is not a reason: it is in the claim set like any shared resource, and the console log said it was the commonest class) */
+        if (res->retained_bindings && !virgl_renderer_resource_may_have_bindings(res->id))
+            res->retained_bindings = false;       /* its detaching connection's stale references are gone */
         if (res->blob_size) why |= 1u << VIRGL_NW_BLOB;
         if (res->retained_bindings) why |= 1u << VIRGL_NW_RETAINED;
         if (res->retiring) why |= 1u << VIRGL_NW_RETIRING;
@@ -3692,6 +3717,18 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
         for (unsigned k = 0; k < VIRGL_NW_COUNT; k++)
             if (virgl_widen_why & (1u << k)) atomic_fetch_add_explicit(&virgl_nonwide_why[k], 1, memory_order_relaxed);
     atomic_fetch_add_explicit(outside ? &virgl_decodes_outside : &virgl_decodes_inside, 1, memory_order_relaxed);
+#ifndef PS5WL_PS5
+    {   /* host tests (tests/vtest-retained-bindings.py): one byte per decoded stream, 'o' outside the lock, 'u' under it, and the connection's name when it is "retained-*" */
+        const char *log = getenv("PS5WL_TEST_DECODE_LOG");
+        if (log && !strncmp(c->name, "retained-", 9)) {
+            FILE *f = fopen(log, "a");
+            if (f) {
+                fprintf(f, "%s %c\n", c->name, outside ? 'o' : 'u');
+                fclose(f);
+            }
+        }
+    }
+#endif
     if (outside) {
         virgl_lock_lend();
         virgl_decode_unlocked = true;
@@ -4393,7 +4430,13 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
             retain = virgl_watch_binding(resource);
             if (!retain) {
                 /* Keep unresolved classes on the old narrow path. */
-                c->virgl_retained_bindings = true;
+                if (c->virgl_retained_n < 8) {
+                    c->virgl_retained[c->virgl_retained_n].id = resource->id;
+                    c->virgl_retained[c->virgl_retained_n].serial = resource->serial;
+                    c->virgl_retained_n++;
+                } else {
+                    c->virgl_retained_overflow = true;
+                }
                 resource->retained_bindings = true;
             }
         }
