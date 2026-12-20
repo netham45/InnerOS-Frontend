@@ -47,9 +47,13 @@ int32_t sceKernelReserveVirtualRange(void **address, size_t length, int flags, s
     *address = a;
     return 0;
 }
-/* The window range handed back to the core before its first OPEN. */
+/* The window range handed back to the core before its first OPEN.  A real munmap would leave a 1 GiB hole until the fake OPEN/MAP put the window there, and every other thread of the process
+ * (vrend, Zink, lavapipe, malloc) is free to mmap its next large allocation into it: the fake MAP then replaces that thread's memory (MAP_FIXED) with the guest file and a texture or buffer
+ * reads back zeros, a heap chunk is clobbered, free() aborts (munmap_chunk(): invalid pointer; 1 run in 4 of tests/vtest-video-upload.py with a 1920x1080 frame).  The core's own vm_map_insert
+ * (core/target/ps5/ps5_ram.c, ps5_ram_window_open) refuses a range anything holds (KERN_NO_SPACE = EEXIST), so the real console fails cleanly instead; the stand-in holds the range the
+ * whole time by replacing it in place (nothing can map into it), the same state the core's object-less, protection-NONE entry has. */
 int32_t sceKernelMunmap(void *address, size_t length) {
-    return munmap(address, length);
+    return mmap(address, length, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED ? -1 : 0;
 }
 /* Host HALT model for the gpud quiesce tests, inert unless its env is set.
  * GPUD_HOST_HALT_REQUEST_FILE appearing = core HALT began: the barrier becomes REQUESTED.

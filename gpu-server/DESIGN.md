@@ -2935,3 +2935,36 @@ widths that are not multiples of 4, 1920x1080) under ROW_LENGTH (plain, 16- and 
 pixel-unpack buffer, a new texture per frame and the old one deleted, every texel read back through a shader: 144 cases x 3-40 frames, 0 mismatches; the control (one expected texel wrong) is
 caught in all 144.  So the vtest path of vrend uploads and samples these frames correctly.  Not covered: the guest's virtio-gpu path (the core's resource backings, ATTACH_RUNS, staging and
 COPY_TRANSFER3D, which the vtest winsys does not use), Chromium's own code, and the console's RADV.
+
+### The guest's path: `tests/vtest-video-upload.py` (the console's gpud code and RAMMAP library, a fake core, the guest's own wire)
+
+What the first test left out, on the code the console runs (`vtest.c` with `-DPS5WL_GPUD_INPLACE_TEST`, the real compositor RAMMAP adapter and library, `compositor/tests/rammap-fake-core.h` for the
+core, guest RAM a file the client shares; the live in-place path: the console's `fe: rammap ... att=12412/...` counters show every Spotify resource attaches this way).  Each of N connections (a
+Spotify GL context, a compositor) uploads frames as a guest's Mesa does: a new texture per plane and frame (R8, RG8 for NV12 chroma, RGBA8), the staging buffer a PIPE_BUFFER, both with their
+guest backing attached as ATTACH_RUNS of scattered 4 KiB pages (random pages of the connection's share, the freed ones handed out first again, adjacent pages merged as the kernel's scatterlist
+does), the plane written at a 16-aligned staging offset with the decoder's row stride (width, or padded to 16 / 64), one SUBMIT_CMD2 with a fence per frame (a COPY_TRANSFER3D per plane, the words
+the core sends) and the wait on that fence as the core does, then the textures copied back (FROM_HOST) into a second staging buffer and compared byte for byte; `--hazard` overwrites the staging
+pages the moment the fence has signalled.  7 frame sizes (odd chroma, widths that are not multiples of 4), 3 kinds, 4 connections, up to 1920x1080: 0 mismatches over thousands of planes, on
+llvmpipe and on Zink/lavapipe; the control (one wrong expected texel) is caught.  So the in-place windows, ATTACH_RUNS, COPY_TRANSFER3D with a staging iov, page reuse and the fence-then-reuse order
+deliver every frame intact on the gpud side.  **Not found, and not covered:** the core's half (the guest's virtio commands become these words in `core/dev/dev_gpu_virgl.inc`; the host tests with the
+mock server cover it, nothing drives it against real vrend), the guest kernel, Chromium's decode (see above), RADV on the console.  No LKL VM was used: the FreeBSD slot VMs run the core against a
+fake vtest peer and cannot host gpud (a Linux process with RAMMAP in its own address space).
+
+**A real failure the test found, in the fixture only.**  About one run in four with a 1920x1080 RGBA frame (and a bare 8 MB scattered buffer) lost the tail of the plane to zeros, or the whole round
+trip, or crashed gpud (`munmap_chunk(): invalid pointer`, `free()` of a pointer inside libgallium's resource destroy, a `Connection reset`): the fake core's `sceKernelMunmap` was a real `munmap`,
+which leaves the window's 1 GiB as a hole until the fake OPEN/MAP use it, and the next large allocation of another thread (vrend, llvmpipe, malloc) was placed in the hole and then replaced by the
+fake's `MAP_FIXED` file mapping: the texture's storage became the guest file.  Fixed by keeping the range held (`mmap(PROT_NONE, MAP_FIXED)` over it, what the core's own entry does): 0 failures in
+55 runs of the shapes that failed 1 in 4 with the change tried by hand and 60 more (30 on each renderer) with the committed one.  The console cannot lose memory this way: `ps5_ram_window_open` inserts its vm entry with `vm_map_insert`, which
+refuses a range anything holds (KERN_NO_SPACE = EEXIST), and `ps5wl_rammap.c` never uses a window the core refused with EEXIST again (line 365 ff.).  [INFERENCE: nothing on the console was observed.]
+
+### `gpud res create|attach|unref|xfer`: what the guest did with its resources, bounded (`vtest/gpud_res_trace.h`)
+
+On in every build next to the census (`PS5WL_GPUD_RES_TRACE=0` turns it off): one line per event, a token bucket per connection and kind (32 lines at once, then 4 a second, the dropped count
+in `skipped=` of the next line): `gpud res create id= serial= target= fmt= WxHxD levels= layers= bind= flags= samples= ctx= name=` (after publication), `attach id= serial= runs= bytes= us=`
+(the ATTACH_RUNS that completes the backing, with the time the call took), `unref id= serial= fmt= WxHxD age_ms= backing_bytes=` (the last reference gone), and `xfer op=TRANSFER3D|COPY_TRANSFER3D
+res= to-host|from-host lvl= box=x,y,z+WxHxD stride= layer_stride= src= off= flags= batch_words=` for up to 4 transfers of a SUBMIT_CMD2 batch (the stream is walked only while the bucket has a
+token, before the renderer lock).  `id=` is the guest's resource id (the kernel recycles the lowest free one), `serial=` the creation order, never reused: they join with `guest-res`, `res-shape`,
+the refusal lines and the core's counters.  To match a session: take the `create` lines of the video's connection (`name=` of the Spotify GL contexts: the formats, sizes and bind flags of the
+textures that are new every frame), the `xfer` lines of the same ids (the staging offsets and strides the guest used, `COPY_TRANSFER3D` flags), and the `attach` runs/us.  Host test:
+`tests/vtest-res-trace.c` (the bucket and the decode, 8 mutants killed) and the checks at the end of `tests/vtest-video-upload.py` (every kind present, the transfers decoded as sent, each kind
+within its bucket).

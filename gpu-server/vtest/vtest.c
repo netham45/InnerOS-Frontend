@@ -48,6 +48,7 @@ static void ps5log(const char *fmt, ...)
 #include "gpud_renderer_wait.h"
 #include "gpud_dispatch_trace.h"
 #include "gpud_submit_diag.h"
+#include "gpud_res_trace.h"
 #ifdef PS5WL_GPU_TIMELINE
 #include "gpu_timeline.h"
 #endif
@@ -174,6 +175,10 @@ static void ps5log(const char *fmt, ...)
  * build; PS5WL_GPUD_RES_CENSUS=0 turns it off. */
 #ifndef PS5WL_GPUD_RES_CENSUS
 #define PS5WL_GPUD_RES_CENSUS 1
+#endif
+/* The per-resource lifetime lines (`gpud res create|attach|unref|xfer`, gpud_res_trace.h): bounded per connection, on with the census they join; PS5WL_GPUD_RES_TRACE=0 turns them off. */
+#ifndef PS5WL_GPUD_RES_TRACE
+#define PS5WL_GPUD_RES_TRACE PS5WL_GPUD_RES_CENSUS
 #endif
 #if PS5WL_GPUD_LOG_FWD
 #include "gpud_tsprobe.h"
@@ -3966,6 +3971,9 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
         atomic_load(&virgl_rammap_quiescing)) return ENODEV;
     struct ps5wl_attach_runs_req rq;
     if (!ps5wl_attach_runs_decode(p, n, VIRGL_INPLACE_MAX_RUNS, &rq)) return EINVAL;
+#if PS5WL_GPUD_RES_TRACE
+    const uint64_t attach_t0 = gpud_res_trace_now_us();
+#endif
     virgl_begin();
     struct gpud_virgl_resource *res = virgl_owned(c, rq.id);
     virgl_wait_shared_use(res, VIRGL_CTX0);
@@ -5040,6 +5048,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 #if PS5WL_GPUD_RES_CENSUS
         else res->guest_res_counted = true, guest_res_account(res, true);
 #endif
+#endif
     }
     if (rc) {
         util_hash_table_remove(virgl_resources, key);
@@ -5919,6 +5928,9 @@ static bool virgl_submit(struct client *c, uint32_t *p, uint32_t n)
         if (!can_submit) CMD_FAIL(c, c->pending_count >= LIMIT ? "submit-pending-limit" : c->fence == UINT64_MAX ? "submit-fence-exhausted" : "submit-sync-invalid");
 #ifdef PS5WL_GPU_TIMELINE
         const uint64_t timeline = ps5wl_gpu_timeline_begin();
+#endif
+#if PS5WL_GPUD_RES_TRACE
+        if (b[2]) virgl_res_trace_submit(c, &p[b[1]], b[2]);   /* before the renderer lock: the lines are the connection's own, never held under it */
 #endif
         virgl_begin_guest();
 #if PS5WL_GPUD_SLOW_REQUEST
