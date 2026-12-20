@@ -1,0 +1,43 @@
+From: ps5wl contributors
+Subject: [PATCH] zink/ps5: the draw-time pipeline span names the shader key and whether the shader library was made on the draw
+
+pf302 (0148): a vkCreateGfxLibrary of 189.75 ms inside zink_gfx_pipeline_new (kind 2, libraries), once in 55 library creations (average 3.7 ms).  The library is made by the
+drawing thread, under prog->libs->lock, when the draw's optimal shader key is not one the program's precompile made.  The span's arg now carries the key (vs bits at bit 2,
+fs bits at bit 10) and bit 26 when the library was made there, so the next log says which key (a state combination) costs a library on the draw.
+
+--- a/src/gallium/drivers/zink/zink_program_state.hpp
++++ b/src/gallium/drivers/zink/zink_program_state.hpp
+@@ -220,6 +220,7 @@
+       /* always wait on async precompile/cache fence */
+       ZINK_SPAN_VOID(zink_program_wait, util_queue_fence_wait(&prog->base.cache_fence));
+       const uint64_t zs_start = ZINK_SPAN_START();
++      bool zs_lib_new = false;
+       struct zink_gfx_pipeline_cache_entry *pc_entry = CALLOC_STRUCT(zink_gfx_pipeline_cache_entry);
+       if (!pc_entry)
+          return VK_NULL_HANDLE;
+@@ -246,6 +247,7 @@
+          } else {
+             assert(!prog->is_separable);
+             gkey = zink_create_pipeline_lib(screen, prog, &ctx->gfx_pipeline_state);
++            zs_lib_new = true;
+          }
+          simple_mtx_unlock(&prog->libs->lock);
+          struct zink_gfx_input_key *ikey = IS_MESH ? NULL :
+@@ -284,7 +286,16 @@
+             /* trigger async optimized pipeline compile if this was an unoptimized pipeline */
+             zink_gfx_program_compile_queue(ctx, pc_entry);
+       }
+-      ZINK_SPAN_END(zink_gfx_pipeline_new, (prog->base.uses_shobj && !prog->is_separable) ? 1 : (HAVE_LIB && can_gpl) ? 2 : 3, zs_start);
++      {
++         /* arg: the kind (bits 0-1: 1 shader objects, 2 libraries, 3 a whole pipeline), the optimal shader key without its tcs bits (vs bits at 2, fs bits at 10), bit 26 set when the shader
++          * library of the key was made right here (the key was not one the program's precompile had made) */
++         const uint32_t zs_key = IS_MESH ? 0 : ctx->gfx_pipeline_state.optimal_key;
++         ZINK_SPAN_END(zink_gfx_pipeline_new,
++                       ((prog->base.uses_shobj && !prog->is_separable) ? 1 : (HAVE_LIB && can_gpl) ? 2 : 3) | ((zs_key & 0xff) << 2) | (((zs_key >> 16) & 0xffff) << 10) |
++                       (zs_lib_new ? 1u << 26 : 0), zs_start);
++         (void)zs_key;
++         (void)zs_lib_new;
++      }
+       if (pc_entry->pipeline == VK_NULL_HANDLE)
+          return VK_NULL_HANDLE;
+ 
