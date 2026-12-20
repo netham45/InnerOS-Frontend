@@ -1730,6 +1730,12 @@ static uint64_t now_ms(void)
         if (skipped_ != UINT32_MAX)                                                                                                                  \
             ps5log("gpud res " fmt " ctx=%u name=%.24s skipped=%u", __VA_ARGS__, (c)->virgl_ctx, (c)->name, skipped_);                              \
     } while (0)
+/* The bytes of in-place guest backing a resource holds: only the console build (and the in-place host test) has any. */
+#ifdef PS5WL_GPUD_INPLACE
+#define RES_INPLACE_BYTES(r) ((unsigned long long)(r)->inplace_bytes)
+#else
+#define RES_INPLACE_BYTES(r) 0ull
+#endif
 /* As RES_TRACE; the lines of a watched texture (res_watch_shape) are charged to the connection's watch bucket instead, which is large enough for the first seconds of a video. */
 #define RES_TRACE_W(c, watched, kind, fmt, ...)                                                                                                          \
     do {                                                                                                                                             \
@@ -4239,7 +4245,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
     if (last) {
 #if PS5WL_GPUD_RES_TRACE
         RES_TRACE_W(c, resource->watch, GPUD_RES_UNREF, "unref id=%u serial=%llu fmt=%u %ux%ux%u age_ms=%llu backing_bytes=%llu", resource->id, (unsigned long long)resource->serial, resource->format, resource->width,
-                  resource->height, resource->depth, (unsigned long long)(resource->created_ms ? now_ms() - resource->created_ms : 0), (unsigned long long)resource->inplace_bytes);
+                  resource->height, resource->depth, (unsigned long long)(resource->created_ms ? now_ms() - resource->created_ms : 0), RES_INPLACE_BYTES(resource));
         if (resource->watch) {
             resource->watch = false;
             res_watch_remove(resource->id);
@@ -5731,8 +5737,8 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
     }
 #if PS5WL_GPUD_RES_TRACE
     /* the core's own transfers (a guest's TRANSFER_TO_HOST_3D / FROM_HOST_3D): p = [res, level, stride, layer_stride, x, y, z, w, h, d, bytes] */
-    RES_TRACE(c, GPUD_RES_VTEST, "xfer op=VTEST_%s res=%u lvl=%u box=%u,%u,%u+%ux%ux%u stride=%u layer_stride=%u bytes=%u", cmd == VCMD_TRANSFER_PUT ? "PUT" : "GET", p[0], p[1], p[4], p[5], p[6],
-              p[7], p[8], p[9], p[2], p[3], bytes);
+    RES_TRACE_W(c, res_watch_is(NULL, p[0]), GPUD_RES_VTEST, "xfer op=VTEST_%s res=%u lvl=%u box=%u,%u,%u+%ux%ux%u stride=%u layer_stride=%u bytes=%u", cmd == VCMD_TRANSFER_PUT ? "PUT" : "GET", p[0], p[1], p[4], p[5], p[6],
+                p[7], p[8], p[9], p[2], p[3], bytes);
 #endif
     void *buffer = cmd == VCMD_TRANSFER_PUT ? (void *)(p + 11) : malloc(bytes);
     if (!buffer) { TRANSFER_NOTE("out of memory", 0, 0, 0); return virgl_transfer_result(c, cmd, ENOMEM, NULL, 0); }

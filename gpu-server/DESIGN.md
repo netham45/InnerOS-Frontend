@@ -3077,3 +3077,15 @@ against that framebuffer, the `SET_SAMPLER_VIEWS` that sample it, and the BLIT, 
 events a line).  `ctx=` is the submitting guest context's gpud id.  Host test: `tests/vtest-res-watch.c` (four mutants killed); `tests/vtest-video-upload.py` counts the watched lines against their own bucket.  To read a
 session: take the first `create ... watch=1` of a video, then the `gpud res watch` lines that name its `res=`: what was made of it (a view in a format other than 8 is the first suspect), whether anything rendered into it or
 copied into it before it was sampled, and whether a `vrend: texture view ... failed`, `texture upload failed` or `zink: ... failed` line lies between.
+
+**What the first session with these lines showed (pf217 / frontend pf270, kernel pf155; Spotify played from compositor uptime 3639 s).**  No `REFUSED`, no `vrend: ...failed`, no `zink: resource create failed`, no `BO allocation
+failed`: **Spotify's video textures are allocated; nothing fails**.  Of the 555 `gpud res watch` lines of the session every one is from ONE connection (ctx=62, the creator: each `create` is followed within 1 ms by its
+`watch-attach ctx=62 refs=2`) and every one is a `mk-view` (a sampler view of the texture, format 8 | target 2<<24, swizzle 0x688), a `sample` (SET_SAMPLER_VIEWS, stage 1 = fragment, slot 0) or an `rm-view`.  The six
+480x360 textures (737280 bytes = 2048-byte rows, attached whole as 4 to 179 runs) are sampled round-robin by that context at ~60 a second.  **No batch of any connection renders into one (no `fb=`, `clear>`, `draw>`), copies into one (no
+`xfer`, `copy-xfer`, `blit`, `copy-region`, `inline-write`) or transfers to one**, and the core's own transfers (`submit-trace` / `phase-hist`: TRANSFER_PUT n=1-2 per 15 s, all of them other textures) never name them either.  The
+host texture is therefore never written after `glTexStorage`: the guest fills the frames through the dma-buf mapping (Chromium's zero-copy video: the media process maps the GpuMemoryBuffer's dma-buf with mmap, brackets the CPU
+writes with DMA_BUF_IOCTL_SYNC, the GPU process samples the texture) and nothing tells the host.  A virgl texture's host copy changes only by TRANSFER_TO_HOST, and the guest kernel's virtio-gpu dma-buf had no `end_cpu_access`.
+[INFERENCE: that Chromium's media process is what writes the frames and uses DMA_BUF_IOCTL_SYNC; the stream and transfer facts above are the log's.]  Fix (lkl-freebsd `virtgpu_prime.c`): the end of a write bracket
+sends one TRANSFER_TO_HOST_3D of the whole texture (SHARED plain 2-D virgl textures only, the stride its pages have, the creating context), `ps5: virtio-gpu dma-buf cpu write pushed to the host: res= WxH stride= ctx= (#n)` in
+the guest console log; on the host the transfer is a `gpud res xfer op=VTEST_PUT res=<watched> ... watch=1` line (the watch bucket now takes the core's PUT/GET of watched textures too).  If those lines do not appear while Spotify
+plays, the frames are written without the SYNC bracket and the next step is the guest's mmap path itself.
