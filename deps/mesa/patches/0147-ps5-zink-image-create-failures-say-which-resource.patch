@@ -1,0 +1,49 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] zink: a failed image create names the resource it was for (no supported configuration, no export handle type, and the final create-failed line)
+
+Zink's image create failed silently when no image configuration was supported (negotiate_image_config) or when no external handle type existed, and the
+allocation errors it did print (`radv/ps5: BO allocation failed`, `zink: couldn't allocate memory`) carried no resource.  A GL texture whose Zink resource is
+NULL has no storage (GL_OUT_OF_MEMORY on glTexStorage2D), and the console's log could not say which texture that was.  Every failure now ends in one
+`zink: resource create failed (#n): target format WxHxD levels layers samples bind usage flags` line (the first 64, then each power of two), and the two silent
+returns say why.
+
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -1674,8 +1674,12 @@
+       if (!ici.pNext)
+          return roc_fail_and_free_object;
+    }
+-   if (!success)
++   if (!success) {
++      mesa_loge("zink: no supported image configuration for %s %ux%ux%u bind=0x%x usage=%u flags=0x%x (vkformat %d usage 0x%x flags 0x%x tiling %d)",
++                util_format_short_name(templ->format), templ->width0, templ->height0, templ->depth0, templ->bind, templ->usage, templ->flags,
++                (int)ici.format, (unsigned)ici.usage, (unsigned)ici.flags, (int)ici.tiling);
+       return roc_fail_and_free_object;
++   }
+ 
+    if (ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && srgb &&
+       util_format_get_nr_components(srgb) == 4 &&
+@@ -1855,6 +1859,7 @@
+ 
+    if (!get_export_flags(screen, templ, &alloc_info)) {
+       /* can't export anything, fail early */
++      mesa_loge("zink: cannot export %s %ux%u bind=0x%x: no external memory handle type", util_format_short_name(templ->format), templ->width0, templ->height0, templ->bind);
+       return NULL;
+    }
+ 
+@@ -2100,6 +2105,15 @@
+ fail_obj:
+    FREE(res->obj);
+ fail:
++   {
++      /* the line that ties the allocation errors above (BO allocation failed, couldn't allocate memory, vkCreateImage failed, no configuration) to the resource they were for */
++      static unsigned zink_create_failed;
++      const unsigned n = p_atomic_inc_return(&zink_create_failed);
++      if (n <= 64 || util_is_power_of_two_or_zero(n))
++         mesa_loge("zink: resource create failed (#%u): target=%u %s %ux%ux%u levels=%u layers=%u samples=%u bind=0x%x usage=%u flags=0x%x",
++                   n, templ->target, util_format_short_name(templ->format), templ->width0, templ->height0, templ->depth0, templ->last_level + 1u,
++                   templ->array_size, templ->nr_samples, templ->bind, templ->usage, templ->flags);
++   }
+ #ifdef HAVE_LIBDRM
+    if (res->ro_scanout)
+       renderonly_scanout_destroy(res->ro_scanout, screen->ro);

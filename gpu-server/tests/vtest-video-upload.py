@@ -50,6 +50,7 @@ BIND_RENDER_TARGET = 1 << 1
 BIND_SAMPLER_VIEW = 1 << 3
 BIND_SPOTIFY_VIDEO = 0x14000a                 # render target | sampler view | scanout | shared: the bind flags those frames are created with
 PAGE = 4096
+WATCH_BURST, WATCH_PER_S = 400, 10             # vtest/gpud_res_watch.h: the lines of a watched texture (R10G10B10A2 with the scanout bind: Spotify's video) have a bucket of their own
 RAM = 1 << 30
 REGION = 128 << 20            # guest RAM share of one connection
 STAGING = 1 << 20             # Mesa's staging buffer, sub-allocated bump-wise
@@ -476,13 +477,13 @@ def run(exe, args):
             kinds, per_ctx = {}, {}
             for x in res_lines:
                 kinds[x.split()[2]] = kinds.get(x.split()[2], 0) + 1
-                key = (re.search(r' name=(\S+)', x).group(1), x.split()[2] + (re.search(r' class=(\S+)', x).group(1) if ' class=' in x else ''))
+                key = (re.search(r' name=(\S+)', x).group(1), x.split()[2] + (re.search(r' class=(\S+)', x).group(1) if ' class=' in x else '') + ('/watch' if ' watch=1' in x or x.startswith('gpud res watch ') else ''))
                 per_ctx[key] = per_ctx.get(key, 0) + 1
             op = 'op=TRANSFER3D' if args.buffers else 'op=COPY_TRANSFER3D'
             xfers = [x for x in res_lines if op in x]
             to_flags, from_flags = ('flags=', 'flags=') if args.buffers else ('flags=0x1', 'flags=0x3')   # COPY_TRANSFER3D: synchronized / synchronized + read from host
             trace_ok = args.puts or args.clears or (all(kinds.get(k) for k in ('create', 'attach', 'unref', 'xfer'))
-                        and all(n <= 32 + 4 * (elapsed + 1) + 2 for n in per_ctx.values())     # the bucket of a kind: a burst, then 4 a second
+                        and all(n <= (WATCH_BURST + WATCH_PER_S * (elapsed + 1) + 2 if k[1].endswith('/watch') else 32 + 4 * (elapsed + 1) + 2) for k, n in per_ctx.items())     # the bucket of a kind: a burst, then 4 a second (a watched texture's: 400, then 10)
                         and any('to-host' in x and to_flags in x and 'stride=' in x for x in xfers)
                         and any('from-host' in x and from_flags in x for x in xfers))
             print('gpud res lines: %s per connection and kind max %d; trace %s' % (kinds, max(per_ctx.values(), default=0), 'ok' if trace_ok else 'FAIL'))

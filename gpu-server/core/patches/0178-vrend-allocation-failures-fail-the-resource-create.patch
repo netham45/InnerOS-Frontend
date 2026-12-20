@@ -1,0 +1,374 @@
+Subject: [PATCH] vrend: a texture or buffer whose GL storage allocation failed is not a resource
+
+Zink answers a failed VkImage / VkDeviceMemory allocation (RADV BO allocation on the console: the direct-memory pool is empty) with
+GL_OUT_OF_MEMORY on glTexStorage2D and nothing else.  vrend never read the GL error: the texture name stayed without storage, the resource
+was published, RESOURCE_CREATE_GLOBAL returned success, and the guest then attached backing to, uploaded into, rendered into and sampled a
+texture that did not exist (the console log: `zink: couldn't allocate memory` followed by `gpud scanout prepare ... interop_rc=8 written=0`
+and a created resource).
+
+- vrend_resource_alloc_texture / vrend_create_buffer empty the GL error queue before their allocation calls and read it after: a texture or
+  buffer that raised an error is deleted, one error line names it, and the create fails (ENOMEM for GL_OUT_OF_MEMORY, else EINVAL).
+- vrend_renderer_resource_create_rc carries that errno to virgl_renderer_prepare_resource / resource_create, so gpud answers the guest with it.
+- vrend_renderer_transfer_write_iov logs (bounded) a glTexSubImage that raised a GL error: the upload did not happen.
+- vrend_create_surface / vrend_create_sampler_view log (bounded) a glTextureView that raised a GL error: the view has no storage.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -2932,6 +2932,9 @@
+    glDeleteSync(sync);
+ }
+ 
++static void vrend_gl_error_drain(void);
++static void vrend_gl_view_check(const char *what, GLuint view_id, const struct vrend_resource *tex, enum virgl_formats view_format);
++
+ int vrend_create_surface(struct vrend_context *ctx,
+                          uint32_t handle, struct vrend_resource *res,
+                          enum virgl_formats format, uint32_t level,
+@@ -3000,9 +3003,11 @@
+             target = GL_TEXTURE_2D;
+          }
+ 
++         vrend_gl_error_drain();
+          glTextureView(surf->gl_id, target, res->gl_id, internalformat,
+                        0, res->base.last_level + 1,
+                        first_layer, num_layers);
++         vrend_gl_view_check("surface", surf->gl_id, res, format);
+       }
+    }
+ 
+@@ -3505,9 +3510,11 @@
+            internalformat = real_internalformat;
+         }
+ 
++        vrend_gl_error_drain();
+         glTextureView(view->gl_id, view->target, view->texture->gl_id, internalformat,
+                       view->u.tex.first_level, view->levels,
+                       view->u.tex.first_layer, num_layers);
++        vrend_gl_view_check("sampler view", view->gl_id, view->texture, view->format);
+ 
+         glBindTexture(view->target, view->gl_id);
+ 
+@@ -9605,9 +9612,74 @@
+    return 0;
+ }
+ 
+-static void vrend_create_buffer(struct vrend_resource *gr, uint32_t width, uint32_t flags)
++/* The GL error state is per context and sticky until read: an allocation is checked only against errors raised by its own calls, so the
++ * queue is emptied before them.  GL_OUT_OF_MEMORY (Zink: no buffer object, no image, no device memory) leaves the object named but without
++ * storage; before this check the resource was published to the guest as if it had been created. */
++static void vrend_gl_error_drain(void)
+ {
++   while (glGetError() != GL_NO_ERROR)
++      ;
++}
+ 
++/* 0 when no GL error was raised since vrend_gl_error_drain(); else ENOMEM (GL_OUT_OF_MEMORY) or EINVAL, after one error line naming the resource. */
++static int vrend_gl_alloc_check(const struct vrend_resource *gr, const char *what)
++{
++   GLenum err = glGetError(), first = err;
++   unsigned more = 0;
++
++   if (err == GL_NO_ERROR)
++      return 0;
++   while ((err = glGetError()) != GL_NO_ERROR)
++      more++;
++   virgl_error("vrend: %s of a resource failed, GL error 0x%x (+%u more): target=%u format=%u %ux%ux%u levels=%u layers=%u samples=%u bind=0x%x\n",
++               what, (unsigned)first, more, gr->base.target, gr->base.format, gr->base.width0, gr->base.height0, gr->base.depth0,
++               gr->base.last_level + 1u, gr->base.array_size, gr->base.nr_samples, gr->base.bind);
++   return first == GL_OUT_OF_MEMORY ? ENOMEM : EINVAL;
++}
++
++/* The check after a texture upload: a glTexSubImage that raised an error (GL_OUT_OF_MEMORY on a staging copy, GL_INVALID_OPERATION on a texture
++ * that has no storage) wrote nothing, and the guest has been told it did.  Only logged (the first sixteen, then each power of two): failing the
++ * transfer would kill the guest's GL context for what may be one tile of a frame. */
++static void vrend_gl_transfer_check(const struct vrend_resource *res, const struct vrend_transfer_info *info)
++{
++   static atomic_uint failed;
++   GLenum first = glGetError();
++
++   if (first == GL_NO_ERROR)
++      return;
++   while (glGetError() != GL_NO_ERROR)
++      ;
++   const unsigned n = atomic_fetch_add_explicit(&failed, 1u, memory_order_relaxed) + 1u;
++
++   if (n <= 16u || (n & (n - 1u)) == 0)
++      virgl_error("vrend: texture upload failed, GL error 0x%x (#%u): gl_id=%u target=%u format=%u %ux%ux%u storage=0x%x box=%u,%u,%u+%ux%ux%u level=%u stride=%u\n",
++                  (unsigned)first, n, res->gl_id, res->base.target, res->base.format, res->base.width0, res->base.height0, res->base.depth0,
++                  (unsigned)res->storage_bits, info->box->x, info->box->y, info->box->z, info->box->width, info->box->height, info->box->depth,
++                  info->level, info->stride);
++}
++
++/* A glTextureView that raised an error (Zink: no view of that format of this image) leaves a texture name with no storage that the guest then
++ * samples or renders to; logged, the first sixteen then each power of two, with both formats. */
++static void vrend_gl_view_check(const char *what, GLuint view_id, const struct vrend_resource *tex, enum virgl_formats view_format)
++{
++   static atomic_uint failed;
++   GLenum first = glGetError();
++
++   if (first == GL_NO_ERROR)
++      return;
++   while (glGetError() != GL_NO_ERROR)
++      ;
++   const unsigned n = atomic_fetch_add_explicit(&failed, 1u, memory_order_relaxed) + 1u;
++
++   if (n <= 16u || (n & (n - 1u)) == 0)
++      virgl_error("vrend: texture view for a %s failed, GL error 0x%x (#%u): view gl_id=%u view format=%u of texture gl_id=%u target=%u format=%u %ux%u storage=0x%x\n",
++                  what, (unsigned)first, n, view_id, (unsigned)view_format, tex->gl_id, tex->base.target, tex->base.format, tex->base.width0, tex->base.height0,
++                  (unsigned)tex->storage_bits);
++}
++
++static int vrend_create_buffer(struct vrend_resource *gr, uint32_t width, uint32_t flags)
++{
++   vrend_gl_error_drain();
+    GLbitfield buffer_storage_flags = 0;
+    if (flags & VIRGL_RESOURCE_FLAG_MAP_PERSISTENT) {
+       buffer_storage_flags |= GL_MAP_PERSISTENT_BIT;
+@@ -9649,13 +9721,13 @@
+                                            GBM_FORMAT_R8, GBM_BO_USE_LINEAR);
+          if (!bo) {
+             virgl_error("Failed to allocate emulated GL buffer backing storage");
+-            return;
++            return ENOMEM;
+          }
+ 
+          ret = virgl_gbm_export_fd(gbm->device, gbm_bo_get_handle(bo).u32, &fd);
+          if (ret || fd < 0) {
+             virgl_error("Failed to get file descriptor\n");
+-            return;
++            return EINVAL;
+          }
+ 
+          glCreateMemoryObjectsEXT(1, &memobj);
+@@ -9669,7 +9741,7 @@
+ #endif
+       else {
+          virgl_error("Missing buffer storage and interop extensions\n");
+-         return;
++         return ENOTSUP;
+       }
+ 
+       gr->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
+@@ -9679,6 +9751,7 @@
+       glBufferData(gr->target, width, NULL, GL_STREAM_DRAW);
+ 
+    glBindBufferARB(gr->target, 0);
++   return vrend_gl_alloc_check(gr, "buffer storage allocation");
+ }
+ 
+ static int
+@@ -9686,6 +9759,7 @@
+ {
+    const uint32_t bind = gr->base.bind;
+    const uint32_t size = gr->base.width0;
++   int ret = 0;
+ 
+    if (bind == VIRGL_BIND_CUSTOM) {
+       /* use iovec directly when attached */
+@@ -9697,25 +9771,25 @@
+      /* staging buffers only use guest memory -- nothing to do. */
+    } else if (bind == VIRGL_BIND_INDEX_BUFFER) {
+       gr->target = GL_ELEMENT_ARRAY_BUFFER_ARB;
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else if (bind == VIRGL_BIND_STREAM_OUTPUT) {
+       gr->target = GL_TRANSFORM_FEEDBACK_BUFFER;
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else if (bind == VIRGL_BIND_VERTEX_BUFFER) {
+       gr->target = GL_ARRAY_BUFFER_ARB;
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else if (bind == VIRGL_BIND_CONSTANT_BUFFER) {
+       gr->target = GL_UNIFORM_BUFFER;
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else if (bind == VIRGL_BIND_QUERY_BUFFER) {
+       gr->target = GL_QUERY_BUFFER;
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else if (bind == VIRGL_BIND_COMMAND_ARGS) {
+       gr->target = GL_DRAW_INDIRECT_BUFFER;
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else if (bind == 0 || bind == VIRGL_BIND_SHADER_BUFFER) {
+       gr->target = GL_ARRAY_BUFFER_ARB;
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else if (bind & VIRGL_BIND_SAMPLER_VIEW) {
+       /*
+     * On Desktop we use GL_ARB_texture_buffer_object on GLES we use
+@@ -9731,13 +9805,13 @@
+       } else {
+          gr->target = GL_PIXEL_PACK_BUFFER_ARB;
+       }
+-      vrend_create_buffer(gr, size, flags);
++      ret = vrend_create_buffer(gr, size, flags);
+    } else {
+       virgl_error("%s: Illegal buffer binding flags 0x%x\n", __func__, bind);
+       return -EINVAL;
+    }
+ 
+-   return 0;
++   return ret;
+ }
+ 
+ static inline void
+@@ -10012,6 +10086,7 @@
+       gr->target = GL_TEXTURE_2D_ARRAY;
+    }
+ 
++   vrend_gl_error_drain();
+    glGenTextures(1, &gr->gl_id);
+    glBindTexture(gr->target, gr->gl_id);
+ 
+@@ -10131,6 +10206,20 @@
+       }
+    }
+ 
++   {
++      /* The storage call raised GL_OUT_OF_MEMORY (or another error): the texture name exists and has no storage.  Zink answers a failed
++       * VkImage / VkDeviceMemory allocation this way and says nothing else; the resource must not be published. */
++      const int err = vrend_gl_alloc_check(gr, "texture storage allocation");
++
++      if (err) {
++         glBindTexture(gr->target, 0);
++         glDeleteTextures(1, &gr->gl_id);
++         gr->gl_id = 0;
++         gr->storage_bits &= ~VREND_STORAGE_GL_TEXTURE;
++         return err;
++      }
++   }
++
+    if (!format_can_texture_storage) {
+       glTexParameteri(gr->target, GL_TEXTURE_BASE_LEVEL, 0);
+       glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, pr->last_level);
+@@ -10186,15 +10275,18 @@
+ }
+ 
+ struct pipe_resource *
+-vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args *args,
+-                               void *image_oes)
++vrend_renderer_resource_create_rc(const struct vrend_renderer_resource_create_args *args,
++                                  void *image_oes, int *rc)
+ {
+    struct vrend_resource *gr;
+    int ret;
+ 
++   *rc = 0;
+    gr = vrend_resource_create(args);
+-   if (!gr)
++   if (!gr) {
++      *rc = EINVAL;
+       return NULL;
++   }
+ 
+    if (args->target == PIPE_BUFFER) {
+       ret = vrend_resource_alloc_buffer(gr, args->flags);
+@@ -10204,13 +10296,26 @@
+    }
+ 
+    if (ret) {
++      /* the buffer name a failed allocation left behind (a failed texture deleted its own) */
++      if (has_bit(gr->storage_bits, VREND_STORAGE_GL_BUFFER) && gr->gl_id)
++         glDeleteBuffers(1, &gr->gl_id);
+       FREE(gr);
++      *rc = ret < 0 ? -ret : ret;
+       return NULL;
+    }
+ 
+    return &gr->base;
+ }
+ 
++struct pipe_resource *
++vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args *args,
++                               void *image_oes)
++{
++   int rc;
++
++   return vrend_renderer_resource_create_rc(args, image_oes, &rc);
++}
++
+ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ {
+    if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
+@@ -10685,6 +10790,7 @@
+       uint32_t layer_stride = info->layer_stride;
+ 
+       vrend_use_program(NULL);
++      vrend_gl_error_drain();
+ 
+       if (!stride)
+          stride = util_format_get_nblocksx(res->base.format, u_minify(res->base.width0, info->level)) * elsize;
+@@ -10944,6 +11050,7 @@
+       }
+ 
+       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++      vrend_gl_transfer_check(res, info);
+ 
+       if (need_temp)
+          vrend_scratch_put(data);
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -319,6 +319,10 @@
+ struct pipe_resource *
+ vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args *args,
+                                void *image_eos);
++/* As above; *rc is 0, or the errno (positive) of the failure: ENOMEM when the GL driver ran out of memory for the storage. */
++struct pipe_resource *
++vrend_renderer_resource_create_rc(const struct vrend_renderer_resource_create_args *args,
++                                  void *image_oes, int *rc);
+ 
+ int vrend_create_surface(struct vrend_context *ctx, uint32_t handle,
+                          struct vrend_resource *res,
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -82,7 +82,7 @@
+ /* new API - just wrap internal API for now */
+ 
+ static struct pipe_resource *virgl_alloc_resource(const struct virgl_renderer_resource_create_args *args,
+-                                                  void *image)
++                                                  void *image, int *rc)
+ {
+    struct vrend_renderer_resource_create_args vrend_args = {0};
+    vrend_args.target = args->target;
+@@ -96,7 +96,7 @@
+    vrend_args.last_level = args->last_level;
+    vrend_args.flags = args->flags;
+ 
+-   return vrend_renderer_resource_create(&vrend_args, image);
++   return vrend_renderer_resource_create_rc(&vrend_args, image, rc);
+ }
+ 
+ static int virgl_publish_resource(uint32_t id, struct pipe_resource *pipe,
+@@ -120,8 +120,9 @@
+       return EINVAL;
+    if (virgl_resource_lookup(args->handle))
+       return -EINVAL;
+-   struct pipe_resource *pipe = virgl_alloc_resource(args, image);
+-   return pipe ? virgl_publish_resource(args->handle, pipe, iov, num_iovs) : EINVAL;
++   int alloc_rc;
++   struct pipe_resource *pipe = virgl_alloc_resource(args, image, &alloc_rc);
++   return pipe ? virgl_publish_resource(args->handle, pipe, iov, num_iovs) : alloc_rc;
+ }
+ 
+ #ifdef PS5WL_GPUD
+@@ -157,7 +158,8 @@
+       vrend_winsys_destroy_context(gl);
+       return ENODEV;
+    }
+-   struct pipe_resource *pipe = virgl_alloc_resource(args, NULL);
++   int alloc_rc;
++   struct pipe_resource *pipe = virgl_alloc_resource(args, NULL, &alloc_rc);
+    if (pipe) {
+       if (prepare) {
+          struct vrend_renderer_resource_info info = {0};
+@@ -179,7 +181,7 @@
+    }
+    if (!pipe) {
+       vrend_winsys_destroy_context(gl);
+-      return EINVAL;
++      return alloc_rc;
+    }
+    vrend_return_gl_helper(gl);
+    *out = pipe;

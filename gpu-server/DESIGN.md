@@ -3037,3 +3037,33 @@ Mesa client's draw is flushed by the submit's fence before its `TRANSFER_GET`.  
 **Not changed (and why).**  The read-back still holds gpud's renderer lock while it waits (`virgl-lock busy_permille=821` in the 458 s window: the whole `submit` stage is under it, `SUBMIT_CMD2 submit` avg 8 ms);
 Mesa 0144 lets go only after 20 ms.  With one short wait per read-back the hold is the read-back's own GPU time; if the next log still shows `lockq` waits of other contexts behind read-backs, lowering that
 threshold for read-backs is the next step.
+
+## A guest texture the host could not allocate was created anyway (2026-12-20; vrend patch 0178, Mesa 0147, `vtest/gpud_res_watch.h`)
+
+**What the log of the pf197-pf213 sessions holds.**  `radv/ps5: BO allocation failed: size=N ... sceKernelAllocateDirectMemory(N bytes) failed: 0x80020023 (pool 12280922112 bytes)` and `zink: couldn't allocate memory: heap=H size=N`
+(about 115 and 110 lines: 33423360-byte 4K images, 1966080 bytes, and 622592 bytes, the size of a 426x320 R10G10B10A2 image with its DCC metadata), each followed by `gpud scanout prepare res=R not pool backed:
+interop_rc=8 written=0` (10 times in the whole log: MESA_GLINTEROP_INVALID_OBJECT, a GL texture that has no storage) and then the resource's `RESOURCE_CREATE_GLOBAL` answered with success.  Zink answers a failed
+VkImage / VkDeviceMemory allocation with GL_OUT_OF_MEMORY on `glTexStorage2D` and nothing else; `vrend_resource_alloc_texture` never read the GL error, so the texture name stayed without storage, the resource was
+published and the guest attached backing to it, uploaded into it, rendered into it and sampled it.  That is the user's diagnosis (an allocation fails and a bad texture is used) as far as the log shows it
+happening: for ten resources of other shapes.  **Not shown: that it happened to Spotify's video.**  In the pf209 Spotify burst (5463.8-5464.0 s; six `426x320 fmt=8 bind=0x14000a` textures with a 1x1 sibling each,
+then six `480x360` 3.8 s later) every texture has `interop_rc=0 written=104` and no `BO allocation failed` or `couldn't allocate memory` line lies within a minute of it.
+
+**Changed.**  vrend (patch 0178): the GL error queue is emptied before `vrend_resource_alloc_texture` / `vrend_create_buffer` allocate and read after; an error deletes the GL object, logs one `vrend: texture storage
+allocation of a resource failed, GL error 0x505 (+N more): target format WxHxD levels layers samples bind` line, and the create fails (ENOMEM for GL_OUT_OF_MEMORY, else EINVAL; `vrend_renderer_resource_create_rc`
+carries the errno through `virgl_renderer_prepare_resource`).  gpud answers the CREATE with it and logs `gpud res create REFUSED id= errno= (#n) target= fmt= WxHxD ...` (the first 64, then each power of two); the core
+turns ENOMEM into VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY for the guest (`virgl_create`), so the guest's Mesa gets a failed resource create instead of a texture.  A texture upload that raised a GL error (the upload did not
+happen) and a `glTextureView` of a surface or sampler view that raised one (the view has no storage) are logged, bounded, with the formats: `vrend: texture upload failed ...`, `vrend: texture view for a surface|sampler
+view failed ...`; they do not fail the guest's stream (that would kill its GL context for one tile of a frame).  Zink (Mesa 0147): the two silent returns of an image create (no supported configuration, no external
+handle type) say why, and every failed create ends in `zink: resource create failed (#n): target format WxHxD levels layers samples bind usage flags`, which ties the allocation errors above it to the resource.
+
+**Test (kvmhost, host only).**  `tests/vtest-create-oom.py build/gpud-host` (a `-Dvirgl_gl=true` host build; llvmpipe): a 2048x2048x2048 RGBA32F 3-D texture is refused with ENOMEM twice, its id is free, the next create succeeds,
+gpud and vrend each say so; with patch 0178 reversed the create answers 0 and the test fails 5 of 8 checks.
+
+**`gpud res watch`: what Spotify's GL context does with its video textures, from its own stream (`vtest/gpud_res_watch.h`).**  A 2-D R10G10B10A2 texture created with the SCANOUT bind (Spotify's video frames and their 1x1
+probes; nothing else of the desktop is that shape in the log) is *watched*: its create/attach/unref lines go to a bucket of their own (400 lines at once, then 10 a second; `watch=1`) and every SUBMIT_CMD2 stream is walked
+while one is alive.  The views made of it (`CREATE_OBJECT` SURFACE / SAMPLER_VIEW with the view's format, level, layers or swizzle), the framebuffer that renders into it (`SET_FRAMEBUFFER_STATE`), the `CLEAR` and `DRAW_VBO`
+against that framebuffer, the `SET_SAMPLER_VIEWS` that sample it, and the BLIT, RESOURCE_COPY_REGION, RESOURCE_INLINE_WRITE, CLEAR_TEXTURE, TRANSFER3D and COPY_TRANSFER3D that name it are printed in stream order, one
+`gpud res watch ctx= name= batch_words= events=N: mk-view h= res= fmt= ... fb=R clear>R ... draw>R xN sample h= res= stage= slot= copy-xfer dst=R src=S box=... rm-surface ...` line per batch that did any of it (at most 24
+events a line).  `ctx=` is the submitting guest context's gpud id.  Host test: `tests/vtest-res-watch.c` (four mutants killed); `tests/vtest-video-upload.py` counts the watched lines against their own bucket.  To read a
+session: take the first `create ... watch=1` of a video, then the `gpud res watch` lines that name its `res=`: what was made of it (a view in a format other than 8 is the first suspect), whether anything rendered into it or
+copied into it before it was sampled, and whether a `vrend: texture view ... failed`, `texture upload failed` or `zink: ... failed` line lies between.

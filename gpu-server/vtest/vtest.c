@@ -49,6 +49,7 @@ static void ps5log(const char *fmt, ...)
 #include "gpud_dispatch_trace.h"
 #include "gpud_submit_diag.h"
 #include "gpud_res_trace.h"
+#include "gpud_res_watch.h"
 #ifdef PS5WL_GPU_TIMELINE
 #include "gpu_timeline.h"
 #endif
@@ -451,6 +452,7 @@ static struct virgl_venus_alias *virgl_venus_aliases[256];
 struct gpud_virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
     uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
+    bool watch;                    /* a texture of the shape whose command sequence is followed (res_watch_shape, gpud_res_watch.h) */
 #if PS5WL_GPUD_RES_CENSUS
     uint64_t created_ms;           /* post-mortem of a context error naming this resource */
     bool guest_res_counted;        /* in guest_res_live_bytes (LOG_FWD census) */
@@ -566,6 +568,7 @@ struct client {
     struct gpud_submit_hist submit_hist;   /* the last SUBMIT_CMD2 batches of this connection: the pieces the core's split sent (gpud_submit_diag.h) */
 #if PS5WL_GPUD_RES_TRACE
     struct gpud_res_trace res_trace[GPUD_RES_KINDS]; /* the token buckets of this connection's `gpud res` lines, one per kind (gpud_res_trace.h) */
+    struct gpud_watch res_watch;                     /* the views, framebuffer and token bucket of this connection's `gpud res watch` lines (gpud_res_watch.h) */
 #endif
     uint64_t submits_ok, prior_vrend_at;   /* accepted batches; the submits_ok at which prior_vrend was written */
     unsigned reject_diag;                  /* rejected batches whose stream was dumped (the first eight and then powers of two) */
@@ -1727,6 +1730,39 @@ static uint64_t now_ms(void)
         if (skipped_ != UINT32_MAX)                                                                                                                  \
             ps5log("gpud res " fmt " ctx=%u name=%.24s skipped=%u", __VA_ARGS__, (c)->virgl_ctx, (c)->name, skipped_);                              \
     } while (0)
+/* As RES_TRACE; the lines of a watched texture (res_watch_shape) are charged to the connection's watch bucket instead, which is large enough for the first seconds of a video. */
+#define RES_TRACE_W(c, watched, kind, fmt, ...)                                                                                                          \
+    do {                                                                                                                                             \
+        const uint32_t skipped_ = (watched) ? gpud_watch_take(&(c)->res_watch, now_ms()) : gpud_res_trace_take(&(c)->res_trace[kind], now_ms());         \
+        if (skipped_ != UINT32_MAX)                                                                                                                  \
+            ps5log("gpud res " fmt " ctx=%u name=%.24s skipped=%u%s", __VA_ARGS__, (c)->virgl_ctx, (c)->name, skipped_, (watched) ? " watch=1" : "");    \
+    } while (0)
+/* The textures whose command sequence is followed (gpud_res_watch.h): the R10G10B10A2 2-D textures created with the SCANOUT bind, Spotify's video frames and their 1x1 probes.  Their ids live in a
+ * small table indexed by id, so that the lookup per command of a submit stream takes no lock; a collision only costs the older watched texture its lines. */
+#define RES_WATCH_SLOTS 4096u
+static atomic_uint res_watch_ids[RES_WATCH_SLOTS];
+static atomic_uint res_watch_live;
+static bool res_watch_shape(const struct virgl_renderer_resource_create_args *a)
+{
+    return a->target == PIPE_TEXTURE_2D && a->format == VIRGL_FORMAT_R10G10B10A2_UNORM && (a->bind & VIRGL_BIND_SCANOUT);
+}
+static void res_watch_add(uint32_t id)
+{
+    atomic_store(&res_watch_ids[id % RES_WATCH_SLOTS], id);
+    atomic_fetch_add(&res_watch_live, 1u);
+}
+static void res_watch_remove(uint32_t id)
+{
+    unsigned expected = id;
+
+    atomic_compare_exchange_strong(&res_watch_ids[id % RES_WATCH_SLOTS], &expected, 0u);
+    atomic_fetch_sub(&res_watch_live, 1u);
+}
+static bool res_watch_is(void *ctx, uint32_t id)
+{
+    (void)ctx;
+    return id != 0 && atomic_load(&res_watch_ids[id % RES_WATCH_SLOTS]) == id;
+}
 #endif
 #if PS5WL_GPUD_SLOW_REQUEST
 enum slow_stage {
@@ -4101,7 +4137,7 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
         rc = 4095; /* possible RAMMAP alias: require BACKING proof before returning a failed attach */
 #if PS5WL_GPUD_RES_TRACE
     if (!rc && res && rq.start + rq.count == rq.total)
-        RES_TRACE(c, GPUD_RES_ATTACH, "attach id=%u serial=%llu runs=%u bytes=%llu us=%llu", rq.id, (unsigned long long)res->serial, rq.total, (unsigned long long)res->inplace_bytes,
+        RES_TRACE_W(c, res->watch, GPUD_RES_ATTACH, "attach id=%u serial=%llu runs=%u bytes=%llu us=%llu", rq.id, (unsigned long long)res->serial, rq.total, (unsigned long long)res->inplace_bytes,
                   (unsigned long long)(gpud_res_trace_now_us() - attach_t0));
 #endif
     virgl_end();
@@ -4202,8 +4238,12 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
 #endif
     if (last) {
 #if PS5WL_GPUD_RES_TRACE
-        RES_TRACE(c, GPUD_RES_UNREF, "unref id=%u serial=%llu fmt=%u %ux%ux%u age_ms=%llu backing_bytes=%llu", resource->id, (unsigned long long)resource->serial, resource->format, resource->width,
+        RES_TRACE_W(c, resource->watch, GPUD_RES_UNREF, "unref id=%u serial=%llu fmt=%u %ux%ux%u age_ms=%llu backing_bytes=%llu", resource->id, (unsigned long long)resource->serial, resource->format, resource->width,
                   resource->height, resource->depth, (unsigned long long)(resource->created_ms ? now_ms() - resource->created_ms : 0), (unsigned long long)resource->inplace_bytes);
+        if (resource->watch) {
+            resource->watch = false;
+            res_watch_remove(resource->id);
+        }
 #endif
 #ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_forget_resource(resource->serial);
@@ -5070,6 +5110,12 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         rc = virgl_renderer_publish_resource(res->id, pipe);
     if (!rc) {
         res->preparing = false;
+#if PS5WL_GPUD_RES_TRACE
+        if (res_watch_shape(&args)) {
+            res->watch = true;
+            res_watch_add(res->id);
+        }
+#endif
 #if PS5WL_GPUD_RES_CENSUS
         res->created_ms = now_ms();
         res->creator_ctx = c->virgl_ctx;
@@ -5082,12 +5128,24 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         else res->guest_res_counted = true, guest_res_account(res, true);
 #if PS5WL_GPUD_RES_TRACE
         if (!rc)
-            RES_TRACE(c, GPUD_RES_CREATE, "create id=%u serial=%llu target=%u fmt=%u %ux%ux%u levels=%u layers=%u bind=%#x flags=%#x samples=%u", res->id, (unsigned long long)res->serial, res->target,
+            RES_TRACE_W(c, res->watch, GPUD_RES_CREATE, "create id=%u serial=%llu target=%u fmt=%u %ux%ux%u levels=%u layers=%u bind=%#x flags=%#x samples=%u", res->id, (unsigned long long)res->serial, res->target,
                       res->format, res->width, res->height, res->depth, res->last_level + 1u, res->array_size, res->bind, res->flags, res->samples);
 #endif
 #endif
     }
     if (rc) {
+        /* The guest is told (the kernel answers its RESOURCE_CREATE_3D with an error), and so is the log: the first sixty-four, then every power of two. */
+        static atomic_uint refused;
+        const unsigned nrefused = atomic_fetch_add_explicit(&refused, 1u, memory_order_relaxed) + 1u;
+        if (nrefused <= 64u || (nrefused & (nrefused - 1u)) == 0)
+            ps5log("gpud res create REFUSED id=%u errno=%d (#%u) target=%u fmt=%u %ux%ux%u levels=%u layers=%u bind=%#x flags=%#x samples=%u ctx=%u name=%.24s", args.handle, rc < 0 ? -rc : rc, nrefused,
+                   args.target, args.format, args.width, args.height, args.depth, args.last_level + 1u, args.array_size, args.bind, args.flags, args.nr_samples, c->virgl_ctx, c->name);
+#if PS5WL_GPUD_RES_TRACE
+        if (res->watch) {
+            res->watch = false;
+            res_watch_remove(res->id);
+        }
+#endif
         util_hash_table_remove(virgl_resources, key);
         free(res);
     }
@@ -5943,6 +6001,19 @@ static void virgl_res_trace_submit(struct client *c, const uint32_t *dw, uint32_
 {
     struct res_trace_scan s = { c, words };
     const uint64_t now = now_ms();
+
+    if (atomic_load_explicit(&res_watch_live, memory_order_relaxed) != 0) {
+        /* every batch is walked while a watched texture lives, so that the views and the framebuffer the connection has set stay known when the bucket has no token; a line is printed only with one */
+        char text[960];
+        const uint32_t events = gpud_watch_scan_batch(&c->res_watch, res_watch_is, NULL, dw, words, VIRGL_MAX_COMMANDS, text, sizeof(text));
+
+        if (events != 0) {
+            const uint32_t skipped = gpud_watch_take(&c->res_watch, now);
+
+            if (skipped != UINT32_MAX)
+                ps5log("gpud res watch ctx=%u name=%.24s batch_words=%u events=%u:%s skipped=%u", c->virgl_ctx, c->name, words, events, text, skipped);
+        }
+    }
 
     if (!gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER_COPY], now) && !gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER_TEX], now) &&
         !gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER_BUF], now)) return;

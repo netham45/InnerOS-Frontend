@@ -293,6 +293,8 @@ if not meson.is_cross_build()
     override_options: ['b_ndebug=false'], include_directories: include_directories('vtest')))
   test('vtest-res-trace', executable('vtest-res-trace-test', 'tests/vtest-res-trace.c',
     override_options: ['b_ndebug=false'], include_directories: include_directories('vtest')))
+  test('vtest-res-watch', executable('vtest-res-watch-test', 'tests/vtest-res-watch.c',
+    override_options: ['b_ndebug=false'], include_directories: include_directories('vtest')))
   if host_machine.system() == 'linux'
     trace_test = executable('ps5-wire-trace-test', 'tests/ps5-wire-trace.c',
       'core/gpu_wire_trace.c', include_directories: inc, dependencies: threads)
