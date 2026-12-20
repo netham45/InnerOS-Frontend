@@ -140,6 +140,42 @@ static void sc_route_stats(void)
 	CHECK(ns == 2 && w[0].calls + w[1].calls == 20 && w[0].ticks >= w[1].ticks && ps5wl_route_who_dropped() == 0);
 }
 
+/* A thread inside an SDK allocator call is listed with its age: the test holds the "SDK allocator" mutex, a thread asks for a block the slab and the large-block heap decline
+ * (70000 bytes, the large-block heap is off here) and sleeps in the call; the list names it, oldest first, with the size bucket and the caller's return address; it is gone once the call returned. */
+static void *inflight_thread(void *arg)
+{
+	void **out = arg;
+	*out = ps5wl_malloc(70000);
+	return NULL;
+}
+static void sc_inflight(void)
+{
+	CHECK(ps5wl_slab_init(16 * MIB));
+	struct ps5wl_route_inflight in[4];
+	CHECK(ps5wl_route_inflight(in, 4, 0) == 0);
+	void *got = NULL;
+	pthread_t th, th2;
+	void *got2 = NULL;
+	pthread_mutex_lock(&sdk_lock);
+	CHECK(!pthread_create(&th, NULL, inflight_thread, &got));
+	usleep(200 * 1000);
+	CHECK(!pthread_create(&th2, NULL, inflight_thread, &got2));
+	usleep(100 * 1000);
+	const unsigned n = ps5wl_route_inflight(in, 4, 0);
+	CHECK(n == 2 && in[0].key == (uintptr_t)th && in[1].key == (uintptr_t)th2);   /* oldest first */
+	CHECK(in[0].bucket == 4 && in[0].age_ticks > in[1].age_ticks && in[0].site != 0);
+	CHECK(ps5wl_route_inflight(in, 4, ~(uint64_t)0 >> 1) == 0);                  /* nothing is that old */
+	CHECK(ps5wl_route_inflight(in, 1, 0) == 1 && in[0].key == (uintptr_t)th);   /* the n oldest */
+	pthread_mutex_unlock(&sdk_lock);
+	pthread_join(th, NULL);
+	pthread_join(th2, NULL);
+	CHECK(got && got2);
+	CHECK(ps5wl_route_inflight(in, 4, 0) == 0);
+	ps5wl_free(got);
+	ps5wl_free(got2);
+	CHECK(ps5wl_route_inflight(in, 4, 0) == 0);
+}
+
 static void sc_big_cap(void)
 {
 	const unsigned long spans = 24576;
@@ -807,6 +843,7 @@ int main(int argc, char **argv)
 	bad += run(sc_wave, "wave");
 	bad += run(sc_big_cap, "big-cap");
 	bad += run(sc_route_stats, "route-stats");
+	bad += run(sc_inflight, "inflight");
 	bad += run(sc_storm, "storm");
 	bad += run(sc_storm_large, "storm-large");
 	bad += run(sc_registry, "registry");

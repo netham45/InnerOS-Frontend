@@ -132,8 +132,67 @@ void ps5wl_route_stats_get(struct ps5wl_route_stats *out)
 	}
 }
 
+/* Who is inside an SDK allocator call right now (entered, not yet returned), and since when: the holder of the mspace mutex is one of them, and a holder that sleeps for
+ * seconds in the kernel inside it (the pf222 stall: every compile ring at the mutex's wait path, minutes) is the one that has been there longest.  A slot per thread in flight
+ * (claimed by compare-and-swap on the pthread_self() key, cleared on return); a full table loses the sample. */
+#define IF_SLOTS 128u
+struct inflight_slot { _Atomic uintptr_t key; _Atomic uint64_t t0, site; _Atomic uint32_t bucket; };
+static struct inflight_slot inflight[IF_SLOTS];
+
+static inline int if_enter(unsigned bucket, uint64_t t0, uintptr_t site)
+{
+	const uintptr_t key = (uintptr_t)pthread_self();
+	uint64_t h = (uint64_t)key * UINT64_C(0x9E3779B97F4A7C15);
+	for (unsigned probe = 0; probe < 8; probe++) {
+		const unsigned i = ((unsigned)(h >> 40) + probe) & (IF_SLOTS - 1u);
+		uintptr_t none = 0;
+		if (atomic_compare_exchange_strong_explicit(&inflight[i].key, &none, key, memory_order_acquire, memory_order_relaxed)) {
+			atomic_store_explicit(&inflight[i].t0, t0, memory_order_relaxed);
+			atomic_store_explicit(&inflight[i].site, site, memory_order_relaxed);
+			atomic_store_explicit(&inflight[i].bucket, bucket, memory_order_relaxed);
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static inline void if_leave(int i)
+{
+	if (i >= 0)
+		atomic_store_explicit(&inflight[i].key, 0, memory_order_release);
+}
+
+unsigned ps5wl_route_inflight(struct ps5wl_route_inflight *out, unsigned n, uint64_t min_ticks)
+{
+	const uint64_t now = rs_now();
+	unsigned have = 0;
+	for (unsigned i = 0; i < IF_SLOTS; i++) {
+		const uintptr_t key = atomic_load_explicit(&inflight[i].key, memory_order_acquire);
+		if (!key)
+			continue;
+		const uint64_t t0 = atomic_load_explicit(&inflight[i].t0, memory_order_relaxed);
+		const uint64_t site = atomic_load_explicit(&inflight[i].site, memory_order_relaxed);
+		const uint32_t bucket = atomic_load_explicit(&inflight[i].bucket, memory_order_relaxed);
+		if (atomic_load_explicit(&inflight[i].key, memory_order_acquire) != key || now < t0 || now - t0 < min_ticks)
+			continue;
+		unsigned at = have < n ? have : n;   /* keep the n oldest: insertion, oldest first */
+		if (have >= n && out[n - 1].age_ticks >= now - t0)
+			continue;
+		if (have < n)
+			have++;
+		else
+			at = n - 1;
+		while (at > 0 && out[at - 1].age_ticks < now - t0) {
+			out[at] = out[at - 1];
+			at--;
+		}
+		out[at] = (struct ps5wl_route_inflight){ key, now - t0, site, bucket };
+	}
+	return have;
+}
+
 /* The SDK allocator call for a request of `size`, timed. */
-#define SDK_TIMED(bucket, call) ({ const uint64_t t0_ = rs_now(); __typeof__(call) r_ = (call); rs_note((bucket), t0_, (uintptr_t)__builtin_return_address(0)); r_; })
+#define SDK_TIMED(bucket, call) ({ const uint64_t t0_ = rs_now(); const uintptr_t site_ = (uintptr_t)__builtin_return_address(0); const int slot_ = if_enter((bucket), t0_, site_); __typeof__(call) r_ = (call); if_leave(slot_); rs_note((bucket), t0_, site_); r_; })
 
 PS5WL_HEAP_ROUTE_EXPORT size_t ps5wl_malloc_usable_size(void *ptr)
 {
@@ -172,8 +231,11 @@ PS5WL_HEAP_ROUTE_EXPORT void ps5wl_free(void *ptr)
 		return;
 	{
 		const uint64_t t0 = rs_now();
+		const uintptr_t site = (uintptr_t)__builtin_return_address(0);
+		const int slot = if_enter(5, t0, site);
 		__real_free(ptr);
-		rs_note(5, t0, (uintptr_t)__builtin_return_address(0));
+		if_leave(slot);
+		rs_note(5, t0, site);
 	}
 }
 

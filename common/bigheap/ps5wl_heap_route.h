@@ -37,4 +37,10 @@ struct ps5wl_route_who { uintptr_t key; uint64_t calls, ticks, slow_ticks, max_t
 unsigned ps5wl_route_who_threads(struct ps5wl_route_who *out, unsigned n);
 unsigned ps5wl_route_who_sites(struct ps5wl_route_who *out, unsigned n);
 uint64_t ps5wl_route_who_dropped(void);
+
+/* The threads inside an SDK allocator call right now that have been there at least min_ticks TSC ticks, the longest first (at most n): pthread_self() key, ticks since the call began,
+ * the return address into the code that called the router, the size bucket as above (5 = a free).  An empty list while the compile rings sleep at the mutex's wait path means the
+ * mutex is held by a thread outside the router (libc's own allocations: stdio, thread creation, TLS). */
+struct ps5wl_route_inflight { uintptr_t key; uint64_t age_ticks, site; uint32_t bucket; };
+unsigned ps5wl_route_inflight(struct ps5wl_route_inflight *out, unsigned n, uint64_t min_ticks);
 #endif

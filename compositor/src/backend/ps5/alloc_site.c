@@ -25,6 +25,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "../../../../common/bigheap/ps5wl_slab.h"
 
@@ -264,6 +265,35 @@ void ps5wl_alloc_site_report(void) {
 			snprintf(line, sizeof(line), "heap-sdk-site: %.48s+0x%llx calls=%llu ticks_k=%llu slow_k=%llu max_k=%llu dropped=%llu", mod, (unsigned long long)off,
 			         (unsigned long long)who[i].calls, (unsigned long long)(who[i].ticks >> 10), (unsigned long long)(who[i].slow_ticks >> 10),
 			         (unsigned long long)(who[i].max_ticks >> 10), (unsigned long long)ps5wl_route_who_dropped());
+			emit(NULL, line);
+		}
+		/* Who is inside the SDK allocator right now for half a second or more, the longest first: the thread that holds its mutex while it sleeps (every compile ring was at the mutex's
+		 * wait path for minutes in the pf222 stall).  An empty list while threads wait means the holder is in libc's own allocations (stdio, thread creation, TLS), not the router's. */
+		static uint64_t cal_ns, cal_tsc;
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		const uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec, now_tsc = __builtin_ia32_rdtsc();
+		if (!cal_ns) { cal_ns = now_ns; cal_tsc = now_tsc; }
+		uint64_t tsc_per_ms = now_ns - cal_ns > 2000000000u ? (now_tsc - cal_tsc) / ((now_ns - cal_ns) / 1000000u) : 1596000u;   /* the console's TSC until a second sample exists */
+		if (!tsc_per_ms) tsc_per_ms = 1596000u;
+		struct ps5wl_route_inflight inflight[8];
+		const unsigned ni = ps5wl_route_inflight(inflight, 8, 500u * tsc_per_ms);
+		for (unsigned i = 0; i < ni; i++) {
+			unsigned owner = 0, role = 0;
+			for (unsigned k = 0; k < nrows; k++)
+				if ((rows[k].key & ~(uintptr_t)1) == inflight[i].key && !rows[k].dead) {
+					owner = rows[k].owner;
+					role = rows[k].role;
+					break;
+				}
+			const char *mod = NULL;
+			uintptr_t off = 0;
+			if (!ps5wl_census_pc_module(inflight[i].site, &mod, &off) || !mod) {
+				mod = "?";
+				off = inflight[i].site;
+			}
+			snprintf(line, sizeof(line), "heap-sdk-inflight: pthread=0x%llx owner=%u role=%u bucket=%u age_ms=%llu site=%.48s+0x%llx", (unsigned long long)inflight[i].key, owner, role,
+			         inflight[i].bucket, (unsigned long long)(inflight[i].age_ticks / tsc_per_ms), mod, (unsigned long long)off);
 			emit(NULL, line);
 		}
 	}
