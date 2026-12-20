@@ -1,0 +1,23 @@
+From: ps5wl contributors
+Subject: [PATCH] zink: precompile the default-key pipeline library of a program that cannot use shader objects
+
+gfx_program_precompile_job makes the default-key library only when the driver has no shader objects.  A program whose uses_shobj is false (a vertex shader with a
+view mask, a fragment shader that reads gl_SampleMaskIn) draws through pipeline libraries even with shader objects, and its library was made by the first draw: on the
+console (pf303, zink_gfx_pipeline_new arg 0x4000006: libraries path, the default key, library made on the draw) a vkCreateGfxLibrary of 187-217 ms on a desktop context and
+of 1.618 s on a game context (slow-submit draws=58/1681 ms, binary_miss=1: a program linked on a worker 61 ms before).  The precompile job runs on Zink's own
+thread pool, started by glLinkProgram.
+
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -2519,7 +2519,10 @@
+    state.optimal_key = state.shader_keys_optimal.key.val;
+    generate_gfx_program_modules_optimal(NULL, screen, prog, &state);
+    zink_screen_get_pipeline_cache(screen, &prog->base, true);
+-   if (!screen->info.have_EXT_shader_object) {
++   /* A program that cannot use shader objects (a vertex shader with a view mask, a fragment shader that reads gl_SampleMaskIn: uses_shobj is false) draws through pipeline libraries
++    * even when the driver has shader objects, and its library was left for the first draw: on the console that was 190-215 ms of RADV compile on the drawing thread for a desktop
++    * program and 1.68 s for a game's (pf303, span zink_gfx_pipeline_new with the default key and the "library made here" bit). */
++   if (!screen->info.have_EXT_shader_object || !prog->base.uses_shobj) {
+       simple_mtx_lock(&prog->libs->lock);
+       zink_create_pipeline_lib(screen, prog, &state);
+       simple_mtx_unlock(&prog->libs->lock);
