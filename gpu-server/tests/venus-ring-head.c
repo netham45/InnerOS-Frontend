@@ -97,6 +97,7 @@ static struct rig *rig_start(uint32_t ring_bytes, unsigned streams, unsigned opt
     assert(cnd_init(&c->wait_ring.cond) == thrd_success);
     list_inithead(&c->rings);
     assert(vkr_object_table_init(&c->object_table));
+    assert(vkr_object_table_init(&c->set_table));
     c->resource_table = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
     assert(c->resource_table);
     assert(vkr_cs_decoder_init(&c->decoder, c) == thrd_success);

@@ -815,6 +815,7 @@ static struct fixture *fx_create(unsigned workers, uint32_t start_head)
     assert(cnd_init(&c->wait_ring.cond) == thrd_success);
     list_inithead(&c->rings);
     assert(vkr_object_table_init(&c->object_table));
+    assert(vkr_object_table_init(&c->set_table));
     c->resource_table = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
     assert(c->resource_table);
     assert(vkr_cs_decoder_init(&c->decoder, c) == thrd_success);
@@ -934,6 +935,7 @@ static void fx_destroy(struct fixture *f)
     for (unsigned i = 0; i < 2; i++) vkr_descriptor_pool_release(&f->c, f->dpools[i]);
     _mesa_hash_table_destroy(f->c.resource_table, NULL);
     vkr_object_table_fini(&f->c.object_table, free);
+    vkr_object_table_fini(&f->c.set_table, free);
     mtx_destroy(&f->dev->object_mutex);
     mtx_destroy(&f->queue->vk_mutex);
     vkr_cs_encoder_fini(&f->c.encoder);
@@ -1383,7 +1385,7 @@ static struct mix_result run_mix(unsigned workers, uint64_t seed, unsigned frame
     memcpy(r.submit_hash, M.submit_hash, sizeof(uint64_t) * (M.submit_hash_n < 256 ? M.submit_hash_n : 256));
     r.offthread = atomic_load(&M.offthread_calls);
     r.ring_calls = atomic_load(&M.ring_calls);
-    r.objects = (unsigned)f->c.object_table.count;
+    r.objects = (unsigned)(f->c.object_table.count + f->c.set_table.count);
     r.updates = atomic_load(&M.updates);
     r.allocs = atomic_load(&M.allocs);
     r.dpool_resets = atomic_load(&M.dpool_resets);

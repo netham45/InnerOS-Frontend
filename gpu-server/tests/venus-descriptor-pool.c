@@ -545,7 +545,7 @@ static void test_free_vector(struct vkr_context *ctx, struct vkr_device *dev,
     dev->proc_table.FreeDescriptorSets = fake_free;
     free_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     ctx->dispatch.dispatch_vkFreeDescriptorSets(&ctx->dispatch, &args);
-    assert(args.ret == free_result && pool->live_count == 6 && ctx->object_table.count == 6);
+    assert(args.ret == free_result && pool->live_count == 6 && ctx->set_table.count == 6);
     free_result = VK_SUCCESS;
     handles[2] = handles[0];
     ctx->dispatch.dispatch_vkFreeDescriptorSets(&ctx->dispatch, &args);
@@ -558,13 +558,14 @@ static void test_free_vector(struct vkr_context *ctx, struct vkr_device *dev,
     for (uint32_t i = 0; i < pool->live_count; i++)
         assert(pool->sets[i]->pool_index == i);
     vkr_descriptor_pool_release(ctx, pool);
-    assert(!ctx->object_table.count);
+    assert(!ctx->set_table.count);
 }
 
 int main(void)
 {
     struct vkr_context ctx = {0};
     assert(vkr_object_table_init(&ctx.object_table));
+    assert(vkr_object_table_init(&ctx.set_table));
     assert(mtx_init(&ctx.object_mutex, mtx_plain) == thrd_success);
     assert(vkr_cs_decoder_init(&ctx.decoder, &ctx) == thrd_success);
     ctx.dispatch.data = &ctx;
@@ -598,18 +599,18 @@ int main(void)
     test_bind_wire(&ctx, &dev);
     reset_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     assert(reset(&ctx, &dev, &pool) == reset_result);
-    assert(ctx.object_table.count == SETS);
+    assert(ctx.set_table.count == SETS);
     reset_result = VK_SUCCESS;
     metrics->sample_batch = true;
     assert(reset(&ctx, &dev, &pool) == VK_SUCCESS);
     assert(metrics->cost[VENUS_DESCRIPTOR_UNPUBLISH].wall.count == 1);
-    assert(!ctx.object_table.count);
+    assert(!ctx.set_table.count);
     assert(pool.cached_count == SETS);
 
     struct vkr_descriptor_set *cached = pool.sets[pool.capacity - pool.cached_count];
     alloc_result = VK_ERROR_OUT_OF_POOL_MEMORY;
     assert(allocate(&ctx, &dev, &pool, 1, ids, VK_NULL_HANDLE) == alloc_result);
-    assert(!ids[0] && pool.sets[pool.capacity-pool.cached_count] == cached && !ctx.object_table.count);
+    assert(!ids[0] && pool.sets[pool.capacity-pool.cached_count] == cached && !ctx.set_table.count);
     alloc_result = VK_SUCCESS;
     ids[0] = (VkDescriptorSet)(uintptr_t)31;
     assert(allocate(&ctx, &dev, &pool, 1, ids, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -624,19 +625,20 @@ int main(void)
     assert(metrics->cost[VENUS_DESCRIPTOR_ALLOC_TOTAL].wall.count == 3);
     vkr_descriptor_pool_release(&ctx, &pool);
     assert(!pool.cached_count && !pool.sets && !pool.live_count && !pool.capacity);
-    assert(!ctx.object_table.count);
+    assert(!ctx.set_table.count);
     venus_ring_metrics = NULL;
     atomic_store(&ctx.cs_fatal_error, false);
     test_pending_allocation(&ctx, &dev);
     test_pending_bind_wire(&ctx, &dev);
     test_descriptor_lanes(&ctx, &dev, &pool);
     vkr_descriptor_pool_release(&ctx, &pool);
-    assert(!ctx.object_table.count);
+    assert(!ctx.set_table.count);
     test_free_vector(&ctx, &dev, &pool);
     free(metrics);
     vkr_cs_decoder_fini(&ctx.decoder);
     mtx_destroy(&ctx.object_mutex);
     vkr_object_table_fini(&ctx.object_table, NULL);
+    vkr_object_table_fini(&ctx.set_table, NULL);
     puts("venus-descriptor-pool: wire translation, rejection, publication, reset/cache and timing passed");
     return 0;
 }

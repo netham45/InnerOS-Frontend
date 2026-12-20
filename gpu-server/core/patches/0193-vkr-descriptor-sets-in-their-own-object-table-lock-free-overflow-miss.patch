@@ -1,0 +1,300 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vkr: descriptor sets have their own object table, so a long-lived object cannot push them into the locked overflow; a miss takes the overflow lock only on a directory entry that has overflow entries
+
+Why (pf248 SotTR, Venus main ring `outer=` of the PC samples): the ring's waits are not on the stream queues, they are on the object table's overflow mutex: op 79's 309 wait samples are called from
+vkr_object_table_find, op 77's 74 from vkr_object_table_insert (op 87's 473 are the stream join).  0148's table serves a block of 64 IDs from one leaf per directory entry (8192 entries, block & 8191); a block
+whose entry is held by live objects of another block goes to the overflow hash (one mutex, linear probe).  The guest's ID counter runs on by thousands of IDs a frame, every set is gone within a frame
+or two, and every view, sampler or buffer made while the game runs (streaming) keeps its block's leaf for as long as it lives; the sweep comes round to those entries every ~120 frames and a
+fraction of all new sets, proportional to the pinned entries, lands in the overflow.  Modelled on kvmhost (/tmp/otb, ids sweeping, 3000 of 8192 entries pinned, 3 stream workers looking up): insert 58 ns -> 228-337 ns,
+update 91 -> 225-297 ns a set, a 4500-set frame 0.94 ms -> 2.6-3.7 ms (runs vary); and with ovf_count non-zero every lookup that missed the tree locked the mutex, including the IDs of objects being created (validate_object_id) and the IDs of sets of
+unpinned blocks that are looked up before their insert is visible.
+1. struct vkr_context: `set_table` for VK_OBJECT_TYPE_DESCRIPTOR_SET, `object_table` for everything else (vkr_context_table(); add/remove pick by type, validate_object_id and get_object look in both,
+   the decoder's lookup, fast_find and the dstSet prefetch of a descriptor write pick by the type the command names, the descriptor pool publishes into set_table).  Only sets are in the churning table; a
+   long-lived object is in the other one, where its neighbours are as long-lived.
+2. struct vkr_object_table: `ovf_dir[VKR_OT_DIR_SIZE]` counts the overflow entries per directory entry (raised before the entry is published, lowered after it is erased, under the overflow lock);
+   vkr_object_table_find answers a tree miss without the lock unless the counter of the ID's entry is non-zero.
+Host: venus-object-table (new overflow-counter test), venus-descriptor-pool, venus-lanes, venus-ring-head, venus-ring-pc-op, venus-streams (and --fuzz 300 300) and venus-pipeline-jobs pass against the patched tree
+(their contexts initialise both tables); tests/venus-ring-bench.c takes PIN=n.
+---
+diff -r a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -794,6 +794,7 @@
+    mtx_destroy(&ctx->resource_mutex);
+ 
+    vkr_object_table_fini(&ctx->object_table, free);
++   vkr_object_table_fini(&ctx->set_table, free);
+    mtx_destroy(&ctx->object_mutex);
+ 
+    vkr_cs_encoder_fini(&ctx->encoder);
+@@ -859,6 +860,9 @@
+    if (!vkr_object_table_init(&ctx->object_table))
+       goto err_ctx_object_table;
+ 
++   if (!vkr_object_table_init(&ctx->set_table))
++      goto err_ctx_set_table;
++
+    if (mtx_init(&ctx->resource_mutex, mtx_plain) != thrd_success)
+       goto err_ctx_resource_mutex;
+ 
+@@ -932,6 +936,8 @@
+ err_ctx_resource_table:
+    mtx_destroy(&ctx->resource_mutex);
+ err_ctx_resource_mutex:
++   vkr_object_table_fini(&ctx->set_table, free);
++err_ctx_set_table:
+    vkr_object_table_fini(&ctx->object_table, free);
+ err_ctx_object_table:
+    mtx_destroy(&ctx->object_mutex);
+diff -r a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -97,7 +97,12 @@
+    } ring_monitor;
+ 
+    mtx_t object_mutex;
++   /* The objects of a context, in two tables by lifetime: descriptor sets (an ID counter that grows by thousands a frame, every set gone within a frame or two) have their own, so that a long-lived
++    * object (a view, a sampler, a buffer made at some ID a while ago) cannot hold its block's directory entry against the sets that come round to it and push them into the locked overflow;
++    * everything else is in object_table. */
+    struct vkr_object_table object_table;
++   struct vkr_object_table set_table;
++#define VKR_HAS_SET_TABLE 1
+ 
+    mtx_t resource_mutex;
+    struct hash_table *resource_table;
+@@ -208,11 +213,17 @@
+    return atomic_load_explicit(&ctx->cs_fatal_error, memory_order_relaxed);
+ }
+ 
++static inline struct vkr_object_table *
++vkr_context_table(struct vkr_context *ctx, VkObjectType type)
++{
++   return type == VK_OBJECT_TYPE_DESCRIPTOR_SET ? &ctx->set_table : &ctx->object_table;
++}
++
+ static inline bool
+ vkr_context_validate_object_id(struct vkr_context *ctx, vkr_object_id id)
+ {
+    /* Lookups take no lock; only insert and erase hold object_mutex. */
+-   if (unlikely(!id || vkr_object_table_lookup(&ctx->object_table, id))) {
++   if (unlikely(!id || vkr_object_table_lookup(&ctx->object_table, id) || vkr_object_table_lookup(&ctx->set_table, id))) {
+       vkr_log("invalid object id %" PRIu64, id);
+       vkr_context_set_fatal(ctx);
+       return false;
+@@ -240,7 +251,7 @@
+    assert(obj->id);
+ 
+    VKR_PF_LOCK(pf_lock, mtx_lock(&ctx->object_mutex));
+-   const bool inserted = vkr_object_table_insert(&ctx->object_table, obj->id, obj);
++   const bool inserted = vkr_object_table_insert(vkr_context_table(ctx, obj->type), obj->id, obj);
+    VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+    if (unlikely(!inserted)) {
+       vkr_log("failed to publish object %" PRIu64, obj->id);
+@@ -251,7 +262,7 @@
+ static inline void
+ vkr_context_remove_object_locked(struct vkr_context *ctx, struct vkr_object *obj)
+ {
+-   const bool removed = vkr_object_table_remove(&ctx->object_table, obj->id, obj);
++   const bool removed = vkr_object_table_remove(vkr_context_table(ctx, obj->type), obj->id, obj);
+    (void)removed;
+    assert(removed || vkr_context_get_fatal(ctx));
+    /* A failed publication marks the context fatal; the owner still cleans
+@@ -281,7 +292,8 @@
+ static inline void *
+ vkr_context_get_object(struct vkr_context *ctx, vkr_object_id obj_id)
+ {
+-   return vkr_object_table_lookup(&ctx->object_table, obj_id);
++   void *obj = vkr_object_table_lookup(&ctx->object_table, obj_id);
++   return obj ? obj : vkr_object_table_lookup(&ctx->set_table, obj_id);
+ }
+ 
+ void
+diff -r a/src/venus/vkr_cs.c b/src/venus/vkr_cs.c
+--- a/src/venus/vkr_cs.c
++++ b/src/venus/vkr_cs.c
+@@ -55,6 +55,7 @@
+    memset(dec, 0, sizeof(*dec));
+    dec->fatal_error = &ctx->cs_fatal_error;
+    dec->object_table = &ctx->object_table;
++   dec->set_table = &ctx->set_table;
+    dec->object_mutex = &ctx->object_mutex;
+    dec->pjobs = &ctx->pjobs;
+    dec->pjobs_pending = &ctx->pjobs.pending;
+diff -r a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -69,6 +69,7 @@
+ 
+ struct vkr_cs_decoder {
+    const struct vkr_object_table *object_table;
++   const struct vkr_object_table *set_table;   /* descriptor sets (vkr_context::set_table) */
+    mtx_t *object_mutex;
+    bool objects_locked;
+    /* Stream workers hold no object lock: the ring thread joins them before
+@@ -374,11 +375,12 @@
+     * a concurrent destroy from freeing what it just resolved.
+     */
+    struct vkr_object_ref ref;
+-   bool found = vkr_object_table_find(dec->object_table, id, &ref);
++   const struct vkr_object_table *table = type == VK_OBJECT_TYPE_DESCRIPTOR_SET ? dec->set_table : dec->object_table;
++   bool found = vkr_object_table_find(table, id, &ref);
+    if (unlikely(!found && type == VK_OBJECT_TYPE_PIPELINE && dec->pjobs_pending &&
+                 atomic_load_explicit(dec->pjobs_pending, memory_order_acquire)) &&
+        vkr_pjobs_touch(dec, id))
+-      found = vkr_object_table_find(dec->object_table, id, &ref);
++      found = vkr_object_table_find(table, id, &ref);
+    const VkObjectType actual = found ? ref.type : VK_OBJECT_TYPE_UNKNOWN;
+    if (likely(actual == type)) {
+       if (unlikely(dec->streams) &&
+@@ -424,8 +426,8 @@
+ vkr_cs_decoder_prefetch_update(const struct vkr_cs_decoder *dec)
+ {
+    const uint8_t *p = dec->cur, *const end = dec->end;
+-   uint64_t ids[VKR_OT_PREFETCH_MAX];
+-   unsigned n = 0;
++   uint64_t ids[VKR_OT_PREFETCH_MAX], sets[VKR_OT_PREFETCH_MAX / 4];
++   unsigned n = 0, nsets = 0;
+    uint32_t u32;
+    uint64_t u64;
+ 
+@@ -449,8 +451,8 @@
+          break; /* a pNext chain */
+       memcpy(&u64, p, 8);
+       p += 8;
+-      if (n < VKR_OT_PREFETCH_MAX)
+-         ids[n++] = u64; /* dstSet */
++      if (nsets < VKR_OT_PREFETCH_MAX / 4)
++         sets[nsets++] = u64; /* dstSet: its own table */
+       p += 8; /* binding, array element */
+       memcpy(&u32, p, 4);
+       p += 8; /* descriptorCount, descriptorType */
+@@ -487,6 +489,8 @@
+    }
+    if (n)
+       vkr_object_table_prefetch_batch(dec->object_table, ids, n);
++   if (nsets)
++      vkr_object_table_prefetch_batch(dec->set_table, sets, nsets);
+ }
+ 
+ static inline void
+diff -r a/src/venus/vkr_descriptor_set.c b/src/venus/vkr_descriptor_set.c
+--- a/src/venus/vkr_descriptor_set.c
++++ b/src/venus/vkr_descriptor_set.c
+@@ -72,7 +72,7 @@
+    for (uint32_t i = 0; i < count; i++) {
+       if (i + 1 < count)
+          __builtin_prefetch(sets[i + 1], 0, 1);
+-      vkr_object_table_remove_published(&ctx->object_table, &sets[i]->base);
++      vkr_object_table_remove_published(&ctx->set_table, &sets[i]->base);
+    }
+    VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+ 
+@@ -116,7 +116,7 @@
+       set->pool = pool;
+       set->pool_index = pool->live_count + i;
+       set->pending_free = false;
+-      if (!vkr_object_table_insert(&ctx->object_table, set->base.id, &set->base))
++      if (!vkr_object_table_insert(&ctx->set_table, set->base.id, &set->base))
+          break;
+    }
+ 
+@@ -132,7 +132,7 @@
+     */
+    while (i) {
+       struct vkr_object *obj = &sets[--i]->base;
+-      vkr_object_table_remove(&ctx->object_table, obj->id, obj);
++      vkr_object_table_remove(&ctx->set_table, obj->id, obj);
+    }
+    VKR_PF_UNLOCK(pf_lock, mtx_unlock(&ctx->object_mutex), ctx->ctx_id, VKR_PF_OBJECT_MUTEX);
+    vkr_context_set_fatal(ctx);
+@@ -414,7 +414,7 @@
+       }
+       /* The table slots the publish below writes and the driver pool and layouts are cold: ask for them before the call. */
+       for (uint32_t i = 0; i < count; i++) {
+-         const struct vkr_object_slot *slot = vkr_object_table_tree_slot(&ctx->object_table, sets[i]->base.id);
++         const struct vkr_object_slot *slot = vkr_object_table_tree_slot(&ctx->set_table, sets[i]->base.id);
+          if (slot) {
+             __builtin_prefetch(slot, 1, 3);
+             __builtin_prefetch((const char *)slot - ((sets[i]->base.id & (VKR_OT_LEAF_SLOTS - 1)) * sizeof(*slot)) - 64, 1, 3);
+@@ -492,7 +492,7 @@
+          continue;
+       set->pending_free = false;
+       if (args->ret == VK_SUCCESS) {
+-         vkr_object_table_remove_published(&ctx->object_table, &set->base);
++         vkr_object_table_remove_published(&ctx->set_table, &set->base);
+          struct vkr_descriptor_set *last = pool->sets[--pool->live_count];
+          pool->sets[set->pool_index] = last;
+          last->pool_index = set->pool_index;
+diff -r a/src/venus/vkr_object_table.h b/src/venus/vkr_object_table.h
+--- a/src/venus/vkr_object_table.h
++++ b/src/venus/vkr_object_table.h
+@@ -54,6 +54,7 @@
+ struct vkr_object_table {
+    _Alignas(64) _Atomic(struct vkr_object_leaf *) *dir;
+    atomic_size_t ovf_count;
++   _Atomic uint32_t *ovf_dir;   /* per directory entry: how many overflow entries have an ID that maps to it */
+    _Alignas(64) struct vkr_object_hash ovf;
+    mtx_t ovf_lock;
+    _Alignas(64) size_t leaves;
+@@ -201,6 +202,13 @@
+       return false;
+    }
+    atomic_init(&table->ovf_count, 0);
++   table->ovf_dir = calloc(VKR_OT_DIR_SIZE, sizeof(*table->ovf_dir));
++   if (!table->ovf_dir) {
++      mtx_destroy(&table->ovf_lock);
++      free(table->dir);
++      table->dir = NULL;
++      return false;
++   }
+    return true;
+ }
+ 
+@@ -228,6 +236,7 @@
+       }
+    }
+    free(table->ovf.slots);
++   free(table->ovf_dir);
+    free(table->dir);
+    mtx_destroy(&table->ovf_lock);
+    table->dir = NULL;
+@@ -247,8 +256,9 @@
+    if (slot && vkr_object_slot_read(slot, id, ref))
+       return true;
+ 
+-   if (likely(!atomic_load_explicit(&((struct vkr_object_table *)table)->ovf_count,
+-                                    memory_order_acquire)))
++   /* The overflow lock is taken only by an ID whose directory entry has overflow entries.  The counter is raised before the entry is published and lowered after it is erased, so
++    * an ID in the overflow always finds it non-zero; every other miss (an ID not created yet, an ID of a block in the tree) is answered without the lock. */
++   if (likely(!atomic_load_explicit(&table->ovf_dir[vkr_object_table_dir_index(id)], memory_order_acquire)))
+       return false;
+ 
+    struct vkr_object_table *mut = (struct vkr_object_table *)table;
+@@ -351,6 +361,7 @@
+       ok = vkr_object_hash_resize(h, (h->mask + 1) * 2, h->shift - 1);
+    if (ok) {
+       const size_t i = vkr_object_hash_probe(h, id);
++      atomic_fetch_add_explicit(&table->ovf_dir[vkr_object_table_dir_index(id)], 1, memory_order_release);
+       h->slots[i] = (struct vkr_object_slot){
+          .id = id, .obj = obj, .native_handle = obj->handle.u64, .type = obj->type,
+       };
+@@ -397,6 +408,7 @@
+    mtx_lock(&table->ovf_lock);
+    vkr_object_hash_erase(h, index);
+    table->count--;
++   atomic_fetch_sub_explicit(&table->ovf_dir[vkr_object_table_dir_index(id)], 1, memory_order_release);
+    atomic_store_explicit(&table->ovf_count, h->count, memory_order_release);
+    mtx_unlock(&table->ovf_lock);
+    return true;
+diff -r a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -115,7 +115,7 @@
+ static inline bool
+ fast_find(const struct vkr_cs_decoder *dec, uint64_t id, VkObjectType type, struct vkr_object_ref *ref)
+ {
+-   return id && vkr_object_table_find(dec->object_table, id, ref) && ref->type == type;
++   return id && vkr_object_table_find(type == VK_OBJECT_TYPE_DESCRIPTOR_SET ? dec->set_table : dec->object_table, id, ref) && ref->type == type;
+ }
+ 
+ /* A native object a command is about to hand to the driver is usually cold: it was written when the guest created it, frames ago, and

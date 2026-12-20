@@ -8,6 +8,7 @@
  * a batch on the console when the guest, not the ring, is the slower side).
  *
  * usage: venus-ring-bench [seconds] [work_ns] [consumer_cpu] [producer_cpu] [sync_every]
+ *   PIN=3000 pins 3000 directory entries with long-lived objects.
  *   RESN=3000 updates name 3000 resources at random (default: 8), COLD=1 flushes their table lines from every cache before each update (the console's per-lookup miss).
  *   PS5WL_VENUS_LAZY_HEAD=0 switches lazy head publication off (vkr 0167, the default is on), PS5WL_VENUS_RING_INPLACE=1 decoding in place on (vkr 0168, off).  NATIVE=1 spins the fake driver calls (1800/70/60 ns).
  * Prints one line "RESULT key=value ..."; the ring's own "gpud venus ring" line (batches, busy time) goes to stderr when the ring stops. */
@@ -229,6 +230,9 @@ int main(int argc, char **argv)
     assert(cnd_init(&c->wait_ring.cond) == thrd_success);
     list_inithead(&c->rings);
     assert(vkr_object_table_init(&c->object_table));
+#ifdef VKR_HAS_SET_TABLE
+    assert(vkr_object_table_init(&c->set_table));
+#endif
     c->resource_table = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
     assert(c->resource_table);
     assert(vkr_cs_decoder_init(&c->decoder, c) == thrd_success);
@@ -252,6 +256,15 @@ int main(int argc, char **argv)
         res[2 * RES + i] = (struct vkr_object){ .id = ENC_VIEW + i, .type = VK_OBJECT_TYPE_IMAGE_VIEW, .handle.u64 = 5000 + i };
     }
     for (unsigned i = 0; i < RES * 3; i++) vkr_context_add_object(c, &res[i]);
+    /* PIN=n: n long-lived objects (views) made at IDs spread over the directory, the way a game that creates views while it runs pins the blocks the descriptor set IDs come round to
+     * (the console's ring slept on the object table's overflow lock: pf248 `outer=` of op 79 and 77). */
+    const unsigned npin = getenv("PIN") ? (unsigned)atoi(getenv("PIN")) : 0;
+    struct vkr_object *pins = calloc(npin ? npin : 1, sizeof(*pins));
+    for (unsigned i = 0; i < npin; i++) {
+        const uint64_t idx = ((uint64_t)i * 2654435761u) % VKR_OT_DIR_SIZE;
+        pins[i] = (struct vkr_object){ .id = ((idx + 40 * VKR_OT_DIR_SIZE) << VKR_OT_LEAF_BITS) | 33, .type = VK_OBJECT_TYPE_IMAGE_VIEW, .handle.u64 = 90000 + i };
+        vkr_context_add_object(c, &pins[i]);
+    }
     struct vkr_descriptor_pool *pools = calloc(POOLS, sizeof(*pools));
     for (unsigned i = 0; i < POOLS; i++) {
         pools[i].base = (struct vkr_object){ .id = 100 + i, .type = VK_OBJECT_TYPE_DESCRIPTOR_POOL, .handle.u64 = 2000 + i };

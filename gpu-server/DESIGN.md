@@ -3327,3 +3327,13 @@ stream before the decode and asked for at once (directory loads first, so the mi
 their own lines.  Measured and left alone: taking object_mutex off the ring's decode (0.04 us an op uncontended on kvmhost; the console's contention is unmeasured, `outer=` of the PC sampler names it),
 dropping the seqlock (same line as the ID), a flat per-ID array (IDs are counters that grow by 4.5k a frame, so the range is not bounded).  The prefetches of 0155/0156/0161 cannot be judged here (the
 fake driver's handles are not addresses).
+
+**The ring's lock (pf248, `outer=` of the PC samples; 0193).**  The pf248 session (0192 in: op79 1.40-1.74 us, op77 1.40-1.53 us, ring 41-86 % by scene) named what the ring sleeps on:
+op79's mutex-wait samples (309) are called from `vkr_object_table_find`, op77's (74) from `vkr_object_table_insert`, op87's (473) from the stream join; the only mutex in the first two is the table's
+overflow lock.  A set's block goes to the overflow when its directory entry (block & 8191) is held by live objects of another block; the ID counter sweeps the directory every ~120 frames while every
+view, sampler or buffer the game creates as it streams keeps its block's leaf for its lifetime, so the share of sets in the overflow grows with the pinned entries.  Table model on kvmhost
+(`/tmp/otb`, ids sweeping, 3 stream workers looking up, 3000 of 8192 entries pinned): insert 58 -> 228-337 ns, update 91 -> 225-297 ns a set, frame 0.94 -> 2.6-3.7 ms; and while any overflow
+entry existed every lookup that missed the tree (also the creation of any object, `validate_object_id`) took the mutex.  0193: descriptor sets have their own table (`vkr_context::set_table`;
+the churning IDs never meet a long-lived object, which is in `object_table`), and `ovf_dir` counts the overflow entries per directory entry so that a tree miss locks only where one exists.  The ring
+bench (`PIN=n`) cannot show it: its set IDs are a fixed range reused every frame, not a counter that grows; the table model is the measurement.  Left open: the stream join (op87) is the
+workers' time and the ring waits for it.

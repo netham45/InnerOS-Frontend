@@ -422,6 +422,39 @@ static void test_leaf_retarget(void)
     vkr_object_table_fini(&t, NULL);
 }
 
+/* An ID in the overflow raises the counter of its directory entry, and only a lookup that misses the tree on an entry with a non-zero counter may take the overflow lock. */
+static void test_overflow_counters(void)
+{
+    struct vkr_object_table t;
+    struct vkr_object a, b, b2, c;
+    struct vkr_object_ref ref;
+    assert(vkr_object_table_init(&t));
+    const uint64_t block_a = 9, block_b = block_a + VKR_OT_DIR_SIZE, block_c = block_a + 1;
+    init_object(&a, block_a << VKR_OT_LEAF_BITS | 1);
+    init_object(&b, block_b << VKR_OT_LEAF_BITS | 1);
+    init_object(&b2, block_b << VKR_OT_LEAF_BITS | 2);
+    init_object(&c, block_c << VKR_OT_LEAF_BITS | 1);
+    const size_t d = vkr_object_table_dir_index(a.id);
+    assert(d == vkr_object_table_dir_index(b.id) && d != vkr_object_table_dir_index(c.id));
+    assert(vkr_object_table_insert(&t, a.id, &a) && vkr_object_table_insert(&t, c.id, &c));
+    assert(!atomic_load(&t.ovf_dir[d]));
+    assert(vkr_object_table_insert(&t, b.id, &b) && vkr_object_table_insert(&t, b2.id, &b2));    /* a holds the leaf: both overflow */
+    assert(atomic_load(&t.ovf_dir[d]) == 2 && !atomic_load(&t.ovf_dir[vkr_object_table_dir_index(c.id)]));
+    assert(vkr_object_table_find(&t, b.id, &ref) && ref.obj == &b);
+    assert(vkr_object_table_find(&t, b2.id, &ref) && ref.obj == &b2);
+    assert(vkr_object_table_find(&t, a.id, &ref) && ref.obj == &a);
+    assert(!vkr_object_table_find(&t, (block_b << VKR_OT_LEAF_BITS) | 3, &ref));              /* a miss on the counted entry: the locked path says no */
+    assert(!vkr_object_table_find(&t, (block_c << VKR_OT_LEAF_BITS) | 2, &ref));              /* a miss on an uncounted entry */
+    assert(vkr_object_table_remove(&t, b.id, &b));
+    assert(atomic_load(&t.ovf_dir[d]) == 1 && vkr_object_table_find(&t, b2.id, &ref) && ref.obj == &b2);
+    assert(!vkr_object_table_find(&t, b.id, &ref));
+    assert(vkr_object_table_remove(&t, b2.id, &b2));
+    assert(!atomic_load(&t.ovf_dir[d]) && !t.ovf.count);
+    assert(!vkr_object_table_find(&t, b2.id, &ref));
+    assert(vkr_object_table_remove(&t, a.id, &a) && vkr_object_table_remove(&t, c.id, &c));
+    vkr_object_table_fini(&t, NULL);
+}
+
 /* prefetch_batch is a prefetch: any IDs, none of them present, more than it takes, change and fault nothing. */
 static void test_prefetch_batch(void)
 {
@@ -513,7 +546,8 @@ int main(int argc, char **argv)
     test_sliding_window();
     test_concurrency();
     test_leaf_retarget();
+    test_overflow_counters();
     test_prefetch_batch();
-    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window, concurrency, leaf retargeting and batch prefetch passed");
+    puts("venus-object-table: basics, hostile IDs, overflow, churn, sliding window, concurrency, leaf retargeting, overflow counters and batch prefetch passed");
     return 0;
 }

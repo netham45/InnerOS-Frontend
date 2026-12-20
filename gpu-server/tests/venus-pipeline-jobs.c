@@ -120,6 +120,7 @@ static struct rig *rig_start(unsigned workers)
     assert(cnd_init(&c->wait_ring.cond) == thrd_success);
     list_inithead(&c->rings);
     assert(vkr_object_table_init(&c->object_table));
+    assert(vkr_object_table_init(&c->set_table));
     c->resource_table = _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
     assert(c->resource_table);
     vkr_pjobs_init(&c->pjobs);
