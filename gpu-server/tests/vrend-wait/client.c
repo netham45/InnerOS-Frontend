@@ -70,6 +70,15 @@ static unsigned big_op(const struct gl_state *g, const char *kind, int big_side)
    const int side = g->side;
    const float *tri = g->tri;
          unsigned big_ok = 1;
+         if (!strcmp(kind, "blend")) {      /* a state call vrend executes while it decodes this stream: tests/vrend-wait/state_delay.c stalls it */
+            glBlendColor(0.4375f, 0.5f, 0.8125f, 1.0f);
+            glEnable(GL_BLEND);                              /* the guest's driver sends the colour only for a blend that reads it */
+            glBlendFunc(GL_CONSTANT_COLOR, GL_ZERO);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glDisable(GL_BLEND);
+            glBlendColor(0.f, 0.f, 0.f, 0.f);
+            return 1;
+         }
          if (!strcmp(kind, "rbo")) {
             GLuint rb, bfbo;
             glGenRenderbuffers(1, &rb);

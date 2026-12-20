@@ -1,0 +1,128 @@
+From: InnerOS <inneros@local>
+Subject: [PATCH] vrend: the embedder can bind a guest context's GL context on the calling thread without holding its renderer lock
+
+virgl_renderer_context_gl_handle() (called under the embedder's lock, it reads the context table) names the GL state of a vrend guest context, and virgl_renderer_bind_gl_handle() makes it current on the calling thread and in vrend's thread-local current-context bookkeeping, touching nothing shared. gpud binds a connection's context before it takes its renderer lock and unbinds it after the last section, so no eglMakeCurrent (Mesa's display mutex) runs under the lock on the guest path. Host tests only: PS5WL_GPUD_TEST_BIND_STALL makes the first bind after the test's arm block for a while (tests/vrend-wait --on bind).
+---
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -642,6 +642,19 @@
+       vrend_renderer_force_ctx_0();
+ }
+ 
++void *virgl_renderer_context_gl_handle(uint32_t ctx_id)
++{
++   struct virgl_context *ctx = state.vrend_initialized ? virgl_context_lookup(ctx_id) : NULL;
++   if (!ctx || (ctx->capset_id != VIRTGPU_DRM_CAPSET_VIRGL && ctx->capset_id != VIRTGPU_DRM_CAPSET_VIRGL2))
++      return NULL;
++   return vrend_decode_ctx_grctx(ctx);
++}
++
++bool virgl_renderer_bind_gl_handle(void *handle)
++{
++   return handle && vrend_hw_switch_context(handle, true);
++}
++
+ void virgl_renderer_ctx_attach_resource(int ctx_id, int res_handle)
+ {
+    TRACE_FUNC();
+@@ -813,10 +826,43 @@
+    state.cbs->destroy_gl_context(state.cookie, ctx);
+ }
+ 
++#ifdef PS5WL_GPUD_TEST_BIND_STALL
++/* Host tests only (gpu-server/tests/vrend-wait): the first bind of a context after PS5WL_TEST_WAIT_ARM exists blocks for PS5WL_TEST_BIND_STALL_MS, as a bind does that waits on Mesa's
++ * display mutex.  One line "<begin_ns> <end_ns> 0 0 <the embedder's renderer lock held by this thread> <it is serving a guest request>" goes to PS5WL_TEST_WAIT_LOG. */
++#include <dlfcn.h>
++#include <stdatomic.h>
++#include <time.h>
++static void test_bind_stall(void)
++{
++   static atomic_int done;
++   const char *ms = getenv("PS5WL_TEST_BIND_STALL_MS"), *arm = getenv("PS5WL_TEST_WAIT_ARM");
++   if (!ms || !arm || access(arm, F_OK) || atomic_exchange(&done, 1))
++      return;
++   int (*state_fn)(void) = (int (*)(void))dlsym(RTLD_DEFAULT, "ps5wl_gpud_test_lock_state");
++   const int st = state_fn ? state_fn() : 0;
++   struct timespec t0, t1;
++   clock_gettime(CLOCK_MONOTONIC, &t0);
++   usleep((useconds_t)atol(ms) * 1000);
++   clock_gettime(CLOCK_MONOTONIC, &t1);
++   const char *log = getenv("PS5WL_TEST_WAIT_LOG");
++   FILE *f = log ? fopen(log, "a") : NULL;
++   if (f) {
++      fprintf(f, "%llu %llu 0 0 %d %d\n", (unsigned long long)t0.tv_sec * 1000000000ull + (unsigned long long)t0.tv_nsec,
++              (unsigned long long)t1.tv_sec * 1000000000ull + (unsigned long long)t1.tv_nsec, st & 1, (st & 2) != 0);
++      fclose(f);
++   }
++}
++#endif
++
+ static int make_current(virgl_renderer_gl_context ctx)
+ {
+    int ret;
+ 
++#ifdef PS5WL_GPUD_TEST_BIND_STALL
++   if (ctx)
++      test_bind_stall();
++#endif
++
+    if (state.winsys_initialized)
+       return vrend_winsys_make_context_current(ctx);
+ 
+@@ -855,10 +901,16 @@
+    state.cbs->destroy_gl_context(state.cookie, ctx);
+ }
+ 
++
+ static int make_current_surfaceless(virgl_renderer_gl_context ctx)
+ {
+    int ret;
+ 
++#ifdef PS5WL_GPUD_TEST_BIND_STALL
++   if (ctx)
++      test_bind_stall();
++#endif
++
+    if (state.winsys_initialized || state.external_winsys_initialized)
+       return vrend_winsys_make_context_current(ctx);
+ 
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -344,6 +344,12 @@
+ VIRGL_EXPORT int virgl_renderer_create_fence(int client_fence_id, uint32_t ctx_id);
+ 
+ VIRGL_EXPORT void virgl_renderer_force_ctx_0(void);
++/* ps5wl: lets the embedder make a guest context's GL context current on the calling thread without holding its renderer lock.  virgl_renderer_context_gl_handle() (under the
++ * embedder's lock: it reads the context table) names the GL state of a vrend context, NULL for any other kind; virgl_renderer_bind_gl_handle() makes that context's GL context
++ * current on this thread and records it as vrend's current context here (thread local), touching nothing shared; the embedder owns the context on this thread while it does
++ * so and unbinds it (vrend_winsys_make_context_current(NULL)) before another thread may use it. */
++VIRGL_EXPORT void *virgl_renderer_context_gl_handle(uint32_t ctx_id);
++VIRGL_EXPORT bool virgl_renderer_bind_gl_handle(void *handle);
+ 
+ VIRGL_EXPORT void virgl_renderer_ctx_attach_resource(int ctx_id, int res_handle);
+ VIRGL_EXPORT void virgl_renderer_ctx_detach_resource(int ctx_id, int res_handle);
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -1656,6 +1656,11 @@
+    return vrend_renderer_pipe_resource_set_type(ctx, res_id, &args);
+ }
+ 
++struct vrend_context *vrend_decode_ctx_grctx(struct virgl_context *ctx)
++{
++   return ((struct vrend_decode_ctx *)ctx)->grctx;
++}
++
+ static void vrend_decode_ctx_init_base(struct vrend_decode_ctx *dctx,
+                                        uint32_t ctx_id);
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -501,6 +501,8 @@
+ int vrend_renderer_export_ctx0_fence(uint32_t fence_id, int* out_fd);
+ 
+ bool vrend_hw_switch_context(struct vrend_context *ctx, bool now);
++struct virgl_context;
++struct vrend_context *vrend_decode_ctx_grctx(struct virgl_context *ctx);
+ uint32_t vrend_renderer_object_insert(struct vrend_context *ctx, void *data,
+                                       uint32_t handle, enum virgl_object_type type);
+ void vrend_renderer_object_destroy(struct vrend_context *ctx, uint32_t handle);

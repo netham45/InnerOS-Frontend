@@ -558,6 +558,7 @@ struct client {
     struct owned *owned;                       /* guarded by c->mutex */
 #ifdef PS5WL_GPUD
     _Atomic uint32_t virgl_ctx;
+    void *virgl_gl;               /* vrend's handle of this connection's GL context (virgl_renderer_context_gl_handle); set at CONTEXT_INIT under virgl_lock, bound by the owner thread off the lock (virgl_owner_enter) */
     /* Connection dispatch and its asynchronous retirement worker are
      * alternate owners of this connection's resource table. */
     pthread_mutex_t virgl_owner_lock;
@@ -3142,6 +3143,46 @@ static unsigned drop_ring_n;
 #if PS5WL_GPUD_PHASE_HIST
 static _Thread_local uint64_t ph_lock_acquired_ns;      /* this thread's current hold segment started */
 #endif
+/* The thread that runs a guest connection's request makes that connection's GL context current BEFORE it takes virgl_lock, keeps it current through the request's lock sections,
+ * and releases it after the last one (virgl_owner_leave), while it still owns the connection (virgl_owner_lock): no eglMakeCurrent, and so no wait for Mesa's display mutex,
+ * ever runs under virgl_lock on this path.  Another thread uses the connection's context only with virgl_owner_lock held (the retire workers, a context creation's
+ * deferred-fence flush), so the context is never current on two threads. */
+static _Thread_local struct client *virgl_owner_req;   /* the connection this thread is serving between virgl_owner_enter and virgl_owner_leave */
+static _Thread_local void *virgl_prebound_gl;           /* vrend's handle of the context this thread bound ahead of the lock, NULL: none */
+static _Thread_local bool virgl_lane_ctx0;              /* the current lock section is a ctx0 one (virgl_begin) */
+static _Thread_local uint64_t virgl_hold_long_ns;       /* a hold of at least VIRGL_HOLD_LONG_NS ended: reported after the unlock */
+#define VIRGL_HOLD_LONG_NS 5000000ull
+static atomic_uint virgl_hold_long_count;
+static atomic_uint_fast64_t virgl_hold_long_max_ns;
+#if PS5WL_GPUD_PHASE_HIST
+/* Ends the hold segment's accounting (before the unlock); virgl_hold_report logs a long one after it: nothing is written while the lock is held. */
+static inline void virgl_hold_close(void)
+{
+    const uint64_t ns = ph_now_ns() - ph_lock_acquired_ns;
+    ph_record(&ph_lock_hold, ns);
+    if (ns >= VIRGL_HOLD_LONG_NS) virgl_hold_long_ns = ns;
+}
+#else
+static inline void virgl_hold_close(void) {}
+#endif
+static void virgl_hold_report(void)
+{
+    const uint64_t ns = virgl_hold_long_ns;
+    if (!ns) return;
+    virgl_hold_long_ns = 0;
+    const unsigned n = atomic_fetch_add_explicit(&virgl_hold_long_count, 1, memory_order_relaxed) + 1;
+    uint64_t max = atomic_load_explicit(&virgl_hold_long_max_ns, memory_order_relaxed);
+    while (ns > max && !atomic_compare_exchange_weak_explicit(&virgl_hold_long_max_ns, &max, ns, memory_order_relaxed, memory_order_relaxed)) {}
+    /* the 1st, 2nd, 4th, 8th ... hold of 5 ms or more, and every one of 250 ms or more */
+    if ((n & (n - 1)) == 0 || ns >= 250000000ull)
+        ps5log("gpud lock-hold: %llu us by %s (holds over 5 ms: %u, longest %llu us)", (unsigned long long)(ns / 1000), virgl_owner_req ? virgl_owner_req->name : "a non-request thread", n,
+               (unsigned long long)(atomic_load_explicit(&virgl_hold_long_max_ns, memory_order_relaxed) / 1000));
+}
+static void virgl_prebind(struct client *c)
+{
+    if (virgl_renderer_bind_gl_handle(c->virgl_gl))
+        virgl_prebound_gl = c->virgl_gl;
+}
 static bool virgl_enter(bool try_only, bool bind_ctx0)
 {
 #if PS5WL_GPUD_SLOW_REQUEST
@@ -3150,6 +3191,8 @@ static bool virgl_enter(bool try_only, bool bind_ctx0)
 #if PS5WL_GPUD_PHASE_HIST
     const uint64_t ph_lock_t0 = ph_now_ns();
 #endif
+    if (!try_only && !bind_ctx0 && virgl_owner_req && !virgl_prebound_gl && virgl_owner_req->virgl_gl)
+        virgl_prebind(virgl_owner_req);      /* off the lock */
     if (try_only) {
         if (virgl_registry_trylock())
             return false;
@@ -3163,6 +3206,7 @@ static bool virgl_enter(bool try_only, bool bind_ctx0)
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held++;
 #endif
+    virgl_lane_ctx0 = bind_ctx0;
     if (bind_ctx0) {
 #if PS5WL_GPUD_SLOW_REQUEST
         slow_stage_set(SLOW_VREND_BIND);
@@ -3190,19 +3234,36 @@ static void virgl_unbind_current(void)
 #endif
     vrend_winsys_make_context_current(NULL);
 }
+/* Between virgl_owner_enter and virgl_owner_leave this thread owns the connection: its first guest lock section binds the connection's GL context before taking the lock. */
+static void virgl_owner_enter(struct client *c)
+{
+    OWNER_LOCK(c);
+    virgl_owner_req = c;
+}
+static void virgl_owner_leave(struct client *c)
+{
+    if (virgl_prebound_gl) {
+        virgl_prebound_gl = NULL;
+        virgl_unbind_current();
+    }
+    virgl_owner_req = NULL;
+    OWNER_UNLOCK(c);
+}
 static void virgl_end(void)
 {
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VREND_UNBIND);
 #endif
-    virgl_unbind_current();
+    /* A thread that bound its connection's context ahead of the lock keeps it through guest sections; a ctx0 section, or a thread that did not, unbinds under the lock. */
+    const bool lane0 = virgl_lane_ctx0;
+    if (lane0 || !virgl_prebound_gl) virgl_unbind_current();
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
-#if PS5WL_GPUD_PHASE_HIST
-    ph_record(&ph_lock_hold, ph_now_ns() - ph_lock_acquired_ns);
-#endif
+    virgl_hold_close();
     virgl_registry_unlock();
+    virgl_hold_report();
+    if (lane0 && virgl_prebound_gl) (void)virgl_renderer_bind_gl_handle(virgl_prebound_gl);   /* the ctx0 section took it away: back, off the lock */
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -3467,10 +3528,9 @@ static int virgl_blocking_release(void *cookie)
 #if PS5WL_GPUD_LOG_FWD
     virgl_lock_held--;
 #endif
-#if PS5WL_GPUD_PHASE_HIST
-    ph_record(&ph_lock_hold, ph_now_ns() - ph_lock_acquired_ns);
-#endif
+    virgl_hold_close();
     virgl_registry_unlock();
+    virgl_hold_report();
     return 1;
 }
 static void virgl_blocking_reacquire(void *cookie)
@@ -3499,21 +3559,39 @@ static _Thread_local char renderer_wait_token;
 __attribute__((visibility("default"))) void *ps5wl_gpud_renderer_wait_begin(void)
 {
     const enum gpud_renderer_wait_verdict verdict = gpud_renderer_wait_begin(&virgl_lock, renderer_wait_vrend_begin, &renderer_wait_stats);
+    /* An unheld verdict was one counter for two different threads: a GL request thread inside a span that already let the lock go (a draw, a compile, a read-back: correct, the
+     * wait is outside the lock), and every other thread (a Venus ring or queue thread, a sync thread, a worker: they never held it).  Only the first is about a GL request, so
+     * the line says which; "request threads unheld" growing while a GL client stalls would mean a wait outside the lock that something else still held. */
+    static atomic_uint unheld_request;
+    if (verdict == GPUD_WAIT_UNHELD && virgl_owner_req)
+        atomic_fetch_add_explicit(&unheld_request, 1, memory_order_relaxed);
     /* the 1st, 2nd, 4th, 8th ... of each kind is logged: a release is a wait that outlasted its pause threshold (a balloon wait, or Mesa 0144's sync wait of 20 ms and more:
      * the Spotify freeze of 2026-12-19 held the lock 13.7 s in one); a refusal means vrend or the embedder did not allow a release at a point where the thread holds the lock */
     const unsigned n = atomic_load_explicit(verdict == GPUD_WAIT_RELEASED ? &renderer_wait_stats.released :
                                             verdict == GPUD_WAIT_REFUSED ? &renderer_wait_stats.refused : &renderer_wait_stats.unheld, memory_order_relaxed);
     if (n && (n & (n - 1)) == 0)
-        ps5log("gpud renderer-wait: %s (refused=%u released=%u unheld=%u)", verdict == GPUD_WAIT_RELEASED ? "lock let go for a long wait" :
-               verdict == GPUD_WAIT_REFUSED ? "lock kept for a long wait: vrend or the embedder did not allow a release here" : "the thread does not hold the lock",
+        ps5log("gpud renderer-wait: %s (refused=%u released=%u unheld=%u, of which GL request threads inside a lent span=%u)", verdict == GPUD_WAIT_RELEASED ? "lock let go for a long wait" :
+               verdict == GPUD_WAIT_REFUSED ? "lock kept for a long wait: vrend or the embedder did not allow a release here" :
+               virgl_owner_req ? "a GL request thread, the lock is not held (a lent span)" : "not a GL request thread: it never held the lock",
                atomic_load_explicit(&renderer_wait_stats.refused, memory_order_relaxed), atomic_load_explicit(&renderer_wait_stats.released, memory_order_relaxed),
-               atomic_load_explicit(&renderer_wait_stats.unheld, memory_order_relaxed));
+               atomic_load_explicit(&renderer_wait_stats.unheld, memory_order_relaxed), atomic_load_explicit(&unheld_request, memory_order_relaxed));
     return verdict == GPUD_WAIT_RELEASED ? &renderer_wait_token : NULL;
 }
 __attribute__((visibility("default"))) void ps5wl_gpud_renderer_wait_end(void *token)
 {
     if (token) gpud_renderer_wait_end(renderer_wait_vrend_end);
 }
+#ifndef PS5WL_PS5
+/* Host tests only (tests/vrend-wait/layer.c): whether the calling thread holds virgl_lock right now (bit 0), and whether it is serving a guest GL request (bit 1). */
+__attribute__((visibility("default"))) int ps5wl_gpud_test_lock_state(void)
+{
+    pthread_t owner;
+    uint64_t since;
+    unsigned waiting;
+    const bool held = gpud_fair_owner(&virgl_lock, &owner, &since, &waiting) && pthread_equal(owner, pthread_self());
+    return (held ? 1 : 0) | (virgl_owner_req ? 2 : 0);
+}
+#endif
 #endif
 /* Track work even in a stream without guest sync points. The lifetime path
  * must observe a real native fence, not just the absence of guest waits. */
@@ -5922,7 +6000,7 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry, bool *peer_
     do { rc = read(c->virgl_query_wake[0], buf, sizeof(buf)); } while (rc > 0 || (rc < 0 && errno == EINTR));
     GPUD_PF_END(GPUD_VIRGL_QUERY_PIPE, at, c->virgl_ctx, 1, 0);
     bool serviced = true;
-    OWNER_LOCK(c);
+    virgl_owner_enter(c);
     if (c->virgl_ctx) {
         virgl_fence_flush_deferred(c);
         if (!virgl_enter(true, false)) {
@@ -5952,7 +6030,7 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry, bool *peer_
         virgl_end();
     }
 out:
-    OWNER_UNLOCK(c);
+    virgl_owner_leave(c);
     return serviced;
 }
 
@@ -5963,17 +6041,17 @@ static void virgl_flush_all_deferred_locked(const struct client *except)
 {
 again:;
     struct client *busy = NULL;
-    struct { uint32_t ctx; uint64_t fence; } todo[MAX_CLIENTS];
+    struct { uint32_t ctx; uint64_t fence; struct client *owner; } todo[MAX_CLIENTS];
     unsigned n = 0;
     pthread_mutex_lock(&clients_lock);
     for (struct client *o = clients; o && n < MAX_CLIENTS; o = o->next) {
-        if (o == except || !o->virgl_ctx) continue;
-        if (o->virgl_submitting && atomic_load(&o->deferred_fence)) {
-            busy = o; /* wait for the submitting thread to relinquish EGL */
-            continue;
-        }
+        if (o == except || !o->virgl_ctx || !atomic_load(&o->deferred_fence)) continue;
+        /* A connection's context is current on its owner thread only while that thread holds virgl_owner_lock (virgl_owner_enter): a lock we cannot take means the context is in
+         * use, and its fence is issued when the owner is between requests. */
+        if (pthread_mutex_trylock(&o->virgl_owner_lock)) { busy = o; continue; }
         const uint64_t fence = atomic_exchange(&o->deferred_fence, 0);
-        if (fence) { todo[n].ctx = o->virgl_ctx; todo[n].fence = fence; n++; }
+        if (!fence) { pthread_mutex_unlock(&o->virgl_owner_lock); continue; }
+        todo[n].ctx = o->virgl_ctx; todo[n].fence = fence; todo[n].owner = o; n++;
     }
     pthread_mutex_unlock(&clients_lock);
     for (unsigned i = 0; i < n; i++) {
@@ -5982,9 +6060,12 @@ again:;
             sync_trace("virgl deferred fence refused ctx=%u fence=%llu rc=%d", todo[i].ctx, (unsigned long long)todo[i].fence, rc);
             virgl_write_context_fence(NULL, todo[i].ctx, 0, UINT64_MAX);
         }
+        pthread_mutex_unlock(&todo[i].owner->virgl_owner_lock);
     }
     if (busy) {
-        virgl_wait_for_native_access(&busy->virgl_submit_waiters, VIRGL_CTX0);
+        virgl_end();                 /* the busy owner is in a request: let it finish it, without the lock */
+        usleep(200);
+        virgl_begin();
         goto again;
     }
 }
@@ -6966,6 +7047,7 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
                 return false;
             }
             c->virgl_ctx = id;
+            c->virgl_gl = virgl_renderer_context_gl_handle(id);
             c->virgl_capset = p[0];
             virgl_contexts_created++;
             GPUD_PF_START(at);
@@ -7552,9 +7634,9 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
         /* between requests: a fence left pending by a submit is issued unless the next request is itself a queued SUBMIT_CMD2 */
         if (c->deferred_fence && header && !got && !virgl_next_request_is_submit(c)) {
-            OWNER_LOCK(c);
+            virgl_owner_enter(c);
             if (c->virgl_ctx) virgl_fence_flush_deferred(c);
-            OWNER_UNLOCK(c);
+            virgl_owner_leave(c);
         }
 #endif
 #ifdef PS5WL_PS5
@@ -7809,7 +7891,7 @@ static void *client_main(void *opaque)
         /* The proof request only exchanges a nonce/status with the worker;
          * never wait for native work to complete before returning PENDING. */
         const bool virgl_request = c->virgl_ctx && h[1] != VCMD_RESOURCE_RETIRE;
-        if (virgl_request) OWNER_LOCK(c);
+        if (virgl_request) virgl_owner_enter(c);
 #endif
         GPUD_PF_START(pf_dispatch_start);
 #if PS5WL_PF
@@ -7845,7 +7927,7 @@ static void *client_main(void *opaque)
         }
 #endif
 #ifdef PS5WL_GPUD
-        if (virgl_request) OWNER_UNLOCK(c);
+        if (virgl_request) virgl_owner_leave(c);
 #endif
 #if defined(PS5WL_PS5) || (defined(PS5WL_GPUD_REPLAY_TIMING) && PS5WL_GPUD_REPLAY_TIMING)
         if (measure_command) {

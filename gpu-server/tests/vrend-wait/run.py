@@ -21,7 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ERRORS = re.compile(r'illegal|virgl_error|GL error|context lost|ctx lost|failed to|AddressSanitizer|runtime error|Assertion|FATAL|SIGSEGV', re.I)
-OURS = re.compile(r'renderer_wait|virgl_renderer_wait|vrend_native_begin|vrend_native_end|virgl_blocking_(?:release|reacquire)|gpud_fair_|gpud_renderer_wait')
+OURS = re.compile(r'renderer_wait|virgl_renderer_wait|vrend_native_begin|vrend_native_end|virgl_blocking_(?:release|reacquire)|gpud_fair_|gpud_renderer_wait|virgl_owner_|virgl_prebind|virgl_renderer_bind_gl_handle|virgl_renderer_context_gl_handle|virgl_flush_all_deferred')
 BENIGN = re.compile(r'failed to (?:get|read|open)\b.*(?:drm|render node|dri)|Failed to open|VK_ERROR_INCOMPATIBLE_DRIVER', re.I)
 
 
@@ -30,6 +30,7 @@ def build(out):
     client = out / 'client'
     subprocess.run(['gcc', '-shared', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror', '-o', layer, HERE / 'layer.c', '-ldl'], check=True)
     subprocess.run(['gcc', '-O1', '-Wall', '-Wextra', '-Werror', '-o', client, HERE / 'client.c', '-lEGL', '-lGLESv2'], check=True)
+    subprocess.run(['gcc', '-shared', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror', '-o', out / 'state_delay.so', HERE / 'state_delay.c', '-ldl', '-lEGL', '-Wl,--no-as-needed', '-lepoxy'], check=True)
     (out / 'VK_LAYER_ps5wl_test_wait.json').write_text((HERE / 'layer.json.in').read_text().replace('@LIB@', str(layer)))
     return client
 
@@ -46,7 +47,14 @@ def parse():
     ap = argparse.ArgumentParser()
     ap.add_argument('--gpud', required=True)
     ap.add_argument('--virgl-sysroot', required=True)
-    ap.add_argument('--mode', choices=['release', 'control'], default='release')
+    ap.add_argument('--mode', choices=['release', 'control', 'blind'], default='release')
+    ap.add_argument('--where', choices=['lock', 'request', 'any'], default='lock', help='which allocation the layer pauses: one made by a thread that holds the renderer lock, by a guest GL request thread, or any')
+    ap.add_argument('--on', choices=['alloc', 'wait', 'state', 'bind'], default='alloc', help='pause in vkAllocateMemory, in a wait for the GPU (vkWaitForFences / vkWaitSemaphores), or in a GL state call vrend makes while it decodes the stream (state_delay.c, client kind blend: a stall under the renderer lock when decode is under it), or in the first bind of a GL context after the arm (the vrend test hook PS5WL_GPUD_TEST_BIND_STALL: whichever client binds first is the one that stalls)')
+    ap.add_argument('--count', type=int, default=1, help='how many allocations the layer pauses')
+    ap.add_argument('--kind', default=None, help="client A's big operation (client.c: tex, rbo, vbo, mip, churn)")
+    ap.add_argument('--big-side', type=int, default=1024)
+    ap.add_argument('--no-submit-under-lock', action='store_true', help='fail when a thread holding the renderer lock made a vkQueueSubmit after the clients were drawing (an unbind or bind under the lock flushes Zink)')
+    ap.add_argument('--layer-verbose', action='store_true')
     ap.add_argument('--seconds', type=float, default=6)
     ap.add_argument('--pause-ms', type=int, default=1500)
     ap.add_argument('--clients', type=int, default=2, help='the clients that only draw (B, C, ...)')
@@ -55,6 +63,7 @@ def parse():
     ap.add_argument('--icd', default='/usr/share/vulkan/icd.d/lvp_icd.json')
     ap.add_argument('--extra-ld', default='', help='more LD_LIBRARY_PATH entries (libepoxy)')
     ap.add_argument('--tsan', action='store_true')
+    ap.add_argument('--tsan-baselines', type=int, default=4, help='how many runs without a pause make the baseline of reports Mesa, lavapipe and the start-up already have (they vary from run to run)')
     return ap.parse_args()
 
 
@@ -64,9 +73,13 @@ def run_once(a, out, pauses):
     sock, rd, log, arm = out / 'vt', out / 'rd', out / 'wait.log', out / 'arm'
     for p in (sock, rd, log, arm):
         p.unlink(missing_ok=True)
-    srv_env = dict(os.environ, PS5WL_GPUD_TEST_VIRGL='1', EGL_PLATFORM='surfaceless', MESA_LOADER_DRIVER_OVERRIDE='zink', LIBGL_ALWAYS_SOFTWARE='1',
+    srv_env = dict(os.environ, PS5WL_GPUD_TEST_VIRGL='1', EGL_PLATFORM='surfaceless', MESA_LOADER_DRIVER_OVERRIDE='zink', LIBGL_ALWAYS_SOFTWARE='1', mesa_glthread='false',
                    VK_ICD_FILENAMES=a.icd, VK_LAYER_PATH=str(out), VK_INSTANCE_LAYERS='VK_LAYER_ps5wl_test_wait', PS5WL_TEST_WAIT_MS=str(a.pause_ms), PS5WL_TEST_WAIT_COUNT=str(pauses),
-                   PS5WL_TEST_WAIT_LOG=str(log), PS5WL_TEST_WAIT_ARM=str(arm), PS5WL_TEST_WAIT_MIN_BYTES=str(a.min_bytes), PS5WL_TEST_WAIT_NO_RELEASE='1' if a.mode == 'control' else '0', TSAN_OPTIONS=os.environ.get('TSAN_OPTIONS', 'halt_on_error=0 history_size=4'))
+                   PS5WL_TEST_WAIT_LOG=str(log), PS5WL_TEST_SUBMIT_LOG=str(out / 'submits'), PS5WL_TEST_WAIT_ARM=str(arm), PS5WL_TEST_WAIT_MIN_BYTES=str(a.min_bytes), PS5WL_TEST_WAIT_MODE={'release': 'coop'}.get(a.mode, a.mode), PS5WL_TEST_WAIT_WHERE=a.where, PS5WL_TEST_WAIT_ON=a.on, PS5WL_TEST_WAIT_VERBOSE='1' if a.layer_verbose else '0', PS5WL_TEST_WAIT_BT='1' if a.layer_verbose else '0', TSAN_OPTIONS=os.environ.get('TSAN_OPTIONS', 'halt_on_error=0 history_size=4'))
+    if a.on == 'bind':
+        srv_env['PS5WL_TEST_BIND_STALL_MS'] = str(a.pause_ms)
+    if a.on == 'state':
+        srv_env['LD_PRELOAD'] = str(out / 'state_delay.so')
     if a.extra_ld:
         srv_env['LD_LIBRARY_PATH'] = a.extra_ld + ':' + srv_env.get('LD_LIBRARY_PATH', '')
     server_log = open(out / 'server.log', 'w')
@@ -94,7 +107,7 @@ def run_once(a, out, pauses):
             time.sleep(0.3)
         time.sleep(1.5)
         arm.write_text('armed')
-        start('A', 0, a.seconds, ['600', '1024'])
+        start('A', 0, a.seconds, ['600', str(a.big_side), a.kind or ('blend' if a.on == 'state' else 'tex')])
         results, failed = {}, False
         for name, p in procs:
             try:
@@ -118,26 +131,36 @@ def run_once(a, out, pauses):
     # the pauses
     server_text = (out / 'server.log').read_text(errors='replace')
     tsan = tsan_reports(server_text)
-    spans = [tuple(map(int, line.split())) for line in log.read_text().splitlines()] if log.exists() else []
+    spans = [tuple(map(int, line.split())) for line in log.read_text().splitlines() if len(line.split()) == 6] if log.exists() else []
     print(f'pauses: {len(spans)} (asked for {pauses})')
     ok = True
     if pauses and not spans:
-        print('FAIL: no allocation was paused (the layer saw no vkAllocateMemory of the minimum size from a thread that holds the renderer lock and may let it go)')
+        print('FAIL: no allocation was paused (the layer saw no vkAllocateMemory of the minimum size made where --where asks)')
         ok = False
-    for t0, t1, released, size in spans:
+    for t0, t1, released, size, held, request in spans:
         length = (t1 - t0) / 1e6
-        counts = {n: frames_in(out / f'{n}.frames', t0, t1) for n in names[1:]}
-        print(f'  pause {size >> 20} MiB: {length:.0f} ms, released={released}, frames of the other clients inside it: {counts}')
+        victim_names = names if a.on == 'bind' else names[1:]       # a bind stalls whichever client binds first
+        counts = {n: frames_in(out / f'{n}.frames', t0, t1) for n in victim_names}
+        print(f'  pause {size >> 20} MiB: {length:.0f} ms, lock held at the call={held}, released by the hook={released}, guest request thread={request}, frames of the other clients inside it: {counts}')
         if length < a.pause_ms - 50:
             print('  FAIL: the pause was cut short'); ok = False
-        if a.mode == 'release':
-            if not released:
-                print('  FAIL: the release was refused here (ctx0 or an unarmed path): no test of the release'); ok = False
-            elif any(c < 10 for c in counts.values()):
-                print('  FAIL: the other clients did not go on drawing during the pause'); ok = False
-        else:
+        if a.mode == 'control':
             if any(c > 3 for c in counts.values()):
                 print('  FAIL: control run: the other clients drew during a pause that holds the lock (the pause is not inside the lock)'); ok = False
+        else:
+            if a.mode == 'release' and held and not released:
+                print('  FAIL: the release was refused here (ctx0 or an unarmed path): no test of the release'); ok = False
+            still = [n for n, c in counts.items() if c < 10]
+            if len(still) > (1 if a.on == 'bind' else 0):
+                print(f'  FAIL: the other clients did not go on drawing during the pause (stalled: {still})'); ok = False
+    subm = out / 'submits'
+    if subm.exists():
+        lines = [l.split() for l in subm.read_text().splitlines() if len(l.split()) == 2]
+        held = sum(int(l[0]) for l in lines)
+        unheld = sum(int(l[1]) for l in lines)
+        print(f'vkQueueSubmit after the arm: {held} made by a thread holding the renderer lock, {unheld} by one that did not')
+        if a.no_submit_under_lock and held:
+            print('  FAIL: a Vulkan submission was made under the renderer lock'); ok = False
     bad = [l for l in server_text.splitlines() if ERRORS.search(l) and not BENIGN.search(l)]
     for l in bad[:20]:
         print('  server:', l[:200])
@@ -168,12 +191,12 @@ def main():
     a = parse()
     out = Path(a.out) if a.out else Path(tempfile.mkdtemp(prefix='vrend-wait-'))
     if not a.tsan:
-        ok, _ = run_once(a, out, 1)
+        ok, _ = run_once(a, out, a.count)
         print('PASS' if ok else 'FAIL', f'(mode {a.mode}, out {out})')
         sys.exit(0 if ok else 1)
     # under ThreadSanitizer: two runs without a pause give the reports Mesa, lavapipe and vrend's start-up already have; the run with the pause must add none and name none of the hooks
     base = set()
-    for i in (1, 2):
+    for i in range(1, a.tsan_baselines + 1):
         print(f'-- baseline {i}: no pause')
         ok, reports = run_once(a, out / f'base{i}', 0)
         base |= {tsan_signatures(r) for r in reports}
@@ -181,7 +204,7 @@ def main():
             sys.exit('FAIL: the baseline run (no pause) failed')
     print(f'baseline: {len(base)} distinct reports')
     print('-- the run with the pause')
-    ok, reports = run_once(a, out / 'pause', 1)
+    ok, reports = run_once(a, out / 'pause', a.count)
     new, ours = [], []
     for r in reports:
         if OURS.search(r):
