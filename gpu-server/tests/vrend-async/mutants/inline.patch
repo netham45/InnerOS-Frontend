@@ -1,0 +1,13 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index d50986c..16fecaa 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1893,7 +1893,7 @@ static void vrend_async_submit(struct vrend_gl_job *job)
+    }
+ 
+    pthread_mutex_lock(&vrend_async_lock);
+-   const bool run_here = vrend_async_broken || vrend_async_stopping;
++   const bool run_here = true;   /* MUTANT: every compile, link and delete runs on the submit path */
+    if (run_here) {
+       vrend_async_stats.inline_n++;
+    } else {

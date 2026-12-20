@@ -1,0 +1,13 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index d50986c..7290b93 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -1766,7 +1766,7 @@ static void vrend_gl_job_unref(struct vrend_gl_job *job)
+ /* The job must wait for `dep` (a compile its link needs, a job still using what a delete frees); NULL is nothing. */
+ static void vrend_gl_job_add_dep(struct vrend_gl_job *job, struct vrend_gl_job *dep)
+ {
+-   if (dep && job->ndeps < VREND_JOB_MAX_DEPS)
++   if (0 && dep && job->ndeps < VREND_JOB_MAX_DEPS)   /* MUTANT: a link does not wait for the compiles it needs */
+       job->deps[job->ndeps++] = vrend_gl_job_ref(dep);
+ }
+ 

@@ -1,0 +1,14 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index fc1593a..d4605eb 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -2011,7 +2011,8 @@ static void vrend_gl_jobs_wait(struct vrend_gl_job *const *jobs, unsigned n, str
+       return;
+ 
+    const uint64_t t0 = vrend_clock_ns();
+-   struct vrend_context *native = ctx ? vrend_native_begin(ctx) : NULL;
++   struct vrend_context *native = NULL;   /* MUTANT: the wait keeps the embedder's renderer lock */
++   (void)ctx;
+    pthread_mutex_lock(&vrend_async_lock);
+    for (unsigned i = 0; i < n; i++) {
+       while (jobs[i] && !jobs[i]->done)

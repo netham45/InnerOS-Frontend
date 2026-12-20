@@ -1,0 +1,24 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index e235271..b580df4 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -2735,8 +2735,8 @@ disabled:
+ 
+ static void vrend_binary_path(char *path, size_t capacity, const uint64_t key[2])
+ {
+-   snprintf(path, capacity, "%s/%02x/%016llx%016llx.bin", vrend_binary_dir, (unsigned)(key[0] >> 56),
+-            (unsigned long long)key[0], (unsigned long long)key[1]);
++   /* MUTANT: a few slots addressed by the low bits of the key (the first layout had 1024), the files of two programs of a slot replace each other */
++   snprintf(path, capacity, "%s/00/%032llx.bin", vrend_binary_dir, (unsigned long long)(key[0] & 7));
+ }
+ 
+ static void vrend_binary_key_stage(uint64_t key[2], const struct vrend_shader *shader)
+@@ -2985,7 +2985,7 @@ static bool vrend_binary_save(GLuint id, const uint64_t key[2])
+       pthread_mutex_unlock(&vrend_binary_lock);
+ 
+       char sub[sizeof(vrend_binary_dir) + 8];
+-      snprintf(sub, sizeof(sub), "%s/%02x", vrend_binary_dir, (unsigned)(key[0] >> 56));
++      snprintf(sub, sizeof(sub), "%s/00", vrend_binary_dir);
+       int fd = (!mkdir(sub, 0700) || errno == EEXIST) ? mkstemp(tmp) : -1;
+       if (fd >= 0) {
+          const struct vrend_binary_header hdr = { { key[0], key[1] }, format, written };

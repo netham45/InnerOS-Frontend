@@ -1,0 +1,14 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index d50986c..8fa2a52 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -7206,8 +7206,7 @@ vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_pat
+           * this program's link, and for no other job. */
+          if (!wait)
+             return PROGRAMM_NO_CHANGE;
+-         if (!vrend_program_finish(sub_ctx, prog))
+-            return PROGRAMM_ERROR;
++         /* MUTANT: the draw goes on without waiting for the program's link */
+       }
+       if (!created && separable) {
+           /* UBO block bindings are reset to zero if the programs are

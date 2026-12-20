@@ -1,0 +1,1653 @@
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 6bbeb1e..54ca44a 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -494,11 +494,24 @@ VIRGL_EXPORT void virgl_renderer_submit_stats_take(struct virgl_submit_stats *ou
+ typedef void (*virgl_submit_trace_sink)(void *, unsigned, const char *, unsigned, uint64_t, uint64_t);
+ VIRGL_EXPORT void virgl_renderer_submit_trace(virgl_submit_trace_sink sink, void *cookie);
+ 
+-/* ps5wl: lets the embedder drop its renderer lock while one thread compiles/links GLSL (Mesa does that synchronously, so under the lock a big
+- * compile stalls every other client). release() is called with the lock held on the calling thread; it returns nonzero if it released the
+- * lock, after which vrend does only GL calls on a private share-group context and then calls reacquire() (which must retake the lock).
+- * Returning 0 keeps the lock and vrend works inline. Set once, before the first context. */
++/* ps5wl: lets the embedder drop its renderer lock while one thread waits for something that does not need it (a draw that selects a program whose link a worker is still
++ * running: GLSL compiles and links run on vrend's own worker threads, never on the submit path).  release() is called with the lock held on the calling thread; it returns
++ * nonzero if it released the lock, and the thread then waits and calls reacquire() (which must retake the lock).  Returning 0 keeps the lock for the wait.  Set once,
++ * before the first context. */
+ VIRGL_EXPORT void virgl_renderer_set_blocking_hooks(int (*release)(void *cookie), void (*reacquire)(void *cookie), void *cookie);
++
++/* ps5wl: the shader workers' totals since the renderer started.  Work done by the workers (jobs, summed and longest wall ns of the GL calls; slow: 250 ms or more); waits by a
++ * thread that needed a job's result and found it not done (draw, dispatch, destroy: count, summed and longest ns; slow: 50 ms or more); jobs the submitting thread ran itself
++ * because no worker could be had.  The persistent program binaries (0 without them): programs loaded, not found, refused by the driver (the file goes), saved, too big to
++ * save, files evicted to keep the directory under its cap, and the bytes it holds. */
++struct virgl_gl_job_stats {
++   uint64_t compile_n, compile_ns, link_n, link_ns, delete_n, delete_ns, max_ns, slow_n;
++   uint64_t wait_n, wait_ns, wait_max_ns, slow_wait_n;
++   uint64_t inline_n;
++   uint64_t binary_hit, binary_absent, binary_rejected, binary_saved, binary_too_big, binary_evicted, binary_bytes;
++   unsigned workers, queued;
++};
++VIRGL_EXPORT void virgl_renderer_gl_job_stats(struct virgl_gl_job_stats *out);
+ /* ps5wl: the calling thread, inside a GL call of vrend, is about to sleep for a long time in the driver (a memory wait): lets the embedder's renderer lock go for the wait
+  * when this thread's guest context is current and nothing is pending and the release hook agrees.  True: released, call virgl_renderer_wait_end() afterwards (it retakes the
+  * lock through the reacquire hook).  False: the lock is still held. */
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 2d8e1a8..67d95bd 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -52,8 +52,11 @@
+ #include <sys/stat.h>
+ #endif
+ #include <errno.h>
+-#ifdef PS5WL_PS5
++#if defined(PS5WL_PS5) || defined(PS5WL_VREND_BINARY_CACHE)
++#include <ctype.h>
++#include <dirent.h>
+ #include <fcntl.h>
++#include <sys/time.h>
+ #endif
+ #define XXH_INLINE_ALL
+ #include "util/xxhash.h"
+@@ -607,6 +610,11 @@ struct vrend_linked_shader_program {
+    uint32_t gles_use_query_texturelevel_mask;
+ 
+    bool reads_drawid;
++
++   /* ps5wl: the link runs on a worker (vrend_gl_job).  The program is in its lists as soon as the job is queued; whoever is about to use it (a draw or
++    * dispatch that selects it) first waits for that job, and for no other (vrend_program_finish).  A separable program has no job of its own: its stages have. */
++   bool link_pending;
++   struct vrend_gl_job *link_job;
+ };
+ 
+ struct vrend_shader {
+@@ -620,7 +628,11 @@ struct vrend_shader {
+    GLuint program_id; /* only used for separable shaders */
+    GLuint last_pipeline_id;
+    bool is_compiled;
++   bool compile_failed;
+    bool is_linked; /* only used for separable shaders */
++   bool link_failed;
++   struct vrend_gl_job *compile_job; /* ps5wl: the compile, from its queueing until vrend_compile_shader_finish has read the result */
++   struct vrend_gl_job *link_job;    /* ps5wl: a separable stage's link, from its queueing until vrend_stage_link_finish has read the result */
+    struct vrend_shader_key key;
+    struct list_head programs;
+ };
+@@ -1502,15 +1514,18 @@ static void vrend_shader_dump(struct vrend_shader *shader)
+    virgl_debug("\n");
+ }
+ 
++static void vrend_async_delete(GLuint shader_id, GLuint program_id, struct vrend_strarray *strings,
++                               struct vrend_gl_job *dep0, struct vrend_gl_job *dep1);
++
+ static void vrend_shader_destroy(struct vrend_shader *shader)
+ {
+    list_for_each_entry_safe(struct vrend_linked_shader_program, ent, &shader->programs, sl[shader->sel->type])
+       vrend_destroy_program(ent);
+ 
+-   if (shader->sel->sinfo.separable_program)
+-       glDeleteProgram(shader->program_id);
+-   glDeleteShader(shader->id);
+-   strarray_free(&shader->glsl_strings, true);
++   /* Mesa and Zink wait for their own background work when a shader goes: the GL objects, the GLSL a compile may still be reading and the shader's jobs go to a worker,
++    * which frees them once those jobs are over */
++   vrend_async_delete(shader->id, shader->sel->sinfo.separable_program ? shader->program_id : 0, &shader->glsl_strings,
++                      shader->compile_job, shader->link_job);
+    free(shader);
+ }
+ 
+@@ -1601,14 +1616,29 @@ static void vrend_stats_add(uint64_t *n, uint64_t *ns, uint64_t t0)
+ /* Native child-span IDs 24–31 are reserved for vrend/gpud. */
+ void vrend_submit_trace_gl(unsigned kind, const char *name, uint64_t start, uint64_t end);
+ 
+-/* ps5wl: shader compile/link without the embedder's renderer lock (virgl_renderer_set_blocking_hooks). Mesa parses and links GLSL
+- * synchronously on the calling thread, so under the lock one big compile stalls every other client for its whole duration. The GL work
+- * (and only that) runs on a private surfaceless share-group context while the lock is released; the caller's vrend state is put back
+- * after the lock is retaken. Nothing else of vrend runs in between on this thread, the shader/program being built belongs to the calling
+- * client (its only mutator, and it is this thread), and force_ctx_0 at every lock acquisition already drops the vrend current-context
+- * globals, so another thread can take the lock in the gap. The reserved GL
+- * context stays private to the borrower until it has been unbound. */
++/* ps5wl: shader compile, link and delete run on worker threads (vrend_gl_job), not on the submit path and never under the embedder's renderer lock.
++ *
++ * Mesa parses and links GLSL synchronously, and Zink starts its pipeline-library compiles from the link; a big shader or program takes seconds on the console.  Run
++ * inline, those seconds belong to the guest context that asked: the commands behind the link in its stream wait (and, before the embedder lent its lock, every other
++ * client did too).  Now the owner only queues the job.  What has to be made on the owner (a shader's GL name, a program's attachments and link-time bindings) is a few
++ * calls; the compile and the link run on a worker's own surfaceless share-group context, and the owner goes on with its stream.  A draw or dispatch that selects a program
++ * whose link is still running waits for that program's jobs and for no other (vrend_program_finish), with the embedder's lock let go for the wait when the owner may lend
++ * it (vrend_native_begin): no other context, and no draw that uses another program, waits behind it.  VIRGL_CCMD_LINK_SHADER (the guest's glLinkProgram) only queues, so
++ * the guest's draws with other programs, and the program's own first draw once the jobs are over, do not wait at all.  Deleting a GL shader or program also waits inside
++ * Mesa and Zink for their own background compiles: a delete is a job as well.
++ *
++ * The queue is FIFO.  A link job lists the compile jobs it needs, a delete job the jobs that still use what it frees; all of those were queued before it, so a worker
++ * that waits for one waits for a job that another worker has already taken.  A worker touches nothing of vrend but its job (ids, the GLSL the owner keeps alive until the job is
++ * done) and the queue. */
+ #define VREND_BLOCKING_POOL 16
++#define VREND_ASYNC_WORKERS 3
++#define VREND_JOB_MAX_DEPS 8
++#define VREND_ASYNC_SLOW_NS 250000000ull       /* a job that long is logged (the first 32, then one in 8) */
++#define VREND_ASYNC_WAIT_SAY_NS 50000000ull    /* a draw or dispatch that waited that long for a job is logged the same way */
++#define VREND_ASYNC_TOTALS_NS 30000000000ull   /* the totals line */
++#if defined(PS5WL_PS5) || defined(PS5WL_VREND_BINARY_CACHE)
++#define VREND_BINARY_CACHE 1                   /* the persistent program binaries (the host test builds ask for them) */
++#endif
+ static struct {
+    int (*release)(void *cookie);
+    void (*reacquire)(void *cookie);
+@@ -1619,12 +1649,6 @@ static pthread_mutex_t vrend_gl_helper_lock = PTHREAD_MUTEX_INITIALIZER;
+ static virgl_gl_context vrend_gl_helpers[VREND_BLOCKING_POOL];
+ static unsigned vrend_gl_helper_count;
+ 
+-struct vrend_blocking_span {
+-   virgl_gl_context gl;
+-   struct vrend_context *ctx;
+-   struct vrend_sub_context *sub;
+-};
+-
+ void virgl_renderer_set_blocking_hooks(int (*release)(void *cookie), void (*reacquire)(void *cookie), void *cookie)
+ {
+    vrend_blocking.release = release;
+@@ -1673,47 +1697,428 @@ static void vrend_blocking_pool_fini(void)
+       vrend_clicbs->destroy_gl_context_surfaceless(vrend_gl_helpers[--vrend_gl_helper_count]);
+ }
+ 
+-/* True: the lock is released, the compile context is current on this thread, run the GL calls and then vrend_blocking_end().
+- * False: nothing changed (no hooks, the embedder kept the lock, or no private context could be made): do the GL calls inline. */
+-static bool vrend_blocking_begin(struct vrend_blocking_span *span)
++enum vrend_gl_job_kind {
++   VREND_JOB_COMPILE,
++   VREND_JOB_LINK,
++   VREND_JOB_DELETE,
++};
++
++enum vrend_binary_outcome {
++   VREND_BINARY_NONE,
++   VREND_BINARY_HIT,
++   VREND_BINARY_ABSENT,                 /* no file for the program's key */
++   VREND_BINARY_REJECTED,               /* a file the driver did not take (another build's, or damaged): removed */
++};
++
++/* One job, and its future: what the owner reads once `done` has been seen under vrend_async_lock (ok, log). */
++struct vrend_gl_job {
++   struct vrend_gl_job *next;           /* the queue, under vrend_async_lock */
++   enum vrend_gl_job_kind kind;
++   int refs;                            /* the owner's handle, and one for each job that lists this one as a dependency */
++   bool done;                           /* under vrend_async_lock */
++   bool queued;                         /* in the queue (under vrend_async_lock) */
++   bool ok;
++   char *log;                           /* the info log of a failure */
++   uint64_t ns;                         /* wall time of the GL calls */
++   struct vrend_gl_job *deps[VREND_JOB_MAX_DEPS];
++   unsigned ndeps;
++   GLuint id;                           /* compile: the shader; link: the program; delete: the program (0: none) */
++   GLuint shader_id;                    /* delete: the shader (0: none) */
++   unsigned num_parts;                  /* compile: the GLSL, owned by the shader (a delete job takes it over) */
++   const char *parts[SHADER_MAX_STRINGS];
++   struct vrend_strarray strings;       /* delete: the GLSL of the deleted shader, freed after its jobs */
++   bool free_strings;
++   bool use_binary;                     /* link: the program binary cache is tried first */
++   uint64_t key[2];
++   enum vrend_binary_outcome binary;
++   bool binary_saved;
++};
++
++static struct vrend_context *vrend_native_begin(struct vrend_context *ctx);
++static void vrend_native_end(struct vrend_context *ctx);
++/* defined with the GL calls it makes */
++static void vrend_async_run(struct vrend_gl_job *job);
++
++static pthread_mutex_t vrend_async_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t vrend_async_work = PTHREAD_COND_INITIALIZER;       /* a job was queued, or the workers must stop */
++static pthread_cond_t vrend_async_finished = PTHREAD_COND_INITIALIZER;   /* a job is done */
++static struct vrend_gl_job *vrend_async_head, *vrend_async_tail;
++static unsigned vrend_async_queued;
++static thrd_t vrend_async_threads[VREND_ASYNC_WORKERS];
++static unsigned vrend_async_thread_n, vrend_async_workers, vrend_async_idle;
++static bool vrend_async_stopping, vrend_async_broken;
++static struct virgl_gl_job_stats vrend_async_stats;
++/* the program binary cache's counters (vrend_binary_load and _save; all zero without the cache) and the bytes it holds (under its lock) */
++static struct {
++   uint64_t hit, absent, rejected, saved, too_big, evicted;
++} vrend_binary_stats;
++static uint64_t vrend_binary_bytes;
++
++static struct vrend_gl_job *vrend_gl_job_new(enum vrend_gl_job_kind kind)
+ {
+-   struct vrend_context *cur = current_ctx;
+-   if (!vrend_blocking.release || !cur || !cur->sub || current_hw_ctx != cur ||
+-       cur->waiting_queries)
+-      return false;
++   struct vrend_gl_job *job = CALLOC_STRUCT(vrend_gl_job);
++   if (job) {
++      job->kind = kind;
++      job->refs = 1;
++   }
++   return job;
++}
+ 
+-   virgl_gl_context gl = vrend_borrow_gl_helper();
+-   if (!gl)
+-      return false;
++static struct vrend_gl_job *vrend_gl_job_ref(struct vrend_gl_job *job)
++{
++   if (job)
++      p_atomic_inc(&job->refs);
++   return job;
++}
+ 
+-   span->gl = gl;
+-   span->ctx = cur;
+-   span->sub = cur->sub;
+-   if (!vrend_blocking.release(vrend_blocking.cookie)) {
+-      vrend_return_gl_helper(gl);
+-      return false;
++static void vrend_gl_job_unref(struct vrend_gl_job *job)
++{
++   if (job && p_atomic_dec_zero(&job->refs)) {
++      free(job->log);
++      free(job);
+    }
+-   if (vrend_clicbs->make_current_surfaceless(gl)) {
+-      /* could not use it: take the lock back and let the caller work inline */
+-      vrend_blocking.reacquire(vrend_blocking.cookie);
+-      span->ctx->sub = span->sub;
+-      vrend_clicbs->make_current(span->sub->gl_context);
+-      vrend_clicbs->destroy_gl_context_surfaceless(gl);
+-      return false;
++}
++
++/* The job must wait for `dep` (a compile its link needs, a job still using what a delete frees); NULL is nothing. */
++static void vrend_gl_job_add_dep(struct vrend_gl_job *job, struct vrend_gl_job *dep)
++{
++   if (dep && job->ndeps < VREND_JOB_MAX_DEPS)
++      job->deps[job->ndeps++] = vrend_gl_job_ref(dep);
++}
++
++static const char *const vrend_gl_job_names[] = { "compile", "link", "delete" };
++static uint64_t vrend_async_totals_ns;
++
++/* the workers' totals since the start, once in VREND_ASYNC_TOTALS_NS while jobs go through */
++static void vrend_async_log_totals(void)
++{
++   struct virgl_gl_job_stats s;
++   virgl_renderer_gl_job_stats(&s);
++   virgl_info("vrend: gl-jobs total workers=%u queued=%u compile=%llu/%llums link=%llu/%llums delete=%llu/%llums max_ms=%llu slow=%llu waits=%llu/%llums max_wait_ms=%llu slow_waits=%llu inline=%llu "
++              "binary hit=%llu absent=%llu rejected=%llu saved=%llu too_big=%llu evicted=%llu MiB=%llu",
++              s.workers, s.queued, (unsigned long long)s.compile_n, (unsigned long long)(s.compile_ns / 1000000u), (unsigned long long)s.link_n,
++              (unsigned long long)(s.link_ns / 1000000u), (unsigned long long)s.delete_n, (unsigned long long)(s.delete_ns / 1000000u),
++              (unsigned long long)(s.max_ns / 1000000u), (unsigned long long)s.slow_n, (unsigned long long)s.wait_n, (unsigned long long)(s.wait_ns / 1000000u),
++              (unsigned long long)(s.wait_max_ns / 1000000u), (unsigned long long)s.slow_wait_n, (unsigned long long)s.inline_n,
++              (unsigned long long)s.binary_hit, (unsigned long long)s.binary_absent, (unsigned long long)s.binary_rejected, (unsigned long long)s.binary_saved,
++              (unsigned long long)s.binary_too_big, (unsigned long long)s.binary_evicted, (unsigned long long)(s.binary_bytes >> 20));
++}
++
++/* Runs a job (its dependencies first) and publishes the result.  `have_gl` is false on a worker that could not make its context current: nothing can run there. */
++static void vrend_async_execute(struct vrend_gl_job *job, bool have_gl)
++{
++   if (job->ndeps) {
++      pthread_mutex_lock(&vrend_async_lock);
++      for (unsigned i = 0; i < job->ndeps; i++) {
++         while (!job->deps[i]->done)
++            pthread_cond_wait(&vrend_async_finished, &vrend_async_lock);
++      }
++      pthread_mutex_unlock(&vrend_async_lock);
+    }
+-   return true;
++
++   if (have_gl) {
++      vrend_async_run(job);
++   } else {
++      job->ok = false;
++      if (job->free_strings)
++         strarray_free(&job->strings, true);
++   }
++
++   for (unsigned i = 0; i < job->ndeps; i++)
++      vrend_gl_job_unref(job->deps[i]);
++   job->ndeps = 0;
++
++   const enum vrend_gl_job_kind kind = job->kind;
++   const uint64_t ns = job->ns;
++   const GLuint id = job->id ? job->id : job->shader_id;
++   const bool ok = job->ok, binary_hit = job->binary == VREND_BINARY_HIT;
++   bool say_slow = false, say_totals = false;
++
++   pthread_mutex_lock(&vrend_async_lock);
++   switch (kind) {
++   case VREND_JOB_COMPILE:
++      vrend_async_stats.compile_n++;
++      vrend_async_stats.compile_ns += ns;
++      break;
++   case VREND_JOB_LINK:
++      vrend_async_stats.link_n++;
++      vrend_async_stats.link_ns += ns;
++      break;
++   case VREND_JOB_DELETE:
++      vrend_async_stats.delete_n++;
++      vrend_async_stats.delete_ns += ns;
++      break;
++   }
++   if (ns > vrend_async_stats.max_ns)
++      vrend_async_stats.max_ns = ns;
++   if (ns >= VREND_ASYNC_SLOW_NS) {
++      vrend_async_stats.slow_n++;
++      say_slow = vrend_async_stats.slow_n <= 32 || vrend_async_stats.slow_n % 8 == 0;
++   }
++   const uint64_t now = vrend_clock_ns();
++   if (now - vrend_async_totals_ns >= VREND_ASYNC_TOTALS_NS) {
++      vrend_async_totals_ns = now;
++      say_totals = true;
++   }
++   /* from here on the owner may free the job (not a delete job: nobody reads its result) */
++   job->done = true;
++   pthread_cond_broadcast(&vrend_async_finished);
++   pthread_mutex_unlock(&vrend_async_lock);
++
++   if (say_slow)
++      virgl_info("vrend: gl-jobs slow %s id=%u ms=%llu ok=%d binary_hit=%d\n", vrend_gl_job_names[kind], id, (unsigned long long)(ns / 1000000u), ok, binary_hit);
++   if (say_totals)
++      vrend_async_log_totals();
++
++   if (kind == VREND_JOB_DELETE)
++      vrend_gl_job_unref(job);
+ }
+ 
+-static void vrend_blocking_end(struct vrend_blocking_span *span)
++static int vrend_async_worker(void *arg)
+ {
+-   vrend_blocking.reacquire(vrend_blocking.cookie);
+-   /* Restore the actual EGL binding after using the compiler context. */
+-   span->ctx->sub = span->sub;
+-   span->ctx->ctx_switch_pending = false;
+-   if (vrend_clicbs->make_current(span->sub->gl_context))
+-      vrend_clicbs->destroy_gl_context_surfaceless(span->gl);
+-   else
+-      vrend_return_gl_helper(span->gl);
++   virgl_gl_context gl = arg;
++
++   u_thread_setname("vrend-gl-jobs");
++
++   /* The worker's own context stays current on it for its whole life: the GL objects the jobs work on are shared with the owners'. */
++   const bool have_gl = vrend_clicbs->make_current_surfaceless(gl) == 0;
++   if (!have_gl)
++      virgl_warn("vrend: a shader worker could not make its GL context current\n");
++
++   pthread_mutex_lock(&vrend_async_lock);
++   for (;;) {
++      while (!vrend_async_head && !vrend_async_stopping)
++         pthread_cond_wait(&vrend_async_work, &vrend_async_lock);
++      struct vrend_gl_job *job = vrend_async_head;
++      if (!job)
++         break;
++      vrend_async_head = job->next;
++      job->queued = false;
++      if (!vrend_async_head)
++         vrend_async_tail = NULL;
++      vrend_async_queued--;
++      vrend_async_idle--;
++      pthread_mutex_unlock(&vrend_async_lock);
++
++      vrend_async_execute(job, have_gl);
++
++      pthread_mutex_lock(&vrend_async_lock);
++      vrend_async_idle++;
++   }
++   pthread_mutex_unlock(&vrend_async_lock);
++
++   if (have_gl)
++      vrend_clicbs->make_current_surfaceless(0);
++   vrend_return_gl_helper(gl);
++   return 0;
++}
++
++/* Queues a job for the workers (making one when every worker is busy, up to VREND_ASYNC_WORKERS).  When no worker can be had (no GL context, no thread), or while the
++ * renderer is shutting down, the caller runs the job itself: the same GL calls on the context current on this thread, which is what every compile and link was before. */
++static void vrend_async_submit(struct vrend_gl_job *job)
++{
++   bool spawn;
++
++   pthread_mutex_lock(&vrend_async_lock);
++   spawn = !vrend_async_broken && !vrend_async_stopping &&
++           vrend_async_queued + 1 > vrend_async_idle && vrend_async_workers < VREND_ASYNC_WORKERS;
++   if (spawn) {
++      vrend_async_workers++;
++      vrend_async_idle++;
++   }
++   pthread_mutex_unlock(&vrend_async_lock);
++
++   if (spawn) {
++      virgl_gl_context gl = vrend_borrow_gl_helper();
++      thrd_t thread = gl ? u_thread_create(vrend_async_worker, gl) : 0;
++      pthread_mutex_lock(&vrend_async_lock);
++      if (thread) {
++         vrend_async_threads[vrend_async_thread_n++] = thread;
++      } else {
++         vrend_async_workers--;
++         vrend_async_idle--;
++         if (!vrend_async_workers) {
++            vrend_async_broken = true;
++            virgl_warn("vrend: no shader worker could be made: compiles and links run on the submit path\n");
++         }
++      }
++      pthread_mutex_unlock(&vrend_async_lock);
++      if (!thread && gl)
++         vrend_return_gl_helper(gl);
++   }
++
++   pthread_mutex_lock(&vrend_async_lock);
++   const bool run_here = vrend_async_broken || vrend_async_stopping;
++   if (run_here) {
++      vrend_async_stats.inline_n++;
++   } else {
++      job->next = NULL;
++      if (vrend_async_tail)
++         vrend_async_tail->next = job;
++      else
++         vrend_async_head = job;
++      vrend_async_tail = job;
++      job->queued = true;
++      vrend_async_queued++;
++      pthread_cond_signal(&vrend_async_work);
++   }
++   pthread_mutex_unlock(&vrend_async_lock);
++
++   if (run_here)
++      vrend_async_execute(job, true);
++}
++
++/* A job someone waits for goes to the head of the queue, behind the jobs it needs (all queued before it: the order a worker needs, so that no worker waits for a job that
++ * is still in the queue behind it).  Under vrend_async_lock.  The dependencies of a job that is not in the queue are not read: its worker clears them. */
++static void vrend_async_promote_locked(struct vrend_gl_job *job)
++{
++   if (!job->queued)
++      return;
++
++   struct vrend_gl_job **link = &vrend_async_head, *prev = NULL;
++   while (*link && *link != job) {
++      prev = *link;
++      link = &prev->next;
++   }
++   if (*link) {
++      *link = job->next;
++      if (vrend_async_tail == job)
++         vrend_async_tail = prev;
++      job->next = vrend_async_head;
++      vrend_async_head = job;
++      if (!vrend_async_tail)
++         vrend_async_tail = job;
++   }
++   for (unsigned i = job->ndeps; i > 0; i--)
++      vrend_async_promote_locked(job->deps[i - 1]);
++}
++
++/* Waits for jobs, the embedder's lock let go for the wait when ctx's thread may lend it: a draw that needs a program that is still linking waits here, and no other context
++ * waits for that (the thread of ctx is the only one of them that does).  The jobs not started are moved to the front of the queue first.  Nothing of vrend is touched between
++ * the lend and the retake. */
++static void vrend_gl_jobs_wait(struct vrend_gl_job *const *jobs, unsigned n, struct vrend_context *ctx)
++{
++   bool pending = false;
++
++   pthread_mutex_lock(&vrend_async_lock);
++   for (unsigned i = 0; i < n; i++) {
++      if (jobs[i] && !jobs[i]->done) {
++         pending = true;
++         vrend_async_promote_locked(jobs[i]);
++      }
++   }
++   pthread_mutex_unlock(&vrend_async_lock);
++   if (!pending)
++      return;
++
++   const uint64_t t0 = vrend_clock_ns();
++   struct vrend_context *native = ctx ? vrend_native_begin(ctx) : NULL;
++   pthread_mutex_lock(&vrend_async_lock);
++   for (unsigned i = 0; i < n; i++) {
++      while (jobs[i] && !jobs[i]->done)
++         pthread_cond_wait(&vrend_async_finished, &vrend_async_lock);
++   }
++   const uint64_t ns = vrend_clock_ns() - t0;
++   vrend_async_stats.wait_n++;
++   vrend_async_stats.wait_ns += ns;
++   if (ns > vrend_async_stats.wait_max_ns)
++      vrend_async_stats.wait_max_ns = ns;
++   bool say = false;
++   if (ns >= VREND_ASYNC_WAIT_SAY_NS) {
++      vrend_async_stats.slow_wait_n++;
++      say = vrend_async_stats.slow_wait_n <= 32 || vrend_async_stats.slow_wait_n % 8 == 0;
++   }
++   pthread_mutex_unlock(&vrend_async_lock);
++   vrend_native_end(native);
++   if (say)
++      virgl_info("vrend: gl-jobs wait ctx=%u ms=%llu lent=%d", ctx ? ctx->ctx_id : 0, (unsigned long long)(ns / 1000000u), native != NULL);
++}
++
++static void vrend_gl_job_wait(struct vrend_gl_job *job, struct vrend_context *ctx)
++{
++   vrend_gl_jobs_wait(&job, 1, ctx);
++}
++
++/* Deletes the GL shader and program (0: none), and frees the GLSL (NULL: none) once the jobs it lists have ended; the references to dep0 and dep1 pass to the delete job. */
++static void vrend_async_delete(GLuint shader_id, GLuint program_id, struct vrend_strarray *strings,
++                               struct vrend_gl_job *dep0, struct vrend_gl_job *dep1)
++{
++   struct vrend_gl_job *job = NULL;
++
++   if (shader_id || program_id || strings)
++      job = vrend_gl_job_new(VREND_JOB_DELETE);
++   if (!job) {
++      /* nothing to delete, or no memory for a job: end the jobs here and delete in place */
++      vrend_gl_job_wait(dep0, NULL);
++      vrend_gl_job_wait(dep1, NULL);
++      if (program_id)
++         glDeleteProgram(program_id);
++      if (shader_id)
++         glDeleteShader(shader_id);
++      if (strings)
++         strarray_free(strings, true);
++      vrend_gl_job_unref(dep0);
++      vrend_gl_job_unref(dep1);
++      return;
++   }
++
++   job->id = program_id;
++   job->shader_id = shader_id;
++   if (strings) {
++      job->strings = *strings;
++      job->free_strings = true;
++      memset(strings, 0, sizeof(*strings));
++   }
++   if (dep0)
++      job->deps[job->ndeps++] = dep0;
++   if (dep1)
++      job->deps[job->ndeps++] = dep1;
++   vrend_async_submit(job);
++}
++
++/* The renderer starts: workers may be made again. */
++static void vrend_async_init(void)
++{
++   pthread_mutex_lock(&vrend_async_lock);
++   vrend_async_stopping = vrend_async_broken = false;
++   pthread_mutex_unlock(&vrend_async_lock);
++}
++
++/* Ends the workers (after the jobs queued) before the renderer's GL goes. */
++static void vrend_async_fini(void)
++{
++   pthread_mutex_lock(&vrend_async_lock);
++   vrend_async_stopping = true;
++   pthread_cond_broadcast(&vrend_async_work);
++   const unsigned n = vrend_async_thread_n;
++   pthread_mutex_unlock(&vrend_async_lock);
++
++   for (unsigned i = 0; i < n; i++)
++      thrd_join(vrend_async_threads[i], NULL);
++
++   pthread_mutex_lock(&vrend_async_lock);
++   vrend_async_thread_n = vrend_async_workers = vrend_async_idle = 0;
++   /* stopping stays set: what the renderer still frees (its context 0) deletes in place, and no worker is started again before vrend_async_init */
++   vrend_async_broken = false;
++   pthread_mutex_unlock(&vrend_async_lock);
++
++   vrend_async_log_totals();
++}
++
++void virgl_renderer_gl_job_stats(struct virgl_gl_job_stats *out)
++{
++   pthread_mutex_lock(&vrend_async_lock);
++   *out = vrend_async_stats;
++   out->workers = vrend_async_workers;
++   out->queued = vrend_async_queued;
++   pthread_mutex_unlock(&vrend_async_lock);
++   out->binary_hit = p_atomic_read(&vrend_binary_stats.hit);
++   out->binary_absent = p_atomic_read(&vrend_binary_stats.absent);
++   out->binary_rejected = p_atomic_read(&vrend_binary_stats.rejected);
++   out->binary_saved = p_atomic_read(&vrend_binary_stats.saved);
++   out->binary_too_big = p_atomic_read(&vrend_binary_stats.too_big);
++   out->binary_evicted = p_atomic_read(&vrend_binary_stats.evicted);
++   out->binary_bytes = p_atomic_read(&vrend_binary_bytes);
+ }
+ 
+ /* Unlike compile/link, a draw or query uses the submitting context's state.
+@@ -1809,36 +2214,24 @@ void virgl_renderer_submit_stats_take(struct virgl_submit_stats *out)
+    memset(&vrend_stats, 0, sizeof(vrend_stats));
+ }
+ 
+-static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+-                                 struct vrend_shader *shader)
++/* Starts the compile of a shader's GLSL on a worker; nothing waits.  The GL name is made here (programs are looked up by it) and, for a separable shader, its program
++ * with the shader attached; the compile itself (the parse, and Mesa's lowering of it) is the job's. */
++static void vrend_compile_shader_begin(struct vrend_shader *shader)
+ {
+-   GLint param;
+-   const char *shader_parts[SHADER_MAX_STRINGS];
++   if (shader->is_compiled || shader->compile_failed || shader->compile_job)
++      return;
+ 
+-   for (int i = 0; i < shader->glsl_strings.num_strings; i++)
+-      shader_parts[i] = shader->glsl_strings.strings[i].buf;
++   struct vrend_gl_job *job = vrend_gl_job_new(VREND_JOB_COMPILE);
++   if (!job) {
++      shader->compile_failed = true;
++      return;
++   }
+ 
+-   struct vrend_blocking_span span;
+-   const bool unlocked = vrend_blocking_begin(&span);
+-   const uint64_t stats_t0 = vrend_stats_now();
+    shader->id = glCreateShader(conv_shader_type(shader->sel->type));
+-   glShaderSource(shader->id, shader->glsl_strings.num_strings, shader_parts, NULL);
+-   glCompileShader(shader->id);
+-   glGetShaderiv(shader->id, GL_COMPILE_STATUS, &param);
+-   if (stats_t0)
+-      vrend_submit_trace_gl(25, "glCompileShader", stats_t0, __builtin_ia32_rdtsc());
+-   vrend_stats_add(&vrend_stats.shader_n, &vrend_stats.shader_ns, stats_t0);
+-   if (unlocked)
+-      vrend_blocking_end(&span);
+-   if (param == GL_FALSE) {
+-      char infolog[65536];
+-      int len;
+-      glGetShaderInfoLog(shader->id, 65536, &len, infolog);
+-      vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
+-      virgl_error("Shader failed to compile\n%s\n", infolog);
+-      vrend_shader_dump(shader);
+-      return false;
+-   }
++   job->id = shader->id;
++   job->num_parts = shader->glsl_strings.num_strings;
++   for (int i = 0; i < shader->glsl_strings.num_strings; i++)
++      job->parts[i] = shader->glsl_strings.strings[i].buf;
+ 
+    if (shader->sel->sinfo.separable_program) {
+        shader->program_id = glCreateProgram();
+@@ -1847,8 +2240,38 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+        glAttachShader(shader->program_id, shader->id);
+    }
+ 
+-   shader->is_compiled = true;
+-   return true;
++   shader->compile_job = job;
++   vrend_async_submit(job);
++}
++
++/* Reads the result of a shader's compile (waiting for it if it is still running): false when the shader did not compile, which is reported once. */
++static bool vrend_compile_shader_finish(struct vrend_sub_context *sub_ctx, struct vrend_shader *shader)
++{
++   if (shader->is_compiled)
++      return true;
++   struct vrend_gl_job *job = shader->compile_job;
++   if (!job)
++      return false;
++
++   const uint64_t stats_t0 = vrend_stats_now();
++   vrend_gl_job_wait(job, sub_ctx->parent);
++   if (stats_t0)
++      vrend_submit_trace_gl(25, "glCompileShader", stats_t0, __builtin_ia32_rdtsc());
++   vrend_stats_add(&vrend_stats.shader_n, &vrend_stats.shader_ns, stats_t0);
++
++   /* jobs that need this one (a link) hold their own reference to it */
++   shader->compile_job = NULL;
++   const bool ok = job->ok;
++   if (ok) {
++      shader->is_compiled = true;
++   } else {
++      shader->compile_failed = true;
++      vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
++      virgl_error("Shader failed to compile\n%s\n", job->log ? job->log : "");
++      vrend_shader_dump(shader);
++   }
++   vrend_gl_job_unref(job);
++   return ok;
+ }
+ 
+ void
+@@ -2307,13 +2730,21 @@ static void bind_image_locs(struct vrend_linked_shader_program *sprog,
+    sprog->images_used_mask[shader_type] = mask;
+ }
+ 
+-#ifdef PS5WL_PS5
++#ifdef VREND_BINARY_CACHE
+ /* A GL program is shareable across guest contexts, but its uniforms are not
+  * reset when it is reused. Cache *binaries*, never live program objects: a
+  * successful glProgramBinary creates a fresh program with default uniforms.
+  * Mesa validates its own binary against the driver build and a checksum.
+- * A slot is atomically replaced and can never grow beyond 2 MiB. */
++ *
++ * One file per program, named by the program's 128-bit key (every generated GLSL stage and the link-time state) and kept in one of 256 directories by the first byte of the
++ * key.  The first version had 1024 slots addressed by 10 bits of the key, so that two programs of a slot replaced each other: with the thousand and more programs a game
++ * links next to the desktop's, most of what an earlier run had saved was gone, and a run linked programs it had linked before (243 hits to 642 misses in the pf95b log).
++ * The directory is bounded by VREND_BINARY_CAP: a save that takes it past the cap removes the least recently used files (a hit touches its file) down to 3/4 of it.  A file
++ * is at most 2 MiB.  The loads and saves run on the shader workers. */
+ #define VREND_BINARY_MAX (2 * 1024 * 1024)
++#ifndef VREND_BINARY_CAP
++#define VREND_BINARY_CAP (768ull << 20)    /* the host test of the eviction builds with a small one */
++#endif
+ struct vrend_binary_header {
+    uint64_t key[2];
+    uint32_t format;
+@@ -2322,8 +2753,10 @@ struct vrend_binary_header {
+ 
+ static char vrend_binary_dir[512];
+ static bool vrend_binary_checked;
++static pthread_mutex_t vrend_binary_lock = PTHREAD_MUTEX_INITIALIZER;   /* the directory's scan, its size and the evictions */
++static bool vrend_binary_scanned;
+ 
+-static void vrend_binary_init(void)
++static void vrend_binary_init_locked(void)
+ {
+    if (vrend_binary_checked)
+       return;
+@@ -2349,9 +2782,18 @@ disabled:
+    vrend_binary_dir[0] = '\0';
+ }
+ 
++/* Every context owner calls this (on its own GL context, the renderer lock possibly lent): the first asks the environment and the driver, the others read the answer. */
++static void vrend_binary_init(void)
++{
++   pthread_mutex_lock(&vrend_binary_lock);
++   vrend_binary_init_locked();
++   pthread_mutex_unlock(&vrend_binary_lock);
++}
++
+ static void vrend_binary_path(char *path, size_t capacity, const uint64_t key[2])
+ {
+-   snprintf(path, capacity, "%s/%03x.bin", vrend_binary_dir, (unsigned)(key[0] & 1023));
++   snprintf(path, capacity, "%s/%02x/%016llx%016llx.bin", vrend_binary_dir, (unsigned)(key[0] >> 56),
++            (unsigned long long)key[0], (unsigned long long)key[1]);
+ }
+ 
+ static void vrend_binary_key_stage(uint64_t key[2], const struct vrend_shader *shader)
+@@ -2408,24 +2850,142 @@ static void vrend_binary_key(uint64_t key[2], struct vrend_shader *vs,
+    }
+ }
+ 
+-static bool vrend_binary_load(GLuint id, const uint64_t key[2])
++/* The cache files with their sizes and times (under vrend_binary_lock); the files of the first layout (a slot per 10 bits of the key, named "%03x.bin" in the directory itself)
++ * go on the way, and the leftovers of a save that did not finish an hour ago. */
++struct vrend_binary_entry {
++   int64_t mtime;                  /* seconds */
++   uint64_t size;
++   char name[40];                  /* "xx/<32 hex>.bin" */
++};
++
++static bool vrend_binary_is_hex(const char *s, size_t n)
++{
++   for (size_t i = 0; i < n; i++) {
++      if (!isxdigit((unsigned char)s[i]))
++         return false;
++   }
++   return true;
++}
++
++static struct vrend_binary_entry *vrend_binary_list(size_t *count, uint64_t *bytes)
++{
++   size_t n = 0, capacity = 1024;
++   struct vrend_binary_entry *entries = malloc(capacity * sizeof(*entries));
++   *count = 0;
++   *bytes = 0;
++   DIR *top = entries ? opendir(vrend_binary_dir) : NULL;
++   if (!top) {
++      free(entries);
++      return NULL;
++   }
++
++   const time_t now = time(NULL);
++   struct dirent *de;
++   while ((de = readdir(top))) {
++      const size_t len = strlen(de->d_name);
++      char path[sizeof(vrend_binary_dir) + 64];
++      struct stat st;
++      snprintf(path, sizeof(path), "%s/%s", vrend_binary_dir, de->d_name);
++      if (len == 2 && vrend_binary_is_hex(de->d_name, 2)) {
++         DIR *sub = opendir(path);
++         if (!sub)
++            continue;
++         struct dirent *fe;
++         while ((fe = readdir(sub))) {
++            const size_t flen = strlen(fe->d_name);
++            if (flen != 36 || strcmp(fe->d_name + 32, ".bin") || !vrend_binary_is_hex(fe->d_name, 32))
++               continue;
++            snprintf(path, sizeof(path), "%s/%s/%s", vrend_binary_dir, de->d_name, fe->d_name);
++            if (lstat(path, &st) || !S_ISREG(st.st_mode))
++               continue;
++            if (n == capacity) {
++               struct vrend_binary_entry *grown = realloc(entries, capacity * 2 * sizeof(*entries));
++               if (!grown)
++                  break;
++               entries = grown;
++               capacity *= 2;
++            }
++            entries[n].mtime = st.st_mtime;
++            entries[n].size = st.st_size;
++            snprintf(entries[n].name, sizeof(entries[n].name), "%s/%s", de->d_name, fe->d_name);
++            *bytes += st.st_size;
++            n++;
++         }
++         closedir(sub);
++      } else if (len == 7 && !strcmp(de->d_name + 3, ".bin") && vrend_binary_is_hex(de->d_name, 3)) {
++         unlink(path);
++      } else if (!strncmp(de->d_name, ".binary-", 8) && !lstat(path, &st) && now - st.st_mtime > 3600) {
++         unlink(path);
++      }
++   }
++   closedir(top);
++   *count = n;
++   return entries;
++}
++
++static int vrend_binary_entry_older(const void *a, const void *b)
+ {
+-   char path[sizeof(vrend_binary_dir) + 16];
++   const int64_t x = ((const struct vrend_binary_entry *)a)->mtime, y = ((const struct vrend_binary_entry *)b)->mtime;
++   return x < y ? -1 : x > y;
++}
++
++/* The directory is over its cap (the caller holds vrend_binary_lock): the least recently used files go, down to 3/4 of the cap. */
++static void vrend_binary_evict(void)
++{
++   size_t n;
++   uint64_t bytes;
++   struct vrend_binary_entry *entries = vrend_binary_list(&n, &bytes);
++   if (!entries)
++      return;
++
++   qsort(entries, n, sizeof(*entries), vrend_binary_entry_older);
++   const uint64_t target = VREND_BINARY_CAP / 4 * 3;
++   for (size_t i = 0; i < n && bytes > target; i++) {
++      char path[sizeof(vrend_binary_dir) + 48];
++      snprintf(path, sizeof(path), "%s/%s", vrend_binary_dir, entries[i].name);
++      if (!unlink(path)) {
++         bytes -= entries[i].size;
++         p_atomic_inc(&vrend_binary_stats.evicted);
++      }
++   }
++   vrend_binary_bytes = bytes;
++   free(entries);
++}
++
++/* A file the driver does not take (another Mesa build, a damaged file) is of no use to anyone: it goes, and the program's own save replaces it. */
++static enum vrend_binary_outcome vrend_binary_reject(const char *path, uint64_t size)
++{
++   if (!unlink(path)) {
++      pthread_mutex_lock(&vrend_binary_lock);
++      vrend_binary_bytes = vrend_binary_bytes > size ? vrend_binary_bytes - size : 0;
++      pthread_mutex_unlock(&vrend_binary_lock);
++   }
++   p_atomic_inc(&vrend_binary_stats.rejected);
++   return VREND_BINARY_REJECTED;
++}
++
++static enum vrend_binary_outcome vrend_binary_load(GLuint id, const uint64_t key[2])
++{
++   char path[sizeof(vrend_binary_dir) + 48];
+    vrend_binary_path(path, sizeof(path), key);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+-   if (fd < 0)
+-      return false;
++   if (fd < 0) {
++      p_atomic_inc(&vrend_binary_stats.absent);
++      return VREND_BINARY_ABSENT;
++   }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_size <= (off_t)sizeof(struct vrend_binary_header) ||
+        st.st_size > (off_t)(sizeof(struct vrend_binary_header) + VREND_BINARY_MAX)) {
+       close(fd);
+-      return false;
++      return vrend_binary_reject(path, S_ISREG(st.st_mode) ? st.st_size : 0);
+    }
+    void *mapping = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+-   if (mapping == MAP_FAILED)
+-      return false;
++   if (mapping == MAP_FAILED) {
++      p_atomic_inc(&vrend_binary_stats.absent);
++      return VREND_BINARY_ABSENT;
++   }
+    const struct vrend_binary_header *hdr = mapping;
+    bool valid = !memcmp(hdr->key, key, sizeof(hdr->key)) &&
+                 hdr->size == st.st_size - sizeof(*hdr);
+@@ -2436,64 +2996,346 @@ static bool vrend_binary_load(GLuint id, const uint64_t key[2])
+       valid = linked == GL_TRUE;
+    }
+    munmap(mapping, st.st_size);
+-   return valid;
++   if (!valid)
++      return vrend_binary_reject(path, st.st_size);
++
++   /* a hit is a use: the file stays among the recent ones */
++   utimes(path, NULL);
++   p_atomic_inc(&vrend_binary_stats.hit);
++   return VREND_BINARY_HIT;
+ }
+ 
+-static void vrend_binary_save(GLuint id, const uint64_t key[2])
++/* True when the program's binary was written. */
++static bool vrend_binary_save(GLuint id, const uint64_t key[2])
+ {
++   bool saved = false;
+    GLint bytes = 0;
+    glGetProgramiv(id, GL_PROGRAM_BINARY_LENGTH, &bytes);
+-   if (bytes <= 0 || bytes > VREND_BINARY_MAX)
+-      return;
++   if (bytes <= 0)
++      return false;
++   if (bytes > VREND_BINARY_MAX) {
++      p_atomic_inc(&vrend_binary_stats.too_big);
++      return false;
++   }
+    void *binary = malloc(bytes);
+    if (!binary)
+-      return;
++      return false;
+    GLsizei written = 0;
+    GLenum format = 0;
+    glGetProgramBinary(id, bytes, &written, &format, binary);
+    if (written > 0 && written <= bytes) {
+-      char path[sizeof(vrend_binary_dir) + 16];
++      char path[sizeof(vrend_binary_dir) + 48];
+       char tmp[sizeof(vrend_binary_dir) + 32];
+       vrend_binary_path(path, sizeof(path), key);
+       snprintf(tmp, sizeof(tmp), "%s/.binary-XXXXXX", vrend_binary_dir);
+-      int fd = mkstemp(tmp);
++
++      /* the directory's size is counted before the first file this process adds to it */
++      pthread_mutex_lock(&vrend_binary_lock);
++      if (!vrend_binary_scanned) {
++         size_t n;
++         free(vrend_binary_list(&n, &vrend_binary_bytes));
++         vrend_binary_scanned = true;
++      }
++      pthread_mutex_unlock(&vrend_binary_lock);
++
++      char sub[sizeof(vrend_binary_dir) + 8];
++      snprintf(sub, sizeof(sub), "%s/%02x", vrend_binary_dir, (unsigned)(key[0] >> 56));
++      int fd = (!mkdir(sub, 0700) || errno == EEXIST) ? mkstemp(tmp) : -1;
+       if (fd >= 0) {
+          const struct vrend_binary_header hdr = { { key[0], key[1] }, format, written };
+          bool ok = write(fd, &hdr, sizeof(hdr)) == sizeof(hdr) &&
+                    write(fd, binary, written) == written;
+-         if (close(fd) == 0 && ok && rename(tmp, path) == 0)
+-            vrend_stats.binary_save_n++;
+-         unlink(tmp);
++         if (close(fd) == 0 && ok && rename(tmp, path) == 0) {
++            saved = true;
++            p_atomic_inc(&vrend_binary_stats.saved);
++            pthread_mutex_lock(&vrend_binary_lock);
++            vrend_binary_bytes += sizeof(hdr) + written;
++            if (vrend_binary_bytes > VREND_BINARY_CAP)
++               vrend_binary_evict();
++            pthread_mutex_unlock(&vrend_binary_lock);
++         } else {
++            unlink(tmp);
++         }
+       }
+    }
+    free(binary);
++   return saved;
+ }
+ 
+ #endif
+-static bool vrend_link(GLuint id)
++static char *vrend_gl_info_log(GLuint id, bool shader)
+ {
+-   GLint lret;
+-   struct vrend_blocking_span span;
+-   const bool unlocked = vrend_blocking_begin(&span);
+-   const uint64_t stats_t0 = vrend_stats_now();
++   GLint len = 0;
++   if (shader)
++      glGetShaderiv(id, GL_INFO_LOG_LENGTH, &len);
++   else
++      glGetProgramiv(id, GL_INFO_LOG_LENGTH, &len);
++   if (len <= 0)
++      return NULL;
++   char *log = malloc(len + 1);
++   if (!log)
++      return NULL;
++   GLsizei got = 0;
++   if (shader)
++      glGetShaderInfoLog(id, len, &got, log);
++   else
++      glGetProgramInfoLog(id, len, &got, log);
++   log[got < 0 ? 0 : got] = 0;
++   return log;
++}
++
++static bool vrend_link_gl_program(GLuint id)
++{
++   GLint lret = GL_FALSE;
+    glLinkProgram(id);
+    glGetProgramiv(id, GL_LINK_STATUS, &lret);
++   return lret != GL_FALSE;
++}
++
++/* The GL calls of a job.  A worker runs them with its own share-group context current (the caller does when no worker could be made); the jobs this one
++ * lists as dependencies are over. */
++static void vrend_async_run(struct vrend_gl_job *job)
++{
++   const uint64_t t0 = vrend_clock_ns();
++
++   switch (job->kind) {
++   case VREND_JOB_COMPILE: {
++      GLint status = GL_FALSE;
++      glShaderSource(job->id, job->num_parts, job->parts, NULL);
++      glCompileShader(job->id);
++      glGetShaderiv(job->id, GL_COMPILE_STATUS, &status);
++      job->ok = status != GL_FALSE;
++      if (!job->ok)
++         job->log = vrend_gl_info_log(job->id, true);
++      break;
++   }
++   case VREND_JOB_LINK: {
++      bool linked = true;
++      for (unsigned i = 0; i < job->ndeps; i++)
++         linked &= job->deps[i]->ok;
++      if (!linked) {
++         job->ok = false;
++         break;
++      }
++#ifdef VREND_BINARY_CACHE
++      linked = false;
++      if (job->use_binary) {
++         job->binary = vrend_binary_load(job->id, job->key);
++         linked = job->binary == VREND_BINARY_HIT;
++      }
++      if (!linked) {
++         if (job->use_binary)
++            glProgramParameteri(job->id, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
++         linked = vrend_link_gl_program(job->id);
++         if (linked && job->use_binary)
++            job->binary_saved = vrend_binary_save(job->id, job->key);
++      }
++#else
++      linked = vrend_link_gl_program(job->id);
++#endif
++      job->ok = linked;
++      if (!linked)
++         job->log = vrend_gl_info_log(job->id, false);
++      break;
++   }
++   case VREND_JOB_DELETE:
++      if (job->id)
++         glDeleteProgram(job->id);
++      if (job->shader_id)
++         glDeleteShader(job->shader_id);
++      if (job->free_strings)
++         strarray_free(&job->strings, true);
++      break;
++   }
++
++   job->ns = vrend_clock_ns() - t0;
++}
++
++/* A separable stage's link (the stage is a program of its own, kept in a pipeline): queued, not waited for. */
++static void vrend_stage_link_begin(struct vrend_shader *stage)
++{
++   if (stage->is_linked || stage->link_failed || stage->link_job)
++      return;
++
++   struct vrend_gl_job *job = vrend_gl_job_new(VREND_JOB_LINK);
++   if (!job) {
++      stage->link_failed = true;
++      return;
++   }
++   job->id = stage->program_id;
++   vrend_gl_job_add_dep(job, stage->compile_job);
++   stage->link_job = job;
++   vrend_async_submit(job);
++}
++
++static bool vrend_stage_link_finish(struct vrend_sub_context *sub_ctx, struct vrend_shader *stage)
++{
++   if (stage->is_linked)
++      return true;
++   struct vrend_gl_job *job = stage->link_job;
++   if (!job)
++      return false;
++
++   vrend_gl_job_wait(job, sub_ctx->parent);
++   stage->link_job = NULL;
++   stage->is_linked = job->ok;
++   stage->link_failed = !job->ok;
++   if (!job->ok && job->log)
++      virgl_error("Error linking program:\n%s\n", job->log);
++   vrend_gl_job_unref(job);
++   return stage->is_linked;
++}
++
++/* A program's link was queued by add_shader_program or add_cs_shader_program: wait for it (the shaders' compiles and its link, no other job), and do what it makes
++ * possible: a separable program's pipeline, the program's use, its uniform locations.  False, and the program is gone, when a shader did not compile or the link failed. */
++static bool vrend_program_finish(struct vrend_sub_context *sub_ctx, struct vrend_linked_shader_program *sprog)
++{
++   if (!sprog->link_pending)
++      return true;
++
++   const bool compute = sprog->ss[PIPE_SHADER_COMPUTE] != NULL;
++   const uint64_t stats_t0 = vrend_stats_now();
++   bool compiled = true, linked = true;
++
++   /* one wait, one lend of the renderer lock, for every job the program needs: the link, a separable program's stage links, the compiles */
++   struct vrend_gl_job *waits[2 * PIPE_SHADER_TYPES + 1];
++   unsigned nwaits = 0;
++   if (sprog->link_job)
++      waits[nwaits++] = sprog->link_job;
++   for (enum pipe_shader_type type = PIPE_SHADER_VERTEX; type <= PIPE_SHADER_COMPUTE; type++) {
++      if (!sprog->ss[type])
++         continue;
++      if (sprog->ss[type]->link_job)
++         waits[nwaits++] = sprog->ss[type]->link_job;
++      if (sprog->ss[type]->compile_job)
++         waits[nwaits++] = sprog->ss[type]->compile_job;
++   }
++   vrend_gl_jobs_wait(waits, nwaits, sub_ctx->parent);
++
++   for (enum pipe_shader_type type = PIPE_SHADER_VERTEX; type <= PIPE_SHADER_COMPUTE; type++) {
++      if (sprog->ss[type])
++         compiled &= vrend_compile_shader_finish(sub_ctx, sprog->ss[type]);
++   }
++
++   if (sprog->is_pipeline) {
++      for (enum pipe_shader_type type = PIPE_SHADER_VERTEX; type <= PIPE_SHADER_COMPUTE; type++) {
++         if (sprog->ss[type])
++            linked &= vrend_stage_link_finish(sub_ctx, sprog->ss[type]);
++      }
++   } else {
++      struct vrend_gl_job *job = sprog->link_job;
++      vrend_gl_job_wait(job, sub_ctx->parent);
++      sprog->link_job = NULL;
++      linked = job->ok;
++      if (!linked && job->log)
++         virgl_error("Error linking program:\n%s\n", job->log);
++#ifdef VREND_BINARY_CACHE
++      if (job->binary == VREND_BINARY_HIT) {
++         vrend_stats.binary_hit_n++;
++      } else if (job->binary != VREND_BINARY_NONE) {
++         vrend_stats.binary_miss_n++;
++      }
++      if (job->binary_saved)
++         vrend_stats.binary_save_n++;
++#endif
++      vrend_gl_job_unref(job);
++   }
+    if (stats_t0)
+       vrend_submit_trace_gl(26, "glLinkProgram", stats_t0, __builtin_ia32_rdtsc());
+    vrend_stats_add(&vrend_stats.link_n, &vrend_stats.link_ns, stats_t0);
+-   if (unlocked)
+-      vrend_blocking_end(&span);
+-   if (lret == GL_FALSE) {
+-      char infolog[65536];
+-      int len;
+-      glGetProgramInfoLog(id, 65536, &len, infolog);
+-      virgl_error("Error linking program:\n%s\n", infolog);
++   sprog->link_pending = false;
++
++   if (!compiled || !linked) {
++      if (compiled) {
++         /* dump shaders (a shader that did not compile has reported itself) */
++         vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
++         if (compute) {
++            vrend_shader_dump(sprog->ss[PIPE_SHADER_COMPUTE]);
++         } else {
++            vrend_shader_dump(sprog->ss[PIPE_SHADER_VERTEX]);
++            if (sprog->ss[PIPE_SHADER_TESS_CTRL])
++               vrend_shader_dump(sprog->ss[PIPE_SHADER_TESS_CTRL]);
++            if (sprog->ss[PIPE_SHADER_TESS_EVAL])
++               vrend_shader_dump(sprog->ss[PIPE_SHADER_TESS_EVAL]);
++            if (sprog->ss[PIPE_SHADER_GEOMETRY])
++               vrend_shader_dump(sprog->ss[PIPE_SHADER_GEOMETRY]);
++            vrend_shader_dump(sprog->ss[PIPE_SHADER_FRAGMENT]);
++         }
++      }
++      vrend_destroy_program(sprog);
+       return false;
+    }
++
++   if (compute) {
++      vrend_use_program(sprog);
++
++      bind_sampler_locs(sprog, PIPE_SHADER_COMPUTE, 0);
++      bind_ubo_locs(sprog, PIPE_SHADER_COMPUTE, 0);
++      bind_ssbo_locs(sprog, PIPE_SHADER_COMPUTE);
++      bind_const_locs(sprog, PIPE_SHADER_COMPUTE);
++      bind_image_locs(sprog, PIPE_SHADER_COMPUTE);
++      return true;
++   }
++
++   struct vrend_shader *vs = sprog->ss[PIPE_SHADER_VERTEX];
++   struct vrend_shader *fs = sprog->ss[PIPE_SHADER_FRAGMENT];
++   struct vrend_shader *gs = sprog->ss[PIPE_SHADER_GEOMETRY];
++   struct vrend_shader *tcs = sprog->ss[PIPE_SHADER_TESS_CTRL];
++   struct vrend_shader *tes = sprog->ss[PIPE_SHADER_TESS_EVAL];
++   const enum pipe_shader_type last_shader = tes ? PIPE_SHADER_TESS_EVAL : (gs ? PIPE_SHADER_GEOMETRY : PIPE_SHADER_FRAGMENT);
++
++   if (sprog->is_pipeline) {
++       const GLuint pipeline_id = sprog->id.pipeline;
++       glUseProgramStages(pipeline_id, GL_VERTEX_SHADER_BIT, vs->program_id);
++       if (tcs) glUseProgramStages(pipeline_id, GL_TESS_CONTROL_SHADER_BIT, tcs->program_id);
++       if (tes) glUseProgramStages(pipeline_id, GL_TESS_EVALUATION_SHADER_BIT, tes->program_id);
++       if (gs) glUseProgramStages(pipeline_id, GL_GEOMETRY_SHADER_BIT, gs->program_id);
++       glUseProgramStages(pipeline_id, GL_FRAGMENT_SHADER_BIT, fs->program_id);
++
++       glValidateProgramPipeline(pipeline_id);
++       GLint validation_status;
++       glGetProgramPipelineiv(pipeline_id, GL_VALIDATE_STATUS, &validation_status);
++       if (!validation_status) {
++           vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_PROGRAM_PIPELINE, 0);
++       }
++   }
++
++   vrend_use_program(sprog);
++
++   for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX;
++        shader_type <= last_shader;
++        shader_type++) {
++      if (!sprog->ss[shader_type])
++         continue;
++
++      bind_const_locs(sprog, shader_type);
++      bind_image_locs(sprog, shader_type);
++      bind_ssbo_locs(sprog, shader_type);
++
++      if (sprog->ss[shader_type]->sel->sinfo.reads_drawid)
++         sprog->reads_drawid = true;
++   }
++   rebind_ubo_and_sampler_locs(sprog, last_shader);
++
++   if (!has_feature(feat_gles31_vertex_attrib_binding)) {
++      if (vs->sel->sinfo.num_inputs) {
++         char name[64];
++         const GLuint vs_id = sprog->is_pipeline ? vs->program_id : sprog->id.program;
++         sprog->attrib_locs = calloc(vs->sel->sinfo.num_inputs, sizeof(uint32_t));
++         if (sprog->attrib_locs) {
++            for (int i = 0; i < vs->sel->sinfo.num_inputs; i++) {
++               snprintf(name, 32, "in_%d", i);
++               sprog->attrib_locs[i] = glGetAttribLocation(vs_id, name);
++            }
++         }
++      } else
++         sprog->attrib_locs = NULL;
++   }
++
+    return true;
+ }
+ 
+-static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
++static void vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
+                                         struct vrend_shader *shader, int type)
+ {
+    int i;
+@@ -2542,56 +3384,37 @@ static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
+       }
+    }
+ 
+-   shader->is_linked = vrend_link(shader->program_id);
+-
+-   if (!shader->is_linked) {
+-      /* dump shaders */
+-      vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
+-      vrend_shader_dump(shader);
+-   }
+-
+-   return shader->is_linked;
++   vrend_stage_link_begin(shader);
+ }
+ 
+ static struct vrend_linked_shader_program *add_cs_shader_program(struct vrend_context *ctx,
+                                                                  struct vrend_shader *cs)
+ {
+    struct vrend_linked_shader_program *sprog = CALLOC_STRUCT(vrend_linked_shader_program);
+-   GLuint prog_id;
+-   prog_id = glCreateProgram();
+-   glAttachShader(prog_id, cs->id);
+-
+-   if (!vrend_link(prog_id)) {
+-      /* dump shaders */
+-      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
+-      vrend_shader_dump(cs);
+-      glDeleteProgram(prog_id);
++   struct vrend_gl_job *job = vrend_gl_job_new(VREND_JOB_LINK);
++   if (!sprog || !job) {
+       free(sprog);
++      vrend_gl_job_unref(job);
+       return NULL;
+    }
++
++   GLuint prog_id = glCreateProgram();
++   glAttachShader(prog_id, cs->id);
++   job->id = prog_id;
++   vrend_gl_job_add_dep(job, cs->compile_job);
++
+    sprog->ss[PIPE_SHADER_COMPUTE] = cs;
+ 
+    list_add(&sprog->sl[PIPE_SHADER_COMPUTE], &cs->programs);
+    sprog->id.program = prog_id;
+    list_addtail(&sprog->head, &ctx->sub->cs_programs);
+ 
+-   vrend_use_program(sprog);
+-
+-   bind_sampler_locs(sprog, PIPE_SHADER_COMPUTE, 0);
+-   bind_ubo_locs(sprog, PIPE_SHADER_COMPUTE, 0);
+-   bind_ssbo_locs(sprog, PIPE_SHADER_COMPUTE);
+-   bind_const_locs(sprog, PIPE_SHADER_COMPUTE);
+-   bind_image_locs(sprog, PIPE_SHADER_COMPUTE);
++   sprog->link_pending = true;
++   sprog->link_job = job;
++   vrend_async_submit(job);
+    return sprog;
+ }
+ 
+-static inline bool
+-vrend_link_stage(struct vrend_shader *stage) {
+-   if (!stage->is_linked)
+-      stage->is_linked = vrend_link(stage->program_id);
+-   return stage->is_linked;
+-}
+-
+ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_context *sub_ctx,
+                                                               struct vrend_shader *vs,
+                                                               struct vrend_shader *fs,
+@@ -2605,7 +3428,7 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+    GLuint prog_id = 0;
+    GLuint pipeline_id = 0;
+    GLuint vs_id, fs_id, gs_id, tes_id = 0;
+-   enum pipe_shader_type last_shader;
++
+    if (!sprog)
+       return NULL;
+ 
+@@ -2683,76 +3506,36 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+       }
+    }
+ 
+-   bool link_success;
+-   if (separable) { /* separable programs */
+-      link_success = vrend_link_stage(vs);
+-      link_success &= vrend_link_stage(fs);
+-      if (gs) link_success &= vrend_link_stage(gs);
+-      if (tcs) link_success &= vrend_link_stage(tcs);
+-      if (tes) link_success &= vrend_link_stage(tes);
++   struct vrend_gl_job *link_job = NULL;
++   if (separable) {
++      /* a separable program is a pipeline of its stages' programs: the stages link on their own */
++      vrend_stage_link_begin(vs);
++      vrend_stage_link_begin(fs);
++      if (gs) vrend_stage_link_begin(gs);
++      if (tcs) vrend_stage_link_begin(tcs);
++      if (tes) vrend_stage_link_begin(tes);
+    } else { /* non-separable programs */
+-#ifdef PS5WL_PS5
++      link_job = vrend_gl_job_new(VREND_JOB_LINK);
++      if (!link_job) {
++         glDeleteProgram(prog_id);
++         free(sprog);
++         return NULL;
++      }
++      link_job->id = prog_id;
++      vrend_gl_job_add_dep(link_job, vs->compile_job);
++      vrend_gl_job_add_dep(link_job, fs->compile_job);
++      if (gs) vrend_gl_job_add_dep(link_job, gs->compile_job);
++      if (tcs) vrend_gl_job_add_dep(link_job, tcs->compile_job);
++      if (tes) vrend_gl_job_add_dep(link_job, tes->compile_job);
++#ifdef VREND_BINARY_CACHE
+       vrend_binary_init();
+-      uint64_t key[2];
+       if (vrend_binary_dir[0]) {
+-         vrend_binary_key(key, vs, fs, gs, tcs, tes, sprog->dual_src_linked);
+-         link_success = vrend_binary_load(prog_id, key);
+-         if (link_success)
+-            vrend_stats.binary_hit_n++;
+-         else
+-            vrend_stats.binary_miss_n++;
+-      } else {
+-         link_success = false;
+-      }
+-      if (!link_success) {
+-         if (vrend_binary_dir[0])
+-            glProgramParameteri(prog_id, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+-         link_success = vrend_link(prog_id);
+-         if (link_success && vrend_binary_dir[0])
+-            vrend_binary_save(prog_id, key);
++         vrend_binary_key(link_job->key, vs, fs, gs, tcs, tes, sprog->dual_src_linked);
++         link_job->use_binary = true;
+       }
+-#else
+-      link_success = vrend_link(prog_id);
+ #endif
+    }
+ 
+-   if (!link_success) {
+-      if (separable) {
+-         glDeleteProgramPipelines(1, &pipeline_id);
+-      } else {
+-         glDeleteProgram(prog_id);
+-      }
+-
+-      free(sprog);
+-
+-      /* dump shaders */
+-      vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_SHADER, 0);
+-      vrend_shader_dump(vs);
+-      if (tcs)
+-         vrend_shader_dump(tcs);
+-      if (tes)
+-         vrend_shader_dump(tes);
+-      if (gs)
+-         vrend_shader_dump(gs);
+-      vrend_shader_dump(fs);
+-      return NULL;
+-   }
+-
+-   if (separable) {
+-       glUseProgramStages(pipeline_id, GL_VERTEX_SHADER_BIT, vs->program_id);
+-       if (tcs) glUseProgramStages(pipeline_id, GL_TESS_CONTROL_SHADER_BIT, tcs->program_id);
+-       if (tes) glUseProgramStages(pipeline_id, GL_TESS_EVALUATION_SHADER_BIT, tes->program_id);
+-       if (gs) glUseProgramStages(pipeline_id, GL_GEOMETRY_SHADER_BIT, gs->program_id);
+-       glUseProgramStages(pipeline_id, GL_FRAGMENT_SHADER_BIT, fs->program_id);
+-
+-       glValidateProgramPipeline(pipeline_id);
+-       GLint validation_status;
+-       glGetProgramPipelineiv(pipeline_id, GL_VALIDATE_STATUS, &validation_status);
+-       if (!validation_status) {
+-           vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_PROGRAM_PIPELINE, 0);
+-       }
+-   }
+-
+    sprog->ss[PIPE_SHADER_VERTEX] = vs;
+    sprog->ss[PIPE_SHADER_FRAGMENT] = fs;
+    sprog->vs_fs_key = (((uint64_t)fs->id) << 32) | (vs->id & ~VREND_PROGRAM_NQUEUE_MASK) |
+@@ -2771,8 +3554,6 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+    if (tes)
+       list_add(&sprog->sl[PIPE_SHADER_TESS_EVAL], &tes->programs);
+ 
+-   last_shader = tes ? PIPE_SHADER_TESS_EVAL : (gs ? PIPE_SHADER_GEOMETRY : PIPE_SHADER_FRAGMENT);
+-
+    sprog->is_pipeline = separable;
+    if (sprog->is_pipeline)
+        sprog->id.pipeline = pipeline_id;
+@@ -2785,35 +3566,12 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+    sprog->ubo_sysval_buffer_id = GL_INVALID_INDEX;
+    sprog->sysvalue_data_cookie = UINT32_MAX;
+ 
+-   vrend_use_program(sprog);
+-
+-   for (enum pipe_shader_type shader_type = PIPE_SHADER_VERTEX;
+-        shader_type <= last_shader;
+-        shader_type++) {
+-      if (!sprog->ss[shader_type])
+-         continue;
+-
+-      bind_const_locs(sprog, shader_type);
+-      bind_image_locs(sprog, shader_type);
+-      bind_ssbo_locs(sprog, shader_type);
+-
+-      if (sprog->ss[shader_type]->sel->sinfo.reads_drawid)
+-         sprog->reads_drawid = true;
+-   }
+-   rebind_ubo_and_sampler_locs(sprog, last_shader);
+-
+-   if (!has_feature(feat_gles31_vertex_attrib_binding)) {
+-      if (vs->sel->sinfo.num_inputs) {
+-         sprog->attrib_locs = calloc(vs->sel->sinfo.num_inputs, sizeof(uint32_t));
+-         if (sprog->attrib_locs) {
+-            for (int i = 0; i < vs->sel->sinfo.num_inputs; i++) {
+-               snprintf(name, 32, "in_%d", i);
+-               sprog->attrib_locs[i] = glGetAttribLocation(vs_id, name);
+-            }
+-         }
+-      } else
+-         sprog->attrib_locs = NULL;
+-   }
++   /* The program is in the lists now, linking: what the link makes possible (the pipeline's stages, the uniform locations) is done by vrend_program_finish,
++    * when a draw is about to use it. */
++   sprog->link_pending = true;
++   sprog->link_job = link_job;
++   if (link_job)
++      vrend_async_submit(link_job);
+ 
+    return sprog;
+ }
+@@ -2876,10 +3634,13 @@ static void vrend_destroy_program(struct vrend_linked_shader_program *ent)
+        glDeleteBuffers(1, &ent->ubo_sysval_buffer_id);
+    }
+ 
+-   if (ent->is_pipeline)
++   if (ent->is_pipeline) {
+        glDeleteProgramPipelines(1, &ent->id.pipeline);
+-   else
+-       glDeleteProgram(ent->id.program);
++   } else {
++       /* Mesa and Zink wait for their own background compiles when a program goes: a worker deletes it, after the program's link job is over */
++       vrend_async_delete(0, ent->id.program, NULL, ent->link_job, NULL);
++       ent->link_job = NULL;
++   }
+ 
+    list_del(&ent->head);
+ 
+@@ -6604,7 +7365,7 @@ vrend_inject_tcs(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_patch)
+    sel->current = shader;
+    sub_ctx->shaders[PIPE_SHADER_TESS_CTRL] = sel;
+ 
+-   vrend_compile_shader(sub_ctx, shader);
++   vrend_compile_shader_begin(shader);
+    return true;
+ }
+ 
+@@ -6615,7 +7376,7 @@ enum select_program_result {
+ };
+ 
+ static enum select_program_result
+-vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_patch)
++vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_patch, bool wait)
+ {
+    struct vrend_linked_shader_program *prog;
+    bool fs_dirty, vs_dirty, gs_dirty, tcs_dirty, tes_dirty;
+@@ -6681,8 +7442,9 @@ vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_pat
+ 
+       struct vrend_shader *shader = sel->current;
+       if (shader && !shader->is_compiled) {
+-         if (!vrend_compile_shader(sub_ctx, shader))
++         if (shader->compile_failed)
+             return PROGRAMM_ERROR;
++         vrend_compile_shader_begin(shader);
+       }
+       if (vrend_state.use_gles && sel->sinfo.gles_use_tex_query_level)
+          gles_emulate_query_texture_levels_mask |= 1 << i;
+@@ -6726,6 +7488,7 @@ vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_pat
+ 
+    if (!same_prog) {
+       prog = lookup_shader_program(sub_ctx, vs_id, fs_id, gs_id, tcs_id, tes_id, dual_src);
++      const bool created = !prog;
+       if (!prog) {
+          prog = add_shader_program(sub_ctx,
+                                    sub_ctx->shaders[PIPE_SHADER_VERTEX]->current,
+@@ -6737,7 +7500,16 @@ vrend_select_program(struct vrend_sub_context *sub_ctx, uint8_t vertices_per_pat
+          if (!prog)
+             return PROGRAMM_ERROR;
+          prog->gles_use_query_texturelevel_mask = gles_emulate_query_texture_levels_mask;
+-      } else if (separable) {
++      }
++      if (prog->link_pending) {
++         /* The link runs on a worker.  The guest's glLinkProgram (vrend_link_program_hook) only queues it and its stream goes on; a draw waits for
++          * this program's link, and for no other job. */
++         if (!wait)
++            return PROGRAMM_NO_CHANGE;
++         if (!vrend_program_finish(sub_ctx, prog))
++            return PROGRAMM_ERROR;
++      }
++      if (!created && separable) {
+           /* UBO block bindings are reset to zero if the programs are
+            * re-linked.  With separable shaders, the program can be relinked
+            * because it's shared across multiple pipelines and some things like
+@@ -6831,15 +7603,19 @@ void vrend_link_program_hook(struct vrend_context *ctx, uint32_t *handles)
+    /* Force early-linking for separable shaders, since they don't depend on other stages */
+    for (uint32_t type = 0; type < PIPE_SHADER_TYPES; ++type) {
+        if (ctx->sub->shaders[type] && ctx->sub->shaders[type]->sinfo.separable_program) {
+-           if (!ctx->sub->shaders[type]->current->is_compiled)
+-               vrend_compile_shader(ctx->sub, ctx->sub->shaders[type]->current);
+-           if (!ctx->sub->shaders[type]->current->is_linked)
+-               vrend_link_separable_shader(ctx->sub, ctx->sub->shaders[type]->current, type);
++           struct vrend_shader *shader = ctx->sub->shaders[type]->current;
++           if (!shader)
++               continue;
++           if (!shader->is_compiled)
++               vrend_compile_shader_begin(shader);
++           /* a stage whose link is queued already has its link-time bindings: they cannot change under the worker */
++           if (!shader->is_linked && !shader->link_job)
++               vrend_link_separable_shader(ctx->sub, shader, type);
+        }
+    }
+ 
+    /* Force early-link of the whole shader program. */
+-   vrend_select_program(ctx->sub, 1);
++   vrend_select_program(ctx->sub, 1, false);
+ 
+    ctx->sub->shader_dirty = true;
+    ctx->sub->cs_shader_dirty = true;
+@@ -6954,7 +7730,7 @@ static int vrend_draw_vbo_impl(struct vrend_context *ctx,
+    VREND_SEC(0);      /* checks, sampler-view refresh, dirty fixed-function state */
+    if (sub_ctx->shader_dirty || sub_ctx->swizzle_output_rgb_to_bgr ||
+        sub_ctx->needs_manual_srgb_encode_bitmask || sub_ctx->vbo_dirty)
+-      program_select_result = vrend_select_program(sub_ctx, info->vertices_per_patch);
++      program_select_result = vrend_select_program(sub_ctx, info->vertices_per_patch, true);
+ 
+    if (!sub_ctx->prog || program_select_result == PROGRAMM_ERROR) {
+       virgl_error("Dropping rendering due to missing shaders: %s\n", ctx->debug_name);
+@@ -7254,10 +8030,11 @@ void vrend_launch_grid(struct vrend_context *ctx,
+          return;
+       }
+       if (!sub_ctx->shaders[PIPE_SHADER_COMPUTE]->current->is_compiled) {
+-         if (!vrend_compile_shader(sub_ctx, sub_ctx->shaders[PIPE_SHADER_COMPUTE]->current)) {
++         if (sub_ctx->shaders[PIPE_SHADER_COMPUTE]->current->compile_failed) {
+             virgl_error("Failure to compile compute shader variant: %s\n", ctx->debug_name);
+             return;
+          }
++         vrend_compile_shader_begin(sub_ctx->shaders[PIPE_SHADER_COMPUTE]->current);
+       }
+       if (sub_ctx->shaders[PIPE_SHADER_COMPUTE]->current->id != (GLuint)sub_ctx->prog_ids[PIPE_SHADER_COMPUTE]) {
+          prog = lookup_cs_shader_program(ctx, sub_ctx->shaders[PIPE_SHADER_COMPUTE]->current->id);
+@@ -7266,6 +8043,10 @@ void vrend_launch_grid(struct vrend_context *ctx,
+             if (!prog)
+                return;
+          }
++         if (!vrend_program_finish(sub_ctx, prog)) {
++            virgl_error("Failure to compile or link compute shader: %s\n", ctx->debug_name);
++            return;
++         }
+       } else
+          prog = sub_ctx->prog;
+ 
+@@ -8858,6 +9639,7 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    struct virgl_gl_ctx_param ctx_params = {0};
+ 
+    vrend_clicbs = cbs;
++   vrend_async_init();
+ 
+    /* Give some defaults to be able to run the tests */
+    vrend_state.max_texture_2d_size =
+@@ -9056,6 +9838,7 @@ vrend_renderer_fini(void)
+    vrend_video_fini();
+ #endif
+ 
++   vrend_async_fini();
+    vrend_blocking_pool_fini();
+    vrend_destroy_context(vrend_state.ctx0);
+ 
