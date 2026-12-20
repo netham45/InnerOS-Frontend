@@ -1,0 +1,91 @@
+Subject: [PATCH] vrend: a query ended in the unsubmitted batch is not polled in the middle of the stream
+
+Zink answers a poll of a query that still sits in its unsubmitted batch by SUBMITTING the batch (zink_get_query_result: unflushed -> pctx->flush) and then says "not
+ready".  The guest asks for the result right after END_QUERY, inside the stream (virgl_end_query encodes GET_QUERY_RESULT), so every occlusion query a game issues cost a
+vkQueueSubmit and a fresh command buffer (every state re-emitted for the draws that follow) in the middle of the stream, and could never be ready anyway.  The console log
+of a Half-Life 2 load (pf220, 15 s window, 567,000 draws): GET_QUERY_RESULT n=7,743 avg 57 us, zink_flush n=12,577 against 2,417 fences, vkQueueSubmit n=9,248.
+
+A query remembers the sub context's flush_seq at END_QUERY (flush_seq counts the glFlush that vrend_renderer_create_fence makes for a fence); GET_QUERY_RESULT does not ask
+the driver while the two are equal: the query goes on the waiting list as it did (the fence made after the stream is gated on it exactly as before: query_through) and the
+fence poller reads it once the fence's flush has happened.  A query from an earlier submit is asked as before.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -228,6 +228,8 @@
+    int sub_ctx_id;
+    struct vrend_resource *res;
+    bool fake_samples_passed;
++   bool ended;                  /* END_QUERY has run since the last BEGIN_QUERY */
++   uint64_t end_flush_seq;      /* the sub context's flush_seq at END_QUERY: while it is unchanged the query is in the host driver's unsubmitted batch */
+ };
+ 
+ struct global_error_state {
+@@ -834,6 +836,7 @@
+    virgl_gl_context gl_context;
+ 
+    int sub_ctx_id;
++   uint64_t flush_seq;          /* glFlush calls vrend made on this GL context for a fence (vrend_renderer_create_fence); the decoder thread's only */
+    float tess_factors[6]; /* GLES pass-through TCS defaults for this GL context */
+ 
+    GLuint vaoid;
+@@ -13827,6 +13830,8 @@
+    if (fence->use_egl_fence) {
+       fence->eglsyncobj = virgl_egl_fence_create(egl);
+       glFlush();
++      if (ctx->sub)
++         ctx->sub->flush_seq++;
+    } else
+ #endif
+    {
+@@ -13846,6 +13851,8 @@
+ #endif
+       fence->glsyncobj = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+       glFlush();
++      if (ctx->sub)
++         ctx->sub->flush_seq++;
+       vrend_native_end(owner);
+    }
+ 
+@@ -14451,6 +14458,7 @@
+       return EINVAL;
+ 
+    vrend_remove_waiting_query(q);
++   q->ended = false;
+ 
+    if (q->gltype == GL_TIMESTAMP)
+       return 0;
+@@ -14472,6 +14480,9 @@
+    if (q->index > 0 && !has_feature(feat_transform_feedback3))
+       return EINVAL;
+ 
++   q->ended = true;
++   q->end_flush_seq = ctx->sub->flush_seq;
++
+    if (vrend_is_timer_query(q->gltype)) {
+       if (q->gltype == GL_TIMESTAMP && !has_feature(feat_timer_query)) {
+          report_gles_warn(ctx, GLES_WARN_TIMESTAMP);
+@@ -14491,6 +14502,15 @@
+    return 0;
+ }
+ 
++/* Zink answers a poll of a query that still sits in its unsubmitted batch by SUBMITTING the batch (zink_get_query_result: unflushed -> pctx->flush) and then says "not ready": the
++ * guest asks for the result right after END_QUERY inside the stream (virgl_end_query encodes GET_QUERY_RESULT), so every occlusion query a game issues cost a vkQueueSubmit and a fresh
++ * command buffer (every state re-emitted) in the middle of the stream, and could never be ready.  The fence at the end of the stream flushes anyway; such a query goes on the waiting
++ * list and the fence poller reads it once that flush has happened (the fence is gated on it exactly as before). */
++static bool vrend_query_in_unflushed_batch(const struct vrend_context *ctx, const struct vrend_query *q)
++{
++   return q->ended && ctx->sub && q->end_flush_seq == ctx->sub->flush_seq;
++}
++
+ int vrend_get_query_result(struct vrend_context *ctx, uint32_t handle,
+                             UNUSED uint32_t wait)
+ {
+@@ -14501,7 +14521,7 @@
+    if (!q)
+       return EINVAL;
+ 
+-   ret = vrend_check_query(q);
++   ret = vrend_query_in_unflushed_batch(ctx, q) ? false : vrend_check_query(q);
+    if (ret) {
+       vrend_remove_waiting_query(q);
+    } else if (list_is_empty(&q->waiting_queries)) {
