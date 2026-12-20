@@ -3089,3 +3089,11 @@ writes with DMA_BUF_IOCTL_SYNC, the GPU process samples the texture) and nothing
 sends one TRANSFER_TO_HOST_3D of the whole texture (SHARED plain 2-D virgl textures only, the stride its pages have, the creating context), `ps5: virtio-gpu dma-buf cpu write pushed to the host: res= WxH stride= ctx= (#n)` in
 the guest console log; on the host the transfer is a `gpud res xfer op=VTEST_PUT res=<watched> ... watch=1` line (the watch bucket now takes the core's PUT/GET of watched textures too).  If those lines do not appear while Spotify
 plays, the frames are written without the SYNC bracket and the next step is the guest's mmap path itself.
+
+**pf220 (kernel pf158): the push works and the picture was sheared.**  The `cpu write pushed` and `VTEST_PUT res=<watched> ... watch=1` lines appear for every frame (480x360, ~30 a second, six textures in rotation, no refusal).  The video rendered
+"like a VHS with the tracking off".  The first push used stride = size / height = 2048 (737280 / 360).  Mesa's guest pitch is TIGHT: `virgl_drm_winsys_resource_create` passes `createcmd.stride = width * blocksize` (1920),
+`virgl_resource_layout` gives GBM, and so Chromium, the same 1920, and the 737280-byte size is only `virgl_resource_shared_tex_size`'s estimate for a pitch aligned to 256 (2048 * 360).  Writer 1920, reader 2048: every row
+128 bytes (32 texels) further along, a shear.  Fix (lkl-freebsd `virtgpu_object.c`): the push's stride is `drm_virtgpu_resource_create.stride` (the 1920); size / height is only the fallback; the guest logs
+`ps5: virtio-gpu shared texture: WxH ... size= stride(user space)= stride(used)=` for each SHARED 2-D texture it creates, so the next session shows both numbers.  The host hops need no change: gpud's `VTEST_PUT` carries the
+stride, vrend's upload uses GL_UNPACK_ROW_LENGTH = stride / 4 (480) with the texture's own 480x360.
+[INFERENCE: the Mesa facts are read from the 26.2.0 sources in the cache; the guest runs 26.3.2.  The user's description, rows smeared like a mistracked tape, is what a pitch mismatch looks like; the log line above confirms or refutes the 1920.]
