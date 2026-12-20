@@ -111,6 +111,9 @@ def main():
             m = re.search(r'RESULT .*', text)
             results[name] = m.group(0) if m else 'NO RESULT: ' + text[-300:]
             print(results[name])
+            for line in text.splitlines():
+                if ': frame ' in line:
+                    print('    ' + line)
             if p.returncode != 0 or not m or not re.search(r'mismatches=0 ', results[name]):
                 failed = True
     finally:
@@ -180,6 +183,15 @@ def main():
         print('  server:', l[:200])
     if bad:
         ok = False
+    # the totals line gpud writes when it stops.  Every program of client.c is made by the guest's glLinkProgram and used by a draw, none is made by a draw: the shader variant the link
+    # made is the variant the draw selects (a link ahead of the draw that the draw does not use is a link the draw waits for all over again).  The separable clients' programs are
+    # pipelines the draw assembles from stages that were linked ahead: made by a draw by definition.
+    programs = re.findall(r'programs hook=(\d+) draw=(\d+) hook_used=(\d+)', server_text)
+    if programs and server_alive:
+        hook, draw, used = map(int, programs[-1])
+        print(f'programs: {hook} made by the guest\'s link, {draw} by a draw, {used} of the first kind used by a draw')
+        if draw != 0 and not a.separable:
+            print('  FAIL: a draw had to make a program (the guest\'s link did not make the variant the draw needed)'); ok = False
     print('RESULT', 'PASS' if ok else 'FAIL')
     sys.exit(0 if ok == (a.expect == 'pass') else 1)
 

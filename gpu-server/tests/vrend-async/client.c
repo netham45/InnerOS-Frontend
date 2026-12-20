@@ -161,15 +161,22 @@ int main(int argc, char **argv)
       glClearColor(clear[0] / 255.f, clear[1] / 255.f, clear[2] / 255.f, 1.f);
       glClear(GL_COLOR_BUFFER_BIT);
       glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-      if (px[0] != clear[0] || px[1] != clear[1] || px[2] != clear[2])
+      if (px[0] != clear[0] || px[1] != clear[1] || px[2] != clear[2]) {
+         if (mismatches < 4)
+            fprintf(stderr, "%s: frame %u after the clear: got %u,%u,%u want %u,%u,%u\n", name, frames, px[0], px[1], px[2], clear[0], clear[1], clear[2]);
          mismatches++;
+      }
       glUniform4f(loc, draw[0] / 255.f, draw[1] / 255.f, draw[2] / 255.f, 1.f);
       glDrawArrays(GL_TRIANGLES, 0, 3);
       static const int at[4][2] = {{side / 2, side / 2}, {2, 2}, {side - 3, side - 3}, {side - 3, 2}};
       for (int i = 0; i < 4; i++) {
          glReadPixels(at[i][0], at[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-         if (px[0] != want[0] || px[1] != want[1] || px[2] != want[2])
+         if (px[0] != want[0] || px[1] != want[1] || px[2] != want[2]) {
+            if (mismatches < 4)
+               fprintf(stderr, "%s: frame %u pixel %d: got %u,%u,%u want %u,%u,%u (clear %u,%u,%u)\n", name, frames, i, px[0], px[1], px[2], want[0], want[1], want[2],
+                       clear[0], clear[1], clear[2]);
             mismatches++;
+         }
       }
       const uint64_t t = now_ns();
       if (use_p2 && !p2_first_logged) {

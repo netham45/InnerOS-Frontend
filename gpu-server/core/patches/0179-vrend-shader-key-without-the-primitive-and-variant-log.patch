@@ -1,0 +1,77 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 978538d..de4afed 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -5750,9 +5750,11 @@ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
+       const bool polygon_as_points = fs_prim_mode >= PIPE_PRIM_TRIANGLES && fs_prim_mode <= PIPE_PRIM_POLYGON &&
+                                      sub_ctx->rs_state.fill_front == PIPE_POLYGON_MODE_POINT &&
+                                      sub_ctx->rs_state.fill_back == PIPE_POLYGON_MODE_POINT;
+-      key->fs.prim_is_points = (fs_prim_mode == PIPE_PRIM_POINTS) || polygon_as_points;
++      /* The key does not carry the primitive: the point-sprite replacement (coord_replace) is all the translator takes from it, so a program made before the first draw, when the
++       * context's primitive is still the zero of PIPE_PRIM_POINTS, is the program of the draw that follows. */
++      const bool prim_is_points = (fs_prim_mode == PIPE_PRIM_POINTS) || polygon_as_points;
+       key->fs.coord_replace = sub_ctx->rs_state.point_quad_rasterization
+-         && key->fs.prim_is_points
++         && prim_is_points
+          ? sub_ctx->rs_state.sprite_coord_enable
+          : 0x0;
+ 
+@@ -6069,6 +6071,37 @@ static int vrend_shader_create(struct vrend_context *ctx,
+    return 0;
+ }
+ 
++/* A shader selector gets a second variant: say which fields of the key differ from the variant it had.  The guest's glLinkProgram makes the program ahead of the draw with the state the context
++ * has then; a draw whose key differs makes another variant, translates it, compiles it and links a program of it, and waits for all of that (the 0177 counters programs hook/draw count them).
++ * The first 24 and then one in 16 are logged, with the field names, so a console log says what the guest's link-time state lacked. */
++static void vrend_log_variant_diff(struct vrend_sub_context *sub_ctx, struct vrend_shader_selector *sel,
++                                   const struct vrend_shader_key *a, const struct vrend_shader_key *b)
++{
++   static uint32_t count;
++   const uint32_t n_seen = p_atomic_inc_return(&count);
++   if (n_seen > 24 && (n_seen & 15))
++      return;
++   char buf[640];
++   int n = 0;
++#define DS(f) do { if (a->f != b->f && n < (int)sizeof(buf) - 64) n += snprintf(buf + n, sizeof(buf) - n, " %s=%llx>%llx", #f, (unsigned long long)a->f, (unsigned long long)b->f); } while (0)
++#define DM(f) do { if (memcmp(&a->f, &b->f, sizeof(a->f)) && n < (int)sizeof(buf) - 64) n += snprintf(buf + n, sizeof(buf) - n, " %s", #f); } while (0)
++   DS(out_generic_expected_mask); DS(out_texcoord_expected_mask); DS(in_generic_expected_mask); DS(in_texcoord_expected_mask); DS(in_patch_expected_mask);
++   DM(force_invariant_inputs); DM(fs_info); DM(in_arrays);
++   if (sel->type == PIPE_SHADER_FRAGMENT) {
++      DM(fs.surface_component_bits); DS(fs.coord_replace); DS(fs.swizzle_output_rgb_to_bgr); DS(fs.needs_manual_srgb_encode_bitmask); DS(fs.cbufs_are_a8_bitmask);
++      DS(fs.cbufs_signed_int_bitmask); DS(fs.cbufs_unsigned_int_bitmask); DS(fs.logicop_func); DS(fs.logicop_enabled); DS(fs.lower_left_origin); DS(fs.available_color_in_bits);
++   } else if (sel->type == PIPE_SHADER_VERTEX) {
++      DS(vs.attrib_signed_int_bitmask); DS(vs.attrib_unsigned_int_bitmask); DS(vs.attrib_zyxw_bitmask); DS(vs.fog_fixup_mask);
++   }
++   DM(sampler_wrap_clamp_mask); DM(sampler_views_lower_swizzle_mask); DM(sampler_views_emulated_rect_mask); DM(tex_swizzle);
++   DS(ssbo_binding_offset); DS(image_binding_offset); DS(alpha_test); DS(num_in_cull); DS(num_in_clip); DS(num_out_cull); DS(num_out_clip); DS(pstipple_enabled);
++   DS(add_alpha_test); DS(color_two_side); DS(gs_present); DS(tcs_present); DS(tes_present); DS(flatshade); DS(require_input_arrays); DS(require_output_arrays);
++   DS(use_pervertex_in);
++#undef DS
++#undef DM
++   virgl_info("vrend: gl-jobs variant #%u stage=%d draw=%d prim=%d differs:%s\n", n_seen, (int)sel->type, sub_ctx->drawing, sub_ctx->prim_mode, n ? buf : " (nothing in the compared fields)");
++}
++
+ static int vrend_shader_select(struct vrend_sub_context *sub_ctx,
+                                struct vrend_shader_selector *sel,
+                                bool *dirty)
+@@ -6098,6 +6131,8 @@ static int vrend_shader_select(struct vrend_sub_context *sub_ctx,
+    }
+ 
+    if (!shader) {
++      if (sel->current)
++         vrend_log_variant_diff(sub_ctx, sel, &sel->current->key, &key);
+       shader = CALLOC_STRUCT(vrend_shader);
+       shader->sel = sel;
+       list_inithead(&shader->programs);
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index d6319d3..3aca456 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -200,7 +200,6 @@ struct vrend_shader_key {
+          uint8_t cbufs_unsigned_int_bitmask;
+          uint32_t logicop_func : 4;
+          uint32_t logicop_enabled : 1;
+-         uint32_t prim_is_points : 1;
+          uint32_t lower_left_origin : 1;
+          uint32_t available_color_in_bits : 4;
+       } fs;
