@@ -100,6 +100,33 @@ static void fe_sysctl_words(const char *name, char *out, size_t cap, long *bytes
 	}
 }
 
+/* The page-level pager's side of a stall, every second (the `vm.stats.vm.*` page counts above read -1 on this console, so this reads what else a FreeBSD kernel offers and prints -1 for
+ * whatever is missing).  vm.vmtotal (struct vmtotal, mirrored here: five int16 thread counts, then int32 page counts from offset 12): dw = threads in disk wait, pw = in PAGE WAIT (asleep
+ * on a page: vmwait, a swap-in, a page-in), sl = sleeping, sw = swapped out, free = free pages, rm / arm = resident (active) pages, vm / avm = virtual (active) pages.  A thread of ours that
+ * sleeps for seconds in the SDK allocator while the GPU is idle and the budgets are free is in `pw` if the console's pager is paging our flexible memory (docs/PS5_SWAP_RE.md: the 1 GiB the
+ * host heap lives in is pageable and swap-backed) or ran out of pages.  The v_swap* / v_vnodepgs* / v_intrans counters say how many pages moved; vm.swap_* the swap device's size and use. */
+static void fe_emit_vm2_line(uint64_t seq) {
+	unsigned char total[128];
+	size_t length = sizeof(total);
+	int32_t words[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+	int16_t counts[5] = {-1, -1, -1, -1, -1};
+	long total_bytes = -1;
+	if (seq % 15 == 1 && sysctlbyname("vm.vmtotal", total, &length, NULL, 0) == 0) {   /* the kernel walks every process for this one: every 15 s, not every second (the guest's processes are host processes) */
+		total_bytes = (long)length;
+		if (length >= 48) {
+			memcpy(counts, total, sizeof(counts));
+			memcpy(words, total + 12, sizeof(words));
+		}
+	}
+	ps5log("fe: beacon-vm2 seq=%" PRIu64 " vmtotal_bytes=%ld rq_dw_pw_sl_sw=%d/%d/%d/%d/%d vm=%d avm=%d rm=%d arm=%d free=%d swap_total=%" PRId64 " swap_reserved=%" PRId64
+		" swappgsin=%" PRId64 " swappgsout=%" PRId64 " swapin=%" PRId64 " swapout=%" PRId64 " vnodepgsin=%" PRId64 " vnodepgsout=%" PRId64 " intrans=%" PRId64 " vmfaults=%" PRId64
+		" pdscans=%" PRId64 " pdlaundry=%" PRId64,
+		seq, total_bytes, counts[0], counts[1], counts[2], counts[3], counts[4], words[0], words[1], words[2], words[3], words[8], fe_sysctl_number("vm.swap_total"),
+		fe_sysctl_number("vm.swap_reserved"), fe_sysctl_number("vm.stats.vm.v_swappgsin"), fe_sysctl_number("vm.stats.vm.v_swappgsout"), fe_sysctl_number("vm.stats.vm.v_swapin"),
+		fe_sysctl_number("vm.stats.vm.v_swapout"), fe_sysctl_number("vm.stats.vm.v_vnodepgsin"), fe_sysctl_number("vm.stats.vm.v_vnodepgsout"), fe_sysctl_number("vm.stats.vm.v_intrans"),
+		fe_sysctl_number("vm.stats.vm.v_vm_faults"), fe_sysctl_number("vm.stats.vm.v_pdpages"), fe_sysctl_number("vm.stats.vm.v_laundry_count"));
+}
+
 /* What the kernel says about this title's memory budget, once a minute (the kernel's own names, from kernel_1060: appmgr's sysctl node kern.app, debug.systemfmem; docs/PS5_MEMORY_MAP.md).
  * max_ext is the largest extendedDirectMemorySizeInMiB param.json may ask for (0 or 220 MiB by memconf), ext what this title has, dmem/fmem the pid's configured direct and flexible
  * sizes and the flexible still available; memconf and sysfmem are the raw application_memory_configuration structs (the first words: name pointer, RAM size, DMEM size, ...). */
@@ -406,6 +433,7 @@ void ps5wl_fe_beacon_tick(long now_ms, long heartbeat_ms) {
 	ps5log("%s", line);
 #ifdef PS5WL_PS5
 	fe_emit_vm_line(seq);
+	fe_emit_vm2_line(seq);
 	if (seq % 60 == 1)
 		fe_emit_budget_line(seq);
 #endif
