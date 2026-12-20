@@ -110,17 +110,28 @@ struct ps5_input;
 struct ps5wl_pad_event;
 struct ps5wl_pad_rumble;
 struct ps5_input_hooks {
+ /* Compositor loop (data is the compositor's): */
  void (*quit_request)(void *data);   /* Options+Share (edge): ask the compositor to Quit; NULL terminates the display */
- /* Called from the compositor event loop only after BOOT; no gamepad events
-  * become mouse/keyboard shortcuts while a guest is focused. */
- bool (*guest_ready)(void *data);
- bool (*guest_running)(void *data);  /* includes an unfocused session, which still sees physical hotplug */
- int (*guest_pad_present)(void *data, unsigned slot, bool connected);
- int (*guest_pad_rumble)(void *data, struct ps5wl_pad_rumble *rumble);
- int (*guest_input)(void *data, unsigned kind, const struct ps5wl_pad_event *, unsigned count);
  bool (*modal)(void *data);          /* true while a compositor prompt is open: Cross = Enter, Circle = Escape */
+ void (*key_action)(void *data, unsigned chords);  /* the guest owns the keyboard and a key press the compositor reserves (Ctrl+Alt+Backspace,
+                                      * Alt/Logo+Esc: PS5WL_LANE_CHORD_QUIT; Logo+Tab/F1: PS5WL_LANE_CHORD_CYCLE) was taken from it */
  void *data;
+ /* The guest lane (guest_lane.h), on the INPUT thread: they post to the core and read nothing of the compositor's.  Negative errno = not
+  * delivered.  lane_post kinds are PS5WL_PAD_* (the core's LKL_INPUT_* numbering). */
+ int (*lane_post)(unsigned kind, const struct ps5wl_pad_event *, unsigned count);
+ int (*lane_pad_present)(unsigned slot, bool connected);
+ int (*lane_pad_rumble)(struct ps5wl_pad_rumble *rumble);
 };
+/* Who owns the native input right now.  The compositor loop publishes it whenever it changes (focus, prompt, session) and the input thread
+ * acts on it at its next poll; a device that stops being the guest's is released in the guest before this returns.  Any thread, cheap. */
+struct ps5_input_route {
+ bool running;       /* a guest session is alive: gamepad hot-plug reaches it, focused or not */
+ bool pointer;       /* the guest's window is focused and no compositor prompt is up: the mouse goes straight to it */
+ bool keyboard;      /* ... the keyboard */
+ bool pad;           /* ... the DualSense streams to it */
+ unsigned toplevels; /* mapped toplevels (Logo+Tab cycles between two or more) */
+};
+void ps5_input_set_route(const struct ps5_input_route *);
 void ps5_input_set_hooks(const struct ps5_input_hooks *);
 struct ps5_input *ps5_input_create(struct wlr_backend *, struct wl_display *);
 void ps5_input_start(struct ps5_input *);

@@ -368,6 +368,12 @@ if not meson.is_cross_build()
   pad_events_test = executable('pad-events-test',
     ['tests/pad_events.c', 'src/backend/ps5/pad_events.c'])
   test('ps5-pad-events', pad_events_test)
+  guest_lane_test = executable('guest-lane-test',
+    ['tests/guest-lane.c', 'src/backend/ps5/guest_lane.c', 'src/backend/ps5/pad_events.c', 'src/guest_mouse.c', 'src/keyroute.c'],
+    include_directories: include_directories('src/backend/ps5'), dependencies: [xkbcommon, cc.find_library('m', required: false)])
+  test('ps5-guest-lane', guest_lane_test)
+  input_latency_test = executable('input-latency-test', 'tests/input-latency.c', dependencies: [dependency('threads')])
+  test('ps5-input-latency', input_latency_test)
   render_wait_test = executable('render-wait-test', ['tests/render-wait-host.c', 'src/backend/ps5/render_wait.c'],
     include_directories: include_directories('src/backend/ps5'), dependencies: [wayland_server, dependency('threads')])
   test('ps5-render-wait', render_wait_test, timeout: 60, is_parallel: false) # timing test: needs an otherwise idle core

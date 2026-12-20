@@ -3557,7 +3557,7 @@ static int ps5_power_button(void *ctx) {
 int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count) {
 	struct lkl_ctl_bridge_args args = {0};
 
-	if ((kind != LKL_INPUT_TOUCHPAD && !lkl_input_is_gamepad(kind) && kind != LKL_INPUT_MOUSE) ||
+	if ((kind != LKL_INPUT_KEYBOARD && kind != LKL_INPUT_TOUCHPAD && !lkl_input_is_gamepad(kind) && kind != LKL_INPUT_MOUSE) ||
 			events == NULL || count == 0 || count > LKL_INPUT_BATCH_MAX)
 		return -EINVAL;
 	args.size = sizeof(args);

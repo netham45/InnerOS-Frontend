@@ -992,7 +992,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 				return 0;
 			}
 			if (core_state == LKL_STATE_RUNNING && a->size == sizeof(*a) &&
-					(a->input_kind == LKL_INPUT_TOUCHPAD || lkl_input_is_gamepad(a->input_kind) || a->input_kind == LKL_INPUT_MOUSE) &&
+					(a->input_kind == LKL_INPUT_TOUCHPAD || lkl_input_is_gamepad(a->input_kind) || a->input_kind == LKL_INPUT_MOUSE ||
+					 (a->input_kind == LKL_INPUT_KEYBOARD && !(a->input_n == 2 && a->input[0].code == 116))) &&
 					a->input_n >= 1 && a->input_n <= LKL_INPUT_BATCH_MAX) {
 				pad_input_calls++;
 				note("PAD_INPUT");
@@ -1887,10 +1888,12 @@ int main(void) {
 			pad_input_calls == 2, "opt-in touchpad and gamepad events reach the core in bounded batches");
 	CHECK(ps5wl_session_post_input(LKL_INPUT_MOUSE, pad_ev, 1) == 0 && pad_input_calls == 3,
 			"the relative mouse's events reach the core like the touchpad's");
+	CHECK(ps5wl_session_post_input(LKL_INPUT_KEYBOARD, pad_ev, 1) == 0 && pad_input_calls == 4,
+			"the guest lane's key edges reach the core's keyboard like the mouse's events");
 	pad_input_calls = 2;
 	CHECK(ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, 0) == -EINVAL &&
 			ps5wl_session_post_input(LKL_INPUT_TOUCHPAD, pad_ev, LKL_INPUT_BATCH_MAX + 1) == -EINVAL &&
-			ps5wl_session_post_input(LKL_INPUT_KEYBOARD, pad_ev, 1) == -EINVAL &&
+			ps5wl_session_post_input(LKL_INPUT_TABLET, pad_ev, 1) == -EINVAL &&
 			pad_input_calls == 2, "invalid pad bridge batches never reach the core");
 	struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT];
 	CHECK(ps5wl_session_pad_present(3, true) == 0 && ps5wl_session_pad_present(3, false) == 0 &&

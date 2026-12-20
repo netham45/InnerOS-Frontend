@@ -94,6 +94,20 @@ prompt open Cross confirms and Circle cancels. The physical keyboard's raw
 USB HID usages and modifier bits are logged on transitions to diagnose VT
 SysRq key translations without remapping the stock guest keymap.
 
+**Input latency.** The input thread (`comp-input`) polls the SDK every 4 ms on an absolute schedule, at real-time priority
+(`ps5_rt_thread_priority`: Sony FIFO 680, the core's real-time level; the first of 680 / 690 / 699 the kernel grants, logged as
+`rt sched input: ...`), and while the guest's window is focused and no compositor prompt is up it posts the guest's keyboard, mouse,
+DualSense and rumble straight to the core's virtio-input devices (`backend/ps5/guest_lane.c`, `LKL_BRIDGE_A_INPUT`, one ctl call per
+frame) from that thread: no compositor loop (it renders, flips and drains gpud) and no Wayland connection into the core's single GPU
+worker sit in the path. The compositor loop only publishes who owns the input (`ps5_input_set_route`, on focus / prompt / session /
+toplevel changes and every 100 ms) and the lane releases a device's keys, buttons and sticks in the guest in the same critical section
+that takes it away. Compositor chords taken from the guest keyboard (Ctrl+Alt+Backspace, Alt/Logo+Esc, Logo+Tab/F1) are handed to the
+loop (`ps5_input_hooks.key_action`) and never reach the guest. A poll with nothing for the compositor loop no longer wakes it.
+Every 10 s window that carried input logs `input latency 10s: ... us(p50/p99/max) wake= sdk= lane= post= loop=`: `wake` is the thread
+waking late against its deadline (CPU starvation / priority), `sdk` one poll's Sony calls, `lane` the whole guest hand-off of a poll,
+`post` one ctl call into the core, `loop` the compositor-bound residue waiting for the compositor loop (a stalled loop shows here and
+no longer matters for the guest). The core's side (post -> guest interrupt handled) is `ps5: mw irq.ack.input`.
+
 Regular PS5 builds start the in-process GPU server before creating the VideoOut
 backend or Wayland socket. It uses the GPU-server defaults (128 MiB of host
 memory per context, at most two contexts); the PS5 compositor selects the

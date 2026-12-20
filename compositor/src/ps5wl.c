@@ -68,6 +68,7 @@
 #include "backend/ps5/guest_clock.h"
 #include "backend/ps5/zc_scanout.h"
 #include "backend/ps5/pad_events.h"
+#include "backend/ps5/guest_lane.h"
 #include "backend/ps5/display_pipe.h"
 #if PS5WL_PF
 #include <wlr/types/wlr_shm.h>
@@ -221,6 +222,7 @@ struct tinywl_server {
 	struct ps5wl_session_start_job *session_start_job;
 	long session_start_normal_deadline;
 	struct wl_event_source *guest_log_timer; /* drains the guest's core ring without blocking BOOT's worker */
+	struct wl_event_source *input_route_timer; /* republishes who owns the native input (ps5_input_route) as the session state changes */
 	bool session_quit_pending, session_quit_force;
 	struct wl_listener guest_cursor_virtual_pointer;
 	struct wl_list guest_cursor_devices;
@@ -229,7 +231,6 @@ struct tinywl_server {
 	bool pad_input_booted; /* the guest is up: set by the main-loop completion of async BOOT (PS5) / the synchronous start (host) */
 	struct ps5wl_guest_pointer guest_input;
 	struct ps5wl_cursor_follow cursor_follow;   /* native positions the visible cursor already shows (guest_cursor_follow.h); host fixtures only */
-	struct ps5wl_guest_mouse guest_mouse;       /* PS5: the native mouse as the guest's relative pointer (guest_mouse.h) */
 #endif
 	struct ps5wl_quit_prompt *quit_prompt;
 	const char *core_app_id;    /* xdg app_id of the guest's display surface */
@@ -296,6 +297,8 @@ struct tinywl_keyboard {
 	struct wl_listener key;
 	struct wl_listener destroy;
 };
+
+static void server_publish_input_route(struct tinywl_server *server);
 
 #ifdef PS5WL_GUEST_WINDOW
 static bool is_core_toplevel(const struct tinywl_toplevel *toplevel) {
@@ -432,6 +435,16 @@ static void focus_toplevel(struct tinywl_toplevel *toplevel) {
 				mods = delivered_modifiers(entry);
 		wlr_seat_keyboard_notify_enter(seat, surface, NULL, 0, &mods);
 	}
+	server_publish_input_route(server);
+}
+
+/* Focus the next toplevel: the keyboard's Logo+Tab, and the same chord when the input thread took it from the guest's keyboard
+ * (backend/ps5/guest_lane.h hands it over through ps5_input_hooks.key_action). */
+static void server_cycle_focus(struct tinywl_server *server) {
+	if (wl_list_length(&server->toplevels) < 2)
+		return;
+	struct tinywl_toplevel *next_toplevel = wl_container_of(server->toplevels.prev, next_toplevel, link);
+	focus_toplevel(next_toplevel);
 }
 
 static void keyboard_handle_modifiers(
@@ -575,6 +588,11 @@ static void session_done(void *data, bool clean) {
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 	server->pad_input_booted = false;
+	server_publish_input_route(server);
+	if (server->input_route_timer != NULL) {
+		wl_event_source_remove(server->input_route_timer);
+		server->input_route_timer = NULL;
+	}
 	if (server->guest_log_timer != NULL) {
 		wl_event_source_remove(server->guest_log_timer);
 		server->guest_log_timer = NULL;
@@ -597,7 +615,7 @@ static void guest_cursor_reenter(struct tinywl_server *server);
 static void server_restore_pointer(struct tinywl_server *server);
 static void reset_cursor_mode(struct tinywl_server *server);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-static void guest_mouse_release_all(struct tinywl_server *server);
+static int input_route_tick(void *data);
 #endif
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -626,6 +644,12 @@ static void session_start_finished(void *data, int result) {
 	}
 	if (result == 0 && server->session != NULL)
 		server->pad_input_booted = true;
+	server_publish_input_route(server);
+	if (result == 0 && server->session != NULL && server->input_route_timer == NULL) {
+		server->input_route_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->wl_display), input_route_tick, server);
+		if (server->input_route_timer != NULL)
+			wl_event_source_timer_update(server->input_route_timer, 100);
+	}
 	if (result == 0 && server->session != NULL)
 		ps5wl_session_log_booted();
 	if (result == 0 && server->session != NULL)
@@ -667,11 +691,9 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL,
 		server->session != NULL && ps5wl_session_state(server->session) == PS5WL_SESSION_POWERING_OFF);
 	reset_cursor_mode(server);
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	guest_mouse_release_all(server);
-#endif
 	wlr_seat_pointer_clear_focus(server->seat);
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+	server_publish_input_route(server);
 }
 
 /* Every way out of the prompt (confirm, force, cancel, pad confirm) goes through here, so the pointer always returns to the guest
@@ -679,6 +701,7 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 static void server_hide_quit_prompt(struct tinywl_server *server) {
 	ps5wl_quit_prompt_hide(server->quit_prompt);
 	server_restore_pointer(server);
+	server_publish_input_route(server);
 }
 
 static bool quit_prompt_modal(void *data) {
@@ -699,6 +722,18 @@ static void quit_prompt_request(void *data) {
 		return;
 	}
 	server_show_quit_prompt(server);
+}
+
+/* The guest owns the keyboard and the input thread took a key press the compositor reserves from it (guest_lane.h): the same two
+ * actions keyboard_handle_key performs for a key that arrived through the compositor's own keyboard device. */
+static void ps5_input_key_action(void *data, unsigned chords) {
+	PS5WL_MARK_CALLBACK("input_key_action");
+	struct tinywl_server *server = data;
+
+	if (chords & PS5WL_LANE_CHORD_QUIT)
+		server_show_quit_prompt(server);
+	else if (chords & PS5WL_LANE_CHORD_CYCLE)
+		server_cycle_focus(server);
 }
 #endif
 
@@ -742,45 +777,53 @@ static bool ps5_pad_guest_ready(void *data) {
 	return ps5_pad_guest_running(data) && !quit_prompt_modal(server) && focused_is_core(server);
 }
 
-static int ps5_pad_guest_present(void *data, unsigned slot, bool connected) {
-	PS5WL_MARK_CALLBACK("pad_guest_present");
-	return ps5_pad_guest_running(data) ? ps5wl_session_pad_present(slot, connected) : -ENXIO;
-}
-
-static int ps5_pad_guest_rumble(void *data, struct ps5wl_pad_rumble *rumble) {
-	PS5WL_MARK_CALLBACK("pad_guest_rumble");
-	return ps5_pad_guest_running(data) ? ps5wl_session_pad_rumble(rumble) : -ENXIO;
-}
-
-static int ps5_pad_guest_input(void *data, unsigned kind,
-		const struct ps5wl_pad_event *events, unsigned count) {
-	PS5WL_MARK_CALLBACK("pad_guest_input");
-	if (!ps5_pad_guest_running(data))
-		return -ENXIO;
-	return ps5wl_session_post_input(kind, events, count);
-}
-
-/* The native mouse reaches the guest the way the touchpad does: raw counts / buttons / wheel straight into the core's virtio mouse
- * (LKL_INPUT_MOUSE), no wl_pointer motion toward the guest toplevel and no position of ours that the guest's cursor feedback could
- * disturb.  The visible cursor is the guest's own MOVE_CURSOR (guest_cursor_device_motion_absolute). */
-static void guest_mouse_post(struct tinywl_server *server, const struct ps5wl_pad_event *events, unsigned count) {
+/* The native keyboard, mouse and DualSense reach the guest from the input thread (backend/ps5/guest_lane.h): raw key edges, raw counts /
+ * buttons / wheel into the core's virtio mouse (LKL_INPUT_MOUSE), pad reports and presence, one ctl call per virtio-input frame, without
+ * the compositor loop and without the guest's Wayland connection (the core's single GPU worker).  No wl_pointer motion toward the guest
+ * toplevel and no position of ours that the guest's cursor feedback could disturb; the visible cursor is the guest's own MOVE_CURSOR
+ * (guest_cursor_device_motion_absolute).  These three run on the INPUT thread: they read nothing of the server's. */
+static int ps5_lane_post(unsigned kind, const struct ps5wl_pad_event *events, unsigned count) {
 	static unsigned failures;
-	int rc;
+	const int rc = ps5wl_session_post_input(kind, events, count);
 
-	if (count == 0)
-		return;
-	rc = ps5_pad_guest_input(server, PS5WL_PAD_MOUSE, events, count);
 	if (rc < 0 && failures++ < 8)
-		wlr_log(WLR_ERROR, "guest mouse: post of %u events failed: %d", count, rc);
+		wlr_log(WLR_ERROR, "guest input: post of %u events to kind %u failed: %d", count, kind, rc);
+	return rc;
 }
 
-/* The pointer left the guest (focus moved, quit prompt, session ended): whatever button the guest still has down is released. */
-static void guest_mouse_release_all(struct tinywl_server *server) {
-	struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
-	unsigned n;
+static int ps5_lane_pad_present(unsigned slot, bool connected) {
+	return ps5wl_session_pad_present(slot, connected);
+}
 
-	while (server->guest_mouse.pressed != 0 && (n = ps5wl_guest_mouse_release_one(&server->guest_mouse, ev)) != 0)
-		guest_mouse_post(server, ev, n);
+static int ps5_lane_pad_rumble(struct ps5wl_pad_rumble *rumble) {
+	return ps5wl_session_pad_rumble(rumble);
+}
+
+/* The compositor loop tells the input thread who owns the native input.  Called wherever one of the inputs of that decision changes
+ * (focus, the quit prompt, the session, the toplevel list) and on a timer for the session state, which changes without a callback. */
+static void server_publish_input_route(struct tinywl_server *server) {
+	const struct ps5_input_route route = {
+		.running = ps5_pad_guest_running(server),
+		.pointer = guest_cursor_owned(server),
+		.keyboard = guest_cursor_owned(server),
+		.pad = ps5_pad_guest_ready(server),
+		.toplevels = (unsigned)wl_list_length(&server->toplevels),
+	};
+
+	ps5_input_set_route(&route);
+}
+
+static int input_route_tick(void *data) {
+	struct tinywl_server *server = data;
+
+	server_publish_input_route(server);
+	if (server->input_route_timer != NULL)
+		wl_event_source_timer_update(server->input_route_timer, 100);
+	return 0;
+}
+#else
+static void server_publish_input_route(struct tinywl_server *server) {
+	(void)server;
 }
 #endif
 
@@ -845,6 +888,14 @@ static void keyboard_handle_key(
 			keyboard_deliver_release(keyboard, event->keycode);
 		return;
 	}
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && guest_cursor_owned(server)) {
+		/* The guest's keyboard is the input thread's (guest_lane.h).  A press that was queued for the compositor before the route moved to
+		 * the guest is dropped, and its release with it: delivered to the guest from here, the lane would never see it released. */
+		(void)ps5wl_key_state_route(&keyboard->delivered, event->keycode, true, true);
+		return;
+	}
+#endif
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		for (int i = 0; i < nsyms && !handled; i++) {
 			struct ps5wl_key_event route = {
@@ -863,9 +914,7 @@ static void keyboard_handle_key(
 				break;
 			case PS5WL_KEY_CYCLE_FOCUS: {
 				/* Cycle to the next toplevel */
-				struct tinywl_toplevel *next_toplevel =
-					wl_container_of(server->toplevels.prev, next_toplevel, link);
-				focus_toplevel(next_toplevel);
+				server_cycle_focus(server);
 				handled = true;
 				break;
 			}
@@ -1432,18 +1481,11 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 			(uint64_t)event->time_msec * 1000, dx, dy, event->unaccel_dx, event->unaccel_dy);
 #ifdef PS5WL_GUEST_WINDOW
 	if (guest_cursor_owned(server)) {
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-		struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
-		guest_mouse_post(server, ev, ps5wl_guest_mouse_motion(&server->guest_mouse,
-			event->unaccel_dx, event->unaccel_dy, ev));
-#else
+#if !(defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION)
 		guest_native_pointer_route(server, event->time_msec, false, dx, dy);
 #endif
-		return;
+		return;         /* PS5: the guest's mouse is the input thread's (guest_lane.h); a compositor event from before the route changed is dropped */
 	}
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	guest_mouse_release_all(server);
-#endif
 #endif
 	constrain_delta(server, &dx, &dy);
 	if (dx == 0 && dy == 0 && server->active_constraint != NULL) {
@@ -1487,13 +1529,8 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		wl_container_of(listener, server, cursor_button);
 	struct wlr_pointer_button_event *event = data;
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && defined(PS5WL_GUEST_WINDOW)
-	if (guest_cursor_owned(server)) {
-		struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
-		guest_mouse_post(server, ev, ps5wl_guest_mouse_button(&server->guest_mouse, event->button,
-			event->state == WL_POINTER_BUTTON_STATE_PRESSED, ev));
-		return;
-	}
-	guest_mouse_release_all(server);
+	if (guest_cursor_owned(server))
+		return;         /* the guest's mouse is the input thread's (guest_lane.h); a compositor event from before the route changed is dropped */
 #endif
 	/* Notify the client with pointer focus that a button press has occurred */
 	wlr_seat_pointer_notify_button(server->seat,
@@ -1519,13 +1556,8 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 		wl_container_of(listener, server, cursor_axis);
 	struct wlr_pointer_axis_event *event = data;
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION && defined(PS5WL_GUEST_WINDOW)
-	if (guest_cursor_owned(server)) {
-		struct ps5wl_pad_event ev[PS5WL_GUEST_MOUSE_MAX];
-		guest_mouse_post(server, ev, ps5wl_guest_mouse_axis(&server->guest_mouse,
-			event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL, event->delta, event->delta_discrete, ev));
-		return;
-	}
-	guest_mouse_release_all(server);
+	if (guest_cursor_owned(server))
+		return;         /* ditto */
 #endif
 	/* Notify the client with pointer focus of the axis event. */
 	wlr_seat_pointer_notify_axis(server->seat,
@@ -2261,6 +2293,7 @@ static void toplevel_list_add(struct tinywl_toplevel *toplevel) {
 	if (!toplevel->listed) {
 		wl_list_insert(&toplevel->server->toplevels, &toplevel->link);
 		toplevel->listed = true;
+		server_publish_input_route(toplevel->server);
 	}
 }
 
@@ -2268,6 +2301,7 @@ static void toplevel_list_del(struct tinywl_toplevel *toplevel) {
 	if (toplevel->listed) {
 		wl_list_remove(&toplevel->link);
 		toplevel->listed = false;
+		server_publish_input_route(toplevel->server);
 	}
 }
 
@@ -3103,13 +3137,12 @@ static int compositor_main(int argc, char *argv[]) {
 #endif
 #ifdef PS5WL_PS5
 	{
-		struct ps5_input_hooks hooks = { .quit_request = quit_prompt_request, .modal = quit_prompt_modal, .data = &server };
+		struct ps5_input_hooks hooks = { .quit_request = quit_prompt_request, .modal = quit_prompt_modal,
+			.key_action = ps5_input_key_action, .data = &server };
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
-		hooks.guest_ready = ps5_pad_guest_ready;
-		hooks.guest_running = ps5_pad_guest_running;
-		hooks.guest_pad_present = ps5_pad_guest_present;
-		hooks.guest_pad_rumble = ps5_pad_guest_rumble;
-		hooks.guest_input = ps5_pad_guest_input;
+		hooks.lane_post = ps5_lane_post;
+		hooks.lane_pad_present = ps5_lane_pad_present;
+		hooks.lane_pad_rumble = ps5_lane_pad_rumble;
 #endif
 		ps5_input_set_hooks(&hooks);
 	}
@@ -3591,6 +3624,10 @@ native_virgl_continue:
 	if (server.guest_log_timer != NULL) {
 		wl_event_source_remove(server.guest_log_timer);
 		server.guest_log_timer = NULL;
+	}
+	if (server.input_route_timer != NULL) {
+		wl_event_source_remove(server.input_route_timer);
+		server.input_route_timer = NULL;
 	}
 #endif
 #ifdef PS5WL_PS5

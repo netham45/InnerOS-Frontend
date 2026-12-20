@@ -4,9 +4,14 @@
  *  - a 900 ms blocked sceMouseRead: the loop's own 4 ms timer keeps ticking (>= 150 ticks meanwhile)
  *  - all motion is delivered exactly once after the SDK unblocks: total == sum of the SDK deltas, over a random walk
  *  - a keyboard key held then released yields exactly one press and one release
+ *  - the guest lane: while the guest owns the mouse and the keyboard, their input reaches the guest (hooks.lane_post) from the reader
+ *    thread within a few polls although the compositor loop is stalled for 400 ms, and none of it reaches the compositor; the
+ *    compositor's key chords are handed to the loop, never posted; a route change releases the guest's keys before it returns
+ *  - the input thread asks for real-time priority and keeps what the kernel grants
  *  - shutdown with a stuck SDK call neither hangs nor frees memory under the reader (destroy returns within ~1.5 s). */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -24,6 +29,7 @@
 #include <wlr/types/wlr_pointer.h>
 #include "ps5.h"
 #include "pad_events.h"
+#include "guest_lane.h"
 
 static int test_policy, test_priority, priority_reads, priority_sets;
 static int test_getschedparam(pthread_t self, int *policy, struct sched_param *param) {
@@ -33,9 +39,11 @@ static int test_getschedparam(pthread_t self, int *policy, struct sched_param *p
 	param->sched_priority = test_priority;
 	return 0;
 }
+static int set_refuse_below;                /* > 0: a priority numerically below this is refused (a kernel that will not go real-time) */
 static int test_setschedparam(pthread_t self, int policy, const struct sched_param *param) {
 	(void)self;
 	priority_sets++;
+	if (param->sched_priority < set_refuse_below) return EPERM;
 	test_policy = policy;
 	test_priority = param->sched_priority;
 	return 0;
@@ -65,12 +73,31 @@ static void test_priority_floor(void) {
 	assert(priority_reads == 5 && priority_sets == 1);
 }
 
+static void test_rt_priority(void) {
+	priority_sets = 0; set_refuse_below = 0;
+	test_policy = SCHED_FIFO; test_priority = 700;
+	ps5_rt_thread_priority("test");
+	assert(priority_sets == 1 && test_policy == SCHED_FIFO && test_priority == 680);
+	priority_sets = 0;                                  /* already real-time: left alone */
+	ps5_rt_thread_priority("test");
+	assert(priority_sets == 0 && test_priority == 680);
+	test_priority = 700; set_refuse_below = 695; priority_sets = 0;     /* refuses 680 and 690: keeps the best it grants */
+	ps5_rt_thread_priority("test");
+	assert(priority_sets == 3 && test_priority == 699);
+	test_priority = 700; set_refuse_below = 800; priority_sets = 0;     /* refuses everything: the thread stays where it was */
+	ps5_rt_thread_priority("test");
+	assert(priority_sets == 3 && test_priority == 700);
+	set_refuse_below = 0;
+	puts("rt priority: FIFO 680 first, the best granted step otherwise, untouched when refused or already real-time");
+}
+
 void ps5log(const char *fmt, ...) { (void)fmt; }
 struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (struct ps5_safety_marker){phase, 0}; }
 void ps5_safety_marker_leave(struct ps5_safety_marker previous) { (void)previous; }
 int ps5_safety_thread_stack(unsigned slot) { (void)slot; return 0; }
 uint64_t ps5_guest_clock_from_host_ns(uint64_t ns) { return ns; }
 int ps5_power_activity(void) { return 0; }
+void ps5_profile_input_event(uint32_t event_ms) { (void)event_ms; }
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 77; }
 int sceKernelGetAppInfo(pid_t pid, struct ps5_app_info *info) { (void)pid; info->app_id = 77; return 0; }
 int sceUserServiceInitialize(void *p) { (void)p; return 0; }
@@ -95,7 +122,8 @@ static atomic_int mouse_hang;               /* 1: sceMouseRead never returns (un
 static pthread_mutex_t feed_mu = PTHREAD_MUTEX_INITIALIZER;
 static int feed_dx, feed_dy;                /* queued SDK delta, handed out by the next sceMouseRead */
 static long long sdk_sum_x, sdk_sum_y;
-static atomic_int key_down;                 /* HID usage 4 ('a') held */
+static pthread_mutex_t kb_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint16_t kb_usage[16]; static int kb_count; static uint32_t kb_mods;      /* the HID keys / modifier bits held in the SDK's view */
 
 int sceMouseRead(int h, void *records, int max) {
 	(void)h; (void)max;
@@ -121,11 +149,19 @@ int sceKeyboardReadState(int h, void *s) {
 	unsigned char *st = s;
 	memset(st, 0, 96);
 	st[16] = 1;                              /* a valid sample */
-	int count = atomic_load(&key_down) ? 1 : 0;
-	memcpy(st + 20, &count, 4);
-	uint16_t usage = 4;
-	if (count) memcpy(st + 32, &usage, 2);
+	pthread_mutex_lock(&kb_mu);
+	memcpy(st + 20, &kb_count, 4);
+	memcpy(st + 28, &kb_mods, 4);
+	memcpy(st + 32, kb_usage, sizeof(kb_usage));
+	pthread_mutex_unlock(&kb_mu);
 	return 0;
+}
+static void kb_set(const uint16_t *usages, int n, uint32_t mods) {
+	pthread_mutex_lock(&kb_mu);
+	memset(kb_usage, 0, sizeof(kb_usage));
+	if (n) memcpy(kb_usage, usages, (size_t)n * sizeof(*usages));
+	kb_count = n; kb_mods = mods;
+	pthread_mutex_unlock(&kb_mu);
 }
 static void feed(int dx, int dy) {
 	pthread_mutex_lock(&feed_mu);
@@ -156,13 +192,148 @@ static void run_loop_ms(struct wl_display *display, int ms) {
 	while (now_ms() < end) wl_event_loop_dispatch(loop, 5);
 }
 
+/* ---- the guest lane ---- */
+struct lane_post { unsigned kind, n; struct ps5wl_pad_event ev[8]; long long at_ms; pthread_t thread; };
+static struct lane_post lane_posts[4096]; static unsigned nlane;
+static pthread_mutex_t lane_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t main_thread;
+static unsigned key_actions;
+static int h_lane_post(unsigned kind, const struct ps5wl_pad_event *ev, unsigned n) {
+	pthread_mutex_lock(&lane_mu);
+	assert(nlane < 4096 && n >= 1 && n <= 8);
+	lane_posts[nlane] = (struct lane_post){ .kind = kind, .n = n, .at_ms = now_ms(), .thread = pthread_self() };
+	memcpy(lane_posts[nlane].ev, ev, n * sizeof(*ev));
+	nlane++;
+	pthread_mutex_unlock(&lane_mu);
+	return 0;
+}
+static int h_lane_present(unsigned slot, bool connected) { (void)slot; (void)connected; return 0; }
+static int h_lane_rumble(struct ps5wl_pad_rumble *r) { memset(r, 0, sizeof(*r) * PS5WL_PAD_COUNT); return 0; }
+static void h_key_action(void *d, unsigned chords) {
+	(void)d;
+	assert(pthread_equal(pthread_self(), main_thread));      /* compositor actions run on the compositor loop, never on the input thread */
+	key_actions |= chords;
+}
+/* How many posts (to `kind`) carry the event, and when the first did. */
+static unsigned lane_count(unsigned kind, unsigned type, unsigned code, int value, long long *first_ms) {
+	unsigned n = 0;
+	pthread_mutex_lock(&lane_mu);
+	for (unsigned i = 0; i < nlane; i++) if (lane_posts[i].kind == kind)
+		for (unsigned j = 0; j < lane_posts[i].n; j++)
+			if (lane_posts[i].ev[j].type == type && lane_posts[i].ev[j].code == code && lane_posts[i].ev[j].value == value) {
+				if (!n && first_ms) *first_ms = lane_posts[i].at_ms;
+				n++;
+			}
+	pthread_mutex_unlock(&lane_mu);
+	return n;
+}
+/* Wait for the input thread alone: the compositor loop is NOT dispatched meanwhile. */
+static bool lane_wait(unsigned kind, unsigned type, unsigned code, int value, unsigned want, int timeout_ms) {
+	for (int i = 0; i < timeout_ms; i++) {
+		if (lane_count(kind, type, code, value, NULL) >= want) return true;
+		usleep(1000);
+	}
+	return false;
+}
+static void lane_reset(void) { pthread_mutex_lock(&lane_mu); nlane = 0; pthread_mutex_unlock(&lane_mu); key_actions = 0; }
+static bool lane_all_off_main_thread(void) {
+	bool ok = true;
+	pthread_mutex_lock(&lane_mu);
+	for (unsigned i = 0; i < nlane; i++) ok &= !pthread_equal(lane_posts[i].thread, main_thread);
+	pthread_mutex_unlock(&lane_mu);
+	return ok;
+}
+#define EV_KEY 1
+#define EV_REL 2
+#define KEY_BACKSPACE_HID 42
+#define KEY_TAB_HID 43
+
+static void test_lane(struct wl_display *display) {
+	struct ps5_input_route route = { .running = true, .pointer = true, .keyboard = true, .pad = true, .toplevels = 2 };
+	long long t, t0;
+
+	lane_reset();
+	motions = presses = releases = 0; got_x = got_y = 0;
+	ps5_input_set_route(&route);
+
+	/* The compositor loop is stalled (a render, a flip wait, the GPU server's lock): nothing dispatches for 400 ms.  The guest's mouse and
+	 * keyboard are served by the input thread alone, within a few 4 ms polls. */
+	t0 = now_ms();
+	feed(7, -3);
+	assert(lane_wait(PS5WL_PAD_MOUSE, EV_REL, 0, 7, 1, 200) && lane_count(PS5WL_PAD_MOUSE, EV_REL, 1, -3, &t) == 1);
+	assert(lane_count(PS5WL_PAD_MOUSE, EV_REL, 0, 7, &t) == 1 && t - t0 < 100);
+	const long long mouse_ms = t - t0;
+	t0 = now_ms();
+	kb_set((const uint16_t[]){ 4 }, 1, 0);                       /* 'a' down */
+	assert(lane_wait(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 1, 1, 200));
+	lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 1, &t);
+	assert(t - t0 < 100);
+	const long long key_ms = t - t0;
+	kb_set(NULL, 0, 0);                                          /* 'a' up */
+	assert(lane_wait(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 0, 1, 200));
+	usleep(400000);                                              /* the loop is still stalled */
+	assert(lane_all_off_main_thread());
+	/* ... and the compositor saw none of it */
+	run_loop_ms(display, 60);
+	assert(motions == 0 && presses == 0 && releases == 0 && got_x == 0 && got_y == 0);
+	printf("guest lane: mouse in %lld ms, key in %lld ms with the compositor loop stalled 400 ms; the compositor saw nothing of it\n", mouse_ms, key_ms);
+
+	/* The compositor's chords are taken from the guest and handed to the loop: Ctrl+Alt+Backspace (the Quit prompt) */
+	lane_reset();
+	kb_set((const uint16_t[]){ KEY_BACKSPACE_HID }, 1, 0x1 | 0x4);          /* LCtrl | LAlt */
+	assert(lane_wait(PS5WL_PAD_KEYBOARD, EV_KEY, 56, 1, 1, 200));          /* the modifiers are the guest's like any key */
+	usleep(60000);
+	run_loop_ms(display, 60);
+	assert(key_actions == PS5WL_LANE_CHORD_QUIT);
+	assert(lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 14, 1, NULL) == 0);      /* Backspace itself never reaches the guest */
+	kb_set(NULL, 0, 0);
+	assert(lane_wait(PS5WL_PAD_KEYBOARD, EV_KEY, 56, 0, 1, 200));
+	usleep(60000);
+	assert(lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 14, 0, NULL) == 0);      /* ... nor its release */
+	/* Logo+Tab cycles the compositor's toplevels (two of them) */
+	lane_reset();
+	kb_set((const uint16_t[]){ KEY_TAB_HID }, 1, 0x8);                      /* LGui */
+	usleep(80000);
+	run_loop_ms(display, 60);
+	assert(key_actions == PS5WL_LANE_CHORD_CYCLE && lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 15, 1, NULL) == 0);
+	kb_set(NULL, 0, 0);
+	usleep(80000);
+	puts("guest lane: Ctrl+Alt+Backspace and Logo+Tab are handed to the compositor loop, the keys themselves never to the guest");
+
+	/* A route change releases what the guest holds before ps5_input_set_route returns (no event of the old owner can follow it) */
+	lane_reset();
+	kb_set((const uint16_t[]){ 4 }, 1, 0);
+	assert(lane_wait(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 1, 1, 200));
+	route.keyboard = false;
+	ps5_input_set_route(&route);
+	assert(lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 0, NULL) == 1);
+	usleep(40000);
+	assert(lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 1, NULL) == 1);      /* no second press: the key is held, the guest is gone */
+	kb_set(NULL, 0, 0);
+	run_loop_ms(display, 60);
+	/* the pointer goes back to the compositor loop too */
+	route.pointer = false;
+	ps5_input_set_route(&route);
+	got_x = got_y = 0; motions = 0;
+	feed(3, 4);
+	run_loop_ms(display, 100);
+	assert(got_x == 3 && got_y == 4 && motions == 1);
+	puts("guest lane: leaving the guest releases its keys at once; the mouse returns to the compositor loop");
+
+	route = (struct ps5_input_route){0};
+	ps5_input_set_route(&route);
+}
+
 int main(void) {
+	main_thread = pthread_self();
 	test_priority_floor();
+	test_rt_priority();
 	struct wl_display *display = wl_display_create();
 	struct wlr_backend backend; memset(&backend, 0, sizeof(backend));
 	wl_signal_init(&backend.events.new_input); wl_signal_init(&backend.events.destroy);
 	wl_signal_add(&backend.events.new_input, &l_new_input);
-	static const struct ps5_input_hooks hooks = {0};
+	static const struct ps5_input_hooks hooks = { .key_action = h_key_action, .lane_post = h_lane_post,
+		.lane_pad_present = h_lane_present, .lane_pad_rumble = h_lane_rumble };
 	ps5_input_set_hooks(&hooks);
 	struct ps5_input *input = ps5_input_create(&backend, display);
 	assert(input);
@@ -207,12 +378,15 @@ int main(void) {
 	printf("600 concurrent SDK samples: motion total (%lld,%lld) == SDK sum\n", sdk_sum_x, sdk_sum_y);
 
 	/* 3. a held key: one press, one release */
-	atomic_store(&key_down, 1);
+	kb_set((const uint16_t[]){ 4 }, 1, 0);
 	run_loop_ms(display, 100);
-	atomic_store(&key_down, 0);
+	kb_set(NULL, 0, 0);
 	run_loop_ms(display, 100);
 	assert(presses == 1 && releases == 1);
 	puts("keyboard: one press, one release");
+
+	/* 3b. the guest lane, in thread mode */
+	test_lane(display);
 
 	/* 4. shutdown with the SDK stuck: destroy returns, bounded */
 	atomic_store(&mouse_hang, 1);

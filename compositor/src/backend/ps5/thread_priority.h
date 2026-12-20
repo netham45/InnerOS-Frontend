@@ -32,4 +32,38 @@ static inline void ps5_ui_thread_priority(const char *role) {
  else ps5log("ui sched %s: after set RR/%d policy=%d priority=%d", role, floor, policy, param.sched_priority);
 }
 
+/* The real-time level of the input thread: the core's own (core/target/ps5/ps5_pri.c LKL_PRI_REALTIME, user ruling 18 Dec: real-time is
+ * 680), better than the 700 every other compositor / gpud / Sony thread runs at, worse than the 68 of Sony's kernel threads, and better
+ * than every guest thread (711+).  A FIFO thread at 700 is never preempted by an equal one (no time slice) and queues behind it for a CPU
+ * of the compositor's small cpuset ({0,1,2,4,6}); at 680 the input thread takes a CPU from any of them the moment the SDK has a sample.
+ * It runs for tens of microseconds per 4 ms poll and sleeps between, so it cannot starve the threads it outranks.  The steps are tried in
+ * order and the first the kernel accepts stays: a refusal leaves the thread where it was (the outcome is logged either way). */
+#define PS5_INPUT_PRIORITY_REALTIME 680
+static inline void ps5_rt_thread_priority(const char *role) {
+ static const int steps[] = { PS5_INPUT_PRIORITY_REALTIME, 690, 699 };
+ pthread_t self = pthread_self();
+ struct sched_param param;
+ int policy;
+ int rc = pthread_getschedparam(self, &policy, &param);
+ if (rc) {
+  ps5log("rt sched %s: read failed rc=%d", role, rc);
+  return;
+ }
+ ps5log("rt sched %s: policy=%d priority=%d", role, policy, param.sched_priority);
+ const int before = param.sched_priority;
+ for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+  if (before <= steps[i]) return;              /* already at least this good */
+  param.sched_priority = steps[i];
+  rc = pthread_setschedparam(self, SCHED_FIFO, &param);
+  if (rc) {
+   ps5log("rt sched %s: set FIFO/%d failed rc=%d", role, steps[i], rc);
+   continue;
+  }
+  rc = pthread_getschedparam(self, &policy, &param);
+  if (rc) ps5log("rt sched %s: read after set failed rc=%d", role, rc);
+  else ps5log("rt sched %s: after set FIFO/%d policy=%d priority=%d", role, steps[i], policy, param.sched_priority);
+  return;
+ }
+}
+
 #endif

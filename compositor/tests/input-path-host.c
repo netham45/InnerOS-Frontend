@@ -4,7 +4,7 @@
  * Asserts what the compositor and the guest receive:
  *  - mouse: exact summed deltas, wheel/tilt, button edges, 64-record batches,
  *    invalid records, background/foreground gating;
- *  - DualSense touchpad: guest batches (hooks.guest_input) equal the mapping
+ *  - DualSense touchpad: guest batches (hooks.lane_post, from the guest lane) equal the mapping
  *    of the SDK touch data, fallback pointer when no guest owns the pad, modal
  *    prompt and quit chord, disconnect releases everything.
  * The guest pointer arithmetic itself is tested in guest-pointer-route.c. */
@@ -33,6 +33,7 @@ struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (st
 void ps5_safety_marker_leave(struct ps5_safety_marker previous) { (void)previous; }
 uint64_t ps5_guest_clock_from_host_ns(uint64_t ns) { return ns; }
 int ps5_power_activity(void) { return 0; }
+void ps5_profile_input_event(uint32_t event_ms) { (void)event_ms; }
 
 static int big_app = 77;                      /* == own app id: foreground */
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return big_app; }
@@ -131,24 +132,26 @@ int scePadReadState(int h, struct ps5_pad_data *pad) {
 /* guest hooks */
 struct got_batch { unsigned kind, count; struct ps5wl_pad_event ev[8]; };
 static struct got_batch got[4096]; static unsigned ngot;
-static bool guest_ready_flag, modal_flag; static unsigned quit_requests;
-static bool guest_running, published[PS5WL_PAD_COUNT];
+static bool modal_flag; static unsigned quit_requests;
+static bool published[PS5WL_PAD_COUNT];
 static unsigned attaches[PS5WL_PAD_COUNT], detaches[PS5WL_PAD_COUNT];
 static struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT];
-static bool h_guest_running(void *d) { (void)d; return guest_running; }
-static int h_guest_present(void *d, unsigned slot, bool connected) {
-	(void)d;
+/* The compositor loop's published route (the pointer and the keyboard stay the compositor's in this test): the guest runs (hot-plug
+ * reaches it) and owns the pads or not. */
+static void set_guest(bool running, bool pad_owned) {
+	const struct ps5_input_route route = { .running = running, .pad = pad_owned, .toplevels = 1 };
+	ps5_input_set_route(&route);
+}
+static int h_guest_present(unsigned slot, bool connected) {
 	assert(slot < PS5WL_PAD_COUNT && published[slot] != connected);
 	published[slot] = connected;
 	if (connected) attaches[slot]++; else { detaches[slot]++; rumble[slot] = (struct ps5wl_pad_rumble){0}; }
 	return 0;
 }
-static int h_guest_rumble(void *d, struct ps5wl_pad_rumble *out) { (void)d; memcpy(out, rumble, sizeof(rumble)); return 0; }
-static bool h_guest_ready(void *d) { (void)d; return guest_ready_flag; }
+static int h_guest_rumble(struct ps5wl_pad_rumble *out) { memcpy(out, rumble, sizeof(rumble)); return 0; }
 static bool h_modal(void *d) { (void)d; return modal_flag; }
 static void h_quit(void *d) { (void)d; quit_requests++; }
-static int h_guest_input(void *d, unsigned kind, const struct ps5wl_pad_event *e, unsigned count) {
-	(void)d;
+static int h_guest_input(unsigned kind, const struct ps5wl_pad_event *e, unsigned count) {
 	if (kind != PS5WL_PAD_TOUCHPAD) {
 		unsigned slot = kind == PS5WL_PAD_GAMEPAD ? 0 : kind - PS5WL_PAD_GAMEPAD_2 + 1;
 		assert(slot < PS5WL_PAD_COUNT && published[slot]);
@@ -157,6 +160,7 @@ static int h_guest_input(void *d, unsigned kind, const struct ps5wl_pad_event *e
 	got[ngot].kind = kind; got[ngot].count = count; memcpy(got[ngot].ev, e, count * sizeof(*e)); ngot++;
 	return 0;
 }
+
 
 /* pointer capture */
 struct pev { char what; double a, b; uint32_t code; int state; };
@@ -347,10 +351,10 @@ int main(void) {
 	test_input_user(&backend);
 	test_input_revalidate(&backend);
 	wl_signal_add(&backend.events.new_input, &l_new_input);
-	static const struct ps5_input_hooks hooks = {.quit_request = h_quit, .guest_ready = h_guest_ready,
-		.guest_running = h_guest_running, .guest_pad_present = h_guest_present,
-		.guest_pad_rumble = h_guest_rumble, .guest_input = h_guest_input, .modal = h_modal};
+	static const struct ps5_input_hooks hooks = {.quit_request = h_quit, .modal = h_modal, .lane_post = h_guest_input,
+		.lane_pad_present = h_guest_present, .lane_pad_rumble = h_guest_rumble};
 	ps5_input_set_hooks(&hooks);
+	const unsigned keyboard_opens0 = keyboard_opens, mouse_opens0 = mouse_opens;
 	input = ps5_input_create(&backend, display);
 	assert(input);
 	ps5_input_start(input);
@@ -363,7 +367,7 @@ int main(void) {
 	mouse_rec(s, 1, 0, 3, -2, 0, 0); mouse_rec(s, 2, 0, 5, 7, 0, 0); mouse_rec(s, 3, 0, -1, 1, 0, 0);
 	add_step();
 	run_script();
-	assert(keyboard_opens == 5 && mouse_opens == 4 && keyboard_user == 1 && mouse_user == 1);
+	assert(keyboard_opens == keyboard_opens0 + 1 && mouse_opens == mouse_opens0 + 1 && keyboard_user == 1 && mouse_user == 1);
 	assert(motion_events(0, &sx, &sy) == 1 && sx == 7 && sy == 6);
 	puts("mouse: 3 records of one poll -> ONE motion event with the exact sum (7,6)");
 
@@ -462,9 +466,9 @@ int main(void) {
 	big_app = 77;
 	done = true;
 
-	/* 6. touchpad as guest device: SDK touch samples -> hooks.guest_input batches equal ps5wl_pad_events. */
+	/* 6. touchpad as guest device: SDK touch samples -> hooks.lane_post batches equal ps5wl_pad_events. */
 	big_app = 77;
-	guest_running = guest_ready_flag = true; modal_flag = false;
+	set_guest(true, true); modal_flag = false;
 	reset_script();
 	struct ps5_pad_data pad; memset(&pad, 0, sizeof(pad));
 	pad.connected = 1; pad.lx = pad.ly = pad.rx = pad.ry = 128;
@@ -507,7 +511,7 @@ int main(void) {
 	printf("touchpad: %u guest batches == the pad_events mapping of the SDK touch data; 5000,3000 clamps to 1919,1079; no host pointer motion\n", ngot);
 
 	/* 7. no guest owns the pad (compositor-only mode): the touch surface is a relative pointer x1.5, click = left. */
-	guest_ready_flag = false;
+	set_guest(true, false);
 	reset_script();
 	pad.touch.fingers = 1; pad.touch.touch[0] = (struct ps5_pad_touch){100, 100, 7};
 	st = add_step(); st->pad_present = true; st->pad = pad;
@@ -558,7 +562,7 @@ int main(void) {
 
 	/* 9. Four logged-in users, four independent input streams, one touchpad.
 	 * Player 1 takes the foreground user even though the SDK listed user 2 first. */
-	guest_ready_flag = true;
+	set_guest(true, true);
 	reset_script();
 	for (unsigned frame = 0; frame < 12; ++frame) {
 		st = add_step();
@@ -611,7 +615,7 @@ int main(void) {
 	assert(!pad_open[2] && pad_open[9] && lights[9] == 1 && attaches[1] == 3 && detaches[1] == 2);
 	assert(!memcmp(&pad_color[2], &pad_color[9], sizeof(pad_color[0])));
 	assert(attaches[0] == 1 && attaches[2] == 1 && attaches[3] == 1);
-	guest_ready_flag = false;
+	set_guest(true, false);
 	reset_script();
 	for (unsigned i = 0; i < 3; i++) *add_step() = attached;
 	run_script();

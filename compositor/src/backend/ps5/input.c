@@ -8,6 +8,9 @@
 #include "guest_clock.h"
 #include "pad_events.h"
 #include "keyboard_state.h"
+#include "guest_lane.h"
+#include "input_latency.h"
+#include "../../keyroute.h"
 #include "ps5log.h"
 #if PS5WL_PF
 #include "pf.h"
@@ -30,8 +33,10 @@
 #include <unistd.h>
 /* The Sony HID calls (sceMouseRead, sceKeyboardReadState, scePadReadState, sceUserService/SystemService queries) can block
  * for seconds: on R19 one did, for >3 s, inside the main loop, and presentation stalled with it.  With PS5WL_INPUT_THREAD=1
- * (the console build) a reader thread owns every SDK call and publishes snapshots; the compositor loop only ever consumes
- * them.  PS5WL_INPUT_THREAD=0 samples inside the poll timer (the lock-step host test of the mapping logic). */
+ * (the console build) a reader thread, at real-time priority, owns every SDK call; the compositor loop only ever consumes what the
+ * thread leaves for it.  What the guest owns (guest_lane.h: keyboard, mouse, pads while its window is focused) the thread posts to the
+ * core itself, straight after the SDK sample: it never passes the compositor loop, which renders, flips and drains gpud, nor the
+ * core's GPU worker.  PS5WL_INPUT_THREAD=0 samples inside the poll timer (the lock-step host test of the mapping logic). */
 #ifndef PS5WL_INPUT_THREAD
 #define PS5WL_INPUT_THREAD 1
 #endif
@@ -40,7 +45,7 @@
 #endif
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/interfaces/wlr_pointer.h>
-/* What one SDK sampling pass observed (reader side), and what the loop consumes (see PS5WL_INPUT_THREAD). */
+/* What one SDK sampling pass observed (reader side). */
 struct pad_snap {
  uint32_t epoch;                  /* odd = connected; changes across swaps even if snapshots collapse */
  struct ps5_pad_data state;
@@ -50,18 +55,11 @@ struct sdk_pad {
  uint32_t epoch;
  struct ps5_pad_vibration vibration;
 };
-struct guest_pad {
- uint32_t epoch;                  /* zero if not published in this guest */
- struct ps5wl_pad_state state;
- bool streaming;
- int error;
-};
 struct pad_feedback {
  uint32_t epoch;
  struct ps5_pad_vibration vibration;
 };
-struct input_snap {
- bool valid;                     /* at least one sampling pass is folded in */
+struct raw_sample {
  bool foreground;
  bool kb_read, kb_valid;         /* keyboard read attempted / returned a trustworthy sample */
  const char *kb_source;
@@ -70,6 +68,27 @@ struct input_snap {
  bool mouse_have;                /* the mouse was read (even with no records) */
  int dx, dy, wheel, tilt;
  uint32_t mouse_next; bool mouse_next_set;
+ struct pad_snap pad[PS5WL_PAD_COUNT];
+};
+/* A key or button edge the guest does not own, for the compositor loop, in the order the SDK showed it. */
+#define EDGE_KEY 0
+#define EDGE_BUTTON 1
+struct input_edge { uint16_t code; uint8_t kind, down; };   /* code: evdev key / mouse button bit (0 left, 1 right, 2 middle) */
+#define EDGE_MAX 256
+#define EDGE_PRESS_MAX 192       /* a press that finds the queue this full is dropped, so the release of every press already queued fits */
+/* What the compositor loop applies: the residue of the polls since it last looked (see PS5WL_INPUT_THREAD).  Pointer motion adds up, the
+ * edges queue in order, the newest pad sample wins. */
+struct input_snap {
+ bool valid;
+ bool foreground;
+ bool activity;                  /* input the guest lane took (the loop only ticks the power timer for it) */
+ bool edges_lost;                /* the queue overflowed while the loop was away: it releases whatever it holds down */
+ unsigned chords;                /* PS5WL_LANE_CHORD_*: compositor key chords the guest lane took from the keyboard */
+ uint64_t sampled_ns;            /* host clock when the oldest poll in here was sampled (the loop's apply delay) */
+ bool mouse_have;
+ int dx, dy, wheel, tilt;
+ unsigned nedges;
+ struct input_edge edges[EDGE_MAX];
  struct pad_snap pad[PS5WL_PAD_COUNT];
 };
 struct ps5_input {
@@ -85,21 +104,32 @@ struct ps5_input {
  bool sdk_foreground;   /* the sampler's view (reader-owned) */
  bool startup_user_valid;
  bool user_unresolved_logged;
- bool keys[256];
+ /* compositor-loop-owned: what it has delivered to its own clients */
+ bool key_down[PS5WL_KEY_LIMIT];
  uint32_t mouse_buttons, pad_buttons;
- struct guest_pad guest_pad[PS5WL_PAD_COUNT];
- bool guest_was_running;
- struct pad_feedback feedback[PS5WL_PAD_COUNT]; /* loop writes; reader copies under mu */
- uint64_t rumble_after;
+ struct ps5wl_lane_route route;  /* the loop's copy of the route it published (ps5_input_set_route) */
  uint32_t primary_epoch;
  struct ps5_pad_data previous_pad;
- unsigned polls;       /* reader-owned: foreground / open cadence */
+ /* sampler-owned (the reader thread; the poll timer without PS5WL_INPUT_THREAD) */
+ bool held[256];                 /* HID usages down at the last poll */
+ uint32_t mouse_sdk;             /* the SDK's mouse buttons at the last poll */
+ struct pad_feedback feedback[PS5WL_PAD_COUNT];
+ struct pad_snap published_pad[PS5WL_PAD_COUNT];   /* what the loop last got, to tell a poll with nothing new */
+ bool published_any, published_foreground;
+ unsigned polls;       /* foreground / open cadence */
+ uint64_t stats_due_ns;
+ uint64_t activity_pub_ns;     /* when the loop last got the power-timer tick for input the guest lane took */
+ /* the guest lane (guest_lane.h) and the one lock around it: the reader polls under it, the loop takes it only to publish a route */
+ struct ps5wl_lane lane;
+ pthread_mutex_t lane_mu;
  /* ps5_input_revalidate (any thread) bumps request; the reader folds it in at the top of its next poll. */
  _Atomic unsigned revalidate_request;
  _Atomic bool revalidate_hard;
  unsigned revalidate_seen;      /* reader-owned */
  unsigned keyboard_errors, mouse_errors; /* reader-owned: consecutive failed reads */
  bool devices_dirty;            /* reader-owned: a handle was closed, reopen at the next discovery poll */
+ struct ps5_input_lat lat[PS5_INPUT_STAGES];
+ atomic_ullong posts_window, applied_window;
 #if PS5WL_INPUT_THREAD
  pthread_t thread;
  pthread_mutex_t mu;
@@ -113,7 +143,8 @@ struct ps5_input {
 #endif
 };
 /* Compositor hooks (set once, before the backend starts): the exit chord asks the compositor to Quit instead of terminating it,
- * and while a compositor prompt is open the pad answers it (Cross = Enter, Circle = Escape) and moves nothing else. */
+ * while a compositor prompt is open the pad answers it (Cross = Enter, Circle = Escape) and moves nothing else, and the lane_*
+ * calls are how the input thread reaches the guest (they run on that thread and touch no compositor state). */
 static struct ps5_input_hooks hooks;
 void ps5_input_set_hooks(const struct ps5_input_hooks *h) { hooks = *h; }
 static const struct wlr_keyboard_impl keyboard_impl = { .name = "ps5" };
@@ -321,118 +352,161 @@ static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
   ? feedback->vibration : (struct ps5_pad_vibration){0});
 }
 
-static bool post_pad(struct ps5_input *in, unsigned slot, const struct ps5wl_pad_sample *sample) {
- struct guest_pad *p = &in->guest_pad[slot];
- struct ps5wl_pad_batches batches;
- struct ps5wl_pad_state saved = p->state;
- ps5wl_pad_events(&p->state, sample, &batches);
- for (unsigned i = 0; i < batches.count; ++i) {
-  const struct ps5wl_pad_batch *b = &batches.batch[i];
-  unsigned kind = b->kind == PS5WL_PAD_GAMEPAD ? ps5wl_pad_gamepad_kind(slot) : b->kind;
-  int rc = hooks.guest_input(hooks.data, kind, b->event, b->count);
-  if (rc < 0) {
-   p->state = saved; /* Retry the complete edge on the next poll. */
-   if (rc != p->error) ps5log("input guest pad player=%u kind=%u error=%d", slot + 1, kind, rc);
-   p->error = rc;
-   return false;
-  }
- }
- if (batches.count) ps5_profile_input_event((uint32_t)(host_now_ns() / 1000000ull));
- p->error = 0;
- return true;
+/* ---- the guest lane's sink: the compositor's thread-safe ctl calls (ps5_input_hooks.lane_*), timed ---- */
+static int lane_post(void *data, unsigned kind, const struct ps5wl_pad_event *events, unsigned count) {
+ struct ps5_input *in = data;
+ if (!hooks.lane_post) return -ENXIO;
+ const uint64_t t0 = host_now_ns();
+ const int rc = hooks.lane_post(kind, events, count);
+ ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_POST], host_now_ns() - t0);
+ atomic_fetch_add_explicit(&in->posts_window, 1, memory_order_relaxed);
+ if (rc >= 0) ps5_profile_input_event((uint32_t)(t0 / 1000000ull));
+ return rc;
+}
+static int lane_pad_present(void *data, unsigned slot, bool connected) {
+ (void)data;
+ return hooks.lane_pad_present ? hooks.lane_pad_present(slot, connected) : -ENXIO;
+}
+static int lane_pad_rumble(void *data, struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT]) {
+ (void)data;
+ return hooks.lane_pad_rumble ? hooks.lane_pad_rumble(rumble) : -ENXIO;
+}
+static void lane_pad_error(void *data, const char *what, unsigned slot, unsigned kind, int rc) {
+ (void)data;
+ if (!strcmp(what, "post")) ps5log("input guest pad player=%u kind=%u error=%d", slot + 1, kind, rc);
+ else ps5log("input guest pad player=%u presence=%u error=%d", slot + 1, kind, rc);
 }
 
-static bool release_pad(struct ps5_input *in, unsigned slot) {
- struct guest_pad *p = &in->guest_pad[slot];
- if (!p->streaming) return true;
- const struct ps5wl_pad_sample released = { .lx = 128, .ly = 128, .rx = 128, .ry = 128 };
- if (!post_pad(in, slot, &released)) return false;
- p->state = (struct ps5wl_pad_state){0};
- p->streaming = false;
- return true;
+static void queue_edge(struct input_snap *res, uint8_t kind, uint16_t code, bool down) {
+ if (res->nedges >= EDGE_MAX || (down && res->nedges >= EDGE_PRESS_MAX)) { res->edges_lost = true; return; }
+ res->edges[res->nedges++] = (struct input_edge){ code, kind, down };
 }
-
-static bool set_guest_pad(unsigned slot, bool connected, struct guest_pad *p) {
- int rc = hooks.guest_pad_present(hooks.data, slot, connected);
- if (rc < 0 && rc != p->error)
-  ps5log("input guest pad player=%u presence=%u error=%d", slot + 1, connected, rc);
- p->error = rc;
- return rc == 0;
+/* The modifiers the compositor's key table (keyroute.h) knows, from the HID modifier usages 224..231 (LCtrl LShift LAlt LGui RCtrl RShift RAlt RGui). */
+static uint32_t kr_mods(const bool next[256]) {
+ return ((next[224] || next[228]) ? KR_MOD_CTRL : 0) | ((next[226] || next[230]) ? KR_MOD_ALT : 0) |
+  ((next[227] || next[231]) ? KR_MOD_LOGO : 0);
 }
-
-static void apply_gamepad(struct ps5_input *in, unsigned slot, const struct pad_snap *snap, bool guest) {
- struct guest_pad *p = &in->guest_pad[slot];
- if (p->epoch && p->epoch != snap->epoch) {
-  if (!release_pad(in, slot) || !set_guest_pad(slot, false, p)) return;
-  p->epoch = 0;
- }
+struct hid_ctx {
+ struct ps5_input *in;
+ struct input_snap *res;
+ uint32_t mods;      /* KR_MOD_* once this poll's modifier changes are applied */
+ uint32_t hid_mods;
+ int count;
+ const char *source;
+};
+/* One keyboard edge (ps5wl_hid_reconcile): the guest lane takes it while the guest owns the keyboard, else it is the compositor loop's. */
+static void hid_edge(void *data, unsigned usage, uint16_t code, bool down, bool send) {
+ struct hid_ctx *ctx = data;
+#if PS5WL_LOG_VERBOSE
+ ps5log("input HID usage=%u evdev=%u state=%u mods=%#x count=%d source=%s",
+  usage, code, down, ctx->hid_mods, ctx->count, ctx->source);
+#else
+ (void)usage;
+#endif
+ if (!send) return;
+ if (ps5wl_lane_key(&ctx->in->lane, code, down, ctx->mods, &ctx->res->chords)) ctx->res->activity = true;
+ else queue_edge(ctx->res, EDGE_KEY, code, down);
+}
+static void button_edge(struct ps5_input *in, struct input_snap *res, unsigned bit, bool down) {
+ if (ps5wl_lane_button(&in->lane, bit, down)) res->activity = true;
+ else queue_edge(res, EDGE_BUTTON, (uint16_t)bit, down);
+}
+static void build_pad_in(const struct pad_snap *snap, unsigned slot, struct ps5wl_lane_pad_in *out) {
+ memset(out, 0, sizeof(*out));
+ out->epoch = snap->epoch;
  if (!(snap->epoch & 1)) return;
- if (!p->epoch) {
-  if (!set_guest_pad(slot, true, p)) return;
-  p->epoch = snap->epoch;
- }
- if (!guest) {
-  release_pad(in, slot);
-  return;
- }
  const struct ps5_pad_data *pad = &snap->state;
- struct ps5wl_pad_sample sample = {
+ out->sample = (struct ps5wl_pad_sample){
   .buttons = slot ? pad->buttons & ~PS5WL_PAD_TOUCH_PRESS : pad->buttons,
   .lx = pad->lx, .ly = pad->ly, .rx = pad->rx, .ry = pad->ry, .l2 = pad->l2, .r2 = pad->r2,
  };
  /* Only player 1 owns the compositor pointer and the single guest touchpad. */
  if (slot == 0) {
-  sample.fingers = pad->touch.fingers;
+  out->sample.fingers = pad->touch.fingers;
   for (unsigned i = 0; i < 2; ++i) {
-   sample.touch[i].x = pad->touch.touch[i].x;
-   sample.touch[i].y = pad->touch.touch[i].y;
-   sample.touch[i].id = pad->touch.touch[i].finger;
+   out->sample.touch[i].x = pad->touch.touch[i].x;
+   out->sample.touch[i].y = pad->touch.touch[i].y;
+   out->sample.touch[i].id = pad->touch.touch[i].finger;
   }
  }
- p->streaming = true;
- post_pad(in, slot, &sample);
 }
 
-static void update_rumble(struct ps5_input *in, bool enabled) {
- struct pad_feedback next[PS5WL_PAD_COUNT] = {0};
- bool any = false;
- if (enabled && hooks.guest_pad_rumble)
-  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) any |= in->guest_pad[i].epoch != 0;
- if (any) {
-  const uint64_t now = host_now_ns();
-  if (now < in->rumble_after) return;
-  in->rumble_after = now + 16000000ull;
-  struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT];
-  if (!hooks.guest_pad_rumble(hooks.data, rumble))
-   for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) {
-    next[i].epoch = in->guest_pad[i].epoch;
-    next[i].vibration = (struct ps5_pad_vibration){ rumble[i].strong >> 8, rumble[i].weak >> 8 };
+/* Sampler side, after every SDK sample: the guest's share is posted to the core now (under the lane lock, on this thread), what is the
+ * compositor's is left in *res for the loop.  Keys and buttons are diffed here so each edge goes to exactly one owner, in order. */
+static void process_sample(struct ps5_input *in, const struct raw_sample *raw, struct input_snap *res) {
+ memset(res, 0, sizeof(*res));
+ res->valid = true;
+ res->foreground = raw->foreground;
+ res->sampled_ns = host_now_ns();
+ pthread_mutex_lock(&in->lane_mu);
+ ps5wl_lane_retry(&in->lane);
+ /* Failed reads, disconnection, or foreground loss have no trustworthy held state: everything is released (once). */
+ bool next[256] = {0};
+ if (raw->kb_valid) memcpy(next, raw->kb_next, sizeof(next));
+ struct hid_ctx hid = { .in = in, .res = res, .mods = kr_mods(next), .hid_mods = raw->kb_mods, .count = raw->kb_count,
+  .source = raw->kb_source };
+ /* Preserve observed raw HID usages; invalid-sample releases are labeled
+  * separately so they cannot be mistaken for physical HID release evidence.
+  * PrintScreen remains usage 70 / KEY_SYSRQ. */
+ ps5wl_hid_reconcile(in->held, next, hid_to_evdev, hid_edge, &hid);
+ if (!raw->foreground) {
+  for (unsigned bit = 0; bit < 3; ++bit)
+   if (in->mouse_sdk & (1u << bit)) button_edge(in, res, bit, false);
+  in->mouse_sdk = 0;
+ } else if (raw->mouse_have) {
+  const uint32_t next_buttons = raw->mouse_next_set ? raw->mouse_next : in->mouse_sdk;
+  if (raw->dx || raw->dy || raw->wheel || raw->tilt) {
+   if (ps5wl_lane_pointer(&in->lane, raw->dx, raw->dy, raw->wheel, raw->tilt)) res->activity = true;
+   else {
+    res->mouse_have = true;
+    res->dx = raw->dx; res->dy = raw->dy; res->wheel = raw->wheel; res->tilt = raw->tilt;
    }
- } else {
-  if (!in->rumble_after) return;
-  in->rumble_after = 0;
+  }
+  for (unsigned bit = 0; bit < 3; ++bit)
+   if ((in->mouse_sdk ^ next_buttons) & (1u << bit)) button_edge(in, res, bit, next_buttons & (1u << bit));
+  in->mouse_sdk = next_buttons;
  }
-#if PS5WL_INPUT_THREAD
- pthread_mutex_lock(&in->mu);
-#endif
- memcpy(in->feedback, next, sizeof(next));
-#if PS5WL_INPUT_THREAD
- pthread_mutex_unlock(&in->mu);
-#endif
+ struct ps5wl_lane_pad_in pads[PS5WL_PAD_COUNT];
+ for (unsigned slot = 0; slot < PS5WL_PAD_COUNT; ++slot) build_pad_in(&raw->pad[slot], slot, &pads[slot]);
+ ps5wl_lane_pads(&in->lane, raw->foreground, pads);
+ struct ps5wl_lane_rumble rumble[PS5WL_PAD_COUNT];
+ if (ps5wl_lane_rumble(&in->lane, res->sampled_ns, rumble))
+  for (unsigned slot = 0; slot < PS5WL_PAD_COUNT; ++slot) {
+   in->feedback[slot].epoch = rumble[slot].epoch;
+   in->feedback[slot].vibration = (struct ps5_pad_vibration){ rumble[slot].large, rumble[slot].small };
+  }
+ pthread_mutex_unlock(&in->lane_mu);
+ if (raw->foreground) memcpy(res->pad, raw->pad, sizeof(res->pad));
 }
-struct hid_log {
- struct ps5_input *in;
- uint32_t mods;
- int count;
- const char *source;
-};
-static void hid_edge(void *data, unsigned usage, uint16_t code, bool down, bool send) {
- struct hid_log *log = data;
-#if PS5WL_LOG_VERBOSE
- ps5log("input HID usage=%u evdev=%u state=%u mods=%#x count=%d source=%s",
-  usage, code, down, log->mods, log->count, log->source);
-#endif
- if (send) key(&log->in->keyboard, code, down);
+/* The parts of a pad sample the compositor loop uses (buttons for the prompt and the quit chord, the touch surface for the pointer). */
+static bool pad_view_same(const struct pad_snap *a, const struct pad_snap *b) {
+ if (a->epoch != b->epoch || a->state.connected != b->state.connected || a->state.buttons != b->state.buttons ||
+     a->state.touch.fingers != b->state.touch.fingers) return false;
+ for (unsigned i = 0; i < 2; ++i) {
+  const struct ps5_pad_touch *x = &a->state.touch.touch[i], *y = &b->state.touch.touch[i];
+  if (x->x != y->x || x->y != y->y || x->finger != y->finger) return false;
+ }
+ return true;
+}
+/* A poll with nothing for the compositor loop does not wake it: the loop is spared 250 wakes a second it has no work in.  Input the guest lane
+ * took only has to tick the console's power timer, at most every INPUT_ACTIVITY_NS. */
+#define INPUT_ACTIVITY_NS 250000000ull
+static bool res_interesting(struct ps5_input *in, struct input_snap *res) {
+ if (!in->published_any || res->foreground != in->published_foreground) return true;
+ if (res->mouse_have || res->nedges || res->chords || res->edges_lost) return true;
+ if (res->activity) {
+  if (res->sampled_ns - in->activity_pub_ns >= INPUT_ACTIVITY_NS) { in->activity_pub_ns = res->sampled_ns; return true; }
+  res->activity = false;
+ }
+ if (res->foreground)
+  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i)
+   if (!pad_view_same(&res->pad[i], &in->published_pad[i])) return true;
+ return false;
+}
+static void note_published(struct ps5_input *in, const struct input_snap *res) {
+ in->published_any = true;
+ in->published_foreground = res->foreground;
+ if (res->foreground) memcpy(in->published_pad, res->pad, sizeof(in->published_pad));
 }
 /* A handle that fails this many consecutive reads (about a second at the 250 Hz poll) is dead, not merely idle:
  * close it and let discovery reopen it. */
@@ -466,10 +540,8 @@ static void revalidate_devices(struct ps5_input *in, bool hard) {
 }
 
 /* SDK side: may block for seconds; touches no wlroots object and no compositor hook. */
-static void sample_devices(struct ps5_input *in, struct input_snap *snap,
- const struct pad_feedback feedback[PS5WL_PAD_COUNT]) {
+static void sample_devices(struct ps5_input *in, struct raw_sample *snap) {
  memset(snap, 0, sizeof(*snap));
- snap->valid = true;
  {
   const unsigned request = atomic_load(&in->revalidate_request);
   if (request != in->revalidate_seen) {
@@ -572,7 +644,7 @@ static void sample_devices(struct ps5_input *in, struct input_snap *snap,
   }
  }
  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) {
-  sample_pad(&in->sdk_pad[i], i, &snap->pad[i], &feedback[i]);
+  sample_pad(&in->sdk_pad[i], i, &snap->pad[i], &in->feedback[i]);
 #if PS5WL_INPUT_CORRELATION && PS5WL_LOG_VERBOSE
   if (snap->pad[i].epoch & 1)
    ps5log("input-corr pad player=%u poll_ns=%llu sdk_ts=%llu fingers=%u", i + 1,
@@ -580,53 +652,95 @@ static void sample_devices(struct ps5_input *in, struct input_snap *snap,
 #endif
  }
 }
+#define INPUT_POLL_NS 4000000ull          /* the 250 Hz poll */
+#define INPUT_STALL_NS 100000000ull       /* a poll this far behind (a blocked SDK call) re-anchors the cadence instead of catching up in a burst */
+#define INPUT_STATS_NS 10000000000ull
+/* One line per 10 s window that carried input (or saw a slow stage): the stage a lagging input sits in is the one whose p99 / max grew.
+ * us p50/p99/max per stage, see input_latency.h; the core's side of the same event is `ps5: mw irq.ack.input`. */
+static void stats_tick(struct ps5_input *in, uint64_t now_ns) {
+ if (!in->stats_due_ns) { in->stats_due_ns = now_ns + INPUT_STATS_NS; return; }
+ if (now_ns < in->stats_due_ns) return;
+ in->stats_due_ns = now_ns + INPUT_STATS_NS;
+ struct ps5_input_lat_summary s[PS5_INPUT_STAGES];
+ for (unsigned i = 0; i < PS5_INPUT_STAGES; ++i) s[i] = ps5_input_lat_take(&in->lat[i]);
+ const unsigned long long posts = atomic_exchange_explicit(&in->posts_window, 0, memory_order_relaxed);
+ const unsigned long long applied = atomic_exchange_explicit(&in->applied_window, 0, memory_order_relaxed);
+ if (!posts && !applied && s[PS5_INPUT_STAGE_WAKE].max_us < 20000 && s[PS5_INPUT_STAGE_SDK].max_us < 20000) return;
+#define LAT(i) (unsigned long long)s[i].p50_us, (unsigned long long)s[i].p99_us, (unsigned long long)s[i].max_us
+ ps5log("input latency 10s: polls=%llu guest_posts=%llu loop_applies=%llu us(p50/p99/max) wake=%llu/%llu/%llu sdk=%llu/%llu/%llu "
+  "lane=%llu/%llu/%llu post=%llu/%llu/%llu loop=%llu/%llu/%llu",
+  (unsigned long long)s[PS5_INPUT_STAGE_SDK].count, posts, applied, LAT(PS5_INPUT_STAGE_WAKE), LAT(PS5_INPUT_STAGE_SDK),
+  LAT(PS5_INPUT_STAGE_LANE), LAT(PS5_INPUT_STAGE_POST), LAT(PS5_INPUT_STAGE_MAIN));
+#undef LAT
+}
 #if PS5WL_INPUT_THREAD
-/* Fold one sampling pass into what the loop has not consumed yet: mouse motion adds up, the newest button state, keyboard
- * state and pad sample win. */
+/* Fold one poll's compositor-bound residue into what the loop has not consumed yet: pointer motion adds up, the key and button edges queue in
+ * order (a press that does not fit is dropped, a release is not: EDGE_PRESS_MAX), the newest pad sample wins. */
 static void snap_merge(struct input_snap *acc, const struct input_snap *n) {
+ if (!acc->valid) acc->sampled_ns = n->sampled_ns;
  acc->valid = true;
  acc->foreground = n->foreground;
- acc->kb_read = n->kb_read; acc->kb_valid = n->kb_valid; acc->kb_source = n->kb_source;
- acc->kb_count = n->kb_count; acc->kb_mods = n->kb_mods;
- memcpy(acc->kb_next, n->kb_next, sizeof(acc->kb_next));
+ acc->activity |= n->activity;
+ acc->chords |= n->chords;
+ acc->edges_lost |= n->edges_lost;
  if (n->mouse_have) {
   acc->mouse_have = true;
   acc->dx += n->dx; acc->dy += n->dy; acc->wheel += n->wheel; acc->tilt += n->tilt;
-  if (n->mouse_next_set) { acc->mouse_next = n->mouse_next; acc->mouse_next_set = true; }
+ }
+ for (unsigned i = 0; i < n->nedges; ++i) {
+  const struct input_edge *e = &n->edges[i];
+  if (acc->nedges >= EDGE_MAX || (e->down && acc->nedges >= EDGE_PRESS_MAX)) { acc->edges_lost = true; continue; }
+  acc->edges[acc->nedges++] = *e;
  }
  if (n->foreground) memcpy(acc->pad, n->pad, sizeof(acc->pad));
+}
+static void publish(struct ps5_input *in, const struct input_snap *res) {
+ pthread_mutex_lock(&in->mu);
+ int wake_error = 0;
+ if (!in->shared.valid) {
+  const char ready = 1;
+  ssize_t n;
+  do n = write(in->ready[1], &ready, sizeof(ready)); while (n < 0 && errno == EINTR);
+  if (n < 0) wake_error = errno;
+ }
+ snap_merge(&in->shared, res);
+ pthread_mutex_unlock(&in->mu);
+ if (wake_error) ps5log("input reader wake failed errno=%d", wake_error);
 }
 static void *reader_main(void *arg) {
  struct ps5_input *in = arg;
  ps5_safety_thread_stack(4);
 #ifdef __FreeBSD__
- ps5_ui_thread_priority("input");
+ ps5_rt_thread_priority("input");
 #endif
+ uint64_t due = host_now_ns();
  for (;;) {
 #if PS5WL_PF
   ps5pf_thread_cpu_tick("comp-input");
 #endif
-  struct input_snap snap;
-  struct pad_feedback feedback[PS5WL_PAD_COUNT];
   pthread_mutex_lock(&in->mu);
-  bool stop = in->stop;
-  memcpy(feedback, in->feedback, sizeof(feedback));
+  const bool stop = in->stop;
   pthread_mutex_unlock(&in->mu);
   if (stop) break;
-  sample_devices(in, &snap, feedback); /* SDK calls can block; hold no loop mutex */
-  pthread_mutex_lock(&in->mu);
-  int wake_error = 0;
-  if (!in->shared.valid) {
-   const char ready = 1;
-   ssize_t n;
-   do n = write(in->ready[1], &ready, sizeof(ready)); while (n < 0 && errno == EINTR);
-   if (n < 0) wake_error = errno;
+  struct raw_sample raw;
+  struct input_snap res;
+  const uint64_t t0 = host_now_ns();
+  if (t0 > due) ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_WAKE], t0 - due);
+  sample_devices(in, &raw); /* SDK calls can block; hold no lock */
+  const uint64_t t1 = host_now_ns();
+  ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_SDK], t1 - t0);
+  process_sample(in, &raw, &res);
+  const uint64_t t2 = host_now_ns();
+  ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_LANE], t2 - t1);
+  if (res_interesting(in, &res)) { note_published(in, &res); publish(in, &res); }
+  stats_tick(in, t2);
+  due += INPUT_POLL_NS;
+  if (t2 > due + INPUT_STALL_NS) due = t2 + INPUT_POLL_NS;
+  if (t2 < due) {
+   const uint64_t ns = due - t2;
+   const struct timespec pause = { .tv_sec = (time_t)(ns / 1000000000ull), .tv_nsec = (long)(ns % 1000000000ull) };
+   nanosleep(&pause, NULL);
   }
-  snap_merge(&in->shared, &snap);
-  pthread_mutex_unlock(&in->mu);
-  if (wake_error) ps5log("input reader wake failed errno=%d", wake_error);
-  const struct timespec pause = { .tv_nsec = 4000000 };
-  nanosleep(&pause, NULL);
  }
  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) sdk_pad_close(&in->sdk_pad[i]);
  pthread_mutex_lock(&in->mu);
@@ -636,48 +750,61 @@ static void *reader_main(void *arg) {
  return NULL;
 }
 #endif
-/* Compositor loop side: the original per-poll processing, fed by one snapshot. */
+/* Whatever the compositor loop holds down on behalf of its own clients is released: the queue overflowed while the loop was away. */
+static void release_stuck(struct ps5_input *in) {
+ for (unsigned code = 0; code < PS5WL_KEY_LIMIT; ++code)
+  if (in->key_down[code]) { in->key_down[code] = false; key(&in->keyboard, code, false); }
+ buttons(&in->mouse, in->mouse_buttons, 0); in->mouse_buttons = 0;
+}
+/* Compositor loop side: what the guest does not own (guest_lane.h), applied to the compositor's own pointer, keyboard and pad devices. */
 static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) {
 #if PS5WL_PROFILE
  const struct gpud_profile_stamp profile_start = gpud_profile_now();
 #endif
- in->foreground = snap->foreground;
- const bool running = hooks.guest_running && hooks.guest_running(hooks.data);
- if (!running && in->guest_was_running) memset(in->guest_pad, 0, sizeof(in->guest_pad));
- in->guest_was_running = running;
- bool next[256] = {0};
- struct hid_log hid = { .in = in, .source = snap->kb_source, .count = snap->kb_count, .mods = snap->kb_mods };
- if (snap->kb_valid) memcpy(next, snap->kb_next, sizeof(next));
- /* Preserve observed raw HID usages; invalid-sample releases are labeled
-  * separately so they cannot be mistaken for physical HID release evidence.
-  * PrintScreen remains usage 70 / KEY_SYSRQ. */
- ps5wl_hid_reconcile(in->keys, next, hid_to_evdev, hid_edge, &hid);
- if (!in->foreground) {
-  buttons(&in->mouse, in->mouse_buttons, 0); in->mouse_buttons = 0;
-  buttons(&in->pad_pointer, in->pad_buttons, 0); in->pad_buttons = 0;
-  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) release_pad(in, i);
-  update_rumble(in, false);
-  memset(&in->previous_pad, 0, sizeof(in->previous_pad));
-  goto done;
+ if (snap->sampled_ns) {
+  const uint64_t now = host_now_ns();
+  if (now > snap->sampled_ns) ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_MAIN], now - snap->sampled_ns);
  }
+ atomic_fetch_add_explicit(&in->applied_window, 1, memory_order_relaxed);
+ in->foreground = snap->foreground;
+#if PS5WL_POWER
+ if (snap->activity) ps5_power_activity();
+#endif
+ if (snap->edges_lost) release_stuck(in);
+ for (unsigned i = 0; i < snap->nedges; ++i) {
+  const struct input_edge *e = &snap->edges[i];
+  if (e->kind != EDGE_KEY) continue;
+  if (e->code < PS5WL_KEY_LIMIT) in->key_down[e->code] = e->down;
+  key(&in->keyboard, e->code, e->down);
+ }
+ if (snap->chords && hooks.key_action) hooks.key_action(hooks.data, snap->chords);
+ bool mouse_frame = false;
  if (snap->mouse_have) {
   const int dx = snap->dx, dy = snap->dy, wheel = snap->wheel, tilt = snap->tilt;
-  const uint32_t next_buttons = snap->mouse_next_set ? snap->mouse_next : in->mouse_buttons;
-  const bool changed = dx || dy || wheel || tilt || next_buttons != in->mouse_buttons;
   motion(&in->mouse, dx, dy); axis(&in->mouse, -wheel * 15, false, true);
   axis(&in->mouse, tilt * 15, true, true);
-  buttons(&in->mouse, in->mouse_buttons, next_buttons); in->mouse_buttons = next_buttons;
 #if PS5WL_LOG_VERBOSE
   if (dx || dy || wheel || tilt) ps5log("input mouse dx=%d dy=%d wheel=%d tilt=%d", dx, dy, wheel, tilt);
 #endif
-  if (changed)
-   wl_signal_emit_mutable(&in->mouse.events.frame, &in->mouse);
+  mouse_frame = dx || dy || wheel || tilt;
+ }
+ for (unsigned i = 0; i < snap->nedges; ++i) {
+  const struct input_edge *e = &snap->edges[i];
+  if (e->kind != EDGE_BUTTON) continue;
+  const uint32_t bit = 1u << e->code;
+  const uint32_t next = e->down ? in->mouse_buttons | bit : in->mouse_buttons & ~bit;
+  buttons(&in->mouse, in->mouse_buttons, next); in->mouse_buttons = next;
+  mouse_frame = true;
+ }
+ if (mouse_frame) wl_signal_emit_mutable(&in->mouse.events.frame, &in->mouse);
+ if (!in->foreground) {
+  buttons(&in->mouse, in->mouse_buttons, 0); in->mouse_buttons = 0;
+  buttons(&in->pad_pointer, in->pad_buttons, 0); in->pad_buttons = 0;
+  memset(&in->previous_pad, 0, sizeof(in->previous_pad));
+  goto done;
  }
  const bool modal = hooks.modal && hooks.modal(hooks.data);
- const bool guest = running && !modal && hooks.guest_ready && hooks.guest_ready(hooks.data);
- if (running)
-  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) apply_gamepad(in, i, &snap->pad[i], guest);
- update_rumble(in, guest);
+ const bool guest = in->route.pad && !modal;
 
  struct ps5_pad_data pad = {0};
  if (snap->pad[0].epoch & 1) pad = snap->pad[0].state;
@@ -758,16 +885,42 @@ static int input_ready(int fd, uint32_t mask, void *data) {
 static int poll_input(void *data) {
  PS5_SAFETY_MARK_CALLBACK("ps5_input_poll");
  struct ps5_input *in = data;
- struct input_snap snap;
- sample_devices(in, &snap, in->feedback);
- if (snap.valid) apply_snapshot(in, &snap);
+ struct raw_sample raw;
+ struct input_snap res;
+ sample_devices(in, &raw);
+ process_sample(in, &raw, &res);
+ if (res_interesting(in, &res)) { note_published(in, &res); apply_snapshot(in, &res); }
+ stats_tick(in, host_now_ns());
  wl_event_source_timer_update(in->source, 4);
  return 0;
 }
 #endif
+/* The one input instance (the backend creates it once); the compositor publishes its route without holding a pointer to it. */
+static struct ps5_input *active_input;
+static struct ps5wl_lane_route pending_route;      /* published before the instance existed */
+static struct ps5wl_lane_route to_lane_route(const struct ps5_input_route *r) {
+ return (struct ps5wl_lane_route){ .running = r->running, .pointer = r->pointer, .keyboard = r->keyboard, .pad = r->pad,
+  .toplevels = r->toplevels };
+}
+void ps5_input_set_route(const struct ps5_input_route *route) {
+ struct ps5_input *in = active_input;
+ const struct ps5wl_lane_route next = to_lane_route(route);
+ if (!in) { pending_route = next; return; }
+ pthread_mutex_lock(&in->lane_mu);
+ ps5wl_lane_set_route(&in->lane, &next);
+ in->route = in->lane.route;
+ pthread_mutex_unlock(&in->lane_mu);
+}
 struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_display *display) {
  struct ps5_input *in = calloc(1, sizeof(*in)); if (!in) return NULL;
  in->backend = backend; in->display = display;
+ pthread_mutex_init(&in->lane_mu, NULL);
+ const struct ps5wl_lane_sink sink = { .post = lane_post, .pad_present = lane_pad_present, .pad_rumble = lane_pad_rumble,
+  .pad_error = lane_pad_error, .data = in };
+ ps5wl_lane_init(&in->lane, &sink);
+ ps5wl_lane_set_route(&in->lane, &pending_route);
+ in->route = in->lane.route;
+ active_input = in;
  in->keyboard_fd = in->mouse_fd = -1; in->user = 0xff;
  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i)
   in->sdk_pad[i].user = in->sdk_pad[i].fd = -1;
@@ -823,13 +976,14 @@ void ps5_input_start(struct ps5_input *in) {
  ps5log("input enumerated keyboard mouse DualSense-keyboard DualSense-pointer sample=250Hz");
 #if PS5WL_INPUT_THREAD
  if (pthread_create(&in->thread, NULL, reader_main, in)) ps5log("input reader thread failed: SDK input unavailable");
- else { in->thread_started = true; pthread_detach(in->thread); ps5log("input reader thread started (SDK HID calls off the main loop)"); }
+ else { in->thread_started = true; pthread_detach(in->thread); ps5log("input reader thread started (SDK HID calls and the guest's keyboard, mouse and pads off the main loop)"); }
 #else
  wl_event_source_timer_update(in->source, 4);
 #endif
 }
 void ps5_input_destroy(struct ps5_input *in) {
  if (!in) return;
+ if (active_input == in) active_input = NULL;
  if (in->source) wl_event_source_remove(in->source);
 #if PS5WL_INPUT_THREAD
  if (in->thread_started) {
@@ -850,6 +1004,7 @@ void ps5_input_destroy(struct ps5_input *in) {
 #else
  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) sdk_pad_close(&in->sdk_pad[i]);
 #endif
+ pthread_mutex_destroy(&in->lane_mu);
  if (in->keyboard_fd >= 0) sceKeyboardClose(in->keyboard_fd);
  if (in->mouse_fd >= 0) sceMouseClose(in->mouse_fd);
  wlr_keyboard_finish(&in->keyboard); wlr_keyboard_finish(&in->pad_keyboard);
