@@ -77,12 +77,28 @@ def main():
                     retire(a, lc.submit_timeline_point(a, [3 | (8 << 8) | (1 << 16), f]))   # DESTROY_OBJECT surface
                     retire(a, clear_on(a, g))
                     got = ''.join(decodes(dlog))
+                    # a burst: far more detached resources than the table of the first version held (64); once their surface objects are destroyed the connection must be out of the lock
+                    many = list(range(9700, 9700 + 100))
+                    for t in many:
+                        lc.allocate_framebuffer(a, t)
+                        lc.send(b, lc.ATTACH_GLOBAL, [t])
+                        if lc.receive(b, lc.ATTACH_GLOBAL, 1) != (0,):
+                            sys.exit('could not share a burst framebuffer')
+                        retire(a, clear_on(a, t))
+                    for t in many:
+                        lc.send(a, 3, [t])
+                    lc.send(a, 10)
+                    lc.receive(a, 10, 0)
+                    retire(a, clear_on(a, g))
+                    retire(a, lc.submit_timeline_point(a, [w for t in many for w in (3 | (8 << 8) | (1 << 16), t)]))
+                    retire(a, clear_on(a, g))
+                    burst = ''.join(decodes(dlog))[len(got):]
             finally:
                 server.terminate()
                 server.wait(timeout=20)
         want = 'oouuo'
-        print('decodes of connection A (o outside the lock, u under it):', got, 'expected', want)
-        if got != want:
+        print('decodes of connection A (o outside the lock, u under it):', got, 'expected', want, '; the burst of 100 detached resources, then the last stream (must be o):', burst[-4:])
+        if got != want or not burst.endswith('o') or 'u' not in burst:
             print('FAIL')
             sys.exit(1)
         print('VTEST_RETAINED_BINDINGS_RESULT PASS')
