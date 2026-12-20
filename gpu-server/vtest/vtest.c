@@ -581,8 +581,8 @@ struct client {
     struct virgl_ref *virgl_shared_refs;
     /* Detached resources of this connection that may still be referenced by renderer state (virgl_drop_ref could not model them): the connection's streams stay under the lock until
      * every one of them has resolved (virgl_retained_prune).  A full table keeps the connection under the lock for good. */
-    struct { uint32_t id; uint64_t serial; unsigned cls; } virgl_retained[64];
-    unsigned virgl_retained_n;
+    struct virgl_retained_node *virgl_retained;
+    unsigned virgl_retained_n, virgl_retained_tick;
     bool virgl_retained_overflow;
     struct virgl_resource_waiter *virgl_submit_waiters;
     uint64_t virgl_proof_fence;        /* protected by virgl_lock; distinct from guest sync points */
@@ -3515,17 +3515,39 @@ static struct gpud_virgl_resource *virgl_shared_blocker(struct client *c)
 
 /* Called with virgl_lock.  A detached resource that no renderer state references any more (its pipe resource has the registry's reference only) is resolved: the flags that kept streams
  * under the lock go away with it.  This is what the sticky per-connection flag was: it never cleared, so one scanout image dropped while bound kept every later stream of the
- * compositor's connection under the lock. */
+ * compositor's connection under the lock.  A connection that drops resources in bursts (a game's guest-memory-backed textures: thousands in a minute on the console) keeps them all
+ * in the list; a long list is pruned every 16th claim, so a claim does not pay thousands of lookups. */
+struct virgl_retained_node {
+    struct virgl_retained_node *next;
+    uint32_t id;
+    uint64_t serial;
+    unsigned cls;
+};
+#define VIRGL_RETAINED_MAX 4096
 static void virgl_retained_prune(struct client *c)
 {
-    for (unsigned i = 0; i < c->virgl_retained_n;) {
-        struct gpud_virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(c->virgl_retained[i].id));
-        const bool same = res && res->serial == c->virgl_retained[i].serial;
-        if (same && res->retained_bindings && virgl_renderer_resource_may_have_bindings(res->id)) { i++; continue; }
+    if (c->virgl_retained_n > 256 && (c->virgl_retained_tick++ & 15)) return;
+    for (struct virgl_retained_node **pp = &c->virgl_retained; *pp;) {
+        struct virgl_retained_node *n = *pp;
+        struct gpud_virgl_resource *res = util_hash_table_get(virgl_resources, virgl_key(n->id));
+        const bool same = res && res->serial == n->serial;
+        if (same && res->retained_bindings && virgl_renderer_resource_may_have_bindings(res->id)) { pp = &n->next; continue; }
         if (same) res->retained_bindings = false;
-        c->virgl_retained[i] = c->virgl_retained[--c->virgl_retained_n];
+        *pp = n->next;
+        free(n);
+        c->virgl_retained_n--;
         atomic_fetch_add_explicit(&virgl_retain_resolved, 1, memory_order_relaxed);
     }
+}
+
+static void virgl_retained_clear(struct client *c)
+{
+    while (c->virgl_retained) {
+        struct virgl_retained_node *n = c->virgl_retained;
+        c->virgl_retained = n->next;
+        free(n);
+    }
+    c->virgl_retained_n = 0;
 }
 
 static bool virgl_claim_shared(struct client *c, bool decode)
@@ -3534,7 +3556,7 @@ static bool virgl_claim_shared(struct client *c, bool decode)
     unsigned why = c->virgl_retained_n || c->virgl_retained_overflow ? 1u << VIRGL_NW_CLIENT : 0;
     if (decode) {
         virgl_widen_list_n = c->virgl_retained_n;
-        virgl_widen_list_cls = c->virgl_retained_n ? c->virgl_retained[0].cls : 0;
+        virgl_widen_list_cls = c->virgl_retained_n ? c->virgl_retained->cls : 0;
         virgl_widen_list_full = c->virgl_retained_overflow;
     }
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
@@ -3813,6 +3835,7 @@ static void virgl_destroy_guest_context(struct client *c)
     virgl_unlock_armed = true;
     virgl_renderer_context_destroy(c->virgl_ctx);
     while (c->virgl_shared_refs) virgl_drop_binding_ref(c->virgl_shared_refs);
+    virgl_retained_clear(c);
     /* the context is gone: no thread may bind its handle again */
     if (virgl_prebound_gl == c->virgl_gl) virgl_prebound_gl = NULL;
     c->virgl_gl = NULL;
@@ -4449,10 +4472,13 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
                 const unsigned cls = (resource->external_alias && !resource->venus_import) ? 0 : resource->blob_size ? 1 :
                                      (resource->backing_attached || resource->backing_busy) ? 2 : 3;
                 atomic_fetch_add_explicit(&virgl_retain_marks[cls], 1, memory_order_relaxed);
-                if (c->virgl_retained_n < 64) {
-                    c->virgl_retained[c->virgl_retained_n].id = resource->id;
-                    c->virgl_retained[c->virgl_retained_n].serial = resource->serial;
-                    c->virgl_retained[c->virgl_retained_n].cls = cls;
+                struct virgl_retained_node *node = c->virgl_retained_n < VIRGL_RETAINED_MAX ? malloc(sizeof(*node)) : NULL;
+                if (node) {
+                    node->id = resource->id;
+                    node->serial = resource->serial;
+                    node->cls = cls;
+                    node->next = c->virgl_retained;
+                    c->virgl_retained = node;
                     c->virgl_retained_n++;
                 } else {
                     c->virgl_retained_overflow = true;
