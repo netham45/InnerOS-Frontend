@@ -3168,13 +3168,24 @@ static _Thread_local uint64_t virgl_hold_long_ns;       /* a hold of at least VI
 static atomic_uint virgl_hold_long_count;
 static atomic_uint_fast64_t virgl_hold_long_max_ns;
 static atomic_uint virgl_decodes_outside, virgl_decodes_inside;   /* streams decoded without / under the lock (virgl_submit_cmd_unlocked_compile: a claim the lock must keep is virgl_claim_shared's !widen) */
+/* Why a stream was not widen (a stream can have several reasons): the connection's own retained bindings, a non-Venus external alias (a scanout image), a blob, a resource with retained
+ * bindings, one retiring, a backing with bindings.  Counted per stream that was not widen and logged with the long holds: they say which class keeps the lock. */
+enum { VIRGL_NW_CLIENT, VIRGL_NW_ALIAS, VIRGL_NW_BLOB, VIRGL_NW_RETAINED, VIRGL_NW_RETIRING, VIRGL_NW_BACKING, VIRGL_NW_COUNT };
+static atomic_uint virgl_nonwide_why[VIRGL_NW_COUNT];
+static _Thread_local unsigned virgl_widen_why;
+static _Thread_local const char *virgl_hold_stage;    /* what the thread was doing when the long hold ended (the slow-request stage) */
 #if PS5WL_GPUD_PHASE_HIST
 /* Ends the hold segment's accounting (before the unlock); virgl_hold_report logs a long one after it: nothing is written while the lock is held. */
 static inline void virgl_hold_close(void)
 {
     const uint64_t ns = ph_now_ns() - ph_lock_acquired_ns;
     ph_record(&ph_lock_hold, ns);
-    if (ns >= VIRGL_HOLD_LONG_NS) virgl_hold_long_ns = ns;
+    if (ns >= VIRGL_HOLD_LONG_NS) {
+        virgl_hold_long_ns = ns;
+#if PS5WL_GPUD_SLOW_REQUEST
+        virgl_hold_stage = slow_current && slow_current->active ? slow_stage_name[slow_current->stage] : "no request";
+#endif
+    }
 }
 #else
 static inline void virgl_hold_close(void) {}
@@ -3189,9 +3200,13 @@ static void virgl_hold_report(void)
     while (ns > max && !atomic_compare_exchange_weak_explicit(&virgl_hold_long_max_ns, &max, ns, memory_order_relaxed, memory_order_relaxed)) {}
     /* the 1st, 2nd, 4th, 8th ... hold of 5 ms or more, and every one of 250 ms or more */
     if ((n & (n - 1)) == 0 || ns >= 250000000ull)
-        ps5log("gpud lock-hold: %llu us by %s (holds over 5 ms: %u, longest %llu us; streams decoded outside the lock %u, under it %u)", (unsigned long long)(ns / 1000),
-               virgl_owner_req ? virgl_owner_req->name : "a non-request thread", n, (unsigned long long)(atomic_load_explicit(&virgl_hold_long_max_ns, memory_order_relaxed) / 1000),
-               atomic_load_explicit(&virgl_decodes_outside, memory_order_relaxed), atomic_load_explicit(&virgl_decodes_inside, memory_order_relaxed));
+        ps5log("gpud lock-hold: %llu us by %s in %s (holds over 5 ms: %u, longest %llu us; streams decoded outside the lock %u, under it %u; not outside because: connection %u, alias %u, blob %u, retained %u, retiring %u, backing %u)",
+               (unsigned long long)(ns / 1000), virgl_owner_req ? virgl_owner_req->name : "a non-request thread", virgl_hold_stage ? virgl_hold_stage : "?", n,
+               (unsigned long long)(atomic_load_explicit(&virgl_hold_long_max_ns, memory_order_relaxed) / 1000),
+               atomic_load_explicit(&virgl_decodes_outside, memory_order_relaxed), atomic_load_explicit(&virgl_decodes_inside, memory_order_relaxed),
+               atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_CLIENT], memory_order_relaxed), atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_ALIAS], memory_order_relaxed),
+               atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_BLOB], memory_order_relaxed), atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_RETAINED], memory_order_relaxed),
+               atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_RETIRING], memory_order_relaxed), atomic_load_explicit(&virgl_nonwide_why[VIRGL_NW_BACKING], memory_order_relaxed));
 }
 static void virgl_prebind(struct client *c)
 {
@@ -3482,16 +3497,19 @@ static struct gpud_virgl_resource *virgl_shared_blocker(struct client *c)
 
 static bool virgl_claim_shared(struct client *c, bool decode)
 {
-    bool widen = !c->virgl_retained_bindings;
+    unsigned why = c->virgl_retained_bindings ? 1u << VIRGL_NW_CLIENT : 0;
     for (struct virgl_ref *ref = c->virgl_shared_refs; ref; ref = ref->shared_next) {
         struct gpud_virgl_resource *res = ref->resource;
         *virgl_access_owner(res) = c;
         ref->may_have_bindings |= decode;
-        widen &= (!res->external_alias || res->venus_import) && !res->blob_size &&
-                 !res->retained_bindings && !res->retiring &&
-                 (!ref->binding_owner || !res->backing_attached);
+        if (res->external_alias && !res->venus_import) why |= 1u << VIRGL_NW_ALIAS;
+        if (res->blob_size) why |= 1u << VIRGL_NW_BLOB;
+        if (res->retained_bindings) why |= 1u << VIRGL_NW_RETAINED;
+        if (res->retiring) why |= 1u << VIRGL_NW_RETIRING;
+        if (ref->binding_owner && res->backing_attached) why |= 1u << VIRGL_NW_BACKING;
     }
-    return widen;
+    if (decode) virgl_widen_why = why;
+    return why == 0;
 }
 
 static void virgl_release_shared(struct client *c)
@@ -3670,6 +3688,9 @@ static int virgl_submit_cmd_unlocked_compile(struct client *c, void *buffer, int
      * the owner flag), every other table the decoder reads is vrend's own and locked there (vrend 0183), and this thread's GL context is current (virgl_prebind).  Anything the claim
      * cannot name (a retained binding, a blob, an alias, a retiring resource, a backing with bindings) still decodes under the lock, as before. */
     const bool outside = widen;
+    if (!widen)
+        for (unsigned k = 0; k < VIRGL_NW_COUNT; k++)
+            if (virgl_widen_why & (1u << k)) atomic_fetch_add_explicit(&virgl_nonwide_why[k], 1, memory_order_relaxed);
     atomic_fetch_add_explicit(outside ? &virgl_decodes_outside : &virgl_decodes_inside, 1, memory_order_relaxed);
     if (outside) {
         virgl_lock_lend();
@@ -7118,8 +7139,10 @@ static bool command(struct client *c, uint32_t cmd, uint32_t *p, uint32_t n)
             virgl_renderer_gl_context prepared = virgl_renderer_prepare_guest_gl(c->name);
             virgl_begin_guest();      /* nothing to bind: the new context binds itself in publish */
             uint32_t id = virgl_next_ctx < 0x80000000u ? virgl_next_ctx++ : 0;
+            virgl_unlock_armed = true;       /* the new context's first bind lends the lock (vrend 0185); the context is private until published */
             int rc = virgl_renderer_publish_guest_gl(id, p[0], strlen(c->name),
                                                      c->name, prepared);
+            virgl_unlock_armed = false;
             if (rc) {
                 virgl_end();
                 util_hash_table_destroy(c->virgl_owned);

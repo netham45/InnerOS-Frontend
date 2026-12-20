@@ -55,6 +55,7 @@ def parse():
     ap.add_argument('--big-side', type=int, default=1024)
     ap.add_argument('--no-submit-under-lock', action='store_true', help='fail when a thread holding the renderer lock made a vkQueueSubmit after the clients were drawing (an unbind or bind under the lock flushes Zink)')
     ap.add_argument('--no-host-bind-under-lock', action='store_true', help='fail when a thread bound a host-section GL context (ctx0 or its own helper) while holding the renderer lock, after the clients were drawing')
+    ap.add_argument('--no-new-context-bind-under-lock', action='store_true', help="fail when a connection's first bind of its new GL context, or the bind of a context it destroys, was made under the renderer lock (vrend 0185)")
     ap.add_argument('--layer-verbose', action='store_true')
     ap.add_argument('--seconds', type=float, default=6)
     ap.add_argument('--pause-ms', type=int, default=1500)
@@ -72,11 +73,11 @@ def run_once(a, out, pauses):
     out.mkdir(parents=True, exist_ok=True)
     client = build(out)
     sock, rd, log, arm = out / 'vt', out / 'rd', out / 'wait.log', out / 'arm'
-    for p in (sock, rd, log, arm, out / 'hostbinds', out / 'submits'):
+    for p in (sock, rd, log, arm, out / 'hostbinds', out / 'anybinds', out / 'submits'):
         p.unlink(missing_ok=True)
     srv_env = dict(os.environ, PS5WL_GPUD_TEST_VIRGL='1', EGL_PLATFORM='surfaceless', MESA_LOADER_DRIVER_OVERRIDE='zink', LIBGL_ALWAYS_SOFTWARE='1', mesa_glthread='false',
                    VK_ICD_FILENAMES=a.icd, VK_LAYER_PATH=str(out), VK_INSTANCE_LAYERS='VK_LAYER_ps5wl_test_wait', PS5WL_TEST_WAIT_MS=str(a.pause_ms), PS5WL_TEST_WAIT_COUNT=str(pauses),
-                   PS5WL_TEST_WAIT_LOG=str(log), PS5WL_TEST_SUBMIT_LOG=str(out / 'submits'), PS5WL_TEST_HOST_BIND_LOG=str(out / 'hostbinds'), PS5WL_TEST_WAIT_ARM=str(arm), PS5WL_TEST_WAIT_MIN_BYTES=str(a.min_bytes), PS5WL_TEST_WAIT_MODE={'release': 'coop'}.get(a.mode, a.mode), PS5WL_TEST_WAIT_WHERE=a.where, PS5WL_TEST_WAIT_ON=a.on, PS5WL_TEST_WAIT_VERBOSE='1' if a.layer_verbose else '0', PS5WL_TEST_WAIT_BT='1' if a.layer_verbose else '0', TSAN_OPTIONS=os.environ.get('TSAN_OPTIONS', 'halt_on_error=0 history_size=4'))
+                   PS5WL_TEST_WAIT_LOG=str(log), PS5WL_TEST_SUBMIT_LOG=str(out / 'submits'), PS5WL_TEST_HOST_BIND_LOG=str(out / 'hostbinds'), PS5WL_TEST_ANY_BIND_LOG=str(out / 'anybinds'), PS5WL_TEST_WAIT_ARM=str(arm), PS5WL_TEST_WAIT_MIN_BYTES=str(a.min_bytes), PS5WL_TEST_WAIT_MODE={'release': 'coop'}.get(a.mode, a.mode), PS5WL_TEST_WAIT_WHERE=a.where, PS5WL_TEST_WAIT_ON=a.on, PS5WL_TEST_WAIT_VERBOSE='1' if a.layer_verbose else '0', PS5WL_TEST_WAIT_BT='1' if a.layer_verbose else '0', TSAN_OPTIONS=os.environ.get('TSAN_OPTIONS', 'halt_on_error=0 history_size=4'))
     if a.on == 'bind':
         srv_env['PS5WL_TEST_BIND_STALL_MS'] = str(a.pause_ms)
     if a.on == 'state':
@@ -156,6 +157,20 @@ def run_once(a, out, pauses):
             still = [n for n, c in counts.items() if c < 10]
             if len(still) > (1 if a.on == 'bind' else 0):
                 print(f'  FAIL: the other clients did not go on drawing during the pause (stalled: {still})'); ok = False
+    ab = out / 'anybinds'
+    tally = {}
+    if ab.exists():
+        for l in ab.read_text().splitlines():
+            parts = l.split()
+            if len(parts) == 2:
+                tally[(parts[0], parts[1] == '1')] = tally.get((parts[0], parts[1] == '1'), 0) + 1
+    print('context binds after the arm (what, under the renderer lock):', {f'{k[0]}{"/held" if k[1] else ""}': v for k, v in sorted(tally.items())})
+    if a.no_new_context_bind_under_lock:
+        if not any(k[0] == 'new-context' for k in tally):
+            print('  FAIL: no new-context bind was seen after the arm (nothing tested)'); ok = False
+        for tag in ('new-context', 'destroy', 'destroy-sub'):
+            if tally.get((tag, True)):
+                print(f'  FAIL: a {tag} bind was made under the renderer lock'); ok = False
     hb = out / 'hostbinds'
     held_binds = unheld_binds = 0
     if hb.exists():
