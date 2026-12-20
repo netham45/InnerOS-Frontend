@@ -206,7 +206,8 @@ class Client(threading.Thread):
             rows = [data[y * pw * bpp:(y + 1) * pw * bpp] for y in range(ph)]
             buf = b''.join(r + b'\xEE' * (strides[i] - len(r)) for r in rows)
             self.guest.write(stg_runs, offs[i], buf)
-            t, truns = self.create(2, fmt, BIND_SPOTIFY_VIDEO if fmt == F_RGB10 else BIND_SAMPLER_VIEW, pw, ph, max(pw * ph * bpp, PAGE))
+            # Mesa: a staged texture gets one page of backing, a SHARED one (the video frames) the whole size
+            t, truns = self.create(2, fmt, BIND_SPOTIFY_VIDEO if fmt == F_RGB10 else BIND_SAMPLER_VIEW, pw, ph, pw * ph * bpp if fmt == F_RGB10 else 1)
             tex.append((t, truns))
             words += [cmd0(CCMD_COPY_TRANSFER3D, 14), t, 0, 0, strides[i], 0, 0, 0, 0, pw, ph, 1, stg, offs[i], COPY_SYNC]
         if self.submit(words) != 0:
@@ -298,6 +299,39 @@ class Client(threading.Thread):
             self.results.append(self)
 
 
+def short_backing(path, guest, args):
+    """Mesa gives every staged (not SHARED) texture a one-page backing (virgl_resource_create_front: alloc_size = 1, "this size is not passed to the host"; pf209: 201 of 201 such textures, never a
+    partial attach).  A TRANSFER3D that names the texture's own bytes, which the guest never sends, must be refused whole and touch nothing beyond that page: the pages after it hold a
+    sentinel, a read past the page would be a refusal that did not happen (TO_HOST) and a write past it would change the sentinel (FROM_HOST)."""
+    c = Client(99, path, guest, args, [])          # its connection and submit(); never started as a thread
+    base = RAM - (8 << 20)                         # outside every connection's share
+    size = 2 << 20
+    sentinel = b'\x5a' * size
+    guest.write([(base, size)], 0, sentinel)
+    rid = 900000
+    if c.status(CREATE, [rid, 2, F_RGBA8, BIND_SAMPLER_VIEW, 256, 256, 1, 1, 0, 0, 0]) != 0 or c.status(ATTACH_RUNS, [rid, 1, 0, 1] + run_words([(base, PAGE)])) != 0:
+        return False, 'could not create the 256x256 texture with a one-page backing'
+    answers = []
+    for name, direction in (('TO_HOST', 1), ('FROM_HOST', 2)):
+        try:
+            rc = c.submit([cmd0(43, 13), rid, 0, 0, 0, 0, 0, 0, 0, 256, 256, 1, 0, direction])      # 256x256 RGBA = 262144 bytes of a 4096-byte backing
+        except Exception as e:  # noqa: BLE001 - gpud dying on it is not a refusal
+            return False, 'the %s TRANSFER3D past the backing took the connection down (%r)' % (name, e)
+        answers.append('%s -> %s' % (name, rc))
+        if rc == 0:
+            return False, 'a 262144-byte TRANSFER3D of a 4096-byte backing was accepted (%s)' % name
+        if direction == 1:
+            c = Client(98, path, guest, args, [])      # vrend latches a context error: the next case on a fresh connection
+            c.status(CREATE, [rid + 1, 2, F_RGBA8, BIND_SAMPLER_VIEW, 256, 256, 1, 1, 0, 0, 0])
+            if c.status(ATTACH_RUNS, [rid + 1, 1, 0, 1] + run_words([(base, PAGE)])) != 0:
+                return False, 'could not create the second texture'
+            rid += 1
+    after = guest.read([(base, size)], 0, size)
+    if after != sentinel:
+        k = next(j for j in range(size) if after[j] != sentinel[j])
+        return False, 'guest memory changed at +%d of the backing (%s)' % (k, ', '.join(answers))
+    return True, '262144-byte TRANSFER3D of a 4096-byte backing refused both ways (%s), 2 MiB of guest memory around it untouched' % ', '.join(answers)
+
 def run(exe, args):
     with tempfile.TemporaryDirectory(prefix='winevenus-video-upload-', dir=ROOT / 'build/gpud') as scratch:
         path = Path(scratch)
@@ -334,8 +368,10 @@ def run(exe, args):
                 c.start()
             for c in clients:
                 c.join()
+            sb_ok, sb_text = short_backing(path / 'vtest', g, args)
+            print('SHORT_BACKING %s: %s' % ('ok' if sb_ok else 'FAIL', sb_text))
             planes = sum(c.planes for c in results)
-            bad = sum(c.bad for c in results)
+            bad = sum(c.bad for c in results) + (0 if sb_ok else 1)
             for c in results:
                 for line in [c.first] + c.errors:
                     if line:

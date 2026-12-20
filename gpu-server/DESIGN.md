@@ -2977,3 +2977,17 @@ the same ids (the staging offsets and strides the guest used, `COPY_TRANSFER3D` 
 (VIRGL_FORMAT_R10G10B10A2_UNORM) 426x320 and 480x360, `bind=0x14000a` (render target | sampler | scanout | shared), in bursts of six with a 1x1 sibling each, alive 3 to 10 s, their backing attached
 in full (573440 / 737280 bytes, 56 to 180 runs, one page a run at worst); 161 of the 463 sampled textures are created with a one-page backing (4096 bytes) for a larger size (`bytes < w*h*bpp`;
 [INFERENCE] GPU-only textures that the guest never maps).  `tests/vtest-video-upload.py --only 426x320:rgb10` (that format and bind) round-trips bit-exact on llvmpipe and Zink/lavapipe.
+
+**The one-page backings are by design, not a short allocation** (pf209 log, checked against Mesa's source).  Every one of the 201 textures with more than a page of data whose attach is in the sample
+was attached either in full (the 50 with the SHARED bind bit, 0x100000: the video frames, the scanout buffers) or with exactly one run of exactly 4096 bytes (all 201 others, none SHARED, 18 of
+them with mip levels); no texture was attached partially, nothing in between.  That is Mesa's `virgl_resource_create_front`: when the host can copy transfers in both directions and the texture
+is not SHARED (`virgl_can_copy_transfer_from_host`), `use_staging` is set and `alloc_size = 1` ("alloc minimum size of bo. This size is not passed to the host"): every upload and read-back of
+such a texture goes through a staging PIPE_BUFFER (COPY_TRANSFER3D), the texture's own backing is never read or written, and the kernel rounds the 1 byte up to one page [INFERENCE: the guest
+kernel's virtio_gpu was not read; one page per run of exactly 4096 bytes is what the log shows].  A failed allocation is not silent on our side of it: the core's `virgl_backing` refuses a bad
+entry list and a refused ATTACH_RUNS with VGPU_RESP_ERR_* (`virgl_backing_refused`, the `gpu virgl runs refused` line) and sends every entry the kernel gave it (`vt_virgl_backing_runs`, chunks of the
+same total); the pf209 session has none of those lines and `guest-gpu` `err=0 malformed=0` at its end.  A transfer that names more than the backing is refused twice: the core
+(`virgl_layout_ok`: `last > backing_bytes - offset`) and vrend (`check_iov_bounds`: EINVAL, `TRANSFER_IOV_BOUNDS` context error), and GL storage is host memory, never the guest window, so
+sampling cannot read past it (GL_AMD_pinned_memory is used only for coherent/persistent *buffers*).  `tests/vtest-video-upload.py` now gives the textures Mesa's backing (one page; the
+SHARED rgb10 frames in full) and ends with `short_backing`: a 256x256 RGBA TRANSFER3D to and from the host of a 4096-byte backing, with a sentinel in 2 MiB of guest memory around it, is
+refused with status 22 both ways and the sentinel is untouched; with `check_iov_bounds` disabled the FROM_HOST case is accepted and the test fails.  The `create` lines are logged by the core's
+anchor connection (`ctx=2`), so which guest context made a texture is not in the log; by time, 154 of the 201 short ones were created while Spotify played and 47 at other times.
