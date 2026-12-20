@@ -204,6 +204,9 @@ if not meson.is_cross_build()
   test('venus-linear-modifiers', executable('venus-linear-modifiers-test',
     'tests/venus-linear-modifiers.c', dependencies: gpud_dep, include_directories: inc,
     override_options: ['b_ndebug=false']))
+  test('venus-linear-alias', executable('venus-linear-alias-test',
+    'tests/venus-linear-alias.c', dependencies: gpud_dep, include_directories: inc,
+    override_options: ['b_ndebug=false']))
   venus_object_table = executable('venus-object-table-test', 'tests/venus-object-table.c',
     dependencies: gpud_dep, include_directories: inc, override_options: ['b_ndebug=false'])
   test('venus-object-table', venus_object_table)

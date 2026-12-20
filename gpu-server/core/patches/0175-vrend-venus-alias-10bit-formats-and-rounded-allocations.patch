@@ -1,0 +1,304 @@
+vrend: the Venus linear alias takes the 10-bit 32-bit formats and any allocation size, and says why it refuses.
+
+Measured on the console (Bazzite guest, launcher pf200, frontend pf251, vkcube on Wayland): the default swapchain format
+A2R10G10B10 (58) gave a black window and every set-type of its image was refused with errno 45
+(EOPNOTSUPP): vrend_venus_import_alias imported only the four 8-bit formats, and KWin offers
+A2R10G10B10 first (virgl format 233, B10G10R10X2), so 0085's LINEAR modifier for it reached a
+compositor that could not import it. Separately, any window whose slice (pitch * height) is not a
+multiple of the 4 KiB allocation granule was refused the same way (641x483: slice 1360128 in a
+1363968 byte allocation; 300x200: 256000 in 258048), because the proof demanded that the Zink
+image's size equal the whole allocation. 500x500, 1280x720, 1920x1080 and 3840x2160 happen to be
+multiples, which is why only some sizes failed. The refused draw is skipped (0128/0153), so the
+window shows what the compositor's buffer held: black.
+
+- vkr_linear_alias.h (new, no GL/Vulkan calls, host-tested): the table of guest pixel formats the
+  alias imports (the four 8-bit ones as before, plus B10G10R10A2/X2 and R10G10B10A2/X2), the
+  predicate for the Vulkan format Zink reports, and the layout predicate.
+- GL has no internal format for A2R10G10B10: GL_RGB10_A2 is Zink's A2B10G10R10_UNORM_PACK32. The
+  alias accepts whichever of the two Zink reports; when it is the red/blue-exchanged one the
+  resource is marked venus_swap_rb and vrend_create_sampler_view exchanges red and blue in the
+  sampler swizzle (the guest's bytes are untouched; the 8-bit BGRA order has GL_BGRA8_EXT and
+  needs no exchange).
+- The layout check compares the guest's pitch and offset with Zink's, requires Zink's slice to hold
+  the guest's pitch * height, and accepts an allocation larger than the slice by less than 64 KiB
+  (rounding; a linear single-sample colour image has no aux plane behind its slice).
+- Every refusal is now logged with virgl_error (stderr, forwarded by the collector; virgl_warn was
+  never visible) with the guest's format code, size and the numbers compared; the first 32 and every
+  1024th.
+- 16-bit and 64-bit formats are still not imported.
+
+--- /dev/null
++++ b/src/venus/vkr_linear_alias.h
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef VKR_LINEAR_ALIAS_H
++#define VKR_LINEAR_ALIAS_H
++
++/* Policy of the host's linear alias of a guest Venus image (vrend_venus_import_alias): which guest pixel formats are
++ * imported and as what, and whether the layout Zink reports for its GL texture is the layout the guest's Venus image has.
++ * No GL and no Vulkan calls: the tests run it on a host. */
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <vulkan/vulkan.h>
++
++#include "virgl_hw.h"
++
++#ifndef VKR_ALIAS_GL_RGBA8
++#define VKR_ALIAS_GL_RGBA8 0x8058u
++#endif
++#ifndef VKR_ALIAS_GL_RGB10_A2
++#define VKR_ALIAS_GL_RGB10_A2 0x8059u
++#endif
++#ifndef VKR_ALIAS_GL_BGRA8_EXT
++#define VKR_ALIAS_GL_BGRA8_EXT 0x93A1u
++#endif
++
++/* The allocation of a LINEAR image is its slice rounded up to the allocator's granule (4 KiB measured on the
++ * console: 641x483 B8G8R8A8 has a 1360128 byte slice in a 1363968 byte allocation; 300x200, 256000 in 258048).
++ * A linear single-sample colour image has no DCC, FMASK, CMASK or HTILE plane behind the slice, so rounding is
++ * all the allocation can hold beyond it; a larger difference is not rounding and is refused. */
++#define VKR_ALIAS_ALLOC_SLACK UINT64_C(65536)
++
++struct vkr_alias_format {
++   uint32_t virgl;     /* the guest's pixel format (VIRGL_FORMAT_*) */
++   uint32_t gl_internal; /* the GL internal format glTexStorageMem2DEXT is given */
++   VkFormat vk;        /* the Vulkan format Zink must report for it, bytes read as the guest wrote them */
++   VkFormat vk_swapped; /* the same bytes with red and blue named the other way, or VK_FORMAT_UNDEFINED */
++   bool alpha_one;     /* X format: the alpha bits are padding, alpha reads 1 */
++};
++
++/* 32 bits per pixel, one plane. GL has no internal format for A2R10G10B10: GL_RGB10_A2 is Zink's A2B10G10R10, so a
++ * guest A2R10G10B10 image is sampled with red and blue exchanged (vk_swapped); the 8-bit BGRA order has
++ * GL_BGRA8_EXT and needs no exchange. 16-bit and 64-bit formats are not imported. */
++static inline const struct vkr_alias_format *
++vkr_alias_format(uint32_t virgl)
++{
++   static const struct vkr_alias_format table[] = {
++      { VIRGL_FORMAT_B8G8R8A8_UNORM, VKR_ALIAS_GL_BGRA8_EXT, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_UNDEFINED, false },
++      { VIRGL_FORMAT_B8G8R8X8_UNORM, VKR_ALIAS_GL_BGRA8_EXT, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_UNDEFINED, true },
++      { VIRGL_FORMAT_R8G8B8A8_UNORM, VKR_ALIAS_GL_RGBA8, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, false },
++      { VIRGL_FORMAT_R8G8B8X8_UNORM, VKR_ALIAS_GL_RGBA8, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, true },
++      { VIRGL_FORMAT_B10G10R10A2_UNORM, VKR_ALIAS_GL_RGB10_A2, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
++        VK_FORMAT_A2B10G10R10_UNORM_PACK32, false },
++      { VIRGL_FORMAT_B10G10R10X2_UNORM, VKR_ALIAS_GL_RGB10_A2, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
++        VK_FORMAT_A2B10G10R10_UNORM_PACK32, true },
++      { VIRGL_FORMAT_R10G10B10A2_UNORM, VKR_ALIAS_GL_RGB10_A2, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
++        VK_FORMAT_A2R10G10B10_UNORM_PACK32, false },
++      { VIRGL_FORMAT_R10G10B10X2_UNORM, VKR_ALIAS_GL_RGB10_A2, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
++        VK_FORMAT_A2R10G10B10_UNORM_PACK32, true },
++   };
++   for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++)
++      if (table[i].virgl == virgl)
++         return &table[i];
++   return NULL;
++}
++
++/* Zink reported PROOF as the Vulkan format of the texture. Right (the bytes mean what the guest wrote), right with
++ * red and blue exchanged (*SWAP_RB is then set: the sampler must exchange them back), or not this image at all. */
++static inline bool
++vkr_alias_proof_format(const struct vkr_alias_format *format, uint32_t proof, bool *swap_rb)
++{
++   *swap_rb = false;
++   if (proof == (uint32_t)format->vk)
++      return true;
++   if (format->vk_swapped != VK_FORMAT_UNDEFINED && proof == (uint32_t)format->vk_swapped) {
++      *swap_rb = true;
++      return true;
++   }
++   return false;
++}
++
++/* The guest's layout (STRIDE and OFFSET from the set-type command, the image WIDTH x HEIGHT at 4 bytes per pixel)
++ * against what Zink's texture over the opaque allocation of MAP_SIZE bytes reports (the PROOF_* values). NULL when the
++ * texture is the guest's image, else why not. */
++static inline const char *
++vkr_alias_layout(uint64_t width, uint64_t height, uint64_t stride, uint64_t offset, uint64_t map_size,
++                 uint64_t proof_offset, uint64_t proof_pitch, uint64_t proof_size, uint64_t proof_allocation_offset)
++{
++   if (!width || !height || !map_size)
++      return "empty image";
++   if (offset != 0 || stride < width * 4 || (stride & 3))
++      return "invalid linear allocation";
++   if (stride > map_size || height > map_size / stride)
++      return "image larger than its allocation";
++   const uint64_t slice = stride * height;
++   if (proof_offset != offset || proof_allocation_offset != 0)
++      return "texture offset differs from the guest image";
++   if (proof_pitch != stride)
++      return "row pitch differs from the guest image";
++   /* Zink's own size of the slice: the guest's pitch * height, or that rounded up like the allocation */
++   if (proof_size < slice || proof_size > map_size)
++      return "slice size differs from the guest image";
++   if (map_size - slice >= VKR_ALIAS_ALLOC_SLACK)
++      return "allocation is more than the image rounded up";
++   return NULL;
++}
++
++#endif
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -37,6 +37,7 @@
+ #include <epoxy/egl.h>
+ #include <GL/mesa_glinterop.h>
+ #include <vulkan/vulkan.h>
++#include "../venus/vkr_linear_alias.h"
+ #endif
+ #ifndef GL_BGRA8_EXT
+ #define GL_BGRA8_EXT 0x93A1
+@@ -3405,6 +3406,14 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+       view->srgb_decode = GL_SKIP_DECODE_EXT;
+    }
+ 
++   if (res->venus_swap_rb) {
++      /* A Venus linear alias whose GL texture names red and blue the other way round from the guest's image
++       * (A2R10G10B10 over GL_RGB10_A2): the bytes are the guest's, so the sampler exchanges the channels. */
++      GLenum tmp = view->gl_swizzle[0];
++      view->gl_swizzle[0] = view->gl_swizzle[2];
++      view->gl_swizzle[2] = tmp;
++   }
++
+    if (!has_bit(view->texture->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       enum virgl_formats format;
+       bool needs_view = false;
+@@ -15154,12 +15163,19 @@ struct vrend_venus_linear_query {
+ };
+ #define VREND_VENUS_LINEAR_MAGIC UINT64_C(0x56454e55534c494e)
+ 
++/* The log never carried virgl_warn (only the first four rejected streams show their "reason"), and a skipped
++ * window is otherwise silent: say it on stderr, which the console's collector forwards, for the first 32
++ * refusals and every 1024th after that. */
+ static int
+ vrend_venus_alias_refuse(struct vrend_context *ctx,
+                          const struct vrend_renderer_resource_set_type_args *args,
+                          const char *reason, int error)
+ {
+-   virgl_warn("venus linear alias refused: %s\n", reason);
++   static unsigned refusals;
++   const unsigned seen = __atomic_fetch_add(&refusals, 1, __ATOMIC_RELAXED);
++   if (seen < 32 || (seen & 1023u) == 1023u)
++      virgl_error("venus linear alias refused: %s (ctx %u format %u %ux%u, count %u)\n", reason,
++                  ctx->ctx_id, args->format, args->width, args->height, seen + 1);
+    VKR_PF_MARK(VIRGL_VENUS_LINEAR_REFUSE, ctx->ctx_id,
+                args->width * (uint64_t)args->height * 4, 0);
+    return error;
+@@ -15178,12 +15194,12 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+         args->modifier != UINT64_MAX) || res->fd < 0 || res->map_size == 0)
+       return vrend_venus_alias_refuse(ctx, args, "unsupported image or GL extension", EOPNOTSUPP);
+ 
+-   const bool bgra = args->format == VIRGL_FORMAT_B8G8R8A8_UNORM ||
+-                     args->format == VIRGL_FORMAT_B8G8R8X8_UNORM;
+-   const bool rgba = args->format == VIRGL_FORMAT_R8G8B8A8_UNORM ||
+-                     args->format == VIRGL_FORMAT_R8G8B8X8_UNORM;
+-   if (!bgra && !rgba)
+-      return vrend_venus_alias_refuse(ctx, args, "unsupported format", EOPNOTSUPP);
++   const struct vkr_alias_format *format = vkr_alias_format(args->format);
++   if (!format) {
++      char detail[64];
++      snprintf(detail, sizeof(detail), "unsupported format %u", args->format);
++      return vrend_venus_alias_refuse(ctx, args, detail, EOPNOTSUPP);
++   }
+    const uint64_t stride = args->plane_strides[0];
+    const uint64_t offset = args->plane_offsets[0];
+    const uint64_t size = stride * args->height;
+@@ -15204,6 +15220,7 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    struct vrend_context *native = vrend_exclusive_native_begin(ctx);
+    int fd = dup(res->fd);
+    int ret = EOPNOTSUPP;
++   const char *why = NULL; /* set once the refusal has been logged with its numbers */
+    if (fd < 0 || eglGetCurrentContext() == EGL_NO_CONTEXT)
+       goto fail;
+    glCreateMemoryObjectsEXT(1, &gr->memobj);
+@@ -15223,10 +15240,9 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_GL_IMMUTABLE;
+    glBindTexture(GL_TEXTURE_2D, gr->gl_id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+-   glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, bgra ? GL_BGRA8_EXT : GL_RGBA8,
++   glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, format->gl_internal,
+                         args->width, args->height, gr->memobj, 0);
+-   if (args->format == VIRGL_FORMAT_B8G8R8X8_UNORM ||
+-       args->format == VIRGL_FORMAT_R8G8B8X8_UNORM)
++   if (format->alpha_one)
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (glGetError() != GL_NO_ERROR)
+@@ -15246,33 +15262,42 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    const int qret = query ? query(eglGetCurrentDisplay(), eglGetCurrentContext(), &in, &result) : -1;
+    if (result.dmabuf_fd >= 0)
+       close(result.dmabuf_fd);
+-   const uint32_t expected_format = bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
++   bool swap_rb = false;
+    if (qret != MESA_GLINTEROP_SUCCESS || result.out_driver_data_written != sizeof(proof) ||
+-       proof.magic != VREND_VENUS_LINEAR_MAGIC || proof.format != expected_format ||
+-       proof.tiling != VK_IMAGE_TILING_LINEAR || proof.offset != offset ||
+-       proof.row_pitch != stride || proof.size != size || proof.size != res->map_size ||
+-       proof.allocation_offset != 0 ||
+-       !(proof.flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+-       !(proof.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+-       proof.width != args->width || proof.height != args->height) {
+-      virgl_warn("venus linear alias refused: qret=%d format=%u/%u offset=%llu/%llu stride=%llu/%llu size=%llu/%llu\n",
+-                 qret, proof.format, expected_format,
+-                 (unsigned long long)proof.offset, (unsigned long long)offset,
+-                 (unsigned long long)proof.row_pitch, (unsigned long long)stride,
+-                 (unsigned long long)proof.size, (unsigned long long)size);
++       proof.magic != VREND_VENUS_LINEAR_MAGIC)
++      why = "no layout answer from the GL driver";
++   else if (!vkr_alias_proof_format(format, proof.format, &swap_rb))
++      why = "GL texture has a different Vulkan format";
++   else if (proof.tiling != VK_IMAGE_TILING_LINEAR)
++      why = "GL texture is not linear";
++   else if (!(proof.flags & VK_IMAGE_CREATE_ALIAS_BIT) || !(proof.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
++            proof.width != args->width || proof.height != args->height)
++      why = "GL texture is not a sampled alias of this size";
++   else
++      why = vkr_alias_layout(args->width, args->height, stride, offset, res->map_size,
++                             proof.offset, proof.row_pitch, proof.size, proof.allocation_offset);
++   if (why) {
++      char detail[256];
++      snprintf(detail, sizeof(detail),
++               "%s: qret=%d format=%u/%u offset=%llu/%llu stride=%llu/%llu size=%llu slice=%llu map=%llu",
++               why, qret, proof.format, (unsigned)format->vk,
++               (unsigned long long)proof.offset, (unsigned long long)offset,
++               (unsigned long long)proof.row_pitch, (unsigned long long)stride,
++               (unsigned long long)proof.size, (unsigned long long)size,
++               (unsigned long long)res->map_size);
++      vrend_venus_alias_refuse(ctx, args, detail, ret);
+       goto fail;
+    }
+-   /* RADV cannot create DCC, FMASK, CMASK or HTILE for this single-sample
+-    * LINEAR color image; the exact allocation leaves no metadata plane. */
+-   assert(proof.tiling == VK_IMAGE_TILING_LINEAR && proof.size == res->map_size &&
+-          proof.offset == 0 && proof.allocation_offset == 0);
+    struct vrend_texture *texture = (struct vrend_texture *)gr;
+    texture->state.max_lod = -1;
+    texture->cur_swizzle[0] = texture->cur_swizzle[1] = texture->cur_swizzle[2] = texture->cur_swizzle[3] = -1;
+    texture->cur_base = -1;
+    texture->cur_max = 10000;
+    gr->venus_shared = true;
+-   gr->is_imported = false; /* GL_BGRA8_EXT already decodes native B8; no EGL R/B swap. */
++   /* The image keeps the guest's bytes; when the GL texture names red and blue the other way round the sampler
++    * exchanges them (vrend_create_sampler_view). */
++   gr->venus_swap_rb = swap_rb;
++   gr->is_imported = false; /* no EGL R/B swap: the exchange above is the only one. */
+    if (native)
+       vrend_native_end(native);
+    *out = gr;
+@@ -15283,7 +15308,7 @@ fail:
+    vrend_renderer_resource_destroy(gr);
+    if (native)
+       vrend_native_end(native);
+-   return vrend_venus_alias_refuse(ctx, args, "GL import or layout mismatch", ret);
++   return why ? ret : vrend_venus_alias_refuse(ctx, args, "GL import failed", ret);
+ }
+ #endif
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -130,6 +130,7 @@ struct vrend_resource {
+    int venus_fd;
+    bool venus_imported;
+    bool venus_shared;
++   bool venus_swap_rb; /* linear alias: the GL texture names red and blue the other way round (sampler exchanges) */
+    bool venus_soft_failed;
+    void (*binding_release)(void *);
+    void *binding_cookie;

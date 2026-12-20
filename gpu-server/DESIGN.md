@@ -1186,10 +1186,26 @@ takes the first format, got a NULL swapchain and crashed in
 `vkGetSwapchainImagesKHR` (Bazzite guest, Mesa 26.3.2: formats 58, 64, 97, 91
 and 4 failed, 37/43/44/50 worked). `tests/venus-linear-modifiers.c` queries
 those five formats (the count query and the array) and checks that the four
-8-bit answers are unchanged. The compositor side is separate: the opaque linear
-alias (0123) and the soft import (0024) take 32-bit formats only, so a 16-bit or
-64-bit swapchain image now exists but KWin's import of it can still be refused;
-that was not tested on the console.
+8-bit answers are unchanged.
+
+The compositor side, measured on the console (pf251, vkcube on Wayland): the
+opaque linear alias (0123) imported the four 8-bit formats only, so the default
+A2R10G10B10 swapchain (KWin imports it as virgl format 233, B10G10R10X2) had
+every set-type refused with errno 45 and the window stayed black; and an
+alias was refused whenever the image's slice (pitch * height) was not a
+multiple of the 4 KiB allocation granule (641x483: 1360128 in 1363968;
+300x200: 256000 in 258048), so only some window sizes worked (500x500 and
+1280x720, whose slices are multiples, did). Patch 0175 (`vkr_linear_alias.h`,
+`tests/venus-linear-alias.c`) imports B10G10R10A2/X2 and R10G10B10A2/X2 too
+and accepts an allocation up to 64 KiB larger than the slice. GL has no
+internal format for A2R10G10B10: `GL_RGB10_A2` is Zink's A2B10G10R10, so the
+alias takes whichever of the two Zink reports, and when it is the
+red/blue-exchanged one the sampler view exchanges red and blue
+(`venus_swap_rb`). Every refusal is now logged on stderr with the guest's
+format code, size and the numbers compared (`venus linear alias refused: ...`;
+the first 32 and every 1024th). The 16-bit and 64-bit formats (565, 16-bit
+UNORM and FLOAT: 4, 91, 97) still have a swapchain image but KWin's import of it
+is refused by that same log line; they are not imported.
 
 The console admits at most 320 MiB of live export mappings and preserves a
 64 MiB flexible-memory floor, charging in 2 MiB units. The charge follows
