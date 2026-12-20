@@ -71,6 +71,7 @@
 #include "backend/ps5/pad_events.h"
 #include "backend/ps5/guest_lane.h"
 #include "backend/ps5/display_pipe.h"
+#include "backend/ps5/dmabuf_ready.h"
 #if PS5WL_PF
 #include <wlr/types/wlr_shm.h>
 void ps5wl_pf_epoll_register(int fd);
@@ -2562,17 +2563,18 @@ static void payload_log(enum wlr_log_importance importance, const char *fmt, va_
 }
 #if !PS5WL_VIDEOOUT_ONLY
 #ifdef PS5WL_PS5
-/* wlroots parks just the surface commit when this backing is not ready. */
-static int ps5_dmabuf_arm_ready(int fd, void **token, int *event_fd) {
-	PS5WL_MARK_CALLBACK("dmabuf_arm_ready");
-	struct ps5wl_gpud_idle_watch *watch;
-	int result = ps5wl_gpud_resource_ready_v1(fd, &watch, event_fd);
-	*token = watch;
+/* wlroots parks just the surface commit when this backing is not ready. gpud's answer (idle_lock, fstat, malloc, socketpair per parked commit) comes from a
+ * relay thread (backend/ps5/dmabuf_ready.c): the wlroots thread only dup()s the fd and makes a socketpair. */
+static int gpud_ready_arm(int fd, void **watch, int *event_fd) {
+	struct ps5wl_gpud_idle_watch *w = NULL;
+	const int result = ps5wl_gpud_resource_ready_v1(fd, &w, event_fd);
+	*watch = w;
 	return result;
 }
-static void ps5_dmabuf_cancel_ready(void *token) {
-	ps5wl_gpud_resource_ready_cancel_v1(token);
+static void gpud_ready_cancel(void *watch) {
+	ps5wl_gpud_resource_ready_cancel_v1(watch);
 }
+static struct ps5_dmabuf_ready *dmabuf_relay;
 #endif
 static bool gpud_started;
 static void stop_gpu_daemon_locked(void) {
@@ -3247,12 +3249,20 @@ static int compositor_main(int argc, char *argv[]) {
 	 * are read like wl_shm pixels; a PS5 surface commit is parked until this buffer's prior GPU work is ready. main_device is the number a
 	 * Linux guest gives its first render node (makedev(226, 128) in Linux's encoding), only reported to clients. */
 	if (wlr_renderer_get_drm_fd(server.renderer) < 0 && !getenv("PS5WL_NO_LINUX_DMABUF")) {
+#ifdef PS5WL_PS5
+		{
+			const struct ps5_dmabuf_ready_ops relay_ops = { .arm = gpud_ready_arm, .cancel = gpud_ready_cancel };
+			dmabuf_relay = ps5_dmabuf_ready_create(&relay_ops);
+			if (dmabuf_relay) ps5_dmabuf_ready_set_default(dmabuf_relay);
+			else wlr_log(WLR_ERROR, "dmabuf ready relay unavailable: dmabuf commits are not parked");
+		}
+#endif
 		const struct wlr_drm_format_set *pixels =
 			wlr_renderer_get_texture_formats(server.renderer, WLR_BUFFER_CAP_DATA_PTR);
 		struct wlr_linux_dmabuf_v1 *dmabuf = pixels == NULL ? NULL :
 			wlr_linux_dmabuf_v1_create_host_memory_ready_v1(server.wl_display, 4, (dev_t)0xE280, pixels,
 #ifdef PS5WL_PS5
-				ps5_dmabuf_arm_ready, ps5_dmabuf_cancel_ready);
+				dmabuf_relay ? ps5_dmabuf_ready_arm : NULL, dmabuf_relay ? ps5_dmabuf_ready_cancel : NULL);
 #else
 				NULL, NULL);
 #endif
@@ -3648,6 +3658,10 @@ native_virgl_continue:
 	ps5log("Wayland clients teardown begin");
 #endif
 	wl_display_destroy_clients(server.wl_display);
+#if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
+	ps5_dmabuf_ready_destroy(dmabuf_relay);      /* every parked commit's cancel_ready ran with its surface */
+	dmabuf_relay = NULL;
+#endif
 #ifdef PS5WL_PS5
 	ps5log("Wayland clients teardown end");
 #endif
