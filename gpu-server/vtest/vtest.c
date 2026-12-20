@@ -5177,7 +5177,17 @@ static uint32_t virgl_attach_global(struct client *c, uint32_t id)
         res = NULL;
     uint32_t rc = id >= 0x80000000u && (!res || !res->venus_import) ? EINVAL :
                   virgl_owned(c, id) ? EEXIST : res ? virgl_attach_ref(c, res) : ENOENT;
+#if PS5WL_GPUD_RES_TRACE
+    /* a second guest context taking the texture (the compositor importing the frame Chromium rendered): who, when, and how many references it has now */
+    const bool watched = res && res->watch;
+    const uint64_t watched_serial = watched ? res->serial : 0;
+    const unsigned watched_refs = watched ? res->references : 0;
+#endif
     virgl_registry_unlock();
+#if PS5WL_GPUD_RES_TRACE
+    if (watched)
+        RES_TRACE_W(c, true, GPUD_RES_ATTACH, "watch-attach id=%u serial=%llu status=%u refs=%u", id, (unsigned long long)watched_serial, rc, watched_refs);
+#endif
     return rc;
 }
 
