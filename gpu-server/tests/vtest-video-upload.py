@@ -43,7 +43,9 @@ PARAM_ATTACH_RUNS = 0x10A1
 CCMD_COPY_TRANSFER3D = 45
 COPY_SYNC, COPY_FROM_HOST = 1, 2
 F_R8, F_RG8, F_RGBA8, F_BUFFER = 64, 65, 67, 64
+F_RGB10 = 8                                   # VIRGL_FORMAT_R10G10B10A2_UNORM: the 426x320 / 480x360 frames of Spotify's video (collector pf209, `gpud res create`)
 BIND_SAMPLER_VIEW = 1 << 3
+BIND_SPOTIFY_VIDEO = 0x14000a                 # render target | sampler view | scanout | shared: the bind flags those frames are created with
 PAGE = 4096
 RAM = 1 << 30
 REGION = 128 << 20            # guest RAM share of one connection
@@ -179,7 +181,8 @@ class Client(threading.Thread):
         cw, ch = (w + 1) // 2, (h + 1) // 2
         planes = {'i420': [(w, h, 1, F_R8), (cw, ch, 1, F_R8), (cw, ch, 1, F_R8)],
                   'nv12': [(w, h, 1, F_R8), (cw, ch, 2, F_RG8)],
-                  'rgba': [(w, h, 4, F_RGBA8)]}[kind]
+                  'rgba': [(w, h, 4, F_RGBA8)],
+                  'rgb10': [(w, h, 4, F_RGB10)]}[kind]
         # the sub-allocated staging buffer of the frame: every plane at an offset aligned to 16, the decoder's row stride (the width, or padded to 16/64)
         pad = self.rng.choice((0, 16, 64))
         offs, strides, total = [], [], 0
@@ -203,7 +206,7 @@ class Client(threading.Thread):
             rows = [data[y * pw * bpp:(y + 1) * pw * bpp] for y in range(ph)]
             buf = b''.join(r + b'\xEE' * (strides[i] - len(r)) for r in rows)
             self.guest.write(stg_runs, offs[i], buf)
-            t, truns = self.create(2, fmt, BIND_SAMPLER_VIEW, pw, ph, max(pw * ph * bpp, PAGE))
+            t, truns = self.create(2, fmt, BIND_SPOTIFY_VIDEO if fmt == F_RGB10 else BIND_SAMPLER_VIEW, pw, ph, max(pw * ph * bpp, PAGE))
             tex.append((t, truns))
             words += [cmd0(CCMD_COPY_TRANSFER3D, 14), t, 0, 0, strides[i], 0, 0, 0, 0, pw, ph, 1, stg, offs[i], COPY_SYNC]
         if self.submit(words) != 0:
@@ -276,10 +279,10 @@ class Client(threading.Thread):
                 for n in range(self.args.frames):
                     self.buffer_roundtrip(self.args.buffers, n)
                 return
-            sizes = [(640, 360), (854, 480), (426, 240), (1280, 720), (480, 270), (1000, 562), (320, 180)]
+            sizes = [(640, 360), (854, 480), (426, 240), (1280, 720), (480, 270), (1000, 562), (320, 180), (426, 320), (480, 360)]
             if self.args.big:
                 sizes.append((1920, 1080))
-            kinds = ('i420', 'nv12', 'rgba')
+            kinds = ('i420', 'nv12', 'rgba', 'rgb10')
             if self.args.only:
                 size, kind = self.args.only.split(':')
                 sizes, kinds = [tuple(int(v) for v in size.split('x'))], (kind,)
@@ -346,7 +349,7 @@ def run(exe, args):
             kinds, per_ctx = {}, {}
             for x in res_lines:
                 kinds[x.split()[2]] = kinds.get(x.split()[2], 0) + 1
-                key = (re.search(r' name=(\S+)', x).group(1), x.split()[2])
+                key = (re.search(r' name=(\S+)', x).group(1), x.split()[2] + (re.search(r' class=(\S+)', x).group(1) if ' class=' in x else ''))
                 per_ctx[key] = per_ctx.get(key, 0) + 1
             op = 'op=TRANSFER3D' if args.buffers else 'op=COPY_TRANSFER3D'
             xfers = [x for x in res_lines if op in x]

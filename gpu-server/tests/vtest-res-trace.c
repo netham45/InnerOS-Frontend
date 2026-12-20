@@ -81,9 +81,25 @@ static void decode(void)
     assert(g.x[0].src == 23 && g.x[0].offset == 4096 && g.x[0].flags == 1 && !g.x[0].from_host);
     assert(g.x[1].op == GPUD_CCMD_TRANSFER3D && g.x[1].res == 31 && g.x[1].level == 2 && g.x[1].stride == 1000 && g.x[1].w == 1000 && g.x[1].h == 562 && g.x[1].offset == 77 && g.x[1].from_host);
     assert(g.x[2].res == 18 && g.x[2].stride == 427 && g.x[2].src == 24 && g.x[2].offset == 16 && g.x[2].flags == 3 && g.x[2].from_host);
-    /* only the first `max` are reported, all are counted */
+    /* at most `max` of each class are reported, all are counted: with max 1 the second COPY_TRANSFER3D is dropped, the texture TRANSFER3D between them is not */
     memset(&g, 0, sizeof(g));
-    assert(gpud_xfer_scan_batch(dw, n, MAXCMD, 2, got_emit, &g) == 3 && g.n == 2);
+    assert(gpud_xfer_scan_batch(dw, n, MAXCMD, 1, got_emit, &g) == 3 && g.n == 2 && g.x[0].res == 17 && g.x[1].res == 31);
+    assert(gpud_xfer_kind(&g.x[0]) == GPUD_RES_XFER_COPY && gpud_xfer_kind(&g.x[1]) == GPUD_RES_XFER_TEX);
+    {   /* a dozen hoisted small buffer writes do not hide the copy behind them (the first sampler printed the first four transfers of a batch) */
+        uint32_t big[16 * 14 + 16], m = 0, i;
+
+        for (i = 0; i < 12; i++) {
+            const uint32_t v[13] = { 100 + i, 0, 0, 0, 0, 0, 0, 0, 64, 1, 1, 0, 1 };
+
+            big[m++] = H(GPUD_CCMD_TRANSFER3D, 13);
+            memcpy(&big[m], v, sizeof(v)), m += 13;
+        }
+        big[m++] = H(GPUD_CCMD_COPY_TRANSFER3D, 14);
+        { const uint32_t v[14] = { 17, 0, 0, 640, 0, 0, 0, 0, 100, 50, 1, 23, 0, 1 }; memcpy(&big[m], v, sizeof(v)); m += 14; }
+        memset(&g, 0, sizeof(g));
+        assert(gpud_xfer_scan_batch(big, m, MAXCMD, 4, got_emit, &g) == 13 && g.n == 5 && g.x[4].op == GPUD_CCMD_COPY_TRANSFER3D);
+        assert(gpud_xfer_kind(&g.x[0]) == GPUD_RES_XFER_BUF);
+    }
     /* a stream cut inside a command reports what lay before the cut */
     memset(&g, 0, sizeof(g));
     assert(gpud_xfer_scan_batch(dw, 8u + 15u + 3u + 6u, MAXCMD, 8, got_emit, &g) == 1 && g.n == 1);

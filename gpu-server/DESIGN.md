@@ -2959,12 +2959,21 @@ refuses a range anything holds (KERN_NO_SPACE = EEXIST), and `ps5wl_rammap.c` ne
 
 ### `gpud res create|attach|unref|xfer`: what the guest did with its resources, bounded (`vtest/gpud_res_trace.h`)
 
-On in every build next to the census (`PS5WL_GPUD_RES_TRACE=0` turns it off): one line per event, a token bucket per connection and kind (32 lines at once, then 4 a second, the dropped count
-in `skipped=` of the next line): `gpud res create id= serial= target= fmt= WxHxD levels= layers= bind= flags= samples= ctx= name=` (after publication), `attach id= serial= runs= bytes= us=`
-(the ATTACH_RUNS that completes the backing, with the time the call took), `unref id= serial= fmt= WxHxD age_ms= backing_bytes=` (the last reference gone), and `xfer op=TRANSFER3D|COPY_TRANSFER3D
-res= to-host|from-host lvl= box=x,y,z+WxHxD stride= layer_stride= src= off= flags= batch_words=` for up to 4 transfers of a SUBMIT_CMD2 batch (the stream is walked only while the bucket has a
-token, before the renderer lock).  `id=` is the guest's resource id (the kernel recycles the lowest free one), `serial=` the creation order, never reused: they join with `guest-res`, `res-shape`,
-the refusal lines and the core's counters.  To match a session: take the `create` lines of the video's connection (`name=` of the Spotify GL contexts: the formats, sizes and bind flags of the
-textures that are new every frame), the `xfer` lines of the same ids (the staging offsets and strides the guest used, `COPY_TRANSFER3D` flags), and the `attach` runs/us.  Host test:
-`tests/vtest-res-trace.c` (the bucket and the decode, 8 mutants killed) and the checks at the end of `tests/vtest-video-upload.py` (every kind present, the transfers decoded as sent, each kind
-within its bucket).
+On in every build next to the census (`PS5WL_GPUD_RES_TRACE=0` turns it off): one line per event, a token bucket per connection and kind of line (32 lines at once, then 4 a second, the dropped count
+in `skipped=` of the next line of the kind): `gpud res create id= serial= target= fmt= WxHxD levels= layers= bind= flags= samples= ctx= name=` (after publication), `attach id= serial= runs= bytes= us=`
+(the ATTACH_RUNS that completes the backing, with the time the call took), `unref id= serial= fmt= WxHxD age_ms= backing_bytes=` (the last reference gone), and the transfers, in three classes of
+a SUBMIT_CMD2 stream, each with its own bucket and up to 4 a batch: `xfer class=copy` (COPY_TRANSFER3D), `class=tex` (TRANSFER3D of a texture, a mip level or a buffer of 4096 bytes and more),
+`class=buf` (the small 1-D buffer writes: vertex and uniform data, a dozen a batch), `op=COPY_TRANSFER3D|TRANSFER3D res= to-host|from-host lvl= box=x,y,z+WxHxD stride= layer_stride= src= off=
+flags= batch_words=`; and the core's own transfers (the guest's TRANSFER_TO_HOST_3D / FROM_HOST_3D as vtest PUT/GET): `xfer op=VTEST_PUT|VTEST_GET res= lvl= box= stride= layer_stride= bytes=` (the
+stream is walked only while a bucket has a token, before the renderer lock).  The first version printed the first four transfers of a batch in one bucket, which on the first live session (pf209)
+showed only the hoisted 1-D buffer writes of Spotify's GL context and none of its video transfers.  `id=` is the guest's resource id (the kernel recycles the lowest free one), `serial=` the
+creation order, never reused: they join with `guest-res`, `res-shape`, the refusal lines and the core's counters.  `ctx=` of a create/attach/unref line is the connection that made the call (the
+core's anchor), of an xfer line the submitting guest context's gpud id, which is not the guest's own context id (Spotify's guest ctx 22 was gpud ctx 52 in pf209): match by the time of the
+`gpu ctx create` line.  To match a session: take the `create` lines made while the video plays (the formats, sizes and bind flags of the textures that are new every frame), the `xfer` lines of
+the same ids (the staging offsets and strides the guest used, `COPY_TRANSFER3D` flags), and the `attach` runs/us.  Host test: `tests/vtest-res-trace.c` (the bucket, the decode and the classes,
+11 mutants killed) and the checks at the end of `tests/vtest-video-upload.py` (every kind present, the transfers decoded as sent, each bucket within its rate).
+
+**What the first live log (pf209) showed of Spotify's video.**  Its GL context is gpud ctx 52; no refusal, quarantine or rejected submit.  The textures new every second or so are `fmt=8`
+(VIRGL_FORMAT_R10G10B10A2_UNORM) 426x320 and 480x360, `bind=0x14000a` (render target | sampler | scanout | shared), in bursts of six with a 1x1 sibling each, alive 3 to 10 s, their backing attached
+in full (573440 / 737280 bytes, 56 to 180 runs, one page a run at worst); 161 of the 463 sampled textures are created with a one-page backing (4096 bytes) for a larger size (`bytes < w*h*bpp`;
+[INFERENCE] GPU-only textures that the guest never maps).  `tests/vtest-video-upload.py --only 426x320:rgb10` (that format and bind) round-trips bit-exact on llvmpipe and Zink/lavapipe.

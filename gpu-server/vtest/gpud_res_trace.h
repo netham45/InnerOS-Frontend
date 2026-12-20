@@ -24,7 +24,9 @@
 #define GPUD_RES_TRACE_PER_S 4u         /* lines of one kind a second after that */
 #define GPUD_RES_TRACE_XFERS 4u         /* transfers of one batch that are printed */
 
-enum { GPUD_RES_CREATE, GPUD_RES_ATTACH, GPUD_RES_UNREF, GPUD_RES_XFER, GPUD_RES_KINDS };
+/* The kinds of line, one token bucket each: the object lifetime (create, attach, unref), the transfers of a submit stream by class (COPY_TRANSFER3D; TRANSFER3D of a texture or a large buffer;
+ * the small 1-D buffer writes), and the transfers the core sends on its own (vtest TRANSFER_PUT / TRANSFER_GET, a guest's TRANSFER_TO_HOST_3D / FROM_HOST_3D). */
+enum { GPUD_RES_CREATE, GPUD_RES_ATTACH, GPUD_RES_UNREF, GPUD_RES_XFER_COPY, GPUD_RES_XFER_TEX, GPUD_RES_XFER_BUF, GPUD_RES_VTEST, GPUD_RES_KINDS };
 
 struct gpud_res_trace {
     uint64_t at_ms;                     /* the last refill */
@@ -112,13 +114,22 @@ static inline size_t gpud_xfer_text(char *out, size_t cap, const struct gpud_xfe
     return (size_t)n >= cap ? cap - 1u : (size_t)n;
 }
 
-/* The transfers of a batch in stream order: `emit(ctx, &xfer)` for each of the first `max`; returns how many the batch holds (a batch the walk cannot parse to its end reports what lay
- * before the stop). */
+/* The class of a transfer decides which bucket its line is charged to: a batch's hoisted 1-D buffer writes (vertex and uniform data, a dozen a batch) must not use up the lines of the video
+ * frames' COPY_TRANSFER3D and texture TRANSFER3D, which the first version of this sampler (the first four transfers of a batch) hid. */
+static inline unsigned gpud_xfer_kind(const struct gpud_xfer *x)
+{
+    if (x->op == GPUD_CCMD_COPY_TRANSFER3D)
+        return GPUD_RES_XFER_COPY;
+    return x->h > 1u || x->d > 1u || x->level != 0 || x->w >= 4096u ? GPUD_RES_XFER_TEX : GPUD_RES_XFER_BUF;
+}
+
+/* The transfers of a batch in stream order: `emit(ctx, &xfer)` for each, at most `max` of each class; returns how many the batch holds (a batch the walk cannot parse to its end reports what
+ * lay before the stop). */
 struct gpud_xfer_scan {
     void (*emit)(void *, const struct gpud_xfer *);
     void *ctx;
     const uint32_t *dw;
-    uint32_t max, seen;
+    uint32_t max, seen, emitted[GPUD_RES_KINDS];
 };
 
 static inline void gpud_xfer_scan_emit(void *ctx, uint32_t off, uint32_t op, uint32_t len)
@@ -128,14 +139,16 @@ static inline void gpud_xfer_scan_emit(void *ctx, uint32_t off, uint32_t op, uin
 
     if ((op != GPUD_CCMD_TRANSFER3D && op != GPUD_CCMD_COPY_TRANSFER3D) || !gpud_xfer_decode(s->dw, off, op, len, &x))
         return;
-    if (s->seen < s->max)
+    if (s->emitted[gpud_xfer_kind(&x)] < s->max) {
+        s->emitted[gpud_xfer_kind(&x)]++;
         s->emit(s->ctx, &x);
+    }
     s->seen++;
 }
 
 static inline uint32_t gpud_xfer_scan_batch(const uint32_t *dw, uint32_t words, uint32_t max_cmd, uint32_t max, void (*emit)(void *, const struct gpud_xfer *), void *ctx)
 {
-    struct gpud_xfer_scan s = { emit, ctx, dw, max, 0 };
+    struct gpud_xfer_scan s = { emit, ctx, dw, max, 0, { 0 } };
 
     gpud_stream_walk(dw, words, max_cmd, gpud_xfer_scan_emit, &s);
     return s.seen;

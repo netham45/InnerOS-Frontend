@@ -5652,6 +5652,11 @@ static bool virgl_transfer(struct client *c, uint32_t cmd, uint32_t *p, uint32_t
         TRANSFER_NOTE(!bytes ? "zero bytes" : bytes > MAX_WORDS * 4 ? "bytes over the wire limit" : "PUT payload size mismatch", 0, 0, 0);
         return virgl_transfer_result(c, cmd, EINVAL, NULL, 0);
     }
+#if PS5WL_GPUD_RES_TRACE
+    /* the core's own transfers (a guest's TRANSFER_TO_HOST_3D / FROM_HOST_3D): p = [res, level, stride, layer_stride, x, y, z, w, h, d, bytes] */
+    RES_TRACE(c, GPUD_RES_VTEST, "xfer op=VTEST_%s res=%u lvl=%u box=%u,%u,%u+%ux%ux%u stride=%u layer_stride=%u bytes=%u", cmd == VCMD_TRANSFER_PUT ? "PUT" : "GET", p[0], p[1], p[4], p[5], p[6],
+              p[7], p[8], p[9], p[2], p[3], bytes);
+#endif
     void *buffer = cmd == VCMD_TRANSFER_PUT ? (void *)(p + 11) : malloc(bytes);
     if (!buffer) { TRANSFER_NOTE("out of memory", 0, 0, 0); return virgl_transfer_result(c, cmd, ENOMEM, NULL, 0); }
     struct iovec iov = {.iov_base = buffer, .iov_len = bytes};
@@ -5910,23 +5915,27 @@ static void slow_submit_detail(const struct client *c, uint32_t words, uint64_t 
 }
 #endif
 #if PS5WL_GPUD_RES_TRACE
-/* The transfers of a batch about to run (`gpud res xfer`): the stream is walked only while the connection's bucket has a token (gpud_res_trace.h). */
+/* The transfers of a batch about to run (`gpud res xfer`): the stream is walked only while one of the connection's xfer buckets has a token (gpud_res_trace.h). */
 struct res_trace_scan { struct client *c; uint32_t words; };
 static void res_trace_xfer(void *ctx, const struct gpud_xfer *x)
 {
+    static const char *const kind[GPUD_RES_KINDS] = { [GPUD_RES_XFER_COPY] = "copy", [GPUD_RES_XFER_TEX] = "tex", [GPUD_RES_XFER_BUF] = "buf" };
     struct res_trace_scan *s = ctx;
     char text[200];
-    const uint32_t skipped = gpud_res_trace_take(&s->c->res_trace[GPUD_RES_XFER], now_ms());
+    const unsigned k = gpud_xfer_kind(x);
+    const uint32_t skipped = gpud_res_trace_take(&s->c->res_trace[k], now_ms());
 
     if (skipped == UINT32_MAX) return;
     gpud_xfer_text(text, sizeof(text), x);
-    ps5log("gpud res xfer ctx=%u name=%.24s %s batch_words=%u skipped=%u", s->c->virgl_ctx, s->c->name, text, s->words, skipped);
+    ps5log("gpud res xfer class=%s ctx=%u name=%.24s %s batch_words=%u skipped=%u", kind[k], s->c->virgl_ctx, s->c->name, text, s->words, skipped);
 }
 static void virgl_res_trace_submit(struct client *c, const uint32_t *dw, uint32_t words)
 {
     struct res_trace_scan s = { c, words };
+    const uint64_t now = now_ms();
 
-    if (!gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER], now_ms())) return;
+    if (!gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER_COPY], now) && !gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER_TEX], now) &&
+        !gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER_BUF], now)) return;
     gpud_xfer_scan_batch(dw, words, VIRGL_MAX_COMMANDS, GPUD_RES_TRACE_XFERS, res_trace_xfer, &s);
 }
 #endif
