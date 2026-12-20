@@ -253,6 +253,47 @@ class Client(threading.Thread):
         for rid, runs in [(stg, stg_runs), (rb, rb_runs)] + tex:
             self.release(rid, runs)
 
+    def vtest_frame(self, w, h, fmt, bind, n):
+        """What the core does for a guest's TRANSFER_TO_HOST_3D / FROM_HOST_3D of a texture with its whole backing (a SHARED one: Mesa maps the buffer and queues a transfer, no staging): vtest TRANSFER_PUT with
+        the frame's bytes at the buffer's row pitch (a pitch padded as a GBM buffer's is), then TRANSFER_GET of the same box; the rows must come back as they went."""
+        if not hasattr(self, 'put_ready'):
+            self.conn.send(GET_PARAM, [PARAM_TRANSFER_STATUS])
+            self.conn.recv(GET_PARAM, 2)
+            self.put_ready = True
+        rid, runs = self.create(2, fmt, bind, w, h, w * h * 4)
+        row = w * 4
+        for pitch in (row, (row + 63) // 64 * 64, (row + 255) // 256 * 256):
+            rows = [self.rng.randbytes(row) for _ in range(h)]
+            blob = b''.join(r + b'\xEE' * (pitch - row) for r in rows)[:pitch * (h - 1) + row]
+            padded = blob + b'\0' * (-len(blob) % 4)
+            box = [rid, 0, pitch, 0, 0, 0, 0, w, h, 1, len(blob)]
+            self.conn.send(TRANSFER_PUT, box + list(struct.unpack('=%dI' % (len(padded) // 4), padded)))
+            st = struct.unpack('=I', self.recv_exact(4))[0]
+            self.conn.send(TRANSFER_GET, box)
+            gst = struct.unpack('=I', self.recv_exact(4))[0]
+            self.planes += 1
+            if st or gst:
+                self.bad += 1
+                self.first = self.first or '%dx%d fmt %d bind %#x pitch %d: PUT status %d, GET status %d' % (w, h, fmt, bind, pitch, st, gst)
+                continue
+            got = self.recv_exact(len(blob))
+            back = [got[y * pitch:y * pitch + row] for y in range(h)]
+            if back != rows:
+                self.bad += 1
+                y = next(i for i in range(h) if back[i] != rows[i])
+                self.first = self.first or '%dx%d fmt %d bind %#x pitch %d: row %d of %d differs after a PUT/GET round trip (%d rows differ)' % (
+                    w, h, fmt, bind, pitch, y, h, sum(1 for a, b in zip(back, rows) if a != b))
+        self.release(rid, runs)
+
+    def recv_exact(self, n):
+        data = bytearray()
+        while len(data) < n:
+            part = self.conn.s.recv(n - len(data))
+            if not part:
+                raise RuntimeError('vtest EOF')
+            data.extend(part)
+        return bytes(data)
+
     def buffer_roundtrip(self, nbytes, n):
         """TRANSFER3D to the host and back on one scattered PIPE_BUFFER: the in-place windows alone, no texture and no staging (what a failure of the texture case is compared with)."""
         rid, runs = self.create(0, F_BUFFER, 16, nbytes, 1, nbytes)
@@ -276,6 +317,12 @@ class Client(threading.Thread):
 
     def run(self):
         try:
+            if self.args.puts:
+                for n in range(self.args.frames):
+                    for (w, h) in ((426, 320), (480, 360), (1898, 1029), (640, 360), (1000, 562)):
+                        for fmt, bind in ((F_RGB10, BIND_SPOTIFY_VIDEO), (F_RGBA8, BIND_SPOTIFY_VIDEO), (F_RGB10, BIND_SAMPLER_VIEW)):
+                            self.vtest_frame(w, h, fmt, bind, n)
+                return
             if self.args.buffers:
                 for n in range(self.args.frames):
                     self.buffer_roundtrip(self.args.buffers, n)
