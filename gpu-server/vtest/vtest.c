@@ -564,6 +564,9 @@ struct client {
     uint32_t last_submit_words, last_submit_command, submit_status_errors;
     int last_submit_renderer_rc;
     struct gpud_submit_hist submit_hist;   /* the last SUBMIT_CMD2 batches of this connection: the pieces the core's split sent (gpud_submit_diag.h) */
+#if PS5WL_GPUD_RES_TRACE
+    struct gpud_res_trace res_trace[GPUD_RES_KINDS]; /* the token buckets of this connection's `gpud res` lines, one per kind (gpud_res_trace.h) */
+#endif
     uint64_t submits_ok, prior_vrend_at;   /* accepted batches; the submits_ok at which prior_vrend was written */
     unsigned reject_diag;                  /* rejected batches whose stream was dumped (the first eight and then powers of two) */
     char prior_vrend[3 * GPUD_DIAG_MSG + 16]; /* vrend's words of the newest ACCEPTED batch that logged any: a latched context error shows up one batch late */
@@ -1706,6 +1709,15 @@ static uint64_t now_ms(void)
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+#if PS5WL_GPUD_RES_TRACE
+/* One `gpud res <event>` line, printed only while the connection's bucket of that kind has a token; the arguments are not evaluated otherwise (gpud_res_trace.h). */
+#define RES_TRACE(c, kind, fmt, ...)                                                                                                                     \
+    do {                                                                                                                                             \
+        const uint32_t skipped_ = gpud_res_trace_take(&(c)->res_trace[kind], now_ms());                                                                    \
+        if (skipped_ != UINT32_MAX)                                                                                                                  \
+            ps5log("gpud res " fmt " ctx=%u name=%.24s skipped=%u", __VA_ARGS__, (c)->virgl_ctx, (c)->name, skipped_);                              \
+    } while (0)
+#endif
 #if PS5WL_GPUD_SLOW_REQUEST
 enum slow_stage {
     SLOW_RECV, SLOW_SOCKET_WAIT, SLOW_DISPATCH, SLOW_VIRGL_LOCK,
@@ -4075,6 +4087,11 @@ static uint32_t virgl_attach_runs(struct client *c, const uint32_t *p, unsigned 
         virgl_inplace_discard_partial(res);
     if (rc && c->virgl_retire_enabled && res && res->inplace_token)
         rc = 4095; /* possible RAMMAP alias: require BACKING proof before returning a failed attach */
+#if PS5WL_GPUD_RES_TRACE
+    if (!rc && res && rq.start + rq.count == rq.total)
+        RES_TRACE(c, GPUD_RES_ATTACH, "attach id=%u serial=%llu runs=%u bytes=%llu us=%llu", rq.id, (unsigned long long)res->serial, rq.total, (unsigned long long)res->inplace_bytes,
+                  (unsigned long long)(gpud_res_trace_now_us() - attach_t0));
+#endif
     virgl_end();
     if (rc)
         ps5log("gpud virgl RAMMAP attach refusal ctx=%u id=%u total=%u start=%u count=%u status=%u",
@@ -4172,6 +4189,10 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
         virgl_inplace_discard_partial(resource);
 #endif
     if (last) {
+#if PS5WL_GPUD_RES_TRACE
+        RES_TRACE(c, GPUD_RES_UNREF, "unref id=%u serial=%llu fmt=%u %ux%ux%u age_ms=%llu backing_bytes=%llu", resource->id, (unsigned long long)resource->serial, resource->format, resource->width,
+                  resource->height, resource->depth, (unsigned long long)(resource->created_ms ? now_ms() - resource->created_ms : 0), (unsigned long long)resource->inplace_bytes);
+#endif
 #ifdef PS5WL_GPUD_SCANOUT_REG
         scanout_forget_resource(resource->serial);
 #endif
@@ -5047,6 +5068,10 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         if (rc) virgl_renderer_resource_unref(res->id);
 #if PS5WL_GPUD_RES_CENSUS
         else res->guest_res_counted = true, guest_res_account(res, true);
+#if PS5WL_GPUD_RES_TRACE
+        if (!rc)
+            RES_TRACE(c, GPUD_RES_CREATE, "create id=%u serial=%llu target=%u fmt=%u %ux%ux%u levels=%u layers=%u bind=%#x flags=%#x samples=%u", res->id, (unsigned long long)res->serial, res->target,
+                      res->format, res->width, res->height, res->depth, res->last_level + 1u, res->array_size, res->bind, res->flags, res->samples);
 #endif
 #endif
     }
@@ -5879,6 +5904,27 @@ static void slow_submit_detail(const struct client *c, uint32_t words, uint64_t 
            (unsigned long long)zink_delta[4], (unsigned long long)radv_delta[0],
            (unsigned long long)radv_delta[1], (unsigned long long)radv_delta[2],
            (unsigned long long)radv_delta[3], (unsigned long long)radv_delta[4]);
+}
+#endif
+#if PS5WL_GPUD_RES_TRACE
+/* The transfers of a batch about to run (`gpud res xfer`): the stream is walked only while the connection's bucket has a token (gpud_res_trace.h). */
+struct res_trace_scan { struct client *c; uint32_t words; };
+static void res_trace_xfer(void *ctx, const struct gpud_xfer *x)
+{
+    struct res_trace_scan *s = ctx;
+    char text[200];
+    const uint32_t skipped = gpud_res_trace_take(&s->c->res_trace[GPUD_RES_XFER], now_ms());
+
+    if (skipped == UINT32_MAX) return;
+    gpud_xfer_text(text, sizeof(text), x);
+    ps5log("gpud res xfer ctx=%u name=%.24s %s batch_words=%u skipped=%u", s->c->virgl_ctx, s->c->name, text, s->words, skipped);
+}
+static void virgl_res_trace_submit(struct client *c, const uint32_t *dw, uint32_t words)
+{
+    struct res_trace_scan s = { c, words };
+
+    if (!gpud_res_trace_ready(&c->res_trace[GPUD_RES_XFER], now_ms())) return;
+    gpud_xfer_scan_batch(dw, words, VIRGL_MAX_COMMANDS, GPUD_RES_TRACE_XFERS, res_trace_xfer, &s);
 }
 #endif
 /* A SUBMIT_CMD2 batch vrend refused: everything that explains it, in four bounded lines (the first eight per connection, then powers of two).  Nothing here may touch the renderer. */
