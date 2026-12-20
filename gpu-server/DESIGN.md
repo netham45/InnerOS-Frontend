@@ -2873,3 +2873,23 @@ BL4 was stalled and UE killed it.  The newest boot (5.8 GiB guest) stalled too, 
 (policy), `ps5_balloon_gpud.h` (the TARGET / STARVED glue and the nap gpud.c uses), `ps5_balloon_heap.h` (RADV's take / map / retire) and `radv_ps5_placement.h` (RADV's placement order and bounded wait, taken from the patched Mesa tree by `scripts/balloon-gpu-e2e-headers.py`), over a mock direct pool
 that runs dry and a mock SDK map.  The guest is under memory pressure (a fixture hog).  Control (the STARVED flag off, gpud before the fix): 4 of 6 buffers refused, the core kept 64 MiB of the 1292 MiB asked.  Then every split of the table above, scaled to the VM's RAM, with the same acceptance as the reference 5/6 split.
 Mocked, so not claimed: the console's direct pool and SDK maps, gpud.c's own thread (its loop body is the shared header), RADV's VA bookkeeping around the shared take / map code.
+
+## The Spotify freeze of 2026-12-19: one GL context in a sync wait held the renderer lock for 13.7 s (collector pf95b, pf199 / pf249, session of 41 minutes, log 2650-2666 s)
+
+The user's report: Spotify freezes the whole UI and the app is closed from the console's menu.  Not a crash [INFERENCE: every session of the log that ends in `sysevent overlaid=1` then
+`background=1` and `WATCHDOG heartbeat>1s phase=videoout_idle_flip` is the app being closed from the menu: the main thread is in VideoOut while the system takes the app away; no fatal line precedes the last two].  What
+froze before that, in this session: `fe: gpuq sub` stops at 675606 at 2651 s (nothing submitted for 15 s, nothing in flight, `cp_stat=0`, `rb0_rptr` still); the guest's presented
+frames fall from 805 to 66 per 15 s and KWin's submits from 3600 to 317; `vgpu fences live=13 oldest_ms=15350 flip_live=1` (the guest's fences wait on the host); `gpud stall-sample
+virgl_lock held_ms=3666, 8716, 13762 waiting=2 holder=worker fd=168 ctx=210 cmd=24 phase=3` with the holder in libkernel's condition wait under libvulkan (`f1=libvulkan.so.1+0x36846a ...
+libgallium+0x8b7d55`): Zink waiting in RADV's sync wait (`radv_ps5_sync_wait_many`: its two blocking places are `cnd_timedwait` of 1 ms, "a signal still has to be submitted", and
+`radv_ps5_queue_wait_seq`; the first has no bound).  No Venus alias was live (`linear shared_live=0`), no balloon wait (no `balloon` line, `radv devices=2` steady), no GL error.  The
+thread that holds `virgl_lock` cannot be a sampler artifact: the other worker (ctx 5) is in the fair lock's wait for the same 13.7 s.  Earlier sessions show the same family (13.3 s in
+libvulkan, session 92; 24 s, session 42) and, before the vrend fixes, `eglMakeCurrent` holders of minutes.
+
+Not the same freeze: the two other sessions of the log with `vgpu fences emitted` jumping from 400 to 13 000 a second (sessions 110 and 111) start within seconds of a vkcube run of the
+vkcube investigation of the same evening (a guest process emitting fenced commands in a loop while KWin presents nothing: `gpipe pump writ=0`); no other session has the signature.
+
+Fix: Mesa 0144 (`deps/mesa/README.md`): a sync wait of 20 ms and more lets go of the renderer lock through the balloon wait's hooks.  Gpud logs the releases and the refusals
+(`gpud renderer-wait:`), RADV says what a wait of 2 s waits for.  What the next log must show after a freeze: `radv/ps5: a wait on 1 sync(s) has lasted ... a signal has not been
+submitted ...` (the cause: a signal nobody submits, with the lock `let go`), no `stall-sample virgl_lock held_ms>5000`, KWin's submits continuing.  If a `lock kept` line comes with it,
+the path did not allow the release (`virgl_unlock_armed` / vrend's conditions) and the lock is still held.

@@ -3413,15 +3413,16 @@ static _Thread_local char renderer_wait_token;
 __attribute__((visibility("default"))) void *ps5wl_gpud_renderer_wait_begin(void)
 {
     const enum gpud_renderer_wait_verdict verdict = gpud_renderer_wait_begin(&virgl_lock, renderer_wait_vrend_begin, &renderer_wait_stats);
-    if (verdict == GPUD_WAIT_RELEASED)
-        return &renderer_wait_token;
-    /* the 1st, 2nd, 4th, 8th ... of each kind is logged: a refusal means vrend or the embedder did not allow a release at a point where the thread holds the lock */
-    const unsigned n = atomic_load_explicit(verdict == GPUD_WAIT_REFUSED ? &renderer_wait_stats.refused : &renderer_wait_stats.unheld, memory_order_relaxed);
+    /* the 1st, 2nd, 4th, 8th ... of each kind is logged: a release is a wait that outlasted its pause threshold (a balloon wait, or Mesa 0144's sync wait of 20 ms and more:
+     * the Spotify freeze of 2026-12-19 held the lock 13.7 s in one); a refusal means vrend or the embedder did not allow a release at a point where the thread holds the lock */
+    const unsigned n = atomic_load_explicit(verdict == GPUD_WAIT_RELEASED ? &renderer_wait_stats.released :
+                                            verdict == GPUD_WAIT_REFUSED ? &renderer_wait_stats.refused : &renderer_wait_stats.unheld, memory_order_relaxed);
     if (n && (n & (n - 1)) == 0)
-        ps5log("gpud renderer-wait: %s (refused=%u released=%u unheld=%u)", verdict == GPUD_WAIT_REFUSED ? "lock kept for a balloon wait: vrend or the embedder did not allow a release here" : "the thread does not hold the lock",
+        ps5log("gpud renderer-wait: %s (refused=%u released=%u unheld=%u)", verdict == GPUD_WAIT_RELEASED ? "lock let go for a long wait" :
+               verdict == GPUD_WAIT_REFUSED ? "lock kept for a long wait: vrend or the embedder did not allow a release here" : "the thread does not hold the lock",
                atomic_load_explicit(&renderer_wait_stats.refused, memory_order_relaxed), atomic_load_explicit(&renderer_wait_stats.released, memory_order_relaxed),
                atomic_load_explicit(&renderer_wait_stats.unheld, memory_order_relaxed));
-    return NULL;
+    return verdict == GPUD_WAIT_RELEASED ? &renderer_wait_token : NULL;
 }
 __attribute__((visibility("default"))) void ps5wl_gpud_renderer_wait_end(void *token)
 {

@@ -1,0 +1,180 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: a sync wait that lasts lets go of gpud's renderer lock for the rest of the wait (the Spotify freeze: virgl_lock held 13.7 s in a sync wait)
+
+The 2026-12-19 Spotify session of collector pf95b (pf199 / pf249, log 2650-2666 s) froze the guest's whole desktop: gpud's stall sampler (virgl_lock held_ms=13762 waiting=2, holder = the
+SUBMIT_CMD2 worker of GL context 210) caught a thread of Zink inside libvulkan's sync wait (libkernel's condition wait, 1 ms cnd_timedwait loop of radv_ps5_sync_wait_many: "a signal still
+has to be submitted") while the GPU was idle (cp_stat=0, rb0_rptr still, gpuq done=sub, nothing in flight) and the frontend's queue submitted nothing for 15 s; every other client of the
+renderer, KWin among them, queued behind the lock (virgl_lock waiting=2, the guest's presented frames 805 -> 66 per 15 s, vgpu fences live=13 oldest_ms=15350), and the user closed the app from the
+console's menu.  radv_ps5_sync_wait_many (vkWaitSemaphores, vkWaitForFences) had no bound and no release: it waits on the thread that holds the renderer lock, inside a vrend GL call.
+Now a wait that has lasted 20 ms (the longest ordinary wait of a 15 s window is 8 ms: it never gets here) lets go of the lock through gpud's ps5wl_gpud_renderer_wait_begin / _end, the pair
+the balloon wait uses (Mesa 0136 / vrend 0172: released where vrend allows it, kept and counted where not), with no lock of RADV's held at either end, and takes it back, in the lock's
+FIFO, before the wait returns.  A GPU wait up to the pause is in slices so that it can let go between them.  A wait of 2 s says what it waits for on stderr ("radv/ps5: a wait on N
+sync(s) has lasted ...: a signal has not been submitted | every signal is submitted ...; gpud's renderer lock is let go | kept"): the next log names the reason of the wait.
+Host check: deps/mesa/tests/radv-sync-wait-lock.py runs the real wait function over gpud's real fair lock and release logic: a signal submitted under the renderer lock (the case that
+deadlocked: A times out, 600 ms, B and C stand still) completes, B and C run 2124 sections during A's 1.2 s wait, the lock is back with A afterwards, a short wait never lets go, a
+refused release keeps the old behaviour, hooks run with the sync lock not held; six mutants killed.  Console only, untested on the console.  winsys/ps5 is denied by cache_id.py:
+the RADV cache id does not change.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "radv_ps5_wait_pause.h"
+ #include "radv_ps5_winsys.h"
+ #include "ps5_syncfd.h"
+ #include <errno.h>
+@@ -179,6 +180,11 @@
+    return sync->seq == 0 || radv_ps5_queue_poll(queue) >= sync->seq;
+ }
+ 
++/* gpud (the executable, vtest.c) lets go of its process-wide renderer lock for the length of a wait when the calling thread holds it at a point where that is safe, and takes
++ * it back afterwards; absent in any other embedder (radv_ps5_wait_pause.h says why a wait that lasts lets it go). */
++extern void *ps5wl_gpud_renderer_wait_begin(void) __attribute__((weak));
++extern void ps5wl_gpud_renderer_wait_end(void *token) __attribute__((weak));
++
+ static VkResult
+ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const struct vk_sync_wait *waits,
+                         enum vk_sync_wait_flags flags, uint64_t abs_timeout_ns)
+@@ -186,7 +192,9 @@
+    (void)device;
+    struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
+    const bool any = flags & VK_SYNC_WAIT_ANY;
++   struct radv_ps5_wait_pause pause;
+ 
++   radv_ps5_wait_pause_init(&pause, os_time_get_nano());
+    mtx_lock(&queue->sync_lock);
+    for (;;) {
+       uint32_t ready = 0;
+@@ -205,6 +213,7 @@
+       }
+       if (any ? ready > 0 || wait_count == 0 : ready == wait_count) {
+          mtx_unlock(&queue->sync_lock);
++         radv_ps5_wait_pause_end(&pause, ps5wl_gpud_renderer_wait_end);
+          /* A completed Vulkan wait is an unlocked opportunity to release BOs. */
+          radv_ps5_queue_reap_bos(queue);
+          return VK_SUCCESS;
+@@ -212,15 +221,44 @@
+       const uint64_t now = os_time_get_nano();
+       if (now >= abs_timeout_ns) {
+          mtx_unlock(&queue->sync_lock);
++         radv_ps5_wait_pause_end(&pause, ps5wl_gpud_renderer_wait_end);
+          return VK_TIMEOUT;
+       }
++      if (radv_ps5_wait_pause_due(&pause, now)) {
++         /* A wait that lasts: let go of the renderer lock for the rest of it, with no lock of ours held (the one gpud takes back at the end may be held by a thread that
++          * waits for the sync lock), and look at the syncs again afterwards. */
++         mtx_unlock(&queue->sync_lock);
++         radv_ps5_wait_pause_begin(&pause, ps5wl_gpud_renderer_wait_begin);
++         mtx_lock(&queue->sync_lock);
++         continue;
++      }
++      if (!pause.reported && now - pause.begun_ns >= RADV_PS5_WAIT_REPORT_NS) {
++         pause.reported = true;
++         const unsigned waited_ms = (unsigned)((now - pause.begun_ns) / 1000000);
++         const char *const what = all_pending ? "every signal is submitted, the GPU has not finished them" : "a signal has not been submitted";
++         mtx_unlock(&queue->sync_lock);
++         fprintf(stderr, "radv/ps5: a wait on %u sync(s) has lasted %u ms: %s; gpud's renderer lock is %s\n", wait_count, waited_ms, what,
++                 pause.token ? "let go" : "kept (not held here, or not allowed here)");
++         mtx_lock(&queue->sync_lock);
++         continue;
++      }
+       if (all_pending && need != 0) {
+-         /* Everything waited for is submitted: the rest is the GPU's. */
++         /* Everything waited for is submitted: the rest is the GPU's.  Up to the pause the wait is in slices, so that it can let the renderer lock go between them. */
++         const uint64_t until_ns = pause.tried ? abs_timeout_ns : MIN2(abs_timeout_ns, pause.begun_ns + RADV_PS5_WAIT_PAUSE_NS);
+          mtx_unlock(&queue->sync_lock);
+          if (any) {
+             radv_ps5_sleep_us(100);
+-         } else if (!radv_ps5_queue_wait_seq(queue, need, abs_timeout_ns)) {
+-            return os_time_get_nano() >= abs_timeout_ns ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
++         } else if (!radv_ps5_queue_wait_seq(queue, need, until_ns)) {
++            const uint64_t after = os_time_get_nano();
++            if (after >= until_ns) {
++               if (after >= abs_timeout_ns) {
++                  radv_ps5_wait_pause_end(&pause, ps5wl_gpud_renderer_wait_end);
++                  return VK_TIMEOUT;
++               }
++            } else {
++               radv_ps5_wait_pause_end(&pause, ps5wl_gpud_renderer_wait_end);
++               return VK_ERROR_DEVICE_LOST;
++            }
+          }
+          mtx_lock(&queue->sync_lock);
+          continue;
+--- /dev/null
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_wait_pause.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright © 2026 Mihawk
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef RADV_PS5_WAIT_PAUSE_H
++#define RADV_PS5_WAIT_PAUSE_H
++
++#include <stddef.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++/* A wait of RADV on a sync or on the queue that outlasts RADV_PS5_WAIT_PAUSE_NS lets go of gpud's renderer lock for the rest of the wait (ps5wl_gpud_renderer_wait_begin /
++ * _end, the pair the balloon wait uses: Mesa 0136, vrend 0172) and takes it back before the thread goes on with the GL call it is in.
++ *
++ * Why: Zink waits for its own batches (vkWaitSemaphores, vkWaitForFences, a queue idle) on the thread that holds the renderer lock, inside a vrend GL call. When the signal
++ * is slow, or never comes, every other client of the renderer waits behind that lock, KWin among them: the guest's whole desktop stops (the Spotify freeze of 2026-12-19, a
++ * 13.7 s hold of virgl_lock by one GL context in a sync wait while the GPU was idle and nothing was submitted).  An ordinary wait is a few ms (the longest of a 15 s
++ * window: 8 ms): it never gets here and keeps the lock as before.  Whether the lock may be let go at this point is vrend's and the embedder's call (they refuse where it
++ * is not safe, and the wait then stays under the lock, counted by gpud).
++ *
++ * The pause must begin and end with no lock of RADV's held: the lock gpud takes back in the end may be held by a thread that waits for the lock this thread keeps. */
++#define RADV_PS5_WAIT_PAUSE_NS UINT64_C(20000000)
++/* The wait says what it waits for once it has lasted this long (once per wait). */
++#define RADV_PS5_WAIT_REPORT_NS UINT64_C(2000000000)
++
++typedef void *(*radv_ps5_wait_begin_fn)(void);
++typedef void (*radv_ps5_wait_end_fn)(void *token);
++
++struct radv_ps5_wait_pause {
++   uint64_t begun_ns;
++   void *token;      /* what the embedder's begin returned: non-NULL while the lock is let go */
++   bool tried;       /* begin was called (once per wait) */
++   bool reported;
++};
++
++static inline void
++radv_ps5_wait_pause_init(struct radv_ps5_wait_pause *pause, uint64_t now_ns)
++{
++   pause->begun_ns = now_ns;
++   pause->token = NULL;
++   pause->tried = false;
++   pause->reported = false;
++}
++
++/* The wait has lasted long enough and the lock was not offered yet. */
++static inline bool
++radv_ps5_wait_pause_due(const struct radv_ps5_wait_pause *pause, uint64_t now_ns)
++{
++   return !pause->tried && now_ns - pause->begun_ns >= RADV_PS5_WAIT_PAUSE_NS;
++}
++
++/* begin may be NULL (an embedder without the hook: a weak reference that did not resolve). */
++static inline void
++radv_ps5_wait_pause_begin(struct radv_ps5_wait_pause *pause, radv_ps5_wait_begin_fn begin)
++{
++   pause->tried = true;
++   pause->token = begin ? begin() : NULL;
++}
++
++/* Safe to call on every exit of the wait. */
++static inline void
++radv_ps5_wait_pause_end(struct radv_ps5_wait_pause *pause, radv_ps5_wait_end_fn end)
++{
++   void *token = pause->token;
++   pause->token = NULL;
++   if (token && end)
++      end(token);
++}
++
++#endif

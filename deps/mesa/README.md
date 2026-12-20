@@ -1074,3 +1074,17 @@ loss left the queue lost for good (`fe: gpuq lost=1`, `sub=done` frozen for 830 
   threads, the GPU wedges, the stall check marks the queue lost mid-submit, the recovery swaps ring and marker (probe fails, then lands after the GPU takes work again: old submissions finish late from the old ring into the old
   marker, intact), devices 0 and 1 (unfinished work) are lost and 2 and 3 (nothing in flight) submit on; kill switch, stuck feeder, the bound of 3 recoveries; 4 mutants killed (no guilty marking, old marker kept, old ring freed,
   queue never unlost). Untested on the console.
+
+## A sync wait that lasts lets go of gpud's renderer lock (patch 0144)
+
+Zink waits for its batches (vkWaitSemaphores, vkWaitForFences) in `radv_ps5_sync_wait_many`, on the thread that holds gpud's renderer lock (`virgl_lock`), inside a vrend GL call.  In
+the Spotify session of 2026-12-19 (collector pf95b, pf199, log 2650-2666 s) one such wait lasted past 13.7 s while the GPU was idle and nothing was submitted; every other client of the
+renderer, KWin among them, waited behind the lock and the guest's desktop stopped (`gpud stall-sample virgl_lock held_ms=13762 waiting=2`).  Now a wait that has lasted 20 ms
+(`RADV_PS5_WAIT_PAUSE_NS`; the longest ordinary wait of a 15 s window is 8 ms) lets go of the lock through `ps5wl_gpud_renderer_wait_begin` / `_end` (the pair of the balloon wait, 0136:
+released where vrend allows it, kept and counted where not) with no RADV lock held at either end, and takes it back in the lock's FIFO before the wait returns; a GPU wait is in slices
+until then.  A wait of 2 s says what it waits for on stderr (`radv/ps5: a wait on N sync(s) has lasted ...: a signal has not been submitted | every signal is submitted ...; gpud's
+renderer lock is let go | kept`), and gpud logs `gpud renderer-wait: lock let go for a long wait` (1st, 2nd, 4th ... release).  `winsys/ps5` is denied by `cache_id.py`: the RADV cache id
+does not change.  Not known: why the signal of the 13.7 s wait never came (the sampler shows the thread, not the signal); the pause removes what the lock made of it, not the wait.
+Host test `tests/radv-sync-wait-lock.py` (`radv-sync-wait-lock.c`): the real `radv_ps5_sync_wait_many` cut out of the patched source, gpud's real fair lock and release logic: a signal that is
+submitted under the renderer lock (A times out when the lock is kept, completes when it is let go), B and C complete 2124 sections during a 1.2 s wait, the lock is back with A, a short
+wait never lets go, a refused release keeps the old behaviour, the hooks run with the sync lock not held; 6 mutants killed.  Untested on the console.
