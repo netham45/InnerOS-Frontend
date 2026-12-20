@@ -31,9 +31,9 @@ def symbol_offsets(lib):
     return {line.split()[2]: int(line.split()[0], 16) for line in out.splitlines() if len(line.split()) == 3 and line.split()[1] in 'Tt'}
 
 
-def pc_line(ms, ring, op, n, pc, frames=('libvulkan.so.1+0x1', 'libvulkan.so.1+0x2'), tid=101, ctx=41):
+def pc_line(ms, ring, op, n, pc, frames=('libvulkan.so.1+0x1', 'libvulkan.so.1+0x2'), tid=101, ctx=41, outer=None):
     return (f'[{ms} ms] ps5wl-compositor: gpud venus pc tid={tid} ctx={ctx} ring={ring} op={op} n={n} pc={pc} sym=- '
-            f'example_frames={frames[0]},{frames[1]} stack_top_candidate=0x0 frame_syms=-,-')
+            f'example_frames={frames[0]},{frames[1]} stack_top_candidate=0x0 frame_syms=-,-' + (f' outer={outer} outer_sym=-' if outer else ''))
 
 
 class Readout(unittest.TestCase):
@@ -87,6 +87,13 @@ class Readout(unittest.TestCase):
     def test_wait_is_attributed_to_the_caller(self):
         a = self.off['radv_pipeline_cache_lookup']
         lines = [pc_line(1000, '7f01', 66, 12, 'libkernel_sys.sprx+0x4d10', frames=(f'libvulkan.so.1+{a + 6:#x}', 'libvulkan.so.1+0x1'))]
+        rc, out = self.run_tool(lines)
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r'12 .*WAIT in radv_pipeline_cache_lookup \[libvulkan.so.1\] \(via libkernel_sys.sprx\+0x4d10\)')
+
+    def test_wait_is_attributed_to_the_first_frame_outside_libkernel(self):
+        a = self.off['radv_pipeline_cache_lookup']
+        lines = [pc_line(1000, '7f01', 66, 12, 'libkernel_sys.sprx+0x4d10', frames=('libkernel_sys.sprx+0x4d20', 'libkernel_sys.sprx+0x4d30'), outer=f'libvulkan.so.1+{a + 6:#x}')]
         rc, out = self.run_tool(lines)
         self.assertEqual(rc, 0)
         self.assertRegex(out, r'12 .*WAIT in radv_pipeline_cache_lookup \[libvulkan.so.1\] \(via libkernel_sys.sprx\+0x4d10\)')

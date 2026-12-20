@@ -14,6 +14,8 @@
 #define VENUS_PC_TARGETS 96
 #define VENUS_PC_BINS 2048
 #define VENUS_PC_REPORT 24
+/* Frames walked from the interrupted PC (frame pointers): a sample in libkernel's lock or wait code has two libkernel frames before the caller of the lock. */
+#define VENUS_PC_DEPTH 8
 /* One report per window, so the profile is always-on: about 2 log lines a second. */
 #define VENUS_PC_REPORT_NS UINT64_C(10000000000)
 
@@ -72,7 +74,7 @@ struct venus_pc_target {
     _Atomic uint32_t op;
     uint32_t op_at;
     uint64_t ring;
-    uintptr_t pc[3];
+    uintptr_t pc[VENUS_PC_DEPTH];
     uintptr_t stack_top;
     uintptr_t rdi, rsi;   /* the syscall arguments at the sample (a thread asleep in _umtx_op: the object and the operation) */
     struct venus_pc_wait wait;   /* the sampler thread's */
@@ -80,6 +82,7 @@ struct venus_pc_target {
 
 struct venus_pc_bin {
     uintptr_t pc[3];
+    uintptr_t outer;      /* a sample in libkernel (a wait): the first frame of the walk outside libkernel, the code that called the lock or wait */
     uint64_t ring;
     uintptr_t stack_candidate;
     uint32_t ctx, tid, count, op;
@@ -187,7 +190,7 @@ static void venus_pc_handler(int signo, siginfo_t *info, void *context)
         const uintptr_t end = (sp | page_mask) + 1;
         if (sp && !(sp & (sizeof(uintptr_t) - 1)) && end > sp)
             t->stack_top = *(const uintptr_t *)sp;
-        for (unsigned i = 1; i < 3; i++) {
+        for (unsigned i = 1; i < VENUS_PC_DEPTH; i++) {
             t->pc[i] = 0;
             if (!sp || (fp & 7) || fp < sp || end < 16 || fp > end - 16) {
                 fp = 0;
@@ -214,24 +217,39 @@ static uintptr_t venus_pc_stack_candidate(uintptr_t top)
     return top;
 }
 
+/* The first frame of a walk that is outside libkernel: a ring asleep in libkernel's mutex code shows two libkernel frames and then the caller, which names the lock. */
+static uintptr_t venus_pc_outer(const uintptr_t *pc)
+{
+    for (unsigned i = 1; i < VENUS_PC_DEPTH; i++) {
+        Dl_info info;
+        if (!pc[i]) break;
+        if (!dladdr((const void *)(pc[i] - 1), &info)) continue;
+        const char *module = venus_pc_module(&info);
+        if (module && strncmp(module, "libkernel", sizeof("libkernel") - 1))
+            return pc[i];
+    }
+    return 0;
+}
+
 static bool venus_pc_add(struct venus_pc_bin *bins, const struct venus_pc_target *t)
 {
     const uintptr_t leaf = t->pc[0];
     const bool split_caller = venus_pc_kernel_leaf(leaf);
     const uintptr_t candidate = split_caller ? venus_pc_stack_candidate(t->stack_top) : 0;
     const uintptr_t site = split_caller ? t->pc[1] : 0;
-    const size_t start = ((leaf >> 2) ^ (leaf >> 12) ^ (site >> 4) ^
+    const uintptr_t outer = split_caller ? venus_pc_outer(t->pc) : 0;
+    const size_t start = ((leaf >> 2) ^ (leaf >> 12) ^ (site >> 4) ^ (outer >> 6) ^
                           (candidate >> 4) ^ t->tid ^ ((size_t)t->op_at << 7)) % VENUS_PC_BINS;
     for (size_t i = 0; i < VENUS_PC_BINS; i++) {
         struct venus_pc_bin *b = &bins[(start + i) % VENUS_PC_BINS];
         if (!b->count) {
-            *b = (struct venus_pc_bin){ .pc = {leaf, t->pc[1], t->pc[2]},
+            *b = (struct venus_pc_bin){ .pc = {leaf, t->pc[1], t->pc[2]}, .outer = outer,
                                       .stack_candidate = candidate, .op = t->op_at,
                                       .ring = t->ring, .ctx = t->ctx, .tid = t->tid, .count = 1 };
             return true;
         }
         if (b->tid == t->tid && b->ring == t->ring && b->op == t->op_at && b->pc[0] == leaf &&
-            (!split_caller || (b->pc[1] == site && b->stack_candidate == candidate))) {
+            (!split_caller || (b->pc[1] == site && b->outer == outer && b->stack_candidate == candidate))) {
             b->count++;
             return true;
         }
@@ -371,7 +389,7 @@ static void venus_pc_report(struct venus_pc_bin *bins, unsigned sent, unsigned r
     for (unsigned i = 0; i < VENUS_PC_REPORT && bins[i].count; i++) {
         const struct venus_pc_bin *b = &bins[i];
         char leaf[64], caller[64], parent[64], candidate[64], symbol[64] = "-";
-        char frame_sym[64] = "-", parent_sym[64] = "-";
+        char frame_sym[64] = "-", parent_sym[64] = "-", outer[64] = "-", outer_sym[64] = "-";
         venus_pc_label(leaf, sizeof(leaf), b->pc[0], symbol, sizeof(symbol));
         venus_pc_label(caller, sizeof(caller), b->pc[1], NULL, 0);
         venus_pc_label(parent, sizeof(parent), b->pc[2], NULL, 0);
@@ -383,11 +401,16 @@ static void venus_pc_report(struct venus_pc_bin *bins, unsigned sent, unsigned r
                 venus_pc_label(ignored, sizeof(ignored), b->pc[2] - 1, parent_sym, sizeof(parent_sym));
         }
         venus_pc_label(candidate, sizeof(candidate), b->stack_candidate, NULL, 0);
+        if (b->outer) {
+            char ignored[64];
+            venus_pc_label(outer, sizeof(outer), b->outer, NULL, 0);
+            venus_pc_label(ignored, sizeof(ignored), b->outer - 1, outer_sym, sizeof(outer_sym));
+        }
         shown += b->count;
         ps5log("gpud venus pc tid=%u ctx=%u ring=%" PRIx64 " op=%u n=%u pc=%s sym=%s"
-               " example_frames=%s,%s stack_top_candidate=%s frame_syms=%s,%s",
+               " example_frames=%s,%s stack_top_candidate=%s frame_syms=%s,%s outer=%s outer_sym=%s",
                b->tid, b->ctx, b->ring, b->op, b->count, leaf, symbol, caller, parent, candidate,
-               frame_sym, parent_sym);
+               frame_sym, parent_sym, outer, outer_sym);
     }
     ps5log("gpud venus pc window requests=%u valid=%u outside_or_invalid=%u overflow=%u shown=%u"
            " signal_artifacts=%u", sent, received, outside, overflow, shown, artifacts);

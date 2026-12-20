@@ -8,7 +8,7 @@ most frequent (ring thread, Vulkan command, leaf PC) bins:
   gpud venus pc tid=<bsd tid> ctx=<ctx> ring=<id> op=<VK_COMMAND_TYPE> n=<samples> pc=<module>+0x<offset> sym=<dladdr symbol or -> example_frames=<caller>,<caller> ...
 `module+offset` is the offset in the module's own image (the same address `nm` prints for a shared object or a PIE executable), so DIR holds the unstripped
 modules of the build that ran (libvulkan.so.1, libgallium-*.so, ps5wl-compositor.elf, ... named as in the log) and the offsets resolve with nm -C.  A leaf in
-libkernel is a wait: its sample is attributed to the caller frame (the first example frame), which is where the thread blocked.
+libkernel is a wait: its sample is attributed to the first frame outside libkernel (the `outer=` field: the code that called the lock or wait; logs from before it existed fall back to the first example frame), which is where the thread blocked.
 Output: samples per Vulkan command, then per command the hottest functions (and, for a wait, who waited), then the hottest functions overall.  --ring-class
 selects the 16 KiB compile rings (their ring id is in the `gpud venus sched role=ring ... cap=16384` lines) or the main 128 KiB ring; without those lines every ring counts.
 Exit 0 when the log holds at least one sampler line."""
@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 
-PC_LINE = re.compile(r'\[(\d+) ms\].*gpud venus pc tid=(\d+) ctx=(\d+) ring=([0-9a-f]+) op=(\d+) n=(\d+) pc=(\S+) sym=(\S+) example_frames=(\S+?),(\S+?) ')
+PC_LINE = re.compile(r'\[(\d+) ms\].*gpud venus pc tid=(\d+) ctx=(\d+) ring=([0-9a-f]+) op=(\d+) n=(\d+) pc=(\S+) sym=(\S+) example_frames=(\S+?),(\S+?) (?:.*? outer=(\S+))?')
 SCHED = re.compile(r'gpud venus sched role=ring tid=\d+ ctx=(\d+) ring=([0-9a-f]+) cap=(\d+)')
 BETWEEN = 0xffffffff   # VENUS_PC_OP_BETWEEN (venus_metrics.h, vkr 0166): the ring thread in a batch but not in a command: the batch copy, the head publication, the batch end
 BETWEEN_NAME = 'between commands (batch copy, head publish, batch end)'
@@ -155,11 +155,12 @@ def main():
         op = int(m.group(5))
         leaf = m.group(7)
         where = symbols.resolve(leaf)
+        outer = m.group(11) if m.group(11) and m.group(11) != '-' else m.group(9)   # the caller of libkernel's lock or wait code when the log names it (outer=), else the first frame
         if is_wait(leaf):
-            where = 'WAIT in ' + symbols.resolve(m.group(9)) + f' (via {leaf})'
+            where = 'WAIT in ' + symbols.resolve(outer) + f' (via {leaf})'
         per_op[op][where] += n
         overall[where] += n
-        for loc in ((m.group(9),) if is_wait(leaf) else (leaf,)):
+        for loc in ((outer,) if is_wait(leaf) else (leaf,)):
             lm = LOC.match(loc)
             if lm:
                 used_ids[(lm.group(1), ids.get(lm.group(1)))] += n
