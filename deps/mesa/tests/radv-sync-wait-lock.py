@@ -5,7 +5,8 @@
 
 Cuts radv_ps5_sync_ready and radv_ps5_sync_wait_many out of SRC/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c (the real text of the patched driver), compiles them with
 radv-sync-wait-lock.c against the real radv_ps5_wait_pause.h and gpud's real fair lock and release logic, runs it, then runs the mutants (each must fail the test):
-the begin without the sync lock released, the end before the sync lock is released, no begin, no end on the timeout path, a zero threshold, and no slicing of the GPU wait.
+the begin without the sync lock released, the end before the sync lock is released, no begin, no end on the timeout path, a zero threshold, no slicing of the GPU wait, and no request for the
+kick thread's suspend point by the any-wait (Mesa 0145).
 Exit status 0: the test passed and every mutant was killed."""
 import argparse
 import os
@@ -77,6 +78,7 @@ def main():
             ('end under the sync lock', mutate(extract, success_end, '         radv_ps5_wait_pause_end(&pause, ps5wl_gpud_renderer_wait_end);\n         mtx_unlock(&queue->sync_lock);\n         /* A completed Vulkan wait', 'end'), header),
             ('no end on the timeout path', mutate(extract, timeout_end, '         mtx_unlock(&queue->sync_lock);\n         return VK_TIMEOUT;', 'timeout'), header),
             ('threshold 0', extract, mutate(header, 'UINT64_C(20000000)', 'UINT64_C(0)', 'threshold')),
+            ('no suspend point asked for by the any-wait', mutate(extract, '               radv_ps5_kick_urgent_hint();\n', '', 'hint'), header),
             ('no slicing of the GPU wait', mutate(extract, 'pause.tried ? abs_timeout_ns : MIN2(abs_timeout_ns, pause.begun_ns + RADV_PS5_WAIT_PAUSE_NS)', 'abs_timeout_ns', 'slicing'), header),
         ]
         survived = []

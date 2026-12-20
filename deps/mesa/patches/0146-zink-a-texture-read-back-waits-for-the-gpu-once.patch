@@ -1,0 +1,30 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] zink: a texture read-back waits for the GPU once (a read of a texture the context wrote in its open batch flushed and waited for that batch, then copied and waited again)
+
+zink_image_map (a read of an image that is not linear and host visible: glReadPixels, glGetTexImage, vrend's transfer read) did, in this order: `if (zink_resource_usage_is_unflushed_write(res))
+zink_resource_usage_wait(ctx, res, WRITE)`, then the copy into the staging buffer, then zink_fence_wait.  The first is meant to be the multi-context sync ("force multi-context sync"), but a write in
+THIS context's own open batch is unflushed too, and zink_batch_usage_unflushed_wait flushes that batch and zink_wait_on_batch waits for the GPU: a submission and a wait for the work the copy that
+follows could simply be recorded behind in the same batch, where zink_transfer_copy_bufimage's barrier orders it, and zink_fence_wait then flushes and waits ONCE.  Every read-back of a texture
+the context had just drawn into was two submissions and two waits one after the other.  Native RADV does not notice (a submission is tens of microseconds); the console's GPU takes milliseconds to start one:
+the HL2 loads of the 2026-12-20 collector log made 1,412 read-backs per 15 s with vkWaitSemaphores n=2,823 and zink_finish n=1,412 (one wait inside zink_finish, one before it), 8.1 ms each (11.4 s of
+15 s) where one wait is 4 ms (and, with Mesa 0145, much less).
+The wait for the write now only happens for a write another context has not flushed (res->obj->bo->writes.u is not this context's current batch), as before; the same-context case records the copy in
+the open batch.  Host test: gpu-server/tests/zink-readback (Zink 26.2.0 over lavapipe, a Vulkan layer that logs every vkQueueSubmit and gives each a latency): a client that clears a texture and reads a texel,
+100 times: stock Zink makes 2.00 submissions per read-back (mean 8.5 ms at 4 ms a submission; 16.4 ms beside a busy context), with this patch 1.00 (4.3 ms; 8.2 ms beside a busy context), every texel right.
+---
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -3026,8 +3026,11 @@
+ 
+       if (usage & PIPE_MAP_READ) {
+          assert(!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC));
+-         /* force multi-context sync */
+-         if (zink_resource_usage_is_unflushed_write(res))
++         /* force multi-context sync: a write that ANOTHER context has not flushed yet is flushed (and finished) first.  A write in this context's own unflushed batch needs no wait: the
++          * copy below is recorded behind it in the same batch (zink_transfer_copy_bufimage's barrier orders them) and zink_fence_wait flushes the batch and waits for it once.  Waiting for
++          * the write first made every read-back of a texture two submissions and two waits for the GPU, one after the other: on a GPU that takes milliseconds to start a submission
++          * (the PS5 under gpud: 4 ms a wait) a Half-Life 2 load spent 11 s of every 15 s in 1,400 read-backs of 8 ms each. */
++         if (zink_resource_usage_is_unflushed_write(res) && res->obj->bo->writes.u != &ctx->bs->usage)
+             zink_resource_usage_wait(ctx, res, ZINK_RESOURCE_ACCESS_WRITE);
+          zink_transfer_copy_bufimage(ctx, staging_res, res, trans);
+          /* need to wait for rendering to finish */

@@ -88,6 +88,9 @@ static bool radv_ps5_queue_wait_seq(struct radv_ps5_queue *q, uint64_t seq, uint
       usleep(500);
    }
 }
+/* Mesa 0145: a wait for any of several submissions asks the kick thread for its suspend point once (a wait for one asks inside the real radv_ps5_queue_wait_seq, modelled here without it) */
+static atomic_uint kick_hints;
+static void radv_ps5_kick_urgent_hint(void) { atomic_fetch_add(&kick_hints, 1); }
 static struct radv_ps5_sync *radv_ps5_sync_of(struct vk_sync *s) { return container_of(s, struct radv_ps5_sync, base); }
 #define radv_ps5_sync(s) radv_ps5_sync_of(s)
 static struct radv_ps5_queue *radv_ps5_sync_queue(void) { return &the_queue; }
@@ -285,6 +288,8 @@ int main(void)
    o = run(GPU, true, true, 600, 4000, true);
    printf("7 any:              result=%d after %llu ms; B and C completed %u sections\n", o.result, (unsigned long long)o.waited_ms, o.sections_during);
    assert(o.result == VK_SUCCESS && o.sections_during > 100);
+   printf("7 any: the any-wait asked the kick thread for its suspend point %u time(s) in the whole run (the waits for one ask inside radv_ps5_queue_wait_seq, modelled here without it)\n", atomic_load(&kick_hints));
+   assert(atomic_load(&kick_hints) == 1);   /* once for the any-wait, none for the others: radv_ps5_queue_wait_seq asks for a wait for one */
 
    /* the hooks ran with no lock of RADV's held */
    assert(atomic_load(&hooks_with_sync_lock_held) == 0);

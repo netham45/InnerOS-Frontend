@@ -3006,3 +3006,34 @@ sampling cannot read past it (GL_AMD_pinned_memory is used only for coherent/per
 SHARED rgb10 frames in full) and ends with `short_backing`: a 256x256 RGBA TRANSFER3D to and from the host of a 4096-byte backing, with a sentinel in 2 MiB of guest memory around it, is
 refused with status 22 both ways and the sentinel is untouched; with `check_iov_bounds` disabled the FROM_HOST case is accepted and the test fails.  The `create` lines are logged by the core's
 anchor connection (`ctx=2`), so which guest context made a texture is not in the log; by time, 154 of the 201 short ones were created while Spotify played and 47 at other times.
+
+## Why a GL read-back took 8 ms on the console, and the two changes that cut it (2026-12-20; Mesa 0145 and 0146)
+
+**The log.** The HL2 loads of the live collector log (compositor uptime 458-474 s and 639-655 s of the pf213 session, ctx 57 = `hl2_linux`): `gpud submit-trace type` per 15 s window `COPY_TRANSFER3D n=10634 total 12.1 s`,
+`zink_read_map n=1412 avg 8,109 us`, `zink_finish n=1412 avg 4,190 us`, `vkWaitSemaphores n=2823 avg 3,983 us max 7,851 us` (11.2 s), `vkQueueSubmit n=2999`, `zink_flush n=6145`; the GPU idle (`DRAW_VBO` 0.5 s of the
+15 s).  The same ~4 ms average and ~6.9 ms ceiling hold in every window (428 s: n=302 avg 3,858; 444 s: 3,970; 655 s: 3,932).  The guest's sampled `gpud res xfer` lines show the pattern: a 1x1x1 texel
+`to-host` then `from-host` (`COPY_TRANSFER3D`, one mip after another).  Each read-back is therefore **two waits for the GPU, ~4 ms each** (2823 = 2 x 1412 minus one; `vkQueueSubmit` 2999 = 2 x 1412 + 175).
+
+**Why two.** `zink_image_map` (a READ of an image that is not linear and host visible) first `zink_resource_usage_wait`s for an unflushed write ("force multi-context sync"), then copies into a staging buffer, then
+`zink_fence_wait`s.  A write in the context's OWN open batch is unflushed too, so the first wait flushed that batch and waited for the GPU, and the copy then needed a second submission and a second wait.
+Stock Zink does this everywhere; on RADV desktop a submission is tens of microseconds and nobody sees it.  Mesa 0146: the wait is only for a write another context has not flushed; a same-context write
+is followed by the copy in the same batch and one flush and wait.
+
+**Why 4 ms.** The GPU was idle.  0091 made the RADV kick thread make its suspend point once every 6 ms (`RADV_PS5_KICK_INTERVAL_NS`), at once only for a sync-fd export or a drained queue; the console may start a
+submission up to a refresh late unless a suspend point follows it.  A CPU thread blocked in `vkWaitSemaphores` is neither, so it waited for the cadence (6 ms minus the time since the last suspend point).
+The beacon's `gpuq` line says so: `kickwhy=urgent/idle/timed` over 452.4 -> 464.5 s moved +2 / +261 / **+1,838** (87 % timed) for ~2,260 waits.  Mesa 0145: `radv_ps5_queue_wait_seq` (every CPU wait on the
+queue) asks for the next suspend point at once when it begins to block and again when the GPU completed something while it still waits.
+
+**Tests (kvmhost, host only).**  `deps/mesa/tests/radv-wait-kick.py`: the real wait function and the real kick thread (cut out of the patched winsys) over a model of the console in which a submission runs at the
+suspend point that follows it or a refresh later: 60 read-backs wait 5.27 ms on average without the hint, 0.36 ms with it; four mutants killed.  The model is 0091's premise, not a measurement of the console.
+`gpu-server/tests/zink-readback` (the real Zink 26.2.0 over lavapipe, a Vulkan layer that logs every `vkQueueSubmit` and gives each 4 ms): a client that clears a texture and reads a texel back, 100 times:
+**stock Zink 2.00 submissions per read-back (mean 8.5 ms; 16.4 ms beside a context that keeps the queue busy), with 0146 1.00 (4.3 ms; 8.2 ms)**, every texel right.  Build (nothing of it is in the tree): meson >= 1.4,
+Mesa 26.2.0 `-Dgallium-drivers=zink -Dvulkan-drivers= -Dllvm=disabled -Dplatforms= -Dglx=disabled -Degl=enabled -Dgles2=enabled -Dglvnd=enabled` with libglvnd's headers and a libglvnd.pc (the system's libEGL /
+libGL dispatch to it through `__EGL_VENDOR_LIBRARY_FILENAMES`, which is how epoxy's GL 1.0-1.2 lookups reach the same Mesa); `tests/zink-readback/run.py --mesa-prefix <install> --expect-submits 1`.
+Not covered, and why: the vtest winsys of gpud's dialect has no encoded transfers, so a guest cannot put a write and a read-back in one `SUBMIT_CMD2` the way the console's guest does (`COPY_TRANSFER3D`); the
+Mesa client's draw is flushed by the submit's fence before its `TRANSFER_GET`.  The Zink test therefore calls Zink directly.  Console proof is the next load's `submit-trace`: `vkWaitSemaphores n` per `zink_read_map`
+1, `avg_us` well under 4,000, `zink_read_map` total per 15 s, and `kickwhy` urgent up / timed down in the load windows.
+
+**Not changed (and why).**  The read-back still holds gpud's renderer lock while it waits (`virgl-lock busy_permille=821` in the 458 s window: the whole `submit` stage is under it, `SUBMIT_CMD2 submit` avg 8 ms);
+Mesa 0144 lets go only after 20 ms.  With one short wait per read-back the hold is the read-back's own GPU time; if the next log still shows `lockq` waits of other contexts behind read-backs, lowering that
+threshold for read-backs is the next step.

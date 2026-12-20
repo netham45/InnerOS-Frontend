@@ -1,0 +1,73 @@
+From: InnerOS <noreply@inneros.invalid>
+Subject: [PATCH] radv/ps5: a CPU wait on a submission asks the kick thread for its suspend point at once (a Half-Life 2 read-back waited 4 ms for a GPU that was idle: the 6 ms kick cadence)
+
+The 2026-12-20 live collector log (HL2 loads of the pf213 session, compositor uptime 458-474 s and 639-655 s): COPY_TRANSFER3D / TRANSFER_GET read-backs took 11.4 s of every 15 s, 1,412 of them at 8.1 ms
+(gpud's `submit-trace type`: zink_read_map n=1412 avg 8,109 us, vkWaitSemaphores n=2,823 avg 3,983 us max 7,851 us, zink_finish n=1,412 avg 4,190 us max 6,924 us), while the GPU was idle (DRAW_VBO 0.5 s of
+the 15 s).  Every vkWaitSemaphores of a window shows the same ~4 ms average and a ~6.9 ms ceiling whatever else runs.  The beacon's gpuq `kickwhy=urgent/idle/timed` says why: 452.4 -> 464.5 s: urgent +2, idle
++261, timed +1,838 (87 % of the kick thread's suspend points, one for each of the ~2,260 waits of the 12 s).  0091 made the kick thread make its suspend point once every RADV_PS5_KICK_INTERVAL_NS (6 ms), at
+once only for a submission that exports a sync-fd or when every submission made has run; the console may start a submission up to a refresh late unless a suspend point follows it (PS5_Vulkan R68).  A
+CPU thread that blocks on the submission (vkWaitSemaphores, vkWaitForFences: Zink's read-back, a texture read of a game that reads textures back) is neither: it waited for the cadence, 6 ms minus the
+time since the last suspend point, with the GPU idle.
+
+radv_ps5_queue_wait_seq (every CPU wait on the queue: the sync wait of vkWaitSemaphores / vkWaitForFences, the idle waits, the feeder's backlog wait) now calls radv_ps5_kick_urgent_hint() when it begins to block
+and again whenever the GPU completed something while it still waits (an earlier submission's kick may have taken the request).  A wait that does not block (completed already, or the timeout has passed:
+Zink's polls with timeout 0) asks for nothing.  The wait for any of several syncs (VK_SYNC_WAIT_ANY, radv_ps5_sync.c) asks once.  The cadence is unchanged for everything that does not wait.
+Host test: deps/mesa/tests/radv-wait-kick.py (the real wait function and the real kick thread, over a model of the console in which a submission runs at the suspend point that follows it or a refresh
+later: 60 read-backs wait 5.27 ms on average before, 0.36 ms after; four mutants killed) and radv-sync-wait-lock.py (the any-wait asks once; a fifth mutant).  The model is the premise of 0091, not a
+measurement of the console: console proof is the next log's gpuq `kickwhy` (urgent up, timed down in the load windows) and `vkWaitSemaphores` avg_us.  radv_ps5_winsys.c / radv_ps5_sync.c are in
+winsys/ (denied by cache_id.py): the RADV cache id does not change.
+---
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -676,6 +676,11 @@
+ #define RADV_PS5_FINE_NS UINT64_C(4000000)
+ #define RADV_PS5_FINE_SLEEP_US 100
+ 
++/* A CPU thread that waits for a submission does not wait for the kick thread's cadence (radv_ps5_suspend.h: at most one suspend point every RADV_PS5_KICK_INTERVAL_NS): the console
++ * may start a submission up to a refresh late unless a suspend point follows it (PS5_Vulkan R68; 0091), so a wait on a submission the kick thread had not yet followed with one lasted up
++ * to 6 ms longer than the GPU's work (a Half-Life 2 load made 1,400 read-backs per 15 s, two waits each: 87 % of the kick thread's suspend points in that window were the timed ones, and
++ * a wait took 4 ms on average, 6.9 ms at most, with the GPU idle).  The wait asks for the next suspend point at once when it begins to block, and again whenever the GPU completed
++ * something while it still waits (an earlier submission's kick may have taken the request).  A wait that does not block (the timeout already passed: Zink's polls) asks for nothing. */
+ bool
+ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
+ {
+@@ -687,6 +692,7 @@
+    const uint64_t fine_until = spin_until + RADV_PS5_FINE_NS;
+    uint64_t progress_at = now;
+    uint64_t last = completed;
++   bool hinted = false;
+    for (;;) {
+       completed = radv_ps5_queue_poll(queue);
+       if (completed >= seq)
+@@ -694,6 +700,10 @@
+       now = os_time_get_nano();
+       if (now >= abs_timeout_ns)
+          return false;
++      if (!hinted || completed != last) {
++         hinted = true;
++         radv_ps5_kick_urgent_hint();
++      }
+       if (completed != last) {
+          last = completed;
+          progress_at = now;
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_sync.c
+@@ -193,6 +193,7 @@
+    struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
+    const bool any = flags & VK_SYNC_WAIT_ANY;
+    struct radv_ps5_wait_pause pause;
++   bool hinted = false; /* a wait for any of several submissions asks for the suspend point once; the single wait does in radv_ps5_queue_wait_seq */
+ 
+    radv_ps5_wait_pause_init(&pause, os_time_get_nano());
+    mtx_lock(&queue->sync_lock);
+@@ -247,6 +248,10 @@
+          const uint64_t until_ns = pause.tried ? abs_timeout_ns : MIN2(abs_timeout_ns, pause.begun_ns + RADV_PS5_WAIT_PAUSE_NS);
+          mtx_unlock(&queue->sync_lock);
+          if (any) {
++            if (!hinted) {
++               hinted = true;
++               radv_ps5_kick_urgent_hint();
++            }
+             radv_ps5_sleep_us(100);
+          } else if (!radv_ps5_queue_wait_seq(queue, need, until_ns)) {
+             const uint64_t after = os_time_get_nano();
