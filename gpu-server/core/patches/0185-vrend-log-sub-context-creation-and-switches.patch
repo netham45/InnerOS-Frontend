@@ -1,0 +1,151 @@
+Subject: [PATCH] vrend: the console log says what a guest context did with its sub contexts
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -974,6 +974,10 @@
+    struct vrend_sub_context *sub0;
+ 
+    int ctx_id;
++   /* What the guest did with its sub contexts (CREATE_SUB_CTX / SET_SUB_CTX / DESTROY_SUB_CTX), counted under the renderer lock and logged by vrend_renderer_*_sub_ctx and
++    * vrend_destroy_context: the command stream has no reply, so a refused create is otherwise invisible to the guest and to the log. */
++   uint32_t sub_creates, sub_create_failed, sub_destroys;
++   uint32_t sub_sets, sub_set_switched, sub_set_missing, sub_set_make_current_failed;
+    /* has this ctx gotten an error? */
+    bool in_error;
+    bool ctx_switch_pending;
+@@ -10153,8 +10157,27 @@
+ }
+ #endif
+ 
++/* The first `limit` events of a kind, then each power of two. */
++static bool vrend_sub_ctx_say_due(uint32_t n, uint32_t limit)
++{
++   return n <= limit || (n & (n - 1u)) == 0;
++}
++
++static unsigned vrend_sub_ctx_count(const struct vrend_context *ctx)
++{
++   unsigned n = 0;
++
++   list_for_each_entry(struct vrend_sub_context, sub, &ctx->sub_ctxs, head)
++      n++;
++   return n;
++}
++
+ void vrend_destroy_context(struct vrend_context *ctx)
+ {
++   if (ctx->ctx_id && (ctx->sub_creates || ctx->sub_sets))
++      VREND_SAY("sub-ctx summary ctx=%u name=%.24s created=%u failed=%u destroyed=%u sets=%u switched=%u missing=%u make_current_failed=%u subs_left=%u",
++                (unsigned)ctx->ctx_id, ctx->debug_name, ctx->sub_creates, ctx->sub_create_failed, ctx->sub_destroys, ctx->sub_sets, ctx->sub_set_switched,
++                ctx->sub_set_missing, ctx->sub_set_make_current_failed, vrend_sub_ctx_count(ctx));
+    bool switch_0 = (ctx == current_ctx);
+    struct vrend_context *cur = current_ctx;
+    if (switch_0) {
+@@ -15977,12 +16000,15 @@
+    return vrend_create_sub_gl_context(true);
+ }
+ 
+-static bool vrend_init_sub_ctx(struct vrend_context *ctx, int sub_ctx_id,
+-                               virgl_gl_context prepared)
++/* The same, naming the stage that failed in *why (alloc, create-gl-context, make-current); *why = "exists" when the id was already there (and true is returned). */
++static bool vrend_init_sub_ctx_why(struct vrend_context *ctx, int sub_ctx_id,
++                                   virgl_gl_context prepared, const char **why)
+ {
+    list_for_each_entry(struct vrend_sub_context, sub, &ctx->sub_ctxs, head) {
+       if (sub->sub_ctx_id == sub_ctx_id) {
+          assert(!prepared);
++         if (why)
++            *why = "exists";
+          return true;
+       }
+    }
+@@ -15991,6 +16017,8 @@
+    if (!sub) {
+       if (prepared)
+          vrend_clicbs->destroy_gl_context(prepared);
++      if (why)
++         *why = "alloc";
+       return false;
+    }
+ 
+@@ -16006,12 +16034,16 @@
+    vrend_native_end(native);
+    if (!sub->gl_context) {
+       free(sub);
++      if (why)
++         *why = "create-gl-context";
+       return false;
+    }
+    sub->parent = ctx;
+    if (vrend_clicbs->make_current(sub->gl_context)) {
+       vrend_clicbs->destroy_gl_context(sub->gl_context);
+       free(sub);
++      if (why)
++         *why = "make-current";
+       return false;
+    }
+ 
+@@ -16061,9 +16093,25 @@
+    return true;
+ }
+ 
++static bool vrend_init_sub_ctx(struct vrend_context *ctx, int sub_ctx_id,
++                               virgl_gl_context prepared)
++{
++   return vrend_init_sub_ctx_why(ctx, sub_ctx_id, prepared, NULL);
++}
++
+ void vrend_renderer_create_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
+ {
+-   vrend_init_sub_ctx(ctx, sub_ctx_id, NULL);
++   const char *why = NULL;
++   const bool ok = vrend_init_sub_ctx_why(ctx, sub_ctx_id, NULL, &why);
++   const bool exists = ok && why;
++
++   ctx->sub_creates++;
++   if (!ok)
++      ctx->sub_create_failed++;
++   if (ok ? ctx->sub_creates <= 16 : vrend_sub_ctx_say_due(ctx->sub_create_failed, 64))
++      VREND_SAY("sub-ctx create ctx=%u name=%.24s sub=%d %s%s%s subs=%u (#%u failed=%u)", (unsigned)ctx->ctx_id, ctx->debug_name, sub_ctx_id,
++                ok ? (exists ? "exists" : "ok") : "FAILED", ok ? "" : " stage=", ok ? "" : (why ? why : "?"), vrend_sub_ctx_count(ctx),
++                ctx->sub_creates, ctx->sub_create_failed);
+ }
+ 
+ unsigned vrend_context_has_debug_flag(const struct vrend_context *ctx, enum virgl_debug_flags flag)
+@@ -16091,6 +16139,7 @@
+          if (ctx->sub == sub) {
+             ctx->sub = ctx->sub0;
+          }
++         ctx->sub_destroys++;
+          vrend_destroy_sub_context(sub, ctx->ctx_id != 0);
+          vrend_clicbs->make_current(ctx->sub->gl_context);
+          break;
+@@ -16101,9 +16150,26 @@
+ void vrend_renderer_set_sub_ctx(struct vrend_context *ctx, int sub_ctx_id)
+ {
+    struct vrend_sub_context *sub = vrend_renderer_find_sub_ctx(ctx, sub_ctx_id);
+-   if (sub && ctx->sub != sub) {
++   ctx->sub_sets++;
++   if (!sub) {
++      /* the guest switched to a sub context the host does not have (its create failed, or it was destroyed): the command is dropped and the guest is not told */
++      if (vrend_sub_ctx_say_due(++ctx->sub_set_missing, 64))
++         VREND_SAY("sub-ctx set MISSING ctx=%u name=%.24s sub=%d current=%d (#%u)", (unsigned)ctx->ctx_id, ctx->debug_name, sub_ctx_id,
++                   ctx->sub ? ctx->sub->sub_ctx_id : -1, ctx->sub_set_missing);
++      return;
++   }
++   if (ctx->sub != sub) {
++      const int from = ctx->sub ? ctx->sub->sub_ctx_id : -1;
++
+       ctx->sub = sub;
+-      vrend_clicbs->make_current(sub->gl_context);
++      ctx->sub_set_switched++;
++      if (vrend_clicbs->make_current(sub->gl_context)) {
++         if (vrend_sub_ctx_say_due(++ctx->sub_set_make_current_failed, 64))
++            VREND_SAY("sub-ctx set make_current FAILED ctx=%u name=%.24s sub=%d from=%d (#%u)", (unsigned)ctx->ctx_id, ctx->debug_name, sub_ctx_id, from,
++                      ctx->sub_set_make_current_failed);
++      } else if (ctx->sub_set_switched <= 8) {
++         VREND_SAY("sub-ctx set ctx=%u name=%.24s sub=%d from=%d (#%u)", (unsigned)ctx->ctx_id, ctx->debug_name, sub_ctx_id, from, ctx->sub_set_switched);
++      }
+    }
+ }
+ 
