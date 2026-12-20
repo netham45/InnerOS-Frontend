@@ -1,0 +1,92 @@
+vrend: the Venus linear alias names the GL step that failed, and its refusals and imports reach the collector.
+
+Console pf206 (frontend pf257, which carries 0175): vkcube still refused. The set-type of KWin's
+500x500 image (virgl format 308, R10G10B10X2, stride 2048, map 1024000) came back errno 45
+(EOPNOTSUPP) with `reason="(none)"`, and the 0175 stderr line was nowhere in the log: gpud writes
+vrend's ERROR lines to stderr, which the console collector gets only in a --log-fwd build (CI does
+not pass it), and the render worker's message buffer is per thread, so the failing submit's own
+thread never sees them. Every errno 45 of that function is one of its own refusals, so the reason
+exists but is invisible.
+
+- The refusals' ERROR lines ("venus linear alias refused: ...") now also go to ps5log from gpud's
+  virgl log callback (vtest.c), as the "vkr: venus " INFO lines already do.
+- Each GL step of the import (create memory object, import fd, gen texture, tex storage) records
+  its name and glGetError value; a failure there is logged with them (it was one generic line, and
+  the fd/GL cases returned without a number at all).
+- A successful import logs one INFO line (the first 16, then every 256th): the guest's format,
+  size, stride, allocation, the Vulkan format Zink reported and the swap_rb decision.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -15221,18 +15221,23 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    int fd = dup(res->fd);
+    int ret = EOPNOTSUPP;
+    const char *why = NULL; /* set once the refusal has been logged with its numbers */
++   GLenum glerr = GL_NO_ERROR;
++   const char *step = "no GL context or fd";
+    if (fd < 0 || eglGetCurrentContext() == EGL_NO_CONTEXT)
+       goto fail;
++   step = "glCreateMemoryObjectsEXT";
+    glCreateMemoryObjectsEXT(1, &gr->memobj);
+-   if (!gr->memobj || glGetError() != GL_NO_ERROR)
++   if (!gr->memobj || (glerr = glGetError()) != GL_NO_ERROR)
+       goto fail;
+    gr->storage_bits |= VREND_STORAGE_GL_MEMOBJ;
+    const GLint dedicated = GL_TRUE;
+    glMemoryObjectParameterivEXT(gr->memobj, GL_DEDICATED_MEMORY_OBJECT_EXT, &dedicated);
++   step = "glImportMemoryFdEXT";
+    glImportMemoryFdEXT(gr->memobj, res->map_size, GL_HANDLE_TYPE_OPAQUE_FD_EXT, fd);
+-   if (glGetError() != GL_NO_ERROR)
++   if ((glerr = glGetError()) != GL_NO_ERROR)
+       goto fail;
+    fd = -1; /* ownership transferred to GL on successful import */
++   step = "glGenTextures";
+    glGenTextures(1, &gr->gl_id);
+    if (!gr->gl_id)
+       goto fail;
+@@ -15240,12 +15245,13 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    gr->storage_bits |= VREND_STORAGE_GL_TEXTURE | VREND_STORAGE_GL_IMMUTABLE;
+    glBindTexture(GL_TEXTURE_2D, gr->gl_id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
++   step = "glTexStorageMem2DEXT";
+    glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, format->gl_internal,
+                         args->width, args->height, gr->memobj, 0);
+    if (format->alpha_one)
+       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+-   if (glGetError() != GL_NO_ERROR)
++   if ((glerr = glGetError()) != GL_NO_ERROR)
+       goto fail;
+ 
+    typedef int (*query_fn)(EGLDisplay, EGLContext,
+@@ -15297,6 +15303,15 @@ vrend_venus_import_alias(struct vrend_context *ctx, struct virgl_resource *res,
+    /* The image keeps the guest's bytes; when the GL texture names red and blue the other way round the sampler
+     * exchanges them (vrend_create_sampler_view). */
+    gr->venus_swap_rb = swap_rb;
++   {
++      /* forwarded to the collector by gpud's log callback ("vkr: venus " prefix) */
++      static unsigned imported;
++      const unsigned seen = __atomic_fetch_add(&imported, 1, __ATOMIC_RELAXED);
++      if (seen < 16 || (seen & 255u) == 255u)
++         virgl_info("vkr: venus linear alias imported: ctx %u format %u %ux%u stride %llu map %llu zink-format %u swap_rb %d (count %u)\n",
++                    ctx->ctx_id, args->format, args->width, args->height, (unsigned long long)stride,
++                    (unsigned long long)res->map_size, proof.format, (int)swap_rb, seen + 1);
++   }
+    gr->is_imported = false; /* no EGL R/B swap: the exchange above is the only one. */
+    if (native)
+       vrend_native_end(native);
+@@ -15308,7 +15323,13 @@ fail:
+    vrend_renderer_resource_destroy(gr);
+    if (native)
+       vrend_native_end(native);
+-   return why ? ret : vrend_venus_alias_refuse(ctx, args, "GL import failed", ret);
++   if (!why) {
++      char detail[160];
++      snprintf(detail, sizeof(detail), "%s failed (GL error 0x%x, fd %d, map %llu)", step, (unsigned)glerr,
++               fd, (unsigned long long)res->map_size);
++      return vrend_venus_alias_refuse(ctx, args, detail, ret);
++   }
++   return ret;
+ }
+ #endif
+ 

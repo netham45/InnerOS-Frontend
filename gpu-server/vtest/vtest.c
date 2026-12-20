@@ -1695,6 +1695,9 @@ static void gpud_virgl_log(enum virgl_log_level_flags level, const char *message
      * are INFO: they were dropped here, so the log never carried them.  Only that prefix is forwarded; the rest of INFO stays quiet. */
     if (level == VIRGL_LOG_LEVEL_INFO && !strncmp(message, "vkr: venus ", 11))
         ps5log("gpud %s", message);
+    /* The collector gets ps5log, not the process's stderr (that is forwarded only by --log-fwd builds): the Venus linear alias's refusals (patch 0175/0176, already rate limited) say why a guest window was skipped. */
+    if (level == VIRGL_LOG_LEVEL_ERROR && !strncmp(message, "venus linear alias refused", 26))
+        ps5log("gpud %s", message);
     if (level >= VIRGL_LOG_LEVEL_WARNING)
         gpud_msgs_add(&gpud_vrend_msgs, message);
     if (level >= VIRGL_LOG_LEVEL_ERROR) {
