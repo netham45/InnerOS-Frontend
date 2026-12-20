@@ -1,0 +1,100 @@
+From: ps5wl contributors
+Subject: [PATCH] vrend: a link job holds the locks of the GL shaders it links
+
+Programs that share a GL shader object link on different workers at the same time. Mesa's glLinkProgram compiles a shader whose source its disk cache has seen
+(COMPILE_SKIPPED by glCompileShader) at the first link that needs it, and two threads doing that to one shader object free and rebuild its IR under each
+other: pf292 crashed in _mesa_ast_to_hir (NULL instruction list) on the thread vrend-gl-jobs, called from glLinkProgram -> st_link_shader ->
+_mesa_glsl_compile_shader.  The link job lists its shader ids; the worker takes the (striped, ordered) locks of them around the link.
+
+--- a/src/vrend/vrend_renderer.c	2026-12-20 07:56:01.522249407 -0700
++++ b/src/vrend/vrend_renderer.c	2026-12-20 07:56:01.525916071 -0700
+@@ -1779,8 +1779,13 @@
+    uint64_t key[2];
+    enum vrend_binary_outcome binary;
+    bool binary_saved;
++   GLuint shaders[PIPE_SHADER_TYPES];   /* link: the GL shaders attached to the program (see vrend_shader_locks_take) */
++   unsigned nshaders;
+ };
+ 
++#define VREND_SHADER_LOCKS 64
++static pthread_mutex_t vrend_shader_locks[VREND_SHADER_LOCKS];   /* initialised by vrend_async_init */
++
+ static struct vrend_context *vrend_native_begin(struct vrend_context *ctx);
+ static void vrend_native_end(struct vrend_context *ctx);
+ /* defined with the GL calls it makes */
+@@ -2156,6 +2161,8 @@
+ /* The renderer starts: workers may be made again. */
+ static void vrend_async_init(void)
+ {
++   for (unsigned i = 0; i < VREND_SHADER_LOCKS; i++)
++      pthread_mutex_init(&vrend_shader_locks[i], NULL);
+    pthread_mutex_lock(&vrend_async_lock);
+    vrend_async_stopping = vrend_async_broken = false;
+    pthread_mutex_unlock(&vrend_async_lock);
+@@ -3222,6 +3229,37 @@
+    return lret != GL_FALSE;
+ }
+ 
++/* Programs that share a GL shader object link on different workers at the same time.  Mesa's glLinkProgram can compile the shader then (a shader whose source its disk cache has
++ * seen is not compiled by glCompileShader, only at the first link that needs it: COMPILE_SKIPPED), and two threads doing that to one shader object free and rebuild its IR under each
++ * other: pf292 crashed in _mesa_ast_to_hir (a NULL instruction list) on the thread vrend-gl-jobs, called from glLinkProgram -> st_link_shader -> _mesa_glsl_compile_shader.  GL leaves
++ * the use of one shader object by two threads to the application: a link holds the locks of its shaders (by shader id modulo VREND_SHADER_LOCKS, in ascending order), which costs
++ * nothing for programs that share none. */
++static unsigned vrend_shader_locks_take(const struct vrend_gl_job *job, unsigned *held)
++{
++   unsigned n = 0;
++   for (unsigned i = 0; i < job->nshaders; i++) {
++      const unsigned stripe = job->shaders[i] % VREND_SHADER_LOCKS;
++      unsigned at = 0;
++      while (at < n && held[at] < stripe)
++         at++;
++      if (at < n && held[at] == stripe)
++         continue;
++      for (unsigned j = n; j > at; j--)
++         held[j] = held[j - 1];
++      held[at] = stripe;
++      n++;
++   }
++   for (unsigned i = 0; i < n; i++)
++      pthread_mutex_lock(&vrend_shader_locks[held[i]]);
++   return n;
++}
++
++static void vrend_shader_locks_drop(const unsigned *held, unsigned n)
++{
++   for (unsigned i = n; i > 0; i--)
++      pthread_mutex_unlock(&vrend_shader_locks[held[i - 1]]);
++}
++
+ /* The GL calls of a job.  A worker runs them with its own share-group context current (the caller does when no worker could be made); the jobs this one
+  * lists as dependencies are over. */
+ static void vrend_async_run(struct vrend_gl_job *job)
+@@ -3247,6 +3285,8 @@
+          job->ok = false;
+          break;
+       }
++      unsigned held[PIPE_SHADER_TYPES];
++      const unsigned nheld = vrend_shader_locks_take(job, held);
+ #ifdef VREND_BINARY_CACHE
+       linked = false;
+       if (job->use_binary) {
+@@ -3263,6 +3303,7 @@
+ #else
+       linked = vrend_link_gl_program(job->id);
+ #endif
++      vrend_shader_locks_drop(held, nheld);
+       job->ok = linked;
+       if (!linked)
+          job->log = vrend_gl_info_log(job->id, false);
+@@ -3661,6 +3702,11 @@
+       if (gs) vrend_gl_job_add_dep(link_job, gs->compile_job);
+       if (tcs) vrend_gl_job_add_dep(link_job, tcs->compile_job);
+       if (tes) vrend_gl_job_add_dep(link_job, tes->compile_job);
++      link_job->shaders[link_job->nshaders++] = vs->id;
++      link_job->shaders[link_job->nshaders++] = fs->id;
++      if (gs) link_job->shaders[link_job->nshaders++] = gs->id;
++      if (tcs) link_job->shaders[link_job->nshaders++] = tcs->id;
++      if (tes) link_job->shaders[link_job->nshaders++] = tes->id;
+ #ifdef VREND_BINARY_CACHE
+       vrend_binary_init();
+       if (vrend_binary_dir[0]) {
