@@ -15,13 +15,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define GPUD_QUERY_RETRY_LOCK_MS 1u     /* the poll did not run: the renderer lock is held or queued for; it comes free within a few ms */
+#define GPUD_QUERY_RETRY_LOCK_MS 1u     /* the poll did not run: the renderer lock is held or queued for, or a peer's submit holds a resource this context shares; both end within a few ms */
 #define GPUD_QUERY_RETRY_MAX_MS 20u     /* the longest wait between polls of a fence whose queries stay unavailable */
 
 /* Milliseconds until the next poll.  failures counts the polls in a row (this one included, so at least 1) that did not retire the context's
- * fences.  lock_busy: the poll could not take the renderer lock, so no query was looked at: ask again in a millisecond, whatever the count
- * (the holder lets go within one submit).  Otherwise vrend ran the poll and found a query without a result: 1, 1, 2, 2, 4, 4, 8, 8, 16, 16
- * and then the longest wait, so a result that is slow to appear costs a few polls and a stuck one a poll every 20 ms. */
+ * fences.  lock_busy: the poll did not look at a query because the renderer lock was not free to it or another connection was inside a submit
+ * on a resource this context shares: ask again in a millisecond, whatever the count (the holder lets go within one submit).  Otherwise vrend
+ * ran the poll and found a query without a result: 1, 1, 2, 2, 4, 4, 8, 8, 16, 16 and then the longest wait, so a result that is slow to
+ * appear costs a few polls and a stuck one a poll every 20 ms. */
 static inline uint32_t gpud_query_retry_ms(unsigned failures, bool lock_busy)
 {
     if (lock_busy)
