@@ -5878,6 +5878,42 @@ static void virgl_wake_queries(const uint32_t *ids, size_t count)
     GPUD_PF_UNLOCK(&clients_lock, GPUD_LOCK_CLIENTS);
 }
 
+/* The owner's poll of its query-gated fences touches nothing of its connection's resources but the context's own query objects (glGetQueryObject) and the guest buffers the
+ * results are copied into, so it reserves those buffers (vrend names them: patch 0181), when another connection shares them, and not every resource the connection shares.
+ * The shared set is the frame buffers and window pixmaps a compositor imports from its clients: reserving all of them made the poll wait for the whole submit of a game that
+ * draws into one (and the game's next submit wait for the poll).  A result buffer only this connection uses is protected as before by virgl_submitting (virgl_attach_ref
+ * refuses to share it while the owner's access set is in use).  More result buffers than VIRGL_QUERY_CLAIM_MAX: reserve everything, as before.
+ * Returns false, reserving nothing, when another connection is inside a submit on a result buffer the two share. */
+#define VIRGL_QUERY_CLAIM_MAX 8
+static bool virgl_claim_query_resources(struct client *c, struct gpud_virgl_resource **claimed, unsigned *n, bool *wide)
+{
+    uint32_t ids[VIRGL_QUERY_CLAIM_MAX];
+    const unsigned want = virgl_renderer_context_query_resources(c->virgl_ctx, ids, VIRGL_QUERY_CLAIM_MAX);
+    *n = 0;
+    *wide = want > VIRGL_QUERY_CLAIM_MAX;
+    if (*wide) return true;
+    for (unsigned i = 0; i < want; i++) {
+        struct virgl_ref *ref = virgl_owned_ref(c, ids[i]);
+        if (!ref || !ref->shared_link) continue;
+        struct gpud_virgl_resource *res = ref->resource;
+        if (virgl_resource_in_native_use(res) || res->backing_busy) return false;
+        claimed[(*n)++] = res;
+    }
+    for (unsigned i = 0; i < *n; i++) *virgl_access_owner(claimed[i]) = c;
+    return true;
+}
+
+static void virgl_release_query_resources(struct client *c, struct gpud_virgl_resource **claimed, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        struct client **owner = virgl_access_owner(claimed[i]);
+        if (*owner == c) {
+            *owner = NULL;
+            virgl_signal_native_waiters(virgl_access_waiters(claimed[i]));
+        }
+    }
+}
+
 static bool virgl_poll_client_queries(struct client *c, bool *retry, bool *peer_busy)
 {
     char buf[32];
@@ -5893,21 +5929,25 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry, bool *peer_
             serviced = false;
             goto out;
         }
-        if (virgl_shared_blocker(c)) {
+        struct gpud_virgl_resource *claimed[VIRGL_QUERY_CLAIM_MAX];
+        unsigned nclaimed = 0;
+        bool wide = false;
+        if (!virgl_claim_query_resources(c, claimed, &nclaimed, &wide) || (wide && virgl_shared_blocker(c))) {
             *retry = true;
-            *peer_busy = true;   /* another connection is inside a submit that uses a resource this context shares: it lets go when that submit ends */
+            *peer_busy = true;   /* another connection is inside a submit on a resource this poll needs: it lets go when that submit ends */
             virgl_end();
             goto out;
         }
         /* A foreign BACKING proof must not bind this context while it
          * owns a native query span. Query bytes are copied after reacquire. */
         c->virgl_submitting = true;
-        virgl_claim_shared(c, false);
+        if (wide) virgl_claim_shared(c, false);
         virgl_unlock_armed = true;
         *retry = virgl_renderer_poll_context_query_fences(c->virgl_ctx);
         virgl_unlock_armed = false;
         c->virgl_submitting = false;
-        virgl_release_shared(c);
+        if (wide) virgl_release_shared(c);
+        else virgl_release_query_resources(c, claimed, nclaimed);
         virgl_signal_native_waiters(&c->virgl_submit_waiters);
         virgl_end();
     }

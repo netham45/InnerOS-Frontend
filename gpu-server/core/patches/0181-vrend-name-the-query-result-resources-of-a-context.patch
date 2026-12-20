@@ -1,0 +1,113 @@
+Subject: [PATCH] vrend: name the guest resources a context's pending queries write their results into
+
+The owner's poll of its query-gated fences (vtest.c virgl_poll_client_queries, patches 0084/0100) reserved every resource its connection shares before it let go of the
+embedder's lock around the native query reads, although it touches nothing but the context's own query objects and the result buffers they copy into.  A game's frame buffer
+that the desktop compositor imports is such a shared resource: while the game's connection was inside a submit on it the compositor's poll could not run, and the
+compositor's fence waited for the whole submit (the Half-Life 2 session of 2026-12-20: a composite fence 20 ms late, every frame).
+
+A query remembers the guest's id of its result buffer (res_handle), and virgl_renderer_context_query_resources() returns the distinct ids of the queries still on the
+context's waiting list (the list vrend_check_context_queries walks, the owner's thread only), so the embedder reserves exactly those.
+
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -228,6 +228,7 @@
+    struct vrend_context *ctx;
+    int sub_ctx_id;
+    struct vrend_resource *res;
++   uint32_t res_handle;         /* the guest's id of res, the buffer vrend_check_query writes the result into */
+    bool fake_samples_passed;
+    bool ended;                  /* END_QUERY has run since the last BEGIN_QUERY */
+    uint64_t end_flush_seq;      /* the sub context's flush_seq at END_QUERY: while it is unchanged the query is in the host driver's unsubmitted batch */
+@@ -14031,6 +14032,31 @@
+       perror("failed to write to sync wake\n");
+    return retry;
+ }
++
++/* ps5wl: the guest resources that the context's queries still waiting for a result write them into (vrend_check_query copies the result into the resource's iov).  The owner's
++ * poll of its query-gated fences touches nothing else of the connection's resources: no draw, no copy, only glGetQueryObject on the context's own query objects and that copy,
++ * so the embedder reserves exactly these (the ones other connections share) and not every shared resource of the connection: a peer's submit on a frame buffer this context
++ * only samples no longer holds the poll, and the poll no longer holds the peer.  Stores up to `max` distinct ids and returns how many distinct ids there are (more than max: the
++ * caller falls back to reserving everything).  The owner's thread only: the list is the one vrend_check_context_queries walks. */
++unsigned vrend_context_waiting_query_resources(struct vrend_context *ctx, uint32_t *ids, unsigned max)
++{
++   unsigned n = 0;
++   list_for_each_entry(struct vrend_query, query, &ctx->waiting_query_list, waiting_queries) {
++      bool seen = false;
++      for (unsigned i = 0; i < n && i < max; i++) {
++         if (ids[i] == query->res_handle) {
++            seen = true;
++            break;
++         }
++      }
++      if (seen)
++         continue;
++      if (n < max)
++         ids[n] = query->res_handle;
++      n++;
++   }
++   return n;
++}
+ #endif
+ 
+ void vrend_renderer_check_fences(void)
+@@ -14373,6 +14399,7 @@
+    q->ctx = ctx;
+    q->sub_ctx_id = ctx->sub->sub_ctx_id;
+    q->fake_samples_passed = fake_samples_passed;
++   q->res_handle = res_handle;
+ 
+    vrend_resource_reference(&q->res, res);
+ 
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -283,6 +283,8 @@
+                                   size_t *wake_count);
+ bool vrend_poll_context_query_fences(struct vrend_context *ctx);
+ bool vrend_poll_guest_context_queries(struct virgl_context *ctx);
++unsigned vrend_context_waiting_query_resources(struct vrend_context *ctx, uint32_t *ids, unsigned max);
++unsigned vrend_guest_context_query_resources(struct virgl_context *ctx, uint32_t *ids, unsigned max);
+ #endif
+ void vrend_destroy_context(struct vrend_context *ctx);
+ struct virgl_context *vrend_renderer_context_create(uint32_t handle,
+--- a/src/vrend/vrend_decode.c
++++ b/src/vrend/vrend_decode.c
+@@ -2150,6 +2150,12 @@
+    struct vrend_decode_ctx *dctx = (struct vrend_decode_ctx *)ctx;
+    return vrend_poll_context_query_fences(dctx->grctx);
+ }
++
++unsigned vrend_guest_context_query_resources(struct virgl_context *ctx, uint32_t *ids, unsigned max)
++{
++   struct vrend_decode_ctx *dctx = (struct vrend_decode_ctx *)ctx;
++   return vrend_context_waiting_query_resources(dctx->grctx, ids, max);
++}
+ #endif
+ 
+ static int vrend_decode_ctx_get_fencing_fd(UNUSED struct virgl_context *ctx)
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -417,6 +417,12 @@
+    return ctx && vrend_poll_guest_context_queries(ctx);
+ }
+ 
++unsigned virgl_renderer_context_query_resources(uint32_t ctx_id, uint32_t *ids, unsigned max)
++{
++   struct virgl_context *ctx = ctx_id ? virgl_context_lookup(ctx_id) : NULL;
++   return ctx ? vrend_guest_context_query_resources(ctx, ids, max) : 0;
++}
++
+ virgl_renderer_gl_context virgl_renderer_prepare_guest_gl(const char *name)
+ {
+    if (!state.vrend_initialized || !state.winsys_initialized)
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -432,6 +432,9 @@
+ bool virgl_renderer_poll_ready_guest_fences(uint32_t *wake, size_t max_wake, size_t *count);
+ /* Called by the named context's owner. A true return requests a retry. */
+ bool virgl_renderer_poll_context_query_fences(uint32_t ctx_id);
++/* The guest resource ids the named context's queries without a result write into: at most max are stored, the return value is how many distinct ids there are.
++ * Called by the named context's owner, like virgl_renderer_poll_context_query_fences. */
++unsigned virgl_renderer_context_query_resources(uint32_t ctx_id, uint32_t *ids, unsigned max);
+ 
+ /* Prepare on the owning client thread after EGL initialization. Publish
+  * under the registry lease; consumes prepared on success or failure. */
