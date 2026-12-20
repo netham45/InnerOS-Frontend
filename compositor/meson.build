@@ -12,7 +12,7 @@ wlroots = dependency('wlroots-0.20', version: '=0.20.2', static: static_deps)
 wayland_server = dependency('wayland-server', version: '>=1.24.0', static: static_deps)
 xkbcommon = dependency('xkbcommon', static: static_deps)
 
-sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/runtime.c', 'src/quitprompt.c']
+sources = ['src/ps5wl.c', 'src/guest_pointer.c', 'src/guest_mouse.c', 'src/audio/audio.c', 'src/keyroute.c', 'src/session.c', 'src/session_thread.c', 'src/runtime.c', 'src/quitprompt.c']
 deps = [wlroots, wayland_server, xkbcommon, dependency('pixman-1', static: static_deps), dependency('threads')]
 pulse = dependency('ps5wl-pulse', static: true)
 kernel_copy_link_args = []
@@ -390,6 +390,10 @@ if not meson.is_cross_build()
   test('quitprompt', prompt_test)
   session_test = executable('session-test', ['tests/session.c', 'src/session.c'], dependencies: [wlroots, wayland_server])
   test('session', session_test, timeout: 30)
+  # The session thread over the real session state machine, with a "wlroots thread" stalled for seconds (tests/session-thread-host.sh runs it under ThreadSanitizer).
+  session_thread_test = executable('session-thread-test', ['tests/session-thread-host.c', 'src/session_thread.c', 'src/session.c'],
+    include_directories: include_directories('src'), dependencies: [wlroots, wayland_server, dependency('threads')])
+  test('session-thread', session_thread_test, timeout: 60)
   runtime_test = executable('session-runtime-test', ['tests/session-runtime.c', 'src/runtime.c'])
   test('session-runtime', runtime_test)
   session_halt_refusal = executable('session-halt-refusal-test',

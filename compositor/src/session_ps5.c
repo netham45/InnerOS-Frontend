@@ -2713,7 +2713,7 @@ int ps5wl_session_diag_stop(void) {
 }
 
 void ps5wl_session_diag_cleanup(void) {
-	/* Main-loop-only: remove its fd source after the session worker has
+	/* Session-thread-only (the loop its fd source is on): remove it after the session worker has
 	 * stopped the diagnostic thread, or on a pre-attach failure. */
 	if (ps5wl_session_diag_stop())
 		return;

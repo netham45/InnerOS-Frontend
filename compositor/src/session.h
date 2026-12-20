@@ -10,15 +10,15 @@
  * ops of core/include/lkl_core_abi.h; see session_ps5.c).  The state machine here is plain C over a wl_event_loop, so a
  * host test can drive it with a fake guest (tests/session.c).
  *
- * Threading: on the PS5 only session_start_async.c owns attach/donate/boot
- * on a worker; the main loop never touches session state until that worker
- * completes. Quit/teardown then run on the compositor's event-loop thread;
- * HALT/DETACH are synchronous only while leaving the compositor. Host and
- * command-backed sessions start synchronously on the event-loop thread.
+ * Threading: the session lives on the loop of the session thread (session_thread.h), never on the wlroots thread. On the PS5
+ * only session_start_async.c owns attach/donate/boot on a worker; nothing touches session state until that worker completes.
+ * Quit/teardown then run on the session thread; HALT/DETACH block only that thread. Host and command-backed sessions start
+ * synchronously before the session thread runs. ps5wl_session_state may be read from any thread.
  */
 #ifndef PS5WL_SESSION_H
 #define PS5WL_SESSION_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -59,6 +59,7 @@ struct ps5wl_session_config {
 	unsigned poll_ms;                   /* guest_state() poll period (default 250) */
 	unsigned halt_timeout_ms;           /* bound handed to the HALT op (default 3000) */
 	struct ps5wl_session_result *result; /* optional, filled after teardown */
+	atomic_int *state_mirror;           /* optional: every state change is stored here too, for threads that must outlive the session */
 };
 
 enum ps5wl_session_state {

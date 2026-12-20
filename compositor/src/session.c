@@ -41,6 +41,7 @@
 #include "session.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,7 @@ struct ps5wl_session {
 	bool donated;
 	bool booted;
 	struct ps5wl_session_result result;
+	atomic_int *state_mirror;           /* config.state_mirror */
 #ifdef PS5WL_PS5
 	struct wl_event_source *halt_retry; /* retry EBUSY with guest pages intact */
 	unsigned halt_refusals;             /* consecutive refused HALT rounds */
@@ -91,6 +93,13 @@ static const struct ps5wl_session_config defaults = {
 	.halt_timeout_ms = 3000,
 #endif
 };
+
+/* The state is written on the thread that runs the session's loop and read by others (ps5wl_session_state, the mirror). */
+static void set_state(struct ps5wl_session *s, enum ps5wl_session_state state) {
+	__atomic_store_n(&s->state, state, __ATOMIC_RELEASE);
+	if (s->state_mirror != NULL)
+		atomic_store_explicit(s->state_mirror, (int)state, memory_order_release);
+}
 
 static void publish_result(struct ps5wl_session *s, bool clean) {
 	s->result.clean = clean;
@@ -220,7 +229,7 @@ static void finish(struct ps5wl_session *s) {
 		return;
 	}
 
-	s->state = PS5WL_SESSION_DONE;
+	set_state(s, PS5WL_SESSION_DONE);
 	bool clean = result != 0 && s->result.clean;
 	publish_result(s, clean);
 	wlr_log(WLR_INFO, "session: done, %s", clean ? "clean" : "with errors");
@@ -232,7 +241,7 @@ static void finish(struct ps5wl_session *s) {
 static void begin_stop(struct ps5wl_session *s, const char *reason, bool clean) {
 	s->result.reason = reason;
 	s->result.clean = clean;
-	s->state = PS5WL_SESSION_STOPPING;
+	set_state(s, PS5WL_SESSION_STOPPING);
 	finish(s);
 }
 
@@ -300,9 +309,10 @@ struct ps5wl_session *ps5wl_session_create(struct wl_event_loop *loop, const str
 	if (s->config.halt_timeout_ms == 0) {
 		s->config.halt_timeout_ms = defaults.halt_timeout_ms;
 	}
+	s->state_mirror = s->config.state_mirror;
 	s->done = done;
 	s->data = data;
-	s->state = PS5WL_SESSION_IDLE;
+	set_state(s, PS5WL_SESSION_IDLE);
 	s->result.reason = "startup_error";
 	return s;
 }
@@ -364,7 +374,7 @@ int ps5wl_session_start(struct ps5wl_session *s) {
 		return rc;
 	}
 	s->booted = true;
-	s->state = PS5WL_SESSION_RUNNING;
+	set_state(s, PS5WL_SESSION_RUNNING);
 	wlr_log(WLR_INFO, "session: guest booted (%s)", s->ops.name != NULL ? s->ops.name : "ops");
 	s->result = (struct ps5wl_session_result){ .reason = "event_loop_exit", .clean = true };
 	return 0;
@@ -409,12 +419,12 @@ void ps5wl_session_quit(struct ps5wl_session *s, bool force) {
 		wlr_log(WLR_ERROR, "session: power button failed: %d; use Force off to HALT", rc);
 		return;
 	}
-	s->state = PS5WL_SESSION_POWERING_OFF;
+	set_state(s, PS5WL_SESSION_POWERING_OFF);
 	if (!arm_poll(s))
 		wlr_log(WLR_ERROR, "session: guest poll unavailable; use Force off to HALT");
 	wlr_log(WLR_INFO, "session: power button sent; waiting for the guest (Force off remains available)");
 }
 
 enum ps5wl_session_state ps5wl_session_state(const struct ps5wl_session *s) {
-	return s->state;
+	return __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
 }

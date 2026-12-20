@@ -31,7 +31,7 @@ def check(cond, what):
 
 
 class Compositor:
-    def __init__(self, name, session, never_stops=False, log_wait_ms=0):
+    def __init__(self, name, session, never_stops=False, log_wait_ms=0, extra_env=None):
         self.dir = tempfile.mkdtemp(prefix='quit-', dir=BUILD)
         self.trace = Path(self.dir) / 'trace'
         self.stopped = Path(self.dir) / 'stopped'
@@ -61,6 +61,7 @@ class Compositor:
             self.env.update(PS5WL_SESSION_CONFIG=str(conf), XDG_RUNTIME_DIR=str(self.socket_dir))
             if log_wait_ms:
                 self.env['PS5WL_LOG_WAIT_MS'] = str(log_wait_ms)
+        self.env.update(extra_env or {})
         self.log = tempfile.TemporaryFile(mode='w+')
         started_at = time.monotonic()
         self.proc = subprocess.Popen([str(BUILD / 'compositor/ps5wl'), '-b', 'headless', '-d', name], env=self.env,
@@ -231,6 +232,39 @@ try:
     check(c.trace_lines() == ['attach', 'boot', 'halt:3000', 'detach'], 'guest poweroff: no power button')
     result = json.loads(c.result.read_text())['last_session']
     check(result['clean'] and result['reason'] == 'guest_poweroff', 'guest poweroff: result is clean')
+finally:
+    c.stop()
+
+# 9. The wlroots thread is stuck for 8 s (as it is in a wedged GPU call): the session thread still serves SIGTERM (power button, the guest stops,
+# HALT, DETACH) and, when the wlroots thread does not answer the terminate request, ends the process itself instead of waiting for it.
+STALL_MS = 8000
+c = Compositor('qs-stalled', session=True, extra_env={'PS5WL_TEST_MAIN_STALL_MS': str(STALL_MS), 'PS5WL_TEST_WLROOTS_ACK_MS': '1500'})
+try:
+    check(wait_for(lambda: 'the wlroots thread stalls' in c.logtext(), 5), 'stalled: the wlroots thread is stuck')
+    stalled_at = time.monotonic()
+    c.proc.send_signal(signal.SIGTERM)
+    check(wait_for(lambda: c.trace_lines()[-2:] == ['halt:3000', 'detach'], 3), 'stalled: SIGTERM ran the power button, HALT and DETACH while it was stuck (%s)' % c.trace_lines())
+    check(c.trace_lines() == ['attach', 'boot', 'power', 'halt:3000', 'detach'], 'stalled: orderly guest end (%s)' % c.trace_lines())
+    served = time.monotonic() - stalled_at
+    check(served < 4, 'stalled: served in %.2f s' % served)
+    check('the wlroots thread is back' not in c.logtext(), 'stalled: the wlroots thread is still stuck')
+    status = c.wait_exit(6)
+    ended = time.monotonic() - stalled_at
+    check(status == 1, 'stalled: the session thread ended the process (status %r)' % status)
+    check(ended < STALL_MS / 1000 - 1, 'stalled: the process ended after %.2f s, well before the stall (%.0f s) did' % (ended, STALL_MS / 1000))
+    check('did not answer the terminate request' in c.logtext(), 'stalled: the exit is logged')
+    check(json.loads(c.result.read_text())['last_session']['clean'], 'stalled: the result was written, clean')
+finally:
+    c.stop()
+
+# 10. The same stall with a responsive thread afterwards: nothing is ended behind its back (ack time longer than the stall).
+c = Compositor('qs-slow', session=True, extra_env={'PS5WL_TEST_MAIN_STALL_MS': '1500', 'PS5WL_TEST_WLROOTS_ACK_MS': '6000'})
+try:
+    check(wait_for(lambda: 'the wlroots thread stalls' in c.logtext(), 5), 'slow: the wlroots thread is stuck')
+    c.proc.send_signal(signal.SIGTERM)
+    check(wait_for(lambda: c.trace_lines()[-2:] == ['halt:3000', 'detach'], 3), 'slow: SIGTERM served while stuck')
+    check(c.wait_exit(8) == 0, 'slow: once the wlroots thread is back the compositor leaves through its normal teardown (status 0)')
+    check('did not answer the terminate request' not in c.logtext(), 'slow: no forced exit')
 finally:
     c.stop()
 

@@ -45,7 +45,16 @@ int ps5wl_audio_start(void) {
     return 0;
 }
 
+/* The session thread and the wlroots thread both stop it (the second finds it stopped). */
+static pthread_mutex_t audio_stop_mu = PTHREAD_MUTEX_INITIALIZER;
+static void audio_stop_locked(void);
 void ps5wl_audio_stop(void) {
+    pthread_mutex_lock(&audio_stop_mu);
+    audio_stop_locked();
+    pthread_mutex_unlock(&audio_stop_mu);
+}
+
+static void audio_stop_locked(void) {
     if (!audio.started || audio.stopped) return;
     atomic_store_explicit(&audio.stop, true, memory_order_release);
     for (unsigned i = 0; i < 50 && !atomic_load_explicit(&audio.done, memory_order_acquire); i++) {

@@ -60,6 +60,7 @@
 #include "runtime.h"
 #include "session.h"
 #include "session_ops.h"
+#include "session_thread.h"
 #if defined(PS5WL_PS5) && defined(PS5WL_OWN_LOOP)
 #include "ps5_loop.h"
 #endif
@@ -166,11 +167,7 @@ struct tinywl_server {
 	uint64_t renderer_recover_since_ms;  /* when this loss was seen */
 	uint64_t renderer_recoveries[3];     /* times of the last recoveries (budget: RENDERER_RECOVER_MAX per window) */
 	unsigned renderer_recovered;         /* losses survived since start */
-	/* An unrecoverable GPU loss (server_gpu_dead): the guest is shut down through its own power button, not killed. */
-	bool gpu_dead;
-	unsigned gpu_dead_stage;
-	uint64_t gpu_dead_since_ms;
-	struct wl_event_source *gpu_dead_timer;
+	/* An unrecoverable GPU loss (server_gpu_dead): the guest is shut down through its own power button, not killed. The state and the clock of the bounded exit live on the session thread. */
 	struct wlr_scene *scene;
 	struct wlr_scene_output_layout *scene_layout;
 #ifdef PS5WL_PS5
@@ -216,14 +213,15 @@ struct tinywl_server {
 	struct wl_listener constraint_destroy;
 	struct wlr_pointer_constraint_v1 *active_constraint;
 
-	/* The Linux guest session this process owns (NULL: plain compositor) and the modal Quit prompt. */
-	struct ps5wl_session *session;
+	/* The session thread (session_thread.c): the guest session, Quit, signals, HALT, the guest-state poll and the exit run there, so they work while this thread is inside a GPU call. */
+	struct ps5wl_st *st;
+	/* The same pointer when a guest session is configured (NULL: plain compositor). Only ever passed to ps5wl_st_*. */
+	struct ps5wl_st *session;
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	struct ps5wl_session_start_job *session_start_job;
-	long session_start_normal_deadline;
-	struct wl_event_source *guest_log_timer; /* drains the guest's core ring without blocking BOOT's worker */
-	struct wl_event_source *input_route_timer; /* republishes who owns the native input (ps5_input_route) as the session state changes */
-	bool session_quit_pending, session_quit_force;
+	struct ps5wl_session_start_job *session_start_job; /* session thread only */
+	long session_start_normal_deadline;                /* session thread only */
+	struct wl_event_source *guest_log_timer; /* on the session thread's loop: drains the guest's core ring without blocking BOOT's worker */
+	struct wl_event_source *input_route_timer; /* wlroots thread: republishes who owns the native input (ps5_input_route) as the session state changes */
 	struct wl_listener guest_cursor_virtual_pointer;
 	struct wl_list guest_cursor_devices;
 #endif
@@ -530,84 +528,26 @@ static void write_session_result(void) {
 			ps5wl_runtime.result_path, strerror(-rc));
 }
 
-static void server_gpu_dead_watch(struct tinywl_server *server);
-
-/* Quit first offers the guest its own power-button policy. Only an explicit Force off HALTs a still-running guest. */
+/* Quit first offers the guest its own power-button policy. Only an explicit Force off HALTs a still-running guest. The state machine runs on the session
+ * thread (session_thread.c); this only posts the request, so it never waits for it and is safe from any thread. */
 static void server_quit(struct tinywl_server *server, bool force) {
-	/* A quit with the GPU queue lost cannot complete by itself: the guest's HALT (and Force off) waits for the GPU's retire proof, which a lost queue never gives (gpud refuses to release the guest's
-	 * windows). Start the bounded exit before anything else (server_gpu_dead_watch). */
-	server_gpu_dead_watch(server);
-#ifndef PS5WL_PS5
-	if (getenv("PS5WL_TEST_QUIT_HANGS") != NULL) {   /* host tests: a quit that never completes, as the HALT does with a lost queue */
-		wlr_log(WLR_INFO, "quit requested (force=%d): test: it does not complete", (int)force);
+	if (server->st != NULL) {
+		ps5wl_st_quit(server->st, force);
 		return;
 	}
-#endif
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	if (server->session_start_job != NULL) {
-		ps5log("quit deferred: BOOT worker still in flight force=%u", (unsigned)force);
-		server->session_quit_pending = true;
-		server->session_quit_force |= force;
-		return; /* the worker alone owns session state until startup completes */
-	}
-#endif
-	if (server->session != NULL) {
-#ifdef PS5WL_PS5
-		ps5log("guest shutdown request begin force=%u", (unsigned)force);
-#endif
-		ps5wl_session_quit(server->session, force);
-#ifdef PS5WL_PS5
-		ps5log("guest shutdown request returned");
-#endif
-	} else {
-#ifdef PS5WL_PS5
-		ps5log("wl_display_terminate request begin (no session)");
-#endif
-		wl_display_terminate(server->wl_display);
-#ifdef PS5WL_PS5
-		ps5log("wl_display_terminate request returned (no session)");
-#endif
-	}
+	wl_display_terminate(server->wl_display);
 }
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 static int guest_log_tick(void *data) {
-	struct ps5_safety_marker marker = ps5_safety_marker_enter("guest_log_tick");
 	struct tinywl_server *server = data;
 	if (server->session != NULL && ps5wl_session_log_ready())
 		ps5wl_session_diag_request();
 	if (server->guest_log_timer != NULL)
 		wl_event_source_timer_update(server->guest_log_timer, 1000);
-	ps5_safety_marker_leave(marker);
 	return 0;
 }
 #endif
-static void session_done(void *data, bool clean) {
-	PS5WL_MARK_CALLBACK("session_done");
-	struct tinywl_server *server = data;
-
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	server->pad_input_booted = false;
-	server_publish_input_route(server);
-	if (server->input_route_timer != NULL) {
-		wl_event_source_remove(server->input_route_timer);
-		server->input_route_timer = NULL;
-	}
-	if (server->guest_log_timer != NULL) {
-		wl_event_source_remove(server->guest_log_timer);
-		server->guest_log_timer = NULL;
-	}
-	ps5wl_session_diag_cleanup();
-#endif
-	wlr_log(WLR_INFO, "guest session ended (%s); leaving the compositor", clean ? "clean" : "with errors");
-#ifdef PS5WL_PS5
-	ps5log("guest shutdown/HALT complete clean=%u; wl_display_terminate request begin", (unsigned)clean);
-#endif
-	wl_display_terminate(server->wl_display);
-#ifdef PS5WL_PS5
-	ps5log("wl_display_terminate request returned (session)");
-#endif
-}
 
 #ifdef PS5WL_GUEST_WINDOW
 static void guest_cursor_reenter(struct tinywl_server *server);
@@ -619,10 +559,12 @@ static int input_route_tick(void *data);
 #endif
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+/* The startup worker's completion. Runs on the session thread, never on the wlroots thread: what the wlroots side has to do about a booted guest
+ * is posted as PS5WL_ST_EV_STARTED (session_thread_events). */
 static void session_start_finished(void *data, int result) {
-	struct ps5_safety_marker marker = ps5_safety_marker_enter("session_start_finished");
 	struct tinywl_server *server = data;
-	struct ps5wl_session_start_job *job = server->session_start_job;
+	struct ps5wl_st *st = server->st;
+	struct ps5wl_session_start_job *job = ps5wl_st_take_start_job(st);
 	server->session_start_job = NULL;
 	ps5wl_session_start_job_destroy(job); /* worker completed before callback */
 	bool deferred_exit = ps5_safety_phase_end(server->session_start_normal_deadline);
@@ -632,52 +574,65 @@ static void session_start_finished(void *data, int result) {
 		 * refused BOOT (RAMMAP self-test, zero-copy gate, ...) ends the run
 		 * after the session has HALTed and returned its memory. */
 		wlr_log(WLR_ERROR, "guest session did not start (result=%d): failing closed, leaving the compositor", result);
-		ps5log("session start FAILED result=%d: failing closed; wl_display_terminate", result);
-		ps5wl_session_destroy(server->session);
-		server->session = NULL;
-		if (server->guest_log_timer != NULL) {
-			wl_event_source_remove(server->guest_log_timer);
-			server->guest_log_timer = NULL;
-		}
-		ps5wl_session_diag_cleanup();
-		wl_display_terminate(server->wl_display);
+		ps5log("session start FAILED result=%d: failing closed; leaving the compositor", result);
+		ps5wl_st_end(st);
+		return;
 	}
-	if (result == 0 && server->session != NULL)
-		server->pad_input_booted = true;
-	server_publish_input_route(server);
-	if (result == 0 && server->session != NULL && server->input_route_timer == NULL) {
-		server->input_route_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->wl_display), input_route_tick, server);
-		if (server->input_route_timer != NULL)
-			wl_event_source_timer_update(server->input_route_timer, 100);
-	}
-	if (result == 0 && server->session != NULL)
-		ps5wl_session_log_booted();
-	if (result == 0 && server->session != NULL)
-		guest_cursor_reenter(server);
+	ps5wl_st_post_event(st, PS5WL_ST_EV_STARTED);
+	ps5wl_session_log_booted();
 	if (deferred_exit) {
 		wlr_log(WLR_ERROR, "guest session startup deadline reached; halting after BOOT worker returned");
-		if (server->session != NULL)
-			server_quit(server, true);
-		else {
-			ps5log("wl_display_terminate request begin (deferred BOOT deadline)");
-			wl_display_terminate(server->wl_display);
-			ps5log("wl_display_terminate request returned (deferred BOOT deadline)");
-		}
-		ps5_safety_marker_leave(marker);
+		ps5wl_st_quit_local(st, true);
 		return;
 	}
-	if (server->session_quit_pending) {
-		server_quit(server, server->session_quit_force);
-		ps5_safety_marker_leave(marker);
+	if (ps5wl_st_start_finished(st))
 		return;
-	}
 	/* No native client autostart races the loader's stock-vector snapshot. */
 	ps5_autostart();
-	if (server->session != NULL)
-		ps5wl_session_watch(server->session);
-	ps5_safety_marker_leave(marker);
+	ps5wl_session_watch(ps5wl_st_session(st));
 }
 #endif
+
+/* The session thread's events, on the wlroots thread. */
+static int session_thread_events(int fd, uint32_t mask, void *data) {
+	PS5WL_MARK_CALLBACK("session_thread_events");
+	struct tinywl_server *server = data;
+	(void)fd;
+	(void)mask;
+	const unsigned events = ps5wl_st_take_events(server->st);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (events & PS5WL_ST_EV_STARTED) {
+		server->pad_input_booted = true;
+		server_publish_input_route(server);
+		if (server->input_route_timer == NULL) {
+			server->input_route_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->wl_display), input_route_tick, server);
+			if (server->input_route_timer != NULL)
+				wl_event_source_timer_update(server->input_route_timer, 100);
+		}
+		guest_cursor_reenter(server);
+	}
+#endif
+	if (events & PS5WL_ST_EV_TERMINATE) {
+		ps5wl_st_main_acked(server->st);
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+		server->pad_input_booted = false;
+		server_publish_input_route(server);
+		if (server->input_route_timer != NULL) {
+			wl_event_source_remove(server->input_route_timer);
+			server->input_route_timer = NULL;
+		}
+#endif
+		wlr_log(WLR_INFO, "session thread asked the compositor to leave");
+#ifdef PS5WL_PS5
+		ps5log("session thread: terminate request; wl_display_terminate request begin");
+#endif
+		wl_display_terminate(server->wl_display);
+#ifdef PS5WL_PS5
+		ps5log("wl_display_terminate request returned (session thread)");
+#endif
+	}
+	return 0;
+}
 
 /* The prompt is modal and owns the pointer while it is up: no client keeps a pointer focus, constraint (lock/confine) or
  * half-finished move/resize, and the guest has no button down. server_hide_quit_prompt hands all of it back. */
@@ -689,7 +644,7 @@ static void server_show_quit_prompt(struct tinywl_server *server) {
 	wlr_log(WLR_INFO, "quit prompt shown");
 	keyboard_release_all(server);
 	ps5wl_quit_prompt_show(server->quit_prompt, server->session != NULL,
-		server->session != NULL && ps5wl_session_state(server->session) == PS5WL_SESSION_POWERING_OFF);
+		server->session != NULL && ps5wl_st_state(server->session) == PS5WL_SESSION_POWERING_OFF);
 	reset_cursor_mode(server);
 	wlr_seat_pointer_clear_focus(server->seat);
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
@@ -758,7 +713,7 @@ static struct tinywl_toplevel *guest_core_toplevel(struct tinywl_server *server)
 
 static bool guest_cursor_owned(struct tinywl_server *server) {
 	return server->pad_input_booted && server->session != NULL &&
-		ps5wl_session_guest_alive(ps5wl_session_state(server->session)) &&
+		ps5wl_session_guest_alive(ps5wl_st_state(server->session)) &&
 		!quit_prompt_modal(server) && focused_is_core(server) &&
 		guest_core_toplevel(server) != NULL;
 }
@@ -769,7 +724,7 @@ static bool guest_cursor_owned(struct tinywl_server *server) {
 static bool ps5_pad_guest_running(void *data) {
 	struct tinywl_server *server = data;
 	return server->pad_input_booted && server->session != NULL &&
-		ps5wl_session_guest_alive(ps5wl_session_state(server->session));
+		ps5wl_session_guest_alive(ps5wl_st_state(server->session));
 }
 
 static bool ps5_pad_guest_ready(void *data) {
@@ -1851,74 +1806,29 @@ static uint64_t server_gpu_dead_stage_ms(uint64_t ms) {
 	return ms;
 }
 
-/* Nothing renders from here on: the GPU cannot be used again in this process. Starts the clock of the bounded exit. */
+/* Nothing renders from here on: the GPU cannot be used again in this process. The clock of the bounded exit (Force off after GPU_DEAD_SHUTDOWN_MS, the
+ * last resort GPU_DEAD_FORCE_MS later) runs on the session thread (session_thread.c), so it still runs when this thread is the one stuck in the GPU. */
+static bool server_gpu_is_dead(const struct tinywl_server *server) {
+	return server->st != NULL && ps5wl_st_gpu_is_dead(server->st);
+}
+
 static void server_gpu_dead_begin(struct tinywl_server *server, const char *why) {
-	if (server->gpu_dead)
+	if (server_gpu_is_dead(server))
 		return;
-	server->gpu_dead = true;
-	server->gpu_dead_since_ms = server_now_ms();
 #ifdef PS5WL_PS5
 	ps5log("GPU lost for good (%s): shutting the guest down; no more rendering", why);
 #else
 	wlr_log(WLR_ERROR, "GPU lost for good (%s): shutting the guest down; no more rendering", why);
 #endif
-	wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
-}
-
-static int server_gpu_dead_tick(void *data) {
-	struct tinywl_server *server = data;
-	if (!server->gpu_dead) {
-		/* a quit is in progress and the queue is fine so far: it may be lost while the guest HALTs */
-		if (server_gpu_queue_lost())
-			server_gpu_dead_begin(server, "the GPU queue was lost while the guest was being stopped: its HALT cannot complete");
-		else
-			wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
-		return 0;
-	}
-	const uint64_t elapsed = server_now_ms() - server->gpu_dead_since_ms;
-	const uint64_t shutdown_ms = server_gpu_dead_stage_ms(GPU_DEAD_SHUTDOWN_MS);
-	const uint64_t force_ms = server_gpu_dead_stage_ms(GPU_DEAD_FORCE_MS);
-	if (server->gpu_dead_stage == 0 && elapsed >= shutdown_ms) {
-		server->gpu_dead_stage = 1;
-#ifdef PS5WL_PS5
-		ps5log("GPU lost: the guest did not shut down in %llu s; Force off", (unsigned long long)(shutdown_ms / 1000));
-#else
-		wlr_log(WLR_ERROR, "GPU lost: the guest did not shut down in %llu ms; Force off", (unsigned long long)shutdown_ms);
-#endif
-		server_quit(server, true);
-	} else if (server->gpu_dead_stage == 1 && elapsed >= shutdown_ms + force_ms) {
-		server->gpu_dead_stage = 2;
-#ifdef PS5WL_PS5
-		/* Last resort, what the failed frame always did: a failed host-memory submit may still be in flight, so neither imports nor direct mappings are released here. */
-		static const char failed[] = "STOP GPU lost and the guest did not stop; preserving GPU mappings\n";
-		ps5log("GPU lost: the guest did not stop after Force off; ending the process");
-		ps5log_emergency_write(failed, sizeof(failed) - 1);
-		ps5log_flush_wait(250);
-		ps5_process_exit(2);
-#else
-		wlr_log(WLR_ERROR, "GPU lost: the guest did not stop; ending");
-		wl_display_terminate(server->wl_display);
-#endif
-	}
-	wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
-	return 0;
-}
-
-/* server_quit: with the queue lost the bounded exit starts now; otherwise the queue is watched while the quit is in progress. */
-static void server_gpu_dead_watch(struct tinywl_server *server) {
-	if (server->gpu_dead || server->gpu_dead_timer == NULL)
-		return;
-	if (server_gpu_queue_lost())
-		server_gpu_dead_begin(server, "quit requested while the GPU queue is lost: the guest's HALT cannot complete");
-	else
-		wl_event_source_timer_update(server->gpu_dead_timer, GPU_DEAD_WATCH_MS);
+	if (server->st != NULL)
+		ps5wl_st_gpu_dead(server->st);
 }
 
 /* The GPU cannot be used again in this process (the queue is lost for good, or no new renderer could be made, or it was lost again and again). Nothing renders from here on. The Linux guest is
- * not killed: it gets its power button (server_quit, as the Quit prompt does) so it syncs its disks and stops its services; when it ends, session_done leaves the compositor through the normal
+ * not killed: it gets its power button (server_quit, as the Quit prompt does) so it syncs its disks and stops its services; when it ends, the session thread leaves the compositor through the normal
  * teardown, which keeps the GPU mappings when the drain is refused. If it does not stop, Force off after GPU_DEAD_SHUTDOWN_MS and the old exit after GPU_DEAD_FORCE_MS more. */
 static void server_gpu_dead(struct tinywl_server *server, const char *why) {
-	if (server->gpu_dead)
+	if (server_gpu_is_dead(server))
 		return;
 	server_gpu_dead_begin(server, why);
 	server_quit(server, false);
@@ -1932,7 +1842,7 @@ static void server_renderer_unrecoverable(struct tinywl_server *server, const ch
 static void server_renderer_lost(struct wl_listener *listener, void *data) {
 	struct tinywl_server *server = wl_container_of(listener, server, renderer_lost);
 	(void)data;
-	if (server->renderer_recovering || server->gpu_dead)
+	if (server->renderer_recovering || server_gpu_is_dead(server))
 		return;
 	/* Whether the queue is lost for good is decided from the timer (server_recover_renderer asks the winsys to recover it): never here, inside the render pass. */
 #ifdef PS5WL_PS5
@@ -2101,7 +2011,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #if PS5WL_PF
 	const uint32_t commit_seq = output->wlr_output->commit_seq + 1;
 #endif
-	if (!output->server->renderer_recovering && !output->server->gpu_dead && wlr_scene_output_needs_frame(scene_output)) {
+	if (!output->server->renderer_recovering && !server_gpu_is_dead(output->server) && wlr_scene_output_needs_frame(scene_output)) {
 		struct wlr_output_state state;
 		wlr_output_state_init(&state);
 #if PS5WL_PF
@@ -2148,10 +2058,10 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #endif
 	/* A lost renderer being replaced (server_renderer_lost) is not a failed frame: the next renderer draws it. Any other failed frame means the GPU cannot be trusted any more: the guest is shut
 	 * down through its power button (server_gpu_dead), where it used to be killed with the process (STOP ..., exit 2). */
-	if (!committed && !output->server->renderer_recovering && !output->server->gpu_dead && wlr_renderer_is_vk(output->server->renderer))
+	if (!committed && !output->server->renderer_recovering && !server_gpu_is_dead(output->server) && wlr_renderer_is_vk(output->server->renderer))
 		server_gpu_dead(output->server, built ? "Vulkan output commit failed" : "Vulkan scene build failed");
 #else
-	if (!output->server->renderer_recovering && !output->server->gpu_dead)
+	if (!output->server->renderer_recovering && !server_gpu_is_dead(output->server))
 		wlr_scene_output_commit(scene_output, NULL);
 #endif
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
@@ -2648,23 +2558,6 @@ static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 	wl_signal_add(&xdg_popup->events.destroy, &popup->destroy);
 }
 
-/* SIGINT/SIGTERM ask the guest to shut down without forcing it on repetition.
- * SIGUSR1 is an explicit force-off request. */
-static int terminate_display(int signal_number, void *data) {
-	PS5WL_MARK_CALLBACK("terminate_signal");
-	struct tinywl_server *server = data;
-
-#ifdef PS5WL_PS5
-	ps5log("signal %s received; requesting guest shutdown",
-		signal_number == SIGUSR1 ? "SIGUSR1" : signal_number == SIGTERM ? "SIGTERM" : "SIGINT");
-#endif
-	if (signal_number == SIGUSR1)
-		server_quit(server, true);
-	else
-		server_quit(server, false);
-	return 0;
-}
-
 #ifdef PS5WL_PS5
 #if PS5WL_TEST_SECONDS > 0
 static int terminate_validation(void *data) {
@@ -2696,7 +2589,7 @@ static void ps5_dmabuf_cancel_ready(void *token) {
 }
 #endif
 static bool gpud_started;
-static void stop_gpu_daemon(void) {
+static void stop_gpu_daemon_locked(void) {
 	if (!gpud_started) return;
 	unsigned retries = 0;
 	for (;;) {
@@ -2721,6 +2614,13 @@ static void stop_gpu_daemon(void) {
 		const struct timespec pause = {.tv_sec = 1};
 		nanosleep(&pause, NULL);
 	}
+}
+/* The session thread and the wlroots thread both stop it (the second finds it stopped). */
+static pthread_mutex_t stop_gpu_daemon_mu = PTHREAD_MUTEX_INITIALIZER;
+static void stop_gpu_daemon(void) {
+	pthread_mutex_lock(&stop_gpu_daemon_mu);
+	stop_gpu_daemon_locked();
+	pthread_mutex_unlock(&stop_gpu_daemon_mu);
 }
 #endif
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
@@ -2912,6 +2812,141 @@ refuse:
 #include "backend/ps5/native_cpu.h"
 #endif
 
+/* ---- the session thread's hooks (session_thread.h); they run on that thread ---------------------------------------------------------------- */
+/* How long the wlroots thread may take to answer a terminate request before the session thread ends the process without its teardown. */
+#define ST_WLROOTS_ACK_MS 15000
+
+static void st_signal_received(void *data, int signo) {
+	(void)data;
+#ifdef PS5WL_PS5
+	ps5log("signal %s received; requesting guest shutdown", signo == SIGUSR1 ? "SIGUSR1" : signo == SIGTERM ? "SIGTERM" : "SIGINT");
+#else
+	(void)signo;
+#endif
+}
+
+static bool st_gpu_queue_lost(void *data) {
+	(void)data;
+	return server_gpu_queue_lost();
+}
+
+#ifdef PS5WL_PS5
+static void st_gpu_last_resort(void *data) {
+	(void)data;
+	/* Last resort, what the failed frame always did: a failed host-memory submit may still be in flight, so neither imports nor direct mappings are released here. */
+	static const char failed[] = "STOP GPU lost and the guest did not stop; preserving GPU mappings\n";
+	ps5log("GPU lost: the guest did not stop after Force off; ending the process");
+	ps5log_emergency_write(failed, sizeof(failed) - 1);
+	ps5log_flush_wait(250);
+	ps5_process_exit(2);
+}
+#endif
+
+static void st_stop_services(void *data) {
+	(void)data;
+	ps5wl_audio_stop();
+#if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
+	stop_gpu_daemon();
+#endif
+}
+
+static void st_exit_process(void *data, int status) {
+	(void)data;
+#ifdef PS5WL_PS5
+	ps5log("session thread: ending the process status=%d", status);
+	ps5log_flush_wait(250);
+	ps5_process_exit(status);
+#else
+	exit(status);
+#endif
+}
+
+static void st_session_closed(void *data) {
+	(void)data;
+	write_session_result();
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+	ps5wl_session_diag_cleanup();
+#endif
+}
+
+#ifdef PS5WL_PS5
+static void st_thread_init(void *data, struct ps5wl_st *st, struct wl_event_loop *loop) {
+	struct tinywl_server *server = data;
+	if (ps5_safety_thread_stack(7))
+		ps5log("session thread sigaltstack failed errno=%d", errno);
+	ps5log("session thread: running");
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+	if (!ps5wl_st_has_session(st))
+		return;
+	/* Attach/donate/BOOT own the session on one worker; a second, depth-one diagnostics worker handles all guest ring reads, snapshots and
+	 * SPAWN/WAIT operations. Their timers and completion descriptors live on this thread's loop. */
+	int diag_rc = ps5wl_session_diag_start(loop);
+	/* Keep the core-ring drain independent of the Wayland loop. */
+	if (!diag_rc)
+		ps5log_set_tick(ps5wl_session_diag_request);
+	if (diag_rc) {
+		wlr_log(WLR_ERROR, "guest-console: worker unavailable rc=%d; refusing session start", diag_rc);
+		ps5wl_st_end(st);
+		return;
+	}
+	server->guest_log_timer = wl_event_loop_add_timer(loop, guest_log_tick, server);
+	if (server->guest_log_timer == NULL || wl_event_source_timer_update(server->guest_log_timer, 1000) < 0) {
+		wlr_log(WLR_ERROR, "guest-console: cannot start pre-BOOT ring drain");
+		ps5wl_st_end(st);
+		return;
+	}
+	server->session_start_normal_deadline = ps5_safety_phase_begin(900000);
+	server->session_start_job = ps5wl_session_start_async(loop, ps5wl_st_session(st), session_start_finished, server);
+	if (server->session_start_job == NULL) {
+		ps5_safety_phase_end(server->session_start_normal_deadline);
+		wlr_log(WLR_ERROR, "guest session worker unavailable; failing closed (no plain-compositor fallback)");
+		ps5wl_st_end(st);
+		return;
+	}
+	ps5wl_st_set_start_job(st, server->session_start_job);
+#else
+	(void)server;
+	(void)st;
+	(void)loop;
+#endif
+}
+
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+static void st_session_closing(void *data) {
+	struct tinywl_server *server = data;
+	if (server->guest_log_timer != NULL) {
+		wl_event_source_remove(server->guest_log_timer);
+		server->guest_log_timer = NULL;
+	}
+	ps5wl_session_final_log_drain();
+}
+
+static void st_start_job_join(void *data, void *job) {
+	struct tinywl_server *server = data;
+	/* A Quit or validation deadline ended the session during startup. Refuse process exit until the BOOT worker has returned. */
+	ps5log("BOOT worker join begin; retaining core/donation/VideoOut");
+	ps5wl_session_start_job_destroy(job);
+	ps5log("BOOT worker join end");
+	server->session_start_job = NULL;
+	ps5log("watchdog BOOT HALT wait begin");
+	ps5_safety_phase_end(server->session_start_normal_deadline);
+	ps5log("watchdog BOOT HALT wait end");
+}
+#endif
+#endif
+
+#ifndef PS5WL_PS5
+/* Host tests: the wlroots thread is stuck for PS5WL_TEST_MAIN_STALL_MS, as it is in a wedged GPU call (tests/quit-session.py). */
+static int test_main_stall(void *data) {
+	const unsigned ms = (unsigned)(uintptr_t)data;
+	wlr_log(WLR_INFO, "test: the wlroots thread stalls for %u ms", ms);
+	const struct timespec stall = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
+	nanosleep(&stall, NULL);
+	wlr_log(WLR_INFO, "test: the wlroots thread is back");
+	return 0;
+}
+#endif
+
 static int compositor_main(int argc, char *argv[]) {
 	int exit_status = 0;
 #ifdef PS5WL_PS5
@@ -3100,16 +3135,6 @@ static int compositor_main(int argc, char *argv[]) {
 		return 1;
 	}
 #endif
-	struct wl_event_source *sigint = wl_event_loop_add_signal(loop, SIGINT,
-		terminate_display, &server);
-	struct wl_event_source *sigterm = wl_event_loop_add_signal(loop, SIGTERM,
-		terminate_display, &server);
-	struct wl_event_source *sigusr1 = wl_event_loop_add_signal(loop, SIGUSR1,
-		terminate_display, &server);
-	if (sigint == NULL || sigterm == NULL || sigusr1 == NULL) {
-		wl_display_destroy(server.wl_display);
-		return 1;
-	}
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
 	ps5_safety_grace(30000);
 	char vtest_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
@@ -3276,11 +3301,6 @@ static int compositor_main(int argc, char *argv[]) {
 	server.renderer_recover_timer = wl_event_loop_add_timer(loop, server_recover_renderer, &server);
 	if (server.renderer_recover_timer == NULL) {
 		wlr_log(WLR_ERROR, "renderer recovery timer unavailable");
-		return 1;
-	}
-	server.gpu_dead_timer = wl_event_loop_add_timer(loop, server_gpu_dead_tick, &server);
-	if (server.gpu_dead_timer == NULL) {
-		wlr_log(WLR_ERROR, "GPU-loss shutdown timer unavailable");
 		return 1;
 	}
 	wlr_subcompositor_create(server.wl_display);
@@ -3499,77 +3519,70 @@ setenv("WAYLAND_DISPLAY", socket, true);
 		ps5log("hardware GL preflight passed; RAMMAP self-test and HALT quiesce run after donation, before guest BOOT");
 	}
 #endif
-	/* The guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect).  No ops configured =
-	 * a plain compositor. */
+	/* The session thread (session_thread.h) owns the guest session (compositor, gpud and PulseAudio are up, so the guest's devices can connect), Quit, the
+	 * signals and the exit; it keeps working while this thread is inside a GPU call.  No session ops configured = a plain compositor, which it still ends. */
 	const struct ps5wl_session_ops *session_ops = ps5wl_session_ops_default();
-	if (session_ops != NULL) {
-		const struct ps5wl_session_config session_config = { .result = &session_result };
-		server.session = ps5wl_session_create(loop, session_ops, &session_config, session_done, &server);
-		if (server.session == NULL) {
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-			wlr_log(WLR_ERROR, "guest session unavailable; failing closed (no plain-compositor fallback)");
-			wl_display_terminate(server.wl_display);
-#else
-			wlr_log(WLR_ERROR, "guest session unavailable; running as a plain compositor");
+	const struct ps5wl_session_config session_config = { .result = &session_result };
+	const struct ps5wl_st_ops st_ops = {
+		.data = &server,
+#ifdef PS5WL_PS5
+		.thread_init = st_thread_init,
+		.gpu_last_resort = st_gpu_last_resort,
+#if defined(PS5WL_SESSION) && PS5WL_SESSION
+		.session_closing = st_session_closing,
+		.start_job_join = st_start_job_join,
 #endif
-		} else {
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-			/* Attach/donate/BOOT own the session on one worker; a second,
-			 * depth-one diagnostics worker handles all guest ring reads,
-			 * snapshots and SPAWN/WAIT operations. The Wayland timer only
-			 * enqueues a tick and keeps the heartbeat independent. */
-			int diag_rc = ps5wl_session_diag_start(loop);
-			/* Keep the core-ring drain independent of the Wayland loop. */
-			if (!diag_rc)
-				ps5log_set_tick(ps5wl_session_diag_request);
-			if (diag_rc) {
-				wlr_log(WLR_ERROR, "guest-console: worker unavailable rc=%d; refusing session start", diag_rc);
-				wl_display_terminate(server.wl_display);
-				ps5wl_session_destroy(server.session);
-				server.session = NULL;
-			} else {
-				server.guest_log_timer = wl_event_loop_add_timer(loop, guest_log_tick, &server);
-				if (server.guest_log_timer == NULL ||
-						wl_event_source_timer_update(server.guest_log_timer, 1000) < 0) {
-					wlr_log(WLR_ERROR, "guest-console: cannot start pre-BOOT ring drain");
-					wl_display_terminate(server.wl_display);
-					if (server.guest_log_timer != NULL) {
-						wl_event_source_remove(server.guest_log_timer);
-						server.guest_log_timer = NULL;
-					}
-					ps5wl_session_diag_cleanup();
-					ps5wl_session_destroy(server.session);
-					server.session = NULL;
-				} else {
-					server.session_start_normal_deadline = ps5_safety_phase_begin(900000);
-					server.session_start_job = ps5wl_session_start_async(loop, server.session,
-							session_start_finished, &server);
-					if (server.session_start_job == NULL) {
-						ps5_safety_phase_end(server.session_start_normal_deadline);
-						wlr_log(WLR_ERROR, "guest session worker unavailable; failing closed (no plain-compositor fallback)");
-					wl_display_terminate(server.wl_display);
-						wl_event_source_remove(server.guest_log_timer);
-						server.guest_log_timer = NULL;
-						ps5wl_session_diag_cleanup();
-						ps5wl_session_destroy(server.session);
-						server.session = NULL;
-					}
-				}
-			}
+#endif
+		.session_closed = st_session_closed,
+		.stop_services = st_stop_services,
+		.signal_received = st_signal_received,
+		.gpu_queue_lost = st_gpu_queue_lost,
+		.exit_process = st_exit_process,
+#ifndef PS5WL_PS5
+		.wlroots_ack_ms = getenv("PS5WL_TEST_WLROOTS_ACK_MS") != NULL ? (unsigned)strtoul(getenv("PS5WL_TEST_WLROOTS_ACK_MS"), NULL, 10) : ST_WLROOTS_ACK_MS,
+		.quit_hangs = getenv("PS5WL_TEST_QUIT_HANGS") != NULL,
 #else
-			if (ps5wl_session_start(server.session) < 0) {
+		.wlroots_ack_ms = ST_WLROOTS_ACK_MS,
+#endif
+		.gpu_shutdown_ms = (unsigned)server_gpu_dead_stage_ms(GPU_DEAD_SHUTDOWN_MS),
+		.gpu_force_ms = (unsigned)server_gpu_dead_stage_ms(GPU_DEAD_FORCE_MS),
+	};
+	server.st = ps5wl_st_create(&st_ops, session_ops, &session_config);
+	if (server.st == NULL && session_ops != NULL) {
+#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
+		wlr_log(WLR_ERROR, "guest session unavailable; failing closed (no plain-compositor fallback)");
+		wl_display_terminate(server.wl_display);
+#else
+		wlr_log(WLR_ERROR, "guest session unavailable; running as a plain compositor");
+		server.st = ps5wl_st_create(&st_ops, NULL, NULL);
+#endif
+	}
+	if (server.st != NULL) {
+		if (ps5wl_st_has_session(server.st))
+			server.session = server.st;
+#if !(defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION)
+		if (server.session != NULL) {
+			if (ps5wl_st_start_session_sync(server.st) < 0) {
 				wlr_log(WLR_ERROR, "guest session did not start; running as a plain compositor");
-				ps5wl_session_destroy(server.session);
 				server.session = NULL;
 			} else {
 				server.pad_input_booted = true;   /* the host session fixture is up as soon as start returns */
-				ps5wl_session_watch(server.session);
 			}
+		}
 #endif
+		if (wl_event_loop_add_fd(loop, ps5wl_st_event_fd(server.st), WL_EVENT_READABLE, session_thread_events, &server) == NULL ||
+				ps5wl_st_run(server.st) != 0) {
+			wlr_log(WLR_ERROR, "session thread unavailable; leaving the compositor");
+			wl_display_terminate(server.wl_display);
 		}
 	}
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	if (server.session_start_job == NULL) ps5_autostart();
+#ifndef PS5WL_PS5
+	if (getenv("PS5WL_TEST_MAIN_STALL_MS") != NULL) {
+		struct wl_event_source *stall = wl_event_loop_add_timer(loop, test_main_stall,
+			(void *)(uintptr_t)strtoul(getenv("PS5WL_TEST_MAIN_STALL_MS"), NULL, 10));
+		if (stall != NULL)
+			wl_event_source_timer_update(stall, 1000);
+	}
 #endif
 
 	/* Run the Wayland event loop. This does not return until you exit the
@@ -3608,23 +3621,6 @@ native_virgl_refusal:
 native_virgl_continue:
 #endif
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	if (server.session_start_job != NULL) {
-		/* A Quit or validation deadline ended the loop during startup.
-		 * Refuse process exit until the BOOT worker has returned. */
-		ps5log("BOOT worker join begin; retaining core/donation/VideoOut");
-		ps5wl_session_start_job_destroy(server.session_start_job);
-		ps5log("BOOT worker join end");
-		server.session_start_job = NULL;
-		ps5log("watchdog BOOT HALT wait begin");
-		ps5_safety_phase_end(server.session_start_normal_deadline);
-		ps5log("watchdog BOOT HALT wait end");
-	}
-#endif
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	if (server.guest_log_timer != NULL) {
-		wl_event_source_remove(server.guest_log_timer);
-		server.guest_log_timer = NULL;
-	}
 	if (server.input_route_timer != NULL) {
 		wl_event_source_remove(server.input_route_timer);
 		server.input_route_timer = NULL;
@@ -3633,14 +3629,11 @@ native_virgl_continue:
 #ifdef PS5WL_PS5
 	ps5log("guest/core session teardown begin");
 #endif
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	ps5wl_session_final_log_drain();
-#endif
-	ps5wl_session_destroy(server.session);      /* a no-op after a normal Quit; never leaves a guest running behind us */
+	/* The session thread closes the session: a Quit already did; a loop that ended by itself (validation deadline, dead loop) HALTs the guest here, after
+	 * joining the BOOT worker. HALT is retained there until the core accepts it; nothing else is left for this thread to serve. */
+	if (server.st != NULL)
+		ps5wl_st_shutdown(server.st);
 	write_session_result();
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	ps5wl_session_diag_cleanup();
-#endif
 #ifdef PS5WL_PS5
 	ps5log("guest/core session teardown end");
 #endif
@@ -3705,9 +3698,6 @@ native_virgl_continue:
 #endif
 
 	wl_list_remove(&server.new_output.link);
-	wl_event_source_remove(sigint);
-	wl_event_source_remove(sigterm);
-	wl_event_source_remove(sigusr1);
 #if defined(PS5WL_PS5) && PS5WL_TEST_SECONDS > 0
 	wl_event_source_remove(test_timeout);
 #endif
@@ -3720,11 +3710,14 @@ native_virgl_continue:
 	wlr_cursor_destroy(server.cursor);
 	wl_list_remove(&server.renderer_lost.link);
 	wl_event_source_remove(server.renderer_recover_timer);
-	wl_event_source_remove(server.gpu_dead_timer);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
+	/* Audio and gpud stop on the session thread, after the wlroots objects that may use them are gone. */
+	if (server.st != NULL)
+		ps5wl_st_stop_services(server.st);
 #if defined(PS5WL_PS5) && !PS5WL_VIDEOOUT_ONLY
-	stop_gpu_daemon();
+	else
+		stop_gpu_daemon();
 #endif
 #ifdef PS5WL_PS5
 	ps5_renderer_finish();
@@ -3740,6 +3733,7 @@ native_virgl_continue:
 #ifdef PS5WL_PS5
 	ps5log("wl_display_destroy end");
 #endif
+	ps5wl_st_destroy(server.st);
 #ifdef PS5WL_PS5
 	ps5log("compositor clean shutdown");
 	ps5log_flush_wait(1000);
