@@ -328,9 +328,9 @@ run_for_awk() {
 	pm 704 "Proton wine" 100 80 10 10 0
 	pm 705 idle 0 0 0 0 7000                                                          # everything swapped out: still counted
 	mkdir -p $P/706; ln -sf /nonexistent/status $P/706/status                         # gone by the time it would be read
-	printf 'rchar: 6442450944\nread_bytes: 3221225472\n' > $P/702/io                      # 3 GiB read through the block layer, 6 GiB passed through read()
-	printf 'rchar: 1126400\nread_bytes: 1073741824\n' > $P/700/io
-	printf 'rchar: 10240000\nread_bytes: 10240000\n' > $P/701/io                          # under the 20 MiB listing threshold, still in the total
+	printf 'rchar: 6442450944\nwchar: 1073741824\nread_bytes: 3221225472\nwrite_bytes: 536870912\n' > $P/702/io   # 3 GiB read through the block layer, 6 GiB passed through read(); 512 MiB written to the block layer, 1 GiB passed through write()
+	printf 'rchar: 1126400\nwchar: 1126400\nread_bytes: 1073741824\nwrite_bytes: 2147483648\n' > $P/700/io
+	printf 'rchar: 10240000\nwchar: 10240000\nread_bytes: 10240000\nwrite_bytes: 10240000\n' > $P/701/io     # under the 20 MiB listing threshold, still in the totals
 	"$T/dump" procmem > "$O/procmem.sh"
 	"$SH" "$O/procmem.sh" > "$O/procmem.out" 2> "$O/procmem.err"
 	has "procmem: guest-wide totals" "$O/procmem.out" "guest-procmem total procs=5 rss=3500100k anon=2800080k file=250010k shmem=450010k swap=3157000k"
@@ -344,6 +344,10 @@ run_for_awk() {
 	has "procmem io: the biggest reader first, with its rchar" "$O/procmem.out" "guest-procmem io pid=702 comm=steamwebhelper read=3145728k rchar=6291456k"
 	has "procmem io: the second reader" "$O/procmem.out" "guest-procmem io pid=700 comm=bl4 read=1048576k rchar=1100k"
 	hasnt "procmem io: a reader under 20 MiB is not listed" "$O/procmem.out" "io pid=701"
+	has "procmem io: guest-wide write_bytes of the processes alive" "$O/procmem.out" "guest-procmem io total_write=2631440k"
+	has "procmem io: the biggest writer first, with its wchar" "$O/procmem.out" "guest-procmem iow pid=700 comm=bl4 write=2097152k wchar=1100k"
+	has "procmem io: the second writer" "$O/procmem.out" "guest-procmem iow pid=702 comm=steamwebhelper write=524288k wchar=1048576k"
+	hasnt "procmem io: a writer under 20 MiB is not listed" "$O/procmem.out" "iow pid=701"
 	longest=$(awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }' "$O/procmem.out")
 	[ "$longest" -le 200 ] && ok "procmem: longest line $longest bytes" || bad "procmem: line of $longest bytes"
 	sed 's/\[ -r \\"\$f\\" \] && //; s/\[ -r "\$f" \] && //' "$O/procmem.sh" > "$O/procmem-noguard.sh"

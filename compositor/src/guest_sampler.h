@@ -182,11 +182,16 @@
 			"else if (l ~ /^VmSwap:/) { split(l, v, /[[:space:]]+/); sw=v[2]+0 } } " \
 		"close(f); if (rss + sw == 0) next; if (nm == \"\") nm=\"?\"; " \
 		"procs++; Trss+=rss; Tan+=an; Tfl+=fl; Tsh+=sh; Tsw+=sw; ga[nm]+=an; gs[nm]+=sw; gh[nm]+=sh; gn[nm]++; k=an+sw; " \
-		"io=f; sub(/status$/, \"io\", io); rb=0; rch=0; " \
+		"io=f; sub(/status$/, \"io\", io); rb=0; rch=0; wb=0; wch=0; " \
 		"while ((getline l < io) > 0) { " \
 			"if (l ~ /^read_bytes:/) { split(l, v, /[[:space:]]+/); rb=int(v[2]/1024) } " \
+			"else if (l ~ /^write_bytes:/) { split(l, v, /[[:space:]]+/); wb=int(v[2]/1024) } " \
+			"else if (l ~ /^wchar:/) { split(l, v, /[[:space:]]+/); wch=int(v[2]/1024) } " \
 			"else if (l ~ /^rchar:/) { split(l, v, /[[:space:]]+/); rch=int(v[2]/1024) } } " \
-		"close(io); Trb+=rb; " \
+		"close(io); Trb+=rb; Twb+=wb; " \
+		"for (i=1; i<=6; i++) if (wb >= 20480 && wb > wk[i]) { " \
+			"for (j=6; j>i; j--) { wk[j]=wk[j-1]; wp[j]=wp[j-1]; wn[j]=wn[j-1]; wcs[j]=wcs[j-1] } " \
+			"wk[i]=wb; wp[i]=p; wn[i]=nm; wcs[i]=wch; break } " \
 		"for (i=1; i<=6; i++) if (rb >= 20480 && rb > rk[i]) { " \
 			"for (j=6; j>i; j--) { rk[j]=rk[j-1]; rp[j]=rp[j-1]; rn[j]=rn[j-1]; rcs[j]=rcs[j-1] } " \
 			"rk[i]=rb; rp[i]=p; rn[i]=nm; rcs[i]=rch; break } " \
@@ -195,6 +200,8 @@
 			"pk[i]=k; pp[i]=p; pl[i]=an \" \" sh \" \" fl \" \" sw \" \" nm; break } } " \
 	"END { printf \"guest-procmem total procs=%d rss=%dk anon=%dk file=%dk shmem=%dk swap=%dk\\n\", procs, Trss, Tan, Tfl, Tsh, Tsw; " \
 		"printf \"guest-procmem io total_read=%dk\\n\", Trb; " \
+		"printf \"guest-procmem io total_write=%dk\\n\", Twb; " \
+		"for (i=1; i<=6 && wk[i] > 0; i++) printf \"guest-procmem iow pid=%s comm=%s write=%dk wchar=%dk\\n\", wp[i], wn[i], wk[i], wcs[i]; " \
 		"for (i=1; i<=6 && rk[i] > 0; i++) printf \"guest-procmem io pid=%s comm=%s read=%dk rchar=%dk\\n\", rp[i], rn[i], rk[i], rcs[i]; " \
 		"for (i=1; i<=8 && pk[i] > 0; i++) { split(pl[i], q, \" \"); " \
 			"printf \"guest-procmem proc pid=%s comm=%s anon=%dk shmem=%dk file=%dk swap=%dk\\n\", pp[i], q[5], q[1], q[2], q[3], q[4] } " \
