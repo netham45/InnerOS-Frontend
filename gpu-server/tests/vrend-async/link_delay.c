@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -122,4 +123,36 @@ __attribute__((constructor)) static void install(void)
    } else {
       fprintf(stderr, "link_delay: epoxy_glLinkProgram / epoxy_glCompileShader not found\n");
    }
+}
+
+/* The program binaries' directory is slow to walk, as the console's is (a thousand slot files of the first layout to remove): lstat and unlink of a file under ".../vrend-programs/" take
+ * PS5WL_TEST_SCAN_MS (default 0) each. */
+static long scan_ms = -1;
+
+static void scan_delay(const char *path)
+{
+   if (scan_ms < 0) {
+      const char *value = getenv("PS5WL_TEST_SCAN_MS");
+      scan_ms = value ? atol(value) : 0;
+   }
+   if (scan_ms > 0 && path && strstr(path, "/vrend-programs/"))
+      usleep((useconds_t)scan_ms * 1000);
+}
+
+int lstat(const char *path, struct stat *st)
+{
+   static int (*real)(const char *, struct stat *);
+   if (!real)
+      real = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "lstat");
+   scan_delay(path);
+   return real(path, st);
+}
+
+int unlink(const char *path)
+{
+   static int (*real)(const char *);
+   if (!real)
+      real = (int (*)(const char *))dlsym(RTLD_NEXT, "unlink");
+   scan_delay(path);
+   return real(path);
 }

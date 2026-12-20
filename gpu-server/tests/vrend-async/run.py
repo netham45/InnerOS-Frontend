@@ -64,6 +64,8 @@ def main():
     ap.add_argument('--abandon', action='store_true', help='A exits 0.6 s into its link: the context goes while its link is still running; the others must not notice and gpud must stay up')
     ap.add_argument('--separable', action='store_true', help='the clients are separable.c (desktop GL core, separable programs in program pipelines) instead of client.c (GLES2)')
     ap.add_argument('--link-on-pbuffer', action='store_true', help='client.c links its first program with a pbuffer\'s framebuffer bound and draws into an FBO afterwards: the link-time state is not the draw\'s')
+    ap.add_argument('--scan-ms', type=int, default=0, help='the program binaries\' directory has 80 files and every lstat / unlink of them takes this long: the walk of the directory is slow')
+    ap.add_argument('--max-start-ms', type=int, default=1500, help='with --scan-ms: the longest a client may take to its first frame')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     out = Path(a.out)
@@ -78,6 +80,15 @@ def main():
                    mesa_glthread='false')   # what the compositor sets: the owner's GL calls take effect when made, so a worker sees them (a glthread would queue them)
     if a.extra_ld:
         srv_env['LD_LIBRARY_PATH'] = a.extra_ld + ':' + srv_env.get('LD_LIBRARY_PATH', '')
+    if a.scan_ms:
+        d = out / 'xdg' / 'vrend-programs'
+        d.mkdir(parents=True, exist_ok=True)
+        d.chmod(0o700)
+        for i in range(40):
+            (d / f'{i:03x}.bin').write_bytes(b'x' * 64)          # the first layout's slots
+            (d / f'{i:02x}').mkdir(exist_ok=True)
+            (d / f'{i:02x}' / f'{i:032x}.bin').write_bytes(b'x' * 64)   # a file of the new layout that no program asks for
+        srv_env['PS5WL_TEST_SCAN_MS'] = str(a.scan_ms)
     server_log = open(out / 'server.log', 'w')
     server = subprocess.Popen([a.gpud, str(sock), str(rd)], env=srv_env, stdout=server_log, stderr=subprocess.STDOUT, start_new_session=True)
     results, failed = {}, False
@@ -96,7 +107,10 @@ def main():
         procs = []
         names = ['A'] + [chr(ord('B') + i) for i in range(a.clients)]
 
+        started = {}
+
         def start(name, i, seconds, extra):
+            started[name] = time.monotonic_ns()
             args = [str(client), name, str(seconds), str(out / f'{name}.events')] + extra
             procs.append((name, subprocess.Popen(args, env=dict(cl_env, VTEST_RES_ID_BASE=str(1 + 100000 * i)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
 
@@ -186,6 +200,19 @@ def main():
         print('  server:', l[:200])
     if bad:
         ok = False
+    if a.scan_ms:
+        # the program binaries' directory holds files of the first layout and others, and every lstat / unlink of it is slow (the shim): its walk takes seconds.  Nobody's first frame may wait for it
+        # (the walk was under the lock of vrend_binary_init, which every draw's program creation takes, and in the job that saved the first program).
+        walks = [int(x) for x in re.findall(r'binary directory ms=(\d+)', server_text)]
+        print('directory walk: %s ms' % (walks or 'none finished'))
+        if not walks or max(walks) < 3000:
+            print('  FAIL: the directory walk was not slow (the test did not exercise it)'); ok = False
+        for name in names:
+            frames = events(out / f'{name}.events')['F']
+            first = (frames[0] - started[name]) / 1e6 if frames else float('inf')
+            print(f'  {name}: first frame {first:.0f} ms after its start')
+            if first > a.max_start_ms:
+                print(f'  FAIL: {name} waited for the directory walk'); ok = False
     # the totals line gpud writes when it stops.  Every program of client.c is made by the guest's glLinkProgram and used by a draw, none is made by a draw: the shader variant the link
     # made is the variant the draw selects (a link ahead of the draw that the draw does not use is a link the draw waits for all over again).  The separable clients' programs are
     # pipelines the draw assembles from stages that were linked ahead: made by a draw by definition.

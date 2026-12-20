@@ -1,0 +1,18 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index ec697d1..19db625 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -3047,12 +3047,7 @@ static void vrend_binary_kick_maintenance(void)
+ {
+    if (p_atomic_cmpxchg(&vrend_binary_maint_running, 0, 1) != 0)
+       return;
+-   thrd_t thread = u_thread_create(vrend_binary_maintain, NULL);
+-   if (!thread) {
+-      p_atomic_set(&vrend_binary_maint_running, 0);
+-      return;
+-   }
+-   thrd_detach(thread);
++   vrend_binary_maintain(NULL);
+ }
+ 
+ /* The renderer stops: a directory walk that is under way may finish (2 s at most). */
