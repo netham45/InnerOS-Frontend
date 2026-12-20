@@ -3006,27 +3006,3 @@ sampling cannot read past it (GL_AMD_pinned_memory is used only for coherent/per
 SHARED rgb10 frames in full) and ends with `short_backing`: a 256x256 RGBA TRANSFER3D to and from the host of a 4096-byte backing, with a sentinel in 2 MiB of guest memory around it, is
 refused with status 22 both ways and the sentinel is untouched; with `check_iov_bounds` disabled the FROM_HOST case is accepted and the test fails.  The `create` lines are logged by the core's
 anchor connection (`ctx=2`), so which guest context made a texture is not in the log; by time, 154 of the 201 short ones were created while Spotify played and 47 at other times.
-
-### `gpud selfcheck`: the console answers the RADV question itself (`vtest/gpud_selfcheck.h`, `vtest/vtest.c`, `tests/vtest-selfcheck.c`)
-
-The host tests (llvmpipe, Zink on lavapipe) draw into, upload to and read back R10G10B10A2 and R8G8B8A8 shared textures bit-exact; whether vrend -> Zink -> RADV on the console (GC 10.1.3 described as
-GFX10.3) does too could not be tested off the console, and the Spotify video frames are exactly such textures (fmt 8, bind 0x14000a, 426x320 and 480x360).  Once per gpud start a thread of gpud connects to
-gpud's own vtest socket as the client `gpud-selfcheck` and sends what a guest sends, eight cases, one log line each:
-`clear` (CREATE_GLOBAL, SUBMIT_CMD2 of CREATE_OBJECT surface + SET_FRAMEBUFFER_STATE + CLEAR + DESTROY_OBJECT, TRANSFER_GET of the whole texture; every texel must be the clear colour packed for the
-format) and `put` (TRANSFER_PUT of random rows at a 64-byte padded pitch, TRANSFER_GET of the same box; every row must come back as it went), for fmt 8 and fmt 67 at 426x320 and 1898x1029, bind 0x14000a.
-Lines: `gpud selfcheck <clear|put> fmt=<8|67> <W>x<H> bind=0x14000a: pass us=<n>` or `: FAIL first texel x= y= got=0x.. want=0x.. (<n> of <W*H> differ) us=`, or `FAIL <what> (status=<errno>)` when a
-request was refused or did not answer; then `gpud selfcheck done: <passed> of 8 passed, <ran> run, <ms> ms`, or `abandoned after <ms> ms at case <i>` (budget 3000 ms in all, every wait slice checks it
-and the stop flag), `not run: no GL renderer came up` / `cannot connect` / `no handshake`.  The first boot of a launcher with it answers: all eight `pass` = the console's renderer stores, renders
-and reads these formats correctly (the video corruption is then elsewhere: KWin's sampling of them, Chromium, the display path); a `clear` FAIL with a texel that is the pass value with red and blue
-exchanged, or with the alpha bits wrong, is the render target or the readback conversion of the 10-bit format; a `put` FAIL is the upload/readback of it.
-
-On the console (`PS5WL_PS5`) it is on and waits for the guest's first GL context to initialise the renderer (`virgl_init_phase` AVAILABLE; up to 10 minutes, nothing is asked of a renderer that
-never came up) and then 5 more seconds, so it never runs in the boot's way; on a host it is off unless `PS5WL_GPUD_SELFCHECK=1` (the same wait) or `=now` (at once, which also initialises the
-renderer), `=0` turns it off anywhere, `-DPS5WL_GPUD_SELFCHECK=0` compiles it out.  It is a client like any other: its resource ids are 0x7ff10000 + case (the guest's are small), the lines of the
-resource trace name it (`name=gpud-selfcheck`), its context is destroyed with its connection, and `gpud_vtest_shutdown` stops and joins its thread (a SIGTERM during the wait stops gpud in 107 ms).
-It does not use the guest's memory (no ATTACH_RUNS, no staging: PUT/GET carry their bytes), so the in-place COPY_TRANSFER3D readback of the host tests is not part of it.  [INFERENCE, from
-`virgl_scanout_candidate` (any SCANOUT bind) and the Zink scanout patch, not run on the console:] `bind=0x14000a` makes the 8-bit cases scanout candidates, so on the console they take the
-compositor-aliasable image path (a direct-memory image of up to 7.6 MiB for the 1898x1029 case, released at the unref) and the 10-bit ones log the usual `gpud scanout prepare ... not pool backed`
-line once each.  On the host (llvmpipe and Zink/lavapipe) all eight pass in about 180 ms, the first one taking about 100 ms
-(renderer warm-up) and none more than about 40 ms; a vrend that reads R10G10B10A2 back as BGRA (mutant of `vrend_formats.c`) fails both 10-bit `clear` cases with the first texel
-`got=0x6db3838f want=0x78f382db` and passes everything else.  What it costs on the console's renderer is not known: no case holds the renderer lock for longer than one command.

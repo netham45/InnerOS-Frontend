@@ -49,7 +49,6 @@ static void ps5log(const char *fmt, ...)
 #include "gpud_dispatch_trace.h"
 #include "gpud_submit_diag.h"
 #include "gpud_res_trace.h"
-#include "gpud_selfcheck.h"
 #ifdef PS5WL_GPU_TIMELINE
 #include "gpu_timeline.h"
 #endif
@@ -180,10 +179,6 @@ static void ps5log(const char *fmt, ...)
 /* The per-resource lifetime lines (`gpud res create|attach|unref|xfer`, gpud_res_trace.h): bounded per connection, on with the census they join; PS5WL_GPUD_RES_TRACE=0 turns them off. */
 #ifndef PS5WL_GPUD_RES_TRACE
 #define PS5WL_GPUD_RES_TRACE PS5WL_GPUD_RES_CENSUS
-#endif
-/* The renderer self-check (gpud_selfcheck.h, `gpud selfcheck` lines): on by default on the console; PS5WL_GPUD_SELFCHECK=0 turns it off, =now runs it at once (host tests). */
-#ifndef PS5WL_GPUD_SELFCHECK
-#define PS5WL_GPUD_SELFCHECK 1
 #endif
 #if PS5WL_GPUD_LOG_FWD
 #include "gpud_tsprobe.h"
@@ -8340,155 +8335,6 @@ int ps5wl_gpud_wait_resource_idle(int fd, unsigned timeout_ms)
 {
     return wait_resource_idle_impl(fd, timeout_ms, false, false);
 }
-#if defined(PS5WL_GPUD) && PS5WL_GPUD_SELFCHECK
-/* The renderer self-check (gpud_selfcheck.h): once per gpud start, a vtest client of gpud's own socket sends a guest's commands for 10-bit and 8-bit shared textures and checks every texel that comes
- * back.  It runs after the guest's first GL context has initialised the renderer (and a few seconds after, never in the way of the boot), on its own thread, with every wait bounded by
- * GPUD_SC_BUDGET_MS in all; what it cannot finish it abandons with one line.  The answer to "does the console's vrend/Zink/RADV store, render and read back R10G10B10A2 and R8G8B8A8 correctly" is
- * the `gpud selfcheck` lines of the first boot after the release. */
-static pthread_t selfcheck_thread;
-static bool selfcheck_started;
-static atomic_bool selfcheck_stop;
-struct sc_conn { int fd; uint64_t deadline_ms; };
-static bool sc_wait(const struct sc_conn *c, short events)
-{
-    for (;;) {
-        const uint64_t now = now_ms();
-        if (atomic_load(&selfcheck_stop) || now >= c->deadline_ms) return false;
-        struct pollfd p = { .fd = c->fd, .events = events };
-        const uint64_t left = c->deadline_ms - now;
-        int r = poll(&p, 1, left > 50 ? 50 : (int)left);
-        if (r > 0) return (p.revents & (events | POLLHUP)) != 0;
-        if (r < 0 && errno != EINTR) return false;
-    }
-}
-static bool sc_write(const struct sc_conn *c, const void *data, size_t n)
-{
-    const char *p = data;
-    while (n) {
-        if (!sc_wait(c, POLLOUT)) return false;
-        ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
-        if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (w <= 0) return false;
-        p += w, n -= (size_t)w;
-    }
-    return true;
-}
-static bool sc_read(const struct sc_conn *c, void *data, size_t n)
-{
-    char *p = data;
-    while (n) {
-        if (!sc_wait(c, POLLIN)) return false;
-        ssize_t r = recv(c->fd, p, n, 0);
-        if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (r <= 0) return false;
-        p += r, n -= (size_t)r;
-    }
-    return true;
-}
-/* A vtest request: [length in dwords, command] and the dwords. */
-static bool sc_send(const struct sc_conn *c, uint32_t cmd, const uint32_t *words, uint32_t n)
-{
-    const uint32_t head[2] = { n, cmd };
-    return sc_write(c, head, sizeof(head)) && (!n || sc_write(c, words, (size_t)n * 4u));
-}
-/* A framed reply of `n` dwords for `cmd`. */
-static bool sc_reply(const struct sc_conn *c, uint32_t cmd, uint32_t *words, uint32_t n)
-{
-    uint32_t head[2];
-    return sc_read(c, head, sizeof(head)) && head[0] == n && head[1] == cmd && (!n || sc_read(c, words, (size_t)n * 4u));
-}
-/* One case; fills `line` with its log line and returns whether it passed. */
-static bool sc_case(const struct sc_conn *c, const struct gpud_sc_case *k, uint32_t id, char *line, size_t cap)
-{
-    struct gpud_sc_mismatch m = {0};
-    const uint64_t t0 = gpud_res_trace_now_us();
-    const uint32_t bytes = gpud_sc_bytes(k->w, k->h), pitch = gpud_sc_pitch(k->w);
-    uint32_t seed = 0x1234567u + id, status = 0, xfer[11], create[11] = { id, 2, k->fmt, GPUD_SC_BIND, k->w, k->h, 1, 1, 0, 0, 0 };
-    uint8_t *want = NULL, *got = malloc(bytes);
-    const char *why = NULL;
-    int code = 0;
-
-    if (!got) { why = "out of memory"; goto done; }
-    if (!sc_send(c, VCMD_RESOURCE_CREATE_GLOBAL, create, 11) || !sc_reply(c, VCMD_RESOURCE_CREATE_GLOBAL, &status, 1)) { why = "no answer to the resource create"; goto done; }
-    if (status) { why = "resource create refused"; code = (int)status; goto done; }
-    gpud_sc_transfer_words(xfer, id, k->w, k->h);
-    if (k->put) {
-        want = malloc(bytes);
-        uint32_t *req = want ? malloc((11u + (bytes + 3u) / 4u) * 4u) : NULL;
-        if (!req) { free(want); want = NULL; why = "out of memory"; goto destroy; }
-        gpud_sc_fill_rows(want, k->w, k->h, pitch, &seed);
-        memcpy(req, xfer, sizeof(xfer));
-        req[(11u + (bytes + 3u) / 4u) - 1u] = 0;         /* the last payload dword, padding included */
-        memcpy(req + 11, want, bytes);
-        const bool sent = sc_send(c, VCMD_TRANSFER_PUT, req, 11u + (bytes + 3u) / 4u);
-        free(req);
-        if (!sent || !sc_read(c, &status, 4)) { why = "no answer to the PUT"; goto destroy; }
-        if (status) { why = "PUT refused"; code = (int)status; goto destroy; }
-    } else {
-        float colour[4];
-        uint32_t texel, stream[GPUD_SC_STREAM_DWORDS], req[9 + GPUD_SC_STREAM_DWORDS];
-        gpud_sc_clear_colour(k->fmt, &seed, colour, &texel);
-        const uint32_t n = gpud_sc_clear_stream(stream, 0x7ff00000u + id, id, k->fmt, colour, true);
-        if (!sc_send(c, VCMD_SUBMIT_CMD2, req, gpud_sc_submit2(req, stream, n)) || !sc_send(c, VCMD_GET_LAST_SUBMIT_STATUS, NULL, 0) ||
-            !sc_reply(c, VCMD_GET_LAST_SUBMIT_STATUS, &status, 1)) { why = "no answer to the clear submit"; goto destroy; }
-        if (status) { why = "clear submit refused"; code = (int)status; goto destroy; }
-        want = malloc(4);
-        if (!want) { why = "out of memory"; goto destroy; }
-        memcpy(want, &texel, 4);
-    }
-    if (!sc_send(c, VCMD_TRANSFER_GET, xfer, 11) || !sc_read(c, &status, 4)) { why = "no answer to the GET"; goto destroy; }
-    if (status) { why = "GET refused"; code = (int)status; goto destroy; }
-    if (!sc_read(c, got, bytes)) { why = "the GET's bytes did not arrive in time"; goto destroy; }
-    m = k->put ? gpud_sc_compare_rows(got, want, k->w, k->h, pitch) : gpud_sc_compare_solid(got, gpud_sc_texel(want), k->w, k->h, pitch);
-destroy:
-    (void)sc_send(c, VCMD_RESOURCE_UNREF, &id, 1);
-done:
-    free(want);
-    free(got);
-    gpud_sc_text(line, cap, k, &m, code, why, gpud_res_trace_now_us() - t0);
-    return !why && !m.bad;
-}
-static void *selfcheck_main(void *arg)
-{
-    unsigned passed = 0, ran = 0;
-    struct sc_conn c = { .fd = -1 };
-    if (!arg) {   /* the guest's first GL context initialises the renderer; nothing is asked of it before, and nothing for a few seconds after */
-        unsigned waited = 0;
-        while (!atomic_load(&selfcheck_stop) && atomic_load(&virgl_init_phase) != VIRGL_AVAILABLE && waited < 600000u) usleep(100000), waited += 100;
-        for (waited = 0; !atomic_load(&selfcheck_stop) && waited < 5000u; waited += 100) usleep(100000);
-        if (atomic_load(&selfcheck_stop)) return NULL;
-        if (atomic_load(&virgl_init_phase) != VIRGL_AVAILABLE) { ps5log("gpud selfcheck not run: no GL renderer came up"); return NULL; }
-    }
-    const uint64_t t0 = now_ms();
-    c.deadline_ms = t0 + GPUD_SC_BUDGET_MS;
-    c.fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un sa = { .sun_family = AF_UNIX };
-    uint32_t reply[2], word;
-    static const char name[] = "gpud-selfcheck";
-    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", socket_path);
-    if (c.fd < 0 || connect(c.fd, (struct sockaddr *)&sa, sizeof(sa))) { ps5log("gpud selfcheck not run: cannot connect (errno %d)", errno); goto out; }
-    fcntl(c.fd, F_SETFD, FD_CLOEXEC);
-    word = 4;
-    const uint32_t head[2] = { sizeof(name), VCMD_CREATE_RENDERER };
-    const uint32_t param = VCMD_PARAM_TRANSFER_STATUS, capset = 2;
-    if (!sc_write(&c, head, sizeof(head)) || !sc_write(&c, name, sizeof(name)) || !sc_send(&c, VCMD_PROTOCOL_VERSION, &word, 1) || !sc_reply(&c, VCMD_PROTOCOL_VERSION, &word, 1) ||
-        !sc_send(&c, VCMD_GET_PARAM, &param, 1) || !sc_reply(&c, VCMD_GET_PARAM, reply, 2) || !sc_send(&c, VCMD_CONTEXT_INIT, &capset, 1)) {
-        ps5log("gpud selfcheck not run: no handshake");
-        goto out;
-    }
-    for (unsigned i = 0; i < GPUD_SC_CASES && !atomic_load(&selfcheck_stop); i++) {
-        char line[256];
-        const bool ok = sc_case(&c, &gpud_sc_cases[i], 0x7ff10000u + i, line, sizeof(line));
-        ps5log("%s", line);
-        ran++, passed += ok;
-        if (now_ms() >= c.deadline_ms) { ps5log("gpud selfcheck abandoned after %llu ms at case %u of %u", (unsigned long long)(now_ms() - t0), i + 1, GPUD_SC_CASES); break; }
-    }
-    ps5log("gpud selfcheck done: %u of %u passed, %u run, %llu ms", passed, GPUD_SC_CASES, ran, (unsigned long long)(now_ms() - t0));
-out:
-    if (c.fd >= 0) close(c.fd);
-    return NULL;
-}
-#endif
 int gpud_vtest_start(const char *path)
 {
 #ifdef PS5WL_PS5
@@ -8585,21 +8431,6 @@ int gpud_vtest_start(const char *path)
         return -error;
     }
     accepting = true;
-#if defined(PS5WL_GPUD) && PS5WL_GPUD_SELFCHECK
-    {   /* PS5WL_GPUD_SELFCHECK: unset = on the console after the guest's first GL context (off on a host), 0 off, 1 as unset on a host too, now: at once (host tests) */
-        const char *mode = getenv("PS5WL_GPUD_SELFCHECK");
-#ifdef PS5WL_PS5
-        const bool on = !mode || strcmp(mode, "0") != 0;
-#else
-        const bool on = mode && strcmp(mode, "0") != 0;
-#endif
-        if (on && !selfcheck_started) {
-            atomic_store(&selfcheck_stop, false);
-            if (!pthread_create(&selfcheck_thread, NULL, selfcheck_main, mode && !strcmp(mode, "now") ? (void *)1 : NULL))
-                selfcheck_started = true;
-        }
-    }
-#endif
 #if PS5WL_GPUD_PHASE_HIST && !defined(PS5WL_PS5)
     if (!pthread_create(&ph_host_thread, NULL, ph_host_main, NULL)) atomic_store(&ph_host_started, true);
 #endif
@@ -8617,20 +8448,8 @@ int gpud_vtest_start(const char *path)
 #endif
     return 0;
 }
-#if defined(PS5WL_GPUD) && PS5WL_GPUD_SELFCHECK
-static void selfcheck_halt(void)
-{
-    if (!selfcheck_started) return;
-    atomic_store(&selfcheck_stop, true);
-    pthread_join(selfcheck_thread, NULL);
-    selfcheck_started = false;
-}
-#else
-static void selfcheck_halt(void) {}
-#endif
 int gpud_vtest_shutdown(unsigned timeout_ms)
 {
-    selfcheck_halt();
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += timeout_ms / 1000;
