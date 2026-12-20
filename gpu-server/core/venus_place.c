@@ -188,7 +188,18 @@ static _Atomic size_t place_size;
  * placement (pf166, 2026-12-19 BL4) had every pthread_setaffinity_np refused with rc=1 (EPERM) while pthread_getaffinity_np answered: nothing was placed, the probe moved no
  * thread (cpus=0) and the ring went on over all 13 CPUs. */
 static _Atomic int place_via;
-static _Atomic int place_err[3]; /* the errno of the last refused attempt: the SDK's pthread_setaffinity_np (its return), the raw call with id -1, the raw call with the thread's id */
+static _Atomic int place_err[4]; /* the errno of the last refused attempt: the SDK's pthread_setaffinity_np (its return), the raw call with id -1, the raw call with the thread's id, the core's control op (negative errno) */
+static _Atomic unsigned place_kerrno; /* the FreeBSD errno of a cpuset_setthread the core's control op made and the kernel refused */
+#if defined(PS5WL_PS5) || defined(__FreeBSD__)
+/* The core's LKL_CTL_CPUSET (core/include/lkl_core_abi.h): op 21, args {size, cmd (1 = SET), mask (user numbering in; the set afterwards out), allowed, kerrno, flags (1 = one CPU is enough)}. */
+#define VENUS_CTL_CPUSET 21u
+struct venus_cpuset_args {
+    uint32_t size, cmd;
+    uint64_t mask, allowed;
+    uint32_t kerrno, flags;
+};
+extern int ps5wl_core_ctl(unsigned op, void *args) __attribute__((weak));
+#endif
 
 bool venus_place_get(uint64_t *mask, size_t *size)
 {
@@ -228,6 +239,19 @@ int venus_place_set(uint64_t mask)
         uint64_t cur;
         size_t sz;
         if (!venus_place_get(&cur, &sz)) return EINVAL;
+    }
+    /* The core's own control op first (LKL_CTL_CPUSET, lkl-freebsd b962448): the console refuses a payload's pthread_setaffinity_np and cpuset_setaffinity, and the core applies the set to the
+     * calling thread with Sony's cpuset_setthread, as it does for its kthreads, clipped to the Game CPUs and the CPU-mode gate.  A core without the op answers EINVAL / ENOSYS and the attempts below
+     * are made as before; ps5wl_core_ctl is the frontend's (weak: the library links without it).  A single-CPU mask (the topology probe's helper) says so, the core's floor is two. */
+    {
+        struct venus_cpuset_args ca = { .size = sizeof(ca), .cmd = 1, .mask = mask, .flags = (mask & (mask - 1)) ? 0u : 1u };
+        const int crc = ps5wl_core_ctl ? ps5wl_core_ctl(VENUS_CTL_CPUSET, &ca) : -ENOSYS;
+        atomic_store_explicit(&place_err[3], crc, memory_order_relaxed);
+        atomic_store_explicit(&place_kerrno, ca.kerrno, memory_order_relaxed);
+        if (!crc) {
+            atomic_store_explicit(&place_via, 4, memory_order_relaxed);
+            return 0;
+        }
     }
     uint64_t raw[16] = {0};
     raw[0] = mask;
@@ -527,10 +551,11 @@ void venus_place_apply(enum venus_place_role role, unsigned index)
     }
     const struct venus_place_cpu cpu = venus_place_cpu_here();
     venus_topo_set(cpu.aux, cpu.ccx);
-    ps5log("gpud venus place role=%s index=%u verdict=%s current=%" PRIx64 " request=%" PRIx64 " rc=%d via=%d err=%d/%d/%d now=%" PRIx64
+    ps5log("gpud venus place role=%s index=%u verdict=%s current=%" PRIx64 " request=%" PRIx64 " rc=%d via=%d err=%d/%d/%d/%d kerrno=%u now=%" PRIx64
            " size=%zu cpu=%u apic=%u core=%u threads_per_core=%u ccx=%u node=%u l3_share=%u topology=%s ccx_set=%" PRIx64 " best_ccx=%d default=%d",
            role == VENUS_PLACE_RING ? "ring" : "worker", index, verdict_name[d.verdict], current, d.request, rc, atomic_load_explicit(&place_via, memory_order_relaxed),
-           atomic_load_explicit(&place_err[0], memory_order_relaxed), atomic_load_explicit(&place_err[1], memory_order_relaxed), atomic_load_explicit(&place_err[2], memory_order_relaxed), now, size,
+           atomic_load_explicit(&place_err[0], memory_order_relaxed), atomic_load_explicit(&place_err[1], memory_order_relaxed), atomic_load_explicit(&place_err[2], memory_order_relaxed),
+           atomic_load_explicit(&place_err[3], memory_order_relaxed), atomic_load_explicit(&place_kerrno, memory_order_relaxed), now, size,
            cpu.aux, cpu.apic, cpu.core, cpu.threads_per_core, cpu.ccx, cpu.node, cpu.share, grouped ? "ccx" : "guess",
            grouped ? autoset.ccx_set : 0, grouped ? (int)autoset.ccx : -1, place_default);
 }
