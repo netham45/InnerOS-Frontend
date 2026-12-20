@@ -63,6 +63,7 @@ def main():
     ap.add_argument('--expect', choices=['pass', 'fail'], default='pass')
     ap.add_argument('--abandon', action='store_true', help='A exits 0.6 s into its link: the context goes while its link is still running; the others must not notice and gpud must stay up')
     ap.add_argument('--separable', action='store_true', help='the clients are separable.c (desktop GL core, separable programs in program pipelines) instead of client.c (GLES2)')
+    ap.add_argument('--link-on-pbuffer', action='store_true', help='client.c links its first program with a pbuffer\'s framebuffer bound and draws into an FBO afterwards: the link-time state is not the draw\'s')
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     out = Path(a.out)
@@ -90,6 +91,8 @@ def main():
         # the guest's own shader cache would answer a repeated glLinkProgram without a LINK_SHADER reaching the host
         cl_env = dict(os.environ, EGL_PLATFORM='surfaceless', LIBGL_ALWAYS_SOFTWARE='1', GALLIUM_DRIVER='virpipe', VTEST_GPUD_DIALECT='1', VTEST_SOCKET_NAME=str(sock),
                       MESA_SHADER_CACHE_DISABLE='true', LD_LIBRARY_PATH=a.virgl_sysroot + ':' + a.extra_ld)
+        if a.link_on_pbuffer:
+            cl_env['VREND_CLIENT_LINK_ON_PBUFFER'] = '1'
         procs = []
         names = ['A'] + [chr(ord('B') + i) for i in range(a.clients)]
 

@@ -106,6 +106,22 @@ int main(int argc, char **argv)
       return 3;
    }
 
+   /* VREND_CLIENT_LINK_ON_PBUFFER=1: P1 is linked with a pbuffer's framebuffer bound, before the FBO: the guest's link-time state is not the draw's (the tests/vrend-async run.py
+    * asserts that the program the draw uses is the program the link made all the same) */
+   GLuint p1 = 0, p2 = 0;
+   if (getenv("VREND_CLIENT_LINK_ON_PBUFFER")) {
+      const EGLint pb_attr[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE};
+      EGLSurface pb = eglCreatePbufferSurface(dpy, cfg, pb_attr);
+      if (pb == EGL_NO_SURFACE || !eglMakeCurrent(dpy, pb, pb, ctx)) {
+         fprintf(stderr, "%s: no pbuffer (egl error 0x%x)\n", name, eglGetError());
+         return 3;
+      }
+      glViewport(0, 0, 64, 64);
+      p1 = make_program(fs1_src);
+      glUseProgram(p1);
+      glClearColor(0.f, 0.f, 0.f, 1.f);
+      glClear(GL_COLOR_BUFFER_BIT);
+   }
    const int side = 64;
    GLuint tex, fbo;
    glGenTextures(1, &tex);
@@ -120,7 +136,8 @@ int main(int argc, char **argv)
       return 3;
    }
    glViewport(0, 0, side, side);   /* a context with no surface starts with an empty viewport */
-   GLuint p1 = make_program(fs1_src), p2 = 0;
+   if (!p1)
+      p1 = make_program(fs1_src);
    glUseProgram(p1);
    GLint loc = glGetUniformLocation(p1, "c");
    static const float tri[] = {-1.f, -1.f, 3.f, -1.f, -1.f, 3.f};   /* covers the whole target */
