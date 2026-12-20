@@ -31,7 +31,7 @@ static _Atomic int startup_state;
 static _Atomic long boot_begin_ms, last_guest_printk_ms;
 static atomic_bool boot_inflight;
 static _Atomic int boot_abort_state; /* 0 idle, 1 HALT running, 2 HALT finished */
-static unsigned char signal_stacks[9][65536];
+static unsigned char signal_stacks[10][65536];
 static struct wl_event_source *heartbeat_timer;
 static pthread_t main_thread;
 static long main_tid; /* the main thread's kernel thread id: the fatal handler signals it with thr_kill, which takes no libthr lock */
@@ -272,7 +272,7 @@ static void fatal_signal(int sig, siginfo_t *info, void *context) {
  close_video(); ps5_process_exit(128 + sig);
 }
 int ps5_safety_thread_stack(unsigned slot) {
- if (slot >= 9) return -1;    /* 0 main, 1 flip, 2 watchdog, 3 fault, 4 input reader, 5 render wait, 6 sysevent, 7 session, 8 display */
+ if (slot >= 10) return -1;    /* 0 main, 1 flip, 2 watchdog, 3 fault, 4 input reader, 5 render wait, 6 sysevent, 7 session, 8 display, 9 import service */
  stack_t stack = { .ss_sp = signal_stacks[slot], .ss_size = sizeof(signal_stacks[slot]) };
  return sigaltstack(&stack, NULL);
 }

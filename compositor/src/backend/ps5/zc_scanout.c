@@ -24,6 +24,7 @@
 #include "ps5wl_gpud.h"
 #include "zc_desc.h"
 #include "display_pipe.h"
+#include "import_service.h"
 #include "guest_clock.h"
 
 /* desc is precisely the SCANOUT_EXPORT words after the opaque handle.
@@ -68,6 +69,8 @@ struct zc_grave { struct zc_grave *next; struct wlr_texture *texture; struct wlr
 /* FL1 ledger, one scanout owner per process: relaxed counters behind ps5_zc_scanout_line. */
 static atomic_uint_fast64_t zc_created, zc_destroyed, zc_failed, zc_unmap_failed;
 static atomic_uint zc_graveyard;
+/* The import service (import_service.h): gpud's scanout lock, the direct-memory map and unmap run there, never on the wlroots thread. NULL: inline. */
+static struct ps5_import_svc *zc_release_svc;
 int ps5_zc_scanout_line(char *buf, size_t n) {
     const uint64_t created = atomic_load_explicit(&zc_created, memory_order_relaxed);
     const uint64_t destroyed = atomic_load_explicit(&zc_destroyed, memory_order_relaxed);
@@ -103,6 +106,9 @@ struct ps5_zc_scanout {
     struct wl_list images;
     struct ps5_zc_image *active;
     unsigned imported; /* images holding a mapped, acquired buffer (bounded) */
+    unsigned importing; /* imports in flight on the import service (images whose buffer has not arrived) */
+    struct ps5_import_svc *svc;
+    struct wl_event_source *svc_source;
     bool render_inflight;     /* a commit was made whose render has not been reported complete (ps5_zc_scanout_render_complete) */
     struct zc_grave *graveyard;
     struct wl_event_source *stall_timer;
@@ -137,6 +143,8 @@ struct ps5_zc_image {
     uint32_t pending_seq;
     uint32_t min_commit_seq;
     bool pending, failed;
+    bool importing, orphan;   /* the import service holds a job for this image: it is freed only when that job completes */
+    struct { bool valid; uint32_t seq; int32_t x, y, w, h; } early;   /* a present that arrived while the image was still importing */
     bool composed;            /* the commit listener saw this frame's commit; done waits for its render */
     uint64_t pending_ns;      /* CLOCK_MONOTONIC when the present arrived (frame watchdog) */
     bool stall_reported;
@@ -159,23 +167,46 @@ static bool zc_buffer_get_host_memory(struct wlr_buffer *base,
     return true;
 }
 
-static void zc_buffer_destroy(struct wlr_buffer *base) {
-    struct ps5_zc_buffer *buffer = zc_buffer_from(base);
-    wlr_buffer_finish(base); /* renderer addons free VkImage/VkMemory first */
-    if (buffer->host.data && !buffer->dumb && !buffer->blob) {
-        int rc = sceKernelMunmap(buffer->host.data, buffer->host.size);
+/* The release of a scanout buffer: unmap its direct memory and let gpud drop its ticket (blocking calls: the import service runs them). */
+struct zc_release_job {
+    struct ps5wl_gpud_scanout_ticket *ticket;
+    void *data;
+    size_t size;
+    uint64_t handle;
+    bool unmap;
+};
+static void zc_release_do(const struct zc_release_job *job) {
+    if (job->unmap) {
+        int rc = sceKernelMunmap(job->data, job->size);
         if (rc) {
             /* A live GPU import may still reference these physical pages.
              * Retain gpud's ticket rather than reuse an unverified mapping. */
             atomic_fetch_add_explicit(&zc_unmap_failed, 1, memory_order_relaxed);
             ps5log("zero-copy image unmap failed handle=%llu rc=%#x; retaining gpud pin",
-                (unsigned long long)buffer->handle, rc);
-            free(buffer);
+                (unsigned long long)job->handle, rc);
             return;
         }
     }
-    if (buffer->ticket) ps5wl_gpud_scanout_release(buffer->ticket);
+    if (job->ticket) ps5wl_gpud_scanout_release(job->ticket);
+}
+static void zc_release_work(void *p) {
+    zc_release_do(p);
+    free(p);
+}
+
+static void zc_buffer_destroy(struct wlr_buffer *base) {
+    struct ps5_zc_buffer *buffer = zc_buffer_from(base);
+    wlr_buffer_finish(base); /* renderer addons free VkImage/VkMemory first */
+    const struct zc_release_job local = { buffer->ticket, buffer->host.data, buffer->host.size, buffer->handle,
+        buffer->host.data && !buffer->dumb && !buffer->blob };
     free(buffer);
+    struct zc_release_job *job = zc_release_svc ? malloc(sizeof(*job)) : NULL;
+    if (job) {
+        *job = local;
+        if (ps5_import_svc_submit(zc_release_svc, zc_release_work, NULL, job)) return;
+        free(job);
+    }
+    zc_release_do(&local);       /* no service, or its queue is full: here, as it always was */
 }
 
 static const struct wlr_buffer_impl zc_buffer_impl = {
@@ -430,6 +461,12 @@ static void image_present(struct wl_client *client, struct wl_resource *resource
 #endif
     struct ps5_zc_image *image = wl_resource_get_user_data(resource);
     struct ps5_zc_scanout *owner = image->owner;
+    if (image->importing) {
+        /* The import is still running on the service thread: the present is applied the moment the image is ready (frames stay in order). */
+        image->early.valid = true; image->early.seq = seq; image->early.x = x; image->early.y = y;
+        image->early.w = width; image->early.h = height;
+        return;
+    }
     if (image->failed || !image->buffer) return;
     PCOMP_AT(COMP_ZC_RECV, pf_recv, seq, image->handle, !zc_buffer_from(image->buffer)->dumb);
     if (image->pending || !owner->output || width <= 0 || height <= 0 ||
@@ -498,6 +535,7 @@ static void image_destroy_resource(struct wl_resource *resource) {
     wl_list_remove(&image->link);
     if (image->owner->active == image) image->owner->active = NULL;
     image->resource = NULL;
+    if (image->importing) { image->orphan = true; return; }     /* the import job frees it */
     if (image->pending) PDISP_ZC_DROP(image->handle);
     image->pending = false;
     if (image->node) {
@@ -523,6 +561,82 @@ static void image_destroy_resource(struct wl_resource *resource) {
     free(image);
 }
 
+/* ---- create_image: the import runs on the service thread ---------------------------------------------------------------------------------- */
+struct zc_import_job {
+    struct ps5_zc_image *image;
+    uint64_t handle;
+    uint32_t desc[DESC_WORDS];
+    uint32_t width, height;
+    struct wlr_buffer *buffer;
+    int error;
+};
+
+static void zc_import_work(void *p) {
+    struct zc_import_job *job = p;
+    job->buffer = ps5_zc_buffer_create(job->handle, job->desc, DESC_WORDS, job->width, job->height, &job->error);
+}
+
+/* The wlroots thread: the buffer (or its error) arrived; the rest of the import is wlroots work. */
+static void image_complete_import(struct ps5_zc_image *image, struct wlr_buffer *buffer, int error) {
+    struct ps5_zc_scanout *owner = image->owner;
+    /* Unlike host-memory linux-dmabuf commits, this private protocol already
+     * supplies producer-visible presents. Import only acquires a generation
+     * ticket here; frame sampling and release are ordered by present/done. */
+    if (image->failed) { if (buffer) wlr_buffer_drop(buffer); return; }     /* failed (output gone) while importing */
+    if (!buffer) { image_fail(image, error ? (uint32_t)error : EPROTO); return; }
+    image->buffer = buffer;
+    owner->imported++;
+    atomic_fetch_add_explicit(&zc_created, 1, memory_order_relaxed);
+    PCOMP_START(pf_import);
+    image->texture = wlr_texture_from_buffer(owner->renderer, image->buffer);
+    PCOMP_END(COMP_ZC_IMPORT, pf_import, image->handle,
+        zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
+    if (!image->texture) { image_fail(image, EINVAL); return; }
+    if (zc_buffer_from(image->buffer)->blob)
+        PCOMP_EVENT(COMP_ZC_BLOB_IMPORT, image->handle,
+                    zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
+    image->node = wlr_scene_buffer_create(&owner->scene->tree, NULL);
+    if (!image->node) { image_fail(image, ENOMEM); return; }
+    wlr_scene_node_set_enabled(&image->node->node, false);
+    ZT(owner, ZT_CREATE, image->handle, 0, 0);
+    ps5log("zero-copy image imported handle=%llu %ux%u extent=%zu",
+        (unsigned long long)image->handle, image->buffer->width, image->buffer->height,
+        zc_buffer_from(image->buffer)->host.size);
+    if (image->early.valid) {
+        const uint32_t seq = image->early.seq;
+        const int32_t x = image->early.x, y = image->early.y, w = image->early.w, h = image->early.h;
+        image->early.valid = false;
+        image_present(NULL, image->resource, seq, x, y, w, h);
+    }
+}
+
+static void zc_import_done(void *p) {
+    struct zc_import_job *job = p;
+    struct ps5_zc_image *image = job->image;
+    image->owner->importing--;
+    image->importing = false;
+    if (image->orphan) {       /* the guest destroyed the image while it was importing */
+        if (job->buffer) wlr_buffer_drop(job->buffer);
+        free(image);
+        free(job);
+        return;
+    }
+    image_complete_import(image, job->buffer, job->error);
+    free(job);
+}
+
+static int zc_import_ready(int fd, uint32_t mask, void *data) {
+    PS5_SAFETY_MARK_CALLBACK("zc_import_ready");
+    struct ps5_zc_scanout *owner = data;
+    (void)fd; (void)mask;
+    ps5_import_svc_dispatch(owner->svc);
+    return 0;
+}
+
+static void zc_import_thread_init(void) {
+    if (ps5_safety_thread_stack(9)) ps5log("import service sigaltstack failed errno=%d", errno);
+}
+
 static void create_image(struct wl_client *client, struct wl_resource *resource,
         uint32_t id, uint32_t handle_lo, uint32_t handle_hi,
         uint32_t width, uint32_t height, struct wl_array *raw) {
@@ -540,34 +654,24 @@ static void create_image(struct wl_client *client, struct wl_resource *resource,
     if (!raw || raw->size != DESC_WORDS * sizeof(uint32_t) || !raw->data) {
         image_fail(image, EINVAL); return;
     }
-    if (owner->imported >= PS5_ZC_MAX_IMAGES) {
+    if (owner->imported + owner->importing >= PS5_ZC_MAX_IMAGES) {
         image_fail(image, EAGAIN);
         return;
     }
-    int error = 0;
-    image->buffer = ps5_zc_buffer_create(image->handle, raw->data, DESC_WORDS,
-        width, height, &error);
-    /* Unlike host-memory linux-dmabuf commits, this private protocol already
-     * supplies producer-visible presents. Import only acquires a generation
-     * ticket here; frame sampling and release are ordered by present/done. */
-    if (!image->buffer) { image_fail(image, error ? (uint32_t)error : EPROTO); return; }
-    owner->imported++;
-    atomic_fetch_add_explicit(&zc_created, 1, memory_order_relaxed);
-    PCOMP_START(pf_import);
-    image->texture = wlr_texture_from_buffer(owner->renderer, image->buffer);
-    PCOMP_END(COMP_ZC_IMPORT, pf_import, image->handle,
-        zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
-    if (!image->texture) { image_fail(image, EINVAL); return; }
-    if (zc_buffer_from(image->buffer)->blob)
-        PCOMP_EVENT(COMP_ZC_BLOB_IMPORT, image->handle,
-                    zc_buffer_from(image->buffer)->host.size, image->texture != NULL);
-    image->node = wlr_scene_buffer_create(&owner->scene->tree, NULL);
-    if (!image->node) { image_fail(image, ENOMEM); return; }
-    wlr_scene_node_set_enabled(&image->node->node, false);
-    ZT(owner, ZT_CREATE, image->handle, 0, 0);
-    ps5log("zero-copy image imported handle=%llu %ux%u extent=%zu",
-        (unsigned long long)image->handle, width, height,
-        zc_buffer_from(image->buffer)->host.size);
+    struct zc_import_job *job = calloc(1, sizeof(*job));
+    if (!job) { image_fail(image, ENOMEM); return; }
+    job->image = image;
+    job->handle = image->handle;
+    memcpy(job->desc, raw->data, sizeof(job->desc));
+    job->width = width;
+    job->height = height;
+    image->importing = true;
+    owner->importing++;
+    /* The wire descriptor is an untrusted claim until gpud matches every word against a live export and pins it with an independent reference:
+     * that (gpud's scanout lock) and the direct-memory map happen on the import service's thread. */
+    if (owner->svc && ps5_import_svc_submit(owner->svc, zc_import_work, zc_import_done, job)) return;
+    zc_import_work(job);       /* no service, or its queue is full: the import runs here, as it always did */
+    zc_import_done(job);
 }
 
 static const struct ps5_zc_scanout_interface scanout_impl = {
@@ -731,6 +835,18 @@ struct ps5_zc_scanout *ps5_zc_scanout_create(struct wl_display *display,
     owner->output_commit.notify = output_commit;
     owner->output_destroy.notify = output_destroy;
     wl_signal_add(&backend->events.new_output, &owner->new_output);
+    owner->svc = ps5_import_svc_create(zc_import_thread_init);
+    if (owner->svc) {
+        owner->svc_source = wl_event_loop_add_fd(wl_display_get_event_loop(display), ps5_import_svc_event_fd(owner->svc),
+            WL_EVENT_READABLE, zc_import_ready, owner);
+        if (owner->svc_source) {
+            zc_release_svc = owner->svc;
+        } else {
+            ps5_import_svc_destroy(owner->svc);
+            owner->svc = NULL;
+        }
+    }
+    if (!owner->svc) ps5log("zero-copy import service unavailable: imports run on the wlroots thread");
 #if PS5WL_ZC_TRACE
     owner->trace.timer = wl_event_loop_add_timer(wl_display_get_event_loop(display), zc_trace_report, owner);
     if (owner->trace.timer) wl_event_source_timer_update(owner->trace.timer, 15000);
@@ -770,6 +886,15 @@ void ps5_zc_scanout_destroy(struct ps5_zc_scanout *owner) {
     while (!wl_list_empty(&owner->images)) {
         struct ps5_zc_image *image = wl_container_of(owner->images.next, image, link);
         wl_resource_destroy(image->resource);
+    }
+    /* Every image is gone (an importing one is an orphan the service frees): stop the service, deliver what it finished. */
+    zc_release_svc = NULL;
+    if (owner->svc) {
+        ps5_import_svc_stop(owner->svc);
+        ps5_import_svc_dispatch(owner->svc);
+        if (owner->svc_source) wl_event_source_remove(owner->svc_source);
+        ps5_import_svc_destroy(owner->svc);
+        owner->svc = NULL;
     }
     while (owner->graveyard) {
         struct zc_grave *grave = owner->graveyard;
