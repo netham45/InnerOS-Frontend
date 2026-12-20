@@ -15,17 +15,24 @@ the owner's poll retired nothing (the renderer lock was not free to it) the old 
 8-20 ms (p90 17-18 ms, max 19-20 ms over three runs of the old binary).  The new rule (1 ms for a busy lock, 1, 1, 2, 2, 4, 4 ... ms for
 a query without a result) finished the gate's fence in 0.1 ms at the median, p90 0.7 ms, max 6.2 ms over 300 rounds (one round of 120
 took 12.8 ms on a loaded host).  Passes with p90 under 8 ms and no round over 15 ms; --expect fail is the mutant check (the same numbers
-against the old binary must not pass)."""
+against the old binary must not pass).
+
+--contenders N adds N connections submitting empty fenced streams back to back, so the renderer lock is seldom free and somebody is queued behind its
+holder (a game beside a compositor).  The owner's poll queues for the lock for up to 2 ms (gpud_fair_timedlock) instead of try-locking it, and
+--max-lock-busy K (a -Dphase_hist build) fails when more than K polls still gave up on the lock: with three contenders the try-lock rule found it
+taken 2-21 times in a run, the queued rule 0 times (nine runs); the retire latency itself stays inside the host's noise."""
 import argparse
 import importlib.util
 import os
 from pathlib import Path
 import random
+import re
 import select
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -47,7 +54,42 @@ def query_words(handle, resource):
             19 | (1 << 16), handle, 20 | (1 << 16), handle, 21 | (2 << 16), handle, 1]
 
 
-def run_rounds(path, gate_write, gate_read, rounds):
+def contend(path, count, stop, report):
+    # `count` more connections submit empty fenced streams back to back: each submit takes the renderer lock for a moment, so the lock is seldom free and somebody is
+    # nearly always queued behind its holder (what a game and a compositor do to each other's connection).
+    def loop(index):
+        submits = 0
+        try:
+            with lc.context(path, f'contender-{index}') as sock:
+                while not stop.is_set():
+                    ident = lc.submit_timeline_point(sock, (0,))
+                    lc.send(sock, 20, [ident])        # SYNC_UNREF: the table of sync objects holds 4095
+                    submits += 1
+        except (RuntimeError, OSError) as error:
+            report[index] = (submits, f'{type(error).__name__}: {error}')
+        else:
+            report[index] = (submits, None)
+    threads = [threading.Thread(target=loop, args=(i,), daemon=True) for i in range(count)]
+    for t in threads:
+        t.start()
+    return threads
+
+
+def run_rounds(path, gate_write, gate_read, rounds, contenders=0):
+    stop = threading.Event()
+    report = {}
+    threads = contend(path, contenders, stop, report)
+    try:
+        return run_gated_rounds(path, gate_write, gate_read, rounds)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(10)
+        for index, (submits, error) in sorted(report.items()):
+            print(f'contender {index}: {submits} submits' + (f', ended early: {error}' if error else ''))
+
+
+def run_gated_rounds(path, gate_write, gate_read, rounds):
     lags = []
     with lc.context(path, 'query-prefix-blocked') as writer:
         resource = 9040
@@ -77,6 +119,8 @@ def main():
     ap.add_argument('gpud')
     ap.add_argument('--expect', choices=['pass', 'fail'], default='pass')
     ap.add_argument('--rounds', type=int, default=ROUNDS)
+    ap.add_argument('--contenders', type=int, default=0, help='connections submitting empty fenced streams back to back during the rounds (the renderer lock is then seldom free)')
+    ap.add_argument('--max-lock-busy', type=int, help="fail when the owner's polls found the renderer lock taken (and gave up after queueing for it) more often than this; needs a -Dphase_hist build")
     ap.add_argument('--show-log', metavar='TEXT', help="print gpud's log lines containing TEXT (a -Dphase_hist build: 'query-poll')")
     args = ap.parse_args()
     with tempfile.TemporaryDirectory(prefix='query-retire-latency-', dir=ROOT / 'build') as scratch:
@@ -104,7 +148,7 @@ def main():
                     time.sleep(.05)
                 else:
                     raise RuntimeError('vtest did not start')
-                lags = run_rounds(work / 'vtest', gate_write, gate_read, args.rounds)
+                lags = run_rounds(work / 'vtest', gate_write, gate_read, args.rounds, args.contenders)
             except BaseException:
                 print(log.read_text(errors='replace')[-6000:], file=sys.stderr)
                 raise
@@ -115,13 +159,20 @@ def main():
                 except subprocess.TimeoutExpired:
                     server.kill()
                     server.wait()
-            shown = [line for line in log.read_text(errors='replace').splitlines() if args.show_log and args.show_log in line]
+            lines = log.read_text(errors='replace').splitlines()
+            shown = [line for line in lines if args.show_log and args.show_log in line]
+            busy_counts = [int(m.group(1)) for line in lines for m in [re.search(r'query-poll .*?lock_busy=(\d+)', line)] if m]
     for line in shown:
         print(line)
     lags.sort()
     median, p90, worst = statistics.median(lags), lags[int(len(lags) * .9)], lags[-1]
     print(f'query-gated fence retired after the gate opened: median {median:.2f} ms, p90 {p90:.2f} ms, max {worst:.2f} ms over {len(lags)} rounds')
     ok = p90 < P90_LIMIT_MS and worst < MAX_LIMIT_MS
+    if args.max_lock_busy is not None:
+        if not busy_counts:
+            raise RuntimeError("no 'query-poll' phase-hist line in gpud's log: build with -Dphase_hist=true")
+        print(f'owner polls that found the renderer lock taken after queueing for it: {sum(busy_counts)} (limit {args.max_lock_busy})')
+        ok = ok and sum(busy_counts) <= args.max_lock_busy
     print('RESULT', 'PASS' if ok else 'FAIL')
     return 0 if ok == (args.expect == 'pass') else 1
 

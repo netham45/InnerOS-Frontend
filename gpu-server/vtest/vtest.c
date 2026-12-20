@@ -841,6 +841,15 @@ static inline int virgl_registry_trylock(void)
     return rc;
 }
 
+/* ETIMEDOUT when the lock was not ours within `ms` of joining the queue for it. */
+static inline int virgl_registry_timedlock(unsigned ms)
+{
+    GPUD_PF_START(at);
+    const int rc = gpud_fair_timedlock(&virgl_lock, ms);
+    if (!rc) gpud_pf_lock_acquired(gpud_pf_lock_prepare(GPUD_LOCK_VIRGL, 0, at));
+    return rc;
+}
+
 static inline void virgl_registry_unlock(void)
 {
     struct gpud_pf_lock_span *span = gpud_pf_lock_held(GPUD_LOCK_VIRGL);
@@ -851,6 +860,7 @@ static inline void virgl_registry_unlock(void)
 #else
 #define virgl_registry_lock() gpud_fair_lock(&virgl_lock)
 #define virgl_registry_trylock() gpud_fair_trylock(&virgl_lock)
+#define virgl_registry_timedlock(ms) gpud_fair_timedlock(&virgl_lock, (ms))
 #define virgl_registry_unlock() gpud_fair_unlock(&virgl_lock)
 #endif
 /* The vrend completion thread can invoke fence callbacks while another
@@ -3183,7 +3193,8 @@ static void virgl_prebind(struct client *c)
     if (virgl_renderer_bind_gl_handle(c->virgl_gl))
         virgl_prebound_gl = c->virgl_gl;
 }
-static bool virgl_enter(bool try_only, bool bind_ctx0)
+/* try_only: give up instead of waiting for the lock.  wait_ms: with try_only, queue for the lock that long first (0: take it only when it is free and nobody is queued). */
+static bool virgl_enter_for(bool try_only, bool bind_ctx0, unsigned wait_ms)
 {
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_VIRGL_LOCK);
@@ -3194,7 +3205,7 @@ static bool virgl_enter(bool try_only, bool bind_ctx0)
     if (!try_only && !bind_ctx0 && virgl_owner_req && !virgl_prebound_gl && virgl_owner_req->virgl_gl)
         virgl_prebind(virgl_owner_req);      /* off the lock */
     if (try_only) {
-        if (virgl_registry_trylock())
+        if (wait_ms ? virgl_registry_timedlock(wait_ms) : virgl_registry_trylock())
             return false;
     } else {
         virgl_registry_lock();
@@ -3219,6 +3230,7 @@ static bool virgl_enter(bool try_only, bool bind_ctx0)
     return true;
 }
 
+static bool virgl_enter(bool try_only, bool bind_ctx0) { return virgl_enter_for(try_only, bind_ctx0, 0); }
 static void virgl_begin(void) { (void)virgl_enter(false, true); }
 /* Guest commands, transfers and query owners select their own EGL context
  * through vrend. They need the registry, not a detour through ctx0. */
@@ -5992,6 +6004,9 @@ static void virgl_release_query_resources(struct client *c, struct gpud_virgl_re
     }
 }
 
+/* The owner's poll joins the queue for the renderer lock this long before it gives up and retries (a try-lock fails whenever anyone is queued, and under a game's load that
+ * was a quarter of the polls: each then waited a retry of 1 ms or more).  Short, because the thread is the connection's owner: its requests wait behind the poll. */
+#define VIRGL_QUERY_POLL_WAIT_MS 2
 static bool virgl_poll_client_queries(struct client *c, bool *retry, bool *peer_busy)
 {
     char buf[32];
@@ -6003,7 +6018,7 @@ static bool virgl_poll_client_queries(struct client *c, bool *retry, bool *peer_
     virgl_owner_enter(c);
     if (c->virgl_ctx) {
         virgl_fence_flush_deferred(c);
-        if (!virgl_enter(true, false)) {
+        if (!virgl_enter_for(true, false, VIRGL_QUERY_POLL_WAIT_MS)) {
             serviced = false;
             goto out;
         }
