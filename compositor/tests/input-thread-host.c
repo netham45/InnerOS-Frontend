@@ -198,6 +198,9 @@ static struct lane_post lane_posts[4096]; static unsigned nlane;
 static pthread_mutex_t lane_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t main_thread;
 static unsigned key_actions;
+static atomic_uint quit_directs;
+static pthread_t quit_direct_thread;
+static void h_quit_direct(void *d) { (void)d; quit_direct_thread = pthread_self(); atomic_fetch_add(&quit_directs, 1); }
 static int h_lane_post(unsigned kind, const struct ps5wl_pad_event *ev, unsigned n) {
 	pthread_mutex_lock(&lane_mu);
 	assert(nlane < 4096 && n >= 1 && n <= 8);
@@ -226,6 +229,11 @@ static unsigned lane_count(unsigned kind, unsigned type, unsigned code, int valu
 			}
 	pthread_mutex_unlock(&lane_mu);
 	return n;
+}
+static uint64_t now_ns(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
 /* Wait for the input thread alone: the compositor loop is NOT dispatched meanwhile. */
 static bool lane_wait(unsigned kind, unsigned type, unsigned code, int value, unsigned want, int timeout_ms) {
@@ -299,14 +307,30 @@ static void test_lane(struct wl_display *display) {
 	kb_set(NULL, 0, 0);
 	usleep(80000);
 	puts("guest lane: Ctrl+Alt+Backspace and Logo+Tab are handed to the compositor loop, the keys themselves never to the guest");
+	assert(atomic_load(&quit_directs) == 0);                                /* the loop answered both chords: no direct quit */
 
-	/* A route change releases what the guest holds before ps5_input_set_route returns (no event of the old owner can follow it) */
+	/* The loop is stuck (a GPU call) when the quit chord is pressed: after 1.5 s the input thread asks the session thread to quit by itself */
+	lane_reset();
+	kb_set((const uint16_t[]){ KEY_BACKSPACE_HID }, 1, 0x1 | 0x4);
+	usleep(1200000);
+	assert(atomic_load(&quit_directs) == 0);                                /* not before the grace */
+	usleep(600000);                                                         /* the compositor loop is NOT dispatched meanwhile */
+	assert(atomic_load(&quit_directs) == 1 && !pthread_equal(quit_direct_thread, main_thread));
+	kb_set(NULL, 0, 0);
+	usleep(80000);
+	run_loop_ms(display, 60);
+	puts("guest lane: a quit chord the stalled loop never applied quits through the hook on the input thread after 1.5 s");
+
+	/* The route is published without waiting for the input thread (the loop must never block on lane_mu); the input thread applies it before it
+	 * samples again, so the guest's key is released within a poll or two and no event of the old owner follows the release */
 	lane_reset();
 	kb_set((const uint16_t[]){ 4 }, 1, 0);
 	assert(lane_wait(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 1, 1, 200));
 	route.keyboard = false;
+	const uint64_t publish_start = now_ns();
 	ps5_input_set_route(&route);
-	assert(lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 0, NULL) == 1);
+	assert(now_ns() - publish_start < 2000000ull);                          /* the publisher never waits for the reader */
+	assert(lane_wait(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 0, 1, 100));          /* released in the guest at the reader's next poll */
 	usleep(40000);
 	assert(lane_count(PS5WL_PAD_KEYBOARD, EV_KEY, 30, 1, NULL) == 1);      /* no second press: the key is held, the guest is gone */
 	kb_set(NULL, 0, 0);
@@ -332,7 +356,7 @@ int main(void) {
 	struct wlr_backend backend; memset(&backend, 0, sizeof(backend));
 	wl_signal_init(&backend.events.new_input); wl_signal_init(&backend.events.destroy);
 	wl_signal_add(&backend.events.new_input, &l_new_input);
-	static const struct ps5_input_hooks hooks = { .key_action = h_key_action, .lane_post = h_lane_post,
+	static const struct ps5_input_hooks hooks = { .key_action = h_key_action, .quit_direct = h_quit_direct, .lane_post = h_lane_post,
 		.lane_pad_present = h_lane_present, .lane_pad_rumble = h_lane_rumble };
 	ps5_input_set_hooks(&hooks);
 	struct ps5_input *input = ps5_input_create(&backend, display);

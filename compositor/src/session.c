@@ -99,6 +99,8 @@ static void set_state(struct ps5wl_session *s, enum ps5wl_session_state state) {
 	__atomic_store_n(&s->state, state, __ATOMIC_RELEASE);
 	if (s->state_mirror != NULL)
 		atomic_store_explicit(s->state_mirror, (int)state, memory_order_release);
+	if (s->config.state_changed != NULL)
+		s->config.state_changed(s->config.state_data, state);
 }
 
 static void publish_result(struct ps5wl_session *s, bool clean) {

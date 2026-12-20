@@ -221,7 +221,6 @@ struct tinywl_server {
 	struct ps5wl_session_start_job *session_start_job; /* session thread only */
 	long session_start_normal_deadline;                /* session thread only */
 	struct wl_event_source *guest_log_timer; /* on the session thread's loop: drains the guest's core ring without blocking BOOT's worker */
-	struct wl_event_source *input_route_timer; /* wlroots thread: republishes who owns the native input (ps5_input_route) as the session state changes */
 	struct wl_listener guest_cursor_virtual_pointer;
 	struct wl_list guest_cursor_devices;
 #endif
@@ -554,9 +553,6 @@ static void guest_cursor_reenter(struct tinywl_server *server);
 #endif
 static void server_restore_pointer(struct tinywl_server *server);
 static void reset_cursor_mode(struct tinywl_server *server);
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-static int input_route_tick(void *data);
-#endif
 
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 /* The startup worker's completion. Runs on the session thread, never on the wlroots thread: what the wlroots side has to do about a booted guest
@@ -604,23 +600,16 @@ static int session_thread_events(int fd, uint32_t mask, void *data) {
 	if (events & PS5WL_ST_EV_STARTED) {
 		server->pad_input_booted = true;
 		server_publish_input_route(server);
-		if (server->input_route_timer == NULL) {
-			server->input_route_timer = wl_event_loop_add_timer(wl_display_get_event_loop(server->wl_display), input_route_tick, server);
-			if (server->input_route_timer != NULL)
-				wl_event_source_timer_update(server->input_route_timer, 100);
-		}
 		guest_cursor_reenter(server);
 	}
+	if (events & PS5WL_ST_EV_STATE)
+		server_publish_input_route(server);   /* the session state changed (it does so without a wlroots callback): who owns the native input */
 #endif
 	if (events & PS5WL_ST_EV_TERMINATE) {
 		ps5wl_st_main_acked(server->st);
 #if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
 		server->pad_input_booted = false;
 		server_publish_input_route(server);
-		if (server->input_route_timer != NULL) {
-			wl_event_source_remove(server->input_route_timer);
-			server->input_route_timer = NULL;
-		}
 #endif
 		wlr_log(WLR_INFO, "session thread asked the compositor to leave");
 #ifdef PS5WL_PS5
@@ -768,14 +757,6 @@ static void server_publish_input_route(struct tinywl_server *server) {
 	ps5_input_set_route(&route);
 }
 
-static int input_route_tick(void *data) {
-	struct tinywl_server *server = data;
-
-	server_publish_input_route(server);
-	if (server->input_route_timer != NULL)
-		wl_event_source_timer_update(server->input_route_timer, 100);
-	return 0;
-}
 #else
 static void server_publish_input_route(struct tinywl_server *server) {
 	(void)server;
@@ -2812,6 +2793,15 @@ refuse:
 #include "backend/ps5/native_cpu.h"
 #endif
 
+#ifdef PS5WL_PS5
+/* The INPUT thread: a quit chord went unanswered by the wlroots thread for 1.5 s (backend/ps5/input.c chord_watch): a plain Quit, no prompt. */
+static void ps5_input_quit_direct(void *data) {
+	struct tinywl_server *server = data;
+	if (server->st != NULL)
+		ps5wl_st_quit(server->st, false);
+}
+#endif
+
 /* ---- the session thread's hooks (session_thread.h); they run on that thread ---------------------------------------------------------------- */
 /* How long the wlroots thread may take to answer a terminate request before the session thread ends the process without its teardown. */
 #define ST_WLROOTS_ACK_MS 15000
@@ -3163,7 +3153,7 @@ static int compositor_main(int argc, char *argv[]) {
 #ifdef PS5WL_PS5
 	{
 		struct ps5_input_hooks hooks = { .quit_request = quit_prompt_request, .modal = quit_prompt_modal,
-			.key_action = ps5_input_key_action, .data = &server };
+			.key_action = ps5_input_key_action, .quit_direct = ps5_input_quit_direct, .data = &server };
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 		hooks.lane_post = ps5_lane_post;
 		hooks.lane_pad_present = ps5_lane_pad_present;
@@ -3619,12 +3609,6 @@ native_virgl_refusal:
 	 * VideoOut/gpud teardown path, not an early process exit. */
 	ps5log_flush_wait(1000);
 native_virgl_continue:
-#endif
-#if defined(PS5WL_PS5) && defined(PS5WL_SESSION) && PS5WL_SESSION
-	if (server.input_route_timer != NULL) {
-		wl_event_source_remove(server.input_route_timer);
-		server.input_route_timer = NULL;
-	}
 #endif
 #ifdef PS5WL_PS5
 	ps5log("guest/core session teardown begin");

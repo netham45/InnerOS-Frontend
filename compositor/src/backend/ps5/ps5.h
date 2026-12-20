@@ -116,14 +116,18 @@ struct ps5_input_hooks {
  void (*key_action)(void *data, unsigned chords);  /* the guest owns the keyboard and a key press the compositor reserves (Ctrl+Alt+Backspace,
                                       * Alt/Logo+Esc: PS5WL_LANE_CHORD_QUIT; Logo+Tab/F1: PS5WL_LANE_CHORD_CYCLE) was taken from it */
  void *data;
+ /* INPUT thread: the quit chord (Options+Share, the keyboard's quit chord) was pressed and the compositor loop applied no input for 1.5 s (it is stuck in a GPU
+  * call and cannot show its prompt): quit now, as a plain Quit, without the prompt. */
+ void (*quit_direct)(void *data);
  /* The guest lane (guest_lane.h), on the INPUT thread: they post to the core and read nothing of the compositor's.  Negative errno = not
   * delivered.  lane_post kinds are PS5WL_PAD_* (the core's LKL_INPUT_* numbering). */
  int (*lane_post)(unsigned kind, const struct ps5wl_pad_event *, unsigned count);
  int (*lane_pad_present)(unsigned slot, bool connected);
  int (*lane_pad_rumble)(struct ps5wl_pad_rumble *rumble);
 };
-/* Who owns the native input right now.  The compositor loop publishes it whenever it changes (focus, prompt, session) and the input thread
- * acts on it at its next poll; a device that stops being the guest's is released in the guest before this returns.  Any thread, cheap. */
+/* Who owns the native input right now.  The compositor loop publishes it whenever it changes (focus, prompt, session state) as one atomic word (it never
+ * waits for the input thread); the input thread applies it before it samples again, and a device that stops being the guest's is released in the guest
+ * before any further event of it is posted.  Any thread, cheap. */
 struct ps5_input_route {
  bool running;       /* a guest session is alive: gamepad hot-plug reaches it, focused or not */
  bool pointer;       /* the guest's window is focused and no compositor prompt is up: the mouse goes straight to it */
@@ -136,6 +140,8 @@ void ps5_input_set_hooks(const struct ps5_input_hooks *);
 struct ps5_input *ps5_input_create(struct wlr_backend *, struct wl_display *);
 void ps5_input_start(struct ps5_input *);
 void ps5_input_dispatch_pending(struct ps5_input *);
+/* True once per burst of input (the display thread ticks the console's power timer for it; the input thread and the loop only set the flag). Any thread. */
+bool ps5_input_take_activity(struct ps5_input *);
 void ps5_input_destroy(struct ps5_input *);
 /* The system state may have changed under us (system event, display re-established): re-resolve the foreground
  * profile and re-discover devices now, off the normal 5 s cadence. hard: also reopen the keyboard and mouse. Any thread. */

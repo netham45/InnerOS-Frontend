@@ -30,6 +30,7 @@ struct ps5wl_st;
 enum {
 	PS5WL_ST_EV_TERMINATE = 1u << 0,    /* the session ended (or never started): leave the wlroots loop */
 	PS5WL_ST_EV_STARTED = 1u << 1,      /* the guest booted: the wlroots side may route input to it */
+	PS5WL_ST_EV_STATE = 1u << 2,        /* the session state changed: recompute who owns the native input */
 };
 
 struct ps5wl_st_ops {

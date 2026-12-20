@@ -108,6 +108,12 @@ struct ps5_input {
  bool key_down[PS5WL_KEY_LIMIT];
  uint32_t mouse_buttons, pad_buttons;
  struct ps5wl_lane_route route;  /* the loop's copy of the route it published (ps5_input_set_route) */
+ _Atomic uint64_t route_request;  /* the route the compositor wants (pack_route; 0: none yet): the reader applies it at the top of its next poll */
+ uint64_t route_applied;          /* reader-owned */
+ _Atomic bool route_pad;          /* in->route.pad for the loop's apply_snapshot */
+ _Atomic bool activity_flag;      /* input happened: the display thread ticks the console's power timer (ps5_input_take_activity) */
+ _Atomic uint64_t quit_req_ns, w_applied_ns;   /* a quit chord the reader saw / the last time the loop applied a snapshot */
+ uint32_t chord_prev_buttons;     /* reader-owned */
  uint32_t primary_epoch;
  struct ps5_pad_data previous_pad;
  /* sampler-owned (the reader thread; the poll timer without PS5WL_INPUT_THREAD) */
@@ -673,6 +679,50 @@ static void stats_tick(struct ps5_input *in, uint64_t now_ns) {
   LAT(PS5_INPUT_STAGE_LANE), LAT(PS5_INPUT_STAGE_POST), LAT(PS5_INPUT_STAGE_MAIN));
 #undef LAT
 }
+/* ---- the route and the quit chords, without the compositor loop ---------------------------------------------------------------------------- */
+/* The loop publishes the route as one atomic word (nothing it does can wait on lane_mu, which the reader holds across the core's ctl posts); the
+ * reader applies it before it samples again, so a device that leaves the guest is released in the guest before any further event of it is posted. */
+#define ROUTE_VALID (1ull << 63)
+static uint64_t pack_route(const struct ps5_input_route *r) {
+ return ROUTE_VALID | (r->running ? 1ull : 0) | (r->pointer ? 2ull : 0) | (r->keyboard ? 4ull : 0) | (r->pad ? 8ull : 0) |
+  ((uint64_t)r->toplevels << 8);
+}
+static void apply_route_request(struct ps5_input *in) {
+ const uint64_t req = atomic_load_explicit(&in->route_request, memory_order_acquire);
+ if (!req || req == in->route_applied) return;
+ const struct ps5wl_lane_route next = { .running = (req & 1) != 0, .pointer = (req & 2) != 0, .keyboard = (req & 4) != 0,
+  .pad = (req & 8) != 0, .toplevels = (unsigned)((req >> 8) & 0xffffffffu) };
+ pthread_mutex_lock(&in->lane_mu);
+ ps5wl_lane_set_route(&in->lane, &next);
+ in->route = in->lane.route;
+ pthread_mutex_unlock(&in->lane_mu);
+ in->route_applied = req;
+ atomic_store_explicit(&in->route_pad, in->route.pad, memory_order_release);
+}
+/* Options+Share and the keyboard's quit chord ask the loop to show the Quit prompt (a wlroots scene overlay). When the loop applies nothing for this
+ * long (it is stuck in a GPU call) the request goes straight to the session thread as a plain Quit (the guest's power button), so the chord works
+ * when the screen cannot. */
+#define INPUT_QUIT_ACK_NS 1500000000ull
+static void chord_watch(struct ps5_input *in, const struct raw_sample *raw, const struct input_snap *res, uint64_t now) {
+ const uint32_t buttons = raw->foreground && (raw->pad[0].epoch & 1) ? raw->pad[0].state.buttons : 0;
+ const bool pad_edge = (buttons & 9) == 9 && (in->chord_prev_buttons & 9) != 9;
+ in->chord_prev_buttons = buttons;
+ if ((pad_edge || (res->chords & PS5WL_LANE_CHORD_QUIT)) && !atomic_load_explicit(&in->quit_req_ns, memory_order_relaxed))
+  atomic_store_explicit(&in->quit_req_ns, now, memory_order_relaxed);
+ const uint64_t req = atomic_load_explicit(&in->quit_req_ns, memory_order_relaxed);
+ if (!req) return;
+ if (atomic_load_explicit(&in->w_applied_ns, memory_order_relaxed) >= req) {
+  atomic_store_explicit(&in->quit_req_ns, 0, memory_order_relaxed);      /* the loop has seen it */
+ } else if (now - req >= INPUT_QUIT_ACK_NS) {
+  atomic_store_explicit(&in->quit_req_ns, 0, memory_order_relaxed);
+  ps5log("input: quit chord, the compositor loop applied no input for %llu ms: quitting through the session thread",
+   (unsigned long long)((now - req) / 1000000ull));
+  if (hooks.quit_direct) hooks.quit_direct(hooks.data);
+ }
+}
+bool ps5_input_take_activity(struct ps5_input *in) {
+ return in && atomic_exchange_explicit(&in->activity_flag, false, memory_order_relaxed);
+}
 #if PS5WL_INPUT_THREAD
 /* Fold one poll's compositor-bound residue into what the loop has not consumed yet: pointer motion adds up, the key and button edges queue in
  * order (a press that does not fit is dropped, a release is not: EDGE_PRESS_MAX), the newest pad sample wins. */
@@ -726,11 +776,14 @@ static void *reader_main(void *arg) {
   struct input_snap res;
   const uint64_t t0 = host_now_ns();
   if (t0 > due) ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_WAKE], t0 - due);
+  apply_route_request(in);
   sample_devices(in, &raw); /* SDK calls can block; hold no lock */
   const uint64_t t1 = host_now_ns();
   ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_SDK], t1 - t0);
   process_sample(in, &raw, &res);
   const uint64_t t2 = host_now_ns();
+  if (res.activity) atomic_store_explicit(&in->activity_flag, true, memory_order_relaxed);   /* before res_interesting thins it out */
+  chord_watch(in, &raw, &res, t2);
   ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_LANE], t2 - t1);
   if (res_interesting(in, &res)) { note_published(in, &res); publish(in, &res); }
   stats_tick(in, t2);
@@ -766,9 +819,10 @@ static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) 
   if (now > snap->sampled_ns) ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_MAIN], now - snap->sampled_ns);
  }
  atomic_fetch_add_explicit(&in->applied_window, 1, memory_order_relaxed);
+ atomic_store_explicit(&in->w_applied_ns, host_now_ns(), memory_order_relaxed);
  in->foreground = snap->foreground;
 #if PS5WL_POWER
- if (snap->activity) ps5_power_activity();
+ if (snap->activity) atomic_store_explicit(&in->activity_flag, true, memory_order_relaxed);
 #endif
  if (snap->edges_lost) release_stuck(in);
  for (unsigned i = 0; i < snap->nedges; ++i) {
@@ -804,7 +858,7 @@ static void apply_snapshot(struct ps5_input *in, const struct input_snap *snap) 
   goto done;
  }
  const bool modal = hooks.modal && hooks.modal(hooks.data);
- const bool guest = in->route.pad && !modal;
+ const bool guest = atomic_load_explicit(&in->route_pad, memory_order_acquire) && !modal;
 
  struct ps5_pad_data pad = {0};
  if (snap->pad[0].epoch & 1) pad = snap->pad[0].state;
@@ -887,8 +941,10 @@ static int poll_input(void *data) {
  struct ps5_input *in = data;
  struct raw_sample raw;
  struct input_snap res;
+ apply_route_request(in);
  sample_devices(in, &raw);
  process_sample(in, &raw, &res);
+ if (res.activity) atomic_store_explicit(&in->activity_flag, true, memory_order_relaxed);
  if (res_interesting(in, &res)) { note_published(in, &res); apply_snapshot(in, &res); }
  stats_tick(in, host_now_ns());
  wl_event_source_timer_update(in->source, 4);
@@ -904,12 +960,8 @@ static struct ps5wl_lane_route to_lane_route(const struct ps5_input_route *r) {
 }
 void ps5_input_set_route(const struct ps5_input_route *route) {
  struct ps5_input *in = active_input;
- const struct ps5wl_lane_route next = to_lane_route(route);
- if (!in) { pending_route = next; return; }
- pthread_mutex_lock(&in->lane_mu);
- ps5wl_lane_set_route(&in->lane, &next);
- in->route = in->lane.route;
- pthread_mutex_unlock(&in->lane_mu);
+ if (!in) { pending_route = to_lane_route(route); return; }
+ atomic_store_explicit(&in->route_request, pack_route(route), memory_order_release);
 }
 struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_display *display) {
  struct ps5_input *in = calloc(1, sizeof(*in)); if (!in) return NULL;
@@ -920,6 +972,7 @@ struct ps5_input *ps5_input_create(struct wlr_backend *backend, struct wl_displa
  ps5wl_lane_init(&in->lane, &sink);
  ps5wl_lane_set_route(&in->lane, &pending_route);
  in->route = in->lane.route;
+ atomic_store(&in->route_pad, in->route.pad);
  active_input = in;
  in->keyboard_fd = in->mouse_fd = -1; in->user = 0xff;
  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i)

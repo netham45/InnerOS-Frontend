@@ -60,6 +60,8 @@ struct ps5wl_session_config {
 	unsigned halt_timeout_ms;           /* bound handed to the HALT op (default 3000) */
 	struct ps5wl_session_result *result; /* optional, filled after teardown */
 	atomic_int *state_mirror;           /* optional: every state change is stored here too, for threads that must outlive the session */
+	void (*state_changed)(void *data, int state); /* optional: called on the session's thread after every state change (enum ps5wl_session_state) */
+	void *state_data;
 };
 
 enum ps5wl_session_state {

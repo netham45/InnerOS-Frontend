@@ -693,6 +693,10 @@ static void video_revalidate(struct ps5_backend *b, const char *why, bool force)
 static void system_tick(struct ps5_backend *b) {
  const char *why = NULL;
  bool force = false;
+#if PS5WL_POWER
+ /* The console's power timer is ticked here, not on the input thread (an SDK IPC that may block) nor the wlroots thread: the input paths only set a flag. */
+ if (b->input && ps5_input_take_activity(b->input)) ps5_power_activity();
+#endif
  const uint64_t generation = b->sysmon ? ps5_sysevent_monitor_generation(b->sysmon) : 0;
  if (generation != b->sysevent_seen) {
   b->sysevent_seen = generation;
