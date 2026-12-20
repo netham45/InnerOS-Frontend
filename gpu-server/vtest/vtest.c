@@ -3298,7 +3298,7 @@ static void virgl_end(void)
     virgl_registry_unlock();
     virgl_hold_report();
     if (lane != VIRGL_LANE_HOST_HELPER && virgl_prebound_gl) (void)virgl_renderer_bind_gl_handle(virgl_prebound_gl);   /* a no-op unless vrend switched elsewhere inside the section (ctx0, another context): back, off the lock */
-    else if (lane == VIRGL_LANE_HOST_HELPER) virgl_renderer_thread_gl_bind();                                             /* and a retire's fence bound a guest context: the helper again */
+    else if (lane == VIRGL_LANE_HOST_HELPER) virgl_renderer_thread_gl_release();                                          /* the thread's host context goes back to the pool (unbound first), off the lock */
 #if PS5WL_GPUD_SLOW_REQUEST
     slow_stage_set(SLOW_DISPATCH);
 #endif
@@ -6836,9 +6836,9 @@ static void *virgl_proof_main(void *unused)
         c->virgl_proof_running = true;
         pthread_mutex_unlock(&virgl_proof_lock);
 
-        (void)virgl_renderer_thread_gl_prepare();     /* this worker's host context, made off the lock: a context's destroy binds one (vrend), and with its own it can let the lock go for that */
         uint32_t status = VR_PROOF_PENDING;
         if (!pthread_mutex_trylock(&c->virgl_owner_lock)) {
+            (void)virgl_renderer_thread_gl_prepare();     /* a host context from the pool, taken off the lock: a context's destroy binds one (vrend), and with one it can let the lock go for that */
             /* The retire step runs on the connection's own context, bound before the lock and released after it (the owner is idle: it holds nothing while we hold its lock); with none,
              * on this thread's own host context. */
             const bool own = c->virgl_gl && virgl_renderer_bind_gl_handle(c->virgl_gl);
@@ -6851,6 +6851,7 @@ static void *virgl_proof_main(void *unused)
                 virgl_prebound_gl = NULL;
                 virgl_unbind_current();
             }
+            virgl_renderer_thread_gl_release();
             pthread_mutex_unlock(&c->virgl_owner_lock);
         }
 
@@ -8154,7 +8155,7 @@ static void *client_main(void *opaque)
 #ifdef PS5WL_GPUD
     if (c->virgl_ctx) {
         virgl_owner_enter(c);
-        (void)virgl_renderer_thread_gl_prepare();     /* off the lock; see virgl_proof_main */
+        (void)virgl_renderer_thread_gl_prepare();     /* off the lock: a host context from the pool for the destroy's rebind; given back below */
         const bool peer_idle = !c->virgl_retire_enabled ||
             (!c->virgl_refs && !c->virgl_shared_refs) || virgl_peer_idle(c);
         virgl_begin();
@@ -8195,6 +8196,7 @@ static void *client_main(void *opaque)
         c->virgl_ctx = 0;
         virgl_end();
         virgl_owner_leave(c);
+        virgl_renderer_thread_gl_release();
     }
 #endif
     pthread_mutex_lock(&c->mutex);

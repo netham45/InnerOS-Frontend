@@ -61,6 +61,7 @@ def main():
     ap.add_argument('--seconds', type=float, default=8)
     ap.add_argument('--min-loops', type=int, default=20)
     ap.add_argument('--log')
+    ap.add_argument('--max-pool-contexts', type=int, default=12, help='the host-test hook of vrend 0184 counts the contexts the surfaceless pool made: a thread that kept its own host context would make one per connection')
     a = ap.parse_args()
     root = HERE.parents[1]
     errors, counts = [], {'W1': 0, 'W2': 0, 'reader': 0, 'churn': 0}
@@ -69,7 +70,7 @@ def main():
         log = work / 'gpud.log'
         env = dict(os.environ, PS5WL_GPUD_TEST_VIRGL='1', GALLIUM_DRIVER='zink', LIBGL_ALWAYS_SOFTWARE='true', mesa_glthread='false', EGL_PLATFORM='surfaceless',
                    VK_ICD_FILENAMES=os.environ.get('VK_ICD_FILENAMES', '/usr/share/vulkan/icd.d/lvp_icd.json'), VIRGL_LOG_LEVEL='warning',
-                   TSAN_OPTIONS=os.environ.get('TSAN_OPTIONS', 'halt_on_error=0 history_size=4'))
+                   PS5WL_TEST_POOL_LOG=str(work / 'pool'), TSAN_OPTIONS=os.environ.get('TSAN_OPTIONS', 'halt_on_error=0 history_size=4'))
         with log.open('w') as output:
             server = subprocess.Popen([a.gpud, str(work / 'vtest'), str(work / 'render')], env=env, stdout=output, stderr=output)
             try:
@@ -140,11 +141,12 @@ def main():
                     except subprocess.TimeoutExpired:
                         server.kill()
         text = log.read_text(errors='replace')
+        pool = (work / 'pool').read_text().count('x') if (work / 'pool').exists() else 0
         if a.log:
             Path(a.log).write_text(text)
     bad = [l for l in text.splitlines() if ERRORS.search(l) and not BENIGN.search(l)]
-    print('loops:', counts)
-    ok = not errors and alive and not bad and all(counts[n] >= a.min_loops for n in counts)
+    print('loops:', counts, 'pool contexts made:', pool)
+    ok = not errors and alive and not bad and all(counts[n] >= a.min_loops for n in counts) and pool <= a.max_pool_contexts
     for e in errors:
         print('FAIL:', e)
     if not alive:
@@ -154,6 +156,8 @@ def main():
     for n in counts:
         if counts[n] < a.min_loops:
             print(f'FAIL: {n} made only {counts[n]} loops')
+    if pool > a.max_pool_contexts:
+        print(f'FAIL: the pool made {pool} contexts (more than {a.max_pool_contexts}): host contexts are not given back')
     print('VTEST_DECODE_OUTSIDE_LOCK_RESULT', 'PASS' if ok else 'FAIL')
     sys.exit(0 if ok else 1)
 
