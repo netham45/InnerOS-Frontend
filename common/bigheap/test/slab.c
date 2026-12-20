@@ -162,7 +162,7 @@ static void sc_big_cap(void)
 	CHECK(st.alloc_n == st.free_n && st.registry_full == 0);
 }
 
-/* The large classes' 256 KiB spans may hold a quarter of the cap at most: the 16 KiB spans every small block needs are never crowded out by them. */
+/* The large classes' 256 KiB spans may hold half of the cap at most: the 16 KiB spans every small block needs are never crowded out by them. */
 static void sc_large_cap(void)
 {
 	CHECK(ps5wl_slab_init(16 * MIB));
@@ -175,12 +175,138 @@ static void sc_large_cap(void)
 	}
 	struct ps5wl_slab_stats st;
 	ps5wl_slab_stats(&st);
-	CHECK(n == 16u * 7u);                                     /* 4 MiB of large spans: 16 spans of 256 KiB, 7 blocks each */
-	CHECK(st.span_live == 4 * MIB / PS5WL_SLAB_SPAN && st.fallback_cap > 0);
+	CHECK(n == 32u * 7u);                                     /* 8 MiB of large spans: 32 spans of 256 KiB, 7 blocks each */
+	CHECK(st.span_live == 8 * MIB / PS5WL_SLAB_SPAN && st.fallback_cap > 0 && st.large_bytes == 8 * MIB);
 	void *small[1000];
 	for (int i = 0; i < 1000; i++) CHECK((small[i] = ps5wl_slab_alloc(100)));   /* the rest of the cap is still the small classes' */
 	for (int i = 0; i < 1000; i++) CHECK(ps5wl_slab_free(small[i]));
 	for (unsigned i = 0; i < n; i++) CHECK(ps5wl_slab_free(held[i]));
+}
+
+/* A span cannot be made (the byte cap): a thread whose shard holds no span of the class is served from another shard's span of it, not by the SDK allocator's mutex.  One thread
+ * fills the cap and frees every other block (every span has room, none is empty); 64 threads alive at once (so 64 different pthread_self values) each take one block. */
+struct steal_arg { size_t size; void *p; };
+static atomic_bool steal_exit;
+static void *steal_thread(void *arg)
+{
+	struct steal_arg *a = arg;
+	a->p = ps5wl_slab_alloc(a->size);
+	while (!atomic_load(&steal_exit)) sched_yield();
+	return NULL;
+}
+
+static void steal_scenario(size_t cap, size_t size)
+{
+	CHECK(ps5wl_slab_init(cap));
+	static void *held[200000];
+	unsigned n = 0;
+	while (n < 200000) {
+		void *p = ps5wl_slab_alloc(size);
+		if (!p) break;
+		held[n++] = p;
+	}
+	CHECK(n > 128 && n < 200000);
+	struct ps5wl_slab_stats st;
+	ps5wl_slab_stats(&st);
+	CHECK(st.fallback_cap > 0 && st.steal == 0);   /* the filling thread alone: nothing to steal from, nothing else to take */
+	for (unsigned i = 1; i < n; i += 2) {
+		CHECK(ps5wl_slab_free(held[i]));
+		held[i] = NULL;
+	}
+	enum { T = 64 };
+	pthread_t th[T];
+	struct steal_arg arg[T];
+	atomic_store(&steal_exit, false);
+	for (unsigned t = 0; t < T; t++) {
+		arg[t] = (struct steal_arg){ size, NULL };
+		CHECK(!pthread_create(&th[t], NULL, steal_thread, &arg[t]));
+	}
+	sleep(1);   /* every thread has made its request: the exit flag was never set */
+	atomic_store(&steal_exit, true);
+	for (unsigned t = 0; t < T; t++) pthread_join(th[t], NULL);
+	for (unsigned t = 0; t < T; t++) CHECK(arg[t].p && ps5wl_slab_usable(arg[t].p) >= size);
+	ps5wl_slab_stats(&st);
+	CHECK(st.steal > 0);                            /* some of the 64 hash to a shard other than the filling thread's */
+	for (unsigned t = 0; t < T; t++) CHECK(ps5wl_slab_free(arg[t].p));
+	for (unsigned i = 0; i < n; i += 2) CHECK(ps5wl_slab_free(held[i]));
+	ps5wl_slab_stats(&st);
+	CHECK(st.alloc_n == st.free_n);
+}
+static void sc_steal_large(void) { steal_scenario(16 * MIB, 32768); }
+static void sc_steal_small(void) { steal_scenario(4 * MIB, 256); }
+
+/* The pf95b Fossilize replay's shape: before it, one thread leaves survivors (every eighth block) in large spans up to ~100 MiB, which are never empty and so are never given back;
+ * then 12 compile threads hold ~14 MiB each of 2.5-56 KiB blocks (the benchmark's 168 MB peak) while they allocate and free.  With a quarter of the cap for large spans (96 MiB) almost
+ * every block of the compile went to the SDK allocator's mutex (303,000 calls, 270 us each on the console); with half of 768 MiB none does. */
+struct wave { atomic_uint go, failures; };
+static void *wave_worker(void *arg)
+{
+	struct { struct wave *w; unsigned id; } *a = arg;
+	uint64_t seed = 0x9E3779B97F4A7C15ull * (a->id + 7);
+	enum { SLOTS = 960, ROUNDS = 120000 };   /* half occupied on average: ~14 MiB live per thread */
+	static __thread void *slot[SLOTS];
+	static __thread size_t size[SLOTS];
+	memset(slot, 0, sizeof(slot));
+	while (!atomic_load(&a->w->go)) sched_yield();
+	for (unsigned r = 0; r < ROUNDS; r++) {
+		const unsigned i = (unsigned)(rng_next(&seed) % SLOTS);
+		if (slot[i]) {
+			if (!stamp_ok(slot[i], size[i], (uint64_t)(uintptr_t)slot[i])) atomic_fetch_add(&a->w->failures, 1);
+			ps5wl_free(slot[i]);
+			slot[i] = NULL;
+		} else {
+			size[i] = 2600 + (size_t)(rng_next(&seed) % (56 * 1024 - 2600));
+			slot[i] = ps5wl_malloc(size[i]);
+			if (!slot[i]) { atomic_fetch_add(&a->w->failures, 1); continue; }
+			stamp(slot[i], size[i], (uint64_t)(uintptr_t)slot[i]);
+		}
+	}
+	for (unsigned i = 0; i < SLOTS; i++) if (slot[i]) ps5wl_free(slot[i]);
+	return NULL;
+}
+
+static void sc_wave(void)
+{
+	CHECK(ps5wl_slab_init(768 * MIB));
+	/* the survivors */
+	static void *first[60000];
+	unsigned n = 0;
+	size_t bytes = 0;
+	uint64_t seed = 12345;
+	while (n < 60000 && bytes < 100 * MIB) {
+		const size_t sz = 2600 + (size_t)(rng_next(&seed) % (56 * 1024 - 2600));
+		void *p = ps5wl_slab_alloc(sz);
+		if (!p) break;
+		first[n++] = p;
+		bytes += ps5wl_slab_usable(p);
+	}
+	CHECK(bytes >= 80 * MIB || n == 60000);   /* (the cap's large share stops the old 96 MiB one short of 100) */
+	for (unsigned i = 0; i < n; i++) {
+		if (i % 8) { CHECK(ps5wl_slab_free(first[i])); first[i] = NULL; }
+	}
+	const unsigned long long sdk0 = atomic_load(&sdk_calls);
+	struct ps5wl_slab_stats before, after;
+	ps5wl_slab_stats(&before);
+	enum { THREADS = 12 };
+	struct wave w = { 0, 0 };
+	pthread_t th[THREADS];
+	struct { struct wave *w; unsigned id; } arg[THREADS];
+	for (unsigned t = 0; t < THREADS; t++) {
+		arg[t].w = &w;
+		arg[t].id = t;
+		CHECK(!pthread_create(&th[t], NULL, wave_worker, &arg[t]));
+	}
+	atomic_store(&w.go, 1);
+	for (unsigned t = 0; t < THREADS; t++) pthread_join(th[t], NULL);
+	ps5wl_slab_stats(&after);
+	const unsigned long long sdk_calls_wave = atomic_load(&sdk_calls) - sdk0;
+	CHECK(atomic_load(&w.failures) == 0);
+	/* the spans of 256 KiB the wave asked for (a malloc each, a free each) are the only SDK calls; the blocks themselves are none */
+	fprintf(stderr, "wave: sdk calls %llu, fb_cap %llu, steal %llu, large MiB %llu\n", sdk_calls_wave, (unsigned long long)(after.fallback_cap - before.fallback_cap),
+	        (unsigned long long)(after.steal - before.steal), (unsigned long long)(after.large_bytes >> 20));
+	CHECK(sdk_calls_wave < 4000);
+	CHECK(after.fallback_cap == before.fallback_cap);
+	for (unsigned i = 0; i < n; i += 8) CHECK(ps5wl_slab_free(first[i]));
 }
 
 /* Empty spans are pooled, not handed back: the second round of the same work asks the SDK allocator for nothing (a VM call per span on the console), and the pool is bounded. */
@@ -573,6 +699,9 @@ int main(int argc, char **argv)
 	bad += run(sc_cap, "cap");
 	bad += run(sc_pool, "pool");
 	bad += run(sc_large_cap, "large-cap");
+	bad += run(sc_steal_large, "steal-large");
+	bad += run(sc_steal_small, "steal-small");
+	bad += run(sc_wave, "wave");
 	bad += run(sc_big_cap, "big-cap");
 	bad += run(sc_route_stats, "route-stats");
 	bad += run(sc_storm, "storm");

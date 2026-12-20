@@ -45,12 +45,13 @@ __attribute__((constructor)) static void bigheap_start(void) {
 }
 
 /* Blocks of up to 56 KiB from the sharded small-object heap (common/bigheap/ps5wl_slab.c) unless PS5WL_SLAB_MIB=0: the SDK allocator is one mspace behind one
- * mutex and the Venus compile rings slept on it for ~80% of their in-batch time.  The cap (default 384 MiB) is the span memory the layer may hold at once;
+ * mutex and the Venus compile rings slept on it for ~80% of their in-batch time.  The cap (default 768 MiB, the 256 KiB spans of the large classes up to half of it) is the span memory the layer may hold at once;
  * beyond it the SDK allocator serves, as it does for everything else.  The old 64 MiB default was full two minutes into a BL4 load (heap-slab: spans_live=4096,
- * fb_cap 7.4M of 9.0M allocations at t=274 s, 19.8M of 19.0M at t=395 s): from then on every small block went back to the one mutex the layer exists to avoid. */
+ * fb_cap 7.4M of 9.0M allocations at t=274 s, 19.8M of 19.0M at t=395 s), and the 384 MiB one (96 MiB for the large classes) before the pf95b Fossilize replay (fb_cap 8442 at
+ * 5218 s, 311,817 at 5341 s: every 2.5-56 KiB block of the 12 compile rings, 173 s of mutex wait in 17 s): from then on every such block went back to the one mutex the layer exists to avoid. */
 __attribute__((constructor)) static void slab_start(void) {
 	const char *cap = getenv("PS5WL_SLAB_MIB");
-	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 384;
+	const uint64_t cap_mib = cap ? strtoull(cap, NULL, 10) : 768;
 	if (cap_mib) ps5wl_slab_init(cap_mib << 20);
 }
 
@@ -201,11 +202,11 @@ void ps5wl_alloc_site_report(void) {
 	ps5wl_slab_stats(&s);
 	snprintf(line, sizeof(line),
 		"heap-slab: allocs=%llu frees=%llu live_blocks=%llu spans_live=%llu spans_peak=%llu span_kib=%llu span_new=%llu span_released=%llu cap_mib=%llu "
-		"fb_cap=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu span_reused=%llu pooled_kib=%llu",
+		"fb_cap=%llu steal=%llu large_kib=%llu fb_sdk=%llu registry_full=%llu double_frees=%llu span_reused=%llu pooled_kib=%llu",
 		(unsigned long long)s.alloc_n, (unsigned long long)s.free_n, (unsigned long long)(s.alloc_n - s.free_n), (unsigned long long)s.span_live,
 		(unsigned long long)s.span_peak, (unsigned long long)(s.span_live * (PS5WL_SLAB_SPAN >> 10)), (unsigned long long)s.span_new,
-		(unsigned long long)s.span_released, (unsigned long long)(s.max_bytes >> 20), (unsigned long long)s.fallback_cap,
-		(unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full, (unsigned long long)s.double_frees,
+		(unsigned long long)s.span_released, (unsigned long long)(s.max_bytes >> 20), (unsigned long long)s.fallback_cap, (unsigned long long)s.steal,
+		(unsigned long long)(s.large_bytes >> 10), (unsigned long long)s.fallback_sdk, (unsigned long long)s.registry_full, (unsigned long long)s.double_frees,
 		(unsigned long long)s.span_reused, (unsigned long long)(s.pool_spans * (PS5WL_SLAB_SPAN >> 10)));
 	emit(NULL, line);
 	/* What still reaches the SDK allocator's one mutex, and the TSC ticks inside it (the wait for the mutex included): the cost the Venus compile rings pay per size class. */

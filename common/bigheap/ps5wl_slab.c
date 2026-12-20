@@ -62,7 +62,7 @@ static atomic_uint pool_lock;
 static struct span *pool_head[2];
 static unsigned pool_n[2];
 static atomic_ullong span_reused_n, span_pooled_n;
-static atomic_ullong span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_sdk, registry_full_n;
+static atomic_ullong span_new_n, span_released_n, span_peak, double_frees, fallback_cap, fallback_sdk, registry_full_n, steal_n;
 
 static inline void relax(void)
 {
@@ -283,9 +283,11 @@ static struct span *span_new(unsigned shard, unsigned cls)
 	}
 	const unsigned long long cap = atomic_load_explicit(&max_span_bytes, memory_order_relaxed);
 	const unsigned long long held = atomic_fetch_add_explicit(&span_bytes, bytes, memory_order_relaxed) + bytes;
-	/* The large spans may hold a quarter of the cap at most: a few classes of 256 KiB spans must not crowd the 16 KiB spans every small block needs. */
+	/* The large spans may hold half of the cap at most: a few classes of 256 KiB spans must not crowd the 16 KiB spans every small block needs.  (A quarter, 96 MiB at the old
+	 * 384 MiB cap, was full before the pf95b Fossilize replay started and every 2.5-56 KiB block of its 12 compile rings went to the SDK allocator's mutex: 303,000 calls
+	 * of 270 us each, 173 s of the rings' ~200 s of wall in 17 s.  12 compile threads want ~170 MB of live blocks in these classes.) */
 	const unsigned long long big = order ? atomic_fetch_add_explicit(&large_bytes, bytes, memory_order_relaxed) + bytes : 0;
-	if (held > cap || (order && big > cap / 4)) {
+	if (held > cap || (order && big > cap / 2)) {
 		atomic_fetch_sub_explicit(&span_bytes, bytes, memory_order_relaxed);
 		if (order)
 			atomic_fetch_sub_explicit(&large_bytes, bytes, memory_order_relaxed);
@@ -360,6 +362,43 @@ bool ps5wl_slab_init(uint64_t max_bytes)
 	return true;
 }
 
+/* One block of `sp`, a span of `sh` listed in its partial[]; the shard's lock is held. */
+static inline void *span_take(struct shard *sh, struct span *sp)
+{
+	void *obj;
+	if (sp->free_head) {
+		obj = sp->free_head;
+		sp->free_head = *(void **)obj;
+	} else {
+		obj = (char *)sp + HDR + (size_t)sp->bump++ * sp->objsize;
+	}
+	if (++sp->live == sp->capacity)
+		partial_unlink(sh, sp);
+	sh->alloc_n++;
+	return obj;
+}
+
+/* No span of the class may be made (the byte cap, the SDK refused): a free slot in another shard's span of the class is as good as one in our own.  The shard that owns the
+ * span serves the block and takes the free of it, so a block taken here is freed like any other.  Without this a (class, shard) that holds no span goes to the SDK allocator's
+ * one mutex block by block while other shards' spans of the class have room. */
+static void *span_steal(unsigned si, unsigned cls)
+{
+	const unsigned n = cls >= NSMALL ? LARGE_SHARDS : NSHARD;
+	for (unsigned k = 1; k < n; k++) {
+		struct shard *sh = &shards[(si + k) % n];
+		lock(&sh->lock);
+		struct span *sp = sh->partial[cls];
+		if (sp) {
+			void *obj = span_take(sh, sp);
+			unlock(&sh->lock);
+			atomic_fetch_add_explicit(&steal_n, 1, memory_order_relaxed);
+			return obj;
+		}
+		unlock(&sh->lock);
+	}
+	return NULL;
+}
+
 void *ps5wl_slab_alloc(size_t size)
 {
 	if (size > PS5WL_SLAB_MAX || !atomic_load_explicit(&enabled, memory_order_relaxed))
@@ -371,23 +410,14 @@ void *ps5wl_slab_alloc(size_t size)
 		lock(&sh->lock);
 		struct span *sp = sh->partial[cls];
 		if (sp) {
-			void *obj;
-			if (sp->free_head) {
-				obj = sp->free_head;
-				sp->free_head = *(void **)obj;
-			} else {
-				obj = (char *)sp + HDR + (size_t)sp->bump++ * sp->objsize;
-			}
-			if (++sp->live == sp->capacity)
-				partial_unlink(sh, sp);
-			sh->alloc_n++;
+			void *obj = span_take(sh, sp);
 			unlock(&sh->lock);
 			return obj;
 		}
 		unlock(&sh->lock);
 		sp = span_new(si, cls);   /* the one SDK call, outside the shard's lock */
 		if (!sp)
-			return NULL;
+			return span_steal(si, cls);
 		lock(&sh->lock);
 		partial_push(sh, sp);
 		unlock(&sh->lock);
@@ -462,6 +492,8 @@ void ps5wl_slab_stats(struct ps5wl_slab_stats *out)
 	out->max_bytes = atomic_load(&max_span_bytes);
 	out->double_frees = atomic_load(&double_frees);
 	out->fallback_cap = atomic_load(&fallback_cap);
+	out->steal = atomic_load(&steal_n);
+	out->large_bytes = atomic_load(&large_bytes);
 	out->fallback_sdk = atomic_load(&fallback_sdk);
 	out->registry_full = atomic_load(&registry_full_n);
 }
