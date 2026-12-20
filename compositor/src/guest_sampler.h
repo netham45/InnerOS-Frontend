@@ -54,6 +54,7 @@
 	"FILENAME ~ /vmstat$/ { if ($1 ~ /^(pgscan_|pgsteal_|allocstall_|workingset_refault|thp_|pswp(in|out)$|nr_(dirty|writeback|file_pages|shmem|free_pages|dirty_threshold|dirty_background_threshold|written|dirtied)$)/ || " \
 		"$1 == \"pgfault\" || $1 == \"pgmajfault\" || $1 == \"oom_kill\" || " \
 		"$1 == \"workingset_activate_file\" || " \
+		"$1 == \"pgmigrate_success\" || $1 == \"pgmigrate_fail\" || $1 == \"nr_unevictable\" || $1 == \"nr_mlock\" || " \
 		"$1 == \"compact_stall\" || $1 == \"compact_fail\" || $1 == \"compact_success\") " \
 		"chunk($1 \"=\" $2); next } " \
 	"FILENAME ~ /buddyinfo$/ { if (FNR > 0) { " \

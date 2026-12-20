@@ -94,6 +94,10 @@ pgsteal_kswapd 1000
 pgfault 5000
 pgmajfault 46
 thp_fault_alloc 8
+pgmigrate_success 700
+pgmigrate_fail 13
+nr_unevictable 90000
+nr_mlock 8
 E
 w $P/buddyinfo <<'E'
 Node 0, zone   Normal  3 4 5 6 7 8 9 10 11 12 13
@@ -260,6 +264,9 @@ run_for_awk() {
 	has "sample: pswpin" "$O/sample.out" "pswpin=11"
 	has "sample: pswpout" "$O/sample.out" "pswpout=22"
 	has "sample: oom_kill" "$O/sample.out" "oom_kill=2"
+	has "sample: pages migrated" "$O/sample.out" "pgmigrate_success=700"
+	has "sample: pages that would not migrate" "$O/sample.out" "pgmigrate_fail=13"
+	has "sample: unevictable pages" "$O/sample.out" "nr_unevictable=90000"
 	has "sample: dirty threshold" "$O/sample.out" "nr_dirty_threshold=40000"
 	has "sample: dirty background threshold" "$O/sample.out" "nr_dirty_background_threshold=20000"
 	has "sample: nr_written" "$O/sample.out" "nr_written=123456"
