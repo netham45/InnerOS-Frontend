@@ -1706,18 +1706,6 @@ static void gpud_virgl_log(enum virgl_log_level_flags level, const char *message
      * are INFO: they were dropped here, so the log never carried them.  Only that prefix is forwarded; the rest of INFO stays quiet. */
     if (level == VIRGL_LOG_LEVEL_INFO && !strncmp(message, "vkr: venus ", 11))
         ps5log("gpud %s", message);
-    /* vrend's shader workers (gpu-server patch 0177): the compiles, links and deletes that took 250 ms or more, a draw's wait of 50 ms or more for the program it needs, and the totals
-     * once in 30 s, so that a console log shows what the workers did and what the submit path still waited for. */
-    if (level == VIRGL_LOG_LEVEL_INFO && !strncmp(message, "vrend: gl-jobs ", 15))
-        ps5log("gpud %s", message);
-    /* A shader that does not compile or a program that does not link (and the draws dropped for it) is the guest's: the info log says why.  Rate limited: a program that does not link is
-     * tried again at every draw that needs it. */
-    if (level == VIRGL_LOG_LEVEL_ERROR && (!strncmp(message, "Shader failed to compile", 24) || !strncmp(message, "Error linking program", 21))) {
-        static atomic_uint shader_errors;
-        const unsigned n = atomic_fetch_add_explicit(&shader_errors, 1, memory_order_relaxed) + 1;
-        if (n <= 16 || (n & (n - 1)) == 0)
-            ps5log("gpud vrend #%u: %.400s", n, message);
-    }
     /* The collector gets ps5log, not the process's stderr (that is forwarded only by --log-fwd builds): the Venus linear alias's refusals (patch 0175/0176, already rate limited) say why a guest window was skipped. */
     if (level == VIRGL_LOG_LEVEL_ERROR && !strncmp(message, "venus linear alias refused", 26))
         ps5log("gpud %s", message);

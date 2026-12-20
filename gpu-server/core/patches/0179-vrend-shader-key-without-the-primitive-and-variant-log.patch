@@ -1,8 +1,8 @@
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 978538d..de4afed 100644
+index 21b5606..0f82379 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
-@@ -5750,9 +5750,11 @@ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
+@@ -5768,9 +5768,11 @@ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
        const bool polygon_as_points = fs_prim_mode >= PIPE_PRIM_TRIANGLES && fs_prim_mode <= PIPE_PRIM_POLYGON &&
                                       sub_ctx->rs_state.fill_front == PIPE_POLYGON_MODE_POINT &&
                                       sub_ctx->rs_state.fill_back == PIPE_POLYGON_MODE_POINT;
@@ -16,7 +16,7 @@ index 978538d..de4afed 100644
           ? sub_ctx->rs_state.sprite_coord_enable
           : 0x0;
  
-@@ -6069,6 +6071,37 @@ static int vrend_shader_create(struct vrend_context *ctx,
+@@ -6087,6 +6089,41 @@ static int vrend_shader_create(struct vrend_context *ctx,
     return 0;
  }
  
@@ -27,10 +27,7 @@ index 978538d..de4afed 100644
 +                                   const struct vrend_shader_key *a, const struct vrend_shader_key *b)
 +{
 +   static uint32_t count;
-+   const uint32_t n_seen = p_atomic_inc_return(&count);
-+   if (n_seen > 24 && (n_seen & 15))
-+      return;
-+   char buf[640];
++   char buf[640] = "";
 +   int n = 0;
 +#define DS(f) do { if (a->f != b->f && n < (int)sizeof(buf) - 64) n += snprintf(buf + n, sizeof(buf) - n, " %s=%llx>%llx", #f, (unsigned long long)a->f, (unsigned long long)b->f); } while (0)
 +#define DM(f) do { if (memcmp(&a->f, &b->f, sizeof(a->f)) && n < (int)sizeof(buf) - 64) n += snprintf(buf + n, sizeof(buf) - n, " %s", #f); } while (0)
@@ -48,13 +45,20 @@ index 978538d..de4afed 100644
 +   DS(use_pervertex_in);
 +#undef DS
 +#undef DM
-+   virgl_info("vrend: gl-jobs variant #%u stage=%d draw=%d prim=%d differs:%s\n", n_seen, (int)sel->type, sub_ctx->drawing, sub_ctx->prim_mode, n ? buf : " (nothing in the compared fields)");
++   /* The vertex shader is selected before the fragment shader and again after it (upstream's workaround of issue #180), so every program's vertex shader gets a second variant whose key
++    * has the fragment shader's fs_info: expected, and no GL compile (the first variant is never linked), not worth a line of the quota. */
++   if (sel->type == PIPE_SHADER_VERTEX && !strcmp(buf, " fs_info"))
++      return;
++   const uint32_t n_seen = p_atomic_inc_return(&count);
++   if (n_seen > 24 && (n_seen & 15))
++      return;
++   VREND_SAY("gl-jobs variant #%u stage=%d draw=%d prim=%d differs:%s", n_seen, (int)sel->type, sub_ctx->drawing, sub_ctx->prim_mode, n ? buf : " (nothing in the compared fields)");
 +}
 +
  static int vrend_shader_select(struct vrend_sub_context *sub_ctx,
                                 struct vrend_shader_selector *sel,
                                 bool *dirty)
-@@ -6098,6 +6131,8 @@ static int vrend_shader_select(struct vrend_sub_context *sub_ctx,
+@@ -6116,6 +6153,8 @@ static int vrend_shader_select(struct vrend_sub_context *sub_ctx,
     }
  
     if (!shader) {
