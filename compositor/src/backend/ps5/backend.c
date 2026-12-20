@@ -22,6 +22,7 @@
 #include "sysevent.h"
 #include "video_recover.h"
 #include "thread_priority.h"
+#include "../../thread_hb.h"
 #include <drm_fourcc.h>
 #include <sys/event.h>
 #include "video_mode.h"
@@ -532,6 +533,7 @@ static void *flip_thread(void *data) {
  struct ps5_backend *b = data;
  if (ps5_safety_thread_stack(1)) { ps5log("flip thread sigaltstack failed errno=%d", errno); return NULL; }
  ps5_ui_thread_priority("videoout-flip");
+ struct ps5_hb *hb = ps5_hb_register("flip", 1000);      /* sceKernelWaitEqueue is waited in 100 ms slices: a longer silence is an SDK call that does not return */
 #if PS5WL_PF
  const uint32_t pf_tid = pcomp_pf_tid();
 #endif
@@ -542,6 +544,7 @@ static void *flip_thread(void *data) {
 #endif
  ps5log("flip waiter thread started kevent_bytes=%zu", sizeof(struct kevent));
  while (!atomic_load(&b->stopping)) {
+  ps5_hb_beat(hb);
 #if PS5WL_PF
   ps5pf_thread_cpu_tick("flip");
 #endif
@@ -568,6 +571,7 @@ static void *flip_thread(void *data) {
   gpud_profile_add(&profile, GPUD_RECV, gpud_profile_now(), gpud_profile_now());
 #endif
  }
+ ps5_hb_idle(hb);
 #if PS5WL_PROFILE
  gpud_profile_report(&profile, gpud_profile_clock(CLOCK_MONOTONIC), 1);
 #endif

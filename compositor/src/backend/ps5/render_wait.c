@@ -1,5 +1,6 @@
 #include "render_wait.h"
 #include "display_pipe.h"
+#include "../../thread_hb.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -34,20 +35,25 @@ static bool write_result(int fd, const struct ps5_render_done *done) {
 
 static void *worker(void *arg) {
     struct ps5_render_wait *rw = arg;
+    struct ps5_hb *hb = ps5_hb_register("render-wait", 1500);    /* the wait itself is bounded at 2 s */
     if (rw->thread_init) rw->thread_init();
     pthread_mutex_lock(&rw->lock);
     for (;;) {
 #if PS5WL_PF
         ps5pf_thread_cpu_tick("render-wait");
 #endif
+        ps5_hb_idle(hb);
         while (!rw->pending && !rw->stop) pthread_cond_wait(&rw->wake, &rw->lock);
-        if (rw->stop) break;
+        ps5_hb_busy(hb);
+        if (rw->stop) { ps5_hb_idle(hb); break; }
         const uint32_t commit_seq = rw->commit_seq;
         const uint64_t point = rw->point;
         rw->pending = false; /* taken: the next job may be queued while this one waits (the caller keeps one in flight) */
         pthread_mutex_unlock(&rw->lock);
         PCOMP_START(pf_wait);
+        ps5_hb_enter(hb, "vkWaitSemaphores");
         struct ps5_render_done done = { commit_seq, rw->wait(rw->ctx, point, rw->timeout_ns) ? 1 : 0 };
+        ps5_hb_leave(hb);
         PCOMP_END(COMP_RENDER_DONE, pf_wait, commit_seq, point, done.ok);
         /* The flip is released from here, on this thread, so nothing sits between "render complete" and VideoOut: the pipe below only tells the dispatch
          * thread to report the render done (guest image, frame callbacks). */

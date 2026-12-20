@@ -18,6 +18,7 @@
 #ifdef __FreeBSD__
 #include "thread_priority.h"
 #endif
+#include "../../thread_hb.h"
 #if PS5WL_PROFILE
 #include "thread_profile.h"
 #endif
@@ -764,6 +765,7 @@ static void *reader_main(void *arg) {
  ps5_rt_thread_priority("input");
 #endif
  uint64_t due = host_now_ns();
+ struct ps5_hb *hb = ps5_hb_register("input", 1000);
  for (;;) {
 #if PS5WL_PF
   ps5pf_thread_cpu_tick("comp-input");
@@ -776,13 +778,16 @@ static void *reader_main(void *arg) {
   struct input_snap res;
   const uint64_t t0 = host_now_ns();
   if (t0 > due) ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_WAKE], t0 - due);
+  ps5_hb_beat(hb);
   apply_route_request(in);
+  ps5_hb_enter(hb, "sdk-sample");
   sample_devices(in, &raw); /* SDK calls can block; hold no lock */
   const uint64_t t1 = host_now_ns();
   ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_SDK], t1 - t0);
   process_sample(in, &raw, &res);
   const uint64_t t2 = host_now_ns();
   if (res.activity) atomic_store_explicit(&in->activity_flag, true, memory_order_relaxed);   /* before res_interesting thins it out */
+  ps5_hb_leave(hb);
   chord_watch(in, &raw, &res, t2);
   ps5_input_lat_add(&in->lat[PS5_INPUT_STAGE_LANE], t2 - t1);
   if (res_interesting(in, &res)) { note_published(in, &res); publish(in, &res); }
@@ -795,6 +800,7 @@ static void *reader_main(void *arg) {
    nanosleep(&pause, NULL);
   }
  }
+ ps5_hb_idle(hb);                  /* ending: nothing left to watch */
  for (unsigned i = 0; i < PS5WL_PAD_COUNT; ++i) sdk_pad_close(&in->sdk_pad[i]);
  pthread_mutex_lock(&in->mu);
  in->thread_exited = true;

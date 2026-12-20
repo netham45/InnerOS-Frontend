@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/util/log.h>
+#include "thread_hb.h"
 
 enum {
 	REQ_QUIT = 1u << 0,
@@ -40,7 +41,8 @@ struct ps5wl_st {
 	atomic_uint req, ev;
 	atomic_bool main_acked, gpu_dead;
 
-	struct wl_event_source *req_source, *signals[3], *exit_timer, *gpu_timer, *finalize_idle;
+	struct wl_event_source *req_source, *signals[3], *exit_timer, *gpu_timer, *finalize_idle, *hb_timer;
+	struct ps5_hb *hb;                  /* heartbeat slot (thread_hb.h), registered by the session thread */
 
 	/* session thread only */
 	void *start_job;
@@ -82,15 +84,27 @@ static void drain(int fd) {
 static void run_services(struct ps5wl_st *st) {
 	pthread_mutex_lock(&st->mu);
 	if (!st->services_done) {
-		if (st->ops.stop_services != NULL)
+		if (st->ops.stop_services != NULL) {
+			ps5_hb_enter(st->hb, "stop_services");
 			st->ops.stop_services(st->ops.data);
+			ps5_hb_leave(st->hb);
+		}
 		st->services_done = true;
 	}
 	pthread_cond_broadcast(&st->cv);
 	pthread_mutex_unlock(&st->mu);
 }
 
-static void finalize(struct ps5wl_st *st) {
+/* The session thread has no per-turn loop of its own (it sleeps in epoll between events): a timer beats for it. A callback that blocks (HALT retries,
+ * the startup join, gpud stop) stops the beats and the watchdog names the phase. */
+static int hb_cb(void *data) {
+	struct ps5wl_st *st = data;
+	ps5_hb_beat(st->hb);
+	wl_event_source_timer_update(st->hb_timer, 250);
+	return 0;
+}
+
+static void finalize_phases(struct ps5wl_st *st) {
 	if (st->finalized)
 		return;
 	st->finalized = true;
@@ -112,6 +126,11 @@ static void finalize(struct ps5wl_st *st) {
 		wlr_log(WLR_INFO, "guest session ended (%s); leaving the compositor", st->done_clean ? "clean" : "with errors");
 	if (st->ops.session_closed != NULL)
 		st->ops.session_closed(st->ops.data);
+}
+static void finalize(struct ps5wl_st *st) {
+	ps5_hb_enter(st->hb, "finalize");
+	finalize_phases(st);
+	ps5_hb_leave(st->hb);
 }
 
 static int exit_timer_fired(void *data) {
@@ -309,8 +328,13 @@ static int request_cb(int fd, uint32_t mask, void *data) {
 static void *thread_main(void *arg) {
 	struct ps5wl_st *st = arg;
 
+	st->hb = ps5_hb_register("session", 1500);
+	if (st->hb_timer != NULL)
+		wl_event_source_timer_update(st->hb_timer, 250);
+	ps5_hb_enter(st->hb, "thread_init");
 	if (st->ops.thread_init != NULL)
 		st->ops.thread_init(st->ops.data, st, st->loop);
+	ps5_hb_leave(st->hb);
 	for (;;) {
 		if (st->exiting)
 			break;
@@ -320,6 +344,7 @@ static void *thread_main(void *arg) {
 			nanosleep(&pause, NULL);
 		}
 	}
+	ps5_hb_idle(st->hb);                /* the thread is ending: nothing left to watch */
 	return NULL;
 }
 
@@ -349,6 +374,7 @@ struct ps5wl_st *ps5wl_st_create(const struct ps5wl_st_ops *ops, const struct ps
 		goto fail;
 	st->req_source = wl_event_loop_add_fd(st->loop, st->req_fd, WL_EVENT_READABLE, request_cb, st);
 	st->gpu_timer = wl_event_loop_add_timer(st->loop, gpu_tick, st);
+	st->hb_timer = wl_event_loop_add_timer(st->loop, hb_cb, st);
 	static const int signals[3] = { SIGINT, SIGTERM, SIGUSR1 };
 	for (unsigned i = 0; i < 3; i++) {
 		st->signals[i] = wl_event_loop_add_signal(st->loop, signals[i], signal_cb, st);

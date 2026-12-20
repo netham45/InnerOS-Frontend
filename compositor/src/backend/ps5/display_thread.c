@@ -4,6 +4,7 @@
 #endif
 #include "display_thread.h"
 #include "flip_pacing.h"
+#include "../../thread_hb.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -63,6 +64,7 @@ struct ps5_display {
 	uint64_t idle_due_ns;
 	uint64_t timer_due_ns[PS5_DT_COUNT];
 	struct extra_fd fds[MAX_FDS];
+	struct ps5_hb *hb;                  /* the heartbeat slot (thread_hb.h) */
 	unsigned nfds;
 
 	/* D -> W */
@@ -219,7 +221,9 @@ static void publish_hw(struct ps5_display *d) {
 static int submit_hw(struct ps5_display *d, unsigned index, uint32_t seq, bool idle) {
 	if (d->video_down)
 		return -1;      /* held until recovery resubmits */
+	ps5_hb_enter(d->hb, "SubmitFlip");
 	const int rc = d->ops.submit(d->ops.ctx, index, d->flips + 1, seq, idle);
+	ps5_hb_leave(d->hb);
 	if (rc)
 		return rc;
 	d->hw_pending = true;
@@ -347,7 +351,9 @@ bool ps5_display_video_down(const struct ps5_display *d) {
 void ps5_display_recovered(struct ps5_display *d) {
 	d->video_down = false;
 	if (d->hw_pending) {
+		ps5_hb_enter(d->hb, "SubmitFlip(recovered)");
 		const int rc = d->ops.submit(d->ops.ctx, d->hw_index, d->flips + 1, d->hw_seq, d->hw_idle);
+		ps5_hb_leave(d->hb);
 		if (rc == 0) {
 			d->hw_since_ns = now_ns();
 			if (d->ops.submitted != NULL)
@@ -374,6 +380,7 @@ uint64_t ps5_display_last_flip_ns(const struct ps5_display *d) { return d->pacin
 static void *thread_main(void *arg) {
 	struct ps5_display *d = arg;
 
+	d->hb = ps5_hb_register("display", 1000);
 	if (d->ops.thread_init != NULL)
 		d->ops.thread_init(d->ops.ctx);
 	while (!atomic_load_explicit(&d->stop, memory_order_acquire)) {
@@ -386,7 +393,9 @@ static void *thread_main(void *arg) {
 		if (next != 0)
 			timeout = next <= t ? 0 : (int)((next - t + 999999) / 1000000);
 		struct epoll_event evs[1 + MAX_FDS];
+		ps5_hb_idle(d->hb);
 		const int n = epoll_wait(d->epfd, evs, 1 + MAX_FDS, timeout);
+		ps5_hb_busy(d->hb);
 		for (int i = 0; i < n; i++) {
 			if (evs[i].data.fd == d->wake_fd) {
 				drain_fd(d->wake_fd);
@@ -399,25 +408,34 @@ static void *thread_main(void *arg) {
 					pthread_mutex_unlock(&d->mu);
 					if (!have)
 						break;
+					ps5_hb_enter(d->hb, "message");
 					process(d, &m);
+					ps5_hb_leave(d->hb);
 				}
 				continue;
 			}
 			for (unsigned f = 0; f < d->nfds; f++)
 				if (d->fds[f].fd == evs[i].data.fd)
-					d->fds[f].ready(d->fds[f].arg);
+					{ ps5_hb_enter(d->hb, "descriptor"); d->fds[f].ready(d->fds[f].arg); ps5_hb_leave(d->hb); }
 		}
 		t = now_ns();
-		if (d->idle_due_ns && d->idle_due_ns <= t)
+		if (d->idle_due_ns && d->idle_due_ns <= t) {
+			ps5_hb_enter(d->hb, "idle-flip");
 			idle_fire(d, t);
+			ps5_hb_leave(d->hb);
+		}
 		for (unsigned i = 0; i < PS5_DT_COUNT; i++) {
 			if (d->timer_due_ns[i] && d->timer_due_ns[i] <= t) {
 				d->timer_due_ns[i] = 0;
-				if (d->ops.timer != NULL)
+				if (d->ops.timer != NULL) {
+					ps5_hb_enter(d->hb, "timer");
 					d->ops.timer(d->ops.ctx, (enum ps5_display_timer)i, t);
+					ps5_hb_leave(d->hb);
+				}
 			}
 		}
 	}
+	ps5_hb_idle(d->hb);
 	if (d->ops.stopping != NULL)
 		d->ops.stopping(d->ops.ctx);
 	return NULL;

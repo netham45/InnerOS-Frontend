@@ -2008,7 +2008,10 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #else
 		PDISP_RENDER_START();
 #endif
+		/* The 213 s and 1064 s stalls named only "output_frame": the watchdog now names which stretch of it is stuck. */
+		struct ps5_safety_marker build_marker = ps5_safety_marker_enter("output_frame:scene_build");
 		built = wlr_scene_output_build_state(scene_output, &state, NULL);
+		ps5_safety_marker_leave(build_marker);
 #if PS5WL_PF
 		if (pf_build || PS5WL_DISPLAY_PIPE) {
 			const uint64_t end = ps5pf_now_ns();
@@ -2027,7 +2030,9 @@ static void output_frame(struct wl_listener *listener, void *data) {
 #else
 		PDISP_RENDER_END();
 #endif
+		struct ps5_safety_marker commit_marker = ps5_safety_marker_enter("output_frame:output_commit");
 		committed = built && wlr_output_commit_state(output->wlr_output, &state);
+		ps5_safety_marker_leave(commit_marker);
 #if PS5WL_PF && defined(PS5WL_GUEST_WINDOW)
 		if (committed && (state.committed & WLR_OUTPUT_STATE_BUFFER))
 			pcomp_shm_bind(output->server, commit_seq);

@@ -1,6 +1,7 @@
 /* Best-effort userspace containment; no handler can recover a kernel deadlock. */
 #define _XOPEN_SOURCE 700
 #include "safety_phase.h"
+#include "../../thread_hb.h"
 #include "display_pipe.h"
 #include "ps5.h"
 #include "ps5log.h"
@@ -292,6 +293,23 @@ static void *watchdog(void *unused) {
   /* FB1: the frontend beacon is independent of every other thread, and runs while the watchdog is not armed yet. */
   if (ps5wl_fe_beacon_tick)
    ps5wl_fe_beacon_tick(milliseconds(), atomic_load_explicit(&heartbeat, memory_order_relaxed));
+  /* Every other thread's heartbeat (thread_hb.h): scanned here whether or not the watchdog is armed and whether or not a grace period mutes the wlroots-thread check
+   * below, so a stuck display, session, input, import, render-wait or flip thread names itself (and its phase) instead of showing up as a silent freeze. */
+  {
+   struct ps5_hb_report reports[8];
+   const long scan_ms = milliseconds();
+   const unsigned reported = ps5_hb_scan((uint64_t)scan_ms, reports, 8);
+   for (unsigned i = 0; i < reported; i++)
+    ps5log("ps5wl WATCHDOG thread=%s %s ms=%llu%s%s", reports[i].name,
+     reports[i].event == PS5_HB_STALL_BEGIN ? "stalled" : reports[i].event == PS5_HB_STALL_ONGOING ? "still stalled" : "recovered after stall",
+     (unsigned long long)reports[i].ms, reports[i].phase[0] ? " phase=" : "", reports[i].phase);
+   static long threads_line_ms;
+   if (scan_ms - threads_line_ms >= 15000) {
+    char line[400];
+    threads_line_ms = scan_ms;
+    if (ps5_hb_format(line, sizeof(line), (uint64_t)scan_ms)) ps5log("%s", line);
+   }
+  }
   if (!atomic_load_explicit(&armed, memory_order_relaxed) &&
       !atomic_load_explicit(&boot_inflight, memory_order_acquire)) continue;
   long now = milliseconds();

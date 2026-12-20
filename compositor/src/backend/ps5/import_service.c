@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "import_service.h"
+#include "../../thread_hb.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -36,17 +37,24 @@ struct ps5_import_svc {
 static void *worker(void *arg) {
 	struct ps5_import_svc *s = arg;
 
+	struct ps5_hb *hb = ps5_hb_register("import", 1000);
 	if (s->thread_init != NULL)
 		s->thread_init();
 	pthread_mutex_lock(&s->mu);
 	for (;;) {
+		ps5_hb_idle(hb);                /* waiting for work on purpose */
 		while (s->in_head == s->in_tail && !s->stop)
 			pthread_cond_wait(&s->cv, &s->mu);
-		if (s->in_head == s->in_tail)
+		ps5_hb_busy(hb);
+		if (s->in_head == s->in_tail) {
+			ps5_hb_idle(hb);
 			break;                      /* stopped and drained */
+		}
 		const struct job j = s->in[s->in_head++ % RING];
 		pthread_mutex_unlock(&s->mu);
+		ps5_hb_enter(hb, "import-work");      /* gpud's scanout lock, the direct-memory map */
 		j.work(j.arg);
+		ps5_hb_leave(hb);
 		pthread_mutex_lock(&s->mu);
 		/* The out ring cannot be fuller than the in ring was: a job sits in at most one of them. */
 		s->out[s->out_tail++ % RING] = j;
