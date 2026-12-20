@@ -91,31 +91,6 @@ static void test_rt_priority(void) {
 	puts("rt priority: FIFO 680 first, the best granted step otherwise, untouched when refused or already real-time");
 }
 
-/* The display thread (690 first), the wlroots / render-wait / session threads (699: just ahead of the 700 band of gpud and Mesa), against the same fake kernel. */
-static void test_thread_ladders(void) {
-	set_refuse_below = 0; test_policy = SCHED_FIFO;
-	test_priority = 700; priority_sets = 0;
-	ps5_display_thread_priority("test");
-	assert(priority_sets == 1 && test_priority == 690);
-	priority_sets = 0; test_priority = 680;                  /* the input thread's class is never worsened */
-	ps5_display_thread_priority("test");
-	assert(priority_sets == 0 && test_priority == 680);
-	test_priority = 700; set_refuse_below = 695; priority_sets = 0;   /* 690 refused, 695 granted */
-	ps5_display_thread_priority("test");
-	assert(priority_sets == 2 && test_priority == 695);
-	test_priority = 700; set_refuse_below = 0; priority_sets = 0;
-	ps5_ahead_of_workers_priority("test");
-	assert(priority_sets == 1 && test_priority == 699);
-	priority_sets = 0; test_priority = 690;                  /* already better than the workers' band: untouched */
-	ps5_ahead_of_workers_priority("test");
-	assert(priority_sets == 0 && test_priority == 690);
-	test_priority = 700; set_refuse_below = 800; priority_sets = 0;   /* a refusal leaves the thread where it was */
-	ps5_ahead_of_workers_priority("test");
-	assert(priority_sets == 1 && test_priority == 700);
-	set_refuse_below = 0;
-	puts("thread priorities: display 690 (then 695, 699), wlroots/render-wait/session 699; never worsened, a refusal leaves the thread alone");
-}
-
 void ps5log(const char *fmt, ...) { (void)fmt; }
 struct ps5_safety_marker ps5_safety_marker_enter(const char *phase) { return (struct ps5_safety_marker){phase, 0}; }
 void ps5_safety_marker_leave(struct ps5_safety_marker previous) { (void)previous; }
@@ -377,7 +352,6 @@ int main(void) {
 	main_thread = pthread_self();
 	test_priority_floor();
 	test_rt_priority();
-	test_thread_ladders();
 	struct wl_display *display = wl_display_create();
 	struct wlr_backend backend; memset(&backend, 0, sizeof(backend));
 	wl_signal_init(&backend.events.new_input); wl_signal_init(&backend.events.destroy);

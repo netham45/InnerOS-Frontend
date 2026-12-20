@@ -12,9 +12,6 @@
 #include <pulsecore/thread.h>
 #include <pulsecore/thread-mq.h>
 #include <pulsecore/rtpoll.h>
-#include <pulsecore/log.h>
-#include <pthread.h>
-#include <sched.h>
 
 #define AUDIO_RATE 48000U
 #define AUDIO_GRAIN 256U
@@ -93,31 +90,8 @@ static int process_msg(pa_msgobject *o, int code, void *data, int64_t offset, pa
     return pa_sink_process_msg(o, code, data, offset, chunk);
 }
 
-/* The sink has a hard deadline: one sceAudioOutOutput per 256-sample grain (5.33 ms), and every PS5 thread of ours (compositor, gpud, Mesa) runs at
- * the system's 700 where an equal FIFO thread is never preempted. 60 dry events in 18 M grains were measured; run the sink ahead of that band
- * (numerically lower is better): the first step the kernel grants stays, a refusal leaves the thread where it was. A thread already at least this
- * good (or a host kernel whose priorities are not Sony's: its FIFO range is 1..99 and its default 0 is never "worse") is untouched. */
-static void raise_priority(void) {
-    static const int steps[] = { 690, 695, 699 };
-    const pthread_t self = pthread_self();
-    struct sched_param param;
-    int policy;
-    if (pthread_getschedparam(self, &policy, &param)) return;
-    const int before = param.sched_priority;
-    for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
-        if (before <= steps[i]) return;
-        param.sched_priority = steps[i];
-        if (pthread_setschedparam(self, SCHED_FIFO, &param) == 0) {
-            pa_log_info("ps5-sink: thread priority %d -> FIFO/%d", before, steps[i]);
-            return;
-        }
-    }
-    pa_log_info("ps5-sink: thread priority stays %d (the kernel refused every step)", before);
-}
-
 static void thread_func(void *data) {
     struct userdata *u = data;
-    raise_priority();
     pa_thread_mq_install(&u->mq);
     for (;;) {
         if (u->sink->thread_info.rewind_requested) pa_sink_process_rewind(u->sink, 0);

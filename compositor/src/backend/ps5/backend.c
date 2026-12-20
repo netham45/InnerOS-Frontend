@@ -532,7 +532,7 @@ static const struct wlr_output_impl output_impl = {
 static void *flip_thread(void *data) {
  struct ps5_backend *b = data;
  if (ps5_safety_thread_stack(1)) { ps5log("flip thread sigaltstack failed errno=%d", errno); return NULL; }
- ps5_display_thread_priority("videoout-flip");
+ ps5_ui_thread_priority("videoout-flip");
  struct ps5_hb *hb = ps5_hb_register("flip", 1000);      /* sceKernelWaitEqueue is waited in 100 ms slices: a longer silence is an SDK call that does not return */
 #if PS5WL_PF
  const uint32_t pf_tid = pcomp_pf_tid();
@@ -915,7 +915,7 @@ static void d_timer(void *ctx, enum ps5_display_timer which, uint64_t now) {
 static void d_thread_init(void *ctx) {
  (void)ctx;
  if (ps5_safety_thread_stack(8)) ps5log("display thread sigaltstack failed errno=%d", errno);
- ps5_display_thread_priority("videoout-display");
+ ps5_ui_thread_priority("videoout-display");
  ps5log("display thread started");
 }
 static void capture_ready_d(void *arg) { ps5_capture_serve(arg); }
@@ -1108,7 +1108,7 @@ static bool render_wait_fn(void *ctx, uint64_t point, uint64_t timeout_ns) {
 }
 static void render_thread_init(void) {
  if (ps5_safety_thread_stack(5)) ps5log("render wait thread sigaltstack failed errno=%d", errno);
- ps5_ahead_of_workers_priority("render-wait");
+ ps5_ui_thread_priority("render-wait");
 }
 static void backend_destroy(struct wlr_backend *base) {
  PS5_SAFETY_MARK_CALLBACK("videoout_backend_destroy");

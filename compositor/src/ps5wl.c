@@ -2869,7 +2869,6 @@ static void st_thread_init(void *data, struct ps5wl_st *st, struct wl_event_loop
 	struct tinywl_server *server = data;
 	if (ps5_safety_thread_stack(7))
 		ps5log("session thread sigaltstack failed errno=%d", errno);
-	ps5_ahead_of_workers_priority("session");
 	ps5log("session thread: running");
 #if defined(PS5WL_SESSION) && PS5WL_SESSION
 	if (!ps5wl_st_has_session(st))
@@ -3588,7 +3587,7 @@ setenv("WAYLAND_DISPLAY", socket, true);
 	wlr_log(WLR_INFO, "Running Wayland compositor on WAYLAND_DISPLAY=%s",
 			socket);
 #ifdef PS5WL_PS5
-	ps5_ahead_of_workers_priority("wayland-dispatch");
+	ps5_ui_thread_priority("wayland-dispatch");
 	ps5log("wl_display_run begin");
 	struct ps5_safety_marker eventloop_marker = ps5_safety_marker_enter("wl_display_dispatch");
 #endif
