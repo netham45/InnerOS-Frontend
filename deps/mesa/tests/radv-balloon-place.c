@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Host model of what a 64 MiB device-local buffer meets when the direct pool is dry: the placement order (radv_ps5_place_fallbacks), the bounded wait for the guest's
  * balloon (radv_ps5_balloon_wait_for) and the flexible spill limits (radv_ps5_spill_fits), all from winsys/ps5/radv_ps5_placement.h (Mesa patch 0128), run against
- *   - gpud's REAL balloon policy (gpu-server/core/ps5_balloon_policy.h: ps5_balloon_policy_poll, every 250 ms, the standing 256 MiB reserve, starvation boost),
+ *   - gpud's REAL balloon policy (gpu-server/core/ps5_balloon_policy.h: ps5_balloon_policy_poll, every 250 ms, the standing 64 MiB reserve, starvation boost),
  *   - a model of the core's balloon (target clamp by the cap and by what the guest can give, no raise under guest pressure, inflation at a rate) and of the clock.
  * The allocation is the 7874.8 s BL4 request of the 2026-12-18 14:53 run: 64 MiB, domain VRAM, flags 0x644 (NO_CPU_ACCESS | NO_INTERPROCESS_SHARING | ZERO_VRAM |
  * PREFER_LOCAL_BO): not exportable (balloon GROUPS, not a run), scatter allowed.
@@ -115,7 +115,7 @@ static void world_init(struct world *w, uint64_t guest_ram, uint64_t reclaimable
    w->inflate_bytes_per_ms = rate_mib_s * MIB / 1000;
    w->core_has_runs = true;
    w->contexts = 1;
-   w->direct_free = 4096 * MIB;        /* a healthy pool: the policy holds its 256 MiB floor */
+   w->direct_free = 4096 * MIB;        /* a healthy pool: the policy holds its 64 MiB floor */
    w->flex_avail = 325 * MIB;          /* the 7874 s beacon: flex_avail=340787200 */
    w->next_tick_ms = 250;
 }
@@ -244,18 +244,18 @@ static void test_standing_reserve(void)
 {
    struct world w;
    world_init(&w, GUEST_RAM, 2048 * MIB, 100);
-   advance(&w, 5000);   /* the session's first seconds: the policy holds its 256 MiB floor, with a context or without */
-   assert(w.actual_bytes >= 256 * MIB && w.target_bytes >= 256 * MIB);
-   for (int i = 0; i < 4; i++) {   /* four 64 MiB buffers come out of the reserve at once: no wait, no demand */
+   advance(&w, 5000);   /* the session's first seconds: the policy holds its 64 MiB floor, with a context or without */
+   assert(w.actual_bytes >= 64 * MIB && w.target_bytes >= 64 * MIB);
+   {   /* one 64 MiB buffer comes out of the reserve at once: no wait, no demand */
       const struct outcome o = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
       assert(o.placed == RADV_PS5_PLACED_BALLOON && o.waited_ms == 0 && w.demands == 0 && w.spill_calls == 0 && w.scatter_calls == 1);
    }
-   assert(w.lent_bytes == 256 * MIB);
-   /* the fifth finds the reserve short: it records the demand, the policy raises the target (boost), the guest inflates, and it is served within the bound */
+   assert(w.lent_bytes == 64 * MIB);
+   /* the second finds the reserve short: it records the demand, the policy raises the target (boost), the guest inflates, and it is served within the bound */
    const struct outcome o = alloc_dry(&w, BL4_BYTES, false, false, RADV_PS5_BALLOON_WAIT_MAX_MS);
    assert(o.placed == RADV_PS5_PLACED_BALLOON && w.demands == 1 && w.spill_calls == 0);
    assert(o.waited_ms > 0 && o.waited_ms <= RADV_PS5_BALLOON_WAIT_MAX_MS);
-   printf("reserve: 4 x 64 MiB served at once from the 256 MiB reserve; the 5th waited %llu ms (demand boost, inflation 100 MiB/s)\n", (unsigned long long)o.waited_ms);
+   printf("reserve: 1 x 64 MiB served at once from the 64 MiB reserve; the 2nd waited %llu ms (demand boost, inflation 100 MiB/s)\n", (unsigned long long)o.waited_ms);
 }
 
 /* ---- 3. no reserve yet (a context's first allocation, before the guest has inflated anything) ---- */

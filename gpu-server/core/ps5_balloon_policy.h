@@ -20,12 +20,15 @@
 #define PS5_BALLOON_MIB UINT64_C(1048576)
 #define PS5_BALLOON_PAGE_BYTES UINT64_C(4096)
 
-/* Reserve (held, not lent) by how much direct memory is free. */
-#define PS5_BALLOON_RESERVE_BASE   (256 * PS5_BALLOON_MIB)    /* the standing floor: plenty of direct memory, a live Venus context or none.  A game's first allocations come within milliseconds of its context, long before a guest can inflate */
+/* Reserve (held, not lent) at every level of free direct memory: about 64 MiB (user ruling: "1GB balloon reserve is kind of nuts, it should be 64MB").  It was 256 MiB with plenty free, 384 / 512 MiB as the pool
+ * ran down and 1 GiB when it was dry; SotTR on a 5 GiB guest held 1,088 MiB idle for the whole run (the dry pool read 1-3 MiB free) while the guest swapped 1 GB.  The tiers stay as named values (and the free-memory
+ * levels below) so the policy can grow them again, but they are one number now.  What the GPU actually needs beyond that comes from a starved allocation (PS5_BALLOON_BOOST_MS) and the drain forecast (PS5_BALLOON_HORIZON_MS),
+ * which respond to measured demand, not to how low the pool reads. */
+#define PS5_BALLOON_RESERVE_BASE   (64 * PS5_BALLOON_MIB)     /* the standing floor, with a live Venus context or none */
 #define PS5_BALLOON_RESERVE_IDLE   PS5_BALLOON_RESERVE_BASE
-#define PS5_BALLOON_RESERVE_LOW    (384 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_LOW */
-#define PS5_BALLOON_RESERVE_TIGHT  (512 * PS5_BALLOON_MIB)    /* below PS5_BALLOON_FREE_TIGHT */
-#define PS5_BALLOON_RESERVE_DRY    (1024 * PS5_BALLOON_MIB)   /* below PS5_BALLOON_FREE_DRY */
+#define PS5_BALLOON_RESERVE_LOW    PS5_BALLOON_RESERVE_BASE   /* below PS5_BALLOON_FREE_LOW */
+#define PS5_BALLOON_RESERVE_TIGHT  PS5_BALLOON_RESERVE_BASE   /* below PS5_BALLOON_FREE_TIGHT */
+#define PS5_BALLOON_RESERVE_DRY    PS5_BALLOON_RESERVE_BASE   /* below PS5_BALLOON_FREE_DRY */
 #define PS5_BALLOON_RESERVE_MAX    (2048 * PS5_BALLOON_MIB)   /* after starvation, or a pool draining fast: device-local overflow of large buffers goes to the balloon (the core caps it at a quarter of the guest's RAM) */
 #define PS5_BALLOON_FREE_LOW       (2048 * PS5_BALLOON_MIB)
 #define PS5_BALLOON_FREE_TIGHT     (1024 * PS5_BALLOON_MIB)
