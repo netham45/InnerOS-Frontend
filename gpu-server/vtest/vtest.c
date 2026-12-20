@@ -169,6 +169,12 @@ static void ps5log(const char *fmt, ...)
 #ifndef PS5WL_GPUD_LOG_FWD
 #define PS5WL_GPUD_LOG_FWD 0
 #endif
+/* The guest-resource census (`gpud res-shape`, `gpud guest-res`): what the guest's virgl resources need by creating context and shape, against created and destroyed counts.  The desktop's GPU
+ * memory is made here (kwin and the Steam web helper draw with virgl GL), and the census was compiled in only with the stderr forwarder (LOG_FWD), so no release ever printed it.  On in every
+ * build; PS5WL_GPUD_RES_CENSUS=0 turns it off. */
+#ifndef PS5WL_GPUD_RES_CENSUS
+#define PS5WL_GPUD_RES_CENSUS 1
+#endif
 #if PS5WL_GPUD_LOG_FWD
 #include "gpud_tsprobe.h"
 #if !defined(PS5WL_PS5) && !defined(PS5WL_GPUD_INPLACE_TEST) /* the in-place test build defines ps5log above */
@@ -440,7 +446,7 @@ static struct virgl_venus_alias *virgl_venus_aliases[256];
 struct gpud_virgl_resource {
     uint32_t id, target, format, width, height, depth, array_size, last_level;
     uint32_t bind, flags, samples; /* the guest's creation arguments (diagnostics) */
-#if PS5WL_GPUD_LOG_FWD
+#if PS5WL_GPUD_RES_CENSUS
     uint64_t created_ms;           /* post-mortem of a context error naming this resource */
     bool guest_res_counted;        /* in guest_res_live_bytes (LOG_FWD census) */
     uint32_t creator_ctx;
@@ -485,7 +491,7 @@ struct gpud_virgl_resource {
     struct virgl_venus_alias *venus_import;
     uint64_t venus_size;
 };
-#if PS5WL_GPUD_LOG_FWD
+#if PS5WL_GPUD_RES_CENSUS
 static void guest_res_account(const struct gpud_virgl_resource *r, bool add);
 #endif
 
@@ -4168,7 +4174,7 @@ static void virgl_drop_ref(struct client *c, struct virgl_ref *ref,
 #endif
         backing_rc = virgl_detach_backing(resource, c->virgl_retire_enabled);
         virgl_release_native_storage(c, resource, backing_rc == 0, private_idle);
-#if PS5WL_GPUD_LOG_FWD
+#if PS5WL_GPUD_RES_CENSUS
         if (resource->guest_res_counted) guest_res_account(resource, false);
 #endif
 #ifdef PS5WL_GPUD_INPLACE
@@ -4720,7 +4726,7 @@ static void virgl_layout(const struct gpud_virgl_resource *res, const uint32_t *
 #ifdef PS5WL_PS5
 static void virgl_scanout_prepare(uint32_t id, uint32_t texture, int info_rc);
 #endif
-#if PS5WL_GPUD_LOG_FWD
+#if PS5WL_GPUD_RES_CENSUS
 /* Default-off resource-shape census (with the stderr forwarder): one line the first time a combination of
  * target/format/bind/flags/samples/layers/levels is created, then at every power-of-two count, so a black or
  * stale resource can be tied to the exact shape the guest created. Under virgl_lock. */
@@ -4753,7 +4759,7 @@ static void res_shape_note(const struct virgl_renderer_resource_create_args *a)
 }
 #endif
 
-#if PS5WL_GPUD_LOG_FWD
+#if PS5WL_GPUD_RES_CENSUS
 /* Default-off: bytes the guest's live virgl resources need (estimated from their shape), so host GPU memory can be compared with
  * what the guest asked for. One line each time the live total crosses a 128 MiB step. Under virgl_lock. */
 static uint64_t guest_res_live_bytes, guest_res_live_n, guest_res_created_n, guest_res_destroyed_n, guest_res_created_bytes;
@@ -4779,7 +4785,7 @@ static uint64_t guest_res_bytes(const struct gpud_virgl_resource *r)
     return total;
 }
 /* At each 512 MiB step of the live total: the largest live groups (creator, kind, format, size, levels, layers, bind). */
-struct guest_res_group { char creator[24]; uint32_t kind, format, width, height, levels, layers, bind, n; uint64_t bytes; };
+struct guest_res_group { char creator[24]; uint32_t ctx, kind, format, width, height, levels, layers, bind, n; uint64_t bytes; };
 struct guest_res_groups { struct guest_res_group g[512]; unsigned n; };
 static enum pipe_error guest_res_group_add(void *key, void *value, void *data)
 {
@@ -4791,7 +4797,7 @@ static enum pipe_error guest_res_group_add(void *key, void *value, void *data)
     unsigned i;
     for (i = 0; i < gs->n; i++) {
         struct guest_res_group *g = &gs->g[i];
-        if (g->kind == k && g->format == r->format && g->width == r->width && g->height == r->height &&
+        if (g->kind == k && g->format == r->format && g->width == r->width && g->height == r->height && g->ctx == r->creator_ctx &&
             g->levels == r->last_level && g->layers == r->array_size && g->bind == r->bind &&
             !strncmp(g->creator, r->creator_name, sizeof(g->creator)))
             break;
@@ -4801,7 +4807,7 @@ static enum pipe_error guest_res_group_add(void *key, void *value, void *data)
         struct guest_res_group *g = &gs->g[gs->n++];
         memset(g, 0, sizeof(*g));
         snprintf(g->creator, sizeof(g->creator), "%s", r->creator_name);
-        g->kind = k; g->format = r->format; g->width = r->width; g->height = r->height;
+        g->kind = k; g->format = r->format; g->width = r->width; g->height = r->height; g->ctx = r->creator_ctx;
         g->levels = r->last_level; g->layers = r->array_size; g->bind = r->bind;
     }
     gs->g[i].n++;
@@ -4822,8 +4828,8 @@ static void guest_res_dump(void)
     static const char *const kinds[4] = { "buf", "tex", "rt", "staging" };
     for (unsigned i = 0; i < gs.n && i < 20; i++) {
         const struct guest_res_group *g = &gs.g[i];
-        ps5log("gpud guest-res top%u %lluMiB n=%u creator=%.24s %s fmt=%u %ux%u levels=%u layers=%u bind=%#x", i,
-               (unsigned long long)(g->bytes >> 20), g->n, g->creator, kinds[g->kind], g->format, g->width, g->height,
+        ps5log("gpud guest-res top%u %lluMiB n=%u ctx=%u creator=%.24s %s fmt=%u %ux%u levels=%u layers=%u bind=%#x", i,
+               (unsigned long long)(g->bytes >> 20), g->n, g->ctx, g->creator, kinds[g->kind], g->format, g->width, g->height,
                g->levels + 1, g->layers, g->bind);
     }
 }
@@ -5022,7 +5028,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
         rc = virgl_renderer_publish_resource(res->id, pipe);
     if (!rc) {
         res->preparing = false;
-#if PS5WL_GPUD_LOG_FWD
+#if PS5WL_GPUD_RES_CENSUS
         res->created_ms = now_ms();
         res->creator_ctx = c->virgl_ctx;
         snprintf(res->creator_name, sizeof(res->creator_name), "%s", c->name);
@@ -5030,7 +5036,7 @@ static uint32_t virgl_create_global(struct client *c, const uint32_t *p)
 #endif
         rc = virgl_attach_ref(c, res);
         if (rc) virgl_renderer_resource_unref(res->id);
-#if PS5WL_GPUD_LOG_FWD
+#if PS5WL_GPUD_RES_CENSUS
         else res->guest_res_counted = true, guest_res_account(res, true);
 #endif
     }
