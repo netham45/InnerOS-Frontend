@@ -14,43 +14,17 @@ runs:
       uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
       with:
         version: '1.3.0'
-    - if: inputs.mode == 'prepare'
-      shell: bash
-      env:
-        IMAGE_RECIPE: ${{ hashFiles('env/**') }}
-      run: |
-        apt_plan=$(env/run --apt-plan)
-        [[ $apt_plan =~ ^[a-f0-9]{64}$ ]]
-        platform=ubuntu24-${RUNNER_ARCH,,}
-        key=$(printf '%s\n' "$apt_plan" "$IMAGE_RECIPE" | sha256sum | cut -d' ' -f1)
-        {
-          echo "PS5WL_APT_PLAN=$apt_plan"
-          echo "FRONTEND_IMAGE_KEY=frontend-image-v2-$platform-$key"
-          echo "FRONTEND_IMAGE_ARCHIVE=$RUNNER_TEMP/frontend-build.oci"
-          echo "FRONTEND_TRANSLATOR_KEY=cc-v2-frontend-spirv-$platform-$apt_plan-"
-        } >> "$GITHUB_ENV"
-    - name: Restore Frontend image
+    - name: Pull the pinned toolchain image
       if: inputs.mode == 'prepare'
-      id: image
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
-      with:
-        mode: restore
-        key: ${{ env.FRONTEND_IMAGE_KEY }}
-        paths: ${{ env.FRONTEND_IMAGE_ARCHIVE }}
-        cap: 1250000000
-    - name: Restore Translator compiler seed
-      if: inputs.mode == 'prepare' && steps.image.outputs.hit != 'true'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
-      with:
-        mode: restore
-        key: ${{ env.FRONTEND_TRANSLATOR_KEY }}
-        paths: .cache/ccache/spirv-translator
-        seed: 'true'
-        cap: 150000000
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        printf '%s' "$GH_TOKEN" | podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env/run --build
     - if: inputs.mode == 'prepare'
       shell: bash
       env:
-        IMAGE_HIT: ${{ steps.image.outputs.hit }}
         PROFILE: ${{ inputs.profile }}
         HOST_RECIPE: ${{ hashFiles('env/**', 'deps/versions.lock.json', 'deps/host/**', 'deps/ps5/patches/wlroots/**', 'deps/pulseaudio/**', 'deps/sources.py', 'audio/**', 'common/ps5log/**', 'Makefile') }}
         # Each PS5 artefact is keyed only on what it is built from; the layers chain
@@ -59,13 +33,6 @@ runs:
         MESA_RECIPE: ${{ hashFiles('deps/sources.py', 'deps/mesa/build.py', 'deps/mesa/build.sh', 'deps/mesa/patches/**', 'deps/mesa/ps5_syncfd.c', 'deps/mesa/ps5_syncfd.h', 'deps/mesa/ps5_alloc_dso_wrap.c', 'gpu-server/core/ps5_balloon_heap.h', 'common/ps5log/pf.h', 'common/ps5log/pf_kinds_radv.h') }}
         SDK_PIN: ${{ hashFiles('toolchain/sdk.lock.json') }}
       run: |
-        if [[ "$IMAGE_HIT" == true ]]; then
-          podman load --input "$FRONTEND_IMAGE_ARCHIVE"
-          PS5WL_CACHE_IMAGE_HIT=1 env/run --build
-        else
-          PS5WL_SPIRV_CCACHE=1 env/run --build
-          echo FRONTEND_IMAGE_MISS=1 >> "$GITHUB_ENV"
-        fi
         image=$(jq -r .image env/env.lock.json)
         image_id=$(podman image inspect "$image" --format '{{.Id}}')
         platform=ubuntu24-${RUNNER_ARCH,,}
@@ -103,7 +70,6 @@ runs:
           *) exit 2 ;;
         esac
         printf 'FRONTEND_DEPS_KEY=frontend-%s-deps-v%s-%s\nFRONTEND_DEPS_CAP=%s\nFRONTEND_DEPS_PATHS<<EOF\n%s\nEOF\n' "${PROFILE%-ci}" "$deps_version" "$recipe" "$cap" "$paths" >> "$GITHUB_ENV"
-        rm -f -- "$FRONTEND_IMAGE_ARCHIVE"
     - name: Restore Frontend dependency outputs
       if: inputs.mode == 'prepare'
       id: deps
@@ -185,28 +151,6 @@ runs:
         key: ${{ env.FRONTEND_DEPS_KEY }}
         paths: ${{ env.FRONTEND_DEPS_PATHS }}
         cap: ${{ env.FRONTEND_DEPS_CAP }}
-    - name: Materialize the validated Frontend image archive
-      if: inputs.mode == 'save' && env.FRONTEND_IMAGE_MISS == '1'
-      shell: bash
-      run: podman save --format oci-archive --output "$FRONTEND_IMAGE_ARCHIVE" "$(jq -r .image env/env.lock.json)"
-    - name: Save Frontend toolchain image
-      if: inputs.mode == 'save' && env.FRONTEND_IMAGE_MISS == '1'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
-      with:
-        mode: save
-        key: ${{ env.FRONTEND_IMAGE_KEY }}
-        paths: ${{ env.FRONTEND_IMAGE_ARCHIVE }}
-        cap: 1250000000
-    - name: Save Translator compiler seed
-      if: inputs.mode == 'save' && env.FRONTEND_IMAGE_MISS == '1'
-      uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063
-      with:
-        mode: save
-        key: ${{ env.FRONTEND_TRANSLATOR_KEY }}
-        paths: .cache/ccache/spirv-translator
-        seed: 'true'
-        cap: 150000000
-        stats: ${{ github.workspace }}/.cache/ccache/spirv-translator/ci.stats
     - name: Save validated base dependency snapshot
       if: inputs.mode == 'save' && inputs.profile == 'ps5-ci' && env.FRONTEND_BASE_MISS == '1'
       uses: netham45/InnerOS-Kernel/.github/actions/build-cache@017bf3db526269037dd117673d98bb4441902063

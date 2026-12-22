@@ -15,10 +15,16 @@ print(config['image'])
 print(config['base_image'])
 print(config['llvm_version'])
 print(hashlib.sha256(lock.read_bytes() + pathlib.Path(sys.argv[2]).read_bytes()).hexdigest())
+print(config['toolchain_image'])
+print(config['clang_version'])
 PY
 )
-[[ ${#config[@]} == 4 ]] || exit 1
+[[ ${#config[@]} == 6 ]] || exit 1
 image=${config[0]}
+# The pinned, published image; PS5WL_BUILD_TOOLCHAIN=1 builds a new one from the Containerfile instead
+# (a compiler change: .github/workflows/toolchain-image.yml).
+toolchain=${config[4]}
+if [[ ${PS5WL_BUILD_TOOLCHAIN:-0} == 1 || ${1:-} == --apt-plan ]]; then toolchain=; fi
 apt_base="${image}:apt-plan"
 apt_plan=${PS5WL_APT_PLAN:-}
 recipe_hash=$(sha256sum "$repo"/env/{env.lock.json,Containerfile,run,apt-packages.sh,packages.sh} | awk '{print $1}' | sha256sum | cut -d' ' -f1)
@@ -26,36 +32,40 @@ if [[ -n "$apt_plan" ]]; then recipe_hash="$recipe_hash-$apt_plan"; fi
 scratch="$repo/.cache/tmp"
 mkdir -p "$repo/.cache/home" "$scratch"
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch" BUILDAH_TMPDIR="$scratch"
-label=$(podman image inspect "$image" --format '{{index .Labels "org.ps5wl.environment"}}' 2>/dev/null || true)
-if [[ ${1:-} == --apt-plan || $label != "$recipe_hash" ]]; then
-    if [[ ${PS5WL_CACHE_IMAGE_HIT:-0} == 1 ]]; then
-        echo 'Restored Frontend image has the wrong recipe identity' >&2
-        exit 1
+if [[ -n $toolchain ]]; then
+    podman image exists "$toolchain" || podman pull -q "$toolchain" >&2
+    podman tag "$toolchain" "$image"
+    compiler=$(podman run --rm "$image" clang --version | head -1)
+    [[ $compiler == "${config[5]}" ]] ||
+        { echo "pinned toolchain image has '$compiler', env.lock.json names '${config[5]}'" >&2; exit 1; }
+else
+    label=$(podman image inspect "$image" --format '{{index .Labels "org.ps5wl.environment"}}' 2>/dev/null || true)
+    if [[ ${1:-} == --apt-plan || $label != "$recipe_hash" ]]; then
+        sources=$(python3 "$repo/deps/sources.py" --paths llvm_archive_key spirv_translator spirv_headers)
+        readarray -t archives <<< "$sources"
+        [[ ${#archives[@]} == 3 ]]
+        install -d -m 1777 "$scratch/image-build"
+        build=(--network=host --volume "$scratch/image-build:/tmp"
+            --volume "$repo/.cache/deps:/sources:ro"
+            --build-arg "BASE_IMAGE=${config[1]}" --build-arg "LLVM_VERSION=${config[2]}"
+            --build-arg "LLVM_KEY_FILE=${archives[0]##*/}" --file "$repo/env/Containerfile")
+        if [[ ${1:-} == --apt-plan ]]; then
+            podman build "${build[@]}" --no-cache --target apt-plan --tag "$apt_base" "$repo/env" >&2
+            podman run --rm "$apt_base" sha256sum /etc/ps5wl-apt-plan | cut -d' ' -f1
+            exit
+        fi
+        if [[ -n $apt_plan ]]; then
+            build+=(--build-arg "APT_BASE=localhost/$apt_base")
+        fi
+        if [[ ${PS5WL_SPIRV_CCACHE:-0} == 1 ]]; then
+            mkdir -p "$repo/.cache/ccache/spirv-translator"
+            build+=(--volume "$repo/.cache/ccache/spirv-translator:/spirv-ccache:U" --build-arg SPIRV_CCACHE=1)
+        fi
+        podman build "${build[@]}" --squash-all \
+            --build-arg "SPIRV_TRANSLATOR_ARCHIVE=${archives[1]##*/}" \
+            --build-arg "SPIRV_HEADERS_ARCHIVE=${archives[2]##*/}" \
+            --label "org.ps5wl.environment=$recipe_hash" --tag "$image" "$repo/env"
     fi
-    sources=$(python3 "$repo/deps/sources.py" --paths llvm_archive_key spirv_translator spirv_headers)
-    readarray -t archives <<< "$sources"
-    [[ ${#archives[@]} == 3 ]]
-    install -d -m 1777 "$scratch/image-build"
-    build=(--network=host --volume "$scratch/image-build:/tmp"
-        --volume "$repo/.cache/deps:/sources:ro"
-        --build-arg "BASE_IMAGE=${config[1]}" --build-arg "LLVM_VERSION=${config[2]}"
-        --build-arg "LLVM_KEY_FILE=${archives[0]##*/}" --file "$repo/env/Containerfile")
-    if [[ ${1:-} == --apt-plan ]]; then
-        podman build "${build[@]}" --no-cache --target apt-plan --tag "$apt_base" "$repo/env" >&2
-        podman run --rm "$apt_base" sha256sum /etc/ps5wl-apt-plan | cut -d' ' -f1
-        exit
-    fi
-    if [[ -n $apt_plan ]]; then
-        build+=(--build-arg "APT_BASE=localhost/$apt_base")
-    fi
-    if [[ ${PS5WL_SPIRV_CCACHE:-0} == 1 ]]; then
-        mkdir -p "$repo/.cache/ccache/spirv-translator"
-        build+=(--volume "$repo/.cache/ccache/spirv-translator:/spirv-ccache:U" --build-arg SPIRV_CCACHE=1)
-    fi
-    podman build "${build[@]}" --squash-all \
-        --build-arg "SPIRV_TRANSLATOR_ARCHIVE=${archives[1]##*/}" \
-        --build-arg "SPIRV_HEADERS_ARCHIVE=${archives[2]##*/}" \
-        --label "org.ps5wl.environment=$recipe_hash" --tag "$image" "$repo/env"
 fi
 image_digest=$(podman image inspect "$image" --format '{{.Digest}}')
 [[ $image_digest =~ ^sha256:[[:xdigit:]]{64}$ ]] ||
@@ -89,7 +99,7 @@ fi
 # Build knobs (PS5WL_SESSION, PS5WL_DONATE_MIB, PS5WL_TEST_SECONDS, ...) pass through; PS5WL_BUILD_ENV stays fixed.
 while IFS= read -r name; do
     case $name in
-        PS5WL_BUILD_ENV|PS5WL_ENV_IMAGE_DIGEST|PS5WL_ENV_LOCK_SHA256) ;;
+        PS5WL_BUILD_ENV|PS5WL_ENV_IMAGE_DIGEST|PS5WL_ENV_LOCK_SHA256|PS5WL_BUILD_TOOLCHAIN) ;;
         *) args+=(--env "$name") ;;
     esac
 done < <(compgen -e PS5WL_)
