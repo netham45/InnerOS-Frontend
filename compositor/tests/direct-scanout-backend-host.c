@@ -147,6 +147,7 @@ int sceVideoOutGetResolutionStatus(int v, struct ps5_video_resolution_status *s)
 int sceVideoOutAddFlipEvent(struct kevent *q, int v, void *u) { (void)q; (void)v; (void)u; return 0; }
 int sceVideoOutSetFlipRate(int v, int r) { (void)v; (void)r; return 0; }
 int sceVideoOutGetFlipStatus(int v, void *status) { (void)v; memset(status, 0, 128); return 0; }
+int sceVideoOutGetHdmiRawEdid_(void *edid, size_t size) { (void)edid; (void)size; return -1; }
 void sceVideoOutSetBufferAttribute2(struct ps5_video_attr *attr, uint64_t format, uint32_t tiling, uint32_t width, uint32_t height, uint64_t a, uint32_t b, uint64_t c) {
 	(void)a; (void)b; (void)c;
 	CHECK(tiling == 0 && width == W && height == H);

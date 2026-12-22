@@ -9,6 +9,7 @@
 #include "../../session_ops.h"
 #endif
 #include "ps5.h"
+#include "display_id.h"
 #include "guest_clock.h"
 #include "ps5log.h"
 #include "ps5wl_gpud.h"
@@ -1426,6 +1427,13 @@ struct wlr_backend *ps5_backend_create(struct wl_display *display) {
  char description[64];
  snprintf(description, sizeof(description), "PS5 VideoOut %dx%d %d.%03d Hz",
   mode.width, mode.height, mode.refresh_mhz / 1000, mode.refresh_mhz % 1000);
+ {
+  /* The guest's display takes the connected TV's identity from the description (display_id.h); without one the above stays. */
+  uint8_t edid[PS5WL_RAW_EDID_BYTES] = {0};
+  const int edid_rc = sceVideoOutGetHdmiRawEdid_(edid, sizeof(edid));
+  const bool known = !edid_rc && ps5wl_display_description(edid, sizeof(edid), description, sizeof(description));
+  ps5log("VideoOut EDID rc=%#x identity=%s", edid_rc, known ? description : "(unknown: guest shows InnerOS)");
+ }
  wlr_output_set_description(&b->output, description);
 #if PS5WL_POWER
  ps5_power_refresh("startup");

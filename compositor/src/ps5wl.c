@@ -746,8 +746,8 @@ static int ps5_lane_post(unsigned kind, const struct ps5wl_pad_event *events, un
 	return rc;
 }
 
-static int ps5_lane_pad_present(unsigned slot, bool connected) {
-	return ps5wl_session_pad_present(slot, connected);
+static int ps5_lane_pad_present(unsigned slot, bool connected, const char *name) {
+	return ps5wl_session_pad_present(slot, connected, name);
 }
 
 static int ps5_lane_pad_rumble(struct ps5wl_pad_rumble *rumble) {

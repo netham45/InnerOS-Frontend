@@ -362,6 +362,8 @@ if not meson.is_cross_build()
     ['tests/guest-lane.c', 'src/backend/ps5/guest_lane.c', 'src/backend/ps5/pad_events.c', 'src/guest_mouse.c', 'src/keyroute.c'],
     include_directories: include_directories('src/backend/ps5'), dependencies: [xkbcommon, cc.find_library('m', required: false)])
   test('ps5-guest-lane', guest_lane_test)
+  display_id_test = executable('display-id-test', 'tests/display-id.c')
+  test('ps5-display-id', display_id_test)
   input_latency_test = executable('input-latency-test', 'tests/input-latency.c', dependencies: [dependency('threads')])
   test('ps5-input-latency', input_latency_test)
   display_thread_test = executable('display-thread-test', ['tests/display-thread-host.c', 'src/backend/ps5/display_thread.c', 'src/thread_hb.c'],

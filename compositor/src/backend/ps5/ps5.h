@@ -73,6 +73,9 @@ int scePadInit(void);
 int scePadOpen(int, int, int, void *);
 int scePadClose(int);
 int scePadReadState(int, struct ps5_pad_data *);
+int scePadGetDeviceId(int, int *);
+int scePadGetDeviceInfo(int, void *);           /* fills a record of at most PS5WL_PAD_INFO_BYTES (pad_model.h) */
+int sceVideoOutGetHdmiRawEdid_(void *, size_t); /* size must be PS5WL_RAW_EDID_BYTES (display_id.h) */
 struct ps5_pad_color { uint8_t r, g, b, a; };
 struct ps5_pad_vibration { uint8_t large_motor, small_motor; };
 int scePadSetLightBar(int, const struct ps5_pad_color *);
@@ -123,7 +126,7 @@ struct ps5_input_hooks {
  /* The guest lane (guest_lane.h), on the INPUT thread: they post to the core and read nothing of the compositor's.  Negative errno = not
   * delivered.  lane_post kinds are PS5WL_PAD_* (the core's LKL_INPUT_* numbering). */
  int (*lane_post)(unsigned kind, const struct ps5wl_pad_event *, unsigned count);
- int (*lane_pad_present)(unsigned slot, bool connected);
+ int (*lane_pad_present)(unsigned slot, bool connected, const char *name);    /* name: the model (NULL = unknown) */
  int (*lane_pad_rumble)(struct ps5wl_pad_rumble *rumble);
 };
 /* Who owns the native input right now.  The compositor loop publishes it whenever it changes (focus, prompt, session state) as one atomic word (it never

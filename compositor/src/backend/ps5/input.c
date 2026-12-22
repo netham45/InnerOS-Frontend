@@ -9,6 +9,7 @@
 #include "pad_events.h"
 #include "keyboard_state.h"
 #include "guest_lane.h"
+#include "pad_model.h"
 #include "input_latency.h"
 #include "../../keyroute.h"
 #include "ps5log.h"
@@ -49,11 +50,13 @@
 /* What one SDK sampling pass observed (reader side). */
 struct pad_snap {
  uint32_t epoch;                  /* odd = connected; changes across swaps even if snapshots collapse */
+ const char *name;                /* pad_model.h: the connected model, NULL = unknown */
  struct ps5_pad_data state;
 };
 struct sdk_pad {
  int user, fd;
  uint32_t epoch;
+ const char *name;
  struct ps5_pad_vibration vibration;
 };
 struct pad_feedback {
@@ -333,6 +336,19 @@ static void discover_pads(struct ps5_input *in, int users[PS5WL_PAD_COUNT]) {
  }
 }
 
+/* Which model just connected.  Logged for every connect, with what the library answered. */
+static const char *identify_pad(const struct sdk_pad *p, unsigned slot) {
+ uint8_t info[PS5WL_PAD_INFO_BYTES] = {0};
+ int device = -1;
+ const int id_rc = scePadGetDeviceId(p->fd, &device);
+ const int info_rc = id_rc ? id_rc : scePadGetDeviceInfo(device, info);
+ const struct ps5wl_pad_ids ids = info_rc ? (struct ps5wl_pad_ids){0} : ps5wl_pad_info_ids(info);
+ const char *name = ps5wl_pad_model_name(ids);
+ ps5log("pad model player=%u user=%#x id_rc=%#x device=%#x info_rc=%#x vendor=%04x product=%04x name=%s",
+  slot + 1, p->user, id_rc, device, info_rc, ids.vendor, ids.product, name ? name : "(unknown: guest shows InnerOS Controller)");
+ return name;
+}
+
 static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
  const struct pad_feedback *feedback) {
  static const struct ps5_pad_color colors[PS5WL_PAD_COUNT] = {
@@ -349,12 +365,14 @@ static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
     int mode = scePadSetVibrationMode(p->fd, 2);
     int light = scePadSetLightBar(p->fd, &colors[slot]);
     ps5log("pad connected player=%u user=%#x vibration_mode=%#x light_bar=%#x", slot + 1, p->user, mode, light);
+    p->name = identify_pad(p, slot);
    } else {
     ps5log("pad disconnected player=%u user=%#x", slot + 1, p->user);
    }
   }
  }
  out->epoch = p->epoch;
+ out->name = p->name;
  sdk_rumble(p, (p->epoch & 1) && p->epoch == feedback->epoch
   ? feedback->vibration : (struct ps5_pad_vibration){0});
 }
@@ -370,9 +388,9 @@ static int lane_post(void *data, unsigned kind, const struct ps5wl_pad_event *ev
  if (rc >= 0) ps5_profile_input_event((uint32_t)(t0 / 1000000ull));
  return rc;
 }
-static int lane_pad_present(void *data, unsigned slot, bool connected) {
+static int lane_pad_present(void *data, unsigned slot, bool connected, const char *name) {
  (void)data;
- return hooks.lane_pad_present ? hooks.lane_pad_present(slot, connected) : -ENXIO;
+ return hooks.lane_pad_present ? hooks.lane_pad_present(slot, connected, name) : -ENXIO;
 }
 static int lane_pad_rumble(void *data, struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT]) {
  (void)data;
@@ -421,6 +439,7 @@ static void button_edge(struct ps5_input *in, struct input_snap *res, unsigned b
 static void build_pad_in(const struct pad_snap *snap, unsigned slot, struct ps5wl_lane_pad_in *out) {
  memset(out, 0, sizeof(*out));
  out->epoch = snap->epoch;
+ out->name = snap->name;
  if (!(snap->epoch & 1)) return;
  const struct ps5_pad_data *pad = &snap->state;
  out->sample = (struct ps5wl_pad_sample){

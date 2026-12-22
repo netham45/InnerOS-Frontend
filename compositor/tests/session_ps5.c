@@ -973,6 +973,8 @@ int ps5wl_core_ctl_raw(unsigned op, void *args) {
 		if (a->action == LKL_BRIDGE_A_PAD_PRESENT) {
 			CHECK(a->size == sizeof(*a) && a->input_kind == LKL_INPUT_GAMEPAD_4 && a->input_n <= 1,
 					"gamepad presence ABI");
+			CHECK(!strcmp((const char *)a->input, a->input_n ? "DualSense Wireless Controller" : ""),
+					"gamepad model name travels with the plug");
 			return 0;
 		}
 		if (a->action == LKL_BRIDGE_A_PAD_RUMBLE) {
@@ -1914,8 +1916,9 @@ int main(void) {
 			ps5wl_session_post_input(LKL_INPUT_TABLET, pad_ev, 1) == -EINVAL &&
 			pad_input_calls == 2, "invalid pad bridge batches never reach the core");
 	struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT];
-	CHECK(ps5wl_session_pad_present(3, true) == 0 && ps5wl_session_pad_present(3, false) == 0 &&
-			ps5wl_session_pad_present(PS5WL_PAD_COUNT, true) == -EINVAL, "fourth gamepad can hotplug");
+	CHECK(ps5wl_session_pad_present(3, true, "DualSense Wireless Controller") == 0 &&
+			ps5wl_session_pad_present(3, false, "DualSense Wireless Controller") == 0 &&
+			ps5wl_session_pad_present(PS5WL_PAD_COUNT, true, NULL) == -EINVAL, "fourth gamepad can hotplug");
 	CHECK(ps5wl_session_pad_rumble(rumble) == 0 && rumble[0].strong == 0 &&
 			rumble[3].strong == 0xba00 && rumble[3].weak == 0x4300, "read all four FF outputs in player order");
 	/* A complete preflight precedes any input. The fake exposes guest

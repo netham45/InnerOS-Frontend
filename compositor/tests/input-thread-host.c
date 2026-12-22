@@ -116,6 +116,8 @@ int scePadReadState(int h, struct ps5_pad_data *pad) { (void)h; memset(pad, 0, s
 int scePadSetLightBar(int h, const struct ps5_pad_color *c) { (void)h; (void)c; return 0; }
 int scePadSetVibrationMode(int h, int mode) { (void)h; (void)mode; return 0; }
 int scePadSetVibration(int h, const struct ps5_pad_vibration *v) { (void)h; (void)v; return 0; }
+int scePadGetDeviceId(int h, int *id) { (void)h; *id = 1; return 0; }
+int scePadGetDeviceInfo(int id, void *info) { (void)id; (void)info; return 0; }
 
 static atomic_int mouse_block_ms;           /* >0: the next sceMouseRead sleeps this long (a stuck Sony call) */
 static atomic_int mouse_hang;               /* 1: sceMouseRead never returns (until process exit) */
@@ -210,7 +212,7 @@ static int h_lane_post(unsigned kind, const struct ps5wl_pad_event *ev, unsigned
 	pthread_mutex_unlock(&lane_mu);
 	return 0;
 }
-static int h_lane_present(unsigned slot, bool connected) { (void)slot; (void)connected; return 0; }
+static int h_lane_present(unsigned slot, bool connected, const char *name) { (void)slot; (void)connected; (void)name; return 0; }
 static int h_lane_rumble(struct ps5wl_pad_rumble *r) { memset(r, 0, sizeof(*r) * PS5WL_PAD_COUNT); return 0; }
 static void h_key_action(void *d, unsigned chords) {
 	(void)d;

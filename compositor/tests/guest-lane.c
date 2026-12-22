@@ -44,8 +44,8 @@ static int sink_post(void *d, unsigned kind, const struct ps5wl_pad_event *ev, u
 	nposts++;
 	return 0;
 }
-static int sink_present(void *d, unsigned slot, bool connected) {
-	(void)d;
+static int sink_present(void *d, unsigned slot, bool connected, const char *name) {
+	(void)d; (void)name;
 	present_calls[slot]++; present_state[slot] = connected;
 	return present_rc;
 }

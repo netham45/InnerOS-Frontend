@@ -47,7 +47,7 @@ struct ps5wl_pad_event;
  * devices; the core appends the EV_SYN/SYN_REPORT for each <=8-event batch. */
 int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count);
 struct ps5wl_pad_rumble;
-int ps5wl_session_pad_present(unsigned slot, bool connected);
+int ps5wl_session_pad_present(unsigned slot, bool connected, const char *name);
 int ps5wl_session_pad_rumble(struct ps5wl_pad_rumble *rumble);
 /* The installer sends a single fully preflighted fixed-path recipe over a
  * private native socket only when PS5WL_SCRIPTED_INPUT=1. */

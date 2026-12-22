@@ -224,9 +224,9 @@ static bool release_pad(struct ps5wl_lane *lane, unsigned slot)
 	return true;
 }
 
-static bool set_present(struct ps5wl_lane *lane, unsigned slot, bool connected, struct ps5wl_lane_pad *p)
+static bool set_present(struct ps5wl_lane *lane, unsigned slot, bool connected, const char *name, struct ps5wl_lane_pad *p)
 {
-	const int rc = lane->sink.pad_present ? lane->sink.pad_present(lane->sink.data, slot, connected) : -1;
+	const int rc = lane->sink.pad_present ? lane->sink.pad_present(lane->sink.data, slot, connected, name) : -1;
 
 	if (rc < 0 && rc != p->error)
 		pad_error(lane, "presence", slot, connected, rc);
@@ -239,14 +239,14 @@ static void apply_gamepad(struct ps5wl_lane *lane, unsigned slot, const struct p
 	struct ps5wl_lane_pad *p = &lane->pad[slot];
 
 	if (p->epoch && p->epoch != in->epoch) {
-		if (!release_pad(lane, slot) || !set_present(lane, slot, false, p))
+		if (!release_pad(lane, slot) || !set_present(lane, slot, false, NULL, p))
 			return;
 		p->epoch = 0;
 	}
 	if (!(in->epoch & 1))
 		return;
 	if (!p->epoch) {
-		if (!set_present(lane, slot, true, p))
+		if (!set_present(lane, slot, true, in->name, p))
 			return;
 		p->epoch = in->epoch;
 	}

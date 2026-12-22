@@ -43,7 +43,7 @@ struct ps5wl_lane_route {
 struct ps5wl_lane_sink {
 	/* One virtio-input batch (kind: PS5WL_PAD_*; the core appends the SYN_REPORT).  Negative errno: not delivered. */
 	int (*post)(void *data, unsigned kind, const struct ps5wl_pad_event *events, unsigned count);
-	int (*pad_present)(void *data, unsigned slot, bool connected);
+	int (*pad_present)(void *data, unsigned slot, bool connected, const char *name);       /* name: see ps5wl_lane_pad_in */
 	int (*pad_rumble)(void *data, struct ps5wl_pad_rumble rumble[PS5WL_PAD_COUNT]);
 	/* Optional: a pad post / presence failure whose errno changed. */
 	void (*pad_error)(void *data, const char *what, unsigned slot, unsigned kind, int rc);
@@ -59,6 +59,7 @@ struct ps5wl_lane_pad {
 
 struct ps5wl_lane_pad_in {
 	uint32_t epoch;                 /* odd = connected; changes across swaps even if samples collapse */
+	const char *name;               /* the connected model (pad_model.h), NULL = unknown */
 	struct ps5wl_pad_sample sample; /* meaningful while connected */
 };
 

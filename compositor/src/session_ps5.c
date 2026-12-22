@@ -3592,11 +3592,14 @@ _Static_assert(PS5WL_PAD_COUNT == LKL_INPUT_GAMEPADS &&
 		PS5WL_PAD_GAMEPAD == LKL_INPUT_GAMEPAD && PS5WL_PAD_GAMEPAD_2 == LKL_INPUT_GAMEPAD_2,
 		"frontend/core gamepad numbering must agree");
 
-int ps5wl_session_pad_present(unsigned slot, bool connected) {
+int ps5wl_session_pad_present(unsigned slot, bool connected, const char *name) {
 	if (slot >= LKL_INPUT_GAMEPADS)
 		return -EINVAL;
 	struct lkl_ctl_bridge_args args = { .size = sizeof(args), .action = LKL_BRIDGE_A_PAD_PRESENT,
 		.input_kind = lkl_input_gamepad_kind(slot), .input_n = connected };
+	/* The core reads the model name from the event storage (lkl_bridge_abi.h pad_name; zeros = unknown). */
+	if (connected && name)
+		snprintf((char *)args.input, sizeof(args.input), "%s", name);
 	return ps5wl_core_ctl(LKL_CTL_BRIDGE, &args);
 }
 

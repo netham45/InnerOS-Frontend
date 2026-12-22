@@ -83,6 +83,18 @@ int scePadSetVibrationMode(int h, int m) {
 int scePadSetVibration(int h, const struct ps5_pad_vibration *v) {
 	assert(pad_open[h - 4]); motors[h - 4] = *v; return 0;
 }
+/* The library's device record, per user: DualSense, DualShock 4, DualSense Edge, a pad of another maker, and user 9's Access controller. */
+int scePadGetDeviceId(int h, int *id) { assert(pad_open[h - 4]); *id = 100 + h - 4; return 0; }
+int scePadGetDeviceInfo(int id, void *out) {
+	static const struct { uint16_t vendor, product; } models[10] = {
+		[1] = { 0x054c, 0x0ce6 }, [2] = { 0x054c, 0x09cc }, [3] = { 0x054c, 0x0df2 }, [4] = { 0x0f0d, 0x0ce6 }, [9] = { 0x054c, 0x0e5f },
+	};
+	unsigned char *r = out;
+	assert(id > 100 && id < 110);
+	r[16] = (unsigned char)models[id - 100].vendor; r[17] = (unsigned char)(models[id - 100].vendor >> 8);
+	r[18] = (unsigned char)models[id - 100].product; r[19] = (unsigned char)(models[id - 100].product >> 8);
+	return 0;
+}
 
 /* script: one entry is consumed per poll (4 ms timer) */
 struct mouse_record { uint64_t ts; uint32_t buttons; uint8_t valid; int32_t dx, dy, wheel, tilt; };
@@ -142,9 +154,11 @@ static void set_guest(bool running, bool pad_owned) {
 	const struct ps5_input_route route = { .running = running, .pad = pad_owned, .toplevels = 1 };
 	ps5_input_set_route(&route);
 }
-static int h_guest_present(unsigned slot, bool connected) {
+static const char *published_name[PS5WL_PAD_COUNT];
+static int h_guest_present(unsigned slot, bool connected, const char *name) {
 	assert(slot < PS5WL_PAD_COUNT && published[slot] != connected);
 	published[slot] = connected;
+	published_name[slot] = connected ? name : NULL;
 	if (connected) attaches[slot]++; else { detaches[slot]++; rumble[slot] = (struct ps5wl_pad_rumble){0}; }
 	return 0;
 }
@@ -580,6 +594,11 @@ int main(void) {
 		assert(lights[i + 1] == 1 && vibration_modes[i + 1] == 1);
 		for (unsigned j = 0; j < i; j++) assert(memcmp(&pad_color[i + 1], &pad_color[j + 1], sizeof(pad_color[0])));
 	}
+	/* each controller is published under its own model; another maker's has none */
+	assert(!strcmp(published_name[0], "DualSense Wireless Controller"));
+	assert(!strcmp(published_name[1], "DualShock 4 Wireless Controller"));
+	assert(!strcmp(published_name[2], "DualSense Edge Wireless Controller"));
+	assert(!published_name[3]);
 	assert(guest_event(PS5WL_PAD_GAMEPAD_2, 1, 0x130, 1));
 	assert(guest_event(PS5WL_PAD_GAMEPAD_2 + 1, 1, 0x131, 1));
 	assert(guest_event(PS5WL_PAD_GAMEPAD_2 + 2, 1, 0x133, 1));
@@ -614,6 +633,7 @@ int main(void) {
 	run_script();
 	assert(!pad_open[2] && pad_open[9] && lights[9] == 1 && attaches[1] == 3 && detaches[1] == 2);
 	assert(!memcmp(&pad_color[2], &pad_color[9], sizeof(pad_color[0])));
+	assert(!strcmp(published_name[1], "Access Controller"));    /* the replacement's name, not the slot's last one */
 	assert(attaches[0] == 1 && attaches[2] == 1 && attaches[3] == 1);
 	set_guest(true, false);
 	reset_script();
