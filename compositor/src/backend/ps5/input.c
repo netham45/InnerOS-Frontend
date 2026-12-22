@@ -57,6 +57,8 @@ struct sdk_pad {
  int user, fd;
  uint32_t epoch;
  const char *name;
+ unsigned idle_polls;             /* polls without a connected pad */
+ int idle_device;                 /* the device id last logged while not connected */
  struct ps5_pad_vibration vibration;
 };
 struct pad_feedback {
@@ -337,16 +339,25 @@ static void discover_pads(struct ps5_input *in, int users[PS5WL_PAD_COUNT]) {
 }
 
 /* Which model just connected.  Logged for every connect, with what the library answered. */
-static const char *identify_pad(const struct sdk_pad *p, unsigned slot) {
+static const char *identify_pad(const struct sdk_pad *p, unsigned slot, unsigned connected) {
  uint8_t info[PS5WL_PAD_INFO_BYTES] = {0};
  int device = -1;
  const int id_rc = scePadGetDeviceId(p->fd, &device);
  const int info_rc = id_rc ? id_rc : scePadGetDeviceInfo(device, info);
  const struct ps5wl_pad_ids ids = info_rc ? (struct ps5wl_pad_ids){0} : ps5wl_pad_info_ids(info);
  const char *name = ps5wl_pad_model_name(ids);
- ps5log("pad model player=%u user=%#x id_rc=%#x device=%#x info_rc=%#x vendor=%04x product=%04x name=%s",
-  slot + 1, p->user, id_rc, device, info_rc, ids.vendor, ids.product, name ? name : "(unknown: guest shows InnerOS Controller)");
+ ps5log("pad model player=%u user=%#x connected=%u id_rc=%#x device=%#x info_rc=%#x vendor=%04x product=%04x name=%s",
+  slot + 1, p->user, connected, id_rc, device, info_rc, ids.vendor, ids.product, name ? name : "(unknown: guest shows InnerOS Controller)");
  return name;
+}
+
+/* A controller the library knows about but does not report as connected (a refused model, such as a DualShock 4 in a PS5 title) is
+ * never published to the guest: say so once per device, looking about every 4 s. */
+static void report_unconnected_pad(struct sdk_pad *p, unsigned slot) {
+ int device = -1;
+ if (p->idle_polls++ % 1024 || scePadGetDeviceId(p->fd, &device) || device == -1 || device == p->idle_device) return;
+ p->idle_device = device;
+ (void)identify_pad(p, slot, 0);
 }
 
 static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
@@ -365,11 +376,12 @@ static void sample_pad(struct sdk_pad *p, unsigned slot, struct pad_snap *out,
     int mode = scePadSetVibrationMode(p->fd, 2);
     int light = scePadSetLightBar(p->fd, &colors[slot]);
     ps5log("pad connected player=%u user=%#x vibration_mode=%#x light_bar=%#x", slot + 1, p->user, mode, light);
-    p->name = identify_pad(p, slot);
+    p->name = identify_pad(p, slot, 1);
    } else {
     ps5log("pad disconnected player=%u user=%#x", slot + 1, p->user);
    }
   }
+  if (p->fd >= 0 && !(p->epoch & 1)) report_unconnected_pad(p, slot);
  }
  out->epoch = p->epoch;
  out->name = p->name;
